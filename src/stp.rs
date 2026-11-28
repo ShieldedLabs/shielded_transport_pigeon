@@ -4850,16 +4850,15 @@ impl SendQueues {
             "TU cannot shrink across a pending copy"
         );
         payload[..bytes.len()].copy_from_slice(&bytes);
-        payload[bytes.len()..].fill(0xff);
         payload[0] = (payload[0] & 0x0f) | TARGET_DUP_COPY;
         self.last_dscp = dscp;
-        payload.len()
+        bytes.len()
     }
-    fn fill_packet(&mut self, payload: &mut [u8]) -> usize {
+    fn fill_packet(&mut self, payload: &mut [u8], minimum: usize) -> usize {
         let duplicate = crate::target_validation::duplicate_now(&self.target_state);
-        self.fill_packet_with_dup(payload, duplicate)
+        self.fill_packet_with_dup(payload, minimum, duplicate)
     }
-    fn fill_packet_with_dup(&mut self, payload: &mut [u8], _duplicate: bool) -> usize {
+    fn fill_packet_with_dup(&mut self, payload: &mut [u8], minimum: usize, _duplicate: bool) -> usize {
         {
             if self.target_copy_pending() {
                 return self.take_target_copy(payload);
@@ -4966,11 +4965,11 @@ impl SendQueues {
             }
             return 0;
         }
-        payload[cursor..].fill(0xff);
+        let used = pad_data_payload(payload, cursor, minimum);
         if _duplicate {
-            self.plan_target_copy(payload);
+            self.plan_target_copy(&mut payload[..used]);
         }
-        payload.len()
+        used
     }
     fn plan_target_copy(&mut self, payload: &mut [u8]) {
         let (messages, fec) = target_dup_counts(payload);
@@ -5125,6 +5124,17 @@ fn write_fragment(payload: &mut [u8], frag: UnreliableFragment<'_>) -> usize {
     payload[size..size + data.len()].copy_from_slice(data);
     size + data.len()
 }
+// Ordinary DATA keeps the wire minimum, not the entire available TU. The
+// developer-plaintext profile needs 506 bytes, encrypted profiles need 490.
+// Deliberate all-padding probes never call this helper.
+fn pad_data_payload(payload: &mut [u8], used: usize, minimum: usize) -> usize {
+    if used == 0 {
+        return 0;
+    }
+    let len = used.max(minimum).min(payload.len());
+    payload[used..len].fill(0xff);
+    len
+}
 fn fill_packet_payload_with_unreliable_fragments(
     payload: &mut [u8],
     buf: &mut UnreliableSendBuffer,
@@ -5144,11 +5154,7 @@ fn fill_packet_payload_with_unreliable_fragments(
         };
         cursor += write_fragment(&mut payload[cursor..], frag);
     }
-    if cursor == 0 {
-        return 0;
-    }
-    payload[cursor..].fill(0xff);
-    payload.len()
+    pad_data_payload(payload, cursor, MIN_CONNECTED_PAYLOAD)
 }
 const RECEIVE_CONNECTION_BYTES: usize = (512 << 10) + crate::mtu_recovery::HISTORY_BYTES;
 #[derive(Debug)]
@@ -10429,7 +10435,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     if state.outage.since_ns.is_some() {
                                         if state.outage.probe_due(current_time_now_ns) {
                                             let seq = state.send_sequence_number;
-                                            let probe_payload_len = state.current_tu as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap();
+                                            let mut probe_payload_len = state.current_tu as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap();
                                             packet_memory_send[..probe_payload_len].fill(0xff);
                                             if connection_tracking_data
                                                 .unreliable_send_buffer
@@ -10438,7 +10444,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 let buf = &mut connection_tracking_data
                                                     .unreliable_send_buffer;
                                                 buf.fec_prepare_packet(seq);
-                                                buf.take_target_copy(
+                                                probe_payload_len = buf.take_target_copy(
                                                     &mut packet_memory_send[..probe_payload_len],
                                                 );
                                             }
@@ -10974,7 +10980,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     while state.current_tu as usize == payload_size + total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap()
                             && !budget.expired() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && packet_send_allowance_now > 0 && state.packets_in_flight < allowed_packets_in_flight && {
                             connection_tracking_data.unreliable_send_buffer.fec_prepare_packet(state.send_sequence_number);
-                            { unreliable_payload_size = connection_tracking_data.unreliable_send_buffer.fill_packet(&mut packet_memory_send[..payload_size]); }
+                            { unreliable_payload_size = connection_tracking_data.unreliable_send_buffer.fill_packet(&mut packet_memory_send[..payload_size], crate::mtu_recovery::SMALL as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap()); }
                             unreliable_payload_size > 0 } {
                             let virtual_nonce = state.send_sequence_number;
                             let Some(packet_len) = seal_connected_packet(&mut state.cipher, connection_tracking_data.two_byte_send_prefix,
@@ -10992,7 +10998,7 @@ pub(crate) fn new_reference_pump_with_options(
                             budget.progressed();
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::Data, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
-                                &packet_memory_send[..payload_size], connection_tracking_data.two_byte_send_prefix,
+                                &packet_memory_send[..unreliable_payload_size], connection_tracking_data.two_byte_send_prefix,
                                 loss_trace.as_mut());
                             packet_send_allowance_now = packet_send_allowance_now.saturating_sub(1); }
                                     let pacing_burst =
@@ -13161,6 +13167,62 @@ mod send_error_tests {
     }
 
     #[test]
+    fn ordinary_padding_minimum_boundaries_and_empty() {
+        for minimum in [490, 506] {
+            for used in [0, 1, minimum - 1, minimum, minimum + 1, 1429, 1430] {
+                let mut payload = [0x77; 1430];
+                let len = pad_data_payload(&mut payload, used, minimum);
+                assert_eq!(len, if used == 0 { 0 } else { used.max(minimum) });
+                assert!(payload[..used].iter().all(|&b| b == 0x77));
+                assert!(payload[used..len].iter().all(|&b| b == 0xff));
+                assert!(payload[len..].iter().all(|&b| b == 0x77));
+            }
+            let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+            let mut payload = [0x77; 1430];
+            assert_eq!(buf.fill_packet_with_dup(&mut payload, minimum, false), 0);
+            assert!(buf.submit_messages(0, vec![vec![7; 24]]).is_empty());
+            buf.fec_prepare_packet(0);
+            assert_eq!(buf.fill_packet_with_dup(&mut payload, minimum, false), minimum);
+            assert!(payload[27..minimum].iter().all(|&b| b == 0xff));
+            assert!(payload[minimum..].iter().all(|&b| b == 0x77));
+        }
+    }
+
+    #[test]
+    fn trimmed_copy_retains_exact_bytes_across_tu_growth_and_outage() {
+        let mut state = connected();
+        state.current_tu = 1452;
+        let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+        assert!(buf.submit_messages(0, vec![vec![7; 24]]).is_empty());
+        let mut payload = [0x77; 1446];
+        buf.fec_prepare_packet(0);
+        let used = buf.fill_packet_with_dup(&mut payload, 506, true);
+        let original = payload[..used].to_vec();
+        assert_eq!(buf.target_duplicate.as_ref().unwrap().2.len(), used);
+        send(&mut state, &mut buf, ConnectedSendKind::Data, 10, None, &original);
+        state.promote_tu(2048, 11);
+        let mut larger = [0x88; 2042];
+        buf.fec_prepare_packet(1);
+        let copied = buf.take_target_copy(&mut larger);
+        assert_eq!(copied, used);
+        assert_eq!(&larger[1..copied], &original[1..]);
+        assert!(larger[copied..].iter().all(|&b| b == 0x88));
+        send(&mut state, &mut buf, ConnectedSendKind::Outage, 12, None, &larger[..copied]);
+        assert_eq!(state.recovery.sent_bytes(0), Some(512));
+        assert_eq!(state.recovery.sent_bytes(1), Some(512));
+        assert_eq!(state.stats.bytes_sent, 1024);
+        assert_eq!(state.stats.dup_bytes, 512);
+        assert_eq!(state.packets_in_flight, 2);
+        for (i, kind) in [ConnectedSendKind::MtuProbe, ConnectedSendKind::ReachabilityCurrent,
+                          ConnectedSendKind::Keepalive, ConnectedSendKind::Outage].into_iter().enumerate() {
+            let seq = state.send_sequence_number;
+            let bytes = send(&mut state, &mut buf, kind, 20 + i as u64, None, &[0xff; 2042]);
+            assert_eq!(bytes.len(), 2048);
+            assert_eq!(state.recovery.sent_bytes(seq), Some(2048));
+        }
+    }
+
+    #[test]
     fn persistently_failed_handshake_attempts_keep_retry_clock_and_deadline() {
         let created = 3_000_000_000;
         let mut last = 0;
@@ -13250,14 +13312,15 @@ mod send_error_tests {
         assert!(buf.submit_messages(0, vec![vec![7; 24]]).is_empty());
         let mut payload = [0; 1446];
         buf.fec_prepare_packet(0);
-        assert_eq!(buf.fill_packet_with_dup(&mut payload, false), payload.len());
+        let used = buf.fill_packet_with_dup(&mut payload, 506, false);
+        assert_eq!(used, 506);
         send(
             &mut state,
             &mut buf,
             ConnectedSendKind::Data,
             10,
             Some(55),
-            &payload,
+            &payload[..used],
         );
         assert!(!buf.has_unsent_data());
         assert_eq!(buf.queues[0].queued_ledger.committed, Some(0));
@@ -13288,7 +13351,7 @@ mod send_error_tests {
             &[0xff; 506],
         );
         assert_eq!(state.send_sequence_number, 2);
-        assert_eq!(state.recovery.sent_bytes(0), Some(1452));
+        assert_eq!(state.recovery.sent_bytes(0), Some(512));
         assert_eq!(state.recovery.sent_bytes(1), Some(512));
         assert_eq!(state.recovery.next_probe, 13 + crate::mtu_recovery::PERIOD);
         assert_eq!(state.stats.local_send_drops, 1);
@@ -13346,7 +13409,8 @@ mod send_error_tests {
         assert!(buf.submit_messages(0, vec![vec![7; 24]]).is_empty());
         let mut payload = [0; 1446];
         buf.fec_prepare_packet(0);
-        assert_eq!(buf.fill_packet_with_dup(&mut payload, true), payload.len());
+        let used = buf.fill_packet_with_dup(&mut payload, 506, true);
+        assert_eq!(used, 506);
         assert!(buf.target_copy_pending());
         state.downshift_for_recovery(true, 9);
         send(
@@ -13355,12 +13419,12 @@ mod send_error_tests {
             ConnectedSendKind::Data,
             10,
             Some(55),
-            &payload,
+            &payload[..used],
         );
         assert_eq!(state.current_tu, 1452);
         assert_eq!(state.send_sequence_number, 1);
         buf.fec_prepare_packet(1);
-        assert_eq!(buf.fill_packet(&mut payload), payload.len());
+        assert_eq!(buf.fill_packet(&mut payload, 506), used);
         assert!(target_is_copy(&payload));
         assert!(!buf.target_copy_pending());
         send(
@@ -13369,7 +13433,7 @@ mod send_error_tests {
             ConnectedSendKind::Data,
             11,
             Some(55),
-            &payload,
+            &payload[..used],
         );
         assert_eq!(state.send_sequence_number, 2);
         assert_eq!(state.current_tu, 512);

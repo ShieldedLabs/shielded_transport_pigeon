@@ -1008,8 +1008,16 @@ TU is directional and measured in **UDP payload bytes**, excluding UDP/IP
 headers. A sender starts at 512; there is no explicit MTU frame or negotiated
 common TU. All data receivers MUST accept valid STP packets independently of
 their own send TU. The implementation admits non-ACK plaintext down to 490
-bytes and never emits trimmed ordinary data. Local upward discovery searches up
-to 9216 bytes using best-effort (BE) all-`ff` padding probes. Only an exact new
+bytes. Ordinary DATA is emitted at its framed length, padded with `ff` only to
+the 512-byte UDP minimum (490 plaintext bytes with encryption, 506 in developer
+plaintext). A full packet still uses the effective TU. Whole-duplicate copies
+retain the original's exact trimmed length and bytes except for the copy flag,
+including when carried by outage recovery. Actual UDP lengths are recorded in
+send history, ACK size validation, byte statistics and loss/recovery accounting;
+packet-rate pacing still charges one slot per datagram. Deliberate all-padding
+keepalives, outage, reachability and upward PMTU probes retain their selected
+size: trimming must not turn a size test into a smaller packet. Local upward
+discovery searches up to 9216 bytes using best-effort (BE) all-`ff` padding probes. Only an exact new
 positive receipt of the recorded probe, at most `B + 1 s` old (B defined below),
 can promote TU. Its full accepted timestamp is paired with its recorded nonce.
 The probe's own delayed ACK cannot expand B to justify its freshness. With no
