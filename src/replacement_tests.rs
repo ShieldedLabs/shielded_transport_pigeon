@@ -332,6 +332,102 @@ fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
 }
 
 #[test]
+fn startup_public_pump_ordinary_receipts_advance_delivered_work() {
+    let port = free_port();
+    let p = new_pump_with_options(
+        vec![key(41)],
+        port,
+        Some(1000),
+        (100_000, 4096, 65536),
+        65536,
+        NetworkThreadOptions {
+            startup_mode: StartupMode::RttSeeded,
+            expected_send_bytes_per_second: 1_000_000,
+            bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
+            ..Default::default()
+        },
+    );
+    let mut s = Server::with_pump(16, key(19), port, p);
+    let peer = address(&s.client, s.raw.local_addr().unwrap().port()).connection_key();
+    // Keep the application backlogged beyond the first ACK/seed. Retain TU512
+    // by withholding full-size probe ACKs, not by mutating controller state.
+    assert!(
+        s.app
+            .try_send(peer, 0, Dscp::BestEffort, &mut vec![0x42; 32768])
+    );
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut input = [0; 10000];
+    let mut plain = [0; 10000];
+    let mut output = [0; 10000];
+    let mut ack_nonce = crate::sequence::ACK_SPACE;
+    let mut data_receipts = 0;
+    let mut observed = ConnectionStats::default();
+    while Instant::now() < until && observed.startup_active_time_ns == 0 {
+        drive(&mut s.pump, 1);
+        while let Ok((n, _)) = s.raw.recv_from(&mut input) {
+            if n != 512 {
+                continue;
+            }
+            let wire = load_u32(&input[2..6]);
+            let seq = (wire & 0x7fff_ffff) as u64;
+            let size = s
+                .old
+                .open(
+                    seq,
+                    wire >> 31,
+                    &input[..6],
+                    &input[6..n],
+                    &mut plain,
+                    monotonic_clock_ns(),
+                )
+                .unwrap();
+            if plain[..size].iter().all(|&b| b == 0xff) {
+                continue;
+            }
+            data_receipts += 1;
+            let ack = crate::ack::BitmapAck {
+                highest: seq,
+                receipt_base: seq,
+                sample_seq: seq,
+                sample_udp_payload_bytes: n as u16,
+                delay_us: 0,
+                ce_count: 0,
+                bitmap: [0; 15],
+            }
+            .encode();
+            let mut cipher = Some(s.old.clone());
+            let len = seal_connected_packet(
+                &mut cipher,
+                load_u16(&s.client.public[..2]) << 1,
+                ack_nonce,
+                &ack,
+                &mut output,
+                monotonic_clock_ns(),
+            )
+            .unwrap();
+            s.old = cipher.unwrap();
+            ack_nonce += 1;
+            s.raw.send_to(&output[..len], s.addr).unwrap();
+        }
+        s.app.request_protocol_stats();
+        drive(&mut s.pump, 1);
+        if let Some(snapshot) = s.app.try_protocol_stats() {
+            if let Some((_, stats)) = snapshot.connection_stats.first() {
+                observed = *stats;
+            }
+        }
+    }
+    assert!(data_receipts >= 2, "ordinary receipts={data_receipts}");
+    assert!(observed.startup_rtt_ns > 0, "ordinary ACK never seeded R0");
+    assert!(
+        observed.startup_active_time_ns > 0,
+        "ACK loop lost retained DATA work before admission: receipts={data_receipts}, R0={}",
+        observed.startup_rtt_ns
+    );
+    assert_eq!(observed.udp_payload_tu, 512);
+}
+
+#[test]
 fn replacement_old_live_replays_and_invalid_packets_cannot_promote() {
     let mut s = Server::new(16);
     let (_new, _, _, _) = s.candidate();

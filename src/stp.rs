@@ -9420,6 +9420,14 @@ pub(crate) fn new_reference_pump_with_options(
                                             else {
                                                 continue;
                                             };
+                                            // Positive admission is unique, but PMTU accounting
+                                            // retires the ordinary record. Capture exact send time
+                                            // and delivered bytes before that retirement.
+                                            let retained = if state.startup.is_some() {
+                                                state.recovery.startup_receipt(index)
+                                            } else {
+                                                None
+                                            };
                                             let probe_sent_ns = state.last_sent_tu_probe_time_ns;
                                             small_recovery_proof |=
                                                 state.on_positive_receipt(index, timestamp_ns);
@@ -9437,7 +9445,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                 timestamp_ns,
                                                 if receipt.is_pending() { 1 } else { 2 },
                                             );
-                                            let retained = if state.startup.is_some() { state.recovery.startup_receipt(index) } else { None };
                                             let sent_ns = retained.map_or_else(|| state.send_time(index), |(time, _)| time);
                                             if receipt.is_pending() {
                                                 if sent_ns != 0 && sent_ns != u64::MAX {

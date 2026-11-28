@@ -142,8 +142,11 @@ fn startup_exact_receipt_history_and_unique_admission() {
     );
     assert_eq!(s.take_positive_receipt(0), None);
     let now = sent + 2_000_000;
-    let exact = s.recovery.startup_receipt(0).unwrap().0;
-    sample(&mut s, now - exact, now);
+    let retained = s.recovery.startup_receipt(0).unwrap();
+    s.on_positive_receipt(0, now);
+    assert_eq!(s.recovery.startup_receipt(0), None); // ordinary history is retired
+    assert_eq!(retained, (sent, 512)); // the admitted snapshot must survive it
+    sample(&mut s, now - retained.0, now);
     assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 2_000_000);
     for (i, kind) in [
         ConnectedSendKind::Keepalive,
