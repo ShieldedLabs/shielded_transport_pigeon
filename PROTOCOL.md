@@ -65,13 +65,20 @@ and choice are thus bound to the authenticated handshake transcript. There is
 magic1 fixes the complete wire interpretation, not a negotiable set of local limits. The
 plaintext developer variant validates application IDs but offers no security.
 
-Client application offer: one-byte count (1..32), then 32 u64 application IDs;
-unused IDs MUST be zero. This is exactly **257 bytes**. The server chooses the
-first offered ID it supports, preserving client order, or rejects the offer if
-none is supported. This implementation offers/supports `0x89444182b302528e`
-(Crosslink). The server payload is exactly its chosen u64 ID, **8 bytes**. A
+Client application offer (Magic2): one-byte count (1..32), then 32 little-endian
+u64 application IDs; unused IDs MUST be zero. This is exactly **257 bytes**. The
+server chooses the first offered ID it supports, preserving client order, or
+rejects the offer if none is supported. Applications configure an owned ordered
+list through `NetworkThreadOptions.application_protocols`. The compatibility
+default is only `0x89444182b302528e` (Crosslink); Cursus explicitly uses only
+`0xeb4cb1b1136a9855`. Neither is an implicit fallback for a configured list.
+
+The server payload is exactly its chosen little-endian u64 ID, **8 bytes**. A
 client rejects a choice it did not offer. Wrong lengths, zero/oversized counts,
-nonzero unused slots, and unsupported choices are rejected.
+zero or duplicate active IDs, nonzero unused slots, and unsupported choices are
+rejected. Zero is reserved by this implementation for the unnegotiated state.
+`Connected.magic2` exposes the selected application ID to the caller; Magic1
+continues to select the transport/cryptographic profile independently.
 
 A Noise client datagram is `magic1[6] || Noise IK message 1` (**359 bytes**).
 A Noise server datagram is `reply_prefix[6] || Noise IK message 2` (**62 bytes**).

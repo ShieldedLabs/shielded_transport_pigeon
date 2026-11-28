@@ -65,6 +65,16 @@ power of two from 1 to 65,536; queue counts stay 1..=64. The pump and endpoint a
 `NetworkThreadOptions` and `NetworkThreadStats` keep their names; they do not
 imply library-owned threads.
 
+Set `NetworkThreadOptions.application_protocols` to an owned, preference-ordered
+`Vec<u64>` of 1–32 distinct nonzero Magic2 identifiers. For a Cursus endpoint,
+use `vec![stp::MAGIC2_APP_CURSUS]` (`0xeb4cb1b1136a9855`). The default remains
+Crosslink only. The responder selects the first client-offered ID it supports;
+no intersection or an unoffered selection fails the handshake. `Connected.magic2`
+reports the negotiated application protocol. Configuration is validated before
+socket construction and retained by the pump for initial and reconnect handshakes;
+there is no implicit fallback outside the configured list. This application
+selection is separate from the address's Magic1 cryptographic-profile selector.
+
 - `try_send(peer, queue, class, &mut payload) -> bool` moves the allocation on
   `true`; `false` (lane slots, a byte cap, the global message or active-lane cap, a
   cap smaller than the message, or closed) leaves your `Vec` untouched. Lanes are
