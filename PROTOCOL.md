@@ -341,7 +341,10 @@ tuple. Retired, consumed, pre-outage or replayed proof cannot resume sending.
 Old withheld/replayed feedback cannot prove recovery. Outage resumption retains the
 current TU (which the independent size-recovery policy below may lower),
 nonce/epoch histories and message identities, resets pacing credit and RTT
-sampling, and resumes startup at no more than the pre-outage/initial rate.
+sampling, and in the default Legacy policy resumes startup at no more than the
+pre-outage/initial rate. The opt-in RTT-seeded policy instead permanently exits
+startup, retains R0/RTT sampling, and resumes normal CC from a conservative rate;
+its byte credit is reset but already incurred maintenance debt is not forgiven.
 Local bounded FEC retention may pause over a real outage; it cannot resurrect
 already-expired sources or change identities. This is a recovery policy, not
 a reliability promise.
@@ -1249,7 +1252,10 @@ those experiment arms are research-only. The
 
 #### Congestion control
 
-Rate-based curve with the frozen parameters (`ship::CC`):
+The default `StartupMode::Legacy` retains packet-rate pacing and the historical
+startup curve. The opt-in policy below changes startup and pacing, not wire
+format, crypto, FEC planning or the normal post-congestion curve. That rate-based
+curve uses the frozen parameters (`ship::CC`):
 
 | Parameter | Value | Parameter | Value |
 |---|---:|---|---:|
@@ -1285,6 +1291,72 @@ delay event the recovery starts at **beta_delay = 0.95** instead, and the
 R-phase end point is lifted to max(rate_rp, 0.95) = 0.95 so there is no
 backward step at R→P. Anchor, epoch and guard are unchanged; a later loss or
 ECN event restores beta = 0.8.
+
+#### Optional RTT-seeded network-byte startup
+
+`NetworkThreadOptions.startup_mode = StartupMode::RttSeeded` opts in for every
+new sending association on that pump, including replacements/reconnects.
+`expected_send_bytes_per_second` is a local advisory **network** byte rate (zero
+means unknown); it is ignored in Legacy. Neither option is transmitted. Both
+fields default to Legacy/zero; the existing low-level connected constructor
+continues to construct Legacy state. Use `..Default::default()` in options
+literals; exhaustive literals must add these fields.
+
+- Before a usable transport ACK RTT, bootstrap at the locally capped historical
+  100 pps. The first delay-corrected sample R0 must be in [0.1 ms, 6.5535 s).
+  Opt-in ACK sampling uses the exact retained send time when available, not the
+  old 4.194304 ms history-band timestamp; other legacy loss history is unchanged.
+- Seed **network bytes/s** at `11680 / R0_seconds` (80% of ten 1460-byte reference
+  segments), converted to micro-packets/s by dividing by `current_TU + 48`, then
+  applying `max_pps` and the existing implementation rate limit. Retain the
+  capped seed in micro-bytes/s. R0 is never reseeded by later RTT changes.
+  Installing the seed immediately discards old pacing credit and elapsed time,
+  even at the same service timestamp, but not already incurred debt.
+- Let x = delivered-work active time / R0 and g = ln(1.5). With no useful hint,
+  rate = seed × exp(g × x). For a hint H above the seed bytes/s, let
+  `start = max(ln(H / seed_bytes_per_second) / g - 2, 0)`,
+  `u = clamp((x - start) / 8, 0, 1)` and
+  `age = x - 4*u*u*(3 - 2*u)`; use seed × exp(g × age).
+  A hint at/below the seed is ignored. The smooth eight-R0 shoulder slows growth
+  to as little as one quarter its logarithmic slope, then restores the original
+  slope after a permanent four-R0 lag. It is not a rate cap or a congestion event.
+  Exponents saturate at 40 and integer arithmetic saturates rather than wrapping.
+- Only unique positive ordinary DATA receipts (including FEC/repair/duplication)
+  from the current delivery epoch earn active time. Their actual recorded UDP
+  length +48 is delivered work, not application bytes or a guessed full TU.
+  Per ACK, advance by at most `min(elapsed_backlogged_time, R0,
+  delivered_network_bytes / current_nominal_network_byte_rate)`. ACK compression,
+  replay, maintenance receipts, idle and outage cannot manufacture growth.
+  Existing fresh/shadow delivery-backed ceilings remain an outer rate limit.
+- Ordinary DATA attempts reserve a **full current TU +48** byte slot even when
+  trimmed; a larger retained packet reserves its larger actual size. This counts
+  all FEC/repair/duplicate packets and local UDP errors, not just useful payload.
+  Pacing uses micro-network-byte credit: at most four current slots of catch-up,
+  one when app-limited, and no earnings from repeated services at the same clock.
+  The next DATA attempt rechecks current-size byte credit, not just a stale grant.
+- ACK, keepalive, reachability, PMTU and outage attempts remain live outside DATA
+  pacing. Their actual UDP length +48 accrues debt up to a fixed 4×9264-byte cap;
+  excess is reported in `network_maintenance_exempt_bytes`. Debt is repaid from
+  at most half each new credit, so maintenance cannot starve DATA. Ordinary debt
+  is never forgiven by this maintenance cap. These exceptions mean the policy is
+  **not a strict total-traffic bandwidth cap or a proof of TCP fairness**.
+- TU changes preserve byte credit/debt and rescale packet-rate anchors and
+  delivery ceilings by `(old_TU+48)/(new_TU+48)`. Packet-count evidence windows
+  restart, excluding old-epoch receipts. Hidden curve progress behind `max_pps`
+  is reduced before promotion can release it as a byte-rate jump. Outstanding
+  flight is conservatively priced at max(current charge, largest outstanding
+  recorded charge). Integer rate conversion retains a one-micro-packet/s floor,
+  including `max_pps=0`; it does not restore the legacy 100 pps floor.
+- Accepted loss/CE/delay backs off one **active R0** before handing off to the
+  existing normal controller and its actual-rate bound. A congested first sample
+  may measure R0 but cannot increase the bootstrap anchor: it exits immediately
+  at min(seed, bootstrap), consumes the mark once, and normal CC applies beta.
+  A real outage permanently retires this startup; resumption resets credit/time,
+  preserves debt/R0, and uses normal CC at the conservative retained rate.
+
+Protocol-stat snapshots report `startup_rtt_ns` and `startup_active_time_ns`
+(zero in Legacy). This is local policy and deterministic/localhost validation,
+not WAN performance or interoperability certification.
 
 #### Delay congestion event
 

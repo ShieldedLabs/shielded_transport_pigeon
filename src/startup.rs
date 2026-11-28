@@ -1,0 +1,247 @@
+//! Opt-in RTT-normalized network-byte startup and pacing. Local sender policy,
+//! not a wire parameter. The normal controller and delivery ceilings live in stp.
+
+/// Local startup policy for each sending direction. No peer negotiation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StartupMode {
+    /// Historical packet-rate startup and pacing.
+    #[default]
+    Legacy,
+    /// First-RTT network-byte seed, delivery-backed growth and a finite shoulder.
+    RttSeeded,
+}
+
+pub(crate) fn network_charge(tu: u64) -> u64 {
+    tu.saturating_add(48) // IPv6 + UDP; conservatively overcharges IPv4.
+}
+
+pub(crate) fn seed(rtt: u64) -> u64 {
+    if rtt == 0 || rtt >= 6_553_500_000 {
+        return 0;
+    }
+    mul_div(11_680, 1_000_000_000_000_000, rtt.max(100_000))
+}
+
+fn mul_div(a: u64, b: u64, divisor: u64) -> u64 {
+    (a as u128 * b as u128 / divisor as u128).min(u64::MAX as u128) as u64
+}
+
+pub(crate) fn byte_rate(seed: u64, rtt: u64, progress: u64, hint: u64) -> u64 {
+    if seed == 0 || rtt == 0 {
+        return seed;
+    }
+    let x = progress as f64 / rtt as f64;
+    let growth = 1.5f64.ln();
+    let mut age = x;
+    if hint != 0 && hint as f64 > seed as f64 / 1_000_000.0 {
+        let start = ((hint as f64 * 1_000_000.0 / seed as f64).ln() / growth - 2.0).max(0.0);
+        let u = ((x - start) / 8.0).clamp(0.0, 1.0);
+        age -= 4.0 * u * u * (3.0 - 2.0 * u);
+    }
+    (seed as f64 * (growth * age).min(40.0).exp()) as u64
+}
+
+#[derive(Debug)]
+pub(crate) struct Startup {
+    pub hint: u64,
+    pub max_pps: Option<u64>,
+    pub rtt_ns: u64,
+    pub seed_ubps: u64,
+    pub progress_ns: u64,
+    pub ack_ns: u64,
+    pub flight_charge: u64,
+    pub pacing: BytePacing,
+}
+impl Startup {
+    pub fn new(now: u64, hint: u64, max_pps: Option<u64>) -> Self {
+        Self {
+            hint,
+            max_pps,
+            rtt_ns: 0,
+            seed_ubps: 0,
+            progress_ns: 0,
+            ack_ns: now,
+            flight_charge: 0,
+            pacing: BytePacing {
+                last_ns: now,
+                ..Default::default()
+            },
+        }
+    }
+    pub fn rate(&self, progress: u64, tu: u64, bootstrap: u64) -> u64 {
+        let raw = if self.seed_ubps == 0 {
+            bootstrap
+        } else {
+            byte_rate(self.seed_ubps, self.rtt_ns, progress, self.hint) / network_charge(tu)
+        };
+        crate::stp::local_rate_limit(raw, self.max_pps).max(1)
+    }
+    pub fn delivered(&mut self, now: u64, bytes: u64, tu: u64, bootstrap: u64, paused: bool) {
+        if self.rtt_ns == 0 {
+            return;
+        }
+        let elapsed = now.saturating_sub(self.ack_ns);
+        self.ack_ns = now;
+        if paused || bytes == 0 {
+            return;
+        }
+        let rate = self.rate(self.progress_ns, tu, bootstrap);
+        let volume = mul_div(
+            bytes,
+            1_000_000_000_000_000,
+            (rate * network_charge(tu)).max(1),
+        );
+        self.progress_ns = self
+            .progress_ns
+            .saturating_add(elapsed.min(self.rtt_ns).min(volume));
+    }
+}
+
+/// Micro-network-byte credit/debt. Ordinary DATA reserves the full current TU
+/// even when trimmed. Maintenance is live outside pacing, with bounded debt.
+#[derive(Debug, Default)]
+pub(crate) struct BytePacing {
+    pub last_ns: u64,
+    pub credit: u64,
+    pub debt: u64,
+}
+impl BytePacing {
+    pub fn reset(&mut self, now: u64) {
+        self.credit = 0;
+        self.last_ns = now; // Never forgive an already incurred obligation.
+    }
+    pub fn grant(&mut self, rate: u64, tu: u64, now: u64, idle: bool) -> u64 {
+        let charge = network_charge(tu) * 1_000_000;
+        let elapsed = now.saturating_sub(self.last_ns);
+        self.last_ns = now;
+        let earned = mul_div(rate * network_charge(tu), elapsed, 1_000_000_000);
+        let payment = self.debt.min(earned / 2);
+        self.debt -= payment;
+        self.credit = self.credit.saturating_add(earned - payment).min(if idle {
+            charge
+        } else {
+            4 * charge
+        });
+        self.credit / charge
+    }
+    pub fn ready(&self, tu: u64) -> bool {
+        self.credit >= network_charge(tu) * 1_000_000
+    }
+    /// Returns explicitly exempt maintenance bytes on debt-cap overflow.
+    pub fn charge(&mut self, tu: u64, bytes: u64, data: bool) -> u64 {
+        if data {
+            let charge = network_charge(tu.max(bytes)) * 1_000_000;
+            self.debt = self.debt.saturating_add(charge.saturating_sub(self.credit));
+            self.credit = self.credit.saturating_sub(charge);
+            return 0;
+        }
+        let cost = network_charge(bytes) * 1_000_000;
+        let admitted = cost.min((4 * 9264 * 1_000_000u64).saturating_sub(self.debt));
+        self.debt += admitted;
+        (cost - admitted).div_ceil(1_000_000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shoulder_seed_curve_joins_and_reacceleration() {
+        for rtt in [10_000_000, 50_000_000, 100_000_000, 600_000_000] {
+            let seed = seed(rtt);
+            assert!(mul_div(seed, rtt, 1_000_000_000_000_000).abs_diff(11_680) <= 1);
+            for hint in [
+                0,
+                1,
+                seed / 1_000_000,
+                seed / 1_000_000 + 1,
+                1_000_000,
+                u64::MAX,
+            ] {
+                let mut prev = seed;
+                for tick in 0..=3200 {
+                    let p = rtt * tick / 100;
+                    let rate = byte_rate(seed, rtt, p, hint);
+                    assert!(rate >= prev && rate >= seed);
+                    assert!(rate <= byte_rate(seed, rtt, p, 0));
+                    if tick >= 100 {
+                        let old = byte_rate(seed, rtt, p - rtt, hint);
+                        assert!(rate <= old + old / 2 + old / 1_000_000_000_000 + 2);
+                    }
+                    prev = rate;
+                }
+            }
+            let hint = mul_div(seed, 6561, 256_000_000);
+            for join in [6, 14] {
+                let p = rtt * join;
+                let d = rtt / 10000;
+                let (l, m, r) = (
+                    byte_rate(seed, rtt, p - d, hint),
+                    byte_rate(seed, rtt, p, hint),
+                    byte_rate(seed, rtt, p + d, hint),
+                );
+                assert!((m - l).abs_diff(r - m) <= (m / 100_000_000).max(3_000_000));
+            }
+            let end = byte_rate(seed, rtt, 14 * rtt, hint);
+            assert!(byte_rate(seed, rtt, 15 * rtt, hint).abs_diff(end + end / 2) <= 3_000_000);
+        }
+        assert_eq!(seed(0), 0);
+        assert_eq!(seed(6_553_500_000), 0);
+        assert_eq!(seed(u64::MAX), 0);
+        assert!(byte_rate(1, 1, u64::MAX, 0) > 0);
+    }
+    #[test]
+    fn shoulder_byte_credit_debt_idle_reset_and_maintenance() {
+        let mut p = BytePacing::default();
+        let slot = 560_000_000;
+        assert_eq!(p.grant(100_000_000, 512, 10_000_000, false), 1);
+        assert_eq!(p.credit, slot);
+        p.charge(512, 23, true);
+        assert_eq!((p.credit, p.debt), (0, 0));
+        assert_eq!(p.grant(100_000_000, 512, 10_000_000, false), 0);
+        p.charge(512, 512, true);
+        assert_eq!(p.debt, slot);
+        assert_eq!(p.grant(100_000_000, 512, 20_000_000, false), 0);
+        assert_eq!((p.credit, p.debt), (slot / 2, slot / 2));
+        assert_eq!(p.grant(100_000_000, 512, 30_000_000, false), 1);
+        assert_eq!((p.credit, p.debt), (slot, 0));
+        p.debt = slot;
+        p.reset(90_000_000);
+        assert_eq!((p.credit, p.debt, p.last_ns), (0, slot, 90_000_000));
+        p.debt = 0;
+        assert_eq!(p.grant(100_000_000, 512, 90_000_000_000, true), 1);
+        p.charge(512, 512, true);
+        assert_eq!(p.grant(100_000_000, 512, 90_000_000_000, false), 0);
+        p.credit = 4 * slot;
+        p.charge(512, 23, true);
+        p.charge(1452, 1452, true);
+        assert_eq!(p.credit, 180_000_000);
+        assert!(!p.ready(1452));
+        p.charge(1452, 1452, true);
+        assert_eq!(p.debt, 1_320_000_000);
+        p.debt = 9_000_000_000;
+        assert_eq!(p.charge(512, 174, false), 0);
+        assert_eq!(p.debt, 9_222_000_000);
+        p.debt = 4 * 9264 * 1_000_000;
+        assert_eq!(p.charge(512, 174, false), 222);
+        p.charge(512, 512, true);
+        let debt = p.debt;
+        assert_eq!(p.charge(512, 174, false), 222);
+        assert_eq!(p.debt, debt);
+        p.last_ns = 0;
+        p.credit = 0;
+        p.debt = 4 * 9264 * 1_000_000;
+        let mut sent = 0;
+        for i in 1..=200 {
+            let grant = p.grant(100_000_000, 512, i * 10_000_000, false);
+            assert!(grant <= 1);
+            if grant != 0 {
+                p.charge(512, 512, true);
+                sent += 1;
+            }
+            p.charge(512, 512, false);
+        }
+        assert_eq!(sent, 100);
+        assert_eq!((p.credit, p.debt), (0, 4 * 9264 * 1_000_000));
+    }
+}

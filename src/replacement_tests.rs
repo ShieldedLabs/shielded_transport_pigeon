@@ -211,6 +211,127 @@ fn replacement_initial_confirmation_processes_packet_once() {
 }
 
 #[test]
+fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
+    for mode in [StartupMode::Legacy, StartupMode::RttSeeded] {
+        let port = free_port();
+        let p = new_pump_with_options(
+            vec![key(41)],
+            port,
+            None,
+            (100_000, 4096, 65536),
+            4096,
+            NetworkThreadOptions {
+                startup_mode: mode,
+                expected_send_bytes_per_second: 1_000_000,
+                bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
+                ..Default::default()
+            },
+        );
+        // This real encrypted 512-byte confirmation is admitted and decoded by
+        // the public pump in Server::with_pump, before testing its send direction.
+        let mut s = Server::with_pump(16, key(19), port, p);
+        let peer = address(&s.client, s.raw.local_addr().unwrap().port()).connection_key();
+        let until = Instant::now() + Duration::from_secs(4);
+        let mut input = [0; 10000];
+        let mut plain = [0; 10000];
+        let mut output = [0; 10000];
+        let mut ack_nonce = crate::sequence::ACK_SPACE;
+        let mut saw_large_probe = false;
+        let mut queued = false;
+        let mut decoded = false;
+        let mut latest_stats = None;
+        while Instant::now() < until && !decoded {
+            drive(&mut s.pump, 1);
+            while let Ok((n, _)) = s.raw.recv_from(&mut input) {
+                if n < 512 {
+                    continue;
+                } // ACKs and saved handshakes
+                let wire = load_u32(&input[2..6]);
+                let seq = (wire & 0x7fff_ffff) as u64; // bounded fresh connection, no wrap
+                let size = s
+                    .old
+                    .open(
+                        seq,
+                        wire >> 31,
+                        &input[..6],
+                        &input[6..n],
+                        &mut plain,
+                        monotonic_clock_ns(),
+                    )
+                    .unwrap();
+                if plain[..size].iter().all(|&b| b == 0xff) {
+                    if n > 512 {
+                        assert!([1204, 1452, 1472, 2048, 4096, 8192, 9216].contains(&n));
+                        saw_large_probe = true;
+                    }
+                } else {
+                    assert!(queued);
+                    assert_eq!(n, 512, "ordinary short DATA kept full PMTU padding");
+                    assert_eq!(size, 490);
+                    plain[0] &= 0x0f; // original/copy distinction is authenticated
+                    let (frame, used) = read_frame(&plain[..size]).unwrap();
+                    assert_eq!(frame, WireFrame::Whole(&[0x66; 24]));
+                    assert!(plain[used..size].iter().all(|&b| b == 0xff));
+                    decoded = true;
+                }
+                let ack = crate::ack::BitmapAck {
+                    highest: seq,
+                    receipt_base: seq,
+                    sample_seq: seq,
+                    sample_udp_payload_bytes: n as u16,
+                    delay_us: 0,
+                    ce_count: 0,
+                    bitmap: [0; 15],
+                }
+                .encode();
+                let mut cipher = Some(s.old.clone());
+                let len = seal_connected_packet(
+                    &mut cipher,
+                    load_u16(&s.client.public[..2]) << 1,
+                    ack_nonce,
+                    &ack,
+                    &mut output,
+                    monotonic_clock_ns(),
+                )
+                .unwrap();
+                s.old = cipher.unwrap();
+                ack_nonce += 1;
+                s.raw.send_to(&output[..len], s.addr).unwrap();
+            }
+            s.app.request_protocol_stats();
+            drive(&mut s.pump, 1);
+            if let Some(snapshot) = s.app.try_protocol_stats() {
+                if let Some((_, stats)) = snapshot.connection_stats.first() {
+                    latest_stats = Some(*stats);
+                    if !queued && stats.udp_payload_tu >= 1452 {
+                        assert!(
+                            s.app
+                                .try_send(peer, 0, Dscp::BestEffort, &mut vec![0x66; 24])
+                        );
+                        queued = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_large_probe && queued && decoded,
+            "mode={mode:?}, probe={saw_large_probe}, queued={queued}, decoded={decoded}"
+        );
+        let stats = latest_stats.unwrap();
+        assert_eq!(stats.startup_rtt_ns != 0, mode == StartupMode::RttSeeded);
+        // Check actual receive-side frame admission again after ACK/PMTU work.
+        let echo = packet(&mut s.old, &s.client, 1, &[0x55; 24]);
+        assert_eq!(echo.len(), 512);
+        s.send(&echo);
+        assert!(
+            drain(&mut s.app)
+                .iter()
+                .any(|e| matches!(e, RingEvent::Message { data, .. } if data == &[0x55; 24]))
+        );
+    }
+}
+
+#[test]
 fn replacement_old_live_replays_and_invalid_packets_cannot_promote() {
     let mut s = Server::new(16);
     let (_new, _, _, _) = s.candidate();

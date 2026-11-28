@@ -138,13 +138,41 @@ in [PROTOCOL.md](PROTOCOL.md).
   bytes are unsupported. See PROTOCOL.md for the exact rules.
 - Receive resources are bounded. Data may be dropped under memory or ring pressure
   even if its packet was acknowledged.
-- The default congestion policy is fixed (rate-based, message-bound repair).
-  Research features are not application configuration; leave them disabled.
+- The default congestion policy remains `StartupMode::Legacy` (rate-based,
+  message-bound repair). The optional RTT-seeded startup below is local sending
+  policy, not a protocol variant. Research features are not application
+  configuration; leave them disabled.
 - Authentication is not a claim of a security audit, anonymity, traffic-flow
   confidentiality, DoS resistance or reliable delivery.
 
 Native Linux obtains secrets using blocking `getrandom(2)` and fails closed if it
 is unavailable. It never falls back to a clock or deterministic seed.
+
+## Optional local startup policy
+
+The default is unchanged. To opt in for this pump's **sending direction**:
+
+```rust
+use shielded_transport_pigeon::stp::{NetworkThreadOptions, StartupMode};
+
+let options = NetworkThreadOptions {
+    startup_mode: StartupMode::RttSeeded,
+    // Advisory NETWORK bytes/s; 0 means unknown, not an application-data cap.
+    expected_send_bytes_per_second: 1_000_000,
+    ..Default::default()
+};
+```
+
+The first usable transport RTT seeds a 11680-byte/RTT network rate. Unique DATA
+receipts, not wall-clock idle time, grow startup through a finite cautious shoulder
+near the hint; existing delivery ceilings still apply. Ordinary DATA reserves
+current TU+48 bytes even when trimmed, with byte credit and bounded maintenance
+debt. ACKs/probes remain live, so this is not a strict total-traffic bandwidth cap.
+Congestion/outage hands off to normal CC; no crypto, wire or FEC-policy change.
+See PROTOCOL.md for seed guards, accounting, transition rules and limitations.
+
+Use `..Default::default()` when constructing options. Existing exhaustive struct
+literals need the two new fields; callers using defaults remain Legacy.
 
 ## Building and portability
 

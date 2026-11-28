@@ -9,6 +9,8 @@
 #[cfg(feature = "research_budget_diagnostic")]
 use crate::budget_diagnostic as diag;
 use crate::{blake3, helpers::noise as snow};
+pub use crate::startup::StartupMode;
+use crate::startup::network_charge;
 use std::collections::{HashMap, VecDeque};
 // magic1 dispatches an entire handshake/address-material interpretation, not just a hash/cipher suite. The current
 // implementations below remain hardcoded two-flight Noise IK with raw 32-byte X25519 address keys (or test plaintext).
@@ -5654,6 +5656,7 @@ pub struct ConnectionStateConnected {
     loss_timer: LossTimer,
     ack_hole: AckHole,
     delivery_growth: DeliveryGrowth,
+    startup: Option<crate::startup::Startup>,
     pub send_time_band: [u64; 1024],
     pub send_time_band_head_index: u64,
     pub RTT_sample_sums: [u32; 16],
@@ -5702,6 +5705,147 @@ pub struct ConnectionStateConnected {
     pub declared_lost_field: Box<[u64; PACKETS_WAITING_ACK_WORDS]>,
     pub rx_tracker: RxSeqTracker,
 }
+impl ConnectionStateConnected {
+    fn startup_active(&self) -> bool {
+        self.startup.is_some() && !self.cc_startup_done
+    }
+    fn rate_floor(&self, cc: &CongestionPolicy) -> u64 {
+        if self.startup.is_some() {
+            1
+        } else {
+            cc.rate_floor_upps
+        }
+    }
+    fn startup_rate(&self, progress: Option<u64>) -> u64 {
+        let s = self.startup.as_ref().unwrap();
+        s.rate(
+            progress.unwrap_or(s.progress_ns),
+            self.current_tu,
+            self.congestion_event_rate_upps,
+        )
+    }
+    fn startup_backoff_rate(&self) -> u64 {
+        let s = self.startup.as_ref().unwrap();
+        self.startup_rate(Some(s.progress_ns.saturating_sub(s.rtt_ns)))
+    }
+    fn startup_sample(&mut self, rtt: u64, now: u64) {
+        if !self.startup_active() || self.outage.since_ns.is_some() {
+            return;
+        }
+        let s = self.startup.as_mut().unwrap();
+        if s.rtt_ns != 0 {
+            return;
+        }
+        let seed = crate::startup::seed(rtt);
+        if seed == 0 {
+            return;
+        }
+        let charge = network_charge(self.current_tu);
+        let rate = local_rate_limit(seed / charge, s.max_pps);
+        s.rtt_ns = rtt;
+        s.seed_ubps = rate * charge;
+        s.progress_ns = 0;
+        s.ack_ns = now;
+        // Invalidate a bootstrap grant immediately, including repeated services
+        // at this exact clock. Debt survives the rate transition.
+        s.pacing.reset(now);
+        self.congestion_event_rate_upps = rate;
+        self.congestion_event_time_ns = now;
+        self.app_limit_time_offset = 0;
+        self.delivery_growth = DeliveryGrowth::new(now, rate);
+    }
+    fn startup_delivered(&mut self, now: u64, bytes: u64) {
+        if !self.startup_active() {
+            return;
+        }
+        self.startup.as_mut().unwrap().delivered(
+            now,
+            bytes,
+            self.current_tu,
+            self.congestion_event_rate_upps,
+            self.is_app_limited || self.outage.since_ns.is_some(),
+        );
+    }
+    fn startup_first_congestion(&mut self, now: u64, bootstrap: u64, cc: &CongestionPolicy) {
+        if !self.startup_active() || self.startup.as_ref().unwrap().rtt_ns == 0 {
+            return;
+        }
+        update_connection_rtt(self, now, cc);
+        self.congestion_event_rate_upps = self.congestion_event_rate_upps.min(bootstrap);
+        self.cc_startup_done = true;
+        self.congestion_event_time_ns = now;
+        self.app_limit_time_offset = 0;
+        self.loss_count_in_window = 0;
+        self.delay_curve_beta = None;
+        fresh_hold_clear(self);
+        self.delivery_growth = DeliveryGrowth::new(now, self.congestion_event_rate_upps);
+        self.ecn_congestion_received = false;
+        push_accepted_cc_event(
+            self,
+            AcceptedCcEvent {
+                kind: CC_EVENT_CE,
+                evidence_seq: self.ecn_oldest_seq,
+                evidence_sent_ns: self.ecn_oldest_send_time,
+                feedback_ns: now,
+            },
+        );
+    }
+    fn startup_tu(&mut self, tu: u64, now: u64) {
+        let Some(s) = &mut self.startup else {
+            return;
+        };
+        if tu == self.current_tu {
+            return;
+        }
+        let old = network_charge(self.current_tu);
+        let charge = network_charge(tu);
+        if !self.cc_startup_done && s.seed_ubps != 0 && s.rtt_ns != 0 {
+            let raw = crate::startup::byte_rate(s.seed_ubps, s.rtt_ns, s.progress_ns, s.hint) / old;
+            let limited = local_rate_limit(raw, s.max_pps);
+            if limited < raw {
+                // Discard hidden exponential progress behind a local packet cap
+                // before a larger TU can release it as a network-byte jump.
+                let ceiling = self
+                    .delivery_growth
+                    .ceiling()
+                    .max(self.delivery_growth.last_rate_upps)
+                    .max(1);
+                let target = limited.min(ceiling) * old;
+                if target < s.seed_ubps {
+                    s.seed_ubps = target;
+                    s.progress_ns = 0;
+                } else {
+                    let (mut lo, mut hi) = (0, s.progress_ns);
+                    while lo < hi {
+                        let mid = lo + (hi - lo).div_ceil(2);
+                        if crate::startup::byte_rate(s.seed_ubps, s.rtt_ns, mid, s.hint) <= target {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    s.progress_ns = lo;
+                }
+                s.ack_ns = now;
+            }
+        }
+        // Integer conversion must not erase the opt-in one-micropps floor
+        // (notably max_pps=0). Zero actual rate still means no service sample.
+        self.congestion_event_rate_upps =
+            rate_mul_div(self.congestion_event_rate_upps, old, charge).max(1);
+        if self.stats.cc_rate_upps != 0 {
+            self.stats.cc_rate_upps = rate_mul_div(self.stats.cc_rate_upps, old, charge).max(1);
+        }
+        let d = &mut self.delivery_growth;
+        d.last_rate_upps = rate_mul_div(d.last_rate_upps, old, charge).max(1);
+        d.fresh =
+            DeliveryEvidence::new(now, rate_mul_div(d.fresh.ceiling_upps, old, charge).max(1));
+        d.shadow =
+            DeliveryEvidence::new(now, rate_mul_div(d.shadow.ceiling_upps, old, charge).max(1));
+        d.receipt_not_before_ns = now;
+        d.epoch_ns = now;
+    }
+}
 pub fn new_connection_state_connected(
     cipher: Option<ConnectionCipherTriplet>,
     magic1: u64,
@@ -5735,6 +5879,7 @@ pub fn new_connection_state_connected(
         loss_timer: LossTimer::default(),
         ack_hole: AckHole::default(),
         delivery_growth: DeliveryGrowth::new(timestamp_ns, RATE_FLOOR_UPPS),
+        startup: None,
         send_time_band: [0; 1024],
         send_time_band_head_index: 0,
         RTT_sample_sums: [0; 16],
@@ -5849,6 +5994,8 @@ impl SlipstreamInfo {
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConnectionStats {
+    /// Maintenance bytes explicitly exempted after the opt-in byte-debt cap.
+    pub network_maintenance_exempt_bytes: u64,
     #[cfg(feature = "research_target_validation")]
     pub loss_events_gated: u64,
     #[cfg(feature = "research_target_validation")]
@@ -5879,6 +6026,9 @@ pub struct ConnectionStats {
     pub delay_ineffective: u64,
     pub rtt_us: u64,
     pub cc_rate_upps: u64,
+    /// First usable RTT and delivered-work clock of opt-in startup (zero in Legacy).
+    pub startup_rtt_ns: u64,
+    pub startup_active_time_ns: u64,
     pub cc_app_limited_entries: u64,
     pub udp_payload_tu: u64,
     pub pacing_batches: u64,
@@ -6149,6 +6299,7 @@ impl ConnectionStateConnected {
             self.tu_probe_failed_count = 0;
             self.tu_probe_obsolete = true;
         }
+        self.startup_tu(tu, now);
         self.recovery.effective_tu(self.current_tu, tu, now);
         self.current_tu = tu;
     }
@@ -7876,6 +8027,10 @@ pub(crate) struct CongestionPolicy {
 }
 #[derive(Debug, Clone)]
 pub struct NetworkThreadOptions {
+    /// Local sending policy; Legacy preserves historical startup and pacing.
+    pub startup_mode: StartupMode,
+    /// Advisory network bytes/s for RttSeeded only. Zero means unknown; not a cap.
+    pub expected_send_bytes_per_second: u64,
     pub rings: RingConfig,
     pub send_queue: SendQueueConfig,
     pub send_queue_count: usize,
@@ -7890,6 +8045,8 @@ pub struct NetworkThreadOptions {
 impl Default for NetworkThreadOptions {
     fn default() -> Self {
         Self {
+            startup_mode: StartupMode::Legacy,
+            expected_send_bytes_per_second: 0,
             rings: RingConfig::default(),
             send_queue: SendQueueConfig::default(),
             send_queue_count: 1,
@@ -7914,6 +8071,15 @@ pub(crate) fn new_reference_pump_with_options(
     max_message_size: usize,
     options: NetworkThreadOptions,
 ) -> (Pump, Endpoint) {
+    let new_connected = move |cipher, magic1, magic2, now| {
+        let mut connection = new_connection_state_connected(cipher, magic1, magic2, now);
+        if options.startup_mode == StartupMode::RttSeeded {
+            if let ConnectionState::Connected(state) = &mut connection {
+                state.startup = Some(crate::startup::Startup::new(now, options.expected_send_bytes_per_second, max_pps));
+            }
+        }
+        connection
+    };
     let bind_ip = options.bind_ip;
     let send_queue_count = options.send_queue_count;
     assert!(
@@ -8426,6 +8592,10 @@ pub(crate) fn new_reference_pump_with_options(
                                         value.receive_budget.worker_peak() as u64;
                                     st.seq_numbers_used = c.send_sequence_number;
                                     st.udp_payload_tu = c.current_tu;
+                                    if let Some(startup) = &c.startup {
+                                        st.startup_rtt_ns = startup.rtt_ns;
+                                        st.startup_active_time_ns = startup.progress_ns;
+                                    }
                                     st.network_cpu_user_us = network_cpu.0;
                                     st.network_cpu_sys_us = network_cpu.1;
                                     c.rx_tracker.provisional_bursts(&mut st);
@@ -8908,7 +9078,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 ) else {
                                                     break 'conn;
                                                 };
-                                                let new_state = new_connection_state_connected(
+                                                let new_state = new_connected(
                                                     Some(cipher.clone()),
                                                     *magic1,
                                                     *magic2,
@@ -8958,7 +9128,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     );
                                                 }
                                                 existing_connection.connection_state =
-                                                    new_connection_state_connected(
+                                                    new_connected(
                                                         None,
                                                         CONNECT_MAGIC1_PLAIN_TEXT,
                                                         server_magic2,
@@ -9002,7 +9172,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                         handshake.get_remote_static().unwrap()
                                                     );
                                                 }
-                                                let new_state = new_connection_state_connected(
+                                                let new_state = new_connected(
                                                     None,
                                                     *magic1,
                                                     server_magic2,
@@ -9054,7 +9224,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             );
                                         }
                                         existing_connection.connection_state =
-                                            new_connection_state_connected(
+                                            new_connected(
                                                 None,
                                                 CONNECT_MAGIC1_PLAIN_TEXT,
                                                 *magic2,
@@ -9098,7 +9268,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             );
                                         }
                                         existing_connection.connection_state =
-                                            new_connection_state_connected(
+                                            new_connected(
                                                 Some(cipher.clone()),
                                                 *magic1,
                                                 *magic2,
@@ -9214,6 +9384,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             );
                                         }
                                         state.stats.ack_packets_received += 1;
+                                        let before_seed = state.startup.as_ref().map_or(0, |s| s.rtt_ns);
+                                        let bootstrap = congestion_discovery_rate(state, state.congestion_event_rate_upps, max_pps);
+                                        let mut delivered_network_bytes = 0u64;
                                         let mut RTT_acc = 0u64;
                                         let mut RTT_count = 0u64;
                                         let mut ack_latency_ns = 0u64;
@@ -9264,7 +9437,8 @@ pub(crate) fn new_reference_pump_with_options(
                                                 timestamp_ns,
                                                 if receipt.is_pending() { 1 } else { 2 },
                                             );
-                                            let sent_ns = state.send_time(index);
+                                            let retained = if state.startup.is_some() { state.recovery.startup_receipt(index) } else { None };
+                                            let sent_ns = retained.map_or_else(|| state.send_time(index), |(time, _)| time);
                                             if receipt.is_pending() {
                                                 if sent_ns != 0 && sent_ns != u64::MAX {
                                                     if sent_ns < oldest_newly_acked_send_time {
@@ -9306,6 +9480,9 @@ pub(crate) fn new_reference_pump_with_options(
                                                         )
                                                     {
                                                         shadow_acked_data += 1;
+                                                        if let Some((_, bytes)) = retained.filter(|(_, bytes)| *bytes != 0) {
+                                                            delivered_network_bytes = delivered_network_bytes.saturating_add(network_charge(bytes));
+                                                        }
                                                         shadow_latency_ns =
                                                             shadow_latency_ns.max(latency);
                                                     }
@@ -9345,6 +9522,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                                 sample,
                                                                 state.target_min_rtt_ns,
                                                             );
+                                                            state.startup_sample(sample, timestamp_ns);
                                                         }
                                                         RTT_acc +=
                                                             (raw - delay).max(100_000) / 100_000;
@@ -9373,8 +9551,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             (newly_acked_data, delivery_latency_ns),
                                             (shadow_acked_data, shadow_latency_ns),
                                             state.RTT_mean as u64 * 100_000,
-                                            cc.rate_floor_upps,
+                                            if state.startup.is_some() { 1 } else { cc.rate_floor_upps },
                                         );
+                                        state.startup_delivered(timestamp_ns, delivered_network_bytes);
                                         if data_ack_progress {
                                             let before = state.congestion_event_time_ns;
                                             let context = loss_trace.as_ref().map(|_| {
@@ -9486,6 +9665,9 @@ pub(crate) fn new_reference_pump_with_options(
                                                         (max_ns / 100_000) as u16;
                                                 }
                                             }
+                                        }
+                                        if before_seed == 0 && (ecn_marked || ce_feedback) {
+                                            state.startup_first_congestion(timestamp_ns, bootstrap, &cc);
                                         }
                                         break 'conn;
                                     }
@@ -10498,65 +10680,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.congestion_event_time_ns = current_time_now_ns
                                             .saturating_sub(state.app_limit_time_offset);
                                     }
-                                    if state.RTT_sample_cursor != state.RTT_mean_cursor {
-                                        state.RTT_mean_cursor = state.RTT_sample_cursor;
-                                        let previous_rtt_mean = state.RTT_mean;
-                                        let n = (state.RTT_sample_cursor as usize).min(16);
-                                        if n > 0 {
-                                            let mut total_sum = 0u64;
-                                            let mut total_count = 0u64;
-                                            for i in 0..n {
-                                                total_sum += state.RTT_sample_sums[i] as u64;
-                                                total_count += state.RTT_sample_counts[i] as u64;
-                                            }
-                                            state.RTT_mean =
-                                                quantized_rtt_mean(total_sum, total_count);
-                                            state.stats.rtt_us = state.RTT_mean as u64 * 100;
-                                        }
-                                        if state.RTT_mean != previous_rtt_mean {
-                                            let old_k = cc.recovery_rtts
-                                                * (previous_rtt_mean as u64 * 100_000);
-                                            let new_k = cc.recovery_rtts
-                                                * (state.RTT_mean as u64 * 100_000);
-                                            let current_t = current_time_now_ns
-                                                .saturating_sub(state.congestion_event_time_ns);
-                                            if previous_rtt_mean == u16::MAX {
-                                                let first_t = if cc.startup_multiplier > 0.0
-                                                    && !state.cc_startup_done
-                                                {
-                                                    0
-                                                } else {
-                                                    new_k
-                                                };
-                                                state.congestion_event_time_ns =
-                                                    current_time_now_ns.saturating_sub(first_t);
-                                                if state.is_app_limited {
-                                                    state.app_limit_time_offset = first_t;
-                                                }
-                                            } else if old_k > 0 && new_k > 0 {
-                                                if let Some(hi) = rtt_reanchor_age_hold(
-                                                    current_t,
-                                                    state.congestion_event_rate_upps,
-                                                    old_k,
-                                                    new_k,
-                                                    &connection_curve_policy(state, &cc),
-                                                    state.cc_startup_done,
-                                                    state.fresh_hold,
-                                                ) {
-                                                    state.fresh_hold = fresh_hold_reanchored(
-                                                        state.fresh_hold,
-                                                        current_t,
-                                                        hi,
-                                                    );
-                                                    state.congestion_event_time_ns =
-                                                        current_time_now_ns.saturating_sub(hi);
-                                                    if state.is_app_limited {
-                                                        state.app_limit_time_offset = hi;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                    update_connection_rtt(state, current_time_now_ns, &cc);
                                     let time_to_bandwidth_recovery =
                                         cc.recovery_rtts * (state.RTT_mean as u64 * 100_000);
                                     let (ce_seq, ce_sent) =
@@ -10782,7 +10906,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.packets_waiting_ack_tail += 1;
                                     }
                                     state.congestion_event_rate_upps =
-                                        state.congestion_event_rate_upps.max(cc.rate_floor_upps);
+                                        state.congestion_event_rate_upps.max(state.rate_floor(&cc));
                                     let (allowed_bandwidth_upps, cubic_mode) = if state
                                         .is_app_limited
                                     {
@@ -10807,7 +10931,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         )
                                     };
                                     let allowed_bandwidth_upps = local_rate_limit(
-                                        allowed_bandwidth_upps.max(cc.rate_floor_upps),
+                                        allowed_bandwidth_upps.max(state.rate_floor(&cc)),
                                         max_pps,
                                     );
                                     let allowed_bandwidth_upps =
@@ -10847,11 +10971,15 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.ack_pace_estimate as u64,
                                         10_000,
                                     );
-                                    let allowed_packets_in_flight =
+                                    let mut allowed_packets_in_flight =
                                         (bdp.saturating_add(sawtooth) / 1_000_000).max(1);
+                                    if let Some(startup) = &state.startup {
+                                        let charge = network_charge(state.current_tu);
+                                        allowed_packets_in_flight = rate_mul_div(allowed_packets_in_flight, charge, charge.max(startup.flight_charge)).max(1);
+                                    }
                                     let time_between_sends_ns =
                                         send_interval_ns(allowed_bandwidth_upps);
-                                    if idle_across_wait {
+                                    if idle_across_wait && state.startup.is_none() {
                                         resume_idle_pacing(
                                             &mut state.last_sent_could_have_sent_data_packet,
                                             &mut state.send_pacer_acc_ns,
@@ -10865,11 +10993,11 @@ pub(crate) fn new_reference_pump_with_options(
                                                 .last_pacing_ack_received_time
                                                 .saturating_sub(ACK_BUFFER_TIME_NS),
                                         );
-                                    let grant = send_pacing_grant(
-                                        elapsed_ns,
-                                        time_between_sends_ns,
-                                        state.send_pacer_acc_ns,
-                                    );
+                                    let grant = if let Some(startup) = &mut state.startup {
+                                        SendPacingGrant { packets: startup.pacing.grant(allowed_bandwidth_upps, state.current_tu, current_time_now_ns, state.is_app_limited), carry_ns: 0 }
+                                    } else {
+                                        send_pacing_grant(elapsed_ns, time_between_sends_ns, state.send_pacer_acc_ns)
+                                    };
                                     let mut packet_send_allowance_now = grant.packets;
                                     let pacing_first_sequence = state.send_sequence_number;
                                     state.stats.pacing_commanded_packets +=
@@ -10978,7 +11106,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         &mut connection_tracking_data.unreliable_send_buffer,
                                     );
                                     while state.current_tu as usize == payload_size + total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap()
-                            && !budget.expired() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && packet_send_allowance_now > 0 && state.packets_in_flight < allowed_packets_in_flight && {
+                            && !budget.expired() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && packet_send_allowance_now > 0 && state.packets_in_flight < allowed_packets_in_flight && state.startup.as_ref().is_none_or(|s| s.pacing.ready(state.current_tu)) && {
                             connection_tracking_data.unreliable_send_buffer.fec_prepare_packet(state.send_sequence_number);
                             { unreliable_payload_size = connection_tracking_data.unreliable_send_buffer.fill_packet(&mut packet_memory_send[..payload_size], crate::mtu_recovery::SMALL as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap()); }
                             unreliable_payload_size > 0 } {
@@ -11522,12 +11650,17 @@ fn resume_outage(
         }
     }
     state.outage.ignore_loss_before_seq = state.send_sequence_number;
-    let short = paused <= 1_000_000_000 && state.outage.pre_startup_done;
+    let mut short = paused <= 1_000_000_000 && state.outage.pre_startup_done;
     state.congestion_event_rate_upps = if short {
-        local_rate_limit(state.outage.pre_anchor_upps, max_pps).max(crate::ship::CC.rate_floor_upps)
+        local_rate_limit(state.outage.pre_anchor_upps, max_pps).max(state.rate_floor(&crate::ship::CC))
     } else {
         local_rate_limit(state.outage.resume_rate_upps, max_pps).max(1)
     };
+    if let Some(startup) = &mut state.startup {
+        short = true;
+        startup.ack_ns = now;
+        startup.pacing.reset(now);
+    }
     state.congestion_event_time_ns = now;
     state.delivery_growth = DeliveryGrowth::new(now, state.congestion_event_rate_upps);
     state.cc_startup_done = short;
@@ -11746,6 +11879,14 @@ fn commit_connected_send(
     prefix: u16,
     trace: Option<&mut crate::loss_trace::LossTrace>,
 ) {
+    if let Some(startup) = &mut state.startup {
+        let exempt = startup.pacing.charge(state.current_tu, len as u64, kind == ConnectedSendKind::Data);
+        state.stats.network_maintenance_exempt_bytes = state.stats.network_maintenance_exempt_bytes.saturating_add(exempt);
+        if kind != ConnectedSendKind::Ack {
+            if state.packets_in_flight == 0 { startup.flight_charge = 0; }
+            startup.flight_charge = startup.flight_charge.max(network_charge(len as u64));
+        }
+    }
     if kind == ConnectedSendKind::Ack {
         state.ack_receiver.sent(sent);
         state.stats.ack_packets_sent += 1;
@@ -11836,6 +11977,9 @@ fn commit_connected_send(
         .max(state.packets_in_flight);
 }
 fn update_app_limit(state: &mut ConnectionStateConnected, now_ns: u64, has_data: bool) {
+    if !has_data || state.is_app_limited {
+        if let Some(startup) = &mut state.startup { startup.ack_ns = now_ns; }
+    }
     if !has_data && !state.is_app_limited {
         state.stats.cc_app_limited_entries += 1;
         state.app_limit_time_offset = now_ns.saturating_sub(state.congestion_event_time_ns);
@@ -11945,6 +12089,9 @@ fn state_rate(
     cc: &CongestionPolicy,
     startup_done: bool,
 ) -> (u64, char) {
+    if state.startup_active() {
+        return (state.startup_rate(None), 'I');
+    }
     connection_rate_add(
         t_ns,
         state.fresh_hold.add(t_ns),
@@ -11962,6 +12109,9 @@ fn state_rate_sent(
     cc: &CongestionPolicy,
     startup_done: bool,
 ) -> (u64, char) {
+    if state.startup_active() {
+        return (state.startup_rate(None), 'I');
+    }
     connection_rate_add(
         t_ns,
         state.fresh_hold.for_send(sent_ns).add(t_ns),
@@ -12059,7 +12209,7 @@ fn cc_trace_context(
     let capped = |r: u64| {
         state
             .delivery_growth
-            .bound(local_rate_limit(r.max(cc.rate_floor_upps), max_pps))
+            .bound(local_rate_limit(r.max(state.rate_floor(cc)), max_pps))
     };
     let rate = capped(rate);
     let next = capped(
@@ -12084,6 +12234,55 @@ fn cc_trace_context(
             .saturating_add((rtt_ns / 16).max(1_000_000))
             .saturating_add(crate::ship::ACK.max_delay_us as u64 * 1000),
         mode: if state.is_app_limited { 'A' } else { mode },
+    }
+}
+fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &CongestionPolicy) {
+    if state.RTT_sample_cursor != state.RTT_mean_cursor {
+        state.RTT_mean_cursor = state.RTT_sample_cursor;
+        let previous_rtt_mean = state.RTT_mean;
+        let n = (state.RTT_sample_cursor as usize).min(16);
+        if n > 0 {
+            let mut total_sum = 0u64;
+            let mut total_count = 0u64;
+            for i in 0..n {
+                total_sum += state.RTT_sample_sums[i] as u64;
+                total_count += state.RTT_sample_counts[i] as u64;
+            }
+            state.RTT_mean = quantized_rtt_mean(total_sum, total_count);
+            state.stats.rtt_us = state.RTT_mean as u64 * 100;
+        }
+        if state.RTT_mean != previous_rtt_mean && !state.startup_active() {
+            let old_k = cc.recovery_rtts * (previous_rtt_mean as u64 * 100_000);
+            let new_k = cc.recovery_rtts * (state.RTT_mean as u64 * 100_000);
+            let current_t = now.saturating_sub(state.congestion_event_time_ns);
+            if previous_rtt_mean == u16::MAX {
+                let first_t = if cc.startup_multiplier > 0.0 && !state.cc_startup_done {
+                    0
+                } else {
+                    new_k
+                };
+                state.congestion_event_time_ns = now.saturating_sub(first_t);
+                if state.is_app_limited {
+                    state.app_limit_time_offset = first_t;
+                }
+            } else if old_k > 0 && new_k > 0 {
+                if let Some(hi) = rtt_reanchor_age_hold(
+                    current_t,
+                    state.congestion_event_rate_upps,
+                    old_k,
+                    new_k,
+                    &connection_curve_policy(state, cc),
+                    state.cc_startup_done,
+                    state.fresh_hold,
+                ) {
+                    state.fresh_hold = fresh_hold_reanchored(state.fresh_hold, current_t, hi);
+                    state.congestion_event_time_ns = now.saturating_sub(hi);
+                    if state.is_app_limited {
+                        state.app_limit_time_offset = hi;
+                    }
+                }
+            }
+        }
     }
 }
 fn quantized_rtt_mean(sum: u64, count: u64) -> u16 {
@@ -12229,7 +12428,7 @@ impl LossTimer {
             .max(since_ack_ns.saturating_mul(2).min(1_000_000_000))
     }
 }
-fn local_rate_limit(rate: u64, max_pps: Option<u64>) -> u64 {
+pub(crate) fn local_rate_limit(rate: u64, max_pps: Option<u64>) -> u64 {
     max_pps
         .map_or(rate, |limit| {
             rate.min(limit.saturating_mul(1_000_000).max(1))
@@ -12751,7 +12950,9 @@ fn apply_ecn_congestion(
         state.cc_startup_done,
     )
     .0;
-    if send_mode == 'I' {
+    if send_mode == 'I' && state.startup.is_some() {
+        discovered = state.startup_backoff_rate();
+    } else if send_mode == 'I' {
         discovered = connection_rate(
             send_dt.saturating_sub(
                 (state.RTT_mean as f64 * 100_000.0 * cc.startup_backoff_rtts) as u64,
@@ -12992,7 +13193,9 @@ fn apply_loss_congestion(
         state.cc_startup_done,
     )
     .0;
-    if send_mode == 'I' {
+    if send_mode == 'I' && state.startup.is_some() {
+        discovered = state.startup_backoff_rate();
+    } else if send_mode == 'I' {
         discovered = connection_rate(
             send_dt.saturating_sub((rtt_ns as f64 * cc.startup_backoff_rtts) as u64),
             state.congestion_event_rate_upps,
@@ -13104,6 +13307,9 @@ impl LossEpisodes {
     }
 }
 
+#[cfg(test)]
+#[path = "startup_tests.rs"]
+mod startup_tests;
 #[cfg(test)]
 #[path = "replacement_tests.rs"]
 mod replacement_tests;

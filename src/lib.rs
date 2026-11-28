@@ -18,6 +18,7 @@
 mod crypto;
 mod encoding;
 mod ship;
+mod startup;
 mod wirehair;
 #[doc(hidden)]
 pub mod blake3 {
