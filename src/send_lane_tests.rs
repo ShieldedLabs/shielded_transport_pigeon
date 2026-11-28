@@ -32,7 +32,7 @@ fn boundary(
     let mut state = RingState::default();
     let addr = address(1);
     let peer = addr.connection_key();
-    assert!(state.connected(&port, addr, [1; 64]));
+    assert!(state.connected(&port, addr, [1; 64], MAGIC2_APP_CROSSLINK));
     assert!(matches!(app.try_recv(), Some(RingEvent::Connected { .. })));
     (port, app, state, peer)
 }
@@ -216,7 +216,7 @@ fn send_lane_active_limit_reclaimed_after_association_churn() {
         assert!(state.pending.is_empty());
         let addr = address(id);
         peer = addr.connection_key();
-        assert!(state.connected(&port, addr, [id; 64]));
+        assert!(state.connected(&port, addr, [id; 64], MAGIC2_APP_CROSSLINK));
         assert!(matches!(app.try_recv(), Some(RingEvent::Connected { .. })));
         assert_eq!(state.send_peers.len(), 1);
         assert_eq!(state.scan.len(), 1);
@@ -233,7 +233,7 @@ fn send_lane_unknown_invalid_and_preconnected_sends_allocate_nothing() {
     send(&mut app, peer, 0, 1001);
     let addr = address(101);
     let other = addr.connection_key();
-    assert!(state.connected(&port, addr, [101; 64]));
+    assert!(state.connected(&port, addr, [101; 64], MAGIC2_APP_CROSSLINK));
     send(&mut app, other, 0, 1); // Connected not consumed yet
     assert_eq!(
         port.native
@@ -254,7 +254,7 @@ fn send_lane_replacement_cancels_old_and_publishes_fresh_handle() {
     let (port, mut app, mut state, peer) = boundary(limits(10, 20), 2, 1);
     send(&mut app, peer, 0, 7);
     let old = state.send_peers[&peer].clone();
-    assert!(state.replaced(&port, address(1), [8; 64]));
+    assert!(state.replaced(&port, address(1), [8; 64], MAGIC2_APP_CROSSLINK));
     assert!(old.is_closed());
     assert_eq!(old.budget.bytes.load(Ordering::Relaxed), 0);
     assert_eq!(old.budget.pending.load(Ordering::Relaxed), 0);
@@ -324,7 +324,7 @@ fn send_lane_close_races_producer_without_leaking_or_consuming_twice() {
 fn send_lane_round_robin_cursor_survives_empty_and_blocked_scans() {
     let (port, _app, mut state, _peer) = boundary(limits(10, 100), 2, 64);
     for id in 2..5 {
-        assert!(state.connected(&port, address(id), [id; 64]));
+        assert!(state.connected(&port, address(id), [id; 64], MAGIC2_APP_CROSSLINK));
     }
     let mut seen = std::collections::HashSet::new();
     for _call in 0..(64 * 4) {
@@ -398,9 +398,9 @@ fn send_lane_pending_connected_keeps_handle_after_source_change() {
     );
     let mut state = RingState::default();
     let peer = address(1).connection_key();
-    assert!(state.connected(&port, address(1), [1; 64]));
+    assert!(state.connected(&port, address(1), [1; 64], MAGIC2_APP_CROSSLINK));
     assert!(matches!(app.try_recv(), Some(RingEvent::Connected { .. })));
-    assert!(state.replaced(&port, address(1), [2; 64]));
+    assert!(state.replaced(&port, address(1), [2; 64], MAGIC2_APP_CROSSLINK));
     assert_eq!(state.pending.len(), 1); // D(old) occupies ring; C(new) still pending
     let fresh = state.send_peers[&peer].clone();
     let mut refresh = LocalAddressRefresh::default();

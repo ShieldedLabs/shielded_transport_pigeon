@@ -31,49 +31,73 @@ pub fn crypto_string_from_connect_magic1(magic: u64) -> Option<&'static str> {
     }
 }
 pub const PROTOCOL_VERSION: u16 = 6;
-pub const MAGIC2_BLOCK_SIZE: usize = 1 + 32 * 8;
+pub const MAX_APPLICATION_PROTOCOLS: usize = 32;
+pub const MAGIC2_BLOCK_SIZE: usize = 1 + MAX_APPLICATION_PROTOCOLS * 8;
 const SERVER_HELLO_PAYLOAD_LEN: usize = 8;
 pub const MAGIC2_APP_CROSSLINK: u64 = 0x8944_4182_b302_528e;
-const SERVER_SUPPORTED_MAGIC2: &[u64] = &[MAGIC2_APP_CROSSLINK];
-pub fn build_magic2_client_block() -> [u8; MAGIC2_BLOCK_SIZE] {
+/// Cursus application discriminator. Generic STP still defaults to Crosslink.
+pub const MAGIC2_APP_CURSUS: u64 = 0xeb4c_b1b1_136a_9855;
+const DEFAULT_APPLICATION_PROTOCOLS: &[u64] = &[MAGIC2_APP_CROSSLINK];
+/// An application list must have 1..=32 distinct, nonzero IDs. Zero remains the
+/// invalid/unnegotiated discriminator; unused wire slots are also zero.
+pub fn validate_application_protocols(protocols: &[u64]) -> bool {
+    (1..=MAX_APPLICATION_PROTOCOLS).contains(&protocols.len())
+        && protocols
+            .iter()
+            .enumerate()
+            .all(|(i, id)| *id != 0 && !protocols[..i].contains(id))
+}
+/// Build the fixed-size offer in client preference order. Panics on invalid config.
+pub fn build_magic2_client_block_with_protocols(protocols: &[u64]) -> [u8; MAGIC2_BLOCK_SIZE] {
+    assert!(
+        validate_application_protocols(protocols),
+        "application_protocols must contain 1..=32 distinct nonzero IDs"
+    );
     let mut block = [0u8; MAGIC2_BLOCK_SIZE];
-    block[0] = 1;
-    store_u64(&mut block[1..9], MAGIC2_APP_CROSSLINK);
+    block[0] = protocols.len() as u8;
+    for (slot, id) in block[1..].chunks_exact_mut(8).zip(protocols) {
+        store_u64(slot, *id);
+    }
     block
 }
-pub fn negotiate_magic2(client_block: &[u8]) -> Option<u64> {
-    if client_block.len() != MAGIC2_BLOCK_SIZE {
+/// Legacy Crosslink-only offer; pumps use their owned application configuration.
+pub fn build_magic2_client_block() -> [u8; MAGIC2_BLOCK_SIZE] {
+    build_magic2_client_block_with_protocols(DEFAULT_APPLICATION_PROTOCOLS)
+}
+/// Choose the first client-offered ID supported locally, never server order.
+/// Invalid configuration or malformed offers (including duplicates) are rejected.
+pub fn negotiate_magic2_with_protocols(client_block: &[u8], protocols: &[u64]) -> Option<u64> {
+    if client_block.len() != MAGIC2_BLOCK_SIZE || !validate_application_protocols(protocols) {
         return None;
     }
     let count = client_block[0] as usize;
-    if count == 0 || count > 32 {
+    if count == 0 || count > MAX_APPLICATION_PROTOCOLS {
         return None;
     }
-    for i in count..32 {
-        let offset = 1 + i * 8;
-        if load_u64(&client_block[offset..offset + 8]) != 0 {
+    let mut offered = [0u64; MAX_APPLICATION_PROTOCOLS];
+    for (i, slot) in client_block[1..].chunks_exact(8).enumerate() {
+        offered[i] = load_u64(slot);
+        if i >= count && offered[i] != 0 {
             return None;
         }
     }
-    for i in 0..count {
-        let offset = 1 + i * 8;
-        let magic2 = load_u64(&client_block[offset..offset + 8]);
-        if SERVER_SUPPORTED_MAGIC2.contains(&magic2) {
-            return Some(magic2);
-        }
+    if !validate_application_protocols(&offered[..count]) {
+        return None;
     }
-    None
+    offered[..count]
+        .iter()
+        .copied()
+        .find(|id| protocols.contains(id))
+}
+pub fn negotiate_magic2(client_block: &[u8]) -> Option<u64> {
+    negotiate_magic2_with_protocols(client_block, DEFAULT_APPLICATION_PROTOCOLS)
+}
+/// Check a server choice against the exact configured offer.
+pub fn validate_magic2_with_protocols(magic2: u64, protocols: &[u64]) -> bool {
+    validate_application_protocols(protocols) && protocols.contains(&magic2)
 }
 pub fn validate_magic2(magic2: u64) -> bool {
-    let block = build_magic2_client_block();
-    let count = block[0] as usize;
-    for i in 0..count {
-        let offset = 1 + i * 8;
-        if load_u64(&block[offset..offset + 8]) == magic2 {
-            return true;
-        }
-    }
-    false
+    validate_magic2_with_protocols(magic2, DEFAULT_APPLICATION_PROTOCOLS)
 }
 pub const fn total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(
     magic: u64,
@@ -6570,11 +6594,34 @@ pub fn connect_to_endpoint(
     connection_receive_limit: usize,
     max_message_size: usize,
 ) {
+    connect_to_endpoint_with_protocols(
+        connections_map,
+        my_connect_keypair,
+        endpoint,
+        send_buffer_params,
+        send_queue_count,
+        budget,
+        connection_receive_limit,
+        max_message_size,
+        DEFAULT_APPLICATION_PROTOCOLS,
+    );
+}
+fn connect_to_endpoint_with_protocols(
+    connections_map: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
+    my_connect_keypair: &IdentityKeyPair,
+    endpoint: &STPAddress,
+    send_buffer_params: (u32, u32, u32),
+    send_queue_count: usize,
+    budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
+    connection_receive_limit: usize,
+    max_message_size: usize,
+    application_protocols: &[u64],
+) {
+    let magic2_block = build_magic2_client_block_with_protocols(application_protocols);
     let Some(receive_reservation) = budget.reserve(RECEIVE_CONNECTION_BYTES) else {
         return;
     };
     assert!(my_connect_keypair.magic1 == endpoint.magic1);
-    let magic2_block = build_magic2_client_block();
     let connection_state = if my_connect_keypair.magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
         let mut hello_packet_payload = vec![0u8; 6 + 32 + MAGIC2_BLOCK_SIZE];
         store_u48(&mut hello_packet_payload[0..6], my_connect_keypair.magic1);
@@ -7812,7 +7859,7 @@ impl RingState {
         ));
         Some((peer, association, queue))
     }
-    fn connected(&mut self, port: &Port, address: STPAddress, hash: [u8; 64]) -> bool {
+    fn connected(&mut self, port: &Port, address: STPAddress, hash: [u8; 64], magic2: u64) -> bool {
         let Some(n) = port.native.get() else {
             return true;
         };
@@ -7833,7 +7880,8 @@ impl RingState {
                 RingEvent::Connected {
                     peer,
                     address,
-                    handshake_hash: hash
+                    handshake_hash: hash,
+                    magic2,
                 },
                 Some(association)
             )
@@ -7843,7 +7891,7 @@ impl RingState {
         self.connects.remove(&peer);
         true
     }
-    fn replaced(&mut self, port: &Port, address: STPAddress, hash: [u8; 64]) -> bool {
+    fn replaced(&mut self, port: &Port, address: STPAddress, hash: [u8; 64], magic2: u64) -> bool {
         let Some(n) = port.native.get() else {
             return true;
         };
@@ -7868,6 +7916,7 @@ impl RingState {
                 peer,
                 address,
                 handshake_hash: hash,
+                magic2,
             },
             association: Some(fresh),
         });
@@ -8030,6 +8079,10 @@ pub(crate) struct CongestionPolicy {
 }
 #[derive(Debug, Clone)]
 pub struct NetworkThreadOptions {
+    /// Owned application IDs in client preference order, also the responder's
+    /// supported set. Must contain 1..=32 distinct nonzero IDs. Defaults to Crosslink.
+    /// Captured at construction and retained across replacements/source refreshes.
+    pub application_protocols: Vec<u64>,
     /// Local sending policy; Legacy preserves historical startup and pacing.
     pub startup_mode: StartupMode,
     /// Advisory network bytes/s for RttSeeded only. Zero means unknown; not a cap.
@@ -8048,6 +8101,7 @@ pub struct NetworkThreadOptions {
 impl Default for NetworkThreadOptions {
     fn default() -> Self {
         Self {
+            application_protocols: DEFAULT_APPLICATION_PROTOCOLS.to_vec(),
             startup_mode: StartupMode::Legacy,
             expected_send_bytes_per_second: 0,
             rings: RingConfig::default(),
@@ -8074,6 +8128,11 @@ pub(crate) fn new_reference_pump_with_options(
     max_message_size: usize,
     options: NetworkThreadOptions,
 ) -> (Pump, Endpoint) {
+    assert!(
+        validate_application_protocols(&options.application_protocols),
+        "application_protocols must contain 1..=32 distinct nonzero IDs"
+    );
+    let application_protocols = options.application_protocols;
     let new_connected = move |cipher, magic1, magic2, now| {
         let mut connection = new_connection_state_connected(cipher, magic1, magic2, now);
         if options.startup_mode == StartupMode::RttSeeded {
@@ -8325,7 +8384,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     && kp.public != address.key
                                             })
                                         {
-                                            connect_to_endpoint(
+                                            connect_to_endpoint_with_protocols(
                                                 &mut connections_map,
                                                 keypair,
                                                 &address,
@@ -8334,6 +8393,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 &receive_memory,
                                                 connection_receive_limit,
                                                 max_message_size,
+                                                &application_protocols,
                                             );
                                             if connections_map.contains_key(&peer) {
                                                 ring_state.connects.insert(peer, address);
@@ -8468,7 +8528,7 @@ pub(crate) fn new_reference_pump_with_options(
                         }
                         for keypair in &my_keypairs {
                             if w.magic1 == keypair.magic1 {
-                                connect_to_endpoint(
+                                connect_to_endpoint_with_protocols(
                                     &mut connections_map,
                                     keypair,
                                     w,
@@ -8477,6 +8537,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     &receive_memory,
                                     connection_receive_limit,
                                     max_message_size,
+                                    &application_protocols,
                                 );
                                 if connections_map.contains_key(&key) {
                                     refresh.retrying.insert(key);
@@ -8675,7 +8736,7 @@ pub(crate) fn new_reference_pump_with_options(
                         if budget.sampled(monotonic_clock_ns()) {
                             return Some(std::time::Instant::now());
                         }
-                        connect_to_endpoint(
+                        connect_to_endpoint_with_protocols(
                             &mut connections_map,
                             identity,
                             address,
@@ -8684,6 +8745,7 @@ pub(crate) fn new_reference_pump_with_options(
                             &receive_memory,
                             connection_receive_limit,
                             max_message_size,
+                            &application_protocols,
                         );
                         budget.progressed();
                         if let Some(conn) = connections_map.get_mut(&peer) {
@@ -8758,7 +8820,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             let magic2_block = &packet_memory_encrypted
                                                 [6 + 32..6 + 32 + MAGIC2_BLOCK_SIZE];
                                             let Some(chosen_magic2) =
-                                                negotiate_magic2(magic2_block)
+                                                negotiate_magic2_with_protocols(magic2_block, &application_protocols)
                                             else {
                                                 break;
                                             };
@@ -8881,8 +8943,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             if let Some(client_key) =
                                                 new_handshake.get_remote_static()
                                             {
-                                                let Some(chosen_magic2) = negotiate_magic2(
+                                                let Some(chosen_magic2) = negotiate_magic2_with_protocols(
                                                     &packet_memory_recv[..magic2_block_len],
+                                                    &application_protocols,
                                                 ) else {
                                                     break;
                                                 };
@@ -9081,6 +9144,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 ) else {
                                                     break 'conn;
                                                 };
+                                                let selected_magic2 = *magic2;
                                                 let new_state = new_connected(
                                                     Some(cipher.clone()),
                                                     *magic1,
@@ -9091,6 +9155,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     &thread_inner,
                                                     candidate.address(),
                                                     candidate.handshake_hash,
+                                                    selected_magic2,
                                                 ) {
                                                     break 'conn;
                                                 }
@@ -9121,7 +9186,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 let server_magic2 = load_u64(
                                                     &packet_memory_encrypted[6 + 32..6 + 32 + 8],
                                                 );
-                                                if !validate_magic2(server_magic2) {
+                                                if !validate_magic2_with_protocols(server_magic2, &application_protocols) {
                                                     break 'conn;
                                                 }
                                                 if VERBOSE {
@@ -9140,7 +9205,8 @@ pub(crate) fn new_reference_pump_with_options(
                                                 assert!(ring_state.connected(
                                                     &thread_inner,
                                                     existing_connection.address(),
-                                                    existing_connection.handshake_hash
+                                                    existing_connection.handshake_hash,
+                                                    server_magic2,
                                                 ));
                                             }
                                         }
@@ -9166,7 +9232,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 }
                                                 let server_magic2 =
                                                     load_u64(&packet_memory_recv[0..8]);
-                                                if !validate_magic2(server_magic2) {
+                                                if !validate_magic2_with_protocols(server_magic2, &application_protocols) {
                                                     break 'conn;
                                                 }
                                                 if VERBOSE {
@@ -9209,7 +9275,8 @@ pub(crate) fn new_reference_pump_with_options(
                                                 assert!(ring_state.connected(
                                                     &thread_inner,
                                                     existing_connection.address(),
-                                                    existing_connection.handshake_hash
+                                                    existing_connection.handshake_hash,
+                                                    server_magic2,
                                                 ));
                                             }
                                         }
@@ -9284,6 +9351,10 @@ pub(crate) fn new_reference_pump_with_options(
                                     &thread_inner,
                                     existing_connection.address(),
                                     existing_connection.handshake_hash,
+                                    match &existing_connection.connection_state {
+                                        ConnectionState::Connected(state) => state.magic2,
+                                        _ => unreachable!(),
+                                    },
                                 ) {
                                     break 'conn;
                                 }
@@ -13318,6 +13389,9 @@ impl LossEpisodes {
     }
 }
 
+#[cfg(test)]
+#[path = "magic2_tests.rs"]
+mod magic2_tests;
 #[cfg(test)]
 #[path = "startup_tests.rs"]
 mod startup_tests;

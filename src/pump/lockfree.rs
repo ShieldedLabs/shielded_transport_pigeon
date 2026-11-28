@@ -257,6 +257,8 @@ pub enum Event {
         peer: ConnectionKey,
         address: STPAddress,
         handshake_hash: [u8; 64],
+        /// Negotiated application protocol ID, bound to this association.
+        magic2: u64,
     },
     ConnectFailed {
         address: STPAddress,
