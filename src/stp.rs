@@ -5766,11 +5766,14 @@ impl ConnectionStateConnected {
             self.is_app_limited || self.outage.since_ns.is_some(),
         );
     }
-    fn startup_first_congestion(&mut self, now: u64, bootstrap: u64, cc: &CongestionPolicy) {
+    fn startup_first_congestion(&mut self, now: u64, bootstrap_ubps: u64, cc: &CongestionPolicy) {
         if !self.startup_active() || self.startup.as_ref().unwrap().rtt_ns == 0 {
             return;
         }
         update_connection_rtt(self, now, cc);
+        // One ACK can promote TU before delivering the first RTT/CE. Compare
+        // network-byte rates, not a pre-promotion packet rate with a new-TU seed.
+        let bootstrap = (bootstrap_ubps / network_charge(self.current_tu)).max(1);
         self.congestion_event_rate_upps = self.congestion_event_rate_upps.min(bootstrap);
         self.cc_startup_done = true;
         self.congestion_event_time_ns = now;
@@ -9385,7 +9388,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         state.stats.ack_packets_received += 1;
                                         let before_seed = state.startup.as_ref().map_or(0, |s| s.rtt_ns);
-                                        let bootstrap = congestion_discovery_rate(state, state.congestion_event_rate_upps, max_pps);
+                                        let bootstrap_ubps = congestion_discovery_rate(state, state.congestion_event_rate_upps, max_pps)
+                                            .saturating_mul(network_charge(state.current_tu));
                                         let mut delivered_network_bytes = 0u64;
                                         let mut RTT_acc = 0u64;
                                         let mut RTT_count = 0u64;
@@ -9674,7 +9678,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             }
                                         }
                                         if before_seed == 0 && (ecn_marked || ce_feedback) {
-                                            state.startup_first_congestion(timestamp_ns, bootstrap, &cc);
+                                            state.startup_first_congestion(timestamp_ns, bootstrap_ubps, &cc);
                                         }
                                         break 'conn;
                                     }

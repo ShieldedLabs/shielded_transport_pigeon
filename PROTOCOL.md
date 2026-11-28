@@ -1350,7 +1350,8 @@ literals; exhaustive literals must add these fields.
 - Accepted loss/CE/delay backs off one **active R0** before handing off to the
   existing normal controller and its actual-rate bound. A congested first sample
   may measure R0 but cannot increase the bootstrap anchor: it exits immediately
-  at min(seed, bootstrap), consumes the mark once, and normal CC applies beta.
+  at min(seed, bootstrap) in network-byte units, even if the same ACK changes TU;
+  it consumes the mark once, and normal CC applies beta.
   A real outage permanently retires this startup; resumption resets credit/time,
   preserves debt/R0, and uses normal CC at the conservative retained rate.
 

@@ -205,30 +205,45 @@ fn startup_congestion_handoff_uses_one_active_rtt_and_no_legacy_floor() {
 #[test]
 fn startup_first_congested_seed_never_jumps_or_cuts_twice() {
     for rtt in [2_000_000, 600_000_000] {
-        for cap in [None, Some(0), Some(10)] {
-            let mut s = fresh(cap, 0);
-            let bootstrap = local_rate_limit(RATE_FLOOR_UPPS, cap);
-            sample(&mut s, rtt, T0 + rtt);
-            s.ecn_congestion_received = true;
-            s.ecn_oldest_send_time = T0;
-            s.startup_first_congestion(T0 + rtt, bootstrap, &crate::ship::CC);
-            assert!(s.cc_startup_done);
-            assert!(!s.ecn_congestion_received);
-            assert_eq!(s.accepted_cc_events.len(), 1);
-            assert!(s.congestion_event_rate_upps <= bootstrap);
-            assert!(rate(&s, T0 + rtt) <= bootstrap);
-            assert_eq!(
-                s.delivery_growth.bound(u64::MAX),
-                s.congestion_event_rate_upps
-            );
-            assert!(!apply_ecn_congestion(
-                &mut s,
-                T0 + rtt + 1,
-                &crate::ship::CC,
-                cap
-            ));
-            s.startup_first_congestion(T0 + rtt + 1, bootstrap, &crate::ship::CC);
-            assert_eq!(s.accepted_cc_events.len(), 1);
+        for cap in [None, Some(0), Some(10), Some(u64::MAX)] {
+            for old_tu in [512, 9216] {
+                for new_tu in [512, 1204, 9216] {
+                    let mut s = fresh(cap, 0);
+                    s.apply_effective_tu(old_tu, T0 + 1);
+                    let bootstrap =
+                        congestion_discovery_rate(&s, s.congestion_event_rate_upps, cap)
+                            .saturating_mul(network_charge(old_tu));
+                    // A single ACK may promote or downshift TU before the first
+                    // RTT sample and its CE guard are processed.
+                    s.apply_effective_tu(new_tu, T0 + 2);
+                    sample(&mut s, rtt, T0 + rtt);
+                    s.ecn_congestion_received = true;
+                    s.ecn_oldest_send_time = T0;
+                    s.startup_first_congestion(T0 + rtt, bootstrap, &crate::ship::CC);
+                    let bound = (bootstrap / network_charge(new_tu)).max(1);
+                    assert!(s.cc_startup_done);
+                    assert!(!s.ecn_congestion_received);
+                    assert_eq!(s.accepted_cc_events.len(), 1);
+                    assert!(s.congestion_event_rate_upps <= bound);
+                    assert!(rate(&s, T0 + rtt) <= bound);
+                    assert!(
+                        s.congestion_event_rate_upps * network_charge(new_tu)
+                            <= bootstrap + network_charge(new_tu)
+                    ); // one-micropps quantization
+                    assert_eq!(
+                        s.delivery_growth.bound(u64::MAX),
+                        s.congestion_event_rate_upps
+                    );
+                    assert!(!apply_ecn_congestion(
+                        &mut s,
+                        T0 + rtt + 1,
+                        &crate::ship::CC,
+                        cap
+                    ));
+                    s.startup_first_congestion(T0 + rtt + 1, bootstrap, &crate::ship::CC);
+                    assert_eq!(s.accepted_cc_events.len(), 1);
+                }
+            }
         }
     }
 }

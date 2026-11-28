@@ -332,6 +332,93 @@ fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
 }
 
 #[test]
+fn startup_public_pump_first_ce_probe_preserves_bootstrap_network_rate() {
+    let port = free_port();
+    let p = new_pump_with_options(
+        vec![key(41)],
+        port,
+        None,
+        (100_000, 4096, 65536),
+        4096,
+        NetworkThreadOptions {
+            startup_mode: StartupMode::RttSeeded,
+            bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
+            ..Default::default()
+        },
+    );
+    let mut s = Server::with_pump(16, key(19), port, p);
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut input = [0; 10000];
+    let mut plain = [0; 10000];
+    let mut output = [0; 10000];
+    let mut marked_probe = false;
+    let mut observed = ConnectionStats::default();
+    while Instant::now() < until && observed.startup_rtt_ns == 0 {
+        drive(&mut s.pump, 1);
+        while let Ok((n, _)) = s.raw.recv_from(&mut input) {
+            // The first acknowledged packet is simultaneously the first RTT,
+            // a PMTU promotion and a CE event. Do not ACK bootstrap keepalives.
+            if marked_probe || n <= 512 {
+                continue;
+            }
+            let wire = load_u32(&input[2..6]);
+            let seq = (wire & 0x7fff_ffff) as u64;
+            let size = s
+                .old
+                .open(
+                    seq,
+                    wire >> 31,
+                    &input[..6],
+                    &input[6..n],
+                    &mut plain,
+                    monotonic_clock_ns(),
+                )
+                .unwrap();
+            assert!(plain[..size].iter().all(|&b| b == 0xff));
+            let ack = crate::ack::BitmapAck {
+                highest: seq,
+                receipt_base: seq,
+                sample_seq: seq,
+                sample_udp_payload_bytes: n as u16,
+                delay_us: 0,
+                ce_count: 1,
+                bitmap: [0; 15],
+            }
+            .encode();
+            let mut cipher = Some(s.old.clone());
+            let len = seal_connected_packet(
+                &mut cipher,
+                load_u16(&s.client.public[..2]) << 1,
+                crate::sequence::ACK_SPACE,
+                &ack,
+                &mut output,
+                monotonic_clock_ns(),
+            )
+            .unwrap();
+            s.old = cipher.unwrap();
+            s.raw.send_to(&output[..len], s.addr).unwrap();
+            marked_probe = true;
+        }
+        s.app.request_protocol_stats();
+        drive(&mut s.pump, 1);
+        if let Some(snapshot) = s.app.try_protocol_stats() {
+            if let Some((_, stats)) = snapshot.connection_stats.first() {
+                observed = *stats;
+            }
+        }
+    }
+    assert!(marked_probe && observed.startup_rtt_ns > 0);
+    assert!(observed.udp_payload_tu > 512);
+    let network_rate = observed.cc_rate_upps * network_charge(observed.udp_payload_tu);
+    let bootstrap = crate::ship::CC.initial_rate_upps * network_charge(512);
+    assert!(
+        network_rate <= bootstrap,
+        "congested first probe increased network rate: {network_rate} > {bootstrap}, TU={}",
+        observed.udp_payload_tu
+    );
+}
+
+#[test]
 fn startup_public_pump_ordinary_receipts_advance_delivered_work() {
     let port = free_port();
     let p = new_pump_with_options(
