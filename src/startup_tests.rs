@@ -449,3 +449,131 @@ fn delivery_allowance_saturates_and_caps_for_both_windows() {
         assert_eq!(g.shadow.ceiling_upps, MAX_CC_RATE_UPPS);
     }
 }
+/// Two closed measured windows at allowance 4: nontrivial fresh and shadow
+/// ceilings, history (`previous_*`) and a retained `last_rate_upps`.
+fn retained_growth(rtt: u64) -> DeliveryGrowth {
+    let mut g = DeliveryGrowth::new(T0, 1);
+    g.acknowledged_samples(T0 + 10 * rtt, (1000, 0), (800, 0), rtt, 1, 4);
+    g.acknowledged_samples(T0 + 20 * rtt, (500, 0), (900, 0), rtt, 1, 4);
+    let fresh = rate_mul_div(1500, 1_000_000_000_000_000, 20 * rtt);
+    let shadow = rate_mul_div(1700, 1_000_000_000_000_000, 20 * rtt);
+    assert_eq!(g.fresh.ceiling_upps, fresh * 4);
+    assert_eq!(g.shadow.ceiling_upps, shadow * 4);
+    assert_eq!(g.fresh.previous_packets, 500);
+    assert_eq!(g.shadow.previous_packets, 900);
+    g.limit(fresh * 3);
+    g
+}
+#[test]
+fn accepted_congestion_exit_retains_k4_evidence_then_fresh_k2_replaces_it() {
+    let rtt = 100_000_000;
+    // No RTT seed yet: startup_first_congestion declines and the ordinary
+    // accepted ECN cut (which does not reset delivery evidence) ends startup.
+    let mut s = fresh(None, 0);
+    s.delivery_growth = retained_growth(rtt);
+    let (fc, sc) = (s.delivery_growth.fresh.ceiling_upps, s.delivery_growth.shadow.ceiling_upps);
+    let last = s.delivery_growth.last_rate_upps;
+    let (fp, sp) = (s.delivery_growth.fresh.previous_packets, s.delivery_growth.shadow.previous_packets);
+    assert!(fc > 0 && sc > fc && last > 0);
+    assert_eq!(s.delivery_allowance(), 4);
+    s.ecn_congestion_received = true;
+    s.ecn_oldest_send_time = T0 + 100_000_000_000; // past the guard for any RTT_mean
+    assert!(apply_ecn_congestion(&mut s, T0 + 100_000_000_001, &crate::ship::CC, None));
+    assert!(s.cc_startup_done);
+    assert_eq!(s.delivery_allowance(), 2);
+    // The cut itself must not rewrite stored windows, history or last rate.
+    assert_eq!(s.delivery_growth.fresh.ceiling_upps, fc);
+    assert_eq!(s.delivery_growth.shadow.ceiling_upps, sc);
+    assert_eq!(s.delivery_growth.fresh.previous_packets, fp);
+    assert_eq!(s.delivery_growth.shadow.previous_packets, sp);
+    assert_eq!(s.delivery_growth.last_rate_upps, last);
+    assert_eq!(s.delivery_growth.ceiling(), sc);
+    assert_eq!(s.delivery_growth.bound(u64::MAX), sc.max(last));
+    // Fresh evidence after exit closes both windows with k = 2 and replaces
+    // (not max-merges) the old k = 4 ceilings.
+    let now = T0 + 41 * rtt;
+    let k = s.delivery_allowance();
+    s.delivery_growth.acknowledged_samples(now, (300, 0), (400, 0), rtt, 1, k);
+    let g = &s.delivery_growth;
+    let elapsed = |start: u64, prev: u64| (now - start).saturating_add(prev);
+    let want = |pk: u64, prev: u64, cov: u64| {
+        rate_mul_div(pk + prev, 1_000_000_000_000_000, cov).max(1) * 2
+    };
+    assert_eq!(g.fresh.ceiling_upps, want(300, fp, elapsed(T0 + 20 * rtt, 10 * rtt)));
+    assert_eq!(g.shadow.ceiling_upps, want(400, sp, elapsed(T0 + 20 * rtt, 10 * rtt)));
+    assert!(g.fresh.ceiling_upps < fc && g.shadow.ceiling_upps < sc);
+    assert_eq!(g.last_rate_upps, last); // only limit() moves it
+}
+#[test]
+fn k2_after_exit_empty_partial_and_full_windows() {
+    let rtt = 100_000_000;
+    let mut s = fresh(None, 0);
+    s.delivery_growth = retained_growth(rtt);
+    let (fc, sc) = (s.delivery_growth.fresh.ceiling_upps, s.delivery_growth.shadow.ceiling_upps);
+    s.cc_startup_done = true;
+    let t = T0 + 20 * rtt; // both windows restart here
+    // Empty evidence: nothing changes, not even the window start.
+    s.delivery_growth.acknowledged_samples(t + 50 * rtt, (0, 0), (0, 0), rtt, 1, 2);
+    assert_eq!(s.delivery_growth.fresh.ceiling_upps, fc);
+    assert_eq!(s.delivery_growth.shadow.start_ns, t);
+    // Partial window (span < feedback): evidence is added but a ceiling can
+    // only rise (max-merge), never be lowered by the k = 2 multiplier.
+    let part = t + 1_000_000;
+    s.delivery_growth.acknowledged_samples(part, (1, 0), (1, 0), rtt, 1, 2);
+    assert_eq!(s.delivery_growth.fresh.ceiling_upps, fc);
+    assert_eq!(s.delivery_growth.shadow.ceiling_upps, sc);
+    assert_eq!(s.delivery_growth.fresh.start_ns, t);
+    // Full window: replaced by measured * 2 for fresh and shadow separately.
+    let now = t + 10 * rtt;
+    s.delivery_growth.acknowledged_samples(now, (700, 0), (50, 0), rtt, 1, 2);
+    let g = &s.delivery_growth;
+    let cov = 20 * rtt;
+    assert_eq!(g.fresh.ceiling_upps, rate_mul_div(500 + 700 + 1, 1_000_000_000_000_000, cov) * 2);
+    assert_eq!(g.shadow.ceiling_upps, rate_mul_div(900 + 50 + 1, 1_000_000_000_000_000, cov) * 2);
+    assert_ne!(g.fresh.ceiling_upps, g.shadow.ceiling_upps);
+}
+#[test]
+fn delivery_evidence_boundaries_zero_feedback_floor_overflow_and_measured_cap() {
+    let rtt = 100_000_000;
+    let feedback = rtt + crate::ship::ACK.max_delay_us as u64 * 1000;
+    for k in [2, 4] {
+        // Zero packets: no mutation, no window close.
+        let mut e = DeliveryEvidence::new(T0, 7);
+        assert!(!e.acknowledged(T0 + 100 * feedback, 0, 0, rtt, 1, k));
+        assert_eq!((e.ceiling_upps, e.packets, e.start_ns), (7, 0, T0));
+        // One ns short of feedback: open, floor*k merged, no measured ceiling.
+        let mut e = DeliveryEvidence::new(T0, 0);
+        assert!(!e.acknowledged(T0 + feedback - 1, 1000, 0, rtt, 5, k));
+        assert_eq!((e.ceiling_upps, e.start_ns, e.packets), (5 * k, T0, 1000));
+        // Exactly feedback: closes, measured over `feedback`.
+        let mut e = DeliveryEvidence::new(T0, 0);
+        assert!(e.acknowledged(T0 + feedback, 1000, 0, rtt, 5, k));
+        let rate = rate_mul_div(1000, 1_000_000_000_000_000, feedback);
+        assert_eq!(e.ceiling_upps, rate * k);
+        assert_eq!((e.start_ns, e.packets, e.previous_packets), (T0 + feedback, 0, 1000));
+        // A large ack latency lengthens the feedback requirement.
+        let mut e = DeliveryEvidence::new(T0, 0);
+        let lat = 3 * feedback;
+        assert!(!e.acknowledged(T0 + 2 * feedback, 10, lat, rtt, 1, k));
+        assert!(e.acknowledged(T0 + lat, 10, lat, rtt, 1, k));
+        // Measured rate below the floor: floor * k wins.
+        let mut e = DeliveryEvidence::new(T0, 0);
+        assert!(e.acknowledged(T0 + feedback, 1, 0, rtt, 1_000_000_000, k));
+        assert_eq!(e.ceiling_upps, 1_000_000_000 * k);
+        // Floor overflow saturates (open window) and a closed window is capped.
+        let mut e = DeliveryEvidence::new(T0, 0);
+        assert!(!e.acknowledged(T0 + 1, 1, 0, rtt, u64::MAX, k));
+        assert_eq!(e.ceiling_upps, u64::MAX);
+        let mut e = DeliveryEvidence::new(T0, 0);
+        assert!(e.acknowledged(T0 + feedback, 1, 0, rtt, u64::MAX, k));
+        assert_eq!(e.ceiling_upps, MAX_CC_RATE_UPPS);
+        // Measured rate times k saturates at the cap, not at u64::MAX.
+        let mut e = DeliveryEvidence::new(T0, 0);
+        assert!(e.acknowledged(T0 + feedback, u64::MAX, 0, rtt, 1, k));
+        assert_eq!(e.ceiling_upps, MAX_CC_RATE_UPPS);
+        // Just under the cap before multiplying still clamps after it.
+        let mut e = DeliveryEvidence::new(T0, 0);
+        assert!(e.acknowledged(T0 + feedback, 1, 0, rtt, MAX_CC_RATE_UPPS / k + 1, k));
+        assert_eq!(e.ceiling_upps, MAX_CC_RATE_UPPS);
+    }
+}

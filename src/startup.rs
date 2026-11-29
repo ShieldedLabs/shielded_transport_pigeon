@@ -176,6 +176,11 @@ mod tests {
                     assert!(rate <= byte_rate(seed, rtt, p, 0));
                     if tick >= 100 {
                         let old = byte_rate(seed, rtt, p - rtt, hint);
+                        // Finite-float slack, not a weakened bound: the 4x growth cap
+                        // holds exactly in reals; f64 exp/ln rounding is relative
+                        // (old / 1e12) and each u64 truncation of the two samples
+                        // plus the 4x multiply adds under one unit, so +5 absolute
+                        // is the necessary integer allowance for small rates.
                         assert!(rate <= old.saturating_mul(4).saturating_add(old / 1_000_000_000_000 + 5));
                     }
                     prev = rate;
@@ -192,7 +197,7 @@ mod tests {
                     byte_rate(seed, rtt, p, hint),
                     byte_rate(seed, rtt, p + d, hint),
                 );
-                assert!((m - l).abs_diff(r - m) <= (m / 100_000_000).max(3_000_000));
+                assert!((m - l).abs_diff(r - m) <= (m / 1_000_000_000).max(300_000));
             }
             let after = (rtt as f64 * (start + width)) as u64;
             let end = byte_rate(seed, rtt, after, hint);
