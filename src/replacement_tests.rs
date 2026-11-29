@@ -222,7 +222,7 @@ fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
             4096,
             NetworkThreadOptions {
                 startup_mode: mode,
-                expected_send_bytes_per_second: 1_000_000,
+                expected_send_bytes_per_second: Some(1_000_000),
                 bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
                 ..Default::default()
             },
@@ -429,7 +429,7 @@ fn startup_public_pump_ordinary_receipts_advance_delivered_work() {
         65536,
         NetworkThreadOptions {
             startup_mode: StartupMode::RttSeeded,
-            expected_send_bytes_per_second: 1_000_000,
+            expected_send_bytes_per_second: Some(1_000_000),
             bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
             ..Default::default()
         },

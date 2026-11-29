@@ -1303,9 +1303,11 @@ ECN event restores beta = 0.8.
 
 `NetworkThreadOptions.startup_mode = StartupMode::RttSeeded` opts in for every
 new sending association on that pump, including replacements/reconnects.
-`expected_send_bytes_per_second` is a local advisory **network** byte rate (zero
-means unknown); it is ignored in Legacy. Neither option is transmitted. Both
-fields default to Legacy/zero; the existing low-level connected constructor
+`expected_send_bytes_per_second` is an `Option<u64>` local advisory **network**
+byte rate (including 48 B IPv6+UDP overhead per packet; a shoulder, not a cap).
+`None` (default) resolves at construction to 131072000 B/s (125 MiB/s); `Some(0)`
+means explicitly unknown (no shoulder); it is ignored in Legacy. Neither option is
+transmitted. The fields default to Legacy/`None`; the existing low-level connected constructor
 continues to construct Legacy state. Use `..Default::default()` in options
 literals; exhaustive literals must add these fields.
 

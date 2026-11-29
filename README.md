@@ -167,8 +167,10 @@ use shielded_transport_pigeon::stp::{NetworkThreadOptions, StartupMode};
 
 let options = NetworkThreadOptions {
     startup_mode: StartupMode::RttSeeded,
-    // Advisory NETWORK bytes/s; 0 means unknown, not an application-data cap.
-    expected_send_bytes_per_second: 1_000_000,
+    // Advisory NETWORK bytes/s (incl. 48 B IPv6+UDP overhead per packet); a
+    // shoulder hint, not an application-data cap. None (default) = 131_072_000
+    // (125 MiB/s); Some(0) = explicitly unknown, no shoulder. Legacy ignores it.
+    expected_send_bytes_per_second: Some(1_000_000),
     ..Default::default()
 };
 ```

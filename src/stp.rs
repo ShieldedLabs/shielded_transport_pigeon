@@ -9,7 +9,7 @@
 #[cfg(feature = "research_budget_diagnostic")]
 use crate::budget_diagnostic as diag;
 use crate::{blake3, helpers::noise as snow};
-pub use crate::startup::StartupMode;
+pub use crate::startup::{DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND, StartupMode};
 use crate::startup::network_charge;
 use std::collections::{HashMap, VecDeque};
 // magic1 dispatches an entire handshake/address-material interpretation, not just a hash/cipher suite. The current
@@ -8085,8 +8085,11 @@ pub struct NetworkThreadOptions {
     pub application_protocols: Vec<u64>,
     /// Local sending policy; Legacy preserves historical startup and pacing.
     pub startup_mode: StartupMode,
-    /// Advisory network bytes/s for RttSeeded only. Zero means unknown; not a cap.
-    pub expected_send_bytes_per_second: u64,
+    /// Advisory network bytes/s (including 48 B IPv6+UDP overhead) for RttSeeded
+    /// only; ignored in Legacy. `None` resolves at construction to
+    /// `DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND` (131_072_000 = 125 MiB/s);
+    /// `Some(0)` is explicitly unknown (no shoulder). A shoulder hint, not a cap.
+    pub expected_send_bytes_per_second: Option<u64>,
     pub rings: RingConfig,
     pub send_queue: SendQueueConfig,
     pub send_queue_count: usize,
@@ -8103,7 +8106,7 @@ impl Default for NetworkThreadOptions {
         Self {
             application_protocols: DEFAULT_APPLICATION_PROTOCOLS.to_vec(),
             startup_mode: StartupMode::Legacy,
-            expected_send_bytes_per_second: 0,
+            expected_send_bytes_per_second: None,
             rings: RingConfig::default(),
             send_queue: SendQueueConfig::default(),
             send_queue_count: 1,
@@ -8116,6 +8119,27 @@ impl Default for NetworkThreadOptions {
             budget_diagnostic: false,
         }
     }
+}
+/// Construction path for every new sending association of a pump: resolves the
+/// optional startup hint (`None` -> default, `Some(n)` -> n, including 0).
+pub(crate) fn new_connected_with_startup(
+    mode: StartupMode,
+    expected_send_bytes_per_second: Option<u64>,
+    max_pps: Option<u64>,
+    cipher: Option<ConnectionCipherTriplet>,
+    magic1: u64,
+    magic2: u64,
+    now: u64,
+) -> ConnectionState {
+    let mut connection = new_connection_state_connected(cipher, magic1, magic2, now);
+    if mode == StartupMode::RttSeeded {
+        if let ConnectionState::Connected(state) = &mut connection {
+            let hint = expected_send_bytes_per_second
+                .unwrap_or(DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND);
+            state.startup = Some(crate::startup::Startup::new(now, hint, max_pps));
+        }
+    }
+    connection
 }
 /// `max_message_size` is required local application configuration in both directions, clamped to 1 GiB. Oversized
 /// submissions return in `send_unreliable_oversized`. Both applications must configure compatible limits; no
@@ -8133,14 +8157,18 @@ pub(crate) fn new_reference_pump_with_options(
         "application_protocols must contain 1..=32 distinct nonzero IDs"
     );
     let application_protocols = options.application_protocols;
+    let startup_mode = options.startup_mode;
+    let expected_send_bytes_per_second = options.expected_send_bytes_per_second;
     let new_connected = move |cipher, magic1, magic2, now| {
-        let mut connection = new_connection_state_connected(cipher, magic1, magic2, now);
-        if options.startup_mode == StartupMode::RttSeeded {
-            if let ConnectionState::Connected(state) = &mut connection {
-                state.startup = Some(crate::startup::Startup::new(now, options.expected_send_bytes_per_second, max_pps));
-            }
-        }
-        connection
+        new_connected_with_startup(
+            startup_mode,
+            expected_send_bytes_per_second,
+            max_pps,
+            cipher,
+            magic1,
+            magic2,
+            now,
+        )
     };
     let bind_ip = options.bind_ip;
     let send_queue_count = options.send_queue_count;

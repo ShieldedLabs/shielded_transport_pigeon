@@ -11,6 +11,11 @@ pub enum StartupMode {
     RttSeeded,
 }
 
+/// Default advisory startup hint: 125 MiB/s (131_072_000 network bytes/s),
+/// used when `NetworkThreadOptions::expected_send_bytes_per_second` is `None`.
+/// `Some(0)` is distinct: explicitly unknown, no shoulder.
+pub const DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND: u64 = 125 * 1024 * 1024;
+
 pub(crate) fn network_charge(tu: u64) -> u64 {
     tu.saturating_add(48) // IPv6 + UDP; conservatively overcharges IPv4.
 }

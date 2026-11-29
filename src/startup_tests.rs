@@ -41,7 +41,8 @@ fn commit(
 fn startup_legacy_default_and_entire_curve_unchanged() {
     let options = NetworkThreadOptions::default();
     assert_eq!(options.startup_mode, StartupMode::Legacy);
-    assert_eq!(options.expected_send_bytes_per_second, 0);
+    assert_eq!(options.expected_send_bytes_per_second, None);
+    assert_eq!(DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND, 131_072_000);
     let mut s = fresh(None, u64::MAX);
     s.startup = None;
     s.startup_sample(2_000_000, T0 + 2_000_000);
@@ -387,4 +388,22 @@ fn startup_outage_reset_keeps_debt_and_retires_seed_permanently() {
     );
     s.startup_sample(100_000, T0 + 9_000_000_000);
     assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 600_000_000);
+}
+#[test]
+fn startup_hint_resolves_at_construction() {
+    let hint = |mode, opt| {
+        let ConnectionState::Connected(s) =
+            new_connected_with_startup(mode, opt, Some(7), None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T0)
+        else {
+            unreachable!()
+        };
+        s.startup.map(|st| (st.hint, st.max_pps))
+    };
+    let seeded = StartupMode::RttSeeded;
+    assert_eq!(hint(seeded, None), Some((131_072_000, Some(7))));
+    assert_eq!(hint(seeded, Some(0)), Some((0, Some(7))));
+    assert_eq!(hint(seeded, Some(1_000_000)), Some((1_000_000, Some(7))));
+    for o in [None, Some(0), Some(5)] {
+        assert!(hint(StartupMode::Legacy, o).is_none());
+    }
 }
