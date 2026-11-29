@@ -31,17 +31,22 @@ fn mul_div(a: u64, b: u64, divisor: u64) -> u64 {
     (a as u128 * b as u128 / divisor as u128).min(u64::MAX as u128) as u64
 }
 
+const STARTUP_GROWTH: f64 = 4.0;
+
 pub(crate) fn byte_rate(seed: u64, rtt: u64, progress: u64, hint: u64) -> u64 {
     if seed == 0 || rtt == 0 {
         return seed;
     }
     let x = progress as f64 / rtt as f64;
-    let growth = 1.5f64.ln();
+    let growth = STARTUP_GROWTH.ln();
+    // Shoulder width stays coupled to the former 1.5 curve: 8*ln(1.5)/ln(4).
+    let width = 8.0 * 1.5f64.ln() / growth;
+    let delay = width / 2.0;
     let mut age = x;
     if hint != 0 && hint as f64 > seed as f64 / 1_000_000.0 {
-        let start = ((hint as f64 * 1_000_000.0 / seed as f64).ln() / growth - 2.0).max(0.0);
-        let u = ((x - start) / 8.0).clamp(0.0, 1.0);
-        age -= 4.0 * u * u * (3.0 - 2.0 * u);
+        let start = ((hint as f64 * 1_000_000.0 / seed as f64).ln() / growth - width / 4.0).max(0.0);
+        let u = ((x - start) / width).clamp(0.0, 1.0);
+        age -= delay * u * u * (3.0 - 2.0 * u);
     }
     (seed as f64 * (growth * age).min(40.0).exp()) as u64
 }
@@ -171,15 +176,17 @@ mod tests {
                     assert!(rate <= byte_rate(seed, rtt, p, 0));
                     if tick >= 100 {
                         let old = byte_rate(seed, rtt, p - rtt, hint);
-                        assert!(rate <= old + old / 2 + old / 1_000_000_000_000 + 2);
+                        assert!(rate <= old.saturating_mul(4).saturating_add(old / 1_000_000_000_000 + 5));
                     }
                     prev = rate;
                 }
             }
-            let hint = mul_div(seed, 6561, 256_000_000);
-            for join in [6, 14] {
-                let p = rtt * join;
-                let d = rtt / 10000;
+            let width = 8.0 * 1.5f64.ln() / 4f64.ln();
+            let start = 6.0 - width / 4.0;
+            let hint = mul_div(seed, 4096, 1_000_000); // 4^6 x seed
+            for join in [start, start + width] {
+                let p = (rtt as f64 * join) as u64;
+                let d = rtt / 100_000;
                 let (l, m, r) = (
                     byte_rate(seed, rtt, p - d, hint),
                     byte_rate(seed, rtt, p, hint),
@@ -187,8 +194,10 @@ mod tests {
                 );
                 assert!((m - l).abs_diff(r - m) <= (m / 100_000_000).max(3_000_000));
             }
-            let end = byte_rate(seed, rtt, 14 * rtt, hint);
-            assert!(byte_rate(seed, rtt, 15 * rtt, hint).abs_diff(end + end / 2) <= 3_000_000);
+            let after = (rtt as f64 * (start + width)) as u64;
+            let end = byte_rate(seed, rtt, after, hint);
+            let next = byte_rate(seed, rtt, after + rtt, hint);
+            assert!(next.abs_diff(end.saturating_mul(4)) <= (end / 100_000_000).max(3_000_000));
         }
         assert_eq!(seed(0), 0);
         assert_eq!(seed(6_553_500_000), 0);

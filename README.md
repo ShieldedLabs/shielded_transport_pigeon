@@ -177,7 +177,7 @@ let options = NetworkThreadOptions {
 
 The first usable transport RTT seeds a 11680-byte/RTT network rate. Unique DATA
 receipts, not wall-clock idle time, grow startup through a finite cautious shoulder
-near the hint; existing delivery ceilings still apply. Ordinary DATA reserves
+near the hint; existing delivery ceilings still apply (evidence allowance 4x during startup, 2x afterwards). Ordinary DATA reserves
 current TU+48 bytes even when trimmed, with byte credit and bounded maintenance
 debt. ACKs/probes remain live, so this is not a strict total-traffic bandwidth cap.
 Congestion/outage hands off to normal CC; no crypto, wire or FEC-policy change.

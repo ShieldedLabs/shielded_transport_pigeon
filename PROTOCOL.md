@@ -1321,14 +1321,14 @@ literals; exhaustive literals must add these fields.
   capped seed in micro-bytes/s. R0 is never reseeded by later RTT changes.
   Installing the seed immediately discards old pacing credit and elapsed time,
   even at the same service timestamp, but not already incurred debt.
-- Let x = delivered-work active time / R0 and g = ln(1.5). With no useful hint,
+- Let x = delivered-work active time / R0 and g = ln(4). With no useful hint,
   rate = seed × exp(g × x). For a hint H above the seed bytes/s, let
-  `start = max(ln(H / seed_bytes_per_second) / g - 2, 0)`,
-  `u = clamp((x - start) / 8, 0, 1)` and
-  `age = x - 4*u*u*(3 - 2*u)`; use seed × exp(g × age).
-  A hint at/below the seed is ignored. The smooth eight-R0 shoulder slows growth
+  `w = 8*ln(1.5)/ln(4)` (about 2.340), `start = max(ln(H / seed_bytes_per_second) / g - w/4, 0)`,
+  `u = clamp((x - start) / w, 0, 1)` and
+  `age = x - (w/2)*u*u*(3 - 2*u)`; use seed × exp(g × age).
+  A hint at/below the seed is ignored. The smooth w-R0 shoulder slows growth
   to as little as one quarter its logarithmic slope, then restores the original
-  slope after a permanent four-R0 lag. It is not a rate cap or a congestion event.
+  slope after a permanent w/2-R0 lag. It is not a rate cap or a congestion event.
   Exponents saturate at 40 and integer arithmetic saturates rather than wrapping.
 - Only unique positive ordinary DATA receipts (including FEC/repair/duplication)
   from the current delivery epoch earn active time. Their actual recorded UDP
@@ -1336,7 +1336,10 @@ literals; exhaustive literals must add these fields.
   Per ACK, advance by at most `min(elapsed_backlogged_time, R0,
   delivered_network_bytes / current_nominal_network_byte_rate)`. ACK compression,
   replay, maintenance receipts, idle and outage cannot manufacture growth.
-  Existing fresh/shadow delivery-backed ceilings remain an outer rate limit.
+  Existing fresh/shadow delivery-backed ceilings remain an outer rate limit. While
+  RTT-seeded startup is active (not yet handed off) the delivery-evidence
+  allowance (floor and measured-rate multiplier) is 4; Legacy and post-startup
+  use 2. Stored ceilings persist across handoff and are not reset.
 - Ordinary DATA attempts reserve a **full current TU +48** byte slot even when
   trimmed; a larger retained packet reserves its larger actual size. This counts
   all FEC/repair/duplicate packets and local UDP errors, not just useful payload.

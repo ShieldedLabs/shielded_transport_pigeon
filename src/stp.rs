@@ -5733,6 +5733,11 @@ impl ConnectionStateConnected {
     fn startup_active(&self) -> bool {
         self.startup.is_some() && !self.cc_startup_done
     }
+    /// Delivery-evidence ceiling multiplier: 4 only while RTT-seeded startup is
+    /// active, otherwise 2 (legacy and post-startup).
+    fn delivery_allowance(&self) -> u64 {
+        if self.startup_active() { 4 } else { 2 }
+    }
     fn rate_floor(&self, cc: &CongestionPolicy) -> u64 {
         if self.startup.is_some() {
             1
@@ -9662,6 +9667,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             (shadow_acked_data, shadow_latency_ns),
                                             state.RTT_mean as u64 * 100_000,
                                             if state.startup.is_some() { 1 } else { cc.rate_floor_upps },
+                                            state.delivery_allowance(),
                                         );
                                         state.startup_delivered(timestamp_ns, delivered_network_bytes);
                                         if data_ack_progress {
@@ -13154,11 +13160,12 @@ impl DeliveryEvidence {
         latency_ns: u64,
         rtt_ns: u64,
         floor: u64,
+        allowance: u64,
     ) -> bool {
         if packets == 0 {
             return false;
         }
-        self.ceiling_upps = self.ceiling_upps.max(floor.saturating_mul(2));
+        self.ceiling_upps = self.ceiling_upps.max(floor.saturating_mul(allowance));
         self.packets = self.packets.saturating_add(packets);
         self.latency_ns = self.latency_ns.max(latency_ns);
         self.oldest_send_ns = self.oldest_send_ns.min(now.saturating_sub(latency_ns));
@@ -13172,7 +13179,7 @@ impl DeliveryEvidence {
         if elapsed >= feedback && (self.previous_packets != 0 || span >= feedback) {
             let delivered = self.packets.saturating_add(self.previous_packets);
             let rate = rate_mul_div(delivered, 1_000_000_000_000_000, elapsed);
-            let ceiling = rate.max(floor).saturating_mul(2).min(MAX_CC_RATE_UPPS);
+            let ceiling = rate.max(floor).saturating_mul(allowance).min(MAX_CC_RATE_UPPS);
             self.ceiling_upps = if span < feedback {
                 self.ceiling_upps.max(ceiling)
             } else {
@@ -13235,16 +13242,17 @@ impl DeliveryGrowth {
         shadow: (u64, u64),
         rtt_ns: u64,
         floor: u64,
+        allowance: u64,
     ) {
         let start = self.fresh.start_ns;
         if self
             .fresh
-            .acknowledged(now, fresh.0, fresh.1, rtt_ns, floor)
+            .acknowledged(now, fresh.0, fresh.1, rtt_ns, floor, allowance)
         {
             self.receipt_not_before_ns = start;
         }
         self.shadow
-            .acknowledged(now, shadow.0, shadow.1, rtt_ns, floor);
+            .acknowledged(now, shadow.0, shadow.1, rtt_ns, floor, allowance);
     }
     fn ceiling(&self) -> u64 {
         self.fresh.ceiling_upps.max(self.shadow.ceiling_upps)

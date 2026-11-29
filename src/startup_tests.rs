@@ -169,7 +169,7 @@ fn startup_congestion_handoff_uses_one_active_rtt_and_no_legacy_floor() {
         let mut s = fresh(None, 0);
         let rtt = 600_000_000;
         sample(&mut s, rtt, T0 + rtt);
-        s.startup.as_mut().unwrap().progress_ns = 3 * rtt;
+        s.startup.as_mut().unwrap().progress_ns = 3 * rtt / 2;
         s.stats.cc_rate_upps = rate(&s, T0 + rtt);
         let expected = s.startup_backoff_rate();
         let sent = T0 + 2 * rtt;
@@ -299,7 +299,7 @@ fn startup_capped_tu_promotion_discards_hidden_progress() {
             let progress = s.startup.as_ref().unwrap().progress_ns;
             assert!(progress < 32 * rtt);
             let next = s.startup_rate(Some(progress + rtt)) * 1500;
-            assert!(next > after && next <= after + after / 2 + 3000);
+            assert!(next > after && next <= after.saturating_mul(4) + 3000);
         }
     }
 }
@@ -406,4 +406,32 @@ fn startup_hint_resolves_at_construction() {
     for o in [None, Some(0), Some(5)] {
         assert!(hint(StartupMode::Legacy, o).is_none());
     }
+}
+#[test]
+fn delivery_evidence_allowance_is_four_only_during_active_rtt_seeded_startup() {
+    let ConnectionState::Connected(mut legacy) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T0)
+    else {
+        unreachable!()
+    };
+    let mut seeded = fresh(None, 0);
+    assert_eq!(legacy.delivery_allowance(), 2);
+    assert_eq!(seeded.delivery_allowance(), 4);
+    for (s, k) in [(&mut legacy, 2), (&mut seeded, 4)] {
+        let mut g = DeliveryGrowth::new(T0, 1);
+        g.acknowledged_samples(T0 + 1, (1, 0), (1, 0), 1_000_000_000, 7, s.delivery_allowance());
+        assert_eq!(g.fresh.ceiling_upps, 7 * k);
+        assert_eq!(g.shadow.ceiling_upps, 7 * k);
+        // measured window: ceiling is max(rate, floor) * allowance
+        let rtt = 100_000_000;
+        let mut g = DeliveryGrowth::new(T0, 1);
+        let now = T0 + 10 * rtt;
+        g.acknowledged_samples(now, (1000, 0), (1000, 0), rtt, 1, s.delivery_allowance());
+        let rate = rate_mul_div(1000, 1_000_000_000_000_000, 10 * rtt);
+        assert_eq!(g.fresh.ceiling_upps, rate.saturating_mul(k));
+    }
+    seeded.cc_startup_done = true; // post-startup: ordinary 2, stored ceilings untouched
+    let before = seeded.delivery_growth.ceiling();
+    assert_eq!(seeded.delivery_allowance(), 2);
+    assert_eq!(seeded.delivery_growth.ceiling(), before);
 }
