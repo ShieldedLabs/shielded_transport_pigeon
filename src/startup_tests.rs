@@ -435,3 +435,17 @@ fn delivery_evidence_allowance_is_four_only_during_active_rtt_seeded_startup() {
     assert_eq!(seeded.delivery_allowance(), 2);
     assert_eq!(seeded.delivery_growth.ceiling(), before);
 }
+#[test]
+fn delivery_allowance_saturates_and_caps_for_both_windows() {
+    for k in [2, 4] {
+        let mut g = DeliveryGrowth::new(T0, 1);
+        g.acknowledged_samples(T0 + 1, (1, 0), (1, 0), 1_000_000_000, u64::MAX / 3, k);
+        assert_eq!(g.fresh.ceiling_upps, (u64::MAX / 3).saturating_mul(k));
+        assert_eq!(g.shadow.ceiling_upps, (u64::MAX / 3).saturating_mul(k));
+        let rtt = 100_000_000;
+        let mut g = DeliveryGrowth::new(T0, 1);
+        g.acknowledged_samples(T0 + 10 * rtt, (u64::MAX, 0), (u64::MAX, 0), rtt, u64::MAX, k);
+        assert_eq!(g.fresh.ceiling_upps, MAX_CC_RATE_UPPS);
+        assert_eq!(g.shadow.ceiling_upps, MAX_CC_RATE_UPPS);
+    }
+}
