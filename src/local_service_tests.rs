@@ -214,3 +214,37 @@ fn local_service_guard_shift_counts_only_applied_app_age_at_zero_clamp() {
         "zero active app age cannot create a phantom local-only guard slide");
 }
 
+#[test]
+fn local_service_network_outage_is_not_local_service() {
+    let mut s = state();
+    let mut buf = SendQueues::new(1, (1_000_000, 8 << 20, 8 << 20));
+    local_service_obligation(&mut s, T, 1, true, 1_000_000, 0);
+    enter_outage(&mut s, &mut buf, T + 1_000_000, 0, None);
+    // The pacer is not run during an outage; a long gap must not become LATE.
+    service_connection(&mut s, T + 60_000_000_000, 2, T + 60_000_000_000);
+    assert_eq!(s.stats.cc_local_service_paused_ns, 0);
+    assert_eq!(s.stats.cc_local_service_episodes, 0);
+    assert_eq!(s.stats.cc_local_service_late_entries, 0);
+    assert!(!s.stats.cc_local_service_limited);
+}
+#[test]
+fn local_service_startup_deadline_residual_is_retained_credit_not_forfeit() {
+    let mut s = state();
+    s.cc_startup_done = false;
+    s.startup = Some(crate::startup::Startup::new(T, 131_072_000, None));
+    s.startup_sample(50_000_000, T);
+    s.congestion_event_rate_upps = 1_000_000_000;
+    s.startup.as_mut().unwrap().seed_ubps = 1_000_000_000 * network_charge(s.current_tu);
+    s.stats.cc_rate_upps = 1_000_000_000;
+    let charge = network_charge(s.current_tu) * 1_000_000;
+    let p = &mut s.startup.as_mut().unwrap().pacing;
+    p.reset(T);
+    p.credit = 2 * charge; // interrupted grant: the byte pacer keeps this credit
+    let ack_before = s.startup.as_ref().unwrap().ack_ns;
+    local_service_obligation(&mut s, T, 1, true, 0, 2_000_000);
+    service_connection(&mut s, T + 1_000_000, 2, T + 1_000_000);
+    assert_eq!(s.stats.cc_local_service_paused_ns, 0);
+    assert_eq!(s.stats.cc_local_service_deadline_entries, 0);
+    assert_eq!(s.startup.as_ref().unwrap().ack_ns, ack_before);
+    assert_eq!(s.congestion_event_time_ns, T);
+}

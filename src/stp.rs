@@ -10606,9 +10606,8 @@ pub(crate) fn new_reference_pump_with_options(
                                     );
                                 }
                                 ConnectionState::Connected(state) => {
-                                    // Resumed send_keys may belong to an earlier call. Never
-                                    // grow/settle using that earlier frame's retained timestamp.
-                                    let current_time_now_ns = monotonic_clock_ns();
+                                    // The per-iteration baseline sample is re-taken in every
+                                    // service call before resumed send_keys are processed.
                                     service_connection(state, current_time_now_ns, service_call, service_entered_ns);
                                     let idle_across_wait = state.is_app_limited
                                         && state.last_sent_could_have_sent_data_packet
@@ -11725,6 +11724,7 @@ fn enter_outage(
     state.outage.pre_anchor_upps = state.congestion_event_rate_upps;
     state.outage.pre_startup_done = state.cc_startup_done;
     state.outage.enter(now, state.stats.cc_rate_upps.max(1));
+    state.retire_local_plan();
     state.outage.max_probe_age_ns = OUTAGE_MAX_PROBE_NS.max(2 * state.RTT_mean as u64 * 100_000);
     for q in &mut buf.queues {
         q.fec_now_ns = now;

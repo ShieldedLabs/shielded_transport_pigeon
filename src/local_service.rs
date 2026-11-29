@@ -21,6 +21,11 @@ impl ConnectionStateConnected {
         self.local_service.due_ns = None;
         self.local_service.accounted_ns = 0;
     }
+    /// A network outage is not local service: retire the cached plan (keep shift).
+    pub(super) fn retire_local_plan(&mut self) {
+        self.local_service.due_ns = None;
+        self.local_service.accounted_ns = 0;
+    }
     pub(super) fn guard_time_ns(&self) -> u64 {
         self.congestion_event_time_ns.saturating_sub(self.local_service.shift_ns)
     }
@@ -88,7 +93,9 @@ pub(super) fn local_service_obligation(state: &mut ConnectionStateConnected, now
     state.local_service.call = call;
     state.local_service.observed_ns = now;
     state.local_service.interval_ns = send_interval_ns(state.stats.cc_rate_upps);
-    state.local_service.unconverted_ns = unconverted_ns;
+    // Only the legacy pacer discards an interrupted grant; the startup byte
+    // pacer keeps its credit, whose cap overflow clipped_ns already previews.
+    state.local_service.unconverted_ns = if state.startup.is_some() { 0 } else { unconverted_ns };
     state.local_service.accounted_ns = 0;
     state.local_service.due_ns = eligible.then(|| now.saturating_add(wait_ns));
 }
