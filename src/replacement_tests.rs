@@ -2373,3 +2373,89 @@ fn address_change_waiting_restart_refuses_competing_inbound_core_when_resources_
     }) if address == remote));
     assert!(drain(&mut s.app).is_empty());
 }
+
+#[test]
+fn local_service_public_startup_no_congestion_progress_resumes() {
+    let port = free_port();
+    let p = new_pump_with_options(
+        vec![key(41)], port, None, (1_000_000, 8 << 20, 8 << 20), 1 << 20,
+        NetworkThreadOptions {
+            startup_mode: StartupMode::RttSeeded,
+            bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
+            ..Default::default()
+        },
+    );
+    let mut s = Server::with_pump(16, key(19), port, p);
+    let peer = address(&s.client, s.raw.local_addr().unwrap().port()).connection_key();
+    let mut input = [0; 10000];
+    let mut plain = [0; 10000];
+    let mut output = [0; 10000];
+    let mut ack_nonce = crate::sequence::ACK_SPACE;
+    let mut seeded = false;
+    // Controlled authenticated peer: first ACK seeds real RTT. Later ACK delay
+    // deliberately exceeds raw latency, suppressing further delay samples while
+    // preserving real positive DATA receipts. This isolates the no-congestion
+    // functional branch; it is not realistic-network/performance evidence.
+    let mut acknowledge = |s: &mut Server| {
+        while let Ok((n, _)) = s.raw.recv_from(&mut input) {
+            if n < 512 { continue; }
+            let wire = load_u32(&input[2..6]);
+            let seq = (wire & 0x7fff_ffff) as u64;
+            s.old.open(seq, wire >> 31, &input[..6], &input[6..n], &mut plain,
+                monotonic_clock_ns()).unwrap();
+            let ack = crate::ack::BitmapAck {
+                highest: seq, receipt_base: seq, sample_seq: seq,
+                sample_udp_payload_bytes: n as u16,
+                delay_us: if seeded { u32::MAX } else { 0 },
+                ce_count: 0, bitmap: [0; 15],
+            }.encode();
+            let mut cipher = Some(s.old.clone());
+            let len = seal_connected_packet(&mut cipher, load_u16(&s.client.public[..2]) << 1,
+                ack_nonce, &ack, &mut output, monotonic_clock_ns()).unwrap();
+            s.old = cipher.unwrap();
+            ack_nonce += 1;
+            s.raw.send_to(&output[..len], s.addr).unwrap();
+            seeded = true;
+        }
+    };
+    let mut snapshot = |s: &mut Server| {
+        s.app.request_protocol_stats();
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            // Give TX a real quantum, rather than repeatedly spending the
+            // entire call on the stats control lane before a probe can emit.
+            s.pump.run_for(Duration::from_millis(1));
+            acknowledge(s);
+            if let Some(st) = s.app.try_protocol_stats() {
+                break st.connection_stats.into_iter().find(|(k, _)| *k == peer).unwrap().1;
+            }
+            assert!(Instant::now() < until, "stats owner stalled");
+        }
+    };
+    let mut latest = snapshot(&mut s);
+    let until = Instant::now() + Duration::from_secs(2);
+    while latest.startup_rtt_ns == 0 {
+        latest = snapshot(&mut s);
+        assert!(Instant::now() < until, "first authenticated ACK did not seed startup");
+    }
+    assert!(s.app.try_send(peer, 0, Dscp::BestEffort, &mut vec![7; 512_000]));
+    for _ in 0..10 {
+        latest = snapshot(&mut s);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let limited = snapshot(&mut s);
+    assert!(limited.cc_local_service_paused_ns > 0, "no eligible pacing time forfeited: {limited:?}");
+    let until = Instant::now() + Duration::from_secs(2);
+    while latest.startup_active_time_ns <= limited.startup_active_time_ns {
+        latest = snapshot(&mut s);
+        assert!(Instant::now() < until, "serviced ACKs did not resume startup: {latest:?}");
+    }
+    for st in [limited, latest] {
+        assert_eq!(st.event_repair.accepted_ce, 0, "controlled CE-free peer");
+        assert_eq!(st.event_repair.accepted_early, 0, "controlled gap-free peer");
+        assert_eq!(st.event_repair.accepted_timeout, 0, "controlled peer timeout");
+    }
+    assert!(latest.packets_sent > limited.packets_sent);
+    assert!(latest.cc_local_service_paused_ns >= limited.cc_local_service_paused_ns);
+    eprintln!("LOCAL_SERVICE_NO_CUT limited={limited:?} resumed={latest:?}");
+}

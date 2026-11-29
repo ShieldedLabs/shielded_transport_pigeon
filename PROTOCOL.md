@@ -1299,6 +1299,49 @@ R-phase end point is lifted to max(rate_rp, 0.95) = 0.95 so there is no
 backward step at R→P. Anchor, epoch and guard are unchanged; a later loss or
 ECN event restores beta = 0.8.
 
+#### Local caller-service limitation (growth pause only)
+
+Each peer records a bounded ordinary-TX obligation only after observing pending
+TX/encoder work, open flight and sequence room, no outage and no failed output
+attempt. Application-empty, feedback/flight waits, output refusal and pure
+pacing waits do not by themselves prove local service limitation. A peer whose
+flight was closed at the observation is conservatively unclassified even if an
+ACK could have reopened it during the gap.
+
+At the next peer service, before ACK growth and RTT admission, STP previews the
+**unchanged** pacer. Eligible time is forfeited only when the existing 64-packet
+legacy grant plus up-to-2-ms carry (or four network-byte slots in RTT-seeded mode)
+cannot retain it, or when a real deadline discarded a residual grant. The
+obligation must be overdue by more than the 150-us cooperative retry quantum.
+Excluded time is the minimum of demonstrated forfeiture, elapsed time since the
+observation and time beyond that tolerance. Healthy batches that catch up fully
+are not limited; generic runnable work or budget expiry is insufficient.
+
+Only this excluded portion pauses the single curve. Application and local
+pauses overlap as a union, never two slides of the same interval. RTT-seeded
+startup shifts its ACK clock by the excluded portion rather than discarding an
+entire ACK batch; serviced delivery time still earns growth. Per-obligation
+accounting prevents repeated RX observations or snapshots from charging twice.
+ACK/RX/lifecycle work and the existing pacing credit/debt/grants remain live.
+
+The congestion evidence guard subtracts only accumulated local-only curve
+slides. Existing application and RTT reanchors still move it as before; actual
+cuts/startup/outage epochs reset the local adjustment. A pre-pause send can still
+cause a genuine cut. Its curve-age reconstruction is a saturating lower-bound
+approximation, bounded by current active age and the existing actual-rate bound,
+not an exact historical rate reconstruction or a new history buffer.
+
+Protocol snapshots copy the last owner-assessed local flag/reason bits,
+`cc_local_service_episodes`, `cc_local_service_paused_ns` (local excluded wall
+nanoseconds, not app+local union duration), and deadline/late/work entry counters.
+The new reason bits are WORK=1, DEADLINE=2 and LATE_CALL=4. The monotonic
+`cc_local_service_observed_ns` timestamps the assessment in nanoseconds; snapshot
+reads do not advance it or infer eligibility, and a new obligation alone does
+not erase the last assessment. Telemetry is necessarily late if its owner is
+not serviced. The policy estimates neither CPU capacity nor
+the required thread utilization, and does not lower an already excessive target.
+No throughput cap, synthetic ECN/loss, wire or cryptography change is involved.
+
 #### Optional RTT-seeded network-byte startup
 
 `NetworkThreadOptions.startup_mode = StartupMode::RttSeeded` opts in for every

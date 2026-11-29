@@ -461,6 +461,12 @@ fn live_node_with_limit(
     sends: SendQueueConfig,
     maximum: usize,
 ) -> (Pump, LockfreeEndpoint, STPAddress, Arc<Port>) {
+    live_node_with_startup(pps, bounds, queues, sends, maximum, StartupMode::Legacy)
+}
+fn live_node_with_startup(
+    pps: Option<u64>, bounds: (u32, u32, u32), queues: usize,
+    sends: SendQueueConfig, maximum: usize, startup_mode: StartupMode,
+) -> (Pump, LockfreeEndpoint, STPAddress, Arc<Port>) {
     let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
@@ -470,6 +476,7 @@ fn live_node_with_limit(
     let options = NetworkThreadOptions {
         send_queue_count: queues,
         send_queue: sends,
+        startup_mode,
         ..Default::default()
     };
     let rings = options.rings;
@@ -560,6 +567,9 @@ fn send_lane_udp_peer_and_logical_queue_isolation_and_pump_drop_release() {
             .load(Ordering::Relaxed)
             >= 2
     );
+    let blocked = service_stats(&mut source_pump, &mut source, slow_key);
+    assert_eq!(blocked.cc_local_service_episodes, 0,
+        "core output/admission backpressure is not eligible service forfeiture");
     drop(source_pump); // endpoint deliberately remains alive
     assert!(source.is_finished());
     assert_eq!(
@@ -682,6 +692,9 @@ fn send_lane_tiny_run_deadlines_and_continuous_controls_do_not_starve_later_lane
             .load(Ordering::Relaxed),
         0
     );
+    let paced = service_stats(&mut pump, &mut app, peer);
+    assert_eq!(paced.cc_local_service_episodes, 0,
+        "a real one-pps pacing wait was classified as service forfeiture");
 }
 
 #[test]
@@ -811,4 +824,116 @@ fn send_lane_live_segmented_payload_holds_message_permit_until_final_extent() {
         small_delivered,
         "reclaimed permit did not admit/deliver the next message"
     );
+}
+
+fn service_stats(pump: &mut Pump, app: &mut LockfreeEndpoint, peer: ConnectionKey) -> ConnectionStats {
+    app.request_protocol_stats();
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        pump.run_for(Duration::from_micros(200));
+        if let Some(s) = app.try_protocol_stats() {
+            return s.connection_stats.into_iter().find(|(k, _)| *k == peer).unwrap().1;
+        }
+    }
+    panic!("protocol stats request was not serviced");
+}
+
+#[test]
+fn local_service_public_pump_late_calls_stats_and_resume_with_real_fec() {
+    let (mut p, mut app, _, _) = live_node_with_startup(None,
+        (1_000_000, 8 << 20, 8 << 20), 1, SendQueueConfig::default(),
+        2_000_000, StartupMode::RttSeeded);
+    let (mut q, mut remote, address, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
+    let peer = connect_pair(&mut p, &mut app, &mut q, &mut remote, address);
+    // Idle public calls, including expired and zero budget, are not capacity evidence.
+    p.run_for(Duration::ZERO);
+    p.run_until(Instant::now() - Duration::from_millis(1));
+    let idle = service_stats(&mut p, &mut app, peer);
+    assert_eq!(idle.cc_local_service_episodes, 0);
+    // A native coded message exercises real encoder work on this pump, not a CC hook.
+    let payload: Vec<u8> = (0..256_000).map(|i| (i * 31) as u8).collect();
+    assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut payload.clone()));
+    for _ in 0..12 {
+        p.run_until(Instant::now() + Duration::from_micros(500));
+        q.run_for(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let limited = service_stats(&mut p, &mut app, peer);
+    eprintln!("LOCAL_SERVICE_PUBLIC limited={limited:?}");
+    assert!(limited.cc_local_service_late_entries > 0, "late positive TX work was not observed");
+    assert!(limited.cc_local_service_paused_ns > 0);
+    assert_ne!(limited.cc_local_service_reasons & LOCAL_SERVICE_LATE_CALL, 0);
+    let before = limited.packets_sent;
+    // More service must remain live, including actual synchronous parity
+    // encoder construction after all systematic packets, not just coded DATA.
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut resumed = limited;
+    while resumed.budget_base.repairs_emitted == 0 && Instant::now() < until {
+        for _ in 0..20 {
+            p.run_for(Duration::from_millis(2));
+            q.run_for(Duration::from_millis(1));
+            while remote.try_recv().is_some() {}
+        }
+        resumed = service_stats(&mut p, &mut app, peer);
+    }
+    assert!(resumed.budget_base.repairs_emitted > 0,
+        "public Pump never constructed a real parity encoder: {resumed:?}");
+    assert!(resumed.packets_sent > before);
+    eprintln!("LOCAL_SERVICE_PUBLIC resumed={resumed:?}");
+    // This delayed real peer exercises the genuine congestion handoff; the
+    // separate controlled public peer MUST exercise the no-cut progress path.
+    assert!(resumed.event_repair.accepted_ce > 0,
+        "real delayed feedback never ended startup: {resumed:?}");
+    assert!(resumed.cc_rate_upps > 0);
+    if limited.event_repair.accepted_ce > 0 {
+        assert_eq!(resumed.startup_active_time_ns, limited.startup_active_time_ns,
+            "startup clock advanced after genuine congestion handoff");
+    }
+    assert!(resumed.cc_local_service_paused_ns >= limited.cc_local_service_paused_ns);
+    assert!(resumed.cc_local_service_episodes >= limited.cc_local_service_episodes);
+}
+
+#[test]
+fn local_service_public_legacy_feedback_wait_is_negative_control() {
+    // Retained public-v1 scenario: its initial starvation assertion failed
+    // correctly because the real legacy flight window closed on each DATA.
+    let (mut p, mut app, _, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
+    let (mut q, mut remote, address, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
+    let peer = connect_pair(&mut p, &mut app, &mut q, &mut remote, address);
+    let (mut r, mut other, address, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
+    let independent = connect_pair(&mut p, &mut app, &mut r, &mut other, address);
+    assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut vec![7; 256_000]));
+    assert!(app.try_send(independent, 0, Dscp::BestEffort, &mut b"independent".to_vec()));
+    let mut delivered = false;
+    for _ in 0..12 {
+        p.run_until(Instant::now() + Duration::from_micros(500));
+        q.run_for(Duration::from_millis(1));
+        r.run_for(Duration::from_millis(1));
+        while let Some(e) = other.try_recv() {
+            delivered |= matches!(e, RingEvent::Message { data, .. } if data == b"independent");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let waiting = service_stats(&mut p, &mut app, peer);
+    // Tiny calls can owe only admission/RX. Give both peers actual TX service
+    // before judging delivery fairness (not a fixed wall-latency guarantee).
+    let until = Instant::now() + Duration::from_secs(2);
+    while !delivered && Instant::now() < until {
+        p.run_for(Duration::from_millis(2));
+        q.run_for(Duration::from_millis(1));
+        r.run_for(Duration::from_millis(1));
+        while let Some(e) = other.try_recv() {
+            delivered |= matches!(e, RingEvent::Message { data, .. } if data == b"independent");
+        }
+    }
+    assert!(delivered, "one peer's backlog blocked an independent send");
+    p.run_for(Duration::from_millis(2)); // retire the delivered peer's positive obligation
+    let free = service_stats(&mut p, &mut app, independent);
+    assert_eq!(waiting.cc_local_service_episodes, 0, "flight/feedback wait was called eligible service forfeiture");
+    std::thread::sleep(Duration::from_millis(25));
+    p.run_for(Duration::from_millis(2));
+    let idle = service_stats(&mut p, &mut app, independent);
+    assert_eq!(idle.cc_local_service_episodes, free.cc_local_service_episodes,
+        "now-idle independent peer inherited limitation from backlog");
+    assert!(idle.cc_app_limited);
 }

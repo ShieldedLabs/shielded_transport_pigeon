@@ -128,6 +128,31 @@ are never dropped: the pump holds them until the ring has room.
   `last_local_send_error`) and consume send attempts; they are not backpressure and
   never block ACKs or recovery.
 
+### Caller-service diagnostics
+
+Protocol snapshots (`request_protocol_stats` / `try_protocol_stats`) distinguish
+`cc_app_limited` (no ordinary work in the core) from `cc_local_service_limited`.
+The latter requires positive eligible TX/encoder work **and forfeited pacing
+time**, not merely backlog, a late call, or a consumed pump budget. Healthy
+frame-cadence batches that the existing pacer can recover do not qualify.
+
+`cc_local_service_episodes`, `cc_local_service_paused_ns`, and the
+`cc_local_service_{deadline,late,work}_entries` counters show scheduling pressure.
+`cc_local_service_reason` is the last owner-assessed bitmask
+(`LOCAL_SERVICE_WORK=1`, `LOCAL_SERVICE_DEADLINE=2`, `LOCAL_SERVICE_LATE_CALL=4`
+in `stp`); `cc_local_service_reasons` is the cumulative OR.
+`cc_local_service_observed_ns` is the assessment's monotonic timestamp in
+nanoseconds; snapshot reads do not advance it. Times are **nanoseconds of
+eligible pacing time excluded from curve growth**, not a CPU utilization or
+capacity estimate. An unserviced pump cannot publish fresh telemetry. Local paused time includes overlap with
+application-empty time once, and is not an app+local union counter.
+
+Give the pump more frequent or longer positive service when these counters grow.
+ACKs, receive work and lifecycle handling remain live. Only further growth of the
+single congestion curve is paused for demonstrated forfeiture; existing bounded
+pacing credit, congestion cuts and the default 125 MiB/s startup hint are unchanged.
+This policy does **not** reduce an already excessive target to CPU capacity.
+
 ## Compatibility
 
 Both peers must run this protocol: unknown handshake selectors are rejected.
