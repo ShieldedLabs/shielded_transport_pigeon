@@ -1309,10 +1309,11 @@ flight was closed at the observation is conservatively unclassified even if an
 ACK could have reopened it during the gap.
 
 At the next peer service, before ACK growth and RTT admission, STP previews the
-**unchanged** pacer. Eligible time is forfeited only when the existing 64-packet
+**unchanged** pacer. Eligible time is forfeited when the existing 64-packet
 legacy grant plus up-to-2-ms carry (or four network-byte slots in RTT-seeded mode)
-cannot retain it, or when a real deadline discarded a residual legacy grant (the
-RTT-seeded byte pacer keeps that credit, so DEADLINE is legacy-pacer only). A
+cannot retain it, when the legacy 50-ms ACK-buffer floor discards elapsed pacing
+time, or when a real deadline discarded a residual legacy grant (the RTT-seeded
+byte pacer keeps that credit, so DEADLINE is legacy-pacer only). A
 network outage retires the pending obligation; outage time is never local. The
 obligation must be overdue by more than the 150-us cooperative retry quantum.
 Excluded time is the minimum of demonstrated forfeiture, elapsed time since the

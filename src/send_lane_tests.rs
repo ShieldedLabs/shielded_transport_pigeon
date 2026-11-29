@@ -915,10 +915,11 @@ fn local_service_public_legacy_feedback_wait_is_negative_control() {
     assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut vec![7; 256_000]));
     assert!(app.try_send(independent, 0, Dscp::BestEffort, &mut b"independent".to_vec()));
     let mut delivered = false;
-    // The backlogged peer is NOT serviced while waiting: no feedback can reopen
-    // its flight window, so a late call owes it nothing. Pumping it here made
-    // the control wall-clock dependent (an ACK read inside a 500us call can
-    // reopen flight, and the following 25ms sleep is then genuinely LATE).
+    // Do not service the backlogged peer during this feedback-wait phase.
+    // This is a consistency control, not an isolated proof of the flight gate:
+    // at the initial 100pps, 64 pacing slots also retain 640ms, beyond a 25ms gap.
+    // Like the other public tests it is real-time dependent; a sufficiently long
+    // scheduling gap or an interrupted eligible grant can legitimately fail it.
     for _ in 0..12 {
         p.run_until(Instant::now() + Duration::from_micros(500));
         r.run_for(Duration::from_millis(1));

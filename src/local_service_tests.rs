@@ -89,6 +89,25 @@ fn local_service_startup_keeps_serviced_ack_time_not_zero_or_wall_time() {
     assert!(s.startup.as_ref().unwrap().progress_ns > 0);
 }
 #[test]
+fn local_service_queued_ack_cannot_reclaim_excluded_startup_time() {
+    let mut s = state();
+    s.cc_startup_done = false;
+    s.startup = Some(crate::startup::Startup::new(T, 131_072_000, None));
+    s.startup_sample(50_000_000, T);
+    s.congestion_event_rate_upps = 1_000_000_000;
+    s.startup.as_mut().unwrap().seed_ubps = 1_000_000_000 * network_charge(s.current_tu);
+    s.stats.cc_rate_upps = 1_000_000_000;
+    local_service_obligation(&mut s, T, 1, true, 1_000_000, 0);
+    service_connection(&mut s, T + 100_000_000, 2, T + 100_000_000);
+    assert_eq!(s.startup.as_ref().unwrap().ack_ns, T + 96_000_000);
+    // Queued feedback keeps its arrival time, earlier than the owner's pause.
+    s.startup_delivered(T + 50_000_000, u64::MAX);
+    assert_eq!(s.startup.as_ref().unwrap().ack_ns, T + 96_000_000);
+    assert_eq!(s.startup.as_ref().unwrap().progress_ns, 0);
+    s.startup_delivered(T + 100_000_000, u64::MAX);
+    assert_eq!(s.startup.as_ref().unwrap().progress_ns, 4_000_000);
+}
+#[test]
 fn local_service_real_congestion_guard_and_rtt_reanchor() {
     for ce in [true, false] {
         let mut s = state();
