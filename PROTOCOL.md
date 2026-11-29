@@ -1365,9 +1365,9 @@ literals; exhaustive literals must add these fields.
   100 pps. The first delay-corrected sample R0 must be in [0.1 ms, 6.5535 s).
   Opt-in ACK sampling uses the exact retained send time when available, not the
   old 4.194304 ms history-band timestamp; other legacy loss history is unchanged.
-- Seed **network bytes/s** at `11680 / R0_seconds` (80% of ten 1460-byte reference
-  segments), converted to micro-packets/s by dividing by `current_TU + 48`, then
-  applying `max_pps` and the existing implementation rate limit. Retain the
+- Seed **network bytes/s** at `46720 / R0_seconds` (four times the former 11680,
+  which was 80% of ten 1460-byte reference segments), converted to
+  micro-packets/s by dividing by `current_TU + 48`, then applying `max_pps` and the existing implementation rate limit. Retain the
   capped seed in micro-bytes/s. R0 is never reseeded by later RTT changes.
   Installing the seed immediately discards old pacing credit and elapsed time,
   even at the same service timestamp, but not already incurred debt.

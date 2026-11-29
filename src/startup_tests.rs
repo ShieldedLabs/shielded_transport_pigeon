@@ -75,6 +75,10 @@ fn startup_first_rtt_seed_burns_same_clock_credit_not_debt() {
         p.debt = 123_000_000;
         sample(&mut s, rtt, now);
         let seed = crate::startup::seed(rtt) / 560;
+        if rtt == 100_000_000 {
+            // First feedback installs 46720 B/R0 = 467200 B/s / 560 B charge.
+            assert_eq!(seed, 834_285_714);
+        }
         assert_eq!(rate(&s, now), seed);
         assert_eq!(s.delivery_growth.bound(u64::MAX), seed);
         assert_eq!(rate(&s, now + 90_000_000_000), seed);
@@ -167,7 +171,8 @@ fn startup_exact_receipt_history_and_unique_admission() {
 fn startup_congestion_handoff_uses_one_active_rtt_and_no_legacy_floor() {
     for ce in [false, true] {
         let mut s = fresh(None, 0);
-        let rtt = 600_000_000;
+        // 2.4 s keeps the 46720-byte seed (19466 B/s) below the legacy floor.
+        let rtt = 2_400_000_000;
         sample(&mut s, rtt, T0 + rtt);
         s.startup.as_mut().unwrap().progress_ns = 3 * rtt / 2;
         s.stats.cc_rate_upps = rate(&s, T0 + rtt);
@@ -353,29 +358,30 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
 fn startup_outage_reset_keeps_debt_and_retires_seed_permanently() {
     let mut s = fresh(None, 0);
     let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
-    sample(&mut s, 600_000_000, T0 + 600_000_000);
-    s.stats.cc_rate_upps = rate(&s, T0 + 600_000_000);
+    // 2.4 s keeps the 46720-byte seed (19466 B/s) below the legacy floor.
+    sample(&mut s, 2_400_000_000, T0 + 2_400_000_000);
+    s.stats.cc_rate_upps = rate(&s, T0 + 2_400_000_000);
     s.startup.as_mut().unwrap().pacing.credit = 2_240_000_000;
     commit(
         &mut s,
         &mut buf,
         ConnectedSendKind::Data,
-        T0 + 700_000_000,
+        T0 + 2_500_000_000,
         512,
     );
-    enter_outage(&mut s, &mut buf, T0 + 3_000_000_000, 2, None);
+    enter_outage(&mut s, &mut buf, T0 + 4_800_000_000, 2, None);
     commit(
         &mut s,
         &mut buf,
         ConnectedSendKind::Outage,
-        T0 + 4_000_000_000,
+        T0 + 5_800_000_000,
         512,
     );
     let debt = s.startup.as_ref().unwrap().pacing.debt;
-    resume_outage(&mut s, &mut buf, &mut [], T0 + 8_000_000_000, None);
+    resume_outage(&mut s, &mut buf, &mut [], T0 + 9_800_000_000, None);
     assert!(s.cc_startup_done && s.outage.since_ns.is_none());
     assert!(s.congestion_event_rate_upps < RATE_FLOOR_UPPS);
-    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 600_000_000);
+    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 2_400_000_000);
     assert_eq!(s.startup.as_ref().unwrap().pacing.credit, 0);
     assert_eq!(s.startup.as_ref().unwrap().pacing.debt, debt);
     assert_eq!(
@@ -383,11 +389,11 @@ fn startup_outage_reset_keeps_debt_and_retires_seed_permanently() {
             .as_mut()
             .unwrap()
             .pacing
-            .grant(100_000_000, 512, T0 + 8_000_000_000, false),
+            .grant(100_000_000, 512, T0 + 9_800_000_000, false),
         0
     );
-    s.startup_sample(100_000, T0 + 9_000_000_000);
-    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 600_000_000);
+    s.startup_sample(100_000, T0 + 10_800_000_000);
+    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 2_400_000_000);
 }
 #[test]
 fn startup_hint_resolves_at_construction() {

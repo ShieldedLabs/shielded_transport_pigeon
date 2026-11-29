@@ -201,7 +201,7 @@ let options = NetworkThreadOptions {
 };
 ```
 
-The first usable transport RTT seeds a 11680-byte/RTT network rate. Unique DATA
+The first usable transport RTT seeds a 46720-byte/RTT network rate (4x the former 11680). Unique DATA
 receipts, not wall-clock idle time, grow startup through a finite cautious shoulder
 near the hint; existing delivery ceilings still apply (evidence allowance 4x during startup, 2x afterwards). Ordinary DATA reserves
 current TU+48 bytes even when trimmed, with byte credit and bounded maintenance

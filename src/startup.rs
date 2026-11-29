@@ -20,11 +20,15 @@ pub(crate) fn network_charge(tu: u64) -> u64 {
     tu.saturating_add(48) // IPv6 + UDP; conservatively overcharges IPv4.
 }
 
+/// Network bytes per R0 installed by the first usable RTT sample: four times the
+/// former 11680-byte seed (80% of ten 1460-byte reference segments).
+pub(crate) const SEED_NETWORK_BYTES_PER_RTT: u64 = 46_720;
+
 pub(crate) fn seed(rtt: u64) -> u64 {
     if rtt == 0 || rtt >= 6_553_500_000 {
         return 0;
     }
-    mul_div(11_680, 1_000_000_000_000_000, rtt.max(100_000))
+    mul_div(SEED_NETWORK_BYTES_PER_RTT, 1_000_000_000_000_000, rtt.max(100_000))
 }
 
 fn mul_div(a: u64, b: u64, divisor: u64) -> u64 {
@@ -159,7 +163,7 @@ mod tests {
     fn shoulder_seed_curve_joins_and_reacceleration() {
         for rtt in [10_000_000, 50_000_000, 100_000_000, 600_000_000] {
             let seed = seed(rtt);
-            assert!(mul_div(seed, rtt, 1_000_000_000_000_000).abs_diff(11_680) <= 1);
+            assert!(mul_div(seed, rtt, 1_000_000_000_000_000).abs_diff(46_720) <= 1);
             for hint in [
                 0,
                 1,
@@ -204,6 +208,12 @@ mod tests {
             let next = byte_rate(seed, rtt, after + rtt, hint);
             assert!(next.abs_diff(end.saturating_mul(4)) <= (end / 100_000_000).max(3_000_000));
         }
+        // Exact 46720-byte/R0 seed (4x the former 11680), micro-network-bytes/s.
+        assert_eq!(SEED_NETWORK_BYTES_PER_RTT, 4 * 11_680);
+        assert_eq!(seed(20_000_000), 2_336_000_000_000);
+        assert_eq!(seed(100_000_000), 467_200_000_000);
+        assert_eq!(seed(1), 467_200_000_000_000); // clamped to 0.1 ms
+        assert_eq!(seed(6_553_499_999), 7_129_015_031);
         assert_eq!(seed(0), 0);
         assert_eq!(seed(6_553_500_000), 0);
         assert_eq!(seed(u64::MAX), 0);
