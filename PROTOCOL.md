@@ -1311,7 +1311,9 @@ ACK could have reopened it during the gap.
 At the next peer service, before ACK growth and RTT admission, STP previews the
 **unchanged** pacer. Eligible time is forfeited only when the existing 64-packet
 legacy grant plus up-to-2-ms carry (or four network-byte slots in RTT-seeded mode)
-cannot retain it, or when a real deadline discarded a residual grant. The
+cannot retain it, or when a real deadline discarded a residual legacy grant (the
+RTT-seeded byte pacer keeps that credit, so DEADLINE is legacy-pacer only). A
+network outage retires the pending obligation; outage time is never local. The
 obligation must be overdue by more than the 150-us cooperative retry quantum.
 Excluded time is the minimum of demonstrated forfeiture, elapsed time since the
 observation and time beyond that tolerance. Healthy batches that catch up fully
@@ -1338,7 +1340,11 @@ The new reason bits are WORK=1, DEADLINE=2 and LATE_CALL=4. The monotonic
 `cc_local_service_observed_ns` timestamps the assessment in nanoseconds; snapshot
 reads do not advance it or infer eligibility, and a new obligation alone does
 not erase the last assessment. Telemetry is necessarily late if its owner is
-not serviced. The policy estimates neither CPU capacity nor
+not serviced. TX-site lateness is measured to the pump iteration's existing
+time sample, so it may under-measure by in-iteration time before the peer is
+serviced (never over-excludes). Zero-local equivalence means same-timestamp
+numerical equality of the controller; the pump adds assessment clock reads and
+stats fields, so pump timing is not claimed bit-identical. The policy estimates neither CPU capacity nor
 the required thread utilization, and does not lower an already excessive target.
 No throughput cap, synthetic ECN/loss, wire or cryptography change is involved.
 

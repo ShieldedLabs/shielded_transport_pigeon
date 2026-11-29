@@ -140,7 +140,8 @@ frame-cadence batches that the existing pacer can recover do not qualify.
 `cc_local_service_{deadline,late,work}_entries` counters show scheduling pressure.
 `cc_local_service_reason` is the last owner-assessed bitmask
 (`LOCAL_SERVICE_WORK=1`, `LOCAL_SERVICE_DEADLINE=2`, `LOCAL_SERVICE_LATE_CALL=4`
-in `stp`); `cc_local_service_reasons` is the cumulative OR.
+in `stp`; DEADLINE applies to the legacy pacer only, and network outages are
+never counted); `cc_local_service_reasons` is the cumulative OR.
 `cc_local_service_observed_ns` is the assessment's monotonic timestamp in
 nanoseconds; snapshot reads do not advance it. Times are **nanoseconds of
 eligible pacing time excluded from curve growth**, not a CPU utilization or

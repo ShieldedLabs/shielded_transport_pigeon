@@ -915,9 +915,12 @@ fn local_service_public_legacy_feedback_wait_is_negative_control() {
     assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut vec![7; 256_000]));
     assert!(app.try_send(independent, 0, Dscp::BestEffort, &mut b"independent".to_vec()));
     let mut delivered = false;
+    // The backlogged peer is NOT serviced while waiting: no feedback can reopen
+    // its flight window, so a late call owes it nothing. Pumping it here made
+    // the control wall-clock dependent (an ACK read inside a 500us call can
+    // reopen flight, and the following 25ms sleep is then genuinely LATE).
     for _ in 0..12 {
         p.run_until(Instant::now() + Duration::from_micros(500));
-        q.run_for(Duration::from_millis(1));
         r.run_for(Duration::from_millis(1));
         while let Some(e) = other.try_recv() {
             delivered |= matches!(e, RingEvent::Message { data, .. } if data == b"independent");
@@ -942,7 +945,15 @@ fn local_service_public_legacy_feedback_wait_is_negative_control() {
     assert_eq!(waiting.cc_local_service_episodes, 0, "flight/feedback wait was called eligible service forfeiture");
     std::thread::sleep(Duration::from_millis(25));
     p.run_for(Duration::from_millis(2));
-    let idle = service_stats(&mut p, &mut app, independent);
+    // Becoming app-limited needs the independent peer's real (possibly
+    // delayed) feedback; service it, bounded, instead of assuming its timing.
+    let mut idle = service_stats(&mut p, &mut app, independent);
+    let until = Instant::now() + Duration::from_secs(2);
+    while !idle.cc_app_limited && Instant::now() < until {
+        r.run_for(Duration::from_millis(1));
+        p.run_for(Duration::from_millis(2));
+        idle = service_stats(&mut p, &mut app, independent);
+    }
     assert_eq!(idle.cc_local_service_episodes, free.cc_local_service_episodes,
         "now-idle independent peer inherited limitation from backlog");
     assert!(idle.cc_app_limited);
