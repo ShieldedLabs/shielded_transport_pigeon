@@ -853,12 +853,22 @@ fn local_service_public_pump_late_calls_stats_and_resume_with_real_fec() {
     // A native coded message exercises real encoder work on this pump, not a CC hook.
     let payload: Vec<u8> = (0..256_000).map(|i| (i * 31) as u8).collect();
     assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut payload.clone()));
-    for _ in 0..12 {
-        p.run_until(Instant::now() + Duration::from_micros(500));
-        q.run_for(Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(25));
+    // Late calls are attributed only while TX is actually owed (open flight
+    // room). The real peer's delayed ACKs can legitimately close that window
+    // for the whole first rounds, so repeat the same late-call pattern until
+    // a positive obligation was served late, within a bounded number of rounds.
+    let mut limited = idle;
+    for _ in 0..10 {
+        for _ in 0..12 {
+            p.run_until(Instant::now() + Duration::from_micros(500));
+            q.run_for(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        limited = service_stats(&mut p, &mut app, peer);
+        if limited.cc_local_service_late_entries > 0 {
+            break;
+        }
     }
-    let limited = service_stats(&mut p, &mut app, peer);
     eprintln!("LOCAL_SERVICE_PUBLIC limited={limited:?}");
     assert!(limited.cc_local_service_late_entries > 0, "late positive TX work was not observed");
     assert!(limited.cc_local_service_paused_ns > 0);
