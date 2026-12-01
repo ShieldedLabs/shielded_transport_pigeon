@@ -1656,8 +1656,9 @@ sealed, each unit still held is forgotten at the first of:
   loss declaration. It is computed when the root seals and again at each
   later accepted send of the unit, from `rtt_mean` and SRTT as they are at
   that moment, and stored. An RTT change between those points does not move
-  it, and an outage does not pause it. A unit already past its expiry at the
-  seal is forgotten at the seal.
+  it, and an outage does not pause it. Before any accepted send, the send
+  anchor is zero, not the unit's creation time. A unit already past its expiry
+  at the seal is forgotten at the seal.
 
 Every accepted datagram that carries symbols of the unit moves the expiry:
 an original, a repair, and either copy of a duplicated datagram, whatever

@@ -570,7 +570,7 @@ fn p4_refused_socket_send_is_committed_without_moving_the_cap() {
     tx.tick(T);
     const MS: u64 = 1_000_000;
     for (time, error, anchor) in [
-        (T + MS, Some(55), T),
+        (T + MS, Some(55), 0),
         (T + 2 * MS, None, T + 2 * MS),
         (T + 3 * MS, Some(55), T + 2 * MS),
         (T + 4 * MS, None, T + 4 * MS),
@@ -606,6 +606,51 @@ fn p4_refused_socket_send_is_committed_without_moving_the_cap() {
         );
     }
     assert_eq!(state.stats.local_send_drops, 2);
+}
+
+#[test]
+fn p4_all_socket_sends_refused_forgets_at_seal() {
+    let ConnectionState::Connected(mut state) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T)
+    else {
+        unreachable!()
+    };
+    let mut tx = Tx::new(1);
+    assert!(tx.buf.submit_messages(0, vec![vec![7; 6000]]).is_empty());
+    let mut attempted = Vec::new();
+    loop {
+        tx.tick(T);
+        if !tx.buf.has_unsent_data() {
+            break;
+        }
+        let seq = state.send_sequence_number;
+        let mut packet = [0; 1200];
+        tx.buf.fec_prepare_packet(seq);
+        let n = tx.buf.fill_packet(&mut packet);
+        if n == 0 {
+            break;
+        }
+        finish_connected_send(
+            &mut state,
+            &mut tx.buf,
+            ConnectedSendKind::Data,
+            SendAttempt { attempted_at_ns: T, error: Some(55) },
+            T,
+            &packet[..n],
+            &packet[..n],
+            2,
+            None,
+        );
+        attempted.push(seq);
+    }
+    assert!(!attempted.is_empty());
+    assert_eq!(state.stats.local_send_drops, attempted.len() as u64);
+    assert!(tx.forgotten(0), "no accepted send: the zero anchor expires at seal");
+    assert_eq!(tx.forgets(0, P4Forget::Cap), 1);
+    assert_eq!(tx.quota(0), (0, 0));
+    tx.lose(attempted[0]);
+    assert!(tx.pump().is_empty(), "late loss cannot revive the forgotten unit");
+    assert!(tx.forgotten(0));
 }
 
 // Review regressions. Each assertion states the Brevis 18841af6e contract.
@@ -796,4 +841,107 @@ fn p4_grouped_unit_needs_k_plus_two_receipts_in_every_group() {
         tx.q(0).p4_sealed,
         "aggregate receipts forgot an under-delivered group: {delivered:?}"
     );
+}
+
+#[test]
+fn p4_send_after_same_tick_rtt_update_samples_current_hold() {
+    let ConnectionState::Connected(mut state) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T)
+    else {
+        unreachable!()
+    };
+    let mut tx = Tx::new(1);
+    let originals = tx.send(0, 6000);
+    tx.lose(originals[0]);
+    state.send_sequence_number = tx.seq;
+    state.RTT_mean = 200; // 20 ms, before this tick incorporates its pending sample.
+    state.loss_timer.srtt_ns = 200_000_000;
+    state.RTT_sample_sums[0] = 2000; // 200 ms, already received, not yet averaged.
+    state.RTT_sample_counts[0] = 1;
+    state.RTT_sample_cursor = 1;
+    state.RTT_mean_cursor = 0;
+    let sent = T + 100_000_000;
+    // Same ordering as the live pump: early maintenance, RTT update, hold refresh,
+    // then packet construction and accepted commit.
+    prepare_connected_send_tick(&mut state, &mut tx.buf, sent);
+    let cached_hold = tx.q(0).p4_forget_hold_ns;
+    update_connection_rtt(&mut state, sent, &crate::ship::CC);
+    assert_eq!(state.RTT_mean, 2000, "fixture applies a pending RTT sample");
+    let current_hold = state.p4_forget_hold_ns();
+    assert_ne!(cached_hold, current_hold);
+    tx.buf.p4_refresh_hold(current_hold);
+    assert_eq!(
+        tx.buf.p4_forget_deadline(), T + HOLD,
+        "refresh does not move the old snapshot"
+    );
+    let mut packet = [0; 1200];
+    tx.buf.fec_prepare_packet(state.send_sequence_number);
+    let n = tx.buf.fill_packet(&mut packet);
+    assert!(n > 0);
+    finish_connected_send(
+        &mut state,
+        &mut tx.buf,
+        ConnectedSendKind::Data,
+        SendAttempt {
+            attempted_at_ns: sent,
+            error: None,
+        },
+        sent,
+        &packet[..n],
+        &packet[..n],
+        2,
+        None,
+    );
+    let actual = tx.buf.p4_forget_deadline();
+    // Another maintenance pass alone must not repair or move the snapshot.
+    prepare_connected_send_tick(&mut state, &mut tx.buf, sent + 1);
+    assert_eq!(tx.buf.p4_forget_deadline(), actual);
+    assert_eq!(
+        actual, sent + current_hold,
+        "accepted commit must sample the RTT after this tick's update"
+    );
+}
+
+#[test]
+fn p4_seal_after_same_tick_rtt_update_samples_current_hold_without_commit() {
+    let ConnectionState::Connected(mut state) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T)
+    else {
+        unreachable!()
+    };
+    let mut tx = Tx::new(1);
+    assert!(tx.buf.submit_messages(0, vec![vec![7; 6000]]).is_empty());
+    // Stop immediately before building the last planned symbol: fill_packet seals
+    // inside that build, before the socket can accept or refuse the datagram.
+    for _ in 0..50 {
+        tx.tick(T);
+        let seq = tx.build().expect("fixture still has original work");
+        tx.commit(seq, T);
+        if tx.q(0).fec_send_slot.as_ref().is_some_and(|f| f.next_id + 1 == f.n)
+            && tx.q(0).p4_tail_refreshed
+        {
+            break;
+        }
+    }
+    assert!(tx.q(0).p4_open && !tx.q(0).p4_sealed);
+    let f = tx.q(0).fec_send_slot.as_ref().unwrap();
+    assert_eq!(f.next_id + 1, f.n);
+    assert_eq!(f.p4_last_commit_ns, T);
+    state.RTT_mean = 200;
+    state.loss_timer.srtt_ns = 200_000_000;
+    state.RTT_sample_sums[0] = 2000;
+    state.RTT_sample_counts[0] = 1;
+    state.RTT_sample_cursor = 1;
+    state.RTT_mean_cursor = 0;
+    let now = T + 100_000_000;
+    prepare_connected_send_tick(&mut state, &mut tx.buf, now);
+    let cached_hold = tx.q(0).p4_forget_hold_ns;
+    update_connection_rtt(&mut state, now, &crate::ship::CC);
+    assert_eq!(state.RTT_mean, 2000);
+    assert_ne!(cached_hold, state.p4_forget_hold_ns());
+    tx.buf.p4_refresh_hold(state.p4_forget_hold_ns());
+    assert!(tx.build().is_some(), "last build seals without committing a send");
+    assert!(tx.q(0).p4_sealed && !tx.q(0).p4_open);
+    assert_eq!(tx.unit(0).p4_last_commit_ns, T, "building is not a send");
+    assert_eq!(tx.buf.p4_forget_deadline(), T + state.p4_forget_hold_ns());
 }

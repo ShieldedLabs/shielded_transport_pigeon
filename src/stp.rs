@@ -4223,7 +4223,7 @@ impl UnreliableSendBuffer {
             dscp: self.current_dscp,
             finalized_symbols: 0,
             send_started_ns: self.fec_now_ns,
-            p4_last_commit_ns: self.fec_now_ns,
+            p4_last_commit_ns: 0,
             p4_expires_ns: u64::MAX,
             p4_delivered: 0,
             p4_group_delivered: Vec::new(),
@@ -5097,10 +5097,16 @@ impl SendQueues {
         let base = self.target_dup_base(seq);
         self.p4_packet_tags(base, |q, tag| q.p4_tag_acked(base, tag));
     }
-    /// Applies the P4 forget cap. Runs on every send tick, outage or not.
-    fn p4_service(&mut self, now: u64, hold_ns: u64) {
+    /// Refreshes the hold for future seals/accepted sends without moving stored expiries.
+    fn p4_refresh_hold(&mut self, hold_ns: u64) {
         for q in &mut self.queues {
             q.p4_forget_hold_ns = hold_ns;
+        }
+    }
+    /// Applies the P4 forget cap. Runs on every send tick, outage or not.
+    fn p4_service(&mut self, now: u64, hold_ns: u64) {
+        self.p4_refresh_hold(hold_ns);
+        for q in &mut self.queues {
             q.p4_forget_expired(now);
         }
     }
@@ -11173,6 +11179,10 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                     state.anchor_paused(current_time_now_ns);
                                     update_connection_rtt(state, current_time_now_ns, &cc);
+                                    // Seals happen during packet building, before the send commits.
+                                    // Use this tick's RTT, but leave existing expiry snapshots fixed.
+                                    connection_tracking_data.unreliable_send_buffer
+                                        .p4_refresh_hold(state.p4_forget_hold_ns());
                                     let time_to_bandwidth_recovery =
                                         cc.recovery_rtts * (state.RTT_mean as u64 * 100_000);
                                     let (ce_seq, ce_sent) =
