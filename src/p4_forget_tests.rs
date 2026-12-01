@@ -475,18 +475,25 @@ fn p4_outage_tick_still_honours_the_cap() {
         state.p4_forget_hold_ns(),
         410_000_000 + 400_000_000 + 10_000_000
     );
-    let hold = state.p4_forget_hold_ns();
     let mut tx = Tx::new(1);
     tx.buf.target_state = state.target_state.clone();
     let sent = tx.send(0, 6000);
+    // The expiry was fixed at the seal, from the cap of that moment.
+    let cap = tx.buf.p4_forget_deadline();
+    assert_eq!(cap, T + HOLD);
     state.outage.since_ns = Some(T + 1);
     tx.lose(sent[0]);
-    prepare_connected_send_tick(&mut state, &mut tx.buf, T + hold - 1);
+    prepare_connected_send_tick(&mut state, &mut tx.buf, cap - 1);
     assert!(
         tx.q(0).p4_sealed && tx.q(0).fec_now_ns == T,
         "outage: no set_time"
     );
-    prepare_connected_send_tick(&mut state, &mut tx.buf, T + hold);
+    assert_eq!(
+        tx.buf.p4_forget_deadline(),
+        cap,
+        "the slower RTT of the outage ticks does not move it"
+    );
+    prepare_connected_send_tick(&mut state, &mut tx.buf, cap);
     assert!(tx.forgotten(0));
     assert_eq!(tx.forgets(0, P4Forget::Cap), 1);
 }
@@ -599,4 +606,194 @@ fn p4_refused_socket_send_is_committed_without_moving_the_cap() {
         );
     }
     assert_eq!(state.stats.local_send_drops, 2);
+}
+
+// Review regressions. Each assertion states the Brevis 18841af6e contract.
+#[test]
+fn p4_rtt_change_without_a_send_does_not_move_the_sealed_cap() {
+    let longer = p4_forget_hold_ns(410_000_000, 200_000_000);
+    let mut tx = Tx::new(1);
+    let sent = tx.send(0, 6000);
+    assert_eq!(tx.buf.p4_forget_deadline(), T + HOLD);
+    // Feedback elsewhere on this connection raises SRTT without sending this unit again.
+    tx.buf.p4_service(T + 100_000_000, longer);
+    assert_eq!(
+        tx.buf.p4_forget_deadline(),
+        T + HOLD,
+        "Brevis snapshots the cap at seal/accepted commit, not every service"
+    );
+    tx.buf.p4_service(T + HOLD, longer);
+    tx.lose(sent[0]);
+    assert!(tx.forgotten(0) && tx.pump().is_empty());
+
+    // An accepted send of the unit takes the cap of that moment, in either direction.
+    let mut tx = Tx::new(1);
+    let sent = tx.send(0, 6000);
+    tx.lose(sent[0]);
+    tx.buf.p4_service(T + 100_000_000, longer);
+    let repair = tx.build().unwrap();
+    tx.commit(repair, T + 100_000_000);
+    assert_eq!(tx.buf.p4_forget_deadline(), T + 100_000_000 + longer);
+    tx.lose(repair);
+    tx.buf.p4_service(T + 200_000_000, HOLD);
+    assert_eq!(tx.buf.p4_forget_deadline(), T + 100_000_000 + longer);
+    let repair = tx.build().unwrap();
+    tx.commit(repair, T + 200_000_000);
+    assert_eq!(tx.buf.p4_forget_deadline(), T + 200_000_000 + HOLD);
+}
+
+#[test]
+fn p4_expired_owner_is_not_revived_by_a_late_commit() {
+    // At the cap exactly, and just after it.
+    for late in [0, 1] {
+        let mut tx = Tx::new(1);
+        let sent = tx.send(0, 6000);
+        tx.lose(sent[0]);
+        tx.tick(T + HOLD - 1);
+        let prepared = tx.build().unwrap();
+        // The prepared datagram can leave, but time spent encoding/descheduled cannot renew
+        // an already-expired unit. Brevis's actual commit hook reclaims at the commit time first.
+        tx.commit(prepared, T + HOLD + late);
+        assert!(
+            tx.forgotten(0),
+            "accepted commit renewed a unit beyond its previous cap"
+        );
+        assert_eq!(tx.forgets(0, P4Forget::Cap), 1);
+        tx.lose(prepared);
+        assert!(tx.pump().is_empty());
+    }
+    // Accepted just before the cap, the same send renews the unit.
+    let mut tx = Tx::new(1);
+    let sent = tx.send(0, 6000);
+    tx.lose(sent[0]);
+    tx.tick(T + HOLD - 1);
+    let prepared = tx.build().unwrap();
+    tx.commit(prepared, T + HOLD - 1);
+    assert_eq!(tx.buf.p4_forget_deadline(), T + HOLD - 1 + HOLD);
+}
+
+#[test]
+fn p4_outage_duplicate_copy_send_moves_the_cap() {
+    let ConnectionState::Connected(mut state) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T)
+    else {
+        unreachable!()
+    };
+    let mut tx = Tx::new(2);
+    assert!(tx.buf.submit_messages(0, vec![vec![7; 6000]]).is_empty());
+    tx.tick(T);
+    let mut packet = [0; 1200];
+    // Build the ordinary sources until a short final systematic frame can pack a whole
+    // message from the other queue; use the actual target-copy planner, not hand-made tags.
+    let mut mixed = false;
+    for i in 0..30 {
+        if i == 5 {
+            assert!(tx.buf.submit_messages(1, vec![vec![9; 20]]).is_empty());
+            // Make the existing coded queue win the packet head; the whole then fills its tail.
+            tx.buf.scheduled_bytes[1] = tx.buf.scheduled_bytes[0] + packet.len() as u64;
+        }
+        let seq = state.send_sequence_number;
+        tx.buf.fec_prepare_packet(seq);
+        assert_eq!(tx.buf.fill_packet_with_dup(&mut packet, true), packet.len());
+        let (wholes, fec) = target_dup_counts(&packet);
+        let now = T + (i + 1) * 1_000_000;
+        finish_connected_send(
+            &mut state,
+            &mut tx.buf,
+            ConnectedSendKind::Data,
+            SendAttempt {
+                attempted_at_ns: now,
+                error: None,
+            },
+            now,
+            &packet,
+            &packet,
+            2,
+            None,
+        );
+        if wholes > 0 && fec {
+            mixed = true;
+            break;
+        }
+        assert!(
+            !tx.buf.target_copy_pending(),
+            "whole message was not packed with coded frame"
+        );
+    }
+    assert!(
+        mixed,
+        "fixture did not produce actual whole/FEC duplicate pair"
+    );
+    let first_anchor = tx.q(0).fec_send_slot.as_ref().unwrap().p4_last_commit_ns;
+    let seq = state.send_sequence_number;
+    let now = first_anchor + 100_000_000;
+    tx.buf.fec_prepare_packet(seq);
+    assert_eq!(tx.buf.take_target_copy(&mut packet), packet.len());
+    assert!(target_is_copy(&packet));
+    finish_connected_send(
+        &mut state,
+        &mut tx.buf,
+        ConnectedSendKind::Outage,
+        SendAttempt {
+            attempted_at_ns: now,
+            error: None,
+        },
+        now,
+        &packet,
+        &packet,
+        2,
+        None,
+    );
+    assert_eq!(
+        tx.q(0).fec_send_slot.as_ref().unwrap().p4_last_commit_ns,
+        now,
+        "successful outage copy carried the same coded unit"
+    );
+}
+
+#[test]
+fn p4_grouped_unit_needs_k_plus_two_receipts_in_every_group() {
+    let mut tx = Tx::new(1);
+    tx.send(0, 6000);
+    let package = *tx.q(0).fec_retained.keys().next().unwrap();
+    // Exercise the existing grouped-unit geometry without encoding 64k source blocks.
+    let layout = crate::fec::MessageLayout::new(64001, 1).unwrap();
+    assert_eq!(layout.groups, 3);
+    tx.buf.queues[0].retained_bytes = layout.len;
+    {
+        let f = &mut tx.buf.queues[0]
+            .fec_retained
+            .get_mut(&package)
+            .unwrap()
+            .slot;
+        f.message = std::sync::Arc::new(vec![7; layout.len]);
+        f.block_bytes = layout.block_bytes;
+        f.k = layout.k as u32;
+        f.next_id = f.k + 100;
+        f.n = f.next_id;
+        f.p4_delivered = 0;
+        f.p4_acked.clear();
+        f.group_lost = vec![0; layout.groups];
+    }
+    // One systematic symbol of group 2 has no receipt. Seven repairs from group 0
+    // make aggregate delivered == K + 2*groups, but group 2 still has fewer than K_g.
+    let mut delivered = vec![0usize; layout.groups];
+    for ordinal in (0..layout.k as u32)
+        .filter(|&n| n != 2)
+        .chain((0..7).map(|i| layout.k as u32 + 3 * i))
+    {
+        let group = layout.local_id(layout.wire_id(ordinal)).0;
+        delivered[group] += 1;
+        let tag = ((package as u128) << 64) | (1u128 << 32) | ordinal as u128;
+        tx.buf.queues[0].p4_tag_acked(0, tag);
+    }
+    assert_eq!(
+        delivered.iter().sum::<usize>(),
+        layout.k + 2 * layout.groups
+    );
+    assert!(delivered[2] < layout.group(2).1);
+    assert!(
+        tx.q(0).p4_sealed,
+        "aggregate receipts forgot an under-delivered group: {delivered:?}"
+    );
 }

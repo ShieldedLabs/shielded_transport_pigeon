@@ -1639,29 +1639,57 @@ A unit of a segmented message that is not the last is still released as soon
 as every symbol sent for it is finalized with no deficit. Once the root is
 sealed, each unit still held is forgotten at the first of:
 
-- (a) positive receipts cover at least k + 2 of its symbols (k + 2 per coding
-  group for a grouped unit), or every symbol sent for it is finalized with no
-  deficit. A symbol counts once, when the first positive receipt for a
-  datagram carrying it arrives: this includes a receipt for a datagram already
-  declared lost, does not wait for ordered finalization, and counts an
-  original and its duplicate copy as one;
+- (a) positive receipts cover at least k + 2 of its symbols, or every symbol
+  sent for it is finalized with no deficit. A unit with more than one coding
+  group (none at or below 2 MiB) needs k_g + 2 receipts in every group g,
+  since each group decodes on its own. A symbol counts once, when the first
+  positive receipt for a datagram carrying it arrives: this includes a receipt
+  for a datagram already declared lost, does not wait for ordered
+  finalization, and counts an original and its duplicate copy as one;
 - (b) a newer message is accepted into the same send FIFO (same connection,
   same send queue), including one accepted before the older root sealed. A
   message on another queue does not forget it;
-- (c) the cap `max(250 ms, loss_timeout + 2 × SRTT + 10 ms)` passes, where
-  `loss_timeout = 2 × rtt_mean + 10 ms` is the loss timeout above. The cap is
-  measured from the latest datagram of that unit actually committed to UDP,
-  either copy of a duplicated datagram included. Building a datagram, or a
-  send the local socket refuses, does not move it, and an outage does not
-  pause it.
+- (c) the unit's expiry passes. The expiry is
+  `latest accepted send + max(250 ms, 2 × rtt_mean + 10 ms + 2 × SRTT + 10 ms)`,
+  where `2 × rtt_mean + 10 ms` is the minimum component of the loss timeout
+  above, not the whole timeout: the cap does not promise to outlast every
+  loss declaration. It is computed when the root seals and again at each
+  later accepted send of the unit, from `rtt_mean` and SRTT as they are at
+  that moment, and stored. An RTT change between those points does not move
+  it, and an outage does not pause it. A unit already past its expiry at the
+  seal is forgotten at the seal.
 
-Retention after the seal stays within the existing retention quota: each held
-unit charges its source buffer once, whether it is waiting or encoding a
-repair, and a unit that does not fit is forgotten at the seal. Forgetting
-cancels a repair that is planned or being encoded and releases the source.
-A datagram already serialized before the forget is immutable and may still be
-transmitted afterwards, but its commit, receipt or loss can never revive the
-owner.
+Every accepted datagram that carries symbols of the unit moves the expiry:
+an original, a repair, and either copy of a duplicated datagram, whatever
+path sent the copy (an outage probe included). ACK-only datagrams and
+building a datagram do not. At each accepted send the expiries that have
+passed by the send time are applied first, on every queue, and only then is
+the unit renewed: a repair built before the expiry and accepted at or after
+it leaves, but does not renew the unit.
+
+"Accepted" is the point where the implementation commits a datagram, and
+that point is implementation-specific. Here it is the local socket accepting
+the datagram: a send the socket refuses is consumed as a dropped packet
+(every send attempt consumes its packet and nonce, see the nonce rules) and
+does not move the expiry. The Brevis frame adapter
+commits when it publishes the datagram to its raw transmit ring, before the
+socket send, and its direct path retries a refused datagram instead of
+consuming it.
+
+Memory policy after the seal is also implementation-specific and can change
+repair traffic under memory pressure. Here an open root is not charged to
+the retention quota; at the seal each unit still held charges its own buffer
+once, whether it is waiting or encoding a repair, and a unit that does not
+fit is forgotten at the seal. Nothing is evicted to make room. Brevis
+charges the whole source message once when a unit completes its original
+train, and makes room by evicting the sealed unit with the oldest latest
+send. With an interleave width above 1 (research only; the shipped width is
+1) a root that seals while another root is parked is forgotten at once.
+
+Forgetting cancels a repair that is planned or being encoded and releases
+the source. A datagram already serialized before the forget is immutable and
+may still be transmitted afterwards, but its commit, receipt or loss can
+never revive the owner.
 
 #### Design loss and risk
 
