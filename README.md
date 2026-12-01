@@ -9,7 +9,9 @@ infrastructure. Applications supply peer addresses and keys.
 
 STP provides **unordered, best-effort messages**, not reliable byte streams.
 Proactive repair symbols and loss top-up improve delivery, but a sender forgets a
-message once its planned send work is finished. Delivery is not guaranteed.
+message soon after its planned send work is finished: once enough of it is
+acknowledged, a newer message is submitted to the same queue, or a short cap
+(at least 250 ms after its last send) passes. Delivery is not guaranteed.
 
 - **No library threads.** You drive a `Pump` from a thread of your own
   (`run_for`) or between frames (`run_until`).

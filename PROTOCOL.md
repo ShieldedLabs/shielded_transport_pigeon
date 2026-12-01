@@ -1549,10 +1549,13 @@ remains as described above).
 #### Proactive coded parity (P4 target policy)
 
 Race policy P4 (message-bound repair), interleave width 1, no slipstream,
-no event-triggered repair, no medium-duration bonus (0) and no repair after a
-message finishes sending: P4 seals and forgets an owner when its planned
-send work is done. Messages that fit in one datagram are whole frames and
-get no coded parity (only duplication, below).
+no event-triggered repair, no medium-duration bonus (0) and no planned repair
+after a message finishes sending: P4 seals an owner when its planned send
+work (sources, proactive repair and tail) is done. A sealed owner takes no new
+planned work, but it is forgotten later ("Loss top-up" below) and until then
+each loss declared for its DATA still adds one repair. Messages that fit in
+one datagram are whole frames and get no coded parity (only duplication,
+below).
 
 For a coded logical message with K source symbols (K ≤ 32000 per plan) the
 sender picks the smallest proactive repair count r with
@@ -1623,13 +1626,42 @@ old proactive count. The cumulative repair allowance retains every repair alread
 old layout, without refund. The new layout reserves its full proactive plan
 again within that same remaining allowance, not merely the difference between
 the old and new proactive counts; previously emitted equations are not useful
-to its new decoder. The 1:1 loss top-up is preserved only while the owner is
-open, the end-of-message tail is applied once at the final tail, and nothing is
-added after the owner is sealed.
+to its new decoder. The 1:1 loss top-up is preserved while the owner is
+known, the end-of-message tail is applied once at the final tail, and nothing
+but loss top-up is added after the owner is sealed.
 
-Loss top-up: while an owner is still sending, its planned repairs are
+Loss top-up: while an owner is known, its planned repairs are
 `proactive + tail_added + one replacement per known lost own DATA packet`
-(exactly 1:1). Losses learned after the owner is sealed add nothing.
+(exactly 1:1). Losses learned after the owner is forgotten add nothing.
+
+Seal, then delay the forget. Sealing ends planned work; it does not forget.
+A unit of a segmented message that is not the last is still released as soon
+as every symbol sent for it is finalized with no deficit. Once the root is
+sealed, each unit still held is forgotten at the first of:
+
+- (a) positive receipts cover at least k + 2 of its symbols (k + 2 per coding
+  group for a grouped unit), or every symbol sent for it is finalized with no
+  deficit. A symbol counts once, when the first positive receipt for a
+  datagram carrying it arrives: this includes a receipt for a datagram already
+  declared lost, does not wait for ordered finalization, and counts an
+  original and its duplicate copy as one;
+- (b) a newer message is accepted into the same send FIFO (same connection,
+  same send queue), including one accepted before the older root sealed. A
+  message on another queue does not forget it;
+- (c) the cap `max(250 ms, loss_timeout + 2 × SRTT + 10 ms)` passes, where
+  `loss_timeout = 2 × rtt_mean + 10 ms` is the loss timeout above. The cap is
+  measured from the latest datagram of that unit actually committed to UDP,
+  either copy of a duplicated datagram included. Building a datagram, or a
+  send the local socket refuses, does not move it, and an outage does not
+  pause it.
+
+Retention after the seal stays within the existing retention quota: each held
+unit charges its source buffer once, whether it is waiting or encoding a
+repair, and a unit that does not fit is forgotten at the seal. Forgetting
+cancels a repair that is planned or being encoded and releases the source.
+A datagram already serialized before the forget is immutable and may still be
+transmitted afterwards, but its commit, receipt or loss can never revive the
+owner.
 
 #### Design loss and risk
 

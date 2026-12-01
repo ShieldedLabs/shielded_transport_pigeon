@@ -732,6 +732,7 @@ struct MessageSendContext {
     fec_send_slot: Option<FecSendSlot>,
     p4_open: bool,
     p4_closing: bool,
+    p4_sealed: bool,
     p4_tail_refreshed: bool,
     segmented_send: Option<SegmentedSend>,
     fec_retained: HashMap<u64, RetainedFecSlot>,
@@ -761,6 +762,7 @@ impl MessageSendContext {
             fec_send_slot: None,
             p4_open: false,
             p4_closing: false,
+            p4_sealed: false,
             p4_tail_refreshed: false,
             segmented_send: None,
             fec_retained: HashMap::new(),
@@ -805,6 +807,7 @@ impl MessageSendContext {
             fec_send_slot,
             p4_open,
             p4_closing,
+            p4_sealed,
             p4_tail_refreshed,
             segmented_send,
             fec_retained,
@@ -1054,6 +1057,7 @@ pub struct UnreliableSendBuffer {
     retained_bytes: usize,
     p4_open: bool,
     p4_closing: bool,
+    p4_sealed: bool,
     p4_tail_refreshed: bool,
     rescue_ready: VecDeque<u64>,
     rescue_ready_count: usize,
@@ -1096,6 +1100,13 @@ pub struct UnreliableSendBuffer {
     event_repair: EventRepairInfo,
     event_sink: std::sync::Arc<EventSink>,
     commit_marks: std::collections::BTreeMap<u64, Vec<CommitMark>>,
+    /// P4 tags of datagrams declared lost while their owner was known, keyed by the datagram that
+    /// may still be acknowledged late: (tagged datagram, tags).
+    p4_lost_tags: std::collections::BTreeMap<u64, (u64, Vec<u128>)>,
+    /// P4 forget cap measured from a unit's latest committed send.
+    p4_forget_hold_ns: u64,
+    /// Sealed P4 units forgotten, indexed by `P4Forget`.
+    p4_forgets: [u64; 5],
     budget_root: Option<std::sync::Arc<std::sync::Mutex<BudgetRoot>>>,
     budget_sink: std::sync::Arc<std::sync::Mutex<BudgetBaseInfo>>,
     target_root_sequence: u64,
@@ -1125,6 +1136,11 @@ pub struct FecSendSlot {
     pub loss_estimate: f64,
     finalized_symbols: u32,
     send_started_ns: u64,
+    /// P4: latest committed UDP send carrying this unit, the forget-cap anchor.
+    p4_last_commit_ns: u64,
+    /// P4: symbols with a positive receipt, each ordinal counted once.
+    p4_delivered: u32,
+    p4_acked: Vec<u64>,
     original_send_duration_ns: Option<u64>,
     repair_policy: crate::fec_adapt::RepairPolicy,
     rescue_rounds: u8,
@@ -1312,6 +1328,25 @@ struct CommitMark {
 }
 const FEC_RETAIN_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 const FEC_RETAIN_SLOTS: usize = 4096;
+/// P4 "seal, then delay the forget": a sealed owner stays known for late loss top-up until enough
+/// of it is positively acknowledged, a newer message enters its send FIFO, or this cap passes after
+/// its latest committed send.
+const P4_FORGET_FLOOR_NS: u64 = 250_000_000;
+const P4_FORGET_ACK_NS: u64 = 10_000_000;
+fn p4_forget_hold_ns(loss_timeout_ns: u64, srtt_ns: u64) -> u64 {
+    loss_timeout_ns
+        .saturating_add(srtt_ns.saturating_mul(2))
+        .saturating_add(P4_FORGET_ACK_NS)
+        .max(P4_FORGET_FLOOR_NS)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum P4Forget {
+    Delivered,
+    Finalized,
+    Newer,
+    Cap,
+    Quota,
+}
 #[derive(Debug)]
 struct RetainedFecSlot {
     slot: FecSendSlot,
@@ -1319,6 +1354,12 @@ struct RetainedFecSlot {
     expires_ns: u64,
 }
 impl FecSendSlot {
+    /// P4 forget condition (a): k + 2 symbols positively acknowledged, per coding group.
+    fn p4_delivered_enough(&self) -> bool {
+        let groups = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes)
+            .map_or(1, |l| l.groups as u32);
+        self.p4_delivered >= self.k.saturating_add(2 * groups)
+    }
     fn rescue_plan(&mut self) {
         if !self.repair_policy.feedback()
             || self.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound
@@ -2305,6 +2346,7 @@ impl UnreliableSendBuffer {
             retained_bytes: 0,
             p4_open: false,
             p4_closing: false,
+            p4_sealed: false,
             p4_tail_refreshed: false,
             rescue_ready: VecDeque::new(),
             rescue_ready_count: 0,
@@ -2347,6 +2389,9 @@ impl UnreliableSendBuffer {
             event_repair: EventRepairInfo::default(),
             event_sink: std::sync::Arc::new(EventSink::default()),
             commit_marks: std::collections::BTreeMap::new(),
+            p4_lost_tags: std::collections::BTreeMap::new(),
+            p4_forget_hold_ns: P4_FORGET_FLOOR_NS,
+            p4_forgets: [0; 5],
             budget_root: None,
             budget_sink: std::sync::Arc::new(std::sync::Mutex::new(BudgetBaseInfo::default())),
             target_root_sequence: 0,
@@ -2911,12 +2956,16 @@ impl UnreliableSendBuffer {
                 self.fec_retained.get_mut(&package).map(|r| &mut r.slot)
             };
             let Some(f) = f else { continue };
-            if f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound && self.p4_closing {
-                continue;
-            }
             let first = tag as u32;
             if seq < f.first_seq || first.saturating_add(count) > f.next_id {
                 continue;
+            }
+            if lost && f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound {
+                self.p4_lost_tags
+                    .entry(seq)
+                    .or_insert_with(|| (seq, Vec::new()))
+                    .1
+                    .push(tag);
             }
             f.finalized_symbols = f.finalized_symbols.saturating_add(count);
             if lost {
@@ -2952,10 +3001,188 @@ impl UnreliableSendBuffer {
                     self.rescue_ready_count -= 1;
                 }
                 if done {
+                    if self.p4_sealed {
+                        self.p4_forgets[P4Forget::Finalized as usize] += 1;
+                    }
                     self.remove_retained(package);
+                    self.p4_settle();
                 }
             }
         }
+    }
+    fn p4_slot_mut(&mut self, seq: u64, tag: u128) -> Option<&mut FecSendSlot> {
+        let package = (tag >> 64) as u64;
+        let count = ((tag >> 32) & 0xffff_ffff) as u32;
+        let f = if self.fec_send_slot.is_some()
+            && package == self.fec_rescue_package.unwrap_or(self.send_package_id)
+        {
+            self.fec_send_slot.as_mut()
+        } else if self.fec_suspended.is_some() && package == self.send_package_id {
+            self.fec_suspended.as_mut()
+        } else {
+            self.fec_retained.get_mut(&package).map(|r| &mut r.slot)
+        }?;
+        (f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound
+            && count != 0
+            && seq >= f.first_seq
+            && (tag as u32).saturating_add(count) <= f.next_id)
+            .then_some(f)
+    }
+    fn p4_parked(&mut self, tag: u128, apply: impl FnOnce(&mut Self)) -> bool {
+        let package = (tag >> 64) as u64;
+        let Some(index) = self
+            .interleave_parked
+            .iter()
+            .position(|c| c.owns_package(package))
+        else {
+            return false;
+        };
+        let mut context = self.interleave_parked.remove(index).unwrap();
+        context.swap(self);
+        apply(self);
+        context.swap(self);
+        self.interleave_parked.insert(index, context);
+        true
+    }
+    /// A datagram carrying `tag` was handed to UDP at `sent`. Only this refreshes the forget cap.
+    fn p4_tag_committed(&mut self, seq: u64, tag: u128, sent: u64) {
+        if self.p4_parked(tag, |q| q.p4_tag_committed(seq, tag, sent)) {
+            return;
+        }
+        if let Some(f) = self.p4_slot_mut(seq, tag) {
+            f.p4_last_commit_ns = f.p4_last_commit_ns.max(sent);
+        }
+    }
+    /// A positive receipt arrived for a datagram carrying `tag`. Each symbol counts once, whether
+    /// the receipt is for the original, its duplicate copy, or a datagram already declared lost.
+    fn p4_tag_acked(&mut self, seq: u64, tag: u128) {
+        if self.p4_parked(tag, |q| q.p4_tag_acked(seq, tag)) {
+            return;
+        }
+        let Some(f) = self.p4_slot_mut(seq, tag) else {
+            return;
+        };
+        let first = tag as u32;
+        let count = ((tag >> 32) & 0xffff_ffff) as u32;
+        for ordinal in first..first + count {
+            let (word, bit) = (ordinal as usize / 64, 1u64 << (ordinal % 64));
+            if f.p4_acked.len() <= word {
+                f.p4_acked.resize(word + 1, 0);
+            }
+            if f.p4_acked[word] & bit == 0 {
+                f.p4_acked[word] |= bit;
+                f.p4_delivered += 1;
+            }
+        }
+        if f.p4_delivered_enough() && self.p4_sealed {
+            self.p4_forget_unit((tag >> 64) as u64, P4Forget::Delivered);
+        }
+    }
+    fn p4_lost_acked(&mut self, seq: u64) {
+        if let Some((tagged, tags)) = self.p4_lost_tags.remove(&seq) {
+            for tag in tags {
+                self.p4_tag_acked(tagged, tag);
+            }
+        }
+    }
+    /// Forgets one sealed unit. A repair it was sending is cancelled with it; datagrams already
+    /// serialized keep their bytes but find no owner on commit, receipt or loss.
+    fn p4_forget_unit(&mut self, package: u64, cause: P4Forget) {
+        if self.fec_rescue_package == Some(package) && self.fec_send_slot.is_some() {
+            self.fec_send_slot = None;
+            self.fec_rescue_package = None;
+            self.resume_suspended();
+        } else if self.remove_retained(package).is_none() {
+            return;
+        }
+        self.p4_forgets[cause as usize] += 1;
+        self.p4_settle();
+    }
+    fn p4_sealed_packages(&self) -> Vec<u64> {
+        let active = self
+            .fec_rescue_package
+            .filter(|_| self.fec_send_slot.is_some());
+        self.fec_retained.keys().copied().chain(active).collect()
+    }
+    /// Forgets every unit of the sealed root.
+    fn p4_forget_sealed(&mut self, cause: P4Forget) {
+        if !self.p4_sealed {
+            return;
+        }
+        for package in self.p4_sealed_packages() {
+            self.p4_forget_unit(package, cause);
+        }
+        self.p4_settle();
+    }
+    /// Forgets sealed units whose cap passed. The cap follows committed sends only and keeps
+    /// running through an outage.
+    fn p4_forget_expired(&mut self, now: u64) {
+        if !self.p4_sealed {
+            return;
+        }
+        let hold = self.p4_forget_hold_ns;
+        let expired = |f: &FecSendSlot| now >= f.p4_last_commit_ns.saturating_add(hold);
+        if self.fec_rescue_package.is_some() && self.fec_send_slot.as_ref().is_some_and(expired) {
+            self.p4_forget_unit(self.fec_rescue_package.unwrap(), P4Forget::Cap);
+        }
+        let packages: Vec<u64> = self
+            .fec_retained
+            .iter()
+            .filter(|(_, r)| expired(&r.slot))
+            .map(|(&p, _)| p)
+            .collect();
+        for package in packages {
+            self.p4_forget_unit(package, P4Forget::Cap);
+        }
+        self.p4_settle();
+    }
+    fn p4_forget_deadline(&self) -> u64 {
+        if !self.p4_sealed {
+            return u64::MAX;
+        }
+        self.fec_retained
+            .values()
+            .map(|r| &r.slot)
+            .chain(
+                self.fec_send_slot
+                    .as_ref()
+                    .filter(|_| self.fec_rescue_package.is_some()),
+            )
+            .map(|f| f.p4_last_commit_ns.saturating_add(self.p4_forget_hold_ns))
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+    /// A sealed root with no unit left is fully forgotten.
+    fn p4_settle(&mut self) {
+        if self.p4_sealed
+            && self.fec_retained.is_empty()
+            && !(self.fec_rescue_package.is_some() && self.fec_send_slot.is_some())
+        {
+            self.p4_sealed = false;
+            self.rescue_ready.clear();
+            self.p4_lost_tags.clear();
+        }
+    }
+    /// The root sealed with units still unresolved: keep them, within the retention quota, for
+    /// late loss top-up.
+    fn p4_seal_retained(&mut self) {
+        self.p4_sealed = true;
+        for package in self.p4_sealed_packages() {
+            let Some(r) = self.fec_retained.get_mut(&package) else {
+                continue;
+            };
+            if r.slot.p4_delivered_enough() {
+                self.p4_forget_unit(package, P4Forget::Delivered);
+                continue;
+            }
+            if r.slot.retention_lease.is_none() {
+                r.slot.retention_lease = self.retention_quota.acquire(r.slot.message.len());
+            }
+            if r.slot.retention_lease.is_none() {
+                self.p4_forget_unit(package, P4Forget::Quota);
+            }
+        }
+        self.p4_settle();
     }
     fn remove_retained(&mut self, package: u64) -> Option<RetainedFecSlot> {
         let r = self.fec_retained.remove(&package)?;
@@ -3021,12 +3248,20 @@ impl UnreliableSendBuffer {
     }
     fn retain_fec(&mut self, mut slot: FecSendSlot, package: u64) {
         if slot.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound {
-            if !self.p4_open || self.p4_closing || matches!(slot.encoder, FecEncoderState::Failed) {
+            if !(self.p4_open || self.p4_sealed) || matches!(slot.encoder, FecEncoderState::Failed)
+            {
                 return;
             }
             slot.original_symbols.get_or_insert(slot.next_id);
             self.remove_retained(package);
             if slot.next_id >= slot.n && slot.finalized_symbols >= slot.next_id {
+                if self.p4_sealed {
+                    self.p4_forgets[P4Forget::Finalized as usize] += 1;
+                }
+                return;
+            }
+            if self.p4_sealed && slot.p4_delivered_enough() {
+                self.p4_forgets[P4Forget::Delivered as usize] += 1;
                 return;
             }
             self.retained_bytes += slot.message.len();
@@ -3135,6 +3370,7 @@ impl UnreliableSendBuffer {
             if self.queue_bytes_filled == 0 || self.queue_bytes_filled + m.len() <= capacity {
                 self.queue_bytes_filled += m.len();
                 self.message_queue.push_back((dscp, m));
+                self.p4_forget_sealed(P4Forget::Newer);
             } else {
                 rejected.push((dscp, m));
                 rejected.extend(iter);
@@ -3214,7 +3450,7 @@ impl UnreliableSendBuffer {
             && self.fec_send_slot.is_none()
             && self.fec_suspended.is_none()
             && self.segmented_send.is_none()
-            && self.rescue_ready_count == 0
+            && (self.rescue_ready_count == 0 || self.p4_closing)
         {
             if self.slipstream {
                 self.slipstream_trace_event(
@@ -3238,14 +3474,22 @@ impl UnreliableSendBuffer {
                     row.sealed_ns = self.fec_now_ns;
                 }
             }
-            self.fec_retained.clear();
-            self.retained_bytes = 0;
-            self.rescue_ready.clear();
             self.p4_open = false;
             self.p4_closing = false;
             self.p4_tail_refreshed = false;
             self.event_root_latched = false;
             self.budget_root = None;
+            // Seal as before; only the forget is delayed, and only while this is the newest
+            // message of its send FIFO.
+            if self.message_queue.is_empty() && self.interleave_parked.is_empty() {
+                self.p4_seal_retained();
+            } else {
+                self.fec_retained.clear();
+                self.retained_bytes = 0;
+                self.rescue_ready.clear();
+                self.rescue_ready_count = 0;
+                self.p4_lost_tags.clear();
+            }
         }
     }
     fn p4_event_repair(&mut self, e: &AcceptedCcEvent) {
@@ -3418,6 +3662,7 @@ impl UnreliableSendBuffer {
     }
     fn reclaim_finished_partial(&mut self) {
         self.fec_expire_active_rescue();
+        self.p4_forget_expired(self.fec_now_ns);
         if let Some((msg, start_byte)) = &self.partial_send_slot {
             if *start_byte as usize >= msg.len() {
                 let msg_len = msg.len();
@@ -3442,7 +3687,12 @@ impl UnreliableSendBuffer {
             }
         }
         if let Some(f) = &self.fec_send_slot {
-            if f.next_id >= f.n {
+            // A closing P4 root seals now; a loss learned since its last planned symbol is topped
+            // up from the sealed unit.
+            let sealing = self.p4_closing
+                && self.fec_rescue_package.is_none()
+                && f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound;
+            if f.next_id >= f.n || sealing {
                 let message_len = f.message.len();
                 let rescue = self.fec_rescue_package.take();
                 let package = rescue.unwrap_or(self.send_package_id);
@@ -3473,6 +3723,7 @@ impl UnreliableSendBuffer {
             }
         }
         self.p4_finish_if_idle();
+        self.p4_settle();
     }
     fn fec_block_bytes(&self, message_len: usize, payload_len: usize) -> Option<usize> {
         if self.fec_adaptive.is_none()
@@ -3591,6 +3842,8 @@ impl UnreliableSendBuffer {
     ) {
         let layout = crate::fec::MessageLayout::new(message.len(), block_bytes).unwrap();
         let k = layout.k as u32;
+        // A new root never coexists with sealed owners of an older message.
+        self.p4_forget_sealed(P4Forget::Newer);
         let a = self
             .fec_adaptive
             .as_ref()
@@ -3916,6 +4169,9 @@ impl UnreliableSendBuffer {
             dscp: self.current_dscp,
             finalized_symbols: 0,
             send_started_ns: self.fec_now_ns,
+            p4_last_commit_ns: self.fec_now_ns,
+            p4_delivered: 0,
+            p4_acked: Vec::new(),
             original_send_duration_ns: None,
             repair_policy: a.policy,
             rescue_rounds: 0,
@@ -4730,12 +4986,78 @@ impl SendQueues {
         for q in &mut self.queues {
             q.fec_commit_marks(seq, sent);
         }
+        // Every committed copy of a datagram refreshes the forget cap of the P4 units it carries.
+        let base = self.target_dup_base(seq);
+        self.p4_packet_tags(base, |q, tag| q.p4_tag_committed(base, tag, sent));
         self.queued_commit(seq);
+    }
+    fn target_dup_base(&self, seq: u64) -> u64 {
+        if self.target_dup_pairs.is_empty() || self.target_dup_pairs.contains_key(&seq) {
+            return seq;
+        }
+        seq.checked_sub(1)
+            .filter(|b| self.target_dup_pairs.contains_key(b))
+            .unwrap_or(seq)
+    }
+    /// Visits the tags of a datagram that is not finalized yet, without consuming them.
+    fn p4_packet_tags(&mut self, seq: u64, mut apply: impl FnMut(&mut UnreliableSendBuffer, u128)) {
+        if seq > self.next_packet_seq || self.next_packet_seq - seq >= PACKETS_WAITING_ACK_CAPACITY
+        {
+            return;
+        }
+        let (Some(tags), Some(owners)) = (&self.fec_packet_tags, &self.packet_owner) else {
+            return;
+        };
+        let index = seq % PACKETS_WAITING_ACK_CAPACITY;
+        let owner = owners[index as usize];
+        let last = (owner, tags.get(index as usize));
+        let by_owner = self.fec_owner_tags.get(&index).into_iter().flatten().copied();
+        let extra = self.fec_extra_packet_tags.get(&index).into_iter().flatten();
+        for (owner, tag) in by_owner
+            .chain(extra.map(|&tag| (owner, tag)))
+            .chain(std::iter::once(last))
+        {
+            if tag != 0 {
+                if let Some(q) = self.queues.get_mut(owner as usize) {
+                    apply(q, tag);
+                }
+            }
+        }
+    }
+    /// A positive receipt arrived for `seq`: at most once per datagram, possibly after it was
+    /// declared lost.
+    fn fec_on_packet_acked(&mut self, seq: u64) {
+        for q in &mut self.queues {
+            q.p4_lost_acked(seq);
+        }
+        let base = self.target_dup_base(seq);
+        self.p4_packet_tags(base, |q, tag| q.p4_tag_acked(base, tag));
+    }
+    /// Applies the P4 forget cap. Runs on every send tick, outage or not.
+    fn p4_service(&mut self, now: u64, hold_ns: u64) {
+        for q in &mut self.queues {
+            q.p4_forget_hold_ns = hold_ns;
+            q.p4_forget_expired(now);
+        }
+    }
+    fn p4_forget_deadline(&self) -> u64 {
+        self.queues
+            .iter()
+            .map(|q| q.p4_forget_deadline())
+            .min()
+            .unwrap_or(u64::MAX)
     }
     fn fec_prepare_packet(&mut self, seq: u64) {
         for q in &mut self.queues {
             if let Some(marks) = q.commit_marks.remove(&seq) {
                 q.event_repair.marks_abandoned += marks.iter().map(|m| m.event as u64).sum::<u64>();
+            }
+            while q
+                .p4_lost_tags
+                .first_key_value()
+                .is_some_and(|(&old, _)| seq - old.min(seq) >= PACKETS_WAITING_ACK_CAPACITY)
+            {
+                q.p4_lost_tags.pop_first();
             }
         }
         self.next_packet_seq = seq;
@@ -4764,6 +5086,14 @@ impl SendQueues {
                 if let [Some(a), Some(b)] = *pair {
                     self.target_dup_pairs.remove(&base);
                     self.fec_finalize_original(base, a && b);
+                    if a && b {
+                        // Either copy may still be acknowledged late.
+                        for q in &mut self.queues {
+                            if let Some(lost) = q.p4_lost_tags.get(&base).cloned() {
+                                q.p4_lost_tags.insert(base + 1, lost);
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -6426,6 +6756,14 @@ impl ConnectionStateConnected {
         } else {
             None
         }
+    }
+    /// P4 forget cap: max(250 ms, loss timeout + 2 * SRTT + 10 ms), with the loss timeout
+    /// 2 * rtt_mean + 10 ms.
+    fn p4_forget_hold_ns(&self) -> u64 {
+        let rtt_ns = self.RTT_mean as u64 * 100_000;
+        let loss_timeout_ns = (rtt_ns as f64 * crate::ship::CC.loss_timeout_rtts) as u64
+            + crate::ship::ACK.max_delay_us as u64 * 1000;
+        p4_forget_hold_ns(loss_timeout_ns, self.loss_timer.srtt_ns)
     }
     fn send_time(&self, sequence: u64) -> u64 {
         get_send_time_for_sequence_number(
@@ -9503,6 +9841,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             else {
                                                 continue;
                                             };
+                                            existing_connection
+                                                .unreliable_send_buffer
+                                                .fec_on_packet_acked(index);
                                             // Positive admission is unique, but PMTU accounting
                                             // retires the ordinary record. Capture exact send time
                                             // and delivered bytes before that retirement.
@@ -11351,6 +11692,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     } else {
                                         include(parked_send_deadline(c, now, &cc));
                                     }
+                                    include(conn.unreliable_send_buffer.p4_forget_deadline());
                                     include(c.ack_timer.saturating_add(1));
                                     if !conn.unreliable_send_buffer.target_copy_pending()
                                         && c.send_sequence_number - c.packets_waiting_ack_tail
@@ -11810,6 +12152,7 @@ fn prepare_connected_send_tick(
     if state.outage.since_ns.is_none() {
         buf.set_time(now, state.RTT_mean as u64 * 100_000);
     }
+    buf.p4_service(now, state.p4_forget_hold_ns());
     if !state.tu_assessment_settled
         && !state.recovery.assessment_unresolved()
         && !state.deferred_tu.is_some_and(|tu| tu > state.current_tu)
@@ -13318,6 +13661,10 @@ mod startup_tests;
 #[cfg(test)]
 #[path = "replacement_tests.rs"]
 mod replacement_tests;
+#[cfg(test)]
+#[path = "p4_forget_tests.rs"]
+mod p4_forget_tests;
+
 #[cfg(test)]
 #[path = "send_lane_tests.rs"]
 mod send_lane_tests;
