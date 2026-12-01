@@ -11048,6 +11048,23 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                     }
                                     if state.outage.since_ns.is_none()
+                                        && state.send_sequence_number
+                                            > state.packets_waiting_ack_tail
+                                        && state.outage.pending_since_ns.is_some_and(|start| {
+                                            current_time_now_ns.saturating_sub(
+                                                start.max(state.last_ack_received_time),
+                                            ) >= OUTAGE_ACK_SILENCE_NS
+                                        })
+                                    {
+                                        enter_outage(
+                                            state,
+                                            &mut connection_tracking_data.unreliable_send_buffer,
+                                            current_time_now_ns,
+                                            connection_tracking_data.two_byte_send_prefix,
+                                            loss_trace.as_mut(),
+                                        );
+                                    }
+                                    if state.outage.since_ns.is_none()
                                         && current_time_now_ns >= state.recovery.next_probe
                                         && !connection_tracking_data
                                             .unreliable_send_buffer
@@ -11096,97 +11113,24 @@ pub(crate) fn new_reference_pump_with_options(
                                             loss_trace.as_mut(),
                                         );
                                     }
-                                    if state.outage.since_ns.is_none()
-                                        && state.send_sequence_number
-                                            > state.packets_waiting_ack_tail
-                                        && state.outage.pending_since_ns.is_some_and(|start| {
-                                            current_time_now_ns.saturating_sub(
-                                                start.max(state.last_ack_received_time),
-                                            ) >= OUTAGE_ACK_SILENCE_NS
-                                        })
-                                    {
-                                        enter_outage(
+                                    if state.outage.since_ns.is_some() {
+                                        if !send_outage_probe_if_due(
                                             state,
                                             &mut connection_tracking_data.unreliable_send_buffer,
-                                            current_time_now_ns,
                                             connection_tracking_data.two_byte_send_prefix,
+                                            current_time_now_ns,
+                                            &mut packet_memory_send[..],
+                                            &mut packet_memory_encrypted[..],
                                             loss_trace.as_mut(),
-                                        );
-                                    }
-                                    if state.outage.since_ns.is_some() {
-                                        if state.outage.probe_due(current_time_now_ns) {
-                                            let seq = state.send_sequence_number;
-                                            // Preserve the copy's original+1 nonce; only the
-                                            // first outage slot can have an application copy.
-                                            let probe_size = if connection_tracking_data
-                                                .unreliable_send_buffer.target_copy_pending() {
-                                                state.current_tu
-                                            } else {
-                                                state.recovery.probe_size(state.current_tu)
-                                            };
-                                            let mut kind = if probe_size == crate::mtu_recovery::SMALL {
-                                                ConnectedSendKind::Reachability
-                                            } else {
-                                                ConnectedSendKind::ReachabilityCurrent
-                                            };
-                                            let probe_payload_len = probe_size as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap();
-                                            packet_memory_send[..probe_payload_len].fill(0xff);
-                                            if probe_size == state.current_tu
-                                                && connection_tracking_data
-                                                    .unreliable_send_buffer
-                                                    .target_copy_pending()
-                                            {
-                                                kind = ConnectedSendKind::Outage;
-                                                let buf = &mut connection_tracking_data
-                                                    .unreliable_send_buffer;
-                                                buf.fec_prepare_packet(seq);
-                                                // The copy carries application data, so it
-                                                // keeps the probe's full current-TU size.
-                                                let copied = buf.take_target_copy(
-                                                    &mut packet_memory_send[..probe_payload_len],
-                                                );
-                                                assert_eq!(copied, probe_payload_len, "application data must fill the current TU");
-                                            }
-                                            let probe_dscp = if target_is_copy(
-                                                &packet_memory_send[..probe_payload_len],
-                                            ) {
-                                                connection_tracking_data
-                                                    .unreliable_send_buffer
-                                                    .last_dscp
-                                            } else {
-                                                Dscp::Af21
-                                            };
-                                            let Some(packet_len) = seal_connected_packet(
-                                                &mut state.cipher,
-                                                connection_tracking_data.two_byte_send_prefix,
-                                                seq,
-                                                &packet_memory_send[..probe_payload_len],
-                                                &mut packet_memory_encrypted[..],
-                                                current_time_now_ns,
-                                            ) else {
-                                                return false;
-                                            };
-                                            let send_time = udp_send_with_congestion_and_dscp(
+                                            |packet, dscp| udp_send_with_congestion_and_dscp(
                                                 socket,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
-                                                &packet_memory_encrypted[..packet_len],
-                                                probe_dscp,
+                                                packet,
+                                                dscp,
                                                 false,
-                                            );
-                                            finish_connected_send(
-                                                state,
-                                                &mut connection_tracking_data
-                                                    .unreliable_send_buffer,
-                                                kind,
-                                                send_time,
-                                                current_time_now_ns,
-                                                &packet_memory_encrypted[..packet_len],
-                                                &packet_memory_send[..probe_payload_len],
-                                                connection_tracking_data.two_byte_send_prefix,
-                                                loss_trace.as_mut(),
-                                            );
-                                        }
+                                            ),
+                                        ) { return false; }
                                         return true;
                                     }
                                     if state.congestion_event_time_ns == 0 {
@@ -11993,7 +11937,8 @@ use crate::native_sockets::*;
 const OUTAGE_ACK_SILENCE_NS: u64 = 2_000_000_000;
 const OUTAGE_TIMEOUT_NS: u64 = 120_000_000_000;
 const OUTAGE_FIRST_PROBE_NS: u64 = 250_000_000;
-const OUTAGE_MAX_PROBE_NS: u64 = 4_000_000_000;
+const OUTAGE_MAX_PROBE_NS: u64 = 3_900_000_000;
+const OUTAGE_MIN_PROOF_AGE_NS: u64 = 4_000_000_000;
 const OUTAGE_PROBE_RECORDS: usize = 32;
 #[derive(Debug, Default)]
 struct OutageState {
@@ -12028,7 +11973,7 @@ fn recent_outage_probe_acked(
             && seq >= state.packets_waiting_ack_tail
             && seq < state.send_sequence_number
             && state.packets_waiting_ack_field[(bit / 64) as usize] & (1 << (bit % 64)) != 0
-            && now - sent <= state.outage.max_probe_age_ns.max(OUTAGE_MAX_PROBE_NS)
+            && now - sent <= state.outage.max_probe_age_ns.max(OUTAGE_MIN_PROOF_AGE_NS)
     })
 }
 impl OutageState {
@@ -12058,6 +12003,74 @@ impl OutageState {
         now.saturating_sub(last_ack) >= OUTAGE_TIMEOUT_NS
     }
 }
+// Shared by the Pump and deterministic packet-path tests. The callback replaces
+// only the socket attempt; construction, nonce consumption and commit are common.
+fn send_outage_probe_if_due(
+    state: &mut ConnectionStateConnected,
+    buf: &mut SendQueues,
+    prefix: u16,
+    now: u64,
+    packet_memory_send: &mut [u8],
+    packet_memory_encrypted: &mut [u8],
+    trace: Option<&mut crate::loss_trace::LossTrace>,
+    mut send: impl FnMut(&[u8], Dscp) -> SendAttempt,
+) -> bool {
+    if !state.outage.probe_due(now) {
+        return true;
+    }
+    let seq = state.send_sequence_number;
+    // Preserve the copy's original+1 nonce; only the
+    // first outage slot can have an application copy.
+    let probe_size = if buf.target_copy_pending() {
+        state.current_tu
+    } else {
+        state.recovery.probe_size(state.current_tu)
+    };
+    let mut kind = if probe_size == crate::mtu_recovery::SMALL {
+        ConnectedSendKind::Reachability
+    } else {
+        ConnectedSendKind::ReachabilityCurrent
+    };
+    let probe_payload_len = probe_size as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap();
+    packet_memory_send[..probe_payload_len].fill(0xff);
+    if probe_size == state.current_tu && buf.target_copy_pending() {
+        kind = ConnectedSendKind::Outage;
+        buf.fec_prepare_packet(seq);
+        // The copy carries application data, so it
+        // keeps the probe's full current-TU size.
+        let copied = buf.take_target_copy(&mut packet_memory_send[..probe_payload_len]);
+        assert_eq!(copied, probe_payload_len, "application data must fill the current TU");
+    }
+    let probe_dscp = if target_is_copy(&packet_memory_send[..probe_payload_len]) {
+        buf.last_dscp
+    } else {
+        Dscp::BestEffort
+    };
+    let Some(packet_len) = seal_connected_packet(
+        &mut state.cipher,
+        prefix,
+        seq,
+        &packet_memory_send[..probe_payload_len],
+        &mut packet_memory_encrypted[..],
+        now,
+    ) else {
+        return false;
+    };
+    let send_time = send(&packet_memory_encrypted[..packet_len], probe_dscp);
+    finish_connected_send(
+        state,
+        buf,
+        kind,
+        send_time,
+        now,
+        &packet_memory_encrypted[..packet_len],
+        &packet_memory_send[..probe_payload_len],
+        prefix,
+        trace,
+    );
+    true
+}
+
 // Finalize probes which can no longer prove resumption without feeding CC loss.
 fn drain_outage_until(
     state: &mut ConnectionStateConnected, buf: &mut SendQueues, until: u64,
@@ -12105,7 +12118,7 @@ fn enter_outage(
     state.outage.pre_startup_done = state.cc_startup_done;
     state.outage.enter(now, state.stats.cc_rate_upps.max(1));
     state.retire_local_plan();
-    state.outage.max_probe_age_ns = OUTAGE_MAX_PROBE_NS.max(2 * state.RTT_mean as u64 * 100_000);
+    state.outage.max_probe_age_ns = OUTAGE_MIN_PROOF_AGE_NS.max(2 * state.RTT_mean as u64 * 100_000);
     for q in &mut buf.queues {
         q.fec_now_ns = now;
         q.fec_prune_retained();
@@ -12468,7 +12481,7 @@ fn commit_connected_send(
         if overwritten.1 != 0 { until = until.max(overwritten.0 + 1); }
         for &(old_seq, old_sent) in &state.outage.probes {
             if old_sent != 0 && sent.saturating_sub(old_sent)
-                > state.outage.max_probe_age_ns.max(OUTAGE_MAX_PROBE_NS) {
+                > state.outage.max_probe_age_ns.max(OUTAGE_MIN_PROOF_AGE_NS) {
                 until = until.max(old_seq + 1);
             }
         }
@@ -13851,7 +13864,7 @@ mod send_error_tests {
         enter_outage(&mut state, &mut buf, base, 2, None);
         // Identical offsets and sizes in the Brevis connection test.
         let times = [0, 250_000_000, 750_000_000, 1_750_000_000,
-            3_750_000_000, 7_750_000_000, 11_750_000_000];
+            3_750_000_000, 7_650_000_000, 11_550_000_000];
         let mut now = base;
         let mut count = 0;
         while now < base + OUTAGE_TIMEOUT_NS {
@@ -13876,6 +13889,90 @@ mod send_error_tests {
         }
         assert_eq!(count, 34);
         assert!(OutageState::expired(base + OUTAGE_TIMEOUT_NS, base));
+    }
+
+    #[test]
+    fn outage_send_path_cadence_be_and_current_tu_alternation() {
+        // Exercise the same construction/seal/attempt/commit path used by Pump.
+        // Only socket IO is replaced; no helper-level synthetic send() calls.
+        for magic in [CONNECT_MAGIC1_PLAIN_TEXT, NOISE] {
+            for previous_small in [false, true] {
+                let base = 1_000_000_000_000;
+                let (mut state, mut peer_cipher) = profile(magic);
+                state.current_tu = 1452;
+                if previous_small {
+                    state.recovery.scheduled_probe_sent(base - 250_000_000, 512);
+                }
+                let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+                enter_outage(&mut state, &mut buf, base, 2, None);
+                let mut plain = [0; 9216];
+                let mut wire = [0; 9216];
+                let mut opened = [0; 9216];
+                let offsets = [0, 250_000_000, 750_000_000, 1_750_000_000,
+                    3_750_000_000, 7_650_000_000, 11_550_000_000];
+                let mut now = base;
+                let mut count = 0;
+                while now < base + OUTAGE_TIMEOUT_NS {
+                    if count < offsets.len() { assert_eq!(now - base, offsets[count]); }
+                    // A TU change must affect the very next current-size slot.
+                    if count == 5 { state.current_tu = 1204; }
+                    let large = (count % 2 == 1) != previous_small;
+                    let expected = if large { state.current_tu } else { 512 };
+                    let seq = state.send_sequence_number;
+                    let mut attempts = 0;
+                    assert!(send_outage_probe_if_due(&mut state, &mut buf, 2, now,
+                        &mut plain, &mut wire, None, |packet, dscp| {
+                            attempts += 1;
+                            assert_eq!(dscp, Dscp::BestEffort);
+                            assert_eq!(packet.len() as u64, expected);
+                            if let Some(cipher) = &mut peer_cipher {
+                                let header = load_u32(&packet[2..6]);
+                                let len = cipher.open(seq, header >> 31, &packet[..6],
+                                    &packet[6..], &mut opened, now).unwrap();
+                                assert!(opened[..len].iter().all(|&b| b == 0xff));
+                            } else {
+                                assert!(packet[6..].iter().all(|&b| b == 0xff));
+                            }
+                            attempt(now, if count == 2 { Some(101) } else { None })
+                        }));
+                    assert_eq!(attempts, 1);
+                    assert_eq!(state.send_sequence_number, seq + 1);
+                    let next = state.outage.next_probe_ns;
+                    assert_eq!(next - now, (250_000_000u64 << count.min(4)).min(3_900_000_000));
+                    for early in [now + 249_999_999, next - 1] {
+                        assert!(send_outage_probe_if_due(&mut state, &mut buf, 2, early,
+                            &mut plain, &mut wire, None, |_, _| panic!("early/extra probe")));
+                    }
+                    now = next;
+                    count += 1;
+                }
+                assert_eq!(count, 34);
+                assert_eq!(state.stats.local_send_drops, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn outage_send_attempt_clock_and_inclusive_four_second_proof_bound() {
+        let base = 1_000_000_000_000;
+        let mut state = connected();
+        state.RTT_mean = 1000; // 100 ms: the 4 s minimum, not twice RTT, binds
+        let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+        enter_outage(&mut state, &mut buf, base, 2, None);
+        let seq = state.send_sequence_number;
+        let sent = base + 1_000_000; // service/sealing precedes the socket attempt
+        let mut plain = [0; 9216];
+        let mut wire = [0; 9216];
+        assert!(send_outage_probe_if_due(&mut state, &mut buf, 2, base,
+            &mut plain, &mut wire, None, |_, _| attempt(sent, None)));
+        assert_eq!(state.outage.next_probe_ns, sent + OUTAGE_FIRST_PROBE_NS);
+        assert_eq!(state.outage.max_probe_age_ns, 4_000_000_000);
+        let mut ack = crate::ack::BitmapAck { highest: seq, receipt_base: seq,
+            sample_seq: seq, sample_udp_payload_bytes: 512, delay_us: 0,
+            ce_count: 0, bitmap: [0; 15] };
+        ack.bitmap[0] = 1;
+        assert!(recent_outage_probe_acked(&state, &ack, sent + 4_000_000_000));
+        assert!(!recent_outage_probe_acked(&state, &ack, sent + 4_000_000_001));
     }
 
     #[test]

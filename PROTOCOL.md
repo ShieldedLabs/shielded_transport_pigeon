@@ -334,9 +334,12 @@ progress while a data-class packet is outstanding (measured from the later
 of the first outstanding send and last progress). It stops application sends
 and MTU discovery but continues receive/ACK processing. During outage it MUST
 replace the normal 250 ms generic reachability schedule with ONE probe stream:
-probe immediately, then after intervals of 250 ms, 500 ms, 1 s, 2 s, and 4 s
-thereafter until peer expiry. This stream MUST continue alternating 512-byte and
-current-TU probes (all small at TU 512), preserving the generic alternator.
+probe immediately, then after intervals of 250 ms, 500 ms, 1 s, 2 s, and 3.9 s
+thereafter until peer expiry. Intervals are measured from the previous send
+attempt; the steady interval is 3.9 s so that no gap exceeds 4 s.
+This stream MUST continue alternating 512-byte and current-TU
+probes (all small at TU 512). The first outage probe continues the generic
+alternator without resetting it; no extra generic probe is sent on the entry tick.
 A pending whole-packet copy MUST occupy the first slot at the current TU to
 preserve its original+1 nonce; the next slot MUST be small. Generic padding
 probes use BE; a copy retains its application DSCP. Probe deadlines MUST NOT
@@ -351,7 +354,7 @@ the same consume-on-attempt and nonce-exhaustion rules as data (exhaustion
 closes the association rather than leaving a silent live outage). On resumption,
 the normal generic reachability clock MUST restart with a deadline 250 ms later.
 Only an authenticated ACK positively receipting a still-outstanding recorded
-outage probe younger than max(4 s, twice the pre-outage RTT) resumes sending.
+outage probe aged at most max(4 s, twice the pre-outage RTT) resumes sending.
 The sender retains 32 attempted outage/generic probe tuples in chronological
 order, not nonce-modulo slots; generic traffic cannot overwrite a 2.5-second
 proof after only eight sends. Each new outage clears this ledger. A candidate
@@ -359,9 +362,11 @@ must have been sent during the current outage, still be pending and at/after
 the pending tail, and satisfy the age bound above. The lookup scans
 at most 32 tuples and checks bitmap/sample membership, not every ACK bit per
 tuple. Retired, consumed, pre-outage or replayed proof cannot resume sending.
-A pending outage probe which leaves the ledger or exceeds its proof-age bound
-MUST be finalized as an ignored outage loss without a congestion-loss signal,
-so incoming-only authenticated liveness cannot fill the send history and stop probes.
+Retirement is evaluated when an outage probe is sent. If a pending outage probe
+leaves the ledger or exceeds its proof-age bound, the whole pending prefix up to
+and including that probe MUST be finalized as ignored outage losses without a
+congestion-loss signal, so incoming-only authenticated liveness cannot fill the
+send history and stop probes.
 Old withheld/replayed feedback cannot prove recovery. Outage resumption retains the
 current TU (which the independent size-recovery policy below may lower),
 nonce/epoch histories and message identities, and resets pacing credit. It
