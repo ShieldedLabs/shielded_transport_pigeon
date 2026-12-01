@@ -104,6 +104,17 @@ pub(crate) struct Recovery {
     boundary_failures: u64,
     last_large_progress: u64,
     startup: Startup,
+    geometry_guard: GeometryGuard,
+    ceiling: u64,
+}
+// Separate from the first-trial assessment: successful startup keeps units short
+// through the prompt second trial, not through later ordinary discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeometryGuard {
+    FirstTrial,
+    PromptSecond,
+    SecondIssued,
+    Done,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Startup {
@@ -115,13 +126,22 @@ pub(crate) enum Startup {
 pub(crate) const STARTUP_TU: u64 = 1204;
 const STARTUP_PROMPT_TU: u64 = 1452;
 impl Recovery {
-    pub(crate) fn new_connection(now: u64) -> Self {
+    pub(crate) fn new_connection(now: u64, ceiling: u64) -> Self {
         Self {
-            startup: Startup::Candidate,
-            ..Self::new(now)
+            startup: if ceiling > SMALL {
+                Startup::Candidate
+            } else {
+                Startup::Done
+            },
+            geometry_guard: if ceiling > SMALL {
+                GeometryGuard::FirstTrial
+            } else {
+                GeometryGuard::Done
+            },
+            ..Self::new(now, ceiling)
         }
     }
-    pub(crate) fn new(now: u64) -> Self {
+    fn new(now: u64, ceiling: u64) -> Self {
         Self {
             records: vec![Sent::EMPTY; RECORDS].into_boxed_slice(),
             generic_cursor: 0,
@@ -137,6 +157,8 @@ impl Recovery {
             boundary_failures: 0,
             last_large_progress: now,
             startup: Startup::Done,
+            geometry_guard: GeometryGuard::Done,
+            ceiling,
         }
     }
     pub(crate) fn sent(
@@ -261,6 +283,9 @@ impl Recovery {
         failures: u64,
         now: u64,
     ) -> Option<(u64, u64)> {
+        if current >= self.ceiling {
+            return None;
+        }
         let (size, due) = settled_boundary_plan(
             current,
             self.recent_upper,
@@ -279,13 +304,14 @@ impl Recovery {
                 now,
             )
         })?;
-        Some(match self.startup {
+        let (size, due) = match self.startup {
             Startup::Candidate if current == SMALL && last == 0 => (STARTUP_TU, due),
             Startup::Prompt if current == STARTUP_TU && size == STARTUP_PROMPT_TU => {
                 (size, self.upward_after.max(last))
             }
             _ => (size, due),
-        })
+        };
+        Some((size.min(self.ceiling), due))
     }
     pub(crate) fn startup_state(&self) -> Startup {
         self.startup
@@ -293,16 +319,53 @@ impl Recovery {
     pub(crate) fn assessment_unresolved(&self) -> bool {
         matches!(self.startup, Startup::Candidate | Startup::Issued)
     }
+    pub(crate) fn geometry_guard_active(&self) -> bool {
+        self.geometry_guard != GeometryGuard::Done
+    }
+    // No new clock: resolve an unavailable prompt trial from the ordinary plan
+    // before taking the send tick's admission snapshot, even with no data.
+    pub(crate) fn refresh_startup(&mut self, current: u64, last: u64, failures: u64, now: u64) {
+        if current >= self.ceiling
+            || (self.geometry_guard == GeometryGuard::PromptSecond
+                && !self
+                    .upward_plan(current, last, failures, now)
+                    .is_some_and(|(size, due)| {
+                        current == STARTUP_TU
+                            && size == STARTUP_PROMPT_TU.min(self.ceiling)
+                            && due <= now
+                    }))
+        {
+            self.startup_cancel();
+        }
+    }
     pub(crate) fn upward_issued(&mut self, size: u64) {
-        self.startup = if self.startup == Startup::Candidate && size == STARTUP_TU {
+        self.geometry_guard = match self.geometry_guard {
+            GeometryGuard::FirstTrial if size == STARTUP_TU.min(self.ceiling) => {
+                GeometryGuard::FirstTrial
+            }
+            GeometryGuard::PromptSecond if size == STARTUP_PROMPT_TU.min(self.ceiling) => {
+                GeometryGuard::SecondIssued
+            }
+            _ => GeometryGuard::Done,
+        };
+        self.startup = if self.startup == Startup::Candidate && size == STARTUP_TU.min(self.ceiling)
+        {
             Startup::Issued
         } else {
             Startup::Done
         };
     }
     pub(crate) fn upward_finished(&mut self, size: u64, promoted: bool) {
+        self.geometry_guard = match self.geometry_guard {
+            GeometryGuard::FirstTrial
+                if promoted && size == STARTUP_TU && self.ceiling > STARTUP_TU =>
+            {
+                GeometryGuard::PromptSecond
+            }
+            _ => GeometryGuard::Done,
+        };
         if self.startup == Startup::Issued {
-            self.startup = if promoted && size == STARTUP_TU {
+            self.startup = if promoted && size == STARTUP_TU && self.ceiling > STARTUP_TU {
                 Startup::Prompt
             } else {
                 Startup::Done
@@ -311,6 +374,7 @@ impl Recovery {
     }
     pub(crate) fn startup_cancel(&mut self) {
         self.startup = Startup::Done;
+        self.geometry_guard = GeometryGuard::Done;
     }
     fn arm_boundary(&mut self, current: u64, now: u64) {
         if self.recent_upper > current && self.recent_upper - current <= MIN_GAIN {
@@ -351,7 +415,7 @@ impl Recovery {
     }
     pub(crate) fn effective_tu(&mut self, old: u64, new: u64, now: u64) {
         if new < old {
-            self.startup = Startup::Done;
+            self.startup_cancel();
             self.recent_upper = old;
             self.upper_until = now.saturating_add(UPPER_LIFETIME);
             self.boundary_after = 0;
@@ -434,6 +498,140 @@ impl Recovery {
         self.generic_cursor = 0;
         self.generic_count = 0;
         self.last_large_progress = now;
-        self.startup = Startup::Done;
+        self.startup_cancel();
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    const SENT: u64 = 1_000_000_000;
+    const ACK: u64 = SENT + 20_000_000;
+
+    fn first_success(ceiling: u64) -> Recovery {
+        let mut r = Recovery::new_connection(1, ceiling);
+        assert_eq!(
+            r.upward_plan(SMALL, 0, 0, SENT),
+            Some((STARTUP_TU, 500_000_000))
+        );
+        r.upward_issued(STARTUP_TU);
+        assert!(r.can_promote(STARTUP_TU, SENT, ACK));
+        r.effective_tu(SMALL, STARTUP_TU, ACK);
+        r.upward_finished(STARTUP_TU, true);
+        r.refresh_startup(STARTUP_TU, SENT, 0, ACK);
+        r
+    }
+
+    #[test]
+    fn geometry_guard_success_spans_both_trials_not_later_discovery() {
+        let mut r = Recovery::new_connection(1, 9216);
+        assert!(r.assessment_unresolved());
+        assert!(r.geometry_guard_active());
+        r = first_success(9216);
+        assert!(!r.assessment_unresolved());
+        assert!(r.geometry_guard_active());
+        assert_eq!(r.upward_plan(1204, SENT, 0, ACK), Some((1452, SENT)));
+        r.upward_issued(1452);
+        assert!(r.geometry_guard_active());
+        assert!(!r.assessment_unresolved());
+        r.effective_tu(1204, 1452, ACK + 20_000_000);
+        r.upward_finished(1452, true);
+        assert!(!r.geometry_guard_active());
+        r.upward_issued(1472);
+        assert!(!r.geometry_guard_active());
+    }
+
+    #[test]
+    fn geometry_guard_second_failure_or_expiry_is_terminal() {
+        for expired in [false, true] {
+            let mut r = first_success(9216);
+            r.upward_issued(1452);
+            let now = if expired {
+                ACK + 3_000_000_000
+            } else {
+                ACK + 20_000_000
+            };
+            if expired {
+                assert!(!r.can_promote(1452, ACK, now));
+            }
+            r.upward_finished(1452, false);
+            if !expired {
+                r.upward_failed(1204, 1452, now);
+            }
+            assert!(!r.geometry_guard_active());
+            r.upward_issued(1328);
+            r.upward_finished(1328, true);
+            assert!(!r.geometry_guard_active());
+        }
+    }
+
+    #[test]
+    fn geometry_guard_local_ceiling_bounds_prompt_and_can_end_at_first() {
+        let mut r = first_success(1300);
+        assert!(r.geometry_guard_active());
+        assert_eq!(r.upward_plan(1204, SENT, 0, ACK), Some((1300, SENT)));
+        r.upward_issued(1300);
+        assert!(r.geometry_guard_active());
+        r.effective_tu(1204, 1300, ACK);
+        r.upward_finished(1300, true);
+        r.refresh_startup(1300, ACK, 0, ACK);
+        assert!(!r.geometry_guard_active());
+        assert_eq!(r.upward_plan(1300, ACK, 0, ACK), None);
+        assert!(!first_success(1204).geometry_guard_active());
+        let mut r = Recovery::new_connection(1, 900);
+        assert_eq!(r.upward_plan(SMALL, 0, 0, SENT), Some((900, 500_000_000)));
+        r.upward_issued(900);
+        r.effective_tu(SMALL, 900, ACK);
+        r.upward_finished(900, true);
+        assert!(!r.geometry_guard_active());
+        assert!(!Recovery::new_connection(1, SMALL).geometry_guard_active());
+    }
+
+    #[test]
+    fn geometry_guard_unavailable_prompt_does_not_wait_for_discovery() {
+        for hold in [false, true] {
+            let mut r = first_success(9216);
+            if hold {
+                r.upward_after = ACK + 10_000_000_000;
+            } else {
+                r.upward_failed(1204, 1452, ACK);
+            }
+            r.refresh_startup(1204, SENT, 0, ACK);
+            assert!(!r.geometry_guard_active());
+            r.refresh_startup(1204, SENT, 0, ACK + 40_000_000_000);
+            assert!(!r.geometry_guard_active());
+        }
+    }
+
+    #[test]
+    fn geometry_guard_failure_cancel_outage_and_shrink_never_rearm() {
+        for phase in 0..3 {
+            for outcome in 0..4 {
+                let mut r = if phase == 0 {
+                    Recovery::new_connection(1, 9216)
+                } else {
+                    first_success(9216)
+                };
+                if phase == 0 {
+                    r.upward_issued(1204);
+                }
+                if phase == 2 {
+                    r.upward_issued(1452);
+                }
+                match outcome {
+                    0 => r.upward_finished(if phase == 0 { 1204 } else { 1452 }, false),
+                    1 => r.startup_cancel(),
+                    2 => r.downshifted(ACK),
+                    _ => r.effective_tu(1204, SMALL, ACK),
+                }
+                assert!(!r.geometry_guard_active());
+                r.upward_issued(1204);
+                r.upward_finished(1204, true);
+                r.refresh_startup(1204, 0, 0, ACK + 40_000_000_000);
+                assert!(!r.geometry_guard_active());
+                assert!(!r.assessment_unresolved());
+            }
+        }
     }
 }

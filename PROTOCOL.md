@@ -1107,6 +1107,35 @@ but its later ACK or failure cannot undo the reset search. A valid loss declarat
 may narrow the bracket even if its ordinary loss timer exceeds B+1 seconds;
 only positive promotion proof is subject to that freshness limit.
 
+**Upward promotion and immutable coded units (sender policy).** An accepted,
+fresh exact probe success makes the larger outgoing TU effective at the next
+packet-construction boundary. A sender MUST NOT wait for a complete application
+message, coded-unit drain, positive receipt of that unit, or retained repair
+lifetime merely to apply upward promotion. A coded unit's identity, source
+extent, nominal symbol width, K and encoder remain fixed after admission.
+Unsent systematic and repair equations of that unit retain that layout; they
+are framed and padded in packets of the current effective TU. Only a newly
+admitted unit selects a width from the new TU. An upward change MUST NOT re-split
+an admitted extent or reclassify an active FEC unit as WHOLE.
+
+**Prepared packets and proof lifetime.** An already-sealed, uncommitted packet
+is completed or abandoned under the existing TX ownership rules before changing
+effective TU; ciphertext MUST NOT be modified or resealed under a reused nonce.
+A pending plaintext intentional copy may grow by appending padding and using
+its next fresh nonce, as already specified. A sender that defers effective
+promotion retains the exact proof identity and its original send time, with
+the freshness deadline derived without admitting that proof's own delayed ACK
+into its justification. At effective promotion it revalidates the deadline and
+current recovery/hold eligibility using the actual owner/commit clock, not a
+queued ACK's earlier receipt timestamp; receipt time remains the RTT input.
+Expired, canceled or invalidated proof is
+discarded, never applied because a queue eventually drained. The effective-TU
+conversion preserves byte credit/debt and delay-controller state; newly
+constructed packets are checked against the new actual byte charge. Rust
+commits accepted upward proof immediately; it has no deferred upward proof.
+These are sender-policy rules; the wire encoding and receiver extent rules
+are unchanged.
+
 Default-on local size-recovery policy:
 
 - Alternate generic **512-byte and current-TU BE** all-padding data-space probes
@@ -1165,10 +1194,29 @@ Default-on local size-recovery policy:
   other eligibility rule still apply). Afterwards, and in every other case,
   ordinary coarse search applies. The initial *assessment* is **unresolved**
   while the state is Candidate or Issued. It settles once, when the 1204 trial
-  reaches an outcome and any promotion it caused is effective (no larger TU still
-  deferred behind a planned duplication copy); a failed trial, a
-  cancellation, outage entry, or an effective shrink also ends it. Nothing
+  reaches an outcome and any promotion it caused is effective; a failed trial,
+  a cancellation, outage entry, or an effective shrink also ends it. Nothing
   re-arms the assessment for the connection.
+- **One-shot startup geometry guard.** Separately from that first-trial
+  assessment, a new connection starts with an active geometry guard. While it
+  is active, each newly admitted unit uses `C = min(C0, 8 × W)`, with C0 and W
+  defined under segmented unit selection below. No existing unit is changed.
+  The guard ends once the first startup trial fails, is canceled, or becomes
+  ineffective through outage/shrink. If the exact 1204 trial is accepted and
+  effectively promoted, keep the guard through its one permitted prompt second
+  trial, normally 1452 and bounded by any local outgoing ceiling. It ends on
+  that second trial's terminal outcome, including any successful effective
+  promotion. If the ceiling is already reached or the prompt second trial is
+  unavailable under the existing eligibility rules, it ends then; it MUST NOT
+  wait for later ordinary discovery. Pending successful promotion keeps the
+  guard active only while its proof remains eligible. The guard never re-arms
+  after ending. Local ceilings, failed-size bounds, outage/hold rules, and
+  ordinary probe issuance/failure deadlines are unchanged.
+  The guard neither waits for data nor creates an application-admission timer.
+  Data starts immediately at the mandatory initial TU 512. A terminal startup
+  failure permits normal larger unit admission at the smaller effective TU;
+  the eight-symbol cap MUST NOT remain indefinitely merely because the path
+  cannot reach 1452.
 - During outage, either generic probe class also records an outage probe, so a
   fresh positive receipt of a 512-byte OR current-TU probe MUST be eligible for
   outage resumption. There is no independent current-TU outage probe stream.
@@ -1522,12 +1570,18 @@ Give-up and suspension (CUBIC coexistence). State: `ineffective`,
 Local policy; the wire requires only the extent rules above. A root that fits
 the unit cap C is one ordinary kind 4 unit and is not segmented. Let W be the
 current segment symbol width (current TU payload minus the 37-byte kind 6
-header, at least 445). C is:
+header, at least 445). The existing base cap C0 is:
 
 - **2097152** once the initial TU assessment has settled;
 - **113920** (= 445 * 256) while it is unresolved and the P4 budget base is
   inactive (no frozen root risk exists);
 - otherwise, while unresolved, the **exposure cap** below.
+
+While the separate startup geometry guard is active, use `C = min(C0, 8 × W)`
+for every newly admitted unit; when inactive, use C0. Retain the balanced,
+floor-aware extent selection and frozen root risk/draw below. The first-trial
+assessment used in C0 can settle while the guard remains active through the
+prompt second trial.
 
 Exposure cap. Each send tick copies one connection snapshot to every queue: R,
 the last allowed congestion-control pacing rate (0 before the first CC pass);
@@ -1539,8 +1593,8 @@ packets in the repair span ledger. With
     B0 = ceil(R × T / Q)  packets  (T valid),   else  B0 = ceil(E / Q)
     B  = max(B0, U(k0))
 
-C = k × W for the largest k in [k0, k_max] with U(k) <= B; if U(k0) is
-unavailable, C = k0 × W. U(k) is an upper bound on a new unit's initial packet
+C0 = k × W for the largest k in [k0, k_max] with U(k) <= B; if U(k0) is
+unavailable, C0 = k0 × W. U(k) is an upper bound on a new unit's initial packet
 train: K = k source packets plus its repairs. With target validation off it is
 `k + min(k, 2)`. With target validation on it is k plus the smallest reserve r
 whose modeled binomial miss probability for K = k at the root's frozen p_eff is

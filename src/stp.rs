@@ -1069,6 +1069,7 @@ pub struct UnreliableSendBuffer {
     fec_now_ns: u64,
     fec_rtt_ns: u64,
     tu_unresolved: bool,
+    startup_geometry_guard: bool,
     exposure: ExposureSnapshot,
     pub fec_record: Option<Vec<crate::fec_adapt::FecMessageInfo>>,
     interleave_width: usize,
@@ -2395,6 +2396,7 @@ impl UnreliableSendBuffer {
             fec_now_ns: 0,
             fec_rtt_ns: 0,
             tu_unresolved: false,
+            startup_geometry_guard: false,
             exposure: ExposureSnapshot::default(),
             fec_record: None,
             interleave_width: crate::fec_adapt::research_interleave_width(),
@@ -3798,17 +3800,28 @@ impl UnreliableSendBuffer {
                 .as_ref()
                 .is_some_and(|a| a.budget_base_active())
     }
+    fn geometry_unit_cap(&self, payload_len: usize, cap: usize) -> usize {
+        if self.startup_geometry_guard {
+            let w = payload_len
+                .saturating_sub(STP_SEGMENT_FEC_HEADER_SIZE)
+                .max(FEC_MIN_BLOCK_BYTES);
+            cap.min(8 * w)
+        } else {
+            cap
+        }
+    }
     fn adaptive_unit_cap_floor(&self, payload_len: usize) -> usize {
-        if !self.tu_unresolved {
-            return FEC_SEGMENT_BYTES;
-        }
-        if !self.exposure_sized() {
-            return ADAPTIVE_PREFIX_CAP;
-        }
-        let w = payload_len
-            .saturating_sub(STP_SEGMENT_FEC_HEADER_SIZE)
-            .max(FEC_MIN_BLOCK_BYTES);
-        adaptive_exposure_k0(w) * w
+        let cap = if !self.tu_unresolved {
+            FEC_SEGMENT_BYTES
+        } else if !self.exposure_sized() {
+            ADAPTIVE_PREFIX_CAP
+        } else {
+            let w = payload_len
+                .saturating_sub(STP_SEGMENT_FEC_HEADER_SIZE)
+                .max(FEC_MIN_BLOCK_BYTES);
+            adaptive_exposure_k0(w) * w
+        };
+        self.geometry_unit_cap(payload_len, cap)
     }
     fn adaptive_unit_cap(&self, payload_len: usize, root_total: usize) -> usize {
         if !self.exposure_sized() {
@@ -3824,7 +3837,7 @@ impl UnreliableSendBuffer {
             .map(|r| r.lock().unwrap().target_risk);
         let selector = a.target_selector();
         let profile = crate::target_validation::configuration().0;
-        adaptive_exposure_cap(self.exposure, w, |k| {
+        let cap = adaptive_exposure_cap(self.exposure, w, |k| {
             if selector == 0 {
                 Some(u64::from(k) + u64::from(k.min(2)))
             } else {
@@ -3838,7 +3851,8 @@ impl UnreliableSendBuffer {
                 .ok()
                 .map(u64::from)
             }
-        })
+        });
+        self.geometry_unit_cap(payload_len, cap)
     }
     fn may_segment(&self, len: usize, payload_len: usize) -> bool {
         self.fec_adaptive.is_some()
@@ -4968,6 +4982,11 @@ impl SendQueues {
     fn set_tu_unresolved(&mut self, unresolved: bool) {
         for q in &mut self.queues {
             q.tu_unresolved = unresolved;
+        }
+    }
+    fn set_startup_geometry_guard(&mut self, active: bool) {
+        for q in &mut self.queues {
+            q.startup_geometry_guard = active;
         }
     }
     fn exposure_snapshot(&self, rate_upps: u64, rtt_mean: u16) -> ExposureSnapshot {
@@ -6300,7 +6319,10 @@ pub fn new_connection_state_connected(
         packets_waiting_ack_tail: 0,
         active_send_frontier: 0,
         current_tu: crate::mtu_recovery::SMALL,
-        recovery: crate::mtu_recovery::Recovery::new_connection(timestamp_ns),
+        recovery: crate::mtu_recovery::Recovery::new_connection(
+            timestamp_ns,
+            ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64,
+        ),
         deferred_tu: None,
         tu_assessment_settled: false,
         last_sent_tu_probe_time_ns: 0,
@@ -6733,7 +6755,16 @@ impl ConnectionStateConnected {
             )
             .map_or(u64::MAX, |(_, due)| due)
     }
+    fn refresh_tu_startup(&mut self, now: u64) {
+        self.recovery.refresh_startup(
+            self.current_tu,
+            self.last_sent_tu_probe_time_ns,
+            self.tu_probe_failed_count,
+            now,
+        );
+    }
     fn prepare_upward_probe(&mut self, now: u64) -> bool {
+        self.refresh_tu_startup(now);
         let Some((size, due)) = self.recovery.upward_plan(
             self.current_tu,
             self.last_sent_tu_probe_time_ns,
@@ -6770,6 +6801,7 @@ impl ConnectionStateConnected {
                 .upward_failed(self.current_tu, self.tu_probe_size, now);
             self.tu_probe_failed_count = self.tu_probe_failed_count.saturating_add(1);
         }
+        self.refresh_tu_startup(now);
     }
     fn downshift_for_recovery(&mut self, copy_pending: bool, now: u64) {
         if copy_pending {
@@ -9945,10 +9977,12 @@ pub(crate) fn new_reference_pump_with_options(
                                                         oldest_newly_acked_send_time.min(sent_ns);
                                                 }
                                                 if receipt == PositiveReceipt::PendingProbe {
+                                                    // An owned pending_receive may outlive proof freshness.
+                                                    // Keep receipt time for RTT, but validate at TU commit.
                                                     state.finish_upward_probe(
                                                         true,
                                                         probe_sent_ns,
-                                                        timestamp_ns,
+                                                        monotonic_clock_ns(),
                                                     );
                                                 } else {
                                                     state.ack_hole.acknowledged(index);
@@ -12265,6 +12299,7 @@ fn prepare_connected_send_tick(
         buf.set_time(now, state.RTT_mean as u64 * 100_000);
     }
     buf.p4_service(now, state.p4_forget_hold_ns());
+    state.refresh_tu_startup(now);
     if !state.tu_assessment_settled
         && !state.recovery.assessment_unresolved()
         && !state.deferred_tu.is_some_and(|tu| tu > state.current_tu)
@@ -12272,6 +12307,7 @@ fn prepare_connected_send_tick(
         state.tu_assessment_settled = true;
     }
     buf.set_tu_unresolved(!state.tu_assessment_settled);
+    buf.set_startup_geometry_guard(state.recovery.geometry_guard_active());
     let exposure = buf.exposure_snapshot(state.stats.cc_rate_upps, state.RTT_mean);
     buf.set_exposure(exposure);
 }
@@ -14626,4 +14662,6 @@ mod send_error_tests {
                 .is_err()
         );
     }
+
+    include!("tu_promotion_tests.rs");
 }
