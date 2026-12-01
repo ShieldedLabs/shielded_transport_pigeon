@@ -332,10 +332,24 @@ key updates in otherwise receive-only directions without an ACK-of-ACK.
 This implementation enters outage after two seconds without positive ACK
 progress while a data-class packet is outstanding (measured from the later
 of the first outstanding send and last progress). It stops application sends
-and MTU discovery but continues receive/ACK processing. It immediately sends
-an all-padding current-TU outage probe, then probes after 250 ms, 500 ms,
-1 s, 2 s, and at most every 4 s. Probes use fresh data nonces; ACKs/probes are
-subject to the same consume-on-attempt and nonce-exhaustion rules as data.
+and MTU discovery but continues receive/ACK processing. During outage it MUST
+replace the normal 250 ms generic reachability schedule with ONE probe stream:
+probe immediately, then after intervals of 250 ms, 500 ms, 1 s, 2 s, and 4 s
+thereafter until peer expiry. This stream MUST continue alternating 512-byte and
+current-TU probes (all small at TU 512), preserving the generic alternator.
+A pending whole-packet copy MUST occupy the first slot at the current TU to
+preserve its original+1 nonce; the next slot MUST be small. Generic padding
+probes use BE; a copy retains its application DSCP. Probe deadlines MUST NOT
+be more than 4 s apart: this is both a backoff cap and a minimum keepalive
+frequency for UDP/NAT state. No jitter, rounding, congestion pacing, application
+budget or application-tag limit may extend that interval. The control send
+history MUST admit this stream until association closure, including when
+incoming-only authenticated liveness extends the 120 s inactivity expiry.
+As with all sends, the owner must service the deadlines and the local network
+must be able to send. Probes use fresh data nonces; ACKs/probes are subject to
+the same consume-on-attempt and nonce-exhaustion rules as data (exhaustion
+closes the association rather than leaving a silent live outage). On resumption,
+the normal generic reachability clock MUST restart with a deadline 250 ms later.
 Only an authenticated ACK positively receipting a still-outstanding recorded
 outage probe younger than max(4 s, twice the pre-outage RTT) resumes sending.
 The sender retains 32 attempted outage/generic probe tuples in chronological
@@ -345,6 +359,9 @@ must have been sent during the current outage, still be pending and at/after
 the pending tail, and satisfy the age bound above. The lookup scans
 at most 32 tuples and checks bitmap/sample membership, not every ACK bit per
 tuple. Retired, consumed, pre-outage or replayed proof cannot resume sending.
+A pending outage probe which leaves the ledger or exceeds its proof-age bound
+MUST be finalized as an ignored outage loss without a congestion-loss signal,
+so incoming-only authenticated liveness cannot fill the send history and stop probes.
 Old withheld/replayed feedback cannot prove recovery. Outage resumption retains the
 current TU (which the independent size-recovery policy below may lower),
 nonce/epoch histories and message identities, and resets pacing credit. It
@@ -1041,7 +1058,7 @@ sender's TU; it is a sender obligation.
 Packets without application data are not covered and keep the size selected
 for them: ACKs (fixed 174 bytes encrypted, 158 developer plaintext),
 handshake packets (fixed), and the all-`ff` keepalives (current TU),
-reachability probes (512 or current TU), outage probes (current TU) and
+reachability probes (512 or current TU), outage probes (512 or current TU) and
 upward PMTU probes (the probed size). A size test must not become a different
 size. Actual UDP lengths are recorded in send history, ACK size validation,
 byte statistics and loss/recovery accounting; for application data that
@@ -1088,8 +1105,10 @@ only positive promotion proof is subject to that freshness limit.
 Default-on local size-recovery policy:
 
 - Alternate generic **512-byte and current-TU BE** all-padding data-space probes
-  on **250 ms** slots when locally able: two probes per second of each size,
-  with no increase in the total four-probe-per-second schedule. At TU 512 every
+  on **250 ms** slots outside outage when locally able: two probes per second
+  of each size, four probes per second total. During outage, use only the shared
+  outage cadence specified above, retaining the size alternation and the
+  mandatory maximum 4 s inter-probe deadline. At TU 512 every
   slot sends a small probe. The schedule depends on time and generic send
   attempts (including local drops), never on application availability, queue
   occupancy or message length; ordinary 512-byte data does not move this clock.
@@ -1145,9 +1164,9 @@ Default-on local size-recovery policy:
   deferred behind a planned duplication copy); a failed trial, a
   cancellation, outage entry, or an effective shrink also ends it. Nothing
   re-arms the assessment for the connection.
-- During outage, either generic probe class also records an outage probe, so its
-  fresh positive receipt can satisfy the existing outage-resumption rule without
-  postponing independently backed-off current-TU outage probes.
+- During outage, either generic probe class also records an outage probe, so a
+  fresh positive receipt of a 512-byte OR current-TU probe MUST be eligible for
+  outage resumption. There is no independent current-TU outage probe stream.
 
 This is a conservative classifier, not proof of a path failure. Old unconfirmed
 ordinary sends alone cannot trigger idle/drain fallback, but recent repeated
@@ -1227,8 +1246,8 @@ an observer still sees:
 - Packets with no application data, by their size: fixed-size ACKs (their
   cadence exposes receive timing, and their CE mark exposes a full application
   receive queue), fixed-size handshakes, 512-byte reachability probes and
-  upward PMTU probe sizes. An all-padding keepalive or outage probe has the
-  current-TU size of data, but a keepalive is only sent after 5 s without
+  upward PMTU probe sizes. An all-padding outage probe alternates small and
+  current-TU sizes; a keepalive has the current-TU size of data and is sent after 5 s without
   data, so idleness is visible as timing.
 - DSCP: application data carries the class the application chose for the
   message; ACKs, keepalives and probes use fixed classes.
