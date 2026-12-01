@@ -6805,6 +6805,7 @@ impl ConnectionStateConnected {
     }
     fn downshift_for_recovery(&mut self, copy_pending: bool, now: u64) {
         if copy_pending {
+            self.tu_probe_obsolete = true;
             self.deferred_tu = Some(crate::mtu_recovery::SMALL);
         } else {
             self.promote_tu(crate::mtu_recovery::SMALL, now);
@@ -8103,7 +8104,17 @@ use crate::pump::port::lockfree::{NativeEvent, PeerSend};
 use crate::pump::port::{Port, Ready as CoreReady};
 type SourceAddresses = (Option<Ipv6Addr>, Option<Ipv6Addr>);
 #[cfg(test)]
+type TuAckTestPacket = (usize, Ipv6Addr, u16, bool, bool, Dscp, u64);
+#[cfg(test)]
+type TuAckReceiveHook = Box<dyn FnOnce(
+    &mut HashMap<ConnectionKey, ConnectionTrackingData>,
+    &mut Option<TuAckTestPacket>,
+    &mut [u8],
+)>;
+#[cfg(test)]
 thread_local! {
+    // Port-scoped one-shot fixture for a datagram retained across owner calls.
+    static TU_ACK_RECEIVE_HOOKS: std::cell::RefCell<HashMap<u16, TuAckReceiveHook>> = Default::default();
     static SOURCE_PROBES: std::cell::RefCell<HashMap<u16, (SourceAddresses, usize)>> = Default::default();
     // Narrow test hook for scheduled-restart expiry, not the protocol clock.
     static REFRESH_CLOCKS: std::cell::RefCell<HashMap<u16, u64>> = Default::default();
@@ -8734,6 +8745,10 @@ pub(crate) fn new_reference_pump_with_options(
                 if thread_inner.native.get().is_some() {
                     ring_state.flush(&thread_inner);
                 }
+            }
+            #[cfg(test)]
+            if let Some(hook) = TU_ACK_RECEIVE_HOOKS.with(|hooks| hooks.borrow_mut().remove(&my_port)) {
+                hook(&mut connections_map, &mut pending_receive, &mut packet_memory_encrypted[..]);
             }
             if !budget.work_allowed {
                 return wake_hint;

@@ -784,6 +784,36 @@ fn geometry_guard_internal_ceiling_drives_real_probe_and_admission_path() {
 }
 
 #[test]
+fn recovery_deferred_shrink_obsoletes_live_midpoint_probe() {
+    for magic in [CONNECT_MAGIC1_PLAIN_TEXT, NOISE] {
+        let (mut state, mut peer, mut buf, _) = setup(magic, 1204, 24);
+        state.recovery.startup_cancel();
+        state.recovery.upward_failed(1204, 1452, GUARD_NOW - 1);
+        guard_trial(&mut state, &mut buf, &mut peer, 1328, GUARD_NOW);
+        let (_, wire) = data_datagram(
+            &mut state, &mut buf, &mut peer, GUARD_NOW + 1, true,
+        ).unwrap();
+        assert_eq!(wire.len(), 1204);
+        assert!(buf.target_copy_pending());
+        let shrink = GUARD_NOW + 2;
+        state.recovery.downshifted(shrink);
+        state.downshift_for_recovery(buf.target_copy_pending(), shrink);
+        assert_eq!((state.current_tu, state.deferred_tu), (1204, Some(512)));
+        // A live failed upper bound otherwise permits the midpoint despite hold.
+        assert!(state.recovery.can_promote(1328, GUARD_NOW, shrink + 1));
+        guard_finish(&mut state, true, GUARD_NOW, shrink + 1);
+        assert_eq!(state.current_tu, 1204, "obsolete ACK must not beat pending shrink");
+        assert_eq!(state.deferred_tu, Some(512));
+        let (copy, wire) = data_datagram(
+            &mut state, &mut buf, &mut peer, shrink + 2, true,
+        ).unwrap();
+        assert!(target_is_copy(&copy));
+        assert_eq!(wire.len(), 1204);
+        assert_eq!((state.current_tu, state.deferred_tu), (512, None));
+    }
+}
+
+#[test]
 fn geometry_guard_queued_probe_ack_uses_commit_clock_not_receipt_clock() {
     for second in [false, true] {
         let (mut state, mut peer, mut buf, _) = setup(NOISE, 512, 60_000);
@@ -867,4 +897,100 @@ fn geometry_guard_small_segmented_tail_never_becomes_whole_after_promotion() {
     assert!(!buf.has_unsent_data());
     assert_decode_received(&first, &source[..500], Some(0));
     assert_decode_received(&second, &source[500..], Some(0));
+}
+
+#[test]
+fn geometry_guard_pending_receive_ack_revalidates_at_real_owner_clock() {
+    use std::{cell::RefCell, net::UdpSocket, rc::Rc, time::Duration};
+
+    for second in [false, true] {
+        for stale in [false, true] {
+            let raw = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+            let port_guard = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+            let port = port_guard.local_addr().unwrap().port();
+            drop(port_guard);
+            let identity = IdentityKeyPair {
+                magic1: CONNECT_MAGIC1_PLAIN_TEXT,
+                private: vec![7; 32],
+                public: vec![7; 32],
+            };
+            let address = STPAddress {
+                ip: Ipv6Addr::LOCALHOST,
+                port: raw.local_addr().unwrap().port(),
+                magic1: CONNECT_MAGIC1_PLAIN_TEXT,
+                key: vec![9; 32],
+            };
+            let key = ConnectionKey::from(&address);
+            let (mut pump, _app) = new_pump_with_options(
+                vec![identity.clone()], port, None, (100_000, 4096, 65536), 65536,
+                NetworkThreadOptions {
+                    bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
+                    ..Default::default()
+                },
+            );
+            let arrival_out = Rc::new(RefCell::new(0));
+            let arrival_cell = arrival_out.clone();
+            TU_ACK_RECEIVE_HOOKS.with(|hooks| hooks.borrow_mut().insert(port, Box::new(
+                move |connections, pending, bytes| {
+                    let budget = crate::receive_memory::ReceiveMemoryBudget::new(64 << 20);
+                    connect_to_endpoint_with_protocols(
+                        connections, &identity, &address, (100_000, 4096, 65536), 1,
+                        &budget, receive_connection_memory_limit(65536, 1).unwrap(),
+                        65536, DEFAULT_APPLICATION_PROTOCOLS,
+                    );
+                    let connection = connections.get_mut(&key).unwrap();
+                    let (mut state, mut peer) = profile(CONNECT_MAGIC1_PLAIN_TEXT);
+                    let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+                    let owner = monotonic_clock_ns();
+                    let sent = owner - if stale { 3_000_000_000 } else { 60_000_000 };
+                    if second {
+                        guard_trial(&mut state, &mut buf, &mut peer, 1204, sent - 20_000_000);
+                        guard_finish(&mut state, true, sent - 20_000_000, sent - 1);
+                    }
+                    let size = if second { 1452 } else { 1204 };
+                    guard_trial(&mut state, &mut buf, &mut peer, size, sent);
+                    let sequence = state.tu_probe_sequence_number;
+                    let arrival = sent + 50_000_000;
+                    assert!(state.recovery.can_promote(size, sent, arrival));
+                    assert_eq!(state.recovery.can_promote(size, sent, owner), !stale);
+                    *arrival_cell.borrow_mut() = arrival;
+                    let mut ack = crate::ack::BitmapAck {
+                        highest: sequence, receipt_base: sequence, sample_seq: sequence,
+                        sample_udp_payload_bytes: size as u16, delay_us: 0,
+                        ce_count: 0, bitmap: [0; 15],
+                    };
+                    ack.bitmap[0] = 1;
+                    let len = seal_connected_packet(
+                        &mut None, key.key_15_bits, crate::sequence::ACK_SPACE,
+                        &ack.encode(), bytes, arrival,
+                    ).unwrap();
+                    // Inject only at the retained-datagram boundary: decode, sequence
+                    // admission, ACK dispatch, RTT and promotion all run in Pump.
+                    *pending = Some((len, address.ip, address.port, false, false,
+                        Dscp::BestEffort, arrival));
+                    connection.connection_state = ConnectionState::Connected(state);
+                    connection.unreliable_send_buffer = buf;
+                },
+            )));
+            pump.run_for(Duration::from_millis(2));
+            let observed = Rc::new(RefCell::new(None));
+            let result = observed.clone();
+            TU_ACK_RECEIVE_HOOKS.with(|hooks| hooks.borrow_mut().insert(port, Box::new(
+                move |connections, pending, _| {
+                    assert!(pending.is_none(), "the retained ACK must be processed");
+                    let ConnectionState::Connected(state) = &connections[&key].connection_state
+                    else { panic!("lost connected fixture"); };
+                    *result.borrow_mut() = Some((state.current_tu, state.last_ack_received_time,
+                        state.RTT_sample_sums[0], state.stats.ack_packets_received));
+                },
+            )));
+            pump.run_for(Duration::ZERO);
+            let (tu, arrival, rtt, count) = observed.borrow_mut().take().unwrap();
+            assert_eq!(count, 1, "real encoded ACK handler must run exactly once");
+            assert_eq!(tu, if stale { if second { 1204 } else { 512 } }
+                else if second { 1452 } else { 1204 }, "second={second}, stale={stale}");
+            assert_eq!(arrival, *arrival_out.borrow());
+            assert_eq!(rtt, 500, "RTT must use the 50ms receipt, not the owner clock");
+        }
+    }
 }
