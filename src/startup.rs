@@ -1,19 +1,11 @@
-//! Opt-in RTT-normalized network-byte startup and pacing. Local sender policy,
-//! not a wire parameter. The normal controller and delivery ceilings live in stp.
-
-/// Local startup policy for each sending direction. No peer negotiation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum StartupMode {
-    /// Historical packet-rate startup and pacing.
-    #[default]
-    Legacy,
-    /// First-RTT network-byte seed, delivery-backed growth and a finite shoulder.
-    RttSeeded,
-}
+//! RTT-normalized network-byte startup and pacing: the one startup of every
+//! sending direction. Local sender policy, not a wire parameter. The normal
+//! controller and delivery ceilings live in stp.
 
 /// Default advisory startup hint: 125 MiB/s (131_072_000 network bytes/s),
 /// used when `NetworkThreadOptions::expected_send_bytes_per_second` is `None`.
-/// `Some(0)` is distinct: explicitly unknown, no shoulder.
+/// Overriding it is the only startup option. `Some(0)` is distinct: explicitly
+/// unknown, no shoulder.
 pub const DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND: u64 = 125 * 1024 * 1024;
 
 pub(crate) fn network_charge(tu: u64) -> u64 {

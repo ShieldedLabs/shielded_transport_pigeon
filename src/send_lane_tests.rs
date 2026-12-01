@@ -461,12 +461,6 @@ fn live_node_with_limit(
     sends: SendQueueConfig,
     maximum: usize,
 ) -> (Pump, LockfreeEndpoint, STPAddress, Arc<Port>) {
-    live_node_with_startup(pps, bounds, queues, sends, maximum, StartupMode::Legacy)
-}
-fn live_node_with_startup(
-    pps: Option<u64>, bounds: (u32, u32, u32), queues: usize,
-    sends: SendQueueConfig, maximum: usize, startup_mode: StartupMode,
-) -> (Pump, LockfreeEndpoint, STPAddress, Arc<Port>) {
     let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
@@ -476,7 +470,6 @@ fn live_node_with_startup(
     let options = NetworkThreadOptions {
         send_queue_count: queues,
         send_queue: sends,
-        startup_mode,
         ..Default::default()
     };
     let rings = options.rings;
@@ -840,9 +833,7 @@ fn service_stats(pump: &mut Pump, app: &mut LockfreeEndpoint, peer: ConnectionKe
 
 #[test]
 fn local_service_public_pump_late_calls_stats_and_resume_with_real_fec() {
-    let (mut p, mut app, _, _) = live_node_with_startup(None,
-        (1_000_000, 8 << 20, 8 << 20), 1, SendQueueConfig::default(),
-        2_000_000, StartupMode::RttSeeded);
+    let (mut p, mut app, _, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
     let (mut q, mut remote, address, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
     let peer = connect_pair(&mut p, &mut app, &mut q, &mut remote, address);
     // Idle public calls, including expired and zero budget, are not capacity evidence.
@@ -904,9 +895,10 @@ fn local_service_public_pump_late_calls_stats_and_resume_with_real_fec() {
 }
 
 #[test]
-fn local_service_public_legacy_feedback_wait_is_negative_control() {
-    // Retained public-v1 scenario: its initial starvation assertion failed
-    // correctly because the real legacy flight window closed on each DATA.
+fn local_service_public_backlog_neither_blocks_nor_taints_independent_peer() {
+    // Retained public-v1 scenario. The backlogged peer is already RTT-seeded by
+    // its connect, so its flight window stays open and these deliberately late
+    // calls may be real forfeiture for it; only the independent peer is judged.
     let (mut p, mut app, _, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
     let (mut q, mut remote, address, _) = live_node(None, (1_000_000, 8 << 20, 8 << 20), 1);
     let peer = connect_pair(&mut p, &mut app, &mut q, &mut remote, address);
@@ -915,11 +907,7 @@ fn local_service_public_legacy_feedback_wait_is_negative_control() {
     assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut vec![7; 256_000]));
     assert!(app.try_send(independent, 0, Dscp::BestEffort, &mut b"independent".to_vec()));
     let mut delivered = false;
-    // Do not service the backlogged peer during this feedback-wait phase.
-    // This is a consistency control, not an isolated proof of the flight gate:
-    // at the initial 100pps, 64 pacing slots also retain 640ms, beyond a 25ms gap.
-    // Like the other public tests it is real-time dependent; a sufficiently long
-    // scheduling gap or an interrupted eligible grant can legitimately fail it.
+    // Do not service the backlogged peer during this phase.
     for _ in 0..12 {
         p.run_until(Instant::now() + Duration::from_micros(500));
         r.run_for(Duration::from_millis(1));
@@ -928,7 +916,6 @@ fn local_service_public_legacy_feedback_wait_is_negative_control() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let waiting = service_stats(&mut p, &mut app, peer);
     // Tiny calls can owe only admission/RX. Give both peers actual TX service
     // before judging delivery fairness (not a fixed wall-latency guarantee).
     let until = Instant::now() + Duration::from_secs(2);
@@ -943,7 +930,6 @@ fn local_service_public_legacy_feedback_wait_is_negative_control() {
     assert!(delivered, "one peer's backlog blocked an independent send");
     p.run_for(Duration::from_millis(2)); // retire the delivered peer's positive obligation
     let free = service_stats(&mut p, &mut app, independent);
-    assert_eq!(waiting.cc_local_service_episodes, 0, "flight/feedback wait was called eligible service forfeiture");
     std::thread::sleep(Duration::from_millis(25));
     p.run_for(Duration::from_millis(2));
     // Becoming app-limited needs the independent peer's real (possibly

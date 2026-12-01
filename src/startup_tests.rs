@@ -7,7 +7,7 @@ fn fresh(max_pps: Option<u64>, hint: u64) -> ConnectionStateConnected {
     else {
         unreachable!()
     };
-    s.startup = Some(crate::startup::Startup::new(T0, hint, max_pps));
+    s.startup = crate::startup::Startup::new(T0, hint, max_pps);
     s.congestion_event_time_ns = T0;
     s
 }
@@ -17,7 +17,6 @@ fn rate(s: &ConnectionStateConnected, now: u64) -> u64 {
         now.saturating_sub(s.congestion_event_time_ns),
         crate::ship::CC.recovery_rtts * s.RTT_mean as u64 * 100_000,
         &crate::ship::CC,
-        s.cc_startup_done,
     )
     .0
 }
@@ -38,28 +37,33 @@ fn commit(
     commit_connected_send(s, buf, kind, now, bytes, &[], 2, None);
 }
 #[test]
-fn startup_legacy_default_and_entire_curve_unchanged() {
+fn startup_is_unconditional_and_default_hint_is_125_mib() {
+    // The hint is the only startup option; unset means 125 MiB/s.
     let options = NetworkThreadOptions::default();
-    assert_eq!(options.startup_mode, StartupMode::Legacy);
     assert_eq!(options.expected_send_bytes_per_second, None);
+    assert_eq!(DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND, 125 * 1024 * 1024);
     assert_eq!(DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND, 131_072_000);
-    let mut s = fresh(None, u64::MAX);
-    s.startup = None;
-    s.startup_sample(2_000_000, T0 + 2_000_000);
+    // Every constructor starts in the one startup, with that default hint.
+    let ConnectionState::Connected(mut s) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T0)
+    else {
+        unreachable!()
+    };
+    assert!(s.startup_active());
+    assert_eq!(s.startup.hint, DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND);
+    assert_eq!(s.startup.max_pps, None);
+    assert_eq!(s.startup.rtt_ns, 0);
+    assert_eq!(s.delivery_allowance(), 4);
+    // Before the first usable RTT the bootstrap rate holds, however long.
+    s.congestion_event_time_ns = T0;
     assert_eq!(s.congestion_event_rate_upps, RATE_FLOOR_UPPS);
-    assert_eq!(s.rate_floor(&crate::ship::CC), RATE_FLOOR_UPPS);
     assert_eq!(rate(&s, T0 + 90_000_000_000), RATE_FLOOR_UPPS);
-    s.RTT_mean = 500;
-    for done in [false, true] {
-        s.cc_startup_done = done;
-        for i in 0..80 {
-            let dt = i * 123_456_789;
-            assert_eq!(
-                rate(&s, T0 + dt),
-                connection_rate(dt, RATE_FLOOR_UPPS, 450_000_000, &crate::ship::CC, done).0
-            );
-        }
-    }
+    // The first usable RTT installs the 46,720-byte seed, not a packet-rate curve.
+    let rtt = 100_000_000;
+    sample(&mut s, rtt, T0 + rtt);
+    assert_eq!(s.startup.rtt_ns, rtt);
+    assert_eq!(rate(&s, T0 + rtt), crate::startup::seed(rtt) / 560);
+    assert_eq!(rate(&s, T0 + rtt + 90_000_000_000), crate::startup::seed(rtt) / 560);
 }
 #[test]
 fn startup_first_rtt_seed_burns_same_clock_credit_not_debt() {
@@ -67,7 +71,7 @@ fn startup_first_rtt_seed_burns_same_clock_credit_not_debt() {
         let mut s = fresh(None, 1_000_000);
         let now = T0 + rtt;
         assert_eq!(rate(&s, now + 90_000_000_000), 100_000_000);
-        let p = &mut s.startup.as_mut().unwrap().pacing;
+        let p = &mut s.startup.pacing;
         assert_eq!(
             p.grant(100_000_000, 512, now, false),
             (rtt / 10_000_000).min(4)
@@ -82,7 +86,7 @@ fn startup_first_rtt_seed_burns_same_clock_credit_not_debt() {
         assert_eq!(rate(&s, now), seed);
         assert_eq!(s.delivery_growth.bound(u64::MAX), seed);
         assert_eq!(rate(&s, now + 90_000_000_000), seed);
-        let startup = s.startup.as_mut().unwrap();
+        let startup = &mut s.startup;
         assert_eq!(startup.rtt_ns, rtt);
         assert_eq!(startup.progress_ns, 0);
         for _ in 0..8 {
@@ -90,7 +94,7 @@ fn startup_first_rtt_seed_burns_same_clock_credit_not_debt() {
             assert_eq!(startup.pacing.debt, 123_000_000);
         }
         s.startup_sample(1_000_000, now + 1);
-        assert_eq!(s.startup.as_ref().unwrap().rtt_ns, rtt);
+        assert_eq!(s.startup.rtt_ns, rtt);
     }
 }
 #[test]
@@ -101,25 +105,25 @@ fn startup_delivered_work_idle_and_delivery_ceiling() {
     sample(&mut s, rtt, now);
     let initial = rate(&s, now);
     s.startup_delivered(now + rtt, 0); // generic maintenance/duplicate ACK: no work
-    assert_eq!(s.startup.as_ref().unwrap().progress_ns, 0);
+    assert_eq!(s.startup.progress_ns, 0);
     now += 2 * rtt;
     s.startup_delivered(now, 560); // actual bytes, not the full current-TU charge
-    let one = s.startup.as_ref().unwrap().progress_ns;
+    let one = s.startup.progress_ns;
     assert_eq!(one, rate_mul_div(560, 1_000_000_000_000_000, initial * 560));
     assert!(one < rtt);
     let progress = one;
     s.startup_delivered(now, u64::MAX); // compressed batch at same instant
-    assert_eq!(s.startup.as_ref().unwrap().progress_ns, progress);
+    assert_eq!(s.startup.progress_ns, progress);
     s.startup_delivered(now + 10 * rtt, u64::MAX);
-    assert_eq!(s.startup.as_ref().unwrap().progress_ns, progress + rtt);
+    assert_eq!(s.startup.progress_ns, progress + rtt);
     assert!(rate(&s, now + 10 * rtt) > initial);
     assert_eq!(s.delivery_growth.bound(rate(&s, now + 10 * rtt)), initial); // second controller cannot bypass evidence
     update_app_limit(&mut s, now + 11 * rtt, false);
     s.startup_delivered(now + 100 * rtt, u64::MAX);
-    assert_eq!(s.startup.as_ref().unwrap().progress_ns, progress + rtt);
+    assert_eq!(s.startup.progress_ns, progress + rtt);
     update_app_limit(&mut s, now + 200 * rtt, true);
     s.startup_delivered(now + 200 * rtt + 1, u64::MAX);
-    assert_eq!(s.startup.as_ref().unwrap().progress_ns, progress + rtt + 1);
+    assert_eq!(s.startup.progress_ns, progress + rtt + 1);
     assert!(
         s.delivery_growth
             .shadow_receipt_latency(now + 200 * rtt, now)
@@ -131,7 +135,7 @@ fn startup_delivered_work_idle_and_delivery_ceiling() {
     s.RTT_sample_cursor += 1;
     update_connection_rtt(&mut s, now + 200 * rtt, &crate::ship::CC);
     assert_eq!(rate(&s, now + 200 * rtt), before);
-    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, rtt);
+    assert_eq!(s.startup.rtt_ns, rtt);
 }
 #[test]
 fn startup_exact_receipt_history_and_unique_admission() {
@@ -152,7 +156,7 @@ fn startup_exact_receipt_history_and_unique_admission() {
     assert_eq!(s.recovery.startup_receipt(0), None); // ordinary history is retired
     assert_eq!(retained, (sent, 512)); // the admitted snapshot must survive it
     sample(&mut s, now - retained.0, now);
-    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 2_000_000);
+    assert_eq!(s.startup.rtt_ns, 2_000_000);
     for (i, kind) in [
         ConnectedSendKind::Keepalive,
         ConnectedSendKind::MtuProbe,
@@ -168,13 +172,13 @@ fn startup_exact_receipt_history_and_unique_admission() {
     assert_eq!(s.recovery.startup_receipt(10000), None);
 }
 #[test]
-fn startup_congestion_handoff_uses_one_active_rtt_and_no_legacy_floor() {
+fn startup_congestion_handoff_uses_one_active_rtt_and_no_rate_floor() {
     for ce in [false, true] {
         let mut s = fresh(None, 0);
-        // 2.4 s keeps the 46720-byte seed (19466 B/s) below the legacy floor.
+        // 2.4 s keeps the 46720-byte seed (19466 B/s) below the 100 pps bootstrap rate.
         let rtt = 2_400_000_000;
         sample(&mut s, rtt, T0 + rtt);
-        s.startup.as_mut().unwrap().progress_ns = 3 * rtt / 2;
+        s.startup.progress_ns = 3 * rtt / 2;
         s.stats.cc_rate_upps = rate(&s, T0 + rtt);
         let expected = s.startup_backoff_rate();
         let sent = T0 + 2 * rtt;
@@ -198,14 +202,13 @@ fn startup_congestion_handoff_uses_one_active_rtt_and_no_legacy_floor() {
         }
         assert!(s.cc_startup_done);
         assert_eq!(s.congestion_event_rate_upps, expected);
-        assert_eq!(s.rate_floor(&crate::ship::CC), 1);
         assert_eq!(
             rate(&s, sent + rtt),
             (expected as f64 * crate::ship::CC.beta) as u64
         );
         assert!(rate(&s, sent + rtt) < RATE_FLOOR_UPPS);
         s.startup_sample(100_000, sent + 2 * rtt);
-        assert_eq!(s.startup.as_ref().unwrap().rtt_ns, rtt);
+        assert_eq!(s.startup.rtt_ns, rtt);
     }
 }
 #[test]
@@ -257,18 +260,18 @@ fn startup_first_congested_seed_never_jumps_or_cuts_twice() {
 fn startup_tu_changes_preserve_bytes_and_forget_old_packet_windows() {
     let mut s = fresh(None, 1_000_000);
     sample(&mut s, 100_000_000, T0 + 100_000_000);
-    s.startup.as_mut().unwrap().progress_ns = 500_000_000;
-    s.startup.as_mut().unwrap().pacing.credit = 2_240_000_000;
-    s.startup.as_mut().unwrap().pacing.debt = 9_000_000_000;
+    s.startup.progress_ns = 500_000_000;
+    s.startup.pacing.credit = 2_240_000_000;
+    s.startup.pacing.debt = 9_000_000_000;
     let before = rate(&s, T0) * 560;
     s.stats.cc_rate_upps = rate(&s, T0);
     s.delivery_growth.fresh.packets = 8;
     s.delivery_growth.shadow.previous_packets = 11;
     s.apply_effective_tu(1452, T0 + 1_000_000_000);
     assert!(before.abs_diff(rate(&s, T0) * 1500) <= 1500);
-    assert_eq!(s.startup.as_ref().unwrap().progress_ns, 500_000_000);
-    assert_eq!(s.startup.as_ref().unwrap().pacing.credit, 2_240_000_000);
-    assert_eq!(s.startup.as_ref().unwrap().pacing.debt, 9_000_000_000);
+    assert_eq!(s.startup.progress_ns, 500_000_000);
+    assert_eq!(s.startup.pacing.credit, 2_240_000_000);
+    assert_eq!(s.startup.pacing.debt, 9_000_000_000);
     assert_eq!(s.delivery_growth.fresh.packets, 0);
     assert_eq!(s.delivery_growth.shadow.previous_packets, 0);
     assert!(
@@ -294,14 +297,14 @@ fn startup_capped_tu_promotion_discards_hidden_progress() {
         for (rtt, cap) in [(2_000_000, 10), (100_000_000, 1000)] {
             let mut s = fresh(Some(cap), hint);
             sample(&mut s, rtt, T0 + rtt);
-            s.startup.as_mut().unwrap().progress_ns = 32 * rtt;
+            s.startup.progress_ns = 32 * rtt;
             s.delivery_growth.fresh.ceiling_upps = 2 * cap * 1_000_000;
             s.delivery_growth.shadow.ceiling_upps = 2 * cap * 1_000_000;
             let before = rate(&s, T0) * 560;
             s.apply_effective_tu(1452, T0 + 2 * rtt);
             let after = rate(&s, T0) * 1500;
             assert!(after <= before + 1500);
-            let progress = s.startup.as_ref().unwrap().progress_ns;
+            let progress = s.startup.progress_ns;
             assert!(progress < 32 * rtt);
             let next = s.startup_rate(Some(progress + rtt)) * 1500;
             assert!(next > after && next <= after.saturating_mul(4) + 3000);
@@ -313,7 +316,7 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
     let mut s = fresh(None, 0);
     let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
     s.current_tu = 1452;
-    s.startup.as_mut().unwrap().pacing.credit = 6_000_000_000;
+    s.startup.pacing.credit = 6_000_000_000;
     assert!(buf.submit_messages(0, vec![vec![7; 24]]).is_empty());
     let mut payload = [0; 1446];
     for seq in 0..2 {
@@ -335,10 +338,10 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
             None,
         );
     }
-    assert_eq!(s.startup.as_ref().unwrap().pacing.credit, 3_000_000_000);
+    assert_eq!(s.startup.pacing.credit, 3_000_000_000);
     assert_eq!(s.stats.local_send_drop_bytes, 2 * 1452);
     assert_eq!(s.stats.dup_bytes, 1452);
-    let before = s.startup.as_ref().unwrap().pacing.credit;
+    let before = s.startup.pacing.credit;
     for kind in [
         ConnectedSendKind::Ack,
         ConnectedSendKind::MtuProbe,
@@ -348,9 +351,9 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
     ] {
         commit(&mut s, &mut buf, kind, T0 + 10, 512);
     }
-    assert_eq!(s.startup.as_ref().unwrap().pacing.credit, before);
-    assert_eq!(s.startup.as_ref().unwrap().pacing.debt, 5 * 560_000_000);
-    s.startup.as_mut().unwrap().pacing.debt = 4 * 9264 * 1_000_000;
+    assert_eq!(s.startup.pacing.credit, before);
+    assert_eq!(s.startup.pacing.debt, 5 * 560_000_000);
+    s.startup.pacing.debt = 4 * 9264 * 1_000_000;
     commit(&mut s, &mut buf, ConnectedSendKind::Ack, T0 + 11, 174);
     assert_eq!(s.stats.network_maintenance_exempt_bytes, 222);
 }
@@ -358,10 +361,10 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
 fn startup_outage_reset_keeps_debt_and_retires_seed_permanently() {
     let mut s = fresh(None, 0);
     let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
-    // 2.4 s keeps the 46720-byte seed (19466 B/s) below the legacy floor.
+    // 2.4 s keeps the 46720-byte seed (19466 B/s) below the 100 pps bootstrap rate.
     sample(&mut s, 2_400_000_000, T0 + 2_400_000_000);
     s.stats.cc_rate_upps = rate(&s, T0 + 2_400_000_000);
-    s.startup.as_mut().unwrap().pacing.credit = 2_240_000_000;
+    s.startup.pacing.credit = 2_240_000_000;
     commit(
         &mut s,
         &mut buf,
@@ -377,53 +380,76 @@ fn startup_outage_reset_keeps_debt_and_retires_seed_permanently() {
         T0 + 5_800_000_000,
         512,
     );
-    let debt = s.startup.as_ref().unwrap().pacing.debt;
+    let debt = s.startup.pacing.debt;
     resume_outage(&mut s, &mut buf, &mut [], T0 + 9_800_000_000, None);
     assert!(s.cc_startup_done && s.outage.since_ns.is_none());
     assert!(s.congestion_event_rate_upps < RATE_FLOOR_UPPS);
-    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 2_400_000_000);
-    assert_eq!(s.startup.as_ref().unwrap().pacing.credit, 0);
-    assert_eq!(s.startup.as_ref().unwrap().pacing.debt, debt);
+    assert_eq!(s.startup.rtt_ns, 2_400_000_000);
+    assert_eq!(s.startup.pacing.credit, 0);
+    assert_eq!(s.startup.pacing.debt, debt);
     assert_eq!(
         s.startup
-            .as_mut()
-            .unwrap()
             .pacing
             .grant(100_000_000, 512, T0 + 9_800_000_000, false),
         0
     );
     s.startup_sample(100_000, T0 + 10_800_000_000);
-    assert_eq!(s.startup.as_ref().unwrap().rtt_ns, 2_400_000_000);
+    assert_eq!(s.startup.rtt_ns, 2_400_000_000);
 }
 #[test]
 fn startup_hint_resolves_at_construction() {
-    let hint = |mode, opt| {
+    let hint = |opt| {
         let ConnectionState::Connected(s) =
-            new_connected_with_startup(mode, opt, Some(7), None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T0)
+            new_connected_with_startup(opt, Some(7), None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T0)
         else {
             unreachable!()
         };
-        s.startup.map(|st| (st.hint, st.max_pps))
+        assert!(s.startup_active());
+        (s.startup.hint, s.startup.max_pps)
     };
-    let seeded = StartupMode::RttSeeded;
-    assert_eq!(hint(seeded, None), Some((131_072_000, Some(7))));
-    assert_eq!(hint(seeded, Some(0)), Some((0, Some(7))));
-    assert_eq!(hint(seeded, Some(1_000_000)), Some((1_000_000, Some(7))));
-    for o in [None, Some(0), Some(5)] {
-        assert!(hint(StartupMode::Legacy, o).is_none());
-    }
+    // Unset resolves to the 125 MiB/s default; any override is kept verbatim,
+    // and zero stays explicitly unknown instead of falling back to the default.
+    assert_eq!(hint(None), (131_072_000, Some(7)));
+    assert_eq!(hint(None).0, DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND);
+    assert_eq!(hint(Some(0)), (0, Some(7)));
+    assert_eq!(hint(Some(1_000_000)), (1_000_000, Some(7)));
+    assert_eq!(hint(Some(u64::MAX)), (u64::MAX, Some(7)));
 }
 #[test]
-fn delivery_evidence_allowance_is_four_only_during_active_rtt_seeded_startup() {
-    let ConnectionState::Connected(mut legacy) =
-        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T0)
-    else {
-        unreachable!()
-    };
+fn startup_hint_override_changes_only_the_shoulder() {
+    // Same seed for every hint. An override only moves where the fixed
+    // shoulder delay is taken (a hint, not a cap); zero removes the shoulder.
+    let rtt = 100_000_000;
+    let seed = crate::startup::seed(rtt);
+    let default = DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND;
+    for hint in [0, 1_000_000, default, u64::MAX] {
+        assert_eq!(crate::startup::byte_rate(seed, rtt, 0, hint), seed);
+    }
+    let at = |progress, hint| crate::startup::byte_rate(seed, rtt, progress, hint);
+    // Three RTTs in: a 1 MB/s hint has bent already, the default has not.
+    let mid = 3 * rtt;
+    assert!(at(mid, 1_000_000) < at(mid, default));
+    assert_eq!(at(mid, default), at(mid, 0));
+    // Ten RTTs in: both shoulders are complete and cost the same delay.
+    let late = 10 * rtt;
+    assert_eq!(at(late, 1_000_000), at(late, default));
+    assert!(at(late, default) < at(late, 0));
+    let mut low = fresh(None, 1_000_000);
+    let mut high = fresh(None, default);
+    for s in [&mut low, &mut high] {
+        sample(s, rtt, T0 + rtt);
+        s.startup.progress_ns = mid;
+    }
+    assert!(low.startup_rate(None) < high.startup_rate(None));
+}
+#[test]
+fn delivery_evidence_allowance_is_four_only_during_active_startup() {
+    let mut done = fresh(None, 0);
+    done.cc_startup_done = true;
     let mut seeded = fresh(None, 0);
-    assert_eq!(legacy.delivery_allowance(), 2);
+    assert_eq!(done.delivery_allowance(), 2);
     assert_eq!(seeded.delivery_allowance(), 4);
-    for (s, k) in [(&mut legacy, 2), (&mut seeded, 4)] {
+    for (s, k) in [(&mut done, 2), (&mut seeded, 4)] {
         let mut g = DeliveryGrowth::new(T0, 1);
         g.acknowledged_samples(T0 + 1, (1, 0), (1, 0), 1_000_000_000, 7, s.delivery_allowance());
         assert_eq!(g.fresh.ceiling_upps, 7 * k);

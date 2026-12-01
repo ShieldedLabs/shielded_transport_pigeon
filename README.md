@@ -137,11 +137,11 @@ time**, not merely backlog, a late call, or a consumed pump budget. Healthy
 frame-cadence batches that the existing pacer can recover do not qualify.
 
 `cc_local_service_episodes`, `cc_local_service_paused_ns`, and the
-`cc_local_service_{deadline,late,work}_entries` counters show scheduling pressure.
+`cc_local_service_{late,work}_entries` counters show scheduling pressure.
 `cc_local_service_reason` is the last owner-assessed bitmask
-(`LOCAL_SERVICE_WORK=1`, `LOCAL_SERVICE_DEADLINE=2`, `LOCAL_SERVICE_LATE_CALL=4`
-in `stp`; DEADLINE applies to the legacy pacer only, and network outages are
-never counted); `cc_local_service_reasons` is the cumulative OR.
+(`LOCAL_SERVICE_WORK=1`, `LOCAL_SERVICE_LATE_CALL=4` in `stp`; bit 2 is retired,
+and network outages are never counted); `cc_local_service_reasons` is the
+cumulative OR.
 `cc_local_service_observed_ns` is the assessment's monotonic timestamp in
 nanoseconds; snapshot reads do not advance it. Times are **nanoseconds of
 eligible pacing time excluded from curve growth**, not a CPU utilization or
@@ -174,28 +174,28 @@ in [PROTOCOL.md](PROTOCOL.md).
   bytes are unsupported. See PROTOCOL.md for the exact rules.
 - Receive resources are bounded. Data may be dropped under memory or ring pressure
   even if its packet was acknowledged.
-- The default congestion policy remains `StartupMode::Legacy` (rate-based,
-  message-bound repair). The optional RTT-seeded startup below is local sending
-  policy, not a protocol variant. Research features are not application
-  configuration; leave them disabled.
+- Congestion control is rate-based with message-bound repair. Every sending
+  direction uses the one RTT-seeded startup below; it is local sending policy,
+  not a protocol variant, and has no mode switch. Research features are not
+  application configuration; leave them disabled.
 - Authentication is not a claim of a security audit, anonymity, traffic-flow
   confidentiality, DoS resistance or reliable delivery.
 
 Native Linux obtains secrets using blocking `getrandom(2)` and fails closed if it
 is unavailable. It never falls back to a clock or deterministic seed.
 
-## Optional local startup policy
+## Startup and the rate hint
 
-The default is unchanged. To opt in for this pump's **sending direction**:
+Every pump starts its **sending direction** the same way; there is no startup
+mode to select. The only option is to override the default 125 MiB/s rate hint:
 
 ```rust
-use shielded_transport_pigeon::stp::{NetworkThreadOptions, StartupMode};
+use shielded_transport_pigeon::stp::NetworkThreadOptions;
 
 let options = NetworkThreadOptions {
-    startup_mode: StartupMode::RttSeeded,
     // Advisory NETWORK bytes/s (incl. 48 B IPv6+UDP overhead per packet); a
     // shoulder hint, not an application-data cap. None (default) = 131_072_000
-    // (125 MiB/s); Some(0) = explicitly unknown, no shoulder. Legacy ignores it.
+    // (125 MiB/s); Some(0) = explicitly unknown, no shoulder.
     expected_send_bytes_per_second: Some(1_000_000),
     ..Default::default()
 };
@@ -209,8 +209,8 @@ debt. ACKs/probes remain live, so this is not a strict total-traffic bandwidth c
 Congestion/outage hands off to normal CC; no crypto, wire or FEC-policy change.
 See PROTOCOL.md for seed guards, accounting, transition rules and limitations.
 
-Use `..Default::default()` when constructing options. Existing exhaustive struct
-literals need the two new fields; callers using defaults remain Legacy.
+Use `..Default::default()` when constructing options. `StartupMode` and the
+`startup_mode` field no longer exist: remove them from existing struct literals.
 
 ## Building and portability
 

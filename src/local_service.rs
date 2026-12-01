@@ -1,15 +1,12 @@
 //! Scheduling evidence from forfeited eligible pacing time. Never changes pacing.
 use super::*;
 const SERVICE_LATE_GRACE_NS: u64 = 150_000;
-pub const LOCAL_SERVICE_DEADLINE: u64 = 2;
 pub const LOCAL_SERVICE_LATE_CALL: u64 = 4;
 pub const LOCAL_SERVICE_WORK: u64 = 1;
 #[derive(Debug, Default)]
 pub(super) struct LocalService {
     due_ns: Option<u64>,
     observed_ns: u64,
-    interval_ns: u64,
-    unconverted_ns: u64,
     call: u64,
     accounted_ns: u64,
     // Only LOCAL-only slides: retain the baseline app/RTT guard semantics.
@@ -38,40 +35,26 @@ impl ConnectionStateConnected {
 /// Non-mutating preview of time that the EXISTING pacer cannot retain/convert.
 /// In particular, a healthy frame-sized batch below its cap forfeits nothing.
 fn clipped_ns(state: &ConnectionStateConnected, now: u64) -> u64 {
-    let interval = state.local_service.interval_ns.max(1);
-    if let Some(s) = &state.startup {
-        // Real startup/epoch resets retire the obligation; ordinary plans are
-        // created only with application backlog, so the existing cap is four.
-        let rate = state.stats.cc_rate_upps;
-        if rate == 0 { return 0; }
-        let charge = network_charge(state.current_tu);
-        let elapsed = now.saturating_sub(s.pacing.last_ns);
-        let earned = rate_mul_div(rate.saturating_mul(charge), elapsed, 1_000_000_000);
-        let payment = s.pacing.debt.min(earned / 2);
-        let raw = s.pacing.credit.saturating_add(earned - payment);
-        let cap = charge * 1_000_000 * 4;
-        rate_mul_div(raw.saturating_sub(cap), 1_000_000_000, rate.saturating_mul(charge).max(1))
-    } else {
-        let elapsed = now.saturating_add(1).saturating_sub(
-            state.last_sent_could_have_sent_data_packet.max(
-                state.last_pacing_ack_received_time.saturating_sub(ACK_BUFFER_TIME_NS)));
-        let grant = send_pacing_grant(elapsed, interval, state.send_pacer_acc_ns);
-        // The ACK floor also discards eligible time; count the raw interval
-        // against the actual (floored, capped) grant without changing that grant.
-        now.saturating_add(1).saturating_sub(state.last_sent_could_have_sent_data_packet)
-            .saturating_add(state.send_pacer_acc_ns)
-            .saturating_sub(grant.packets.saturating_mul(interval).saturating_add(grant.carry_ns))
-    }
+    // Real startup/epoch resets retire the obligation; ordinary plans are
+    // created only with application backlog, so the existing cap is four.
+    let s = &state.startup;
+    let rate = state.stats.cc_rate_upps;
+    if rate == 0 { return 0; }
+    let charge = network_charge(state.current_tu);
+    let elapsed = now.saturating_sub(s.pacing.last_ns);
+    let earned = rate_mul_div(rate.saturating_mul(charge), elapsed, 1_000_000_000);
+    let payment = s.pacing.debt.min(earned / 2);
+    let raw = s.pacing.credit.saturating_add(earned - payment);
+    let cap = charge * 1_000_000 * 4;
+    rate_mul_div(raw.saturating_sub(cap), 1_000_000_000, rate.saturating_mul(charge).max(1))
 }
 fn excluded(state: &ConnectionStateConnected, now: u64, call: u64, entered: u64) -> (u64, u64) {
     let Some(due) = state.local_service.due_ns else { return (0, 0); };
     if now <= due.saturating_add(SERVICE_LATE_GRACE_NS) { return (0, 0); }
     let clip = clipped_ns(state, now);
-    let residual = state.local_service.unconverted_ns;
     let pause = now.saturating_sub(state.local_service.observed_ns)
-        .min(now.saturating_sub(due.saturating_add(SERVICE_LATE_GRACE_NS))).min(clip.saturating_add(residual));
+        .min(now.saturating_sub(due.saturating_add(SERVICE_LATE_GRACE_NS))).min(clip);
     let mut reason = 0;
-    if residual > 0 { reason |= LOCAL_SERVICE_DEADLINE; }
     if clip > 0 {
         reason |= if call != state.local_service.call && entered > due.saturating_add(SERVICE_LATE_GRACE_NS) {
             LOCAL_SERVICE_LATE_CALL
@@ -86,16 +69,13 @@ pub(super) fn local_service_has_work(has_data: bool, attempted_fill: bool, paylo
     has_data && (!attempted_fill || payload > 0)
 }
 /// Only the selected ordinary TX peer creates obligations, after all flight,
-/// sequence-room, output and backlog gates. `unconverted_ns` is a grant that
-/// a real deadline interrupted, not the mere fact that the pump was runnable.
+/// sequence-room, output and backlog gates. A grant that a real deadline
+/// interrupted stays as byte-pacer credit, whose cap overflow `clipped_ns`
+/// previews; it is not a separate obligation.
 pub(super) fn local_service_obligation(state: &mut ConnectionStateConnected, now: u64,
-    call: u64, eligible: bool, wait_ns: u64, unconverted_ns: u64) {
+    call: u64, eligible: bool, wait_ns: u64) {
     state.local_service.call = call;
     state.local_service.observed_ns = now;
-    state.local_service.interval_ns = send_interval_ns(state.stats.cc_rate_upps);
-    // Only the legacy pacer discards an interrupted grant; the startup byte
-    // pacer keeps its credit, whose cap overflow clipped_ns already previews.
-    state.local_service.unconverted_ns = if state.startup.is_some() { 0 } else { unconverted_ns };
     state.local_service.accounted_ns = 0;
     state.local_service.due_ns = eligible.then(|| now.saturating_add(wait_ns));
 }
@@ -123,11 +103,10 @@ pub(super) fn service_connection(state: &mut ConnectionStateConnected, now: u64,
             local_only = state.congestion_event_time_ns.saturating_sub(before);
         }
         state.local_service.shift_ns = state.local_service.shift_ns.saturating_add(local_only);
-        if let Some(s) = &mut state.startup { s.ack_ns = s.ack_ns.saturating_add(pause).min(now); }
+        state.startup.ack_ns = state.startup.ack_ns.saturating_add(pause).min(now);
         if new_episode { state.stats.cc_local_service_episodes += 1; }
         state.stats.cc_local_service_paused_ns = state.stats.cc_local_service_paused_ns.saturating_add(pause);
         state.stats.cc_local_service_reasons |= reason;
-        if new_episode && reason & LOCAL_SERVICE_DEADLINE != 0 { state.stats.cc_local_service_deadline_entries += 1; }
         if new_episode && reason & LOCAL_SERVICE_LATE_CALL != 0 { state.stats.cc_local_service_late_entries += 1; }
         if new_episode && reason & LOCAL_SERVICE_WORK != 0 { state.stats.cc_local_service_work_entries += 1; }
     }

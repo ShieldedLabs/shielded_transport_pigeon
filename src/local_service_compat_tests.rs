@@ -8,7 +8,7 @@ fn trace(observe: fn(&mut ConnectionStateConnected, u64)) -> Vec<Point> {
         let age = if s.is_app_limited { s.app_limit_time_offset }
             else { now.saturating_sub(s.congestion_event_time_ns) };
         let rate = state_rate(s, age, cc.recovery_rtts * s.RTT_mean as u64 * 100_000,
-            &cc, s.cc_startup_done).0;
+            &cc).0;
         out.push((s.congestion_event_time_ns, s.app_limit_time_offset,
             s.congestion_event_rate_upps, rate, s.RTT_mean, s.is_app_limited));
     }
@@ -67,8 +67,6 @@ fn starved_age(begin: fn(&mut ConnectionStateConnected, u64),
     s.congestion_event_rate_upps = 1_000_000_000;
     s.stats.cc_rate_upps = 1_000_000_000;
     s.cc_startup_done = true;
-    s.last_sent_could_have_sent_data_packet = T;
-    s.last_pacing_ack_received_time = T;
     begin(&mut s, T);
     observe(&mut s, T + 100_000_000);
     (T + 100_000_000).saturating_sub(s.congestion_event_time_ns)
@@ -98,8 +96,8 @@ fn local_service_zero_local_matches_original_numerical_trace() {
 #[test]
 fn local_service_original_behavioral_red_is_green_with_observed_forfeiture() {
     let age = starved_age(
-        |s, now| local_service_obligation(s, now, 1, true, 1_000_000, 0),
+        |s, now| local_service_obligation(s, now, 1, true, 1_000_000),
         |s, now| service_connection(s, now, 2, now));
-    assert_eq!(age, 65_999_999,
-        "34,000,001ns cannot be recovered by the unchanged 64-slot plus 2ms pacer");
+    assert_eq!(age, 4_000_000,
+        "96,000,000ns cannot be recovered by the unchanged four-slot byte pacer");
 }

@@ -215,7 +215,7 @@ impl Recovery {
         }
         self.generic_index(sequence).map(|i| self.records[i].bytes)
     }
-    /// Exact retained time and actual ordinary UDP bytes for opt-in startup.
+    /// Exact retained time and actual ordinary UDP bytes for startup.
     /// Maintenance can supply an RTT sample, but never delivered work.
     pub(crate) fn startup_receipt(&self, sequence: u64) -> Option<(u64, u64)> {
         let mut record = &self.records[sequence as usize % PACKET_RECORDS];

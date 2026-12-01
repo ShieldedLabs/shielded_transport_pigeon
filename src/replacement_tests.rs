@@ -216,7 +216,7 @@ fn startup_public_pump_encrypted_data_fills_current_tu_and_full_probes() {
     // different lengths, one of them ending in a partial fragment, all leave
     // in datagrams of exactly the current TU.
     const LENGTHS: [usize; 5] = [24, 1, 500, 3000, 20_000];
-    for mode in [StartupMode::Legacy, StartupMode::RttSeeded] {
+    {
         let port = free_port();
         let p = new_pump_with_options(
             vec![key(41)],
@@ -225,7 +225,6 @@ fn startup_public_pump_encrypted_data_fills_current_tu_and_full_probes() {
             (100_000, 65536, 1 << 20),
             65536,
             NetworkThreadOptions {
-                startup_mode: mode,
                 expected_send_bytes_per_second: Some(1_000_000),
                 bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
                 ..Default::default()
@@ -342,13 +341,13 @@ fn startup_public_pump_encrypted_data_fills_current_tu_and_full_probes() {
         }
         assert!(
             saw_large_probe && queued == LENGTHS.len() && !unanswered,
-            "mode={mode:?}, probe={saw_large_probe}, queued={queued}, data={data_sizes:?}"
+            "probe={saw_large_probe}, queued={queued}, data={data_sizes:?}"
         );
         // 20 000 bytes need at least three 9216-byte datagrams; the last is partial.
         assert!(data_sizes.len() >= LENGTHS.len() + 2, "{data_sizes:?}");
         assert!(data_sizes.iter().all(|&n| n == 9216), "{data_sizes:?}");
         let stats = latest_stats.unwrap();
-        assert_eq!(stats.startup_rtt_ns != 0, mode == StartupMode::RttSeeded);
+        assert_ne!(stats.startup_rtt_ns, 0);
         // Check actual receive-side frame admission again after ACK/PMTU work.
         let echo = packet(&mut s.old, &s.client, 1, &[0x55; 24]);
         assert_eq!(echo.len(), 512);
@@ -371,7 +370,6 @@ fn startup_public_pump_first_ce_probe_preserves_bootstrap_network_rate() {
         (100_000, 4096, 65536),
         4096,
         NetworkThreadOptions {
-            startup_mode: StartupMode::RttSeeded,
             bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
             ..Default::default()
         },
@@ -458,7 +456,6 @@ fn startup_public_pump_ordinary_receipts_advance_delivered_work() {
         (100_000, 4096, 65536),
         65536,
         NetworkThreadOptions {
-            startup_mode: StartupMode::RttSeeded,
             expected_send_bytes_per_second: Some(1_000_000),
             bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
             ..Default::default()
@@ -1836,7 +1833,7 @@ fn duplicate_connect_pending_cancels_silently_and_preserves_invalid_outcome() {
         duplicate.magic1 = 0; // Same peer: ignore before validating a new attempt.
         assert!(app.try_control(Control::Connect(duplicate)));
     }
-    drive(&mut p, 5);
+    drive(&mut p, 50); // all 16 controls, incl. the handshake start, even on a loaded debug run
     assert!(drain(&mut app).is_empty());
     assert!(app.try_disconnect(remote.connection_key()));
     let invalid = address(&client, remote.port);
@@ -2410,7 +2407,6 @@ fn local_service_public_startup_no_congestion_progress_resumes() {
     let p = new_pump_with_options(
         vec![key(41)], port, None, (1_000_000, 8 << 20, 8 << 20), 1 << 20,
         NetworkThreadOptions {
-            startup_mode: StartupMode::RttSeeded,
             bind_ip: Some(Ipv6Addr::LOCALHOST.into()),
             ..Default::default()
         },

@@ -9,13 +9,10 @@ pub(crate) const CC: crate::stp::CongestionPolicy = crate::stp::CongestionPolicy
     loss_threshold: 2,
     loss_timeout_rtts: 2.0,
     event_guard_rtts: 0.5,
-    rate_floor_upps: 100_000_000,
     initial_rate_upps: 100_000_000,
     min_growth_uppsps: 2_000_000_000.0,
     max_growth_uppsps: 1_000_000_000.0,
     relative_growth_per_rtt: 0.015,
-    startup_multiplier: 1.05,
-    startup_backoff_rtts: 1.0,
 };
 pub(crate) const FEC: crate::fec_adapt::AdaptiveFecConfig = crate::fec_adapt::AdaptiveFecConfig {
     eps: 0.5,

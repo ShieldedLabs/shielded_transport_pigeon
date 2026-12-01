@@ -347,11 +347,11 @@ at most 32 tuples and checks bitmap/sample membership, not every ACK bit per
 tuple. Retired, consumed, pre-outage or replayed proof cannot resume sending.
 Old withheld/replayed feedback cannot prove recovery. Outage resumption retains the
 current TU (which the independent size-recovery policy below may lower),
-nonce/epoch histories and message identities, resets pacing credit and RTT
-sampling, and in the default Legacy policy resumes startup at no more than the
-pre-outage/initial rate. The opt-in RTT-seeded policy instead permanently exits
-startup, retains R0/RTT sampling, and resumes normal CC from a conservative rate;
-its byte credit is reset but already incurred maintenance debt is not forgiven.
+nonce/epoch histories and message identities, and resets pacing credit. It
+permanently exits startup, retains R0/RTT sampling, and resumes normal CC from a
+conservative rate (the pre-outage anchor after an outage of at most one second
+that began after startup, otherwise no more than the pre-outage/initial rate);
+byte credit is reset but already incurred maintenance debt is not forgiven.
 Local bounded FEC retention may pause over a real outage; it cannot resurrect
 already-expired sources or change identities. This is a recovery policy, not
 a reliability promise.
@@ -1297,10 +1297,10 @@ those experiment arms are research-only. The
 
 #### Congestion control
 
-The default `StartupMode::Legacy` retains packet-rate pacing and the historical
-startup curve. The opt-in policy below changes startup and pacing, not wire
-format, crypto, FEC planning or the normal post-congestion curve. That rate-based
-curve uses the frozen parameters (`ship::CC`):
+Startup and pacing are the single RTT-seeded network-byte policy below; there is
+no startup mode, opt-in or opt-out. It is local sending policy, not wire format,
+crypto, FEC planning or the normal post-congestion curve. That rate-based curve
+uses the frozen parameters (`ship::CC`):
 
 | Parameter | Value | Parameter | Value |
 |---|---:|---|---:|
@@ -1309,10 +1309,8 @@ curve uses the frozen parameters (`ship::CC`):
 | rate_gs | 2.0 | time_pg | 6.0 |
 | time_gs | 10.0 | loss_threshold | 2 |
 | loss_timeout_rtts | 2.0 | event_guard_rtts | 0.5 |
-| rate_floor | 100 pps | initial_rate | 100 pps |
+| initial_rate | 100 pps | relative_growth_per_rtt | 0.015 |
 | min_growth | 25 pps/s | max_growth | 1000 pps/s |
-| relative_growth_per_rtt | 0.015 | startup_multiplier | 1.05 |
-| startup_backoff_rtts | 1.0 | | |
 
 After a congestion event at anchor rate A (the *discovered* rate), with
 k = recovery_rtts × RTT: phase R recovers quadratically from beta·A to
@@ -1347,11 +1345,9 @@ flight was closed at the observation is conservatively unclassified even if an
 ACK could have reopened it during the gap.
 
 At the next peer service, before ACK growth and RTT admission, STP previews the
-**unchanged** pacer. Eligible time is forfeited when the existing 64-packet
-legacy grant plus up-to-2-ms carry (or four network-byte slots in RTT-seeded mode)
-cannot retain it, when the legacy 50-ms ACK-buffer floor discards elapsed pacing
-time, or when a real deadline discarded a residual legacy grant (the RTT-seeded
-byte pacer keeps that credit, so DEADLINE is legacy-pacer only). A
+**unchanged** pacer. Eligible time is forfeited when the existing four
+network-byte slots of pacing credit cannot retain it. A grant that a real
+deadline interrupted stays as byte credit and is not by itself evidence. A
 network outage retires the pending obligation; outage time is never local. The
 obligation must be overdue by more than the 150-us cooperative retry quantum.
 Excluded time is the minimum of demonstrated forfeiture, elapsed time since the
@@ -1359,8 +1355,8 @@ observation and time beyond that tolerance. Healthy batches that catch up fully
 are not limited; generic runnable work or budget expiry is insufficient.
 
 Only this excluded portion pauses the single curve. Application and local
-pauses overlap as a union, never two slides of the same interval. RTT-seeded
-startup shifts its ACK clock by the excluded portion rather than discarding an
+pauses overlap as a union, never two slides of the same interval. Startup
+shifts its ACK clock by the excluded portion rather than discarding an
 entire ACK batch; serviced delivery time still earns growth. Per-obligation
 accounting prevents repeated RX observations or snapshots from charging twice.
 ACK/RX/lifecycle work and the existing pacing credit/debt/grants remain live.
@@ -1374,8 +1370,8 @@ not an exact historical rate reconstruction or a new history buffer.
 
 Protocol snapshots copy the last owner-assessed local flag/reason bits,
 `cc_local_service_episodes`, `cc_local_service_paused_ns` (local excluded wall
-nanoseconds, not app+local union duration), and deadline/late/work entry counters.
-The new reason bits are WORK=1, DEADLINE=2 and LATE_CALL=4. The monotonic
+nanoseconds, not app+local union duration), and late/work entry counters.
+The reason bits are WORK=1 and LATE_CALL=4 (bit 2 is retired). The monotonic
 `cc_local_service_observed_ns` timestamps the assessment in nanoseconds; snapshot
 reads do not advance it or infer eligibility, and a new obligation alone does
 not erase the last assessment. Telemetry is necessarily late if its owner is
@@ -1387,22 +1383,23 @@ stats fields, so pump timing is not claimed bit-identical. The policy estimates 
 the required thread utilization, and does not lower an already excessive target.
 No throughput cap, synthetic ECN/loss, wire or cryptography change is involved.
 
-#### Optional RTT-seeded network-byte startup
+#### RTT-seeded network-byte startup
 
-`NetworkThreadOptions.startup_mode = StartupMode::RttSeeded` opts in for every
-new sending association on that pump, including replacements/reconnects.
-`expected_send_bytes_per_second` is an `Option<u64>` local advisory **network**
-byte rate (including 48 B IPv6+UDP overhead per packet; a shoulder, not a cap).
-`None` (default) resolves at construction to 131072000 B/s (125 MiB/s); `Some(0)`
-means explicitly unknown (no shoulder); it is ignored in Legacy. Neither option is
-transmitted. The fields default to Legacy/`None`; the existing low-level connected constructor
-continues to construct Legacy state. Use `..Default::default()` in options
-literals; exhaustive literals must add these fields.
+This is the startup of every sending association on every pump, including
+replacements/reconnects. It cannot be selected, disabled or replaced by another
+startup. The only option is the hint:
+`NetworkThreadOptions.expected_send_bytes_per_second` is an `Option<u64>` local
+advisory **network** byte rate (including 48 B IPv6+UDP overhead per packet; a
+shoulder, not a cap). `None` (default) resolves at construction to 131072000 B/s
+(125 MiB/s); `Some(n)` overrides it; `Some(0)` means explicitly unknown (no
+shoulder). It is not transmitted. The low-level connected constructor, which
+takes no options, uses the default hint. Use `..Default::default()` in options
+literals.
 
 - Before a usable transport ACK RTT, bootstrap at the locally capped historical
   100 pps. The first delay-corrected sample R0 must be in [0.1 ms, 6.5535 s).
-  Opt-in ACK sampling uses the exact retained send time when available, not the
-  old 4.194304 ms history-band timestamp; other legacy loss history is unchanged.
+  ACK sampling uses the exact retained send time when available, not the
+  4.194304 ms history-band timestamp; other loss history is unchanged.
 - Seed **network bytes/s** at `46720 / R0_seconds` (four times the former 11680,
   which was 80% of ten 1460-byte reference segments), converted to
   micro-packets/s by dividing by `current_TU + 48`, then applying `max_pps` and the existing implementation rate limit. Retain the
@@ -1425,9 +1422,9 @@ literals; exhaustive literals must add these fields.
   delivered_network_bytes / current_nominal_network_byte_rate)`. ACK compression,
   replay, maintenance receipts, idle and outage cannot manufacture growth.
   Existing fresh/shadow delivery-backed ceilings remain an outer rate limit. While
-  RTT-seeded startup is active (not yet handed off) the delivery-evidence
-  allowance (floor and measured-rate multiplier) is 4; Legacy and post-startup
-  use 2. Stored ceilings persist across handoff and are not reset.
+  startup is active (not yet handed off) the delivery-evidence allowance (floor
+  and measured-rate multiplier) is 4; post-startup uses 2. Stored ceilings
+  persist across handoff and are not reset.
 - Ordinary DATA attempts reserve a **full current TU +48** byte slot, which is
   their padded size; a larger retained packet reserves its larger actual size. This counts
   all FEC/repair/duplicate packets and local UDP errors, not just useful payload.
@@ -1446,7 +1443,7 @@ literals; exhaustive literals must add these fields.
   is reduced before promotion can release it as a byte-rate jump. Outstanding
   flight is conservatively priced at max(current charge, largest outstanding
   recorded charge). Integer rate conversion retains a one-micro-packet/s floor,
-  including `max_pps=0`; it does not restore the legacy 100 pps floor.
+  including `max_pps=0`; there is no 100 pps rate floor.
 - Accepted loss/CE/delay backs off one **active R0** before handing off to the
   existing normal controller and its actual-rate bound. A congested first sample
   may measure R0 but cannot increase the bootstrap anchor: it exits immediately
@@ -1456,7 +1453,7 @@ literals; exhaustive literals must add these fields.
   preserves debt/R0, and uses normal CC at the conservative retained rate.
 
 Protocol-stat snapshots report `startup_rtt_ns` and `startup_active_time_ns`
-(zero in Legacy). This is local policy and deterministic/localhost validation,
+(zero before the first seed). This is local policy and deterministic/localhost validation,
 not WAN performance or interoperability certification.
 
 #### Delay congestion event
