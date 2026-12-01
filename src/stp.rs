@@ -3044,7 +3044,7 @@ impl UnreliableSendBuffer {
         self.interleave_parked.insert(index, context);
         true
     }
-    /// A datagram carrying `tag` was handed to UDP at `sent`. Only this refreshes the forget cap.
+    /// The socket accepted a datagram carrying `tag` at `sent`. Only this refreshes the forget cap.
     fn p4_tag_committed(&mut self, seq: u64, tag: u128, sent: u64) {
         if self.p4_parked(tag, |q| q.p4_tag_committed(seq, tag, sent)) {
             return;
@@ -4986,10 +4986,14 @@ impl SendQueues {
         for q in &mut self.queues {
             q.fec_commit_marks(seq, sent);
         }
-        // Every committed copy of a datagram refreshes the forget cap of the P4 units it carries.
+        self.queued_commit(seq);
+    }
+    /// The socket accepted a data datagram at `sent`. Every such send, of an original or of its
+    /// duplicate copy, moves the forget cap of the P4 units it carries. A refused attempt is
+    /// committed as a loss and never comes here.
+    fn p4_on_data_sent(&mut self, seq: u64, sent: u64) {
         let base = self.target_dup_base(seq);
         self.p4_packet_tags(base, |q, tag| q.p4_tag_committed(base, tag, sent));
-        self.queued_commit(seq);
     }
     fn target_dup_base(&self, seq: u64) -> u64 {
         if self.target_dup_pairs.is_empty() || self.target_dup_pairs.contains_key(&seq) {
@@ -12248,6 +12252,8 @@ fn finish_connected_send(
         state.stats.local_send_drops += 1;
         state.stats.local_send_drop_bytes += bytes.len() as u64;
         state.stats.last_local_send_error = Some(error);
+    } else if kind == ConnectedSendKind::Data {
+        buf.p4_on_data_sent(state.send_sequence_number, attempt.attempted_at_ns);
     }
     #[cfg(feature = "research_cohort_observer")]
     crate::cohort_observe::observe_commit(kind as usize, bytes);

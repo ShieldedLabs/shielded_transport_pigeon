@@ -39,6 +39,11 @@ impl Tx {
         self.seq += 1;
         Some(self.seq - 1)
     }
+    /// The socket accepted the datagram: the attempt is committed and counts as a send.
+    fn commit(&mut self, seq: u64, sent: u64) {
+        self.buf.p4_on_data_sent(seq, sent);
+        self.buf.fec_on_data_committed(seq, sent);
+    }
     /// Builds and commits datagrams until nothing is left to send.
     fn pump(&mut self) -> Vec<u64> {
         let mut sent = Vec::new();
@@ -47,7 +52,7 @@ impl Tx {
             let Some(seq) = self.build() else {
                 return sent;
             };
-            self.buf.fec_on_data_committed(seq, self.now);
+            self.commit(seq, self.now);
             sent.push(seq);
         }
     }
@@ -270,8 +275,11 @@ fn p4_cap_is_not_refreshed_by_construction_or_refused_sends() {
     tx.lose(sent[0]);
     tx.lose(sent[1]);
     tx.tick(T + 200_000_000);
-    // Built, then refused by the local socket: never committed.
+    // Built: construction is not a send.
     let refused = tx.build().unwrap();
+    assert_eq!(tx.buf.p4_forget_deadline(), T + HOLD);
+    // Refused by the local socket: the attempt is committed as a loss, not as a send.
+    tx.buf.fec_on_data_committed(refused, T + 200_000_000);
     assert_eq!(tx.buf.p4_forget_deadline(), T + HOLD);
     tx.tick(T + HOLD - 1);
     assert!(tx.q(0).p4_sealed && tx.buf.has_unsent_data());
@@ -279,7 +287,7 @@ fn p4_cap_is_not_refreshed_by_construction_or_refused_sends() {
     assert!(tx.forgotten(0));
     assert_eq!(tx.forgets(0, P4Forget::Cap), 1);
     // The datagram that was already serialized may still leave; it cannot revive the owner.
-    tx.buf.fec_on_data_committed(refused, T + HOLD);
+    tx.commit(refused, T + HOLD);
     tx.buf.fec_on_packet_acked(refused);
     tx.lose(refused);
     assert!(tx.forgotten(0) && tx.pump().is_empty());
@@ -316,7 +324,7 @@ fn p4_forget_cancels_an_active_and_a_pending_repair() {
             (0, 0),
             "the cancelled encoder released its source"
         );
-        tx.buf.fec_on_data_committed(built, tx.now);
+        tx.commit(built, tx.now);
         tx.lose(built);
         if cause != P4Forget::Newer {
             assert!(tx.forgotten(0) && tx.pump().is_empty(), "{cause:?}");
@@ -385,7 +393,7 @@ fn p4_segmented_message_releases_finalized_units_and_completes() {
     loop {
         tx.tick(tx.now + 100_000);
         let Some(seq) = tx.build() else { break };
-        tx.buf.fec_on_data_committed(seq, tx.now);
+        tx.commit(seq, tx.now);
         sent.push(seq);
         if let Some(f) = &tx.q(0).fec_send_slot {
             assert!(f.segment.is_some(), "the message is sent as units");
@@ -426,7 +434,7 @@ fn p4_duplicate_copy_commit_refreshes_the_cap_and_counts_once() {
     // sequence number and carries no tags of its own.
     tx.buf.target_dup_pairs.insert(0, [None, None]);
     let anchor = |tx: &Tx| tx.q(0).fec_send_slot.as_ref().unwrap().p4_last_commit_ns;
-    tx.buf.fec_on_data_committed(0, T + 1_000_000);
+    tx.commit(0, T + 1_000_000);
     assert_eq!(anchor(&tx), T + 1_000_000);
     tx.buf.fec_prepare_packet(1);
     assert_eq!(
@@ -434,7 +442,7 @@ fn p4_duplicate_copy_commit_refreshes_the_cap_and_counts_once() {
         T + 1_000_000,
         "building the copy is not a send"
     );
-    tx.buf.fec_on_data_committed(1, T + 2_000_000);
+    tx.commit(1, T + 2_000_000);
     assert_eq!(
         anchor(&tx),
         T + 2_000_000,
@@ -495,7 +503,7 @@ fn p4_tail_of_a_block_without_proactive_repair_adds_the_whole_reserve() {
     let k = loop {
         tx.tick(T);
         let seq = tx.build().unwrap();
-        tx.buf.fec_on_data_committed(seq, T);
+        tx.commit(seq, T);
         let f = tx.buf.queues[0].fec_send_slot.as_mut().unwrap();
         if f.next_id + 1 == f.k {
             // The block has no proactive repair planned.
@@ -526,7 +534,7 @@ fn p4_tail_of_a_block_without_proactive_repair_adds_the_whole_reserve() {
     // The final source symbol.
     tx.tick(T);
     let seq = tx.build().unwrap();
-    tx.buf.fec_on_data_committed(seq, T);
+    tx.commit(seq, T);
     let f = tx.q(0).fec_send_slot.as_ref().unwrap();
     assert_eq!(
         (f.next_id, f.n),
@@ -539,4 +547,56 @@ fn p4_tail_of_a_block_without_proactive_repair_adds_the_whole_reserve() {
         "exactly the tail reserve is sent as repair"
     );
     assert_eq!(tx.unit(0).n, k + reserve);
+}
+
+/// The real commit routine: every attempt is committed, but only one the socket accepted is a
+/// send of the unit.
+#[test]
+fn p4_refused_socket_send_is_committed_without_moving_the_cap() {
+    let ConnectionState::Connected(mut state) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T)
+    else {
+        unreachable!()
+    };
+    let mut tx = Tx::new(1);
+    assert!(tx.buf.submit_messages(0, vec![vec![7; 6000]]).is_empty());
+    tx.tick(T);
+    const MS: u64 = 1_000_000;
+    for (time, error, anchor) in [
+        (T + MS, Some(55), T),
+        (T + 2 * MS, None, T + 2 * MS),
+        (T + 3 * MS, Some(55), T + 2 * MS),
+        (T + 4 * MS, None, T + 4 * MS),
+    ] {
+        let seq = state.send_sequence_number;
+        let mut packet = [0; 1200];
+        tx.buf.fec_prepare_packet(seq);
+        let n = tx.buf.fill_packet(&mut packet);
+        assert!(n > 0);
+        finish_connected_send(
+            &mut state,
+            &mut tx.buf,
+            ConnectedSendKind::Data,
+            SendAttempt {
+                attempted_at_ns: time,
+                error,
+            },
+            time,
+            &packet[..n],
+            &packet[..n],
+            2,
+            None,
+        );
+        assert_eq!(
+            state.send_sequence_number,
+            seq + 1,
+            "every attempt is committed"
+        );
+        let f = tx.q(0).fec_send_slot.as_ref().unwrap();
+        assert_eq!(
+            f.p4_last_commit_ns, anchor,
+            "attempt at {time} error {error:?}"
+        );
+    }
+    assert_eq!(state.stats.local_send_drops, 2);
 }
