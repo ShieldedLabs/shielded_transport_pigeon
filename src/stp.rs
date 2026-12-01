@@ -6078,10 +6078,6 @@ pub struct ConnectionStateConnected {
     pub RTT_sample_counts: [u16; 16],
     pub RTT_sample_cursor: u64,
     target_min_rtt_ns: u64,
-    delay_event_window: DelayEventWindow,
-    delay_giveup: DelayGiveupState,
-    delay_curve_beta: Option<f64>,
-    fresh_hold: FreshHold,
     pub RTT_mean: u16,
     pub RTT_mean_cursor: u64,
     pub ack_arrival_times: [u64; 16],
@@ -6196,8 +6192,6 @@ impl ConnectionStateConnected {
         self.reset_local_guard(now);
         self.app_limit_time_offset = 0;
         self.loss_count_in_window = 0;
-        self.delay_curve_beta = None;
-        fresh_hold_clear(self);
         self.delivery_growth = DeliveryGrowth::new(now, self.congestion_event_rate_upps);
         self.ecn_congestion_received = false;
         push_accepted_cc_event(
@@ -6306,10 +6300,6 @@ pub fn new_connection_state_connected(
         RTT_sample_counts: [0; 16],
         RTT_sample_cursor: 0,
         target_min_rtt_ns: u64::MAX,
-        delay_event_window: DelayEventWindow::default(),
-        delay_giveup: DelayGiveupState::default(),
-        delay_curve_beta: None,
-        fresh_hold: FreshHold::NONE,
         RTT_mean: u16::MAX,
         RTT_mean_cursor: 0,
         ack_arrival_times: [0; 16],
@@ -6440,15 +6430,6 @@ pub struct ConnectionStats {
     pub dup_bytes: u64,
     pub dup_messages: u64,
     pub dup_fallbacks: u64,
-    pub delay_events_raised: u64,
-    pub delay_events_accepted: u64,
-    pub delay_suspensions: u64,
-    pub delay_rearms: u64,
-    pub delay_events_suppressed: u64,
-    pub delay_hold_blocked_rearms: u64,
-    pub delay_cuts_beta_override: u64,
-    pub delay_effective: u64,
-    pub delay_ineffective: u64,
     pub rtt_us: u64,
     pub cc_rate_upps: u64,
     /// First usable RTT and delivered-work clock of startup (zero before the first seed).
@@ -10049,27 +10030,11 @@ pub(crate) fn new_reference_pump_with_options(
                                                         .as_ref()
                                                         .map_or(0, |a| a.delay_us as u64 * 1000);
                                                     if delay < raw {
-                                                        {
-                                                            let sample = (raw - delay).max(100_000);
-                                                            observe_delay_event(
-                                                                state,
-                                                                timestamp_ns,
-                                                                sample,
-                                                                index,
-                                                                sent_ns,
-                                                                delay_event_config(),
-                                                                &cc,
-                                                                max_pps,
-                                                            );
-                                                            state.target_min_rtt_ns =
-                                                                state.target_min_rtt_ns.min(sample);
-                                                            crate::target_validation::risk_rtt(
-                                                                &state.target_state,
-                                                                sample,
-                                                                state.target_min_rtt_ns,
-                                                            );
-                                                            state.startup_sample(sample, timestamp_ns);
-                                                        }
+                                                        observe_rtt_sample(
+                                                            state,
+                                                            (raw - delay).max(100_000),
+                                                            timestamp_ns,
+                                                        );
                                                         RTT_acc +=
                                                             (raw - delay).max(100_000) / 100_000;
                                                         RTT_count += 1;
@@ -11213,19 +11178,12 @@ pub(crate) fn new_reference_pump_with_options(
                                             },
                                         );
                                     }
-                                    if let Some(c) = delay_event_config() {
-                                        close_delay_event(
-                                            state,
-                                            current_time_now_ns,
-                                            c,
-                                            &cc,
-                                            max_pps,
-                                        );
-                                        drain_accepted_cc_events(
-                                            state,
-                                            &mut connection_tracking_data.unreliable_send_buffer,
-                                        );
-                                    }
+                                    // First-sample CE can queue a startup handoff during RX.
+                                    // Drain it before timeout/FEC finalization, even without a cut here.
+                                    drain_accepted_cc_events(
+                                        state,
+                                        &mut connection_tracking_data.unreliable_send_buffer,
+                                    );
                                     let time_to_considered_dropped = state.loss_timer.timeout_ns(
                                         state.RTT_mean as u64 * 100_000,
                                         current_time_now_ns
@@ -11426,7 +11384,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 state,
                                                 state.app_limit_time_offset,
                                                 time_to_bandwidth_recovery,
-                                                &connection_curve_policy(state, &cc),
+                                                &cc,
                                             )
                                             .0,
                                             'A',
@@ -11436,7 +11394,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             state,
                                             current_time_now_ns - state.congestion_event_time_ns,
                                             time_to_bandwidth_recovery,
-                                            &connection_curve_policy(state, &cc),
+                                            &cc,
                                         )
                                     };
                                     let allowed_bandwidth_upps = local_rate_limit(
@@ -11859,30 +11817,20 @@ pub(crate) fn cubic_rate_with_options(
     k_ns: u64,
     cc: &CongestionPolicy,
 ) -> (u64, char) {
-    cubic_rate_additive(t_ns, t_ns, r_max, k_ns, cc)
-}
-fn cubic_rate_additive(
-    t_ns: u64,
-    add_ns: u64,
-    r_max: u64,
-    k_ns: u64,
-    cc: &CongestionPolicy,
-) -> (u64, char) {
     if k_ns == 0 {
         return (r_max.min(MAX_CC_RATE_UPPS), 'R');
     }
     let t = t_ns as f64;
-    let a = add_ns as f64;
     let r = r_max as f64;
     let k = k_ns as f64;
     let drop = r * (1.0 - cc.beta);
     let rtt_seconds = k / (cc.recovery_rtts as f64 * 1e9);
     let floor = cc.min_growth_uppsps;
     let ceiling = cc.max_growth_uppsps;
-    let min_growth = floor / 1e9 * a;
+    let min_growth = floor / 1e9 * t;
     let linear_cap_slope = ceiling / 1e9;
     let finish = |rate: u64, mode| {
-        let absolute = r * cc.beta + (floor + ceiling) / 1e9 * t - floor / 1e9 * (t - a);
+        let absolute = r * cc.beta + (floor + ceiling) / 1e9 * t;
         let relative =
             r * cc.beta * (cc.relative_growth_per_rtt * t / (rtt_seconds * 1e9)).exp() + min_growth;
         (
@@ -12239,10 +12187,6 @@ fn resume_outage(
     state.reset_local_guard(now);
     state.delivery_growth = DeliveryGrowth::new(now, state.congestion_event_rate_upps);
     state.cc_startup_done = true;
-    {
-        state.delay_curve_beta = None;
-    }
-    fresh_hold_clear(state);
     state.ack_arrival_times.fill(0);
     state.ack_pace_estimate = 0;
     state.last_sent_data_packet = now;
@@ -12578,60 +12522,6 @@ fn update_app_limit(state: &mut ConnectionStateConnected, now_ns: u64, has_data:
     }
 }
 
-fn connection_curve_policy(
-    state: &ConnectionStateConnected,
-    cc: &CongestionPolicy,
-) -> CongestionPolicy {
-    if let Some(beta) = state.delay_curve_beta {
-        return CongestionPolicy {
-            beta,
-            rate_rp: cc.rate_rp.max(beta),
-            ..*cc
-        };
-    }
-    let _ = state;
-    *cc
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FreshHold {
-    phase: u8,
-    barrier_ns: u64,
-    release_coord_ns: i128,
-    release_wall_ns: u64,
-    min_sample_ns: u64,
-}
-impl FreshHold {
-    const NONE: FreshHold = FreshHold {
-        phase: 0,
-        barrier_ns: 0,
-        release_coord_ns: 0,
-        release_wall_ns: 0,
-        min_sample_ns: u64::MAX,
-    };
-    fn add(&self, t: u64) -> u64 {
-        match self.phase {
-            1 => 0,
-            2 => (t as i128 - self.release_coord_ns).clamp(0, u64::MAX as i128) as u64,
-            _ => t,
-        }
-    }
-    fn for_send(&self, sent_ns: u64) -> FreshHold {
-        if self.phase == 2 && sent_ns <= self.release_wall_ns {
-            FreshHold { phase: 1, ..*self }
-        } else {
-            *self
-        }
-    }
-}
-fn fresh_hold_reanchored(h: FreshHold, current_t: u64, hi: u64) -> FreshHold {
-    if h.phase != 2 {
-        return h;
-    }
-    FreshHold {
-        release_coord_ns: hi as i128 - h.add(current_t) as i128,
-        ..h
-    }
-}
 fn state_rate(
     state: &ConnectionStateConnected,
     t_ns: u64,
@@ -12641,34 +12531,7 @@ fn state_rate(
     if state.startup_active() {
         return (state.startup_rate(None), 'I');
     }
-    cubic_rate_additive(
-        t_ns,
-        state.fresh_hold.add(t_ns),
-        state.congestion_event_rate_upps,
-        k_ns,
-        cc,
-    )
-}
-fn state_rate_sent(
-    state: &ConnectionStateConnected,
-    sent_ns: u64,
-    t_ns: u64,
-    k_ns: u64,
-    cc: &CongestionPolicy,
-) -> (u64, char) {
-    if state.startup_active() {
-        return (state.startup_rate(None), 'I');
-    }
-    cubic_rate_additive(
-        t_ns,
-        state.fresh_hold.for_send(sent_ns).add(t_ns),
-        state.congestion_event_rate_upps,
-        k_ns,
-        cc,
-    )
-}
-fn fresh_hold_clear(state: &mut ConnectionStateConnected) {
-    state.fresh_hold = FreshHold::NONE;
+    cubic_rate_with_options(t_ns, state.congestion_event_rate_upps, k_ns, cc)
 }
 // Age on the new-K curve that first reaches the old-K rate at `current_t`, searched from the original lower bound. The
 // original upper bound is only a first guess: it doubles (saturating) until reached. Invariant: hi reaches the rate,
@@ -12680,34 +12543,8 @@ fn rtt_reanchor_age(
     new_k: u64,
     cc: &CongestionPolicy,
 ) -> Option<u64> {
-    rtt_reanchor_age_hold(
-        current_t,
-        anchor_upps,
-        old_k,
-        new_k,
-        cc,
-        FreshHold::NONE,
-    )
-}
-fn rtt_reanchor_age_hold(
-    current_t: u64,
-    anchor_upps: u64,
-    old_k: u64,
-    new_k: u64,
-    cc: &CongestionPolicy,
-    hold: FreshHold,
-) -> Option<u64> {
-    let credit = hold.add(current_t);
-    let add = |t: u64| if hold.phase == 0 { t } else { credit };
-    let (old_rate, _) = cubic_rate_additive(
-        current_t,
-        add(current_t),
-        anchor_upps,
-        old_k,
-        cc,
-    );
-    let reaches =
-        |t| cubic_rate_additive(t, add(t), anchor_upps, new_k, cc).0 >= old_rate;
+    let (old_rate, _) = cubic_rate_with_options(current_t, anchor_upps, old_k, cc);
+    let reaches = |t| cubic_rate_with_options(t, anchor_upps, new_k, cc).0 >= old_rate;
     let mut lo = if new_k >= old_k { current_t } else { 0u64 };
     let mut hi = if new_k >= old_k {
         current_t.saturating_mul(2).saturating_add(new_k)
@@ -12737,8 +12574,6 @@ fn cc_trace_context(
     cc: &CongestionPolicy,
     max_pps: Option<u64>,
 ) -> crate::loss_trace::CcContext {
-    let curve = connection_curve_policy(state, cc);
-    let cc = &curve;
     let rtt_ns = state.RTT_mean as u64 * 100_000;
     let k = cc.recovery_rtts * rtt_ns;
     let age = if state.is_app_limited {
@@ -12776,6 +12611,16 @@ fn cc_trace_context(
         mode: if state.stats.cc_local_service_limited { 'L' } else if state.is_app_limited { 'A' } else { mode },
     }
 }
+fn observe_rtt_sample(
+    state: &mut ConnectionStateConnected,
+    sample: u64,
+    now: u64,
+) {
+    // The minimum is used by FEC risk, never as congestion-cut evidence.
+    state.target_min_rtt_ns = state.target_min_rtt_ns.min(sample);
+    crate::target_validation::risk_rtt(&state.target_state, sample, state.target_min_rtt_ns);
+    state.startup_sample(sample, now);
+}
 fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &CongestionPolicy) {
     if state.RTT_sample_cursor != state.RTT_mean_cursor {
         state.RTT_mean_cursor = state.RTT_sample_cursor;
@@ -12802,15 +12647,13 @@ fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &Co
                     state.app_limit_time_offset = first_t;
                 }
             } else if old_k > 0 && new_k > 0 {
-                if let Some(hi) = rtt_reanchor_age_hold(
+                if let Some(hi) = rtt_reanchor_age(
                     current_t,
                     state.congestion_event_rate_upps,
                     old_k,
                     new_k,
-                    &connection_curve_policy(state, cc),
-                    state.fresh_hold,
+                    cc,
                 ) {
-                    state.fresh_hold = fresh_hold_reanchored(state.fresh_hold, current_t, hi);
                     state.congestion_event_time_ns = now.saturating_sub(hi);
                     if state.is_app_limited {
                         state.app_limit_time_offset = hi;
@@ -12985,477 +12828,6 @@ fn congestion_discovery_rate(
         max_pps,
     )
 }
-#[derive(Clone, Copy, Debug)]
-struct DelayEventConfig {
-    k: f64,
-    min_ms: f64,
-    max_ms: f64,
-    interval_rtts: f64,
-    giveup: u64,
-    hold: Option<DelayHoldConfig>,
-    beta: Option<f64>,
-    #[cfg(feature = "research_target_validation")]
-    effect: Option<DelayEffectConfig>,
-}
-#[cfg(feature = "research_target_validation")]
-#[derive(Clone, Copy, Debug)]
-struct DelayEffectConfig {
-    frac: f64,
-    rtts: f64,
-}
-#[cfg(feature = "research_target_validation")]
-#[derive(Debug)]
-struct DelayEffectPending {
-    excess_ns: u64,
-    guard_until_ns: u64,
-    deadline_ns: u64,
-}
-#[derive(Clone, Copy, Debug)]
-struct DelayHoldConfig {
-    rtts: f64,
-    max_rtts: f64,
-}
-impl DelayHoldConfig {
-    fn duration_ns(self, consecutive: u64, srtt_ns: u64) -> u64 {
-        let mut rtts = self.rtts;
-        for _ in 0..consecutive.saturating_sub(1).min(2098) {
-            if rtts >= self.max_rtts {
-                break;
-            }
-            rtts = (rtts * 2.).min(self.max_rtts);
-        }
-        (rtts * srtt_ns as f64).ceil() as u64
-    }
-    fn clean_ns(self, srtt_ns: u64) -> u64 {
-        (self.max_rtts * srtt_ns as f64).ceil() as u64
-    }
-}
-impl DelayEventConfig {
-    fn parse(mut get: impl FnMut(&str) -> Option<String>) -> Option<Self> {
-        let enabled = get("STP_CC_DELAY_EVENT").unwrap_or_else(|| "0".into());
-        assert!(
-            enabled == "0" || enabled == "1",
-            "STP_CC_DELAY_EVENT must be 0 or 1"
-        );
-        if enabled == "0" {
-            return None;
-        }
-        let mut required = |name: &str| {
-            let v =
-                get(name).unwrap_or_else(|| panic!("{name} is required when STP_CC_DELAY_EVENT=1"));
-            let x = v
-                .parse::<f64>()
-                .unwrap_or_else(|_| panic!("{name} must be a finite float"));
-            assert!(x.is_finite(), "{name} must be finite");
-            x
-        };
-        let mut c = Self {
-            k: required("STP_CC_DELAY_K"),
-            min_ms: required("STP_CC_DELAY_MIN_MS"),
-            max_ms: required("STP_CC_DELAY_MAX_MS"),
-            interval_rtts: required("STP_CC_DELAY_INTERVAL_RTTS"),
-            giveup: 0,
-            hold: None,
-            beta: None,
-            #[cfg(feature = "research_target_validation")]
-            effect: None,
-        };
-        if let Some(v) = get("STP_CC_DELAY_BETA") {
-            let b = v
-                .parse::<f64>()
-                .expect("STP_CC_DELAY_BETA must be a finite float in (0,1]");
-            assert!(
-                b.is_finite() && b > 0. && b <= 1.,
-                "STP_CC_DELAY_BETA must be in (0,1]"
-            );
-            c.beta = Some(b);
-        }
-        c.giveup = get("STP_CC_DELAY_GIVEUP").map_or(0, |v| {
-            v.parse::<u64>()
-                .unwrap_or_else(|_| panic!("STP_CC_DELAY_GIVEUP must be an integer >= 0"))
-        });
-        if c.giveup > 0 {
-            if let Some(v) = get("STP_CC_DELAY_HOLD_RTTS") {
-                let rtts = v
-                    .parse::<f64>()
-                    .expect("STP_CC_DELAY_HOLD_RTTS must be a finite float > 0");
-                assert!(
-                    rtts.is_finite() && rtts > 0.,
-                    "STP_CC_DELAY_HOLD_RTTS must be a finite float > 0"
-                );
-                let max_rtts = get("STP_CC_DELAY_HOLD_MAX_RTTS")
-                    .expect(
-                        "STP_CC_DELAY_HOLD_MAX_RTTS is required when STP_CC_DELAY_HOLD_RTTS is set",
-                    )
-                    .parse::<f64>()
-                    .expect("STP_CC_DELAY_HOLD_MAX_RTTS must be a finite float");
-                assert!(
-                    max_rtts.is_finite() && max_rtts >= rtts,
-                    "STP_CC_DELAY_HOLD_MAX_RTTS must be finite and >= STP_CC_DELAY_HOLD_RTTS"
-                );
-                c.hold = Some(DelayHoldConfig { rtts, max_rtts });
-            }
-        }
-        #[cfg(feature = "research_target_validation")]
-        if c.giveup > 0 {
-            if let Some(v) = get("STP_CC_DELAY_EFFECT_FRAC") {
-                let frac = v
-                    .parse::<f64>()
-                    .expect("STP_CC_DELAY_EFFECT_FRAC must be a finite float in (0,1)");
-                assert!(
-                    frac.is_finite() && frac > 0. && frac < 1.,
-                    "STP_CC_DELAY_EFFECT_FRAC must be in (0,1)"
-                );
-                let rtts = get("STP_CC_DELAY_EFFECT_RTTS")
-                    .expect(
-                        "STP_CC_DELAY_EFFECT_RTTS is required when STP_CC_DELAY_EFFECT_FRAC is set",
-                    )
-                    .parse::<f64>()
-                    .expect("STP_CC_DELAY_EFFECT_RTTS must be a finite float > 0");
-                assert!(
-                    rtts.is_finite() && rtts > 0.,
-                    "STP_CC_DELAY_EFFECT_RTTS must be finite and > 0"
-                );
-                c.effect = Some(DelayEffectConfig { frac, rtts });
-            }
-        }
-        assert!(c.k > 0., "STP_CC_DELAY_K must be > 0");
-        assert!(c.min_ms >= 0., "STP_CC_DELAY_MIN_MS must be >= 0");
-        assert!(
-            c.max_ms >= c.min_ms,
-            "STP_CC_DELAY_MAX_MS must be >= STP_CC_DELAY_MIN_MS"
-        );
-        assert!(
-            c.interval_rtts > 0.,
-            "STP_CC_DELAY_INTERVAL_RTTS must be > 0"
-        );
-        Some(c)
-    }
-    fn threshold_ns(self, min_rtt_ns: u64) -> f64 {
-        (self.k * min_rtt_ns as f64).clamp(self.min_ms * 1e6, self.max_ms * 1e6)
-    }
-    fn interval_ns(self, srtt_ns: u64) -> u64 {
-        (self.interval_rtts * srtt_ns as f64).max(20_000_000.) as u64
-    }
-}
-fn delay_event_config() -> Option<DelayEventConfig> {
-    static CONFIG: std::sync::OnceLock<Option<DelayEventConfig>> = std::sync::OnceLock::new();
-    *CONFIG.get_or_init(|| DelayEventConfig::parse(|n| crate::ship::policy_var(n).ok()))
-}
-pub(crate) fn initialize_delay_event() {
-    let _ = delay_event_config();
-}
-#[derive(Debug, Default)]
-struct DelayGiveupState {
-    pending_event_ns: Option<u64>,
-    ineffective: u64,
-    suspended: bool,
-    #[cfg(feature = "research_target_validation")]
-    pending_effect: Option<DelayEffectPending>,
-    consecutive_suspensions: u64,
-    hold_until_ns: Option<u64>,
-    clean_until_ns: Option<u64>,
-}
-#[derive(Debug, Default)]
-struct DelayEventWindow {
-    deadline_ns: Option<u64>,
-    min_sample_ns: Option<u64>,
-    evidence_seq: u64,
-    evidence_sent_ns: u64,
-}
-impl DelayEventWindow {
-    fn observe(
-        &mut self,
-        now: u64,
-        sample_ns: u64,
-        seq: u64,
-        sent_ns: u64,
-        srtt_ns: u64,
-        c: DelayEventConfig,
-    ) {
-        if self.deadline_ns.is_none() {
-            self.deadline_ns = Some(now.saturating_add(c.interval_ns(srtt_ns)));
-        }
-        self.min_sample_ns = Some(self.min_sample_ns.map_or(sample_ns, |m| m.min(sample_ns)));
-        self.evidence_seq = seq;
-        self.evidence_sent_ns = sent_ns;
-    }
-    fn close(
-        &mut self,
-        now: u64,
-        min_rtt_ns: u64,
-        srtt_ns: u64,
-        c: DelayEventConfig,
-    ) -> Option<(u64, u64)> {
-        if !self.deadline_ns.is_some_and(|deadline| now >= deadline) {
-            return None;
-        }
-        let sample = self.min_sample_ns;
-        let evidence = (self.evidence_seq, self.evidence_sent_ns);
-        *self = Self {
-            deadline_ns: Some(now.saturating_add(c.interval_ns(srtt_ns))),
-            ..Self::default()
-        };
-        sample
-            .filter(|&m| m.saturating_sub(min_rtt_ns) as f64 > c.threshold_ns(min_rtt_ns))
-            .map(|_| evidence)
-    }
-}
-#[cfg(feature = "research_target_validation")]
-fn delay_effect_update(
-    state: &mut ConnectionStateConnected,
-    now: u64,
-    sample: Option<u64>,
-    high: bool,
-    c: DelayEventConfig,
-    srtt: u64,
-) -> bool {
-    let effect = c.effect.unwrap();
-    let g = &mut state.delay_giveup;
-    if let Some(p) = &g.pending_effect {
-        let effective = now > p.guard_until_ns
-            && now <= p.deadline_ns
-            && sample.is_some_and(|m| {
-                m.saturating_sub(state.target_min_rtt_ns) as f64
-                    <= (1. - effect.frac) * p.excess_ns as f64
-            });
-        if effective || now > p.deadline_ns {
-            g.pending_effect = None;
-            if effective {
-                state.stats.delay_effective += 1;
-                g.ineffective = 0;
-            } else {
-                state.stats.delay_ineffective += 1;
-                g.ineffective = g.ineffective.saturating_add(1);
-                if g.ineffective >= c.giveup && !g.suspended {
-                    g.suspended = true;
-                    if let Some(h) = c.hold {
-                        g.consecutive_suspensions = g.consecutive_suspensions.saturating_add(1);
-                        g.hold_until_ns = Some(
-                            now.saturating_add(h.duration_ns(g.consecutive_suspensions, srtt)),
-                        );
-                        g.clean_until_ns = None;
-                    }
-                    state.stats.delay_suspensions += 1;
-                }
-            }
-        }
-    }
-    if sample.is_some() && !high && g.suspended {
-        if g.hold_until_ns.is_some_and(|deadline| now < deadline) {
-            state.stats.delay_hold_blocked_rearms += 1;
-        } else {
-            state.stats.delay_rearms += 1;
-            g.suspended = false;
-            g.ineffective = 0;
-            g.hold_until_ns = None;
-            if let Some(h) = c.hold {
-                g.clean_until_ns = Some(now.saturating_add(h.clean_ns(srtt)));
-            } else {
-                *g = DelayGiveupState::default();
-            }
-        }
-    }
-    if high && g.suspended {
-        state.stats.delay_events_suppressed += 1;
-    }
-    g.suspended || g.pending_effect.is_some()
-}
-fn close_delay_event(
-    state: &mut ConnectionStateConnected,
-    now: u64,
-    c: DelayEventConfig,
-    cc: &CongestionPolicy,
-    max_pps: Option<u64>,
-) -> bool {
-    let srtt = state.RTT_mean as u64 * 100_000;
-    if c.hold.is_some() {
-        let g = &mut state.delay_giveup;
-        if !g.suspended && g.clean_until_ns.is_some_and(|deadline| now >= deadline) {
-            g.consecutive_suspensions = 0;
-            g.clean_until_ns = None;
-        }
-    }
-    let closed_sample = if c.giveup > 0
-        && state
-            .delay_event_window
-            .deadline_ns
-            .is_some_and(|d| now >= d)
-    {
-        state.delay_event_window.min_sample_ns
-    } else {
-        None
-    };
-    let fh_closing = state.fresh_hold.phase == 1
-        && state
-            .delay_event_window
-            .deadline_ns
-            .is_some_and(|d| now >= d);
-    let event = state
-        .delay_event_window
-        .close(now, state.target_min_rtt_ns, srtt, c);
-    if fh_closing {
-        let fresh = state.fresh_hold.min_sample_ns != u64::MAX;
-        state.fresh_hold.min_sample_ns = u64::MAX;
-        if fresh {
-            let age = if state.is_app_limited {
-                state.app_limit_time_offset
-            } else {
-                now.saturating_sub(state.congestion_event_time_ns)
-            };
-            state.fresh_hold = FreshHold {
-                phase: 2,
-                release_coord_ns: age as i128,
-                release_wall_ns: now,
-                ..FreshHold::NONE
-            };
-            return false;
-        }
-        return false;
-    }
-    #[cfg(feature = "research_target_validation")]
-    if c.effect.is_some()
-        && delay_effect_update(state, now, closed_sample, event.is_some(), c, srtt)
-    {
-        return false;
-    }
-    #[cfg(feature = "research_target_validation")]
-    let effect_enabled = c.effect.is_some();
-    #[cfg(not(feature = "research_target_validation"))]
-    let effect_enabled = false;
-    if !effect_enabled && closed_sample.is_some() {
-        let g = &mut state.delay_giveup;
-        if event.is_none() {
-            if let Some(h) = c.hold {
-                if g.suspended && g.hold_until_ns.is_some_and(|deadline| now < deadline) {
-                    state.stats.delay_hold_blocked_rearms += 1;
-                    return false;
-                }
-                if g.suspended {
-                    state.stats.delay_rearms += 1;
-                    g.clean_until_ns = Some(now.saturating_add(h.clean_ns(srtt)));
-                }
-                g.suspended = false;
-                g.pending_event_ns = None;
-                g.ineffective = 0;
-                g.hold_until_ns = None;
-            } else {
-                if g.suspended {
-                    state.stats.delay_rearms += 1;
-                }
-                *g = DelayGiveupState::default();
-            }
-        } else {
-            if g.pending_event_ns.is_some_and(|at| {
-                now > at.saturating_add((srtt as f64 * cc.event_guard_rtts) as u64)
-            }) {
-                g.pending_event_ns = None;
-                g.ineffective = g.ineffective.saturating_add(1);
-                if g.ineffective >= c.giveup && !g.suspended {
-                    g.suspended = true;
-                    if let Some(h) = c.hold {
-                        g.consecutive_suspensions = g.consecutive_suspensions.saturating_add(1);
-                        g.hold_until_ns = Some(
-                            now.saturating_add(h.duration_ns(g.consecutive_suspensions, srtt)),
-                        );
-                        g.clean_until_ns = None;
-                    }
-                    state.stats.delay_suspensions += 1;
-                }
-            }
-            if g.suspended {
-                state.stats.delay_events_suppressed += 1;
-                return false;
-            }
-        }
-    }
-    let Some((seq, sent)) = event else {
-        return false;
-    };
-    state.stats.delay_events_raised += 1;
-    let saved = (
-        state.ecn_congestion_received,
-        state.ecn_oldest_seq,
-        state.ecn_oldest_send_time,
-    );
-    state.ecn_congestion_received = true;
-    state.ecn_oldest_seq = seq;
-    state.ecn_oldest_send_time = sent;
-    let accepted = apply_ecn_congestion(state, now, cc, max_pps);
-    (
-        state.ecn_congestion_received,
-        state.ecn_oldest_seq,
-        state.ecn_oldest_send_time,
-    ) = saved;
-    if accepted {
-        state.stats.delay_events_accepted += 1;
-        state.fresh_hold = FreshHold {
-            phase: 1,
-            barrier_ns: now
-                .saturating_add((state.RTT_mean as f64 * 100_000.0 * cc.event_guard_rtts) as u64),
-            ..FreshHold::NONE
-        };
-        if let Some(beta) = c.beta {
-            state.delay_curve_beta = Some(beta);
-            state.stats.delay_cuts_beta_override += 1;
-        }
-        #[cfg(feature = "research_target_validation")]
-        if let Some(effect) = c.effect {
-            let guard_until_ns = now.saturating_add((srtt as f64 * cc.event_guard_rtts) as u64);
-            state.delay_giveup.pending_effect = Some(DelayEffectPending {
-                excess_ns: closed_sample
-                    .unwrap()
-                    .saturating_sub(state.target_min_rtt_ns),
-                guard_until_ns,
-                deadline_ns: guard_until_ns
-                    .saturating_add((effect.rtts * srtt as f64).ceil() as u64),
-            });
-        } else if c.giveup > 0 {
-            state.delay_giveup.pending_event_ns = Some(now);
-        }
-        #[cfg(not(feature = "research_target_validation"))]
-        if c.giveup > 0 {
-            state.delay_giveup.pending_event_ns = Some(now);
-        }
-        push_accepted_cc_event(
-            state,
-            AcceptedCcEvent {
-                kind: CC_EVENT_CE,
-                evidence_seq: seq,
-                evidence_sent_ns: sent,
-                feedback_ns: now,
-            },
-        );
-    }
-    accepted
-}
-fn observe_delay_event(
-    state: &mut ConnectionStateConnected,
-    now: u64,
-    sample: u64,
-    seq: u64,
-    sent: u64,
-    config: Option<DelayEventConfig>,
-    cc: &CongestionPolicy,
-    max_pps: Option<u64>,
-) {
-    let Some(c) = config else {
-        return;
-    };
-    close_delay_event(state, now, c, cc, max_pps);
-    let srtt = if state.RTT_sample_cursor == 0 {
-        sample
-    } else {
-        state.RTT_mean as u64 * 100_000
-    };
-    state
-        .delay_event_window
-        .observe(now, sample, seq, sent, srtt, c);
-    let h = &mut state.fresh_hold;
-    if h.phase == 1 && sent > h.barrier_ns && sample < h.min_sample_ns {
-        h.min_sample_ns = sample;
-    }
-}
 fn apply_ecn_congestion(
     state: &mut ConnectionStateConnected,
     now: u64,
@@ -13466,22 +12838,19 @@ fn apply_ecn_congestion(
         return false;
     }
     let k = cc.recovery_rtts * state.RTT_mean as u64 * 100_000;
-    let curve = connection_curve_policy(state, cc);
     let send_dt = state.ecn_oldest_send_time.saturating_sub(state.congestion_event_time_ns);
     let send_t_factor = send_dt as f64 / k as f64;
-    let ev_sent = state.ecn_oldest_send_time;
-    let (_, send_mode) = state_rate_sent(state, ev_sent, send_dt, k, &curve);
+    let (_, send_mode) = state_rate(state, send_dt, k, cc);
     let discover_dt = if send_mode == 'P' {
         (k + send_dt) / 2
     } else {
         send_dt
     };
-    let mut discovered = state_rate_sent(
+    let mut discovered = state_rate(
         state,
-        ev_sent,
         discover_dt,
         k,
-        &curve,
+        cc,
     )
     .0;
     if send_mode == 'I' {
@@ -13495,10 +12864,6 @@ fn apply_ecn_congestion(
     state.reset_local_guard(now);
     state.app_limit_time_offset = 0;
     state.cc_startup_done = true;
-    {
-        state.delay_curve_beta = None;
-    }
-    fresh_hold_clear(state);
     crate::target_validation::risk_congestion(
         &state.target_state,
         state.congestion_event_rate_upps,
@@ -13690,15 +13055,13 @@ fn apply_loss_congestion(
         return false;
     }
     let time_to_bandwidth_recovery = cc.recovery_rtts * rtt_ns;
-    let curve = connection_curve_policy(state, cc);
     let send_dt = send_time.saturating_sub(state.congestion_event_time_ns);
     let send_t_factor = send_dt as f64 / time_to_bandwidth_recovery as f64;
-    let (_, send_mode) = state_rate_sent(
+    let (_, send_mode) = state_rate(
         state,
-        send_time,
         send_dt,
         time_to_bandwidth_recovery,
-        &curve,
+        cc,
     );
     let now_dt = current_time_now_ns.saturating_sub(state.congestion_event_time_ns);
     let now_t_factor = now_dt as f64 / time_to_bandwidth_recovery as f64;
@@ -13706,14 +13069,13 @@ fn apply_loss_congestion(
         state,
         now_dt,
         time_to_bandwidth_recovery,
-        &curve,
+        cc,
     );
-    let mut discovered = state_rate_sent(
+    let mut discovered = state_rate(
         state,
-        send_time,
         send_dt,
         time_to_bandwidth_recovery,
-        &curve,
+        cc,
     )
     .0;
     if send_mode == 'I' {
@@ -13728,10 +13090,6 @@ fn apply_loss_congestion(
     state.app_limit_time_offset = 0;
     state.loss_count_in_window = 0;
     state.cc_startup_done = true;
-    {
-        state.delay_curve_beta = None;
-    }
-    fresh_hold_clear(state);
     crate::target_validation::risk_congestion(
         &state.target_state,
         state.congestion_event_rate_upps,

@@ -31,15 +31,6 @@ pub(crate) const ACK: crate::ack::AckPolicy = crate::ack::AckPolicy {
     max_delay_us: 10_000,
 };
 pub(crate) const FROZEN_POLICY: &[(&str, &str)] = &[
-    ("STP_CC_DELAY_BETA", "0.5"),
-    ("STP_CC_DELAY_EVENT", "1"),
-    ("STP_CC_DELAY_GIVEUP", "0"),
-    ("STP_CC_DELAY_HOLD_MAX_RTTS", "256"),
-    ("STP_CC_DELAY_HOLD_RTTS", "16"),
-    ("STP_CC_DELAY_INTERVAL_RTTS", "1"),
-    ("STP_CC_DELAY_K", "0.5"),
-    ("STP_CC_DELAY_MAX_MS", "50"),
-    ("STP_CC_DELAY_MIN_MS", "10"),
     ("STP_P4_BASE_PARITY_MODEL", "0"),
     ("STP_P4_BUDGET_BASE", "1"),
     ("STP_P4_COST_SMOOTH", "1"),

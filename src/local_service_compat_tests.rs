@@ -1,14 +1,14 @@
-//! Numerical old-API oracle: trace body also compiled unchanged against base9513c07.
+//! Numerical old-API oracle: values frozen against base9513c07; delay-only wrappers removed.
 use super::*;
 type Point = (u64, u64, u64, u64, u16, bool);
 fn trace(observe: fn(&mut ConnectionStateConnected, u64)) -> Vec<Point> {
     const T: u64 = 10_000_000_000;
     fn record(s: &ConnectionStateConnected, now: u64, out: &mut Vec<Point>) {
-        let cc = connection_curve_policy(s, &crate::ship::CC);
+        let cc = &crate::ship::CC;
         let age = if s.is_app_limited { s.app_limit_time_offset }
             else { now.saturating_sub(s.congestion_event_time_ns) };
         let rate = state_rate(s, age, cc.recovery_rtts * s.RTT_mean as u64 * 100_000,
-            &cc).0;
+            cc).0;
         out.push((s.congestion_event_time_ns, s.app_limit_time_offset,
             s.congestion_event_rate_upps, rate, s.RTT_mean, s.is_app_limited));
     }
@@ -54,7 +54,7 @@ fn trace(observe: fn(&mut ConnectionStateConnected, u64)) -> Vec<Point> {
     record(&s, T + 1_100_000_000, &mut out);
     out
 }
-// Same old-API body in baseline and candidate. The baseline callbacks are inert;
+// The baseline callbacks are inert;
 // candidate callbacks model the actual eligible-obligation/assessment hooks.
 fn starved_age(begin: fn(&mut ConnectionStateConnected, u64),
     observe: fn(&mut ConnectionStateConnected, u64)) -> u64 {

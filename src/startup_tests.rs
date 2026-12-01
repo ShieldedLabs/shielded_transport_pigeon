@@ -37,6 +37,57 @@ fn commit(
     commit_connected_send(s, buf, kind, now, bytes, &[], 2, None);
 }
 #[test]
+fn delay_only_jitter_and_rtt_steps_do_not_cut_rate() {
+    // Exercise the selected-ACK RTT consumer used by the pump, with no loss/CE.
+    // Cover startup and the normal curve, persistent steps, jitter and repeated
+    // high plateaus separated by low samples. Each plateau spans many old delay
+    // windows; a single high sample would not catch the removed detector.
+    for startup in [true, false] {
+        let mut s = fresh(None, 0);
+        let mut now = T0 + 1_000_000_000;
+        let mut previous_rate = 0;
+        let mut anchor = 0;
+        let mut maximum_rtt = 0;
+        for i in 0..800u64 {
+            let rtt = match i {
+                0..=39 => 50_000_000,
+                40..=199 => 80_000_000 + (i % 7) * 1_000_000,
+                200..=399 => 200_000_000 + (i % 11) * 5_000_000,
+                _ if (i / 40) % 2 == 0 => 50_000_000,
+                _ => 80_000_000,
+            };
+            now += 10_000_000;
+            let before = rate(&s, now);
+            observe_rtt_sample(&mut s, rtt, now);
+            let slot = (s.RTT_sample_cursor % 16) as usize;
+            s.RTT_sample_sums[slot] = (rtt / 100_000) as u32;
+            s.RTT_sample_counts[slot] = 1;
+            s.RTT_sample_cursor += 1;
+            update_connection_rtt(&mut s, now, &crate::ship::CC);
+            if i == 0 {
+                s.cc_startup_done = !startup;
+                anchor = s.congestion_event_rate_upps;
+            }
+            let after = rate(&s, now);
+            if i > 0 {
+                assert!(after >= before, "RTT update cut rate: startup={startup} i={i}");
+                assert!(after >= previous_rate, "rate fell under delay-only feedback");
+            }
+            assert_eq!(s.cc_startup_done, !startup, "delay exited startup");
+            assert_eq!(s.congestion_event_rate_upps, anchor, "delay changed the rate anchor");
+            assert!(s.accepted_cc_events.is_empty(), "delay created congestion evidence");
+            assert!(!s.ecn_congestion_received);
+            assert_eq!(s.loss_count_in_window, 0);
+            assert_eq!(s.stats.packets_lost, 0);
+            maximum_rtt = maximum_rtt.max(s.RTT_mean);
+            previous_rate = after;
+        }
+        assert!(maximum_rtt >= 2000, "RTT increases were not admitted");
+        assert_eq!(s.startup.rtt_ns, 50_000_000, "startup seed must stay fixed");
+        assert_eq!(s.target_min_rtt_ns, 50_000_000, "FEC risk still needs min RTT");
+    }
+}
+#[test]
 fn startup_is_unconditional_and_default_hint_is_125_mib() {
     // The hint is the only startup option; unset means 125 MiB/s.
     let options = NetworkThreadOptions::default();

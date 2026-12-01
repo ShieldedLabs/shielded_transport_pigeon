@@ -881,15 +881,12 @@ fn local_service_public_pump_late_calls_stats_and_resume_with_real_fec() {
         "public Pump never constructed a real parity encoder: {resumed:?}");
     assert!(resumed.packets_sent > before);
     eprintln!("LOCAL_SERVICE_PUBLIC resumed={resumed:?}");
-    // This delayed real peer exercises the genuine congestion handoff; the
-    // separate controlled public peer MUST exercise the no-cut progress path.
-    assert!(resumed.event_repair.accepted_ce > 0,
-        "real delayed feedback never ended startup: {resumed:?}");
+    // Delayed feedback and late caller service are not ECN marks. The old
+    // persistent-delay rule manufactured a CE handoff here; no longer do so.
+    assert_eq!(resumed.event_repair.accepted_ce, 0,
+        "delay-only feedback manufactured a CE event: {resumed:?}");
     assert!(resumed.cc_rate_upps > 0);
-    if limited.event_repair.accepted_ce > 0 {
-        assert_eq!(resumed.startup_active_time_ns, limited.startup_active_time_ns,
-            "startup clock advanced after genuine congestion handoff");
-    }
+    assert!(resumed.startup_active_time_ns >= limited.startup_active_time_ns);
     assert!(resumed.cc_local_service_paused_ns >= limited.cc_local_service_paused_ns);
     assert!(resumed.cc_local_service_episodes >= limited.cc_local_service_episodes);
 }

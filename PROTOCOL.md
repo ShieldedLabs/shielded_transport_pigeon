@@ -1392,20 +1392,17 @@ Every phase adds min_growth·t and is capped by the absolute envelope
 beta·A + (min_growth + max_growth)·t and the relative envelope
 beta·A·exp(relative_growth_per_rtt·t/RTT) + min_growth·t.
 
+STP reacts to congestion only through loss and CE; a queueing-delay response
+is intentionally absent pending a future design.
+
 Congestion events (all respect a guard: evidence must have been *sent* more
 than event_guard_rtts × RTT after the previous accepted event):
 
 - **Loss**: loss_threshold (2) eligible packet losses inside one 1-RTT
   counting window.
 - **ECN CE** feedback.
-- **Delay** (below). An accepted delay event uses the CE path exactly
-  (same guard, anchor discovery, startup exit and accepted-event record).
 
-On a loss or ECN event the next recovery starts at beta = 0.8. On an accepted
-delay event the recovery starts at **beta_delay = 0.95** instead, and the
-R-phase end point is lifted to max(rate_rp, 0.95) = 0.95 so there is no
-backward step at R→P. Anchor, epoch and guard are unchanged; a later loss or
-ECN event restores beta = 0.8.
+On a loss or ECN event the next recovery starts at beta = 0.8.
 
 #### Local caller-service limitation (growth pause only)
 
@@ -1516,7 +1513,7 @@ literals.
   flight is conservatively priced at max(current charge, largest outstanding
   recorded charge). Integer rate conversion retains a one-micro-packet/s floor,
   including `max_pps=0`; there is no 100 pps rate floor.
-- Accepted loss/CE/delay backs off one **active R0** before handing off to the
+- Accepted loss/CE backs off one **active R0** before handing off to the
   existing normal controller and its actual-rate bound. A congested first sample
   may measure R0 but cannot increase the bootstrap anchor: it exits immediately
   at min(seed, bootstrap) in network-byte units, even if the same ACK changes TU;
@@ -1527,43 +1524,6 @@ literals.
 Protocol-stat snapshots report `startup_rtt_ns` and `startup_active_time_ns`
 (zero before the first seed). This is local policy and deterministic/localhost validation,
 not WAN performance or interoperability certification.
-
-#### Delay congestion event
-
-Constants (`STP_CC_DELAY_*`): K = 0.5, MIN = 5 ms, MAX = 50 ms,
-INTERVAL = 1 RTT, GIVEUP = 3, HOLD = 16 RTT, HOLD_MAX = 256 RTT,
-BETA = 0.95.
-
-- Threshold: `T = clamp(0.5 × min_rtt, 5 ms, 50 ms)`.
-- Window: the first sample opens a window with deadline
-  `now + max(1 × RTT, 20 ms)` (the first ever sample seeds RTT). The window
-  keeps the minimum delay-corrected sample and the latest sample's packet
-  number and send time as evidence. It closes at the first sample at/after the
-  deadline (before that sample is added, so the sample starts the next window)
-  or on a send tick at/after the deadline. A closed window immediately starts
-  the next deadline. Empty windows do nothing: no synthetic samples.
-- A closed non-empty window is **high** if `window_min − min_rtt > T`,
-  otherwise **low**. A high window raises a delay event (unless suspended).
-
-Give-up and suspension (CUBIC coexistence). State: `ineffective`,
-`suspended`, `pending` (time of the last accepted delay cut),
-`consecutive_suspensions`, `hold_until`, `clean_until`.
-
-1. On each close, if not suspended and `now ≥ clean_until`, reset
-   `consecutive_suspensions = 0`.
-2. **Low window**: if suspended and `now < hold_until`, the rearm is blocked
-   (nothing else changes). Otherwise, if suspended, it is a *rearm* and
-   `clean_until = now + 256 × RTT`; in all cases set `suspended = false`,
-   `pending = none`, `ineffective = 0`, `hold_until = none`.
-3. **High window**: if `pending` is set and `now > pending + 0.5 × RTT`,
-   clear `pending` and increment `ineffective` (the cut did not drain the
-   queue below T). When `ineffective ≥ 3` and not suspended: set
-   `suspended = true`, increment `consecutive_suspensions` to c, and set
-   `hold_until = now + min(16 × 2^(c−1), 256) × RTT`. While suspended, high
-   windows raise no event (loss and ECN events are unaffected).
-4. Otherwise the high window raises a delay event. If accepted (guard), set
-   beta_delay as above and `pending = now`. A delay event rejected by the
-   guard adds no strike.
 
 #### Segmented unit selection (sender policy)
 
@@ -1841,7 +1801,7 @@ Constants: RAND_MULT = 2, RAND_HALF = 4000 packets, RAND_MAX = 0.05.
   if one ramp is unknown the other is used, if both are unknown risk is 0.
   The latch is ignored.
 - `guard_until = max(guard_until, now + RTT × max(0.5, 9))`, i.e. 9 RTT,
-  on every accepted queue-signal event (ECN CE or delay); with no RTT yet the
+  on every accepted ECN CE event; with no RTT yet the
   guard is unbounded. Loss-only events
   set no guard.
 - When the outcome of a background packet is final (one sample per physical

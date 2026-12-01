@@ -41,7 +41,6 @@ pub(crate) fn initialize(
     let _ = tail_config();
     let _ = dup_config();
     let _ = rand_config();
-    crate::stp::initialize_delay_event();
     let _ = CONFIG.set(c);
     Ok(())
 }
