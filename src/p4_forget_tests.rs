@@ -482,3 +482,61 @@ fn p4_outage_tick_still_honours_the_cap() {
     assert!(tx.forgotten(0));
     assert_eq!(tx.forgets(0, P4Forget::Cap), 1);
 }
+
+/// End-of-message tail: `added = max(0, reserve - repairs still planned but not yet sent)`. With
+/// no proactive repair planned (N == K) nothing is pending when the last source symbol goes out,
+/// so the whole reserve is added: the final source symbol itself is not a pending repair.
+#[test]
+fn p4_tail_of_a_block_without_proactive_repair_adds_the_whole_reserve() {
+    let mut tx = Tx::new(1);
+    // 2000 packets/s at 50 ms: three RTTs of sending cover every source symbol of the message.
+    crate::target_validation::risk_rate(&tx.buf.target_state, 2_000_000_000, 0, 'A', 50_000_000);
+    assert!(tx.buf.submit_messages(0, vec![vec![7; 60_000]]).is_empty());
+    let k = loop {
+        tx.tick(T);
+        let seq = tx.build().unwrap();
+        tx.buf.fec_on_data_committed(seq, T);
+        let f = tx.buf.queues[0].fec_send_slot.as_mut().unwrap();
+        if f.next_id + 1 == f.k {
+            // The block has no proactive repair planned.
+            f.repair_accounting.base_b.iter_mut().for_each(|b| *b = 0);
+            f.n = f.k;
+            break f.k;
+        }
+    };
+    let (selector, reserve) = {
+        let f = tx.q(0).fec_send_slot.as_ref().unwrap();
+        let segment = f.repair_accounting.budget.as_ref().unwrap().lock().unwrap();
+        let root = segment.root.lock().unwrap();
+        assert!(!root.target_tail_applied);
+        let selector = tx.buf.fec_adaptive.as_ref().unwrap().target_selector();
+        let plan = crate::target_validation::tail_plan(
+            &root.target_state,
+            root.target_source_symbols as u32,
+            0,
+            selector,
+            root.target_draw,
+            root.target_risk.p_base,
+        )
+        .unwrap();
+        assert_eq!(plan.k, k, "the tail covers the whole message");
+        (selector, plan.added)
+    };
+    assert!(selector != 0 && reserve >= 2, "reserve {reserve}");
+    // The final source symbol.
+    tx.tick(T);
+    let seq = tx.build().unwrap();
+    tx.buf.fec_on_data_committed(seq, T);
+    let f = tx.q(0).fec_send_slot.as_ref().unwrap();
+    assert_eq!(
+        (f.next_id, f.n),
+        (k, k + reserve),
+        "N == K: the reserve is added in full"
+    );
+    assert_eq!(
+        tx.pump().len() as u32,
+        reserve,
+        "exactly the tail reserve is sent as repair"
+    );
+    assert_eq!(tx.unit(0).n, k + reserve);
+}

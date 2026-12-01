@@ -1704,7 +1704,9 @@ final segment is emitted (before sealing):
     added    = max(0, reserve − repairs still planned but not yet sent)
 
 `added` repairs are added to the owner's plan (kt = 0 gives 0). The 1:1
-loss top-up continues to apply afterwards.
+loss top-up continues to apply afterwards. Only repair symbols count as
+"still planned": the last source symbol is already accounted as sent, so a
+block with no proactive repair planned (N = K) adds the whole reserve.
 
 K here is the root's source-symbol count in its first admitted layout; a later
 same-range restart at a smaller TU does not change it (it is not the then-current
