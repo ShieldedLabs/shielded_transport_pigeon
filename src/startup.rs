@@ -111,8 +111,8 @@ impl Startup {
     }
 }
 
-/// Micro-network-byte credit/debt. Ordinary DATA reserves the full current TU
-/// even when trimmed. Maintenance is live outside pacing, with bounded debt.
+/// Micro-network-byte credit/debt. Ordinary DATA is padded to the current TU
+/// and reserves it in full. Maintenance is live outside pacing, with bounded debt.
 #[derive(Debug, Default)]
 pub(crate) struct BytePacing {
     pub last_ns: u64,

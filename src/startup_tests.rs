@@ -318,8 +318,8 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
     let mut payload = [0; 1446];
     for seq in 0..2 {
         buf.fec_prepare_packet(seq);
-        let used = buf.fill_packet_with_dup(&mut payload, 506, true);
-        assert_eq!(used, 506);
+        let used = buf.fill_packet_with_dup(&mut payload, true);
+        assert_eq!(used, payload.len()); // 24 application bytes still fill the TU
         finish_connected_send(
             &mut s,
             &mut buf,
@@ -329,15 +329,15 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
                 error: Some(55),
             },
             T0 + seq,
-            &[0; 512],
+            &[0; 1452],
             &payload[..used],
             2,
             None,
         );
     }
     assert_eq!(s.startup.as_ref().unwrap().pacing.credit, 3_000_000_000);
-    assert_eq!(s.stats.local_send_drop_bytes, 1024);
-    assert_eq!(s.stats.dup_bytes, 512);
+    assert_eq!(s.stats.local_send_drop_bytes, 2 * 1452);
+    assert_eq!(s.stats.dup_bytes, 1452);
     let before = s.startup.as_ref().unwrap().pacing.credit;
     for kind in [
         ConnectedSendKind::Ack,

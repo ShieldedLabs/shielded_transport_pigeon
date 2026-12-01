@@ -211,15 +211,19 @@ fn replacement_initial_confirmation_processes_packet_once() {
 }
 
 #[test]
-fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
+fn startup_public_pump_encrypted_data_fills_current_tu_and_full_probes() {
+    // What a network observer of the real pump sees: messages of very
+    // different lengths, one of them ending in a partial fragment, all leave
+    // in datagrams of exactly the current TU.
+    const LENGTHS: [usize; 5] = [24, 1, 500, 3000, 20_000];
     for mode in [StartupMode::Legacy, StartupMode::RttSeeded] {
         let port = free_port();
         let p = new_pump_with_options(
             vec![key(41)],
             port,
             None,
-            (100_000, 4096, 65536),
-            4096,
+            (100_000, 65536, 1 << 20),
+            65536,
             NetworkThreadOptions {
                 startup_mode: mode,
                 expected_send_bytes_per_second: Some(1_000_000),
@@ -231,16 +235,18 @@ fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
         // the public pump in Server::with_pump, before testing its send direction.
         let mut s = Server::with_pump(16, key(19), port, p);
         let peer = address(&s.client, s.raw.local_addr().unwrap().port()).connection_key();
-        let until = Instant::now() + Duration::from_secs(4);
+        let until = Instant::now() + Duration::from_secs(8); // the probe ladder takes about 2.5 s
         let mut input = [0; 10000];
         let mut plain = [0; 10000];
         let mut output = [0; 10000];
         let mut ack_nonce = crate::sequence::ACK_SPACE;
         let mut saw_large_probe = false;
-        let mut queued = false;
-        let mut decoded = false;
-        let mut latest_stats = None;
-        while Instant::now() < until && !decoded {
+        let mut queued = 0;
+        let mut data_sizes = Vec::new();
+        let mut unanswered = false;
+        let mut settle = None;
+        let mut latest_stats: Option<ConnectionStats> = None;
+        while Instant::now() < until && settle.is_none_or(|t| Instant::now() < t) {
             drive(&mut s.pump, 1);
             while let Ok((n, _)) = s.raw.recv_from(&mut input) {
                 if n < 512 {
@@ -265,14 +271,24 @@ fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
                         saw_large_probe = true;
                     }
                 } else {
-                    assert!(queued);
-                    assert_eq!(n, 512, "ordinary short DATA kept full PMTU padding");
-                    assert_eq!(size, 490);
-                    plain[0] &= 0x0f; // original/copy distinction is authenticated
-                    let (frame, used) = read_frame(&plain[..size]).unwrap();
-                    assert_eq!(frame, WireFrame::Whole(&[0x66; 24]));
-                    assert!(plain[used..size].iter().all(|&b| b == 0xff));
-                    decoded = true;
+                    assert!(queued > 0);
+                    assert_eq!(
+                        n as u64,
+                        latest_stats.unwrap().udp_payload_tu,
+                        "application data after message {queued} was not padded to the current TU"
+                    );
+                    assert_eq!(size, n - 22);
+                    let mut p = &plain[..size];
+                    while let Some((frame, used)) = read_frame(p) {
+                        assert_ne!(frame, WireFrame::Unknown);
+                        if queued == 1 {
+                            assert_eq!(frame, WireFrame::Whole(&[0x66; 24]));
+                        }
+                        p = &p[used..];
+                    }
+                    assert!(p.len() < size && p.iter().all(|&b| b == 0xff));
+                    data_sizes.push(n);
+                    unanswered = false;
                 }
                 let ack = crate::ack::BitmapAck {
                     highest: seq,
@@ -302,21 +318,35 @@ fn startup_public_pump_encrypted_trimmed_data_and_full_probes() {
             drive(&mut s.pump, 1);
             if let Some(snapshot) = s.app.try_protocol_stats() {
                 if let Some((_, stats)) = snapshot.connection_stats.first() {
+                    if queued > 0 {
+                        // The probe ladder is finished, so the TU is stable.
+                        assert_eq!(stats.udp_payload_tu, 9216);
+                    }
                     latest_stats = Some(*stats);
-                    if !queued && stats.udp_payload_tu >= 1452 {
-                        assert!(
-                            s.app
-                                .try_send(peer, 0, Dscp::BestEffort, &mut vec![0x66; 24])
-                        );
-                        queued = true;
+                    if stats.udp_payload_tu == 9216 && !unanswered && queued < LENGTHS.len() {
+                        assert!(s.app.try_send(
+                            peer,
+                            0,
+                            Dscp::BestEffort,
+                            &mut vec![0x66; LENGTHS[queued]]
+                        ));
+                        queued += 1;
+                        unanswered = true;
+                        if queued == LENGTHS.len() {
+                            // Let every fragment, repair and copy of the last one out.
+                            settle = Some(Instant::now() + Duration::from_millis(200));
+                        }
                     }
                 }
             }
         }
         assert!(
-            saw_large_probe && queued && decoded,
-            "mode={mode:?}, probe={saw_large_probe}, queued={queued}, decoded={decoded}"
+            saw_large_probe && queued == LENGTHS.len() && !unanswered,
+            "mode={mode:?}, probe={saw_large_probe}, queued={queued}, data={data_sizes:?}"
         );
+        // 20 000 bytes need at least three 9216-byte datagrams; the last is partial.
+        assert!(data_sizes.len() >= LENGTHS.len() + 2, "{data_sizes:?}");
+        assert!(data_sizes.iter().all(|&n| n == 9216), "{data_sizes:?}");
         let stats = latest_stats.unwrap();
         assert_eq!(stats.startup_rtt_ns != 0, mode == StartupMode::RttSeeded);
         // Check actual receive-side frame admission again after ACK/PMTU work.

@@ -712,7 +712,7 @@ fn send_lane_charged_local_udp_failure_commits_final_retirement() {
     assert!(buf.submit_messages(0, vec![message.payload]).is_empty());
     let mut payload = [0; 506];
     buf.fec_prepare_packet(0);
-    assert_eq!(buf.fill_packet_with_dup(&mut payload, 506, false), payload.len());
+    assert_eq!(buf.fill_packet_with_dup(&mut payload, false), payload.len());
     let budget = &port.native.get().unwrap().budget;
     assert_eq!(budget.bytes.load(Ordering::Relaxed), 24);
     assert_eq!(budget.messages.load(Ordering::Relaxed), 1);

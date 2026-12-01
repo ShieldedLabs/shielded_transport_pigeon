@@ -166,7 +166,7 @@ fn local_service_real_deferred_encoder_is_work_not_empty() {
     assert!(buf.submit_messages(0, vec![vec![7; 400_000]]).is_empty());
     let mut packet = [0; 1200];
     buf.fec_prepare_packet(0);
-    let emitted = buf.fill_packet(&mut packet, 506);
+    let emitted = buf.fill_packet(&mut packet);
     assert!(emitted > 0);
     assert!(buf.has_unsent_data());
     assert!(matches!(buf.queues[0].fec_send_slot.as_ref().unwrap().encoder, FecEncoderState::Deferred));
@@ -182,7 +182,7 @@ fn local_service_real_deferred_encoder_is_work_not_empty() {
     assert_eq!(s.stats.cc_local_service_episodes, 1);
     let mut encoded = false;
     for seq in 1..1024 {
-        buf.fec_prepare_packet(seq); buf.fill_packet(&mut packet, 506);
+        buf.fec_prepare_packet(seq); buf.fill_packet(&mut packet);
         encoded |= buf.queues[0].fec_send_slot.as_ref().is_some_and(|f| matches!(f.encoder, FecEncoderState::Ready(_)));
         if encoded { break; }
     }

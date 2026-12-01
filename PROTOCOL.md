@@ -631,10 +631,12 @@ may send no flagged pairs at all. The frozen sender does the following.
   Every whole frame in it is protected; this is not a random fraction. Packed wholes share one duplicated datagram, and a
   high-risk small message is not split to fill the tail of a datagram.
 - A flagged copy MUST carry the same frames and application bytes as its
-  original, apart from the first-kind flag nibble. If the sender's TU grows
-  between pair members, the copy may append additional `ff` padding to fill
-  the new TU; exact plaintext length equality is not required. The copy MUST
-  use a fresh data-space nonce exactly the original's nonce + 1. This sender
+  original, apart from the first-kind flag nibble. Like every packet with
+  application data it MUST be padded to the TU current when it is sent: if
+  the sender's TU grows between pair members, the copy appends additional
+  `ff` padding to fill the new TU, so exact plaintext length equality is not
+  required. A TU decrease is deferred until a pending copy has been sent. The
+  copy MUST use a fresh data-space nonce exactly the original's nonce + 1. This sender
   also retains the original DSCP and takes a separate pacing, flight and
   congestion-control slot. ACK-space nonces are unaffected. Copies need not
   share the original's key epoch if a permitted rotation occurs between them.
@@ -1018,15 +1020,33 @@ TU is directional and measured in **UDP payload bytes**, excluding UDP/IP
 headers. A sender starts at 512; there is no explicit MTU frame or negotiated
 common TU. All data receivers MUST accept valid STP packets independently of
 their own send TU. The implementation admits non-ACK plaintext down to 490
-bytes. Ordinary DATA is emitted at its framed length, padded with `ff` only to
-the 512-byte UDP minimum (490 plaintext bytes with encryption, 506 in developer
-plaintext). A full packet still uses the effective TU. Whole-duplicate copies
-retain the original's exact trimmed length and bytes except for the copy flag,
-including when carried by outage recovery. Actual UDP lengths are recorded in
-send history, ACK size validation, byte statistics and loss/recovery accounting;
-packet-rate pacing still charges one slot per datagram. Deliberate all-padding
-keepalives, outage, reachability and upward PMTU probes retain their selected
-size: trimming must not turn a size test into a smaller packet. Local upward
+bytes.
+
+**Application data is always padded to the current TU.** Every datagram that
+contains real message data MUST be exactly the sender's current effective TU
+in UDP payload bytes: the plaintext is filled with `ff` padding up to
+`TU - 22` bytes with encryption and `TU - 6` in developer plaintext. This
+covers every frame kind 1 to 6 and every way such a frame is sent: whole
+messages, packed wholes, plain fragments including the final partial fragment
+of a message, FEC source and repair symbols, whole-duplicate copies, and a
+copy carried by an outage-recovery probe. A sender MUST NOT trim such a
+datagram to its framed length, to the 512-byte minimum or to any other size
+that depends on the messages in it. The TU itself can change (PMTU discovery
+raises it, recovery lowers it); at any moment all application-data datagrams
+of a sender have the one current size, and a change is driven by the path,
+not by message lengths. What the application sends must not be readable from
+datagram sizes. A receiver cannot verify this, because it does not know the
+sender's TU; it is a sender obligation.
+
+Packets without application data are not covered and keep the size selected
+for them: ACKs (fixed 174 bytes encrypted, 158 developer plaintext),
+handshake packets (fixed), and the all-`ff` keepalives (current TU),
+reachability probes (512 or current TU), outage probes (current TU) and
+upward PMTU probes (the probed size). A size test must not become a different
+size. Actual UDP lengths are recorded in send history, ACK size validation,
+byte statistics and loss/recovery accounting; for application data that
+length is the TU at the time of sending. Packet-rate pacing charges one slot
+per datagram. Local upward
 discovery searches up to 9216 bytes using best-effort (BE) all-`ff` padding probes. Only an exact new
 positive receipt of the recorded probe, at most `B + 1 s` old (B defined below),
 can promote TU. Its full accepted timestamp is paired with its recorded nonce.
@@ -1192,14 +1212,32 @@ response budget are **not** part of STP. No anti-spoofing/strict
 anti-amplification guarantee is claimed; such an exchange requires a separately
 specified compatible mechanism or a distinct selector.
 
-Uniform current-TU padding hides application message sizes, fragment shape
-and packing boundaries, not all metadata. The clear low counter reveals counts
-modulo 2^31, gaps and rate; the phase bit reveals update parity/cadence, including
-the 600-second target. The static-key-derived 15-bit sender prefix permits
-cross-address correlation and leaks those key bits. ACKs are intentionally
-identifiable by their fixed size, and their cadence exposes receive timing.
-Probe sizes, handshake sizes, DSCP, outage/idle timing and IP/UDP endpoints
-are also observable. STP does not provide traffic-flow confidentiality,
+All packets that contain real message data are padded to the same current TU
+size (see "Minimum TU and byte costs"). That TU can change, but what the
+application is doing must not leak into packet sizes: senders MUST NOT trim
+application-data datagrams. Uniform current-TU padding hides application
+message sizes, fragment shape and packing boundaries, not all metadata. What
+an observer still sees:
+
+- The number, rate and timing of current-TU datagrams, and so roughly the
+  volume sent (datagram count times TU), including FEC repair and duplicate
+  copies. A message is not rounded up to more than the datagrams it needs.
+- The TU value and when it changes. Growth follows PMTU probe receipts and
+  shrinkage follows loss recovery; both are path events, but they are visible.
+- Packets with no application data, by their size: fixed-size ACKs (their
+  cadence exposes receive timing, and their CE mark exposes a full application
+  receive queue), fixed-size handshakes, 512-byte reachability probes and
+  upward PMTU probe sizes. An all-padding keepalive or outage probe has the
+  current-TU size of data, but a keepalive is only sent after 5 s without
+  data, so idleness is visible as timing.
+- DSCP: application data carries the class the application chose for the
+  message; ACKs, keepalives and probes use fixed classes.
+- The clear low counter reveals counts modulo 2^31, gaps and rate; the phase
+  bit reveals update parity/cadence, including the 600-second target. The
+  static-key-derived 15-bit sender prefix permits cross-address correlation
+  and leaks those key bits. IP/UDP endpoints are observable.
+
+STP does not provide traffic-flow confidentiality,
 constant-rate cover traffic, unlinkable connection identifiers or epoch-age
 jitter. These residual surfaces are deployment threat-model considerations,
 not removed by encrypting/padding message frames.
@@ -1382,7 +1420,7 @@ literals; exhaustive literals must add these fields.
   Exponents saturate at 40 and integer arithmetic saturates rather than wrapping.
 - Only unique positive ordinary DATA receipts (including FEC/repair/duplication)
   from the current delivery epoch earn active time. Their actual recorded UDP
-  length +48 is delivered work, not application bytes or a guessed full TU.
+  length +48 (the TU they were sent at) is delivered work, not application bytes.
   Per ACK, advance by at most `min(elapsed_backlogged_time, R0,
   delivered_network_bytes / current_nominal_network_byte_rate)`. ACK compression,
   replay, maintenance receipts, idle and outage cannot manufacture growth.
@@ -1390,8 +1428,8 @@ literals; exhaustive literals must add these fields.
   RTT-seeded startup is active (not yet handed off) the delivery-evidence
   allowance (floor and measured-rate multiplier) is 4; Legacy and post-startup
   use 2. Stored ceilings persist across handoff and are not reset.
-- Ordinary DATA attempts reserve a **full current TU +48** byte slot even when
-  trimmed; a larger retained packet reserves its larger actual size. This counts
+- Ordinary DATA attempts reserve a **full current TU +48** byte slot, which is
+  their padded size; a larger retained packet reserves its larger actual size. This counts
   all FEC/repair/duplicate packets and local UDP errors, not just useful payload.
   Pacing uses micro-network-byte credit: at most four current slots of catch-up,
   one when app-limited, and no earnings from repeated services at the same clock.
