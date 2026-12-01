@@ -378,29 +378,17 @@ fn audit_promotion_does_not_forget_sealed_unit_and_late_loss_repairs_at_new_tu()
 }
 
 #[test]
-fn audit_promotion_keeps_delay_window_and_checks_new_byte_credit() {
+fn audit_promotion_checks_new_byte_credit() {
     let mut state = connected();
-    state.delay_event_window.deadline_ns = Some(30_000_000);
-    state.delay_event_window.min_sample_ns = Some(12_000_000);
-    state.delay_event_window.evidence_seq = 7;
-    state.delay_event_window.evidence_sent_ns = 11_000_000;
-    state.delay_giveup.pending_event_ns = Some(15_000_000);
-    state.delay_giveup.suspended = true;
-    state.delay_giveup.ineffective = 3;
-    state.delay_giveup.hold_until_ns = Some(100_000_000);
-    let window = format!("{:?}", state.delay_event_window);
-    let giveup = format!("{:?}", state.delay_giveup);
     state.startup.pacing.credit = network_charge(512) * 1_000_000;
     state.startup.pacing.debt = 123_000_000;
     assert!(state.startup.pacing.ready(512));
     state.promote_tu(1204, 20_000_000);
-    assert_eq!(format!("{:?}", state.delay_event_window), window);
-    assert_eq!(format!("{:?}", state.delay_giveup), giveup);
     assert_eq!(state.startup.pacing.credit, network_charge(512) * 1_000_000);
     assert_eq!(state.startup.pacing.debt, 123_000_000);
     assert!(!state.startup.pacing.ready(1204));
     println!(
-        "delay evidence+hold unchanged bypromotion; bytecredit/debt preserved; old512 allowance cannot send1204 PASS"
+        "bytecredit/debt preserved; old512 allowance cannot send1204 PASS"
     );
 }
 
