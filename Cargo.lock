@@ -279,8 +279,6 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 [[package]]
 name = "shielded_labs_snow"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "012d3f50cecf2aa8a551da08a08d65b04d63483c91684093070018d866916a51"
 dependencies = [
  "blake2",
  "chacha20poly1305",
@@ -288,6 +286,7 @@ dependencies = [
  "getrandom",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
