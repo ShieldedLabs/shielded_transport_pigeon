@@ -8100,6 +8100,8 @@ thread_local! {
     // Narrow test hook for scheduled-restart expiry, not the protocol clock.
     static REFRESH_CLOCKS: std::cell::RefCell<HashMap<u16, u64>> = Default::default();
     static REFRESH_RELEASES: std::cell::RefCell<HashMap<u16, crate::receive_memory::Reservation>> = Default::default();
+    // One-shot: the refresh clock advances to this after the tick's expiry, before receive.
+    static REFRESH_RECEIVE_CLOCKS: std::cell::RefCell<HashMap<u16, u64>> = Default::default();
 }
 fn refresh_clock_ns(_port: u16) -> u64 {
     #[cfg(test)]
@@ -9206,6 +9208,12 @@ pub(crate) fn new_reference_pump_with_options(
                         #[cfg(test)]
                         REFRESH_RELEASES.with(|releases| releases.borrow_mut().remove(&my_port));
                     }
+                    #[cfg(test)]
+                    if let Some(now) =
+                        REFRESH_RECEIVE_CLOCKS.with(|clocks| clocks.borrow_mut().remove(&my_port))
+                    {
+                        REFRESH_CLOCKS.with(|clocks| clocks.borrow_mut().insert(my_port, now));
+                    }
                     let mut should_sleep = true;
                     while receiving && receive_round < MAX_RECV_PACKETS_PER_TICK {
                         if budget.expired() {
@@ -9506,6 +9514,22 @@ pub(crate) fn new_reference_pump_with_options(
                                     port: other_port,
                                     key_15_bits: first_six_bytes as u16,
                                 };
+                                // A simultaneous restart confirmation may arrive after this
+                                // tick's expiry: recheck the total deadline before it connects.
+                                if refresh.retrying.contains(&connection_key)
+                                    && connections_map.get(&connection_key).is_some_and(|c| {
+                                        matches!(
+                                            c.connection_state,
+                                            ConnectionState::SendingServerHello { .. }
+                                        )
+                                    })
+                                {
+                                    refresh.expire(
+                                        refresh_clock_ns(my_port),
+                                        &mut connections_map,
+                                        &mut ring_state,
+                                    );
+                                }
                                 let Some(existing_connection) =
                                     connections_map.get_mut(&connection_key)
                                 else {

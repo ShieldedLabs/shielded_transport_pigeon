@@ -2318,6 +2318,98 @@ fn address_change_resource_delayed_construction_keeps_original_total_deadline() 
     resource_stalled_restart_expiry(true);
 }
 
+// Expiry sees one nanosecond before the deadline at the start of the tick; the
+// confirmation is processed later in that same receive round at deadline + `offset_from_deadline`.
+fn simultaneous_restart_confirmation_at(offset_from_deadline: i64) -> Vec<RingEvent> {
+    let port = free_port();
+    let probe = Probe::new(port, sources(1, 1));
+    // The pump answers a simultaneous hello only from a lower peer key.
+    let client = (1..=255)
+        .map(key)
+        .find(|k| k.public < key(41).public)
+        .unwrap();
+    let mut s = Server::at_port(16, client, port);
+    let started = monotonic_clock_ns();
+    let deadline = started + 30_000_000_000;
+    let clock = RefreshClock::new(port, started);
+    probe.set(sources(2, 1));
+    s.pump.run_for(Duration::ZERO);
+    assert!(matches!(
+        &drain(&mut s.app)[..],
+        [RingEvent::Disconnected {
+            reason: DisconnectReason::NetworkChanged,
+            ..
+        }]
+    ));
+    drive(&mut s.pump, 5);
+    let mut buf = [0; 10000];
+    let mut saw_restart = false;
+    while let Ok((n, _)) = s.raw.recv_from(&mut buf) {
+        saw_restart |= n > 6 && load_u48(&buf[..6]) == MAGIC;
+    }
+    assert!(saw_restart, "automatic restart did not start");
+    // The peer restarts at the same time: its hello makes the pump adopt it.
+    let (h, peer_hello) = hello_for(&s.client, &s.key);
+    s.raw.send_to(&peer_hello, s.addr).unwrap();
+    let flight = response(&s.raw, &mut s.pump);
+    let (mut fresh, hash) = finish(h, &flight);
+    assert!(drain(&mut s.app).is_empty());
+    clock.set(deadline - 1);
+    REFRESH_RECEIVE_CLOCKS.with(|clocks| {
+        clocks
+            .borrow_mut()
+            .insert(port, deadline.saturating_add_signed(offset_from_deadline))
+    });
+    let confirm = packet(&mut fresh, &s.client, 0, b"");
+    s.raw.send_to(&confirm, s.addr).unwrap();
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        drive(&mut s.pump, 5);
+        events.extend(drain(&mut s.app));
+    }
+    REFRESH_RECEIVE_CLOCKS.with(|clocks| clocks.borrow_mut().remove(&port));
+    if offset_from_deadline < 0 {
+        assert!(
+            matches!(&events[..], [RingEvent::Connected { handshake_hash, .. }] if *handshake_hash == hash),
+            "confirmation before the deadline must connect: {}",
+            names(&events)
+        );
+    }
+    events
+}
+
+fn names(events: &[RingEvent]) -> String {
+    let name = |e: &RingEvent| match e {
+        RingEvent::Connected { .. } => "Connected",
+        RingEvent::ConnectFailed { .. } => "ConnectFailed",
+        RingEvent::Disconnected { .. } => "Disconnected",
+        RingEvent::Message { .. } => "Message",
+    };
+    format!("{:?}", events.iter().map(name).collect::<Vec<_>>())
+}
+
+#[test]
+fn address_change_simultaneous_restart_confirmation_respects_total_deadline() {
+    simultaneous_restart_confirmation_at(-1);
+    let mut wrong = Vec::new();
+    for offset in [0, 1] {
+        let events = simultaneous_restart_confirmation_at(offset);
+        if !matches!(
+            &events[..],
+            [RingEvent::ConnectFailed {
+                reason: ConnectFailure::TimedOut,
+                ..
+            }]
+        ) {
+            wrong.push(format!("deadline{offset:+}ns: {}", names(&events)));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "confirmations at or after the deadline must time out, not connect: {wrong:?}"
+    );
+}
+
 #[test]
 fn address_change_reference_restart_expires_without_native_lifecycle_ownership() {
     let (c, _budget, _, _) = live_tracking();

@@ -283,7 +283,10 @@ when a capacity-one/full receive ring delays lifecycle publication. An automatic
 restart has a 30-second total deadline from scheduling, including resource waits;
 construction and repeated source changes do not extend the logical attempt's
 deadline. Expiry emits exactly one `ConnectFailed(TimedOut)`, not a second
-disconnect, even if no handshake could be constructed. STP does not retry
+disconnect, even if no handshake could be constructed. A restart that became
+ServerHello-sending through a simultaneous ClientHello moves to Connected only
+if its confirming packet is processed before the deadline; at or after it the
+attempt times out instead. STP does not retry
 indefinitely after this failure; a new application connect request is required.
 Timeout processing requires the caller to continue driving positive-budget pump
 service; event publication may wait for receive-ring space.
