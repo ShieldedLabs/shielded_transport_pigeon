@@ -9514,13 +9514,15 @@ pub(crate) fn new_reference_pump_with_options(
                                     port: other_port,
                                     key_15_bits: first_six_bytes as u16,
                                 };
-                                // A simultaneous restart confirmation may arrive after this
-                                // tick's expiry: recheck the total deadline before it connects.
+                                // A restart's ServerHello (client side) or simultaneous
+                                // confirmation (server side) may arrive after this tick's
+                                // expiry: recheck the total deadline before it connects.
                                 if refresh.retrying.contains(&connection_key)
                                     && connections_map.get(&connection_key).is_some_and(|c| {
                                         matches!(
                                             c.connection_state,
-                                            ConnectionState::SendingServerHello { .. }
+                                            ConnectionState::SendingClientHello { .. }
+                                                | ConnectionState::SendingServerHello { .. }
                                         )
                                     })
                                 {
