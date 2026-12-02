@@ -2023,13 +2023,9 @@ fn address_change_started_restart_timeout_has_one_terminal_outcome_under_backpre
     s.send(&fill); // sole event slot is occupied by old-association data
     probe.set(sources(2, 1));
     s.pump.run_for(Duration::ZERO);
-    drive(&mut s.pump, 5); // automatic handshake starts behind pending Disconnected
+    // The automatic handshake starts behind pending Disconnected.
+    restart_client_hello(&mut s);
     let mut buf = [0; 10000];
-    let mut saw_restart = false;
-    while let Ok((n, _)) = s.raw.recv_from(&mut buf) {
-        saw_restart |= n > 6 && load_u48(&buf[..6]) == MAGIC;
-    }
-    assert!(saw_restart, "automatic handshake did not actually start");
     assert!(
         matches!(s.app.try_recv(), Some(RingEvent::Message { data, .. }) if data == b"before reset")
     );
@@ -2157,13 +2153,9 @@ fn cancel_started_automatic_restart(reschedule: bool) {
     s.send(&fill);
     probe.set(sources(2, 1));
     s.pump.run_for(Duration::ZERO);
-    drive(&mut s.pump, 5); // Start while NetworkChanged waits behind the full ring.
+    // Start while NetworkChanged waits behind the full ring.
+    restart_client_hello(&mut s);
     let mut buf = [0; 10000];
-    let mut saw_hello = false;
-    while let Ok((n, _)) = s.raw.recv_from(&mut buf) {
-        saw_hello |= n > 6 && load_u48(&buf[..6]) == MAGIC;
-    }
-    assert!(saw_hello, "automatic attempt must actually have started");
     if reschedule {
         clock.set(started + 10_000_000_000);
         probe.set(sources(3, 1));
@@ -2358,6 +2350,23 @@ fn address_change_resource_delayed_construction_keeps_original_total_deadline() 
     resource_stalled_restart_expiry(true);
 }
 
+// Restart construction is one cooperative unit and may consume a whole 5 ms
+// service budget under load. Wait for the flight, not a single service call.
+// This does not advance the injected refresh clock or the 30 s logical deadline.
+fn restart_client_hello(s: &mut Server) -> (Vec<u8>, SocketAddr) {
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0; 10000];
+    while Instant::now() < until {
+        drive(&mut s.pump, 5);
+        while let Ok((n, from)) = s.raw.recv_from(&mut buf) {
+            if n > 6 && load_u48(&buf[..6]) == MAGIC {
+                return (buf[..n].to_vec(), from);
+            }
+        }
+    }
+    panic!("automatic restart did not start");
+}
+
 // Expiry sees one nanosecond before the deadline at the start of the tick; the
 // confirmation is processed later in that same receive round at deadline + `offset_from_deadline`.
 fn simultaneous_restart_confirmation_at(offset_from_deadline: i64) -> Vec<RingEvent> {
@@ -2381,13 +2390,7 @@ fn simultaneous_restart_confirmation_at(offset_from_deadline: i64) -> Vec<RingEv
             ..
         }]
     ));
-    drive(&mut s.pump, 5);
-    let mut buf = [0; 10000];
-    let mut saw_restart = false;
-    while let Ok((n, _)) = s.raw.recv_from(&mut buf) {
-        saw_restart |= n > 6 && load_u48(&buf[..6]) == MAGIC;
-    }
-    assert!(saw_restart, "automatic restart did not start");
+    restart_client_hello(&mut s);
     // The peer restarts at the same time: its hello makes the pump adopt it.
     let (h, peer_hello) = hello_for(&s.client, &s.key);
     s.raw.send_to(&peer_hello, s.addr).unwrap();
@@ -2469,15 +2472,7 @@ fn client_restart_server_hello_at(offset_from_deadline: i64) -> Vec<RingEvent> {
             ..
         }]
     ));
-    drive(&mut s.pump, 5);
-    let mut buf = [0; 10000];
-    let mut restart = None;
-    while let Ok((n, from)) = s.raw.recv_from(&mut buf) {
-        if n > 6 && load_u48(&buf[..6]) == MAGIC {
-            restart = Some((buf[..n].to_vec(), from));
-        }
-    }
-    let (client_hello, pump_addr) = restart.expect("automatic restart did not start");
+    let (client_hello, pump_addr) = restart_client_hello(&mut s);
     // The peer answers the pump's restart hello as server; it sends no hello of its own.
     let mut h = responder(&client_hello, &s.client);
     let mut reply = [0; 1024];
