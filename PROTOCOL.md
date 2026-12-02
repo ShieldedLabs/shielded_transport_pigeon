@@ -1538,7 +1538,13 @@ literals.
   recorded charge). Integer rate conversion retains a one-micro-packet/s floor,
   including `max_pps=0`; there is no 100 pps rate floor.
 - Accepted loss/CE backs off one **active R0** before handing off to the
-  existing normal controller and its actual-rate bound. A congested first sample
+  existing normal controller and its actual-rate bound. On every accepted loss
+  or CE event, during startup or ordinary congestion control, additionally bound
+  the discovered rate anchor by `max(fresh_delivery_ceiling, shadow_delivery_ceiling)`
+  before applying the normal controller's beta. Retained last-delivery credit
+  cannot override this bound. This uses the already-stored overlapping delivery
+  evidence; it does not promise one-event convergence to actual path capacity.
+  Quiet or delay-only feedback still cannot trigger a cut by itself. A congested first sample
   may measure R0 but cannot increase the bootstrap anchor: it exits immediately
   at min(seed, bootstrap) in network-byte units, even if the same ACK changes TU;
   it consumes the mark once, and normal CC applies beta.

@@ -278,7 +278,7 @@ fn startup_congestion_handoff_uses_one_active_rtt_and_no_rate_floor() {
         sample(&mut s, rtt, T0 + rtt);
         s.startup.progress_ns = 3 * rtt / 2;
         s.stats.cc_rate_upps = rate(&s, T0 + rtt);
-        let expected = s.startup_backoff_rate();
+        let expected = s.startup_backoff_rate().min(s.delivery_growth.ceiling());
         let sent = T0 + 2 * rtt;
         if ce {
             s.ecn_congestion_received = true;
@@ -595,6 +595,84 @@ fn retained_growth(rtt: u64) -> DeliveryGrowth {
     g.limit(fresh * 3);
     g
 }
+#[test]
+fn loss_and_ce_retract_tiny_rtt_synthetic_seed_to_overlapping_delivery_ceiling() {
+    for legacy_seed in [false, true] {
+        for ce in [false, true] {
+            let mut s = fresh(None, 0);
+            sample(&mut s, 100_000, T0 + 100_000);
+            if legacy_seed {
+                // The 10 ms floor prevents the original >200k pps seed. Retain
+                // that historical 100 us seed explicitly to isolate the clamp.
+                let seed = rate_mul_div(46_720, 1_000_000_000_000_000, 100_000) / 560;
+                s.startup.seed_ubps = seed * 560;
+                s.congestion_event_rate_upps = seed;
+                s.delivery_growth = DeliveryGrowth::new(T0 + 100_000, seed);
+                assert!(seed > 200_000 * 1_000_000);
+            }
+            s.stats.cc_rate_upps = s.startup_rate(None);
+            s.delivery_growth.fresh.ceiling_upps = 180_000_000;
+            s.delivery_growth.shadow.ceiling_upps = 200_000_000;
+            assert!(s.delivery_growth.last_rate_upps > 200_000_000);
+            for i in 1..=2 {
+                let sent = T0 + i * 100_000_000;
+                let now = sent + 20_000_000;
+                if ce {
+                    s.ecn_congestion_received = true;
+                    s.ecn_oldest_send_time = sent;
+                    assert!(apply_ecn_congestion(&mut s, now, &crate::ship::CC, None));
+                } else {
+                    assert!(apply_loss_congestion(&mut s, sent, now, &crate::ship::CC, None));
+                }
+                assert!(s.cc_startup_done);
+                assert!(s.congestion_event_rate_upps <= 200_000_000);
+                if i == 1 { assert_eq!(s.congestion_event_rate_upps, 200_000_000); }
+                assert!(rate(&s, now) <= 200_000_000);
+            }
+        }
+    }
+}
+
+#[test]
+fn delivery_cut_is_unchanged_under_steady_random_loss() {
+    let rtt = 100_000_000;
+    let mut s = fresh(None, 0);
+    sample(&mut s, rtt, T0 + rtt);
+    s.cc_startup_done = true;
+    s.congestion_event_rate_upps = 1_250_000_000;
+    s.stats.cc_rate_upps = 1_000_000_000;
+    let mut random = 17u64;
+    let mut cuts = 0;
+    for tick in 1..=100 {
+        let mut delivered = 0;
+        for _ in 0..100 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            delivered += u64::from(random % 100 >= 2);
+        }
+        let now = T0 + rtt + tick * rtt;
+        s.delivery_growth.acknowledged_samples(
+            now, (delivered, rtt), (delivered, rtt), rtt, 1, 2,
+        );
+        if tick > 2 && delivered < 100 {
+            let sent = now - rtt / 2;
+            let (mut discovered, mode) = state_rate(
+                &s, sent - s.congestion_event_time_ns, crate::ship::CC.recovery_rtts * rtt, &crate::ship::CC,
+            );
+            if mode != 'R' {
+                discovered = (discovered + (s.congestion_event_rate_upps as f64 * crate::ship::CC.rate_rp) as u64) / 2;
+            }
+            let normal = congestion_discovery_rate(&s, discovered, None);
+            if apply_loss_congestion(&mut s, sent, now, &crate::ship::CC, None) {
+                cuts += 1;
+                assert_eq!(s.congestion_event_rate_upps, normal, "clamp changed steady-state cut");
+            }
+        }
+    }
+    assert!(cuts > 20);
+}
+
 #[test]
 fn accepted_congestion_exit_retains_k4_evidence_then_fresh_k2_replaces_it() {
     let rtt = 100_000_000;
