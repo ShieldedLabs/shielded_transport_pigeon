@@ -203,9 +203,9 @@ fn noise_builder(protocol: &str) -> Result<noise::Builder<'_>, noise::Error> {
         Box::new(resolver),
     ))
 }
-pub(crate) fn crypto_random() -> Result<[u8; 32], noise::Error> {
-    let mut bytes = [0u8; 32];
-    crate::platform::fill_random(&mut bytes).map_err(|_| noise::Error::Rng)?;
+pub(crate) fn crypto_random() -> Result<zeroize::Zeroizing<[u8; 32]>, noise::Error> {
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    crate::platform::fill_random(&mut *bytes).map_err(|_| noise::Error::Rng)?;
     Ok(bytes)
 }
 #[doc(hidden)]

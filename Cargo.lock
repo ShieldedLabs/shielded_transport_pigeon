@@ -297,6 +297,7 @@ dependencies = [
  "blake3",
  "curve25519-dalek",
  "shielded_labs_snow",
+ "zeroize",
 ]
 
 [[package]]

@@ -332,8 +332,108 @@ fn magic2_public_client_rejects_unoffered_choice_and_owns_config_snapshot() {
             };
             raw.send_to(&reply[..n], client_addr).unwrap();
             p.run_for(Duration::from_millis(10));
+            if magic1 == NOISE {
+                assert!(matches!(pe.try_recv(), Some(RingEvent::ConnectFailed { .. })));
+            }
             assert!(pe.try_recv().is_none(), "accepted an unoffered choice");
         }
+    }
+}
+
+fn check_terminal_rejection(payload: &[u8]) {
+    // These are authenticated responses: Noise has irreversibly completed, so
+    // retaining/retransmitting the old ClientHello can never recover this attempt.
+    let (a, b) = (key(80, NOISE), key(81, NOISE));
+    let raw = socket();
+    let (mut p, mut pe) = pump(&a, free_port(), &[CURSUS]);
+    let server = address(&b, raw.local_addr().unwrap().port());
+    assert!(pe.try_connect(server.clone()));
+    let (hello, client_addr) = receive(&raw, &mut p);
+    let mut responder = noise_responder(
+        crypto_string_from_connect_magic1(NOISE).unwrap(),
+        &hello[..6],
+        &b.private,
+    )
+    .unwrap();
+    responder.read_message(&hello[6..], &mut [0; 1024]).unwrap();
+    let mut reply = [0; 1024];
+    store_u48(
+        &mut reply[..6],
+        0xffff_ffff_0000 | (load_u16(&b.public[..2]) << 1) as u64,
+    );
+    let n = responder.write_message(payload, &mut reply[6..]).unwrap();
+    raw.send_to(&reply[..6 + n], client_addr).unwrap();
+    p.run_for(Duration::from_millis(10));
+    assert!(
+        matches!(pe.try_recv(), Some(RingEvent::ConnectFailed { .. })),
+        "terminal handshake retained instead of cleared (payload length {})", payload.len()
+    );
+    assert!(pe.try_recv().is_none());
+    assert!(pe.try_connect(server));
+    let (fresh, _) = receive(&raw, &mut p);
+    assert_ne!(&hello[6..38], &fresh[6..38], "old ephemeral reused after rejection");
+}
+
+#[test]
+fn handshake_terminal_empty_payload_clears_state() {
+    check_terminal_rejection(&[]);
+}
+#[test]
+fn handshake_terminal_short_payload_clears_state() {
+    check_terminal_rejection(&[0; 7]);
+}
+#[test]
+fn handshake_terminal_long_payload_clears_state() {
+    check_terminal_rejection(&[0; 9]);
+}
+#[test]
+fn handshake_terminal_unoffered_protocol_clears_state() {
+    check_terminal_rejection(&CROSS.to_le_bytes());
+}
+
+#[test]
+fn handshake_unauthenticated_reply_remains_retryable() {
+    let (a, b) = (key(82, NOISE), key(83, NOISE));
+    let raw = socket();
+    let (mut p, mut pe) = pump(&a, free_port(), &[CURSUS]);
+    assert!(pe.try_connect(address(&b, raw.local_addr().unwrap().port())));
+    let (hello, client_addr) = receive(&raw, &mut p);
+    let mut h = noise_responder(
+        crypto_string_from_connect_magic1(NOISE).unwrap(), &hello[..6], &b.private,
+    ).unwrap();
+    h.read_message(&hello[6..], &mut [0; 1024]).unwrap();
+    let mut reply = [0; 1024];
+    store_u48(&mut reply[..6], 0xffff_ffff_0000 | (load_u16(&b.public[..2]) << 1) as u64);
+    let n = 6 + h.write_message(&CURSUS.to_le_bytes(), &mut reply[6..]).unwrap();
+    reply[n - 1] ^= 1;
+    raw.send_to(&reply[..n], client_addr).unwrap();
+    p.run_for(Duration::from_millis(10));
+    assert!(pe.try_recv().is_none(), "unauthenticated packet terminated handshake");
+    reply[n - 1] ^= 1;
+    raw.send_to(&reply[..n], client_addr).unwrap();
+    p.run_for(Duration::from_millis(10));
+    assert!(matches!(pe.try_recv(), Some(RingEvent::Connected { magic2: CURSUS, .. })));
+}
+
+#[test]
+fn identity_zeroize_clears_private_capacity_including_clones() {
+    let mut original = key(84, NOISE);
+    original.private.extend_from_slice(&[85; 32]);
+    original.private.truncate(32);
+    let mut cloned = original.clone();
+    for kp in [&mut original, &mut cloned] {
+        let public = kp.public.clone();
+        let capacity = kp.private.capacity();
+        // Initialize all capacity first, so even a failed wipe can be inspected
+        // without reading uninitialized or freed storage. Keep the Vec alive.
+        kp.private.resize(capacity, 86);
+        kp.private.truncate(32);
+        zeroize::Zeroize::zeroize(kp);
+        assert!(kp.private.is_empty());
+        assert_eq!(kp.private.capacity(), capacity);
+        assert_eq!(kp.public, public);
+        let allocation = unsafe { std::slice::from_raw_parts(kp.private.as_ptr(), capacity) };
+        assert!(allocation.iter().all(|b| *b == 0));
     }
 }
 

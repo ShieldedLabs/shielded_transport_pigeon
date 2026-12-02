@@ -284,7 +284,7 @@ pub fn new_keypair_from_connect_magic1(magic1: u64) -> Option<IdentityKeyPair> {
     if let Some(crypto_string) = crypto_string_from_connect_magic1(magic1) {
         let private = crate::helpers::crypto_random().ok()?;
         let public =
-            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(private).to_bytes();
+            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*private).to_bytes();
         Some(IdentityKeyPair {
             magic1,
             private: private.to_vec(),
@@ -298,20 +298,21 @@ pub fn new_keypair_from_connect_magic1_with_seed(
     magic1: u64,
     seed: [u8; 32],
 ) -> Option<IdentityKeyPair> {
+    let seed = zeroize::Zeroizing::new(seed);
     if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
         let mut ret = new_keypair_from_connect_magic1_with_seed(
             CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b,
-            seed,
+            *seed,
         )?;
         ret.magic1 = CONNECT_MAGIC1_PLAIN_TEXT;
         return Some(ret);
     }
     if let Some(crypto_string) = crypto_string_from_connect_magic1(magic1) {
-        let mut rng = crate::crypto::rng::ChaCha20Rng::from_seed(seed);
-        let mut private = [0; 32];
-        rng.fill_bytes(&mut private);
+        let mut rng = crate::crypto::rng::ChaCha20Rng::from_seed(*seed);
+        let mut private = zeroize::Zeroizing::new([0; 32]);
+        rng.fill_bytes(&mut *private);
         let public =
-            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(private).to_bytes();
+            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*private).to_bytes();
         Some(IdentityKeyPair {
             magic1,
             private: private.to_vec(),
@@ -457,11 +458,24 @@ impl std::fmt::Debug for IdentityKeyPair {
         write!(f, "\" }}")
     }
 }
+// Clones are needed by pumps/replacement associations. Every owned copy erases
+// its private allocation on drop; the application's original stays usable.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct IdentityKeyPair {
     pub magic1: u64,
     pub private: Vec<u8>,
     pub public: Vec<u8>,
+}
+impl zeroize::Zeroize for IdentityKeyPair {
+    fn zeroize(&mut self) {
+        // Vec::zeroize also wipes spare capacity before clearing the length.
+        zeroize::Zeroize::zeroize(&mut self.private);
+    }
+}
+impl Drop for IdentityKeyPair {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self);
+    }
 }
 impl std::fmt::Display for IdentityKeyPair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
@@ -9705,14 +9719,20 @@ pub(crate) fn new_reference_pump_with_options(
                                                 debug_assert!(handshake.is_handshake_finished());
                                                 existing_connection.handshake_hash =
                                                     get_handshake_hash(handshake);
-                                                if payload_len != SERVER_HELLO_PAYLOAD_LEN {
+                                                let server_magic2 = (payload_len == SERVER_HELLO_PAYLOAD_LEN)
+                                                    .then(|| load_u64(&packet_memory_recv[0..8]));
+                                                let Some(server_magic2) = server_magic2.filter(|id|
+                                                    validate_magic2_with_protocols(*id, &application_protocols)
+                                                ) else {
+                                                    // Authentication completed Noise; this attempt cannot be
+                                                    // retried. Drop its handshake and identity copy now, not
+                                                    // on the ordinary handshake timeout. Unauthenticated
+                                                    // read errors below still leave the attempt retryable.
+                                                    refresh.retrying.remove(&connection_key);
+                                                    connections_map.remove(&connection_key);
+                                                    ring_state.disconnected(connection_key, DisconnectReason::TimedOut);
                                                     break 'conn;
-                                                }
-                                                let server_magic2 =
-                                                    load_u64(&packet_memory_recv[0..8]);
-                                                if !validate_magic2_with_protocols(server_magic2, &application_protocols) {
-                                                    break 'conn;
-                                                }
+                                                };
                                                 if VERBOSE {
                                                     println!(
                                                         "Connected to new server {:?}",

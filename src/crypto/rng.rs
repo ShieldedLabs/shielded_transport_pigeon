@@ -6,13 +6,15 @@ pub struct ChaCha20Rng {
     word_index: usize,
 }
 impl ChaCha20Rng {
-    pub fn from_seed(seed: [u8; 32]) -> Self {
-        Self {
+    pub fn from_seed(mut seed: [u8; 32]) -> Self {
+        let rng = Self {
             key: seed,
             counter: 0,
             buffer: [0; 64],
             word_index: 16,
-        }
+        };
+        zeroize::Zeroize::zeroize(&mut seed);
+        rng
     }
     pub fn seed_from_u64(mut state: u64) -> Self {
         let mut seed = [0; 32];

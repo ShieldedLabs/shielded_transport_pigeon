@@ -1,10 +1,8 @@
 pub use crate::crypto::rng::ChaCha20Rng;
 pub fn rng() -> ChaCha20Rng {
-    let mut seed = [0u8; 32];
-    crate::platform::fill_random(&mut seed).expect("operating-system entropy unavailable");
-    let rng = ChaCha20Rng::from_seed(seed);
-    seed.fill(0);
-    rng
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    crate::platform::fill_random(&mut *seed).expect("operating-system entropy unavailable");
+    ChaCha20Rng::from_seed(*seed)
 }
 pub trait RngCore {
     fn next_u32(&mut self) -> u32;
