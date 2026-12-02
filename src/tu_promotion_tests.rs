@@ -773,6 +773,26 @@ fn geometry_guard_internal_ceiling_drives_real_probe_and_admission_path() {
 }
 
 #[test]
+fn recovery_queued_successful_probe_cannot_promote_during_outage() {
+    for magic in [NOISE, CONNECT_MAGIC1_PLAIN_TEXT] {
+        let (mut state, mut peer, mut buf, _) = setup(magic, 512, 60_000);
+        guard_trial(&mut state, &mut buf, &mut peer, 1204, GUARD_NOW);
+        let seq = state.tu_probe_sequence_number;
+        assert_eq!(state.take_positive_receipt(seq), Some(PositiveReceipt::PendingProbe));
+        state.on_positive_receipt(seq, GUARD_NOW + 10_000_000);
+        // Positive receipt work can be queued before outage entry and committed
+        // later. Its age alone still qualifies, but outage forbids promotion.
+        enter_outage(&mut state, &mut buf, GUARD_NOW + 20_000_000, 2, None);
+        let commit = GUARD_NOW + 30_000_000;
+        assert!(state.recovery.can_promote(1204, GUARD_NOW, commit));
+        state.finish_upward_probe(true, GUARD_NOW, commit);
+        assert_eq!(state.current_tu, 512);
+        assert_eq!(state.deferred_tu, None);
+        assert!(state.outage.since_ns.is_some());
+    }
+}
+
+#[test]
 fn recovery_deferred_shrink_obsoletes_live_midpoint_probe() {
     for magic in [CONNECT_MAGIC1_PLAIN_TEXT, NOISE] {
         let (mut state, mut peer, mut buf, _) = setup(magic, 1204, 24);

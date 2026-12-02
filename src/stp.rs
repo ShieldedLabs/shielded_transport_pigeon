@@ -6773,7 +6773,9 @@ impl ConnectionStateConnected {
             return;
         }
         if success {
-            if !self.recovery.can_promote(self.tu_probe_size, sent, now) {
+            if self.outage.since_ns.is_some()
+                || !self.recovery.can_promote(self.tu_probe_size, sent, now)
+            {
                 self.recovery.upward_finished(self.tu_probe_size, false);
                 return;
             }
