@@ -496,6 +496,45 @@ fn startup_outage_reset_keeps_debt_and_retires_seed_permanently() {
     assert_eq!(s.startup.rtt_ns, 2_400_000_000);
 }
 #[test]
+fn loss_and_ce_after_outage_resume_use_normal_cut_without_delivery_clamp() {
+    let rtt = 100_000_000;
+    for established in [false, true] {
+        for pause in [100_000_000, 2_000_000_000] {
+            for ce in [false, true] {
+                let mut s = fresh(None, 0);
+                let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+                sample(&mut s, rtt, T0 + rtt);
+                s.cc_startup_done = established;
+                s.congestion_event_rate_upps = 1_250_000_000;
+                s.stats.cc_rate_upps = 1_000_000_000;
+                enter_outage(&mut s, &mut buf, T0 + 2 * rtt, 2, None);
+                let resumed = T0 + 2 * rtt + pause;
+                resume_outage(&mut s, &mut buf, &mut [], resumed, None);
+                assert!(s.cc_startup_done && s.outage.since_ns.is_none());
+                s.stats.cc_rate_upps = rate(&s, resumed);
+                s.delivery_growth.fresh.ceiling_upps = 1_000_000;
+                s.delivery_growth.shadow.ceiling_upps = 2_000_000;
+                let sent = resumed + rtt;
+                let now = sent + rtt;
+                let (discovered, mode) = state_rate(&s, rtt, crate::ship::CC.recovery_rtts * rtt, &crate::ship::CC);
+                assert_eq!(mode, 'R');
+                let normal = congestion_discovery_rate(&s, discovered, None);
+                assert!(normal > 20_000_000);
+                if ce {
+                    s.ecn_congestion_received = true;
+                    s.ecn_oldest_send_time = sent;
+                    assert!(apply_ecn_congestion(&mut s, now, &crate::ship::CC, None));
+                } else {
+                    assert!(apply_loss_congestion(&mut s, sent, now, &crate::ship::CC, None));
+                }
+                assert_eq!(s.congestion_event_rate_upps, normal);
+                assert_eq!(rate(&s, now), normal * 4 / 5);
+            }
+        }
+    }
+}
+
+#[test]
 fn startup_hint_resolves_at_construction() {
     let hint = |opt| {
         let ConnectionState::Connected(s) =
