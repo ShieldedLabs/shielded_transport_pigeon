@@ -69,6 +69,7 @@ impl Startup {
             ack_ns: now,
             flight_charge: 0,
             pacing: BytePacing {
+                startup_packets: 4,
                 last_ns: now,
                 ..Default::default()
             },
@@ -107,6 +108,9 @@ impl Startup {
 /// and reserves it in full. Maintenance is live outside pacing, with bounded debt.
 #[derive(Debug, Default)]
 pub(crate) struct BytePacing {
+    /// One post-confirmation pre-RTT allowance, in current-TU DATA packets.
+    /// Maintenance does not consume it; reset/retry cannot replenish it.
+    pub startup_packets: u64,
     pub last_ns: u64,
     pub credit: u64,
     pub debt: u64,
@@ -128,14 +132,18 @@ impl BytePacing {
         } else {
             4 * charge
         });
-        self.credit / charge
+        self.startup_packets + self.credit / charge
     }
     pub fn ready(&self, tu: u64) -> bool {
-        self.credit >= network_charge(tu) * 1_000_000
+        self.startup_packets != 0 || self.credit >= network_charge(tu) * 1_000_000
     }
     /// Returns explicitly exempt maintenance bytes on debt-cap overflow.
     pub fn charge(&mut self, tu: u64, bytes: u64, data: bool) -> u64 {
         if data {
+            if self.startup_packets != 0 {
+                self.startup_packets -= 1;
+                return 0;
+            }
             let charge = network_charge(tu.max(bytes)) * 1_000_000;
             self.debt = self.debt.saturating_add(charge.saturating_sub(self.credit));
             self.credit = self.credit.saturating_sub(charge);
@@ -151,6 +159,28 @@ impl BytePacing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmed_allowance_is_four_current_tu_packets_once_not_maintenance_debt() {
+        let mut s = Startup::new(1, 0, Some(1));
+        let p = &mut s.pacing;
+        p.charge(512, 174, false);
+        p.charge(512, 1204, false);
+        let debt = p.debt;
+        for left in (1..=4).rev() {
+            let tu = if left > 2 { 512 } else { 1452 };
+            assert_eq!(p.grant(1_000_000, tu, 1, false), left);
+            assert!(p.ready(tu));
+            p.charge(tu, tu, true);
+            assert_eq!((p.credit, p.debt), (0, debt));
+        }
+        assert!(!p.ready(512));
+        p.reset(1);
+        assert_eq!(p.grant(1_000_000, 512, 1, false), 0);
+        assert_eq!(p.startup_packets, 0);
+        // New association, unlike reset/retry, gets a fresh allowance.
+        assert_eq!(Startup::new(1, 0, None).pacing.startup_packets, 4);
+    }
+
     #[test]
     fn shoulder_seed_curve_joins_and_reacceleration() {
         for rtt in [10_000_000, 50_000_000, 100_000_000, 600_000_000] {

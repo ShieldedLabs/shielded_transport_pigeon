@@ -211,6 +211,46 @@ fn replacement_initial_confirmation_processes_packet_once() {
 }
 
 #[test]
+fn startup_allowance_cannot_send_application_data_before_authenticated_confirmation() {
+    let server = key(41);
+    let client = key(19);
+    let port = free_port();
+    let (mut p, mut app) = pump(&server, port, 16);
+    let raw = socket();
+    let addr = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let (h, first) = hello(&client, &server, &build_magic2_client_block());
+    raw.send_to(&first, addr).unwrap();
+    let flight = response(&raw, &mut p);
+    let (mut cipher, _) = finish(h, &flight);
+    let peer = address(&client, raw.local_addr().unwrap().port()).connection_key();
+    assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut vec![7; 4096]));
+    drive(&mut p, 30); // Beyond bootstrap spacing, but the security gate is closed.
+    let mut bytes = [0; 10000];
+    while let Ok((n, _)) = raw.recv_from(&mut bytes) {
+        assert_eq!(n, 62, "unconfirmed peer must receive only ServerHello");
+    }
+    assert!(drain(&mut app).is_empty());
+    // A real split-key packet (the existing gate) releases the queued data.
+    raw.send_to(&packet(&mut cipher, &client, 0, b"confirm"), addr).unwrap();
+    drive(&mut p, 5);
+    assert!(drain(&mut app).iter().any(|e| matches!(e, RingEvent::Connected { .. })));
+    // Initial handshake construction may discard pre-connection queue contents;
+    // submit ordinary application work on the now-confirmed send lane.
+    assert!(app.try_send(peer, 0, Dscp::BestEffort, &mut vec![7; 4096]));
+    drive(&mut p, 5);
+    let mut saw_data = false;
+    let mut plain = [0; 10000];
+    while let Ok((n, _)) = raw.recv_from(&mut bytes) {
+        if n < 512 { continue; }
+        let wire = load_u32(&bytes[2..6]);
+        let seq = (wire & 0x7fff_ffff) as u64;
+        let len = cipher.open(seq, wire >> 31, &bytes[..6], &bytes[6..n], &mut plain, monotonic_clock_ns()).unwrap();
+        saw_data |= len != 0 && plain[0] != 255;
+    }
+    assert!(saw_data, "confirmation must make the allowance available immediately");
+}
+
+#[test]
 fn startup_public_pump_encrypted_data_fills_current_tu_and_full_probes() {
     // What a network observer of the real pump sees: messages of very
     // different lengths, one of them ending in a partial fragment, all leave

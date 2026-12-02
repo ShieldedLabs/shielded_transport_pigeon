@@ -1469,8 +1469,23 @@ shoulder). It is not transmitted. The low-level connected constructor, which
 takes no options, uses the default hint. Use `..Default::default()` in options
 literals.
 
-- Before a usable transport ACK RTT, bootstrap at the locally capped historical
-  100 pps. The first delay-corrected sample R0 must be in [0.1 ms, 6.5535 s).
+- After the existing association-confirmation gate, a sender MUST allow a
+  one-time burst of **4 ordinary data packets**, each at the current TU, before
+  a usable transport ACK RTT sample. This never authorizes pre-confirmation
+  application data and does not change the initial 512-byte TU. The allowance
+  is separate from ordinary byte-pacing credit: probes/ACKs neither consume it
+  nor reduce it through maintenance debt, and spending it does not add pacing
+  debt. Each packet still incurs its full network-byte, in-flight, loss and
+  retransmission accounting. Existing flight/byte resource bounds and the
+  `max_pps` rate cap remain; like catch-up credit, this bounded burst is not
+  subject to instantaneous packet spacing. Consume one allowance slot only on
+  committed ordinary-data transmission (not local refusal/retry); never replenish
+  slots within the association. Discard unused slots on the first usable RTT
+  sample or entry into outage; outage recovery does not re-arm them. A fresh
+  confirmed association, including a network-change handshake, gets a fresh
+  allowance. After exhaustion, or when no allowance is available, bootstrap at
+  the locally capped historical 100 pps. The first delay-corrected sample R0 must
+  be in [0.1 ms, 6.5535 s).
   ACK sampling uses the exact retained send time when available, not the
   4.194304 ms history-band timestamp; other loss history is unchanged.
 - Seed **network bytes/s** at `46720 / R0_seconds` (four times the former 11680,
@@ -1503,7 +1518,8 @@ literals.
   all FEC/repair/duplicate packets and local UDP errors, not just useful payload.
   Pacing uses micro-network-byte credit: at most four current slots of catch-up,
   one when app-limited, and no earnings from repeated services at the same clock.
-  The next DATA attempt rechecks current-size byte credit, not just a stale grant.
+  Outside the ten-packet allowance, the next DATA attempt rechecks current-size
+  byte credit, not just a stale grant.
 - ACK, keepalive, reachability, PMTU and outage attempts remain live outside DATA
   pacing. Their actual UDP length +48 accrues debt up to a fixed 4×9264-byte cap;
   excess is reported in `network_maintenance_exempt_bytes`. Debt is repaid from

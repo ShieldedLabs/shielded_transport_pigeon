@@ -6137,6 +6137,9 @@ impl ConnectionStateConnected {
         let s = &self.startup;
         self.startup_rate(Some(s.progress_ns.saturating_sub(s.rtt_ns)))
     }
+    fn data_pacing_ready(&self, allowed_flight: u64) -> bool {
+        self.packets_in_flight < allowed_flight && self.startup.pacing.ready(self.current_tu)
+    }
     fn startup_sample(&mut self, rtt: u64, now: u64) {
         if !self.startup_active() || self.outage.since_ns.is_some() {
             return;
@@ -6157,6 +6160,7 @@ impl ConnectionStateConnected {
         s.ack_ns = now;
         // Invalidate a bootstrap grant immediately, including repeated services
         // at this exact clock. Debt survives the rate transition.
+        s.pacing.startup_packets = 0;
         s.pacing.reset(now);
         self.congestion_event_rate_upps = rate;
         self.congestion_event_time_ns = now;
@@ -11584,7 +11588,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         &mut connection_tracking_data.unreliable_send_buffer,
                                     );
                                     while state.current_tu as usize == payload_size + total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap()
-                            && !budget.expired() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && packet_send_allowance_now > 0 && state.packets_in_flight < allowed_packets_in_flight && state.startup.pacing.ready(state.current_tu) && {
+                            && !budget.expired() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && packet_send_allowance_now > 0 && state.data_pacing_ready(allowed_packets_in_flight) && {
                             attempted_fill = true;
                             connection_tracking_data.unreliable_send_buffer.fec_prepare_packet(state.send_sequence_number);
                             { unreliable_payload_size = connection_tracking_data.unreliable_send_buffer.fill_packet(&mut packet_memory_send[..payload_size]); }
@@ -12137,6 +12141,7 @@ fn enter_outage(
     prefix: u16,
     trace: Option<&mut crate::loss_trace::LossTrace>,
 ) {
+    state.startup.pacing.startup_packets = 0;
     state.outage.pre_anchor_upps = state.congestion_event_rate_upps;
     state.outage.pre_startup_done = state.cc_startup_done;
     state.outage.enter(now, state.stats.cc_rate_upps.max(1));

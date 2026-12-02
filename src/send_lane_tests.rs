@@ -548,7 +548,11 @@ fn send_lane_udp_peer_and_logical_queue_isolation_and_pump_drop_release() {
         source.queued_send_bytes(fast_key, 0)
     );
     assert!(peer_delivered, "blocked peer starved independent peer");
-    assert_eq!(source.queued_send_bytes(slow_key, 0), 1_000_100);
+    // The pre-RTT ten-packet allowance may retire an initial segmented extent
+    // before marker delivery (e.g. 906 bytes at TU512). Isolation requires the
+    // giant head to remain backlogged, not that no legitimate bytes were sent.
+    let backlog = source.queued_send_bytes(slow_key, 0);
+    assert!(backlog > 100 && backlog <= 1_000_100, "giant backlog={backlog}");
     assert!(source.stats().send_head_blocked > 0);
     assert_eq!(source.stats().send_dropped_unknown, 0);
     assert!(
@@ -869,7 +873,11 @@ fn local_service_public_pump_late_calls_stats_and_resume_with_real_fec() {
     // encoder construction after all systematic packets, not just coded DATA.
     let until = Instant::now() + Duration::from_secs(3);
     let mut resumed = limited;
-    while resumed.budget_base.repairs_emitted == 0 && Instant::now() < until {
+    // A startup burst may have emitted parity before the limited snapshot.
+    // Drive until both progress assertions below are observable, rather than
+    // stopping at the first (possibly already emitted) repair.
+    while (resumed.budget_base.repairs_emitted == 0 || resumed.packets_sent == before)
+        && Instant::now() < until {
         for _ in 0..20 {
             p.run_for(Duration::from_millis(2));
             q.run_for(Duration::from_millis(1));

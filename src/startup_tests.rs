@@ -88,6 +88,37 @@ fn delay_only_jitter_and_rtt_steps_do_not_cut_rate() {
     }
 }
 #[test]
+fn startup_four_packet_grant_keeps_flight_and_loss_accounting() {
+    for allowance in [false, true] {
+        let mut s = fresh(Some(1), 0);
+        let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+        if !allowance {
+            s.startup.pacing.startup_packets = 0;
+        }
+        // Even a four-packet burst cannot bypass the unchanged flight bound.
+        assert!(!s.data_pacing_ready(0));
+        for seq in 0..4 {
+            s.startup.pacing.credit = if allowance { 0 } else { 560_000_000 };
+            assert!(s.data_pacing_ready(seq + 1));
+            commit(&mut s, &mut buf, ConnectedSendKind::Data, T0, 512);
+            assert_eq!(s.packets_in_flight, seq + 1);
+            assert!(!s.data_pacing_ready(seq + 1));
+            assert_eq!(s.startup.pacing.startup_packets, if allowance { 3 - seq } else { 0 });
+        }
+        assert_eq!(s.send_sequence_number, 4);
+        for seq in 0..4 { assert_eq!(s.recovery.sent_bytes(seq), Some(512)); }
+        assert_eq!(s.startup.pacing.debt, 0);
+        assert!(!s.startup.pacing.ready(512));
+        enter_outage(&mut s, &mut buf, T0 + 1_000_000_000, 2, None);
+        assert_eq!(s.stats.packets_lost, 4);
+        assert_eq!(s.packets_in_flight, 0);
+        assert_eq!(s.startup.pacing.startup_packets, 0);
+        resume_outage(&mut s, &mut buf, &mut [], T0 + 2_000_000_000, Some(1));
+        assert_eq!(s.startup.pacing.startup_packets, 0);
+    }
+}
+
+#[test]
 fn startup_is_unconditional_and_default_hint_is_125_mib() {
     // The hint is the only startup option; unset means 125 MiB/s.
     let options = NetworkThreadOptions::default();
@@ -125,7 +156,7 @@ fn startup_first_rtt_seed_burns_same_clock_credit_not_debt() {
         let p = &mut s.startup.pacing;
         assert_eq!(
             p.grant(100_000_000, 512, now, false),
-            (rtt / 10_000_000).min(4)
+            4 + (rtt / 10_000_000).min(4)
         );
         p.debt = 123_000_000;
         sample(&mut s, rtt, now);
@@ -367,6 +398,7 @@ fn startup_send_charges_failures_duplicates_and_live_maintenance() {
     let mut s = fresh(None, 0);
     let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
     s.current_tu = 1452;
+    s.startup.pacing.startup_packets = 0; // Exercise the post-allowance pacer.
     s.startup.pacing.credit = 6_000_000_000;
     assert!(buf.submit_messages(0, vec![vec![7; 24]]).is_empty());
     let mut payload = [0; 1446];

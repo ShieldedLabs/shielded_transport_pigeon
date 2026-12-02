@@ -380,6 +380,7 @@ fn audit_promotion_does_not_forget_sealed_unit_and_late_loss_repairs_at_new_tu()
 #[test]
 fn audit_promotion_checks_new_byte_credit() {
     let mut state = connected();
+    state.startup.pacing.startup_packets = 0; // Test earned byte credit after the grant.
     state.startup.pacing.credit = network_charge(512) * 1_000_000;
     state.startup.pacing.debt = 123_000_000;
     assert!(state.startup.pacing.ready(512));

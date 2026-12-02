@@ -6,6 +6,7 @@ fn state() -> ConnectionStateConnected {
     s.RTT_mean = 500;
     s.congestion_event_time_ns = T;
     s.cc_startup_done = true;
+    s.startup.pacing.startup_packets = 0; // Established post-allowance fixture.
     s.stats.cc_rate_upps = 1_000_000_000; // 1000 packets/s, one millisecond per slot
     s
 }
