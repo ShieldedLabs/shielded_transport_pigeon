@@ -15,12 +15,14 @@ pub(crate) fn network_charge(tu: u64) -> u64 {
 /// Network bytes per R0 installed by the first usable RTT sample: four times the
 /// former 11680-byte seed (80% of ten 1460-byte reference segments).
 pub(crate) const SEED_NETWORK_BYTES_PER_RTT: u64 = 46_720;
+// Only the synthetic seed and growth clock use this floor; keep measured R0.
+const STARTUP_RTT_FLOOR_NS: u64 = 10_000_000;
 
 pub(crate) fn seed(rtt: u64) -> u64 {
     if rtt == 0 || rtt >= 6_553_500_000 {
         return 0;
     }
-    mul_div(SEED_NETWORK_BYTES_PER_RTT, 1_000_000_000_000_000, rtt.max(100_000))
+    mul_div(SEED_NETWORK_BYTES_PER_RTT, 1_000_000_000_000_000, rtt.max(STARTUP_RTT_FLOOR_NS))
 }
 
 fn mul_div(a: u64, b: u64, divisor: u64) -> u64 {
@@ -33,7 +35,7 @@ pub(crate) fn byte_rate(seed: u64, rtt: u64, progress: u64, hint: u64) -> u64 {
     if seed == 0 || rtt == 0 {
         return seed;
     }
-    let x = progress as f64 / rtt as f64;
+    let x = progress as f64 / rtt.max(STARTUP_RTT_FLOOR_NS) as f64;
     let growth = STARTUP_GROWTH.ln();
     // Shoulder width stays coupled to the former 1.5 curve: 8*ln(1.5)/ln(4).
     let width = 8.0 * 1.5f64.ln() / growth;
@@ -182,6 +184,26 @@ mod tests {
     }
 
     #[test]
+    fn startup_seed_and_growth_clock_have_ten_ms_floor() {
+        let expected = 4_672_000_000_000;
+        for rtt in [1, 100_000, 1_000_000, 5_000_000, 9_999_999, 10_000_000] {
+            assert_eq!(seed(rtt), expected, "seed for R0={rtt}");
+        }
+        assert_eq!(seed(10_000_001), mul_div(46_720, 1_000_000_000_000_000, 10_000_001));
+        for rtt in [100_000, 1_000_000, 5_000_000, 10_000_000] {
+            for hint in [0, DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND] {
+                for progress in [100_000, 5_000_000, 10_000_000, 30_000_000] {
+                    assert_eq!(
+                        byte_rate(expected, rtt, progress, hint),
+                        byte_rate(expected, 10_000_000, progress, hint),
+                        "growth clock for R0={rtt}, progress={progress}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shoulder_seed_curve_joins_and_reacceleration() {
         for rtt in [10_000_000, 50_000_000, 100_000_000, 600_000_000] {
             let seed = seed(rtt);
@@ -234,7 +256,7 @@ mod tests {
         assert_eq!(SEED_NETWORK_BYTES_PER_RTT, 4 * 11_680);
         assert_eq!(seed(20_000_000), 2_336_000_000_000);
         assert_eq!(seed(100_000_000), 467_200_000_000);
-        assert_eq!(seed(1), 467_200_000_000_000); // clamped to 0.1 ms
+        assert_eq!(seed(1), 4_672_000_000_000); // startup-only 10 ms floor
         assert_eq!(seed(6_553_499_999), 7_129_015_031);
         assert_eq!(seed(0), 0);
         assert_eq!(seed(6_553_500_000), 0);

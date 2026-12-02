@@ -148,6 +148,22 @@ fn startup_is_unconditional_and_default_hint_is_125_mib() {
     assert_eq!(rate(&s, T0 + rtt + 90_000_000_000), crate::startup::seed(rtt) / 560);
 }
 #[test]
+fn startup_floor_preserves_measured_rtt_and_delivery_credit_cap() {
+    let mut s = fresh(None, 0);
+    let rtt = 100_000;
+    let now = T0 + rtt;
+    observe_rtt_sample(&mut s, rtt, now);
+    sample(&mut s, rtt, now);
+    assert_eq!(s.startup.rtt_ns, rtt);
+    assert_eq!(s.RTT_mean, 1);
+    assert_eq!(s.target_min_rtt_ns, rtt);
+    assert_eq!(s.startup.seed_ubps / 560, 8_342_857_142);
+    s.startup_delivered(now + 100_000_000, u64::MAX);
+    assert_eq!(s.startup.progress_ns, rtt, "delivery credit uses measured R0");
+    let expected = crate::startup::byte_rate(s.startup.seed_ubps, 10_000_000, rtt, 0) / 560;
+    assert_eq!(s.startup_rate(None), expected);
+}
+#[test]
 fn startup_first_rtt_seed_burns_same_clock_credit_not_debt() {
     for rtt in [10_000_000, 50_000_000, 100_000_000, 600_000_000] {
         let mut s = fresh(None, 1_000_000);

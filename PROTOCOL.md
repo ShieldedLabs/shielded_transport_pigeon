@@ -1488,20 +1488,24 @@ literals.
   be in [0.1 ms, 6.5535 s).
   ACK sampling uses the exact retained send time when available, not the
   4.194304 ms history-band timestamp; other loss history is unchanged.
-- Seed **network bytes/s** at `46720 / R0_seconds` (four times the former 11680,
+- Define `Rstart = max(R0, 10 ms)`. Seed **network bytes/s** at
+  `46720 / Rstart_seconds` (four times the former 11680,
   which was 80% of ten 1460-byte reference segments), converted to
   micro-packets/s by dividing by `current_TU + 48`, then applying `max_pps` and the existing implementation rate limit. Retain the
   capped seed in micro-bytes/s. R0 is never reseeded by later RTT changes.
+  The 10 ms floor applies only to the seed denominator and growth clock:
+  measured R0, RTT telemetry, delivery-credit caps, loss/timeouts and startup
+  backoff continue to use the measured value.
   Installing the seed immediately discards old pacing credit and elapsed time,
   even at the same service timestamp, but not already incurred debt.
-- Let x = delivered-work active time / R0 and g = ln(4). With no useful hint,
+- Let x = delivered-work active time / Rstart and g = ln(4). With no useful hint,
   rate = seed × exp(g × x). For a hint H above the seed bytes/s, let
   `w = 8*ln(1.5)/ln(4)` (about 2.340), `start = max(ln(H / seed_bytes_per_second) / g - w/4, 0)`,
   `u = clamp((x - start) / w, 0, 1)` and
   `age = x - (w/2)*u*u*(3 - 2*u)`; use seed × exp(g × age).
-  A hint at/below the seed is ignored. The smooth w-R0 shoulder slows growth
+  A hint at/below the seed is ignored. The smooth w-Rstart shoulder slows growth
   to as little as one quarter its logarithmic slope, then restores the original
-  slope after a permanent w/2-R0 lag. It is not a rate cap or a congestion event.
+  slope after a permanent w/2-Rstart lag. It is not a rate cap or a congestion event.
   Exponents saturate at 40 and integer arithmetic saturates rather than wrapping.
 - Only unique positive ordinary DATA receipts (including FEC/repair/duplication)
   from the current delivery epoch earn active time. Their actual recorded UDP
@@ -1518,7 +1522,7 @@ literals.
   all FEC/repair/duplicate packets and local UDP errors, not just useful payload.
   Pacing uses micro-network-byte credit: at most four current slots of catch-up,
   one when app-limited, and no earnings from repeated services at the same clock.
-  Outside the ten-packet allowance, the next DATA attempt rechecks current-size
+  Outside the four-packet allowance, the next DATA attempt rechecks current-size
   byte credit, not just a stale grant.
 - ACK, keepalive, reachability, PMTU and outage attempts remain live outside DATA
   pacing. Their actual UDP length +48 accrues debt up to a fixed 4×9264-byte cap;
