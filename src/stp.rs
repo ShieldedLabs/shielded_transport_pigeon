@@ -12890,8 +12890,11 @@ fn apply_ecn_congestion(
         let r_pg = (state.congestion_event_rate_upps as f64 * cc.rate_pg) as u64;
         discovered = r_pg + ((discovered.saturating_sub(r_pg)) as f64 * 0.5) as u64;
     }
-    // A real congestion event may retract synthetic/retained delivery credit.
-    discovered = discovered.min(state.delivery_growth.ceiling());
+    // Retract synthetic startup credit on the cut that exits startup only.
+    // Ordinary-mode cuts must not mistake app-limited evidence for capacity.
+    if state.startup_active() {
+        discovered = discovered.min(state.delivery_growth.ceiling());
+    }
     state.congestion_event_rate_upps = congestion_discovery_rate(state, discovered, max_pps);
     state.congestion_event_time_ns = now;
     state.reset_local_guard(now);
@@ -13117,8 +13120,11 @@ fn apply_loss_congestion(
         let boundary = (state.congestion_event_rate_upps as f64 * cc.rate_rp) as u64;
         discovered = (discovered + boundary) / 2;
     }
-    // A real congestion event may retract synthetic/retained delivery credit.
-    discovered = discovered.min(state.delivery_growth.ceiling());
+    // Retract synthetic startup credit on the cut that exits startup only.
+    // Ordinary-mode cuts must not mistake app-limited evidence for capacity.
+    if state.startup_active() {
+        discovered = discovered.min(state.delivery_growth.ceiling());
+    }
     state.congestion_event_rate_upps = congestion_discovery_rate(state, discovered, max_pps);
     state.congestion_event_time_ns = current_time_now_ns;
     state.reset_local_guard(current_time_now_ns);

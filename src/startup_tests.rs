@@ -617,6 +617,11 @@ fn loss_and_ce_retract_tiny_rtt_synthetic_seed_to_overlapping_delivery_ceiling()
             for i in 1..=2 {
                 let sent = T0 + i * 100_000_000;
                 let now = sent + 20_000_000;
+                if i == 2 {
+                    // Once startup exits, lower ceilings must not affect a cut.
+                    s.delivery_growth.fresh.ceiling_upps = 1_000_000;
+                    s.delivery_growth.shadow.ceiling_upps = 2_000_000;
+                }
                 if ce {
                     s.ecn_congestion_received = true;
                     s.ecn_oldest_send_time = sent;
@@ -625,11 +630,60 @@ fn loss_and_ce_retract_tiny_rtt_synthetic_seed_to_overlapping_delivery_ceiling()
                     assert!(apply_loss_congestion(&mut s, sent, now, &crate::ship::CC, None));
                 }
                 assert!(s.cc_startup_done);
-                assert!(s.congestion_event_rate_upps <= 200_000_000);
-                if i == 1 { assert_eq!(s.congestion_event_rate_upps, 200_000_000); }
-                assert!(rate(&s, now) <= 200_000_000);
+                assert_eq!(s.congestion_event_rate_upps, if i == 1 { 200_000_000 } else { 160_000_000 });
+                assert_eq!(rate(&s, now), if i == 1 { 160_000_000 } else { 128_000_000 });
+                s.stats.cc_rate_upps = rate(&s, now);
             }
         }
+    }
+}
+
+#[test]
+fn established_idle_sender_gets_normal_loss_and_ce_cut_after_sparse_delivery() {
+    // Build the low ceiling from ACK work, not an installed test value:
+    // establish 1000 pps, idle, send one sparse packet, then resume after idle.
+    let rtt = 100_000_000;
+    for ce in [false, true] {
+        let mut s = fresh(None, 0);
+        sample(&mut s, rtt, T0 + rtt);
+        s.cc_startup_done = true;
+        let start = T0 + rtt;
+        s.delivery_growth = DeliveryGrowth::new(start, 1);
+        for i in 1..=2 {
+            s.delivery_growth.acknowledged_samples(
+                start + i * 1_000_000_000, (1000, rtt), (1000, rtt), rtt, 1, 2,
+            );
+        }
+        let idle = start + 2_000_000_000;
+        s.congestion_event_rate_upps = 1_250_000_000;
+        s.congestion_event_time_ns = idle;
+        s.stats.cc_rate_upps = 1_000_000_000;
+        assert_eq!(s.delivery_growth.limit(s.stats.cc_rate_upps), 1_000_000_000);
+        update_app_limit(&mut s, idle, false);
+        let sent = idle + 2_000_000_000;
+        update_app_limit(&mut s, sent, true);
+        update_app_limit(&mut s, sent, false);
+        let ack = sent + rtt + crate::ship::ACK.max_delay_us as u64 * 1000;
+        let latency = s.delivery_growth.receipt_latency(ack, sent).unwrap();
+        let shadow = s.delivery_growth.shadow_receipt_latency(ack, sent).unwrap();
+        s.delivery_growth.acknowledged_samples(ack, (1, latency), (1, shadow), rtt, 1, 2);
+        let resumed = ack + 2_000_000_000;
+        update_app_limit(&mut s, resumed, true);
+        let before = s.delivery_growth.bound(rate(&s, resumed));
+        assert_eq!(before, 1_000_000_000);
+        assert_eq!(s.delivery_growth.ceiling(), 18_181_818);
+        let lost_sent = resumed + rtt;
+        let now = lost_sent + rtt;
+        if ce {
+            s.ecn_congestion_received = true;
+            s.ecn_oldest_send_time = lost_sent;
+            assert!(apply_ecn_congestion(&mut s, now, &crate::ship::CC, None));
+        } else {
+            assert!(apply_loss_congestion(&mut s, lost_sent, now, &crate::ship::CC, None));
+        }
+        let after = rate(&s, now);
+        println!("idle ce={ce}: before={before} ceiling={} after={after} micropps", s.delivery_growth.ceiling());
+        assert_eq!(after, before * 4 / 5, "ordinary loss/CE must keep the normal 0.8x cut");
     }
 }
 
