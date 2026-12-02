@@ -1434,12 +1434,14 @@ entire ACK batch; serviced delivery time still earns growth. Per-obligation
 accounting prevents repeated RX observations or snapshots from charging twice.
 ACK/RX/lifecycle work and the existing pacing credit/debt/grants remain live.
 
-The congestion evidence guard subtracts only accumulated local-only curve
-slides. Existing application and RTT reanchors still move it as before; actual
-cuts/startup/outage epochs reset the local adjustment. A pre-pause send can still
-cause a genuine cut. Its curve-age reconstruction is a saturating lower-bound
-approximation, bounded by current active age and the existing actual-rate bound,
-not an exact historical rate reconstruction or a new history buffer.
+The congestion evidence guard uses a separate physical event timestamp, set at
+connection creation and reset on initial anchoring, RTT seed installation, the
+first startup congestion exit, accepted loss/CE events, and outage resumption.
+Application-idle pauses, RTT reanchors and local-service curve slides MUST NOT
+move it. A pre-pause send can still cause a genuine cut. Its curve-age
+reconstruction remains a saturating lower-bound approximation, bounded by
+current active age and the existing actual-rate bound, not an exact historical
+rate reconstruction or a new history buffer.
 
 Protocol snapshots copy the last owner-assessed local flag/reason bits,
 `cc_local_service_episodes`, `cc_local_service_paused_ns` (local excluded wall

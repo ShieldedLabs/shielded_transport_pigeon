@@ -136,10 +136,10 @@ fn local_service_real_congestion_guard_and_rtt_reanchor() {
     let mut s = state();
     local_service_obligation(&mut s, T, 1, true, 1_000_000);
     service_connection(&mut s, T + 100_000_000, 2, T + 100_000_000);
-    let shift = s.congestion_event_time_ns - s.guard_time_ns();
+    let guard = s.guard_time_ns();
     s.RTT_sample_sums[0] = 1000; s.RTT_sample_counts[0] = 1; s.RTT_sample_cursor = 1;
     update_connection_rtt(&mut s, T + 100_000_000, &crate::ship::CC);
-    assert_eq!(s.guard_time_ns(), s.congestion_event_time_ns.saturating_sub(shift));
+    assert_eq!(s.guard_time_ns(), guard);
 }
 #[test]
 fn local_service_snapshot_does_not_double_account_outstanding_plan() {
@@ -224,8 +224,8 @@ fn local_service_guard_shift_counts_only_applied_app_age_at_zero_clamp() {
     service_connection(&mut s, T + 200_000_000, 2, T + 200_000_000);
     assert!(s.stats.cc_local_service_paused_ns > 0);
     assert_eq!(s.app_limit_time_offset, 0);
-    assert_eq!(s.guard_time_ns(), s.congestion_event_time_ns,
-        "zero active app age cannot create a phantom local-only guard slide");
+    assert_eq!(s.guard_time_ns(), T,
+        "zero active app age cannot move the physical loss-evidence guard");
 }
 
 #[test]
@@ -241,6 +241,85 @@ fn local_service_network_outage_is_not_local_service() {
     assert_eq!(s.stats.cc_local_service_late_entries, 0);
     assert!(!s.stats.cc_local_service_limited);
 }
+#[test]
+fn loss_guard_resets_only_at_real_startup_and_outage_epochs() {
+    let mut s = state();
+    assert_eq!(s.guard_time_ns(), T);
+    s.cc_startup_done = false;
+    s.startup_sample(50_000_000, T + 50_000_000);
+    assert_eq!(s.guard_time_ns(), T + 50_000_000);
+    let bootstrap = 100_000_000 * network_charge(s.current_tu);
+    s.startup_first_congestion(T + 100_000_000, bootstrap, &crate::ship::CC);
+    assert!(s.cc_startup_done);
+    assert_eq!(s.guard_time_ns(), T + 100_000_000);
+    let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+    enter_outage(&mut s, &mut buf, T + 200_000_000, 2, None);
+    assert_eq!(s.guard_time_ns(), T + 100_000_000);
+    resume_outage(&mut s, &mut buf, &mut [], T + 300_000_000, None);
+    assert_eq!(s.guard_time_ns(), T + 300_000_000);
+}
+
+#[test]
+fn loss_guard_accepts_loss_and_ce_after_app_idle_curve_reanchor() {
+    for ce in [false, true] {
+        let mut s = state();
+        s.RTT_mean = 1000;
+        let sent = T + 200_000_000;
+        update_app_limit(&mut s, T + 300_000_000, false);
+        let now = T + 2_000_000_000;
+        s.anchor_paused(now);
+        assert!(s.congestion_event_time_ns > sent);
+        let accepted = if ce {
+            s.ecn_congestion_received = true;
+            s.ecn_oldest_send_time = sent;
+            apply_ecn_congestion(&mut s, now, &crate::ship::CC, None)
+        } else {
+            apply_loss_congestion(&mut s, sent, now, &crate::ship::CC, None)
+        };
+        assert!(accepted, "application-idle curve time suppressed real post-event evidence");
+        assert_eq!(s.guard_time_ns(), now);
+        s.ecn_congestion_received = true;
+        s.ecn_oldest_send_time = sent;
+        assert!(!apply_ecn_congestion(&mut s, now + 1, &crate::ship::CC, None));
+        assert!(!apply_loss_congestion(&mut s, sent, now + 1, &crate::ship::CC, None));
+    }
+}
+
+#[test]
+fn loss_guard_accepts_loss_and_ce_after_rtt_curve_reanchor() {
+    for ce in [false, true] {
+        let mut s = state();
+        s.RTT_mean = 1000;
+        s.congestion_event_rate_upps = 1_000_000_000;
+        let sent = T + 200_000_000;
+        let now = T + 2_000_000_000;
+        s.RTT_sample_sums[0] = 10;
+        s.RTT_sample_counts[0] = 1;
+        s.RTT_sample_cursor = 1;
+        update_connection_rtt(&mut s, now, &crate::ship::CC);
+        assert!(s.congestion_event_time_ns > sent, "curve={} sent={sent}", s.congestion_event_time_ns);
+        let accepted = if ce {
+            s.ecn_congestion_received = true;
+            s.ecn_oldest_send_time = sent;
+            apply_ecn_congestion(&mut s, now, &crate::ship::CC, None)
+        } else {
+            apply_loss_congestion(&mut s, sent, now, &crate::ship::CC, None)
+        };
+        assert!(accepted, "RTT curve time suppressed real post-event evidence");
+        assert_eq!(s.guard_time_ns(), now);
+        // The real feedback timestamp still rejects old evidence and admits
+        // the next physically fresh epoch, independently of curve movement.
+        s.ecn_congestion_received = true;
+        s.ecn_oldest_send_time = sent;
+        assert!(!apply_ecn_congestion(&mut s, now + 1, &crate::ship::CC, None));
+        assert!(!apply_loss_congestion(&mut s, sent, now + 1, &crate::ship::CC, None));
+        s.ecn_congestion_received = true;
+        s.ecn_oldest_send_time = now + 200_000_000;
+        assert!(apply_ecn_congestion(&mut s, now + 300_000_000, &crate::ship::CC, None));
+        assert_eq!(s.guard_time_ns(), now + 300_000_000);
+    }
+}
+
 #[test]
 fn local_service_startup_deadline_residual_is_retained_credit_not_forfeit() {
     let mut s = state();

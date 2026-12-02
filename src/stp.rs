@@ -6096,6 +6096,8 @@ pub struct ConnectionStateConnected {
     pub tu_probe_failed_count: u64,
     tu_probe_obsolete: bool,
     pub packets_in_flight: u64,
+    // Physical accepted-event time; application/RTT/local curve slides never move it.
+    loss_guard_ns: u64,
     pub congestion_event_time_ns: u64,
     pub congestion_event_rate_upps: u64,
     pub cc_startup_done: bool,
@@ -6325,6 +6327,7 @@ pub fn new_connection_state_connected(
         tu_probe_failed_count: 0,
         tu_probe_obsolete: false,
         packets_in_flight: 0,
+        loss_guard_ns: timestamp_ns,
         congestion_event_time_ns: 0,
         congestion_event_rate_upps: RATE_FLOOR_UPPS,
         cc_startup_done: false,
@@ -11182,6 +11185,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     if state.congestion_event_time_ns == 0 {
                                         state.congestion_event_rate_upps = cc.initial_rate_upps;
                                         state.congestion_event_time_ns = current_time_now_ns;
+                                        state.reset_local_guard(current_time_now_ns);
                                     }
                                     state.anchor_paused(current_time_now_ns);
                                     update_connection_rtt(state, current_time_now_ns, &cc);

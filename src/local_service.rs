@@ -9,11 +9,12 @@ pub(super) struct LocalService {
     observed_ns: u64,
     call: u64,
     accounted_ns: u64,
-    // Only LOCAL-only slides: retain the baseline app/RTT guard semantics.
+    // Cumulative local-only curve slides, not the physical loss-evidence clock.
     shift_ns: u64,
 }
 impl ConnectionStateConnected {
-    pub(super) fn reset_local_guard(&mut self, _now: u64) {
+    pub(super) fn reset_local_guard(&mut self, now: u64) {
+        self.loss_guard_ns = now;
         self.local_service.shift_ns = 0;
         self.local_service.due_ns = None;
         self.local_service.accounted_ns = 0;
@@ -24,7 +25,7 @@ impl ConnectionStateConnected {
         self.local_service.accounted_ns = 0;
     }
     pub(super) fn guard_time_ns(&self) -> u64 {
-        self.congestion_event_time_ns.saturating_sub(self.local_service.shift_ns)
+        self.loss_guard_ns
     }
     pub(super) fn anchor_paused(&mut self, now: u64) {
         if self.is_app_limited {
