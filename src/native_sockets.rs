@@ -340,6 +340,10 @@ mod linux {
             use std::os::fd::AsRawFd;
             Self(socket.as_raw_fd(), None)
         }
+        #[cfg(test)]
+        pub(crate) fn raw_fd_for_test(self) -> sys::c_int {
+            self.0
+        }
 
         pub(crate) fn wait_readable(self, wake: sys::c_int, timeout: std::time::Duration) {
             let mut fds = [
@@ -510,10 +514,20 @@ mod linux {
             return setup_failed(None, format_args!("socket() failed"));
         }
         unsafe {
-            if linux_host() && setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1) != 0 {
+            // Ephemeral (port 0) binds must stay exclusive: with SO_REUSEPORT the
+            // kernel may hand the same ephemeral port to two live sockets.
+            // Explicit nonzero ports keep the shared-bind contract.
+            let share = port != 0;
+            if share
+                && linux_host()
+                && setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1) != 0
+            {
                 return setup_failed(Some(fd), format_args!("Failed to enable SO_REUSEADDR"));
             }
-            if linux_host() && setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_REUSEPORT, 1) != 0 {
+            if share
+                && linux_host()
+                && setsockopt_int(fd, sys::SOL_SOCKET, sys::SO_REUSEPORT, 1) != 0
+            {
                 return setup_failed(Some(fd), format_args!("Failed to enable SO_REUSEPORT"));
             }
             let want: sys::c_int = 16 << 20;
@@ -1534,6 +1548,82 @@ mod macos {
 #[cfg(test)]
 mod send_tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    mod ephemeral_bind {
+        use super::*;
+
+        fn opt(fd: sys::c_int, name: sys::c_int) -> sys::c_int {
+            let mut v: sys::c_int = -1;
+            let mut len = std::mem::size_of_val(&v) as sys::socklen_t;
+            let r = unsafe {
+                sys::getsockopt(
+                    fd,
+                    sys::SOL_SOCKET,
+                    name,
+                    &mut v as *mut _ as *mut sys::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(r, 0);
+            v
+        }
+
+        fn port_of(fd: sys::c_int) -> u16 {
+            let mut a: sys::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of_val(&a) as sys::socklen_t;
+            let r =
+                unsafe { sys::getsockname(fd, &mut a as *mut _ as *mut sys::sockaddr, &mut len) };
+            assert_eq!(r, 0);
+            u16::from_be(a.sin6_port)
+        }
+
+        #[test]
+        fn ephemeral_bind_is_exclusive() {
+            let lo = Some(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST));
+            let h = setup_and_bind_udp_socket_on(0, lo).expect("bind ::1:0");
+            let fd = h.raw_fd_for_test();
+            assert_eq!(opt(fd, sys::SO_REUSEPORT), 0, "SO_REUSEPORT set");
+            assert_eq!(opt(fd, sys::SO_REUSEADDR), 0, "SO_REUSEADDR set");
+            let port = port_of(fd);
+
+            // A second socket asking for sharing must not get the same port.
+            unsafe {
+                let fd2 = sys::socket(sys::AF_INET6, sys::SOCK_DGRAM, sys::IPPROTO_UDP);
+                assert!(fd2 >= 0);
+                for o in [sys::SO_REUSEADDR, sys::SO_REUSEPORT] {
+                    assert_eq!(posix::setsockopt_int(fd2, sys::SOL_SOCKET, o, 1), 0);
+                }
+                let addr = posix::sockaddr_in6(Ipv6Addr::LOCALHOST.octets(), port);
+                let r = sys::bind(
+                    fd2,
+                    &addr as *const _ as *const sys::sockaddr,
+                    std::mem::size_of::<sys::sockaddr_in6>() as sys::socklen_t,
+                );
+                let err = std::io::Error::last_os_error().raw_os_error();
+                sys::close(fd2);
+                h.close();
+                assert_eq!(r, -1, "second shared bind to ephemeral port succeeded");
+                assert_eq!(err, Some(98), "expected EADDRINUSE");
+            }
+        }
+
+        #[test]
+        fn many_ephemeral_binds_have_distinct_ports() {
+            let lo = Some(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST));
+            let mut hs = Vec::new();
+            let mut ports = std::collections::HashSet::new();
+            for _ in 0..600 {
+                let h = setup_and_bind_udp_socket_on(0, lo).expect("bind");
+                let p = port_of(h.raw_fd_for_test());
+                hs.push(h);
+                assert!(ports.insert(p), "duplicate ephemeral port {p}");
+            }
+            for h in hs {
+                unsafe { h.close() };
+            }
+        }
+    }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
