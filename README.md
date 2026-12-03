@@ -173,7 +173,13 @@ in [PROTOCOL.md](PROTOCOL.md).
 - Overhead is 22 bytes per connected packet (6-byte header plus 16-byte tag). The
   UDP transmission unit starts at 512 bytes and is searched upward (1204, 1452,
   1472, 2048, 4096, 8192, 9216) with default-on recovery probing. Paths below 512
-  bytes are unsupported. See PROTOCOL.md for the exact rules.
+  bytes are unsupported. Generic recovery probes alternate 512-byte/current-TU
+  sizes every 250 ms while active. With no application send or receive they
+  back off through 250 ms, 500 ms, 1 s, 2 s, 4 s to a 5 s cap; application
+  activity resets the cadence. ACKs, probes and keepalives do not count as
+  activity. Finalized generic-probe loss withdraws backoff using the existing
+  loss threshold. Startup, upward discovery and outage probing are unchanged. See
+  PROTOCOL.md for the exact rules.
 - Receive resources are bounded. Data may be dropped under memory or ring pressure
   even if its packet was acknowledged.
 - Congestion control is rate-based with message-bound repair. Every sending

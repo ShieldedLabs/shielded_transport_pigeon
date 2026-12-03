@@ -327,8 +327,9 @@ Every Connected endpoint, including an application-idle or ACK-only endpoint,
 MUST emit an ACK-eliciting data-class packet at least once per five seconds
 when locally able to send; ordinary data or a periodic 512-byte reachability
 probe substitutes for an idle keepalive. Current-TU keepalives are all-padding
-packets with fresh data-space nonces; the default 250 ms reachability schedule
-normally supplies idle liveness before the five-second keepalive becomes due.
+packets with fresh data-space nonces; generic reachability probes use the
+active/idle schedule below (250 ms through a 5 s cap). A due generic probe is
+sent before the separate strict >5 s keepalive gate.
 A receiver sends normal fixed-size positive receipt feedback for them; ACKs
 themselves never elicit ACKs. This supplies round-trip liveness and confirms
 key updates in otherwise receive-only directions without an ACK-of-ACK.
@@ -337,7 +338,7 @@ This implementation enters outage after two seconds without positive ACK
 progress while a data-class packet is outstanding (measured from the later
 of the first outstanding send and last progress). It stops application sends
 and MTU discovery but continues receive/ACK processing. During outage it MUST
-replace the normal 250 ms generic reachability schedule with ONE probe stream:
+replace the normal active/idle generic reachability schedule with ONE probe stream:
 probe immediately, then after intervals of 250 ms, 500 ms, 1 s, 2 s, and 3.9 s
 thereafter until peer expiry. Intervals are measured from the previous send
 attempt; the steady interval is 3.9 s so that no gap exceeds 4 s.
@@ -1143,15 +1144,36 @@ are unchanged.
 Default-on local size-recovery policy:
 
 - Alternate generic **512-byte and current-TU BE** all-padding data-space probes
-  on **250 ms** slots outside outage when locally able: two probes per second
-  of each size, four probes per second total. During outage, use only the shared
-  outage cadence specified above, retaining the size alternation and the
-  mandatory maximum 4 s inter-probe deadline. At TU 512 every
-  slot sends a small probe. The schedule depends on time and generic send
-  attempts (including local drops), never on application availability, queue
-  occupancy or message length; ordinary 512-byte data does not move this clock.
+  outside outage when locally able. Active connections retain **250 ms** slots
+  (four probes per second total). With no application send or receive, committed
+  idle generic probes schedule the next delay as **250 ms, 500 ms, 1 s, 2 s,
+  4 s, 5 s**, then **5 s** indefinitely, retaining the size alternation. At TU
+  512 every slot sends a small probe. Each committed attempt, including a
+  tolerated local UDP drop, advances the ladder; a pre-send refusal does not.
+  Application-message admission, application original/repair/duplicate send
+  commits, or authenticated, replay-admitted recognized application frames
+  (kinds 1..6, before caller consumption) reset the ladder to 250 ms and shorten
+  the deadline to at most the last generic commit + 250 ms. They do not force
+  an additional immediate send. ACKs, padding/probes, keepalives and unknown
+  controls do not reset it. Queued/unsent data, retained repair or codec work,
+  outstanding application flight, unresolved startup geometry, deferred TU
+  changes and upward probes in flight keep the ordinary active cadence. Generic
+  flight alone and retained receive assemblies do not prevent idle backoff.
+  A generic probe loss finalized by the existing native loss rules also resets
+  the ladder/deadline to 250 ms, withdrawing backoff on failed path health;
+  successful probe receipts do not reset the idle ladder. The ACK-hole early
+  congestion signal affects CC only; this reset waits for finalized loss.
+  No separate health
+  timeout or recovery latch is introduced. At the cap a changed path may wait
+  up to 5 s for its next generic attempt, before the existing evidence windows
+  can classify it.
+  During outage, use only the unchanged shared outage cadence specified above,
+  retaining the size alternation and mandatory maximum 4 s inter-probe deadline.
+  Startup/upward discovery, RTT/stall evidence windows and the separate strict
+  >5 s keepalive gate are unchanged; due generic probes run before keepalives.
   Only an intentional whole-packet copy takes priority; send-ring capacity still
-  applies. Pump wake deadlines include the generic probe and the upward hold. No thread is created.
+  applies. Pump wake deadlines include the generic probe and the upward hold.
+  No thread is created.
 - Feed only native authenticated, exact first-positive receipts into a bounded
   4096-entry nonce/size/send-time allocation: 3840 nonce-indexed metadata entries
   and a protected chronological 256-generic-probe ledger (64 seconds at four
@@ -1303,9 +1325,11 @@ an observer still sees:
 - Packets with no application data, by their size: fixed-size ACKs (their
   cadence exposes receive timing, and their CE mark exposes a full application
   receive queue), fixed-size handshakes, 512-byte reachability probes and
-  upward PMTU probe sizes. An all-padding outage probe alternates small and
-  current-TU sizes; a keepalive has the current-TU size of data and is sent after 5 s without
-  data, so idleness is visible as timing.
+  upward PMTU probe sizes. Generic idle probes back off to 5 s while retaining
+  their small/current-TU alternation; the separate outage cadence also retains
+  this alternation. A keepalive has the current-TU size of data and is eligible
+  after more than 5 s without a data-space send (including probes), so idleness
+  is visible as timing.
 - DSCP: application data carries the class the application chose for the
   message; ACKs, keepalives and probes use fixed classes.
 - The clear low counter reveals counts modulo 2^31, gaps and rate; the phase

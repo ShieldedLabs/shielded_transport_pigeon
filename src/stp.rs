@@ -6100,6 +6100,8 @@ pub struct ConnectionStateConnected {
     rand_background_bits: Option<Box<[u64]>>,
     pub packets_waiting_ack_tail: u64,
     active_send_frontier: u64,
+    // Unlike active_send_frontier, excludes all protocol-only traffic.
+    application_send_frontier: u64,
     pub current_tu: u64,
     recovery: crate::mtu_recovery::Recovery,
     deferred_tu: Option<u64>,
@@ -6328,6 +6330,7 @@ pub fn new_connection_state_connected(
         rand_background_bits: None,
         packets_waiting_ack_tail: 0,
         active_send_frontier: 0,
+        application_send_frontier: 0,
         current_tu: crate::mtu_recovery::SMALL,
         recovery: crate::mtu_recovery::Recovery::new_connection(
             timestamp_ns,
@@ -6878,6 +6881,17 @@ impl ConnectionStateConnected {
             &self.send_time_band,
             self.send_time_band_head_index,
         )
+    }
+    fn observe_application_frame(&mut self, frame: &WireFrame<'_>) {
+        if !matches!(frame, WireFrame::Unknown) {
+            self.recovery.application_activity();
+        }
+    }
+    fn admit_application_frame(&mut self, frame: &WireFrame<'_>, index: &ReceiveIndex) -> bool {
+        // A fresh packet nonce carrying a stale repair identity is still app
+        // traffic; reset before deciding whether its content can be retained.
+        self.observe_application_frame(frame);
+        !index.frame_is_stale(frame)
     }
     fn observe_feedback_payload(&mut self, payload: &[u8]) {
         self.active_ack_feedback |= payload.first() != Some(&0xff);
@@ -8927,6 +8941,10 @@ pub(crate) fn new_reference_pump_with_options(
                                                 rejected.is_empty(),
                                                 "peeked credit must admit the lane head"
                                             );
+                                            if let ConnectionState::Connected(state) = &mut connections_map
+                                                .get_mut(&peer).unwrap().connection_state {
+                                                state.recovery.application_activity();
+                                            }
                                             n.counters
                                                 .sent
                                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9053,9 +9071,16 @@ pub(crate) fn new_reference_pump_with_options(
                             if !tracking_data.is_connected() {
                                 batch
                             } else {
-                                tracking_data
+                                let count = batch.len();
+                                let rejected = tracking_data
                                     .unreliable_send_buffer
-                                    .submit_classified_messages(queue, batch)
+                                    .submit_classified_messages(queue, batch);
+                                if rejected.len() < count {
+                                    if let ConnectionState::Connected(state) = &mut tracking_data.connection_state {
+                                        state.recovery.application_activity();
+                                    }
+                                }
+                                rejected
                             }
                         } else {
                             batch
@@ -10268,7 +10293,9 @@ pub(crate) fn new_reference_pump_with_options(
                                         if matches!(frame, WireFrame::Unknown) {
                                             continue;
                                         }
-                                        if existing_connection.receive_index.frame_is_stale(&frame)
+                                        if !state.admit_application_frame(
+                                            &frame, &existing_connection.receive_index,
+                                        )
                                         {
                                             state.stats.rx_stale_identity_frames += 1;
                                             #[cfg(feature = "research_budget_diagnostic")]
@@ -11413,6 +11440,9 @@ pub(crate) fn new_reference_pump_with_options(
                                                 );
                                             }
                                         }
+                                        state.recovery.packet_finalized(
+                                            state.packets_waiting_ack_tail, lost,
+                                        );
                                         rand_finalize_packet(
                                             state,
                                             state.packets_waiting_ack_tail,
@@ -12155,6 +12185,7 @@ fn drain_outage_until(
         }
         state.packets_waiting_ack_field[(bit / 64) as usize] &= !(1 << (bit % 64));
         drain_accepted_cc_events(state, buf);
+        state.recovery.packet_finalized(seq, lost);
         rand_finalize_packet(state, seq, lost);
         buf.fec_on_packet_finalized(seq, lost);
         state.packets_waiting_ack_tail += 1;
@@ -12171,6 +12202,7 @@ fn enter_outage(
     state.outage.pre_anchor_upps = state.congestion_event_rate_upps;
     state.outage.pre_startup_done = state.cc_startup_done;
     state.outage.enter(now, state.stats.cc_rate_upps.max(1));
+    state.recovery.application_activity();
     state.retire_local_plan();
     state.outage.max_probe_age_ns = OUTAGE_MIN_PROOF_AGE_NS.max(2 * state.RTT_mean as u64 * 100_000);
     for q in &mut buf.queues {
@@ -12200,6 +12232,7 @@ fn resume_outage(
         return;
     };
     let paused = now.saturating_sub(since);
+    state.recovery.application_activity();
     state.recovery.next_probe = now.saturating_add(crate::mtu_recovery::PERIOD);
     for q in &mut buf.queues {
         for retained in q.fec_retained.values_mut() {
@@ -12326,6 +12359,23 @@ fn prepare_connected_send_tick(
     buf.set_startup_geometry_guard(state.recovery.geometry_guard_active());
     let exposure = buf.exposure_snapshot(state.stats.cc_rate_upps, state.RTT_mean);
     buf.set_exposure(exposure);
+    if !generic_probe_idle(state, buf) {
+        state.recovery.application_activity();
+    }
+}
+// Generic flight, ACKs and keepalives must not keep an otherwise quiet peer
+// active. Retained application repair/codec work and size/outage recovery do.
+fn generic_probe_idle(state: &ConnectionStateConnected, buf: &SendQueues) -> bool {
+    state.outage.since_ns.is_none()
+        && state.packets_waiting_ack_tail >= state.application_send_frontier
+        && !buf.has_unsent_data()
+        && !buf.queues.iter().any(|q| {
+            q.fec_send_slot.is_some() || q.fec_suspended.is_some() || !q.fec_retained.is_empty()
+        })
+        && !state.recovery.assessment_unresolved()
+        && !state.recovery.geometry_guard_active()
+        && state.deferred_tu.is_none()
+        && state.tu_probe_sequence_number == u64::MAX
 }
 #[cfg(feature = "research_cohort_observer")]
 fn cohort_observation_of(
@@ -12501,6 +12551,10 @@ fn commit_connected_send(
     if kind.is_generic() {
         state.active_send_frontier = active_frontier;
     }
+    if kind == ConnectedSendKind::Data || target_is_copy(plaintext) {
+        state.application_send_frontier = state.send_sequence_number;
+        state.recovery.application_activity();
+    }
     state.recovery.sent(
         seq,
         len as u64,
@@ -12509,7 +12563,8 @@ fn commit_connected_send(
         kind.is_generic(),
     );
     if kind.is_generic() {
-        state.recovery.scheduled_probe_sent(sent, len as u64);
+        let idle = generic_probe_idle(state, buf);
+        state.recovery.scheduled_probe_sent(sent, len as u64, idle);
     }
     state.packet_since_last_print += 1;
     if kind == ConnectedSendKind::MtuProbe {
@@ -12540,7 +12595,7 @@ fn commit_connected_send(
         drain_outage_until(state, buf, until, sent, prefix, trace.as_deref_mut());
         state.outage.record_probe(seq, sent);
         if kind == ConnectedSendKind::Outage {
-            state.recovery.scheduled_probe_sent(sent, len as u64);
+            state.recovery.scheduled_probe_sent(sent, len as u64, false);
         }
         state.outage.probe_sent(sent);
     }
@@ -13332,6 +13387,199 @@ mod send_error_tests {
     const NOISE: u64 = CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b;
 
     #[test]
+    fn idle_tu_blackhole_recovers_without_application_traffic_rtt_matrix() {
+        for rtt in [10_000_000, 100_000_000, 500_000_000, 2_000_000_000] {
+          for idle_backoff in [false, true] {
+            let (mut state, mut buf) = idle_peer();
+            state.RTT_mean = (rtt / 100_000) as u16;
+            let mut now = 1_000_000_000_000;
+            // Reach steady healthy idle at the 5s cap with both estimators warm.
+            for seq in 0..64 {
+                let size = state.recovery.probe_size(state.current_tu);
+                state.recovery.sent(seq, size, now, false, true);
+                state.recovery.scheduled_probe_sent(now, size, true);
+                state.on_positive_receipt(seq, now + rtt);
+                state.loss_timer.observe(rtt);
+                now = state.recovery.next_probe.max(now + rtt + 1);
+            }
+            state.send_sequence_number = 64;
+            state.packets_waiting_ack_tail = 64;
+            state.recovery.next_probe = now;
+            let start = now;
+            // (nonce, send time, bytes, acknowledged, finalized)
+            let mut packets: Vec<(u64, u64, u64, bool, bool)> = Vec::new();
+            let mut downshift = None;
+            let mut first_failure = None;
+            let mut first_loss = None;
+            while now <= start + 60_000_000_000 {
+                for p in &mut packets {
+                    if p.2 == 512 && !p.3 && now >= p.1 + rtt {
+                        p.3 = true;
+                        if state.on_positive_receipt(p.0, now) {
+                            state.downshift_for_recovery(false, now);
+                            downshift = Some(now - start);
+                            break;
+                        }
+                    }
+                }
+                if downshift.is_some() { break; }
+                let timeout = state.loss_timer.timeout_ns(rtt,
+                    now.saturating_sub(state.last_ack_received_time), &crate::ship::CC);
+                // Same ordered native finalization threshold, no new health age.
+                for p in &mut packets {
+                    if p.4 { continue; }
+                    if p.3 || now.saturating_sub(p.1) >= timeout {
+                        if !p.3 { first_loss.get_or_insert(now); }
+                        state.recovery.packet_finalized(p.0, !p.3);
+                        p.4 = true;
+                        state.packets_waiting_ack_tail = p.0 + 1;
+                    } else { break; }
+                }
+                if now >= state.recovery.next_probe {
+                    let seq = state.send_sequence_number;
+                    let size = state.recovery.probe_size(state.current_tu);
+                    let kind = if size == 512 { ConnectedSendKind::Reachability }
+                        else { ConnectedSendKind::ReachabilityCurrent };
+                    send(&mut state, &mut buf, kind, now, None, &vec![0xff; size as usize - 6]);
+                    if size > 512 { first_failure.get_or_insert(now); }
+                    if !idle_backoff {
+                        state.recovery.scheduled_probe_sent(now, size, false);
+                    }
+                    packets.push((seq, now, size, false, false));
+                }
+                now += 1_000_000;
+            }
+            let elapsed = downshift.expect("no actual downshift");
+            println!("idle TU blackhole RTT={}ms backoff={} path={}ms failed_send={}ms loss_decision={}ms",
+                rtt / 1_000_000, idle_backoff, elapsed / 1_000_000,
+                (start + elapsed - first_failure.unwrap()) / 1_000_000,
+                (start + elapsed - first_loss.unwrap()) / 1_000_000);
+            assert_eq!(state.current_tu, 512, "RTT {rtt}: no actual downshift");
+            assert!(elapsed <= 30_000_000_000);
+          }
+        }
+    }
+
+    fn idle_peer() -> (ConnectionStateConnected, SendQueues) {
+        let mut state = connected();
+        state.current_tu = 1452;
+        state.recovery.startup_cancel();
+        (state, SendQueues::new(1, (100_000, 4096, 65536)))
+    }
+
+    fn idle_probe(state: &mut ConnectionStateConnected, buf: &mut SendQueues) -> u64 {
+        let now = state.recovery.next_probe;
+        let size = state.recovery.probe_size(state.current_tu);
+        let kind = if size == 512 { ConnectedSendKind::Reachability }
+            else { ConnectedSendKind::ReachabilityCurrent };
+        send(state, buf, kind, now, None, &vec![0xff; size as usize - 6]);
+        state.recovery.next_probe - now
+    }
+
+    #[test]
+    fn idle_generic_commits_back_off_despite_protocol_flight_and_keepalive_gate() {
+        let (mut state, mut buf) = idle_peer();
+        for delay in [250_000_000, 500_000_000, 1_000_000_000,
+            2_000_000_000, 4_000_000_000, 5_000_000_000, 5_000_000_000]
+        {
+            assert!(generic_probe_idle(&state, &buf));
+            assert_eq!(idle_probe(&mut state, &mut buf), delay);
+            // Generic send is processed before the strict >5s keepalive gate.
+            assert!(state.recovery.next_probe <= state.last_sent_data_packet + 5_000_000_000);
+        }
+        assert_eq!(state.application_send_frontier, 0);
+        assert!(state.packets_in_flight > 0);
+    }
+
+    #[test]
+    fn idle_ack_probe_and_keepalive_do_not_reset_but_data_send_does() {
+        let (mut state, mut buf) = idle_peer();
+        for _ in 0..6 { idle_probe(&mut state, &mut buf); }
+        let last = state.last_sent_data_packet;
+        send(&mut state, &mut buf, ConnectedSendKind::Ack, last + 1, None, &[]);
+        send(&mut state, &mut buf, ConnectedSendKind::Keepalive, last + 2, None, &[0xff; 1446]);
+        assert!(generic_probe_idle(&state, &buf));
+        assert_eq!(idle_probe(&mut state, &mut buf), 5_000_000_000);
+        let last = state.last_sent_data_packet;
+        send(&mut state, &mut buf, ConnectedSendKind::Data, last + 1, None, &[1, 0, 0]);
+        assert_eq!(state.recovery.next_probe, last + 250_000_000);
+        assert_eq!(state.application_send_frontier, state.send_sequence_number);
+        assert!(!generic_probe_idle(&state, &buf));
+        // Application flight keeps the ordinary cadence, not generic flight.
+        assert_eq!(idle_probe(&mut state, &mut buf), 250_000_000);
+        state.packets_waiting_ack_tail = state.send_sequence_number;
+        assert!(generic_probe_idle(&state, &buf));
+        assert_eq!(idle_probe(&mut state, &mut buf), 250_000_000);
+    }
+
+    #[test]
+    fn idle_receive_recognized_frames_reset_before_message_completion() {
+        for kind in 1..=6 {
+            let (mut state, mut buf) = idle_peer();
+            for _ in 0..6 { idle_probe(&mut state, &mut buf); }
+            let last = state.last_sent_data_packet;
+            // These are parser-valid kinds, including zero-length whole messages.
+            let len = match kind { 1 => 0, 2 | 3 => 12, 4 | 5 => 18, _ => 34 };
+            let mut payload = vec![0; 3 + len];
+            payload[0] = kind;
+            payload[1..3].copy_from_slice(&(len as u16).to_le_bytes());
+            let (frame, _) = read_frame(&payload).unwrap();
+            let stale = ReceiveIndex { floor: 1, ..Default::default() };
+            assert_eq!(state.admit_application_frame(&frame, &stale), kind == 1);
+            assert_eq!(state.recovery.next_probe, last + 250_000_000);
+            assert_eq!(idle_probe(&mut state, &mut buf), 250_000_000);
+        }
+        let (mut state, mut buf) = idle_peer();
+        for _ in 0..6 { idle_probe(&mut state, &mut buf); }
+        assert!(read_frame(&[255; 512]).is_none());
+        let (unknown, _) = read_frame(&[42, 0, 0]).unwrap();
+        state.observe_application_frame(&unknown);
+        assert_eq!(idle_probe(&mut state, &mut buf), 5_000_000_000);
+    }
+
+    #[test]
+    fn idle_pending_work_size_recovery_and_outage_keep_active_cadence() {
+        let (mut state, mut buf) = idle_peer();
+        buf.submit_messages(0, vec![b"pending".to_vec()]);
+        assert!(!generic_probe_idle(&state, &buf));
+        for _ in 0..8 { assert_eq!(idle_probe(&mut state, &mut buf), 250_000_000); }
+        let (mut state, mut buf) = idle_peer();
+        state.deferred_tu = Some(1204);
+        assert!(!generic_probe_idle(&state, &buf));
+        state.deferred_tu = None;
+        state.tu_probe_sequence_number = 0;
+        assert!(!generic_probe_idle(&state, &buf));
+        state.tu_probe_sequence_number = u64::MAX;
+        state.recovery = crate::mtu_recovery::Recovery::new_connection(1, 9216);
+        assert!(!generic_probe_idle(&state, &buf));
+        state.recovery.startup_cancel();
+        for _ in 0..6 { idle_probe(&mut state, &mut buf); }
+        let now = 100_000_000_000;
+        enter_outage(&mut state, &mut buf, now, 2, None);
+        assert!(!generic_probe_idle(&state, &buf));
+        // Even a resume before the first outage probe clears the old idle stage.
+        resume_outage(&mut state, &mut buf, &mut [], now + 1, None);
+        assert_eq!(state.recovery.next_probe, now + 1 + 250_000_000);
+        buf.submit_messages(0, vec![b"pending after resume".to_vec()]);
+        prepare_connected_send_tick(&mut state, &mut buf, now + 1);
+        state.observe_application_frame(&WireFrame::Whole(b"received after resume"));
+        assert_eq!(state.recovery.next_probe, now + 1 + 250_000_000);
+        assert_eq!(idle_probe(&mut state, &mut buf), 250_000_000);
+        enter_outage(&mut state, &mut buf, now + 1_000_000_000, 2, None);
+        assert_eq!(idle_probe(&mut state, &mut buf), 250_000_000);
+    }
+
+    #[test]
+    fn idle_tolerated_local_drop_consumes_backoff_slot() {
+        let (mut state, mut buf) = idle_peer();
+        for _ in 0..6 { idle_probe(&mut state, &mut buf); }
+        let now = state.recovery.next_probe;
+        send(&mut state, &mut buf, ConnectedSendKind::Reachability, now, Some(11), &[0xff; 506]);
+        assert_eq!(state.recovery.next_probe, now + 5_000_000_000);
+        assert_eq!(state.recovery.probe_size(state.current_tu), state.current_tu);
+    }
+
+    #[test]
     fn outage_shared_probe_schedule_and_alternation_for_120_seconds() {
         let base = 1_000_000_000_000;
         let mut state = connected();
@@ -13377,7 +13625,7 @@ mod send_error_tests {
                 let (mut state, mut peer_cipher) = profile(magic);
                 state.current_tu = 1452;
                 if previous_small {
-                    state.recovery.scheduled_probe_sent(base - 250_000_000, 512);
+                    state.recovery.scheduled_probe_sent(base - 250_000_000, 512, false);
                 }
                 let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
                 enter_outage(&mut state, &mut buf, base, 2, None);

@@ -2,6 +2,7 @@
 //! authenticated first-positive ACK admission.
 pub(crate) const SMALL: u64 = 512;
 pub(crate) const PERIOD: u64 = 250_000_000;
+const IDLE_MAX_PERIOD: u64 = 5_000_000_000;
 pub(crate) fn upward_retry_delay(failures: u64) -> u64 {
     (failures.min(11).pow(2) * PERIOD).clamp(500_000_000, 30_000_000_000)
 }
@@ -96,6 +97,8 @@ pub(crate) struct Recovery {
     generic_srtt: u64,
     generic_rttvar: u64,
     pub(crate) next_probe: u64,
+    last_probe: u64,
+    idle_probe_period: u64,
     probe_current: bool,
     pub(crate) upward_after: u64,
     recent_upper: u64,
@@ -149,6 +152,8 @@ impl Recovery {
             generic_srtt: 0,
             generic_rttvar: 0,
             next_probe: now,
+            last_probe: now,
+            idle_probe_period: PERIOD,
             probe_current: false,
             upward_after: 0,
             recent_upper: 0,
@@ -260,8 +265,31 @@ impl Recovery {
             SMALL
         }
     }
-    pub(crate) fn scheduled_probe_sent(&mut self, now: u64, bytes: u64) {
-        self.next_probe = now.saturating_add(PERIOD);
+    // App activity shortens a backed-off deadline from the last generic commit,
+    // not from "now": resumption never adds a new delay or an extra burst.
+    pub(crate) fn application_activity(&mut self) {
+        if self.idle_probe_period == PERIOD {
+            return;
+        }
+        self.idle_probe_period = PERIOD;
+        self.next_probe = self.next_probe.min(self.last_probe.saturating_add(PERIOD));
+    }
+    // A native finalized generic loss withdraws idle backoff. Do not invent
+    // a separate wall-clock health timeout: native RTT/loss rules own this.
+    pub(crate) fn packet_finalized(&mut self, sequence: u64, lost: bool) {
+        if lost && self.is_generic(sequence) {
+            self.application_activity();
+        }
+    }
+    pub(crate) fn scheduled_probe_sent(&mut self, now: u64, bytes: u64, idle: bool) {
+        if !idle {
+            self.application_activity();
+        }
+        self.last_probe = now;
+        self.next_probe = now.saturating_add(self.idle_probe_period);
+        if idle {
+            self.idle_probe_period = (self.idle_probe_period * 2).min(IDLE_MAX_PERIOD);
+        }
         self.probe_current = bytes == SMALL;
     }
     pub(crate) fn large_stalled(&self, now: u64) -> bool {
@@ -602,6 +630,76 @@ mod geometry_tests {
             r.refresh_startup(1204, SENT, 0, ACK + 40_000_000_000);
             assert!(!r.geometry_guard_active());
         }
+    }
+
+    #[test]
+    fn idle_probe_ladder_cap_and_alternation() {
+        let mut r = Recovery::new(1, 9216);
+        let mut now = 1;
+        for (i, delay) in [PERIOD, 500_000_000, 1_000_000_000, 2_000_000_000,
+            4_000_000_000, 5_000_000_000, 5_000_000_000, 5_000_000_000]
+            .into_iter().enumerate()
+        {
+            let size = r.probe_size(1452);
+            assert_eq!(size, if i % 2 == 0 { SMALL } else { 1452 });
+            r.scheduled_probe_sent(now, size, true);
+            assert_eq!(r.next_probe, now + delay);
+            now = r.next_probe;
+        }
+        // Clock overflow still saturates; no wraparound or unbounded stage.
+        r.scheduled_probe_sent(u64::MAX - 1, SMALL, true);
+        assert_eq!(r.next_probe, u64::MAX);
+    }
+
+    #[test]
+    fn idle_probe_receipts_do_not_reset_but_finalized_losses_do() {
+        let mut r = Recovery::new(1, 9216);
+        for _ in 0..6 { r.scheduled_probe_sent(r.next_probe, SMALL, true); }
+        let now = r.next_probe;
+        r.sent(7, 1452, now, false, true);
+        r.scheduled_probe_sent(now, 1452, true);
+        r.acknowledged(7, now + 20_000_000, 1452);
+        r.packet_finalized(7, false);
+        assert_eq!(r.next_probe, now + IDLE_MAX_PERIOD);
+        r.sent(8, SMALL, now + IDLE_MAX_PERIOD, false, true);
+        r.scheduled_probe_sent(now + IDLE_MAX_PERIOD, SMALL, true);
+        for _ in 0..4 { r.packet_finalized(8, true); }
+        assert_eq!(r.next_probe, now + IDLE_MAX_PERIOD + PERIOD);
+        r.scheduled_probe_sent(r.next_probe, 1452, true);
+        assert_eq!(r.idle_probe_period, 2 * PERIOD);
+    }
+
+    #[test]
+    fn idle_probe_activity_shortens_from_last_commit_not_activity_time() {
+        let mut r = Recovery::new(1, 9216);
+        for _ in 0..8 {
+            r.scheduled_probe_sent(r.next_probe, SMALL, true);
+        }
+        let last = r.last_probe;
+        r.application_activity();
+        assert_eq!(r.next_probe, last + PERIOD);
+        r.application_activity();
+        assert_eq!(r.next_probe, last + PERIOD);
+        r.scheduled_probe_sent(last + PERIOD, 1452, true);
+        assert_eq!(r.next_probe, last + 2 * PERIOD);
+    }
+
+    #[test]
+    fn active_generic_probes_retain_fixed_period_and_evidence_budget() {
+        let mut r = Recovery::new(1, 9216);
+        for _ in 0..20 {
+            let now = r.next_probe;
+            r.scheduled_probe_sent(now, r.probe_size(1452), false);
+            assert_eq!(r.next_probe, now + PERIOD);
+        }
+        let budget = r.stall_budget();
+        let progress = r.last_large_progress;
+        for _ in 0..8 {
+            r.scheduled_probe_sent(r.next_probe, SMALL, true);
+        }
+        assert_eq!(r.stall_budget(), budget);
+        assert_eq!(r.last_large_progress, progress);
+        assert!(r.large_stalled(progress + budget));
     }
 
     #[test]

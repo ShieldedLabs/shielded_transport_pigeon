@@ -2697,3 +2697,121 @@ fn local_service_public_startup_no_congestion_progress_resumes() {
     assert!(latest.cc_local_service_paused_ns >= limited.cc_local_service_paused_ns);
     eprintln!("LOCAL_SERVICE_NO_CUT limited={limited:?} resumed={latest:?}");
 }
+
+// Expensive real-time diagnostic, explicitly run when changing idle recovery.
+// Seed only the established/steady state; all subsequent sends, losses, ACKs,
+// outage decisions and TU changes go through Pump and actual loopback UDP.
+#[test]
+#[ignore = "real-time loopback RTT matrix; run explicitly"]
+fn idle_blackhole_full_pump_delayed_ack_matrix() {
+    for rtt_ms in [500u64, 2000, 4000] {
+      for blackhole in [false, true] {
+        let mut s = Server::new(16);
+        let port = s.addr.port();
+        let peer = address(&s.client, s.raw.local_addr().unwrap().port()).connection_key();
+        TU_ACK_RECEIVE_HOOKS.with(|hooks| hooks.borrow_mut().insert(port, Box::new(
+            move |connections, _, _| {
+                let c = connections.get_mut(&peer).unwrap();
+                let ConnectionState::Connected(state) = &mut c.connection_state else { panic!() };
+                let now = monotonic_clock_ns();
+                state.current_tu = 1452;
+                state.recovery = crate::mtu_recovery::Recovery::new_connection(now, 1452);
+                state.recovery.startup_cancel();
+                state.tu_assessment_settled = true;
+                state.tu_probe_sequence_number = u64::MAX;
+                state.deferred_tu = None;
+                state.RTT_mean = (rtt_ms * 10) as u16;
+                for seq in 0..64 {
+                    let sent = now - (64 - seq) * 5_000_000_000;
+                    let size = state.recovery.probe_size(1452);
+                    state.recovery.sent(seq, size, sent, false, true);
+                    state.recovery.scheduled_probe_sent(sent, size, true);
+                    state.recovery.acknowledged(seq, sent + rtt_ms * 1_000_000, 1452);
+                    state.loss_timer.observe(rtt_ms * 1_000_000);
+                }
+                state.recovery.scheduled_probe_sent(now, 512, true);
+                state.last_sent_data_packet = now;
+                state.last_ack_received_time = now;
+                state.outage.pending_since_ns = None;
+                state.send_sequence_number = 1000;
+                state.packets_waiting_ack_tail = 1000;
+                state.active_send_frontier = 1000;
+                state.application_send_frontier = 1000;
+                state.packets_waiting_ack_field.fill(0);
+                state.packets_in_flight = 0;
+            }
+        )));
+        drive(&mut s.pump, 1);
+        // Discard handshake-era output before starting the delayed wire.
+        let mut input = [0; 10000];
+        while s.raw.recv_from(&mut input).is_ok() {}
+        let mut plain = [0; 10000];
+        let mut output = [0; 10000];
+        let mut ack_nonce = crate::sequence::ACK_SPACE;
+        let mut pending = VecDeque::new();
+        let start = Instant::now();
+        let mut first_failed = None;
+        let mut first_outage = None;
+        let mut downshift = None;
+        let mut probes = 0;
+        let mut final_state = (1452, false);
+        while start.elapsed() < Duration::from_secs(if blackhole { 40 } else { 16 }) {
+            s.pump.run_for(Duration::from_millis(1));
+            while let Ok((n, _)) = s.raw.recv_from(&mut input) {
+                if n < 512 { continue; }
+                let wire = load_u32(&input[2..6]);
+                let seq = (wire & 0x7fff_ffff) as u64;
+                s.old.open(seq, wire >> 31, &input[..6], &input[6..n], &mut plain,
+                    monotonic_clock_ns()).unwrap();
+                probes += 1;
+                if blackhole && n > 512 {
+                    first_failed.get_or_insert(start.elapsed());
+                    continue;
+                }
+                let ack = crate::ack::BitmapAck {
+                    highest: seq, receipt_base: seq, sample_seq: seq,
+                    sample_udp_payload_bytes: n as u16, delay_us: 0,
+                    ce_count: 0, bitmap: [0; 15],
+                }.encode();
+                let mut cipher = Some(s.old.clone());
+                let len = seal_connected_packet(&mut cipher, load_u16(&s.client.public[..2]) << 1,
+                    ack_nonce, &ack, &mut output, monotonic_clock_ns()).unwrap();
+                s.old = cipher.unwrap();
+                ack_nonce += 1;
+                pending.push_back((Instant::now() + Duration::from_millis(rtt_ms), output[..len].to_vec()));
+            }
+            while pending.front().is_some_and(|(due, _)| *due <= Instant::now()) {
+                let (_, ack) = pending.pop_front().unwrap();
+                s.raw.send_to(&ack, s.addr).unwrap();
+            }
+            let snapshot = std::rc::Rc::new(std::cell::Cell::new(None));
+            let observed = snapshot.clone();
+            TU_ACK_RECEIVE_HOOKS.with(|hooks| hooks.borrow_mut().insert(port, Box::new(
+                move |connections, _, _| {
+                    let ConnectionState::Connected(state) = &connections[&peer].connection_state else { panic!() };
+                    observed.set(Some((state.current_tu, state.outage.since_ns.is_some())));
+                }
+            )));
+            drive(&mut s.pump, 1);
+            if let Some((tu, outage)) = snapshot.get() {
+                final_state = (tu, outage);
+                if outage { first_outage.get_or_insert(start.elapsed()); }
+                if tu == 512 {
+                    downshift.get_or_insert(start.elapsed());
+                    if start.elapsed() >= downshift.unwrap() + Duration::from_millis(rtt_ms + 100)
+                        && !outage { break; }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        eprintln!("IDLE_FULL_PUMP RTT={rtt_ms}ms blackhole={blackhole} probes={probes} first_failed={first_failed:?} outage={first_outage:?} downshift={downshift:?} final={final_state:?}");
+        if blackhole {
+            assert!(first_failed.is_some());
+            assert!(first_outage.is_some() || downshift.is_some(), "no native recovery action");
+            if rtt_ms == 500 { assert!(downshift.is_some(), "low-RTT TU recovery stalled"); }
+        } else {
+            assert_eq!(final_state.0, 1452);
+        }
+      }
+    }
+}
