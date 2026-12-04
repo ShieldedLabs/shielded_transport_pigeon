@@ -1173,7 +1173,19 @@ Default-on local size-recovery policy:
   >5 s keepalive gate are unchanged; due generic probes run before keepalives.
   Only an intentional whole-packet copy takes priority; send-ring capacity still
   applies. Pump wake deadlines include the generic probe and the upward hold.
-  No thread is created.
+  No thread is created. Unchanged outage thresholds and evidence rules do NOT
+  mean identical observed behavior: reduced idle traffic can increase native
+  outage frequency even on healthy long-RTT paths, and delay recovery after a
+  TU blackhole. In a two-native-Pump loopback test with a 4 s RTT, 60 s healthy
+  warmup and a one-direction >512-byte blackhole, downshift occurred 12.8 s after
+  the first lost full-size packet with fixed 250 ms probing versus 17.1 s with
+  idle backoff (a fixed-probe repeat took 12.4 s). In 60 s healthy controls,
+  per-peer outage counts were (0, 1) fixed versus (5, 5) backed off at 2 s RTT,
+  and (1, 1) versus (4, 4) at 4 s RTT; the initial fixed-probe 4 s run gave (3, 2).
+  These measurements depend on ACK batching, RTT variance, phase and scheduling;
+  they are not bounds. A raw immediate-ACK-generating peer with delayed ACK
+  delivery does not reproduce the native peer's RTT variance/evidence windows
+  and is only a component/wire diagnostic, not equivalent liveness coverage.
 - Feed only native authenticated, exact first-positive receipts into a bounded
   4096-entry nonce/size/send-time allocation: 3840 nonce-indexed metadata entries
   and a protected chronological 256-generic-probe ledger (64 seconds at four

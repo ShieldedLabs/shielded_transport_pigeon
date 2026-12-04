@@ -178,8 +178,15 @@ in [PROTOCOL.md](PROTOCOL.md).
   back off through 250 ms, 500 ms, 1 s, 2 s, 4 s to a 5 s cap; application
   activity resets the cadence. ACKs, probes and keepalives do not count as
   activity. Finalized generic-probe loss withdraws backoff using the existing
-  loss threshold. Startup, upward discovery and outage probing are unchanged. See
-  PROTOCOL.md for the exact rules.
+  loss threshold. Startup, upward discovery and outage probing rules/thresholds
+  are unchanged, but their observed timing is not: idle backoff can increase
+  outage frequency even on healthy long-RTT paths and delay blackhole recovery.
+  In a two-native-peer 4 s RTT loopback test, downshift took 12.8 s after the
+  first dropped full-size packet with fixed probing versus 17.1 s with backoff.
+  The 60 s healthy controls saw per-peer outage counts (0, 1) versus (5, 5) at
+  2 s RTT, and (1, 1) versus (4, 4) at 4 s RTT. These are phase- and scheduling-
+  sensitive fixture measurements, not latency bounds. See PROTOCOL.md for the
+  exact rules.
 - Receive resources are bounded. Data may be dropped under memory or ring pressure
   even if its packet was acknowledged.
 - Congestion control is rate-based with message-bound repair. Every sending

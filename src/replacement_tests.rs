@@ -2698,6 +2698,9 @@ fn local_service_public_startup_no_congestion_progress_resumes() {
     eprintln!("LOCAL_SERVICE_NO_CUT limited={limited:?} resumed={latest:?}");
 }
 
+#[path = "idle_two_peer_tests.rs"]
+mod idle_two_peer_tests;
+
 // Expensive real-time diagnostic, explicitly run when changing idle recovery.
 // Seed only the established/steady state; all subsequent sends, losses, ACKs,
 // outage decisions and TU changes go through Pump and actual loopback UDP.
@@ -2808,7 +2811,12 @@ fn idle_blackhole_full_pump_delayed_ack_matrix() {
         if blackhole {
             assert!(first_failed.is_some());
             assert!(first_outage.is_some() || downshift.is_some(), "no native recovery action");
-            if rtt_ms == 500 { assert!(downshift.is_some(), "low-RTT TU recovery stalled"); }
+            if rtt_ms <= 2000 {
+                assert!(downshift.is_some(), "TU recovery stalled at RTT {rtt_ms} ms");
+            }
+            // At 4 s this raw-ACK peer is diagnostic, not a recovery pass:
+            // it lacks native peer ACK batching/variance and can miss the
+            // bounded evidence window. The two-native-peer test covers liveness.
         } else {
             assert_eq!(final_state.0, 1452);
         }
