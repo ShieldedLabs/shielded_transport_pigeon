@@ -25,41 +25,214 @@ fn rate_cap_fair_level_splits_and_redistributes() {
     assert_eq!(fair_level(0, &mut []), 1);
 }
 
+/// 10 ms pump steps: `a` and `b` send `per_step` packets each step.
+fn steps(
+    total: &mut OutTotal,
+    now: &mut u64,
+    count: u64,
+    a: (&mut OutShare, &mut u64, u64),
+    b: (&mut OutShare, &mut u64, u64),
+) {
+    for _ in 0..count {
+        *now += 10 * MS;
+        *a.1 += a.2;
+        *b.1 += b.2;
+        total.update(Some(1000), *now, [(&mut *a.0, *a.1, false), (&mut *b.0, *b.1, false)].into_iter());
+    }
+}
+
 #[test]
-fn rate_cap_out_total_follows_held_flags_and_recent_use() {
+fn rate_cap_out_total_follows_waiting_demand_and_recent_use() {
     let mut total = OutTotal::default();
     let (mut a, mut b) = (OutShare::default(), OutShare::default());
     let (mut sent_a, mut sent_b) = (0u64, 0u64);
     assert_eq!(total.level_upps, u64::MAX);
     let mut now = 1_000 * MS;
-    // Both backlogged and held: half each within one 10 ms step.
-    (a.held, b.held) = (true, true);
-    total.update(Some(1000), now, [(&mut a, sent_a), (&mut b, sent_b)].into_iter());
+    // Both backlogged with fast congestion control: half each.
+    (a.want_upps, b.want_upps) = (5000 * M, 9000 * M);
+    steps(&mut total, &mut now, 12, (&mut a, &mut sent_a, 5), (&mut b, &mut sent_b, 5));
     assert_eq!(total.level_upps, 500 * M);
-    // B stops being held and sends 10 packets per 100 ms window (100 pps).
-    b.held = false;
-    for _ in 0..30 {
-        now += 10 * MS;
-        sent_a += 9;
-        sent_b += 1;
-        total.update(Some(1000), now, [(&mut a, sent_a), (&mut b, sent_b)].into_iter());
-    }
+    // B has no backlog and sends 10 packets per 100 ms window (100 pps).
+    b.want_upps = 0;
+    steps(&mut total, &mut now, 30, (&mut a, &mut sent_a, 9), (&mut b, &mut sent_b, 1));
     assert!((895 * M..=905 * M).contains(&total.level_upps), "{}", total.level_upps);
     // B goes idle: its share returns to A after two usage windows.
-    for _ in 0..25 {
-        now += 10 * MS;
-        sent_a += 9;
-        total.update(Some(1000), now, [(&mut a, sent_a), (&mut b, sent_b)].into_iter());
-    }
+    steps(&mut total, &mut now, 30, (&mut a, &mut sent_a, 10), (&mut b, &mut sent_b, 0));
     assert_eq!(total.level_upps, 1000 * M);
-    // B resumes with a backlog: held again, equal split at the next step.
-    b.held = true;
-    now += 10 * MS;
-    total.update(Some(1000), now, [(&mut a, sent_a), (&mut b, sent_b)].into_iter());
+    // B resumes with a backlog and a 500 pps congestion rate while A uses the
+    // whole total: B's claim counts at the next step, before it has sent.
+    b.want_upps = 500 * M;
+    steps(&mut total, &mut now, 1, (&mut a, &mut sent_a, 10), (&mut b, &mut sent_b, 0));
     assert_eq!(total.level_upps, 500 * M);
+    // A slower backlogged connection keeps its rate; the other gets the rest.
+    b.want_upps = 300 * M;
+    steps(&mut total, &mut now, 30, (&mut a, &mut sent_a, 7), (&mut b, &mut sent_b, 3));
+    assert_eq!(total.level_upps, 700 * M);
     // Removing the cap removes the level.
-    total.update(None, now, [(&mut a, sent_a), (&mut b, sent_b)].into_iter());
+    total.update(None, now, [(&mut a, sent_a, false), (&mut b, sent_b, false)].into_iter());
     assert_eq!(total.level_upps, u64::MAX);
+}
+
+#[test]
+fn rate_cap_out_total_starts_with_an_equal_split_and_no_old_usage() {
+    let mut total = OutTotal::default();
+    let (mut a, mut b) = (OutShare::default(), OutShare::default());
+    let (mut sent_a, mut sent_b) = (0u64, 0u64);
+    let mut now = 1_000 * MS;
+    // The cap appears while both send without a backlog: no usage is known yet,
+    // so each may take half until the first usage window has closed.
+    steps(&mut total, &mut now, 10, (&mut a, &mut sent_a, 8), (&mut b, &mut sent_b, 1));
+    assert_eq!(total.level_upps, 500 * M);
+    steps(&mut total, &mut now, 2, (&mut a, &mut sent_a, 8), (&mut b, &mut sent_b, 1));
+    assert!((895 * M..=905 * M).contains(&total.level_upps), "{}", total.level_upps);
+    // Cap lifted for a while (A keeps sending), then set again with A idle and
+    // B backlogged. A's usage from before and during the gap must not return.
+    total.update(None, now, [(&mut a, sent_a, false), (&mut b, sent_b, false)].into_iter());
+    sent_a += 50_000;
+    now += 5_000 * MS;
+    b.want_upps = u64::MAX;
+    steps(&mut total, &mut now, 10, (&mut a, &mut sent_a, 0), (&mut b, &mut sent_b, 5));
+    assert_eq!(total.level_upps, 500 * M, "first window: equal split");
+    steps(&mut total, &mut now, 2, (&mut a, &mut sent_a, 0), (&mut b, &mut sent_b, 10));
+    assert_eq!(total.level_upps, 1000 * M, "A sent nothing under the new cap");
+}
+
+#[test]
+fn rate_cap_out_total_unset_has_no_level_and_holds_nothing() {
+    let mut total = OutTotal::default();
+    let mut share = OutShare::default();
+    share.want_upps = u64::MAX;
+    for step in 0..500u64 {
+        total.update(None, step * 10 * MS, [(&mut share, step * 1000, false)].into_iter());
+        assert_eq!(total.level_upps, u64::MAX);
+    }
+    // With no level nothing compares above it, so no service can report a hold;
+    // an unheld connection's curve clock is left alone.
+    let mut state = held_fixture(false);
+    state.out_hold_pause(T + 60_000 * MS);
+    assert!(!state.out_share.held);
+    assert_eq!(state.congestion_event_time_ns, T);
+    assert_eq!(state.stats.cc_out_total_paused_ns, 0);
+}
+
+const T: u64 = 10_000 * MS;
+/// An established connection at 1000 pps whose curve started at `T`.
+fn held_fixture(held: bool) -> ConnectionStateConnected {
+    let ConnectionState::Connected(mut state) =
+        new_connection_state_connected(None, CONNECT_MAGIC1_PLAIN_TEXT, 1, T)
+    else {
+        unreachable!()
+    };
+    state.RTT_mean = 500;
+    state.congestion_event_time_ns = T;
+    state.cc_startup_done = true;
+    state.startup.pacing.startup_packets = 0;
+    state.stats.cc_rate_upps = 1000 * M;
+    state.out_hold_set(held, if held { u64::MAX } else { 0 }, T);
+    state
+}
+
+#[test]
+fn rate_cap_out_total_hold_freezes_the_curve_clock() {
+    let cc = crate::ship::CC;
+    let k = cc.recovery_rtts * 50 * MS;
+    let rate = |state: &ConnectionStateConnected, now: u64| {
+        state_rate(state, now - state.congestion_event_time_ns, k, &cc).0
+    };
+    let start = T + 1_000 * MS;
+    let mut free = held_fixture(false);
+    let mut held = held_fixture(false);
+    let before = rate(&held, start);
+    held.out_hold_set(true, u64::MAX, start);
+    // Sixty seconds held, serviced every 10 ms.
+    for step in 1..=6_000u64 {
+        free.out_hold_pause(start + step * 10 * MS);
+        held.out_hold_pause(start + step * 10 * MS);
+    }
+    let end = start + 60_000 * MS;
+    assert!(rate(&free, end) > before, "an unheld curve grows with time");
+    assert_eq!(rate(&held, end), before, "a held curve does not");
+    assert_eq!(held.congestion_event_time_ns, T + 60_000 * MS);
+    assert_eq!(held.stats.cc_out_total_paused_ns, 60_000 * MS);
+    // Released: the clock runs again from where it stopped.
+    held.out_hold_set(false, 0, end);
+    held.out_hold_pause(end + 1_000 * MS);
+    assert_eq!(held.congestion_event_time_ns, T + 60_000 * MS);
+    assert!(rate(&held, end + 1_000 * MS) > before);
+}
+
+#[test]
+fn rate_cap_out_total_hold_freezes_startup_progress() {
+    let startup = |held: bool| {
+        let mut state = held_fixture(held);
+        state.cc_startup_done = false;
+        state.startup = crate::startup::Startup::new(T, 131_072_000, None);
+        state.startup_sample(50 * MS, T);
+        state.congestion_event_rate_upps = 1000 * M;
+        state.startup.seed_ubps = 1000 * M * network_charge(state.current_tu);
+        // Sixty seconds of ACKs, 10 ms apart, each with ample delivery.
+        for step in 1..=6_000u64 {
+            state.startup_delivered(T + step * 10 * MS, u64::MAX);
+        }
+        state.startup.progress_ns
+    };
+    assert!(startup(false) >= 1_000 * MS, "unheld startup progresses with delivery");
+    assert_eq!(startup(true), 0, "held startup does not");
+}
+
+#[test]
+fn rate_cap_out_total_hold_and_local_service_exclude_an_interval_once() {
+    // Held from T; the curve started ten seconds earlier, so no clamp hides a
+    // double exclusion.
+    let mut state = held_fixture(true);
+    state.congestion_event_time_ns = T - 10_000 * MS;
+    // The pump is also 100 ms late: local service slides 96 ms of that span.
+    local_service_obligation(&mut state, T, 1, true, MS);
+    service_connection(&mut state, T + 100 * MS, 2, T + 100 * MS);
+    assert_eq!(state.stats.cc_local_service_paused_ns, 96 * MS);
+    assert_eq!(state.congestion_event_time_ns, T - 10_000 * MS + 96 * MS);
+    state.out_hold_pause(T + 100 * MS);
+    assert_eq!(state.congestion_event_time_ns, T - 10_000 * MS + 100 * MS, "100 ms, not 196");
+    assert_eq!(state.stats.cc_out_total_paused_ns, 4 * MS);
+    // Repeating the observation excludes nothing more.
+    state.out_hold_pause(T + 100 * MS);
+    assert_eq!(state.congestion_event_time_ns, T - 10_000 * MS + 100 * MS);
+    // The same lateness on a connection the cap does not hold is local only.
+    let mut state = held_fixture(false);
+    state.congestion_event_time_ns = T - 10_000 * MS;
+    local_service_obligation(&mut state, T, 1, true, MS);
+    service_connection(&mut state, T + 100 * MS, 2, T + 100 * MS);
+    state.out_hold_pause(T + 100 * MS);
+    assert_eq!(state.congestion_event_time_ns, T - 10_000 * MS + 96 * MS);
+}
+
+#[test]
+fn rate_cap_out_total_outage_releases_the_hold_and_the_share() {
+    // A is held by the cap when its path fails.
+    let mut a = held_fixture(true);
+    let mut buf = SendQueues::new(1, (100_000, 4096, 65536));
+    enter_outage(&mut a, &mut buf, T + 50 * MS, 2, None);
+    assert!(a.outage.since_ns.is_some());
+    assert!(!a.out_share.held, "an outage is not a hold by the cap");
+    assert_eq!(a.out_share.want_upps, 0);
+    // The level ignores a connection in an outage even if its share still says
+    // held (the service path returns before it could clear it): B gets it all,
+    // from the first window on.
+    let mut total = OutTotal::default();
+    let (mut stale, mut b) = (OutShare::default(), OutShare::default());
+    (stale.held, stale.want_upps, b.want_upps) = (true, u64::MAX, u64::MAX);
+    let mut now = 1_000 * MS;
+    for step in 0..30u64 {
+        now += 10 * MS;
+        total.update(Some(1000), now, [(&mut stale, 7, true), (&mut b, step * 10, false)].into_iter());
+        assert_eq!(total.level_upps, 1000 * M, "step {step}");
+        assert!(!stale.held);
+    }
+    // Back from the outage with a backlog: an equal split again.
+    stale.want_upps = u64::MAX;
+    now += 10 * MS;
+    total.update(Some(1000), now, [(&mut stale, 7, false), (&mut b, 300, false)].into_iter());
+    assert_eq!(total.level_upps, 500 * M);
 }
 
 #[test]
@@ -335,6 +508,10 @@ fn rate_cap_in_per_connection_limits_received_rate() {
     assert!((CAP * 6 / 10..=CAP * 11 / 10).contains(&rate), "received {rate} pps, cap {CAP}");
     assert!(net.received_bytes[receiver] > bytes);
     assert_eq!(net.stats(receiver, from_sender).rx_app_overload_ce_marks, 0);
+    // No outgoing total anywhere: nothing was ever held by one.
+    let sent = net.stats(sender, to_receiver);
+    assert!(!sent.cc_out_total_limited);
+    assert_eq!(sent.cc_out_total_paused_ns, 0);
     assert_eq!(net.disconnects, 0);
 }
 
@@ -417,14 +594,22 @@ fn rate_cap_out_total_is_split_between_busy_connections_and_returned_by_an_idle_
     // Both backlogged: an equal share each, together within the total.
     net.feeds.extend([(source, first), (source, second)]);
     net.run(1_500);
+    let held = [net.stats(source, first), net.stats(source, second)];
     let rates = net.rates(2_500, &both);
     assert!(rates[0] + rates[1] <= CAP * 11 / 10, "sent {rates:?} pps, total cap {CAP}");
     assert!(
         rates.iter().all(|rate| (CAP * 3 / 10..=CAP * 6 / 10).contains(rate)),
         "sent {rates:?} pps, total cap {CAP}"
     );
-    assert!(net.stats(source, first).cc_out_total_limited);
-    assert!(net.stats(source, second).cc_out_total_limited);
+    // Held for those 2.5 s: that time is neither startup progress nor curve time.
+    for (before, peer) in held.iter().zip([first, second]) {
+        let after = net.stats(source, peer);
+        assert!(before.cc_out_total_limited && after.cc_out_total_limited);
+        let startup = after.startup_active_time_ns - before.startup_active_time_ns;
+        let paused = after.cc_out_total_paused_ns - before.cc_out_total_paused_ns;
+        assert!(startup <= MS, "startup progressed {startup} ns while held");
+        assert!(paused >= 2_250 * MS, "only {paused} ns of 2.5 s held were excluded");
+    }
     // One goes idle: the other gets the whole total.
     net.feeds.pop();
     net.run(1_500);

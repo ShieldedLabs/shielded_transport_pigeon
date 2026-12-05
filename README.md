@@ -142,10 +142,15 @@ The existing `max_pps` constructor argument is the outgoing per-connection cap;
 if both are set the lower one applies. `try_set_rate_limits` replaces all four
 `RateLimits` values at once and never lifts a constructor `max_pps`.
 
-- **Outgoing** caps bound data pacing exactly. The total is shared: connections
-  with data waiting get equal shares, and what an idle or slower connection does
-  not use goes to the others within about 0.2 s. A connection held back by the
-  total is not treated as network-limited; `cc_out_total_limited` reports it.
+- **Outgoing** caps bound data pacing. The per-connection cap is exact. The
+  total is shared: connections with data waiting get equal shares, and what an
+  idle or slower connection does not use goes to the others within about 0.2 s.
+  The shares are recomputed every 10 ms, so the sum can exceed the total for
+  that long when a connection with queued data starts or resumes, and for up to
+  about 0.1 s while a connection that never queues data speeds up. A connection
+  held back by the total is not treated as network-limited:
+  `cc_out_total_limited` reports it and `cc_out_total_paused_ns` the time
+  excluded from its congestion-control clocks.
 - **Incoming** caps are advisory. STP cannot stop a peer from sending, so data
   packets over a cap are still delivered but reported to the peer as congestion
   (ECN CE), the same back-pressure a full receive ring uses, and its congestion

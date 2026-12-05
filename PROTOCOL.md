@@ -589,7 +589,9 @@ An optional local **receive packet-rate cap** (per association, for the whole
 endpoint, or both) is a further source of the same signal and needs no wire
 field. Every admitted packet that carries frames takes one credit from each
 configured meter; padding-only keepalives and probes, ACKs and handshakes are
-never metered. A packet that arrives without a whole credit counts as CE
+never metered, and neither is a memory-erased packet (one refused under the
+local resource budget: it is not acknowledged as received, so it takes no
+credit and is never marked). A packet that arrives without a whole credit counts as CE
 exactly like a packet received while the ring is full, with the same
 once-per-unique-packet rule. A meter refills at the cap, holds at most
 max(10 ms of the cap, 4 packets) of credit and lets at most max(100 ms of the
@@ -1611,21 +1613,29 @@ literals.
   (micro-packets/s) that bounds every association alike:
   `rate = min(curve, max_pps, L)`, then the delivery ceiling. At most every
   10 ms L is set to the max-min fair level, the largest L with
-  `sum(min(demand, L)) <= total`. An association with data waiting whose rate L
-  holds down demands everything; any other one demands only what it actually
-  sent (the larger of its last two 100 ms windows). Busy associations therefore
-  get equal shares, an idle or slower one keeps what it uses, and the remainder
-  is redistributed. While an association is held (data waiting, and L rather
+  `sum(min(demand, L)) <= total`. An association's demand is what it recently
+  sent (the larger of its last two 100 ms windows) and, while it has data
+  waiting, at least the rate it would have without L. Busy associations
+  therefore get equal shares, a slower one keeps its own rate, an idle one
+  keeps what it uses, and the remainder is redistributed; a share reserved for
+  an association with data waiting is not lent out while something else (its
+  in-flight limit, say) keeps it below its rate. An association in an outage
+  paces no DATA and demands nothing. Until the first usage window after the
+  cap appears has closed, L is the equal split total/n, the only level that
+  cannot exceed the total without usage evidence, and usage from before the
+  cap is not counted. While an association is held (data waiting, and L rather
   than the curve or the delivery ceiling is what binds), that time is excluded
   from its curve clock and from startup progress, like locally forfeited
-  service time: the cap is neither evidence of network capacity nor time in
-  which a hidden curve grows, and when L rises the association resumes from the
-  rate it had reached. A congestion event still anchors at
-  min(curve, actual rate). The total bounds DATA pacing exactly as `max_pps`
-  does (maintenance stays live and accrues the same bounded debt), keeps the
-  one-micro-packet/s floor at zero, and is enforced on the 10 ms / 100 ms
-  timescale above: an association that becomes active is bounded by the current
-  L at once, and the sum can exceed the total until the next update.
+  service time and never twice for an interval both cover
+  (`cc_out_total_paused_ns`): the cap is neither evidence of network capacity
+  nor time in which a hidden curve grows, and when L rises the association
+  resumes from the rate it had reached. A congestion event still anchors at
+  min(curve, actual rate). The total bounds DATA pacing as `max_pps` does
+  (maintenance stays live and accrues the same bounded debt) and keeps the
+  one-micro-packet/s floor at zero. Every association is bounded by the current
+  L at all times, so the sum can exceed the total only until the next update
+  (10 ms) after an association with data waiting starts or resumes, and for up
+  to one usage window while one that never queues data speeds up.
 - Accepted loss/CE backs off one **active R0** before handing off to the
   existing normal controller and its actual-rate bound. **Only while startup is
   active**, an accepted loss or CE event additionally bounds the discovered rate

@@ -6470,6 +6470,9 @@ pub struct ConnectionStats {
     /// Data is waiting and the pump-wide outgoing cap (`RateLimits::out_total`)
     /// sets this connection's rate; its curve and startup clocks are paused.
     pub cc_out_total_limited: bool,
+    /// Cumulative curve time excluded while the pump-wide outgoing cap held this
+    /// connection. Zero without `RateLimits::out_total`.
+    pub cc_out_total_paused_ns: u64,
     /// Last owner-assessed eligible-service limitation, not inferred at snapshot time.
     pub cc_local_service_limited: bool,
     /// Last assessed reason bits: WORK=1, LATE_CALL=4 (or zero; bit 2 is retired).
@@ -10832,10 +10835,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.stats.rtt_us,
                                             buf_len,
                                         );
-                                        if unique && app_full && !ecn_marked {
-                                            state.stats.rx_app_overload_ce_marks += 1;
-                                        } else if unique && over_cap && !ecn_marked {
-                                            state.stats.rx_rate_cap_ce_marks += 1;
+                                        if unique && !ecn_marked {
+                                            state.stats.rx_app_overload_ce_marks += app_full as u64;
+                                            state.stats.rx_rate_cap_ce_marks += over_cap as u64;
                                         }
                                     }
                                 }
@@ -10991,9 +10993,11 @@ pub(crate) fn new_reference_pump_with_options(
                         current_time_now_ns,
                         connections_map.values_mut().filter_map(|conn| {
                             match &mut conn.connection_state {
-                                ConnectionState::Connected(c) => {
-                                    Some((&mut c.out_share, c.send_sequence_number))
-                                }
+                                ConnectionState::Connected(c) => Some((
+                                    &mut c.out_share,
+                                    c.send_sequence_number,
+                                    c.outage.since_ns.is_some(),
+                                )),
                                 _ => None,
                             }
                         }),
@@ -11297,18 +11301,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.reset_local_guard(current_time_now_ns);
                                     }
                                     state.anchor_paused(current_time_now_ns);
-                                    if state.out_share.held {
-                                        // Time held by the pump-wide outgoing cap is not
-                                        // curve time (compare local_service).
-                                        state.congestion_event_time_ns = state
-                                            .congestion_event_time_ns
-                                            .saturating_add(
-                                                current_time_now_ns
-                                                    .saturating_sub(state.out_share.held_ns),
-                                            )
-                                            .min(current_time_now_ns);
-                                        state.out_share.held_ns = current_time_now_ns;
-                                    }
+                                    state.out_hold_pause(current_time_now_ns);
                                     update_connection_rtt(state, current_time_now_ns, &cc);
                                     // Seals happen during packet building, before the send commits.
                                     // Use this tick's RTT, but leave existing expiry snapshots fixed.
@@ -11564,8 +11557,10 @@ pub(crate) fn new_reference_pump_with_options(
                                     // Pump-wide outgoing cap: the shared level bounds the
                                     // rate like `max_pps`. `out_held`: the level, not the
                                     // curve or delivery evidence, is what binds.
-                                    let out_held = state.delivery_growth.bound(allowed_bandwidth_upps)
-                                        > out_total.level_upps;
+                                    let out_want = state.delivery_growth.bound(allowed_bandwidth_upps);
+                                    let out_held = allowed_bandwidth_upps > out_total.level_upps
+                                        && state.delivery_growth.bound(out_total.level_upps)
+                                            == out_total.level_upps;
                                     let allowed_bandwidth_upps = state
                                         .delivery_growth
                                         .limit(allowed_bandwidth_upps.min(out_total.level_upps));
@@ -11768,8 +11763,11 @@ pub(crate) fn new_reference_pump_with_options(
                                         .has_unsent_data();
                                     let observed_ns = monotonic_clock_ns();
                                     update_app_limit(state, current_time_now_ns, has_data);
-                                    state.out_share.held = has_data && out_held;
-                                    state.out_share.held_ns = current_time_now_ns;
+                                    state.out_hold_set(
+                                        has_data && out_held,
+                                        if has_data { out_want } else { 0 },
+                                        current_time_now_ns,
+                                    );
                                     let eligible = local_service_has_work(has_data, attempted_fill, unreliable_payload_size)
                                         && state.outage.since_ns.is_none()
                                         && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
@@ -12284,6 +12282,9 @@ fn enter_outage(
     state.outage.pre_anchor_upps = state.congestion_event_rate_upps;
     state.outage.pre_startup_done = state.cc_startup_done;
     state.outage.enter(now, state.stats.cc_rate_upps.max(1));
+    // No DATA is paced in an outage: nothing is held by, or claimed from, the
+    // pump-wide outgoing cap (the service path returns before it would say so).
+    state.out_hold_set(false, 0, now);
     state.recovery.application_activity();
     state.retire_local_plan();
     state.outage.max_probe_age_ns = OUTAGE_MIN_PROOF_AGE_NS.max(2 * state.RTT_mean as u64 * 100_000);

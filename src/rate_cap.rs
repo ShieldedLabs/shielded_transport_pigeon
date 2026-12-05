@@ -82,10 +82,20 @@ pub(crate) struct OutShare {
     /// rate at the last service: the curve and startup clocks are paused.
     pub held: bool,
     pub held_ns: u64,
+    /// Local-service curve slide already applied at `held_ns`.
+    pub local_shift_ns: u64,
+    /// With data waiting: the rate congestion control and `max_pps` would allow
+    /// without the shared level. Zero with nothing waiting.
+    pub want_upps: u64,
     mark: u64,
     used_upps: [u64; 2],
 }
 impl OutShare {
+    /// The cap appeared: usage is counted from `sequence`, with none known yet.
+    fn start(&mut self, sequence: u64) {
+        self.mark = sequence;
+        self.used_upps = [0; 2];
+    }
     /// Closes a usage window: `sequence` counts this connection's sent packets.
     fn roll(&mut self, sequence: u64, elapsed_ns: u64) {
         let sent = sequence.saturating_sub(self.mark);
@@ -94,14 +104,10 @@ impl OutShare {
             .min(u64::MAX as u128) as u64;
         self.used_upps = [rate, self.used_upps[0]];
     }
-    /// A held connection takes whatever the level gives; any other one claims
-    /// only what it recently sent (the larger of the last two windows).
+    /// What the connection may send without the level, if it has data waiting,
+    /// and at least what it recently sent (the larger of the last two windows).
     fn demand(&self) -> u64 {
-        if self.held {
-            u64::MAX
-        } else {
-            self.used_upps[0].max(self.used_upps[1])
-        }
+        self.want_upps.max(self.used_upps[0]).max(self.used_upps[1])
     }
 }
 
@@ -111,7 +117,10 @@ impl OutShare {
 pub(crate) struct OutTotal {
     pub level_upps: u64,
     next_ns: u64,
+    /// Start of the open usage window; zero while there is no cap.
     window_ns: u64,
+    /// A usage window has closed since the cap appeared.
+    measured: bool,
     demands: Vec<u64>,
 }
 impl Default for OutTotal {
@@ -120,45 +129,59 @@ impl Default for OutTotal {
             level_upps: u64::MAX,
             next_ns: 0,
             window_ns: 0,
+            measured: false,
             demands: Vec::new(),
         }
     }
 }
 impl OutTotal {
     /// Recomputes the level at most every 10 ms from each connection's
-    /// `(share, sent packet count)`; usage windows close every 100 ms.
+    /// `(share, sent packet count, in outage)`; usage windows close every
+    /// 100 ms. A connection in an outage sends no DATA: it claims nothing.
     pub fn update<'a>(
         &mut self,
         total_pps: Option<u64>,
         now: u64,
-        connections: impl Iterator<Item = (&'a mut OutShare, u64)>,
+        connections: impl Iterator<Item = (&'a mut OutShare, u64, bool)>,
     ) {
         let Some(total) = total_pps else {
-            *self = Self::default();
+            if self.window_ns != 0 {
+                *self = Self::default();
+            }
             return;
         };
         if now < self.next_ns {
             return;
         }
         self.next_ns = now.saturating_add(OUT_WINDOW_NS / 10);
-        // The first window after the cap appears only sets the marks.
-        let elapsed = if self.window_ns == 0 {
-            u64::MAX
-        } else {
-            now.saturating_sub(self.window_ns)
-        };
-        let roll = elapsed >= OUT_WINDOW_NS;
-        if roll {
+        let first = self.window_ns == 0;
+        let elapsed = now.saturating_sub(self.window_ns);
+        let roll = !first && elapsed >= OUT_WINDOW_NS;
+        if first || roll {
             self.window_ns = now.max(1);
+            self.measured = roll;
         }
         self.demands.clear();
-        for (share, sequence) in connections {
-            if roll {
+        for (share, sequence, outage) in connections {
+            if first {
+                share.start(sequence);
+            } else if roll {
                 share.roll(sequence, elapsed);
             }
-            self.demands.push(share.demand());
+            if outage {
+                (share.held, share.want_upps) = (false, 0);
+            } else {
+                self.demands.push(share.demand());
+            }
         }
-        self.level_upps = fair_level(total.saturating_mul(1_000_000), &mut self.demands);
+        let total = total.saturating_mul(1_000_000);
+        self.level_upps = if self.measured {
+            fair_level(total, &mut self.demands)
+        } else {
+            // No usage is known in the first window: an equal split is the
+            // only level that cannot exceed the total.
+            (total / (self.demands.len() as u64).max(1)).max(1)
+        };
     }
 }
 
