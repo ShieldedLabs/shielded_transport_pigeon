@@ -6088,6 +6088,7 @@ pub struct ConnectionStateConnected {
     startup: crate::startup::Startup,
     delay: DelayResponse,
     regrowth: Regrowth,
+    ack_capacity: AckCapacity,
     pub send_time_band: [u64; 1024],
     pub send_time_band_head_index: u64,
     pub RTT_sample_sums: [u32; 16],
@@ -6273,6 +6274,7 @@ impl ConnectionStateConnected {
             self.stats.cc_rate_upps = rate_mul_div(self.stats.cc_rate_upps, old, charge).max(1);
         }
         self.delay.rescale(old, charge);
+        self.ack_capacity.rescale(old, charge);
         let d = &mut self.delivery_growth;
         d.last_rate_upps = rate_mul_div(d.last_rate_upps, old, charge).max(1);
         d.fresh =
@@ -6321,6 +6323,7 @@ pub fn new_connection_state_connected(
         ),
         delay: DelayResponse::default(),
         regrowth: Regrowth::default(),
+        ack_capacity: AckCapacity::default(),
         send_time_band: [0; 1024],
         send_time_band_head_index: 0,
         RTT_sample_sums: [0; 16],
@@ -10148,6 +10151,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         if ack_latency_ns != 0 {
                                             state.loss_timer.observe(ack_latency_ns);
                                         }
+                                        state.ack_capacity.acknowledged(timestamp_ns, newly_acked_data);
                                         state.delivery_growth.acknowledged_samples(
                                             timestamp_ns,
                                             (newly_acked_data, delivery_latency_ns),
@@ -13238,6 +13242,10 @@ fn apply_loss_congestion(
     if state.startup_active() {
         discovered = discovered.min(state.delivery_growth.ceiling());
     }
+    // The send rate can stand above what the path delivered: the anchor is at most the acknowledged rate.
+    if let Some(capacity) = state.ack_capacity.capacity_upps() {
+        discovered = discovered.min(capacity);
+    }
     state.delay.loss_event(current_time_now_ns);
     state.regrowth_loss_event(current_time_now_ns);
     // In COMPETE the event cuts the Cubic window instead; the rate recorded below is the rate at the event.
@@ -13349,6 +13357,9 @@ use delay_response::*;
 #[path = "regrowth.rs"]
 mod regrowth;
 use regrowth::*;
+#[path = "ack_capacity.rs"]
+mod ack_capacity;
+use ack_capacity::*;
 #[path = "local_service.rs"]
 mod local_service;
 use local_service::*;
