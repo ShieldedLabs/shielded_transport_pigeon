@@ -297,14 +297,15 @@ fn rate_cap_receive_meter_marks_while_over_and_until_repaid() {
     assert!(cap.admit(u64::MAX, u64::MAX));
 }
 
-/// A UDP hop in front of `target_port` that delays each datagram by 10 ms, so the
-/// path has a real RTT (20 ms). On bare loopback a paced flow has one packet in
-/// flight and the sender regrows from a CE cut before its next packet.
+/// A UDP hop in front of `target_port` that delays each datagram by `delay`
+/// (10 ms unless a test sets `Net::hop_delay`), so the path has a real RTT
+/// (20 ms). On bare loopback a paced flow has one packet in flight and the
+/// sender regrows from a CE cut before its next packet.
 fn delayed_hop(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     target_port: u16,
+    delay: Duration,
 ) -> (u16, std::thread::JoinHandle<()>) {
-    let delay = Duration::from_millis(10);
     let near = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let far = std::net::UdpSocket::bind("[::1]:0").unwrap();
     near.set_nonblocking(true).unwrap();
@@ -352,6 +353,7 @@ struct Net {
     connected: Vec<(usize, ConnectionKey)>,
     received_bytes: Vec<u64>,
     disconnects: usize,
+    hop_delay: Duration,
 }
 impl Drop for Net {
     fn drop(&mut self) {
@@ -372,6 +374,7 @@ impl Net {
             connected: Vec::new(),
             received_bytes: Vec::new(),
             disconnects: 0,
+            hop_delay: Duration::from_millis(10),
         }
     }
     fn node(&mut self, max_pps: Option<u64>, rate_limits: RateLimits) -> (usize, STPAddress) {
@@ -427,7 +430,7 @@ impl Net {
     }
     /// Connects `from` to `to` through a delayed hop; returns each side's key for the other.
     fn connect(&mut self, from: usize, to: usize, mut address: STPAddress) -> (ConnectionKey, ConnectionKey) {
-        let (port, thread) = delayed_hop(self.stop.clone(), address.port);
+        let (port, thread) = delayed_hop(self.stop.clone(), address.port, self.hop_delay);
         self.threads.push(thread);
         address.port = port;
         let forward = address.connection_key();
@@ -651,5 +654,46 @@ fn rate_cap_out_per_connection_max_pps_is_per_connection_not_shared() {
     net.run(300);
     let rates = net.rates(1_500, &[(source, first, SENT), (source, second, SENT)]);
     assert!(rates.iter().all(|rate| *rate <= CAP * 11 / 10), "sent {rates:?} pps, cap {CAP}");
+    assert_eq!(net.disconnects, 0);
+}
+
+/// A short path, about 2 ms RTT: at these rates the receiver's ACKs are
+/// timer-driven and come several RTTs apart.
+fn short_path() -> Net {
+    let mut net = Net::new();
+    net.hop_delay = Duration::from_micros(500);
+    net
+}
+
+#[test]
+fn rate_cap_out_per_connection_is_reached_on_a_short_path() {
+    const CAP: u64 = 250;
+    let mut net = short_path();
+    let (source, _) =
+        net.node(None, RateLimits { out_per_connection: Some(CAP), ..Default::default() });
+    let (_, address) = net.node(None, RateLimits::default());
+    let (peer, _) = net.connect(source, 1, address);
+    net.feeds.push((source, peer));
+    net.run(1_500);
+    let rate = net.rates(3_000, &[(source, peer, SENT)])[0];
+    // The in-flight allowance covers the peer's ACK delay, not only the RTT:
+    // the sender is paced by its cap, not clocked by delayed ACKs.
+    assert!((CAP * 8 / 10..=CAP * 11 / 10).contains(&rate), "sent {rate} pps, cap {CAP}");
+    assert_eq!(net.disconnects, 0);
+}
+
+#[test]
+fn rate_cap_in_per_connection_is_reached_on_a_short_path() {
+    // The sender has no cap of its own; the receiver's marks keep its rate low.
+    const CAP: u64 = 300;
+    let mut net = short_path();
+    let (sender, _) = net.node(None, RateLimits::default());
+    let (receiver, address) =
+        net.node(None, RateLimits { in_per_connection: Some(CAP), ..Default::default() });
+    let (to_receiver, from_sender) = net.connect(sender, receiver, address);
+    net.feeds.push((sender, to_receiver));
+    net.run(2_000);
+    let rate = net.rates(3_000, &[(receiver, from_sender, RECEIVED)])[0];
+    assert!((CAP * 7 / 10..=CAP * 11 / 10).contains(&rate), "received {rate} pps, cap {CAP}");
     assert_eq!(net.disconnects, 0);
 }

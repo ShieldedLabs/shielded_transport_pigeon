@@ -10250,7 +10250,15 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.RTT_sample_cursor += 1;
                                             let n = (state.RTT_sample_cursor as usize).min(16);
                                             if n >= 2 {
-                                                let clamp_ns = state.RTT_mean as u64 * 200_000;
+                                                // A gap up to the peer's ACK delay is its
+                                                // ACK pacing whatever the RTT: below
+                                                // every_packets per max_delay its ACKs are
+                                                // timer-driven. Clamped at 2 RTT alone, a
+                                                // slow sender on a short path was allowed
+                                                // one or two packets in flight per delayed
+                                                // ACK and sent at a fraction of its rate.
+                                                let clamp_ns = (state.RTT_mean as u64 * 200_000)
+                                                    .max(crate::ship::ACK.max_delay_us as u64 * 1000);
                                                 let mut gap_sum = 0u64;
                                                 let mut gap_count = 0u64;
                                                 for i in 1..n {
