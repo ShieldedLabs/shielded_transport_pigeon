@@ -6222,6 +6222,8 @@ impl ConnectionStateConnected {
         self.loss_count_in_window = 0;
         self.delivery_growth = DeliveryGrowth::new(now, self.congestion_event_rate_upps);
         self.ecn_congestion_received = false;
+        // A CE that ends startup regrows like any CE event (Marked), not as isolated loss.
+        self.regrowth.ce_event();
         push_accepted_cc_event(
             self,
             AcceptedCcEvent {
