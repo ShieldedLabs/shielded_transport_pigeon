@@ -626,6 +626,10 @@ fn compete_follows_the_cubic_window_over_the_smoothed_rtt() {
     s.is_app_limited = true;
     assert!(close(pps(s.compete_rate(T0 + 60 * S, RATE, None)), 1032.0));
     s.is_app_limited = false;
+    // Nor does time held by the pump-wide outgoing cap: the cap is not evidence of capacity.
+    s.out_share.held = true;
+    assert!(close(pps(s.compete_rate(T0 + 90 * S, RATE, None)), 1032.0));
+    s.out_share.held = false;
     // A TU change converts the window with the rate.
     s.delay.rescale(1, 2);
     assert!(close(s.delay.cubic_wmax, 51.6));

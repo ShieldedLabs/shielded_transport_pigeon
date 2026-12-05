@@ -617,11 +617,13 @@ delay during startup or after idle, and not at all for a peer that ignores CE.
 The receiver can only push a sender down as far as that sender's response to
 continuous CE allows: a cap needs several packets per RTT to act on (on a
 sub-millisecond path a slow sender has regrown from a cut before its next
-packet), and the sender policy's minimum growth sets a rate below which marking
-has no further effect (with the current policy about 5.5 pps per millisecond
-of RTT: roughly 150 pps at 20 ms and 800 pps at 150 ms, where a cap of 500 was
-measured to leave the peer at 630-790 pps with every packet marked; a policy
-property, not a protocol constant).
+packet), and the sender's regrowth after a CE event sets a rate below which
+marking has no further effect (a policy property, not a protocol constant).
+With the regrowth slope of the CE class (Congestion control: min(0.07 × A,
+2000 pps) per second + 200 pps/s) that rate is far lower than under the former
+fixed minimum growth of 2000 pps/s, which settled near 5.5 pps per millisecond
+of RTT (a cap of 500 at 150 ms left the peer at 630-790 pps with every packet
+marked); the floor under the current slope has not been measured.
 
 ## Frame stream
 
@@ -1730,12 +1732,14 @@ literals.
   cannot exceed the total without usage evidence, and usage from before the
   cap is not counted. While an association is held (data waiting, and L rather
   than the curve or the delivery ceiling is what binds), that time is excluded
-  from its curve clock and from startup progress, like locally forfeited
+  from its curve clock (in COMPETE, from its Cubic window's clock) and from
+  startup progress, like locally forfeited
   service time and never twice for an interval both cover
   (`cc_out_total_paused_ns`): the cap is neither evidence of network capacity
   nor time in which a hidden curve grows, and when L rises the association
   resumes from the rate it had reached. A congestion event still anchors at
-  min(curve, actual rate). The total bounds DATA pacing as `max_pps` does
+  min(curve, actual rate), and a loss event's anchor is still capped at the
+  acknowledged capacity. The total bounds DATA pacing as `max_pps` does
   (maintenance stays live and accrues the same bounded debt) and keeps the
   one-micro-packet/s floor at zero. Every association is bounded by the current
   L at all times, so the sum can exceed the total only until the next update

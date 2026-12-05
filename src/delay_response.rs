@@ -456,8 +456,9 @@ impl ConnectionStateConnected {
             d.cubic_pass_ns = now;
         }
         let d = &mut self.delay;
-        if self.is_app_limited {
-            // As the rate curve: time spent application-limited does not grow the window.
+        if self.is_app_limited || self.out_share.held {
+            // As the rate curve: time spent application-limited, or held by the pump-wide outgoing cap
+            // (`out_hold_pause`), does not grow the window.
             d.cubic_epoch_ns = d
                 .cubic_epoch_ns
                 .saturating_add(now.saturating_sub(d.cubic_pass_ns))
