@@ -1422,15 +1422,43 @@ uses the frozen parameters (`ship::CC`):
 | time_gs | 10.0 | loss_threshold | 2 |
 | loss_timeout_rtts | 2.0 | event_guard_rtts | 0.5 |
 | initial_rate | 100 pps | relative_growth_per_rtt | 0.015 |
-| min_growth | 25 pps/s | max_growth | 1000 pps/s |
+| max_growth | 1000 pps/s | | |
 
 After a congestion event at anchor rate A (the *discovered* rate), with
 k = recovery_rtts × RTT: phase R recovers quadratically from beta·A to
 rate_rp·A over k; phase P rises linearly to rate_pg·A by time_pg·k; phase G
 rises quadratically to rate_gs·A by time_gs·k; phase S then ramps steeply.
-Every phase adds min_growth·t and is capped by the absolute envelope
-beta·A + (min_growth + max_growth)·t and the relative envelope
-beta·A·exp(relative_growth_per_rtt·t/RTT) + min_growth·t.
+Every phase adds g·t and is capped by the absolute envelope
+beta·A + (g + max_growth)·t and the relative envelope
+beta·A·exp(relative_growth_per_rtt·t/RTT) + g·t. The *regrowth slope* g is a
+share of the anchor set by the class of the last accepted congestion event
+(frozen parameters, `regrowth`); there is no fixed minimum growth:
+
+| Class of the last event | g |
+|---|---|
+| isolated loss, and before the first event | 1.5 × A per second |
+| dense loss, and a loss event not yet classified | min(0.07 × A, 2000 pps) per second |
+| CE | min(0.07 × A, 2000 pps) per second + 200 pps/s |
+
+Few losses among the packets sent around an event are not the sender's doing:
+the cut is made good in about 130 ms. Dense losses are a queue overflowing and
+CE marks ask for less, from a queue or from a receiver marking for application
+backpressure: regrowing fast into either repeats the event. The absolute
+200 pps/s after CE lets a sender that marks hold far below the path rate
+recover; where an AQM marks on a slow link its overshoot is marked, not
+dropped.
+
+A loss event is classified from the connection's counts of packets sent and
+packets declared lost. A send pass records both when the last record is at
+least max(RTT/4, 5 ms) old; 8 records are kept. The event's window starts at
+the newest record at least one RTT older than the event, or at the event
+without one, and ends at the first send pass at least one RTT after the event
+(the RTT of that pass). The event is *dense* if at least 16 packets were sent
+in the window and at least 5% of that number were declared lost in it,
+otherwise *isolated*. A later accepted loss event replaces one not yet
+classified. A CE event is never reclassified and discards a classification
+still pending. The class lasts until the next accepted loss or CE event;
+startup exit, outages and regime changes leave it.
 
 Loss and CE are the only congestion events. Queueing delay never cuts the
 rate curve; the delay response below bounds the flight, ends startup and
@@ -1439,6 +1467,9 @@ selects the regime (frozen parameters, `delay_response`):
 - **Recent minimum RTT M.** The lowest delay-corrected RTT sample since a
   drain probe last moved it; unlike the connection minimum it can rise. A
   sample at or below M replaces it; a sample within 1 ms of M keeps it fresh.
+  While startup is active, once no sample has kept M fresh for 8 s the next
+  sample above M replaces it: an M measured by the handshake, before a queue
+  filled or the path changed, must not end startup at its first samples.
   Before the first sample there is no M and no delay response.
 - **Delay bound B = 1.5 × M + 25 ms.** In the SOLO regime the packets allowed
   in flight are `rate × (min(RTT, B) + ack pace)`, RTT being the smoothed RTT.
