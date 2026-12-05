@@ -585,6 +585,44 @@ Receive-ring congestion feedback uses no ACK-of-ACK or additional timer; the
 sender applies the ECN cut and event guard described below, so old feedback
 need not cause a fresh cut.
 
+An optional local **receive packet-rate cap** (per association, for the whole
+endpoint, or both) is a further source of the same signal and needs no wire
+field. Every admitted packet that carries frames takes one credit from each
+configured meter; padding-only keepalives and probes, ACKs and handshakes are
+never metered, and neither is a memory-erased packet (one refused under the
+local resource budget: it is not acknowledged as received, so it takes no
+credit and is never marked). A packet that arrives without a whole credit counts as CE
+exactly like a packet received while the ring is full, with the same
+once-per-unique-packet rule. A meter refills at the cap, holds at most
+max(100 ms of the cap, 4 packets) of credit and lets at most max(100 ms of the
+cap, 8 packets) be taken as debt. The credit makes the cap an average over
+100 ms: a peer or a receiver that stalls for tens of milliseconds and then
+catches up is not marked while its average is below the cap. The debt makes
+the signal level-triggered, like the ring: marking continues until the peer
+has been below the cap long enough to repay it, so the average converges on
+the cap; marking only the excess packets would leave the peer above the cap by
+whatever mark rate its controller absorbs. A zero cap earns no credit: every
+such packet is marked.
+Over-cap packets are still delivered and acknowledged; a cap never drops or
+delays anything. The endpoint-wide meter is shared: every association is
+marked while the sum is over, with no per-association split, and the peers'
+equal multiplicative cuts keep the shares from diverging. The ACK-time IP CE
+request is not used for caps: a meter is evaluated per packet at receipt, so
+the authenticated cumulative count already carries every mark and no state
+changes between receipt and ACK generation.
+
+The cap is advisory. The arriving rate follows the peer's own ECN response: a
+sawtooth at or a little below the cap once settled, above it for the feedback
+delay during startup or after idle, and not at all for a peer that ignores CE.
+The receiver can only push a sender down as far as that sender's response to
+continuous CE allows: a cap needs several packets per RTT to act on (on a
+sub-millisecond path a slow sender has regrown from a cut before its next
+packet), and the sender policy's minimum growth sets a rate below which marking
+has no further effect (with the current policy about 5.5 pps per millisecond
+of RTT: roughly 150 pps at 20 ms and 800 pps at 150 ms, where a cap of 500 was
+measured to leave the peer at 630-790 pps with every packet marked; a policy
+property, not a protocol constant).
+
 ## Frame stream
 
 Non-ACK plaintext contains frames followed, if needed, by authenticated
@@ -1675,6 +1713,34 @@ literals.
   recorded charge), except under the SOLO delay bound, which replaces that
   price. Integer rate conversion retains a one-micro-packet/s floor,
   including `max_pps=0`; outside COMPETE there is no 100 pps rate floor.
+- A pump-wide **outgoing total cap** is local policy on top of the
+  per-association `max_pps`. It is applied as one shared level L
+  (micro-packets/s) that bounds every association alike:
+  `rate = min(curve, max_pps, L)`, then the delivery ceiling. At most every
+  10 ms L is set to the max-min fair level, the largest L with
+  `sum(min(demand, L)) <= total`. An association's demand is what it recently
+  sent (the larger of its last two 100 ms windows) and, while it has data
+  waiting, at least the rate it would have without L. Busy associations
+  therefore get equal shares, a slower one keeps its own rate, an idle one
+  keeps what it uses, and the remainder is redistributed; a share reserved for
+  an association with data waiting is not lent out while something else (its
+  in-flight limit, say) keeps it below its rate. An association in an outage
+  paces no DATA and demands nothing. Until the first usage window after the
+  cap appears has closed, L is the equal split total/n, the only level that
+  cannot exceed the total without usage evidence, and usage from before the
+  cap is not counted. While an association is held (data waiting, and L rather
+  than the curve or the delivery ceiling is what binds), that time is excluded
+  from its curve clock and from startup progress, like locally forfeited
+  service time and never twice for an interval both cover
+  (`cc_out_total_paused_ns`): the cap is neither evidence of network capacity
+  nor time in which a hidden curve grows, and when L rises the association
+  resumes from the rate it had reached. A congestion event still anchors at
+  min(curve, actual rate). The total bounds DATA pacing as `max_pps` does
+  (maintenance stays live and accrues the same bounded debt) and keeps the
+  one-micro-packet/s floor at zero. Every association is bounded by the current
+  L at all times, so the sum can exceed the total only until the next update
+  (10 ms) after an association with data waiting starts or resumes, and for up
+  to one usage window while one that never queues data speeds up.
 - Accepted loss/CE backs off one **active R0** before handing off to the
   existing normal controller and its actual-rate bound. **Only while startup is
   active**, an accepted loss or CE event additionally bounds the discovered rate

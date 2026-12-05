@@ -114,6 +114,58 @@ A full receive ring drops data (counted), so a stalled application cannot starve
 ACKs; while full, outgoing ACKs request ECN CE to slow the sender. Lifecycle events
 are never dropped: the pump holds them until the ring has room.
 
+### Rate limits
+
+Most programs need none of this. A program that wants a bandwidth limit can cap
+the packet rate in both directions, per connection and for the pump as a whole:
+
+```rust
+use shielded_transport_pigeon::stp::{NetworkThreadOptions, RateLimits};
+
+let options = NetworkThreadOptions {
+    rate_limits: RateLimits {
+        out_per_connection: Some(2_000), // same cap as the `max_pps` argument
+        out_total: Some(5_000),          // all connections together
+        in_per_connection: Some(2_000),
+        in_total: Some(5_000),
+    },
+    ..Default::default()
+};
+// Later, from the application side (control ring; `None` lifts a cap):
+// endpoint.try_set_rate_limits(RateLimits { in_total: Some(1_000), ..Default::default() });
+```
+
+All four are packets per second and default to `None` (unlimited). Byte rate is
+at most pps x datagram size, and the datagram size (TU, 512 to 9216 bytes plus
+headers) is chosen by path discovery, so derive pps from the size you expect.
+The existing `max_pps` constructor argument is the outgoing per-connection cap;
+if both are set the lower one applies. `try_set_rate_limits` replaces all four
+`RateLimits` values at once and never lifts a constructor `max_pps`.
+
+- **Outgoing** caps bound data pacing. The per-connection cap is exact. The
+  total is shared: connections with data waiting get equal shares, and what an
+  idle or slower connection does not use goes to the others within about 0.2 s.
+  The shares are recomputed every 10 ms, so the sum can exceed the total for
+  that long when a connection with queued data starts or resumes, and for up to
+  about 0.1 s while a connection that never queues data speeds up. A connection
+  held back by the total is not treated as network-limited:
+  `cc_out_total_limited` reports it and `cc_out_total_paused_ns` the time
+  excluded from its congestion-control clocks.
+- **Incoming** caps are advisory. STP cannot stop a peer from sending, so data
+  packets over a cap are still delivered but reported to the peer as congestion
+  (ECN CE), the same back-pressure a full receive ring uses, and its congestion
+  control slows down. Expect a sawtooth at or a little below the cap, a brief
+  overshoot when a transfer starts, and no effect on a peer that ignores CE.
+  It works with existing peers. It cannot hold a peer below the rate its
+  congestion control keeps under constant CE (currently roughly 150 pps at
+  20 ms RTT, higher on longer paths), and it needs a path with several packets
+  per RTT at the cap, so not bare loopback. `rx_rate_cap_ce_marks` counts the
+  marked packets. The incoming total is one shared meter, not a per-connection
+  split.
+- Handshakes, ACKs, keepalives and probes are never counted, delayed or marked.
+  A cap of `Some(0)` stops (outgoing) or marks (incoming) all application data
+  and keeps the connection alive.
+
 ### Reconnects and network changes
 
 - **Restarted peers.** An encrypted peer that restarts with the same key and IP/port

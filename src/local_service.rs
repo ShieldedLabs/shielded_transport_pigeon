@@ -32,6 +32,34 @@ impl ConnectionStateConnected {
             self.congestion_event_time_ns = now.saturating_sub(self.app_limit_time_offset);
         }
     }
+    /// Time held by the pump-wide outgoing cap is not curve time. A hold covers
+    /// the whole interval since `held_ns`, so what local service already slid
+    /// inside it is not excluded a second time.
+    pub(super) fn out_hold_pause(&mut self, now: u64) {
+        if !self.out_share.held {
+            return;
+        }
+        let local = self.local_service.shift_ns.saturating_sub(self.out_share.local_shift_ns);
+        let pause = now.saturating_sub(self.out_share.held_ns).saturating_sub(local);
+        let before = self.congestion_event_time_ns;
+        self.congestion_event_time_ns = before.saturating_add(pause).min(now).max(before);
+        self.stats.cc_out_total_paused_ns = self
+            .stats
+            .cc_out_total_paused_ns
+            .saturating_add(self.congestion_event_time_ns - before);
+        self.out_share.held_ns = now.max(self.out_share.held_ns);
+        self.out_share.local_shift_ns = self.local_service.shift_ns;
+    }
+    /// Records, after a service, whether the shared level held this connection
+    /// and what it would send at without it. A hold starts at `now`.
+    pub(super) fn out_hold_set(&mut self, held: bool, want_upps: u64, now: u64) {
+        if held && !self.out_share.held {
+            self.out_share.held_ns = now;
+            self.out_share.local_shift_ns = self.local_service.shift_ns;
+        }
+        self.out_share.held = held;
+        self.out_share.want_upps = want_upps;
+    }
 }
 /// Non-mutating preview of time that the EXISTING pacer cannot retain/convert.
 /// In particular, a healthy frame-sized batch below its cap forfeits nothing.

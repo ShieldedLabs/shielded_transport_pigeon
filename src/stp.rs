@@ -6126,6 +6126,8 @@ pub struct ConnectionStateConnected {
     pub loss_count_in_window: u64,
     loss_episodes: LossEpisodes,
     local_service: LocalService,
+    out_share: OutShare,
+    receive_cap: ReceiveCap,
     pub is_app_limited: bool,
     pub app_limit_time_offset: u64,
     pub ecn_congestion_received: bool,
@@ -6193,7 +6195,8 @@ impl ConnectionStateConnected {
         if !self.startup_active() {
             return;
         }
-        let paused = self.is_app_limited || self.outage.since_ns.is_some();
+        let paused =
+            self.is_app_limited || self.out_share.held || self.outage.since_ns.is_some();
         let now = now.max(self.startup.ack_ns);
         self.startup.delivered(
             now,
@@ -6362,6 +6365,8 @@ pub fn new_connection_state_connected(
         loss_count_in_window: 0,
         loss_episodes: LossEpisodes::default(),
         local_service: LocalService::default(),
+        out_share: OutShare::default(),
+        receive_cap: ReceiveCap::default(),
         is_app_limited: false,
         app_limit_time_offset: 0,
         ecn_congestion_received: false,
@@ -6476,6 +6481,12 @@ pub struct ConnectionStats {
     pub cc_app_limited_entries: u64,
     /// Current application-empty flag at the protocol snapshot boundary.
     pub cc_app_limited: bool,
+    /// Data is waiting and the pump-wide outgoing cap (`RateLimits::out_total`)
+    /// sets this connection's rate; its curve and startup clocks are paused.
+    pub cc_out_total_limited: bool,
+    /// Cumulative curve time excluded while the pump-wide outgoing cap held this
+    /// connection. Zero without `RateLimits::out_total`.
+    pub cc_out_total_paused_ns: u64,
     /// Last owner-assessed eligible-service limitation, not inferred at snapshot time.
     pub cc_local_service_limited: bool,
     /// Last assessed reason bits: WORK=1, LATE_CALL=4 (or zero; bit 2 is retired).
@@ -6536,6 +6547,8 @@ pub struct ConnectionStats {
     pub rx_bursts: u64,
     pub rx_messages_completed: u64,
     pub rx_app_overload_ce_marks: u64,
+    /// Data packets over a local receive cap (`RateLimits::in_*`), counted as CE.
+    pub rx_rate_cap_ce_marks: u64,
     pub rx_partial_evicted: u64,
     pub rx_partial_evicted_bytes: u64,
     pub rx_insert_failures: u64,
@@ -8562,6 +8575,8 @@ pub struct NetworkThreadOptions {
     pub rings: RingConfig,
     pub send_queue: SendQueueConfig,
     pub send_queue_count: usize,
+    /// Optional packet-rate caps in both directions; all unlimited by default.
+    pub rate_limits: RateLimits,
     pub receive_memory: Option<std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>>,
     pub bind_ip: Option<std::net::IpAddr>,
     pub record_fec_messages: bool,
@@ -8578,6 +8593,7 @@ impl Default for NetworkThreadOptions {
             rings: RingConfig::default(),
             send_queue: SendQueueConfig::default(),
             send_queue_count: 1,
+            rate_limits: RateLimits::default(),
             receive_memory: None,
             bind_ip: None,
             record_fec_messages: false,
@@ -8623,7 +8639,12 @@ pub(crate) fn new_reference_pump_with_options(
     );
     let application_protocols = options.application_protocols;
     let expected_send_bytes_per_second = options.expected_send_bytes_per_second;
-    let new_connected = move |cipher, magic1, magic2, now| {
+    // Runtime-changeable through `Control::SetRateLimits`. The constructor's
+    // `max_pps` stays a fixed bound: a runtime change never lifts it.
+    let mut rate_limits = options.rate_limits;
+    let constructor_max_pps = max_pps;
+    let mut max_pps = rate_limits.out_per_connection_with(constructor_max_pps);
+    let new_connected = move |max_pps, cipher, magic1, magic2, now| {
         new_connected_with_startup(
             expected_send_bytes_per_second,
             max_pps,
@@ -8725,6 +8746,8 @@ pub(crate) fn new_reference_pump_with_options(
         let mut cpu_read_ns = 0u64;
         let mut network_cpu = (0u64, 0u64);
         let mut connections_map = HashMap::<ConnectionKey, ConnectionTrackingData>::new();
+        let mut out_total = OutTotal::default();
+        let mut in_total = ReceiveCap::default();
         let mut ready_peers = HashMap::new();
         let mut ring_state = RingState::default();
         let mut replacement_work = ReplacementRate::default();
@@ -8916,6 +8939,18 @@ pub(crate) fn new_reference_pump_with_options(
                                         refresh.cancel(&peer);
                                         connections_map.remove(&peer);
                                         ring_state.disconnected(peer, DisconnectReason::Local);
+                                    }
+                                    Control::SetRateLimits(limits) => {
+                                        rate_limits = limits;
+                                        max_pps = limits
+                                            .out_per_connection_with(constructor_max_pps);
+                                        for conn in connections_map.values_mut() {
+                                            if let ConnectionState::Connected(state) =
+                                                &mut conn.connection_state
+                                            {
+                                                state.startup.max_pps = max_pps;
+                                            }
+                                        }
                                     }
                                 }
                                 ring_admitted = true;
@@ -9141,6 +9176,7 @@ pub(crate) fn new_reference_pump_with_options(
                                 ConnectionState::Connected(c) => {
                                     let mut st = c.stats;
                                     st.cc_app_limited = c.is_app_limited;
+                                    st.cc_out_total_limited = c.out_share.held;
                                     {
                                         (
                                             st.rand_bg_packets,
@@ -9677,6 +9713,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 };
                                                 let selected_magic2 = *magic2;
                                                 let new_state = new_connected(
+                                                    max_pps,
                                                     Some(cipher.clone()),
                                                     *magic1,
                                                     *magic2,
@@ -9728,6 +9765,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 }
                                                 existing_connection.connection_state =
                                                     new_connected(
+                                                        max_pps,
                                                         None,
                                                         CONNECT_MAGIC1_PLAIN_TEXT,
                                                         server_magic2,
@@ -9779,6 +9817,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     );
                                                 }
                                                 let new_state = new_connected(
+                                                    max_pps,
                                                     None,
                                                     *magic1,
                                                     server_magic2,
@@ -9832,6 +9871,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         existing_connection.connection_state =
                                             new_connected(
+                                                max_pps,
                                                 None,
                                                 CONNECT_MAGIC1_PLAIN_TEXT,
                                                 *magic2,
@@ -9876,6 +9916,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         existing_connection.connection_state =
                                             new_connected(
+                                                max_pps,
                                                 Some(cipher.clone()),
                                                 *magic1,
                                                 *magic2,
@@ -10224,7 +10265,15 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.RTT_sample_cursor += 1;
                                             let n = (state.RTT_sample_cursor as usize).min(16);
                                             if n >= 2 {
-                                                let clamp_ns = state.RTT_mean as u64 * 200_000;
+                                                // A gap up to the peer's ACK delay is its
+                                                // ACK pacing whatever the RTT: below
+                                                // every_packets per max_delay its ACKs are
+                                                // timer-driven. Clamped at 2 RTT alone, a
+                                                // slow sender on a short path was allowed
+                                                // one or two packets in flight per delayed
+                                                // ACK and sent at a fraction of its rate.
+                                                let clamp_ns = (state.RTT_mean as u64 * 200_000)
+                                                    .max(crate::ship::ACK.max_delay_us as u64 * 1000);
                                                 let mut gap_sum = 0u64;
                                                 let mut gap_count = 0u64;
                                                 for i in 1..n {
@@ -10791,16 +10840,27 @@ pub(crate) fn new_reference_pump_with_options(
                                     if !memory_erased {
                                         state.observe_feedback_payload(payload);
                                         let app_full = application_receive_full(&thread_inner);
+                                        // Local receive caps: both meters account every
+                                        // frame-carrying packet (not padding-only keepalives
+                                        // and probes); one over either cap is delivered but
+                                        // reported as CE.
+                                        let over_cap = payload.first() != Some(&0xff)
+                                            && (rate_limits.in_per_connection.is_some_and(|pps| {
+                                                !state.receive_cap.admit(pps, timestamp_ns)
+                                            }) | rate_limits.in_total.is_some_and(|pps| {
+                                                !in_total.admit(pps, timestamp_ns)
+                                            }));
                                         let unique = state.ack_receiver.receive_with_rtt(
                                             nonce,
                                             timestamp_ns,
-                                            ecn_marked || app_full,
+                                            ecn_marked || app_full || over_cap,
                                             &mut state.ack_timer,
                                             state.stats.rtt_us,
                                             buf_len,
                                         );
-                                        if unique && app_full && !ecn_marked {
-                                            state.stats.rx_app_overload_ce_marks += 1;
+                                        if unique && !ecn_marked {
+                                            state.stats.rx_app_overload_ce_marks += app_full as u64;
+                                            state.stats.rx_rate_cap_ce_marks += over_cap as u64;
                                         }
                                     }
                                 }
@@ -10951,6 +11011,20 @@ pub(crate) fn new_reference_pump_with_options(
                         receive_queue.dropped_bytes = 0;
                         receive_queue_report_time_ns = current_time_now_ns;
                     }
+                    out_total.update(
+                        rate_limits.out_total,
+                        current_time_now_ns,
+                        connections_map.values_mut().filter_map(|conn| {
+                            match &mut conn.connection_state {
+                                ConnectionState::Connected(c) => Some((
+                                    &mut c.out_share,
+                                    c.send_sequence_number,
+                                    c.outage.since_ns.is_some(),
+                                )),
+                                _ => None,
+                            }
+                        }),
+                    );
                     while let Some(connection_key) = send_keys.front().copied() {
                         if budget.checkpoint() {
                             return Some(std::time::Instant::now());
@@ -11250,6 +11324,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.reset_local_guard(current_time_now_ns);
                                     }
                                     state.anchor_paused(current_time_now_ns);
+                                    state.out_hold_pause(current_time_now_ns);
                                     update_connection_rtt(state, current_time_now_ns, &cc);
                                     // Seals happen during packet building, before the send commits.
                                     // Use this tick's RTT, but leave existing expiry snapshots fixed.
@@ -11513,8 +11588,16 @@ pub(crate) fn new_reference_pump_with_options(
                                         allowed_bandwidth_upps.max(1),
                                         max_pps,
                                     );
-                                    let allowed_bandwidth_upps =
-                                        state.delivery_growth.limit(allowed_bandwidth_upps);
+                                    // Pump-wide outgoing cap: the shared level bounds the
+                                    // rate like `max_pps`. `out_held`: the level, not the
+                                    // curve or delivery evidence, is what binds.
+                                    let out_want = state.delivery_growth.bound(allowed_bandwidth_upps);
+                                    let out_held = allowed_bandwidth_upps > out_total.level_upps
+                                        && state.delivery_growth.bound(out_total.level_upps)
+                                            == out_total.level_upps;
+                                    let allowed_bandwidth_upps = state
+                                        .delivery_growth
+                                        .limit(allowed_bandwidth_upps.min(out_total.level_upps));
                                     state.stats.cc_rate_upps = allowed_bandwidth_upps;
                                     crate::target_validation::risk_rate(
                                         &state.target_state,
@@ -11709,6 +11792,11 @@ pub(crate) fn new_reference_pump_with_options(
                                     update_app_limit(state, current_time_now_ns, has_data);
                                     state.delay.pass_end(
                                         has_data && state.packets_in_flight >= allowed_packets_in_flight,
+                                    );
+                                    state.out_hold_set(
+                                        has_data && out_held,
+                                        if has_data { out_want } else { 0 },
+                                        current_time_now_ns,
                                     );
                                     let eligible = local_service_has_work(has_data, attempted_fill, unreliable_payload_size)
                                         && state.outage.since_ns.is_none()
@@ -12223,6 +12311,9 @@ fn enter_outage(
     state.outage.pre_anchor_upps = state.congestion_event_rate_upps;
     state.outage.pre_startup_done = state.cc_startup_done;
     state.outage.enter(now, state.stats.cc_rate_upps.max(1));
+    // No DATA is paced in an outage: nothing is held by, or claimed from, the
+    // pump-wide outgoing cap (the service path returns before it would say so).
+    state.out_hold_set(false, 0, now);
     state.recovery.application_activity();
     state.retire_local_plan();
     state.outage.max_probe_age_ns = OUTAGE_MIN_PROOF_AGE_NS.max(2 * state.RTT_mean as u64 * 100_000);
@@ -13363,6 +13454,13 @@ use ack_capacity::*;
 #[path = "local_service.rs"]
 mod local_service;
 use local_service::*;
+#[path = "rate_cap.rs"]
+mod rate_cap;
+pub use rate_cap::RateLimits;
+use rate_cap::*;
+#[cfg(test)]
+#[path = "rate_cap_tests.rs"]
+mod rate_cap_tests;
 pub use local_service::{LOCAL_SERVICE_LATE_CALL, LOCAL_SERVICE_WORK};
 #[cfg(test)]
 #[path = "local_service_tests.rs"]
