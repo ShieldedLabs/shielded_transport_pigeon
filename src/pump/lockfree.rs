@@ -237,6 +237,8 @@ impl Drop for Charge {
 pub enum Control {
     Connect(STPAddress),
     Disconnect(ConnectionKey),
+    /// Replaces all four rate caps; applies to existing connections at once.
+    SetRateLimits(crate::stp::RateLimits),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectReason {
@@ -453,6 +455,12 @@ impl LockfreeEndpoint {
     }
     pub fn try_disconnect(&mut self, peer: ConnectionKey) -> bool {
         self.try_control(Control::Disconnect(peer))
+    }
+    /// Replaces the pump's rate caps at runtime (`None` lifts a cap; a `max_pps`
+    /// given at construction keeps bounding each connection's send rate). False
+    /// when the control ring is full, like the other control calls.
+    pub fn try_set_rate_limits(&mut self, limits: crate::stp::RateLimits) -> bool {
+        self.try_control(Control::SetRateLimits(limits))
     }
     pub fn try_recv(&mut self) -> Option<Event> {
         let n = self.owner.inner.native.get().unwrap();
