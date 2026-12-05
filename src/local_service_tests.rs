@@ -207,7 +207,7 @@ fn local_service_zero_local_app_and_rtt_trace_keeps_baseline_epoch() {
     let new_k = crate::ship::CC.recovery_rtts * 1000 * 100_000;
     let current_t = now.saturating_sub(s.congestion_event_time_ns);
     let expected = rtt_reanchor_age(current_t, s.congestion_event_rate_upps, old_k, new_k,
-        &crate::ship::CC).unwrap();
+        &crate::ship::CC, s.regrowth.class).unwrap();
     s.RTT_sample_sums[0] = 1000; s.RTT_sample_counts[0] = 1; s.RTT_sample_cursor = 1;
     update_connection_rtt(&mut s, now, &crate::ship::CC);
     assert_eq!(s.congestion_event_time_ns, now.saturating_sub(expected));

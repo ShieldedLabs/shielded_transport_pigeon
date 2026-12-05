@@ -6087,6 +6087,7 @@ pub struct ConnectionStateConnected {
     delivery_growth: DeliveryGrowth,
     startup: crate::startup::Startup,
     delay: DelayResponse,
+    regrowth: Regrowth,
     pub send_time_band: [u64; 1024],
     pub send_time_band_head_index: u64,
     pub RTT_sample_sums: [u32; 16],
@@ -6319,6 +6320,7 @@ pub fn new_connection_state_connected(
             None,
         ),
         delay: DelayResponse::default(),
+        regrowth: Regrowth::default(),
         send_time_band: [0; 1024],
         send_time_band_head_index: 0,
         RTT_sample_sums: [0; 16],
@@ -8539,7 +8541,6 @@ pub(crate) struct CongestionPolicy {
     pub loss_timeout_rtts: f64,
     pub event_guard_rtts: f64,
     pub initial_rate_upps: u64,
-    pub min_growth_uppsps: f64,
     pub max_growth_uppsps: f64,
     pub relative_growth_per_rtt: f64,
 }
@@ -11541,6 +11542,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                     let allowed_packets_in_flight = state
                                         .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
+                                    state.regrowth_pass(current_time_now_ns);
                                     let time_between_sends_ns =
                                         send_interval_ns(allowed_bandwidth_upps);
                                     let mut packet_send_allowance_now = state.startup.pacing.grant(
@@ -11910,14 +11912,13 @@ pub(crate) fn new_reference_pump_with_options(
         (pump, Endpoint { inner })
     }
 }
-fn cubic_rate(t_ns: u64, r_max: u64, k_ns: u64) -> (u64, char) {
-    cubic_rate_with_options(t_ns, r_max, k_ns, &crate::ship::CC)
-}
+/// The rate curve `t_ns` after a congestion event of `class` that set the anchor rate `r_max`.
 pub(crate) fn cubic_rate_with_options(
     t_ns: u64,
     r_max: u64,
     k_ns: u64,
     cc: &CongestionPolicy,
+    class: EventClass,
 ) -> (u64, char) {
     if k_ns == 0 {
         return (r_max.min(MAX_CC_RATE_UPPS), 'R');
@@ -11927,7 +11928,7 @@ pub(crate) fn cubic_rate_with_options(
     let k = k_ns as f64;
     let drop = r * (1.0 - cc.beta);
     let rtt_seconds = k / (cc.recovery_rtts as f64 * 1e9);
-    let floor = cc.min_growth_uppsps;
+    let floor = class.regrowth_uppsps(r);
     let ceiling = cc.max_growth_uppsps;
     let min_growth = floor / 1e9 * t;
     let linear_cap_slope = ceiling / 1e9;
@@ -12660,7 +12661,13 @@ fn state_rate(
     if state.startup_active() {
         return (state.startup_rate(None), 'I');
     }
-    cubic_rate_with_options(t_ns, state.congestion_event_rate_upps, k_ns, cc)
+    cubic_rate_with_options(
+        t_ns,
+        state.congestion_event_rate_upps,
+        k_ns,
+        cc,
+        state.regrowth.class,
+    )
 }
 // Age on the new-K curve that first reaches the old-K rate at `current_t`, searched from the original lower bound. The
 // original upper bound is only a first guess: it doubles (saturating) until reached. Invariant: hi reaches the rate,
@@ -12671,9 +12678,10 @@ fn rtt_reanchor_age(
     old_k: u64,
     new_k: u64,
     cc: &CongestionPolicy,
+    class: EventClass,
 ) -> Option<u64> {
-    let (old_rate, _) = cubic_rate_with_options(current_t, anchor_upps, old_k, cc);
-    let reaches = |t| cubic_rate_with_options(t, anchor_upps, new_k, cc).0 >= old_rate;
+    let (old_rate, _) = cubic_rate_with_options(current_t, anchor_upps, old_k, cc, class);
+    let reaches = |t| cubic_rate_with_options(t, anchor_upps, new_k, cc, class).0 >= old_rate;
     let mut lo = if new_k >= old_k { current_t } else { 0u64 };
     let mut hi = if new_k >= old_k {
         current_t.saturating_mul(2).saturating_add(new_k)
@@ -12783,6 +12791,7 @@ fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &Co
                     old_k,
                     new_k,
                     cc,
+                    state.regrowth.class,
                 ) {
                     state.congestion_event_time_ns = now.saturating_sub(hi);
                     if state.is_app_limited {
@@ -12998,6 +13007,7 @@ fn apply_ecn_congestion(
     if let Some(rate) = state.compete_event(now) {
         discovered = rate;
     }
+    state.regrowth.ce_event();
     state.congestion_event_rate_upps = congestion_discovery_rate(state, discovered, max_pps);
     state.congestion_event_time_ns = now;
     state.reset_local_guard(now);
@@ -13229,6 +13239,7 @@ fn apply_loss_congestion(
         discovered = discovered.min(state.delivery_growth.ceiling());
     }
     state.delay.loss_event(current_time_now_ns);
+    state.regrowth_loss_event(current_time_now_ns);
     // In COMPETE the event cuts the Cubic window instead; the rate recorded below is the rate at the event.
     if let Some(rate) = state.compete_event(current_time_now_ns) {
         discovered = rate;
@@ -13335,6 +13346,9 @@ mod magic2_tests;
 #[path = "delay_response.rs"]
 mod delay_response;
 use delay_response::*;
+#[path = "regrowth.rs"]
+mod regrowth;
+use regrowth::*;
 #[path = "local_service.rs"]
 mod local_service;
 use local_service::*;

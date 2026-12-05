@@ -10,7 +10,6 @@ pub(crate) const CC: crate::stp::CongestionPolicy = crate::stp::CongestionPolicy
     loss_timeout_rtts: 2.0,
     event_guard_rtts: 0.5,
     initial_rate_upps: 100_000_000,
-    min_growth_uppsps: 2_000_000_000.0,
     max_growth_uppsps: 1_000_000_000.0,
     relative_growth_per_rtt: 0.015,
 };

@@ -76,18 +76,21 @@ fn starved_age(begin: fn(&mut ConnectionStateConnected, u64),
 fn local_service_zero_local_matches_original_numerical_trace() {
     let actual = trace(|s, now| service_connection(s, now, 2, now));
     eprintln!("ZERO_LOCAL_OLD_API_TRACE={actual:?}");
-    // Original 9513c070 trace: evidence/baseline-oracle-red-v17.log.
+    // Original 9513c070 trace (evidence/baseline-oracle-red-v17.log), with the least slope of the rate curve
+    // now that of the event's class (regrowth.rs) where the original had 2000 packets per second per second:
+    // 1500 before the first event, 270 after the CE event, 64 after the loss event not yet decided. The
+    // slower curve after the CE event also lowers the rate the loss event discovers.
     let original: [Point; 10] = [
         (10000000000, 0, 1000000000, 800000000, 500, false),
-        (10000000000, 1000000, 1000000000, 802240036, 500, true),
-        (10000000000, 1000000, 1000000000, 802240036, 500, true),
-        (10000000000, 1000000, 1000000000, 802240036, 500, true),
-        (9994215858, 105784142, 1000000000, 1024363628, 1000, true),
-        (10014215858, 105784142, 1000000000, 1045583736, 1000, false),
+        (10000000000, 1000000, 1000000000, 801740036, 500, true),
+        (10000000000, 1000000, 1000000000, 801740036, 500, true),
+        (10000000000, 1000000, 1000000000, 801740036, 500, true),
+        (9992432760, 107567240, 1000000000, 974363627, 1000, true),
+        (10012432760, 107567240, 1000000000, 990584061, 1000, false),
         (10500000000, 0, 1000000000, 800000000, 1000, false),
-        (10500000000, 0, 1000000000, 1224363627, 1000, false),
-        (11000000000, 0, 1000000000, 800000000, 1000, false),
-        (11000000000, 0, 1000000000, 1012090451, 1000, false),
+        (10500000000, 0, 1000000000, 878363627, 1000, false),
+        (11000000000, 0, 917822287, 734257829, 1000, false),
+        (11000000000, 0, 917822287, 751779471, 1000, false),
     ];
     assert_eq!(actual, original);
     assert_eq!(trace(|_, _| {}), original);
