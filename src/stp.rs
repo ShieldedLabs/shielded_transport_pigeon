@@ -6086,6 +6086,7 @@ pub struct ConnectionStateConnected {
     ack_hole: AckHole,
     delivery_growth: DeliveryGrowth,
     startup: crate::startup::Startup,
+    delay: DelayResponse,
     pub send_time_band: [u64; 1024],
     pub send_time_band_head_index: u64,
     pub RTT_sample_sums: [u32; 16],
@@ -6270,6 +6271,7 @@ impl ConnectionStateConnected {
         if self.stats.cc_rate_upps != 0 {
             self.stats.cc_rate_upps = rate_mul_div(self.stats.cc_rate_upps, old, charge).max(1);
         }
+        self.delay.rescale(old, charge);
         let d = &mut self.delivery_growth;
         d.last_rate_upps = rate_mul_div(d.last_rate_upps, old, charge).max(1);
         d.fresh =
@@ -6316,6 +6318,7 @@ pub fn new_connection_state_connected(
             DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND,
             None,
         ),
+        delay: DelayResponse::default(),
         send_time_band: [0; 1024],
         send_time_band_head_index: 0,
         RTT_sample_sums: [0; 16],
@@ -6456,6 +6459,12 @@ pub struct ConnectionStats {
     pub dup_fallbacks: u64,
     pub rtt_us: u64,
     pub cc_rate_upps: u64,
+    /// Recent minimum RTT the delay bound is taken from (zero before the first sample).
+    pub cc_min_rtt_ns: u64,
+    /// Current regime at the protocol snapshot boundary: COMPETE (Cubic window) instead of SOLO (delay bound).
+    pub cc_compete: bool,
+    pub cc_drain_probes: u64,
+    pub cc_regime_switches: u64,
     /// First usable RTT and delivered-work clock of startup (zero before the first seed).
     pub startup_rtt_ns: u64,
     pub startup_active_time_ns: u64,
@@ -9153,6 +9162,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     st.udp_payload_tu = c.current_tu;
                                     st.startup_rtt_ns = c.startup.rtt_ns;
                                     st.startup_active_time_ns = c.startup.progress_ns;
+                                    c.delay.snapshot(&mut st);
                                     st.network_cpu_user_us = network_cpu.0;
                                     st.network_cpu_sys_us = network_cpu.1;
                                     c.rx_tracker.provisional_bursts(&mut st);
@@ -11462,6 +11472,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                     state.congestion_event_rate_upps =
                                         state.congestion_event_rate_upps.max(1);
+                                    state.delay_pre_rate(current_time_now_ns, &cc, max_pps);
                                     let (allowed_bandwidth_upps, cubic_mode) = if state
                                         .is_app_limited
                                     {
@@ -11483,6 +11494,16 @@ pub(crate) fn new_reference_pump_with_options(
                                             &cc,
                                         )
                                     };
+                                    // In COMPETE the Cubic window proposes the rate (mode 'C'); the local and
+                                    // delivery-growth limits below apply to it unchanged.
+                                    let (allowed_bandwidth_upps, cubic_mode) = match state.compete_rate(
+                                        current_time_now_ns,
+                                        allowed_bandwidth_upps,
+                                        max_pps,
+                                    ) {
+                                        Some(rate) => (rate, 'C'),
+                                        None => (allowed_bandwidth_upps, cubic_mode),
+                                    };
                                     let allowed_bandwidth_upps = local_rate_limit(
                                         allowed_bandwidth_upps.max(1),
                                         max_pps,
@@ -11492,7 +11513,11 @@ pub(crate) fn new_reference_pump_with_options(
                                     state.stats.cc_rate_upps = allowed_bandwidth_upps;
                                     crate::target_validation::risk_rate(
                                         &state.target_state,
-                                        allowed_bandwidth_upps,
+                                        if state.delay_quiets_risk(current_time_now_ns) {
+                                            0
+                                        } else {
+                                            allowed_bandwidth_upps
+                                        },
                                         state.congestion_event_rate_upps,
                                         cubic_mode,
                                         if state.RTT_mean == u16::MAX {
@@ -11514,20 +11539,8 @@ pub(crate) fn new_reference_pump_with_options(
                                             context,
                                         );
                                     }
-                                    let bdp = rate_mul_div(
-                                        allowed_bandwidth_upps,
-                                        state.RTT_mean as u64,
-                                        10_000,
-                                    );
-                                    let sawtooth = rate_mul_div(
-                                        allowed_bandwidth_upps,
-                                        state.ack_pace_estimate as u64,
-                                        10_000,
-                                    );
-                                    let mut allowed_packets_in_flight =
-                                        (bdp.saturating_add(sawtooth) / 1_000_000).max(1);
-                                    let charge = network_charge(state.current_tu);
-                                    allowed_packets_in_flight = rate_mul_div(allowed_packets_in_flight, charge, charge.max(state.startup.flight_charge)).max(1);
+                                    let allowed_packets_in_flight = state
+                                        .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
                                     let time_between_sends_ns =
                                         send_interval_ns(allowed_bandwidth_upps);
                                     let mut packet_send_allowance_now = state.startup.pacing.grant(
@@ -11688,6 +11701,9 @@ pub(crate) fn new_reference_pump_with_options(
                                         .has_unsent_data();
                                     let observed_ns = monotonic_clock_ns();
                                     update_app_limit(state, current_time_now_ns, has_data);
+                                    state.delay.pass_end(
+                                        has_data && state.packets_in_flight >= allowed_packets_in_flight,
+                                    );
                                     let eligible = local_service_has_work(has_data, attempted_fill, unreliable_payload_size)
                                         && state.outage.since_ns.is_none()
                                         && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
@@ -12283,6 +12299,7 @@ fn resume_outage(
     state.loss_count_in_window = 0;
     state.loss_window_start_ns = now;
     state.app_limit_time_offset = 0;
+    state.delay.resume_outage(now);
     state.tu_probe_failed_count = 0;
     println!(
         "research outage resumed after {} ms at {} pps",
@@ -12731,6 +12748,7 @@ fn observe_rtt_sample(
     // The minimum is used by FEC risk, never as congestion-cut evidence.
     state.target_min_rtt_ns = state.target_min_rtt_ns.min(sample);
     crate::target_validation::risk_rtt(&state.target_state, sample, state.target_min_rtt_ns);
+    state.delay.sample(sample, now);
     state.startup_sample(sample, now);
 }
 fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &CongestionPolicy) {
@@ -12976,6 +12994,10 @@ fn apply_ecn_congestion(
     if state.startup_active() {
         discovered = discovered.min(state.delivery_growth.ceiling());
     }
+    // In COMPETE a CE event cuts the Cubic window like a loss event; the rate curve is not driving the rate.
+    if let Some(rate) = state.compete_event(now) {
+        discovered = rate;
+    }
     state.congestion_event_rate_upps = congestion_discovery_rate(state, discovered, max_pps);
     state.congestion_event_time_ns = now;
     state.reset_local_guard(now);
@@ -13206,6 +13228,11 @@ fn apply_loss_congestion(
     if state.startup_active() {
         discovered = discovered.min(state.delivery_growth.ceiling());
     }
+    state.delay.loss_event(current_time_now_ns);
+    // In COMPETE the event cuts the Cubic window instead; the rate recorded below is the rate at the event.
+    if let Some(rate) = state.compete_event(current_time_now_ns) {
+        discovered = rate;
+    }
     state.congestion_event_rate_upps = congestion_discovery_rate(state, discovered, max_pps);
     state.congestion_event_time_ns = current_time_now_ns;
     state.reset_local_guard(current_time_now_ns);
@@ -13305,6 +13332,9 @@ impl LossEpisodes {
 #[cfg(test)]
 #[path = "magic2_tests.rs"]
 mod magic2_tests;
+#[path = "delay_response.rs"]
+mod delay_response;
+use delay_response::*;
 #[path = "local_service.rs"]
 mod local_service;
 use local_service::*;

@@ -1432,8 +1432,66 @@ Every phase adds min_growth·t and is capped by the absolute envelope
 beta·A + (min_growth + max_growth)·t and the relative envelope
 beta·A·exp(relative_growth_per_rtt·t/RTT) + min_growth·t.
 
-STP reacts to congestion only through loss and CE; a queueing-delay response
-is intentionally absent pending a future design.
+Loss and CE are the only congestion events. Queueing delay never cuts the
+rate curve; the delay response below bounds the flight, ends startup and
+selects the regime (frozen parameters, `delay_response`):
+
+- **Recent minimum RTT M.** The lowest delay-corrected RTT sample since a
+  drain probe last moved it; unlike the connection minimum it can rise. A
+  sample at or below M replaces it; a sample within 1 ms of M keeps it fresh.
+  Before the first sample there is no M and no delay response.
+- **Delay bound B = 1.5 × M + 25 ms.** In the SOLO regime the packets allowed
+  in flight are `rate × (min(RTT, B) + ack pace)`, RTT being the smoothed RTT.
+  A queue of the sender's own therefore cannot hold the RTT far above B.
+  Without M, and in COMPETE, the allowance is `rate × (RTT + ack pace)` at the
+  startup flight price below.
+- **Drain probe.** The flight is held to 4 packets until it has drained to
+  that, at most 2 RTT + 300 ms. The probe then takes p, the minimum of up to
+  3 samples of packets sent after the drain, and ends at the third or after
+  1.5 × min(RTT, 2.5 s) + 100 ms; without any such sample it has no verdict.
+  With B from the M the probe started with, the verdict is EMPTY if p ≤ B,
+  OCCUPIED if p > 2 × (B + min(ack pace, B)), otherwise undecided. No probe
+  starts during an outage, and an outage ends one without a verdict.
+- **SOLO probes** when the probe interval has passed since a sample last
+  kept M fresh and since the last probe ended, 1 s after a first OCCUPIED
+  verdict, and early when, after startup and with ACKs flowing, the smoothed
+  RTT has stayed above 3 × (B + min(ack pace, B)) for max(2 s, 4 RTT) while
+  data waited on the flight allowance for at least half of that time. The
+  interval is 8 s after a probe with p below 60% of the smoothed RTT before
+  it, otherwise it doubles, up to 24 s. EMPTY sets M = p: this is how M rises
+  with the path. An undecided probe with p at least 85% of the smoothed RTT
+  before it drained no queue of the sender's own, so the path delay itself
+  rose: M = p and the interval returns to 8 s. Any other verdict leaves M.
+- **Regimes.** A connection starts in SOLO. Two or more OCCUPIED verdicts in
+  a row, the last at least 1 s after the first, mean a competitor holds the
+  queue, where yielding to delay would starve this flow: the sender enters
+  COMPETE. Two or more EMPTY verdicts in a row, the last at least 1 s after
+  the first, return it to SOLO. Any other probe outcome starts the count
+  over. An outage keeps the regime and discards the count.
+- **COMPETE** drops the delay bound. The rate is the RFC 9438 Cubic window
+  (C = 0.4, beta = 0.7, Reno-friendly slope 0.53 packets per RTT) divided by
+  the smoothed RTT, at least 100 pps, still under `max_pps` and the
+  delivery-backed ceilings. On entry, and after an outage, the window is
+  rate × RTT with K = 0. An accepted loss or CE event sets Wmax to
+  rate × RTT and restarts the window at beta × Wmax; application-limited time
+  does not advance it. COMPETE probes 8 s after entry and then at an interval
+  that each probe without an EMPTY verdict doubles, up to 24 s. A probe
+  moves M only down, to a lower p. Startup still active at entry ends as
+  below. On the return to SOLO the rate curve resumes as if cut to the
+  current rate (anchor = rate / 0.8), and the probe interval is 8 s.
+- **Startup exit.** Startup also ends, without a congestion event, once the
+  smoothed RTT has stayed above B for max(B, 100 ms) with no probe running
+  and no outage. The anchor is 1.25 × the measured delivery rate (the
+  delivery-backed ceiling divided by its allowance of 4), at most the startup
+  rate reached; delivery evidence restarts from that anchor.
+- **Repair.** After startup, while a SOLO send pass found the smoothed RTT
+  above B within the last 1 s + 2 RTT and the last accepted loss event is at
+  least 32 RTT old, the bound and not the rate is what holds the sender: the
+  risk policy is given rate 0, so the `cc` term of raw risk is 0 and the
+  end-of-message tail has kt = 0.
+
+Protocol-stat snapshots report `cc_min_rtt_ns` (M, zero before the first
+sample), `cc_compete`, `cc_drain_probes` and `cc_regime_switches`.
 
 Congestion events (all respect a guard: evidence must have been *sent* more
 than event_guard_rtts × RTT after the previous accepted event):
@@ -1573,8 +1631,9 @@ literals.
   restart, excluding old-epoch receipts. Hidden curve progress behind `max_pps`
   is reduced before promotion can release it as a byte-rate jump. Outstanding
   flight is conservatively priced at max(current charge, largest outstanding
-  recorded charge). Integer rate conversion retains a one-micro-packet/s floor,
-  including `max_pps=0`; there is no 100 pps rate floor.
+  recorded charge), except under the SOLO delay bound, which replaces that
+  price. Integer rate conversion retains a one-micro-packet/s floor,
+  including `max_pps=0`; outside COMPETE there is no 100 pps rate floor.
 - Accepted loss/CE backs off one **active R0** before handing off to the
   existing normal controller and its actual-rate bound. **Only while startup is
   active**, an accepted loss or CE event additionally bounds the discovered rate
@@ -1586,7 +1645,8 @@ literals.
   an idle or app-limited sender must not further reduce that ordinary-mode cut.
   This uses already-stored overlapping evidence and does not promise one-event
   convergence to actual path capacity. Quiet or delay-only feedback still cannot
-  trigger a cut by itself. A congested first sample
+  trigger a cut by itself; the delay response's startup exit is not a
+  congestion event. A congested first sample
   may measure R0 but cannot increase the bootstrap anchor: it exits immediately
   at min(seed, bootstrap) in network-byte units, even if the same ACK changes TU;
   it consumes the mark once, and normal CC applies beta.
