@@ -597,11 +597,12 @@ once-per-unique-packet rule. A meter refills at the cap, holds at most
 max(100 ms of the cap, 4 packets) of credit and lets at most max(100 ms of the
 cap, 8 packets) be taken as debt. The credit makes the cap an average over
 100 ms: a peer or a receiver that stalls for tens of milliseconds and then
-catches up is not marked while its average is below the cap. The debt makes the signal level-triggered,
-like the ring: marking continues until the peer has been below the cap long
-enough to repay it, so the average converges on the cap; marking only the
-excess packets would leave the peer above the cap by whatever mark rate its
-controller absorbs. A zero cap earns no credit: every such packet is marked.
+catches up is not marked while its average is below the cap. The debt makes
+the signal level-triggered, like the ring: marking continues until the peer
+has been below the cap long enough to repay it, so the average converges on
+the cap; marking only the excess packets would leave the peer above the cap by
+whatever mark rate its controller absorbs. A zero cap earns no credit: every
+such packet is marked.
 Over-cap packets are still delivered and acknowledged; a cap never drops or
 delays anything. The endpoint-wide meter is shared: every association is
 marked while the sum is over, with no per-association split, and the peers'
@@ -617,8 +618,10 @@ The receiver can only push a sender down as far as that sender's response to
 continuous CE allows: a cap needs several packets per RTT to act on (on a
 sub-millisecond path a slow sender has regrown from a cut before its next
 packet), and the sender policy's minimum growth sets a rate below which marking
-has no further effect (with the current policy roughly 150 pps at 20 ms RTT,
-more on longer paths; a policy property, not a protocol constant).
+has no further effect (with the current policy about 5.5 pps per millisecond
+of RTT: roughly 150 pps at 20 ms and 800 pps at 150 ms, where a cap of 500 was
+measured to leave the peer at 630-790 pps with every packet marked; a policy
+property, not a protocol constant).
 
 ## Frame stream
 
