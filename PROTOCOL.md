@@ -594,8 +594,10 @@ local resource budget: it is not acknowledged as received, so it takes no
 credit and is never marked). A packet that arrives without a whole credit counts as CE
 exactly like a packet received while the ring is full, with the same
 once-per-unique-packet rule. A meter refills at the cap, holds at most
-max(10 ms of the cap, 4 packets) of credit and lets at most max(100 ms of the
-cap, 8 packets) be taken as debt. The debt makes the signal level-triggered,
+max(100 ms of the cap, 4 packets) of credit and lets at most max(100 ms of the
+cap, 8 packets) be taken as debt. The credit makes the cap an average over
+100 ms: a peer or a receiver that stalls for tens of milliseconds and then
+catches up is not marked while its average is below the cap. The debt makes the signal level-triggered,
 like the ring: marking continues until the peer has been below the cap long
 enough to repay it, so the average converges on the cap; marking only the
 excess packets would leave the peer above the cap by whatever mark rate its

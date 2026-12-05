@@ -260,21 +260,22 @@ fn marked(cap: &mut ReceiveCap, pps: u64, arrivals_pps: u64, from_ms: u64, to_ms
 
 #[test]
 fn rate_cap_receive_meter_marks_while_over_and_until_repaid() {
-    // At the cap nothing is marked, including reads batched within the 10 ms credit.
+    // At the cap nothing is marked, including a peer that stalls and delivers
+    // each 100 ms of the cap as one batch within the 100 ms credit.
     let mut cap = ReceiveCap::default();
     assert_eq!(marked(&mut cap, 1000, 1000, 1_000, 3_000), 0);
     let mut cap = ReceiveCap::default();
     let mut over = 0;
-    for step in 0..200u64 {
-        for _ in 0..9 {
-            over += !cap.admit(1000, (1_000 + step * 10) * MS) as u64;
+    for step in 0..20u64 {
+        for _ in 0..100 {
+            over += !cap.admit(1000, (1_000 + step * 100) * MS) as u64;
         }
     }
     assert_eq!(over, 0);
     // Twice the cap: after the credit is gone every packet is marked, not half.
     let mut cap = ReceiveCap::default();
     let over = marked(&mut cap, 1000, 2000, 1_000, 3_000);
-    assert!((3970..=3990).contains(&over), "{over}");
+    assert!((3790..=3810).contains(&over), "{over}");
     // Back at half the cap: marked until the 100 ms (100-packet) debt is repaid.
     let over = marked(&mut cap, 1000, 500, 3_000, 4_000);
     assert!((95..=105).contains(&over), "{over}");
@@ -602,13 +603,19 @@ fn rate_cap_out_total_is_split_between_busy_connections_and_returned_by_an_idle_
         "sent {rates:?} pps, total cap {CAP}"
     );
     // Held for those 2.5 s: that time is neither startup progress nor curve time.
+    // Each interval is excluded once: what local service already slid (a pump
+    // that the machine did not run on time) is not counted by the hold again.
     for (before, peer) in held.iter().zip([first, second]) {
         let after = net.stats(source, peer);
         assert!(before.cc_out_total_limited && after.cc_out_total_limited);
         let startup = after.startup_active_time_ns - before.startup_active_time_ns;
         let paused = after.cc_out_total_paused_ns - before.cc_out_total_paused_ns;
+        let local = after.cc_local_service_paused_ns - before.cc_local_service_paused_ns;
         assert!(startup <= MS, "startup progressed {startup} ns while held");
-        assert!(paused >= 2_250 * MS, "only {paused} ns of 2.5 s held were excluded");
+        assert!(
+            paused + local >= 2_250 * MS,
+            "only {paused} ns held + {local} ns local service of 2.5 s were excluded"
+        );
     }
     // One goes idle: the other gets the whole total.
     net.feeds.pop();

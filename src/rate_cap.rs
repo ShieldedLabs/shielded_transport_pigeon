@@ -36,9 +36,12 @@ impl RateLimits {
 const TOKEN: u64 = 1_000_000_000; // one packet, in packet-nanoseconds per second
 const OUT_WINDOW_NS: u64 = 100_000_000;
 
-/// Receive-side meter. Credit refills at `pps` up to `max(pps / 100, 4)` packets
-/// (10 ms of the cap, at least the sender's four-packet catch-up burst), so
-/// scheduling jitter below the cap is not marked. Every packet takes one credit,
+/// Receive-side meter. Credit refills at `pps` up to `max(pps / 10, 4)` packets
+/// (100 ms of the cap, at least the sender's four-packet catch-up burst): the
+/// cap is on the average over that time, so a sender or receiver that stalls
+/// for tens of milliseconds and then catches up is not marked below the cap.
+/// A shorter credit caps the instantaneous rate instead and holds such a peer
+/// at its duty cycle times the cap. Every packet takes one credit,
 /// if necessary as debt up to `max(pps / 10, 8)` packets (100 ms), and a packet
 /// that arrives without a whole credit is over the cap. The debt makes the
 /// signal a level, like a full receive ring: marking continues until the peer
@@ -61,7 +64,7 @@ impl ReceiveCap {
         let pps = pps.min(1_000_000_000); // far above any reachable rate; no overflow below
         let (credit, debt) = match pps {
             0 => (0, TOKEN),
-            _ => ((pps / 100).max(4) * TOKEN, (pps / 10).max(8) * TOKEN),
+            _ => ((pps / 10).max(4) * TOKEN, (pps / 10).max(8) * TOKEN),
         };
         if !self.started {
             (self.started, self.level, self.last_ns) = (true, debt + credit, now);
