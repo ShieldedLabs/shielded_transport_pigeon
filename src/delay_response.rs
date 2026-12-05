@@ -26,6 +26,9 @@ const PROBE_INTERVAL_MIN_NS: u64 = 8_000_000_000;
 const PROBE_INTERVAL_MAX_NS: u64 = 24_000_000_000;
 /// A sample within this of M keeps M fresh.
 const MIN_RTT_FRESH_NS: u64 = 1_000_000;
+/// In startup M is stale once no sample stood near it for this long, the shortest probe interval: the next
+/// sample above it replaces it.
+const STARTUP_STALE_MIN_NS: u64 = PROBE_INTERVAL_MIN_NS;
 /// A probe whose post-drain minimum is below this share of the RTT before it found a queue of our own.
 const PROBE_FOUND_PCT: u64 = 60;
 /// A probe whose post-drain minimum is at least this share of the RTT before it drained nothing: the path
@@ -147,8 +150,8 @@ pub(super) struct DelayResponse {
 }
 impl DelayResponse {
     /// Every delay-corrected RTT sample. M is the lowest sample since the last drain probe; a probe's samples
-    /// are those of packets sent after the flight drained.
-    pub(super) fn sample(&mut self, sample: u64, now: u64) {
+    /// are those of packets sent after the flight drained. `startup` is whether startup is still active.
+    pub(super) fn sample(&mut self, sample: u64, now: u64, startup: bool) {
         if sample == 0 {
             return;
         }
@@ -166,6 +169,19 @@ impl DelayResponse {
             if self.probe_samples >= PROBE_SAMPLES {
                 self.finish_probe(now, true);
             }
+            return;
+        }
+        // Startup ends once the smoothed RTT stays above B. An M from before a long quiet time (the handshake,
+        // before another flow filled the queue) does not describe the path startup is about to probe, and
+        // would end it at its first samples, before it has delivered at any rate worth anchoring on. Sparse
+        // samples in the quiet time (keepalives) stand above M and do not refresh it, so staleness is judged
+        // by `fresh_ns`, not by the age of the last sample.
+        if startup
+            && sample > self.min_rtt_ns
+            && now.saturating_sub(self.fresh_ns) >= STARTUP_STALE_MIN_NS
+        {
+            self.min_rtt_ns = sample;
+            self.fresh_ns = now;
             return;
         }
         if self.min_rtt_ns == 0 || sample <= self.min_rtt_ns {

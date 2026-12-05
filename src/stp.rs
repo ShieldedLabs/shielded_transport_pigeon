@@ -12748,7 +12748,7 @@ fn observe_rtt_sample(
     // The minimum is used by FEC risk, never as congestion-cut evidence.
     state.target_min_rtt_ns = state.target_min_rtt_ns.min(sample);
     crate::target_validation::risk_rtt(&state.target_state, sample, state.target_min_rtt_ns);
-    state.delay.sample(sample, now);
+    state.delay.sample(sample, now, state.startup_active());
     state.startup_sample(sample, now);
 }
 fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &CongestionPolicy) {

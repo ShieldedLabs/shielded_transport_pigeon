@@ -56,13 +56,13 @@ fn flight_is_what_the_rate_sends_in_the_bound_plus_ack_pace() {
     let unbounded = rate_mul_div(410, charge, charge.max(s.startup.flight_charge)).max(1);
     assert_eq!(s.allowed_flight(T0, RATE), unbounded);
     // M = 100 ms: B = 175 ms. A 400 ms smoothed RTT holds a queue the bound does not pay for.
-    s.delay.sample(100 * MS, T0);
+    s.delay.sample(100 * MS, T0, false);
     assert_eq!(s.allowed_flight(T0, RATE), 175 + 10);
     assert_eq!(s.allowed_flight(T0, 2 * RATE), 2 * (175 + 10));
     // The bound follows M, not the smoothed RTT ...
     s.RTT_mean = 9000;
     assert_eq!(s.allowed_flight(T0, RATE), 175 + 10);
-    s.delay.sample(50 * MS, T0);
+    s.delay.sample(50 * MS, T0, false);
     assert_eq!(s.allowed_flight(T0, RATE), 100 + 10);
     // ... and never allows more than the smoothed RTT does.
     s.RTT_mean = 600;
@@ -74,20 +74,20 @@ fn flight_is_what_the_rate_sends_in_the_bound_plus_ack_pace() {
 #[test]
 fn minimum_is_the_lowest_sample_and_stays_fresh_near_it() {
     let mut d = DelayResponse::default();
-    d.sample(0, T0);
+    d.sample(0, T0, false);
     assert_eq!((d.min_rtt_ns, d.interval_ns), (0, 0));
-    d.sample(30 * MS, T0);
+    d.sample(30 * MS, T0, false);
     assert_eq!(
         (d.min_rtt_ns, d.fresh_ns, d.interval_ns),
         (30 * MS, T0, PROBE_INTERVAL_MIN_NS)
     );
-    d.sample(28 * MS, T0 + S);
+    d.sample(28 * MS, T0 + S, false);
     assert_eq!((d.min_rtt_ns, d.fresh_ns), (28 * MS, T0 + S));
     // Within 1 ms of M: M stands and stays fresh. Above: neither.
-    d.sample(29 * MS, T0 + 2 * S);
+    d.sample(29 * MS, T0 + 2 * S, false);
     assert_eq!((d.min_rtt_ns, d.fresh_ns), (28 * MS, T0 + 2 * S));
-    d.sample(29 * MS + 1, T0 + 3 * S);
-    d.sample(500 * MS, T0 + 4 * S);
+    d.sample(29 * MS + 1, T0 + 3 * S, false);
+    d.sample(500 * MS, T0 + 4 * S, false);
     assert_eq!((d.min_rtt_ns, d.fresh_ns), (28 * MS, T0 + 2 * S));
     // No probe while M is fresh; one is due once no sample stood near it for the interval.
     assert!(!d.probe_due(T0 + 10 * S - 1, 60 * MS, 10 * MS, true));
@@ -95,10 +95,61 @@ fn minimum_is_the_lowest_sample_and_stays_fresh_near_it() {
 }
 
 #[test]
+fn startup_replaces_a_minimum_from_before_a_long_quiet_time() {
+    // The handshake measured 20 ms. Keepalive samples above M neither replace it nor keep it fresh.
+    let mut d = DelayResponse::default();
+    d.sample(20 * MS, T0, true);
+    d.sample(90 * MS, T0 + 4 * S, true);
+    d.sample(90 * MS, T0 + 8 * S - 1, true);
+    assert_eq!((d.min_rtt_ns, d.fresh_ns), (20 * MS, T0));
+    // 8 s without a sample near M: the next one above it replaces it and is fresh.
+    d.sample(90 * MS, T0 + 8 * S, true);
+    assert_eq!((d.min_rtt_ns, d.fresh_ns), (90 * MS, T0 + 8 * S));
+    // From there M is the lowest sample again.
+    d.sample(120 * MS, T0 + 8 * S + 1, true);
+    assert_eq!((d.min_rtt_ns, d.fresh_ns), (90 * MS, T0 + 8 * S));
+    d.sample(80 * MS, T0 + 9 * S, true);
+    assert_eq!((d.min_rtt_ns, d.fresh_ns), (80 * MS, T0 + 9 * S));
+    // After startup a stale M waits for the drain probe.
+    let mut d = DelayResponse::default();
+    d.sample(20 * MS, T0, false);
+    d.sample(90 * MS, T0 + 8 * S, false);
+    assert_eq!((d.min_rtt_ns, d.fresh_ns), (20 * MS, T0));
+    // A running probe's sample is the probe's, in startup too.
+    let mut d = DelayResponse::default();
+    d.sample(20 * MS, T0, true);
+    d.probe = Probe::Sampling;
+    d.probe_drained_ns = T0 + 8 * S;
+    d.sample(90 * MS, T0 + 9 * S, true);
+    assert_eq!((d.min_rtt_ns, d.probe_post_ns, d.probe_samples), (20 * MS, 90 * MS, 1));
+}
+
+#[test]
+fn startup_does_not_end_on_a_minimum_from_before_a_long_quiet_time() {
+    // The handshake measured 20 ms; data starts 10 s later into a queue another flow holds at 200 ms.
+    let mut s = connection(200);
+    s.cc_startup_done = false;
+    s.delivery_growth = DeliveryGrowth::new(T0, 4 * RATE);
+    observe_rtt_sample(&mut s, 20 * MS, T0);
+    let now = T0 + 10 * S;
+    observe_rtt_sample(&mut s, 200 * MS, now);
+    // M follows that sample: B = 325 ms holds the 200 ms smoothed RTT and startup goes on.
+    assert_eq!(s.delay.min_rtt_ns, 200 * MS);
+    s.allowed_flight(now, RATE);
+    s.allowed_flight(now + S, RATE);
+    assert!(s.startup_active());
+    // Against the handshake's M, B = 55 ms, the same RTT ends startup.
+    s.delay.min_rtt_ns = 20 * MS;
+    s.allowed_flight(now + S, RATE);
+    s.allowed_flight(now + 2 * S, RATE);
+    assert!(!s.startup_active());
+}
+
+#[test]
 fn drain_probe_refreshes_a_stale_minimum() {
     // The path delay rose from 28 to 60 ms: no sample comes near M any more.
     let mut s = connection(60);
-    s.delay.sample(28 * MS, T0);
+    s.delay.sample(28 * MS, T0, false);
     s.packets_in_flight = 50;
     assert_eq!(s.allowed_flight(T0 + 8 * S - 1, RATE), 60 + 10);
     assert_eq!(s.delay.probe, Probe::Idle);
@@ -121,15 +172,15 @@ fn drain_probe_refreshes_a_stale_minimum() {
         (Probe::Sampling, drained)
     );
     // ... and then takes the samples of packets sent since. One sent before the drain does not count.
-    s.delay.sample(60 * MS, drained + 59 * MS);
+    s.delay.sample(60 * MS, drained + 59 * MS, false);
     assert_eq!(s.delay.probe_samples, 0);
-    s.delay.sample(63 * MS, drained + 63 * MS);
-    s.delay.sample(61 * MS, drained + 70 * MS);
+    s.delay.sample(63 * MS, drained + 63 * MS, false);
+    s.delay.sample(61 * MS, drained + 70 * MS, false);
     assert_eq!(
         (s.delay.probe, s.delay.min_rtt_ns),
         (Probe::Sampling, 28 * MS)
     );
-    s.delay.sample(62 * MS, drained + 80 * MS);
+    s.delay.sample(62 * MS, drained + 80 * MS, false);
     // The third ends the probe. 61 ms is within B = 67 ms: EMPTY, M rises to it.
     assert_eq!(
         (s.delay.probe, s.delay.min_rtt_ns, s.delay.drain_probes),
@@ -147,7 +198,7 @@ fn drain_probe_refreshes_a_stale_minimum() {
 #[test]
 fn drain_probe_phases_end_at_their_deadlines() {
     let mut s = connection(60);
-    s.delay.sample(28 * MS, T0);
+    s.delay.sample(28 * MS, T0, false);
     s.packets_in_flight = 50;
     let start = T0 + 8 * S;
     s.allowed_flight(start, RATE);
@@ -158,7 +209,7 @@ fn drain_probe_phases_end_at_their_deadlines() {
     assert_eq!(s.delay.probe, Probe::Sampling);
     // Sampling waits 1.5 RTT + 100 ms. One sample is enough for a verdict then.
     let drained = start + 420 * MS;
-    s.delay.sample(50 * MS, drained + 100 * MS);
+    s.delay.sample(50 * MS, drained + 100 * MS, false);
     s.allowed_flight(drained + 190 * MS - 1, RATE);
     assert_eq!(s.delay.probe, Probe::Sampling);
     assert_eq!(s.allowed_flight(drained + 190 * MS, RATE), 60 + 10);
@@ -183,7 +234,7 @@ fn drain_probe_phases_end_at_their_deadlines() {
     s.allowed_flight(start + 60 * S, RATE);
     s.allowed_flight(start + 60 * S, RATE);
     assert_eq!(s.delay.probe, Probe::Sampling);
-    s.delay.sample(40 * MS, start + 60 * S + 50 * MS);
+    s.delay.sample(40 * MS, start + 60 * S + 50 * MS, false);
     s.outage.since_ns = Some(start + 60 * S);
     s.allowed_flight(start + 60 * S + 60 * MS, RATE);
     assert_eq!((s.delay.probe, s.delay.min_rtt_ns), (Probe::Idle, 50 * MS));
@@ -414,7 +465,7 @@ fn send_passes_account_flight_gated_time_and_ack_stalls() {
     // RTT 400 ms against B = 55 ms and ack pace 10 ms: far above 3 x (55 + 10).
     let mut now = T0;
     let mut s = connection(400);
-    s.delay.sample(20 * MS, now);
+    s.delay.sample(20 * MS, now, false);
     // 2 s (more than 4 RTT) of passes that end with data waiting on the flight limit: an early probe.
     for _ in 0..20 {
         assert_eq!(pass(&mut s, &mut now, true), Probe::Idle);
@@ -423,14 +474,14 @@ fn send_passes_account_flight_gated_time_and_ack_stalls() {
     assert_eq!(pass(&mut s, &mut now, true), Probe::Draining);
     // Paced or idle passes do not count: no early probe however long the RTT stays high.
     let mut s = connection(400);
-    s.delay.sample(20 * MS, now);
+    s.delay.sample(20 * MS, now, false);
     for _ in 0..60 {
         assert_eq!(pass(&mut s, &mut now, false), Probe::Idle);
     }
     assert_eq!(s.delay.flight_gated_ns, 0);
     // Acks older than max(250 ms, 4 ack paces) are a stall, not a queue.
     let mut s = connection(400);
-    s.delay.sample(20 * MS, now);
+    s.delay.sample(20 * MS, now, false);
     for i in 0..60 {
         now += 100 * MS;
         s.last_ack_received_time = now - 251 * MS;
@@ -449,7 +500,7 @@ fn startup_ends_when_the_bound_stays_binding() {
     let startup = |min_rtt: u64| {
         let mut s = connection(200);
         s.cc_startup_done = false;
-        s.delay.sample(min_rtt, T0);
+        s.delay.sample(min_rtt, T0, true);
         // 4000 packets per second delivered under the startup allowance of 4.
         s.delivery_growth = DeliveryGrowth::new(T0, 4 * RATE);
         s
@@ -505,7 +556,7 @@ fn startup_ends_when_the_bound_stays_binding() {
 fn presumed_risk_is_off_while_the_bound_holds_without_loss() {
     // RTT 100 ms against B = 55 ms: the bound is what holds the sender.
     let mut s = connection(100);
-    s.delay.sample(20 * MS, T0);
+    s.delay.sample(20 * MS, T0, false);
     assert!(!s.delay_quiets_risk(T0));
     s.allowed_flight(T0, RATE);
     assert!(s.delay_quiets_risk(T0));
@@ -523,7 +574,7 @@ fn presumed_risk_is_off_while_the_bound_holds_without_loss() {
     assert!(!s.delay_quiets_risk(t + 1100 * MS + 1));
     // Not in startup, with an unknown RTT, or in COMPETE, where the bound does not hold the sender.
     let mut s = connection(100);
-    s.delay.sample(20 * MS, T0);
+    s.delay.sample(20 * MS, T0, false);
     s.allowed_flight(T0, RATE);
     s.cc_startup_done = false;
     assert!(!s.delay_quiets_risk(T0));
@@ -531,7 +582,7 @@ fn presumed_risk_is_off_while_the_bound_holds_without_loss() {
     s.RTT_mean = u16::MAX;
     assert!(!s.delay_quiets_risk(T0));
     let mut s = connection(100);
-    s.delay.sample(20 * MS, T0);
+    s.delay.sample(20 * MS, T0, false);
     enter_compete(&mut s.delay, T0);
     s.allowed_flight(T0, RATE);
     assert!(!s.delay_quiets_risk(T0));
@@ -541,7 +592,7 @@ fn presumed_risk_is_off_while_the_bound_holds_without_loss() {
 fn compete_follows_the_cubic_window_over_the_smoothed_rtt() {
     let pps = |upps: Option<u64>| upps.unwrap() as f64 / 1e6;
     let mut s = connection(100);
-    s.delay.sample(20 * MS, T0);
+    s.delay.sample(20 * MS, T0, false);
     s.delivery_growth = DeliveryGrowth::new(T0, 4 * RATE);
     // SOLO: the rate curve stands, and its events are not Cubic's.
     assert_eq!(s.compete_rate(T0, RATE, None), None);
@@ -604,7 +655,7 @@ fn regime_changes_reach_the_rate_controller_at_the_next_send_pass() {
     // COMPETE decided during startup: startup ends at the delivery rate before the rate is computed.
     let mut s = connection(100);
     s.cc_startup_done = false;
-    s.delay.sample(20 * MS, T0);
+    s.delay.sample(20 * MS, T0, false);
     s.delivery_growth = DeliveryGrowth::new(T0, 4 * RATE);
     let ceiling = s.startup_rate(None);
     s.delay_pre_rate(T0, &cc, None);
