@@ -170,6 +170,14 @@ pub(super) struct DelayLossState {
 impl DelayResponse {
     /// Every delay-corrected RTT sample. M is the lowest sample since the last drain probe; a probe's samples
     /// are those of packets sent after the flight drained. `startup` is whether startup is still active.
+    /// The RTT floor, at most `min_rtt_ns`; `min_rtt_ns` itself before the first sample set a floor.
+    fn floor_or(&self, min_rtt_ns: u64) -> u64 {
+        if self.floor_rtt_ns == 0 {
+            min_rtt_ns
+        } else {
+            self.floor_rtt_ns.min(min_rtt_ns)
+        }
+    }
     pub(super) fn sample(&mut self, sample: u64, now: u64, startup: bool) {
         if sample == 0 {
             return;
@@ -234,7 +242,7 @@ impl DelayResponse {
             self.high_since_ns = 0;
             return scheduled;
         }
-        let bound = bound_ns(self.floor_rtt_ns.max(1).min(self.min_rtt_ns.max(1)));
+        let bound = bound_ns(self.floor_or(self.min_rtt_ns));
         // The ack-pace term is capped at B: at a starved rate ack pace is the packet interval, hundreds of ms,
         // which would put this threshold above a competitor's full queue.
         if !steady
@@ -307,7 +315,7 @@ impl DelayResponse {
         let (post, pre, old) = (self.probe_post_ns, self.probe_pre_rtt_ns, self.min_rtt_ns);
         let bound = bound_ns(old);
         let empty = sampled && post <= bound;
-        let floor_bound = bound_ns(self.floor_rtt_ns.max(1).min(old.max(1)));
+        let floor_bound = bound_ns(self.floor_or(old));
         let occupied = sampled
             && post
                 > floor_bound

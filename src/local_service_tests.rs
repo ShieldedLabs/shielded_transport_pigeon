@@ -203,7 +203,7 @@ fn local_service_zero_local_app_and_rtt_trace_keeps_baseline_epoch() {
     update_app_limit(&mut s, T + 100_000_000, false);
     assert_eq!(s.congestion_event_time_ns, before, "repeated app-empty observations preserve the baseline epoch");
     let now = T + 100_000_000;
-    let old_k = crate::ship::CC.recovery_rtts * s.RTT_mean as u64 * 100_000;
+    let old_k = curve_k_ns(&crate::ship::CC, s.RTT_mean);
     let new_k = crate::ship::CC.recovery_rtts * 1000 * 100_000;
     let current_t = now.saturating_sub(s.congestion_event_time_ns);
     let expected = rtt_reanchor_age(current_t, s.congestion_event_rate_upps, old_k, new_k,

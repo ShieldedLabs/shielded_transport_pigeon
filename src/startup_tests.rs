@@ -15,7 +15,7 @@ fn rate(s: &ConnectionStateConnected, now: u64) -> u64 {
     state_rate(
         s,
         now.saturating_sub(s.congestion_event_time_ns),
-        crate::ship::CC.recovery_rtts * s.RTT_mean as u64 * 100_000,
+        curve_k_ns(&crate::ship::CC, s.RTT_mean),
         &crate::ship::CC,
     )
     .0

@@ -29,7 +29,7 @@ fn connection(rtt_ms: u64, anchor_pps: u64) -> ConnectionStateConnected {
 /// The rate curve in packets per second, `t` after an event of `class`.
 fn rate(s: &mut ConnectionStateConnected, class: EventClass, t: u64) -> f64 {
     s.regrowth.class = class;
-    let k = CC.recovery_rtts * s.RTT_mean as u64 * 100_000;
+    let k = curve_k_ns(&CC, s.RTT_mean);
     state_rate(s, t, k, CC).0 as f64 / 1e6
 }
 #[test]

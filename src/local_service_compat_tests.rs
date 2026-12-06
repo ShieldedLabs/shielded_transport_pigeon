@@ -7,7 +7,7 @@ fn trace(observe: fn(&mut ConnectionStateConnected, u64)) -> Vec<Point> {
         let cc = &crate::ship::CC;
         let age = if s.is_app_limited { s.app_limit_time_offset }
             else { now.saturating_sub(s.congestion_event_time_ns) };
-        let rate = state_rate(s, age, cc.recovery_rtts * s.RTT_mean as u64 * 100_000,
+        let rate = state_rate(s, age, crate::stp::curve_k_ns(cc, s.RTT_mean),
             cc).0;
         out.push((s.congestion_event_time_ns, s.app_limit_time_offset,
             s.congestion_event_rate_upps, rate, s.RTT_mean, s.is_app_limited));
