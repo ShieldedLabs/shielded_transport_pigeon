@@ -11542,6 +11542,12 @@ pub(crate) fn new_reference_pump_with_options(
                                         Some(rate) => (rate, 'C'),
                                         None => (allowed_bandwidth_upps, cubic_mode),
                                     };
+                                    let allowed_bandwidth_upps = state.queue_clamp(
+                                        current_time_now_ns,
+                                        allowed_bandwidth_upps,
+                                        &cc,
+                                        max_pps,
+                                    );
                                     let allowed_bandwidth_upps = local_rate_limit(
                                         allowed_bandwidth_upps.max(1),
                                         max_pps,

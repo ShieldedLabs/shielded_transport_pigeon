@@ -57,6 +57,8 @@ const STARTUP_EXIT_ANCHOR_PCT: u64 = 125;
 const RISK_QUIET_RTTS: u64 = 32;
 /// The bound counts as holding the sender for 2 RTT plus this after the smoothed RTT last stood above B.
 const RISK_QUIET_HOLD_NS: u64 = 1_000_000_000;
+/// Shortest standing-queue window.
+const QWIN_MIN_NS: u64 = 50_000_000;
 /// RFC 9438 Cubic constants C and beta.
 const CUBIC_C: f64 = 0.4;
 const CUBIC_BETA: f64 = 0.7;
@@ -169,6 +171,14 @@ pub(super) struct DelayResponse {
     cubic_pass_ns: u64,
     /// Back in SOLO: the rate curve resumes from the rate in force at the next send pass.
     resync: bool,
+    /// Standing-queue window: the minimum RTT sample of the current and the previous window of about one
+    /// smoothed RTT. Jitter is spikes and does not lift it; only a queue every packet waits in does.
+    qwin_start_ns: u64,
+    qwin_min_ns: u64,
+    qwin_prev_min_ns: u64,
+    qwin_len_ns: u64,
+    /// SOLO: the rate is held to the delivered rate while the standing queue exceeds B.
+    queue_clamped: bool,
     drain_probes: u64,
     regime_switches: u64,
 }
@@ -208,6 +218,13 @@ impl DelayResponse {
         } else {
             self.floor_window_min_ns = self.floor_window_min_ns.min(sample);
             self.floor_rtt_ns = self.floor_rtt_ns.min(sample);
+        }
+        if self.qwin_start_ns == 0 || now.saturating_sub(self.qwin_start_ns) >= self.qwin_len_ns.max(QWIN_MIN_NS) {
+            self.qwin_prev_min_ns = self.qwin_min_ns;
+            self.qwin_min_ns = sample;
+            self.qwin_start_ns = now.max(1);
+        } else {
+            self.qwin_min_ns = self.qwin_min_ns.min(sample);
         }
         if self.interval_ns == 0 {
             self.interval_ns = PROBE_INTERVAL_MIN_NS;
@@ -534,6 +551,43 @@ impl ConnectionStateConnected {
             self.end_startup_at_delivery(now);
         }
     }
+    /// Once per send pass, SOLO after startup: while the standing queue (the lowest RTT of the last one to two
+    /// smoothed RTTs) stays above B, the rate may not exceed the delivered rate, and the rate curve restarts at
+    /// that rate each pass, so it does not grow. The flight bound alone only limits the queue while the rate is
+    /// at or below the path rate; a rate above it grows the queue until the path collapses (#471, cellular).
+    pub(super) fn queue_clamp(&mut self, now: u64, rate_upps: u64, cc: &CongestionPolicy, max_pps: Option<u64>) -> u64 {
+        let d = &self.delay;
+        let standing = d.qwin_prev_min_ns.min(d.qwin_min_ns);
+        let active = d.regime == Regime::Solo
+            && d.probe == Probe::Idle
+            && !self.startup_active()
+            && !self.is_app_limited
+            && self.outage.since_ns.is_none()
+            && d.min_rtt_ns != 0
+            && d.qwin_prev_min_ns != 0
+            && standing > bound_ns(d.min_rtt_ns);
+        let delivered = self.delivery_growth.ceiling() / self.delivery_allowance().max(1);
+        if active != self.delay.queue_clamped {
+            println!(
+                "queue clamp {}  standing rtt {:.1} ms  bound {:.1} ms  rate {} pps  delivered {} pps",
+                if active { "ON" } else { "off" },
+                standing as f64 / 1e6,
+                bound_ns(d.min_rtt_ns) as f64 / 1e6,
+                rate_upps / 1_000_000,
+                delivered / 1_000_000
+            );
+            self.delay.queue_clamped = active;
+        }
+        if !active || delivered == 0 {
+            return rate_upps;
+        }
+        let rate = rate_upps.min(delivered).max(RATE_FLOOR_UPPS);
+        // The curve restarts each pass where a cut to `rate` would leave it: frozen at the delivered rate.
+        self.congestion_event_rate_upps = local_rate_limit((rate as f64 / cc.beta) as u64, max_pps).max(1);
+        self.congestion_event_time_ns = now;
+        self.app_limit_time_offset = 0;
+        rate
+    }
     /// Once per send pass: in COMPETE the rate proposed to the local and delivery-growth limits is the Cubic
     /// window over the smoothed RTT instead of the rate curve's `curve_upps`. Never below RATE_FLOOR_UPPS.
     pub(super) fn compete_rate(
@@ -623,6 +677,7 @@ impl ConnectionStateConnected {
             0 => rate_upps,
             d => d.min(rate_upps),
         };
+        self.delay.qwin_len_ns = rtt * 100_000;
         let floor_100us = self.delay.floor_or(self.delay.min_rtt_ns) / 100_000;
         let probe_cap = (rate_mul_div(delivered, floor_100us, 10_000) / 1_000_000 * DRAIN_SHARE_PCT / 100)
             .max(DRAIN_FLIGHT);
