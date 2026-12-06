@@ -11802,6 +11802,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     update_app_limit(state, current_time_now_ns, has_data);
                                     state.delay.pass_end(
                                         has_data && state.packets_in_flight >= allowed_packets_in_flight,
+                                        has_data,
                                     );
                                     state.out_hold_set(
                                         has_data && out_held,

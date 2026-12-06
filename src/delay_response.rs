@@ -13,6 +13,11 @@ const BOUND_MIN_RTT_PCT: u64 = 150;
 const BOUND_SLACK_NS: u64 = 25_000_000;
 /// Packets allowed in flight while a drain probe runs.
 const DRAIN_FLIGHT: u64 = 4;
+/// A probe holds the flight to this share of the delivered rate times the floor RTT.
+const DRAIN_SHARE_PCT: u64 = 50;
+/// Time constant of the busy share, and the share below which no probe starts.
+const BUSY_TAU_NS: f64 = 2e9;
+const BUSY_MIN: f64 = 0.25;
 /// The drain phase of a probe ends after 2 RTT plus this at the latest.
 const DRAIN_SLACK_NS: u64 = 300_000_000;
 /// The sampling phase of a probe waits 1.5 RTT, the RTT capped at this, ...
@@ -136,6 +141,15 @@ pub(super) struct DelayResponse {
     flight_gated: bool,
     gate_pass_ns: u64,
     flight_gated_ns: u64,
+    /// Whether the last send pass ended with data waiting (on the flight limit or the pacer), and the share of
+    /// recent time so spent (BUSY_TAU_NS average). A sender that is not waiting gains nothing from a probe's
+    /// verdict, so it does not probe.
+    busy: bool,
+    busy_frac: f64,
+    /// The running probe: when it started and the flight it holds the sender to (half the delivered rate
+    /// times the floor RTT, at least DRAIN_FLIGHT).
+    probe_start_ns: u64,
+    probe_cap: u64,
     regime: Regime,
     /// A first probe verdict for the other regime, made at `verdict_ns`, awaits its confirmation.
     verdict_pending: bool,
@@ -237,6 +251,12 @@ impl DelayResponse {
     /// limit held the sender for at least half of that time. `steady` is false in startup, an outage or an
     /// ack stall.
     fn probe_due(&mut self, now: u64, rtt_ns: u64, ack_pace_ns: u64, steady: bool) -> bool {
+        let due = self.probe_due_inner(now, rtt_ns, ack_pace_ns, steady);
+        // An application-limited sender is held by neither the bound nor the Cubic rate: the verdict would
+        // change nothing it gets, and the probe would only delay it. The probe waits until it is busy.
+        due && self.busy_frac >= BUSY_MIN
+    }
+    fn probe_due_inner(&mut self, now: u64, rtt_ns: u64, ack_pace_ns: u64, steady: bool) -> bool {
         let scheduled = self.next_probe_ns != 0 && now >= self.next_probe_ns;
         if self.regime == Regime::Compete {
             self.high_since_ns = 0;
@@ -279,18 +299,21 @@ impl DelayResponse {
         steady: bool,
         outage: bool,
         in_flight: u64,
+        cap: u64,
     ) {
         match self.probe {
             Probe::Idle => {
                 if self.probe_due(now, rtt_ns, ack_pace_ns, steady) && !outage {
                     self.probe = Probe::Draining;
+                    self.probe_start_ns = now;
+                    self.probe_cap = cap;
                     self.probe_pre_rtt_ns = rtt_ns;
                     self.probe_samples = 0;
                     self.probe_deadline_ns = now + 2 * rtt_ns + DRAIN_SLACK_NS;
                 }
             }
             Probe::Draining => {
-                if in_flight <= DRAIN_FLIGHT || now >= self.probe_deadline_ns {
+                if in_flight <= self.probe_cap || now >= self.probe_deadline_ns {
                     self.probe = Probe::Sampling;
                     self.probe_drained_ns = now;
                     self.probe_deadline_ns =
@@ -322,6 +345,16 @@ impl DelayResponse {
                     .saturating_add(self.ack_pace_ns.min(floor_bound))
                     .saturating_mul(OCCUPIED_BOUNDS);
         let was = self.regime;
+        println!(
+            "drain probe {:?}  cap {} pkts  drain {:.0} ms  total {:.0} ms  post-drain rtt: {:.1} ms  pre {:.1} ms  verdict {}",
+            was,
+            self.probe_cap,
+            self.probe_drained_ns.saturating_sub(self.probe_start_ns) as f64 / 1e6,
+            now.saturating_sub(self.probe_start_ns) as f64 / 1e6,
+            post as f64 / 1e6,
+            pre as f64 / 1e6,
+            if !sampled { "none" } else if empty { "EMPTY" } else if occupied { "OCCUPIED" } else { "undecided" }
+        );
         self.probe = Probe::Idle;
         self.probe_end_ns = now;
         self.probe_samples = 0;
@@ -437,8 +470,9 @@ impl DelayResponse {
         true
     }
     /// End of a send pass: whether data is left waiting on the flight limit.
-    pub(super) fn pass_end(&mut self, flight_gated: bool) {
+    pub(super) fn pass_end(&mut self, flight_gated: bool, busy: bool) {
         self.flight_gated = flight_gated;
+        self.busy = busy;
     }
     /// A TU change: the Cubic window maximum is in packets and follows the rate's conversion.
     pub(super) fn rescale(&mut self, old_charge: u64, charge: u64) {
@@ -583,6 +617,23 @@ impl ConnectionStateConnected {
         // Until the first sample there is no M and no bound. RTT_mean is in units of 100 us, and so is the
         // bound it is compared with; a probe ending in this pass moves the bound from the next pass on.
         let bound = (self.delay.min_rtt_ns != 0).then(|| bound_ns(self.delay.min_rtt_ns) / 100_000);
+        // The probe's flight: half the delivered rate (the evidence ceiling over its allowance, at most the
+        // rate) times the floor RTT. The sender's own queue drains at the other half; the pipe keeps flowing.
+        let delivered = match self.delivery_growth.ceiling() / self.delivery_allowance().max(1) {
+            0 => rate_upps,
+            d => d.min(rate_upps),
+        };
+        let floor_100us = self.delay.floor_or(self.delay.min_rtt_ns) / 100_000;
+        let probe_cap = (rate_mul_div(delivered, floor_100us, 10_000) / 1_000_000 * DRAIN_SHARE_PCT / 100)
+            .max(DRAIN_FLIGHT);
+        {
+            let d = &mut self.delay;
+            if d.gate_pass_ns != 0 {
+                let dt = now.saturating_sub(d.gate_pass_ns) as f64;
+                let b = if d.busy { 1.0 } else { 0.0 };
+                d.busy_frac += (b - d.busy_frac) * (dt / BUSY_TAU_NS).min(1.0);
+            }
+        }
         if let Some(bound) = bound {
             let outage = self.outage.since_ns.is_some();
             let steady = self.cc_startup_done
@@ -598,6 +649,7 @@ impl ConnectionStateConnected {
                 steady,
                 outage,
                 self.packets_in_flight,
+                probe_cap,
             );
             let over = rtt > bound;
             // In COMPETE the bound is not what holds the sender.
@@ -626,7 +678,7 @@ impl ConnectionStateConnected {
         let sawtooth = rate_mul_div(rate_upps, self.ack_pace_estimate as u64, 10_000);
         let mut allowed = (bdp.saturating_add(sawtooth) / 1_000_000).max(1);
         if bound.is_some() && self.delay.probe != Probe::Idle {
-            allowed = allowed.min(DRAIN_FLIGHT);
+            allowed = allowed.min(self.delay.probe_cap.max(DRAIN_FLIGHT));
         }
         // The delay bound replaces the startup packet charge's scaling of the flight.
         if bound.is_none() || compete {
