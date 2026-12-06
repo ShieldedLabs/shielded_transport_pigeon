@@ -5,10 +5,9 @@
 //!                   [--timeout 600] [--idle 10] [--out report.json]
 //!                   [--giant 256M|1G] (one whole framed message, binary units)
 //!                   [--giant-warmup S] (wait up to S seconds for TU stabilization; giant default 5)
-//! Report: udp_payload_tu, fec_block_bytes_by_id, receiver_fec_decode_last_tail_ms. Decode tail uses the receiver
+//! Report: udp_payload_tu, receiver_fec_decode_last_tail_ms. Decode tail uses the receiver
 //! clock: last accepted FEC block to delivery, excludes surplus repairs. Giant demo: send --to STPADDR --giant 1G
 //! --timeout 600 --idle 30. Both endpoints must support extended FEC kind 2 for messages above 64000 source blocks.
-//!                   [--loss-trace events.csv] (S/F/L/A sender event CSV; see loss_trace.rs)
 //!
 //! Both: [--queue-us 1000000] [--queue-min 4194304] [--queue-max 67108864] [--max-pps N] (the pre-existing
 //! send_buffer_params and max_pps resource limits). Transport policy is fixed: slow110 loss/ECN packet-rate control,
@@ -23,14 +22,10 @@
 //! include per-queue completion goodput/last-byte p50,p99, plus fixed-window goodput.
 //! --duration S: saturated measurement for S seconds; requests receiver status while sending.
 //! --send-on-ms N --send-off-ms N: application submission duty cycle (queued packets drain normally).
-//! --loss-episodes 1: record loss episode diagnostics without changing control behaviour.
 //! estimator_series: [seconds, FEC estimate, sample, sent, lost, UDP bytes, RTT us, CC pps, app-limited entries].
 //! --mix classes [--classes "SIZE:COUNT,..."] sends fixed counts per size class (default
 //! 1000:200,65536:200,1048576:50,5242880:20,52428800:5), shuffled by --seed; the report then groups by class instead of
-//! size bucket. Per class: delivery, mean redundancy actually sent. Test loss injection: STP_TEST_DROP_PPM=n in the
-//! environment drops n per million outgoing data packets in that process's network thread;
-//! STP_TEST_DROP_SCHEDULE="0:0.5,20:4,24:0.5,@60" (seconds:percent from network thread start, optional @period repeat)
-//! varies it over time, and STP_TEST_DROP_BURST=n makes drops come in runs of n packets.
+//! size bucket. Per class: delivery and latency.
 //!
 //! Every message, data or control, is framed `[id u32 LE][total len u32 LE][blake3(payload) 32B][payload]`. Data ids
 //! are 0..count; ids from CTRL_BASE up are control messages:
@@ -128,8 +123,6 @@ impl Args {
                 | "mix"
                 | "classes"
                 | "max-message-size"
-                | "loss-trace"
-                | "loss-episodes"
                 | "queues"
                 | "workload"
                 | "bulk-size"
@@ -386,9 +379,6 @@ fn to_v6(ip: std::net::IpAddr) -> std::net::Ipv6Addr {
     }
 }
 fn main() {
-    if let Err(error) = shielded_transport_pigeon::fec_adapt::initialize_research_policy() {
-        die(&error);
-    }
     let mut argv = std::env::args().skip(1);
     let mode = argv.next().unwrap_or_default();
     let args = Args::parse(argv);
@@ -636,74 +626,10 @@ fn poll(
     *wanted = p.current_connections.clone();
     p
 }
-fn mean_transmitted_redundancy(sum_repair_ratios: f64, sent_messages: u64) -> f64 {
-    if sent_messages == 0 {
-        0.0
-    } else {
-        100.0 * sum_repair_ratios / sent_messages as f64
-    }
-}
 fn send_duty_off(elapsed_ns: u64, on_ns: u64, off_ns: u64) -> bool {
     off_ns != 0 && elapsed_ns % (on_ns + off_ns) >= on_ns
 }
-fn category_bonus_json(percent: u32, messages: u64, planned_repairs: u64) -> String {
-    format!(
-        ",\"category_bonus_percent\":{percent},\"category_bonus_messages\":{messages},\"category_bonus_repairs\":{planned_repairs},\"category_bonus_repairs_kind\":\"planned_layout_additions_not_emitted\""
-    )
-}
-struct FecTrace(Option<std::io::BufWriter<std::fs::File>>);
-impl FecTrace {
-    fn open(a: &Args) -> Self {
-        use std::io::Write;
-        Self(a.str("loss-trace").map(|p| {
-            let mut w = std::io::BufWriter::new(std::fs::File::create(std::path::Path::new(p).with_extension("fec.csv")).unwrap());
-            writeln!(w, "time_ns,package_id,root_id,offset,tag,message_len,block_bytes,k,n_planned,n_sent,lost,rescue_rounds,rescue_symbols,during_message_topup,tail_repairs,peak_retained_source_bytes").unwrap();
-            w }))
-    }
-    fn record(
-        &mut self,
-        time_ns: u64,
-        rows: &[(
-            ConnectionKey,
-            shielded_transport_pigeon::fec_adapt::FecMessageInfo,
-        )],
-    ) {
-        use std::io::Write;
-        if let Some(w) = &mut self.0 {
-            for (_, m) in rows {
-                writeln!(
-                    w,
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-                    time_ns,
-                    m.package_id,
-                    m.root_id,
-                    m.segment_offset,
-                    m.tag,
-                    m.message_len,
-                    m.block_bytes,
-                    m.k,
-                    m.n_planned,
-                    m.n_sent,
-                    m.lost_during_send,
-                    m.rescue_rounds,
-                    m.rescue_symbols,
-                    m.during_message_topup,
-                    m.tail_repairs,
-                    m.peak_retained_source_bytes
-                )
-                .unwrap();
-            }
-        }
-    }
-    fn flush(&mut self) {
-        use std::io::Write;
-        if let Some(w) = &mut self.0 {
-            w.flush().unwrap();
-        }
-    }
-}
 fn send(a: &Args) {
-    let mut fec_trace = FecTrace::open(a);
     let to = STPAddress::parse(
         a.str("to")
             .unwrap_or_else(|| die("send needs --to STPADDR")),
@@ -844,13 +770,9 @@ fn send(a: &Args) {
             receive_memory: Some(bench_receive_budget(max_message_size, queues)),
             send_queue_count: queues,
             bind_ip: None,
-            record_loss_episodes: a.num::<u8>("loss-episodes", 0) != 0,
-            record_fec_messages: true,
-            loss_trace: a.str("loss-trace").map(std::path::PathBuf::from),
             ..Default::default()
         },
     );
-    let mut fec_info: HashMap<u32, (u32, u32, u32, f64)> = HashMap::new();
     let mut series: Vec<(f64, f64, f64, u64, u64, u64, u64, f64, u64)> = Vec::new();
     let key = to.to_connection_key();
     let unix_epoch_s = std::time::SystemTime::now()
@@ -1050,13 +972,6 @@ fn send(a: &Args) {
             stats = *st;
         }
         sender_thread = p.thread_stats;
-        fec_trace.record(ns(), &p.fec_messages);
-        for (k, m) in &p.fec_messages {
-            let id = m.tag as u32;
-            if *k == key && id < count && m.message_len == sizes[id as usize] {
-                fec_info.insert(id, (m.k, m.n_sent, m.n_planned, m.loss_estimate));
-            }
-        }
         if let Some(s0) = start_ns {
             let t = (ns() - s0) as f64 / 1e9;
             if series.last().is_none_or(|x| t - x.0 >= 1.0) {
@@ -1152,26 +1067,12 @@ fn send(a: &Args) {
         vec![0u64; ngroups],
     );
     let mut b_lat: Vec<Vec<f64>> = vec![Vec::new(); ngroups];
-    let (mut b_red, mut b_red_plan, mut b_coded) = (
-        vec![0f64; ngroups],
-        vec![0f64; ngroups],
-        vec![0u64; ngroups],
-    );
-    let (mut b_sent, mut b_repairs) = (vec![0u64; ngroups], vec![0u64; ngroups]);
     let mut all_lat = Vec::new();
     for id in 0..count {
         let size = sizes[id as usize];
         let b = group_of(size);
         b_count[b] += 1;
         b_bytes[b] += size as u64;
-        if let Some(&(k, n, np, _)) = fec_info.get(&id) {
-            b_sent[b] += 1;
-            b_coded[b] += u64::from(k > 1);
-            let repairs = n.saturating_sub(k);
-            b_repairs[b] += repairs as u64;
-            b_red[b] += repairs as f64 / k as f64;
-            b_red_plan[b] += np.saturating_sub(k) as f64 / k as f64;
-        }
         match recs.get(&id) {
             Some(&(true, t)) => {
                 delivered += 1;
@@ -1243,10 +1144,9 @@ fn send(a: &Args) {
         0.0
     };
     println!(
-        "sender: {} declared lost, {} of them spurious (acked later, {spurious_pct:.1}%) -> net declared {net_declared_pct:.3}% | test-dropped {} | TU probes lost {} | seq numbers used {}",
+        "sender: {} declared lost, {} of them spurious (acked later, {spurious_pct:.1}%) -> net declared {net_declared_pct:.3}% | TU probes lost {} | seq numbers used {}",
         stats.packets_lost,
         stats.spurious_losses,
-        stats.test_dropped,
         stats.tu_probes_lost,
         stats.seq_numbers_used
     );
@@ -1319,24 +1219,19 @@ fn send(a: &Args) {
         }
     }
     println!(
-        "{:<9} {:>6} {:>9} {:>8} {:>12} {:>12} {:>7} {:>9} {:>9}",
+        "{:<9} {:>6} {:>9} {:>8} {:>12} {:>12}",
         "group",
         "count",
         "delivered",
         "rate",
         "p50 ms",
-        "p99 ms",
-        "coded",
-        "red% sent",
-        "red% plan"
+        "p99 ms"
     );
     let mut bucket_json = Vec::new();
     for b in 0..ngroups {
         if b_count[b] == 0 {
             continue;
         }
-        let red = mean_transmitted_redundancy(b_red[b], b_sent[b]);
-        let red_plan = mean_transmitted_redundancy(b_red_plan[b], b_sent[b]);
         b_lat[b].sort_by(|x, y| x.partial_cmp(y).unwrap());
         let rate = if b_count[b] > 0 {
             Some(b_deliv[b] as f64 / b_count[b] as f64)
@@ -1345,20 +1240,17 @@ fn send(a: &Args) {
         };
         let (p50, p99) = (pct(&b_lat[b], 50.0), pct(&b_lat[b], 99.0));
         println!(
-            "{:<9} {:>6} {:>9} {:>8} {:>12} {:>12} {:>7} {:>9.2} {:>9.2}",
+            "{:<9} {:>6} {:>9} {:>8} {:>12} {:>12}",
             group_names[b],
             b_count[b],
             b_deliv[b],
             rate.map(|r| format!("{:.1}%", r * 100.0))
                 .unwrap_or("-".into()),
             jnum(p50),
-            jnum(p99),
-            b_coded[b],
-            red,
-            red_plan
+            jnum(p99)
         );
-        bucket_json.push(format!("{{\"bucket\":\"{}\",\"count\":{},\"bytes\":{},\"delivered\":{},\"delivery_rate\":{},\"latency_ms_p50\":{},\"latency_ms_p99\":{},\"fec_coded\":{},\"sent_messages\":{},\"repair_blocks_sent\":{},\"mean_redundancy_pct\":{:.4},\"mean_planned_redundancy_pct\":{:.4}}}",
-            group_names[b], b_count[b], b_bytes[b], b_deliv[b], jnum(rate), jnum(p50), jnum(p99), b_coded[b], b_sent[b], b_repairs[b], red, red_plan));
+        bucket_json.push(format!("{{\"bucket\":\"{}\",\"count\":{},\"bytes\":{},\"delivered\":{},\"delivery_rate\":{},\"latency_ms_p50\":{},\"latency_ms_p99\":{}}}",
+            group_names[b], b_count[b], b_bytes[b], b_deliv[b], jnum(rate), jnum(p50), jnum(p99)));
     }
     all_lat.sort_by(|x, y| x.partial_cmp(y).unwrap());
     println!(
@@ -1370,16 +1262,15 @@ fn send(a: &Args) {
     let (sender_cpu_user_us, sender_cpu_sys_us) = cpu_us();
     let mut json = format!(
         concat!(
-            "{{\"to\":\"{:?}\",\"seed\":{},\"min\":{},\"max\":{},\"send_buffer_params\":[{},{},{}],\"fec_pct\":null,\"fec_mode\":\"{}\",\"fec_adaptive\":\"{}\",\"drop_schedule\":\"{}\",",
+            "{{\"to\":\"{:?}\",\"seed\":{},\"min\":{},\"max\":{},\"send_buffer_params\":[{},{},{}],\"fec_pct\":null,\"fec_mode\":\"{}\",\"fec_adaptive\":\"{}\",",
             "\"total_messages\":{},\"total_bytes\":{},\"delivered\":{},\"delivered_bytes\":{},\"corrupt\":{},\"lost\":{},\"stop_reason\":\"{}\",",
             "\"data_start_unix_seconds\":{:.6},\"wall_seconds\":{:.6},\"status_confirmed_seconds\":{:.6},\"goodput_MBps\":{:.3},\"goodput_Mbitps\":{:.3},",
             "\"rtt_ms_min\":{:.3},\"rtt_ms_median\":{:.3},\"rejected_submissions\":{},\"generator_wait_seconds\":{:.6},",
             "\"latency_ms_p50\":{},\"latency_ms_p99\":{},",
             "\"packets_sent\":{},\"packets_lost\":{},\"packet_loss_pct\":{:.4},\"udp_payload_bytes_sent\":{},\"wire_bytes_per_delivered_byte\":{:.4},",
             "\"latency_method\":\"server receive time mapped to sender clock via min-RTT ping offset (error <= RTT/2) minus first submission\",",
-            "\"spurious_losses\":{},\"net_declared_loss_pct\":{:.4},\"test_dropped\":{},\"tu_probes_lost\":{},\"seq_numbers_used\":{},",
-            "\"max_rtt_loss_pct\":{:.4},\"max_rtt_loss_window_packets\":{},",
-            "\"sender_kernel_rx_drops\":{},\"sender_max_loop_gap_ms\":{:.3},\"sender_loop_gaps_over_10ms\":{},",
+            "\"spurious_losses\":{},\"net_declared_loss_pct\":{:.4},\"tu_probes_lost\":{},\"seq_numbers_used\":{},",
+                        "\"sender_kernel_rx_drops\":{},\"sender_max_loop_gap_ms\":{:.3},\"sender_loop_gaps_over_10ms\":{},",
             "\"receiver\":{{\"reported\":{},\"rx_packets\":{},\"rx_seq_span\":{},\"rx_lost\":{},\"path_loss_pct\":{:.4},\"rx_reordered\":{},\"rx_late_beyond_window\":{},\"rx_duplicates\":{},",
             "\"bursts\":{},\"mean_burst_len\":{:.3},\"burst_hist\":{{{}}},\"kernel_rx_drops\":{},\"max_loop_gap_ms\":{:.3},\"loop_gaps_over_1ms\":{},\"loop_gaps_over_10ms\":{},\"loop_gaps_over_100ms\":{},",
             "\"recv_queue_dropped_messages\":{},\"server_cpu_user_s\":{:.3},\"server_cpu_sys_s\":{:.3},",
@@ -1400,11 +1291,6 @@ fn send(a: &Args) {
         sbp.2,
         fec_mode,
         "span-tail+closed-loop+real-floor",
-        std::env::var("STP_TEST_DROP_SCHEDULE").unwrap_or_else(|_| std::env::var(
-            "STP_TEST_DROP_PPM"
-        )
-        .map(|v| format!("ppm={v}"))
-        .unwrap_or_default()),
         count,
         total_bytes,
         delivered,
@@ -1430,11 +1316,8 @@ fn send(a: &Args) {
         wire_overhead,
         stats.spurious_losses,
         net_declared_pct,
-        stats.test_dropped,
         stats.tu_probes_lost,
         stats.seq_numbers_used,
-        stats.max_rtt_loss_ppm as f64 / 10_000.0,
-        stats.max_rtt_loss_window_packets,
         sender_thread
             .kernel_rx_drops
             .map(|d| d.to_string())
@@ -1538,26 +1421,13 @@ fn send(a: &Args) {
             queues.join(",")
         ),
     );
-    let block_sizes = fec_info
-        .iter()
-        .map(|(&id, &(k, _, _, _))| format!("\"{id}\":{}", sizes[id as usize].div_ceil(k as usize)))
-        .collect::<Vec<_>>()
-        .join(",");
-    json.insert_str(json.len() - 2, &format!(",\"udp_payload_tu\":{},\"fec_block_bytes_by_id\":{{{block_sizes}}},\"tu_warmup_seconds\":{warmup_elapsed_s:.6},\"receiver_fec_decode_last_tail_ms\":{:.3},\"receiver_fec_decode_max_tail_ms\":{:.3},\"receiver_fec_ingress_dropped_blocks\":{}",
+    json.insert_str(json.len() - 2, &format!(",\"udp_payload_tu\":{},\"tu_warmup_seconds\":{warmup_elapsed_s:.6},\"receiver_fec_decode_last_tail_ms\":{:.3},\"receiver_fec_decode_max_tail_ms\":{:.3},\"receiver_fec_ingress_dropped_blocks\":{}",
         stats.udp_payload_tu, rx.st.fec_decode_last_tail_ns as f64 / 1e6, rx.st.fec_decode_max_tail_ns as f64 / 1e6, rx.st.fec_ingress_dropped_blocks));
     json.insert_str(json.len() - 2, &format!(",\"receiver_fec_decode_admission_refusals\":{},\"receiver_fec_decode_timeouts\":{},\"receiver_fec_decode_preemptions\":{},\"receiver_fec_worker_limit_events\":{},\"receiver_fec_decode_peak_workers\":{},\"receiver_plain_admission_refusals\":{}",
         rx.st.fec_decode_admission_refusals, rx.st.fec_decode_timeouts, rx.st.fec_decode_preemptions, rx.st.fec_worker_limit_events, rx.st.fec_decode_peak_workers, rx.st.rx_plain_admission_refusals));
     json.insert_str(json.len() - 2, &rx.worker_limit_json());
-    json.insert_str(
-        json.len() - 2,
-        &category_bonus_json(
-            shielded_transport_pigeon::fec_adapt::category_bonus_percent(),
-            stats.category_bonus_messages,
-            stats.category_bonus_repairs,
-        ),
-    );
     println!(
-        "UDP TU {}B | FEC blocks {{{block_sizes}}}B | receiver FEC last/max decode tail {:.3}/{:.3}ms | ingress erased {} blocks",
+        "UDP TU {}B | receiver FEC last/max decode tail {:.3}/{:.3}ms | ingress erased {} blocks",
         stats.udp_payload_tu,
         rx.st.fec_decode_last_tail_ns as f64 / 1e6,
         rx.st.fec_decode_max_tail_ns as f64 / 1e6,
@@ -1565,7 +1435,6 @@ fn send(a: &Args) {
     );
     std::fs::write(&out, json).unwrap_or_else(|e| die(&format!("writing {out}: {e}")));
     println!("report written to {out}");
-    fec_trace.flush();
     drop(handle);
     std::process::exit(if delivered == count as u64 { 0 } else { 1 });
 }
@@ -1612,7 +1481,6 @@ fn queue_report(
     }).collect()
 }
 fn send_magazines(a: &Args) {
-    let mut fec_trace = FecTrace::open(a);
     let mode = a.str("workload").unwrap();
     if !matches!(mode, "bulk" | "bulk-small" | "dueling") {
         die("--workload must be bulk, bulk-small or dueling");
@@ -1656,9 +1524,6 @@ fn send_magazines(a: &Args) {
         NetworkThreadOptions {
             receive_memory: Some(bench_receive_budget(max_message_size, n)),
             send_queue_count: n,
-            record_fec_messages: true,
-            record_loss_episodes: a.num::<u8>("loss-episodes", 0) != 0,
-            loss_trace: a.str("loss-trace").map(std::path::PathBuf::from),
             ..Default::default()
         },
     );
@@ -1800,7 +1665,6 @@ fn send_magazines(a: &Args) {
                 pending[q].push_front((id, m));
             }
         }
-        fec_trace.record(ns(), &p.fec_messages);
         for &(k, q, b) in &p.unreliable_send_free_bytes {
             if k == key {
                 free[q] = b;
@@ -1915,16 +1779,7 @@ fn send_magazines(a: &Args) {
     json.insert_str(json.len()-2, &format!(",\"max_message_size\":{max_message_size},\"receiver_fec_worker_limit_events\":{},\"receiver_stale_fragments\":{},\"receiver_partials_evicted\":{},\"receiver_insert_failures\":{}", receiver.st.fec_worker_limit_events, receiver.st.rx_stale_fragments, receiver.st.rx_partial_evicted, receiver.st.rx_insert_failures));
     json.insert_str(json.len()-2, &format!(",\"receiver_fec_decode_peak_workers\":{},\"receiver_plain_admission_refusals\":{},\"receiver_fec_decode_admission_refusals\":{},\"receiver_fec_ingress_dropped_blocks\":{},\"receiver_recv_queue_dropped_messages\":{},\"receiver_kernel_rx_drops\":{}", receiver.st.fec_decode_peak_workers, receiver.st.rx_plain_admission_refusals, receiver.st.fec_decode_admission_refusals, receiver.st.fec_ingress_dropped_blocks, receiver.th.recv_queue_dropped_messages, receiver.th.kernel_rx_drops.map_or("null".into(), |n| n.to_string())));
     json.insert_str(json.len() - 2, &receiver.worker_limit_json());
-    json.insert_str(
-        json.len() - 2,
-        &category_bonus_json(
-            shielded_transport_pigeon::fec_adapt::category_bonus_percent(),
-            stats.category_bonus_messages,
-            stats.category_bonus_repairs,
-        ),
-    );
     std::fs::write(a.str("out").unwrap_or("stp_bench_report.json"), json).unwrap();
-    fec_trace.flush();
     drop(handle);
     if delivered != sizes.len() {
         std::process::exit(1);

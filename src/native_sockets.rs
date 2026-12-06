@@ -142,11 +142,6 @@ impl SendAttempt {
             Ok(_) => Some(0),
             Err(error) => Some(error),
         };
-        #[cfg(feature = "research_cohort_observer")]
-        match error {
-            None => crate::cohort_observe::udp_send_full(payload),
-            Some(error) => crate::cohort_observe::udp_send_error(payload, error),
-        }
         Self {
             attempted_at_ns,
             error,

@@ -6,8 +6,6 @@
     unused_macros,
     unused_assignments
 )]
-#[cfg(feature = "research_budget_diagnostic")]
-use crate::budget_diagnostic as diag;
 use crate::{blake3, helpers::noise as snow};
 pub use crate::startup::DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND;
 use crate::startup::network_charge;
@@ -686,12 +684,6 @@ struct RetentionQuota {
     byte_limit: usize,
     slot_limit: usize,
     used: std::sync::Mutex<(usize, usize)>,
-    telemetry: std::sync::Arc<RetentionTelemetry>,
-}
-#[derive(Debug, Default)]
-struct RetentionTelemetry {
-    current: std::sync::atomic::AtomicUsize,
-    peak: std::sync::atomic::AtomicUsize,
 }
 impl RetentionQuota {
     fn new(count: usize) -> Self {
@@ -699,7 +691,6 @@ impl RetentionQuota {
             byte_limit: FEC_RETAIN_SOURCE_BYTES / count,
             slot_limit: FEC_RETAIN_SLOTS / count,
             used: std::sync::Mutex::new((0, 0)),
-            telemetry: Default::default(),
         }
     }
     fn acquire(
@@ -712,9 +703,6 @@ impl RetentionQuota {
         }
         used.0 += bytes;
         used.1 += 1;
-        use std::sync::atomic::Ordering::Relaxed;
-        let current = self.telemetry.current.fetch_add(bytes, Relaxed) + bytes;
-        self.telemetry.peak.fetch_max(current, Relaxed);
         Some(std::sync::Arc::new(RetentionLease {
             quota: self.clone(),
             bytes,
@@ -731,10 +719,6 @@ impl Drop for RetentionLease {
         let mut used = self.quota.used.lock().unwrap();
         used.0 -= self.bytes;
         used.1 -= 1;
-        self.quota
-            .telemetry
-            .current
-            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
     }
 }
 #[derive(Debug)]
@@ -1044,8 +1028,6 @@ impl Drop for QueuedLedger {
 }
 #[derive(Debug)]
 pub struct UnreliableSendBuffer {
-    #[cfg(feature = "research_budget_diagnostic")]
-    diagnostic_last: Option<diag::Layout>,
     queued_ledger: QueuedLedger,
     pub target_queue_size_us: u32,
     pub min_queue_size_bytes: u32,
@@ -1085,7 +1067,6 @@ pub struct UnreliableSendBuffer {
     tu_unresolved: bool,
     startup_geometry_guard: bool,
     exposure: ExposureSnapshot,
-    pub fec_record: Option<Vec<crate::fec_adapt::FecMessageInfo>>,
     interleave_width: usize,
     interleave_parked: VecDeque<MessageSendContext>,
     interleave_last_packet: Option<u64>,
@@ -1103,7 +1084,6 @@ pub struct UnreliableSendBuffer {
     logical_tag: u64,
     logical_len: usize,
     slipstream_info: SlipstreamInfo,
-    slipstream_trace: Option<crate::loss_trace::SlipstreamWriter>,
     slipstream_queue: usize,
     slipstream_payload_len: usize,
     category_bonus_percent: u32,
@@ -1131,13 +1111,10 @@ pub struct UnreliableSendBuffer {
     target_state: crate::target_validation::RiskState,
 }
 pub struct FecSendSlot {
-    #[cfg(feature = "research_budget_diagnostic")]
-    diagnostic: Option<diag::Layout>,
     segment: Option<FecSegment>,
     root_lease: Option<std::sync::Arc<PackageLease>>,
     plan_ks: Option<PlanKs>,
     retention_lease: Option<std::sync::Arc<RetentionLease>>,
-    retain_limit: usize,
     package_lease: Option<std::sync::Arc<PackageLease>>,
     pub dscp: Dscp,
     pub message: std::sync::Arc<Vec<u8>>,
@@ -1164,8 +1141,6 @@ pub struct FecSendSlot {
     p4_delivered: u32,
     p4_group_delivered: Vec<u32>,
     p4_acked: Vec<u64>,
-    original_send_duration_ns: Option<u64>,
-    repair_policy: crate::fec_adapt::RepairPolicy,
     rescue_rounds: u8,
     retained_until_ns: Option<u64>,
     original_symbols: Option<u32>,
@@ -1194,8 +1169,6 @@ struct RepairAccounting {
     budget_known_shortfall: u64,
     budget_limited: bool,
     budget_invalid_anchor: bool,
-    #[cfg(feature = "research_budget_diagnostic")]
-    diagnostic_last_demand: Option<u32>,
 }
 #[derive(Debug, Default)]
 struct EventSink {
@@ -1261,10 +1234,6 @@ pub struct BudgetBaseInfo {
     pub planned_repairs: u64,
     pub sources_emitted: u64,
     pub repairs_emitted: u64,
-    #[cfg(feature = "research_target_validation")]
-    pub postseal_repairs_emitted: u64,
-    #[cfg(feature = "research_target_validation")]
-    pub postseal_owners_reopened: u64,
     pub cap_limited_roots: u64,
     pub cap_limited_slots: u64,
     pub cap_shortfall: u64,
@@ -1303,26 +1272,14 @@ struct BudgetRoot {
     target_risk: crate::target_validation::RiskAdmission,
     target_ordinal: u64,
     target_app_tag: [u8; 8],
-    #[cfg(feature = "research_target_validation")]
-    target_owners: Vec<crate::target_validation::Owner>,
     target_state: crate::target_validation::RiskState,
     target_source_symbols: u64,
 }
 #[derive(Debug)]
 struct BudgetSegment {
     target_plans: Vec<crate::target_validation::Plan>,
-    #[cfg(feature = "research_target_validation")]
-    target_owner: Option<crate::target_validation::Owner>,
     target_prior_losses: u32,
     target_tail_added: u32,
-    #[cfg(feature = "research_budget_diagnostic")]
-    diagnostic_owner_generation: u64,
-    #[cfg(feature = "research_budget_diagnostic")]
-    diagnostic_original_k: u32,
-    #[cfg(feature = "research_budget_diagnostic")]
-    diagnostic_sources_committed: u64,
-    #[cfg(feature = "research_budget_diagnostic")]
-    diagnostic_counter_overflow: bool,
     root: std::sync::Arc<std::sync::Mutex<BudgetRoot>>,
     limit: u32,
     reserved: u32,
@@ -1412,37 +1369,6 @@ impl FecSendSlot {
             *n += 1;
         }
     }
-    fn rescue_plan(&mut self) {
-        if !self.repair_policy.feedback()
-            || self.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound
-        {
-            return;
-        }
-        if self.finalized_symbols < self.next_id {
-            return;
-        }
-        if self.repair_policy != crate::fec_adapt::RepairPolicy::Reliability {
-            if self.next_id < self.n || self.rescue_rounds >= 3 {
-                return;
-            }
-        }
-        let layout = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
-        let groups = layout.groups as u32;
-        let repairs = self.next_id.saturating_sub(self.k);
-        let mut deficit = 0;
-        for group in 0..layout.groups {
-            let k = layout.group(group).1 as u32;
-            let sent = k + repairs / groups + u32::from((group as u32) < repairs % groups);
-            deficit =
-                deficit.max((k + 2).saturating_sub(sent.saturating_sub(self.group_lost[group])));
-        }
-        let n = self.n.max(self.next_id.saturating_add(deficit * groups));
-        self.n = if self.repair_policy == crate::fec_adapt::RepairPolicy::Reliability {
-            n
-        } else {
-            n.min(self.k.saturating_mul(2).saturating_add(2 * groups))
-        };
-    }
     fn event_attribute(&mut self, from: u32, to: u32) {
         let acc = &mut self.repair_accounting;
         use std::sync::atomic::Ordering::Relaxed;
@@ -1478,47 +1404,6 @@ impl FecSendSlot {
             .event_ids
             .iter()
             .any(|&(a, b)| (a..b).contains(&ordinal))
-    }
-    fn progress_info(&self) -> crate::fec_adapt::FecMessageInfo {
-        let mut tag = [0u8; 8];
-        let l = self.message.len().min(8);
-        tag[..l].copy_from_slice(&self.message[..l]);
-        crate::fec_adapt::FecMessageInfo {
-            tag: u64::from_le_bytes(tag),
-            message_len: self.message.len(),
-            k: self.k,
-            n_planned: self.n_planned,
-            n_sent: self.next_id,
-            loss_estimate: self.loss_estimate,
-            lost_during_send: self.lost,
-            package_id: self.package_lease.as_ref().map_or(0, |l| l.id),
-            root_id: self
-                .segment
-                .map_or(self.package_lease.as_ref().map_or(0, |l| l.id), |s| s.root),
-            segment_offset: self.segment.map_or(0, |s| s.offset),
-            block_bytes: self.block_bytes as u32,
-            rescue_rounds: self.rescue_rounds,
-            rescue_symbols: self
-                .original_symbols
-                .map_or(0, |n| self.next_id.saturating_sub(n)),
-            during_message_topup: self.repair_accounting.sent_topup,
-            tail_repairs: self.repair_accounting.sent_tail,
-            peak_retained_source_bytes: 0,
-        }
-    }
-    fn plan_context(&self) -> (u64, usize, bool) {
-        let layout = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
-        let total = self
-            .segment
-            .map_or(self.message.len(), |s| s.total as usize);
-        let groups = self.segment.map_or(layout.groups, |s| {
-            segment_unit_count(s.total as usize, self.plan_ks.as_ref())
-        });
-        (
-            segment_source_horizon(total, self.block_bytes, self.plan_ks.as_ref()),
-            groups,
-            self.message.len() > self.retain_limit,
-        )
     }
     fn refresh_base_plan(&mut self, a: &crate::fec_adapt::FecAdaptiveState) {
         let layout = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
@@ -1591,27 +1476,7 @@ impl FecSendSlot {
                 added = 0;
             }
         }
-        #[cfg(feature = "research_budget_diagnostic")]
-        if let Some((checkpoint, reason)) = capture {
-            diag::demand_finish(
-                checkpoint,
-                (reason & !4) | if added > 0 { 4 } else { 0 },
-                demand,
-                old + added,
-                segment.diagnostic_owner_generation,
-                segment.diagnostic_original_k,
-                segment.limit,
-                segment.reserved,
-                segment.emitted,
-                segment.diagnostic_sources_committed,
-                segment.diagnostic_counter_overflow,
-            );
-        }
         segment.reserved += added;
-        #[cfg(feature = "research_target_validation")]
-        if let Some(owner) = &segment.target_owner {
-            owner.lock().unwrap().planned_repairs = segment.reserved;
-        }
         let allowed = old + added;
         self.n = self.k + allowed;
         let mut root = segment.root.lock().unwrap();
@@ -1698,13 +1563,6 @@ impl FecSendSlot {
         }
         let mut b = budget.lock().unwrap();
         b.target_tail_added = self.n - old;
-        #[cfg(feature = "research_target_validation")]
-        if let Some(owner) = &b.target_owner {
-            let mut row = owner.lock().unwrap();
-            row.tail_risk = tail.risk;
-            row.tail_k = tail.k;
-            row.tail_added = b.target_tail_added;
-        }
     }
     fn refresh_budget_plan(&mut self, a: &crate::fec_adapt::FecAdaptiveState) {
         {
@@ -1715,12 +1573,6 @@ impl FecSendSlot {
                 .unwrap()
                 .lock()
                 .unwrap();
-            #[cfg(feature = "research_target_validation")]
-            if let Some(owner) = &segment.target_owner {
-                owner.lock().unwrap().known_losses = segment
-                    .target_prior_losses
-                    .saturating_add(self.group_lost.iter().copied().sum::<u32>());
-            }
             if a.target_selector() != 0 {
                 let tail = segment.target_tail_added;
                 let r = segment
@@ -1759,14 +1611,6 @@ impl FecSendSlot {
         let layout = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
         let groups = layout.groups as u32;
         let codecs = self.base_codecs(&layout);
-        #[cfg(feature = "research_budget_diagnostic")]
-        let capture = self.next_id >= self.k && self.diagnostic.is_some() && diag::active();
-        #[cfg(feature = "research_budget_diagnostic")]
-        let checkpoint = if capture {
-            diag::demand_checkpoint()
-        } else {
-            0
-        };
         let repairs = self.next_id.saturating_sub(self.k);
         let planned = self.n.saturating_sub(self.k);
         let own = self.next_id.saturating_sub(self.finalized_symbols) as u64;
@@ -1809,36 +1653,6 @@ impl FecSendSlot {
             } else {
                 let rs = repairs / groups + u32::from((g as u32) < repairs % groups);
                 let start = planned / groups + u32::from((g as u32) < planned % groups);
-                #[cfg(feature = "research_budget_diagnostic")]
-                let mut record = capture.then(|| {
-                    let l = self.diagnostic.unwrap();
-                    let anchor = self.repair_accounting.data_anchor;
-                    let mut c = diag::Demand::default();
-                    c.header = diag::DemandHeader {
-                        generation: l.generation,
-                        package: l.package,
-                        root: l.root,
-                        codec_index: g as u32,
-                        codec_count: codecs as u32,
-                        group_count: groups,
-                        k: kg,
-                        cap_percent: a.repair_cap_percent(),
-                        old_planned: planned,
-                        d,
-                        own_finalized: self.finalized_symbols,
-                        assembled: self.next_id,
-                        rs,
-                        start,
-                        ug: own,
-                        uc: span,
-                        anchor_generation: anchor.map_or(0, |a| a.0),
-                        anchor_a: anchor.map_or(0, |a| a.1),
-                        flags: u32::from(anchor.is_some()) | if invalid { 2 } else { 0 },
-                        segment_offset: self.segment.map_or(0, |s| s.offset),
-                        ..Default::default()
-                    };
-                    c
-                });
                 let result = a.budget_tail_for_codecs(
                     kg as u64,
                     start as u64,
@@ -1853,9 +1667,6 @@ impl FecSendSlot {
                         self.block_bytes,
                         self.plan_ks.as_ref(),
                     ),
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    record.as_mut(),
-                    #[cfg(not(feature = "research_budget_diagnostic"))]
                     None,
                 );
                 if a.cost_smooth_active() && result.1 {
@@ -1877,10 +1688,6 @@ impl FecSendSlot {
                         });
                 }
                 let result = result.0 as u32;
-                #[cfg(feature = "research_budget_diagnostic")]
-                if let Some(c) = record {
-                    diag::demand_push(c);
-                }
                 result
             };
             r = r.max(if invalid && !a.cost_smooth_active() {
@@ -1916,28 +1723,8 @@ impl FecSendSlot {
         } else {
             r.saturating_mul(groups)
         };
-        #[cfg(feature = "research_budget_diagnostic")]
-        let diagnostic = if capture {
-            let previous = self
-                .repair_accounting
-                .diagnostic_last_demand
-                .replace(demand);
-            let reason = u8::from(previous.is_none())
-                | if previous.is_some_and(|p| p != demand) {
-                    2
-                } else {
-                    0
-                }
-                | if demand > planned { 4 } else { 0 };
-            Some((checkpoint, reason))
-        } else {
-            None
-        };
         self.budget_plan_inner(
             demand,
-            #[cfg(feature = "research_budget_diagnostic")]
-            diagnostic,
-            #[cfg(not(feature = "research_budget_diagnostic"))]
             None,
         );
         self.repair_accounting.base_r = self.n.saturating_sub(self.k).div_ceil(groups);
@@ -1954,126 +1741,83 @@ impl FecSendSlot {
         })
     }
     fn refresh_plan(&mut self, a: &crate::fec_adapt::FecAdaptiveState) {
-        #[cfg(feature = "research_budget_diagnostic")]
-        let before = self.n;
         self.refresh_plan_inner(a);
-        #[cfg(feature = "research_budget_diagnostic")]
-        if self.n != before {
-            if let Some(l) = self.diagnostic {
-                diag::layout_event(l, self.n, self.next_id, monotonic_clock_ns(), 1);
-            }
-        }
     }
     fn refresh_plan_inner(&mut self, a: &crate::fec_adapt::FecAdaptiveState) {
-        use crate::fec_adapt::RepairPolicy;
-        if a.policy == RepairPolicy::MeanOpen || a.policy == RepairPolicy::MeanTopup {
+        if self.repair_accounting.budget.is_some() {
+            self.refresh_budget_plan(a);
             return;
         }
-        if matches!(
-            a.policy,
-            RepairPolicy::Streaming | RepairPolicy::MessageBound
-        ) {
-            if self.repair_accounting.budget.is_some() {
-                self.refresh_budget_plan(a);
-                return;
-            }
-            if !self.repair_accounting.base_b.is_empty() {
-                self.refresh_base_plan(a);
-                return;
-            }
-            let pending = if self.next_id >= self.k {
-                self.next_id.saturating_sub(self.finalized_symbols)
-            } else {
-                0
-            };
-            let margin = crate::fec_adapt::mean_repairs(pending as u64, a.p).max(2) as u32;
-            let layout =
-                crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
-            let event = |g: usize| {
-                self.repair_accounting
-                    .event_bonus
-                    .get(g)
-                    .copied()
-                    .unwrap_or(0)
-            };
-            let repairs = (0..layout.groups)
+        if !self.repair_accounting.base_b.is_empty() {
+            self.refresh_base_plan(a);
+            return;
+        }
+        let pending = if self.next_id >= self.k {
+            self.next_id.saturating_sub(self.finalized_symbols)
+        } else {
+            0
+        };
+        let margin = crate::fec_adapt::mean_repairs(pending as u64, a.p).max(2) as u32;
+        let layout =
+            crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
+        let event = |g: usize| {
+            self.repair_accounting
+                .event_bonus
+                .get(g)
+                .copied()
+                .unwrap_or(0)
+        };
+        let repairs = (0..layout.groups)
+            .map(|g| {
+                self.group_lost[g]
+                    .saturating_add(margin)
+                    .saturating_add(event(g))
+                    .min(layout.group(g).1 as u32)
+            })
+            .max()
+            .unwrap();
+        let old_n = self.n;
+        let base = layout.round_plan(self.k.saturating_add(repairs * layout.groups as u32));
+        let base0 = if self.repair_accounting.event_bonus.is_empty() {
+            base
+        } else {
+            let r0 = (0..layout.groups)
                 .map(|g| {
                     self.group_lost[g]
                         .saturating_add(margin)
-                        .saturating_add(event(g))
                         .min(layout.group(g).1 as u32)
                 })
                 .max()
                 .unwrap();
-            let old_n = self.n;
-            let base = layout.round_plan(self.k.saturating_add(repairs * layout.groups as u32));
-            let base0 = if self.repair_accounting.event_bonus.is_empty() {
-                base
-            } else {
-                let r0 = (0..layout.groups)
-                    .map(|g| {
-                        self.group_lost[g]
-                            .saturating_add(margin)
-                            .min(layout.group(g).1 as u32)
-                    })
-                    .max()
-                    .unwrap();
-                layout.round_plan(self.k.saturating_add(r0 * layout.groups as u32))
-            };
-            let unbonused_before = self.repair_accounting.unbonused_n;
-            let bonus = self.repair_accounting.category_bonus;
-            self.repair_accounting.unbonused_n = self
-                .repair_accounting
-                .unbonused_n
-                .max(self.n.saturating_sub(bonus))
-                .max(base);
-            let target = self.repair_accounting.unbonused_n.saturating_add(bonus);
-            self.n = self.n.max(if bonus == 0 {
-                target
-            } else {
-                target.min(self.k.saturating_mul(2))
-            });
-            if !self.repair_accounting.event_bonus.is_empty() {
-                let without = old_n.max(unbonused_before).max(base0);
-                if self.n > without {
-                    self.event_attribute(without, self.n);
-                }
+            layout.round_plan(self.k.saturating_add(r0 * layout.groups as u32))
+        };
+        let unbonused_before = self.repair_accounting.unbonused_n;
+        let bonus = self.repair_accounting.category_bonus;
+        self.repair_accounting.unbonused_n = self
+            .repair_accounting
+            .unbonused_n
+            .max(self.n.saturating_sub(bonus))
+            .max(base);
+        let target = self.repair_accounting.unbonused_n.saturating_add(bonus);
+        self.n = self.n.max(if bonus == 0 {
+            target
+        } else {
+            target.min(self.k.saturating_mul(2))
+        });
+        if !self.repair_accounting.event_bonus.is_empty() {
+            let without = old_n.max(unbonused_before).max(base0);
+            if self.n > without {
+                self.event_attribute(without, self.n);
             }
-            let known = self.group_lost.iter().copied().max().unwrap_or(0);
-            let known_n = self
-                .k
-                .saturating_add((known + 2).saturating_mul(layout.groups as u32));
-            self.repair_accounting.planned_topup += self
-                .n
-                .saturating_sub(old_n)
-                .min(known_n.saturating_sub(old_n));
-            return;
         }
-        let layout = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
-        let groups = layout.groups as u64;
-        let sources = self.next_id.min(self.k) as u64;
-        let repairs = self.next_id.saturating_sub(self.k) as u64;
-        let mut per_group_repairs = 0;
-        let (whole_k, target_groups, burst_tail) = self.plan_context();
-        for group in 0..layout.groups {
-            let k = layout.group(group).1 as u64;
-            let source_sent =
-                (sources / groups + u64::from((group as u64) < sources % groups)).min(k);
-            let repair_sent = repairs / groups + u64::from((group as u64) < repairs % groups);
-            let total_repairs = repair_sent
-                + a.extra_repair_blocks_needed_for_group_at_tail(
-                    k,
-                    whole_k,
-                    target_groups,
-                    source_sent + repair_sent,
-                    repair_sent,
-                    self.group_lost[group] as u64,
-                    burst_tail,
-                );
-            per_group_repairs = per_group_repairs.max(total_repairs);
-        }
-        let n = self.k as u64 + per_group_repairs * groups;
-        self.n = self.n.max(layout.round_plan(n.min(u32::MAX as u64) as u32));
+        let known = self.group_lost.iter().copied().max().unwrap_or(0);
+        let known_n = self
+            .k
+            .saturating_add((known + 2).saturating_mul(layout.groups as u32));
+        self.repair_accounting.planned_topup += self
+            .n
+            .saturating_sub(old_n)
+            .min(known_n.saturating_sub(old_n));
     }
 }
 enum FecEncoderState {
@@ -2157,9 +1901,6 @@ impl UnitPlan {
     }
     fn started_k(&self) -> u64 {
         self.total_k
-    }
-    fn prefix_k(&self, offset: u32) -> u64 {
-        self.fenwick_prefix(self.units.partition_point(|u| u.0 < offset))
     }
 }
 fn balanced_parts(rem: usize, cap: usize) -> (usize, usize, (usize, usize)) {
@@ -2376,8 +2117,6 @@ impl UnreliableSendBuffer {
         max_queue_size_bytes: u32,
     ) -> Self {
         Self {
-            #[cfg(feature = "research_budget_diagnostic")]
-            diagnostic_last: None,
             queued_ledger: QueuedLedger::default(),
             target_queue_size_us,
             min_queue_size_bytes,
@@ -2417,11 +2156,10 @@ impl UnreliableSendBuffer {
             tu_unresolved: false,
             startup_geometry_guard: false,
             exposure: ExposureSnapshot::default(),
-            fec_record: None,
-            interleave_width: crate::fec_adapt::research_interleave_width(),
+            interleave_width: 1,
             interleave_parked: VecDeque::new(),
             interleave_last_packet: None,
-            slipstream: crate::fec_adapt::research_slipstream(),
+            slipstream: false,
             slipstream_head: true,
             slipstream_eligible: None,
             slipstream_turn_head: true,
@@ -2435,14 +2173,13 @@ impl UnreliableSendBuffer {
             logical_tag: 0,
             logical_len: 0,
             slipstream_info: SlipstreamInfo::default(),
-            slipstream_trace: None,
             slipstream_queue: 0,
             slipstream_payload_len: 0,
-            category_bonus_percent: crate::fec_adapt::research_medium_bonus(),
+            category_bonus_percent: 0,
             category_eligible: None,
             category_bonus_messages: 0,
             category_bonus_repairs: 0,
-            event_repair_q: crate::fec_adapt::research_p4_event_repair(),
+            event_repair_q: 0,
             event_root_latched: false,
             event_repair: EventRepairInfo::default(),
             event_sink: std::sync::Arc::new(EventSink::default()),
@@ -2530,7 +2267,6 @@ impl UnreliableSendBuffer {
             "long" => i.ineligible_long += 1,
             _ => i.ineligible_other += 1,
         }
-        self.slipstream_trace_event("evaluate", reason, "", 0, 0, payload_len);
     }
     fn slipstream_select(&mut self, payload_len: usize, space: usize) {
         self.slipstream_payload_len = payload_len;
@@ -2567,7 +2303,6 @@ impl UnreliableSendBuffer {
         {
             let mut c = self.interleave_parked.remove(head_index).unwrap();
             c.swap(self);
-            self.slipstream_trace_event("promote", "", "", 0, 0, payload_len);
             self.slipstream_classify(payload_len);
             c.swap(self);
             self.interleave_parked.insert(head_index, c);
@@ -2696,14 +2431,6 @@ impl UnreliableSendBuffer {
                     "ordinary_fec" => self.slipstream_info.follower_starts_ordinary_fec += 1,
                     _ => self.slipstream_info.follower_starts_tiny_whole_or_packed += 1,
                 }
-                self.slipstream_trace_event(
-                    "start_follower",
-                    "",
-                    kind,
-                    self.logical_root,
-                    self.logical_tag,
-                    payload_len,
-                );
             }
         }
         let concurrent = 1 + self
@@ -2735,69 +2462,6 @@ impl UnreliableSendBuffer {
         }
         self.slipstream_turn_head = !self.slipstream_head;
     }
-    fn slipstream_trace_event(
-        &self,
-        event: &str,
-        decision: &str,
-        kind: &str,
-        root: u64,
-        tag: u64,
-        payload_len: usize,
-    ) {
-        use std::io::Write;
-        let Some(trace) = &self.slipstream_trace else {
-            return;
-        };
-        let payload = if payload_len == 0 {
-            self.slipstream_payload_len
-        } else {
-            payload_len
-        };
-        let (head_root, head_tag, head_len, packets) = if self.slipstream_head {
-            (
-                self.logical_root,
-                self.logical_tag,
-                self.logical_len,
-                owner_remaining_packets(
-                    self.fec_send_slot.as_ref(),
-                    self.fec_suspended.as_ref(),
-                    &self.fec_retained,
-                    self.segmented_send.as_ref(),
-                    payload,
-                    !self.slipstream_started,
-                    self.category_bonus_percent,
-                    self.category_eligible == Some(true),
-                ),
-            )
-        } else if let Some(c) = self.interleave_parked.iter().find(|c| c.slipstream_head) {
-            (
-                c.logical_root,
-                c.logical_tag,
-                c.logical_len,
-                owner_remaining_packets(
-                    c.fec_send_slot.as_ref(),
-                    c.fec_suspended.as_ref(),
-                    &c.fec_retained,
-                    c.segmented_send.as_ref(),
-                    payload,
-                    !c.slipstream_started,
-                    self.category_bonus_percent,
-                    c.category_eligible == Some(true),
-                ),
-            )
-        } else {
-            (0, 0, 0, 0)
-        };
-        let pps = self.current_bytes_per_second as f64
-            / payload_len.max(self.slipstream_payload_len).max(1) as f64;
-        let ms = if pps > 0.0 {
-            packets as f64 / pps * 1000.0
-        } else {
-            0.0
-        };
-        writeln!(trace.lock().unwrap(), "{},{},{event},{head_root},{head_tag},{head_len},{packets},{},{pps},{ms},{decision},{kind},{root},{tag}",
-            self.fec_now_ns, self.slipstream_queue, self.fec_rtt_ns).expect("write slipstream trace");
-    }
     fn interleave_select(&mut self, payload_len: usize, space: usize) {
         if self.slipstream {
             self.slipstream_select(payload_len, space);
@@ -2806,10 +2470,7 @@ impl UnreliableSendBuffer {
         if self.interleave_width == 1
             || space != payload_len
             || self.interleave_last_packet == Some(self.next_packet_seq)
-            || !self
-                .fec_adaptive
-                .as_ref()
-                .is_some_and(|a| a.policy == crate::fec_adapt::RepairPolicy::MessageBound)
+            || self.fec_adaptive.is_none()
             || !self.interleave_parkable()
         {
             return;
@@ -2899,8 +2560,6 @@ impl UnreliableSendBuffer {
             f.encoder = match crate::fec::encode_message(f.message.clone(), f.block_bytes) {
                 Some(encoder) => FecEncoderState::Ready(encoder),
                 None => {
-                    #[cfg(feature = "research_cohort_observer")]
-                    crate::cohort_observe::fec_encoder_failed();
                     FecEncoderState::Failed
                 }
             };
@@ -3019,7 +2678,7 @@ impl UnreliableSendBuffer {
             if seq < f.first_seq || first.saturating_add(count) > f.next_id {
                 continue;
             }
-            if lost && f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound {
+            if lost {
                 self.p4_lost_tags
                     .entry(seq)
                     .or_insert_with(|| (seq, Vec::new()))
@@ -3037,17 +2696,9 @@ impl UnreliableSendBuffer {
                         f.group_lost[group] = f.group_lost[group].saturating_add(1);
                     }
                 }
-                if suspended
-                    || active && self.fec_rescue_package.is_none()
-                    || f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound
-                {
-                    if let Some(a) = &self.fec_adaptive {
-                        f.refresh_plan(a);
-                    }
+                if let Some(a) = &self.fec_adaptive {
+                    f.refresh_plan(a);
                 }
-            }
-            if !suspended && (!active || self.fec_rescue_package.is_some()) {
-                f.rescue_plan();
             }
             if retained {
                 let ready = f.next_id < f.n;
@@ -3081,10 +2732,7 @@ impl UnreliableSendBuffer {
         } else {
             self.fec_retained.get_mut(&package).map(|r| &mut r.slot)
         }?;
-        (f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound
-            && count != 0
-            && seq >= f.first_seq
-            && (tag as u32).saturating_add(count) <= f.next_id)
+        (count != 0 && seq >= f.first_seq && (tag as u32).saturating_add(count) <= f.next_id)
             .then_some(f)
     }
     fn p4_parked(&mut self, tag: u128, apply: impl FnOnce(&mut Self)) -> bool {
@@ -3267,14 +2915,6 @@ impl UnreliableSendBuffer {
         }
         Some(r)
     }
-    fn pop_oldest_retained(&mut self) -> Option<RetainedFecSlot> {
-        let package = *self
-            .fec_retained
-            .iter()
-            .min_by_key(|(_, r)| r.expires_ns)?
-            .0;
-        self.remove_retained(package)
-    }
     fn ready_rescue_package(&mut self) -> Option<u64> {
         while let Some(&package) = self.rescue_ready.front() {
             if self
@@ -3322,91 +2962,33 @@ impl UnreliableSendBuffer {
             .max(self.fec_now_ns.saturating_add(1_000_000));
     }
     fn retain_fec(&mut self, mut slot: FecSendSlot, package: u64) {
-        if slot.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound {
-            if !(self.p4_open || self.p4_sealed) || matches!(slot.encoder, FecEncoderState::Failed)
-            {
-                return;
-            }
-            slot.original_symbols.get_or_insert(slot.next_id);
-            self.remove_retained(package);
-            if slot.next_id >= slot.n && slot.finalized_symbols >= slot.next_id {
-                if self.p4_sealed {
-                    self.p4_forgets[P4Forget::Finalized as usize] += 1;
-                }
-                return;
-            }
-            if self.p4_sealed && slot.p4_delivered_enough() {
-                self.p4_forgets[P4Forget::Delivered as usize] += 1;
-                return;
-            }
-            self.retained_bytes += slot.message.len();
-            if slot.next_id < slot.n {
-                self.rescue_ready.push_back(package);
-                self.rescue_ready_count += 1;
-            }
-            self.fec_retained.insert(
-                package,
-                RetainedFecSlot {
-                    slot,
-                    package,
-                    expires_ns: u64::MAX,
-                },
-            );
-            return;
-        }
-        if !slot.repair_policy.feedback()
-            || slot.message.len() > self.retention_quota.byte_limit
-            || matches!(slot.encoder, FecEncoderState::Failed)
+        if !(self.p4_open || self.p4_sealed) || matches!(slot.encoder, FecEncoderState::Failed)
         {
             return;
         }
         slot.original_symbols.get_or_insert(slot.next_id);
-        self.fec_prune_retained();
         self.remove_retained(package);
-        if slot.retention_lease.is_none() {
-            loop {
-                if let Some(lease) = self.retention_quota.acquire(slot.message.len()) {
-                    slot.retention_lease = Some(lease);
-                    break;
-                }
-                if self.pop_oldest_retained().is_none() {
-                    return;
-                }
+        if slot.next_id >= slot.n && slot.finalized_symbols >= slot.next_id {
+            if self.p4_sealed {
+                self.p4_forgets[P4Forget::Finalized as usize] += 1;
             }
+            return;
         }
-        let duration = *slot
-            .original_send_duration_ns
-            .get_or_insert_with(|| self.fec_now_ns.saturating_sub(slot.send_started_ns));
-        let hold_ns = self
-            .fec_rtt_ns
-            .saturating_mul(8)
-            .max(2_000_000_000)
-            .saturating_add(duration);
-        let expires_ns = if slot.repair_policy == crate::fec_adapt::RepairPolicy::Reliability {
-            self.fec_now_ns.saturating_add(hold_ns)
-        } else {
-            *slot
-                .retained_until_ns
-                .get_or_insert(self.fec_now_ns.saturating_add(hold_ns))
-        };
-        if self.fec_now_ns >= expires_ns {
+        if self.p4_sealed && slot.p4_delivered_enough() {
+            self.p4_forgets[P4Forget::Delivered as usize] += 1;
             return;
         }
         self.retained_bytes += slot.message.len();
-        if slot.next_id > 0 && slot.next_id < slot.n {
+        if slot.next_id < slot.n {
             self.rescue_ready.push_back(package);
             self.rescue_ready_count += 1;
         }
-        self.retained_next_prune_ns = self
-            .retained_next_prune_ns
-            .min(expires_ns)
-            .max(self.retained_last_prune_ns.saturating_add(1_000_000));
         self.fec_retained.insert(
             package,
             RetainedFecSlot {
                 slot,
                 package,
-                expires_ns,
+                expires_ns: u64::MAX,
             },
         );
     }
@@ -3483,9 +3065,8 @@ impl UnreliableSendBuffer {
     fn fec_expire_active_rescue(&mut self) {
         if self.fec_rescue_package.is_some()
             && self.fec_send_slot.as_ref().is_some_and(|f| {
-                f.repair_policy != crate::fec_adapt::RepairPolicy::Reliability
-                    && f.retained_until_ns
-                        .is_some_and(|deadline| self.fec_now_ns >= deadline)
+                f.retained_until_ns
+                    .is_some_and(|deadline| self.fec_now_ns >= deadline)
             })
         {
             self.fec_send_slot = None;
@@ -3528,26 +3109,6 @@ impl UnreliableSendBuffer {
             && (self.rescue_ready_count == 0 || self.p4_closing)
         {
             if self.slipstream {
-                self.slipstream_trace_event(
-                    "end",
-                    "sealed",
-                    "",
-                    self.logical_root,
-                    self.logical_tag,
-                    0,
-                );
-            }
-            #[cfg(feature = "research_budget_diagnostic")]
-            if let Some(l) = self.diagnostic_last.take() {
-                diag::layout_event(l, l.planned, l.assembled, self.fec_now_ns, 4);
-            }
-            #[cfg(feature = "research_target_validation")]
-            if let Some(root) = &self.budget_root {
-                for owner in &root.lock().unwrap().target_owners {
-                    let mut row = owner.lock().unwrap();
-                    row.sealed = true;
-                    row.sealed_ns = self.fec_now_ns;
-                }
             }
             self.p4_open = false;
             self.p4_closing = false;
@@ -3585,8 +3146,7 @@ impl UnreliableSendBuffer {
             return;
         }
         let qualifies = |f: &FecSendSlot| {
-            f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound
-                && !matches!(f.encoder, FecEncoderState::Failed)
+            !matches!(f.encoder, FecEncoderState::Failed)
                 && f.repair_accounting
                     .first_source_commit
                     .is_some_and(|(seq, t)| {
@@ -3682,23 +3242,6 @@ impl UnreliableSendBuffer {
             if let Some(budget) = &m.budget {
                 let mut segment = budget.lock().unwrap();
                 segment.emitted += m.repair as u64;
-                #[cfg(feature = "research_target_validation")]
-                if let Some(owner) = &segment.target_owner {
-                    let mut row = owner.lock().unwrap();
-                    row.sources_emitted += m.source as u64;
-                    row.repairs_emitted += m.repair as u64;
-                }
-                #[cfg(feature = "research_budget_diagnostic")]
-                {
-                    if let Some(next) = segment
-                        .diagnostic_sources_committed
-                        .checked_add(m.source as u64)
-                    {
-                        segment.diagnostic_sources_committed = next;
-                    } else {
-                        segment.diagnostic_counter_overflow = true;
-                    }
-                }
                 let overflow = u64::from(
                     segment.emitted > segment.reserved as u64 || segment.reserved > segment.limit,
                 );
@@ -3744,14 +3287,6 @@ impl UnreliableSendBuffer {
                 self.queue_bytes_filled -= msg_len;
                 self.queued_ledger.retire(msg_len, true);
                 if self.slipstream {
-                    self.slipstream_trace_event(
-                        "end",
-                        "plain",
-                        "",
-                        self.logical_root,
-                        self.logical_tag,
-                        0,
-                    );
                 }
                 self.partial_send_slot = None;
                 self.package_lease = None;
@@ -3764,9 +3299,7 @@ impl UnreliableSendBuffer {
         if let Some(f) = &self.fec_send_slot {
             // A closing P4 root seals now; a loss learned since its last planned symbol is topped
             // up from the sealed unit.
-            let sealing = self.p4_closing
-                && self.fec_rescue_package.is_none()
-                && f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound;
+            let sealing = self.p4_closing && self.fec_rescue_package.is_none();
             if f.next_id >= f.n || sealing {
                 let message_len = f.message.len();
                 let rescue = self.fec_rescue_package.take();
@@ -3786,7 +3319,6 @@ impl UnreliableSendBuffer {
                         .checked_add(1)
                         .expect("message identity exhausted");
                 }
-                finished.rescue_plan();
                 if message_len > FEC_RETAIN_SOURCE_BYTES {
                     drop(finished);
                 } else {
@@ -3909,8 +3441,6 @@ impl UnreliableSendBuffer {
             target_draw: crate::target_validation::draw(self.target_root_sequence),
             target_ordinal: self.target_root_sequence,
             target_app_tag: tag,
-            #[cfg(feature = "research_target_validation")]
-            target_owners: Vec::new(),
             target_state: self.target_state.clone(),
             target_source_symbols: 0,
         })));
@@ -3935,10 +3465,8 @@ impl UnreliableSendBuffer {
             .fec_adaptive
             .as_ref()
             .expect("adaptive FEC initialized before coding");
-        if a.policy == crate::fec_adapt::RepairPolicy::MessageBound {
-            self.p4_open = true;
-            self.p4_tail_refreshed = false;
-        }
+        self.p4_open = true;
+        self.p4_tail_refreshed = false;
         let total = segment.map_or(message.len(), |s| s.total as usize);
         if let (Some(segment), Some(ks)) = (segment, &plan_ks) {
             ks.lock()
@@ -3990,19 +3518,8 @@ impl UnreliableSendBuffer {
         } else {
             Vec::new()
         };
-        let whole_k = segment_source_horizon(total, block_bytes, plan_ks.as_ref());
-        let target_groups = segment.map_or(layout.groups, |s| {
-            segment_unit_count(s.total as usize, plan_ks.as_ref())
-        });
         let repairs = (0..layout.groups)
-            .map(|g| {
-                a.repair_blocks_for_group_at_tail(
-                    layout.group(g).1 as u64,
-                    whole_k,
-                    target_groups,
-                    message.len() > self.retention_quota.byte_limit,
-                )
-            })
+            .map(|g| a.repair_blocks(layout.group(g).1 as u64))
             .max()
             .unwrap_or(0);
         let (base_b, base_cap_bound) = if a.budget_base_active() {
@@ -4068,36 +3585,6 @@ impl UnreliableSendBuffer {
             layout.round_plan(n)
         };
         let mut category_bonus = 0;
-        if a.policy == crate::fec_adapt::RepairPolicy::MessageBound
-            && self.category_bonus_percent != 0
-        {
-            if self.category_eligible.is_none() {
-                let payload = block_bytes
-                    + if segment.is_some() {
-                        STP_SEGMENT_FEC_HEADER_SIZE
-                    } else {
-                        STP_FEC_FRAGMENT_HEADER_SIZE
-                    };
-                let cap = plan_ks.as_ref().map(|p| p.lock().unwrap().cap);
-                let (_, packets) = p4_new_train(total, 0, payload, segment.and(cap));
-                self.category_eligible = Some(
-                    medium_duration_class(
-                        packets,
-                        payload,
-                        self.current_bytes_per_second,
-                        self.fec_rtt_ns,
-                    ) == "eligible",
-                );
-                self.category_bonus_messages += u64::from(self.category_eligible == Some(true));
-            }
-            if self.category_eligible == Some(true) {
-                let prefix_k = segment
-                    .zip(plan_ks.as_ref())
-                    .map_or(0, |(seg, ks)| ks.lock().unwrap().prefix_k(seg.offset));
-                category_bonus = source_bonus(prefix_k + k as u64, self.category_bonus_percent)
-                    .saturating_sub(source_bonus(prefix_k, self.category_bonus_percent));
-            }
-        }
         let n = if category_bonus == 0 {
             n_base
         } else {
@@ -4110,8 +3597,6 @@ impl UnreliableSendBuffer {
             match crate::fec::encode_message(message.clone(), block_bytes) {
                 Some(e) => FecEncoderState::Ready(e),
                 None => {
-                    #[cfg(feature = "research_cohort_observer")]
-                    crate::cohort_observe::fec_encoder_failed();
                     FecEncoderState::Failed
                 }
             }
@@ -4139,8 +3624,6 @@ impl UnreliableSendBuffer {
                             target_draw: 0,
                             target_ordinal: 0,
                             target_app_tag: [0; 8],
-                            #[cfg(feature = "research_target_validation")]
-                            target_owners: Vec::new(),
                             target_state: self.target_state.clone(),
                             target_source_symbols: 0,
                         }))
@@ -4171,58 +3654,10 @@ impl UnreliableSendBuffer {
                         .checked_add(k as u64)
                         .expect("tail root K overflow");
                 }
-                #[cfg(feature = "research_target_validation")]
-                let target_owner = if crate::target_validation::active() {
-                    let mut r = root.lock().unwrap();
-                    let plan = target_plans.first().copied().unwrap_or_default();
-                    let owner = crate::target_validation::register(
-                        crate::target_validation::OwnerEvidence {
-                            root_id: segment.map_or(self.send_package_id, |s| s.root),
-                            package_id: self.send_package_id,
-                            root_ordinal: r.target_ordinal,
-                            app_tag: r.target_app_tag,
-                            segment_offset: segment.map_or(0, |s| s.offset),
-                            selector: a.target_selector(),
-                            k,
-                            current_k: k,
-                            groups: layout.groups as u32,
-                            proactive: n_base - k,
-                            lower: plan.lower,
-                            upper: plan.upper,
-                            w_bits: plan.upper_probability.to_bits(),
-                            mix_threshold: plan.mix_threshold,
-                            mix_draw: plan.mix_draw,
-                            unit_len: message.len() as u32,
-                            root_total: total as u32,
-                            risk: r.target_risk.risk,
-                            p_eff: r.target_risk.p_eff,
-                            rate_over_anchor: r.target_risk.rate_over_anchor,
-                            queue_delay_us: r.target_risk.queue_delay_us,
-                            qd_ref_us: r.target_risk.qd_ref_us,
-                            mode: r.target_risk.mode,
-                            started_ns: self.fec_now_ns,
-                            ..Default::default()
-                        },
-                    );
-                    r.target_owners.push(owner.clone());
-                    Some(owner)
-                } else {
-                    None
-                };
                 std::sync::Arc::new(std::sync::Mutex::new(BudgetSegment {
                     target_plans: target_plans.clone(),
-                    #[cfg(feature = "research_target_validation")]
-                    target_owner,
                     target_prior_losses: 0,
                     target_tail_added: 0,
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diagnostic_owner_generation: if diag::active() { 0 } else { u64::MAX },
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diagnostic_original_k: k,
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diagnostic_sources_committed: 0,
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diagnostic_counter_overflow: false,
                     root,
                     limit,
                     reserved: 0,
@@ -4232,26 +3667,12 @@ impl UnreliableSendBuffer {
         } else {
             None
         };
-        #[cfg(feature = "research_target_validation")]
-        if let Some(b) = &budget {
-            let b = b.lock().unwrap();
-            if let Some(owner) = &b.target_owner {
-                let mut row = owner.lock().unwrap();
-                if row.current_k != k || row.package_id != self.send_package_id {
-                    row.current_k = k;
-                    row.restarts += 1;
-                }
-            }
-        }
         self.fec_packet_tags.get_or_insert_with(PacketTags::default);
         self.fec_send_slot = Some(FecSendSlot {
-            #[cfg(feature = "research_budget_diagnostic")]
-            diagnostic: None,
             segment,
             root_lease,
             plan_ks,
             retention_lease: None,
-            retain_limit: self.retention_quota.byte_limit,
             package_lease: self.package_lease.clone(),
             dscp: self.current_dscp,
             finalized_symbols: 0,
@@ -4261,8 +3682,6 @@ impl UnreliableSendBuffer {
             p4_delivered: 0,
             p4_group_delivered: Vec::new(),
             p4_acked: Vec::new(),
-            original_send_duration_ns: None,
-            repair_policy: a.policy,
             rescue_rounds: 0,
             retained_until_ns: None,
             original_symbols: None,
@@ -4300,53 +3719,9 @@ impl UnreliableSendBuffer {
                             + u32::from((g as u32) < count % layout.groups as u32);
                     }
                 }
-                #[cfg(feature = "research_target_validation")]
-                if let Some(owner) = &f
-                    .repair_accounting
-                    .budget
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .target_owner
-                {
-                    let mut row = owner.lock().unwrap();
-                    if row.restarts == 0 {
-                        row.proactive = count;
-                    }
-                }
                 f.repair_accounting.base_r = count.div_ceil(layout.groups as u32);
                 f.n_planned = f.n;
                 f.repair_accounting.unbonused_n = f.n;
-            }
-            #[cfg(feature = "research_budget_diagnostic")]
-            if diag::active() {
-                let app = f.message.get(..6).filter(|m| m[0] == 0xd5);
-                f.diagnostic = Some(diag::layout_start(diag::Layout {
-                    package: self.send_package_id,
-                    root: segment.map_or(self.send_package_id, |s| s.root),
-                    len: f.message.len(),
-                    width: f.block_bytes,
-                    k: f.k as usize,
-                    groups: layout.groups,
-                    limit: f
-                        .repair_accounting
-                        .budget
-                        .as_ref()
-                        .map(|b| b.lock().unwrap().limit),
-                    planned: f.n,
-                    phase: app.map(|m| m[1]),
-                    app_id: app.map(|m| u32::from_le_bytes(m[2..6].try_into().unwrap())),
-                    ns: self.fec_now_ns,
-                    ..Default::default()
-                }));
-                self.diagnostic_last = f.diagnostic;
-                if let Some(segment) = &f.repair_accounting.budget {
-                    let mut segment = segment.lock().unwrap();
-                    if segment.diagnostic_owner_generation == 0 {
-                        segment.diagnostic_owner_generation = f.diagnostic.unwrap().generation;
-                    }
-                }
             }
         }
     }
@@ -4511,19 +3886,6 @@ impl UnreliableSendBuffer {
         } else {
             None
         };
-        let rescue = rescue.filter(|_| {
-            if let Some(original) = &mut self.fec_send_slot {
-                if original.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound {
-                    return true;
-                }
-                if original.retention_lease.is_none() {
-                    original.retention_lease = self.retention_quota.acquire(original.message.len());
-                }
-                original.retention_lease.is_some()
-            } else {
-                true
-            }
-        });
         let dscp = if let Some(package) = rescue {
             self.fec_retained[&package].slot.dscp
         } else if let Some(f) = &self.fec_send_slot {
@@ -4737,10 +4099,6 @@ impl UnreliableSendBuffer {
                         _ => None,
                     };
                     if repair_len.is_none() {
-                        #[cfg(feature = "research_cohort_observer")]
-                        if f.next_id < f.n {
-                            crate::cohort_observe::fec_repair_skipped((f.n - f.next_id) as u64);
-                        }
                         f.next_id = f.n;
                     }
                 }
@@ -4784,8 +4142,7 @@ impl UnreliableSendBuffer {
                 .wire_id(f.next_id);
             if let Some(len) = repair_len {
                 if f.next_id >= f.n_planned
-                    && (f.original_symbols.is_none()
-                        || f.repair_policy == crate::fec_adapt::RepairPolicy::MessageBound)
+
                 {
                     if f.repair_accounting.sent_topup < f.repair_accounting.planned_topup {
                         f.repair_accounting.sent_topup += 1;
@@ -4794,12 +4151,6 @@ impl UnreliableSendBuffer {
                     }
                 }
                 f.next_id += 1;
-                #[cfg(feature = "research_budget_diagnostic")]
-                if f.next_id >= f.n {
-                    if let Some(l) = f.diagnostic {
-                        diag::layout_event(l, f.n, f.next_id, self.fec_now_ns, 3);
-                    }
-                }
                 if self.p4_open
                     && f.next_id >= f.n
                     && self.segmented_send.is_none()
@@ -4807,9 +4158,6 @@ impl UnreliableSendBuffer {
                     && self.rescue_ready_count == 0
                 {
                     self.p4_closing = true;
-                }
-                if let Some(rec) = &mut self.fec_record {
-                    rec.push(f.progress_info());
                 }
                 self.packet_dscp = Some(dscp);
                 return Some(UnreliableFragment::Fec {
@@ -4822,15 +4170,6 @@ impl UnreliableSendBuffer {
                 });
             }
             f.next_id += 1;
-            #[cfg(feature = "research_budget_diagnostic")]
-            if let Some(l) = f.diagnostic {
-                if f.next_id == f.k {
-                    diag::layout_event(l, f.n, f.next_id, self.fec_now_ns, 2);
-                }
-                if f.next_id >= f.n {
-                    diag::layout_event(l, f.n, f.next_id, self.fec_now_ns, 3);
-                }
-            }
             if f.next_id == f.k {
                 if let Some(a) = &self.fec_adaptive {
                     if a.target_selector() != 0 {
@@ -4847,11 +4186,6 @@ impl UnreliableSendBuffer {
                 && self.rescue_ready_count == 0
             {
                 self.p4_closing = true;
-            }
-            if f.next_id == 1 || f.next_id == f.k {
-                if let Some(rec) = &mut self.fec_record {
-                    rec.push(f.progress_info());
-                }
             }
             let start = id as usize * f.block_bytes;
             let end = (start + f.block_bytes).min(f.message.len());
@@ -4911,7 +4245,6 @@ pub struct SendQueues {
     fec_packet_tags: Option<PacketTags>,
     fec_extra_packet_tags: HashMap<u64, Vec<u128>>,
     next_packet_seq: u64,
-    fec_record: Option<Vec<crate::fec_adapt::FecMessageInfo>>,
     total_bytes_per_second: u64,
     target_duplicate: Option<(u64, Dscp, Vec<u8>)>,
     target_dup_pairs: HashMap<u64, [Option<bool>; 2]>,
@@ -4921,7 +4254,6 @@ impl SendQueues {
     pub fn new(count: usize, bounds: (u32, u32, u32)) -> Self {
         assert!((1..=64).contains(&count));
         let ids = std::sync::Arc::new(PackageAllocator::new());
-        let telemetry = std::sync::Arc::new(RetentionTelemetry::default());
         let target_state = crate::target_validation::RiskState::default();
         let queues = (0..count)
             .map(|index| {
@@ -4929,9 +4261,7 @@ impl SendQueues {
                 q.slipstream_queue = index;
                 q.target_state = target_state.clone();
                 q.package_allocator = Some(ids.clone());
-                let mut quota = RetentionQuota::new(count);
-                quota.telemetry = telemetry.clone();
-                q.retention_quota = std::sync::Arc::new(quota);
+                q.retention_quota = std::sync::Arc::new(RetentionQuota::new(count));
                 q
             })
             .collect();
@@ -4950,7 +4280,6 @@ impl SendQueues {
             fec_packet_tags: None,
             fec_extra_packet_tags: HashMap::new(),
             next_packet_seq: 0,
-            fec_record: None,
             total_bytes_per_second: 0,
             target_duplicate: None,
             target_dup_pairs: HashMap::new(),
@@ -5361,7 +4690,6 @@ impl SendQueues {
                 q.fec_adaptive = self.fec_adaptive.take();
                 q.fec_packet_tags = self.fec_packet_tags.take();
                 q.fec_extra_packet_tags = std::mem::take(&mut self.fec_extra_packet_tags);
-                q.fec_record = self.fec_record.take();
                 let used = q
                     .next_fragment(payload.len(), payload.len() - cursor)
                     .map(|frag| write_fragment(&mut payload[cursor..], frag))
@@ -5369,7 +4697,6 @@ impl SendQueues {
                 self.fec_adaptive = q.fec_adaptive.take();
                 self.fec_packet_tags = q.fec_packet_tags.take();
                 self.fec_extra_packet_tags = std::mem::take(&mut q.fec_extra_packet_tags);
-                self.fec_record = q.fec_record.take();
                 if used == 0 {
                     blocked |= 1u64 << i;
                     if cursor == 0 || !q.can_emit() {
@@ -5419,7 +4746,7 @@ impl SendQueues {
         }
         assert!(
             (1..=6).contains(&payload[0]) && payload[0] & 0x30 == 0,
-            "research flags overlap a frame kind"
+            "duplicate flags overlap a frame kind"
         );
         payload[0] |= TARGET_DUP_ORIGINAL;
         self.target_duplicate = Some((self.next_packet_seq, self.last_dscp, payload.to_vec()));
@@ -6130,7 +5457,6 @@ pub struct ConnectionStateConnected {
     pub stats: ConnectionStats,
     pub loss_window_start_ns: u64,
     pub loss_count_in_window: u64,
-    loss_episodes: LossEpisodes,
     local_service: LocalService,
     out_share: OutShare,
     receive_cap: ReceiveCap,
@@ -6372,7 +5698,6 @@ pub fn new_connection_state_connected(
         stats: ConnectionStats::default(),
         loss_window_start_ns: 0,
         loss_count_in_window: 0,
-        loss_episodes: LossEpisodes::default(),
         local_service: LocalService::default(),
         out_share: OutShare::default(),
         receive_cap: ReceiveCap::default(),
@@ -6457,12 +5782,6 @@ impl SlipstreamInfo {
 pub struct ConnectionStats {
     /// Maintenance bytes explicitly exempted after the byte-debt cap.
     pub network_maintenance_exempt_bytes: u64,
-    #[cfg(feature = "research_target_validation")]
-    pub loss_events_gated: u64,
-    #[cfg(feature = "research_target_validation")]
-    pub loss_events_cut_queue: u64,
-    #[cfg(feature = "research_target_validation")]
-    pub loss_events_cut_valve: u64,
     pub slipstream: SlipstreamInfo,
     pub category_bonus_messages: u64,
     pub category_bonus_repairs: u64,
@@ -6540,13 +5859,10 @@ pub struct ConnectionStats {
     pub ack_delay_us_max: u32,
     pub rtt_samples: u64,
     pub packets_lost: u64,
-    pub max_rtt_loss_ppm: u32,
-    pub max_rtt_loss_window_packets: u64,
     pub fec_loss_estimate: f64,
     pub fec_last_loss_sample: f64,
     pub spurious_losses: u64,
     pub tu_probes_lost: u64,
-    pub test_dropped: u64,
     pub seq_numbers_used: u64,
     pub rx_packets: u64,
     pub rx_seq_span: u64,
@@ -6664,53 +5980,6 @@ pub struct NetworkThreadStats {
     pub loop_gaps_over_10ms: u64,
     pub loop_gaps_over_100ms: u64,
     pub recv_queue_dropped_messages: u64,
-}
-#[derive(Debug, Clone)]
-pub struct TestDropSchedule {
-    steps: Vec<(u64, u64)>,
-    period_ns: Option<u64>,
-}
-impl TestDropSchedule {
-    pub fn parse(spec: &str) -> Option<TestDropSchedule> {
-        let mut steps = Vec::new();
-        let mut period_ns = None;
-        for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let secs = |t: &str| {
-                t.trim()
-                    .trim_end_matches('s')
-                    .parse::<f64>()
-                    .ok()
-                    .map(|x| (x * 1e9) as u64)
-            };
-            if let Some(p) = part.strip_prefix('@') {
-                period_ns = Some(secs(p)?.max(1));
-                continue;
-            }
-            let (t, pct) = part.split_once(':')?;
-            let pct: f64 = pct.trim().trim_end_matches('%').parse().ok()?;
-            steps.push((secs(t)?, (pct * 10_000.0).round().clamp(0.0, 1e6) as u64));
-        }
-        if steps.is_empty() {
-            return None;
-        }
-        steps.sort();
-        Some(TestDropSchedule { steps, period_ns })
-    }
-    fn from_env() -> Option<TestDropSchedule> {
-        let v = std::env::var("STP_TEST_DROP_SCHEDULE").ok()?;
-        Some(Self::parse(&v).unwrap_or_else(|| panic!("bad STP_TEST_DROP_SCHEDULE {v:?}")))
-    }
-    pub fn ppm_at(&self, t_ns: u64) -> u64 {
-        let t = match self.period_ns {
-            Some(p) => t_ns % p,
-            None => t_ns,
-        };
-        self.steps
-            .iter()
-            .take_while(|s| s.0 <= t)
-            .last()
-            .map_or(0, |s| s.1)
-    }
 }
 pub fn send_history_time_ns(t: u64) -> u64 {
     (t / 0x400000) * 0x400000
@@ -7872,8 +7141,6 @@ fn fec_receive_block_waking(
 ) -> Option<(Vec<u8>, crate::receive_memory::Reservation)> {
     use crate::fec::*;
     if matches!(slot.state, FecRecvState::Done) {
-        #[cfg(feature = "research_budget_diagnostic")]
-        diag::rx_status(3);
         return None;
     }
     slot.blocks_received = slot.blocks_received.saturating_add(1);
@@ -7885,8 +7152,6 @@ fn fec_receive_block_waking(
         .params()
         .is_some_and(|p| p != (message_len, block_bytes))
     {
-        #[cfg(feature = "research_budget_diagnostic")]
-        diag::rx_status(4);
         return None;
     }
     if !slot.in_use() {
@@ -7908,8 +7173,6 @@ fn fec_receive_block_waking(
         };
         let Some(reservation) = reservation else {
             slot.admission_refused = true;
-            #[cfg(feature = "research_budget_diagnostic")]
-            diag::rx_status(5);
             slot.ingress_dropped += 1;
             return None;
         };
@@ -7917,8 +7180,6 @@ fn fec_receive_block_waking(
             if !budget.acquire_worker() {
                 slot.worker_limit_refused = true;
                 slot.admission_refused = true;
-                #[cfg(feature = "research_budget_diagnostic")]
-                diag::rx_status(5);
                 slot.ingress_dropped += 1;
                 return None;
             }
@@ -7957,8 +7218,6 @@ fn fec_receive_block_waking(
                     FecRecvState::Inline(Box::new(d))
                 }
                 None => {
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(8);
                     FecRecvState::Done
                 }
             };
@@ -7967,22 +7226,12 @@ fn fec_receive_block_waking(
     if let FecRecvState::SourceOnly(source) = &mut slot.state {
         if (block_id as usize) < layout.k {
             let Ok((status, fresh)) = source.insert(block_id, data) else {
-                #[cfg(feature = "research_budget_diagnostic")]
-                diag::rx_status(14);
                 return None;
             };
-            #[cfg(feature = "research_budget_diagnostic")]
-            diag::rx_status(1);
-            #[cfg(feature = "research_budget_diagnostic")]
-            if !fresh {
-                diag::rx_status(9);
-            }
             if fresh {
                 slot.last_block_ns = monotonic_clock_ns();
             }
             if status == DecodeStatus::Done {
-                #[cfg(feature = "research_budget_diagnostic")]
-                diag::rx_status(10);
                 let message = std::mem::take(&mut source.output);
                 slot.state = FecRecvState::Done;
                 return Some((message, slot.reservation.take()?));
@@ -7990,24 +7239,18 @@ fn fec_receive_block_waking(
             return None;
         }
         if source.native_failed {
-            #[cfg(feature = "research_budget_diagnostic")]
-            diag::rx_status(15);
             slot.ingress_dropped += 1;
             return None;
         }
         let charge = receive_memory_charge(layout, false, 0)?;
         let Some(native_reservation) = budget.reserve(charge) else {
             slot.admission_refused = true;
-            #[cfg(feature = "research_budget_diagnostic")]
-            diag::rx_status(5);
             slot.ingress_dropped += 1;
             return None;
         };
         let upgraded = source.decoder().and_then(|mut dec| {
             let status = dec.add(block_id, data)?;
             let message = if status == DecodeStatus::Done {
-                #[cfg(feature = "research_budget_diagnostic")]
-                diag::rx_status(10);
                 Some(dec.recover().ok_or(DecodeError::Failed(-1))?)
             } else {
                 None
@@ -8016,8 +7259,6 @@ fn fec_receive_block_waking(
         });
         match upgraded {
             Ok((dec, message)) => {
-                #[cfg(feature = "research_budget_diagnostic")]
-                diag::rx_status(if message.is_some() { 7 } else { 6 });
                 slot.state = if message.is_some() {
                     FecRecvState::Done
                 } else {
@@ -8029,8 +7270,6 @@ fn fec_receive_block_waking(
             }
             Err(_) => {
                 source.native_failed = true;
-                #[cfg(feature = "research_budget_diagnostic")]
-                diag::rx_status(8);
                 slot.ingress_dropped += 1;
                 return None;
             }
@@ -8041,30 +7280,18 @@ fn fec_receive_block_waking(
             slot.last_block_ns = monotonic_clock_ns();
             match dec.add(block_id, data) {
                 Ok(DecodeStatus::NeedMore) => {
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(6);
                     None
                 }
                 Err(DecodeError::BadBlock) => {
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(14);
                     None
                 }
                 Ok(DecodeStatus::Done) => {
                     let m = dec.recover();
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(7);
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    if m.is_none() {
-                        diag::rx_status(8);
-                    }
                     slot.state = FecRecvState::Done;
                     let r = slot.reservation.take()?;
                     m.map(|m| (m, r))
                 }
                 Err(DecodeError::Failed(_)) => {
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(8);
                     slot.state = FecRecvState::Done;
                     slot.reservation = None;
                     None
@@ -8079,19 +7306,13 @@ fn fec_receive_block_waking(
         } => {
             match tx.try_send((block_id, data.to_vec())) {
                 Ok(()) => {
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(11);
                     slot.last_block_ns = monotonic_clock_ns();
                     slot.recovery_resume_ns = None;
                 }
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(12);
                     slot.ingress_dropped += 1
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    diag::rx_status(13);
                 }
             }
             if let Some(active) = job {
@@ -8129,8 +7350,6 @@ fn fec_receive_block_waking(
 pub const MAX_JUMBOGRAM_LEN: usize = 1 << 30;
 #[derive(Default)]
 pub struct NetworkThreadPush {
-    #[cfg(feature = "research_budget_diagnostic")]
-    pub diagnostic_take: bool,
     pub initiate_connections: Vec<STPAddress>,
     pub wanted_connections: Vec<(STPAddress, [u8; 64])>,
     pub send_unreliable: Vec<(ConnectionKey, usize, Dscp, Vec<u8>)>,
@@ -8138,18 +7357,13 @@ pub struct NetworkThreadPush {
 #[derive(Default)]
 pub struct NetworkThreadPull {
     pub exchange_processing_ns: u64,
-    #[cfg(feature = "research_budget_diagnostic")]
-    pub diagnostic: Option<diag::Capture>,
     pub current_connections: Vec<(STPAddress, [u8; 64])>,
     pub received_unreliable_messages: VecDeque<(ConnectionKey, Vec<u8>)>,
     pub send_unreliable_rejected: Vec<(ConnectionKey, usize, Dscp, Vec<u8>)>,
     pub send_unreliable_oversized: Vec<(ConnectionKey, usize, Dscp, Vec<u8>)>,
     pub send_unreliable_invalid_queue: Vec<(ConnectionKey, usize, Dscp, Vec<u8>)>,
     pub unreliable_send_free_bytes: Vec<(ConnectionKey, usize, u64)>,
-    #[cfg(feature = "research_cohort_observer")]
-    pub cohort_observation: Vec<(ConnectionKey, crate::cohort_observe::CohortObservation)>,
     pub connection_stats: Vec<(ConnectionKey, ConnectionStats)>,
-    pub fec_messages: Vec<(ConnectionKey, crate::fec_adapt::FecMessageInfo)>,
     pub thread_stats: NetworkThreadStats,
 }
 pub use crate::pump::Pump;
@@ -8549,11 +7763,6 @@ pub struct NetworkThreadOptions {
     pub rate_limits: RateLimits,
     pub receive_memory: Option<std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>>,
     pub bind_ip: Option<std::net::IpAddr>,
-    pub record_fec_messages: bool,
-    pub record_loss_episodes: bool,
-    pub loss_trace: Option<std::path::PathBuf>,
-    #[cfg(feature = "research_budget_diagnostic")]
-    pub budget_diagnostic: bool,
 }
 impl Default for NetworkThreadOptions {
     fn default() -> Self {
@@ -8566,11 +7775,6 @@ impl Default for NetworkThreadOptions {
             rate_limits: RateLimits::default(),
             receive_memory: None,
             bind_ip: None,
-            record_fec_messages: false,
-            record_loss_episodes: false,
-            loss_trace: None,
-            #[cfg(feature = "research_budget_diagnostic")]
-            budget_diagnostic: false,
         }
     }
 }
@@ -8649,26 +7853,15 @@ pub(crate) fn new_reference_pump_with_options(
         "max_message_size={max_message_size} with {send_queue_count} queues requires {connection_receive_limit} receive bytes plus connection bookkeeping; process budget is {}",
         receive_memory.limit()
     );
-    crate::fec_adapt::initialize_research_policy().expect("invalid transport research policy");
     let cc = crate::ship::CC;
     socket_setup();
     monotonic_clock_setup();
     let socket =
         setup_and_bind_udp_socket_on(my_port, bind_ip).expect("Failed to bind socket, try again.");
     let inner = Port::new(max_message_size, send_queue_count);
-    let record_fec_messages = options.record_fec_messages;
-    let record_loss_episodes = options.record_loss_episodes;
-    let mut loss_trace = options
-        .loss_trace
-        .as_deref()
-        .map(|p| crate::loss_trace::LossTrace::open(p).expect("open loss trace"));
     let thread_inner = inner.clone();
-    #[cfg(feature = "research_budget_diagnostic")]
-    let diagnostic_enabled = options.budget_diagnostic;
     {
         let exit = NetworkExit(thread_inner.clone());
-        #[cfg(feature = "research_budget_diagnostic")]
-        diag::enable(diagnostic_enabled);
         struct SocketOwner(SockHandle);
         impl Drop for SocketOwner {
             fn drop(&mut self) {
@@ -8685,30 +7878,7 @@ pub(crate) fn new_reference_pump_with_options(
         let (mut fec_done_tx, mut fec_done_rx) = std::sync::mpsc::channel::<FecCompletion>();
         let fec_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut fec_sweep_ns = 0;
-        let authenticated_peer_liveness =
-            crate::ship::policy_var("STP_TV_ALIVE").as_deref() == Ok("1");
-        let test_drop_ppm: u64 = std::env::var("STP_TEST_DROP_PPM")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .min(1_000_000);
-        let mut test_drop_rng: u64 = monotonic_clock_ns() | 1;
-        if test_drop_ppm != 0 {
-            println!(
-                "STP port {my_port}: STP_TEST_DROP_PPM={test_drop_ppm}: dropping that fraction of outgoing data packets (test only)"
-            );
-        }
-        let test_drop_schedule = TestDropSchedule::from_env();
-        if let Some(sch) = &test_drop_schedule {
-            println!("STP port {my_port}: STP_TEST_DROP_SCHEDULE: {sch:?} (test only)");
-        }
-        let test_drop_burst: u64 = std::env::var("STP_TEST_DROP_BURST")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(1)
-            .max(1);
-        let mut test_drop_burst_left = 0u64;
-        let test_drop_t0 = monotonic_clock_ns();
+        let authenticated_peer_liveness = true;
         let mut receive_queue_report_time_ns = 0u64;
         let mut thread_stats = NetworkThreadStats::default();
         let mut last_loop_start_ns = 0u64;
@@ -8775,8 +7945,6 @@ pub(crate) fn new_reference_pump_with_options(
             if !budget.work_allowed {
                 return wake_hint;
             }
-            #[cfg(feature = "research_budget_diagnostic")]
-            diag::enable(diagnostic_enabled);
             loop {
                 if let Some(until) = active_wait {
                     std::thread::sleep(
@@ -8829,10 +7997,6 @@ pub(crate) fn new_reference_pump_with_options(
                     last_loop_start_ns = t;
                     thread_stats.loop_iterations += 1;
                 }
-                let test_drop_ppm = match &test_drop_schedule {
-                    Some(sch) => sch.ppm_at(monotonic_clock_ns().saturating_sub(test_drop_t0)),
-                    None => test_drop_ppm,
-                };
                 if !budget.command_owed()
                     && thread_inner.has_request()
                     && std::time::Instant::now() >= caller_deadline
@@ -9102,10 +8266,6 @@ pub(crate) fn new_reference_pump_with_options(
                         resp.send_unreliable_rejected
                             .extend(rejected.into_iter().map(|(dscp, m)| (key, queue, dscp, m)));
                     }
-                    #[cfg(feature = "research_budget_diagnostic")]
-                    if req.diagnostic_take {
-                        resp.diagnostic = diag::take(current_time_now_ns);
-                    }
                     if thread_inner.wants_stats() {
                         resp.unreliable_send_free_bytes = connections_map
                             .iter_mut()
@@ -9118,17 +8278,6 @@ pub(crate) fn new_reference_pump_with_options(
                                     .map(|(q, bytes)| (*key, q, bytes))
                             })
                             .collect();
-                        #[cfg(feature = "research_cohort_observer")]
-                        {
-                            let test_drop_configured =
-                                test_drop_ppm != 0 || test_drop_schedule.is_some();
-                            resp.cohort_observation = connections_map
-                                .iter()
-                                .map(|(key, value)| {
-                                    (*key, cohort_observation_of(value, test_drop_configured))
-                                })
-                                .collect();
-                        }
                         if current_time_now_ns.saturating_sub(cpu_read_ns) >= 100_000_000 {
                             cpu_read_ns = current_time_now_ns;
                             #[cfg(target_os = "linux")]
@@ -9188,21 +8337,6 @@ pub(crate) fn new_reference_pump_with_options(
                         thread_stats.recv_queue_dropped_messages =
                             receive_queue.dropped_messages_total;
                         resp.thread_stats = thread_stats;
-                        if record_fec_messages {
-                            for (key, value) in connections_map.iter_mut() {
-                                let peak = value.unreliable_send_buffer.queues[0]
-                                    .retention_quota
-                                    .telemetry
-                                    .peak
-                                    .load(std::sync::atomic::Ordering::Relaxed);
-                                if let Some(rec) = &mut value.unreliable_send_buffer.fec_record {
-                                    resp.fec_messages.extend(rec.drain(..).map(|mut m| {
-                                        m.peak_retained_source_bytes = peak as u64;
-                                        (*key, m)
-                                    }));
-                                }
-                            }
-                        }
                     }
                     if thread_inner.wants_snapshot() {
                         resp.current_connections = connections_map
@@ -9934,22 +9068,12 @@ pub(crate) fn new_reference_pump_with_options(
                                         payload = &packet_memory_encrypted
                                             [CONNECTED_HEADER_SIZE..buf_len];
                                     }
-                                    #[cfg(feature = "research_budget_diagnostic")]
-                                    diag::context(
-                                        existing_connection.handshake_hash,
-                                        &existing_connection.my_transport_identity_keypair.public,
-                                        &existing_connection.other_transport_identity,
-                                    );
                                     let is_ack = payload.len() == crate::ack::ACK_PAYLOAD_LEN;
                                     if is_ack != wire_is_ack {
                                         break 'conn;
                                     }
                                     state.receive_sequences.authenticated(nonce);
                                     if !state.receive_sequences.commit(nonce) {
-                                        #[cfg(feature = "research_budget_diagnostic")]
-                                        if !is_ack {
-                                            diag::replay(nonce, timestamp_ns, payload);
-                                        }
                                         break 'conn;
                                     }
                                     if !is_ack {
@@ -10042,20 +9166,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             let probe_sent_ns = state.last_sent_tu_probe_time_ns;
                                             small_recovery_proof |=
                                                 state.on_positive_receipt(index, timestamp_ns);
-                                            if let Some(t) = &mut loss_trace {
-                                                t.outcome(
-                                                    'A',
-                                                    existing_connection.two_byte_send_prefix,
-                                                    index,
-                                                    timestamp_ns,
-                                                );
-                                            }
-                                            #[cfg(feature = "research_budget_diagnostic")]
-                                            diag::feedback(
-                                                index,
-                                                timestamp_ns,
-                                                if receipt.is_pending() { 1 } else { 2 },
-                                            );
                                             let sent_ns = retained.map_or_else(|| state.send_time(index), |(time, _)| time);
                                             if receipt.is_pending() {
                                                 if sent_ns != 0 && sent_ns != u64::MAX {
@@ -10162,30 +9272,11 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.startup_delivered(timestamp_ns, delivered_network_bytes);
                                         state.loss_undo_check(timestamp_ns, &cc);
                                         if data_ack_progress {
-                                            let before = state.congestion_event_time_ns;
-                                            let context = loss_trace.as_ref().map(|_| {
-                                                cc_trace_context(state, timestamp_ns, &cc, max_pps)
-                                            });
-                                            let cut =
-                                                observe_ack_hole(state, timestamp_ns, &cc, max_pps);
+                                            observe_ack_hole(state, timestamp_ns, &cc, max_pps);
                                             drain_accepted_cc_events(
                                                 state,
                                                 &mut existing_connection.unreliable_send_buffer,
                                             );
-                                            if state.congestion_event_time_ns != before {
-                                                if let (Some(t), Some((seq, sent)), Some(context)) =
-                                                    (&mut loss_trace, cut, context)
-                                                {
-                                                    t.cut(
-                                                        existing_connection.two_byte_send_prefix,
-                                                        seq,
-                                                        timestamp_ns,
-                                                        sent,
-                                                        "early",
-                                                        context,
-                                                    );
-                                                }
-                                            }
                                         }
                                         let ce_feedback = bitmap_ack.as_ref().is_some_and(|a| {
                                             crate::ack::update_ce_count_bounded(
@@ -10310,9 +9401,6 @@ pub(crate) fn new_reference_pump_with_options(
                                         read_frame(remaining_payload)
                                     {
                                         remaining_payload = &remaining_payload[consumed..];
-                                        #[cfg(feature = "research_budget_diagnostic")]
-                                        let mut diagnostic_arrival =
-                                            diag::RxGuard::new(&frame, nonce, timestamp_ns);
                                         if matches!(frame, WireFrame::Unknown) {
                                             continue;
                                         }
@@ -10321,8 +9409,6 @@ pub(crate) fn new_reference_pump_with_options(
                                         )
                                         {
                                             state.stats.rx_stale_identity_frames += 1;
-                                            #[cfg(feature = "research_budget_diagnostic")]
-                                            diagnostic_arrival.outcome(3);
                                             continue;
                                         }
                                         if let WireFrame::Whole(data) = frame {
@@ -10369,8 +9455,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             data,
                                         } = frame
                                         {
-                                            #[cfg(feature = "research_budget_diagnostic")]
-                                            diagnostic_arrival.outcome(4);
                                             if message_len > max_message_size
                                                 || segment.is_some_and(|s| {
                                                     s.total as usize > max_message_size
@@ -10407,8 +9491,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             }) {
                                                 continue;
                                             }
-                                            #[cfg(feature = "research_budget_diagnostic")]
-                                            diagnostic_arrival.outcome(5);
                                             let Some(slot_idx) =
                                                 existing_connection.receive_index.admit_at(
                                                     package_id,
@@ -10421,8 +9503,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                 memory_erased = true;
                                                 continue;
                                             };
-                                            #[cfg(feature = "research_budget_diagnostic")]
-                                            diagnostic_arrival.outcome(4);
                                             if !existing_connection.receive_index.claim(
                                                 package_id,
                                                 ReceiveRole::Fec {
@@ -10433,8 +9513,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             ) {
                                                 continue;
                                             }
-                                            #[cfg(feature = "research_budget_diagnostic")]
-                                            diagnostic_arrival.outcome(0);
                                             if let Some(segment) = segment {
                                                 let Some(root_idx) =
                                                     existing_connection.receive_index.admit_at(
@@ -10551,8 +9629,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                 state.stats.fec_decode_preemptions += retired;
                                                 state.stats.fec_worker_limit_events += retired;
                                             }
-                                            #[cfg(feature = "research_budget_diagnostic")]
-                                            diagnostic_arrival.outcome(0);
                                             let worker_refused_before = existing_connection
                                                 .unreliable_fec[slot_idx]
                                                 .worker_limit_refused;
@@ -11130,14 +10206,6 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         return false;
                                     }
-                                    #[cfg(feature = "research_budget_diagnostic")]
-                                    diag::context(
-                                        connection_tracking_data.handshake_hash,
-                                        &connection_tracking_data
-                                            .my_transport_identity_keypair
-                                            .public,
-                                        &connection_tracking_data.other_transport_identity,
-                                    );
                                     prepare_connected_send_tick(
                                         state,
                                         &mut connection_tracking_data.unreliable_send_buffer,
@@ -11186,7 +10254,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                 &packet_memory_send[..o],
                                                 &[],
                                                 connection_tracking_data.two_byte_send_prefix,
-                                                loss_trace.as_mut(),
                                             );
                                             state.update_feedback_deadline(current_time_now_ns);
                                         }
@@ -11205,7 +10272,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             &mut connection_tracking_data.unreliable_send_buffer,
                                             current_time_now_ns,
                                             connection_tracking_data.two_byte_send_prefix,
-                                            loss_trace.as_mut(),
                                         );
                                     }
                                     if state.outage.since_ns.is_none()
@@ -11254,7 +10320,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             &packet_memory_encrypted[..packet_len],
                                             &[],
                                             connection_tracking_data.two_byte_send_prefix,
-                                            loss_trace.as_mut(),
                                         );
                                     }
                                     if state.outage.since_ns.is_some() {
@@ -11265,7 +10330,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             current_time_now_ns,
                                             &mut packet_memory_send[..],
                                             &mut packet_memory_encrypted[..],
-                                            loss_trace.as_mut(),
                                             |packet, dscp| udp_send_with_congestion_and_dscp(
                                                 socket,
                                                 connection_tracking_data.other_ip,
@@ -11373,15 +10437,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                     &cc,
                                                 );
                                                 if trigger {
-                                                    let before = state.congestion_event_time_ns;
-                                                    let context = loss_trace.as_ref().map(|_| {
-                                                        cc_trace_context(
-                                                            state,
-                                                            current_time_now_ns,
-                                                            &cc,
-                                                            max_pps,
-                                                        )
-                                                    });
                                                     if apply_loss_congestion(
                                                         state,
                                                         send_time,
@@ -11403,21 +10458,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                             },
                                                         );
                                                     }
-                                                    if state.congestion_event_time_ns != before {
-                                                        if let (Some(t), Some(context)) =
-                                                            (&mut loss_trace, context)
-                                                        {
-                                                            t.cut(
-                                                                connection_tracking_data
-                                                                    .two_byte_send_prefix,
-                                                                state.packets_waiting_ack_tail,
-                                                                current_time_now_ns,
-                                                                send_time,
-                                                                "timeout",
-                                                                context,
-                                                            );
-                                                        }
-                                                    }
                                                 }
                                                 assert!(
                                                     state.packets_in_flight > 0,
@@ -11431,40 +10471,9 @@ pub(crate) fn new_reference_pump_with_options(
                                                 {
                                                     state.outage.ignored_losses += 1;
                                                 }
-                                                if let Some(t) = &mut loss_trace {
-                                                    t.outcome(
-                                                        'L',
-                                                        connection_tracking_data
-                                                            .two_byte_send_prefix,
-                                                        state.packets_waiting_ack_tail,
-                                                        current_time_now_ns,
-                                                    );
-                                                }
-                                                #[cfg(feature = "research_budget_diagnostic")]
-                                                diag::feedback(
-                                                    state.packets_waiting_ack_tail,
-                                                    current_time_now_ns,
-                                                    3,
-                                                );
                                                 state.declared_lost_field
                                                     [(bit_index / 64) as usize] |=
                                                     1u64 << (bit_index % 64);
-                                            }
-                                        }
-                                        if record_loss_episodes {
-                                            let sent_ns =
-                                                state.send_time(state.packets_waiting_ack_tail);
-                                            let lost = state.declared_lost_field
-                                                [(bit_index / 64) as usize]
-                                                & (1u64 << (bit_index % 64))
-                                                != 0;
-                                            if sent_ns != 0 && sent_ns != u64::MAX {
-                                                state.loss_episodes.on_packet(
-                                                    sent_ns,
-                                                    lost,
-                                                    state.RTT_mean as u64 * 100_000,
-                                                    &mut state.stats,
-                                                );
                                             }
                                         }
                                         state.packets_waiting_ack_field
@@ -11578,19 +10587,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.RTT_mean as u64 * 100_000
                                         },
                                     );
-                                    if let Some(t) = &mut loss_trace {
-                                        let mut context = cc_trace_context(
-                                            state,
-                                            current_time_now_ns,
-                                            &cc,
-                                            max_pps,
-                                        );
-                                        context.pps = allowed_bandwidth_upps as f64 / 1_000_000.0;
-                                        t.set_cc(
-                                            connection_tracking_data.two_byte_send_prefix,
-                                            context,
-                                        );
-                                    }
                                     let allowed_packets_in_flight = state
                                         .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
                                     let time_between_sends_ns =
@@ -11618,7 +10614,7 @@ pub(crate) fn new_reference_pump_with_options(
                             let send_time_ns = udp_send_with_congestion_and_dscp(socket, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], Dscp::BestEffort, false);
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::MtuProbe, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
-                                &[], connection_tracking_data.two_byte_send_prefix, loss_trace.as_mut()); }
+                                &[], connection_tracking_data.two_byte_send_prefix); }
                                     let payload_size = state.current_tu as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap();
                                     if !connection_tracking_data
                                         .unreliable_send_buffer
@@ -11658,7 +10654,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             &packet_memory_encrypted[..packet_len],
                                             &[],
                                             connection_tracking_data.two_byte_send_prefix,
-                                            loss_trace.as_mut(),
                                         );
                                         packet_send_allowance_now =
                                             packet_send_allowance_now.saturating_sub(1);
@@ -11690,17 +10685,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             );
                                         }
                                         buf.set_overhead();
-                                        if record_fec_messages && buf.fec_record.is_none() {
-                                            buf.fec_record = Some(Vec::new());
-                                        }
-                                        if let Some(t) = &loss_trace {
-                                            for q in &mut buf.queues {
-                                                if q.slipstream && q.slipstream_trace.is_none() {
-                                                    q.slipstream_trace =
-                                                        Some(t.slipstream_writer());
-                                                }
-                                            }
-                                        }
                                     }
                                     let mut unreliable_payload_size = 0;
                                     let mut attempted_fill = false;
@@ -11720,20 +10704,12 @@ pub(crate) fn new_reference_pump_with_options(
                             let Some(packet_len) = seal_connected_packet(&mut state.cipher, connection_tracking_data.two_byte_send_prefix,
                                 virtual_nonce, &packet_memory_send[..unreliable_payload_size], &mut packet_memory_encrypted[..], current_time_now_ns) else { return false; };
                             should_sleep = false;
-                            let test_drop = if test_drop_burst_left > 0 { test_drop_burst_left -= 1; true } else {
-                                test_drop_ppm != 0 && {
-                                    test_drop_rng ^= test_drop_rng << 13; test_drop_rng ^= test_drop_rng >> 7; test_drop_rng ^= test_drop_rng << 17;
-                                    test_drop_rng % 1_000_000 < test_drop_ppm / test_drop_burst
-                                } && { test_drop_burst_left = test_drop_burst - 1; true } };
-                            if test_drop { state.stats.test_dropped += 1; }
-                            let send_time_ns = if test_drop { SendAttempt { attempted_at_ns: monotonic_clock_ns(), error: None } }
-                            else { udp_send_with_congestion_and_dscp(socket, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], connection_tracking_data.unreliable_send_buffer.last_dscp, false) };
+                            let send_time_ns = udp_send_with_congestion_and_dscp(socket, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], connection_tracking_data.unreliable_send_buffer.last_dscp, false);
                             budget.sampled(send_time_ns.attempted_at_ns);
                             budget.progressed();
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::Data, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
-                                &packet_memory_send[..unreliable_payload_size], connection_tracking_data.two_byte_send_prefix,
-                                loss_trace.as_mut());
+                                &packet_memory_send[..unreliable_payload_size], connection_tracking_data.two_byte_send_prefix);
                             packet_send_allowance_now = packet_send_allowance_now.saturating_sub(1); }
                                     let pacing_burst =
                                         state.send_sequence_number - pacing_first_sequence;
@@ -12168,7 +11144,6 @@ fn send_outage_probe_if_due(
     now: u64,
     packet_memory_send: &mut [u8],
     packet_memory_encrypted: &mut [u8],
-    trace: Option<&mut crate::loss_trace::LossTrace>,
     mut send: impl FnMut(&[u8], Dscp) -> SendAttempt,
 ) -> bool {
     if !state.outage.probe_due(now) {
@@ -12222,7 +11197,6 @@ fn send_outage_probe_if_due(
         &packet_memory_encrypted[..packet_len],
         &packet_memory_send[..probe_payload_len],
         prefix,
-        trace,
     );
     true
 }
@@ -12230,7 +11204,6 @@ fn send_outage_probe_if_due(
 // Finalize probes which can no longer prove resumption without feeding CC loss.
 fn drain_outage_until(
     state: &mut ConnectionStateConnected, buf: &mut SendQueues, until: u64,
-    now: u64, prefix: u16, mut trace: Option<&mut crate::loss_trace::LossTrace>,
 ) {
     while state.packets_waiting_ack_tail < until {
         let seq = state.packets_waiting_ack_tail;
@@ -12247,11 +11220,6 @@ fn drain_outage_until(
                 state.outage.ignored_losses += 1;
                 state.packet_lost_since_last_print += 1;
                 state.declared_lost_field[(bit / 64) as usize] |= 1 << (bit % 64);
-                if let Some(t) = trace.as_deref_mut() {
-                    t.outcome('L', prefix, seq, now);
-                }
-                #[cfg(feature = "research_budget_diagnostic")]
-                diag::feedback(seq, now, 4);
             } else {
                 state.stats.tu_probes_lost += 1;
             }
@@ -12269,7 +11237,6 @@ fn enter_outage(
     buf: &mut SendQueues,
     now: u64,
     prefix: u16,
-    trace: Option<&mut crate::loss_trace::LossTrace>,
 ) {
     state.startup.pacing.startup_packets = 0;
     state.outage.pre_anchor_upps = state.congestion_event_rate_upps;
@@ -12285,14 +11252,14 @@ fn enter_outage(
         q.fec_now_ns = now;
         q.fec_prune_retained();
     }
-    drain_outage_until(state, buf, state.send_sequence_number, now, prefix, trace);
+    drain_outage_until(state, buf, state.send_sequence_number);
     state.tu_probe_sequence_number = u64::MAX;
     state.recovery.startup_cancel();
     state.ecn_congestion_received = false;
     state.loss_count_in_window = 0;
     state.stats.cc_rate_upps = 0;
     println!(
-        "research outage entered at {} ns after {} ms ACK silence",
+        "outage entered at {} ns after {} ms ACK silence",
         now,
         now.saturating_sub(state.last_ack_received_time) / 1_000_000
     );
@@ -12328,10 +11295,7 @@ fn resume_outage(
         }
     }
     if buf.fec_adaptive.is_some() {
-        let policy = buf.fec_adaptive.as_ref().unwrap().policy;
-        let mut fresh = crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, now);
-        fresh.policy = policy;
-        buf.fec_adaptive = Some(fresh);
+        buf.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, now));
     }
     for slot in slots {
         if matches!(slot.state, FecRecvState::Worker { .. }) && slot.recovery_resume_ns.is_none() {
@@ -12362,7 +11326,7 @@ fn resume_outage(
     state.delay.resume_outage(now);
     state.tu_probe_failed_count = 0;
     println!(
-        "research outage resumed after {} ms at {} pps",
+        "outage resumed after {} ms at {} pps",
         paused / 1_000_000,
         state.congestion_event_rate_upps / 1_000_000
     );
@@ -12454,74 +11418,6 @@ fn generic_probe_idle(state: &ConnectionStateConnected, buf: &SendQueues) -> boo
         && state.deferred_tu.is_none()
         && state.tu_probe_sequence_number == u64::MAX
 }
-#[cfg(feature = "research_cohort_observer")]
-fn cohort_observation_of(
-    t: &ConnectionTrackingData,
-    test_drop_configured: bool,
-) -> crate::cohort_observe::CohortObservation {
-    let connected = match &t.connection_state {
-        ConnectionState::Connected(c) => Some(c),
-        _ => None,
-    };
-    cohort_observation_parts(
-        &t.unreliable_send_buffer,
-        connected,
-        &t.handshake_hash,
-        test_drop_configured,
-    )
-}
-#[cfg(feature = "research_cohort_observer")]
-fn cohort_observation_parts(
-    buf: &SendQueues,
-    connected: Option<&ConnectionStateConnected>,
-    handshake_hash: &[u8; 64],
-    test_drop_configured: bool,
-) -> crate::cohort_observe::CohortObservation {
-    use crate::cohort_observe::{
-        CohortObservation, QueueObservation, ThreadSendCounters, next_service_seq,
-    };
-    let queues = buf
-        .queues
-        .iter()
-        .map(|q| QueueObservation {
-            queue_bytes_filled: q.queue_bytes_filled as u64,
-            message_queue_len: q.message_queue.len() as u64,
-            partial_send_slot: q.partial_send_slot.is_some(),
-            fec_send_slot: q.fec_send_slot.is_some(),
-            fec_suspended: q.fec_suspended.is_some(),
-            segmented_send: q.segmented_send.is_some(),
-            interleave_parked_len: q.interleave_parked.len() as u64,
-            rescue_ready_count: q.rescue_ready_count as u64,
-            rescue_ready_len: q.rescue_ready.len() as u64,
-            p4_open: q.p4_open,
-            p4_closing: q.p4_closing,
-            p4_tail_refreshed: q.p4_tail_refreshed,
-            fec_rescue_package: q.fec_rescue_package.is_some(),
-            fec_retained_len: q.fec_retained.len() as u64,
-        })
-        .collect();
-    let mut o = CohortObservation {
-        queues,
-        test_drop_configured,
-        handshake_prefix: u64::from_le_bytes(handshake_hash[..8].try_into().unwrap()),
-        ..Default::default()
-    };
-    if let Some(c) = connected {
-        o.connected = true;
-        // Only an intentional whole-packet duplication copy can remain pending.
-        o.pending_send = buf.target_copy_pending();
-        o.pending_send_kind = buf
-            .target_copy_pending()
-            .then_some(ConnectedSendKind::Data as u8);
-        o.send_sequence_number = c.send_sequence_number;
-        o.last_sent_data_packet = c.last_sent_data_packet;
-        o.test_dropped = c.stats.test_dropped;
-    }
-    o.thread = ThreadSendCounters::read();
-    o.service_seq = next_service_seq();
-    o.observed_ns = monotonic_clock_ns();
-    o
-}
 /// Commit every connected attempt exactly once. A local error is packet loss,
 /// not a reason to retain ciphertext, freeze pacing or block ACK/recovery work.
 fn finish_connected_send(
@@ -12533,7 +11429,6 @@ fn finish_connected_send(
     bytes: &[u8],
     plaintext: &[u8],
     prefix: u16,
-    trace: Option<&mut crate::loss_trace::LossTrace>,
 ) {
     if let Some(error) = attempt.error {
         state.stats.local_send_drops += 1;
@@ -12544,8 +11439,6 @@ fn finish_connected_send(
     {
         buf.p4_on_data_sent(state.send_sequence_number, attempt.attempted_at_ns);
     }
-    #[cfg(feature = "research_cohort_observer")]
-    crate::cohort_observe::observe_commit(kind as usize, bytes);
     commit_connected_send(
         state,
         buf,
@@ -12554,7 +11447,6 @@ fn finish_connected_send(
         bytes.len(),
         plaintext,
         prefix,
-        trace,
     );
     if kind == ConnectedSendKind::Ack {
         update_app_limit(state, now, buf.has_unsent_data());
@@ -12578,7 +11470,6 @@ fn commit_connected_send(
     len: usize,
     plaintext: &[u8],
     prefix: u16,
-    mut trace: Option<&mut crate::loss_trace::LossTrace>,
 ) {
     let startup = &mut state.startup;
     let exempt = startup.pacing.charge(state.current_tu, len as u64, kind == ConnectedSendKind::Data);
@@ -12650,8 +11541,6 @@ fn commit_connected_send(
         return;
     }
     if kind == ConnectedSendKind::Data {
-        #[cfg(feature = "research_budget_diagnostic")]
-        diag::tx(seq, sent, plaintext);
         buf.fec_on_data_committed(seq, sent);
         if let Some(a) = &mut buf.fec_adaptive {
             a.on_data_sent(seq);
@@ -12669,17 +11558,12 @@ fn commit_connected_send(
                 until = until.max(old_seq + 1);
             }
         }
-        drain_outage_until(state, buf, until, sent, prefix, trace.as_deref_mut());
+        drain_outage_until(state, buf, until);
         state.outage.record_probe(seq, sent);
         if kind == ConnectedSendKind::Outage {
             state.recovery.scheduled_probe_sent(sent, len as u64, false);
         }
         state.outage.probe_sent(sent);
-    }
-    if matches!(kind, ConnectedSendKind::Data | ConnectedSendKind::Outage) {
-        if let Some(t) = trace {
-            t.sent(prefix, seq, sent, plaintext);
-        }
     }
     state.last_sent_data_packet = sent;
     state.packets_in_flight += 1;
@@ -12790,49 +11674,6 @@ fn rtt_reanchor_age(
         }
     }
     Some(hi)
-}
-fn cc_trace_context(
-    state: &ConnectionStateConnected,
-    now: u64,
-    cc: &CongestionPolicy,
-    max_pps: Option<u64>,
-) -> crate::loss_trace::CcContext {
-    let rtt_ns = state.RTT_mean as u64 * 100_000;
-    let k = curve_k_ns(cc, state.RTT_mean);
-    let age = if state.is_app_limited {
-        state.app_limit_time_offset
-    } else {
-        now.saturating_sub(state.congestion_event_time_ns)
-    };
-    let (rate, mode) = state_rate(state, age, k, cc);
-    let capped = |r: u64| {
-        state
-            .delivery_growth
-            .bound(local_rate_limit(r.max(1), max_pps))
-    };
-    let rate = capped(rate);
-    let next = capped(
-        state_rate(
-            state,
-            age.saturating_add(1_000_000),
-            k,
-            cc,
-        )
-        .0,
-    );
-    crate::loss_trace::CcContext {
-        pps: rate as f64 / 1_000_000.0,
-        slope_ppsps: if state.is_app_limited {
-            0.0
-        } else {
-            next.saturating_sub(rate) as f64 / 1000.0
-        },
-        rtt_ns,
-        feedback_ns: rtt_ns
-            .saturating_add((rtt_ns / 16).max(1_000_000))
-            .saturating_add(crate::ship::ACK.max_delay_us as u64 * 1000),
-        mode: if state.stats.cc_local_service_limited { 'L' } else if state.is_app_limited { 'A' } else { mode },
-    }
 }
 fn observe_rtt_sample(
     state: &mut ConnectionStateConnected,
@@ -13393,47 +12234,6 @@ fn count_congestion_loss(count: &mut u64, eligible: bool, threshold: u64) -> boo
     }
     *count = count.saturating_add(1);
     *count >= threshold
-}
-#[derive(Debug, Default)]
-struct LossEpisodeBucket {
-    start_ns: u64,
-    packets: u64,
-    lost: u64,
-}
-#[derive(Debug, Default)]
-struct LossEpisodes {
-    buckets: [LossEpisodeBucket; 4],
-    initialized: bool,
-}
-impl LossEpisodes {
-    fn on_packet(&mut self, sent_ns: u64, lost: bool, rtt_ns: u64, stats: &mut ConnectionStats) {
-        let rtt_ns = rtt_ns.max(100_000);
-        if !self.initialized {
-            for (i, b) in self.buckets.iter_mut().enumerate() {
-                b.start_ns = sent_ns + i as u64 * rtt_ns / 4;
-            }
-            self.initialized = true;
-        }
-        for b in &mut self.buckets {
-            if sent_ns < b.start_ns {
-                continue;
-            }
-            if sent_ns - b.start_ns >= rtt_ns {
-                if b.packets >= 8 {
-                    let ppm = (b.lost * 1_000_000 / b.packets) as u32;
-                    if ppm > stats.max_rtt_loss_ppm {
-                        stats.max_rtt_loss_ppm = ppm;
-                        stats.max_rtt_loss_window_packets = b.packets;
-                    }
-                }
-                b.start_ns += ((sent_ns - b.start_ns) / rtt_ns) * rtt_ns;
-                b.packets = 0;
-                b.lost = 0;
-            }
-            b.packets += 1;
-            b.lost += u64::from(lost);
-        }
-    }
 }
 
 #[path = "delay_response.rs"]

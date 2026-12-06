@@ -25,14 +25,9 @@ pub mod blake3 {
     pub use ::blake3::*;
 }
 pub mod ack;
-#[cfg(feature = "research_budget_diagnostic")]
-pub mod budget_diagnostic;
-#[cfg(feature = "research_cohort_observer")]
-pub mod cohort_observe;
 pub mod fec;
 pub mod fec_adapt;
 pub mod helpers;
-mod loss_trace;
 mod mtu_recovery;
 pub mod lockfree;
 pub mod native_sockets;

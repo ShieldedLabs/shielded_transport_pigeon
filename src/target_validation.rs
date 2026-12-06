@@ -15,52 +15,12 @@ const fn adaptive_root_source_upper(total: usize) -> u64 {
     (units + (total - units) / crate::stp::FEC_MIN_BLOCK_BYTES) as u64
 }
 const MAX_TAIL_PLAN_K: u32 = adaptive_root_source_upper(crate::stp::MAX_JUMBOGRAM_LEN) as u32;
-static CONFIG: OnceLock<(&'static str, f64, f64, u64)> = OnceLock::new();
-pub(crate) fn initialize(
-    selector: u32,
-    profile: Option<&str>,
-    cost: u32,
-    cap: u32,
-    empirical: u32,
-) -> Result<(), String> {
-    if selector > 2 {
-        return Err("STP_P4_TARGET_VALIDATION must be 0, 1 or 2".into());
-    }
-    if empirical != 1
-        || (selector == 0 && (cost != 0 || cap != 25))
-        || (selector != 0 && (cost != 1 || cap != 0))
-    {
-        return Err("target validation requires empirical1; selector0/cost0/cap25 or selector1|2/cost1/cap0".into());
-    }
-    let c = match profile {
-        Some("g4") => ("g4", 0.04354000000000002, 333.33333333333337, MIX_SEED),
-        Some("b20r20") => ("b20r20", 0.005739999999999967, 33.333333333333336, MIX_SEED),
-        _ => return Err("target validation requires STP_COHORT_PROFILE=g4 or b20r20".into()),
-    };
-    let _ = risk_config();
-    let _ = tail_config();
-    let _ = dup_config();
-    let _ = rand_config();
-    let _ = CONFIG.set(c);
-    Ok(())
-}
-static OVERRIDE: OnceLock<Option<(f64, f64, f64)>> = OnceLock::new();
+/// The shipped cohort profile: `(name, p, h, mix seed)`.
+const CONFIG: (&str, f64, f64, u64) = ("b20r20", 0.005739999999999967, 33.333333333333336, MIX_SEED);
+/// The shipped target policy `(p, h, e)`: base loss floor, horizon and exponent.
+const POLICY: (f64, f64, f64) = (0.001, 33.333333333333336, 1.);
 fn tv_override() -> Option<(f64, f64, f64)> {
-    *OVERRIDE.get_or_init(|| {
-        let g = |n: &str| {
-            crate::ship::policy_var(n)
-                .ok()
-                .map(|v| v.parse::<f64>().expect(n))
-        };
-        match (g("STP_TV_P"), g("STP_TV_H"), g("STP_TV_E")) {
-            (Some(p), Some(h), Some(e)) => {
-                assert!(p > 0. && p < 0.5 && h > 0. && e > 0.);
-                Some((p, h, e))
-            }
-            (None, None, None) => None,
-            _ => panic!("STP_TV_P/STP_TV_H/STP_TV_E must be set together"),
-        }
-    })
+    Some(POLICY)
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct RiskSnapshot {
@@ -149,39 +109,12 @@ struct RandConfig {
     max: f64,
 }
 fn rand_config() -> Option<RandConfig> {
-    static RAND: OnceLock<Option<RandConfig>> = OnceLock::new();
-    *RAND.get_or_init(|| {
-        if !env_switch("STP_TV_RAND") {
-            return None;
-        }
-        let base = tv_override()
-            .expect("STP_TV_RAND requires STP_TV_P/STP_TV_H/STP_TV_E")
-            .0;
-        let required = |n: &str| {
-            let x = crate::ship::policy_var(n)
-                .unwrap_or_else(|_| panic!("{n} is required when RAND is on"))
-                .parse::<f64>()
-                .unwrap_or_else(|_| panic!("{n} must be finite"));
-            assert!(x.is_finite(), "{n} must be finite");
-            x
-        };
-        let (mult, half, max) = (
-            required("STP_TV_RAND_MULT"),
-            required("STP_TV_RAND_HALF_PKTS"),
-            required("STP_TV_RAND_MAX"),
-        );
-        assert!(mult >= 1., "STP_TV_RAND_MULT must be >=1");
-        assert!(half > 0., "STP_TV_RAND_HALF_PKTS must be >0");
-        assert!(
-            max > 0. && max < 1. && max >= base,
-            "STP_TV_RAND_MAX must be in (0,1) and >= STP_TV_P"
-        );
-        Some(RandConfig {
-            mult,
-            alpha: -(-std::f64::consts::LN_2 / half).exp_m1(),
-            max,
-        })
-    })
+    static RAND: OnceLock<RandConfig> = OnceLock::new();
+    Some(*RAND.get_or_init(|| RandConfig {
+        mult: 2.,
+        alpha: -(-std::f64::consts::LN_2 / 4000.).exp_m1(),
+        max: 0.05,
+    }))
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct RandState {
@@ -309,108 +242,19 @@ struct RiskConfig {
     step: u32,
     hold: Option<(f64, f64)>,
 }
-static RISK_CONFIG: OnceLock<Option<RiskConfig>> = OnceLock::new();
-fn step_config() -> u32 {
-    crate::ship::policy_var("STP_TV_RISK_STEP").map_or(0, |v| match v.as_str() {
-        "0" => 0,
-        "1" => 1,
-        "2" => 2,
-        _ => panic!("STP_TV_RISK_STEP must be 0, 1 or 2"),
-    })
-}
+const RISK_CONFIG: RiskConfig = RiskConfig {
+    src: 4,
+    lo: 0.98,
+    hi: 1.02,
+    lo2: 0.5,
+    hi2: 0.7,
+    phi: 0.1,
+    eps: Some(0.002),
+    step: 2,
+    hold: Some((1., 10.)),
+};
 fn risk_config() -> Option<RiskConfig> {
-    *RISK_CONFIG.get_or_init(|| {
-        let src = crate::ship::policy_var("STP_TV_RISK_SRC").map_or(0, |v| {
-            v.parse::<u32>()
-                .expect("STP_TV_RISK_SRC must be 0, 1, 2, 3 or 4")
-        });
-        assert!(src <= 4, "STP_TV_RISK_SRC must be 0, 1, 2, 3 or 4");
-        if src == 0 {
-            assert!(
-                crate::ship::policy_var_os("STP_TV_RISK_TAIL").is_none(),
-                "STP_TV_RISK_TAIL requires STP_TV_RISK_SRC != 0"
-            );
-            assert!(
-                step_config() == 0,
-                "STP_TV_RISK_STEP=1 or 2 requires STP_TV_RISK_SRC != 0"
-            );
-            assert!(
-                !env_switch("STP_TV_DUP"),
-                "STP_TV_DUP=1 requires STP_TV_RISK_SRC != 0"
-            );
-            for n in ["STP_TV_RISK_HOLD_RTTS", "STP_TV_RISK_HOLD_MAX_RTTS"] {
-                assert!(
-                    crate::ship::policy_var_os(n).is_none(),
-                    "{n} requires STP_TV_RISK_SRC != 0"
-                );
-            }
-            return None;
-        }
-        assert!(
-            tv_override().is_some(),
-            "risk requires STP_TV_P/STP_TV_H/STP_TV_E (P is the base floor)"
-        );
-        let required = |n: &str| {
-            let v = crate::ship::policy_var(n)
-                .unwrap_or_else(|_| panic!("{n} is required when risk is on"));
-            let x = v
-                .parse::<f64>()
-                .unwrap_or_else(|_| panic!("{n} must be a finite number"));
-            assert!(x.is_finite(), "{n} must be finite");
-            x
-        };
-        let (lo, hi) = (required("STP_TV_RISK_LO"), required("STP_TV_RISK_HI"));
-        assert!(lo < hi, "STP_TV_RISK_LO must be less than STP_TV_RISK_HI");
-        let (lo2, hi2) = if src == 3 || src == 4 {
-            (required("STP_TV_RISK_LO2"), required("STP_TV_RISK_HI2"))
-        } else {
-            (lo, hi)
-        };
-        assert!(
-            lo2 < hi2,
-            "STP_TV_RISK_LO2 must be less than STP_TV_RISK_HI2"
-        );
-        let phi = required("STP_TV_RISK_PHI");
-        assert!(phi > 0. && phi < 1., "STP_TV_RISK_PHI must be in (0,1)");
-        let eps = crate::ship::policy_var("STP_TV_RISK_EPS")
-            .ok()
-            .map(|_| required("STP_TV_RISK_EPS"));
-        assert!(
-            eps.is_none_or(|x| x > 0. && x < 1.),
-            "STP_TV_RISK_EPS must be in (0,1)"
-        );
-        let step = step_config();
-        let hold = crate::ship::policy_var_os("STP_TV_RISK_HOLD_RTTS").map(|_| {
-            assert!(
-                step != 0,
-                "STP_TV_RISK_HOLD_RTTS requires STP_TV_RISK_STEP=1 or 2"
-            );
-            let (h, m) = (
-                required("STP_TV_RISK_HOLD_RTTS"),
-                required("STP_TV_RISK_HOLD_MAX_RTTS"),
-            );
-            assert!(
-                h >= 0. && m > 0.,
-                "HOLD_RTTS must be >=0 and HOLD_MAX_RTTS >0"
-            );
-            (h, m)
-        });
-        assert!(
-            hold.is_some() || crate::ship::policy_var_os("STP_TV_RISK_HOLD_MAX_RTTS").is_none(),
-            "HOLD_MAX_RTTS requires HOLD_RTTS"
-        );
-        Some(RiskConfig {
-            src,
-            lo,
-            hi,
-            lo2,
-            hi2,
-            phi,
-            eps,
-            step,
-            hold,
-        })
-    })
+    Some(RISK_CONFIG)
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RiskAdmission {
@@ -496,19 +340,8 @@ fn admission_from(s: RiskSnapshot, cfg: Option<RiskConfig>, base: f64) -> RiskAd
         mode: s.mode,
     }
 }
-fn env_switch(n: &str) -> bool {
-    crate::ship::policy_var(n).ok().is_some_and(|v| {
-        assert!(v == "0" || v == "1", "{n} must be 0 or 1");
-        v == "1"
-    })
-}
 fn dup_config() -> bool {
-    static DUP: OnceLock<bool> = OnceLock::new();
-    *DUP.get_or_init(|| {
-        let on = env_switch("STP_TV_DUP");
-        assert!(!on || risk_config().is_some(), "STP_TV_DUP requires risk");
-        on
-    })
+    true
 }
 pub(crate) fn duplicate_at_risk(enabled: bool, risk: f64) -> bool {
     enabled && risk >= 1.
@@ -542,23 +375,7 @@ pub(crate) fn risk_admission(state: &RiskState) -> RiskAdmission {
     a
 }
 fn tail_config() -> Option<f64> {
-    static TAIL: OnceLock<Option<f64>> = OnceLock::new();
-    *TAIL.get_or_init(|| {
-        crate::ship::policy_var("STP_TV_RISK_TAIL").ok().map(|v| {
-            assert!(
-                risk_config().is_some(),
-                "STP_TV_RISK_TAIL requires STP_TV_RISK_SRC != 0"
-            );
-            let t = v
-                .parse::<f64>()
-                .expect("STP_TV_RISK_TAIL must be finite and positive RTTs");
-            assert!(
-                t.is_finite() && t > 0.,
-                "STP_TV_RISK_TAIL must be finite and positive RTTs"
-            );
-            t
-        })
-    })
+    Some(3.)
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TailPlan {
@@ -658,9 +475,6 @@ pub(crate) fn tail_plan(
 }
 pub fn configuration() -> (&'static str, f64, f64, u64) {
     CONFIG
-        .get()
-        .copied()
-        .unwrap_or(("uninitialized", 0., 0., MIX_SEED))
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Plan {
@@ -900,26 +714,6 @@ fn unit_loss(
     }
     Ok((p, Some(epsilon)))
 }
-#[cfg(feature = "research_target_validation")]
-pub fn plan_from_evidence(r: &OwnerEvidence, profile: &str) -> Result<Plan, String> {
-    let mut loss = risk_config()
-        .map(|c| (r.p_eff, c.eps))
-        .or_else(|| rand_config().map(|_| (r.p_eff, None)));
-    if r.unit_len != 0 || r.root_total != 0 {
-        validate_unit_extent(r.segment_offset, r.unit_len, r.root_total)?;
-        if r.unit_len != r.root_total {
-            loss = Some(unit_loss(
-                profile,
-                loss,
-                r.segment_offset,
-                r.unit_len,
-                r.root_total,
-                tv_override(),
-            )?);
-        }
-    }
-    plan_with_loss(r.k, r.selector, profile, r.mix_draw, loss)
-}
 fn plan_with_loss(
     k: u32,
     selector: u32,
@@ -962,32 +756,6 @@ fn plan_with_policy_max(
     if !target.is_finite() || target <= 0. || target > 1. || (max_k > MAX_PLAN_K && target == 1.) {
         return Err("invalid admission epsilon".into());
     }
-    #[cfg(feature = "research_target_validation")]
-    {
-        static ZERO_MIN_K: OnceLock<Option<u32>> = OnceLock::new();
-        let zmk = *ZERO_MIN_K.get_or_init(|| {
-            crate::ship::policy_var("STP_TV_ZERO_MIN_K")
-                .ok()
-                .map(|v| v.parse::<u32>().expect("STP_TV_ZERO_MIN_K"))
-        });
-        static ZERO_MAX_K: OnceLock<Option<u32>> = OnceLock::new();
-        let zxk = *ZERO_MAX_K.get_or_init(|| {
-            crate::ship::policy_var("STP_TV_ZERO_MAX_K")
-                .ok()
-                .map(|v| v.parse::<u32>().expect("STP_TV_ZERO_MAX_K"))
-        });
-        if zmk.is_some_and(|z| k >= z) && zxk.is_none_or(|m| k < m) {
-            return Ok(Plan {
-                k,
-                proactive: 0,
-                lower: 0,
-                upper: 0,
-                upper_probability: 0.,
-                mix_threshold: 0,
-                mix_draw,
-            });
-        }
-    }
     let cdf = |r| {
         if k <= MAX_PLAN_K {
             delivery(k, r, p)
@@ -1020,100 +788,6 @@ fn plan_with_policy_max(
         mix_draw,
     })
 }
-#[cfg(feature = "research_target_validation")]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct OwnerEvidence {
-    pub generation: u64,
-    pub root_id: u64,
-    pub package_id: u64,
-    pub root_ordinal: u64,
-    pub app_tag: [u8; 8],
-    pub segment_offset: u32,
-    pub selector: u32,
-    pub k: u32,
-    pub current_k: u32,
-    pub groups: u32,
-    pub unit_len: u32,
-    pub root_total: u32,
-    pub proactive: u32,
-    pub lower: u32,
-    pub upper: u32,
-    pub w_bits: u64,
-    pub mix_threshold: u64,
-    pub mix_draw: u64,
-    pub known_losses: u32,
-    pub planned_repairs: u32,
-    pub sources_emitted: u64,
-    pub repairs_emitted: u64,
-    pub started_ns: u64,
-    pub sealed_ns: u64,
-    pub sealed: bool,
-    pub restarts: u32,
-    pub risk: f64,
-    pub p_eff: f64,
-    pub rate_over_anchor: f64,
-    pub queue_delay_us: f64,
-    pub qd_ref_us: f64,
-    pub mode: char,
-    pub tail_risk: f64,
-    pub tail_k: u32,
-    pub tail_added: u32,
-}
 pub(crate) fn active() -> bool {
-    CONFIG.get().is_some()
-}
-#[cfg(feature = "research_target_validation")]
-pub(crate) type Owner = Arc<Mutex<OwnerEvidence>>;
-#[cfg(feature = "research_target_validation")]
-#[derive(Debug, Default)]
-pub struct Evidence {
-    pub rows: Vec<OwnerEvidence>,
-    pub dropped: u64,
-}
-#[cfg(feature = "research_target_validation")]
-#[derive(Default)]
-struct Audit {
-    next: u64,
-    rows: BTreeMap<u64, Owner>,
-    dropped: u64,
-}
-#[cfg(feature = "research_target_validation")]
-static AUDIT: OnceLock<Mutex<Audit>> = OnceLock::new();
-#[cfg(feature = "research_target_validation")]
-fn audit() -> &'static Mutex<Audit> {
-    AUDIT.get_or_init(Default::default)
-}
-#[cfg(feature = "research_target_validation")]
-pub(crate) fn register(mut row: OwnerEvidence) -> Owner {
-    #[cfg(feature = "research_target_validation")]
-    {
-        let mut a = audit().lock().unwrap();
-        a.next = a.next.checked_add(1).expect("owner sequence exhausted");
-        row.generation = a.next;
-        let owner = Arc::new(Mutex::new(row));
-        if a.rows.len() < EVIDENCE_CAPACITY {
-            let key = a.next;
-            a.rows.insert(key, owner.clone());
-        } else {
-            a.dropped = a.dropped.saturating_add(1);
-        }
-        owner
-    }
-    #[cfg(not(feature = "research_target_validation"))]
-    {
-        Arc::new(Mutex::new(row))
-    }
-}
-#[cfg(feature = "research_target_validation")]
-pub fn take() -> Evidence {
-    let mut a = audit().lock().unwrap();
-    let mut rows = Vec::with_capacity(a.rows.len());
-    a.rows.retain(|_, owner| {
-        rows.push(owner.lock().unwrap().clone());
-        Arc::strong_count(owner) > 1
-    });
-    Evidence {
-        rows,
-        dropped: a.dropped,
-    }
+    true
 }

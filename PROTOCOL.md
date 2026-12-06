@@ -1441,11 +1441,8 @@ it is sender policy. Peers need not agree on it. Rates are in packets per
 second (pps); internally micro-packets/s. "RTT" below is the smoothed CC RTT
 unless stated. A *delay-corrected RTT sample* is raw ACK RTT minus the
 peer-reported ACK delay, floored at 0.1 ms. The *connection min RTT* is the
-minimum of all such samples. The frozen sender rejects P0–P3 initialization;
-those experiment arms are research-only. The
-`research_target_validation` feature permits policy overrides, with
-`STP_POLICY_FROZEN=0` restoring raw environment-only research configuration
-(no frozen-value fallback); production builds ignore all these overrides.
+minimum of all such samples. The sender implements only this policy; it has
+no runtime overrides.
 
 #### Congestion control
 
@@ -1985,7 +1982,7 @@ once, whether it is waiting or encoding a repair, and a unit that does not
 fit is forgotten at the seal. Nothing is evicted to make room. Brevis
 charges the whole source message once when a unit completes its original
 train, and makes room by evicting the sealed unit with the oldest latest
-send. With an interleave width above 1 (research only; the shipped width is
+send. With an interleave width above 1 (the shipped width is fixed at
 1) a root that seals while another root is parked is forgotten at once.
 
 Forgetting cancels a repair that is planned or being encoded and releases

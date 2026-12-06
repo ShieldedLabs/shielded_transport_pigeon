@@ -243,8 +243,7 @@ in [PROTOCOL.md](PROTOCOL.md).
   even if its packet was acknowledged.
 - Congestion control is rate-based with message-bound repair. Every sending
   direction uses the one RTT-seeded startup below; it is local sending policy,
-  not a protocol variant, and has no mode switch. Research features are not
-  application configuration; leave them disabled.
+  not a protocol variant, and has no mode switch.
 - Authentication is not a claim of a security audit, anonymity, traffic-flow
   confidentiality, DoS resistance or reliable delivery.
 
