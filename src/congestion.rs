@@ -60,6 +60,12 @@ pub(super) mod delay_response {
     const RISK_QUIET_HOLD_NS: u64 = 1_000_000_000;
     /// Shortest standing-queue window.
     const QWIN_MIN_NS: u64 = 50_000_000;
+    /// The queue clamp's threshold is at least this much above the minimum RTT: a radio uplink waiting for transmit
+    /// slots or retransmitting can hold every packet tens of ms above the minimum without being overloaded.
+    const QCLAMP_MARGIN_NS: u64 = 75_000_000;
+    fn clamp_threshold_ns(min_rtt_ns: u64) -> u64 {
+        bound_ns(min_rtt_ns).max(min_rtt_ns + QCLAMP_MARGIN_NS)
+    }
     /// RFC 9438 Cubic constants C and beta.
     const CUBIC_C: f64 = 0.4;
     const CUBIC_BETA: f64 = 0.7;
@@ -553,7 +559,7 @@ pub(super) mod delay_response {
             }
         }
         /// Once per send pass, SOLO after startup: while the standing queue (the lowest RTT of the last one to two
-        /// smoothed RTTs) stays above B, the rate may not exceed the delivered rate, and the rate curve restarts at
+        /// smoothed RTTs) stays above max(B, M + 75 ms), the rate may not exceed the delivered rate, and the rate curve restarts at
         /// that rate each pass, so it does not grow. The flight bound alone only limits the queue while the rate is
         /// at or below the path rate; a rate above it grows the queue until the path collapses (#471, cellular).
         pub(in crate::stp) fn queue_clamp(&mut self, now: u64, rate_upps: u64, cc: &CongestionPolicy, max_pps: Option<u64>) -> u64 {
@@ -566,14 +572,14 @@ pub(super) mod delay_response {
                 && self.outage.since_ns.is_none()
                 && d.min_rtt_ns != 0
                 && d.qwin_prev_min_ns != 0
-                && standing > bound_ns(d.min_rtt_ns);
+                && standing > clamp_threshold_ns(d.min_rtt_ns);
             let delivered = self.delivery_growth.ceiling() / self.delivery_allowance().max(1);
             if active != self.delay.queue_clamped {
                 println!(
                     "queue clamp {}  standing rtt {:.1} ms  bound {:.1} ms  rate {} pps  delivered {} pps",
                     if active { "ON" } else { "off" },
                     standing as f64 / 1e6,
-                    bound_ns(d.min_rtt_ns) as f64 / 1e6,
+                    clamp_threshold_ns(d.min_rtt_ns) as f64 / 1e6,
                     rate_upps / 1_000_000,
                     delivered / 1_000_000
                 );
