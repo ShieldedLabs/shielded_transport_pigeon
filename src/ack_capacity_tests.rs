@@ -117,7 +117,7 @@ fn loss_event_anchors_at_most_at_the_capacity() {
     };
     // Nothing measured: no cap.
     let uncapped = event(None);
-    assert!(uncapped > 1000 * PPS);
+    assert!(uncapped > 800 * PPS);
     // The path acknowledged 600 packets per second: that is the anchor.
     assert_eq!(event(Some(600)), 600 * PPS);
     // A capacity above the rate does not raise the anchor.
@@ -134,5 +134,5 @@ fn ce_event_is_not_capped() {
     s.ecn_congestion_received = true;
     s.ecn_oldest_send_time = T0 + 350 * MS;
     assert!(apply_ecn_congestion(&mut s, T0 + 500 * MS, CC, None));
-    assert!(s.congestion_event_rate_upps > 900 * PPS);
+    assert!(s.congestion_event_rate_upps > 800 * PPS);
 }

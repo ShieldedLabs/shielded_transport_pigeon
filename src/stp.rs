@@ -6222,7 +6222,7 @@ impl ConnectionStateConnected {
         self.loss_count_in_window = 0;
         self.delivery_growth = DeliveryGrowth::new(now, self.congestion_event_rate_upps);
         self.ecn_congestion_received = false;
-        // A CE that ends startup regrows like any CE event (Marked), not as isolated loss.
+        // A CE that ends startup regrows like any CE event (Marked), with its absolute slope.
         self.regrowth.ce_event();
         push_accepted_cc_event(
             self,
@@ -11631,7 +11631,6 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                     let allowed_packets_in_flight = state
                                         .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
-                                    state.regrowth_pass(current_time_now_ns);
                                     let time_between_sends_ns =
                                         send_interval_ns(allowed_bandwidth_upps);
                                     let mut packet_send_allowance_now = state.startup.pacing.grant(
@@ -13340,7 +13339,7 @@ fn apply_loss_congestion(
         discovered = discovered.min(capacity);
     }
     state.delay.loss_event(current_time_now_ns);
-    state.regrowth_loss_event(current_time_now_ns);
+    state.regrowth.loss_event();
     // In COMPETE the event cuts the Cubic window instead; the rate recorded below is the rate at the event.
     if let Some(rate) = state.compete_event(current_time_now_ns) {
         discovered = rate;

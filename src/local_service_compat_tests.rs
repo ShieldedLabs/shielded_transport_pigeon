@@ -78,19 +78,19 @@ fn local_service_zero_local_matches_original_numerical_trace() {
     eprintln!("ZERO_LOCAL_OLD_API_TRACE={actual:?}");
     // Original 9513c070 trace (evidence/baseline-oracle-red-v17.log), with the least slope of the rate curve
     // now that of the event's class (regrowth.rs) where the original had 2000 packets per second per second:
-    // 1500 before the first event, 270 after the CE event, 64 after the loss event not yet decided. The
-    // slower curve after the CE event also lowers the rate the loss event discovers.
+    // 7% of the anchor per second before the first event and after the loss event, and 200 more after the CE
+    // event. The slower curves also lower the rates the CE event and the loss event discover.
     let original: [Point; 10] = [
         (10000000000, 0, 1000000000, 800000000, 500, false),
-        (10000000000, 1000000, 1000000000, 801740036, 500, true),
-        (10000000000, 1000000, 1000000000, 801740036, 500, true),
-        (10000000000, 1000000, 1000000000, 801740036, 500, true),
-        (9992432760, 107567240, 1000000000, 974363627, 1000, true),
-        (10012432760, 107567240, 1000000000, 990584061, 1000, false),
-        (10500000000, 0, 1000000000, 800000000, 1000, false),
-        (10500000000, 0, 1000000000, 878363627, 1000, false),
-        (11000000000, 0, 917822287, 734257829, 1000, false),
-        (11000000000, 0, 917822287, 751779471, 1000, false),
+        (10000000000, 1000000, 1000000000, 800310036, 500, true),
+        (10000000000, 1000000, 1000000000, 800310036, 500, true),
+        (10000000000, 1000000, 1000000000, 800310036, 500, true),
+        (9936209518, 163790482, 1000000000, 831363627, 1000, true),
+        (9956209518, 163790482, 1000000000, 833294397, 1000, false),
+        (10500000000, 0, 876243720, 700994976, 1000, false),
+        (10500000000, 0, 876243720, 774610863, 1000, false),
+        (11000000000, 0, 811661392, 649329113, 1000, false),
+        (11000000000, 0, 811661392, 664824096, 1000, false),
     ];
     assert_eq!(actual, original);
     assert_eq!(trace(|_, _| {}), original);

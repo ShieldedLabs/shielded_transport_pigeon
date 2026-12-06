@@ -1476,29 +1476,17 @@ share of the anchor set by the class of the last accepted congestion event
 
 | Class of the last event | g |
 |---|---|
-| isolated loss, and before the first event | 1.5 × A per second |
-| dense loss, and a loss event not yet classified | min(0.07 × A, 2000 pps) per second |
+| loss, and before the first event | min(0.07 × A, 2000 pps) per second |
 | CE | min(0.07 × A, 2000 pps) per second + 200 pps/s |
 
-Few losses among the packets sent around an event are not the sender's doing:
-the cut is made good in about 130 ms. Dense losses are a queue overflowing and
-CE marks ask for less, from a queue or from a receiver marking for application
-backpressure: regrowing fast into either repeats the event. The absolute
-200 pps/s after CE lets a sender that marks hold far below the path rate
-recover; where an AQM marks on a slow link its overshoot is marked, not
-dropped.
-
-A loss event is classified from the connection's counts of packets sent and
-packets declared lost. A send pass records both when the last record is at
-least max(RTT/4, 5 ms) old; 8 records are kept. The event's window starts at
-the newest record at least one RTT older than the event, or at the event
-without one, and ends at the first send pass at least one RTT after the event
-(the RTT of that pass). The event is *dense* if at least 16 packets were sent
-in the window and at least 5% of that number were declared lost in it,
-otherwise *isolated*. A later accepted loss event replaces one not yet
-classified. A CE event is never reclassified and discards a classification
-still pending. The class lasts until the next accepted loss or CE event;
-startup exit, outages and regime changes leave it.
+A loss event is a queue overflowing and CE marks ask for less, from a queue
+or from a receiver marking for application backpressure: regrowing fast into
+either repeats the event. Loss events are not told apart by how many packets
+were lost around them: a slow approach to a full queue loses as few as a
+lossy link does. The absolute 200 pps/s after CE lets a sender that marks
+hold far below the path rate recover; where an AQM marks on a slow link its
+overshoot is marked, not dropped. The class lasts until the next accepted
+loss or CE event; startup exit, outages and regime changes leave it.
 
 Loss and CE are the only congestion events. Queueing delay never cuts the
 rate curve; the delay response below bounds the flight, ends startup and
