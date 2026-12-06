@@ -1,9 +1,21 @@
-pub mod port;
-pub(crate) use port::Endpoint;
-pub use port::lockfree::{
+//! The [`Pump`] that owns the socket and protocol state.
+//!
+//! This module is also the compatibility path for the layout before `src/pump/` was flattened: the endpoint types
+//! remain re-exported here, and [`pump::port`](port) / [`pump::port::lockfree`](port::lockfree) re-export the
+//! top-level [`crate::port`] and [`crate::lockfree`] modules. New code can use either path; both name the same items.
+pub use crate::lockfree::{
     ConnectFailure, Control, DisconnectReason, Event, LockfreeEndpoint, RingConfig,
     SendQueueConfig, Stats,
 };
+/// Compatibility path: re-exports [`crate::port`], with [`crate::lockfree`] nested as `port::lockfree`, as before
+/// `src/pump/` was flattened.
+pub mod port {
+    pub use crate::port::*;
+    /// Compatibility path: re-exports [`crate::lockfree`].
+    pub mod lockfree {
+        pub use crate::lockfree::*;
+    }
+}
 use std::time::{Duration, Instant};
 /// Exclusive socket/protocol owner. Move this value to a thread, or call it in frame slack. Application operations live
 /// on LockfreeEndpoint, never on Pump.

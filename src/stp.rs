@@ -962,7 +962,7 @@ fn source_owner_bytes(
 }
 #[derive(Debug, Default)]
 struct QueuedLedger {
-    cell: Option<std::sync::Arc<crate::pump::port::lockfree::Account>>,
+    cell: Option<std::sync::Arc<crate::lockfree::Account>>,
     owned: u64,
     unretired: u64,
     staged: u64,
@@ -974,7 +974,7 @@ struct QueuedLedger {
     committed: Option<u64>,
 }
 impl QueuedLedger {
-    fn admit(&mut self, charge: crate::pump::port::lockfree::Charge) {
+    fn admit(&mut self, charge: crate::lockfree::Charge) {
         let (cell, bytes) = charge.transfer();
         if self.owned == 0 && self.owned_messages == 0 {
             debug_assert_eq!(
@@ -8153,11 +8153,11 @@ pub struct NetworkThreadPull {
     pub thread_stats: NetworkThreadStats,
 }
 pub use crate::pump::Pump;
-pub(crate) use crate::pump::port::Endpoint;
-use crate::pump::port::lockfree::{ConnectFailure, Control, DisconnectReason, Event as RingEvent};
-pub use crate::pump::port::lockfree::{LockfreeEndpoint, RingConfig, SendQueueConfig};
-use crate::pump::port::lockfree::{NativeEvent, PeerSend};
-use crate::pump::port::{Port, Ready as CoreReady};
+pub(crate) use crate::port::Endpoint;
+use crate::lockfree::{ConnectFailure, Control, DisconnectReason, Event as RingEvent};
+pub use crate::lockfree::{LockfreeEndpoint, RingConfig, SendQueueConfig};
+use crate::lockfree::{NativeEvent, PeerSend};
+use crate::port::{Port, Ready as CoreReady};
 type SourceAddresses = (Option<Ipv6Addr>, Option<Ipv6Addr>);
 fn refresh_clock_ns(_port: u16) -> u64 {
     monotonic_clock_ns()

@@ -6,7 +6,8 @@
 //! rings drop data, not lifecycle events. Disconnect is local cancellation, not a wire close; a remote peer may
 //! reconnect. Byte limits and `queued_send_bytes` count payload lengths through the last planned send attempt,
 //! excluding spare Vec capacity, FEC allocations and protocol overhead; they are not process-memory limits.
-use super::{Endpoint, Port, Ready, ring::Ring};
+use crate::port::{Endpoint, Port, Ready};
+use crate::ring::Ring;
 use crate::stp::{ConnectionKey, Dscp, STPAddress};
 use std::cell::Cell;
 use std::collections::HashMap;

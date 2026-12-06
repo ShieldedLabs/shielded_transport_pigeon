@@ -34,12 +34,15 @@ pub mod fec_adapt;
 pub mod helpers;
 mod loss_trace;
 mod mtu_recovery;
+pub mod lockfree;
 pub mod native_sockets;
 mod platform;
+pub mod port;
 pub mod pump;
 #[doc(hidden)]
 pub mod random;
 pub mod receive_memory;
+mod ring;
 pub mod sequence;
 pub mod stp;
 pub mod target_validation;

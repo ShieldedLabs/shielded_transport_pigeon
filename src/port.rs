@@ -2,18 +2,14 @@ use crate::native_sockets::NetworkWake;
 use crate::stp::{NetworkThreadPull, NetworkThreadPush};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-#[path = "lockfree.rs"]
-pub mod lockfree;
-#[path = "ring.rs"]
-mod ring;
-use lockfree::{
+use crate::lockfree::{
     Control, Counters, Event, LockfreeEndpoint, NativeEvent, PeerSend, RingConfig, SendBudget,
     SendQueueConfig,
 };
-use ring::Ring;
+use crate::ring::Ring;
 #[derive(Debug)]
 pub struct Ready {
-    generation: AtomicU32,
+    pub(crate) generation: AtomicU32,
     waiters: AtomicU32,
     pub(crate) enabled: AtomicBool,
     pub(crate) send_space: AtomicBool,
@@ -100,8 +96,8 @@ pub(crate) struct Port {
     pub(crate) wake: Arc<NetworkWake>,
     pub(crate) ready: Arc<Ready>,
     pub(crate) native: OnceLock<NativePort>,
-    max_payload: usize,
-    send_queues: usize,
+    pub(crate) max_payload: usize,
+    pub(crate) send_queues: usize,
 }
 impl Port {
     pub(crate) fn new(max_payload: usize, send_queues: usize) -> Arc<Self> {
