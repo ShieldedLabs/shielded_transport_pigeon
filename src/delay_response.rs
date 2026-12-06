@@ -59,8 +59,8 @@ const CUBIC_BETA: f64 = 0.7;
 const CUBIC_ALPHA: f64 = 0.53;
 
 /// The delay bound B in ns for a minimum RTT of `min_rtt_ns`.
-/// How long the RTT floor holds without a lower sample (a route change that lengthens the path).
-const FLOOR_AGE_NS: u64 = 600_000_000_000;
+/// The window of the RTT floor: a sample stays in the floor for one to two windows.
+const FLOOR_AGE_NS: u64 = 300_000_000_000;
 fn bound_ns(min_rtt_ns: u64) -> u64 {
     (min_rtt_ns.saturating_mul(BOUND_MIN_RTT_PCT) / 100).saturating_add(BOUND_SLACK_NS)
 }
@@ -101,11 +101,13 @@ pub(super) struct DelayResponse {
     min_rtt_ns: u64,
     /// When a sample last stood within MIN_RTT_FRESH_NS of M.
     fresh_ns: u64,
-    /// The lowest RTT sample in FLOOR_AGE_NS, which only a lower sample moves. A competitor's queue is judged
-    /// against it: M itself may be raised (a stale M at startup, a flat probe) to a queue another flow keeps
-    /// full, and judged against that queue the queue would never look occupied.
+    /// The lowest RTT sample of the current and the previous FLOOR_AGE_NS window, which only a lower sample
+    /// moves within a window. A competitor's queue is judged against it: M itself may be raised (a stale M at
+    /// startup, a flat probe) to a queue another flow keeps full, and judged against that queue the queue would
+    /// never look occupied. The window lets a lengthened path (a route change) through after one to two windows.
     floor_rtt_ns: u64,
-    /// When the floor was set.
+    /// The lowest sample of the current window, and when that window began.
+    floor_window_min_ns: u64,
     floor_ns: u64,
     probe: Probe,
     /// Smoothed RTT when the running probe started.
@@ -172,12 +174,18 @@ impl DelayResponse {
         if sample == 0 {
             return;
         }
-        if self.floor_rtt_ns == 0
-            || sample <= self.floor_rtt_ns
-            || now.saturating_sub(self.floor_ns) >= FLOOR_AGE_NS
-        {
-            self.floor_rtt_ns = sample;
-            self.floor_ns = now;
+        if self.floor_ns == 0 || now.saturating_sub(self.floor_ns) >= FLOOR_AGE_NS {
+            // A new window: the floor is the previous window's minimum until a lower sample arrives.
+            self.floor_rtt_ns = if self.floor_window_min_ns == 0 {
+                sample
+            } else {
+                self.floor_window_min_ns.min(sample)
+            };
+            self.floor_window_min_ns = sample;
+            self.floor_ns = now.max(1);
+        } else {
+            self.floor_window_min_ns = self.floor_window_min_ns.min(sample);
+            self.floor_rtt_ns = self.floor_rtt_ns.min(sample);
         }
         if self.interval_ns == 0 {
             self.interval_ns = PROBE_INTERVAL_MIN_NS;
