@@ -68,7 +68,7 @@ impl ConnectionStateConnected {
             tu: self.current_tu,
             anchor_upps: self.congestion_event_rate_upps,
             age_ns: now.saturating_sub(self.congestion_event_time_ns),
-            k_ns: cc.recovery_rtts * rtt_ns,
+            k_ns: curve_k_ns(cc, self.RTT_mean),
             class: self.regrowth.class,
             guard_ns: self.guard_time_ns(),
             delay: self.delay.loss_state(),
@@ -113,7 +113,7 @@ impl ConnectionStateConnected {
             return false;
         }
         // The curve of the RTT of now is entered where it reaches the rate the old curve had at the event.
-        let k_ns = cc.recovery_rtts * self.RTT_mean as u64 * 100_000;
+        let k_ns = curve_k_ns(cc, self.RTT_mean);
         let age_ns = if k_ns == e.k_ns || k_ns == 0 || e.k_ns == 0 {
             e.age_ns
         } else {

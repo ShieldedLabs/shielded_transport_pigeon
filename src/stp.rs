@@ -11337,8 +11337,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     // Use this tick's RTT, but leave existing expiry snapshots fixed.
                                     connection_tracking_data.unreliable_send_buffer
                                         .p4_refresh_hold(state.p4_forget_hold_ns());
-                                    let time_to_bandwidth_recovery =
-                                        cc.recovery_rtts * (state.RTT_mean as u64 * 100_000);
+                                    let time_to_bandwidth_recovery = curve_k_ns(&cc, state.RTT_mean);
                                     let (ce_seq, ce_sent) =
                                         (state.ecn_oldest_seq, state.ecn_oldest_send_time);
                                     if apply_ecn_congestion(
@@ -12753,6 +12752,33 @@ fn update_app_limit(state: &mut ConnectionStateConnected, now_ns: u64, has_data:
     }
 }
 
+/// The RTT that times the rate curve. Up to 100 ms it is the smoothed RTT; above, each further 100 ms counts for
+/// less (100 -> 100, 200 -> 150, 300 -> 180, 400 -> 210, 600 -> 240 ms, then 15%), since no path is much longer
+/// than 300 ms and what lies beyond is mostly queue: a sender sharing a queue another flow keeps full still climbs
+/// at a pace close to the path's own.
+pub(crate) fn curve_rtt_ns(rtt_ns: u64) -> u64 {
+    const MS: u64 = 1_000_000;
+    const KNOTS: [(u64, u64); 6] = [
+        (0, 0),
+        (100 * MS, 100 * MS),
+        (200 * MS, 150 * MS),
+        (300 * MS, 180 * MS),
+        (400 * MS, 210 * MS),
+        (600 * MS, 240 * MS),
+    ];
+    for w in KNOTS.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        if rtt_ns <= x1 {
+            return y0 + (rtt_ns - x0) * (y1 - y0) / (x1 - x0);
+        }
+    }
+    let (x, y) = KNOTS[KNOTS.len() - 1];
+    y + (rtt_ns - x) * 15 / 100
+}
+/// The time unit K of the rate curve for a smoothed RTT in the 100 us units of `RTT_mean`.
+pub(crate) fn curve_k_ns(cc: &CongestionPolicy, rtt_mean: u16) -> u64 {
+    cc.recovery_rtts * curve_rtt_ns(rtt_mean as u64 * 100_000)
+}
 fn state_rate(
     state: &ConnectionStateConnected,
     t_ns: u64,
@@ -12813,7 +12839,7 @@ fn cc_trace_context(
     max_pps: Option<u64>,
 ) -> crate::loss_trace::CcContext {
     let rtt_ns = state.RTT_mean as u64 * 100_000;
-    let k = cc.recovery_rtts * rtt_ns;
+    let k = curve_k_ns(cc, state.RTT_mean);
     let age = if state.is_app_limited {
         state.app_limit_time_offset
     } else {
@@ -12876,8 +12902,8 @@ fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &Co
             state.stats.rtt_us = state.RTT_mean as u64 * 100;
         }
         if state.RTT_mean != previous_rtt_mean && !state.startup_active() {
-            let old_k = cc.recovery_rtts * (previous_rtt_mean as u64 * 100_000);
-            let new_k = cc.recovery_rtts * (state.RTT_mean as u64 * 100_000);
+            let old_k = curve_k_ns(cc, previous_rtt_mean);
+            let new_k = curve_k_ns(cc, state.RTT_mean);
             let current_t = now.saturating_sub(state.congestion_event_time_ns);
             if previous_rtt_mean == u16::MAX {
                 let first_t = new_k;
@@ -13077,7 +13103,7 @@ fn apply_ecn_congestion(
     if !take_ecn_signal(state, cc.event_guard_rtts) {
         return false;
     }
-    let k = cc.recovery_rtts * state.RTT_mean as u64 * 100_000;
+    let k = curve_k_ns(cc, state.RTT_mean);
     let send_dt = state.ecn_oldest_send_time.saturating_sub(state.congestion_event_time_ns);
     let send_t_factor = send_dt as f64 / k as f64;
     let (_, send_mode) = state_rate(state, send_dt, k, cc);
@@ -13304,7 +13330,7 @@ fn apply_loss_congestion(
     {
         return false;
     }
-    let time_to_bandwidth_recovery = cc.recovery_rtts * rtt_ns;
+    let time_to_bandwidth_recovery = curve_k_ns(cc, state.RTT_mean);
     let send_dt = send_time.saturating_sub(state.congestion_event_time_ns);
     let send_t_factor = send_dt as f64 / time_to_bandwidth_recovery as f64;
     let (_, send_mode) = state_rate(
