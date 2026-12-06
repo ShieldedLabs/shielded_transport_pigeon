@@ -1465,12 +1465,18 @@ uses the frozen parameters (`ship::CC`):
 | max_growth | 1000 pps/s | | |
 
 After a congestion event at anchor rate A (the *discovered* rate), with
-k = recovery_rtts × RTT: phase R recovers quadratically from beta·A to
+k = recovery_rtts × T(RTT): phase R recovers quadratically from beta·A to
 rate_rp·A over k; phase P rises linearly to rate_pg·A by time_pg·k; phase G
 rises quadratically to rate_gs·A by time_gs·k; phase S then ramps steeply.
 Every phase adds g·t and is capped by the absolute envelope
 beta·A + (g + max_growth)·t and the relative envelope
-beta·A·exp(relative_growth_per_rtt·t/RTT) + g·t. The *regrowth slope* g is a
+beta·A·exp(relative_growth_per_rtt·t/T(RTT)) + g·t. The curve's time unit
+T(RTT) is the smoothed RTT up to 100 ms and grows ever more slowly above it,
+piecewise linear through 200 → 150, 300 → 180, 400 → 210 and 600 → 240 ms, then
+at 15% of the slope: a long RTT is mostly a queue another flow keeps full, and
+timing the curve by it would leave the sender cut for minutes between that
+flow's losses. Every use of the curve (rate, re-anchoring on an RTT change, loss
+and CE events, loss undo) uses T. The *regrowth slope* g is a
 share of the anchor set by the class of the last accepted congestion event
 (frozen parameters, `regrowth`); there is no fixed minimum growth:
 
@@ -1499,6 +1505,10 @@ selects the regime (frozen parameters, `delay_response`):
   sample above M replaces it: an M measured by the handshake, before a queue
   filled or the path changed, must not end startup at its first samples.
   Before the first sample there is no M and no delay response.
+- **RTT floor F.** The lowest delay-corrected RTT sample of the current and
+  the previous 300 s window; within a window only a lower sample moves it.
+  Unlike M, no probe raises F, so a queue another flow already kept full when
+  M was learned or raised still stands above F.
 - **Delay bound B = 1.5 × M + 25 ms.** In the SOLO regime the packets allowed
   in flight are `rate × (min(RTT, B) + ack pace)`, RTT being the smoothed RTT.
   A queue of the sender's own therefore cannot hold the RTT far above B.
@@ -1508,13 +1518,14 @@ selects the regime (frozen parameters, `delay_response`):
   that, at most 2 RTT + 300 ms. The probe then takes p, the minimum of up to
   3 samples of packets sent after the drain, and ends at the third or after
   1.5 × min(RTT, 2.5 s) + 100 ms; without any such sample it has no verdict.
-  With B from the M the probe started with, the verdict is EMPTY if p ≤ B,
-  OCCUPIED if p > 2 × (B + min(ack pace, B)), otherwise undecided. No probe
+  With B from the M the probe started with and B_F = 1.5 × min(F, M) + 25 ms,
+  the verdict is EMPTY if p ≤ B, OCCUPIED if p > 2 × (B_F + min(ack pace, B_F)),
+  otherwise undecided. No probe
   starts during an outage, and an outage ends one without a verdict.
 - **SOLO probes** when the probe interval has passed since a sample last
   kept M fresh and since the last probe ended, 1 s after a first OCCUPIED
   verdict, and early when, after startup and with ACKs flowing, the smoothed
-  RTT has stayed above 3 × (B + min(ack pace, B)) for max(2 s, 4 RTT) while
+  RTT has stayed above 3 × (B_F + min(ack pace, B_F)) for max(2 s, 4 RTT) while
   data waited on the flight allowance for at least half of that time. The
   interval is 8 s after a probe with p below 60% of the smoothed RTT before
   it, otherwise it doubles, up to 24 s. EMPTY sets M = p: this is how M rises
