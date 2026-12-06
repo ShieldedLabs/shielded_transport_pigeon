@@ -6,7 +6,7 @@
     unused_macros,
     unused_assignments
 )]
-use crate::{blake3, helpers::noise as snow};
+use crate::{blake3, helpers::noise};
 pub use crate::startup::DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND;
 use crate::startup::network_charge;
 use std::collections::{HashMap, VecDeque};
@@ -5049,7 +5049,7 @@ impl ConnectionTrackingData {
     }
     fn prepare_replacement(
         &mut self,
-        mut handshake: snow::HandshakeState,
+        mut handshake: noise::HandshakeState,
         digest: [u8; 32],
         magic2: u64,
         now: u64,
@@ -5124,11 +5124,11 @@ fn open_live_packet(
     packet: &[u8],
     out: &mut [u8],
     now: u64,
-) -> Result<(u64, usize), snow::Error> {
+) -> Result<(u64, usize), noise::Error> {
     let wire = load_u32(&packet[2..6]);
     let ack = packet.len() == CONNECTED_HEADER_SIZE + crate::ack::ACK_PAYLOAD_LEN + 16;
     let nonce = state.receive_sequences.compact_candidate(wire, ack);
-    let n = state.cipher.as_mut().ok_or(snow::Error::Decrypt)?.open(
+    let n = state.cipher.as_mut().ok_or(noise::Error::Decrypt)?.open(
         nonce,
         wire >> 31,
         &packet[..CONNECTED_HEADER_SIZE],
@@ -5140,9 +5140,9 @@ fn open_live_packet(
 }
 #[derive(Debug, Clone)]
 pub struct ConnectionCipherTriplet {
-    pub old: Option<snow::StatelessTransportState>,
-    pub current: snow::StatelessTransportState,
-    pub new: snow::StatelessTransportState,
+    pub old: Option<noise::StatelessTransportState>,
+    pub current: noise::StatelessTransportState,
+    pub new: noise::StatelessTransportState,
     outgoing_epoch: u32,
     incoming_epoch: u32,
     incoming_largest: [Option<u64>; 2],
@@ -5155,7 +5155,7 @@ pub struct ConnectionCipherTriplet {
     previous_until_ns: u64,
 }
 impl ConnectionCipherTriplet {
-    pub fn new_from_old_init_only(mut current: snow::StatelessTransportState) -> Self {
+    pub fn new_from_old_init_only(mut current: noise::StatelessTransportState) -> Self {
         current.rekey_outgoing();
         current.rekey_incoming();
         let mut new = current.clone();
@@ -5178,7 +5178,7 @@ impl ConnectionCipherTriplet {
     }
     fn erase_old(&mut self) {
         if let Some(mut old) = self.old.take() {
-            // Snow's manual rekey overwrites both stored ChaChaPoly key arrays.
+            // A manual rekey overwrites both stored ChaChaPoly key arrays.
             old.rekey_manually(Some(&[0; 32]), Some(&[0; 32]));
         }
     }
@@ -5259,16 +5259,16 @@ impl ConnectionCipherTriplet {
         ciphertext: &[u8],
         out: &mut [u8],
         now: u64,
-    ) -> Result<usize, snow::Error> {
+    ) -> Result<usize, noise::Error> {
         self.expire_previous(now);
         let space = crate::sequence::is_ack_space(nonce) as usize;
         let counter = nonce & !crate::sequence::ACK_SPACE;
         if counter >= crate::sequence::ACK_SPACE - 1 {
-            return Err(snow::Error::Decrypt);
+            return Err(noise::Error::Decrypt);
         }
         if phase == self.incoming_epoch & 1 {
             if self.incoming_older_max[space].is_some_and(|floor| counter <= floor) {
-                return Err(snow::Error::Decrypt);
+                return Err(noise::Error::Decrypt);
             }
             let n = self
                 .current
@@ -5296,13 +5296,13 @@ impl ConnectionCipherTriplet {
             || self.incoming_epoch == u32::MAX
             || self.incoming_largest[space].is_some_and(|max| counter <= max)
         {
-            return Err(snow::Error::Decrypt);
+            return Err(noise::Error::Decrypt);
         }
         let n = self
             .new
             .read_message_with_additional_data(nonce, header, ciphertext, out)?;
         if !self.ratchet_forward_incoming() {
-            return Err(snow::Error::Decrypt);
+            return Err(noise::Error::Decrypt);
         }
         self.previous_until_ns = now.saturating_add(PREVIOUS_KEY_NS);
         self.record_incoming(space, counter, false);
@@ -5360,7 +5360,7 @@ pub enum ConnectionState {
         magic1: u64,
         last_sent_time_ns: u64,
         hello_packet_payload: Vec<u8>,
-        handshake: snow::HandshakeState,
+        handshake: noise::HandshakeState,
     },
     SendingServerHelloPlaintext {
         magic2: u64,
@@ -11056,7 +11056,7 @@ pub(crate) fn service_connections(
         std::thread::sleep(std::time::Duration::from_micros(25));
     }
 }
-pub fn get_handshake_hash(handshake: &snow::HandshakeState) -> [u8; 64] {
+pub fn get_handshake_hash(handshake: &noise::HandshakeState) -> [u8; 64] {
     let handshake_hash_slice = handshake.get_handshake_hash();
     assert!(handshake_hash_slice.len() <= 64);
     let mut handshake_hash = [0u8; 64];

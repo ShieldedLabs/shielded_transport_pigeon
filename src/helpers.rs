@@ -168,41 +168,7 @@ impl std::fmt::Debug for BytesPerSecond {
             .finish()
     }
 }
-pub use snow as noise;
-struct OsRandom;
-impl noise::types::Random for OsRandom {
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), noise::Error> {
-        crate::platform::fill_random(dest).map_err(|_| noise::Error::Rng)
-    }
-}
-struct OsRandomResolver;
-impl noise::resolvers::CryptoResolver for OsRandomResolver {
-    fn resolve_rng(&self) -> Option<Box<dyn noise::types::Random>> {
-        Some(Box::new(OsRandom))
-    }
-    fn resolve_dh(&self, _: &noise::params::DHChoice) -> Option<Box<dyn noise::types::Dh>> {
-        None
-    }
-    fn resolve_hash(&self, _: &noise::params::HashChoice) -> Option<Box<dyn noise::types::Hash>> {
-        None
-    }
-    fn resolve_cipher(
-        &self,
-        _: &noise::params::CipherChoice,
-    ) -> Option<Box<dyn noise::types::Cipher>> {
-        None
-    }
-}
-fn noise_builder(protocol: &str) -> Result<noise::Builder<'_>, noise::Error> {
-    let resolver = noise::resolvers::FallbackResolver::new(
-        Box::new(OsRandomResolver),
-        Box::new(noise::resolvers::DefaultResolver),
-    );
-    Ok(noise::Builder::with_resolver(
-        protocol.parse()?,
-        Box::new(resolver),
-    ))
-}
+pub use crate::crypto::noise;
 pub(crate) fn crypto_random() -> Result<zeroize::Zeroizing<[u8; 32]>, noise::Error> {
     let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
     crate::platform::fill_random(&mut *bytes).map_err(|_| noise::Error::Rng)?;
@@ -215,19 +181,12 @@ pub fn noise_initiator(
     private: &[u8],
     remote: &[u8],
 ) -> Result<noise::HandshakeState, noise::Error> {
-    noise_builder(protocol)?
-        .prologue(prologue)?
-        .local_private_key(private)?
-        .remote_public_key(remote)?
-        .build_initiator()
+    noise::HandshakeState::initiator(protocol, prologue, private, remote)
 }
 pub(crate) fn noise_responder(
     protocol: &str,
     prologue: &[u8],
     private: &[u8],
 ) -> Result<noise::HandshakeState, noise::Error> {
-    noise_builder(protocol)?
-        .prologue(prologue)?
-        .local_private_key(private)?
-        .build_responder()
+    noise::HandshakeState::responder(protocol, prologue, private)
 }

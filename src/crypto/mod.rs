@@ -1,4 +1,5 @@
 pub(crate) mod chacha20;
+pub mod noise;
 pub(crate) mod rng;
 #[inline(never)]
 fn wipe(bytes: &mut [u8]) {

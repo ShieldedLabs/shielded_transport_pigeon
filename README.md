@@ -280,9 +280,9 @@ Use `..Default::default()` when constructing options. `StartupMode` and the
 
 ## Building and portability
 
-Cryptography uses crates.io dependencies: `shielded_labs_snow` (imported as `snow`),
-`curve25519-dalek`, `chacha20poly1305`, `blake2` and `blake3` (pure-Rust feature);
-some come transitively through Snow. STP's FEC is a Rust port of
+Cryptography uses crates.io dependencies: `curve25519-dalek`, `chacha20poly1305`,
+`blake2` and `blake3` (pure-Rust feature). The Noise IK handshake that combines
+them is STP's own `src/crypto/noise.rs`. STP's FEC is a Rust port of
 [Wirehair FEC](https://wirehairfec.com) by Christopher A. Taylor; its BSD-3-Clause
 license is in `src/wirehair/LICENSE`, and notices for retained RNG code are in
 `src/crypto/`. STP itself is MIT.
