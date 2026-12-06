@@ -12236,23 +12236,14 @@ fn count_congestion_loss(count: &mut u64, eligible: bool, threshold: u64) -> boo
     *count >= threshold
 }
 
-#[path = "delay_response.rs"]
-mod delay_response;
+#[path = "congestion.rs"]
+pub(crate) mod congestion;
+use congestion::{ack_capacity, delay_response, local_service, loss_undo, rate_cap, regrowth};
 use delay_response::*;
-#[path = "regrowth.rs"]
-mod regrowth;
 use regrowth::*;
-#[path = "loss_undo.rs"]
-mod loss_undo;
 use loss_undo::*;
-#[path = "ack_capacity.rs"]
-mod ack_capacity;
 use ack_capacity::*;
-#[path = "local_service.rs"]
-mod local_service;
 use local_service::*;
-#[path = "rate_cap.rs"]
-mod rate_cap;
 pub use rate_cap::RateLimits;
 use rate_cap::*;
 pub use local_service::{LOCAL_SERVICE_LATE_CALL, LOCAL_SERVICE_WORK};

@@ -1,555 +1,2108 @@
-//! Safe wrapper over the in-crate Rust Wirehair fountain code. Equations and repair symbols match the previously
-//! vendored classic C++ codec.
-//!
-//! A message of `len` bytes is split into K = ceil(len / block_bytes) source blocks. The encoder can produce any block
-//! id: ids 0..K-1 are the message itself ("systematic": block i is `message[i*block_bytes..]`, the last one short), ids
-//! >= K are repair blocks of exactly `block_bytes`. A decoder recovers the message from any ~K distinct ids (K + 0.02
-//! on average). Wirehair accepts 2 <= K <= 64000.
-//!
-use std::sync::Arc;
-pub const MIN_BLOCKS: usize = 2;
-pub const MAX_BLOCKS: usize = 64000;
-/// Hard codec-arena cap, including input, workspace, dedup and GE matrix. Per-symbol charge matters even when a
-/// malicious peer chooses one-byte blocks. Wirehair refuses a solve/regrow exceeding this cap rather than
-/// overallocating.
-pub fn decoder_memory_limit(len: usize, block_bytes: usize) -> Option<usize> {
-    let k = block_count(len, block_bytes)?;
-    len.checked_mul(2)?
-        .checked_add(k.checked_mul(256)?)?
-        .checked_add(1 << 20)
-}
-pub fn ingress_slots(bytes: usize, block_bytes: usize) -> usize {
-    (bytes / (block_bytes + std::mem::size_of::<(u32, Vec<u8>)>() + 128)).max(1)
-}
-pub fn receive_memory_charge(
-    layout: MessageLayout,
-    worker: bool,
-    ingress_bytes: usize,
-) -> Option<usize> {
-    let mut bytes = layout.len;
-    for group in 0..layout.groups {
-        let (_, len) = layout.group_bytes(group);
-        bytes = bytes
-            .checked_add(decoder_memory_limit(len, layout.block_bytes)?)?
-            .checked_add(4096)?;
+pub mod fec {
+    //! Safe wrapper over the in-crate Rust Wirehair fountain code. Equations and repair symbols match the previously
+    //! vendored classic C++ codec.
+    //!
+    //! A message of `len` bytes is split into K = ceil(len / block_bytes) source blocks. The encoder can produce any block
+    //! id: ids 0..K-1 are the message itself ("systematic": block i is `message[i*block_bytes..]`, the last one short), ids
+    //! >= K are repair blocks of exactly `block_bytes`. A decoder recovers the message from any ~K distinct ids (K + 0.02
+    //! on average). Wirehair accepts 2 <= K <= 64000.
+    //!
+    use std::sync::Arc;
+    pub const MIN_BLOCKS: usize = 2;
+    pub const MAX_BLOCKS: usize = 64000;
+    /// Hard codec-arena cap, including input, workspace, dedup and GE matrix. Per-symbol charge matters even when a
+    /// malicious peer chooses one-byte blocks. Wirehair refuses a solve/regrow exceeding this cap rather than
+    /// overallocating.
+    pub fn decoder_memory_limit(len: usize, block_bytes: usize) -> Option<usize> {
+        let k = block_count(len, block_bytes)?;
+        len.checked_mul(2)?
+            .checked_add(k.checked_mul(256)?)?
+            .checked_add(1 << 20)
     }
-    if worker {
-        bytes = bytes
-            .checked_add(ingress_bytes.checked_mul(2)?)?
-            .checked_add(256 << 10)?;
+    pub fn ingress_slots(bytes: usize, block_bytes: usize) -> usize {
+        (bytes / (block_bytes + std::mem::size_of::<(u32, Vec<u8>)>() + 128)).max(1)
     }
-    Some(bytes)
-}
-use crate::wirehair::{self, WirehairResult};
-pub fn init() -> bool {
-    wirehair::init() == WirehairResult::Success
-}
-pub fn block_count(message_len: usize, block_bytes: usize) -> Option<usize> {
-    if block_bytes == 0 || block_bytes > u32::MAX as usize {
-        return None;
+    pub fn receive_memory_charge(
+        layout: MessageLayout,
+        worker: bool,
+        ingress_bytes: usize,
+    ) -> Option<usize> {
+        let mut bytes = layout.len;
+        for group in 0..layout.groups {
+            let (_, len) = layout.group_bytes(group);
+            bytes = bytes
+                .checked_add(decoder_memory_limit(len, layout.block_bytes)?)?
+                .checked_add(4096)?;
+        }
+        if worker {
+            bytes = bytes
+                .checked_add(ingress_bytes.checked_mul(2)?)?
+                .checked_add(256 << 10)?;
+        }
+        Some(bytes)
     }
-    let k = message_len.div_ceil(block_bytes);
-    (MIN_BLOCKS..=MAX_BLOCKS).contains(&k).then_some(k)
-}
-pub fn block_len(message_len: usize, block_bytes: usize, id: u32) -> usize {
-    let start = id as usize * block_bytes;
-    if start >= message_len {
-        block_bytes
-    } else {
-        (message_len - start).min(block_bytes)
+    use crate::wirehair::{self, WirehairResult};
+    pub fn init() -> bool {
+        wirehair::init() == WirehairResult::Success
     }
-}
-pub struct Encoder {
-    codec: Box<wirehair::Codec>,
-    message: Arc<Vec<u8>>,
-    block_bytes: usize,
-}
-pub fn encode(message: Arc<Vec<u8>>, block_bytes: usize) -> Option<Encoder> {
-    let len = message.len();
-    encode_range(message, 0, len, block_bytes)
-}
-fn encode_range(
-    message: Arc<Vec<u8>>,
-    start: usize,
-    len: usize,
-    block_bytes: usize,
-) -> Option<Encoder> {
-    block_count(len, block_bytes)?;
-    if start.checked_add(len)? > message.len() || !init() {
-        return None;
-    }
-    let codec =
-        Box::new(wirehair::encoder_create(message.clone(), start, len, block_bytes as u32).ok()?);
-    Some(Encoder {
-        codec,
-        message,
-        block_bytes,
-    })
-}
-impl Encoder {
-    pub fn block_bytes(&self) -> usize {
-        self.block_bytes
-    }
-    pub fn message(&self) -> &Arc<Vec<u8>> {
-        &self.message
-    }
-    pub fn block_into(&mut self, id: u32, out: &mut [u8]) -> Option<usize> {
-        if out.len() < self.block_bytes {
+    pub fn block_count(message_len: usize, block_bytes: usize) -> Option<usize> {
+        if block_bytes == 0 || block_bytes > u32::MAX as usize {
             return None;
         }
-        let cap = out.len().min(u32::MAX as usize);
-        let written = self.codec.wirehair_encode(id, &mut out[..cap]).ok()? as usize;
-        (written <= self.block_bytes).then_some(written)
+        let k = message_len.div_ceil(block_bytes);
+        (MIN_BLOCKS..=MAX_BLOCKS).contains(&k).then_some(k)
     }
-    pub fn block(&mut self, id: u32) -> Option<Vec<u8>> {
-        let mut v = vec![0u8; self.block_bytes];
-        let n = self.block_into(id, &mut v)?;
-        v.truncate(n);
-        Some(v)
+    pub fn block_len(message_len: usize, block_bytes: usize, id: u32) -> usize {
+        let start = id as usize * block_bytes;
+        if start >= message_len {
+            block_bytes
+        } else {
+            (message_len - start).min(block_bytes)
+        }
     }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecodeStatus {
-    NeedMore,
-    Done,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecodeError {
-    BadBlock,
-    Failed(i32),
-}
-pub struct Decoder {
-    codec: Box<wirehair::Codec>,
-    message_len: usize,
-    block_bytes: usize,
-    done: bool,
-}
-impl Decoder {
-    pub fn new(message_len: usize, block_bytes: usize) -> Option<Decoder> {
-        block_count(message_len, block_bytes)?;
-        if !init() {
+    pub struct Encoder {
+        codec: Box<wirehair::Codec>,
+        message: Arc<Vec<u8>>,
+        block_bytes: usize,
+    }
+    pub fn encode(message: Arc<Vec<u8>>, block_bytes: usize) -> Option<Encoder> {
+        let len = message.len();
+        encode_range(message, 0, len, block_bytes)
+    }
+    fn encode_range(
+        message: Arc<Vec<u8>>,
+        start: usize,
+        len: usize,
+        block_bytes: usize,
+    ) -> Option<Encoder> {
+        block_count(len, block_bytes)?;
+        if start.checked_add(len)? > message.len() || !init() {
             return None;
         }
-        let codec = Box::new(
-            wirehair::decoder_create_limited(
-                message_len as u64,
-                block_bytes as u32,
-                decoder_memory_limit(message_len, block_bytes)? as u64,
-            )
-            .ok()?,
-        );
-        Some(Decoder {
+        let codec =
+            Box::new(wirehair::encoder_create(message.clone(), start, len, block_bytes as u32).ok()?);
+        Some(Encoder {
             codec,
-            message_len,
+            message,
             block_bytes,
-            done: false,
         })
     }
-    pub fn message_len(&self) -> usize {
-        self.message_len
-    }
-    pub fn block_bytes(&self) -> usize {
-        self.block_bytes
-    }
-    pub fn is_done(&self) -> bool {
-        self.done
-    }
-    pub fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {
-        if self.done {
-            return Ok(DecodeStatus::Done);
+    impl Encoder {
+        pub fn block_bytes(&self) -> usize {
+            self.block_bytes
         }
-        if data.is_empty() || data.len() > self.block_bytes {
-            return Err(DecodeError::BadBlock);
+        pub fn message(&self) -> &Arc<Vec<u8>> {
+            &self.message
         }
-        match self.codec.wirehair_decode(id, data) {
-            WirehairResult::Success => {
-                self.done = true;
-                Ok(DecodeStatus::Done)
+        pub fn block_into(&mut self, id: u32, out: &mut [u8]) -> Option<usize> {
+            if out.len() < self.block_bytes {
+                return None;
             }
-            WirehairResult::NeedMore => Ok(DecodeStatus::NeedMore),
-            WirehairResult::InvalidInput => Err(DecodeError::BadBlock),
-            e => Err(DecodeError::Failed(e.code())),
+            let cap = out.len().min(u32::MAX as usize);
+            let written = self.codec.wirehair_encode(id, &mut out[..cap]).ok()? as usize;
+            (written <= self.block_bytes).then_some(written)
+        }
+        pub fn block(&mut self, id: u32) -> Option<Vec<u8>> {
+            let mut v = vec![0u8; self.block_bytes];
+            let n = self.block_into(id, &mut v)?;
+            v.truncate(n);
+            Some(v)
         }
     }
-    pub fn recover(&mut self) -> Option<Vec<u8>> {
-        let mut out = vec![0u8; self.message_len];
-        self.recover_into(&mut out).then_some(out)
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DecodeStatus {
+        NeedMore,
+        Done,
     }
-    pub fn recover_into(&mut self, out: &mut [u8]) -> bool {
-        if !self.done || out.len() != self.message_len {
-            return false;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DecodeError {
+        BadBlock,
+        Failed(i32),
+    }
+    pub struct Decoder {
+        codec: Box<wirehair::Codec>,
+        message_len: usize,
+        block_bytes: usize,
+        done: bool,
+    }
+    impl Decoder {
+        pub fn new(message_len: usize, block_bytes: usize) -> Option<Decoder> {
+            block_count(message_len, block_bytes)?;
+            if !init() {
+                return None;
+            }
+            let codec = Box::new(
+                wirehair::decoder_create_limited(
+                    message_len as u64,
+                    block_bytes as u32,
+                    decoder_memory_limit(message_len, block_bytes)? as u64,
+                )
+                .ok()?,
+            );
+            Some(Decoder {
+                codec,
+                message_len,
+                block_bytes,
+                done: false,
+            })
         }
-        self.codec.wirehair_recover(out) == WirehairResult::Success
-    }
-}
-/// Giant-message wire kind 2 partitions source blocks into balanced contiguous groups. This is a wire-format constant:
-/// changing it requires a new extended-fragment kind.
-pub const GROUP_MAX_BLOCKS: usize = 32000;
-#[derive(Debug, Clone, Copy)]
-pub struct MessageLayout {
-    pub len: usize,
-    pub block_bytes: usize,
-    pub k: usize,
-    pub groups: usize,
-}
-impl MessageLayout {
-    pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
-        Self::with_group_limit(len, block_bytes, GROUP_MAX_BLOCKS)
-    }
-    pub fn with_group_limit(len: usize, block_bytes: usize, limit: usize) -> Option<Self> {
-        if block_bytes == 0
-            || block_bytes > u16::MAX as usize
-            || len > u32::MAX as usize
-            || !(MIN_BLOCKS..=MAX_BLOCKS).contains(&limit)
-        {
-            return None;
+        pub fn message_len(&self) -> usize {
+            self.message_len
         }
-        let k = len.div_ceil(block_bytes);
-        if k < MIN_BLOCKS {
-            return None;
+        pub fn block_bytes(&self) -> usize {
+            self.block_bytes
         }
-        let groups = if k <= MAX_BLOCKS {
-            1
-        } else {
-            k.div_ceil(limit)
-        };
-        Some(Self {
-            len,
-            block_bytes,
-            k,
-            groups,
-        })
-    }
-    pub fn group(&self, group: usize) -> (usize, usize) {
-        let base = self.k / self.groups;
-        let extra = self.k % self.groups;
-        (
-            group * base + group.min(extra),
-            base + usize::from(group < extra),
-        )
-    }
-    pub fn group_bytes(&self, group: usize) -> (usize, usize) {
-        let (start, k) = self.group(group);
-        let start = start * self.block_bytes;
-        (start, (k * self.block_bytes).min(self.len - start))
-    }
-    pub fn wire_id(&self, sent: u32) -> u32 {
-        let sent = sent as usize;
-        if sent >= self.k || self.groups == 1 {
-            return sent as u32;
+        pub fn is_done(&self) -> bool {
+            self.done
         }
-        let base = self.k / self.groups;
-        let full_rows = base * self.groups;
-        let (group, row) = if sent < full_rows {
-            (sent % self.groups, sent / self.groups)
-        } else {
-            (sent - full_rows, base)
-        };
-        (self.group(group).0 + row) as u32
-    }
-    pub fn local_id(&self, id: u32) -> (usize, u32) {
-        let id = id as usize;
-        if id >= self.k {
-            let repair = id - self.k;
-            let group = repair % self.groups;
-            return (group, (self.group(group).1 + repair / self.groups) as u32);
-        }
-        let base = self.k / self.groups;
-        let extra = self.k % self.groups;
-        let wide = (base + 1) * extra;
-        let group = if id < wide {
-            id / (base + 1)
-        } else {
-            extra + (id - wide) / base
-        };
-        (group, (id - self.group(group).0) as u32)
-    }
-    pub fn round_plan(&self, n: u32) -> u32 {
-        self.k as u32
-            + (n.saturating_sub(self.k as u32) as usize).div_ceil(self.groups) as u32
-                * self.groups as u32
-    }
-}
-pub struct MessageEncoder {
-    layout: MessageLayout,
-    encoders: Vec<Encoder>,
-}
-#[allow(unsafe_code)]
-unsafe impl Send for MessageEncoder {}
-pub fn encode_message(message: Arc<Vec<u8>>, block_bytes: usize) -> Option<MessageEncoder> {
-    let layout = MessageLayout::new(message.len(), block_bytes)?;
-    encode_message_layout(message, layout)
-}
-pub fn encode_message_layout(
-    message: Arc<Vec<u8>>,
-    layout: MessageLayout,
-) -> Option<MessageEncoder> {
-    if message.len() != layout.len {
-        return None;
-    }
-    if layout.groups == 1 {
-        let encoder = encode(message, layout.block_bytes)?;
-        return Some(MessageEncoder {
-            layout,
-            encoders: vec![encoder],
-        });
-    }
-    let encoders = (0..layout.groups)
-        .map(|group| {
-            let (start, len) = layout.group_bytes(group);
-            encode_range(message.clone(), start, len, layout.block_bytes)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(MessageEncoder { layout, encoders })
-}
-impl MessageEncoder {
-    pub fn block_into(&mut self, id: u32, out: &mut [u8]) -> Option<usize> {
-        let (group, local) = self.layout.local_id(id);
-        self.encoders[group].block_into(local, out)
-    }
-}
-pub(crate) struct SourceOnly {
-    pub(crate) layout: MessageLayout,
-    pub(crate) output: Vec<u8>,
-    seen: [u64; 4],
-    remaining: usize,
-    pub(crate) native_failed: bool,
-}
-impl SourceOnly {
-    pub(crate) fn charge(layout: MessageLayout) -> Option<usize> {
-        if layout.groups != 1 || layout.k > crate::stp::FEC_INLINE_MAX_BLOCKS || layout.k > 256 {
-            return None;
-        }
-        layout.len.checked_add(4096)
-    }
-    pub(crate) fn new(layout: MessageLayout) -> Self {
-        Self {
-            layout,
-            output: vec![0; layout.len],
-            seen: [0; 4],
-            remaining: layout.k,
-            native_failed: false,
-        }
-    }
-    pub(crate) fn has(&self, id: usize) -> bool {
-        self.seen[id / 64] & (1u64 << (id % 64)) != 0
-    }
-    pub(crate) fn insert(
-        &mut self,
-        id: u32,
-        data: &[u8],
-    ) -> Result<(DecodeStatus, bool), DecodeError> {
-        let id = id as usize;
-        if id >= self.layout.k
-            || data.len() != block_len(self.layout.len, self.layout.block_bytes, id as u32)
-        {
-            return Err(DecodeError::BadBlock);
-        }
-        let start = id * self.layout.block_bytes;
-        let target = &mut self.output[start..start + data.len()];
-        let mask = 1u64 << (id % 64);
-        if self.seen[id / 64] & mask != 0 {
-            if target != data {
+        pub fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {
+            if self.done {
+                return Ok(DecodeStatus::Done);
+            }
+            if data.is_empty() || data.len() > self.block_bytes {
                 return Err(DecodeError::BadBlock);
             }
-            return Ok((DecodeStatus::NeedMore, false));
+            match self.codec.wirehair_decode(id, data) {
+                WirehairResult::Success => {
+                    self.done = true;
+                    Ok(DecodeStatus::Done)
+                }
+                WirehairResult::NeedMore => Ok(DecodeStatus::NeedMore),
+                WirehairResult::InvalidInput => Err(DecodeError::BadBlock),
+                e => Err(DecodeError::Failed(e.code())),
+            }
         }
-        target.copy_from_slice(data);
-        self.seen[id / 64] |= mask;
-        self.remaining -= 1;
-        Ok((
-            if self.remaining == 0 {
+        pub fn recover(&mut self) -> Option<Vec<u8>> {
+            let mut out = vec![0u8; self.message_len];
+            self.recover_into(&mut out).then_some(out)
+        }
+        pub fn recover_into(&mut self, out: &mut [u8]) -> bool {
+            if !self.done || out.len() != self.message_len {
+                return false;
+            }
+            self.codec.wirehair_recover(out) == WirehairResult::Success
+        }
+    }
+    /// Giant-message wire kind 2 partitions source blocks into balanced contiguous groups. This is a wire-format constant:
+    /// changing it requires a new extended-fragment kind.
+    pub const GROUP_MAX_BLOCKS: usize = 32000;
+    #[derive(Debug, Clone, Copy)]
+    pub struct MessageLayout {
+        pub len: usize,
+        pub block_bytes: usize,
+        pub k: usize,
+        pub groups: usize,
+    }
+    impl MessageLayout {
+        pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
+            Self::with_group_limit(len, block_bytes, GROUP_MAX_BLOCKS)
+        }
+        pub fn with_group_limit(len: usize, block_bytes: usize, limit: usize) -> Option<Self> {
+            if block_bytes == 0
+                || block_bytes > u16::MAX as usize
+                || len > u32::MAX as usize
+                || !(MIN_BLOCKS..=MAX_BLOCKS).contains(&limit)
+            {
+                return None;
+            }
+            let k = len.div_ceil(block_bytes);
+            if k < MIN_BLOCKS {
+                return None;
+            }
+            let groups = if k <= MAX_BLOCKS {
+                1
+            } else {
+                k.div_ceil(limit)
+            };
+            Some(Self {
+                len,
+                block_bytes,
+                k,
+                groups,
+            })
+        }
+        pub fn group(&self, group: usize) -> (usize, usize) {
+            let base = self.k / self.groups;
+            let extra = self.k % self.groups;
+            (
+                group * base + group.min(extra),
+                base + usize::from(group < extra),
+            )
+        }
+        pub fn group_bytes(&self, group: usize) -> (usize, usize) {
+            let (start, k) = self.group(group);
+            let start = start * self.block_bytes;
+            (start, (k * self.block_bytes).min(self.len - start))
+        }
+        pub fn wire_id(&self, sent: u32) -> u32 {
+            let sent = sent as usize;
+            if sent >= self.k || self.groups == 1 {
+                return sent as u32;
+            }
+            let base = self.k / self.groups;
+            let full_rows = base * self.groups;
+            let (group, row) = if sent < full_rows {
+                (sent % self.groups, sent / self.groups)
+            } else {
+                (sent - full_rows, base)
+            };
+            (self.group(group).0 + row) as u32
+        }
+        pub fn local_id(&self, id: u32) -> (usize, u32) {
+            let id = id as usize;
+            if id >= self.k {
+                let repair = id - self.k;
+                let group = repair % self.groups;
+                return (group, (self.group(group).1 + repair / self.groups) as u32);
+            }
+            let base = self.k / self.groups;
+            let extra = self.k % self.groups;
+            let wide = (base + 1) * extra;
+            let group = if id < wide {
+                id / (base + 1)
+            } else {
+                extra + (id - wide) / base
+            };
+            (group, (id - self.group(group).0) as u32)
+        }
+        pub fn round_plan(&self, n: u32) -> u32 {
+            self.k as u32
+                + (n.saturating_sub(self.k as u32) as usize).div_ceil(self.groups) as u32
+                    * self.groups as u32
+        }
+    }
+    pub struct MessageEncoder {
+        layout: MessageLayout,
+        encoders: Vec<Encoder>,
+    }
+    #[allow(unsafe_code)]
+    unsafe impl Send for MessageEncoder {}
+    pub fn encode_message(message: Arc<Vec<u8>>, block_bytes: usize) -> Option<MessageEncoder> {
+        let layout = MessageLayout::new(message.len(), block_bytes)?;
+        encode_message_layout(message, layout)
+    }
+    pub fn encode_message_layout(
+        message: Arc<Vec<u8>>,
+        layout: MessageLayout,
+    ) -> Option<MessageEncoder> {
+        if message.len() != layout.len {
+            return None;
+        }
+        if layout.groups == 1 {
+            let encoder = encode(message, layout.block_bytes)?;
+            return Some(MessageEncoder {
+                layout,
+                encoders: vec![encoder],
+            });
+        }
+        let encoders = (0..layout.groups)
+            .map(|group| {
+                let (start, len) = layout.group_bytes(group);
+                encode_range(message.clone(), start, len, layout.block_bytes)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(MessageEncoder { layout, encoders })
+    }
+    impl MessageEncoder {
+        pub fn block_into(&mut self, id: u32, out: &mut [u8]) -> Option<usize> {
+            let (group, local) = self.layout.local_id(id);
+            self.encoders[group].block_into(local, out)
+        }
+    }
+    pub(crate) struct SourceOnly {
+        pub(crate) layout: MessageLayout,
+        pub(crate) output: Vec<u8>,
+        seen: [u64; 4],
+        remaining: usize,
+        pub(crate) native_failed: bool,
+    }
+    impl SourceOnly {
+        pub(crate) fn charge(layout: MessageLayout) -> Option<usize> {
+            if layout.groups != 1 || layout.k > crate::stp::FEC_INLINE_MAX_BLOCKS || layout.k > 256 {
+                return None;
+            }
+            layout.len.checked_add(4096)
+        }
+        pub(crate) fn new(layout: MessageLayout) -> Self {
+            Self {
+                layout,
+                output: vec![0; layout.len],
+                seen: [0; 4],
+                remaining: layout.k,
+                native_failed: false,
+            }
+        }
+        pub(crate) fn has(&self, id: usize) -> bool {
+            self.seen[id / 64] & (1u64 << (id % 64)) != 0
+        }
+        pub(crate) fn insert(
+            &mut self,
+            id: u32,
+            data: &[u8],
+        ) -> Result<(DecodeStatus, bool), DecodeError> {
+            let id = id as usize;
+            if id >= self.layout.k
+                || data.len() != block_len(self.layout.len, self.layout.block_bytes, id as u32)
+            {
+                return Err(DecodeError::BadBlock);
+            }
+            let start = id * self.layout.block_bytes;
+            let target = &mut self.output[start..start + data.len()];
+            let mask = 1u64 << (id % 64);
+            if self.seen[id / 64] & mask != 0 {
+                if target != data {
+                    return Err(DecodeError::BadBlock);
+                }
+                return Ok((DecodeStatus::NeedMore, false));
+            }
+            target.copy_from_slice(data);
+            self.seen[id / 64] |= mask;
+            self.remaining -= 1;
+            Ok((
+                if self.remaining == 0 {
+                    DecodeStatus::Done
+                } else {
+                    DecodeStatus::NeedMore
+                },
+                true,
+            ))
+        }
+        pub(crate) fn decoder(&self) -> Result<MessageDecoder, DecodeError> {
+            let mut dec = MessageDecoder::with_layout(self.layout).ok_or(DecodeError::Failed(-1))?;
+            for id in 0..self.layout.k {
+                if self.has(id) {
+                    let start = id * self.layout.block_bytes;
+                    let end = (start + self.layout.block_bytes).min(self.layout.len);
+                    dec.add(id as u32, &self.output[start..end])?;
+                }
+            }
+            Ok(dec)
+        }
+    }
+    pub struct MessageDecoder {
+        layout: MessageLayout,
+        decoders: Vec<Option<Decoder>>,
+        complete: Vec<bool>,
+        remaining: usize,
+        output: Vec<u8>,
+    }
+    impl MessageDecoder {
+        pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
+            Self::with_layout(MessageLayout::new(len, block_bytes)?)
+        }
+        pub fn with_layout(layout: MessageLayout) -> Option<Self> {
+            if !init() {
+                return None;
+            }
+            Some(Self {
+                layout,
+                decoders: (0..layout.groups).map(|_| None).collect(),
+                complete: vec![false; layout.groups],
+                remaining: layout.groups,
+                output: vec![0u8; layout.len],
+            })
+        }
+        pub fn message_len(&self) -> usize {
+            self.layout.len
+        }
+        pub fn block_bytes(&self) -> usize {
+            self.layout.block_bytes
+        }
+        pub fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {
+            let expect = block_len(self.layout.len, self.layout.block_bytes, id);
+            if data.len() != expect {
+                return Err(DecodeError::BadBlock);
+            }
+            let (group, local) = self.layout.local_id(id);
+            if !self.complete[group] {
+                let (start, len) = self.layout.group_bytes(group);
+                if self.decoders[group].is_none() {
+                    self.decoders[group] = Some(
+                        Decoder::new(len, self.layout.block_bytes).ok_or(DecodeError::Failed(-1))?,
+                    );
+                }
+                let decoder = self.decoders[group].as_mut().unwrap();
+                if decoder.add(local, data)? == DecodeStatus::Done {
+                    if !decoder.recover_into(&mut self.output[start..start + len]) {
+                        return Err(DecodeError::Failed(-1));
+                    }
+                    self.decoders[group] = None;
+                    self.complete[group] = true;
+                    self.remaining -= 1;
+                }
+            }
+            Ok(if self.remaining == 0 {
                 DecodeStatus::Done
             } else {
                 DecodeStatus::NeedMore
-            },
-            true,
-        ))
-    }
-    pub(crate) fn decoder(&self) -> Result<MessageDecoder, DecodeError> {
-        let mut dec = MessageDecoder::with_layout(self.layout).ok_or(DecodeError::Failed(-1))?;
-        for id in 0..self.layout.k {
-            if self.has(id) {
-                let start = id * self.layout.block_bytes;
-                let end = (start + self.layout.block_bytes).min(self.layout.len);
-                dec.add(id as u32, &self.output[start..end])?;
-            }
-        }
-        Ok(dec)
-    }
-}
-pub struct MessageDecoder {
-    layout: MessageLayout,
-    decoders: Vec<Option<Decoder>>,
-    complete: Vec<bool>,
-    remaining: usize,
-    output: Vec<u8>,
-}
-impl MessageDecoder {
-    pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
-        Self::with_layout(MessageLayout::new(len, block_bytes)?)
-    }
-    pub fn with_layout(layout: MessageLayout) -> Option<Self> {
-        if !init() {
-            return None;
-        }
-        Some(Self {
-            layout,
-            decoders: (0..layout.groups).map(|_| None).collect(),
-            complete: vec![false; layout.groups],
-            remaining: layout.groups,
-            output: vec![0u8; layout.len],
-        })
-    }
-    pub fn message_len(&self) -> usize {
-        self.layout.len
-    }
-    pub fn block_bytes(&self) -> usize {
-        self.layout.block_bytes
-    }
-    pub fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {
-        let expect = block_len(self.layout.len, self.layout.block_bytes, id);
-        if data.len() != expect {
-            return Err(DecodeError::BadBlock);
-        }
-        let (group, local) = self.layout.local_id(id);
-        if !self.complete[group] {
-            let (start, len) = self.layout.group_bytes(group);
-            if self.decoders[group].is_none() {
-                self.decoders[group] = Some(
-                    Decoder::new(len, self.layout.block_bytes).ok_or(DecodeError::Failed(-1))?,
-                );
-            }
-            let decoder = self.decoders[group].as_mut().unwrap();
-            if decoder.add(local, data)? == DecodeStatus::Done {
-                if !decoder.recover_into(&mut self.output[start..start + len]) {
-                    return Err(DecodeError::Failed(-1));
-                }
-                self.decoders[group] = None;
-                self.complete[group] = true;
-                self.remaining -= 1;
-            }
-        }
-        Ok(if self.remaining == 0 {
-            DecodeStatus::Done
-        } else {
-            DecodeStatus::NeedMore
-        })
-    }
-    pub fn recover(&mut self) -> Option<Vec<u8>> {
-        (self.remaining == 0).then(|| std::mem::take(&mut self.output))
-    }
-}
-
-// Only the bounded wire-unit worker uses this representation. Its existing full
-// decoder reservation, ingress queue and worker guard remain owned by the job.
-// Generic MessageDecoder and the small SourceOnly path are deliberately unchanged.
-const WORKER_BITMAP_BYTES: usize = crate::stp::FEC_MAX_SOURCE_BLOCKS.div_ceil(8);
-pub(crate) enum WorkerDecoder {
-    Originals {
-        layout: MessageLayout,
-        output: Vec<u8>,
-        seen: [u8; WORKER_BITMAP_BYTES],
-        remaining: usize,
-    },
-    Native(MessageDecoder),
-    Failed,
-}
-impl WorkerDecoder {
-    pub(crate) fn new(layout: MessageLayout, first_id: u32) -> Option<Self> {
-        if layout.groups == 1
-            && layout.k > crate::stp::FEC_INLINE_MAX_BLOCKS
-            && layout.k <= crate::stp::FEC_MAX_SOURCE_BLOCKS
-            && (first_id as usize) < layout.k
-        {
-            Some(Self::Originals {
-                layout,
-                output: vec![0; layout.len],
-                seen: [0; WORKER_BITMAP_BYTES],
-                remaining: layout.k,
             })
-        } else {
-            MessageDecoder::with_layout(layout).map(Self::Native)
+        }
+        pub fn recover(&mut self) -> Option<Vec<u8>> {
+            (self.remaining == 0).then(|| std::mem::take(&mut self.output))
         }
     }
-    pub(crate) fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {
-        if let Self::Originals { layout, output, seen, remaining } = self {
-            if data.len() != block_len(layout.len, layout.block_bytes, id) {
-                return Err(DecodeError::BadBlock);
+
+    // Only the bounded wire-unit worker uses this representation. Its existing full
+    // decoder reservation, ingress queue and worker guard remain owned by the job.
+    // Generic MessageDecoder and the small SourceOnly path are deliberately unchanged.
+    const WORKER_BITMAP_BYTES: usize = crate::stp::FEC_MAX_SOURCE_BLOCKS.div_ceil(8);
+    pub(crate) enum WorkerDecoder {
+        Originals {
+            layout: MessageLayout,
+            output: Vec<u8>,
+            seen: [u8; WORKER_BITMAP_BYTES],
+            remaining: usize,
+        },
+        Native(MessageDecoder),
+        Failed,
+    }
+    impl WorkerDecoder {
+        pub(crate) fn new(layout: MessageLayout, first_id: u32) -> Option<Self> {
+            if layout.groups == 1
+                && layout.k > crate::stp::FEC_INLINE_MAX_BLOCKS
+                && layout.k <= crate::stp::FEC_MAX_SOURCE_BLOCKS
+                && (first_id as usize) < layout.k
+            {
+                Some(Self::Originals {
+                    layout,
+                    output: vec![0; layout.len],
+                    seen: [0; WORKER_BITMAP_BYTES],
+                    remaining: layout.k,
+                })
+            } else {
+                MessageDecoder::with_layout(layout).map(Self::Native)
             }
-            if *remaining == 0 {
-                return Ok(DecodeStatus::Done);
-            }
-            if (id as usize) < layout.k {
-                let id = id as usize;
-                let start = id * layout.block_bytes;
-                let target = &mut output[start..start + data.len()];
-                let mask = 1u8 << (id % 8);
-                if seen[id / 8] & mask != 0 {
-                    if target != data {
-                        return Err(DecodeError::BadBlock);
-                    }
-                    return Ok(DecodeStatus::NeedMore);
+        }
+        pub(crate) fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {
+            if let Self::Originals { layout, output, seen, remaining } = self {
+                if data.len() != block_len(layout.len, layout.block_bytes, id) {
+                    return Err(DecodeError::BadBlock);
                 }
-                target.copy_from_slice(data);
-                seen[id / 8] |= mask;
-                *remaining -= 1;
-                return Ok(if *remaining == 0 { DecodeStatus::Done } else { DecodeStatus::NeedMore });
+                if *remaining == 0 {
+                    return Ok(DecodeStatus::Done);
+                }
+                if (id as usize) < layout.k {
+                    let id = id as usize;
+                    let start = id * layout.block_bytes;
+                    let target = &mut output[start..start + data.len()];
+                    let mask = 1u8 << (id % 8);
+                    if seen[id / 8] & mask != 0 {
+                        if target != data {
+                            return Err(DecodeError::BadBlock);
+                        }
+                        return Ok(DecodeStatus::NeedMore);
+                    }
+                    target.copy_from_slice(data);
+                    seen[id / 8] |= mask;
+                    *remaining -= 1;
+                    return Ok(if *remaining == 0 { DecodeStatus::Done } else { DecodeStatus::NeedMore });
+                }
+                self.promote()?;
             }
-            self.promote()?;
+            match self {
+                Self::Native(decoder) => decoder.add(id, data),
+                _ => Err(DecodeError::Failed(-1)),
+            }
         }
-        match self {
-            Self::Native(decoder) => decoder.add(id, data),
-            _ => Err(DecodeError::Failed(-1)),
+        fn promote(&mut self) -> Result<(), DecodeError> {
+            let Self::Originals { layout, output, seen, .. } = std::mem::replace(self, Self::Failed) else {
+                return Err(DecodeError::Failed(-1));
+            };
+            let mut decoder = Decoder::new(layout.len, layout.block_bytes)
+                .ok_or(DecodeError::Failed(-1))?;
+            // Synchronous replay: at most 4712 saved originals for a valid wire unit.
+            // This is finite, NOT an incremental Pump-budget or latency guarantee.
+            for id in 0..layout.k {
+                if seen[id / 8] & (1u8 << (id % 8)) != 0 {
+                    let start = id * layout.block_bytes;
+                    let end = (start + layout.block_bytes).min(layout.len);
+                    decoder.add(id as u32, &output[start..end])?;
+                }
+            }
+            // Reuse the SAME output allocation. with_layout would allocate a second
+            // full message while the saved originals are still live. Publish Native
+            // before adding the triggering repair, so BadBlock retains the decoder.
+            *self = Self::Native(MessageDecoder {
+                layout,
+                decoders: vec![Some(decoder)],
+                complete: vec![false],
+                remaining: 1,
+                output,
+            });
+            Ok(())
+        }
+        pub(crate) fn recover(&mut self) -> Option<Vec<u8>> {
+            match self {
+                Self::Originals { output, remaining: 0, .. } => Some(std::mem::take(output)),
+                Self::Native(decoder) => decoder.recover(),
+                _ => None,
+            }
         }
     }
-    fn promote(&mut self) -> Result<(), DecodeError> {
-        let Self::Originals { layout, output, seen, .. } = std::mem::replace(self, Self::Failed) else {
-            return Err(DecodeError::Failed(-1));
-        };
-        let mut decoder = Decoder::new(layout.len, layout.block_bytes)
-            .ok_or(DecodeError::Failed(-1))?;
-        // Synchronous replay: at most 4712 saved originals for a valid wire unit.
-        // This is finite, NOT an incremental Pump-budget or latency guarantee.
-        for id in 0..layout.k {
-            if seen[id / 8] & (1u8 << (id % 8)) != 0 {
-                let start = id * layout.block_bytes;
-                let end = (start + layout.block_bytes).min(layout.len);
-                decoder.add(id as u32, &output[start..end])?;
+    pub fn decode_message_blocks(
+        layout: MessageLayout,
+        rx: std::sync::mpsc::Receiver<(u32, Vec<u8>)>,
+        _ingress_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        let mut decoder = MessageDecoder::with_layout(layout)?;
+        while let Ok((id, block)) = rx.recv() {
+            match decoder.add(id, &block) {
+                Ok(DecodeStatus::Done) => return decoder.recover(),
+                Err(DecodeError::Failed(_)) => return None,
+                _ => {}
             }
         }
-        // Reuse the SAME output allocation. with_layout would allocate a second
-        // full message while the saved originals are still live. Publish Native
-        // before adding the triggering repair, so BadBlock retains the decoder.
-        *self = Self::Native(MessageDecoder {
-            layout,
-            decoders: vec![Some(decoder)],
-            complete: vec![false],
-            remaining: 1,
-            output,
+        None
+    }
+}
+pub mod fec_adapt {
+    type DemandCapture = ();
+    pub(crate) fn mean_repairs(k: u64, p: f64) -> u64 {
+        if k == 0 {
+            return 0;
+        }
+        ((k as f64 * p.clamp(0.0, 0.9) / (1.0 - p.clamp(0.0, 0.9))).ceil() as u64)
+            .saturating_add(2)
+            .min(k)
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct AdaptiveFecConfig {
+        pub eps: f64,
+        pub min_loss: f64,
+        pub initial_loss: f64,
+        pub max_redundancy: f64,
+        pub extra_blocks: u32,
+        pub bucket_ns: u64,
+        pub min_packets: u64,
+        pub slot_ns: u64,
+        pub slots: usize,
+        pub window_ns: u64,
+    }
+    impl Default for AdaptiveFecConfig {
+        fn default() -> Self {
+            crate::ship::FEC
+        }
+    }
+    pub fn z_for_eps(eps: f64) -> f64 {
+        let eps = eps.clamp(1e-300, 0.5);
+        let t = (-2.0 * eps.ln()).sqrt();
+        t - (2.515517 + 0.802853 * t + 0.010328 * t * t)
+            / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t)
+    }
+    pub fn formula_repair_blocks(k: u64, p: f64, z: f64) -> u64 {
+        let p = p.clamp(1e-9, 0.9);
+        let s = (p * (1.0 - p)).sqrt();
+        let c = ((z * z - 1.0) * (1.0 - 2.0 * p) / 6.0).max(0.0);
+        let kk = k as f64 + c;
+        let x = (z * s + (z * z * s * s + 4.0 * (1.0 - p) * kk).sqrt()) / (2.0 * (1.0 - p));
+        let n = (x * x).ceil() as u64;
+        n.saturating_sub(k)
+    }
+    fn binomial_tail(n: u64, p: f64, m: u64) -> f64 {
+        if m == 0 {
+            return 1.0;
+        }
+        if m > n {
+            return 0.0;
+        }
+        let mut pmf = (1.0 - p).powi(n as i32);
+        let r = p / (1.0 - p);
+        let mut tail = 0.0;
+        for j in 0..=n {
+            if j >= m {
+                tail += pmf;
+            }
+            pmf *= (n - j) as f64 / (j + 1) as f64 * r;
+        }
+        tail
+    }
+    const EXACT_MAX_K: u64 = 128;
+    pub fn min_repair_blocks(k: u64, p: f64, z: f64, eps: f64) -> u64 {
+        if k > EXACT_MAX_K {
+            return formula_repair_blocks(k, p, z);
+        }
+        let p = p.clamp(1e-9, 0.9);
+        let mut n = k;
+        let limit = k + formula_repair_blocks(k, p, z);
+        while n < limit && binomial_tail(n, p, n - k + 1) > eps {
+            n += 1;
+        }
+        n - k
+    }
+    pub fn iid_count_quantile(n: u64, p: f64, eps: f64) -> u64 {
+        if n == 0 {
+            return 0;
+        }
+        let p = p.clamp(1e-9, 0.9);
+        let eps = eps.clamp(1e-300, 0.5);
+        if n <= EXACT_MAX_K {
+            let (mut lo, mut hi) = (0u64, n);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if binomial_tail(n, p, mid + 1) <= eps {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            return lo;
+        }
+        let z = z_for_eps(eps);
+        let np = n as f64 * p;
+        let q = np + z * (np * (1.0 - p)).sqrt() + (z * z - 1.0) * (1.0 - 2.0 * p) / 6.0;
+        if !(q > 0.0) {
+            return 0;
+        }
+        (q.ceil() as u64).min(n)
+    }
+    pub(crate) const BASE_EPS_ROOT: f64 = 0.001;
+    pub(crate) fn base_group_eps(codecs: usize) -> f64 {
+        BASE_EPS_ROOT / codecs.max(1) as f64
+    }
+    pub(crate) fn budget_repair_limit(k: u64) -> u64 {
+        budget_repair_limit_for_cap(k, 15)
+    }
+    pub(crate) fn budget_repair_limit_for_cap(k: u64, cap_percent: u32) -> u64 {
+        assert!(cap_percent == 15 || cap_percent == 25);
+        (cap_percent as u128 * k as u128 / 100) as u64
+    }
+    const BASE_ITER_LIMIT: usize = 64;
+    pub fn repair_blocks(k: u64, p: f64, z: f64, eps: f64, extra: u32, max_redundancy: f64) -> u64 {
+        let r = min_repair_blocks(k, p, z, eps) + extra as u64;
+        let cap = ((k as f64 * max_redundancy).ceil() as u64).max(1);
+        r.clamp(1, cap)
+    }
+    #[derive(Clone, Copy, Debug)]
+    struct ShortTerm {
+        start_ns: u64,
+        finalized: u64,
+        lost: u64,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct LossTracker {
+        cfg: AdaptiveFecConfig,
+        st: ShortTerm,
+        ring: [(u64, u64, u64); 16],
+        have_sample: bool,
+        last_sample: f64,
+        cached: f64,
+        mean: f64,
+        last_refresh_ns: u64,
+    }
+    impl LossTracker {
+        pub fn new(cfg: AdaptiveFecConfig, now_ns: u64) -> Self {
+            LossTracker {
+                cfg,
+                st: ShortTerm {
+                    start_ns: now_ns,
+                    finalized: 0,
+                    lost: 0,
+                },
+                ring: [(u64::MAX, 0, 0); 16],
+                have_sample: false,
+                last_sample: 0.0,
+                cached: cfg.initial_loss,
+                mean: cfg.initial_loss,
+                last_refresh_ns: now_ns,
+            }
+        }
+        pub fn on_tick(&mut self, now_ns: u64, finalized_delta: u64, lost_delta: u64) {
+            debug_assert!(lost_delta <= finalized_delta);
+            self.st.finalized += finalized_delta;
+            self.st.lost += lost_delta;
+            let elapsed = now_ns.saturating_sub(self.st.start_ns);
+            if elapsed >= self.cfg.bucket_ns
+                && (self.st.finalized >= self.cfg.min_packets.max(1)
+                    || self.st.lost >= self.cfg.min_packets.max(4).div_ceil(4))
+            {
+                let sample = self.st;
+                self.st = ShortTerm {
+                    start_ns: now_ns,
+                    finalized: 0,
+                    lost: 0,
+                };
+                self.on_sample(now_ns, sample.finalized, sample.lost);
+            } else if now_ns.saturating_sub(self.last_refresh_ns) >= self.cfg.bucket_ns {
+                self.refresh(now_ns);
+            }
+        }
+        fn on_sample(&mut self, now_ns: u64, finalized: u64, lost: u64) {
+            let loss = lost as f64 / finalized as f64;
+            self.mean = if self.have_sample {
+                self.mean * 0.875 + loss * 0.125
+            } else {
+                loss
+            };
+            self.have_sample = true;
+            self.last_sample = loss;
+            let cfg = self.cfg;
+            let n = cfg.slots.clamp(1, 16);
+            let idx = now_ns / cfg.slot_ns.max(1);
+            let s = &mut self.ring[(idx % n as u64) as usize];
+            if s.0 != idx {
+                *s = (idx, 0, 0);
+            }
+            s.1 += finalized;
+            s.2 += lost;
+            self.refresh(now_ns);
+        }
+        fn refresh(&mut self, now_ns: u64) {
+            self.last_refresh_ns = now_ns;
+            if !self.have_sample {
+                return;
+            }
+            let cfg = self.cfg;
+            let n = cfg.slots.clamp(1, 16) as u64;
+            let idx = now_ns / cfg.slot_ns.max(1);
+            let (finalized, lost) = self
+                .ring
+                .iter()
+                .filter(|s| s.0 != u64::MAX && s.0 + n > idx)
+                .fold((0u64, 0u64), |(f, l), s| (f + s.1, l + s.2));
+            self.cached = lost as f64 / finalized.max(1) as f64;
+        }
+        pub fn estimate(&self) -> f64 {
+            self.cached
+        }
+        pub fn last_sample(&self) -> f64 {
+            self.last_sample
+        }
+        pub fn config(&self) -> &AdaptiveFecConfig {
+            &self.cfg
+        }
+    }
+    const SPAN_LOSS_BINS: usize = 288;
+    #[derive(Clone, Debug)]
+    pub(crate) struct SpanLossProfile {
+        data_sent: [u64; crate::stp::PACKETS_WAITING_ACK_WORDS],
+        history: [u64; 1024],
+        counts: [u32; 16],
+        hist: [[[u32; SPAN_LOSS_BINS]; 16]; 2],
+        epochs: [u64; 2],
+        seen: u64,
+        lost_total: u64,
+        sent_total: u64,
+        pending_peak: u64,
+    }
+    impl Default for SpanLossProfile {
+        fn default() -> Self {
+            Self {
+                data_sent: [0; crate::stp::PACKETS_WAITING_ACK_WORDS],
+                history: [0; 1024],
+                counts: [0; 16],
+                hist: [[[0; SPAN_LOSS_BINS]; 16]; 2],
+                epochs: [u64::MAX; 2],
+                seen: 0,
+                lost_total: 0,
+                sent_total: 0,
+                pending_peak: 0,
+            }
+        }
+    }
+    impl SpanLossProfile {
+        fn bin(losses: u32) -> usize {
+            if losses < 128 {
+                return losses as usize;
+            }
+            let log = 31 - losses.leading_zeros();
+            let base = 1u32 << log;
+            128 + (log as usize - 7) * 16 + (losses - base).div_ceil(base / 16) as usize
+        }
+        fn upper(bin: usize) -> u64 {
+            if bin < 128 {
+                return bin as u64;
+            }
+            let base = 128u64 << ((bin - 128) / 16);
+            base + ((bin - 128) % 16) as u64 * (base / 16)
+        }
+        pub fn on_data_sent(&mut self, seq: u64) {
+            let bit = seq as usize % (self.data_sent.len() * 64);
+            self.data_sent[bit / 64] |= 1u64 << (bit % 64);
+            self.sent_total += 1;
+            self.pending_peak = self.pending_peak.max(self.unresolved_data_packets());
+        }
+        pub fn unresolved_data_packets(&self) -> u64 {
+            self.sent_total.saturating_sub(self.seen)
+        }
+        pub fn on_sequence_finalized(&mut self, seq: u64, lost: bool, now_ns: u64, window_ns: u64) {
+            let bit = seq as usize % (self.data_sent.len() * 64);
+            if self.data_sent[bit / 64] & (1u64 << (bit % 64)) == 0 {
+                return;
+            }
+            self.data_sent[bit / 64] &= !(1u64 << (bit % 64));
+            self.on_outcome(lost, now_ns, window_ns);
+        }
+        pub fn on_outcome(&mut self, lost: bool, now_ns: u64, window_ns: u64) {
+            let epoch = now_ns / (window_ns / 2).max(1);
+            let h = epoch as usize % 2;
+            if self.epochs[h] != epoch {
+                self.hist[h] = [[0; SPAN_LOSS_BINS]; 16];
+                self.epochs[h] = epoch;
+            }
+            let pos = self.seen as usize & 65535;
+            for scale in 0..16 {
+                let n = 2usize << scale;
+                let old = (pos + 65536 - n) & 65535;
+                let expired = (self.history[old / 64] >> (old % 64)) & 1;
+                self.counts[scale] = self.counts[scale] + lost as u32 - expired as u32;
+                let stride = (n / 16).max(1);
+                if self.seen + 1 >= n as u64 && (self.seen + 1) % stride as u64 == 0 {
+                    let bin = Self::bin(self.counts[scale]);
+                    self.hist[h][scale][bin] = self.hist[h][scale][bin].saturating_add(1);
+                }
+            }
+            if lost {
+                self.history[pos / 64] |= 1u64 << (pos % 64);
+            } else {
+                self.history[pos / 64] &= !(1u64 << (pos % 64));
+            }
+            self.seen += 1;
+            self.lost_total += lost as u64;
+        }
+        pub fn tail_losses_now(&self, n: u64, eps: f64, now_ns: u64, window_ns: u64) -> Option<u64> {
+            self.tail_losses_now_details(n, eps, now_ns, window_ns).0
+        }
+        fn tail_losses_now_details(
+            &self,
+            n: u64,
+            eps: f64,
+            now_ns: u64,
+            window_ns: u64,
+        ) -> (Option<u64>, u16, u64) {
+            let Some(latest) = self.epochs.iter().copied().filter(|x| *x != u64::MAX).max() else {
+                return (None, 0, 0);
+            };
+            self.tail_losses_latest_details(n, eps, latest.max(now_ns / (window_ns / 2).max(1)))
+        }
+        fn tail_losses_latest_details(&self, n: u64, eps: f64, latest: u64) -> (Option<u64>, u16, u64) {
+            let pieces = n.div_ceil(65536).max(1);
+            let n = n.div_ceil(pieces).max(2);
+            let scale = (64 - (n - 1).leading_zeros() as usize)
+                .saturating_sub(1)
+                .min(15);
+            let mut bins = [0u64; SPAN_LOSS_BINS];
+            for h in 0..2 {
+                if self.epochs[h] != u64::MAX && self.epochs[h] + 1 >= latest {
+                    for (b, count) in bins.iter_mut().zip(self.hist[h][scale]) {
+                        *b += count as u64;
+                    }
+                }
+            }
+            let total: u64 = bins.iter().sum();
+            if total == 0 {
+                return (None, scale as u16, 0);
+            }
+            let allowed_tail = (total as f64 * (eps / pieces as f64).clamp(0.0, 0.5)).floor() as u64;
+            let rank = total - allowed_tail;
+            let mut acc = 0;
+            for (b, count) in bins.iter().enumerate() {
+                acc += count;
+                if acc >= rank {
+                    return (Some(Self::upper(b) * pieces), scale as u16, total);
+                }
+            }
+            (None, scale as u16, total)
+        }
+    }
+    #[derive(Clone, Debug)]
+    pub(crate) struct FecAdaptiveState {
+        pub tracker: LossTracker,
+        last_finalized: u64,
+        last_lost: u64,
+        pub p: f64,
+        span: Box<SpanLossProfile>,
+        data_generation: u64,
+        base_now_ns: u64,
+        base_horizon: Option<u64>,
+    }
+    impl FecAdaptiveState {
+        pub fn new(cfg: AdaptiveFecConfig, now_ns: u64) -> Self {
+            let tracker = LossTracker::new(cfg, now_ns);
+            FecAdaptiveState {
+                tracker,
+                last_finalized: 0,
+                last_lost: 0,
+                p: tracker.estimate().max(cfg.min_loss),
+                span: Box::new(SpanLossProfile::default()),
+                data_generation: {
+                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                },
+                base_now_ns: now_ns,
+                base_horizon: None,
+            }
+        }
+        pub fn on_tick(&mut self, now_ns: u64) {
+            self.base_now_ns = self.base_now_ns.max(now_ns);
+            let finalized = self.span.seen;
+            let lost = self.span.lost_total;
+            self.tracker.on_tick(
+                now_ns,
+                finalized - self.last_finalized,
+                lost - self.last_lost,
+            );
+            self.last_finalized = finalized;
+            self.last_lost = lost;
+            self.p = self.tracker.mean;
+        }
+        pub fn on_data_sent(&mut self, seq: u64) {
+            self.span.on_data_sent(seq);
+        }
+        pub fn on_sequence_finalized(&mut self, seq: u64, lost: bool, now_ns: u64) {
+            self.base_now_ns = self.base_now_ns.max(now_ns);
+            self.span
+                .on_sequence_finalized(seq, lost, now_ns, self.tracker.cfg.window_ns);
+        }
+        pub fn repair_blocks(&self, k: u64) -> u64 {
+            2.min(k)
+        }
+        pub fn base_parity_active(&self) -> bool {
+            false
+        }
+        pub fn budget_base_active(&self) -> bool {
+            true
+        }
+        pub fn repair_cap_percent(&self) -> u32 {
+            0
+        }
+        pub(crate) fn target_selector(&self) -> u32 {
+            2
+        }
+        pub(crate) fn unresolved_data_packets(&self) -> u64 {
+            self.span.unresolved_data_packets()
+        }
+        pub(crate) fn cost_smooth_active(&self) -> bool {
+            true
+        }
+        pub fn data_anchor(&self) -> (u64, u64) {
+            (self.data_generation, self.span.sent_total)
+        }
+        pub fn budget_unresolved_span(&self, anchor: Option<(u64, u64)>, own: u64) -> (u64, bool) {
+            match anchor {
+                Some((generation, a))
+                    if generation == self.data_generation && a <= self.span.sent_total =>
+                {
+                    (
+                        self.span
+                            .sent_total
+                            .saturating_sub(self.span.seen.max(a))
+                            .max(own)
+                            .saturating_add(1),
+                        false,
+                    )
+                }
+                _ => (
+                    self.span
+                        .unresolved_data_packets()
+                        .max(own)
+                        .saturating_add(1),
+                    true,
+                ),
+            }
+        }
+        fn empirical_tail_active(&self) -> bool {
+            true
+        }
+        pub fn budget_tail_repairs(
+            &self,
+            kg: u64,
+            start: u64,
+            d: u64,
+            rs: u64,
+            ug: u64,
+            eps: f64,
+            uc: u64,
+        ) -> (u64, bool) {
+            self.budget_tail_impl(
+                kg,
+                start,
+                d,
+                rs,
+                ug,
+                if self.empirical_tail_active() {
+                    eps * 10.0
+                } else {
+                    eps
+                },
+                eps,
+                uc,
+                None,
+            )
+        }
+        pub fn budget_tail_for_codecs(
+            &self,
+            kg: u64,
+            start: u64,
+            d: u64,
+            rs: u64,
+            ug: u64,
+            codecs: usize,
+            uc: u64,
+            whole_k: u64,
+            capture: Option<&mut DemandCapture>,
+        ) -> (u64, bool) {
+            if self.cost_smooth_active() {
+                return self.cost_tail(kg, whole_k, start, d, rs, ug, codecs, uc, capture);
+            }
+            self.budget_tail_impl(
+                kg,
+                start,
+                d,
+                rs,
+                ug,
+                if self.empirical_tail_active() {
+                    0.01 / codecs.max(1) as f64
+                } else {
+                    base_group_eps(codecs)
+                },
+                base_group_eps(codecs),
+                uc,
+                capture,
+            )
+        }
+        fn cost_target(
+            &self,
+            whole_k: u64,
+            codecs: usize,
+            known_multi: bool,
+        ) -> Option<(f64, f64, u64)> {
+            if !self.p.is_finite()
+                || !(0.0..1.0).contains(&self.p)
+                || !self.tracker.cfg.min_loss.is_finite()
+                || !(0.0..1.0).contains(&self.tracker.cfg.min_loss)
+            {
+                return None;
+            }
+            let p = self.p.max(self.tracker.cfg.min_loss);
+            if p == 0.0 || whole_k == 0 || whole_k > u32::MAX as u64 {
+                return None;
+            }
+            let h = self.base_horizon.unwrap_or(whole_k).max(1) as f64;
+            let eps = (p / (1.0 + whole_k as f64 / h) / codecs.max(1) as f64).clamp(1e-12, 0.5);
+            // Wirehair documents ~.02 mean extra symbols, not a worst-case bound. Model a geometric rank-risk prior .02 per
+            // extra equation, weighted by >=2 erasures; first repair is XOR and every sampled single erasure decodes
+            // without a reserve. This is an ASSUMED rank-tail heuristic, not a calibrated tail or bound. Native fixtures do
+            // NOT establish this geometric distribution.
+            let zero = (1.0 - p).powf(whole_k as f64);
+            let one = whole_k as f64 * p * (1.0 - p).powf(whole_k.saturating_sub(1) as f64);
+            let multi = (1.0 - zero - one).clamp(0.0, 1.0);
+            let empirical_multi = self
+                .span
+                .tail_losses_now(
+                    whole_k,
+                    eps * 0.5,
+                    self.base_now_ns,
+                    self.tracker.cfg.window_ns,
+                )
+                .is_some_and(|q| q >= 2);
+            let mut rank_risk = 0.02
+                * if known_multi || empirical_multi {
+                    1.0
+                } else {
+                    multi
+                };
+            let mut reserve = 0;
+            while rank_risk > eps * 0.5 && reserve < 16 {
+                rank_risk *= 0.02;
+                reserve += 1;
+            }
+            Some((eps, p, reserve))
+        }
+        fn cost_tail(
+            &self,
+            kg: u64,
+            whole_k: u64,
+            start: u64,
+            d: u64,
+            rs: u64,
+            ug: u64,
+            codecs: usize,
+            uc: u64,
+            mut capture: Option<&mut DemandCapture>,
+        ) -> (u64, bool) {
+            let fail = |capture: Option<&mut DemandCapture>| {
+                let known = start.max(d);
+                let retained = if kg <= u32::MAX as u64 && known <= u32::MAX as u64 - kg {
+                    known
+                } else {
+                    start
+                };
+                (retained, true)
+            };
+            if kg == 0 {
+                return if start == 0 && d == 0 {
+                    (0, false)
+                } else {
+                    fail(capture)
+                };
+            }
+            let Some((eps, p, rank)) = self.cost_target(whole_k, codecs, d >= 2) else {
+                return fail(capture);
+            };
+            let Some(limit) = (u32::MAX as u64).checked_sub(kg) else {
+                return fail(capture);
+            };
+            if start > limit {
+                return fail(capture);
+            }
+            let mut r = start;
+            for i in 0..BASE_ITER_LIMIT {
+                let e = r.saturating_sub(rs);
+                let Some(n) = uc.checked_add(e) else {
+                    return fail(capture);
+                };
+                if n > u32::MAX as u64 {
+                    return fail(capture);
+                }
+                let (empirical, scale, samples) = self.span.tail_losses_now_details(
+                    n,
+                    eps * 0.5,
+                    self.base_now_ns,
+                    self.tracker.cfg.window_ns,
+                );
+                let iid = if p <= 0.9 {
+                    iid_count_quantile(n, p, eps * 0.5)
+                } else if n <= EXACT_MAX_K {
+                    let (mut lo, mut hi) = (0, n);
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        if 1.0 - binomial_tail(n, 1.0 - p, n - mid) <= eps * 0.5 {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    lo
+                } else {
+                    let z = z_for_eps(eps * 0.5);
+                    (n as f64 * p
+                        + z * (n as f64 * p * (1.0 - p)).sqrt()
+                        + ((z * z - 1.0) * (1.0 - 2.0 * p) / 6.0).max(0.0))
+                    .ceil()
+                    .min(n as f64) as u64
+                };
+                let selected = empirical.unwrap_or(0).max(iid).min(n);
+                let Some(exposure) = ug.checked_add(e) else {
+                    return fail(capture);
+                };
+                let speculative = exposure.min(selected).saturating_add(rank);
+                let Some(want) = d.checked_add(speculative) else {
+                    return fail(capture);
+                };
+                let next = r.max(want);
+                if next > limit {
+                    return fail(capture);
+                }
+                if next == r {
+                    return (r, false);
+                }
+                r = next;
+            }
+            fail(capture)
+        }
+        fn budget_tail_impl(
+            &self,
+            kg: u64,
+            start: u64,
+            d: u64,
+            rs: u64,
+            ug: u64,
+            eps_e: f64,
+            eps_i: f64,
+            uc: u64,
+            mut capture: Option<&mut DemandCapture>,
+        ) -> (u64, bool) {
+            let mut r = start.min(kg);
+            for _iteration in 0..BASE_ITER_LIMIT {
+                let e = r.saturating_sub(rs);
+                let n = uc.saturating_add(e);
+                let (selected, _empirical, _iid, _scale, _samples) =
+                    self.budget_count_details(n, eps_e, eps_i);
+                let future = ug.saturating_add(e).min(selected);
+                let want = r.max(d.saturating_add(2).saturating_add(future));
+                let next = want.min(kg);
+                if next == r {
+                    return (r, want > kg);
+                }
+                r = next;
+            }
+            (kg, true)
+        }
+        fn budget_count_details(
+            &self,
+            n: u64,
+            eps_e: f64,
+            eps_i: f64,
+        ) -> (u64, Option<u64>, u64, u16, u64) {
+            if n == 0 {
+                return (0, None, 0, 0, 0);
+            }
+            let c = &self.tracker.cfg;
+            let prior = if self.span.seen < 4096 {
+                c.initial_loss
+            } else {
+                c.min_loss
+            };
+            let (empirical, scale, samples) =
+                self.span
+                    .tail_losses_now_details(n, eps_e, self.base_now_ns, c.window_ns);
+            let iid = iid_count_quantile(n, prior, eps_i);
+            (
+                empirical.unwrap_or(0).max(iid).min(n),
+                empirical,
+                iid,
+                scale,
+                samples,
+            )
+        }
+        pub fn set_base_context(&mut self, now_ns: u64, rate_upps: u64, timeout_ns: Option<u64>) {
+            self.base_now_ns = self.base_now_ns.max(now_ns);
+            self.base_horizon = timeout_ns
+                .map(|t| {
+                    (rate_upps as u128 * t as u128)
+                        .div_ceil(1_000_000_000_000_000)
+                        .min(u64::MAX as u128) as u64
+                })
+                .filter(|&h| h > 0);
+        }
+        pub fn base_horizon(&self) -> Option<u64> {
+            self.base_horizon
+        }
+        pub fn base_count_quantile(&self, n: u64, eps: f64) -> u64 {
+            self.budget_count_details(n, eps, eps).0
+        }
+        pub fn base_initial_repairs(&self, kg: u64, eps: f64) -> (u64, bool) {
+            let h = self.base_horizon.map_or(kg, |h| h.min(kg));
+            let mut b = 2.min(kg);
+            for _ in 0..BASE_ITER_LIMIT {
+                let want =
+                    b.max(2u64.saturating_add(self.base_count_quantile(h.saturating_add(b), eps)));
+                let next = want.min(kg);
+                if next == b {
+                    return (b, want > kg);
+                }
+                b = next;
+            }
+            (kg, true)
+        }
+        pub fn base_tail_repairs(
+            &self,
+            kg: u64,
+            start: u64,
+            d: u64,
+            rs: u64,
+            ug: u64,
+            eps: f64,
+        ) -> (u64, bool) {
+            self.budget_tail_impl(
+                kg,
+                start,
+                d,
+                rs,
+                ug,
+                eps,
+                eps,
+                self.span.unresolved_data_packets(),
+                None,
+            )
+        }
+        pub fn representative_ppm(&self) -> u32 {
+            (self.repair_blocks(1000) * 1000).clamp(1, 1_000_000) as u32
+        }
+    }
+}
+pub mod target_validation {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    pub const PLAN_VERSION: &str = "frozen-target-v1";
+    pub const FORECAST_SHA256: &str =
+        "5e5081cd1ebdc9ddb78391fdb8f7eaaabdb74586bda86bbc6d590a238e153ef5";
+    pub const MIX_SEED: u64 = 0x5354505f544d0001;
+    pub const EVIDENCE_CAPACITY: usize = 4096;
+    pub const MAX_PLAN_K: u32 = 32000;
+    const fn adaptive_root_source_upper(total: usize) -> u64 {
+        if total == 0 {
+            return 0;
+        }
+        let units = total / crate::stp::ADAPTIVE_MIN_UNIT_LEN;
+        let units = if units == 0 { 1 } else { units };
+        (units + (total - units) / crate::stp::FEC_MIN_BLOCK_BYTES) as u64
+    }
+    const MAX_TAIL_PLAN_K: u32 = adaptive_root_source_upper(crate::stp::MAX_JUMBOGRAM_LEN) as u32;
+    /// The shipped cohort profile: `(name, p, h, mix seed)`.
+    const CONFIG: (&str, f64, f64, u64) = ("b20r20", 0.005739999999999967, 33.333333333333336, MIX_SEED);
+    /// The shipped target policy `(p, h, e)`: base loss floor, horizon and exponent.
+    const POLICY: (f64, f64, f64) = (0.001, 33.333333333333336, 1.);
+    fn tv_override() -> Option<(f64, f64, f64)> {
+        Some(POLICY)
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct RiskSnapshot {
+        rate: u64,
+        anchor: u64,
+        latest_rtt_ns: u64,
+        min_rtt_ns: u64,
+        qd_ref_ns: u64,
+        mode: char,
+        smoothed_rtt_ns: u64,
+        latch_ns: Option<u64>,
+        event_ns: Option<u64>,
+        rand: RandState,
+        rand_guard_until_ns: u64,
+    }
+    #[derive(Clone, Default)]
+    pub(crate) struct RiskState(Arc<Mutex<RiskSnapshot>>);
+    impl std::fmt::Debug for RiskState {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("RiskState { .. }")
+        }
+    }
+    impl RiskState {
+        pub(crate) fn same_connection(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    fn risk_now_ns() -> u64 {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos()
+            .min((u64::MAX - 1) as u128) as u64
+            + 1
+    }
+    fn refresh_latch(s: &mut RiskSnapshot) {
+        update_latch(s, risk_config(), risk_now_ns());
+    }
+    pub(crate) fn risk_rate(
+        state: &RiskState,
+        rate: u64,
+        anchor: u64,
+        mode: char,
+        smoothed_rtt_ns: u64,
+    ) {
+        let mut s = state.0.lock().unwrap();
+        s.rate = rate;
+        s.anchor = anchor;
+        s.mode = mode;
+        s.smoothed_rtt_ns = smoothed_rtt_ns;
+        refresh_latch(&mut s);
+    }
+    pub(crate) fn risk_rtt(state: &RiskState, sample_ns: u64, min_rtt_ns: u64) {
+        let mut s = state.0.lock().unwrap();
+        s.latest_rtt_ns = sample_ns;
+        s.min_rtt_ns = min_rtt_ns;
+        refresh_latch(&mut s);
+    }
+    pub(crate) fn risk_congestion(
+        state: &RiskState,
+        anchor: u64,
+        rtt_ns: u64,
+        guard_rtts: f64,
+        recovery_rtts: u64,
+        queue_signal: bool,
+    ) {
+        let mut s = state.0.lock().unwrap();
+        refresh_latch(&mut s);
+        s.anchor = anchor;
+        s.event_ns = Some(risk_now_ns());
+        if rand_config().is_some() {
+            let now = s.event_ns.unwrap();
+            rand_queue_guard(&mut s, queue_signal, now, rtt_ns, guard_rtts, recovery_rtts);
+        }
+        let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
+        if qd != 0 {
+            s.qd_ref_ns = qd;
+        }
+        refresh_latch(&mut s);
+    }
+    #[derive(Clone, Copy, Debug)]
+    struct RandConfig {
+        mult: f64,
+        alpha: f64,
+        max: f64,
+    }
+    fn rand_config() -> Option<RandConfig> {
+        static RAND: OnceLock<RandConfig> = OnceLock::new();
+        Some(*RAND.get_or_init(|| RandConfig {
+            mult: 2.,
+            alpha: -(-std::f64::consts::LN_2 / 4000.).exp_m1(),
+            max: 0.05,
+        }))
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct RandState {
+        p: f64,
+        bg_packets: u64,
+        bg_lost: u64,
+        p_base: f64,
+    }
+    impl RandState {
+        fn observe(&mut self, cfg: Option<RandConfig>, background: bool, lost: bool) {
+            let Some(c) = cfg else { return };
+            if !background {
+                return;
+            }
+            self.bg_packets = self.bg_packets.saturating_add(1);
+            self.bg_lost = self.bg_lost.saturating_add(u64::from(lost));
+            self.p += c.alpha * ((if lost { 1. } else { 0. }) - self.p);
+        }
+        fn base(self, c: RandConfig, floor: f64) -> f64 {
+            (c.mult * self.p).max(floor).min(c.max)
+        }
+    }
+    fn rand_queue_guard(
+        s: &mut RiskSnapshot,
+        queue_signal: bool,
+        now: u64,
+        rtt_ns: u64,
+        guard_rtts: f64,
+        recovery_rtts: u64,
+    ) {
+        if !queue_signal {
+            return;
+        }
+        let duration = if rtt_ns == 0 {
+            u64::MAX
+        } else {
+            (rtt_ns as f64 * guard_rtts.max(recovery_rtts as f64)) as u64
+        };
+        s.rand_guard_until_ns = s.rand_guard_until_ns.max(now.saturating_add(duration));
+    }
+    fn background_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
+        let ramp = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0., 1.);
+        let cc = (s.anchor != 0).then(|| ramp(s.rate as f64 / s.anchor as f64, c.lo, c.hi));
+        let queue = (s.qd_ref_ns != 0).then(|| {
+            ramp(
+                s.latest_rtt_ns.saturating_sub(s.min_rtt_ns) as f64 / s.qd_ref_ns as f64,
+                c.lo2,
+                c.hi2,
+            )
         });
+        match c.src {
+            1 => cc.unwrap_or(0.),
+            2 => queue.unwrap_or(0.),
+            3 => cc.unwrap_or(0.).max(queue.unwrap_or(0.)),
+            4 => match (cc, queue) {
+                (Some(a), Some(b)) => a.min(b),
+                (a, b) => a.or(b).unwrap_or(0.),
+            },
+            _ => unreachable!(),
+        }
+    }
+    fn background_from(s: RiskSnapshot, cfg: Option<RiskConfig>, now: u64, outage: bool) -> bool {
+        !outage && now > s.rand_guard_until_ns && cfg.is_none_or(|c| background_risk(s, c) == 0.)
+    }
+    pub(crate) fn rand_enabled() -> bool {
+        rand_config().is_some()
+    }
+    pub(crate) fn rand_background(state: &RiskState, outage: bool) -> bool {
+        if !rand_enabled() {
+            return false;
+        }
+        let mut s = state.0.lock().unwrap();
+        refresh_latch(&mut s);
+        background_from(*s, risk_config(), risk_now_ns(), outage)
+    }
+    pub(crate) fn rand_resolved(state: &RiskState, background: bool, lost: bool) {
+        if !background {
+            return;
+        }
+        let mut s = state.0.lock().unwrap();
+        s.rand.observe(rand_config(), background, lost);
+    }
+    pub(crate) fn rand_counters(state: &RiskState) -> (u64, u64, u64, u64) {
+        if !rand_enabled() {
+            return (0, 0, 0, 0);
+        }
+        let r = state.0.lock().unwrap().rand;
+        (
+            r.bg_packets,
+            r.bg_lost,
+            (r.p * 1e6).round() as u64,
+            (r.p_base * 1e6).round() as u64,
+        )
+    }
+    fn rand_admission_from(
+        s: RiskSnapshot,
+        cfg: Option<RiskConfig>,
+        base: f64,
+        rand: Option<RandConfig>,
+    ) -> RiskAdmission {
+        let Some(c) = rand else {
+            return admission_from(s, cfg, base);
+        };
+        let p_base = s.rand.base(c, base);
+        let cfg = cfg.map(|c| RiskConfig {
+            phi: c.phi.max(p_base),
+            ..c
+        });
+        let mut a = admission_from(s, cfg, p_base);
+        if cfg.is_none() {
+            a.p_eff = p_base;
+        }
+        a.p_base = p_base;
+        a
+    }
+    #[derive(Clone, Copy, Debug)]
+    struct RiskConfig {
+        src: u32,
+        lo: f64,
+        hi: f64,
+        lo2: f64,
+        hi2: f64,
+        phi: f64,
+        eps: Option<f64>,
+        step: u32,
+        hold: Option<(f64, f64)>,
+    }
+    const RISK_CONFIG: RiskConfig = RiskConfig {
+        src: 4,
+        lo: 0.98,
+        hi: 1.02,
+        lo2: 0.5,
+        hi2: 0.7,
+        phi: 0.1,
+        eps: Some(0.002),
+        step: 2,
+        hold: Some((1., 10.)),
+    };
+    fn risk_config() -> Option<RiskConfig> {
+        Some(RISK_CONFIG)
+    }
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct RiskAdmission {
+        pub risk: f64,
+        pub p_eff: f64,
+        pub rate_over_anchor: f64,
+        pub queue_delay_us: f64,
+        pub qd_ref_us: f64,
+        pub mode: char,
+        pub p_base: f64,
+    }
+    fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
+        let ratio = if s.anchor == 0 {
+            0.
+        } else {
+            s.rate as f64 / s.anchor as f64
+        };
+        let ramp = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0., 1.);
+        let cc = if s.anchor == 0 {
+            1.
+        } else {
+            ramp(ratio, c.lo, c.hi)
+        };
+        let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
+        let queue = if s.qd_ref_ns == 0 {
+            cc
+        } else {
+            ramp(qd as f64 / s.qd_ref_ns as f64, c.lo2, c.hi2)
+        };
+        match c.src {
+            1 => cc,
+            2 => queue,
+            3 => cc.max(queue),
+            4 => cc.min(queue),
+            _ => unreachable!(),
+        }
+    }
+    fn update_latch(s: &mut RiskSnapshot, cfg: Option<RiskConfig>, now: u64) {
+        let Some(c) = cfg else { return };
+        let Some((h, m)) = c.hold else { return };
+        if let Some(start) = s.latch_ns {
+            let event = s.event_ns.filter(|&t| t > start);
+            let expired = s.smoothed_rtt_ns != 0
+                && match event {
+                    Some(t) => now.saturating_sub(t) as f64 >= h * s.smoothed_rtt_ns as f64,
+                    None => now.saturating_sub(start) as f64 >= m * s.smoothed_rtt_ns as f64,
+                };
+            if expired {
+                s.latch_ns = None;
+            }
+        }
+        if s.latch_ns.is_none() && raw_risk(*s, c) >= 1. {
+            s.latch_ns = Some(now);
+        }
+    }
+    fn decision_risk(s: RiskSnapshot, c: RiskConfig, step: bool) -> f64 {
+        let raw = raw_risk(s, c);
+        if step {
+            if raw >= 1. || (c.hold.is_some() && s.latch_ns.is_some()) {
+                1.
+            } else {
+                0.
+            }
+        } else {
+            raw
+        }
+    }
+    fn admission_from(s: RiskSnapshot, cfg: Option<RiskConfig>, base: f64) -> RiskAdmission {
+        let ratio = if s.anchor == 0 {
+            0.
+        } else {
+            s.rate as f64 / s.anchor as f64
+        };
+        let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
+        let risk = cfg.map_or(0., |c| decision_risk(s, c, c.step == 1));
+        RiskAdmission {
+            p_base: 0.,
+            risk,
+            p_eff: cfg.map_or(0., |c| base + (c.phi - base) * risk),
+            rate_over_anchor: ratio,
+            queue_delay_us: qd as f64 / 1000.,
+            qd_ref_us: s.qd_ref_ns as f64 / 1000.,
+            mode: s.mode,
+        }
+    }
+    fn dup_config() -> bool {
+        true
+    }
+    pub(crate) fn duplicate_at_risk(enabled: bool, risk: f64) -> bool {
+        enabled && risk >= 1.
+    }
+    fn duplicate_from(s: RiskSnapshot, cfg: Option<RiskConfig>) -> bool {
+        cfg.is_some_and(|c| duplicate_at_risk(true, decision_risk(s, c, c.step != 0)))
+    }
+    pub(crate) fn duplicate_now(state: &RiskState) -> bool {
+        if !dup_config() {
+            return false;
+        }
+        let cfg = risk_config();
+        let mut s = state.0.lock().unwrap();
+        refresh_latch(&mut s);
+        duplicate_from(*s, cfg)
+    }
+    pub(crate) fn risk_admission(state: &RiskState) -> RiskAdmission {
+        let cfg = risk_config();
+        let rand = rand_config();
+        let base = if cfg.is_some() || rand.is_some() {
+            tv_override().unwrap().0
+        } else {
+            0.
+        };
+        let mut s = state.0.lock().unwrap();
+        refresh_latch(&mut s);
+        let a = rand_admission_from(*s, cfg, base, rand);
+        if rand.is_some() {
+            s.rand.p_base = a.p_base;
+        }
+        a
+    }
+    fn tail_config() -> Option<f64> {
+        Some(3.)
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct TailPlan {
+        pub risk: f64,
+        pub k: u32,
+        pub added: u32,
+    }
+    fn tail_from(
+        k: u32,
+        remaining: u32,
+        selector: u32,
+        profile: &str,
+        mix_draw: u64,
+        s: RiskSnapshot,
+        rtt_ns: u64,
+        cfg: Option<RiskConfig>,
+        tail: Option<f64>,
+        root_base: f64,
+    ) -> Result<TailPlan, String> {
+        let Some(t) = tail else {
+            return Ok(TailPlan::default());
+        };
+        let c = cfg.ok_or("tail requires risk")?;
+        if k > MAX_TAIL_PLAN_K
+            || !t.is_finite()
+            || t <= 0.
+            || !root_base.is_finite()
+            || !(0. ..1.).contains(&root_base)
+        {
+            return Err("unsupported tail exposure/root base".into());
+        }
+        let a = if root_base > 0. {
+            admission_from(
+                s,
+                Some(RiskConfig {
+                    phi: c.phi.max(root_base),
+                    ..c
+                }),
+                root_base,
+            )
+        } else {
+            admission_from(s, Some(c), tv_override().map_or(0.005, |o| o.0))
+        };
+        let kt = ((s.rate as f64 / 1_000_000.) * (rtt_ns as f64 / 1e9) * t)
+            .ceil()
+            .min(k as f64) as u32;
+        let tail_draw = draw(mix_draw ^ 0x5441494c5f525356);
+        let reserve = if kt == 0 {
+            0
+        } else if kt <= MAX_PLAN_K {
+            plan_for_risk(kt, selector, profile, tail_draw, a, Some(c))?.proactive
+        } else {
+            plan_with_policy_max(
+                kt,
+                selector,
+                profile,
+                tail_draw,
+                Some((a.p_eff, c.eps)),
+                tv_override(),
+                MAX_TAIL_PLAN_K,
+            )?
+            .proactive
+        };
+        Ok(TailPlan {
+            risk: a.risk,
+            k: kt,
+            added: reserve.saturating_sub(remaining),
+        })
+    }
+    pub(crate) fn tail_plan(
+        state: &RiskState,
+        k: u32,
+        remaining: u32,
+        selector: u32,
+        mix_draw: u64,
+        root_base: f64,
+    ) -> Result<TailPlan, String> {
+        let tail = tail_config();
+        if tail.is_none() {
+            return Ok(TailPlan::default());
+        }
+        let mut s = state.0.lock().unwrap();
+        refresh_latch(&mut s);
+        let rtt = s.smoothed_rtt_ns;
+        tail_from(
+            k,
+            remaining,
+            selector,
+            configuration().0,
+            mix_draw,
+            *s,
+            rtt,
+            risk_config(),
+            tail,
+            root_base,
+        )
+    }
+    pub fn configuration() -> (&'static str, f64, f64, u64) {
+        CONFIG
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Plan {
+        pub k: u32,
+        pub proactive: u32,
+        pub lower: u32,
+        pub upper: u32,
+        pub upper_probability: f64,
+        pub mix_threshold: u64,
+        pub mix_draw: u64,
+    }
+    pub fn draw(sequence: u64) -> u64 {
+        let mut z = MIX_SEED.wrapping_add(sequence.wrapping_mul(0x9e3779b97f4a7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn delivery(k: u32, r: u32, p: f64) -> f64 {
+        let n = k + r;
+        let mode = (((n + 1) as f64 * p).floor() as u32).min(n);
+        let mut total = 1.;
+        let mut good = if mode <= r { 1. } else { 0. };
+        let mut mass = 1.;
+        for i in (1..=mode).rev() {
+            mass *= i as f64 / (n - i + 1) as f64 * (1. - p) / p;
+            total += mass;
+            if i - 1 <= r {
+                good += mass;
+            }
+        }
+        mass = 1.;
+        for i in mode..n {
+            mass *= (n - i) as f64 / (i + 1) as f64 * p / (1. - p);
+            total += mass;
+            if i + 1 <= r {
+                good += mass;
+            }
+        }
+        (good / total).clamp(0., 1.)
+    }
+    fn tail_delivery(k: u32, r: u32, p: f64) -> (f64, u32) {
+        let n = k + r;
+        let mode = (((n + 1) as f64 * p).floor() as u32).min(n);
+        let mut total = 1.;
+        let mut good = if mode <= r { 1. } else { 0. };
+        let mut terms = 1;
+        let mut mass = 1.;
+        let mut i = mode;
+        while i > 0 {
+            let q = i as f64 / (n - i + 1) as f64 * (1. - p) / p;
+            if q < 1. && mass * q / (1. - q) <= f64::EPSILON * 0.25 * total {
+                break;
+            }
+            mass *= q;
+            i -= 1;
+            terms += 1;
+            total += mass;
+            if i <= r {
+                good += mass;
+            }
+        }
+        mass = 1.;
+        i = mode;
+        while i < n {
+            let q = (n - i) as f64 / (i + 1) as f64 * p / (1. - p);
+            if q < 1. && mass * q / (1. - q) <= f64::EPSILON * 0.25 * total {
+                break;
+            }
+            mass *= q;
+            i += 1;
+            terms += 1;
+            total += mass;
+            if i <= r {
+                good += mass;
+            }
+        }
+        ((good / total).clamp(0., 1.), terms)
+    }
+    pub fn frozen_plan(k: u32, selector: u32, profile: &str, mix_draw: u64) -> Result<Plan, String> {
+        plan_with_loss(k, selector, profile, mix_draw, None)
+    }
+    pub(crate) fn plan_at_admission(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        mix_draw: u64,
+        a: RiskAdmission,
+    ) -> Result<Plan, String> {
+        if risk_config().is_none() && rand_enabled() {
+            return plan_with_loss(k, selector, profile, mix_draw, Some((a.p_eff, None)));
+        }
+        plan_for_risk(k, selector, profile, mix_draw, a, risk_config())
+    }
+    fn plan_for_risk(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        mix_draw: u64,
+        a: RiskAdmission,
+        cfg: Option<RiskConfig>,
+    ) -> Result<Plan, String> {
+        plan_with_loss(
+            k,
+            selector,
+            profile,
+            mix_draw,
+            cfg.map(|c| (a.p_eff, c.eps)),
+        )
+    }
+    fn validate_unit_extent(offset: u32, len: u32, total: u32) -> Result<(), String> {
+        if len == 0 || total == 0 || offset.checked_add(len).is_none_or(|end| end > total) {
+            return Err("invalid immutable unit extent".into());
+        }
         Ok(())
     }
-    pub(crate) fn recover(&mut self) -> Option<Vec<u8>> {
-        match self {
-            Self::Originals { output, remaining: 0, .. } => Some(std::mem::take(output)),
-            Self::Native(decoder) => decoder.recover(),
-            _ => None,
+    pub(crate) fn plan_at_unit_admission(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        root_draw: u64,
+        a: RiskAdmission,
+        unit_offset: u32,
+        unit_len: u32,
+        root_total: u32,
+    ) -> Result<Plan, String> {
+        validate_unit_extent(unit_offset, unit_len, root_total)?;
+        if unit_len == root_total {
+            return plan_at_admission(k, selector, profile, root_draw, a);
+        }
+        let loss = risk_config()
+            .map(|c| (a.p_eff, c.eps))
+            .or_else(|| rand_config().map(|_| (a.p_eff, None)));
+        let loss = unit_loss(
+            profile,
+            loss,
+            unit_offset,
+            unit_len,
+            root_total,
+            tv_override(),
+        )?;
+        let mix_draw = draw(root_draw ^ (0x554e495400000000 | u64::from(unit_offset)));
+        plan_with_loss(k, selector, profile, mix_draw, Some(loss))
+    }
+    pub(crate) fn adaptive_unit_packet_upper(
+        k: u32,
+        profile: &str,
+        a: RiskAdmission,
+        root_total: u32,
+    ) -> Result<u32, String> {
+        if k == 0 || k > MAX_PLAN_K {
+            return Err("unsupported frozen target K/selector".into());
+        }
+        let loss = risk_config()
+            .map(|c| (a.p_eff, c.eps))
+            .or_else(|| rand_config().map(|_| (a.p_eff, None)));
+        let (p, epsilon) = unit_loss(
+            profile,
+            loss,
+            0,
+            crate::stp::ADAPTIVE_MIN_UNIT_LEN as u32,
+            root_total,
+            tv_override(),
+        )?;
+        let epsilon = epsilon.ok_or("missing unit epsilon")?;
+        let upper = reserve_upper(|r| delivery(k, r, p), epsilon, MAX_PLAN_K)?;
+        k.checked_add(upper)
+            .ok_or_else(|| "unit packet bound overflow".into())
+    }
+    fn reserve_upper(cdf: impl Fn(u32) -> f64, target: f64, max_k: u32) -> Result<u32, String> {
+        let good = |r| 1. - cdf(r) <= target;
+        let mut hi = 0;
+        if !good(0) {
+            hi = 1;
+            while !good(hi) {
+                hi = hi
+                    .checked_mul(2)
+                    .filter(|v| *v <= max_k)
+                    .ok_or("unbounded frozen reserve")?;
+            }
+            let mut lo = 0;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if good(mid) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+        }
+        Ok(hi)
+    }
+    fn policy_parameters(
+        profile: &str,
+        policy: Option<(f64, f64, f64)>,
+    ) -> Result<(f64, f64, f64), String> {
+        match (policy, profile) {
+            (Some(o), _) => Ok(o),
+            (None, "g4") => Ok((0.04354000000000002, 333.33333333333337, 1.)),
+            (None, "b20r20") => Ok((0.005739999999999967, 33.333333333333336, 1.)),
+            _ => Err("unknown frozen profile".into()),
         }
     }
-}
-pub fn decode_message_blocks(
-    layout: MessageLayout,
-    rx: std::sync::mpsc::Receiver<(u32, Vec<u8>)>,
-    _ingress_bytes: usize,
-) -> Option<Vec<u8>> {
-    let mut decoder = MessageDecoder::with_layout(layout)?;
-    while let Ok((id, block)) = rx.recv() {
-        match decoder.add(id, &block) {
-            Ok(DecodeStatus::Done) => return decoder.recover(),
-            Err(DecodeError::Failed(_)) => return None,
-            _ => {}
+    fn unit_loss(
+        profile: &str,
+        loss: Option<(f64, Option<f64>)>,
+        offset: u32,
+        len: u32,
+        total: u32,
+        policy: Option<(f64, f64, f64)>,
+    ) -> Result<(f64, Option<f64>), String> {
+        validate_unit_extent(offset, len, total)?;
+        let (base, h, e) = policy_parameters(profile, policy)?;
+        let p = loss.map_or(base, |v| v.0);
+        if !p.is_finite()
+            || p <= 0.
+            || p >= 1.
+            || !h.is_finite()
+            || h <= 0.
+            || !e.is_finite()
+            || e <= 0.
+        {
+            return Err("invalid unit admission loss/policy".into());
         }
+        let root_k = adaptive_root_source_upper(total as usize);
+        let root_epsilon = loss
+            .and_then(|v| v.1)
+            .unwrap_or_else(|| p / (1. + (root_k as f64 / h).powf(e)));
+        let epsilon = root_epsilon * (len as f64 / total as f64);
+        if !root_epsilon.is_finite()
+            || root_epsilon <= 0.
+            || root_epsilon > 1.
+            || !epsilon.is_finite()
+            || epsilon <= 0.
+            || epsilon > 1.
+        {
+            return Err("invalid unit admission epsilon".into());
+        }
+        Ok((p, Some(epsilon)))
     }
-    None
+    fn plan_with_loss(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        mix_draw: u64,
+        loss: Option<(f64, Option<f64>)>,
+    ) -> Result<Plan, String> {
+        plan_with_policy(k, selector, profile, mix_draw, loss, tv_override())
+    }
+    fn plan_with_policy(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        mix_draw: u64,
+        loss: Option<(f64, Option<f64>)>,
+        policy: Option<(f64, f64, f64)>,
+    ) -> Result<Plan, String> {
+        plan_with_policy_max(k, selector, profile, mix_draw, loss, policy, MAX_PLAN_K)
+    }
+    fn plan_with_policy_max(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        mix_draw: u64,
+        loss: Option<(f64, Option<f64>)>,
+        policy: Option<(f64, f64, f64)>,
+        max_k: u32,
+    ) -> Result<Plan, String> {
+        if max_k > MAX_TAIL_PLAN_K || k == 0 || k > max_k || !(1..=2).contains(&selector) {
+            return Err("unsupported frozen target K/selector".into());
+        }
+        let (base, h, e) = policy_parameters(profile, policy)?;
+        let p = loss.map_or(base, |v| v.0);
+        if !p.is_finite() || p <= 0. || p >= 1. {
+            return Err("invalid admission design loss".into());
+        }
+        let target = loss
+            .and_then(|v| v.1)
+            .unwrap_or_else(|| p / (1. + (k as f64 / h).powf(e)));
+        if !target.is_finite() || target <= 0. || target > 1. || (max_k > MAX_PLAN_K && target == 1.) {
+            return Err("invalid admission epsilon".into());
+        }
+        let cdf = |r| {
+            if k <= MAX_PLAN_K {
+                delivery(k, r, p)
+            } else {
+                tail_delivery(k, r, p).0
+            }
+        };
+        let hi = reserve_upper(&cdf, target, max_k)?;
+        let lo = hi.saturating_sub(1);
+        let dlo = cdf(lo);
+        let dhi = cdf(hi);
+        let w = if dhi > dlo {
+            ((1. - target - dlo) / (dhi - dlo)).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let threshold = (w * 18446744073709551616.).floor() as u64;
+        let proactive = if selector == 1 || w == 1. || mix_draw < threshold {
+            hi
+        } else {
+            lo
+        };
+        Ok(Plan {
+            k,
+            proactive,
+            lower: lo,
+            upper: hi,
+            upper_probability: w,
+            mix_threshold: threshold,
+            mix_draw,
+        })
+    }
+    pub(crate) fn active() -> bool {
+        true
+    }
 }

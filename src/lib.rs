@@ -16,28 +16,25 @@
 )]
 #![allow(deprecated)]
 mod crypto;
-mod encoding;
-mod ship;
-mod startup;
 mod wirehair;
 #[doc(hidden)]
 pub mod blake3 {
     pub use ::blake3::*;
 }
-pub mod ack;
-pub mod fec;
-pub mod fec_adapt;
-pub mod helpers;
-mod mtu_recovery;
-pub mod lockfree;
+#[path = "fec.rs"]
+mod fec_modules;
+#[path = "lockfree.rs"]
+mod lockfree_modules;
 pub mod native_sockets;
-mod platform;
-pub mod port;
-pub mod pump;
-#[doc(hidden)]
-pub mod random;
-pub mod receive_memory;
-mod ring;
-pub mod sequence;
 pub mod stp;
-pub mod target_validation;
+mod wire;
+pub use crypto::helpers;
+#[doc(hidden)]
+pub use crypto::random;
+pub use fec_modules::{fec, fec_adapt, target_validation};
+pub use lockfree_modules::{lockfree, port, pump};
+use lockfree_modules::ring;
+use native_sockets::platform;
+use stp::congestion::{ship, startup};
+pub use wire::{ack, receive_memory, sequence};
+use wire::{encoding, mtu_recovery};
