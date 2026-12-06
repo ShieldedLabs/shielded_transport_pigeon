@@ -62,12 +62,12 @@ fn local_service_late_call_and_app_overlap_are_one_curve_pause() {
     local_service_obligation(&mut s, T, 1, true, 0);
     update_app_limit(&mut s, T + 2_000_000, false);
     service_connection(&mut s, T + 5_000_000, 2, T + 5_000_000);
-    assert_eq!(s.stats.cc_local_service_paused_ns, 4_850_000);
+    assert_eq!(s.stats.cc_local_service_paused_ns, 5_000_000 - SERVICE_LATE_GRACE_NS);
     assert_eq!(s.stats.cc_local_service_late_entries, 1);
     assert_eq!(s.stats.cc_local_service_reasons, LOCAL_SERVICE_LATE_CALL);
-    assert_eq!(s.app_limit_time_offset, 150_000);
+    assert_eq!(s.app_limit_time_offset, SERVICE_LATE_GRACE_NS);
     update_app_limit(&mut s, T + 6_000_000, true);
-    assert_eq!(s.congestion_event_time_ns, T + 5_850_000);
+    assert_eq!(s.congestion_event_time_ns, T + 5_000_000 + 1_000_000 - SERVICE_LATE_GRACE_NS);
 }
 #[test]
 fn local_service_startup_keeps_serviced_ack_time_not_zero_or_wall_time() {
@@ -152,7 +152,7 @@ fn local_service_snapshot_does_not_double_account_outstanding_plan() {
     let assessed = s.stats;
     assert!(assessed.cc_local_service_limited);
     assert_eq!(assessed.cc_local_service_observed_ns, T + 5_000_000);
-    assert_eq!(assessed.cc_local_service_paused_ns, 4_850_000);
+    assert_eq!(assessed.cc_local_service_paused_ns, 5_000_000 - SERVICE_LATE_GRACE_NS);
     local_service_obligation(&mut s, T + 5_000_000, 2, false, 0);
     let snapshot = s.stats; // reads/new plans cannot manufacture or erase an assessment
     assert!(snapshot.cc_local_service_limited);

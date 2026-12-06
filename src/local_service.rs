@@ -1,6 +1,7 @@
 //! Scheduling evidence from forfeited eligible pacing time. Never changes pacing.
 use super::*;
-const SERVICE_LATE_GRACE_NS: u64 = 150_000;
+/// A pass is late only beyond the active-retry sleep it was scheduled with.
+pub(super) const SERVICE_LATE_GRACE_NS: u64 = ACTIVE_RETRY_NS;
 pub const LOCAL_SERVICE_LATE_CALL: u64 = 4;
 pub const LOCAL_SERVICE_WORK: u64 = 1;
 #[derive(Debug, Default)]

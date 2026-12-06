@@ -2303,9 +2303,14 @@ fn rate_mul_div(rate: u64, multiplier: u64, divisor: u64) -> u64 {
 fn send_interval_ns(rate_upps: u64) -> u64 {
     (1_000_000_000_000_000 / rate_upps.max(1)).max(1)
 }
+/// How long a pump with active transfer work sleeps before it checks again.
+/// Shorter sleeps on cloud VMs (observed on DigitalOcean below ~200 us) trigger
+/// hypervisor stalls of tens of milliseconds; 500 us bounds the added burst to
+/// about 15 packets at 30k pps and the added ACK latency to 0.5 ms.
+pub(crate) const ACTIVE_RETRY_NS: u64 = 500_000;
 fn next_service_deadline(now: u64, due: u64) -> u64 {
     if due <= now {
-        now.saturating_add(150_000)
+        now.saturating_add(ACTIVE_RETRY_NS)
     } else {
         due
     }
@@ -11930,7 +11935,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         conn.unreliable_send_buffer.has_unsent_data(),
                                     ) {
                                         active_retry = true;
-                                        include(now.saturating_add(150_000));
+                                        include(now.saturating_add(ACTIVE_RETRY_NS));
                                     } else {
                                         include(parked_send_deadline(c, now, &cc));
                                     }
@@ -11986,7 +11991,7 @@ pub(crate) fn new_reference_pump_with_options(
                         if active_retry {
                             active_wait = Some(
                                 std::time::Instant::now()
-                                    + std::time::Duration::from_nanos(150_000),
+                                    + std::time::Duration::from_nanos(ACTIVE_RETRY_NS),
                             );
                             wake_hint = active_wait;
                         } else if !thread_inner.has_request() {
