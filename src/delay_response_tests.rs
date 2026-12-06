@@ -21,6 +21,9 @@ fn connection(rtt_ms: u64) -> ConnectionStateConnected {
     s.RTT_mean = (rtt_ms * 10) as u16;
     s.ack_pace_estimate = 100;
     s.last_ack_received_time = T0;
+    // A bulk sender: data always waiting, so probes are not held back by the busy gate.
+    s.delay.busy = true;
+    s.delay.busy_frac = 1.0;
     s
 }
 /// A sampled probe ending at `now` with the post-drain minimum `post`, the smoothed RTT before it 400 ms.
@@ -73,7 +76,7 @@ fn flight_is_what_the_rate_sends_in_the_bound_plus_ack_pace() {
 
 #[test]
 fn minimum_is_the_lowest_sample_and_stays_fresh_near_it() {
-    let mut d = DelayResponse::default();
+    let mut d = DelayResponse { busy: true, busy_frac: 1.0, ..Default::default() };
     d.sample(0, T0, false);
     assert_eq!((d.min_rtt_ns, d.interval_ns), (0, 0));
     d.sample(30 * MS, T0, false);
@@ -97,7 +100,7 @@ fn minimum_is_the_lowest_sample_and_stays_fresh_near_it() {
 #[test]
 fn startup_replaces_a_minimum_from_before_a_long_quiet_time() {
     // The handshake measured 20 ms. Keepalive samples above M neither replace it nor keep it fresh.
-    let mut d = DelayResponse::default();
+    let mut d = DelayResponse { busy: true, busy_frac: 1.0, ..Default::default() };
     d.sample(20 * MS, T0, true);
     d.sample(90 * MS, T0 + 4 * S, true);
     d.sample(90 * MS, T0 + 8 * S - 1, true);
@@ -111,12 +114,12 @@ fn startup_replaces_a_minimum_from_before_a_long_quiet_time() {
     d.sample(80 * MS, T0 + 9 * S, true);
     assert_eq!((d.min_rtt_ns, d.fresh_ns), (80 * MS, T0 + 9 * S));
     // After startup a stale M waits for the drain probe.
-    let mut d = DelayResponse::default();
+    let mut d = DelayResponse { busy: true, busy_frac: 1.0, ..Default::default() };
     d.sample(20 * MS, T0, false);
     d.sample(90 * MS, T0 + 8 * S, false);
     assert_eq!((d.min_rtt_ns, d.fresh_ns), (20 * MS, T0));
     // A running probe's sample is the probe's, in startup too.
-    let mut d = DelayResponse::default();
+    let mut d = DelayResponse { busy: true, busy_frac: 1.0, ..Default::default() };
     d.sample(20 * MS, T0, true);
     d.probe = Probe::Sampling;
     d.probe_drained_ns = T0 + 8 * S;
@@ -155,18 +158,18 @@ fn drain_probe_refreshes_a_stale_minimum() {
     assert_eq!(s.delay.probe, Probe::Idle);
     // The probe holds the flight to 4 packets until it has drained to that ...
     let mut now = T0 + 8 * S;
-    assert_eq!(s.allowed_flight(now, RATE), DRAIN_FLIGHT);
+    assert_eq!(s.allowed_flight(now, RATE), s.delay.probe_cap);
     assert_eq!(
         (s.delay.probe, s.delay.probe_pre_rtt_ns),
         (Probe::Draining, 60 * MS)
     );
     now += 30 * MS;
-    assert_eq!(s.allowed_flight(now, RATE), DRAIN_FLIGHT);
+    assert_eq!(s.allowed_flight(now, RATE), s.delay.probe_cap);
     assert_eq!(s.delay.probe, Probe::Draining);
     s.packets_in_flight = 4;
     now += 30 * MS;
     let drained = now;
-    assert_eq!(s.allowed_flight(now, RATE), DRAIN_FLIGHT);
+    assert_eq!(s.allowed_flight(now, RATE), s.delay.probe_cap);
     assert_eq!(
         (s.delay.probe, s.delay.probe_drained_ns),
         (Probe::Sampling, drained)
@@ -244,6 +247,8 @@ fn drain_probe_phases_end_at_their_deadlines() {
 fn flat_drain_moves_the_minimum_to_the_path_delay() {
     // M = 100 ms: B = 175 ms, OCCUPIED above 2 x (175 + 10) = 370 ms.
     let solo = || DelayResponse {
+        busy: true,
+        busy_frac: 1.0,
         min_rtt_ns: 100 * MS,
         interval_ns: PROBE_INTERVAL_MIN_NS,
         ack_pace_ns: 10 * MS,
@@ -317,6 +322,8 @@ fn cubic_window_matches_hand_computed_values() {
 fn probe_verdicts_switch_regimes_after_two_in_a_row() {
     use Regime::{Compete, Solo};
     let mut d = DelayResponse {
+        busy: true,
+        busy_frac: 1.0,
         min_rtt_ns: 20 * MS,
         interval_ns: PROBE_INTERVAL_MIN_NS,
         ack_pace_ns: 10 * MS,
@@ -390,6 +397,8 @@ fn probe_verdicts_switch_regimes_after_two_in_a_row() {
 #[test]
 fn second_verdict_within_a_second_does_not_switch() {
     let mut d = DelayResponse {
+        busy: true,
+        busy_frac: 1.0,
         min_rtt_ns: 20 * MS,
         interval_ns: PROBE_INTERVAL_MIN_NS,
         ..Default::default()
@@ -407,6 +416,8 @@ fn second_verdict_within_a_second_does_not_switch() {
     assert_eq!(probe(&mut d, 21 * S, occupied).0, Regime::Compete);
     // The scheduled probe is due at its time whatever the samples say.
     let mut d = DelayResponse {
+        busy: true,
+        busy_frac: 1.0,
         min_rtt_ns: 20 * MS,
         interval_ns: PROBE_INTERVAL_MIN_NS,
         fresh_ns: 21 * S,
@@ -420,6 +431,8 @@ fn second_verdict_within_a_second_does_not_switch() {
 #[test]
 fn early_probe_needs_a_sustained_high_rtt_while_flight_gated() {
     let mut d = DelayResponse {
+        busy: true,
+        busy_frac: 1.0,
         min_rtt_ns: 20 * MS,
         interval_ns: PROBE_INTERVAL_MIN_NS,
         fresh_ns: 100 * S,
@@ -456,7 +469,7 @@ fn pass(s: &mut ConnectionStateConnected, now: &mut u64, gated: bool) -> Probe {
     *now += 100 * MS;
     s.last_ack_received_time = *now;
     s.allowed_flight(*now, RATE);
-    s.delay.pass_end(gated);
+    s.delay.pass_end(gated, gated);
     s.delay.probe
 }
 
@@ -486,7 +499,7 @@ fn send_passes_account_flight_gated_time_and_ack_stalls() {
         now += 100 * MS;
         s.last_ack_received_time = now - 251 * MS;
         s.allowed_flight(now, RATE);
-        s.delay.pass_end(true);
+        s.delay.pass_end(true, true);
         assert_eq!(
             (s.delay.probe, s.delay.high_since_ns),
             (Probe::Idle, 0),
@@ -701,6 +714,8 @@ fn regime_changes_reach_the_rate_controller_at_the_next_send_pass() {
 #[test]
 fn outage_resume_keeps_the_regime_and_drops_pending_verdicts() {
     let mut d = DelayResponse {
+        busy: true,
+        busy_frac: 1.0,
         min_rtt_ns: 20 * MS,
         interval_ns: PROBE_INTERVAL_MIN_NS,
         ..Default::default()
