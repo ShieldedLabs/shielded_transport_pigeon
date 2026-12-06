@@ -1561,6 +1561,23 @@ than event_guard_rtts × RTT after the previous accepted event):
 
 On a loss or ECN event the next recovery starts at beta = 0.8.
 
+**Spurious loss events** (frozen parameter, `loss_undo`). A delay spike or
+reordering can hold packets back for longer than the loss detectors wait:
+they are judged lost and acknowledged afterwards. A loss event whose packets
+all turn out so is undone. From the first loss counted towards the event on,
+every packet the detectors have judged, declared lost by the loss timeout or
+found as an ACK hole, must have been acknowledged; packets still in flight
+and not yet judged do not hold the undo back. The undo restores the anchor,
+the event class, the evidence guard and, in COMPETE, the Cubic window from
+before the event. The curve resumes at the age it had at the event, entered
+on the curve of the current RTT as for an RTT change, so the time spent cut
+earns no growth. Because the guard is restored, losses of the same burst
+that prove real after the undo count towards a new event. Only the most
+recent loss event can be undone, and only within 4 RTT (the RTT at the
+event) of it: a later accepted loss or CE event, an outage, a regime or TU
+change, or any other restart of the rate state ends it. The loss event that
+ends startup is not undone. `cc_loss_events_undone` counts the undos.
+
 **Loss anchor cap** (frozen parameters, `ack_capacity`). The send rate can
 stand above what the path delivers for as long as a queue takes to fill, so
 the anchor of an accepted loss event is at most the sender's *acknowledged
@@ -1599,7 +1616,8 @@ ACK/RX/lifecycle work and the existing pacing credit/debt/grants remain live.
 
 The congestion evidence guard uses a separate physical event timestamp, set at
 connection creation and reset on initial anchoring, RTT seed installation, the
-first startup congestion exit, accepted loss/CE events, and outage resumption.
+first startup congestion exit, accepted loss/CE events, and outage resumption;
+the undo of a spurious loss event puts back the timestamp from before it.
 Application-idle pauses, RTT reanchors and local-service curve slides MUST NOT
 move it. A pre-pause send can still cause a genuine cut. Its curve-age
 reconstruction remains a saturating lower-bound approximation, bounded by

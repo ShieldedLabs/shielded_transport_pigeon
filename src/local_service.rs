@@ -15,6 +15,8 @@ pub(super) struct LocalService {
 impl ConnectionStateConnected {
     pub(super) fn reset_local_guard(&mut self, now: u64) {
         self.loss_guard_ns = now;
+        // The rate state restarts here: a loss event before it can no longer be undone.
+        self.loss_undo.event = None;
         self.local_service.shift_ns = 0;
         self.local_service.due_ns = None;
         self.local_service.accounted_ns = 0;

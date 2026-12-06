@@ -6088,6 +6088,7 @@ pub struct ConnectionStateConnected {
     startup: crate::startup::Startup,
     delay: DelayResponse,
     regrowth: Regrowth,
+    loss_undo: LossUndo,
     ack_capacity: AckCapacity,
     pub send_time_band: [u64; 1024],
     pub send_time_band_head_index: u64,
@@ -6328,6 +6329,7 @@ pub fn new_connection_state_connected(
         ),
         delay: DelayResponse::default(),
         regrowth: Regrowth::default(),
+        loss_undo: LossUndo::default(),
         ack_capacity: AckCapacity::default(),
         send_time_band: [0; 1024],
         send_time_band_head_index: 0,
@@ -6477,6 +6479,8 @@ pub struct ConnectionStats {
     pub cc_compete: bool,
     pub cc_drain_probes: u64,
     pub cc_regime_switches: u64,
+    /// Loss events undone because every packet judged lost was acknowledged after all.
+    pub cc_loss_events_undone: u64,
     /// First usable RTT and delivered-work clock of startup (zero before the first seed).
     pub startup_rtt_ns: u64,
     pub startup_active_time_ns: u64,
@@ -10204,6 +10208,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.delivery_allowance(),
                                         );
                                         state.startup_delivered(timestamp_ns, delivered_network_bytes);
+                                        state.loss_undo_check(timestamp_ns, &cc);
                                         if data_ack_progress {
                                             let before = state.congestion_event_time_ns;
                                             let context = loss_trace.as_ref().map(|_| {
@@ -13338,6 +13343,7 @@ fn apply_loss_congestion(
     if let Some(capacity) = state.ack_capacity.capacity_upps() {
         discovered = discovered.min(capacity);
     }
+    let undo = state.loss_undo_event(current_time_now_ns, cc);
     state.delay.loss_event(current_time_now_ns);
     state.regrowth.loss_event();
     // In COMPETE the event cuts the Cubic window instead; the rate recorded below is the rate at the event.
@@ -13347,6 +13353,7 @@ fn apply_loss_congestion(
     state.congestion_event_rate_upps = congestion_discovery_rate(state, discovered, max_pps);
     state.congestion_event_time_ns = current_time_now_ns;
     state.reset_local_guard(current_time_now_ns);
+    state.loss_undo.event = undo;
     state.app_limit_time_offset = 0;
     state.loss_count_in_window = 0;
     state.cc_startup_done = true;
@@ -13389,7 +13396,11 @@ fn count_congestion_signal(
             > state
                 .guard_time_ns()
                 .saturating_add((rtt_ns as f64 * cc.event_guard_rtts) as u64);
-    count_congestion_loss(&mut state.loss_count_in_window, eligible, cc.loss_threshold)
+    let trigger = count_congestion_loss(&mut state.loss_count_in_window, eligible, cc.loss_threshold);
+    if eligible {
+        state.loss_undo_signal(seq);
+    }
+    trigger
 }
 fn count_congestion_loss(count: &mut u64, eligible: bool, threshold: u64) -> bool {
     if !eligible {
@@ -13449,6 +13460,9 @@ use delay_response::*;
 #[path = "regrowth.rs"]
 mod regrowth;
 use regrowth::*;
+#[path = "loss_undo.rs"]
+mod loss_undo;
+use loss_undo::*;
 #[path = "ack_capacity.rs"]
 mod ack_capacity;
 use ack_capacity::*;

@@ -148,6 +148,15 @@ pub(super) struct DelayResponse {
     drain_probes: u64,
     regime_switches: u64,
 }
+/// The part of the delay response a loss event changes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DelayLossState {
+    regime: Regime,
+    last_loss_event_ns: u64,
+    cubic_wmax: f64,
+    cubic_k_s: f64,
+    cubic_epoch_ns: u64,
+}
 impl DelayResponse {
     /// Every delay-corrected RTT sample. M is the lowest sample since the last drain probe; a probe's samples
     /// are those of packets sent after the flight drained. `startup` is whether startup is still active.
@@ -365,6 +374,35 @@ impl DelayResponse {
     }
     pub(super) fn loss_event(&mut self, now: u64) {
         self.last_loss_event_ns = now;
+    }
+    /// What a loss event changes here (`loss_event`, `compete_event`), kept to undo the event (loss_undo.rs).
+    pub(super) fn loss_state(&self) -> DelayLossState {
+        DelayLossState {
+            regime: self.regime,
+            last_loss_event_ns: self.last_loss_event_ns,
+            cubic_wmax: self.cubic_wmax,
+            cubic_k_s: self.cubic_k_s,
+            cubic_epoch_ns: self.cubic_epoch_ns,
+        }
+    }
+    /// Puts back the state from before the loss event at `event_ns`. False, and nothing changed, if the regime
+    /// changed since: the rate in force is then no longer what the event cut.
+    pub(super) fn undo_loss_event(&mut self, saved: DelayLossState, event_ns: u64, now: u64) -> bool {
+        if self.regime != saved.regime {
+            return false;
+        }
+        self.last_loss_event_ns = saved.last_loss_event_ns;
+        if saved.regime == Regime::Compete {
+            // The Cubic window resumes where it stood at the event: the time spent cut does not grow it.
+            self.cubic_wmax = saved.cubic_wmax;
+            self.cubic_k_s = saved.cubic_k_s;
+            self.cubic_epoch_ns = match saved.cubic_epoch_ns {
+                0 => 0,
+                epoch => epoch.saturating_add(now.saturating_sub(event_ns)).min(now).max(1),
+            };
+            self.cubic_pass_ns = now;
+        }
+        true
     }
     /// End of a send pass: whether data is left waiting on the flight limit.
     pub(super) fn pass_end(&mut self, flight_gated: bool) {
