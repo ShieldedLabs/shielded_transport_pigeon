@@ -59,6 +59,8 @@ const CUBIC_BETA: f64 = 0.7;
 const CUBIC_ALPHA: f64 = 0.53;
 
 /// The delay bound B in ns for a minimum RTT of `min_rtt_ns`.
+/// How long the RTT floor holds without a lower sample (a route change that lengthens the path).
+const FLOOR_AGE_NS: u64 = 600_000_000_000;
 fn bound_ns(min_rtt_ns: u64) -> u64 {
     (min_rtt_ns.saturating_mul(BOUND_MIN_RTT_PCT) / 100).saturating_add(BOUND_SLACK_NS)
 }
@@ -99,6 +101,12 @@ pub(super) struct DelayResponse {
     min_rtt_ns: u64,
     /// When a sample last stood within MIN_RTT_FRESH_NS of M.
     fresh_ns: u64,
+    /// The lowest RTT sample in FLOOR_AGE_NS, which only a lower sample moves. A competitor's queue is judged
+    /// against it: M itself may be raised (a stale M at startup, a flat probe) to a queue another flow keeps
+    /// full, and judged against that queue the queue would never look occupied.
+    floor_rtt_ns: u64,
+    /// When the floor was set.
+    floor_ns: u64,
     probe: Probe,
     /// Smoothed RTT when the running probe started.
     probe_pre_rtt_ns: u64,
@@ -164,6 +172,13 @@ impl DelayResponse {
         if sample == 0 {
             return;
         }
+        if self.floor_rtt_ns == 0
+            || sample <= self.floor_rtt_ns
+            || now.saturating_sub(self.floor_ns) >= FLOOR_AGE_NS
+        {
+            self.floor_rtt_ns = sample;
+            self.floor_ns = now;
+        }
         if self.interval_ns == 0 {
             self.interval_ns = PROBE_INTERVAL_MIN_NS;
             self.fresh_ns = now;
@@ -211,7 +226,7 @@ impl DelayResponse {
             self.high_since_ns = 0;
             return scheduled;
         }
-        let bound = bound_ns(self.min_rtt_ns);
+        let bound = bound_ns(self.floor_rtt_ns.max(1).min(self.min_rtt_ns.max(1)));
         // The ack-pace term is capped at B: at a starved rate ack pace is the packet interval, hundreds of ms,
         // which would put this threshold above a competitor's full queue.
         if !steady
@@ -284,10 +299,11 @@ impl DelayResponse {
         let (post, pre, old) = (self.probe_post_ns, self.probe_pre_rtt_ns, self.min_rtt_ns);
         let bound = bound_ns(old);
         let empty = sampled && post <= bound;
+        let floor_bound = bound_ns(self.floor_rtt_ns.max(1).min(old.max(1)));
         let occupied = sampled
             && post
-                > bound
-                    .saturating_add(self.ack_pace_ns.min(bound))
+                > floor_bound
+                    .saturating_add(self.ack_pace_ns.min(floor_bound))
                     .saturating_mul(OCCUPIED_BOUNDS);
         let was = self.regime;
         self.probe = Probe::Idle;
