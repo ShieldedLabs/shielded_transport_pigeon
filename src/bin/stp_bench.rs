@@ -44,7 +44,7 @@
 //! unreliable channel does not retransmit: one lost UDP fragment loses the whole message, so a drained queue plus
 //! silence means lost. Control messages that are lost are simply asked for again.
 extern crate shielded_transport_pigeon as stp_core;
-#[path = "../../tests/support/pump_thread.rs"]
+#[path = "support/pump_thread.rs"]
 mod pump_thread;
 use pump_thread::*;
 use rand::seq::SliceRandom;

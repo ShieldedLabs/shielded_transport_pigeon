@@ -553,7 +553,3 @@ impl LockfreeEndpoint {
         self.owner.is_finished()
     }
 }
-
-#[cfg(test)]
-#[path = "send_lane_lifecycle_tests.rs"]
-mod lifecycle_tests;

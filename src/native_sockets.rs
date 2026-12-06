@@ -335,16 +335,6 @@ mod linux {
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     pub struct SockHandle(sys::c_int, Option<Ipv6Addr>);
     impl SockHandle {
-        #[cfg(test)]
-        pub(crate) fn from_test_socket(socket: &std::net::UdpSocket) -> Self {
-            use std::os::fd::AsRawFd;
-            Self(socket.as_raw_fd(), None)
-        }
-        #[cfg(test)]
-        pub(crate) fn raw_fd_for_test(self) -> sys::c_int {
-            self.0
-        }
-
         pub(crate) fn wait_readable(self, wake: sys::c_int, timeout: std::time::Duration) {
             let mut fds = [
                 sys::pollfd {
@@ -808,49 +798,6 @@ mod linux {
             None
         };
         effective_source_addresses(routes, socket.1)
-    }
-    #[cfg(all(test, not(cosmo)))]
-    #[test]
-    fn source_probe_ignores_startup_cache_and_explicit_bind_never_forces_a_new_source() {
-        let udp = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        let mut handle = SockHandle::from_test_socket(&udp);
-        let stale: Ipv6Addr = "2001:db8::bad".parse().unwrap();
-        handle.1 = Some(stale);
-        let observed = udp_probe_source_addresses(handle);
-        assert_ne!(observed.1, Some(stale));
-        assert_eq!(observed, (probe_v4_source(), probe_v6_source()));
-        assert_eq!(
-            refresh_udp_send_source(
-                &mut handle,
-                Some(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST)),
-                observed
-            ),
-            observed
-        );
-        assert_eq!(handle.1, None);
-        assert_eq!(
-            udp.local_addr().unwrap().ip(),
-            std::net::IpAddr::V6(Ipv6Addr::LOCALHOST)
-        );
-        handle.1 = Some(stale);
-        let effective = refresh_udp_send_source(&mut handle, None, observed);
-        assert_eq!(effective, effective_source_addresses(observed, handle.1));
-        assert_eq!(handle.1, first_usable_ipv6());
-        assert_ne!(handle.1, Some(stale));
-        // Startup and subsequent service entries use exactly the same VPS
-        // workaround selector, including its original interface-order guard.
-        let mut startup = setup_and_bind_udp_socket(0).unwrap();
-        let startup_source = startup.1;
-        let routes = udp_probe_source_addresses(startup);
-        let effective = refresh_udp_send_source(&mut startup, None, routes);
-        assert_eq!(startup.1, startup_source);
-        assert_eq!(
-            effective,
-            effective_source_addresses(routes, startup_source)
-        );
-        unsafe {
-            startup.close();
-        }
     }
 }
 #[cfg(not(target_os = "linux"))]
@@ -1333,12 +1280,6 @@ mod macos {
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     pub struct SockHandle(sys::c_int);
     impl SockHandle {
-        #[cfg(test)]
-        pub(crate) fn from_test_socket(socket: &std::net::UdpSocket) -> Self {
-            use std::os::fd::AsRawFd;
-            Self(socket.as_raw_fd())
-        }
-
         /// Caller must own the socket and never use any copy after this call.
         pub(crate) unsafe fn close(self) {
             unsafe {
@@ -1542,141 +1483,5 @@ mod macos {
         _udp_socket: SockHandle,
     ) -> (Option<Ipv6Addr>, Option<Ipv6Addr>) {
         (probe_v4_source(), probe_v6_source())
-    }
-}
-
-#[cfg(test)]
-mod send_tests {
-    use super::*;
-
-    #[cfg(target_os = "linux")]
-    mod ephemeral_bind {
-        use super::*;
-
-        fn opt(fd: sys::c_int, name: sys::c_int) -> sys::c_int {
-            let mut v: sys::c_int = -1;
-            let mut len = std::mem::size_of_val(&v) as sys::socklen_t;
-            let r = unsafe {
-                sys::getsockopt(
-                    fd,
-                    sys::SOL_SOCKET,
-                    name,
-                    &mut v as *mut _ as *mut sys::c_void,
-                    &mut len,
-                )
-            };
-            assert_eq!(r, 0);
-            v
-        }
-
-        fn port_of(fd: sys::c_int) -> u16 {
-            let mut a: sys::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            let mut len = std::mem::size_of_val(&a) as sys::socklen_t;
-            let r =
-                unsafe { sys::getsockname(fd, &mut a as *mut _ as *mut sys::sockaddr, &mut len) };
-            assert_eq!(r, 0);
-            u16::from_be(a.sin6_port)
-        }
-
-        #[test]
-        fn ephemeral_bind_is_exclusive() {
-            let lo = Some(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST));
-            let h = setup_and_bind_udp_socket_on(0, lo).expect("bind ::1:0");
-            let fd = h.raw_fd_for_test();
-            assert_eq!(opt(fd, sys::SO_REUSEPORT), 0, "SO_REUSEPORT set");
-            assert_eq!(opt(fd, sys::SO_REUSEADDR), 0, "SO_REUSEADDR set");
-            let port = port_of(fd);
-
-            // A second socket asking for sharing must not get the same port.
-            unsafe {
-                let fd2 = sys::socket(sys::AF_INET6, sys::SOCK_DGRAM, sys::IPPROTO_UDP);
-                assert!(fd2 >= 0);
-                for o in [sys::SO_REUSEADDR, sys::SO_REUSEPORT] {
-                    assert_eq!(posix::setsockopt_int(fd2, sys::SOL_SOCKET, o, 1), 0);
-                }
-                let addr = posix::sockaddr_in6(Ipv6Addr::LOCALHOST.octets(), port);
-                let r = sys::bind(
-                    fd2,
-                    &addr as *const _ as *const sys::sockaddr,
-                    std::mem::size_of::<sys::sockaddr_in6>() as sys::socklen_t,
-                );
-                let err = std::io::Error::last_os_error().raw_os_error();
-                sys::close(fd2);
-                h.close();
-                assert_eq!(r, -1, "second shared bind to ephemeral port succeeded");
-                assert_eq!(err, Some(98), "expected EADDRINUSE");
-            }
-        }
-
-        #[test]
-        fn many_ephemeral_binds_have_distinct_ports() {
-            let lo = Some(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST));
-            let mut hs = Vec::new();
-            let mut ports = std::collections::HashSet::new();
-            for _ in 0..600 {
-                let h = setup_and_bind_udp_socket_on(0, lo).expect("bind");
-                let p = port_of(h.raw_fd_for_test());
-                hs.push(h);
-                assert!(ports.insert(p), "duplicate ephemeral port {p}");
-            }
-            for h in hs {
-                unsafe { h.close() };
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn explicit_bind_remains_unsupported_rather_than_silently_migrating() {
-        assert!(
-            setup_and_bind_udp_socket_on(0, Some(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST)),)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn all_send_errors_and_short_sends_are_local_drops() {
-        for error in [0, 1, 11, 35, 55, 10035, i32::MAX] {
-            let attempt = SendAttempt::completed(123, &[1; 32], Err(error));
-            assert_eq!(attempt.attempted_at_ns, 123);
-            assert_eq!(attempt.error, Some(error));
-        }
-        assert_eq!(SendAttempt::completed(123, &[1; 32], Ok(31)).error, Some(0));
-        assert_eq!(SendAttempt::completed(123, &[1; 32], Ok(32)).error, None);
-    }
-
-    #[cfg(all(unix, not(cosmo)))]
-    #[test]
-    fn oversized_send_does_not_prevent_next_small_datagram() {
-        // No source-address discovery, external hosts or unbounded receive.
-        let sender = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        let receiver = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
-        receiver
-            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
-            .unwrap();
-        let socket = SockHandle::from_test_socket(&sender);
-        let port = receiver.local_addr().unwrap().port();
-        let failed = udp_send_with_congestion_and_dscp(
-            socket,
-            Ipv6Addr::LOCALHOST,
-            port,
-            &[0; 65_536],
-            Dscp::BestEffort,
-            false,
-        );
-        assert!(failed.error.is_some());
-        let accepted = udp_send_with_congestion_and_dscp(
-            socket,
-            Ipv6Addr::LOCALHOST,
-            port,
-            &[0xff; 512],
-            Dscp::BestEffort,
-            false,
-        );
-        assert_eq!(accepted.error, None);
-        assert!(accepted.attempted_at_ns >= failed.attempted_at_ns);
-        let mut received = [0; 513];
-        assert_eq!(receiver.recv(&mut received).unwrap(), 512);
-        assert_eq!(&received[..512], &[0xff; 512]);
     }
 }

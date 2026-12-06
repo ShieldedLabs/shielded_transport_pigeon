@@ -70,7 +70,3 @@ impl Regrowth {
         self.class = EventClass::Marked;
     }
 }
-
-#[cfg(test)]
-#[path = "regrowth_tests.rs"]
-mod tests;

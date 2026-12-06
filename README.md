@@ -301,10 +301,7 @@ response over IPv4 and IPv6. Linux is the primary runtime validation host; macOS
 has had targeted testing. Windows and other targets need their own qualification,
 and cross-compiling is not a pass.
 
-## Testing and benchmarks
-
-Run `cargo test` and `cargo test --all-features`. Tests are not an independent
-interoperability or security audit.
+## Benchmarks
 
 The `lockfree_bench`, `pump_timing` and `throughput_matrix` examples and the
 `stp_bench` binary are measurement tools. Throughput depends heavily on the

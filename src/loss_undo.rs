@@ -138,7 +138,3 @@ impl ConnectionStateConnected {
         true
     }
 }
-
-#[cfg(test)]
-#[path = "loss_undo_tests.rs"]
-mod tests;

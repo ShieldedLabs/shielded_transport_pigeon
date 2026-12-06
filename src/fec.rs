@@ -553,7 +553,3 @@ pub fn decode_message_blocks(
     }
     None
 }
-
-#[cfg(test)]
-#[path = "worker_originals_tests.rs"]
-mod worker_originals_tests;

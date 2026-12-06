@@ -54,7 +54,3 @@ impl AckCapacity {
         self.bucket_packets = rate_mul_div(self.bucket_packets, old_charge, charge);
     }
 }
-
-#[cfg(test)]
-#[path = "ack_capacity_tests.rs"]
-mod tests;

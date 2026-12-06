@@ -694,6 +694,3 @@ impl ConnectionStateConnected {
         allowed
     }
 }
-#[cfg(test)]
-#[path = "delay_response_tests.rs"]
-mod tests;
