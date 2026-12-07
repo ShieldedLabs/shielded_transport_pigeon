@@ -660,6 +660,185 @@ pub mod fec {
         }
         None
     }
+
+    #[cfg(test)]
+    mod encode_job_tests {
+        use super::*;
+        use crate::wirehair::{EncodeBudget, JobPoll};
+        use std::time::{Duration, Instant};
+
+        fn message(len: usize, seed: u64) -> Arc<Vec<u8>> {
+            let mut x = seed | 1;
+            Arc::new(
+                (0..len)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (x >> 32) as u8
+                    })
+                    .collect(),
+            )
+        }
+
+        /// Drives a job with a fresh `budget()` per call until it finishes; returns the
+        /// encoder and the number of calls.
+        fn build(
+            msg: &Arc<Vec<u8>>,
+            layout: MessageLayout,
+            mut budget: impl FnMut() -> EncodeBudget,
+        ) -> (MessageEncoder, usize) {
+            let mut job = MessageEncodeJob::new(msg.clone(), layout).expect("job");
+            let mut calls = 0;
+            loop {
+                calls += 1;
+                match job.run(&mut budget()) {
+                    JobPoll::Pending => assert!(calls < 50_000_000, "job does not progress"),
+                    JobPoll::Ready => return (job.finish().expect("finished encoder"), calls),
+                    JobPoll::Failed(r) => panic!("job failed: {r:?}"),
+                }
+            }
+        }
+
+        /// Asserts the incremental encoder equals the blocking reference: codec state,
+        /// recovery blocks and every symbol for ids `0..max(2k, k + 64)`.
+        fn assert_same(msg: &Arc<Vec<u8>>, layout: MessageLayout, mut job: MessageEncoder) {
+            let mut reference = encode_message_layout(msg.clone(), layout).expect("reference");
+            for (a, b) in reference.codecs().zip(job.codecs()) {
+                assert_eq!(a.testing_state(), b.testing_state(), "state len={} bb={}", layout.len, layout.block_bytes);
+                assert!(
+                    a.testing_recovery_blocks() == b.testing_recovery_blocks(),
+                    "recovery blocks len={} bb={}",
+                    layout.len,
+                    layout.block_bytes
+                );
+            }
+            assert_eq!(reference.codecs().count(), job.codecs().count());
+            let mut x = vec![0u8; layout.block_bytes];
+            let mut y = vec![0u8; layout.block_bytes];
+            let n = (2 * layout.k as u32).max(layout.k as u32 + 64);
+            for id in (0..n).chain([n + 1000, 0x00ff_ffff]) {
+                let a = reference.block_into(id, &mut x);
+                let b = job.block_into(id, &mut y);
+                assert_eq!(a, b, "id {id} len={} bb={}", layout.len, layout.block_bytes);
+                if let Some(a) = a {
+                    assert!(x[..a] == y[..a], "id {id} len={} bb={}", layout.len, layout.block_bytes);
+                }
+            }
+        }
+
+        fn check(len: usize, block_bytes: usize, budgets: &[u64]) {
+            let msg = message(len, (len * 31 + block_bytes) as u64);
+            let layout = MessageLayout::new(len, block_bytes).expect("layout");
+            for &steps in budgets {
+                let (enc, _) = build(&msg, layout, || EncodeBudget::steps(steps));
+                assert_same(&msg, layout, enc);
+            }
+        }
+
+        #[test]
+        fn incremental_encoder_matches_blocking_for_every_small_k() {
+            for k in 2..=300usize {
+                check(k * 7 - (k % 7).min(6), 7, &[1, 3]);
+            }
+        }
+
+        #[test]
+        fn incremental_encoder_matches_blocking_across_k_and_block_sizes() {
+            let ks = [255usize, 256, 257, 511, 512, 513, 777, 1000, 1024, 1500, 1748, 2000, 2400, 4096];
+            for bb in [1usize, 64, 333, 1200, 1400] {
+                for &k in &ks {
+                    if bb == 1 && k > 2000 {
+                        continue;
+                    }
+                    check(k * bb - (k % 5).min(bb - 1), bb, &[1, 17, u64::MAX]);
+                }
+            }
+            // Full 2 MiB segments at the STP block widths.
+            for bb in [1200usize, 1400, 1428] {
+                check(2 << 20, bb, &[1, 64, u64::MAX]);
+            }
+        }
+
+        #[test]
+        fn incremental_encoder_matches_blocking_for_multi_group_layouts() {
+            // Groups only exist past MAX_BLOCKS source blocks.
+            for (len, bb, limit) in [(70_000usize, 1usize, GROUP_MAX_BLOCKS), (200_001, 2, 20_000)] {
+                let msg = message(len, 7);
+                let layout = MessageLayout::with_group_limit(len, bb, limit).expect("layout");
+                assert!(layout.groups > 1);
+                for steps in [1, 50] {
+                    let (enc, _) = build(&msg, layout, || EncodeBudget::steps(steps));
+                    assert_same(&msg, layout, enc);
+                }
+            }
+        }
+
+        #[test]
+        fn incremental_encoder_matches_blocking_for_random_shapes_and_budgets() {
+            let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+            let mut next = |m: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % m
+            };
+            for _ in 0..150 {
+                let bb = 1 + next(1500) as usize;
+                let k = 2 + next(2200) as usize;
+                let len = (k * bb).saturating_sub(next(bb as u64) as usize).max(1);
+                let steps = 1 + next(40);
+                let Some(layout) = MessageLayout::new(len, bb) else { continue };
+                let msg = message(len, next(u64::MAX));
+                let (enc, _) = build(&msg, layout, || EncodeBudget::steps(steps));
+                assert_same(&msg, layout, enc);
+            }
+        }
+
+        #[test]
+        fn one_step_budget_runs_one_step_per_call() {
+            let len = 2 << 20;
+            let msg = message(len, 3);
+            let mut job = crate::wirehair::EncoderJob::new(
+                crate::wirehair::InputSource::Shared { data: msg.clone(), start: 0, len },
+                len as u64,
+                1200,
+                crate::wirehair::WireProfile::LegacyCurrent,
+            )
+            .expect("job");
+            let mut calls = 0u64;
+            while job.run(&mut EncodeBudget::steps(1)) == JobPoll::Pending {
+                calls += 1;
+                assert_eq!(job.steps_run(), calls);
+            }
+            assert!(calls > 100, "a 2 MiB encode takes many steps, got {calls}");
+        }
+
+        #[test]
+        fn time_budgeted_encoder_matches_blocking() {
+            let len = 2 << 20;
+            let msg = message(len, 9);
+            let layout = MessageLayout::new(len, 1200).expect("layout");
+            let (enc, calls) = build(&msg, layout, || {
+                EncodeBudget::until(Instant::now() + Duration::from_micros(50))
+            });
+            assert!(calls > 1);
+            assert_same(&msg, layout, enc);
+        }
+
+        #[test]
+        fn dropping_a_job_mid_encode_is_clean() {
+            let len = 2 << 20;
+            let msg = message(len, 5);
+            let layout = MessageLayout::new(len, 1200).expect("layout");
+            for steps in [0u64, 1, 10, 100, 500] {
+                let mut job = MessageEncodeJob::new(msg.clone(), layout).expect("job");
+                assert_eq!(job.run(&mut EncodeBudget::steps(steps)), JobPoll::Pending);
+                drop(job);
+            }
+            assert_eq!(Arc::strong_count(&msg), 1, "a dropped job holds no message reference");
+        }
+    }
 }
 
 pub mod fec_adapt {
