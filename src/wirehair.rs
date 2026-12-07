@@ -702,7 +702,10 @@ pub mod gf256 {
     }
 }
 pub mod tools;
-pub use codec::{Codec, InputSource, Mode, WireProfile, WirehairResult, packet_fingerprint128};
+pub use codec::{
+    Codec, EncodeBudget, EncoderJob, InputSource, JobPoll, Mode, WireProfile, WirehairResult,
+    packet_fingerprint128,
+};
 use std::sync::Arc;
 pub const WIREHAIR_VERSION: i32 = 2;
 pub const WIREHAIR_LEGACY_PROFILE_PRE_FIXUP: u64 = 0xe1b9_f77f_1c90_f680;

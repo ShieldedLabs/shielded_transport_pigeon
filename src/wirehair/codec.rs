@@ -32,6 +32,8 @@
 use super::gf256;
 use super::tools::{self, PcgRandom, PeelRowIterator, PeelRowParameters, RowMixIterator};
 use std::sync::Arc;
+mod incremental;
+pub use incremental::{EncodeBudget, EncoderJob, JobPoll, STEP_BYTES};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum WirehairResult {
@@ -53,6 +55,16 @@ impl WirehairResult {
     }
 }
 use WirehairResult as R;
+/// Outcome of one bounded step of a resumable solver loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Paused with work left; call again.
+    More,
+    /// The loop finished.
+    Done,
+    /// The loop failed (the blocking variant would return false).
+    Fail,
+}
 const LIST_TERM: u16 = 0xffff;
 const MARK_TODO: u8 = 0;
 const MARK_PEEL: u8 = 1;
@@ -351,6 +363,9 @@ impl InputSource {
     }
 }
 pub struct Codec {
+    /// Target lengths of the workspace vectors while a lazily allocated workspace is still
+    /// being zero-filled by `fill_workspace_step` (see `allocate_workspace_with`).
+    lazy_workspace: Option<[usize; 8]>,
     memory_limit: u64,
     testing_allocation_failure_countdown: i64,
     block_bytes: usize,
@@ -590,10 +605,23 @@ impl Codec {
         self.peel_avalanche_on_solve(column_i, row_i)
     }
     fn greedy_peeling(&mut self) -> bool {
+        self.greedy_peeling_begin();
+        loop {
+            match self.greedy_peeling_step() {
+                Step::More => {}
+                Step::Done => return true,
+                Step::Fail => return false,
+            }
+        }
+    }
+    fn greedy_peeling_begin(&mut self) {
         self.defer_head_columns = LIST_TERM;
         self.defer_count = 0;
+    }
+    /// One iteration of greedy peeling: defer the best remaining column and avalanche it.
+    fn greedy_peeling_step(&mut self) -> Step {
         let block_count = self.block_count as usize;
-        loop {
+        {
             let mut best_column_i = LIST_TERM;
             let mut best_w2_refs: u32 = 0;
             let mut best_row_count: u32 = 0;
@@ -612,7 +640,7 @@ impl Codec {
                 }
             }
             if best_column_i == LIST_TERM {
-                break;
+                return Step::Done;
             }
             {
                 let best_column = &mut self.peel_cols[best_column_i as usize];
@@ -622,10 +650,10 @@ impl Codec {
             self.defer_count = self.defer_count.wrapping_add(1);
             self.defer_head_columns = best_column_i;
             if !self.peel_avalanche_on_solve(best_column_i, LIST_TERM) {
-                return false;
+                return Step::Fail;
             }
         }
-        true
+        Step::More
     }
 }
 impl Codec {
@@ -679,12 +707,18 @@ impl Codec {
         }
     }
     fn peel_diagonal(&mut self) {
+        let mut peel_row_i = self.peel_head_rows;
+        while peel_row_i != LIST_TERM {
+            peel_row_i = self.peel_diagonal_row(peel_row_i);
+        }
+    }
+    /// Peels one row of the diagonal; returns the next row (`LIST_TERM` at the end).
+    fn peel_diagonal_row(&mut self, peel_row_i: u16) -> u16 {
         let bb = self.block_bytes;
         let pitch = self.ge_pitch;
         let final_bytes = self.input_final_bytes as usize;
         let last_row = self.block_count.wrapping_sub(1);
-        let mut peel_row_i = self.peel_head_rows;
-        while peel_row_i != LIST_TERM {
+        {
             let row = self.peel_rows[peel_row_i as usize];
             let peel_column_i = row.peel_column();
             self.add_mix_bits(peel_row_i, &row.params);
@@ -739,8 +773,8 @@ impl Codec {
                     }
                 }
             }
-            peel_row_i = self.peel_rows[peel_row_i as usize].next_row;
         }
+        self.peel_rows[peel_row_i as usize].next_row
     }
     fn copy_deferred_rows(&mut self) {
         let pitch = self.ge_pitch;
@@ -770,9 +804,21 @@ impl Codec {
             }
         }
     }
-    fn multiply_dense_rows(&mut self) {
+    fn dense_prng(&self) -> PcgRandom {
         let mut prng = PcgRandom::new();
         prng.seed(self.d_seed as u64, 0);
+        prng
+    }
+    fn multiply_dense_rows(&mut self) {
+        let mut prng = self.dense_prng();
+        let mut column_i = 0usize;
+        while column_i < self.block_count as usize {
+            column_i = self.multiply_dense_rows_group(&mut prng, column_i);
+        }
+    }
+    /// Mixes one group of `dense_count` columns into the dense rows; returns the next group's
+    /// first column. The last group also stores its running row in the scratch row.
+    fn multiply_dense_rows_group(&mut self, prng: &mut PcgRandom, mut column_i: usize) -> usize {
         let pitch = self.ge_pitch;
         let dense_count = self.dense_count as usize;
         let block_count = self.block_count as usize;
@@ -780,14 +826,13 @@ impl Codec {
         let mut bits = [0u16; CAT_MAX_DENSE_ROWS];
         let mut temp_buf = [0u64; MAX_GE_PITCH];
         let temp_row = &mut temp_buf[..pitch];
-        let mut column_i = 0usize;
-        while column_i < block_count {
+        {
             let mut max_x = dense_count;
             if column_i + dense_count > block_count {
                 max_x = block_count - column_i;
             }
-            tools::shuffle_deck16(&mut prng, &mut rows, dense_count as u32);
-            tools::shuffle_deck16(&mut prng, &mut bits, dense_count as u32);
+            tools::shuffle_deck16(prng, &mut rows, dense_count as u32);
+            tools::shuffle_deck16(prng, &mut bits, dense_count as u32);
             let set_count = (dense_count + 1) >> 1;
             temp_row.fill(0);
             for ii in 0..set_count {
@@ -800,7 +845,7 @@ impl Codec {
             xor_words(&mut self.ge_matrix[dst..dst + pitch], temp_row);
             let loop_count = dense_count >> 1;
             for count in [loop_count, loop_count - 1 + (dense_count & 1)] {
-                tools::shuffle_deck16(&mut prng, &mut bits, dense_count as u32);
+                tools::shuffle_deck16(prng, &mut bits, dense_count as u32);
                 for ii in 0..count {
                     let bit0 = bits[ii] as usize;
                     let bit1 = bits[set_count + ii] as usize;
@@ -813,8 +858,11 @@ impl Codec {
             }
             column_i += dense_count;
         }
-        let scratch = pitch * (self.defer_count as usize + dense_count);
-        self.ge_matrix[scratch..scratch + pitch].copy_from_slice(temp_row);
+        if column_i >= block_count {
+            let scratch = pitch * (self.defer_count as usize + dense_count);
+            self.ge_matrix[scratch..scratch + pitch].copy_from_slice(temp_row);
+        }
+        column_i
     }
     fn set_heavy_rows(&mut self) {
         let pitch = self.heavy_pitch;
@@ -890,12 +938,22 @@ impl Codec {
         xor_words(&mut dst[1..], &src[1..]);
     }
     fn triangle_non_heavy(&mut self) -> bool {
+        self.triangle_non_heavy_steps(usize::MAX) == Step::Done
+    }
+    /// Eliminates at most `max_pivots` light pivots, resuming at `next_pivot`. `More` means
+    /// it paused with `next_pivot` saved; `Fail` means no pivot was found (also saved).
+    fn triangle_non_heavy_steps(&mut self, max_pivots: usize) -> Step {
         let pivot_count = self.pivot_count as usize;
         let first_heavy_column = self.first_heavy_column as usize;
         let pitch = self.ge_pitch;
         let mut pivot_i = self.next_pivot as usize;
         let mut ge_mask = 1u64 << (pivot_i & 63);
+        let stop = pivot_i.saturating_add(max_pivots);
         while pivot_i < first_heavy_column {
+            if pivot_i >= stop {
+                self.next_pivot = pivot_i as u32;
+                return Step::More;
+            }
             let word_offset = pivot_i >> 6;
             let mut found = false;
             for pivot_j in pivot_i..pivot_count {
@@ -918,20 +976,27 @@ impl Codec {
             }
             if !found {
                 self.next_pivot = pivot_i as u32;
-                return false;
+                return Step::Fail;
             }
             ge_mask = rol64(ge_mask, 1);
             pivot_i += 1;
         }
         self.next_pivot = pivot_i as u32;
         self.insert_heavy_rows();
-        true
+        Step::Done
     }
     fn triangle(&mut self) -> bool {
         let first_heavy_column = self.first_heavy_column as usize;
         if (self.next_pivot as usize) < first_heavy_column && !self.triangle_non_heavy() {
             return false;
         }
+        self.triangle_heavy_steps(usize::MAX) == Step::Done
+    }
+    /// Eliminates at most `max_pivots` pivots from `next_pivot` on, once the light pivots are
+    /// done. A pause (`More`) saves `next_pivot` and `first_heavy_pivot` like a failure does;
+    /// success leaves both untouched, as the blocking `triangle` always has.
+    fn triangle_heavy_steps(&mut self, max_pivots: usize) -> Step {
+        let first_heavy_column = self.first_heavy_column as usize;
         let pivot_count = self.pivot_count as usize;
         let column_count = self.defer_count as usize + self.mix_count as usize;
         let first_heavy_row = self.defer_count as usize + self.dense_count as usize;
@@ -941,7 +1006,13 @@ impl Codec {
         let heavy_columns = self.heavy_columns as usize;
         let mut ge_mask = 1u64 << (self.next_pivot & 63);
         let mut pivot_i = self.next_pivot as usize;
+        let stop = pivot_i.saturating_add(max_pivots);
         while pivot_i < column_count {
+            if pivot_i >= stop {
+                self.next_pivot = pivot_i as u32;
+                self.first_heavy_pivot = first_heavy_pivot as u32;
+                return Step::More;
+            }
             let heavy_col_i = pivot_i - first_heavy_column;
             let word_offset = pivot_i >> 6;
             let mut found = false;
@@ -1048,22 +1119,29 @@ impl Codec {
             if !found {
                 self.next_pivot = pivot_i as u32;
                 self.first_heavy_pivot = first_heavy_pivot as u32;
-                return false;
+                return Step::Fail;
             }
             pivot_i += 1;
             ge_mask = rol64(ge_mask, 1);
         }
-        true
+        Step::Done
     }
 }
 impl Codec {
     fn initialize_column_values(&mut self) {
-        let bb = self.block_bytes;
-        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
         let column_count = self.defer_count.wrapping_add(self.mix_count);
-        let final_bytes = self.input_final_bytes as usize;
         let mut pivot_i: u16 = 0;
         while pivot_i < column_count {
+            pivot_i = self.initialize_column_value(pivot_i);
+        }
+        self.initialize_column_values_finish();
+    }
+    /// Initializes the value of one GE column (pivot `pivot_i`); returns the next pivot.
+    fn initialize_column_value(&mut self, mut pivot_i: u16) -> u16 {
+        let bb = self.block_bytes;
+        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
+        let final_bytes = self.input_final_bytes as usize;
+        {
             let dest_column_i = self.ge_col_map[pivot_i as usize];
             let ge_row_i = self.pivots[pivot_i as usize];
             assert!((dest_column_i as u32) < self.recovery_rows);
@@ -1074,7 +1152,7 @@ impl Codec {
             {
                 self.recovery_blocks[dest_off..dest_off + bb].fill(0);
                 self.ge_row_map[ge_row_i as usize] = dest_column_i;
-                continue;
+                return pivot_i;
             }
             let row_i = self.ge_row_map[ge_row_i as usize];
             let combo_off = bb * row_i as usize;
@@ -1112,7 +1190,12 @@ impl Codec {
                     .copy_from_slice(&input[combo_off..combo_off + bb]);
             }
         }
-        let mut pi = pivot_i as u32;
+        pivot_i
+    }
+    fn initialize_column_values_finish(&mut self) {
+        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
+        let column_count = self.defer_count.wrapping_add(self.mix_count);
+        let mut pi = column_count as u32;
         while pi < self.pivot_count {
             let ge_row_i = self.pivots[pi as usize];
             if ge_row_i < self.dense_count
@@ -1164,8 +1247,15 @@ impl Codec {
         bit < max_x && self.peel_cols[column_base + bit].mark == MARK_PEEL
     }
     fn multiply_dense_values(&mut self) {
-        let mut prng = PcgRandom::new();
-        prng.seed(self.d_seed as u64, 0);
+        let mut prng = self.dense_prng();
+        let mut column_i = 0usize;
+        while column_i < self.block_count as usize {
+            column_i = self.multiply_dense_values_group(&mut prng, column_i);
+        }
+    }
+    /// Adds one group of `dense_count` peeled column values into the dense rows' GE columns;
+    /// returns the next group's first column.
+    fn multiply_dense_values_group(&mut self, prng: &mut PcgRandom, mut column_i: usize) -> usize {
         let bb = self.block_bytes;
         let dense_count = self.dense_count as usize;
         let block_count = self.block_count as usize;
@@ -1173,14 +1263,13 @@ impl Codec {
         assert!((temp as u32) < self.recovery_rows);
         let mut rows = [0u16; CAT_MAX_DENSE_ROWS];
         let mut bits = [0u16; CAT_MAX_DENSE_ROWS];
-        let mut column_i = 0usize;
-        while column_i < block_count {
+        {
             let mut max_x = dense_count;
             if column_i + dense_count > block_count {
                 max_x = block_count - column_i;
             }
-            tools::shuffle_deck16(&mut prng, &mut rows, dense_count as u32);
-            tools::shuffle_deck16(&mut prng, &mut bits, dense_count as u32);
+            tools::shuffle_deck16(prng, &mut rows, dense_count as u32);
+            tools::shuffle_deck16(prng, &mut bits, dense_count as u32);
             let set_count = (dense_count + 1) >> 1;
             let mut row_idx = 0usize;
             let mut combo: Option<usize> = None;
@@ -1216,7 +1305,7 @@ impl Codec {
             row_idx += 1;
             let loop_count = dense_count >> 1;
             for count in [loop_count, loop_count - 1 + (dense_count & 1)] {
-                tools::shuffle_deck16(&mut prng, &mut bits, dense_count as u32);
+                tools::shuffle_deck16(prng, &mut bits, dense_count as u32);
                 for ii in 0..count {
                     let bit0 = bits[ii] as usize;
                     let bit1 = bits[set_count + ii] as usize;
@@ -1247,6 +1336,7 @@ impl Codec {
             }
             column_i += dense_count;
         }
+        column_i
     }
     fn gather_window_scratch(
         &self,
@@ -1316,91 +1406,125 @@ impl Codec {
         }
     }
     fn add_subdiagonal_values(&mut self) {
-        let bb = self.block_bytes;
-        let pitch = self.ge_pitch;
         let column_count = self.defer_count as u32 + self.mix_count as u32;
-        let mut pivot_i: u32 = 0;
-        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
-        let first_non_binary_row = first_heavy_row.wrapping_add(self.extra_count);
+        let mut cursor = self.add_subdiagonal_begin();
+        while self.add_subdiagonal_window(&mut cursor) {}
+        let mut ge_column_i = cursor.pivot_i + 1;
+        while ge_column_i < column_count {
+            self.add_subdiagonal_column(cursor.pivot_i, ge_column_i);
+            ge_column_i += 1;
+        }
+    }
+    fn add_subdiagonal_begin(&mut self) -> WindowCursor {
+        let column_count = self.defer_count as u32 + self.mix_count as u32;
+        let mut cursor = WindowCursor::new();
         if column_count >= CAT_UNDER_WIN_THRESH_5 {
-            let (mut w, mut next_check_i): (u32, u32) = if column_count >= CAT_UNDER_WIN_THRESH_7 {
+            let (w, next_check_i): (u32, u32) = if column_count >= CAT_UNDER_WIN_THRESH_7 {
                 (7, column_count - CAT_UNDER_WIN_THRESH_7)
             } else if column_count >= CAT_UNDER_WIN_THRESH_6 {
                 (6, column_count - CAT_UNDER_WIN_THRESH_6)
             } else {
                 (5, column_count - CAT_UNDER_WIN_THRESH_5)
             };
-            let mut win_lim: u32 = 1 << w;
-            let mut win_table = [0u32; CAT_WIN_TABLE_SIZE];
-            if self.gather_window_scratch(&mut win_table, win_lim) {
-                loop {
-                    let final_i = pivot_i + w - 1;
-                    let mut ge_mask = 1u64 << (pivot_i & 63);
-                    for src_pivot_i in pivot_i..final_i {
-                        let src = self.ge_col_map[src_pivot_i as usize] as usize;
-                        assert!((src as u32) < self.recovery_rows);
-                        let word = (src_pivot_i >> 6) as usize;
-                        for dest_pivot_i in src_pivot_i + 1..=final_i {
-                            let dest_row_i = self.pivots[dest_pivot_i as usize] as usize;
-                            if self.ge_matrix[word + pitch * dest_row_i] & ge_mask != 0 {
-                                let dest_col_i = self.ge_col_map[dest_pivot_i as usize] as usize;
-                                assert!((dest_col_i as u32) < self.recovery_rows);
-                                rb_add(&mut self.recovery_blocks, bb, dest_col_i, src);
-                            }
-                        }
-                        ge_mask = rol64(ge_mask, 1);
-                    }
-                    self.build_window_table(&mut win_table, pivot_i as usize, w);
-                    let first_word = (pivot_i >> 6) as usize;
-                    let shift0 = pivot_i & 63;
-                    let last_word = (final_i >> 6) as usize;
-                    for ge_below_i in final_i + 1..column_count {
-                        let ge_row_i = self.pivots[ge_below_i as usize];
-                        if ge_row_i >= first_non_binary_row {
-                            continue;
-                        }
-                        let off = first_word + pitch * ge_row_i as usize;
-                        let win_bits = if first_word == last_word {
-                            ((self.ge_matrix[off] >> shift0) as u32) & (win_lim - 1)
-                        } else {
-                            let shift1 = 64 - shift0;
-                            (((self.ge_matrix[off] >> shift0) as u32)
-                                | ((self.ge_matrix[off + 1] << shift1) as u32))
-                                & (win_lim - 1)
-                        };
-                        if win_bits != 0 {
-                            let dest = self.ge_col_map[ge_below_i as usize] as usize;
-                            rb_add(
-                                &mut self.recovery_blocks,
-                                bb,
-                                dest,
-                                win_table[win_bits as usize] as usize,
-                            );
-                        }
-                    }
-                    pivot_i += w;
-                    if pivot_i >= next_check_i {
-                        let remaining_columns = column_count - pivot_i;
-                        if remaining_columns >= CAT_UNDER_WIN_THRESH_6 {
-                            w = 6;
-                            next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_6;
-                        } else if remaining_columns >= CAT_UNDER_WIN_THRESH_5 {
-                            w = 5;
-                            next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_5;
-                        } else if remaining_columns >= CAT_UNDER_WIN_THRESH_4 {
-                            w = 4;
-                            next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_4;
-                        } else {
-                            break;
-                        }
-                        win_lim = 1 << w;
-                    }
+            cursor.w = w;
+            cursor.next_check_i = next_check_i;
+            cursor.win_lim = 1 << w;
+            cursor.active = self.gather_window_scratch(&mut cursor.win_table, cursor.win_lim);
+        }
+        cursor
+    }
+    /// Eliminates one window of `cursor.w` pivots below the diagonal; false once the windowed
+    /// part is over (`cursor.pivot_i` is then where the per-column tail starts).
+    fn add_subdiagonal_window(&mut self, cursor: &mut WindowCursor) -> bool {
+        if !cursor.active {
+            return false;
+        }
+        let bb = self.block_bytes;
+        let pitch = self.ge_pitch;
+        let column_count = self.defer_count as u32 + self.mix_count as u32;
+        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
+        let first_non_binary_row = first_heavy_row.wrapping_add(self.extra_count);
+        let WindowCursor {
+            pivot_i,
+            w,
+            next_check_i,
+            win_lim,
+            ..
+        } = cursor;
+        let win_table = &mut cursor.win_table;
+        let final_i = *pivot_i + *w - 1;
+        let mut ge_mask = 1u64 << (*pivot_i & 63);
+        for src_pivot_i in *pivot_i..final_i {
+            let src = self.ge_col_map[src_pivot_i as usize] as usize;
+            assert!((src as u32) < self.recovery_rows);
+            let word = (src_pivot_i >> 6) as usize;
+            for dest_pivot_i in src_pivot_i + 1..=final_i {
+                let dest_row_i = self.pivots[dest_pivot_i as usize] as usize;
+                if self.ge_matrix[word + pitch * dest_row_i] & ge_mask != 0 {
+                    let dest_col_i = self.ge_col_map[dest_pivot_i as usize] as usize;
+                    assert!((dest_col_i as u32) < self.recovery_rows);
+                    rb_add(&mut self.recovery_blocks, bb, dest_col_i, src);
                 }
             }
+            ge_mask = rol64(ge_mask, 1);
         }
+        self.build_window_table(win_table, *pivot_i as usize, *w);
+        let first_word = (*pivot_i >> 6) as usize;
+        let shift0 = *pivot_i & 63;
+        let last_word = (final_i >> 6) as usize;
+        for ge_below_i in final_i + 1..column_count {
+            let ge_row_i = self.pivots[ge_below_i as usize];
+            if ge_row_i >= first_non_binary_row {
+                continue;
+            }
+            let off = first_word + pitch * ge_row_i as usize;
+            let win_bits = if first_word == last_word {
+                ((self.ge_matrix[off] >> shift0) as u32) & (*win_lim - 1)
+            } else {
+                let shift1 = 64 - shift0;
+                (((self.ge_matrix[off] >> shift0) as u32)
+                    | ((self.ge_matrix[off + 1] << shift1) as u32))
+                    & (*win_lim - 1)
+            };
+            if win_bits != 0 {
+                let dest = self.ge_col_map[ge_below_i as usize] as usize;
+                rb_add(
+                    &mut self.recovery_blocks,
+                    bb,
+                    dest,
+                    win_table[win_bits as usize] as usize,
+                );
+            }
+        }
+        *pivot_i += *w;
+        if *pivot_i >= *next_check_i {
+            let remaining_columns = column_count - *pivot_i;
+            if remaining_columns >= CAT_UNDER_WIN_THRESH_6 {
+                *w = 6;
+                *next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_6;
+            } else if remaining_columns >= CAT_UNDER_WIN_THRESH_5 {
+                *w = 5;
+                *next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_5;
+            } else if remaining_columns >= CAT_UNDER_WIN_THRESH_4 {
+                *w = 4;
+                *next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_4;
+            } else {
+                cursor.active = false;
+                return false;
+            }
+            *win_lim = 1 << *w;
+        }
+        true
+    }
+    /// Eliminates below the diagonal for GE column `ge_column_i`, once the windows (which
+    /// ended at `pivot_i`) are done.
+    fn add_subdiagonal_column(&mut self, pivot_i: u32, ge_column_i: u32) {
+        let bb = self.block_bytes;
+        let pitch = self.ge_pitch;
+        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
         let fhc = self.first_heavy_column;
         let hpitch = self.heavy_pitch;
-        for ge_column_i in pivot_i + 1..column_count {
+        {
             let column_i = self.ge_col_map[ge_column_i as usize] as usize;
             let ge_row_i = self.pivots[ge_column_i as usize];
             assert!((column_i as u32) < self.recovery_rows);
@@ -1422,7 +1546,7 @@ impl Codec {
                     }
                 }
                 if heavy_row_i >= self.extra_count {
-                    continue;
+                    return;
                 }
                 if ge_limit > fhc {
                     ge_limit = fhc;
@@ -1438,6 +1562,30 @@ impl Codec {
                 }
                 ge_mask = rol64(ge_mask, 1);
             }
+        }
+    }
+}
+/// Position in the windowed elimination of `add_subdiagonal_values` or
+/// `back_substitute_above_diagonal`, kept between steps. `win_table` holds the scratch columns
+/// gathered once at the start, so it has to persist with the rest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowCursor {
+    pivot_i: u32,
+    w: u32,
+    next_check_i: u32,
+    win_lim: u32,
+    active: bool,
+    win_table: [u32; CAT_WIN_TABLE_SIZE],
+}
+impl WindowCursor {
+    fn new() -> Self {
+        WindowCursor {
+            pivot_i: 0,
+            w: 0,
+            next_check_i: 0,
+            win_lim: 0,
+            active: false,
+            win_table: [0; CAT_WIN_TABLE_SIZE],
         }
     }
 }
@@ -1495,153 +1643,182 @@ impl Codec {
         }
     }
     fn back_substitute_above_diagonal(&mut self) {
-        let bb = self.block_bytes;
-        let pitch = self.ge_pitch;
-        let pivot_count = self.defer_count as u32 + self.mix_count as u32;
-        let mut pivot_i: u32 = pivot_count - 1;
-        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
-        let first_heavy_column = self.first_heavy_column;
-        if pivot_i >= CAT_ABOVE_WIN_THRESH_5 {
-            let (mut w, mut next_check_i): (u32, u32) = if pivot_i >= CAT_ABOVE_WIN_THRESH_7 {
-                (7, CAT_ABOVE_WIN_THRESH_7)
-            } else if pivot_i >= CAT_ABOVE_WIN_THRESH_6 {
-                (6, CAT_ABOVE_WIN_THRESH_6)
-            } else {
-                (5, CAT_ABOVE_WIN_THRESH_5)
-            };
-            let mut win_lim: u32 = 1 << w;
-            let mut win_table = [0u32; CAT_WIN_TABLE_SIZE];
-            if self.gather_window_scratch(&mut win_table, win_lim) {
-                loop {
-                    let backsub_i = pivot_i - w + 1;
-                    let mut ge_mask = 1u64 << (pivot_i & 63);
-                    let mut src_pivot_i = pivot_i;
-                    while src_pivot_i > backsub_i {
-                        self.normalize_heavy_diagonal(src_pivot_i, first_heavy_row);
-                        for dest_pivot_i in backsub_i..src_pivot_i {
-                            self.backsub_one(src_pivot_i, dest_pivot_i, first_heavy_row, ge_mask);
-                        }
-                        ge_mask = ge_mask.rotate_right(1);
-                        src_pivot_i -= 1;
-                    }
-                    self.normalize_heavy_diagonal(backsub_i, first_heavy_row);
-                    self.build_window_table(&mut win_table, backsub_i as usize, w);
-                    if pivot_i >= first_heavy_column {
-                        for ge_above_i in 0..backsub_i {
-                            let ge_row_k = self.pivots[ge_above_i as usize];
-                            if ge_row_k < first_heavy_row {
-                                continue;
-                            }
-                            let dest = self.ge_col_map[ge_above_i as usize] as usize;
-                            assert!((dest as u32) < self.recovery_rows);
-                            let mut ge_column_j = backsub_i;
-                            if ge_column_j < first_heavy_column {
-                                let mut ge_mask2 = 1u64 << (ge_column_j & 63);
-                                let roff = pitch * ge_row_k as usize;
-                                while ge_column_j < first_heavy_column && ge_column_j <= pivot_i {
-                                    if self.ge_matrix[roff + (ge_column_j >> 6) as usize] & ge_mask2
-                                        != 0
-                                    {
-                                        let src = self.ge_col_map[ge_column_j as usize] as usize;
-                                        assert!((src as u32) < self.recovery_rows);
-                                        rb_add(&mut self.recovery_blocks, bb, dest, src);
-                                    }
-                                    ge_mask2 = rol64(ge_mask2, 1);
-                                    ge_column_j += 1;
-                                }
-                            }
-                            let heavy_row_i = (ge_row_k - first_heavy_row) as usize;
-                            while ge_column_j <= pivot_i {
-                                let code_value = self.heavy_at(
-                                    heavy_row_i,
-                                    (ge_column_j - first_heavy_column) as usize,
-                                );
-                                let col = ge_column_j;
-                                ge_column_j += 1;
-                                if code_value == 0 {
-                                    continue;
-                                }
-                                let src = self.ge_col_map[col as usize] as usize;
-                                assert!((src as u32) < self.recovery_rows);
-                                if code_value == 1 {
-                                    rb_add(&mut self.recovery_blocks, bb, dest, src);
-                                } else {
-                                    rb_muladd(&mut self.recovery_blocks, bb, dest, code_value, src);
-                                }
-                            }
-                        }
-                    }
-                    let window_row_limit: u32 = if pivot_i >= first_heavy_column {
-                        first_heavy_row as u32
-                    } else {
-                        0x10000
-                    };
-                    let first_word = (backsub_i >> 6) as usize;
-                    let shift0 = backsub_i & 63;
-                    let last_word = (pivot_i >> 6) as usize;
-                    for above_pivot_i in 0..backsub_i {
-                        let ge_row_k = self.pivots[above_pivot_i as usize] as u32;
-                        if ge_row_k >= window_row_limit {
-                            continue;
-                        }
-                        let off = first_word + pitch * ge_row_k as usize;
-                        let win_bits = if first_word == last_word {
-                            ((self.ge_matrix[off] >> shift0) as u32) & (win_lim - 1)
-                        } else {
-                            let shift1 = 64 - shift0;
-                            (((self.ge_matrix[off] >> shift0) as u32)
-                                | ((self.ge_matrix[off + 1] << shift1) as u32))
-                                & (win_lim - 1)
-                        };
-                        if win_bits != 0 {
-                            let dest = self.ge_col_map[above_pivot_i as usize] as usize;
-                            assert!((dest as u32) < self.recovery_rows);
-                            rb_add(
-                                &mut self.recovery_blocks,
-                                bb,
-                                dest,
-                                win_table[win_bits as usize] as usize,
-                            );
-                        }
-                    }
-                    pivot_i -= w;
-                    if pivot_i < next_check_i {
-                        if pivot_i >= CAT_ABOVE_WIN_THRESH_6 {
-                            w = 6;
-                            next_check_i = CAT_ABOVE_WIN_THRESH_6;
-                        } else if pivot_i >= CAT_ABOVE_WIN_THRESH_5 {
-                            w = 5;
-                            next_check_i = CAT_ABOVE_WIN_THRESH_5;
-                        } else if pivot_i >= CAT_ABOVE_WIN_THRESH_4 {
-                            w = 4;
-                            next_check_i = CAT_ABOVE_WIN_THRESH_4;
-                        } else {
-                            break;
-                        }
-                        win_lim = 1 << w;
-                    }
-                }
-            }
-        }
-        let mut ge_mask = 1u64 << (pivot_i & 63);
+        let mut cursor = self.back_substitute_begin();
+        while self.back_substitute_window(&mut cursor) {}
+        let mut pivot_i = cursor.pivot_i;
         loop {
-            self.normalize_heavy_diagonal(pivot_i, first_heavy_row);
-            for ge_up_i in 0..pivot_i {
-                self.backsub_one(pivot_i, ge_up_i, first_heavy_row, ge_mask);
-            }
+            self.back_substitute_pivot(pivot_i);
             if pivot_i == 0 {
                 break;
             }
             pivot_i -= 1;
+        }
+    }
+    fn back_substitute_begin(&mut self) -> WindowCursor {
+        let pivot_count = self.defer_count as u32 + self.mix_count as u32;
+        let mut cursor = WindowCursor::new();
+        cursor.pivot_i = pivot_count - 1;
+        if cursor.pivot_i >= CAT_ABOVE_WIN_THRESH_5 {
+            let (w, next_check_i): (u32, u32) = if cursor.pivot_i >= CAT_ABOVE_WIN_THRESH_7 {
+                (7, CAT_ABOVE_WIN_THRESH_7)
+            } else if cursor.pivot_i >= CAT_ABOVE_WIN_THRESH_6 {
+                (6, CAT_ABOVE_WIN_THRESH_6)
+            } else {
+                (5, CAT_ABOVE_WIN_THRESH_5)
+            };
+            cursor.w = w;
+            cursor.next_check_i = next_check_i;
+            cursor.win_lim = 1 << w;
+            cursor.active = self.gather_window_scratch(&mut cursor.win_table, cursor.win_lim);
+        }
+        cursor
+    }
+    /// Back-substitutes one window of `cursor.w` pivots, top of the window at
+    /// `cursor.pivot_i`; false once the windowed part is over (`cursor.pivot_i` is then the
+    /// pivot where the per-pivot tail starts, counting down to 0).
+    fn back_substitute_window(&mut self, cursor: &mut WindowCursor) -> bool {
+        if !cursor.active {
+            return false;
+        }
+        let bb = self.block_bytes;
+        let pitch = self.ge_pitch;
+        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
+        let first_heavy_column = self.first_heavy_column;
+        let WindowCursor {
+            pivot_i,
+            w,
+            next_check_i,
+            win_lim,
+            ..
+        } = cursor;
+        let win_table = &mut cursor.win_table;
+        let backsub_i = *pivot_i - *w + 1;
+        let mut ge_mask = 1u64 << (*pivot_i & 63);
+        let mut src_pivot_i = *pivot_i;
+        while src_pivot_i > backsub_i {
+            self.normalize_heavy_diagonal(src_pivot_i, first_heavy_row);
+            for dest_pivot_i in backsub_i..src_pivot_i {
+                self.backsub_one(src_pivot_i, dest_pivot_i, first_heavy_row, ge_mask);
+            }
             ge_mask = ge_mask.rotate_right(1);
+            src_pivot_i -= 1;
+        }
+        self.normalize_heavy_diagonal(backsub_i, first_heavy_row);
+        self.build_window_table(win_table, backsub_i as usize, *w);
+        if *pivot_i >= first_heavy_column {
+            for ge_above_i in 0..backsub_i {
+                let ge_row_k = self.pivots[ge_above_i as usize];
+                if ge_row_k < first_heavy_row {
+                    continue;
+                }
+                let dest = self.ge_col_map[ge_above_i as usize] as usize;
+                assert!((dest as u32) < self.recovery_rows);
+                let mut ge_column_j = backsub_i;
+                if ge_column_j < first_heavy_column {
+                    let mut ge_mask2 = 1u64 << (ge_column_j & 63);
+                    let roff = pitch * ge_row_k as usize;
+                    while ge_column_j < first_heavy_column && ge_column_j <= *pivot_i {
+                        if self.ge_matrix[roff + (ge_column_j >> 6) as usize] & ge_mask2 != 0 {
+                            let src = self.ge_col_map[ge_column_j as usize] as usize;
+                            assert!((src as u32) < self.recovery_rows);
+                            rb_add(&mut self.recovery_blocks, bb, dest, src);
+                        }
+                        ge_mask2 = rol64(ge_mask2, 1);
+                        ge_column_j += 1;
+                    }
+                }
+                let heavy_row_i = (ge_row_k - first_heavy_row) as usize;
+                while ge_column_j <= *pivot_i {
+                    let code_value =
+                        self.heavy_at(heavy_row_i, (ge_column_j - first_heavy_column) as usize);
+                    let col = ge_column_j;
+                    ge_column_j += 1;
+                    if code_value == 0 {
+                        continue;
+                    }
+                    let src = self.ge_col_map[col as usize] as usize;
+                    assert!((src as u32) < self.recovery_rows);
+                    if code_value == 1 {
+                        rb_add(&mut self.recovery_blocks, bb, dest, src);
+                    } else {
+                        rb_muladd(&mut self.recovery_blocks, bb, dest, code_value, src);
+                    }
+                }
+            }
+        }
+        let window_row_limit: u32 = if *pivot_i >= first_heavy_column {
+            first_heavy_row as u32
+        } else {
+            0x10000
+        };
+        let first_word = (backsub_i >> 6) as usize;
+        let shift0 = backsub_i & 63;
+        let last_word = (*pivot_i >> 6) as usize;
+        for above_pivot_i in 0..backsub_i {
+            let ge_row_k = self.pivots[above_pivot_i as usize] as u32;
+            if ge_row_k >= window_row_limit {
+                continue;
+            }
+            let off = first_word + pitch * ge_row_k as usize;
+            let win_bits = if first_word == last_word {
+                ((self.ge_matrix[off] >> shift0) as u32) & (*win_lim - 1)
+            } else {
+                let shift1 = 64 - shift0;
+                (((self.ge_matrix[off] >> shift0) as u32)
+                    | ((self.ge_matrix[off + 1] << shift1) as u32))
+                    & (*win_lim - 1)
+            };
+            if win_bits != 0 {
+                let dest = self.ge_col_map[above_pivot_i as usize] as usize;
+                assert!((dest as u32) < self.recovery_rows);
+                rb_add(
+                    &mut self.recovery_blocks,
+                    bb,
+                    dest,
+                    win_table[win_bits as usize] as usize,
+                );
+            }
+        }
+        *pivot_i -= *w;
+        if *pivot_i < *next_check_i {
+            if *pivot_i >= CAT_ABOVE_WIN_THRESH_6 {
+                *w = 6;
+                *next_check_i = CAT_ABOVE_WIN_THRESH_6;
+            } else if *pivot_i >= CAT_ABOVE_WIN_THRESH_5 {
+                *w = 5;
+                *next_check_i = CAT_ABOVE_WIN_THRESH_5;
+            } else if *pivot_i >= CAT_ABOVE_WIN_THRESH_4 {
+                *w = 4;
+                *next_check_i = CAT_ABOVE_WIN_THRESH_4;
+            } else {
+                cursor.active = false;
+                return false;
+            }
+            *win_lim = 1 << *w;
+        }
+        true
+    }
+    /// Back-substitutes pivot `pivot_i` into every pivot above it (the tail after the windows).
+    fn back_substitute_pivot(&mut self, pivot_i: u32) {
+        let first_heavy_row = self.defer_count.wrapping_add(self.dense_count);
+        let ge_mask = 1u64 << (pivot_i & 63);
+        self.normalize_heavy_diagonal(pivot_i, first_heavy_row);
+        for ge_up_i in 0..pivot_i {
+            self.backsub_one(pivot_i, ge_up_i, first_heavy_row, ge_mask);
         }
     }
     fn substitute(&mut self) {
+        let mut row_i = self.peel_head_rows;
+        while row_i != LIST_TERM {
+            row_i = self.substitute_row(row_i);
+        }
+    }
+    /// Computes the value of the column peeled by row `row_i`; returns the next peeled row.
+    fn substitute_row(&mut self, row_i: u16) -> u16 {
         let bb = self.block_bytes;
         let block_count = self.block_count as usize;
         let final_bytes = self.input_final_bytes as usize;
-        let mut row_i = self.peel_head_rows;
-        while row_i != LIST_TERM {
+        {
             let row = self.peel_rows[row_i as usize];
             let dest_column_i = row.peel_column();
             let dest = dest_column_i as usize;
@@ -1696,7 +1873,7 @@ impl Codec {
                     }
                 }
             }
-            row_i = row.next_row;
+            row.next_row
         }
     }
 }
@@ -2037,6 +2214,19 @@ fn try_zeroed<T: Clone + Default>(n: usize) -> Option<Vec<T>> {
     v.resize(n, T::default());
     Some(v)
 }
+fn try_reserved<T>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    Some(v)
+}
+/// Zero-extends `v` toward `n` elements, by at most `max_bytes` (at least one element);
+/// returns true once `v.len() == n`.
+fn grow_zeroed<T: Clone + Default>(v: &mut Vec<T>, n: usize, max_bytes: usize) -> bool {
+    let step = (max_bytes / std::mem::size_of::<T>().max(1)).max(1);
+    let len = n.min(v.len().saturating_add(step));
+    v.resize(len, T::default());
+    len == n
+}
 fn reuse_resize<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> bool {
     if n > v.capacity() {
         return false;
@@ -2086,6 +2276,7 @@ impl Codec {
             peel_avalanche: Vec::new(),
             peel_tail_rows: None,
             workspace_allocated: 0,
+            lazy_workspace: None,
             peel_head_rows: LIST_TERM,
             defer_head_columns: LIST_TERM,
             defer_head_rows: LIST_TERM,
@@ -2122,6 +2313,10 @@ impl Codec {
         self.mode == Mode::Decoder || self.mode == Mode::DecodeComplete
     }
     #[doc(hidden)]
+    #[cfg(test)]
+    pub(crate) fn testing_recovery_blocks(&self) -> &[u8] {
+        &self.recovery_blocks
+    }
     pub fn testing_state(&self) -> [u64; 18] {
         [
             self.input_allocated,
@@ -2273,6 +2468,13 @@ impl Codec {
         self.ge_allocated = 0;
     }
     fn allocate_workspace(&mut self) -> bool {
+        self.allocate_workspace_with(false)
+    }
+    /// Allocates the workspace. With `lazy`, a fresh workspace is only reserved: the vectors
+    /// stay empty until `fill_workspace_step` has zero-filled them and reset the columns, so
+    /// the allocation's page-touching cost can be spread over bounded steps.
+    fn allocate_workspace_with(&mut self, lazy: bool) -> bool {
+        self.lazy_workspace = None;
         let recovery_rows = self.block_count as u32 + self.mix_count as u32 + 1;
         let recovery_size_bytes = recovery_rows as u64 * self.block_bytes as u64;
         let peel_offset_bytes = (recovery_size_bytes + 7) & !7u64;
@@ -2320,6 +2522,49 @@ impl Codec {
         } else {
             self.workspace_allocated
         };
+        if lazy && fresh {
+            let lens = [
+                rb_len,
+                row_count as usize,
+                column_count as usize,
+                column_count as usize,
+                column_count as usize,
+                column_count as usize,
+                row_count as usize,
+                received_packet_slots as usize,
+            ];
+            match (
+                try_reserved(lens[0]),
+                try_reserved(lens[1]),
+                try_reserved(lens[2]),
+                try_reserved(lens[3]),
+                try_reserved(lens[4]),
+                try_reserved(lens[5]),
+                try_reserved(lens[6]),
+                try_reserved(lens[7]),
+            ) {
+                (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g), Some(h)) => {
+                    self.recovery_blocks = a;
+                    self.peel_rows = b;
+                    self.peel_cols = c;
+                    self.peel_col_refs = d;
+                    self.peel_avalanche = e;
+                    self.original_row = f;
+                    self.copied_original = g;
+                    self.received_packets = h;
+                }
+                _ => {
+                    self.free_workspace();
+                    return false;
+                }
+            }
+            self.workspace_allocated = charged;
+            self.received_packet_slots = received_packet_slots;
+            self.received_packet_count = 0;
+            self.recovery_rows = recovery_rows;
+            self.lazy_workspace = Some(lens);
+            return true;
+        }
         let (reused, ok) = reuse_or_allocate!(
             self,
             fresh,
@@ -2348,13 +2593,37 @@ impl Codec {
         self.received_packet_slots = received_packet_slots;
         self.received_packet_count = 0;
         self.recovery_rows = recovery_rows;
+        self.reset_workspace_columns();
+        true
+    }
+    /// Zero-fills at most `max_bytes` of a lazily allocated workspace; `Done` once it is
+    /// complete and its columns are reset, exactly as an eager `allocate_workspace` leaves it.
+    fn fill_workspace_step(&mut self, max_bytes: usize) -> Step {
+        let Some(lens) = self.lazy_workspace else {
+            return Step::Done;
+        };
+        let full = grow_zeroed(&mut self.recovery_blocks, lens[0], max_bytes)
+            && grow_zeroed(&mut self.peel_rows, lens[1], max_bytes)
+            && grow_zeroed(&mut self.peel_cols, lens[2], max_bytes)
+            && grow_zeroed(&mut self.peel_col_refs, lens[3], max_bytes)
+            && grow_zeroed(&mut self.peel_avalanche, lens[4], max_bytes)
+            && grow_zeroed(&mut self.original_row, lens[5], max_bytes)
+            && grow_zeroed(&mut self.copied_original, lens[6], max_bytes)
+            && grow_zeroed(&mut self.received_packets, lens[7], max_bytes);
+        if !full {
+            return Step::More;
+        }
+        self.lazy_workspace = None;
+        self.reset_workspace_columns();
+        Step::Done
+    }
+    fn reset_workspace_columns(&mut self) {
         for ii in 0..self.block_count as usize {
             self.peel_col_refs[ii].row_count = 0;
             self.peel_cols[ii].value = 0;
             self.peel_cols[ii].mark = MARK_TODO;
             self.original_row[ii] = LIST_TERM;
         }
-        true
     }
     fn free_workspace(&mut self) {
         self.recovery_blocks = Vec::new();
@@ -2488,6 +2757,16 @@ impl Codec {
 }
 impl Codec {
     pub fn initialize_encoder(&mut self, message_bytes: u64, block_bytes: u32) -> WirehairResult {
+        self.initialize_encoder_with(message_bytes, block_bytes, false)
+    }
+    /// `initialize_encoder`, with a lazily filled workspace when `lazy` (see
+    /// `allocate_workspace_with`); used by the incremental encoder job.
+    fn initialize_encoder_with(
+        &mut self,
+        message_bytes: u64,
+        block_bytes: u32,
+        lazy: bool,
+    ) -> WirehairResult {
         self.mode = Mode::Failed;
         let mut result = self.choose_matrix(message_bytes, block_bytes);
         if result == R::Success {
@@ -2503,7 +2782,7 @@ impl Codec {
             self.extra_count = 0;
             self.received_packet_limit = 0;
             self.original_out_of_order = false;
-            if !self.allocate_workspace() {
+            if !self.allocate_workspace_with(lazy) {
                 result = R::Oom;
             } else {
                 self.mode = Mode::Encoder;
@@ -2512,6 +2791,30 @@ impl Codec {
         result
     }
     pub fn encode_feed(&mut self, message: InputSource) -> WirehairResult {
+        let result = self.encode_feed_input(message);
+        if result != R::Success {
+            return result;
+        }
+        for id in 0..self.block_count {
+            if !self.opportunistic_peeling(id, id as u32) {
+                self.mode = Mode::Failed;
+                return R::BadPeelSeed;
+            }
+        }
+        let result = self.solve_matrix();
+        if result == R::Success {
+            self.generate_recovery_blocks();
+            R::Success
+        } else if result == R::NeedMore {
+            self.mode = Mode::Failed;
+            R::BadPeelSeed
+        } else {
+            self.mode = Mode::Failed;
+            result
+        }
+    }
+    /// The input half of `encode_feed`: validates and installs the message.
+    fn encode_feed_input(&mut self, message: InputSource) -> WirehairResult {
         if message.is_none() || self.mode != Mode::Encoder {
             self.mode = Mode::Failed;
             return R::InvalidInput;
@@ -2546,23 +2849,7 @@ impl Codec {
             InputSource::Shared { data, start, len } => self.set_input(data, start, len),
             InputSource::None => unreachable!(),
         }
-        for id in 0..self.block_count {
-            if !self.opportunistic_peeling(id, id as u32) {
-                self.mode = Mode::Failed;
-                return R::BadPeelSeed;
-            }
-        }
-        let result = self.solve_matrix();
-        if result == R::Success {
-            self.generate_recovery_blocks();
-            R::Success
-        } else if result == R::NeedMore {
-            self.mode = Mode::Failed;
-            R::BadPeelSeed
-        } else {
-            self.mode = Mode::Failed;
-            result
-        }
+        R::Success
     }
     pub fn encode(&self, block_id: u32, block_out: &mut [u8], out_buffer_bytes: u32) -> u32 {
         if !self.can_encode() || !self.recovery_ready {

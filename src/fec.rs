@@ -303,7 +303,113 @@ pub mod fec {
             .collect::<Option<Vec<_>>>()?;
         Some(MessageEncoder { layout, encoders })
     }
+    /// Builds the same [`MessageEncoder`] as [`encode_message_layout`] in bounded steps
+    /// (see [`wirehair::EncoderJob`]), one group after another, so the caller decides how
+    /// much encoding happens per call. Dropping it abandons the work.
+    pub struct MessageEncodeJob {
+        message: Arc<Vec<u8>>,
+        layout: MessageLayout,
+        encoders: Vec<Encoder>,
+        current: Option<wirehair::EncoderJob>,
+        failed: bool,
+    }
+    impl MessageEncodeJob {
+        /// `None` where [`encode_message_layout`] would fail before encoding anything.
+        pub fn new(message: Arc<Vec<u8>>, layout: MessageLayout) -> Option<Self> {
+            if message.len() != layout.len || !init() {
+                return None;
+            }
+            Some(Self {
+                message,
+                layout,
+                encoders: Vec::with_capacity(layout.groups),
+                current: None,
+                failed: false,
+            })
+        }
+        pub fn layout(&self) -> MessageLayout {
+            self.layout
+        }
+        pub fn message(&self) -> &Arc<Vec<u8>> {
+            &self.message
+        }
+        /// Advances until done or `budget` is spent. `Ready` means [`Self::finish`] returns
+        /// the encoder; `Failed` means the blocking encoder would have failed too.
+        pub fn run(&mut self, budget: &mut wirehair::EncodeBudget) -> wirehair::JobPoll {
+            use wirehair::JobPoll;
+            loop {
+                if self.failed {
+                    return JobPoll::Failed(wirehair::WirehairResult::Error);
+                }
+                if self.encoders.len() == self.layout.groups {
+                    return JobPoll::Ready;
+                }
+                if self.current.is_none() {
+                    let (start, len) = if self.layout.groups == 1 {
+                        (0, self.layout.len)
+                    } else {
+                        self.layout.group_bytes(self.encoders.len())
+                    };
+                    let job = block_count(len, self.layout.block_bytes)
+                        .filter(|_| start.checked_add(len).is_some_and(|e| e <= self.message.len()))
+                        .and_then(|_| {
+                            wirehair::EncoderJob::new(
+                                wirehair::InputSource::Shared {
+                                    data: self.message.clone(),
+                                    start,
+                                    len,
+                                },
+                                len as u64,
+                                self.layout.block_bytes as u32,
+                                wirehair::WireProfile::LegacyCurrent,
+                            )
+                            .ok()
+                        });
+                    match job {
+                        Some(job) => self.current = Some(job),
+                        None => {
+                            self.failed = true;
+                            continue;
+                        }
+                    }
+                }
+                let job = self.current.as_mut().expect("group job");
+                match job.run(budget) {
+                    JobPoll::Pending => return JobPoll::Pending,
+                    JobPoll::Failed(_) => {
+                        self.current = None;
+                        self.failed = true;
+                    }
+                    JobPoll::Ready => {
+                        let codec = self.current.take().and_then(|j| j.into_codec());
+                        match codec {
+                            Some(codec) => self.encoders.push(Encoder {
+                                codec: Box::new(codec),
+                                message: self.message.clone(),
+                                block_bytes: self.layout.block_bytes,
+                            }),
+                            None => self.failed = true,
+                        }
+                    }
+                }
+            }
+        }
+        /// The finished encoder, if [`Self::run`] returned `Ready`.
+        pub fn finish(self) -> Option<MessageEncoder> {
+            if self.failed || self.encoders.len() != self.layout.groups {
+                return None;
+            }
+            Some(MessageEncoder {
+                layout: self.layout,
+                encoders: self.encoders,
+            })
+        }
+    }
     impl MessageEncoder {
+        #[cfg(test)]
+        pub(crate) fn codecs(&self) -> impl Iterator<Item = &wirehair::Codec> {
+            self.encoders.iter().map(|e| &*e.codec)
+        }
         pub fn block_into(&mut self, id: u32, out: &mut [u8]) -> Option<usize> {
             let (group, local) = self.layout.local_id(id);
             self.encoders[group].block_into(local, out)
@@ -555,6 +661,7 @@ pub mod fec {
         None
     }
 }
+
 pub mod fec_adapt {
     type DemandCapture = ();
     pub(crate) fn mean_repairs(k: u64, p: f64) -> u64 {
