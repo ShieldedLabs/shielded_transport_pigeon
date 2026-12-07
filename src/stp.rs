@@ -1029,6 +1029,11 @@ impl Drop for QueuedLedger {
 #[derive(Debug)]
 pub struct UnreliableSendBuffer {
     queued_ledger: QueuedLedger,
+    /// What is left of the current send tick's FEC encode slice (`fec_encode_service`).
+    fec_encode_budget: Option<crate::wirehair::EncodeBudget>,
+    /// Next-segment encoders built ahead and used / dropped at `start_segment`.
+    fec_prefetch_hits: u64,
+    fec_prefetch_misses: u64,
     pub target_queue_size_us: u32,
     pub min_queue_size_bytes: u32,
     pub max_queue_size_bytes: u32,
@@ -1821,9 +1826,82 @@ impl FecSendSlot {
     }
 }
 enum FecEncoderState {
+    /// 6.x behaviour, test only: built in one go when first needed.
+    #[cfg(test)]
     Deferred,
+    /// Being built in bounded slices on the pump (`UnreliableSendBuffer::fec_encode_service`).
+    /// Until it is `Ready` the unit sends source symbols only and waits before its first repair.
+    Building(Box<crate::fec::MessageEncodeJob>),
     Ready(crate::fec::MessageEncoder),
     Failed,
+}
+impl FecEncoderState {
+    /// Starts building the encoder `encode_message(message, block_bytes)` would return.
+    fn start(message: std::sync::Arc<Vec<u8>>, block_bytes: usize) -> Self {
+        crate::fec::MessageLayout::new(message.len(), block_bytes)
+            .and_then(|layout| crate::fec::MessageEncodeJob::new(message, layout))
+            .map_or(FecEncoderState::Failed, |job| FecEncoderState::Building(Box::new(job)))
+    }
+    fn is_building(&self) -> bool {
+        matches!(self, FecEncoderState::Building(_))
+    }
+    /// Advances a `Building` encoder within `budget`; true if it is no longer building.
+    fn drive(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> bool {
+        let FecEncoderState::Building(job) = self else {
+            return true;
+        };
+        match job.run(budget) {
+            crate::wirehair::JobPoll::Pending => return false,
+            crate::wirehair::JobPoll::Ready => {}
+            crate::wirehair::JobPoll::Failed(_) => {
+                *self = FecEncoderState::Failed;
+                return true;
+            }
+        }
+        let FecEncoderState::Building(job) = std::mem::replace(self, FecEncoderState::Failed) else {
+            unreachable!()
+        };
+        if let Some(encoder) = job.finish() {
+            *self = FecEncoderState::Ready(encoder);
+        }
+        true
+    }
+}
+/// Pump time per send tick (per connection) given to building FEC encoders: active unit
+/// first, then parked/suspended/retained units, then the next segment's encoder. A large
+/// encode (2 MiB: ~2 ms here) is spread over several ticks while source symbols go out.
+const FEC_ENCODE_SLICE_NS: u64 = 400_000;
+/// The encoder of the next segment of a segmented message, built while the current segment
+/// is sending. It is a prediction of what `start_segment` will cut: used only if the range
+/// and width match exactly, otherwise dropped.
+struct SegmentPrefetch {
+    start: usize,
+    end: usize,
+    block_bytes: usize,
+    state: PrefetchState,
+}
+enum PrefetchState {
+    /// Copying the segment out of the message, `PREFETCH_COPY_CHUNK` bytes per step.
+    Copying(Vec<u8>),
+    Encoding {
+        message: std::sync::Arc<Vec<u8>>,
+        encoder: FecEncoderState,
+    },
+}
+/// Bytes of the next segment copied per encode step while prefetching it.
+const PREFETCH_COPY_CHUNK: usize = 64 << 10;
+impl std::fmt::Debug for SegmentPrefetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &self.state {
+            PrefetchState::Copying(v) => format!("copied {}", v.len()),
+            PrefetchState::Encoding { encoder, .. } => format!("building {}", encoder.is_building()),
+        };
+        write!(
+            f,
+            "SegmentPrefetch {{ start: {}, end: {}, block_bytes: {}, {state} }}",
+            self.start, self.end, self.block_bytes
+        )
+    }
 }
 impl std::fmt::Debug for FecSendSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2016,6 +2094,9 @@ struct SegmentedSend {
     offset: usize,
     root: u64,
     root_lease: Option<std::sync::Arc<PackageLease>>,
+    /// Payload length the last segment was cut for; the next segment is predicted with it.
+    payload_len: usize,
+    prefetch: Option<SegmentPrefetch>,
 }
 impl FecSegment {
     fn valid(self, len: usize) -> bool {
@@ -2134,6 +2215,9 @@ impl UnreliableSendBuffer {
             fec_capacity_overhead_ppm: 0,
             fec_send_slot: None,
             segmented_send: None,
+            fec_encode_budget: None,
+            fec_prefetch_hits: 0,
+            fec_prefetch_misses: 0,
             fec_adaptive: None,
             next_packet_seq: 0,
             fec_packet_tags: None,
@@ -2555,16 +2639,17 @@ impl UnreliableSendBuffer {
         }
         Self::encoder_initialized(f)
     }
+    /// Whether the unit's encoder is settled (ready or failed). A unit whose encoder is still
+    /// building on the pump emits no repair until it is; it never sends a wrong symbol.
     fn encoder_initialized(f: &mut FecSendSlot) -> bool {
+        #[cfg(test)]
         if matches!(f.encoder, FecEncoderState::Deferred) {
             f.encoder = match crate::fec::encode_message(f.message.clone(), f.block_bytes) {
                 Some(encoder) => FecEncoderState::Ready(encoder),
-                None => {
-                    FecEncoderState::Failed
-                }
+                None => FecEncoderState::Failed,
             };
         }
-        true
+        !f.encoder.is_building()
     }
     fn can_emit(&mut self) -> bool {
         self.reclaim_finished_partial();
@@ -3446,8 +3531,9 @@ impl UnreliableSendBuffer {
         })));
     }
     fn start_fec(&mut self, message: std::sync::Arc<Vec<u8>>, block_bytes: usize) {
-        self.start_fec_group(message, block_bytes, None, None, None, None);
+        self.start_fec_group(message, block_bytes, None, None, None, None, None);
     }
+    #[allow(clippy::too_many_arguments)]
     fn start_fec_group(
         &mut self,
         message: std::sync::Arc<Vec<u8>>,
@@ -3456,6 +3542,7 @@ impl UnreliableSendBuffer {
         root_lease: Option<std::sync::Arc<PackageLease>>,
         plan_ks: Option<PlanKs>,
         restart_budget: Option<std::sync::Arc<std::sync::Mutex<BudgetSegment>>>,
+        prebuilt: Option<FecEncoderState>,
     ) {
         let layout = crate::fec::MessageLayout::new(message.len(), block_bytes).unwrap();
         let k = layout.k as u32;
@@ -3593,26 +3680,22 @@ impl UnreliableSendBuffer {
                 .min(k.saturating_mul(2))
         };
         self.category_bonus_repairs += n.saturating_sub(n_base) as u64;
-        // Build the encoder now, before the first source symbol, for every k. The repair plan
+        // Start the encoder now, before the first source symbol, for every k. The repair plan
         // needs it for nearly every message, and building it at the first repair (as 6.x did
         // for k > FEC_INLINE_MAX_BLOCKS) put the whole encode time as a silent gap between the
         // last source symbol and the first repair, long enough on slow CPUs for the receiver's
-        // inactivity grace to drop the message. Here the receiver has no slot yet. The encoder
-        // is deterministic, so symbols and scheduling are unchanged; only the time it is built
-        // moves. `Deferred` remains for `encoder_initialized`, which still builds on demand.
+        // inactivity grace to drop the message. It is built in bounded slices on the pump
+        // (`fec_encode_service`), interleaved with the source symbols, so no pump call blocks
+        // for a whole encode; small ones finish in the first slice below. The encoder is
+        // deterministic, so symbols and scheduling are unchanged; only the time it is built
+        // moves. A segment's encoder may already have been built ahead (`prebuilt`).
         #[cfg(test)]
-        let deferred = tests::DEFER_LARGE_ENCODER.with(|d| d.get())
-            && k as usize > FEC_INLINE_MAX_BLOCKS;
+        let six_x = tests::six_x_encoder(k, &message, block_bytes);
         #[cfg(not(test))]
-        let deferred = false;
-        let encoder = if deferred {
-            FecEncoderState::Deferred
-        } else {
-            match crate::fec::encode_message(message.clone(), block_bytes) {
-                Some(e) => FecEncoderState::Ready(e),
-                None => FecEncoderState::Failed,
-            }
-        };
+        let six_x = None;
+        let encoder = six_x
+            .or(prebuilt)
+            .unwrap_or_else(|| FecEncoderState::start(message.clone(), block_bytes));
         let anchor = a.budget_base_active().then(|| a.data_anchor());
         let budget = if a.budget_base_active() {
             Some(restart_budget.unwrap_or_else(|| {
@@ -3718,6 +3801,12 @@ impl UnreliableSendBuffer {
             n_planned: n,
             loss_estimate,
         });
+        // First slice from this tick's budget. A sender that is not pumped through
+        // `fec_encode_service` (direct use of this buffer) has none and builds the whole
+        // encoder here, as 7.0.0-B did, so its units never wait on a job nobody drives.
+        let mut unlimited = crate::wirehair::EncodeBudget::unlimited();
+        let budget = self.fec_encode_budget.as_mut().unwrap_or(&mut unlimited);
+        self.fec_send_slot.as_mut().unwrap().encoder.drive(budget);
         if let Some(f) = &mut self.fec_send_slot {
             if f.repair_accounting.budget.is_some() {
                 f.n = k;
@@ -3769,6 +3858,8 @@ impl UnreliableSendBuffer {
                 offset: 0,
                 root: self.send_package_id,
                 root_lease: self.package_lease.take(),
+                payload_len,
+                prefetch: None,
             });
             return self.start_segment(payload_len);
         }
@@ -3779,6 +3870,82 @@ impl UnreliableSendBuffer {
             }
         }
         true
+    }
+    /// Runs this send tick's FEC encode slice: the active unit's encoder, then the next
+    /// segment's (built ahead so a segment boundary does not wait for an encode), then any
+    /// parked, suspended or retained unit still building. Each step is bounded, so a deadline
+    /// budget ends within about one step of its deadline. What is left of `budget` stays for
+    /// units started later in the same tick (`start_fec_group`).
+    pub(crate) fn fec_encode_service(&mut self, mut budget: crate::wirehair::EncodeBudget) {
+        let active_settled = self
+            .fec_send_slot
+            .as_mut()
+            .is_none_or(|f| f.encoder.drive(&mut budget));
+        if active_settled && !budget.is_spent() {
+            self.prefetch_next_segment(&mut budget);
+        }
+        let mut drive = |f: Option<&mut FecSendSlot>| {
+            if let Some(f) = f
+                && !budget.is_spent()
+            {
+                f.encoder.drive(&mut budget);
+            }
+        };
+        drive(self.fec_suspended.as_mut());
+        for c in self.interleave_parked.iter_mut() {
+            drive(c.fec_send_slot.as_mut());
+            drive(c.fec_suspended.as_mut());
+            for r in c.fec_retained.values_mut() {
+                drive(Some(&mut r.slot));
+            }
+        }
+        for r in self.fec_retained.values_mut() {
+            drive(Some(&mut r.slot));
+        }
+        self.fec_encode_budget = Some(budget);
+    }
+    /// Starts or advances the encoder of the active segmented message's next segment, cut
+    /// the way `start_segment` would cut it now. Only after the active unit's encoder is done.
+    fn prefetch_next_segment(&mut self, budget: &mut crate::wirehair::EncodeBudget) {
+        let Some(source) = self.segmented_send.as_ref() else {
+            return;
+        };
+        if source.prefetch.is_none() {
+            let payload_len = source.payload_len;
+            let Some(width) = payload_len.checked_sub(STP_SEGMENT_FEC_HEADER_SIZE) else {
+                return;
+            };
+            let (start, total) = (source.offset, source.message.len());
+            let cap = self.adaptive_unit_cap(payload_len, total);
+            let end = start + adaptive_unit_len(total - start, cap);
+            let block_bytes = segment_width(end - start, width);
+            self.segmented_send.as_mut().unwrap().prefetch = Some(SegmentPrefetch {
+                start,
+                end,
+                block_bytes,
+                state: PrefetchState::Copying(Vec::with_capacity(end - start)),
+            });
+        }
+        let source = self.segmented_send.as_mut().unwrap();
+        let p = source.prefetch.as_mut().unwrap();
+        if let PrefetchState::Copying(v) = &mut p.state {
+            while v.len() < p.end - p.start {
+                if !budget.take() {
+                    return;
+                }
+                let from = p.start + v.len();
+                let to = p.end.min(from + PREFETCH_COPY_CHUNK);
+                v.extend_from_slice(&source.message[from..to]);
+            }
+            let message = std::sync::Arc::new(std::mem::take(v));
+            p.state = PrefetchState::Encoding {
+                encoder: FecEncoderState::start(message.clone(), p.block_bytes),
+                message,
+            };
+        }
+        if let PrefetchState::Encoding { encoder, .. } = &mut p.state {
+            encoder.drive(budget);
+        }
     }
     fn start_segment(&mut self, payload_len: usize) -> bool {
         let Some(block_bytes) = payload_len.checked_sub(STP_SEGMENT_FEC_HEADER_SIZE) else {
@@ -3812,12 +3979,31 @@ impl UnreliableSendBuffer {
         let root_lease = source.root_lease.clone();
         let plan_ks = source.plan_ks.clone();
         plan_ks.lock().unwrap().cap = cap;
-        let message = std::sync::Arc::new(source.message[start..end].to_vec());
-        self.segmented_send.as_mut().unwrap().offset = end;
+        let block_bytes = segment_width(end - start, block_bytes);
+        let source = self.segmented_send.as_mut().unwrap();
+        let prefetch = source.prefetch.take();
+        let (message, prebuilt) = match prefetch {
+            Some(p) if (p.start, p.end, p.block_bytes) == (start, end, block_bytes) => {
+                self.fec_prefetch_hits += 1;
+                match p.state {
+                    PrefetchState::Copying(mut v) => {
+                        v.extend_from_slice(&source.message[start + v.len()..end]);
+                        (std::sync::Arc::new(v), None)
+                    }
+                    PrefetchState::Encoding { message, encoder } => (message, Some(encoder)),
+                }
+            }
+            p => {
+                self.fec_prefetch_misses += u64::from(p.is_some());
+                (std::sync::Arc::new(source.message[start..end].to_vec()), None)
+            }
+        };
+        let source = self.segmented_send.as_mut().unwrap();
+        source.offset = end;
+        source.payload_len = payload_len;
         if end == segment.total as usize {
             self.segmented_send = None;
         }
-        let block_bytes = segment_width(message.len(), block_bytes);
         self.start_fec_group(
             message,
             block_bytes,
@@ -3825,6 +4011,7 @@ impl UnreliableSendBuffer {
             root_lease,
             Some(plan_ks),
             None,
+            prebuilt,
         );
         true
     }
@@ -4028,6 +4215,7 @@ impl UnreliableSendBuffer {
                         f.root_lease,
                         f.plan_ks,
                         f.repair_accounting.budget,
+                        None,
                     );
                     return self.next_fragment(payload_len, space);
                 }
@@ -4077,6 +4265,7 @@ impl UnreliableSendBuffer {
                         None,
                         None,
                         f.repair_accounting.budget,
+                        None,
                     );
                     return self.next_fragment(payload_len, space);
                 }
@@ -11410,6 +11599,10 @@ fn prepare_connected_send_tick(
     buf.set_startup_geometry_guard(state.recovery.geometry_guard_active());
     let exposure = buf.exposure_snapshot(state.stats.cc_rate_upps, state.RTT_mean);
     buf.set_exposure(exposure);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_nanos(FEC_ENCODE_SLICE_NS);
+    for q in &mut buf.queues {
+        q.fec_encode_service(crate::wirehair::EncodeBudget::until(deadline));
+    }
     if !generic_probe_idle(state, buf) {
         state.recovery.application_activity();
     }
@@ -12261,21 +12454,84 @@ pub use local_service::{LOCAL_SERVICE_LATE_CALL, LOCAL_SERVICE_WORK};
 mod tests {
     use super::*;
     thread_local! {
-        /// Reproduces the 6.x sender: defer encoders for k > FEC_INLINE_MAX_BLOCKS.
+        /// Reproduces the 6.x sender: encoders for k <= FEC_INLINE_MAX_BLOCKS built at
+        /// enqueue, larger ones deferred to the first repair.
         pub(super) static DEFER_LARGE_ENCODER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
+    /// The 6.x encoder for a unit, while `DEFER_LARGE_ENCODER` is set.
+    pub(super) fn six_x_encoder(
+        k: u32,
+        message: &std::sync::Arc<Vec<u8>>,
+        block_bytes: usize,
+    ) -> Option<FecEncoderState> {
+        if !DEFER_LARGE_ENCODER.with(|d| d.get()) {
+            return None;
+        }
+        if k as usize > FEC_INLINE_MAX_BLOCKS {
+            return Some(FecEncoderState::Deferred);
+        }
+        Some(match crate::fec::encode_message(message.clone(), block_bytes) {
+            Some(e) => FecEncoderState::Ready(e),
+            None => FecEncoderState::Failed,
+        })
+    }
     type Symbol = (u64, u32, u32, u32, Vec<u8>);
-    /// Drains one message through a sender queue. Returns every FEC symbol emitted and, for
-    /// each source symbol, whether the encoder was already built when it was emitted.
-    fn drain(defer: bool, message: &[u8]) -> (Vec<Symbol>, Vec<bool>) {
-        DEFER_LARGE_ENCODER.with(|d| d.set(defer));
-        let mut q = UnreliableSendBuffer::new(1_000_000, 32 << 20, 32 << 20);
+    /// How a test sender builds its encoders.
+    #[derive(Clone, Copy, Debug)]
+    enum Encode {
+        /// 6.x: large encoders built on demand at the first repair.
+        SixX,
+        /// This version, `fec_encode_service` with this many steps per send tick
+        /// (`u64::MAX`: everything at enqueue, as 7.0.0-B did).
+        Steps(u64),
+        /// This version with a deadline of this many nanoseconds per send tick.
+        Slice(u64),
+    }
+    #[derive(Default)]
+    struct Drained {
+        /// Every FEC symbol emitted, in order.
+        symbols: Vec<Symbol>,
+        /// Per source symbol: was its unit's encoder built when it was emitted?
+        ready: Vec<bool>,
+        /// Sends that found nothing to emit while data was still unsent (a unit waiting for
+        /// its encoder).
+        stalls: usize,
+        /// Longest single `fec_encode_service` call.
+        max_service: std::time::Duration,
+        /// Units (segments) started.
+        units: usize,
+        /// Units whose encoder was already built at their first source symbol.
+        units_ready_at_start: usize,
+    }
+    /// Drains messages through a sender queue, one send tick per packet; `payload(seq)` is the
+    /// payload length offered for packet `seq`.
+    fn drain_with(
+        mode: Encode,
+        messages: &[&[u8]],
+        payload: impl Fn(u64) -> usize,
+    ) -> (Drained, UnreliableSendBuffer) {
+        DEFER_LARGE_ENCODER.with(|d| d.set(matches!(mode, Encode::SixX)));
+        let mut q = UnreliableSendBuffer::new(1_000_000, 64 << 20, 64 << 20);
         q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
-        assert!(q.submit_messages(vec![message.to_vec()]).is_empty());
-        let (mut symbols, mut ready) = (Vec::new(), Vec::new());
-        for seq in 0..100_000u64 {
+        assert!(q.submit_messages(messages.iter().map(|m| m.to_vec()).collect()).is_empty());
+        let mut d = Drained::default();
+        let mut idle = 0;
+        for seq in 0..1_000_000u64 {
+            let budget = match mode {
+                Encode::SixX => None,
+                Encode::Steps(n) => Some(crate::wirehair::EncodeBudget::steps(n)),
+                Encode::Slice(ns) => Some(crate::wirehair::EncodeBudget::until(
+                    std::time::Instant::now() + std::time::Duration::from_nanos(ns),
+                )),
+            };
+            if let Some(budget) = budget {
+                let t = std::time::Instant::now();
+                q.fec_encode_service(budget);
+                d.max_service = d.max_service.max(t.elapsed());
+            }
             q.fec_prepare_packet(seq);
-            let frag = match q.next_fragment(1200, 1200) {
+            let pl = payload(seq);
+            let frag = match q.next_fragment(pl, pl) {
                 Some(UnreliableFragment::Fec {
                     package_id,
                     message_len,
@@ -12283,34 +12539,66 @@ mod tests {
                     block_id,
                     data,
                     ..
-                }) => (package_id, message_len, block_bytes as u32, block_id, data.to_vec()),
+                }) => Some((package_id, message_len, block_bytes as u32, block_id, data.to_vec())),
                 Some(UnreliableFragment::Plain { .. }) => panic!("large message sent without FEC"),
-                None => break,
+                None => None,
             };
+            let Some(frag) = frag else {
+                if !q.has_unsent_data() {
+                    break;
+                }
+                d.stalls += 1;
+                idle += 1;
+                assert!(idle < 100_000, "sender never resumes");
+                continue;
+            };
+            idle = 0;
             let f = q.fec_send_slot.as_ref().expect("FEC slot while sending");
+            let built = matches!(f.encoder, FecEncoderState::Ready(_));
             if frag.3 < f.k {
-                ready.push(matches!(f.encoder, FecEncoderState::Ready(_)));
+                d.ready.push(built);
             }
-            symbols.push(frag);
+            if frag.3 == 0 {
+                d.units += 1;
+                d.units_ready_at_start += usize::from(built);
+            }
+            d.symbols.push(frag);
         }
         DEFER_LARGE_ENCODER.with(|d| d.set(false));
-        (symbols, ready)
+        (d, q)
+    }
+    fn test_message(len: usize, seed: u32) -> Vec<u8> {
+        (0..len as u32)
+            .map(|i| (i.wrapping_add(seed).wrapping_mul(2654435761) >> 13) as u8)
+            .collect()
     }
     #[test]
-    fn large_encoder_is_built_at_enqueue_with_identical_symbols() {
-        let message: Vec<u8> = (0..600_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
-        let (eager, eager_ready) = drain(false, &message);
-        let (deferred, deferred_ready) = drain(true, &message);
-        let k = message.len().div_ceil(eager[0].2 as usize) as u32;
+    fn large_encoder_is_built_during_the_source_phase_with_identical_symbols() {
+        let message = test_message(600_000, 0);
+        let (six, _) = drain_with(Encode::SixX, &[&message], |_| 1200);
+        let k = message.len().div_ceil(six.symbols[0].2 as usize) as u32;
         assert!(k as usize > FEC_INLINE_MAX_BLOCKS, "k = {k}");
-        let repairs = eager.iter().filter(|s| s.3 >= k).count();
-        assert!(repairs > 0, "no repair symbols planned");
-        // Eager: the encoder exists from the first source symbol on. Deferred (6.x): not
-        // until the first repair.
-        assert!(!eager_ready.is_empty() && eager_ready.iter().all(|&r| r));
-        assert!(deferred_ready.iter().all(|&r| !r));
-        // Same symbols, ids and order on the wire.
-        assert_eq!(eager.len(), deferred.len());
-        assert!(eager == deferred, "symbol streams differ");
+        assert!(six.symbols.iter().any(|s| s.3 >= k), "no repair symbols planned");
+        // 6.x: no encoder until the first repair.
+        assert!(six.ready.iter().all(|&r| !r));
+        // 7.0.0-B (whole encode at enqueue), one-step slices, a few steps and 400 us slices
+        // all put the same symbols, ids and order on the wire.
+        for mode in [Encode::Steps(u64::MAX), Encode::Steps(1), Encode::Steps(4), Encode::Slice(400_000)] {
+            let (c, _) = drain_with(mode, &[&message], |_| 1200);
+            assert_eq!(c.symbols.len(), six.symbols.len(), "{mode:?}");
+            assert!(c.symbols == six.symbols, "{mode:?}: symbol streams differ");
+            match mode {
+                Encode::Steps(u64::MAX) => assert!(c.ready.iter().all(|&r| r)),
+                _ => {
+                    // Built in slices: not at the first source symbol, but before the source
+                    // phase ends, so the first repair never waits.
+                    assert!(!c.ready[0], "{mode:?}: built in one go");
+                    assert!(*c.ready.last().unwrap(), "{mode:?}: not ready by the last source symbol");
+                    assert_eq!(c.stalls, 0, "{mode:?}");
+                }
+            }
+            eprintln!("{mode:?}: ready from source symbol {} of {k}, longest service call {:?}",
+                c.ready.iter().position(|&r| r).unwrap(), c.max_service);
+        }
     }
 }

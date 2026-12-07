@@ -179,6 +179,30 @@ impl EncoderJob {
             _ => JobPoll::Pending,
         }
     }
+    /// The current phase, for diagnostics.
+    pub fn phase_name(&self) -> &'static str {
+        match self.phase {
+            Phase::Input(_) => "input",
+            Phase::Workspace => "workspace",
+            Phase::Peel { .. } => "peel",
+            Phase::Greedy => "greedy",
+            Phase::Matrix => "matrix",
+            Phase::PeelDiagonal { .. } => "peel-diagonal",
+            Phase::DenseRows { .. } => "dense-rows",
+            Phase::Heavy => "heavy",
+            Phase::TriangleLight => "triangle-light",
+            Phase::TriangleHeavy { .. } => "triangle-heavy",
+            Phase::ColumnValues { .. } => "column-values",
+            Phase::DenseValues { .. } => "dense-values",
+            Phase::SubdiagonalWindows(_) => "subdiagonal-windows",
+            Phase::SubdiagonalColumns { .. } => "subdiagonal-columns",
+            Phase::BackSubWindows(_) => "backsub-windows",
+            Phase::BackSubPivots { .. } => "backsub-pivots",
+            Phase::Substitute { .. } => "substitute",
+            Phase::Done => "done",
+            Phase::Failed(_) => "failed",
+        }
+    }
     /// Steps run so far.
     pub fn steps_run(&self) -> u64 {
         self.steps
