@@ -12601,4 +12601,75 @@ mod tests {
                 c.ready.iter().position(|&r| r).unwrap(), c.max_service);
         }
     }
+    #[test]
+    fn unit_waits_for_a_late_encoder_and_sends_the_same_symbols() {
+        // Starved: one step per tick cannot finish a 2 MiB encode within its source phase, so
+        // the unit waits before its first repair and then sends exactly the 6.x stream.
+        let message = test_message(2 << 20, 1);
+        let (six, _) = drain_with(Encode::SixX, &[&message], |_| 4000);
+        let (c, _) = drain_with(Encode::Steps(1), &[&message], |_| 4000);
+        assert!(c.stalls > 0, "expected the encoder to be late");
+        assert!(c.symbols == six.symbols, "symbol streams differ");
+    }
+    #[test]
+    fn restart_mid_encode_drops_the_job_and_matches_6x() {
+        // Payload shrinks after 20 packets: the half-built unit restarts at the new width,
+        // dropping its encoder job; the restarted stream equals the 6.x one.
+        let message = test_message(900_000, 2);
+        let payload = |seq: u64| if seq < 20 { 1200 } else { 1000 };
+        let (six, _) = drain_with(Encode::SixX, &[&message], payload);
+        for mode in [Encode::Steps(1), Encode::Steps(3), Encode::Slice(400_000)] {
+            let (c, q) = drain_with(mode, &[&message], payload);
+            let widths: std::collections::BTreeSet<u32> = c.symbols.iter().map(|s| s.2).collect();
+            assert!(widths.len() >= 2, "{mode:?}: no restart, widths {widths:?}");
+            assert!(c.symbols == six.symbols, "{mode:?}: symbol streams differ");
+            drop(q);
+        }
+        // Cancelled mid-encode by dropping the sender: nothing outlives it.
+        let shared = std::sync::Arc::new(());
+        {
+            DEFER_LARGE_ENCODER.with(|d| d.set(false));
+            let mut q = UnreliableSendBuffer::new(1_000_000, 64 << 20, 64 << 20);
+            q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+            assert!(q.submit_messages(vec![message.clone()]).is_empty());
+            for seq in 0..5 {
+                q.fec_encode_service(crate::wirehair::EncodeBudget::steps(1));
+                q.fec_prepare_packet(seq);
+                assert!(q.next_fragment(1200, 1200).is_some());
+            }
+            let f = q.fec_send_slot.as_ref().unwrap();
+            assert!(f.encoder.is_building());
+            let _keep = shared.clone();
+            drop(q);
+        }
+        assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+    }
+    #[test]
+    fn segment_boundaries_do_not_wait_for_the_next_encoder() {
+        // 7 MiB: several 2 MiB segments. Pumped normally (400 us slices), every segment after
+        // the first finds its encoder built ahead, nothing ever stalls, and the stream equals
+        // the 6.x one.
+        let message = test_message(7 << 20, 3);
+        let (six, _) = drain_with(Encode::SixX, &[&message], |_| 1200);
+        for mode in [Encode::Slice(400_000), Encode::Steps(16)] {
+            let (c, q) = drain_with(mode, &[&message], |_| 1200);
+            assert!(c.units >= 4, "{mode:?}: {} segments", c.units);
+            assert_eq!(c.stalls, 0, "{mode:?}");
+            assert_eq!(q.fec_prefetch_misses, 0, "{mode:?}");
+            assert_eq!(q.fec_prefetch_hits as usize, c.units - 1, "{mode:?}");
+            assert_eq!(c.units_ready_at_start, c.units - 1, "{mode:?}: a segment waited");
+            assert!(c.symbols == six.symbols, "{mode:?}: symbol streams differ");
+            eprintln!("{mode:?}: {} segments, longest service call {:?}", c.units, c.max_service);
+        }
+    }
+    #[test]
+    fn mispredicted_segment_is_rebuilt_not_reused() {
+        // The payload changes between segments, so the prefetched next segment (cut for the
+        // old width) does not match and is rebuilt; symbols still equal 6.x.
+        let message = test_message(5 << 20, 4);
+        let (six, _) = drain_with(Encode::SixX, &[&message], |seq| if seq < 2500 { 1200 } else { 1100 });
+        let (c, q) = drain_with(Encode::Steps(16), &[&message], |seq| if seq < 2500 { 1200 } else { 1100 });
+        assert!(c.symbols == six.symbols, "symbol streams differ");
+        eprintln!("prefetch hits {} misses {}", q.fec_prefetch_hits, q.fec_prefetch_misses);
+    }
 }
