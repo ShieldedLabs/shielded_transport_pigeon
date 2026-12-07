@@ -3593,15 +3593,25 @@ impl UnreliableSendBuffer {
                 .min(k.saturating_mul(2))
         };
         self.category_bonus_repairs += n.saturating_sub(n_base) as u64;
-        let encoder = if k as usize <= FEC_INLINE_MAX_BLOCKS {
+        // Build the encoder now, before the first source symbol, for every k. The repair plan
+        // needs it for nearly every message, and building it at the first repair (as 6.x did
+        // for k > FEC_INLINE_MAX_BLOCKS) put the whole encode time as a silent gap between the
+        // last source symbol and the first repair, long enough on slow CPUs for the receiver's
+        // inactivity grace to drop the message. Here the receiver has no slot yet. The encoder
+        // is deterministic, so symbols and scheduling are unchanged; only the time it is built
+        // moves. `Deferred` remains for `encoder_initialized`, which still builds on demand.
+        #[cfg(test)]
+        let deferred = tests::DEFER_LARGE_ENCODER.with(|d| d.get())
+            && k as usize > FEC_INLINE_MAX_BLOCKS;
+        #[cfg(not(test))]
+        let deferred = false;
+        let encoder = if deferred {
+            FecEncoderState::Deferred
+        } else {
             match crate::fec::encode_message(message.clone(), block_bytes) {
                 Some(e) => FecEncoderState::Ready(e),
-                None => {
-                    FecEncoderState::Failed
-                }
+                None => FecEncoderState::Failed,
             }
-        } else {
-            FecEncoderState::Deferred
         };
         let anchor = a.budget_base_active().then(|| a.data_anchor());
         let budget = if a.budget_base_active() {
@@ -12247,3 +12257,60 @@ use local_service::*;
 pub use rate_cap::RateLimits;
 use rate_cap::*;
 pub use local_service::{LOCAL_SERVICE_LATE_CALL, LOCAL_SERVICE_WORK};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    thread_local! {
+        /// Reproduces the 6.x sender: defer encoders for k > FEC_INLINE_MAX_BLOCKS.
+        pub(super) static DEFER_LARGE_ENCODER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    type Symbol = (u64, u32, u32, u32, Vec<u8>);
+    /// Drains one message through a sender queue. Returns every FEC symbol emitted and, for
+    /// each source symbol, whether the encoder was already built when it was emitted.
+    fn drain(defer: bool, message: &[u8]) -> (Vec<Symbol>, Vec<bool>) {
+        DEFER_LARGE_ENCODER.with(|d| d.set(defer));
+        let mut q = UnreliableSendBuffer::new(1_000_000, 32 << 20, 32 << 20);
+        q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+        assert!(q.submit_messages(vec![message.to_vec()]).is_empty());
+        let (mut symbols, mut ready) = (Vec::new(), Vec::new());
+        for seq in 0..100_000u64 {
+            q.fec_prepare_packet(seq);
+            let frag = match q.next_fragment(1200, 1200) {
+                Some(UnreliableFragment::Fec {
+                    package_id,
+                    message_len,
+                    block_bytes,
+                    block_id,
+                    data,
+                    ..
+                }) => (package_id, message_len, block_bytes as u32, block_id, data.to_vec()),
+                Some(UnreliableFragment::Plain { .. }) => panic!("large message sent without FEC"),
+                None => break,
+            };
+            let f = q.fec_send_slot.as_ref().expect("FEC slot while sending");
+            if frag.3 < f.k {
+                ready.push(matches!(f.encoder, FecEncoderState::Ready(_)));
+            }
+            symbols.push(frag);
+        }
+        DEFER_LARGE_ENCODER.with(|d| d.set(false));
+        (symbols, ready)
+    }
+    #[test]
+    fn large_encoder_is_built_at_enqueue_with_identical_symbols() {
+        let message: Vec<u8> = (0..600_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let (eager, eager_ready) = drain(false, &message);
+        let (deferred, deferred_ready) = drain(true, &message);
+        let k = message.len().div_ceil(eager[0].2 as usize) as u32;
+        assert!(k as usize > FEC_INLINE_MAX_BLOCKS, "k = {k}");
+        let repairs = eager.iter().filter(|s| s.3 >= k).count();
+        assert!(repairs > 0, "no repair symbols planned");
+        // Eager: the encoder exists from the first source symbol on. Deferred (6.x): not
+        // until the first repair.
+        assert!(!eager_ready.is_empty() && eager_ready.iter().all(|&r| r));
+        assert!(deferred_ready.iter().all(|&r| !r));
+        // Same symbols, ids and order on the wire.
+        assert_eq!(eager.len(), deferred.len());
+        assert!(eager == deferred, "symbol streams differ");
+    }
+}
