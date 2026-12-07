@@ -3801,11 +3801,18 @@ impl UnreliableSendBuffer {
             n_planned: n,
             loss_estimate,
         });
-        // First slice from this tick's budget. A sender that is not pumped through
-        // `fec_encode_service` (direct use of this buffer) has none and builds the whole
-        // encoder here, as 7.0.0-B did, so its units never wait on a job nobody drives.
+        // Small encoders (k <= FEC_INLINE_MAX_BLOCKS, at most ~360 KB: ~0.25 ms here) are
+        // built whole right here, as 6.x did and as the receiver decodes them inline: their
+        // source phase is short, and waiting for the next tick's slice would hold their first
+        // repair back. Larger ones get the first slice from what is left of this tick's
+        // budget. A sender that is not pumped through `fec_encode_service` (direct use of
+        // this buffer) has no budget and builds every encoder here, as 7.0.0-B did, so its
+        // units never wait on a job nobody drives.
         let mut unlimited = crate::wirehair::EncodeBudget::unlimited();
-        let budget = self.fec_encode_budget.as_mut().unwrap_or(&mut unlimited);
+        let budget = match self.fec_encode_budget.as_mut() {
+            Some(budget) if k as usize > FEC_INLINE_MAX_BLOCKS => budget,
+            _ => &mut unlimited,
+        };
         self.fec_send_slot.as_mut().unwrap().encoder.drive(budget);
         if let Some(f) = &mut self.fec_send_slot {
             if f.repair_accounting.budget.is_some() {
@@ -12600,6 +12607,17 @@ mod tests {
             eprintln!("{mode:?}: ready from source symbol {} of {k}, longest service call {:?}",
                 c.ready.iter().position(|&r| r).unwrap(), c.max_service);
         }
+    }
+    #[test]
+    fn small_encoder_is_built_whole_at_enqueue() {
+        // k <= FEC_INLINE_MAX_BLOCKS: built at enqueue even when the tick's slice is spent.
+        let message = test_message(200_000, 5);
+        let (six, _) = drain_with(Encode::SixX, &[&message], |_| 1200);
+        let (c, _) = drain_with(Encode::Steps(0), &[&message], |_| 1200);
+        let k = message.len().div_ceil(c.symbols[0].2 as usize);
+        assert!(k <= FEC_INLINE_MAX_BLOCKS, "k = {k}");
+        assert!(c.ready.iter().all(|&r| r) && c.stalls == 0);
+        assert!(c.symbols == six.symbols, "symbol streams differ");
     }
     #[test]
     fn unit_waits_for_a_late_encoder_and_sends_the_same_symbols() {
