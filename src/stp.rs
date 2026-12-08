@@ -2141,12 +2141,19 @@ fn send_age_ns(now: u64, sent: u64) -> u64 {
     now.saturating_sub(sent)
 }
 fn needs_active_retry(state: &ConnectionStateConnected, has_unsent_data: bool) -> bool {
-    has_unsent_data
-        || state.packets_waiting_ack_tail < state.active_send_frontier
-        || state.outage.since_ns.is_some()
-        || (state.ack_timer != u64::MAX && state.active_ack_feedback)
+    // In outage the send step only emits a due outage probe, so unsent or in-flight data cannot progress.
+    // Its real wakeups are parked_send_deadline (outage.next_probe_ns) and expiry. Polling every 150 us here
+    // spun the owner until expiry (~120 s) after a peer vanished mid-transfer.
+    let sending = state.outage.since_ns.is_none()
+        && (has_unsent_data || state.packets_waiting_ack_tail < state.active_send_frontier);
+    sending || (state.ack_timer != u64::MAX && state.active_ack_feedback)
 }
 fn parked_send_deadline(state: &ConnectionStateConnected, now: u64, cc: &CongestionPolicy) -> u64 {
+    if state.outage.since_ns.is_some() {
+        // Loss detection and outage entry are suspended in outage (their timers go stale in the past);
+        // the next outage probe is the only send-side deadline. Expiry is scheduled by the caller.
+        return state.outage.next_probe_ns;
+    }
     let mut deadline = u64::MAX;
     if state.packets_waiting_ack_tail < state.send_sequence_number {
         let sent = state.send_time(state.packets_waiting_ack_tail);
@@ -2169,9 +2176,6 @@ fn parked_send_deadline(state: &ConnectionStateConnected, now: u64, cc: &Congest
                     .saturating_add(OUTAGE_ACK_SILENCE_NS),
             );
         }
-    }
-    if state.outage.since_ns.is_some() {
-        deadline = deadline.min(state.outage.next_probe_ns);
     }
     deadline
 }
@@ -11092,7 +11096,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         c.last_ack_received_time
                                     };
                                     include(last_activity.saturating_add(OUTAGE_TIMEOUT_NS));
-                                    if !conn.unreliable_send_buffer.target_copy_pending()
+                                    if c.outage.since_ns.is_none() && !conn.unreliable_send_buffer.target_copy_pending()
                                     && c.send_sequence_number - c.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
                                     && c.current_tu != ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64
                                     && c.tu_probe_sequence_number == u64::MAX {
