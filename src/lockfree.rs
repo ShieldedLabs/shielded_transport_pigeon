@@ -43,8 +43,10 @@ pub mod lockfree {
         pub queue_bytes: Vec<Option<u64>>,
         /// None derives max(64 MiB, four times the largest effective per-queue limit).
         pub global_bytes: Option<u64>,
-        /// Lazy lanes retained until their association closes, including lanes still owned by the core.
-        /// Must be 1..=65536. Receive-only peers do not allocate lanes.
+        /// Lazy lanes retained until their association closes, including idle lanes and lanes
+        /// still owned by the core. Defaults to 1024; must be 1..=65536. Receive-only peers do not
+        /// allocate lanes. Each (association, logical queue) with a lane counts, and raising
+        /// `NetworkThreadOptions::max_connections` does not raise this limit.
         pub max_active_queues: usize,
         /// Aggregate outstanding messages, including empty messages, lane rings and core work.
         /// Must be 1..=16777216.
@@ -59,6 +61,58 @@ pub mod lockfree {
                 max_active_queues: 1024,
                 max_queued_messages: 65536,
             }
+        }
+    }
+    impl SendQueueConfig {
+        /// Per-queue byte limits and the global byte limit, with defaults resolved for a
+        /// `max_message_size` endpoint with `queues` logical queues.
+        ///
+        /// # Panics
+        /// Panics for a configuration endpoint construction would reject: `queues` must be
+        /// 1..=64, overrides must fit that count, per-queue limits must be 1..=u64::MAX/4, the
+        /// global limit must be nonzero, and lane and message counts must be in range.
+        pub fn effective_limits(
+            &self,
+            max_message_size: usize,
+            queues: usize,
+        ) -> (Box<[u64]>, u64) {
+            assert!(
+                (1..=64).contains(&queues),
+                "send_queue_count must be 1..=64"
+            );
+            assert!(
+                self.queue_bytes.len() <= queues,
+                "too many send queue byte overrides"
+            );
+            assert!((1..=65536).contains(&self.max_active_queues));
+            assert!((1..=16777216).contains(&self.max_queued_messages));
+            let default = self
+                .per_queue_bytes
+                .unwrap_or((max_message_size as u64).max(4 * 1024 * 1024));
+            let valid_limit = |n: u64| n != 0 && n <= u64::MAX / 4;
+            assert!(
+                valid_limit(default),
+                "invalid default send queue byte limit"
+            );
+            let limits: Box<[_]> = (0..queues)
+                .map(|q| {
+                    self.queue_bytes
+                        .get(q)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(default)
+                })
+                .collect();
+            assert!(
+                limits.iter().all(|&n| valid_limit(n)),
+                "invalid send queue byte limit"
+            );
+            let largest = limits.iter().copied().max().unwrap_or(default);
+            let global = self
+                .global_bytes
+                .unwrap_or((64 * 1024 * 1024).max(4 * largest));
+            assert!(global != 0, "global send byte limit must be nonzero");
+            (limits, global)
         }
     }
     #[derive(Debug)]
@@ -81,31 +135,7 @@ pub mod lockfree {
             queues: usize,
             ready: Arc<Ready>,
         ) -> Arc<Self> {
-            assert!(
-                config.queue_bytes.len() <= queues,
-                "too many send queue byte overrides"
-            );
-            assert!((1..=65536).contains(&config.max_active_queues));
-            assert!((1..=16777216).contains(&config.max_queued_messages));
-            let default = config
-                .per_queue_bytes
-                .unwrap_or((maximum as u64).max(4 * 1024 * 1024));
-            let limits: Box<[_]> = (0..queues)
-                .map(|q| {
-                    config
-                        .queue_bytes
-                        .get(q)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(default)
-                })
-                .collect();
-            assert!(default != 0 && default <= u64::MAX / 4);
-            assert!(limits.iter().all(|&n| n != 0 && n <= u64::MAX / 4));
-            let global_limit = config
-                .global_bytes
-                .unwrap_or((64 * 1024 * 1024).max(4 * limits.iter().copied().max().unwrap()));
-            assert!(global_limit != 0);
+            let (limits, global_limit) = config.effective_limits(maximum, queues);
             Arc::new(Self {
                 limits,
                 global_limit,
@@ -255,6 +285,9 @@ pub mod lockfree {
     pub enum ConnectFailure {
         TimedOut,
         InvalidAddress,
+        /// The endpoint already holds `NetworkThreadOptions::max_connections` associations, or its
+        /// receive memory budget cannot reserve another association's charge.
+        Capacity,
     }
     pub enum Event {
         Connected {
@@ -286,6 +319,7 @@ pub mod lockfree {
         pub send_dropped_invalid_queue: AtomicU64,
         pub receive_dropped_full: AtomicU64,
         pub inbound_refused_full: AtomicU64,
+        pub inbound_refused_capacity: AtomicU64,
         pub send_head_blocked: AtomicU64,
     }
     #[derive(Default, Debug, Clone, Copy)]
@@ -297,6 +331,9 @@ pub mod lockfree {
         pub send_dropped_invalid_queue: u64,
         pub receive_dropped_full: u64,
         pub inbound_refused_full: u64,
+        /// Inbound hellos for new associations dropped because the endpoint held
+        /// `max_connections` associations.
+        pub inbound_refused_capacity: u64,
         pub send_head_blocked: u64,
     }
     pub struct LockfreeEndpoint {
@@ -497,6 +534,7 @@ pub mod lockfree {
                 send_dropped_invalid_queue: c.send_dropped_invalid_queue.load(Ordering::Relaxed),
                 receive_dropped_full: c.receive_dropped_full.load(Ordering::Relaxed),
                 inbound_refused_full: c.inbound_refused_full.load(Ordering::Relaxed),
+                inbound_refused_capacity: c.inbound_refused_capacity.load(Ordering::Relaxed),
                 send_head_blocked: c.send_head_blocked.load(Ordering::Relaxed),
             }
         }

@@ -208,12 +208,75 @@ single congestion curve is paused for demonstrated forfeiture; existing bounded
 pacing credit, congestion cuts and the default 125 MiB/s startup hint are unchanged.
 This policy does **not** reduce an already excessive target to CPU capacity.
 
+## Connection capacity and memory budget
+
+Pump constructors (`stp::new`, `new_pump`, `new_pump_with_options`) hold at most
+`NetworkThreadOptions::max_connections` associations (default 1024, at least 1).
+The limit counts main-map associations, including handshakes in progress, plus
+scheduled restarts. Replacement candidates (a known peer handshaking again, at
+most one per association and 32 per endpoint) live inside their association and
+are not counted. Inbound hellos for a new association beyond the limit are
+dropped and counted in `Stats::inbound_refused_capacity`; local connects fail
+with `ConnectFailure::Capacity`. The association map reserves `max_connections`
+entries up front.
+
+Raising `max_connections` does not raise `SendQueueConfig::max_active_queues`
+(default 1024). That limit counts each allocated (association, logical queue)
+send lane, idle lanes included, until the association closes.
+
+`endpoint_memory_budget(max_message_size, &options)` returns a planning
+estimate for one endpoint:
+
+```text
+total = fixed + max_connections * per_connection + receive + send
+```
+
+- `fixed`: pump state, rings, the association map, and 32 replacement
+  candidates sized as associations.
+- `per_connection` (`connection_memory_bytes`): one association's protocol
+  state, receive windows, ACK maps, send lanes and in-flight encoder headers;
+  about 690 KiB with one logical queue and default rings.
+- `receive`: the receive budget's limit less the per-association receive
+  charges (reassembly, FEC decoders and their workers).
+- `send`: FEC encoders for admitted send work (bounded by
+  `SendQueueConfig::global_bytes`) plus the endpoint-wide retention pool.
+
+Each term is preallocated or capped, so the estimate does not grow with traffic
+or time. It excludes application payloads (queued sends, delivered messages not
+yet dropped) and is not a heap or RSS upper bound: allocator overhead and a
+small per-association allowance are calibrated, not proven. The receive term
+holds only for an endpoint with its own `ReceiveMemoryBudget`; size one with
+`receive_memory_for_connections`. A shared budget, including the 4 GiB
+process-wide default used when `receive_memory` is `None`, bounds all of its
+endpoints together. With defaults and a 1 MiB message limit, 1024 connections
+and a private 256 MiB receive allowance give about 1.3 GiB.
+
+FEC late-repair retention is one pool per endpoint (64 MiB of source, 4096
+messages) rather than 64 MiB per association. It admits first-come,
+best-effort: there is no per-peer share, waiting order or cross-peer eviction,
+so one peer can fill it and others then take `P4Forget::Quota`. A refusal drops
+late-repair retention for that message; it never blocks original sends.
+
+These limits apply to the pump constructors. The low-level
+`connect_to_endpoint` on a caller-owned map has no `max_connections` and gives
+each association its own retention pool.
+
 ## Compatibility
 
 Both peers must run this protocol: unknown handshake selectors are rejected.
 Constructor message limits are local and are not advertised to the peer, so
 coordinate them in your application if they matter. The wire format is specified
-in [PROTOCOL.md](PROTOCOL.md).
+in [PROTOCOL.md](PROTOCOL.md); connection capacity does not change it.
+
+Connection capacity changes the source API: exhaustive matches must handle
+`ConnectFailure::Capacity`, which also replaces `InvalidAddress` when the
+receive budget cannot reserve a local connect. Full struct literals and
+patterns must name `Stats::inbound_refused_capacity` and
+`NetworkThreadOptions::max_connections`; build options with
+`..Default::default()`. `get_connected`, `get_connected_mut` and
+`connect_to_endpoint` take a `ConnectionMap`
+(`HashMap<ConnectionKey, Box<ConnectionTrackingData>>`), so box values in
+caller-owned maps.
 
 ## Security and transport boundaries
 
