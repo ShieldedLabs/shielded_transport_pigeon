@@ -684,6 +684,25 @@ struct RetentionQuota {
     byte_limit: usize,
     slot_limit: usize,
     used: std::sync::Mutex<(usize, usize)>,
+    /// Endpoint-wide cap shared by every association's queues, so retained FEC source (and the
+    /// encoder kept with it) is bounded per endpoint rather than per connection.
+    pool: Option<std::sync::Arc<RetentionPool>>,
+}
+/// Retained FEC source bytes and slots across one endpoint.
+#[derive(Debug)]
+pub(crate) struct RetentionPool {
+    byte_limit: usize,
+    slot_limit: usize,
+    used: std::sync::Mutex<(usize, usize)>,
+}
+impl RetentionPool {
+    pub(crate) fn new(byte_limit: usize, slot_limit: usize) -> Self {
+        Self {
+            byte_limit,
+            slot_limit,
+            used: std::sync::Mutex::new((0, 0)),
+        }
+    }
 }
 impl RetentionQuota {
     fn new(count: usize) -> Self {
@@ -691,6 +710,7 @@ impl RetentionQuota {
             byte_limit: FEC_RETAIN_SOURCE_BYTES / count,
             slot_limit: FEC_RETAIN_SLOTS / count,
             used: std::sync::Mutex::new((0, 0)),
+            pool: None,
         }
     }
     fn acquire(
@@ -700,6 +720,14 @@ impl RetentionQuota {
         let mut used = self.used.lock().unwrap();
         if bytes > self.byte_limit.saturating_sub(used.0) || used.1 >= self.slot_limit {
             return None;
+        }
+        if let Some(pool) = &self.pool {
+            let mut shared = pool.used.lock().unwrap();
+            if bytes > pool.byte_limit.saturating_sub(shared.0) || shared.1 >= pool.slot_limit {
+                return None;
+            }
+            shared.0 += bytes;
+            shared.1 += 1;
         }
         used.0 += bytes;
         used.1 += 1;
@@ -719,6 +747,11 @@ impl Drop for RetentionLease {
         let mut used = self.quota.used.lock().unwrap();
         used.0 -= self.bytes;
         used.1 -= 1;
+        if let Some(pool) = &self.quota.pool {
+            let mut shared = pool.used.lock().unwrap();
+            shared.0 -= self.bytes;
+            shared.1 -= 1;
+        }
     }
 }
 #[derive(Debug)]
@@ -4462,6 +4495,14 @@ pub struct SendQueues {
 }
 impl SendQueues {
     pub fn new(count: usize, bounds: (u32, u32, u32)) -> Self {
+        Self::with_retention(count, bounds, None)
+    }
+    /// `pool` caps retention across every association that shares it (one per endpoint).
+    pub(crate) fn with_retention(
+        count: usize,
+        bounds: (u32, u32, u32),
+        pool: Option<&std::sync::Arc<RetentionPool>>,
+    ) -> Self {
         assert!((1..=64).contains(&count));
         let ids = std::sync::Arc::new(PackageAllocator::new());
         let target_state = crate::target_validation::RiskState::default();
@@ -4471,7 +4512,9 @@ impl SendQueues {
                 q.slipstream_queue = index;
                 q.target_state = target_state.clone();
                 q.package_allocator = Some(ids.clone());
-                q.retention_quota = std::sync::Arc::new(RetentionQuota::new(count));
+                let mut quota = RetentionQuota::new(count);
+                quota.pool = pool.cloned();
+                q.retention_quota = std::sync::Arc::new(quota);
                 q
             })
             .collect();
@@ -5131,6 +5174,9 @@ fn fill_packet_payload_with_unreliable_fragments(
     pad_application_payload(payload, cursor);
     payload.len()
 }
+/// Associations by peer. Values are boxed so the map's spare capacity costs a pointer, not a
+/// whole association; the pump sizes the map for `max_connections` up front.
+pub type ConnectionMap = HashMap<ConnectionKey, Box<ConnectionTrackingData>>;
 const RECEIVE_CONNECTION_BYTES: usize = (512 << 10) + crate::mtu_recovery::HISTORY_BYTES;
 #[derive(Debug)]
 pub struct ConnectionTrackingData {
@@ -5268,6 +5314,7 @@ impl ConnectionTrackingData {
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
+        retention: &std::sync::Arc<RetentionPool>,
     ) {
         let ConnectionState::Connected(live) = &self.connection_state else {
             return;
@@ -5321,7 +5368,11 @@ impl ConnectionTrackingData {
                 hello_packet_payload,
             },
             handshake_hash,
-            unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
+            unreliable_send_buffer: SendQueues::with_retention(
+                send_queue_count,
+                send_buffer_params,
+                Some(retention),
+            ),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
             unreliable_fec: FecRecvSlot::new_ring(1024),
@@ -6521,8 +6572,9 @@ pub fn increment_sequence_number_and_account(
     *send_sequence_number += 1;
     send_time_band[(new_head_index % 1024) as usize] = *send_sequence_number;
 }
+/// Look up a connected association in a caller-owned map.
 pub fn get_connected<'a>(
-    m: &'a HashMap<ConnectionKey, ConnectionTrackingData>,
+    m: &'a ConnectionMap,
     k: &ConnectionKey,
 ) -> Option<&'a ConnectionTrackingData> {
     let connection = m.get(k)?;
@@ -6532,7 +6584,7 @@ pub fn get_connected<'a>(
     Some(connection)
 }
 pub fn get_connected_mut<'a>(
-    m: &'a mut HashMap<ConnectionKey, ConnectionTrackingData>,
+    m: &'a mut ConnectionMap,
     k: &ConnectionKey,
 ) -> Option<&'a mut ConnectionTrackingData> {
     let connection = m.get_mut(k)?;
@@ -6550,8 +6602,10 @@ pub fn connection_state_string(state: &ConnectionState) -> &'static str {
         ConnectionState::Connected(_) => "Connected",
     }
 }
+/// Low-level insertion into a caller-owned map. Unlike the pump constructors this has no
+/// `max_connections` limit, and each call gives the association its own retention pool.
 pub fn connect_to_endpoint(
-    connections_map: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
+    connections_map: &mut ConnectionMap,
     my_connect_keypair: &IdentityKeyPair,
     endpoint: &STPAddress,
     send_buffer_params: (u32, u32, u32),
@@ -6570,10 +6624,14 @@ pub fn connect_to_endpoint(
         connection_receive_limit,
         max_message_size,
         DEFAULT_APPLICATION_PROTOCOLS,
+        &std::sync::Arc::new(RetentionPool::new(
+            FEC_RETAIN_SOURCE_BYTES,
+            FEC_RETAIN_SLOTS,
+        )),
     );
 }
 fn connect_to_endpoint_with_protocols(
-    connections_map: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
+    connections_map: &mut ConnectionMap,
     my_connect_keypair: &IdentityKeyPair,
     endpoint: &STPAddress,
     send_buffer_params: (u32, u32, u32),
@@ -6582,6 +6640,7 @@ fn connect_to_endpoint_with_protocols(
     connection_receive_limit: usize,
     max_message_size: usize,
     application_protocols: &[u64],
+    retention: &std::sync::Arc<RetentionPool>,
 ) {
     let magic2_block = build_magic2_client_block_with_protocols(application_protocols);
     let Some(receive_reservation) = budget.reserve(RECEIVE_CONNECTION_BYTES) else {
@@ -6622,7 +6681,7 @@ fn connect_to_endpoint_with_protocols(
     };
     connections_map.insert(
         ConnectionKey::from(endpoint),
-        ConnectionTrackingData {
+        Box::new(ConnectionTrackingData {
             replacement: None,
             peer_hello_digest: None,
             last_hello_work_ns: 0,
@@ -6641,11 +6700,15 @@ fn connect_to_endpoint_with_protocols(
             other_transport_identity: endpoint.key.clone(),
             connection_state,
             handshake_hash: [0u8; 64],
-            unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
+            unreliable_send_buffer: SendQueues::with_retention(
+                send_queue_count,
+                send_buffer_params,
+                Some(retention),
+            ),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
             unreliable_fec: FecRecvSlot::new_ring(1024),
-        },
+        }),
     );
 }
 const VERBOSE: bool = 0 != (1);
@@ -7604,7 +7667,7 @@ impl LocalAddressRefresh {
     fn observe_at(
         &mut self,
         pair: SourceAddresses,
-        connections: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
+        connections: &mut ConnectionMap,
         rings: &mut RingState,
         now: u64,
     ) -> bool {
@@ -7668,12 +7731,7 @@ impl LocalAddressRefresh {
         // logical connect, it is not a timeout or a cancellation.
         true
     }
-    fn expire(
-        &mut self,
-        now: u64,
-        connections: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
-        rings: &mut RingState,
-    ) {
+    fn expire(&mut self, now: u64, connections: &mut ConnectionMap, rings: &mut RingState) {
         // One logical 30-second attempt includes waiting for construction. Once
         // constructed, the core creation time carries this same original start.
         self.waiting.retain(|peer, (_, _, started)| {
@@ -7954,6 +8012,145 @@ pub(crate) struct CongestionPolicy {
     pub max_growth_uppsps: f64,
     pub relative_growth_per_rtt: f64,
 }
+/// Default `NetworkThreadOptions::max_connections`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+/// Memory planning estimate for one pump endpoint, excluding application payloads (messages
+/// queued for sending, messages delivered and not yet dropped). It is not a heap or RSS upper
+/// bound: allocator overhead and the small per-association allowance are calibrated, not proven.
+/// `total_bytes()` is `fixed + max_connections * per_connection + receive + send`; each term is
+/// preallocated or capped, so it does not grow with traffic or time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointMemoryBudget {
+    /// Pump state, rings, the association map sized for `max_connections`, and
+    /// up to 32 replacement candidates (a known peer handshaking again), each the size of an
+    /// association.
+    pub fixed_bytes: usize,
+    /// One association: protocol state, receive windows, send lanes and the encoder headers of
+    /// the messages it has in flight. An idle association costs about the same.
+    pub per_connection_bytes: usize,
+    pub max_connections: usize,
+    /// Receive data beyond the per-association charges: reassembly, FEC decoders and their
+    /// workers. This is `receive_memory`'s limit less the association charges, so it holds only
+    /// if the endpoint has its own `ReceiveMemoryBudget`; a shared budget (including the 4 GiB
+    /// process default) bounds all of its endpoints together.
+    pub receive_bytes: usize,
+    /// Send-side codec memory: FEC encoders for admitted send work (bounded by
+    /// `SendQueueConfig::global_bytes`) and the endpoint-wide retention pool (retained source and
+    /// its encoders, 64 MiB / 4096 slots).
+    pub send_bytes: usize,
+}
+impl EndpointMemoryBudget {
+    pub fn total_bytes(&self) -> usize {
+        self.fixed_bytes
+            .saturating_add(
+                self.per_connection_bytes
+                    .saturating_mul(self.max_connections),
+            )
+            .saturating_add(self.receive_bytes)
+            .saturating_add(self.send_bytes)
+    }
+}
+/// Allowance per association for its small allocations (maps, deques, cipher state, ring
+/// bookkeeping, endpoint-side entries), calibrated by measuring heap growth with live
+/// associations.
+const CONNECTION_SMALL_BYTES: usize = 112 << 10;
+/// Per live FEC encoder beyond 5/4 of its source bytes (Wirehair measures about 9/8 + 24 KiB).
+const ENCODER_OVERHEAD_BYTES: usize = 32 << 10;
+/// Pump state independent of connections: packet buffers, socket state, scratch.
+const ENDPOINT_BASE_BYTES: usize = 1 << 20;
+/// Encoder bytes for `source` bytes of messages being FEC-encoded.
+const fn encoder_bytes(source: usize) -> usize {
+    source.saturating_add(source / 4)
+}
+/// Heap of one association with `send_queue_count` queues and `rings.send` lane slots.
+pub fn connection_memory_bytes(send_queue_count: usize, rings: &RingConfig) -> usize {
+    use std::mem::size_of;
+    let receive_windows = 1024 * (size_of::<ReassemblySlot>() + size_of::<FecRecvSlot>());
+    let ack_maps = 2 * PACKETS_WAITING_ACK_WORDS * size_of::<u64>();
+    let lane = rings
+        .send
+        .saturating_mul(size_of::<crate::lockfree::SendMessage>())
+        .saturating_add(256);
+    // Encoder headers of the active message per queue and one parked or suspended message.
+    let encoders = 2 * ENCODER_OVERHEAD_BYTES;
+    (size_of::<ConnectionTrackingData>()
+        + receive_windows
+        + ack_maps
+        + crate::mtu_recovery::HISTORY_BYTES
+        + size_of::<crate::lockfree::PeerSend>()
+        + CONNECTION_SMALL_BYTES)
+        .saturating_add(
+            send_queue_count
+                .saturating_mul(lane.saturating_add(size_of::<UnreliableSendBuffer>() + encoders)),
+        )
+}
+/// Planning estimate for a pump endpoint created with `options` and `max_message_size`; see
+/// `EndpointMemoryBudget` for the formula and what it excludes.
+///
+/// # Panics
+/// Panics for an invalid `options.send_queue`, as endpoint construction does.
+pub fn endpoint_memory_budget(
+    max_message_size: usize,
+    options: &NetworkThreadOptions,
+) -> EndpointMemoryBudget {
+    let max_message_size = max_message_size.min(MAX_JUMBOGRAM_LEN);
+    let per_connection = connection_memory_bytes(options.send_queue_count, &options.rings);
+    let max_connections = options.max_connections;
+    let map = max_connections.saturating_mul(2 * (std::mem::size_of::<ConnectionKey>() + 16));
+    let rings = options
+        .rings
+        .receive
+        .saturating_add(options.rings.control)
+        .saturating_mul(256);
+    let receive_limit = options.receive_memory.as_ref().map_or_else(
+        || crate::receive_memory::ReceiveMemoryBudget::default().limit(),
+        |r| r.limit(),
+    );
+    let (_, global) = options
+        .send_queue
+        .effective_limits(max_message_size, options.send_queue_count);
+    EndpointMemoryBudget {
+        fixed_bytes: ENDPOINT_BASE_BYTES
+            .saturating_add(map)
+            .saturating_add(rings)
+            .saturating_add(per_connection.saturating_mul(MAX_REPLACEMENTS)),
+        per_connection_bytes: per_connection,
+        max_connections,
+        receive_bytes: receive_limit.saturating_sub(
+            max_connections
+                .saturating_add(MAX_REPLACEMENTS)
+                .saturating_mul(RECEIVE_CONNECTION_BYTES),
+        ),
+        send_bytes: encoder_bytes(usize::try_from(global).unwrap_or(usize::MAX))
+            .saturating_add(FEC_RETAIN_SOURCE_BYTES)
+            .saturating_add(encoder_bytes(FEC_RETAIN_SOURCE_BYTES))
+            .saturating_add(FEC_RETAIN_SLOTS * ENCODER_OVERHEAD_BYTES),
+    }
+}
+/// Size of a private `ReceiveMemoryBudget` for an endpoint: the association charge for
+/// `max_connections` plus `MAX_REPLACEMENTS` replacement candidates, and `data_bytes` for receive
+/// data (at least what one association may hold, so a `max_message_size` message can arrive).
+pub fn receive_memory_for_connections(
+    max_connections: usize,
+    max_message_size: usize,
+    send_queue_count: usize,
+    data_bytes: usize,
+) -> Option<usize> {
+    let max_message_size = max_message_size.min(MAX_JUMBOGRAM_LEN);
+    max_connections
+        .checked_add(MAX_REPLACEMENTS)?
+        .checked_mul(RECEIVE_CONNECTION_BYTES)?
+        .checked_add(data_bytes.max(receive_connection_memory_limit(
+            max_message_size,
+            send_queue_count,
+        )?))
+}
+/// Options for `new`, `new_pump` and `new_pump_with_options`. Their endpoint-wide FEC
+/// retention pool admits first-come, best-effort: there is no per-peer share, waiting order or
+/// cross-peer eviction, so one peer may fill it and others then take `P4Forget::Quota`, which
+/// drops late-repair retention rather than blocking original sends.
+///
+/// Construct with `..Default::default()` so added fields do not break the literal.
 #[derive(Debug, Clone)]
 pub struct NetworkThreadOptions {
     /// Owned application IDs in client preference order, also the responder's
@@ -7971,6 +8168,19 @@ pub struct NetworkThreadOptions {
     pub send_queue_count: usize,
     /// Optional packet-rate caps in both directions; all unlimited by default.
     pub rate_limits: RateLimits,
+    /// Most associations this endpoint holds at once (default 1024, at least 1): main-map
+    /// associations, including handshakes in progress, plus scheduled restarts. Replacement
+    /// candidates (a known peer handshaking again; at most one per association and 32 per
+    /// endpoint) live inside their association and are not counted. A new-association hello beyond it is dropped and counted in
+    /// `Stats::inbound_refused_capacity`; a local connect beyond it fails with
+    /// `ConnectFailure::Capacity`. The association map reserves this capacity up front. It does
+    /// not raise `SendQueueConfig::max_active_queues` (default 1024), which counts each allocated
+    /// (association, logical queue) send lane until the association closes. See
+    /// `endpoint_memory_budget`.
+    pub max_connections: usize,
+    /// Receive budget shared by every endpoint given the same `Arc`. `None` uses a process-wide
+    /// 4 GiB default; to budget memory per endpoint, give each its own budget sized with
+    /// `receive_memory_for_connections`.
     pub receive_memory: Option<std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>>,
     pub bind_ip: Option<std::net::IpAddr>,
 }
@@ -7983,6 +8193,7 @@ impl Default for NetworkThreadOptions {
             send_queue: SendQueueConfig::default(),
             send_queue_count: 1,
             rate_limits: RateLimits::default(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             receive_memory: None,
             bind_ip: None,
         }
@@ -8044,6 +8255,12 @@ pub(crate) fn new_reference_pump_with_options(
         (1..=64).contains(&send_queue_count),
         "send_queue_count must be 1..=64"
     );
+    let max_connections = options.max_connections;
+    assert!(max_connections >= 1, "max_connections must be at least 1");
+    let retention_pool = std::sync::Arc::new(RetentionPool::new(
+        FEC_RETAIN_SOURCE_BYTES,
+        FEC_RETAIN_SLOTS,
+    ));
     static DEFAULT_RECEIVE_MEMORY: std::sync::OnceLock<
         std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
     > = std::sync::OnceLock::new();
@@ -8095,7 +8312,7 @@ pub(crate) fn new_reference_pump_with_options(
         let mut kernel_drops_read_ns = 0u64;
         let mut cpu_read_ns = 0u64;
         let mut network_cpu = (0u64, 0u64);
-        let mut connections_map = HashMap::<ConnectionKey, ConnectionTrackingData>::new();
+        let mut connections_map = ConnectionMap::with_capacity(max_connections);
         let mut out_total = OutTotal::default();
         let mut in_total = ReceiveCap::default();
         let mut ready_peers = HashMap::new();
@@ -8237,6 +8454,16 @@ pub(crate) fn new_reference_pump_with_options(
                                             // The existing association/restart owns its lifecycle
                                             // and timers. Still account for this control admission
                                             // through the shared tail below.
+                                        } else if connections_map.len() + refresh.waiting.len()
+                                            >= max_connections
+                                        {
+                                            ring_state.pending.push_back(
+                                                RingEvent::ConnectFailed {
+                                                    address,
+                                                    reason: ConnectFailure::Capacity,
+                                                }
+                                                .into(),
+                                            );
                                         } else if let Some(keypair) =
                                             my_keypairs.iter().find(|kp| {
                                                 kp.magic1 == address.magic1
@@ -8253,14 +8480,17 @@ pub(crate) fn new_reference_pump_with_options(
                                                 connection_receive_limit,
                                                 max_message_size,
                                                 &application_protocols,
+                                                &retention_pool,
                                             );
                                             if connections_map.contains_key(&peer) {
                                                 ring_state.connects.insert(peer, address);
                                             } else {
+                                                // Only the receive-budget reservation can refuse
+                                                // a valid local connect.
                                                 ring_state.pending.push_back(
                                                     RingEvent::ConnectFailed {
                                                         address,
-                                                        reason: ConnectFailure::InvalidAddress,
+                                                        reason: ConnectFailure::Capacity,
                                                     }
                                                     .into(),
                                                 );
@@ -8397,7 +8627,9 @@ pub(crate) fn new_reference_pump_with_options(
                             port: w.port,
                             key_15_bits: load_u16(&w.key[0..2]) << 1,
                         };
-                        if connections_map.contains_key(&key) || refresh.waiting.contains_key(&key)
+                        if connections_map.contains_key(&key)
+                            || refresh.waiting.contains_key(&key)
+                            || connections_map.len() + refresh.waiting.len() >= max_connections
                         {
                             continue;
                         }
@@ -8413,6 +8645,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     connection_receive_limit,
                                     max_message_size,
                                     &application_protocols,
+                                    &retention_pool,
                                 );
                                 if connections_map.contains_key(&key) {
                                     refresh.retrying.insert(key);
@@ -8599,6 +8832,7 @@ pub(crate) fn new_reference_pump_with_options(
                             connection_receive_limit,
                             max_message_size,
                             &application_protocols,
+                            &retention_pool,
                         );
                         budget.progressed();
                         if let Some(conn) = connections_map.get_mut(&peer) {
@@ -8704,6 +8938,19 @@ pub(crate) fn new_reference_pump_with_options(
                                                 if refresh.waiting.contains_key(&connection_key) {
                                                     break;
                                                 }
+                                                if connections_map.len() + refresh.waiting.len()
+                                                    >= max_connections
+                                                {
+                                                    if let Some(n) = thread_inner.native.get() {
+                                                        n.counters
+                                                            .inbound_refused_capacity
+                                                            .fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                    break;
+                                                }
                                                 let Some(receive_reservation) = receive_memory
                                                     .reserve(RECEIVE_CONNECTION_BYTES)
                                                 else {
@@ -8725,7 +8972,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     &packet_memory_send
                                                         [0..6 + 32 + SERVER_HELLO_PAYLOAD_LEN],
                                                 );
-                                                connections_map.insert(connection_key,
+                                                connections_map.insert(connection_key, Box::new(
                                                 ConnectionTrackingData {
                                                     replacement: None, peer_hello_digest: None, last_hello_work_ns: 0,
                                                     receive_reservation,
@@ -8737,10 +8984,10 @@ pub(crate) fn new_reference_pump_with_options(
                                                     other_transport_identity: client_key,
                                                     connection_state: ConnectionState::SendingServerHelloPlaintext { magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload },
                                                     handshake_hash: [0u8; 64],
-                                                    unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
+                                                    unreliable_send_buffer: SendQueues::with_retention(send_queue_count, send_buffer_params, Some(&retention_pool)),
                                                     receive_index: ReceiveIndex::default(),
                 unreliable_reassembly: ReassemblySlot::new_ring(1024),
-                                                    unreliable_fec: FecRecvSlot::new_ring(1024), }, );
+                                                    unreliable_fec: FecRecvSlot::new_ring(1024), }), );
                                             }
                                         }
                                     }
@@ -8827,6 +9074,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                                     max_message_size,
                                                                     send_queue_count,
                                                                     send_buffer_params,
+                                                                    &retention_pool,
                                                                 );
                                                             break;
                                                         }
@@ -8854,6 +9102,16 @@ pub(crate) fn new_reference_pump_with_options(
                                                     // resources free during this receive batch.
                                                     if refresh.waiting.contains_key(&connection_key)
                                                     {
+                                                        break;
+                                                    }
+                                                    if connections_map.len() + refresh.waiting.len()
+                                                        >= max_connections
+                                                    {
+                                                        if let Some(n) = thread_inner.native.get() {
+                                                            n.counters
+                                                                .inbound_refused_capacity
+                                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                        }
                                                         break;
                                                     }
                                                     let Some(receive_reservation) = receive_memory
@@ -8885,7 +9143,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     let handshake_hash =
                                                         get_handshake_hash(&new_handshake);
                                                     let cipher = ConnectionCipherTriplet::new_from_old_init_only(new_handshake.into_stateless_transport_mode().expect("Cannot fail given assert above."));
-                                                    connections_map.insert(connection_key,
+                                                    connections_map.insert(connection_key, Box::new(
                                                     ConnectionTrackingData {
                                                         replacement: None, peer_hello_digest: Some(hello_digest), last_hello_work_ns: 0,
                                                         receive_reservation,
@@ -8897,10 +9155,10 @@ pub(crate) fn new_reference_pump_with_options(
                                                         other_transport_identity: client_key,
                                                         connection_state: ConnectionState::SendingServerHello { cipher, magic1, magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload },
                                                         handshake_hash,
-                                                        unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
+                                                        unreliable_send_buffer: SendQueues::with_retention(send_queue_count, send_buffer_params, Some(&retention_pool)),
                                                     receive_index: ReceiveIndex::default(),
                 unreliable_reassembly: ReassemblySlot::new_ring(1024),
-                                                        unreliable_fec: FecRecvSlot::new_ring(1024), }, );
+                                                        unreliable_fec: FecRecvSlot::new_ring(1024), }), );
                                                 }
                                             }
                                         }
@@ -9034,7 +9292,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 // dies here. Worker completions carry the old budget Arc and cannot match.
                                                 let replacement =
                                                     existing_connection.replacement.take().unwrap();
-                                                *existing_connection = *replacement;
+                                                **existing_connection = *replacement;
                                                 receive_queue.discard_peer(connection_key);
                                                 preopened = Some((nonce, n));
                                             }
@@ -12693,5 +12951,138 @@ mod tests {
         let (c, q) = drain_with(Encode::Steps(16), &[&message], |seq| if seq < 2500 { 1200 } else { 1100 });
         assert!(c.symbols == six.symbols, "symbol streams differ");
         eprintln!("prefetch hits {} misses {}", q.fec_prefetch_hits, q.fec_prefetch_misses);
+    }
+    #[test]
+    fn retention_pool_is_shared_and_released_across_associations() {
+        let pool = std::sync::Arc::new(RetentionPool::new(100, 2));
+        let bounds = (1_000_000, 32 << 20, 32 << 20);
+        let a = SendQueues::with_retention(1, bounds, Some(&pool));
+        let b = SendQueues::with_retention(1, bounds, Some(&pool));
+        let quota_a = &a.queues[0].retention_quota;
+        let quota_b = &b.queues[0].retention_quota;
+        let first = quota_a.acquire(60).expect("pool has room");
+        assert!(quota_b.acquire(60).is_none(), "byte cap is endpoint-wide");
+        let second = quota_b.acquire(40).expect("pool has room");
+        assert!(quota_a.acquire(0).is_none(), "slot cap is endpoint-wide");
+        drop(first);
+        let third = quota_b.acquire(60).expect("lease released");
+        drop((second, third));
+        assert_eq!(*pool.used.lock().unwrap(), (0, 0));
+    }
+    #[test]
+    fn endpoint_memory_budget_terms_add_up() {
+        let options = NetworkThreadOptions::default();
+        let budget = endpoint_memory_budget(1 << 20, &options);
+        assert_eq!(budget.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(
+            budget.per_connection_bytes,
+            connection_memory_bytes(options.send_queue_count, &options.rings)
+        );
+        assert_eq!(
+            budget.total_bytes(),
+            budget.fixed_bytes
+                + budget.per_connection_bytes * budget.max_connections
+                + budget.receive_bytes
+                + budget.send_bytes
+        );
+        assert_eq!(
+            budget.receive_bytes,
+            crate::receive_memory::ReceiveMemoryBudget::default().limit()
+                - (DEFAULT_MAX_CONNECTIONS + MAX_REPLACEMENTS) * RECEIVE_CONNECTION_BYTES
+        );
+        let doubled = endpoint_memory_budget(
+            1 << 20,
+            &NetworkThreadOptions {
+                max_connections: 2 * DEFAULT_MAX_CONNECTIONS,
+                ..Default::default()
+            },
+        );
+        assert!(doubled.total_bytes() > budget.total_bytes());
+        assert_eq!(doubled.per_connection_bytes, budget.per_connection_bytes);
+        let more_queues = NetworkThreadOptions {
+            send_queue_count: 8,
+            ..Default::default()
+        };
+        assert!(
+            connection_memory_bytes(8, &more_queues.rings) > budget.per_connection_bytes,
+            "each logical queue adds a send lane"
+        );
+        let receive = receive_memory_for_connections(16, 1 << 20, 1, 0).unwrap();
+        assert!(receive >= (16 + MAX_REPLACEMENTS) * RECEIVE_CONNECTION_BYTES);
+        assert!(receive_memory_for_connections(usize::MAX, 1 << 20, 1, 0).is_none());
+    }
+    #[test]
+    fn max_connections_refuses_inbound_and_local_connects_beyond_the_cap() {
+        use crate::pump::{ConnectFailure, Event, Pump};
+        use std::time::{Duration, Instant};
+        fn endpoint(max_connections: usize) -> (Pump, crate::pump::LockfreeEndpoint, STPAddress) {
+            let probe = std::net::UdpSocket::bind("[::1]:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let key =
+                new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b)
+                    .unwrap();
+            let address = STPAddress::from(Ipv6Addr::LOCALHOST, port, &key);
+            let (pump, endpoint) = new_pump_with_options(
+                vec![key],
+                port,
+                None,
+                (1_000_000, 32 << 20, 32 << 20),
+                1 << 16,
+                NetworkThreadOptions {
+                    max_connections,
+                    ..Default::default()
+                },
+            );
+            (pump, endpoint, address)
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let run = |mut pump: Pump| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    pump.run_for(Duration::from_millis(20));
+                }
+            })
+        };
+        let (server_pump, mut server, server_address) = endpoint(1);
+        let (first_pump, mut first, _) = endpoint(4);
+        let (second_pump, mut second, second_address) = endpoint(4);
+        let workers = [run(server_pump), run(first_pump), run(second_pump)];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(first.try_connect(server_address.clone()));
+        let mut accepted = 0;
+        while accepted == 0 {
+            while let Some(event) = server.try_recv() {
+                accepted += usize::from(matches!(event, Event::Connected { .. }));
+            }
+            assert!(Instant::now() < deadline, "first connect timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(second.try_connect(server_address));
+        while server.stats().inbound_refused_capacity == 0 {
+            assert!(Instant::now() < deadline, "second hello was not refused");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(server.try_connect(second_address));
+        let mut refused = false;
+        while !refused {
+            while let Some(event) = server.try_recv() {
+                match event {
+                    Event::ConnectFailed { reason, .. } => {
+                        assert!(matches!(reason, ConnectFailure::Capacity));
+                        refused = true;
+                    }
+                    Event::Connected { .. } => panic!("connection beyond max_connections"),
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline, "local connect was not refused");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for worker in workers {
+            worker.join().unwrap();
+        }
     }
 }
