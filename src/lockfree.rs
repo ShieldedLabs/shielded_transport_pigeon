@@ -43,8 +43,10 @@ pub mod lockfree {
         pub queue_bytes: Vec<Option<u64>>,
         /// None derives max(64 MiB, four times the largest effective per-queue limit).
         pub global_bytes: Option<u64>,
-        /// Lazy lanes retained until their association closes, including lanes still owned by the core.
-        /// Must be 1..=65536. Receive-only peers do not allocate lanes.
+        /// Lazy lanes retained until their association closes, including idle lanes and lanes
+        /// still owned by the core. Defaults to 1024; must be 1..=65536. Receive-only peers do not
+        /// allocate lanes. Each (association, logical queue) with a lane counts, and raising
+        /// `NetworkThreadOptions::max_connections` does not raise this limit.
         pub max_active_queues: usize,
         /// Aggregate outstanding messages, including empty messages, lane rings and core work.
         /// Must be 1..=16777216.
