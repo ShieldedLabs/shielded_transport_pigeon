@@ -13085,4 +13085,49 @@ mod tests {
             worker.join().unwrap();
         }
     }
+    #[test]
+    fn effective_send_limits_reject_what_endpoint_construction_rejects() {
+        use crate::pump::SendQueueConfig;
+        let budget = |config: SendQueueConfig| {
+            std::panic::catch_unwind(|| {
+                endpoint_memory_budget(
+                    1 << 20,
+                    &NetworkThreadOptions {
+                        send_queue: config,
+                        send_queue_count: 2,
+                        ..Default::default()
+                    },
+                )
+            })
+            .is_ok()
+        };
+        assert!(budget(SendQueueConfig::default()));
+        assert!(!budget(SendQueueConfig {
+            queue_bytes: vec![None; 3],
+            ..Default::default()
+        }));
+        assert!(!budget(SendQueueConfig {
+            queue_bytes: vec![Some(0)],
+            ..Default::default()
+        }));
+        assert!(!budget(SendQueueConfig {
+            per_queue_bytes: Some(u64::MAX),
+            ..Default::default()
+        }));
+        assert!(!budget(SendQueueConfig {
+            global_bytes: Some(0),
+            ..Default::default()
+        }));
+        assert!(!budget(SendQueueConfig {
+            max_active_queues: 0,
+            ..Default::default()
+        }));
+        let (limits, global) = SendQueueConfig {
+            queue_bytes: vec![None, Some(32 << 20)],
+            ..Default::default()
+        }
+        .effective_limits(1 << 20, 2);
+        assert_eq!(&*limits, &[4 << 20, 32 << 20]);
+        assert_eq!(global, 128 << 20);
+    }
 }

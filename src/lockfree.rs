@@ -64,15 +64,34 @@ pub mod lockfree {
     impl SendQueueConfig {
         /// Per-queue byte limits and the global byte limit, with defaults resolved for a
         /// `max_message_size` endpoint with `queues` logical queues.
+        ///
+        /// # Panics
+        /// Panics for a configuration endpoint construction would reject: `queues` must be
+        /// 1..=64, overrides must fit that count, per-queue limits must be 1..=u64::MAX/4, the
+        /// global limit must be nonzero, and lane and message counts must be in range.
         pub fn effective_limits(
             &self,
             max_message_size: usize,
             queues: usize,
         ) -> (Box<[u64]>, u64) {
+            assert!(
+                (1..=64).contains(&queues),
+                "send_queue_count must be 1..=64"
+            );
+            assert!(
+                self.queue_bytes.len() <= queues,
+                "too many send queue byte overrides"
+            );
+            assert!((1..=65536).contains(&self.max_active_queues));
+            assert!((1..=16777216).contains(&self.max_queued_messages));
             let default = self
                 .per_queue_bytes
                 .unwrap_or((max_message_size as u64).max(4 * 1024 * 1024));
-            assert!(default != 0 && default <= u64::MAX / 4);
+            let valid_limit = |n: u64| n != 0 && n <= u64::MAX / 4;
+            assert!(
+                valid_limit(default),
+                "invalid default send queue byte limit"
+            );
             let limits: Box<[_]> = (0..queues)
                 .map(|q| {
                     self.queue_bytes
@@ -82,10 +101,15 @@ pub mod lockfree {
                         .unwrap_or(default)
                 })
                 .collect();
+            assert!(
+                limits.iter().all(|&n| valid_limit(n)),
+                "invalid send queue byte limit"
+            );
             let largest = limits.iter().copied().max().unwrap_or(default);
             let global = self
                 .global_bytes
                 .unwrap_or((64 * 1024 * 1024).max(4 * largest));
+            assert!(global != 0, "global send byte limit must be nonzero");
             (limits, global)
         }
     }
@@ -109,15 +133,7 @@ pub mod lockfree {
             queues: usize,
             ready: Arc<Ready>,
         ) -> Arc<Self> {
-            assert!(
-                config.queue_bytes.len() <= queues,
-                "too many send queue byte overrides"
-            );
-            assert!((1..=65536).contains(&config.max_active_queues));
-            assert!((1..=16777216).contains(&config.max_queued_messages));
             let (limits, global_limit) = config.effective_limits(maximum, queues);
-            assert!(limits.iter().all(|&n| n != 0 && n <= u64::MAX / 4));
-            assert!(global_limit != 0);
             Arc::new(Self {
                 limits,
                 global_limit,
