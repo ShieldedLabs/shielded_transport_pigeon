@@ -14,11 +14,25 @@
 //!       same-host peer is reached from the destination address itself.
 //!   cargo run --release --example netwatch_probe -- --bench
 //!       Idle cost: nanoseconds per NetWatch::poll() with nothing pending, versus one run of the source-address
-//!       probe the pump used to do every iteration (udp_probe_source_addresses).
+//!       probe the pump used to do every iteration (udp_probe_source_addresses). Then the per-send cost of a
+//!       source-pinned send against a plain one (NETWATCH_SEND_BENCH; on Windows that is WSASendMsg against sendto).
+//!   cargo run --release --example netwatch_probe -- --drive IFACE --prefix P (--peer ADDR | --target ADDR)...
+//!       Scripted, self-checking rotation scenario; needs root/Administrator because it changes addresses on IFACE
+//!       with ip, ifconfig or PowerShell. Before connecting it adds X = P:0:0:5afe:a/64; then it adds
+//!       Y = P:0:0:5afe:b/64 (a new address on the same prefix: no teardown, source stays X), deprecates X (no
+//!       teardown, source stays X), removes X (client#0 alone must reconnect, from Y, and exchange messages again)
+//!       and finally removes Y. Each step prints `check NAME: PASS|FAIL`, then `NETWATCH_DRIVE result=...`.
+//!       `send_failure_immediate` passes when the teardown came within 900 ms of the removal, which only the
+//!       failed-send (EADDRNOTAVAIL) trigger can do; the event path waits for a second of quiet.
+//!       Use --peer with a server on another machine (or namespace) that has an address in P::/64 on the same
+//!       link, e.g. `--serve` on a host with P::100: a same-host peer would be reached from its own address.
+//!       Example: server `ip addr add fd00:5afe::100/64 dev eth0; netwatch_probe --serve --seconds 90`, client
+//!       `netwatch_probe --drive eth0 --prefix fd00:5afe:: --peer fd00:5afe::100 --peer <server IPv4>`.
 //!   Other options: --port P (server port, default 47999), --server-bind ADDR (Linux), --watch-only.
 //!
-//! Each event line starts with seconds since start. The pinned source of a client association is the
-//! address the server prints for it. Expected outcomes:
+//! Each event line starts with seconds since start. The pinned source of a client association is the address the
+//! server prints for it; the server also returns it in every echo, and the client prints "server sees us as" when
+//! it changes. Expected outcomes:
 //!   * add or remove an unrelated address: "watch hit", the endpoints' checks run, zero teardowns;
 //!   * deprecate the address an association uses: no teardown (the pin stays; messages keep flowing);
 //!   * add a second address on the same prefix (a "new temporary address"): no teardown;
@@ -68,6 +82,8 @@ struct Options {
     server_bind: Option<std::net::IpAddr>,
     watch_only: bool,
     bench: bool,
+    drive: Option<String>,
+    prefix: Option<Ipv6Addr>,
 }
 
 fn parse_ip(s: &str) -> Ipv6Addr {
@@ -88,6 +104,8 @@ fn parse_options() -> Options {
         server_bind: None,
         watch_only: false,
         bench: false,
+        drive: None,
+        prefix: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -101,6 +119,8 @@ fn parse_options() -> Options {
             "--server-bind" => o.server_bind = Some(value().parse().expect("--server-bind ADDR")),
             "--watch-only" => o.watch_only = true,
             "--bench" => o.bench = true,
+            "--drive" => o.drive = Some(value()),
+            "--prefix" => o.prefix = Some(parse_ip(&value())),
             other => panic!("unknown argument {other}; see the comment at the top of examples/netwatch_probe.rs"),
         }
     }
@@ -173,6 +193,9 @@ struct Client {
     network_changed: u64,
     other_disconnects: u64,
     connects: u64,
+    echoes: u64,
+    // The client's source address as the server reports it in each echo.
+    seen_as: Option<Ipv6Addr>,
 }
 
 #[derive(Default)]
@@ -202,6 +225,41 @@ fn bench() {
     }
     let probe_ns = t.elapsed().as_nanos() as f64 / probes as f64;
     println!("NETWATCH_BENCH poll_ns={poll_ns:.0} old_probe_ns={probe_ns:.0} ratio={:.0} hits_during_bench={hits}", probe_ns / poll_ns);
+    send_bench(socket);
+}
+
+/// Per-send cost of a source-pinned send (one pktinfo control message; WSASendMsg on Windows) against the plain
+/// send (sendmsg with the traffic-class message on Linux and macOS, sendto on Windows), to a socket nobody reads.
+fn send_bench(socket: shielded_transport_pigeon::native_sockets::SockHandle) {
+    use shielded_transport_pigeon::native_sockets::{PacketDestination, udp_send_from, udp_send_with_congestion_and_dscp};
+    let sink = std::net::UdpSocket::bind("[::1]:0").unwrap();
+    let port = sink.local_addr().unwrap().port();
+    let payload = [0u8; 1200];
+    let source = PacketDestination { address: Ipv6Addr::LOCALHOST, interface: 0 };
+    let sends = 100_000u32;
+    let mut failed = 0;
+    let mut time = |pinned: bool| {
+        let t = Instant::now();
+        for _ in 0..sends {
+            let attempt = if pinned {
+                udp_send_from(socket, source, Ipv6Addr::LOCALHOST, port, &payload, Dscp::BestEffort, false)
+            } else {
+                udp_send_with_congestion_and_dscp(socket, Ipv6Addr::LOCALHOST, port, &payload, Dscp::BestEffort, false)
+            };
+            failed += attempt.error.is_some() as u32;
+        }
+        t.elapsed().as_nanos() as f64 / sends as f64
+    };
+    let plain = time(false);
+    let pinned = time(true);
+    let plain2 = time(false);
+    let pinned2 = time(true);
+    println!(
+        "NETWATCH_SEND_BENCH plain_send_ns={:.0} pinned_send_ns={:.0} extra_ns={:.0} failed_sends={failed}",
+        plain.min(plain2),
+        pinned.min(pinned2),
+        pinned.min(pinned2) - plain.min(plain2)
+    );
 }
 
 fn main() {
@@ -212,15 +270,19 @@ fn main() {
     }
     let start = Instant::now();
     let stamp = || format!("[{:9.3}]", start.elapsed().as_secs_f64());
-    let mut watch = NetWatch::open();
+    let watch = NetWatch::open();
     println!(
         "{} watcher {}",
         stamp(),
         if watch.is_some() { "open" } else { "unavailable (endpoints re-check every 5 s)" }
     );
-    let mut totals = Totals::default();
-    let end = start + Duration::from_secs(o.seconds);
 
+    if let (Some(interface), Some(prefix)) = (&o.drive, o.prefix) {
+        // The address under test must exist before the clients pick their source.
+        let (x, _) = drive_addresses(prefix);
+        address_command(interface, Change::Add, x);
+        std::thread::sleep(Duration::from_secs(3));
+    }
     let mut server = None;
     let local = !o.serve && o.peers.is_empty();
     if !o.watch_only && (o.serve || local) {
@@ -254,85 +316,18 @@ fn main() {
                 network_changed: 0,
                 other_disconnects: 0,
                 connects: 0,
+                echoes: 0,
+                seen_as: None,
             });
         }
     }
 
-    while Instant::now() < end {
-        if let Some(watch) = &mut watch {
-            if watch.poll() {
-                totals.hits += 1;
-                println!("{} watch hit #{}", stamp(), totals.hits);
-            }
-        }
-        if let Some((ep, _, _)) = &mut server {
-            while let Some(event) = ep.try_recv() {
-                match event {
-                    Event::Connected { peer, .. } => {
-                        totals.server_connects += 1;
-                        println!("{} server: connected peer [{}]:{}", stamp(), peer.ip, peer.port);
-                    }
-                    Event::Disconnected { peer, reason } => {
-                        if reason == DisconnectReason::NetworkChanged {
-                            totals.server_network_changed += 1;
-                        } else {
-                            totals.server_other_disconnects += 1;
-                        }
-                        println!("{} server: disconnected peer [{}]:{} {reason:?}", stamp(), peer.ip, peer.port);
-                    }
-                    Event::Message { peer, mut data } => {
-                        // Echo; a full ring just loses this echo, which then counts as lost.
-                        let _ = ep.try_send(peer, 0, Dscp::BestEffort, &mut data);
-                    }
-                    Event::ConnectFailed { .. } => {}
-                }
-            }
-        }
-        for c in &mut clients {
-            let peer = c.address.connection_key();
-            while let Some(event) = c.ep.try_recv() {
-                match event {
-                    Event::Connected { .. } => {
-                        c.connected = true;
-                        c.connects += 1;
-                        println!("{} {}: connected", stamp(), c.name);
-                    }
-                    Event::Disconnected { reason, .. } => {
-                        c.connected = false;
-                        if reason == DisconnectReason::NetworkChanged {
-                            c.network_changed += 1;
-                        } else {
-                            c.other_disconnects += 1;
-                        }
-                        println!("{} {}: disconnected {reason:?}", stamp(), c.name);
-                    }
-                    Event::ConnectFailed { reason, .. } => {
-                        println!("{} {}: connect failed {reason:?}; retrying", stamp(), c.name);
-                        let _ = c.ep.try_connect(c.address.clone());
-                    }
-                    Event::Message { data, .. } => {
-                        if let Ok(bytes) = <[u8; 8]>::try_from(&data[..]) {
-                            let seq = u64::from_le_bytes(bytes) as usize;
-                            if seq < c.echoed.len() {
-                                c.echoed[seq] = true;
-                            }
-                        }
-                    }
-                }
-            }
-            let now = Instant::now();
-            if c.connected && now >= c.next_send {
-                c.next_send = now + MESSAGE_INTERVAL;
-                let mut data = c.seq.to_le_bytes().to_vec();
-                if c.ep.try_send(peer, 0, Dscp::BestEffort, &mut data) {
-                    c.seq += 1;
-                    c.sent.push(now);
-                    c.echoed.push(false);
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    let mut probe = Probe { start, watch, totals: Totals::default(), server, clients };
+    match &o.drive {
+        Some(interface) => drive(&mut probe, interface, o.prefix.unwrap_or_else(|| panic!("--drive needs --prefix"))),
+        None => probe.run_for(Duration::from_secs(o.seconds)),
     }
+    let Probe { totals, server, clients, .. } = probe;
 
     let mut stats = Vec::new();
     if let Some((ep, _, _)) = &server {
@@ -371,5 +366,276 @@ fn main() {
         totals.server_other_disconnects,
         totals.server_connects,
         client_fields,
+    );
+}
+
+struct Probe {
+    start: Instant,
+    watch: Option<NetWatch>,
+    totals: Totals,
+    server: Option<(LockfreeEndpoint, Worker, u16)>,
+    clients: Vec<Client>,
+}
+
+impl Probe {
+    fn stamp(&self) -> String {
+        format!("[{:9.3}]", self.start.elapsed().as_secs_f64())
+    }
+
+    fn run_for(&mut self, duration: Duration) {
+        let end = Instant::now() + duration;
+        while Instant::now() < end {
+            self.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn tick(&mut self) {
+        let stamp = self.stamp();
+            if let Some(watch) = &mut self.watch {
+                if watch.poll() {
+                    self.totals.hits += 1;
+                    println!("{} watch hit #{}", stamp, self.totals.hits);
+                }
+            }
+            if let Some((ep, _, _)) = &mut self.server {
+                while let Some(event) = ep.try_recv() {
+                    match event {
+                        Event::Connected { peer, .. } => {
+                            self.totals.server_connects += 1;
+                            println!("{} server: connected peer [{}]:{}", stamp, peer.ip, peer.port);
+                        }
+                        Event::Disconnected { peer, reason } => {
+                            if reason == DisconnectReason::NetworkChanged {
+                                self.totals.server_network_changed += 1;
+                            } else {
+                                self.totals.server_other_disconnects += 1;
+                            }
+                            println!("{} server: disconnected peer [{}]:{} {reason:?}", stamp, peer.ip, peer.port);
+                        }
+                        Event::Message { peer, mut data } => {
+                            // Echo, followed by the address the message came from: the client's pinned source as this
+                            // server sees it. A full ring just loses this echo, which then counts as lost.
+                            data.extend_from_slice(&peer.ip.octets());
+                            let _ = ep.try_send(peer, 0, Dscp::BestEffort, &mut data);
+                        }
+                        Event::ConnectFailed { .. } => {}
+                    }
+                }
+            }
+            for c in &mut self.clients {
+                let peer = c.address.connection_key();
+                while let Some(event) = c.ep.try_recv() {
+                    match event {
+                        Event::Connected { .. } => {
+                            c.connected = true;
+                            c.connects += 1;
+                            println!("{} {}: connected", stamp, c.name);
+                        }
+                        Event::Disconnected { reason, .. } => {
+                            c.connected = false;
+                            if reason == DisconnectReason::NetworkChanged {
+                                c.network_changed += 1;
+                            } else {
+                                c.other_disconnects += 1;
+                            }
+                            println!("{} {}: disconnected {reason:?}", stamp, c.name);
+                        }
+                        Event::ConnectFailed { reason, .. } => {
+                            println!("{} {}: connect failed {reason:?}; retrying", stamp, c.name);
+                            let _ = c.ep.try_connect(c.address.clone());
+                        }
+                        Event::Message { data, .. } => {
+                            if data.len() == 24 {
+                                let seq = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+                                if seq < c.echoed.len() {
+                                    c.echoed[seq] = true;
+                                }
+                                c.echoes += 1;
+                                let seen = Ipv6Addr::from(<[u8; 16]>::try_from(&data[8..]).unwrap());
+                                if c.seen_as != Some(seen) {
+                                    c.seen_as = Some(seen);
+                                    println!("{} {}: server sees us as [{seen}]", stamp, c.name);
+                                }
+                            }
+                        }
+                    }
+                }
+                let now = Instant::now();
+                if c.connected && now >= c.next_send {
+                    c.next_send = now + MESSAGE_INTERVAL;
+                    let mut data = c.seq.to_le_bytes().to_vec();
+                    if c.ep.try_send(peer, 0, Dscp::BestEffort, &mut data) {
+                        c.seq += 1;
+                        c.sent.push(now);
+                        c.echoed.push(false);
+                    }
+                }
+            }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum Change {
+    Add,
+    Deprecate,
+    Remove,
+}
+
+/// X (the address the association is expected to use) and Y (a second address on the same /64, the "new
+/// temporary address") inside `prefix`.
+fn drive_addresses(prefix: Ipv6Addr) -> (Ipv6Addr, Ipv6Addr) {
+    let mut s = prefix.segments();
+    s[4..].copy_from_slice(&[0, 0, 0x5afe, 0xa]);
+    let x = Ipv6Addr::from(s);
+    s[7] = 0xb;
+    (x, Ipv6Addr::from(s))
+}
+
+/// Change one address with the platform's own tool (needs root/Administrator).
+fn address_command(interface: &str, change: Change, address: Ipv6Addr) {
+    let a = address.to_string();
+    let mut command;
+    if cfg!(target_os = "windows") {
+        let script = match change {
+            Change::Add => format!(
+                "New-NetIPAddress -InterfaceAlias '{interface}' -IPAddress {a} -PrefixLength 64 | Out-Null"
+            ),
+            Change::Deprecate => format!("Set-NetIPAddress -IPAddress {a} -PreferredLifetime ([TimeSpan]::Zero)"),
+            Change::Remove => format!("Remove-NetIPAddress -IPAddress {a} -Confirm:$false"),
+        };
+        command = std::process::Command::new("powershell");
+        command.args(["-NoProfile", "-Command", &script]);
+    } else if cfg!(target_os = "macos") {
+        command = std::process::Command::new("ifconfig");
+        command.args([interface, "inet6", &a]);
+        match change {
+            Change::Add => command.args(["prefixlen", "64", "alias"]),
+            Change::Deprecate => command.args(["prefixlen", "64", "deprecated"]),
+            Change::Remove => command.args(["-alias"]),
+        };
+    } else {
+        command = std::process::Command::new("ip");
+        let with_prefix = format!("{a}/64");
+        match change {
+            Change::Add => command.args(["-6", "addr", "add", &with_prefix, "dev", interface, "nodad"]),
+            Change::Deprecate => command.args([
+                "-6", "addr", "change", &with_prefix, "dev", interface, "nodad", "preferred_lft", "0",
+            ]),
+            Change::Remove => command.args(["-6", "addr", "del", &with_prefix, "dev", interface]),
+        };
+    }
+    let status = command.status();
+    println!("step: {change:?} {a} on {interface}: {status:?}");
+}
+
+/// Snapshot of what the checks compare across one step.
+#[derive(Clone)]
+struct Seen {
+    network_changed: Vec<u64>,
+    echoes: u64,
+}
+
+impl Probe {
+    fn seen(&self) -> Seen {
+        Seen {
+            network_changed: self.clients.iter().map(|c| c.network_changed).collect(),
+            echoes: self.clients[0].echoes,
+        }
+    }
+
+    /// Run until `done` holds or `timeout` passes; true if it held.
+    fn run_until(&mut self, timeout: Duration, done: impl Fn(&Probe) -> bool) -> bool {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            self.tick();
+            if done(self) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+}
+
+/// The scripted rotation scenario on client#0 (see the top of the file). Prints one line per check and a final
+/// `NETWATCH_DRIVE` verdict.
+fn drive(probe: &mut Probe, interface: &str, prefix: Ipv6Addr) {
+    let (x, y) = drive_addresses(prefix);
+    let mut failed: Vec<&str> = Vec::new();
+    let mut check = |name: &'static str, ok: bool, detail: String| {
+        println!("check {name}: {} {detail}", if ok { "PASS" } else { "FAIL" });
+        if !ok {
+            failed.push(name);
+        }
+    };
+    let up = probe.run_until(Duration::from_secs(20), |p| {
+        p.clients.iter().all(|c| c.connected) && p.clients[0].seen_as.is_some()
+    });
+    let source = probe.clients[0].seen_as;
+    check("source_is_x", up && source == Some(x), format!("expected [{x}], server sees {source:?}"));
+
+    // Steady steps: the association must stay up, keep its source and keep exchanging messages.
+    for (name, change, address) in [
+        ("new_address_kept", Change::Add, y),
+        ("deprecated_kept", Change::Deprecate, x),
+    ] {
+        let before = probe.seen();
+        address_command(interface, change, address);
+        probe.run_for(Duration::from_secs(5));
+        let after = probe.seen();
+        let source = probe.clients[0].seen_as;
+        check(
+            name,
+            after.network_changed == before.network_changed && source == Some(x) && after.echoes > before.echoes + 20,
+            format!(
+                "network_changed {:?} -> {:?}, source {source:?}, echoes +{}",
+                before.network_changed,
+                after.network_changed,
+                after.echoes - before.echoes
+            ),
+        );
+    }
+
+    // Removal: exactly client#0 gives way, reconnects from the OS's new choice and its messages flow again.
+    let before = probe.seen();
+    let removed = Instant::now();
+    address_command(interface, Change::Remove, x);
+    let torn = probe.run_until(Duration::from_secs(10), |p| p.clients[0].network_changed > before.network_changed[0]);
+    let latency = removed.elapsed();
+    check(
+        "removed_torn_down",
+        torn,
+        format!("client#0 disconnected NetworkChanged after {} ms", latency.as_millis()),
+    );
+    // The per-peer check waits for a second of quiet after an event, so a faster teardown can only come from
+    // the failed send (EADDRNOTAVAIL) path.
+    check(
+        "send_failure_immediate",
+        torn && latency < Duration::from_millis(900),
+        format!("{} ms (under 900 ms means the failed send triggered the check)", latency.as_millis()),
+    );
+    let echoes = before.echoes;
+    let back = probe.run_until(Duration::from_secs(20), |p| {
+        let c = &p.clients[0];
+        c.connected && c.seen_as.is_some_and(|s| s != x) && c.echoes > echoes + 20
+    });
+    let after = probe.seen();
+    let source = probe.clients[0].seen_as;
+    check(
+        "reconnected_new_source",
+        back && after.network_changed[0] == before.network_changed[0] + 1,
+        format!("source {source:?} (Y is [{y}]), network_changed {:?} -> {:?}", before.network_changed, after.network_changed),
+    );
+    check(
+        "others_untouched",
+        after.network_changed[1..] == before.network_changed[1..],
+        format!("{:?} -> {:?}", &before.network_changed[1..], &after.network_changed[1..]),
+    );
+    address_command(interface, Change::Remove, y);
+    println!(
+        "NETWATCH_DRIVE result={} failed=[{}]",
+        if failed.is_empty() { "PASS" } else { "FAIL" },
+        failed.join(",")
     );
 }
