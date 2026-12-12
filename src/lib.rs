@@ -26,6 +26,7 @@ mod fec_modules;
 #[path = "lockfree.rs"]
 mod lockfree_modules;
 pub mod native_sockets;
+pub mod netwatch;
 pub mod stp;
 mod wire;
 pub use crypto::helpers;
