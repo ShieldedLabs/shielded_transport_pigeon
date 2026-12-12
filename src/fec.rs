@@ -1610,11 +1610,16 @@ pub mod target_validation {
         if total == 0 {
             return 0;
         }
-        let units = total / crate::stp::ADAPTIVE_MIN_UNIT_LEN;
+        let units = total / crate::stp::SEND_MIN_UNIT_LEN;
         let units = if units == 0 { 1 } else { units };
-        (units + (total - units) / crate::stp::FEC_MIN_BLOCK_BYTES) as u64
+        (units + (total - units) / crate::stp::SEND_FEC_MIN_BLOCK_BYTES) as u64
     }
-    const MAX_TAIL_PLAN_K: u32 = adaptive_root_source_upper(crate::stp::MAX_JUMBOGRAM_LEN) as u32;
+    const _: () = assert!(
+        adaptive_root_source_upper(crate::stp::MAX_JUMBOGRAM_LEN) <= u32::MAX as u64,
+        "the tail-plan k bound must fit u32 at this minimum TU"
+    );
+    pub(crate) const MAX_TAIL_PLAN_K: u32 =
+        adaptive_root_source_upper(crate::stp::MAX_JUMBOGRAM_LEN) as u32;
     /// The shipped cohort profile: `(name, p, h, mix seed)`.
     const CONFIG: (&str, f64, f64, u64) = ("b20r20", 0.005739999999999967, 33.333333333333336, MIX_SEED);
     /// The shipped target policy `(p, h, e)`: base loss floor, horizon and exponent.
@@ -2234,7 +2239,7 @@ pub mod target_validation {
             profile,
             loss,
             0,
-            crate::stp::ADAPTIVE_MIN_UNIT_LEN as u32,
+            crate::stp::SEND_MIN_UNIT_LEN as u32,
             root_total,
             tv_override(),
         )?;
