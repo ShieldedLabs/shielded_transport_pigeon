@@ -5141,7 +5141,11 @@ pub struct ConnectionTrackingData {
     peer_hello_digest: Option<[u8; 32]>,
     last_hello_work_ns: u64,
     pub creation_time_ns: u64,
+    /// The local address the peer knows this association by (where its packets arrive); UNSPECIFIED until the
+    /// first one. Never changed while the association lives.
     pub my_ip: Ipv6Addr,
+    /// The interface `my_ip` packets arrived on (0 if unknown); scopes link-local addresses.
+    pub my_interface: u32,
     pub my_transport_identity_keypair: IdentityKeyPair,
     pub two_byte_send_prefix: u16,
     pub other_ip: Ipv6Addr,
@@ -5308,6 +5312,7 @@ impl ConnectionTrackingData {
             .with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
             creation_time_ns: now,
             my_ip: self.my_ip,
+            my_interface: self.my_interface,
             my_transport_identity_keypair: self.my_transport_identity_keypair.clone(),
             two_byte_send_prefix: self.two_byte_send_prefix,
             other_ip: self.other_ip,
@@ -6634,6 +6639,7 @@ fn connect_to_endpoint_with_protocols(
             .with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
             creation_time_ns: monotonic_clock_ns(),
             my_ip: Ipv6Addr::UNSPECIFIED,
+            my_interface: 0,
             my_transport_identity_keypair: my_connect_keypair.clone(),
             two_byte_send_prefix: load_u16(&my_connect_keypair.public[0..2]) << 1,
             other_ip: endpoint.ip,
@@ -7582,79 +7588,173 @@ use crate::lockfree::{ConnectFailure, Control, DisconnectReason, Event as RingEv
 pub use crate::lockfree::{LockfreeEndpoint, RingConfig, SendQueueConfig};
 use crate::lockfree::{NativeEvent, PeerSend};
 use crate::port::{Port, Ready as CoreReady};
-type SourceAddresses = (Option<Ipv6Addr>, Option<Ipv6Addr>);
+/// Pin an association to the local address its peer reached it on, the first time that is known.
+fn pin_source(connection: &mut ConnectionTrackingData, destination: PacketDestination) {
+    if connection.my_ip.is_unspecified() {
+        connection.my_ip = destination.address;
+        connection.my_interface = destination.interface;
+    }
+}
 fn refresh_clock_ns(_port: u16) -> u64 {
     monotonic_clock_ns()
 }
-fn pump_source_addresses(
-    socket: &mut SockHandle,
-    port: u16,
-    bind_ip: Option<std::net::IpAddr>,
-) -> SourceAddresses {
-    let routes = udp_probe_source_addresses(*socket);
-    refresh_udp_send_source(socket, bind_ip, routes)
-}
+// Network changes (see netwatch.rs). The OS watcher is polled at the start of every pump iteration: one system call
+// (an atomic on Windows) when nothing happened. A hit only schedules the per-peer check, which runs once the events
+// have been quiet for NETWORK_QUIET_NS, and at most NETWORK_SETTLE_CAP_NS after the first of them. Without a
+// watcher the check runs every NETWORK_FALLBACK_NS.
+const NETWORK_QUIET_NS: u64 = 1_000_000_000;
+const NETWORK_SETTLE_CAP_NS: u64 = 3_000_000_000;
+const NETWORK_FALLBACK_NS: u64 = 5_000_000_000;
 #[derive(Default)]
 struct LocalAddressRefresh {
-    observed: SourceAddresses,
     waiting: HashMap<ConnectionKey, (STPAddress, IdentityKeyPair, u64)>,
     retrying: std::collections::HashSet<ConnectionKey>,
+    opened: bool,
+    watch: Option<crate::netwatch::NetWatch>,
+    query: Option<crate::netwatch::PathQuery>,
+    // Monotonic times of the first and the latest unchecked event; 0 when no check is pending.
+    first_event_ns: u64,
+    last_event_ns: u64,
+    next_fallback_ns: u64,
+    addresses: Vec<crate::netwatch::LocalAddress>,
 }
 impl LocalAddressRefresh {
-    fn observe_at(
+    /// Poll the watcher (opening it on first use). True on a hit.
+    fn poll(&mut self, now: u64) -> bool {
+        if !self.opened {
+            self.opened = true;
+            self.watch = crate::netwatch::NetWatch::open();
+            self.query = crate::netwatch::PathQuery::open();
+            self.next_fallback_ns = now.saturating_add(NETWORK_FALLBACK_NS);
+        }
+        let hit = match &mut self.watch {
+            Some(watch) => watch.poll(),
+            None => now >= self.next_fallback_ns,
+        };
+        if !hit {
+            return false;
+        }
+        if self.watch.is_none() {
+            // The timer is the event; it needs no settling.
+            self.next_fallback_ns = now.saturating_add(NETWORK_FALLBACK_NS);
+            self.check_now(now);
+            return true;
+        }
+        if self.first_event_ns == 0 {
+            self.first_event_ns = now.max(1);
+        }
+        self.last_event_ns = now;
+        true
+    }
+    /// Make the pending check due immediately (a send failed because its source address is gone).
+    fn check_now(&mut self, now: u64) {
+        self.first_event_ns = now.saturating_sub(NETWORK_SETTLE_CAP_NS).max(1);
+        self.last_event_ns = self.first_event_ns;
+    }
+    /// The next time the pump must wake for network-change work: a pending check, or the fallback timer.
+    fn network_deadline_ns(&self) -> Option<u64> {
+        match (self.check_due_ns(), self.opened && self.watch.is_none()) {
+            (Some(due), _) => Some(due),
+            (None, true) => Some(self.next_fallback_ns),
+            (None, false) => None,
+        }
+    }
+    /// When the pending per-peer check is due, if one is pending.
+    fn check_due_ns(&self) -> Option<u64> {
+        if self.first_event_ns == 0 {
+            return None;
+        }
+        Some(
+            self.last_event_ns
+                .saturating_add(NETWORK_QUIET_NS)
+                .min(self.first_event_ns.saturating_add(NETWORK_SETTLE_CAP_NS)),
+        )
+    }
+    /// The per-peer check. Each association pinned to a local source is examined on its own; the broken ones are
+    /// torn down and remembered for a restart, every other association keeps running untouched. Returns the peers
+    /// torn down, or None when the check could not run (no route/address query on this platform, or the address
+    /// table could not be read: a failed lookup is never evidence of a change).
+    fn check(
         &mut self,
-        pair: SourceAddresses,
+        socket: &mut SockHandle,
+        bind_ip: Option<std::net::IpAddr>,
         connections: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
         rings: &mut RingState,
         now: u64,
-    ) -> bool {
-        fn latch(stored: &mut Option<Ipv6Addr>, lookup: Option<Ipv6Addr>) -> bool {
-            let Some(address) = lookup else {
-                return false;
+    ) -> Option<Vec<ConnectionKey>> {
+        use crate::netwatch::{check_path, is_link_local, is_loopback, RouteAnswer};
+        self.first_event_ns = 0;
+        let query = self.query.as_mut()?;
+        if !query.addresses(&mut self.addresses) {
+            return None;
+        }
+        let pin = refresh_udp_send_source(socket, bind_ip, &self.addresses);
+        let mut broken = Vec::new();
+        for (peer, conn) in connections.iter() {
+            // An association without a pinned source has not heard from its peer yet; the kernel picks its
+            // source per send, so it follows the new route by itself.
+            if conn.my_ip.is_unspecified() || is_loopback(peer.ip) {
+                continue;
+            }
+            let route = if is_link_local(peer.ip) {
+                RouteAnswer::Unknown
+            } else {
+                query.route(peer.ip, 0)
             };
-            let changed = stored.is_some_and(|old| old != address);
-            *stored = Some(address);
-            changed
+            let mut verdict = check_path(conn.my_ip, conn.my_interface, peer.ip, &self.addresses, route);
+            // Sends are not pinned per association yet: they leave from the endpoint's IPv6 pin or from the
+            // kernel's choice. If that is no longer the address the peer knows us by, the peer drops them.
+            if !verdict.broken() && !is_link_local(peer.ip) {
+                let sender = match (pin, route) {
+                    (Some(pin), _) if peer.ip.to_ipv4_mapped().is_none() => pin,
+                    (_, RouteAnswer::Route(route)) if !route.local => route.source,
+                    _ => conn.my_ip,
+                };
+                if !sender.is_unspecified() && sender != conn.my_ip {
+                    verdict = crate::netwatch::PathVerdict::InterfaceMoved;
+                }
+            }
+            if verdict.broken() {
+                broken.push(*peer);
+            }
         }
-        // Each family's first successful lookup establishes its own baseline.
-        // Failure is unknown, not evidence that the last successful source changed.
-        let v4_changed = latch(&mut self.observed.0, pair.0);
-        let v6_changed = latch(&mut self.observed.1, pair.1);
-        if !v4_changed && !v6_changed {
-            return false;
+        for peer in &broken {
+            self.fail(*peer, connections, rings, now);
         }
+        Some(broken)
+    }
+    /// Tear one association down for a network change and remember it for a restart.
+    fn fail(
+        &mut self,
+        peer: ConnectionKey,
+        connections: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
+        rings: &mut RingState,
+        now: u64,
+    ) {
+        let Some(old) = connections.remove(&peer) else {
+            return;
+        };
         // Save only live associations and locally requested/restarted attempts. An
         // unsolicited incomplete incoming handshake is not a remembered peer.
-        for (peer, old) in connections.drain() {
-            if old.is_connected()
-                || rings.connects.contains_key(&peer)
-                || self.retrying.contains(&peer)
-            {
-                let address = old.address();
-                // Native established peers acquire lifecycle ownership at schedule
-                // time, including when resources prevent constructing a handshake.
-                if rings.peers.contains_key(&peer) {
-                    rings
-                        .connects
-                        .entry(peer)
-                        .or_insert_with(|| address.clone());
-                }
-                let started = if old.is_connected() {
-                    now
-                } else {
-                    old.creation_time_ns
-                };
-                self.waiting.insert(
-                    peer,
-                    (address, old.my_transport_identity_keypair.clone(), started),
-                );
+        if old.is_connected() || rings.connects.contains_key(&peer) || self.retrying.contains(&peer) {
+            let address = old.address();
+            // Native established peers acquire lifecycle ownership at schedule
+            // time, including when resources prevent constructing a handshake.
+            if rings.peers.contains_key(&peer) {
+                rings.connects.entry(peer).or_insert_with(|| address.clone());
             }
-            // Dropping old also drops candidates, admitted sends, decoder ingress,
-            // receive reservations and all cipher/counter state.
+            let started = if old.is_connected() {
+                now
+            } else {
+                old.creation_time_ns
+            };
+            self.waiting
+                .insert(peer, (address, old.my_transport_identity_keypair.clone(), started));
         }
-        self.retrying.clear();
-        let old_peers: Vec<_> = rings.peers.drain().map(|(peer, _)| peer).collect();
-        for peer in old_peers {
+        // Dropping old also drops candidates, admitted sends, decoder ingress,
+        // receive reservations and all cipher/counter state.
+        self.retrying.remove(&peer);
+        if rings.peers.remove(&peer).is_some() {
             let association = rings.close_peer(peer);
             rings.pending.push_back(NativeEvent {
                 event: RingEvent::Disconnected {
@@ -7664,9 +7764,8 @@ impl LocalAddressRefresh {
                 association,
             });
         }
-        // Keep pending outbound requests: changing interfaces retries the same
+        // A pending outbound request stays: changing interfaces retries the same
         // logical connect, it is not a timeout or a cancellation.
-        true
     }
     fn expire(
         &mut self,
@@ -8117,45 +8216,53 @@ pub(crate) fn new_reference_pump_with_options(
         let run = move |mut budget: crate::pump::Deadline| {
             service_call = service_call.wrapping_add(1);
             let service_entered_ns = monotonic_clock_ns();
-            // Exactly one fresh observation per public service call, never per loop
-            // iteration. Observation/retirement also happens with an expired budget.
-            let pair = pump_source_addresses(&mut socket_owner.0, my_port, bind_ip);
-            let socket = socket_owner.0;
+            let mut socket = socket_owner.0;
             let caller_deadline = budget.instant;
-            let _owners = (&exit, &socket_owner);
-            if refresh.observe_at(
-                pair,
-                &mut connections_map,
-                &mut ring_state,
-                refresh_clock_ns(my_port),
-            ) {
-                receive_queue.messages.clear();
-                receive_queue.reservations.clear();
-                receive_queue.bytes = 0;
-                // Old jobs can finish against the abandoned channel, never against
-                // a fresh association. Their guards retain honest memory accounting.
-                (fec_done_tx, fec_done_rx) = std::sync::mpsc::channel();
-                pending_receive = None;
-                send_keys.clear();
-                fec_sweep_keys.clear();
-                fec_sweep_root_index = 0;
-                fec_sweep_ns = 0;
-                active_wait = None;
-                wake_hint = Some(std::time::Instant::now());
-                receive_round = 0;
-                receiving = true;
-                receive_notified = false;
-                ready_peers.clear();
-                ready_used = 0;
-                thread_inner.transport_ready();
-                if thread_inner.native.get().is_some() {
-                    ring_state.flush(&thread_inner);
-                }
-            }
+            // Ties the socket and exit owners to the service closure without holding a borrow.
+            let _ = (&exit, &socket_owner);
             if !budget.work_allowed {
                 return wake_hint;
             }
             loop {
+                let network_now = monotonic_clock_ns();
+                if refresh.poll(network_now) {
+                    if let Some(n) = thread_inner.native.get() {
+                        n.counters
+                            .network_events
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if refresh.check_due_ns().is_some_and(|due| network_now >= due) {
+                    let checked = refresh.check(
+                        &mut socket_owner.0,
+                        bind_ip,
+                        &mut connections_map,
+                        &mut ring_state,
+                        network_now,
+                    );
+                    socket = socket_owner.0;
+                    if let Some(broken) = checked {
+                        if let Some(n) = thread_inner.native.get() {
+                            n.counters
+                                .network_checks
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            n.counters
+                                .network_teardowns
+                                .fetch_add(broken.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if !broken.is_empty() {
+                            for peer in &broken {
+                                receive_queue.discard_peer(*peer);
+                                ready_peers.remove(peer);
+                            }
+                            wake_hint = Some(std::time::Instant::now());
+                            thread_inner.transport_ready();
+                            if thread_inner.native.get().is_some() {
+                                ring_state.flush(&thread_inner);
+                            }
+                        }
+                    }
+                }
                 if let Some(until) = active_wait {
                     std::thread::sleep(
                         until
@@ -8619,19 +8726,21 @@ pub(crate) fn new_reference_pump_with_options(
                         if budget.expired() {
                             return Some(std::time::Instant::now());
                         }
-                        let packet = if let Some(packet) = pending_receive.take() {
-                            packet
+                        let (packet, destination) = if let Some(pending) = pending_receive.take() {
+                            pending
                         } else {
-                            match udp_recv_with_congestion_and_dscp(
+                            let mut destination = PacketDestination::default();
+                            match udp_recv_with_destination(
                                 socket,
                                 &mut packet_memory_encrypted[..],
+                                &mut destination,
                             ) {
                                 Ok(packet) => {
                                     if budget.sampled(packet.6) {
-                                        pending_receive = Some(packet);
+                                        pending_receive = Some((packet, destination));
                                         return Some(std::time::Instant::now());
                                     }
-                                    packet
+                                    (packet, destination)
                                 }
                                 Err(_) => break,
                             }
@@ -8730,7 +8839,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     replacement: None, peer_hello_digest: None, last_hello_work_ns: 0,
                                                     receive_reservation,
                                                     receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&receive_memory, connection_receive_limit).with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
-                                                    creation_time_ns: monotonic_clock_ns(), my_ip: Ipv6Addr::UNSPECIFIED,
+                                                    creation_time_ns: monotonic_clock_ns(), my_ip: destination.address, my_interface: destination.interface,
                                                     my_transport_identity_keypair: my_kp.clone(),
                                                     two_byte_send_prefix: load_u16(&my_kp.public[0..2]) << 1,
                                                     other_ip: other_ip_addr, other_port: other_port,
@@ -8890,7 +8999,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                         replacement: None, peer_hello_digest: Some(hello_digest), last_hello_work_ns: 0,
                                                         receive_reservation,
                                                         receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&receive_memory, connection_receive_limit).with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
-                                                        creation_time_ns: monotonic_clock_ns(), my_ip: Ipv6Addr::UNSPECIFIED,
+                                                        creation_time_ns: monotonic_clock_ns(), my_ip: destination.address, my_interface: destination.interface,
                                                         my_transport_identity_keypair: my_kp.clone(),
                                                         two_byte_send_prefix: load_u16(&my_kp.public[0..2]) << 1,
                                                         other_ip: other_ip_addr, other_port: other_port,
@@ -9073,6 +9182,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                         server_magic2,
                                                         timestamp_ns,
                                                     );
+                                                pin_source(existing_connection, destination);
                                                 assert!(ring_state.connected(
                                                     &thread_inner,
                                                     existing_connection.address(),
@@ -9150,6 +9260,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                             ),
                                                     ),
                                                 );
+                                                pin_source(existing_connection, destination);
                                                 assert!(ring_state.connected(
                                                     &thread_inner,
                                                     existing_connection.address(),
@@ -9227,6 +9338,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                     ConnectionState::Connected(_) => (),
                                 }
+                                pin_source(existing_connection, destination);
                                 if !ring_state.connected(
                                     &thread_inner,
                                     existing_connection.address(),
@@ -11041,6 +11153,9 @@ pub(crate) fn new_reference_pump_with_options(
                             deadline = deadline.min(next_service_deadline(now, due));
                         };
                         include(fec_sweep_ns.saturating_add(100_000_000));
+                        if let Some(due) = refresh.network_deadline_ns() {
+                            include(due);
+                        }
                         for (_, _, started) in refresh.waiting.values() {
                             include(started.saturating_add(30_000_000_000));
                         }

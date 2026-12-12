@@ -2,19 +2,27 @@
 #[allow(unused_imports)]
 use crate::platform::sys;
 pub use std::net::Ipv6Addr;
-pub(crate) fn effective_source_addresses(
-    routes: (Option<Ipv6Addr>, Option<Ipv6Addr>),
-    forced_v6: Option<Ipv6Addr>,
-) -> (Option<Ipv6Addr>, Option<Ipv6Addr>) {
-    (routes.0, forced_v6.or(routes.1))
-}
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn refresh_udp_send_source(
     _socket: &mut SockHandle,
     _bind_ip: Option<std::net::IpAddr>,
-    routes: (Option<Ipv6Addr>, Option<Ipv6Addr>),
-) -> (Option<Ipv6Addr>, Option<Ipv6Addr>) {
-    routes
+    _addresses: &[crate::netwatch::LocalAddress],
+) -> Option<Ipv6Addr> {
+    None
+}
+/// The local end of a received datagram: the address it was sent to and the interface it arrived on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PacketDestination {
+    pub address: Ipv6Addr,
+    pub interface: u32,
+}
+impl Default for PacketDestination {
+    fn default() -> Self {
+        PacketDestination {
+            address: Ipv6Addr::UNSPECIFIED,
+            interface: 0,
+        }
+    }
 }
 #[derive(Debug)]
 pub(crate) struct NetworkWake {
@@ -695,6 +703,15 @@ mod linux {
         udp_socket: SockHandle,
         buf: &mut [u8],
     ) -> std::io::Result<(usize, Ipv6Addr, u16, bool, bool, Dscp, u64)> {
+        udp_recv_with_destination(udp_socket, buf, &mut PacketDestination::default())
+    }
+    /// Like `udp_recv_with_congestion_and_dscp`, and also reports the local address and interface the datagram
+    /// arrived on (IPV6_PKTINFO; IPv4 arrivals are IPv4-mapped). Left unchanged when the kernel did not say.
+    pub fn udp_recv_with_destination(
+        udp_socket: SockHandle,
+        buf: &mut [u8],
+        destination: &mut PacketDestination,
+    ) -> std::io::Result<(usize, Ipv6Addr, u16, bool, bool, Dscp, u64)> {
         let fd = udp_socket.0;
         let mut iov = sys::iovec {
             iov_base: buf.as_mut_ptr() as *mut sys::c_void,
@@ -757,7 +774,10 @@ mod linux {
                 };
                 if let Some(tclass) = tclass_opt {
                     (congested, ecn_enabled, dscp) = decode_tclass(tclass);
-                    break;
+                } else if cmsg.cmsg_level == sys::IPPROTO_IPV6 && cmsg.cmsg_type == sys::IPV6_PKTINFO {
+                    let info = (sys::CMSG_DATA(cmsg_ptr) as *const sys::in6_pktinfo).read_unaligned();
+                    destination.address = Ipv6Addr::from(info.ipi6_addr.s6_addr);
+                    destination.interface = info.ipi6_ifindex as u32;
                 }
                 cmsg_ptr = sys::CMSG_NXTHDR(&msg as *const _, cmsg_ptr);
             }
@@ -779,20 +799,27 @@ mod linux {
         // Observe today's routes, never the startup send-source workaround cache.
         (probe_v4_source(), probe_v6_source())
     }
+    /// Keep the endpoint's IPv6 send-source pin for as long as its address is assigned and usable; only then pick
+    /// a new one. A newer (temporary) address appearing, or the pinned one being deprecated, does not move it.
+    /// Returns the pin. An explicitly bound endpoint is never overridden or rebound.
     pub(crate) fn refresh_udp_send_source(
         socket: &mut SockHandle,
         bind_ip: Option<std::net::IpAddr>,
-        routes: (Option<Ipv6Addr>, Option<Ipv6Addr>),
-    ) -> (Option<Ipv6Addr>, Option<Ipv6Addr>) {
-        // Select the workaround once from current interfaces. The same selection
-        // drives both sends and change detection, even without an IPv6 route.
-        // An explicitly bound endpoint is never overridden or rebound.
-        socket.1 = if bind_ip.is_none() {
-            first_usable_ipv6()
-        } else {
-            None
+        addresses: &[crate::netwatch::LocalAddress],
+    ) -> Option<Ipv6Addr> {
+        use crate::netwatch::{ADDRESS_DUPLICATED, ADDRESS_INTERFACE_DOWN, ADDRESS_TENTATIVE};
+        if bind_ip.is_some() || !linux_host() {
+            return None;
+        }
+        let usable = |pin: Ipv6Addr| {
+            addresses.iter().any(|a| {
+                a.address == pin && a.flags & (ADDRESS_TENTATIVE | ADDRESS_DUPLICATED | ADDRESS_INTERFACE_DOWN) == 0
+            })
         };
-        effective_source_addresses(routes, socket.1)
+        if !socket.1.is_some_and(usable) {
+            socket.1 = first_usable_ipv6();
+        }
+        socket.1
     }
 }
 #[cfg(not(target_os = "linux"))]
@@ -1005,6 +1032,10 @@ mod windows {
             eprintln!("setsockopt(IPV6_RECVTCLASS=1) failed: {}", wsa_last_error());
             return None;
         }
+        // The local address each datagram arrived on pins the association's source (see stp.rs). Without it
+        // associations simply stay unpinned, so a failure here is not fatal.
+        setsockopt_val(sock, IPPROTO_IPV6 as i32, IPV6_PKTINFO, 1u32);
+        setsockopt_val(sock, IPPROTO_IP as i32, IP_PKTINFO, 1u32);
         for (level, option, name) in [
             (IPPROTO_IP, IP_MTU_DISCOVER, "IP_MTU_DISCOVER"),
             (IPPROTO_IPV6, IPV6_MTU_DISCOVER, "IPV6_MTU_DISCOVER"),
@@ -1069,6 +1100,15 @@ mod windows {
     pub fn udp_recv_with_congestion_and_dscp(
         udp_socket: SockHandle,
         buf: &mut [u8],
+    ) -> std::io::Result<(usize, Ipv6Addr, u16, bool, bool, Dscp, u64)> {
+        udp_recv_with_destination(udp_socket, buf, &mut PacketDestination::default())
+    }
+    /// Like `udp_recv_with_congestion_and_dscp`, and also reports the local address and interface the datagram
+    /// arrived on (IP_PKTINFO/IPV6_PKTINFO; IPv4 arrivals are IPv4-mapped). Left unchanged when Windows did not say.
+    pub fn udp_recv_with_destination(
+        udp_socket: SockHandle,
+        buf: &mut [u8],
+        destination: &mut PacketDestination,
     ) -> std::io::Result<(usize, Ipv6Addr, u16, bool, bool, Dscp, u64)> {
         let sock = udp_socket.0;
         let mut data_wsa = WSABUF {
@@ -1170,16 +1210,23 @@ mod windows {
             {
                 let tclass: u8 = if data_len >= 1 { control[data_off] } else { 0 };
                 (congested, ecn_enabled, dscp) = decode_tclass(tclass);
-                break;
-            }
-            if (level == IPPROTO_IP as i32 && ty == CMSG_IP_ECN)
+            } else if (level == IPPROTO_IP as i32 && ty == CMSG_IP_ECN)
                 || (level == IPPROTO_IPV6 as i32 && ty == CMSG_IPV6_ECN)
             {
                 if data_len >= size_of::<i32>() {
                     let ecn_val = unsafe { *(control.as_ptr().add(data_off) as *const i32) } as u8;
                     (congested, ecn_enabled, dscp) = decode_tclass(ecn_val & 0b11);
-                    break;
                 }
+            } else if level == IPPROTO_IPV6 as i32 && ty == IPV6_PKTINFO && data_len >= 20 {
+                // IN6_PKTINFO { IN6_ADDR ipi6_addr; ULONG ipi6_ifindex; }
+                let d = &control[data_off..data_off + 20];
+                destination.address = Ipv6Addr::from(<[u8; 16]>::try_from(&d[..16]).unwrap());
+                destination.interface = u32::from_ne_bytes(d[16..20].try_into().unwrap());
+            } else if level == IPPROTO_IP as i32 && ty == IP_PKTINFO && data_len >= 8 {
+                // IN_PKTINFO { IN_ADDR ipi_addr; ULONG ipi_ifindex; }
+                let d = &control[data_off..data_off + 8];
+                destination.address = std::net::Ipv4Addr::new(d[0], d[1], d[2], d[3]).to_ipv6_mapped();
+                destination.interface = u32::from_ne_bytes(d[4..8].try_into().unwrap());
             }
             let step = cmsg_align(cmsg_len);
             if step == 0 {
@@ -1405,6 +1452,15 @@ mod macos {
         udp_socket: SockHandle,
         buf: &mut [u8],
     ) -> std::io::Result<(usize, Ipv6Addr, u16, bool, bool, Dscp, u64)> {
+        udp_recv_with_destination(udp_socket, buf, &mut PacketDestination::default())
+    }
+    /// Like `udp_recv_with_congestion_and_dscp`, and also reports the local address and interface the datagram
+    /// arrived on (IPV6_PKTINFO; IPv4 arrivals are IPv4-mapped). Left unchanged when the kernel did not say.
+    pub fn udp_recv_with_destination(
+        udp_socket: SockHandle,
+        buf: &mut [u8],
+        destination: &mut PacketDestination,
+    ) -> std::io::Result<(usize, Ipv6Addr, u16, bool, bool, Dscp, u64)> {
         let fd = udp_socket.0;
         let mut iov = sys::iovec {
             iov_base: buf.as_mut_ptr() as *mut sys::c_void,
@@ -1458,7 +1514,12 @@ mod macos {
                 if cmsg.cmsg_level == sys::IPPROTO_IPV6 && cmsg.cmsg_type == sys::IPV6_TCLASS {
                     let data = sys::CMSG_DATA(cmsg_ptr) as *const sys::c_int;
                     (congested, ecn_enabled, dscp) = decode_tclass((*data as u32 & 0xFF) as u8);
-                    break;
+                } else if cmsg.cmsg_level == sys::IPPROTO_IPV6 && cmsg.cmsg_type == sys::IPV6_PKTINFO {
+                    // IPv4 arrivals on this dual-stack socket also come as IPV6_PKTINFO, IPv4-mapped
+                    // (xnu bsd/netinet6/ip6_input.c, ip6_savecontrol_v4).
+                    let info = (sys::CMSG_DATA(cmsg_ptr) as *const sys::in6_pktinfo).read_unaligned();
+                    destination.address = Ipv6Addr::from(info.ipi6_addr.s6_addr);
+                    destination.interface = info.ipi6_ifindex as u32;
                 }
                 cmsg_ptr = sys::CMSG_NXTHDR(&msg as *const _ as *mut _, cmsg_ptr);
             }
@@ -2392,6 +2453,8 @@ pub(crate) mod platform {
         pub const IP_MTU_DISCOVER: i32 = 71;
         pub const IPV6_V6ONLY: i32 = 27;
         pub const IPV6_TCLASS: i32 = 39;
+        pub const IP_PKTINFO: i32 = 19;
+        pub const IPV6_PKTINFO: i32 = 19;
         pub const IPV6_RECVTCLASS: i32 = 40;
         pub const IPV6_ECN: i32 = 50;
         pub const IPV6_MTU_DISCOVER: i32 = 71;
