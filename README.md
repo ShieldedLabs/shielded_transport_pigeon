@@ -136,7 +136,7 @@ let options = NetworkThreadOptions {
 ```
 
 All four are packets per second and default to `None` (unlimited). Byte rate is
-at most pps x datagram size, and the datagram size (TU, 512 to 9216 bytes plus
+at most pps x datagram size, and the datagram size (TU, 175 to 9216 bytes plus
 headers) is chosen by path discovery, so derive pps from the size you expect.
 The existing `max_pps` constructor argument is the outgoing per-connection cap;
 if both are set the lower one applies. `try_set_rate_limits` replaces all four
@@ -223,9 +223,11 @@ in [PROTOCOL.md](PROTOCOL.md).
 - Peer discovery, authorization and deciding which keys to trust belong to the
   application.
 - Overhead is 22 bytes per connected packet (6-byte header plus 16-byte tag). The
-  UDP transmission unit starts at 512 bytes and is searched upward (1204, 1452,
-  1472, 2048, 4096, 8192, 9216) with default-on recovery probing. Paths below 512
-  bytes are unsupported. Generic recovery probes alternate 512-byte/current-TU
+  UDP transmission unit starts at 175 bytes (the 174-byte encrypted ACK plus one)
+  and is searched upward (1204, 1452, 1472, 2048, 4096, 8192, 9216) with
+  default-on recovery probing. Paths below 175 bytes are unsupported. Peers older
+  than this revision drop non-ACK packets under 512 bytes, so both ends must run
+  it. Generic recovery probes alternate 175-byte/current-TU
   sizes every 250 ms while active. With no application send or receive they
   back off through 250 ms, 500 ms, 1 s, 2 s, 4 s to a 5 s cap; application
   activity resets the cadence. ACKs, probes and keepalives do not count as

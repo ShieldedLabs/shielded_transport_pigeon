@@ -623,23 +623,15 @@ pub(crate) mod mtu_recovery {
     /// The encrypted ACK datagram: connected header + ACK plaintext + AEAD tag (174).
     const ACK_DATAGRAM: u64 =
         (crate::stp::CONNECTED_HEADER_SIZE + crate::ack::ACK_PAYLOAD_LEN + 16) as u64;
-    /// The smallest TU a receiver accepts, in UDP payload bytes: one more than the
-    /// encrypted ACK datagram, because packet class is told by size (175). It sets the
-    /// receiver's cut-off for non-ACK packets (`stp::MIN_CONNECTED_PAYLOAD`) and the
-    /// receive-side FEC bounds (`stp::FEC_MIN_BLOCK_BYTES` and what derives from it).
-    pub(crate) const MIN_TU_ACCEPT: u64 = ACK_DATAGRAM + 1;
-    /// The minimum TU a sender uses: the TU a connection starts with, the floor
-    /// recovery lowers to and the size of the small reachability and outage probes.
-    /// Stage 1 of the 175-byte rollout keeps it at 512 (receivers accept first).
-    pub(crate) const MIN_TU_SEND: u64 = 512;
-    const _: () = assert!(
-        MIN_TU_ACCEPT > ACK_DATAGRAM,
-        "MIN_TU_ACCEPT must exceed the encrypted ACK datagram"
-    );
-    const _: () = assert!(
-        MIN_TU_ACCEPT <= MIN_TU_SEND && MIN_TU_SEND <= STARTUP_TU,
-        "MIN_TU_ACCEPT <= MIN_TU_SEND <= STARTUP_TU"
-    );
+    /// The minimum TU, in UDP payload bytes: the one number behind the TU a connection
+    /// starts with, the floor recovery lowers to, the size of the small reachability and
+    /// outage probes, the receiver's cut-off for non-ACK packets
+    /// (`stp::MIN_CONNECTED_PAYLOAD`) and the FEC geometry base (`stp::FEC_MIN_BLOCK_BYTES`
+    /// and everything derived from it). Any value from `ACK_DATAGRAM + 1` (packet class is
+    /// told by size) up to `STARTUP_TU` is valid; it is the smallest, 175.
+    pub(crate) const MIN_TU: u64 = ACK_DATAGRAM + 1;
+    const _: () = assert!(MIN_TU > ACK_DATAGRAM, "MIN_TU must exceed the encrypted ACK datagram");
+    const _: () = assert!(MIN_TU <= STARTUP_TU, "MIN_TU above the startup trial");
     pub(crate) const PERIOD: u64 = 250_000_000;
     const IDLE_MAX_PERIOD: u64 = 5_000_000_000;
     pub(crate) fn upward_retry_delay(failures: u64) -> u64 {
@@ -769,12 +761,12 @@ pub(crate) mod mtu_recovery {
     const STARTUP_PROMPT_TU: u64 = 1452;
     impl Recovery {
         pub(crate) fn new_connection(now: u64, ceiling: u64) -> Self {
-            // A connection starts at MIN_TU_SEND. Below STARTUP_TU it assesses the path with the
+            // A connection starts at MIN_TU. Below STARTUP_TU it assesses the path with the
             // STARTUP_TU trial first; at STARTUP_TU that trial is moot, so it starts as if the
             // trial had succeeded and goes straight to the prompt STARTUP_PROMPT_TU step.
-            let (startup, geometry_guard) = if ceiling <= MIN_TU_SEND {
+            let (startup, geometry_guard) = if ceiling <= MIN_TU {
                 (Startup::Done, GeometryGuard::Done)
-            } else if MIN_TU_SEND < STARTUP_TU {
+            } else if MIN_TU < STARTUP_TU {
                 (Startup::Candidate, GeometryGuard::FirstTrial)
             } else if ceiling > STARTUP_TU {
                 (Startup::Prompt, GeometryGuard::PromptSecond)
@@ -905,7 +897,7 @@ pub(crate) mod mtu_recovery {
             if self.probe_current {
                 current_tu
             } else {
-                MIN_TU_SEND
+                MIN_TU
             }
         }
         // App activity shortens a backed-off deadline from the last generic commit,
@@ -933,7 +925,7 @@ pub(crate) mod mtu_recovery {
             if idle {
                 self.idle_probe_period = (self.idle_probe_period * 2).min(IDLE_MAX_PERIOD);
             }
-            self.probe_current = bytes == MIN_TU_SEND;
+            self.probe_current = bytes == MIN_TU;
         }
         pub(crate) fn large_stalled(&self, now: u64) -> bool {
             now.saturating_sub(self.last_large_progress) >= self.stall_budget()
@@ -976,7 +968,7 @@ pub(crate) mod mtu_recovery {
                 )
             })?;
             let (size, due) = match self.startup {
-                Startup::Candidate if current == MIN_TU_SEND && last == 0 => (STARTUP_TU, due),
+                Startup::Candidate if current == MIN_TU && last == 0 => (STARTUP_TU, due),
                 Startup::Prompt if current == STARTUP_TU && size == STARTUP_PROMPT_TU => {
                     (size, self.upward_after.max(last))
                 }
@@ -1128,19 +1120,19 @@ pub(crate) mod mtu_recovery {
             if now.saturating_sub(sent.time) > max_proof_age {
                 return false;
             }
-            if sent.bytes as u64 > MIN_TU_SEND
+            if sent.bytes as u64 > MIN_TU
                 && (sent.ordinary || (sent.generic && sent.bytes as u64 == current_tu))
             {
                 self.last_large_progress = now;
                 return false;
             }
-            if sent.bytes as u64 != MIN_TU_SEND {
+            if sent.bytes as u64 != MIN_TU {
                 return false;
             }
             self.ready(now, current_tu)
         }
         pub(crate) fn ready(&self, now: u64, current_tu: u64) -> bool {
-            if current_tu <= MIN_TU_SEND || !self.large_stalled(now) {
+            if current_tu <= MIN_TU || !self.large_stalled(now) {
                 return false;
             }
             let stall = self.stall_budget();
@@ -1152,7 +1144,7 @@ pub(crate) mod mtu_recovery {
                 if r.sequence == u64::MAX || r.time <= self.last_large_progress {
                     continue;
                 }
-                if r.acknowledged && r.bytes as u64 == MIN_TU_SEND && age <= max_proof_age {
+                if r.acknowledged && r.bytes as u64 == MIN_TU && age <= max_proof_age {
                     small_positives += 1;
                 } else if !r.acknowledged
                     && r.bytes as u64 == current_tu

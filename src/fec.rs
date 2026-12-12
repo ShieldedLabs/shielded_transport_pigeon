@@ -1610,9 +1610,9 @@ pub mod target_validation {
         if total == 0 {
             return 0;
         }
-        let units = total / crate::stp::SEND_MIN_UNIT_LEN;
+        let units = total / crate::stp::ADAPTIVE_MIN_UNIT_LEN;
         let units = if units == 0 { 1 } else { units };
-        (units + (total - units) / crate::stp::SEND_FEC_MIN_BLOCK_BYTES) as u64
+        (units + (total - units) / crate::stp::FEC_MIN_BLOCK_BYTES) as u64
     }
     const _: () = assert!(
         adaptive_root_source_upper(crate::stp::MAX_JUMBOGRAM_LEN) <= u32::MAX as u64,
@@ -2239,7 +2239,7 @@ pub mod target_validation {
             profile,
             loss,
             0,
-            crate::stp::SEND_MIN_UNIT_LEN as u32,
+            crate::stp::ADAPTIVE_MIN_UNIT_LEN as u32,
             root_total,
             tv_override(),
         )?;

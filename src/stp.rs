@@ -1987,11 +1987,11 @@ fn balanced_parts(rem: usize, cap: usize) -> (usize, usize, (usize, usize)) {
     }
     let count = rem
         .div_ceil(cap.max(1))
-        .min(rem / SEND_MIN_UNIT_LEN)
+        .min(rem / ADAPTIVE_MIN_UNIT_LEN)
         .max(1);
     (count, rem / count, (rem / count + 1, rem % count))
 }
-const ADAPTIVE_EXPOSURE_MIN_CAP: usize = 2 * SEND_MIN_UNIT_LEN;
+const ADAPTIVE_EXPOSURE_MIN_CAP: usize = 2 * ADAPTIVE_MIN_UNIT_LEN;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ExposureSnapshot {
     rate_upps: u64,
@@ -2036,7 +2036,7 @@ fn adaptive_unit_len(rem: usize, cap: usize) -> usize {
     rem.div_ceil(balanced_parts(rem, cap).0.max(1))
 }
 fn segment_width(len: usize, block_bytes: usize) -> usize {
-    block_bytes.min(len.saturating_sub(1).max(SEND_FEC_MIN_BLOCK_BYTES))
+    block_bytes.min(len.saturating_sub(1).max(FEC_MIN_BLOCK_BYTES))
 }
 fn segment_unit_k(len: usize, block_bytes: usize) -> usize {
     len.div_ceil(segment_width(len, block_bytes).max(1))
@@ -2068,13 +2068,12 @@ pub const STP_EXT_KIND_FEC: u64 = 1;
 const STP_EXT_KIND_SEGMENT_FEC: u64 = 3;
 const STP_SEGMENT_FEC_HEADER_SIZE: usize = 37;
 const FEC_SEGMENT_BYTES: usize = 2 << 20;
-/// The smallest plaintext a receiver accepts in a connected non-ACK datagram: the
-/// smallest accepted TU less the connected header and the AEAD tag.
+/// The smallest plaintext a connected non-ACK datagram can carry: the minimum TU less
+/// the connected header and the AEAD tag.
 const MIN_CONNECTED_PAYLOAD: usize =
-    crate::mtu_recovery::MIN_TU_ACCEPT as usize - CONNECTED_HEADER_SIZE - 16;
-/// The smallest FEC symbol width a receiver accepts: a segment unit at the smallest
-/// accepted TU (the largest symbol header, kind 6, at the smallest payload). Every
-/// receive-side FEC bound derives from it.
+    crate::mtu_recovery::MIN_TU as usize - CONNECTED_HEADER_SIZE - 16;
+/// The FEC symbol width of a segment unit at the minimum TU (the largest symbol header,
+/// kind 6, at the smallest payload). Every FEC bound below derives from it.
 pub const FEC_MIN_BLOCK_BYTES: usize = MIN_CONNECTED_PAYLOAD - STP_SEGMENT_FEC_HEADER_SIZE;
 /// Packet class is told by size: a connected plaintext is an ACK at exactly
 /// `ACK_PAYLOAD_LEN` bytes and otherwise must come from a datagram of at least the minimum TU.
@@ -2089,16 +2088,8 @@ fn wire_fec_layout(len: usize, block_bytes: usize) -> Option<crate::fec::Message
     let layout = crate::fec::MessageLayout::new(len, block_bytes)?;
     (layout.k <= FEC_MAX_SOURCE_BLOCKS).then_some(layout)
 }
-/// The smallest kind-6 extent a receiver accepts.
+const ADAPTIVE_PREFIX_CAP: usize = FEC_MIN_BLOCK_BYTES * FEC_INLINE_MAX_BLOCKS;
 pub(crate) const ADAPTIVE_MIN_UNIT_LEN: usize = FEC_MIN_BLOCK_BYTES + 1;
-/// The smallest FEC symbol width the sender's policy assumes. Stage 1 of the 175-byte
-/// rollout keeps origin/main's sender geometry (445) so that the sender emits exactly
-/// what it emitted before; stage 2 sets it to `FEC_MIN_BLOCK_BYTES`.
-pub(crate) const SEND_FEC_MIN_BLOCK_BYTES: usize = 445;
-/// The shortest unit the sender cuts.
-pub(crate) const SEND_MIN_UNIT_LEN: usize = SEND_FEC_MIN_BLOCK_BYTES + 1;
-const _: () = assert!(SEND_FEC_MIN_BLOCK_BYTES >= FEC_MIN_BLOCK_BYTES);
-const ADAPTIVE_PREFIX_CAP: usize = SEND_FEC_MIN_BLOCK_BYTES * FEC_INLINE_MAX_BLOCKS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FecSegment {
     pub(crate) root: u64,
@@ -3462,7 +3453,7 @@ impl UnreliableSendBuffer {
         if self.startup_geometry_guard {
             let w = payload_len
                 .saturating_sub(STP_SEGMENT_FEC_HEADER_SIZE)
-                .max(SEND_FEC_MIN_BLOCK_BYTES);
+                .max(FEC_MIN_BLOCK_BYTES);
             cap.min(8 * w)
         } else {
             cap
@@ -3476,7 +3467,7 @@ impl UnreliableSendBuffer {
         } else {
             let w = payload_len
                 .saturating_sub(STP_SEGMENT_FEC_HEADER_SIZE)
-                .max(SEND_FEC_MIN_BLOCK_BYTES);
+                .max(FEC_MIN_BLOCK_BYTES);
             adaptive_exposure_k0(w) * w
         };
         self.geometry_unit_cap(payload_len, cap)
@@ -3487,7 +3478,7 @@ impl UnreliableSendBuffer {
         }
         let w = payload_len
             .saturating_sub(STP_SEGMENT_FEC_HEADER_SIZE)
-            .max(SEND_FEC_MIN_BLOCK_BYTES);
+            .max(FEC_MIN_BLOCK_BYTES);
         let a = self.fec_adaptive.as_ref().unwrap();
         let risk = self
             .budget_root
@@ -3514,7 +3505,7 @@ impl UnreliableSendBuffer {
     }
     fn may_segment(&self, len: usize, payload_len: usize) -> bool {
         self.fec_adaptive.is_some()
-            && len >= 2 * SEND_MIN_UNIT_LEN
+            && len >= 2 * ADAPTIVE_MIN_UNIT_LEN
             && len > self.adaptive_unit_cap_floor(payload_len)
     }
     fn segmented_class(&self, len: usize, payload_len: usize) -> bool {
@@ -5905,7 +5896,7 @@ pub fn new_connection_state_connected(
         packets_waiting_ack_tail: 0,
         active_send_frontier: 0,
         application_send_frontier: 0,
-        current_tu: crate::mtu_recovery::MIN_TU_SEND,
+        current_tu: crate::mtu_recovery::MIN_TU,
         recovery: crate::mtu_recovery::Recovery::new_connection(
             timestamp_ns,
             ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64,
@@ -6348,9 +6339,9 @@ impl ConnectionStateConnected {
     fn downshift_for_recovery(&mut self, copy_pending: bool, now: u64) {
         if copy_pending {
             self.tu_probe_obsolete = true;
-            self.deferred_tu = Some(crate::mtu_recovery::MIN_TU_SEND);
+            self.deferred_tu = Some(crate::mtu_recovery::MIN_TU);
         } else {
-            self.promote_tu(crate::mtu_recovery::MIN_TU_SEND, now);
+            self.promote_tu(crate::mtu_recovery::MIN_TU, now);
         }
     }
     fn ack_sample_size_matches(&self, ack: &crate::ack::BitmapAck) -> bool {
@@ -9472,7 +9463,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             }
                                         }
                                         if small_recovery_proof
-                                            && state.current_tu > crate::mtu_recovery::MIN_TU_SEND
+                                            && state.current_tu > crate::mtu_recovery::MIN_TU
                                             && state.recovery.ready(timestamp_ns, state.current_tu)
                                         {
                                             state.recovery.downshifted(timestamp_ns);
@@ -10511,7 +10502,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     {
                                         let probe_size =
                                             state.recovery.probe_size(state.current_tu);
-                                        let kind = if probe_size == crate::mtu_recovery::MIN_TU_SEND {
+                                        let kind = if probe_size == crate::mtu_recovery::MIN_TU {
                                             ConnectedSendKind::Reachability
                                         } else {
                                             ConnectedSendKind::ReachabilityCurrent
@@ -11383,7 +11374,7 @@ fn send_outage_probe_if_due(
     } else {
         state.recovery.probe_size(state.current_tu)
     };
-    let mut kind = if probe_size == crate::mtu_recovery::MIN_TU_SEND {
+    let mut kind = if probe_size == crate::mtu_recovery::MIN_TU {
         ConnectedSendKind::Reachability
     } else {
         ConnectedSendKind::ReachabilityCurrent
@@ -12713,12 +12704,18 @@ mod tests {
     /// The minimum TU is one constant; every role and FEC bound follows from it.
     #[test]
     fn min_tu_derived_values() {
-        use crate::mtu_recovery::{MIN_TU_ACCEPT, MIN_TU_SEND};
+        let min = crate::mtu_recovery::MIN_TU as usize;
         let tail = crate::target_validation::MAX_TAIL_PLAN_K;
-        let receive = (MIN_CONNECTED_PAYLOAD, FEC_MIN_BLOCK_BYTES, ADAPTIVE_MIN_UNIT_LEN, FEC_MAX_SOURCE_BLOCKS);
-        let send = (SEND_FEC_MIN_BLOCK_BYTES, SEND_MIN_UNIT_LEN, ADAPTIVE_EXPOSURE_MIN_CAP, ADAPTIVE_PREFIX_CAP, tail);
-        eprintln!("accept {MIN_TU_ACCEPT} (payload, block, unit, source blocks) = {receive:?}");
-        eprintln!("send {MIN_TU_SEND} (block, unit, exposure, prefix, tail k) = {send:?}");
+        let derived = (
+            MIN_CONNECTED_PAYLOAD,
+            FEC_MIN_BLOCK_BYTES,
+            ADAPTIVE_MIN_UNIT_LEN,
+            ADAPTIVE_EXPOSURE_MIN_CAP,
+            ADAPTIVE_PREFIX_CAP,
+            FEC_MAX_SOURCE_BLOCKS,
+            tail,
+        );
+        eprintln!("MIN_TU {min}: (payload, block, unit, exposure, prefix, source blocks, tail k) = {derived:?}");
         for max in [64 << 10, 1 << 20, 8 << 20, MAX_JUMBOGRAM_LEN] {
             eprintln!(
                 "  max_message {max}: worker dimension {} connection memory limit {:?}",
@@ -12726,17 +12723,20 @@ mod tests {
                 receive_connection_memory_limit(max, 1)
             );
         }
-        let min = MIN_TU_ACCEPT as usize;
         assert_eq!(MIN_CONNECTED_PAYLOAD, min - CONNECTED_HEADER_SIZE - 16);
         assert_eq!(FEC_MIN_BLOCK_BYTES, MIN_CONNECTED_PAYLOAD - STP_SEGMENT_FEC_HEADER_SIZE);
         assert!(MIN_CONNECTED_PAYLOAD > crate::ack::ACK_PAYLOAD_LEN);
-        assert_eq!(receive, (153, 116, 117, 18079));
-        // Stage 1: the sender keeps origin/main's numbers exactly.
-        assert_eq!(MIN_TU_SEND, 512);
-        assert_eq!(send, (445, 446, 892, 113920, 4_814_984));
-        // The receiver accepts a 116-wide unit of the shortest extent, and a full unit
-        // at that width.
-        assert!(wire_fec_layout(ADAPTIVE_MIN_UNIT_LEN, FEC_MIN_BLOCK_BYTES).is_some());
+        match min {
+            175 => assert_eq!(derived, (153, 116, 117, 234, 29696, 18079, 18_354_560)),
+            512 => assert_eq!(derived, (490, 453, 454, 908, 115968, 4630, 4_730_140)),
+            _ => {}
+        }
+        // The segment width at the minimum payload is the minimum block, and every unit of
+        // the shortest length still yields k >= 2 at that width.
+        let w = segment_width(ADAPTIVE_MIN_UNIT_LEN, MIN_CONNECTED_PAYLOAD - STP_SEGMENT_FEC_HEADER_SIZE);
+        assert_eq!(w, FEC_MIN_BLOCK_BYTES);
+        assert_eq!(ADAPTIVE_MIN_UNIT_LEN.div_ceil(w), 2);
+        assert!(wire_fec_layout(ADAPTIVE_MIN_UNIT_LEN, w).is_some());
         assert!(wire_fec_layout(FEC_SEGMENT_BYTES, FEC_MIN_BLOCK_BYTES).is_some());
         assert!(wire_fec_layout(ADAPTIVE_MIN_UNIT_LEN, FEC_MIN_BLOCK_BYTES - 1).is_none());
         let segment = |offset: u32, total: u32| FecSegment { root: 1, offset, total };
@@ -12794,7 +12794,7 @@ mod tests {
     /// once; at STARTUP_TU it skips that trial and tries the prompt step at once.
     #[test]
     fn startup_from_the_minimum_tu() {
-        use crate::mtu_recovery::{Recovery, MIN_TU_SEND as MIN_TU, STARTUP_TU};
+        use crate::mtu_recovery::{Recovery, MIN_TU, STARTUP_TU};
         let now = 5_000_000_000;
         let mut r = Recovery::new_connection(0, ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64);
         r.refresh_startup(MIN_TU, 0, 0, now);
@@ -12822,7 +12822,7 @@ mod tests {
     /// The small reachability/outage probe is MIN_TU bytes, alternating with the current TU.
     #[test]
     fn small_probes_are_the_minimum_tu() {
-        use crate::mtu_recovery::{Recovery, MIN_TU_SEND as MIN_TU};
+        use crate::mtu_recovery::{Recovery, MIN_TU};
         let mut r = Recovery::new_connection(0, ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64);
         let first = r.probe_size(1452);
         let second = if first == MIN_TU { 1452 } else { MIN_TU };

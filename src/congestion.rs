@@ -1194,7 +1194,7 @@ pub(super) mod rate_cap {
     /// DATA pacing in that direction. ACK, handshake, keepalive, probe and other
     /// control traffic is never counted, delayed or marked, so `Some(0)` stops
     /// application data without breaking the association. Byte rate is at most
-    /// pps x datagram size (the current TU, 512..=9216 bytes, plus IP/UDP headers).
+    /// pps x datagram size (the current TU, 175..=9216 bytes, plus IP/UDP headers).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct RateLimits {
         /// Each connection's send rate. Combined with the constructors' `max_pps`

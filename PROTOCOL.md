@@ -13,7 +13,7 @@ The words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** specif
 requirements for this protocol. Statements explicitly labelled
 "this implementation", "local", or "sender policy" describe the shipped Rust
 implementation, not additional peer-negotiated requirements. The protocol uses a
-445-byte minimum FEC symbol, bitmap ACK with sampled UDP size, whole-duplication
+175-byte minimum TU, a 116-byte minimum FEC symbol, bitmap ACK with sampled UDP size, whole-duplication
 framing, and immutable adaptive coded-unit extents. Connected headers carry
 31 low counter bits and one epoch-parity bit; 600-second age is the sole automatic
 key-rotation trigger. Only `Noise_IK_25519_ChaChaPoly_BLAKE2b` is supported for
@@ -325,7 +325,7 @@ wire format or outage/expiry policy.
 
 Every Connected endpoint, including an application-idle or ACK-only endpoint,
 MUST emit an ACK-eliciting data-class packet at least once per five seconds
-when locally able to send; ordinary data or a periodic 512-byte reachability
+when locally able to send; ordinary data or a periodic 175-byte reachability
 probe substitutes for an idle keepalive. Current-TU keepalives are all-padding
 packets with fresh data-space nonces; generic reachability probes use the
 active/idle schedule below (250 ms through a 5 s cap). A due generic probe is
@@ -342,8 +342,8 @@ replace the normal active/idle generic reachability schedule with ONE probe stre
 probe immediately, then after intervals of 250 ms, 500 ms, 1 s, 2 s, and 3.9 s
 thereafter until peer expiry. Intervals are measured from the previous send
 attempt; the steady interval is 3.9 s so that no gap exceeds 4 s.
-This stream MUST continue alternating 512-byte and current-TU
-probes (all small at TU 512). The first outage probe continues the generic
+This stream MUST continue alternating 175-byte and current-TU
+probes (all small at TU 175). The first outage probe continues the generic
 alternator without resetting it; no extra generic probe is sent on the entry tick.
 A pending whole-packet copy MUST occupy the first slot at the current TU to
 preserve its original+1 nonce; the next slot MUST be small. Generic padding
@@ -402,7 +402,7 @@ inbound traffic or ACK-of-ACK as round-trip confirmation.
 
 There is no transport declaration. The selected magic1 fixes these interoperable
 bounds: maximum coded-unit size 2097152 bytes, grouped-codec maximum 32000 source
-blocks per group, minimum full repair symbol 445 bytes, maximum Noise ciphertext
+blocks per group, minimum full repair symbol 116 bytes, maximum Noise ciphertext
 record 65535 bytes, scheduled ACK delay cap 10000 microseconds, previous-key
 retention ten seconds, and per-space replay/receipt support 262144 packets in
 this implementation. No version field is serialized. Incompatible wire
@@ -499,12 +499,12 @@ counter reset under old keys.
 
 ACK plaintext is recognized **only by its exact size, 152 bytes**. This
 classification must agree with the inferred nonce space; otherwise the packet is
-rejected. This implementation also rejects non-ACK plaintext shorter than
-490 bytes (= 512 minus the maximum 22-byte transport/AEAD overhead). Data/probe/keepalive
+rejected. Receivers reject non-ACK plaintext shorter than
+153 bytes (= 175 minus the maximum 22-byte transport/AEAD overhead). Data/probe/keepalive
 plaintext must never be 152 bytes. There is no packet-type byte;
 size determines the packet class. Ordinary sender data packets and idle/outage
 keepalives fill exactly the current transmission unit (TU); upward MTU probes fill
-exactly their probed TU. Periodic reachability probes alternate 512 UDP bytes
+exactly their probed TU. Periodic reachability probes alternate 175 UDP bytes
 and the current TU.
 Handshakes are the explicitly separate exception.
 TU is the effective sender transmission unit. Local send errors never defer
@@ -532,7 +532,7 @@ an atomic transaction and state changes are not rolled back.
 4. Commit packet replay admission. Duplicate/too-old packets stop here and do
    not regenerate ACK feedback. This replay commit precedes minimum-size,
    ACK semantic, frame and resource checks: a later rejected nonce stays spent.
-5. Reject data plaintext shorter than 490. For ACKs, decode the fixed format
+5. Reject data plaintext shorter than 153. For ACKs, decode the fixed format
    and validate that the highest positive receipt is below the next **sent**
    data nonce (locally pending data have not advanced that counter). Reject the
    entire ACK if its sampled UDP size conflicts with retained exact emitted-size
@@ -822,14 +822,14 @@ wrap to represent a different equation in the same unit. Repairs are full
 remaining source bytes. Invalid symbol lengths/IDs are discarded before
 creating any decoder or resource reservation.
 
-The ordinary STP receiver requires `block_bytes >= 445`, a unit at most
-2 MiB, and a bounded source-block count (at most ceil(2 MiB/445) = 4713). Thus grouped
+The ordinary STP receiver requires `block_bytes >= 116`, a unit at most
+2 MiB, and a bounded source-block count (at most ceil(2 MiB/116) = 18079). Thus grouped
 kind 5 is structurally parseable and round-trip tested, but cannot be needed
 by a valid STP production unit; tiny-symbol or oversized-unit
 uses are rejected. Kind 5 is therefore rejected by the current transport's
 layout/kind check, not an alternate way to encode an ordinary unit. Kind 6
 requires the unit itself to have one codec. In STP, K MUST be in
-2..4713 and `445 <= block_bytes <= 65535`, additionally constrained by the
+2..18079 and `116 <= block_bytes <= 65535`, additionally constrained by the
 frame's u16 body length and the actual packet extent. All u32 block IDs are
 source or repair equation IDs according to the mapping; no separate repair
 flag is transmitted. Decoding may require more than K distinct equations:
@@ -853,14 +853,14 @@ is covered by disjoint **extents**
 the unit's length `len` is its FEC message length. Every extent MUST satisfy
 (all arithmetic checked):
 
-- `446 <= len < total`. The 446-byte minimum (one byte above the 445-byte
+- `117 <= len < total`. The 117-byte minimum (one byte above the 116-byte
   minimum symbol) applies to **every** extent, including the one ending at
-  `total`. A root therefore has at most `floor(total / 446)` extents, and only a
-  root of at least 892 bytes can be split. A root that needs no split is an
+  `total`. A root therefore has at most `floor(total / 117)` extents, and only a
+  root of at least 234 bytes can be split. A root that needs no split is an
   ordinary kind 4 unit.
 - `offset + len <= total`.
 - `len <= 2097152`, the fixed per-unit maximum (and the unit remains one
-  codec, so at most 4713 source blocks).
+  codec, so at most 18079 source blocks).
 
 Extents of one root are immutable and pairwise disjoint; boundaries are chosen
 by the sender (policy below) and are not negotiated or derived from peer limits. The
@@ -875,8 +875,8 @@ receiver keeps a per-root ledger of admitted extents:
 - The ledger persists, completed extents included, until the root is done. It
   is charged to the receiver's existing memory accounting and grows only after
   the larger charge is granted, within the hard caps; a refused
-  charge binds nothing. The 446-byte minimum bounds the ledger to
-  `floor(total / 446)` entries. This document specifies no exact maximum
+  charge binds nothing. The 117-byte minimum bounds the ledger to
+  `floor(total / 117)` entries. This document specifies no exact maximum
   metadata size.
 - Completion requires every byte of `[0, total)` to be covered by completed
   extents, once, with nonconflicting total/root metadata. A completed root is
@@ -1076,18 +1076,23 @@ Invalid tags elicit neither ACKs nor frame allocation.
 
 ## Minimum TU and byte costs
 
-The minimum supported recovered UDP TU is **512 bytes**. Its largest symbol
-header leaves `512 - 6 - 16 - 37 = 453` bytes. The fixed repair minimum is
-445 bytes for receive/resource support. At TU 1204 the sender width is 1145
-bytes; a sender starts at TU 512 (width 453). Receiver
-source-block and memory admission bounds derive from the 445-byte floor, not
-from the initial TU; the maximum 2 MiB unit has at most 4713 source blocks.
+The minimum TU is **175 bytes**: one byte more than the 174-byte encrypted ACK
+datagram (`6 + 152 + 16`), because packet class is told by size. It is the
+initial TU of every new connection, the floor recovery lowers to, and the size
+of the small reachability and outage probes. Its largest symbol header leaves
+`175 - 6 - 16 - 37 = 116` bytes, the minimum FEC symbol. At TU 1204 the sender
+width is 1145 bytes; a sender starts at TU 175 (width 116). Receiver
+source-block and memory admission bounds derive from the 116-byte minimum: a
+kind-6 extent is at least 117 bytes and the maximum 2 MiB unit has at most
+ceil(2 MiB/116) = 18079 source blocks.
 
 TU is directional and measured in **UDP payload bytes**, excluding UDP/IP
-headers. A sender starts at 512; there is no explicit MTU frame or negotiated
+headers. A sender starts at 175; there is no explicit MTU frame or negotiated
 common TU. All data receivers MUST accept valid STP packets independently of
-their own send TU. The implementation admits non-ACK plaintext down to 490
-bytes.
+their own send TU. Receivers MUST accept non-ACK plaintext of 153 bytes
+(`175 - 22`) or more. Peers that implement the older 512-byte minimum (490-byte
+plaintext, 445-byte symbol) drop smaller packets, so both ends must implement
+this revision.
 
 **Application data is always padded to the current TU.** Every datagram that
 contains real message data MUST be exactly the sender's current effective TU
@@ -1097,7 +1102,7 @@ covers every frame kind 1 to 6 and every way such a frame is sent: whole
 messages, packed wholes, plain fragments including the final partial fragment
 of a message, FEC source and repair symbols, whole-duplicate copies, and a
 copy carried by an outage-recovery probe. A sender MUST NOT trim such a
-datagram to its framed length, to the 512-byte minimum or to any other size
+datagram to its framed length, to the 175-byte minimum or to any other size
 that depends on the messages in it. The TU itself can change (PMTU discovery
 raises it, recovery lowers it); at any moment all application-data datagrams
 of a sender have the one current size, and a change is driven by the path,
@@ -1108,7 +1113,7 @@ sender's TU; it is a sender obligation.
 Packets without application data are not covered and keep the size selected
 for them: ACKs (fixed 174 bytes encrypted, 158 developer plaintext),
 handshake packets (fixed), and the all-`ff` keepalives (current TU),
-reachability probes (512 or current TU), outage probes (512 or current TU) and
+reachability probes (175 or current TU), outage probes (175 or current TU) and
 upward PMTU probes (the probed size). A size test must not become a different
 size. Actual UDP lengths are recorded in send history, ACK size validation,
 byte statistics and loss/recovery accounting; for application data that
@@ -1183,12 +1188,12 @@ are unchanged.
 
 Default-on local size-recovery policy:
 
-- Alternate generic **512-byte and current-TU BE** all-padding data-space probes
+- Alternate generic **175-byte and current-TU BE** all-padding data-space probes
   outside outage when locally able. Active connections retain **250 ms** slots
   (four probes per second total). With no application send or receive, committed
   idle generic probes schedule the next delay as **250 ms, 500 ms, 1 s, 2 s,
   4 s, 5 s**, then **5 s** indefinitely, retaining the size alternation. At TU
-  512 every slot sends a small probe. Each committed attempt, including a
+  175 every slot sends a small probe. Each committed attempt, including a
   tolerated local UDP drop, advances the ladder; a pre-send refusal does not.
   Application-message admission, application original/repair/duplicate send
   commits, or authenticated, replay-admitted recognized application frames
@@ -1238,10 +1243,10 @@ Default-on local size-recovery policy:
   Samples older than the absolute 31-second supported freshness ceiling are
   marked received but cannot train the estimate or prove recovery. With unknown
   RTT or a stable 20 ms path, B is one second.
-  A fresh exact small receipt can lower the effective TU to 512 only after at
+  A fresh exact small receipt can lower the effective TU to 175 only after at
   least **B without fresh larger ordinary or exact-current-TU generic progress**,
   with **at least two unconfirmed exact-current-TU generic probes aged B to B+2 s**
-  and **at least two positive generic 512-byte receipts whose sends are at most
+  and **at least two positive generic 175-byte receipts whose sends are at most
   B+1 s old**. All counted sends must follow the last such larger progress.
   Upward-probe failures and old ordinary losses supply no failure evidence;
   old-TU failures cannot classify a newly promoted TU. Fresh larger progress
@@ -1263,7 +1268,7 @@ Default-on local size-recovery policy:
   preserve segmented root/offset, and never reopen a sealed root or mutate an
   existing unit's layout. Already-forgotten messages are not made reliable.
 - Startup trial and initial unit assessment (local sender policy; nothing
-  here is transmitted). A new connection starts at TU 512. Its first generic
+  here is transmitted). A new connection starts at TU 175. Its first generic
   larger-size trial is 1204, issued at the ordinary first-issuance deadline with
   no extra delay (startup state Candidate, then Issued when that attempt is
   issued). Only a fresh, accepted success of that exact 1204 attempt that is
@@ -1291,12 +1296,12 @@ Default-on local size-recovery policy:
   after ending. Local ceilings, failed-size bounds, outage/hold rules, and
   ordinary probe issuance/failure deadlines are unchanged.
   The guard neither waits for data nor creates an application-admission timer.
-  Data starts immediately at the mandatory initial TU 512. A terminal startup
+  Data starts immediately at the mandatory initial TU 175. A terminal startup
   failure permits normal larger unit admission at the smaller effective TU;
   the eight-symbol cap MUST NOT remain indefinitely merely because the path
   cannot reach 1452.
 - During outage, either generic probe class also records an outage probe, so a
-  fresh positive receipt of a 512-byte OR current-TU probe MUST be eligible for
+  fresh positive receipt of a 175-byte OR current-TU probe MUST be eligible for
   outage resumption. There is no independent current-TU outage probe stream.
 
 This is a conservative classifier, not proof of a path failure. Old unconfirmed
@@ -1307,10 +1312,10 @@ A successful size proof does not guarantee future delivery at that size. The
 one-second minimum B is an evidence-aging floor, not a fallback deadline:
 repeated current-TU attempts must each mature, and the decision still waits for
 a fresh small receipt. A change in size-selective delivery can therefore cause
-an interval of application loss after a valid promotion; starting at 512 does
+an interval of application loss after a valid promotion; starting at 175 does
 not prevent that later failure. Shrink does not retransmit already-forgotten
 unreliable messages. History overwrite and local backpressure may further delay
-recovery; paths below 512 bytes are unsupported. The
+recovery; paths below 175 bytes are unsupported. The
 history uses 96 KiB per connected peer on Linux x64, charged in the 608 KiB
 connection-bookkeeping reservation separately from the derived receive-data cap.
 The 32-entry outage ledger and generic RTT/count state add 416 inline bytes on
@@ -1376,7 +1381,7 @@ an observer still sees:
   shrinkage follows loss recovery; both are path events, but they are visible.
 - Packets with no application data, by their size: fixed-size ACKs (their
   cadence exposes receive timing, and their CE mark exposes a full application
-  receive queue), fixed-size handshakes, 512-byte reachability probes and
+  receive queue), fixed-size handshakes, 175-byte reachability probes and
   upward PMTU probe sizes. Generic idle probes back off to 5 s while retaining
   their small/current-TU alternation; the separate outage cadence also retains
   this alternation. A keepalive has the current-TU size of data and is eligible
@@ -1417,7 +1422,7 @@ lookups are binary searches; finding and removing the next contiguous part is
 O(1), excluding the copy of its bytes. Inserting a unit in the middle of a
 root's ledger or part table shifts a vector. A peer that
 sends a large root's units in an adversarial order can therefore force O(n²)
-element moves for n <= `floor(total / 446)` extents, within the memory caps. The
+element moves for n <= `floor(total / 117)` extents, within the memory caps. The
 sender's per-root unit plan is updated in O(log n) per unit.
 
 FEC job quotas, slot counts, sender retention, congestion/loss estimators,
@@ -1663,7 +1668,7 @@ literals.
 - After the existing association-confirmation gate, a sender MUST allow a
   one-time burst of **4 ordinary data packets**, each at the current TU, before
   a usable transport ACK RTT sample. This never authorizes pre-confirmation
-  application data and does not change the initial 512-byte TU. The allowance
+  application data and does not change the initial 175-byte TU. The allowance
   is separate from ordinary byte-pacing credit: probes/ACKs neither consume it
   nor reduce it through maintenance debt, and spending it does not add pacing
   debt. Each packet still incurs its full network-byte, in-flight, loss and
@@ -1790,10 +1795,10 @@ not WAN performance or interoperability certification.
 Local policy; the wire requires only the extent rules above. A root that fits
 the unit cap C is one ordinary kind 4 unit and is not segmented. Let W be the
 current segment symbol width (current TU payload minus the 37-byte kind 6
-header, at least 445). The existing base cap C0 is:
+header, at least 116). The existing base cap C0 is:
 
 - **2097152** once the initial TU assessment has settled;
-- **113920** (= 445 * 256) while it is unresolved and the P4 budget base is
+- **29696** (= 116 * 256) while it is unresolved and the P4 budget base is
   inactive (no frozen root risk exists);
 - otherwise, while unresolved, the **exposure cap** below.
 
@@ -1809,7 +1814,7 @@ T, the mean of ACK-measured RTT samples, absent while none is valid; Q =
 max(1, queues holding unsent work); and E, the committed but unresolved DATA
 packets in the repair span ledger. With
 
-    k0 = max(2, ceil(892 / W)),   k_max = max(k0, floor(113920 / W))
+    k0 = max(2, ceil(234 / W)),   k_max = max(k0, floor(29696 / W))
     B0 = ceil(R × T / Q)  packets  (T valid),   else  B0 = ceil(E / Q)
     B  = max(B0, U(k0))
 
@@ -1818,25 +1823,25 @@ unavailable, C0 = k0 × W. U(k) is an upper bound on a new unit's initial packet
 train: K = k source packets plus its repairs. With target validation off it is
 `k + min(k, 2)`. With target validation on it is k plus the smallest reserve r
 whose modeled binomial miss probability for K = k at the root's frozen p_eff is
-at most the smallest possible unit share, ε_root × 446 / total (frozen EPS, or
+at most the smallest possible unit share, ε_root × 117 / total (frozen EPS, or
 ε_root from K_up below). No admission, draw or zero band is applied; it is meant to
 be no smaller than a unit's actual initial train. U(k) is unavailable if the frozen risk is
 missing or the computation fails, and such a k does not fit. The search assumes
-U is non-decreasing in k. 113920 remains the largest cap of the unresolved phase.
+U is non-decreasing in k. 29696 remains the largest cap of the unresolved phase.
 B is a one-flight estimate from a mean RTT and the current rate, not a strict
 all-path RTT bound, and U(k) sizes units; neither is a delivery or miss bound.
-A root of at least 892 bytes that may exceed the smallest cap k0 × W freezes its
+A root of at least 234 bytes that may exceed the smallest cap k0 × W freezes its
 single root risk admission, draw and ordinal before the split decision; every
 unit, restart and whole-root start of that message reuses it.
 
 C is recomputed from the current snapshot and width whenever a new unit starts.
 With `R` bytes remaining, the next unit has length
 
-    g   = max(1, min(ceil(R / C), floor(R / 446)))
+    g   = max(1, min(ceil(R / C), floor(R / 117)))
     len = ceil(R / g)                  (balanced, floor-aware partition of R)
 
-so every unit, including the last, is at least 446 bytes. Each unit's symbol
-width is `min(W, max(len - 1, 445))`, fixed when the unit starts. This clamp
+so every unit, including the last, is at least 117 bytes. Each unit's symbol
+width is `min(W, max(len - 1, 116))`, fixed when the unit starts. This clamp
 gives every unit K >= 2; a same-range restart after a TU shrink applies the same
 clamp. A unit already admitted is immutable: changes to C affect only the
 unstarted remainder. There is no hold or admission timeout waiting for the
@@ -1885,18 +1890,18 @@ bytes receives, when it is first admitted:
 
     ε_root = EPS                                  (EPS set)
            = p_eff / (1 + (K_up / H)^E)           (EPS off; uncapped, no 32000 limit)
-    K_up   = n + floor((total - n) / 445),   n = max(1, floor(total / 446))
+    K_up   = n + floor((total - n) / 116),   n = max(1, floor(total / 117))
     ε_unit = ε_root × len / total
     draw   = D(root_draw XOR (0x554e495400000000 OR offset))
 
 where 0x554e4954 is ASCII "UNIT" and `offset` is the unit's start offset as a
 32-bit value. With EPS off, K_up is the largest possible total source-symbol
-count over any partition of the root into units of at least 446 bytes at
-symbol widths of at least 445 bytes. n such units hold at most
-`n + floor((total - n) / 445)` symbols; this grows with n and is attained by
+count over any partition of the root into units of at least 117 bytes at
+symbol widths of at least 116 bytes. n such units hold at most
+`n + floor((total - n) / 116)` symbols; this grows with n and is attained by
 n - 1 minimum units plus the remainder. K_up is therefore independent of layout
 and TU (a whole unsplit root uses the same formula with n = 1 when
-total < 446). ε is allocated by byte length, so a unit's share does not depend
+total < 117). ε is allocated by byte length, so a unit's share does not depend
 on its K or width. The unit draw depends only on the root draw and the
 immutable offset: not on unit number, TU, timing or outcomes. A unit that is the
 whole root (`len = total`) uses the root draw and exactly the pre-unit plan. Each
@@ -2039,7 +2044,7 @@ K here is the root's source-symbol count in its first admitted layout; a later
 same-range restart at a smaller TU does not change it (it is not the then-current
 K). For kt <= 32000 the plan is the ordinary one above. For a larger segmented
 root kt may exceed 32000. It is bounded by K_up at the 1 GiB maximum root,
-4,814,984. The reserve then uses the same pooled binomial model over the one
+18,354,560. The reserve then uses the same pooled binomial model over the one
 exposure kt, not chunked per codec, evaluated by a bounded-term CDF that expands
 outward from the mode and stops each direction when the omitted-mass bound falls
 below EPSILON/4 of the accumulated normalization. Floating-point error is
