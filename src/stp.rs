@@ -5159,6 +5159,14 @@ pub struct ConnectionTrackingData {
     pub unreliable_fec: Vec<FecRecvSlot>,
 }
 impl ConnectionTrackingData {
+    /// The local source this association sends from: its pin, or UNSPECIFIED for the kernel's choice.
+    #[inline]
+    fn source(&self) -> PacketDestination {
+        PacketDestination {
+            address: self.my_ip,
+            interface: self.my_interface,
+        }
+    }
     pub fn address(&self) -> STPAddress {
         STPAddress {
             ip: self.other_ip,
@@ -7616,6 +7624,8 @@ struct LocalAddressRefresh {
     first_event_ns: u64,
     last_event_ns: u64,
     next_fallback_ns: u64,
+    // The last `source_failures()` count seen; a new one makes the check due at once.
+    source_failures: u64,
     addresses: Vec<crate::netwatch::LocalAddress>,
 }
 impl LocalAddressRefresh {
@@ -7626,6 +7636,13 @@ impl LocalAddressRefresh {
             self.watch = crate::netwatch::NetWatch::open();
             self.query = crate::netwatch::PathQuery::open();
             self.next_fallback_ns = now.saturating_add(NETWORK_FALLBACK_NS);
+            self.source_failures = source_failures();
+        }
+        let failures = source_failures();
+        if failures != self.source_failures {
+            self.source_failures = failures;
+            self.check_now(now);
+            return true;
         }
         let hit = match &mut self.watch {
             Some(watch) => watch.poll(),
@@ -7689,6 +7706,7 @@ impl LocalAddressRefresh {
             return None;
         }
         let pin = refresh_udp_send_source(socket, bind_ip, &self.addresses);
+        let pins = udp_pins_source(*socket);
         let mut broken = Vec::new();
         for (peer, conn) in connections.iter() {
             // An association without a pinned source has not heard from its peer yet; the kernel picks its
@@ -7702,9 +7720,10 @@ impl LocalAddressRefresh {
                 query.route(peer.ip, 0)
             };
             let mut verdict = check_path(conn.my_ip, conn.my_interface, peer.ip, &self.addresses, route);
-            // Sends are not pinned per association yet: they leave from the endpoint's IPv6 pin or from the
-            // kernel's choice. If that is no longer the address the peer knows us by, the peer drops them.
-            if !verdict.broken() && !is_link_local(peer.ip) {
+            // Where sends cannot carry their source (cosmo on a non-Linux host, Windows without WSASendMsg) they
+            // leave from the endpoint's IPv6 pin or the kernel's choice. If that is no longer the address the peer
+            // knows us by, the peer drops them.
+            if !pins && !verdict.broken() && !is_link_local(peer.ip) {
                 let sender = match (pin, route) {
                     (Some(pin), _) if peer.ip.to_ipv4_mapped().is_none() => pin,
                     (_, RouteAnswer::Route(route)) if !route.local => route.source,
@@ -10392,12 +10411,14 @@ pub(crate) fn new_reference_pump_with_options(
                         else {
                             continue;
                         };
+                        let source = connection_tracking_data.source();
                         connection_tracking_data.service_replacement(
                             current_time_now_ns,
                             &mut replacement_responses,
                             |ip, port, flight| {
-                                udp_send_with_congestion_and_dscp(
+                                udp_send_from(
                                     socket,
+                                    source,
                                     ip,
                                     port,
                                     flight,
@@ -10419,8 +10440,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         current_time_now_ns,
                                         30_000_000_000,
                                         || {
-                                            udp_send_with_congestion_and_dscp(
-                                                socket,
+                                            udp_send_from(
+                                                socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
                                                 &hello_packet_payload,
@@ -10442,8 +10463,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         current_time_now_ns,
                                         30_000_000_000,
                                         || {
-                                            udp_send_with_congestion_and_dscp(
-                                                socket,
+                                            udp_send_from(
+                                                socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
                                                 &hello_packet_payload,
@@ -10464,8 +10485,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         current_time_now_ns,
                                         15_000_000_000,
                                         || {
-                                            udp_send_with_congestion_and_dscp(
-                                                socket,
+                                            udp_send_from(
+                                                socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
                                                 &hello_packet_payload,
@@ -10489,8 +10510,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         current_time_now_ns,
                                         15_000_000_000,
                                         || {
-                                            udp_send_with_congestion_and_dscp(
-                                                socket,
+                                            udp_send_from(
+                                                socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
                                                 &hello_packet_payload,
@@ -10555,8 +10576,8 @@ pub(crate) fn new_reference_pump_with_options(
                                             };
                                             let ack_overload =
                                                 application_receive_full(&thread_inner);
-                                            let sent = udp_send_with_congestion_and_dscp(
-                                                socket,
+                                            let sent = udp_send_from(
+                                                socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
                                                 &packet_memory_send[..o],
@@ -10625,8 +10646,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         ) else {
                                             return false;
                                         };
-                                        let sent = udp_send_with_congestion_and_dscp(
-                                            socket,
+                                        let sent = udp_send_from(
+                                            socket, source,
                                             connection_tracking_data.other_ip,
                                             connection_tracking_data.other_port,
                                             &packet_memory_encrypted[..packet_len],
@@ -10652,8 +10673,8 @@ pub(crate) fn new_reference_pump_with_options(
                                             current_time_now_ns,
                                             &mut packet_memory_send[..],
                                             &mut packet_memory_encrypted[..],
-                                            |packet, dscp| udp_send_with_congestion_and_dscp(
-                                                socket,
+                                            |packet, dscp| udp_send_from(
+                                                socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
                                                 packet,
@@ -10933,7 +10954,7 @@ pub(crate) fn new_reference_pump_with_options(
                             let virtual_nonce = state.send_sequence_number;
                             let Some(packet_len) = seal_connected_packet(&mut state.cipher, connection_tracking_data.two_byte_send_prefix,
                                 virtual_nonce, &null_bytes[..payload_size], &mut packet_memory_encrypted[..], current_time_now_ns) else { return false; };
-                            let send_time_ns = udp_send_with_congestion_and_dscp(socket, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], Dscp::BestEffort, false);
+                            let send_time_ns = udp_send_from(socket, source, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], Dscp::BestEffort, false);
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::MtuProbe, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
                                 &[], connection_tracking_data.two_byte_send_prefix); }
@@ -10959,8 +10980,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         ) else {
                                             return false;
                                         };
-                                        let send_time_ns = udp_send_with_congestion_and_dscp(
-                                            socket,
+                                        let send_time_ns = udp_send_from(
+                                            socket, source,
                                             connection_tracking_data.other_ip,
                                             connection_tracking_data.other_port,
                                             &packet_memory_encrypted[0..packet_len],
@@ -11026,7 +11047,7 @@ pub(crate) fn new_reference_pump_with_options(
                             let Some(packet_len) = seal_connected_packet(&mut state.cipher, connection_tracking_data.two_byte_send_prefix,
                                 virtual_nonce, &packet_memory_send[..unreliable_payload_size], &mut packet_memory_encrypted[..], current_time_now_ns) else { return false; };
                             should_sleep = false;
-                            let send_time_ns = udp_send_with_congestion_and_dscp(socket, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], connection_tracking_data.unreliable_send_buffer.last_dscp, false);
+                            let send_time_ns = udp_send_from(socket, source, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], connection_tracking_data.unreliable_send_buffer.last_dscp, false);
                             budget.sampled(send_time_ns.attempted_at_ns);
                             budget.progressed();
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
