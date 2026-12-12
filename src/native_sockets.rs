@@ -136,6 +136,21 @@ impl Dscp {
 }
 /// Result of one UDP send attempt, not a delivery receipt. Connected senders
 /// consume the packet even on error; the timestamp feeds normal loss/recovery.
+/// Bumped whenever a send fails because its source address is gone. Each endpoint runs its per-peer check as soon as
+/// it sees a new value instead of waiting for the watcher's debounce (or for an event it never got).
+static SOURCE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn source_failures() -> u64 {
+    SOURCE_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// `invalid` is the platform's "bad argument" error, which some kernels return for a pinned source that vanished;
+/// it only counts when a source was pinned.
+fn note_source_failure(attempt: &SendAttempt, pinned: bool, not_available: i32, invalid: i32) {
+    if let Some(error) = attempt.error {
+        if error == not_available || (pinned && error == invalid) {
+            SOURCE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 #[derive(Debug, Clone, Copy)]
 pub struct SendAttempt {
     pub attempted_at_ns: u64,
@@ -607,8 +622,27 @@ mod linux {
         dscp: Dscp,
         ecn_signal: bool,
     ) -> SendAttempt {
+        let source = PacketDestination::default();
+        udp_send_from(udp_socket, source, dst_ip6, dst_port, payload, dscp, ecn_signal)
+    }
+    /// Send from `source` (IPV6_PKTINFO, or IP_PKTINFO for IPv4) when it is specified and of the destination's
+    /// family; otherwise from the endpoint's IPv6 pin or the kernel's choice, like
+    /// `udp_send_with_congestion_and_dscp`. The interface is only used for link-local sources.
+    #[inline]
+    pub fn udp_send_from(
+        udp_socket: SockHandle,
+        source: PacketDestination,
+        dst_ip6: Ipv6Addr,
+        dst_port: u16,
+        payload: &[u8],
+        dscp: Dscp,
+        ecn_signal: bool,
+    ) -> SendAttempt {
         let fd = udp_socket.0;
-        let known_good_ipv6_address = udp_socket.1;
+        let explicit = !source.address.is_unspecified()
+            && source.address.to_ipv4_mapped().is_some() == dst_ip6.to_ipv4_mapped().is_some()
+            && linux_host();
+        let pin = if explicit { Some(source.address) } else { udp_socket.1 };
         let mut iov = sys::iovec {
             iov_base: payload.as_ptr() as *mut sys::c_void,
             iov_len: payload.len(),
@@ -650,8 +684,24 @@ mod linux {
             let data = sys::CMSG_DATA(cmsg) as *mut sys::c_int;
             *data = val;
             let mut used = sys::CMSG_SPACE(std::mem::size_of::<sys::c_int>() as _) as usize;
+            if is_v4 && explicit {
+                // struct in_pktinfo { int ipi_ifindex; in_addr ipi_spec_dst; in_addr ipi_addr; }: ipi_spec_dst
+                // is the source.
+                let cmsg2 = sys::CMSG_NXTHDR(&msg as *const _ as *mut _, cmsg);
+                if cmsg2.is_null() {
+                    panic!("CMSG_NXTHDR returned null");
+                }
+                (*cmsg2).cmsg_level = sys::IPPROTO_IP;
+                (*cmsg2).cmsg_type = sys::IP_PKTINFO;
+                (*cmsg2).cmsg_len = sys::CMSG_LEN(12) as _;
+                let info = sys::CMSG_DATA(cmsg2);
+                std::ptr::write_bytes(info, 0, 12);
+                let v4 = source.address.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+                std::ptr::copy_nonoverlapping(v4.octets().as_ptr(), info.add(4), 4);
+                used += sys::CMSG_SPACE(12) as usize;
+            }
             if !is_v4 {
-                if let Some(ip6) = known_good_ipv6_address {
+                if let Some(ip6) = pin {
                     let cmsg2 = sys::CMSG_NXTHDR(&msg as *const _ as *mut _, cmsg);
                     if cmsg2.is_null() {
                         panic!("CMSG_NXTHDR returned null");
@@ -666,7 +716,11 @@ mod linux {
                         0,
                         std::mem::size_of::<sys::in6_pktinfo>(),
                     );
-                    (*pkt6).ipi6_ifindex = 0;
+                    (*pkt6).ipi6_ifindex = if explicit && ip6.is_unicast_link_local() {
+                        source.interface
+                    } else {
+                        0
+                    };
                     (*pkt6).ipi6_addr = sys::in6_addr {
                         s6_addr: ip6.octets(),
                     };
@@ -687,7 +741,7 @@ mod linux {
             }
             let timestamp_ns = monotonic_clock_ns();
             let n = sys::sendmsg(fd, &msg as *const _ as *mut _, 0);
-            SendAttempt::completed(
+            let attempt = SendAttempt::completed(
                 timestamp_ns,
                 payload,
                 if n < 0 {
@@ -695,7 +749,10 @@ mod linux {
                 } else {
                     Ok(n as usize)
                 },
-            )
+            );
+            // Linux refuses a pinned source that is no longer assigned with EINVAL.
+            note_source_failure(&attempt, explicit || (!is_v4 && pin.is_some()), sys::EADDRNOTAVAIL, sys::EINVAL);
+            attempt
         }
     }
     #[inline]
@@ -799,6 +856,10 @@ mod linux {
         // Observe today's routes, never the startup send-source workaround cache.
         (probe_v4_source(), probe_v6_source())
     }
+    /// Whether `udp_send_from` sends from the requested source.
+    pub(crate) fn udp_pins_source(_socket: SockHandle) -> bool {
+        linux_host()
+    }
     /// Keep the endpoint's IPv6 send-source pin for as long as its address is assigned and usable; only then pick
     /// a new one. A newer (temporary) address appearing, or the pinned one being deprecated, does not move it.
     /// Returns the pin. An explicitly bound endpoint is never overridden or rebound.
@@ -866,6 +927,14 @@ mod windows {
         sin6_addr: [u8; 16],
         sin6_scope_id: u32,
     }
+    type WsaSendMsgFn = unsafe extern "system" fn(
+        s: SOCKET,
+        lpMsg: *mut WSAMSG,
+        dwFlags: u32,
+        lpNumberOfBytesSent: *mut u32,
+        lpOverlapped: *mut OVERLAPPED,
+        lpCompletionRoutine: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
+    ) -> i32;
     type WsaRecvMsgFn = unsafe extern "system" fn(
         s: SOCKET,
         lpMsg: *mut WSAMSG,
@@ -940,8 +1009,9 @@ mod windows {
             ((counter * QPC_INV_FREQ_SCALE) >> 64) as u64
         }
     }
+    /// The socket, WSARecvMsg, and WSASendMsg when Windows provides it (without it sends are never pinned).
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-    pub struct SockHandle(SOCKET, WsaRecvMsgFn);
+    pub struct SockHandle(SOCKET, WsaRecvMsgFn, Option<WsaSendMsgFn>);
     impl SockHandle {
         /// Caller must own the socket and never use any copy after this call.
         pub(crate) unsafe fn close(self) {
@@ -949,6 +1019,29 @@ mod windows {
                 closesocket(self.0);
             }
         }
+    }
+    /// Whether `udp_send_from` sends from the requested source.
+    pub(crate) fn udp_pins_source(socket: SockHandle) -> bool {
+        socket.2.is_some()
+    }
+    fn get_wsasendmsg(sock: SOCKET) -> Option<WsaSendMsgFn> {
+        let mut bytes: u32 = 0;
+        let mut sendmsg: Option<WsaSendMsgFn> = None;
+        let mut guid = WSAID_WSASENDMSG;
+        let rc = unsafe {
+            WSAIoctl(
+                sock,
+                SIO_GET_EXTENSION_FUNCTION_POINTER,
+                &mut guid as *mut _ as *mut c_void,
+                size_of::<GUID>() as u32,
+                &mut sendmsg as *mut _ as *mut c_void,
+                size_of::<Option<WsaSendMsgFn>>() as u32,
+                &mut bytes as *mut u32,
+                null_mut(),
+                None,
+            )
+        };
+        if rc == SOCKET_ERROR { None } else { sendmsg }
     }
     #[inline]
     fn get_wsarecvmsg(sock: SOCKET) -> WsaRecvMsgFn {
@@ -1049,7 +1142,8 @@ mod windows {
             }
         }
         let recvmsg = get_wsarecvmsg(sock);
-        Some(SockHandle(owned.into_raw_socket() as SOCKET, recvmsg))
+        let sendmsg = get_wsasendmsg(sock);
+        Some(SockHandle(owned.into_raw_socket() as SOCKET, recvmsg, sendmsg))
     }
     #[inline]
     pub fn udp_send_with_congestion_and_dscp(
@@ -1060,7 +1154,26 @@ mod windows {
         dscp: Dscp,
         ecn_signal: bool,
     ) -> SendAttempt {
+        let source = PacketDestination::default();
+        udp_send_from(udp_socket, source, dst_ip6, dst_port, payload, dscp, ecn_signal)
+    }
+    /// Send from `source` when it is specified and of the destination's family: WSASendMsg with one IN6_PKTINFO, or
+    /// IN_PKTINFO for an IPv4-mapped destination. Otherwise sendto, and the stack chooses. The interface is only used
+    /// for link-local sources.
+    #[inline]
+    pub fn udp_send_from(
+        udp_socket: SockHandle,
+        source: PacketDestination,
+        dst_ip6: Ipv6Addr,
+        dst_port: u16,
+        payload: &[u8],
+        dscp: Dscp,
+        ecn_signal: bool,
+    ) -> SendAttempt {
         let sock = udp_socket.0;
+        let is_v4 = dst_ip6.to_ipv4_mapped().is_some();
+        let explicit = !source.address.is_unspecified() && source.address.to_ipv4_mapped().is_some() == is_v4;
+        let sendmsg = if explicit { udp_socket.2 } else { None };
         let tclass_i32 = tclass_byte(dscp, ecn_signal) as i32;
         for &(proto, opt) in &[
             (IPPROTO_IP as i32, IP_TOS as i32),
@@ -1075,18 +1188,64 @@ mod windows {
             sin6_addr: dst_ip6.octets(),
             sin6_scope_id: 0,
         };
-        let timestamp_ns = monotonic_clock_ns();
-        let n = unsafe {
-            sendto(
-                sock,
-                payload.as_ptr() as *const u8,
-                payload.len() as i32,
-                0,
-                &dst as *const _ as *const SOCKADDR,
-                size_of::<SockAddrIn6Raw>() as i32,
-            )
+        let timestamp_ns;
+        let n = if let Some(sendmsg) = sendmsg {
+            // One control message, 8-aligned like WSA_CMSG_SPACE: the header, then IN6_PKTINFO
+            // { IN6_ADDR ipi6_addr; ULONG ipi6_ifindex; } or IN_PKTINFO { IN_ADDR ipi_addr; ULONG ipi_ifindex; }.
+            let mut control = [0u64; 6];
+            let header = cmsg_hdr_aligned_len();
+            let info_len = if is_v4 { 8 } else { 20 };
+            let bytes = unsafe { std::slice::from_raw_parts_mut(control.as_mut_ptr() as *mut u8, 48) };
+            let cmsg = CMSGHDR {
+                cmsg_len: header + info_len,
+                cmsg_level: if is_v4 { IPPROTO_IP as i32 } else { IPPROTO_IPV6 as i32 },
+                cmsg_type: if is_v4 { IP_PKTINFO } else { IPV6_PKTINFO },
+            };
+            unsafe { std::ptr::write_unaligned(bytes.as_mut_ptr() as *mut CMSGHDR, cmsg) };
+            let interface = if source.address.is_unicast_link_local() { source.interface } else { 0 };
+            match source.address.to_ipv4_mapped() {
+                Some(v4) if is_v4 => {
+                    bytes[header..header + 4].copy_from_slice(&v4.octets());
+                    bytes[header + 4..header + 8].copy_from_slice(&interface.to_ne_bytes());
+                }
+                _ => {
+                    bytes[header..header + 16].copy_from_slice(&source.address.octets());
+                    bytes[header + 16..header + 20].copy_from_slice(&interface.to_ne_bytes());
+                }
+            }
+            let mut data_wsa = WSABUF {
+                len: payload.len() as u32,
+                buf: payload.as_ptr() as *mut u8,
+            };
+            let mut msg = WSAMSG {
+                name: &dst as *const _ as *mut SOCKADDR,
+                namelen: size_of::<SockAddrIn6Raw>() as i32,
+                lpBuffers: &mut data_wsa,
+                dwBufferCount: 1,
+                Control: WSABUF {
+                    len: (header + cmsg_align(info_len)) as u32,
+                    buf: bytes.as_mut_ptr(),
+                },
+                dwFlags: 0,
+            };
+            let mut sent: u32 = 0;
+            timestamp_ns = monotonic_clock_ns();
+            let rc = unsafe { sendmsg(sock, &mut msg, 0, &mut sent, null_mut(), None) };
+            if rc == SOCKET_ERROR { SOCKET_ERROR } else { sent as i32 }
+        } else {
+            timestamp_ns = monotonic_clock_ns();
+            unsafe {
+                sendto(
+                    sock,
+                    payload.as_ptr() as *const u8,
+                    payload.len() as i32,
+                    0,
+                    &dst as *const _ as *const SOCKADDR,
+                    size_of::<SockAddrIn6Raw>() as i32,
+                )
+            }
         };
-        SendAttempt::completed(
+        let attempt = SendAttempt::completed(
             timestamp_ns,
             payload,
             if n == SOCKET_ERROR {
@@ -1094,7 +1253,9 @@ mod windows {
             } else {
                 Ok(n as usize)
             },
-        )
+        );
+        note_source_failure(&attempt, sendmsg.is_some(), WSAEADDRNOTAVAIL, WSAEINVAL);
+        attempt
     }
     #[inline]
     pub fn udp_recv_with_congestion_and_dscp(
@@ -1329,6 +1490,10 @@ mod macos {
             }
         }
     }
+    /// Whether `udp_send_from` sends from the requested source.
+    pub(crate) fn udp_pins_source(_socket: SockHandle) -> bool {
+        true
+    }
     #[inline]
     pub fn setup_and_bind_udp_socket(port: u16) -> Option<SockHandle> {
         let fd = unsafe { sys::socket(sys::AF_INET6, sys::SOCK_DGRAM, sys::IPPROTO_UDP) };
@@ -1392,6 +1557,23 @@ mod macos {
         dscp: Dscp,
         ecn_signal: bool,
     ) -> SendAttempt {
+        let source = PacketDestination::default();
+        udp_send_from(udp_socket, source, dst_ip6, dst_port, payload, dscp, ecn_signal)
+    }
+    /// Send from `source` when it is specified and of the destination's family: IPV6_PKTINFO, or IP_PKTINFO for an
+    /// IPv4-mapped destination (xnu hands those to the IPv4 output path, which reads IPPROTO_IP options only;
+    /// bsd/netinet6/udp6_usrreq.c, bsd/netinet/udp_usrreq.c udp_check_pktinfo). Otherwise the kernel chooses, like
+    /// `udp_send_with_congestion_and_dscp`. The interface is only used for link-local sources.
+    #[inline]
+    pub fn udp_send_from(
+        udp_socket: SockHandle,
+        source: PacketDestination,
+        dst_ip6: Ipv6Addr,
+        dst_port: u16,
+        payload: &[u8],
+        dscp: Dscp,
+        ecn_signal: bool,
+    ) -> SendAttempt {
         const SO_NET_SERVICE_TYPE: sys::c_int = 0x1116;
         const NET_SERVICE_TYPE_BE: sys::c_int = 0;
         const NET_SERVICE_TYPE_BK: sys::c_int = 1;
@@ -1407,14 +1589,14 @@ mod macos {
             };
             let _ = setsockopt_int(fd, sys::SOL_SOCKET, SO_NET_SERVICE_TYPE, svc);
         }
+        let is_v4 = dst_ip6.to_ipv4_mapped().is_some();
+        let explicit = !source.address.is_unspecified() && source.address.to_ipv4_mapped().is_some() == is_v4;
         let mut sin6 = sockaddr_in6(dst_ip6.octets(), dst_port);
         let mut iov = sys::iovec {
             iov_base: payload.as_ptr() as *mut sys::c_void,
             iov_len: payload.len(),
         };
-        let cmsg_space =
-            unsafe { sys::CMSG_SPACE(std::mem::size_of::<sys::c_int>() as _) } as usize;
-        let mut cbuf = vec![0u8; cmsg_space];
+        let mut cbuf = [0u8; 128];
         let sin6_len = std::mem::size_of::<sys::sockaddr_in6>() as sys::socklen_t;
         let mut msg = msghdr(
             (&mut sin6 as *mut sys::sockaddr_in6).cast::<sys::c_void>(),
@@ -1433,10 +1615,44 @@ mod macos {
             (*cmsg).cmsg_len = sys::CMSG_LEN(std::mem::size_of::<sys::c_int>() as _) as _;
             let data = sys::CMSG_DATA(cmsg).cast::<sys::c_int>();
             *data = tclass_byte as sys::c_int;
-            msg.msg_controllen = sys::CMSG_SPACE(std::mem::size_of::<sys::c_int>() as _) as _;
+            let mut used = sys::CMSG_SPACE(std::mem::size_of::<sys::c_int>() as _) as usize;
+            if explicit {
+                // msg_controllen must cover the next header for CMSG_NXTHDR to return it.
+                msg.msg_controllen = cbuf.len() as _;
+                let cmsg2 = sys::CMSG_NXTHDR(&msg as *const _ as *mut _, cmsg);
+                if cmsg2.is_null() {
+                    panic!("CMSG_NXTHDR returned null");
+                }
+                if let Some(v4) = source.address.to_ipv4_mapped() {
+                    // struct in_pktinfo { u_int ipi_ifindex; in_addr ipi_spec_dst; in_addr ipi_addr; }
+                    (*cmsg2).cmsg_level = sys::IPPROTO_IP;
+                    (*cmsg2).cmsg_type = sys::IP_PKTINFO;
+                    (*cmsg2).cmsg_len = sys::CMSG_LEN(12) as _;
+                    let info = sys::CMSG_DATA(cmsg2);
+                    std::ptr::write_bytes(info, 0, 12);
+                    std::ptr::copy_nonoverlapping(v4.octets().as_ptr(), info.add(4), 4);
+                    used += sys::CMSG_SPACE(12) as usize;
+                } else {
+                    (*cmsg2).cmsg_level = sys::IPPROTO_IPV6;
+                    (*cmsg2).cmsg_type = sys::IPV6_PKTINFO;
+                    (*cmsg2).cmsg_len = sys::CMSG_LEN(std::mem::size_of::<sys::in6_pktinfo>() as _) as _;
+                    let info = sys::CMSG_DATA(cmsg2) as *mut sys::in6_pktinfo;
+                    std::ptr::write_bytes(info as *mut u8, 0, std::mem::size_of::<sys::in6_pktinfo>());
+                    (*info).ipi6_addr = sys::in6_addr {
+                        s6_addr: source.address.octets(),
+                    };
+                    (*info).ipi6_ifindex = if source.address.is_unicast_link_local() {
+                        source.interface as _
+                    } else {
+                        0
+                    };
+                    used += sys::CMSG_SPACE(std::mem::size_of::<sys::in6_pktinfo>() as _) as usize;
+                }
+            }
+            msg.msg_controllen = used as _;
             let timestamp_ns = monotonic_clock_ns();
             let n = sys::sendmsg(fd, &msg as *const _ as *mut _, 0);
-            SendAttempt::completed(
+            let attempt = SendAttempt::completed(
                 timestamp_ns,
                 payload,
                 if n < 0 {
@@ -1444,7 +1660,9 @@ mod macos {
                 } else {
                     Ok(n as usize)
                 },
-            )
+            );
+            note_source_failure(&attempt, explicit, sys::EADDRNOTAVAIL, sys::EINVAL);
+            attempt
         }
     }
     #[inline]
@@ -1824,6 +2042,7 @@ pub(crate) mod platform {
         pub const IPV6_V6ONLY: c_int = 26;
         pub const IPV6_RECVPKTINFO: c_int = 49;
         pub const IPV6_PKTINFO: c_int = 50;
+        pub const IP_PKTINFO: c_int = 8;
         pub const IPV6_RECVTCLASS: c_int = 66;
         pub const IPV6_TCLASS: c_int = 67;
         pub const IPV6_DONTFRAG: c_int = 62;
@@ -2175,6 +2394,7 @@ pub(crate) mod platform {
         pub const IPV6_RECVTCLASS: c_int = 35;
         pub const IPV6_TCLASS: c_int = 36;
         pub const IPV6_PKTINFO: c_int = 46;
+        pub const IP_PKTINFO: c_int = 26;
         pub const IPV6_RECVPKTINFO: c_int = 61;
         pub const IPV6_DONTFRAG: c_int = 62;
         pub const F_GETFL: c_int = 3;
@@ -2436,6 +2656,12 @@ pub(crate) mod platform {
             data2: 0x6f1f,
             data3: 0x436b,
             data4: [0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22],
+        };
+        pub const WSAID_WSASENDMSG: GUID = GUID {
+            data1: 0xa441e712,
+            data2: 0x754f,
+            data3: 0x43ca,
+            data4: [0x84, 0xa7, 0x0d, 0xee, 0x44, 0xcf, 0x60, 0x6d],
         };
         pub const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
         pub const FIONBIO: i32 = 0x8004_667Eu32 as i32;
