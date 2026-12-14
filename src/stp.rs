@@ -1108,6 +1108,9 @@ pub struct UnreliableSendBuffer {
     p4_forget_hold_ns: u64,
     /// Latest time the P4 forget cap was applied.
     p4_now_ns: u64,
+    /// Receipt state for the P4 forget cap, set at every send tick: (time positive receipts
+    /// resumed after a silence, latest positive receipt). None before the first tick.
+    p4_gate: Option<(u64, u64)>,
     /// Sealed P4 units forgotten, indexed by `P4Forget`.
     p4_forgets: [u64; 5],
     budget_root: Option<std::sync::Arc<std::sync::Mutex<BudgetRoot>>>,
@@ -1319,6 +1322,10 @@ const FEC_RETAIN_SLOTS: usize = 4096;
 /// later accepted send.
 const P4_FORGET_FLOOR_NS: u64 = 250_000_000;
 const P4_FORGET_ACK_NS: u64 = 10_000_000;
+/// Sender hold: the P4 forget cap of a sealed unit does not fire
+/// while the connection has had no positive receipt for this long, and not before one hold
+/// after receipts resume.
+const P4_GATE_SILENCE_NS: u64 = 250_000_000;
 fn p4_forget_hold_ns(loss_timeout_ns: u64, srtt_ns: u64) -> u64 {
     loss_timeout_ns
         .saturating_add(srtt_ns.saturating_mul(2))
@@ -2275,6 +2282,7 @@ impl UnreliableSendBuffer {
             p4_lost_tags: std::collections::BTreeMap::new(),
             p4_forget_hold_ns: P4_FORGET_FLOOR_NS,
             p4_now_ns: 0,
+            p4_gate: None,
             p4_forgets: [0; 5],
             budget_root: None,
             budget_sink: std::sync::Arc::new(std::sync::Mutex::new(BudgetBaseInfo::default())),
@@ -2923,7 +2931,24 @@ impl UnreliableSendBuffer {
         if !self.p4_sealed {
             return;
         }
-        let expired = |f: &FecSendSlot| now >= f.p4_expires_ns;
+        if let Some((_, last)) = self.p4_gate {
+            if now.saturating_sub(last) >= P4_GATE_SILENCE_NS {
+                // No positive receipt for a while: the path may be stalled with our
+                // symbols in it. Losses are not yet knowable; keep the unit.
+                return;
+            }
+        }
+        let floor = self
+            .p4_gate
+            .map_or(0, |(resume, _)| resume.saturating_add(self.p4_forget_hold_ns));
+        // Once serviced, the cap is also measured with the CURRENT hold: a stall inflates
+        // rtt_mean and with it the loss timeout, so the hold stored at the last send would
+        // forget a unit before its losses can be declared.
+        let cur = self.p4_gate.map(|_| self.p4_forget_hold_ns);
+        let expired = |f: &FecSendSlot| {
+            let current = cur.map_or(0, |h| f.p4_last_commit_ns.saturating_add(h));
+            now >= f.p4_expires_ns.max(floor).max(current)
+        };
         if self.fec_rescue_package.is_some() && self.fec_send_slot.as_ref().is_some_and(expired) {
             self.p4_forget_unit(self.fec_rescue_package.unwrap(), P4Forget::Cap);
         }
@@ -2950,9 +2975,22 @@ impl UnreliableSendBuffer {
                     .as_ref()
                     .filter(|_| self.fec_rescue_package.is_some()),
             )
-            .map(|f| f.p4_expires_ns)
+            .map(|f| match self.p4_gate {
+                Some(_) => f
+                    .p4_expires_ns
+                    .max(f.p4_last_commit_ns.saturating_add(self.p4_forget_hold_ns)),
+                None => f.p4_expires_ns,
+            })
             .min()
-            .unwrap_or(u64::MAX)
+            .map_or(u64::MAX, |d| match self.p4_gate {
+                // Past the silence mark the cap waits for a receipt, which
+                // wakes the pump anyway; do not schedule a wake that cannot forget.
+                Some((resume, last)) => {
+                    let d = d.max(resume.saturating_add(self.p4_forget_hold_ns));
+                    if d >= last.saturating_add(P4_GATE_SILENCE_NS) { u64::MAX } else { d }
+                }
+                None => d,
+            })
     }
     /// A sealed root with no unit left is fully forgotten.
     fn p4_settle(&mut self) {
@@ -4681,9 +4719,10 @@ impl SendQueues {
         }
     }
     /// Applies the P4 forget cap. Runs on every send tick, outage or not.
-    fn p4_service(&mut self, now: u64, hold_ns: u64) {
+    fn p4_service(&mut self, now: u64, hold_ns: u64, gate: Option<(u64, u64)>) {
         self.p4_refresh_hold(hold_ns);
         for q in &mut self.queues {
+            q.p4_gate = gate;
             q.p4_forget_expired(now);
         }
     }
@@ -5613,6 +5652,8 @@ pub struct ConnectionStateConnected {
     target_dup_receive: Option<Box<crate::sequence::ReceiveSequences>>,
     pub last_sent_data_packet: u64,
     pub last_ack_received_time: u64,
+    /// When positive receipts last resumed after >= P4_GATE_SILENCE_NS without one.
+    p4_feedback_resume_ns: u64,
     last_peer_packet_received_time: u64,
     pub last_status_print_time: u64,
     pub packet_since_last_print: u64,
@@ -5849,6 +5890,7 @@ pub fn new_connection_state_connected(
         target_dup_receive: None,
         last_sent_data_packet: 0,
         last_ack_received_time: timestamp_ns,
+        p4_feedback_resume_ns: 0,
         last_peer_packet_received_time: timestamp_ns,
         last_status_print_time: timestamp_ns,
         packet_since_last_print: 0,
@@ -6349,6 +6391,9 @@ impl ConnectionStateConnected {
             .then_some(ack)
     }
     fn on_positive_receipt(&mut self, sequence: u64, now: u64) -> bool {
+        if now.saturating_sub(self.last_ack_received_time) >= P4_GATE_SILENCE_NS {
+            self.p4_feedback_resume_ns = now;
+        }
         self.last_ack_received_time = now;
         self.outage.pending_since_ns = None;
         self.recovery.acknowledged(sequence, now, self.current_tu)
@@ -11661,7 +11706,7 @@ fn prepare_connected_send_tick(
     if state.outage.since_ns.is_none() {
         buf.set_time(now, state.RTT_mean as u64 * 100_000);
     }
-    buf.p4_service(now, state.p4_forget_hold_ns());
+    buf.p4_service(now, state.p4_forget_hold_ns(), Some((state.p4_feedback_resume_ns, state.last_ack_received_time)));
     state.refresh_tu_startup(now);
     if !state.tu_assessment_settled
         && !state.recovery.assessment_unresolved()

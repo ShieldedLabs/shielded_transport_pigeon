@@ -1973,6 +1973,17 @@ passed by the send time are applied first, on every queue, and only then is
 the unit renewed: a repair built before the expiry and accepted at or after
 it leaves, but does not renew the unit.
 
+Sender hold. The forget at (c) waits for evidence that the unit's losses are
+knowable. Let `hold` be the current `max(250 ms, 2 × rtt_mean + 10 ms + 2 ×
+SRTT + 10 ms)` (computed at each send tick, not stored), `last` the latest
+positive receipt on the connection and `resume` the time positive receipts last
+resumed after at least 250 ms without one. While `now − last ≥ 250 ms` no unit
+is forgotten by (c): the path may be stalled with its symbols in it. Otherwise
+a unit is forgotten by (c) at
+`max(stored expiry, resume + hold, latest accepted send of the unit + hold)`.
+The wake-up for (c) is scheduled at that time, and not at all when it lies at
+or past `last + 250 ms` (a receipt wakes the sender then anyway).
+
 "Accepted" is the point where the implementation commits a datagram, and
 that point is implementation-specific. Here it is the local socket accepting
 the datagram: a send the socket refuses is consumed as a dropped packet
