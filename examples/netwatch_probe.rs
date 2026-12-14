@@ -191,6 +191,8 @@ struct Client {
     sent: Vec<Instant>,
     echoed: Vec<bool>,
     network_changed: u64,
+    /// When the last NetworkChanged teardown was seen.
+    changed_at: Option<Instant>,
     other_disconnects: u64,
     connects: u64,
     echoes: u64,
@@ -281,6 +283,7 @@ fn main() {
         // The address under test must exist before the clients pick their source.
         let (x, _) = drive_addresses(prefix);
         address_command(interface, Change::Add, x);
+        other_sources(interface, prefix, true);
         std::thread::sleep(Duration::from_secs(3));
     }
     let mut server = None;
@@ -314,6 +317,7 @@ fn main() {
                 sent: Vec::new(),
                 echoed: Vec::new(),
                 network_changed: 0,
+                changed_at: None,
                 other_disconnects: 0,
                 connects: 0,
                 echoes: 0,
@@ -322,7 +326,7 @@ fn main() {
         }
     }
 
-    let mut probe = Probe { start, watch, totals: Totals::default(), server, clients };
+    let mut probe = Probe { start, watch, hit_at: None, totals: Totals::default(), server, clients };
     match &o.drive {
         Some(interface) => drive(&mut probe, interface, o.prefix.unwrap_or_else(|| panic!("--drive needs --prefix"))),
         None => probe.run_for(Duration::from_secs(o.seconds)),
@@ -372,6 +376,8 @@ fn main() {
 struct Probe {
     start: Instant,
     watch: Option<NetWatch>,
+    /// When this probe's own watcher last reported a change.
+    hit_at: Option<Instant>,
     totals: Totals,
     server: Option<(LockfreeEndpoint, Worker, u16)>,
     clients: Vec<Client>,
@@ -380,6 +386,24 @@ struct Probe {
 impl Probe {
     fn stamp(&self) -> String {
         format!("[{:9.3}]", self.start.elapsed().as_secs_f64())
+    }
+
+    /// Change one address while the endpoints keep running, and return when the tool finished. PowerShell takes
+    /// seconds to start, and the change lands somewhere inside that time, so latencies are measured from here.
+    fn change(&mut self, interface: &str, change: Change, address: Ipv6Addr) -> Instant {
+        let status = match address_tool(interface, change, address).spawn() {
+            Ok(mut child) => loop {
+                self.tick();
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => break Err(e),
+                }
+            },
+            Err(e) => Err(e),
+        };
+        println!("{} step: {change:?} {address} on {interface}: {status:?}", self.stamp());
+        Instant::now()
     }
 
     fn run_for(&mut self, duration: Duration) {
@@ -395,6 +419,7 @@ impl Probe {
             if let Some(watch) = &mut self.watch {
                 if watch.poll() {
                     self.totals.hits += 1;
+                    self.hit_at = Some(Instant::now());
                     println!("{} watch hit #{}", stamp, self.totals.hits);
                 }
             }
@@ -436,6 +461,7 @@ impl Probe {
                             c.connected = false;
                             if reason == DisconnectReason::NetworkChanged {
                                 c.network_changed += 1;
+                                c.changed_at = Some(Instant::now());
                             } else {
                                 c.other_disconnects += 1;
                             }
@@ -492,8 +518,14 @@ fn drive_addresses(prefix: Ipv6Addr) -> (Ipv6Addr, Ipv6Addr) {
     (x, Ipv6Addr::from(s))
 }
 
-/// Change one address with the platform's own tool (needs root/Administrator).
+/// Change one address with the platform's own tool (needs root/Administrator), waiting for it.
 fn address_command(interface: &str, change: Change, address: Ipv6Addr) {
+    let status = address_tool(interface, change, address).status();
+    println!("step: {change:?} {address} on {interface}: {status:?}");
+}
+
+/// The command that changes one address.
+fn address_tool(interface: &str, change: Change, address: Ipv6Addr) -> std::process::Command {
     let a = address.to_string();
     let mut command;
     if cfg!(target_os = "windows") {
@@ -525,8 +557,51 @@ fn address_command(interface: &str, change: Change, address: Ipv6Addr) {
             Change::Remove => command.args(["-6", "addr", "del", &with_prefix, "dev", interface]),
         };
     }
-    let status = command.status();
-    println!("step: {change:?} {a} on {interface}: {status:?}");
+    command
+}
+
+/// The scenario needs the OS to choose the new address X as the source, but not every OS does. Windows keeps the
+/// interface's existing address in the prefix; macOS prefers its temporary (privacy) addresses over a manual one.
+/// While the scenario runs, the other addresses in the prefix are set aside for new sends: SkipAsSource on Windows,
+/// the deprecated flag on macOS. They still receive (ssh keeps working). `skip=false` restores them. Linux already
+/// prefers the newest address here, so nothing is changed there.
+fn other_sources(interface: &str, prefix: Ipv6Addr, skip: bool) {
+    let mut s = prefix.segments();
+    s[4..].fill(0);
+    let net = Ipv6Addr::from(s);
+    let (x, y) = drive_addresses(prefix);
+    if cfg!(target_os = "windows") {
+        let p = net.to_string();
+        let p = p.trim_end_matches(':');
+        let value = if skip { "$true" } else { "$false" };
+        let script = format!(
+            "Get-NetIPAddress -InterfaceAlias '{interface}' -AddressFamily IPv6 | Where-Object {{ $_.IPAddress -like '{p}:*' -and \
+             $_.IPAddress -notlike '*:5afe:*' }} | Set-NetIPAddress -SkipAsSource {value}"
+        );
+        let status = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
+        println!("step: SkipAsSource {value} for the other addresses in {net}/64 on {interface}: {status:?}");
+    } else if cfg!(target_os = "macos") {
+        let Ok(out) = std::process::Command::new("ifconfig").args([interface, "inet6"]).output() else {
+            println!("step: ifconfig {interface} inet6 failed; other addresses left alone");
+            return;
+        };
+        let flag = if skip { "deprecated" } else { "-deprecated" };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut words = line.split_whitespace();
+            if words.next() != Some("inet6") {
+                continue;
+            }
+            let Some(Ok(a)) = words.next().map(|w| w.split('%').next().unwrap_or(w).parse::<Ipv6Addr>()) else {
+                continue;
+            };
+            if a.segments()[..4] != net.segments()[..4] || a == x || a == y {
+                continue;
+            }
+            let status =
+                std::process::Command::new("ifconfig").args([interface, "inet6", &a.to_string(), flag]).status();
+            println!("step: {flag} {a} on {interface}: {status:?}");
+        }
+    }
 }
 
 /// Snapshot of what the checks compare across one step.
@@ -581,7 +656,7 @@ fn drive(probe: &mut Probe, interface: &str, prefix: Ipv6Addr) {
         ("deprecated_kept", Change::Deprecate, x),
     ] {
         let before = probe.seen();
-        address_command(interface, change, address);
+        probe.change(interface, change, address);
         probe.run_for(Duration::from_secs(5));
         let after = probe.seen();
         let source = probe.clients[0].seen_as;
@@ -599,14 +674,17 @@ fn drive(probe: &mut Probe, interface: &str, prefix: Ipv6Addr) {
 
     // Removal: exactly client#0 gives way, reconnects from the OS's new choice and its messages flow again.
     let before = probe.seen();
-    let removed = Instant::now();
-    address_command(interface, Change::Remove, x);
+    probe.hit_at = None;
+    let removed = probe.change(interface, Change::Remove, x);
     let torn = probe.run_until(Duration::from_secs(10), |p| p.clients[0].network_changed > before.network_changed[0]);
-    let latency = removed.elapsed();
+    // Latency runs from the OS reporting the removal (this probe's own watcher), not from the tool: PowerShell
+    // takes seconds, and the removal lands somewhere inside them. Without a watcher, from the tool's exit.
+    let torn_at = probe.clients[0].changed_at.unwrap_or_else(Instant::now);
+    let latency = torn_at.saturating_duration_since(probe.hit_at.unwrap_or(removed));
     check(
         "removed_torn_down",
         torn,
-        format!("client#0 disconnected NetworkChanged after {} ms", latency.as_millis()),
+        format!("client#0 disconnected NetworkChanged {} ms after the OS reported the removal", latency.as_millis()),
     );
     // The per-peer check waits for a second of quiet after an event, so a faster teardown can only come from
     // the failed send (EADDRNOTAVAIL) path.
@@ -632,7 +710,8 @@ fn drive(probe: &mut Probe, interface: &str, prefix: Ipv6Addr) {
         after.network_changed[1..] == before.network_changed[1..],
         format!("{:?} -> {:?}", &before.network_changed[1..], &after.network_changed[1..]),
     );
-    address_command(interface, Change::Remove, y);
+    probe.change(interface, Change::Remove, y);
+    other_sources(interface, prefix, false);
     println!(
         "NETWATCH_DRIVE result={} failed=[{}]",
         if failed.is_empty() { "PASS" } else { "FAIL" },
