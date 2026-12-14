@@ -2079,6 +2079,16 @@ a unit is forgotten by (c) at
 The wake-up for (c) is scheduled at that time, and not at all when it lies at
 or past `last + 250 ms` (a receipt wakes the sender then anyway).
 
+Unresolved tail. A unit that is not delivered enough is forgotten by (c) only
+once every symbol sent for it is resolved, that is acknowledged or declared
+lost. Until then (c) does not fire and schedules no wake-up. A lost tail has
+no later datagram on the connection to reveal it, so it is declared by the
+loss timer, which includes twice the time since the last positive receipt
+(capped at 1 s) and can therefore run later than `hold`; forgetting the unit
+first would strand the message. The repair that the declared loss triggers is
+an accepted send and renews the expiry. A unit that is delivered enough is
+forgotten by (c) whatever the state of its tail.
+
 "Accepted" is the point where the implementation commits a datagram, and
 that point is implementation-specific. Here it is the local socket accepting
 the datagram: a send the socket refuses is consumed as a dropped packet
