@@ -127,6 +127,13 @@ pub mod ack {
         gap_since_ns: u64,
         last_ack_ns: Option<u64>,
         feedback_pages: std::collections::VecDeque<(u64, u8)>,
+        /// Last arrival of a unique data packet (payload not starting with the probe
+        /// marker 0xff), ns; 0 = never. The pool window counts ACK-active connections by it.
+        pub last_data_ns: u64,
+        /// Set by the pump every service pass: the pump is pooled (two or more of its
+        /// connections data-active). While pooled each feedback page is reported once,
+        /// without the repeats (see `sent`).
+        pub pump_pooled: bool,
     }
     impl Default for AckReceiver {
         fn default() -> Self {
@@ -144,6 +151,8 @@ pub mod ack {
                 gap_since_ns: 0,
                 last_ack_ns: None,
                 feedback_pages: std::collections::VecDeque::new(),
+                last_data_ns: 0,
+                pump_pooled: false,
             }
         }
     }
@@ -315,7 +324,9 @@ pub mod ack {
             self.pending = 0;
             self.last_ack_ns = Some(now);
             if let Some((page, repeats)) = self.feedback_pages.pop_front() {
-                if repeats > 1 {
+                // While the pump is pooled a page is not repeated: the ACKs of many
+                // connections share the uplink with their data.
+                if repeats > 1 && !self.pump_pooled {
                     self.feedback_pages.push_back((page, repeats - 1));
                 }
             }

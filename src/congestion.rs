@@ -202,6 +202,11 @@ pub(super) mod delay_response {
         /// Every delay-corrected RTT sample. M is the lowest sample since the last drain probe; a probe's samples
         /// are those of packets sent after the flight drained. `startup` is whether startup is still active.
         /// The RTT floor, at most `min_rtt_ns`; `min_rtt_ns` itself before the first sample set a floor.
+        /// The connection's RTT floor (zero before the first sample): the base a
+        /// sample's queueing delay is measured from.
+        pub(in crate::stp) fn base_rtt_ns(&self) -> u64 {
+            self.floor_or(self.min_rtt_ns)
+        }
         fn floor_or(&self, min_rtt_ns: u64) -> u64 {
             if self.floor_rtt_ns == 0 {
                 min_rtt_ns
@@ -1195,6 +1200,12 @@ pub(super) mod rate_cap {
     /// control traffic is never counted, delayed or marked, so `Some(0)` stops
     /// application data without breaking the association. Byte rate is at most
     /// pps x datagram size (the current TU, 175..=9216 bytes, plus IP/UDP headers).
+    ///
+    /// Independent of these caps, and always on (there is no option to turn it off):
+    /// while two or more of a pump's connections send data at once, the pump runs one
+    /// pool window over them so that together they keep the shared uplink queue short,
+    /// like one connection would (`pool_window`, PROTOCOL.md "Pool window"). A
+    /// connection that sends alone is not affected.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct RateLimits {
         /// Each connection's send rate. Combined with the constructors' `max_pps`
@@ -1373,6 +1384,142 @@ pub(super) mod rate_cap {
         }
     }
 
+    /// The pump-wide send gate of the pool window (`crate::stp::pool_window`). While the
+    /// pump is pooled the window grants the pool a byte budget each service pass; a gated
+    /// (data-class) datagram -- DATA, repair, keep-alive, TU or recovery probe -- may leave
+    /// only while that budget is positive, and is charged its wire size when it leaves.
+    /// ACK-only datagrams are never gated or charged.
+    #[derive(Debug, Default)]
+    pub(crate) struct PoolGate {
+        /// Bytes the pool may still send in this pass; `None` while not pooled (no gate).
+        pub budget: Option<i64>,
+        /// Service passes in which a connection had a gated datagram ready and the gate
+        /// refused it, cumulative (the window reads it as evidence of demand).
+        pub refusals: u64,
+        /// Connections that had gated DATA waiting when served, in the last complete
+        /// service pass and in the current one.
+        pub waiting_last: u32,
+        pub waiting_now: u32,
+    }
+    impl PoolGate {
+        /// A new service pass starts with `waiting_at_start` connections that
+        /// have DATA waiting; the count of the pass that ended is kept too.
+        pub fn pass_start(&mut self, waiting_at_start: u32) {
+            self.waiting_last = self.waiting_now.max(waiting_at_start);
+            self.waiting_now = 0;
+        }
+        /// A connection served in this pass has gated DATA waiting.
+        pub fn note_waiting(&mut self) {
+            self.waiting_now = self.waiting_now.saturating_add(1);
+        }
+        /// Connections with DATA waiting at the gate now (the larger of the last
+        /// complete pass and the current one, so a pass in progress counts).
+        pub fn waiting(&self) -> u32 {
+            self.waiting_last.max(self.waiting_now)
+        }
+        /// The FEC and risk planning hint of one connection: `total` divided among the
+        /// connections with DATA waiting (itself counted).
+        pub fn share(&self, total: u64, self_waiting: bool) -> u64 {
+            let n = self.waiting() as u64;
+            let n = if self_waiting { n.max(1) } else { n + 1 };
+            (total / n).max(1)
+        }
+        /// A connection's deferrable datagram (an MTU probe) should give way:
+        /// another connection has DATA waiting at the gate.
+        pub fn others_waiting(&self, self_waiting: bool) -> bool {
+            self.waiting() > u32::from(self_waiting)
+        }
+        /// A gated packet may leave now.
+        pub fn ready(&self) -> bool {
+            self.budget.is_none_or(|b| b > 0)
+        }
+        /// Takes one packet of `bytes` on the wire if one may leave now.
+        pub fn admit(&mut self, bytes: u64) -> bool {
+            if !self.ready() {
+                return false;
+            }
+            if let Some(b) = self.budget.as_mut() {
+                *b -= bytes as i64;
+            }
+            true
+        }
+    }
+
+    /// One connection's turn at the gate in a service pass, before a data-class
+    /// datagram is built. Not `gated`: always yes. A connection takes at most one
+    /// gated packet per pass (`took`), so waiting connections are served
+    /// round-robin. Sets `refused` when the gate itself said no.
+    pub(crate) fn gate_ready(gate: &PoolGate, gated: bool, took: bool, refused: &mut bool) -> bool {
+        if !gated {
+            return true;
+        }
+        if took {
+            return false;
+        }
+        if gate.ready() {
+            true
+        } else {
+            *refused = true;
+            false
+        }
+    }
+
+    /// Takes the packet `gate_ready` allowed, once it has been sent.
+    pub(crate) fn gate_take(gate: &mut PoolGate, gated: bool, bytes: u64, took: &mut bool) {
+        if !gated {
+            return;
+        }
+        gate.admit(bytes);
+        *took = true;
+    }
+
+    /// An MTU probe (recovery or upward TU) gives its gate turn to other
+    /// connections' waiting DATA for at most this long past its due time.
+    pub(crate) const POOL_PROBE_DEFER_NS: u64 = 250_000_000;
+
+    /// One connection's place at the pump-wide send gate.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct GateHold {
+        /// The gate refused this connection in its last service.
+        pub refused: bool,
+        /// A due probe gave one gate turn to this connection's data; the next
+        /// turn is the probe's.
+        pub probe_yielded: bool,
+        /// A due probe deferred to data in the current service.
+        pub probe_deferred: bool,
+        /// While gated: the FEC and risk planning hint (`PoolGate::share`).
+        pub plan_upps: Option<u64>,
+    }
+    impl GateHold {
+        /// While gated, a due MTU recovery probe (due at `due`) gives way to
+        /// DATA: to the connection's own waiting data once (data first, and the
+        /// probe goes at the following turn even if data keeps coming), and to
+        /// other connections' waiting data until `POOL_PROBE_DEFER_NS` past `due`.
+        pub fn probe_defers(&mut self, gated: bool, data_waiting: bool, others_waiting: bool, now: u64, due: u64) -> bool {
+            if !gated {
+                return false;
+            }
+            let own = data_waiting && !self.probe_yielded;
+            self.probe_deferred |= own;
+            own || (others_waiting && now < due.saturating_add(POOL_PROBE_DEFER_NS))
+        }
+        /// While gated and with DATA waiting (its own or another connection's), an
+        /// upward TU probe due at `due` gives way until `POOL_PROBE_DEFER_NS`
+        /// past it. The caller checks the gate and the waiting data.
+        pub fn tu_probe_defers(due: Option<u64>, now: u64) -> bool {
+            due.is_some_and(|due| now < due.saturating_add(POOL_PROBE_DEFER_NS))
+        }
+        /// Records the outcome of one service: `refused` when a data-class
+        /// datagram was ready and the gate said no (counted in `refusals`).
+        pub fn service(&mut self, refused: bool, refusals: &mut u64) {
+            self.refused = refused;
+            self.probe_deferred = false;
+            if refused {
+                *refusals += 1;
+            }
+        }
+    }
+
     /// Max-min fair level: the largest rate L with `sum(min(demand, L)) <= total`.
     /// Demands below their equal share are met in full and the remainder is split
     /// among the rest; if every demand is met, L is what the largest could still
@@ -1389,6 +1536,102 @@ pub(super) mod rate_cap {
             left -= demand;
         }
         left.max(1)
+    }
+
+    #[cfg(test)]
+    mod pool_gate_tests {
+        use super::*;
+        const S: u64 = 1_000_000_000;
+
+        #[test]
+        fn budget_admits_while_positive() {
+            let mut g = PoolGate::default();
+            // Not pooled: no budget, no gate.
+            assert!(g.ready());
+            g.budget = Some(3000);
+            assert!(g.admit(1500));
+            assert!(g.admit(1500));
+            // At zero the gate refuses; a packet that overdraws is still the last one.
+            assert!(!g.ready());
+            assert!(!g.admit(1500));
+            g.budget = Some(1);
+            assert!(g.admit(1500));
+            assert_eq!(g.budget, Some(-1499));
+            assert!(!g.ready());
+        }
+
+        #[test]
+        fn waiting_count_and_share() {
+            let mut g = PoolGate::default();
+            for _ in 0..40 {
+                g.note_waiting();
+            }
+            // A pass in progress counts: 40 waiting, this one among them.
+            assert_eq!(g.share(300, true), 7);
+            // One that is not waiting would be the 41st.
+            assert_eq!(g.share(300, false), 7);
+            assert!(g.others_waiting(true));
+            g.pass_start(0);
+            assert_eq!(g.waiting(), 40);
+            g.note_waiting();
+            g.pass_start(0);
+            // Only one waited in the last pass: alone, it gets everything.
+            assert_eq!(g.waiting(), 1);
+            assert_eq!(g.share(300, true), 300);
+            assert!(!g.others_waiting(true));
+            assert!(g.others_waiting(false));
+            g.pass_start(0);
+            assert_eq!(g.waiting(), 0);
+            // Never below one.
+            for _ in 0..1000 {
+                g.note_waiting();
+            }
+            assert_eq!(g.share(300, true), 1);
+        }
+
+        #[test]
+        fn one_gated_packet_per_connection_per_pass() {
+            let mut g = PoolGate { budget: Some(100_000), ..Default::default() };
+            let mut hold = GateHold::default();
+            let (mut took, mut refused) = (false, false);
+            assert!(gate_ready(&g, true, took, &mut refused));
+            gate_take(&mut g, true, 1500, &mut took);
+            assert_eq!(g.budget, Some(98_500));
+            // The gate has budget left, but this connection had its turn.
+            assert!(g.ready());
+            assert!(!gate_ready(&g, true, took, &mut refused));
+            assert!(!refused);
+            // Not gated: always, and nothing is charged.
+            assert!(gate_ready(&g, false, true, &mut refused));
+            gate_take(&mut g, false, 1500, &mut took);
+            assert_eq!(g.budget, Some(98_500));
+            // An exhausted budget refuses, and the service counts it.
+            g.budget = Some(0);
+            let mut refused = false;
+            assert!(!gate_ready(&g, true, false, &mut refused));
+            assert!(refused);
+            hold.service(refused, &mut g.refusals);
+            assert_eq!(g.refusals, 1);
+            assert!(hold.refused);
+        }
+
+        #[test]
+        fn probe_defers_to_data_for_a_bounded_time() {
+            let mut hold = GateHold::default();
+            // Not gated: never defers.
+            assert!(!hold.probe_defers(false, true, true, S, S));
+            // Own data first, once.
+            assert!(hold.probe_defers(true, true, false, S, S));
+            assert!(hold.probe_deferred);
+            hold.probe_yielded |= hold.probe_deferred;
+            assert!(!hold.probe_defers(true, true, false, S, S));
+            // Others' data: until POOL_PROBE_DEFER_NS past the due time.
+            assert!(hold.probe_defers(true, false, true, S + POOL_PROBE_DEFER_NS - 1, S));
+            assert!(!hold.probe_defers(true, false, true, S + POOL_PROBE_DEFER_NS, S));
+            assert!(GateHold::tu_probe_defers(Some(S), S + 1));
+            assert!(!GateHold::tu_probe_defers(Some(S), S + POOL_PROBE_DEFER_NS));
+            assert!(!GateHold::tu_probe_defers(None, S));
+        }
     }
 }
 pub(crate) mod startup {

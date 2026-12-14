@@ -751,9 +751,16 @@ connection receive budget. On table pressure it permanently retires a completed
 or already-erased identity older than the arriving ID first, otherwise the
 least recently active older identity inactive for more than max(4*RTT, 2s).
 If all entries are live/recent it refuses the new ID and withholds that packet's
-ACK; it does not evict already-ACKed active state. Inline FEC decoders expire
-on the same inactivity grace as larger decoder jobs (the outage sweep uses a
-longer grace). The retirement watermark only erases unretained older arrivals:
+ACK; it does not evict already-ACKed active state. Inactivity alone does not
+retire an incomplete unit, decoder or segmented root before 120 s: a stalled
+path can deliver its held blocks seconds later. One inactive for more than
+max(4*RTT, 2s) is retired only when room is needed, least recently active
+first: on table pressure as above, when the decoder-worker limit is reached,
+and when the connection receive budget refuses a new unit or root (one is
+retired; the refused block is dropped and the next block of the new one is
+admitted if room was made). Connection expiry releases everything. A refusal
+by the process-wide budget only retires in the refusing connection. The
+retirement watermark only erases unretained older arrivals:
 retained active roots/units/plain messages remain usable below it. A frame for
 an unretained ID (or segmented root) below the watermark is stale: ignore it
 without allocating or reopening the ID, but acknowledge the physical packet.
@@ -929,7 +936,8 @@ separate wire field.
 Zero bits, omitted windows, and reordered ACK bases never declare losses.
 Multiple ACKs can cover an arbitrarily deep sequence window; finite local
 history may safely erase older receipts. This implementation queues affected
-960-position pages and transmits each three times in round-robin order,
+960-position pages and transmits each three times in round-robin order
+(once while the pump is pooled, see "Pool window"),
 refreshing a page on new receipts, and schedules residual feedback even when
 new traffic stops. Pages outside retained history are discarded. The timing
 sample remains the latest unique admitted packet; duplicates do not change
@@ -1601,6 +1609,100 @@ closed buckets, in packets of the current TU; before the first bucket closes
 there is none and no cap. CE events are not capped. In COMPETE the event's
 rate is that of the Cubic window as above.
 
+#### Pool window (several connections of one pump)
+
+One pump serves many connections over one socket and, usually, one uplink.
+Connections that send at the same time must share the uplink queue like one
+connection instead of stacking their independent rates. The pump therefore runs
+one window over its connections. A connection is *data-active* while it has
+application data unsent or a DATA packet neither acknowledged nor declared lost
+(keep-alives and probes alone do not count). The pump is *pooled* while at least
+two connections are data-active, evaluated once per service pass. With at most
+one data-active connection there is no window: no budget, no gate, no rate
+floor, no ACK repeat change, and every connection sends exactly as described
+elsewhere in this section. (ACK spreading, below, depends on ACK activity, not
+on the pooled state.)
+
+Budget. At every service pass the pump computes W − B (bytes). While pooled,
+data-class datagrams (DATA, repair, keep-alive, TU and recovery probes) of a
+data-active connection may leave only while it is positive, and each one that
+leaves subtracts its wire size. ACK-only datagrams are never gated or charged.
+A connection takes at most one gated datagram per pass, and each pass serves the
+connections starting after the one that took the last gated datagram, so waiting
+connections are served round-robin. A pass in which a connection had a gated
+datagram ready and the budget refused it counts as a refusal; a refused
+connection with data waiting is served again at the next pass.
+
+- B: for each data-active connection i, `max(0, inflight_i − rate_i × base_i)`,
+  summed, plus held bytes. inflight_i is its data-class packets neither
+  acknowledged nor declared lost times its mean recent wire size (EWMA, 1/8 per
+  pass in which it sent), rate_i its delivery rate (EWMA with a 1 s time
+  constant, updated in steps of at least 10 ms), base_i its RTT floor. A
+  connection that heard no ACK for 10 s does not count. Only the bytes beyond a
+  connection's own path pipe count, so W bounds the shared queue.
+- W = max(floor, w), floor = `2 × n_active` full packets, capped at
+  `max(4 full packets, sum rate_i × 100 ms)`. A full packet is the wire size of
+  a 1500-byte TU.
+- w starts at 32 full packets. It grows only while the window binds (a refusal
+  since the last pass) and bytes were acknowledged pump-wide (`acked`, wire
+  size): before the first shared signal by `acked` (slow start); afterwards by
+  `acked × full × max(1, (D + q) / 100 ms) / max(w, flight)`, flight being all
+  data in flight of the active connections, i.e. about one full packet per
+  max(RTT, 100 ms).
+- D is the delivery-weighted base RTT of the active connections, q their
+  delivery-weighted mean of (SRTT − base RTT) over those with an ACK within
+  max(200 ms, SRTT).
+- A shared signal cuts `w ← max(4 full packets, 0.7 × w)`, at most once per cut
+  gap `max(D + 100 ms, 50 ms)`. Signals: queue, q > 100 ms; loss, at least two
+  packets newly declared lost pump-wide in one pass, not during a silence or
+  within *near* after its end, and at least 1 % of the packets resolved (lost
+  plus acknowledged) pump-wide in the current and the previous cut-gap bucket.
+  The share condition keeps background loss at a high packet rate (2 of 2000)
+  from walking W down to the floor, while the same 2 losses among 198 cut.
+- Entering the pooled state, w ← max(w, B). One second after leaving it, w, slow
+  start, held bytes, silence and probe state return to their initial values.
+
+Timers scale with the smallest (r_min) or largest (r_max) SRTT among the active
+connections with data in flight: hold `max(100 ms, 1.25 r_min)`, silent
+`max(200 ms, 1.5 r_min)`, silence end `max(500 ms, 2 r_min)`, near
+`max(1 s, 2 r_max)`, probe `max(1 s, 2 r_min)`.
+
+- Silence: data in flight (or held bytes) and no ACK pump-wide for *silent*. An
+  ACK ends it; a silence that lasted at least *silence end* marks its end time.
+- Held bytes: bytes declared lost while no ACK arrived pump-wide for *hold* stay
+  in B (a stall keeps packets; a loss timeout is no evidence that they left the
+  queue). All are released by an ACK after a probe sent later than the hold
+  began (the uplink is FIFO), by a positive receipt on any connection after the
+  hold began, or after 10 s without an ACK; otherwise, while ACKs flow, by the
+  acknowledged bytes plus a decay with time constant `max(D + 100 ms, 1 s)`.
+- Probe: with no ACK pump-wide for *probe* and B ≥ W, W becomes B + 2 full
+  packets, again after 2× and 4× that interval; the permission stands until it
+  is used, an ACK arrives or the next probe.
+
+Rates. While pooled and not silent, every connection's own rate is at least the
+pool's delivery E divided by the number of active connections (E: the largest
+pool delivery, in wire bytes, of the 500 ms slots in the last 10 s of non-silent
+time): the window, not a member's own controller collapsed to its gated share,
+is the limit. When the pool dissolves, the remaining data-active connection, if
+past startup and not in an outage, continues from E if its own rate is lower.
+While a connection is gated, the rate its FEC plan and design risk use is at
+most `10_000_000 / n_waiting` micro-packets/s, n_waiting being the connections
+with DATA waiting (itself counted). A due MTU recovery probe gives way to the
+connection's own waiting DATA once and to other connections' waiting DATA for at
+most 250 ms past its due time; an upward TU probe gives way while DATA waits,
+for at most 250 ms past its due time. The outgoing total cap, if set, applies
+as without the window.
+
+ACKs. While at least two connections are ACK-active (application data received
+within 1 s; or, while the pump is pooled or was within the last second, an ACK
+due or an ACK-only datagram sent within 1 s), a connection's first ACK-only
+datagram goes at once and each later one waits for the first point of its own
+100 ms grid (phase = its rank among the pump's connections × 100 ms / n) at least
+50 ms after its previous one and not before the ACK's due time. In steady load
+each connection sends one ACK-only datagram per 100 ms and the n connections'
+ACKs leave 100 ms / n apart. While pooled, each feedback page is sent once
+instead of three times. The ACK format does not change.
+
 #### Local caller-service limitation (growth pause only)
 
 Each peer records a bounded ordinary-TX obligation only after observing pending
@@ -1970,6 +2072,43 @@ building a datagram do not. At each accepted send the expiries that have
 passed by the send time are applied first, on every queue, and only then is
 the unit renewed: a repair built before the expiry and accepted at or after
 it leaves, but does not renew the unit.
+
+Sender hold. The forget at (c) waits for evidence that the unit's losses are
+knowable. Let `hold` be the current `max(250 ms, 2 × rtt_mean + 10 ms + 2 ×
+SRTT + 10 ms)` (computed at each send tick, not stored), `last` the latest
+positive receipt on the connection and `resume` the time positive receipts last
+resumed after at least 250 ms without one. While `now − last ≥ 250 ms` no unit
+is forgotten by (c): the path may be stalled with its symbols in it. Otherwise
+a unit is forgotten by (c) at
+`max(stored expiry, resume + hold, latest accepted send of the unit + hold)`.
+The wake-up for (c) is scheduled at that time, and not at all when it lies at
+or past `last + 250 ms` (a receipt wakes the sender then anyway).
+
+Unresolved tail. A unit that is not delivered enough is forgotten by (c) only
+once every symbol sent for it is resolved, that is acknowledged or declared
+lost. Until then (c) does not fire and schedules no wake-up. A lost tail has
+no later datagram on the connection to reveal it, so it is declared by the
+loss timer, which includes twice the time since the last positive receipt
+(capped at 1 s) and can therefore run later than `hold`; forgetting the unit
+first would strand the message. The repair that the declared loss triggers is
+an accepted send and renews the expiry. A unit that is delivered enough is
+forgotten by (c) whatever the state of its tail.
+
+Due repair. Nor does (c) forget a unit that is not delivered enough while a
+repair for it is due, that is the repair plan has raised its `n` above the
+symbols sent so far (queued for a repair, or the active repair still owing
+symbols), unless the connection is in outage. A tail declared by the loss
+timer is declared after `hold` has passed, so without this (c) would forget
+the unit at its next application, which here already comes when the next
+datagram is built in the same send pass, before the repair can be picked;
+the congestion window and pacing can defer the repair longer. The
+accepted send of the repair renews the expiry as above. Retention stays
+bounded: the repair plan limits `n` (the default plan plans at most k_g
+repairs per group, so about 2k symbols per unit; the base and budget plans
+have their own caps), and a unit whose
+plan is exhausted with every symbol resolved is forgotten (as finalized, or
+by (c)); (b), the retention quota, an outage (where a due repair does not
+hold (c)) and the connection's close bound it as well.
 
 "Accepted" is the point where the implementation commits a datagram, and
 that point is implementation-specific. Here it is the local socket accepting
