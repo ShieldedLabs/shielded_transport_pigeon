@@ -567,7 +567,7 @@ fn address_tool(interface: &str, change: Change, address: Ipv6Addr) -> std::proc
 /// While the scenario runs the OS is steered to X and Y without touching the machine's own addresses' flags or
 /// lifetimes:
 /// - Windows: the other addresses in the prefix get SkipAsSource (they still receive; ssh keeps working).
-/// - macOS: two source-selection policy entries (ip6addrctl) give X/Y's /112 and each peer the same label, so RFC 6724
+/// - macOS: two source-selection policy entries (the ip6addrctl ioctl) give X/Y's /112 and each peer the same label, so RFC 6724
 ///   rule 6 (matching label) picks X or Y before rule 7 (prefer temporary) is reached.
 /// - Linux: nothing; it already prefers the newest address here.
 /// Dropping the value undoes it.
@@ -602,19 +602,81 @@ impl SourcesAside {
         } else if cfg!(target_os = "macos") {
             let mut s = x.segments();
             s[7] = 0;
-            let ours = format!("{}/112", Ipv6Addr::from(s));
-            let mut prefixes = vec![ours];
-            prefixes.extend(self.peers.iter().map(|p| format!("{p}/128")));
-            for p in &prefixes {
-                let mut command = std::process::Command::new("ip6addrctl");
-                if on {
-                    command.args(["add", p, "45", "77"]);
-                } else {
-                    command.args(["delete", p]);
-                }
-                let status = command.status();
-                println!("step: ip6addrctl {} {p}: {status:?}", if on { "add" } else { "delete" });
+            let mut prefixes = vec![(Ipv6Addr::from(s), 112)];
+            prefixes.extend(self.peers.iter().map(|&p| (p, 128)));
+            for (p, len) in prefixes {
+                // macOS ships no ip6addrctl, so the probe issues its ioctl itself.
+                #[cfg(target_os = "macos")]
+                let result = darwin_policy::change(p, len, on);
+                #[cfg(not(target_os = "macos"))]
+                let result: std::io::Result<()> = Ok(());
+                println!("step: address-selection policy {} {p}/{len} label 77: {result:?}", if on { "add" } else { "delete" });
             }
+        }
+    }
+}
+
+/// SIOCAADDRCTL_POLICY / SIOCDADDRCTL_POLICY, what ip6addrctl does elsewhere (netinet6/in6_var.h).
+#[cfg(target_os = "macos")]
+mod darwin_policy {
+    use std::net::Ipv6Addr;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SockaddrIn6 {
+        len: u8,
+        family: u8,
+        port: u16,
+        flowinfo: u32,
+        addr: [u8; 16],
+        scope_id: u32,
+    }
+
+    #[repr(C)]
+    struct In6Addrpolicy {
+        addr: SockaddrIn6,
+        addrmask: SockaddrIn6,
+        preced: i32,
+        label: i32,
+        use_: u64,
+    }
+
+    const AF_INET6: i32 = 30;
+    const SOCK_DGRAM: i32 = 2;
+    // _IOW('u', 108 / 109, struct in6_addrpolicy): 72 bytes.
+    const SIOCAADDRCTL_POLICY: u64 = 0x8000_0000 | (72 << 16) | (b'u' as u64) << 8 | 108;
+    const SIOCDADDRCTL_POLICY: u64 = 0x8000_0000 | (72 << 16) | (b'u' as u64) << 8 | 109;
+
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    fn sockaddr(addr: [u8; 16]) -> SockaddrIn6 {
+        SockaddrIn6 { len: 28, family: AF_INET6 as u8, port: 0, flowinfo: 0, addr, scope_id: 0 }
+    }
+
+    pub fn change(prefix: Ipv6Addr, len: u32, add: bool) -> std::io::Result<()> {
+        const _: () = assert!(std::mem::size_of::<In6Addrpolicy>() == 72);
+        let mask = (u128::MAX.checked_shl(128 - len).unwrap_or(0)).to_be_bytes();
+        let policy = In6Addrpolicy {
+            addr: sockaddr(prefix.octets()),
+            addrmask: sockaddr(mask),
+            preced: 45,
+            label: 77,
+            use_: 0,
+        };
+        unsafe {
+            let fd = socket(AF_INET6, SOCK_DGRAM, 0);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let request = if add { SIOCAADDRCTL_POLICY } else { SIOCDADDRCTL_POLICY };
+            let r = ioctl(fd, request, &policy as *const In6Addrpolicy);
+            let e = std::io::Error::last_os_error();
+            close(fd);
+            if r < 0 { Err(e) } else { Ok(()) }
         }
     }
 }
