@@ -7201,6 +7201,49 @@ fn retire_inactive_segment_roots(slots: &mut [ReassemblySlot], now_ns: u64, grac
         }
     }
 }
+/// Makes room in one connection after its receive budget refused a unit or a
+/// segment root: retires the least recently active incomplete unit or root that
+/// has been idle for more than `grace_ns`. Returns whether one was retired.
+fn retire_idle_for_room(
+    plain: &mut [ReassemblySlot],
+    fec: &mut [FecRecvSlot],
+    now_ns: u64,
+    grace_ns: u64,
+) -> bool {
+    let unit = fec
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            matches!(
+                s.state,
+                FecRecvState::SourceOnly(_) | FecRecvState::Inline(_) | FecRecvState::Worker { .. }
+            ) && now_ns.saturating_sub(s.last_active_ns()) > grace_ns
+        })
+        .min_by_key(|(_, s)| s.last_active_ns())
+        .map(|(i, s)| (s.last_active_ns(), i));
+    let root = plain
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !s.completed
+                && s.reservation.is_some()
+                && now_ns.saturating_sub(s.last_segment_ns) > grace_ns
+        })
+        .min_by_key(|(_, s)| s.last_segment_ns)
+        .map(|(i, s)| (s.last_segment_ns, i));
+    match (unit, root) {
+        (Some(u), r) if r.is_none_or(|r| u.0 <= r.0) => {
+            fec[u.1].state = FecRecvState::Done;
+            fec[u.1].reservation = None;
+            true
+        }
+        (_, Some(r)) => {
+            plain[r.1] = ReassemblySlot::new();
+            true
+        }
+        _ => false,
+    }
+}
 fn sweep_segment_roots_bounded(
     slots: &mut [ReassemblySlot],
     cursor: &mut usize,
@@ -9772,6 +9815,13 @@ pub(crate) fn new_reference_pump_with_options(
                                                         &existing_connection.receive_budget,
                                                     )
                                                 {
+                                                    retire_idle_for_room(
+                                                        &mut existing_connection
+                                                            .unreliable_reassembly,
+                                                        &mut existing_connection.unreliable_fec,
+                                                        timestamp_ns,
+                                                        fec_inactive_grace_ns(state.RTT_mean, true),
+                                                    );
                                                     memory_erased = true;
                                                     continue;
                                                 }
@@ -9930,6 +9980,22 @@ pub(crate) fn new_reference_pump_with_options(
                                                     .worker_limit_refused
                                             {
                                                 state.stats.fec_worker_limit_events += 1;
+                                            }
+                                            let refused_unit =
+                                                &existing_connection.unreliable_fec[slot_idx];
+                                            if refused_unit.ingress_dropped != dropped_before
+                                                && refused_unit.admission_refused
+                                                && !refused_unit.worker_limit_refused
+                                                && !refused_unit.in_use()
+                                            {
+                                                // The receive budget refused a new unit: free the
+                                                // oldest idle one so a later block of it fits.
+                                                retire_idle_for_room(
+                                                    &mut existing_connection.unreliable_reassembly,
+                                                    &mut existing_connection.unreliable_fec,
+                                                    timestamp_ns,
+                                                    fec_inactive_grace_ns(state.RTT_mean, true),
+                                                );
                                             }
                                             continue;
                                         }
@@ -10194,14 +10260,11 @@ pub(crate) fn new_reference_pump_with_options(
                         budget.progressed();
                         if let Some(conn) = connections_map.get_mut(&key) {
                             if let ConnectionState::Connected(c) = &mut conn.connection_state {
-                                let grace = if c.outage.since_ns.is_some()
-                                    || current_time_now_ns.saturating_sub(c.last_ack_received_time)
-                                        >= OUTAGE_ACK_SILENCE_NS
-                                {
-                                    OUTAGE_TIMEOUT_NS
-                                } else {
-                                    fec_inactive_grace_ns(c.RTT_mean, false)
-                                };
+                                // An idle incomplete unit or root is kept while there is room: a
+                                // stalled path often delivers its blocks seconds later. Only the
+                                // backstop retires it here; earlier retirement happens on demand
+                                // (`admit_at`, the worker limit, `retire_idle_for_room`).
+                                let grace = OUTAGE_TIMEOUT_NS;
                                 if fec_sweep_root_index == 0 {
                                     c.stats.fec_decode_timeouts += retire_inactive_fec_workers(
                                         &mut conn.unreliable_fec,
@@ -12582,6 +12645,147 @@ mod tests {
         (0..len as u32)
             .map(|i| (i.wrapping_add(seed).wrapping_mul(2654435761) >> 13) as u8)
             .collect()
+    }
+    // ---- Idle incomplete units are retired for room, not by a fixed idle clock ----
+    const SEC: u64 = 1_000_000_000;
+    fn feed_unit(
+        slot: &mut FecRecvSlot,
+        package: u64,
+        message: &[u8],
+        blocks: std::ops::Range<u32>,
+        budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
+    ) -> Option<Vec<u8>> {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = ConnectionKey {
+            ip: std::net::Ipv6Addr::LOCALHOST,
+            port: 1,
+            key_15_bits: 0,
+        };
+        let mut done = None;
+        for b in blocks {
+            let at = b as usize * 1000;
+            let r = fec_receive_block_waking(
+                slot,
+                key,
+                package,
+                message.len(),
+                1000,
+                b,
+                &message[at..(at + 1000).min(message.len())],
+                &tx,
+                &workers,
+                budget,
+                None,
+            );
+            if let Some((m, _reservation)) = r {
+                done = Some(m);
+            }
+        }
+        done
+    }
+    #[test]
+    fn idle_units_are_kept_by_the_sweep_until_the_backstop() {
+        let process = crate::receive_memory::ReceiveMemoryBudget::new(1 << 30);
+        let budget =
+            crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&process, 1 << 24);
+        let message: Vec<u8> = (0..8000u32).map(|i| i as u8).collect();
+        // A sender vanished mid-message: 6 units, each missing blocks.
+        let mut fec: Vec<FecRecvSlot> = (0..6).map(|_| FecRecvSlot::default()).collect();
+        for (i, slot) in fec.iter_mut().enumerate() {
+            assert!(feed_unit(slot, i as u64 + 1, &message, 0..3, &budget).is_none());
+            assert!(slot.in_use());
+            slot.last_block_ns = 10 * SEC;
+        }
+        let held = budget.used();
+        assert!(held > 0 && process.used() == held);
+        // The periodic sweep uses the backstop: a long stall does not retire them.
+        assert_eq!(
+            retire_inactive_fec_workers(&mut fec, 10 * SEC + 60 * SEC, OUTAGE_TIMEOUT_NS, false),
+            0
+        );
+        assert_eq!(budget.used(), held);
+        // Past the backstop every idle unit goes and its memory returns.
+        assert_eq!(
+            retire_inactive_fec_workers(
+                &mut fec,
+                11 * SEC + OUTAGE_TIMEOUT_NS,
+                OUTAGE_TIMEOUT_NS,
+                false
+            ),
+            6
+        );
+        assert_eq!((budget.used(), process.used()), (0, 0));
+        // Connection expiry drops the slots: memory returns as well.
+        let mut fec: Vec<FecRecvSlot> = (0..6).map(|_| FecRecvSlot::default()).collect();
+        for (i, slot) in fec.iter_mut().enumerate() {
+            feed_unit(slot, i as u64 + 1, &message, 0..3, &budget);
+        }
+        assert!(budget.used() > 0);
+        drop(fec);
+        assert_eq!((budget.used(), process.used()), (0, 0));
+    }
+    #[test]
+    fn full_receive_budget_retires_the_oldest_idle_unit_for_a_new_message() {
+        let process = crate::receive_memory::ReceiveMemoryBudget::new(1 << 30);
+        let message: Vec<u8> = (0..8000u32).map(|i| (i * 7) as u8).collect();
+        let probe =
+            crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&process, 1 << 24);
+        let mut s = FecRecvSlot::default();
+        feed_unit(&mut s, 1, &message, 0..1, &probe);
+        let charge = probe.used();
+        drop(s);
+        // Room for exactly three units, all idle and incomplete.
+        let budget =
+            crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&process, 3 * charge);
+        let mut fec: Vec<FecRecvSlot> = (0..4).map(|_| FecRecvSlot::default()).collect();
+        let mut plain: Vec<ReassemblySlot> = (0..4).map(|_| ReassemblySlot::new()).collect();
+        for i in 0..3 {
+            assert!(feed_unit(&mut fec[i], i as u64 + 1, &message, 0..3, &budget).is_none());
+            fec[i].last_block_ns = (10 + i as u64) * SEC;
+        }
+        // A new message is refused by the full budget...
+        assert!(feed_unit(&mut fec[3], 4, &message, 0..1, &budget).is_none());
+        assert!(fec[3].admission_refused && !fec[3].in_use());
+        let now = 12 * SEC + 500_000_000;
+        // ...units idle for less than the grace are never taken...
+        assert!(retire_idle_for_room(&mut plain, &mut fec, now, 3 * SEC) == false);
+        // ...and with the grace passed, the oldest idle unit (1) is retired for it.
+        assert!(retire_idle_for_room(&mut plain, &mut fec, now, 2 * SEC));
+        assert!(matches!(fec[0].state, FecRecvState::Done));
+        assert!(fec[1].in_use() && fec[2].in_use());
+        assert_eq!(budget.used(), 2 * charge);
+        // The new message's blocks now fit (the refused first block arrives again, as a
+        // retransmission or repair would) and it completes.
+        let got = feed_unit(&mut fec[3], 4, &message, 0..8, &budget);
+        assert!(
+            got.as_deref() == Some(&message[..]),
+            "new message did not complete"
+        );
+    }
+    #[test]
+    fn room_is_made_from_the_least_recently_active_unit_or_root() {
+        let now = 1000 * SEC;
+        let budget = crate::receive_memory::ReceiveMemoryBudget::new(1 << 20);
+        let message: Vec<u8> = vec![3; 8000];
+        let mut fec: Vec<FecRecvSlot> = (0..3).map(|_| FecRecvSlot::default()).collect();
+        for (i, last) in [500, 600, 1].iter().enumerate() {
+            feed_unit(&mut fec[i], i as u64 + 1, &message, 0..2, &budget);
+            fec[i].last_block_ns = now - last * SEC;
+        }
+        let mut plain: Vec<ReassemblySlot> = (0..3).map(|_| ReassemblySlot::new()).collect();
+        plain[2].reservation = budget.reserve(100);
+        plain[2].last_segment_ns = now - 550 * SEC;
+        // Oldest idle first: unit 1 (600 s), then root 2 (550 s), then unit 0 (500 s).
+        assert!(retire_idle_for_room(&mut plain, &mut fec, now, 2 * SEC));
+        assert!(matches!(fec[1].state, FecRecvState::Done) && fec[0].in_use());
+        assert!(retire_idle_for_room(&mut plain, &mut fec, now, 2 * SEC));
+        assert!(plain[2].reservation.is_none() && fec[0].in_use());
+        assert!(retire_idle_for_room(&mut plain, &mut fec, now, 2 * SEC));
+        assert!(matches!(fec[0].state, FecRecvState::Done));
+        // The unit active 1 s ago is never taken.
+        assert!(!retire_idle_for_room(&mut plain, &mut fec, now, 2 * SEC));
+        assert!(fec[2].in_use());
     }
     #[test]
     fn large_encoder_is_built_during_the_source_phase_with_identical_symbols() {

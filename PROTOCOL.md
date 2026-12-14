@@ -751,9 +751,16 @@ connection receive budget. On table pressure it permanently retires a completed
 or already-erased identity older than the arriving ID first, otherwise the
 least recently active older identity inactive for more than max(4*RTT, 2s).
 If all entries are live/recent it refuses the new ID and withholds that packet's
-ACK; it does not evict already-ACKed active state. Inline FEC decoders expire
-on the same inactivity grace as larger decoder jobs (the outage sweep uses a
-longer grace). The retirement watermark only erases unretained older arrivals:
+ACK; it does not evict already-ACKed active state. Inactivity alone does not
+retire an incomplete unit, decoder or segmented root before 120 s: a stalled
+path can deliver its held blocks seconds later. One inactive for more than
+max(4*RTT, 2s) is retired only when room is needed, least recently active
+first: on table pressure as above, when the decoder-worker limit is reached,
+and when the connection receive budget refuses a new unit or root (one is
+retired; the refused block is dropped and the next block of the new one is
+admitted if room was made). Connection expiry releases everything. A refusal
+by the process-wide budget only retires in the refusing connection. The
+retirement watermark only erases unretained older arrivals:
 retained active roots/units/plain messages remain usable below it. A frame for
 an unretained ID (or segmented root) below the watermark is stale: ignore it
 without allocating or reopening the ID, but acknowledge the physical packet.
