@@ -1350,6 +1350,15 @@ impl FecSendSlot {
     /// P4 forget condition (a): k + 2 distinct symbols positively acknowledged. A grouped unit
     /// (more than one coding group; none below 2 MiB) needs k_g + 2 of every group g, because
     /// each group decodes on its own.
+    /// P4 cap (c) may forget this unit only when it is delivered enough or every symbol sent
+    /// for it is resolved (acknowledged or declared lost). A short unit whose last symbols are
+    /// still unresolved has no loss to repair yet: the loss timer (which includes twice the
+    /// time since the last ACK) can declare a lost tail well after the hold, and forgetting it
+    /// first strands the message. Resolution is bounded by the loss timeout, so the cap still
+    /// bounds retention; a declared loss then renews the expiry through its repair.
+    fn p4_cap_may_forget(&self) -> bool {
+        self.finalized_symbols >= self.next_id || self.p4_delivered_enough()
+    }
     fn p4_delivered_enough(&self) -> bool {
         if self.group_lost.len() <= 1 {
             return self.p4_delivered >= self.k.saturating_add(2);
@@ -2925,7 +2934,8 @@ impl UnreliableSendBuffer {
     }
     /// Forgets sealed units whose cap passed. Each unit's expiry was fixed at the seal or at its
     /// latest accepted send; a later RTT change does not move it, and it keeps running through an
-    /// outage.
+    /// outage. A short unit is forgotten only once all its symbols are resolved
+    /// (`p4_cap_may_forget`).
     fn p4_forget_expired(&mut self, now: u64) {
         self.p4_now_ns = self.p4_now_ns.max(now);
         if !self.p4_sealed {
@@ -2947,7 +2957,7 @@ impl UnreliableSendBuffer {
         let cur = self.p4_gate.map(|_| self.p4_forget_hold_ns);
         let expired = |f: &FecSendSlot| {
             let current = cur.map_or(0, |h| f.p4_last_commit_ns.saturating_add(h));
-            now >= f.p4_expires_ns.max(floor).max(current)
+            now >= f.p4_expires_ns.max(floor).max(current) && f.p4_cap_may_forget()
         };
         if self.fec_rescue_package.is_some() && self.fec_send_slot.as_ref().is_some_and(expired) {
             self.p4_forget_unit(self.fec_rescue_package.unwrap(), P4Forget::Cap);
@@ -2975,6 +2985,7 @@ impl UnreliableSendBuffer {
                     .as_ref()
                     .filter(|_| self.fec_rescue_package.is_some()),
             )
+            .filter(|f| f.p4_cap_may_forget())
             .map(|f| match self.p4_gate {
                 Some(_) => f
                     .p4_expires_ns
@@ -12942,6 +12953,78 @@ mod tests {
         (0..len as u32)
             .map(|i| (i.wrapping_add(seed).wrapping_mul(2654435761) >> 13) as u8)
             .collect()
+    }
+    /// A sender with one 64 KiB unit whose source symbols were all emitted; the unit stays in
+    /// the send slot.
+    fn sent_unit(seed: u32) -> UnreliableSendBuffer {
+        let mut q = UnreliableSendBuffer::new(1_000_000, 64 << 20, 64 << 20);
+        q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+        assert!(q.submit_messages(vec![test_message(64 << 10, seed)]).is_empty());
+        for seq in 0..10_000u64 {
+            q.fec_encode_service(crate::wirehair::EncodeBudget::steps(u64::MAX));
+            q.fec_prepare_packet(seq);
+            match q.next_fragment(1200, 1200) {
+                Some(UnreliableFragment::Fec { block_id, .. }) => {
+                    let f = q.fec_send_slot.as_ref().expect("FEC slot while sending");
+                    if block_id + 1 >= f.k {
+                        return q;
+                    }
+                }
+                _ => panic!("unexpected fragment"),
+            }
+        }
+        unreachable!()
+    }
+    /// P4 cap (c) must not forget a short unit whose last symbols are still unresolved: a lost
+    /// tail with no later ACK is declared lost only after the loss timer (2x the time since the
+    /// last ACK), which can be after the hold; forgetting first strands the message. Once every
+    /// symbol is resolved the cap applies as before, and a delivered-enough unit is not held.
+    #[test]
+    fn p4_cap_waits_for_an_unresolved_tail_of_a_short_unit() {
+        const MS: u64 = 1_000_000;
+        let mut q = sent_unit(3);
+        let f = q.fec_send_slot.as_mut().expect("unit slot after draining");
+        let next_id = f.next_id;
+        assert!(next_id >= f.k, "the unit sent its source symbols");
+        // Every symbol was sent by t=0; the receiver acknowledged all but the last few, the
+        // last receipt arriving just after the last send (the field pattern: since_commit 250 ms,
+        // since_ack 232..249 ms).
+        f.p4_last_commit_ns = 0;
+        f.p4_expires_ns = 250 * MS;
+        f.finalized_symbols = next_id - 3;
+        f.p4_delivered = f.k - 3;
+        let package = 7;
+        q.fec_rescue_package = Some(package);
+        q.p4_sealed = true;
+        q.p4_forget_hold_ns = 250 * MS;
+        q.p4_gate = Some((0, 5 * MS));
+        q.p4_forget_expired(251 * MS);
+        assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 0, "short unit forgotten with an unresolved tail");
+        assert!(q.fec_send_slot.is_some());
+        assert_eq!(q.p4_forget_deadline(), u64::MAX, "no wake for a unit that cannot be forgotten yet");
+        // The tail is declared lost (all resolved) and no repair could be sent: the cap applies.
+        q.fec_send_slot.as_mut().unwrap().finalized_symbols = next_id;
+        q.p4_gate = Some((0, 240 * MS));
+        q.p4_forget_expired(260 * MS);
+        assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 1);
+        assert!(q.fec_send_slot.is_none());
+    }
+    #[test]
+    fn p4_cap_still_forgets_a_delivered_enough_unit_with_an_unresolved_tail() {
+        const MS: u64 = 1_000_000;
+        let mut q = sent_unit(4);
+        let f = q.fec_send_slot.as_mut().expect("unit slot after draining");
+        f.p4_last_commit_ns = 0;
+        f.p4_expires_ns = 250 * MS;
+        f.finalized_symbols = f.next_id - 1;
+        f.p4_delivered = f.k + 2;
+        assert!(f.group_lost.len() <= 1, "single-group unit");
+        q.fec_rescue_package = Some(7);
+        q.p4_sealed = true;
+        q.p4_forget_hold_ns = 250 * MS;
+        q.p4_gate = Some((0, 5 * MS));
+        q.p4_forget_expired(251 * MS);
+        assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 1);
     }
     // ---- Idle incomplete units are retired for room, not by a fixed idle clock ----
     const SEC: u64 = 1_000_000_000;
