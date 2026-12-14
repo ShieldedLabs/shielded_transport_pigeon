@@ -35,6 +35,15 @@ const WIRE_OVERHEAD: usize = 48; // IPv6 + UDP
 const MAGIC_PULSE: u32 = 0x5055_4c53;
 const MAGIC_BULK: u32 = 0x4255_4c4b;
 const MAGIC_ECHO: u32 = 0x4543_484f;
+/// Echoes of messages larger than this are repeated (byte 24 = repeat number, 0 = first send) at
+/// these offsets after the first one, so one lost datagram does not lose the completion report.
+/// Small (pulse-sized) messages are echoed once: their latency samples stay single-sample.
+const ECHO_REPEAT_MIN_LEN: usize = 4096;
+const ECHO_REPEAT_MS: [u64; 4] = [250, 500, 1000, 2000];
+/// True for an echo that is a repeat (not the first send).
+fn echo_is_repeat(d: &[u8]) -> bool {
+    d.len() > 24 && d[24] > 0
+}
 
 static T0: OnceLock<Instant> = OnceLock::new();
 fn now_ns() -> u64 {
@@ -782,8 +791,23 @@ fn peer_loop(
     let mut lat: Vec<(u32, u16, u64)> = Vec::new();
     let mut bulk_bins: Vec<u64> = Vec::new();
     let mut bulk_each: Vec<Vec<u64>> = Vec::new();
+    // Pending echo repeats: (endpoint index, destination, echo, first send time, repeats sent).
+    let mut repeats: Vec<(usize, _, Vec<u8>, u64, usize)> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         let mut any = false;
+        if !repeats.is_empty() {
+            let t = now_ns();
+            repeats.retain_mut(|(pi, to, e, t0, n)| {
+                if t < *t0 + ECHO_REPEAT_MS[*n] * 1_000_000 {
+                    return true;
+                }
+                *n += 1;
+                e[24] = *n as u8;
+                let mut b = e.clone();
+                let _ = eps[*pi].try_send(*to, 0, Dscp::BestEffort, &mut b);
+                *n < ECHO_REPEAT_MS.len()
+            });
+        }
         for (pi, ep) in eps.iter_mut().enumerate() {
             while let Some(ev) = ep.try_recv() {
                 any = true;
@@ -809,6 +833,10 @@ fn peer_loop(
                         if echo {
                             let mut e = data[..24].to_vec();
                             e[0..4].copy_from_slice(&MAGIC_ECHO.to_le_bytes());
+                            e.push(0);
+                            if data.len() > ECHO_REPEAT_MIN_LEN {
+                                repeats.push((pi, from, e.clone(), now_ns(), 0));
+                            }
                             let _ = ep.try_send(from, 0, Dscp::BestEffort, &mut e);
                         } else {
                             lat.push((seq, peer, t.saturating_sub(sent)));
@@ -1200,7 +1228,7 @@ fn run(cfg: Cfg) {
                 Event::Message { data, .. } => {
                     if data.len() >= 24 {
                         let (magic, seq, peer, s) = hdr(&data);
-                        if magic == MAGIC_ECHO {
+                        if magic == MAGIC_ECHO && !echo_is_repeat(&data) {
                             echo_lat.push((seq, peer, now_ns().saturating_sub(s)));
                         }
                     }
@@ -1242,7 +1270,7 @@ fn run(cfg: Cfg) {
             if let Event::Message { data, .. } = ev {
                 if data.len() >= 24 {
                     let (magic, seq, peer, s) = hdr(&data);
-                    if magic == MAGIC_ECHO {
+                    if magic == MAGIC_ECHO && !echo_is_repeat(&data) {
                         echo_lat.push((seq, peer, now_ns().saturating_sub(s)));
                     }
                 }

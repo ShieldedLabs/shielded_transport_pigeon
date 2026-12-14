@@ -19,8 +19,11 @@
 //!
 //! Measured (SUMMARY line `SCEN-SUMMARY`-free: it is the usual `SUMMARY` line with scenario keys):
 //!   compl_*_ms   per-connection completion time from t_send. Local: whole message received by the peer
-//!                application (same clock, compl_src=oneway). Remote: the peer's 24-byte echo received
-//!                by the hub (compl_src=echo, includes the return one-way delay).
+//!                application (same clock, compl_src=oneway). Remote: the peer's echo received by the hub
+//!                (compl_src=echo5, includes the return one-way delay). The peer repeats the echo of a message
+//!                larger than 4096 B four times (250, 500, 1000, 2000 ms after the first; byte 24 = repeat
+//!                number) so one lost datagram does not lose the report; echo_rep counts completions first
+//!                reported by a repeat (= first echo lost). An echo is a single datagram, sent once by STP.
 //!   first64k_*_ms   local only: time until 65536 WIRE bytes of the connection (sent after t_send) have
 //!                left the shaper and propagated (+delay): delivered to the peer's socket, includes repairs.
 //!   first64kack_*_ms  both modes: first 10 ms stats sample at which packets_acked (since t_send) x
@@ -229,6 +232,8 @@ pub(crate) fn scen_run(cfg: Cfg) {
     let mut t_up = vec![0u64; nconn]; // Connected event time
     let mut t_send = vec![0u64; m]; // message stamp
     let mut compl: Vec<Option<u64>> = vec![None; m];
+    // Completions first reported by a repeated echo (the first echo datagram was lost).
+    let mut echo_rep = 0usize;
     let mut samples: Vec<Samp> = Vec::new();
     let mut acct_latest: Vec<Option<ConnectionStats>> = Vec::new();
     let (mut acct_t0, mut acct_t) = (0u64, 0u64);
@@ -358,6 +363,9 @@ pub(crate) fn scen_run(cfg: Cfg) {
                         let (magic, seq, _, _) = hdr(&data);
                         if magic == MAGIC_ECHO && (seq as usize) < m && compl[seq as usize].is_none() {
                             compl[seq as usize] = Some(now_ns());
+                            if echo_is_repeat(&data) {
+                                echo_rep += 1;
+                            }
                         }
                     }
                 }
@@ -550,12 +558,12 @@ pub(crate) fn scen_run(cfg: Cfg) {
     }
     let fmt = |v: &[f64], p: f64| if v.is_empty() { "na".to_string() } else { format!("{:.1}", q(v, p)) };
     println!(
-        "SUMMARY label={label} scenario={sc} mode={} n={m} size={} rate_mbit={} queue_B={} delay_ms={} out_total={:?} done={ndone}/{m} msg_loss%={:.2} compl_src={} compl_p50_ms={} compl_p99_ms={} compl_max_ms={} first64k_p50_ms={} first64k_max_ms={} first64kack_p50_ms={} first64kack_max_ms={} total_ms={total_ms} ideal_ms={ideal_ms} wire_ms={} \
+        "SUMMARY label={label} scenario={sc} mode={} n={m} size={} rate_mbit={} queue_B={} delay_ms={} out_total={:?} done={ndone}/{m} msg_loss%={:.2} compl_src={} echo_rep={echo_rep} compl_p50_ms={} compl_p99_ms={} compl_max_ms={} first64k_p50_ms={} first64k_max_ms={} first64kack_p50_ms={} first64kack_max_ms={} total_ms={total_ms} ideal_ms={ideal_ms} wire_ms={} \
 lost_pkts={lost} spurious={spur} repairs={rep} stp_pkts={pk} drops={drops_meas} drops_all={drops_all} qpeak_ms={:.1} hs_p50_ms={} hs_spread_ms={hs_spread:.1} send_fail={send_fail} shaper_late_p99_us={:.0} shaper_late_max_us={:.0}{s3}{}",
         if remote.is_some() { "remote" } else { "local" },
         cfg.size, cfg.rate_mbit, cfg.queue_bytes, cfg.delay_ms, cfg.out_total_pps,
         (m - ndone) as f64 * 100.0 / m as f64,
-        if remote.is_some() { "echo" } else { "oneway" },
+        if remote.is_some() { "echo5" } else { "oneway" },
         fmt(&c_ms, 0.5), fmt(&c_ms, 0.99), fmt(&c_ms, 1.0), fmt(&f64k, 0.5), fmt(&f64k, 1.0), fmt(&f64k_ack, 0.5), fmt(&f64k_ack, 1.0),
         if remote.is_some() { "na".to_string() } else { format!("{:.1}", fwd_wire as f64 * ns_per_byte / 1e6) },
         qpeak, fmt(&hs_ms, 0.5), late99 as f64 / 1e3, latemax as f64 / 1e3,
@@ -693,7 +701,7 @@ fn idle_run(cfg: Cfg) {
                     let (magic, seq, _, _) = hdr(&data);
                     if seq == SEQ_MEAS && (magic == MAGIC_ECHO || magic == MAGIC_PULSE) && s.compl == 0 {
                         s.compl = now_ns();
-                    } else if magic == MAGIC_ECHO {
+                    } else if magic == MAGIC_ECHO && !echo_is_repeat(&data) {
                         s.echoes += 1;
                     }
                 }
