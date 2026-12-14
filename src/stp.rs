@@ -5710,6 +5710,7 @@ pub struct ConnectionStateConnected {
     pub loss_count_in_window: u64,
     local_service: LocalService,
     out_share: OutShare,
+    gate: GateHold,
     receive_cap: ReceiveCap,
     pub is_app_limited: bool,
     pub app_limit_time_offset: u64,
@@ -5743,6 +5744,13 @@ impl ConnectionStateConnected {
         let s = &self.startup;
         self.startup_rate(Some(s.progress_ns.saturating_sub(s.rtt_ns)))
     }
+    /// Data-active: application data unsent, or a DATA packet not yet acknowledged or declared lost
+    /// (`packets_waiting_ack_tail` < `application_send_frontier`). Keep-alives, reachability and
+    /// outage probes alone do not count. Conservative: an older unresolved probe below the last DATA
+    /// packet keeps it true until that probe is resolved.
+    pub(crate) fn data_active(&self, unsent: bool) -> bool {
+        unsent || self.packets_waiting_ack_tail < self.application_send_frontier
+    }
     fn data_pacing_ready(&self, allowed_flight: u64) -> bool {
         self.packets_in_flight < allowed_flight && self.startup.pacing.ready(self.current_tu)
     }
@@ -5773,6 +5781,24 @@ impl ConnectionStateConnected {
         self.reset_local_guard(now);
         self.app_limit_time_offset = 0;
         self.delivery_growth = DeliveryGrowth::new(now, rate);
+    }
+    /// The pool dissolved and this is its only data-active member: its controller continues from
+    /// the pool's delivery rate (`e_pps`, full packets/s) if it is below that.
+    fn pool_handoff(&mut self, now: u64, e_pps: u64) {
+        if !self.cc_startup_done || self.outage.since_ns.is_some() {
+            return;
+        }
+        let before = self.stats.cc_rate_upps;
+        let rate = local_rate_limit(e_pps.saturating_mul(1_000_000), self.startup.max_pps);
+        if before >= rate {
+            return;
+        }
+        self.congestion_event_rate_upps = rate;
+        self.congestion_event_time_ns = now;
+        self.reset_local_guard(now);
+        self.app_limit_time_offset = 0;
+        self.delivery_growth = DeliveryGrowth::new(now, rate);
+        self.stats.cc_rate_upps = rate;
     }
     fn startup_delivered(&mut self, now: u64, bytes: u64) {
         if !self.startup_active() {
@@ -5952,6 +5978,7 @@ pub fn new_connection_state_connected(
         loss_count_in_window: 0,
         local_service: LocalService::default(),
         out_share: OutShare::default(),
+        gate: GateHold::default(),
         receive_cap: ReceiveCap::default(),
         is_app_limited: false,
         app_limit_time_offset: 0,
@@ -6142,6 +6169,8 @@ pub struct ConnectionStats {
     pub fec_worker_limit_events: u64,
     pub fec_decode_peak_workers: u64,
     pub rx_plain_admission_refusals: u64,
+    /// Packets (data and probes) first acknowledged by the peer.
+    pub packets_acked: u64,
 }
 pub const RX_BURST_CLASS_MAX: [u64; 6] = [1, 2, 4, 8, 16, 64];
 pub const RX_BURST_CLASS_NAMES: [&str; 7] = ["1", "2", "3-4", "5-8", "9-16", "17-64", "65+"];
@@ -6326,6 +6355,17 @@ impl ConnectionStateConnected {
             self.tu_probe_failed_count,
             now,
         );
+    }
+    /// When the next upward TU probe is due, if one is planned (read-only).
+    fn upward_probe_due(&self, now: u64) -> Option<u64> {
+        self.recovery
+            .upward_plan(
+                self.current_tu,
+                self.last_sent_tu_probe_time_ns,
+                self.tu_probe_failed_count,
+                now,
+            )
+            .map(|(_, due)| due)
     }
     fn prepare_upward_probe(&mut self, now: u64) -> bool {
         self.refresh_tu_startup(now);
@@ -8185,6 +8225,17 @@ pub(crate) fn new_reference_pump_with_options(
         let mut network_cpu = (0u64, 0u64);
         let mut connections_map = HashMap::<ConnectionKey, ConnectionTrackingData>::new();
         let mut out_total = OutTotal::default();
+        // The pool window (`pool_window`) and its pump-wide send gate, and the connection
+        // that took the gate's last packet: the next service pass starts after it.
+        let mut pool_win = pool_window::Window::new(network_charge(1500));
+        let mut pool_gate = PoolGate::default();
+        let mut gate_last = None::<ConnectionKey>;
+        // Bytes acknowledged pump-wide (wire size), cumulative: the window's growth signal.
+        let mut pool_acked_bytes = 0u64;
+        // The pooled predicate (>= 2 connections data-active), set once per service pass, and
+        // its value in the previous pass (the pool dissolves on the edge).
+        let mut pool_pooled = false;
+        let mut pool_was_pooled = false;
         let mut in_total = ReceiveCap::default();
         let mut ready_peers = HashMap::new();
         let mut ring_state = RingState::default();
@@ -9461,11 +9512,17 @@ pub(crate) fn new_reference_pump_with_options(
                                             // retires the ordinary record. Capture exact send time
                                             // and delivered bytes before that retirement.
                                             let retained = state.recovery.startup_receipt(index);
+                                            let pool_sent_bytes = state.recovery.sent_bytes(index);
                                             let probe_sent_ns = state.last_sent_tu_probe_time_ns;
                                             small_recovery_proof |=
                                                 state.on_positive_receipt(index, timestamp_ns);
                                             let sent_ns = retained.map_or_else(|| state.send_time(index), |(time, _)| time);
                                             if receipt.is_pending() {
+                                                state.stats.packets_acked += 1;
+                                                pool_acked_bytes += network_charge(match pool_sent_bytes {
+                                                    Some(b) if b > 0 => b as u64,
+                                                    _ => state.current_tu,
+                                                });
                                                 if sent_ns != 0 && sent_ns != u64::MAX {
                                                     if sent_ns < oldest_newly_acked_send_time {
                                                         oldest_newly_acked_seq = index;
@@ -10214,6 +10271,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.stats.rtt_us,
                                             buf_len,
                                         );
+                                        if unique && payload.first() != Some(&0xff) {
+                                            state.ack_receiver.last_data_ns = timestamp_ns;
+                                        }
                                         if unique && !ecn_marked {
                                             state.stats.rx_app_overload_ce_marks += app_full as u64;
                                             state.stats.rx_rate_cap_ce_marks += over_cap as u64;
@@ -10227,6 +10287,80 @@ pub(crate) fn new_reference_pump_with_options(
                         receiving = false;
                         receive_round = 0;
                         send_keys.extend(connections_map.keys().copied());
+                        // The pooled predicate, once per pass: >= 2 connections data-active.
+                        pool_pooled = connections_map
+                            .values()
+                            .filter(|t| match &t.connection_state {
+                                ConnectionState::Connected(st) => {
+                                    st.data_active(t.unreliable_send_buffer.has_unsent_data())
+                                }
+                                _ => false,
+                            })
+                            .nth(1)
+                            .is_some();
+                        // At the dissolve the survivor's controller starts at the pool's rate E.
+                        if pool_was_pooled && !pool_pooled {
+                            if let Some(e) = pool_win.pool_handoff_pps() {
+                                let now = monotonic_clock_ns();
+                                for tracking in connections_map.values_mut() {
+                                    let unsent = tracking.unreliable_send_buffer.has_unsent_data();
+                                    if let ConnectionState::Connected(st) = &mut tracking.connection_state {
+                                        if st.data_active(unsent) {
+                                            st.pool_handoff(now, e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pool_was_pooled = pool_pooled;
+                        // Pool window: budget W - B with >= 2 active connections, else no gate.
+                        let now = monotonic_clock_ns();
+                        let mut views = Vec::with_capacity(connections_map.len());
+                        for (key, tracking) in connections_map.iter() {
+                            if let ConnectionState::Connected(st) = &tracking.connection_state {
+                                let unsent = tracking.unreliable_send_buffer.has_unsent_data();
+                                let charge = network_charge(st.current_tu);
+                                views.push(pool_window::View {
+                                    key: pool_conn_id(key),
+                                    active: st.data_active(unsent),
+                                    inflight_pkts: st.packets_in_flight,
+                                    acked_pkts: st.stats.packets_acked,
+                                    ack_due: st.ack_timer,
+                                    last_data_rx_ns: st.ack_receiver.last_data_ns,
+                                    sent_pkts: st.stats.packets_sent,
+                                    base_ns: st.delay.base_rtt_ns(),
+                                    srtt_ns: if st.RTT_mean == u16::MAX { 0 } else { st.RTT_mean as u64 * 100_000 },
+                                    acked_bytes: st.stats.packets_acked * charge,
+                                    lost: st.stats.packets_lost,
+                                    last_ack_ns: st.last_ack_received_time,
+                                    sent_bytes: st.stats.bytes_sent,
+                                });
+                            }
+                        }
+                        pool_gate.budget = pool_win.pass(now, &views, pool_acked_bytes, pool_gate.refusals);
+                        let gated = pool_gate.budget.is_some();
+                        // With the gate: how many connections have DATA waiting as this pass
+                        // starts (messages submitted since the last pass count before their
+                        // connection is served).
+                        let waiting_at_start = if gated {
+                            connections_map
+                                .values()
+                                .filter(|c| c.unreliable_send_buffer.has_unsent_data())
+                                .count() as u32
+                        } else {
+                            0
+                        };
+                        pool_gate.pass_start(waiting_at_start);
+                        // With the gate, each pass starts after the connection that took the
+                        // last gated packet, so no connection is systematically served first
+                        // (the map's order is fixed).
+                        if gated {
+                            if let Some(i) = gate_last
+                                .and_then(|k| send_keys.iter().position(|x| *x == k))
+                            {
+                                send_keys.rotate_left(i + 1);
+                            }
+                        }
                     }
                     if budget.expired() {
                         return Some(std::time::Instant::now());
@@ -10388,6 +10522,12 @@ pub(crate) fn new_reference_pump_with_options(
                         else {
                             continue;
                         };
+                        // estart2: the gate opened at the pass start for at most
+                        // one active connection, but messages that arrive during
+                        // the pass make others active: the second connection
+                        // served with DATA arms the gate for the rest of the pass
+                        // (estart1 left the whole pass open: a 40-connection
+                        // pulse then left at once).
                         connection_tracking_data.service_replacement(
                             current_time_now_ns,
                             &mut replacement_responses,
@@ -10529,7 +10669,24 @@ pub(crate) fn new_reference_pump_with_options(
                                         &mut connection_tracking_data.unreliable_send_buffer,
                                         current_time_now_ns,
                                     );
-                                    if current_time_now_ns > state.ack_timer {
+                                    // Pool window gate: while the pump is pooled, the data-class
+                                    // datagrams of a data-active connection draw on the window's
+                                    // budget, at most one per connection per pass. ACK-only
+                                    // datagrams, and probes and keep-alives of a connection that is
+                                    // not data-active, are not gated.
+                                    let data_waiting = connection_tracking_data
+                                        .unreliable_send_buffer
+                                        .has_unsent_data();
+                                    state.ack_receiver.pump_pooled = pool_pooled;
+                                    let gated = pool_gate.budget.is_some() && state.data_active(data_waiting);
+                                    let mut gate_took = false;
+                                    let mut gate_refused = false;
+                                    if gated && data_waiting {
+                                        pool_gate.note_waiting();
+                                    }
+                                    if current_time_now_ns > state.ack_timer
+                                        && pool_win.ack_ok(pool_conn_id(connection_key), current_time_now_ns, state.ack_timer)
+                                    {
                                         {
                                             let Some(virtual_nonce) = state.reserve_ack_nonce()
                                             else {
@@ -10561,6 +10718,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             );
                                             if sent.error.is_none() && ack_overload {
                                                 state.stats.ack_app_overload_ce_sent += 1;
+                                            }
+                                            if sent.error.is_none() {
+                                                pool_win.ack_sent(pool_conn_id(connection_key), current_time_now_ns);
                                             }
                                             finish_connected_send(
                                                 state,
@@ -10600,6 +10760,16 @@ pub(crate) fn new_reference_pump_with_options(
                                         && state.send_sequence_number
                                             - state.packets_waiting_ack_tail
                                             < PACKETS_WAITING_ACK_CAPACITY - 1
+                                        && !state.gate.probe_defers(
+                                            gated,
+                                            data_waiting,
+                                            pool_gate.others_waiting(data_waiting),
+                                            current_time_now_ns,
+                                            state.recovery.next_probe,
+                                        )
+                                        && gate_ready(&pool_gate, gated, gate_took,
+                                            &mut gate_refused,
+                                        )
                                     {
                                         let probe_size =
                                             state.recovery.probe_size(state.current_tu);
@@ -10639,6 +10809,8 @@ pub(crate) fn new_reference_pump_with_options(
                                             &[],
                                             connection_tracking_data.two_byte_send_prefix,
                                         );
+                                        gate_take(&mut pool_gate, gated, network_charge(state.current_tu), &mut gate_took);
+                            state.gate.probe_yielded = false;
                                     }
                                     if state.outage.since_ns.is_some() {
                                         if !send_outage_probe_if_due(
@@ -10889,13 +11061,25 @@ pub(crate) fn new_reference_pump_with_options(
                                     let allowed_bandwidth_upps = state
                                         .delivery_growth
                                         .limit(allowed_bandwidth_upps.min(out_total.level_upps));
+                                    // While the pump is pooled the window bounds the total: a
+                                    // connection's own controller (collapsed to its gated delivery)
+                                    // is not the limit below the pool's delivery per active connection.
+                                    let allowed_bandwidth_upps = match pool_gate.budget.and_then(|_| pool_win.pool_floor_pps()) {
+                                        Some(f) => allowed_bandwidth_upps
+                                            .max(local_rate_limit(f.saturating_mul(1_000_000), max_pps)),
+                                        None => allowed_bandwidth_upps,
+                                    };
                                     state.stats.cc_rate_upps = allowed_bandwidth_upps;
+                                    // Gated: the FEC and risk planning hint (`PoolGate::share`).
+                                    state.gate.plan_upps =
+                                        gated.then(|| pool_gate.share(pool_window::PLAN_TOTAL, data_waiting));
                                     crate::target_validation::risk_rate(
                                         &state.target_state,
                                         if state.delay_quiets_risk(current_time_now_ns) {
                                             0
                                         } else {
                                             allowed_bandwidth_upps
+                                                .min(state.gate.plan_upps.unwrap_or(u64::MAX))
                                         },
                                         state.congestion_event_rate_upps,
                                         cubic_mode,
@@ -10913,7 +11097,10 @@ pub(crate) fn new_reference_pump_with_options(
                                         allowed_bandwidth_upps,
                                         state.current_tu,
                                         current_time_now_ns,
-                                        state.is_app_limited,
+                                        // Held at the send gate: no credit builds up
+                                        // beyond one packet, so no burst on release.
+                                        state.is_app_limited
+                                            || (gated && state.gate.refused),
                                     );
                                     let pacing_first_sequence = state.send_sequence_number;
                                     let local_drops_before = state.stats.local_send_drops;
@@ -10923,7 +11110,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE
                                             as u64,
                                     );
-                                    if !connection_tracking_data.unreliable_send_buffer.target_copy_pending() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && state.current_tu != ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64 && state.tu_probe_sequence_number == u64::MAX && state.prepare_upward_probe(current_time_now_ns) {
+                                    if !connection_tracking_data.unreliable_send_buffer.target_copy_pending() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && state.current_tu != ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64 && state.tu_probe_sequence_number == u64::MAX && !(gated && (data_waiting || pool_gate.others_waiting(data_waiting)) && GateHold::tu_probe_defers(state.upward_probe_due(current_time_now_ns), current_time_now_ns)) && gate_ready(&pool_gate, gated, gate_took, &mut gate_refused) && state.prepare_upward_probe(current_time_now_ns) {
                             let payload_size = state.tu_probe_size as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap();
                             let null_bytes = [0xffu8; ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE];
                             let virtual_nonce = state.send_sequence_number;
@@ -10932,7 +11119,8 @@ pub(crate) fn new_reference_pump_with_options(
                             let send_time_ns = udp_send_with_congestion_and_dscp(socket, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], Dscp::BestEffort, false);
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::MtuProbe, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
-                                &[], connection_tracking_data.two_byte_send_prefix); }
+                                &[], connection_tracking_data.two_byte_send_prefix);
+                            gate_take(&mut pool_gate, gated, network_charge(state.current_tu), &mut gate_took); }
                                     let payload_size = state.current_tu as usize - total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap();
                                     if !connection_tracking_data
                                         .unreliable_send_buffer
@@ -10942,6 +11130,9 @@ pub(crate) fn new_reference_pump_with_options(
                                             < PACKETS_WAITING_ACK_CAPACITY - 1
                                         && state.last_sent_data_packet + 15_000_000_000 / 3
                                             < current_time_now_ns
+                                        && gate_ready(&pool_gate, gated, gate_took,
+                                            &mut gate_refused,
+                                        )
                                     {
                                         let null_bytes = [0xffu8; ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE];
                                         let virtual_nonce = state.send_sequence_number;
@@ -10975,6 +11166,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         );
                                         packet_send_allowance_now =
                                             packet_send_allowance_now.saturating_sub(1);
+                                        gate_take(&mut pool_gate, gated, network_charge(state.current_tu), &mut gate_took);
                                     }
                                     connection_tracking_data.unreliable_send_buffer.set_rate(
                                         rate_mul_div(
@@ -10996,9 +11188,13 @@ pub(crate) fn new_reference_pump_with_options(
                                         if a.base_parity_active() || a.budget_base_active() {
                                             let known =
                                                 state.RTT_mean != 0 && state.RTT_mean != u16::MAX;
+                                            // With the send gate, plan repairs at the rate
+                                            // the gate gives this connection now.
+                                            let plan_upps = allowed_bandwidth_upps
+                                                .min(state.gate.plan_upps.unwrap_or(u64::MAX));
                                             a.set_base_context(
                                                 current_time_now_ns,
-                                                allowed_bandwidth_upps,
+                                                plan_upps,
                                                 known.then_some(time_to_considered_dropped),
                                             );
                                         }
@@ -11006,12 +11202,13 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                     let mut unreliable_payload_size = 0;
                                     let mut attempted_fill = false;
+                                    let mut data_refused = false;
                                     drain_accepted_cc_events(
                                         state,
                                         &mut connection_tracking_data.unreliable_send_buffer,
                                     );
                                     while state.current_tu as usize == payload_size + total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(state.magic1).unwrap()
-                            && !budget.expired() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && packet_send_allowance_now > 0 && state.data_pacing_ready(allowed_packets_in_flight) && {
+                            && !budget.expired() && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1 && packet_send_allowance_now > 0 && state.data_pacing_ready(allowed_packets_in_flight) && gate_ready(&pool_gate, gated, gate_took, &mut data_refused) && {
                             attempted_fill = true;
                             connection_tracking_data.unreliable_send_buffer.fec_prepare_packet(state.send_sequence_number);
                             { unreliable_payload_size = connection_tracking_data.unreliable_send_buffer.fill_packet(&mut packet_memory_send[..payload_size]); }
@@ -11028,6 +11225,8 @@ pub(crate) fn new_reference_pump_with_options(
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::Data, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
                                 &packet_memory_send[..unreliable_payload_size], connection_tracking_data.two_byte_send_prefix);
+                            gate_take(&mut pool_gate, gated, network_charge(state.current_tu), &mut gate_took);
+                            state.gate.probe_yielded |= state.gate.probe_deferred;
                             packet_send_allowance_now = packet_send_allowance_now.saturating_sub(1); }
                                     let pacing_burst =
                                         state.send_sequence_number - pacing_first_sequence;
@@ -11047,16 +11246,27 @@ pub(crate) fn new_reference_pump_with_options(
                                         .has_unsent_data();
                                     let observed_ns = monotonic_clock_ns();
                                     update_app_limit(state, current_time_now_ns, has_data);
+                                    // Refused by the send gate: held like the shared level
+                                    // holds (curve and startup clocks paused).
+                                    let gate_refused = gated
+                                        && (gate_refused || (data_refused && has_data));
+                                    if gated {
+                                        state.gate.service(gate_refused, &mut pool_gate.refusals);
+                                        if gate_took {
+                                            gate_last = Some(*connection_key);
+                                        }
+                                    }
                                     state.delay.pass_end(
                                         has_data && state.packets_in_flight >= allowed_packets_in_flight,
                                         has_data,
                                     );
                                     state.out_hold_set(
-                                        has_data && out_held,
+                                        has_data && (out_held || gate_refused),
                                         if has_data { out_want } else { 0 },
                                         current_time_now_ns,
                                     );
                                     let eligible = local_service_has_work(has_data, attempted_fill, unreliable_payload_size)
+                                        && !gate_refused
                                         && state.outage.since_ns.is_none()
                                         && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
                                         && state.packets_in_flight < allowed_packets_in_flight
@@ -11178,10 +11388,15 @@ pub(crate) fn new_reference_pump_with_options(
                             }
                             match &conn.connection_state {
                                 ConnectionState::Connected(c) => {
-                                    if needs_active_retry(
-                                        c,
-                                        conn.unreliable_send_buffer.has_unsent_data(),
-                                    ) {
+                                    // Held at the pool window's gate: its unsent data is
+                                    // served again at once (the budget is recomputed every
+                                    // pass), not at the active-retry poll.
+                                    let gate_held = pool_gate.budget.is_some() && c.gate.refused;
+                                    let has_unsent = conn.unreliable_send_buffer.has_unsent_data();
+                                    if gate_held && has_unsent {
+                                        include(now);
+                                    }
+                                    if needs_active_retry(c, has_unsent && !gate_held) {
                                         active_retry = true;
                                         include(now.saturating_add(ACTIVE_RETRY_NS));
                                     } else {
@@ -11384,6 +11599,19 @@ pub fn get_handshake_hash(handshake: &noise::HandshakeState) -> [u8; 64] {
 use crate::helpers::*;
 pub use crate::native_sockets::Dscp;
 use crate::native_sockets::*;
+/// Every datagram the pump sends: the native send, metered for the pool pacer's peaks.
+#[inline]
+fn udp_send_with_congestion_and_dscp(
+    udp_socket: SockHandle,
+    dst_ip6: std::net::Ipv6Addr,
+    dst_port: u16,
+    payload: &[u8],
+    dscp: Dscp,
+    ecn_signal: bool,
+) -> SendAttempt {
+    let r = crate::native_sockets::udp_send_with_congestion_and_dscp(udp_socket, dst_ip6, dst_port, payload, dscp, ecn_signal);
+    r
+}
 const OUTAGE_ACK_SILENCE_NS: u64 = 2_000_000_000;
 const OUTAGE_TIMEOUT_NS: u64 = 120_000_000_000;
 const OUTAGE_FIRST_PROBE_NS: u64 = 250_000_000;
@@ -12558,8 +12786,16 @@ fn count_congestion_loss(count: &mut u64, eligible: bool, threshold: u64) -> boo
     *count >= threshold
 }
 
+/// A connection's id for the pool controller (distinct connections only).
+fn pool_conn_id(key: &ConnectionKey) -> u64 {
+    let ip = u128::from(key.ip);
+    (ip as u64) ^ ((ip >> 64) as u64) ^ ((key.port as u64) << 16) ^ key.key_15_bits as u64
+}
+
 #[path = "congestion.rs"]
 pub(crate) mod congestion;
+#[path = "pool_window.rs"]
+pub(crate) mod pool_window;
 use congestion::{ack_capacity, delay_response, local_service, loss_undo, rate_cap, regrowth};
 use delay_response::*;
 use regrowth::*;
@@ -12572,6 +12808,22 @@ pub use local_service::{LOCAL_SERVICE_LATE_CALL, LOCAL_SERVICE_WORK};
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Data-active: unsent data or a DATA packet unresolved; probes and keep-alives alone are not.
+    #[test]
+    fn data_active_ignores_probes() {
+        let ConnectionState::Connected(mut st) = new_connection_state_connected(None, 0, 0, 0) else { unreachable!() };
+        assert!(!st.data_active(false));
+        assert!(st.data_active(true));
+        // Probes 3 and 4 in flight, no DATA ever sent.
+        (st.packets_waiting_ack_tail, st.send_sequence_number) = (3, 5);
+        assert!(!st.data_active(false));
+        // DATA packet 3 sent (frontier 4) and still unresolved.
+        st.application_send_frontier = 4;
+        assert!(st.data_active(false));
+        // It was acknowledged; probe 4 remains in flight.
+        st.packets_waiting_ack_tail = 4;
+        assert!(!st.data_active(false));
+    }
     thread_local! {
         /// Reproduces the 6.x sender: encoders for k <= FEC_INLINE_MAX_BLOCKS built at
         /// enqueue, larger ones deferred to the first repair.
