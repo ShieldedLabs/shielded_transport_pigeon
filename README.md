@@ -166,6 +166,13 @@ if both are set the lower one applies. `try_set_rate_limits` replaces all four
   A cap of `Some(0)` stops (outgoing) or marks (incoming) all application data
   and keeps the connection alive.
 
+Independent of these caps and always on: while two or more connections of one
+pump send data at the same time, the pump runs one shared window over them (the
+pool window, see PROTOCOL.md), so together they keep the shared uplink queue short
+instead of each filling it as if alone, and their ACKs are spread out. A
+connection that sends alone behaves exactly as without it. There is no option for
+it.
+
 ### Reconnects and network changes
 
 - **Restarted peers.** An encrypted peer that restarts with the same key and IP/port
