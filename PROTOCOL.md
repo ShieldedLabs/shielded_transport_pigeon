@@ -2089,6 +2089,22 @@ first would strand the message. The repair that the declared loss triggers is
 an accepted send and renews the expiry. A unit that is delivered enough is
 forgotten by (c) whatever the state of its tail.
 
+Due repair. Nor does (c) forget a unit that is not delivered enough while a
+repair for it is due, that is the repair plan has raised its `n` above the
+symbols sent so far (queued for a repair, or the active repair still owing
+symbols), unless the connection is in outage. A tail declared by the loss
+timer is declared after `hold` has passed, so without this (c) would forget
+the unit at its next application, which here already comes when the next
+datagram is built in the same send pass, before the repair can be picked;
+the congestion window and pacing can defer the repair longer. The
+accepted send of the repair renews the expiry as above. Retention stays
+bounded: the repair plan limits `n` (the default plan plans at most k_g
+repairs per group, so about 2k symbols per unit; the base and budget plans
+have their own caps), and a unit whose
+plan is exhausted with every symbol resolved is forgotten (as finalized, or
+by (c)); (b), the retention quota, an outage (where a due repair does not
+hold (c)) and the connection's close bound it as well.
+
 "Accepted" is the point where the implementation commits a datagram, and
 that point is implementation-specific. Here it is the local socket accepting
 the datagram: a send the socket refuses is consumed as a dropped packet

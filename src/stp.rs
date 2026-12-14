@@ -1111,6 +1111,9 @@ pub struct UnreliableSendBuffer {
     /// Receipt state for the P4 forget cap, set at every send tick: (time positive receipts
     /// resumed after a silence, latest positive receipt). None before the first tick.
     p4_gate: Option<(u64, u64)>,
+    /// The connection is in outage as of the latest send tick. A repair that is due does not
+    /// hold the cap then.
+    p4_outage: bool,
     /// Sealed P4 units forgotten, indexed by `P4Forget`.
     p4_forgets: [u64; 5],
     budget_root: Option<std::sync::Arc<std::sync::Mutex<BudgetRoot>>>,
@@ -1356,8 +1359,15 @@ impl FecSendSlot {
     /// time since the last ACK) can declare a lost tail well after the hold, and forgetting it
     /// first strands the message. Resolution is bounded by the loss timeout, so the cap still
     /// bounds retention; a declared loss then renews the expiry through its repair.
-    fn p4_cap_may_forget(&self) -> bool {
-        self.finalized_symbols >= self.next_id || self.p4_delivered_enough()
+    /// Nor while a repair for it is due (`next_id < n`, queued or owed by the repair plan) on a
+    /// connection not in outage: a loss declared after the hold has passed leaves that repair
+    /// one send pass to go out before the next service would forget the unit, and pacing or the
+    /// pool window can defer it longer. Its accepted send renews the expiry. The repair plan
+    /// bounds `n`, so once the plan is exhausted and every symbol is resolved the unit is
+    /// forgotten (Finalized, or here).
+    fn p4_cap_may_forget(&self, outage: bool) -> bool {
+        self.p4_delivered_enough()
+            || self.finalized_symbols >= self.next_id && (outage || self.next_id >= self.n)
     }
     fn p4_delivered_enough(&self) -> bool {
         if self.group_lost.len() <= 1 {
@@ -2292,6 +2302,7 @@ impl UnreliableSendBuffer {
             p4_forget_hold_ns: P4_FORGET_FLOOR_NS,
             p4_now_ns: 0,
             p4_gate: None,
+            p4_outage: false,
             p4_forgets: [0; 5],
             budget_root: None,
             budget_sink: std::sync::Arc::new(std::sync::Mutex::new(BudgetBaseInfo::default())),
@@ -2955,9 +2966,10 @@ impl UnreliableSendBuffer {
         // rtt_mean and with it the loss timeout, so the hold stored at the last send would
         // forget a unit before its losses can be declared.
         let cur = self.p4_gate.map(|_| self.p4_forget_hold_ns);
+        let outage = self.p4_outage;
         let expired = |f: &FecSendSlot| {
             let current = cur.map_or(0, |h| f.p4_last_commit_ns.saturating_add(h));
-            now >= f.p4_expires_ns.max(floor).max(current) && f.p4_cap_may_forget()
+            now >= f.p4_expires_ns.max(floor).max(current) && f.p4_cap_may_forget(outage)
         };
         if self.fec_rescue_package.is_some() && self.fec_send_slot.as_ref().is_some_and(expired) {
             self.p4_forget_unit(self.fec_rescue_package.unwrap(), P4Forget::Cap);
@@ -2985,7 +2997,7 @@ impl UnreliableSendBuffer {
                     .as_ref()
                     .filter(|_| self.fec_rescue_package.is_some()),
             )
-            .filter(|f| f.p4_cap_may_forget())
+            .filter(|f| f.p4_cap_may_forget(self.p4_outage))
             .map(|f| match self.p4_gate {
                 Some(_) => f
                     .p4_expires_ns
@@ -4730,10 +4742,11 @@ impl SendQueues {
         }
     }
     /// Applies the P4 forget cap. Runs on every send tick, outage or not.
-    fn p4_service(&mut self, now: u64, hold_ns: u64, gate: Option<(u64, u64)>) {
+    fn p4_service(&mut self, now: u64, hold_ns: u64, gate: Option<(u64, u64)>, outage: bool) {
         self.p4_refresh_hold(hold_ns);
         for q in &mut self.queues {
             q.p4_gate = gate;
+            q.p4_outage = outage;
             q.p4_forget_expired(now);
         }
     }
@@ -11945,7 +11958,12 @@ fn prepare_connected_send_tick(
     if state.outage.since_ns.is_none() {
         buf.set_time(now, state.RTT_mean as u64 * 100_000);
     }
-    buf.p4_service(now, state.p4_forget_hold_ns(), Some((state.p4_feedback_resume_ns, state.last_ack_received_time)));
+    buf.p4_service(
+        now,
+        state.p4_forget_hold_ns(),
+        Some((state.p4_feedback_resume_ns, state.last_ack_received_time)),
+        state.outage.since_ns.is_some(),
+    );
     state.refresh_tu_startup(now);
     if !state.tu_assessment_settled
         && !state.recovery.assessment_unresolved()
@@ -13002,10 +13020,53 @@ mod tests {
         assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 0, "short unit forgotten with an unresolved tail");
         assert!(q.fec_send_slot.is_some());
         assert_eq!(q.p4_forget_deadline(), u64::MAX, "no wake for a unit that cannot be forgotten yet");
-        // The tail is declared lost (all resolved) and no repair could be sent: the cap applies.
-        q.fec_send_slot.as_mut().unwrap().finalized_symbols = next_id;
+        // The tail is declared lost (all resolved) and the repair plan has nothing left to send
+        // (n = next_id): the cap applies.
+        let f = q.fec_send_slot.as_mut().unwrap();
+        f.finalized_symbols = next_id;
+        f.n = next_id;
         q.p4_gate = Some((0, 240 * MS));
         q.p4_forget_expired(260 * MS);
+        assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 1);
+        assert!(q.fec_send_slot.is_none());
+    }
+    /// P4 cap (c) must not forget a short unit whose loss was declared and whose repair is due but
+    /// not yet sent: the declaration comes after the hold has passed, so the next service would
+    /// forget the unit before pacing or the pool window lets the repair out. In an outage, or once
+    /// the repair plan is exhausted (next_id = n), the cap applies again.
+    #[test]
+    fn p4_cap_waits_for_a_due_repair_of_a_short_unit() {
+        const MS: u64 = 1_000_000;
+        let mut q = sent_unit(5);
+        let f = q.fec_send_slot.as_mut().expect("unit slot after draining");
+        let next_id = f.next_id;
+        assert!(next_id >= f.k, "the unit sent its source symbols");
+        // Every symbol was sent by t=0 and is resolved: the last two were declared lost at
+        // ~500 ms and the plan owes two repairs that have not gone out yet.
+        f.p4_last_commit_ns = 0;
+        f.p4_expires_ns = 250 * MS;
+        f.finalized_symbols = next_id;
+        f.lost = 2;
+        f.p4_delivered = next_id - 2;
+        f.n = next_id + 2;
+        assert!(!f.p4_delivered_enough());
+        q.fec_rescue_package = Some(7);
+        q.p4_sealed = true;
+        q.p4_forget_hold_ns = 250 * MS;
+        q.p4_gate = Some((0, 495 * MS));
+        q.p4_forget_expired(500 * MS);
+        assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 0, "short unit forgotten with a repair due");
+        assert!(q.fec_send_slot.is_some());
+        assert_eq!(q.p4_forget_deadline(), u64::MAX, "no wake for a unit that cannot be forgotten yet");
+        // In an outage a due repair does not hold the cap.
+        q.p4_outage = true;
+        assert_ne!(q.p4_forget_deadline(), u64::MAX);
+        q.p4_outage = false;
+        // The repair plan is exhausted (every planned symbol sent and resolved): the cap applies.
+        let f = q.fec_send_slot.as_mut().unwrap();
+        f.next_id = f.n;
+        f.finalized_symbols = f.n;
+        q.p4_forget_expired(510 * MS);
         assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 1);
         assert!(q.fec_send_slot.is_none());
     }
