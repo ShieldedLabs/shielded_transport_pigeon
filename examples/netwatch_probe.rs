@@ -279,11 +279,13 @@ fn main() {
         if watch.is_some() { "open" } else { "unavailable (endpoints re-check every 5 s)" }
     );
 
+    // Restores the source preference when main returns or panics (not on Ctrl-C or a kill).
+    let mut _sources = None;
     if let (Some(interface), Some(prefix)) = (&o.drive, o.prefix) {
         // The address under test must exist before the clients pick their source.
         let (x, _) = drive_addresses(prefix);
         address_command(interface, Change::Add, x);
-        other_sources(interface, prefix, true);
+        _sources = Some(SourcesAside::new(interface, prefix, &o.peers));
         std::thread::sleep(Duration::from_secs(3));
     }
     let mut server = None;
@@ -561,46 +563,65 @@ fn address_tool(interface: &str, change: Change, address: Ipv6Addr) -> std::proc
 }
 
 /// The scenario needs the OS to choose the new address X as the source, but not every OS does. Windows keeps the
-/// interface's existing address in the prefix; macOS prefers its temporary (privacy) addresses over a manual one.
-/// While the scenario runs, the other addresses in the prefix are set aside for new sends: SkipAsSource on Windows,
-/// the deprecated flag on macOS. They still receive (ssh keeps working). `skip=false` restores them. Linux already
-/// prefers the newest address here, so nothing is changed there.
-fn other_sources(interface: &str, prefix: Ipv6Addr, skip: bool) {
-    let mut s = prefix.segments();
-    s[4..].fill(0);
-    let net = Ipv6Addr::from(s);
-    let (x, y) = drive_addresses(prefix);
-    if cfg!(target_os = "windows") {
-        let p = net.to_string();
-        let p = p.trim_end_matches(':');
-        let value = if skip { "$true" } else { "$false" };
-        let script = format!(
-            "Get-NetIPAddress -InterfaceAlias '{interface}' -AddressFamily IPv6 | Where-Object {{ $_.IPAddress -like '{p}:*' -and \
-             $_.IPAddress -notlike '*:5afe:*' }} | Set-NetIPAddress -SkipAsSource {value}"
-        );
-        let status = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
-        println!("step: SkipAsSource {value} for the other addresses in {net}/64 on {interface}: {status:?}");
-    } else if cfg!(target_os = "macos") {
-        let Ok(out) = std::process::Command::new("ifconfig").args([interface, "inet6"]).output() else {
-            println!("step: ifconfig {interface} inet6 failed; other addresses left alone");
-            return;
-        };
-        let flag = if skip { "deprecated" } else { "-deprecated" };
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut words = line.split_whitespace();
-            if words.next() != Some("inet6") {
-                continue;
+/// interface's existing address in the prefix, and macOS prefers its temporary (privacy) addresses over a manual one.
+/// While the scenario runs the OS is steered to X and Y without touching the machine's own addresses' flags or
+/// lifetimes:
+/// - Windows: the other addresses in the prefix get SkipAsSource (they still receive; ssh keeps working).
+/// - macOS: two source-selection policy entries (ip6addrctl) give X/Y's /112 and each peer the same label, so RFC 6724
+///   rule 6 (matching label) picks X or Y before rule 7 (prefer temporary) is reached.
+/// - Linux: nothing; it already prefers the newest address here.
+/// Dropping the value undoes it.
+struct SourcesAside {
+    interface: String,
+    prefix: Ipv6Addr,
+    peers: Vec<Ipv6Addr>,
+}
+
+impl SourcesAside {
+    fn new(interface: &str, prefix: Ipv6Addr, peers: &[Ipv6Addr]) -> SourcesAside {
+        let aside = SourcesAside { interface: interface.to_string(), prefix, peers: peers.to_vec() };
+        aside.set(true);
+        aside
+    }
+
+    fn set(&self, on: bool) {
+        let (x, _) = drive_addresses(self.prefix);
+        if cfg!(target_os = "windows") {
+            let mut s = self.prefix.segments();
+            s[4..].fill(0);
+            let net = Ipv6Addr::from(s).to_string();
+            let p = net.trim_end_matches(':');
+            let value = if on { "$true" } else { "$false" };
+            let script = format!(
+                "Get-NetIPAddress -InterfaceAlias '{}' -AddressFamily IPv6 | Where-Object {{ $_.IPAddress -like '{p}:*' -and \
+                 $_.IPAddress -notlike '*:5afe:*' }} | Set-NetIPAddress -SkipAsSource {value}",
+                self.interface
+            );
+            let status = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
+            println!("step: SkipAsSource {value} for the other addresses in {net}/64 on {}: {status:?}", self.interface);
+        } else if cfg!(target_os = "macos") {
+            let mut s = x.segments();
+            s[7] = 0;
+            let ours = format!("{}/112", Ipv6Addr::from(s));
+            let mut prefixes = vec![ours];
+            prefixes.extend(self.peers.iter().map(|p| format!("{p}/128")));
+            for p in &prefixes {
+                let mut command = std::process::Command::new("ip6addrctl");
+                if on {
+                    command.args(["add", p, "45", "77"]);
+                } else {
+                    command.args(["delete", p]);
+                }
+                let status = command.status();
+                println!("step: ip6addrctl {} {p}: {status:?}", if on { "add" } else { "delete" });
             }
-            let Some(Ok(a)) = words.next().map(|w| w.split('%').next().unwrap_or(w).parse::<Ipv6Addr>()) else {
-                continue;
-            };
-            if a.segments()[..4] != net.segments()[..4] || a == x || a == y {
-                continue;
-            }
-            let status =
-                std::process::Command::new("ifconfig").args([interface, "inet6", &a.to_string(), flag]).status();
-            println!("step: {flag} {a} on {interface}: {status:?}");
         }
+    }
+}
+
+impl Drop for SourcesAside {
+    fn drop(&mut self) {
+        self.set(false);
     }
 }
 
@@ -711,7 +732,6 @@ fn drive(probe: &mut Probe, interface: &str, prefix: Ipv6Addr) {
         format!("{:?} -> {:?}", &before.network_changed[1..], &after.network_changed[1..]),
     );
     probe.change(interface, Change::Remove, y);
-    other_sources(interface, prefix, false);
     println!(
         "NETWATCH_DRIVE result={} failed=[{}]",
         if failed.is_empty() { "PASS" } else { "FAIL" },
