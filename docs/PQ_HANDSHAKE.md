@@ -365,8 +365,11 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
 
 - Keyed by `id`. Entries are immutable (3.5 KB each); no expiry or invalidation
   is needed.
-- Decided: one built-in cache with a configurable number of slots; when full,
-  first in, first out (the oldest entry is evicted). `preload_peer_key(blob)`
+- Decided: one built-in cache with a configurable number of slots, least
+  recently used out. Every use of an entry (a connect to, or a confirmed
+  connection from, that `id`) moves it to the newest position; when the cache
+  is full, the entry unused for longest is evicted, so frequent peers stay
+  cached. `preload_peer_key(blob)`
   adds keys distributed out of band; `IdentityKeyPair` exports its
   `public_key_blob()` for that.
 - `try_connect(address)` with a cache miss runs KeyFetch, then the handshake; a
