@@ -58,6 +58,7 @@ fn exchange(family: u8) {
     let elapsed = 'receiving: loop {
         while let Some(event) = client.try_recv() {
             match event {
+                Event::ReceiveMaximum { .. } => {}
                 Event::Connected { .. } => {
                     assert!(client.try_send(peer, 0, Dscp::BestEffort, &mut request));
                 }

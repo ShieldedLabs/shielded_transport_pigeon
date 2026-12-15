@@ -428,6 +428,7 @@ impl Probe {
             if let Some((ep, _, _)) = &mut self.server {
                 while let Some(event) = ep.try_recv() {
                     match event {
+                        Event::ReceiveMaximum { .. } => {}
                         Event::Connected { peer, .. } => {
                             self.totals.server_connects += 1;
                             println!("{} server: connected peer [{}]:{}", stamp, peer.ip, peer.port);
@@ -454,6 +455,7 @@ impl Probe {
                 let peer = c.address.connection_key();
                 while let Some(event) = c.ep.try_recv() {
                     match event {
+                        Event::ReceiveMaximum { .. } => {}
                         Event::Connected { .. } => {
                             c.connected = true;
                             c.connects += 1;

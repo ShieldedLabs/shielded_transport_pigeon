@@ -238,9 +238,44 @@ pub mod lockfree {
     }
     pub enum Control {
         Connect(STPAddress),
+        /// Disconnects whatever association holds this key when the pump applies
+        /// it. Racy: if the association the application meant was replaced (or
+        /// restarted into a new one) after it enqueued this, the later one is
+        /// disconnected. Prefer `DisconnectAssociation`.
         Disconnect(ConnectionKey),
         /// Replaces all four rate caps; applies to existing connections at once.
         SetRateLimits(crate::stp::RateLimits),
+        /// Disconnects only the association with this `handshake_hash` (from its
+        /// `Connected` event). A no-op when the key's current association is a
+        /// different one or none.
+        DisconnectAssociation {
+            peer: ConnectionKey,
+            handshake_hash: [u8; 64],
+        },
+        /// Sets one live association's receive admission maximum to `bytes`
+        /// (`1..=max_message_size`). Applied in control order; completes with
+        /// exactly one `Event::ReceiveMaximum` echoing `token`, unless the pump
+        /// stops first. Applies to messages not yet admitted; a message already
+        /// storing content keeps the maximum it was admitted under. A later
+        /// association of the key (restart, replacement) starts again from
+        /// `NetworkThreadOptions::receive_maximum`.
+        SetReceiveMaximum {
+            peer: ConnectionKey,
+            handshake_hash: [u8; 64],
+            bytes: usize,
+            token: u64,
+        },
+    }
+    /// Outcome of `Control::SetReceiveMaximum` (same codes as Brevis).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ReceiveMaximumResult {
+        Applied = 0,
+        /// No established association for the key (none, connecting, or restarting).
+        UnknownPeer = 1,
+        /// The key's established association has a different handshake hash.
+        StaleAssociation = 2,
+        /// `bytes` was 0 or above `max_message_size`.
+        Invalid = 3,
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DisconnectReason {
@@ -280,6 +315,16 @@ pub mod lockfree {
         Message {
             peer: ConnectionKey,
             data: Vec<u8>,
+        },
+        /// Completion of `Control::SetReceiveMaximum`, ordered with the
+        /// association's other events: messages after it were admitted under
+        /// the new maximum.
+        ReceiveMaximum {
+            peer: ConnectionKey,
+            handshake_hash: [u8; 64],
+            bytes: usize,
+            token: u64,
+            result: ReceiveMaximumResult,
         },
     }
     #[derive(Default)]
@@ -482,6 +527,33 @@ pub mod lockfree {
         }
         pub fn try_disconnect(&mut self, peer: ConnectionKey) -> bool {
             self.try_control(Control::Disconnect(peer))
+        }
+        /// `Control::DisconnectAssociation`: disconnects `peer` only while its
+        /// association is the one with `handshake_hash`.
+        pub fn try_disconnect_association(
+            &mut self,
+            peer: ConnectionKey,
+            handshake_hash: [u8; 64],
+        ) -> bool {
+            self.try_control(Control::DisconnectAssociation {
+                peer,
+                handshake_hash,
+            })
+        }
+        /// `Control::SetReceiveMaximum`. False when the control ring is full.
+        pub fn try_set_receive_maximum(
+            &mut self,
+            peer: ConnectionKey,
+            handshake_hash: [u8; 64],
+            bytes: usize,
+            token: u64,
+        ) -> bool {
+            self.try_control(Control::SetReceiveMaximum {
+                peer,
+                handshake_hash,
+                bytes,
+                token,
+            })
         }
         /// Replaces the pump's rate caps at runtime (`None` lifts a cap; a `max_pps`
         /// given at construction keeps bounding each connection's send rate). False
