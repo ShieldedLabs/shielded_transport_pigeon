@@ -68,9 +68,12 @@ Shape follows PQNoise's `pqIK` (Angel, Dowling, Hülsing, Schwabe, Weber, CCS
 2022), extended to the triplet and keeping Noise IK's DH tokens so that the
 classical properties of today's handshake are retained exactly.
 
-Symmetric state: unchanged Noise machinery (`ChaChaPoly`, `BLAKE2b`,
-MixHash/MixKey/EncryptAndHash, Split, then one REKEY per direction as today).
-Protocol name `STP_pqIK3_25519+MLKEM768+HQC192_ChaChaPoly_BLAKE2b`; prologue =
+Symmetric state: Noise machinery (MixHash/MixKey/EncryptAndHash, Split, then
+one REKEY per direction as today) with `ChaChaPoly` and **BLAKE3** as HASH:
+HASHLEN = 32, BLOCKLEN = 64, HMAC-BLAKE3 inside Noise's HKDF, exactly as the
+Noise spec defines HASH-based HKDF. BLAKE3 is then the only hash in the
+protocol (identity, handshake). The existing IK selector keeps BLAKE2b.
+Protocol name `STP_pqIK3_25519+MLKEM768+HQC192_ChaChaPoly_BLAKE3`; prologue =
 the six-byte selector.
 
 ```
@@ -241,7 +244,7 @@ Rules:
   ClientHello, and never sends more bytes than it received (42112 < 45696).
 - The initiator reassembles ServerHello for its one pending attempt only.
 
-### 3.4 HQC use and remaining choices — **DECISIONS 2, 4**
+### 3.4 HQC use and remaining choices — **DECISION 2**
 
 Flight body sizes (bytes) by HQC level and use of HQC:
 
@@ -261,8 +264,9 @@ Flight body sizes (bytes) by HQC level and use of HQC:
    unless all three families are broken. Cost over A: +4514 B in msg 1, +8978 B
    in msg 2, one HQC keygen + decaps for the initiator and one HQC encaps for the
    responder per handshake.
-4. **Noise hash stays BLAKE2b** (existing code path); BLAKE3 is
-   used only for identity hashing. Alternative: BLAKE3 for both.
+4. **Noise hash is BLAKE3** (decided), so one hash covers the whole protocol.
+   BLAKE3 is not one of the Noise spec's named hashes, so the PQ selector
+   carries its own test vectors.
 5. **Pre-connection pacing** (§3.3, decided): three whole copies at 10, 1 and
    0.1 Mbit/s, stopped early by the reply.
 
