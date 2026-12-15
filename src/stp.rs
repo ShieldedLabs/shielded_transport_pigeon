@@ -7431,7 +7431,7 @@ fn pq_client_hello(
                     cx.send_buffer_params,
                 ),
                 ConnectionState::SendingClientHelloPq(_) => {
-                    // Simultaneous initiation: the side with the smaller 32-byte id
+                    // Simultaneous initiation: the side with the larger 32-byte id
                     // becomes the responder, as IK compares static keys.
                     existing.peer_hello_digest = Some(digest);
                     if peer_id[..] < my_kp.public[..] {
