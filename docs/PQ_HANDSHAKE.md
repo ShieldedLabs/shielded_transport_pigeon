@@ -13,7 +13,7 @@ key, with its own flights, fragmentation and key-resolution rules.
 |---|---|---:|---:|---:|
 | Elliptic curve | X25519 (as DH, i.e. DHKEM) | 32 | 32 | 32 |
 | Lattice | ML-KEM-768 (FIPS 203) | 1184 | 1088 | 64-byte seed `d‖z` |
-| Code | HQC-128 (HQC v5.0.0 / FIPS 207 initial public draft) | 2241 | 4433 | 2321 |
+| Code | HQC-128 (HQC v5.1.0, ShieldedLabs/KEMs fork of RustCrypto hqc-kem) | 2241 | 4433 | 32 (seed) |
 
 All shared secrets are 32 bytes. Security goal: the session is confidential and
 both peers are authenticated, and past sessions stay secret after static keys
