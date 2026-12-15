@@ -16,13 +16,17 @@ implementation, not additional peer-negotiated requirements. The protocol uses a
 175-byte minimum TU, a 116-byte minimum FEC symbol, bitmap ACK with sampled UDP size, whole-duplication
 framing, and immutable adaptive coded-unit extents. Connected headers carry
 31 low counter bits and one epoch-parity bit; 600-second age is the sole automatic
-key-rotation trigger. Only `Noise_IK_25519_ChaChaPoly_BLAKE2b` is supported for
-encrypted STP, and the handshake has no transport declaration. The selectors
+key-rotation trigger. Two encrypted handshakes are supported:
+`Noise_IK_25519_ChaChaPoly_BLAKE2b` (classical; still supported, to be removed in
+a future version) and the post-quantum
+`STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3` ("pqIK3" below). Neither
+handshake has a transport declaration. The selectors
 implicitly fix the complete wire interpretation; endpoints MUST NOT reinterpret
 an unknown selector as a supported selector.
 
 An independent implementation needs this document, the Noise specification for
-the selected suite, and the exact vendored Wirehair codec pinned below. No Rust
+the selected suite, FIPS 203 (ML-KEM) and the HQC specification for pqIK3, and
+the exact vendored Wirehair codec pinned below. No Rust
 object layout, thread model, queue index, or public API type is serialized.
 
 ## Scope and delivery
@@ -52,9 +56,16 @@ The crypto selector is a six-byte little-endian `magic1` with bit zero set:
 | Selector | Value | Crypto |
 |---|---|---|
 | Noise IK, BLAKE2b | `0xa91aaca6f0f9` | `Noise_IK_25519_ChaChaPoly_BLAKE2b` |
+| pqIK3 | `0x50c19a1dbb89` (block `..89`..`..c5`) | `STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3`, see "pqIK3 post-quantum handshake" |
 | Developer plaintext | `0x1f34a6ae39ab` | test-only, no authentication |
 
-Unknown selectors MUST be rejected.
+Unknown selectors MUST be rejected. The text from here to "magic1
+dispatch boundary" specifies the Noise IK and developer-plaintext hello
+datagrams; pqIK3 reuses their application offer and choice payloads unchanged
+and has its own section, "pqIK3 post-quantum handshake", below. The
+confirmation, replacement, source-address, liveness and bound rules that
+follow the dispatch boundary apply to both encrypted selectors, as refined
+by the pqIK3 section.
 
 The Noise prologue is the exact six-byte selector. The initiator knows the
 responder's static key; both use 32-byte X25519 static public keys. Noise IK's
@@ -117,27 +128,17 @@ responder-to-initiator keys; apply one REKEY per direction under "Key epochs"
 before any connected packet. Plaintext byte ranges are selector/prefix 0..6,
 static key 6..38, then offer 38..295 or choice 38..46.
 
-### magic1 dispatch boundary (future-design contract, not an implementation)
+### magic1 dispatch boundary
 
 magic1 selects the **whole handshake and address-material interpretation**, not
-just the hash in a fixed Noise template. This implementation supports only the
-two-flight Noise IK above (plus developer plaintext); it has no generic
-handshake trait/framework. In STP the address material is a raw
-32-byte X25519 public key, not a hash. No PQ scheme, hash-based key discovery,
-Merkle key system, additional flight or handshake chunking is implemented.
-
-A future distinct selector could interpret address material as a raw key, key
-hash or another scheme-specific commitment, with its own authenticated resolution
-rules and arbitrary flight count/size. That design must specify identity and
-transcript binding (including selector/profile and application selection),
-authentication/completion gates, simultaneous initiation, replay/lifetime and
-resource bounds, immutable retransmission bytes, and bounded fragmentation/
-chunking/reassembly for flights exceeding its datagram budget. Larger or more
-numerous flights must not inherit this profile's small two-flight assumptions.
-Its completed packet-protection result must provide authenticated peer identity,
-transcript binding, directional keys, full-nonce uniqueness, AEAD associated-data
-binding and rekey behavior compatible with its explicitly selected connected
-profile. These requirements define a future boundary, not working support.
+just the hash in a fixed Noise template. Under the Noise IK selector the address
+material is the raw 32-byte X25519 static public key; under pqIK3 it is a
+32-byte BLAKE3 identity hash resolved by KeyFetch. Each selector fixes its own
+flight count, sizes, fragmentation, reassembly and resource rules; pqIK3's large
+fragmented flights do not inherit Noise IK's two-datagram assumptions, and Noise
+IK is unchanged by pqIK3. Both end in the same connected packet format, nonce
+rules and key epochs. Merkle key systems and other selectors are not
+implemented.
 
 ### Handshake confirmation and simultaneous initiation
 
@@ -145,7 +146,7 @@ The states in each endpoint are ClientHello-sending, ServerHello-sending
 (awaiting confirmation), Connected, and Closed. A valid ClientHello selects
 an application under the selected handshake scheme and creates the responder's
 ServerHello-sending state.
-A valid ServerHello finishes the initiator's Noise IK exchange and enters
+A valid ServerHello finishes the initiator's handshake (Noise IK or pqIK3) and enters
 Connected. Noise completion alone does **not** tell the responder that its
 reply arrived: the initiator MUST send an ordinary, authenticated data-class
 packet within five seconds of accepting ServerHello, even if the application
@@ -185,7 +186,7 @@ Admission may also refuse a handshake when lifecycle-event or memory capacity
 is unavailable; that refusal does not negotiate a different wire interpretation.
 
 If both peers initiate concurrently with the same identities and selector,
-compare the complete 32-byte static public keys lexicographically as byte
+compare the complete 32-byte static public keys (pqIK3: `id`s) lexicographically as byte
 strings: the smaller remains initiator; the larger abandons its pending client
 flight and answers as responder. Self-connections are not initiated.
 
@@ -422,6 +423,333 @@ wire error response. No implicit unlimited receive promise exists.
 
 The public rings' admission, dropping and counters are local API policy, not
 wire receipts. Accepting a send into a ring never promises peer delivery.
+
+## pqIK3 post-quantum handshake
+
+This section is normative for selector `0x50c19a1dbb89`. Design rationale,
+loss/latency figures and the security comparison with Noise IK are in
+[docs/PQ_HANDSHAKE.md](docs/PQ_HANDSHAKE.md); where the two differ, this
+section describes what ships.
+
+### Identity and address
+
+A pqIK3 identity has three static key pairs: X25519, ML-KEM-768 (FIPS 203) and
+HQC-128. Its public-key blob is exactly **3457 bytes**:
+
+| Range | Contents |
+|---|---|
+| 0..32 | X25519 public key (RFC 7748) |
+| 32..1216 | ML-KEM-768 encapsulation key `ek` (1184 bytes, FIPS 203 encoding) |
+| 1216..3457 | HQC-128 public key (2241 bytes) |
+
+`id = BLAKE3.derive_key("STP PQ3 identity v1", magic1_le[6] || blob)` (32 bytes;
+`magic1_le` is `89 bb 1d 9a c1 50`). This is BLAKE3's key-derivation mode with
+that context string, not plain `BLAKE3(blob)`. Under the pqIK3 selector the
+address is (IP, port, magic1, `id`): `STPAddress.key` is the 32-byte `id`, and
+the peer identity reported in events and `ConnectionKey` is the peer's `id`.
+`sender_prefix = low_u16(id) << 1`, exactly as Noise IK derives it from a static
+key. Keys are content-addressed: an `id` never changes meaning, and a new key set
+is a new address.
+
+A received blob (KeyFetchResponse, or `s` in ClientHello) MUST be rejected unless
+it is exactly 3457 bytes and its ML-KEM `ek` passes the FIPS 203 §7.2 modulus
+check; HQC public keys have no validity check. X25519 low-order points are not
+rejected (as in Noise IK); the KEM secrets still enter the chaining key.
+This implementation derives an identity from a 128-byte secret seed: X25519
+secret (32) || ML-KEM `d||z` (64) || HQC key-generation seed (32); the seed
+format is local, not wire.
+
+ML-KEM-768 is FIPS 203 (encapsulation-key 1184, ciphertext 1088, shared secret
+32 bytes; decapsulation uses implicit rejection). HQC-128 is the HQC
+specification as implemented by the `hqc-kem` crate on the pinned
+`ShieldedLabs/KEMs` branch `hqc-v5.1.0` (public key 2241, ciphertext 4433,
+shared secret 32 bytes; encapsulation draws a 16-byte message and a 16-byte
+salt). A wrong KEM ciphertext yields a wrong secret and then an AEAD failure,
+not a distinct error.
+
+### Selectors and reply prefixes
+
+All pqIK3 pre-connection datagrams of messages 1-4 are exactly **448 bytes**.
+Bytes 0..6 carry the packet id:
+
+| Packet | Direction | Bytes 0..6 (little-endian value) | Count | Size |
+|---|---|---|---:|---:|
+| KeyFetchRequest | C → S | `magic1 + 60` = `c5 bb 1d 9a c1 50` | 1 | 448 |
+| KeyFetchResponse fragment i, i = 0..7 | S → C | `sp[2] ff ff ff (0x40+i)` | 8 | 448 |
+| ClientHello fragment i, i = 0..29 | C → S | `magic1 + 2i` = `(0x89+2i) bb 1d 9a c1 50` | 30 | 448 |
+| ServerHello fragment i, i = 0..25 | S → C | `sp[2] ff ff ff i` | 26 | 448 |
+| First client message | C → S | ordinary connected header | 1 | 175 (initial TU) |
+
+`sp` is the little-endian `sender_prefix` of the **responder's** `id` (bit zero
+clear). A receiver recognises the pqIK3 selector block by bytes 1..6 equal to
+`bb 1d 9a c1 50` and byte 0 odd in `0x89..=0xc5`; other byte-0 values in that
+range are not assigned and MUST be ignored. A pending initiator or key fetcher
+recognises a reply by byte 0 bit zero clear, bytes 2..5 all `ff`, and code byte
+5 in `0x00..=0x19` (ServerHello) or `0x40..=0x47` (KeyFetchResponse); code
+`0xff` remains Noise IK's ServerHello. A connected endpoint first attempts
+ordinary AEAD admission, as for Noise IK. Every decoder is strict: a datagram
+that is not exactly 448 bytes, carries an unassigned index/code, or has a
+nonzero byte in any padding position below is discarded. No pqIK3 datagram is
+ever answered with an error.
+
+### Message layouts
+
+**KeyFetchRequest** (448 bytes): 0..6 selector `magic1 + 60`; 6..38 the
+requested `id`; 38..448 zero.
+
+**KeyFetchResponse** fragment i (448 bytes): 0..6 reply prefix with code
+`0x40 + i`; 6..448 slice i of the blob, slices of 442 bytes (`7 × 442 + 363 =
+3457`). Fragment 7 carries 363 blob bytes at 6..369 and zero at 369..448.
+
+**ClientHello** fragment i (448 bytes): 0..6 selector `magic1 + 2i`; 6..14
+`hs_id`; 14..448 slice i (434 bytes) of the 13020-byte padded body. The body is
+pqIK3 message 1 (12724 bytes) followed by 296 zero bytes; fragment 29 carries
+138 body bytes. `hs_id` is 8 random bytes chosen per handshake attempt and fixed
+across all copies and retransmissions of that attempt.
+
+**ServerHello** fragment i (448 bytes): 0..6 reply prefix with code i; 6..14 the
+echoed `hs_id`; 14..448 slice i (434 bytes) of the 11284-byte padded body: pqIK3
+message 2 (11098 bytes) followed by 186 zero bytes; fragment 25 carries 248 body
+bytes.
+
+Message 1 (ClientHello body):
+
+| Range | Contents |
+|---|---|
+| 0..32 | initiator ephemeral X25519 public key `e.x` |
+| 32..1216 | ephemeral ML-KEM-768 `ek` `e.L` |
+| 1216..3457 | ephemeral HQC-128 public key `e.H` |
+| 3457..4545 | `skem_L`: ML-KEM ciphertext to the responder's static `ek` |
+| 4545..8978 | `skem_H`: HQC ciphertext to the responder's static HQC key |
+| 8978..12451 | encrypted initiator blob (3457 + 16-byte tag) |
+| 12451..12724 | encrypted client application offer (257 + 16) |
+
+Message 2 (ServerHello body):
+
+| Range | Contents |
+|---|---|
+| 0..32 | responder ephemeral X25519 public key `re` |
+| 32..1120 | `ekem_L`: ML-KEM ciphertext to `e.L` |
+| 1120..5553 | `ekem_H`: HQC ciphertext to `e.H` |
+| 5553..6641 | `skem_L`: ML-KEM ciphertext to the initiator's static `ek` |
+| 6641..11074 | `skem_H`: HQC ciphertext to the initiator's static HQC key |
+| 11074..11098 | encrypted server choice (8 + 16) |
+
+The offer and choice are the Noise IK payloads above, byte for byte (257-byte
+offer, 8-byte little-endian chosen magic2), with the same validation.
+
+### Transcript and key derivation
+
+pqIK3 is a Noise-style handshake on Noise's SymmetricState (Noise §5.2) with:
+HASH = BLAKE3 with 32-byte output (HASHLEN 32, BLOCKLEN 64); HMAC-HASH per
+RFC 2104 with B = 64 (the 32-byte key zero-padded to 64); HKDF as Noise §4.3;
+cipher ChaChaPoly as Noise (nonce = 4 zero bytes || little-endian u64 `n`,
+associated data = `h`). Every shared secret is 32 bytes. Definitions:
+
+- `MixHash(x)`: `h = BLAKE3(h || x)`.
+- `MixKey(x)`: `ck, k = HKDF(ck, x, 2)`; `n = 0`.
+- KEM token `kem(c, k)`: `MixHash(c)`, then `MixKey(k)`.
+- `EncryptAndHash`/`DecryptAndHash` as Noise (ciphertext includes the tag; the
+  hash mixes the ciphertext).
+
+Initialization: `h = BLAKE3("STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3")`
+(the name is longer than 32 bytes), `ck = h`; `MixHash(magic1_le[6])`
+(prologue); `MixHash(id_R)` (pre-message: the responder's 32-byte `id`, not its
+blob). Then, in exactly this order:
+
+```
+-> e        MixHash(e.x); MixHash(e.L); MixHash(e.H)      (each as sent)
+   es       MixKey(DH(e.x, rs.x))
+   skem_L   (c, k) = ML-KEM.Encaps(rs.L);  kem(c, k)
+   skem_H   (c, k) = HQC.Encaps(rs.H);     kem(c, k)
+   s        EncryptAndHash(blob_I)
+   ss       MixKey(DH(s.x, rs.x))
+   payload  EncryptAndHash(offer)
+<- e        MixHash(re)
+   ee       MixKey(DH(re, e.x))
+   se       MixKey(DH(re, s.x))
+   ekem_L   (c, k) = ML-KEM.Encaps(e.L);   kem(c, k)
+   ekem_H   (c, k) = HQC.Encaps(e.H);      kem(c, k)
+   skem_L   (c, k) = ML-KEM.Encaps(s.L);   kem(c, k)
+   skem_H   (c, k) = HQC.Encaps(s.H);      kem(c, k)
+   payload  EncryptAndHash(choice)
+```
+
+`rs` is the responder's static key set (from its blob), `s` the initiator's.
+The responder parses `e.L` (modulus check) and `e.H` before any DH, decrypts
+`blob_I`, validates it as above and computes `id_I` from it; that `id_I` is the
+peer identity. A responder with several pqIK3 identities tries message 1 under
+each (this implementation); message 1 carries no responder identifier beyond
+the transcript.
+
+After message 2, `k1, k2 = HKDF(ck, empty, 2)`: `k1` protects
+initiator-to-responder and `k2` responder-to-initiator. Each side then applies
+**one Noise REKEY** per direction before any connected packet, exactly as for
+Noise IK (`REKEY(k)` = the first 32 bytes of `ENCRYPT(k, 2^64 - 1, empty,
+32 zero bytes)`), giving epoch-zero keys. Connected packets, nonces and key
+epochs are then identical to Noise IK's. The handshake hash is the final `h`
+(32 bytes); the 64-byte `handshake_hash` field in `Connected` events carries it
+in bytes 0..32 with bytes 32..64 zero (Noise IK fills all 64 with BLAKE2b).
+
+### KeyFetch
+
+An initiator needs the responder's blob; KeyFetch retrieves it in plaintext from
+the responder. The data is public and self-authenticating against `id`.
+
+- The client sends one KeyFetchRequest, **once**; it is never retransmitted
+  within a fetch.
+- A server answers only for `id`s of its own pqIK3 identities. Unknown `id`,
+  malformed requests and requests refused by local rate limits get no reply.
+  It sends the KeyFetchResponse in **three whole copies** (below), 24 datagrams,
+  10752 bytes, always all three: there are no acknowledgements.
+- The client accepts response fragments only with the prefix of the requested
+  `id`, keeps the first copy of each index, and merges across copies. When it
+  holds all 8, it MUST verify `derive_key(..., magic1_le || blob) == id` and
+  validate the blob as above **before** caching or using it. A mismatch or
+  invalid blob fails the fetch. If fragments are still missing **1 s** after
+  the response's copy 3 would have ended, measured from sending the request
+  (this implementation: 3 × 8 datagrams on the copy schedule plus 1 s, about
+  1.32 s), the fetch fails. A failed fetch is reported as its own connect
+  failure (`ConnectFailure::KeyFetchFailed`); the application may retry.
+- An implementation MAY obtain blobs out of band instead; the same verification
+  applies. This implementation always fetches on a key-cache miss.
+
+Key cache (local policy): one built-in cache keyed by `id`, least recently used
+out, default 1024 slots (`PqOptions::key_cache_slots`). A connect to an `id`
+and a confirmed incoming connection from an `id` touch its entry; the responder
+caches each confirmed initiator's blob. Entries never expire.
+
+### Copies, pacing and retransmission
+
+There are no acknowledgements: no pqIK3 packet reports which fragments arrived.
+KeyFetchResponse, ClientHello and ServerHello (messages 2-4) are each sent as
+**three whole copies** in fragment order 0..N-1, copy after copy, paced at
+**10 Mbit/s, 1 Mbit/s and 0.1 Mbit/s** respectively: one 448-byte datagram per
+0.3584 ms, 3.584 ms and 35.84 ms. KeyFetchRequest and the first client message
+(messages 1 and 5) are sent once. Retransmissions are byte-identical. This
+implementation rebases a schedule that falls more than 10 ms behind instead of
+bursting (local).
+
+- **ClientHello.** The initiator stops its ClientHello copies when it holds a
+  **complete** ServerHello for its `hs_id` (not at the first fragment). If it
+  holds none **1 s** after its copy 3 would have ended (a fixed pre-connection
+  retry timeout; no RTT exists yet), it MUST resend the whole ClientHello (same
+  `hs_id`, same bytes) on the three-copy schedule, repeating until the connect
+  timeout (this implementation: 30 s from the connect request). The repeats
+  are required: they punch NAT holes when both peers connect to each other.
+- **ServerHello.** The initiator accepts ServerHello fragments only with its
+  pending `hs_id` and the prefix of the responder's `id`, keeps the first copy of
+  each index, and reassembles for its one pending attempt only. If the complete
+  message 2 fails to decrypt, it discards the reassembly, restarts its
+  ClientHello flight (same `hs_id` and bytes) and reassembles afresh until the
+  connect timeout.
+- The responder stops its ServerHello copies on confirmation (first AEAD-valid
+  connected packet under the new keys). A ClientHello fragment for an
+  `hs_id` whose ServerHello schedule has finished restarts that schedule from
+  copy 1, subject to the budget below.
+- **Anti-amplification (MUST).** For each (source IP, source port, `hs_id`), the
+  responder MUST NOT send more ServerHello bytes than it has received in valid
+  ClientHello datagrams for that key, duplicates included (448 bytes each): it
+  sends the next 448-byte datagram only when received minus sent is at least
+  448. KeyFetch is exempt (one 448-byte request yields 10752 bytes) and is
+  bounded instead by local rate limits (below).
+
+### Responder reassembly
+
+The responder reassembles ClientHello by (source IP, source port, `hs_id`). It
+keeps the first copy of each fragment index, stores only fragments that
+arrived, and processes a ClientHello only when all 30 are present and valid. An
+entry lives 5 s from its first fragment, renewed for 5 s at completion, and then
+also holds the saved ServerHello flight for retransmission. After the
+ClientHello is rejected or confirmed, later fragments for that key are ignored
+until the entry expires. Requirements on the bounds are local policy; this
+implementation uses one global table limited in bytes (default 64 MiB,
+counting stored slices, saved ServerHello flights and 256 bytes per entry) and,
+when full, evicts the entry with the earliest expiry first. There is no
+per-source-IP reassembly limit.
+
+### Confirmation, duplicates, simultaneous initiation and replacement
+
+The first client message is an ordinary connected packet at the 175-byte initial
+TU (this implementation: an all-padding keepalive), sent after the initiator
+holds and has verified ServerHello; it is the confirmation. Initiator
+authentication against a quantum adversary rests only on it, so the responder
+MUST NOT report the peer `id`, deliver data or treat the offer as authenticated
+before the first AEAD-valid connected packet under the new keys. The Noise IK
+confirmation, lifetime and state table above apply unchanged, with "ClientHello"
+and "ServerHello" meaning the whole reassembled messages (this implementation:
+responder state expires 15 s after creation, client attempts 30 s).
+
+The responder computes `BLAKE3(message 1)` over the 12724-byte body. A
+ClientHello whose digest equals one an association or replacement candidate was
+established from is never processed again: if that answer is still unconfirmed
+the saved ServerHello flight is resent for the new reassembly entry, otherwise
+the ClientHello is ignored.
+
+Simultaneous initiation uses the Noise IK rule with the 32-byte `id`s compared
+lexicographically: the endpoint with the smaller `id` remains initiator; the
+endpoint with the larger `id` abandons its pending ClientHello flight and
+answers the smaller one's ClientHello as responder.
+
+Confirmed parallel replacement (above) applies to pqIK3 with the full 32-byte
+`id` in place of the static key: a fresh authenticated ClientHello matching the
+live association's peer `id`, local identity, selector, source IP/port and
+application prepares one candidate; the candidate is promoted on the first
+packet that fails under the old keys and authenticates under the new ones.
+The same work gates apply before any KEM or DH work.
+
+### Hourly self-migration
+
+The pqIK3 initiator of every association MUST periodically replace it with a
+fresh handshake to the same peer (backward secrecy; key epochs give only forward
+secrecy). The interval and attempt timeout are local policy: this
+implementation uses `PqOptions::self_migration_interval` (default 3600 s, counted
+from establishment) and `self_migration_timeout` (default 30 s). On the wire a
+migration is an ordinary pqIK3 handshake:
+
+- The initiator sends a fresh ClientHello (new `hs_id`, new ephemerals) from
+  the association's own source address and port to the peer's address, using
+  the peer blob of the original handshake (no KeyFetch), the same local
+  identity, and an offer containing only the live association's application.
+  Only the initiator migrates; the responder never redials.
+- The old association stays fully live during the handshake. Datagrams that do
+  not authenticate under the live keys are offered to the migration attempt.
+- The responder handles it with confirmed parallel replacement, unchanged; a
+  responder with no live association answers it as a new connection. There is
+  no migration flag on the wire.
+- The initiator switches when the complete ServerHello decrypts with the same
+  chosen application; its first packet under the new keys confirms the
+  responder's candidate.
+- The result is a **fresh association**: nothing carries over (messages,
+  queues, congestion and RTT state, TU, replay windows, counters); keys start at
+  epoch 0 with a fresh rotation clock. Both endpoints report
+  `Disconnected { reason: Replaced }` for the old association after all of its
+  other events, then `Connected` with the same peer `id`, address and
+  application and a new handshake hash. Applications identify peers by `id` and
+  can treat the pair as a migration; undelivered old data is lost.
+- A migration that does not complete before its timeout, or whose ServerHello
+  chooses a different application, fails silently: no events, the old
+  association continues, and the next attempt starts one interval after the
+  failed one started.
+
+### Resource limits (local policy)
+
+None of these limits is negotiated or visible on the wire beyond the absence of
+a reply. This implementation (`PqOptions`) defaults:
+
+| Limit | Default |
+|---|---|
+| Reassembly table | 64 MiB total, earliest expiry evicted first |
+| pqIK3 ClientHellos processed (public-key work) | 256 per one-second window per pump |
+| Replacement work gate | as for Noise IK: one per 250 ms per association, 64 per second per pump |
+| KeyFetch responses per source IP | token bucket, 64 KiB/s, burst 64 KiB |
+| KeyFetch responses, global | token bucket, 4 MiB/s, burst 4 MiB |
+| KeyFetch bookkeeping | 65536 tracked source IPs, 4096 response flights in progress |
+| Key cache | 1024 blobs, least recently used out |
+
+A KeyFetchRequest is answered only if both buckets hold a whole 10752-byte
+response; otherwise it is dropped. ClientHellos over the handshake rate are
+dropped without reply.
 
 ## Ordinary connected packet
 
@@ -965,9 +1293,13 @@ is not proof that any particular packet really experienced congestion.
 Epochs are directional u32 counters `0 .. 4294967295`, starting at zero.
 The last epoch remains usable, but a required update beyond it closes instead
 of wrapping. Epoch zero's keys are
-the Noise IK split transport keys after **one Noise REKEY** per direction
+the handshake's split transport keys (Noise IK, or pqIK3's
+`HKDF(ck, empty, 2)`) after **one Noise REKEY** per direction
 for post-handshake key separation. Epoch n+1 is one additional
-Noise REKEY of epoch n's directional key. ACK and data share the directional
+Noise REKEY of epoch n's directional key. REKEY is the ChaChaPoly REKEY of the
+Noise specification (`ENCRYPT(k, 2^64 - 1, empty, 32 zero bytes)`, first 32
+bytes) for both selectors; it does not use the handshake hash, so pqIK3 epochs
+and the 600-second rotation below are identical to Noise IK's. ACK and data share the directional
 key but have distinct, persistent nonce spaces.
 
 Before encryption, attempt an update **600 seconds after the first encryption
@@ -1093,6 +1425,13 @@ width is 1145 bytes; a sender starts at TU 175 (width 116). Receiver
 source-block and memory admission bounds derive from the 116-byte minimum: a
 kind-6 extent is at least 117 bytes and the maximum 2 MiB unit has at most
 ceil(2 MiB/116) = 18079 source blocks.
+
+Handshake datagrams are not TU-sized. Noise IK sends one 359-byte ClientHello
+and one 62-byte ServerHello per attempt. pqIK3 sends 448-byte datagrams: per
+copy, 30 for ClientHello (13440 bytes) and 26 for ServerHello (11648 bytes),
+three copies each per flight; KeyFetch is one 448-byte request and three copies
+of 8 response datagrams (10752 bytes). Its first client message is an ordinary
+175-byte packet.
 
 TU is directional and measured in **UDP payload bytes**, excluding UDP/IP
 headers. A sender starts at 175; there is no explicit MTU frame or negotiated
@@ -1374,6 +1713,13 @@ return-routability retry cookies and a universal aggregate pre-confirmation
 response budget are **not** part of STP. No anti-spoofing/strict
 anti-amplification guarantee is claimed; such an exchange requires a separately
 specified compatible mechanism or a distinct selector.
+
+pqIK3 differs: a ClientHello is 30 datagrams, and its ServerHello bytes are
+capped per (source, `hs_id`) by the ClientHello bytes received, so ServerHello
+cannot amplify. Its KEM/DH work and KeyFetch responses (24 datagrams per
+448-byte request, a 24× reflection) are bounded only by the local rate limits
+in "Resource limits (local policy)". KeyFetch reveals whether an address
+serves a given `id` to anyone who knows that `id`.
 
 All packets that contain real message data are padded to the same current TU
 size (see "Minimum TU and byte costs"). That TU can change, but what the

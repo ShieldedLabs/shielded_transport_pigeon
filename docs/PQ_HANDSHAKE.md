@@ -1,7 +1,10 @@
-# Post-quantum STP: KEM triplet, handshake and key discovery (DRAFT)
+# Post-quantum STP: KEM triplet, handshake and key discovery
 
-Status: design draft for review. Nothing here is implemented. Sizes assume the
-parameter sets in §1. All design decisions are taken (§1, §3.4).
+Status: design rationale. Implemented as selector pqIK3 in `src/pq3.rs`,
+`src/pq_wire.rs` and `src/stp.rs`; the normative wire specification is the
+"pqIK3 post-quantum handshake" section of `PROTOCOL.md`, which wins where the
+two differ. Sizes assume the parameter sets in §1. All design decisions are
+taken (§1, §3.4).
 
 This fills the "magic1 dispatch boundary" contract in `PROTOCOL.md`: a new
 selector whose address material is a **32-byte BLAKE3 identity hash**, not a raw
@@ -286,10 +289,10 @@ Rules:
   ServerHello schedule has ended restarts that schedule, within the send budget.
   Partial ClientHellos simply keep collecting fragments from the repeat.
 - The responder reassembles by (source IP, port, `hs_id`) in one global table
-  limited in **bytes** (default 64 MB, configurable), 5 s lifetime. It stores
+  limited in **bytes** (default 64 MiB, configurable), 5 s lifetime. It stores
   only fragments that have arrived, so an attacker fills it only with bytes it
   actually sends; when full, the oldest entry is evicted. Evicting a real client
-  needs the whole 64 MB sent while its ClientHello is arriving: ~46 Gbit/s
+  needs the whole 64 MiB sent while its ClientHello is arriving: ~46 Gbit/s
   (complete in copy 1, 11 ms), ~4.3 Gbit/s (copy 2), ~430 Mbit/s (copy 3).
   There is no per-source-IP limit: sources can be forged, and real clients
   share NAT addresses. The responder ignores duplicate fragments, replies only after a complete, fully valid

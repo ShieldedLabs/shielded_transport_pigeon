@@ -2,8 +2,9 @@
 
 **Encrypted UDP messages, with scheduling owned by your application and isolated per-peer send lanes.**
 
-STP combines Noise IK authentication, ChaCha20-Poly1305 encryption, message
-packing and fragmentation, Wirehair forward error correction, and packet-rate
+STP combines post-quantum hybrid authentication (pqIK3: X25519 + ML-KEM-768 +
+HQC-128; classical Noise IK is still supported), ChaCha20-Poly1305 encryption,
+message packing and fragmentation, Wirehair forward error correction, and packet-rate
 congestion control. It needs no TLS, certificates, relay service or peer-discovery
 infrastructure. Applications supply peer addresses and keys.
 
@@ -224,9 +225,16 @@ in [PROTOCOL.md](PROTOCOL.md).
 
 ## Security and transport boundaries
 
-- Only `Noise_IK_25519_ChaChaPoly_BLAKE2b` is supported for encrypted STP. The
-  responder's raw X25519 static public key must be known. Developer plaintext is
-  for tests and is **not secure**.
+- Two encrypted handshakes are supported:
+  `STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3` (post-quantum hybrid; the
+  address is a 32-byte BLAKE3 id of the responder's key set, whose 3457-byte
+  public keys are fetched from the responder and verified against it) and
+  `Noise_IK_25519_ChaChaPoly_BLAKE2b` (classical; the responder's raw X25519
+  static public key must be known; to be removed in a future version). pqIK3
+  connections are re-established by the initiator every hour (local policy),
+  seen as `Disconnected { Replaced }` then `Connected` for the same peer key.
+  See [PROTOCOL.md](PROTOCOL.md) and [docs/PQ_HANDSHAKE.md](docs/PQ_HANDSHAKE.md).
+  Developer plaintext is for tests and is **not secure**.
 - Peer discovery, authorization and deciding which keys to trust belong to the
   application.
 - Overhead is 22 bytes per connected packet (6-byte header plus 16-byte tag). The
@@ -289,9 +297,13 @@ Use `..Default::default()` when constructing options. `StartupMode` and the
 
 ## Building and portability
 
-Cryptography uses crates.io dependencies: `curve25519-dalek`, `chacha20poly1305`,
-`blake2` and `blake3` (pure-Rust feature). The Noise IK handshake that combines
-them is STP's own `noise` module in `src/crypto.rs`. STP's FEC is a Rust port of
+Cryptography uses crates.io dependencies `curve25519-dalek`, `chacha20poly1305`,
+`blake2`, `blake3` (pure-Rust feature) and `ml-kem` (ML-KEM-768), plus `hqc-kem`
+(HQC-128) as a git dependency on
+[github.com/ShieldedLabs/KEMs](https://github.com/ShieldedLabs/KEMs), branch
+`hqc-v5.1.0`. The Noise IK handshake is STP's own `noise` module in
+`src/crypto.rs`; pqIK3 is in `src/pq3.rs` (handshake) and `src/pq_wire.rs`
+(fragmentation, pacing, KeyFetch). STP's FEC is a Rust port of
 [Wirehair FEC](https://wirehairfec.com) by Christopher A. Taylor; its BSD-3-Clause
 license is in `src/wirehair/LICENSE`, and notices for retained RNG code are in
 `src/crypto/`. STP itself is MIT.
