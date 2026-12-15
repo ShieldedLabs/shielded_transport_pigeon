@@ -5,8 +5,8 @@
 
 use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
 use std::net::Ipv6Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const CEILING: usize = 1 << 20;
@@ -140,15 +140,17 @@ impl Pair {
     fn send(&mut self, len: usize, seed: u8) -> Vec<u8> {
         let m = message(len, seed);
         let mut copy = m.clone();
-        assert!(self
-            .tx
-            .try_send(self.tx_peer, 0, Dscp::BestEffort, &mut copy));
+        assert!(
+            self.tx
+                .try_send(self.tx_peer, 0, Dscp::BestEffort, &mut copy)
+        );
         m
     }
     fn set(&mut self, hash: [u8; 64], bytes: usize, token: u64) -> ReceiveMaximumResult {
-        assert!(self
-            .rx
-            .try_set_receive_maximum(self.peer, hash, bytes, token));
+        assert!(
+            self.rx
+                .try_set_receive_maximum(self.peer, hash, bytes, token)
+        );
         loop {
             match next(&mut self.rx, Duration::from_secs(5)).expect("no completion") {
                 Event::ReceiveMaximum {
