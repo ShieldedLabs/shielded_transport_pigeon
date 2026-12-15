@@ -5360,6 +5360,14 @@ pub struct PqOptions {
     /// admitted per second pump-wide (§3.5 global work gate). Excess complete
     /// ClientHellos are dropped unanswered; the initiator's whole-flight resend retries.
     pub handshakes_per_second: u32,
+    /// Hourly self-migration (§3.6): the initiator of a PQ association redials the same
+    /// peer this long after the current transport keys were established and swaps in the
+    /// fresh keys in place. Default 3600 s; tests use a few seconds.
+    pub self_migration_interval: std::time::Duration,
+    /// How long one self-migration attempt may take before it is abandoned (the
+    /// connection stays on its old keys and retries at the next interval). Default: the
+    /// PQ connect timeout, 30 s.
+    pub self_migration_timeout: std::time::Duration,
 }
 impl Default for PqOptions {
     fn default() -> Self {
@@ -5368,6 +5376,8 @@ impl Default for PqOptions {
             reassembly_bytes: crate::pq_wire::DEFAULT_REASSEMBLY_LIMIT_BYTES,
             key_fetch: PqKeyFetchLimits::default(),
             handshakes_per_second: 256,
+            self_migration_interval: std::time::Duration::from_secs(3600),
+            self_migration_timeout: std::time::Duration::from_nanos(PQ_CONNECT_TIMEOUT_NS),
         }
     }
 }
@@ -5380,6 +5390,9 @@ pub struct PqServerHelloState {
     flight: crate::pq_wire::FlightKey,
     body: Box<[u8; crate::pq_wire::SERVER_HELLO_BODY_LEN]>,
     peer: std::sync::Arc<crate::pq3::PeerPublicKeys>,
+    /// Replacement candidate created by a self-migration ClientHello (offer flag
+    /// PQ_OFFER_MIGRATE): confirmation swaps keys into the live association (§3.6).
+    migration: bool,
 }
 impl std::fmt::Debug for PqServerHelloState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -5419,6 +5432,135 @@ impl std::fmt::Debug for PqInitiating {
         };
         write!(f, "PqInitiating {{ phase: {phase}, wake_ns: {} }}", self.wake_ns)
     }
+}
+/// Bit 7 of offer byte 0 (the magic2 count, at most 32) in a pqIK3 ClientHello marks a
+/// self-migration of the live association (docs/PQ_HANDSHAKE.md §3.6). The flag is
+/// stripped before negotiation. Without it a ClientHello for a live association is a
+/// restart replacement (discard + fresh association), exactly as before.
+const PQ_OFFER_MIGRATE: u8 = 0x80;
+/// Pre-migration keys stay usable for receiving this long after the switch (as a
+/// previous key epoch), then they are erased.
+const MIGRATED_KEY_NS: u64 = PREVIOUS_KEY_NS;
+/// Initiator side of hourly self-migration (§3.6), held by a PQ initiator's Connected
+/// state: when the next attempt is due and the attempt in flight, if any.
+pub struct PqMigration {
+    /// Static keys of the peer, kept from the original handshake (no KeyFetch).
+    peer: std::sync::Arc<crate::pq3::PeerPublicKeys>,
+    /// Start of the next attempt (keys established + interval, or last start + interval).
+    due_ns: u64,
+    attempt: Option<PqMigrationAttempt>,
+    /// Completed migrations of this association.
+    pub count: u64,
+}
+struct PqMigrationAttempt {
+    /// None only transiently while read_message_2 runs.
+    initiator: Option<crate::pq3::Initiator>,
+    flight: crate::pq_wire::InitiatorFlight,
+    hs_id: crate::pq_wire::HsId,
+    body: Box<[u8; crate::pq_wire::CLIENT_HELLO_BODY_LEN]>,
+    deadline_ns: u64,
+    wake_ns: u64,
+}
+impl std::fmt::Debug for PqMigration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PqMigration {{ due_ns: {}, attempting: {}, count: {} }}",
+            self.due_ns,
+            self.attempt.is_some(),
+            self.count
+        )
+    }
+}
+impl PqMigration {
+    fn new(peer: std::sync::Arc<crate::pq3::PeerPublicKeys>, due_ns: u64) -> Self {
+        Self { peer, due_ns, attempt: None, count: 0 }
+    }
+    /// When the send pass must service this association's migration next.
+    fn wake_ns(&self) -> u64 {
+        match &self.attempt {
+            Some(a) => a.wake_ns.min(a.deadline_ns),
+            None => self.due_ns,
+        }
+    }
+}
+/// Transport keys an association used before its last self-migration: receive-only,
+/// current epoch only, for at most MIGRATED_KEY_NS, and only below the first counter
+/// authenticated under the new keys in each space.
+#[derive(Debug)]
+pub struct MigratedKeys {
+    cipher: ConnectionCipherTriplet,
+    until_ns: u64,
+    new_min: [Option<u64>; 2],
+}
+/// Outcome of a send-pass service of a migration attempt.
+enum PqMigrationService {
+    Idle,
+    Started,
+    Failed,
+}
+/// Start, pace or abandon the self-migration attempt of a PQ initiator association.
+/// Never closes the connection: a failed attempt only reschedules.
+#[allow(clippy::too_many_arguments)]
+fn service_pq_migration(
+    migration: &mut PqMigration,
+    me: &PqIdentity,
+    peer_prefix: u16,
+    magic2_protocols: &[u64],
+    now: u64,
+    interval_ns: u64,
+    timeout_ns: u64,
+    mut send: impl FnMut(&[u8]),
+) -> PqMigrationService {
+    let mut outcome = PqMigrationService::Idle;
+    if migration.attempt.is_none() {
+        if now < migration.due_ns {
+            return PqMigrationService::Idle;
+        }
+        migration.due_ns = now.saturating_add(interval_ns);
+        let mut offer = build_magic2_client_block_with_protocols(magic2_protocols);
+        offer[0] |= PQ_OFFER_MIGRATE;
+        let mut body = Box::new([0u8; crate::pq_wire::CLIENT_HELLO_BODY_LEN]);
+        let mut rng = crate::random::rng();
+        let initiator = crate::pq3::Initiator::write_message_1(
+            me.0.clone(),
+            migration.peer.clone(),
+            &offer,
+            &mut rng,
+            &mut body,
+        );
+        let mut hs_id = [0u8; crate::pq_wire::HS_ID_LEN];
+        rng.fill_bytes(&mut hs_id);
+        let deadline_ns = now.saturating_add(timeout_ns);
+        let flight =
+            crate::pq_wire::InitiatorFlight::new(hs_id, peer_prefix, &body, now, deadline_ns);
+        migration.attempt = Some(PqMigrationAttempt {
+            initiator: Some(initiator),
+            flight,
+            hs_id,
+            body,
+            deadline_ns,
+            wake_ns: 0,
+        });
+        outcome = PqMigrationService::Started;
+    }
+    let attempt = migration.attempt.as_mut().unwrap();
+    if now >= attempt.deadline_ns {
+        migration.attempt = None;
+        return PqMigrationService::Failed;
+    }
+    if attempt.wake_ns > now {
+        return outcome;
+    }
+    match attempt.flight.poll(now, |d| send(&d[..])) {
+        crate::pq_wire::InitiatorStatus::Sending { wake } => attempt.wake_ns = wake,
+        crate::pq_wire::InitiatorStatus::Complete => attempt.wake_ns = attempt.deadline_ns,
+        crate::pq_wire::InitiatorStatus::TimedOut => {
+            migration.attempt = None;
+            return PqMigrationService::Failed;
+        }
+    }
+    outcome
 }
 /// Pump-wide pqIK3 state: responder reassembly/flights, KeyFetch server, key cache and
 /// the global handshake work gate.
@@ -5626,11 +5768,13 @@ impl ConnectionTrackingData {
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
+        migration: bool,
     ) -> bool {
         let ConnectionState::Connected(live) = &self.connection_state else {
             return false;
         };
         if live.cipher.is_none()
+            || (migration && live.magic1 != CONNECT_MAGIC1_PQ3)
             || live.magic2 != magic2
             || self.replacement.is_some()
             || self.peer_hello_digest == Some(digest)
@@ -5641,11 +5785,12 @@ impl ConnectionTrackingData {
         let Some(receive_reservation) = budget.reserve(RECEIVE_CONNECTION_BYTES) else {
             return false;
         };
-        let Some((cipher, handshake_hash, pq)) =
+        let Some((cipher, handshake_hash, mut pq)) =
             pq_answer(responder, magic2, flight, self.two_byte_send_prefix, wire, now)
         else {
             return false;
         };
+        pq.migration = migration;
         let connection_state = ConnectionState::SendingServerHello {
             cipher,
             magic1,
@@ -5736,8 +5881,82 @@ fn pq_answer(
             flight: *flight,
             body,
             peer,
+            migration: false,
         }),
     ))
+}
+/// Self-migration switch (§3.6): install `cipher` (fresh epoch 0, fresh rotation clock)
+/// as the live transport keys and retire the old ones to receive-only for
+/// MIGRATED_KEY_NS. Nothing else in the association changes: streams, queues,
+/// retransmission, FEC, congestion control, RTT, TU, replay windows and packet
+/// counters carry over (counters keep nonces unique under the new keys).
+/// `confirmed_by` is the nonce that confirmed the new keys on the responder.
+fn migrate_keys(
+    live: &mut ConnectionStateConnected,
+    cipher: ConnectionCipherTriplet,
+    confirmed_by: Option<u64>,
+    now: u64,
+) {
+    let mut new_min = [None; 2];
+    if let Some(nonce) = confirmed_by {
+        new_min[crate::sequence::is_ack_space(nonce) as usize] =
+            Some(nonce & !crate::sequence::ACK_SPACE);
+    }
+    if let Some(old) = live.cipher.replace(cipher) {
+        // A still-retained earlier generation is dropped (and erased) here.
+        live.migrated_from = Some(Box::new(MigratedKeys {
+            cipher: old,
+            until_ns: now.saturating_add(MIGRATED_KEY_NS),
+            new_min,
+        }));
+    }
+}
+/// Initiator: feed a datagram to the self-migration attempt. Returns the new transport
+/// keys, the zero-padded handshake hash and the responder's magic2 once the complete
+/// ServerHello decrypts; a ServerHello that fails restarts the same flight.
+fn pq_migration_reply(
+    migration: &mut PqMigration,
+    datagram: &[u8],
+    peer_prefix: u16,
+    now: u64,
+) -> Option<(ConnectionCipherTriplet, [u8; 64], u64)> {
+    use crate::pq_wire::{FragmentOutcome, PqReply};
+    let (_, PqReply::ServerHello(_)) = crate::pq_wire::classify_reply(datagram)? else {
+        return None;
+    };
+    let attempt = migration.attempt.as_mut()?;
+    if attempt.flight.on_datagram(datagram) != FragmentOutcome::Complete {
+        return None;
+    }
+    let result = attempt
+        .initiator
+        .take()
+        .expect("initiator present until completion")
+        .read_message_2(attempt.flight.server_hello().unwrap());
+    match result {
+        Ok((established, choice)) => {
+            migration.attempt = None;
+            let mut hash = [0u8; 64];
+            hash[..32].copy_from_slice(&established.handshake_hash);
+            Some((
+                ConnectionCipherTriplet::new_from_old_init_only(established.transport),
+                hash,
+                load_u64(&choice),
+            ))
+        }
+        Err((back, _)) => {
+            attempt.initiator = Some(back);
+            attempt.flight = crate::pq_wire::InitiatorFlight::new(
+                attempt.hs_id,
+                peer_prefix,
+                &attempt.body,
+                now,
+                attempt.deadline_ns,
+            );
+            attempt.wake_ns = 0;
+            None
+        }
+    }
 }
 // Keep the original ciphertext intact and reconstruct independently for each association.
 fn open_live_packet(
@@ -5745,19 +5964,52 @@ fn open_live_packet(
     packet: &[u8],
     out: &mut [u8],
     now: u64,
-) -> Result<(u64, usize), noise::Error> {
+) -> Result<(u64, usize, bool), noise::Error> {
     let wire = load_u32(&packet[2..6]);
     let ack = packet.len() == CONNECTED_HEADER_SIZE + crate::ack::ACK_PAYLOAD_LEN + 16;
     let nonce = state.receive_sequences.compact_candidate(wire, ack);
-    let n = state.cipher.as_mut().ok_or(noise::Error::Decrypt)?.open(
+    let result = state.cipher.as_mut().ok_or(noise::Error::Decrypt)?.open(
         nonce,
         wire >> 31,
         &packet[..CONNECTED_HEADER_SIZE],
         &packet[CONNECTED_HEADER_SIZE..],
         out,
         now,
-    )?;
-    Ok((nonce, n))
+    );
+    if state.migrated_from.is_none() {
+        return result.map(|n| (nonce, n, false));
+    }
+    if state.migrated_from.as_ref().is_some_and(|m| now > m.until_ns) {
+        // Dropping the triplet erases its keys.
+        state.migrated_from = None;
+        return result.map(|n| (nonce, n, false));
+    }
+    let migrated = state.migrated_from.as_mut().unwrap();
+    let space = crate::sequence::is_ack_space(nonce) as usize;
+    let counter = nonce & !crate::sequence::ACK_SPACE;
+    match result {
+        Ok(n) => {
+            let min = &mut migrated.new_min[space];
+            *min = Some(min.unwrap_or(counter).min(counter));
+            Ok((nonce, n, false))
+        }
+        // Pre-migration keys: one more AEAD trial at most, and only below the first
+        // counter the new keys authenticated (the sender switched keys at one nonce).
+        Err(e) => {
+            if migrated.new_min[space].is_some_and(|min| counter >= min) {
+                return Err(e);
+            }
+            let n = migrated.cipher.open_retired(
+                nonce,
+                wire >> 31,
+                &packet[..CONNECTED_HEADER_SIZE],
+                &packet[CONNECTED_HEADER_SIZE..],
+                out,
+                now,
+            )?;
+            Ok((nonce, n, true))
+        }
+    }
 }
 #[derive(Debug, Clone)]
 pub struct ConnectionCipherTriplet {
@@ -5929,6 +6181,46 @@ impl ConnectionCipherTriplet {
         self.record_incoming(space, counter, false);
         Ok(n)
     }
+    /// Receive under keys retired by a self-migration (§3.6): a single AEAD trial with
+    /// the key of the packet's phase (current, or a still-retained previous epoch);
+    /// never the prederived next key, so retired keys never ratchet forward.
+    fn open_retired(
+        &mut self,
+        nonce: u64,
+        phase: u32,
+        header: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+        now: u64,
+    ) -> Result<usize, noise::Error> {
+        self.expire_previous(now);
+        let space = crate::sequence::is_ack_space(nonce) as usize;
+        let counter = nonce & !crate::sequence::ACK_SPACE;
+        if counter >= crate::sequence::ACK_SPACE - 1 || phase > 1 {
+            return Err(noise::Error::Decrypt);
+        }
+        if phase == self.incoming_epoch & 1 {
+            if self.incoming_older_max[space].is_some_and(|floor| counter <= floor) {
+                return Err(noise::Error::Decrypt);
+            }
+            let n = self
+                .current
+                .read_message_with_additional_data(nonce, header, ciphertext, out)?;
+            self.record_incoming(space, counter, false);
+            return Ok(n);
+        }
+        if now <= self.previous_until_ns
+            && self.incoming_previous_floor[space].is_none_or(|floor| counter > floor)
+            && self.incoming_current_min[space].is_none_or(|min| counter < min)
+        {
+            if let Some(old) = &self.old {
+                let n = old.read_message_with_additional_data(nonce, header, ciphertext, out)?;
+                self.record_incoming(space, counter, true);
+                return Ok(n);
+            }
+        }
+        Err(noise::Error::Decrypt)
+    }
 }
 impl Drop for ConnectionCipherTriplet {
     fn drop(&mut self) {
@@ -6021,6 +6313,10 @@ impl ConnectedSendKind {
 pub struct ConnectionStateConnected {
     target_state: crate::target_validation::RiskState,
     pub cipher: Option<ConnectionCipherTriplet>,
+    /// Receive-only keys from before the last self-migration (§3.6), ≤ MIGRATED_KEY_NS.
+    pub migrated_from: Option<Box<MigratedKeys>>,
+    /// Self-migration schedule; Some only on the initiator of a PQ association.
+    pub pq_migration: Option<Box<PqMigration>>,
     pub magic1: u64,
     pub magic2: u64,
     pub send_sequence_number: u64,
@@ -6285,6 +6581,8 @@ pub fn new_connection_state_connected(
     ConnectionState::Connected(ConnectionStateConnected {
         target_state: Default::default(),
         cipher,
+        migrated_from: None,
+        pq_migration: None,
         magic1,
         magic2,
         send_sequence_number: 0,
@@ -7219,7 +7517,11 @@ fn pq_client_hello(
     let peer_id = *responder.peer().id();
     // Same offer/choice semantics as IK's magic2 block: the 257-byte offer is the IK
     // client block, the 8-byte choice the little-endian chosen magic2.
-    let Some(chosen_magic2) = negotiate_magic2_with_protocols(responder.offer(), application_protocols)
+    // Offer byte 0 bit 7 marks a self-migration (§3.6); strip it before negotiating.
+    let mut offer = *responder.offer();
+    let migration = offer[0] & PQ_OFFER_MIGRATE != 0;
+    offer[0] &= !PQ_OFFER_MIGRATE;
+    let Some(chosen_magic2) = negotiate_magic2_with_protocols(&offer, application_protocols)
     else {
         pq_pump.responder.reject(&flight);
         return;
@@ -7236,6 +7538,8 @@ fn pq_client_hello(
                 && existing.other_transport_identity[..] == peer_id[..] =>
         {
             match existing.connection_state {
+                // A migration is only valid for the live association it rekeys.
+                _ if migration && !existing.is_connected() => false,
                 ConnectionState::Connected(_) => existing.prepare_pq_replacement(
                     responder,
                     digest,
@@ -7248,6 +7552,7 @@ fn pq_client_hello(
                     cx.max_message_size,
                     cx.send_queue_count,
                     cx.send_buffer_params,
+                    migration,
                 ),
                 ConnectionState::SendingClientHelloPq(_) => {
                     // Simultaneous initiation: the side with the smaller 32-byte id
@@ -7278,6 +7583,7 @@ fn pq_client_hello(
             }
         }
         Some(_) => false,
+        None if migration => false,
         None => 'new: {
             if is_waiting(&connection_key) {
                 break 'new false;
@@ -9067,6 +9373,10 @@ pub(crate) fn new_reference_pump_with_options(
         let mut replacement_work = ReplacementRate::default();
         let mut replacement_responses = ReplacementRate::default();
         let mut pq_pump = PqPump::new(&pq_options, monotonic_clock_ns());
+        let pq_migration_interval_ns =
+            u64::try_from(pq_options.self_migration_interval.as_nanos()).unwrap_or(u64::MAX).max(1);
+        let pq_migration_timeout_ns =
+            u64::try_from(pq_options.self_migration_timeout.as_nanos()).unwrap_or(u64::MAX).max(1);
         // Pumps without a pqIK3 keypair never classify PQ selectors: their receive
         // path stays byte-for-byte the IK/plaintext one.
         let has_pq = my_keypairs.iter().any(|kp| kp.pq.is_some());
@@ -9991,7 +10301,17 @@ pub(crate) fn new_reference_pump_with_options(
                                             &mut packet_memory_recv[..],
                                             timestamp_ns,
                                         ) {
-                                            Ok(opened) => preopened = Some(opened),
+                                            Ok((nonce, n, retired)) => {
+                                                if retired {
+                                                    if let Some(n) = thread_inner.native.get() {
+                                                        n.counters.pq_migrated_key_packets.fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                }
+                                                preopened = Some((nonce, n));
+                                            }
                                             Err(_) => {
                                                 if existing_connection
                                                     .replacement
@@ -10004,6 +10324,100 @@ pub(crate) fn new_reference_pump_with_options(
                                                 }
                                                 let Some(candidate) =
                                                     existing_connection.replacement.as_mut()
+                                                else {
+                                                    // Initiator mid self-migration (§3.6): ServerHello
+                                                    // fragments for the live association.
+                                                    let Some(migration) = live.pq_migration.as_deref_mut()
+                                                    else {
+                                                        break 'conn;
+                                                    };
+                                                    let Some((new_cipher, hash, magic2)) = pq_migration_reply(
+                                                        migration,
+                                                        &packet_memory_encrypted[..buf_len],
+                                                        connection_key.key_15_bits,
+                                                        timestamp_ns,
+                                                    ) else {
+                                                        break 'conn;
+                                                    };
+                                                    let n = thread_inner.native.get();
+                                                    if magic2 != live.magic2 {
+                                                        // The responder must keep the application; keep
+                                                        // the old keys and retry at the next interval.
+                                                        if let Some(n) = n {
+                                                            n.counters.pq_migration_failures.fetch_add(
+                                                                1,
+                                                                std::sync::atomic::Ordering::Relaxed,
+                                                            );
+                                                        }
+                                                        break 'conn;
+                                                    }
+                                                    migration.count += 1;
+                                                    migration.due_ns =
+                                                        timestamp_ns.saturating_add(pq_migration_interval_ns);
+                                                    migrate_keys(live, new_cipher, None, timestamp_ns);
+                                                    // The next send pass emits a keepalive under the new
+                                                    // keys: the responder's confirmation (§3.6).
+                                                    live.last_sent_data_packet = 0;
+                                                    existing_connection.handshake_hash = hash;
+                                                    if let Some(h) = ring_state.peers.get_mut(&connection_key) {
+                                                        *h = hash;
+                                                    }
+                                                    if let Some(n) = n {
+                                                        n.counters
+                                                            .pq_migrations
+                                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    }
+                                                    break 'conn;
+                                                };
+                                                let wire = load_u32(&packet_memory_encrypted[2..6]);
+                                                let ack = buf_len
+                                                    == CONNECTED_HEADER_SIZE
+                                                        + crate::ack::ACK_PAYLOAD_LEN
+                                                        + 16;
+                                                if let ConnectionState::SendingServerHello {
+                                                    cipher,
+                                                    pq: Some(pq_server),
+                                                    ..
+                                                } = &mut candidate.connection_state
+                                                {
+                                                  if pq_server.migration {
+                                                    // Self-migration confirmation (§3.6): the first packet
+                                                    // that authenticates under the new keys and not the
+                                                    // old. Counters continue, so the live association's
+                                                    // nonce reconstruction applies. Swap keys in place;
+                                                    // no lifecycle event, nothing else changes.
+                                                    let nonce = live.receive_sequences.compact_candidate(wire, ack);
+                                                    let Ok(n) = cipher.open(
+                                                        nonce,
+                                                        wire >> 31,
+                                                        &packet_memory_encrypted[..CONNECTED_HEADER_SIZE],
+                                                        &packet_memory_encrypted[CONNECTED_HEADER_SIZE..buf_len],
+                                                        &mut packet_memory_recv[..],
+                                                        timestamp_ns,
+                                                    ) else {
+                                                        break 'conn;
+                                                    };
+                                                    pq_pump.responder.confirm(&pq_server.flight);
+                                                    pq_pump.key_cache.put(pq_server.peer.id(), pq_server.peer.blob());
+                                                    let new_cipher = cipher.clone();
+                                                    let hash = candidate.handshake_hash;
+                                                    existing_connection.peer_hello_digest = candidate.peer_hello_digest;
+                                                    existing_connection.replacement = None;
+                                                    migrate_keys(live, new_cipher, Some(nonce), timestamp_ns);
+                                                    existing_connection.handshake_hash = hash;
+                                                    if let Some(h) = ring_state.peers.get_mut(&connection_key) {
+                                                        *h = hash;
+                                                    }
+                                                    if let Some(c) = thread_inner.native.get() {
+                                                        c.counters
+                                                            .pq_migrations
+                                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                    }
+                                                    preopened = Some((nonce, n));
+                                                  }
+                                                }
+                                                if preopened.is_none() {
+                                                let Some(candidate) = existing_connection.replacement.as_mut()
                                                 else {
                                                     break 'conn;
                                                 };
@@ -10078,6 +10492,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 *existing_connection = *replacement;
                                                 receive_queue.discard_peer(connection_key);
                                                 preopened = Some((nonce, n));
+                                                }
                                             }
                                         }
                                     }
@@ -10229,10 +10644,10 @@ pub(crate) fn new_reference_pump_with_options(
                                                 if flight.on_datagram(datagram) != FragmentOutcome::Complete {
                                                     break 'conn;
                                                 }
-                                                let result = initiator
-                                                    .take()
-                                                    .expect("initiator present until completion")
-                                                    .read_message_2(flight.server_hello().unwrap());
+                                                let taken =
+                                                    initiator.take().expect("initiator present until completion");
+                                                let peer_keys = taken.remote().clone();
+                                                let result = taken.read_message_2(flight.server_hello().unwrap());
                                                 let (established, choice) = match result {
                                                     Ok(ok) => ok,
                                                     Err((back, _)) => {
@@ -10285,6 +10700,11 @@ pub(crate) fn new_reference_pump_with_options(
                                                             established.transport,
                                                         ),
                                                     );
+                                                    // Only the initiator redials for self-migration (§3.6).
+                                                    state.pq_migration = Some(Box::new(PqMigration::new(
+                                                        peer_keys,
+                                                        timestamp_ns.saturating_add(pq_migration_interval_ns),
+                                                    )));
                                                 }
                                                 // Connected with last_sent_data_packet unset: the next
                                                 // send pass emits a keepalive at the initial TU, the
@@ -11575,6 +11995,54 @@ pub(crate) fn new_reference_pump_with_options(
                                 )
                             },
                         );
+                        if let ConnectionState::Connected(state) =
+                            &mut connection_tracking_data.connection_state
+                        {
+                            // Hourly self-migration (§3.6): only the PQ initiator holds a
+                            // schedule; it redials from this association's own socket.
+                            if let (Some(migration), Some(me), Ok(peer_id)) = (
+                                state.pq_migration.as_deref_mut(),
+                                &connection_tracking_data.my_transport_identity_keypair.pq,
+                                <[u8; crate::pq_wire::ID_LEN]>::try_from(
+                                    &connection_tracking_data.other_transport_identity[..],
+                                ),
+                            ) {
+                                let (ip, port) = (
+                                    connection_tracking_data.other_ip,
+                                    connection_tracking_data.other_port,
+                                );
+                                let outcome = service_pq_migration(
+                                    migration,
+                                    me,
+                                    crate::pq_wire::sender_prefix_for(&peer_id),
+                                    &application_protocols,
+                                    current_time_now_ns,
+                                    pq_migration_interval_ns,
+                                    pq_migration_timeout_ns,
+                                    |d| {
+                                        udp_send_from(socket, source, ip, port, d, Dscp::Af21, false);
+                                    },
+                                );
+                                if let Some(n) = thread_inner.native.get() {
+                                    let counter = match outcome {
+                                        PqMigrationService::Idle => None,
+                                        PqMigrationService::Started => Some(&n.counters.pq_migrations_started),
+                                        PqMigrationService::Failed => Some(&n.counters.pq_migration_failures),
+                                    };
+                                    if let Some(counter) = counter {
+                                        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            if state
+                                .migrated_from
+                                .as_ref()
+                                .is_some_and(|m| current_time_now_ns > m.until_ns)
+                            {
+                                // Erase the pre-migration keys (Drop zeroes them).
+                                state.migrated_from = None;
+                            }
+                        }
                         let connection_key = &connection_key;
                         let mut pq_connect_failure = None;
                         let keep = (|| {
@@ -12467,6 +12935,12 @@ pub(crate) fn new_reference_pump_with_options(
                             }
                             match &conn.connection_state {
                                 ConnectionState::Connected(c) => {
+                                    if let Some(m) = &c.pq_migration {
+                                        include(m.wake_ns());
+                                    }
+                                    if let Some(m) = &c.migrated_from {
+                                        include(m.until_ns.saturating_add(1));
+                                    }
                                     // Held at the pool window's gate: its unsent data is
                                     // served again at once (the budget is recomputed every
                                     // pass), not at the active-retry poll.

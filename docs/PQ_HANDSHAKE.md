@@ -369,6 +369,41 @@ the new keys. This extends PROTOCOL.md's confirmed parallel replacement:
 - Cost: one handshake per hour per connection, ~25 KB each way (up to ~75 KB if
   all three copies run).
 
+**Implementation rules (src/stp.rs).**
+
+- *Migration vs restart replacement.* The offer (IK's 257-byte magic2 client
+  block) has no reserved bytes, but byte 0 is a count of at most 32, so bit 7
+  (`PQ_OFFER_MIGRATE` = 0x80) is free: a migration ClientHello sets it, the
+  responder strips it before negotiating. Flag set: valid only for a live,
+  Connected PQ association with the same local identity, peer `id`, selector and
+  application; otherwise no answer (no new association is ever created from a
+  migration hello, e.g. when the responder restarted). Flag clear: today's
+  restart replacement (discard + fresh association, Disconnected{Replaced} +
+  Connected). The flag sits inside the encrypted, authenticated offer and only
+  takes effect at confirmation, which proves possession of the new keys.
+- *Interval.* `PqOptions::self_migration_interval` (default 3600 s) is counted
+  from the switch (or from connect); an attempt that fails reschedules one
+  interval after its start. `PqOptions::self_migration_timeout` (default the
+  30 s connect timeout) bounds one attempt. The ClientHello uses the peer keys
+  of the original handshake (no KeyFetch) and the association's own socket.
+- *Swap.* Only `ConnectionStateConnected::cipher` (the key-epoch triplet) is
+  replaced by a fresh triplet (epoch 0, fresh 600 s clock), plus the
+  association's `handshake_hash` (and on the responder `peer_hello_digest`);
+  the application's connection keeps its ConnectionKey and gets no event. The
+  old triplet moves to `migrated_from`: receive-only, one AEAD trial with the
+  key of the packet's phase (current or a still-retained previous epoch, never
+  the next), only for counters below the first counter the new keys
+  authenticated in that space (the sender switches at one nonce), and erased
+  10 s after the switch. Since the new triplet is at epoch 0 for those 10 s it
+  needs one trial, so a packet still costs at most two.
+- *Responder confirmation.* The candidate is tried with the live association's
+  nonce reconstruction (counters continue). The initiator forces a keepalive
+  right after switching so confirmation does not wait for data.
+- A ServerHello choosing a different application, or a migration that does not
+  complete, keeps the old keys and counts as a failure. Counters:
+  `Stats::pq_migrations_started`, `pq_migrations`, `pq_migration_failures`,
+  `pq_migrated_key_packets`.
+
 Result: forward secrecy at 10-minute granularity from the key epochs, and
 backward secrecy at 1-hour granularity from self-migration, both resting on the
 triplet. A stolen static key still lets an active attacker impersonate its
