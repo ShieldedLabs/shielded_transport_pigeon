@@ -255,6 +255,11 @@ pub mod lockfree {
     pub enum ConnectFailure {
         TimedOut,
         InvalidAddress,
+        /// pqIK3 only: the peer's public key blob could not be obtained by KeyFetch
+        /// (no complete, id-matching response within the KeyFetch timeout,
+        /// docs/PQ_HANDSHAKE.md §4.2). The address's id is wrong, the peer is down,
+        /// or the response was lost.
+        KeyFetchFailed,
     }
     pub enum Event {
         Connected {

@@ -5346,6 +5346,139 @@ impl ReplacementRate {
         true
     }
 }
+pub use crate::pq_wire::KeyFetchLimits as PqKeyFetchLimits;
+/// pqIK3 configuration of a pump (docs/PQ_HANDSHAKE.md §3.5, §4).
+#[derive(Debug, Clone)]
+pub struct PqOptions {
+    /// LRU slots of the peer key cache (§4.1).
+    pub key_cache_slots: usize,
+    /// Byte limit of the responder's ClientHello reassembly table (§3.4); oldest evicted.
+    pub reassembly_bytes: usize,
+    /// KeyFetch response rate limits (§4.2).
+    pub key_fetch: PqKeyFetchLimits,
+    /// Responder handshakes (read_message_1 + write_message_2, about 1 ms of CPU each)
+    /// admitted per second pump-wide (§3.5 global work gate). Excess complete
+    /// ClientHellos are dropped unanswered; the initiator's whole-flight resend retries.
+    pub handshakes_per_second: u32,
+}
+impl Default for PqOptions {
+    fn default() -> Self {
+        Self {
+            key_cache_slots: crate::pq_wire::DEFAULT_KEY_CACHE_SLOTS,
+            reassembly_bytes: crate::pq_wire::DEFAULT_REASSEMBLY_LIMIT_BYTES,
+            key_fetch: PqKeyFetchLimits::default(),
+            handshakes_per_second: 256,
+        }
+    }
+}
+/// Responder state of a pqIK3 SendingServerHello entry or replacement candidate. The
+/// ServerHello flight itself is paced by `pq_wire::Responder` (the stp retry timer is
+/// disabled with `last_sent_time_ns = u64::MAX`); the body is kept so a complete
+/// re-sent ClientHello that arrives after the pq_wire record expired is answered again
+/// instead of being redone.
+pub struct PqServerHelloState {
+    flight: crate::pq_wire::FlightKey,
+    body: Box<[u8; crate::pq_wire::SERVER_HELLO_BODY_LEN]>,
+    peer: std::sync::Arc<crate::pq3::PeerPublicKeys>,
+}
+impl std::fmt::Debug for PqServerHelloState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PqServerHelloState {{ flight: {:?} }}", self.flight)
+    }
+}
+/// Initiator state of a pqIK3 connection attempt before keys are installed.
+pub struct PqInitiating {
+    phase: PqPhase,
+    /// When the send pass must service this entry next (pump deadline aggregation).
+    wake_ns: u64,
+}
+enum PqPhase {
+    /// Created by `connect_to_endpoint_with_protocols`; the next send pass consults the
+    /// key cache and starts KeyFetch or the ClientHello flight.
+    Start,
+    FetchingKey {
+        client: crate::pq_wire::KeyFetchClient,
+        /// The single KeyFetchRequest datagram until it has been sent.
+        request: Option<Box<crate::pq_wire::Datagram>>,
+    },
+    Hello {
+        /// None only transiently while read_message_2 runs.
+        initiator: Option<crate::pq3::Initiator>,
+        flight: crate::pq_wire::InitiatorFlight,
+        hs_id: crate::pq_wire::HsId,
+        /// Kept to restart the flight if a reassembled ServerHello fails to decrypt.
+        body: Box<[u8; crate::pq_wire::CLIENT_HELLO_BODY_LEN]>,
+    },
+}
+impl std::fmt::Debug for PqInitiating {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let phase = match self.phase {
+            PqPhase::Start => "Start",
+            PqPhase::FetchingKey { .. } => "FetchingKey",
+            PqPhase::Hello { .. } => "Hello",
+        };
+        write!(f, "PqInitiating {{ phase: {phase}, wake_ns: {} }}", self.wake_ns)
+    }
+}
+/// Pump-wide pqIK3 state: responder reassembly/flights, KeyFetch server, key cache and
+/// the global handshake work gate.
+struct PqPump {
+    responder: crate::pq_wire::Responder,
+    key_fetch_server: crate::pq_wire::KeyFetchServer,
+    key_cache: crate::pq_wire::KeyCache,
+    handshakes_per_second: u32,
+    work_start: u64,
+    work_used: u32,
+    /// Earliest time `responder`/`key_fetch_server` must be polled; u64::MAX when idle.
+    wake_ns: u64,    /// Local address each PQ request arrived at, keyed by remote (ip, port); cleared
+    /// whenever both pq_wire senders are idle, and capped at PQ_REPLY_SOURCES_MAX.
+    reply_sources: HashMap<(Ipv6Addr, u16), PacketDestination>,
+}
+const PQ_REPLY_SOURCES_MAX: usize = 65536;
+impl PqPump {
+    fn new(options: &PqOptions, now: u64) -> Self {
+        Self {
+            responder: crate::pq_wire::Responder::new(crate::pq_wire::ResponderConfig {
+                max_bytes: options.reassembly_bytes,
+                ..Default::default()
+            }),
+            key_fetch_server: crate::pq_wire::KeyFetchServer::new(options.key_fetch.clone(), now),
+            key_cache: crate::pq_wire::KeyCache::new(options.key_cache_slots),
+            handshakes_per_second: options.handshakes_per_second,
+            work_start: now,
+            work_used: 0,
+            wake_ns: u64::MAX,
+            reply_sources: HashMap::new(),
+        }
+    }
+    /// Global responder work gate (§3.5): one admission per handshake attempt.
+    fn admit_work(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.work_start) >= 1_000_000_000 {
+            self.work_start = now;
+            self.work_used = 0;
+        }
+        if self.work_used >= self.handshakes_per_second {
+            return false;
+        }
+        self.work_used += 1;
+        true
+    }
+    /// Remember where a request from (ip, port) arrived and schedule an immediate poll.
+    fn note_reply(&mut self, ip: Ipv6Addr, port: u16, destination: PacketDestination) {
+        if self.reply_sources.len() >= PQ_REPLY_SOURCES_MAX {
+            self.reply_sources.clear();
+        }
+        self.reply_sources.insert((ip, port), destination);
+        self.wake_ns = 0;
+    }
+    /// Parsed keys of a cached peer (cache hit touches the LRU entry).
+    fn cached_peer(&mut self, id: &[u8; 32]) -> Option<std::sync::Arc<crate::pq3::PeerPublicKeys>> {
+        let blob = self.key_cache.get(id)?;
+        crate::pq3::PeerPublicKeys::from_blob_with_id(blob, id)
+            .ok()
+            .map(std::sync::Arc::new)
+    }
+}
 impl ConnectionTrackingData {
     fn replacement_expired(&self, now: u64) -> bool {
         now.saturating_sub(self.creation_time_ns) > REPLACEMENT_LIFETIME_NS
@@ -5455,7 +5588,100 @@ impl ConnectionTrackingData {
         let cipher = ConnectionCipherTriplet::new_from_old_init_only(
             handshake.into_stateless_transport_mode().unwrap(),
         );
-        self.replacement = Some(Box::new(Self {
+        let connection_state = ConnectionState::SendingServerHello {
+            cipher,
+            magic1: live.magic1,
+            magic2,
+            last_sent_time_ns: 0,
+            hello_packet_payload,
+            pq: None,
+        };
+        self.replacement = Some(self.server_candidate(
+            connection_state,
+            handshake_hash,
+            digest,
+            receive_reservation,
+            now,
+            budget,
+            connection_receive_limit,
+            max_message_size,
+            send_queue_count,
+            send_buffer_params,
+        ));
+    }
+    /// pqIK3 counterpart of `prepare_replacement` (same preconditions and candidate
+    /// lifecycle): answer a complete ClientHello from the live peer's identity with a
+    /// paced ServerHello flight. The live association keeps running until the candidate's
+    /// first AEAD-valid packet. Returns false if no candidate was created.
+    fn prepare_pq_replacement(
+        &mut self,
+        responder: crate::pq3::Responder,
+        digest: [u8; 32],
+        magic2: u64,
+        flight: &crate::pq_wire::FlightKey,
+        wire: &mut crate::pq_wire::Responder,
+        now: u64,
+        budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
+        connection_receive_limit: usize,
+        max_message_size: usize,
+        send_queue_count: usize,
+        send_buffer_params: (u32, u32, u32),
+    ) -> bool {
+        let ConnectionState::Connected(live) = &self.connection_state else {
+            return false;
+        };
+        if live.cipher.is_none()
+            || live.magic2 != magic2
+            || self.replacement.is_some()
+            || self.peer_hello_digest == Some(digest)
+        {
+            return false;
+        }
+        let magic1 = live.magic1;
+        let Some(receive_reservation) = budget.reserve(RECEIVE_CONNECTION_BYTES) else {
+            return false;
+        };
+        let Some((cipher, handshake_hash, pq)) =
+            pq_answer(responder, magic2, flight, self.two_byte_send_prefix, wire, now)
+        else {
+            return false;
+        };
+        let connection_state = ConnectionState::SendingServerHello {
+            cipher,
+            magic1,
+            magic2,
+            last_sent_time_ns: u64::MAX,
+            hello_packet_payload: Vec::new(),
+            pq: Some(pq),
+        };
+        self.replacement = Some(self.server_candidate(
+            connection_state,
+            handshake_hash,
+            digest,
+            receive_reservation,
+            now,
+            budget,
+            connection_receive_limit,
+            max_message_size,
+            send_queue_count,
+            send_buffer_params,
+        ));
+        true
+    }
+    fn server_candidate(
+        &self,
+        connection_state: ConnectionState,
+        handshake_hash: [u8; 64],
+        digest: [u8; 32],
+        receive_reservation: crate::receive_memory::Reservation,
+        now: u64,
+        budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
+        connection_receive_limit: usize,
+        max_message_size: usize,
+        send_queue_count: usize,
+        send_buffer_params: (u32, u32, u32),
+    ) -> Box<Self> {
+        Box::new(Self {
             replacement: None,
             peer_hello_digest: Some(digest),
             last_hello_work_ns: 0,
@@ -5473,20 +5699,45 @@ impl ConnectionTrackingData {
             other_ip: self.other_ip,
             other_port: self.other_port,
             other_transport_identity: self.other_transport_identity.clone(),
-            connection_state: ConnectionState::SendingServerHello {
-                cipher,
-                magic1: live.magic1,
-                magic2,
-                last_sent_time_ns: 0,
-                hello_packet_payload,
-            },
+            connection_state,
             handshake_hash,
             unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
             unreliable_fec: FecRecvSlot::new_ring(1024),
-        }));
+        })
     }
+}
+/// pqIK3 responder: write_message_2 with the chosen application protocol and start the
+/// paced ServerHello flight (docs/PQ_HANDSHAKE.md §3.3). Returns the transport cipher
+/// (single REKEY applied, as IK), the BLAKE3 handshake hash zero-padded to 64 bytes,
+/// and the state needed to confirm or re-answer; None if the flight could not start.
+fn pq_answer(
+    responder: crate::pq3::Responder,
+    magic2: u64,
+    flight: &crate::pq_wire::FlightKey,
+    my_prefix: u16,
+    wire: &mut crate::pq_wire::Responder,
+    now: u64,
+) -> Option<(ConnectionCipherTriplet, [u8; 64], Box<PqServerHelloState>)> {
+    let peer = responder.peer().clone();
+    let mut body = Box::new([0u8; crate::pq_wire::SERVER_HELLO_BODY_LEN]);
+    let established =
+        responder.write_message_2(&magic2.to_le_bytes(), &mut crate::random::rng(), &mut body);
+    if !wire.start_reply(now, flight, my_prefix, &body) {
+        return None;
+    }
+    let mut handshake_hash = [0u8; 64];
+    handshake_hash[..32].copy_from_slice(&established.handshake_hash);
+    Some((
+        ConnectionCipherTriplet::new_from_old_init_only(established.transport),
+        handshake_hash,
+        Box::new(PqServerHelloState {
+            flight: *flight,
+            body,
+            peer,
+        }),
+    ))
 }
 // Keep the original ciphertext intact and reconstruct independently for each association.
 fn open_live_packet(
@@ -5743,7 +5994,12 @@ pub enum ConnectionState {
         magic2: u64,
         last_sent_time_ns: u64,
         hello_packet_payload: Vec<u8>,
+        /// pqIK3 responder: the paced ServerHello flight. Then `hello_packet_payload`
+        /// is empty and `last_sent_time_ns` is u64::MAX (no stp-level retry).
+        pq: Option<Box<PqServerHelloState>>,
     },
+    /// pqIK3 initiator before its keys are installed: KeyFetch, then the ClientHello flight.
+    SendingClientHelloPq(Box<PqInitiating>),
     Connected(ConnectionStateConnected),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6753,6 +7009,7 @@ pub fn connection_state_string(state: &ConnectionState) -> &'static str {
         ConnectionState::SendingClientHello { .. } => "SendingClientHello",
         ConnectionState::SendingServerHelloPlaintext { .. } => "SendingServerHelloPlaintext",
         ConnectionState::SendingServerHello { .. } => "SendingServerHello",
+        ConnectionState::SendingClientHelloPq(_) => "SendingClientHelloPq",
         ConnectionState::Connected(_) => "Connected",
     }
 }
@@ -6790,11 +7047,23 @@ fn connect_to_endpoint_with_protocols(
     application_protocols: &[u64],
 ) {
     let magic2_block = build_magic2_client_block_with_protocols(application_protocols);
+    if my_connect_keypair.magic1 == CONNECT_MAGIC1_PQ3
+        && (endpoint.key.len() != crate::pq_wire::ID_LEN || my_connect_keypair.pq.is_none())
+    {
+        return;
+    }
     let Some(receive_reservation) = budget.reserve(RECEIVE_CONNECTION_BYTES) else {
         return;
     };
     assert!(my_connect_keypair.magic1 == endpoint.magic1);
-    let connection_state = if my_connect_keypair.magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
+    let connection_state = if my_connect_keypair.magic1 == CONNECT_MAGIC1_PQ3 {
+        // Key cache lookup, KeyFetch and the ClientHello flight run in the send pass
+        // (service_pq_initiator), which owns the key cache and the pump clock.
+        ConnectionState::SendingClientHelloPq(Box::new(PqInitiating {
+            phase: PqPhase::Start,
+            wake_ns: 0,
+        }))
+    } else if my_connect_keypair.magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
         let mut hello_packet_payload = vec![0u8; 6 + 32 + MAGIC2_BLOCK_SIZE];
         store_u48(&mut hello_packet_payload[0..6], my_connect_keypair.magic1);
         assert_eq!(my_connect_keypair.public.len(), 32);
@@ -6854,6 +7123,323 @@ fn connect_to_endpoint_with_protocols(
             unreliable_fec: FecRecvSlot::new_ring(1024),
         },
     );
+}
+/// Receive-path context for `pq_client_hello`.
+struct PqHelloContext<'a> {
+    now: u64,
+    ip: Ipv6Addr,
+    port: u16,
+    destination: PacketDestination,
+    budget: &'a std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
+    connection_receive_limit: usize,
+    max_message_size: usize,
+    send_queue_count: usize,
+    send_buffer_params: (u32, u32, u32),
+}
+/// Responder path of one pqIK3 ClientHello fragment (docs/PQ_HANDSHAKE.md §3.3–§3.5):
+/// reassembly; on a complete ClientHello digest dedupe, the work gates, read_message_1,
+/// application-protocol negotiation, write_message_2 and the paced ServerHello flight.
+/// The resulting entry (new, simultaneous-initiation responder, or replacement
+/// candidate) is SendingServerHello until the first AEAD-valid transport packet: no
+/// identity is reported and no data delivered before that confirmation.
+fn pq_client_hello(
+    pq_pump: &mut PqPump,
+    connections_map: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
+    my_keypairs: &[IdentityKeyPair],
+    application_protocols: &[u64],
+    replacement_work: &mut ReplacementRate,
+    is_waiting: impl Fn(&ConnectionKey) -> bool,
+    cx: PqHelloContext,
+    datagram: &[u8],
+) {
+    use crate::pq_wire::ClientHelloEvent;
+    let now = cx.now;
+    let (flight, body) = match pq_pump.responder.on_client_hello(now, cx.ip, cx.port, datagram) {
+        // A fragment of an already-answered ClientHello re-arms its ServerHello flight
+        // within the per-hs_id budget: poll soon.
+        ClientHelloEvent::Answered => {
+            pq_pump.note_reply(cx.ip, cx.port, cx.destination);
+            return;
+        }
+        ClientHelloEvent::Complete { key, body, .. } => (key, body),
+        _ => return,
+    };
+    let digest = *blake3::hash(&body[..]).as_bytes();
+    // Delayed-duplicate dedupe: a ClientHello some entry already processed is never
+    // processed again. If its answer is still unconfirmed (the pq_wire record expired
+    // under a whole-flight resend), re-send the kept ServerHello instead.
+    if let Some(conn) = connections_map.values_mut().find(|c| {
+        c.peer_hello_digest == Some(digest)
+            || c.replacement.as_ref().is_some_and(|r| r.peer_hello_digest == Some(digest))
+    }) {
+        let prefix = conn.two_byte_send_prefix;
+        let state = if conn.peer_hello_digest == Some(digest) {
+            &mut conn.connection_state
+        } else {
+            &mut conn.replacement.as_mut().unwrap().connection_state
+        };
+        if let ConnectionState::SendingServerHello { pq: Some(answer), .. } = state {
+            if pq_pump.responder.start_reply(now, &flight, prefix, &answer.body) {
+                answer.flight = flight;
+                pq_pump.note_reply(cx.ip, cx.port, cx.destination);
+                return;
+            }
+        }
+        pq_pump.responder.reject(&flight);
+        return;
+    }
+    // Work gates before any public-key operation (§3.5): the IK candidate gate for live
+    // PQ associations from this source, then the pump-wide handshake rate.
+    let candidate_count = connections_map
+        .values()
+        .filter(|c| c.replacement.is_some())
+        .count();
+    let mut blocked = false;
+    for c in connections_map.values_mut().filter(|c| {
+        c.is_connected()
+            && c.other_ip == cx.ip
+            && c.other_port == cx.port
+            && c.my_transport_identity_keypair.pq.is_some()
+    }) {
+        blocked |= !c.admit_replacement_work(digest, candidate_count, now, replacement_work);
+    }
+    if blocked || !pq_pump.admit_work(now) {
+        pq_pump.responder.reject(&flight);
+        return;
+    }
+    let Some((my_kp, responder)) = my_keypairs.iter().find_map(|kp| {
+        let pq = kp.pq.as_ref()?;
+        crate::pq3::Responder::read_message_1(&pq.0, &body[..])
+            .ok()
+            .map(|r| (kp, r))
+    }) else {
+        pq_pump.responder.reject(&flight);
+        return;
+    };
+    let peer_id = *responder.peer().id();
+    // Same offer/choice semantics as IK's magic2 block: the 257-byte offer is the IK
+    // client block, the 8-byte choice the little-endian chosen magic2.
+    let Some(chosen_magic2) = negotiate_magic2_with_protocols(responder.offer(), application_protocols)
+    else {
+        pq_pump.responder.reject(&flight);
+        return;
+    };
+    let connection_key = ConnectionKey {
+        ip: cx.ip,
+        port: cx.port,
+        key_15_bits: crate::pq_wire::sender_prefix_for(&peer_id),
+    };
+    let my_prefix = load_u16(&my_kp.public[0..2]) << 1;
+    let answered = match connections_map.get_mut(&connection_key) {
+        Some(existing)
+            if existing.my_transport_identity_keypair == *my_kp
+                && existing.other_transport_identity[..] == peer_id[..] =>
+        {
+            match existing.connection_state {
+                ConnectionState::Connected(_) => existing.prepare_pq_replacement(
+                    responder,
+                    digest,
+                    chosen_magic2,
+                    &flight,
+                    &mut pq_pump.responder,
+                    now,
+                    cx.budget,
+                    cx.connection_receive_limit,
+                    cx.max_message_size,
+                    cx.send_queue_count,
+                    cx.send_buffer_params,
+                ),
+                ConnectionState::SendingClientHelloPq(_) => {
+                    // Simultaneous initiation: the side with the smaller 32-byte id
+                    // becomes the responder, as IK compares static keys.
+                    existing.peer_hello_digest = Some(digest);
+                    if peer_id[..] < my_kp.public[..] {
+                        match pq_answer(responder, chosen_magic2, &flight, my_prefix, &mut pq_pump.responder, now) {
+                            Some((cipher, handshake_hash, answer)) => {
+                                existing.handshake_hash = handshake_hash;
+                                existing.connection_state = ConnectionState::SendingServerHello {
+                                    cipher,
+                                    magic1: CONNECT_MAGIC1_PQ3,
+                                    magic2: chosen_magic2,
+                                    last_sent_time_ns: u64::MAX,
+                                    hello_packet_payload: Vec::new(),
+                                    pq: Some(answer),
+                                };
+                                pin_source(existing, cx.destination);
+                                true
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        Some(_) => false,
+        None => 'new: {
+            if is_waiting(&connection_key) {
+                break 'new false;
+            }
+            let Some(receive_reservation) = cx.budget.reserve(RECEIVE_CONNECTION_BYTES) else {
+                break 'new false;
+            };
+            let Some((cipher, handshake_hash, answer)) =
+                pq_answer(responder, chosen_magic2, &flight, my_prefix, &mut pq_pump.responder, now)
+            else {
+                break 'new false;
+            };
+            connections_map.insert(
+                connection_key,
+                ConnectionTrackingData {
+                    replacement: None,
+                    peer_hello_digest: Some(digest),
+                    last_hello_work_ns: 0,
+                    receive_reservation,
+                    receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
+                        cx.budget,
+                        cx.connection_receive_limit,
+                    )
+                    .with_worker_limit(receive_worker_limit(cx.max_message_size, cx.send_queue_count)),
+                    creation_time_ns: now,
+                    my_ip: cx.destination.address,
+                    my_interface: cx.destination.interface,
+                    my_transport_identity_keypair: my_kp.clone(),
+                    two_byte_send_prefix: my_prefix,
+                    other_ip: cx.ip,
+                    other_port: cx.port,
+                    other_transport_identity: peer_id.to_vec(),
+                    connection_state: ConnectionState::SendingServerHello {
+                        cipher,
+                        magic1: CONNECT_MAGIC1_PQ3,
+                        magic2: chosen_magic2,
+                        last_sent_time_ns: u64::MAX,
+                        hello_packet_payload: Vec::new(),
+                        pq: Some(answer),
+                    },
+                    handshake_hash,
+                    unreliable_send_buffer: SendQueues::new(cx.send_queue_count, cx.send_buffer_params),
+                    receive_index: ReceiveIndex::default(),
+                    unreliable_reassembly: ReassemblySlot::new_ring(1024),
+                    unreliable_fec: FecRecvSlot::new_ring(1024),
+                },
+            );
+            true
+        }
+    };
+    if answered {
+        pq_pump.note_reply(cx.ip, cx.port, cx.destination);
+    } else {
+        // pq_answer already consumed a failed start_reply; reject is a no-op then.
+        pq_pump.responder.reject(&flight);
+    }
+}
+/// Outcome of servicing a pqIK3 initiator entry in the send pass.
+enum PqInitiatorService {
+    Keep,
+    TimedOut,
+    Failed(ConnectFailure),
+}
+/// Connect deadline of every handshake attempt (same 30 s as IK's retry lifetime).
+const PQ_CONNECT_TIMEOUT_NS: u64 = 30_000_000_000;
+/// Drive a pqIK3 initiator before keys are installed (docs/PQ_HANDSHAKE.md §3.2, §4):
+/// key cache lookup, the single KeyFetchRequest and its timeout, BLAKE3 id
+/// verification of the fetched blob, write_message_1 and the paced ClientHello flight
+/// with whole-flight resend until `deadline`. `send` transmits one datagram.
+fn service_pq_initiator(
+    attempt: &mut PqInitiating,
+    me: &PqIdentity,
+    peer_id: &[u8; crate::pq_wire::ID_LEN],
+    pq_pump: &mut PqPump,
+    now: u64,
+    deadline: u64,
+    application_protocols: &[u64],
+    mut send: impl FnMut(&[u8]),
+) -> PqInitiatorService {
+    use crate::pq_wire::{InitiatorStatus, KeyFetchStatus};
+    if now >= deadline {
+        return PqInitiatorService::TimedOut;
+    }
+    loop {
+        let peer = match &mut attempt.phase {
+            PqPhase::Start => match pq_pump.cached_peer(peer_id) {
+                Some(peer) => peer,
+                None => {
+                    let (client, request) = crate::pq_wire::KeyFetchClient::start(peer_id, now);
+                    attempt.phase = PqPhase::FetchingKey {
+                        client,
+                        request: Some(Box::new(request)),
+                    };
+                    continue;
+                }
+            },
+            PqPhase::FetchingKey { client, request } => {
+                if let Some(request) = request.take() {
+                    send(&request[..]);
+                }
+                match client.poll(now) {
+                    KeyFetchStatus::Pending { wake } => {
+                        attempt.wake_ns = wake.min(deadline);
+                        return PqInitiatorService::Keep;
+                    }
+                    KeyFetchStatus::Failed => {
+                        return PqInitiatorService::Failed(ConnectFailure::KeyFetchFailed);
+                    }
+                    KeyFetchStatus::Complete => {
+                        let blob = client.blob().expect("complete");
+                        // A blob whose BLAKE3 hash is not the addressed id is never
+                        // cached or used (§4.1); KeyFetch sends no second request.
+                        match crate::pq3::PeerPublicKeys::from_blob_with_id(blob, peer_id) {
+                            Ok(peer) => {
+                                pq_pump.key_cache.put(peer_id, blob);
+                                std::sync::Arc::new(peer)
+                            }
+                            Err(_) => {
+                                return PqInitiatorService::Failed(ConnectFailure::KeyFetchFailed)
+                            }
+                        }
+                    }
+                }
+            }
+            PqPhase::Hello { flight, .. } => {
+                return match flight.poll(now, |d| send(&d[..])) {
+                    InitiatorStatus::Sending { wake } => {
+                        attempt.wake_ns = wake;
+                        PqInitiatorService::Keep
+                    }
+                    // Keys are installed by the receive path as soon as the ServerHello
+                    // completes; only the connect deadline remains.
+                    InitiatorStatus::Complete => {
+                        attempt.wake_ns = deadline;
+                        PqInitiatorService::Keep
+                    }
+                    InitiatorStatus::TimedOut => PqInitiatorService::TimedOut,
+                };
+            }
+        };
+        // Keys known: build the ClientHello and start its flight (§3.2).
+        let offer = build_magic2_client_block_with_protocols(application_protocols);
+        let mut rng = crate::random::rng();
+        let mut body = Box::new([0u8; crate::pq_wire::CLIENT_HELLO_BODY_LEN]);
+        let initiator =
+            crate::pq3::Initiator::write_message_1(me.0.clone(), peer, &offer, &mut rng, &mut body);
+        let mut hs_id = [0u8; crate::pq_wire::HS_ID_LEN];
+        rng.fill_bytes(&mut hs_id);
+        let flight = crate::pq_wire::InitiatorFlight::new(
+            hs_id,
+            crate::pq_wire::sender_prefix_for(peer_id),
+            &body,
+            now,
+            deadline,
+        );
+        attempt.phase = PqPhase::Hello {
+            initiator: Some(initiator),
+            flight,
+            hs_id,
+            body,
+        };
+    }
 }
 const VERBOSE: bool = 0 != (1);
 macro_rules! pod { ($($item:item)*) => { $(#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)] $item)* }; }
@@ -8160,6 +8746,14 @@ impl RingState {
         self.flush(port);
         true
     }
+    /// Report a pending connect as failed with a specific reason (the following
+    /// `disconnected` then finds no pending connect and reports nothing more).
+    fn connect_failed(&mut self, peer: ConnectionKey, reason: ConnectFailure) {
+        if let Some(address) = self.connects.remove(&peer) {
+            self.pending
+                .push_back(RingEvent::ConnectFailed { address, reason }.into());
+        }
+    }
     fn disconnected(&mut self, peer: ConnectionKey, reason: DisconnectReason) {
         if self.peers.remove(&peer).is_some() {
             let association = self.close_peer(peer);
@@ -8327,6 +8921,9 @@ pub struct NetworkThreadOptions {
     pub rate_limits: RateLimits,
     pub receive_memory: Option<std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>>,
     pub bind_ip: Option<std::net::IpAddr>,
+    /// pqIK3 key cache, reassembly and KeyFetch limits; used only with a
+    /// `CONNECT_MAGIC1_PQ3` keypair.
+    pub pq: PqOptions,
 }
 impl Default for NetworkThreadOptions {
     fn default() -> Self {
@@ -8339,6 +8936,7 @@ impl Default for NetworkThreadOptions {
             rate_limits: RateLimits::default(),
             receive_memory: None,
             bind_ip: None,
+            pq: PqOptions::default(),
         }
     }
 }
@@ -8393,6 +8991,7 @@ pub(crate) fn new_reference_pump_with_options(
         )
     };
     let bind_ip = options.bind_ip;
+    let pq_options = options.pq;
     let send_queue_count = options.send_queue_count;
     assert!(
         (1..=64).contains(&send_queue_count),
@@ -8467,6 +9066,10 @@ pub(crate) fn new_reference_pump_with_options(
         let mut ring_state = RingState::default();
         let mut replacement_work = ReplacementRate::default();
         let mut replacement_responses = ReplacementRate::default();
+        let mut pq_pump = PqPump::new(&pq_options, monotonic_clock_ns());
+        // Pumps without a pqIK3 keypair never classify PQ selectors: their receive
+        // path stays byte-for-byte the IK/plaintext one.
+        let has_pq = my_keypairs.iter().any(|kp| kp.pq.is_some());
         let mut receive_notified = false;
         let mut ready_used = 0usize;
         let mut receive_round = 0usize;
@@ -9028,6 +9631,34 @@ pub(crate) fn new_reference_pump_with_options(
                         should_sleep = false;
                         let first_six_bytes = load_u48(&packet_memory_encrypted[0..6]);
                         if first_six_bytes & 1 != 0 {
+                            // pqIK3 selectors (docs/PQ_HANDSHAKE.md §3.1) come before the
+                            // IK/plaintext tests. KeyFetch answers need no event slot and
+                            // are sent once, so they bypass the event-ring gate below.
+                            let pq_selector = if has_pq {
+                                crate::pq_wire::classify_selector(&packet_memory_encrypted[..buf_len])
+                            } else {
+                                None
+                            };
+                            if pq_selector == Some(crate::pq_wire::PqSelector::KeyFetchRequest) {
+                                let outcome = pq_pump.key_fetch_server.on_request(
+                                    timestamp_ns,
+                                    other_ip_addr,
+                                    other_port,
+                                    &packet_memory_encrypted[..buf_len],
+                                    |id| {
+                                        my_keypairs.iter().find_map(|kp| {
+                                            kp.pq
+                                                .as_ref()
+                                                .filter(|pq| pq.id() == id)
+                                                .map(|pq| pq.public_key_blob())
+                                        })
+                                    },
+                                );
+                                if outcome == crate::pq_wire::KeyFetchRequestOutcome::Accepted {
+                                    pq_pump.note_reply(other_ip_addr, other_port, destination);
+                                }
+                                continue;
+                            }
                             if let Some(n) = thread_inner.native.get() {
                                 if !n.events.has_space() || !ring_state.pending.is_empty() {
                                     n.counters
@@ -9035,6 +9666,29 @@ pub(crate) fn new_reference_pump_with_options(
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     continue;
                                 }
+                            }
+                            if pq_selector.is_some() {
+                                pq_client_hello(
+                                    &mut pq_pump,
+                                    &mut connections_map,
+                                    &my_keypairs,
+                                    &application_protocols,
+                                    &mut replacement_work,
+                                    |key| refresh.waiting.contains_key(key),
+                                    PqHelloContext {
+                                        now: timestamp_ns,
+                                        ip: other_ip_addr,
+                                        port: other_port,
+                                        destination,
+                                        budget: &receive_memory,
+                                        connection_receive_limit,
+                                        max_message_size,
+                                        send_queue_count,
+                                        send_buffer_params,
+                                    },
+                                    &packet_memory_encrypted[..buf_len],
+                                );
+                                continue;
                             }
                             let magic1 = first_six_bytes;
                             if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
@@ -9221,7 +9875,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                             debug_assert!(new_handshake.is_handshake_finished());
                                                             existing_connection.handshake_hash = get_handshake_hash(&new_handshake);
                                                             let cipher = ConnectionCipherTriplet::new_from_old_init_only(new_handshake.into_stateless_transport_mode().expect("Cannot fail given assert above."));
-                                                        existing_connection.connection_state = ConnectionState::SendingServerHello { cipher, magic1: *magic1, magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload };
+                                                        existing_connection.connection_state = ConnectionState::SendingServerHello { cipher, magic1: *magic1, magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload, pq: None };
                                                         } }
                                                     }
                                                 } else {
@@ -9270,7 +9924,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                         two_byte_send_prefix: load_u16(&my_kp.public[0..2]) << 1,
                                                         other_ip: other_ip_addr, other_port: other_port,
                                                         other_transport_identity: client_key,
-                                                        connection_state: ConnectionState::SendingServerHello { cipher, magic1, magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload },
+                                                        connection_state: ConnectionState::SendingServerHello { cipher, magic1, magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload, pq: None },
                                                         handshake_hash,
                                                         unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
                                                     receive_index: ReceiveIndex::default(),
@@ -9403,6 +10057,18 @@ pub(crate) fn new_reference_pump_with_options(
                                                     selected_magic2,
                                                 ) {
                                                     break 'conn;
+                                                }
+                                                if let ConnectionState::SendingServerHello {
+                                                    pq: Some(pq_server),
+                                                    ..
+                                                } = &candidate.connection_state
+                                                {
+                                                    // First AEAD-valid packet: confirmation (§3.3).
+                                                    pq_pump.responder.confirm(&pq_server.flight);
+                                                    pq_pump.key_cache.put(
+                                                        pq_server.peer.id(),
+                                                        pq_server.peer.blob(),
+                                                    );
                                                 }
                                                 candidate.connection_state = new_state;
                                                 // Every old session-owned queue, replay/ACK/CC/MTU/FEC object and budget
@@ -9537,6 +10203,105 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         break 'conn;
                                     }
+                                    ConnectionState::SendingClientHelloPq(attempt) => {
+                                        // PQ reply datagrams: [prefix][ff ff ff][code], code != ff
+                                        // (docs/PQ_HANDSHAKE.md §3.1); only pending PQ entries test it.
+                                        use crate::pq_wire::{FragmentOutcome, PqReply};
+                                        let datagram = &packet_memory_encrypted[..buf_len];
+                                        let Some((_, reply)) = crate::pq_wire::classify_reply(datagram)
+                                        else {
+                                            break 'conn;
+                                        };
+                                        match (&mut attempt.phase, reply) {
+                                            (
+                                                PqPhase::FetchingKey { client, .. },
+                                                PqReply::KeyFetchResponse(_),
+                                            ) => {
+                                                if client.on_datagram(datagram) == FragmentOutcome::Complete {
+                                                    // The send pass verifies the blob and starts the flight.
+                                                    attempt.wake_ns = 0;
+                                                }
+                                            }
+                                            (
+                                                PqPhase::Hello { initiator, flight, hs_id, body },
+                                                PqReply::ServerHello(_),
+                                            ) => {
+                                                if flight.on_datagram(datagram) != FragmentOutcome::Complete {
+                                                    break 'conn;
+                                                }
+                                                let result = initiator
+                                                    .take()
+                                                    .expect("initiator present until completion")
+                                                    .read_message_2(flight.server_hello().unwrap());
+                                                let (established, choice) = match result {
+                                                    Ok(ok) => ok,
+                                                    Err((back, _)) => {
+                                                        // Corrupt or forged ServerHello fragments: resend
+                                                        // the same ClientHello (same hs_id) and reassemble
+                                                        // afresh until the connect deadline.
+                                                        *initiator = Some(back);
+                                                        *flight = crate::pq_wire::InitiatorFlight::new(
+                                                            *hs_id,
+                                                            connection_key.key_15_bits,
+                                                            body,
+                                                            timestamp_ns,
+                                                            existing_connection
+                                                                .creation_time_ns
+                                                                .saturating_add(PQ_CONNECT_TIMEOUT_NS),
+                                                        );
+                                                        attempt.wake_ns = 0;
+                                                        break 'conn;
+                                                    }
+                                                };
+                                                let server_magic2 = load_u64(&choice);
+                                                if !validate_magic2_with_protocols(
+                                                    server_magic2,
+                                                    &application_protocols,
+                                                ) {
+                                                    refresh.retrying.remove(&connection_key);
+                                                    connections_map.remove(&connection_key);
+                                                    ring_state.disconnected(
+                                                        connection_key,
+                                                        DisconnectReason::TimedOut,
+                                                    );
+                                                    break 'conn;
+                                                }
+                                                // 32-byte BLAKE3 handshake hash, zero-padded to the
+                                                // 64-byte event field (IK fills all 64 with BLAKE2b).
+                                                existing_connection.handshake_hash = [0u8; 64];
+                                                existing_connection.handshake_hash[..32]
+                                                    .copy_from_slice(&established.handshake_hash);
+                                                let mut new_state = new_connected(
+                                                    max_pps,
+                                                    None,
+                                                    CONNECT_MAGIC1_PQ3,
+                                                    server_magic2,
+                                                    timestamp_ns,
+                                                );
+                                                if let ConnectionState::Connected(ref mut state) = new_state {
+                                                    // Same single-REKEY install as IK.
+                                                    state.cipher = Some(
+                                                        ConnectionCipherTriplet::new_from_old_init_only(
+                                                            established.transport,
+                                                        ),
+                                                    );
+                                                }
+                                                // Connected with last_sent_data_packet unset: the next
+                                                // send pass emits a keepalive at the initial TU, the
+                                                // first client message that confirms us (§3.3).
+                                                existing_connection.connection_state = new_state;
+                                                pin_source(existing_connection, destination);
+                                                assert!(ring_state.connected(
+                                                    &thread_inner,
+                                                    existing_connection.address(),
+                                                    existing_connection.handshake_hash,
+                                                    server_magic2,
+                                                ));
+                                            }
+                                            _ => {}
+                                        }
+                                        break 'conn;
+                                    }
                                     ConnectionState::SendingServerHelloPlaintext {
                                         magic2,
                                         last_sent_time_ns,
@@ -9563,6 +10328,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         magic2,
                                         last_sent_time_ns,
                                         hello_packet_payload,
+                                        pq: pq_server,
                                     } => {
                                         if buf_len < CONNECTED_HEADER_SIZE {
                                             break 'conn;
@@ -9587,6 +10353,15 @@ pub(crate) fn new_reference_pump_with_options(
                                             break 'conn;
                                         };
                                         preopened = Some((nonce, n));
+                                        if let Some(pq_server) = pq_server.take() {
+                                            // The first AEAD-valid transport packet confirms the
+                                            // initiator (docs/PQ_HANDSHAKE.md §3.3): stop the
+                                            // ServerHello flight and cache its now-proven keys.
+                                            pq_pump.responder.confirm(&pq_server.flight);
+                                            pq_pump
+                                                .key_cache
+                                                .put(pq_server.peer.id(), pq_server.peer.blob());
+                                        }
                                         if VERBOSE {
                                             println!(
                                                 "Connected to new client {:?}",
@@ -10749,6 +11524,25 @@ pub(crate) fn new_reference_pump_with_options(
                             }
                         }),
                     );
+                    if pq_pump.wake_ns <= current_time_now_ns {
+                        // pqIK3 pump-wide flights: paced ServerHello copies and KeyFetch
+                        // responses, sent from the local address the request arrived at.
+                        let now = current_time_now_ns;
+                        let sources = &pq_pump.reply_sources;
+                        let source_for = |ip: Ipv6Addr, port: u16| {
+                            sources.get(&(ip, port)).copied().unwrap_or_default()
+                        };
+                        let a = pq_pump.responder.poll(now, |key, d| {
+                            udp_send_from(socket, source_for(key.ip, key.port), key.ip, key.port, &d[..], Dscp::Af21, false);
+                        });
+                        let b = pq_pump.key_fetch_server.poll(now, |ip, port, d| {
+                            udp_send_from(socket, source_for(ip, port), ip, port, &d[..], Dscp::Af21, false);
+                        });
+                        pq_pump.wake_ns = a.unwrap_or(u64::MAX).min(b.unwrap_or(u64::MAX));
+                        if pq_pump.wake_ns == u64::MAX {
+                            pq_pump.reply_sources.clear();
+                        }
+                    }
                     while let Some(connection_key) = send_keys.front().copied() {
                         if budget.checkpoint() {
                             return Some(std::time::Instant::now());
@@ -10782,8 +11576,45 @@ pub(crate) fn new_reference_pump_with_options(
                             },
                         );
                         let connection_key = &connection_key;
+                        let mut pq_connect_failure = None;
                         let keep = (|| {
                             match &mut connection_tracking_data.connection_state {
+                                ConnectionState::SendingClientHelloPq(attempt) => {
+                                    let Some(me) = &connection_tracking_data.my_transport_identity_keypair.pq
+                                    else {
+                                        return false;
+                                    };
+                                    let Ok(peer_id) = <[u8; crate::pq_wire::ID_LEN]>::try_from(
+                                        &connection_tracking_data.other_transport_identity[..],
+                                    ) else {
+                                        return false;
+                                    };
+                                    let (ip, port) = (
+                                        connection_tracking_data.other_ip,
+                                        connection_tracking_data.other_port,
+                                    );
+                                    return match service_pq_initiator(
+                                        attempt,
+                                        me,
+                                        &peer_id,
+                                        &mut pq_pump,
+                                        current_time_now_ns,
+                                        connection_tracking_data
+                                            .creation_time_ns
+                                            .saturating_add(PQ_CONNECT_TIMEOUT_NS),
+                                        &application_protocols,
+                                        |d| {
+                                            udp_send_from(socket, source, ip, port, d, Dscp::Af21, false);
+                                        },
+                                    ) {
+                                        PqInitiatorService::Keep => true,
+                                        PqInitiatorService::TimedOut => false,
+                                        PqInitiatorService::Failed(reason) => {
+                                            pq_connect_failure = Some(reason);
+                                            false
+                                        }
+                                    };
+                                }
                                 ConnectionState::SendingClientHelloPlaintext {
                                     last_sent_time_ns,
                                     hello_packet_payload,
@@ -10856,6 +11687,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     cipher,
                                     last_sent_time_ns,
                                     hello_packet_payload,
+                                    pq: _,
                                 } => {
                                     cipher.expire_previous(current_time_now_ns);
                                     return retry_handshake(
@@ -11530,6 +12362,9 @@ pub(crate) fn new_reference_pump_with_options(
                         })();
                         budget.progressed();
                         if !keep {
+                            if let Some(reason) = pq_connect_failure {
+                                ring_state.connect_failed(*connection_key, reason);
+                            }
                             refresh.retrying.remove(connection_key);
                             connections_map.remove(connection_key);
                             ring_state.disconnected(*connection_key, DisconnectReason::TimedOut);
@@ -11604,6 +12439,8 @@ pub(crate) fn new_reference_pump_with_options(
                         for (_, _, started) in refresh.waiting.values() {
                             include(started.saturating_add(30_000_000_000));
                         }
+                        // pqIK3 responder flights and KeyFetch responses (pq_wire poll wakes).
+                        include(pq_pump.wake_ns);
                         let mut active_retry = false;
                         for conn in connections_map.values() {
                             if let Some(candidate) = &conn.replacement {
@@ -11686,6 +12523,10 @@ pub(crate) fn new_reference_pump_with_options(
                                 } => {
                                     include(last_sent_time_ns.saturating_add(2_500_000_001));
                                     include(conn.creation_time_ns.saturating_add(15_000_000_001));
+                                }
+                                ConnectionState::SendingClientHelloPq(attempt) => {
+                                    include(attempt.wake_ns);
+                                    include(conn.creation_time_ns.saturating_add(30_000_000_001));
                                 }
                             }
                         }
