@@ -783,6 +783,19 @@ pub mod noise {
             }
         }
 
+        /// The state Split() leaves for one side, from the two keys another
+        /// handshake (`pq3`) derived: initiator-to-responder, then the reverse.
+        pub(crate) fn from_split_keys(
+            initiator_to_responder: &[u8; KEYLEN],
+            responder_to_initiator: &[u8; KEYLEN],
+            initiator: bool,
+        ) -> Self {
+            let mut keys = (CipherKey::unset(), CipherKey::unset());
+            keys.0.0.copy_from_slice(initiator_to_responder);
+            keys.1.0.copy_from_slice(responder_to_initiator);
+            Self { keys, initiator }
+        }
+
         /// Replaces the initiator-to-responder and/or reverse key.
         pub fn rekey_manually(
             &mut self,

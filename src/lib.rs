@@ -16,6 +16,7 @@
 )]
 #![allow(deprecated)]
 mod crypto;
+mod pq3;
 mod wirehair;
 #[doc(hidden)]
 pub mod blake3 {
