@@ -182,8 +182,13 @@ encrypted choice 20164..20188, zero padding 20188..20398.
 **Duplication and pacing.** Every pre-connection datagram is sent twice, paced
 at a fixed low rate (**DECISION 5**, proposed 1 Mbit/s = one 448-byte datagram
 per 3.6 ms). The second copy of a flight follows the first whole copy
-(0..N−1, then 0..N−1 again), so the two copies of a fragment are half the flight
-apart in time and one burst loss cannot take both.
+(0..N−1, then 0..N−1 again) rather than pairing copies (0, 0, 1, 1, …). Our
+measurements show only independent random loss, so the order does not change
+the delivery probability; it changes latency. With whole-copy order a loss-free
+flight is complete after N datagrams, half the send time; with paired order the
+last fragment's first copy goes out at slot 2N−1, so completion always takes the
+whole send time. The half-flight gap between copies would also protect against
+burst loss if a path ever showed it.
 
 | | ClientHello | ServerHello |
 |---|---:|---:|
