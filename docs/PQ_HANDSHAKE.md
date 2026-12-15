@@ -463,7 +463,7 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
   cached. `preload_peer_key(blob)`
   adds keys distributed out of band; `IdentityKeyPair` exports its
   `public_key_blob()` for that.
-- `try_connect(address)` with a cache miss runs KeyFetch, then the handshake; a
+- `try_connect(&from, address)` with a cache miss runs KeyFetch, then the handshake; a
   fetch failure is reported as a distinct connect failure.
 - A responder learns `blob_I` in every ClientHello, so it MAY add confirmed
   initiators to its own cache: a later connection in the other direction then

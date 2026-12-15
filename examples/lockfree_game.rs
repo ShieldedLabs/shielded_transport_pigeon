@@ -4,10 +4,10 @@ mod common;
 use common::*;
 use std::time::{Duration, Instant};
 fn main() {
-    let (mut pa, mut a, _) = setup();
-    let (mut pb, mut b, address) = setup();
+    let (mut pa, mut a, ka, _) = setup();
+    let (mut pb, mut b, _, address) = setup();
     let peer = address.connection_key();
-    assert!(a.try_connect(address));
+    assert!(a.try_connect(&ka, address));
     let mut sent = false;
     for frame_number in 0..400 {
         let frame = Instant::now();

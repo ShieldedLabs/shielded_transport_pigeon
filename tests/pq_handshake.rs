@@ -92,8 +92,8 @@ fn simultaneous_initiation_resolves_to_one_association() {
     let (tx_key, rx_key) = (pq_key(), pq_key());
     let mut p = Pair::new(0, vec![tx_key.clone()], vec![rx_key.clone()]);
     // Both connect to each other through the relay at once; the smaller id responds.
-    assert!(p.tx.try_connect(STPAddress::from(Ipv6Addr::LOCALHOST, p.relay.port, &rx_key)));
-    assert!(p.rx.try_connect(STPAddress::from(Ipv6Addr::LOCALHOST, p.relay.port, &tx_key)));
+    assert!(p.tx.try_connect(&tx_key, STPAddress::from(Ipv6Addr::LOCALHOST, p.relay.port, &rx_key)));
+    assert!(p.rx.try_connect(&rx_key, STPAddress::from(Ipv6Addr::LOCALHOST, p.relay.port, &tx_key)));
     let wait = |ep: &mut LockfreeEndpoint| {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -187,9 +187,9 @@ impl Drop for Relay {
 fn free_port() -> u16 {
     UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap().port()
 }
-fn make_pump(port: u16, keys: Vec<IdentityKeyPair>) -> (Pump, LockfreeEndpoint) {
-    new_pump_with_options(
-        keys,
+/// A pump listening with every key in `keys`.
+fn make_pump(port: u16, keys: &[IdentityKeyPair]) -> (Pump, LockfreeEndpoint) {
+    let (pump, mut ep) = new_pump_with_options(
         port,
         None,
         (1_000_000, 64 << 20, 64 << 20),
@@ -198,7 +198,11 @@ fn make_pump(port: u16, keys: Vec<IdentityKeyPair>) -> (Pump, LockfreeEndpoint) 
             rings: RingConfig { send: 1024, control: 256, receive: 4096 },
             ..Default::default()
         },
-    )
+    );
+    for key in keys {
+        assert!(ep.try_listen(key));
+    }
+    (pump, ep)
 }
 struct Worker {
     stop: Arc<AtomicBool>,
@@ -231,6 +235,7 @@ struct Pair {
     // Field order: endpoints and workers drop before the relay.
     tx: LockfreeEndpoint,
     rx: LockfreeEndpoint,
+    tx_keys: Vec<IdentityKeyPair>,
     _tx_worker: Worker,
     _rx_worker: Worker,
     relay: Relay,
@@ -240,17 +245,19 @@ impl Pair {
         let (tx_port, rx_port) = (free_port(), free_port());
         let a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
         let b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
-        let (rx_pump, rx) = make_pump(rx_port, rx_keys);
+        let (rx_pump, rx) = make_pump(rx_port, &rx_keys);
         let rx_worker = Worker::start(rx_pump, "rx-pump");
         let relay = Relay::start(loss_ppm, a, b);
-        let (tx_pump, tx) = make_pump(tx_port, tx_keys);
+        let (tx_pump, tx) = make_pump(tx_port, &tx_keys);
         let tx_worker = Worker::start(tx_pump, "tx-pump");
-        Pair { tx, rx, _tx_worker: tx_worker, _rx_worker: rx_worker, relay }
+        Pair { tx, rx, tx_keys, _tx_worker: tx_worker, _rx_worker: rx_worker, relay }
     }
     /// Connect tx to the rx identity `key` through the relay; wait for the outcome.
     fn connect(&mut self, key: &IdentityKeyPair) -> Result<(ConnectionKey, [u8; 64]), ConnectFailure> {
         let address = STPAddress::from(Ipv6Addr::LOCALHOST, self.relay.port, key);
-        assert!(self.tx.try_connect(address));
+        // Connect from the first tx identity with the target's magic1.
+        let from = self.tx_keys.iter().find(|k| k.magic1 == key.magic1).unwrap().clone();
+        assert!(self.tx.try_connect(&from, address));
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {
             while let Some(ev) = self.tx.try_recv() {

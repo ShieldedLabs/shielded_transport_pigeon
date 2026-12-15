@@ -331,9 +331,9 @@ impl Drop for Relay {
 fn free_port() -> u16 {
     UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap().port()
 }
-fn make_pump(port: u16, keys: Vec<IdentityKeyPair>, interval_ms: u64, timeout_ms: u64) -> (Pump, LockfreeEndpoint) {
-    new_pump_with_options(
-        keys,
+/// A pump listening with every key in `keys`.
+fn make_pump(port: u16, keys: &[IdentityKeyPair], interval_ms: u64, timeout_ms: u64) -> (Pump, LockfreeEndpoint) {
+    let (pump, mut ep) = new_pump_with_options(
         port,
         None,
         (1_000_000, 64 << 20, 64 << 20),
@@ -347,7 +347,11 @@ fn make_pump(port: u16, keys: Vec<IdentityKeyPair>, interval_ms: u64, timeout_ms
             },
             ..Default::default()
         },
-    )
+    );
+    for key in keys {
+        assert!(ep.try_listen(key));
+    }
+    (pump, ep)
 }
 struct Worker {
     stop: Arc<AtomicBool>,
@@ -384,6 +388,7 @@ struct Pair {
     _rx_worker: Worker,
     relay: Relay,
     tx_port: u16,
+    tx_keys: Vec<IdentityKeyPair>,
     timing: (u64, u64),
 }
 impl Pair {
@@ -391,10 +396,10 @@ impl Pair {
         let (tx_port, rx_port) = (free_port(), free_port());
         let a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
         let b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
-        let (rx_pump, rx) = make_pump(rx_port, rx_keys, interval_ms, timeout_ms);
+        let (rx_pump, rx) = make_pump(rx_port, &rx_keys, interval_ms, timeout_ms);
         let rx_worker = Worker::start(rx_pump, "rx-pump");
         let relay = Relay::start(a, b);
-        let (tx_pump, tx) = make_pump(tx_port, tx_keys, interval_ms, timeout_ms);
+        let (tx_pump, tx) = make_pump(tx_port, &tx_keys, interval_ms, timeout_ms);
         let tx_worker = Worker::start(tx_pump, "tx-pump");
         Pair {
             tx,
@@ -403,19 +408,23 @@ impl Pair {
             _rx_worker: rx_worker,
             relay,
             tx_port,
+            tx_keys,
             timing: (interval_ms, timeout_ms),
         }
     }
     /// Stop the tx pump and start a fresh one (same keys, same port): a peer restart.
     fn restart_tx(&mut self, keys: Vec<IdentityKeyPair>) {
         self.tx_worker = None;
-        let (pump, tx) = make_pump(self.tx_port, keys, self.timing.0, self.timing.1);
+        let (pump, tx) = make_pump(self.tx_port, &keys, self.timing.0, self.timing.1);
+        self.tx_keys = keys;
         self.tx = tx;
         self.tx_worker = Some(Worker::start(pump, "tx-pump-2"));
     }
     fn connect(&mut self, key: &IdentityKeyPair) -> (ConnectionKey, [u8; 64]) {
         let address = STPAddress::from(Ipv6Addr::LOCALHOST, self.relay.port, key);
-        assert!(self.tx.try_connect(address));
+        // Connect from the first tx identity with the target's magic1.
+        let from = self.tx_keys.iter().find(|k| k.magic1 == key.magic1).unwrap().clone();
+        assert!(self.tx.try_connect(&from, address));
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {
             while let Some(ev) = self.tx.try_recv() {

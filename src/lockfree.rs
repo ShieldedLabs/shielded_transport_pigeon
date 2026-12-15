@@ -9,7 +9,7 @@ pub mod lockfree {
     //! excluding spare Vec capacity, FEC allocations and protocol overhead; they are not process-memory limits.
     use crate::port::{Endpoint, Port, Ready};
     use crate::ring::Ring;
-    use crate::stp::{ConnectionKey, Dscp, STPAddress};
+    use crate::stp::{ConnectionKey, Dscp, IdentityKeyPair, STPAddress};
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::marker::PhantomData;
@@ -236,11 +236,39 @@ pub mod lockfree {
             }
         }
     }
+    /// Capacity of the listen table: at most this many identities listen at once.
+    pub const LISTEN_SLOTS: usize = 64;
     pub enum Control {
-        Connect(STPAddress),
+        /// Open an association to `address` from the local identity `from` (which need not
+        /// be listening). Automatic reconnects of the association reuse `from`.
+        Connect {
+            from: IdentityKeyPair,
+            address: STPAddress,
+        },
         Disconnect(ConnectionKey),
         /// Replaces all four rate caps; applies to existing connections at once.
         SetRateLimits(crate::stp::RateLimits),
+        /// Accept incoming handshakes addressed to an identity. Built only by
+        /// [`LockfreeEndpoint::try_listen`], which owns the listen slot bookkeeping.
+        Listen(ListenRequest),
+    }
+    /// An admitted [`Control::Listen`] record (opaque: use [`LockfreeEndpoint::try_listen`]).
+    pub struct ListenRequest {
+        pub(crate) slot: usize,
+        pub(crate) identity: IdentityKeyPair,
+    }
+    /// True for an identity the pump can answer handshakes with: a 32-byte public key/id and
+    /// a supported connect magic1 (pqIK3 also needs its parsed key triplet).
+    pub(crate) fn listenable(identity: &IdentityKeyPair) -> bool {
+        use crate::stp::{CONNECT_MAGIC1_PLAIN_TEXT, CONNECT_MAGIC1_PQ3};
+        identity.public.len() == 32
+            && if identity.magic1 == CONNECT_MAGIC1_PQ3 {
+                identity.pq.is_some()
+            } else {
+                identity.private.len() == 32
+                    && (identity.magic1 == CONNECT_MAGIC1_PLAIN_TEXT
+                        || crate::stp::crypto_string_from_connect_magic1(identity.magic1).is_some())
+            }
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DisconnectReason {
@@ -329,6 +357,11 @@ pub mod lockfree {
         _single_owner: PhantomData<Cell<()>>,
         peers: HashMap<ConnectionKey, Arc<PeerSend>>,
         blocked_epoch: Option<u64>,
+        /// Records admitted to the control ring so far: the next record's sequence number.
+        /// The pump numbers the records it pops the same way.
+        control_seq: u64,
+        /// Application view of the listen slots: (magic1, public key/id) per claimed slot.
+        listen: Box<[Option<(u64, [u8; 32])>]>,
     }
     #[inline]
     fn admit<T>(inner: &Port, ring: &Ring<T>, full: &AtomicBool, make: impl FnOnce() -> T) -> bool {
@@ -354,6 +387,8 @@ pub mod lockfree {
                 _single_owner: PhantomData,
                 peers: HashMap::new(),
                 blocked_epoch: None,
+                control_seq: 0,
+                listen: vec![None; LISTEN_SLOTS].into_boxed_slice(),
             }
         }
         /// Move a payload into its association/queue FIFO. False preserves its allocation and contents.
@@ -475,10 +510,64 @@ pub mod lockfree {
         pub fn try_control(&mut self, control: Control) -> bool {
             let inner = &self.owner.inner;
             let n = inner.native.get().unwrap();
-            admit(inner, &n.control, &n.control_full, || control)
+            let admitted = admit(inner, &n.control, &n.control_full, || control);
+            if admitted {
+                self.control_seq += 1;
+            }
+            admitted
         }
-        pub fn try_connect(&mut self, address: STPAddress) -> bool {
-            self.try_control(Control::Connect(address))
+        /// Connect to `address` as the local identity `from` (copied; it does not have to be
+        /// listening, and its magic1 must equal the address's). The pump reports the outcome
+        /// as Connected or ConnectFailed; connecting to `from`'s own key fails InvalidAddress.
+        /// False when the control ring is full or the endpoint is closed.
+        pub fn try_connect(&mut self, from: &IdentityKeyPair, address: STPAddress) -> bool {
+            self.try_control(Control::Connect {
+                from: from.clone(),
+                address,
+            })
+        }
+        /// Ask the pump to accept incoming handshakes addressed to `identity` (its secret is
+        /// copied into the library). Takes effect when the pump drains the control ring.
+        /// Listening again with an identity that already listens reuses its slot. False when
+        /// the identity is not listenable, the listen table ([`LISTEN_SLOTS`]) is full, the
+        /// control ring is full or the endpoint is closed; the caller may retry.
+        pub fn try_listen(&mut self, identity: &IdentityKeyPair) -> bool {
+            if !listenable(identity) {
+                return false;
+            }
+            let key = (identity.magic1, <[u8; 32]>::try_from(&identity.public[..]).unwrap());
+            let Some(slot) = self
+                .listen
+                .iter()
+                .position(|s| *s == Some(key))
+                .or_else(|| self.listen.iter().position(Option::is_none))
+            else {
+                return false;
+            };
+            if !self.try_control(Control::Listen(ListenRequest {
+                slot,
+                identity: identity.clone(),
+            })) {
+                return false;
+            }
+            self.listen[slot] = Some(key);
+            true
+        }
+        /// Stop accepting new incoming handshakes for every listening identity with this public
+        /// key/id. Cannot fail and takes effect at once, even with a full control ring: the pump
+        /// refuses new handshakes for it from now on and ignores every Listen record for it
+        /// admitted before this call. A later `try_listen` listens again. Established
+        /// associations (and their replacement or self-migration handshakes from the same peer
+        /// address) are not affected.
+        pub fn stop_listen(&mut self, public: &[u8; 32]) {
+            let n = self.owner.inner.native.get().unwrap();
+            for (slot, entry) in self.listen.iter_mut().enumerate() {
+                if entry.is_some_and(|(_, key)| key == *public) {
+                    n.listen_min_seq[slot].store(self.control_seq, Ordering::SeqCst);
+                    *entry = None;
+                }
+            }
+            self.owner.inner.wake.notify();
         }
         pub fn try_disconnect(&mut self, peer: ConnectionKey) -> bool {
             self.try_control(Control::Disconnect(peer))
@@ -594,8 +683,8 @@ pub mod pump {
     //! remain re-exported here, and [`pump::port`](port) / [`pump::port::lockfree`](port::lockfree) re-export the
     //! top-level [`crate::port`] and [`crate::lockfree`] modules. New code can use either path; both name the same items.
     pub use crate::lockfree::{
-        ConnectFailure, Control, DisconnectReason, Event, LockfreeEndpoint, RingConfig,
-        SendQueueConfig, Stats,
+        ConnectFailure, Control, DisconnectReason, Event, LISTEN_SLOTS, ListenRequest,
+        LockfreeEndpoint, RingConfig, SendQueueConfig, Stats,
     };
     /// Compatibility path: re-exports [`crate::port`], with [`crate::lockfree`] nested as `port::lockfree`, as before
     /// `src/pump/` was flattened.
@@ -701,7 +790,7 @@ pub mod pump {
 pub mod port {
     use crate::native_sockets::NetworkWake;
     use crate::stp::{NetworkThreadPull, NetworkThreadPush};
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use crate::lockfree::{
         Control, Counters, Event, LockfreeEndpoint, NativeEvent, PeerSend, RingConfig, SendBudget,
@@ -754,6 +843,9 @@ pub mod port {
         pub budget: Arc<SendBudget>,
         pub send_slots: usize,
         pub control: Ring<Control>,
+        /// Per listen slot: the control sequence number at its last `stop_listen`. A Listen
+        /// record (or installed listen entry) with a smaller sequence number is void.
+        pub listen_min_seq: Box<[AtomicU64]>,
         pub events: Ring<NativeEvent>,
         pub counters: Counters,
         pub control_full: AtomicBool,
@@ -922,6 +1014,9 @@ pub mod port {
                         ),
                         send_slots: config.send,
                         control: Ring::new(config.control),
+                        listen_min_seq: (0..crate::lockfree::LISTEN_SLOTS)
+                            .map(|_| AtomicU64::new(0))
+                            .collect(),
                         events: Ring::new(config.receive),
                         counters: Counters::default(),
                         control_full: AtomicBool::new(false),

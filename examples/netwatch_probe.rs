@@ -139,9 +139,8 @@ fn free_port() -> u16 {
     probe.local_addr().unwrap().port()
 }
 
-fn endpoint(key: IdentityKeyPair, port: u16, bind_ip: Option<std::net::IpAddr>) -> (Pump, LockfreeEndpoint) {
+fn endpoint(port: u16, bind_ip: Option<std::net::IpAddr>) -> (Pump, LockfreeEndpoint) {
     new_pump_with_options(
-        vec![key],
         port,
         None,
         (1_000_000, 32 << 20, 32 << 20),
@@ -182,6 +181,7 @@ impl Drop for Worker {
 
 struct Client {
     name: String,
+    key: IdentityKeyPair,
     address: STPAddress,
     ep: LockfreeEndpoint,
     _worker: Worker,
@@ -292,7 +292,8 @@ fn main() {
     let local = !o.serve && o.peers.is_empty();
     if !o.watch_only && (o.serve || local) {
         let port = if local { free_port() } else { o.port };
-        let (pump, ep) = endpoint(server_key(), port, o.server_bind);
+        let (pump, mut ep) = endpoint(port, o.server_bind);
+        assert!(ep.try_listen(&server_key()));
         println!("{} server listening on port {port}", stamp());
         server = Some((ep, Worker::start(pump), port));
     }
@@ -304,12 +305,13 @@ fn main() {
         };
         for (i, target) in targets.iter().enumerate() {
             let key = new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
-            let (pump, mut ep) = endpoint(key, free_port(), None);
+            let (pump, mut ep) = endpoint(free_port(), None);
             let address = STPAddress::from(*target, port, &server_key());
-            assert!(ep.try_connect(address.clone()));
+            assert!(ep.try_connect(&key, address.clone()));
             println!("{} client#{i} connecting to [{target}]:{port}", stamp());
             clients.push(Client {
                 name: format!("client#{i}"),
+                key,
                 address,
                 ep,
                 _worker: Worker::start(pump),
@@ -471,7 +473,7 @@ impl Probe {
                         }
                         Event::ConnectFailed { reason, .. } => {
                             println!("{} {}: connect failed {reason:?}; retrying", stamp, c.name);
-                            let _ = c.ep.try_connect(c.address.clone());
+                            let _ = c.ep.try_connect(&c.key, c.address.clone());
                         }
                         Event::Message { data, .. } => {
                             if data.len() == 24 {
