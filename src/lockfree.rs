@@ -14,8 +14,8 @@ pub mod lockfree {
     use std::collections::HashMap;
     use std::marker::PhantomData;
     use std::sync::{
-        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock,
     };
     #[derive(Debug, Clone, Copy)]
     pub struct RingConfig {
@@ -247,7 +247,8 @@ pub mod lockfree {
         SetRateLimits(crate::stp::RateLimits),
         /// Disconnects only the association with this `handshake_hash` (from its
         /// `Connected` event). A no-op when the key's current association is a
-        /// different one or none.
+        /// different one or none; it does not cancel a pending connect or an
+        /// automatic restart (`Disconnect` does).
         DisconnectAssociation {
             peer: ConnectionKey,
             handshake_hash: [u8; 64],
@@ -466,22 +467,21 @@ pub mod lockfree {
                     return false;
                 }
                 budget.lanes.fetch_add(1, Ordering::Relaxed);
-                assert!(
-                    association.queues[queue]
-                        .set(SendLane {
-                            ring: Ring::new(association.slots),
-                            account: Arc::new(Account {
-                                bytes: AtomicU64::new(0),
-                                budget: budget.clone()
-                            }),
-                        })
-                        .is_ok()
-                );
+                assert!(association.queues[queue]
+                    .set(SendLane {
+                        ring: Ring::new(association.slots),
+                        account: Arc::new(Account {
+                            bytes: AtomicU64::new(0),
+                            budget: budget.clone()
+                        }),
+                    })
+                    .is_ok());
             }
             let lane = association.queues[queue].get().unwrap();
             if !lane.ring.has_space()
                 || bytes
-                    > budget.limits[queue].saturating_sub(lane.account.bytes.load(Ordering::Acquire))
+                    > budget.limits[queue]
+                        .saturating_sub(lane.account.bytes.load(Ordering::Acquire))
             {
                 return false;
             }
@@ -489,19 +489,17 @@ pub mod lockfree {
             budget.bytes.fetch_add(bytes, Ordering::Relaxed);
             budget.messages.fetch_add(1, Ordering::Relaxed);
             budget.pending.fetch_add(1, Ordering::Release);
-            assert!(
-                unsafe {
-                    lane.ring.push(SendMessage {
-                        class,
-                        payload: std::mem::take(payload),
-                        charge: Charge {
-                            cell: Some(lane.account.clone()),
-                            bytes,
-                        },
-                    })
-                }
-                .is_ok()
-            );
+            assert!(unsafe {
+                lane.ring.push(SendMessage {
+                    class,
+                    payload: std::mem::take(payload),
+                    charge: Charge {
+                        cell: Some(lane.account.clone()),
+                        bytes,
+                    },
+                })
+            }
+            .is_ok());
             self.blocked_epoch = None;
             inner.wake.notify();
             true
@@ -771,15 +769,15 @@ pub mod pump {
     }
 }
 pub mod port {
-    use crate::native_sockets::NetworkWake;
-    use crate::stp::{NetworkThreadPull, NetworkThreadPush};
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
     use crate::lockfree::{
         Control, Counters, Event, LockfreeEndpoint, NativeEvent, PeerSend, RingConfig, SendBudget,
         SendQueueConfig,
     };
+    use crate::native_sockets::NetworkWake;
     use crate::ring::Ring;
+    use crate::stp::{NetworkThreadPull, NetworkThreadPush};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
     #[derive(Debug)]
     pub struct Ready {
         pub(crate) generation: AtomicU32,
@@ -935,16 +933,15 @@ pub mod port {
         pub(crate) fn publish(&self, response: NetworkThreadPull) {
             if let Some(n) = self.native.get() {
                 let response = Box::into_raw(Box::new(response));
-                assert!(
-                    n.stats_result
-                        .compare_exchange(
-                            std::ptr::null_mut(),
-                            response,
-                            Ordering::Release,
-                            Ordering::Relaxed
-                        )
-                        .is_ok()
-                );
+                assert!(n
+                    .stats_result
+                    .compare_exchange(
+                        std::ptr::null_mut(),
+                        response,
+                        Ordering::Release,
+                        Ordering::Relaxed
+                    )
+                    .is_ok());
                 n.stats_active.store(false, Ordering::Release);
             } else {
                 assert!(unsafe { self.reference.get().unwrap().responses.push(response) }.is_ok());
@@ -982,27 +979,26 @@ pub mod port {
         pub fn into_rings(self, config: RingConfig, send: SendQueueConfig) -> LockfreeEndpoint {
             assert!(config.send.is_power_of_two() && config.send <= 65536);
             assert!(!self.inner.outstanding.load(Ordering::Acquire));
-            assert!(
-                self.inner
-                    .native
-                    .set(NativePort {
-                        budget: SendBudget::new(
-                            send,
-                            self.inner.max_payload,
-                            self.inner.send_queues,
-                            self.inner.ready.clone()
-                        ),
-                        send_slots: config.send,
-                        control: Ring::new(config.control),
-                        events: Ring::new(config.receive),
-                        counters: Counters::default(),
-                        control_full: AtomicBool::new(false),
-                        stats_requested: AtomicBool::new(false),
-                        stats_active: AtomicBool::new(false),
-                        stats_result: AtomicPtr::new(std::ptr::null_mut())
-                    })
-                    .is_ok()
-            );
+            assert!(self
+                .inner
+                .native
+                .set(NativePort {
+                    budget: SendBudget::new(
+                        send,
+                        self.inner.max_payload,
+                        self.inner.send_queues,
+                        self.inner.ready.clone()
+                    ),
+                    send_slots: config.send,
+                    control: Ring::new(config.control),
+                    events: Ring::new(config.receive),
+                    counters: Counters::default(),
+                    control_full: AtomicBool::new(false),
+                    stats_requested: AtomicBool::new(false),
+                    stats_active: AtomicBool::new(false),
+                    stats_result: AtomicPtr::new(std::ptr::null_mut())
+                })
+                .is_ok());
             self.inner.ready.enabled.store(true, Ordering::Release);
             self.inner.wake.notify();
             LockfreeEndpoint::new(self)

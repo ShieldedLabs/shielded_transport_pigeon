@@ -342,12 +342,20 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
 
 <!-- ============================================================ -->
 <h2 id="control"><span class="num">4</span>Control ring <span class="tag">app &rarr; pump</span></h2>
-<pre><code><span class="k">pub enum</span> <span class="t">Control</span> { Connect(<span class="t">STPAddress</span>), Disconnect(<span class="t">ConnectionKey</span>) }
+<pre><code><span class="k">pub enum</span> <span class="t">Control</span> {
+    Connect(<span class="t">STPAddress</span>),
+    Disconnect(<span class="t">ConnectionKey</span>),
+    SetRateLimits(<span class="t">RateLimits</span>),
+    DisconnectAssociation { peer: <span class="t">ConnectionKey</span>, handshake_hash: [<span class="t">u8</span>; <span class="n">64</span>] },
+    SetReceiveMaximum { peer: <span class="t">ConnectionKey</span>, handshake_hash: [<span class="t">u8</span>; <span class="n">64</span>], bytes: <span class="t">usize</span>, token: <span class="t">u64</span> },
+}
 
 <span class="k">pub fn</span> <span class="f">try_control</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, control: <span class="t">Control</span>) -&gt; <span class="t">bool</span>
 <span class="k">pub fn</span> <span class="f">try_connect</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, address: <span class="t">STPAddress</span>) -&gt; <span class="t">bool</span>     <span class="c">// = try_control(Control::Connect(address))</span>
 <span class="k">pub fn</span> <span class="f">try_disconnect</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, peer: <span class="t">ConnectionKey</span>) -&gt; <span class="t">bool</span> <span class="c">// = try_control(Control::Disconnect(peer))</span>
-<span class="k">pub fn</span> <span class="f">try_set_rate_limits</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, limits: <span class="t">RateLimits</span>) -&gt; <span class="t">bool</span> <span class="c">// = try_control(Control::SetRateLimits(limits))</span></code></pre>
+<span class="k">pub fn</span> <span class="f">try_set_rate_limits</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, limits: <span class="t">RateLimits</span>) -&gt; <span class="t">bool</span> <span class="c">// = try_control(Control::SetRateLimits(limits))</span>
+<span class="k">pub fn</span> <span class="f">try_disconnect_association</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, peer: <span class="t">ConnectionKey</span>, handshake_hash: [<span class="t">u8</span>; <span class="n">64</span>]) -&gt; <span class="t">bool</span>
+<span class="k">pub fn</span> <span class="f">try_set_receive_maximum</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, peer: <span class="t">ConnectionKey</span>, handshake_hash: [<span class="t">u8</span>; <span class="n">64</span>], bytes: <span class="t">usize</span>, token: <span class="t">u64</span>) -&gt; <span class="t">bool</span></code></pre>
 <p><code>false</code> means the ring is full or the endpoint is closed. In both cases the value is dropped, because it was passed by value. <code>true</code> means queued. Control admissions alternate with send-lane scans when both have pending work, so a continuous control stream cannot starve send admission. While any lifecycle event is waiting for receive-ring space, the pump consumes no control commands.</p>
 <table>
   <tr><th>Command</th><th>Outcome</th></tr>
@@ -357,7 +365,12 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
   <tr><td><code>Disconnect</code>, connected peer</td><td>Local state is removed at once, with no flush and no wire close. Produces <code>Disconnected { reason: Local }</code>.</td></tr>
   <tr><td><code>Disconnect</code>, pending ordinary or automatic connect</td><td>Silent cancellation. Already committed success/failure events are not retracted.</td></tr>
   <tr><td><code>Disconnect</code>, unknown peer</td><td>No event.</td></tr>
+  <tr><td><code>Disconnect</code>, key replaced/restarted since the application saw it</td><td>Disconnects the <em>new</em> association, which the application may not have seen yet. Use <code>DisconnectAssociation</code> to avoid this race.</td></tr>
+  <tr><td><code>DisconnectAssociation</code>, key&rsquo;s published association has this <code>handshake_hash</code></td><td>As <code>Disconnect</code>.</td></tr>
+  <tr><td><code>DisconnectAssociation</code>, any other hash, or no association</td><td>No-op, no event. It does not cancel a pending connect or an automatic restart after <code>NetworkChanged</code> (a new association to come); <code>Disconnect</code> does.</td></tr>
+  <tr><td><code>SetReceiveMaximum</code></td><td>Exactly one <code>ReceiveMaximum</code> event echoing the request, in control order: <code>Applied</code>; <code>Invalid</code> (<code>bytes</code> 0 or above <code>max_message_size</code>); <code>UnknownPeer</code> (no established association: none, connecting or restarting); <code>StaleAssociation</code> (the key now holds another handshake hash). Messages delivered after <code>Applied</code> were admitted under the new maximum, except a message that had already stored content, which keeps the maximum it was admitted under.</td></tr>
 </table>
+<p><strong>Receive maximum.</strong> <code>max_message_size</code> is the ceiling that sizes receive memory. Each association has an admission maximum within it, initially <code>options.receive_maximum</code> (<code>None</code> = the ceiling); every fresh, restarted or replacement association starts there again. Over the maximum, a message sent as one whole frame is not delivered and its packet is not acknowledged (no disconnect; raising the maximum later does not recover it); one sent as fragments or FEC removes the association with <code>Disconnected { reason: TimedOut }</code>, as for the ceiling. The sender chooses the framing and peer maxima are not advertised, so agree on limits at the application layer. Semantics match the Brevis library&rsquo;s <code>receive_maximum</code>.</p>
 <div class="callout warn"><div class="title">Disconnect is local cancellation</div><p>No close message is sent. The remote side finds out through its own liveness expiry (120&nbsp;s with no ACK progress and no fresh authenticated packet), and it may reconnect at any time. Queued unsent data for that peer is discarded. Later sends to it count as <code>send_dropped_unknown</code>.</p></div>
 
 <!-- ============================================================ -->
@@ -371,7 +384,9 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
     ConnectFailed { address: <span class="t">STPAddress</span>, reason: <span class="t">ConnectFailure</span> },
     Disconnected  { peer: <span class="t">ConnectionKey</span>, reason: <span class="t">DisconnectReason</span> },
     Message       { peer: <span class="t">ConnectionKey</span>, data: <span class="t">Vec</span>&lt;<span class="t">u8</span>&gt; },
+    ReceiveMaximum { peer: <span class="t">ConnectionKey</span>, handshake_hash: [<span class="t">u8</span>; <span class="n">64</span>], bytes: <span class="t">usize</span>, token: <span class="t">u64</span>, result: <span class="t">ReceiveMaximumResult</span> },
 }
+<span class="k">pub enum</span> <span class="t">ReceiveMaximumResult</span> { Applied, UnknownPeer, StaleAssociation, Invalid }
 <span class="k">pub enum</span> <span class="t">ConnectFailure</span>   { TimedOut, InvalidAddress }
 <span class="k">pub enum</span> <span class="t">DisconnectReason</span> { Local, TimedOut, Replaced, NetworkChanged }</code></pre>
 <p><code>Connected</code> is emitted for both outgoing and incoming associations. An incoming peer appears for the first time as <code>Connected</code>. <code>handshake_hash</code> is the Noise handshake hash, which you can use for channel binding.</p>
@@ -458,6 +473,7 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
   <tr><td><code>max_pps</code></td><td><code>Option&lt;u64&gt;</code></td><td>&mdash;</td><td>Optional cap on each connection&rsquo;s outgoing packet rate; <code>None</code> leaves congestion control alone. Same cap as <code>options.rate_limits.out_per_connection</code>; the lower of the two applies</td></tr>
   <tr><td><code>bounds</code> / <code>send_buffer_params</code></td><td><code>(u32, u32, u32)</code></td><td>&mdash;</td><td>Per-queue send buffer: (target queue time in &micro;s, min bytes, max bytes). This sets the low-level protocol send credit that gates lane admission; it is independent of the application backlog byte caps. Examples use <code>(1_000_000, 32 &lt;&lt; 20, 32 &lt;&lt; 20)</code>.</td></tr>
   <tr><td><code>maximum</code> / <code>max_message_size</code></td><td><code>usize</code></td><td>required</td><td>Largest message in either direction, clamped to 1&nbsp;GiB. There is no negotiation, so both sides should configure compatible limits.</td></tr>
+  <tr><td><code>options.receive_maximum</code></td><td><code>Option&lt;usize&gt;</code></td><td><code>None</code></td><td>Initial receive admission maximum of every new association (fresh, restart, replacement); <code>None</code> = <code>max_message_size</code>, else 1..=<code>max_message_size</code> (panics otherwise). Change one association&rsquo;s with <code>SetReceiveMaximum</code></td></tr>
   <tr><td><code>options.rings.send</code></td><td><code>usize</code></td><td><code>128</code></td><td>Slot capacity of each send lane: power of two, 1..=65,536</td></tr>
   <tr><td><code>options.rings.control</code></td><td><code>usize</code></td><td><code>32</code></td><td>Control ring capacity: power of two, 1..=65,536</td></tr>
   <tr><td><code>options.rings.receive</code></td><td><code>usize</code></td><td><code>128</code></td><td>Receive ring capacity: power of two, 1..=65,536</td></tr>

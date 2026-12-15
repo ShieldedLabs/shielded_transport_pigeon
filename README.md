@@ -102,10 +102,29 @@ selection is separate from the address's Magic1 cryptographic-profile selector.
   messages already in the core). `RingConfig.send` is slots per lane.
 - `try_connect(address)`, `try_disconnect(peer)` and `try_control(Control)` use the
   control ring. Disconnect cancels local state without flushing or sending a wire
-  close. Duplicate connects are silent no-ops.
+  close. Duplicate connects are silent no-ops. `try_disconnect(peer)` hits whatever
+  association holds the key when the pump applies it, possibly a replacement the
+  application has not yet seen; `try_disconnect_association(peer, handshake_hash)`
+  (hash from that association's `Connected`) is a no-op for any other association.
+- Receive maximum: `max_message_size` is the ceiling that sizes receive memory.
+  `NetworkThreadOptions.receive_maximum` (`None` = the ceiling, else
+  `1..=max_message_size`) is the initial admission maximum of every new association,
+  including restarts and replacements. `try_set_receive_maximum(peer,
+  handshake_hash, bytes, token)` changes one association's at run time, applied in
+  control order and completed by `Event::ReceiveMaximum { token, result, .. }`:
+  `Applied`, `UnknownPeer` (not established), `StaleAssociation` (the key now holds a
+  different handshake hash) or `Invalid` (0 or above the ceiling); a stop cancels
+  unanswered requests. Messages that already stored content keep the maximum they
+  were admitted under. Over the maximum, a message sent as one whole frame is
+  not delivered and its packet goes unacknowledged (no disconnect; a later raise does
+  not recover it), and one sent as fragments or FEC removes the association
+  (`Disconnected { reason: TimedOut }`, no wire close), as for the ceiling. The
+  sender picks the framing (FEC can carry even small messages), and peer maxima
+  are not advertised. Same
+  semantics as the Brevis library's `receive_maximum`.
 - `try_recv() -> Option<Event>` drains one ordered stream: `Connected`, `Message`,
-  `ConnectFailed`, `Disconnected`. `Connected` precedes a peer's messages and each
-  association yields at most one `Disconnected`.
+  `ConnectFailed`, `Disconnected`, `ReceiveMaximum`. `Connected` precedes a peer's
+  messages and each association yields at most one `Disconnected`.
 - `stats()` reads relaxed atomic counters; `request_protocol_stats()` /
   `try_protocol_stats()` request heavier per-peer telemetry.
 - `park_until_ready()` blocks until there is something to do (futex on Linux, 1 ms
