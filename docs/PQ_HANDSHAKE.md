@@ -29,8 +29,8 @@ three consequences that shape this design:
 - Because initiator keys are small, the initiator can be authenticated with the
   full triplet too.
 - Every HQC encapsulation puts ~9 KB in a flight, so handshakes are
-  ~22 KB / ~20 KB: 51 + 47 fragments of 448 B, each sent twice and paced
-  (§3.3).
+  ~22 KB / ~20 KB: 51 + 47 fragments of 448 B, each sent up to three times
+  at 10, 1 and 0.1 Mbit/s (§3.3).
 
 HQC sizes are from the v5.0.0 specification as implemented by the `hqc-kem`
 crate; FIPS 207 is still a draft and its final sizes MUST be re-checked.
@@ -128,9 +128,9 @@ confirmation.
 | Responder identity on the wire | 15-bit prefix only | 15-bit prefix of `id` only |
 | KCI resistance of transport | yes | yes |
 | msg 1 replay | answered, cannot complete | same |
-| Reply / request bytes | 62 / 359 | 42112 / 45696 incl. duplicates (< 1) |
+| Reply / request bytes | 62 / 359 | ≤ 1 by a per-`hs_id` send budget (§3.3) |
 
-### 3.3 Wire sizes, fragmentation, duplication and pacing
+### 3.3 Wire sizes, fragmentation, copies and pacing
 
 Before a connection exists there is no TU, so the pre-connection exchange
 assumes one: every handshake, FragmentAck and KeyFetch datagram is at most
@@ -179,35 +179,60 @@ the Noise message). ServerHello body: `re` 0..32, ML-KEM ekem ct 32..1120, HQC
 ekem ct 1120..10098, ML-KEM skem ct 10098..11186, HQC skem ct 11186..20164,
 encrypted choice 20164..20188, zero padding 20188..20398.
 
-**Duplication and pacing.** Every pre-connection datagram is sent twice, paced
-at a fixed low rate (**DECISION 5**, proposed 1 Mbit/s = one 448-byte datagram
-per 3.6 ms). The second copy of a flight follows the first whole copy
-(0..N−1, then 0..N−1 again) rather than pairing copies (0, 0, 1, 1, …). Our
-measurements show only independent random loss, so the order does not change
-the delivery probability; it changes latency. With whole-copy order a loss-free
-flight is complete after N datagrams, half the send time; with paired order the
-last fragment's first copy goes out at slot 2N−1, so completion always takes the
-whole send time. The half-flight gap between copies would also protect against
-burst loss if a path ever showed it.
+**Three copies, decreasing rate.** Every pre-connection flight is sent three
+times, each whole copy (0..N−1) after the previous one, at decreasing paced
+rates: **copy 1 at 10 Mbit/s, copy 2 at 1 Mbit/s, copy 3 at 0.1 Mbit/s** (one
+448-byte datagram per 0.36 ms, 3.6 ms and 36 ms). Measurements show only
+independent random loss, so a fragment is lost only if all three copies are,
+with probability p³. The fast copy makes the common case quick; the slow copies
+get through paths whose bottleneck or buffers cannot take the fast one, where
+loss would depend on rate. Whole-copy order beats pairing copies (0, 0, 1, 1, …)
+for latency at equal delivery probability: a flight is complete as soon as every
+fragment has one copy, and with pairing the last fragment always goes out at the
+end.
 
 | | ClientHello | ServerHello |
 |---|---:|---:|
-| Datagrams incl. duplicates | 102 | 94 |
-| Bytes on the wire | 45696 | 42112 |
-| Send time at 1 Mbit/s | 366 ms | 337 ms |
-| Gap between copies of a fragment | 183 ms | 168 ms |
-| Whole flight arrives, 1% independent loss | 99.5% (60% without dup) | 99.5% (62%) |
-| Whole flight arrives, 5% independent loss | 88.0% (7%) | 88.9% (9%) |
+| Datagrams per copy | 51 | 47 |
+| Copy 1 done (10 Mbit/s) | 18 ms | 17 ms |
+| Copy 2 done (1 Mbit/s) | 201 ms | 185 ms |
+| Copy 3 done (0.1 Mbit/s) | 2.03 s | 1.87 s |
+| Whole flight arrives, 1% loss | 99.995% (60% with one copy) | 99.995% (62%) |
+| Whole flight arrives, 5% loss | 99.4% (7%) | 99.4% (9%) |
+| Whole flight arrives, 10% loss | 95.0% (0.5%) | 95.4% (0.7%) |
+| Needs copy 3, 1% / 5% loss | 0.5% / 12% | 0.5% / 11% |
 
-A receiver acts as soon as a flight is complete, usually after the first copy,
-so a loss-free handshake costs about 183 + 168 = 351 ms of paced sending plus one
-RTT, and at most ~0.7 s plus one RTT. A first connection adds KeyFetch (§4).
+Handshake time, plus one RTT: ~35 ms of sending with no loss, up to ~0.39 s when
+copy 2 fills the gaps, up to ~3.9 s when copy 3 is needed. Each 5-second limit
+(reassembly lifetime, confirmation deadline) covers one flight, and the slowest
+flight completes within 2.03 s. A first connection adds KeyFetch (§4).
+
+**Stopping early.** A sender stops its remaining copies as soon as the reply
+shows they are no longer needed, so the slow copies are mostly never sent:
+- The initiator stops sending ClientHello copies once it holds a **complete**
+  ServerHello for its `hs_id` (it then sends the confirmation packet). Stopping
+  at completion rather than at the first ServerHello fragment keeps the
+  responder's send budget (next point) growing while ServerHello is still in
+  flight.
+- The responder stops sending ServerHello copies on the confirmation packet
+  (first AEAD-valid packet under the new keys).
+- **Anti-amplification budget.** The responder never sends more ServerHello
+  bytes for an `hs_id` than it has received for that `hs_id`, duplicates
+  included. A spoofer that sends one ClientHello copy (22848 B) gets at most one
+  ServerHello copy (21056 B) sent to the victim, not three. A genuine initiator
+  keeps sending until ServerHello is complete, on the same schedule and with a
+  slightly larger flight that started first, so it stays ahead of the budget
+  (above ~8% loss the responder may briefly wait for more initiator bytes).
+- Typical bytes at 100 ms RTT with no loss: the initiator sends copy 1 plus ~33
+  datagrams of copy 2 (~38 KB); the responder copy 1 plus ~28 (~34 KB).
+  Worst case, all three copies: 68544 B and 63168 B.
 
 Rules:
-- Retransmissions are byte-identical. If the flight is still incomplete one RTO
-  after its last fragment arrived, the receiver sends one FragmentAck (22 B, smaller than
-  anything it acknowledges) and the sender resends, duplicated and paced, only
-  the missing fragments; with no FragmentAck it resends the whole flight.
+- Retransmissions are byte-identical. If a flight is still incomplete one RTO
+  after copy 3 should have ended, the receiver sends one FragmentAck (22 B,
+  smaller than anything it acknowledges) and the sender resends only the missing
+  fragments, on the same three-copy schedule; with no FragmentAck it restarts the
+  whole flight. A resend counts against the responder's send budget.
 - FragmentAcks are unauthenticated. A forged one can only suppress
   retransmission, which an on-path attacker could do by dropping packets anyway.
 - The responder reassembles by (source IP, port, `hs_id`) in a bounded table
@@ -216,7 +241,7 @@ Rules:
   ClientHello, and never sends more bytes than it received (42112 < 45696).
 - The initiator reassembles ServerHello for its one pending attempt only.
 
-### 3.4 HQC use and remaining choices — **DECISIONS 2, 4, 5**
+### 3.4 HQC use and remaining choices — **DECISIONS 2, 4**
 
 Flight body sizes (bytes) by HQC level and use of HQC:
 
@@ -238,9 +263,8 @@ Flight body sizes (bytes) by HQC level and use of HQC:
    responder per handshake.
 4. **Noise hash stays BLAKE2b** (existing code path); BLAKE3 is
    used only for identity hashing. Alternative: BLAKE3 for both.
-5. **Pre-connection pacing rate** (§3.3): proposed 1 Mbit/s. Slower is gentler
-   on thin paths but lengthens every handshake: at 250 kbit/s the two
-   flights take ~2.8 s to send.
+5. **Pre-connection pacing** (§3.3, decided): three whole copies at 10, 1 and
+   0.1 Mbit/s, stopped early by the reply.
 
 ### 3.5 Cost per handshake and DoS
 
@@ -266,14 +290,17 @@ Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[�
 - The blob is served as 14 pieces of 434 bytes (13 × 434 + 88). The piece index
   is in the selector and reply code, and the blob length is fixed by `magic1`,
   so no count or length field is needed.
-- The client sends all 14 requests, each **twice**, paced like handshake
-  fragments: one round trip plus ~100 ms of sending at 1 Mbit/s, 12544 B up,
-  ~11.9 KB down. It concatenates the pieces and accepts the blob only if
+- The client sends all 14 requests on the handshake schedule (three whole
+  copies at 10, 1 and 0.1 Mbit/s) and stops requesting a piece once it has it.
+  Copy 1 takes 5 ms and copy 2 another 50 ms, so with no loss the fetch takes
+  one RTT and 6–13 KB each way depending on RTT; at most 18816 B up if all three
+  copies run. It concatenates the pieces and
+  accepts the blob only if
   `derive_key(…, magic1 ‖ blob) == id`. A missing piece is re-requested alone;
   on a hash mismatch the client refetches everything once, then fails.
 - **Anti-amplification.** Every request is padded to 448 bytes and gets at most
   one response datagram (≤ 448 B), so a spoofed request can never make the
-  server send more than it received. Duplicated requests produce duplicated
+  server send more than it received. Repeated requests produce repeated
   responses at the same 1:1 ratio. No cookie and no server state are needed.
 - Dispatch: selectors and reply codes as in §3.3. A client accepts a response
   only for an outstanding `nonce`, which blocks off-path injection.
@@ -307,7 +334,8 @@ Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[�
 2. `pq3` crypto module: identity keypair, `blob`/`id` hashing, the `pqIK3` state
    machine on the existing Noise symmetric state, with test vectors.
 3. Pre-connection framing in `stp.rs`: the selector block and reply codes,
-   448-byte fragments sent twice and paced, FragmentAck selective repeat and the
+   448-byte fragments on the three-copy schedule with early stop and send
+   budget, FragmentAck selective repeat and the
    bounded reassembly table, alongside the existing IK selector.
 4. KeyFetch server and client, `PeerKeyStore`, connect integration.
 5. `PROTOCOL.md`: normative text replacing this draft; loopback and WAN tests
