@@ -1,7 +1,7 @@
 # Post-quantum STP: KEM triplet, handshake and key discovery (DRAFT)
 
 Status: design draft for review. Nothing here is implemented. Sizes assume the
-proposed defaults in §1; items marked **DECISION** need a choice before code.
+parameter sets in §1. All design decisions are taken (§1, §3.4).
 
 This fills the "magic1 dispatch boundary" contract in `PROTOCOL.md`: a new
 selector whose address material is a **32-byte BLAKE3 identity hash**, not a raw
@@ -13,7 +13,7 @@ key, with its own flights, fragmentation and key-resolution rules.
 |---|---|---:|---:|---:|
 | Elliptic curve | X25519 (as DH, i.e. DHKEM) | 32 | 32 | 32 |
 | Lattice | ML-KEM-768 (FIPS 203) | 1184 | 1088 | 64-byte seed `d‖z` |
-| Code | HQC-192 (HQC v5.0.0 / FIPS 207 initial public draft) | 4514 | 8978 | 4602 |
+| Code | HQC-128 (HQC v5.0.0 / FIPS 207 initial public draft) | 2241 | 4433 | 2321 |
 
 All shared secrets are 32 bytes. Security goal: the session is confidential and
 both peers are authenticated, and past sessions stay secret after static keys
@@ -23,21 +23,23 @@ HQC is the code-based slot by decision (Classic McEliece is out). Its shape is
 the opposite of McEliece: small public keys, **large ciphertexts**. That has
 three consequences that shape this design:
 
-- The whole public triplet is 5730 B. It is still too big for an address, so
+- The whole public triplet is 3457 B. It is still too big for an address, so
   the address carries a hash, but it is small enough to send inline and to fetch
   in one round trip (§4).
 - Because initiator keys are small, the initiator can be authenticated with the
   full triplet too.
-- Every HQC encapsulation puts ~9 KB in a flight, so handshakes are
-  ~22 KB / ~20 KB: 51 + 47 fragments of 448 B, each sent up to three times
+- Every HQC encapsulation puts ~4.4 KB in a flight, so handshakes are
+  ~13 KB / ~11 KB: 30 + 26 fragments of 448 B, each sent up to three times
   at 10, 1 and 0.1 Mbit/s (§3.3).
 
 HQC sizes are from the v5.0.0 specification as implemented by the `hqc-kem`
 crate; FIPS 207 is still a draft and its final sizes MUST be re-checked.
 
-**DECISION 1 — HQC level.** **HQC-192 (cat 3) proposed**, matching ML-KEM-768.
-HQC-128 (cat 1: pk 2241, ct 4433) cuts the handshake bodies to 12724 / 11098 B:
-30 + 26 fragments instead of 51 + 47. See the size table in §3.4.
+**Parameter levels (decided): ML-KEM-768 (cat 3) and HQC-128 (cat 1).**
+ML-KEM is the primary post-quantum defence and stays at the deployment norm
+(768); ML-KEM-512 would save only 4 fragments. HQC is the independent backup;
+NIST rates HQC-128 secure on its own, and it cuts the handshake from 51 + 47 to
+30 + 26 fragments compared with HQC-192 (pk 4514, ct 8978). See §3.4.
 
 Candidate crates (pure Rust, matching STP's no-C build and Cosmo target; not yet
 evaluated): `ml-kem` 0.3.x (RustCrypto) or `libcrux-ml-kem` (formally verified)
@@ -49,7 +51,7 @@ time review of whichever HQC crate we take part of step 1. X25519 stays on
 ## 2. Identity and address
 
 ```
-blob = x25519_pk[32] ‖ mlkem_ek[1184] ‖ hqc_pk[4514]                 (5730 B)
+blob = x25519_pk[32] ‖ mlkem_ek[1184] ‖ hqc_pk[2241]                 (3457 B)
 id   = BLAKE3.derive_key("STP PQ3 identity v1", magic1[6] ‖ blob)
 ```
 
@@ -73,17 +75,17 @@ one REKEY per direction as today) with `ChaChaPoly` and **BLAKE3** as HASH:
 HASHLEN = 32, BLOCKLEN = 64, HMAC-BLAKE3 inside Noise's HKDF, exactly as the
 Noise spec defines HASH-based HKDF. BLAKE3 is then the only hash in the
 protocol (identity, handshake). The existing IK selector keeps BLAKE2b.
-Protocol name `STP_pqIK3_25519+MLKEM768+HQC192_ChaChaPoly_BLAKE3`; prologue =
+Protocol name `STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3`; prologue =
 the six-byte selector.
 
 ```
 pre-message:  <- MixHash(id_R)                         responder identity hash
 
--> e        send e.x25519 (32), e.mlkem_ek (1184), e.hqc_pk (4514); MixHash each
+-> e        send e.x25519 (32), e.mlkem_ek (1184), e.hqc_pk (2241); MixHash each
    es       MixKey(DH(e.x25519, rs.x25519))
    skem_L   (c,k) = MLKEM.Encaps(rs.mlkem);  send c (1088); MixHash(c); MixKey(k)
-   skem_H   (c,k) = HQC.Encaps(rs.hqc);      send c (8978); MixHash(c); MixKey(k)
-   s        EncryptAndHash(blob_I)           (5730 + 16)
+   skem_H   (c,k) = HQC.Encaps(rs.hqc);      send c (4433); MixHash(c); MixKey(k)
+   s        EncryptAndHash(blob_I)           (3457 + 16)
    ss       MixKey(DH(s.x25519, rs.x25519))
    payload  EncryptAndHash(offer)            (257 + 16)
 
@@ -91,9 +93,9 @@ pre-message:  <- MixHash(id_R)                         responder identity hash
    ee       MixKey(DH(re, e.x25519))
    se       MixKey(DH(re, s.x25519))
    ekem_L   (c,k) = MLKEM.Encaps(e.mlkem_ek); send c (1088); MixHash(c); MixKey(k)
-   ekem_H   (c,k) = HQC.Encaps(e.hqc_pk);     send c (8978); MixHash(c); MixKey(k)
+   ekem_H   (c,k) = HQC.Encaps(e.hqc_pk);     send c (4433); MixHash(c); MixKey(k)
    skem_L   (c,k) = MLKEM.Encaps(s.mlkem_ek); send c (1088); MixHash(c); MixKey(k)
-   skem_H   (c,k) = HQC.Encaps(s.hqc_pk);     send c (8978); MixHash(c); MixKey(k)
+   skem_H   (c,k) = HQC.Encaps(s.hqc_pk);     send c (4433); MixHash(c); MixKey(k)
    payload  EncryptAndHash(choice)            (8 + 16)
 ```
 
@@ -140,9 +142,9 @@ assumes one: every handshake, FragmentAck and KeyFetch datagram is at most
 **448 bytes** (64 × 7). Probing has found a path that carried only 512 B, so
 1200 B would fail outright. After the handshake, normal TU probing takes over.
 
-ClientHello body (after the selector) is 21815 B; ServerHello body is 20188 B.
+ClientHello body (after the selector) is 12724 B; ServerHello body is 11098 B.
 Each is zero-padded and split into fixed 434-byte slices, never IP-fragmented.
-Because the sizes are fixed, the fragment counts are fixed (51 and 47), and the
+Because the sizes are fixed, the fragment counts are fixed (30 and 26), and the
 **fragment index is carried in the six-byte selector / reply prefix** instead of
 a header byte.
 
@@ -150,37 +152,37 @@ Selector block (all values odd because `magic1` is odd; arithmetic mod 2^48):
 
 | Selector | Meaning |
 |---|---|
-| `magic1 + 2·i`, i = 0..50 | ClientHello fragment i |
-| `magic1 + 2·(51 + i)`, i = 0..13 | KeyFetch request for piece i (§4) |
-| `magic1 + 2·65` | FragmentAck for a ServerHello (initiator → responder) |
+| `magic1 + 2·i`, i = 0..29 | ClientHello fragment i |
+| `magic1 + 2·(30 + i)`, i = 0..7 | KeyFetch request for piece i (§4) |
+| `magic1 + 2·38` | FragmentAck for a ServerHello (initiator → responder) |
 
 The address still carries only `magic1`; a responder recognises the selector
-block by `(sel − magic1) mod 2^48` being even and below 132.
+block by `(sel − magic1) mod 2^48` being even and below 78.
 
 Reply prefixes (responder → initiator) are `sender_prefix[2] ‖ ff ff ff ‖ code`:
-code 0x00..0x2e = ServerHello fragment 0..46, 0x40..0x4d = KeyFetch piece
-0..13, 0x80 = FragmentAck for a ClientHello. A pending initiator or fetcher
+code 0x00..0x19 = ServerHello fragment 0..25, 0x40..0x47 = KeyFetch piece
+0..7, 0x80 = FragmentAck for a ClientHello. A pending initiator or fetcher
 recognises them; a connected endpoint tries ordinary AEAD admission first, as
 for today's ServerHello.
 
 | Datagram (448 B unless noted) | Range | Contents |
 |---|---|---|
-| ClientHello fragment i (51) | 0..6 | `magic1 + 2·i` |
+| ClientHello fragment i (30) | 0..6 | `magic1 + 2·i` |
 | | 6..14 | `hs_id`: random per handshake attempt, fixed across retransmits |
-| | 14..448 | slice i of the padded 22134-byte body |
-| ServerHello fragment i (47) | 0..6 | reply prefix, code i |
+| | 14..448 | slice i of the padded 13020-byte body |
+| ServerHello fragment i (26) | 0..6 | reply prefix, code i |
 | | 6..14 | echoed `hs_id` |
-| | 14..448 | slice i of the padded 20398-byte body |
+| | 14..448 | slice i of the padded 11284-byte body |
 | FragmentAck (22 B) | 0..6 | ack selector or reply prefix code 0x80 |
 | | 6..14 | `hs_id` |
 | | 14..22 | u64 bitmap of fragments received so far |
 
 ClientHello body: `e.x25519` 0..32, `e.mlkem_ek` 32..1216, `e.hqc_pk`
-1216..5730, ML-KEM ct 5730..6818, HQC ct 6818..15796, encrypted `blob_I`
-15796..21542, encrypted offer 21542..21815, zero padding 21815..22134 (outside
+1216..3457, ML-KEM ct 3457..4545, HQC ct 4545..8978, encrypted `blob_I`
+8978..12451, encrypted offer 12451..12724, zero padding 12724..13020 (outside
 the Noise message). ServerHello body: `re` 0..32, ML-KEM ekem ct 32..1120, HQC
-ekem ct 1120..10098, ML-KEM skem ct 10098..11186, HQC skem ct 11186..20164,
-encrypted choice 20164..20188, zero padding 20188..20398.
+ekem ct 1120..5553, ML-KEM skem ct 5553..6641, HQC skem ct 6641..11074,
+encrypted choice 11074..11098, zero padding 11098..11284.
 
 **Three copies, decreasing rate.** Every pre-connection flight is sent three
 times, each whole copy (0..N−1) after the previous one, at decreasing paced
@@ -196,19 +198,19 @@ end.
 
 | | ClientHello | ServerHello |
 |---|---:|---:|
-| Datagrams per copy | 51 | 47 |
-| Copy 1 done (10 Mbit/s) | 18 ms | 17 ms |
-| Copy 2 done (1 Mbit/s) | 201 ms | 185 ms |
-| Copy 3 done (0.1 Mbit/s) | 2.03 s | 1.87 s |
-| Whole flight arrives, 1% loss | 99.995% (60% with one copy) | 99.995% (62%) |
-| Whole flight arrives, 5% loss | 99.4% (7%) | 99.4% (9%) |
-| Whole flight arrives, 10% loss | 95.0% (0.5%) | 95.4% (0.7%) |
-| Needs copy 3, 1% / 5% loss | 0.5% / 12% | 0.5% / 11% |
+| Datagrams per copy | 30 | 26 |
+| Copy 1 done (10 Mbit/s) | 11 ms | 9 ms |
+| Copy 2 done (1 Mbit/s) | 118 ms | 103 ms |
+| Copy 3 done (0.1 Mbit/s) | 1.19 s | 1.03 s |
+| Whole flight arrives, 1% loss | 99.997% (74% with one copy) | 99.997% (77%) |
+| Whole flight arrives, 5% loss | 99.6% (21%) | 99.7% (26%) |
+| Whole flight arrives, 10% loss | 97.0% (4%) | 97.4% (6%) |
+| Needs copy 3, 1% / 5% loss | 0.3% / 7% | 0.3% / 6% |
 
-Handshake time, plus one RTT: ~35 ms of sending with no loss, up to ~0.39 s when
-copy 2 fills the gaps, up to ~3.9 s when copy 3 is needed. Each 5-second limit
+Handshake time, plus one RTT: ~20 ms of sending with no loss, up to ~0.22 s when
+copy 2 fills the gaps, up to ~2.2 s when copy 3 is needed. Each 5-second limit
 (reassembly lifetime, confirmation deadline) covers one flight, and the slowest
-flight completes within 2.03 s. A first connection adds KeyFetch (§4).
+flight completes within 1.19 s. A first connection adds KeyFetch (§4).
 
 **Stopping early.** A sender stops its remaining copies as soon as the reply
 shows they are no longer needed, so the slow copies are mostly never sent:
@@ -221,14 +223,15 @@ shows they are no longer needed, so the slow copies are mostly never sent:
   (first AEAD-valid packet under the new keys).
 - **Anti-amplification budget.** The responder never sends more ServerHello
   bytes for an `hs_id` than it has received for that `hs_id`, duplicates
-  included. A spoofer that sends one ClientHello copy (22848 B) gets at most one
-  ServerHello copy (21056 B) sent to the victim, not three. A genuine initiator
+  included. A spoofer that sends one ClientHello copy (13440 B) gets at most one
+  ServerHello copy (11648 B) sent to the victim, not three. A genuine initiator
   keeps sending until ServerHello is complete, on the same schedule and with a
   slightly larger flight that started first, so it stays ahead of the budget
-  (above ~8% loss the responder may briefly wait for more initiator bytes).
-- Typical bytes at 100 ms RTT with no loss: the initiator sends copy 1 plus ~33
-  datagrams of copy 2 (~38 KB); the responder copy 1 plus ~28 (~34 KB).
-  Worst case, all three copies: 68544 B and 63168 B.
+  (above ~13% loss the responder may briefly wait for more initiator bytes).
+- Typical bytes at 100 ms RTT with no loss: copy 2 is short enough (~107 ms /
+  ~93 ms) that both sides send copies 1 and 2 before the reply lands: the
+  initiator ~27 KB, the responder ~23 KB; copy 3 is cut off almost at once.
+  Worst case, all three copies: 40320 B and 34944 B.
 
 Rules:
 - Retransmissions are byte-identical. If a flight is still incomplete one RTO
@@ -239,12 +242,12 @@ Rules:
 - FragmentAcks are unauthenticated. A forged one can only suppress
   retransmission, which an on-path attacker could do by dropping packets anyway.
 - The responder reassembles by (source IP, port, `hs_id`) in a bounded table
-  (proposed: 4 per source IP, 256 total, 5 s lifetime, ~22 KB each, ~5.7 MB
+  (proposed: 4 per source IP, 256 total, 5 s lifetime, ~13 KB each, ~3.3 MB
   cap), ignores duplicate fragments, replies only after a complete, fully valid
-  ClientHello, and never sends more bytes than it received (42112 < 45696).
+  ClientHello, and never sends more bytes than it received (34944 < 40320).
 - The initiator reassembles ServerHello for its one pending attempt only.
 
-### 3.4 HQC use and remaining choices — **DECISION 2**
+### 3.4 HQC use and design decisions
 
 Flight body sizes (bytes) by HQC level and use of HQC:
 
@@ -252,16 +255,16 @@ Flight body sizes (bytes) by HQC level and use of HQC:
 |---|---:|---:|
 | A. HQC in both statics, not ephemeral | 17301 / 11210 | 10483 / 6665 |
 | B. A without HQC initiator auth | 17301 / 2232 | 10483 / 2232 |
-| C. **Chosen**: A plus ephemeral HQC (triplet forward secrecy) | 21815 / 20188 | 12724 / 11098 |
+| C. A plus ephemeral HQC (triplet forward secrecy) | 21815 / 20188 | **12724 / 11098 (chosen)** |
 
 2. **Initiator authentication uses the full triplet.** Dropping HQC from it
-   would save ~9 KB in msg 2 but leave initiator authentication on X25519 +
+   would save ~4.4 KB in msg 2 but leave initiator authentication on X25519 +
    ML-KEM. msg 1 would not shrink because `blob_I` must be sent whole for the
-   responder to compute `id_I`. Proposed: keep.
+   responder to compute `id_I`. Decided: keep (variant C includes it).
 3. **Forward secrecy uses the full triplet** (decided, variant C). The initiator
    generates a fresh HQC keypair per handshake and the responder encapsulates to
    it, so a recorded session stays secret after both static keys are stolen
-   unless all three families are broken. Cost over A: +4514 B in msg 1, +8978 B
+   unless all three families are broken. Cost over A: +2241 B in msg 1, +4433 B
    in msg 2, one HQC keygen + decaps for the initiator and one HQC encaps for the
    responder per handshake.
 4. **Noise hash is BLAKE3** (decided), so one hash covers the whole protocol.
@@ -274,31 +277,31 @@ Flight body sizes (bytes) by HQC level and use of HQC:
 
 Responder: 1 ML-KEM decaps, 1 HQC decaps, 2 ML-KEM encaps, 2 HQC encaps, X25519
 keygen + 4 DH, all before any proof that the initiator is genuine, for a
-spoofable 22 KB input held in a reassembly table. Initiator: X25519, ML-KEM and
+spoofable 13 KB input held in a reassembly table. Initiator: X25519, ML-KEM and
 HQC keygen, 1 ML-KEM + 1 HQC encaps, 2 ML-KEM + 2 HQC decaps, 4 DH. Implementation must benchmark
 these and bound handshake work and reassembly per source and globally. A
 WireGuard-style stateless cookie under load is a follow-up, not part of v1.
 
 ## 4. Key discovery: `KeyFetch`
 
-A client holding only an address must obtain the responder's 5730-byte `blob`.
+A client holding only an address must obtain the responder's 3457-byte `blob`.
 The data is public and **self-authenticating** against `id`, so it is served in
 plaintext by any STP endpoint for its own identities (and could be mirrored by
 anyone — files, DNS, gossip — without trust).
 
 ```
-Request   (magic1 + 2·(51+i))[6] ‖ nonce[8] ‖ id[32] ‖ zero padding to 448 B
+Request   (magic1 + 2·(30+i))[6] ‖ nonce[8] ‖ id[32] ‖ zero padding to 448 B
 Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[≤ 434]
 ```
 
-- The blob is served as 14 pieces of 434 bytes (13 × 434 + 88). The piece index
+- The blob is served as 8 pieces of 434 bytes (7 × 434 + 419). The piece index
   is in the selector and reply code, and the blob length is fixed by `magic1`,
   so no count or length field is needed.
-- The client sends all 14 requests on the handshake schedule (three whole
+- The client sends all 8 requests on the handshake schedule (three whole
   copies at 10, 1 and 0.1 Mbit/s) and stops requesting a piece once it has it.
-  Copy 1 takes 5 ms and copy 2 another 50 ms, so with no loss the fetch takes
-  one RTT and 6–13 KB each way depending on RTT; at most 18816 B up if all three
-  copies run. It concatenates the pieces and
+  Copy 1 takes 3 ms and copy 2 another 29 ms, so with no loss the fetch takes
+  one RTT and 3.5–7 KB each way depending on RTT; at most 10752 B up if all
+  three copies run. It concatenates the pieces and
   accepts the blob only if
   `derive_key(…, magic1 ‖ blob) == id`. A missing piece is re-requested alone;
   on a hash mismatch the client refetches everything once, then fails.
@@ -315,7 +318,7 @@ Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[�
 
 ### 4.1 Cache
 
-- Keyed by `id`. Entries are immutable (5.7 KB each); no expiry or invalidation
+- Keyed by `id`. Entries are immutable (3.5 KB each); no expiry or invalidation
   is needed.
 - Library API (proposed): a `PeerKeyStore` trait (`get(id)`, `put(id, blob)`),
   a default bounded in-memory store, an optional directory store
@@ -330,7 +333,7 @@ Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[�
 - Parsed keys (ML-KEM `ek` with the FIPS 203 modulus check, HQC pk) are cached in
   memory per peer, not re-parsed per handshake.
 
-## 5. Implementation plan (after the decisions above)
+## 5. Implementation plan
 
 1. Crate evaluation: KATs for the ML-KEM and HQC candidates, a constant-time
    review of the HQC crate, timings of keygen / encaps / decaps on Linux x86-64,
