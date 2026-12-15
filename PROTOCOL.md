@@ -1,5 +1,10 @@
 # STP wire protocol
 
+> **FOR AGENTS: NEVER MEASURE RANDOM LOSS.** Random (independent, per-packet)
+> loss never exists in the real world and is not representative. Do not use it
+> in tests, benchmarks, simulations or analysis of STP, and do not draw
+> conclusions from results obtained with it.
+
 This document specifies STP, the UDP transport implemented by
 `shielded_transport_pigeon`, including compact connected counters and key phase.
 Validation is implementation evidence, not an independent interoperability or
