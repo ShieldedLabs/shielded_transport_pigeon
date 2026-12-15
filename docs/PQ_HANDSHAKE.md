@@ -74,7 +74,9 @@ Symmetric state: Noise machinery (MixHash/MixKey/EncryptAndHash, Split, then
 one REKEY per direction as today) with `ChaChaPoly` and **BLAKE3** as HASH:
 HASHLEN = 32, BLOCKLEN = 64, HMAC-BLAKE3 inside Noise's HKDF, exactly as the
 Noise spec defines HASH-based HKDF. BLAKE3 is then the only hash in the
-protocol (identity, handshake). The existing IK selector keeps BLAKE2b.
+protocol (identity, handshake). Decided: Noise IK (`0xa91aaca6f0f9`, BLAKE2b)
+stays supported alongside the PQ selector and is removed in a future version;
+nothing new uses BLAKE2.
 Protocol name `STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3`; prologue =
 the six-byte selector.
 
@@ -275,7 +277,9 @@ Rules:
 - Retransmissions are byte-identical. If the initiator holds no complete
   ServerHello one RTO after its copy 3 should have ended, it sends the whole
   ClientHello again (same `hs_id`, same bytes) on the three-copy schedule, up to
-  the connect timeout. The responder keeps fragments and its ServerHello for an
+  the connect timeout (decided). This is deliberate: repeated ClientHellos are
+  what punch UDP holes through NATs when both sides connect to each other at
+  once, as STP's simultaneous initiation does. The responder keeps fragments and its ServerHello for an
   `hs_id` for the 5 s lifetime; a ClientHello fragment arriving after its own
   ServerHello schedule has ended restarts that schedule, within the send budget.
   Partial ClientHellos simply keep collecting fragments from the repeat.
@@ -361,11 +365,10 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
 
 - Keyed by `id`. Entries are immutable (3.5 KB each); no expiry or invalidation
   is needed.
-- Library API (proposed): a `PeerKeyStore` trait (`get(id)`, `put(id, blob)`),
-  a default bounded in-memory store, an optional directory store
-  (`<hex id>.stpkey` = `blob`, re-verified against `id` on load), and
-  `preload_peer_key(blob)` for keys distributed out of band. `IdentityKeyPair`
-  exports its `public_key_blob()` for that.
+- Decided: one built-in cache with a configurable number of slots; when full,
+  first in, first out (the oldest entry is evicted). `preload_peer_key(blob)`
+  adds keys distributed out of band; `IdentityKeyPair` exports its
+  `public_key_blob()` for that.
 - `try_connect(address)` with a cache miss runs KeyFetch, then the handshake; a
   fetch failure is reported as a distinct connect failure.
 - A responder learns `blob_I` in every ClientHello, so it MAY add confirmed
