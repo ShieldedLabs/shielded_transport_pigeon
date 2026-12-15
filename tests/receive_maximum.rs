@@ -18,7 +18,11 @@ const LARGE: usize = 20_000;
 fn key() -> IdentityKeyPair {
     new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap()
 }
-fn make_pump(port: u16, key: &IdentityKeyPair, receive_maximum: Option<usize>) -> (Pump, LockfreeEndpoint) {
+fn make_pump(
+    port: u16,
+    key: &IdentityKeyPair,
+    receive_maximum: Option<usize>,
+) -> (Pump, LockfreeEndpoint) {
     new_pump_with_options(
         vec![key.clone()],
         port,
@@ -26,7 +30,11 @@ fn make_pump(port: u16, key: &IdentityKeyPair, receive_maximum: Option<usize>) -
         (1_000_000, 64 << 20, 64 << 20),
         CEILING,
         NetworkThreadOptions {
-            rings: RingConfig { send: 1024, control: 256, receive: 4096 },
+            rings: RingConfig {
+                send: 1024,
+                control: 256,
+                receive: 4096,
+            },
             receive_maximum,
             ..Default::default()
         },
@@ -45,7 +53,10 @@ impl Worker {
                 pump.run_for(Duration::from_millis(5));
             }
         });
-        Worker { stop, join: Some(join) }
+        Worker {
+            stop,
+            join: Some(join),
+        }
     }
 }
 impl Drop for Worker {
@@ -57,7 +68,9 @@ impl Drop for Worker {
     }
 }
 fn message(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
 }
 /// Next event within `timeout`, or None.
 fn next(ep: &mut LockfreeEndpoint, timeout: Duration) -> Option<Event> {
@@ -75,7 +88,11 @@ fn next(ep: &mut LockfreeEndpoint, timeout: Duration) -> Option<Event> {
 fn connected(ep: &mut LockfreeEndpoint) -> (ConnectionKey, [u8; 64]) {
     loop {
         match next(ep, Duration::from_secs(10)).expect("connect timeout") {
-            Event::Connected { peer, handshake_hash, .. } => return (peer, handshake_hash),
+            Event::Connected {
+                peer,
+                handshake_hash,
+                ..
+            } => return (peer, handshake_hash),
             Event::ConnectFailed { .. } => panic!("connect failed"),
             _ => {}
         }
@@ -123,15 +140,28 @@ impl Pair {
     fn send(&mut self, len: usize, seed: u8) -> Vec<u8> {
         let m = message(len, seed);
         let mut copy = m.clone();
-        assert!(self.tx.try_send(self.tx_peer, 0, Dscp::BestEffort, &mut copy));
+        assert!(self
+            .tx
+            .try_send(self.tx_peer, 0, Dscp::BestEffort, &mut copy));
         m
     }
     fn set(&mut self, hash: [u8; 64], bytes: usize, token: u64) -> ReceiveMaximumResult {
-        assert!(self.rx.try_set_receive_maximum(self.peer, hash, bytes, token));
+        assert!(self
+            .rx
+            .try_set_receive_maximum(self.peer, hash, bytes, token));
         loop {
             match next(&mut self.rx, Duration::from_secs(5)).expect("no completion") {
-                Event::ReceiveMaximum { peer, handshake_hash, bytes: b, token: t, result } => {
-                    assert_eq!((peer, handshake_hash, b, t), (self.peer, hash, bytes, token));
+                Event::ReceiveMaximum {
+                    peer,
+                    handshake_hash,
+                    bytes: b,
+                    token: t,
+                    result,
+                } => {
+                    assert_eq!(
+                        (peer, handshake_hash, b, t),
+                        (self.peer, hash, bytes, token)
+                    );
                     return result;
                 }
                 Event::Message { .. } => {}
@@ -142,7 +172,10 @@ impl Pair {
     /// The next rx event that is a message or a disconnect, within `timeout`.
     fn outcome(&mut self, timeout: Duration) -> Option<Event> {
         let deadline = Instant::now() + timeout;
-        while let Some(e) = next(&mut self.rx, deadline.saturating_duration_since(Instant::now())) {
+        while let Some(e) = next(
+            &mut self.rx,
+            deadline.saturating_duration_since(Instant::now()),
+        ) {
             if matches!(e, Event::Message { .. } | Event::Disconnected { .. }) {
                 return Some(e);
             }
@@ -158,7 +191,9 @@ impl Pair {
     }
     fn expect_oversize_disconnect(&mut self) {
         match self.outcome(Duration::from_secs(10)) {
-            Some(Event::Disconnected { reason, .. }) => assert_eq!(reason, DisconnectReason::TimedOut),
+            Some(Event::Disconnected { reason, .. }) => {
+                assert_eq!(reason, DisconnectReason::TimedOut)
+            }
             Some(Event::Message { data, .. }) => panic!("delivered {} bytes", data.len()),
             _ => panic!("no disconnect"),
         }
@@ -204,7 +239,10 @@ fn lower_withholds_wholes_and_disconnects_on_fragments() {
     // A Whole frame over the maximum is withheld (packet not acknowledged): no
     // delivery, no disconnect.
     p.send(WHOLE, 5);
-    assert!(p.outcome(Duration::from_millis(500)).is_none(), "whole over maximum was delivered");
+    assert!(
+        p.outcome(Duration::from_millis(500)).is_none(),
+        "whole over maximum was delivered"
+    );
     // Within the maximum still delivers.
     let small = p.send(400, 6);
     p.expect_message(&small);
@@ -218,12 +256,21 @@ fn invalid_unknown_and_stale_requests() {
     let mut p = Pair::new(58130, None);
     assert_eq!(p.set(p.hash, 0, 1), ReceiveMaximumResult::Invalid);
     assert_eq!(p.set(p.hash, CEILING + 1, 2), ReceiveMaximumResult::Invalid);
-    assert_eq!(p.set([7; 64], 100, 3), ReceiveMaximumResult::StaleAssociation);
+    assert_eq!(
+        p.set([7; 64], 100, 3),
+        ReceiveMaximumResult::StaleAssociation
+    );
     assert_eq!(p.set(p.hash, CEILING, 4), ReceiveMaximumResult::Applied);
-    let other = ConnectionKey { ip: Ipv6Addr::LOCALHOST, port: 1, key_15_bits: 0 };
+    let other = ConnectionKey {
+        ip: Ipv6Addr::LOCALHOST,
+        port: 1,
+        key_15_bits: 0,
+    };
     assert!(p.rx.try_set_receive_maximum(other, p.hash, 100, 5));
     match next(&mut p.rx, Duration::from_secs(5)) {
-        Some(Event::ReceiveMaximum { token: 5, result, .. }) => {
+        Some(Event::ReceiveMaximum {
+            token: 5, result, ..
+        }) => {
             assert_eq!(result, ReceiveMaximumResult::UnknownPeer)
         }
         _ => panic!("no completion"),
@@ -251,13 +298,19 @@ fn replacement_starts_from_the_default_and_stale_controls_do_not_apply() {
                 new_hash = Some(handshake_hash);
                 seen.push("Connected".into())
             }
-            Event::ReceiveMaximum { token, result, .. } => seen.push(format!("ReceiveMaximum {token} {result:?}")),
+            Event::ReceiveMaximum { token, result, .. } => {
+                seen.push(format!("ReceiveMaximum {token} {result:?}"))
+            }
             _ => {}
         }
     }
     assert_eq!(
         seen,
-        ["Disconnected Replaced", "Connected", "ReceiveMaximum 2 StaleAssociation"],
+        [
+            "Disconnected Replaced",
+            "Connected",
+            "ReceiveMaximum 2 StaleAssociation"
+        ],
     );
     let new_hash = new_hash.unwrap();
     assert_ne!(new_hash, old);
