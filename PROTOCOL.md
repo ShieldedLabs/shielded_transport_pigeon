@@ -1110,7 +1110,10 @@ packets** to use a tail, provided its remainder fits a fresh packet with the
 15-byte fragment header. Both pieces carry the same full message ID. A
 continuation cannot be chopped into a third piece as another tail filler. No
 small plain message is retransmitted/FEC-rescued by this rule. These sender
-choices do not limit a receiver to two fragments per message.
+choices do not limit a receiver to two fragments per message. So an
+application that needs a lone small message delivered must detect and handle
+its loss itself; whole-message duplication, used only while risk is high,
+makes that loss less likely but does not remove it.
 
 For plain fragments, `offset + data_len` MUST fit u32, the receiver's local
 application maximum, and STP's 2 MiB plain-reassembly bound. The final
@@ -1292,6 +1295,32 @@ A lower delayed count is harmless and does not invalidate its other positive
 receipts. CE feedback is idempotent under ACK loss, duplication and reordering.
 An authenticated receiver is still trusted to report CE honestly: plausibility
 is not proof that any particular packet really experienced congestion.
+
+**ACK timing** (local receiver policy). This implementation schedules an ACK
+once n admitted data packets are unacknowledged, or once the oldest of them
+is t old, whichever comes first. The first packet of a connection, CE marks
+and sequence gaps have their own earlier deadlines. n is at least 8 and at
+most 64; it grows with the packet rate and stays large enough that ACK bytes
+are at most about 2% of data bytes. t is RTT/8, clamped to [1 ms, 10 ms], and
+at least the time n packets take to arrive, but never above 10 ms.
+
+Implementation note on the receive time (advice, not a wire change): stamp a
+packet's receive time when STP reads it from the socket or ring, as the Rust,
+Eight and C implementations do. Some platforms provide an earlier timestamp
+from a lower layer, such as a window manager or OS queue stamping the packet
+when it is enqueued (Serenum boards do this). If such a stamp is used, a
+receiver that drains its queue late sees every packet as already older than
+t. Each packet's deadline has then already passed, and it sends an ACK on
+every service pass: an ACK storm. On a Serenum VF2L board this was 27.9k ACKs
+for 37.6k packets of a 48 MB download, about 20% of its CPU, and an
+overflowing receive ring (649 packets lost). A receiver that must use such a
+stamp counts the delay from the later of the packet's arrival time and the
+time it last sent an ACK. The deadline is then `max(arrival, last_ack) + t`
+instead of `arrival + t`. An unbacklogged receiver behaves exactly as before.
+A backlogged one again batches n packets or waits t. Brevis made this change
+(lingua_brevis 8a041df69): on that board the download went from 8.2 to
+12.7 MB/s, with 3508 ACKs for 36228 packets and 3 packets lost. The delay_us
+field still measures from the sample's real receive time.
 
 ## Key epochs and operational rotation
 
@@ -2496,15 +2525,46 @@ Base floor: `p_base = min(max(RAND_MULT × p̂, P), RAND_MAX)` with P = 0.001
 Raw risk uses SRC = 4 (both signals must be high):
 
     ramp(x, lo, hi) = clamp((x − lo)/(hi − lo), 0, 1)
-    cc    = ramp(rate / anchor, 0.98, 1.02)        (anchor unknown → 1)
+    cc    = ramp(rate / anchor, 0.98, 1.02)
     queue = ramp(qd / qd_ref, 0.5, 0.7)            (qd_ref unknown → cc)
     raw   = min(cc, queue)
 
-rate is the current CC rate and anchor the last discovered event rate.
+Both are sampled on every send pass. rate is that pass's sending rate after
+the local cap, the pump-wide outgoing level and the delivery-backed limit (in a
+gated pool window also capped at its plan share, see "Pool window"), or 0
+while **Repair** quiets risk. anchor is the CC curve anchor, the same value
+the rate curve grows from. It is always known and at least 1
+micro-packet/s:
+
+- it is the initial rate, 100 pps, from connection creation, and is set to
+  100 pps again on the first send pass while no event time is recorded;
+- the first usable RTT sample replaces it with the startup seed rate (the
+  capped seed of "RTT-seeded network-byte startup"), the rate startup starts
+  from;
+- after that, accepted congestion events, startup exit, outage resume, the
+  return to SOLO, the pool-dissolve handoff and TU rescaling set it as their
+  own sections describe. Startup growth does not move it.
+
 `qd = latest delay-corrected sample − connection min RTT`. `qd_ref` is the
 qd measured at the last accepted congestion event of any kind; an event that
 measures qd = 0 keeps the previous reference. Each event also updates the
-anchor. Before the first congestion event both are unknown, so raw risk is 1.
+anchor.
+
+Before the first congestion event that measures qd > 0, `qd_ref` is unknown,
+so queue = cc and raw = cc. Raw risk then depends only on rate / anchor. It
+is 0.5 while the rate equals the anchor, as at the 100 pps bootstrap and
+right after the startup seed is installed. It is 0 at or below 0.98 × anchor
+and reaches 1 above 1.02 × anchor. So nothing is duplicated at the start of a
+connection. But startup raises the rate from its seed while the anchor stays
+at the seed. Once the rate exceeds 1.02 × the seed, raw and stepped risk are 1
+and every datagram with whole frames is sent twice. This lasts until a
+congestion event sets `qd_ref`, or until an anchor update or a lower rate
+brings rate / anchor back below 1.02. A connection whose rate never rises
+more than 2% above its anchor duplicates nothing before its first event. A
+connection that keeps growing without loss can keep duplicating. Example: a
+lossless 500 Mbit/s path, 1000-byte messages every 1 ms. The rate reached
+6816 pps against a 750 pps anchor with no congestion event, and every whole
+message from about 300 ms on was sent twice.
 
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
