@@ -532,6 +532,10 @@ pub mod receive_memory {
         pub(crate) fn worker_limit_reached(&self) -> bool {
             self.workers.load(Ordering::Acquire) >= self.worker_limit
         }
+        /// No charged receive memory and no decode worker.
+        pub(crate) fn holds_nothing(&self) -> bool {
+            self.used.load(Ordering::Acquire) == 0 && self.workers.load(Ordering::Acquire) == 0
+        }
         pub fn limit(&self) -> usize {
             self.limit
         }

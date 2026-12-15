@@ -2165,6 +2165,199 @@ fn send_interval_ns(rate_upps: u64) -> u64 {
 /// hypervisor stalls of tens of milliseconds; 500 us bounds the added burst to
 /// about 15 packets at 30k pps and the added ACK latency to 0.5 ms.
 pub(crate) const ACTIVE_RETRY_NS: u64 = 500_000;
+/// Idle peers are served on this slow lane instead of every pass.
+const PUMP_SLOW_LANE_NS: u64 = 1_000_000_000;
+/// A peer that sent or heard a packet this recently is not idle (it may still
+/// wait on its own timers).
+const PUMP_IDLE_HOLD_NS: u64 = 200_000_000;
+/// A parked peer with no earlier deadline is still served this often, the
+/// pump's sleep cap: a pass that served every peer reached each at least this
+/// often too.
+const PUMP_PARK_MAX_NS: u64 = 100_000_000;
+/// FxHash-style hasher for connection keys (SipHash dominated the per-pass walks).
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(n as u64);
+    }
+}
+type KeyMap<V> = HashMap<ConnectionKey, V, std::hash::BuildHasherDefault<KeyHasher>>;
+/// Connected peers the pump leaves out of its per-pass service until a due
+/// time (Brevis pump/frame.lbc: only active peers on the fast path).
+/// - A timer peer (nothing to send, no active retry) is parked until its own
+///   earliest deadline, at most PUMP_PARK_MAX_NS.
+/// - An idle peer (also nothing in flight, no ACK pending, no outage,
+///   replacement or old cipher, quiet for PUMP_IDLE_HOLD_NS, and no deadline
+///   before the slow lane) is parked until the shared ~1 s slow-lane tick,
+///   where all of them are served and reclassified together.
+/// A peer leaves at once when it gets work: a packet, an application send, a
+/// command. The value holds the due time and the peer's queued send bytes at
+/// parking (readiness accounting).
+/// `active` holds every other connection key, so a pass walks only those. It
+/// is rebuilt from the connection map when the counts disagree (a connection
+/// came or went outside the pump's own service) or after a handshake packet.
+#[derive(Default)]
+struct PumpIdle {
+    /// Due time, queued send bytes, and the pool-window view (frozen while
+    /// parked) with whether it is left to `quiet` instead of given each pass.
+    peers: KeyMap<(u64, usize, Option<pool_window::View>, bool)>,
+    /// Totals of the quiet views.
+    quiet: pool_window::Quiet,
+    due: std::collections::BTreeSet<(u64, ConnectionKey)>,
+    used: usize,
+    slow_lane_ns: u64,
+    active: KeyMap<()>,
+    rescan: bool,
+    /// Connections may have come or gone since the last `take_changed`.
+    changed: bool,
+    /// Connection count at the last `take_changed`, and when it last said yes.
+    seen_len: usize,
+    changed_ns: u64,
+}
+impl PumpIdle {
+    fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+    fn len(&self) -> usize {
+        self.peers.len()
+    }
+    fn contains(&self, key: &ConnectionKey) -> bool {
+        !self.peers.is_empty() && self.peers.contains_key(key)
+    }
+    fn next_due(&self) -> Option<u64> {
+        self.due.first().map(|(due, _)| *due)
+    }
+    /// A quiet peer (a view, idle, nothing in flight) leaves the pool window's views.
+    fn park(
+        &mut self,
+        key: ConnectionKey,
+        due: u64,
+        view: Option<pool_window::View>,
+        quiet: bool,
+        used: usize,
+    ) {
+        self.unpark(&key);
+        self.active.remove(&key);
+        if quiet {
+            let v = view.unwrap();
+            self.quiet.lost += v.lost;
+            self.quiet.acked_pkts += v.acked_pkts;
+        }
+        self.peers.insert(key, (due, used, view, quiet));
+        self.due.insert((due, key));
+        self.used += used;
+    }
+    fn unpark(&mut self, key: &ConnectionKey) -> bool {
+        if self.peers.is_empty() {
+            return false;
+        }
+        let Some((due, used, view, quiet)) = self.peers.remove(key) else {
+            return false;
+        };
+        if quiet {
+            let v = view.unwrap();
+            self.quiet.lost -= v.lost;
+            self.quiet.acked_pkts -= v.acked_pkts;
+        }
+        self.due.remove(&(due, *key));
+        self.used -= used;
+        true
+    }
+    /// The key gets served from the next pass on (a key with no connection
+    /// is dropped at the next rebuild).
+    fn wake(&mut self, key: &ConnectionKey) {
+        if self.unpark(key) || !self.active.contains_key(key) {
+            self.active.insert(*key, ());
+        }
+    }
+    /// A connection the pump itself removed.
+    fn removed(&mut self, key: &ConnectionKey) {
+        self.unpark(key);
+        self.active.remove(key);
+        self.changed = true;
+    }
+    /// Whether a connection may have gone since the last call: lets per-pass
+    /// bookkeeping over all peers run only then.
+    /// Also true at least every `PUMP_PARK_MAX_NS`, as a backstop.
+    fn take_changed(&mut self, len: usize, now: u64) -> bool {
+        let changed = self.changed
+            || self.rescan
+            || len != self.seen_len
+            || now.saturating_sub(self.changed_ns) >= PUMP_PARK_MAX_NS;
+        if changed {
+            self.changed_ns = now;
+        }
+        self.changed = false;
+        self.seen_len = len;
+        changed
+    }
+    /// Brings `active` back in line with the connection map when it may differ.
+    fn sync<V>(&mut self, connections: &HashMap<ConnectionKey, V>) {
+        if !self.rescan && self.active.len() + self.peers.len() == connections.len() {
+            return;
+        }
+        self.rescan = false;
+        self.changed = true;
+        let gone: Vec<ConnectionKey> =
+            self.peers.keys().filter(|k| !connections.contains_key(*k)).copied().collect();
+        for key in gone {
+            self.unpark(&key);
+        }
+        self.active.clear();
+        for key in connections.keys() {
+            if !self.peers.contains_key(key) {
+                self.active.insert(*key, ());
+            }
+        }
+    }
+    /// Unpark every peer due by `now`.
+    fn wake_due(&mut self, now: u64) {
+        while let Some(&(due, key)) = self.due.first() {
+            if due > now {
+                break;
+            }
+            self.unpark(&key);
+            self.active.insert(key, ());
+        }
+    }
+    /// A handshake packet names an address, not a connection key.
+    fn wake_address(&mut self, ip: &Ipv6Addr, port: u16) {
+        self.rescan = true;
+        if self.peers.is_empty() {
+            return;
+        }
+        let keys: Vec<ConnectionKey> = self
+            .peers
+            .keys()
+            .filter(|key| key.port == port && key.ip == *ip)
+            .copied()
+            .collect();
+        for key in keys {
+            self.unpark(&key);
+        }
+    }
+    fn wake_all(&mut self) {
+        self.peers.clear();
+        self.due.clear();
+        self.used = 0;
+        self.quiet = Default::default();
+        self.rescan = true;
+    }
+}
 fn next_service_deadline(now: u64, due: u64) -> u64 {
     if due <= now {
         now.saturating_add(ACTIVE_RETRY_NS)
@@ -8397,6 +8590,9 @@ pub(crate) fn new_reference_pump_with_options(
         let mut receive_round = 0usize;
         let mut receiving = true;
         let mut send_keys = VecDeque::<ConnectionKey>::new();
+        let mut pump_idle = PumpIdle::default();
+        let mut walk_keys = Vec::<ConnectionKey>::new();
+        let mut views = Vec::<pool_window::View>::new();
         let mut fec_sweep_keys = VecDeque::<ConnectionKey>::new();
         let mut fec_sweep_root_index = 0usize;
         let mut active_wait = None::<std::time::Instant>;
@@ -8432,6 +8628,8 @@ pub(crate) fn new_reference_pump_with_options(
                         network_now,
                     );
                     socket = socket_owner.0;
+                    // A network check may tear down or re-pin any connection.
+                    pump_idle.wake_all();
                     if let Some(broken) = checked {
                         if let Some(n) = thread_inner.native.get() {
                             n.counters
@@ -8526,6 +8724,7 @@ pub(crate) fn new_reference_pump_with_options(
                         if ring_state.pending.is_empty() && prefer_control {
                             if let Some(control) = unsafe { n.control.pop() } {
                                 n.input_drained(&thread_inner.ready, true);
+                                pump_idle.wake_all();
                                 match control {
                                     Control::Connect(address) => {
                                         let peer = address.connection_key();
@@ -8610,6 +8809,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             });
                                         if fits {
                                             let message = unsafe { lane.ring.pop() }.unwrap();
+                                            pump_idle.wake(&peer);
                                             n.budget
                                                 .pending
                                                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -8659,6 +8859,8 @@ pub(crate) fn new_reference_pump_with_options(
                 }
                 if let Some((mut req, disconnect)) = thread_inner.take_request() {
                     budget.admitted();
+                    // The exchange may reach any connection (sends, connects, kills).
+                    pump_idle.wake_all();
                     if let Some(peer) = disconnect {
                         refresh.cancel(&peer);
                         connections_map.remove(&peer);
@@ -8899,6 +9101,7 @@ pub(crate) fn new_reference_pump_with_options(
                             &application_protocols,
                         );
                         budget.progressed();
+                        pump_idle.wake(&peer);
                         if let Some(conn) = connections_map.get_mut(&peer) {
                             // Timing metadata only: no old transport state crosses the reset.
                             // Waiting or another source change cannot grant a fresh 30 seconds.
@@ -8953,6 +9156,7 @@ pub(crate) fn new_reference_pump_with_options(
                         should_sleep = false;
                         let first_six_bytes = load_u48(&packet_memory_encrypted[0..6]);
                         if first_six_bytes & 1 != 0 {
+                            pump_idle.wake_address(&other_ip_addr, other_port);
                             if let Some(n) = thread_inner.native.get() {
                                 if !n.events.has_space() || !ring_state.pending.is_empty() {
                                     n.counters
@@ -9214,6 +9418,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     port: other_port,
                                     key_15_bits: first_six_bytes as u16,
                                 };
+                                pump_idle.wake(&connection_key);
                                 // A restart's ServerHello (client side) or simultaneous
                                 // confirmation (server side) may arrive after this tick's
                                 // expiry: recheck the total deadline before it connects.
@@ -10448,18 +10653,22 @@ pub(crate) fn new_reference_pump_with_options(
                     if receiving {
                         receiving = false;
                         receive_round = 0;
-                        send_keys.extend(connections_map.keys().copied());
+                        // Parked peers whose own deadline or slow-lane tick has come.
+                        pump_idle.wake_due(network_now);
+                        pump_idle.sync(&connections_map);
+                        send_keys.extend(pump_idle.active.keys().copied());
+                        // Pool views: parked peers are unchanged since parking, so their
+                        // views are the ones cached then.
+                        views.clear();
+                        views.extend(pump_idle.peers.values().filter(|p| !p.3).filter_map(|p| p.2));
+                        views.extend(
+                            pump_idle
+                                .active
+                                .keys()
+                                .filter_map(|k| pool_view(k, connections_map.get(k)?)),
+                        );
                         // The pooled predicate, once per pass: >= 2 connections data-active.
-                        pool_pooled = connections_map
-                            .values()
-                            .filter(|t| match &t.connection_state {
-                                ConnectionState::Connected(st) => {
-                                    st.data_active(t.unreliable_send_buffer.has_unsent_data())
-                                }
-                                _ => false,
-                            })
-                            .nth(1)
-                            .is_some();
+                        pool_pooled = views.iter().filter(|v| v.active).nth(1).is_some();
                         // At the dissolve the survivor's controller starts at the pool's rate E.
                         if pool_was_pooled && !pool_pooled {
                             if let Some(e) = pool_win.pool_handoff_pps() {
@@ -10477,29 +10686,13 @@ pub(crate) fn new_reference_pump_with_options(
                         pool_was_pooled = pool_pooled;
                         // Pool window: budget W - B with >= 2 active connections, else no gate.
                         let now = monotonic_clock_ns();
-                        let mut views = Vec::with_capacity(connections_map.len());
-                        for (key, tracking) in connections_map.iter() {
-                            if let ConnectionState::Connected(st) = &tracking.connection_state {
-                                let unsent = tracking.unreliable_send_buffer.has_unsent_data();
-                                let charge = network_charge(st.current_tu);
-                                views.push(pool_window::View {
-                                    key: pool_conn_id(key),
-                                    active: st.data_active(unsent),
-                                    inflight_pkts: st.packets_in_flight,
-                                    acked_pkts: st.stats.packets_acked,
-                                    ack_due: st.ack_timer,
-                                    last_data_rx_ns: st.ack_receiver.last_data_ns,
-                                    sent_pkts: st.stats.packets_sent,
-                                    base_ns: st.delay.base_rtt_ns(),
-                                    srtt_ns: if st.RTT_mean == u16::MAX { 0 } else { st.RTT_mean as u64 * 100_000 },
-                                    acked_bytes: st.stats.packets_acked * charge,
-                                    lost: st.stats.packets_lost,
-                                    last_ack_ns: st.last_ack_received_time,
-                                    sent_bytes: st.stats.bytes_sent,
-                                });
-                            }
-                        }
-                        pool_gate.budget = pool_win.pass(now, &views, pool_acked_bytes, pool_gate.refusals);
+                        pool_gate.budget = pool_win.pass_quiet(
+                            now,
+                            &views,
+                            pump_idle.quiet,
+                            pool_acked_bytes,
+                            pool_gate.refusals,
+                        );
                         let gated = pool_gate.budget.is_some();
                         // With the gate: how many connections have DATA waiting as this pass
                         // starts (messages submitted since the last pass count before their
@@ -10533,6 +10726,7 @@ pub(crate) fn new_reference_pump_with_options(
                         };
                         budget.progressed();
                         let key = completion.connection_key;
+                        pump_idle.wake(&key);
                         if let Some(conn) = connections_map.get_mut(&key) {
                             let Some(idx) = conn.receive_index.get(completion.package_id) else {
                                 continue;
@@ -10591,7 +10785,17 @@ pub(crate) fn new_reference_pump_with_options(
                     if fec_sweep_keys.is_empty()
                         && current_time_now_ns.saturating_sub(fec_sweep_ns) >= 100_000_000
                     {
-                        fec_sweep_keys.extend(connections_map.keys().copied());
+                        // Only connections holding receive state (charged memory or a
+                        // decode worker) have anything for the backstop to retire or join.
+                        fec_sweep_keys.extend(
+                            connections_map
+                                .iter()
+                                .filter(|(_, c)| {
+                                    matches!(c.connection_state, ConnectionState::Connected(_))
+                                        && !c.receive_budget.holds_nothing()
+                                })
+                                .map(|(k, _)| *k),
+                        );
                         fec_sweep_ns = current_time_now_ns;
                     }
                     while let Some(key) = fec_sweep_keys.front().copied() {
@@ -11457,23 +11661,31 @@ pub(crate) fn new_reference_pump_with_options(
                         if !keep {
                             refresh.retrying.remove(connection_key);
                             connections_map.remove(connection_key);
+                            pump_idle.removed(connection_key);
                             ring_state.disconnected(*connection_key, DisconnectReason::TimedOut);
                         }
                     }
                     receiving = true;
                     budget.progressed();
                     if thread_inner.native.get().is_some() {
-                        let gone: Vec<_> = ring_state
-                            .peers
-                            .keys()
-                            .chain(ring_state.connects.keys())
-                            .copied()
-                            .filter(|k| {
-                                !connections_map.contains_key(k) && !refresh.waiting.contains_key(k)
-                            })
-                            .collect();
-                        for peer in gone {
-                            ring_state.disconnected(peer, DisconnectReason::TimedOut);
+                        // A peer can only be gone after a connection went away.
+                        if pump_idle.take_changed(
+                            connections_map.len() + refresh.waiting.len(),
+                            network_now,
+                        ) {
+                            let gone: Vec<_> = ring_state
+                                .peers
+                                .keys()
+                                .chain(ring_state.connects.keys())
+                                .copied()
+                                .filter(|k| {
+                                    !connections_map.contains_key(k)
+                                        && !refresh.waiting.contains_key(k)
+                                })
+                                .collect();
+                            for peer in gone {
+                                ring_state.disconnected(peer, DisconnectReason::TimedOut);
+                            }
                         }
                         ring_state.flush(&thread_inner);
                     }
@@ -11482,10 +11694,16 @@ pub(crate) fn new_reference_pump_with_options(
                         .enabled
                         .load(std::sync::atomic::Ordering::Acquire)
                     {
-                        let mut connected = 0;
+                        // Idle peers are connected and unchanged since classification
+                        // (any change wakes them first); their queued bytes are cached.
+                        pump_idle.sync(&connections_map);
+                        let mut connected = pump_idle.len();
                         let mut changed = false;
-                        let mut used = 0usize;
-                        for (key, conn) in &connections_map {
+                        let mut used = pump_idle.used;
+                        for key in pump_idle.active.keys() {
+                            let Some(conn) = connections_map.get(key) else {
+                                continue;
+                            };
                             used = used.saturating_add(
                                 conn.unreliable_send_buffer
                                     .queues
@@ -11530,89 +11748,160 @@ pub(crate) fn new_reference_pump_with_options(
                             include(started.saturating_add(30_000_000_000));
                         }
                         let mut active_retry = false;
-                        for conn in connections_map.values() {
-                            if let Some(candidate) = &conn.replacement {
-                                if let ConnectionState::SendingServerHello {
-                                    last_sent_time_ns,
-                                    ..
-                                } = &candidate.connection_state
-                                {
-                                    include(last_sent_time_ns.saturating_add(2_500_000_001));
-                                    include(
-                                        candidate
-                                            .creation_time_ns
-                                            .saturating_add(REPLACEMENT_LIFETIME_NS + 1),
-                                    );
-                                }
-                            }
-                            let cipher = match &conn.connection_state {
-                                ConnectionState::Connected(c) => c.cipher.as_ref(),
-                                ConnectionState::SendingServerHello { cipher, .. } => Some(cipher),
-                                _ => None,
+                        if pump_idle.slow_lane_ns <= now {
+                            pump_idle.slow_lane_ns = now.saturating_add(PUMP_SLOW_LANE_NS);
+                        }
+                        let slow_lane_ns = pump_idle.slow_lane_ns;
+                        pump_idle.sync(&connections_map);
+                        walk_keys.clear();
+                        walk_keys.extend(pump_idle.active.keys().copied());
+                        for key in &walk_keys {
+                            let Some(conn) = connections_map.get(key) else {
+                                continue;
                             };
-                            if let Some(cipher) = cipher.filter(|c| c.old.is_some()) {
-                                include(cipher.previous_until_ns.saturating_add(1));
-                            }
-                            match &conn.connection_state {
-                                ConnectionState::Connected(c) => {
-                                    // Held at the pool window's gate: its unsent data is
-                                    // served again at once (the budget is recomputed every
-                                    // pass), not at the active-retry poll.
-                                    let gate_held = pool_gate.budget.is_some() && c.gate.refused;
-                                    let has_unsent = conn.unreliable_send_buffer.has_unsent_data();
-                                    if gate_held && has_unsent {
-                                        include(now);
-                                    }
-                                    if needs_active_retry(c, has_unsent && !gate_held) {
-                                        active_retry = true;
-                                        include(now.saturating_add(ACTIVE_RETRY_NS));
-                                    } else {
-                                        include(parked_send_deadline(c, now, &cc));
-                                    }
-                                    include(conn.unreliable_send_buffer.p4_forget_deadline());
-                                    include(c.ack_timer.saturating_add(1));
-                                    if c.outage.since_ns.is_none()
-                                        && !conn.unreliable_send_buffer.target_copy_pending()
-                                        && c.send_sequence_number - c.packets_waiting_ack_tail
-                                            < PACKETS_WAITING_ACK_CAPACITY - 1
+                            // This connection's own earliest service deadline.
+                            let mut conn_due = u64::MAX;
+                            let mut idle_candidate = false;
+                            let mut park_candidate = false;
+                            {
+                            let mut include = |due| {
+                                conn_due = conn_due.min(next_service_deadline(now, due));
+                            };
+                                if let Some(candidate) = &conn.replacement {
+                                    if let ConnectionState::SendingServerHello {
+                                        last_sent_time_ns,
+                                        ..
+                                    } = &candidate.connection_state
                                     {
-                                        include(c.recovery.next_probe);
+                                        include(last_sent_time_ns.saturating_add(2_500_000_001));
+                                        include(
+                                            candidate
+                                                .creation_time_ns
+                                                .saturating_add(REPLACEMENT_LIFETIME_NS + 1),
+                                        );
                                     }
-                                    include(c.last_sent_data_packet.saturating_add(5_000_000_001));
-                                    let last_activity = if authenticated_peer_liveness {
-                                        c.last_ack_received_time
-                                            .max(c.last_peer_packet_received_time)
-                                    } else {
-                                        c.last_ack_received_time
-                                    };
-                                    include(last_activity.saturating_add(OUTAGE_TIMEOUT_NS));
-                                    if c.outage.since_ns.is_none() && !conn.unreliable_send_buffer.target_copy_pending()
-                                    && c.send_sequence_number - c.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
-                                    && c.current_tu != ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64
-                                    && c.tu_probe_sequence_number == u64::MAX {
-                                    include(c.upward_probe_deadline(now)); }
                                 }
-                                ConnectionState::SendingClientHelloPlaintext {
-                                    last_sent_time_ns,
-                                    ..
+                                let cipher = match &conn.connection_state {
+                                    ConnectionState::Connected(c) => c.cipher.as_ref(),
+                                    ConnectionState::SendingServerHello { cipher, .. } => Some(cipher),
+                                    _ => None,
+                                };
+                                if let Some(cipher) = cipher.filter(|c| c.old.is_some()) {
+                                    include(cipher.previous_until_ns.saturating_add(1));
                                 }
-                                | ConnectionState::SendingClientHello {
-                                    last_sent_time_ns, ..
-                                } => {
-                                    include(last_sent_time_ns.saturating_add(2_500_000_001));
-                                    include(conn.creation_time_ns.saturating_add(30_000_000_001));
-                                }
-                                ConnectionState::SendingServerHelloPlaintext {
-                                    last_sent_time_ns,
-                                    ..
-                                }
-                                | ConnectionState::SendingServerHello {
-                                    last_sent_time_ns, ..
-                                } => {
-                                    include(last_sent_time_ns.saturating_add(2_500_000_001));
-                                    include(conn.creation_time_ns.saturating_add(15_000_000_001));
+                                match &conn.connection_state {
+                                    ConnectionState::Connected(c) => {
+                                        // Held at the pool window's gate: its unsent data is
+                                        // served again at once (the budget is recomputed every
+                                        // pass), not at the active-retry poll.
+                                        let gate_held = pool_gate.budget.is_some() && c.gate.refused;
+                                        let has_unsent = conn.unreliable_send_buffer.has_unsent_data();
+                                        if gate_held && has_unsent {
+                                            include(now);
+                                        }
+                                        if needs_active_retry(c, has_unsent && !gate_held) {
+                                            active_retry = true;
+                                            include(now.saturating_add(ACTIVE_RETRY_NS));
+                                        } else {
+                                            // Nothing to send now: served at its own
+                                            // deadlines, not on every pass.
+                                            park_candidate = !has_unsent && !gate_held;
+                                            idle_candidate = !has_unsent
+                                                && c.outage.since_ns.is_none()
+                                                && c.ack_timer == u64::MAX
+                                                && c.send_sequence_number == c.packets_waiting_ack_tail
+                                                && c.tu_probe_sequence_number == u64::MAX
+                                                && c.cipher.as_ref().is_none_or(|x| x.old.is_none())
+                                                && conn.replacement.is_none()
+                                                && !conn.unreliable_send_buffer.target_copy_pending()
+                                                && now.saturating_sub(
+                                                    c.last_sent_data_packet
+                                                        .max(c.last_peer_packet_received_time),
+                                                ) >= PUMP_IDLE_HOLD_NS;
+                                            include(parked_send_deadline(c, now, &cc));
+                                        }
+                                        include(conn.unreliable_send_buffer.p4_forget_deadline());
+                                        include(c.ack_timer.saturating_add(1));
+                                        if c.outage.since_ns.is_none()
+                                            && !conn.unreliable_send_buffer.target_copy_pending()
+                                            && c.send_sequence_number - c.packets_waiting_ack_tail
+                                                < PACKETS_WAITING_ACK_CAPACITY - 1
+                                        {
+                                            include(c.recovery.next_probe);
+                                        }
+                                        include(c.last_sent_data_packet.saturating_add(5_000_000_001));
+                                        let last_activity = if authenticated_peer_liveness {
+                                            c.last_ack_received_time
+                                                .max(c.last_peer_packet_received_time)
+                                        } else {
+                                            c.last_ack_received_time
+                                        };
+                                        include(last_activity.saturating_add(OUTAGE_TIMEOUT_NS));
+                                        if c.outage.since_ns.is_none() && !conn.unreliable_send_buffer.target_copy_pending()
+                                        && c.send_sequence_number - c.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
+                                        && c.current_tu != ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64
+                                        && c.tu_probe_sequence_number == u64::MAX {
+                                        include(c.upward_probe_deadline(now)); }
+                                    }
+                                    ConnectionState::SendingClientHelloPlaintext {
+                                        last_sent_time_ns,
+                                        ..
+                                    }
+                                    | ConnectionState::SendingClientHello {
+                                        last_sent_time_ns, ..
+                                    } => {
+                                        include(last_sent_time_ns.saturating_add(2_500_000_001));
+                                        include(conn.creation_time_ns.saturating_add(30_000_000_001));
+                                    }
+                                    ConnectionState::SendingServerHelloPlaintext {
+                                        last_sent_time_ns,
+                                        ..
+                                    }
+                                    | ConnectionState::SendingServerHello {
+                                        last_sent_time_ns, ..
+                                    } => {
+                                        include(last_sent_time_ns.saturating_add(2_500_000_001));
+                                        include(conn.creation_time_ns.saturating_add(15_000_000_001));
+                                    }
                                 }
                             }
+                            // Idle: quiet, nothing pending, and no deadline before the
+                            // slow lane, which then serves it exactly as a pass would.
+                            let parkable = park_candidate
+                                && conn.replacement.is_none()
+                                && !refresh.retrying.contains(key)
+                                && !refresh.waiting.contains_key(key);
+                            let park_until = if !parkable {
+                                None
+                            } else if idle_candidate {
+                                Some(conn_due.min(slow_lane_ns))
+                            } else {
+                                Some(conn_due.min(now.saturating_add(PUMP_PARK_MAX_NS)))
+                            };
+                            if let Some(until) = park_until {
+                                let view = pool_view(key, conn);
+                                let quiet = idle_candidate
+                                    && view.is_some_and(|v| v.inflight_pkts == 0 && !v.active);
+                                if quiet {
+                                    pool_win.quiet(view.unwrap().key);
+                                }
+                                pump_idle.park(
+                                    *key,
+                                    until,
+                                    view,
+                                    quiet,
+                                    conn.unreliable_send_buffer
+                                        .queues
+                                        .iter()
+                                        .map(|q| q.queue_bytes_filled as usize)
+                                        .sum::<usize>(),
+                                );
+                            } else {
+                                include(conn_due);
+                            }
+                        }
+                        if let Some(due) = pump_idle.next_due() {
+                            include(due);
                         }
                         wake_hint = Some(
                             std::time::Instant::now()
@@ -12959,6 +13248,29 @@ fn count_congestion_loss(count: &mut u64, eligible: bool, threshold: u64) -> boo
 }
 
 /// A connection's id for the pool controller (distinct connections only).
+/// The pool window's view of a connected connection.
+fn pool_view(key: &ConnectionKey, tracking: &ConnectionTrackingData) -> Option<pool_window::View> {
+    let ConnectionState::Connected(st) = &tracking.connection_state else {
+        return None;
+    };
+    let unsent = tracking.unreliable_send_buffer.has_unsent_data();
+    let charge = network_charge(st.current_tu);
+    Some(pool_window::View {
+        key: pool_conn_id(key),
+        active: st.data_active(unsent),
+        inflight_pkts: st.packets_in_flight,
+        acked_pkts: st.stats.packets_acked,
+        ack_due: st.ack_timer,
+        last_data_rx_ns: st.ack_receiver.last_data_ns,
+        sent_pkts: st.stats.packets_sent,
+        base_ns: st.delay.base_rtt_ns(),
+        srtt_ns: if st.RTT_mean == u16::MAX { 0 } else { st.RTT_mean as u64 * 100_000 },
+        acked_bytes: st.stats.packets_acked * charge,
+        lost: st.stats.packets_lost,
+        last_ack_ns: st.last_ack_received_time,
+        sent_bytes: st.stats.bytes_sent,
+    })
+}
 fn pool_conn_id(key: &ConnectionKey) -> u64 {
     let ip = u128::from(key.ip);
     (ip as u64) ^ ((ip >> 64) as u64) ^ ((key.port as u64) << 16) ^ key.key_15_bits as u64
