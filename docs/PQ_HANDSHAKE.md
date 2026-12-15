@@ -330,6 +330,49 @@ HQC keygen, 1 ML-KEM + 1 HQC encaps, 2 ML-KEM + 2 HQC decaps, 4 DH. Implementati
 these and bound handshake work and reassembly per source and globally. A
 WireGuard-style stateless cookie under load is a follow-up, not part of v1.
 
+### 3.6 Hourly self-migration: backward secrecy (decided)
+
+Within a connection, STP's key epochs (PROTOCOL.md "Key epochs": one Noise
+REKEY per direction every 600 s, previous key kept at most 10 s) give forward
+secrecy: a stolen transport key does not open earlier epochs. They give no
+backward secrecy: every later epoch key derives from the stolen one.
+
+To recover, **the initiator migrates the connection to itself every hour**: it
+redials the same peer from the same source IP/port with a fresh pqIK3
+handshake (fresh ephemeral X25519, ML-KEM and HQC), and the connection moves to
+the new keys. This extends PROTOCOL.md's confirmed parallel replacement:
+
+- Every 3600 s after the connection's keys were established, the initiator sends
+  a fresh ClientHello (new `hs_id`, new ephemerals) to the peer. Only the
+  initiator redials (the responder may not be reachable, e.g. behind NAT); one
+  handshake mixes fresh secrets from both sides, so both directions recover.
+- The old association stays fully live during the handshake. The responder
+  switches when a packet authenticates under the new keys and not the old ones,
+  exactly as for replacement today; the initiator switches when it holds the
+  complete ServerHello and sends its first packet under the new keys.
+- **Migration keeps the connection's state.** Unlike restart replacement, which
+  discards the old association, self-migration replaces only the transport
+  keys and key-epoch state: streams, in-flight data, congestion control, RTT,
+  TU and replay windows carry over, and packet counters keep running (unique
+  under the new keys either way; continuing keeps replay state simple). The new
+  keys start at epoch 0 and a fresh 600 s rotation clock.
+- Old-key packets still in flight are accepted for at most 10 s after the
+  switch, as for a previous epoch.
+- The responder applies the existing replacement checks: full peer `id`, local
+  identity, selector and application must match; one candidate per association;
+  the work gates (one attempt per 250 ms per association, 64 per second per
+  pump); and a BLAKE3 digest of each established ClientHello to ignore duplicates.
+- A failed migration (no complete ServerHello before the connect timeout) leaves
+  the connection on its old keys and is retried at the next hour; it does not
+  close the connection.
+- Cost: one handshake per hour per connection, ~25 KB each way (up to ~75 KB if
+  all three copies run).
+
+Result: forward secrecy at 10-minute granularity from the key epochs, and
+backward secrecy at 1-hour granularity from self-migration, both resting on the
+triplet. A stolen static key still lets an active attacker impersonate its
+owner; only a new identity (a new address) recovers from that.
+
 ## 4. Key discovery: `KeyFetch`
 
 A client holding only an address must obtain the responder's 3457-byte `blob`.
@@ -397,6 +440,7 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
    448-byte fragments on the three-copy schedule with early stop and send
    budget, whole-flight retry and the
    bounded reassembly table, alongside the existing IK selector.
-4. KeyFetch server and client, `PeerKeyStore`, connect integration.
-5. `PROTOCOL.md`: normative text replacing this draft; loopback and WAN tests
+4. KeyFetch server and client, the LRU key cache, connect integration.
+5. Hourly self-migration: replacement that keeps the association's state.
+6. `PROTOCOL.md`: normative text replacing this draft; loopback and WAN tests
    (loss on fragments and on fetch).
