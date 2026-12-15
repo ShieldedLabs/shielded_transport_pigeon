@@ -101,8 +101,7 @@ fn free_port() -> u16 {
     UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap().port()
 }
 fn make_pump(port: u16, keys: Vec<IdentityKeyPair>) -> (Pump, LockfreeEndpoint) {
-    new_pump_with_options(
-        keys,
+    let (pump, mut ep) = new_pump_with_options(
         port,
         None,
         (1_000_000, 64 << 20, 64 << 20),
@@ -111,7 +110,11 @@ fn make_pump(port: u16, keys: Vec<IdentityKeyPair>) -> (Pump, LockfreeEndpoint) 
             rings: RingConfig { send: 1024, control: 256, receive: 4096 },
             ..Default::default()
         },
-    )
+    );
+    for k in &keys {
+        assert!(ep.try_listen(k));
+    }
+    (pump, ep)
 }
 struct Worker {
     stop: Arc<AtomicBool>,
@@ -170,9 +173,10 @@ impl Pair {
             a,
             b,
         );
-        let (tx_pump, mut tx) = make_pump(tx_port, vec![ik_key()]);
+        let tx_key = ik_key();
+        let (tx_pump, mut tx) = make_pump(tx_port, vec![tx_key.clone()]);
         let tx_worker = Worker::start(tx_pump, "tx-pump");
-        assert!(tx.try_connect(STPAddress::from(Ipv6Addr::LOCALHOST, relay.port, &rx_key)));
+        assert!(tx.try_connect(&tx_key, STPAddress::from(Ipv6Addr::LOCALHOST, relay.port, &rx_key)));
         let tx_peer = wait_connected(&mut tx);
         let rx_peer = wait_connected(&mut rx);
         relay.loss_ppm.store(loss_ppm, Ordering::Relaxed);

@@ -645,8 +645,7 @@ fn free_port() -> u16 {
 fn make_pump(keys: Vec<IdentityKeyPair>) -> (Pump, LockfreeEndpoint, u16) {
     let _g = PORT_LOCK.lock().unwrap();
     let port = free_port();
-    let (pump, ep) = new_pump_with_options(
-        keys,
+    let (pump, mut ep) = new_pump_with_options(
         port,
         None,
         (1_000_000, 64 << 20, 64 << 20),
@@ -656,6 +655,9 @@ fn make_pump(keys: Vec<IdentityKeyPair>) -> (Pump, LockfreeEndpoint, u16) {
             ..Default::default()
         },
     );
+    for k in &keys {
+        assert!(ep.try_listen(k));
+    }
     (pump, ep, port)
 }
 struct Worker {
@@ -738,7 +740,8 @@ fn trial(p: &Profile, proto: &'static str, n: usize) -> (Trial, RelayOut) {
     let rx_key = key();
     let (rx_pump, mut rx, rx_port) = make_pump(vec![rx_key.clone()]);
     let rx_worker = Worker::start(rx_pump, "server");
-    let (tx_pump, mut tx, tx_port) = make_pump(vec![key()]);
+    let tx_key = key();
+    let (tx_pump, mut tx, tx_port) = make_pump(vec![tx_key.clone()]);
     let client = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
     let server = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -762,7 +765,7 @@ fn trial(p: &Profile, proto: &'static str, n: usize) -> (Trial, RelayOut) {
     let mut attempt_start = start;
     let mut connected_at = 0u64;
     let mut confirm_at = 0u64;
-    assert!(tx.try_connect(address.clone()));
+    assert!(tx.try_connect(&tx_key, address.clone()));
     r.attempts = 1;
     let hard = Instant::now() + Duration::from_secs(120);
     loop {
@@ -782,7 +785,7 @@ fn trial(p: &Profile, proto: &'static str, n: usize) -> (Trial, RelayOut) {
                     if reason == ConnectFailure::KeyFetchFailed && r.attempts < APP_KF_ATTEMPTS {
                         r.attempts += 1;
                         attempt_start = now_ns();
-                        assert!(tx.try_connect(address.clone()));
+                        assert!(tx.try_connect(&tx_key, address.clone()));
                     } else {
                         r.outcome = s;
                         done = true;
