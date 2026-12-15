@@ -10,7 +10,7 @@ fn pattern(i: usize) -> u8 {
 }
 fn exchange(family: u8) {
     let response: Vec<u8> = (0..RESPONSE_BYTES).map(pattern).collect();
-    let (server_pump, mut server, mut address) = setup_with(Default::default(), RESPONSE_BYTES);
+    let (server_pump, mut server, _, mut address) = setup_with(Default::default(), RESPONSE_BYTES);
     if family == 4 {
         address.ip = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
     }
@@ -49,10 +49,10 @@ fn exchange(family: u8) {
         }
     });
     let started = Instant::now();
-    let (client_pump, mut client, _) = setup_with(Default::default(), RESPONSE_BYTES);
+    let (client_pump, mut client, client_key, _) = setup_with(Default::default(), RESPONSE_BYTES);
     let mut client_worker = Worker::start(client_pump);
     let peer = address.connection_key();
-    assert!(client.try_connect(address));
+    assert!(client.try_connect(&client_key, address));
     let deadline = started + Duration::from_secs(120);
     let mut request = REQUEST.to_vec();
     let elapsed = 'receiving: loop {

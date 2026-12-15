@@ -40,12 +40,12 @@ backpressure and configuration.
 ```rust
 use shielded_transport_pigeon::pump::port::lockfree::*;
 // setup(): new_keypair_from_connect_magic1(..), STPAddress::from(..),
-//          new_pump_with_options(..) -> (Pump, LockfreeEndpoint)
-let (pa, mut a, _) = setup();
-let (pb, mut b, address) = setup();
+//          new_pump_with_options(..) -> (Pump, LockfreeEndpoint), try_listen(&key)
+let (pa, mut a, key_a, _) = setup();
+let (pb, mut b, _, address) = setup();
 let mut worker_a = Worker::start(pa); // your own pump threads
 let mut worker_b = Worker::start(pb);
-let peer = connect(&mut a, &mut b, address);
+let peer = connect(&mut a, &key_a, &mut b, address); // a.try_connect(&key_a, address)
 send(&mut a, peer, b"owned rings, caller-owned threads".to_vec());
 ```
 
@@ -100,9 +100,17 @@ selection is separate from the address's Magic1 cryptographic-profile selector.
   `max_active_queues` (default 1024, 1..=65,536; idle lanes stay allocated until
   teardown, and draining lifecycle events releases closed association handles) and `max_queued_messages` (default 65,536, counting
   messages already in the core). `RingConfig.send` is slots per lane.
-- `try_connect(address)`, `try_disconnect(peer)` and `try_control(Control)` use the
-  control ring. Disconnect cancels local state without flushing or sending a wire
-  close. Duplicate connects are silent no-ops.
+- A pump starts with no identities. `try_listen(&identity)` copies an identity's
+  keys into the library and accepts incoming handshakes addressed to it (at most
+  `LISTEN_SLOTS` = 64 at once; listening again with the same identity reuses its
+  slot). `stop_listen(&public)` cannot fail and takes effect at once: new incoming
+  handshakes for that public key/id are refused, Listen records still queued for it
+  are void, and established associations stay up.
+- `try_connect(&from, address)` connects as the local identity `from`, which need
+  not be listening (its magic1 must match the address's); reconnects of that
+  association reuse it. `try_listen`, `try_connect`, `try_disconnect(peer)` and
+  `try_control(Control)` use the control ring. Disconnect cancels local state
+  without flushing or sending a wire close. Duplicate connects are silent no-ops.
 - `try_recv() -> Option<Event>` drains one ordered stream: `Connected`, `Message`,
   `ConnectFailed`, `Disconnected`. `Connected` precedes a peer's messages and each
   association yields at most one `Disconnected`.

@@ -35,6 +35,7 @@ const RECOVERY_LIMIT: Duration = Duration::from_secs(5);
 struct Node {
     pump: Option<Pump>,
     ep: LockfreeEndpoint,
+    key: IdentityKeyPair,
     address: STPAddress,
 }
 struct Worker {
@@ -72,17 +73,18 @@ fn node(pps: Option<u64>, bounds: (u32, u32, u32)) -> Node {
     let key =
         new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
     let address = STPAddress::from(std::net::Ipv6Addr::LOCALHOST, port, &key);
-    let (pump, ep) = new_pump_with_options(
-        vec![key],
+    let (pump, mut ep) = new_pump_with_options(
         port,
         pps,
         bounds,
         2_000_000,
         NetworkThreadOptions::default(),
     );
+    assert!(ep.try_listen(&key));
     Node {
         pump: Some(pump),
         ep,
+        key,
         address,
     }
 }
@@ -139,8 +141,8 @@ fn main() {
     let _w_fast = Worker::start(fast.pump.take().unwrap());
     let _w_slow = Worker::start(slow.pump.take().unwrap());
 
-    assert!(source.ep.try_connect(fast.address));
-    assert!(source.ep.try_connect(slow.address));
+    assert!(source.ep.try_connect(&source.key, fast.address));
+    assert!(source.ep.try_connect(&source.key, slow.address));
     let (mut out_fast, mut out_slow) = (false, false);
     let ok = poll(&mut source.ep, Duration::from_secs(10), |_, e| {
         match e {

@@ -7,6 +7,8 @@ use stp_core::pump::{Event, LockfreeEndpoint};
 use stp_core::stp::*;
 struct App {
     endpoint: LockfreeEndpoint,
+    /// Listening identities; connects use the first one with the address's magic1.
+    keys: Vec<IdentityKeyPair>,
     peers: Vec<(STPAddress, [u8; 64])>,
 }
 pub struct NetworkThreadHandle {
@@ -48,7 +50,10 @@ pub fn new_network_thread_with_options(
     maximum: usize,
     options: NetworkThreadOptions,
 ) -> NetworkThreadHandle {
-    let (mut pump, endpoint) = new_pump_with_options(keys, port, pps, bounds, maximum, options);
+    let (mut pump, mut endpoint) = new_pump_with_options(port, pps, bounds, maximum, options);
+    for key in &keys {
+        assert!(endpoint.try_listen(key));
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let stopping = cancel.clone();
     let thread = std::thread::spawn(move || {
@@ -59,6 +64,7 @@ pub fn new_network_thread_with_options(
     NetworkThreadHandle {
         app: Mutex::new(App {
             endpoint,
+            keys,
             peers: Vec::new(),
         }),
         cancel,
@@ -94,7 +100,10 @@ pub fn service_connections(
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     for address in request.initiate_connections {
-        while !app.endpoint.try_connect(address.clone()) {
+        let Some(from) = app.keys.iter().find(|k| k.magic1 == address.magic1).cloned() else {
+            continue;
+        };
+        while !app.endpoint.try_connect(&from, address.clone()) {
             drain(&mut app, &mut response);
             if Instant::now() >= deadline {
                 return None;

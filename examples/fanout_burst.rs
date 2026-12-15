@@ -677,8 +677,7 @@ fn free_port() -> u16 {
 fn make_pump(port: u16, out_total: Option<u64>) -> (Pump, LockfreeEndpoint, IdentityKeyPair) {
     let key =
         new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
-    let (pump, ep) = new_pump_with_options(
-        vec![key.clone()],
+    let (pump, mut ep) = new_pump_with_options(
         port,
         None,
         (1_000_000, 32 << 20, 32 << 20),
@@ -689,6 +688,7 @@ fn make_pump(port: u16, out_total: Option<u64>) -> (Pump, LockfreeEndpoint, Iden
             ..Default::default()
         },
     );
+    assert!(ep.try_listen(&key));
     (pump, ep, key)
 }
 struct Worker {
@@ -1011,7 +1011,7 @@ fn run(cfg: Cfg) {
         );
         (0..nconn).map(|i| STPAddress::from(Ipv6Addr::LOCALHOST, sports[i], &peer_keys[i])).collect()
     };
-    let (hpump, mut hub, _hkey) = make_pump(hub_port, cfg.out_total_pps);
+    let (hpump, mut hub, hkey) = make_pump(hub_port, cfg.out_total_pps);
     workers.push(Worker::start(hpump, "hub".into()));
 
     // Connect hub -> every peer.
@@ -1019,7 +1019,7 @@ fn run(cfg: Cfg) {
         .iter()
         .map(|a| {
             let dl = Instant::now() + Duration::from_secs(5);
-            while !hub.try_connect(a.clone()) {
+            while !hub.try_connect(&hkey, a.clone()) {
                 assert!(Instant::now() < dl, "control ring stuck");
                 std::thread::sleep(Duration::from_millis(1));
             }

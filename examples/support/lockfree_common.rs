@@ -5,18 +5,22 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-pub fn setup() -> (Pump, LockfreeEndpoint, STPAddress) {
+/// A pump on a free localhost port listening with a fresh IK identity: (pump, endpoint,
+/// identity, the identity's address).
+pub fn setup() -> (Pump, LockfreeEndpoint, IdentityKeyPair, STPAddress) {
     setup_with(RingConfig::default(), 2_000_000)
 }
-pub fn setup_with(rings: RingConfig, maximum: usize) -> (Pump, LockfreeEndpoint, STPAddress) {
+pub fn setup_with(
+    rings: RingConfig,
+    maximum: usize,
+) -> (Pump, LockfreeEndpoint, IdentityKeyPair, STPAddress) {
     let probe = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let key =
         new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
     let address = STPAddress::from(std::net::Ipv6Addr::LOCALHOST, port, &key);
-    let (pump, endpoint) = new_pump_with_options(
-        vec![key],
+    let (pump, mut endpoint) = new_pump_with_options(
         port,
         None,
         (1_000_000, 32 << 20, 32 << 20),
@@ -26,7 +30,8 @@ pub fn setup_with(rings: RingConfig, maximum: usize) -> (Pump, LockfreeEndpoint,
             ..Default::default()
         },
     );
-    (pump, endpoint, address)
+    assert!(endpoint.try_listen(&key));
+    (pump, endpoint, key, address)
 }
 pub struct Worker {
     cancel: Arc<AtomicBool>,
@@ -69,11 +74,12 @@ pub fn drain(ep: &mut LockfreeEndpoint) -> Vec<(ConnectionKey, Vec<u8>)> {
 }
 pub fn connect(
     a: &mut LockfreeEndpoint,
+    from: &IdentityKeyPair,
     b: &mut LockfreeEndpoint,
     address: STPAddress,
 ) -> ConnectionKey {
     let target = address.connection_key();
-    assert!(a.try_connect(address));
+    assert!(a.try_connect(from, address));
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut outgoing = false;
     let mut incoming = false;

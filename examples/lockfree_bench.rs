@@ -21,11 +21,11 @@ mod linux {
     }
     pub fn main() {
         let quiet = QuietStdout::new();
-        let (pa, mut a, _) = setup();
-        let (pb, mut b, address) = setup();
+        let (pa, mut a, ka, _) = setup();
+        let (pb, mut b, _, address) = setup();
         let _wa = Worker::start(pa);
         let _wb = Worker::start(pb);
-        let peer = connect(&mut a, &mut b, address);
+        let peer = connect(&mut a, &ka, &mut b, address);
         let start = Instant::now();
         for sequence in 0..100 {
             send(&mut a, peer, vec![sequence as u8; 1_000_000]);

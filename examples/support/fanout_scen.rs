@@ -117,8 +117,7 @@ fn scen_pump(port: u16, out_total: Option<u64>, size: usize) -> (Pump, LockfreeE
         return make_pump(port, out_total);
     }
     let key = new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
-    let (pump, ep) = new_pump_with_options(
-        vec![key.clone()],
+    let (pump, mut ep) = new_pump_with_options(
         port,
         None,
         (1_000_000, 32 << 20, 32 << 20),
@@ -129,6 +128,7 @@ fn scen_pump(port: u16, out_total: Option<u64>, size: usize) -> (Pump, LockfreeE
             ..Default::default()
         },
     );
+    assert!(ep.try_listen(&key));
     (pump, ep, key)
 }
 
@@ -216,13 +216,13 @@ pub(crate) fn scen_run(cfg: Cfg) {
         rx_join = Some(std::thread::Builder::new().name("peers-app".into()).spawn(move || rx_loop(eps, st, dc, Arc::new(AtomicU64::new(0)))).unwrap());
         (0..nconn).map(|i| STPAddress::from(Ipv6Addr::LOCALHOST, sports[i], &keys[i])).collect()
     };
-    let (hpump, mut hub, _hkey) = scen_pump(hub_port, cfg.out_total_pps, max_size);
+    let (hpump, mut hub, hkey) = scen_pump(hub_port, cfg.out_total_pps, max_size);
     workers.push(Worker::start(hpump, "hub".into()));
     let keys: Vec<ConnectionKey> = targets.iter().map(|a| a.connection_key()).collect();
     let idx_of: HashMap<ConnectionKey, usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
     let connect = |hub: &mut LockfreeEndpoint, i: usize| {
         let dl = Instant::now() + Duration::from_secs(5);
-        while !hub.try_connect(targets[i].clone()) {
+        while !hub.try_connect(&hkey, targets[i].clone()) {
             assert!(Instant::now() < dl, "control ring stuck");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -654,7 +654,7 @@ fn idle_run(cfg: Cfg) {
         rx_join = Some(std::thread::Builder::new().name("peers-app".into()).spawn(move || rx_loop(eps, st, dc, mr)).unwrap());
         (0..n).map(|i| STPAddress::from(Ipv6Addr::LOCALHOST, sports[i], &keys[i])).collect()
     };
-    let (hpump, mut hub, _hkey) = scen_pump(hub_port, cfg.out_total_pps, cfg.size);
+    let (hpump, mut hub, hkey) = scen_pump(hub_port, cfg.out_total_pps, cfg.size);
     let t_hub = now_ns();
     workers.push(Worker::start(hpump, "hub".into()));
     let keys: Vec<ConnectionKey> = targets.iter().map(|a| a.connection_key()).collect();
@@ -727,7 +727,7 @@ fn idle_run(cfg: Cfg) {
     for i in 1..n {
         let at = now_ns() + spread_ms * 1_000_000 / n as u64;
         let dl = Instant::now() + Duration::from_secs(5);
-        while !hub.try_connect(targets[i].clone()) {
+        while !hub.try_connect(&hkey, targets[i].clone()) {
             assert!(Instant::now() < dl, "control ring stuck");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -784,7 +784,7 @@ fn idle_run(cfg: Cfg) {
     // Peer 0: a new connection, connected now; its message goes as soon as the handshake is done.
     let t_conn0 = now_ns();
     let dl = Instant::now() + Duration::from_secs(5);
-    while !hub.try_connect(targets[0].clone()) {
+    while !hub.try_connect(&hkey, targets[0].clone()) {
         assert!(Instant::now() < dl, "control ring stuck");
         std::thread::sleep(Duration::from_millis(1));
     }

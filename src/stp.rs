@@ -7317,6 +7317,96 @@ struct PqHelloContext<'a> {
     send_queue_count: usize,
     send_buffer_params: (u32, u32, u32),
 }
+/// Pump-side listen table (`LockfreeEndpoint::try_listen` / `stop_listen`): per slot the
+/// control-ring sequence number and identity of the last admitted Listen record. An entry
+/// is live while its sequence number is at least the slot's `listen_min_seq`, which
+/// `stop_listen` raises to the endpoint's control sequence at the moment of the call: the
+/// stop takes effect at once and voids every older Listen record still in the ring.
+pub(crate) struct ListenTable {
+    entries: Vec<Option<(u64, IdentityKeyPair)>>,
+    popped: u64,
+}
+impl ListenTable {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: (0..crate::lockfree::LISTEN_SLOTS).map(|_| None).collect(),
+            popped: 0,
+        }
+    }
+    /// The sequence number of the control record just popped (every record, in ring order).
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.popped;
+        self.popped += 1;
+        seq
+    }
+    fn live(seq: u64, slot: usize, stops: Option<&[std::sync::atomic::AtomicU64]>) -> bool {
+        stops.is_none_or(|stops| seq >= stops[slot].load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn install(
+        &mut self,
+        seq: u64,
+        request: crate::lockfree::ListenRequest,
+        stops: &[std::sync::atomic::AtomicU64],
+    ) {
+        if Self::live(seq, request.slot, Some(stops)) {
+            self.entries[request.slot] = Some((seq, request.identity));
+        }
+    }
+    /// Drop (and so zeroize) entries voided by stop_listen.
+    fn sweep(&mut self, stops: &[std::sync::atomic::AtomicU64]) {
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            if entry
+                .as_ref()
+                .is_some_and(|(seq, _)| !Self::live(*seq, slot, Some(stops)))
+            {
+                *entry = None;
+            }
+        }
+    }
+    pub(crate) fn active<'a>(
+        &'a self,
+        stops: Option<&'a [std::sync::atomic::AtomicU64]>,
+    ) -> impl Iterator<Item = &'a IdentityKeyPair> + 'a {
+        self.entries.iter().enumerate().filter_map(move |(slot, entry)| {
+            let (seq, identity) = entry.as_ref()?;
+            Self::live(*seq, slot, stops).then_some(identity)
+        })
+    }
+}
+/// The local identities an incoming handshake (or KeyFetch) from ip:port with this magic1 may
+/// be answered with: every live listening identity, then the identity of any association or
+/// attempt that already exists with that exact peer address and is not listening. The second
+/// group keeps simultaneous initiation, restart replacement and pqIK3 self-migration working
+/// for associations opened from a non-listening identity or after `stop_listen`; it never
+/// admits a peer address that has no association with that identity.
+fn handshake_identities<'a>(
+    listen: &'a ListenTable,
+    stops: Option<&'a [std::sync::atomic::AtomicU64]>,
+    connections_map: &HashMap<ConnectionKey, ConnectionTrackingData>,
+    ip: Ipv6Addr,
+    port: u16,
+    magic1: u64,
+) -> Vec<std::borrow::Cow<'a, IdentityKeyPair>> {
+    let usable = |kp: &IdentityKeyPair| {
+        kp.magic1 == magic1 && (magic1 != CONNECT_MAGIC1_PQ3 || kp.pq.is_some())
+    };
+    let mut candidates: Vec<std::borrow::Cow<'a, IdentityKeyPair>> = listen
+        .active(stops)
+        .filter(|kp| usable(kp))
+        .map(std::borrow::Cow::Borrowed)
+        .collect();
+    for c in connections_map.values() {
+        let kp = &c.my_transport_identity_keypair;
+        if c.other_ip == ip
+            && c.other_port == port
+            && usable(kp)
+            && !candidates.iter().any(|known| **known == *kp)
+        {
+            candidates.push(std::borrow::Cow::Owned(kp.clone()));
+        }
+    }
+    candidates
+}
 /// Responder path of one pqIK3 ClientHello fragment (docs/PQ_HANDSHAKE.md §3.3–§3.5):
 /// reassembly; on a complete ClientHello digest dedupe, the work gates, read_message_1,
 /// application-protocol negotiation, write_message_2 and the paced ServerHello flight.
@@ -7326,7 +7416,7 @@ struct PqHelloContext<'a> {
 fn pq_client_hello(
     pq_pump: &mut PqPump,
     connections_map: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
-    my_keypairs: &[IdentityKeyPair],
+    my_keypairs: &[std::borrow::Cow<'_, IdentityKeyPair>],
     application_protocols: &[u64],
     replacement_work: &mut ReplacementRate,
     is_waiting: impl Fn(&ConnectionKey) -> bool,
@@ -7389,6 +7479,7 @@ fn pq_client_hello(
         return;
     }
     let Some((my_kp, responder)) = my_keypairs.iter().find_map(|kp| {
+        let kp: &IdentityKeyPair = kp;
         let pq = kp.pq.as_ref()?;
         crate::pq3::Responder::read_message_1(&pq.0, &body[..])
             .ok()
@@ -9010,8 +9101,9 @@ impl Drop for NetworkExit {
         self.0.ready.notify();
     }
 }
+/// Named-field constructor arguments. A pump starts with no identities: listen with
+/// `LockfreeEndpoint::try_listen` and connect with `LockfreeEndpoint::try_connect(&from, ..)`.
 pub struct PumpConfig {
-    pub keypairs: Vec<IdentityKeyPair>,
     pub port: u16,
     pub max_pps: Option<u64>,
     pub send_buffer_params: (u32, u32, u32),
@@ -9020,7 +9112,6 @@ pub struct PumpConfig {
 }
 pub fn new(config: PumpConfig) -> (Pump, LockfreeEndpoint) {
     new_pump_with_options(
-        config.keypairs,
         config.port,
         config.max_pps,
         config.send_buffer_params,
@@ -9029,16 +9120,14 @@ pub fn new(config: PumpConfig) -> (Pump, LockfreeEndpoint) {
     )
 }
 pub fn new_pump(
-    keys: Vec<IdentityKeyPair>,
     port: u16,
     max_pps: Option<u64>,
     bounds: (u32, u32, u32),
     maximum: usize,
 ) -> (Pump, LockfreeEndpoint) {
-    new_pump_with_options(keys, port, max_pps, bounds, maximum, Default::default())
+    new_pump_with_options(port, max_pps, bounds, maximum, Default::default())
 }
 pub fn new_pump_with_options(
-    keys: Vec<IdentityKeyPair>,
     port: u16,
     max_pps: Option<u64>,
     bounds: (u32, u32, u32),
@@ -9048,18 +9137,16 @@ pub fn new_pump_with_options(
     let rings = options.rings;
     let send_queue = options.send_queue.clone();
     let (pump, endpoint) =
-        new_reference_pump_with_options(keys, port, max_pps, bounds, maximum, options);
+        new_reference_pump_with_options(port, max_pps, bounds, maximum, options);
     (pump, endpoint.into_rings(rings, send_queue))
 }
 pub(crate) fn new_reference_pump(
-    my_keypairs: Vec<IdentityKeyPair>,
     my_port: u16,
     max_pps: Option<u64>,
     send_buffer_params: (u32, u32, u32),
     max_message_size: usize,
 ) -> (Pump, Endpoint) {
     new_reference_pump_with_options(
-        my_keypairs,
         my_port,
         max_pps,
         send_buffer_params,
@@ -9143,7 +9230,6 @@ pub(crate) fn new_connected_with_startup(
 /// submissions return in `send_unreliable_oversized`. Both applications must configure compatible limits; no
 /// negotiation is added. Panics synchronously if its receive cap plus bookkeeping cannot fit the budget.
 pub(crate) fn new_reference_pump_with_options(
-    my_keypairs: Vec<IdentityKeyPair>,
     my_port: u16,
     max_pps: Option<u64>,
     send_buffer_params: (u32, u32, u32),
@@ -9252,9 +9338,8 @@ pub(crate) fn new_reference_pump_with_options(
             u64::try_from(pq_options.self_migration_interval.as_nanos()).unwrap_or(u64::MAX).max(1);
         let pq_migration_timeout_ns =
             u64::try_from(pq_options.self_migration_timeout.as_nanos()).unwrap_or(u64::MAX).max(1);
-        // Pumps without a pqIK3 keypair never classify PQ selectors: their receive
-        // path stays byte-for-byte the IK/plaintext one.
-        let has_pq = my_keypairs.iter().any(|kp| kp.pq.is_some());
+        // Identities admitted by try_listen (LockfreeEndpoint); none at construction.
+        let mut listen_table = ListenTable::new();
         let mut receive_notified = false;
         let mut ready_used = 0usize;
         let mut receive_round = 0usize;
@@ -9389,8 +9474,13 @@ pub(crate) fn new_reference_pump_with_options(
                         if ring_state.pending.is_empty() && prefer_control {
                             if let Some(control) = unsafe { n.control.pop() } {
                                 n.input_drained(&thread_inner.ready, true);
+                                let control_seq = listen_table.next_seq();
+                                listen_table.sweep(&n.listen_min_seq);
                                 match control {
-                                    Control::Connect(address) => {
+                                    Control::Listen(request) => {
+                                        listen_table.install(control_seq, request, &n.listen_min_seq);
+                                    }
+                                    Control::Connect { from, address } => {
                                         let peer = address.connection_key();
                                         if connections_map.contains_key(&peer)
                                             || refresh.waiting.contains_key(&peer)
@@ -9398,15 +9488,12 @@ pub(crate) fn new_reference_pump_with_options(
                                             // The existing association/restart owns its lifecycle
                                             // and timers. Still account for this control admission
                                             // through the shared tail below.
-                                        } else if let Some(keypair) =
-                                            my_keypairs.iter().find(|kp| {
-                                                kp.magic1 == address.magic1
-                                                    && kp.public != address.key
-                                            })
+                                        } else if from.magic1 == address.magic1
+                                            && from.public != address.key
                                         {
                                             connect_to_endpoint_with_protocols(
                                                 &mut connections_map,
-                                                keypair,
+                                                &from,
                                                 &address,
                                                 send_buffer_params,
                                                 send_queue_count,
@@ -9550,7 +9637,16 @@ pub(crate) fn new_reference_pump_with_options(
                         });
                     }
                     for w in &req.initiate_connections {
-                        if my_keypairs.iter().any(|kp| kp.public == w.key) {
+                        // The reference exchange names no local identity: connect from the
+                        // first listening identity with the address's magic1.
+                        let Some(keypair) = listen_table
+                            .active(None)
+                            .find(|kp| kp.magic1 == w.magic1)
+                            .cloned()
+                        else {
+                            continue;
+                        };
+                        if listen_table.active(None).any(|kp| kp.public == w.key) {
                             continue;
                         }
                         let key = ConnectionKey {
@@ -9562,24 +9658,19 @@ pub(crate) fn new_reference_pump_with_options(
                         {
                             continue;
                         }
-                        for keypair in &my_keypairs {
-                            if w.magic1 == keypair.magic1 {
-                                connect_to_endpoint_with_protocols(
-                                    &mut connections_map,
-                                    keypair,
-                                    w,
-                                    send_buffer_params,
-                                    send_queue_count,
-                                    &receive_memory,
-                                    connection_receive_limit,
-                                    max_message_size,
-                                    &application_protocols,
-                                );
-                                if connections_map.contains_key(&key) {
-                                    refresh.retrying.insert(key);
-                                }
-                                break;
-                            }
+                        connect_to_endpoint_with_protocols(
+                            &mut connections_map,
+                            &keypair,
+                            w,
+                            send_buffer_params,
+                            send_queue_count,
+                            &receive_memory,
+                            connection_receive_limit,
+                            max_message_size,
+                            &application_protocols,
+                        );
+                        if connections_map.contains_key(&key) {
+                            refresh.retrying.insert(key);
                         }
                     }
                     let mut resp = NetworkThreadPull::default();
@@ -9819,11 +9910,27 @@ pub(crate) fn new_reference_pump_with_options(
                             // pqIK3 selectors (docs/PQ_HANDSHAKE.md §3.1) come before the
                             // IK/plaintext tests. KeyFetch answers need no event slot and
                             // are sent once, so they bypass the event-ring gate below.
-                            let pq_selector = if has_pq {
-                                crate::pq_wire::classify_selector(&packet_memory_encrypted[..buf_len])
-                            } else {
-                                None
-                            };
+                            let listen_stops =
+                                thread_inner.native.get().map(|n| &n.listen_min_seq[..]);
+                            // PQ selectors are classified only while some pqIK3 identity can
+                            // answer from this source (listening, or an association's own);
+                            // otherwise the receive path stays the IK/plaintext one.
+                            let mut pq_identities = Vec::new();
+                            let mut pq_selector =
+                                crate::pq_wire::classify_selector(&packet_memory_encrypted[..buf_len]);
+                            if pq_selector.is_some() {
+                                pq_identities = handshake_identities(
+                                    &listen_table,
+                                    listen_stops,
+                                    &connections_map,
+                                    other_ip_addr,
+                                    other_port,
+                                    CONNECT_MAGIC1_PQ3,
+                                );
+                                if pq_identities.is_empty() {
+                                    pq_selector = None;
+                                }
+                            }
                             if pq_selector == Some(crate::pq_wire::PqSelector::KeyFetchRequest) {
                                 let outcome = pq_pump.key_fetch_server.on_request(
                                     timestamp_ns,
@@ -9831,7 +9938,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     other_port,
                                     &packet_memory_encrypted[..buf_len],
                                     |id| {
-                                        my_keypairs.iter().find_map(|kp| {
+                                        pq_identities.iter().find_map(|kp| {
                                             kp.pq
                                                 .as_ref()
                                                 .filter(|pq| pq.id() == id)
@@ -9856,7 +9963,7 @@ pub(crate) fn new_reference_pump_with_options(
                                 pq_client_hello(
                                     &mut pq_pump,
                                     &mut connections_map,
-                                    &my_keypairs,
+                                    &pq_identities,
                                     &application_protocols,
                                     &mut replacement_work,
                                     |key| refresh.waiting.contains_key(key),
@@ -9876,9 +9983,27 @@ pub(crate) fn new_reference_pump_with_options(
                                 continue;
                             }
                             let magic1 = first_six_bytes;
+                            // Only hello-sized packets can use an identity: junk with a known
+                            // magic1 costs no association scan.
+                            let my_keypairs = if (magic1 == CONNECT_MAGIC1_PLAIN_TEXT
+                                && buf_len == 6 + 32 + MAGIC2_BLOCK_SIZE)
+                                || (buf_len == 359
+                                    && crypto_string_from_connect_magic1(magic1).is_some())
+                            {
+                                handshake_identities(
+                                    &listen_table,
+                                    listen_stops,
+                                    &connections_map,
+                                    other_ip_addr,
+                                    other_port,
+                                    magic1,
+                                )
+                            } else {
+                                Vec::new()
+                            };
                             if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
                                 for key_i in 0..my_keypairs.len() {
-                                    let my_kp = &my_keypairs[key_i];
+                                    let my_kp: &IdentityKeyPair = &my_keypairs[key_i];
                                     if my_kp.magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
                                         if buf_len == 6 + 32 + MAGIC2_BLOCK_SIZE {
                                             let client_key = &packet_memory_encrypted[6..6 + 32];
@@ -9963,7 +10088,7 @@ pub(crate) fn new_reference_pump_with_options(
                                 crypto_string_from_connect_magic1(magic1)
                             {
                                 for key_i in 0..my_keypairs.len() {
-                                    let my_kp = &my_keypairs[key_i];
+                                    let my_kp: &IdentityKeyPair = &my_keypairs[key_i];
                                     if my_kp.magic1 == magic1 {
                                         if buf_len != 359 {
                                             continue;

@@ -199,7 +199,7 @@ footer { margin-top: 60px; padding-top: 18px; border-top: 1px solid var(--line);
 
 <span class="c">// 2. Construct. Synchronous; binds the UDP socket; starts no threads.</span>
 <span class="k">let</span> (<span class="k">mut</span> pump, <span class="k">mut</span> ep) = <span class="f">new_pump_with_options</span>(
-    <span class="m">vec!</span>[key], port, <span class="t">None</span>,                       <span class="c">// keys, UDP port, max_pps</span>
+    port, <span class="t">None</span>,                                  <span class="c">// UDP port, max_pps</span>
     (<span class="n">1_000_000</span>, <span class="n">32</span> &lt;&lt; <span class="n">20</span>, <span class="n">32</span> &lt;&lt; <span class="n">20</span>),            <span class="c">// send-buffer (target_us, min_bytes, max_bytes)</span>
     <span class="n">2_000_000</span>,                                   <span class="c">// max_message_size (required, &lt;= 1 GiB)</span>
     <span class="t">NetworkThreadOptions</span> {
@@ -207,6 +207,8 @@ footer { margin-top: 60px; padding-top: 18px; border-top: 1px solid var(--line);
         send_queue: <span class="t">SendQueueConfig</span> { per_queue_bytes: <span class="t">Some</span>(<span class="n">8</span> &lt;&lt; <span class="n">20</span>), max_active_queues: <span class="n">256</span>, ..<span class="t">Default</span>::<span class="f">default</span>() },
         ..<span class="t">Default</span>::<span class="f">default</span>()
     });
+<span class="c">// Accept incoming handshakes for `key` (the pump starts with no identities).</span>
+<span class="k">assert!</span>(ep.<span class="f">try_listen</span>(&amp;key));
 
 <span class="c">// 3. Your thread, your cancel flag. The library never spawns one.</span>
 <span class="k">let</span> cancel = <span class="t">Arc</span>::<span class="f">new</span>(<span class="t">AtomicBool</span>::<span class="f">new</span>(<span class="k">false</span>));
@@ -220,7 +222,7 @@ footer { margin-top: 60px; padding-top: 18px; border-top: 1px solid var(--line);
 <span class="k">let</span> remote_text = std::env::<span class="f">args</span>().<span class="f">nth</span>(<span class="n">1</span>).<span class="f">expect</span>(<span class="s">"usage: example '[ip]:port:magic1:key'"</span>);
 <span class="k">let</span> remote = <span class="t">STPAddress</span>::<span class="f">parse</span>(&amp;remote_text).<span class="f">expect</span>(<span class="s">"valid peer address"</span>);
 <span class="k">let</span> peer = remote.<span class="f">connection_key</span>();
-<span class="k">assert!</span>(ep.<span class="f">try_connect</span>(remote));
+<span class="k">assert!</span>(ep.<span class="f">try_connect</span>(&amp;key, remote)); <span class="c">// from `key`; it need not be listening</span>
 
 <span class="c">// 5. One loop: drain events, flush the outbox, park when idle.</span>
 <span class="k">let mut</span> outbox: <span class="t">VecDeque</span>&lt;<span class="t">Vec</span>&lt;<span class="t">u8</span>&gt;&gt; = <span class="t">VecDeque</span>::<span class="f">new</span>();
@@ -253,7 +255,7 @@ cancel.<span class="f">store</span>(<span class="k">true</span>, <span class="t"
 worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pre>
 <div class="callout">
   <div class="title">Addresses and keys</div>
-  <p>An address is <code>[IPv6]:port:magic1:public_key</code> with both trailing parts URL-safe base64 without padding (IPv4 is written IPv4-mapped). <code>magic1</code> selects the handshake: <code>CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b</code> or <code>CONNECT_MAGIC1_PLAIN_TEXT</code>, which is a mock scheme for development tests only. To dial an address the pump needs one of its own keypairs with the same <code>magic1</code>. A peer is named by <code>ConnectionKey</code>, which is <code>address.connection_key()</code>: IP, port and 15 bits of the key.</p>
+  <p>An address is <code>[IPv6]:port:magic1:public_key</code> with both trailing parts URL-safe base64 without padding (IPv4 is written IPv4-mapped). <code>magic1</code> selects the handshake: <code>CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b</code> or <code>CONNECT_MAGIC1_PLAIN_TEXT</code>, which is a mock scheme for development tests only. To dial an address, pass <code>try_connect</code> a local identity with the same <code>magic1</code>; it does not have to be listening. A peer is named by <code>ConnectionKey</code>, which is <code>address.connection_key()</code>: IP, port and 15 bits of the key.</p>
 </div>
 
 <!-- ============================================================ -->
@@ -342,12 +344,17 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
 
 <!-- ============================================================ -->
 <h2 id="control"><span class="num">4</span>Control ring <span class="tag">app &rarr; pump</span></h2>
-<pre><code><span class="k">pub enum</span> <span class="t">Control</span> { Connect(<span class="t">STPAddress</span>), Disconnect(<span class="t">ConnectionKey</span>) }
+<pre><code><span class="k">pub enum</span> <span class="t">Control</span> { Connect { from: <span class="t">IdentityKeyPair</span>, address: <span class="t">STPAddress</span> }, Disconnect(<span class="t">ConnectionKey</span>),
+                SetRateLimits(<span class="t">RateLimits</span>), Listen(<span class="t">ListenRequest</span>) <span class="c">/* built by try_listen */</span> }
 
 <span class="k">pub fn</span> <span class="f">try_control</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, control: <span class="t">Control</span>) -&gt; <span class="t">bool</span>
-<span class="k">pub fn</span> <span class="f">try_connect</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, address: <span class="t">STPAddress</span>) -&gt; <span class="t">bool</span>     <span class="c">// = try_control(Control::Connect(address))</span>
+<span class="k">pub fn</span> <span class="f">try_listen</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, identity: &amp;<span class="t">IdentityKeyPair</span>) -&gt; <span class="t">bool</span>
+<span class="k">pub fn</span> <span class="f">stop_listen</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, public: &amp;[<span class="t">u8</span>; <span class="n">32</span>])            <span class="c">// cannot fail; immediate</span>
+<span class="k">pub fn</span> <span class="f">try_connect</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, from: &amp;<span class="t">IdentityKeyPair</span>, address: <span class="t">STPAddress</span>) -&gt; <span class="t">bool</span> <span class="c">// = try_control(Control::Connect { from, address })</span>
 <span class="k">pub fn</span> <span class="f">try_disconnect</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, peer: <span class="t">ConnectionKey</span>) -&gt; <span class="t">bool</span> <span class="c">// = try_control(Control::Disconnect(peer))</span>
 <span class="k">pub fn</span> <span class="f">try_set_rate_limits</span>(&amp;<span class="k">mut</span> <span class="k">self</span>, limits: <span class="t">RateLimits</span>) -&gt; <span class="t">bool</span> <span class="c">// = try_control(Control::SetRateLimits(limits))</span></code></pre>
+<p>A pump starts with no identities. <code>try_listen</code> copies the identity's keys into the library and, once the pump drains the record, answers incoming handshakes (IK, plaintext or pqIK3 including KeyFetch) addressed to it. At most <code>LISTEN_SLOTS</code> (64) identities listen at once; listening again with an identity that already listens reuses its slot. <code>try_listen</code> also returns <code>false</code> when the identity is unusable (no 32-byte public key/id, unknown <code>magic1</code>, pqIK3 without its keys) or the table is full. <code>stop_listen</code> takes the public key/id, cannot fail and works even with a full control ring: from the call on, the pump refuses new incoming handshakes for that identity and ignores any Listen record for it admitted before the call, so <code>try_listen, try_listen, stop_listen</code> ends not listening, and <code>stop_listen, try_listen</code> ends listening. Established associations survive it, including their replacement and pqIK3 self-migration handshakes from the same peer address; the same holds for associations opened from an identity that never listened.</p>
+<p><code>try_connect</code> connects as <code>from</code>, which need not be listening; automatic reconnects reuse it. A <code>from</code> whose <code>magic1</code> differs from the address's, or connecting to <code>from</code>'s own key, ends in <code>ConnectFailed</code> with <code>InvalidAddress</code>.</p>
 <p><code>false</code> means the ring is full or the endpoint is closed. In both cases the value is dropped, because it was passed by value. <code>true</code> means queued. Control admissions alternate with send-lane scans when both have pending work, so a continuous control stream cannot starve send admission. While any lifecycle event is waiting for receive-ring space, the pump consumes no control commands.</p>
 <table>
   <tr><th>Command</th><th>Outcome</th></tr>
@@ -399,7 +406,7 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
 <table>
   <tr><th>Ring</th><th>Full means</th><th>Effect</th><th>Recovery</th></tr>
   <tr><td><strong>Send lane</strong></td><td>The lane is out of slots, or accepting the message would exceed its byte cap or a shared global byte, message-count or active-lane cap</td><td><code>try_send</code> returns <code>false</code> and your <code>Vec</code> is untouched. Other lanes continue independently, subject to shared caps. Lack of protocol credit alone delays admission from that lane; it does not reject a send while its slots and budgets still have room.</td><td>Retry when capacity returns. <code>park_until_ready</code> wakes after a failed attempt. A message larger than a configured byte cap requires a different configuration or smaller message, not a retry.</td></tr>
-  <tr><td><strong>Control</strong></td><td>Pump has not admitted earlier commands yet (or is holding lifecycle events)</td><td><code>try_connect</code> / <code>try_disconnect</code> return <code>false</code></td><td>Retry. Parking wakes on control space.</td></tr>
+  <tr><td><strong>Control</strong></td><td>Pump has not admitted earlier commands yet (or is holding lifecycle events)</td><td><code>try_listen</code> / <code>try_connect</code> / <code>try_disconnect</code> return <code>false</code></td><td>Retry. Parking wakes on control space.</td></tr>
   <tr><td><strong>Receive</strong>, data</td><td>App is not draining</td><td>Incoming <code>Message</code> is <strong>dropped</strong> and counted in <code>receive_dropped_full</code>. This keeps ACK and socket servicing going. While the shared ring is full, every ACK requests IP ECN CE (best effort) and fresh admitted data-class packets carry authenticated cumulative CE feedback, even before large messages complete. The existing sender congestion policy slows transmission; draining stops new overload marks.</td><td>Drain faster or size <code>receive</code> larger. Lost messages are not re-delivered.</td></tr>
   <tr><td><strong>Receive</strong>, inbound handshake</td><td>No slot for <code>Connected</code></td><td>The handshake is <strong>refused</strong>: neither new hello state nor completion is admitted. Counted in <code>inbound_refused_full</code>.</td><td>The remote peer can retry its handshake once space returns.</td></tr>
   <tr><td><strong>Receive</strong>, lifecycle</td><td>No slot for <code>Connected</code>, <code>ConnectFailed</code> or <code>Disconnected</code> from a command or timeout</td><td>Held pump-side in order. The number held is bounded by live and pending associations. No control commands are consumed meanwhile.</td><td>Delivered as soon as you drain.</td></tr>
@@ -445,15 +452,14 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
 <!-- ============================================================ -->
 <h2 id="config"><span class="num">9</span>Configuration</h2>
 <h3>Constructors</h3>
-<pre><code><span class="k">pub fn</span> <span class="f">new_pump</span>(keys: <span class="t">Vec</span>&lt;<span class="t">IdentityKeyPair</span>&gt;, port: <span class="t">u16</span>, max_pps: <span class="t">Option</span>&lt;<span class="t">u64</span>&gt;,
+<pre><code><span class="k">pub fn</span> <span class="f">new_pump</span>(port: <span class="t">u16</span>, max_pps: <span class="t">Option</span>&lt;<span class="t">u64</span>&gt;,
                 bounds: (<span class="t">u32</span>, <span class="t">u32</span>, <span class="t">u32</span>), maximum: <span class="t">usize</span>) -&gt; (<span class="t">Pump</span>, <span class="t">LockfreeEndpoint</span>)
-<span class="k">pub fn</span> <span class="f">new_pump_with_options</span>(keys: <span class="t">Vec</span>&lt;<span class="t">IdentityKeyPair</span>&gt;, port: <span class="t">u16</span>, max_pps: <span class="t">Option</span>&lt;<span class="t">u64</span>&gt;,
+<span class="k">pub fn</span> <span class="f">new_pump_with_options</span>(port: <span class="t">u16</span>, max_pps: <span class="t">Option</span>&lt;<span class="t">u64</span>&gt;,
                 bounds: (<span class="t">u32</span>, <span class="t">u32</span>, <span class="t">u32</span>), maximum: <span class="t">usize</span>, options: <span class="t">NetworkThreadOptions</span>) -&gt; (<span class="t">Pump</span>, <span class="t">LockfreeEndpoint</span>)
 <span class="k">pub fn</span> <span class="f">new</span>(config: <span class="t">PumpConfig</span>) -&gt; (<span class="t">Pump</span>, <span class="t">LockfreeEndpoint</span>)   <span class="c">// stp::new, same thing with named fields</span></code></pre>
 <p>Setup is synchronous and starts no threads. It <strong>panics</strong> if the socket cannot bind, if a ring capacity is invalid, if <code>send_queue_count</code> is outside 1..=64, if a <code>SendQueueConfig</code> limit or override list is invalid, or if the receive cap for <code>max_message_size</code> does not fit the receive memory budget.</p>
 <table>
   <tr><th>Parameter / field</th><th>Type</th><th>Default</th><th>Meaning</th></tr>
-  <tr><td><code>keys</code> / <code>keypairs</code></td><td><code>Vec&lt;IdentityKeyPair&gt;</code></td><td>&mdash;</td><td>Local identities, one per <code>magic1</code> you accept or dial with</td></tr>
   <tr><td><code>port</code></td><td><code>u16</code></td><td>&mdash;</td><td>UDP port to bind (0 = ephemeral)</td></tr>
   <tr><td><code>max_pps</code></td><td><code>Option&lt;u64&gt;</code></td><td>&mdash;</td><td>Optional cap on each connection&rsquo;s outgoing packet rate; <code>None</code> leaves congestion control alone. Same cap as <code>options.rate_limits.out_per_connection</code>; the lower of the two applies</td></tr>
   <tr><td><code>bounds</code> / <code>send_buffer_params</code></td><td><code>(u32, u32, u32)</code></td><td>&mdash;</td><td>Per-queue send buffer: (target queue time in &micro;s, min bytes, max bytes). This sets the low-level protocol send credit that gates lane admission; it is independent of the application backlog byte caps. Examples use <code>(1_000_000, 32 &lt;&lt; 20, 32 &lt;&lt; 20)</code>.</td></tr>
@@ -522,10 +528,10 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
 <table>
   <tr><th>Item</th><th>Signature</th><th>Notes</th></tr>
   <tr><td colspan="3"><strong>Construction</strong> (<code>stp</code>)</td></tr>
-  <tr><td><code>new_pump</code></td><td class="sig"><code>fn(Vec&lt;IdentityKeyPair&gt;, u16, Option&lt;u64&gt;, (u32,u32,u32), usize) -&gt; (Pump, LockfreeEndpoint)</code></td><td>Default options</td></tr>
+  <tr><td><code>new_pump</code></td><td class="sig"><code>fn(u16, Option&lt;u64&gt;, (u32,u32,u32), usize) -&gt; (Pump, LockfreeEndpoint)</code></td><td>Default options</td></tr>
   <tr><td><code>new_pump_with_options</code></td><td class="sig"><code>fn(..., NetworkThreadOptions) -&gt; (Pump, LockfreeEndpoint)</code></td><td>Capacities in <code>options.rings</code></td></tr>
   <tr><td><code>new</code></td><td class="sig"><code>fn(PumpConfig) -&gt; (Pump, LockfreeEndpoint)</code></td><td>Named-field form</td></tr>
-  <tr><td><code>PumpConfig</code></td><td class="sig"><code>struct { keypairs, port, max_pps, send_buffer_params, max_message_size, options }</code></td><td></td></tr>
+  <tr><td><code>PumpConfig</code></td><td class="sig"><code>struct { port, max_pps, send_buffer_params, max_message_size, options }</code></td><td></td></tr>
   <tr><td><code>NetworkThreadOptions</code></td><td class="sig"><code>struct { rings, send_queue_count, send_queue, rate_limits, receive_memory, bind_ip, record_fec_messages, record_loss_episodes, loss_trace }</code></td><td><code>Default</code></td></tr>
   <tr><td><code>RateLimits</code></td><td class="sig"><code>struct { out_per_connection, out_total, in_per_connection, in_total: Option&lt;u64&gt; }</code></td><td>Packets per second; <code>Default</code> = unlimited</td></tr>
   <tr><td><code>SendQueueConfig</code></td><td class="sig"><code>struct { per_queue_bytes: Option&lt;u64&gt;, queue_bytes: Vec&lt;Option&lt;u64&gt;&gt;, global_bytes: Option&lt;u64&gt;, max_active_queues: usize, max_queued_messages: usize }</code></td><td>Backlog caps; <code>Default</code></td></tr>
@@ -544,7 +550,9 @@ worker.<span class="f">join</span>().<span class="f">unwrap</span>();</code></pr
   <tr><td><code>try_send</code></td><td class="sig"><code>fn(&amp;mut self, ConnectionKey, usize, Dscp, &amp;mut Vec&lt;u8&gt;) -&gt; bool</code></td><td>Moves the Vec only on <code>true</code>; <code>false</code> for lane slot/byte/message/active-lane cap or closure</td></tr>
   <tr><td><code>queued_send_bytes</code></td><td class="sig"><code>fn(&amp;self, ConnectionKey, usize) -&gt; u64</code></td><td>Accepted backlog bytes for that peer and queue until send work retires; <a href="#queued">details</a></td></tr>
   <tr><td><code>try_control</code></td><td class="sig"><code>fn(&amp;mut self, Control) -&gt; bool</code></td><td></td></tr>
-  <tr><td><code>try_connect</code></td><td class="sig"><code>fn(&amp;mut self, STPAddress) -&gt; bool</code></td><td></td></tr>
+  <tr><td><code>try_listen</code></td><td class="sig"><code>fn(&amp;mut self, &amp;IdentityKeyPair) -&gt; bool</code></td><td>Accept handshakes for it; <a href="#control">details</a></td></tr>
+  <tr><td><code>stop_listen</code></td><td class="sig"><code>fn(&amp;mut self, &amp;[u8; 32])</code></td><td>Immediate; associations survive</td></tr>
+  <tr><td><code>try_connect</code></td><td class="sig"><code>fn(&amp;mut self, &amp;IdentityKeyPair, STPAddress) -&gt; bool</code></td><td>From any local identity</td></tr>
   <tr><td><code>try_disconnect</code></td><td class="sig"><code>fn(&amp;mut self, ConnectionKey) -&gt; bool</code></td><td></td></tr>
   <tr><td><code>try_set_rate_limits</code></td><td class="sig"><code>fn(&amp;mut self, RateLimits) -&gt; bool</code></td><td>Replaces all four caps; a constructor <code>max_pps</code> still applies</td></tr>
   <tr><td><code>try_recv</code></td><td class="sig"><code>fn(&amp;mut self) -&gt; Option&lt;Event&gt;</code></td><td></td></tr>

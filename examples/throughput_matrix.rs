@@ -32,7 +32,7 @@ mod linux {
             Rejected(Vec<u8>),
             Stats(Stats),
         }
-        pub fn setup() -> (Pump, Ep, STPAddress) {
+        pub fn setup() -> (Pump, Ep, IdentityKeyPair, STPAddress) {
             let probe = std::net::UdpSocket::bind("[::1]:0").unwrap();
             let port = probe.local_addr().unwrap().port();
             drop(probe);
@@ -40,8 +40,7 @@ mod linux {
                 new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b)
                     .unwrap();
             let address = STPAddress::from(std::net::Ipv6Addr::LOCALHOST, port, &key);
-            let (pump, endpoint) = new_pump_with_options(
-                vec![key],
+            let (pump, mut endpoint) = new_pump_with_options(
                 port,
                 None,
                 SEND_BUFFER,
@@ -55,11 +54,12 @@ mod linux {
                     ..Default::default()
                 },
             );
-            (pump, endpoint, address)
+            assert!(endpoint.try_listen(&key));
+            (pump, endpoint, key, address)
         }
-        pub fn connect(a: &mut Ep, b: &mut Ep, address: STPAddress) -> Peer {
+        pub fn connect(a: &mut Ep, from: &IdentityKeyPair, b: &mut Ep, address: STPAddress) -> Peer {
             let target = address.connection_key();
-            while !a.try_connect(address.clone()) {
+            while !a.try_connect(from, address.clone()) {
                 std::thread::yield_now();
             }
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -694,11 +694,11 @@ mod linux {
         let max_size = cells.iter().map(|c| c.size).max().unwrap().max(100);
         let pat = Arc::new(Pattern::new(max_size));
         let quiet = QuietStdout::new();
-        let (pa, mut a, _) = api::setup();
-        let (pb, mut b, address) = api::setup();
+        let (pa, mut a, ka, _) = api::setup();
+        let (pb, mut b, _, address) = api::setup();
         let wa = PumpThread::start(pa, "pump-a");
         let wb = PumpThread::start(pb, "pump-b");
-        let peer = api::connect(&mut a, &mut b, address);
+        let peer = api::connect(&mut a, &ka, &mut b, address);
         let mut csv = Csv(Vec::new());
         for cell in &cells {
             if cell.kind == Kind::Bulk {

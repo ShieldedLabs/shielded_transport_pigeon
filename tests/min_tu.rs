@@ -249,8 +249,7 @@ fn free_port() -> u16 {
 fn make_pump(port: u16, max_message: usize) -> (Pump, LockfreeEndpoint, IdentityKeyPair) {
     let key =
         new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
-    let (pump, ep) = new_pump_with_options(
-        vec![key.clone()],
+    let (pump, mut ep) = new_pump_with_options(
         port,
         None,
         (1_000_000, 64 << 20, 64 << 20),
@@ -260,6 +259,7 @@ fn make_pump(port: u16, max_message: usize) -> (Pump, LockfreeEndpoint, Identity
             ..Default::default()
         },
     );
+    assert!(ep.try_listen(&key));
     (pump, ep, key)
 }
 struct Worker {
@@ -305,11 +305,11 @@ impl Pair {
         let (rx_pump, rx, rx_key) = make_pump(rx_port, max_message);
         let rx_worker = Worker::start(rx_pump, "rx-pump");
         let relay = Relay::start(cfg, mtu, sender, receiver);
-        let (tx_pump, mut tx, _) = make_pump(tx_port, max_message);
+        let (tx_pump, mut tx, tx_key) = make_pump(tx_port, max_message);
         let tx_worker = Worker::start(tx_pump, "tx-pump");
         let address = STPAddress::from(Ipv6Addr::LOCALHOST, relay.port, &rx_key);
         let peer = address.connection_key();
-        assert!(tx.try_connect(address));
+        assert!(tx.try_connect(&tx_key, address));
         Pair {
             tx,
             rx,
