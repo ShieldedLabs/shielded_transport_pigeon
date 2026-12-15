@@ -261,8 +261,9 @@ shows they are no longer needed, so the slow copies are mostly never sent:
   (first AEAD-valid packet under the new keys).
 - **Anti-amplification budget.** The responder never sends more ServerHello
   bytes for an `hs_id` than it has received for that `hs_id`, duplicates
-  included. A spoofer that sends one ClientHello copy (13440 B) gets at most one
-  ServerHello copy (11648 B) sent to the victim, not three. A genuine initiator
+  included. A spoofer that sends one ClientHello copy (13440 B) gets at most
+  13440 B of ServerHello (one copy plus 4 datagrams) sent to the victim, not
+  three copies. A genuine initiator
   keeps sending until ServerHello is complete, on the same schedule and with a
   slightly larger flight that started first, so it stays ahead of the budget
   (above ~13% loss the responder may briefly wait for more initiator bytes).
