@@ -2496,7 +2496,7 @@ Base floor: `p_base = min(max(RAND_MULT × p̂, P), RAND_MAX)` with P = 0.001
 Raw risk uses SRC = 4 (both signals must be high):
 
     ramp(x, lo, hi) = clamp((x − lo)/(hi − lo), 0, 1)
-    cc    = ramp(rate / anchor, 0.98, 1.02)        (anchor unknown → 1)
+    cc    = ramp(rate / anchor, 0.98, 1.02)        (anchor 0 → 1)
     queue = ramp(qd / qd_ref, 0.5, 0.7)            (qd_ref unknown → cc)
     raw   = min(cc, queue)
 
@@ -2504,7 +2504,14 @@ rate is the current CC rate and anchor the last discovered event rate.
 `qd = latest delay-corrected sample − connection min RTT`. `qd_ref` is the
 qd measured at the last accepted congestion event of any kind; an event that
 measures qd = 0 keeps the previous reference. Each event also updates the
-anchor. Before the first congestion event both are unknown, so raw risk is 1.
+anchor. The anchor is never unknown: it is the controller's anchor rate
+(`congestion_event_rate_upps`), which starts at the rate floor
+`RATE_FLOOR_UPPS` (100 packets/s, equal to the initial rate) and is also
+moved by the startup and pool re-anchors. Before the first congestion event
+`qd_ref` is unknown, so `raw = cc = ramp(rate / anchor, 0.98, 1.02)`: on a
+fresh connection whose rate is still the floor this is ramp(1) = 0.5, so it
+does not duplicate (STEP below) and its p_eff lies halfway between p_base
+and phi'; raw reaches 1 only once the rate reaches 1.02 × the anchor.
 
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
