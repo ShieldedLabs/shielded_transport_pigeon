@@ -29,7 +29,8 @@ three consequences that shape this design:
 - Because initiator keys are small, the initiator can be authenticated with the
   full triplet too.
 - Every HQC encapsulation puts ~9 KB in a flight, so handshakes are
-  ~17 KB / ~11 KB and need proper fragmentation with selective repeat (§3.3).
+  ~17 KB / ~11 KB: 40 + 26 fragments of 448 B, each sent twice and paced
+  (§3.3).
 
 HQC sizes are from the v5.0.0 specification as implemented by the `hqc-kem`
 crate; FIPS 207 is still a draft and its final sizes MUST be re-checked.
@@ -126,51 +127,89 @@ confirmation.
 | Responder identity on the wire | 15-bit prefix only | 15-bit prefix of `id` only |
 | KCI resistance of transport | yes | yes |
 | msg 1 replay | answered, cannot complete | same |
-| Reply / request bytes | 62 / 359 | 11370 / 17550 (< 1) |
+| Reply / request bytes | 62 / 359 | 23296 / 35840 incl. duplicates (< 1) |
 
-### 3.3 Wire sizes and fragmentation
+### 3.3 Wire sizes, fragmentation, duplication and pacing
+
+Before a connection exists there is no TU, so the pre-connection exchange
+assumes one: every handshake, FragmentAck and KeyFetch datagram is at most
+**448 bytes** (64 × 7). Probing has found a path that carried only 512 B, so
+1200 B would fail outright. After the handshake, normal TU probing takes over.
 
 ClientHello body (after the selector) is 17301 B; ServerHello body is 11210 B.
-Both far exceed the 1232-byte IPv6-minimum UDP payload, so flights are split
-into equal-sized datagrams (zero-padded body), never IP-fragmented:
+Each is zero-padded and split into fixed 434-byte slices, never IP-fragmented.
+Because the sizes are fixed, the fragment counts are fixed (40 and 26), and the
+**fragment index is carried in the six-byte selector / reply prefix** instead of
+a header byte.
 
-| Datagram | Range | Contents |
+Selector block (all values odd because `magic1` is odd; arithmetic mod 2^48):
+
+| Selector | Meaning |
+|---|---|
+| `magic1 + 2·i`, i = 0..39 | ClientHello fragment i |
+| `magic1 + 2·(40 + i)`, i = 0..13 | KeyFetch request for piece i (§4) |
+| `magic1 + 2·54` | FragmentAck for a ServerHello (initiator → responder) |
+
+The address still carries only `magic1`; a responder recognises the selector
+block by `(sel − magic1) mod 2^48` being even and below 110.
+
+Reply prefixes (responder → initiator) are `sender_prefix[2] ‖ ff ff ff ‖ code`:
+code 0x00..0x19 = ServerHello fragment 0..25, 0x40..0x4d = KeyFetch piece
+0..13, 0x80 = FragmentAck for a ClientHello. A pending initiator or fetcher
+recognises them; a connected endpoint tries ordinary AEAD admission first, as
+for today's ServerHello.
+
+| Datagram (448 B unless noted) | Range | Contents |
 |---|---|---|
-| ClientHello fragment (15 × 1170 B) | 0..6 | selector |
+| ClientHello fragment i (40) | 0..6 | `magic1 + 2·i` |
 | | 6..14 | `hs_id`: random per handshake attempt, fixed across retransmits |
-| | 14 | fragment index (0..14) |
-| | 15 | fragment count (15) |
-| | 16..1170 | 1154-byte slice of the padded 17310-byte body |
-| ServerHello fragment (10 × 1137 B) | 0..6 | reply prefix |
+| | 14..448 | slice i of the padded 17360-byte body |
+| ServerHello fragment i (26) | 0..6 | reply prefix, code i |
 | | 6..14 | echoed `hs_id` |
-| | 14, 15 | index, count (10) |
-| | 16..1137 | 1121-byte slice of the 11210-byte body |
-| FragmentAck (18 B) | 0..6 | selector or reply prefix of the flight being acknowledged |
+| | 14..448 | slice i of the padded 11284-byte body |
+| FragmentAck (22 B) | 0..6 | ack selector or reply prefix code 0x80 |
 | | 6..14 | `hs_id` |
-| | 14..18 | u32 bitmap of fragments received so far |
+| | 14..22 | u64 bitmap of fragments received so far |
 
 ClientHello body: `e.x25519` 0..32, `e.mlkem_ek` 32..1216, ML-KEM ct
 1216..2304, HQC ct 2304..11282, encrypted `blob_I` 11282..17028, encrypted offer
-17028..17301, zero padding 17301..17310 (outside the Noise message).
+17028..17301, zero padding 17301..17360 (outside the Noise message).
 ServerHello body: `re` 0..32, ekem ct 32..1120, ML-KEM skem ct 1120..2208, HQC
-skem ct 2208..11186, encrypted choice 11186..11210.
+skem ct 2208..11186, encrypted choice 11186..11210, zero padding 11210..11284.
+
+**Duplication and pacing.** Every pre-connection datagram is sent twice, paced
+at a fixed low rate (**DECISION 5**, proposed 1 Mbit/s = one 448-byte datagram
+per 3.6 ms). The second copy of a flight follows the first whole copy
+(0..N−1, then 0..N−1 again), so the two copies of a fragment are half the flight
+apart in time and one burst loss cannot take both.
+
+| | ClientHello | ServerHello |
+|---|---:|---:|
+| Datagrams incl. duplicates | 80 | 52 |
+| Bytes on the wire | 35840 | 23296 |
+| Send time at 1 Mbit/s | 287 ms | 186 ms |
+| Gap between copies of a fragment | 143 ms | 93 ms |
+| Whole flight arrives, 1% independent loss | 99.6% (67% without dup) | 99.7% (77%) |
+| Whole flight arrives, 5% independent loss | 90.5% (13%) | 93.7% (26%) |
+
+A receiver acts as soon as a flight is complete, usually after the first copy,
+so a loss-free handshake costs about 143 + 93 = 236 ms of paced sending plus one
+RTT, and at most ~0.5 s plus one RTT. A first connection adds KeyFetch (§4).
 
 Rules:
-- A flight of 15 datagrams loses at least one about 14% of the time at 1% loss,
-  so retransmission is **selective**: a receiver holding an incomplete flight
-  answers each arriving fragment with at most one FragmentAck (18 B, always
-  smaller than what it acknowledges); the sender's retransmit timer resends only
-  fragments not yet acknowledged, or all of them if it has no FragmentAck.
-  Retransmitted fragments are byte-identical.
+- Retransmissions are byte-identical. If the flight is still incomplete one RTO
+  after its last fragment arrived, the receiver sends one FragmentAck (22 B, smaller than
+  anything it acknowledges) and the sender resends, duplicated and paced, only
+  the missing fragments; with no FragmentAck it resends the whole flight.
 - FragmentAcks are unauthenticated. A forged one can only suppress
   retransmission, which an on-path attacker could do by dropping packets anyway.
 - The responder reassembles by (source IP, port, `hs_id`) in a bounded table
   (proposed: 4 per source IP, 256 total, 5 s lifetime, ~17 KB each, ~4.4 MB
-  cap), replies only after a complete, fully valid ClientHello, and never sends
-  more bytes than it received. A malformed set produces no response.
+  cap), ignores duplicate fragments, replies only after a complete, fully valid
+  ClientHello, and never sends more bytes than it received (23296 < 35840).
 - The initiator reassembles ServerHello for its one pending attempt only.
 
-### 3.4 Deliberate limits — **DECISIONS 2–4**
+### 3.4 Deliberate limits — **DECISIONS 2–5**
 
 Flight body sizes (bytes) by HQC level and use of HQC:
 
@@ -190,6 +229,9 @@ Flight body sizes (bytes) by HQC level and use of HQC:
    until the responder's static key is also stolen.
 4. **Noise hash stays BLAKE2b** (existing code path); BLAKE3 is
    used only for identity hashing. Alternative: BLAKE3 for both.
+5. **Pre-connection pacing rate** (§3.3): proposed 1 Mbit/s. Slower is gentler
+   on thin paths but lengthens the first connection: at 250 kbit/s the two
+   flights take ~1.9 s to send.
 
 ### 3.5 Cost per handshake and DoS
 
@@ -207,23 +249,24 @@ plaintext by any STP endpoint for its own identities (and could be mirrored by
 anyone — files, DNS, gossip — without trust).
 
 ```
-Request   selector_fetch[6] ‖ nonce[8] ‖ id[32] ‖ piece[1] ‖ zero padding to 1200 B
-Response  fetch_prefix[6] ‖ nonce[8] ‖ piece[1] ‖ count[1] ‖ len[u16] ‖ data[len ≤ 1024]
+Request   (magic1 + 2·(40+i))[6] ‖ nonce[8] ‖ id[32] ‖ zero padding to 448 B
+Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[≤ 434]
 ```
 
-- The blob is served as 1024-byte pieces: 6 for HQC-192 (5 × 1024 + 610), 4 for
-  HQC-128. The selector fixes the blob length, so the client knows the count.
-- The client sends one request per piece **all at once**: one round trip, 7.2 KB
-  up, ~5.8 KB down. It concatenates the pieces and accepts the blob only if
+- The blob is served as 14 pieces of 434 bytes (13 × 434 + 88). The piece index
+  is in the selector and reply code, and the blob length is fixed by `magic1`,
+  so no count or length field is needed.
+- The client sends all 14 requests, each **twice**, paced like handshake
+  fragments: one round trip plus ~100 ms of sending at 1 Mbit/s, 12544 B up,
+  ~11.9 KB down. It concatenates the pieces and accepts the blob only if
   `derive_key(…, magic1 ‖ blob) == id`. A missing piece is re-requested alone;
   on a hash mismatch the client refetches everything once, then fails.
-- **Anti-amplification.** Every request is padded to 1200 bytes and gets at most
-  one response datagram (≤ 1042 B), so a spoofed request can never make the
-  server send more than it received. No cookie and no server state are needed.
-- Dispatch: requests use a dedicated odd selector; responses use
-  `0xfffffffe0000 | sender_prefix` (bytes 2..5 = `fe ff ff ff`, distinct from
-  ServerHello's `ff ff ff ff`). A client accepts a response only for an
-  outstanding `nonce`, which blocks off-path injection.
+- **Anti-amplification.** Every request is padded to 448 bytes and gets at most
+  one response datagram (≤ 448 B), so a spoofed request can never make the
+  server send more than it received. Duplicated requests produce duplicated
+  responses at the same 1:1 ratio. No cookie and no server state are needed.
+- Dispatch: selectors and reply codes as in §3.3. A client accepts a response
+  only for an outstanding `nonce`, which blocks off-path injection.
 - Servers rate limit fetch responses per source IP. Unknown `id` or malformed
   request: no reply.
 - Privacy: the fetch reveals which server identity a client is about to contact
@@ -253,9 +296,9 @@ Response  fetch_prefix[6] ‖ nonce[8] ‖ piece[1] ‖ count[1] ‖ len[u16] �
    aarch64 and macOS, and a Cosmo build.
 2. `pq3` crypto module: identity keypair, `blob`/`id` hashing, the `pqIK3` state
    machine on the existing Noise symmetric state, with test vectors.
-3. Handshake fragmentation with FragmentAck selective repeat and the bounded
-   reassembly table in `stp.rs`, under a new selector, alongside the existing IK
-   selector.
+3. Pre-connection framing in `stp.rs`: the selector block and reply codes,
+   448-byte fragments sent twice and paced, FragmentAck selective repeat and the
+   bounded reassembly table, alongside the existing IK selector.
 4. KeyFetch server and client, `PeerKeyStore`, connect integration.
 5. `PROTOCOL.md`: normative text replacing this draft; loopback and WAN tests
    (loss on fragments and on fetch).
