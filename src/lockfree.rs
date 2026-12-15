@@ -287,6 +287,9 @@ pub mod lockfree {
         pub receive_dropped_full: AtomicU64,
         pub inbound_refused_full: AtomicU64,
         pub send_head_blocked: AtomicU64,
+        pub network_events: AtomicU64,
+        pub network_checks: AtomicU64,
+        pub network_teardowns: AtomicU64,
     }
     #[derive(Default, Debug, Clone, Copy)]
     pub struct Stats {
@@ -298,6 +301,12 @@ pub mod lockfree {
         pub receive_dropped_full: u64,
         pub inbound_refused_full: u64,
         pub send_head_blocked: u64,
+        /// OS network-change notifications that survived filtering (each schedules a per-peer check).
+        pub network_events: u64,
+        /// Per-peer network checks that ran.
+        pub network_checks: u64,
+        /// Associations torn down (Disconnected NetworkChanged, then restarted) by those checks.
+        pub network_teardowns: u64,
     }
     pub struct LockfreeEndpoint {
         owner: Endpoint,
@@ -498,6 +507,9 @@ pub mod lockfree {
                 receive_dropped_full: c.receive_dropped_full.load(Ordering::Relaxed),
                 inbound_refused_full: c.inbound_refused_full.load(Ordering::Relaxed),
                 send_head_blocked: c.send_head_blocked.load(Ordering::Relaxed),
+                network_events: c.network_events.load(Ordering::Relaxed),
+                network_checks: c.network_checks.load(Ordering::Relaxed),
+                network_teardowns: c.network_teardowns.load(Ordering::Relaxed),
             }
         }
         pub fn park_until_ready(&mut self) -> bool {
