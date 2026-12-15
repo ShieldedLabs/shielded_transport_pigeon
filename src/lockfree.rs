@@ -365,6 +365,9 @@ pub mod lockfree {
         pub send_dropped_invalid_queue: AtomicU64,
         pub receive_dropped_full: AtomicU64,
         pub inbound_refused_full: AtomicU64,
+        pub hello_queued: AtomicU64,
+        pub hello_duplicates: AtomicU64,
+        pub hello_backlog_full: AtomicU64,
         pub send_head_blocked: AtomicU64,
         pub network_events: AtomicU64,
         pub network_checks: AtomicU64,
@@ -382,6 +385,12 @@ pub mod lockfree {
         pub send_dropped_invalid_queue: u64,
         pub receive_dropped_full: u64,
         pub inbound_refused_full: u64,
+        /// Noise ClientHellos queued for their handshake (stp's hello backlog).
+        pub hello_queued: u64,
+        /// Byte-identical copies of a hello still queued or being read, dropped (the queued one answers).
+        pub hello_duplicates: u64,
+        /// Hellos dropped because the bounded backlog was full (the client resends).
+        pub hello_backlog_full: u64,
         pub send_head_blocked: u64,
         /// OS network-change notifications that survived filtering (each schedules a per-peer check).
         pub network_events: u64,
@@ -684,6 +693,9 @@ pub mod lockfree {
                 send_dropped_invalid_queue: c.send_dropped_invalid_queue.load(Ordering::Relaxed),
                 receive_dropped_full: c.receive_dropped_full.load(Ordering::Relaxed),
                 inbound_refused_full: c.inbound_refused_full.load(Ordering::Relaxed),
+                hello_queued: c.hello_queued.load(Ordering::Relaxed),
+                hello_duplicates: c.hello_duplicates.load(Ordering::Relaxed),
+                hello_backlog_full: c.hello_backlog_full.load(Ordering::Relaxed),
                 send_head_blocked: c.send_head_blocked.load(Ordering::Relaxed),
                 network_events: c.network_events.load(Ordering::Relaxed),
                 network_checks: c.network_checks.load(Ordering::Relaxed),

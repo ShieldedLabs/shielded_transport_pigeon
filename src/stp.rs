@@ -7458,6 +7458,7 @@ pub fn connect_to_endpoint(
         connection_receive_limit,
         max_message_size,
         DEFAULT_APPLICATION_PROTOCOLS,
+        None,
     );
 }
 fn connect_to_endpoint_with_protocols(
@@ -7470,6 +7471,7 @@ fn connect_to_endpoint_with_protocols(
     connection_receive_limit: usize,
     max_message_size: usize,
     application_protocols: &[u64],
+    my_static: Option<&noise::StaticKey>,
 ) {
     let magic2_block = build_magic2_client_block_with_protocols(application_protocols);
     if my_connect_keypair.magic1 == CONNECT_MAGIC1_PQ3
@@ -7501,10 +7503,20 @@ fn connect_to_endpoint_with_protocols(
     } else {
         let mut hello_packet_payload = vec![0u8; 1024];
         store_u48(&mut hello_packet_payload[0..6], my_connect_keypair.magic1);
-        let mut handshake = noise_initiator(
+        // A listening identity's static key carries its public half derived once (ListenTable);
+        // another key derives it here.
+        let derived;
+        let my_static = match my_static {
+            Some(k) => k,
+            None => {
+                derived = noise::StaticKey::new(&my_connect_keypair.private);
+                &derived
+            }
+        };
+        let mut handshake = noise_initiator_with(
             crypto_string_from_connect_magic1(my_connect_keypair.magic1).unwrap(),
             &hello_packet_payload[0..6],
-            &my_connect_keypair.private,
+            my_static,
             &endpoint.key,
         )
         .unwrap();
@@ -7568,12 +7580,16 @@ struct PqHelloContext<'a> {
 /// stop takes effect at once and voids every older Listen record still in the ring.
 pub(crate) struct ListenTable {
     entries: Vec<Option<(u64, IdentityKeyPair)>>,
+    /// Per slot, the entry's Noise static key with its public half derived once at install,
+    /// reused by every IK handshake with that identity (hello_backlog, connect_to_endpoint).
+    statics: Vec<Option<noise::StaticKey>>,
     popped: u64,
 }
 impl ListenTable {
     pub(crate) fn new() -> Self {
         Self {
             entries: (0..crate::lockfree::LISTEN_SLOTS).map(|_| None).collect(),
+            statics: (0..crate::lockfree::LISTEN_SLOTS).map(|_| None).collect(),
             popped: 0,
         }
     }
@@ -7593,6 +7609,9 @@ impl ListenTable {
         stops: &[std::sync::atomic::AtomicU64],
     ) {
         if Self::live(seq, request.slot, Some(stops)) {
+            let noise_static = crypto_string_from_connect_magic1(request.identity.magic1)
+                .map(|_| noise::StaticKey::new(&request.identity.private));
+            self.statics[request.slot] = noise_static;
             self.entries[request.slot] = Some((seq, request.identity));
         }
     }
@@ -7604,8 +7623,19 @@ impl ListenTable {
                 .is_some_and(|(seq, _)| !Self::live(*seq, slot, Some(stops)))
             {
                 *entry = None;
+                self.statics[slot] = None;
             }
         }
+    }
+    /// The cached Noise static key of `identity` if it is (still) in the table.
+    pub(crate) fn static_key(&self, identity: &IdentityKeyPair) -> Option<&noise::StaticKey> {
+        self.entries
+            .iter()
+            .zip(&self.statics)
+            .find_map(|(entry, noise_static)| {
+                let (_, kp) = entry.as_ref()?;
+                (kp == identity).then_some(noise_static.as_ref()?)
+            })
     }
     pub(crate) fn active<'a>(
         &'a self,
@@ -9603,6 +9633,8 @@ pub(crate) fn new_reference_pump_with_options(
         let mut ready_peers = HashMap::new();
         let mut ring_state = RingState::default();
         let mut replacement_work = ReplacementRate::default();
+        // Inbound Noise ClientHellos waiting for their handshake (hello_backlog).
+        let mut hellos = hello_backlog::HelloBacklog::default();
         let mut replacement_responses = ReplacementRate::default();
         let mut pq_pump = PqPump::new(&pq_options, monotonic_clock_ns());
         let pq_migration_interval_ns =
@@ -9778,6 +9810,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 connection_receive_limit,
                                                 max_message_size,
                                                 &application_protocols,
+                                                listen_table.static_key(&from),
                                             );
                                             if connections_map.contains_key(&peer) {
                                                 ring_state.connects.insert(peer, address);
@@ -9998,6 +10031,7 @@ pub(crate) fn new_reference_pump_with_options(
                             connection_receive_limit,
                             max_message_size,
                             &application_protocols,
+                            listen_table.static_key(&keypair),
                         );
                         if connections_map.contains_key(&key) {
                             refresh.retrying.insert(key);
@@ -10181,6 +10215,7 @@ pub(crate) fn new_reference_pump_with_options(
                             connection_receive_limit,
                             max_message_size,
                             &application_protocols,
+                            listen_table.static_key(identity),
                         );
                         budget.progressed();
                         pump_idle.wake(&peer);
@@ -10416,9 +10451,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                     }
                                 }
-                            } else if let Some(crypto_string) =
-                                crypto_string_from_connect_magic1(magic1)
-                            {
+                            } else if crypto_string_from_connect_magic1(magic1).is_some() {
                                 for key_i in 0..my_keypairs.len() {
                                     let my_kp: &IdentityKeyPair = &my_keypairs[key_i];
                                     if my_kp.magic1 == magic1 {
@@ -10451,129 +10484,26 @@ pub(crate) fn new_reference_pump_with_options(
                                         if blocked {
                                             continue;
                                         }
-                                        let mut new_handshake = noise_responder(
-                                            crypto_string,
-                                            &packet_memory_encrypted[0..6],
-                                            &my_kp.private,
-                                        )
-                                        .unwrap();
-                                        let read_message_maybe = new_handshake.read_message(
-                                            &packet_memory_encrypted[6..buf_len],
-                                            &mut packet_memory_recv[..],
+                                        // The handshake runs later, in slices (hello_backlog).
+                                        let Ok(identity) = <[u8; 32]>::try_from(&my_kp.public[..]) else {
+                                            continue;
+                                        };
+                                        let offer = hellos.offer(
+                                            &packet_memory_encrypted[..buf_len],
+                                            hello_digest,
+                                            identity,
+                                            other_ip_addr,
+                                            other_port,
+                                            destination,
+                                            timestamp_ns,
                                         );
-                                        if let Ok(magic2_block_len) = read_message_maybe {
-                                            if let Some(client_key) =
-                                                new_handshake.get_remote_static()
-                                            {
-                                                let Some(chosen_magic2) = negotiate_magic2_with_protocols(
-                                                    &packet_memory_recv[..magic2_block_len],
-                                                    &application_protocols,
-                                                ) else {
-                                                    break;
-                                                };
-                                                let connection_key = ConnectionKey {
-                                                    ip: other_ip_addr,
-                                                    port: other_port,
-                                                    key_15_bits: load_u16(&client_key[0..2]) << 1,
-                                                };
-                                                if let Some(existing_connection) =
-                                                    connections_map.get_mut(&connection_key)
-                                                {
-                                                    if &existing_connection
-                                                        .my_transport_identity_keypair
-                                                        == my_kp
-                                                        && existing_connection
-                                                            .other_transport_identity
-                                                            == client_key
-                                                    {
-                                                        if existing_connection.is_connected() {
-                                                            existing_connection
-                                                                .prepare_replacement(
-                                                                    new_handshake,
-                                                                    hello_digest,
-                                                                    chosen_magic2,
-                                                                    timestamp_ns,
-                                                                    &receive_memory,
-                                                                    connection_receive_limit,
-                                                                    max_message_size,
-                                                                    send_queue_count,
-                                                                    send_buffer_params,
-                                                                );
-                                                            break;
-                                                        }
-                                                        if matches!(
-                                                            existing_connection.connection_state,
-                                                            ConnectionState::SendingClientHello { .. }
-                                                        ) {
-                                                            existing_connection.peer_hello_digest =
-                                                                Some(hello_digest);
-                                                        }
-                                                        if let ConnectionState::SendingClientHello { magic1, last_sent_time_ns, hello_packet_payload, handshake } = &mut existing_connection.connection_state {
-                                                        if *client_key < *my_kp.public {
-                                                            let chosen_magic2_bytes = chosen_magic2.to_le_bytes();
-                                                            store_u48(&mut packet_memory_send[0..6], 0xffff_ffff_0000 | (load_u16(&my_kp.public[0..2]) << 1) as u64);
-                                                            let handshake_size = new_handshake.write_message(&chosen_magic2_bytes, &mut packet_memory_send[6..]).unwrap();
-                                                            let hello_packet_payload = Vec::from(&packet_memory_send[0..6+handshake_size]);
-                                                            debug_assert!(new_handshake.is_handshake_finished());
-                                                            existing_connection.handshake_hash = get_handshake_hash(&new_handshake);
-                                                            let cipher = ConnectionCipherTriplet::new_from_old_init_only(new_handshake.into_stateless_transport_mode().expect("Cannot fail given assert above."));
-                                                        existing_connection.connection_state = ConnectionState::SendingServerHello { cipher, magic1: *magic1, magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload, pq: None };
-                                                        } }
-                                                    }
-                                                } else {
-                                                    // Keep waiting/core ownership disjoint even if
-                                                    // resources free during this receive batch.
-                                                    if refresh.waiting.contains_key(&connection_key)
-                                                    {
-                                                        break;
-                                                    }
-                                                    let Some(receive_reservation) = receive_memory
-                                                        .reserve(RECEIVE_CONNECTION_BYTES)
-                                                    else {
-                                                        break;
-                                                    };
-                                                    let client_key = Vec::from(client_key);
-                                                    let chosen_magic2_bytes =
-                                                        chosen_magic2.to_le_bytes();
-                                                    store_u48(
-                                                        &mut packet_memory_send[0..6],
-                                                        0xffff_ffff_0000
-                                                            | (load_u16(&my_kp.public[0..2]) << 1)
-                                                                as u64,
-                                                    );
-                                                    let handshake_size = new_handshake
-                                                        .write_message(
-                                                            &chosen_magic2_bytes,
-                                                            &mut packet_memory_send[6..],
-                                                        )
-                                                        .unwrap();
-                                                    let hello_packet_payload = Vec::from(
-                                                        &packet_memory_send[0..6 + handshake_size],
-                                                    );
-                                                    debug_assert!(
-                                                        new_handshake.is_handshake_finished()
-                                                    );
-                                                    let handshake_hash =
-                                                        get_handshake_hash(&new_handshake);
-                                                    let cipher = ConnectionCipherTriplet::new_from_old_init_only(new_handshake.into_stateless_transport_mode().expect("Cannot fail given assert above."));
-                                                    connections_map.insert(connection_key,
-                                                    ConnectionTrackingData {
-                                                        replacement: None, peer_hello_digest: Some(hello_digest), last_hello_work_ns: 0,
-                                                        receive_reservation,
-                                                        receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&receive_memory, connection_receive_limit).with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
-                                                        creation_time_ns: monotonic_clock_ns(), my_ip: destination.address, my_interface: destination.interface,
-                                                        my_transport_identity_keypair: my_kp.clone(),
-                                                        two_byte_send_prefix: load_u16(&my_kp.public[0..2]) << 1,
-                                                        other_ip: other_ip_addr, other_port: other_port,
-                                                        other_transport_identity: client_key,
-                                                        connection_state: ConnectionState::SendingServerHello { cipher, magic1, magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload, pq: None },
-                                                        handshake_hash,
-                                                        unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
-                                                    receive_index: ReceiveIndex::default(),
-                unreliable_reassembly: ReassemblySlot::new_ring(1024),
-                                                        unreliable_fec: FecRecvSlot::new_ring(1024), }, );
-                                                }
-                                            }
+                                        if let Some(n) = thread_inner.native.get() {
+                                            let counter = match offer {
+                                                hello_backlog::Offer::Queued => &n.counters.hello_queued,
+                                                hello_backlog::Offer::Duplicate => &n.counters.hello_duplicates,
+                                                hello_backlog::Offer::Full => &n.counters.hello_backlog_full,
+                                            };
+                                            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         }
                                     }
                                 }
@@ -12063,6 +11993,29 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                 }
                             }
+                        }
+                    }
+                    // Queued handshakes take their share of the pass (hello_backlog).
+                    if receiving && !hellos.is_empty() {
+                        should_sleep = false;
+                        let mut cx = hello_backlog::HelloContext {
+                            listen: &listen_table,
+                            listen_stops: thread_inner.native.get().map(|n| &n.listen_min_seq[..]),
+                            application_protocols: &application_protocols,
+                            packet_memory_recv: &mut packet_memory_recv[..],
+                            packet_memory_send: &mut packet_memory_send[..],
+                            connections: &mut connections_map,
+                            pump_idle: &mut pump_idle,
+                            waiting: &refresh.waiting,
+                            receive_memory: &receive_memory,
+                            connection_receive_limit,
+                            max_message_size,
+                            send_queue_count,
+                            send_buffer_params,
+                        };
+                        let input_waiting = receive_round >= MAX_RECV_PACKETS_PER_TICK;
+                        if !hellos.service(&mut budget, &mut cx, input_waiting) {
+                            return Some(std::time::Instant::now());
                         }
                     }
                     if receiving {
@@ -14802,6 +14755,8 @@ fn pool_conn_id(key: &ConnectionKey) -> u64 {
     (ip as u64) ^ ((ip >> 64) as u64) ^ ((key.port as u64) << 16) ^ key.key_15_bits as u64
 }
 
+#[path = "hello_backlog.rs"]
+mod hello_backlog;
 #[path = "congestion.rs"]
 pub(crate) mod congestion;
 #[path = "pool_window.rs"]
