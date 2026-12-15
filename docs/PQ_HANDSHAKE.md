@@ -148,7 +148,13 @@ Because the sizes are fixed, the fragment counts are fixed (30 and 26), and the
 **fragment index is carried in the six-byte selector / reply prefix** instead of
 a header byte.
 
-Selector block (all values odd because `magic1` is odd; arithmetic mod 2^48):
+**`magic1` = `0x50c19a1dbb89`** (on the wire, little-endian:
+`89 bb 1d 9a c1 50`). It was drawn at random, odd as every selector must be.
+The 39 selectors it starts, `0x50c19a1dbb89` to `0x50c19a1dbbd5`, all differ only
+in byte 0 (`0x89` to `0xd5`, no carry into byte 1), and none collides with the
+existing selectors `0xa91aaca6f0f9` (Noise IK) and `0x1f34a6ae39ab` (plaintext).
+
+Selector block (all values odd because `magic1` is odd):
 
 | Selector | Meaning |
 |---|---|
@@ -157,13 +163,32 @@ Selector block (all values odd because `magic1` is odd; arithmetic mod 2^48):
 | `magic1 + 2·38` | FragmentAck for a ServerHello (initiator → responder) |
 
 The address still carries only `magic1`; a responder recognises the selector
-block by `(sel − magic1) mod 2^48` being even and below 78.
+block by bytes 1..5 equal to `bb 1d 9a c1 50` and byte 0 odd in `0x89..0xd5`,
+i.e. `sel − magic1` even and below 78.
 
 Reply prefixes (responder → initiator) are `sender_prefix[2] ‖ ff ff ff ‖ code`:
 code 0x00..0x19 = ServerHello fragment 0..25, 0x40..0x47 = KeyFetch piece
 0..7, 0x80 = FragmentAck for a ClientHello. A pending initiator or fetcher
 recognises them; a connected endpoint tries ordinary AEAD admission first, as
-for today's ServerHello.
+for today's ServerHello. Code 0xff (all four bytes `ff`) stays today's IK
+ServerHello.
+
+**Packet catalogue.** Every datagram of the PQ selector, with its id as it
+appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
+
+| Packet | Direction | Bytes 0..6 on the wire | Index / code | Count | Size |
+|---|---|---|---|---:|---:|
+| ClientHello fragment i | I → R | `89+2i bb 1d 9a c1 50` (`89`..`c3`) | i = 0..29 | 30 | 448 |
+| KeyFetch request, piece i | client → server | `c5+2i bb 1d 9a c1 50` (`c5`..`d3`) | i = 0..7 | 8 | 448 |
+| FragmentAck for ServerHello | I → R | `d5 bb 1d 9a c1 50` | 38 | 1 | 22 |
+| ServerHello fragment i | R → I | `sp ff ff ff i` (`00`..`19`) | i = 0..25 | 26 | 448 |
+| KeyFetch response, piece i | server → client | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448; piece 7: 433 |
+| FragmentAck for ClientHello | R → I | `sp ff ff ff 80` | 0x80 | 1 | 22 |
+| Confirmation and all connected packets | both | `sp` (even) + connected header | — | — | per TU |
+
+Each pre-connection packet is sent in up to three copies (10 / 1 / 0.1 Mbit/s),
+so a whole first connection with no loss is 8 + 8 KeyFetch datagrams and
+30 + 26 handshake datagrams per copy.
 
 | Datagram (448 B unless noted) | Range | Contents |
 |---|---|---|
