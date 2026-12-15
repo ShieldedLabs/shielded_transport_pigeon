@@ -212,7 +212,33 @@ pub mod noise {
         }
     }
 
+    /// A static X25519 key pair with its public half derived once, when the key is set, and
+    /// reused by every handshake that uses it (§4.1). Snow semantics as [`HandshakeState`]'s
+    /// `private`: a short key is zero-padded and a long one panics.
+    #[derive(Clone)]
+    pub struct StaticKey(KeyPair);
+
+    impl StaticKey {
+        pub fn new(private: &[u8]) -> Self {
+            let mut pair = KeyPair::unset();
+            pair.set(private);
+            Self(pair)
+        }
+
+        /// X25519(private, 9).
+        pub fn public(&self) -> &[u8; DHLEN] {
+            &self.0.public
+        }
+    }
+
+    impl core::fmt::Debug for StaticKey {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_tuple("StaticKey").field(&self.0.public).finish()
+        }
+    }
+
     /// An X25519 key pair (§4.1).
+    #[derive(Clone)]
     struct KeyPair {
         private: Secret<DHLEN>,
         public: [u8; DHLEN],
@@ -244,6 +270,8 @@ pub mod noise {
         }
 
         fn derive_public(&mut self) {
+            // X25519(private, 9): one fixed-base scalar multiplication. Static keys pay it once, in
+            // StaticKey::new, not once per handshake.
             self.public = MontgomeryPoint::mul_base_clamped(*self.private).to_bytes();
         }
 
@@ -514,6 +542,25 @@ pub mod noise {
             Self::new(protocol, prologue, private, None)
         }
 
+        /// [`Self::initiator`] with a static key whose public half was derived once.
+        pub(crate) fn initiator_with(
+            protocol: &str,
+            prologue: &[u8],
+            s: &StaticKey,
+            remote: &[u8],
+        ) -> Result<Self, Error> {
+            Self::with_static(protocol, prologue, s.0.clone(), Some(remote))
+        }
+
+        /// [`Self::responder`] with a static key whose public half was derived once.
+        pub(crate) fn responder_with(
+            protocol: &str,
+            prologue: &[u8],
+            s: &StaticKey,
+        ) -> Result<Self, Error> {
+            Self::with_static(protocol, prologue, s.0.clone(), None)
+        }
+
         fn new(
             protocol: &str,
             prologue: &[u8],
@@ -521,8 +568,16 @@ pub mod noise {
             remote: Option<&[u8]>,
         ) -> Result<Self, Error> {
             check_protocol(protocol)?;
-            let mut s = KeyPair::unset();
-            s.set(private);
+            Self::with_static(protocol, prologue, StaticKey::new(private).0, remote)
+        }
+
+        fn with_static(
+            protocol: &str,
+            prologue: &[u8],
+            s: KeyPair,
+            remote: Option<&[u8]>,
+        ) -> Result<Self, Error> {
+            check_protocol(protocol)?;
             let mut rs = [0; DHLEN];
             if let Some(remote) = remote {
                 let mut bytes = [0; MAXDHLEN];
@@ -1157,11 +1212,19 @@ pub mod helpers {
     ) -> Result<noise::HandshakeState, noise::Error> {
         noise::HandshakeState::initiator(protocol, prologue, private, remote)
     }
-    pub(crate) fn noise_responder(
+    pub(crate) fn noise_initiator_with(
         protocol: &str,
         prologue: &[u8],
-        private: &[u8],
+        s: &noise::StaticKey,
+        remote: &[u8],
     ) -> Result<noise::HandshakeState, noise::Error> {
-        noise::HandshakeState::responder(protocol, prologue, private)
+        noise::HandshakeState::initiator_with(protocol, prologue, s, remote)
+    }
+    pub(crate) fn noise_responder_with(
+        protocol: &str,
+        prologue: &[u8],
+        s: &noise::StaticKey,
+    ) -> Result<noise::HandshakeState, noise::Error> {
+        noise::HandshakeState::responder_with(protocol, prologue, s)
     }
 }
