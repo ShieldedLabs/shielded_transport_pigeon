@@ -138,8 +138,9 @@ confirmation.
 ### 3.3 Wire sizes, fragmentation, copies and pacing
 
 Before a connection exists there is no TU, so the pre-connection exchange
-assumes one: **every datagram of all five messages is exactly 448 bytes**
-(64 × 7), zero-padded where its content is shorter. Probing has found a path that carried only 512 B, so
+assumes one: **every datagram of messages 1–4 is exactly 448 bytes** (64 × 7),
+zero-padded where its content is shorter. The first client message is an
+ordinary STP packet at the mandatory initial TU of 175 bytes (PROTOCOL.md). Probing has found a path that carried only 512 B, so
 1200 B would fail outright. After the handshake, normal TU probing takes over.
 
 ClientHello body (after the selector) is 12724 B; ServerHello body is 11098 B.
@@ -156,7 +157,7 @@ a header byte.
 | 2 | KeyFetchResponse | S → C | 8 | 3584 |
 | 3 | ClientHello | C → S | 30 | 13440 |
 | 4 | ServerHello | S → C | 26 | 11648 |
-| 5 | First client message | C → S | 1 | 448 |
+| 5 | First client message | C → S | 1 | 175 (initial TU) |
 
 1 and 2 are skipped when the key is cached (§4.1). 5 is the first AEAD-valid
 transport packet under the new keys (the confirmation, §3.1); everything after
@@ -196,7 +197,7 @@ appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
 | KeyFetchResponse fragment i | S → C | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448 |
 | ClientHello fragment i | C → S | `89+2i bb 1d 9a c1 50` (`89`..`c3`) | i = 0..29 | 30 | 448 |
 | ServerHello fragment i | S → C | `sp ff ff ff i` (`00`..`19`) | i = 0..25 | 26 | 448 |
-| First client message | C → S | `sp` (bit zero clear) ‖ counter[4] | — | 1 | 448 |
+| First client message | C → S | `sp` (bit zero clear) ‖ counter[4] | — | 1 | 175 (initial TU) |
 | Later connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
 
 ClientHello and ServerHello are sent in up to three copies (10 / 1 / 0.1
