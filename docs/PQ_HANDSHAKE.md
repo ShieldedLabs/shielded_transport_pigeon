@@ -138,8 +138,8 @@ confirmation.
 ### 3.3 Wire sizes, fragmentation, copies and pacing
 
 Before a connection exists there is no TU, so the pre-connection exchange
-assumes one: every handshake and KeyFetch datagram is at most
-**448 bytes** (64 × 7). Probing has found a path that carried only 512 B, so
+assumes one: **every datagram of all five messages is exactly 448 bytes**
+(64 × 7), zero-padded where its content is shorter. Probing has found a path that carried only 512 B, so
 1200 B would fail outright. After the handshake, normal TU probing takes over.
 
 ClientHello body (after the selector) is 12724 B; ServerHello body is 11098 B.
@@ -152,11 +152,11 @@ a header byte.
 
 | # | Message | Direction | Datagrams | Bytes |
 |---:|---|---|---:|---:|
-| 1 | KeyFetchRequest | C → S | 1 | 38 |
-| 2 | KeyFetchResponse | S → C | 8 | 3505 |
+| 1 | KeyFetchRequest | C → S | 1 | 448 |
+| 2 | KeyFetchResponse | S → C | 8 | 3584 |
 | 3 | ClientHello | C → S | 30 | 13440 |
 | 4 | ServerHello | S → C | 26 | 11648 |
-| 5 | First client message | C → S | 1 | per TU |
+| 5 | First client message | C → S | 1 | 448 |
 
 1 and 2 are skipped when the key is cached (§4.1). 5 is the first AEAD-valid
 transport packet under the new keys (the confirmation, §3.1); everything after
@@ -192,11 +192,12 @@ appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
 
 | Packet | Direction | Bytes 0..6 on the wire | Index / code | Count | Size |
 |---|---|---|---|---:|---:|
-| KeyFetchRequest | C → S | `c5 bb 1d 9a c1 50` | — | 1 | 38 |
-| KeyFetchResponse fragment i | S → C | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448; fragment 7: 369 |
+| KeyFetchRequest | C → S | `c5 bb 1d 9a c1 50` | — | 1 | 448 |
+| KeyFetchResponse fragment i | S → C | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448 |
 | ClientHello fragment i | C → S | `89+2i bb 1d 9a c1 50` (`89`..`c3`) | i = 0..29 | 30 | 448 |
 | ServerHello fragment i | S → C | `sp ff ff ff i` (`00`..`19`) | i = 0..25 | 26 | 448 |
-| First client message, then all connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
+| First client message | C → S | `sp` (bit zero clear) ‖ counter[4] | — | 1 | 448 |
+| Later connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
 
 ClientHello and ServerHello are sent in up to three copies (10 / 1 / 0.1
 Mbit/s); KeyFetch has its own repeat rule (§4). A whole first connection with no
@@ -326,9 +327,10 @@ plaintext by any STP endpoint for its own identities (and could be mirrored by
 anyone — files, DNS, gossip — without trust).
 
 ```
-KeyFetchRequest    (magic1 + 2·30)[6] ‖ id[32]                         (38 B)
+KeyFetchRequest    (magic1 + 2·30)[6] ‖ id[32] ‖ zero padding          (448 B)
 KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ slice i
-                   slices of 442 B: 7 × 442 + 363 = 3457, i = 0..7    (3505 B)
+                   slices of 442 B: 7 × 442 + 363 = 3457, i = 0..7;
+                   fragment 7 zero-padded to 448 B                    (3584 B)
 ```
 
 - The request is only the selector and the 32-byte `id` from the address. The
@@ -340,13 +342,13 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
   KeyFetchResponse paced at 10 Mbit/s (2.9 ms). The client sends the request at
   t = 0, 1 RTO and 2 RTO (the handshake retry timeout) and stops as soon as it
   holds every fragment, merging fragments across responses. With no loss the
-  fetch takes one RTT: 38 B up, 3505 B down.
+  fetch takes one RTT: 448 B up, 3584 B down.
 - It accepts the blob only if `derive_key(…, magic1 ‖ blob) == id`. If fragments
   are still missing after the third request, or the hash does not match, the
   fetch fails with its own error.
-- **Amplification.** A spoofed 38-byte request makes the server send 3505 B to
-  the forged source, about 92×. This is accepted by decision; it is bounded only
-  by rate limits: per source IP and global caps on KeyFetchResponse bytes.
+- **Amplification.** A spoofed 448-byte request makes the server send 3584 B to
+  the forged source, 8×. This is accepted by decision; it is bounded by rate
+  limits: per source IP and global caps on KeyFetchResponse bytes.
   Unknown `id` or malformed request: no reply.
 - Privacy: the fetch reveals which server identity a client is about to contact
   (already visible from the destination); it carries nothing about the client.
