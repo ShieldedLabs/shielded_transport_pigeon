@@ -148,10 +148,25 @@ Because the sizes are fixed, the fragment counts are fixed (30 and 26), and the
 **fragment index is carried in the six-byte selector / reply prefix** instead of
 a header byte.
 
+**The five messages.** Everything a first connection sends, in order:
+
+| # | Message | Direction | Datagrams | Bytes |
+|---:|---|---|---:|---:|
+| 1 | KeyFetchRequest | C → S | 1 | 38 |
+| 2 | KeyFetchResponse | S → C | 8 | 3505 |
+| 3 | ClientHello | C → S | 30 | 13440 |
+| 4 | ServerHello | S → C | 26 | 11648 |
+| 5 | First client message | C → S | 1 | per TU |
+
+1 and 2 are skipped when the key is cached (§4.1). 5 is the first AEAD-valid
+transport packet under the new keys (the confirmation, §3.1); everything after
+it is ordinary STP. There are no other message types: no acknowledgements, no
+cookies.
+
 **`magic1` = `0x50c19a1dbb89`** (on the wire, little-endian:
 `89 bb 1d 9a c1 50`). It was drawn at random, odd as every selector must be.
-The 38 selectors it starts, `0x50c19a1dbb89` to `0x50c19a1dbbd3`, all differ only
-in byte 0 (`0x89` to `0xd3`, no carry into byte 1), and none collides with the
+The 31 selectors it starts, `0x50c19a1dbb89` to `0x50c19a1dbbc5`, all differ only
+in byte 0 (`0x89` to `0xc5`, no carry into byte 1), and none collides with the
 existing selectors `0xa91aaca6f0f9` (Noise IK) and `0x1f34a6ae39ab` (plaintext).
 
 Selector block (all values odd because `magic1` is odd):
@@ -159,15 +174,15 @@ Selector block (all values odd because `magic1` is odd):
 | Selector | Meaning |
 |---|---|
 | `magic1 + 2·i`, i = 0..29 | ClientHello fragment i |
-| `magic1 + 2·(30 + i)`, i = 0..7 | KeyFetch request for piece i (§4) |
+| `magic1 + 2·30` | KeyFetchRequest (§4) |
 
 The address still carries only `magic1`; a responder recognises the selector
-block by bytes 1..5 equal to `bb 1d 9a c1 50` and byte 0 odd in `0x89..0xd3`,
-i.e. `sel − magic1` even and below 76.
+block by bytes 1..5 equal to `bb 1d 9a c1 50` and byte 0 odd in `0x89..0xc5`,
+i.e. `sel − magic1` even and at most 60.
 
 Reply prefixes (responder → initiator) are `sender_prefix[2] ‖ ff ff ff ‖ code`:
-code 0x00..0x19 = ServerHello fragment 0..25, 0x40..0x47 = KeyFetch piece
-0..7. A pending initiator or fetcher
+code 0x00..0x19 = ServerHello fragment 0..25, 0x40..0x47 = KeyFetchResponse
+fragment 0..7. A pending initiator or fetcher
 recognises them; a connected endpoint tries ordinary AEAD admission first, as
 for today's ServerHello. Code 0xff (all four bytes `ff`) stays today's IK
 ServerHello.
@@ -177,15 +192,15 @@ appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
 
 | Packet | Direction | Bytes 0..6 on the wire | Index / code | Count | Size |
 |---|---|---|---|---:|---:|
-| ClientHello fragment i | I → R | `89+2i bb 1d 9a c1 50` (`89`..`c3`) | i = 0..29 | 30 | 448 |
-| KeyFetch request, piece i | client → server | `c5+2i bb 1d 9a c1 50` (`c5`..`d3`) | i = 0..7 | 8 | 448 |
-| ServerHello fragment i | R → I | `sp ff ff ff i` (`00`..`19`) | i = 0..25 | 26 | 448 |
-| KeyFetch response, piece i | server → client | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448; piece 7: 433 |
-| Confirmation and all connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
+| KeyFetchRequest | C → S | `c5 bb 1d 9a c1 50` | — | 1 | 38 |
+| KeyFetchResponse fragment i | S → C | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448; fragment 7: 369 |
+| ClientHello fragment i | C → S | `89+2i bb 1d 9a c1 50` (`89`..`c3`) | i = 0..29 | 30 | 448 |
+| ServerHello fragment i | S → C | `sp ff ff ff i` (`00`..`19`) | i = 0..25 | 26 | 448 |
+| First client message, then all connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
 
-Each pre-connection packet is sent in up to three copies (10 / 1 / 0.1 Mbit/s),
-so a whole first connection with no loss is 8 + 8 KeyFetch datagrams and
-30 + 26 handshake datagrams per copy.
+ClientHello and ServerHello are sent in up to three copies (10 / 1 / 0.1
+Mbit/s); KeyFetch has its own repeat rule (§4). A whole first connection with no
+loss is 1 + 8 KeyFetch datagrams and 30 + 26 handshake datagrams per copy.
 
 | Datagram (448 B unless noted) | Range | Contents |
 |---|---|---|
@@ -234,7 +249,7 @@ flight completes within 1.19 s. A first connection adds KeyFetch (§4).
 **Stopping early.** A sender stops its remaining copies as soon as the reply
 shows they are no longer needed, so the slow copies are mostly never sent:
 - The initiator stops sending ClientHello copies once it holds a **complete**
-  ServerHello for its `hs_id` (it then sends the confirmation packet). Stopping
+  ServerHello for its `hs_id` (it then sends the first client message, the confirmation). Stopping
   at completion rather than at the first ServerHello fragment keeps the
   responder's send budget (next point) growing while ServerHello is still in
   flight.
@@ -311,29 +326,28 @@ plaintext by any STP endpoint for its own identities (and could be mirrored by
 anyone — files, DNS, gossip — without trust).
 
 ```
-Request   (magic1 + 2·(30+i))[6] ‖ nonce[8] ‖ id[32] ‖ zero padding to 448 B
-Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[≤ 434]
+KeyFetchRequest    (magic1 + 2·30)[6] ‖ id[32]                         (38 B)
+KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ slice i
+                   slices of 442 B: 7 × 442 + 363 = 3457, i = 0..7    (3505 B)
 ```
 
-- The blob is served as 8 pieces of 434 bytes (7 × 434 + 419). The piece index
-  is in the selector and reply code, and the blob length is fixed by `magic1`,
-  so no count or length field is needed.
-- The client sends all 8 requests on the handshake schedule (three whole
-  copies at 10, 1 and 0.1 Mbit/s) and stops requesting a piece once it has it.
-  Copy 1 takes 3 ms and copy 2 another 29 ms, so with no loss the fetch takes
-  one RTT and 3.5–7 KB each way depending on RTT; at most 10752 B up if all
-  three copies run. It concatenates the pieces and
-  accepts the blob only if
-  `derive_key(…, magic1 ‖ blob) == id`. A missing piece is re-requested alone;
-  on a hash mismatch the client refetches everything once, then fails.
-- **Anti-amplification.** Every request is padded to 448 bytes and gets at most
-  one response datagram (≤ 448 B), so a spoofed request can never make the
-  server send more than it received. Repeated requests produce repeated
-  responses at the same 1:1 ratio. No cookie and no server state are needed.
-- Dispatch: selectors and reply codes as in §3.3. A client accepts a response
-  only for an outstanding `nonce`, which blocks off-path injection.
-- Servers rate limit fetch responses per source IP. Unknown `id` or malformed
-  request: no reply.
+- The request is only the selector and the 32-byte `id` from the address. The
+  response is the blob in 8 fragments; the fragment index is in the reply code
+  and the blob length is fixed by `magic1`, so no count, length or nonce field
+  is needed. A forged fragment cannot be accepted, only make the hash check
+  fail, which an attacker able to forge could achieve by dropping packets.
+- The server answers every KeyFetchRequest it receives with one whole
+  KeyFetchResponse paced at 10 Mbit/s (2.9 ms). The client sends the request at
+  t = 0, 1 RTO and 2 RTO (the handshake retry timeout) and stops as soon as it
+  holds every fragment, merging fragments across responses. With no loss the
+  fetch takes one RTT: 38 B up, 3505 B down.
+- It accepts the blob only if `derive_key(…, magic1 ‖ blob) == id`. If fragments
+  are still missing after the third request, or the hash does not match, the
+  fetch fails with its own error.
+- **Amplification.** A spoofed 38-byte request makes the server send 3505 B to
+  the forged source, about 92×. This is accepted by decision; it is bounded only
+  by rate limits: per source IP and global caps on KeyFetchResponse bytes.
+  Unknown `id` or malformed request: no reply.
 - Privacy: the fetch reveals which server identity a client is about to contact
   (already visible from the destination); it carries nothing about the client.
 
