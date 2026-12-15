@@ -339,70 +339,73 @@ secrecy: a stolen transport key does not open earlier epochs. They give no
 backward secrecy: every later epoch key derives from the stolen one.
 
 To recover, **the initiator migrates the connection to itself every hour**: it
-redials the same peer from the same source IP/port with a fresh pqIK3
-handshake (fresh ephemeral X25519, ML-KEM and HQC), and the connection moves to
-the new keys. This extends PROTOCOL.md's confirmed parallel replacement:
+redials the same peer from the same source IP/port with a fresh, ordinary pqIK3
+handshake (fresh ephemeral X25519, ML-KEM and HQC), and a brand-new association
+with the new keys takes over. This is PROTOCOL.md's confirmed parallel
+replacement, unchanged; only the trigger is new:
 
-- Every 3600 s after the connection's keys were established, the initiator sends
-  a fresh ClientHello (new `hs_id`, new ephemerals) to the peer. Only the
+- Every 3600 s after a PQ association was established, its initiator sends a
+  fresh ClientHello (new `hs_id`, new ephemerals) to the peer. Only the
   initiator redials (the responder may not be reachable, e.g. behind NAT); one
   handshake mixes fresh secrets from both sides, so both directions recover.
-- The old association stays fully live during the handshake. The responder
-  switches when a packet authenticates under the new keys and not the old ones,
-  exactly as for replacement today; the initiator switches when it holds the
-  complete ServerHello and sends its first packet under the new keys.
-- **Migration keeps the connection's state.** Unlike restart replacement, which
-  discards the old association, self-migration replaces only the transport
-  keys and key-epoch state: streams, in-flight data, congestion control, RTT,
-  TU and replay windows carry over, and packet counters keep running (unique
-  under the new keys either way; continuing keeps replay state simple). The new
-  keys start at epoch 0 and a fresh 600 s rotation clock.
-- Old-key packets still in flight are accepted for at most 10 s after the
-  switch, as for a previous epoch.
+- The old association stays fully live and keeps carrying data during the
+  handshake. The responder switches when a packet authenticates under the new
+  keys and not the old ones, exactly as for a peer restart; the initiator
+  switches when it holds the complete ServerHello, and its first packet under
+  the new keys (a keepalive) confirms the responder's candidate.
+- **The library treats a self-migration as a new connection; the application
+  treats it as a migration.** At the switch the old association is retired as in
+  restart replacement and nothing carries over: streams, queues, in-flight and
+  undelivered data, congestion control, RTT, TU, replay windows and packet
+  counters all start fresh, and the new keys start at epoch 0 with a fresh 600 s
+  rotation clock. Both applications see `Disconnected { reason: Replaced }` for
+  the old association (after all of its other events) followed by `Connected`
+  with the same peer key, address and application and a new handshake hash.
+  Because both endpoints are identified by static key (ConnectionKey derives
+  from the peer's static id), the application can treat the pair as a migration
+  of the same peer, as it does for a peer restart or a network change. Data
+  queued on the old association and not yet delivered is lost, as with any
+  disconnect; the application resends what it needs after `Connected`.
 - The responder applies the existing replacement checks: full peer `id`, local
   identity, selector and application must match; one candidate per association;
   the work gates (one attempt per 250 ms per association, 64 per second per
   pump); and a BLAKE3 digest of each established ClientHello to ignore duplicates.
-- A failed migration (no complete ServerHello before the connect timeout) leaves
-  the connection on its old keys and is retried at the next hour; it does not
-  close the connection.
+- A failed migration (no complete ServerHello before the timeout) is dropped
+  silently: no events, the old association continues untouched, and the next
+  attempt starts one interval after the failed one started.
 - Cost: one handshake per hour per connection, ~25 KB each way (up to ~75 KB if
   all three copies run).
 
 **Implementation rules (src/stp.rs).**
 
-- *Migration vs restart replacement.* The offer (IK's 257-byte magic2 client
-  block) has no reserved bytes, but byte 0 is a count of at most 32, so bit 7
-  (`PQ_OFFER_MIGRATE` = 0x80) is free: a migration ClientHello sets it, the
-  responder strips it before negotiating. Flag set: valid only for a live,
-  Connected PQ association with the same local identity, peer `id`, selector and
-  application; otherwise no answer (no new association is ever created from a
-  migration hello, e.g. when the responder restarted). Flag clear: today's
-  restart replacement (discard + fresh association, Disconnected{Replaced} +
-  Connected). The flag sits inside the encrypted, authenticated offer and only
-  takes effect at confirmation, which proves possession of the new keys.
+- *No flag, no in-place swap.* A self-migration ClientHello is indistinguishable
+  from a restart's: offer byte 0 is the magic2 count only, and the responder
+  handles it with the unchanged restart-replacement path (`prepare_pq_replacement`,
+  confirmation by the first packet under the new keys, Disconnected{Replaced} +
+  Connected). A responder that has no live association for the peer (it
+  restarted) answers it as a new connection, which the initiator then takes over
+  the same way.
 - *Interval.* `PqOptions::self_migration_interval` (default 3600 s) is counted
-  from the switch (or from connect); an attempt that fails reschedules one
+  from the association's establishment; a failed attempt reschedules one
   interval after its start. `PqOptions::self_migration_timeout` (default the
   30 s connect timeout) bounds one attempt. The ClientHello uses the peer keys
-  of the original handshake (no KeyFetch) and the association's own socket.
-- *Swap.* Only `ConnectionStateConnected::cipher` (the key-epoch triplet) is
-  replaced by a fresh triplet (epoch 0, fresh 600 s clock), plus the
-  association's `handshake_hash` (and on the responder `peer_hello_digest`);
-  the application's connection keeps its ConnectionKey and gets no event. The
-  old triplet moves to `migrated_from`: receive-only, one AEAD trial with the
-  key of the packet's phase (current or a still-retained previous epoch, never
-  the next), only for counters below the first counter the new keys
-  authenticated in that space (the sender switches at one nonce), and erased
-  10 s after the switch. Since the new triplet is at epoch 0 for those 10 s it
-  needs one trial, so a packet still costs at most two.
-- *Responder confirmation.* The candidate is tried with the live association's
-  nonce reconstruction (counters continue). The initiator forces a keepalive
-  right after switching so confirmation does not wait for data.
+  of the original handshake (no KeyFetch), the same local identity, offers only
+  the live association's application, and leaves from the association's own
+  socket, so the responder files it under the same ConnectionKey.
+- *Initiator switch.* `PqMigration` (on the initiator's Connected state) holds
+  the schedule and the attempt in flight. Datagrams that do not open under the
+  live keys are fed to the attempt; when the complete ServerHello decrypts, the
+  initiator builds a fresh association (`ConnectionTrackingData::successor`, the
+  same constructor as the responder's candidate), publishes Disconnected{Replaced}
+  + Connected through the same ring path as the responder (event capacity is
+  checked before the ServerHello may complete), and replaces the old association
+  whole. The fresh association starts with no data sent, so the next send pass
+  emits a keepalive that confirms the responder.
 - A ServerHello choosing a different application, or a migration that does not
-  complete, keeps the old keys and counts as a failure. Counters:
-  `Stats::pq_migrations_started`, `pq_migrations`, `pq_migration_failures`,
-  `pq_migrated_key_packets`.
+  complete, leaves the old association untouched and counts as a failure.
+  Counters: `Stats::pq_migrations_started`, `pq_migrations` (completions as
+  initiator; a responder cannot tell a migration from a restart),
+  `pq_migration_failures`.
 
 Result: forward secrecy at 10-minute granularity from the key epochs, and
 backward secrecy at 1-hour granularity from self-migration, both resting on the
@@ -477,6 +480,6 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
    budget, whole-flight retry and the
    bounded reassembly table, alongside the existing IK selector.
 4. KeyFetch server and client, the LRU key cache, connect integration.
-5. Hourly self-migration: replacement that keeps the association's state.
+5. Hourly self-migration: confirmed parallel replacement by the initiator.
 6. `PROTOCOL.md`: normative text replacing this draft; loopback and WAN tests
    (loss on fragments and on fetch).

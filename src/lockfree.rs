@@ -298,7 +298,6 @@ pub mod lockfree {
         pub pq_migrations_started: AtomicU64,
         pub pq_migrations: AtomicU64,
         pub pq_migration_failures: AtomicU64,
-        pub pq_migrated_key_packets: AtomicU64,
     }
     #[derive(Default, Debug, Clone, Copy)]
     pub struct Stats {
@@ -318,12 +317,12 @@ pub mod lockfree {
         pub network_teardowns: u64,
         /// Self-migration attempts this pump started as initiator (docs/PQ_HANDSHAKE.md §3.6).
         pub pq_migrations_started: u64,
-        /// Self-migrations completed: initiator switches plus responder in-place swaps.
+        /// Self-migrations this pump completed as initiator (old association retired, a
+        /// fresh one installed). The responder cannot tell a self-migration from a peer
+        /// restart, so its replacements are not counted here.
         pub pq_migrations: u64,
-        /// Self-migration attempts abandoned (connection kept on its old keys).
+        /// Self-migration attempts dropped (the old association continued untouched).
         pub pq_migration_failures: u64,
-        /// Packets authenticated under keys retired by a self-migration (≤10 s window).
-        pub pq_migrated_key_packets: u64,
     }
     pub struct LockfreeEndpoint {
         owner: Endpoint,
@@ -530,7 +529,6 @@ pub mod lockfree {
                 pq_migrations_started: c.pq_migrations_started.load(Ordering::Relaxed),
                 pq_migrations: c.pq_migrations.load(Ordering::Relaxed),
                 pq_migration_failures: c.pq_migration_failures.load(Ordering::Relaxed),
-                pq_migrated_key_packets: c.pq_migrated_key_packets.load(Ordering::Relaxed),
             }
         }
         pub fn park_until_ready(&mut self) -> bool {

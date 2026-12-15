@@ -1,169 +1,165 @@
 //! Hourly self-migration of pqIK3 associations (docs/PQ_HANDSHAKE.md §3.6) over real
-//! UDP loopback, with a short `PqOptions::self_migration_interval`. Two pumps on worker
-//! threads and a relay between them that can drop migration ClientHellos and withhold
-//! (then release) transport packets sealed under the pre-migration keys.
+//! UDP loopback, with a short `PqOptions::self_migration_interval`. A self-migration is
+//! a confirmed parallel replacement: both applications see
+//! `Disconnected { Replaced }` then `Connected` for the same peer key. Two pumps on
+//! worker threads and a relay between them that can drop ClientHellos.
 use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
+use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// (1) Continuous ordered data both ways across several migrations: nothing lost or
-/// reordered, no lifecycle events, both sides count every migration.
+/// (a) Repeated migrations: both sides see Disconnected{Replaced} → Connected pairs for
+/// the same peer key with a new handshake hash each time (the same sequence on both
+/// sides), the application keeps sending after each Connected and what it sends after
+/// Connected arrives; the cached peer keys mean one KeyFetch in total.
 #[test]
-fn data_flows_across_migrations() {
+fn migrations_are_replacements_for_the_same_peer() {
     let rx_key = pq_key();
     let mut p = Pair::new(vec![pq_key()], vec![rx_key.clone()], 1000, 1000);
-    let (tx_peer, _) = p.connect(&rx_key);
-    let rx_peer = p.rx_connected();
-    let (mut next_tx, mut next_rx) = (0u32, 0u32);
-    let (mut got_at_rx, mut got_at_tx) = (0u32, 0u32);
+    let (tx_peer, tx_hash) = p.connect(&rx_key);
+    let (rx_peer, rx_hash) = p.rx_connected();
+    assert_eq!(tx_hash, rx_hash);
+    let mut tx = Side::new(tx_peer, tx_hash);
+    let mut rx = Side::new(rx_peer, rx_hash);
+    // Messages carry (sender epoch, seq): epoch = number of Connected seen by the sender.
+    let (mut tx_seq, mut rx_seq) = (0u32, 0u32);
+    let (mut tx_firsts, mut rx_firsts) = (Vec::new(), Vec::new());
+    let (mut at_rx, mut at_tx) = (HashSet::new(), HashSet::new());
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(5500) {
         for _ in 0..4 {
-            let mut m = seq_message(next_tx);
-            if p.tx.try_send(tx_peer, 0, Dscp::BestEffort, &mut m) {
-                next_tx += 1;
+            let epoch = tx.hashes.len() as u32 - 1;
+            if p.tx.try_send(tx.peer, 0, Dscp::BestEffort, &mut tag(epoch, tx_seq)) {
+                if tx_firsts.len() == epoch as usize {
+                    tx_firsts.push((epoch, tx_seq));
+                }
+                tx_seq += 1;
             }
-            let mut m = seq_message(next_rx);
-            if p.rx.try_send(rx_peer, 0, Dscp::BestEffort, &mut m) {
-                next_rx += 1;
+            let epoch = rx.hashes.len() as u32 - 1;
+            if p.rx.try_send(rx.peer, 0, Dscp::BestEffort, &mut tag(epoch, rx_seq)) {
+                if rx_firsts.len() == epoch as usize {
+                    rx_firsts.push((epoch, rx_seq));
+                }
+                rx_seq += 1;
             }
         }
-        drain(&mut p.rx, &mut got_at_rx);
-        drain(&mut p.tx, &mut got_at_tx);
+        rx.poll(&mut p.rx, record(&mut at_rx));
+        tx.poll(&mut p.tx, record(&mut at_tx));
         std::thread::sleep(Duration::from_millis(2));
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while got_at_rx < next_tx || got_at_tx < next_rx {
-        drain(&mut p.rx, &mut got_at_rx);
-        drain(&mut p.tx, &mut got_at_tx);
-        assert!(Instant::now() < deadline, "rx {got_at_rx}/{next_tx}, tx {got_at_tx}/{next_rx}");
+    // Let the last pair and the last messages land (the next migration is ~1 s away).
+    let settle = Instant::now();
+    while settle.elapsed() < Duration::from_millis(300) || tx.hashes.len() != rx.hashes.len() {
+        rx.poll(&mut p.rx, record(&mut at_rx));
+        tx.poll(&mut p.tx, record(&mut at_tx));
+        assert!(settle.elapsed() < Duration::from_secs(5), "pairs {} vs {}", tx.pairs, rx.pairs);
         std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(tx.pairs >= 3, "initiator saw {} replacement pairs", tx.pairs);
+    assert_eq!(tx.hashes, rx.hashes, "same handshake per migration on both sides");
+    assert_eq!(tx.hashes.iter().collect::<HashSet<_>>().len(), tx.hashes.len(), "new hash each time");
+    assert_eq!((tx.peer, rx.peer), (tx_peer, rx_peer), "same peer key throughout");
+    // The first message each side sent after each Connected arrived.
+    for f in &tx_firsts {
+        assert!(at_rx.contains(f), "tx epoch {} first message {} lost", f.0, f.1);
+    }
+    for f in &rx_firsts {
+        assert!(at_tx.contains(f), "rx epoch {} first message {} lost", f.0, f.1);
+    }
+    assert_eq!(tx_firsts.len(), tx.hashes.len());
+    assert_eq!(rx_firsts.len(), rx.hashes.len());
+    // Only what an old association had not delivered at its switch may be lost.
+    assert!(at_rx.len() as u32 * 10 >= tx_seq * 9, "rx got {}/{tx_seq}", at_rx.len());
+    assert!(at_tx.len() as u32 * 10 >= rx_seq * 9, "tx got {}/{rx_seq}", at_tx.len());
     let (ts, rs) = (p.tx.stats(), p.rx.stats());
-    assert!(next_tx > 1000 && next_rx > 1000, "sent {next_tx}/{next_rx}");
-    assert!(ts.pq_migrations >= 3, "initiator migrations: {}", ts.pq_migrations);
-    assert!(rs.pq_migrations >= 3, "responder migrations: {}", rs.pq_migrations);
+    assert_eq!(ts.pq_migrations as usize, tx.pairs);
     assert_eq!(ts.pq_migration_failures, 0);
     assert_eq!(rs.pq_migrations_started, 0, "only the initiator redials");
     // Each migration is a fresh handshake from the cached peer keys: no KeyFetch.
     assert_eq!(p.relay.key_fetches.load(Ordering::Relaxed), 1, "cached peer keys only");
-    p.exchange(tx_peer, rx_peer, 1);
+    p.exchange(&mut tx, &mut rx, 1);
 }
 
-/// (2) Packets sealed under the old keys just before the switch are accepted within
-/// 10 s of the switch and rejected after.
+/// (b) While migration hellos cannot reach the responder the attempts fail silently: no
+/// events, data keeps flowing on the old association. Once reachable, the next attempt
+/// succeeds and both sides see the replacement pair.
 #[test]
-fn old_keys_accepted_for_ten_seconds() {
-    let rx_key = pq_key();
-    let mut p = Pair::new(vec![pq_key()], vec![rx_key.clone()], 12_000, 5_000);
-    let (tx_peer, _) = p.connect(&rx_key);
-    let rx_peer = p.rx_connected();
-    p.relay.withhold.store(true, Ordering::Relaxed);
-    // Keep transport packets flowing so some fall between ClientHello and switch.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut sent = 0u32;
-    let mut got = std::collections::HashSet::new();
-    while p.rx.stats().pq_migrations == 0 {
-        let mut m = seq_message(sent);
-        if p.tx.try_send(tx_peer, 0, Dscp::BestEffort, &mut m) {
-            sent += 1;
-        }
-        drain_any(&mut p.rx, &mut got);
-        assert!(Instant::now() < deadline, "no migration");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let switched = Instant::now();
-    let held = p.relay.held.lock().unwrap().len();
-    assert!(held >= 2, "withheld {held} old-key packets");
-    assert_eq!(p.rx.stats().pq_migrated_key_packets, 0);
-    p.relay.release(0);
-    wait_until(Duration::from_secs(2), || p.rx.stats().pq_migrated_key_packets == 1);
-    // After the 10 s window the old keys are gone.
-    std::thread::sleep(Duration::from_millis(10_500).saturating_sub(switched.elapsed()));
-    assert_eq!(p.rx.stats().pq_migrations, 1, "still the first migration");
-    p.relay.release(1);
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(p.rx.stats().pq_migrated_key_packets, 1, "old key erased after 10 s");
-    // Not asserted: every message of the stream arriving. Withholding a few consecutive
-    // packets loses messages for >20 s even with no migration (a pre-existing data-path
-    // behaviour, reproduced with the same relay and a 1 h interval); the association
-    // itself keeps working under the new keys.
-    let _ = (sent, got.len());
-    p.exchange(tx_peer, rx_peer, 2);
-}
-
-/// (3) While the responder cannot be reached by migration hellos the attempts fail, the
-/// connection stays up on its old keys; once reachable, the next interval succeeds.
-#[test]
-fn failed_migration_keeps_connection_and_retries() {
+fn failed_migration_is_silent_and_retries() {
     let rx_key = pq_key();
     let mut p = Pair::new(vec![pq_key()], vec![rx_key.clone()], 1500, 700);
-    let (tx_peer, _) = p.connect(&rx_key);
-    let rx_peer = p.rx_connected();
+    let (tx_peer, tx_hash) = p.connect(&rx_key);
+    let (rx_peer, rx_hash) = p.rx_connected();
+    let mut tx = Side::new(tx_peer, tx_hash);
+    let mut rx = Side::new(rx_peer, rx_hash);
     p.relay.drop_hellos.store(true, Ordering::Relaxed);
-    wait_until(Duration::from_secs(15), || p.tx.stats().pq_migration_failures >= 2);
-    assert_eq!(p.tx.stats().pq_migrations, 0);
-    assert_eq!(p.rx.stats().pq_migrations, 0);
-    p.exchange(tx_peer, rx_peer, 3);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while p.tx.stats().pq_migration_failures < 2 {
+        p.exchange(&mut tx, &mut rx, 3);
+        assert!(Instant::now() < deadline, "no failed attempts");
+    }
+    assert!(p.relay.client_hellos.load(Ordering::Relaxed) > 0, "attempts were sent");
+    assert_eq!((tx.pairs, rx.pairs), (0, 0), "a failed attempt raises no events");
+    assert_eq!((p.tx.stats().pq_migrations, tx.hashes.len()), (0, 1));
     p.relay.drop_hellos.store(false, Ordering::Relaxed);
-    wait_until(Duration::from_secs(15), || {
-        p.tx.stats().pq_migrations >= 1 && p.rx.stats().pq_migrations >= 1
-    });
-    p.exchange(tx_peer, rx_peer, 4);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while tx.pairs == 0 || rx.pairs == 0 {
+        tx.poll(&mut p.tx, |_| {});
+        rx.poll(&mut p.rx, |_| {});
+        assert!(Instant::now() < deadline, "no migration after hellos allowed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(tx.hashes[1], rx.hashes[1]);
+    p.exchange(&mut tx, &mut rx, 4);
 }
 
-/// (4) A restarted peer with the same identity, port and address still replaces the
+/// (c) A restarted peer with the same identity, port and address still replaces the
 /// association (Disconnected{Replaced} + Connected), and the new one migrates too.
 #[test]
 fn restart_replacement_still_replaces() {
     let (tx_key, rx_key) = (pq_key(), pq_key());
     let mut p = Pair::new(vec![tx_key.clone()], vec![rx_key.clone()], 1000, 1000);
     let (tx_peer, first_hash) = p.connect(&rx_key);
-    let rx_peer = p.rx_connected();
-    wait_until(Duration::from_secs(10), || p.rx.stats().pq_migrations >= 1);
-    p.exchange(tx_peer, rx_peer, 5);
+    let (rx_peer, rx_hash) = p.rx_connected();
+    let mut tx = Side::new(tx_peer, first_hash);
+    let mut rx = Side::new(rx_peer, rx_hash);
+    p.exchange(&mut tx, &mut rx, 5);
     p.restart_tx(vec![tx_key]);
     let (tx_peer, hash) = p.connect(&rx_key);
-    assert_ne!(hash, first_hash);
+    assert!(!rx.hashes.contains(&hash));
+    let mut tx = Side::new(tx_peer, hash);
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut replaced = false;
-    let rx_peer = loop {
-        if let Some(ev) = p.rx.try_recv() {
-            match ev {
-                Event::Disconnected { reason, .. } => {
-                    assert_eq!(reason, DisconnectReason::Replaced);
-                    replaced = true;
-                }
-                Event::Connected { peer, handshake_hash, .. } => {
-                    assert!(replaced, "Disconnected{{Replaced}} precedes Connected");
-                    assert_eq!(handshake_hash, hash);
-                    break peer;
-                }
-                Event::Message { .. } => {}
-                other => panic!("unexpected {}", describe(&other)),
-            }
-        }
-        assert!(Instant::now() < deadline, "no replacement");
+    while rx.hashes.last() != Some(&hash) {
+        rx.poll(&mut p.rx, |_| {});
+        assert!(Instant::now() < deadline, "no replacement at the responder");
         std::thread::sleep(Duration::from_micros(200));
-    };
-    let before = p.rx.stats().pq_migrations;
-    wait_until(Duration::from_secs(10), || p.rx.stats().pq_migrations >= before + 2);
-    p.exchange(tx_peer, rx_peer, 6);
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(p.rx.try_recv().is_none() && p.tx.try_recv().is_none(), "no lifecycle events");
+    }
+    assert_eq!(rx.peer, rx_peer, "same peer key after the restart");
+    p.exchange(&mut tx, &mut rx, 6);
+    // The new association migrates as well, and both sides agree on its successor.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tx.pairs < 1 || rx.hashes.last() != tx.hashes.last() {
+        tx.poll(&mut p.tx, |_| {});
+        rx.poll(&mut p.rx, |_| {});
+        assert!(Instant::now() < deadline, "restarted association did not migrate");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    p.exchange(&mut tx, &mut rx, 7);
 }
 
-/// (5) IK associations never migrate, whatever the interval.
+/// (d) IK associations never migrate, whatever the interval.
 #[test]
 fn ik_never_migrates() {
     let rx_key = ik_key();
     let mut p = Pair::new(vec![ik_key()], vec![rx_key.clone()], 500, 500);
-    let (tx_peer, _) = p.connect(&rx_key);
-    let rx_peer = p.rx_connected();
+    let (tx_peer, tx_hash) = p.connect(&rx_key);
+    let (rx_peer, rx_hash) = p.rx_connected();
+    let mut tx = Side::new(tx_peer, tx_hash);
+    let mut rx = Side::new(rx_peer, rx_hash);
     std::thread::sleep(Duration::from_millis(2500));
-    p.exchange(tx_peer, rx_peer, 7);
+    p.exchange(&mut tx, &mut rx, 8);
+    assert_eq!((tx.pairs, rx.pairs), (0, 0));
     for s in [p.tx.stats(), p.rx.stats()] {
         assert_eq!(
             (s.pq_migrations_started, s.pq_migrations, s.pq_migration_failures),
@@ -174,18 +170,71 @@ fn ik_never_migrates() {
 }
 
 // ------------------------------------------------------------------ helpers
+/// One endpoint's view of its single peer, validating lifecycle events: only
+/// `Disconnected { Replaced }` immediately followed by `Connected` for the same peer
+/// key with a new handshake hash.
+struct Side {
+    peer: ConnectionKey,
+    /// Handshake hash of every association so far, oldest first.
+    hashes: Vec<[u8; 64]>,
+    pairs: usize,
+    disconnected: bool,
+}
+impl Side {
+    fn new(peer: ConnectionKey, hash: [u8; 64]) -> Self {
+        Side { peer, hashes: vec![hash], pairs: 0, disconnected: false }
+    }
+    /// Drain events; messages go to `on_message`. Returns whether a replacement
+    /// completed (a Connected was seen).
+    fn poll(&mut self, ep: &mut LockfreeEndpoint, mut on_message: impl FnMut(Vec<u8>)) -> bool {
+        let mut replaced = false;
+        while let Some(ev) = ep.try_recv() {
+            match ev {
+                Event::Message { peer, data, .. } => {
+                    assert!(!self.disconnected, "message between Disconnected and Connected");
+                    assert_eq!(peer, self.peer);
+                    on_message(data);
+                }
+                Event::Disconnected { peer, reason } => {
+                    assert_eq!(peer, self.peer, "same peer key");
+                    assert_eq!(reason, DisconnectReason::Replaced);
+                    assert!(!self.disconnected, "two Disconnected in a row");
+                    self.disconnected = true;
+                }
+                Event::Connected { peer, handshake_hash, .. } => {
+                    assert!(self.disconnected, "Disconnected{{Replaced}} precedes Connected");
+                    assert_eq!(peer, self.peer, "same peer key");
+                    assert!(!self.hashes.contains(&handshake_hash), "new handshake hash");
+                    self.disconnected = false;
+                    self.hashes.push(handshake_hash);
+                    self.pairs += 1;
+                    replaced = true;
+                }
+                other => panic!("unexpected {}", describe(&other)),
+            }
+        }
+        replaced
+    }
+}
+fn record(set: &mut HashSet<(u32, u32)>) -> impl FnMut(Vec<u8>) + '_ {
+    move |m| {
+        set.insert(tagged(&m));
+    }
+}
+fn tag(epoch: u32, seq: u32) -> Vec<u8> {
+    let mut m = vec![0u8; 200];
+    m[..4].copy_from_slice(&epoch.to_le_bytes());
+    m[4..8].copy_from_slice(&seq.to_le_bytes());
+    m
+}
+fn tagged(m: &[u8]) -> (u32, u32) {
+    (u32::from_le_bytes(m[..4].try_into().unwrap()), u32::from_le_bytes(m[4..8].try_into().unwrap()))
+}
 fn pq_key() -> IdentityKeyPair {
     new_keypair_from_connect_magic1(CONNECT_MAGIC1_PQ3).unwrap()
 }
 fn ik_key() -> IdentityKeyPair {
     new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap()
-}
-fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + limit;
-    while !f() {
-        assert!(Instant::now() < deadline, "condition not reached in {limit:?}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 fn describe(ev: &Event) -> String {
     match ev {
@@ -193,38 +242,6 @@ fn describe(ev: &Event) -> String {
         Event::Disconnected { reason, .. } => format!("Disconnected({reason:?})"),
         Event::Message { .. } => "Message".into(),
         _ => "other event".into(),
-    }
-}
-fn seq_message(n: u32) -> Vec<u8> {
-    let mut m = vec![0u8; 200];
-    m[..4].copy_from_slice(&n.to_le_bytes());
-    m
-}
-/// Receive sequence-numbered messages, asserting order; any lifecycle event fails.
-fn drain(ep: &mut LockfreeEndpoint, next: &mut u32) {
-    while let Some(ev) = ep.try_recv() {
-        match ev {
-            Event::Message { data, .. } => {
-                let n = u32::from_le_bytes(data[..4].try_into().unwrap());
-                assert_eq!(n, *next, "in order, nothing lost");
-                *next += 1;
-            }
-            other => panic!("unexpected event during migration: {}", describe(&other)),
-        }
-    }
-}
-
-/// Receive sequence-numbered messages in any order (withheld packets are recovered by
-/// retransmission, and STP does not order messages across loss); no duplicates.
-fn drain_any(ep: &mut LockfreeEndpoint, got: &mut std::collections::HashSet<u32>) {
-    while let Some(ev) = ep.try_recv() {
-        match ev {
-            Event::Message { data, .. } => {
-                let n = u32::from_le_bytes(data[..4].try_into().unwrap());
-                assert!(got.insert(n), "duplicate message {n}");
-            }
-            other => panic!("unexpected event during migration: {}", describe(&other)),
-        }
     }
 }
 /// 448-byte datagram with a PQ ClientHello selector (magic1 + 2n, n < 30).
@@ -242,23 +259,13 @@ fn is_key_fetch(d: &[u8]) -> bool {
     six[..6].copy_from_slice(&d[..6]);
     d.len() >= 6 && u64::from_le_bytes(six) == CONNECT_MAGIC1_PQ3 + 60
 }
-/// Reply datagrams (ServerHello, KeyFetchResponse): `prefix[2] ‖ ff ff ff ‖ code`.
-fn is_reply(d: &[u8]) -> bool {
-    d.len() >= 6 && d[2..5] == [0xff, 0xff, 0xff]
-}
 
 struct Relay {
     stop: Arc<AtomicBool>,
     key_fetches: Arc<AtomicU64>,
     client_hellos: Arc<AtomicU64>,
-    /// Drop tx→rx ClientHello fragments sent after the connection is up.
+    /// Drop tx→rx ClientHello fragments (migration hellos once the connection is up).
     drop_hellos: Arc<AtomicBool>,
-    /// Withhold up to 4 tx→rx transport packets seen between a ClientHello fragment
-    /// and the first ServerHello fragment back (the initiator cannot have switched).
-    withhold: Arc<AtomicBool>,
-    held: Arc<Mutex<Vec<Vec<u8>>>>,
-    sock: Arc<UdpSocket>,
-    rx_addr: SocketAddr,
     join: Option<std::thread::JoinHandle<()>>,
     port: u16,
 }
@@ -271,20 +278,15 @@ impl Relay {
         let key_fetches = Arc::new(AtomicU64::new(0));
         let client_hellos = Arc::new(AtomicU64::new(0));
         let drop_hellos = Arc::new(AtomicBool::new(false));
-        let withhold = Arc::new(AtomicBool::new(false));
-        let held = Arc::new(Mutex::new(Vec::new()));
-        let (st, kf, ch, dh, wh, hd, s) = (
+        let (st, kf, ch, dh, s) = (
             stop.clone(),
             key_fetches.clone(),
             client_hellos.clone(),
             drop_hellos.clone(),
-            withhold.clone(),
-            held.clone(),
-            sock.clone(),
+            sock,
         );
         let join = std::thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
-            let mut window = false;
             while !st.load(Ordering::Relaxed) {
                 let Ok((len, src)) = s.recv_from(&mut buf) else { continue };
                 let d = &buf[..len];
@@ -303,17 +305,7 @@ impl Relay {
                         if dh.load(Ordering::Relaxed) {
                             continue;
                         }
-                        window = wh.load(Ordering::Relaxed);
-                    } else if window {
-                        let mut h = hd.lock().unwrap();
-                        if h.len() < 4 {
-                            h.push(d.to_vec());
-                            continue;
-                        }
                     }
-                } else if is_reply(d) && window {
-                    window = false;
-                    wh.store(false, Ordering::Relaxed);
                 }
                 let _ = s.send_to(d, dst);
             }
@@ -323,17 +315,9 @@ impl Relay {
             key_fetches,
             client_hellos,
             drop_hellos,
-            withhold,
-            held,
-            sock,
-            rx_addr: b,
             join: Some(join),
             port,
         }
-    }
-    fn release(&self, i: usize) {
-        let d = self.held.lock().unwrap()[i].clone();
-        self.sock.send_to(&d, self.rx_addr).unwrap();
     }
 }
 impl Drop for Relay {
@@ -445,12 +429,12 @@ impl Pair {
             std::thread::sleep(Duration::from_micros(200));
         }
     }
-    fn rx_connected(&mut self) -> ConnectionKey {
+    fn rx_connected(&mut self) -> (ConnectionKey, [u8; 64]) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             while let Some(ev) = self.rx.try_recv() {
                 match ev {
-                    Event::Connected { peer, .. } => return peer,
+                    Event::Connected { peer, handshake_hash, .. } => return (peer, handshake_hash),
                     other => panic!("unexpected {}", describe(&other)),
                 }
             }
@@ -458,34 +442,35 @@ impl Pair {
             std::thread::sleep(Duration::from_micros(200));
         }
     }
-    fn exchange(&mut self, tx_peer: ConnectionKey, rx_peer: ConnectionKey, seed: u64) {
+    /// Send four messages each way and wait for each. A self-migration pair seen on the
+    /// way (validated by `Side`) loses what the old association had not delivered, so
+    /// the message is sent again after the new Connected.
+    fn exchange(&mut self, tx: &mut Side, rx: &mut Side, seed: u64) {
         for (from_tx, len) in [(true, 100), (false, 5000), (true, 70_000), (false, 300)] {
             let data = message(len, seed * 31 + len as u64);
-            let mut m = data.clone();
             let deadline = Instant::now() + Duration::from_secs(20);
-            let (src, dst, peer) = if from_tx {
-                (&mut self.tx, &mut self.rx, tx_peer)
+            let (src, dst, s_side, d_side) = if from_tx {
+                (&mut self.tx, &mut self.rx, &mut *tx, &mut *rx)
             } else {
-                (&mut self.rx, &mut self.tx, rx_peer)
+                (&mut self.rx, &mut self.tx, &mut *rx, &mut *tx)
             };
-            while !src.try_send(peer, 0, Dscp::BestEffort, &mut m) {
-                assert!(Instant::now() < deadline, "send admission timeout");
-                std::thread::sleep(Duration::from_micros(100));
-            }
+            let mut send = true;
             loop {
-                if let Some(ev) = dst.try_recv() {
-                    match ev {
-                        Event::Message { data: got, .. } => {
-                            if got.len() == data.len() {
-                                assert_eq!(got, data);
-                                break;
-                            }
-                        }
-                        other => panic!("unexpected {}", describe(&other)),
+                if send {
+                    let mut m = data.clone();
+                    if src.try_send(s_side.peer, 0, Dscp::BestEffort, &mut m) {
+                        send = false;
                     }
                 }
+                let mut got = false;
+                let replaced_src = s_side.poll(src, |_| {});
+                let replaced_dst = d_side.poll(dst, |m| got |= m == data);
+                if got {
+                    break;
+                }
+                send |= replaced_src || replaced_dst;
                 assert!(Instant::now() < deadline, "receive timeout from_tx={from_tx} len={len}");
-                std::thread::sleep(Duration::from_micros(50));
+                std::thread::sleep(Duration::from_micros(100));
             }
         }
     }
