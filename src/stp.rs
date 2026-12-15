@@ -19,6 +19,12 @@ use std::collections::{HashMap, VecDeque};
 // discovery. Bit zero of each six-byte selector must be one for ClientHello dispatch.
 pub const CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b: u64 = 0xa91a_aca6_f0f9;
 pub const CONNECT_MAGIC1_PLAIN_TEXT: u64 = 0x1f34_a6ae_39ab;
+/// pqIK3 post-quantum handshake (docs/PQ_HANDSHAKE.md). Its handshake datagrams use
+/// selectors magic1 + 2i (ClientHello fragments) and magic1 + 60 (KeyFetchRequest),
+/// all odd, so the IK/plaintext selector tests never see them. Connected packets are
+/// the same AEAD format as IK. `crypto_string_from_connect_magic1` deliberately
+/// returns None for it: no Noise pattern string describes it.
+pub const CONNECT_MAGIC1_PQ3: u64 = crate::pq3::MAGIC1;
 pub fn crypto_string_from_connect_magic1(magic: u64) -> Option<&'static str> {
     match magic {
         CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b => {
@@ -102,6 +108,7 @@ pub const fn total_packet_payload_overhead_from_connect_magic1_inside_udp_payloa
 ) -> Option<usize> {
     match magic {
         CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b => Some(CONNECTED_HEADER_SIZE + 16),
+        CONNECT_MAGIC1_PQ3 => Some(CONNECTED_HEADER_SIZE + 16),
         CONNECT_MAGIC1_PLAIN_TEXT => Some(CONNECTED_HEADER_SIZE),
         _ => None,
     }
@@ -273,6 +280,10 @@ pub const MIN_PUBLIC_KEY_SIZE: usize = 32;
 pub const MAX_SECRET_KEY_SIZE: usize = 8000;
 pub const MAX_PUBLIC_KEY_SIZE: usize = 8000;
 pub fn new_keypair_from_connect_magic1(magic1: u64) -> Option<IdentityKeyPair> {
+    if magic1 == CONNECT_MAGIC1_PQ3 {
+        let seed = crate::helpers::crypto_random().ok()?;
+        return new_keypair_from_connect_magic1_with_seed(magic1, *seed);
+    }
     if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
         let mut ret =
             new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b)?;
@@ -287,6 +298,7 @@ pub fn new_keypair_from_connect_magic1(magic1: u64) -> Option<IdentityKeyPair> {
             magic1,
             private: private.to_vec(),
             public: public.to_vec(),
+            pq: None,
         })
     } else {
         None
@@ -297,6 +309,12 @@ pub fn new_keypair_from_connect_magic1_with_seed(
     seed: [u8; 32],
 ) -> Option<IdentityKeyPair> {
     let seed = zeroize::Zeroizing::new(seed);
+    if magic1 == CONNECT_MAGIC1_PQ3 {
+        let mut rng = crate::crypto::rng::ChaCha20Rng::from_seed(*seed);
+        let mut identity_seed = zeroize::Zeroizing::new([0u8; crate::pq3::IDENTITY_SEED_LEN]);
+        rng.fill_bytes(&mut *identity_seed);
+        return Some(new_pq_keypair_from_identity_seed(&identity_seed));
+    }
     if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
         let mut ret = new_keypair_from_connect_magic1_with_seed(
             CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b,
@@ -315,9 +333,56 @@ pub fn new_keypair_from_connect_magic1_with_seed(
             magic1,
             private: private.to_vec(),
             public: public.to_vec(),
+            pq: None,
         })
     } else {
         None
+    }
+}
+/// A pqIK3 identity from its 128-byte seed (X25519 private key, ML-KEM-768 d||z,
+/// HQC-128 keygen seed; docs/PQ_HANDSHAKE.md §4.1). `private` holds that seed,
+/// `public` the 32-byte BLAKE3 identity id, so STP addresses (`[ip]:port:magic1:id`),
+/// connection prefixes and the simultaneous-initiation tie-break work unchanged.
+/// The parsed key triplet and the 3457-byte public blob live in `pq`.
+pub fn new_pq_keypair_from_identity_seed(
+    seed: &[u8; crate::pq3::IDENTITY_SEED_LEN],
+) -> IdentityKeyPair {
+    let identity = crate::pq3::IdentityKeyPair::from_seed(seed);
+    IdentityKeyPair {
+        magic1: CONNECT_MAGIC1_PQ3,
+        private: seed.to_vec(),
+        public: identity.id().to_vec(),
+        pq: Some(PqIdentity(std::sync::Arc::new(identity))),
+    }
+}
+/// The parsed pqIK3 private key triplet of an `IdentityKeyPair` (shared, never copied).
+/// Equality and hashing are by the 32-byte identity id.
+#[derive(Clone)]
+pub struct PqIdentity(pub(crate) std::sync::Arc<crate::pq3::IdentityKeyPair>);
+impl PqIdentity {
+    pub fn id(&self) -> &[u8; 32] {
+        self.0.id()
+    }
+    pub fn public_key_blob(&self) -> &[u8; crate::pq_wire::BLOB_LEN] {
+        self.0.public_key_blob()
+    }
+}
+impl PartialEq for PqIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id() == other.0.id()
+    }
+}
+impl Eq for PqIdentity {}
+impl std::hash::Hash for PqIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.id().hash(state)
+    }
+}
+impl std::fmt::Debug for PqIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PqIdentity(")?;
+        fmt_byte_str(f, self.0.id())?;
+        write!(f, ")")
     }
 }
 pub fn b64(s: &[u8]) -> String {
@@ -461,8 +526,18 @@ impl std::fmt::Debug for IdentityKeyPair {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct IdentityKeyPair {
     pub magic1: u64,
+    /// IK/plaintext: the X25519 private key. pqIK3: the 128-byte identity seed.
     pub private: Vec<u8>,
+    /// IK/plaintext: the X25519 public key. pqIK3: the 32-byte BLAKE3 identity id.
     pub public: Vec<u8>,
+    /// pqIK3 only: the parsed key triplet and public blob.
+    pub pq: Option<PqIdentity>,
+}
+impl IdentityKeyPair {
+    /// The 3457-byte pqIK3 public key blob that KeyFetch serves, if this is a PQ identity.
+    pub fn pq_public_key_blob(&self) -> Option<&[u8; crate::pq_wire::BLOB_LEN]> {
+        self.pq.as_ref().map(|pq| pq.public_key_blob())
+    }
 }
 impl zeroize::Zeroize for IdentityKeyPair {
     fn zeroize(&mut self) {
