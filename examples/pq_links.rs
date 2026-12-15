@@ -4,7 +4,7 @@
 //! Noise IK handshake on the same links for comparison.
 //!
 //!   cargo run --release --example pq_links -- [--only a,b] [--trials N] [--par K]
-//!       [--ik-trials N] [--out DIR] [--list]
+//!       [--ik-trials N] [--seed S] [--out DIR] [--list]
 //!
 //! `--only` takes comma-separated substrings of profile names. Raw per-trial records go
 //! to DIR/trials.jsonl (default target/pq_links), the summary to DIR/summary.md.
@@ -44,6 +44,8 @@ const IK_SEL: u64 = 0xa91a_aca6_f0f9;
 /// Copy spacing of one 448-byte datagram at 10, 1 and 0.1 Mbit/s (pq_wire::COPY_SPACING_NS).
 const SPACING_NS: [u64; 3] = [358_400, 3_584_000, 35_840_000];
 const APP_KF_ATTEMPTS: usize = 3;
+/// `--seed`: mixed into every trial's loss/outage seed (the same seed replays the same patterns).
+static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 fn now_ns() -> u64 {
@@ -740,7 +742,7 @@ fn trial(p: &Profile, proto: &'static str, n: usize) -> (Trial, RelayOut) {
     let client = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
     let server = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&(p.name, proto, n), &mut h);
+    std::hash::Hash::hash(&(p.name, proto, n, SEED.load(Ordering::Relaxed)), &mut h);
     let seed = std::hash::Hasher::finish(&h);
     let t0 = now_ns();
     let relay = Relay::start(p, seed, t0, client, server);
@@ -1101,6 +1103,7 @@ fn main() {
     let trials: usize = get("--trials").map_or(40, |v| v.parse().unwrap());
     let ik_trials: usize = get("--ik-trials").map_or(trials / 2, |v| v.parse().unwrap());
     let par: usize = get("--par").map_or(4, |v| v.parse().unwrap());
+    SEED.store(get("--seed").map_or(0, |v| v.parse().unwrap()), Ordering::Relaxed);
     let out_dir = get("--out").unwrap_or_else(|| "target/pq_links".into());
     let only: Option<Vec<String>> = get("--only").map(|v| v.split(',').map(String::from).collect());
     let mut ps = profiles(trials);
