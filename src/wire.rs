@@ -1166,6 +1166,13 @@ pub(crate) mod mtu_recovery {
             }
             failures >= REPEATED && small_positives >= REPEATED
         }
+        /// Outage resumption keeps the current TU (spec 3.16.3), and outage probe loss is
+        /// ignored outage loss (3.16.2). A stalled peer can drop the current-TU outage probes
+        /// and later receipt the small ones; restart the blackhole evidence window so only
+        /// probes sent after resumption count toward a downshift.
+        pub(crate) fn outage_resumed(&mut self, now: u64) {
+            self.last_large_progress = now;
+        }
         pub(crate) fn downshifted(&mut self, now: u64) {
             self.upward_after = now.saturating_add(UPWARD_HOLD);
             self.records.fill(Sent::EMPTY);

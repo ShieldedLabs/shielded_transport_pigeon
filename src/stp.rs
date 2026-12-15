@@ -2218,6 +2218,8 @@ pub const STP_EXT_KIND_FEC: u64 = 1;
 const STP_EXT_KIND_SEGMENT_FEC: u64 = 3;
 const STP_SEGMENT_FEC_HEADER_SIZE: usize = 37;
 const FEC_SEGMENT_BYTES: usize = 2 << 20;
+/// Disjoint received ranges one plain reassembly slot tracks (see ReassemblySlot::admit).
+const MAX_PLAIN_RANGES: usize = 8192;
 /// The smallest plaintext a connected non-ACK datagram can carry: the minimum TU less
 /// the connected header and the AEAD tag.
 const MIN_CONNECTED_PAYLOAD: usize =
@@ -7922,6 +7924,19 @@ impl ReassemblySlot {
         let Some(end) = offset.checked_add(len).filter(|&n| n <= FEC_SEGMENT_BYTES) else {
             return false;
         };
+        // Each insert splices the sorted range list, a memmove of the whole tail. Memory is
+        // charged per range, but a hostile peer sending tiny disjoint fragments of one 2 MiB
+        // message could still grow the list to ~1M ranges and make every later fragment cost
+        // megabytes of copying. Legitimate fragments are hundreds of bytes, so a message
+        // leaves at most a few thousand gaps; a fragment that would open a range past the
+        // cap is withheld like a memory refusal and retransmitted later.
+        if len > 0 && self.received.len() >= MAX_PLAIN_RANGES {
+            let (start, end) = (offset as u32, end as u32);
+            let first = self.received.partition_point(|&(_, e)| e < start);
+            if first == self.received.len() || self.received[first].0 > end {
+                return false;
+            }
+        }
         let buf_cap = end.max(self.buf.capacity());
         let range_cap = if self.received.len() == self.received.capacity() {
             (self.received.capacity() * 2).max(4)
@@ -13499,6 +13514,7 @@ fn resume_outage(
     let paused = now.saturating_sub(since);
     state.recovery.application_activity();
     state.recovery.next_probe = now.saturating_add(crate::mtu_recovery::PERIOD);
+    state.recovery.outage_resumed(now);
     for q in &mut buf.queues {
         for retained in q.fec_retained.values_mut() {
             retained.expires_ns = retained.expires_ns.saturating_add(paused);
@@ -15144,6 +15160,76 @@ mod tests {
         r.upward_finished(1452, true);
         assert!(!r.geometry_guard_active());
         assert!(!r.assessment_unresolved());
+    }
+    /// Outage probes alternate MIN_TU and the current TU and are generic recovery records.
+    /// A stalled peer loses the large ones and receipts the small ones late; after the
+    /// resuming ACK that must not read as a path-MTU blackhole (spec 3.16.2/3.16.3).
+    #[test]
+    fn outage_probes_are_no_blackhole_evidence_after_resumption() {
+        use crate::mtu_recovery::{Recovery, MIN_TU};
+        let current = 9216;
+        let run = |hook: bool, gap_ms: u64, outage_ms: u64| {
+            let mut r = Recovery::new_connection(0, ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64);
+            let start = 10_000_000_000u64;
+            let mut seq = 1000u64;
+            let mut small = Vec::new();
+            let mut t = start;
+            while t < start + outage_ms * 1_000_000 {
+                let bytes = if seq % 2 == 0 { current } else { MIN_TU };
+                r.sent(seq, bytes, t, false, true);
+                if bytes == MIN_TU {
+                    small.push(seq);
+                }
+                seq += 1;
+                t += gap_ms * 1_000_000;
+            }
+            let now = start + outage_ms * 1_000_000;
+            if hook {
+                r.outage_resumed(now);
+            }
+            let mut ready = false;
+            for (i, &s) in small.iter().enumerate() {
+                ready |= r.acknowledged(s, now + i as u64 * 1000, current);
+            }
+            ready || r.ready(now + 1_000_000, current)
+        };
+        let mut unfixed = 0;
+        for gap in [100, 250, 500, 1000] {
+            for outage in [3_000, 5_000, 10_000, 30_000] {
+                unfixed += run(false, gap, outage) as u32;
+                assert!(!run(true, gap, outage), "gap {gap} ms outage {outage} ms downshifts");
+            }
+        }
+        eprintln!("without the resumption hook {unfixed} of 16 outages prove a blackhole");
+        assert!(unfixed > 0, "the scenario no longer exercises the classifier");
+    }
+    /// A hostile peer must not grow one plain message's range list without bound: tiny
+    /// disjoint fragments past MAX_PLAIN_RANGES are refused, while fragments touching an
+    /// existing range (and so not adding one) still land and the message still completes.
+    #[test]
+    fn plain_reassembly_range_count_is_bounded() {
+        let budget = crate::receive_memory::ReceiveMemoryBudget::new(64 << 20);
+        let mut slot = ReassemblySlot::new();
+        let total = FEC_SEGMENT_BYTES;
+        let mut refused = 0usize;
+        let t0 = std::time::Instant::now();
+        for off in (0..total).step_by(2).rev() {
+            if !slot.admit(off, 1, &budget) {
+                refused += 1;
+                continue;
+            }
+            assert!(slot.insert(off, &[off as u8], false).0);
+        }
+        let elapsed = t0.elapsed();
+        eprintln!("{} ranges, {refused} refused, {elapsed:?}", slot.received.len());
+        assert_eq!(slot.received.len(), MAX_PLAIN_RANGES);
+        assert_eq!(refused, (total / 2).saturating_sub(MAX_PLAIN_RANGES));
+        // Fill every gap with fragments that touch existing ranges: all are admitted.
+        for off in (0..total).rev() {
+            assert!(slot.admit(off, 1, &budget), "touching fragment at {off} refused");
+            assert!(slot.insert(off, &[off as u8], false).0);
+        }
+        assert_eq!(slot.received, vec![(0, total as u32)]);
     }
     /// The small reachability/outage probe is MIN_TU bytes, alternating with the current TU.
     #[test]
