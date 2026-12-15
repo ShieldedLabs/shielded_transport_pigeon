@@ -200,9 +200,9 @@ appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
 | First client message | C → S | `sp` (bit zero clear) ‖ counter[4] | — | 1 | 175 (initial TU) |
 | Later connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
 
-ClientHello and ServerHello are sent in up to three copies (10 / 1 / 0.1
-Mbit/s); KeyFetch has its own repeat rule (§4). A whole first connection with no
-loss is 1 + 8 KeyFetch datagrams and 30 + 26 handshake datagrams per copy.
+**Which messages are copied.** KeyFetchResponse, ClientHello and ServerHello
+(messages 2, 3 and 4) are sent in three copies at 10 / 1 / 0.1 Mbit/s.
+KeyFetchRequest and the first client message (1 and 5) are sent once.
 
 | Datagram (448 B unless noted) | Range | Contents |
 |---|---|---|
@@ -220,7 +220,7 @@ the Noise message). ServerHello body: `re` 0..32, ML-KEM ekem ct 32..1120, HQC
 ekem ct 1120..5553, ML-KEM skem ct 5553..6641, HQC skem ct 6641..11074,
 encrypted choice 11074..11098, zero padding 11098..11284.
 
-**Three copies, decreasing rate.** Every pre-connection flight is sent three
+**Three copies, decreasing rate.** Messages 2, 3 and 4 are each sent three
 times, each whole copy (0..N−1) after the previous one, at decreasing paced
 rates: **copy 1 at 10 Mbit/s, copy 2 at 1 Mbit/s, copy 3 at 0.1 Mbit/s** (one
 448-byte datagram per 0.36 ms, 3.6 ms and 36 ms). Measurements show only
@@ -339,16 +339,19 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
   and the blob length is fixed by `magic1`, so no count, length or nonce field
   is needed. A forged fragment cannot be accepted, only make the hash check
   fail, which an attacker able to forge could achieve by dropping packets.
-- The server answers every KeyFetchRequest it receives with one whole
-  KeyFetchResponse paced at 10 Mbit/s (2.9 ms). The client sends the request at
-  t = 0, 1 RTO and 2 RTO (the handshake retry timeout) and stops as soon as it
-  holds every fragment, merging fragments across responses. With no loss the
-  fetch takes one RTT: 448 B up, 3584 B down.
+- The client sends the KeyFetchRequest **once**. The server answers it with the
+  KeyFetchResponse in three whole copies at 10 / 1 / 0.1 Mbit/s: copy 1 done at
+  2.9 ms, copy 2 at 32 ms, copy 3 at 318 ms. Without acknowledgements the server
+  always sends all three copies (24 datagrams, 10752 B). The client merges
+  fragments across copies and proceeds to ClientHello as soon as it holds all 8:
+  with no loss one RTT plus 3 ms.
 - It accepts the blob only if `derive_key(…, magic1 ‖ blob) == id`. If fragments
-  are still missing after the third request, or the hash does not match, the
-  fetch fails with its own error.
-- **Amplification.** A spoofed 448-byte request makes the server send 3584 B to
-  the forged source, 8×. This is accepted by decision; it is bounded by rate
+  are still missing once copy 3 should have arrived, or the hash does not match,
+  the fetch fails with its own error; the application may retry. The whole fetch
+  succeeds with 99.0% / 94.9% / 89.3% at 1% / 5% / 10% random loss, limited by
+  the single request (the response alone: 99.2% at 10%).
+- **Amplification.** A spoofed 448-byte request makes the server send 10752 B to
+  the forged source, 24×. This is accepted by decision; it is bounded by rate
   limits: per source IP and global caps on KeyFetchResponse bytes.
   Unknown `id` or malformed request: no reply.
 - Privacy: the fetch reveals which server identity a client is about to contact
