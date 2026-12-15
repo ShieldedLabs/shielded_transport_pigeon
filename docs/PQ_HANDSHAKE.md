@@ -184,7 +184,7 @@ appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
 | ServerHello fragment i | R → I | `sp ff ff ff i` (`00`..`19`) | i = 0..25 | 26 | 448 |
 | KeyFetch response, piece i | server → client | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448; piece 7: 433 |
 | FragmentAck for ClientHello | R → I | `sp ff ff ff 80` | 0x80 | 1 | 22 |
-| Confirmation and all connected packets | both | `sp` (even) + connected header | — | — | per TU |
+| Confirmation and all connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
 
 Each pre-connection packet is sent in up to three copies (10 / 1 / 0.1 Mbit/s),
 so a whole first connection with no loss is 8 + 8 KeyFetch datagrams and
