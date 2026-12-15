@@ -138,7 +138,7 @@ confirmation.
 ### 3.3 Wire sizes, fragmentation, copies and pacing
 
 Before a connection exists there is no TU, so the pre-connection exchange
-assumes one: every handshake, FragmentAck and KeyFetch datagram is at most
+assumes one: every handshake and KeyFetch datagram is at most
 **448 bytes** (64 × 7). Probing has found a path that carried only 512 B, so
 1200 B would fail outright. After the handshake, normal TU probing takes over.
 
@@ -150,8 +150,8 @@ a header byte.
 
 **`magic1` = `0x50c19a1dbb89`** (on the wire, little-endian:
 `89 bb 1d 9a c1 50`). It was drawn at random, odd as every selector must be.
-The 39 selectors it starts, `0x50c19a1dbb89` to `0x50c19a1dbbd5`, all differ only
-in byte 0 (`0x89` to `0xd5`, no carry into byte 1), and none collides with the
+The 38 selectors it starts, `0x50c19a1dbb89` to `0x50c19a1dbbd3`, all differ only
+in byte 0 (`0x89` to `0xd3`, no carry into byte 1), and none collides with the
 existing selectors `0xa91aaca6f0f9` (Noise IK) and `0x1f34a6ae39ab` (plaintext).
 
 Selector block (all values odd because `magic1` is odd):
@@ -160,15 +160,14 @@ Selector block (all values odd because `magic1` is odd):
 |---|---|
 | `magic1 + 2·i`, i = 0..29 | ClientHello fragment i |
 | `magic1 + 2·(30 + i)`, i = 0..7 | KeyFetch request for piece i (§4) |
-| `magic1 + 2·38` | FragmentAck for a ServerHello (initiator → responder) |
 
 The address still carries only `magic1`; a responder recognises the selector
-block by bytes 1..5 equal to `bb 1d 9a c1 50` and byte 0 odd in `0x89..0xd5`,
-i.e. `sel − magic1` even and below 78.
+block by bytes 1..5 equal to `bb 1d 9a c1 50` and byte 0 odd in `0x89..0xd3`,
+i.e. `sel − magic1` even and below 76.
 
 Reply prefixes (responder → initiator) are `sender_prefix[2] ‖ ff ff ff ‖ code`:
 code 0x00..0x19 = ServerHello fragment 0..25, 0x40..0x47 = KeyFetch piece
-0..7, 0x80 = FragmentAck for a ClientHello. A pending initiator or fetcher
+0..7. A pending initiator or fetcher
 recognises them; a connected endpoint tries ordinary AEAD admission first, as
 for today's ServerHello. Code 0xff (all four bytes `ff`) stays today's IK
 ServerHello.
@@ -180,10 +179,8 @@ appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
 |---|---|---|---|---:|---:|
 | ClientHello fragment i | I → R | `89+2i bb 1d 9a c1 50` (`89`..`c3`) | i = 0..29 | 30 | 448 |
 | KeyFetch request, piece i | client → server | `c5+2i bb 1d 9a c1 50` (`c5`..`d3`) | i = 0..7 | 8 | 448 |
-| FragmentAck for ServerHello | I → R | `d5 bb 1d 9a c1 50` | 38 | 1 | 22 |
 | ServerHello fragment i | R → I | `sp ff ff ff i` (`00`..`19`) | i = 0..25 | 26 | 448 |
 | KeyFetch response, piece i | server → client | `sp ff ff ff 40+i` (`40`..`47`) | i = 0..7 | 8 | 448; piece 7: 433 |
-| FragmentAck for ClientHello | R → I | `sp ff ff ff 80` | 0x80 | 1 | 22 |
 | Confirmation and all connected packets | both | `sp` (bit zero clear) ‖ counter[4] | — | — | per TU |
 
 Each pre-connection packet is sent in up to three copies (10 / 1 / 0.1 Mbit/s),
@@ -198,9 +195,6 @@ so a whole first connection with no loss is 8 + 8 KeyFetch datagrams and
 | ServerHello fragment i (26) | 0..6 | reply prefix, code i |
 | | 6..14 | echoed `hs_id` |
 | | 14..448 | slice i of the padded 11284-byte body |
-| FragmentAck (22 B) | 0..6 | ack selector or reply prefix code 0x80 |
-| | 6..14 | `hs_id` |
-| | 14..22 | u64 bitmap of fragments received so far |
 
 ClientHello body: `e.x25519` 0..32, `e.mlkem_ek` 32..1216, `e.hqc_pk`
 1216..3457, ML-KEM ct 3457..4545, HQC ct 4545..8978, encrypted `blob_I`
@@ -259,13 +253,15 @@ shows they are no longer needed, so the slow copies are mostly never sent:
   Worst case, all three copies: 40320 B and 34944 B.
 
 Rules:
-- Retransmissions are byte-identical. If a flight is still incomplete one RTO
-  after copy 3 should have ended, the receiver sends one FragmentAck (22 B,
-  smaller than anything it acknowledges) and the sender resends only the missing
-  fragments, on the same three-copy schedule; with no FragmentAck it restarts the
-  whole flight. A resend counts against the responder's send budget.
-- FragmentAcks are unauthenticated. A forged one can only suppress
-  retransmission, which an on-path attacker could do by dropping packets anyway.
+- **There are no acknowledgements.** No packet reports which fragments arrived;
+  the three copies are the only loss recovery inside an attempt.
+- Retransmissions are byte-identical. If the initiator holds no complete
+  ServerHello one RTO after its copy 3 should have ended, it sends the whole
+  ClientHello again (same `hs_id`, same bytes) on the three-copy schedule, up to
+  the connect timeout. The responder keeps fragments and its ServerHello for an
+  `hs_id` for the 5 s lifetime; a ClientHello fragment arriving after its own
+  ServerHello schedule has ended restarts that schedule, within the send budget.
+  Partial ClientHellos simply keep collecting fragments from the repeat.
 - The responder reassembles by (source IP, port, `hs_id`) in a bounded table
   (proposed: 4 per source IP, 256 total, 5 s lifetime, ~13 KB each, ~3.3 MB
   cap), ignores duplicate fragments, replies only after a complete, fully valid
@@ -367,7 +363,7 @@ Response  sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ nonce[8] ‖ piece i[�
    machine on the existing Noise symmetric state, with test vectors.
 3. Pre-connection framing in `stp.rs`: the selector block and reply codes,
    448-byte fragments on the three-copy schedule with early stop and send
-   budget, FragmentAck selective repeat and the
+   budget, whole-flight retry and the
    bounded reassembly table, alongside the existing IK selector.
 4. KeyFetch server and client, `PeerKeyStore`, connect integration.
 5. `PROTOCOL.md`: normative text replacing this draft; loopback and WAN tests
