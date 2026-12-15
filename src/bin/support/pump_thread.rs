@@ -85,7 +85,7 @@ fn drain(app: &mut App, response: &mut NetworkThreadPull) {
             Event::Message { peer, data } => response
                 .received_unreliable_messages
                 .push_back((peer, data)),
-            Event::ConnectFailed { .. } => {}
+            Event::ConnectFailed { .. } | Event::ReceiveMaximum { .. } => {}
         }
     }
 }

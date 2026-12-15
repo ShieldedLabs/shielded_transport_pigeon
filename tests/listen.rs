@@ -76,6 +76,7 @@ impl Node {
                     Event::ConnectFailed { reason, .. } => return Some(Err(reason)),
                     Event::Disconnected { reason, .. } => panic!("disconnected: {reason:?}"),
                     Event::Message { .. } => panic!("message before Connected"),
+                    Event::ReceiveMaximum { .. } => panic!("unexpected ReceiveMaximum"),
                 }
             }
             std::thread::sleep(Duration::from_millis(1));

@@ -660,6 +660,14 @@ struct ReceiveIndex {
     slots: std::collections::BTreeMap<u64, usize>,
     floor: u64,
     roles: Vec<Option<ReceiveRole>>,
+    /// Per-slot admission snapshot (0 until the message stores its first
+    /// content): a runtime receive-maximum change never retroactively refuses
+    /// or extends a message already admitted. Reset with the slot's role.
+    admitted: Vec<usize>,
+    /// Live admission maximum set by `Control::SetReceiveMaximum`; 0 means the
+    /// pump's configured initial maximum. Every new association (fresh,
+    /// restart, replacement) starts from a fresh index, hence from 0.
+    maximum: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReceiveRole {
@@ -750,8 +758,49 @@ impl ReceiveIndex {
             self.roles.push(None);
         }
         self.roles[index] = None;
+        if self.admitted.len() <= index {
+            self.admitted.push(0);
+        }
+        self.admitted[index] = 0;
         self.slots.insert(id, index);
         Some(index)
+    }
+    /// The association's current admission maximum.
+    fn current_maximum(&self, initial: usize) -> usize {
+        if self.maximum != 0 {
+            self.maximum
+        } else {
+            initial
+        }
+    }
+    /// Admission maximum for a frame of message `id` (for a segmented unit,
+    /// its root): the snapshot once that message stored content, else current.
+    fn admission_maximum(&self, id: u64, initial: usize) -> usize {
+        match self.get(id).map(|i| self.admitted[i]) {
+            Some(snapshot) if snapshot != 0 => snapshot,
+            _ => self.current_maximum(initial),
+        }
+    }
+    /// Snapshot the admission maximum when message `id` stores content. A
+    /// segmented unit inherits its root's snapshot; a root without one takes it.
+    fn accept(&mut self, id: u64, root: Option<u64>, initial: usize) {
+        let Some(index) = self.get(id) else {
+            return;
+        };
+        if self.admitted[index] != 0 {
+            return;
+        }
+        let root_index = root.and_then(|r| self.get(r));
+        let value = root_index
+            .map(|r| self.admitted[r])
+            .filter(|&v| v != 0)
+            .unwrap_or_else(|| self.current_maximum(initial));
+        self.admitted[index] = value;
+        if let Some(r) = root_index {
+            if self.admitted[r] == 0 {
+                self.admitted[r] = value;
+            }
+        }
     }
 }
 #[derive(Debug)]
@@ -8686,7 +8735,9 @@ pub struct NetworkThreadPull {
 }
 pub use crate::pump::Pump;
 pub(crate) use crate::port::Endpoint;
-use crate::lockfree::{ConnectFailure, Control, DisconnectReason, Event as RingEvent};
+use crate::lockfree::{
+    ConnectFailure, Control, DisconnectReason, Event as RingEvent, ReceiveMaximumResult,
+};
 pub use crate::lockfree::{LockfreeEndpoint, RingConfig, SendQueueConfig};
 use crate::lockfree::{NativeEvent, PeerSend};
 use crate::port::{Port, Ready as CoreReady};
@@ -9192,6 +9243,12 @@ pub struct NetworkThreadOptions {
     /// pqIK3 key cache, reassembly and KeyFetch limits; used only with a
     /// `CONNECT_MAGIC1_PQ3` keypair.
     pub pq: PqOptions,
+    /// Initial receive admission maximum, in bytes, of every new association
+    /// (fresh, restart, replacement) until `Control::SetReceiveMaximum`
+    /// changes that association's. `None` (default) is `max_message_size`;
+    /// must be `1..=max_message_size` (after its 1 GiB clamp). Receive memory
+    /// stays sized by `max_message_size`, the ceiling.
+    pub receive_maximum: Option<usize>,
 }
 impl Default for NetworkThreadOptions {
     fn default() -> Self {
@@ -9205,6 +9262,7 @@ impl Default for NetworkThreadOptions {
             receive_memory: None,
             bind_ip: None,
             pq: PqOptions::default(),
+            receive_maximum: None,
         }
     }
 }
@@ -9273,6 +9331,11 @@ pub(crate) fn new_reference_pump_with_options(
             .clone()
     });
     let max_message_size = max_message_size.min(MAX_JUMBOGRAM_LEN);
+    let receive_maximum = options.receive_maximum.unwrap_or(max_message_size);
+    assert!(
+        options.receive_maximum.is_none() || (1..=max_message_size).contains(&receive_maximum),
+        "receive_maximum must be 1..=max_message_size ({max_message_size})"
+    );
     let connection_receive_limit =
         receive_connection_memory_limit(max_message_size, send_queue_count)
             .expect("receive cap arithmetic overflow");
@@ -9527,6 +9590,56 @@ pub(crate) fn new_reference_pump_with_options(
                                         refresh.cancel(&peer);
                                         connections_map.remove(&peer);
                                         ring_state.disconnected(peer, DisconnectReason::Local);
+                                    }
+                                    Control::DisconnectAssociation {
+                                        peer,
+                                        handshake_hash,
+                                    } => {
+                                        // Only the association the application named: a
+                                        // replacement/restart since publishes a new hash.
+                                        if ring_state.peers.get(&peer) == Some(&handshake_hash) {
+                                            refresh.cancel(&peer);
+                                            connections_map.remove(&peer);
+                                            ring_state
+                                                .disconnected(peer, DisconnectReason::Local);
+                                        }
+                                    }
+                                    Control::SetReceiveMaximum {
+                                        peer,
+                                        handshake_hash,
+                                        bytes,
+                                        token,
+                                    } => {
+                                        let result = match connections_map.get_mut(&peer) {
+                                            _ if bytes == 0 || bytes > max_message_size => {
+                                                ReceiveMaximumResult::Invalid
+                                            }
+                                            Some(conn)
+                                                if conn.is_connected()
+                                                    && ring_state.peers.contains_key(&peer) =>
+                                            {
+                                                if conn.handshake_hash != handshake_hash
+                                                    || ring_state.peers.get(&peer)
+                                                        != Some(&handshake_hash)
+                                                {
+                                                    ReceiveMaximumResult::StaleAssociation
+                                                } else {
+                                                    conn.receive_index.maximum = bytes;
+                                                    ReceiveMaximumResult::Applied
+                                                }
+                                            }
+                                            _ => ReceiveMaximumResult::UnknownPeer,
+                                        };
+                                        ring_state.pending.push_back(
+                                            RingEvent::ReceiveMaximum {
+                                                peer,
+                                                handshake_hash,
+                                                bytes,
+                                                token,
+                                                result,
+                                            }
+                                            .into(),
+                                        );
                                     }
                                     Control::SetRateLimits(limits) => {
                                         rate_limits = limits;
@@ -11194,7 +11307,11 @@ pub(crate) fn new_reference_pump_with_options(
                                             continue;
                                         }
                                         if let WireFrame::Whole(data) = frame {
-                                            if data.len() > max_message_size {
+                                            if data.len()
+                                                > existing_connection
+                                                    .receive_index
+                                                    .current_maximum(receive_maximum)
+                                            {
                                                 break 'conn;
                                             }
                                             if target_skip_whole {
@@ -11237,14 +11354,19 @@ pub(crate) fn new_reference_pump_with_options(
                                             data,
                                         } = frame
                                         {
-                                            if message_len > max_message_size
+                                            let admission_maximum =
+                                                existing_connection.receive_index.admission_maximum(
+                                                    segment.map_or(package_id, |s| s.root),
+                                                    receive_maximum,
+                                                );
+                                            if message_len > admission_maximum
                                                 || segment.is_some_and(|s| {
-                                                    s.total as usize > max_message_size
+                                                    s.total as usize > admission_maximum
                                                 })
                                             {
                                                 if VERBOSE {
                                                     println!(
-                                                        "Error, FEC message exceeds local max_message_size ({max_message_size}) from {connection_key:?}. Disconnecting..."
+                                                        "Error, FEC message exceeds the connection's receive maximum ({admission_maximum}) from {connection_key:?}. Disconnecting..."
                                                     );
                                                 }
                                                 refresh.retrying.remove(&connection_key);
@@ -11418,6 +11540,11 @@ pub(crate) fn new_reference_pump_with_options(
                                                 state.stats.fec_decode_preemptions += retired;
                                                 state.stats.fec_worker_limit_events += retired;
                                             }
+                                            existing_connection.receive_index.accept(
+                                                package_id,
+                                                segment.map(|s| s.root),
+                                                receive_maximum,
+                                            );
                                             let worker_refused_before = existing_connection
                                                 .unreliable_fec[slot_idx]
                                                 .worker_limit_refused;
@@ -11548,10 +11675,13 @@ pub(crate) fn new_reference_pump_with_options(
                                             );
                                             break 'conn;
                                         }
-                                        if frag_offset + frag_len > max_message_size as u64 {
+                                        let admission_maximum = existing_connection
+                                            .receive_index
+                                            .admission_maximum(package_id, receive_maximum);
+                                        if frag_offset + frag_len > admission_maximum as u64 {
                                             if VERBOSE {
                                                 println!(
-                                                    "Error, frag_offset + frag_len ({}) exceeds local max_message_size ({max_message_size}) from {connection_key:?}. Disconnecting...",
+                                                    "Error, frag_offset + frag_len ({}) exceeds the connection's receive maximum ({admission_maximum}) from {connection_key:?}. Disconnecting...",
                                                     frag_offset + frag_len
                                                 );
                                             }
@@ -11650,6 +11780,11 @@ pub(crate) fn new_reference_pump_with_options(
                                                 .insert(frag_offset as usize, frag_data, is_fin);
                                             assert!(success);
                                         }
+                                        existing_connection.receive_index.accept(
+                                            package_id,
+                                            None,
+                                            receive_maximum,
+                                        );
                                         existing_connection.unreliable_reassembly[slot_idx]
                                             .last_segment_ns = timestamp_ns;
                                         if complete {
@@ -14354,6 +14489,42 @@ pub use local_service::{LOCAL_SERVICE_LATE_CALL, LOCAL_SERVICE_WORK};
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Brevis semantics: a message keeps the receive maximum it was admitted
+    /// under (raise or lower); one not yet admitted uses the current maximum;
+    /// a segmented unit inherits its root's snapshot.
+    #[test]
+    fn receive_maximum_snapshots_admitted_messages() {
+        let mut index = ReceiveIndex::default();
+        let mut plain: Vec<ReassemblySlot> = (0..4).map(|_| ReassemblySlot::new()).collect();
+        let mut fec: Vec<FecRecvSlot> = (0..4).map(|_| FecRecvSlot::default()).collect();
+        let initial = 1000;
+        assert_eq!(index.current_maximum(initial), 1000);
+        assert_eq!(index.admission_maximum(1, initial), 1000);
+        index.admit_at(1, &mut plain, &mut fec, 0, 0).unwrap();
+        index.accept(1, None, initial);
+        // Lowered: in-flight message 1 keeps 1000; new message 2 gets 100.
+        index.maximum = 100;
+        assert_eq!(index.admission_maximum(1, initial), 1000);
+        assert_eq!(index.admission_maximum(2, initial), 100);
+        index.admit_at(2, &mut plain, &mut fec, 0, 0).unwrap();
+        // Admitted (slot mapped) but no content stored yet: still the current one.
+        assert_eq!(index.admission_maximum(2, initial), 100);
+        index.accept(2, None, initial);
+        // Raised: message 2 stays at 100, message 1 at 1000, a new one 5000.
+        index.maximum = 5000;
+        assert_eq!(index.admission_maximum(2, initial), 100);
+        assert_eq!(index.admission_maximum(1, initial), 1000);
+        assert_eq!(index.admission_maximum(3, initial), 5000);
+        // Segmented: unit 4 of root 3 snapshots 5000 into the root; unit 5
+        // admitted after a lowering inherits the root's 5000.
+        index.admit_at(3, &mut plain, &mut fec, 0, 0).unwrap();
+        index.admit_at(4, &mut plain, &mut fec, 0, 0).unwrap();
+        index.accept(4, Some(3), initial);
+        index.maximum = 10;
+        assert_eq!(index.admission_maximum(3, initial), 5000);
+        // A fresh index (restart, replacement) starts from the initial maximum.
+        assert_eq!(ReceiveIndex::default().current_maximum(initial), 1000);
+    }
     /// Data-active: unsent data or a DATA packet unresolved; probes and keep-alives alone are not.
     #[test]
     fn data_active_ignores_probes() {

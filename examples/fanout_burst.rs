@@ -1225,6 +1225,7 @@ fn run(cfg: Cfg) {
         }
         while let Some(ev) = hub.try_recv() {
             match ev {
+                Event::ReceiveMaximum { .. } => {}
                 Event::Message { data, .. } => {
                     if data.len() >= 24 {
                         let (magic, seq, peer, s) = hdr(&data);

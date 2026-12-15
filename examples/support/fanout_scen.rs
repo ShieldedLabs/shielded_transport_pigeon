@@ -346,6 +346,7 @@ pub(crate) fn scen_run(cfg: Cfg) {
         }
         while let Some(ev) = hub.try_recv() {
             match ev {
+                Event::ReceiveMaximum { .. } => {}
                 Event::Connected { peer, .. } => {
                     if let Some(&i) = idx_of.get(&peer) {
                         if closed[i] {

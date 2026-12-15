@@ -882,7 +882,11 @@ an atomic transaction and state changes are not rolled back.
    in the ACK receiver. This can acknowledge packets whose invalid/stale frames
    were skipped, and can withhold an ACK after another frame already delivered.
 
-Further local distinctions: an oversized whole frame stops packet processing
+Further local distinctions: the local maximum is the association's receive
+admission maximum (initially configured, changeable at run time, never above the
+receive-memory ceiling; no wire field announces it). A message that has stored
+content keeps the maximum it was admitted under; a kind 6 unit uses its root's.
+An oversized whole frame stops packet processing
 without an ACK but does not close the connection. An over-limit FEC unit/root,
 a plain extent exceeding the local maximum, or plain u32 extent overflow
 removes the association (the current API labels this `TimedOut`; there is no
