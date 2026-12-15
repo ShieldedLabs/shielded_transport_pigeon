@@ -49,7 +49,24 @@
 //! the pump's connections x gap / n) at least gap/2 after its last one and not before the ACK's due
 //! time. In steady load every connection sends one ACK-only datagram per gap, gap/n apart.
 
-use std::collections::HashMap;
+/// Connection-id maps, hashed with a multiply (ids are small integers; SipHash
+/// dominated a pass over many connections).
+type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
 
 const MS: u64 = 1_000_000;
 /// Queue allowance Q: the queueing delay above which the pool cuts, and the floor's time span.
@@ -79,6 +96,7 @@ pub(crate) const GROW_NS: u64 = 100 * MS;
 pub(crate) const PLAN_TOTAL: u64 = 10_000_000;
 
 /// One connection, as seen at the start of a service pass.
+#[derive(Clone, Copy)]
 pub(crate) struct View {
     pub key: u64,
     pub active: bool,
@@ -110,13 +128,32 @@ struct Conn {
     avg: u64,
     /// Data packets acknowledged, cumulative (for E in wire bytes).
     acked_p: u64,
+    /// Left out of the views as quiet (see `Quiet`) since `t`.
+    quiet: bool,
 }
+
+/// Connections the caller leaves out of the views while they are quiet: idle,
+/// with nothing in flight, so their views are frozen. Their cumulative
+/// counters still count; their delivery rate only decays, and that decay is
+/// applied when they come back.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Quiet {
+    pub lost: u64,
+    pub acked_pkts: u64,
+}
+
+/// A quiet connection is seen by the caller at least this often; one not seen
+/// for longer is gone.
+pub(crate) const QUIET_SEEN_NS: u64 = 3000 * MS;
 
 pub(crate) struct Window {
     full: u64,
     w: u64,
     slow_start: bool,
     conns: HashMap<u64, Conn>,
+    /// Entries of `conns` marked quiet, and when stale ones were last dropped.
+    quiet_n: usize,
+    quiet_sweep: u64,
     // E: the pool's confirmed delivery (wire bytes/s), max over 10 s of non-silent time in 500 ms slots.
     slot_t: u64,
     slot_bytes: u64,
@@ -196,7 +233,9 @@ impl Window {
             full,
             w: INIT_PKTS * full,
             slow_start: true,
-            conns: HashMap::new(),
+            conns: HashMap::default(),
+            quiet_n: 0,
+            quiet_sweep: 0,
             slot_t: 0,
             slot_bytes: 0,
             est: Default::default(),
@@ -216,7 +255,7 @@ impl Window {
             hold_start: 0,
             probe_k: 0,
             probe_w: 0,
-            ack_last: HashMap::new(),
+            ack_last: HashMap::default(),
             last_active: 0,
             was_pooled: false,
             unpooled_since: 0,
@@ -224,7 +263,7 @@ impl Window {
             lw_t: 0,
             lw_lost: [0; 2],
             lw_acked: [0; 2],
-            ack_phase: HashMap::new(),
+            ack_phase: HashMap::default(),
             ack_phase_n: 0,
             ack_n: 0,
             r_min: 0,
@@ -320,6 +359,26 @@ impl Window {
     /// `refusals`: the gate's cumulative refusals. Returns the budget W - B, or None when the window
     /// does not apply (at most one active connection).
     pub fn pass(&mut self, now: u64, views: &[View], acked_total: u64, refusals: u64) -> Option<i64> {
+        self.pass_quiet(now, views, Quiet::default(), acked_total, refusals)
+    }
+    /// A connection given in `views` was last given in a view, not left out
+    /// as quiet: `quiet` marks it so before it is left out.
+    pub fn quiet(&mut self, key: u64) {
+        if let Some(c) = self.conns.get_mut(&key) {
+            if !c.quiet {
+                c.quiet = true;
+                self.quiet_n += 1;
+            }
+        }
+    }
+    pub fn pass_quiet(
+        &mut self,
+        now: u64,
+        views: &[View],
+        quiet: Quiet,
+        acked_total: u64,
+        refusals: u64,
+    ) -> Option<i64> {
         if self.t0 == 0 {
             self.t0 = now;
             self.last_pass = now;
@@ -331,7 +390,7 @@ impl Window {
         self.last_pass = now;
         let acked = acked_total.saturating_sub(self.acked_prev);
         self.acked_prev = acked_total;
-        let acked_pkts: u64 = views.iter().map(|v| v.acked_pkts).sum();
+        let acked_pkts: u64 = quiet.acked_pkts + views.iter().map(|v| v.acked_pkts).sum::<u64>();
         let acked_pkts_new = acked_pkts.saturating_sub(self.acked_pkts_prev);
         self.acked_pkts_prev = acked_pkts;
         let bound = refusals > self.refusals_prev;
@@ -346,7 +405,7 @@ impl Window {
         // All bytes in flight of the active members, pipes included (growth per RTT).
         let mut flight = 0u64;
         let (mut dw, mut dsum, mut qw, mut qsum) = (0u64, 0u128, 0u64, 0u128);
-        let mut lost = 0u64;
+        let mut lost = quiet.lost;
         let mut lost_bytes_new = 0u64;
         let mut acked_wire = 0u64;
         for v in views {
@@ -354,6 +413,17 @@ impl Window {
             let full = self.full;
             let c = self.conns.entry(v.key).or_insert_with(|| Conn { avg: full, lost: v.lost, sent_b: v.sent_bytes, sent_p: v.sent_pkts, acked_p: v.acked_pkts, ..Default::default() });
             c.seen = now;
+            if c.quiet {
+                // Back from quiet: the decay its rate had over the passes it
+                // missed (each pass of length a scales it by 1 - a/1 s).
+                c.quiet = false;
+                self.quiet_n -= 1;
+                let el = now.saturating_sub(c.t);
+                if c.t != 0 && el >= 10_000_000 {
+                    c.rate_bps = (c.rate_bps as f64 * (-(el as f64) / 1e9).exp()) as u64;
+                    c.t = now;
+                }
+            }
             let dp = v.sent_pkts.saturating_sub(c.sent_p);
             if dp > 0 {
                 let mean = v.sent_bytes.saturating_sub(c.sent_b) / dp;
@@ -417,7 +487,22 @@ impl Window {
                 }
             }
         }
-        self.conns.retain(|_, c| c.seen == now);
+        // Drop what was not seen: only needed when some non-quiet entry was
+        // left out, and now and then for stale quiet ones.
+        if views.len() + self.quiet_n != self.conns.len()
+            || now.saturating_sub(self.quiet_sweep) >= QUIET_SEEN_NS
+        {
+            self.quiet_sweep = now;
+            let quiet_n = &mut self.quiet_n;
+            self.conns.retain(|_, c| {
+                let keep =
+                    c.seen == now || (c.quiet && now.saturating_sub(c.seen) < QUIET_SEEN_NS);
+                if !keep && c.quiet {
+                    *quiet_n -= 1;
+                }
+                keep
+            });
+        }
         if self.ack_last.len() > self.conns.len() * 2 + 64 {
             let conns = &self.conns;
             self.ack_last.retain(|k, _| conns.contains_key(k));
@@ -960,4 +1045,54 @@ mod tests {
         assert!(g.budget.is_none() && g.ready());
     }
 
+    /// Idle connections left out as quiet (their totals given instead) give the same
+    /// budget as when their frozen views are given every pass, and come back intact.
+    #[test]
+    fn quiet_matches_frozen_views() {
+        let mut v = views(40, u64::MAX);
+        for (i, x) in v.iter_mut().enumerate() {
+            x.base_ns = 10 * MS;
+            x.lost = i as u64;
+            x.acked_pkts = 100 + i as u64;
+            x.sent_pkts = 100 + i as u64;
+            x.active = i < 3;
+            x.inflight_pkts = if i < 3 { 20 } else { 0 };
+            x.last_data_rx_ns = 0;
+        }
+        let (mut a, mut b) = (win(), win());
+        let t0 = 1_000 * MS;
+        assert_eq!(a.pass(t0, &v, 0, 0), b.pass(t0, &v, 0, 0));
+        let quiet = Quiet {
+            lost: v[3..].iter().map(|x| x.lost).sum(),
+            acked_pkts: v[3..].iter().map(|x| x.acked_pkts).sum(),
+        };
+        for x in &v[3..] {
+            b.quiet(x.key);
+        }
+        for step in 1..50u64 {
+            let t = t0 + step * 20 * MS;
+            for x in &mut v[..3] {
+                x.sent_pkts += 5;
+                x.acked_pkts += 4;
+                x.acked_bytes += 4 * 1500;
+                x.last_ack_ns = t;
+            }
+            v[0].lost += step % 7 / 6;
+            let ba = a.pass(t, &v, step * 18_000, 0);
+            let bb = b.pass_quiet(t, &v[..3], quiet, step * 18_000, 0);
+            assert_eq!(ba, bb, "pass {step}");
+        }
+        assert_eq!(b.conns.len(), 40);
+        assert_eq!(b.quiet_n, 37);
+        // Back from quiet: given again, not quiet any more.
+        let t = t0 + 50 * 20 * MS;
+        assert_eq!(a.pass(t, &v, 49 * 18_000, 0), b.pass(t, &v, 49 * 18_000, 0));
+        assert_eq!(b.quiet_n, 0);
+        // A quiet connection never seen again is dropped after QUIET_SEEN_NS.
+        b.quiet(40);
+        b.pass_quiet(t + MS, &v[..39], Quiet { lost: v[39].lost, acked_pkts: v[39].acked_pkts }, 49 * 18_000, 0);
+        assert_eq!(b.conns.len(), 40);
+        b.pass(t + QUIET_SEEN_NS + 2 * MS, &v[..39], 49 * 18_000, 0);
+        assert_eq!((b.conns.len(), b.quiet_n), (39, 0));
+    }
 }
