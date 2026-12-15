@@ -275,7 +275,8 @@ Rules:
 - **There are no acknowledgements.** No packet reports which fragments arrived;
   the three copies are the only loss recovery inside an attempt.
 - Retransmissions are byte-identical. If the initiator holds no complete
-  ServerHello one RTO after its copy 3 should have ended, it sends the whole
+  ServerHello **1 s** after its copy 3 should have ended (a fixed pre-connection
+  retry timeout: no RTT has been measured yet), it sends the whole
   ClientHello again (same `hs_id`, same bytes) on the three-copy schedule, up to
   the connect timeout (decided). This is deliberate: repeated ClientHellos are
   what punch UDP holes through NATs when both sides connect to each other at
@@ -283,9 +284,14 @@ Rules:
   `hs_id` for the 5 s lifetime; a ClientHello fragment arriving after its own
   ServerHello schedule has ended restarts that schedule, within the send budget.
   Partial ClientHellos simply keep collecting fragments from the repeat.
-- The responder reassembles by (source IP, port, `hs_id`) in a bounded table
-  (proposed: 4 per source IP, 256 total, 5 s lifetime, ~13 KB each, ~3.3 MB
-  cap), ignores duplicate fragments, replies only after a complete, fully valid
+- The responder reassembles by (source IP, port, `hs_id`) in one global table
+  limited in **bytes** (default 64 MB, configurable), 5 s lifetime. It stores
+  only fragments that have arrived, so an attacker fills it only with bytes it
+  actually sends; when full, the oldest entry is evicted. Evicting a real client
+  needs the whole 64 MB sent while its ClientHello is arriving: ~46 Gbit/s
+  (complete in copy 1, 11 ms), ~4.3 Gbit/s (copy 2), ~430 Mbit/s (copy 3).
+  There is no per-source-IP limit: sources can be forged, and real clients
+  share NAT addresses. The responder ignores duplicate fragments, replies only after a complete, fully valid
   ClientHello, and never sends more bytes than it received (34944 < 40320).
 - The initiator reassembles ServerHello for its one pending attempt only.
 
@@ -350,7 +356,7 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
   fragments across copies and proceeds to ClientHello as soon as it holds all 8:
   with no loss one RTT plus 3 ms.
 - It accepts the blob only if `derive_key(…, magic1 ‖ blob) == id`. If fragments
-  are still missing once copy 3 should have arrived, or the hash does not match,
+  are still missing 1 s after copy 3 should have ended, or the hash does not match,
   the fetch fails with its own error; the application may retry. The whole fetch
   succeeds with 99.0% / 94.9% / 89.3% at 1% / 5% / 10% random loss, limited by
   the single request (the response alone: 99.2% at 10%).
