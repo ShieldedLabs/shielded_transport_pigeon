@@ -1279,7 +1279,13 @@ history may safely erase older receipts. This implementation queues affected
 960-position pages and transmits each three times in round-robin order
 (once while the pump is pooled, see "Pool window"),
 refreshing a page on new receipts, and schedules residual feedback even when
-new traffic stops. Pages outside retained history are discarded. The timing
+new traffic stops. A page with receipts that no ACK has carried yet is due at
+once: after an ACK, if any queued page is fresh, the next ACK goes immediately
+rather than after the ACK delay. Without this, while an old page still repeats
+the newest page is reported only every other ACK, so its packets wait two ACK
+delays (20 ms when ACKs are timer-driven, as at TU 175 below about 5000
+packets/s); that exceeds a loss timeout of about SRTT + 1 ms when SRTT is the
+10 ms ACK delay, and the resulting spurious losses cut the sending rate. Pages outside retained history are discarded. The timing
 sample remains the latest unique admitted packet; duplicates do not change
 its origin. ACK losses do not erase the underlying receipt history.
 

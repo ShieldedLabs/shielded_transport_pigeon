@@ -396,3 +396,51 @@ fn message(len: usize, seed: u64) -> Vec<u8> {
         })
         .collect()
 }
+
+/// At TU 175 a receiver ACKs every 50 packets or 10 ms, so below about 5000 packets/s
+/// its ACKs are timer-driven, one feedback page per ACK in round-robin. Crossing a
+/// 960-packet page while the old page still repeated reported the new page only every
+/// other ACK: those packets waited about 20 ms, past the sender's loss timeout (about
+/// SRTT + 1 ms with SRTT the 10 ms ACK delay), and were judged lost, then acknowledged.
+/// The spurious loss events cut the rate and a 3 MB message at 175 bytes crawled. Drive
+/// the receiver with 3 MB of 175-byte packets at 1600 packets/s, ACK whenever due, and
+/// check that every packet is in the first ACK due after its arrival.
+#[test]
+fn min_tu_receipts_wait_at_most_one_ack_delay() {
+    use shielded_transport_pigeon::ack::AckReceiver;
+    let packets = 3_000_000 / 116 + 1000;
+    let gap = 625_000u64;
+    let mut r = AckReceiver::default();
+    let mut arrived = vec![0u64; packets as usize];
+    let mut reported = vec![false; packets as usize];
+    let mut now: u64;
+    let (mut timer, mut next, mut low, mut acks, mut worst) = (u64::MAX, 0u64, 0u64, 0u64, 0u64);
+    while low < packets {
+        let arrival = 1_000_000_000 + next * gap;
+        if next < packets && arrival <= timer {
+            now = arrival;
+            arrived[next as usize] = now;
+            assert!(r.receive_with_rtt(next, now, false, &mut timer, 100, MIN_TU as usize));
+            next += 1;
+            continue;
+        }
+        assert_ne!(timer, u64::MAX);
+        now = timer + 1;
+        let a = r.ack(now);
+        for seq in low..next {
+            if !reported[seq as usize] && (seq == a.sample_seq || a.contains(seq)) {
+                reported[seq as usize] = true;
+                worst = worst.max(now - arrived[seq as usize]);
+            }
+        }
+        while low < next && reported[low as usize] {
+            low += 1;
+        }
+        r.sent(now);
+        timer = r.feedback_deadline(now);
+        acks += 1;
+        assert!(acks < 100_000);
+    }
+    eprintln!("{packets} packets at 175 B, {acks} ACKs, worst receipt wait {} us", worst / 1000);
+    assert!(worst <= 10_000_000 + gap + 2, "worst receipt wait {worst} ns");
+}

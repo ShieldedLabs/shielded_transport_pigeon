@@ -126,7 +126,8 @@ pub mod ack {
         gap_seq: Option<u64>,
         gap_since_ns: u64,
         last_ack_ns: Option<u64>,
-        feedback_pages: std::collections::VecDeque<(u64, u8)>,
+        /// (page base, repeats left, fresh): fresh = receipts no ACK has carried yet.
+        feedback_pages: std::collections::VecDeque<(u64, u8, bool)>,
         /// Last arrival of a unique data packet (payload not starting with the probe
         /// marker 0xff), ns; 0 = never. The pool window counts ACK-active connections by it.
         pub last_data_ns: u64,
@@ -211,16 +212,17 @@ pub mod ack {
             }
             let floor = self.highest.unwrap().saturating_sub(HISTORY_BITS - 1);
             self.feedback_pages
-                .retain(|&(base, _)| base.saturating_add(ACK_BITMAP_BITS) > floor);
+                .retain(|&(base, _, _)| base.saturating_add(ACK_BITMAP_BITS) > floor);
             let page = seq / ACK_BITMAP_BITS * ACK_BITMAP_BITS;
-            if let Some((_, repeats)) = self
+            if let Some((_, repeats, fresh)) = self
                 .feedback_pages
                 .iter_mut()
-                .find(|(base, _)| *base == page)
+                .find(|(base, _, _)| *base == page)
             {
                 *repeats = 3;
+                *fresh = true;
             } else {
-                self.feedback_pages.push_back((page, 3));
+                self.feedback_pages.push_back((page, 3, true));
             }
             if let Some(last) = self.last_arrival_ns {
                 let gap = now.saturating_sub(last).clamp(1000, 100_000_000);
@@ -294,7 +296,7 @@ pub mod ack {
             let base = self
                 .feedback_pages
                 .front()
-                .map_or(highest.saturating_sub(ACK_BITMAP_BITS - 1), |&(base, _)| {
+                .map_or(highest.saturating_sub(ACK_BITMAP_BITS - 1), |&(base, _, _)| {
                     base
                 });
             let mut bitmap = [0; 15];
@@ -323,17 +325,24 @@ pub mod ack {
         pub fn sent(&mut self, now: u64) {
             self.pending = 0;
             self.last_ack_ns = Some(now);
-            if let Some((page, repeats)) = self.feedback_pages.pop_front() {
+            if let Some((page, repeats, _)) = self.feedback_pages.pop_front() {
                 // While the pump is pooled a page is not repeated: the ACKs of many
                 // connections share the uplink with their data.
                 if repeats > 1 && !self.pump_pooled {
-                    self.feedback_pages.push_back((page, repeats - 1));
+                    self.feedback_pages.push_back((page, repeats - 1, false));
                 }
             }
         }
         pub fn feedback_deadline(&self, now: u64) -> u64 {
             if self.feedback_pages.is_empty() {
                 u64::MAX
+            } else if self.feedback_pages.iter().any(|&(_, _, fresh)| fresh) {
+                // One page goes per ACK, round-robin. A page with receipts that no ACK
+                // has carried goes at once: else, while an old page still repeats, the
+                // newest page is reported only every other ACK and its packets wait two
+                // ACK delays (20 ms with timer-driven ACKs at TU 175), past the sender's
+                // loss timeout (about SRTT + 1 ms): spurious losses that cut the rate.
+                now
             } else {
                 now.saturating_add(crate::ship::ACK.max_delay_us as u64 * 1000)
             }
