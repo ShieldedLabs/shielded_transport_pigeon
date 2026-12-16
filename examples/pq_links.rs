@@ -1095,7 +1095,7 @@ fn summarise(profiles: &[Profile], rs: &[Trial]) -> String {
     let mut span: Vec<f64> = rs.iter().filter(|r| r.ch_copy1_span_ms > 0.0).map(|r| r.ch_copy1_span_ms).collect();
     s += &format!(
         "\nHarness health: relay event lateness max {late_max:.2} ms, events late > 1 ms: {late_n}; \
-         ClientHello copy-1 send span p50 {:.2} ms / p99 {:.2} ms (ideal 10.39 ms).\n",
+         ClientHello copy-1 send span p50 {:.2} ms / p99 {:.2} ms (ideal 5.20 ms).\n",
         pct(&mut span, 0.5),
         pct(&mut span, 0.99)
     );
