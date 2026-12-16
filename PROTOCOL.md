@@ -2004,11 +2004,15 @@ ends startup is not undone. `cc_loss_events_undone` counts the undos.
 **Loss anchor cap** (frozen parameters, `ack_capacity`). The send rate can
 stand above what the path delivers for as long as a queue takes to fill, so
 the anchor of an accepted loss event is at most the sender's *acknowledged
-capacity*. Newly acknowledged data packets are counted in buckets; a bucket
-closes at the first ACK at least 1 s after it opened, with the rate of its
-packets over its whole time. The capacity is the highest rate of the last 8
-closed buckets, in packets of the current TU; before the first bucket closes
-there is none and no cap. CE events are not capped. In COMPETE the event's
+capacity*. Newly acknowledged data packets are counted in buckets whose
+clock runs only while the sender is data-active (it has DATA waiting or in
+flight). Time in which it is not data-active belongs to no bucket: the open
+bucket's clock stops when the sender stops being data-active and resumes when
+it next is. A bucket closes at the first ACK by which it has run at least 1 s
+of data-active time, with the rate of its packets over that data-active time.
+The capacity is the highest rate of the last 8 closed buckets, in packets of
+the current TU; before the first bucket closes there is none and no cap. CE
+events are not capped. In COMPETE the event's
 rate is that of the Cubic window as above.
 
 #### Pool window (several connections of one pump)
@@ -2279,7 +2283,7 @@ literals.
   an idle or app-limited sender must not further reduce that ordinary-mode cut.
   The loss anchor cap above is the one exception: a sender that stayed
   application-limited through 8 buckets has its next loss anchor capped at the
-  rate it used.
+  rate it used while data-active; idle time does not lower the capacity.
   This uses already-stored overlapping evidence and does not promise one-event
   convergence to actual path capacity. Quiet or delay-only feedback still cannot
   trigger a cut by itself; the delay response's startup exit is not a

@@ -988,7 +988,7 @@ pub(super) mod ack_capacity {
     //! link. With the anchor of a loss event capped at the rate acknowledgements actually arrived at, about 80%.
     use crate::stp::*;
 
-    /// Acknowledged packets are counted over buckets at least this long ...
+    /// Acknowledged packets are counted over buckets of at least this much data-active time ...
     const BUCKET_NS: u64 = 1_000_000_000;
     /// ... and the capacity is the highest rate among this many of the last buckets. A sender that slowed down
     /// for a few seconds, application-limited or after a cut, keeps the capacity it showed before.
@@ -1001,26 +1001,47 @@ pub(super) mod ack_capacity {
         rates_upps: [u64; BUCKETS],
         /// Count of closed buckets; the next one goes to this index modulo `BUCKETS`.
         closed: usize,
-        /// Start of the open bucket; 0 before the first ACK.
-        bucket_start_ns: u64,
+        /// Data-active time the open bucket has run.
+        bucket_active_ns: u64,
         bucket_packets: u64,
+        /// Last reading of the bucket clock; 0 before the first ACK, when no bucket is open.
+        clock_ns: u64,
+        /// The sender was data-active at the last reading, so the clock runs from it.
+        running: bool,
     }
 
     impl AckCapacity {
-        /// An ACK at `now` newly acknowledged `packets` data packets. A bucket closes at the first ACK at least
-        /// `BUCKET_NS` after it opened and takes the whole time to that ACK, so a quiet time lowers its rate.
-        pub(in crate::stp) fn acknowledged(&mut self, now: u64, packets: u64) {
-            if self.bucket_start_ns == 0 {
-                self.bucket_start_ns = now;
+        /// The bucket clock runs only while the sender is data-active: time it is not belongs to no bucket.
+        fn advance(&mut self, now: u64) {
+            if self.clock_ns == 0 {
+                return;
             }
+            if self.running {
+                self.bucket_active_ns += now.saturating_sub(self.clock_ns);
+            }
+            self.clock_ns = self.clock_ns.max(now);
+        }
+        /// The sender is (`active`) or is not data-active from `now` on: DATA waiting or in flight.
+        pub(in crate::stp) fn data_active(&mut self, now: u64, active: bool) {
+            self.advance(now);
+            self.running = active;
+        }
+        /// An ACK at `now` newly acknowledged `packets` data packets. A bucket closes at the first ACK by which
+        /// it has run `BUCKET_NS` of data-active time and takes the rate over that time, so idle time between
+        /// bursts does not lower it.
+        pub(in crate::stp) fn acknowledged(&mut self, now: u64, packets: u64) {
+            if self.clock_ns == 0 {
+                self.clock_ns = now.max(1);
+            }
+            self.advance(now);
             self.bucket_packets += packets;
-            let span = now.saturating_sub(self.bucket_start_ns);
+            let span = self.bucket_active_ns;
             if span >= BUCKET_NS {
                 self.rates_upps[self.closed % BUCKETS] =
                     rate_mul_div(self.bucket_packets, 1_000_000_000_000_000, span);
                 self.closed = self.closed.wrapping_add(1);
                 self.bucket_packets = 0;
-                self.bucket_start_ns = now;
+                self.bucket_active_ns = 0;
             }
         }
         /// The highest rate of the last buckets, in micro-packets per second. None before any was measured.

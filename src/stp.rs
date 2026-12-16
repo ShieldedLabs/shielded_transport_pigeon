@@ -11297,6 +11297,10 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.loss_timer.observe(ack_latency_ns);
                                         }
                                         state.ack_capacity.acknowledged(timestamp_ns, newly_acked_data);
+                                        // The bucket clock stops once this ACK resolved the last DATA in flight.
+                                        let unsent = existing_connection.unreliable_send_buffer.has_unsent_data();
+                                        let active = state.data_active(unsent);
+                                        state.ack_capacity.data_active(timestamp_ns, active);
                                         state.delivery_growth.acknowledged_samples(
                                             timestamp_ns,
                                             (newly_acked_data, delivery_latency_ns),
@@ -12502,7 +12506,9 @@ pub(crate) fn new_reference_pump_with_options(
                                         .unreliable_send_buffer
                                         .has_unsent_data();
                                     state.ack_receiver.pump_pooled = pool_pooled;
-                                    let gated = pool_gate.budget.is_some() && state.data_active(data_waiting);
+                                    let data_active = state.data_active(data_waiting);
+                                    state.ack_capacity.data_active(current_time_now_ns, data_active);
+                                    let gated = pool_gate.budget.is_some() && data_active;
                                     let mut gate_took = false;
                                     let mut gate_refused = false;
                                     if gated && data_waiting {
@@ -14799,6 +14805,32 @@ mod tests {
         assert_eq!(index.admission_maximum(3, initial), 5000);
         // A fresh index (restart, replacement) starts from the initial maximum.
         assert_eq!(ReceiveIndex::default().current_maximum(initial), 1000);
+    }
+    /// Ack capacity: the bucket clock runs only while data-active, so idle time does not dilute a bucket.
+    #[test]
+    fn ack_capacity_clock_runs_only_while_data_active() {
+        const S: u64 = 1_000_000_000;
+        let mut c = AckCapacity::default();
+        // Handshake ACK while idle opens the clock; 5 s of idle run no bucket time.
+        c.acknowledged(S, 3);
+        c.data_active(S, false);
+        c.acknowledged(6 * S, 1);
+        assert_eq!(c.capacity_upps(), None, "idle time belongs to no bucket");
+        // 0.9 s data-active: still no bucket closed, no cap.
+        c.data_active(10 * S, true);
+        c.acknowledged(10 * S + 900_000_000, 9_000);
+        assert_eq!(c.capacity_upps(), None, "no cap before the first bucket closes");
+        // Idle again for 20 s; ACKs meanwhile do not close it.
+        c.data_active(10 * S + 900_000_000, false);
+        c.acknowledged(30 * S, 0);
+        assert_eq!(c.capacity_upps(), None);
+        // Active again: 0.1 s more closes it at 1 s of data-active time: 10004 packets in 1 s.
+        c.data_active(31 * S, true);
+        c.acknowledged(31 * S + 100_000_000, 1_000);
+        assert_eq!(c.capacity_upps(), Some(10_004_000_000));
+        // A slower bucket does not lower the maximum; the spec mechanism would have said ~460 pps here.
+        c.acknowledged(32 * S + 100_000_000, 5_000);
+        assert_eq!(c.capacity_upps(), Some(10_004_000_000));
     }
     /// Data-active: unsent data or a DATA packet unresolved; probes and keep-alives alone are not.
     #[test]
