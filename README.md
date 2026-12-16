@@ -69,7 +69,9 @@ power of two from 1 to 65,536; queue counts stay 1..=64. The pump and endpoint a
 imply library-owned threads.
 
 Set `NetworkThreadOptions.application_protocols` to an owned, preference-ordered
-`Vec<u64>` of 1–32 distinct nonzero Magic2 identifiers. For a Cursus endpoint,
+`Vec<u64>` of 1–64 distinct nonzero Magic2 identifiers. pqIK3 offers up to 64; a
+Noise IK connect with more than 32 fails (`ConnectFailed`, `InvalidAddress`) rather
+than truncating the list. For a Cursus endpoint,
 use `vec![stp::MAGIC2_APP_CURSUS]` (`0xeb4cb1b1136a9855`). The default remains
 Crosslink only. The responder selects the first client-offered ID it supports;
 no intersection or an unoffered selection fails the handshake. `Connected.magic2`
@@ -255,6 +257,11 @@ This policy does **not** reduce an already excessive target to CPU capacity.
 ## Compatibility
 
 Both peers must run this protocol: unknown handshake selectors are rejected.
+
+Version 10.0.0 widened the pqIK3 client application offer from 32 to 64 IDs
+(513-byte offer, 12980-byte ClientHello body; same selector, same 30 fragments).
+This is a flag day for pqIK3: a pre-10.0.0 pqIK3 peer cannot handshake with a
+10.0.0 one (the attempt times out). Noise IK is unchanged and interoperates.
 
 Version 9.0.0 removed the developer plaintext mode (a breaking API and protocol
 change): `CONNECT_MAGIC1_PLAIN_TEXT`, plaintext identities, plaintext hellos and

@@ -85,7 +85,11 @@ and choice are thus bound to the authenticated handshake transcript. There is
 magic1 fixes the complete wire interpretation, not a negotiable set of local limits.
 
 Client application offer (Magic2): one-byte count (1..32), then 32 little-endian
-u64 application IDs; unused IDs MUST be zero. This is exactly **257 bytes**. The
+u64 application IDs; unused IDs MUST be zero. This is exactly **257 bytes** under
+Noise IK. (pqIK3 uses the same layout with 64 slots: count 1..64, **513 bytes**;
+see its section.) A configured list may hold up to 64 IDs; a Noise IK initiator
+whose list has more than 32 fails its connect (`ConnectFailed` with
+`InvalidAddress`) and never truncates the list. The
 server chooses the first offered ID it supports, preserving client order, or
 rejects the offer if none is supported. Applications configure an owned ordered
 list through `NetworkThreadOptions.application_protocols`. The compatibility
@@ -430,7 +434,12 @@ wire receipts. Accepting a send into a ring never promises peer delivery.
 
 ## pqIK3 post-quantum handshake
 
-This section is normative for selector `0x50c19a1dbb89`. Design rationale,
+This section is normative for selector `0x50c19a1dbb89`. Since 10.0.0 the pqIK3
+client application offer has 64 slots (513 bytes, ClientHello body 12980 bytes);
+the selector and protocol name did not change. This is a **flag day**: a pqIK3 peer
+from before 10.0.0 (257-byte offer, 12724-byte body) and a 10.0.0 peer cannot
+complete a handshake. The responder's AEAD or length check fails, no wire error is
+sent and the initiator times out. Noise IK is unaffected. Design rationale,
 loss/latency figures and the security comparison with Noise IK are in
 [docs/PQ_HANDSHAKE.md](docs/PQ_HANDSHAKE.md); where the two differ, this
 section describes what ships.
@@ -507,8 +516,8 @@ requested `id`; 38..448 zero.
 
 **ClientHello** fragment i (448 bytes): 0..6 selector `magic1 + 2i`; 6..14
 `hs_id`; 14..448 slice i (434 bytes) of the 13020-byte padded body. The body is
-pqIK3 message 1 (12724 bytes) followed by 296 zero bytes; fragment 29 carries
-138 body bytes. `hs_id` is 8 random bytes chosen per handshake attempt and fixed
+pqIK3 message 1 (12980 bytes) followed by 40 zero bytes; fragment 29 carries
+394 body bytes. `hs_id` is 8 random bytes chosen per handshake attempt and fixed
 across all copies and retransmissions of that attempt.
 
 **ServerHello** fragment i (448 bytes): 0..6 reply prefix with code i; 6..14 the
@@ -526,7 +535,7 @@ Message 1 (ClientHello body):
 | 3457..4545 | `skem_L`: ML-KEM ciphertext to the responder's static `ek` |
 | 4545..8978 | `skem_H`: HQC ciphertext to the responder's static HQC key |
 | 8978..12451 | encrypted initiator blob (3457 + 16-byte tag) |
-| 12451..12724 | encrypted client application offer (257 + 16) |
+| 12451..12980 | encrypted client application offer (513 + 16) |
 
 Message 2 (ServerHello body):
 
@@ -539,8 +548,14 @@ Message 2 (ServerHello body):
 | 6641..11074 | `skem_H`: HQC ciphertext to the initiator's static HQC key |
 | 11074..11098 | encrypted server choice (8 + 16) |
 
-The offer and choice are the Noise IK payloads above, byte for byte (257-byte
-offer, 8-byte little-endian chosen magic2), with the same validation.
+The offer has the Noise IK layout above widened to 64 slots: a one-byte count
+(1..64), then 64 little-endian u64 IDs, unused slots zero, exactly **513 bytes**.
+The choice is the Noise IK payload byte for byte (8-byte little-endian chosen
+magic2). Validation is the Noise IK rule with 64 in place of 32: zero or >64
+counts, zero or duplicate active IDs, nonzero unused slots and wrong lengths are
+rejected; the responder picks the first offered ID it supports, in client order;
+the initiator rejects a choice it did not offer. An initiator offers its whole
+configured list (1..64 IDs).
 
 ### Transcript and key derivation
 
@@ -694,7 +709,7 @@ confirmation, lifetime and state table above apply unchanged, with "ClientHello"
 and "ServerHello" meaning the whole reassembled messages (this implementation:
 responder state expires 15 s after creation, client attempts 30 s).
 
-The responder computes `BLAKE3(message 1)` over the 12724-byte body. A
+The responder computes `BLAKE3(message 1)` over the 12980-byte body. A
 ClientHello whose digest equals one an association or replacement candidate was
 established from is never processed again: if that answer is still unconfirmed
 the saved ServerHello flight is resent for the new reassembly entry, otherwise

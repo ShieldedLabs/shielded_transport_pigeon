@@ -92,7 +92,7 @@ pre-message:  <- MixHash(id_R)                         responder identity hash
    skem_H   (c,k) = HQC.Encaps(rs.hqc);      send c (4433); MixHash(c); MixKey(k)
    s        EncryptAndHash(blob_I)           (3457 + 16)
    ss       MixKey(DH(s.x25519, rs.x25519))
-   payload  EncryptAndHash(offer)            (257 + 16)
+   payload  EncryptAndHash(offer)            (513 + 16)
 
 <- e        send re.x25519 (32); MixHash
    ee       MixKey(DH(re, e.x25519))
@@ -148,7 +148,13 @@ zero-padded where its content is shorter. The first client message is an
 ordinary STP packet at the mandatory initial TU of 175 bytes (PROTOCOL.md). Probing has found a path that carried only 512 B, so
 1200 B would fail outright. After the handshake, normal TU probing takes over.
 
-ClientHello body (after the selector) is 12724 B; ServerHello body is 11098 B.
+ClientHello body (after the selector) is 12980 B; ServerHello body is 11098 B.
+The offer is a count byte (1..64) and 64 little-endian u64 application-ID slots,
+513 B (Noise IK keeps its 257-byte, 32-slot offer). Before 10.0.0 the pqIK3 offer
+had 32 slots and the body was 12724 B; selector and protocol name are unchanged,
+so this is a flag day: a pre-10.0.0 pqIK3 peer and a 10.0.0 peer cannot complete
+a handshake (the responder's AEAD/length check fails silently and the initiator
+times out).
 Each is zero-padded and split into fixed 434-byte slices, never IP-fragmented.
 Because the sizes are fixed, the fragment counts are fixed (30 and 26), and the
 **fragment index is carried in the six-byte selector / reply prefix** instead of
@@ -222,7 +228,7 @@ KeyFetchRequest and the first client message (1 and 5) are sent once.
 
 ClientHello body: `e.x25519` 0..32, `e.mlkem_ek` 32..1216, `e.hqc_pk`
 1216..3457, ML-KEM ct 3457..4545, HQC ct 4545..8978, encrypted `blob_I`
-8978..12451, encrypted offer 12451..12724, zero padding 12724..13020 (outside
+8978..12451, encrypted offer 12451..12980, zero padding 12980..13020 (outside
 the Noise message). ServerHello body: `re` 0..32, ML-KEM ekem ct 32..1120, HQC
 ekem ct 1120..5553, ML-KEM skem ct 5553..6641, HQC skem ct 6641..11074,
 encrypted choice 11074..11098, zero padding 11098..11284.
@@ -314,6 +320,9 @@ Flight body sizes (bytes) by HQC level and use of HQC:
 | A. HQC in both statics, not ephemeral | 17301 / 11210 | 10483 / 6665 |
 | B. A without HQC initiator auth | 17301 / 2232 | 10483 / 2232 |
 | C. A plus ephemeral HQC (triplet forward secrecy) | 21815 / 20188 | **12724 / 11098 (chosen)** |
+
+These sizes were compared with the original 32-slot (257-byte) offer. Since
+10.0.0 the offer has 64 slots and the chosen msg 1 is 12980 B (still 30 slices).
 
 2. **Initiator authentication uses the full triplet.** Dropping HQC from it
    would save ~4.4 KB in msg 2 but leave initiator authentication on X25519 +

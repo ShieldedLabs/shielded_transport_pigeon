@@ -36,7 +36,7 @@ pub type PeerId = [u8; ID_LEN];
 /// Selector / reply prefix ‖ hs_id.
 pub const HELLO_HEADER_LEN: usize = SELECTOR_LEN + HS_ID_LEN;
 pub const HELLO_SLICE_LEN: usize = PQ_DATAGRAM_SIZE - HELLO_HEADER_LEN;
-pub const CLIENT_HELLO_BODY_LEN: usize = 12724;
+pub const CLIENT_HELLO_BODY_LEN: usize = 12980;
 pub const CLIENT_HELLO_FRAGMENTS: usize = 30;
 pub const CLIENT_HELLO_PADDED_LEN: usize = CLIENT_HELLO_FRAGMENTS * HELLO_SLICE_LEN;
 pub const SERVER_HELLO_BODY_LEN: usize = 11098;
@@ -64,6 +64,9 @@ const _: () = {
     assert!(HELLO_SLICE_LEN == 434);
     assert!(CLIENT_HELLO_PADDED_LEN == 13020);
     assert!(SERVER_HELLO_PADDED_LEN == 11284);
+    // The 513-byte (64-slot) offer still fits 30 fragments: 40 bytes of padding.
+    assert!(CLIENT_HELLO_BODY_LEN == crate::pq3::MSG1_LEN);
+    assert!(CLIENT_HELLO_PADDED_LEN - CLIENT_HELLO_BODY_LEN == 40);
     assert!(CLIENT_HELLO_BODY_LEN <= CLIENT_HELLO_PADDED_LEN);
     assert!(CLIENT_HELLO_BODY_LEN > CLIENT_HELLO_PADDED_LEN - HELLO_SLICE_LEN);
     assert!(SERVER_HELLO_BODY_LEN <= SERVER_HELLO_PADDED_LEN);
