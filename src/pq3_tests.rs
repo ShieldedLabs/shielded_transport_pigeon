@@ -114,7 +114,8 @@ fn transport_ct(from: &Established, to: &Established, text: &[u8]) -> Vec<u8> {
 #[test]
 fn pq3_sizes() {
     assert_eq!(BLOB_LEN, 3457);
-    assert_eq!(MSG1_LEN, 12724);
+    assert_eq!(MSG1_LEN, 12980);
+    assert_eq!(OFFER_LEN, 513);
     assert_eq!(MSG2_LEN, 11098);
     assert_eq!(msg1::BLOB, 32 + 1184 + 2241 + 1088 + 4433);
     assert_eq!(msg2::CHOICE, 32 + 2 * (1088 + 4433));
@@ -506,5 +507,37 @@ fn pq3_timing() {
         us(r2),
         us(w1 + r1 + w2 + r2),
         us(t.elapsed().as_secs_f64())
+    );
+}
+
+/// Flag day (docs/PQ_HANDSHAKE.md §3.3): a pre-offer64 ClientHello (257-byte offer,
+/// 12724-byte body) is not accepted, neither at its own length nor zero-padded to the
+/// current 12980-byte body as the 30-fragment reassembly delivers it.
+#[test]
+fn pq3_rejects_pre_offer64_client_hello() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/pq3_pre_offer64_hello.txt"
+    ))
+    .unwrap();
+    let get = |name: &str| {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("{name} = ")))
+            .unwrap();
+        unhex(&line[name.len() + 3..])
+    };
+    let r = IdentityKeyPair::from_seed(get("responder_seed")[..].try_into().unwrap());
+    let old = get("message_1");
+    assert_eq!(old.len(), 12724);
+    assert_eq!(
+        Responder::read_message_1(&r, &old).err(),
+        Some(Error::Input)
+    );
+    let mut padded = old.clone();
+    padded.resize(MSG1_LEN, 0);
+    assert_eq!(
+        Responder::read_message_1(&r, &padded).err(),
+        Some(Error::Decrypt)
     );
 }

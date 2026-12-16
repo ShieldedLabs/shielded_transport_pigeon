@@ -64,7 +64,8 @@ pub const ID_LEN: usize = 32;
 /// Identity secret seed: x25519 secret (32) ‖ ML-KEM `d‖z` (64) ‖ HQC seed (32).
 pub const IDENTITY_SEED_LEN: usize = X25519_LEN + MLKEM_SEED_LEN + HQC_SEED_LEN;
 /// Handshake payloads (§3.3): the offer in message 1, the choice in message 2.
-pub const OFFER_LEN: usize = 257;
+/// Offer: count byte + 64 LE u64 application-ID slots.
+pub const OFFER_LEN: usize = 513;
 pub const CHOICE_LEN: usize = 8;
 pub const HASHLEN: usize = 32;
 const BLOCKLEN: usize = 64;
@@ -98,7 +99,7 @@ pub mod msg2 {
 
 pub const MSG1_LEN: usize = msg1::LEN;
 pub const MSG2_LEN: usize = msg2::LEN;
-const _: () = assert!(BLOB_LEN == 3457 && MSG1_LEN == 12724 && MSG2_LEN == 11098);
+const _: () = assert!(BLOB_LEN == 3457 && MSG1_LEN == 12980 && MSG2_LEN == 11098);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -670,7 +671,7 @@ impl core::fmt::Debug for Initiator {
 }
 
 impl Initiator {
-    /// Writes message 1 (ClientHello body, 12724 B) to `out` with fresh
+    /// Writes message 1 (ClientHello body, 12980 B) to `out` with fresh
     /// ephemeral keys from `rng`, and returns the state that reads message 2.
     pub fn write_message_1(
         local: Arc<IdentityKeyPair>,
@@ -829,7 +830,7 @@ impl core::fmt::Debug for Responder {
 }
 
 impl Responder {
-    /// Reads message 1 (ClientHello body, exactly 12724 B) with the local
+    /// Reads message 1 (ClientHello body, exactly 12980 B) with the local
     /// identity. Errors leave nothing behind.
     pub fn read_message_1(local: &IdentityKeyPair, message: &[u8]) -> Result<Self, Error> {
         let message: &[u8; MSG1_LEN] = message.try_into().map_err(|_| Error::Input)?;

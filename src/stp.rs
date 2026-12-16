@@ -35,15 +35,26 @@ pub fn crypto_string_from_connect_magic1(magic: u64) -> Option<&'static str> {
     }
 }
 pub const PROTOCOL_VERSION: u16 = 6;
-pub const MAX_APPLICATION_PROTOCOLS: usize = 32;
-pub const MAGIC2_BLOCK_SIZE: usize = 1 + MAX_APPLICATION_PROTOCOLS * 8;
+/// Most application IDs a configured list may hold (the pqIK3 offer's slot count).
+pub const MAX_APPLICATION_PROTOCOLS: usize = PQ_MAX_APPLICATION_PROTOCOLS;
+/// Noise IK offer slots. An IK initiator with a longer list fails its connect.
+pub const IK_MAX_APPLICATION_PROTOCOLS: usize = 32;
+/// pqIK3 offer slots (docs/PQ_HANDSHAKE.md §3.3).
+pub const PQ_MAX_APPLICATION_PROTOCOLS: usize = 64;
+/// Noise IK magic2 offer: count byte + 32 LE u64 slots = 257 bytes.
+pub const MAGIC2_BLOCK_SIZE: usize = 1 + IK_MAX_APPLICATION_PROTOCOLS * 8;
+/// pqIK3 magic2 offer: count byte + 64 LE u64 slots = 513 bytes.
+pub const PQ_MAGIC2_BLOCK_SIZE: usize = 1 + PQ_MAX_APPLICATION_PROTOCOLS * 8;
+const _: () = assert!(MAGIC2_BLOCK_SIZE == 257);
+const _: () = assert!(PQ_MAGIC2_BLOCK_SIZE == 513 && PQ_MAGIC2_BLOCK_SIZE == crate::pq3::OFFER_LEN);
 const SERVER_HELLO_PAYLOAD_LEN: usize = 8;
 pub const MAGIC2_APP_CROSSLINK: u64 = 0x8944_4182_b302_528e;
 /// Cursus application discriminator. Generic STP still defaults to Crosslink.
 pub const MAGIC2_APP_CURSUS: u64 = 0xeb4c_b1b1_136a_9855;
 const DEFAULT_APPLICATION_PROTOCOLS: &[u64] = &[MAGIC2_APP_CROSSLINK];
-/// An application list must have 1..=32 distinct, nonzero IDs. Zero remains the
-/// invalid/unnegotiated discriminator; unused wire slots are also zero.
+/// An application list must have 1..=64 distinct, nonzero IDs. Zero remains the
+/// invalid/unnegotiated discriminator; unused wire slots are also zero. A Noise IK
+/// initiator additionally needs at most 32 (`IK_MAX_APPLICATION_PROTOCOLS`).
 pub fn validate_application_protocols(protocols: &[u64]) -> bool {
     (1..=MAX_APPLICATION_PROTOCOLS).contains(&protocols.len())
         && protocols
@@ -51,37 +62,55 @@ pub fn validate_application_protocols(protocols: &[u64]) -> bool {
             .enumerate()
             .all(|(i, id)| *id != 0 && !protocols[..i].contains(id))
 }
-/// Build the fixed-size offer in client preference order. Panics on invalid config.
-pub fn build_magic2_client_block_with_protocols(protocols: &[u64]) -> [u8; MAGIC2_BLOCK_SIZE] {
-    assert!(
-        validate_application_protocols(protocols),
-        "application_protocols must contain 1..=32 distinct nonzero IDs"
-    );
-    let mut block = [0u8; MAGIC2_BLOCK_SIZE];
+/// Fixed-size offer of `(B - 1) / 8` slots in client preference order, or None when
+/// the list is invalid or does not fit.
+fn build_magic2_offer<const B: usize>(protocols: &[u64]) -> Option<[u8; B]> {
+    if !validate_application_protocols(protocols) || protocols.len() > (B - 1) / 8 {
+        return None;
+    }
+    let mut block = [0u8; B];
     block[0] = protocols.len() as u8;
     for (slot, id) in block[1..].chunks_exact_mut(8).zip(protocols) {
         store_u64(slot, *id);
     }
-    block
+    Some(block)
 }
-/// Legacy Crosslink-only offer; pumps use their owned application configuration.
+/// Build the Noise IK 257-byte offer in client preference order. Panics on an invalid
+/// list or more than 32 IDs (never truncates).
+pub fn build_magic2_client_block_with_protocols(protocols: &[u64]) -> [u8; MAGIC2_BLOCK_SIZE] {
+    build_magic2_offer(protocols)
+        .expect("Noise IK application_protocols must contain 1..=32 distinct nonzero IDs")
+}
 pub fn build_magic2_client_block() -> [u8; MAGIC2_BLOCK_SIZE] {
     build_magic2_client_block_with_protocols(DEFAULT_APPLICATION_PROTOCOLS)
 }
-/// Choose the first client-offered ID supported locally, never server order.
-/// Invalid configuration or malformed offers (including duplicates) are rejected.
-pub fn negotiate_magic2_with_protocols(client_block: &[u8], protocols: &[u64]) -> Option<u64> {
-    if client_block.len() != MAGIC2_BLOCK_SIZE || !validate_application_protocols(protocols) {
+/// Build the pqIK3 513-byte offer in client preference order. Panics on an invalid list.
+pub fn build_pq_magic2_client_block_with_protocols(
+    protocols: &[u64],
+) -> [u8; PQ_MAGIC2_BLOCK_SIZE] {
+    build_magic2_offer(protocols)
+        .expect("application_protocols must contain 1..=64 distinct nonzero IDs")
+}
+/// Shared offer check for `slots` slots: count 1..=slots, offered IDs nonzero and
+/// distinct, unused slots zero. Returns the first offered ID supported locally.
+fn negotiate_magic2_offer(
+    client_block: &[u8],
+    slots: usize,
+    protocols: &[u64],
+) -> Option<u64> {
+    if client_block.len() != 1 + slots * 8 || !validate_application_protocols(protocols) {
         return None;
     }
     let count = client_block[0] as usize;
-    if count == 0 || count > MAX_APPLICATION_PROTOCOLS {
+    if count == 0 || count > slots {
         return None;
     }
-    let mut offered = [0u64; MAX_APPLICATION_PROTOCOLS];
+    let mut offered = [0u64; PQ_MAX_APPLICATION_PROTOCOLS];
     for (i, slot) in client_block[1..].chunks_exact(8).enumerate() {
-        offered[i] = load_u64(slot);
-        if i >= count && offered[i] != 0 {
+        let id = load_u64(slot);
+        if i < count {
+            offered[i] = id;
+        } else if id != 0 {
             return None;
         }
     }
@@ -92,6 +121,15 @@ pub fn negotiate_magic2_with_protocols(client_block: &[u8], protocols: &[u64]) -
         .iter()
         .copied()
         .find(|id| protocols.contains(id))
+}
+/// Noise IK: choose the first client-offered ID supported locally, never server order.
+/// Invalid configuration or malformed offers (including duplicates) are rejected.
+pub fn negotiate_magic2_with_protocols(client_block: &[u8], protocols: &[u64]) -> Option<u64> {
+    negotiate_magic2_offer(client_block, IK_MAX_APPLICATION_PROTOCOLS, protocols)
+}
+/// pqIK3: the same rules over the 513-byte, 64-slot offer.
+pub fn negotiate_pq_magic2_with_protocols(client_block: &[u8], protocols: &[u64]) -> Option<u64> {
+    negotiate_magic2_offer(client_block, PQ_MAX_APPLICATION_PROTOCOLS, protocols)
 }
 pub fn negotiate_magic2(client_block: &[u8]) -> Option<u64> {
     negotiate_magic2_with_protocols(client_block, DEFAULT_APPLICATION_PROTOCOLS)
@@ -5745,7 +5783,7 @@ fn service_pq_migration(
             return PqMigrationService::Idle;
         }
         migration.due_ns = now.saturating_add(interval_ns);
-        let offer = build_magic2_client_block_with_protocols(&[magic2]);
+        let offer = build_pq_magic2_client_block_with_protocols(&[magic2]);
         let mut body = Box::new([0u8; crate::pq_wire::CLIENT_HELLO_BODY_LEN]);
         let mut rng = crate::random::rng();
         let initiator = crate::pq3::Initiator::write_message_1(
@@ -7455,7 +7493,6 @@ fn connect_to_endpoint_with_protocols(
     application_protocols: &[u64],
     my_static: Option<&noise::StaticKey>,
 ) {
-    let magic2_block = build_magic2_client_block_with_protocols(application_protocols);
     if my_connect_keypair.magic1 == CONNECT_MAGIC1_PQ3
         && (endpoint.key.len() != crate::pq_wire::ID_LEN || my_connect_keypair.pq.is_none())
     {
@@ -7465,7 +7502,9 @@ fn connect_to_endpoint_with_protocols(
     if my_connect_keypair.magic1 != CONNECT_MAGIC1_PQ3
         && (crypto_string_from_connect_magic1(my_connect_keypair.magic1).is_none()
             || endpoint.key.len() != 32
-            || my_connect_keypair.private.len() != 32)
+            || my_connect_keypair.private.len() != 32
+            // The IK offer has 32 slots: a longer list fails, never truncates.
+            || application_protocols.len() > IK_MAX_APPLICATION_PROTOCOLS)
     {
         return;
     }
@@ -7481,6 +7520,7 @@ fn connect_to_endpoint_with_protocols(
             wake_ns: 0,
         }))
     } else {
+        let magic2_block = build_magic2_client_block_with_protocols(application_protocols);
         let mut hello_packet_payload = vec![0u8; 1024];
         store_u48(&mut hello_packet_payload[0..6], my_connect_keypair.magic1);
         // A listening identity's static key carries its public half derived once (ListenTable);
@@ -7728,9 +7768,10 @@ fn pq_client_hello(
         return;
     };
     let peer_id = *responder.peer().id();
-    // Same offer/choice semantics as IK's magic2 block: the 257-byte offer is the IK
-    // client block, the 8-byte choice the little-endian chosen magic2.
-    let Some(chosen_magic2) = negotiate_magic2_with_protocols(responder.offer(), application_protocols)
+    // Same offer/choice semantics as IK's magic2 block, over 64 slots: the 513-byte
+    // offer, the 8-byte choice the little-endian chosen magic2.
+    let Some(chosen_magic2) =
+        negotiate_pq_magic2_with_protocols(responder.offer(), application_protocols)
     else {
         pq_pump.responder.reject(&flight);
         return;
@@ -7930,7 +7971,7 @@ fn service_pq_initiator(
             }
         };
         // Keys known: build the ClientHello and start its flight (§3.2).
-        let offer = build_magic2_client_block_with_protocols(application_protocols);
+        let offer = build_pq_magic2_client_block_with_protocols(application_protocols);
         let mut rng = crate::random::rng();
         let mut body = Box::new([0u8; crate::pq_wire::CLIENT_HELLO_BODY_LEN]);
         let initiator =
@@ -9427,7 +9468,9 @@ pub(crate) struct CongestionPolicy {
 #[derive(Debug, Clone)]
 pub struct NetworkThreadOptions {
     /// Owned application IDs in client preference order, also the responder's
-    /// supported set. Must contain 1..=32 distinct nonzero IDs. Defaults to Crosslink.
+    /// supported set. Must contain 1..=64 distinct nonzero IDs; a Noise IK
+    /// connect with more than 32 fails (ConnectFailed InvalidAddress); pqIK3 offers
+    /// up to 64. Defaults to Crosslink.
     /// Captured at construction and retained across replacements/source refreshes.
     pub application_protocols: Vec<u64>,
     /// The only startup option: advisory network bytes/s (including 48 B
@@ -9499,7 +9542,7 @@ pub(crate) fn new_reference_pump_with_options(
 ) -> (Pump, Endpoint) {
     assert!(
         validate_application_protocols(&options.application_protocols),
-        "application_protocols must contain 1..=32 distinct nonzero IDs"
+        "application_protocols must contain 1..=64 distinct nonzero IDs"
     );
     let application_protocols = options.application_protocols;
     let expected_send_bytes_per_second = options.expected_send_bytes_per_second;
@@ -15325,5 +15368,46 @@ mod tests {
         r.scheduled_probe_sent(2_000_000_000, second, false);
         assert_eq!(r.probe_size(1452), first);
         assert!([first, second].contains(&MIN_TU));
+    }
+    #[test]
+    fn magic2_pq_offer_has_64_slots_ik_keeps_32() {
+        let ids: Vec<u64> = (1..=65).map(|i| 0x1000 + i).collect();
+        // pqIK3: 513 bytes, count 64 accepted, the last slot is the 64th ID.
+        let pq = build_pq_magic2_client_block_with_protocols(&ids[..64]);
+        assert_eq!(pq.len(), 513);
+        assert_eq!(pq[0], 64);
+        assert_eq!(load_u64(&pq[505..513]), ids[63]);
+        assert_eq!(negotiate_pq_magic2_with_protocols(&pq, &[ids[63]]), Some(ids[63]));
+        // Client order wins over server order.
+        assert_eq!(negotiate_pq_magic2_with_protocols(&pq, &[ids[40], ids[2]]), Some(ids[2]));
+        assert!(validate_application_protocols(&ids[..64]));
+        assert!(!validate_application_protocols(&ids[..65]));
+        // Count 65 rejected (and 0).
+        let mut bad = pq;
+        bad[0] = 65;
+        assert_eq!(negotiate_pq_magic2_with_protocols(&bad, &ids[..1]), None);
+        bad[0] = 0;
+        assert_eq!(negotiate_pq_magic2_with_protocols(&bad, &ids[..1]), None);
+        // Nonzero unused slot rejected.
+        let mut short = build_pq_magic2_client_block_with_protocols(&ids[..33]);
+        assert_eq!(negotiate_pq_magic2_with_protocols(&short, &ids[..1]), Some(ids[0]));
+        short[1 + 63 * 8] = 1;
+        assert_eq!(negotiate_pq_magic2_with_protocols(&short, &ids[..1]), None);
+        // Wrong length: a 257-byte (IK / pre-change) offer is not a pqIK3 offer.
+        let ik = build_magic2_client_block_with_protocols(&ids[..32]);
+        assert_eq!(ik.len(), 257);
+        assert_eq!(negotiate_pq_magic2_with_protocols(&ik, &ids[..1]), None);
+        assert_eq!(negotiate_magic2_with_protocols(&pq, &ids[..1]), None);
+        // IK: count 32 accepted, 33 rejected; nonzero unused slot rejected.
+        assert_eq!(negotiate_magic2_with_protocols(&ik, &[ids[31]]), Some(ids[31]));
+        let mut ik33 = ik;
+        ik33[0] = 33;
+        assert_eq!(negotiate_magic2_with_protocols(&ik33, &ids[..1]), None);
+        let mut ik_tail = build_magic2_client_block_with_protocols(&ids[..1]);
+        ik_tail[256] = 1;
+        assert_eq!(negotiate_magic2_with_protocols(&ik_tail, &ids[..1]), None);
+        // The IK builder never truncates a 33-ID list.
+        assert!(std::panic::catch_unwind(|| build_magic2_client_block_with_protocols(&ids[..33])).is_err());
+        assert!(build_magic2_offer::<MAGIC2_BLOCK_SIZE>(&ids[..33]).is_none());
     }
 }

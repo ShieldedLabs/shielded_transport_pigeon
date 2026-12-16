@@ -135,12 +135,12 @@ fn client_hello_round_trip_and_rejects() {
         long.push(0);
         assert_eq!(decode_client_hello_fragment(&long), None);
     }
-    // Last fragment: 138 body bytes, rest padding that must be zero.
+    // Last fragment: 394 body bytes (12980 - 29 * 434), rest padding that must be zero.
     let mut bad = ds[29];
-    bad[14 + 138] = 1;
+    bad[14 + 394] = 1;
     assert_eq!(decode_client_hello_fragment(&bad), None);
     let mut ok = ds[29];
-    ok[14 + 137] ^= 1;
+    ok[14 + 393] ^= 1;
     assert!(decode_client_hello_fragment(&ok).is_some());
     let mut kf = ds[0];
     kf[0] = 0xc5;

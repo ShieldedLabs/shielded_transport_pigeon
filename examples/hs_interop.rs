@@ -5,27 +5,41 @@
 //!   hs_interop connect ADDRESS N SIZE [--clients C] [--no-echo]
 //!       C endpoints (default 1) connect to ADDRESS at once; each sends N messages of SIZE bytes and,
 //!       unless --no-echo, waits for each echo and checks it. Prints `OK clients=C connect_max_ms=..`.
-//! HS_APP=cursus|crosslink|brevis-cursus offers just that application protocol (default: both).
+//! HS_APP=cursus|crosslink|brevis-cursus offers just that application protocol (default: both);
+//! HS_APP=ID,ID,... (hex u64, optional 0x) sets the ordered list itself, 1..64 IDs
+//! (pqIK3 offers up to 64; a Noise IK connect with more than 32 fails InvalidAddress).
+//! HS_MAGIC1=pq makes `serve` listen with a pqIK3 identity (default Noise IK); `connect`
+//! uses the target address's magic1. Both print the negotiated magic2 as `magic2 0x..`.
 //! ADDRESS is `[ip]:port:magic1:key`, or a Brevis stp_sink line `cursus:IP:PORT:MAGIC1:KEY/`.
 use shielded_transport_pigeon::{pump::Event, pump::port::lockfree::*, stp::*};
 use std::time::{Duration, Instant};
 
-fn endpoint(port: u16) -> (Pump, LockfreeEndpoint, IdentityKeyPair) {
-    let key =
-        new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
+fn application_protocols() -> Vec<u64> {
+    match std::env::var("HS_APP").as_deref() {
+        Ok("cursus") => vec![MAGIC2_APP_CURSUS],
+        Ok("crosslink") => vec![MAGIC2_APP_CROSSLINK],
+        // Brevis transport_stp's Cursus application id (stp_sink requires it).
+        Ok("brevis-cursus") => vec![0xD664_7F91_5C39_4A7C],
+        Ok(list) if !list.is_empty() => list
+            .split(',')
+            .map(|id| {
+                let id = id.trim();
+                u64::from_str_radix(id.strip_prefix("0x").unwrap_or(id), 16).expect("HS_APP hex ID")
+            })
+            .collect(),
+        _ => vec![MAGIC2_APP_CURSUS, MAGIC2_APP_CROSSLINK],
+    }
+}
+
+fn endpoint(port: u16, magic1: u64) -> (Pump, LockfreeEndpoint, IdentityKeyPair) {
+    let key = new_keypair_from_connect_magic1(magic1).unwrap();
     let (pump, mut endpoint) = new_pump_with_options(
         port,
         None,
         (1_000_000, 32 << 20, 32 << 20),
         4 << 20,
         NetworkThreadOptions {
-            application_protocols: match std::env::var("HS_APP").as_deref() {
-                Ok("cursus") => vec![MAGIC2_APP_CURSUS],
-                Ok("crosslink") => vec![MAGIC2_APP_CROSSLINK],
-                // Brevis transport_stp's Cursus application id (stp_sink requires it).
-                Ok("brevis-cursus") => vec![0xD664_7F91_5C39_4A7C],
-                _ => vec![MAGIC2_APP_CURSUS, MAGIC2_APP_CROSSLINK],
-            },
+            application_protocols: application_protocols(),
             ..Default::default()
         },
     );
@@ -64,7 +78,11 @@ fn main() {
         Some("serve") => {
             let port: u16 = args[1].parse().unwrap();
             let seconds: u64 = args[2].parse().unwrap();
-            let (pump, mut ep, key) = endpoint(port);
+            let magic1 = match std::env::var("HS_MAGIC1").as_deref() {
+                Ok("pq") => CONNECT_MAGIC1_PQ3,
+                _ => CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b,
+            };
+            let (pump, mut ep, key) = endpoint(port, magic1);
             let address = STPAddress::from(std::net::Ipv6Addr::LOCALHOST, port, &key);
             println!("address {address:?}");
             let hex: String = address.key.iter().map(|b| format!("{b:02x}")).collect();
@@ -74,7 +92,10 @@ fn main() {
             let (mut connected, mut messages) = (0u64, 0u64);
             while Instant::now() < end {
                 match ep.try_recv() {
-                    Some(Event::Connected { .. }) => connected += 1,
+                    Some(Event::Connected { magic2, .. }) => {
+                        connected += 1;
+                        println!("magic2 {magic2:#018x}");
+                    }
                     Some(Event::Message { peer, mut data }) => {
                         messages += 1;
                         while !ep.try_send(peer, 0, Dscp::BestEffort, &mut data) {
@@ -103,7 +124,7 @@ fn main() {
             let mut keys = Vec::new();
             let mut workers = Vec::new();
             for _ in 0..clients {
-                let (pump, ep, key) = endpoint(0);
+                let (pump, ep, key) = endpoint(0, target.magic1);
                 workers.push(run(pump, stop.clone()));
                 eps.push(ep);
                 keys.push(key);
@@ -118,8 +139,13 @@ fn main() {
                 assert!(Instant::now() < deadline, "connect timed out");
                 for (i, ep) in eps.iter_mut().enumerate() {
                     while let Some(event) = ep.try_recv() {
-                        if let Event::Connected { .. } = event {
-                            connect_ms[i] = Some(start.elapsed().as_secs_f64() * 1e3);
+                        match event {
+                            Event::Connected { magic2, .. } => {
+                                connect_ms[i] = Some(start.elapsed().as_secs_f64() * 1e3);
+                                println!("magic2 {magic2:#018x}");
+                            }
+                            Event::ConnectFailed { reason, .. } => panic!("connect failed: {reason:?}"),
+                            _ => {}
                         }
                     }
                 }

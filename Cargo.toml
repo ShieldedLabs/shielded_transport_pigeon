@@ -1,6 +1,6 @@
 [package]
 name = "shielded_transport_pigeon"
-version = "9.0.1"
+version = "10.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ShieldedLabs/shielded_transport_pigeon"

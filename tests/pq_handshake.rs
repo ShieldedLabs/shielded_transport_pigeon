@@ -115,6 +115,49 @@ fn simultaneous_initiation_resolves_to_one_association() {
     assert!(p.tx.try_recv().is_none() && p.rx.try_recv().is_none(), "no second association");
 }
 
+/// pqIK3 offers all 64 configured IDs (513-byte offer); a responder supporting only the
+/// 64th picks it. The same 64-ID list makes a Noise IK connect fail (32-slot offer,
+/// never truncated) without disturbing the pump.
+#[test]
+fn pq_offers_64_ids_and_ik_refuses_more_than_32() {
+    let ids: Vec<u64> = (1..=64u64).map(|i| 0x5eed_0000_0000_0000 + i).collect();
+    let (rx_pq, rx_ik) = (pq_key(), ik_key());
+    let mut p = Pair::with_protocols(
+        0,
+        vec![pq_key(), ik_key()],
+        vec![rx_pq.clone(), rx_ik.clone()],
+        ids.clone(),
+        vec![ids[63]],
+    );
+    assert_eq!(p.connect(&rx_ik).unwrap_err(), ConnectFailure::InvalidAddress);
+    let (tx_peer, tx_hash) = p.connect(&rx_pq).expect("PQ connect with 64 offered IDs");
+    let (rx_peer, rx_hash) = p.rx_connected();
+    assert_eq!(tx_hash, rx_hash);
+    assert_eq!(p.tx_magic2, ids[63]);
+    assert_eq!(p.rx_magic2, ids[63]);
+    p.exchange(tx_peer, rx_peer, 6);
+}
+
+/// 33 configured IDs: the IK connect fails at once (config error path), 32 still connect.
+#[test]
+fn ik_connect_with_33_ids_fails() {
+    let ids: Vec<u64> = (1..=33u64).map(|i| 0x1d00 + i).collect();
+    let rx_ik = ik_key();
+    let mut p =
+        Pair::with_protocols(0, vec![ik_key()], vec![rx_ik.clone()], ids.clone(), vec![ids[31]]);
+    assert_eq!(p.connect(&rx_ik).unwrap_err(), ConnectFailure::InvalidAddress);
+    let rx_ik = ik_key();
+    let mut p = Pair::with_protocols(
+        0,
+        vec![ik_key()],
+        vec![rx_ik.clone()],
+        ids[..32].to_vec(),
+        vec![ids[31]],
+    );
+    p.connect(&rx_ik).expect("IK connect with 32 IDs");
+    assert_eq!(p.tx_magic2, ids[31]);
+}
+
 // ------------------------------------------------------------------ helpers
 fn pq_key() -> IdentityKeyPair {
     new_keypair_from_connect_magic1(CONNECT_MAGIC1_PQ3).unwrap()
@@ -189,6 +232,13 @@ fn free_port() -> u16 {
 }
 /// A pump listening with every key in `keys`.
 fn make_pump(port: u16, keys: &[IdentityKeyPair]) -> (Pump, LockfreeEndpoint) {
+    make_pump_with_protocols(port, keys, NetworkThreadOptions::default().application_protocols)
+}
+fn make_pump_with_protocols(
+    port: u16,
+    keys: &[IdentityKeyPair],
+    application_protocols: Vec<u64>,
+) -> (Pump, LockfreeEndpoint) {
     let (pump, mut ep) = new_pump_with_options(
         port,
         None,
@@ -196,6 +246,7 @@ fn make_pump(port: u16, keys: &[IdentityKeyPair]) -> (Pump, LockfreeEndpoint) {
         1 << 20,
         NetworkThreadOptions {
             rings: RingConfig { send: 1024, control: 256, receive: 4096 },
+            application_protocols,
             ..Default::default()
         },
     );
@@ -236,21 +287,43 @@ struct Pair {
     tx: LockfreeEndpoint,
     rx: LockfreeEndpoint,
     tx_keys: Vec<IdentityKeyPair>,
+    /// magic2 of the last Connected seen by `connect` / `rx_connected`.
+    tx_magic2: u64,
+    rx_magic2: u64,
     _tx_worker: Worker,
     _rx_worker: Worker,
     relay: Relay,
 }
 impl Pair {
     fn new(loss_ppm: u64, tx_keys: Vec<IdentityKeyPair>, rx_keys: Vec<IdentityKeyPair>) -> Self {
+        let default = NetworkThreadOptions::default().application_protocols;
+        Self::with_protocols(loss_ppm, tx_keys, rx_keys, default.clone(), default)
+    }
+    fn with_protocols(
+        loss_ppm: u64,
+        tx_keys: Vec<IdentityKeyPair>,
+        rx_keys: Vec<IdentityKeyPair>,
+        tx_protocols: Vec<u64>,
+        rx_protocols: Vec<u64>,
+    ) -> Self {
         let (tx_port, rx_port) = (free_port(), free_port());
         let a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
         let b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
-        let (rx_pump, rx) = make_pump(rx_port, &rx_keys);
+        let (rx_pump, rx) = make_pump_with_protocols(rx_port, &rx_keys, rx_protocols);
         let rx_worker = Worker::start(rx_pump, "rx-pump");
         let relay = Relay::start(loss_ppm, a, b);
-        let (tx_pump, tx) = make_pump(tx_port, &tx_keys);
+        let (tx_pump, tx) = make_pump_with_protocols(tx_port, &tx_keys, tx_protocols);
         let tx_worker = Worker::start(tx_pump, "tx-pump");
-        Pair { tx, rx, tx_keys, _tx_worker: tx_worker, _rx_worker: rx_worker, relay }
+        Pair {
+            tx,
+            rx,
+            tx_keys,
+            tx_magic2: 0,
+            rx_magic2: 0,
+            _tx_worker: tx_worker,
+            _rx_worker: rx_worker,
+            relay,
+        }
     }
     /// Connect tx to the rx identity `key` through the relay; wait for the outcome.
     fn connect(&mut self, key: &IdentityKeyPair) -> Result<(ConnectionKey, [u8; 64]), ConnectFailure> {
@@ -262,7 +335,10 @@ impl Pair {
         loop {
             while let Some(ev) = self.tx.try_recv() {
                 match ev {
-                    Event::Connected { peer, handshake_hash, .. } => return Ok((peer, handshake_hash)),
+                    Event::Connected { peer, handshake_hash, magic2, .. } => {
+                        self.tx_magic2 = magic2;
+                        return Ok((peer, handshake_hash));
+                    }
                     Event::ConnectFailed { reason, .. } => return Err(reason),
                     _ => {}
                 }
@@ -277,7 +353,10 @@ impl Pair {
         loop {
             while let Some(ev) = self.rx.try_recv() {
                 match ev {
-                    Event::Connected { peer, handshake_hash, .. } => return (peer, handshake_hash),
+                    Event::Connected { peer, handshake_hash, magic2, .. } => {
+                        self.rx_magic2 = magic2;
+                        return (peer, handshake_hash);
+                    }
                     Event::Message { .. } => panic!("data before Connected"),
                     _ => {}
                 }
