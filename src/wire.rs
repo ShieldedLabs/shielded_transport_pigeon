@@ -128,13 +128,6 @@ pub mod ack {
         last_ack_ns: Option<u64>,
         /// (page base, repeats left, fresh): fresh = receipts no ACK has carried yet.
         feedback_pages: std::collections::VecDeque<(u64, u8, bool)>,
-        /// Last arrival of a unique data packet (payload not starting with the probe
-        /// marker 0xff), ns; 0 = never. The pool window counts ACK-active connections by it.
-        pub last_data_ns: u64,
-        /// Set by the pump every service pass: the pump is pooled (two or more of its
-        /// connections data-active). While pooled each feedback page is reported once,
-        /// without the repeats (see `sent`).
-        pub pump_pooled: bool,
     }
     impl Default for AckReceiver {
         fn default() -> Self {
@@ -152,8 +145,6 @@ pub mod ack {
                 gap_since_ns: 0,
                 last_ack_ns: None,
                 feedback_pages: std::collections::VecDeque::new(),
-                last_data_ns: 0,
-                pump_pooled: false,
             }
         }
     }
@@ -326,9 +317,7 @@ pub mod ack {
             self.pending = 0;
             self.last_ack_ns = Some(now);
             if let Some((page, repeats, _)) = self.feedback_pages.pop_front() {
-                // While the pump is pooled a page is not repeated: the ACKs of many
-                // connections share the uplink with their data.
-                if repeats > 1 && !self.pump_pooled {
+                if repeats > 1 {
                     self.feedback_pages.push_back((page, repeats - 1, false));
                 }
             }
@@ -357,6 +346,30 @@ pub mod ack {
     }
     pub fn update_ce_count_bounded(previous: &mut u64, incoming: u64, sent: u64) -> bool {
         incoming <= sent && update_ce_count(previous, incoming)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Feedback pages go three times each, round-robin, one per ACK. There is no pooled
+        /// exception: the pool window never thins ACK feedback (decision of 2026-12-16).
+        #[test]
+        fn feedback_pages_repeat_three_times() {
+            let mut r = AckReceiver::default();
+            let mut timer = u64::MAX;
+            assert!(r.receive(5, 1_000_000, false, &mut timer));
+            assert!(r.receive(ACK_BITMAP_BITS + 5, 1_000_000, false, &mut timer));
+            let mut bases = vec![];
+            let mut now = 2_000_000;
+            while r.feedback_deadline(now) != u64::MAX {
+                bases.push(r.ack(now).receipt_base);
+                r.sent(now);
+                now += 1_000_000;
+            }
+            let p = ACK_BITMAP_BITS;
+            assert_eq!(bases, vec![0, p, 0, p, 0, p]);
+        }
     }
 }
 pub mod sequence {

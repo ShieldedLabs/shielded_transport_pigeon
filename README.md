@@ -206,7 +206,8 @@ if both are set the lower one applies. `try_set_rate_limits` replaces all four
 Independent of these caps and always on: while two or more connections of one
 pump send data at the same time, the pump runs one shared window over them (the
 pool window, see PROTOCOL.md), so together they keep the shared uplink queue short
-instead of each filling it as if alone, and their ACKs are spread out. A
+instead of each filling it as if alone. ACK-only datagrams are exempt from it:
+they leave at their normal due time and feedback pages repeat as usual. A
 connection that sends alone behaves exactly as without it. There is no option for
 it.
 
@@ -255,6 +256,11 @@ This policy does **not** reduce an already excessive target to CPU capacity.
 ## Compatibility
 
 Both peers must run this protocol: unknown handshake selectors are rejected.
+
+Version 9.0.1 exempts ACK-only datagrams from the pool window: the ACK spreading
+of 60395f2 (a 100 ms per-connection grid while two or more connections received
+data, and feedback pages sent once instead of three times while pooled) is
+removed, so ACKs leave at their normal due time. No wire change.
 
 Version 9.0.0 removed the developer plaintext mode (a breaking API and protocol
 change): `CONNECT_MAGIC1_PLAIN_TEXT`, plaintext identities, plaintext hellos and

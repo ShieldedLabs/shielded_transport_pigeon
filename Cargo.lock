@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "shielded_transport_pigeon"
-version = "9.0.0"
+version = "9.0.1"
 dependencies = [
  "blake2",
  "blake3",

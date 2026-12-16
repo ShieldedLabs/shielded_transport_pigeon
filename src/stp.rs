@@ -11795,9 +11795,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.stats.rtt_us,
                                             buf_len,
                                         );
-                                        if unique && payload.first() != Some(&0xff) {
-                                            state.ack_receiver.last_data_ns = timestamp_ns;
-                                        }
                                         if unique && !ecn_marked {
                                             state.stats.rx_app_overload_ce_marks += app_full as u64;
                                             state.stats.rx_rate_cap_ce_marks += over_cap as u64;
@@ -12279,7 +12276,6 @@ pub(crate) fn new_reference_pump_with_options(
                                     let data_waiting = connection_tracking_data
                                         .unreliable_send_buffer
                                         .has_unsent_data();
-                                    state.ack_receiver.pump_pooled = pool_pooled;
                                     let data_active = state.data_active(data_waiting);
                                     state.ack_capacity.data_active(current_time_now_ns, data_active);
                                     let gated = pool_gate.budget.is_some() && data_active;
@@ -12288,9 +12284,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     if gated && data_waiting {
                                         pool_gate.note_waiting();
                                     }
-                                    if current_time_now_ns > state.ack_timer
-                                        && pool_win.ack_ok(pool_conn_id(connection_key), current_time_now_ns, state.ack_timer)
-                                    {
+                                    if current_time_now_ns > state.ack_timer {
                                         {
                                             let Some(virtual_nonce) = state.reserve_ack_nonce()
                                             else {
@@ -12322,9 +12316,6 @@ pub(crate) fn new_reference_pump_with_options(
                                             );
                                             if sent.error.is_none() && ack_overload {
                                                 state.stats.ack_app_overload_ce_sent += 1;
-                                            }
-                                            if sent.error.is_none() {
-                                                pool_win.ack_sent(pool_conn_id(connection_key), current_time_now_ns);
                                             }
                                             finish_connected_send(
                                                 state,
@@ -14502,8 +14493,6 @@ fn pool_view(key: &ConnectionKey, tracking: &ConnectionTrackingData) -> Option<p
         active: st.data_active(unsent),
         inflight_pkts: st.packets_in_flight,
         acked_pkts: st.stats.packets_acked,
-        ack_due: st.ack_timer,
-        last_data_rx_ns: st.ack_receiver.last_data_ns,
         sent_pkts: st.stats.packets_sent,
         base_ns: st.delay.base_rtt_ns(),
         srtt_ns: if st.RTT_mean == u16::MAX { 0 } else { st.RTT_mean as u64 * 100_000 },

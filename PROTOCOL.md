@@ -1283,8 +1283,7 @@ separate wire field.
 Zero bits, omitted windows, and reordered ACK bases never declare losses.
 Multiple ACKs can cover an arbitrarily deep sequence window; finite local
 history may safely erase older receipts. This implementation queues affected
-960-position pages and transmits each three times in round-robin order
-(once while the pump is pooled, see "Pool window"),
+960-position pages and transmits each three times in round-robin order,
 refreshing a page on new receipts, and schedules residual feedback even when
 new traffic stops. A page with receipts that no ACK has carried yet is due at
 once: after an ACK, if any queued page is fresh, the next ACK goes immediately
@@ -2021,9 +2020,9 @@ application data unsent or a DATA packet neither acknowledged nor declared lost
 (keep-alives and probes alone do not count). The pump is *pooled* while at least
 two connections are data-active, evaluated once per service pass. With at most
 one data-active connection there is no window: no budget, no gate, no rate
-floor, no ACK repeat change, and every connection sends exactly as described
-elsewhere in this section. (ACK spreading, below, depends on ACK activity, not
-on the pooled state.)
+floor, and every connection sends exactly as described elsewhere in this
+section. ACK-only datagrams are exempt from the pool window: they are never
+gated, delayed or thinned by it, and feedback pages repeat as without the window.
 
 Budget. At every service pass the pump computes W − B (bytes). While pooled,
 data-class datagrams (DATA, repair, keep-alive, TU and recovery probes) of a
@@ -2094,16 +2093,6 @@ connection's own waiting DATA once and to other connections' waiting DATA for at
 most 250 ms past its due time; an upward TU probe gives way while DATA waits,
 for at most 250 ms past its due time. The outgoing total cap, if set, applies
 as without the window.
-
-ACKs. While at least two connections are ACK-active (application data received
-within 1 s; or, while the pump is pooled or was within the last second, an ACK
-due or an ACK-only datagram sent within 1 s), a connection's first ACK-only
-datagram goes at once and each later one waits for the first point of its own
-100 ms grid (phase = its rank among the pump's connections × 100 ms / n) at least
-50 ms after its previous one and not before the ACK's due time. In steady load
-each connection sends one ACK-only datagram per 100 ms and the n connections'
-ACKs leave 100 ms / n apart. While pooled, each feedback page is sent once
-instead of three times. The ACK format does not change.
 
 #### Local caller-service limitation (growth pause only)
 

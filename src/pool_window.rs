@@ -42,12 +42,8 @@
 //!   is FIFO), by any positive receipt on any member after the hold began, or after `AGE_NS` without an
 //!   ACK.
 //!
-//! ACK spreading: while two or more connections are ACK-active (application data received within
-//! max(`ACK_GAP_NS`, 1 s), or, while the pump is pooled or was within that time, an ACK pending or an
-//! ACK-only datagram sent within it), each connection's ACK-only datagrams are staggered: the first
-//! goes at once, each later one at the first point of the connection's own grid (phase = rank among
-//! the pump's connections x gap / n) at least gap/2 after its last one and not before the ACK's due
-//! time. In steady load every connection sends one ACK-only datagram per gap, gap/n apart.
+//! ACK-only datagrams are exempt from the pool window: they are never gated, delayed or thinned by
+//! it, and feedback pages repeat as without the window.
 
 /// Connection-id maps, hashed with a multiply (ids are small integers; SipHash
 /// dominated a pass over many connections).
@@ -83,8 +79,6 @@ pub(crate) const AGE_NS: u64 = 10_000 * MS;
 pub(crate) const INIT_PKTS: u64 = 32;
 /// Lower bound of the held-bytes decay time constant once ACKs flow.
 pub(crate) const HELD_TAU_NS: u64 = 1000 * MS;
-/// ACK spreading period: one ACK-only datagram per connection per gap while spreading.
-pub(crate) const ACK_GAP_NS: u64 = 100 * MS;
 /// Out of the pooled state this long: w returns to its initial value.
 pub(crate) const RESET_NS: u64 = 1000 * MS;
 /// The loss signal needs at least this many lost per mille of the packets resolved.
@@ -109,10 +103,6 @@ pub(crate) struct View {
     pub sent_pkts: u64,
     pub inflight_pkts: u64,
     pub acked_pkts: u64,
-    /// The connection's ACK due time (`ack_timer`, u64::MAX = none pending).
-    pub ack_due: u64,
-    /// Last arrival of application data from this peer (ns, 0 = never).
-    pub last_data_rx_ns: u64,
 }
 
 #[derive(Default)]
@@ -176,8 +166,6 @@ pub(crate) struct Window {
     probe_k: u32,
     /// A silence probe's permission (B at the probe + 2 full packets), until used, an ACK or the next probe.
     probe_w: u64,
-    /// Last ACK-only send per connection.
-    ack_last: HashMap<u64, u64>,
     last_active: u64,
     was_pooled: bool,
     unpooled_since: u64,
@@ -186,11 +174,6 @@ pub(crate) struct Window {
     lw_t: u64,
     lw_lost: [u64; 2],
     lw_acked: [u64; 2],
-    /// Stagger: per-connection phase within the gap (rank among connected connections x gap / n).
-    ack_phase: HashMap<u64, u64>,
-    ack_phase_n: usize,
-    /// ACK-active connections at the last pass.
-    ack_n: usize,
     /// Smallest / largest smoothed RTT of the active connections with data in flight at the last pass
     /// (0 = none), for the RTT-relative timers.
     r_min: u64,
@@ -255,7 +238,6 @@ impl Window {
             hold_start: 0,
             probe_k: 0,
             probe_w: 0,
-            ack_last: HashMap::default(),
             last_active: 0,
             was_pooled: false,
             unpooled_since: 0,
@@ -263,66 +245,11 @@ impl Window {
             lw_t: 0,
             lw_lost: [0; 2],
             lw_acked: [0; 2],
-            ack_phase: HashMap::default(),
-            ack_phase_n: 0,
-            ack_n: 0,
             r_min: 0,
             r_max: 0,
         }
     }
 
-    /// Per service pass: the ACK-active count and, with two or more, the stagger phases.
-    fn spread_pass(&mut self, now: u64, views: &[View]) {
-        let gap = ACK_GAP_NS;
-        // ACK-active: application data received within max(gap, 1 s); or, while the pump is pooled
-        // (now or within that time), an ACK due now or an ACK-only datagram sent within it. Keep-alives
-        // and probes of idle peers do not count: a single incoming transfer among idle peers is not spread.
-        let hold = gap.max(1_000_000_000);
-        let pooled = self.was_pooled || (self.unpooled_since != 0 && now.saturating_sub(self.unpooled_since) < hold);
-        self.ack_n = views
-            .iter()
-            .filter(|v| {
-                (v.last_data_rx_ns != 0 && now.saturating_sub(v.last_data_rx_ns) < hold)
-                    || (pooled
-                        && (v.ack_due != u64::MAX || self.ack_last.get(&v.key).is_some_and(|&l| now.saturating_sub(l) < hold)))
-            })
-            .count();
-        if self.ack_n < 2 {
-            return;
-        }
-        let n = views.len().max(1);
-        if n != self.ack_phase_n || views.iter().any(|v| !self.ack_phase.contains_key(&v.key)) {
-            let mut keys: Vec<u64> = views.iter().map(|v| v.key).collect();
-            keys.sort_unstable();
-            self.ack_phase.clear();
-            for (i, k) in keys.iter().enumerate() {
-                self.ack_phase.insert(*k, gap * i as u64 / n as u64);
-            }
-            self.ack_phase_n = n;
-        }
-    }
-
-    /// May this connection send an ACK-only datagram now (`due`: the ACK's due time)? Always, unless
-    /// two or more connections are ACK-active (see `spread_pass`): then a connection's first ACK-only
-    /// datagram goes at once, and each later one waits for the first point of its own grid
-    /// (phase = rank x gap / n) at least gap/2 after its last one and not before `due`. In steady load
-    /// each connection sends once per gap at its phase, so the n connections' ACKs leave gap/n apart.
-    pub fn ack_ok(&mut self, key: u64, now: u64, due: u64) -> bool {
-        if self.ack_n < 2 {
-            return true;
-        }
-        let gap = ACK_GAP_NS;
-        let last = self.ack_last.get(&key).copied().unwrap_or(0);
-        last == 0 || {
-            let ph = self.ack_phase.get(&key).copied().unwrap_or(0) % gap;
-            // Not before its phase point at/after the due time either: a pulse that makes
-            // every connection's ACK due at once is spread over one gap, too.
-            let base = (last + gap / 2).max(due);
-            let r = (base + gap - ph) % gap;
-            let next = if r == 0 { base } else { base + gap - r };
-            now >= next
-        }
-    }
     /// Back to the initial window (w, slow start, held bytes, silence, probe state).
     fn reset(&mut self) {
         self.w = INIT_PKTS * self.full;
@@ -334,10 +261,6 @@ impl Window {
         self.probe_k = 0;
         self.probe_w = 0;
         self.last_cut = 0;
-    }
-    /// An ACK-only datagram of connection `key` left at `now`.
-    pub fn ack_sent(&mut self, key: u64, now: u64) {
-        self.ack_last.insert(key, now);
     }
 
     /// While pooled and not silent: the floor (full packets/s) of every member's own rate, the pool's
@@ -503,10 +426,6 @@ impl Window {
                 keep
             });
         }
-        if self.ack_last.len() > self.conns.len() * 2 + 64 {
-            let conns = &self.conns;
-            self.ack_last.retain(|k, _| conns.contains_key(k));
-        }
         if r_max > 0 {
             (self.r_min, self.r_max) = (r_min, r_max);
         }
@@ -652,7 +571,6 @@ impl Window {
             w = w.max(self.probe_w);
         }
         self.last_active = active;
-        self.spread_pass(now, views);
         (active >= 2).then(|| w as i64 - b as i64)
     }
 
@@ -673,52 +591,19 @@ mod tests {
     use super::*;
     const MS: u64 = 1_000_000;
 
-    /// A window as 40 pooled, ACK-active connections leave it.
+    /// A window as 40 pooled connections leave it.
     fn win() -> Window {
         let mut w = Window::new(1500);
         w.last_active = 40;
-        w.ack_n = 40;
         w
     }
-    fn views(n: u64, due: u64) -> Vec<View> {
+    fn views(n: u64) -> Vec<View> {
         (0..n)
             .map(|k| View {
                 key: k + 1, active: true, base_ns: 0, srtt_ns: 0, acked_bytes: 0, lost: 0, last_ack_ns: 0,
                 sent_bytes: 0, sent_pkts: 0, inflight_pkts: 0, acked_pkts: 0,
-                // Data just received at any test time: every connection is ACK-active.
-                last_data_rx_ns: u64::MAX,
-                ack_due: due,
             })
             .collect()
-    }
-
-    /// 40 connections all wanting an ACK every poll: staggered, at most one per 2.5 ms slot
-    /// (plus the first round, sent at once).
-    #[test]
-    fn stagger_spreads_expiries() {
-        for (spread, max5) in [("stagger", 2)] {
-            let mut w = win();
-            let v = views(40, 0);
-            let t0 = 1_000 * MS;
-            w.spread_pass(t0, &v);
-            let mut sends = vec![];
-            let mut t = t0;
-            while t < t0 + 1_000 * MS {
-                for c in &v {
-                    if w.ack_ok(c.key, t, t) {
-                        w.ack_sent(c.key, t);
-                        sends.push(t);
-                    }
-                }
-                t += MS / 4;
-            }
-            // Ignore the first 200 ms (first ACKs go at once).
-            let late: Vec<u64> = sends.iter().copied().filter(|&s| s >= t0 + 200 * MS).collect();
-            let peak = late.iter().map(|&s| late.iter().filter(|&&x| x >= s && x < s + 5 * MS).count()).max().unwrap();
-            assert!(peak <= max5 && peak >= max5.min(2), "{spread:?}: peak {peak}");
-            // About one per connection per gap.
-            assert!((late.len() as i64 - 320).abs() <= 45, "{spread:?}: {} sends", late.len());
-        }
     }
 
     /// One data-active connection among 39 idle ones whose probes are in flight: not pooled, no budget.
@@ -726,7 +611,7 @@ mod tests {
     #[test]
     fn idle_probes_do_not_pool() {
         let mut w = win();
-        let mut v = views(40, u64::MAX);
+        let mut v = views(40);
         for (i, x) in v.iter_mut().enumerate() {
             x.active = i == 0;
             x.inflight_pkts = 1;
@@ -741,7 +626,7 @@ mod tests {
     fn reset_after_pooled_period() {
         let mut w = win();
         let full = w.full;
-        let mut v = views(2, u64::MAX);
+        let mut v = views(2);
         let mut t = 1_000 * MS;
         w.pass(t, &v, 0, 0);
         // A busy period cut the window to its minimum.
@@ -788,7 +673,7 @@ mod tests {
     fn hold_does_not_fire_between_acks_at_500ms() {
         for (v3, expect_hold) in [(true, false)] {
             let mut w = w3();
-            let mut v = views(2, u64::MAX);
+            let mut v = views(2);
             for x in v.iter_mut() {
                 x.base_ns = 480 * MS;
                 x.srtt_ns = 500 * MS;
@@ -828,7 +713,7 @@ mod tests {
         let full = 1500u64;
         let ser = full * 1_000_000_000 / C;
         let base = rtt_ms * MS;
-        let mut v = views(n as u64, u64::MAX);
+        let mut v = views(n as u64);
         let mut fly: std::collections::VecDeque<(usize, u64, u64)> = Default::default();
         let (mut link_free, mut refusals, mut acked_total, mut t) = (0u64, 0u64, 0u64, 1_000 * MS);
         let t_start = t;
@@ -905,7 +790,7 @@ mod tests {
     #[test]
     fn floor_capped_by_queue_allowance() {
         let mut w = w3();
-        let mut v = views(40, u64::MAX);
+        let mut v = views(40);
         let mut t = 1_000 * MS;
         // 40 members delivering 450 kB/s together for 5 s (EWMA settled).
         for _ in 0..500 {
@@ -924,37 +809,8 @@ mod tests {
         assert!((27..=31).contains(&pk), "floor {pk} pkts");
         let mut w = w3();
         w.w = 0;
-        let v = views(2, u64::MAX);
+        let v = views(2);
         assert_eq!(w.pass(1_000 * MS, &v, 0, 0).unwrap() / 1500, 4);
-    }
-
-    /// ACK-active: application data received, OR (pump pooled now or within 1 s) an ACK due / recently
-    /// sent. No data received and not pooled (a lone incoming transfer's idle neighbours): not spread.
-    #[test]
-    fn ack_active_data_or_pooled() {
-        let t = 10_000 * MS;
-        let mut v = views(40, t);
-        for x in v.iter_mut() {
-            x.last_data_rx_ns = 0;
-        }
-        let mut w = win();
-        w.spread_pass(t, &v);
-        assert_eq!(w.ack_n, 0, "not pooled, no data received: no spreading");
-        w.was_pooled = true;
-        w.spread_pass(t, &v);
-        assert_eq!(w.ack_n, 40, "pooled: ACK-due connections count");
-        w.was_pooled = false;
-        w.unpooled_since = t - 500 * MS;
-        w.spread_pass(t, &v);
-        assert_eq!(w.ack_n, 40, "pooled 0.5 s ago: still counts");
-        w.unpooled_since = t - 2_000 * MS;
-        w.spread_pass(t, &v);
-        assert_eq!(w.ack_n, 0, "pooled 2 s ago: no");
-        for x in v.iter_mut().take(3) {
-            x.last_data_rx_ns = t - 100 * MS;
-        }
-        w.spread_pass(t, &v);
-        assert_eq!(w.ack_n, 3, "not pooled: data received counts");
     }
 
     /// The loss-share rule: 2 lost of 198 resolved is 1 % and passes; 2 of 2000 (0.1 %) does not.
@@ -997,8 +853,6 @@ mod tests {
                         sent_pkts: 0,
                         inflight_pkts: 5,
                         acked_pkts: acked_pkts / 2,
-                        ack_due: u64::MAX,
-                        last_data_rx_ns: 0,
                     })
                     .collect();
                 w.pass(t, &views, acked_total, 0);
@@ -1010,7 +864,7 @@ mod tests {
     }
 
     /// The window never touches a lone connection: with one data-active connection (others idle)
-    /// there is no budget, no floor, no ACK spreading and no FEC/risk planning hint.
+    /// there is no budget, no floor and no FEC/risk planning hint.
     #[test]
     fn lone_connection_untouched() {
         let mut w = Window::new(1500);
@@ -1030,15 +884,10 @@ mod tests {
                     sent_pkts: if k == 0 { i * 2 } else { 0 },
                     inflight_pkts: if k == 0 { 100 } else { 0 },
                     acked_pkts: if k == 0 { i * 2 } else { 0 },
-                    ack_due: if k == 0 { t } else { u64::MAX },
-                    last_data_rx_ns: if k == 1 { t } else { 0 },
                 })
                 .collect();
             assert_eq!(w.pass(t, &views, i * 3000, i), None);
             assert_eq!(w.pool_floor_pps(), None);
-            // One connection receiving data among idle ones: ACKs are not spread.
-            assert!(w.ack_ok(1, t, t));
-            w.ack_sent(1, t);
         }
         let mut g = crate::stp::rate_cap::PoolGate::default();
         g.budget = w.pass(t + 10 * MS, &[], 0, 0);
@@ -1049,7 +898,7 @@ mod tests {
     /// budget as when their frozen views are given every pass, and come back intact.
     #[test]
     fn quiet_matches_frozen_views() {
-        let mut v = views(40, u64::MAX);
+        let mut v = views(40);
         for (i, x) in v.iter_mut().enumerate() {
             x.base_ns = 10 * MS;
             x.lost = i as u64;
@@ -1057,7 +906,6 @@ mod tests {
             x.sent_pkts = 100 + i as u64;
             x.active = i < 3;
             x.inflight_pkts = if i < 3 { 20 } else { 0 };
-            x.last_data_rx_ns = 0;
         }
         let (mut a, mut b) = (win(), win());
         let t0 = 1_000 * MS;
