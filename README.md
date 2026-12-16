@@ -106,7 +106,7 @@ selection is separate from the address's Magic1 cryptographic-profile selector.
   slot). `stop_listen(&public)` cannot fail and takes effect at once: new incoming
   handshakes for that public key/id are refused, Listen records still queued for it
   are void, and established associations stay up. Only a listening identity answers
-  any incoming hello (IK, plaintext, pqIK3, KeyFetch): an association whose local
+  any incoming hello (IK, pqIK3, KeyFetch): an association whose local
   identity is not listening (after `stop_listen`, or opened from one that never
   listened) keeps running but cannot be replaced, re-keyed or pqIK3-migrated by the
   peer. A simultaneous connect toward a non-listening key resolves through our own
@@ -255,6 +255,12 @@ This policy does **not** reduce an already excessive target to CPU capacity.
 ## Compatibility
 
 Both peers must run this protocol: unknown handshake selectors are rejected.
+
+Version 9.0.0 removed the developer plaintext mode (a breaking API and protocol
+change): `CONNECT_MAGIC1_PLAIN_TEXT`, plaintext identities, plaintext hellos and
+unencrypted connected packets are gone. Its selector `0x1f34a6ae39ab` is reserved;
+an identity using it cannot listen or connect, and a hello carrying it is dropped
+silently like any unknown selector. Use Noise IK or pqIK3, including in tests.
 Constructor message limits are local and are not advertised to the peer, so
 coordinate them in your application if they matter. The wire format is specified
 in [PROTOCOL.md](PROTOCOL.md).
@@ -270,7 +276,8 @@ in [PROTOCOL.md](PROTOCOL.md).
   connections are re-established by the initiator every hour (local policy),
   seen as `Disconnected { Replaced }` then `Connected` for the same peer key.
   See [PROTOCOL.md](PROTOCOL.md) and [docs/PQ_HANDSHAKE.md](docs/PQ_HANDSHAKE.md).
-  Developer plaintext is for tests and is **not secure**.
+  There is no unencrypted mode: the developer plaintext mode was removed in 9.0.0
+  (see Compatibility).
 - Peer discovery, authorization and deciding which keys to trust belong to the
   application.
 - Overhead is 22 bytes per connected packet (6-byte header plus 16-byte tag). The

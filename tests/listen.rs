@@ -411,3 +411,46 @@ fn simultaneous_connect_toward_a_non_listening_larger_key_times_out_on_both_side
     assert!(matches!(b_outcome, Some(Err(ConnectFailure::TimedOut))), "b: {b_outcome:?}");
     quiet([&mut a, &mut b], Duration::from_millis(1500));
 }
+
+/// The developer plaintext mode was removed in 9.0.0. Its selector `0x1f34a6ae39ab` is reserved:
+/// an identity using it cannot listen or connect, and a former plaintext ClientHello (selector,
+/// public key, application offer: 295 bytes) addressed to a listening pump is dropped silently,
+/// with no response and no state, like any unknown selector. Noise IK still connects afterwards.
+#[test]
+fn former_plaintext_selector_is_reserved_and_its_hello_is_dropped_silently() {
+    const FORMER_PLAINTEXT: u64 = 0x1f34_a6ae_39ab;
+    let mut server = Node::started();
+    let mut client = Node::started();
+    let server_key = ik_key();
+    assert!(server.ep.try_listen(&server_key));
+
+    let mut plain = ik_key();
+    plain.magic1 = FORMER_PLAINTEXT;
+    assert!(!server.ep.try_listen(&plain), "reserved selector cannot listen");
+    assert_eq!(crypto_string_from_connect_magic1(FORMER_PLAINTEXT), None);
+    assert_eq!(total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(FORMER_PLAINTEXT), None);
+    let mut plain_address = server.address(&server_key);
+    plain_address.magic1 = FORMER_PLAINTEXT;
+    assert!(client.ep.try_connect(&plain, plain_address));
+    assert!(matches!(client.outcome(Duration::from_secs(5)), Some(Err(ConnectFailure::InvalidAddress))));
+
+    // Raw former-plaintext ClientHello toward the listening pump, retransmitted.
+    let sock = UdpSocket::bind("[::1]:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut hello = Vec::with_capacity(295);
+    hello.extend_from_slice(&FORMER_PLAINTEXT.to_le_bytes()[..6]);
+    hello.extend_from_slice(&plain.public);
+    hello.extend_from_slice(&build_magic2_client_block());
+    assert_eq!(hello.len(), 295);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut buf = [0u8; 2048];
+    while Instant::now() < deadline {
+        sock.send_to(&hello, ("::1", server.port)).unwrap();
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            panic!("reply of {n} bytes to a reserved-selector hello");
+        }
+    }
+    assert!(server.outcome(Duration::from_millis(200)).is_none(), "no event for a dropped hello");
+
+    connect_and_exchange(&mut client, &ik_key(), &mut server, &server_key);
+}

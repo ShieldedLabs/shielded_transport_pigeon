@@ -173,7 +173,8 @@ cookies.
 `89 bb 1d 9a c1 50`). It was drawn at random, odd as every selector must be.
 The 31 selectors it starts, `0x50c19a1dbb89` to `0x50c19a1dbbc5`, all differ only
 in byte 0 (`0x89` to `0xc5`, no carry into byte 1), and none collides with the
-existing selectors `0xa91aaca6f0f9` (Noise IK) and `0x1f34a6ae39ab` (plaintext).
+selectors `0xa91aaca6f0f9` (Noise IK) and `0x1f34a6ae39ab` (reserved; formerly
+developer plaintext, removed in 9.0.0).
 
 Selector block (all values odd because `magic1` is odd):
 

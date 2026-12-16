@@ -11,17 +11,18 @@ pub use crate::startup::DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND;
 use crate::startup::network_charge;
 use std::collections::{HashMap, VecDeque};
 // magic1 dispatches an entire handshake/address-material interpretation, not just a hash/cipher suite. The current
-// implementations below remain hardcoded two-flight Noise IK with raw 32-byte X25519 address keys (or test plaintext).
+// implementations below remain hardcoded two-flight Noise IK with raw 32-byte X25519 address keys.
 // A future selector may use address material such as a key hash and a different number/size of flights; it must specify
 // resolution, transcript authentication, bounded chunking/reassembly, and immutable flight retransmission. Completion
 // must supply authenticated peer identity, transcript binding and directional packet protection satisfying the
 // full-nonce/rekey contract below. This is a design boundary, not an implemented handshake trait, PQ scheme or
 // discovery. Bit zero of each six-byte selector must be one for ClientHello dispatch.
 pub const CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b: u64 = 0xa91a_aca6_f0f9;
-pub const CONNECT_MAGIC1_PLAIN_TEXT: u64 = 0x1f34_a6ae_39ab;
+// 0x1f34_a6ae_39ab was the developer-plaintext selector, removed in 9.0.0. It is reserved: never
+// reused, and a hello carrying it is dropped silently like any unknown selector.
 /// pqIK3 post-quantum handshake (docs/PQ_HANDSHAKE.md). Its handshake datagrams use
 /// selectors magic1 + 2i (ClientHello fragments) and magic1 + 60 (KeyFetchRequest),
-/// all odd, so the IK/plaintext selector tests never see them. Connected packets are
+/// all odd, so the IK selector tests never see them. Connected packets are
 /// the same AEAD format as IK. `crypto_string_from_connect_magic1` deliberately
 /// returns None for it: no Noise pattern string describes it.
 pub const CONNECT_MAGIC1_PQ3: u64 = crate::pq3::MAGIC1;
@@ -30,7 +31,6 @@ pub fn crypto_string_from_connect_magic1(magic: u64) -> Option<&'static str> {
         CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b => {
             Some("Noise_IK_25519_ChaChaPoly_BLAKE2b")
         }
-        CONNECT_MAGIC1_PLAIN_TEXT => Some("plaintext"),
         _ => None,
     }
 }
@@ -109,7 +109,6 @@ pub const fn total_packet_payload_overhead_from_connect_magic1_inside_udp_payloa
     match magic {
         CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b => Some(CONNECTED_HEADER_SIZE + 16),
         CONNECT_MAGIC1_PQ3 => Some(CONNECTED_HEADER_SIZE + 16),
-        CONNECT_MAGIC1_PLAIN_TEXT => Some(CONNECTED_HEADER_SIZE),
         _ => None,
     }
 }
@@ -284,12 +283,6 @@ pub fn new_keypair_from_connect_magic1(magic1: u64) -> Option<IdentityKeyPair> {
         let seed = crate::helpers::crypto_random().ok()?;
         return new_keypair_from_connect_magic1_with_seed(magic1, *seed);
     }
-    if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
-        let mut ret =
-            new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b)?;
-        ret.magic1 = CONNECT_MAGIC1_PLAIN_TEXT;
-        return Some(ret);
-    }
     if let Some(crypto_string) = crypto_string_from_connect_magic1(magic1) {
         let private = crate::helpers::crypto_random().ok()?;
         let public =
@@ -314,14 +307,6 @@ pub fn new_keypair_from_connect_magic1_with_seed(
         let mut identity_seed = zeroize::Zeroizing::new([0u8; crate::pq3::IDENTITY_SEED_LEN]);
         rng.fill_bytes(&mut *identity_seed);
         return Some(new_pq_keypair_from_identity_seed(&identity_seed));
-    }
-    if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
-        let mut ret = new_keypair_from_connect_magic1_with_seed(
-            CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b,
-            *seed,
-        )?;
-        ret.magic1 = CONNECT_MAGIC1_PLAIN_TEXT;
-        return Some(ret);
     }
     if let Some(crypto_string) = crypto_string_from_connect_magic1(magic1) {
         let mut rng = crate::crypto::rng::ChaCha20Rng::from_seed(*seed);
@@ -526,9 +511,9 @@ impl std::fmt::Debug for IdentityKeyPair {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct IdentityKeyPair {
     pub magic1: u64,
-    /// IK/plaintext: the X25519 private key. pqIK3: the 128-byte identity seed.
+    /// IK: the X25519 private key. pqIK3: the 128-byte identity seed.
     pub private: Vec<u8>,
-    /// IK/plaintext: the X25519 public key. pqIK3: the 32-byte BLAKE3 identity id.
+    /// IK: the X25519 public key. pqIK3: the 32-byte BLAKE3 identity id.
     pub public: Vec<u8>,
     /// pqIK3 only: the parsed key triplet and public blob.
     pub pq: Option<PqIdentity>,
@@ -6372,7 +6357,8 @@ impl Drop for ConnectionCipherTriplet {
     }
 }
 /// Seal once per nonce. Every send attempt consumes it, including local drops.
-/// None closes the connection before actual nonce or epoch exhaustion.
+/// None closes the connection before actual nonce or epoch exhaustion. A connection without
+/// installed keys (only possible mid-construction) cannot send: there is no plaintext mode.
 fn seal_connected_packet(
     cipher: &mut Option<ConnectionCipherTriplet>,
     prefix: u16,
@@ -6384,43 +6370,27 @@ fn seal_connected_packet(
     if nonce == u64::MAX || nonce == crate::sequence::ACK_SPACE - 1 {
         return None;
     }
-    let epoch = if let Some(c) = cipher {
-        c.prepare_outgoing(now, nonce)?
-    } else {
-        0
-    };
+    let c = cipher.as_mut()?;
+    let epoch = c.prepare_outgoing(now, nonce)?;
     store_u16(&mut out[..2], prefix);
     store_u32(
         &mut out[2..6],
         (nonce as u32 & crate::sequence::COUNTER_MASK) | ((epoch & 1) << 31),
     );
     let (header, body) = out.split_at_mut(CONNECTED_HEADER_SIZE);
-    let n = if let Some(c) = cipher {
-        c.current
-            .write_message_with_additional_data(nonce, header, payload, body)
-            .ok()?
-    } else {
-        body.get_mut(..payload.len())?.copy_from_slice(payload);
-        payload.len()
-    };
+    let n = c
+        .current
+        .write_message_with_additional_data(nonce, header, payload, body)
+        .ok()?;
     Some(CONNECTED_HEADER_SIZE + n)
 }
 #[derive(Debug)]
 pub enum ConnectionState {
-    SendingClientHelloPlaintext {
-        last_sent_time_ns: u64,
-        hello_packet_payload: Vec<u8>,
-    },
     SendingClientHello {
         magic1: u64,
         last_sent_time_ns: u64,
         hello_packet_payload: Vec<u8>,
         handshake: noise::HandshakeState,
-    },
-    SendingServerHelloPlaintext {
-        magic2: u64,
-        last_sent_time_ns: u64,
-        hello_packet_payload: Vec<u8>,
     },
     SendingServerHello {
         cipher: ConnectionCipherTriplet,
@@ -6454,6 +6424,8 @@ impl ConnectedSendKind {
 #[derive(Debug)]
 pub struct ConnectionStateConnected {
     target_state: crate::target_validation::RiskState,
+    /// Directional transport keys. Always Some on a live association; None only while a
+    /// handshake completion installs them (and in unit tests), and then nothing is sent or accepted.
     pub cipher: Option<ConnectionCipherTriplet>,
     /// Self-migration schedule; Some only on the initiator of a PQ association.
     pub pq_migration: Option<Box<PqMigration>>,
@@ -7442,9 +7414,7 @@ pub fn get_connected_mut<'a>(
 }
 pub fn connection_state_string(state: &ConnectionState) -> &'static str {
     match state {
-        ConnectionState::SendingClientHelloPlaintext { .. } => "SendingClientHelloPlaintext",
         ConnectionState::SendingClientHello { .. } => "SendingClientHello",
-        ConnectionState::SendingServerHelloPlaintext { .. } => "SendingServerHelloPlaintext",
         ConnectionState::SendingServerHello { .. } => "SendingServerHello",
         ConnectionState::SendingClientHelloPq(_) => "SendingClientHelloPq",
         ConnectionState::Connected(_) => "Connected",
@@ -7491,6 +7461,14 @@ fn connect_to_endpoint_with_protocols(
     {
         return;
     }
+    // Unknown selectors (including the reserved former plaintext value) cannot connect.
+    if my_connect_keypair.magic1 != CONNECT_MAGIC1_PQ3
+        && (crypto_string_from_connect_magic1(my_connect_keypair.magic1).is_none()
+            || endpoint.key.len() != 32
+            || my_connect_keypair.private.len() != 32)
+    {
+        return;
+    }
     let Some(receive_reservation) = budget.reserve(RECEIVE_CONNECTION_BYTES) else {
         return;
     };
@@ -7502,16 +7480,6 @@ fn connect_to_endpoint_with_protocols(
             phase: PqPhase::Start,
             wake_ns: 0,
         }))
-    } else if my_connect_keypair.magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
-        let mut hello_packet_payload = vec![0u8; 6 + 32 + MAGIC2_BLOCK_SIZE];
-        store_u48(&mut hello_packet_payload[0..6], my_connect_keypair.magic1);
-        assert_eq!(my_connect_keypair.public.len(), 32);
-        hello_packet_payload[6..6 + 32].copy_from_slice(&my_connect_keypair.public[..]);
-        hello_packet_payload[6 + 32..6 + 32 + MAGIC2_BLOCK_SIZE].copy_from_slice(&magic2_block);
-        ConnectionState::SendingClientHelloPlaintext {
-            last_sent_time_ns: 0,
-            hello_packet_payload,
-        }
     } else {
         let mut hello_packet_payload = vec![0u8; 1024];
         store_u48(&mut hello_packet_payload[0..6], my_connect_keypair.magic1);
@@ -7667,7 +7635,7 @@ impl ListenTable {
 /// simultaneous connect toward such an identity resolves only through our own attempt, and
 /// only when the tie-break makes the peer's side the responder (our key is the smaller one);
 /// otherwise neither side answers and both attempts time out (tests/listen.rs).
-/// Callers: the IK/plaintext and pqIK3/KeyFetch receive paths and hello_backlog.
+/// Callers: the IK and pqIK3/KeyFetch receive paths and hello_backlog.
 fn handshake_identities<'a>(
     listen: &'a ListenTable,
     stops: Option<&'a [std::sync::atomic::AtomicU64]>,
@@ -10272,13 +10240,13 @@ pub(crate) fn new_reference_pump_with_options(
                         if first_six_bytes & 1 != 0 {
                             pump_idle.wake_address(&other_ip_addr, other_port);
                             // pqIK3 selectors (docs/PQ_HANDSHAKE.md §3.1) come before the
-                            // IK/plaintext tests. KeyFetch answers need no event slot and
+                            // IK tests. KeyFetch answers need no event slot and
                             // are sent once, so they bypass the event-ring gate below.
                             let listen_stops =
                                 thread_inner.native.get().map(|n| &n.listen_min_seq[..]);
                             // PQ selectors are classified only while some pqIK3 identity can
                             // answer (one is listening); otherwise the receive path stays the
-                            // IK/plaintext one.
+                            // IK one.
                             let mut pq_identities = Vec::new();
                             let mut pq_selector =
                                 crate::pq_wire::classify_selector(&packet_memory_encrypted[..buf_len]);
@@ -10346,10 +10314,8 @@ pub(crate) fn new_reference_pump_with_options(
                             let magic1 = first_six_bytes;
                             // Only hello-sized packets can use an identity: junk with a known
                             // magic1 costs no listen-table scan.
-                            let my_keypairs = if (magic1 == CONNECT_MAGIC1_PLAIN_TEXT
-                                && buf_len == 6 + 32 + MAGIC2_BLOCK_SIZE)
-                                || (buf_len == 359
-                                    && crypto_string_from_connect_magic1(magic1).is_some())
+                            let my_keypairs = if buf_len == 359
+                                && crypto_string_from_connect_magic1(magic1).is_some()
                             {
                                 handshake_identities(
                                     &listen_table,
@@ -10359,90 +10325,7 @@ pub(crate) fn new_reference_pump_with_options(
                             } else {
                                 Vec::new()
                             };
-                            if magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
-                                for key_i in 0..my_keypairs.len() {
-                                    let my_kp: &IdentityKeyPair = &my_keypairs[key_i];
-                                    if my_kp.magic1 == CONNECT_MAGIC1_PLAIN_TEXT {
-                                        if buf_len == 6 + 32 + MAGIC2_BLOCK_SIZE {
-                                            let client_key = &packet_memory_encrypted[6..6 + 32];
-                                            let magic2_block = &packet_memory_encrypted
-                                                [6 + 32..6 + 32 + MAGIC2_BLOCK_SIZE];
-                                            let Some(chosen_magic2) =
-                                                negotiate_magic2_with_protocols(magic2_block, &application_protocols)
-                                            else {
-                                                break;
-                                            };
-                                            let connection_key = ConnectionKey {
-                                                ip: other_ip_addr,
-                                                port: other_port,
-                                                key_15_bits: load_u16(&client_key[0..2]) << 1,
-                                            };
-                                            if let Some(existing_connection) =
-                                                connections_map.get_mut(&connection_key)
-                                            {
-                                                if &existing_connection
-                                                    .my_transport_identity_keypair
-                                                    == my_kp
-                                                    && existing_connection.other_transport_identity
-                                                        == client_key
-                                                {
-                                                    if let ConnectionState::SendingClientHelloPlaintext { last_sent_time_ns, hello_packet_payload } = &mut existing_connection.connection_state {
-                                                    if *client_key < *my_kp.public {
-                                                        store_u48(&mut packet_memory_send[0..6], 0xffff_ffff_0000 | (load_u16(&my_kp.public[0..2]) << 1) as u64);
-                                                        packet_memory_send[6..6+32].copy_from_slice(&my_kp.public[..]);
-                                                        packet_memory_send[6+32..6+32+SERVER_HELLO_PAYLOAD_LEN].copy_from_slice(&chosen_magic2.to_le_bytes());
-                                                        let hello_packet_payload = Vec::from(&packet_memory_send[0..6+32+SERVER_HELLO_PAYLOAD_LEN]);
-                                                        existing_connection.connection_state = ConnectionState::SendingServerHelloPlaintext { magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload };
-                                                    } }
-                                                }
-                                            } else {
-                                                // A scheduled outgoing attempt owns this peer until
-                                                // construction; do not admit a competing core.
-                                                if refresh.waiting.contains_key(&connection_key) {
-                                                    break;
-                                                }
-                                                let Some(receive_reservation) = receive_memory
-                                                    .reserve(RECEIVE_CONNECTION_BYTES)
-                                                else {
-                                                    break;
-                                                };
-                                                let client_key = Vec::from(client_key);
-                                                store_u48(
-                                                    &mut packet_memory_send[0..6],
-                                                    0xffff_ffff_0000
-                                                        | (load_u16(&my_kp.public[0..2]) << 1)
-                                                            as u64,
-                                                );
-                                                packet_memory_send[6..6 + 32]
-                                                    .copy_from_slice(&my_kp.public[..]);
-                                                packet_memory_send
-                                                    [6 + 32..6 + 32 + SERVER_HELLO_PAYLOAD_LEN]
-                                                    .copy_from_slice(&chosen_magic2.to_le_bytes());
-                                                let hello_packet_payload = Vec::from(
-                                                    &packet_memory_send
-                                                        [0..6 + 32 + SERVER_HELLO_PAYLOAD_LEN],
-                                                );
-                                                connections_map.insert(connection_key,
-                                                ConnectionTrackingData {
-                                                    replacement: None, peer_hello_digest: None, last_hello_work_ns: 0,
-                                                    receive_reservation,
-                                                    receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&receive_memory, connection_receive_limit).with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
-                                                    creation_time_ns: monotonic_clock_ns(), my_ip: destination.address, my_interface: destination.interface,
-                                                    my_transport_identity_keypair: my_kp.clone(),
-                                                    two_byte_send_prefix: load_u16(&my_kp.public[0..2]) << 1,
-                                                    other_ip: other_ip_addr, other_port: other_port,
-                                                    other_transport_identity: client_key,
-                                                    connection_state: ConnectionState::SendingServerHelloPlaintext { magic2: chosen_magic2, last_sent_time_ns: 0, hello_packet_payload },
-                                                    handshake_hash: [0u8; 64],
-                                                    unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
-                                                    receive_index: ReceiveIndex::default(),
-                unreliable_reassembly: ReassemblySlot::new_ring(1024),
-                                                    unreliable_fec: FecRecvSlot::new_ring(1024), }, );
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if crypto_string_from_connect_magic1(magic1).is_some() {
+                            if crypto_string_from_connect_magic1(magic1).is_some() {
                                 for key_i in 0..my_keypairs.len() {
                                     let my_kp: &IdentityKeyPair = &my_keypairs[key_i];
                                     if my_kp.magic1 == magic1 {
@@ -10747,48 +10630,6 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                 }
                                 match &mut existing_connection.connection_state {
-                                    ConnectionState::SendingClientHelloPlaintext {
-                                        last_sent_time_ns,
-                                        hello_packet_payload,
-                                    } => {
-                                        if first_six_bytes >> 16 == 0xffff_ffff
-                                            && buf_len == 6 + 32 + SERVER_HELLO_PAYLOAD_LEN
-                                        {
-                                            let server_key = &packet_memory_encrypted[6..6 + 32];
-                                            if server_key
-                                                == existing_connection.other_transport_identity
-                                            {
-                                                let server_magic2 = load_u64(
-                                                    &packet_memory_encrypted[6 + 32..6 + 32 + 8],
-                                                );
-                                                if !validate_magic2_with_protocols(server_magic2, &application_protocols) {
-                                                    break 'conn;
-                                                }
-                                                if VERBOSE {
-                                                    println!(
-                                                        "Connected to new server {:?}",
-                                                        server_key
-                                                    );
-                                                }
-                                                existing_connection.connection_state =
-                                                    new_connected(
-                                                        max_pps,
-                                                        None,
-                                                        CONNECT_MAGIC1_PLAIN_TEXT,
-                                                        server_magic2,
-                                                        timestamp_ns,
-                                                    );
-                                                pin_source(existing_connection, destination);
-                                                assert!(ring_state.connected(
-                                                    &thread_inner,
-                                                    existing_connection.address(),
-                                                    existing_connection.handshake_hash,
-                                                    server_magic2,
-                                                ));
-                                            }
-                                        }
-                                        break 'conn;
-                                    }
                                     ConnectionState::SendingClientHello {
                                         magic1,
                                         last_sent_time_ns,
@@ -10971,26 +10812,6 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         break 'conn;
                                     }
-                                    ConnectionState::SendingServerHelloPlaintext {
-                                        magic2,
-                                        last_sent_time_ns,
-                                        hello_packet_payload,
-                                    } => {
-                                        if VERBOSE {
-                                            println!(
-                                                "Connected to new client {:?}",
-                                                existing_connection.other_transport_identity
-                                            );
-                                        }
-                                        existing_connection.connection_state =
-                                            new_connected(
-                                                max_pps,
-                                                None,
-                                                CONNECT_MAGIC1_PLAIN_TEXT,
-                                                *magic2,
-                                                timestamp_ns,
-                                            );
-                                    }
                                     ConnectionState::SendingServerHello {
                                         cipher,
                                         magic1,
@@ -11067,11 +10888,10 @@ pub(crate) fn new_reference_pump_with_options(
                                         break 'conn;
                                     }
                                     let wire = load_u32(&packet_memory_encrypted[2..6]);
-                                    let tag_len = if state.cipher.is_some() { 16 } else { 0 };
                                     let wire_is_ack = buf_len
                                         == CONNECTED_HEADER_SIZE
                                             + crate::ack::ACK_PAYLOAD_LEN
-                                            + tag_len;
+                                            + 16;
                                     let nonce = state
                                         .receive_sequences
                                         .compact_candidate(wire, wire_is_ack);
@@ -11094,11 +10914,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         };
                                         payload = &packet_memory_recv[..n];
                                     } else {
-                                        if epoch != 0 {
-                                            break 'conn;
-                                        }
-                                        payload = &packet_memory_encrypted
-                                            [CONNECTED_HEADER_SIZE..buf_len];
+                                        // No installed keys: nothing is accepted unauthenticated.
+                                        break 'conn;
                                     }
                                     let is_ack = payload.len() == crate::ack::ACK_PAYLOAD_LEN;
                                     if is_ack != wire_is_ack {
@@ -12372,27 +12189,6 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                     };
                                 }
-                                ConnectionState::SendingClientHelloPlaintext {
-                                    last_sent_time_ns,
-                                    hello_packet_payload,
-                                } => {
-                                    return retry_handshake(
-                                        connection_tracking_data.creation_time_ns,
-                                        last_sent_time_ns,
-                                        current_time_now_ns,
-                                        30_000_000_000,
-                                        || {
-                                            udp_send_from(
-                                                socket, source,
-                                                connection_tracking_data.other_ip,
-                                                connection_tracking_data.other_port,
-                                                &hello_packet_payload,
-                                                Dscp::Af21,
-                                                false,
-                                            )
-                                        },
-                                    );
-                                }
                                 ConnectionState::SendingClientHello {
                                     magic1,
                                     last_sent_time_ns,
@@ -12404,28 +12200,6 @@ pub(crate) fn new_reference_pump_with_options(
                                         last_sent_time_ns,
                                         current_time_now_ns,
                                         30_000_000_000,
-                                        || {
-                                            udp_send_from(
-                                                socket, source,
-                                                connection_tracking_data.other_ip,
-                                                connection_tracking_data.other_port,
-                                                &hello_packet_payload,
-                                                Dscp::Af21,
-                                                false,
-                                            )
-                                        },
-                                    );
-                                }
-                                ConnectionState::SendingServerHelloPlaintext {
-                                    magic2: _,
-                                    last_sent_time_ns,
-                                    hello_packet_payload,
-                                } => {
-                                    return retry_handshake(
-                                        connection_tracking_data.creation_time_ns,
-                                        last_sent_time_ns,
-                                        current_time_now_ns,
-                                        15_000_000_000,
                                         || {
                                             udp_send_from(
                                                 socket, source,
@@ -13314,21 +13088,13 @@ pub(crate) fn new_reference_pump_with_options(
                                         && c.tu_probe_sequence_number == u64::MAX {
                                         include(c.upward_probe_deadline(now)); }
                                     }
-                                    ConnectionState::SendingClientHelloPlaintext {
-                                        last_sent_time_ns,
-                                        ..
-                                    }
-                                    | ConnectionState::SendingClientHello {
+                                    ConnectionState::SendingClientHello {
                                         last_sent_time_ns, ..
                                     } => {
                                         include(last_sent_time_ns.saturating_add(2_500_000_001));
                                         include(conn.creation_time_ns.saturating_add(30_000_000_001));
                                     }
-                                    ConnectionState::SendingServerHelloPlaintext {
-                                        last_sent_time_ns,
-                                        ..
-                                    }
-                                    | ConnectionState::SendingServerHello {
+                                    ConnectionState::SendingServerHello {
                                         last_sent_time_ns, ..
                                     } => {
                                         include(last_sent_time_ns.saturating_add(2_500_000_001));

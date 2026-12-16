@@ -296,14 +296,13 @@ pub mod lockfree {
     /// True for an identity the pump can answer handshakes with: a 32-byte public key/id and
     /// a supported connect magic1 (pqIK3 also needs its parsed key triplet).
     pub(crate) fn listenable(identity: &IdentityKeyPair) -> bool {
-        use crate::stp::{CONNECT_MAGIC1_PLAIN_TEXT, CONNECT_MAGIC1_PQ3};
+        use crate::stp::CONNECT_MAGIC1_PQ3;
         identity.public.len() == 32
             && if identity.magic1 == CONNECT_MAGIC1_PQ3 {
                 identity.pq.is_some()
             } else {
                 identity.private.len() == 32
-                    && (identity.magic1 == CONNECT_MAGIC1_PLAIN_TEXT
-                        || crate::stp::crypto_string_from_connect_magic1(identity.magic1).is_some())
+                    && crate::stp::crypto_string_from_connect_magic1(identity.magic1).is_some()
             }
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

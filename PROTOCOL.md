@@ -62,11 +62,15 @@ The crypto selector is a six-byte little-endian `magic1` with bit zero set:
 |---|---|---|
 | Noise IK, BLAKE2b | `0xa91aaca6f0f9` | `Noise_IK_25519_ChaChaPoly_BLAKE2b` |
 | pqIK3 | `0x50c19a1dbb89` (block `..89`..`..c5`) | `STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3`, see "pqIK3 post-quantum handshake" |
-| Developer plaintext | `0x1f34a6ae39ab` | test-only, no authentication |
+| Reserved (formerly developer plaintext) | `0x1f34a6ae39ab` | none; never accepted |
 
-Unknown selectors MUST be rejected. The text from here to "magic1
-dispatch boundary" specifies the Noise IK and developer-plaintext hello
-datagrams; pqIK3 reuses their application offer and choice payloads unchanged
+Unknown selectors MUST be rejected. The value `0x1f34a6ae39ab` was the
+selector of a developer plaintext mode that STP no longer has; it is
+reserved and MUST NOT be reused. A hello carrying it is an unknown selector:
+the receiver drops it silently, creates no state and sends no response, exactly
+as for any other unknown selector. The text from here to "magic1
+dispatch boundary" specifies the Noise IK hello datagrams; pqIK3 reuses
+their application offer and choice payloads unchanged
 and has its own section, "pqIK3 post-quantum handshake", below. The
 confirmation, replacement, source-address, liveness and bound rules that
 follow the dispatch boundary apply to both encrypted selectors, as refined
@@ -78,8 +82,7 @@ first encrypted handshake payload is exactly the client application offer, and
 the second is exactly the server application choice. The selector, offered IDs
 and choice are thus bound to the authenticated handshake transcript. There is
 **no version field or transport-parameter declaration in either payload**:
-magic1 fixes the complete wire interpretation, not a negotiable set of local limits. The
-plaintext developer variant validates application IDs but offers no security.
+magic1 fixes the complete wire interpretation, not a negotiable set of local limits.
 
 Client application offer (Magic2): one-byte count (1..32), then 32 little-endian
 u64 application IDs; unused IDs MUST be zero. This is exactly **257 bytes**. The
@@ -100,9 +103,7 @@ A Noise client datagram is `magic1[6] || Noise IK message 1` (**359 bytes**).
 A Noise server datagram is `reply_prefix[6] || Noise IK message 2` (**62 bytes**).
 `reply_prefix` is `0xffffffff0000 | sender_prefix`, where
 `sender_prefix = low_u16(static_public_key) << 1` (truncated to u16).
-Developer plaintext client packets are selector[6], public key[32], offer[257],
-total **295 bytes**; server packets are reply prefix[6], public key[32],
-choice[8], total **46 bytes**. These lengths are exact, including in plaintext.
+These lengths are exact.
 ClientHello dispatch uses bit zero of byte 0 (set); the selector is matched
 exactly. An even prefix selects an existing association by source IP address,
 source UDP port, and sender prefix. A pending initiator recognizes ServerHello
@@ -130,8 +131,7 @@ flights follow `-> e, es, s, ss` and `<- e, ee, se`. Handshake hashes, cipher
 state, DH order and handshake nonces follow Noise, not STP connected counters.
 After the second flight, Noise Split gives initiator-to-responder and
 responder-to-initiator keys; apply one REKEY per direction under "Key epochs"
-before any connected packet. Plaintext byte ranges are selector/prefix 0..6,
-static key 6..38, then offer 38..295 or choice 38..46.
+before any connected packet.
 
 ### magic1 dispatch boundary
 
@@ -164,7 +164,7 @@ positive receipt feedback is generated only if subsequent data admission allows
 it. Thus AEAD success confirms receipt of the responder's Noise flight, not
 validity or application delivery of the confirming packet. There is no third
 Noise flight. It does not send ordinary application traffic before this
-transition. In developer plaintext even this authentication gate is absent.
+transition.
 
 | State | Input/action | Next state |
 |---|---|---|
@@ -201,7 +201,7 @@ An encrypted peer that restarts with the same static key and source IP/port
 can perform a fresh Noise handshake while the old Connected association stays
 fully live. The responder authenticates the full 32-byte remote static key,
 exact local keypair/selector and selected application ID; a 15-bit prefix match
-alone never authorizes replacement. Plaintext does not support replacement.
+alone never authorizes replacement.
 There is no cross-address eviction or address migration. The association retains
 a 32-byte BLAKE3 digest of its peer's establishing ClientHello (including an
 observed simultaneous-initiation hello on the initiator side), so its delayed
@@ -323,8 +323,7 @@ is not evidence of routability. Explicit Linux binds remain bound, not migrated;
 other platforms continue to reject explicit binding. These observations do not
 detect NAT/external mapping changes or migrate a peer's remote address. The
 same-tuple encrypted reconnect uses confirmed replacement above; a genuinely
-changed source tuple is a different remote association, and plaintext has no
-confirmed same-tuple replacement. Source-address handling does not alter the
+changed source tuple is a different remote association. Source-address handling does not alter the
 wire format or outage/expiry policy.
 
 ### Connected liveness and outage
@@ -776,7 +775,7 @@ dropped without reply.
 
 All **6 header bytes** are AEAD associated data; encrypted overhead is **22
 bytes**. The reconstructed full u64 nonce, not the compact field, is supplied
-to Noise. Developer plaintext uses the same header with phase zero and no tag.
+to Noise.
 The full directional epoch remains an internal u32; the wire carries only
 `epoch & 1`. Reconstruction never derives keys or advances state by itself.
 
@@ -798,8 +797,7 @@ MTU and outage machinery handles the missing receipt; this does not change
 socket-initialization or receive-error handling.
 
 Before decryption, infer the nonce space from **exact received UDP payload
-length**: encrypted ACK = `6 + 152 + 16 = 174` bytes, developer plaintext ACK =
-`6 + 152 = 158` bytes. Every other connected length selects data space.
+length**: encrypted ACK = `6 + 152 + 16 = 174` bytes. Every other connected length selects data space.
 Handshake dispatch precedes this test. Length is untrusted until AEAD succeeds;
 changing it cannot commit any state. After opening, the receiver MUST check
 that plaintext length 152 agrees with this inferred class.
@@ -1246,8 +1244,7 @@ tuning parameters.
 ## Fixed-size arbitrary-window ACK
 
 ACK plaintext is **152 bytes**. The encrypted UDP size is therefore
-**174 bytes** (6 header + 152 plaintext + 16 tag); the developer plaintext
-size is 158 bytes. No other connected traffic uses that size.
+**174 bytes** (6 header + 152 plaintext + 16 tag). No other connected traffic uses that size.
 
 | Offset | Width | Field |
 |---|---:|---|
@@ -1498,7 +1495,7 @@ this revision.
 **Application data is always padded to the current TU.** Every datagram that
 contains real message data MUST be exactly the sender's current effective TU
 in UDP payload bytes: the plaintext is filled with `ff` padding up to
-`TU - 22` bytes with encryption and `TU - 6` in developer plaintext. This
+`TU - 22` bytes. This
 covers every frame kind 1 to 6 and every way such a frame is sent: whole
 messages, packed wholes, plain fragments including the final partial fragment
 of a message, FEC source and repair symbols, whole-duplicate copies, and a
@@ -1512,7 +1509,7 @@ datagram sizes. A receiver cannot verify this, because it does not know the
 sender's TU; it is a sender obligation.
 
 Packets without application data are not covered and keep the size selected
-for them: ACKs (fixed 174 bytes encrypted, 158 developer plaintext),
+for them: ACKs (fixed 174 bytes),
 handshake packets (fixed), and the all-`ff` keepalives (current TU),
 reachability probes (175 or current TU), outage probes (175 or current TU) and
 upward PMTU probes (the probed size). A size test must not become a different
@@ -1744,7 +1741,6 @@ packet overhead includes the AEAD tag. Whole headers are per packed message.
 | One segmented FEC symbol, packet + frame | 59 |
 | ACK plaintext | 152 |
 | ACK encrypted UDP | 174 |
-| ACK developer plaintext UDP | 158 |
 
 At TU1472, seventeen 80-byte whole messages fit: logical unpadded cost is
 `22 + 17*83 = 1433` bytes. The physical datagram is padded to 1472 bytes.
