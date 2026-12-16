@@ -3163,6 +3163,18 @@ impl UnreliableSendBuffer {
                     self.p4_settle();
                 }
             }
+            // Repair turns (PROTOCOL.md, after "Loss top-up"): a loss of the unit being rescued
+            // keeps its replacement planned but gives up its turn behind the other ready units of
+            // this queue, so a unit the receiver refuses for room cannot starve them.
+            if active && lost && self.fec_rescue_package.is_some() && self.rescue_ready_count != 0
+            {
+                let slot = self.fec_send_slot.take().unwrap();
+                self.fec_rescue_package = None;
+                // Its entry from when it was picked may still be at the front.
+                self.rescue_ready.retain(|&p| p != package);
+                self.retain_fec(slot, package);
+                self.resume_suspended();
+            }
         }
     }
     fn p4_slot_mut(&mut self, seq: u64, tag: u128) -> Option<&mut FecSendSlot> {
@@ -15058,6 +15070,42 @@ mod tests {
         q.p4_gate = Some((0, 5 * MS));
         q.p4_forget_expired(251 * MS);
         assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 1);
+    }
+    /// Repair turns: a rescued unit whose every symbol is lost (a receiver refusing it for room:
+    /// unacknowledged) raises its demand with each loss (loss top-up), so it never reaches
+    /// next_id >= n. It must still give up its turn to the other ready units of the queue, whose
+    /// completion would free that room; before, it kept the active rescue forever (picks 60 0 0).
+    #[test]
+    fn a_rescued_unit_whose_symbols_are_lost_yields_to_other_ready_units() {
+        let mut q = UnreliableSendBuffer::new(1_000_000, 64 << 20, 64 << 20);
+        q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+        q.p4_open = true;
+        for (package, seed) in [(10u64, 1u32), (11, 2), (12, 3)] {
+            let mut f = sent_unit(seed).fec_send_slot.take().unwrap();
+            f.finalized_symbols = f.next_id;
+            f.n = f.next_id + 3;
+            q.retain_fec(f, package);
+        }
+        assert_eq!(q.rescue_ready_count, 3);
+        let mut picks = [0u32; 3];
+        for seq in 1_000_000..1_000_060u64 {
+            q.fec_encode_service(crate::wirehair::EncodeBudget::steps(u64::MAX));
+            q.fec_prepare_packet(seq);
+            match q.next_fragment(1200, 1200) {
+                Some(UnreliableFragment::Fec { .. }) => {}
+                _ => break,
+            }
+            let package = q.fec_rescue_package.expect("a rescue is active");
+            let ordinal = q.fec_send_slot.as_ref().unwrap().next_id - 1;
+            picks[(package - 10) as usize] += 1;
+            let tag = (package as u128) << 64 | 1u128 << 32 | ordinal as u128;
+            q.fec_finalize_tags(seq, package == 10, &[tag]);
+        }
+        assert!(
+            picks[1] == 3 && picks[2] == 3,
+            "ready units starved behind a unit that is always lost: picks {picks:?}"
+        );
+        assert_eq!(picks.iter().sum::<u32>(), 60, "the lost unit still gets its repairs");
     }
     // ---- Idle incomplete units are retired for room, not by a fixed idle clock ----
     const SEC: u64 = 1_000_000_000;

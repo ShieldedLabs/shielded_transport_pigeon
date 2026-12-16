@@ -2423,6 +2423,15 @@ Loss top-up: while an owner is known, its planned repairs are
 `proactive + tail_added + one replacement per known lost own DATA packet`
 (exactly 1:1). Losses learned after the owner is forgotten add nothing.
 
+Repair turns (sender policy; no wire effect): the units of one send queue that
+owe repair are served one at a time, in the order they became ready. When the
+sender learns that a symbol of the unit it is repairing was lost, the
+replacement is still planned (loss top-up above), but the unit gives up its
+turn and rejoins the ready order behind the other ready units of that queue; if
+no other unit is ready it continues. Otherwise a unit the receiver refuses for
+room (every symbol unacknowledged, so lost, each loss raising its demand) keeps
+the turn forever and starves the units whose completion would free that room.
+
 Seal, then delay the forget. Sealing ends planned work; it does not forget.
 A unit of a segmented message that is not the last is still released as soon
 as every symbol sent for it is finalized with no deficit. Once the root is
