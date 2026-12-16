@@ -7697,8 +7697,8 @@ fn pq_client_hello(
     use crate::pq_wire::ClientHelloEvent;
     let now = cx.now;
     let (flight, body) = match pq_pump.responder.on_client_hello(now, cx.ip, cx.port, datagram) {
-        // A fragment of an already-answered ClientHello re-arms its ServerHello flight
-        // within the per-hs_id budget: poll soon.
+        // A fragment of an already-answered ClientHello; a whole fresh copy after the
+        // ServerHello flight finished restarts it: poll soon.
         ClientHelloEvent::Answered => {
             pq_pump.note_reply(cx.ip, cx.port, cx.destination);
             return;

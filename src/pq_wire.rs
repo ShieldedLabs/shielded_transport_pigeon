@@ -6,9 +6,9 @@
 //!
 //! Pieces:
 //! - packet constants, encoders and strict decoders/classifiers for the five pre-connection packet kinds;
-//! - [`Pacer`]: the three-copy schedule (10 / 1 / 0.1 Mbit/s) with early stop and an optional send budget;
+//! - [`Pacer`]: the three-copy schedule (20 / 0.8 / 0.08 Mbit/s, 10 ms idle before copies 2 and 3) with early stop;
 //! - [`InitiatorFlight`]: ClientHello sending with whole-flight retry, plus ServerHello reassembly;
-//! - [`Responder`]: the byte-limited ClientHello reassembly table and the budgeted ServerHello flights;
+//! - [`Responder`]: the byte-limited ClientHello reassembly table and the ServerHello flights;
 //! - [`KeyFetchClient`] / [`KeyFetchServer`]: key discovery, with per-IP and global response rate limits;
 //! - [`KeyCache`]: the LRU cache of peer key blobs.
 //!
@@ -78,11 +78,13 @@ const _: () = {
 pub const MS: u64 = 1_000_000;
 pub const SEC: u64 = 1_000_000_000;
 /// Paced rates of copies 1, 2 and 3.
-pub const COPY_RATES_BPS: [u64; 3] = [10_000_000, 1_000_000, 100_000];
+pub const COPY_RATES_BPS: [u64; 3] = [20_000_000, 800_000, 80_000];
+/// Idle time before copy 2 and before copy 3, so a shallow bottleneck queue drains what the previous copy left.
+pub const COPY_GAP_NS: u64 = 10 * MS;
 const fn spacing_ns(rate_bps: u64) -> u64 {
     PQ_DATAGRAM_SIZE as u64 * 8 * SEC / rate_bps
 }
-/// Datagram spacing of each copy: 0.3584 ms, 3.584 ms, 35.84 ms.
+/// Datagram spacing of each copy: 0.1792 ms, 4.48 ms, 44.8 ms.
 pub const COPY_SPACING_NS: [u64; 3] = [
     spacing_ns(COPY_RATES_BPS[0]),
     spacing_ns(COPY_RATES_BPS[1]),
@@ -90,7 +92,7 @@ pub const COPY_SPACING_NS: [u64; 3] = [
 ];
 /// Whole three-copy schedule length for a message of `n` datagrams.
 pub const fn three_copy_duration_ns(n: usize) -> u64 {
-    n as u64 * (COPY_SPACING_NS[0] + COPY_SPACING_NS[1] + COPY_SPACING_NS[2])
+    n as u64 * (COPY_SPACING_NS[0] + COPY_SPACING_NS[1] + COPY_SPACING_NS[2]) + 2 * COPY_GAP_NS
 }
 /// Initiator resends the whole ClientHello this long after its copy 3 should have ended.
 pub const CLIENT_HELLO_RETRY_AFTER_NS: u64 = SEC;
@@ -103,7 +105,7 @@ pub const DEFAULT_REASSEMBLY_LIMIT_BYTES: usize = 64 << 20;
 pub const REASSEMBLY_ENTRY_OVERHEAD_BYTES: usize = 256;
 /// Initiator self-migration interval (§3.6). Driven by the caller; listed here with the other pre-connection timings.
 pub const SELF_MIGRATION_INTERVAL_NS: u64 = 3600 * SEC;
-/// A pacer polled later than this after a datagram's due time (or resumed after a budget pause) re-bases its
+/// A pacer polled later than this after a datagram's due time re-bases its
 /// schedule at `now` instead of bursting to catch up. Small enough that copies 2/3 never double up, large enough
 /// that ordinary timer jitter does not stretch copy 1.
 pub const PACER_MAX_LATENESS_NS: u64 = 10 * MS;
@@ -368,8 +370,6 @@ pub fn decode_key_fetch_response_fragment(datagram: &[u8]) -> Option<KeyFetchFra
 pub enum PacerState {
     /// Datagrams remain; `poll` returns the next due time.
     Running,
-    /// The next datagram is due but the send budget is exhausted; resumes when polled with more budget.
-    Blocked,
     /// All three copies were sent.
     Finished,
     /// Stopped early by the caller.
@@ -377,7 +377,8 @@ pub enum PacerState {
 }
 
 /// Three whole copies of `n` datagrams, copy k (0..3) paced at `COPY_SPACING_NS[k]`, each copy in index order and
-/// starting when the previous copy ends (`start + n·spacing`). Datagram i of a copy is due at `copy_start + i·spacing`.
+/// starting `COPY_GAP_NS` after the previous copy ends (`start + n·spacing + gap`). Datagram i of a copy is due at
+/// `copy_start + i·spacing`.
 #[derive(Clone, Debug)]
 pub struct Pacer {
     n: u32,
@@ -430,19 +431,12 @@ impl Pacer {
         let n = self.n as u64;
         let mut t = self.base + n * COPY_SPACING_NS[self.copy];
         for sp in &COPY_SPACING_NS[self.copy + 1..] {
-            t += n * sp;
+            t += COPY_GAP_NS + n * sp;
         }
         t
     }
-    /// Emit every datagram index due at `now`. With `budget`, each datagram costs `PQ_DATAGRAM_SIZE` bytes from it;
-    /// when it runs short the pacer pauses (state Blocked) and the paused datagram is the next one sent, with the
-    /// rest of the schedule shifted to follow it. Returns the next due time, or None when done or blocked.
-    pub fn poll(
-        &mut self,
-        now: u64,
-        mut budget: Option<&mut u64>,
-        mut emit: impl FnMut(usize),
-    ) -> Option<u64> {
+    /// Emit every datagram index due at `now`. Returns the next due time, or None when done.
+    pub fn poll(&mut self, now: u64, mut emit: impl FnMut(usize)) -> Option<u64> {
         loop {
             if self.is_done() {
                 return None;
@@ -450,26 +444,20 @@ impl Pacer {
             let sp = COPY_SPACING_NS[self.copy];
             let due = self.base + self.index as u64 * sp;
             if due > now {
-                self.state = PacerState::Running;
                 return Some(due);
             }
-            if let Some(b) = budget.as_deref_mut() {
-                if *b < PQ_DATAGRAM_SIZE as u64 {
-                    self.state = PacerState::Blocked;
-                    return None;
-                }
-                *b -= PQ_DATAGRAM_SIZE as u64;
-            }
-            if self.state == PacerState::Blocked || now - due > PACER_MAX_LATENESS_NS {
+            if now - due > PACER_MAX_LATENESS_NS {
                 // now >= due >= index·sp, so this cannot underflow.
                 self.base = now - self.index as u64 * sp;
             }
-            self.state = PacerState::Running;
             emit(self.index as usize);
             self.index += 1;
             if self.index == self.n {
                 self.base += self.n as u64 * sp;
                 self.copy += 1;
+                if self.copy < COPY_SPACING_NS.len() {
+                    self.base += COPY_GAP_NS;
+                }
                 self.index = 0;
                 if self.copy == COPY_SPACING_NS.len() {
                     self.state = PacerState::Finished;
@@ -614,7 +602,7 @@ impl InitiatorFlight {
         }
         loop {
             let datagrams = &self.datagrams;
-            if let Some(w) = self.pacer.poll(now, None, |i| send(&datagrams[i])) {
+            if let Some(w) = self.pacer.poll(now, |i| send(&datagrams[i])) {
                 return InitiatorStatus::Sending {
                     wake: w.min(self.deadline),
                 };
@@ -691,16 +679,15 @@ pub enum ClientHelloEvent {
     Ignored,
     /// New fragment stored.
     Stored,
-    /// Already held (counted towards the send budget).
+    /// Already held.
     Duplicate,
     /// The ClientHello is complete: run the handshake crypto, then `start_reply` or `reject`.
     Complete {
         key: FlightKey,
         body: Box<[u8; CLIENT_HELLO_BODY_LEN]>,
-        received_bytes: u64,
     },
-    /// A fragment for an hs_id that already has a ServerHello: the budget grew and, if its schedule had ended, it
-    /// restarted. Call `poll`.
+    /// A fragment for an hs_id that already has a ServerHello. If the flight had finished and every ClientHello
+    /// fragment index arrived again since the flight (re)started, it restarted from copy 1. Call `poll`.
     Answered,
 }
 
@@ -714,6 +701,9 @@ enum Stage {
     Replying {
         datagrams: Box<[Datagram]>,
         pacer: Pacer,
+        /// ClientHello fragment indices received since the flight (re)started. A restart needs all of them, so
+        /// every flight answers a whole ClientHello copy: at most 2.6× amplification (34,944 B per 13,440 B).
+        fresh: u32,
     },
     /// Rejected or confirmed: further fragments for this hs_id are ignored until the entry expires.
     Closed,
@@ -721,8 +711,6 @@ enum Stage {
 
 struct Entry {
     order: (u64, u64),
-    received: u64,
-    sent: u64,
     cost: usize,
     stage: Stage,
 }
@@ -739,6 +727,7 @@ pub struct Responder {
 }
 
 const SERVER_HELLO_FLIGHT_BYTES: usize = SERVER_HELLO_FRAGMENTS * PQ_DATAGRAM_SIZE;
+const ALL_CLIENT_HELLO_FRAGMENTS: u32 = (1 << CLIENT_HELLO_FRAGMENTS) - 1;
 
 impl Responder {
     pub fn new(config: ResponderConfig) -> Self {
@@ -766,10 +755,6 @@ impl Responder {
     }
     pub fn contains(&self, key: &FlightKey) -> bool {
         self.entries.contains_key(key)
-    }
-    /// ClientHello bytes received for `key` (duplicates included) and ServerHello bytes sent.
-    pub fn budget(&self, key: &FlightKey) -> Option<(u64, u64)> {
-        self.entries.get(key).map(|e| (e.received, e.sent))
     }
 
     fn remove(&mut self, key: &FlightKey) {
@@ -844,8 +829,6 @@ impl Responder {
                 key,
                 Entry {
                     order: (0, 0),
-                    received: 0,
-                    sent: 0,
                     cost: 0,
                     stage: Stage::Collecting {
                         slices: Default::default(),
@@ -864,20 +847,17 @@ impl Responder {
         let e = self.entries.get_mut(&key).unwrap();
         match &mut e.stage {
             Stage::Closed => ClientHelloEvent::Ignored,
-            Stage::Processing => {
-                e.received += PQ_DATAGRAM_SIZE as u64;
-                ClientHelloEvent::Duplicate
-            }
-            Stage::Replying { pacer, .. } => {
-                e.received += PQ_DATAGRAM_SIZE as u64;
-                if pacer.state() == PacerState::Finished {
+            Stage::Processing => ClientHelloEvent::Duplicate,
+            Stage::Replying { pacer, fresh, .. } => {
+                *fresh |= 1 << index;
+                if pacer.state() == PacerState::Finished && *fresh == ALL_CLIENT_HELLO_FRAGMENTS {
                     pacer.restart(now);
+                    *fresh = 0;
                 }
                 self.active.insert(key);
                 ClientHelloEvent::Answered
             }
             Stage::Collecting { slices, mask } => {
-                e.received += PQ_DATAGRAM_SIZE as u64;
                 if *mask & (1 << index) != 0 {
                     return ClientHelloEvent::Duplicate;
                 }
@@ -896,14 +876,9 @@ impl Responder {
                     body[start..start + len].copy_from_slice(&s[..len]);
                 }
                 e.stage = Stage::Processing;
-                let received_bytes = e.received;
                 self.charge(&key, REASSEMBLY_ENTRY_OVERHEAD_BYTES);
                 self.set_expiry(&key, now + self.config.lifetime_ns);
-                ClientHelloEvent::Complete {
-                    key,
-                    body,
-                    received_bytes,
-                }
+                ClientHelloEvent::Complete { key, body }
             }
         }
     }
@@ -934,6 +909,7 @@ impl Responder {
         e.stage = Stage::Replying {
             datagrams: encode_server_hello(sender_prefix, &key.hs_id, server_hello_body),
             pacer: Pacer::new(SERVER_HELLO_FRAGMENTS, now),
+            fresh: 0,
         };
         self.charge(
             key,
@@ -963,33 +939,27 @@ impl Responder {
         self.close(key)
     }
 
-    /// Send due ServerHello datagrams within each hs_id's budget and expire entries.
-    /// Returns the next wake time (flight datagram or entry expiry). Flights blocked on budget wake on input.
+    /// Send due ServerHello datagrams and expire entries.
+    /// Returns the next wake time (flight datagram or entry expiry).
     pub fn poll(&mut self, now: u64, mut send: impl FnMut(&FlightKey, &Datagram)) -> Option<u64> {
         self.expire(now);
         let mut wake: Option<u64> = None;
         let entries = &mut self.entries;
         self.active.retain(|key| {
             let Some(Entry {
-                stage: Stage::Replying { datagrams, pacer },
-                received,
-                sent,
+                stage: Stage::Replying {
+                    datagrams, pacer, ..
+                },
                 ..
             }) = entries.get_mut(key)
             else {
                 return false;
             };
-            let before = received.saturating_sub(*sent);
-            let mut allowance = before;
-            let w = pacer.poll(now, Some(&mut allowance), |i| send(key, &datagrams[i]));
-            *sent += before - allowance;
-            match w {
-                Some(w) => {
-                    wake = Some(wake.map_or(w, |x| x.min(w)));
-                    true
-                }
-                None => pacer.state() == PacerState::Blocked,
-            }
+            let Some(w) = pacer.poll(now, |i| send(key, &datagrams[i])) else {
+                return false;
+            };
+            wake = Some(wake.map_or(w, |x| x.min(w)));
+            true
         });
         if let Some((&(exp, _), _)) = self.order.first_key_value() {
             wake = Some(wake.map_or(exp, |x| x.min(exp)));
@@ -1014,7 +984,7 @@ pub enum KeyFetchStatus {
 }
 
 /// Client half of one fetch. The deadline assumes the response schedule starts when the request is sent
-/// (`request time + three_copy_duration_ns(8) + 1 s` ≈ 1.32 s): RTT is unknown before a connection, and the 1 s
+/// (`request time + three_copy_duration_ns(8) + 1 s` ≈ 1.42 s): RTT is unknown before a connection, and the 1 s
 /// margin covers it.
 pub struct KeyFetchClient {
     id: PeerId,
@@ -1235,7 +1205,7 @@ impl KeyFetchServer {
         let mut wake: Option<u64> = None;
         self.flights.retain_mut(|f| {
             let (ip, port, datagrams) = (f.ip, f.port, &f.datagrams);
-            match f.pacer.poll(now, None, |i| send(ip, port, &datagrams[i])) {
+            match f.pacer.poll(now, |i| send(ip, port, &datagrams[i])) {
                 Some(w) => {
                     wake = Some(wake.map_or(w, |x| x.min(w)));
                     true

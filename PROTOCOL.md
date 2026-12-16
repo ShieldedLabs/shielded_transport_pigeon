@@ -613,8 +613,8 @@ the responder. The data is public and self-authenticating against `id`.
   validate the blob as above **before** caching or using it. A mismatch or
   invalid blob fails the fetch. If fragments are still missing **1 s** after
   the response's copy 3 would have ended, measured from sending the request
-  (this implementation: 3 × 8 datagrams on the copy schedule plus 1 s, about
-  1.32 s), the fetch fails. A failed fetch is reported as its own connect
+  (this implementation: 3 × 8 datagrams on the copy schedule, including the two
+  10 ms gaps, plus 1 s, about 1.42 s), the fetch fails. A failed fetch is reported as its own connect
   failure (`ConnectFailure::KeyFetchFailed`); the application may retry.
 - An implementation MAY obtain blobs out of band instead; the same verification
   applies. This implementation always fetches on a key-cache miss.
@@ -629,8 +629,12 @@ caches each confirmed initiator's blob. Entries never expire.
 There are no acknowledgements: no pqIK3 packet reports which fragments arrived.
 KeyFetchResponse, ClientHello and ServerHello (messages 2-4) are each sent as
 **three whole copies** in fragment order 0..N-1, copy after copy, paced at
-**10 Mbit/s, 1 Mbit/s and 0.1 Mbit/s** respectively: one 448-byte datagram per
-0.3584 ms, 3.584 ms and 35.84 ms. KeyFetchRequest and the first client message
+**20 Mbit/s, 0.8 Mbit/s and 0.08 Mbit/s** respectively: one 448-byte datagram per
+0.1792 ms, 4.48 ms and 44.8 ms. Copies 2 and 3 each start **10 ms** after the
+last datagram slot of the previous copy ends (an idle gap, so a shallow
+bottleneck queue drains and a short outage hits fewer copies of one index).
+Copy 2 at 0.8 Mbit/s plus 28 bytes of IP/UDP header per datagram stays under a
+1 Mbit/s bottleneck. KeyFetchRequest and the first client message
 (messages 1 and 5) are sent once. Retransmissions are byte-identical. This
 implementation rebases a schedule that falls more than 10 ms behind instead of
 bursting (local).
@@ -651,13 +655,19 @@ bursting (local).
 - The responder stops its ServerHello copies on confirmation (first AEAD-valid
   connected packet under the new keys). A ClientHello fragment for an
   `hs_id` whose ServerHello schedule has finished restarts that schedule from
-  copy 1, subject to the budget below.
-- **Anti-amplification (MUST).** For each (source IP, source port, `hs_id`), the
-  responder MUST NOT send more ServerHello bytes than it has received in valid
-  ClientHello datagrams for that key, duplicates included (448 bytes each): it
-  sends the next 448-byte datagram only when received minus sent is at least
-  448. KeyFetch is exempt (one 448-byte request yields 10752 bytes) and is
-  bounded instead by local rate limits (below).
+  copy 1 once all 30 ClientHello fragment indices have arrived again since the
+  schedule last (re)started, i.e. a whole fresh copy (this implementation; a
+  restart on less would break the bound below).
+- **Amplification bound.** The responder sends its ServerHello flight exactly as
+  the initiator sends its ClientHello: three copies on the schedule above,
+  stopped early on confirmation, with no byte budget tied to the ClientHello
+  bytes received. It answers only a complete ClientHello (30 × 448 = 13440
+  bytes) and each flight is 3 × 26 × 448 = 34944 bytes, so a forged ClientHello
+  is amplified at most **2.6×** (QUIC allows 3×). A replayed identical
+  ClientHello, or the whole fresh copy that restarts a finished schedule, costs
+  the sender another 13440 bytes per flight, still ≤ 2.6×. KeyFetch (one
+  448-byte request yields 10752 bytes, 24×) is bounded instead by local rate
+  limits (below).
 
 ### Responder reassembly
 
@@ -1758,9 +1768,11 @@ response budget are **not** part of STP. No anti-spoofing/strict
 anti-amplification guarantee is claimed; such an exchange requires a separately
 specified compatible mechanism or a distinct selector.
 
-pqIK3 differs: a ClientHello is 30 datagrams, and its ServerHello bytes are
-capped per (source, `hs_id`) by the ClientHello bytes received, so ServerHello
-cannot amplify. Its KEM/DH work and KeyFetch responses (24 datagrams per
+pqIK3 differs: a ServerHello flight (34944 bytes) answers only a complete
+30-datagram ClientHello (13440 bytes), and each restart needs another whole
+ClientHello copy, so ServerHello amplifies at most 2.6× per forged ClientHello;
+the pump-wide ClientHello work limit and the reassembly table limit bound the
+total. Its KEM/DH work and KeyFetch responses (24 datagrams per
 448-byte request, a 24× reflection) are bounded only by the local rate limits
 in "Resource limits (local policy)". KeyFetch reveals whether an address
 serves a given `id` to anyone who knows that `id`.

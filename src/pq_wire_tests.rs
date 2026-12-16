@@ -228,7 +228,7 @@ fn run_pacer(n: usize) -> (Vec<(u64, usize, usize)>, u64) {
     loop {
         let pos = p.position();
         let mut copy = pos.map(|x| x.0).unwrap_or(0);
-        let w = p.poll(now, None, |i| {
+        let w = p.poll(now, |i| {
             out.push((now, copy, i));
             if i == n - 1 {
                 copy += 1;
@@ -245,7 +245,8 @@ fn run_pacer(n: usize) -> (Vec<(u64, usize, usize)>, u64) {
 
 #[test]
 fn pacer_spacing_constants() {
-    assert_eq!(COPY_SPACING_NS, [358_400, 3_584_000, 35_840_000]);
+    assert_eq!(COPY_SPACING_NS, [179_200, 4_480_000, 44_800_000]);
+    assert_eq!(COPY_GAP_NS, 10 * MS);
 }
 
 #[test]
@@ -255,39 +256,43 @@ fn pacer_copy_times_client_hello() {
     for (k, &(_, copy, i)) in out.iter().enumerate() {
         assert_eq!((copy, i), (k / 30, k % 30));
     }
-    // Copy k ends where copy k+1 starts.
-    assert_eq!(out[30].0, 10_752_000);
-    assert_eq!(out[60].0, 118_272_000);
-    assert_eq!(end, 1_193_472_000);
+    // Copy k+1 starts 10 ms after copy k ends.
+    assert_eq!(out[30].0, 5_376_000 + 10 * MS);
+    assert_eq!(out[60].0, 159_776_000);
+    assert_eq!(end, 1_503_776_000);
     assert_eq!(end, three_copy_duration_ns(30));
-    assert_eq!(out[1].0 - out[0].0, 358_400);
-    assert_eq!(out[31].0 - out[30].0, 3_584_000);
-    assert_eq!(out[61].0 - out[60].0, 35_840_000);
+    assert_eq!(out[1].0 - out[0].0, 179_200);
+    assert_eq!(out[31].0 - out[30].0, 4_480_000);
+    assert_eq!(out[61].0 - out[60].0, 44_800_000);
+    assert_eq!(out[30].0 - out[29].0, 179_200 + 10 * MS);
+    assert_eq!(out[60].0 - out[59].0, 4_480_000 + 10 * MS);
 }
 
 #[test]
 fn pacer_copy_times_server_hello_and_key_fetch() {
     let (out, end) = run_pacer(26);
     assert_eq!(out.len(), 78);
-    assert_eq!(out[26].0, 9_318_400);
-    assert_eq!(out[52].0, 102_502_400);
-    assert_eq!(end, 1_034_342_400);
+    assert_eq!(out[26].0, 14_659_200);
+    assert_eq!(out[52].0, 141_139_200);
+    assert_eq!(end, 1_305_939_200);
+    assert_eq!(end, three_copy_duration_ns(26));
     let (out, end) = run_pacer(8);
     assert_eq!(out.len(), 24);
-    assert_eq!(out[8].0, 2_867_200);
-    assert_eq!(out[16].0, 31_539_200);
-    assert_eq!(end, 318_259_200);
+    assert_eq!(out[8].0, 11_433_600);
+    assert_eq!(out[16].0, 57_273_600);
+    assert_eq!(end, 415_673_600);
+    assert_eq!(end, three_copy_duration_ns(8));
 }
 
 #[test]
 fn pacer_early_stop() {
     let mut p = Pacer::new(30, 0);
     let mut sent = 0;
-    let w = p.poll(1_000_000, None, |_| sent += 1);
-    assert_eq!(sent, 3); // due at 0, 0.3584, 0.7168 ms
-    assert_eq!(w, Some(3 * 358_400));
+    let w = p.poll(500_000, |_| sent += 1);
+    assert_eq!(sent, 3); // due at 0, 0.1792, 0.3584 ms
+    assert_eq!(w, Some(3 * 179_200));
     p.stop();
-    assert_eq!(p.poll(10 * SEC, None, |_| sent += 1), None);
+    assert_eq!(p.poll(10 * SEC, |_| sent += 1), None);
     assert_eq!(sent, 3);
     assert_eq!(p.state(), PacerState::Stopped);
 }
@@ -297,47 +302,35 @@ fn pacer_late_poll_catches_up_but_long_stall_rebases() {
     let mut p = Pacer::new(30, 0);
     let mut sent = Vec::new();
     // 5 ms late: within the catch-up window, burst of everything due.
-    p.poll(5_000_000, None, |i| sent.push(i));
-    assert_eq!(sent, (0..14).collect::<Vec<_>>());
+    p.poll(5_000_000, |i| sent.push(i));
+    assert_eq!(sent, (0..28).collect::<Vec<_>>());
     // 50 ms later: re-bases at now, one datagram, next one spacing later.
     sent.clear();
-    let w = p.poll(55_000_000, None, |i| sent.push(i));
-    assert_eq!(sent, vec![14]);
-    assert_eq!(w, Some(55_000_000 + 358_400));
+    let w = p.poll(55_000_000, |i| sent.push(i));
+    assert_eq!(sent, vec![28]);
+    assert_eq!(w, Some(55_000_000 + 179_200));
 }
 
 #[test]
-fn pacer_budget_pauses_not_drops() {
-    let mut p = Pacer::new(26, 0);
+fn pacer_gap_honoured() {
+    let mut p = Pacer::new(8, 0);
     let mut sent = Vec::new();
-    let mut budget = 3 * PQ_DATAGRAM_SIZE as u64 + 100;
-    let w = p.poll(10 * MS, Some(&mut budget), |i| sent.push(i));
-    assert_eq!(w, None);
-    assert_eq!(sent, vec![0, 1, 2]);
-    assert_eq!(budget, 100);
-    assert_eq!(p.state(), PacerState::Blocked);
-    // Still blocked without budget.
-    assert_eq!(p.poll(20 * MS, Some(&mut budget), |i| sent.push(i)), None);
-    // Budget arrives at 50 ms: the paused datagram goes at once and the schedule follows from there.
-    budget += 2 * PQ_DATAGRAM_SIZE as u64;
-    let w = p.poll(50 * MS, Some(&mut budget), |i| sent.push(i));
-    assert_eq!(sent, vec![0, 1, 2, 3]);
-    assert_eq!(w, Some(50 * MS + 358_400));
-    let w = p.poll(50 * MS + 358_400, Some(&mut budget), |i| sent.push(i));
-    assert_eq!(sent, vec![0, 1, 2, 3, 4]);
-    // Budget is short again but datagram 5 is not due yet, so the pacer is merely waiting.
-    assert_eq!(w, Some(50 * MS + 2 * 358_400));
-    assert_eq!(budget, 100);
-    // Nothing is skipped: with unlimited budget the rest of all three copies follows.
-    let mut unlimited = u64::MAX;
-    let mut now = 60 * MS;
-    while let Some(w) = p.poll(now, Some(&mut unlimited), |i| sent.push(i)) {
-        now = w;
+    // Copy 1 (8 × 0.1792 ms) is done by 1.3 ms; copy 2 waits for the 10 ms gap.
+    let w = p.poll(1_300_000, |i| sent.push(i));
+    assert_eq!(sent.len(), 8);
+    assert_eq!(w, Some(8 * 179_200 + 10 * MS));
+    assert_eq!(p.position(), Some((1, 0)));
+    // Polled inside the gap: nothing goes.
+    assert_eq!(p.poll(11 * MS, |i| sent.push(i)), Some(11_433_600));
+    assert_eq!(sent.len(), 8);
+    assert_eq!(p.scheduled_end(), three_copy_duration_ns(8));
+    // A poll at the gap's end sends copy 2 fragment 0; copy 3 also waits 10 ms after copy 2.
+    let mut now = 11_433_600;
+    while p.position().map(|x| x.0) == Some(1) {
+        now = p.poll(now, |i| sent.push(i)).unwrap();
     }
-    assert_eq!(sent.len(), 78);
-    for (k, &i) in sent.iter().enumerate() {
-        assert_eq!(i, k % 26);
-    }
+    assert_eq!(sent.len(), 16);
+    assert_eq!(now, 11_433_600 + 8 * 4_480_000 + 10 * MS);
 }
 
 // ----- initiator -----
@@ -357,19 +350,19 @@ fn run_initiator(f: &mut InitiatorFlight, until: u64) -> (Vec<(u64, Datagram)>, 
 #[test]
 fn initiator_whole_flight_retry_until_deadline() {
     let body = ch_body(4);
-    let deadline = 5 * SEC;
+    let deadline = 6 * SEC;
     let mut f = InitiatorFlight::new(HS, R_PREFIX, &body, 0, deadline);
     let (out, st) = run_initiator(&mut f, u64::MAX);
     assert_eq!(st, InitiatorStatus::TimedOut);
     let first = &out[..90];
-    let retry_at = 1_193_472_000 + SEC;
+    let retry_at = 1_503_776_000 + SEC;
     assert_eq!(out[90].0, retry_at);
     // Retry is the whole ClientHello again, byte-identical, same schedule.
     for k in 0..90 {
         assert_eq!(out[90 + k].1, first[k].1);
         assert_eq!(out[90 + k].0 - retry_at, first[k].0);
     }
-    let retry2 = retry_at + 1_193_472_000 + SEC;
+    let retry2 = retry_at + 1_503_776_000 + SEC;
     assert_eq!(out[180].0, retry2);
     assert_eq!(f.attempts(), 3);
     assert!(out.iter().all(|&(t, _)| t < deadline));
@@ -451,11 +444,7 @@ fn responder_reassembles_with_loss_and_duplicates() {
         for (n, &i) in feed.iter().enumerate() {
             let ev = r.on_client_hello(n as u64 * MS, IP, 4000, &ds[i]);
             match ev {
-                ClientHelloEvent::Complete {
-                    key,
-                    body: got,
-                    received_bytes,
-                } => {
+                ClientHelloEvent::Complete { key, body: got } => {
                     completes += 1;
                     assert_eq!(
                         key,
@@ -466,7 +455,6 @@ fn responder_reassembles_with_loss_and_duplicates() {
                         }
                     );
                     assert_eq!(&got[..], &body[..]);
-                    assert_eq!(received_bytes, (n as u64 + 1) * 448);
                 }
                 ClientHelloEvent::Stored => assert!(!seen[i]),
                 ClientHelloEvent::Duplicate => assert!(seen[i] || completes == 1),
@@ -475,12 +463,6 @@ fn responder_reassembles_with_loss_and_duplicates() {
             seen[i] = true;
         }
         assert_eq!(completes, seen.iter().all(|&s| s) as u32, "seed {seed}");
-        let key = FlightKey {
-            ip: IP,
-            port: 4000,
-            hs_id: HS,
-        };
-        assert_eq!(r.budget(&key).unwrap().0, feed.len() as u64 * 448);
     }
 }
 
@@ -587,26 +569,29 @@ fn run_responder(r: &mut Responder, from: u64, until: u64) -> Vec<(u64, Datagram
     }
 }
 
+/// No anti-amplification budget: a single complete ClientHello copy (13,440 B, no duplicates) gets the whole
+/// three-copy ServerHello flight on the pacer's schedule (34,944 B, 2.6×). A lone late fragment does not restart it.
 #[test]
-fn responder_send_budget_limits_spoofed_single_copy() {
+fn responder_server_hello_not_held_back_and_single_copy_answered_once() {
     let mut r = Responder::new(ResponderConfig::default());
     let key = complete_client_hello(&mut r, 0, 1);
-    assert_eq!(r.budget(&key), Some((30 * 448, 0)));
     assert!(r.start_reply(0, &key, R_PREFIX, &sh_body(10)));
     let out = run_responder(&mut r, 0, 4 * SEC);
-    // 13440 received bytes allow 30 datagrams: copy 1 and 4 of copy 2, then it pauses.
-    assert_eq!(out.len(), 30);
-    assert_eq!(r.budget(&key), Some((30 * 448, 30 * 448)));
-    // One more ClientHello fragment releases exactly one more datagram, at once.
+    let (times, _) = run_pacer(26);
+    assert_eq!(out.len(), 78);
+    for (k, (t, d)) in out.iter().enumerate() {
+        assert_eq!(*t, times[k].0);
+        assert_eq!(
+            decode_server_hello_fragment(d).unwrap().index as usize,
+            k % 26
+        );
+    }
     let ds = encode_client_hello(&HS, &ch_body(9));
     assert_eq!(
         r.on_client_hello(2 * SEC, IP, 7, &ds[0]),
         ClientHelloEvent::Answered
     );
-    let more = run_responder(&mut r, 2 * SEC, 4 * SEC);
-    assert_eq!(more.len(), 1);
-    assert_eq!(more[0].0, 2 * SEC);
-    assert_eq!(decode_server_hello_fragment(&more[0].1).unwrap().index, 4);
+    assert!(run_responder(&mut r, 2 * SEC, 4 * SEC).is_empty());
 }
 
 #[test]
@@ -618,18 +603,24 @@ fn responder_confirm_stops_and_restart_after_schedule_end() {
     assert!(!r.start_reply(0, &key, R_PREFIX, &sh));
     let out = run_responder(&mut r, 0, 2 * SEC);
     assert_eq!(out.len(), 78);
-    assert_eq!(out.last().unwrap().0, 1_034_342_400 - 35_840_000);
-    // A late ClientHello fragment restarts the schedule from fragment 0, within the remaining budget.
+    assert_eq!(out.last().unwrap().0, 1_305_939_200 - 44_800_000);
+    // A whole late ClientHello copy (any order, with duplicates) restarts the full schedule from fragment 0 once
+    // its last missing index arrives.
     let ds = encode_client_hello(&HS, &ch_body(9));
-    assert_eq!(
-        r.on_client_hello(3 * SEC, IP, 7, &ds[5]),
-        ClientHelloEvent::Answered
-    );
-    let again = run_responder(&mut r, 3 * SEC, 4 * SEC);
-    let budget_left = (91 * 448 - 78 * 448) / 448;
-    assert_eq!(again.len(), budget_left);
+    for i in (0..30).rev().chain([3, 7]) {
+        assert_eq!(
+            r.on_client_hello(3 * SEC, IP, 7, &ds[i]),
+            ClientHelloEvent::Answered
+        );
+        if i == 1 {
+            assert!(run_responder(&mut r, 3 * SEC, 3 * SEC).is_empty());
+        }
+    }
+    let again = run_responder(&mut r, 3 * SEC, 4_500 * MS);
+    assert_eq!(again.len(), 78);
     assert_eq!(again[0].0, 3 * SEC);
     assert_eq!(again[0].1, out[0].1);
+    assert_eq!(again.last().unwrap().0 - 3 * SEC, out.last().unwrap().0);
     // Confirmation stops it for good.
     assert!(r.confirm(&key));
     assert_eq!(
@@ -656,7 +647,8 @@ fn responder_reject_ignores_hs_id() {
     assert!(run_responder(&mut r, 1, SEC).is_empty());
 }
 
-/// Both sides over a lossy, delayed link; the handshake completes and the responder never exceeds its budget.
+/// Both sides over a lossy, delayed link; the handshake completes and the responder sends at most 2.6× the
+/// ClientHello bytes it received.
 #[test]
 fn handshake_flight_end_to_end_with_loss() {
     for seed in 1..10u64 {
@@ -672,6 +664,7 @@ fn handshake_flight_end_to_end_with_loss() {
         let mut init_wake = Some(0);
         let mut resp_wake: Option<u64> = None;
         let mut done_at = None;
+        let (mut resp_rx, mut resp_tx) = (0u64, 0u64);
         while done_at.is_none() {
             while let Some((&(t, s), _)) = net.first_key_value() {
                 if t > now {
@@ -679,6 +672,7 @@ fn handshake_flight_end_to_end_with_loss() {
                 }
                 let (to_resp, d) = net.remove(&(t, s)).unwrap();
                 if to_resp {
+                    resp_rx += 1;
                     if let ClientHelloEvent::Complete { key, body, .. } =
                         resp.on_client_hello(now, IP, 9, &d)
                     {
@@ -711,19 +705,17 @@ fn handshake_flight_end_to_end_with_loss() {
             if resp_wake.is_some_and(|w| w <= now) {
                 let mut sent = Vec::new();
                 resp_wake = resp.poll(now, |_, d| sent.push(*d));
+                resp_tx += sent.len() as u64;
+                // 78 ServerHello datagrams per 30 ClientHello datagrams received at most.
+                assert!(
+                    resp_tx * 30 <= resp_rx * 78,
+                    "seed {seed}: {resp_tx} > 2.6 × {resp_rx}"
+                );
                 for d in sent {
                     if !rng.chance(10) {
                         seq += 1;
                         net.insert((now + delay, seq), (false, d));
                     }
-                }
-                let key = FlightKey {
-                    ip: IP,
-                    port: 9,
-                    hs_id: HS,
-                };
-                if let Some((rx, tx)) = resp.budget(&key) {
-                    assert!(tx <= rx);
                 }
             }
             now = [
@@ -793,14 +785,14 @@ fn key_fetch_end_to_end_recovers_from_copy_loss() {
     assert_eq!(client.poll(now), KeyFetchStatus::Complete);
     assert_eq!(&client.blob().unwrap()[..], &b[..]);
     // Completed by copy 3 fragment 7 (odd fragments were missing until copy 3).
-    assert_eq!(complete_at, Some(31_539_200 + 7 * 35_840_000));
+    assert_eq!(complete_at, Some(57_273_600 + 7 * 44_800_000));
 }
 
 #[test]
 fn key_fetch_failure_timing_and_foreign_fragments() {
     let id = id_with_prefix(0x10, 0x20, 5);
     let (mut client, _) = KeyFetchClient::start(&id, 1000);
-    let fail_at = 1000 + 318_259_200 + SEC;
+    let fail_at = 1000 + 415_673_600 + SEC;
     assert_eq!(client.fail_at(), fail_at);
     // A response from a different prefix is ignored.
     let other = encode_key_fetch_response(sender_prefix_for(&id) + 2, &blob(1));

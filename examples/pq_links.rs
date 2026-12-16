@@ -41,8 +41,10 @@ const IP_UDP: usize = 28;
 const MAGIC1: u64 = 0x50c1_9a1d_bb89;
 const KF_SEL: u64 = MAGIC1 + 60;
 const IK_SEL: u64 = 0xa91a_aca6_f0f9;
-/// Copy spacing of one 448-byte datagram at 10, 1 and 0.1 Mbit/s (pq_wire::COPY_SPACING_NS).
-const SPACING_NS: [u64; 3] = [358_400, 3_584_000, 35_840_000];
+/// Copy spacing of one 448-byte datagram at 20, 0.8 and 0.08 Mbit/s (pq_wire::COPY_SPACING_NS).
+const SPACING_NS: [u64; 3] = [179_200, 4_480_000, 44_800_000];
+/// Idle gap before copies 2 and 3 (pq_wire::COPY_GAP_NS).
+const COPY_GAP_NS: u64 = 10 * MS;
 const APP_KF_ATTEMPTS: usize = 3;
 /// `--seed`: mixed into every trial's loss/outage seed (the same seed replays the same patterns).
 static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -711,7 +713,8 @@ struct Trial {
     sh_copy: u16,
     ch_resends: u16,
     sh_restarts: u16,
-    /// ServerHello datagrams the anti-amplification budget held back, and total hold.
+    /// ServerHello datagrams held back behind ClientHello deliveries (the signature of the removed
+    /// anti-amplification budget; a check that nothing holds the flight back), and total hold.
     budget_held: u32,
     budget_held_ms: f64,
     first_msg_fate: i8,
@@ -910,7 +913,7 @@ fn analyse(r: &mut Trial, out: &RelayOut, attempt_start: u64, connected_at: u64)
     if ch1.len() == 30 {
         r.ch_copy1_span_ms = (ch1[29] - ch1[0]) as f64 / 1e6;
     }
-    // Anti-amplification: a ServerHello datagram was held back by the budget if it left exactly when
+    // Held back: a ServerHello datagram counts if it left exactly when
     // the server's received ClientHello count reached its own sent count (within 1.5 ms of that
     // ClientHello delivery) and later than its pacing slot would have put it.
     let mut chd: Vec<u64> = recs.iter().filter(|x| x.kind == K_CH && x.deliver > 0).map(|x| x.deliver).collect();
@@ -919,7 +922,7 @@ fn analyse(r: &mut Trial, out: &RelayOut, attempt_start: u64, connected_at: u64)
     for k in 1..sh.len() {
         let (prev, cur) = (sh[k - 1], sh[k]);
         let copy_of = |x: &Rec| ((x.occ as usize - 1) % 3).min(2);
-        let expect = if cur.idx == 0 { SPACING_NS[copy_of(prev)] } else { SPACING_NS[copy_of(cur)] };
+        let expect = if cur.idx == 0 { SPACING_NS[copy_of(prev)] + COPY_GAP_NS } else { SPACING_NS[copy_of(cur)] };
         let gap = cur.t - prev.t;
         let before = chd.partition_point(|&d| d <= cur.t);
         let sent = k + 1;
