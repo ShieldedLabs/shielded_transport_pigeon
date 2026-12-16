@@ -113,6 +113,8 @@ selection is separate from the address's Magic1 cryptographic-profile selector.
   attempt only when the listening side has the larger key (the IK/pqIK3 tie-break
   makes the larger key the responder); in the other order nobody answers and both
   attempts end in `ConnectFailed { TimedOut }` after the 30 s connect timeout.
+  Peer-to-peer applications where both sides may dial should connect from an
+  identity they are listening with; then a simultaneous connect always resolves.
 - `try_connect(&from, address)` connects as the local identity `from`, which need
   not be listening (its magic1 must match the address's); reconnects of that
   association reuse it. `try_listen`, `try_connect`, `try_disconnect(peer)` and
