@@ -105,7 +105,14 @@ selection is separate from the address's Magic1 cryptographic-profile selector.
   `LISTEN_SLOTS` = 64 at once; listening again with the same identity reuses its
   slot). `stop_listen(&public)` cannot fail and takes effect at once: new incoming
   handshakes for that public key/id are refused, Listen records still queued for it
-  are void, and established associations stay up.
+  are void, and established associations stay up. Only a listening identity answers
+  any incoming hello (IK, plaintext, pqIK3, KeyFetch): an association whose local
+  identity is not listening (after `stop_listen`, or opened from one that never
+  listened) keeps running but cannot be replaced, re-keyed or pqIK3-migrated by the
+  peer. A simultaneous connect toward a non-listening key resolves through our own
+  attempt only when the listening side has the larger key (the IK/pqIK3 tie-break
+  makes the larger key the responder); in the other order nobody answers and both
+  attempts end in `ConnectFailed { TimedOut }` after the 30 s connect timeout.
 - `try_connect(&from, address)` connects as the local identity `from`, which need
   not be listening (its magic1 must match the address's); reconnects of that
   association reuse it. `try_listen`, `try_connect`, `try_disconnect(peer)` and

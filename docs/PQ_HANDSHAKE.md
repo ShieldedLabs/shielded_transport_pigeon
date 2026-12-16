@@ -373,6 +373,11 @@ replacement, unchanged; only the trigger is new:
   identity, selector and application must match; one candidate per association;
   the work gates (one attempt per 250 ms per association, 64 per second per
   pump); and a BLAKE3 digest of each established ClientHello to ignore duplicates.
+- Only a listening identity answers (strict responder rule, as for every hello and
+  KeyFetch): the responder's local identity must be listening (`try_listen`) when
+  the ClientHello arrives. An existing association lends its identity to nothing,
+  so a migration toward an identity that never listened, or after `stop_listen`,
+  gets no ServerHello and fails as below; the old association carries on.
 - A failed migration (no complete ServerHello before the timeout) is dropped
   silently: no events, the old association continues untouched, and the next
   attempt starts one interval after the failed one started.

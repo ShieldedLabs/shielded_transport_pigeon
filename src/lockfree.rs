@@ -612,8 +612,9 @@ pub mod lockfree {
         /// key/id. Cannot fail and takes effect at once, even with a full control ring: the pump
         /// refuses new handshakes for it from now on and ignores every Listen record for it
         /// admitted before this call. A later `try_listen` listens again. Established
-        /// associations (and their replacement or self-migration handshakes from the same peer
-        /// address) are not affected.
+        /// associations keep running, but only listening identities answer hellos: from this
+        /// call on the peer can no longer replace, re-key or pqIK3-migrate an association of
+        /// this identity.
         pub fn stop_listen(&mut self, public: &[u8; 32]) {
             let n = self.owner.inner.native.get().unwrap();
             for (slot, entry) in self.listen.iter_mut().enumerate() {

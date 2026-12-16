@@ -7660,38 +7660,23 @@ impl ListenTable {
     }
 }
 /// The local identities an incoming handshake (or KeyFetch) from ip:port with this magic1 may
-/// be answered with: every live listening identity, then the identity of any association or
-/// attempt that already exists with that exact peer address and is not listening. The second
-/// group keeps simultaneous initiation, restart replacement and pqIK3 self-migration working
-/// for associations opened from a non-listening identity or after `stop_listen`; it never
-/// admits a peer address that has no association with that identity.
+/// be answered with: ONLY the live listening identities with that magic1 (strict responder
+/// rule). An existing association or attempt with the same peer address lends its identity
+/// to nothing: after `stop_listen`, or for an identity that never listened, an established
+/// association keeps running but the peer cannot replace, re-key or pqIK3-migrate it, and a
+/// simultaneous connect toward such an identity resolves only through our own attempt, and
+/// only when the tie-break makes the peer's side the responder (our key is the smaller one);
+/// otherwise neither side answers and both attempts time out (tests/listen.rs).
+/// Callers: the IK/plaintext and pqIK3/KeyFetch receive paths and hello_backlog.
 fn handshake_identities<'a>(
     listen: &'a ListenTable,
     stops: Option<&'a [std::sync::atomic::AtomicU64]>,
-    connections_map: &HashMap<ConnectionKey, ConnectionTrackingData>,
-    ip: Ipv6Addr,
-    port: u16,
     magic1: u64,
-) -> Vec<std::borrow::Cow<'a, IdentityKeyPair>> {
-    let usable = |kp: &IdentityKeyPair| {
-        kp.magic1 == magic1 && (magic1 != CONNECT_MAGIC1_PQ3 || kp.pq.is_some())
-    };
-    let mut candidates: Vec<std::borrow::Cow<'a, IdentityKeyPair>> = listen
+) -> Vec<&'a IdentityKeyPair> {
+    listen
         .active(stops)
-        .filter(|kp| usable(kp))
-        .map(std::borrow::Cow::Borrowed)
-        .collect();
-    for c in connections_map.values() {
-        let kp = &c.my_transport_identity_keypair;
-        if c.other_ip == ip
-            && c.other_port == port
-            && usable(kp)
-            && !candidates.iter().any(|known| **known == *kp)
-        {
-            candidates.push(std::borrow::Cow::Owned(kp.clone()));
-        }
-    }
-    candidates
+        .filter(|kp| kp.magic1 == magic1 && (magic1 != CONNECT_MAGIC1_PQ3 || kp.pq.is_some()))
+        .collect()
 }
 /// Responder path of one pqIK3 ClientHello fragment (docs/PQ_HANDSHAKE.md §3.3–§3.5):
 /// reassembly; on a complete ClientHello digest dedupe, the work gates, read_message_1,
@@ -7702,7 +7687,7 @@ fn handshake_identities<'a>(
 fn pq_client_hello(
     pq_pump: &mut PqPump,
     connections_map: &mut HashMap<ConnectionKey, ConnectionTrackingData>,
-    my_keypairs: &[std::borrow::Cow<'_, IdentityKeyPair>],
+    my_keypairs: &[&IdentityKeyPair],
     application_protocols: &[u64],
     replacement_work: &mut ReplacementRate,
     is_waiting: impl Fn(&ConnectionKey) -> bool,
@@ -10292,8 +10277,8 @@ pub(crate) fn new_reference_pump_with_options(
                             let listen_stops =
                                 thread_inner.native.get().map(|n| &n.listen_min_seq[..]);
                             // PQ selectors are classified only while some pqIK3 identity can
-                            // answer from this source (listening, or an association's own);
-                            // otherwise the receive path stays the IK/plaintext one.
+                            // answer (one is listening); otherwise the receive path stays the
+                            // IK/plaintext one.
                             let mut pq_identities = Vec::new();
                             let mut pq_selector =
                                 crate::pq_wire::classify_selector(&packet_memory_encrypted[..buf_len]);
@@ -10301,9 +10286,6 @@ pub(crate) fn new_reference_pump_with_options(
                                 pq_identities = handshake_identities(
                                     &listen_table,
                                     listen_stops,
-                                    &connections_map,
-                                    other_ip_addr,
-                                    other_port,
                                     CONNECT_MAGIC1_PQ3,
                                 );
                                 if pq_identities.is_empty() {
@@ -10363,7 +10345,7 @@ pub(crate) fn new_reference_pump_with_options(
                             }
                             let magic1 = first_six_bytes;
                             // Only hello-sized packets can use an identity: junk with a known
-                            // magic1 costs no association scan.
+                            // magic1 costs no listen-table scan.
                             let my_keypairs = if (magic1 == CONNECT_MAGIC1_PLAIN_TEXT
                                 && buf_len == 6 + 32 + MAGIC2_BLOCK_SIZE)
                                 || (buf_len == 359
@@ -10372,9 +10354,6 @@ pub(crate) fn new_reference_pump_with_options(
                                 handshake_identities(
                                     &listen_table,
                                     listen_stops,
-                                    &connections_map,
-                                    other_ip_addr,
-                                    other_port,
                                     magic1,
                                 )
                             } else {

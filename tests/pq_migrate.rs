@@ -148,6 +148,47 @@ fn restart_replacement_still_replaces() {
     p.exchange(&mut tx, &mut rx, 7);
 }
 
+/// (c2) Strict responder rule: once the responder stops listening with its identity, a
+/// self-migration toward it gets no ServerHello. The attempts fail silently (no events,
+/// counted as failures, no KeyFetch, no endless redial), the old association carries on,
+/// and listening again lets the next attempt migrate.
+#[test]
+fn migration_toward_a_stopped_identity_fails_and_the_old_association_carries_on() {
+    let rx_key = pq_key();
+    let mut p = Pair::new(vec![pq_key()], vec![rx_key.clone()], 1000, 700);
+    let (tx_peer, tx_hash) = p.connect(&rx_key);
+    let (rx_peer, rx_hash) = p.rx_connected();
+    let mut tx = Side::new(tx_peer, tx_hash);
+    let mut rx = Side::new(rx_peer, rx_hash);
+    p.rx.stop_listen(rx_key.public[..].try_into().unwrap());
+    let started = Instant::now();
+    while p.tx.stats().pq_migration_failures < 2 {
+        p.exchange(&mut tx, &mut rx, 9);
+        assert!(started.elapsed() < Duration::from_secs(15), "no failed attempts");
+    }
+    let hellos = p.relay.client_hellos.load(Ordering::Relaxed);
+    assert!(hellos > 0, "attempts were sent");
+    assert_eq!((tx.pairs, rx.pairs), (0, 0), "a refused migration raises no events");
+    let ts = p.tx.stats();
+    assert_eq!((ts.pq_migrations, tx.hashes.len(), rx.hashes.len()), (0, 1, 1));
+    // One attempt per interval, not a redial loop: ~1 attempt/s over the elapsed time.
+    let attempts = ts.pq_migrations_started;
+    let secs = started.elapsed().as_secs() + 2;
+    assert!(attempts <= secs, "{attempts} migration attempts in ~{secs} s");
+    assert_eq!(p.relay.key_fetches.load(Ordering::Relaxed), 1, "no KeyFetch for migrations");
+    p.exchange(&mut tx, &mut rx, 10);
+
+    assert!(p.rx.try_listen(&rx_key));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while tx.pairs == 0 || rx.pairs == 0 || tx.hashes.last() != rx.hashes.last() {
+        tx.poll(&mut p.tx, |_| {});
+        rx.poll(&mut p.rx, |_| {});
+        assert!(Instant::now() < deadline, "no migration after listening again");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    p.exchange(&mut tx, &mut rx, 11);
+}
+
 /// (d) IK associations never migrate, whatever the interval.
 #[test]
 fn ik_never_migrates() {

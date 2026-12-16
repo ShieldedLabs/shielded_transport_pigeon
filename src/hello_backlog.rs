@@ -193,19 +193,12 @@ impl HelloBacklog {
             return;
         };
         let magic1 = load_u48(&hello.packet[0..6]);
-        // The identity as the pump would choose it now: still listening, or still used by an
-        // association with this peer address (handshake_identities).
-        let Some(my_kp) = handshake_identities(
-            cx.listen,
-            cx.listen_stops,
-            cx.connections,
-            hello.other_ip,
-            hello.other_port,
-            magic1,
-        )
-        .into_iter()
-        .find(|kp| kp.public[..] == hello.identity[..])
-        .map(std::borrow::Cow::into_owned) else {
+        // The identity as the pump would choose it now: only a still-listening identity
+        // answers (strict responder rule, handshake_identities).
+        let Some(my_kp) = handshake_identities(cx.listen, cx.listen_stops, magic1)
+            .into_iter()
+            .find(|kp| kp.public[..] == hello.identity[..])
+            .cloned() else {
             self.digests.remove(&(hello.digest, hello.identity));
             return;
         };

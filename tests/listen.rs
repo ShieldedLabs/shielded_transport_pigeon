@@ -30,7 +30,9 @@ struct Node {
 }
 impl Node {
     fn with_control(control: usize) -> Self {
-        let port = free_port();
+        Self::on_port(free_port(), control)
+    }
+    fn on_port(port: u16, control: usize) -> Self {
         let (pump, ep) = new_pump_with_options(
             port,
             None,
@@ -293,4 +295,119 @@ fn connect_with_mismatched_or_own_identity_fails_invalid_address() {
     // Self-connect guard: from.public == the address key.
     assert!(client.ep.try_connect(&server_key, server.address(&server_key)));
     assert!(matches!(client.outcome(Duration::from_secs(5)), Some(Err(ConnectFailure::InvalidAddress))));
+}
+
+/// Strict responder rule: after `stop_listen` a restarted peer (same key, same address) gets
+/// no answer, so it cannot replace the established association; the server sees no events.
+/// Listening again lets the same restart replace it (Disconnected{Replaced} + Connected).
+#[test]
+fn restart_replacement_toward_a_stopped_identity_is_refused() {
+    let mut server = Node::started();
+    let mut client = Node::started();
+    let client_port = client.port;
+    let (server_key, client_key) = (ik_key(), ik_key());
+    assert!(server.ep.try_listen(&server_key));
+    connect_and_exchange(&mut client, &client_key, &mut server, &server_key);
+
+    server.ep.stop_listen(&public(&server_key));
+    drop(client);
+    // The restarted client: same port, same identity, a fresh pump.
+    let mut client = Node::on_port(client_port, 256);
+    client.start();
+    let queued = server.ep.stats().hello_queued;
+    assert!(client.ep.try_connect(&client_key, server.address(&server_key)));
+    assert!(client.outcome(REFUSED).is_none(), "replacement answered by a stopped identity");
+    assert!(server.ep.try_recv().is_none(), "server saw an event for a refused replacement");
+    assert_eq!(server.ep.stats().hello_queued, queued, "a refused hello costs no handshake");
+    assert!(client.ep.try_disconnect(server.address(&server_key).connection_key()));
+    std::thread::sleep(Duration::from_millis(100));
+    while client.ep.try_recv().is_some() {}
+
+    // Listening again: the same restart now replaces the old association.
+    assert!(server.ep.try_listen(&server_key));
+    assert!(client.ep.try_connect(&client_key, server.address(&server_key)));
+    let c_peer = client.connected(Duration::from_secs(20));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut replaced = false;
+    let s_peer = loop {
+        match server.ep.try_recv() {
+            Some(Event::Disconnected { reason, .. }) => {
+                assert_eq!(reason, DisconnectReason::Replaced);
+                replaced = true;
+            }
+            Some(Event::Connected { peer, .. }) => break peer,
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+        assert!(Instant::now() < deadline, "no replacement after listening again");
+    };
+    assert!(replaced, "Connected without Disconnected{{Replaced}}");
+    client.send(c_peer, b"after restart");
+    server.expect_message(s_peer, b"after restart");
+    server.send(s_peer, b"welcome back");
+    client.expect_message(c_peer, b"welcome back");
+}
+
+/// Two IK keys, the first with the larger 32-byte public key when `first_larger`.
+fn ordered_ik_keys(first_larger: bool) -> (IdentityKeyPair, IdentityKeyPair) {
+    let (x, y) = (ik_key(), ik_key());
+    if (x.public > y.public) == first_larger { (x, y) } else { (y, x) }
+}
+/// No further event on either node for `wait`: no second association, failure or loop.
+fn quiet(nodes: [&mut Node; 2], wait: Duration) {
+    std::thread::sleep(wait);
+    for n in nodes {
+        if let Some(ev) = n.ep.try_recv() {
+            panic!("unexpected event after settling: {}", match ev {
+                Event::Connected { .. } => "Connected",
+                Event::ConnectFailed { .. } => "ConnectFailed",
+                Event::Disconnected { .. } => "Disconnected",
+                Event::Message { .. } => "Message",
+                Event::ReceiveMaximum { .. } => "ReceiveMaximum",
+            });
+        }
+    }
+}
+
+/// Strict responder rule, simultaneous connect: `a` listens, `b` does not, and `a` has the
+/// larger key, so the IK tie-break makes `a` the responder to `b`'s hello; `a`'s own hello
+/// toward `b`'s non-listening key is never answered. The pair resolves through `b`'s attempt:
+/// one Connected on each side and traffic both ways.
+#[test]
+fn simultaneous_connect_toward_a_non_listening_smaller_key_resolves() {
+    let mut a = Node::started();
+    let mut b = Node::started();
+    let (a_key, b_key) = ordered_ik_keys(true);
+    assert!(a.ep.try_listen(&a_key));
+    assert!(a.ep.try_connect(&a_key, b.address(&b_key)));
+    assert!(b.ep.try_connect(&b_key, a.address(&a_key)));
+    let b_peer = b.connected(Duration::from_secs(20));
+    let a_peer = a.connected(Duration::from_secs(20));
+    a.send(a_peer, b"a to b");
+    b.expect_message(b_peer, b"a to b");
+    b.send(b_peer, b"b to a");
+    a.expect_message(a_peer, b"b to a");
+    quiet([&mut a, &mut b], Duration::from_millis(1500));
+}
+
+/// Strict responder rule, the other order (accepted limitation): `a` listens with the
+/// SMALLER key, `b` does not listen. The tie-break leaves answering to the larger side `b`,
+/// which is not listening, and `a` ignores `b`'s hello as the smaller side: nobody answers.
+/// Both attempts end in ConnectFailed{TimedOut} at the connect timeout, nothing else follows.
+#[test]
+fn simultaneous_connect_toward_a_non_listening_larger_key_times_out_on_both_sides() {
+    let mut a = Node::started();
+    let mut b = Node::started();
+    let (a_key, b_key) = ordered_ik_keys(false);
+    assert!(a.ep.try_listen(&a_key));
+    assert!(a.ep.try_connect(&a_key, b.address(&b_key)));
+    assert!(b.ep.try_connect(&b_key, a.address(&a_key)));
+    let started = Instant::now();
+    let a_outcome = a.outcome(Duration::from_secs(60));
+    let b_outcome = b.outcome(Duration::from_secs(60));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(25), "failed before the connect timeout: {elapsed:?}");
+    assert!(matches!(a_outcome, Some(Err(ConnectFailure::TimedOut))), "a: {a_outcome:?}");
+    assert!(matches!(b_outcome, Some(Err(ConnectFailure::TimedOut))), "b: {b_outcome:?}");
+    quiet([&mut a, &mut b], Duration::from_millis(1500));
 }
