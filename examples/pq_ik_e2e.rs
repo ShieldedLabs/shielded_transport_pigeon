@@ -240,6 +240,12 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.cc_loss_events_undone,
                     s.tu_probes_lost,
                     s.spurious_losses
+                ) + &format!(
+                    " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={}",
+                    p.thread_stats.max_loop_gap_ns,
+                    p.thread_stats.loop_gaps_over_1ms,
+                    p.thread_stats.loop_gaps_over_10ms,
+                    p.thread_stats.loop_iterations
                 );
             }
             ep.request_protocol_stats();
