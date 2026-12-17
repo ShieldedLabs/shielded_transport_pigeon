@@ -2050,6 +2050,18 @@ configured worst-case worker dimension sizes the connection byte cap, not its
 runtime job count. Job generations prevent stale
 completions from reaching a different decoder or replacement association.
 
+Between passes a Pump blocks in one readiness wait (local policy): Linux and
+the Cosmopolitan build use `ppoll` on the socket and an eventfd/socketpair,
+macOS a kqueue with the socket (`EVFILT_READ`, re-added every wait since the
+socket can be replaced) and an `EVFILT_USER` event. The wait ends when a
+datagram (DATA or ACK) is readable, the application or a decoder job notifies,
+or the earliest deadline passes. With active transfer work the deadline is the
+earliest of the connections' timers, each pacing-limited sender's next batch
+(see the DATA pacing bullet under "RTT-seeded network-byte startup"; never sooner than 250 us,
+above the VM timer-stall threshold) and, for any other active connection
+(flight-limited, ACK feedback pending), a 500-us retry poll. Platforms without a
+readiness wait here (Windows, other Unix) poll at most every 150 us.
+
 ### Sender policy (frozen)
 
 Nothing in this section is transmitted except the duplication flags above;
@@ -2310,11 +2322,14 @@ flight was closed at the observation is conservatively unclassified even if an
 ACK could have reopened it during the gap.
 
 At the next peer service, before ACK growth and RTT admission, STP previews the
-**unchanged** pacer. Eligible time is forfeited when the existing four
-network-byte slots of pacing credit cannot retain it. A grant that a real
+**unchanged** pacer. Eligible time is forfeited when the backlogged pacing
+credit cap (one batch plus the 1-ms wake slack, at least four slots) cannot
+retain it. A grant that a real
 deadline interrupted stays as byte credit and is not by itself evidence. A
 network outage retires the pending obligation; outage time is never local. The
-obligation must be overdue by more than the 150-us cooperative retry quantum.
+obligation is due at the scheduled pacer wake (when a batch of credit accrues;
+immediately if credit was left) and must be overdue by more than the 1-ms wake
+slack, which also covers the 500-us active-retry poll.
 Excluded time is the minimum of demonstrated forfeiture, elapsed time since the
 observation and time beyond that tolerance. Healthy batches that catch up fully
 are not limited; generic runnable work or budget expiry is insufficient.
@@ -2415,10 +2430,19 @@ literals.
 - Ordinary DATA attempts reserve a **full current TU +48** byte slot, which is
   their padded size; a larger retained packet reserves its larger actual size. This counts
   all FEC/repair/duplicate packets and local UDP errors, not just useful payload.
-  Pacing uses micro-network-byte credit: at most four current slots of catch-up,
-  one when app-limited, and no earnings from repeated services at the same clock.
-  Outside the four-packet allowance, the next DATA attempt rechecks current-size
-  byte credit, not just a stale grant.
+  Pacing uses micro-network-byte credit, released in **batches** (local policy,
+  no wire effect). The pacing quantum is `q = clamp(base_RTT/8, 250 us, 1 ms)`
+  (1 ms before an RTT sample); one batch is the credit `rate × q`, at least one
+  current slot and at most 64 KiB of network bytes (or one slot, if larger).
+  While backlogged, credit is capped at one batch plus 1 ms of credit at the
+  current rate (the wake slack), and never below four current slots; one slot
+  when app-limited or held at the pool gate. No earnings from repeated services at
+  the same clock. A pacing-limited sender's pump wakes when a batch has accrued
+  (or earlier, on an ACK, datagram or application notify) and sends all whole
+  slots of credit, so at low rates sending is spikier but the long-run rate is
+  unchanged; credit is forfeited only after a pump wake later than the slack.
+  Outside the four-packet startup allowance, the next DATA attempt rechecks
+  current-size byte credit, not just a stale grant.
 - ACK, keepalive, reachability, PMTU and outage attempts remain live outside DATA
   pacing. Their actual UDP length +48 accrues debt up to a fixed 4×9264-byte cap;
   excess is reported in `network_maintenance_exempt_bytes`. Debt is repaid from

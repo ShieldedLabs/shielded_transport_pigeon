@@ -2483,10 +2483,11 @@ fn rate_mul_div(rate: u64, multiplier: u64, divisor: u64) -> u64 {
 fn send_interval_ns(rate_upps: u64) -> u64 {
     (1_000_000_000_000_000 / rate_upps.max(1)).max(1)
 }
-/// How long a pump with active transfer work sleeps before it checks again.
-/// Shorter sleeps on cloud VMs (observed on DigitalOcean below ~200 us) trigger
-/// hypervisor stalls of tens of milliseconds; 500 us bounds the added burst to
-/// about 15 packets at 30k pps and the added ACK latency to 0.5 ms.
+/// Longest timed wait of a pump with active transfer work that is not purely
+/// pacing-limited (flight-limited, ACK feedback pending); the wait also ends on a
+/// readable socket or a notify. Shorter timed waits on cloud VMs (observed on
+/// DigitalOcean below ~200 us) trigger hypervisor stalls of tens of milliseconds.
+/// Pacing-limited peers are woken by `pace_wake_ns` instead.
 pub(crate) const ACTIVE_RETRY_NS: u64 = 500_000;
 /// Shortest timed wait for a pacing-limited peer's next batch (above the VM stall
 /// threshold); ACK, data and application wakes are not bounded by it.

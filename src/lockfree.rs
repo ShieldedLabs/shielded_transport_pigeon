@@ -795,7 +795,7 @@ pub mod pump {
     /// Forward progress: a `run_until` call entered before its deadline inspects one pending lane/control candidate and completes
     /// one unit (one received datagram, one data send, one FEC completion/sweep entry, one fresh reconnect handshake,
     /// one connection send step or eight bookkeeping units; an idle pass counts), even if the deadline passes during calibration/preemption. The cooperative
-    /// overshoot bound is one admission plus one such unit. An unfinished 150 us active retry quantum is never shortened:
+    /// overshoot bound is one admission plus one such unit. An unfinished active wait (until the next pacer batch, timer or 500 us retry poll) ends early only on a readable socket or a notify, not on a new call:
     /// only the owed candidate may be inspected inside it, and the owed unit waits for a call after it ends. Calls entered
     /// at/after their deadline still observe local addresses and schedule connection refresh, but do no protocol work.
     /// Every run call pays for fresh OS route probes; address-change teardown also scales with the old associations.
