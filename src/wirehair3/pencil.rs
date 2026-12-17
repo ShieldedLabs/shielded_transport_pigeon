@@ -77,17 +77,12 @@ pub fn solve(
         }
         // Column vectors of B over active rows; find a dependency.
         let mut colvec = [0u64; 64];
-        let mut rows = row_act;
-        while rows != 0 {
-            let r = rows.trailing_zeros() as usize;
-            rows &= rows - 1;
-            let mut bits = b[r] & col_act;
-            while bits != 0 {
-                let j = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                colvec[j] |= 1u64 << r;
+        for r in 0..h {
+            if row_act >> r & 1 != 0 {
+                colvec[r] = b[r] & col_act;
             }
         }
+        super::solver::transpose64(&mut colvec);
         let mut pv = [0u64; 64];
         let mut pc = [0u64; 64];
         let mut kernel = 0u64;
@@ -163,10 +158,17 @@ pub fn solve(
             i += 1;
         }
     }
+    let mut core_idx = [0u8; 64];
+    for i in 0..mc {
+        core_idx[core_cols[i] as usize] = i as u8;
+    }
     let compress = |m: u64| -> u64 {
         let mut r = 0u64;
-        for i in 0..mc {
-            r |= ((m >> core_cols[i]) & 1) << i;
+        let mut bits = m & col_act;
+        while bits != 0 {
+            let j = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            r |= 1u64 << core_idx[j];
         }
         r
     };
