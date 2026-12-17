@@ -228,6 +228,9 @@ pub(crate) mod poly1305;
 #[cfg(test)]
 #[path = "crypto_aead_tests.rs"]
 mod aead_tests;
+#[cfg(test)]
+#[path = "crypto_review_tests.rs"]
+mod review_tests;
 pub mod noise {
     //! `Noise_IK_25519_ChaChaPoly_BLAKE2b`, the one Noise protocol STP speaks.
     //!

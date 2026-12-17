@@ -1,6 +1,7 @@
-# chacha20 0.9.1 (via chacha20poly1305 0.10.1) runs its portable backend on aarch64 unless this cfg
-# selects its NEON backend (x86/x86_64 pick AVX2/SSE2 at runtime without any flag). NEON is part of
-# the aarch64 baseline (target_feature "neon" is on for every aarch64 target), and the backend only
-# uses intrinsics stable since Rust 1.59. A RUSTFLAGS environment variable replaces these flags.
+# On aarch64 STP's packet AEAD uses chacha20 0.10, which selects NEON from target_feature "neon"
+# (on for every aarch64 target) without any flag. This cfg only affects chacha20 0.9.1, which is
+# still in the tree via chacha20poly1305 0.10.1 (non-aarch64 targets, and the dev-dependency
+# reference and benchmarks): without it, 0.9.1 runs its portable backend on aarch64. A RUSTFLAGS
+# environment variable replaces these flags.
 [target.'cfg(target_arch = "aarch64")']
 rustflags = ["--cfg", "chacha20_force_neon"]
