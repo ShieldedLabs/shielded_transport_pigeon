@@ -14,6 +14,18 @@ pub mod scalar;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 
+/// Hints the CPU to fetch the cache line at `p` (no effect where unsupported).
+#[inline(always)]
+pub fn prefetch(p: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch hint never faults (any address) and has no architectural effect.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = p;
+}
+
 /// Low bits of the reduction polynomial `x^64 + x^4 + x^3 + x + 1`.
 pub const GF64_POLY: u64 = 0x1B;
 

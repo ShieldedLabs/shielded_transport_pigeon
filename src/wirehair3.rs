@@ -641,6 +641,8 @@ pub enum JobPoll {
 /// Work units (source blocks of one strip group, see `Tape::advance`) one
 /// [`EncoderJob`] step runs; also the blocks one step allocates or copies.
 pub const JOB_STEP_WORDS: usize = 16 << 10;
+/// Input rows one [`EncoderJob`] step stages.
+pub const JOB_STAGE_ROWS: usize = 4096;
 
 /// An encoder setup that runs in budgeted slices, mirroring the V1
 /// [`crate::wirehair::EncoderJob`]: create it, call [`Self::run`] until it
@@ -660,8 +662,8 @@ pub struct EncoderJob<'a> {
     scratch: Vec<tape::Blk>,
     group: usize,
     pos: usize,
-    /// Blocks of the current group already copied to `d` (after its run).
-    copied: usize,
+    /// Input rows of the current group already staged.
+    staged: usize,
     state: JobPoll,
     steps: u64,
 }
@@ -680,7 +682,7 @@ impl<'a> EncoderJob<'a> {
     }
 
     fn make(desc: Descriptor, msg: &'a [u8], plan: Option<std::borrow::Cow<'a, EncoderPlan>>, last: Vec<u8>) -> Self {
-        EncoderJob { desc, msg, plan, plan_job: None, last, d: tape::Strips::default(), scratch: Vec::new(), group: 0, pos: 0, copied: usize::MAX, state: JobPoll::Pending, steps: 0 }
+        EncoderJob { desc, msg, plan, plan_job: None, last, d: tape::Strips::default(), scratch: Vec::new(), group: 0, pos: 0, staged: 0, state: JobPoll::Pending, steps: 0 }
     }
 
     /// Steps run so far.
@@ -729,42 +731,48 @@ impl<'a> EncoderJob<'a> {
         let sb = self.desc.block_bytes as usize;
         let strips = sb / tape::STRIP;
         let n = plan.graph.pm.n as usize;
-        let lay = tape::Layout { nslots: t.nslots, strips };
+        let lay = tape::Layout { nslots: n, strips };
         if self.d.lay.is_none() {
             // Output storage: reserved here, filled group by group below.
-            self.d.lay = Some(tape::Layout { nslots: n, strips });
+            self.d.lay = Some(lay);
             self.d.blocks = Vec::with_capacity(n * strips);
             return;
         }
-        let gs = lay.group_strips(self.group);
-        let need = t.nslots * gs;
-        if self.scratch.len() < need {
-            // Grown in bounded slices (zero-filled memory is touched here).
-            let to = need.min(self.scratch.len() + JOB_STEP_WORDS);
-            self.scratch.resize(to, [0u64; 8]);
+        let g = self.group;
+        let gs = lay.group_strips(g);
+        let (d0, d1) = (lay.group_start(g), lay.group_start(g) + n * gs);
+        // Fresh memory is zero-filled (first touch) in bounded slices.
+        if self.d.blocks.len() < d1 {
+            let to = d1.min(self.d.blocks.len() + JOB_STEP_WORDS);
+            self.d.blocks.resize(to, [0u64; 8]);
             return;
         }
-        if self.copied != usize::MAX {
-            let end = (self.copied + JOB_STEP_WORDS).min(n * gs);
-            self.d.blocks.extend_from_slice(&self.scratch[self.copied..end]);
-            self.copied = end;
-            if end == n * gs {
-                self.copied = usize::MAX;
-                self.group += 1;
-                self.pos = 0;
-                if self.group == lay.groups() {
-                    self.state = JobPoll::Ready;
-                }
-            }
+        let (sl, xl) = (tape::stage_len(t, &lay, g), tape::extra_len(t, &lay, g));
+        if self.scratch.len() < sl + xl {
+            let to = (sl + xl).min(self.scratch.len() + JOB_STEP_WORDS);
+            self.scratch.resize(to, [0u64; 8]);
             return;
         }
         let k = self.desc.block_count as usize;
         let rows = MessageRows { msg: self.msg, sb, last: &self.last, k };
+        let (stage, x) = self.scratch.split_at_mut(sl);
+        let nst = t.row_order.len();
+        if self.staged < nst {
+            let to = nst.min(self.staged + JOB_STAGE_ROWS);
+            tape::stage_rows(t, &rows, &lay, g, stage, self.staged, to);
+            self.staged = to;
+            return;
+        }
         let end = t.advance(self.pos, JOB_STEP_WORDS);
-        tape::exec_group(t, plan.kern, &rows, &lay, self.group, &mut self.scratch[..need], self.pos, end);
+        tape::exec_group(t, plan.kern, &lay, g, stage, &mut self.d.blocks[d0..d1], &mut x[..xl], self.pos, end);
         self.pos = end;
         if end == t.len() {
-            self.copied = 0;
+            self.group += 1;
+            self.pos = 0;
+            self.staged = 0;
+            if self.group == lay.groups() {
+                self.state = JobPoll::Ready;
+            }
         }
     }
 

@@ -68,9 +68,13 @@ pub struct Workspace {
     heavy_b: Vec<u64>,
     gj: gj::GjWs,
     bucket_bits: Vec<u64>,
-    bucket_used: Vec<bool>,
     tmp_cols: Vec<u16>,
-    row0: u32,
+    /// Slot of each input row (rows are loaded in the order they are used).
+    row_pos: Vec<u32>,
+    /// Tag bucket member lists (CSR over the 3m buckets).
+    bkt_off: Vec<u32>,
+    bkt_cur: Vec<u32>,
+    bkt_cols: Vec<u32>,
     /// Phase timestamps of the last plan (profiling).
     pub prof: Vec<(&'static str, std::time::Instant)>,
     scratch: Vec<tape::Blk>,
@@ -112,14 +116,18 @@ pub fn solve(
     let n = g.pm.n as usize;
     let sb = block_bytes;
     debug_assert_eq!(d.len(), n * sb);
-    let t = &ws.tape;
-    let lay = tape::Layout { nslots: t.nslots, strips: sb / STRIP };
-    let mut buf = vec![[0u64; 8]; lay.len()];
-    tape::exec_groups(t, k, src, &lay, 0..lay.groups(), &mut buf);
+    let mut strips = tape::Strips::default();
+    strips.reset(n, sb / STRIP);
+    let mut scratch = core::mem::take(&mut ws.scratch);
+    for (gi, chunk) in strips.group_chunks().into_iter().enumerate() {
+        tape::run_group(&ws.tape, k, src, sb / STRIP, gi, &mut scratch, chunk);
+    }
+    ws.scratch = scratch;
+    let lay = strips.lay.expect("sized");
     for strip in 0..lay.strips {
         for c in 0..n {
             let o = c * sb + strip * STRIP;
-            let b = &buf[lay.at(c, strip)];
+            let b = &strips.blocks[lay.at(c, strip)];
             for l in 0..8 {
                 d[o + l * 8..o + l * 8 + 8].copy_from_slice(&b[l].to_le_bytes());
             }
@@ -227,6 +235,11 @@ const PH_PASS2: u8 = 25;
 const PH_DONE: u8 = 26;
 const PH_PIVROWS: u8 = 27;
 const PH_FBITS: u8 = 28;
+const PH_LOAD_POS: u8 = 29;
+const PH_BKT_COUNT: u8 = 30;
+const PH_BKT_FILL: u8 = 31;
+const PH_BKT_REC: u8 = 32;
+const PH_PASS1_END: u8 = 33;
 
 /// Approximate costs (work units, ~ns on an Apple M core) of plan loop items.
 const C_ROW: i64 = 40;
@@ -343,9 +356,6 @@ impl PlanJob {
                 PH_START => {
                     tape.clear(n);
                     tape.nrows = mrx;
-                    let row0 = tape.alloc(mrx);
-                    tape.load_rows(row0, mrx);
-                    ws.row0 = row0;
                     ws.prof.clear();
                     ws.row_off.clear();
                     ws.row_cols.clear();
@@ -590,54 +600,113 @@ impl PlanJob {
                         for (i, &c) in ws.inactive.iter().enumerate() {
                             ws.fbits[c as usize * uw + i / 64] |= 1u64 << (i % 64);
                         }
-                        self.enter(ws, PH_PASS1_INIT, Some("Data"));
+                        self.enter(ws, PH_LOAD_POS, Some("Data"));
                     }
                 }
                 // ---- Data pass 1: D0 for peeled columns with inactive = 0 (inactive
                 // sources are skipped). When the heavy right-hand sides go through the
                 // tag buckets, each bucket is one multi-source XOR afterwards.
-                PH_PASS1_INIT => {
-                    self.use_buckets = ws.order.len() > nb;
-                    tape.marks.clear();
-                    self.bucket0 = tape.alloc(nb);
-                    if self.use_buckets {
-                        ws.bucket_used.clear();
-                        ws.bucket_used.resize(nb, false);
-                        for &(v, _) in &ws.order {
-                            let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
-                            for (axis, &t) in tc.iter().enumerate() {
-                                ws.bucket_used[axis * m + t as usize] = true;
-                            }
-                        }
-                        for b in 0..nb {
-                            if ws.bucket_used[b] {
-                                tape.set(self.bucket0 + b as u32, &[]);
-                            }
+                PH_LOAD_POS => {
+                    // Rows are staged in the order the tape reads them: peeled
+                    // rows in peel order, then the residual rows.
+                    ws.row_pos.clear();
+                    ws.row_pos.resize(mrx, 0);
+                    tape.row_order.clear();
+                    for &(_, r) in &ws.order {
+                        if (r as usize) < mrx {
+                            ws.row_pos[r as usize] = SRC | tape.row_order.len() as u32;
+                            tape.row_order.push(r);
                         }
                     }
-                    *budget -= ws.order.len() as i64 * 2;
-                    self.enter(ws, PH_PASS1, None);
+                    for r in 0..mrx {
+                        if !ws.row_used[r] {
+                            ws.row_pos[r] = SRC | tape.row_order.len() as u32;
+                            tape.row_order.push(r as u32);
+                        }
+                    }
+                    *budget -= (ws.order.len() + mrx) as i64 * 3;
+                    tape.marks.clear();
+                    self.enter(ws, PH_PASS1_INIT, None);
+                }
+                PH_PASS1_INIT => {
+                    self.use_buckets = ws.order.len() > nb;
+                    self.bucket0 = tape.alloc(nb);
+                    ws.bkt_off.clear();
+                    ws.bkt_off.resize(nb + 1, 0);
+                    self.enter(ws, if self.use_buckets { PH_BKT_COUNT } else { PH_PASS1 }, None);
+                }
+                PH_BKT_COUNT => {
+                    let len = ws.order.len();
+                    let lo = self.i;
+                    let hi = chunk_end(lo, len, budget, 6);
+                    for &(v, _) in &ws.order[lo..hi] {
+                        let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
+                        for (axis, &t) in tc.iter().enumerate() {
+                            ws.bkt_off[axis * m + t as usize + 1] += 1;
+                        }
+                    }
+                    self.i = hi;
+                    if hi == len {
+                        for b in 0..nb {
+                            ws.bkt_off[b + 1] += ws.bkt_off[b];
+                        }
+                        ws.bkt_cols.clear();
+                        ws.bkt_cols.resize(3 * len, 0);
+                        ws.bkt_cur.clear();
+                        ws.bkt_cur.extend_from_slice(&ws.bkt_off[..nb]);
+                        self.enter(ws, PH_PASS1, None);
+                    }
                 }
                 PH_PASS1 => {
                     let len = ws.order.len();
                     let lo = self.i;
                     let hi = chunk_order(ws, lo, budget, C_RECORD, 6);
-                    let bucket0 = self.bucket0;
                     for i in lo..hi {
                         let (v, r) = ws.order[i];
-                        let fan = if self.use_buckets {
-                            let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
-                            Some([bucket0 + tc[0] as u32, bucket0 + (m as u32 + tc[1] as u32), bucket0 + (2 * m as u32 + tc[2] as u32)])
-                        } else {
-                            None
-                        };
-                        record_peel(tape, ws, mrx, v as usize, r as usize, true, fan);
+                        record_peel(tape, ws, mrx, v as usize, r as usize, true);
                     }
                     self.i = hi;
                     if hi == len {
-                        tape.marks.push(tape.len());
-                        self.enter(ws, PH_RESID_SCAN, Some("Residual"));
+                        self.enter(ws, if self.use_buckets { PH_BKT_FILL } else { PH_PASS1_END }, None);
                     }
+                }
+                // Tag buckets (heavy right-hand sides): bucket b = XOR of the D0 of the
+                // peeled columns with tag coordinate b, gathered after pass 1.
+                PH_BKT_FILL => {
+                    let len = ws.order.len();
+                    let lo = self.i;
+                    let hi = chunk_end(lo, len, budget, 8);
+                    for &(v, _) in &ws.order[lo..hi] {
+                        let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
+                        for (axis, &t) in tc.iter().enumerate() {
+                            let b = axis * m + t as usize;
+                            ws.bkt_cols[ws.bkt_cur[b] as usize] = v;
+                            ws.bkt_cur[b] += 1;
+                        }
+                    }
+                    self.i = hi;
+                    if hi == len {
+                        self.enter(ws, PH_BKT_REC, None);
+                    }
+                }
+                PH_BKT_REC => {
+                    let lo = self.i;
+                    let per = (3 * ws.order.len() / nb.max(1)) as i64;
+                    let hi = chunk_end(lo, nb, budget, 10 + 2 * per);
+                    for b in lo..hi {
+                        let (x0, x1) = (ws.bkt_off[b] as usize, ws.bkt_off[b + 1] as usize);
+                        if x1 > x0 {
+                            tape.set(self.bucket0 + b as u32, &ws.bkt_cols[x0..x1]);
+                        }
+                    }
+                    self.i = hi;
+                    if hi == nb {
+                        self.enter(ws, PH_PASS1_END, None);
+                    }
+                }
+                PH_PASS1_END => {
+                    tape.marks.push(tape.len());
+                    self.enter(ws, PH_RESID_SCAN, Some("Residual"));
                 }
                 // ---- Residual binary rows.
                 PH_RESID_SCAN => {
@@ -665,7 +734,7 @@ impl PlanJob {
                         let r = ws.resid_rows[qi] as usize;
                         let at = tape.begin(false, self.rhs0 + qi as u32);
                         if r < mrx {
-                            tape.push_src(ws.row0 + r as u32);
+                            tape.push_src(ws.row_pos[r]);
                         }
                         let row = &mut ws.dense[qi * uw..(qi + 1) * uw];
                         for idx in ws.row_off[r]..ws.row_off[r + 1] {
@@ -822,7 +891,7 @@ impl PlanJob {
                             }
                         } else {
                             for b in 0..nb {
-                                if ws.bucket_used[b] {
+                                if ws.bkt_off[b + 1] > ws.bkt_off[b] {
                                     let t = g.pre.tag_r[b];
                                     let mk = if part_b { t.b } else { t.a };
                                     if mk >> r & 1 != 0 {
@@ -935,7 +1004,7 @@ impl PlanJob {
                     let hi = chunk_order(ws, lo, budget, C_RECORD, 6);
                     for i in lo..hi {
                         let (v, r) = ws.order[i];
-                        record_peel(tape, ws, mrx, v as usize, r as usize, false, None);
+                        record_peel(tape, ws, mrx, v as usize, r as usize, false);
                     }
                     self.i = hi;
                     if hi == len {
@@ -1183,10 +1252,10 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
 /// Records `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`; in pass 1
 /// (`skip_inactive`) the inactive columns count as zero.
 #[inline]
-fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool, fan: Option<[u32; 3]>) {
+fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool) {
     let at = tape.begin(false, v as u32);
     if r < mrx {
-        tape.push_src(ws.row0 + r as u32);
+        tape.push_src(ws.row_pos[r]);
     }
     for idx in ws.row_off[r]..ws.row_off[r + 1] {
         let c = ws.row_cols[idx as usize];
@@ -1195,10 +1264,7 @@ fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, 
         }
         tape.push_src(c);
     }
-    match fan {
-        Some(f) => tape.end_srcs_fan(at, f),
-        None => tape.end_srcs(at),
-    }
+    tape.end_srcs(at);
 }
 
 /// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit
