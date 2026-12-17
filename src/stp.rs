@@ -1829,6 +1829,7 @@ impl FecSendSlot {
             selector,
             draw,
             root_base,
+            self.pq,
         )
         .expect("STP_TV_RISK_TAIL reserve search failed");
         let old = self.n;
@@ -4201,6 +4202,7 @@ impl UnreliableSendBuffer {
                         unit_offset,
                         unit_len,
                         total as u32,
+                        self.pq,
                     )
                     .unwrap_or_else(|_| {
                         self.budget_sink.lock().unwrap().merge(BudgetBaseInfo {
