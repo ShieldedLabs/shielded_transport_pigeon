@@ -15690,3 +15690,6 @@ mod tests {
         assert!(build_magic2_offer::<MAGIC2_BLOCK_SIZE>(&ids[..33]).is_none());
     }
 }
+#[cfg(test)]
+#[path = "pq_fec_tests.rs"]
+mod pq_fec_tests;
