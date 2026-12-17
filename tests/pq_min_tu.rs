@@ -1,13 +1,14 @@
 //! PQ (pqIK3, Wirehair V3) end to end at TU 175, 512 and 1280 (copy of min_tu.rs with PQ keys): two pumps on ::1 with a
-//! userspace relay between them that can clamp the path MTU and drop datagrams.
+//! userspace relay between them that can clamp the path MTU and drops datagrams on a deterministic schedule
+//! (`Burst`; PROTOCOL.md: never random loss).
 //!
 //!   cargo test --release --test pq_min_tu -- --test-threads 1
 
 use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
 use std::collections::VecDeque;
 use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Encrypted ACK datagram (6 + 152 + 16) + 1.
@@ -15,13 +16,18 @@ const MIN_TU: u64 = 175;
 const STARTUP_TU: u32 = 1204;
 const PROMPT_TU: u32 = 1452;
 
-/// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages through `loss_ppm` random loss,
-/// reporting each message's latency and goodput. Below TU 627 every PQ symbol goes out as a piece train.
-fn at_tu(tu: u64, loss_ppm: u64, sizes: &[usize]) {
-    at_tu_min_rate(tu, loss_ppm, sizes, 12_000.0)
-}
-/// `at_tu` with each message's timeout at least its length at `min_rate` bytes per second.
-fn at_tu_min_rate(tu: u64, loss_ppm: u64, sizes: &[usize], min_rate: f64) {
+/// Data direction (sender -> receiver): from datagram 100 after the loss phase starts, every 400 datagrams an
+/// outage of 12 consecutive datagrams, then every 7th of the next 84 dropped; 24 of every 400 (6%). At TU 175 a
+/// symbol is a train of 5 pieces and at TU 512 of 2: a 12-datagram outage contains at least one whole train
+/// (so a first piece) and cuts the trains on either side (lost tails, continuations whose first piece is gone);
+/// 7 is coprime to both piece counts, so the every-7th window hits every piece position in turn.
+const DATA_LOSS: Burst = Burst { start: 100, period: 400, outage: 12, window: 84, every: 7 };
+/// ACK direction (receiver -> sender): from datagram 50, 4 consecutive datagrams of every 200.
+const ACK_LOSS: Burst = Burst { start: 50, period: 200, outage: 4, window: 0, every: 0 };
+
+/// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages through `data`/`ack` scheduled
+/// loss. Below TU 627 every PQ symbol goes out as a piece train.
+fn at_tu(tu: u64, data: Burst, ack: Burst, sizes: &[usize]) {
     let cfg = RelayCfg { rate_bps: 0.0, delay_ns: 5_000_000, queue_bytes: 0 };
     let mut pair = Pair::new(cfg, 1500, 4 << 20);
     pair.wait_connected();
@@ -46,36 +52,33 @@ fn at_tu_min_rate(tu: u64, loss_ppm: u64, sizes: &[usize], min_rate: f64) {
     while pair.rx.try_recv().is_some() {}
     let reached = pair.tx_stats().udp_payload_tu;
     eprintln!("tu {tu}: lowered to {reached}");
-    pair.relay.as_ref().unwrap().loss_ppm.store(loss_ppm, Ordering::Relaxed);
+    *pair.relay.as_ref().unwrap().loss.lock().unwrap() = Loss::new(data, ack);
     let s0 = pair.tx_stats();
     for (n, &len) in sizes.iter().enumerate() {
         let m = message(len, 2000 + n as u64);
-        let t = Instant::now();
         pair.send(m.clone());
-        // At TU 175 the paced rate under random loss is a few hundred datagrams per second.
-        let timeout = Duration::from_secs(60).max(Duration::from_secs_f64(len as f64 / min_rate));
+        // Generous: at TU 175 each 576-byte symbol costs five datagrams.
+        let timeout = Duration::from_secs(60).max(Duration::from_secs_f64(len as f64 / 12_000.0));
         assert_eq!(pair.recv_data(timeout), m, "len {len} at TU {tu}");
-        let dt = t.elapsed().as_secs_f64();
-        eprintln!(
-            "tu {tu} loss {:.1}%: delivered {len} in {:.3} s, goodput {:.1} KB/s",
-            loss_ppm as f64 / 1e4,
-            dt,
-            len as f64 / dt / 1e3
-        );
     }
     let s1 = pair.tx_stats();
-    let out = pair.finish();
-    let lost = out.fwd.iter().filter(|r| r.2 == 3).count();
-    let sent = out.fwd.iter().filter(|r| r.2 != 2).count();
+    let loss = std::mem::take(&mut *pair.relay.as_ref().unwrap().loss.lock().unwrap());
+    pair.finish();
     eprintln!(
-        "tu {tu} loss {:.1}%: datagrams {sent}, randomly dropped {lost}, piece trains {} (abandoned {}; {} since connect), repairs {}",
-        loss_ppm as f64 / 1e4,
+        "tu {tu}: datagrams {:?} (data, ack), scheduled drops {:?}, piece trains {} (abandoned {}; {} since connect), repairs {}",
+        loss.seen,
+        loss.dropped,
         s1.pq_piece_trains - s0.pq_piece_trains,
         s1.pq_piece_trains_abandoned - s0.pq_piece_trains_abandoned,
         s1.pq_piece_trains,
         (s1.budget_base.repairs_emitted - s0.budget_base.repairs_emitted)
             + (s1.event_repair.repairs_emitted - s0.event_repair.repairs_emitted),
     );
+    for d in 0..2 {
+        let expect = (0..loss.seen[d]).filter(|&i| loss.burst[d].drops(i)).count() as u64;
+        assert_eq!(loss.dropped[d], expect, "direction {d}: {loss:?}");
+    }
+    assert!(loss.burst[0].period == 0 || loss.dropped[0] > 0, "the data schedule dropped nothing: {loss:?}");
     if tu < 627 && sizes.iter().any(|&l| l > 576) {
         assert!(s1.pq_piece_trains > s0.pq_piece_trains, "no piece trains below TU 627");
     } else if tu >= 627 {
@@ -86,28 +89,15 @@ fn at_tu_min_rate(tu: u64, loss_ppm: u64, sizes: &[usize], min_rate: f64) {
 const SIZES: [usize; 6] = [1000, 3300, 20_000, 64 << 10, 200 << 10, 3 << 20];
 #[test]
 fn pq_tu_175() {
-    at_tu(MIN_TU, 50_000, &SIZES);
+    at_tu(MIN_TU, DATA_LOSS, ACK_LOSS, &SIZES);
 }
 #[test]
 fn pq_tu_512() {
-    at_tu(512, 50_000, &SIZES);
+    at_tu(512, DATA_LOSS, ACK_LOSS, &SIZES);
 }
 #[test]
 fn pq_tu_1280() {
-    at_tu(1280, 50_000, &SIZES);
-}
-/// Recovery sweep for the report: TU 175 and 512 at 1%, 5% and 10% loss, 2 KB to 1 MiB.
-///
-///   cargo test --release --test pq_min_tu -- --ignored --test-threads 1 --nocapture pq_loss_sweep
-#[test]
-#[ignore = "slow measurement sweep"]
-fn pq_loss_sweep() {
-    const SWEEP: [usize; 6] = [2000, 8 << 10, 20_000, 64 << 10, 256 << 10, 1 << 20];
-    for tu in [MIN_TU, 512] {
-        for loss in [10_000, 50_000, 100_000] {
-            at_tu_min_rate(tu, loss, &SWEEP, 3_000.0);
-        }
-    }
+    at_tu(1280, DATA_LOSS, ACK_LOSS, &SIZES);
 }
 
 const WIRE_OVERHEAD: usize = 48;
@@ -126,15 +116,56 @@ struct RelayCfg {
 #[derive(Default)]
 struct RelayOut {
     /// Forward (sender->receiver) datagrams offered: (time, UDP payload length, fate)
-    /// with fate 0 forwarded, 1 queue drop, 2 over MTU, 3 random loss.
+    /// with fate 0 forwarded, 1 queue drop, 2 over MTU, 3 scheduled drop.
     fwd: Vec<(u64, u32, u8)>,
     /// Reverse datagrams: (time, UDP payload length).
     rev: Vec<(u64, u32)>,
 }
+/// A deterministic drop schedule for one direction, a pure function of the datagram's index in that direction
+/// (counted from 0 when the schedule is set). Shaped like large-scale bursty loss: indices before `start` pass;
+/// from `start` the pattern repeats every `period` datagrams: an outage of `outage` consecutive datagrams, then
+/// a window of `window` datagrams in which every `every`-th is dropped, then clean until the next period.
+#[derive(Clone, Copy, Default, Debug)]
+struct Burst {
+    start: u64,
+    period: u64,
+    outage: u64,
+    window: u64,
+    every: u64,
+}
+impl Burst {
+    fn drops(&self, i: u64) -> bool {
+        if self.period == 0 || i < self.start {
+            return false;
+        }
+        let j = (i - self.start) % self.period;
+        j < self.outage || (self.every != 0 && j < self.outage + self.window && (j - self.outage) % self.every == self.every - 1)
+    }
+}
+/// Drop schedule per direction ([sender -> receiver, receiver -> sender]) and what the relay saw since it was set.
+#[derive(Default, Debug)]
+struct Loss {
+    burst: [Burst; 2],
+    seen: [u64; 2],
+    dropped: [u64; 2],
+}
+impl Loss {
+    fn new(data: Burst, ack: Burst) -> Self {
+        Loss { burst: [data, ack], ..Default::default() }
+    }
+    /// Counts datagram `dir` and says whether the schedule drops it.
+    fn drops(&mut self, dir: usize) -> bool {
+        let i = self.seen[dir];
+        self.seen[dir] += 1;
+        let d = self.burst[dir].drops(i);
+        self.dropped[dir] += d as u64;
+        d
+    }
+}
 struct Relay {
     stop: Arc<AtomicBool>,
     mtu: Arc<AtomicUsize>,
-    loss_ppm: Arc<AtomicU64>,
+    loss: Arc<Mutex<Loss>>,
     join: Option<std::thread::JoinHandle<RelayOut>>,
     port: u16,
 }
@@ -145,13 +176,13 @@ impl Relay {
         let port = sock.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let mtu = Arc::new(AtomicUsize::new(mtu));
-        let loss_ppm = Arc::new(AtomicU64::new(0));
-        let (st, m, l) = (stop.clone(), mtu.clone(), loss_ppm.clone());
+        let loss = Arc::new(Mutex::new(Loss::default()));
+        let (st, m, l) = (stop.clone(), mtu.clone(), loss.clone());
         let join = std::thread::Builder::new()
             .name("relay".into())
             .spawn(move || relay_loop(cfg, sock, sender, receiver, st, m, l))
             .unwrap();
-        Relay { stop, mtu, loss_ppm, join: Some(join), port }
+        Relay { stop, mtu, loss, join: Some(join), port }
     }
     fn finish(mut self) -> RelayOut {
         self.stop.store(true, Ordering::Release);
@@ -165,7 +196,7 @@ fn relay_loop(
     receiver: SocketAddr,
     stop: Arc<AtomicBool>,
     mtu: Arc<AtomicUsize>,
-    loss_ppm: Arc<AtomicU64>,
+    loss: Arc<Mutex<Loss>>,
 ) -> RelayOut {
     let ns_per_byte = if cfg.rate_bps > 0.0 { 8e9 / cfg.rate_bps } else { 0.0 };
     let mut buf = vec![0u8; 65536];
@@ -175,7 +206,6 @@ fn relay_loop(
     let mut fwd: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
     let mut rev: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
     let mut out = RelayOut::default();
-    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut idle = 0u32;
     while !stop.load(Ordering::Relaxed) {
         let t = now_ns();
@@ -192,10 +222,7 @@ fn relay_loop(
                         let fate = if wire > mtu.load(Ordering::Relaxed) {
                             2
                         } else {
-                            rng ^= rng << 13;
-                            rng ^= rng >> 7;
-                            rng ^= rng << 17;
-                            if rng % 1_000_000 < loss_ppm.load(Ordering::Relaxed) {
+                            if loss.lock().unwrap().drops(0) {
                                 3
                             } else if cfg.rate_bps > 0.0 && backlog + wire > cfg.queue_bytes {
                                 1
@@ -219,7 +246,7 @@ fn relay_loop(
                         };
                         fwd.push_back((fin + cfg.delay_ns, buf[..len].to_vec()));
                     } else if src == receiver {
-                        if wire > mtu.load(Ordering::Relaxed) {
+                        if wire > mtu.load(Ordering::Relaxed) || loss.lock().unwrap().drops(1) {
                             continue;
                         }
                         out.rev.push((t, len as u32));

@@ -131,6 +131,9 @@ fn pq_symbol_loss_for_tu() {
 /// Sender piece trains at TU 175: each continuation names its predecessor by nonce distance d (gaps from probes
 /// allowed), duplication never copies a piece datagram, a train that cannot continue within 15 nonces is
 /// abandoned (its symbol counted lost, no stale continuation), and the reassembled symbols decode the message.
+/// Deterministic piece loss on the way to the receiver: train 6 loses its first piece, train 10 its third piece (a
+/// middle continuation), train 15 its last continuation. Each of those symbols is lost (its other pieces are held,
+/// never completed) and later repair symbols replace it.
 #[test]
 fn pq_sender_piece_trains() {
     use crate::fec_pq::{piece_kind, PieceAssembler, PieceInput, PieceKind};
@@ -147,6 +150,10 @@ fn pq_sender_piece_trains() {
     let mut abandon_at = None;
     let mut seq = 0u64;
     let mut done = false;
+    // (train number counted from 1, piece index) of the pieces the receiver never sees.
+    const LOST: [(u32, usize); 2] = [(6, 0), (10, 2)];
+    const LOST_LAST_OF: u32 = 15;
+    let (mut pos, mut n_cur, mut lost, mut held_of_lost) = (0usize, 0usize, 0u32, [0u32; 3]);
     for step in 0..20_000 {
         // Probes/keepalives take nonces between data packets: a gap of 2 every 3rd packet, and once a gap of
         // 16 (beyond PIECE_MAX_GAP) right after a first piece.
@@ -163,8 +170,9 @@ fn pq_sender_piece_trains() {
         assert_eq!(used, payload_len);
         assert!(seen.insert(payload.clone()), "a datagram was repeated (copied) at seq {seq}");
         match piece_kind(payload[0]) {
-            Some(PieceKind::First { .. }) => {
+            Some(PieceKind::First { n, .. }) => {
                 firsts += 1;
+                (pos, n_cur) = (0, n);
                 assert!(!sq.target_copy_pending(), "a first piece was planned for duplication");
                 prev_piece = Some(seq);
                 if abandon_at.is_none() && firsts == 3 {
@@ -173,6 +181,7 @@ fn pq_sender_piece_trains() {
             }
             Some(PieceKind::Continuation { gap }) => {
                 conts += 1;
+                pos += 1;
                 assert!(!sq.target_copy_pending());
                 let prev = prev_piece.expect("a continuation follows a piece");
                 assert_eq!(gap, seq - prev, "d names the predecessor's nonce");
@@ -189,11 +198,23 @@ fn pq_sender_piece_trains() {
             assert!(piece_kind(payload[0]).is_none_or(|k| !matches!(k, PieceKind::Continuation { .. })), "a stale continuation was sent");
             assert_eq!(sq.piece_trains_abandoned, 1);
         }
+        let is_piece = piece_kind(payload[0]).is_some();
+        if is_piece && (LOST.contains(&(firsts, pos)) || (firsts == LOST_LAST_OF && pos + 1 == n_cur)) {
+            lost += 1;
+            continue;
+        }
         let frame = match rx.push(seq, &payload) {
             PieceInput::Complete(frame) => frame,
             PieceInput::NotPiece => payload.clone(),
-            PieceInput::Held | PieceInput::Dropped => continue,
+            PieceInput::Held => {
+                if let Some(i) = [6, 10, LOST_LAST_OF].iter().position(|&t| is_piece && t == firsts) {
+                    held_of_lost[i] += 1;
+                }
+                continue;
+            }
+            PieceInput::Dropped => continue,
         };
+        assert!(!(is_piece && [6, 10, LOST_LAST_OF].contains(&firsts)), "train {firsts} completed without a piece");
         assert_eq!(frame[0], 4);
         let id = u32::from_le_bytes(frame[11..15].try_into().unwrap());
         let len = u32::from_le_bytes(frame[15..19].try_into().unwrap()) as usize;
@@ -209,6 +230,10 @@ fn pq_sender_piece_trains() {
     eprintln!("pieces: {firsts} first, {conts} continuations, {gaps} with d > 1, abandoned {}", sq.piece_trains_abandoned);
     assert!(firsts > 30 && gaps > 0);
     assert_eq!(sq.piece_trains_abandoned, 1);
+    assert_eq!(lost, 3, "the three scheduled pieces were sent and dropped");
+    // n = 5 at TU 175: a missing first piece leaves 4 continuations held, a missing third piece leaves pieces
+    // 0, 1, 3, 4 held (3 and 4 wait on the missing predecessor), a missing last piece leaves 4 held.
+    assert_eq!(held_of_lost, [4, 4, 4], "pieces of the damaged trains are held, never completed");
     assert!(done, "the symbols sent decode the message");
     let mut out = vec![0u8; message.len()];
     assert!(dec.unwrap().recover_into(&mut out));
