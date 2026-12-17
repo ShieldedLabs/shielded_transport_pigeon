@@ -9,6 +9,7 @@
 //! threads, or a few strips per call for a time-budgeted setup.
 
 use super::kernels::KernelTable;
+use super::solver::RowSource;
 
 /// One 64-byte strip of a block, as little-endian `u64` lanes.
 pub type Blk = [u64; 8];
@@ -26,6 +27,8 @@ const OP_XTIME_XOR: u32 = 3;
 const OP_MUL: u32 = 4;
 const OP_LOAD: u32 = 5;
 const OP_SETF: u32 = 6;
+/// Rows per load op.
+pub const LOAD_CHUNK: usize = 256;
 
 /// A recorded sequence of strip operations.
 #[derive(Default, Clone)]
@@ -130,12 +133,16 @@ impl Tape {
 
     /// Copies input rows `0..n` to slots `dst..dst + n` (row order, so the
     /// strided reads of the inputs are sequential).
+    /// Recorded in chunks of [`LOAD_CHUNK`] rows so one op stays small.
     pub fn load_rows(&mut self, dst: u32, n: usize) {
-        self.head(OP_LOAD, dst, 0);
-        self.ops.push(n as u32);
-        // n is stored in the extra word; the header count stays 0 + 1 word.
-        let at = self.ops.len() - 3;
-        self.ops[at] = OP_LOAD | 1 << 4;
+        let mut r = 0;
+        while r < n {
+            let c = LOAD_CHUNK.min(n - r);
+            self.head(OP_LOAD, dst + r as u32, 2);
+            self.ops.push(r as u32);
+            self.ops.push(c as u32);
+            r += c;
+        }
     }
 
     /// `dst *= c`.
@@ -145,13 +152,21 @@ impl Tape {
         self.consts.push(c);
     }
 
-    /// Op index boundaries for resumable execution: returns the op-word
-    /// position after executing about `words` words starting at `pos`.
-    pub fn advance(&self, mut pos: usize, words: usize) -> usize {
-        let end = (pos + words).min(self.ops.len());
-        while pos < end {
+    /// Op boundary for resumable execution: the op-word position after
+    /// running about `cost` units of work from `pos` (a unit is one source
+    /// block; a loaded row counts 3).
+    pub fn advance(&self, mut pos: usize, cost: usize) -> usize {
+        let mut spent = 0;
+        while pos < self.ops.len() && spent < cost {
             let w = self.ops[pos];
-            pos += 2 + (w >> 4) as usize + if w & 15 == OP_SETF { 3 } else { 0 };
+            let n = (w >> 4) as usize;
+            spent += match w & 15 {
+                OP_LOAD => 3 * self.ops[pos + 3] as usize,
+                OP_SETF => n + 5,
+                OP_MUL => 16,
+                _ => n + 1,
+            };
+            pos += 2 + n + if w & 15 == OP_SETF { 3 } else { 0 };
         }
         pos
     }
@@ -168,12 +183,12 @@ fn ld_row(row: &[u8], off: usize) -> Blk {
 }
 
 #[inline(always)]
-fn load<const G: usize>(buf: &[Blk], rows: &[&[u8]], off: usize, s: u32) -> [Blk; G] {
+fn load<const G: usize, R: RowSource + ?Sized>(buf: &[Blk], rows: &R, off: usize, s: u32) -> [Blk; G] {
     if s & SRC == 0 {
         let b = s as usize * G;
         core::array::from_fn(|j| buf[b + j])
     } else {
-        let row = rows[(s & !SRC) as usize];
+        let row = rows.row((s & !SRC) as usize);
         core::array::from_fn(|j| ld_row(row, off + j * STRIP))
     }
 }
@@ -200,7 +215,7 @@ fn from_bytes(o: &[u8; 64]) -> Blk {
 /// Runs tape words `[from, to)` for `G` adjacent strips starting at `strip`
 /// (input bytes `strip * 64 ..`) over `buf`: `tape.nslots` slots, each the
 /// `G` strips of one block (`buf[slot * G + j]` is strip `strip + j`).
-pub fn exec<const G: usize>(t: &Tape, k: &KernelTable, rows: &[&[u8]], strip: usize, buf: &mut [Blk], from: usize, to: usize) {
+pub fn exec<const G: usize, R: RowSource + ?Sized>(t: &Tape, k: &KernelTable, rows: &R, strip: usize, buf: &mut [Blk], from: usize, to: usize) {
     debug_assert!(buf.len() >= t.nslots * G);
     let off = strip * STRIP;
     let ops = &t.ops[..to];
@@ -258,8 +273,9 @@ pub fn exec<const G: usize>(t: &Tape, k: &KernelTable, rows: &[&[u8]], strip: us
                 }
             }
             OP_LOAD => {
-                for r in 0..srcs[0] as usize {
-                    let b: [Blk; G] = load(buf, rows, off, SRC | r as u32);
+                let r0 = srcs[0] as usize;
+                for r in 0..srcs[1] as usize {
+                    let b: [Blk; G] = load(buf, rows, off, SRC | (r0 + r) as u32);
                     buf[(dst + r) * G..(dst + r) * G + G].copy_from_slice(&b);
                 }
             }
@@ -317,19 +333,19 @@ impl Layout {
 }
 
 /// Runs tape words `[from, to)` on group `g` (`buf` = that group's blocks).
-pub fn exec_group(t: &Tape, k: &KernelTable, rows: &[&[u8]], lay: &Layout, g: usize, buf: &mut [Blk], from: usize, to: usize) {
+pub fn exec_group<R: RowSource + ?Sized>(t: &Tape, k: &KernelTable, rows: &R, lay: &Layout, g: usize, buf: &mut [Blk], from: usize, to: usize) {
     let strip = g * GROUP;
     match lay.group_strips(g) {
-        1 => exec::<1>(t, k, rows, strip, buf, from, to),
-        2 => exec::<2>(t, k, rows, strip, buf, from, to),
-        3 => exec::<3>(t, k, rows, strip, buf, from, to),
-        4 => exec::<4>(t, k, rows, strip, buf, from, to),
+        1 => exec::<1, R>(t, k, rows, strip, buf, from, to),
+        2 => exec::<2, R>(t, k, rows, strip, buf, from, to),
+        3 => exec::<3, R>(t, k, rows, strip, buf, from, to),
+        4 => exec::<4, R>(t, k, rows, strip, buf, from, to),
         _ => unreachable!("GROUP <= 4"),
     }
 }
 
 /// Runs the whole tape for groups `groups`; `buf` holds exactly those groups.
-pub fn exec_groups(t: &Tape, k: &KernelTable, rows: &[&[u8]], lay: &Layout, groups: core::ops::Range<usize>, buf: &mut [Blk]) {
+pub fn exec_groups<R: RowSource + ?Sized>(t: &Tape, k: &KernelTable, rows: &R, lay: &Layout, groups: core::ops::Range<usize>, buf: &mut [Blk]) {
     let mut o = 0;
     for g in groups {
         let len = lay.group_strips(g) * lay.nslots;
@@ -386,7 +402,7 @@ impl Strips {
 /// Runs the whole tape for group `g` in `scratch` (resized as needed) and
 /// copies the `D` slots to `out`, that group's chunk of a [`Strips`] with
 /// `nslots = n` (see [`Strips::group_chunks`]).
-pub fn run_group(t: &Tape, k: &KernelTable, rows: &[&[u8]], strips: usize, g: usize, scratch: &mut Vec<Blk>, out: &mut [Blk]) {
+pub fn run_group<R: RowSource + ?Sized>(t: &Tape, k: &KernelTable, rows: &R, strips: usize, g: usize, scratch: &mut Vec<Blk>, out: &mut [Blk]) {
     let lay = Layout { nslots: t.nslots, strips };
     let gs = lay.group_strips(g);
     let n = out.len() / gs;

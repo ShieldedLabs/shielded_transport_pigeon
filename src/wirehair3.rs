@@ -33,10 +33,13 @@ pub mod tape;
 #[cfg(test)]
 mod adv;
 #[cfg(test)]
+mod jobs_test;
+#[cfg(test)]
 mod bench;
 
 use kernels::KernelTable;
 use solver::{Graph, RowSource, SolveError, Workspace};
+pub use solver::ParallelFor;
 
 /// Serialized descriptor length.
 pub const DESCRIPTOR_BYTES: usize = 32;
@@ -298,6 +301,18 @@ fn emit_from_coef(g: &Graph, k: &KernelTable, c: &[u8], sbc: usize, lanes: usize
     Ok(())
 }
 
+/// The zero-padded final block of `message` (checks its length).
+fn last_block(desc: &Descriptor, message: &[u8]) -> Result<Vec<u8>> {
+    if message.len() as u64 != desc.message_bytes {
+        return Err(Error::InvalidSize);
+    }
+    let sb = desc.block_bytes as usize;
+    let k = desc.block_count as usize;
+    let mut last = vec![0u8; sb];
+    last[..desc.final_block_bytes as usize].copy_from_slice(&message[(k - 1) * sb..]);
+    Ok(last)
+}
+
 struct MessageRows<'a> {
     msg: &'a [u8],
     sb: usize,
@@ -326,6 +341,9 @@ pub struct EncoderPlan {
     /// Coefficient vectors (n x `sym_bytes(K)`), empty when the message
     /// must be solved on data.
     coef: Vec<u8>,
+    /// The data work of the encoder solve (message independent), when not
+    /// symbolic.
+    tape: Option<std::sync::Arc<tape::Tape>>,
 }
 
 impl EncoderPlan {
@@ -336,13 +354,18 @@ impl EncoderPlan {
         let k = desc.block_count as usize;
         let sym_max = if kern.fast_mul { SYM_MAX_LANES_ENC_FAST_MUL } else { SYM_MAX_LANES_ENC };
         let mut coef = Vec::new();
+        let mut tape = None;
+        let ids: Vec<u32> = (0..k as u32).collect();
+        let mut ws = Workspace::default();
         if k <= sym_max && sym_bytes(k) < sb {
-            let ids: Vec<u32> = (0..k as u32).collect();
             let unit = UnitRows::new(k);
             coef = vec![0u8; graph.pm.n as usize * unit.sbc];
-            solver::solve(&graph, kern, &ids, &unit, unit.sbc, &mut Workspace::default(), &mut coef).map_err(|_| Error::BadSeed)?;
+            solver::solve(&graph, kern, &ids, &unit, unit.sbc, &mut ws, &mut coef).map_err(|_| Error::BadSeed)?;
+        } else {
+            solver::plan(&graph, &ids, &mut ws).map_err(|_| Error::BadSeed)?;
+            tape = Some(std::sync::Arc::new(core::mem::take(&mut ws.tape)));
         }
-        Ok(EncoderPlan { desc, graph, kern, coef })
+        Ok(EncoderPlan { desc, graph, kern, coef, tape })
     }
 
     pub fn descriptor(&self) -> Descriptor {
@@ -380,21 +403,30 @@ impl<'a> Encoder<'a> {
         Self::from_plan(std::borrow::Cow::Borrowed(plan), message)
     }
 
+    /// Like [`Self::new`], running the strip groups of the solve through
+    /// `par` (see [`ParallelFor`]); the result is bit-identical.
+    pub fn new_parallel(desc: Descriptor, message: &'a [u8], par: &ParallelFor<'_>) -> Result<Self> {
+        Self::from_plan_par(std::borrow::Cow::Owned(EncoderPlan::new(desc)?), message, Some(par))
+    }
+
+    /// Like [`Self::with_plan`], running the strip groups through `par`.
+    pub fn with_plan_parallel(plan: &'a EncoderPlan, message: &'a [u8], par: &ParallelFor<'_>) -> Result<Self> {
+        Self::from_plan_par(std::borrow::Cow::Borrowed(plan), message, Some(par))
+    }
+
     fn from_plan(plan: std::borrow::Cow<'a, EncoderPlan>, message: &'a [u8]) -> Result<Self> {
+        Self::from_plan_par(plan, message, None)
+    }
+
+    fn from_plan_par(plan: std::borrow::Cow<'a, EncoderPlan>, message: &'a [u8], par: Option<&ParallelFor<'_>>) -> Result<Self> {
         let desc = plan.desc;
-        if message.len() as u64 != desc.message_bytes {
-            return Err(Error::InvalidSize);
-        }
-        let sb = desc.block_bytes as usize;
-        let k = desc.block_count as usize;
-        let mut last = vec![0u8; sb];
-        let fb = desc.final_block_bytes as usize;
-        last[..fb].copy_from_slice(&message[(k - 1) * sb..]);
+        let last = last_block(&desc, message)?;
         let mut d = tape::Strips::default();
-        if !plan.is_symbolic() {
-            let ids: Vec<u32> = (0..k as u32).collect();
+        if let Some(t) = &plan.tape {
+            let sb = desc.block_bytes as usize;
+            let k = desc.block_count as usize;
             let rows = MessageRows { msg: message, sb, last: &last, k };
-            solver::solve_strips(&plan.graph, plan.kern, &ids, &rows, sb, &mut Workspace::default(), &mut d).map_err(|_| Error::BadSeed)?;
+            solver::exec_tape(t, plan.kern, &rows, sb, plan.graph.pm.n as usize, &mut d, par);
         }
         Ok(Encoder { desc, msg: message, plan, d, last })
     }
@@ -434,6 +466,142 @@ impl<'a> Encoder<'a> {
             return Err(Error::InvalidInput);
         }
         self.emit_packet_into(id, out)
+    }
+}
+
+/// Result of driving an [`EncoderJob`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobPoll {
+    /// Budget spent with work left.
+    Pending,
+    /// Setup is complete; take the encoder with [`EncoderJob::into_encoder`].
+    Ready,
+    /// Setup failed with this error (the blocking constructor fails the same way).
+    Failed(Error),
+}
+
+/// Work units (source blocks of one strip group, see `Tape::advance`) one
+/// [`EncoderJob`] step runs; also the blocks one step allocates or copies.
+pub const JOB_STEP_WORDS: usize = 16 << 10;
+
+/// An encoder setup that runs in budgeted slices, mirroring the V1
+/// [`crate::wirehair::EncoderJob`]: create it, call [`Self::run`] until it
+/// returns [`JobPoll::Ready`], then [`Self::into_encoder`]. The encoder is
+/// bit-identical to [`Encoder::new`] / [`Encoder::with_plan`].
+///
+/// One step is either the plan (graph, peel, elimination; message
+/// independent and not sliced: ~18 ms at K = 60000, absent with
+/// [`Self::with_plan`]) or [`JOB_STEP_WORDS`] words of the data tape.
+pub struct EncoderJob<'a> {
+    desc: Descriptor,
+    msg: &'a [u8],
+    plan: Option<std::borrow::Cow<'a, EncoderPlan>>,
+    last: Vec<u8>,
+    d: tape::Strips,
+    scratch: Vec<tape::Blk>,
+    group: usize,
+    pos: usize,
+    /// Blocks of the current group already copied to `d` (after its run).
+    copied: usize,
+    state: JobPoll,
+    steps: u64,
+}
+
+impl<'a> EncoderJob<'a> {
+    /// A job that builds its own plan in its first step.
+    pub fn new(desc: Descriptor, message: &'a [u8]) -> Result<Self> {
+        let last = last_block(&desc, message)?;
+        Ok(Self::make(desc, message, None, last))
+    }
+
+    /// A job over a prepared plan: only the data tape remains.
+    pub fn with_plan(plan: &'a EncoderPlan, message: &'a [u8]) -> Result<Self> {
+        let last = last_block(&plan.desc, message)?;
+        Ok(Self::make(plan.desc, message, Some(std::borrow::Cow::Borrowed(plan)), last))
+    }
+
+    fn make(desc: Descriptor, msg: &'a [u8], plan: Option<std::borrow::Cow<'a, EncoderPlan>>, last: Vec<u8>) -> Self {
+        EncoderJob { desc, msg, plan, last, d: tape::Strips::default(), scratch: Vec::new(), group: 0, pos: 0, copied: usize::MAX, state: JobPoll::Pending, steps: 0 }
+    }
+
+    /// Steps run so far.
+    pub fn steps_run(&self) -> u64 {
+        self.steps
+    }
+
+    pub fn poll(&self) -> JobPoll {
+        self.state
+    }
+
+    /// Runs steps while `budget` allows.
+    pub fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> JobPoll {
+        while self.state == JobPoll::Pending && budget.take() {
+            self.steps += 1;
+            self.step();
+        }
+        self.state
+    }
+
+    fn step(&mut self) {
+        let Some(plan) = &self.plan else {
+            match EncoderPlan::new(self.desc) {
+                Ok(p) => self.plan = Some(std::borrow::Cow::Owned(p)),
+                Err(e) => self.state = JobPoll::Failed(e),
+            }
+            return;
+        };
+        let Some(t) = &plan.tape else {
+            self.state = JobPoll::Ready;
+            return;
+        };
+        let sb = self.desc.block_bytes as usize;
+        let strips = sb / tape::STRIP;
+        let n = plan.graph.pm.n as usize;
+        let lay = tape::Layout { nslots: t.nslots, strips };
+        if self.d.lay.is_none() {
+            // Output storage: reserved here, filled group by group below.
+            self.d.lay = Some(tape::Layout { nslots: n, strips });
+            self.d.blocks = Vec::with_capacity(n * strips);
+            return;
+        }
+        let gs = lay.group_strips(self.group);
+        let need = t.nslots * gs;
+        if self.scratch.len() < need {
+            // Grown in bounded slices (zero-filled memory is touched here).
+            let to = need.min(self.scratch.len() + JOB_STEP_WORDS);
+            self.scratch.resize(to, [0u64; 8]);
+            return;
+        }
+        if self.copied != usize::MAX {
+            let end = (self.copied + JOB_STEP_WORDS).min(n * gs);
+            self.d.blocks.extend_from_slice(&self.scratch[self.copied..end]);
+            self.copied = end;
+            if end == n * gs {
+                self.copied = usize::MAX;
+                self.group += 1;
+                self.pos = 0;
+                if self.group == lay.groups() {
+                    self.state = JobPoll::Ready;
+                }
+            }
+            return;
+        }
+        let k = self.desc.block_count as usize;
+        let rows = MessageRows { msg: self.msg, sb, last: &self.last, k };
+        let end = t.advance(self.pos, JOB_STEP_WORDS);
+        tape::exec_group(t, plan.kern, &rows, &lay, self.group, &mut self.scratch[..need], self.pos, end);
+        self.pos = end;
+        if end == t.len() {
+            self.copied = 0;
+        }
+    }
+
+    /// The finished encoder (None until [`JobPoll::Ready`]).
+    pub fn into_encoder(self) -> Option<Encoder<'a>> {
+        if self.state != JobPoll::Ready {
+            return None;
+        }
+        Some(Encoder { desc: self.desc, msg: self.msg, plan: self.plan?, d: self.d, last: self.last })
     }
 }
 
@@ -522,6 +690,16 @@ impl Decoder {
 
     /// Adds packet `id`; `data` must be exactly [`Descriptor::packet_bytes`] long.
     pub fn push_packet(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus> {
+        self.push_packet_with(id, data, None)
+    }
+
+    /// Like [`Self::push_packet`]; a solve this push triggers runs its strip
+    /// groups through `par` (see [`ParallelFor`]). Results are identical.
+    pub fn push_packet_parallel(&mut self, id: u32, data: &[u8], par: &ParallelFor<'_>) -> Result<DecodeStatus> {
+        self.push_packet_with(id, data, Some(par))
+    }
+
+    fn push_packet_with(&mut self, id: u32, data: &[u8], par: Option<&ParallelFor<'_>>) -> Result<DecodeStatus> {
         let len = self.desc.packet_bytes(id) as usize;
         if data.len() != len {
             return Err(Error::InvalidSize);
@@ -561,10 +739,10 @@ impl Decoder {
         if self.ids.len() < k as usize {
             return Ok(DecodeStatus::NeedMore);
         }
-        self.try_decode()
+        self.try_decode(par)
     }
 
-    fn try_decode(&mut self) -> Result<DecodeStatus> {
+    fn try_decode(&mut self, par: Option<&ParallelFor<'_>>) -> Result<DecodeStatus> {
         let sb = self.desc.block_bytes as usize;
         let lanes = self.ids.len();
         let sym = lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb;
@@ -577,8 +755,11 @@ impl Decoder {
             }
             solver::solve(&self.graph, self.kern, &self.ids, &unit, unit.sbc, &mut self.ws, &mut self.d[..n * unit.sbc])
         } else {
-            let rows = SlotRows { data: &self.slots, sb };
-            solver::solve_strips(&self.graph, self.kern, &self.ids, &rows, sb, &mut self.ws, &mut self.strips)
+            // Matrix-only plan first: a rejected attempt touches no data.
+            solver::plan(&self.graph, &self.ids, &mut self.ws).map(|()| {
+                let rows = SlotRows { data: &self.slots, sb };
+                solver::exec_tape(&self.ws.tape, self.kern, &rows, sb, n, &mut self.strips, par);
+            })
         };
         match r {
             Ok(()) => {

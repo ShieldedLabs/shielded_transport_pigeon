@@ -32,6 +32,12 @@ pub trait RowSource {
     fn row(&self, i: usize) -> &[u8];
 }
 
+impl RowSource for [&[u8]] {
+    fn row(&self, i: usize) -> &[u8] {
+        self[i]
+    }
+}
+
 /// Static per-descriptor graph: parameters, keys and the precode/tags.
 #[derive(Clone)]
 pub struct Graph {
@@ -106,11 +112,10 @@ pub fn solve(
     let n = g.pm.n as usize;
     let sb = block_bytes;
     debug_assert_eq!(d.len(), n * sb);
-    let rows: Vec<&[u8]> = (0..ids.len()).map(|i| src.row(i)).collect();
     let t = &ws.tape;
     let lay = tape::Layout { nslots: t.nslots, strips: sb / STRIP };
     let mut buf = vec![[0u64; 8]; lay.len()];
-    tape::exec_groups(t, k, &rows, &lay, 0..lay.groups(), &mut buf);
+    tape::exec_groups(t, k, src, &lay, 0..lay.groups(), &mut buf);
     for strip in 0..lay.strips {
         for c in 0..n {
             let o = c * sb + strip * STRIP;
@@ -135,14 +140,46 @@ pub fn solve_strips(
     d: &mut tape::Strips,
 ) -> Result<(), SolveError> {
     plan(g, ids, ws)?;
-    let rows: Vec<&[u8]> = (0..ids.len()).map(|i| src.row(i)).collect();
     d.reset(g.pm.n as usize, sb / STRIP);
     let mut scratch = core::mem::take(&mut ws.scratch);
     for (gi, chunk) in d.group_chunks().into_iter().enumerate() {
-        tape::run_group(&ws.tape, k, &rows, sb / STRIP, gi, &mut scratch, chunk);
+        tape::run_group(&ws.tape, k, src, sb / STRIP, gi, &mut scratch, chunk);
     }
     ws.scratch = scratch;
     Ok(())
+}
+
+/// Runs `f(i)` for every `i` in `0..n`, possibly on several threads, and
+/// returns when all calls have returned. The codec never starts threads; a
+/// caller supplies this, e.g. over `std::thread::scope`.
+pub type ParallelFor<'p> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync + 'p;
+
+/// Runs a recorded tape into `d` (resized for `sb`-byte blocks), one strip
+/// group per `par` task. Groups are independent, so the output is
+/// identical however the tasks are scheduled.
+pub fn exec_tape(t: &Tape, k: &KernelTable, src: &(dyn RowSource + Sync), sb: usize, n: usize, d: &mut tape::Strips, par: Option<&ParallelFor<'_>>) {
+    let strips = sb / STRIP;
+    d.reset(n, strips);
+    let chunks = d.group_chunks();
+    match par {
+        None => {
+            let mut scratch = Vec::new();
+            for (gi, chunk) in chunks.into_iter().enumerate() {
+                tape::run_group(t, k, src, strips, gi, &mut scratch, chunk);
+            }
+        }
+        Some(par) => {
+            let ng = chunks.len();
+            let chunks: Vec<std::sync::Mutex<&mut [tape::Blk]>> = chunks.into_iter().map(std::sync::Mutex::new).collect();
+            let pool: std::sync::Mutex<Vec<Vec<tape::Blk>>> = std::sync::Mutex::new(Vec::new());
+            par(ng, &|gi| {
+                let mut scratch = pool.lock().unwrap().pop().unwrap_or_default();
+                let mut chunk = chunks[gi].lock().unwrap();
+                tape::run_group(t, k, src, strips, gi, &mut scratch, &mut chunk);
+                pool.lock().unwrap().push(scratch);
+            });
+        }
+    }
 }
 
 /// The matrix-only half of a solve: peels, eliminates and checks rank on
