@@ -7613,6 +7613,9 @@ pub struct NetworkThreadStats {
     pub loop_gaps_over_10ms: u64,
     pub loop_gaps_over_100ms: u64,
     pub recv_queue_dropped_messages: u64,
+    /// Longest pass of the deferred FEC decode service (one bounded slice over every due
+    /// connection, `FEC_DECODE_SLICE_NS` plus the overshoot of its last step).
+    pub fec_decode_max_slice_ns: u64,
 }
 pub fn send_history_time_ns(t: u64) -> u64 {
     (t / 0x400000) * 0x400000
@@ -12721,6 +12724,7 @@ pub(crate) fn new_reference_pump_with_options(
                     // Deferred FEC decode work (PQ solves) in a bounded slice per pass, so no
                     // unit's solve stalls the receive path; completions are drained just below.
                     if !fec_decode_due.is_empty() {
+                        let slice_start = monotonic_clock_ns();
                         let mut work = crate::wirehair::EncodeBudget::until(
                             std::time::Instant::now()
                                 + std::time::Duration::from_nanos(FEC_DECODE_SLICE_NS),
@@ -12747,6 +12751,9 @@ pub(crate) fn new_reference_pump_with_options(
                                 fec_decode_due.swap_remove(i);
                             }
                         }
+                        thread_stats.fec_decode_max_slice_ns = thread_stats
+                            .fec_decode_max_slice_ns
+                            .max(monotonic_clock_ns().saturating_sub(slice_start));
                         budget.progressed();
                         if !fec_decode_due.is_empty() {
                             should_sleep = false;

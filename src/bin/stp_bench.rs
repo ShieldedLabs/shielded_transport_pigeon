@@ -287,6 +287,7 @@ impl RxReport {
             loop_gaps_over_100ms: w[18],
             loop_iterations: w[19],
             recv_queue_dropped_messages: w[20],
+            ..Default::default()
         };
         (
             st.ack_packets_sent,

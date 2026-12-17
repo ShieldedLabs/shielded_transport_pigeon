@@ -185,6 +185,17 @@ pub fn cached_plan(k: usize) -> Option<Arc<w3::EncoderPlan>> {
     Some(plan)
 }
 
+/// The cached PQ encoder plan for K, if a local encoder put one there: a lookup only (no
+/// build, no LRU promotion), so what a peer sends cannot build, insert or reorder plans.
+/// None for K <= [`SYM_MAX_K`], whose plans are symbolic (no tape to decode with).
+fn peek_plan(k: usize) -> Option<Arc<w3::EncoderPlan>> {
+    if !(SYM_MAX_K + 1..=PLAN_CACHE_MAX_K).contains(&k) {
+        return None;
+    }
+    let plans = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    plans.iter().find(|(pk, _)| *pk as usize == k).map(|(_, p)| p.clone())
+}
+
 /// Extends a borrow of data owned by an `Arc` held next to the borrower.
 ///
 /// SAFETY (callers): the `Arc` is stored in the same struct as the borrower, declared AFTER it (so dropped after it),
@@ -351,17 +362,31 @@ pub enum PushError {
 /// Units whose solve is at most this many bytes of rows (`K * S`) are decoded inside
 /// [`Decoder::add`] even when deferred: about 130 us on an Apple M core.
 pub const INLINE_SOLVE_BYTES: usize = 256 << 10;
-/// Bytes of rows one [`Decoder::run`] step replays into the solver or recovers.
-const COPY_STEP_BYTES: usize = 512 << 10;
+/// Systematic ids one [`Decoder::run`] step registers with the solver (no data moves:
+/// each is a few stores, about 2 ns).
+const REGISTER_STEP_IDS: usize = 16 << 10;
+/// A small unit (K <= [`SYM_MAX_K`]) is solved inside [`Decoder::add`] only while its
+/// coefficient-vector decode, about 90 us plus 45 us per MiB of `missing * rows * S`
+/// output sums on an Apple M core, stays near 180 us: `missing * K * S` at most this.
+/// A heavier one goes to the decode service, which writes the sums in bounded steps.
+pub const INLINE_SYM_MAX_BYTES: usize = 2 << 20;
+/// Largest K whose decode can be symbolic (Wirehair V3 decodes up to 64 rows that way).
+const SYM_MAX_K: usize = 64;
 
 /// A PQ decoder for one unit, owned by the pump.
 ///
 /// Systematic blocks are written straight into the output, so a unit whose K source
 /// blocks all arrive needs no solve (like the IK `Originals` path). The Wirehair V3
-/// solver is created on the first repair block; the systematic blocks are then replayed
-/// into it, the solve runs, and only the missing blocks are recovered into the output.
+/// solver is created on the first repair block; the systematic blocks already at their
+/// homes in the output are then registered with it in place (no copies), and the solve
+/// writes only the missing blocks to their homes in the output.
 /// A deferred decoder ([`Self::set_deferred`]) does that work in bounded steps through
 /// [`Self::run`]; otherwise [`Self::add`] finishes it before returning.
+///
+/// The in-place solve reads the registered blocks from `out` across steps, so `out` must
+/// not change under it. Only [`Self::add`] writes `out`, and only at the home of a block
+/// not yet held: a held block (one the solver may read) is compared, never rewritten,
+/// and a late block lands on a home the solve only writes (with the same value).
 pub struct Decoder {
     len: usize,
     s: usize,
@@ -371,10 +396,11 @@ pub struct Decoder {
     seen: Vec<u64>,
     sys: usize,
     dec: Option<w3::Decoder>,
-    /// Systematic ids below this were replayed into `dec`.
+    /// The encoder plan of this K, when the local cache had it as `dec` was made: the
+    /// solve then skips building its own plan (up to `w3::PLAN_SOLVE_MAX_MISSING` missing).
+    plan: Option<Arc<w3::EncoderPlan>>,
+    /// Systematic ids below this were registered in place with `dec`.
     replay: usize,
-    /// After the solve: blocks below this are recovered into `out`.
-    fill: usize,
     done: bool,
     deferred: bool,
 }
@@ -392,8 +418,8 @@ impl Decoder {
             seen: vec![0; k.div_ceil(64)],
             sys: 0,
             dec: None,
+            plan: None,
             replay: 0,
-            fill: 0,
             done: false,
             deferred: false,
         })
@@ -415,11 +441,19 @@ impl Decoder {
     fn has(&self, id: usize) -> bool {
         self.seen[id / 64] >> (id % 64) & 1 != 0
     }
-    /// Pushes a row into the solver. A full row pool drops the row: a sender keeps
+    /// Pushes a repair row into the solver. A full row pool drops the row: a sender keeps
     /// repairing while a deferred solve is pending, and K + [`DECODER_EXTRA_ROWS`] rows
     /// are as many as a solve can use.
     fn feed(dec: &mut w3::Decoder, id: u32, data: &[u8]) -> Result<(), PushError> {
         match dec.push_packet_deferred(id, data) {
+            Ok(_) | Err(w3::Error::PoolFull) => Ok(()),
+            Err(e) => Err(Self::map(e)),
+        }
+    }
+    /// Registers systematic block `id`, already at its home in `out`, as a row (a full
+    /// pool drops it, as [`Self::feed`]).
+    fn register(dec: &mut w3::Decoder, id: u32) -> Result<(), PushError> {
+        match dec.push_in_place(id) {
             Ok(_) | Err(w3::Error::PoolFull) => Ok(()),
             Err(e) => Err(Self::map(e)),
         }
@@ -455,9 +489,12 @@ impl Decoder {
             let held = self.done || self.has(i);
             let at = &mut self.out[i * self.s..i * self.s + data.len()];
             if held {
-                // A duplicate (or a block after completion) must match what is held.
+                // A duplicate (or a block after completion) must match what is held. It is
+                // never rewritten: a pending in-place solve may be reading it.
                 return if at[..] == *data { Ok(if self.done { Push::Done } else { Push::NeedMore }) } else { Err(PushError::BadBlock) };
             }
+            // Not held: no solve reads this home (a pending one at most writes it, with
+            // the same bytes), so the block goes home now even mid-solve.
             at.copy_from_slice(data);
             self.seen[i / 64] |= 1 << (i % 64);
             self.sys += 1;
@@ -469,7 +506,8 @@ impl Decoder {
             }
             if i < self.replay {
                 if let Some(dec) = &mut self.dec {
-                    Self::feed(dec, id, data)?;
+                    // A solve already running does not take it; a later attempt does.
+                    Self::register(dec, id)?;
                 }
             }
         } else {
@@ -479,11 +517,15 @@ impl Decoder {
             if self.dec.is_none() {
                 let desc = w3::Descriptor::new_pq(self.len as u64, self.s as u32).map_err(|_| PushError::Failed)?;
                 self.dec = Some(w3::Decoder::new_deferred(desc, DECODER_EXTRA_ROWS).map_err(|_| PushError::Failed)?);
+                self.plan = peek_plan(self.k);
                 self.replay = 0;
             }
             Self::feed(self.dec.as_mut().expect("solver"), id, data)?;
         }
-        if !self.deferred || self.k * self.s <= INLINE_SOLVE_BYTES {
+        // A small unit is solved here, unless its symbolic decode would be long
+        // (`missing * K * S`, rows taken as K): the service splits that one.
+        let inline = self.k * self.s <= INLINE_SOLVE_BYTES && (self.k > SYM_MAX_K || (self.k - self.sys) * self.k * self.s <= INLINE_SYM_MAX_BYTES);
+        if !self.deferred || inline {
             return self.run(&mut crate::wirehair::EncodeBudget::unlimited());
         }
         Ok(if self.done { Push::Done } else { Push::NeedMore })
@@ -491,37 +533,35 @@ impl Decoder {
     /// True while [`Self::run`] has work to do without new blocks.
     pub fn pending(&self) -> bool {
         match &self.dec {
-            Some(d) if !self.done => self.replay < self.k || d.solve_pending() || d.is_decoded(),
+            Some(d) if !self.done => {
+                self.replay < self.k || if self.plan.is_some() { d.solve_pending_with_plan() } else { d.solve_pending() }
+            }
             _ => false,
         }
     }
-    /// Advances replay, solve and recovery, one bounded step per budget step.
+    /// Advances registration and the in-place solve, one bounded step per budget step.
     pub fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<Push, PushError> {
-        let rows = (COPY_STEP_BYTES / self.s).max(1);
         while self.pending() && budget.take() {
             let dec = self.dec.as_mut().expect("solver");
             if self.replay < self.k {
-                let to = self.k.min(self.replay + rows);
+                let to = self.k.min(self.replay + REGISTER_STEP_IDS);
                 for i in self.replay..to {
                     if self.seen[i / 64] >> (i % 64) & 1 != 0 {
-                        let l = Self::block_len(self.len, self.s, i as u32);
-                        Self::feed(dec, i as u32, &self.out[i * self.s..i * self.s + l])?;
+                        Self::register(dec, i as u32)?;
                     }
                 }
                 self.replay = to;
-            } else if dec.solve_pending() {
-                dec.run_solve(&mut crate::wirehair::EncodeBudget::steps(1)).map_err(Self::map)?;
             } else {
-                let to = self.k.min(self.fill + rows);
-                for i in self.fill..to {
-                    if self.seen[i / 64] >> (i % 64) & 1 == 0 {
-                        let l = Self::block_len(self.len, self.s, i as u32);
-                        dec.recover_block(i as u32, &mut self.out[i * self.s..i * self.s + l]).map_err(Self::map)?;
-                    }
+                let step = &mut crate::wirehair::EncodeBudget::steps(1);
+                let st = match &self.plan {
+                    Some(plan) => dec.run_solve_in_place_with_plan(plan, &mut self.out, step),
+                    None => dec.run_solve_in_place(&mut self.out, step),
                 }
-                self.fill = to;
-                if to == self.k {
+                .map_err(Self::map)?;
+                if st == w3::DecodeStatus::Decoded {
+                    // Every missing block is at its home in `out`.
                     self.dec = None;
+                    self.plan = None;
                     self.done = true;
                 }
             }
@@ -871,6 +911,104 @@ mod tests {
         assert!(dec.recover_into(&mut out));
         assert!(out == msg[..], "len={len} s={s}");
         used
+    }
+
+    /// Pocket loss: drop ids in a few short windows at about 0.3 inside, none outside.
+    fn pocket_lost(k: usize, windows: &[(usize, usize)], seed: u64) -> Vec<bool> {
+        let mut lost = vec![false; k];
+        let mut x = seed | 1;
+        for &(at, n) in windows {
+            for l in &mut lost[at..(at + n).min(k)] {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *l = x % 10 < 3;
+            }
+        }
+        lost
+    }
+
+    /// The deferred in-place solve keeps `out` stable: a late systematic block during
+    /// the solve goes home (as w3's `decoder_in_place_late_systematic`), a duplicate is
+    /// only compared, a conflicting duplicate is refused without touching `out`.
+    #[test]
+    fn deferred_in_place_late_and_duplicate_blocks() {
+        let (len, s) = (2 << 20, 1408);
+        let msg = message(len, 77);
+        let (enc, _) = encoder(&msg, 0, len, s);
+        let k = block_count(len, s).unwrap();
+        let lost = pocket_lost(k, &[(100, 36), (900, 32)], 9);
+        let missing: Vec<usize> = (0..k).filter(|&i| lost[i]).collect();
+        assert!(missing.len() >= 4, "{missing:?}");
+        let late = missing[1];
+        let mut dec = Decoder::new(len, s).unwrap();
+        dec.set_deferred(true);
+        let mut buf = vec![0u8; s];
+        for i in (0..k).filter(|&i| !lost[i]) {
+            let n = enc.block_into(i as u32, &mut buf).unwrap();
+            assert_eq!(dec.add(i as u32, &buf[..n]), Ok(Push::NeedMore));
+        }
+        for r in 0..missing.len() as u32 + 2 {
+            let n = enc.block_into(k as u32 + r, &mut buf).unwrap();
+            assert_eq!(dec.add(k as u32 + r, &buf[..n]), Ok(Push::NeedMore));
+        }
+        // Registration, then the first solve steps.
+        let mut steps = 0;
+        while dec.replay < dec.k || steps < 3 {
+            assert_eq!(dec.run(&mut EncodeBudget::steps(1)), Ok(Push::NeedMore));
+            steps += 1;
+        }
+        assert!(dec.pending() && dec.dec.as_ref().unwrap().solve_pending());
+        let n = enc.block_into(late as u32, &mut buf).unwrap();
+        assert_eq!(dec.add(late as u32, &buf[..n]), Ok(Push::NeedMore));
+        let held = 5usize;
+        let n = enc.block_into(held as u32, &mut buf).unwrap();
+        assert_eq!(dec.add(held as u32, &buf[..n]), Ok(Push::NeedMore));
+        buf[7] ^= 1;
+        assert_eq!(dec.add(held as u32, &buf[..n]), Err(PushError::BadBlock));
+        assert_eq!(dec.out[held * s..held * s + n], msg[held * s..held * s + n]);
+        loop {
+            steps += 1;
+            assert!(steps < 100_000);
+            match dec.run(&mut EncodeBudget::steps(1)) {
+                Ok(Push::Done) => break,
+                Ok(Push::NeedMore) => assert!(dec.pending()),
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let mut out = vec![0u8; len];
+        assert!(dec.recover_into(&mut out));
+        assert!(out == msg[..]);
+    }
+
+    /// With this K's encoder plan in the local cache, a deferred decode solves with it
+    /// (a lookup only: the receiver never builds one) and gives the message.
+    #[test]
+    fn deferred_decode_with_cached_plan() {
+        for (k, s) in [(200usize, 1408usize), (130, 9152)] {
+            let len = k * s - 5;
+            let msg = message(len, k as u64);
+            let (enc, _) = encoder(&msg, 0, len, s);
+            assert!(cached_plan(k).is_some());
+            assert!(peek_plan(k).is_some() && peek_plan(64).is_none());
+            let lost = pocket_lost(k, &[(20, 36), (90, 32)], k as u64);
+            let m = lost.iter().filter(|&&l| l).count() as u32;
+            let mut dec = Decoder::new(len, s).unwrap();
+            dec.set_deferred(true);
+            let mut buf = vec![0u8; s];
+            for id in (0..k as u32).filter(|&i| !lost[i as usize]).chain(k as u32..k as u32 + m + 1) {
+                let n = enc.block_into(id, &mut buf).unwrap();
+                assert_eq!(dec.add(id, &buf[..n]), Ok(Push::NeedMore));
+            }
+            assert!(dec.plan.is_some());
+            let mut steps = 0;
+            while dec.run(&mut EncodeBudget::steps(1)) != Ok(Push::Done) {
+                steps += 1;
+                assert!(steps < 100_000 && dec.pending(), "K={k}");
+            }
+            let mut out = vec![0u8; len];
+            assert!(dec.recover_into(&mut out) && out == msg[..], "K={k}");
+        }
     }
 
     #[test]

@@ -270,11 +270,12 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.dup_datagrams,
                     s.dup_bytes
                 ) + &format!(
-                    " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={}",
+                    " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={} fec_decode_max_slice_ns={}",
                     p.thread_stats.max_loop_gap_ns,
                     p.thread_stats.loop_gaps_over_1ms,
                     p.thread_stats.loop_gaps_over_10ms,
-                    p.thread_stats.loop_iterations
+                    p.thread_stats.loop_iterations,
+                    p.thread_stats.fec_decode_max_slice_ns
                 );
             }
             ep.request_protocol_stats();
@@ -1093,6 +1094,10 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
         for r in 0..reps {
             let order: [&'static str; 2] = if r % 2 == 0 { ["ik", "pq"] } else { ["pq", "ik"] };
             for magic in order {
+                // WH3_MAGIC=pq|ik: run only that magic.
+                if std::env::var("WH3_MAGIC").is_ok_and(|m| m != magic) {
+                    continue;
+                }
                 let mut run = Run::start(magic, Some(bottleneck(rate, cross)));
                 run.warmup();
                 let relay = run.relay.as_ref().unwrap();
@@ -1104,9 +1109,17 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                     let n = size_name(len);
                     let s0 = run.tx.stats();
                     run.relay.as_ref().unwrap().take();
+                    let rc0 = run.rx.cpu();
                     let t = run.latency(len);
+                    let rc1 = run.rx.cpu();
                     let c = run.relay.as_ref().unwrap().take();
                     let s1 = run.tx.stats();
+                    let r1 = run.rx.stats();
+                    rec.put("2-bottleneck", &cond, &format!("{n}_rx_ns/B"), magic, rc1.delta(&rc0).3 / len as f64);
+                    // Receiver maxima since connect (cumulative over the sizes run so far).
+                    let g = |k: &str| r1.get(k).copied().unwrap_or(0) as f64 / 1e3;
+                    rec.put("2-bottleneck", &cond, &format!("{n}_rx_max_gap_us"), magic, g("max_loop_gap_ns"));
+                    rec.put("2-bottleneck", &cond, &format!("{n}_rx_dec_slice_us"), magic, g("fec_decode_max_slice_ns"));
                     rec.put("2-bottleneck", &cond, &format!("{n}_s"), magic, t.unwrap_or(f64::NAN));
                     if let Some(t) = t {
                         rec.put("2-bottleneck", &cond, &format!("{n}_Mbit/s"), magic, len as f64 * 8.0 / t / 1e6);
