@@ -1349,8 +1349,6 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
 
 /// Records `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`; in pass 1
 /// (`skip_inactive`) the inactive columns count as zero.
-#[inline]
-
 /// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit
 /// `i` of row `j`.
 pub(crate) fn transpose64(a: &mut [u64; 64]) {
