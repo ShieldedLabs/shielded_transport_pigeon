@@ -345,45 +345,125 @@ fn div_inv42(x: u32, inv42: u64) -> u32 {
     ((x as u64 * inv42) >> 42) as u32
 }
 
+/// SipHash-2-4 of `L` independent message words, interleaved for ILP.
+#[inline(always)]
+fn siphash24_xl<const L: usize>(k0: u64, k1: u64, m: [u64; L]) -> [u64; L] {
+    let mut v0 = [0x736f6d6570736575u64 ^ k0; L];
+    let mut v1 = [0x646f72616e646f6du64 ^ k1; L];
+    let mut v2 = [0x6c7967656e657261u64 ^ k0; L];
+    let mut v3 = [0x7465646279746573u64 ^ k1; L];
+    for l in 0..L {
+        v3[l] ^= m[l];
+    }
+    #[inline(always)]
+    fn r<const L: usize>(v0: &mut [u64; L], v1: &mut [u64; L], v2: &mut [u64; L], v3: &mut [u64; L]) {
+        for l in 0..L {
+            v0[l] = v0[l].wrapping_add(v1[l]);
+            v2[l] = v2[l].wrapping_add(v3[l]);
+            v1[l] = v1[l].rotate_left(13) ^ v0[l];
+            v3[l] = v3[l].rotate_left(16) ^ v2[l];
+            v0[l] = v0[l].rotate_left(32);
+            v2[l] = v2[l].wrapping_add(v1[l]);
+            v0[l] = v0[l].wrapping_add(v3[l]);
+            v1[l] = v1[l].rotate_left(17) ^ v2[l];
+            v3[l] = v3[l].rotate_left(21) ^ v0[l];
+            v2[l] = v2[l].rotate_left(32);
+        }
+    }
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    let b = 8u64 << 56;
+    for l in 0..L {
+        v0[l] ^= m[l];
+        v3[l] ^= b;
+    }
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    for l in 0..L {
+        v0[l] ^= b;
+        v2[l] ^= 0xFF;
+    }
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    r(&mut v0, &mut v1, &mut v2, &mut v3);
+    let mut out = [0u64; L];
+    for l in 0..L {
+        out[l] = v0[l] ^ v1[l] ^ v2[l] ^ v3[l];
+    }
+    out
+}
+
+/// Per-degree-class constants of the support sampler (independent of the id).
+struct SupportClasses {
+    /// (take per segment, rejection thresholds), or None for an invalid class.
+    cls: [Option<([u32; 2], [u32; 6])>; 3],
+}
+
+impl SupportClasses {
+    fn new(pm: &PcParams) -> Option<Self> {
+        let rule = &pm.rule;
+        if rule.draw_w == 0 || rule.draw_w > 24 || rule.max_supp_deg == 0 || rule.max_supp_deg > 6
+            || 5 + rule.max_supp_deg * rule.draw_w > 128
+        {
+            return None;
+        }
+        let w_pow32: u32 = 1u32 << rule.draw_w;
+        let pops = [pm.a, pm.p];
+        let mk = |d: u32, hp: u32| {
+            if d > pm.a || hp > pm.p || d + hp > rule.max_supp_deg {
+                return None;
+            }
+            let take = [d, hp];
+            let mut pre_thresh = [0u32; 6];
+            let mut ti = 0;
+            for seg in 0..2 {
+                for j in pops[seg] - take[seg]..pops[seg] {
+                    pre_thresh[ti] = w_pow32 % (j + 1);
+                    ti += 1;
+                }
+            }
+            Some((take, pre_thresh))
+        };
+        Some(SupportClasses {
+            cls: [mk(rule.d0_a as u32, rule.d0_p as u32), mk(rule.d1_a as u32, rule.d1_p as u32), mk(rule.d2_a as u32, 0)],
+        })
+    }
+}
+
 /// `sample_pc_support_impl<uint16_t>`: the support columns of packet `pkt_id`.
 /// Unused slots of `out` are set to `SENTINEL16`; returns the degree.
 pub fn sample_support(pm: &PcParams, keys: &PrfKeys, pkt_id: u32, out: &mut [u16; 6], start_retry: u32) -> Option<u32> {
+    let cl = SupportClasses::new(pm)?;
+    let lo_0 = siphash24_u64(keys.sup_k0, keys.sup_k1, pkt_id as u64);
+    sample_support_with(pm, keys, &cl, pkt_id, out, start_retry, lo_0, None)
+}
+
+/// The sampler given the retry-0 hashes (`lo_0` always; `hi_0` if known).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_support_with(pm: &PcParams, keys: &PrfKeys, cl: &SupportClasses, pkt_id: u32, out: &mut [u16; 6], start_retry: u32, lo_0: u64, hi_0: Option<u64>) -> Option<u32> {
     let rule = &pm.rule;
-    if rule.draw_w == 0 || rule.draw_w > 24 || rule.max_supp_deg == 0 || rule.max_supp_deg > 6
-        || 5 + rule.max_supp_deg * rule.draw_w > 128
-    {
-        return None;
-    }
-    let w_pow32: u32 = 1u32 << rule.draw_w;
-    let w_mask: u64 = w_pow32 as u64 - 1;
+    let w_mask: u64 = (1u64 << rule.draw_w) - 1;
     let bases = [0u32, pm.a];
     let pops = [pm.a, pm.p];
-    let lo_0 = siphash24_u64(keys.sup_k0, keys.sup_k1, pkt_id as u64);
     let fixed_sel = (lo_0 & 0x1F) as u32;
-    let (d, hp) = if fixed_sel < rule.sel_t0 as u32 {
-        (rule.d0_a as u32, rule.d0_p as u32)
+    let class = if fixed_sel < rule.sel_t0 as u32 {
+        0
     } else if fixed_sel < rule.sel_t1 as u32 {
-        (rule.d1_a as u32, rule.d1_p as u32)
+        1
     } else {
-        (rule.d2_a as u32, 0)
+        2
     };
-    if d > pm.a || hp > pm.p || d + hp > rule.max_supp_deg {
-        return None;
-    }
-    let take = [d, hp];
-    let mut pre_thresh = [0u32; 6];
-    let mut ti = 0;
-    for seg in 0..2 {
-        for j in pops[seg] - take[seg]..pops[seg] {
-            pre_thresh[ti] = w_pow32 % (j + 1);
-            ti += 1;
-        }
-    }
+    let (take, pre_thresh) = cl.cls[class]?;
     for retry in start_retry..16 {
         let ctr_lo = pkt_id as u64 | ((retry as u64) << 33);
         let ctr_hi = ctr_lo | (1u64 << 32);
         let lo = if retry == 0 { lo_0 } else { siphash24_u64(keys.sup_k0, keys.sup_k1, ctr_lo) };
-        let hi = siphash24_u64(keys.sup_k0, keys.sup_k1, ctr_hi);
+        let hi = match hi_0 {
+            Some(h) if retry == 0 => h,
+            _ => siphash24_u64(keys.sup_k0, keys.sup_k1, ctr_hi),
+        };
         let mut cnt = 0usize;
         let mut ok = true;
         'segs: for seg in 0..2 {
@@ -428,17 +508,31 @@ pub fn sample_support(pm: &PcParams, keys: &PrfKeys, pkt_id: u32, out: &mut [u16
 /// `out` is `count * max_supp_deg` columns, rows for ids `ids[i]` or
 /// `id_base + i` when `ids` is `None`.
 pub fn sample_support_batch(pm: &PcParams, keys: &PrfKeys, ids: Option<&[u32]>, id_base: u32, count: usize, out: &mut [u16]) -> bool {
+    let Some(cl) = SupportClasses::new(pm) else { return false };
     let stride = pm.rule.max_supp_deg as usize;
-    for i in 0..count {
-        let id = match ids {
-            Some(v) => v[i],
-            None => id_base.wrapping_add(i as u32),
-        };
-        let mut cols = [0u16; 6];
-        let Some(deg) = sample_support(pm, keys, id, &mut cols, 0) else { return false };
-        let dst = &mut out[i * stride..(i + 1) * stride];
-        dst.copy_from_slice(&cols[..stride]);
-        let _ = deg;
+    let id_of = |i: usize| match ids {
+        Some(v) => v[i],
+        None => id_base.wrapping_add(i as u32),
+    };
+    const L: usize = 1;
+    let mut i = 0;
+    while i < count {
+        let nl = (count - i).min(L);
+        let mut m = [0u64; 2 * L];
+        for l in 0..nl {
+            let id = id_of(i + l) as u64;
+            m[l] = id;
+            m[L + l] = id | (1u64 << 32);
+        }
+        let hs = siphash24_xl::<{ 2 * L }>(keys.sup_k0, keys.sup_k1, m);
+        for l in 0..nl {
+            let mut cols = [0u16; 6];
+            if sample_support_with(pm, keys, &cl, id_of(i + l), &mut cols, 0, hs[l], Some(hs[L + l])).is_none() {
+                return false;
+            }
+            out[(i + l) * stride..(i + l + 1) * stride].copy_from_slice(&cols[..stride]);
+        }
+        i += nl;
     }
     true
 }

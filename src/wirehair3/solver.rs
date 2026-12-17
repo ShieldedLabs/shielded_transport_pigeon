@@ -49,6 +49,8 @@ pub struct Graph {
 /// Reusable scratch for [`solve`]; buffers keep their capacity across calls.
 #[derive(Default)]
 pub struct Workspace {
+    /// Pass 2 ops, recorded during pass 1.
+    pass2_ops: Vec<u32>,
     row_off: Vec<u32>,
     row_cols: Vec<u32>,
     col_off: Vec<u32>,
@@ -64,6 +66,12 @@ pub struct Workspace {
     inactive: Vec<u32>,
     fbits: Vec<u64>,
     hcol: Vec<(u64, u64)>,
+    /// Heavy RHS inputs: their (A, B) masks.
+    hmask: Vec<(u64, u64)>,
+    /// The slots of those inputs.
+    hsrc: Vec<u32>,
+    /// Per output row and input chunk: the 4-bit input pattern.
+    hpat: Vec<u8>,
     resid_rows: Vec<u32>,
     dense: Vec<u64>,
     heavy_a: Vec<u64>,
@@ -343,6 +351,8 @@ pub struct PlanJob {
     u: usize,
     uw: usize,
     use_buckets: bool,
+    /// Heavy RHS through 4-input combination slots (`hgrp` = first, 16 per chunk), 0 = off.
+    hgrp: u32,
     per_col: bool,
     fweight: usize,
     bucket0: u32,
@@ -425,7 +435,7 @@ impl PlanJob {
                     ws.row_hot.clear();
                     ws.row_hot.reserve(m_rows);
                     ws.col_off.clear();
-                    ws.col_off.resize(n + 1, 0);
+                    ws.col_off.resize(n + 2, 0);
                     self.enter(ws, PH_ROWS, Some("Row"));
                 }
                 // ---- Row CSR: packet rows then LDPC rows.
@@ -437,20 +447,28 @@ impl PlanJob {
                     if !super::prf::sample_support_batch(pm, &g.keys, Some(&ids[lo..hi]), 0, hi - lo, &mut ws.tmp_cols) {
                         return Some(Err(SolveError::BadSeed));
                     }
-                    // Row lists, column counts and peel row state in one pass.
+                    // Row lists, column counts and peel row state in one pass. Branch-free:
+                    // sentinels sit at the end of a row, are written past the row's end
+                    // (overwritten by the next row) and counted in the dummy col_off[n + 1].
+                    let mut len = ws.row_cols.len();
+                    ws.row_cols.resize(len + (hi - lo) * sd, 0);
+                    let rc = &mut ws.row_cols[..];
+                    let co = &mut ws.col_off[..];
                     for i in 0..hi - lo {
                         let (mut deg, mut x) = (0u32, 0u32);
-                        for &c in &ws.tmp_cols[i * sd..(i + 1) * sd] {
-                            if c != super::prf::SENTINEL16 {
-                                ws.row_cols.push(c as u32);
-                                ws.col_off[c as usize + 1] += 1;
-                                deg += 1;
-                                x ^= c as u32;
-                            }
+                        for (t, &c) in ws.tmp_cols[i * sd..(i + 1) * sd].iter().enumerate() {
+                            let ok = (c != super::prf::SENTINEL16) as u32;
+                            let c = (c as usize).min(n);
+                            rc[len + t] = c as u32;
+                            co[c + 1] += 1;
+                            deg += ok;
+                            x ^= c as u32 & ok.wrapping_neg();
                         }
+                        len += deg as usize;
                         ws.row_hot.push(deg << 16 | x);
-                        ws.row_off.push(ws.row_cols.len() as u32);
+                        ws.row_off.push(len as u32);
                     }
+                    ws.row_cols.truncate(len);
                     self.i = hi;
                     if hi == mrx {
                         self.enter(ws, PH_PRE_ROWS, None);
@@ -723,11 +741,23 @@ impl PlanJob {
                 PH_PASS1 => {
                     let len = ws.order.len();
                     let lo = self.i;
-                    let hi = chunk_order(ws, lo, budget, C_RECORD, 6);
+                    let hi = chunk_order(ws, lo, budget, C_RECORD + 10, 9);
+                    // Pass 2's ops (same rows, inactive columns kept) are recorded
+                    // here too, while the row is at hand, and appended in PH_PASS2.
+                    let mut p2 = std::mem::take(&mut ws.pass2_ops);
+                    if lo == 0 {
+                        p2.clear();
+                    }
                     for i in lo..hi {
                         let (v, r) = ws.order[i];
-                        record_peel(tape, ws, mrx, v as usize, r as usize, true);
+                        let (v, r) = (v as usize, r as usize);
+                        let first = if r < mrx { Some(ws.row_pos[r]) } else { None };
+                        let cols = &ws.row_cols[ws.row_off[r] as usize..ws.row_off[r + 1] as usize];
+                        let cs = &ws.col_state[..];
+                        let v = v as u32;
+                        tape.set_filtered_dual(&mut p2, v, first, cols, |c| c != v && cs[c as usize] != INACTIVE, |c| c != v);
                     }
+                    ws.pass2_ops = p2;
                     self.i = hi;
                     if hi == len {
                         self.enter(ws, if self.use_buckets { PH_BKT_FILL } else { PH_PASS1_END }, None);
@@ -948,6 +978,101 @@ impl PlanJob {
                     self.enter(ws, PH_HEAVY_RHS, None);
                 }
                 PH_HEAVY_RHS => {
+                    if self.i == 0 {
+                        self.hgrp = 0;
+                    }
+                    if self.i == 0 {
+                        // Sort the inputs (peeled columns, or the tag buckets) per 4 output
+                        // rows into 15 pattern buckets when that beats one gather per row.
+                        ws.hmask.clear();
+                        ws.hsrc.clear();
+                        if self.use_buckets {
+                            for b in 0..nb {
+                                if ws.bkt_off[b + 1] > ws.bkt_off[b] {
+                                    let t = g.pre.tag_r[b];
+                                    ws.hmask.push((t.a, t.b));
+                                    ws.hsrc.push(self.bucket0 + b as u32);
+                                }
+                            }
+                        } else {
+                            for &(v, _) in &ws.order {
+                                let v = v as usize;
+                                let tc = &g.pre.tag_coords_3[v * 3..v * 3 + 3];
+                                let (t0, t1, t2) = (g.pre.tag_r[tc[0] as usize], g.pre.tag_r[m + tc[1] as usize], g.pre.tag_r[2 * m + tc[2] as usize]);
+                                ws.hmask.push((t0.a ^ t1.a ^ t2.a, t0.b ^ t1.b ^ t2.b));
+                                ws.hsrc.push(v as u32);
+                            }
+                        }
+                        // Four Russians over the inputs: per chunk of 4 inputs, the
+                        // combinations some output row uses (and their prefixes) become
+                        // slots; each output row then takes one slot per chunk.
+                        let direct: usize = ws.hmask.iter().map(|mk| (mk.0.count_ones() + mk.1.count_ones()) as usize).sum();
+                        let nc = ws.hmask.len().div_ceil(4);
+                        ws.hpat.clear();
+                        ws.hpat.resize(2 * h * nc, 0);
+                        let mut need = vec![0u16; nc];
+                        let mut cost = 0usize;
+                        for j in 0..2 * h {
+                            for c in 0..nc {
+                                let mut p = 0u8;
+                                for (t, mk) in ws.hmask[4 * c..(4 * c + 4).min(ws.hmask.len())].iter().enumerate() {
+                                    let m = if j < h { mk.0 >> j } else { mk.1 >> (j - h) };
+                                    p |= ((m & 1) as u8) << t;
+                                }
+                                ws.hpat[j * nc + c] = p;
+                                need[c] |= 1 << p;
+                                cost += (p != 0) as usize;
+                            }
+                        }
+                        for nd in need.iter_mut() {
+                            for p in (1..16u16).rev() {
+                                if *nd >> p & 1 != 0 {
+                                    *nd |= 1 << (p & (p - 1));
+                                }
+                            }
+                            for p in 1..16u16 {
+                                if *nd >> p & 1 != 0 && p.count_ones() >= 2 {
+                                    cost += 2;
+                                }
+                            }
+                        }
+                        if cost < direct {
+                            self.hgrp = tape.alloc(16 * nc);
+                            for (c, &nd) in need.iter().enumerate() {
+                                for p in 3..16u32 {
+                                    if nd >> p & 1 != 0 && p.count_ones() >= 2 {
+                                        let at = tape.begin(false, self.hgrp + 16 * c as u32 + p);
+                                        let rest = p & (p - 1);
+                                        let src = if rest.count_ones() == 1 { ws.hsrc[4 * c + rest.trailing_zeros() as usize] } else { self.hgrp + 16 * c as u32 + rest };
+                                        tape.push_src(src);
+                                        tape.push_src(ws.hsrc[4 * c + p.trailing_zeros() as usize]);
+                                        tape.end_srcs(at);
+                                    }
+                                }
+                            }
+                            *budget -= 4 * cost as i64;
+                        }
+                    }
+                    if self.hgrp != 0 {
+                        let nc = ws.hmask.len().div_ceil(4);
+                        let lo = self.i;
+                        let hi = chunk_end(lo, 2 * h, budget, 4 + 3 * nc as i64);
+                        for j in lo..hi {
+                            let at = tape.begin(false, self.rhs0 + (self.q + j) as u32);
+                            for c in 0..nc {
+                                let p = ws.hpat[j * nc + c] as u32;
+                                if p != 0 {
+                                    tape.push_src(if p.count_ones() == 1 { ws.hsrc[4 * c + p.trailing_zeros() as usize] } else { self.hgrp + 16 * c as u32 + p });
+                                }
+                            }
+                            tape.end_srcs(at);
+                        }
+                        self.i = hi;
+                        if hi == 2 * h {
+                            self.enter(ws, PH_GJ_START, Some("Gauss-Jordan"));
+                        }
+                        continue;
+                    }
                     // Output row j (< 2h) gathers the inputs whose mask has bit j.
                     let per = if self.use_buckets { nb } else { ws.order.len() } as i64;
                     let lo = self.i;
@@ -993,7 +1118,7 @@ impl PlanJob {
                     ws.dense.extend_from_slice(&ws.heavy_b);
                     tape.marks.push(tape.len());
                     self.pivots.clear();
-                    self.gj = gj::GjRun::start(nrows, tape, &mut ws.gj);
+                    self.gj = gj::GjRun::start(nrows, self.u, tape, &mut ws.gj);
                     *budget -= (nrows * self.uw) as i64 / 4;
                     self.enter(ws, PH_GJ, None);
                 }
@@ -1001,9 +1126,10 @@ impl PlanJob {
                     let (q, uw, u) = (self.q, self.uw, self.u);
                     let nrows = q + 2 * h;
                     let done = self.gj.block(&mut ws.dense, uw, u, nrows, q, tape, self.rhs0, &mut ws.gj, &mut self.pivots);
-                    // A block: up to BLOCK pivots, each a pass over the rows' remaining words.
+                    // A block: up to BLOCK pivots, each a pass over one word of the rows,
+                    // plus (at most) one lazy-word flush over the remaining words.
                     let left = uw.saturating_sub(self.pivots.len() / 64).max(1);
-                    *budget -= (gj::BLOCK * nrows * (left + 1)) as i64 * 2 / 3 + (nrows as i64) * 16;
+                    *budget -= (gj::BLOCK * nrows * 2 + nrows * 8 * left) as i64 * 2 / 3 + (nrows as i64) * 16;
                     if done {
                         self.enter(ws, PH_PENCIL, Some("Heavy"));
                     }
@@ -1075,13 +1201,12 @@ impl PlanJob {
                 }
                 // ---- Data pass 2: final peeled values.
                 PH_PASS2 => {
-                    let len = ws.order.len();
+                    // Copy the ops recorded in pass 1, in budgeted chunks.
+                    let len = ws.pass2_ops.len();
                     let lo = self.i;
-                    let hi = chunk_order(ws, lo, budget, C_RECORD, 6);
-                    for i in lo..hi {
-                        let (v, r) = ws.order[i];
-                        record_peel(tape, ws, mrx, v as usize, r as usize, false);
-                    }
+                    let hi = (lo + (*budget).max(1) as usize).min(len);
+                    tape.append_raw(&ws.pass2_ops[lo..hi]);
+                    *budget -= (hi - lo) as i64;
                     self.i = hi;
                     if hi == len {
                         return Some(Ok(()));
@@ -1327,19 +1452,6 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
 
 /// Records `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`; in pass 1
 /// (`skip_inactive`) the inactive columns count as zero.
-#[inline]
-fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool) {
-    let first = if r < mrx { Some(ws.row_pos[r]) } else { None };
-    let cols = &ws.row_cols[ws.row_off[r] as usize..ws.row_off[r + 1] as usize];
-    let v = v as u32;
-    if skip_inactive {
-        let cs = &ws.col_state[..];
-        tape.set_filtered(v, first, cols, |c| c != v && cs[c as usize] != INACTIVE);
-    } else {
-        tape.set_filtered(v, first, cols, |c| c != v);
-    }
-}
-
 /// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit
 /// `i` of row `j`.
 pub(crate) fn transpose64(a: &mut [u64; 64]) {

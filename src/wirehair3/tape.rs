@@ -138,6 +138,41 @@ impl Tape {
         self.ops[at] = OP_SET | (n as u32) << 4;
     }
 
+    /// [`Self::set_filtered`] into this tape (`keep`) and, at once, the same
+    /// op with filter `keep2` appended to `other` (raw op words, for
+    /// [`Self::append_raw`] later).
+    pub fn set_filtered_dual(&mut self, other: &mut Vec<u32>, dst: u32, first: Option<u32>, cols: &[u32], keep: impl Fn(u32) -> bool, keep2: impl Fn(u32) -> bool) {
+        let at = self.ops.len();
+        let at2 = other.len();
+        let h = 2 + first.is_some() as usize;
+        self.ops.resize(at + h + cols.len(), 0);
+        other.resize(at2 + h + cols.len(), 0);
+        let buf = &mut self.ops[at + h..];
+        let buf2 = &mut other[at2 + h..];
+        let (mut k, mut k2) = (0, 0);
+        for &c in cols {
+            buf[k] = c;
+            buf2[k2] = c;
+            k += keep(c) as usize;
+            k2 += keep2(c) as usize;
+        }
+        self.ops.truncate(at + h + k);
+        other.truncate(at2 + h + k2);
+        self.ops[at] = OP_SET | ((h - 2 + k) as u32) << 4;
+        self.ops[at + 1] = dst;
+        other[at2] = OP_SET | ((h - 2 + k2) as u32) << 4;
+        other[at2 + 1] = dst;
+        if let Some(f) = first {
+            self.ops[at + 2] = f;
+            other[at2 + 2] = f;
+        }
+    }
+
+    /// Appends op words recorded elsewhere (see [`Self::set_filtered_dual`]).
+    pub fn append_raw(&mut self, words: &[u32]) {
+        self.ops.extend_from_slice(words);
+    }
+
     /// `dst ^= x * src` (each 8-byte lane in GF(2^64)).
     pub fn mulx_xor(&mut self, dst: u32, src: u32) {
         self.head(OP_MULX_XOR, dst, 1);
@@ -283,14 +318,19 @@ fn exec<const G: usize>(t: &Tape, k: &KernelTable, bufs: &mut Bufs<'_>, from: us
     }
 }
 
-/// Strips executed together (one tape pass per group). Each slot of a
-/// group is `GROUP` consecutive blocks, so every source fetch is
-/// `GROUP * 64` contiguous bytes.
+/// Strips executed together (one tape pass per group) for large systems.
+/// Each slot of a group is [`Layout::group`] consecutive blocks, so every
+/// source fetch is that many 64-byte blocks, contiguous.
 pub const GROUP: usize = 2;
-const _: () = assert!(GROUP >= 1 && GROUP <= 4);
+/// Group size for systems of at most [`GROUP_WIDE_SLOTS`] slots, whose
+/// working set stays in cache with wider groups.
+pub const GROUP_WIDE: usize = 4;
+/// See [`GROUP_WIDE`].
+pub const GROUP_WIDE_SLOTS: usize = 40000;
+const _: () = assert!(GROUP >= 1 && GROUP <= 4 && GROUP_WIDE >= 1 && GROUP_WIDE <= 4);
 
 /// Layout of a strip-major buffer for a block of `strips` strips: groups of
-/// [`GROUP`] strips (the last may be smaller), each `nslots` slots of
+/// [`Layout::group`] strips (the last may be smaller), each `nslots` slots of
 /// `group size` blocks.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
@@ -299,16 +339,22 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Strips per group (the last group may have fewer).
+    #[inline]
+    pub fn group(&self) -> usize {
+        if self.nslots <= GROUP_WIDE_SLOTS { GROUP_WIDE } else { GROUP }
+    }
     pub fn groups(&self) -> usize {
-        self.strips.div_ceil(GROUP)
+        self.strips.div_ceil(self.group())
     }
     /// Strips in group `g`.
     pub fn group_strips(&self, g: usize) -> usize {
-        GROUP.min(self.strips - g * GROUP)
+        let gr = self.group();
+        gr.min(self.strips - g * gr)
     }
     /// First block of group `g`.
     pub fn group_start(&self, g: usize) -> usize {
-        g * GROUP * self.nslots
+        g * self.group() * self.nslots
     }
     pub fn len(&self) -> usize {
         self.strips * self.nslots
@@ -319,8 +365,9 @@ impl Layout {
     /// Block index of (`slot`, `strip`).
     #[inline]
     pub fn at(&self, slot: usize, strip: usize) -> usize {
-        let g = strip / GROUP;
-        self.group_start(g) + slot * self.group_strips(g) + strip % GROUP
+        let gr = self.group();
+        let g = strip / gr;
+        self.group_start(g) + slot * self.group_strips(g) + strip % gr
     }
 }
 
@@ -340,7 +387,7 @@ pub fn extra_len(t: &Tape, lay: &Layout, g: usize) -> usize {
 /// written sequentially.
 pub fn stage_rows<R: RowSource + ?Sized>(t: &Tape, rows: &R, lay: &Layout, g: usize, stage: &mut [Blk], from: usize, to: usize) {
     let gs = lay.group_strips(g);
-    let off = g * GROUP * STRIP;
+    let off = g * lay.group() * STRIP;
     let order = &t.row_order;
     for p in from..to {
         if let Some(&r) = order.get(p + PF_ROWS) {

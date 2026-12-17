@@ -346,8 +346,8 @@ fn tape_phases() {
             let t0 = Instant::now();
             solver::plan(&g, &ids, &mut ws).unwrap();
             let t1 = Instant::now();
-            let pr: Vec<String> = ws.prof.windows(2).map(|w| format!("{} {:.2}", w[0].0, (w[1].1 - w[0].1).as_secs_f64() * 1e3)).collect();
-            println!("  plan: {}", pr.join(" | "));
+            let pr: Vec<String> = ws.prof.windows(2).map(|w| format!("{} {:.1}", w[0].0, (w[1].1 - w[0].1).as_secs_f64() * 1e6)).collect();
+            println!("  plan (us): {}", pr.join(" | "));
             let ns = ws.tape.nslots;
             let t = &ws.tape;
             let lay = tape::Layout { nslots: t.ndata, strips: s / 64 };
@@ -385,7 +385,7 @@ fn tape_phases() {
                     seg[si + 1] += t4.elapsed().as_secs_f64() * 1e3;
                 }
             }
-            println!("  exec segments (ms, cut at marks): {:?}", seg.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>());
+            println!("  exec segments (ms, cut at marks): {:?}", seg.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>());
         }
     }
 }
@@ -417,7 +417,7 @@ fn enc_split() {
         let msg: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
         let desc = Descriptor::new(len as u64, s, 3).unwrap();
         let (mut bp, mut bd, mut bg) = (f64::MAX, f64::MAX, f64::MAX);
-        for _ in 0..5 {
+        for _ in 0..if k <= 4096 { 200 } else { 5 } {
             let t = Instant::now();
             std::hint::black_box(super::build_graph(&desc).unwrap());
             bg = bg.min(t.elapsed().as_secs_f64() * 1e3);
@@ -428,7 +428,7 @@ fn enc_split() {
             std::hint::black_box(Encoder::with_plan(&plan, &msg).unwrap());
             bd = bd.min(t.elapsed().as_secs_f64() * 1e3);
         }
-        println!("K={k} S={s}: graph {bg:.2} ms, EncoderPlan::new {bp:.2} ms, with_plan {bd:.2} ms");
+        println!("K={k} S={s}: graph {:.1} us, EncoderPlan::new {:.1} us, with_plan {:.1} us", bg * 1e3, bp * 1e3, bd * 1e3);
     }
 }
 
@@ -444,4 +444,22 @@ fn plan_loop() {
     while t.elapsed().as_secs_f64() < secs {
         std::hint::black_box(EncoderPlan::new(desc).unwrap());
     }
+}
+
+/// Support sampling alone (row ids 0..K), best of 5.
+#[test]
+#[ignore]
+fn support_speed() {
+    let k: u32 = std::env::var("WH3_BENCH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(60000);
+    let desc = Descriptor::new(k as u64 * 1216, 1216, 3).unwrap();
+    let g = super::build_graph(&desc).unwrap();
+    let sd = g.pm.rule.max_supp_deg as usize;
+    let mut out = vec![0u16; k as usize * sd];
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t = Instant::now();
+        assert!(super::prf::sample_support_batch(&g.pm, &g.keys, None, 0, k as usize, &mut out));
+        best = best.min(t.elapsed().as_secs_f64() * 1e3);
+    }
+    println!("K={k}: sample_support_batch {best:.3} ms");
 }
