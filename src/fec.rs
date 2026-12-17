@@ -2325,6 +2325,11 @@ pub mod target_validation {
         } else {
             ramp(qd as f64 / s.qd_ref_ns as f64, c.lo2, c.hi2)
         };
+        // PQ: probing alone adds repair. The rate check is the risk; the queue/delay check does not gate it
+        // (PROTOCOL.md, "Design loss and risk", PQ part). IK keeps SRC.
+        if s.pq {
+            return cc;
+        }
         match c.src {
             1 => cc,
             2 => queue,
@@ -3383,6 +3388,20 @@ pub mod target_validation {
             for n in [3, 1000] {
                 let a = risk_admission(&state(12_000, 10_000, None), n);
                 assert!(!a.slow && a.risk == 1., "{a:?}");
+            }
+        }
+        #[test]
+        fn smallrisk_pq_raw_risk_is_cc() {
+            // A congestion event with 10 ms queue delay sets qd_ref; now no queue (qd = 0) while the rate is
+            // 1.2x the anchor. PQ: the rate check alone gives risk 1. IK: min(cc, queue) = 0.
+            for pq in [true, false] {
+                let st = RiskState::default();
+                risk_rtt(&st, 60_000_000, 50_000_000);
+                risk_congestion(&st, 10_000 * PPS, 50_000_000, 0., 0, false);
+                risk_rtt(&st, 50_000_000, 50_000_000);
+                risk_rate(&st, 12_000 * PPS, 10_000 * PPS, 'C', SRTT, pq, None);
+                let raw = raw_risk(*st.0.lock().unwrap(), RISK_CONFIG);
+                assert_eq!(raw, if pq { 1. } else { 0. }, "pq={pq}");
             }
         }
         #[test]
