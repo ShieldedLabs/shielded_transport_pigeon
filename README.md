@@ -259,6 +259,13 @@ This policy does **not** reduce an already excessive target to CPU capacity.
 
 Both peers must run this protocol: unknown handshake selectors are rejected.
 
+Version 11.0.0 moves pqIK3 data to Wirehair V3 FEC (`src/wirehair3`): 32 MiB
+units, up to 60,000 source symbols, symbol sizes a multiple of 64 bytes (at
+least 576, split across neighbouring datagrams on small TUs), and PQ-only
+repair planning (see PROTOCOL.md). This is a flag day for pqIK3: a pre-11.0.0
+pqIK3 peer cannot exchange data with an 11.0.0 one. Noise IK keeps Wirehair V1
+and is unchanged on the wire; it interoperates.
+
 Version 10.0.0 widened the pqIK3 client application offer from 32 to 64 IDs
 (513-byte offer, 12980-byte ClientHello body; same selector, same 30 fragments).
 This is a flag day for pqIK3: a pre-10.0.0 pqIK3 peer cannot handshake with a
@@ -361,7 +368,8 @@ Cryptography uses crates.io dependencies `curve25519-dalek`, `chacha20poly1305`,
 `src/crypto.rs`; pqIK3 is in `src/pq3.rs` (handshake) and `src/pq_wire.rs`
 (fragmentation, pacing, KeyFetch). STP's FEC is a Rust port of
 [Wirehair FEC](https://wirehairfec.com) by Christopher A. Taylor; its BSD-3-Clause
-license is in `src/wirehair/LICENSE`, and notices for retained RNG code are in
+license is in `src/wirehair/LICENSE` (V1, Noise IK) and `src/wirehair3/LICENSE`
+(V3, pqIK3), and notices for retained RNG code are in
 `src/crypto/`. STP itself is MIT.
 
 For an Actually Portable Executable, use the separate

@@ -169,7 +169,7 @@ fn check_vector(path: &Path) -> Result<bool, String> {
 fn vector_dir() -> PathBuf {
     match std::env::var_os("WH3_VECTORS") {
         Some(d) => PathBuf::from(d),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/wirehair3"),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/wirehair3/golden"),
     }
 }
 
