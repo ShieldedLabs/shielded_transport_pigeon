@@ -257,6 +257,63 @@ fn chunk_end(i: usize, n: usize, budget: &mut i64, cost: i64) -> usize {
     hi
 }
 
+/// Width (words) of F slab `j` for `uw` words per column: 8, the last one
+/// rounded up to a power of two.
+#[inline]
+fn slab_w(uw: usize, j: usize) -> usize {
+    (uw - 8 * j).min(8).next_power_of_two()
+}
+
+/// Words per column of the slabbed F storage (slab `j` holds words
+/// `8j..8j+8` of all `n` columns at `n * 8 * j`, `slab_w` words per column).
+#[inline]
+fn fbits_words(uw: usize) -> usize {
+    8 * (uw.div_ceil(8) - 1) + slab_w(uw, uw.div_ceil(8) - 1)
+}
+
+/// XORs into `dst` (`uw` words) the F words of column `c`.
+#[inline]
+fn xor_frow(dst: &mut [u64], fbits: &[u64], n: usize, uw: usize, c: usize) {
+    for j in 0..uw.div_ceil(8) {
+        let sw = slab_w(uw, j);
+        let src = &fbits[n * 8 * j + c * sw..];
+        for (x, y) in dst[8 * j..(8 * j + 8).min(uw)].iter_mut().zip(src) {
+            *x ^= *y;
+        }
+    }
+}
+
+/// Adds F slab rows of columns `c0..` (tag coordinates `tc`, 3 per column)
+/// to their three tag buckets.
+fn bucket_slab<const SW: usize>(bb: &mut [u64], fb: &[u64], tc: &[u8], m: usize, c0: usize) {
+    for (i, t) in tc.chunks_exact(3).enumerate() {
+        let c = c0 + i;
+        let src: [u64; SW] = fb[c * SW..c * SW + SW].try_into().unwrap();
+        for (axis, &t) in t.iter().enumerate() {
+            let b = axis * m + t as usize;
+            let dst = &mut bb[b * SW..b * SW + SW];
+            for k in 0..SW {
+                dst[k] ^= src[k];
+            }
+        }
+    }
+}
+
+/// One F slab pass over peel steps: `F[v] = XOR of F over the row` (`F[v]`
+/// itself is still zero; inactive columns hold unit vectors).
+fn sym_slab<const SW: usize>(fb: &mut [u64], order: &[(u32, u32)], row_off: &[u32], row_cols: &[u32]) {
+    for &(v, r) in order {
+        let mut acc = [0u64; SW];
+        for &c in &row_cols[row_off[r as usize] as usize..row_off[r as usize + 1] as usize] {
+            let src: &[u64; SW] = fb[c as usize * SW..c as usize * SW + SW].try_into().unwrap();
+            for t in 0..SW {
+                acc[t] ^= src[t];
+            }
+        }
+        fb[v as usize * SW..v as usize * SW + SW].copy_from_slice(&acc);
+    }
+}
+
 /// End of a chunk of `order[lo..]` whose rows cost `base + per_entry * entries`
 /// each, within `budget` (at least one item).
 #[inline]
@@ -293,6 +350,7 @@ pub struct PlanJob {
     gj: gj::GjRun,
     pivots: Vec<(u32, u32)>,
     free: Vec<usize>,
+    slab: usize,
 }
 
 /// Peeling state carried between steps.
@@ -563,44 +621,43 @@ impl PlanJob {
                 }
                 PH_FBITS => {
                     // Zero-filled in slices: first touch of fresh pages is slow.
-                    let total = n * self.uw;
+                    let total = n * fbits_words(self.uw);
                     let to = chunk_end(ws.fbits.len(), total, budget, 1);
                     ws.fbits.resize(to, 0);
                     if to == total {
+                        // Unit vectors for inactive columns; a row's XOR then needs no
+                        // case for them (and the pivot column is still zero).
+                        for (i, &c) in ws.inactive.iter().enumerate() {
+                            let j = i / 512;
+                            ws.fbits[n * 8 * j + c as usize * slab_w(self.uw, j) + (i % 512) / 64] |= 1u64 << (i % 64);
+                        }
+                        self.slab = 0;
                         self.enter(ws, PH_SYMBOLIC, Some("Symbolic"));
                     }
                 }
-                // ---- Symbolic propagation of peeled columns.
+                // ---- Symbolic propagation of peeled columns: F (inactive dependence
+                // bits) in slabs of up to 8 words, so each slab pass stays in cache.
                 PH_SYMBOLIC => {
-                    let uw = self.uw;
+                    let j = self.slab;
+                    let sw = slab_w(self.uw, j);
                     let len = ws.order.len();
                     let lo = self.i;
-                    let hi = chunk_order(ws, lo, budget, 10, 4 + uw as i64);
-                    for &(v, r) in &ws.order[lo..hi] {
-                        let v = v as usize;
-                        for idx in ws.row_off[r as usize]..ws.row_off[r as usize + 1] {
-                            let c = ws.row_cols[idx as usize] as usize;
-                            if c == v {
-                                continue;
-                            }
-                            if ws.col_state[c] == INACTIVE {
-                                let ui = ws.col_uidx[c] as usize;
-                                ws.fbits[v * uw + ui / 64] ^= 1u64 << (ui % 64);
-                            } else {
-                                for w in 0..uw {
-                                    let y = ws.fbits[c * uw + w];
-                                    ws.fbits[v * uw + w] ^= y;
-                                }
-                            }
-                        }
+                    let hi = chunk_order(ws, lo, budget, 6, 1 + sw as i64 / 2);
+                    let fb = &mut ws.fbits[n * 8 * j..n * 8 * j + n * sw];
+                    let (order, ro, rc) = (&ws.order[lo..hi], &ws.row_off[..], &ws.row_cols[..]);
+                    match sw {
+                        1 => sym_slab::<1>(fb, order, ro, rc),
+                        2 => sym_slab::<2>(fb, order, ro, rc),
+                        4 => sym_slab::<4>(fb, order, ro, rc),
+                        _ => sym_slab::<8>(fb, order, ro, rc),
                     }
                     self.i = hi;
                     if hi == len {
-                        // Unit vectors for inactive columns.
-                        for (i, &c) in ws.inactive.iter().enumerate() {
-                            ws.fbits[c as usize * uw + i / 64] |= 1u64 << (i % 64);
+                        self.i = 0;
+                        self.slab += 1;
+                        if self.slab * 8 >= self.uw {
+                            self.enter(ws, PH_LOAD_POS, Some("Data"));
                         }
-                        self.enter(ws, PH_LOAD_POS, Some("Data"));
                     }
                 }
                 // ---- Data pass 1: D0 for peeled columns with inactive = 0 (inactive
@@ -739,9 +796,7 @@ impl PlanJob {
                         let row = &mut ws.dense[qi * uw..(qi + 1) * uw];
                         for idx in ws.row_off[r]..ws.row_off[r + 1] {
                             let c = ws.row_cols[idx as usize] as usize;
-                            for (x, y) in row.iter_mut().zip(&ws.fbits[c * uw..c * uw + uw]) {
-                                *x ^= *y;
-                            }
+                            xor_frow(row, &ws.fbits, n, uw, c);
                             if ws.col_state[c] != INACTIVE {
                                 tape.push_src(c as u32);
                             }
@@ -762,10 +817,11 @@ impl PlanJob {
                         self.fweight = 0;
                     }
                     let lo = self.i;
-                    let hi = chunk_end(lo, n, budget, 1 + uw as i64 / 2);
-                    self.fweight += ws.fbits[lo * uw..hi * uw].iter().map(|x| x.count_ones() as usize).sum::<usize>();
+                    let total = ws.fbits.len();
+                    let hi = chunk_end(lo, total, budget, 1);
+                    self.fweight += ws.fbits[lo..hi].iter().map(|x| x.count_ones() as usize).sum::<usize>();
                     self.i = hi;
-                    if hi == n {
+                    if hi == total {
                         ws.heavy_a.clear();
                         ws.heavy_a.resize(h * uw, 0);
                         ws.heavy_b.clear();
@@ -776,8 +832,9 @@ impl PlanJob {
                             ws.hcol.resize(uw * 64, (0, 0));
                         } else {
                             ws.bucket_bits.clear();
-                            ws.bucket_bits.resize(nb * uw, 0);
+                            ws.bucket_bits.resize(nb * fbits_words(uw), 0);
                         }
+                        self.slab = 0;
                         self.enter(ws, PH_HEAVY, None);
                     }
                 }
@@ -788,8 +845,11 @@ impl PlanJob {
                         // hcol[j] = (A column j, B column j) as h-bit masks, then transpose.
                         let avg = (self.fweight / n.max(1)) as i64;
                         let hi = chunk_end(lo, n, budget, 2 + uw as i64 / 2 + 2 * avg);
+                        let mut fbuf = vec![0u64; uw];
                         for c in lo..hi {
-                            let f = &ws.fbits[c * uw..c * uw + uw];
+                            let f = &mut fbuf[..];
+                            f.fill(0);
+                            xor_frow(f, &ws.fbits, n, uw, c);
                             if f.iter().all(|&x| x == 0) {
                                 continue;
                             }
@@ -809,17 +869,24 @@ impl PlanJob {
                         }
                         self.i = hi;
                     } else {
-                        let hi = chunk_end(lo, n, budget, 2 + 2 * uw as i64);
-                        for c in lo..hi {
-                            let tc = &g.pre.tag_coords_3[c * 3..c * 3 + 3];
-                            for (axis, &t) in tc.iter().enumerate() {
-                                let b = axis * m + t as usize;
-                                for (x, y) in ws.bucket_bits[b * uw..b * uw + uw].iter_mut().zip(&ws.fbits[c * uw..c * uw + uw]) {
-                                    *x ^= *y;
-                                }
-                            }
+                        // Bucket F sums, slab by slab (same slab layout, nb rows).
+                        let j = self.slab;
+                        let sw = slab_w(uw, j);
+                        let hi = chunk_end(lo, n, budget, 4 + sw as i64);
+                        let fb = &ws.fbits[n * 8 * j..n * 8 * j + n * sw];
+                        let bb = &mut ws.bucket_bits[nb * 8 * j..nb * 8 * j + nb * sw];
+                        let tc = &g.pre.tag_coords_3[lo * 3..hi * 3];
+                        match sw {
+                            1 => bucket_slab::<1>(bb, fb, tc, m, lo),
+                            2 => bucket_slab::<2>(bb, fb, tc, m, lo),
+                            4 => bucket_slab::<4>(bb, fb, tc, m, lo),
+                            _ => bucket_slab::<8>(bb, fb, tc, m, lo),
                         }
                         self.i = hi;
+                        if hi == n && (self.slab + 1) * 8 < uw {
+                            self.slab += 1;
+                            self.i = 0;
+                        }
                     }
                     if self.i == n {
                         self.enter(ws, PH_HEAVY_FIN, None);
@@ -844,9 +911,12 @@ impl PlanJob {
                         }
                         *budget -= uw as i64 * 1000;
                     } else {
+                        let mut bits = vec![0u64; uw];
                         for b in 0..nb {
                             let t = g.pre.tag_r[b];
-                            let bits = &ws.bucket_bits[b * uw..b * uw + uw];
+                            bits.fill(0);
+                            xor_frow(&mut bits, &ws.bucket_bits, nb, uw, b);
+                            let bits = &bits[..];
                             let mut ma = t.a;
                             while ma != 0 {
                                 let r = ma.trailing_zeros() as usize;

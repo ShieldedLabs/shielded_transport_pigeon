@@ -365,7 +365,13 @@ impl Strips {
     pub fn reset(&mut self, n: usize, strips: usize) {
         let lay = Layout { nslots: n, strips };
         self.lay = Some(lay);
-        self.blocks.resize(lay.len(), [0u64; 8]);
+        if self.blocks.capacity() < lay.len() {
+            // Fresh zeroed allocation: the OS supplies zero pages lazily, so the
+            // pages are touched once (by the solve), not also by a memset here.
+            self.blocks = vec![[0u64; 8]; lay.len()];
+        } else {
+            self.blocks.resize(lay.len(), [0u64; 8]);
+        }
     }
 
     /// The disjoint per-group chunks of the storage, group 0 first.
@@ -403,7 +409,9 @@ impl Strips {
 pub fn run_group<R: RowSource + ?Sized>(t: &Tape, k: &KernelTable, rows: &R, strips: usize, g: usize, scratch: &mut Vec<Blk>, out: &mut [Blk]) {
     let lay = Layout { nslots: t.ndata, strips };
     let (sl, xl) = (stage_len(t, &lay, g), extra_len(t, &lay, g));
-    if scratch.len() < sl + xl {
+    if scratch.capacity() < sl + xl {
+        *scratch = vec![[0u64; 8]; sl + xl];
+    } else if scratch.len() < sl + xl {
         scratch.resize(sl + xl, [0u64; 8]);
     }
     let (stage, x) = scratch.split_at_mut(sl);

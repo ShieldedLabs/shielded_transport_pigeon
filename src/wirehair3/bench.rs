@@ -405,3 +405,43 @@ fn graph_speed() {
         println!("K={k}: build_graph {best:.3} ms");
     }
 }
+
+/// Encoder setup split: plan, then data (`with_plan`), best of 5.
+#[test]
+#[ignore]
+fn enc_split() {
+    use super::*;
+    let s: u32 = std::env::var("WH3_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1216);
+    for k in std::env::var("WH3_BENCH_K").unwrap_or("16384,60000".into()).split(',').map(|x| x.parse::<u32>().unwrap()) {
+        let len = k as usize * s as usize - 7;
+        let msg: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
+        let desc = Descriptor::new(len as u64, s, 3).unwrap();
+        let (mut bp, mut bd, mut bg) = (f64::MAX, f64::MAX, f64::MAX);
+        for _ in 0..5 {
+            let t = Instant::now();
+            std::hint::black_box(super::build_graph(&desc).unwrap());
+            bg = bg.min(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            let plan = EncoderPlan::new(desc).unwrap();
+            bp = bp.min(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            std::hint::black_box(Encoder::with_plan(&plan, &msg).unwrap());
+            bd = bd.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("K={k} S={s}: graph {bg:.2} ms, EncoderPlan::new {bp:.2} ms, with_plan {bd:.2} ms");
+    }
+}
+
+/// Plan in a loop (for an external sampler): WH3_PROF_SECS seconds at K (default 60000).
+#[test]
+#[ignore]
+fn plan_loop() {
+    use super::*;
+    let k: u32 = std::env::var("WH3_BENCH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(60000);
+    let secs: f64 = std::env::var("WH3_PROF_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    let desc = Descriptor::new(k as u64 * 1216, 1216, 3).unwrap();
+    let t = Instant::now();
+    while t.elapsed().as_secs_f64() < secs {
+        std::hint::black_box(EncoderPlan::new(desc).unwrap());
+    }
+}
