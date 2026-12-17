@@ -382,6 +382,15 @@ impl Decoder {
     fn has(&self, id: usize) -> bool {
         self.seen[id / 64] >> (id % 64) & 1 != 0
     }
+    /// Pushes a row into the solver. A full row pool drops the row: a sender keeps
+    /// repairing while a deferred solve is pending, and K + [`DECODER_EXTRA_ROWS`] rows
+    /// are as many as a solve can use.
+    fn feed(dec: &mut w3::Decoder, id: u32, data: &[u8]) -> Result<(), PushError> {
+        match dec.push_packet_deferred(id, data) {
+            Ok(_) | Err(w3::Error::PoolFull) => Ok(()),
+            Err(e) => Err(Self::map(e)),
+        }
+    }
     fn map(e: w3::Error) -> PushError {
         match e {
             w3::Error::PoolFull | w3::Error::InvalidSize | w3::Error::BadSeed | w3::Error::UnsupportedProfile | w3::Error::NotReady => {
@@ -427,7 +436,7 @@ impl Decoder {
             }
             if i < self.replay {
                 if let Some(dec) = &mut self.dec {
-                    dec.push_packet_deferred(id, data).map_err(Self::map)?;
+                    Self::feed(dec, id, data)?;
                 }
             }
         } else {
@@ -439,7 +448,7 @@ impl Decoder {
                 self.dec = Some(w3::Decoder::new_deferred(desc, DECODER_EXTRA_ROWS).map_err(|_| PushError::Failed)?);
                 self.replay = 0;
             }
-            self.dec.as_mut().expect("solver").push_packet_deferred(id, data).map_err(Self::map)?;
+            Self::feed(self.dec.as_mut().expect("solver"), id, data)?;
         }
         if !self.deferred || self.k * self.s <= INLINE_SOLVE_BYTES {
             return self.run(&mut crate::wirehair::EncodeBudget::unlimited());
@@ -463,7 +472,7 @@ impl Decoder {
                 for i in self.replay..to {
                     if self.seen[i / 64] >> (i % 64) & 1 != 0 {
                         let l = Self::block_len(self.len, self.s, i as u32);
-                        dec.push_packet_deferred(i as u32, &self.out[i * self.s..i * self.s + l]).map_err(Self::map)?;
+                        Self::feed(dec, i as u32, &self.out[i * self.s..i * self.s + l])?;
                     }
                 }
                 self.replay = to;

@@ -2113,6 +2113,8 @@ impl FecEncoderState {
 /// Pump time per send tick (per connection) given to building FEC encoders: active unit
 /// first, then parked/suspended/retained units, then the next segment's encoder. A large
 /// encode (2 MiB: ~2 ms here) is spread over several ticks while source symbols go out.
+/// Bytes of a PQ unit one segment-flush step copies into its root (about 100 us).
+const PQ_FLUSH_STEP_BYTES: usize = 2 << 20;
 /// Deferred FEC decode work (PQ replay/solve/recovery) one pump pass runs: the pump's
 /// longest decode step is this plus one bounded solver step (about 200 us at K = 60000).
 const FEC_DECODE_SLICE_NS: u64 = 250_000;
@@ -8615,6 +8617,10 @@ pub struct ReassemblySlot {
     /// The root's units are PQ units (`FecSegment::valid_pq`), set on admission.
     segment_pq: bool,
     last_segment_ns: u64,
+    /// PQ roots: bytes of the next joinable part already copied into `buf`'s spare
+    /// capacity, as (buf address, part offset, bytes), so a 32 MiB unit joins in
+    /// [`PQ_FLUSH_STEP_BYTES`] steps ([`Self::segment_flush_pending`]).
+    segment_copied: Option<(usize, u32, usize)>,
 }
 impl ReassemblySlot {
     pub fn new() -> Self {
@@ -8629,7 +8635,15 @@ impl ReassemblySlot {
             segment_extents: Vec::new(),
             segment_pq: false,
             last_segment_ns: 0,
+            segment_copied: None,
         }
+    }
+    /// A PQ root with a joinable part left to copy by [`Self::flush_contiguous_segment`]
+    /// (the pump's flush service).
+    fn segment_flush_pending(&self) -> bool {
+        self.segment_pq
+            && !self.completed
+            && self.segment_parts.as_ref().is_some_and(|p| p.next_len(self.buf.len()).is_some())
     }
     pub fn bytes_received(&self) -> u64 {
         self.segment_parts.as_ref().map_or_else(
@@ -8859,6 +8873,7 @@ impl ReassemblySlot {
         let parts = self.segment_parts.as_mut()?;
         let reservation = self.reservation.as_mut()?;
         let mut bytes: usize = parts.part_capacity;
+        let mut step_left = PQ_FLUSH_STEP_BYTES;
         while let Some(next_len) = parts.next_len(self.buf.len()) {
             if self.buf.is_empty() {
                 let part = parts.pop_next();
@@ -8877,9 +8892,38 @@ impl ReassemblySlot {
                     };
                     self.buf.reserve_exact(capacity - self.buf.len());
                 }
-                let part = parts.pop_next();
-                self.buf.extend_from_slice(&part);
-                bytes -= part.capacity();
+                if self.segment_pq {
+                    // PQ units are up to 32 MiB: copy in bounded steps into the spare
+                    // capacity; `buf.len()` advances only once the whole part is in.
+                    let at = (self.buf.as_ptr() as usize, self.buf.len() as u32);
+                    let mut copied = match self.segment_copied {
+                        Some((p, o, c)) if (p, o) == at => c,
+                        _ => 0,
+                    };
+                    let part = &parts.last().expect("joinable part").1;
+                    let to = next_len.min(copied + step_left);
+                    let spare = &mut self.buf.spare_capacity_mut()[copied..to];
+                    for (d, s) in spare.iter_mut().zip(&part[copied..to]) {
+                        d.write(*s);
+                    }
+                    step_left -= to - copied;
+                    copied = to;
+                    if copied < next_len {
+                        self.segment_copied = Some((at.0, at.1, copied));
+                        return None;
+                    }
+                    self.segment_copied = None;
+                    let part = parts.pop_next();
+                    // SAFETY: `spare_capacity_mut()[..next_len]` was written above, in this
+                    // or earlier calls at the same buffer address and length (checked by
+                    // `segment_copied`); `end <= capacity` was ensured above.
+                    unsafe { self.buf.set_len(end) };
+                    bytes -= part.capacity();
+                } else {
+                    let part = parts.pop_next();
+                    self.buf.extend_from_slice(&part);
+                    bytes -= part.capacity();
+                }
             }
             reservation.shrink(metadata + self.buf.capacity() + bytes);
         }
@@ -10185,6 +10229,8 @@ pub(crate) fn new_reference_pump_with_options(
         let (mut fec_done_tx, mut fec_done_rx) = std::sync::mpsc::channel::<FecCompletion>();
         // Connections with deferred FEC decode work (FecRecvSlot::decode_pending).
         let mut fec_decode_due: Vec<ConnectionKey> = Vec::new();
+        // PQ segment roots with a joinable unit still being copied in (segment_flush_pending).
+        let mut segment_flush_due: Vec<(ConnectionKey, u64)> = Vec::new();
         let fec_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut fec_sweep_ns = 0;
         let authenticated_peer_liveness = true;
@@ -12203,13 +12249,17 @@ pub(crate) fn new_reference_pump_with_options(
                                                         continue;
                                                     };
                                                     _reservation.shrink(message.capacity());
-                                                    existing_connection.unreliable_reassembly
-                                                        [root_idx]
-                                                        .finish_segment(
-                                                            segment,
-                                                            message,
-                                                            _reservation,
-                                                        )
+                                                    let root = &mut existing_connection
+                                                        .unreliable_reassembly[root_idx];
+                                                    let done =
+                                                        root.finish_segment(segment, message, _reservation);
+                                                    if root.segment_flush_pending()
+                                                        && !segment_flush_due
+                                                            .contains(&(connection_key, segment.root))
+                                                    {
+                                                        segment_flush_due.push((connection_key, segment.root));
+                                                    }
+                                                    done
                                                 } else {
                                                     Some((message, _reservation))
                                                 };
@@ -12583,6 +12633,57 @@ pub(crate) fn new_reference_pump_with_options(
                             should_sleep = false;
                         }
                     }
+                    // PQ units join their root in bounded copy steps (IK joins at once).
+                    if !segment_flush_due.is_empty() {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_nanos(FEC_DECODE_SLICE_NS);
+                        let mut i = 0;
+                        while i < segment_flush_due.len() {
+                            let (key, root) = segment_flush_due[i];
+                            let mut more = false;
+                            if let Some(conn) = connections_map.get_mut(&key) {
+                                if let Some(idx) = conn.receive_index.get(root) {
+                                    let slot = &mut conn.unreliable_reassembly[idx];
+                                    while slot.package_id == root
+                                        && slot.segment_flush_pending()
+                                        && std::time::Instant::now() < deadline
+                                    {
+                                        if let Some((message, reservation)) =
+                                            slot.flush_contiguous_segment()
+                                        {
+                                            pump_idle.wake(&key);
+                                            if let ConnectionState::Connected(c) =
+                                                &mut conn.connection_state
+                                            {
+                                                c.stats.rx_messages_completed += 1;
+                                            }
+                                            if thread_inner.is_reference() {
+                                                receive_queue.push_reserved(
+                                                    key,
+                                                    message,
+                                                    MAX_RECV_QUEUE_BYTES,
+                                                    Some(reservation),
+                                                );
+                                            } else {
+                                                ring_state.message(&thread_inner, key, message);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    more = slot.package_id == root && slot.segment_flush_pending();
+                                }
+                            }
+                            if more {
+                                i += 1;
+                            } else {
+                                segment_flush_due.swap_remove(i);
+                            }
+                        }
+                        budget.progressed();
+                        if !segment_flush_due.is_empty() {
+                            should_sleep = false;
+                        }
+                    }
                     while !budget.checkpoint() {
                         let Ok(completion) = fec_done_rx.try_recv() else {
                             break;
@@ -12611,11 +12712,14 @@ pub(crate) fn new_reference_pump_with_options(
                                     continue;
                                 };
                                 _reservation.shrink(message.capacity());
-                                conn.unreliable_reassembly[root_idx].finish_segment(
-                                    segment,
-                                    message,
-                                    _reservation,
-                                )
+                                let root = &mut conn.unreliable_reassembly[root_idx];
+                                let done = root.finish_segment(segment, message, _reservation);
+                                if root.segment_flush_pending()
+                                    && !segment_flush_due.contains(&(key, segment.root))
+                                {
+                                    segment_flush_due.push((key, segment.root));
+                                }
+                                done
                             } else {
                                 Some((message, _reservation))
                             };
@@ -15600,6 +15704,42 @@ mod tests {
         }
         done
     }
+    /// A PQ root joins each 32 MiB unit in bounded copy steps, out-of-order units
+    /// included, and delivers the exact message.
+    #[test]
+    fn pq_segments_join_in_bounded_steps() {
+        let process = crate::receive_memory::ReceiveMemoryBudget::new(1 << 30);
+        let budget =
+            crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&process, 1 << 29);
+        let cap = crate::fec_pq::UNIT_CAP;
+        let total = 2 * cap + 5_000_017;
+        let message: Vec<u8> = (0..total as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut root = ReassemblySlot::new();
+        let s = 8192;
+        let mut steps = 0;
+        let mut out = None;
+        for off in [cap, 0, 2 * cap] {
+            let len = (total - off).min(cap);
+            let segment = FecSegment { root: 9, total: total as u32, offset: off as u32 };
+            let layout = crate::fec::MessageLayout::new_pq(len, s).unwrap();
+            assert!(root.admit_segment(segment, layout, 0, s, 1, &budget));
+            let r = budget.reserve(len).unwrap();
+            let done = root.finish_segment(segment, message[off..off + len].to_vec(), r);
+            assert!(done.is_none(), "a 32 MiB unit is not joined in one call");
+            while root.segment_flush_pending() {
+                steps += 1;
+                if let Some((m, _r)) = root.flush_contiguous_segment() {
+                    out = Some(m);
+                }
+            }
+        }
+        let out = out.expect("delivered");
+        assert!(out == message);
+        // Unit 0 is moved in; units 1 and 2 are copied, PQ_FLUSH_STEP_BYTES per call, the
+        // first step of each inside `finish_segment`: 15 + 2 service steps.
+        assert_eq!(PQ_FLUSH_STEP_BYTES, 2 << 20);
+        assert_eq!(steps, 17);
+    }
     /// A PQ worker unit: all K source blocks complete it with no solve; a loss pocket
     /// leaves the solve to the pump's decode service, in bounded steps, bit-exact.
     #[test]
@@ -15616,12 +15756,14 @@ mod tests {
         let key = ConnectionKey { ip: std::net::Ipv6Addr::LOCALHOST, port: 1, key_15_bits: 0 };
         let workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut pkt = vec![0u8; s];
-        for pocket in [0..0u32, 700..760] {
+        // The last case sends far more repairs than DECODER_EXTRA_ROWS before the
+        // service runs (a sender keeps repairing while the solve is deferred).
+        for (pocket, surplus) in [(0..0u32, 0u32), (700..760, 4), (100..200, 300)] {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut slot = FecRecvSlot::default();
             let lost = pocket.len() as u32;
             let mut inline = None;
-            for id in (0..k).filter(|i| !pocket.contains(i)).chain(k..k + lost + 4 * (lost > 0) as u32) {
+            for id in (k..k + lost + surplus).chain((0..k).filter(|i| !pocket.contains(i))) {
                 let n = enc.emit_packet_into(id, &mut pkt).unwrap();
                 if let Some((m, _r)) = fec_receive_block_waking(
                     &mut slot, key, 7, len, s, true, id, &pkt[..n], &tx, &workers, &budget, None,
