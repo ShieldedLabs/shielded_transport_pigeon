@@ -112,3 +112,18 @@ fn pq_receive_budget_follows_maximum() {
     assert!(mid > small && big > mid);
     assert_eq!(receive_worker_limit_for(CONNECT_MAGIC1_PQ3, 64 << 10, 1), 0);
 }
+
+#[test]
+fn pq_symbol_loss_for_tu() {
+    let tu = |t: usize| pq_pieces_per_symbol(t - 22);
+    assert_eq!(tu(1500), 1);
+    assert_eq!(tu(1280), 1);
+    assert_eq!(tu(649), 1);
+    assert_eq!(tu(512), 2);
+    assert_eq!(tu(175), 5);
+    // n = 1: the loss the repair planner sees is exactly the measured packet loss.
+    for p in [0.0, 0.001, 0.05, 0.3] {
+        assert_eq!(crate::fec_pq::symbol_loss(p, tu(1280)), p);
+    }
+    assert!((crate::fec_pq::symbol_loss(0.05, tu(512)) - 0.0975).abs() < 1e-12);
+}

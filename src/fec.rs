@@ -1287,8 +1287,19 @@ pub mod fec_adapt {
         data_generation: u64,
         base_now_ns: u64,
         base_horizon: Option<u64>,
+        /// Datagrams per FEC symbol (PQ pieces; 1 everywhere else). `p` is the symbol loss
+        /// `crate::fec_pq::symbol_loss(packet loss, pieces)`, identical to the packet loss when 1.
+        pieces: usize,
     }
     impl FecAdaptiveState {
+        /// Sets the datagrams per symbol used to turn measured packet loss into symbol loss.
+        pub fn set_pieces(&mut self, pieces: usize) {
+            let pieces = pieces.max(1);
+            if pieces != self.pieces {
+                self.pieces = pieces;
+                self.p = crate::fec_pq::symbol_loss(self.tracker.mean, pieces);
+            }
+        }
         pub fn new(cfg: AdaptiveFecConfig, now_ns: u64) -> Self {
             let tracker = LossTracker::new(cfg, now_ns);
             FecAdaptiveState {
@@ -1303,6 +1314,7 @@ pub mod fec_adapt {
                 },
                 base_now_ns: now_ns,
                 base_horizon: None,
+                pieces: 1,
             }
         }
         pub fn on_tick(&mut self, now_ns: u64) {
@@ -1316,7 +1328,7 @@ pub mod fec_adapt {
             );
             self.last_finalized = finalized;
             self.last_lost = lost;
-            self.p = self.tracker.mean;
+            self.p = crate::fec_pq::symbol_loss(self.tracker.mean, self.pieces);
         }
         pub fn on_data_sent(&mut self, seq: u64) {
             self.span.on_data_sent(seq);

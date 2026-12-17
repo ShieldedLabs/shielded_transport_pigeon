@@ -2338,6 +2338,20 @@ fn pq_symbol_bytes(unit_len: usize, payload_len: usize, header: usize) -> Option
     }
     crate::fec::MessageLayout::new_pq(unit_len, s).map(|_| s)
 }
+/// Datagrams one PQ symbol needs on a datagram of `payload_len` bytes: 1 whenever a 576-byte symbol fits a
+/// kind-6 frame (TU >= 627), else the piece count of a 576-byte symbol (`fec_pq::piece_plan`).
+fn pq_pieces_per_symbol(payload_len: usize) -> usize {
+    let s = crate::fec_pq::MIN_SYMBOL;
+    if payload_len >= STP_PQ_SEGMENT_FEC_HEADER_SIZE + s {
+        return 1;
+    }
+    crate::fec_pq::piece_plan(
+        s,
+        payload_len.saturating_sub(STP_PQ_SEGMENT_FEC_HEADER_SIZE),
+        payload_len.saturating_sub(1),
+    )
+    .map_or(1, |(n, _, _)| n)
+}
 /// The sender's unit layout: Wirehair V3 PQ profile on a PQ connection, Wirehair V1 otherwise.
 fn fec_layout(pq: bool, len: usize, block_bytes: usize) -> Option<crate::fec::MessageLayout> {
     if pq {
@@ -4649,6 +4663,12 @@ impl UnreliableSendBuffer {
         payload_len: usize,
         space: usize,
     ) -> Option<UnreliableFragment<'_>> {
+        if self.pq {
+            if let Some(a) = self.fec_adaptive.as_mut() {
+                // Repairs are sized from symbol loss: 1 - (1 - p)^n for n datagrams per symbol.
+                a.set_pieces(pq_pieces_per_symbol(payload_len));
+            }
+        }
         self.reclaim_finished_partial();
         self.interleave_select(payload_len, space);
         self.fec_prune_retained();
