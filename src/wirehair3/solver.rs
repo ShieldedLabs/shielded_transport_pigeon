@@ -1009,9 +1009,10 @@ impl PlanJob {
                     let (q, uw, u) = (self.q, self.uw, self.u);
                     let nrows = q + 2 * h;
                     let done = self.gj.block(&mut ws.dense, uw, u, nrows, q, tape, self.rhs0, &mut ws.gj, &mut self.pivots);
-                    // A block: up to BLOCK pivots, each a pass over the rows' remaining words.
+                    // A block: up to BLOCK pivots, each a pass over one word of the rows,
+                    // plus (at most) one lazy-word flush over the remaining words.
                     let left = uw.saturating_sub(self.pivots.len() / 64).max(1);
-                    *budget -= (gj::BLOCK * nrows * (left + 1)) as i64 * 2 / 3 + (nrows as i64) * 16;
+                    *budget -= (gj::BLOCK * nrows * 2 + nrows * 8 * left) as i64 * 2 / 3 + (nrows as i64) * 16;
                     if done {
                         self.enter(ws, PH_PENCIL, Some("Heavy"));
                     }
