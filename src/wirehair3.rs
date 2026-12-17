@@ -30,6 +30,8 @@ pub mod prf;
 pub mod solver;
 
 #[cfg(test)]
+mod adv;
+#[cfg(test)]
 mod bench;
 
 use kernels::KernelTable;
@@ -575,7 +577,7 @@ impl Decoder {
                 self.decoded = true;
                 Ok(DecodeStatus::Decoded)
             }
-            Err(SolveError::RankDeficient) => Ok(DecodeStatus::NeedMore),
+            Err(SolveError::RankDeficient | SolveError::TooManyInactive) => Ok(DecodeStatus::NeedMore),
             Err(SolveError::BadSeed) => Err(Error::BadSeed),
         }
     }

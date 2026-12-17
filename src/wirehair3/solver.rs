@@ -85,6 +85,10 @@ pub enum SolveError {
     RankDeficient,
     /// The support sampler failed (all 16 retries rejected).
     BadSeed,
+    /// Peeling left more inactive columns than `PcParams::default_ucap`
+    /// (upstream's `eff_u_cap`): upstream reports `NeedMore` here and so does
+    /// the decoder; the encoder reports `BadSeed`.
+    TooManyInactive,
 }
 
 /// Solves for `D` (written to `d`, `N * S` bytes, block-major).
@@ -157,118 +161,16 @@ pub fn solve(
         }
     }
 
-    // ---- Peeling with inactivation.
-    ws.col_state.clear();
-    ws.col_state.resize(n, ACTIVE);
-    for st in &mut ws.col_state[a..] {
-        *st = INACTIVE;
-    }
-    ws.row_deg.clear();
-    ws.row_deg.resize(m_rows, 0);
-    ws.row_xor.clear();
-    ws.row_xor.resize(m_rows, 0);
-    ws.row_used.clear();
-    ws.row_used.resize(m_rows, false);
-    ws.queue.clear();
-    for r in 0..m_rows {
-        let mut deg = 0;
-        let mut x = 0;
-        for idx in ws.row_off[r]..ws.row_off[r + 1] {
-            let c = ws.row_cols[idx as usize];
-            if (c as usize) < a {
-                deg += 1;
-                x ^= c;
-            }
-        }
-        ws.row_deg[r] = deg;
-        ws.row_xor[r] = x;
-        if deg == 1 {
-            ws.queue.push(r as u32);
-        }
-    }
-    ws.order.clear();
-    ws.inactive.clear();
-    ws.inactive.extend(a as u32..n as u32);
-    let mut active_left = a;
-    let mut qhead = 0usize;
-    loop {
-        while qhead < ws.queue.len() {
-            let r = ws.queue[qhead] as usize;
-            qhead += 1;
-            if ws.row_used[r] || ws.row_deg[r] != 1 {
-                continue;
-            }
-            let v = ws.row_xor[r] as usize;
-            ws.row_used[r] = true;
-            ws.col_state[v] = PEELED;
-            ws.order.push((v as u32, r as u32));
-            active_left -= 1;
-            for idx in ws.col_off[v]..ws.col_off[v + 1] {
-                let rr = ws.col_rows[idx as usize] as usize;
-                ws.row_deg[rr] -= 1;
-                ws.row_xor[rr] ^= v as u32;
-                if ws.row_deg[rr] == 1 && !ws.row_used[rr] {
-                    ws.queue.push(rr as u32);
-                }
-            }
-        }
-        if active_left == 0 {
-            break;
-        }
-        if qhead > 0 {
-            ws.queue.drain(..qhead);
-            qhead = 0;
-        }
-        // Pick the unused row of minimum active degree >= 2.
-        let mut best = usize::MAX;
-        let mut best_deg = u32::MAX;
-        for r in 0..m_rows {
-            let dg = ws.row_deg[r];
-            if dg >= 2 && dg < best_deg && !ws.row_used[r] {
-                best = r;
-                best_deg = dg;
-                if dg == 2 {
-                    break;
-                }
-            }
-        }
-        if best == usize::MAX {
-            // Remaining active columns appear in no usable row.
-            for c in 0..a {
-                if ws.col_state[c] == ACTIVE {
-                    ws.col_state[c] = INACTIVE;
-                    ws.inactive.push(c as u32);
-                }
-            }
-            break;
-        }
-        // Inactivate all active columns of that row but the last one.
-        let mut kept = false;
-        for idx in (ws.row_off[best]..ws.row_off[best + 1]).rev() {
-            let c = ws.row_cols[idx as usize] as usize;
-            if ws.col_state[c] != ACTIVE {
-                continue;
-            }
-            if !kept {
-                kept = true;
-                continue;
-            }
-            ws.col_state[c] = INACTIVE;
-            ws.inactive.push(c as u32);
-            active_left -= 1;
-            for j in ws.col_off[c]..ws.col_off[c + 1] {
-                let rr = ws.col_rows[j as usize] as usize;
-                ws.row_deg[rr] -= 1;
-                ws.row_xor[rr] ^= c as u32;
-                if ws.row_deg[rr] == 1 && !ws.row_used[rr] {
-                    ws.queue.push(rr as u32);
-                }
-            }
-        }
-    }
+    // ---- Peeling with inactivation (exact port of upstream's
+    // run_inactivation_peel, so the inactive count u matches upstream).
+    peel_upstream(ws, n, n - pm.p as usize, mrx, m_rows);
+    let _ = a;
 
     let u = ws.inactive.len();
     ws.last_inactive = u;
+    if u > pm.default_ucap as usize {
+        return Err(SolveError::TooManyInactive);
+    }
     let uw = u.div_ceil(64).max(1);
     ws.col_uidx.clear();
     ws.col_uidx.resize(n, u32::MAX);
@@ -547,6 +449,272 @@ pub fn solve(
         }
     }
     Ok(())
+}
+
+const DEAD: u32 = u32::MAX;
+
+/// Kills column `v` (peeled or inactivated): updates the degree and xor of
+/// its live rows, queues rows that reach degree 1 (packet rows FIFO,
+/// precode rows LIFO) and unions the two active columns of rows that reach
+/// degree 2 (upstream `peel_kill_col`).
+fn peel_kill(st: &mut PeelState, ws: &mut Workspace, v: usize) {
+    ws.col_state[v] = INACTIVE; // provisional "not active"; the caller sets the final state
+    for idx in ws.col_off[v]..ws.col_off[v + 1] {
+        let r = ws.col_rows[idx as usize] as usize;
+        let d = ws.row_deg[r];
+        if d == 0 || d == DEAD {
+            continue;
+        }
+        let nd = d - 1;
+        ws.row_deg[r] = nd;
+        ws.row_xor[r] ^= v as u32;
+        if nd == 1 {
+            if r < st.mrx {
+                st.deg1[st.pkt_tail] = r as u32;
+                st.pkt_tail += 1;
+            } else {
+                let m = st.deg1.len();
+                st.deg1[m - 1 - st.pre_top] = r as u32;
+                st.pre_top += 1;
+            }
+        } else if nd == 2 {
+            let mut a = u32::MAX;
+            for i in ws.row_off[r]..ws.row_off[r + 1] {
+                let c = ws.row_cols[i as usize];
+                if ws.col_state[c as usize] == ACTIVE {
+                    a = c;
+                    break;
+                }
+            }
+            let b = ws.row_xor[r] ^ a;
+            let mut ra = st.find(a as usize);
+            let mut rb = st.find(b as usize);
+            if ra != rb {
+                if st.parent[ra] > st.parent[rb] {
+                    core::mem::swap(&mut ra, &mut rb);
+                }
+                st.parent[ra] += st.parent[rb];
+                st.parent[rb] = ra as i32;
+                let sz = (-st.parent[ra]) as u64;
+                let bh = (64 - sz.leading_zeros()) as usize;
+                let node = st.next.len();
+                st.next.push(st.bucket[bh]);
+                st.val.push(ra as u32);
+                st.bucket[bh] = node as i32;
+                if bh > st.peak {
+                    st.peak = bh;
+                }
+            }
+        }
+    }
+}
+
+struct PeelState {
+    mrx: usize,
+    deg1: Vec<u32>,
+    pkt_head: usize,
+    pkt_tail: usize,
+    pre_top: usize,
+    parent: Vec<i32>,
+    next: Vec<i32>,
+    val: Vec<u32>,
+    bucket: [i32; 24],
+    peak: usize,
+}
+
+impl PeelState {
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] >= 0 {
+            let p = self.parent[x] as usize;
+            if self.parent[p] >= 0 {
+                self.parent[x] = self.parent[p];
+            }
+            x = self.parent[x] as usize;
+        }
+        x
+    }
+}
+
+/// Peeling with inactivation, a port of upstream `run_inactivation_peel`
+/// (`wh3_pencil_solver.cpp`), decision for decision, so the inactive count
+/// (compared against `default_ucap`) is the one upstream gets for the same
+/// rows in the same order. Fills `order` (pivot column, row), `inactive`,
+/// `col_state` and `row_used`.
+fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_rows: usize) {
+    ws.row_deg.clear();
+    ws.row_xor.clear();
+    for r in 0..m_rows {
+        let (b, e) = (ws.row_off[r] as usize, ws.row_off[r + 1] as usize);
+        ws.row_deg.push((e - b) as u32);
+        ws.row_xor.push(ws.row_cols[b..e].iter().fold(0, |x, &c| x ^ c));
+    }
+    ws.row_used.clear();
+    ws.row_used.resize(m_rows, false);
+    ws.col_state.clear();
+    ws.col_state.resize(n, ACTIVE);
+    ws.order.clear();
+    ws.inactive.clear();
+    let mut st = PeelState {
+        mrx,
+        deg1: core::mem::take(&mut ws.queue),
+        pkt_head: 0,
+        pkt_tail: 0,
+        pre_top: 0,
+        parent: Vec::new(),
+        next: Vec::new(),
+        val: Vec::new(),
+        bucket: [-1; 24],
+        peak: 0,
+    };
+    st.deg1.clear();
+    st.deg1.resize(m_rows, 0);
+    st.parent.resize(n, -1);
+    // Initial degree-1 rows: packet rows FIFO, precode rows on the stack.
+    for r in 0..m_rows {
+        if ws.row_deg[r] == 1 {
+            if r < mrx {
+                st.deg1[st.pkt_tail] = r as u32;
+                st.pkt_tail += 1;
+            } else {
+                st.deg1[m_rows - 1 - st.pre_top] = r as u32;
+                st.pre_top += 1;
+            }
+        }
+    }
+    for v in first_hub..n {
+        peel_kill(&mut st, ws, v);
+        ws.inactive.push(v as u32);
+    }
+    let mut live: Vec<u32> = Vec::new();
+    let mut live_ready = false;
+    let mut u_buf: Vec<u32> = Vec::new();
+    loop {
+        let mut deg1_row = usize::MAX;
+        while st.pkt_head < st.pkt_tail {
+            let r = st.deg1[st.pkt_head] as usize;
+            st.pkt_head += 1;
+            if ws.row_deg[r] == 1 {
+                deg1_row = r;
+                break;
+            }
+        }
+        if deg1_row == usize::MAX {
+            while st.pre_top > 0 {
+                st.pre_top -= 1;
+                let r = st.deg1[m_rows - 1 - st.pre_top] as usize;
+                if ws.row_deg[r] == 1 {
+                    deg1_row = r;
+                    break;
+                }
+            }
+        }
+        if deg1_row != usize::MAX {
+            let piv = ws.row_xor[deg1_row] as usize;
+            ws.row_deg[deg1_row] = DEAD;
+            peel_kill(&mut st, ws, piv);
+            ws.col_state[piv] = PEELED;
+            ws.row_used[deg1_row] = true;
+            ws.order.push((piv as u32, deg1_row as u32));
+            continue;
+        }
+
+        let mut did_dsu = false;
+        while st.peak > 0 {
+            let node = st.bucket[st.peak];
+            if node < 0 {
+                st.peak -= 1;
+                continue;
+            }
+            st.bucket[st.peak] = st.next[node as usize];
+            let v = st.val[node as usize] as usize;
+            if ws.col_state[v] != ACTIVE || st.parent[v] >= 0 {
+                continue;
+            }
+            ws.inactive.push(v as u32);
+            peel_kill(&mut st, ws, v);
+            did_dsu = true;
+            break;
+        }
+        if did_dsu {
+            continue;
+        }
+
+        let mut best_row = usize::MAX;
+        let mut best_deg = DEAD;
+        if !live_ready {
+            live.clear();
+            for r in 0..m_rows {
+                let d = ws.row_deg[r];
+                if d >= 2 && d != DEAD {
+                    live.push(r as u32);
+                    if d < best_deg {
+                        best_deg = d;
+                        best_row = r;
+                    }
+                }
+            }
+            live_ready = live.len() <= n;
+        } else {
+            let mut w = 0;
+            for i in 0..live.len() {
+                let r = live[i] as usize;
+                let d = ws.row_deg[r];
+                if d >= 2 && d != DEAD {
+                    live[w] = r as u32;
+                    w += 1;
+                    if d < best_deg {
+                        best_deg = d;
+                        best_row = r;
+                    }
+                }
+            }
+            live.truncate(w);
+        }
+        if best_row == usize::MAX {
+            break;
+        }
+        if ws.row_off[best_row + 1] - ws.row_off[best_row] > 64 {
+            live_ready = false;
+        }
+        u_buf.clear();
+        for i in ws.row_off[best_row]..ws.row_off[best_row + 1] {
+            let c = ws.row_cols[i as usize];
+            if ws.col_state[c as usize] == ACTIVE {
+                u_buf.push(c);
+            }
+        }
+        // Stable sort by initial column degree.
+        let deg = |c: u32| ws.col_off[c as usize + 1] - ws.col_off[c as usize];
+        for a in 1..u_buf.len() {
+            let key = u_buf[a];
+            let kd = deg(key);
+            let mut b = a;
+            while b > 0 && deg(u_buf[b - 1]) > kd {
+                u_buf[b] = u_buf[b - 1];
+                b -= 1;
+            }
+            u_buf[b] = key;
+        }
+        ws.row_deg[best_row] = DEAD;
+        for t in 1..u_buf.len() {
+            peel_kill(&mut st, ws, u_buf[t] as usize);
+        }
+        let piv = u_buf[0] as usize;
+        peel_kill(&mut st, ws, piv);
+        ws.col_state[piv] = PEELED;
+        for t in 1..u_buf.len() {
+            ws.inactive.push(u_buf[t]);
+        }
+        ws.row_used[best_row] = true;
+        ws.order.push((piv as u32, best_row as u32));
+    }
+    for v in 0..n {
+        if ws.col_state[v] == ACTIVE {
+            ws.col_state[v] = INACTIVE;
+            ws.inactive.push(v as u32);
+        }
+    }
+    ws.queue = st.deg1;
 }
 
 /// `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`.
