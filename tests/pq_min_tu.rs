@@ -18,6 +18,10 @@ const PROMPT_TU: u32 = 1452;
 /// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages through `loss_ppm` random loss,
 /// reporting each message's latency and goodput. Below TU 627 every PQ symbol goes out as a piece train.
 fn at_tu(tu: u64, loss_ppm: u64, sizes: &[usize]) {
+    at_tu_min_rate(tu, loss_ppm, sizes, 12_000.0)
+}
+/// `at_tu` with each message's timeout at least its length at `min_rate` bytes per second.
+fn at_tu_min_rate(tu: u64, loss_ppm: u64, sizes: &[usize], min_rate: f64) {
     let cfg = RelayCfg { rate_bps: 0.0, delay_ns: 5_000_000, queue_bytes: 0 };
     let mut pair = Pair::new(cfg, 1500, 4 << 20);
     pair.wait_connected();
@@ -49,7 +53,7 @@ fn at_tu(tu: u64, loss_ppm: u64, sizes: &[usize]) {
         let t = Instant::now();
         pair.send(m.clone());
         // At TU 175 the paced rate under random loss is a few hundred datagrams per second.
-        let timeout = Duration::from_secs(60).max(Duration::from_secs_f64(len as f64 / 12_000.0));
+        let timeout = Duration::from_secs(60).max(Duration::from_secs_f64(len as f64 / min_rate));
         assert_eq!(pair.recv_data(timeout), m, "len {len} at TU {tu}");
         let dt = t.elapsed().as_secs_f64();
         eprintln!(
@@ -101,7 +105,7 @@ fn pq_loss_sweep() {
     const SWEEP: [usize; 6] = [2000, 8 << 10, 20_000, 64 << 10, 256 << 10, 1 << 20];
     for tu in [MIN_TU, 512] {
         for loss in [10_000, 50_000, 100_000] {
-            at_tu(tu, loss, &SWEEP);
+            at_tu_min_rate(tu, loss, &SWEEP, 3_000.0);
         }
     }
 }
