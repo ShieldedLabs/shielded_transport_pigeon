@@ -4,6 +4,7 @@ use super::{gf64_mul_x, KernelTable};
 
 pub static TABLE: KernelTable = KernelTable {
     name: "scalar",
+    fast_mul: false,
     xor_into,
     xor_many,
     mul_x_xor_into,
@@ -17,7 +18,7 @@ fn ld(b: &[u8]) -> u64 {
     u64::from_le_bytes(b.try_into().unwrap())
 }
 
-fn xor_into(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn xor_into(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
         let v = ld(d) ^ ld(s);
@@ -25,7 +26,7 @@ fn xor_into(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-fn xor_many(dst: &mut [u8], srcs: &[&[u8]], accumulate: bool) {
+pub(crate) fn xor_many(dst: &mut [u8], srcs: &[&[u8]], accumulate: bool) {
     let (first, rest) = if accumulate {
         (None, srcs)
     } else {
@@ -53,7 +54,7 @@ fn xor_many(dst: &mut [u8], srcs: &[&[u8]], accumulate: bool) {
     }
 }
 
-fn mul_x_xor_into(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn mul_x_xor_into(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
         let v = ld(d) ^ gf64_mul_x(ld(s));
@@ -61,7 +62,7 @@ fn mul_x_xor_into(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-fn xtime_xor(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn xtime_xor(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
         let v = gf64_mul_x(ld(d)) ^ ld(s);

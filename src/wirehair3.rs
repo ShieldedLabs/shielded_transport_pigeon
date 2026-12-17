@@ -233,11 +233,14 @@ fn emit_from_d(g: &Graph, k: &KernelTable, d: &[u8], sb: usize, id: u32, out: &m
 /// vectors are much shorter than a block. These are the largest row counts
 /// that use it, measured at S = 1216 (Apple M-series, scalar kernels):
 /// decode is a single solve plus one K-term sum per lost block, so it wins
-/// up to K = 64 (83 vs 107 us). Every encoder repair costs K mul-adds
-/// (~0.32 us each at S = 1216), so the encoder stops at K = 16 (35 us setup
-/// + 5 us per repair, vs 91 us + 0.1 us).
+/// up to K = 64 (64 vs 107 us). Every encoder repair costs K mul-adds:
+/// ~0.05 us each at S = 1216 with a hardware carry-less multiply, so the
+/// encoder goes up to K = 32 (break-even near 28 repairs); ~0.32 us with
+/// the portable kernel, so it stops at K = 16 (35 us setup + 5 us per
+/// repair, vs 91 us + 0.1 us).
 const SYM_MAX_LANES_DEC: usize = 64;
 const SYM_MAX_LANES_ENC: usize = 16;
+const SYM_MAX_LANES_ENC_FAST_MUL: usize = 32;
 
 /// Bytes per coefficient vector over `lanes` rows (whole 64-byte strips).
 fn sym_bytes(lanes: usize) -> usize {
@@ -328,7 +331,8 @@ impl<'a> Encoder<'a> {
         last[..fb].copy_from_slice(&message[(k - 1) * sb..]);
         let ids: Vec<u32> = (0..k as u32).collect();
         let mut ws = Workspace::default();
-        let sym = k <= SYM_MAX_LANES_ENC && sym_bytes(k) < sb;
+        let sym_max = if kern.fast_mul { SYM_MAX_LANES_ENC_FAST_MUL } else { SYM_MAX_LANES_ENC };
+        let sym = k <= sym_max && sym_bytes(k) < sb;
         let mut d;
         let r = if sym {
             let unit = UnitRows::new(k);

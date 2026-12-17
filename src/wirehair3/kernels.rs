@@ -11,6 +11,8 @@
 //! GF(2^64) element modulo `x^64 + x^4 + x^3 + x + 1` (upstream `0x1B`).
 
 pub mod scalar;
+#[cfg(target_arch = "aarch64")]
+pub mod neon;
 
 /// Low bits of the reduction polynomial `x^64 + x^4 + x^3 + x + 1`.
 pub const GF64_POLY: u64 = 0x1B;
@@ -18,6 +20,9 @@ pub const GF64_POLY: u64 = 0x1B;
 /// Bulk operations on equal-length blocks (length a multiple of 8 bytes).
 pub struct KernelTable {
     pub name: &'static str,
+    /// `muladd` runs on a hardware carry-less multiply (not the portable
+    /// table method): symbolic small-K encoding pays off for larger K.
+    pub fast_mul: bool,
     /// `dst ^= src`
     pub xor_into: fn(dst: &mut [u8], src: &[u8]),
     /// `dst = XOR of srcs` (or `dst ^= XOR of srcs` when `accumulate`), one
@@ -34,8 +39,12 @@ pub struct KernelTable {
     pub mul_in_place: fn(dst: &mut [u8], c: u64),
 }
 
-/// Returns the best kernel table for this CPU (scalar for now).
+/// Returns the best kernel table for this CPU.
 pub fn select() -> &'static KernelTable {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("aes") {
+        return &neon::TABLE;
+    }
     &scalar::TABLE
 }
 
@@ -157,6 +166,33 @@ pub(crate) fn gf64_inv_itoh_tsujii(a: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_kernels_match_scalar() {
+        let k = select();
+        let mut x = 0x0123_4567_89ab_cdefu64;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..200 {
+            let src: Vec<u8> = (0..192).map(|_| rnd() as u8).collect();
+            let base: Vec<u8> = (0..192).map(|_| rnd() as u8).collect();
+            for c in [0, 1, 2, 3, rnd(), rnd(), u64::MAX] {
+                let (mut a, mut b) = (base.clone(), base.clone());
+                (k.muladd)(&mut a, &src, c);
+                (scalar::TABLE.muladd)(&mut b, &src, c);
+                assert_eq!(a, b, "muladd c={c:#x} ({})", k.name);
+                if c != 0 {
+                    (k.mul_in_place)(&mut a, c);
+                    (scalar::TABLE.mul_in_place)(&mut b, c);
+                    assert_eq!(a, b, "mul_in_place c={c:#x}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn inv_matches_itoh_tsujii() {
