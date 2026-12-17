@@ -351,17 +351,24 @@ pub enum PushError {
 /// Units whose solve is at most this many bytes of rows (`K * S`) are decoded inside
 /// [`Decoder::add`] even when deferred: about 130 us on an Apple M core.
 pub const INLINE_SOLVE_BYTES: usize = 256 << 10;
-/// Bytes of rows one [`Decoder::run`] step replays into the solver or recovers.
-const COPY_STEP_BYTES: usize = 512 << 10;
+/// Systematic ids one [`Decoder::run`] step registers with the solver (no data moves:
+/// each is a few stores, about 2 ns).
+const REGISTER_STEP_IDS: usize = 16 << 10;
 
 /// A PQ decoder for one unit, owned by the pump.
 ///
 /// Systematic blocks are written straight into the output, so a unit whose K source
 /// blocks all arrive needs no solve (like the IK `Originals` path). The Wirehair V3
-/// solver is created on the first repair block; the systematic blocks are then replayed
-/// into it, the solve runs, and only the missing blocks are recovered into the output.
+/// solver is created on the first repair block; the systematic blocks already at their
+/// homes in the output are then registered with it in place (no copies), and the solve
+/// writes only the missing blocks to their homes in the output.
 /// A deferred decoder ([`Self::set_deferred`]) does that work in bounded steps through
 /// [`Self::run`]; otherwise [`Self::add`] finishes it before returning.
+///
+/// The in-place solve reads the registered blocks from `out` across steps, so `out` must
+/// not change under it. Only [`Self::add`] writes `out`, and only at the home of a block
+/// not yet held: a held block (one the solver may read) is compared, never rewritten,
+/// and a late block lands on a home the solve only writes (with the same value).
 pub struct Decoder {
     len: usize,
     s: usize,
@@ -371,10 +378,8 @@ pub struct Decoder {
     seen: Vec<u64>,
     sys: usize,
     dec: Option<w3::Decoder>,
-    /// Systematic ids below this were replayed into `dec`.
+    /// Systematic ids below this were registered in place with `dec`.
     replay: usize,
-    /// After the solve: blocks below this are recovered into `out`.
-    fill: usize,
     done: bool,
     deferred: bool,
 }
@@ -393,7 +398,6 @@ impl Decoder {
             sys: 0,
             dec: None,
             replay: 0,
-            fill: 0,
             done: false,
             deferred: false,
         })
@@ -415,11 +419,19 @@ impl Decoder {
     fn has(&self, id: usize) -> bool {
         self.seen[id / 64] >> (id % 64) & 1 != 0
     }
-    /// Pushes a row into the solver. A full row pool drops the row: a sender keeps
+    /// Pushes a repair row into the solver. A full row pool drops the row: a sender keeps
     /// repairing while a deferred solve is pending, and K + [`DECODER_EXTRA_ROWS`] rows
     /// are as many as a solve can use.
     fn feed(dec: &mut w3::Decoder, id: u32, data: &[u8]) -> Result<(), PushError> {
         match dec.push_packet_deferred(id, data) {
+            Ok(_) | Err(w3::Error::PoolFull) => Ok(()),
+            Err(e) => Err(Self::map(e)),
+        }
+    }
+    /// Registers systematic block `id`, already at its home in `out`, as a row (a full
+    /// pool drops it, as [`Self::feed`]).
+    fn register(dec: &mut w3::Decoder, id: u32) -> Result<(), PushError> {
+        match dec.push_in_place(id) {
             Ok(_) | Err(w3::Error::PoolFull) => Ok(()),
             Err(e) => Err(Self::map(e)),
         }
@@ -455,9 +467,12 @@ impl Decoder {
             let held = self.done || self.has(i);
             let at = &mut self.out[i * self.s..i * self.s + data.len()];
             if held {
-                // A duplicate (or a block after completion) must match what is held.
+                // A duplicate (or a block after completion) must match what is held. It is
+                // never rewritten: a pending in-place solve may be reading it.
                 return if at[..] == *data { Ok(if self.done { Push::Done } else { Push::NeedMore }) } else { Err(PushError::BadBlock) };
             }
+            // Not held: no solve reads this home (a pending one at most writes it, with
+            // the same bytes), so the block goes home now even mid-solve.
             at.copy_from_slice(data);
             self.seen[i / 64] |= 1 << (i % 64);
             self.sys += 1;
@@ -469,7 +484,8 @@ impl Decoder {
             }
             if i < self.replay {
                 if let Some(dec) = &mut self.dec {
-                    Self::feed(dec, id, data)?;
+                    // A solve already running does not take it; a later attempt does.
+                    Self::register(dec, id)?;
                 }
             }
         } else {
@@ -491,36 +507,26 @@ impl Decoder {
     /// True while [`Self::run`] has work to do without new blocks.
     pub fn pending(&self) -> bool {
         match &self.dec {
-            Some(d) if !self.done => self.replay < self.k || d.solve_pending() || d.is_decoded(),
+            Some(d) if !self.done => self.replay < self.k || d.solve_pending(),
             _ => false,
         }
     }
-    /// Advances replay, solve and recovery, one bounded step per budget step.
+    /// Advances registration and the in-place solve, one bounded step per budget step.
     pub fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<Push, PushError> {
-        let rows = (COPY_STEP_BYTES / self.s).max(1);
         while self.pending() && budget.take() {
             let dec = self.dec.as_mut().expect("solver");
             if self.replay < self.k {
-                let to = self.k.min(self.replay + rows);
+                let to = self.k.min(self.replay + REGISTER_STEP_IDS);
                 for i in self.replay..to {
                     if self.seen[i / 64] >> (i % 64) & 1 != 0 {
-                        let l = Self::block_len(self.len, self.s, i as u32);
-                        Self::feed(dec, i as u32, &self.out[i * self.s..i * self.s + l])?;
+                        Self::register(dec, i as u32)?;
                     }
                 }
                 self.replay = to;
-            } else if dec.solve_pending() {
-                dec.run_solve(&mut crate::wirehair::EncodeBudget::steps(1)).map_err(Self::map)?;
             } else {
-                let to = self.k.min(self.fill + rows);
-                for i in self.fill..to {
-                    if self.seen[i / 64] >> (i % 64) & 1 == 0 {
-                        let l = Self::block_len(self.len, self.s, i as u32);
-                        dec.recover_block(i as u32, &mut self.out[i * self.s..i * self.s + l]).map_err(Self::map)?;
-                    }
-                }
-                self.fill = to;
-                if to == self.k {
+                let st = dec.run_solve_in_place(&mut self.out, &mut crate::wirehair::EncodeBudget::steps(1)).map_err(Self::map)?;
+                if st == w3::DecodeStatus::Decoded {
+                    // Every missing block is at its home in `out`.
                     self.dec = None;
                     self.done = true;
                 }
@@ -871,6 +877,74 @@ mod tests {
         assert!(dec.recover_into(&mut out));
         assert!(out == msg[..], "len={len} s={s}");
         used
+    }
+
+    /// Pocket loss: drop ids in a few short windows at about 0.3 inside, none outside.
+    fn pocket_lost(k: usize, windows: &[(usize, usize)], seed: u64) -> Vec<bool> {
+        let mut lost = vec![false; k];
+        let mut x = seed | 1;
+        for &(at, n) in windows {
+            for l in &mut lost[at..(at + n).min(k)] {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *l = x % 10 < 3;
+            }
+        }
+        lost
+    }
+
+    /// The deferred in-place solve keeps `out` stable: a late systematic block during
+    /// the solve goes home (as w3's `decoder_in_place_late_systematic`), a duplicate is
+    /// only compared, a conflicting duplicate is refused without touching `out`.
+    #[test]
+    fn deferred_in_place_late_and_duplicate_blocks() {
+        let (len, s) = (2 << 20, 1408);
+        let msg = message(len, 77);
+        let (enc, _) = encoder(&msg, 0, len, s);
+        let k = block_count(len, s).unwrap();
+        let lost = pocket_lost(k, &[(100, 36), (900, 32)], 9);
+        let missing: Vec<usize> = (0..k).filter(|&i| lost[i]).collect();
+        assert!(missing.len() >= 4, "{missing:?}");
+        let late = missing[1];
+        let mut dec = Decoder::new(len, s).unwrap();
+        dec.set_deferred(true);
+        let mut buf = vec![0u8; s];
+        for i in (0..k).filter(|&i| !lost[i]) {
+            let n = enc.block_into(i as u32, &mut buf).unwrap();
+            assert_eq!(dec.add(i as u32, &buf[..n]), Ok(Push::NeedMore));
+        }
+        for r in 0..missing.len() as u32 + 2 {
+            let n = enc.block_into(k as u32 + r, &mut buf).unwrap();
+            assert_eq!(dec.add(k as u32 + r, &buf[..n]), Ok(Push::NeedMore));
+        }
+        // Registration, then the first solve steps.
+        let mut steps = 0;
+        while dec.replay < dec.k || steps < 3 {
+            assert_eq!(dec.run(&mut EncodeBudget::steps(1)), Ok(Push::NeedMore));
+            steps += 1;
+        }
+        assert!(dec.pending() && dec.dec.as_ref().unwrap().solve_pending());
+        let n = enc.block_into(late as u32, &mut buf).unwrap();
+        assert_eq!(dec.add(late as u32, &buf[..n]), Ok(Push::NeedMore));
+        let held = 5usize;
+        let n = enc.block_into(held as u32, &mut buf).unwrap();
+        assert_eq!(dec.add(held as u32, &buf[..n]), Ok(Push::NeedMore));
+        buf[7] ^= 1;
+        assert_eq!(dec.add(held as u32, &buf[..n]), Err(PushError::BadBlock));
+        assert_eq!(dec.out[held * s..held * s + n], msg[held * s..held * s + n]);
+        loop {
+            steps += 1;
+            assert!(steps < 100_000);
+            match dec.run(&mut EncodeBudget::steps(1)) {
+                Ok(Push::Done) => break,
+                Ok(Push::NeedMore) => assert!(dec.pending()),
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let mut out = vec![0u8; len];
+        assert!(dec.recover_into(&mut out));
+        assert!(out == msg[..]);
     }
 
     #[test]
