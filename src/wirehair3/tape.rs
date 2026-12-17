@@ -117,6 +117,27 @@ impl Tape {
         self.ops[at] = (self.ops[at] & 15) | (n as u32) << 4;
     }
 
+    /// `dst = first ^ XOR of the cols kept by `keep`` (branch-free filter).
+    pub fn set_filtered(&mut self, dst: u32, first: Option<u32>, cols: &[u32], keep: impl Fn(u32) -> bool) {
+        let at = self.ops.len();
+        self.ops.push(OP_SET);
+        self.ops.push(dst);
+        if let Some(f) = first {
+            self.ops.push(f);
+        }
+        let k0 = self.ops.len();
+        self.ops.resize(k0 + cols.len(), 0);
+        let buf = &mut self.ops[k0..];
+        let mut k = 0;
+        for &c in cols {
+            buf[k] = c;
+            k += keep(c) as usize;
+        }
+        self.ops.truncate(k0 + k);
+        let n = self.ops.len() - at - 2;
+        self.ops[at] = OP_SET | (n as u32) << 4;
+    }
+
     /// `dst ^= x * src` (each 8-byte lane in GF(2^64)).
     pub fn mulx_xor(&mut self, dst: u32, src: u32) {
         self.head(OP_MULX_XOR, dst, 1);

@@ -1313,18 +1313,15 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
 /// (`skip_inactive`) the inactive columns count as zero.
 #[inline]
 fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool) {
-    let at = tape.begin(false, v as u32);
-    if r < mrx {
-        tape.push_src(ws.row_pos[r]);
+    let first = if r < mrx { Some(ws.row_pos[r]) } else { None };
+    let cols = &ws.row_cols[ws.row_off[r] as usize..ws.row_off[r + 1] as usize];
+    let v = v as u32;
+    if skip_inactive {
+        let cs = &ws.col_state[..];
+        tape.set_filtered(v, first, cols, |c| c != v && cs[c as usize] != INACTIVE);
+    } else {
+        tape.set_filtered(v, first, cols, |c| c != v);
     }
-    for idx in ws.row_off[r]..ws.row_off[r + 1] {
-        let c = ws.row_cols[idx as usize];
-        if c as usize == v || (skip_inactive && ws.col_state[c as usize] == INACTIVE) {
-            continue;
-        }
-        tape.push_src(c);
-    }
-    tape.end_srcs(at);
 }
 
 /// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit
