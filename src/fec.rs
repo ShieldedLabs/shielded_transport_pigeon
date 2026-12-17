@@ -591,16 +591,7 @@ pub mod fec {
                 }
                 return match pq.add(id, data) {
                     Ok(crate::fec_pq::Push::NeedMore) => Ok(DecodeStatus::NeedMore),
-                    Ok(crate::fec_pq::Push::Done) => {
-                        let mut out = vec![0u8; self.layout.len];
-                        if !pq.recover_into(&mut out) {
-                            return Err(DecodeError::Failed(-1));
-                        }
-                        self.output = out;
-                        self.pq = None;
-                        self.remaining = 0;
-                        Ok(DecodeStatus::Done)
-                    }
+                    Ok(crate::fec_pq::Push::Done) => self.pq_finish(),
                     Err(crate::fec_pq::PushError::BadBlock) => Err(DecodeError::BadBlock),
                     Err(crate::fec_pq::PushError::Failed) => Err(DecodeError::Failed(-1)),
                 };
@@ -632,6 +623,38 @@ pub mod fec {
         pub fn recover(&mut self) -> Option<Vec<u8>> {
             (self.remaining == 0).then(|| std::mem::take(&mut self.output))
         }
+        fn pq_finish(&mut self) -> Result<DecodeStatus, DecodeError> {
+            let out = self.pq.as_mut().and_then(|pq| pq.take()).ok_or(DecodeError::Failed(-1))?;
+            if out.len() != self.layout.len {
+                return Err(DecodeError::Failed(-1));
+            }
+            self.output = out;
+            self.pq = None;
+            self.remaining = 0;
+            Ok(DecodeStatus::Done)
+        }
+        /// PQ: leave solver work of large units to [`Self::run`] (the pump's decode service).
+        pub fn set_deferred(&mut self) {
+            if let Some(pq) = &mut self.pq {
+                pq.set_deferred(true);
+            }
+        }
+        /// True while [`Self::run`] has work without new blocks.
+        pub fn pending(&self) -> bool {
+            self.remaining != 0 && self.pq.as_ref().is_some_and(|pq| pq.pending())
+        }
+        /// Advances deferred PQ solver work within `budget`.
+        pub fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus, DecodeError> {
+            let Some(pq) = &mut self.pq else {
+                return Ok(if self.remaining == 0 { DecodeStatus::Done } else { DecodeStatus::NeedMore });
+            };
+            match pq.run(budget) {
+                Ok(crate::fec_pq::Push::NeedMore) => Ok(DecodeStatus::NeedMore),
+                Ok(crate::fec_pq::Push::Done) => self.pq_finish(),
+                Err(crate::fec_pq::PushError::BadBlock) => Err(DecodeError::BadBlock),
+                Err(crate::fec_pq::PushError::Failed) => Err(DecodeError::Failed(-1)),
+            }
+        }
     }
 
     // Only the bounded wire-unit worker uses this representation. Its existing full
@@ -662,7 +685,23 @@ pub mod fec {
                     remaining: layout.k,
                 })
             } else {
-                MessageDecoder::with_layout(layout).map(Self::Native)
+                let mut d = MessageDecoder::with_layout(layout)?;
+                // PQ solver work runs in bounded steps on the pump's decode service.
+                d.set_deferred();
+                Some(Self::Native(d))
+            }
+        }
+        /// True while [`Self::run`] has work without new blocks.
+        pub(crate) fn pending(&self) -> bool {
+            matches!(self, Self::Native(d) if d.pending())
+        }
+        /// Advances deferred decode work within `budget`.
+        pub(crate) fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus, DecodeError> {
+            match self {
+                Self::Native(d) => d.run(budget),
+                Self::Originals { remaining: 0, .. } => Ok(DecodeStatus::Done),
+                Self::Originals { .. } => Ok(DecodeStatus::NeedMore),
+                Self::Failed => Err(DecodeError::Failed(-1)),
             }
         }
         pub(crate) fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {

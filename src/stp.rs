@@ -2114,6 +2114,11 @@ impl FecEncoderState {
 /// first, then parked/suspended/retained units, then the next segment's encoder. A large
 /// encode (2 MiB: ~2 ms here) is spread over several ticks while source symbols go out.
 const FEC_ENCODE_SLICE_NS: u64 = 400_000;
+/// Bytes of a PQ unit one segment-flush step copies into its root (about 100 us).
+const PQ_FLUSH_STEP_BYTES: usize = 2 << 20;
+/// Deferred FEC decode work (PQ replay/solve/recovery) one pump pass runs: the pump's
+/// longest decode step is this plus one bounded solver step (about 200 us at K = 60000).
+const FEC_DECODE_SLICE_NS: u64 = 250_000;
 /// The encoder of the next segment of a segmented message, built while the current segment
 /// is sending. It is a prediction of what `start_segment` will cut: used only if the range
 /// and width match exactly, otherwise dropped.
@@ -8612,6 +8617,10 @@ pub struct ReassemblySlot {
     /// The root's units are PQ units (`FecSegment::valid_pq`), set on admission.
     segment_pq: bool,
     last_segment_ns: u64,
+    /// PQ roots: bytes of the next joinable part already copied into `buf`'s spare
+    /// capacity, as (buf address, part offset, bytes), so a 32 MiB unit joins in
+    /// [`PQ_FLUSH_STEP_BYTES`] steps ([`Self::segment_flush_pending`]).
+    segment_copied: Option<(usize, u32, usize)>,
 }
 impl ReassemblySlot {
     pub fn new() -> Self {
@@ -8626,7 +8635,15 @@ impl ReassemblySlot {
             segment_extents: Vec::new(),
             segment_pq: false,
             last_segment_ns: 0,
+            segment_copied: None,
         }
+    }
+    /// A PQ root with a joinable part left to copy by [`Self::flush_contiguous_segment`]
+    /// (the pump's flush service).
+    fn segment_flush_pending(&self) -> bool {
+        self.segment_pq
+            && !self.completed
+            && self.segment_parts.as_ref().is_some_and(|p| p.next_len(self.buf.len()).is_some())
     }
     pub fn bytes_received(&self) -> u64 {
         self.segment_parts.as_ref().map_or_else(
@@ -8856,6 +8873,7 @@ impl ReassemblySlot {
         let parts = self.segment_parts.as_mut()?;
         let reservation = self.reservation.as_mut()?;
         let mut bytes: usize = parts.part_capacity;
+        let mut step_left = PQ_FLUSH_STEP_BYTES;
         while let Some(next_len) = parts.next_len(self.buf.len()) {
             if self.buf.is_empty() {
                 let part = parts.pop_next();
@@ -8874,9 +8892,38 @@ impl ReassemblySlot {
                     };
                     self.buf.reserve_exact(capacity - self.buf.len());
                 }
-                let part = parts.pop_next();
-                self.buf.extend_from_slice(&part);
-                bytes -= part.capacity();
+                if self.segment_pq {
+                    // PQ units are up to 32 MiB: copy in bounded steps into the spare
+                    // capacity; `buf.len()` advances only once the whole part is in.
+                    let at = (self.buf.as_ptr() as usize, self.buf.len() as u32);
+                    let mut copied = match self.segment_copied {
+                        Some((p, o, c)) if (p, o) == at => c,
+                        _ => 0,
+                    };
+                    let part = &parts.last().expect("joinable part").1;
+                    let to = next_len.min(copied + step_left);
+                    let spare = &mut self.buf.spare_capacity_mut()[copied..to];
+                    for (d, s) in spare.iter_mut().zip(&part[copied..to]) {
+                        d.write(*s);
+                    }
+                    step_left -= to - copied;
+                    copied = to;
+                    if copied < next_len {
+                        self.segment_copied = Some((at.0, at.1, copied));
+                        return None;
+                    }
+                    self.segment_copied = None;
+                    let part = parts.pop_next();
+                    // SAFETY: `spare_capacity_mut()[..next_len]` was written above, in this
+                    // or earlier calls at the same buffer address and length (checked by
+                    // `segment_copied`); `end <= capacity` was ensured above.
+                    unsafe { self.buf.set_len(end) };
+                    bytes -= part.capacity();
+                } else {
+                    let part = parts.pop_next();
+                    self.buf.extend_from_slice(&part);
+                    bytes -= part.capacity();
+                }
             }
             reservation.shrink(metadata + self.buf.capacity() + bytes);
         }
@@ -9228,6 +9275,8 @@ struct FecDecodeJob {
     rx: std::sync::mpsc::Receiver<(u32, Vec<u8>)>,
     decoder: crate::fec::WorkerDecoder,
     reservation: Option<crate::receive_memory::Reservation>,
+    /// The unit's package id (its completion's).
+    package_id: u64,
     _guard: FecWorkerGuard,
 }
 struct FecWorkerGuard(
@@ -9322,6 +9371,7 @@ fn fec_receive_block_waking(
                 rx,
                 decoder,
                 reservation: Some(reservation),
+                package_id,
                 _guard: guard,
             });
             slot.state = FecRecvState::Worker {
@@ -9440,31 +9490,74 @@ fn fec_receive_block_waking(
             }
             if let Some(active) = job {
                 if let Ok((id, block)) = active.rx.try_recv() {
-                    match active.decoder.add(id, &block) {
-                        Ok(DecodeStatus::Done) => {
-                            if let Some(message) = active.decoder.recover() {
-                                let reservation = active.reservation.take().unwrap();
-                                let _ = done_tx.send(FecCompletion {
-                                    connection_key,
-                                    package_id,
-                                    message,
-                                    reservation,
-                                    decoder_generation: generation.clone(),
-                                    connection_generation: budget.clone(),
-                                });
-                            }
-                            *job = None;
-                        }
-                        Err(DecodeError::Failed(_)) => {
-                            *job = None;
-                        }
-                        _ => {}
-                    }
+                    let r = active.decoder.add(id, &block);
+                    fec_job_result(job, r, generation, connection_key, package_id, done_tx, budget);
                 }
             }
             None
         }
         _ => None,
+    }
+}
+/// Completes or drops a worker-slot decode job after `add` or `run` returned `r`.
+fn fec_job_result(
+    job: &mut Option<Box<FecDecodeJob>>,
+    r: Result<crate::fec::DecodeStatus, crate::fec::DecodeError>,
+    generation: &std::sync::Arc<()>,
+    connection_key: ConnectionKey,
+    package_id: u64,
+    done_tx: &std::sync::mpsc::Sender<FecCompletion>,
+    budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
+) {
+    use crate::fec::*;
+    let Some(active) = job else { return };
+    match r {
+        Ok(DecodeStatus::Done) => {
+            if let Some(message) = active.decoder.recover() {
+                let reservation = active.reservation.take().unwrap();
+                let _ = done_tx.send(FecCompletion {
+                    connection_key,
+                    package_id,
+                    message,
+                    reservation,
+                    decoder_generation: generation.clone(),
+                    connection_generation: budget.clone(),
+                });
+            }
+            *job = None;
+        }
+        Err(DecodeError::Failed(_)) => {
+            *job = None;
+        }
+        _ => {}
+    }
+}
+impl FecRecvSlot {
+    /// A worker slot whose decoder has deferred work (PQ replay, solve, recovery) that
+    /// needs no new blocks: the pump's decode service advances it.
+    fn decode_pending(&self) -> bool {
+        matches!(&self.state, FecRecvState::Worker { job: Some(j), .. } if j.decoder.pending())
+    }
+    /// Advances deferred decode work within `work`; a finished unit is sent on `done_tx`
+    /// like a block-completed one. True while work remains.
+    fn decode_service(
+        &mut self,
+        connection_key: ConnectionKey,
+        done_tx: &std::sync::mpsc::Sender<FecCompletion>,
+        budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
+        work: &mut crate::wirehair::EncodeBudget,
+    ) -> bool {
+        let FecRecvState::Worker { job, generation, .. } = &mut self.state else {
+            return false;
+        };
+        let Some(active) = job else { return false };
+        let package_id = active.package_id;
+        if !active.decoder.pending() {
+            return false;
+        }
+        let r = active.decoder.run(work);
+        fec_job_result(job, r, generation, connection_key, package_id, done_tx, budget);
+        self.decode_pending()
     }
 }
 // Largest unreliable message a receiver reassembles; a peer sending a bigger one is disconnected. u32 lengths and
@@ -10134,6 +10227,10 @@ pub(crate) fn new_reference_pump_with_options(
         let mut packet_memory_send = new_packet_memory();
         let mut receive_queue = ReceiveQueue::default();
         let (mut fec_done_tx, mut fec_done_rx) = std::sync::mpsc::channel::<FecCompletion>();
+        // Connections with deferred FEC decode work (FecRecvSlot::decode_pending).
+        let mut fec_decode_due: Vec<ConnectionKey> = Vec::new();
+        // PQ segment roots with a joinable unit still being copied in (segment_flush_pending).
+        let mut segment_flush_due: Vec<(ConnectionKey, u64)> = Vec::new();
         let fec_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut fec_sweep_ns = 0;
         let authenticated_peer_liveness = true;
@@ -12109,7 +12206,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             let dropped_before = existing_connection.unreliable_fec
                                                 [slot_idx]
                                                 .ingress_dropped;
-                                            if let Some((message, mut _reservation)) =
+                                            let fec_result =
                                                 fec_receive_block_waking(
                                                     &mut existing_connection.unreliable_fec
                                                         [slot_idx],
@@ -12124,7 +12221,14 @@ pub(crate) fn new_reference_pump_with_options(
                                                     &fec_workers,
                                                     &existing_connection.receive_budget,
                                                     Some(thread_inner.wake.clone()),
-                                                )
+                                                );
+                                            if existing_connection.unreliable_fec[slot_idx]
+                                                .decode_pending()
+                                                && !fec_decode_due.contains(&connection_key)
+                                            {
+                                                fec_decode_due.push(connection_key);
+                                            }
+                                            if let Some((message, mut _reservation)) = fec_result
                                             {
                                                 let completed = if let Some(segment) = segment {
                                                     let Some(root_idx) =
@@ -12145,13 +12249,17 @@ pub(crate) fn new_reference_pump_with_options(
                                                         continue;
                                                     };
                                                     _reservation.shrink(message.capacity());
-                                                    existing_connection.unreliable_reassembly
-                                                        [root_idx]
-                                                        .finish_segment(
-                                                            segment,
-                                                            message,
-                                                            _reservation,
-                                                        )
+                                                    let root = &mut existing_connection
+                                                        .unreliable_reassembly[root_idx];
+                                                    let done =
+                                                        root.finish_segment(segment, message, _reservation);
+                                                    if root.segment_flush_pending()
+                                                        && !segment_flush_due
+                                                            .contains(&(connection_key, segment.root))
+                                                    {
+                                                        segment_flush_due.push((connection_key, segment.root));
+                                                    }
+                                                    done
                                                 } else {
                                                     Some((message, _reservation))
                                                 };
@@ -12491,6 +12599,91 @@ pub(crate) fn new_reference_pump_with_options(
                     if budget.expired() {
                         return Some(std::time::Instant::now());
                     }
+                    // Deferred FEC decode work (PQ solves) in a bounded slice per pass, so no
+                    // unit's solve stalls the receive path; completions are drained just below.
+                    if !fec_decode_due.is_empty() {
+                        let mut work = crate::wirehair::EncodeBudget::until(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_nanos(FEC_DECODE_SLICE_NS),
+                        );
+                        let mut i = 0;
+                        while i < fec_decode_due.len() {
+                            let key = fec_decode_due[i];
+                            let mut more = false;
+                            if let Some(conn) = connections_map.get_mut(&key) {
+                                for slot in conn.unreliable_fec.iter_mut() {
+                                    if slot.decode_pending() {
+                                        more |= slot.decode_service(
+                                            key,
+                                            &fec_done_tx,
+                                            &conn.receive_budget,
+                                            &mut work,
+                                        );
+                                    }
+                                }
+                            }
+                            if more {
+                                i += 1;
+                            } else {
+                                fec_decode_due.swap_remove(i);
+                            }
+                        }
+                        budget.progressed();
+                        if !fec_decode_due.is_empty() {
+                            should_sleep = false;
+                        }
+                    }
+                    // PQ units join their root in bounded copy steps (IK joins at once).
+                    if !segment_flush_due.is_empty() {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_nanos(FEC_DECODE_SLICE_NS);
+                        let mut i = 0;
+                        while i < segment_flush_due.len() {
+                            let (key, root) = segment_flush_due[i];
+                            let mut more = false;
+                            if let Some(conn) = connections_map.get_mut(&key) {
+                                if let Some(idx) = conn.receive_index.get(root) {
+                                    let slot = &mut conn.unreliable_reassembly[idx];
+                                    while slot.package_id == root
+                                        && slot.segment_flush_pending()
+                                        && std::time::Instant::now() < deadline
+                                    {
+                                        if let Some((message, reservation)) =
+                                            slot.flush_contiguous_segment()
+                                        {
+                                            pump_idle.wake(&key);
+                                            if let ConnectionState::Connected(c) =
+                                                &mut conn.connection_state
+                                            {
+                                                c.stats.rx_messages_completed += 1;
+                                            }
+                                            if thread_inner.is_reference() {
+                                                receive_queue.push_reserved(
+                                                    key,
+                                                    message,
+                                                    MAX_RECV_QUEUE_BYTES,
+                                                    Some(reservation),
+                                                );
+                                            } else {
+                                                ring_state.message(&thread_inner, key, message);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    more = slot.package_id == root && slot.segment_flush_pending();
+                                }
+                            }
+                            if more {
+                                i += 1;
+                            } else {
+                                segment_flush_due.swap_remove(i);
+                            }
+                        }
+                        budget.progressed();
+                        if !segment_flush_due.is_empty() {
+                            should_sleep = false;
+                        }
+                    }
                     while !budget.checkpoint() {
                         let Ok(completion) = fec_done_rx.try_recv() else {
                             break;
@@ -12519,11 +12712,14 @@ pub(crate) fn new_reference_pump_with_options(
                                     continue;
                                 };
                                 _reservation.shrink(message.capacity());
-                                conn.unreliable_reassembly[root_idx].finish_segment(
-                                    segment,
-                                    message,
-                                    _reservation,
-                                )
+                                let root = &mut conn.unreliable_reassembly[root_idx];
+                                let done = root.finish_segment(segment, message, _reservation);
+                                if root.segment_flush_pending()
+                                    && !segment_flush_due.contains(&(key, segment.root))
+                                {
+                                    segment_flush_due.push((key, segment.root));
+                                }
+                                done
                             } else {
                                 Some((message, _reservation))
                             };
@@ -15507,6 +15703,87 @@ mod tests {
             }
         }
         done
+    }
+    /// A PQ root joins each 32 MiB unit in bounded copy steps, out-of-order units
+    /// included, and delivers the exact message.
+    #[test]
+    fn pq_segments_join_in_bounded_steps() {
+        let process = crate::receive_memory::ReceiveMemoryBudget::new(1 << 30);
+        let budget =
+            crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&process, 1 << 29);
+        let cap = crate::fec_pq::UNIT_CAP;
+        let total = 2 * cap + 5_000_017;
+        let message: Vec<u8> = (0..total as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut root = ReassemblySlot::new();
+        let s = 8192;
+        let mut steps = 0;
+        let mut out = None;
+        for off in [cap, 0, 2 * cap] {
+            let len = (total - off).min(cap);
+            let segment = FecSegment { root: 9, total: total as u32, offset: off as u32 };
+            let layout = crate::fec::MessageLayout::new_pq(len, s).unwrap();
+            assert!(root.admit_segment(segment, layout, 0, s, 1, &budget));
+            let r = budget.reserve(len).unwrap();
+            let done = root.finish_segment(segment, message[off..off + len].to_vec(), r);
+            assert!(done.is_none(), "a 32 MiB unit is not joined in one call");
+            while root.segment_flush_pending() {
+                steps += 1;
+                if let Some((m, _r)) = root.flush_contiguous_segment() {
+                    out = Some(m);
+                }
+            }
+        }
+        let out = out.expect("delivered");
+        assert!(out == message);
+        // Unit 0 is moved in; units 1 and 2 are copied, PQ_FLUSH_STEP_BYTES per call, the
+        // first step of each inside `finish_segment`: 15 + 2 service steps.
+        assert_eq!(PQ_FLUSH_STEP_BYTES, 2 << 20);
+        assert_eq!(steps, 17);
+    }
+    /// A PQ worker unit: all K source blocks complete it with no solve; a loss pocket
+    /// leaves the solve to the pump's decode service, in bounded steps, bit-exact.
+    #[test]
+    fn pq_worker_unit_solves_on_the_decode_service() {
+        use crate::wirehair3 as w3;
+        let process = crate::receive_memory::ReceiveMemoryBudget::new(1 << 30);
+        let budget =
+            crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(&process, 1 << 28);
+        let (s, k) = (576usize, 2000u32);
+        let len = k as usize * s - 100;
+        let message: Vec<u8> = (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        let desc = w3::Descriptor::new_pq(len as u64, s as u32).unwrap();
+        let enc = w3::Encoder::new(desc, &message).unwrap();
+        let key = ConnectionKey { ip: std::net::Ipv6Addr::LOCALHOST, port: 1, key_15_bits: 0 };
+        let workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pkt = vec![0u8; s];
+        // The last case sends far more repairs than DECODER_EXTRA_ROWS before the
+        // service runs (a sender keeps repairing while the solve is deferred).
+        for (pocket, surplus) in [(0..0u32, 0u32), (700..760, 4), (100..200, 300)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut slot = FecRecvSlot::default();
+            let lost = pocket.len() as u32;
+            let mut inline = None;
+            for id in (k..k + lost + surplus).chain((0..k).filter(|i| !pocket.contains(i))) {
+                let n = enc.emit_packet_into(id, &mut pkt).unwrap();
+                if let Some((m, _r)) = fec_receive_block_waking(
+                    &mut slot, key, 7, len, s, true, id, &pkt[..n], &tx, &workers, &budget, None,
+                ) {
+                    inline = Some(m);
+                }
+            }
+            assert!(inline.is_none(), "a {k}-block unit is a worker unit");
+            assert!(matches!(slot.state, FecRecvState::Worker { .. }));
+            let mut steps = 0;
+            while slot.decode_service(key, &tx, &budget, &mut crate::wirehair::EncodeBudget::steps(1)) {
+                steps += 1;
+                assert!(steps < 100_000);
+            }
+            assert!(!slot.decode_pending());
+            assert_eq!(steps > 10, lost > 0, "only the pocket needs service steps ({steps})");
+            let done = rx.try_recv().expect("unit completed");
+            assert_eq!(done.package_id, 7);
+            assert!(done.message == message, "bit-exact output");
+        }
     }
     #[test]
     fn idle_units_are_kept_by_the_sweep_until_the_backstop() {
