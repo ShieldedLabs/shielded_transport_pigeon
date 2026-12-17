@@ -315,23 +315,60 @@ pub enum PushError {
     /// The unit cannot be decoded any more.
     Failed,
 }
-/// A PQ decoder for one unit (single-threaded; decode workers run one per unit).
+/// Units whose solve is at most this many bytes of rows (`K * S`) are decoded inside
+/// [`Decoder::add`] even when deferred: about 130 us on an Apple M core.
+pub const INLINE_SOLVE_BYTES: usize = 256 << 10;
+/// Bytes of rows one [`Decoder::run`] step replays into the solver or recovers.
+const COPY_STEP_BYTES: usize = 512 << 10;
+
+/// A PQ decoder for one unit, owned by the pump.
+///
+/// Systematic blocks are written straight into the output, so a unit whose K source
+/// blocks all arrive needs no solve (like the IK `Originals` path). The Wirehair V3
+/// solver is created on the first repair block; the systematic blocks are then replayed
+/// into it, the solve runs, and only the missing blocks are recovered into the output.
+/// A deferred decoder ([`Self::set_deferred`]) does that work in bounded steps through
+/// [`Self::run`]; otherwise [`Self::add`] finishes it before returning.
 pub struct Decoder {
     len: usize,
     s: usize,
     k: usize,
+    out: Vec<u8>,
+    /// Systematic blocks present in `out` (bitset).
+    seen: Vec<u64>,
+    sys: usize,
     dec: Option<w3::Decoder>,
-    single: Option<Vec<u8>>,
+    /// Systematic ids below this were replayed into `dec`.
+    replay: usize,
+    /// After the solve: blocks below this are recovered into `out`.
+    fill: usize,
+    done: bool,
+    deferred: bool,
 }
 impl Decoder {
     pub fn new(len: usize, s: usize) -> Option<Self> {
         let k = block_count(len, s)?;
-        let dec = if k == 1 {
-            None
-        } else {
-            Some(w3::Decoder::new(w3::Descriptor::new_pq(len as u64, s as u32).ok()?, DECODER_EXTRA_ROWS).ok()?)
-        };
-        Some(Self { len, s, k, dec, single: None })
+        if k > 1 {
+            w3::Descriptor::new_pq(len as u64, s as u32).ok()?;
+        }
+        Some(Self {
+            len,
+            s,
+            k,
+            out: Vec::new(),
+            seen: vec![0; k.div_ceil(64)],
+            sys: 0,
+            dec: None,
+            replay: 0,
+            fill: 0,
+            done: false,
+            deferred: false,
+        })
+    }
+    /// Leave solver work to [`Self::run`] (unless the unit is at most
+    /// [`INLINE_SOLVE_BYTES`]).
+    pub fn set_deferred(&mut self, deferred: bool) {
+        self.deferred = deferred;
     }
     /// Length of block `id`.
     pub fn block_len(len: usize, s: usize, id: u32) -> usize {
@@ -342,51 +379,127 @@ impl Decoder {
             len - (k - 1) * s
         }
     }
+    fn has(&self, id: usize) -> bool {
+        self.seen[id / 64] >> (id % 64) & 1 != 0
+    }
+    fn map(e: w3::Error) -> PushError {
+        match e {
+            w3::Error::PoolFull | w3::Error::InvalidSize | w3::Error::BadSeed | w3::Error::UnsupportedProfile | w3::Error::NotReady => {
+                PushError::Failed
+            }
+            _ => PushError::BadBlock,
+        }
+    }
     pub fn add(&mut self, id: u32, data: &[u8]) -> Result<Push, PushError> {
         if data.len() != Self::block_len(self.len, self.s, id) {
             return Err(PushError::BadBlock);
         }
-        let Some(dec) = &mut self.dec else {
+        if self.k == 1 {
             if id != 0 && data[self.len..].iter().any(|&b| b != 0) {
                 return Err(PushError::BadBlock);
             }
-            match &self.single {
-                Some(have) if have[..] != data[..self.len] => return Err(PushError::BadBlock),
-                Some(_) => {}
-                None => self.single = Some(data[..self.len].to_vec()),
+            if self.done {
+                return if self.out[..] == data[..self.len] { Ok(Push::Done) } else { Err(PushError::BadBlock) };
             }
-            return Ok(Push::Done);
-        };
-        if dec.is_decoded() {
+            self.out = data[..self.len].to_vec();
+            self.done = true;
             return Ok(Push::Done);
         }
-        match dec.push_packet(id, data) {
-            Ok(w3::DecodeStatus::Decoded) => Ok(Push::Done),
-            Ok(w3::DecodeStatus::NeedMore) => Ok(Push::NeedMore),
-            Err(w3::Error::PoolFull) => Err(PushError::Failed),
-            Err(w3::Error::InvalidSize | w3::Error::BadSeed | w3::Error::UnsupportedProfile) => Err(PushError::Failed),
-            Err(_) => Err(PushError::BadBlock),
+        if self.out.is_empty() {
+            self.out = vec![0u8; self.len];
+        }
+        let i = id as usize;
+        if i < self.k {
+            let held = self.done || self.has(i);
+            let at = &mut self.out[i * self.s..i * self.s + data.len()];
+            if held {
+                // A duplicate (or a block after completion) must match what is held.
+                return if at[..] == *data { Ok(if self.done { Push::Done } else { Push::NeedMore }) } else { Err(PushError::BadBlock) };
+            }
+            at.copy_from_slice(data);
+            self.seen[i / 64] |= 1 << (i % 64);
+            self.sys += 1;
+            if self.sys == self.k {
+                // Every source block arrived: nothing to solve.
+                self.dec = None;
+                self.done = true;
+                return Ok(Push::Done);
+            }
+            if i < self.replay {
+                if let Some(dec) = &mut self.dec {
+                    dec.push_packet_deferred(id, data).map_err(Self::map)?;
+                }
+            }
+        } else {
+            if self.done {
+                return Ok(Push::Done);
+            }
+            if self.dec.is_none() {
+                let desc = w3::Descriptor::new_pq(self.len as u64, self.s as u32).map_err(|_| PushError::Failed)?;
+                self.dec = Some(w3::Decoder::new_deferred(desc, DECODER_EXTRA_ROWS).map_err(|_| PushError::Failed)?);
+                self.replay = 0;
+            }
+            self.dec.as_mut().expect("solver").push_packet_deferred(id, data).map_err(Self::map)?;
+        }
+        if !self.deferred || self.k * self.s <= INLINE_SOLVE_BYTES {
+            return self.run(&mut crate::wirehair::EncodeBudget::unlimited());
+        }
+        Ok(if self.done { Push::Done } else { Push::NeedMore })
+    }
+    /// True while [`Self::run`] has work to do without new blocks.
+    pub fn pending(&self) -> bool {
+        match &self.dec {
+            Some(d) if !self.done => self.replay < self.k || d.solve_pending() || d.is_decoded(),
+            _ => false,
         }
     }
-    pub fn is_done(&self) -> bool {
-        match &self.dec {
-            Some(d) => d.is_decoded(),
-            None => self.single.is_some(),
+    /// Advances replay, solve and recovery, one bounded step per budget step.
+    pub fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<Push, PushError> {
+        let rows = (COPY_STEP_BYTES / self.s).max(1);
+        while self.pending() && budget.take() {
+            let dec = self.dec.as_mut().expect("solver");
+            if self.replay < self.k {
+                let to = self.k.min(self.replay + rows);
+                for i in self.replay..to {
+                    if self.seen[i / 64] >> (i % 64) & 1 != 0 {
+                        let l = Self::block_len(self.len, self.s, i as u32);
+                        dec.push_packet_deferred(i as u32, &self.out[i * self.s..i * self.s + l]).map_err(Self::map)?;
+                    }
+                }
+                self.replay = to;
+            } else if dec.solve_pending() {
+                dec.run_solve(&mut crate::wirehair::EncodeBudget::steps(1)).map_err(Self::map)?;
+            } else {
+                let to = self.k.min(self.fill + rows);
+                for i in self.fill..to {
+                    if self.seen[i / 64] >> (i % 64) & 1 == 0 {
+                        let l = Self::block_len(self.len, self.s, i as u32);
+                        dec.recover_block(i as u32, &mut self.out[i * self.s..i * self.s + l]).map_err(Self::map)?;
+                    }
+                }
+                self.fill = to;
+                if to == self.k {
+                    self.dec = None;
+                    self.done = true;
+                }
+            }
         }
+        Ok(if self.done { Push::Done } else { Push::NeedMore })
+    }
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+    /// The decoded unit (`len` bytes), once done; the decoder is spent after.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        self.done.then(|| std::mem::take(&mut self.out))
     }
     /// Writes the decoded unit into `out` (`len` bytes).
     pub fn recover_into(&self, out: &mut [u8]) -> bool {
-        if out.len() != self.len {
+        if out.len() != self.len || !self.done || self.out.len() != self.len {
             return false;
         }
-        match (&self.dec, &self.single) {
-            (Some(d), _) => d.is_decoded() && d.recover_into(out).is_ok(),
-            (None, Some(v)) => {
-                out.copy_from_slice(v);
-                true
-            }
-            _ => false,
-        }
+        out.copy_from_slice(&self.out);
+        true
     }
     pub fn k(&self) -> usize {
         self.k
