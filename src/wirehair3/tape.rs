@@ -25,6 +25,7 @@ const OP_MULX_XOR: u32 = 2;
 const OP_XTIME_XOR: u32 = 3;
 const OP_MUL: u32 = 4;
 const OP_LOAD: u32 = 5;
+const OP_SETF: u32 = 6;
 
 /// A recorded sequence of strip operations.
 #[derive(Default, Clone)]
@@ -74,6 +75,14 @@ impl Tape {
     pub fn set(&mut self, dst: u32, srcs: &[u32]) {
         self.head(OP_SET, dst, srcs.len());
         self.ops.extend_from_slice(srcs);
+    }
+
+    /// Turns the `set` begun at `at` into one that also XORs the result into
+    /// the three slots `fan` (pass-1 tag buckets).
+    pub fn end_srcs_fan(&mut self, at: usize, fan: [u32; 3]) {
+        let n = self.ops.len() - at - 2;
+        self.ops[at] = OP_SETF | (n as u32) << 4;
+        self.ops.extend_from_slice(&fan);
     }
 
     /// `dst ^= XOR of srcs`.
@@ -141,8 +150,8 @@ impl Tape {
     pub fn advance(&self, mut pos: usize, words: usize) -> usize {
         let end = (pos + words).min(self.ops.len());
         while pos < end {
-            let n = (self.ops[pos] >> 4) as usize;
-            pos += 2 + n;
+            let w = self.ops[pos];
+            pos += 2 + (w >> 4) as usize + if w & 15 == OP_SETF { 3 } else { 0 };
         }
         pos
     }
@@ -203,6 +212,23 @@ pub fn exec<const G: usize>(t: &Tape, k: &KernelTable, rows: &[&[u8]], strip: us
         let srcs = &ops[pos + 2..pos + 2 + n];
         pos += 2 + n;
         match w & 15 {
+            OP_SETF => {
+                let mut a: [Blk; G] = [[0u64; 8]; G];
+                for &s in srcs {
+                    let b: [Blk; G] = load(buf, rows, off, s);
+                    for j in 0..G {
+                        xor_blk(&mut a[j], &b[j]);
+                    }
+                }
+                buf[dst * G..dst * G + G].copy_from_slice(&a);
+                for &f in &ops[pos..pos + 3] {
+                    let f = f as usize * G;
+                    for j in 0..G {
+                        xor_blk(&mut buf[f + j], &a[j]);
+                    }
+                }
+                pos += 3;
+            }
             OP_SET | OP_ACC => {
                 let mut a: [Blk; G] = if w & 15 == OP_ACC { load(buf, rows, off, dst as u32) } else { [[0u64; 8]; G] };
                 for &s in srcs {

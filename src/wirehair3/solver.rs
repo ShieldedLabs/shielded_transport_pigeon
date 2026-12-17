@@ -62,7 +62,7 @@ pub struct Workspace {
     heavy_b: Vec<u64>,
     gj: gj::GjWs,
     bucket_bits: Vec<u64>,
-    bucket_list: Vec<Vec<u32>>,
+    bucket_used: Vec<bool>,
     tmp_cols: Vec<u16>,
     row0: u32,
     /// Phase timestamps of the last plan (profiling).
@@ -293,28 +293,34 @@ fn plan_inner(
     let m = pm.tag_m as usize;
     let nb = 3 * m;
     let use_buckets = ws.order.len() > nb;
-    for i in 0..ws.order.len() {
-        let (v, r) = ws.order[i];
-        record_peel(tape, ws, mrx, v as usize, r as usize, true);
-    }
     tape.marks.clear();
-    tape.marks.push(tape.len());
     let bucket0 = tape.alloc(nb);
     if use_buckets {
-        ws.bucket_list.clear();
-        ws.bucket_list.resize(nb, Vec::new());
+        ws.bucket_used.clear();
+        ws.bucket_used.resize(nb, false);
         for &(v, _) in &ws.order {
             let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
             for (axis, &t) in tc.iter().enumerate() {
-                ws.bucket_list[axis * m + t as usize].push(v);
+                ws.bucket_used[axis * m + t as usize] = true;
             }
         }
         for b in 0..nb {
-            if !ws.bucket_list[b].is_empty() {
-                tape.set(bucket0 + b as u32, &ws.bucket_list[b]);
+            if ws.bucket_used[b] {
+                tape.set(bucket0 + b as u32, &[]);
             }
         }
     }
+    for i in 0..ws.order.len() {
+        let (v, r) = ws.order[i];
+        let fan = if use_buckets {
+            let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
+            Some([bucket0 + tc[0] as u32, bucket0 + (m as u32 + tc[1] as u32), bucket0 + (2 * m as u32 + tc[2] as u32)])
+        } else {
+            None
+        };
+        record_peel(tape, ws, mrx, v as usize, r as usize, true, fan);
+    }
+    tape.marks.push(tape.len());
 
     ws.prof.push(("Residual", std::time::Instant::now()));
     // ---- Residual binary rows.
@@ -448,7 +454,7 @@ fn plan_inner(
             }
         } else {
             for b in 0..nb {
-                if !ws.bucket_list[b].is_empty() {
+                if ws.bucket_used[b] {
                     let t = g.pre.tag_r[b];
                     let mk = if part_b { t.b } else { t.a };
                     if mk >> r & 1 != 0 {
@@ -524,7 +530,7 @@ fn plan_inner(
     // ---- Data pass 2: final peeled values.
     for i in 0..ws.order.len() {
         let (v, r) = ws.order[i];
-        record_peel(tape, ws, mrx, v as usize, r as usize, false);
+        record_peel(tape, ws, mrx, v as usize, r as usize, false, None);
     }
     Ok(())
 }
@@ -813,7 +819,7 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
 /// Records `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`; in pass 1
 /// (`skip_inactive`) the inactive columns count as zero.
 #[inline]
-fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool) {
+fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool, fan: Option<[u32; 3]>) {
     let at = tape.begin(false, v as u32);
     if r < mrx {
         tape.push_src(ws.row0 + r as u32);
@@ -825,7 +831,10 @@ fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, 
         }
         tape.push_src(c);
     }
-    tape.end_srcs(at);
+    match fan {
+        Some(f) => tape.end_srcs_fan(at, f),
+        None => tape.end_srcs(at),
+    }
 }
 
 /// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit
