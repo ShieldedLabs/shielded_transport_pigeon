@@ -30,10 +30,16 @@ fn pockets(seed: u64) -> Loss {
     Loss::new(Pockets::new(&DATA_POCKETS, DATA_Q, seed), Pockets::new(&ACK_POCKETS, ACK_Q, seed + 1))
 }
 
-/// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages while `loss` is set on the relay.
-/// Below TU 627 every PQ symbol goes out as a piece train. Returns the relay's record of the loss phase.
+/// How far below the target TU the TU may sit when the loss phase starts.
+const TU_SLACK: u64 = 8;
+
+/// Lowers a connected PQ pair to `tu` bytes of UDP payload on a path without a bottleneck, then delivers messages
+/// while `loss` is set on the relay and `cfg`'s bottleneck (if any) is switched on. Below TU 627 every PQ symbol goes
+/// out as a piece train. Returns the relay's record of the loss phase.
 fn at_tu(tu: u64, cfg: RelayCfg, loss: Loss, sizes: &[usize]) -> Loss {
-    let mut pair = Pair::new(cfg, 1500, 4 << 20);
+    // The bottleneck starts with the loss phase: congestion during the lowering would push the TU below `tu`.
+    let bottleneck = (cfg.rate_bps, cfg.queue_bytes);
+    let mut pair = Pair::new(RelayCfg { rate_bps: 0.0, queue_bytes: 0, ..cfg }, 1500, 4 << 20);
     pair.wait_connected();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut i = 0;
@@ -52,11 +58,25 @@ fn at_tu(tu: u64, cfg: RelayCfg, loss: Loss, sizes: &[usize]) -> Loss {
         assert!(Instant::now() < deadline, "never lowered to TU {tu}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let lowered = pair.tx_stats().udp_payload_tu;
+    // The lowering can undershoot (to 175 from 512); upward TU probing on the lossless path climbs back to the
+    // clamp. Keep traffic flowing until the TU is within TU_SLACK bytes of `tu`, so the loss phase runs at `tu`.
+    // The message sent across the shrink was encoded at the old TU and may be lost; discard whatever arrived.
     std::thread::sleep(Duration::from_millis(500));
     while pair.rx.try_recv().is_some() {}
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut i = 1001;
+    while pair.tx_stats().udp_payload_tu + TU_SLACK < tu {
+        assert!(Instant::now() < deadline, "TU {} never climbed back to about {tu}", pair.tx_stats().udp_payload_tu);
+        let m = message(16 << 10, i);
+        pair.send(m.clone());
+        assert_eq!(pair.recv_data(Duration::from_secs(10)), m);
+        i += 1;
+    }
     let reached = pair.tx_stats().udp_payload_tu;
-    eprintln!("tu {tu}: lowered to {reached}");
-    *pair.relay.as_ref().unwrap().loss.lock().unwrap() = loss.start();
+    eprintln!("tu {tu}: lowered to {lowered}, at the loss start {reached}");
+    assert!(reached <= tu && reached + TU_SLACK >= tu, "TU {reached}, not about {tu}, at the loss start");
+    *pair.relay.as_ref().unwrap().loss.lock().unwrap() = loss.with_bottleneck(bottleneck.0, bottleneck.1).start();
     let s0 = pair.tx_stats();
     for (n, &len) in sizes.iter().enumerate() {
         let m = message(len, 2000 + n as u64);
@@ -66,6 +86,7 @@ fn at_tu(tu: u64, cfg: RelayCfg, loss: Loss, sizes: &[usize]) -> Loss {
         assert_eq!(pair.recv_data(timeout), m, "len {len} at TU {tu}");
     }
     let s1 = pair.tx_stats();
+    eprintln!("tu {tu}: TU at the end {}", s1.udp_payload_tu);
     let loss = std::mem::take(&mut *pair.relay.as_ref().unwrap().loss.lock().unwrap());
     pair.finish();
     eprintln!(
@@ -213,6 +234,9 @@ struct Loss {
     cross_next: u64,
     cross_sent: u64,
     cross_queue_drops: u64,
+    /// Bottleneck rate (0: none) and drop-tail queue for this phase.
+    rate_bps: f64,
+    queue_bytes: usize,
     /// Relay time of every forward STP datagram dropped at the full bottleneck queue.
     queue_drops: Vec<u64>,
 }
@@ -222,6 +246,10 @@ impl Loss {
     }
     fn with_cross(mut self, bursts: &[(u64, u64)], bps: f64) -> Self {
         (self.cross, self.cross_bps) = (bursts.to_vec(), bps);
+        self
+    }
+    fn with_bottleneck(mut self, rate_bps: f64, queue_bytes: usize) -> Self {
+        (self.rate_bps, self.queue_bytes) = (rate_bps, queue_bytes);
         self
     }
     /// Starts the phase on the relay clock.
@@ -310,7 +338,6 @@ fn relay_loop(
     mtu: Arc<AtomicUsize>,
     loss: Arc<Mutex<Loss>>,
 ) -> RelayOut {
-    let ns_per_byte = if cfg.rate_bps > 0.0 { 8e9 / cfg.rate_bps } else { 0.0 };
     let mut buf = vec![0u8; 65536];
     let mut inq: VecDeque<(u64, usize)> = VecDeque::new();
     let mut backlog = 0usize;
@@ -324,11 +351,17 @@ fn relay_loop(
         while inq.front().is_some_and(|p| p.0 <= t) {
             backlog -= inq.pop_front().unwrap().1;
         }
-        if cfg.rate_bps > 0.0 {
+        // The bottleneck of the current loss phase, if any.
+        let (rate_bps, queue_bytes) = {
+            let l = loss.lock().unwrap();
+            (l.rate_bps, l.queue_bytes)
+        };
+        let ns_per_byte = if rate_bps > 0.0 { 8e9 / rate_bps } else { 0.0 };
+        if rate_bps > 0.0 {
             // Cross traffic: virtual datagrams of another flow share the bottleneck queue and link.
             let mut l = loss.lock().unwrap();
             while l.cross_due(t) {
-                if backlog + CROSS_LEN > cfg.queue_bytes {
+                if backlog + CROSS_LEN > queue_bytes {
                     l.cross_queue_drops += 1;
                 } else {
                     link_free = link_free.max(t) + (CROSS_LEN as f64 * ns_per_byte) as u64;
@@ -351,7 +384,7 @@ fn relay_loop(
                             let mut l = loss.lock().unwrap();
                             if l.drops(0, len) {
                                 3
-                            } else if cfg.rate_bps > 0.0 && backlog + wire > cfg.queue_bytes {
+                            } else if rate_bps > 0.0 && backlog + wire > queue_bytes {
                                 l.queue_drops.push(t);
                                 1
                             } else {
@@ -362,7 +395,7 @@ fn relay_loop(
                         if fate != 0 {
                             continue;
                         }
-                        let fin = if cfg.rate_bps > 0.0 {
+                        let fin = if rate_bps > 0.0 {
                             let start = link_free.max(t);
                             let fin = start + (wire as f64 * ns_per_byte) as u64;
                             link_free = fin;
