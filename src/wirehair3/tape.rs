@@ -318,14 +318,19 @@ fn exec<const G: usize>(t: &Tape, k: &KernelTable, bufs: &mut Bufs<'_>, from: us
     }
 }
 
-/// Strips executed together (one tape pass per group). Each slot of a
-/// group is `GROUP` consecutive blocks, so every source fetch is
-/// `GROUP * 64` contiguous bytes.
+/// Strips executed together (one tape pass per group) for large systems.
+/// Each slot of a group is [`Layout::group`] consecutive blocks, so every
+/// source fetch is that many 64-byte blocks, contiguous.
 pub const GROUP: usize = 2;
-const _: () = assert!(GROUP >= 1 && GROUP <= 4);
+/// Group size for systems of at most [`GROUP_WIDE_SLOTS`] slots, whose
+/// working set stays in cache with wider groups.
+pub const GROUP_WIDE: usize = 4;
+/// See [`GROUP_WIDE`].
+pub const GROUP_WIDE_SLOTS: usize = 40000;
+const _: () = assert!(GROUP >= 1 && GROUP <= 4 && GROUP_WIDE >= 1 && GROUP_WIDE <= 4);
 
 /// Layout of a strip-major buffer for a block of `strips` strips: groups of
-/// [`GROUP`] strips (the last may be smaller), each `nslots` slots of
+/// [`Layout::group`] strips (the last may be smaller), each `nslots` slots of
 /// `group size` blocks.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
@@ -334,16 +339,22 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Strips per group (the last group may have fewer).
+    #[inline]
+    pub fn group(&self) -> usize {
+        if self.nslots <= GROUP_WIDE_SLOTS { GROUP_WIDE } else { GROUP }
+    }
     pub fn groups(&self) -> usize {
-        self.strips.div_ceil(GROUP)
+        self.strips.div_ceil(self.group())
     }
     /// Strips in group `g`.
     pub fn group_strips(&self, g: usize) -> usize {
-        GROUP.min(self.strips - g * GROUP)
+        let gr = self.group();
+        gr.min(self.strips - g * gr)
     }
     /// First block of group `g`.
     pub fn group_start(&self, g: usize) -> usize {
-        g * GROUP * self.nslots
+        g * self.group() * self.nslots
     }
     pub fn len(&self) -> usize {
         self.strips * self.nslots
@@ -354,8 +365,9 @@ impl Layout {
     /// Block index of (`slot`, `strip`).
     #[inline]
     pub fn at(&self, slot: usize, strip: usize) -> usize {
-        let g = strip / GROUP;
-        self.group_start(g) + slot * self.group_strips(g) + strip % GROUP
+        let gr = self.group();
+        let g = strip / gr;
+        self.group_start(g) + slot * self.group_strips(g) + strip % gr
     }
 }
 
@@ -375,7 +387,7 @@ pub fn extra_len(t: &Tape, lay: &Layout, g: usize) -> usize {
 /// written sequentially.
 pub fn stage_rows<R: RowSource + ?Sized>(t: &Tape, rows: &R, lay: &Layout, g: usize, stage: &mut [Blk], from: usize, to: usize) {
     let gs = lay.group_strips(g);
-    let off = g * GROUP * STRIP;
+    let off = g * lay.group() * STRIP;
     let order = &t.row_order;
     for p in from..to {
         if let Some(&r) = order.get(p + PF_ROWS) {
