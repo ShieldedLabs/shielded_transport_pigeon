@@ -80,7 +80,7 @@ fn wirehair3_vs_v1() {
         .unwrap_or_else(|_| vec![2, 16, 256, 1748, 16384, 60000]);
     let s: u32 = std::env::var("WH3_BENCH_S").map(|v| v.parse().unwrap()).unwrap_or(1216);
     println!("S={s} kernels={}  times in us; emit = one repair packet; decode = new + K packets (id 0 lost, one repair) + recover", super::kernels::select().name);
-    println!("{:>6} | {:>10} {:>8} {:>10} | {:>10} {:>8} {:>10} | {:>6}", "K", "v3 enc", "v3 emit", "v3 dec", "v1 enc", "v1 emit", "v1 dec", "inact");
+    println!("{:>6} | {:>10} {:>8} {:>10} {:>10} | {:>10} {:>8} {:>10} | {:>6}", "K", "v3 enc", "v3 emit", "v3 dec", "v3 dec-ip", "v1 enc", "v1 emit", "v1 dec", "inact");
     for &k in &ks {
         let len = k as usize * s as usize - 3;
         let msg: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8 ^ (i >> 9) as u8).collect();
@@ -99,7 +99,9 @@ fn wirehair3_vs_v1() {
             enc.emit_packet_into(id, &mut buf).unwrap();
             std::hint::black_box(&buf);
         });
-        let pkts: Vec<(u32, Vec<u8>)> = (1..k + 6)
+        // WH3_LOST: systematic packets 0..lost are lost (default 1), made up by repairs.
+        let lost: u32 = std::env::var("WH3_LOST").ok().and_then(|v| v.parse().ok()).unwrap_or(1).min(k);
+        let pkts: Vec<(u32, Vec<u8>)> = (lost..k + lost + 6)
             .map(|i| {
                 let n = enc.emit_packet_into(i, &mut buf).unwrap();
                 (i, buf[..n].to_vec())
@@ -107,8 +109,15 @@ fn wirehair3_vs_v1() {
             .collect();
         let mut out = vec![0u8; len];
         let mut inact = 0;
+        // WH3_REUSE: each decoder takes over the buffers of the one before
+        // (`Decoder::new_reusing`), as the C++ bench reuses its arena.
+        let reuse = std::env::var("WH3_REUSE").is_ok();
+        let mut held: Option<Decoder> = None;
         let dec_us = per_op_us(reps, || {
-            let mut dec = Decoder::new(desc, 0).unwrap();
+            let mut dec = match held.take() {
+                Some(p) => Decoder::new_reusing(desc, 0, p).unwrap(),
+                None => Decoder::new(desc, 0).unwrap(),
+            };
             let mut done = false;
             for (i, p) in &pkts {
                 if dec.push_packet(*i, p).unwrap() == DecodeStatus::Decoded {
@@ -119,8 +128,46 @@ fn wirehair3_vs_v1() {
             assert!(done);
             inact = dec.ws.last_inactive;
             dec.recover_into(&mut out).unwrap();
+            if reuse {
+                held = Some(dec);
+            }
         });
         assert!(out == msg);
+        // In place, as a transport would: each systematic packet is copied once to its
+        // home in the message buffer; the solve reads it there and fills in the rest.
+        let mut home = vec![0u8; len];
+        let inp_us = per_op_us(reps, || {
+            let mut dec = match held.take() {
+                Some(p) => Decoder::new_reusing(desc, 0, p).unwrap(),
+                None => Decoder::new(desc, 0).unwrap(),
+            };
+            let mut st = DecodeStatus::NeedMore;
+            for (i, p) in &pkts {
+                if *i < k {
+                    let at = *i as usize * s as usize;
+                    home[at..at + p.len()].copy_from_slice(p);
+                    dec.push_in_place(*i).unwrap();
+                } else {
+                    dec.push_packet_deferred(*i, p).unwrap();
+                }
+                if dec.received() >= k as usize {
+                    st = dec.solve_in_place(&mut home).unwrap();
+                    if st == DecodeStatus::Decoded {
+                        break;
+                    }
+                }
+            }
+            assert!(st == DecodeStatus::Decoded);
+            if reuse {
+                held = Some(dec);
+            }
+        });
+        drop(held);
+        assert!(home == msg);
+        if std::env::var("WH3_NO_V1").is_ok() {
+            println!("{k:>6} | {enc_us:>10.1} {emit_us:>8.2} {dec_us:>10.1} {inp_us:>10.1} | {inact:>6}");
+            continue;
+        }
 
         // V1.
         let arc = Arc::new(msg.clone());
@@ -153,7 +200,7 @@ fn wirehair3_vs_v1() {
             assert_eq!(dec.wirehair_recover(&mut out), wirehair::WirehairResult::Success);
         });
         println!(
-            "{k:>6} | {enc_us:>10.1} {emit_us:>8.2} {dec_us:>10.1} | {v1_enc_us:>10.1} {v1_emit_us:>8.2} {v1_dec_us:>10.1} | {inact:>6}"
+            "{k:>6} | {enc_us:>10.1} {emit_us:>8.2} {dec_us:>10.1} {inp_us:>10.1} | {v1_enc_us:>10.1} {v1_emit_us:>8.2} {v1_dec_us:>10.1} | {inact:>6}"
         );
     }
 }
@@ -383,10 +430,13 @@ fn tape_phases() {
         let msg: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
         let desc = Descriptor::new(len as u64, s as u32, 3).unwrap();
         let g = build_graph(&desc).unwrap();
-        let ids: Vec<u32> = (0..k).collect();
+        // WH3_LOST: the row ids of a decode that lost the first systematic packets
+        // (timing only: the row data is not that of those packets).
+        let lost: u32 = std::env::var("WH3_LOST").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(k);
+        let ids: Vec<u32> = (lost..k + lost + if lost > 0 { 2 } else { 0 }).collect();
         let mut ws = solver::Workspace::default();
         let kern = kernels::select();
-        let rows: Vec<&[u8]> = (0..k as usize).map(|i| &msg[i * s..(i + 1) * s]).collect();
+        let rows: Vec<&[u8]> = (0..ids.len()).map(|i| i % k as usize).map(|i| &msg[i * s..(i + 1) * s]).collect();
         let reps: usize = std::env::var("WH3_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
         if std::env::var("WH3_PLAN_ONLY").is_ok() {
             for _ in 0..reps {
@@ -521,4 +571,56 @@ fn support_speed() {
         best = best.min(t.elapsed().as_secs_f64() * 1e3);
     }
     println!("K={k}: sample_support_batch {best:.3} ms");
+}
+
+/// Micro: XOR of 6 random group blocks out of a chunk of `n` slots, by chunk size.
+#[test]
+#[ignore]
+fn micro_random_xor() {
+    use super::tape;
+    for g in [1usize, 2, 4] {
+        for n in [200usize, 500, 1000, 2000, 4000, 8000, 16000, 66000] {
+            let d = vec![[1u64; 8]; n * g];
+            let mut x = 88172645463325252u64;
+            let cols: Vec<u16> = (0..n * 6)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % n as u64) as u16
+                })
+                .collect();
+            let mut acc = [[0u64; 8]; tape::GROUP_MAX];
+            let mut sink = 0u64;
+            let reps = (40_000_000 / (n * 6 * g)).max(1);
+            let t = Instant::now();
+            for _ in 0..reps {
+                for c in cols.chunks_exact(6) {
+                    tape::sum_cols(&d, g, c, &mut acc);
+                    sink ^= acc[0][0];
+                }
+            }
+            let ns = t.elapsed().as_secs_f64() * 1e9 / (reps * n * 6 * g) as f64;
+            let mut res = vec![];
+            for (ahead, lines) in [(2usize, 1usize), (4, 1), (8, 1), (4, 2), (8, 2), (4, 4), (8, 4), (16, 4)] {
+                let t = Instant::now();
+                for _ in 0..reps {
+                    for (i, c) in cols.chunks_exact(6).enumerate() {
+                        if let Some(p) = cols.get((i + ahead) * 6..(i + ahead) * 6 + 6) {
+                            for &pc in p {
+                                let at = d.as_ptr().wrapping_add(pc as usize * g) as *const u8;
+                                for l in 0..lines.min(g) {
+                                    super::kernels::prefetch(at.wrapping_add(l * 64 * g / lines.min(g)));
+                                }
+                            }
+                        }
+                        tape::sum_cols(&d, g, c, &mut acc);
+                        sink ^= acc[0][0];
+                    }
+                }
+                res.push(format!("{ahead}/{lines}: {:.2}", t.elapsed().as_secs_f64() * 1e9 / (reps * n * 6 * g) as f64));
+            }
+            println!("G={g} n={n:>6} chunk {:>7} KB: {ns:.2} ns per 64B source; prefetch ahead/lines {} ({sink})", n * g * 64 / 1024, res.join(" "));
+        }
+    }
 }

@@ -835,6 +835,45 @@ impl RowSource for SlotRows<'_> {
     }
 }
 
+/// Decoder rows: copied packets in `slots`, in-place systematic blocks in the caller's message.
+struct MixedRows<'a> {
+    slots: &'a [u8],
+    sb: usize,
+    ids: &'a [u32],
+    ext: &'a [bool],
+    msg: &'a [u8],
+    /// Zero-padded final block, used when that block is in place and short.
+    last: &'a [u8],
+    /// Blocks of `msg` that are whole (`block_bytes` long).
+    whole: usize,
+}
+
+impl RowSource for MixedRows<'_> {
+    #[inline]
+    fn row(&self, i: usize) -> &[u8] {
+        if !self.ext[i] {
+            return &self.slots[i * self.sb..(i + 1) * self.sb];
+        }
+        let id = self.ids[i] as usize;
+        if id < self.whole { &self.msg[id * self.sb..(id + 1) * self.sb] } else { self.last }
+    }
+}
+
+/// Decoded blocks come from the kept intermediates (`strips`, or `d` in symbolic mode).
+const OUT_D: u8 = 0;
+/// Blocks that were missing are in `rec`, received ones in `slots`.
+const OUT_REC: u8 = 1;
+/// Every block is in the caller's message buffer ([`Decoder::run_solve_in_place`]).
+const OUT_IN_PLACE: u8 = 2;
+
+/// Missing blocks whose bytes one [`Decoder::run_solve`] step writes per strip group.
+pub const JOB_EMIT_BLOCKS: usize = 1024;
+/// Missing blocks ahead whose destination the emit loop prefetches.
+const EMIT_PREFETCH: usize = 12;
+/// Missing blocks ahead whose source columns the emit loop prefetches.
+const EMIT_SRC_AHEAD: usize = 2;
+
+
 /// Decoder.
 pub struct Decoder {
     desc: Descriptor,
@@ -860,6 +899,18 @@ pub struct Decoder {
     tried: usize,
     /// The precode graph still being built ([`Self::new_deferred`]).
     pre_job: Option<Box<prf::PrecodeJob>>,
+    /// Per row: its block is in the caller's message buffer ([`Self::push_in_place`]), not in `slots`.
+    row_ext: Vec<bool>,
+    /// Some row is in place: a solve needs the message buffer.
+    in_place: bool,
+    /// Where decoded blocks are (`OUT_*`).
+    out_mode: u8,
+    /// Systematic ids not received when the solve started, ascending.
+    miss: Vec<u32>,
+    /// Their recovered blocks (`OUT_REC`), `block_bytes` each.
+    rec: Vec<u8>,
+    /// Zero-padded copy of an in-place short final block.
+    last_pad: Vec<u8>,
 }
 
 /// A resumable [`Decoder`] solve over its first `rows` rows: the matrix-only plan in
@@ -873,6 +924,10 @@ struct SolveJob {
     group: usize,
     pos: usize,
     staged: usize,
+    /// Missing blocks written for the current group.
+    emitted: usize,
+    /// Rows whose copied systematic block went to the message (in-place finish).
+    copied: usize,
 }
 
 impl Decoder {
@@ -942,12 +997,15 @@ impl Decoder {
         let sb = desc.block_bytes as usize;
         let k = desc.block_count as usize;
         let cap = k + extra as usize;
-        let (mut ids, mut slots, mut sys_row, mut repair_rows, mut d, strips, ws) = match prev {
+        let (mut ids, mut slots, mut sys_row, mut repair_rows, mut d, strips, ws, mut row_ext, mut rec) = match prev {
             // Every row is fully written when inserted, so old slot contents need no clearing.
             // The solver workspace is not carried over: reusing it measured slower (K=60000: +5 ms).
-            Some(p) => (p.ids, p.slots, p.sys_row, p.repair_rows, p.d, p.strips, Workspace::default()),
-            None => (Vec::new(), Vec::new(), Vec::new(), std::collections::HashMap::new(), Vec::new(), tape::Strips::default(), Workspace::default()),
+            Some(p) => (p.ids, p.slots, p.sys_row, p.repair_rows, p.d, p.strips, Workspace::default(), p.row_ext, p.rec),
+            None => (Vec::new(), Vec::new(), Vec::new(), std::collections::HashMap::new(), Vec::new(), tape::Strips::default(), Workspace::default(), Vec::new(), Vec::new()),
         };
+        row_ext.clear();
+        row_ext.reserve(cap);
+        rec.clear();
         ids.clear();
         ids.reserve(cap);
         if slots.is_empty() {
@@ -978,6 +1036,12 @@ impl Decoder {
             job: None,
             tried: 0,
             pre_job,
+            row_ext,
+            in_place: false,
+            out_mode: OUT_D,
+            miss: Vec::new(),
+            rec,
+            last_pad: Vec::new(),
         })
     }
 
@@ -1014,7 +1078,8 @@ impl Decoder {
         if !self.insert(id, data)? {
             return Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
         }
-        if self.ids.len() < self.desc.block_count as usize {
+        // With in-place rows a solve needs the message buffer: see `solve_in_place`.
+        if self.ids.len() < self.desc.block_count as usize || self.in_place {
             return Ok(DecodeStatus::NeedMore);
         }
         // A blocking solve replaces any resumable one in progress (it would share `ws`).
@@ -1042,31 +1107,161 @@ impl Decoder {
     /// tape (like [`EncoderJob`]). The result is bit-identical to a blocking solve.
     /// `Decoded` once solved; `NeedMore` while unsolved (see [`Self::solve_pending`]).
     pub fn run_solve(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus> {
+        if self.in_place && !self.decoded {
+            return Err(Error::InvalidInput);
+        }
         while self.solve_pending() && budget.take() {
-            self.solve_step()?;
+            self.solve_step(None)?;
         }
         Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
 
-    fn solve_step(&mut self) -> Result<()> {
+    /// Registers systematic packet `id` (`id < K`) as received *in place*: the caller
+    /// keeps a message buffer ([`Descriptor::message_bytes`] long) and has stored the
+    /// packet at its home offset `id * block_bytes`. Nothing is copied. The block must
+    /// stay unchanged until the decoder reports `Decoded`. A decoder with in-place rows
+    /// solves only through [`Self::run_solve_in_place`] / [`Self::solve_in_place`], which
+    /// read those rows from the buffer and write every other block to its home offset;
+    /// repair packets (and systematic ones the caller did not store) still go through
+    /// [`Self::push_packet_deferred`]. An id that is already known is ignored (there is
+    /// no data to compare).
+    pub fn push_in_place(&mut self, id: u32) -> Result<DecodeStatus> {
+        if id >= self.desc.block_count {
+            return Err(Error::InvalidInput);
+        }
+        if self.decoded {
+            return Ok(DecodeStatus::Decoded);
+        }
+        if self.sys_row[id as usize] != 0 {
+            return Ok(DecodeStatus::NeedMore);
+        }
+        if self.ids.len() >= self.cap {
+            return Err(Error::PoolFull);
+        }
+        self.ids.push(id);
+        self.row_ext.push(true);
+        self.sys_row[id as usize] = self.ids.len() as u32;
+        self.sys_count += 1;
+        self.in_place = true;
+        Ok(DecodeStatus::NeedMore)
+    }
+
+    /// [`Self::run_solve`] for a decoder fed through [`Self::push_in_place`]: `msg` is the
+    /// caller's message buffer (exactly [`Descriptor::message_bytes`]). In-place rows are
+    /// read from it; while the data tape runs, every block that was not in place is
+    /// written to its home offset, so on `Decoded` the buffer holds the whole message and
+    /// nothing is left to recover or copy. The decoder keeps no decoded data of its own:
+    /// [`Self::recover_block`] and [`Self::recover_into`] return `NotReady` afterwards.
+    /// Pass the same buffer to every call of one solve.
+    pub fn run_solve_in_place(&mut self, msg: &mut [u8], budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus> {
+        if msg.len() as u64 != self.desc.message_bytes {
+            return Err(Error::InvalidSize);
+        }
+        while self.solve_pending() && budget.take() {
+            self.solve_step(Some(&mut *msg))?;
+        }
+        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+    }
+
+    /// Blocking [`Self::run_solve_in_place`]: with at least K rows, one whole solve
+    /// attempt now (`NeedMore` when the rows do not determine the message yet).
+    pub fn solve_in_place(&mut self, msg: &mut [u8]) -> Result<DecodeStatus> {
+        if msg.len() as u64 != self.desc.message_bytes {
+            return Err(Error::InvalidSize);
+        }
+        if self.decoded {
+            return Ok(DecodeStatus::Decoded);
+        }
+        if self.ids.len() < self.desc.block_count as usize {
+            return Ok(DecodeStatus::NeedMore);
+        }
+        self.job = None;
+        self.build_step(&mut { i64::MAX })?;
+        self.solve_step(Some(&mut *msg))?;
+        while self.job.is_some() {
+            self.solve_step(Some(&mut *msg))?;
+        }
+        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+    }
+
+    /// The row source of a solve: `msg` is the in-place message buffer, if any.
+    fn mixed_rows<'a>(&'a self, msg: &'a [u8]) -> MixedRows<'a> {
+        let sb = self.desc.block_bytes as usize;
+        MixedRows { slots: &self.slots, sb, ids: &self.ids, ext: &self.row_ext, msg, last: &self.last_pad, whole: msg.len() / sb }
+    }
+
+    /// Zero-padded copy of a short final block that is in place.
+    fn pad_last(&mut self, msg: &[u8]) {
+        let sb = self.desc.block_bytes as usize;
+        let k = self.desc.block_count as usize;
+        let len = self.desc.final_block_bytes() as usize;
+        let ext = self.sys_row[k - 1].checked_sub(1).is_some_and(|r| self.row_ext[r as usize]);
+        if ext && len < sb {
+            self.last_pad.clear();
+            self.last_pad.extend_from_slice(&msg[(k - 1) * sb..]);
+            self.last_pad.resize(sb, 0);
+        }
+    }
+
+    /// After a symbolic in-place solve: every block that is not in place goes to `msg`.
+    fn finish_sym_in_place(&mut self, msg: &mut [u8]) -> Result<()> {
+        let sb = self.desc.block_bytes as usize;
+        self.pad_last(msg);
+        let mut tmp = vec![0u8; sb];
+        let mut cv = [0u8; SYM_MAX_LANES_DEC * 8];
+        let sbc = sym_bytes(self.sym_lanes);
+        for id in 0..self.desc.block_count {
+            let len = self.desc.packet_bytes(id) as usize;
+            let home = id as usize * sb;
+            match self.sys_row[id as usize].checked_sub(1) {
+                Some(r) if self.row_ext[r as usize] => {}
+                Some(r) => msg[home..home + len].copy_from_slice(&self.row(r as usize)[..len]),
+                None => {
+                    let rows = self.mixed_rows(msg);
+                    emit_from_coef(&self.graph, self.kern, &self.d, sbc, self.sym_lanes, &rows, id, &mut cv[..sbc], &mut tmp)?;
+                    msg[home..home + len].copy_from_slice(&tmp[..len]);
+                }
+            }
+        }
+        self.out_mode = OUT_IN_PLACE;
+        Ok(())
+    }
+
+    /// One bounded step of the pending solve. `msg` is the in-place message buffer
+    /// ([`Self::run_solve_in_place`]); without it the recovered blocks go to `rec`.
+    ///
+    /// The plan is made for the missing systematic blocks only
+    /// ([`solver::PlanJob::with_outputs`]) and the intermediate blocks are not kept:
+    /// every strip group runs in the same chunk, then its bytes of the missing blocks
+    /// are written out.
+    fn solve_step(&mut self, mut msg: Option<&mut [u8]>) -> Result<()> {
         if self.pre_job.is_some() {
             self.build_step(&mut { PLAN_STEP_UNITS })?;
             return Ok(());
         }
         let sb = self.desc.block_bytes as usize;
-        let Some(job) = &mut self.job else {
+        let k = self.desc.block_count as usize;
+        if self.job.is_none() {
             let lanes = self.ids.len();
             if lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb {
                 // Symbolic mode: a single small solve.
                 self.tried = lanes;
                 self.try_decode(None)?;
+                if let (true, Some(msg)) = (self.decoded, msg) {
+                    self.finish_sym_in_place(msg)?;
+                }
                 return Ok(());
             }
-            self.job = Some(Box::new(SolveJob { rows: lanes, plan: solver::PlanJob::default(), planned: false, scratch: Vec::new(), group: 0, pos: 0, staged: 0 }));
+            self.miss.clear();
+            self.miss.extend((0..k as u32).filter(|&i| self.sys_row[i as usize] == 0));
+            let plan = solver::PlanJob::with_outputs(self.miss.clone());
+            self.job = Some(Box::new(SolveJob { rows: lanes, plan, planned: false, scratch: Vec::new(), group: 0, pos: 0, staged: 0, emitted: 0, copied: 0 }));
             return Ok(());
-        };
+        }
         let n = self.graph.pm.n as usize;
-        if !job.planned {
+        let nmiss = self.miss.len();
+        if !self.job.as_ref().is_some_and(|j| j.planned) {
+            let job = self.job.as_mut().expect("job");
             let mut units = PLAN_STEP_UNITS;
             match job.plan.step(&self.graph, &self.ids[..job.rows], &mut self.ws, &mut units) {
                 None => {}
@@ -1074,9 +1269,22 @@ impl Decoder {
                     job.planned = true;
                     let lay = tape::Layout { nslots: n, strips: sb / tape::STRIP };
                     self.strips.lay = Some(lay);
-                    // Grown (zeroed) by the data steps; keeps a reused decoder's capacity.
+                    // One group chunk, reused by every group; grown (zeroed) by the data steps.
                     self.strips.blocks.clear();
-                    self.strips.blocks.reserve(n * lay.strips);
+                    self.strips.blocks.reserve(n * lay.group());
+                    self.rec.clear();
+                    match &msg {
+                        Some(m) => self.pad_last(m),
+                        // Fresh zeroed memory comes lazily from the OS; a reused buffer is
+                        // cleared in bounded slices by the data steps.
+                        None if self.rec.capacity() < nmiss * sb => self.rec = vec![0u8; nmiss * sb],
+                        None => {}
+                    }
+                    if nmiss == 0 {
+                        // Nothing to recover: the plan's verdict is all that was needed.
+                        let job = self.job.as_mut().expect("job");
+                        job.group = lay.groups();
+                    }
                 }
                 Some(Err(e)) => {
                     self.tried = job.rows;
@@ -1088,15 +1296,46 @@ impl Decoder {
             }
             return Ok(());
         }
-        let t = &self.ws.tape;
         let lay = self.strips.lay.expect("solve layout");
+        let job = self.job.as_mut().expect("job");
+        if job.group == lay.groups() {
+            // Systematic blocks that were copied into slots go home too.
+            if let Some(m) = &mut msg {
+                let mut room = JOB_STEP_WORDS * tape::STRIP / 2;
+                while job.copied < job.rows && room > 0 {
+                    let r = job.copied;
+                    job.copied += 1;
+                    let id = self.ids[r];
+                    if !self.row_ext[r] && (id as usize) < k {
+                        let len = self.desc.packet_bytes(id) as usize;
+                        let home = id as usize * sb;
+                        m[home..home + len].copy_from_slice(&self.slots[r * sb..r * sb + len]);
+                        room = room.saturating_sub(len);
+                    }
+                }
+                if job.copied < job.rows {
+                    return Ok(());
+                }
+            }
+            self.out_mode = if msg.is_some() { OUT_IN_PLACE } else { OUT_REC };
+            self.job = None;
+            self.sym_lanes = 0;
+            self.decoded = true;
+            return Ok(());
+        }
+        let t = &self.ws.tape;
         let g = job.group;
         let gs = lay.group_strips(g);
-        let (d0, d1) = (lay.group_start(g), lay.group_start(g) + n * gs);
         // Fresh memory is zero-filled (first touch) in bounded slices.
-        if self.strips.blocks.len() < d1 {
-            let to = d1.min(self.strips.blocks.len() + JOB_STEP_WORDS);
+        let chunk = n * lay.group();
+        if self.strips.blocks.len() < chunk {
+            let to = chunk.min(self.strips.blocks.len() + JOB_STEP_WORDS);
             self.strips.blocks.resize(to, [0u64; 8]);
+            return Ok(());
+        }
+        if msg.is_none() && self.rec.len() < nmiss * sb {
+            let to = (nmiss * sb).min(self.rec.len() + JOB_STEP_WORDS * tape::STRIP);
+            self.rec.resize(to, 0);
             return Ok(());
         }
         let (sl, xl) = (tape::stage_len(t, &lay, g), tape::extra_len(t, &lay, g));
@@ -1105,28 +1344,78 @@ impl Decoder {
             job.scratch.resize(to, [0u64; 8]);
             return Ok(());
         }
-        let rows = SlotRows { data: &self.slots, sb };
         let (stage, x) = job.scratch.split_at_mut(sl);
         let nst = t.row_order.len();
         if job.staged < nst {
             let to = nst.min(job.staged + JOB_STAGE_ROWS);
+            let rows = MixedRows { slots: &self.slots, sb, ids: &self.ids, ext: &self.row_ext, msg: msg.as_deref().unwrap_or(&[]), last: &self.last_pad, whole: self.desc.message_bytes as usize / sb };
             tape::stage_rows(t, &rows, &lay, g, stage, job.staged, to);
             job.staged = to;
             return Ok(());
         }
-        let end = t.advance(job.pos, JOB_STEP_WORDS);
-        tape::exec_group(t, self.kern, &lay, g, stage, &mut self.strips.blocks[d0..d1], &mut x[..xl], job.pos, end);
-        job.pos = end;
-        if end == t.len() {
-            job.group += 1;
-            job.pos = 0;
-            job.staged = 0;
-            if job.group == lay.groups() {
-                self.job = None;
-                self.sym_lanes = 0;
-                self.decoded = true;
+        let d = &mut self.strips.blocks[..n * gs];
+        if job.pos < t.len() {
+            let end = t.advance(job.pos, JOB_STEP_WORDS);
+            tape::exec_group(t, self.kern, &lay, g, stage, d, &mut x[..xl], job.pos, end);
+            job.pos = end;
+            return Ok(());
+        }
+        // This group's bytes of the missing blocks.
+        if job.emitted < nmiss {
+            let to = nmiss.min(job.emitted + JOB_EMIT_BLOCKS);
+            let off = g * lay.group() * tape::STRIP;
+            let sd = self.graph.pm.rule.max_supp_deg as usize;
+            for i in job.emitted..to {
+                // The destinations are cold and far apart: fetch them a few blocks ahead.
+                if let Some(&ahead) = self.miss.get(i + EMIT_PREFETCH) {
+                    let at = match &msg {
+                        Some(m) => m.as_ptr().wrapping_add(ahead as usize * sb + off),
+                        None => self.rec.as_ptr().wrapping_add((i + EMIT_PREFETCH) * sb + off),
+                    };
+                    for j in 0..gs {
+                        kernels::prefetch(at.wrapping_add(j * tape::STRIP));
+                    }
+                }
+                let id = self.miss[i];
+                let plen = self.desc.packet_bytes(id) as usize;
+                if off >= plen {
+                    continue;
+                }
+                let len = (gs * tape::STRIP).min(plen - off);
+                let dst = match &mut msg {
+                    Some(m) => &mut m[id as usize * sb + off..][..len],
+                    None => &mut self.rec[i * sb + off..][..len],
+                };
+                if t.nout != 0 {
+                    let s = (t.out0 as usize - t.ndata + i) * gs;
+                    tape::put_blocks(dst, &x[s..s + gs]);
+                } else {
+                    let mut acc = [[0u64; 8]; tape::GROUP_MAX];
+                    // Its sources are spread over the whole chunk: fetch the ones of a later block.
+                    if let Some(cs) = self.ws.out_cols.get((i + EMIT_SRC_AHEAD) * sd..(i + EMIT_SRC_AHEAD + 1) * sd) {
+                        for &c in cs {
+                            if c != prf::SENTINEL16 {
+                                let at = d.as_ptr().wrapping_add(c as usize * gs) as *const u8;
+                                kernels::prefetch(at);
+                                if gs > 2 {
+                                    kernels::prefetch(at.wrapping_add(2 * tape::STRIP));
+                                }
+                            }
+                        }
+                    }
+                    tape::sum_cols(d, gs, &self.ws.out_cols[i * sd..(i + 1) * sd], &mut acc);
+                    tape::put_blocks(dst, &acc[..gs]);
+                }
+            }
+            job.emitted = to;
+            if to < nmiss {
+                return Ok(());
             }
         }
+        job.group += 1;
+        job.pos = 0;
+        job.staged = 0;
+        job.emitted = 0;
         Ok(())
     }
 
@@ -1143,8 +1432,13 @@ impl Decoder {
         if out.len() < len {
             return Err(Error::BufferTooSmall);
         }
+        if self.out_mode == OUT_IN_PLACE {
+            return Err(Error::NotReady);
+        }
         if let Some(r) = self.sys_row[id as usize].checked_sub(1) {
             out[..len].copy_from_slice(&self.row(r as usize)[..len]);
+        } else if self.out_mode == OUT_REC {
+            out[..len].copy_from_slice(&self.recovered(id)[..len]);
         } else if out.len() >= sb {
             self.emit_decoded(id, &mut out[..sb])?;
         } else {
@@ -1165,10 +1459,17 @@ impl Decoder {
         let sb = self.desc.block_bytes as usize;
         let k = self.desc.block_count;
         if self.decoded {
-            if id < k {
+            if id < k && self.out_mode == OUT_D {
                 let mut tmp = vec![0u8; sb];
                 self.emit_decoded(id, &mut tmp)?;
                 return if tmp[..len] == *data { Ok(false) } else { Err(Error::DuplicateConflict) };
+            }
+            if id < k && self.out_mode == OUT_REC {
+                let have = match self.sys_row[id as usize].checked_sub(1) {
+                    Some(r) => self.row(r as usize),
+                    None => self.recovered(id),
+                };
+                return if have[..len] == *data { Ok(false) } else { Err(Error::DuplicateConflict) };
             }
             return Ok(false);
         }
@@ -1178,6 +1479,10 @@ impl Decoder {
             self.repair_rows.get(&id).copied()
         };
         if let Some(r) = prev {
+            // An in-place row's data is the caller's: nothing here to compare with.
+            if self.row_ext[r as usize] {
+                return Ok(false);
+            }
             return if self.row(r as usize)[..len] == *data { Ok(false) } else { Err(Error::DuplicateConflict) };
         }
         if self.ids.len() >= self.cap {
@@ -1185,6 +1490,7 @@ impl Decoder {
         }
         let r = self.ids.len();
         self.ids.push(id);
+        self.row_ext.push(false);
         let slot = &mut self.slots[r * sb..(r + 1) * sb];
         slot[..len].copy_from_slice(data);
         slot[len..].fill(0);
@@ -1201,6 +1507,15 @@ impl Decoder {
         let sb = self.desc.block_bytes as usize;
         let lanes = self.ids.len();
         let sym = lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb;
+        if !sym && par.is_none() {
+            // The resumable solve, run to its end: it recovers only the missing blocks.
+            self.job = None;
+            self.solve_step(None)?;
+            while self.job.is_some() {
+                self.solve_step(None)?;
+            }
+            return Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
+        }
         let n = self.graph.pm.n as usize;
         let r = if sym {
             // Symbolic mode needs only n coefficient vectors.
@@ -1219,6 +1534,7 @@ impl Decoder {
         match r {
             Ok(()) => {
                 self.sym_lanes = if sym { lanes } else { 0 };
+                self.out_mode = OUT_D;
                 self.decoded = true;
                 Ok(DecodeStatus::Decoded)
             }
@@ -1236,6 +1552,9 @@ impl Decoder {
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
+        if self.out_mode == OUT_IN_PLACE {
+            return Err(Error::NotReady);
+        }
         let sb = self.desc.block_bytes as usize;
         let k = self.desc.block_count as usize;
         let mut tmp = vec![0u8; sb];
@@ -1244,6 +1563,8 @@ impl Decoder {
             let dst = &mut out[i * sb..i * sb + len];
             if let Some(r) = self.sys_row[i].checked_sub(1) {
                 dst.copy_from_slice(&self.row(r as usize)[..len]);
+            } else if self.out_mode == OUT_REC {
+                dst.copy_from_slice(&self.recovered(i as u32)[..len]);
             } else if i + 1 < k {
                 self.emit_decoded(i as u32, dst)?;
             } else {
@@ -1252,6 +1573,13 @@ impl Decoder {
             }
         }
         Ok(())
+    }
+
+    /// The recovered block of `id`, which was missing when the solve started (`OUT_REC`).
+    fn recovered(&self, id: u32) -> &[u8] {
+        let sb = self.desc.block_bytes as usize;
+        let i = self.miss.binary_search(&id).expect("missing block");
+        &self.rec[i * sb..(i + 1) * sb]
     }
 
     /// Forms block `id` (`sb` bytes) from the solved intermediates.

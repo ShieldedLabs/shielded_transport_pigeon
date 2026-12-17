@@ -45,6 +45,10 @@ pub struct Tape {
     pub row_order: Vec<u32>,
     /// Phase boundaries (op-word positions), for profiling.
     pub marks: Vec<usize>,
+    /// Output slots of a plan made for selected outputs
+    /// ([`super::solver::PlanJob::with_outputs`]): `nout` slots from `out0`.
+    pub out0: u32,
+    pub nout: usize,
 }
 
 impl Tape {
@@ -55,6 +59,8 @@ impl Tape {
         self.ndata = nslots;
         self.nrows = 0;
         self.row_order.clear();
+        self.out0 = 0;
+        self.nout = 0;
     }
 
     /// Reserves `count` scratch slots; returns the first.
@@ -332,7 +338,51 @@ pub const GROUP: usize = 2;
 pub const GROUP_WIDE: usize = 4;
 /// See [`GROUP_WIDE`].
 pub const GROUP_WIDE_SLOTS: usize = 40000;
-const _: () = assert!(GROUP >= 1 && GROUP <= 4 && GROUP_WIDE >= 1 && GROUP_WIDE <= 4);
+/// The largest group size.
+pub const GROUP_MAX: usize = 4;
+const _: () = assert!(GROUP >= 1 && GROUP <= GROUP_MAX && GROUP_WIDE >= 1 && GROUP_WIDE <= GROUP_MAX);
+
+/// XOR of columns `cols` (`SENTINEL16` entries skipped) of group chunk `d`
+/// (`gs` blocks per column) into the first `gs` blocks of `out`.
+pub fn sum_cols(d: &[Blk], gs: usize, cols: &[u16], out: &mut [Blk; GROUP_MAX]) {
+    #[inline(always)]
+    fn go<const G: usize>(d: &[Blk], cols: &[u16], out: &mut [Blk; GROUP_MAX]) {
+        let mut a = [[0u64; 8]; G];
+        for &c in cols {
+            if c != super::prf::SENTINEL16 {
+                let b: &[Blk; G] = d[c as usize * G..][..G].try_into().expect("group");
+                for j in 0..G {
+                    for l in 0..8 {
+                        a[j][l] ^= b[j][l];
+                    }
+                }
+            }
+        }
+        out[..G].copy_from_slice(&a);
+    }
+    match gs {
+        1 => go::<1>(d, cols, out),
+        2 => go::<2>(d, cols, out),
+        3 => go::<3>(d, cols, out),
+        4 => go::<4>(d, cols, out),
+        _ => unreachable!("GROUP <= 4"),
+    }
+}
+
+/// Writes `blks` as bytes to `out`, which may end inside a block.
+pub fn put_blocks(out: &mut [u8], blks: &[Blk]) {
+    let full = out.len() / STRIP;
+    for (o, b) in out.chunks_exact_mut(STRIP).zip(blks) {
+        for l in 0..8 {
+            o[l * 8..l * 8 + 8].copy_from_slice(&b[l].to_le_bytes());
+        }
+    }
+    let rem = out.len() - full * STRIP;
+    if rem != 0 {
+        let by = to_bytes(&blks[full]);
+        out[full * STRIP..].copy_from_slice(&by[..rem]);
+    }
+}
 
 /// Layout of a strip-major buffer for a block of `strips` strips: groups of
 /// [`Layout::group`] strips (the last may be smaller), each `nslots` slots of

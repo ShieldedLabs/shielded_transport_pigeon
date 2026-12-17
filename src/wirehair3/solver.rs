@@ -92,6 +92,11 @@ pub struct Workspace {
     pub tape: Tape,
     /// Inactive-column count of the last solve (for tests and tuning).
     pub last_inactive: usize,
+    /// Supports of the requested output blocks ([`PlanJob::with_outputs`]):
+    /// `max_supp_deg` columns each, `SENTINEL16` padded.
+    pub out_cols: Vec<u16>,
+    /// Their inactive-dependence masks (`uw` words each) while the plan weighs skipping pass 2.
+    out_mask: Vec<u64>,
 }
 
 const ACTIVE: u8 = 0;
@@ -249,6 +254,8 @@ const PH_BKT_COUNT: u8 = 30;
 const PH_BKT_FILL: u8 = 31;
 const PH_BKT_REC: u8 = 32;
 const PH_PASS1_END: u8 = 33;
+const PH_OUT_SUPP: u8 = 34;
+const PH_OUT_DIRECT: u8 = 35;
 
 /// Approximate costs (work units, ~ns on an Apple M core) of plan loop items.
 const C_ROW: i64 = 40;
@@ -362,6 +369,12 @@ pub struct PlanJob {
     pivots: Vec<(u32, u32)>,
     free: Vec<usize>,
     slab: usize,
+    /// Output blocks wanted instead of all of `D` ([`Self::with_outputs`]).
+    outs: Vec<u32>,
+    want_outs: bool,
+    /// Outputs straight from pass-1 values (no pass 2) are still a candidate.
+    out_direct: bool,
+    out_srcs: usize,
 }
 
 /// Peeling state carried between steps.
@@ -373,6 +386,17 @@ struct PeelRun {
 }
 
 impl PlanJob {
+    /// A plan for a caller that needs only packets `outs` (ids below K), not
+    /// all of `D`. Their supports are left in [`Workspace::out_cols`]. When
+    /// forming them from the pass-1 values and the inactive columns is less
+    /// work than pass 2, pass 2 is not recorded: the tape then ends with one
+    /// op per output into slots `tape.out0..` (`tape.nout` of them) and the
+    /// peeled `D` slots are NOT final. Otherwise the tape is the usual one
+    /// (`tape.nout == 0`) and outputs are the XOR of their support in `D`.
+    pub fn with_outputs(outs: Vec<u32>) -> Self {
+        PlanJob { outs, want_outs: true, ..Default::default() }
+    }
+
     /// Current phase (diagnostics).
     pub fn phase(&self) -> u8 {
         self.phase
@@ -1200,7 +1224,90 @@ impl PlanJob {
                     self.i = hi;
                     if hi == self.pivots.len() {
                         tape.marks.push(tape.len());
-                        self.enter(ws, PH_PASS2, Some("Data"));
+                        if self.want_outs {
+                            self.enter(ws, PH_OUT_SUPP, Some("Outputs"));
+                        } else {
+                            self.enter(ws, PH_PASS2, Some("Data"));
+                        }
+                    }
+                }
+                // ---- Wanted outputs: supports, and (while it can pay) the inactive
+                // columns each depends on: out = XOR of D0 over its peeled support
+                // ^ XOR of the inactive columns in the XOR of its support's F rows.
+                PH_OUT_SUPP => {
+                    let l = self.outs.len();
+                    let uw = self.uw;
+                    let p2 = ws.pass2_ops.len().saturating_sub(2 * ws.order.len());
+                    if self.i == 0 {
+                        ws.out_cols.clear();
+                        ws.out_cols.resize(l * sd, 0);
+                        // About u/2 inactive sources per output: not worth weighing
+                        // when even half of that exceeds pass 2.
+                        self.out_direct = l * (self.u / 4 + 2) < p2;
+                        self.out_srcs = 0;
+                        ws.out_mask.clear();
+                        if self.out_direct {
+                            ws.out_mask.resize(l * uw, 0);
+                        }
+                    }
+                    let lo = self.i;
+                    let hi = chunk_end(lo, l, budget, C_ROW + if self.out_direct { 2 * (sd * uw) as i64 } else { 0 });
+                    if !super::prf::sample_support_batch(pm, &g.keys, Some(&self.outs[lo..hi]), 0, hi - lo, &mut ws.out_cols[lo * sd..hi * sd]) {
+                        return Some(Err(SolveError::BadSeed));
+                    }
+                    if self.out_direct {
+                        for i in lo..hi {
+                            let mask = &mut ws.out_mask[i * uw..(i + 1) * uw];
+                            let mut cnt = 0usize;
+                            for &c in &ws.out_cols[i * sd..(i + 1) * sd] {
+                                if c != super::prf::SENTINEL16 {
+                                    xor_frow(mask, &ws.fbits, n, uw, c as usize);
+                                    cnt += (ws.col_state[c as usize] != INACTIVE) as usize;
+                                }
+                            }
+                            cnt += mask.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+                            self.out_srcs += cnt;
+                        }
+                    }
+                    self.i = hi;
+                    if hi == l {
+                        if self.out_direct && self.out_srcs < p2 {
+                            tape.out0 = tape.alloc(l);
+                            tape.nout = l;
+                            self.enter(ws, PH_OUT_DIRECT, None);
+                            if l == 0 {
+                                return Some(Ok(()));
+                            }
+                        } else {
+                            self.out_direct = false;
+                            self.enter(ws, PH_PASS2, Some("Data"));
+                        }
+                    }
+                }
+                PH_OUT_DIRECT => {
+                    let l = self.outs.len();
+                    let uw = self.uw;
+                    let lo = self.i;
+                    let hi = chunk_end(lo, l, budget, C_RECORD + 2 * self.u as i64);
+                    for i in lo..hi {
+                        let at = tape.begin(false, tape.out0 + i as u32);
+                        for &c in &ws.out_cols[i * sd..(i + 1) * sd] {
+                            if c != super::prf::SENTINEL16 && ws.col_state[c as usize] != INACTIVE {
+                                tape.push_src(c as u32);
+                            }
+                        }
+                        for (w, &word) in ws.out_mask[i * uw..(i + 1) * uw].iter().enumerate() {
+                            let mut m = word;
+                            while m != 0 {
+                                tape.push_src(ws.inactive[w * 64 + m.trailing_zeros() as usize]);
+                                m &= m - 1;
+                            }
+                        }
+                        tape.end_srcs(at);
+                    }
+                    self.i = hi;
+                    if hi == l {
+                        return Some(Ok(()));
                     }
                 }
                 // ---- Data pass 2: final peeled values.

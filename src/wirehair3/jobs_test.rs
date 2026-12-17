@@ -309,6 +309,104 @@ fn decoder_solve_job_matches_blocking() {
     }
 }
 
+/// In-place decoding: systematic blocks stay in the caller's message buffer, repairs are
+/// copied, and the solve writes every other block to its home offset. Covers few losses
+/// (outputs straight from pass 1), many losses and all-repair (pass 2), a lost and a
+/// received short final block, the symbolic sizes, and systematic packets that were
+/// copied instead of registered in place.
+#[test]
+fn decoder_in_place_matches_message() {
+    for (desc, at, lost, direct) in [
+        (Descriptor::new(1748 * 1216 - 5, 1216, 2).unwrap(), 100, 40, Some(true)),
+        (Descriptor::new(1748 * 1216 - 5, 1216, 2).unwrap(), 0, 1748, Some(false)),
+        (Descriptor::new(1748 * 1216, 1216, 2).unwrap(), 1740, 8, Some(true)),
+        (Descriptor::new_pq(3000 * 1408 - 77, 1408).unwrap(), 2900, 100, Some(true)),
+        (Descriptor::new_pq(400 * 1408 - 77, 1408).unwrap(), 0, 30, None),
+        (Descriptor::new_pq(400 * 1408 - 77, 1408).unwrap(), 100, 300, Some(false)),
+        (Descriptor::new_pq(40 * 1408, 1408).unwrap(), 5, 5, None),
+        (Descriptor::new_pq(40 * 1408 - 1000, 1408).unwrap(), 30, 10, None),
+        (Descriptor::new_pq(2 * 1408 - 1, 1408).unwrap(), 1, 1, None),
+        (Descriptor::new_pq(41000 * 576 - 9, 576).unwrap(), 20000, 300, Some(true)),
+    ] {
+        let k = desc.block_count;
+        let sb = desc.block_bytes as usize;
+        let m = msg(desc.message_bytes as usize, k as u64 + lost as u64);
+        let enc = Encoder::new(desc, &m).unwrap();
+        let pk = pocket_packets(&enc, k, at, lost, 3);
+        // The classic path recovers the same blocks (it shares the solve).
+        let mut c = Decoder::new(desc, 8).unwrap();
+        for (id, p) in &pk {
+            if c.push_packet(*id, p).unwrap() == DecodeStatus::Decoded {
+                break;
+            }
+        }
+        let mut rc = vec![0u8; m.len()];
+        c.recover_into(&mut rc).unwrap();
+        assert!(rc == m, "classic K={k} lost={lost}");
+        if let Some(direct) = direct {
+            assert_eq!(c.ws.tape.nout != 0, direct, "K={k} lost={lost}");
+        }
+        let mut blk = vec![0u8; sb];
+        for id in [at, k - 1, 0] {
+            let len = desc.packet_bytes(id) as usize;
+            c.recover_block(id, &mut blk[..len]).unwrap();
+            assert!(blk[..len] == m[id as usize * sb..id as usize * sb + len]);
+            let mut bad = blk[..len].to_vec();
+            assert_eq!(c.push_packet(id, &bad).unwrap(), DecodeStatus::Decoded);
+            bad[0] ^= 1;
+            assert_eq!(c.push_packet(id, &bad), Err(Error::DuplicateConflict));
+        }
+        for mode in 0..3 {
+            // Garbage where blocks are missing: the solve must overwrite all of it.
+            let mut buf = vec![0xA5u8; m.len()];
+            let mut d = Decoder::new_deferred(desc, 8).unwrap();
+            let mut done = false;
+            let mut steps = 0u64;
+            for (id, p) in &pk {
+                let copied = *id >= k || (mode == 2 && id % 3 == 0);
+                if copied {
+                    d.push_packet_deferred(*id, p).unwrap();
+                } else {
+                    let home = *id as usize * sb;
+                    buf[home..home + p.len()].copy_from_slice(p);
+                    assert_eq!(d.push_in_place(*id).unwrap(), DecodeStatus::NeedMore);
+                    // A second registration is ignored.
+                    assert_eq!(d.push_in_place(*id).unwrap(), DecodeStatus::NeedMore);
+                }
+                let st = if mode == 1 {
+                    d.solve_in_place(&mut buf).unwrap()
+                } else {
+                    steps += 1;
+                    d.run_solve_in_place(&mut buf, &mut EncodeBudget::steps(1)).unwrap()
+                };
+                if st == DecodeStatus::Decoded {
+                    done = true;
+                    break;
+                }
+            }
+            while !done {
+                steps += 1;
+                assert!(steps < 10_000_000);
+                done = d.run_solve_in_place(&mut buf, &mut EncodeBudget::steps(1)).unwrap() == DecodeStatus::Decoded;
+                assert!(done || d.solve_pending(), "K={k} lost={lost} mode={mode}");
+            }
+            assert!(buf == m, "in place K={k} lost={lost} mode={mode}");
+            assert!(d.is_decoded() && !d.solve_pending());
+            // The decoder holds no decoded data of its own.
+            assert_eq!(d.recover_into(&mut vec![0u8; m.len()]), Err(Error::NotReady));
+            assert_eq!(d.recover_block(0, &mut blk), Err(Error::NotReady));
+            assert_eq!(d.push_in_place(0).unwrap(), DecodeStatus::Decoded);
+            assert_eq!(d.push_packet_deferred(pk[0].0, &pk[0].1).unwrap(), DecodeStatus::Decoded);
+        }
+        // Without the buffer an in-place decoder cannot solve.
+        let mut d = Decoder::new(desc, 8).unwrap();
+        d.push_in_place(0).unwrap();
+        assert_eq!(d.run_solve(&mut EncodeBudget::unlimited()), Err(Error::InvalidInput));
+        assert_eq!(d.push_in_place(k), Err(Error::InvalidInput));
+        assert_eq!(d.solve_in_place(&mut vec![0u8; m.len() + 1]), Err(Error::InvalidSize));
+    }
+}
+
 /// A rejected resumable attempt waits for a new row, then solves.
 #[test]
 fn decoder_solve_job_retries_after_more_rows() {
