@@ -512,10 +512,17 @@ pub enum PieceInput {
 /// is evicted first, and pieces more than `PIECE_NONCE_WINDOW` nonces old are dropped.
 #[derive(Default)]
 pub struct PieceAssembler {
+    /// STP's charge of `PIECE_STATE_BYTES` against the connection's receive budget, taken at the first piece.
+    pub(crate) reservation: Option<crate::receive_memory::Reservation>,
     held: std::collections::VecDeque<HeldPiece>,
     newest: u64,
     pub dropped: u64,
     pub evicted: u64,
+}
+impl std::fmt::Debug for PieceAssembler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PieceAssembler {{ held: {}, dropped: {}, evicted: {} }}", self.held.len(), self.dropped, self.evicted)
+    }
 }
 impl PieceAssembler {
     pub fn held(&self) -> usize {

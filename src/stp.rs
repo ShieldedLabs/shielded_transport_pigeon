@@ -5776,6 +5776,8 @@ pub struct ConnectionTrackingData {
     pub unreliable_send_buffer: SendQueues,
     receive_index: ReceiveIndex,
     pub unreliable_reassembly: Vec<ReassemblySlot>,
+    /// PQ: partial symbols sent in pieces (bounded; `fec_pq::PIECE_STATE_BYTES` of the PQ receive cap).
+    pq_pieces: Box<crate::fec_pq::PieceAssembler>,
     pub unreliable_fec: Vec<FecRecvSlot>,
 }
 impl ConnectionTrackingData {
@@ -6308,6 +6310,7 @@ impl ConnectionTrackingData {
                 .with_magic1(self.my_transport_identity_keypair.magic1),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
+            pq_pieces: Default::default(),
             unreliable_fec: FecRecvSlot::new_ring(1024),
         })
     }
@@ -7773,6 +7776,7 @@ fn connect_to_endpoint_with_protocols(
                 .with_magic1(my_connect_keypair.magic1),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
+            pq_pieces: Default::default(),
             unreliable_fec: FecRecvSlot::new_ring(1024),
         },
     );
@@ -8075,6 +8079,7 @@ fn pq_client_hello(
                         .with_magic1(CONNECT_MAGIC1_PQ3),
                     receive_index: ReceiveIndex::default(),
                     unreliable_reassembly: ReassemblySlot::new_ring(1024),
+            pq_pieces: Default::default(),
                     unreliable_fec: FecRecvSlot::new_ring(1024),
                 },
             );
@@ -11576,6 +11581,30 @@ pub(crate) fn new_reference_pump_with_options(
                                     }
                                     let pq_fec = existing_connection.my_transport_identity_keypair.magic1
                                         == CONNECT_MAGIC1_PQ3;
+                                    // PQ pieces (PROTOCOL.md "PQ symbol pieces"): a datagram that is a piece is held until its
+                                    // train completes, then the reassembled symbol frame is processed as if received whole.
+                                    let assembled;
+                                    if pq_fec
+                                        && remaining_payload
+                                            .first()
+                                            .is_some_and(|&k| crate::fec_pq::piece_kind(k).is_some())
+                                    {
+                                        let pieces = &mut existing_connection.pq_pieces;
+                                        if pieces.reservation.is_none() {
+                                            pieces.reservation = existing_connection
+                                                .receive_budget
+                                                .reserve(crate::fec_pq::PIECE_STATE_BYTES);
+                                        }
+                                        remaining_payload = &[];
+                                        if pieces.reservation.is_some() {
+                                            if let crate::fec_pq::PieceInput::Complete(frame) = pieces.push(nonce, payload) {
+                                                assembled = frame;
+                                                remaining_payload = &assembled[..];
+                                            }
+                                        } else {
+                                            memory_erased = true;
+                                        }
+                                    }
                                     while let Some((frame, consumed)) = if pq_fec {
                                         read_frame_pq(remaining_payload)
                                     } else {

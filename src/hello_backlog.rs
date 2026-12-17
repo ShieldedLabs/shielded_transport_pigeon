@@ -371,6 +371,7 @@ fn accept(read: ReadHello, cx: &mut HelloContext<'_>) {
                 .with_magic1(my_kp.magic1),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
+            pq_pieces: Default::default(),
             unreliable_fec: FecRecvSlot::new_ring(1024),
         },
     );
