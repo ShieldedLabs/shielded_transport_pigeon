@@ -151,7 +151,6 @@ struct Cfg {
     remote: Option<String>,
     /// Capacity schedule: (seconds since the shaper started, factor of rate_mbit).
     rate_change: Vec<(f64, f64)>,
-    bad_peer_loss: f64,
     bad_peer_delay_ms: f64,
     /// Conns 0..far_peers-1: a constant extra one-way delay of far_ms in BOTH directions (a far peer).
     far_peers: usize,
@@ -163,7 +162,6 @@ struct Cfg {
     peer_rate_first: usize,
     peer_rate_peers: usize,
     peer_queue_ms: f64,
-    peer_loss_all: f64,
     cross_fill: f64,
     cross_start_s: f64,
     /// Bench scenarios (scen_run): "" = the pulse/bulk run, s1|s2|s3 = startup scenarios.
@@ -242,7 +240,6 @@ fn parse_cfg(args: &[String]) -> Cfg {
                 (t.parse().unwrap(), f.parse().unwrap())
             })
             .collect(),
-        bad_peer_loss: arg(args, "--bad-peer-loss", 0.0),
         bad_peer_delay_ms: arg(args, "--bad-peer-delay-ms", 0.0),
         far_peers: arg(args, "--far-peers", 0),
         far_ms: arg(args, "--far-ms", 0.0),
@@ -252,7 +249,6 @@ fn parse_cfg(args: &[String]) -> Cfg {
         peer_rate_first: arg(args, "--peer-rate-first", 0),
         peer_rate_peers: arg(args, "--peer-rate-peers", 0),
         peer_queue_ms: arg(args, "--peer-queue-ms", 100.0),
-        peer_loss_all: arg(args, "--peer-loss-all", 0.0),
         cross_fill: arg(args, "--cross-fill", 0.0),
         cross_start_s: arg(args, "--cross-start-s", 0.0),
         scenario: arg(args, "--scenario", String::new()),
@@ -279,13 +275,12 @@ struct PktRec {
     backlog: u32,      // bytes in queue incl. this packet (0 if dropped)
     drop: u8,          // 0 forwarded, 1 queue overflow, 2 over MTU   (the SHARED uplink only)
     /// After the shared uplink (drop == 0 only), on the peer's own last mile:
-    /// 0 delivered, 1 bad-peer loss, 2 path loss (--peer-loss-all), 3 peer queue overflow (--peer-rate-kbit).
+    /// 0 delivered, 3 peer queue overflow (--peer-rate-kbit). (1 and 2 were steady random loss,
+    /// removed: PROTOCOL.md, never steady or random loss.)
     fate: u8,
     /// Wait in the peer's own queue (--peer-rate-kbit peers), ns, saturating.
     pwait_ns: u32,
 }
-const FATE_BADLOSS: u8 = 1;
-const FATE_PATHLOSS: u8 = 2;
 const FATE_PEERQ: u8 = 3;
 struct ShaperCfg {
     rate_bps: f64,
@@ -294,10 +289,9 @@ struct ShaperCfg {
     mtu: usize,
     /// (seconds since start, factor of rate_bps), in time order.
     rate_change: Vec<(f64, f64)>,
-    /// Conns 0..bad_peers-1 (default 1 = conn 0 only): forward loss probability after the
-    /// queue, and extra forward delay switched on and off every 2 s; bad peer j's switch is
+    /// Conns 0..bad_peers-1 (default 1 = conn 0 only): extra forward delay after the queue,
+    /// switched on and off every 2 s; bad peer j's switch is
     /// shifted by j x 4 s / bad_peers (peer 0 unshifted) unless bad_peers_sync.
-    bad_peer_loss: f64,
     bad_peer_delay_ns: u64,
     far_peers: usize,
     far_ns: u64,
@@ -309,8 +303,6 @@ struct ShaperCfg {
     peer_rate_first: usize,
     peer_rate_peers: usize,
     peer_queue_ns: u64,
-    /// Independent loss on every conn after the shared queue.
-    peer_loss_all: f64,
     /// A greedy phantom flow keeps the backlog at least this share of the queue.
     cross_fill: f64,
     /// ...from this many seconds after the shaper started.
@@ -327,7 +319,6 @@ impl ShaperCfg {
             queue_bytes: cfg.queue_bytes,
             mtu: cfg.mtu,
             rate_change: cfg.rate_change.clone(),
-            bad_peer_loss: cfg.bad_peer_loss,
             bad_peer_delay_ns: (cfg.bad_peer_delay_ms * 1e6) as u64,
             far_peers: cfg.far_peers,
             far_ns: (cfg.far_ms * 1e6) as u64,
@@ -337,7 +328,6 @@ impl ShaperCfg {
             peer_rate_first: cfg.peer_rate_first,
             peer_rate_peers: if cfg.peer_rate_kbit > 0.0 { cfg.peer_rate_peers } else { 0 },
             peer_queue_ns: (cfg.peer_queue_ms * 1e6) as u64,
-            peer_loss_all: cfg.peer_loss_all,
             cross_fill: cfg.cross_fill,
             cross_start_s: cfg.cross_start_s,
             cell: cfg.cell.clone(),
@@ -351,7 +341,6 @@ impl ShaperCfg {
             queue_bytes,
             mtu,
             rate_change: Vec::new(),
-            bad_peer_loss: 0.0,
             bad_peer_delay_ns: 0,
             far_peers: 0,
             far_ns: 0,
@@ -361,7 +350,6 @@ impl ShaperCfg {
             peer_rate_first: 0,
             peer_rate_peers: 0,
             peer_queue_ns: 0,
-            peer_loss_all: 0.0,
             cross_fill: 0.0,
             cross_start_s: 0.0,
             cell: None,
@@ -432,13 +420,6 @@ fn shaper_loop(
 ) -> ShaperOut {
     let base_ns_per_byte = 8e9 / cfg.rate_bps;
     let t_begin = now_ns();
-    let mut rng: u64 = 0x9e3779b97f4a7c15;
-    let mut rand01 = move || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        (rng >> 11) as f64 / (1u64 << 53) as f64
-    };
     let nconn = peers.len();
     // Per-peer last mile, precomputed per conn (O(1) per packet).
     let bad_phase: Vec<Option<u64>> = (0..nconn)
@@ -535,14 +516,6 @@ fn shaper_loop(
                             };
                             // The peer's own last mile, after the shared uplink.
                             let ri = out.recs.len() - 1;
-                            if bad_phase[i].is_some() && cfg.bad_peer_loss > 0.0 && rand01() < cfg.bad_peer_loss {
-                                out.recs[ri].fate = FATE_BADLOSS;
-                                continue;
-                            }
-                            if cfg.peer_loss_all > 0.0 && rand01() < cfg.peer_loss_all {
-                                out.recs[ri].fate = FATE_PATHLOSS;
-                                continue;
-                            }
                             // Own bottleneck: drop-tail queue of peer_queue_ns, fed at `fin`.
                             let mut arrive = fin;
                             let slow = i >= p0 && i < p1;
@@ -1341,7 +1314,7 @@ fn run(cfg: Cfg) {
         let (p0, p1) = if cfg.peer_rate_kbit > 0.0 { (cfg.peer_rate_first, cfg.peer_rate_first + cfg.peer_rate_peers) } else { (0, 0) };
         let nb = ((t1 - t0) / 100_000_000).max(1) as usize;
         let mut bin_b = vec![0u64; nb];
-        let (mut up_drops, mut pq_drops, mut pl_drops, mut bl_drops) = (0u64, 0u64, 0u64, 0u64);
+        let (mut up_drops, mut pq_drops) = (0u64, 0u64);
         let mut up_wait: Vec<u64> = Vec::new();
         let mut pq_wait: Vec<u64> = Vec::new();
         for r in sh.recs.iter().filter(|r| r.t >= t0 && r.t < t1) {
@@ -1353,8 +1326,6 @@ fn run(cfg: Cfg) {
                     }
                     up_wait.push(r.wait_ns);
                     match r.fate {
-                        FATE_BADLOSS => bl_drops += 1,
-                        FATE_PATHLOSS => pl_drops += 1,
                         FATE_PEERQ => pq_drops += 1,
                         _ => {
                             if (r.conn as usize) >= p0 && (r.conn as usize) < p1 {
@@ -1374,10 +1345,10 @@ fn run(cfg: Cfg) {
         let util = bin_b.iter().sum::<u64>() as f64 / cap.max(1.0);
         let sat = (0..nb).filter(|&b| bin_b[b] as f64 >= 0.9 * cap_bin(b)).count() as f64 * 100.0 / nb as f64;
         gate_part += &format!(
-            " uplink_util={util:.3} uplink_sat%={sat:.1} uplink_drops={up_drops} uplink_wait_p99_ms={:.1} peerq_drops={pq_drops} peerq_wait_p99_ms={:.1} pathloss_drops={pl_drops} badloss_drops={bl_drops} bad_peers={} peer_rate_kbit={} peer_rate_conns={}-{}",
+            " uplink_util={util:.3} uplink_sat%={sat:.1} uplink_drops={up_drops} uplink_wait_p99_ms={:.1} peerq_drops={pq_drops} peerq_wait_p99_ms={:.1} bad_peers={} peer_rate_kbit={} peer_rate_conns={}-{}",
             pct(&mut up_wait, 0.99) as f64 / 1e6,
             pct(&mut pq_wait, 0.99) as f64 / 1e6,
-            if cfg.bad_peer_loss > 0.0 || cfg.bad_peer_delay_ms > 0.0 { cfg.bad_peers } else { 0 },
+            if cfg.bad_peer_delay_ms > 0.0 { cfg.bad_peers } else { 0 },
             cfg.peer_rate_kbit,
             p0,
             p1.max(1) - 1
@@ -1692,7 +1663,7 @@ fn main() {
         Some("peers") => peers_main(&args[2..]),
         Some("cell-replay") => cell_replay(&args[2..]),
         _ => {
-            eprintln!("usage: fanout_burst run [--n 10] [--size 1000] [--interval-ms 1000] [--duration-s 30] [--warmup-s 5]\n  [--rate-mbit 4] [--delay-ms 20] [--queue-ms 100 | --queue-bytes B]\n  [--link-profile fifo|cell [--cell-seed S] [--cell-* ... see support/cell_link.rs]] [--mtu 1500] [--spread-ms 0]\n  [--bulk K] [--stats-ms 20] [--out DIR] [--label L]\n  [--preset single|status|gossip|bft] [--out-total-pps P] [--remote ADDR_FILE (hub only, no shaper)]\n  per-peer last mile (after the shared queue): [--bad-peer-loss P] [--bad-peer-delay-ms D] [--bad-peers K (1)] [--bad-peers-sync 1]\n  [--peer-rate-kbit R --peer-rate-peers K [--peer-rate-first F (0)] [--peer-queue-ms Q (100)]] [--peer-loss-all P]\n       fanout_burst peers --ip IPV6 --count K [--port0 47000] [--addr-file F] [--seconds S]\n       fanout_burst shaper-test [--rate-mbit 4] [--delay-ms 20]\n       fanout_burst cell-replay --in ARRIVALS --out RELEASES [--rate-mbit 4.4] [--cell-* ...]");
+            eprintln!("usage: fanout_burst run [--n 10] [--size 1000] [--interval-ms 1000] [--duration-s 30] [--warmup-s 5]\n  [--rate-mbit 4] [--delay-ms 20] [--queue-ms 100 | --queue-bytes B]\n  [--link-profile fifo|cell [--cell-seed S] [--cell-* ... see support/cell_link.rs]] [--mtu 1500] [--spread-ms 0]\n  [--bulk K] [--stats-ms 20] [--out DIR] [--label L]\n  [--preset single|status|gossip|bft] [--out-total-pps P] [--remote ADDR_FILE (hub only, no shaper)]\n  per-peer last mile (after the shared queue): [--bad-peer-delay-ms D] [--bad-peers K (1)] [--bad-peers-sync 1]\n  [--peer-rate-kbit R --peer-rate-peers K [--peer-rate-first F (0)] [--peer-queue-ms Q (100)]]\n       fanout_burst peers --ip IPV6 --count K [--port0 47000] [--addr-file F] [--seconds S]\n       fanout_burst shaper-test [--rate-mbit 4] [--delay-ms 20]\n       fanout_burst cell-replay --in ARRIVALS --out RELEASES [--rate-mbit 4.4] [--cell-* ...]");
             std::process::exit(2);
         }
     }
