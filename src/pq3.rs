@@ -35,7 +35,7 @@
 
 use crate::crypto::noise;
 use crate::random::RngCore;
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
+use crate::crypto::aead;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
@@ -535,12 +535,6 @@ fn hkdf(
     hmac(&temp_key, &[&out1[..], &[2]], out2);
 }
 
-fn nonce(n: u64) -> chacha20poly1305::Nonce {
-    let mut bytes = [0; 12];
-    bytes[4..].copy_from_slice(&n.to_le_bytes());
-    bytes.into()
-}
-
 /// SymmetricState (Noise §5.2). Every encryption in pqIK3 follows a MixKey, so
 /// `k` is always set when used.
 #[derive(Clone)]
@@ -595,9 +589,7 @@ impl SymmetricState {
         let len = plaintext.len();
         debug_assert_eq!(out.len(), len + TAGLEN);
         out[..len].copy_from_slice(plaintext);
-        let tag = ChaCha20Poly1305::new((&*self.k).into())
-            .encrypt_in_place_detached(&nonce(self.n), &self.h, &mut out[..len])
-            .expect("handshake payloads are far below the AEAD limit");
+        let tag = aead::seal(&self.k, self.n, &self.h, &mut out[..len]);
         out[len..].copy_from_slice(&tag);
         self.n += 1;
         self.mix_hash(out);
@@ -609,10 +601,7 @@ impl SymmetricState {
         let len = ciphertext.len() - TAGLEN;
         debug_assert_eq!(out.len(), len);
         out.copy_from_slice(&ciphertext[..len]);
-        if ChaCha20Poly1305::new((&*self.k).into())
-            .decrypt_in_place_detached(&nonce(self.n), &self.h, out, ciphertext[len..].into())
-            .is_err()
-        {
+        if aead::open(&self.k, self.n, &self.h, out, ciphertext[len..].try_into().unwrap()).is_err() {
             out.zeroize();
             return Err(Error::Decrypt);
         }
