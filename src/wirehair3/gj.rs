@@ -79,27 +79,21 @@ impl GjRun {
             }
             before[n] = ws.blk[rank];
             ws.blk[rank] = 0;
-            let (head, tail) = bits.split_at_mut(rank * uw);
-            let (prow, rest) = tail.split_at_mut(uw);
-            let prow = &prow[w..];
-            for i in 0..rank {
-                let row = &mut head[i * uw + w..(i + 1) * uw];
-                if row[0] & bit != 0 {
-                    for (x, y) in row.iter_mut().zip(prow) {
-                        *x ^= *y;
-                    }
-                    ws.blk[i] ^= 1 << n;
+            // Branch-free: every other row XORs the pivot row under a mask.
+            let mut prow = [0u64; 64];
+            prow[..uw - w].copy_from_slice(&bits[rank * uw + w..rank * uw + uw]);
+            let sh = col % 64;
+            let blkbit = 1u32 << n;
+            for i in 0..nrows {
+                if i == rank {
+                    continue;
                 }
-            }
-            for i in rank + 1..nrows {
-                let o = (i - rank - 1) * uw;
-                let row = &mut rest[o + w..o + uw];
-                if row[0] & bit != 0 {
-                    for (x, y) in row.iter_mut().zip(prow) {
-                        *x ^= *y;
-                    }
-                    ws.blk[i] ^= 1 << n;
+                let row = &mut bits[i * uw + w..i * uw + uw];
+                let mask = 0u64.wrapping_sub((row[0] >> sh) & 1);
+                for (x, y) in row.iter_mut().zip(&prow) {
+                    *x ^= *y & mask;
                 }
+                ws.blk[i] ^= blkbit & mask as u32;
             }
             pivots.push((col as u32, rank as u32));
             pphys[n] = ws.perm[rank] as usize;
