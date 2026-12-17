@@ -28,6 +28,13 @@ pub mod fec {
         ingress_bytes: usize,
     ) -> Option<usize> {
         let mut bytes = layout.len;
+        if layout.pq {
+            bytes = bytes.checked_add(crate::fec_pq::decoder_charge(layout.len, layout.block_bytes)?)?;
+            if worker {
+                bytes = bytes.checked_add(ingress_bytes.checked_mul(2)?)?.checked_add(256 << 10)?;
+            }
+            return Some(bytes);
+        }
         for group in 0..layout.groups {
             let (_, len) = layout.group_bytes(group);
             bytes = bytes
@@ -192,8 +199,15 @@ pub mod fec {
         pub block_bytes: usize,
         pub k: usize,
         pub groups: usize,
+        /// PQ profile (Wirehair V3 `WHV3PQ26`, `crate::fec_pq`); false for the Noise IK Wirehair V1 layout.
+        pub pq: bool,
     }
     impl MessageLayout {
+        /// A PQ-profile unit (`crate::fec_pq` rules; K = 1 allowed here, callers restrict where it may appear).
+        pub fn new_pq(len: usize, block_bytes: usize) -> Option<Self> {
+            let k = crate::fec_pq::block_count(len, block_bytes)?;
+            Some(Self { len, block_bytes, k, groups: 1, pq: true })
+        }
         pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
             Self::with_group_limit(len, block_bytes, GROUP_MAX_BLOCKS)
         }
@@ -219,6 +233,7 @@ pub mod fec {
                 block_bytes,
                 k,
                 groups,
+                pq: false,
             })
         }
         pub fn group(&self, group: usize) -> (usize, usize) {
@@ -274,6 +289,7 @@ pub mod fec {
     pub struct MessageEncoder {
         layout: MessageLayout,
         encoders: Vec<Encoder>,
+        pq: Option<crate::fec_pq::Encoder>,
     }
     #[allow(unsafe_code)]
     unsafe impl Send for MessageEncoder {}
@@ -288,11 +304,19 @@ pub mod fec {
         if message.len() != layout.len {
             return None;
         }
+        if layout.pq {
+            let mut job = MessageEncodeJob::new(message, layout)?;
+            return match job.run(&mut wirehair::EncodeBudget::unlimited()) {
+                wirehair::JobPoll::Ready => job.finish(),
+                _ => None,
+            };
+        }
         if layout.groups == 1 {
             let encoder = encode(message, layout.block_bytes)?;
             return Some(MessageEncoder {
                 layout,
                 encoders: vec![encoder],
+                pq: None,
             });
         }
         let encoders = (0..layout.groups)
@@ -301,7 +325,7 @@ pub mod fec {
                 encode_range(message.clone(), start, len, layout.block_bytes)
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(MessageEncoder { layout, encoders })
+        Some(MessageEncoder { layout, encoders, pq: None })
     }
     /// Builds the same [`MessageEncoder`] as [`encode_message_layout`] in bounded steps
     /// (see [`wirehair::EncoderJob`]), one group after another, so the caller decides how
@@ -312,11 +336,26 @@ pub mod fec {
         encoders: Vec<Encoder>,
         current: Option<wirehair::EncoderJob>,
         failed: bool,
+        pq: Option<crate::fec_pq::EncodeJob>,
     }
     impl MessageEncodeJob {
         /// `None` where [`encode_message_layout`] would fail before encoding anything.
         pub fn new(message: Arc<Vec<u8>>, layout: MessageLayout) -> Option<Self> {
-            if message.len() != layout.len || !init() {
+            if message.len() != layout.len {
+                return None;
+            }
+            if layout.pq {
+                let job = crate::fec_pq::EncodeJob::new(message.clone(), 0, layout.len, layout.block_bytes)?;
+                return Some(Self {
+                    message,
+                    layout,
+                    encoders: Vec::new(),
+                    current: None,
+                    failed: false,
+                    pq: Some(job),
+                });
+            }
+            if !init() {
                 return None;
             }
             Some(Self {
@@ -325,6 +364,7 @@ pub mod fec {
                 encoders: Vec::with_capacity(layout.groups),
                 current: None,
                 failed: false,
+                pq: None,
             })
         }
         pub fn layout(&self) -> MessageLayout {
@@ -337,6 +377,9 @@ pub mod fec {
         /// the encoder; `Failed` means the blocking encoder would have failed too.
         pub fn run(&mut self, budget: &mut wirehair::EncodeBudget) -> wirehair::JobPoll {
             use wirehair::JobPoll;
+            if let Some(job) = &mut self.pq {
+                return job.run(budget);
+            }
             loop {
                 if self.failed {
                     return JobPoll::Failed(wirehair::WirehairResult::Error);
@@ -396,12 +439,20 @@ pub mod fec {
         }
         /// The finished encoder, if [`Self::run`] returned `Ready`.
         pub fn finish(self) -> Option<MessageEncoder> {
+            if let Some(job) = self.pq {
+                return Some(MessageEncoder {
+                    layout: self.layout,
+                    encoders: Vec::new(),
+                    pq: Some(job.finish()?),
+                });
+            }
             if self.failed || self.encoders.len() != self.layout.groups {
                 return None;
             }
             Some(MessageEncoder {
                 layout: self.layout,
                 encoders: self.encoders,
+                pq: None,
             })
         }
     }
@@ -411,6 +462,9 @@ pub mod fec {
             self.encoders.iter().map(|e| &*e.codec)
         }
         pub fn block_into(&mut self, id: u32, out: &mut [u8]) -> Option<usize> {
+            if let Some(pq) = &self.pq {
+                return pq.block_into(id, out);
+            }
             let (group, local) = self.layout.local_id(id);
             self.encoders[group].block_into(local, out)
         }
@@ -491,12 +545,23 @@ pub mod fec {
         complete: Vec<bool>,
         remaining: usize,
         output: Vec<u8>,
+        pq: Option<crate::fec_pq::Decoder>,
     }
     impl MessageDecoder {
         pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
             Self::with_layout(MessageLayout::new(len, block_bytes)?)
         }
         pub fn with_layout(layout: MessageLayout) -> Option<Self> {
+            if layout.pq {
+                return Some(Self {
+                    layout,
+                    decoders: Vec::new(),
+                    complete: Vec::new(),
+                    remaining: 1,
+                    output: Vec::new(),
+                    pq: Some(crate::fec_pq::Decoder::new(layout.len, layout.block_bytes)?),
+                });
+            }
             if !init() {
                 return None;
             }
@@ -506,6 +571,7 @@ pub mod fec {
                 complete: vec![false; layout.groups],
                 remaining: layout.groups,
                 output: vec![0u8; layout.len],
+                pq: None,
             })
         }
         pub fn message_len(&self) -> usize {
@@ -518,6 +584,17 @@ pub mod fec {
             let expect = block_len(self.layout.len, self.layout.block_bytes, id);
             if data.len() != expect {
                 return Err(DecodeError::BadBlock);
+            }
+            if let Some(pq) = &mut self.pq {
+                if self.remaining == 0 {
+                    return Ok(DecodeStatus::Done);
+                }
+                return match pq.add(id, data) {
+                    Ok(crate::fec_pq::Push::NeedMore) => Ok(DecodeStatus::NeedMore),
+                    Ok(crate::fec_pq::Push::Done) => self.pq_finish(),
+                    Err(crate::fec_pq::PushError::BadBlock) => Err(DecodeError::BadBlock),
+                    Err(crate::fec_pq::PushError::Failed) => Err(DecodeError::Failed(-1)),
+                };
             }
             let (group, local) = self.layout.local_id(id);
             if !self.complete[group] {
@@ -546,6 +623,38 @@ pub mod fec {
         pub fn recover(&mut self) -> Option<Vec<u8>> {
             (self.remaining == 0).then(|| std::mem::take(&mut self.output))
         }
+        fn pq_finish(&mut self) -> Result<DecodeStatus, DecodeError> {
+            let out = self.pq.as_mut().and_then(|pq| pq.take()).ok_or(DecodeError::Failed(-1))?;
+            if out.len() != self.layout.len {
+                return Err(DecodeError::Failed(-1));
+            }
+            self.output = out;
+            self.pq = None;
+            self.remaining = 0;
+            Ok(DecodeStatus::Done)
+        }
+        /// PQ: leave solver work of large units to [`Self::run`] (the pump's decode service).
+        pub fn set_deferred(&mut self) {
+            if let Some(pq) = &mut self.pq {
+                pq.set_deferred(true);
+            }
+        }
+        /// True while [`Self::run`] has work without new blocks.
+        pub fn pending(&self) -> bool {
+            self.remaining != 0 && self.pq.as_ref().is_some_and(|pq| pq.pending())
+        }
+        /// Advances deferred PQ solver work within `budget`.
+        pub fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus, DecodeError> {
+            let Some(pq) = &mut self.pq else {
+                return Ok(if self.remaining == 0 { DecodeStatus::Done } else { DecodeStatus::NeedMore });
+            };
+            match pq.run(budget) {
+                Ok(crate::fec_pq::Push::NeedMore) => Ok(DecodeStatus::NeedMore),
+                Ok(crate::fec_pq::Push::Done) => self.pq_finish(),
+                Err(crate::fec_pq::PushError::BadBlock) => Err(DecodeError::BadBlock),
+                Err(crate::fec_pq::PushError::Failed) => Err(DecodeError::Failed(-1)),
+            }
+        }
     }
 
     // Only the bounded wire-unit worker uses this representation. Its existing full
@@ -564,7 +673,7 @@ pub mod fec {
     }
     impl WorkerDecoder {
         pub(crate) fn new(layout: MessageLayout, first_id: u32) -> Option<Self> {
-            if layout.groups == 1
+            if !layout.pq && layout.groups == 1
                 && layout.k > crate::stp::FEC_INLINE_MAX_BLOCKS
                 && layout.k <= crate::stp::FEC_MAX_SOURCE_BLOCKS
                 && (first_id as usize) < layout.k
@@ -576,7 +685,23 @@ pub mod fec {
                     remaining: layout.k,
                 })
             } else {
-                MessageDecoder::with_layout(layout).map(Self::Native)
+                let mut d = MessageDecoder::with_layout(layout)?;
+                // PQ solver work runs in bounded steps on the pump's decode service.
+                d.set_deferred();
+                Some(Self::Native(d))
+            }
+        }
+        /// True while [`Self::run`] has work without new blocks.
+        pub(crate) fn pending(&self) -> bool {
+            matches!(self, Self::Native(d) if d.pending())
+        }
+        /// Advances deferred decode work within `budget`.
+        pub(crate) fn run(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus, DecodeError> {
+            match self {
+                Self::Native(d) => d.run(budget),
+                Self::Originals { remaining: 0, .. } => Ok(DecodeStatus::Done),
+                Self::Originals { .. } => Ok(DecodeStatus::NeedMore),
+                Self::Failed => Err(DecodeError::Failed(-1)),
             }
         }
         pub(crate) fn add(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus, DecodeError> {
@@ -634,6 +759,7 @@ pub mod fec {
                 complete: vec![false],
                 remaining: 1,
                 output,
+                pq: None,
             });
             Ok(())
         }
@@ -1200,8 +1326,19 @@ pub mod fec_adapt {
         data_generation: u64,
         base_now_ns: u64,
         base_horizon: Option<u64>,
+        /// Datagrams per FEC symbol (PQ pieces; 1 everywhere else). `p` is the symbol loss
+        /// `crate::fec_pq::symbol_loss(packet loss, pieces)`, identical to the packet loss when 1.
+        pieces: usize,
     }
     impl FecAdaptiveState {
+        /// Sets the datagrams per symbol used to turn measured packet loss into symbol loss.
+        pub fn set_pieces(&mut self, pieces: usize) {
+            let pieces = pieces.max(1);
+            if pieces != self.pieces {
+                self.pieces = pieces;
+                self.p = crate::fec_pq::symbol_loss(self.tracker.mean, pieces);
+            }
+        }
         pub fn new(cfg: AdaptiveFecConfig, now_ns: u64) -> Self {
             let tracker = LossTracker::new(cfg, now_ns);
             FecAdaptiveState {
@@ -1216,6 +1353,7 @@ pub mod fec_adapt {
                 },
                 base_now_ns: now_ns,
                 base_horizon: None,
+                pieces: 1,
             }
         }
         pub fn on_tick(&mut self, now_ns: u64) {
@@ -1229,7 +1367,7 @@ pub mod fec_adapt {
             );
             self.last_finalized = finalized;
             self.last_lost = lost;
-            self.p = self.tracker.mean;
+            self.p = crate::fec_pq::symbol_loss(self.tracker.mean, self.pieces);
         }
         pub fn on_data_sent(&mut self, seq: u64) {
             self.span.on_data_sent(seq);
@@ -1640,6 +1778,195 @@ pub mod target_validation {
         event_ns: Option<u64>,
         rand: RandState,
         rand_guard_until_ns: u64,
+        /// PQ (`CONNECT_MAGIC1_PQ3`) connection: the risk anchor carries the sustained-delivery ratchet.
+        pq: bool,
+        ratchet: RiskRatchet,
+        trace: crate::stp::RiskTraceInfo,
+    }
+    /// Sustained lossless delivery a PQ connection must show before the risk anchor rises to it
+    /// (PROTOCOL.md, "Design loss and risk", "Risk anchor ratchet"): `N_SUSTAIN` smoothed RTTs of
+    /// continuous ACK-backed delivery at or above the level...
+    pub(crate) const N_SUSTAIN: u64 = 20;
+    /// ...and `N_QUIET` smoothed RTTs since the last accepted congestion event (or connection start).
+    pub(crate) const N_QUIET: u64 = 50;
+    const RATCHET_SAMPLES: usize = 32;
+    /// The risk anchor ratchet of a PQ connection. Only the risk computation (repair planning, tail
+    /// reserve, duplication) reads it; the congestion controller's rate curve never does.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct RiskRatchet {
+        /// Ratcheted level in the congestion controller's rate unit; 0 before the first rise.
+        pub level: u64,
+        /// Last accepted congestion event, or connection start; 0 until started.
+        quiet_since_ns: u64,
+        /// Start of the current run of unlimited delivery samples.
+        run_start_ns: Option<u64>,
+        /// Unlimited samples of the run, oldest first: (end, delivery rate). When full, the two oldest
+        /// merge into one (later end, lower rate), which keeps the window minimum conservative.
+        samples: [(u64, u64); RATCHET_SAMPLES],
+        len: usize,
+    }
+    impl RiskRatchet {
+        pub(crate) fn start(&mut self, now: u64) {
+            if self.quiet_since_ns == 0 {
+                self.quiet_since_ns = now.max(1);
+            }
+        }
+        /// An accepted congestion event: the ratchet falls to the new anchor and the quiet period restarts.
+        pub(crate) fn congestion(&mut self, now: u64, anchor: u64) {
+            self.level = anchor;
+            self.quiet_since_ns = now.max(1);
+            self.restart();
+        }
+        fn restart(&mut self) {
+            self.run_start_ns = None;
+            self.len = 0;
+        }
+        /// Rescales the level to a new rate unit (TU change); the run restarts.
+        pub(crate) fn rescale(&mut self, old: u64, new: u64) {
+            if new != 0 {
+                self.level = (u128::from(self.level) * u128::from(old) / u128::from(new)).min(u128::from(u64::MAX)) as u64;
+            }
+            self.restart();
+        }
+        /// One ACK-backed delivery-rate sample over `(now - span_ns, now]`. `limited`: the sender was
+        /// application-limited (or otherwise not data-active) at some point of it, so the run restarts.
+        /// Returns whether the level rose.
+        pub(crate) fn sample(&mut self, now: u64, span_ns: u64, rate: u64, limited: bool, srtt_ns: u64) -> bool {
+            if limited || span_ns == 0 || rate == 0 {
+                self.restart();
+                return false;
+            }
+            self.start(now);
+            if self.run_start_ns.is_none() {
+                self.run_start_ns = Some(now.saturating_sub(span_ns));
+            }
+            if self.len == RATCHET_SAMPLES {
+                self.samples[1] = (self.samples[1].0, self.samples[0].1.min(self.samples[1].1));
+                self.samples.copy_within(1.., 0);
+                self.len -= 1;
+            }
+            self.samples[self.len] = (now, rate);
+            self.len += 1;
+            if srtt_ns == 0 {
+                return false;
+            }
+            let cut = now.saturating_sub(N_SUSTAIN.saturating_mul(srtt_ns));
+            let old = self.samples[..self.len].iter().take_while(|s| s.0 <= cut).count().min(self.len - 1);
+            if old != 0 {
+                self.samples.copy_within(old..self.len, 0);
+                self.len -= old;
+            }
+            if self.run_start_ns.is_some_and(|t| t > cut)
+                || now.saturating_sub(self.quiet_since_ns) < N_QUIET.saturating_mul(srtt_ns)
+            {
+                return false;
+            }
+            let l = self.samples[..self.len].iter().map(|s| s.1).min().unwrap_or(0);
+            if l > self.level {
+                self.level = l;
+                return true;
+            }
+            false
+        }
+    }
+    #[cfg(test)]
+    mod risk_ratchet_tests {
+        use super::{RiskRatchet, N_QUIET, N_SUSTAIN};
+        const RTT: u64 = 1_000_000;
+        const T0: u64 = 1_000_000_000;
+        /// Feeds one per-RTT sample ending at `T0 + k` RTTs; returns the level after it.
+        fn at(r: &mut RiskRatchet, k: u64, rate: u64, limited: bool) -> u64 {
+            r.sample(T0 + k * RTT, RTT, rate, limited, RTT);
+            r.level
+        }
+        fn started() -> RiskRatchet {
+            let mut r = RiskRatchet::default();
+            r.start(T0);
+            r
+        }
+        #[test]
+        fn fec_ratchet_rises_only_after_sustain_and_quiet() {
+            assert_eq!((N_SUSTAIN, N_QUIET), (20, 50));
+            let mut r = started();
+            // Continuous delivery at >= 100 (minimum 100) from the start: 20 RTTs of it are not enough
+            // until 50 RTTs have passed since the start.
+            for k in 1..N_QUIET {
+                assert_eq!(at(&mut r, k, if k % 2 == 0 { 100 } else { 120 }, false), 0, "k={k}");
+            }
+            assert_eq!(at(&mut r, N_QUIET, 120, false), 100, "L is the window minimum, not the mean");
+            // Quiet long satisfied: a higher level needs 20 full RTTs at it.
+            for k in N_QUIET + 1..N_QUIET + N_SUSTAIN {
+                let level = at(&mut r, k, 200, false);
+                assert!((100..=120).contains(&level), "k={k} level={level}");
+            }
+            assert_eq!(at(&mut r, N_QUIET + N_SUSTAIN, 200, false), 200);
+            // Upward only: lower delivery never lowers it.
+            assert_eq!(at(&mut r, N_QUIET + N_SUSTAIN + 1, 50, false), 200);
+        }
+        #[test]
+        fn fec_ratchet_dip_restarts_window() {
+            let mut r = started();
+            for k in 1..=N_QUIET {
+                at(&mut r, k, 100, false);
+            }
+            assert_eq!(r.level, 100);
+            let dip = N_QUIET + 11;
+            for k in N_QUIET + 1..dip + N_SUSTAIN {
+                let level = at(&mut r, k, if k == dip { 150 } else { 200 }, false);
+                // Until the dip ages out, the window minimum is at most the dip.
+                assert!(level <= 150, "k={k} level={level}");
+            }
+            assert_eq!(at(&mut r, dip + N_SUSTAIN, 200, false), 200);
+        }
+        #[test]
+        fn fec_ratchet_app_limited_restarts_window() {
+            let mut r = started();
+            for k in 1..=N_QUIET {
+                at(&mut r, k, 100, false);
+            }
+            let limited = N_QUIET + 11;
+            // The application-limited sample breaks "continuously" although its rate is high.
+            for k in N_QUIET + 1..limited + N_SUSTAIN {
+                assert_eq!(at(&mut r, k, 200, k == limited), 100, "k={k}");
+            }
+            assert_eq!(at(&mut r, limited + N_SUSTAIN, 200, false), 200);
+        }
+        #[test]
+        fn fec_ratchet_congestion_event_resets() {
+            let mut r = started();
+            for k in 1..=N_QUIET {
+                at(&mut r, k, 300, false);
+            }
+            assert_eq!(r.level, 300);
+            let event = N_QUIET + 5;
+            r.congestion(T0 + event * RTT, 50);
+            assert_eq!(r.level, 50, "the ratchet falls to the new cc anchor");
+            // 20 RTTs of sustained delivery are not enough until 50 RTTs after the event.
+            for k in event + 1..event + N_QUIET {
+                assert_eq!(at(&mut r, k, 300, false), 50, "k={k}");
+            }
+            assert_eq!(at(&mut r, event + N_QUIET, 300, false), 300);
+        }
+        #[test]
+        fn fec_ratchet_fine_samples_merge_conservatively() {
+            // Samples much finer than an RTT overflow the ring; merging must keep the minimum.
+            let mut r = started();
+            let step = RTT / 10;
+            let mut level = 0;
+            for i in 1..=(N_QUIET * 10) {
+                let rate = if i == N_QUIET * 10 - 100 { 70 } else { 100 };
+                r.sample(T0 + i * step, step, rate, false, RTT);
+                level = r.level;
+            }
+            assert_eq!(level, 70);
+        }
+    }
+    fn risk_anchor(s: &RiskSnapshot) -> u64 {
+        if s.pq && s.anchor != 0 {
+            s.anchor.max(s.ratchet.level)
+        } else {
+            s.anchor
+        }
     }
     #[derive(Clone, Default)]
     pub(crate) struct RiskState(Arc<Mutex<RiskSnapshot>>);
@@ -1671,13 +1998,90 @@ pub mod target_validation {
         anchor: u64,
         mode: char,
         smoothed_rtt_ns: u64,
+        pq: bool,
     ) {
         let mut s = state.0.lock().unwrap();
+        s.pq = pq;
         s.rate = rate;
         s.anchor = anchor;
         s.mode = mode;
         s.smoothed_rtt_ns = smoothed_rtt_ns;
+        if s.pq {
+            s.ratchet.start(risk_now_ns());
+        }
+        s.trace.risk_anchor_upps = risk_anchor(&s);
+        s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
+    }
+    /// A closed ACK-backed delivery window of a PQ connection: `rate` over `span_ns`, `limited` when the
+    /// sender was not data-active during it.
+    pub(crate) fn risk_delivery(state: &RiskState, span_ns: u64, rate: u64, limited: bool) {
+        let mut s = state.0.lock().unwrap();
+        if !s.pq {
+            return;
+        }
+        let srtt = s.smoothed_rtt_ns;
+        if s.ratchet.sample(risk_now_ns(), span_ns, rate, limited, srtt) {
+            s.trace.ratchet_rises += 1;
+        }
+        s.trace.ratchet_samples += 1;
+        s.trace.ratchet_limited_samples += u64::from(limited);
+        s.trace.ratchet_upps = s.ratchet.level;
+        s.trace.risk_anchor_upps = risk_anchor(&s);
+        refresh_latch(&mut s);
+    }
+    /// Any accepted congestion event at `anchor` (the new congestion-controller anchor).
+    pub(crate) fn risk_event(state: &RiskState, anchor: u64) {
+        let mut s = state.0.lock().unwrap();
+        if !s.pq {
+            return;
+        }
+        s.ratchet.congestion(risk_now_ns(), anchor);
+        s.trace.ratchet_resets += 1;
+        s.trace.ratchet_upps = s.ratchet.level;
+        refresh_latch(&mut s);
+    }
+    /// The rate unit changed (TU): the ratchet level follows the anchor's rescale.
+    pub(crate) fn risk_rescale(state: &RiskState, old: u64, new: u64) {
+        let mut s = state.0.lock().unwrap();
+        s.ratchet.rescale(old, new);
+        s.trace.ratchet_upps = s.ratchet.level;
+    }
+    pub(crate) fn risk_trace(state: &RiskState) -> crate::stp::RiskTraceInfo {
+        state.0.lock().unwrap().trace
+    }
+    /// Records the risk admission of a new logical root.
+    pub(crate) fn trace_root(state: &RiskState, a: &RiskAdmission) {
+        let mut s = state.0.lock().unwrap();
+        refresh_latch(&mut s);
+        let dup = dup_config() && duplicate_from(*s, risk_config());
+        let ppm = |x: f64| (x * 1e6).round().max(0.) as u64;
+        let quiet = s.rate == 0;
+        let t = &mut s.trace;
+        t.roots += 1;
+        t.last_risk_ppm = ppm(a.risk);
+        t.last_ratio_ppm = ppm(a.rate_over_anchor);
+        t.last_p_eff_ppm = ppm(a.p_eff);
+        t.last_proactive = 0;
+        t.last_tail = 0;
+        t.last_dup = dup;
+        t.risk_sum_ppm += t.last_risk_ppm;
+        t.ratio_sum_ppm += t.last_ratio_ppm;
+        t.p_eff_sum_ppm += t.last_p_eff_ppm;
+        t.dup_roots += u64::from(dup);
+        t.quiet_roots += u64::from(quiet);
+    }
+    /// Records proactive repairs planned at a unit's first admission (summed into its root).
+    pub(crate) fn trace_proactive(state: &RiskState, proactive: u64) {
+        let t = &mut state.0.lock().unwrap().trace;
+        t.last_proactive += proactive;
+        t.proactive_sum += proactive;
+    }
+    /// Records a root's end-of-message tail reserve (repairs added).
+    pub(crate) fn trace_tail(state: &RiskState, added: u64) {
+        let t = &mut state.0.lock().unwrap().trace;
+        t.last_tail += added;
+        t.tail_sum += added;
     }
     pub(crate) fn risk_rtt(state: &RiskState, sample_ns: u64, min_rtt_ns: u64) {
         let mut s = state.0.lock().unwrap();
@@ -1872,10 +2276,11 @@ pub mod target_validation {
         pub p_base: f64,
     }
     fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
-        let ratio = if s.anchor == 0 {
+        let anchor = risk_anchor(&s);
+        let ratio = if anchor == 0 {
             0.
         } else {
-            s.rate as f64 / s.anchor as f64
+            s.rate as f64 / anchor as f64
         };
         let ramp = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0., 1.);
         let cc = if s.anchor == 0 {
@@ -1928,10 +2333,11 @@ pub mod target_validation {
         }
     }
     fn admission_from(s: RiskSnapshot, cfg: Option<RiskConfig>, base: f64) -> RiskAdmission {
-        let ratio = if s.anchor == 0 {
+        let anchor = risk_anchor(&s);
+        let ratio = if anchor == 0 {
             0.
         } else {
-            s.rate as f64 / s.anchor as f64
+            s.rate as f64 / anchor as f64
         };
         let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
         let risk = cfg.map_or(0., |c| decision_risk(s, c, c.step == 1));

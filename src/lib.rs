@@ -18,6 +18,9 @@
 mod crypto;
 mod pq3;
 mod wirehair;
+pub mod wirehair3;
+#[doc(hidden)]
+pub mod fec_pq;
 #[doc(hidden)]
 pub mod blake3 {
     pub use ::blake3::*;

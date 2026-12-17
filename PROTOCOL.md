@@ -1006,6 +1006,12 @@ length, identity, or data value. Other unknown kinds, including zero, remain
 length-delimited. Zero-length unknown bodies consume three bytes and cannot
 cause an infinite parsing loop.
 
+The kind 4/5/6 layouts in the two tables below, and the Wirehair V1 rules in
+"Wirehair symbol and segmentation validation", apply to the Noise IK magic1
+(`CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b`) only. A PQ connection
+(`CONNECT_MAGIC1_PQ3`) uses the same kinds 1-3 and the same frame stream, but
+its symbol frames, codec and limits are those of "PQ FEC (pqIK3 only)" below.
+
 | Kind | Frame | Body fields before data | Header bytes, incl. kind/length |
 |---:|---|---|---:|
 | 1 | whole plain message | none | 3 |
@@ -1255,6 +1261,166 @@ receiver keeps a per-root ledger of admitted extents:
 A sender's restarted unit uses a fresh unit ID, preserving its root, offset and
 length. These extent rules are part of the wire interpretation, not local
 tuning parameters.
+
+### PQ FEC (pqIK3 only)
+
+Applies only to connections whose magic1 is `CONNECT_MAGIC1_PQ3`. Nothing in
+this section changes the Noise IK magic1. There is no Wirehair V1 on a PQ
+connection: every multi-datagram FEC unit is Wirehair V3 with the PQ profile
+`WHV3PQ26` (`src/wirehair3`, `Descriptor::new_pq`, `src/fec_pq.rs`). The
+profile's keys depend only on K: no message length, no symbol size and the
+fixed seed `pq_seed(K)`. One encoder plan per K serves every unit of that K at
+any symbol size.
+
+Constants:
+
+| Name | Value | Meaning |
+|---|---:|---|
+| C (`fec_pq::UNIT_CAP`) | 32 MiB = 33,554,432 | largest unit; exact length of every non-last unit |
+| `MAX_K` | 60,000 | most source symbols per unit (2..=60,000; K = 1 see below) |
+| `MIN_SYMBOL` | 576 | least multiple of 64 with 60,000 x S >= C |
+| `MAX_SYMBOL` | 16,384 | largest S |
+| largest message | 1 GiB (`MAX_JUMBOGRAM_LEN`) | as on IK; bounded further by the receive maximum |
+
+**Symbol size S.** S is a multiple of 64 in 576..=16,384. It is carried as one
+byte `s_code = S/64 - 1`; codes 0..=7 (S < 576) are invalid and the frame is
+ignored before anything is allocated, so S that is not a multiple of 64 is not
+representable. The sender picks the largest multiple of 64 that fits the
+datagram after the symbol frame header (`symbol_for_room`). With the 22-byte
+connected overhead and the headers below: IPv6/1500 (UDP payload 1452, TU 1452)
+and IPv4/1500 both give S = 1408; TU 1280 gives S = 1216; S = 576 needs TU >= 618
+(kind 4) or 627 (kind 6).
+
+**Symbol frames.** All integers little-endian. Offsets relative to the kind byte.
+
+| Kind | Byte ranges and contents | Header bytes |
+|---|---|---:|
+| 4 | kind[0], L[1..3], unit_id[3..11], block_id[11..15], unit_len[15..19], s_code[19], symbol[20..3+L] | 20 |
+| 6 | kind[0], L[1..3], unit_id[3..11], block_id[11..15], s_code[15], root_id[16..24], total[24..28], unit_index[28], symbol[29..3+L] | 29 |
+
+Kind 5 does not exist on a PQ connection (no grouped codecs); a PQ receiver
+ignores it. Kind 6 carries no unit offset or unit length: `unit_offset =
+unit_index x C` and `unit_len = min(C, total - unit_offset)`, so every non-last
+unit is exactly C bytes by construction; a receiver ignores a frame whose
+`unit_offset >= total`. Duplication flags (0x10/0x20) work as on IK.
+
+**Units.** A message of more than one datagram and at most C bytes is one
+kind-4 unit. A larger message is segmented into kind-6 units of exactly C bytes
+and a last unit of the remainder. A last unit of at most S bytes has K = 1 and
+is a repetition code: block 0 is the unit, every repair id is the unit
+zero-padded to S. K = 1 is valid only for that last unit; a kind-4 unit, or a
+non-last kind-6 unit, with K = 1 is ignored. Block lengths are as on IK: source
+blocks are S bytes except a short final one, repairs are S. Source blocks are
+the message bytes themselves (systematic).
+
+**Threshold.** A message that fits one datagram is a kind-1 frame (unchanged).
+A larger message uses FEC when its first unit has K >= 2 at the chosen S;
+otherwise it is sent as plain fragments (kinds 2/3). With S chosen as above
+K >= 2 for every multi-datagram message whenever the datagram carries a full
+symbol. When it cannot (TU < 627), S is 576 and every symbol is sent as a piece
+train (see pieces); a message larger than one datagram but at most 576 bytes
+then has K = 1 and goes as plain fragments.
+
+**Receiver validation**, all on the first packet of a unit, before any decoder
+or memory is reserved: valid s_code; `1 <= unit_len <= C` and
+`ceil(unit_len/S) <= 60,000`; K = 1 only as a segmented last unit; for kind 6:
+`C < total <= 1 GiB`, `unit_offset` a multiple of C and `< total`, and the
+derived length; the message (or root total) within the connection's receive
+maximum (`Control::SetReceiveMaximum`); the root's memory charge within the
+receive budget. A root whose units disagree with these (for example a shorter
+non-last unit) never completes.
+
+**Receive budgets.** A PQ connection is charged against
+`receive_connection_memory_limit_pq(max, queues)`, the IK connection against
+the unchanged `receive_connection_memory_limit`. Both are derived from the
+process's maximum message size: units are `min(max, C)` bytes, so a process
+whose maximum is small does not budget for 32 MiB units. The PQ decoder charge
+is the largest `Decoder::requirements(...).arena_bytes` over every valid S, plus
+the unit output, plus ingress when decoded on a worker. PQ decode workers:
+`queues x min(units per message, 2)`, at most `MAX_FEC_DECODE_WORKERS`. Partial
+symbols (pieces) add `PIECE_STATE_BYTES` (64 x 704 bytes).
+
+**Sender.** Encoder plans for K <= 256 are cached process-wide (LRU, 64
+entries) and finish in one step. Larger K run a Wirehair V3 `EncoderJob` sliced
+by the existing `EncodeBudget` on the pump thread. Decoding of units above 256
+symbols runs on the existing decoder workers, single-threaded per unit.
+
+#### PQ symbol pieces
+
+When a datagram cannot carry one S = 576 symbol frame (TU below 618/627), a
+symbol is sent as a train of n = 2..=8 pieces in separate datagrams. Pieces are
+only valid at S = 576. Each piece is the first and only frame of its datagram.
+
+- First piece: kind byte `((n + 1) << 4) | base` with base 4 or 6 (0x34..0x96),
+  then the normal PQ kind-4/6 header; L covers the header and piece 0 only.
+- Continuation: one byte `0xC0 | d`, d = 1..=15, followed by the piece bytes and
+  padding. Its predecessor piece is the packet whose data nonce is
+  `nonce - d`. Data nonces are AEAD-authenticated and unique per direction;
+  probes, keepalives and other datagrams may sit between pieces as long as each
+  gap is at most 15.
+- The B-byte block (B = the block's length) is split as evenly as possible:
+  piece j holds `floor(B/n)` bytes, plus one for the last `B mod n` pieces;
+  `n = ceil(B / min(first room, continuation room))`. A continuation's length
+  is derived from B and n; the receiver takes that many bytes after its kind
+  byte and ignores the rest (padding).
+- The receiver follows the chain from the first piece; the symbol is complete
+  when the chain reaches n pieces, and the reassembled kind-4/6 frame is then
+  processed as if it had arrived whole. Any lost piece loses the symbol.
+- Two continuations naming the same predecessor are a fork: the train is
+  discarded. A duplicate nonce is dropped (replay protection already does).
+  A first piece whose L, S or n is inconsistent is dropped. A continuation
+  whose train is never completed (first piece missing) is held only within the
+  bound below.
+- State: at most 64 held pieces per connection (each at most 288 data bytes,
+  first pieces at most 29 + 288), charged once as `PIECE_STATE_BYTES` to the
+  connection's receive budget; the oldest is evicted first, and pieces more than
+  1024 nonces behind the newest piece are dropped.
+- Duplication: a piece is never sent as a duplication copy (a copy has another
+  nonce and would break the chain). Redundancy for pieced symbols comes from
+  whole additional trains (more repair symbols).
+- Placement: within the 15-nonce window the sender may place pieces wherever
+  is convenient; nothing requires them to be adjacent (see the loss model).
+- Loss model and function. The network is lossless except in short local
+  pockets caused by capacity probing, STP's own or another flow's on the
+  path. Globally loss is not random; within a pocket, losses are independent.
+  Steady random loss (a constant rate for the whole run) is not a valid model
+  and not a design target: on a link that really lost packets all the time the
+  correct congestion response is to send nothing. Inside a pocket a symbol of n
+  pieces, each lost independently with the current packet loss rate p, is lost
+  with probability
+  `q = 1 - (1 - p)^n` (`fec_pq::symbol_loss(p, n)`), whatever the spacing of the
+  pieces inside the window. The sender sizes repairs from q instead of p. That
+  is why p is the short-term estimate, not a long-run average: loss is local,
+  so p must describe the pocket the connection is in now, not an average over
+  mostly lossless time. p is the adaptive-FEC tracker's short-term mean
+  (`LossTracker::mean`, an EWMA with weight 1/8 over samples of at least 1 s and
+  500 finalized packets, the value reported as `fec_loss_estimate`). The
+  ten-minute windowed estimate is not used for it. n is the piece count of a
+  576-byte symbol at the current TU (`pq_pieces_per_symbol`); for n = 1, which
+  is every TU >= 627 including the IPv6 minimum 1,280, q = p exactly and repair
+  sizing is unchanged.
+
+**Sender rules** (`SendQueues::fill_packet_with_dup`):
+
+- A train starts only in an empty datagram, as its only frame: the symbol frame
+  is built whole, split with `fec_pq::split_symbol_frame` for the current
+  datagram size, and the first piece sent.
+- Each following data packet carries the next continuation, before anything
+  else (a pending duplication copy, which cannot coexist with a train, comes
+  first), with d = its nonce minus its predecessor's. Probes, keepalives and ACKs
+  take nonces in between; data never does while a train is in flight.
+- If a continuation cannot be sent with d <= 15, or no longer fits the
+  datagram after the TU fell, the train is abandoned: its remaining pieces are
+  never sent (no stale continuation) and the symbol counts as lost. The next
+  data packet carries ordinary frames or a new train.
+- Loss accounting: the symbol's tags sit on the first piece's sequence number.
+  They are finalized when every piece is resolved, lost if any piece was lost or
+  never sent; the symbol counts as acknowledged only when every piece is.
+- Piece datagrams are never planned for duplication.
+- Statistics: `pq_piece_trains` (trains started) and
+  `pq_piece_trains_abandoned`.
+
+At TU >= 627 no train is ever formed and the sender is unchanged.
 
 ## Fixed-size arbitrary-window ACK
 
@@ -2601,6 +2767,63 @@ connection that keeps growing without loss can keep duplicating. Example: a
 lossless 500 Mbit/s path, 1000-byte messages every 1 ms. The rate reached
 6816 pps against a 750 pps anchor with no congestion event, and every whole
 message from about 300 ms on was sent twice.
+
+**PQ only (`CONNECT_MAGIC1_PQ3`): risk anchor ratchet and backlogged send
+rate.** The rules below apply only to the risk computation of a PQ connection
+(coded-parity admission, the tail reserve and duplication). The congestion
+controller's own rate curve and anchor never read them. An IK connection
+(`CONNECT_MAGIC1_IK`) uses the rule above unchanged. Model: the network is
+lossless except in short local pockets caused by capacity probing (ours or
+another flow's), so lossless delivery sustained at a rate is evidence that
+this rate is not a probe.
+
+    risk_anchor = max(anchor, ratchet)
+    cc          = ramp(rate_risk / risk_anchor, 0.98, 1.02)
+    rate_risk   = min(rate, send_rate)      (send_rate unknown → rate)
+
+`queue` and `raw = min(cc, queue)` are as above (qd_ref unknown → cc).
+
+The ratchet starts at 0, so risk_anchor is the anchor. It rises to a level L
+only when both of these hold, with N_SUSTAIN = 20 and N_QUIET = 50 (smoothed
+RTTs):
+
+- (a) every ACK-backed delivery-rate sample whose window overlaps the last
+  N_SUSTAIN × RTT is at least L, and those samples form one unbroken run that
+  started at least N_SUSTAIN × RTT ago. L is the minimum of the samples, not
+  their mean.
+- (b) at least N_QUIET × RTT have passed since the last accepted congestion
+  event of any kind, or since connection start if there has been none.
+
+A sample is one closed window of the fresh delivery evidence (see "Delivery
+growth limit"): the data packets newly acknowledged in it, divided by the
+window's span. A window closes after at least the feedback interval (RTT plus
+the peer's maximum ACK delay). A window in which the sender was ever
+application-limited, in an outage or not data-active breaks the run. So does
+a zero-rate window, and the run restarts at the next good sample. The
+pump-wide outgoing cap (`held`) does not break the run: delivery at a
+locally capped rate is still lossless delivery at that rate. The ratchet only
+moves upward. Every accepted congestion event sets it to the new anchor and
+restarts the quiet period of (b). A TU change rescales it like the anchor
+and restarts the run. Samples finer than the ring of 32 merge pairwise
+(latest end, lower rate), which can only lower L.
+
+send_rate is the data-packet rate the sender actually sent while
+backlogged. It is measured over consecutive windows of at least one smoothed
+RTT, so a single pacing burst does not spike it. A window in which the sender
+was application-limited or in an outage gives no value. So does a window
+whose end is more than 2 RTTs old, or one followed by an application-limited
+period. With no value, rate_risk = rate. The reason for rate_risk: rate is the
+allowed rate, which the delivery-growth limit lets run up to 2× (4× in
+startup) the delivered rate. On a sender limited by its own CPU or by the
+pump, the allowed rate therefore stays a constant factor above any
+delivery-backed anchor, however long lossless delivery lasts. Allowed
+headroom the sender never uses is not probing; sending above the sustained
+level is. The tail's kt uses the same rate_risk on PQ.
+
+Effect, lossless loopback: before this rule the risk was 1 on every root (rate
+/ anchor ≈ 300). With it the ratchet tracks the delivered rate, rate_risk
+tracks the sent rate, and the ratio settles near 1. The first roots of a
+connection, before N_QUIET × RTT, keep the old behaviour.
 
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
