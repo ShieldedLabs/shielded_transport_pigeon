@@ -10,14 +10,18 @@
 use super::tape::Tape;
 
 /// Pivots per block: 6 groups of 4.
-pub const BLOCK: usize = 24;
-const GROUPS: usize = BLOCK / 4;
+pub const BLOCK: usize = 48;
+/// Pivots per combination table (2^gb entries) for large systems; small ones
+/// (under `SMALL_U` columns) use blocks of [`SMALL_BLOCK`] and 4-bit tables.
+const GB: usize = 6;
+const SMALL_U: usize = 128;
+const SMALL_BLOCK: usize = 24;
 
 #[derive(Default)]
 pub struct GjWs {
     /// Logical row -> physical data row.
     pub perm: Vec<u32>,
-    blk: Vec<u32>,
+    blk: Vec<u64>,
     /// Per row: pivots of the current 64-column word it absorbed (bit
     /// words right of that word are updated lazily, M4RI style).
     wmask: Vec<u64>,
@@ -108,10 +112,14 @@ pub struct GjRun {
     col: usize,
     tab: u32,
     done: bool,
+    /// Pivots per block and per table.
+    bs: usize,
+    gb: usize,
 }
 
 impl GjRun {
-    pub fn start(nrows: usize, tape: &mut Tape, ws: &mut GjWs) -> Self {
+    /// `u` is the column count (an upper bound on the pivots).
+    pub fn start(nrows: usize, u: usize, tape: &mut Tape, ws: &mut GjWs) -> Self {
         ws.perm.clear();
         ws.perm.extend(0..nrows as u32);
         ws.blk.clear();
@@ -123,8 +131,9 @@ impl GjRun {
         ws.wload = false;
         ws.wcol.clear();
         ws.wcol.resize(nrows, 0);
-        let tab = tape.alloc(GROUPS * 16);
-        GjRun { rank: 0, col: 0, tab, done: false }
+        let (bs, gb) = if u < SMALL_U { (SMALL_BLOCK, 4) } else { (BLOCK, GB) };
+        let tab = tape.alloc(bs.min(u.max(1)).div_ceil(gb) << gb);
+        GjRun { rank: 0, col: 0, tab, done: false, bs, gb }
     }
 
     /// One block of pivots; true when the elimination is complete.
@@ -149,10 +158,10 @@ impl GjRun {
         let tab = self.tab;
         let mut rank = self.rank;
         let mut col = self.col;
-        let mut before = [0u32; BLOCK];
+        let mut before = [0u64; BLOCK];
         let mut pphys = [0usize; BLOCK];
         let mut n = 0usize;
-        while col < u && n < BLOCK && rank < eligible {
+        while col < u && n < self.bs && rank < eligible {
             let (w, sh) = (col / 64, col % 64);
             if w != ws.wcur || !ws.wload {
                 flush_word(bits, uw, nrows, ws);
@@ -183,14 +192,14 @@ impl GjRun {
             // Branch-free: every other row XORs the pivot row's current word
             // under a mask; the words to its right are deferred to flush_word.
             let pw = ws.wcol[rank];
-            let blkbit = 1u32 << n;
+            let blkbit = 1u64 << n;
             let wbit = 1u64 << (ws.wpiv.len() - 1);
             // The pivot row would XOR itself to zero: skip it by restoring after.
             let (pm, pb) = (ws.wmask[rank], ws.blk[rank]);
             for ((x, b), m) in ws.wcol[..nrows].iter_mut().zip(&mut ws.blk[..nrows]).zip(&mut ws.wmask[..nrows]) {
                 let mask = 0u64.wrapping_sub((*x >> sh) & 1);
                 *x ^= pw & mask;
-                *b ^= blkbit & mask as u32;
+                *b ^= blkbit & mask;
                 *m ^= wbit & mask;
             }
             ws.wcol[rank] = pw;
@@ -221,20 +230,21 @@ impl GjRun {
             }
             tape.end_srcs(at);
         }
-        // Tables: tab[g][v] = XOR of P_{4g+i} for bits i of v.
-        let ngroups = n.div_ceil(4);
+        // Tables: tab[g][v] = XOR of P_{gb*g+i} for bits i of v.
+        let (gb, ge) = (self.gb, 1usize << self.gb);
+        let ngroups = n.div_ceil(gb);
         for g in 0..ngroups {
-            let tb = tab + (g * 16) as u32;
-            for v in 1..16usize {
+            let tb = tab + (g * ge) as u32;
+            for v in 1..ge {
                 let low = v.trailing_zeros() as usize;
-                if 4 * g + low >= n {
+                if gb * g + low >= n {
                     continue;
                 }
                 let rest_v = v & (v - 1);
-                let p = base + pphys[4 * g + low] as u32;
+                let p = base + pphys[gb * g + low] as u32;
                 if rest_v == 0 {
                     tape.set(tb + v as u32, &[p]);
-                } else if (rest_v.ilog2() as usize) + 4 * g < n {
+                } else if (rest_v.ilog2() as usize) + gb * g < n {
                     tape.set(tb + v as u32, &[tb + rest_v as u32, p]);
                 }
             }
@@ -248,9 +258,9 @@ impl GjRun {
             ws.blk[i] = 0;
             let at = tape.begin(true, base + ws.perm[i]);
             for g in 0..ngroups {
-                let v = (m >> (4 * g)) & 15;
+                let v = ((m >> (gb * g)) as usize) & (ge - 1);
                 if v != 0 {
-                    tape.push_src(tab + g as u32 * 16 + v);
+                    tape.push_src(tab + (g * ge + v) as u32);
                 }
             }
             tape.end_srcs(at);
@@ -263,7 +273,7 @@ impl GjRun {
 
 /// Eliminates over `nrows` rows of `uw` words (`bits`) and records the data
 /// work on their blocks (physical row `i` is tape slot `base + i`; the
-/// combination tables use `GROUPS * 16` slots from `tab`). Only rows `< eligible` may become
+/// combination tables use up to `BLOCK / GB << GB` slots from `tab`). Only rows `< eligible` may become
 /// pivots; the others (heavy rows) are just reduced. Appends `(column,
 /// logical row)` for each pivot. Afterwards logical row `i` has its bits at
 /// `bits[i]` and its data at physical row `ws.perm[i]`.
@@ -279,6 +289,6 @@ pub fn eliminate(
     ws: &mut GjWs,
     pivots: &mut Vec<(u32, u32)>,
 ) {
-    let mut run = GjRun::start(nrows, tape, ws);
+    let mut run = GjRun::start(nrows, u, tape, ws);
     while !run.block(bits, uw, u, nrows, eligible, tape, base, ws, pivots) {}
 }

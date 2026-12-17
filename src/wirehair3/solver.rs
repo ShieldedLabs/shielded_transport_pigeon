@@ -1015,7 +1015,7 @@ impl PlanJob {
                     ws.dense.extend_from_slice(&ws.heavy_b);
                     tape.marks.push(tape.len());
                     self.pivots.clear();
-                    self.gj = gj::GjRun::start(nrows, tape, &mut ws.gj);
+                    self.gj = gj::GjRun::start(nrows, self.u, tape, &mut ws.gj);
                     *budget -= (nrows * self.uw) as i64 / 4;
                     self.enter(ws, PH_GJ, None);
                 }
