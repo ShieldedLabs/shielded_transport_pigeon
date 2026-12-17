@@ -66,6 +66,12 @@ pub struct Workspace {
     inactive: Vec<u32>,
     fbits: Vec<u64>,
     hcol: Vec<(u64, u64)>,
+    /// Heavy RHS inputs: their (A, B) masks.
+    hmask: Vec<(u64, u64)>,
+    /// The slots of those inputs.
+    hsrc: Vec<u32>,
+    /// Per output row and input chunk: the 4-bit input pattern.
+    hpat: Vec<u8>,
     resid_rows: Vec<u32>,
     dense: Vec<u64>,
     heavy_a: Vec<u64>,
@@ -345,6 +351,8 @@ pub struct PlanJob {
     u: usize,
     uw: usize,
     use_buckets: bool,
+    /// Heavy RHS through 4-input combination slots (`hgrp` = first, 16 per chunk), 0 = off.
+    hgrp: u32,
     per_col: bool,
     fweight: usize,
     bucket0: u32,
@@ -970,6 +978,101 @@ impl PlanJob {
                     self.enter(ws, PH_HEAVY_RHS, None);
                 }
                 PH_HEAVY_RHS => {
+                    if self.i == 0 {
+                        self.hgrp = 0;
+                    }
+                    if self.i == 0 {
+                        // Sort the inputs (peeled columns, or the tag buckets) per 4 output
+                        // rows into 15 pattern buckets when that beats one gather per row.
+                        ws.hmask.clear();
+                        ws.hsrc.clear();
+                        if self.use_buckets {
+                            for b in 0..nb {
+                                if ws.bkt_off[b + 1] > ws.bkt_off[b] {
+                                    let t = g.pre.tag_r[b];
+                                    ws.hmask.push((t.a, t.b));
+                                    ws.hsrc.push(self.bucket0 + b as u32);
+                                }
+                            }
+                        } else {
+                            for &(v, _) in &ws.order {
+                                let v = v as usize;
+                                let tc = &g.pre.tag_coords_3[v * 3..v * 3 + 3];
+                                let (t0, t1, t2) = (g.pre.tag_r[tc[0] as usize], g.pre.tag_r[m + tc[1] as usize], g.pre.tag_r[2 * m + tc[2] as usize]);
+                                ws.hmask.push((t0.a ^ t1.a ^ t2.a, t0.b ^ t1.b ^ t2.b));
+                                ws.hsrc.push(v as u32);
+                            }
+                        }
+                        // Four Russians over the inputs: per chunk of 4 inputs, the
+                        // combinations some output row uses (and their prefixes) become
+                        // slots; each output row then takes one slot per chunk.
+                        let direct: usize = ws.hmask.iter().map(|mk| (mk.0.count_ones() + mk.1.count_ones()) as usize).sum();
+                        let nc = ws.hmask.len().div_ceil(4);
+                        ws.hpat.clear();
+                        ws.hpat.resize(2 * h * nc, 0);
+                        let mut need = vec![0u16; nc];
+                        let mut cost = 0usize;
+                        for j in 0..2 * h {
+                            for c in 0..nc {
+                                let mut p = 0u8;
+                                for (t, mk) in ws.hmask[4 * c..(4 * c + 4).min(ws.hmask.len())].iter().enumerate() {
+                                    let m = if j < h { mk.0 >> j } else { mk.1 >> (j - h) };
+                                    p |= ((m & 1) as u8) << t;
+                                }
+                                ws.hpat[j * nc + c] = p;
+                                need[c] |= 1 << p;
+                                cost += (p != 0) as usize;
+                            }
+                        }
+                        for nd in need.iter_mut() {
+                            for p in (1..16u16).rev() {
+                                if *nd >> p & 1 != 0 {
+                                    *nd |= 1 << (p & (p - 1));
+                                }
+                            }
+                            for p in 1..16u16 {
+                                if *nd >> p & 1 != 0 && p.count_ones() >= 2 {
+                                    cost += 2;
+                                }
+                            }
+                        }
+                        if cost < direct {
+                            self.hgrp = tape.alloc(16 * nc);
+                            for (c, &nd) in need.iter().enumerate() {
+                                for p in 3..16u32 {
+                                    if nd >> p & 1 != 0 && p.count_ones() >= 2 {
+                                        let at = tape.begin(false, self.hgrp + 16 * c as u32 + p);
+                                        let rest = p & (p - 1);
+                                        let src = if rest.count_ones() == 1 { ws.hsrc[4 * c + rest.trailing_zeros() as usize] } else { self.hgrp + 16 * c as u32 + rest };
+                                        tape.push_src(src);
+                                        tape.push_src(ws.hsrc[4 * c + p.trailing_zeros() as usize]);
+                                        tape.end_srcs(at);
+                                    }
+                                }
+                            }
+                            *budget -= 4 * cost as i64;
+                        }
+                    }
+                    if self.hgrp != 0 {
+                        let nc = ws.hmask.len().div_ceil(4);
+                        let lo = self.i;
+                        let hi = chunk_end(lo, 2 * h, budget, 4 + 3 * nc as i64);
+                        for j in lo..hi {
+                            let at = tape.begin(false, self.rhs0 + (self.q + j) as u32);
+                            for c in 0..nc {
+                                let p = ws.hpat[j * nc + c] as u32;
+                                if p != 0 {
+                                    tape.push_src(if p.count_ones() == 1 { ws.hsrc[4 * c + p.trailing_zeros() as usize] } else { self.hgrp + 16 * c as u32 + p });
+                                }
+                            }
+                            tape.end_srcs(at);
+                        }
+                        self.i = hi;
+                        if hi == 2 * h {
+                            self.enter(ws, PH_GJ_START, Some("Gauss-Jordan"));
+                        }
+                        continue;
+                    }
                     // Output row j (< 2h) gathers the inputs whose mask has bit j.
                     let per = if self.use_buckets { nb } else { ws.order.len() } as i64;
                     let lo = self.i;
