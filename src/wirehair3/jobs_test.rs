@@ -407,6 +407,55 @@ fn decoder_in_place_matches_message() {
     }
 }
 
+/// A systematic block that was missing arrives while the in-place solve runs: the
+/// caller stores it at home and registers it, as a transport would. The solve neither
+/// needs nor disturbs it, and the buffer ends up as the message.
+#[test]
+fn decoder_in_place_late_systematic() {
+    for (desc, at, lost) in [
+        (Descriptor::new(1748 * 1216 - 5, 1216, 2).unwrap(), 100, 40),
+        (Descriptor::new_pq(400 * 1408 - 77, 1408).unwrap(), 100, 300),
+        (Descriptor::new_pq(3000 * 1408 - 77, 1408).unwrap(), 2990, 10),
+    ] {
+        let k = desc.block_count;
+        let sb = desc.block_bytes as usize;
+        let m = msg(desc.message_bytes as usize, k as u64 + 17);
+        let enc = Encoder::new(desc, &m).unwrap();
+        let pk = pocket_packets(&enc, k, at, lost, 0);
+        let mut buf = vec![0x5Au8; m.len()];
+        let mut d = Decoder::new_deferred(desc, 8).unwrap();
+        for (id, p) in &pk {
+            if *id < k {
+                let home = *id as usize * sb;
+                buf[home..home + p.len()].copy_from_slice(p);
+                d.push_in_place(*id).unwrap();
+            } else {
+                d.push_packet_deferred(*id, p).unwrap();
+            }
+        }
+        let mut late = (at..at + lost).chain([k - 1]);
+        let mut steps = 0u64;
+        while d.run_solve_in_place(&mut buf, &mut EncodeBudget::steps(1)).unwrap() != DecodeStatus::Decoded {
+            steps += 1;
+            assert!(steps < 10_000_000 && d.solve_pending(), "K={k}");
+            // Every third step one of the lost blocks (and the final block again) shows up.
+            if steps % 3 == 0 {
+                if let Some(id) = late.next() {
+                    let home = id as usize * sb;
+                    let len = desc.packet_bytes(id) as usize;
+                    buf[home..home + len].copy_from_slice(&m[home..home + len]);
+                    // A full row pool refuses it, which a transport ignores: the solve
+                    // writes that block anyway.
+                    let r = d.push_in_place(id);
+                    assert!(matches!(r, Ok(DecodeStatus::NeedMore) | Err(Error::PoolFull)), "K={k}: {r:?}");
+                }
+            }
+        }
+        assert!(steps > 3, "K={k}: the solve took steps");
+        assert!(buf == m, "K={k}");
+    }
+}
+
 /// A rejected resumable attempt waits for a new row, then solves.
 #[test]
 fn decoder_solve_job_retries_after_more_rows() {
@@ -452,8 +501,10 @@ fn decoder_solve_job_report() {
         let desc = Descriptor::new_pq(k as u64 * s as u64, s).unwrap();
         let m = msg(desc.message_bytes as usize, 7);
         let enc = Encoder::new(desc, &m).unwrap();
-        let lost = (k / 50).max(4);
-        let pk = pocket_packets(&enc, k, k / 3, lost, 4);
+        // WH3_LOST: lost systematic packets (default K/50).
+        let lost = std::env::var("WH3_LOST").ok().and_then(|v| v.parse().ok()).unwrap_or((k / 50).max(4)).min(k);
+        let at = (k / 3).min(k - lost);
+        let pk = pocket_packets(&enc, k, at, lost, 4);
         let t = Instant::now();
         let mut d = Decoder::new_deferred(desc, 64).unwrap();
         let tnew = t.elapsed().as_secs_f64() * 1e6;
@@ -475,7 +526,7 @@ fn decoder_solve_job_report() {
         let total = t0.elapsed().as_secs_f64() * 1e3;
         let mut blk = vec![0u8; s as usize];
         let mut emax = 0f64;
-        for id in k / 3..k / 3 + lost {
+        for id in at..at + lost {
             let t = Instant::now();
             d.recover_block(id, &mut blk).unwrap();
             emax = emax.max(t.elapsed().as_secs_f64() * 1e6);
@@ -489,6 +540,33 @@ fn decoder_solve_job_report() {
             p(0.99),
             p(1.0)
         );
+        // In place: systematic blocks at home in the message buffer, missing ones written there.
+        let mut buf = vec![0u8; m.len()];
+        let mut d = Decoder::new_deferred(desc, 64).unwrap();
+        for (id, p) in &pk {
+            if *id < k {
+                let home = *id as usize * s as usize;
+                buf[home..home + p.len()].copy_from_slice(p);
+                d.push_in_place(*id).unwrap();
+            } else {
+                d.push_packet_deferred(*id, p).unwrap();
+            }
+        }
+        let mut times = Vec::new();
+        let t0 = Instant::now();
+        loop {
+            let t = Instant::now();
+            let r = d.run_solve_in_place(&mut buf, &mut EncodeBudget::steps(1)).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+            if r == DecodeStatus::Decoded {
+                break;
+            }
+        }
+        let total = t0.elapsed().as_secs_f64() * 1e3;
+        assert!(buf == m);
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        println!("  in place: solve {} steps total {total:.2} ms, step us p50 {:.0} p99 {:.0} max {:.0}", times.len(), p(0.5), p(0.99), p(1.0));
     }
 }
 
