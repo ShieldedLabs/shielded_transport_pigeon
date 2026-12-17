@@ -944,7 +944,7 @@ impl Decoder {
         }
         // A blocking solve replaces any resumable one in progress (it would share `ws`).
         self.job = None;
-        self.build_step(&mut i64::MAX)?;
+        self.build_step(&mut { i64::MAX })?;
         self.try_decode(par)
     }
 
@@ -975,7 +975,7 @@ impl Decoder {
 
     fn solve_step(&mut self) -> Result<()> {
         if self.pre_job.is_some() {
-            self.build_step(&mut PLAN_STEP_UNITS.clone())?;
+            self.build_step(&mut { PLAN_STEP_UNITS })?;
             return Ok(());
         }
         let sb = self.desc.block_bytes as usize;
