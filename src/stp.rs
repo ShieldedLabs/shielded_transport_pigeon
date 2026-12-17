@@ -1452,8 +1452,8 @@ pub struct RiskTraceInfo {
     pub roots: u64,
     /// Roots admitted while the delay bound quieted presumed risk (rate 0).
     pub quiet_roots: u64,
-    /// PQ roots sent well below the risk anchor by an application-limited sender: no proactive repair,
-    /// no tail reserve (PROTOCOL.md, "Application-limited roots").
+    /// PQ roots sent well below the risk anchor by an application-limited sender: only the repair
+    /// floor, no tail reserve (PROTOCOL.md, "Application-limited roots").
     pub slow_roots: u64,
     /// Roots admitted while whole-frame duplication was active.
     pub dup_roots: u64,

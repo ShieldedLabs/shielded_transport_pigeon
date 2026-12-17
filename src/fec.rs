@@ -2282,7 +2282,8 @@ pub mod target_validation {
         pub mode: char,
         pub p_base: f64,
         /// PQ root sent well below the risk anchor by an application-limited sender: no loss is
-        /// expected, so it plans no proactive repair and no tail reserve ([`SLOW_FRACTION`]).
+        /// expected, so it plans only the repair floor ([`pq_floor_repairs`]) and no tail reserve
+        /// ([`SLOW_FRACTION`]).
         pub slow: bool,
     }
     /// A PQ root is *slow* when the sender is not backlogged and the rate the root is actually sent at
@@ -2655,12 +2656,13 @@ pub mod target_validation {
             pq,
         )
     }
-    /// The plan of a slow PQ root ([`RiskAdmission::slow`]): no proactive repair.
+    /// The plan of a slow PQ root ([`RiskAdmission::slow`]): the repair floor alone.
     fn slow_plan(k: u32, mix_draw: u64) -> Result<Plan, String> {
         if k == 0 || k > PQ_MAX_PLAN_K {
             return Err("unsupported frozen target K/selector".into());
         }
-        Ok(Plan { k, proactive: 0, lower: 0, upper: 0, upper_probability: 1., mix_threshold: u64::MAX, mix_draw })
+        let r = pq_floor_repairs(k);
+        Ok(Plan { k, proactive: r, lower: r, upper: r, upper_probability: 1., mix_threshold: u64::MAX, mix_draw })
     }
     fn validate_unit_extent(offset: u32, len: u32, total: u32) -> Result<(), String> {
         if len == 0 || total == 0 || offset.checked_add(len).is_none_or(|end| end > total) {
@@ -2809,7 +2811,29 @@ pub mod target_validation {
             return Ok(plan);
         }
         let (floor, _, _) = policy_parameters(profile, tv_override())?;
-        Ok(pq_pocket_plan(plan, loss.map_or(floor, |l| l.0), floor))
+        Ok(pq_repair_floor(pq_pocket_plan(plan, loss.map_or(floor, |l| l.0), floor)))
+    }
+    /// PQ repair floor (PROTOCOL.md, "PQ repair floor"): every PQ plan of K >= 2 sources carries at least
+    /// `max(1, ceil(K / 100))` proactive repairs. A direct repair floor, not a design-loss floor. It is not
+    /// applied to the tail reserve, which the root's own floor repairs already cover.
+    pub(crate) fn pq_floor_repairs(k: u32) -> u32 {
+        if k < 2 { 0 } else { k.div_ceil(100).max(1) }
+    }
+    pub(crate) fn pq_repair_floor(plan: Plan) -> Plan {
+        let f = pq_floor_repairs(plan.k);
+        if plan.lower >= f {
+            return plan;
+        }
+        let mut out = plan;
+        out.proactive = plan.proactive.max(f);
+        out.lower = f;
+        out.upper = plan.upper.max(f);
+        if out.lower == out.upper {
+            out.proactive = f;
+            out.upper_probability = 1.;
+            out.mix_threshold = u64::MAX;
+        }
+        out
     }
     /// PQ pocket sizing (PROTOCOL.md, "Design loss and risk", "PQ pocket sizing"): loss happens only in
     /// short local pockets, and inside a pocket two consecutive packets are never both lost. A root of
@@ -3338,7 +3362,11 @@ pub mod target_validation {
             let a = risk_admission(&st, 3);
             assert!(a.slow && a.risk == 0., "{a:?}");
             let plan = plan_at_unit_admission(3, 2, CONFIG.0, 1, a, 0, 4000, 4000, true).unwrap();
-            assert_eq!((plan.proactive, plan.upper), (0, 0));
+            assert_eq!((plan.proactive, plan.lower, plan.upper), (1, 1, 1));
+            for (k, r) in [(2, 1), (100, 1), (101, 2), (1834, 19), (60_000, 600)] {
+                let plan = plan_at_admission(k, 2, CONFIG.0, 1, a, true).unwrap();
+                assert_eq!((plan.proactive, plan.lower, plan.upper), (r, r, r), "k={k}");
+            }
             // Not slow at or above half the anchor (risk 0 there still plans the floor rule).
             let a = risk_admission(&state(6000, 10_000, Some((6000, 40_000))), 3);
             assert!(!a.slow && a.risk == 0., "{a:?}");
@@ -3366,8 +3394,9 @@ pub mod target_validation {
                     let plan = plan_at_admission(k, 2, CONFIG.0, draw(k as u64), a, true).unwrap();
                     assert_eq!((plan.proactive, plan.lower, plan.upper), (1, 1, 1), "k={k} p={p}");
                 }
+                // At the loss floor the pocket rule plans 0; the repair floor keeps 1.
                 let a = RiskAdmission { p_eff: floor, ..Default::default() };
-                assert_eq!(plan_at_admission(k, 2, CONFIG.0, 7, a, true).unwrap().proactive, 0, "k={k}");
+                assert_eq!(plan_at_admission(k, 2, CONFIG.0, 7, a, true).unwrap().upper, 1, "k={k}");
             }
             // K = 1 and IK are unchanged.
             let a = RiskAdmission { p_eff: 0.1, ..Default::default() };
@@ -3389,11 +3418,12 @@ pub mod target_validation {
                         assert!(plan.upper >= prev_k && plan.upper >= prev_p[i], "k={k} p={p} {plan:?}");
                         prev_k = plan.upper;
                         prev_p[i] = plan.upper;
+                        assert!(plan.lower >= pq_floor_repairs(k), "k={k} p={p}");
                         if k > POCKET_SMALL_K {
-                            assert!(plan.upper <= eps.upper, "never above the epsilon rule: k={k} p={p}");
+                            assert!(plan.upper <= eps.upper.max(pq_floor_repairs(k)), "k={k} p={p}");
                         }
                         if k >= POCKET_BLEND_K {
-                            assert_eq!(plan, eps, "k={k} p={p}");
+                            assert_eq!(plan, pq_repair_floor(eps), "k={k} p={p}");
                         }
                     }
                 }
