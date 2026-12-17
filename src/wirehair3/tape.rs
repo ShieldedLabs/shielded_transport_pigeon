@@ -45,9 +45,79 @@ pub struct Tape {
     pub row_order: Vec<u32>,
     /// Phase boundaries (op-word positions), for profiling.
     pub marks: Vec<usize>,
+    /// Output slots of a plan made for selected outputs
+    /// ([`super::solver::PlanJob::with_outputs`]): `nout` slots from `out0`.
+    pub out0: u32,
+    pub nout: usize,
+    /// Op words before pass 2 (the final values of the peeled columns), when the
+    /// plan recorded one: up to there slot `c` of a peeled column holds its pass-1
+    /// value and the inactive columns are final ([`super::solver::DirectForm`]).
+    pub p2_start: usize,
 }
 
 impl Tape {
+    /// Timing experiment (bench only): op statistics, and optionally the ops stably
+    /// sorted by source count (the result of running such a tape is meaningless).
+    #[cfg(test)]
+    pub fn exp_sort_by_count(&mut self, sort: bool) -> String {
+        let mut spans = Vec::new();
+        let mut pos = 0;
+        let mut hist = [0usize; 12];
+        let mut changes = 0;
+        let mut last = usize::MAX;
+        while pos < self.ops.len() {
+            let n = (self.ops[pos] >> 4) as usize;
+            hist[n.min(11)] += 1;
+            changes += (n != last) as usize;
+            last = n;
+            spans.push((self.ops[pos] & 15, n, pos));
+            pos += 2 + n;
+        }
+        let mut out = format!("{} ops, {} count changes, hist by srcs {:?}", spans.len(), changes, hist);
+        // Distance (in ops) from each slot source to the op that last wrote it, per segment.
+        let mut wrote = vec![usize::MAX; self.nslots];
+        let mut cuts = vec![0usize];
+        cuts.extend(self.marks.iter().copied());
+        cuts.push(self.ops.len());
+        let mut seg = 0;
+        let mut dh = vec![[0usize; 16]; cuts.len()];
+        let mut stage = vec![0usize; cuts.len()];
+        for (j, &(op, n, pos)) in spans.iter().enumerate() {
+            while pos >= cuts[seg + 1] {
+                seg += 1;
+            }
+            if op != OP_MUL {
+                for &sl in &self.ops[pos + 2..pos + 2 + n] {
+                    if sl & SRC != 0 {
+                        stage[seg] += 1;
+                    } else if wrote[sl as usize] != usize::MAX {
+                        let dist = j - wrote[sl as usize];
+                        dh[seg][(usize::BITS - dist.leading_zeros()).min(15) as usize] += 1;
+                    } else {
+                        dh[seg][0] += 1;
+                    }
+                }
+            }
+            let dst = self.ops[pos + 1];
+            if dst & SRC == 0 {
+                wrote[dst as usize] = j;
+            }
+        }
+        for sg in 0..cuts.len() - 1 {
+            out += &format!("\n    seg {sg}: stage srcs {}, slot srcs by log2(op distance) {:?}", stage[sg], dh[sg]);
+        }
+        if sort {
+            spans.sort_by_key(|x| (x.0, x.1));
+            let mut ops = Vec::with_capacity(self.ops.len());
+            for (_, n, pos) in spans {
+                ops.extend_from_slice(&self.ops[pos..pos + 2 + n]);
+            }
+            self.ops = ops;
+            self.marks.clear();
+        }
+        out
+    }
+
     pub fn clear(&mut self, nslots: usize) {
         self.ops.clear();
         self.consts.clear();
@@ -55,6 +125,25 @@ impl Tape {
         self.ndata = nslots;
         self.nrows = 0;
         self.row_order.clear();
+        self.out0 = 0;
+        self.nout = 0;
+        self.p2_start = 0;
+    }
+
+    /// Starts this tape as `src` without its pass 2: slots and constants now, the
+    /// op words through [`Self::copy_ops`]. Rows ([`Self::row_order`]) are the caller's.
+    pub fn begin_copy(&mut self, src: &Tape, extra_words: usize) {
+        self.clear(src.nslots);
+        self.ndata = src.ndata;
+        self.marks.clear();
+        self.consts.extend_from_slice(&src.consts);
+        self.ops.reserve(src.p2_start + extra_words);
+    }
+
+    /// Copies the next op words of `src`, up to position `to`.
+    pub fn copy_ops(&mut self, src: &Tape, to: usize) {
+        let from = self.ops.len();
+        self.ops.extend_from_slice(&src.ops[from..to]);
     }
 
     /// Reserves `count` scratch slots; returns the first.
@@ -332,7 +421,51 @@ pub const GROUP: usize = 2;
 pub const GROUP_WIDE: usize = 4;
 /// See [`GROUP_WIDE`].
 pub const GROUP_WIDE_SLOTS: usize = 40000;
-const _: () = assert!(GROUP >= 1 && GROUP <= 4 && GROUP_WIDE >= 1 && GROUP_WIDE <= 4);
+/// The largest group size.
+pub const GROUP_MAX: usize = 4;
+const _: () = assert!(GROUP >= 1 && GROUP <= GROUP_MAX && GROUP_WIDE >= 1 && GROUP_WIDE <= GROUP_MAX);
+
+/// XOR of columns `cols` (`SENTINEL16` entries skipped) of group chunk `d`
+/// (`gs` blocks per column) into the first `gs` blocks of `out`.
+pub fn sum_cols(d: &[Blk], gs: usize, cols: &[u16], out: &mut [Blk; GROUP_MAX]) {
+    #[inline(always)]
+    fn go<const G: usize>(d: &[Blk], cols: &[u16], out: &mut [Blk; GROUP_MAX]) {
+        let mut a = [[0u64; 8]; G];
+        for &c in cols {
+            if c != super::prf::SENTINEL16 {
+                let b: &[Blk; G] = d[c as usize * G..][..G].try_into().expect("group");
+                for j in 0..G {
+                    for l in 0..8 {
+                        a[j][l] ^= b[j][l];
+                    }
+                }
+            }
+        }
+        out[..G].copy_from_slice(&a);
+    }
+    match gs {
+        1 => go::<1>(d, cols, out),
+        2 => go::<2>(d, cols, out),
+        3 => go::<3>(d, cols, out),
+        4 => go::<4>(d, cols, out),
+        _ => unreachable!("GROUP <= 4"),
+    }
+}
+
+/// Writes `blks` as bytes to `out`, which may end inside a block.
+pub fn put_blocks(out: &mut [u8], blks: &[Blk]) {
+    let full = out.len() / STRIP;
+    for (o, b) in out.chunks_exact_mut(STRIP).zip(blks) {
+        for l in 0..8 {
+            o[l * 8..l * 8 + 8].copy_from_slice(&b[l].to_le_bytes());
+        }
+    }
+    let rem = out.len() - full * STRIP;
+    if rem != 0 {
+        let by = to_bytes(&blks[full]);
+        out[full * STRIP..].copy_from_slice(&by[..rem]);
+    }
+}
 
 /// Layout of a strip-major buffer for a block of `strips` strips: groups of
 /// [`Layout::group`] strips (the last may be smaller), each `nslots` slots of
