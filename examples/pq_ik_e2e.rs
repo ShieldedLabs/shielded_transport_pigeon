@@ -4,6 +4,7 @@
 //!
 //!   cargo run --release --example pq_ik_e2e -- [--part 1,2,3] [--reps N] [--sizes 100,1K,..,100M]
 //!       [--out FILE.csv] [--profile DIR --profile-size 16M --profile-secs 8]
+//!       [--part 5 --sizes5 20K,64k,1M]  (first message on a fresh connection; WH3_MAGIC=pq|ik runs one magic)
 //!
 //! Three processes: this coordinator, a receiver child and a sender child (the same binary, `child rx|tx`), so
 //! getrusage of each child is the CPU of one side only (pump thread, FEC decode workers, its own main thread)
@@ -289,14 +290,15 @@ fn cpu_line(pump_cpu: &AtomicU64, main_cpu: u64) -> String {
 
 /// Receiver: `expect N` arms a batch (reply `ok`); after N messages it prints `done N bytes t_first t_last bad`.
 /// `log 1|0` prints `m id len t` per message. `cpu`, `stats`, `quit`.
-fn child_rx(magic: &str, port: u16) {
+fn child_rx(magic: &str, port: u16, log_from_start: bool) {
     let (pump, mut ep) = make_pump(port);
     assert!(ep.try_listen(&keypair(magic, RX_SEED)));
     let (stop, pump_cpu) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
     let worker = start_worker(pump, stop.clone(), pump_cpu.clone());
     let cmds = stdin_lines();
     say("ready".into());
-    let (mut expect, mut count, mut bytes, mut bad, mut t_first, mut t_last, mut log) = (0u64, 0u64, 0u64, 0u64, 0, 0, false);
+    let (mut expect, mut count, mut bytes, mut bad, mut t_first, mut t_last, mut log) =
+        (0u64, 0u64, 0u64, 0u64, 0, 0, log_from_start);
     loop {
         let mut busy = false;
         while let Some(ev) = ep.try_recv() {
@@ -356,8 +358,9 @@ fn child_rx(magic: &str, port: u16) {
 
 /// Sender: connects to `[::1]:to`. `prep LEN COUNT FIRST_ID` builds messages; `go Q` submits them on queue Q,
 /// then prints `sent t_first t_last`. `ping ID LEN Q` submits one message at once and prints `s ID t`.
-/// `cpu`, `stats`, `quit`.
-fn child_tx(magic: &str, port: u16, to: u16) {
+/// `cpu`, `stats`, `quit`. With `first` = Some(LEN) it submits message id 1 of LEN bytes on queue 0 as soon as
+/// Connected arrives and prints `first t_connected t_submitted` (part 5).
+fn child_tx(magic: &str, port: u16, to: u16, first: Option<usize>) {
     let (pump, mut ep) = make_pump(port);
     let my = keypair(magic, TX_SEED);
     assert!(ep.try_listen(&my));
@@ -376,7 +379,17 @@ fn child_tx(magic: &str, port: u16, to: u16) {
         while let Some(ev) = ep.try_recv() {
             busy = true;
             match ev {
-                Event::Connected { .. } => say("connected".into()),
+                Event::Connected { .. } => {
+                    let t_conn = now_ns();
+                    if let Some(len) = first {
+                        let mut m = build(1, len);
+                        while !ep.try_send(peer, 0, Dscp::BestEffort, &mut m) {
+                            std::thread::yield_now();
+                        }
+                        say(format!("first {t_conn} {}", now_ns()));
+                    }
+                    say("connected".into());
+                }
                 Event::ConnectFailed { reason, .. } => say(format!("connectfailed {reason:?}")),
                 Event::Disconnected { reason, .. } => say(format!("disconnected {reason:?}")),
                 _ => {}
@@ -590,7 +603,10 @@ struct Relay {
     counts: Arc<Mutex<RelayCounts>>,
     join: Option<std::thread::JoinHandle<()>>,
     port: u16,
+    /// (arrival ns, UDP payload bytes) of the first `SIZE_LOG_CAP` sender-to-receiver datagrams (part 5).
+    sizes: Arc<Mutex<Vec<(u64, usize)>>>,
 }
+const SIZE_LOG_CAP: usize = 16384;
 impl Relay {
     fn start(cfg: PathCfg, sender: SocketAddr, receiver: SocketAddr) -> Self {
         let sock = UdpSocket::bind("[::1]:0").unwrap();
@@ -599,12 +615,13 @@ impl Relay {
         let stop = Arc::new(AtomicBool::new(false));
         let mtu = Arc::new(AtomicUsize::new(1500));
         let counts = Arc::new(Mutex::new(RelayCounts::default()));
-        let (st, m, c) = (stop.clone(), mtu.clone(), counts.clone());
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let (st, m, c, z) = (stop.clone(), mtu.clone(), counts.clone(), sizes.clone());
         let join = std::thread::Builder::new()
             .name("relay".into())
-            .spawn(move || relay_loop(cfg, sock, sender, receiver, st, m, c))
+            .spawn(move || relay_loop(cfg, sock, sender, receiver, st, m, c, z))
             .unwrap();
-        Relay { stop, mtu, counts, join: Some(join), port }
+        Relay { stop, mtu, counts, join: Some(join), port, sizes }
     }
     fn take(&self) -> RelayCounts {
         std::mem::take(&mut *self.counts.lock().unwrap())
@@ -631,6 +648,7 @@ fn relay_loop(
     stop: Arc<AtomicBool>,
     mtu: Arc<AtomicUsize>,
     counts: Arc<Mutex<RelayCounts>>,
+    sizes: Arc<Mutex<Vec<(u64, usize)>>>,
 ) {
     let ns_per_byte = if cfg.rate_bps > 0.0 { 8e9 / cfg.rate_bps } else { 0.0 };
     let mut buf = vec![0u8; 65536];
@@ -678,6 +696,10 @@ fn relay_loop(
             }
             if src == sender {
                 c.fwd += 1;
+                let mut z = sizes.lock().unwrap();
+                if z.len() < SIZE_LOG_CAP {
+                    z.push((t, len));
+                }
                 let fin = if cfg.rate_bps > 0.0 {
                     if backlog + wire > cfg.queue_bytes {
                         c.queue_drops += 1;
@@ -740,16 +762,25 @@ struct Batch {
 }
 impl Run {
     fn start(magic: &'static str, path: Option<PathCfg>) -> Self {
+        Self::start_with(magic, path, None)
+    }
+    /// `first` = Some(LEN): the sender submits one LEN-byte message the moment it is Connected and the receiver
+    /// logs `m id len t` from the start (part 5).
+    fn start_with(magic: &'static str, path: Option<PathCfg>, first: Option<usize>) -> Self {
         let (tx_port, rx_port) = (free_port(), free_port());
         let a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
         let b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let mut rx = Child::spawn(&s(&["child", "rx", magic, &rx_port.to_string()]), &format!("{magic}-rx"));
+        let rx_log = if first.is_some() { "log" } else { "nolog" };
+        let mut rx = Child::spawn(&s(&["child", "rx", magic, &rx_port.to_string(), rx_log]), &format!("{magic}-rx"));
         rx.wait("ready", 30.0).expect("rx ready");
         let relay = path.map(|p| Relay::start(p, a, b));
         let to = relay.as_ref().map_or(rx_port, |r| r.port);
-        let mut tx =
-            Child::spawn(&s(&["child", "tx", magic, &tx_port.to_string(), &to.to_string()]), &format!("{magic}-tx"));
+        let mut tx_args = s(&["child", "tx", magic, &tx_port.to_string(), &to.to_string()]);
+        if let Some(len) = first {
+            tx_args.push(len.to_string());
+        }
+        let mut tx = Child::spawn(&tx_args, &format!("{magic}-tx"));
         tx.wait("ready", 30.0).expect("tx ready");
         tx.wait("connected", 40.0).expect("connect");
         Run { tx, rx, relay, magic, next_id: 1, path }
@@ -1159,6 +1190,57 @@ fn part3(rec: &mut Rec, reps: usize) {
     }
 }
 
+/// Part 5: the first message on a fresh connection. For each path (a zero-delay relay on loopback, and a 50 ms RTT
+/// lossless relay; both 1500-byte MTU, so the full TU is 1452) and size, fresh children per run; the sender submits
+/// the message on Connected. Metrics, from the sender's Connected event: completion of that message (from its
+/// submission), and the first sender datagram of at least 448 (handshake size), 1204 (startup trial) and 1452
+/// (full TU) bytes. A metric is NaN when no such datagram was forwarded within 2 s after the message completed.
+fn part5(rec: &mut Rec, reps: usize, sizes: &[usize]) {
+    let magics: Vec<&'static str> = match std::env::var("WH3_MAGIC").as_deref() {
+        Ok("pq") => vec!["pq"],
+        Ok("ik") => vec!["ik"],
+        _ => vec!["ik", "pq"],
+    };
+    for (cond, delay_ns) in [("loopback", 0u64), ("rtt50ms", 25_000_000)] {
+        let path = PathCfg { rate_bps: 0.0, delay_ns, queue_bytes: 0, cross: false };
+        for r in 0..reps {
+            for &len in sizes {
+                let n = size_name(len);
+                for k in 0..magics.len() {
+                    let magic = magics[(k + r) % magics.len()];
+                    let mut run = Run::start_with(magic, Some(path), Some(len));
+                    let f = run.tx.wait("first", 10.0).expect("first submitted");
+                    let (t_conn, t_sub): (u64, u64) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+                    let m = run.rx.wait("m", run.timeout(len as u64));
+                    std::thread::sleep(Duration::from_millis(2000));
+                    let log = std::mem::take(&mut *run.relay.as_ref().unwrap().sizes.lock().unwrap());
+                    let ms = |t: u64| (t as f64 - t_conn as f64) / 1e6;
+                    let first_ge = |b: usize| {
+                        log.iter().find(|&&(t, l)| t >= t_conn && l >= b).map_or(f64::NAN, |&(t, _)| ms(t))
+                    };
+                    let done = m.map(|m| {
+                        assert_eq!(m[1], "1");
+                        m[3].parse::<u64>().unwrap()
+                    });
+                    rec.put("5-fresh", cond, &format!("{n}_first_msg_ms"), magic,
+                        done.map_or(f64::NAN, |d| (d as f64 - t_sub as f64) / 1e6));
+                    rec.put("5-fresh", cond, &format!("{n}_ge448_ms"), magic, first_ge(448));
+                    rec.put("5-fresh", cond, &format!("{n}_ge1204_ms"), magic, first_ge(1204));
+                    rec.put("5-fresh", cond, &format!("{n}_ge1452_ms"), magic, first_ge(1452));
+                    // The first 1452 datagram is the trial probe; the second is the first full-TU send after it.
+                    let full = log.iter().filter(|&&(t, l)| t >= t_conn && l >= 1452).nth(1).map(|&(t, _)| t);
+                    rec.put("5-fresh", cond, &format!("{n}_full_tu_send_ms"), magic, full.map_or(f64::NAN, ms));
+                    let end = full.unwrap_or(u64::MAX);
+                    let small = log.iter().filter(|&&(t, l)| t >= t_conn && t < end && l < 448).count();
+                    rec.put("5-fresh", cond, &format!("{n}_dgrams_lt448_before_full"), magic, small as f64);
+                    let first_data = log.iter().find(|&&(t, l)| t >= t_conn && l != 448).map_or(0, |&(_, l)| l);
+                    eprintln!("[{:.0}s] rep {r} {cond} {magic} {n}: first non-448 datagram {first_data} B", el());
+                }
+            }
+        }
+    }
+}
+
 fn sampler(dir: &str, file: String, pid: u32, secs: u64) -> Option<std::process::Child> {
     (dir != "none").then(|| {
         Command::new("sample")
@@ -1271,8 +1353,8 @@ fn main() {
         let magic = args[2].clone();
         let port: u16 = args[3].parse().unwrap();
         match args[1].as_str() {
-            "rx" => child_rx(&magic, port),
-            "tx" => child_tx(&magic, port, args[4].parse().unwrap()),
+            "rx" => child_rx(&magic, port, args.get(4).is_some_and(|a| a == "log")),
+            "tx" => child_tx(&magic, port, args[4].parse().unwrap(), args.get(5).map(|a| a.parse().unwrap())),
             r => panic!("role {r}"),
         }
         return;
@@ -1300,6 +1382,10 @@ fn main() {
     }
     if parts.contains(&3) {
         part3(&mut rec, reps);
+    }
+    if parts.contains(&5) {
+        let sizes5: Vec<usize> = get("--sizes5").unwrap_or("20K,64k,1M".into()).split(',').map(parse_size).collect();
+        part5(&mut rec, reps, &sizes5);
     }
     rec.table();
 }
