@@ -211,10 +211,9 @@ pub fn plan(g: &Graph, ids: &[u32], ws: &mut Workspace) -> Result<(), SolveError
 const PH_START: u8 = 0;
 const PH_ROWS: u8 = 1;
 const PH_PRE_ROWS: u8 = 2;
-const PH_COL_COUNT: u8 = 3;
+const PH_COL_ALLOC: u8 = 3;
 const PH_COL_PREFIX: u8 = 4;
 const PH_COL_FILL: u8 = 5;
-const PH_PEEL_HOT: u8 = 6;
 const PH_PEEL_SETUP: u8 = 7;
 const PH_PEEL_DEG1: u8 = 8;
 const PH_PEEL_HUBS: u8 = 9;
@@ -420,7 +419,11 @@ impl PlanJob {
                     ws.row_off.clear();
                     ws.row_cols.clear();
                     ws.row_off.push(0);
+                    // Exact capacity up front: growth by reallocation copies (slow steps).
+                    ws.row_off.reserve(m_rows + 1);
+                    ws.row_cols.reserve(mrx * sd + g.pre.cols.len());
                     ws.row_hot.clear();
+                    ws.row_hot.reserve(m_rows);
                     ws.col_off.clear();
                     ws.col_off.resize(n + 1, 0);
                     self.enter(ws, PH_ROWS, Some("Row"));
@@ -455,7 +458,12 @@ impl PlanJob {
                 }
                 PH_PRE_ROWS => {
                     let lo = self.i;
-                    let hi = chunk_end(lo, s, budget, 16 * C_ENTRY);
+                    // Chunked by entries: a few LDPC rows are long.
+                    let off = &g.pre.offsets[..=s];
+                    let room = (*budget / (6 * C_ENTRY)).max(1) as u64;
+                    let lim = off[lo] as u64 + room;
+                    let hi = (lo + 1).max(lo + off[lo + 1..].partition_point(|&x| (x as u64) <= lim)).min(s);
+                    *budget -= (off[hi] - off[lo]) as i64 * 6 * C_ENTRY + (hi - lo) as i64 * 4;
                     for r in lo..hi {
                         let (b, e) = (g.pre.offsets[r] as usize, g.pre.offsets[r + 1] as usize);
                         let mut x = 0u32;
@@ -478,12 +486,20 @@ impl PlanJob {
                     for i in 0..n {
                         ws.col_off[i + 1] += ws.col_off[i];
                     }
-                    *budget -= n as i64;
-                    ws.col_rows.clear();
-                    ws.col_rows.resize(ws.row_cols.len(), 0);
                     ws.col_fill.clear();
                     ws.col_fill.extend_from_slice(&ws.col_off[..n]);
-                    self.enter(ws, PH_COL_FILL, None);
+                    *budget -= 2 * n as i64;
+                    ws.col_rows.clear();
+                    self.enter(ws, PH_COL_ALLOC, None);
+                }
+                PH_COL_ALLOC => {
+                    // Grown in slices: first touch of fresh pages is slow.
+                    let total = ws.row_cols.len();
+                    let to = chunk_end(ws.col_rows.len(), total, budget, 1);
+                    ws.col_rows.resize(to, 0);
+                    if to == total {
+                        self.enter(ws, PH_COL_FILL, None);
+                    }
                 }
                 PH_COL_FILL => {
                     let lo = self.i;
