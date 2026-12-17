@@ -33,6 +33,7 @@ pub trait RowSource {
 }
 
 /// Static per-descriptor graph: parameters, keys and the precode/tags.
+#[derive(Clone)]
 pub struct Graph {
     pub pm: PcParams,
     pub keys: PrfKeys,

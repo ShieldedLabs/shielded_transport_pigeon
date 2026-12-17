@@ -300,15 +300,57 @@ impl RowSource for MessageRows<'_> {
     }
 }
 
+/// The message-independent part of an encoder for one [`Descriptor`]: the
+/// code graph and, for small K, the intermediate blocks as coefficient
+/// vectors over the source blocks. Build it once and pass it to
+/// [`Encoder::with_plan`] for every message with the same descriptor; with a
+/// symbolic plan the encoder setup is then only a few copies. The graph
+/// depends on the whole descriptor (the PRF keys bind message length, block
+/// size, seed and K), so a plan is reusable only for an identical descriptor.
+#[derive(Clone)]
+pub struct EncoderPlan {
+    desc: Descriptor,
+    graph: Graph,
+    kern: &'static KernelTable,
+    /// Coefficient vectors (n x `sym_bytes(K)`), empty when the message
+    /// must be solved on data.
+    coef: Vec<u8>,
+}
+
+impl EncoderPlan {
+    pub fn new(desc: Descriptor) -> Result<Self> {
+        let graph = build_graph(&desc)?;
+        let kern = kernels::select();
+        let sb = desc.block_bytes as usize;
+        let k = desc.block_count as usize;
+        let sym_max = if kern.fast_mul { SYM_MAX_LANES_ENC_FAST_MUL } else { SYM_MAX_LANES_ENC };
+        let mut coef = Vec::new();
+        if k <= sym_max && sym_bytes(k) < sb {
+            let ids: Vec<u32> = (0..k as u32).collect();
+            let unit = UnitRows::new(k);
+            coef = vec![0u8; graph.pm.n as usize * unit.sbc];
+            solver::solve(&graph, kern, &ids, &unit, unit.sbc, &mut Workspace::default(), &mut coef).map_err(|_| Error::BadSeed)?;
+        }
+        Ok(EncoderPlan { desc, graph, kern, coef })
+    }
+
+    pub fn descriptor(&self) -> Descriptor {
+        self.desc
+    }
+
+    /// True when encoders from this plan need no solve of their own.
+    pub fn is_symbolic(&self) -> bool {
+        !self.coef.is_empty()
+    }
+}
+
 /// Encoder over a borrowed message.
 pub struct Encoder<'a> {
     desc: Descriptor,
     msg: &'a [u8],
-    graph: Graph,
-    kern: &'static KernelTable,
+    plan: std::borrow::Cow<'a, EncoderPlan>,
+    /// Intermediate blocks on data (empty for a symbolic plan).
     d: Vec<u8>,
-    /// Symbolic mode: `d` holds coefficient vectors over the K source rows.
-    sym: bool,
     last: Vec<u8>,
 }
 
@@ -319,34 +361,32 @@ impl<'a> Encoder<'a> {
 
     /// Builds the code and solves for the intermediate blocks of `message` (exactly `message_bytes` long).
     pub fn new(desc: Descriptor, message: &'a [u8]) -> Result<Self> {
+        Self::from_plan(std::borrow::Cow::Owned(EncoderPlan::new(desc)?), message)
+    }
+
+    /// Like [`Self::new`] with a prepared plan for the same descriptor.
+    pub fn with_plan(plan: &'a EncoderPlan, message: &'a [u8]) -> Result<Self> {
+        Self::from_plan(std::borrow::Cow::Borrowed(plan), message)
+    }
+
+    fn from_plan(plan: std::borrow::Cow<'a, EncoderPlan>, message: &'a [u8]) -> Result<Self> {
+        let desc = plan.desc;
         if message.len() as u64 != desc.message_bytes {
             return Err(Error::InvalidSize);
         }
-        let graph = build_graph(&desc)?;
-        let kern = kernels::select();
         let sb = desc.block_bytes as usize;
         let k = desc.block_count as usize;
         let mut last = vec![0u8; sb];
         let fb = desc.final_block_bytes as usize;
         last[..fb].copy_from_slice(&message[(k - 1) * sb..]);
-        let ids: Vec<u32> = (0..k as u32).collect();
-        let mut ws = Workspace::default();
-        let sym_max = if kern.fast_mul { SYM_MAX_LANES_ENC_FAST_MUL } else { SYM_MAX_LANES_ENC };
-        let sym = k <= sym_max && sym_bytes(k) < sb;
-        let mut d;
-        let r = if sym {
-            let unit = UnitRows::new(k);
-            d = vec![0u8; graph.pm.n as usize * unit.sbc];
-            solver::solve(&graph, kern, &ids, &unit, unit.sbc, &mut ws, &mut d)
-        } else {
+        let mut d = Vec::new();
+        if !plan.is_symbolic() {
+            let ids: Vec<u32> = (0..k as u32).collect();
             let rows = MessageRows { msg: message, sb, last: &last, k };
-            d = vec![0u8; graph.pm.n as usize * sb];
-            solver::solve(&graph, kern, &ids, &rows, sb, &mut ws, &mut d)
-        };
-        r.map_err(|e| match e {
-            SolveError::BadSeed | SolveError::RankDeficient => Error::BadSeed,
-        })?;
-        Ok(Encoder { desc, msg: message, graph, kern, d, sym, last })
+            d = vec![0u8; plan.graph.pm.n as usize * sb];
+            solver::solve(&plan.graph, plan.kern, &ids, &rows, sb, &mut Workspace::default(), &mut d).map_err(|_| Error::BadSeed)?;
+        }
+        Ok(Encoder { desc, msg: message, plan, d, last })
     }
 
     pub fn descriptor(&self) -> Descriptor {
@@ -365,14 +405,15 @@ impl<'a> Encoder<'a> {
             out[..len].copy_from_slice(&self.msg[off..off + len]);
             return Ok(len);
         }
-        if self.sym {
+        let p = &*self.plan;
+        if p.is_symbolic() {
             let k = self.desc.block_count as usize;
             let rows = MessageRows { msg: self.msg, sb, last: &self.last, k };
             let mut cv = [0u8; SYM_MAX_LANES_DEC * 8];
             let sbc = sym_bytes(k);
-            emit_from_coef(&self.graph, self.kern, &self.d, sbc, k, &rows, id, &mut cv[..sbc], &mut out[..sb])?;
+            emit_from_coef(&p.graph, p.kern, &p.coef, sbc, k, &rows, id, &mut cv[..sbc], &mut out[..sb])?;
         } else {
-            emit_from_d(&self.graph, self.kern, &self.d, sb, id, &mut out[..sb])?;
+            emit_from_d(&p.graph, p.kern, &self.d, sb, id, &mut out[..sb])?;
         }
         Ok(sb)
     }

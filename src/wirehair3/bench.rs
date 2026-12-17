@@ -263,3 +263,46 @@ fn small_k_report() {
         println!("K={k:3} S={s}: enc+2 repairs {e:7.1} us   1-loss decode+recover {d:7.1} us");
     }
 }
+
+#[test]
+fn plan_reuse_matches_new() {
+    use super::*;
+    for &(k, s) in &[(2u32, 1216u32), (5, 128), (16, 1216), (32, 1408), (100, 1216)] {
+        let len = k as usize * s as usize - 5;
+        let desc = Descriptor::new(len as u64, s, 7).unwrap();
+        let plan = EncoderPlan::new(desc).unwrap();
+        for m in 0..3u8 {
+            let msg: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(m + 3) ^ m).collect();
+            let a = Encoder::new(desc, &msg).unwrap();
+            let b = Encoder::with_plan(&plan, &msg).unwrap();
+            let (mut x, mut y) = (vec![0u8; s as usize], vec![0u8; s as usize]);
+            for id in (0..k + 4).chain([1000, 54321]) {
+                let n = a.emit_packet_into(id, &mut x).unwrap();
+                assert_eq!(n, b.emit_packet_into(id, &mut y).unwrap());
+                assert_eq!(x[..n], y[..n], "K={k} S={s} id={id}");
+            }
+        }
+        assert!(Encoder::with_plan(&plan, &vec![0u8; len + 1]).is_err());
+    }
+}
+
+#[test]
+#[ignore]
+fn plan_setup_speed() {
+    use super::*;
+    for k in [2u32, 8, 16, 32] {
+        let s = 1216u32;
+        let msg = vec![9u8; k as usize * s as usize];
+        let desc = Descriptor::new(msg.len() as u64, s, 0).unwrap();
+        let plan = EncoderPlan::new(desc).unwrap();
+        let mut buf = vec![0u8; s as usize];
+        let n = 20000;
+        let t = Instant::now();
+        for _ in 0..n {
+            let e = Encoder::with_plan(&plan, std::hint::black_box(&msg)).unwrap();
+            e.emit_packet_into(k, &mut buf).unwrap();
+            e.emit_packet_into(k + 1, &mut buf).unwrap();
+        }
+        println!("K={k} S={s}: with_plan + 2 repairs {:.2} us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
+}

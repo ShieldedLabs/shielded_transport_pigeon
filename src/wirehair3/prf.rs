@@ -440,6 +440,7 @@ pub fn sample_support_batch(pm: &PcParams, keys: &PrfKeys, ids: Option<&[u32]>, 
 }
 
 /// Output of the precode/tag builder.
+#[derive(Clone)]
 pub struct Precode {
     /// CSR row offsets, length s+1.
     pub offsets: Vec<u32>,
