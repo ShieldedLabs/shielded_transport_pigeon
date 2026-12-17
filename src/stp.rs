@@ -3140,7 +3140,9 @@ impl UnreliableSendBuffer {
     fn encoder_initialized(f: &mut FecSendSlot) -> bool {
         #[cfg(test)]
         if matches!(f.encoder, FecEncoderState::Deferred) {
-            f.encoder = match crate::fec::encode_message(f.message.clone(), f.block_bytes) {
+            f.encoder = match fec_layout(f.pq, f.message.len(), f.block_bytes)
+                .and_then(|l| crate::fec::encode_message_layout(f.message.clone(), l))
+            {
                 Some(encoder) => FecEncoderState::Ready(encoder),
                 None => FecEncoderState::Failed,
             };
@@ -8999,6 +9001,7 @@ fn fec_receive_block_waking(
     package_id: u64,
     message_len: usize,
     block_bytes: usize,
+    pq: bool,
     block_id: u32,
     data: &[u8],
     done_tx: &std::sync::mpsc::Sender<FecCompletion>,
@@ -9011,7 +9014,11 @@ fn fec_receive_block_waking(
         return None;
     }
     slot.blocks_received = slot.blocks_received.saturating_add(1);
-    let layout = MessageLayout::new(message_len, block_bytes)?;
+    let layout = if pq {
+        MessageLayout::new_pq(message_len, block_bytes)?
+    } else {
+        MessageLayout::new(message_len, block_bytes)?
+    };
     if !valid_fec_symbol(layout, block_id, data.len()) {
         return None;
     }
@@ -9079,7 +9086,7 @@ fn fec_receive_block_waking(
             slot.reservation = Some(reservation);
             slot.state = FecRecvState::SourceOnly(Box::new(SourceOnly::new(layout)));
         } else {
-            slot.state = match MessageDecoder::new(message_len, block_bytes) {
+            slot.state = match MessageDecoder::with_layout(layout) {
                 Some(d) => {
                     slot.reservation = Some(reservation);
                     FecRecvState::Inline(Box::new(d))
@@ -11837,6 +11844,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     package_id,
                                                     message_len,
                                                     block_bytes,
+                                                    pq_fec,
                                                     block_id,
                                                     data,
                                                     &fec_done_tx,
@@ -15211,6 +15219,7 @@ mod tests {
                 package,
                 message.len(),
                 1000,
+                false,
                 b,
                 &message[at..(at + 1000).min(message.len())],
                 &tx,

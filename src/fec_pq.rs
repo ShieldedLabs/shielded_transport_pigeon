@@ -501,6 +501,52 @@ mod tests {
     }
 
     #[test]
+    fn systematic_blocks_are_message_slices() {
+        for (len, s) in [(3000, 1408), (5000, 576), (70_000, 1408)] {
+            let msg = message(len, 5);
+            let (enc, _) = encoder(&msg, 0, len, s);
+            let mut buf = vec![0u8; s];
+            for id in 0..len.div_ceil(s) {
+                let n = enc.block_into(id as u32, &mut buf).unwrap();
+                assert_eq!(&buf[..n], &msg[id * s..(id * s + s).min(len)], "len={len} s={s} id={id}");
+            }
+        }
+    }
+
+    /// Through `crate::fec` as STP's receiver uses it: originals inline, then a decoder from them plus repairs.
+    #[test]
+    fn fec_layer_source_only_then_repairs() {
+        use crate::fec::{DecodeStatus, MessageDecoder, MessageEncodeJob, MessageLayout, SourceOnly};
+        for (len, s, drop_every) in [(3000, 1408, 2u32), (70_000, 1408, 3), (5000, 576, 4)] {
+            let msg = message(len, 9);
+            let layout = MessageLayout::new_pq(len, s).unwrap();
+            let mut job = MessageEncodeJob::new(msg.clone(), layout).unwrap();
+            assert!(matches!(job.run(&mut EncodeBudget::unlimited()), JobPoll::Ready));
+            let mut enc = job.finish().unwrap();
+            let mut src = SourceOnly::new(layout);
+            let mut dec: Option<MessageDecoder> = None;
+            let mut buf = vec![0u8; s];
+            let mut done = None;
+            for id in 0u32..1000 {
+                if id % drop_every == 0 {
+                    continue;
+                }
+                let n = enc.block_into(id, &mut buf).unwrap();
+                if (id as usize) < layout.k && dec.is_none() {
+                    src.insert(id, &buf[..n]).unwrap();
+                    continue;
+                }
+                let d = dec.get_or_insert_with(|| src.decoder().unwrap());
+                if d.add(id, &buf[..n]).unwrap() == DecodeStatus::Done {
+                    done = d.recover();
+                    break;
+                }
+            }
+            assert!(done.unwrap() == msg[..], "len={len} s={s}");
+        }
+    }
+
+    #[test]
     fn repetition_unit() {
         let msg = message(10_000, 3);
         let (enc, _) = encoder(&msg, 9_000, 1000, 1152);
