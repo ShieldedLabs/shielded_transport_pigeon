@@ -101,3 +101,87 @@ fn pq_rx_decode_bench() {
         );
     }
 }
+
+/// Encoder-plan numbers for the plan-cache decision (ignored): stepped build time and
+/// longest step, and a w3 in-place decode with pocket losses with and without the plan.
+/// `PQRX_CASES` as above.
+#[test]
+#[ignore]
+fn pq_rx_plan_bench() {
+    use crate::wirehair3 as w3;
+    let cases = std::env::var("PQRX_CASES").unwrap_or("16777216@9152,33554432@9152,33554432@576".into());
+    for c in cases.split(',') {
+        let (len, s) = c.split_once('@').unwrap();
+        let (len, s): (usize, usize) = (len.parse().unwrap(), s.parse().unwrap());
+        let desc = w3::Descriptor::new_pq(len as u64, s as u32).unwrap();
+        let k = desc.block_count();
+        let (mut build, mut maxs, mut steps) = (Vec::new(), 0f64, 0);
+        let mut plan = None;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut job = w3::EncoderPlanJob::new(desc).unwrap();
+            let p = loop {
+                let ts = Instant::now();
+                let r = job.step();
+                maxs = f64::max(maxs, ts.elapsed().as_secs_f64() * 1e6);
+                steps += 1;
+                if let Some(r) = r {
+                    break r.unwrap();
+                }
+            };
+            build.push(t.elapsed().as_secs_f64() * 1e6);
+            plan = Some(p);
+        }
+        let plan = plan.unwrap();
+        build.sort_by(f64::total_cmp);
+        let mut x = len as u64 ^ 0x51;
+        let msg: Vec<u8> = (0..len).map(|_| rng(&mut x) as u8).collect();
+        let enc = w3::Encoder::with_pq_plan(&plan, desc, &msg).unwrap();
+        // Pockets: three windows of 30-40 at 0.3 inside.
+        let mut lost = vec![false; k as usize];
+        let mut y = 77u64;
+        for w in 0..3usize {
+            let n = 30 + (rng(&mut y) % 11) as usize;
+            let at = (k as usize / 3) * w + rng(&mut y) as usize % (k as usize / 3 - n);
+            for l in &mut lost[at..at + n] {
+                *l = rng(&mut y) % 10 < 3;
+            }
+        }
+        let m = lost.iter().filter(|&&l| l).count() as u32;
+        let mut res = [Vec::new(), Vec::new()];
+        let mut pb = vec![0u8; s];
+        for rep in 0..6 {
+            let with = rep % 2 == 1;
+            let mut buf = vec![0u8; len];
+            let mut d = w3::Decoder::new_deferred(desc, 24).unwrap();
+            for id in (0..k).filter(|&i| !lost[i as usize]) {
+                let n = enc.emit_packet_into(id, &mut pb).unwrap();
+                buf[id as usize * s..id as usize * s + n].copy_from_slice(&pb[..n]);
+                d.push_in_place(id).unwrap();
+            }
+            for id in k..k + m + 1 {
+                let n = enc.emit_packet_into(id, &mut pb).unwrap();
+                d.push_packet_deferred(id, &pb[..n]).unwrap();
+            }
+            let t = Instant::now();
+            let st = if with {
+                d.run_solve_in_place_with_plan(&plan, &mut buf, &mut EncodeBudget::unlimited())
+            } else {
+                d.run_solve_in_place(&mut buf, &mut EncodeBudget::unlimited())
+            };
+            res[with as usize].push(t.elapsed().as_secs_f64() * 1e6);
+            assert_eq!(st.unwrap(), w3::DecodeStatus::Decoded);
+            assert!(buf == msg);
+        }
+        for r in &mut res {
+            r.sort_by(f64::total_cmp);
+        }
+        println!(
+            "PLAN K={k} S={s}: build median {:.0} us (max step {maxs:.0} us, {} steps), missing {m}: in place {:.0} us, with plan {:.0} us",
+            build[1],
+            steps / 3,
+            res[0][1],
+            res[1][1]
+        );
+    }
+}

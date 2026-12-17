@@ -185,6 +185,17 @@ pub fn cached_plan(k: usize) -> Option<Arc<w3::EncoderPlan>> {
     Some(plan)
 }
 
+/// The cached PQ encoder plan for K, if a local encoder put one there: a lookup only (no
+/// build, no LRU promotion), so what a peer sends cannot build, insert or reorder plans.
+/// None for K <= [`SYM_MAX_K`], whose plans are symbolic (no tape to decode with).
+fn peek_plan(k: usize) -> Option<Arc<w3::EncoderPlan>> {
+    if !(SYM_MAX_K + 1..=PLAN_CACHE_MAX_K).contains(&k) {
+        return None;
+    }
+    let plans = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    plans.iter().find(|(pk, _)| *pk as usize == k).map(|(_, p)| p.clone())
+}
+
 /// Extends a borrow of data owned by an `Arc` held next to the borrower.
 ///
 /// SAFETY (callers): the `Arc` is stored in the same struct as the borrower, declared AFTER it (so dropped after it),
@@ -385,6 +396,9 @@ pub struct Decoder {
     seen: Vec<u64>,
     sys: usize,
     dec: Option<w3::Decoder>,
+    /// The encoder plan of this K, when the local cache had it as `dec` was made: the
+    /// solve then skips building its own plan (up to `w3::PLAN_SOLVE_MAX_MISSING` missing).
+    plan: Option<Arc<w3::EncoderPlan>>,
     /// Systematic ids below this were registered in place with `dec`.
     replay: usize,
     done: bool,
@@ -404,6 +418,7 @@ impl Decoder {
             seen: vec![0; k.div_ceil(64)],
             sys: 0,
             dec: None,
+            plan: None,
             replay: 0,
             done: false,
             deferred: false,
@@ -502,6 +517,7 @@ impl Decoder {
             if self.dec.is_none() {
                 let desc = w3::Descriptor::new_pq(self.len as u64, self.s as u32).map_err(|_| PushError::Failed)?;
                 self.dec = Some(w3::Decoder::new_deferred(desc, DECODER_EXTRA_ROWS).map_err(|_| PushError::Failed)?);
+                self.plan = peek_plan(self.k);
                 self.replay = 0;
             }
             Self::feed(self.dec.as_mut().expect("solver"), id, data)?;
@@ -517,7 +533,9 @@ impl Decoder {
     /// True while [`Self::run`] has work to do without new blocks.
     pub fn pending(&self) -> bool {
         match &self.dec {
-            Some(d) if !self.done => self.replay < self.k || d.solve_pending(),
+            Some(d) if !self.done => {
+                self.replay < self.k || if self.plan.is_some() { d.solve_pending_with_plan() } else { d.solve_pending() }
+            }
             _ => false,
         }
     }
@@ -534,10 +552,16 @@ impl Decoder {
                 }
                 self.replay = to;
             } else {
-                let st = dec.run_solve_in_place(&mut self.out, &mut crate::wirehair::EncodeBudget::steps(1)).map_err(Self::map)?;
+                let step = &mut crate::wirehair::EncodeBudget::steps(1);
+                let st = match &self.plan {
+                    Some(plan) => dec.run_solve_in_place_with_plan(plan, &mut self.out, step),
+                    None => dec.run_solve_in_place(&mut self.out, step),
+                }
+                .map_err(Self::map)?;
                 if st == w3::DecodeStatus::Decoded {
                     // Every missing block is at its home in `out`.
                     self.dec = None;
+                    self.plan = None;
                     self.done = true;
                 }
             }
@@ -955,6 +979,36 @@ mod tests {
         let mut out = vec![0u8; len];
         assert!(dec.recover_into(&mut out));
         assert!(out == msg[..]);
+    }
+
+    /// With this K's encoder plan in the local cache, a deferred decode solves with it
+    /// (a lookup only: the receiver never builds one) and gives the message.
+    #[test]
+    fn deferred_decode_with_cached_plan() {
+        for (k, s) in [(200usize, 1408usize), (130, 9152)] {
+            let len = k * s - 5;
+            let msg = message(len, k as u64);
+            let (enc, _) = encoder(&msg, 0, len, s);
+            assert!(cached_plan(k).is_some());
+            assert!(peek_plan(k).is_some() && peek_plan(64).is_none());
+            let lost = pocket_lost(k, &[(20, 36), (90, 32)], k as u64);
+            let m = lost.iter().filter(|&&l| l).count() as u32;
+            let mut dec = Decoder::new(len, s).unwrap();
+            dec.set_deferred(true);
+            let mut buf = vec![0u8; s];
+            for id in (0..k as u32).filter(|&i| !lost[i as usize]).chain(k as u32..k as u32 + m + 1) {
+                let n = enc.block_into(id, &mut buf).unwrap();
+                assert_eq!(dec.add(id, &buf[..n]), Ok(Push::NeedMore));
+            }
+            assert!(dec.plan.is_some());
+            let mut steps = 0;
+            while dec.run(&mut EncodeBudget::steps(1)) != Ok(Push::Done) {
+                steps += 1;
+                assert!(steps < 100_000 && dec.pending(), "K={k}");
+            }
+            let mut out = vec![0u8; len];
+            assert!(dec.recover_into(&mut out) && out == msg[..], "K={k}");
+        }
     }
 
     #[test]
