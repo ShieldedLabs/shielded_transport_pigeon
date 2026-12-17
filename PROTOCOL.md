@@ -2693,75 +2693,107 @@ Selector 2 plan (hi, lo, w), is:
 - **K ≥ 1000**: the ε rule alone. A unit that long can be covered by a whole
   pocket, where losses over the unit look independent.
 
-The rule is monotone in K and in p. The same rule sizes the tail reserve (on kt,
-"End-of-message tail parity"), so a root of K ≤ 10 above the floor carries one
-repair in total: its tail reserve is at most 1 and the planned, still unsent
-repair already covers it. A **slow** root (application-limited, "Design loss
-and risk") plans the repair floor below and no tail reserve, at any K.
+The rule is monotone in K and in p. It is used only when the root is probing
+(risk > 0, so p_eff > P); a root that is not probing plans the repair floor
+alone (below). The same rule sizes the tail reserve (on kt, "End-of-message
+tail parity"), so a probing root of K ≤ 10 carries one repair in total: its
+tail reserve is at most 1 and the planned, still unsent repair already covers
+it.
 
-**PQ repair floor.** PQ never plans zero coded repair: for K ≥ 2 every plan
-(root or unit) has `lower ≥ max(1, ceil(K/100))`, applied after the rules
-above as `max(floor, plan)` (lower, upper and the drawn count; a plan whose
-lower and upper meet is fixed). This is a direct repair floor, not a
-design-loss floor: it gives 1 repair for K = 2..100, 19 at K = 1834 and 600 at
-K = 60,000, whereas a design-loss floor p ≥ 0.01 would give the ε rule's 32 at
-K = 1834. The tail reserve does not get its own floor: the root's floor repairs
-are still unsent when the tail is sized and count against it, so the floor is
-not stacked. K = 1 has no floor (a one-symbol message travels as whole frames;
-stepped risk 1 duplicates it, otherwise it is sent once).
+**PQ repair floor.** Every PQ unit of K ≥ 2 sources carries a floor of repairs
+proportional to its bytes past the root's first 50 KiB:
 
-r for ε = 0.002. Old: the ε rule alone, mean of the Selector 2 mix (hi/lo).
-New: pocket sizing, then the repair floor below (a single number is a fixed
-plan). Slow root: the repair floor alone. The miss columns are the binomial
-miss under independent loss over the whole unit, for comparison only; they are
-not the design argument below K = 1000 (the pocket model is).
+    E = 0.01 × (bytes of the unit past root offset 51,200) / S,
+        S = unit_len / K (its symbol size)
+      = excess × K / (100 × unit_len)            (exact integer arithmetic)
+    r_floor = floor(E) + [D < frac(E)]
 
-| p | K | old r: mean (hi/lo) | old miss | new r: mean (hi/lo) | new miss | slow root (floor) |
-|---|---:|---:|---:|---:|---:|---:|
-| 0.001 | 1 | 0 | 0.0010 | 0 | 0.0010 | — |
-| 0.001 | 2 | 0 | 0.0020 | 1 | 0.0000 | 1 |
-| 0.001 | 3 | 0.33 (1/0) | 0.0020 | 1 | 0.0000 | 1 |
-| 0.001 | 5 | 0.60 (1/0) | 0.0020 | 1 | 0.0000 | 1 |
-| 0.001 | 10 | 0.80 (1/0) | 0.0020 | 1 | 0.0001 | 1 |
-| 0.001 | 15 | 0.87 (1/0) | 0.0020 | 1 | 0.0001 | 1 |
-| 0.001 | 32 | 0.95 (1/0) | 0.0020 | 1 | 0.0005 | 1 |
-| 0.001 | 64 | 1.00 (1/0) | 0.0020 | 1 | 0.0020 | 1 |
-| 0.001 | 230 | 1.99 (2/1) | 0.0020 | 3 | 0.0001 | 3 |
-| 0.001 | 1834 | 6.39 (7/6) | 0.0020 | 19 | 0.0000 | 19 |
-| 0.001 | 25000 | 40.09 (41/40) | 0.0020 | 250 | 0.0000 | 250 |
-| 0.01 | 1 | 0.81 (1/0) | 0.0020 | 0.81 (1/0) | 0.0020 | — |
-| 0.01 | 2 | 0.91 (1/0) | 0.0020 | 1 | 0.0003 | 1 |
-| 0.01 | 3 | 0.95 (1/0) | 0.0020 | 1 | 0.0006 | 1 |
-| 0.01 | 5 | 0.99 (1/0) | 0.0020 | 1 | 0.0015 | 1 |
-| 0.01 | 10 | 1.64 (2/1) | 0.0020 | 1 | 0.0052 | 1 |
-| 0.01 | 15 | 1.87 (2/1) | 0.0020 | 1 | 0.0109 | 1 |
-| 0.01 | 32 | 2.63 (3/2) | 0.0020 | 1 | 0.0430 | 1 |
-| 0.01 | 64 | 3.66 (4/3) | 0.0020 | 2 | 0.0287 | 1 |
-| 0.01 | 230 | 7.42 (8/7) | 0.0020 | 6 | 0.0102 | 3 |
-| 0.01 | 1834 | 31.70 (32/31) | 0.0020 | 31.70 (32/31) | 0.0020 | 19 |
-| 0.01 | 25000 | 299.22 (300/299) | 0.0020 | 299.22 (300/299) | 0.0020 | 250 |
-| 0.03 | 1 | 0.96 (1/0) | 0.0020 | 0.96 (1/0) | 0.0020 | — |
-| 0.03 | 2 | 1.25 (2/1) | 0.0020 | 1 | 0.0026 | 1 |
-| 0.03 | 3 | 1.65 (2/1) | 0.0020 | 1 | 0.0052 | 1 |
-| 0.03 | 5 | 1.90 (2/1) | 0.0020 | 1 | 0.0125 | 1 |
-| 0.03 | 10 | 2.65 (3/2) | 0.0020 | 1 | 0.0413 | 1 |
-| 0.03 | 15 | 2.98 (3/2) | 0.0020 | 1 | 0.0818 | 1 |
-| 0.03 | 32 | 4.64 (5/4) | 0.0020 | 2 | 0.0812 | 1 |
-| 0.03 | 64 | 6.81 (7/6) | 0.0020 | 4 | 0.0535 | 1 |
-| 0.03 | 230 | 15.67 (16/15) | 0.0020 | 13 | 0.0159 | 3 |
-| 0.03 | 1834 | 79.51 (80/79) | 0.0020 | 79.51 (80/79) | 0.0020 | 19 |
-| 0.03 | 25000 | 855.24 (856/855) | 0.0020 | 855.24 (856/855) | 0.0020 | 250 |
-| 0.1 | 1 | 1.89 (2/1) | 0.0020 | 1.89 (2/1) | 0.0020 | — |
-| 0.1 | 2 | 2.52 (3/2) | 0.0020 | 1 | 0.0280 | 1 |
-| 0.1 | 3 | 2.90 (3/2) | 0.0020 | 1 | 0.0523 | 1 |
-| 0.1 | 5 | 3.73 (4/3) | 0.0020 | 1 | 0.1143 | 1 |
-| 0.1 | 10 | 5.14 (6/5) | 0.0020 | 1 | 0.3026 | 1 |
-| 0.1 | 15 | 6.53 (7/6) | 0.0020 | 3 | 0.0982 | 1 |
-| 0.1 | 32 | 10.17 (11/10) | 0.0020 | 6 | 0.0800 | 1 |
-| 0.1 | 64 | 16.11 (17/16) | 0.0020 | 11 | 0.0685 | 1 |
-| 0.1 | 230 | 41.84 (42/41) | 0.0020 | 38 | 0.0114 | 3 |
-| 0.1 | 1834 | 248.05 (249/248) | 0.0020 | 248.05 (249/248) | 0.0020 | 19 |
-| 0.1 | 25000 | 2938.66 (2939/2938) | 0.0020 | 2938.66 (2939/2938) | 0.0020 | 250 |
+D is a deterministic draw derived from the root's draw and the unit offset, so
+r_floor equals E in expectation, is reproducible, and needs no libm. A root
+under 50 KiB gets no floor repair; at 100 KB E ≈ 0.49% of K, at 256 KiB
+0.8%, at 1 MiB 0.95%, at 32 MiB 0.998%, independent of the symbol size in
+expectation. In a multi-unit root each unit counts its own bytes, so only the
+first unit carries the 50 KiB offset. This is a direct repair floor, not a
+design-loss floor (p ≥ 0.01 would plan the ε rule's 32 at K = 1834 where the
+floor plans 18.3). K = 1 has none: a one-symbol message travels as whole frames,
+duplicated at stepped risk 1, else sent once.
+
+- **Not probing** (`risk = 0` and `p_eff ≤ P`): the plan is r_floor, fixed
+  (lower = upper), and the tail reserve is 0.
+- **Probing** (risk > 0): the pocket / ε plan at p_eff, raised to r_floor where
+  it is lower (lower, upper and the drawn count; a plan whose lower and upper
+  meet is fixed). The tail reserve gets no floor of its own: the root's unsent
+  floor repairs count against it, so the floor is not stacked.
+
+Floor E and r for B bytes at symbol sizes 576 / 1408 / 9152 (K, E, r range,
+E / K):
+
+| B | S=576: K, E, r, E/K | S=1408: K, E, r, E/K | S=9152: K, E, r, E/K |
+|---|---|---|---|
+| 4 KB | 7, 0.000, 0, 0.000% | 3, 0.000, 0, 0.000% | 1, 0.000, 0, 0.000% |
+| 20 KB | 35, 0.000, 0, 0.000% | 15, 0.000, 0, 0.000% | 3, 0.000, 0, 0.000% |
+| 50 KB | 87, 0.000, 0, 0.000% | 36, 0.000, 0, 0.000% | 6, 0.000, 0, 0.000% |
+| 64 KiB | 114, 0.249, 0–1, 0.219% | 47, 0.103, 0–1, 0.219% | 8, 0.018, 0–1, 0.219% |
+| 100 KB | 174, 0.849, 0–1, 0.488% | 72, 0.351, 0–1, 0.488% | 11, 0.054, 0–1, 0.488% |
+| 256 KiB | 456, 3.669, 3–4, 0.805% | 187, 1.505, 1–2, 0.805% | 29, 0.233, 0–1, 0.805% |
+| 1 MiB | 1821, 17.321, 17–18, 0.951% | 745, 7.086, 7–8, 0.951% | 115, 1.094, 1–2, 0.951% |
+| 16 MiB | 29128, 290.391, 290–291, 0.997% | 11916, 118.796, 118–119, 0.997% | 1834, 18.284, 18–19, 0.997% |
+| 32 MiB | 58255, 581.661, 581–582, 0.998% | 23832, 237.956, 237–238, 0.998% | 3667, 36.614, 36–37, 0.998% |
+| 100 MiB | 182045, 1819.581, 1817–1821, 1.000% | 74473, 744.386, 742–746, 1.000% | 11458, 114.544, 112–116, 1.000% |
+
+r for ε = 0.002 on a probing root (before the floor). Old: the ε rule alone,
+mean of the Selector 2 mix (hi/lo). New: pocket sizing. p = 0.001 is the floor
+P, which a probing root never has (risk > 0 means p_eff > P); a root at P is
+not probing and plans r_floor instead. The miss columns are the binomial miss
+under independent loss over the whole unit, for comparison only; they are not
+the design argument below K = 1000 (the pocket model is).
+
+| p | K | old r (hi/lo, P[hi]) | old mean | old miss (indep.) | new r | new miss (indep.) |
+|---|---:|---|---:|---:|---:|---:|
+| 0.001 | 1 | 0/0, 0.00 | 0.00 | 0.0010 | 0.00 (=old) | 0.0010 |
+| 0.001 | 2 | 0/0, 0.00 | 0.00 | 0.0020 | 0 | 0.0020 |
+| 0.001 | 3 | 1/0, 0.33 | 0.33 | 0.0020 | 0 | 0.0030 |
+| 0.001 | 5 | 1/0, 0.60 | 0.60 | 0.0020 | 0 | 0.0050 |
+| 0.001 | 10 | 1/0, 0.80 | 0.80 | 0.0020 | 0 | 0.0100 |
+| 0.001 | 15 | 1/0, 0.87 | 0.87 | 0.0020 | 0.87 (=old) | 0.0020 |
+| 0.001 | 32 | 1/0, 0.95 | 0.95 | 0.0020 | 0.95 (=old) | 0.0020 |
+| 0.001 | 64 | 1/0, 1.00 | 1.00 | 0.0020 | 1.00 (=old) | 0.0020 |
+| 0.001 | 230 | 2/1, 0.99 | 1.99 | 0.0020 | 1.99 (=old) | 0.0020 |
+| 0.001 | 1834 | 7/6, 0.39 | 6.39 | 0.0020 | 6.39 (=old) | 0.0020 |
+| 0.001 | 25000 | 41/40, 0.09 | 40.09 | 0.0020 | 40.09 (=old) | 0.0020 |
+| 0.01 | 1 | 1/0, 0.81 | 0.81 | 0.0020 | 0.81 (=old) | 0.0020 |
+| 0.01 | 2 | 1/0, 0.91 | 0.91 | 0.0020 | 1 | 0.0003 |
+| 0.01 | 3 | 1/0, 0.95 | 0.95 | 0.0020 | 1 | 0.0006 |
+| 0.01 | 5 | 1/0, 0.99 | 0.99 | 0.0020 | 1 | 0.0015 |
+| 0.01 | 10 | 2/1, 0.64 | 1.64 | 0.0020 | 1 | 0.0052 |
+| 0.01 | 15 | 2/1, 0.87 | 1.87 | 0.0020 | 1 | 0.0109 |
+| 0.01 | 32 | 3/2, 0.63 | 2.63 | 0.0020 | 1 | 0.0430 |
+| 0.01 | 64 | 4/3, 0.66 | 3.66 | 0.0020 | 2 | 0.0287 |
+| 0.01 | 230 | 8/7, 0.42 | 7.42 | 0.0020 | 6 | 0.0102 |
+| 0.01 | 1834 | 32/31, 0.70 | 31.70 | 0.0020 | 31.70 (=old) | 0.0020 |
+| 0.01 | 25000 | 300/299, 0.22 | 299.22 | 0.0020 | 299.22 (=old) | 0.0020 |
+| 0.03 | 1 | 1/0, 0.96 | 0.96 | 0.0020 | 0.96 (=old) | 0.0020 |
+| 0.03 | 2 | 2/1, 0.25 | 1.25 | 0.0020 | 1 | 0.0026 |
+| 0.03 | 3 | 2/1, 0.65 | 1.65 | 0.0020 | 1 | 0.0052 |
+| 0.03 | 5 | 2/1, 0.90 | 1.90 | 0.0020 | 1 | 0.0125 |
+| 0.03 | 10 | 3/2, 0.65 | 2.65 | 0.0020 | 1 | 0.0413 |
+| 0.03 | 15 | 3/2, 0.98 | 2.98 | 0.0020 | 1 | 0.0818 |
+| 0.03 | 32 | 5/4, 0.64 | 4.64 | 0.0020 | 2 | 0.0812 |
+| 0.03 | 64 | 7/6, 0.81 | 6.81 | 0.0020 | 4 | 0.0535 |
+| 0.03 | 230 | 16/15, 0.67 | 15.67 | 0.0020 | 13 | 0.0159 |
+| 0.03 | 1834 | 80/79, 0.51 | 79.51 | 0.0020 | 79.51 (=old) | 0.0020 |
+| 0.03 | 25000 | 856/855, 0.24 | 855.24 | 0.0020 | 855.24 (=old) | 0.0020 |
+| 0.1 | 1 | 2/1, 0.89 | 1.89 | 0.0020 | 1.89 (=old) | 0.0020 |
+| 0.1 | 2 | 3/2, 0.52 | 2.52 | 0.0020 | 1 | 0.0280 |
+| 0.1 | 3 | 3/2, 0.90 | 2.90 | 0.0020 | 1 | 0.0523 |
+| 0.1 | 5 | 4/3, 0.73 | 3.73 | 0.0020 | 1 | 0.1143 |
+| 0.1 | 10 | 6/5, 0.14 | 5.14 | 0.0020 | 1 | 0.3026 |
+| 0.1 | 15 | 7/6, 0.53 | 6.53 | 0.0020 | 3 | 0.0982 |
+| 0.1 | 32 | 11/10, 0.17 | 10.17 | 0.0020 | 6 | 0.0800 |
+| 0.1 | 64 | 17/16, 0.11 | 16.11 | 0.0020 | 11 | 0.0685 |
+| 0.1 | 230 | 42/41, 0.84 | 41.84 | 0.0020 | 38 | 0.0114 |
+| 0.1 | 1834 | 249/248, 0.05 | 248.05 | 0.0020 | 248.05 (=old) | 0.0020 |
+| 0.1 | 25000 | 2939/2938, 0.66 | 2938.66 | 0.0020 | 2938.66 (=old) | 0.0020 |
 
 ##### Segmented roots
 
@@ -2985,17 +3017,31 @@ another flow's), so lossless delivery sustained at a rate is evidence that
 this rate is not a probe.
 
     risk_anchor = max(anchor, ratchet)
-    cc          = ramp(rate_risk / risk_anchor, 0.98, 1.02)
+    cc          = ramp(rate_risk / risk_anchor, 1.02, 1.05)
+                  (1 when no anchor is known yet)
     rate_risk   = min(rate, send_rate)      (send_rate unknown: see
                                              "application-limited roots")
     raw         = cc
 
-On PQ the raw risk is the rate check alone: probing above the risk anchor adds
-repair whatever the queue delay says, and SRC (min(cc, queue)) is not applied.
-The queue signal is still measured and traced but gates nothing. It feeds the
-continuous admission, the tail reserve and the stepped duplication alike. A
-"queue alone raises risk" rule (cross traffic building a queue while we stay
-below the anchor) is not part of it.
+**Probing.** On PQ the raw risk is the rate check alone and says one thing:
+whether the sender is probing. Heavy repair is for probing periods only. The
+ramp starts 2% above the risk anchor (pacing and measurement jitter of a
+sender sitting at the link rate) and reaches 1 at 5% above it:
+
+- startup (no anchor yet) and growth past the anchor (rate_risk ≥ 1.05 ×
+  risk_anchor), including the Cubic / COMPETE probe: cc = 1, p_eff = 0.1,
+  stepped duplication;
+- steady at the ratcheted rate (≤ 1.02×), recovering toward the anchor after a
+  cut (< 1×), application-limited below it: cc = 0, p_eff = P, the root plans
+  the repair floor only ("PQ repair floor").
+
+SRC (min(cc, queue)) is not applied on PQ: probing adds repair whatever the
+queue delay says. The queue signal is still measured and traced but gates
+nothing. The same raw feeds the continuous admission, the tail reserve and the
+stepped duplication. A "queue alone raises risk" rule (cross traffic building a
+queue while we stay below the anchor) is not part of it. Trace: send-pass time
+probing vs at the floor (`probe_ns`, `floor_ns`) and by rate/anchor band
+(`ratio_band_ns`).
 
 The ratchet starts at 0, so risk_anchor is the anchor. It rises to a level L
 only when both of these hold, with N_SUSTAIN = 20 and N_QUIET = 50 (smoothed
@@ -3060,29 +3106,19 @@ rate, so a large message from idle (100 MiB) is admitted exactly as before, at
 risk 1 when the allowed rate is above the anchor. A small root adds only
 n / SRTT, its own packets spread over one round trip.
 
-The root is **slow** when, in addition, the anchor is known (not 0) and
+Such a root is then classified like any other: probing if root_rate is above
+the anchor by the ramp, else at the floor. A root at or below half the anchor
+is counted as **slow** in the trace (`risk_slow_roots`); its plan is the floor
+plan of every non-probing root. Backlogged senders keep rate_risk = min(rate,
+send_rate), so a sender probing above the anchor (cc → 1, p_eff → 0.1, stepped
+duplication) keeps its full repair. Because the pass-time rate_risk of an
+application-limited sender is its recent rate, its stepped risk and
+duplication also follow what it sends, not the allowed rate.
 
-    root_rate ≤ SLOW_FRACTION × risk_anchor,   SLOW_FRACTION = 0.5
-
-A slow root is sent well below a rate the path has carried, so no loss is
-expected: its risk is 0, p_eff = p_base, and it plans **only the repair floor**
-(`max(1, ceil(K/100))`, "PQ repair floor") and no tail reserve, at any K. If
-capacity drops under it, the floor repairs, the loss top-up and reactive repair
-recover it. A root that is not slow is planned by the rules above with this
-rate_risk. Slow is the low side of the same rate check that makes cc: a root
-sent above the risk anchor has cc > 0 (cc = 1 above 1.02×), one sent at or
-below half of it is slow, and in between cc = 0 with the ordinary floor-p
-planning. Backlogged senders are never slow: their rate_risk
-is min(rate, send_rate) as above, so a sender probing above the anchor (cc →
-1, p_eff → 0.1, stepped duplication) keeps its full repair. Because the
-pass-time rate_risk of an application-limited sender is its recent rate, its
-stepped risk and duplication also follow what it sends, not the allowed rate.
-Trace: `risk_slow_roots`.
-
-Caveat (sender forgets a FEC message once the next message on the same queue
-is accepted, often before the loss timeout): a slow root that loses a packet in
-a stream of back-to-back messages may not be topped up; see the measurements in
-the wh3 integration notes.
+Caveat (a sender forgets a FEC message once the next message on the same queue
+is accepted, often before the loss timeout): a floor-only root under 50 KiB has
+no repair, so a lost packet in a stream of back-to-back messages may lose the
+message; see the wh3 integration notes for the measured cost.
 
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
