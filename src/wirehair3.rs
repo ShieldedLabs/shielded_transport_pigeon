@@ -433,7 +433,7 @@ impl Decoder {
             sys_row: vec![0; k],
             sys_count: 0,
             repair_rows: std::collections::HashMap::with_capacity(extra as usize * 2),
-            d: vec![0u8; graph.pm.n as usize * sb],
+            d: Vec::new(),
             graph,
             ws: Workspace::default(),
             decoded: false,
@@ -507,13 +507,18 @@ impl Decoder {
         let sb = self.desc.block_bytes as usize;
         let lanes = self.ids.len();
         let sym = lanes <= sym_max_lanes() && sym_bytes(lanes) < sb;
+        let n = self.graph.pm.n as usize;
+        // Sized on first use: symbolic mode needs only n coefficient vectors.
+        let need = n * if sym { sym_bytes(lanes) } else { sb };
+        if self.d.len() < need {
+            self.d.resize(need, 0);
+        }
         let r = if sym {
             let unit = UnitRows::new(lanes);
-            let n = self.graph.pm.n as usize;
             solver::solve(&self.graph, self.kern, &self.ids, &unit, unit.sbc, &mut self.ws, &mut self.d[..n * unit.sbc])
         } else {
             let rows = SlotRows { data: &self.slots, sb };
-            solver::solve(&self.graph, self.kern, &self.ids, &rows, sb, &mut self.ws, &mut self.d)
+            solver::solve(&self.graph, self.kern, &self.ids, &rows, sb, &mut self.ws, &mut self.d[..n * sb])
         };
         match r {
             Ok(()) => {

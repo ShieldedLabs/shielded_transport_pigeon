@@ -200,14 +200,12 @@ pub fn solve(
                 return Err(()); // cannot happen: B_core has full column rank
             }
             unpiv &= !(1u64 << pr);
-            let mut rows = row_act & !(1u64 << pr);
-            while rows != 0 {
-                let r = rows.trailing_zeros() as usize;
-                rows &= rows - 1;
-                if bb[r] & bit != 0 {
-                    bb[r] ^= bb[pr];
-                    comb[r] ^= comb[pr];
-                }
+            let (pb, pcomb) = (bb[pr], comb[pr]);
+            let sh = core_cols[i] as u32;
+            for r in 0..64 {
+                let m = (((bb[r] >> sh) & 1) as u64).wrapping_neg() & (((row_act & !(1u64 << pr)) >> r) & 1).wrapping_neg();
+                bb[r] ^= pb & m;
+                comb[r] ^= pcomb & m;
             }
             lcomb[i] = pr as u64; // temporarily the pivot row
         }
