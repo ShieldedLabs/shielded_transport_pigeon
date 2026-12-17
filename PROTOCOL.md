@@ -2664,6 +2664,57 @@ admission sequence; it does not depend on timing or outcomes.
 The risk admission (p_eff, ε) is evaluated **once** at a logical root's first
 admission and frozen for all its groups, segments and replans.
 
+##### PQ pocket sizing
+
+PQ only (pqIK3); IK planning is unchanged. Loss model (see the top of this
+document): there is no loss outside short local pockets caused by probing or
+cross-traffic, and inside a pocket drops are random but isolated: two packets
+in a row are never both lost. The packets of a unit go out back to back, so the
+binomial rule above, which assumes independent loss over the whole message, is
+too pessimistic for a unit a pocket can only nick. The PQ plan for a unit (or a
+whole root) of K sources at design loss p_eff, after the ε rule has produced its
+Selector 2 plan (hi, lo, w), is:
+
+- **K = 1**: unchanged (a one-symbol message is sent as whole frames, which
+  stepped risk 1 duplicates: one extra copy).
+- **K = 2..10** (`POCKET_SMALL_K`): exactly **1** repair if p_eff > P (the
+  0.001 floor), **0** at the floor. Such a run of packets loses at most one
+  packet, and any one repair recovers any one loss. lower = upper = 1 (or 0),
+  no mix.
+- **10 < K < 1000** (`POCKET_BLEND_K`): `r_pocket` = the smallest r with
+  `r ≥ p n + z(K) √(p n)`, n = K + r (the mean and a Poisson bound on the
+  spread of isolated losses among the n packets sent; isolation can only lower
+  the spread), with `z(K) = 3 × ln(K/10) / ln(100)`, clamped to [0, 3]. In
+  closed form `√n = (b + √(b² + 4(1−p)K)) / (2(1−p))`, b = z √p, and
+  `r_pocket = ceil(n) − K` computed with IEEE `sqrt` and the deterministic
+  `ln_det`, so plans do not depend on libm. If r_pocket < hi the plan is r_pocket
+  fixed (no mix); otherwise the ε plan stands. So the pocket rule never plans
+  more than the ε rule.
+- **K ≥ 1000**: the ε rule alone. A unit that long can be covered by a whole
+  pocket, where losses over the unit look independent.
+
+The rule is monotone in K and in p. The same rule sizes the tail reserve (on kt,
+"End-of-message tail parity"), so a root of K ≤ 10 above the floor carries one
+repair in total: its tail reserve is at most 1 and the planned, still unsent
+repair already covers it. A **slow** root (application-limited, "Design loss
+and risk") plans no proactive repair and no tail reserve, at any K.
+
+r for ε = 0.002 (old: the ε rule, hi/lo and P[hi]; new: this rule). The miss
+column is the binomial miss under independent loss, shown for comparison only;
+it is not the design argument for K ≤ 1000 (the pocket model is).
+
+| p | K | old hi/lo, P[hi] | old mean r | new r |
+|---|---:|---|---:|---:|
+| 0.001 | 2 / 3 / 5 / 10 | 0/0 · 1/0 .33 · 1/0 .60 · 1/0 .80 | 0 · .33 · .60 · .80 | 0 (floor) |
+| 0.001 | 15 / 64 / 230 / 1834 | | .87 · 1.00 · 1.99 · 6.39 | = old |
+| 0.01 | 2 / 3 / 5 / 10 | | .91 · .95 · .99 · 1.64 | 1 |
+| 0.01 | 15 / 32 / 64 / 230 | | 1.87 · 2.63 · 3.66 · 7.42 | 1 · 1 · 2 · 6 |
+| 0.03 | 2 / 3 / 5 / 10 | | 1.25 · 1.65 · 1.90 · 2.65 | 1 |
+| 0.03 | 15 / 32 / 64 / 230 | | 2.98 · 4.64 · 6.81 · 15.67 | 1 · 2 · 4 · 13 |
+| 0.1 | 2 / 3 / 5 / 10 | | 2.52 · 2.90 · 3.73 · 5.14 | 1 |
+| 0.1 | 15 / 32 / 64 / 230 | | 6.53 · 10.17 · 16.11 · 41.84 | 3 · 6 · 11 · 38 |
+| any | 1834 / 25000 | | | = old |
+
 ##### Segmented roots
 
 A root sent as several kind 6 units keeps the single frozen root risk admission
@@ -2932,6 +2983,45 @@ Effect, lossless loopback: before this rule the risk was 1 on every root (rate
 / anchor ≈ 300). With it the ratchet tracks the delivered rate, rate_risk
 tracks the sent rate, and the ratio settles near 1. The first roots of a
 connection, before N_QUIET × RTT, keep the old behaviour.
+
+**PQ only: application-limited roots.** When the sender is not backlogged
+(send_rate has no value: the last window was application-limited, idle or too
+old) the allowed rate says nothing about what the sender puts on the path. Then
+the pass-time rate_risk is the *recent* send rate, and each new root is
+admitted with the rate it will actually be sent at:
+
+    recent    = max(rate of the last closed send window, application-limited
+                    windows included, if it ended within 2 SRTT (else 0),
+                    packets of the open window / max(its age, SRTT))
+    H         = max(SRTT, n / rate)          (n: the root's data packets,
+                                              rate: the allowed rate)
+    root_rate = min(rate, recent + n / H)
+    rate_risk = root_rate                    (at this root's admission)
+
+A root that needs at least one SRTT at the allowed pace (n ≥ rate × SRTT) is
+sent at the allowed rate, so a large message from idle (100 MiB) is admitted
+exactly as before, at risk 1 when the allowed rate is above the anchor. A small
+root adds only n / SRTT, its own packets spread over one round trip.
+
+The root is **slow** when, in addition, the anchor is known (not 0) and
+
+    root_rate ≤ SLOW_FRACTION × risk_anchor,   SLOW_FRACTION = 0.5
+
+A slow root is sent well below a rate the path has carried, so no loss is
+expected: its risk is 0, p_eff = p_base, and it plans **no proactive repair
+and no tail reserve**, at any K. If capacity drops under it, the loss top-up
+and reactive repair recover it. A root that is not slow is planned by the rules
+above with this rate_risk. Backlogged senders are never slow: their rate_risk
+is min(rate, send_rate) as above, so a sender probing above the anchor (cc →
+1, p_eff → 0.1, stepped duplication) keeps its full repair. Because the
+pass-time rate_risk of an application-limited sender is its recent rate, its
+stepped risk and duplication also follow what it sends, not the allowed rate.
+Trace: `risk_slow_roots`.
+
+Caveat (sender forgets a FEC message once the next message on the same queue
+is accepted, often before the loss timeout): a slow root that loses a packet in
+a stream of back-to-back messages may not be topped up; see the measurements in
+the wh3 integration notes.
 
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
