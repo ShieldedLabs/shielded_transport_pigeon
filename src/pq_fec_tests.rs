@@ -239,3 +239,49 @@ fn pq_sender_piece_trains() {
     assert!(dec.unwrap().recover_into(&mut out));
     assert_eq!(out, message);
 }
+
+/// The first unit of a segmented PQ message is copied into its own buffer in steps from the encode service, never in
+/// one 32 MiB copy on the send path: the send path returns nothing until the copy is done, every call stays short,
+/// and the unit then starts from the finished prefetch (a hit) and sends the message's bytes.
+#[test]
+fn pq_first_unit_copies_in_steps() {
+    let payload_len = 1452 - 22;
+    let message: Vec<u8> = (0..UNIT_CAP + 5000).map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3]).collect();
+    let mut sq = SendQueues::new(1, (1_000_000, 256 << 20, 256 << 20)).with_magic1(CONNECT_MAGIC1_PQ3);
+    sq.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+    assert!(sq.submit_messages(0, vec![message.clone()]).is_empty());
+    let (mut waits, mut max_fill, mut max_service) = (0u32, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut first = None;
+    for seq in 1..10_000u64 {
+        let t = std::time::Instant::now();
+        sq.queues[0].fec_encode_service(crate::wirehair::EncodeBudget::until(t + std::time::Duration::from_micros(200)));
+        max_service = max_service.max(t.elapsed());
+        sq.fec_prepare_packet(seq);
+        let mut payload = vec![0u8; payload_len];
+        let t = std::time::Instant::now();
+        let used = sq.fill_packet_with_dup(&mut payload, true);
+        max_fill = max_fill.max(t.elapsed());
+        if used == 0 {
+            // Waiting: the unit's prefetch is still copying, and holds only part of it.
+            let p = sq.queues[0].segmented_send.as_ref().unwrap().prefetch.as_ref().unwrap();
+            assert!(matches!(&p.state, PrefetchState::Copying(v) if v.len() < UNIT_CAP), "seq {seq}");
+            waits += 1;
+            continue;
+        }
+        first = Some(payload[..used].to_vec());
+        break;
+    }
+    let q = &sq.queues[0];
+    eprintln!("waits {waits} longest fill {max_fill:?} longest service {max_service:?} hits {} misses {}", q.fec_prefetch_hits, q.fec_prefetch_misses);
+    assert!(waits > 0, "the first unit started without waiting for its copy");
+    assert_eq!((q.fec_prefetch_hits, q.fec_prefetch_misses), (1, 0));
+    let f = q.fec_send_slot.as_ref().expect("the first unit started");
+    assert_eq!(f.message.len(), UNIT_CAP);
+    assert!(f.message[..] == message[..UNIT_CAP]);
+    let first = first.unwrap();
+    // The first datagram carries source block 0: the message's first bytes.
+    let s = f.block_bytes;
+    assert!(first.windows(64).any(|w| w == &message[..64]), "S {s}");
+    // No timing assertion (shared machines). The call that starts the unit still runs the unit's target plan
+    // (plan_at_unit_admission, about 1 ms at K = 25,000), not a copy.
+}

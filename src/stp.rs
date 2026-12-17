@@ -4593,6 +4593,36 @@ impl UnreliableSendBuffer {
         let Some((cap, end, block_bytes)) = self.segment_geometry(payload_len, start, source.message.len()) else {
             return false;
         };
+        // PQ: a unit's bytes (32 MiB) are copied into its own buffer only in PREFETCH_COPY_CHUNK steps from the
+        // pump's encode service (prefetch_next_segment), never in one go here. A unit with no finished prefetch (the
+        // first unit of a message, or a prefetch still copying) does not start yet: its prefetch is created or
+        // re-cut for this geometry and the unit starts on a later call once the copy is done. A sender that is not
+        // pumped through fec_encode_service (no budget) copies here as before.
+        if self.pq && self.fec_encode_budget.is_some() {
+            let source = self.segmented_send.as_mut().unwrap();
+            let copied = match &mut source.prefetch {
+                Some(p) if (p.start, p.end) == (start, end) => match p.state {
+                    PrefetchState::Copying(_) => {
+                        p.block_bytes = block_bytes;
+                        false
+                    }
+                    PrefetchState::Encoding { .. } => true,
+                },
+                other => {
+                    *other = Some(SegmentPrefetch {
+                        start,
+                        end,
+                        block_bytes,
+                        state: PrefetchState::Copying(Vec::with_capacity(end - start)),
+                    });
+                    false
+                }
+            };
+            if !copied {
+                return false;
+            }
+        }
+        let source = self.segmented_send.as_ref().unwrap();
         let lease = match self.package_allocator.clone() {
             Some(ids) => {
                 let Some(lease) = ids.allocate() else {
@@ -4629,6 +4659,13 @@ impl UnreliableSendBuffer {
                     }
                     PrefetchState::Encoding { message, encoder } => (message, Some(encoder)),
                 }
+            }
+            // PQ, S changed since the prefetch was cut (TU change): the copied unit is reused, its encoder rebuilt.
+            Some(SegmentPrefetch { start: s0, end: e0, state: PrefetchState::Encoding { message, .. }, .. })
+                if self.pq && (s0, e0) == (start, end) =>
+            {
+                self.fec_prefetch_misses += 1;
+                (message, None)
             }
             p => {
                 self.fec_prefetch_misses += u64::from(p.is_some());
