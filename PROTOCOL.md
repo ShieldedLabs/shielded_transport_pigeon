@@ -1317,8 +1317,9 @@ the message bytes themselves (systematic).
 A larger message uses FEC when its first unit has K >= 2 at the chosen S;
 otherwise it is sent as plain fragments (kinds 2/3). With S chosen as above
 K >= 2 for every multi-datagram message whenever the datagram carries a full
-symbol, so plain fragments are used on a PQ connection only when the datagram
-cannot carry a 576-byte symbol (see pieces).
+symbol. When it cannot (TU < 627), S is 576 and every symbol is sent as a piece
+train (see pieces); a message larger than one datagram but at most 576 bytes
+then has K = 1 and goes as plain fragments.
 
 **Receiver validation**, all on the first packet of a unit, before any decoder
 or memory is reserved: valid s_code; `1 <= unit_len <= C` and
@@ -1395,11 +1396,27 @@ only valid at S = 576. Each piece is the first and only frame of its datagram.
   is every TU >= 627 including the IPv6 minimum 1,280, q = p exactly and repair
   sizing is unchanged.
 
-Implementation status: the receiver implements piece reassembly and the
-sender's repair sizing uses q; the sender does not yet emit trains. Until it
-does, on a datagram too small for a 576-byte symbol (TU < 627) the PQ sender
-sends multi-datagram messages as plain fragments without FEC, so the loss of
-any fragment loses the message.
+**Sender rules** (`SendQueues::fill_packet_with_dup`):
+
+- A train starts only in an empty datagram, as its only frame: the symbol frame
+  is built whole, split with `fec_pq::split_symbol_frame` for the current
+  datagram size, and the first piece sent.
+- Each following data packet carries the next continuation, before anything
+  else (a pending duplication copy, which cannot coexist with a train, comes
+  first), with d = its nonce minus its predecessor's. Probes, keepalives and ACKs
+  take nonces in between; data never does while a train is in flight.
+- If a continuation cannot be sent with d <= 15, or no longer fits the
+  datagram after the TU fell, the train is abandoned: its remaining pieces are
+  never sent (no stale continuation) and the symbol counts as lost. The next
+  data packet carries ordinary frames or a new train.
+- Loss accounting: the symbol's tags sit on the first piece's sequence number.
+  They are finalized when every piece is resolved, lost if any piece was lost or
+  never sent; the symbol counts as acknowledged only when every piece is.
+- Piece datagrams are never planned for duplication.
+- Statistics: `pq_piece_trains` (trains started) and
+  `pq_piece_trains_abandoned`.
+
+At TU >= 627 no train is ever formed and the sender is unchanged.
 
 ## Fixed-size arbitrary-window ACK
 

@@ -5088,6 +5088,7 @@ pub struct SendQueues {
     piece_conts: std::collections::BTreeMap<u64, u64>,
     /// Piece trains abandoned because a continuation could not go out within `PIECE_MAX_GAP` nonces.
     pub piece_trains_abandoned: u64,
+    pub piece_trains_sent: u64,
 }
 /// Sender side of a PQ piece train in flight.
 #[derive(Debug)]
@@ -5153,6 +5154,7 @@ impl SendQueues {
             piece_trains: Default::default(),
             piece_conts: Default::default(),
             piece_trains_abandoned: 0,
+            piece_trains_sent: 0,
         }
     }
     pub fn submit_messages(&mut self, queue: usize, messages: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
@@ -5703,6 +5705,7 @@ impl SendQueues {
                             rest: rest.into(),
                         });
                         piece = true;
+                        self.piece_trains_sent += 1;
                         // The first piece is the datagram's only frame.
                         payload.len()
                     }
@@ -7327,6 +7330,9 @@ pub struct ConnectionStats {
     pub dup_bytes: u64,
     pub dup_messages: u64,
     pub dup_fallbacks: u64,
+    /// PQ piece trains started (symbols sent as pieces below TU 627) and abandoned unfinished.
+    pub pq_piece_trains: u64,
+    pub pq_piece_trains_abandoned: u64,
     pub rtt_us: u64,
     pub cc_rate_upps: u64,
     /// Recent minimum RTT the delay bound is taken from (zero before the first sample).
@@ -14334,6 +14340,8 @@ fn commit_connected_send(
     }
     {
         state.stats.dup_fallbacks = buf.target_dup_fallbacks;
+        state.stats.pq_piece_trains = buf.piece_trains_sent;
+        state.stats.pq_piece_trains_abandoned = buf.piece_trains_abandoned;
         if target_is_copy(plaintext) {
             state.stats.dup_datagrams += 1;
             state.stats.dup_bytes += len as u64;
