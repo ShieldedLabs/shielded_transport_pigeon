@@ -23,8 +23,12 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod kernels;
+mod pencil;
 pub mod prf;
 pub mod solver;
+
+#[cfg(test)]
+mod bench;
 
 use kernels::KernelTable;
 use solver::{Graph, RowSource, SolveError, Workspace};

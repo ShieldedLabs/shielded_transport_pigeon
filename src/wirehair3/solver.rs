@@ -21,7 +21,8 @@
 //! the same as upstream's no matter which pivots are chosen, and the solver
 //! succeeds exactly when the system has full column rank.
 
-use super::kernels::{gf64_inv, gf64_mul, KernelTable};
+use super::kernels::KernelTable;
+use super::pencil;
 use super::prf::{PcParams, Precode, PrfKeys};
 
 /// Supplies the right-hand side of received packet row `i` (`S` bytes).
@@ -62,6 +63,8 @@ pub struct Workspace {
     bucket_bits: Vec<u64>,
     bucket_data: Vec<u8>,
     tmp_cols: Vec<u16>,
+    free_out: Vec<u8>,
+    pencil: pencil::PencilWs,
     /// Inactive-column count of the last solve (for tests and tuning).
     pub last_inactive: usize,
 }
@@ -438,52 +441,24 @@ pub fn solve(
         return Err(SolveError::RankDeficient);
     }
 
-    // ---- GF(2^64) Gauss-Jordan on the h x f heavy core.
-    let mut gm = vec![0u64; h * f.max(1)];
+    // ---- Heavy core: the binary pencil (A + theta B) over the free columns.
+    let mut pa = [0u64; 64];
+    let mut pb = [0u64; 64];
     for r in 0..h {
         for (j, &c) in free.iter().enumerate() {
             let (w, bit) = (c / 64, 1u64 << (c % 64));
-            let av = (ws.heavy_a[r * uw + w] & bit != 0) as u64;
-            let bv = (ws.heavy_b[r * uw + w] & bit != 0) as u64;
-            gm[r * f + j] = av | (bv << 1);
+            pa[r] |= ((ws.heavy_a[r * uw + w] & bit != 0) as u64) << j;
+            pb[r] |= ((ws.heavy_b[r * uw + w] & bit != 0) as u64) << j;
         }
         // rhs_a ^= theta * rhs_b
         let (ra, rb) = (&mut ws.heavy_rhs_a[r * sb..(r + 1) * sb], &ws.heavy_rhs_b[r * sb..(r + 1) * sb]);
         (k.mul_x_xor_into)(ra, rb);
     }
-    let hr = &mut ws.heavy_rhs_a;
-    for j in 0..f {
-        let Some(pr) = (j..h).find(|&i| gm[i * f + j] != 0) else {
-            return Err(SolveError::RankDeficient);
-        };
-        if pr != j {
-            for x in 0..f {
-                gm.swap(pr * f + x, j * f + x);
-            }
-            let (lo, hi) = hr.split_at_mut(pr * sb);
-            lo[j * sb..(j + 1) * sb].swap_with_slice(&mut hi[..sb]);
-        }
-        let pv = gm[j * f + j];
-        if pv != 1 {
-            let inv = gf64_inv(pv);
-            for x in j..f {
-                gm[j * f + x] = gf64_mul(gm[j * f + x], inv);
-            }
-            (k.mul_in_place)(&mut hr[j * sb..(j + 1) * sb], inv);
-        }
-        for i in 0..h {
-            let fac = gm[i * f + j];
-            if i == j || fac == 0 {
-                continue;
-            }
-            for x in j..f {
-                let y = gm[j * f + x];
-                gm[i * f + x] ^= gf64_mul(fac, y);
-            }
-            let (dst, srcr) = two_rows(hr, i, j, sb);
-            (k.muladd)(dst, srcr, fac);
-        }
-    }
+    ws.free_out.clear();
+    ws.free_out.resize(f * sb, 0);
+    pencil::solve(k, h, f, &mut pa[..h], &mut pb[..h], &mut ws.heavy_rhs_a, sb, &mut ws.free_out, &mut ws.pencil)
+        .map_err(|_| SolveError::RankDeficient)?;
+    let hr = &ws.free_out;
     // Free inactive columns.
     for (j, &c) in free.iter().enumerate() {
         let col = ws.inactive[c] as usize;

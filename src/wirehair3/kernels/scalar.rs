@@ -6,6 +6,7 @@ pub static TABLE: KernelTable = KernelTable {
     name: "scalar",
     xor_into,
     mul_x_xor_into,
+    xtime_xor,
     muladd,
     mul_in_place,
 };
@@ -27,6 +28,14 @@ fn mul_x_xor_into(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
         let v = ld(d) ^ gf64_mul_x(ld(s));
+        d.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn xtime_xor(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
+        let v = gf64_mul_x(ld(d)) ^ ld(s);
         d.copy_from_slice(&v.to_le_bytes());
     }
 }

@@ -22,6 +22,8 @@ pub struct KernelTable {
     pub xor_into: fn(dst: &mut [u8], src: &[u8]),
     /// `dst ^= theta * src`, with `theta = x`, word by word.
     pub mul_x_xor_into: fn(dst: &mut [u8], src: &[u8]),
+    /// `dst = theta * dst ^ src` (Horner step).
+    pub xtime_xor: fn(dst: &mut [u8], src: &[u8]),
     /// `dst ^= c * src` in GF(2^64), word by word.
     pub muladd: fn(dst: &mut [u8], src: &[u8], c: u64),
     /// `dst = c * dst` in GF(2^64), word by word.
@@ -33,19 +35,67 @@ pub fn select() -> &'static KernelTable {
     &scalar::TABLE
 }
 
-/// GF(2^64) product (shift-and-add; used on matrix scalars only).
-pub fn gf64_mul(a: u64, b: u64) -> u64 {
-    let mut a = a;
-    let mut b = b;
-    let mut r = 0u64;
-    while b != 0 {
-        if b & 1 != 0 {
-            r ^= a;
-        }
-        b >>= 1;
-        a = gf64_mul_x(a);
+/// Reduces a 128-bit carryless product modulo `x^64 + x^4 + x^3 + x + 1`.
+#[inline(always)]
+fn gf64_reduce(lo: u64, hi: u64) -> u64 {
+    let t = (hi >> 63) ^ (hi >> 61) ^ (hi >> 60);
+    lo ^ hi ^ (hi << 1) ^ (hi << 3) ^ (hi << 4) ^ t ^ (t << 1) ^ (t << 3) ^ (t << 4)
+}
+
+/// 64x64 -> 128-bit carryless product (portable 4-bit windows).
+#[inline]
+fn clmul64(a: u64, b: u64) -> (u64, u64) {
+    // tab[n] = a * n as a 67-bit value: (lo, hi bits 64..67).
+    let mut tlo = [0u64; 16];
+    let mut thi = [0u64; 16];
+    let a2 = a << 1;
+    let a4 = a << 2;
+    let a8 = a << 3;
+    let h2 = a >> 63;
+    let h4 = a >> 62;
+    let h8 = a >> 61;
+    for n in 1..16usize {
+        let mut l = 0;
+        let mut h = 0;
+        if n & 1 != 0 { l ^= a; }
+        if n & 2 != 0 { l ^= a2; h ^= h2; }
+        if n & 4 != 0 { l ^= a4; h ^= h4; }
+        if n & 8 != 0 { l ^= a8; h ^= h8; }
+        tlo[n] = l;
+        thi[n] = h;
     }
-    r
+    let mut lo = tlo[(b & 15) as usize];
+    let mut hi = thi[(b & 15) as usize];
+    for i in 1..16 {
+        let nib = ((b >> (4 * i)) & 15) as usize;
+        lo ^= tlo[nib] << (4 * i);
+        hi ^= (tlo[nib] >> (64 - 4 * i)) ^ (thi[nib] << (4 * i));
+    }
+    (lo, hi)
+}
+
+/// GF(2^64) product.
+#[inline]
+pub fn gf64_mul(a: u64, b: u64) -> u64 {
+    let (lo, hi) = clmul64(a, b);
+    gf64_reduce(lo, hi)
+}
+
+#[inline(always)]
+fn spread32(x: u64) -> u64 {
+    // Interleave zeros between the low 32 bits.
+    let mut x = x & 0xFFFF_FFFF;
+    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
+    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF;
+    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333;
+    (x | (x << 1)) & 0x5555_5555_5555_5555
+}
+
+/// GF(2^64) square.
+#[inline]
+pub fn gf64_sqr(a: u64) -> u64 {
+    gf64_reduce(spread32(a), spread32(a >> 32))
 }
 
 #[inline(always)]
@@ -53,30 +103,58 @@ pub fn gf64_mul_x(a: u64) -> u64 {
     (a << 1) ^ ((((a as i64) >> 63) as u64) & GF64_POLY)
 }
 
-/// GF(2^64) inverse via `a^(2^64 - 2)`; `a` must be nonzero.
+/// GF(2^64) inverse `a^(2^64 - 2)` by an Itoh-Tsujii chain; `a` must be nonzero.
 pub fn gf64_inv(a: u64) -> u64 {
     debug_assert!(a != 0);
-    // 2^64 - 2 = 0b111...10: square-and-multiply over 63 ones then a square.
-    let mut r = 1u64;
-    let mut base = a;
-    let mut e: u64 = u64::MAX - 1;
-    while e != 0 {
-        if e & 1 != 0 {
-            r = gf64_mul(r, base);
+    // beta(k) = a^(2^k - 1); chain 1,2,3,6,7,14,15,30,31,62,63.
+    let sq_n = |mut x: u64, n: u32| {
+        for _ in 0..n {
+            x = gf64_sqr(x);
         }
-        base = gf64_mul(base, base);
-        e >>= 1;
-    }
-    r
+        x
+    };
+    let b1 = a;
+    let b2 = gf64_mul(sq_n(b1, 1), b1);
+    let b3 = gf64_mul(sq_n(b2, 1), a);
+    let b6 = gf64_mul(sq_n(b3, 3), b3);
+    let b7 = gf64_mul(sq_n(b6, 1), a);
+    let b14 = gf64_mul(sq_n(b7, 7), b7);
+    let b15 = gf64_mul(sq_n(b14, 1), a);
+    let b30 = gf64_mul(sq_n(b15, 15), b15);
+    let b31 = gf64_mul(sq_n(b30, 1), a);
+    let b62 = gf64_mul(sq_n(b31, 31), b31);
+    let b63 = gf64_mul(sq_n(b62, 1), a);
+    gf64_sqr(b63)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ref_mul(mut a: u64, mut b: u64) -> u64 {
+        let mut r = 0u64;
+        while b != 0 {
+            if b & 1 != 0 {
+                r ^= a;
+            }
+            b >>= 1;
+            a = gf64_mul_x(a);
+        }
+        r
+    }
+
     #[test]
     fn gf64_inverse_and_kernels() {
-        for a in [1u64, 2, 3, 0x1B, 0x8000_0000_0000_0000, 0xDEAD_BEEF_0123_4567] {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let y = x.rotate_left(29) ^ 0x5555;
+            assert_eq!(gf64_mul(x, y), ref_mul(x, y));
+            assert_eq!(gf64_sqr(x), ref_mul(x, x));
+        }
+        for a in [1u64, 2, 3, 0x1B, 0x8000_0000_0000_0000, 0xDEAD_BEEF_0123_4567, u64::MAX] {
             assert_eq!(gf64_mul(a, gf64_inv(a)), 1, "a={a:#x}");
         }
         let k = select();

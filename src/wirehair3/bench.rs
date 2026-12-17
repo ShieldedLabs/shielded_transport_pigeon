@@ -1,0 +1,107 @@
+//! Timing comparison against the V1 port. Run with
+//! `cargo test --release --lib wirehair3::bench -- --ignored --nocapture`
+//! (`WH3_BENCH_K=2,16,...` and `WH3_BENCH_S=1216` override the grid).
+
+use super::{DecodeStatus, Decoder, Descriptor, Encoder};
+use crate::wirehair;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn reps_for(k: u32) -> u32 {
+    (200_000 / k).clamp(3, 20_000)
+}
+
+fn per_op_us<F: FnMut()>(reps: u32, mut f: F) -> f64 {
+    f();
+    let t = Instant::now();
+    for _ in 0..reps {
+        f();
+    }
+    t.elapsed().as_secs_f64() * 1e6 / reps as f64
+}
+
+#[test]
+#[ignore]
+fn wirehair3_vs_v1() {
+    let ks: Vec<u32> = std::env::var("WH3_BENCH_K")
+        .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![2, 16, 256, 1748, 16384, 60000]);
+    let s: u32 = std::env::var("WH3_BENCH_S").map(|v| v.parse().unwrap()).unwrap_or(1216);
+    println!("S={s} kernels={}  times in us; emit = one repair packet; decode = new + K packets (id 0 lost, one repair) + recover", super::kernels::select().name);
+    println!("{:>6} | {:>10} {:>8} {:>10} | {:>10} {:>8} {:>10} | {:>6}", "K", "v3 enc", "v3 emit", "v3 dec", "v1 enc", "v1 emit", "v1 dec", "inact");
+    for &k in &ks {
+        let len = k as usize * s as usize - 3;
+        let msg: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8 ^ (i >> 9) as u8).collect();
+        let reps = reps_for(k);
+        let desc = Descriptor::new(len as u64, s, 1).unwrap();
+        let mut buf = vec![0u8; s as usize];
+
+        let enc_us = per_op_us(reps, || {
+            std::hint::black_box(Encoder::new(desc, &msg).unwrap());
+        });
+        let enc = Encoder::new(desc, &msg).unwrap();
+        let emit_reps = 20_000u32;
+        let mut id = k;
+        let emit_us = per_op_us(emit_reps, || {
+            id += 1;
+            enc.emit_packet_into(id, &mut buf).unwrap();
+            std::hint::black_box(&buf);
+        });
+        let pkts: Vec<(u32, Vec<u8>)> = (1..k + 6)
+            .map(|i| {
+                let n = enc.emit_packet_into(i, &mut buf).unwrap();
+                (i, buf[..n].to_vec())
+            })
+            .collect();
+        let mut out = vec![0u8; len];
+        let mut inact = 0;
+        let dec_us = per_op_us(reps, || {
+            let mut dec = Decoder::new(desc, 0).unwrap();
+            let mut done = false;
+            for (i, p) in &pkts {
+                if dec.push_packet(*i, p).unwrap() == DecodeStatus::Decoded {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+            inact = dec.ws.last_inactive;
+            dec.recover_into(&mut out).unwrap();
+        });
+        assert!(out == msg);
+
+        // V1.
+        let arc = Arc::new(msg.clone());
+        let v1_enc_us = per_op_us(reps, || {
+            std::hint::black_box(wirehair::encoder_create(arc.clone(), 0, len, s).unwrap());
+        });
+        let v1 = wirehair::encoder_create(arc.clone(), 0, len, s).unwrap();
+        let mut id = k;
+        let v1_emit_us = per_op_us(emit_reps, || {
+            id += 1;
+            v1.wirehair_encode(id, &mut buf).unwrap();
+            std::hint::black_box(&buf);
+        });
+        let v1_pkts: Vec<(u32, Vec<u8>)> = (1..k + 6)
+            .map(|i| {
+                let n = v1.wirehair_encode(i, &mut buf).unwrap() as usize;
+                (i, buf[..n].to_vec())
+            })
+            .collect();
+        let v1_dec_us = per_op_us(reps, || {
+            let mut dec = wirehair::decoder_create_limited(len as u64, s, u64::MAX).unwrap();
+            let mut done = false;
+            for (i, p) in &v1_pkts {
+                if dec.wirehair_decode(*i, p) == wirehair::WirehairResult::Success {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+            assert_eq!(dec.wirehair_recover(&mut out), wirehair::WirehairResult::Success);
+        });
+        println!(
+            "{k:>6} | {enc_us:>10.1} {emit_us:>8.2} {dec_us:>10.1} | {v1_enc_us:>10.1} {v1_emit_us:>8.2} {v1_dec_us:>10.1} | {inact:>6}"
+        );
+    }
+}
