@@ -292,12 +292,18 @@ pub fn solve(
     {
         let mut ins: [&[u8]; 64] = [&[]; 64];
         let mut masks = [0u128; 64];
+        let mut rm = [0u128; 64];
+        for (i, &gi) in g[..mc].iter().enumerate() {
+            let mut bits = gi;
+            while bits != 0 {
+                let r = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                rm[r] |= 1u128 << i;
+            }
+        }
         let mut n = 0;
         for r in 0..h {
-            let mut m = 0u128;
-            for i in 0..mc {
-                m |= (((g[i] >> r) & 1) as u128) << i;
-            }
+            let m = rm[r];
             if m != 0 {
                 ins[n] = &rhs[r * sb..(r + 1) * sb];
                 masks[n] = m;

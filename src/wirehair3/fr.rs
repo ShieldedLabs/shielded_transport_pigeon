@@ -14,14 +14,6 @@ pub struct Fr4 {
     tab: Vec<u8>,
 }
 
-#[inline]
-fn nibble(masks: &[u128], r: u32) -> usize {
-    let mut v = 0usize;
-    for (i, m) in masks.iter().enumerate() {
-        v |= (((m >> r) & 1) as usize) << i;
-    }
-    v
-}
 
 /// For each output row `r` (`< 128`), sets `outs[r]` to the XOR of the inputs
 /// `i` whose `masks[i]` has bit `r`. Outputs with no input are zeroed when
@@ -38,22 +30,29 @@ pub fn apply(k: &KernelTable, sb: usize, outs: &mut [u8], ins: &[&[u8]], masks: 
         let b1 = (b0 + per_batch).min(ins.len());
         let ngroups = (b1 - b0).div_ceil(4);
         let mut any = 0u128;
+        // Nibbles: nib[gi][r] = which inputs of group gi feed output r.
+        let mut nib = [[0u8; 128]; BATCH_GROUPS];
         // Build the needed table entries of each group.
         for gi in 0..ngroups {
             let g0 = b0 + 4 * gi;
             let g1 = (g0 + 4).min(b1);
-            let gm = &masks[g0..g1];
             let mut gany = 0u128;
-            for &m in gm {
+            for (i, &m) in masks[g0..g1].iter().enumerate() {
                 gany |= m;
+                let mut rows = m;
+                while rows != 0 {
+                    let r = rows.trailing_zeros() as usize;
+                    rows &= rows - 1;
+                    nib[gi][r] |= 1 << i;
+                }
             }
             any |= gany;
             let mut need = 0u32;
             let mut rows = gany;
             while rows != 0 {
-                let r = rows.trailing_zeros();
+                let r = rows.trailing_zeros() as usize;
                 rows &= rows - 1;
-                need |= 1 << nibble(gm, r);
+                need |= 1 << nib[gi][r];
             }
             for v in (3..16usize).rev() {
                 if need & (1 << v) != 0 && (v & (v - 1)) != 0 {
@@ -84,8 +83,7 @@ pub fn apply(k: &KernelTable, sb: usize, outs: &mut [u8], ins: &[&[u8]], masks: 
             let mut ns = 0;
             for gi in 0..ngroups {
                 let g0 = b0 + 4 * gi;
-                let g1 = (g0 + 4).min(b1);
-                let v = nibble(&masks[g0..g1], r);
+                let v = nib[gi][r as usize] as usize;
                 if v == 0 {
                     continue;
                 }

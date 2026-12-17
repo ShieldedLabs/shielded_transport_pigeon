@@ -144,3 +144,73 @@ fn xor_many_speed() {
     }
     println!("xor_many 5 srcs 1216B: {:.2} ns", t.elapsed().as_nanos() as f64 / n as f64);
 }
+
+#[test]
+#[ignore]
+fn small_k_phases() {
+    use super::*;
+    for &k in &[2u64, 16, 256] {
+        let s = 64u32;
+        let msg = vec![7u8; (k * s as u64) as usize];
+        let desc = Descriptor::new(msg.len() as u64, s, 1).unwrap();
+        let n = 2000;
+        let t = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(build_graph(&desc).ok());
+        }
+        let g_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let t = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(Encoder::new(desc, &msg).unwrap());
+        }
+        let e_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!("K={k}: graph {g_us:.1} us, encoder total {e_us:.1} us");
+    }
+}
+
+#[test]
+#[ignore]
+fn pencil_parts() {
+    let k = super::kernels::select();
+    let sb: usize = std::env::var("WH3_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let mut x = vec![3u8; sb];
+    let y = vec![5u8; sb];
+    let n = 200_000;
+    let t = Instant::now();
+    for i in 0..n {
+        (k.mul_in_place)(std::hint::black_box(&mut x), 0x1234_5678_9abc_def0 ^ i as u64);
+    }
+    println!("mul_in_place 64B: {:.1} ns", t.elapsed().as_nanos() as f64 / n as f64);
+    let t = Instant::now();
+    for i in 0..n {
+        std::hint::black_box(super::kernels::gf64_inv(0x1234_5678_9abc_def0 ^ i as u64));
+    }
+    println!("gf64_inv: {:.1} ns", t.elapsed().as_nanos() as f64 / n as f64);
+    let t = Instant::now();
+    for _ in 0..n {
+        (k.xtime_xor)(std::hint::black_box(&mut x), &y);
+    }
+    println!("xtime_xor 64B: {:.1} ns", t.elapsed().as_nanos() as f64 / n as f64);
+    let t = Instant::now();
+    for _ in 0..n {
+        (k.mul_x_xor_into)(std::hint::black_box(&mut x), &y);
+    }
+    println!("mul_x_xor_into 64B: {:.1} ns", t.elapsed().as_nanos() as f64 / n as f64);
+    // whole pencil, random full-rank-ish 48x48
+    let mut st = 0x9e3779b97f4a7c15u64;
+    let mut rnd = || { st ^= st << 13; st ^= st >> 7; st ^= st << 17; st };
+    let h = 48;
+    let a0: Vec<u64> = (0..h).map(|_| rnd() & ((1 << h) - 1)).collect();
+    let b0: Vec<u64> = (0..h).map(|_| rnd() & ((1 << h) - 1)).collect();
+    let rhs0: Vec<u8> = (0..h * sb).map(|_| rnd() as u8).collect();
+    let mut out = vec![0u8; h * sb];
+    let mut ws = super::pencil::PencilWs::default();
+    let reps = 20_000;
+    let mut ok = 0;
+    let t = Instant::now();
+    for _ in 0..reps {
+        let (mut a, mut b, mut rhs) = (a0.clone(), b0.clone(), rhs0.clone());
+        ok += super::pencil::solve(k, h, h, &mut a, &mut b, &mut rhs, sb, &mut out, &mut ws).is_ok() as u32;
+    }
+    println!("pencil 48x48 S={sb}: {:.2} us (ok {ok})", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+}

@@ -25,7 +25,7 @@
 pub mod kernels;
 mod fr;
 mod gj;
-mod pencil;
+pub(crate) mod pencil;
 pub mod prf;
 pub mod solver;
 
