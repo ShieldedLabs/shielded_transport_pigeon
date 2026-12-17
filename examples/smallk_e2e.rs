@@ -234,7 +234,8 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                      risk_last_dup={} risk_anchor_upps={} ratchet_upps={} ratchet_rises={} ratchet_resets={} \
                      ratchet_samples={} ratchet_limited={} dup_datagrams={} dup_bytes={} \
                      risk_probe_ns={} risk_floor_ns={} risk_band0_ns={} risk_band1_ns={} risk_band2_ns={} \
-                     risk_band3_ns={} risk_band4_ns={} risk_band5_ns={} risk_band6_ns={}",
+                     risk_band3_ns={} risk_band4_ns={} risk_band5_ns={} risk_band6_ns={} risk_p_ppm_us={} \
+                     risk_qd0_ns={} risk_qd1_ns={} risk_qd2_ns={} risk_qd3_ns={} risk_qd4_ns={} risk_qd5_ns={}",
                     s.risk_trace.roots,
                     s.risk_trace.slow_roots,
                     s.risk_trace.quiet_roots,
@@ -266,7 +267,14 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.risk_trace.ratio_band_ns[3],
                     s.risk_trace.ratio_band_ns[4],
                     s.risk_trace.ratio_band_ns[5],
-                    s.risk_trace.ratio_band_ns[6]
+                    s.risk_trace.ratio_band_ns[6],
+                    s.risk_trace.p_ppm_us,
+                    s.risk_trace.qd_band_ns[0],
+                    s.risk_trace.qd_band_ns[1],
+                    s.risk_trace.qd_band_ns[2],
+                    s.risk_trace.qd_band_ns[3],
+                    s.risk_trace.qd_band_ns[4],
+                    s.risk_trace.qd_band_ns[5],
                 ) + &format!(
                     " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={}",
                     p.thread_stats.max_loop_gap_ns,

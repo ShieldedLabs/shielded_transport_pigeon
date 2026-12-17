@@ -1477,12 +1477,17 @@ pub struct RiskTraceInfo {
     pub ratchet_resets: u64,
     pub ratchet_samples: u64,
     pub ratchet_limited_samples: u64,
-    /// PQ: send-pass time with risk > 0 (probing) and with risk 0 (repair floor only), ns.
+    /// PQ: send-pass time with design loss above the 1% floor and at it, ns.
     pub probe_ns: u64,
     pub floor_ns: u64,
-    /// PQ: send-pass time by rate_risk / risk_anchor band: <=0.5, <=0.98, <=1.0, <=1.02, <=1.05, >1.05,
-    /// anchor unknown.
+    /// PQ: send-pass time by design loss band: =1%, <=2%, <=5%, <=10%, <=20%, <30%, =30%.
     pub ratio_band_ns: [u64; 7],
+    /// PQ: time integral of the design loss, ppm x us; and the latest p_rate, p_queue.
+    pub p_ppm_us: u64,
+    pub last_p_rate_ppm: u64,
+    pub last_p_queue_ppm: u64,
+    /// PQ: send-pass time by qd / qd_ref: <0.25, <0.5, <0.75, <1, >=1, qd_ref unknown.
+    pub qd_band_ns: [u64; 6],
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BudgetBaseInfo {
@@ -1815,7 +1820,7 @@ impl FecSendSlot {
         let Some(budget) = self.repair_accounting.budget.clone() else {
             return;
         };
-        let (k, draw, root_base, root_slow, target_state) = {
+        let (k, draw, root_base, target_state) = {
             let b = budget.lock().unwrap();
             let mut root = b.root.lock().unwrap();
             if root.target_tail_applied {
@@ -1827,7 +1832,6 @@ impl FecSendSlot {
                 u32::try_from(k).expect("tail root K overflow"),
                 root.target_draw,
                 root.target_risk.p_base,
-                root.target_risk.slow,
                 root.target_state.clone(),
             )
         };
@@ -1840,7 +1844,7 @@ impl FecSendSlot {
             draw,
             root_base,
             self.pq,
-            root_slow,
+            u32::try_from(self.message.len().div_ceil(self.k.max(1) as usize)).unwrap_or(u32::MAX),
         )
         .expect("STP_TV_RISK_TAIL reserve search failed");
         let old = self.n;
