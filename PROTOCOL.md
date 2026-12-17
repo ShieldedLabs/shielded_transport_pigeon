@@ -1288,8 +1288,29 @@ ignored before anything is allocated, so S that is not a multiple of 64 is not
 representable. The sender picks the largest multiple of 64 that fits the
 datagram after the symbol frame header (`symbol_for_room`). With the 22-byte
 connected overhead and the headers below: IPv6/1500 (UDP payload 1452, TU 1452)
-and IPv4/1500 both give S = 1408; TU 1280 gives S = 1216; S = 576 needs TU >= 618
-(kind 4) or 627 (kind 6).
+and IPv4/1500 both give S = 1408; TU 1280 gives S = 1216; a whole S = 576 frame
+needs TU >= 618 (kind 4) or 627 (kind 6). Below that every symbol is a piece
+train (see pieces) and S fills its datagrams (`fec_pq::symbol_for_payload`):
+with first room `r0 = payload - header` and continuation room
+`r1 = payload - 1` (both capped at `MAX_PIECE_BYTES` = 604), n is the least
+piece count with `576 <= r0 + (n-1) r1`, and S is the largest multiple of 64
+`<= r0 + (n-1) r1`, so a full block's train leaves under 64 bytes of its n
+datagrams unused:
+
+| TU | kind 4: n, S, piece 0 / continuation, fill | kind 6: n, S, piece 0 / continuation, fill |
+|---:|---|---|
+| 175 | 4, 576, 133 / 147..148, 97.9% | 4, 576, 124 / 150..151, 99.3% |
+| 300 | 3, 768, 258 / 255, 94.7% | 3, 768, 249 / 259..260, 95.8% |
+| 448 | 2, 768, 406 / 362, 92.6% | 2, 768, 397 / 371, 93.7% |
+| 512 | 2, 896, 470 / 426, 93.6% | 2, 896, 461 / 435, 94.5% |
+| 600 | 2, 1088, 558 / 530, 95.9% | 2, 1088, 549 / 539, 96.7% |
+| 617 | 2, 1152, 575 / 577, 98.6% | 2, 1152, 566 / 586, 99.3% |
+| 618 | 1, 576 (whole) | 2, 1152, 567 / 585, 99.2% |
+| 627 | 1, 576 (whole) | 1, 576 (whole) |
+
+Fill is the share of the n datagram payloads holding the header, the n - 1
+continuation kind bytes and the symbol. The largest pieced S is
+`MAX_PIECED_SYMBOL` = 1152. The receiver learns S from s_code as always.
 
 **Symbol frames.** All integers little-endian. Offsets relative to the kind byte.
 
@@ -1317,9 +1338,9 @@ the message bytes themselves (systematic).
 A larger message uses FEC when its first unit has K >= 2 at the chosen S;
 otherwise it is sent as plain fragments (kinds 2/3). With S chosen as above
 K >= 2 for every multi-datagram message whenever the datagram carries a full
-symbol. When it cannot (TU < 627), S is 576 and every symbol is sent as a piece
-train (see pieces); a message larger than one datagram but at most 576 bytes
-then has K = 1 and goes as plain fragments.
+symbol. When it cannot (TU < 618/627), S is the pieced size above and every
+symbol is sent as a piece train (see pieces); a message larger than one datagram
+but at most S bytes then has K = 1 and goes as plain fragments.
 
 **Receiver validation**, all on the first packet of a unit, before any decoder
 or memory is reserved: valid s_code; `1 <= unit_len <= C` and
@@ -1349,7 +1370,8 @@ symbols runs on the existing decoder workers, single-threaded per unit.
 
 When a datagram cannot carry one S = 576 symbol frame (TU below 618/627), a
 symbol is sent as a train of n = 2..=8 pieces in separate datagrams. Pieces are
-only valid at S = 576. Each piece is the first and only frame of its datagram.
+only valid for S <= `MAX_PIECED_SYMBOL` (1152). Each piece is the first and only
+frame of its datagram.
 
 - First piece: kind byte `((n + 1) << 4) | base` with base 4 or 6 (0x34..0x96),
   then the normal PQ kind-4/6 header; L covers the header and piece 0 only.
@@ -1358,21 +1380,28 @@ only valid at S = 576. Each piece is the first and only frame of its datagram.
   `nonce - d`. Data nonces are AEAD-authenticated and unique per direction;
   probes, keepalives and other datagrams may sit between pieces as long as each
   gap is at most 15.
-- The B-byte block (B = the block's length) is split as evenly as possible:
-  piece j holds `floor(B/n)` bytes, plus one for the last `B mod n` pieces;
-  `n = ceil(B / min(first room, continuation room))`. A continuation's length
-  is derived from B and n; the receiver takes that many bytes after its kind
-  byte and ignores the rest (padding).
+- The B-byte block (B = the block's length) is split so the first datagram is
+  full: piece 0 holds `len0 = min(B, r0)` bytes (r0, r1 the first and
+  continuation rooms, each capped at `MAX_PIECE_BYTES` = 604), and the other
+  `B - len0` bytes are split evenly over the n - 1 continuations: each holds
+  `floor((B - len0)/(n - 1))` bytes, plus one for the last
+  `(B - len0) mod (n - 1)`; `n = 1 + ceil((B - r0) / r1)`. The receiver reads
+  len0 from the first piece's L (`L - (header - 3)`) and derives each
+  continuation's length from B, n and len0; it takes that many bytes after the
+  kind byte and ignores the rest (padding).
 - The receiver follows the chain from the first piece; the symbol is complete
   when the chain reaches n pieces, and the reassembled kind-4/6 frame is then
   processed as if it had arrived whole. Any lost piece loses the symbol.
 - Two continuations naming the same predecessor are a fork: the train is
   discarded. A duplicate nonce is dropped (replay protection already does).
-  A first piece whose L, S or n is inconsistent is dropped. A continuation
+  A first piece whose L, S or n is inconsistent is dropped before anything is
+  held: S above 1152, n outside 2..=8, len0 = 0 or >= B or above 604, fewer than
+  n - 1 bytes left for the continuations, a continuation above 604 bytes, or a
+  datagram shorter than its L. A continuation
   whose train is never completed (first piece missing) is held only within the
   bound below.
-- State: at most 64 held pieces per connection (each at most 288 data bytes,
-  first pieces at most 29 + 288), charged once as `PIECE_STATE_BYTES` to the
+- State: at most 64 held pieces per connection (each at most 604 data bytes,
+  first pieces at most 29 + 604), charged once as `PIECE_STATE_BYTES` to the
   connection's receive budget; the oldest is evicted first, and pieces more than
   1024 nonces behind the newest piece are dropped.
 - Duplication: a piece is never sent as a duplication copy (a copy has another
@@ -1395,8 +1424,8 @@ only valid at S = 576. Each piece is the first and only frame of its datagram.
   mostly lossless time. p is the adaptive-FEC tracker's short-term mean
   (`LossTracker::mean`, an EWMA with weight 1/8 over samples of at least 1 s and
   500 finalized packets, the value reported as `fec_loss_estimate`). The
-  ten-minute windowed estimate is not used for it. n is the piece count of a
-  576-byte symbol at the current TU (`pq_pieces_per_symbol`); for n = 1, which
+  ten-minute windowed estimate is not used for it. n is the piece count of the
+  kind-6 symbol size chosen at the current TU (`pq_pieces_per_symbol`); for n = 1, which
   is every TU >= 627 including the IPv6 minimum 1,280, q = p exactly and repair
   sizing is unchanged.
 
@@ -1413,6 +1442,12 @@ only valid at S = 576. Each piece is the first and only frame of its datagram.
   datagram after the TU fell, the train is abandoned: its remaining pieces are
   never sent (no stale continuation) and the symbol counts as lost. The next
   data packet carries ordinary frames or a new train.
+- A unit keeps its S when the TU changes. Each symbol frame is split for the
+  datagram size at the moment its train starts, so after a TU change n follows
+  the new size (S = 896 chosen at TU 512 goes as 7 pieces at TU 175); a frame
+  that fits again goes whole. A symbol of S <= 1152 that fits neither whole nor
+  in 8 pieces, or a larger S that no longer fits, is the TU-shrink case
+  (unchanged).
 - Loss accounting: the symbol's tags sit on the first piece's sequence number.
   They are finalized when every piece is resolved, lost if any piece was lost or
   never sent; the symbol counts as acknowledged only when every piece is.

@@ -120,7 +120,7 @@ fn pq_symbol_loss_for_tu() {
     assert_eq!(tu(1280), 1);
     assert_eq!(tu(649), 1);
     assert_eq!(tu(512), 2);
-    assert_eq!(tu(175), 5);
+    assert_eq!(tu(175), 4);
     // n = 1: the loss the repair planner sees is exactly the measured packet loss.
     for p in [0.0, 0.001, 0.05, 0.3] {
         assert_eq!(crate::fec_pq::symbol_loss(p, tu(1280)), p);
@@ -231,9 +231,9 @@ fn pq_sender_piece_trains() {
     assert!(firsts > 30 && gaps > 0);
     assert_eq!(sq.piece_trains_abandoned, 1);
     assert_eq!(lost, 3, "the three scheduled pieces were sent and dropped");
-    // n = 5 at TU 175: a missing first piece leaves 4 continuations held, a missing third piece leaves pieces
-    // 0, 1, 3, 4 held (3 and 4 wait on the missing predecessor), a missing last piece leaves 4 held.
-    assert_eq!(held_of_lost, [4, 4, 4], "pieces of the damaged trains are held, never completed");
+    // n = 4 at TU 175 (S = 576): a missing first piece leaves 3 continuations held, a missing third piece leaves
+    // pieces 0, 1, 3 held (3 waits on the missing predecessor), a missing last piece leaves 3 held.
+    assert_eq!(held_of_lost, [3, 3, 3], "pieces of the damaged trains are held, never completed");
     assert!(done, "the symbols sent decode the message");
     let mut out = vec![0u8; message.len()];
     assert!(dec.unwrap().recover_into(&mut out));

@@ -2364,39 +2364,31 @@ fn connected_payload_admitted(len: usize) -> bool {
 }
 pub const FEC_MAX_SOURCE_BLOCKS: usize = FEC_SEGMENT_BYTES.div_ceil(FEC_MIN_BLOCK_BYTES);
 /// PQ symbol size S for a unit of `unit_len` bytes when a datagram has `payload_len` bytes for frames and the
-/// symbol frame header is `header` bytes: the largest multiple of 64 (576..=16384) that fits. `None` sends the
-/// message without FEC (plain fragments): when the unit fits one symbol (K = 1 gains nothing over fragments), or
-/// when the datagram can carry a 576-byte symbol neither whole nor as a piece train. When it cannot carry one
-/// whole (TU < 627 for kind 6), S is 576 and each symbol goes out as a piece train (`pq_piece_train`).
+/// symbol frame header is `header` bytes (`fec_pq::symbol_for_payload`): the largest multiple of 64 (576..=16384)
+/// whose frame fits one datagram; when a 576-byte one does not fit (TU < 618 for kind 4, < 627 for kind 6), the
+/// largest multiple of 64 that fills the fewest datagrams able to carry 576 bytes, each symbol going out as a piece
+/// train (`pq_piece_train`). `None` sends the message without FEC (plain fragments): when the unit fits one symbol
+/// (K = 1 gains nothing over fragments), or when no such train exists.
 fn pq_symbol_bytes(unit_len: usize, payload_len: usize, header: usize) -> Option<usize> {
-    let room = payload_len.checked_sub(header)?;
-    let s = crate::fec_pq::symbol_for_room(room);
-    if (s > room && !pq_piece_train(payload_len, header)) || unit_len <= s {
+    let (s, _) = crate::fec_pq::symbol_for_payload(payload_len, header)?;
+    if unit_len <= s {
         return None;
     }
     crate::fec::MessageLayout::new_pq(unit_len, s).map(|_| s)
 }
-/// Whether a 576-byte PQ symbol with a `header`-byte frame header must and can be sent as a piece train
-/// (PROTOCOL.md "PQ symbol pieces") on datagrams of `payload_len` bytes.
-fn pq_piece_train(payload_len: usize, header: usize) -> bool {
-    let s = crate::fec_pq::MIN_SYMBOL;
+/// Whether an `s`-byte PQ symbol with a `header`-byte frame header must and can be sent as a piece train
+/// (PROTOCOL.md "PQ symbol pieces") on datagrams of `payload_len` bytes: its frame does not fit, S is a pieced size
+/// (at most `fec_pq::MAX_PIECED_SYMBOL`) and it splits into at most `fec_pq::MAX_PIECES` pieces.
+fn pq_piece_train(s: usize, payload_len: usize, header: usize) -> bool {
     payload_len < header + s
+        && s <= crate::fec_pq::MAX_PIECED_SYMBOL
         && crate::fec_pq::piece_plan(s, payload_len.saturating_sub(header), payload_len.saturating_sub(1))
-            .is_some_and(|(n, _, _)| n >= 2)
+            .is_some_and(|(n, _)| n >= 2)
 }
-/// Datagrams one PQ symbol needs on a datagram of `payload_len` bytes: 1 whenever a 576-byte symbol fits a
-/// kind-6 frame (TU >= 627), else the piece count of a 576-byte symbol (`fec_pq::piece_plan`).
+/// Datagrams one PQ symbol needs on a datagram of `payload_len` bytes: the piece count of the kind-6 symbol size
+/// `pq_symbol_bytes` picks there (1 whenever a 576-byte symbol fits a kind-6 frame, TU >= 627).
 fn pq_pieces_per_symbol(payload_len: usize) -> usize {
-    let s = crate::fec_pq::MIN_SYMBOL;
-    if payload_len >= STP_PQ_SEGMENT_FEC_HEADER_SIZE + s {
-        return 1;
-    }
-    crate::fec_pq::piece_plan(
-        s,
-        payload_len.saturating_sub(STP_PQ_SEGMENT_FEC_HEADER_SIZE),
-        payload_len.saturating_sub(1),
-    )
-    .map_or(1, |(n, _, _)| n)
+    crate::fec_pq::symbol_for_payload(payload_len, STP_PQ_SEGMENT_FEC_HEADER_SIZE).map_or(1, |(_, n)| n)
 }
 /// The sender's unit layout: Wirehair V3 PQ profile on a PQ connection, Wirehair V1 otherwise.
 fn fec_layout(pq: bool, len: usize, block_bytes: usize) -> Option<crate::fec::MessageLayout> {
@@ -4818,13 +4810,13 @@ impl UnreliableSendBuffer {
                         .wire_id(f.next_id),
                 )
             };
-            // A PQ 576-byte symbol too wide for the datagram goes out as a piece train from an empty datagram
-            // (SendQueues::fill_packet_with_dup splits it); it is not "too big".
+            // A PQ symbol of a pieced size (S <= 1152) too wide for the datagram goes out as a piece train from an
+            // empty datagram (SendQueues::fill_packet_with_dup splits it); it is not "too big".
             let train = {
                 let f = self.fec_send_slot.as_ref().unwrap();
-                f.pq && f.block_bytes == crate::fec_pq::MIN_SYMBOL
+                f.pq
                     && space == payload_len
-                    && pq_piece_train(payload_len, f.header_size())
+                    && pq_piece_train(f.block_bytes, payload_len, f.header_size())
             };
             if need > space && !train {
                 if space < payload_len {

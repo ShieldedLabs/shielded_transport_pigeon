@@ -69,33 +69,66 @@ pub fn unit_extent(total: usize, index: usize) -> Option<(usize, usize)> {
     (offset < total).then(|| (offset, (total - offset).min(UNIT_CAP)))
 }
 
-/// How one S-byte symbol is split into datagrams. `first_room` and `cont_room` are the symbol bytes a first piece
-/// and a continuation piece can carry. Returns `(n, base, extra)`: `n` pieces; piece `j` holds `base` bytes, plus one
-/// for the last `extra` pieces (`j >= n - extra`), so pieces differ by at most one byte and the first (the one with
-/// the larger header) is never the bigger one. `n == 1` when the symbol fits a first piece. `None` if `n` would
-/// exceed `MAX_PIECES` or a room is zero.
-pub fn piece_plan(s: usize, first_room: usize, cont_room: usize) -> Option<(usize, usize, usize)> {
+/// How a B-byte symbol block is split into datagrams. `first_room` and `cont_room` are the symbol bytes a first
+/// piece and a continuation piece can carry (each capped at `MAX_PIECE_BYTES`). Returns `(n, len0)`: piece 0 fills
+/// the first datagram (`len0 = min(B, first_room)`), and the other `B - len0` bytes are split evenly over the `n - 1`
+/// continuations (`piece_range`). `n == 1` when the block fits a first piece. `None` if `n` would exceed
+/// `MAX_PIECES` or a room is zero.
+pub fn piece_plan(b: usize, first_room: usize, cont_room: usize) -> Option<(usize, usize)> {
+    let (first_room, cont_room) = (first_room.min(MAX_PIECE_BYTES), cont_room.min(MAX_PIECE_BYTES));
     if first_room == 0 || cont_room == 0 {
         return None;
     }
-    if s <= first_room {
-        return Some((1, s, 0));
+    if b <= first_room {
+        return Some((1, b));
     }
-    let room = first_room.min(cont_room);
-    let n = s.div_ceil(room);
-    (n <= MAX_PIECES).then(|| (n, s / n, s % n))
+    let n = 1 + (b - first_room).div_ceil(cont_room);
+    (n <= MAX_PIECES).then_some((n, first_room))
 }
-/// `(start, len)` of piece `j` under `piece_plan`'s `(n, base, extra)`.
-pub fn piece_range(n: usize, base: usize, extra: usize, j: usize) -> (usize, usize) {
-    let small = n - extra;
-    if j < small {
-        (j * base, base)
+/// `(start, len)` of piece `j` of an `n`-piece split of a B-byte block whose piece 0 holds `len0` bytes: the
+/// continuations hold `(B - len0) / (n - 1)` bytes each, plus one for the last `(B - len0) % (n - 1)` of them.
+pub fn piece_range(n: usize, len0: usize, b: usize, j: usize) -> (usize, usize) {
+    if j == 0 {
+        return (0, len0);
+    }
+    let m = n - 1;
+    let (base, extra) = ((b - len0) / m, (b - len0) % m);
+    let (k, small) = (j - 1, m - extra);
+    if k < small {
+        (len0 + k * base, base)
     } else {
-        (small * base + (j - small) * (base + 1), base + 1)
+        (len0 + small * base + (k - small) * (base + 1), base + 1)
     }
 }
-/// Receive memory reserved per PQ connection for partial symbols (pieces awaiting the rest of their chain).
+/// The symbol size S for a datagram of `payload` bytes whose symbol frames carry a `header`-byte header: the
+/// largest multiple of 64 whose frame fits one datagram if a 576-byte one does, else (piece trains) the largest
+/// multiple of 64 that fills the fewest datagrams able to carry 576 bytes: `n` = least piece count with
+/// `MIN_SYMBOL <= first_room + (n - 1) * cont_room`, S = that capacity rounded down to 64. Returns `(S, n)`;
+/// `None` when even `MAX_PIECES` datagrams cannot carry 576 bytes.
+pub fn symbol_for_payload(payload: usize, header: usize) -> Option<(usize, usize)> {
+    let room = payload.checked_sub(header)?;
+    if room >= MIN_SYMBOL {
+        return Some((symbol_for_room(room), 1));
+    }
+    let (first, cont) = (room.min(MAX_PIECE_BYTES), payload.checked_sub(1)?.min(MAX_PIECE_BYTES));
+    if first == 0 || cont == 0 {
+        return None;
+    }
+    let n = 1 + (MIN_SYMBOL - first).div_ceil(cont);
+    if n > MAX_PIECES {
+        return None;
+    }
+    let s = (first + (n - 1) * cont) / SYMBOL_ALIGN * SYMBOL_ALIGN;
+    debug_assert!(s >= MIN_SYMBOL && s <= MAX_PIECED_SYMBOL && piece_plan(s, first, cont).map(|p| p.0) == Some(n));
+    Some((s, n))
+}
+/// Largest S `symbol_for_payload` picks for a piece train (two pieces just below the whole-symbol threshold:
+/// 575 + 594 or 575 + 603 bytes, rounded down to 64). Symbols up to this size may go out as piece trains.
+pub const MAX_PIECED_SYMBOL: usize = 1152;
+/// Receive memory reserved per PQ connection for partial symbols (pieces awaiting the rest of their chain): each
+/// held piece is at most a kind-6 header plus `MAX_PIECE_BYTES`.
 pub const PIECE_STATE_BYTES: usize = PIECE_SLOTS * (MIN_SYMBOL + 128);
+const _: () = assert!(MIN_SYMBOL + 128 >= MAX_PIECE_BYTES + 29);
 /// Most partial pieces a PQ connection holds; the oldest is evicted first.
 pub const PIECE_SLOTS: usize = 64;
 /// Most pieces per symbol: MIN_SYMBOL over the smallest piece room STP allows (TU 175) stays below this.
@@ -516,13 +549,14 @@ impl Decoder {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Pieces: one S = 576 symbol split over several datagrams on a path whose datagram cannot carry it (TU < ~635).
+// Pieces: one symbol (S <= MAX_PIECED_SYMBOL) split over several datagrams on a path whose datagram cannot carry a
+// 576-byte symbol frame (TU < 618 for kind 4, < 627 for kind 6).
 //
 // First piece: kind byte `((n + 1) << 4) | base` (base 4 or 6, n = 2..=MAX_PIECES pieces, so 0x34..0x96), then the
 // usual PQ kind-4/6 header (L covers header + piece 0 only) and piece 0. Continuation: one kind byte
 // `0xC0 | d` (d = 1..=PIECE_MAX_GAP) meaning "my predecessor piece is the packet with nonce - d", then the piece
-// bytes, then padding. Piece j holds `piece_range(n, B / n, B % n, j)` of the B-byte block. Each piece is the
-// first and only frame of its datagram.
+// bytes, then padding. Piece 0 holds the first `L - (header - 3)` bytes of the B-byte block; the continuations split
+// the rest evenly (`piece_range`). Each piece is the first and only frame of its datagram.
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Largest nonce gap a continuation can express (`0xC1..=0xCF`).
@@ -531,8 +565,9 @@ pub const PIECE_MAX_GAP: u64 = 15;
 pub const PIECE_CONT_KIND: u8 = 0xC0;
 /// Pieces older than this many nonces behind the newest are dropped.
 pub const PIECE_NONCE_WINDOW: u64 = 1024;
-/// A piece never holds more than this (n >= 2 pieces of a 576-byte symbol).
-pub const MAX_PIECE_BYTES: usize = MIN_SYMBOL.div_ceil(2);
+/// A piece never holds more than this: pieces travel only in datagrams that cannot carry a 576-byte symbol frame
+/// (payload below 576 + 29 bytes), and the sender caps both rooms at it (`piece_plan`).
+pub const MAX_PIECE_BYTES: usize = MIN_SYMBOL + PQ_SEGMENT_HEADER - 1;
 const PQ_HEADER: usize = 20;
 const PQ_SEGMENT_HEADER: usize = 29;
 
@@ -558,7 +593,7 @@ pub fn piece_kind(kind: u8) -> Option<PieceKind> {
 }
 
 /// `(header bytes, block length B)` of a PQ symbol frame header in `frame` (kind byte ignored, base given).
-/// Pieces are only valid at S = `MIN_SYMBOL`.
+/// Pieces are only valid for S <= `MAX_PIECED_SYMBOL`.
 fn header_block(base: u8, frame: &[u8]) -> Option<(usize, usize)> {
     let id = u32::from_le_bytes(frame.get(11..15)?.try_into().ok()?);
     let (hdr, unit_len, code) = if base == 4 {
@@ -568,7 +603,7 @@ fn header_block(base: u8, frame: &[u8]) -> Option<(usize, usize)> {
         (PQ_SEGMENT_HEADER, unit_extent(total, *frame.get(28)? as usize)?.1, *frame.get(15)?)
     };
     let s = symbol_from_code(code)?;
-    if s != MIN_SYMBOL {
+    if s > MAX_PIECED_SYMBOL {
         return None;
     }
     block_count(unit_len, s)?;
@@ -588,18 +623,17 @@ pub fn split_symbol_frame(frame: &[u8], payload: usize) -> Option<(Vec<u8>, Vec<
     if frame.len() != hdr + b {
         return None;
     }
-    let (n, small, extra) = piece_plan(b, payload.checked_sub(hdr)?, payload.checked_sub(1)?)?;
+    let (n, len0) = piece_plan(b, payload.checked_sub(hdr)?, payload.checked_sub(1)?)?;
     if n < 2 {
         return None;
     }
     let data = &frame[hdr..];
-    let (_, len0) = piece_range(n, small, extra, 0);
     let mut first = frame[..hdr + len0].to_vec();
     first[0] = first_piece_kind(base, n);
     first[1..3].copy_from_slice(&((hdr - 3 + len0) as u16).to_le_bytes());
     let rest = (1..n)
         .map(|j| {
-            let (start, len) = piece_range(n, small, extra, j);
+            let (start, len) = piece_range(n, len0, b, j);
             data[start..start + len].to_vec()
         })
         .collect();
@@ -610,8 +644,8 @@ struct HeldPiece {
     nonce: u64,
     /// `None` for a first piece.
     prev: Option<u64>,
-    /// First piece: `(base, n, header bytes, B)`.
-    first: Option<(u8, usize, usize, usize)>,
+    /// First piece: `(base, n, header bytes, B, piece 0 bytes)`.
+    first: Option<(u8, usize, usize, usize, usize)>,
     /// First piece: its frame bytes (header + piece 0). Continuation: the datagram after the kind byte,
     /// at most `MAX_PIECE_BYTES` (the piece and possibly padding; cut once B is known).
     bytes: Vec<u8>,
@@ -673,19 +707,14 @@ impl PieceAssembler {
                     self.dropped += 1;
                     return PieceInput::Dropped;
                 };
-                let (len0, ok) = match piece_plan_for(b, n) {
-                    Some((small, extra)) => {
-                        let len0 = piece_range(n, small, extra, 0).1;
-                        let l = u16::from_le_bytes([payload[1], payload[2]]) as usize;
-                        (len0, l == hdr - 3 + len0 && payload.len() >= hdr + len0)
-                    }
-                    None => (0, false),
-                };
-                if !ok {
+                // Piece 0's length comes from L; the split it implies is checked before anything is held.
+                let l = u16::from_le_bytes([payload[1], payload[2]]) as usize;
+                let len0 = l.saturating_sub(hdr - 3);
+                if l < hdr - 3 || !piece_split_valid(b, n, len0) || payload.len() < hdr + len0 {
                     self.dropped += 1;
                     return PieceInput::Dropped;
                 }
-                HeldPiece { nonce, prev: None, first: Some((base, n, hdr, b)), bytes: payload[..hdr + len0].to_vec() }
+                HeldPiece { nonce, prev: None, first: Some((base, n, hdr, b, len0)), bytes: payload[..hdr + len0].to_vec() }
             }
             PieceKind::Continuation { gap } => {
                 let Some(prev) = nonce.checked_sub(gap) else {
@@ -744,10 +773,9 @@ impl PieceAssembler {
                 None => return PieceInput::Held,
             }
         }
-        let Some((base, n, hdr, b)) = self.held[cur].first else {
+        let Some((base, n, hdr, b, len0)) = self.held[cur].first else {
             return PieceInput::Held;
         };
-        let (small, extra) = piece_plan_for(b, n).unwrap();
         let mut chain = vec![cur];
         while chain.len() < n {
             let last = self.held[*chain.last().unwrap()].nonce;
@@ -763,7 +791,7 @@ impl PieceAssembler {
         frame[1..3].copy_from_slice(&((hdr - 3 + b) as u16).to_le_bytes());
         let mut ok = true;
         for (j, &i) in chain.iter().enumerate().skip(1) {
-            let len = piece_range(n, small, extra, j).1;
+            let len = piece_range(n, len0, b, j).1;
             match self.held[i].bytes.get(..len) {
                 Some(bytes) => frame.extend_from_slice(bytes),
                 None => ok = false,
@@ -778,10 +806,14 @@ impl PieceAssembler {
         PieceInput::Complete(frame)
     }
 }
-/// `(base, extra)` of an n-piece split of a B-byte block, if every piece is non-empty and fits `MAX_PIECE_BYTES`.
-fn piece_plan_for(b: usize, n: usize) -> Option<(usize, usize)> {
-    let (small, extra) = (b / n, b % n);
-    (small >= 1 && small + (extra != 0) as usize <= MAX_PIECE_BYTES).then_some((small, extra))
+/// Whether an `n`-piece split of a B-byte block with a `len0`-byte piece 0 is valid: piece 0 is non-empty and
+/// shorter than B, every continuation is non-empty, and every piece fits `MAX_PIECE_BYTES`.
+fn piece_split_valid(b: usize, n: usize, len0: usize) -> bool {
+    (2..=MAX_PIECES).contains(&n)
+        && (1..=MAX_PIECE_BYTES).contains(&len0)
+        && len0 < b
+        && b - len0 >= n - 1
+        && (b - len0).div_ceil(n - 1) <= MAX_PIECE_BYTES
 }
 
 #[cfg(test)]
@@ -979,21 +1011,75 @@ mod tests {
 
     #[test]
     fn pieces() {
-        // TU 512: first piece room is small, two pieces of 288.
-        assert_eq!(piece_plan(576, 1000, 1000), Some((1, 576, 0)));
-        let (n, b, e) = piece_plan(576, 470, 480).unwrap();
-        assert_eq!((n, b, e), (2, 288, 0));
-        let (n, b, e) = piece_plan(576, 120, 140).unwrap();
-        assert_eq!(n, 5);
+        assert_eq!(piece_plan(576, 1000, 1000), Some((1, 576)));
+        // Piece 0 fills its room; the continuations split the rest evenly.
+        assert_eq!(piece_plan(896, 470, 489), Some((2, 470)));
+        let (n, len0) = piece_plan(576, 124, 152).unwrap();
+        assert_eq!((n, len0), (4, 124));
         let mut at = 0;
         for j in 0..n {
-            let (start, len) = piece_range(n, b, e, j);
+            let (start, len) = piece_range(n, len0, 576, j);
             assert_eq!(start, at);
-            assert!(len <= 120);
+            assert!(len <= if j == 0 { 124 } else { 152 });
             at += len;
         }
         assert_eq!(at, 576);
+        assert_eq!(piece_range(4, 124, 576, 1), (124, 150));
+        assert_eq!(piece_range(4, 124, 576, 3), (124 + 150 + 151, 151));
         assert_eq!(piece_plan(576, 10, 10), None);
+        // Rooms are capped at MAX_PIECE_BYTES.
+        assert_eq!(piece_plan(1152, 1000, 1000), Some((2, MAX_PIECE_BYTES)));
+    }
+
+    /// S per TU (connected datagrams: 22 bytes of overhead): `(n, S, piece 0, continuation pieces, fill)` where fill
+    /// is the share of the n datagram payloads the train uses (headers, kind bytes and symbol bytes).
+    #[test]
+    fn symbol_for_payload_table() {
+        let row = |tu: usize, hdr: usize| {
+            let payload = tu - OVERHEAD;
+            let (s, n) = symbol_for_payload(payload, hdr).unwrap();
+            let (first, cont) = ((payload - hdr).min(MAX_PIECE_BYTES), (payload - 1).min(MAX_PIECE_BYTES));
+            if n == 1 {
+                assert!(s + hdr <= payload && (s == MAX_SYMBOL || s + SYMBOL_ALIGN + hdr > payload), "tu {tu}");
+                return (n, s, s, 0, (hdr + s) as f64 / payload as f64);
+            }
+            let cap = first + (n - 1) * cont;
+            // n is the least piece count carrying 576 bytes; S is the largest multiple of 64 the n datagrams carry.
+            assert!(MIN_SYMBOL <= cap && MIN_SYMBOL > first + (n - 2) * cont, "tu {tu} n {n}");
+            assert!(s % SYMBOL_ALIGN == 0 && s <= cap && s + SYMBOL_ALIGN > cap, "tu {tu} S {s}");
+            assert!(s <= MAX_PIECED_SYMBOL && n <= MAX_PIECES);
+            assert_eq!(piece_plan(s, first, cont), Some((n, first)));
+            let last = piece_range(n, first, s, n - 1).1;
+            assert!(last <= cont);
+            let fill = (hdr + (n - 1) + s) as f64 / (n * payload) as f64;
+            // Whatever the TU, the train wastes less than 64 bytes of its datagrams.
+            assert!(n * payload - (hdr + (n - 1) + s) < SYMBOL_ALIGN, "tu {tu}");
+            (n, s, first, last, fill)
+        };
+        for hdr in [PQ_HEADER, PQ_SEGMENT_HEADER] {
+            for tu in [175, 200, 300, 448, 512, 600, 617, 618, 626, 627, 1280] {
+                let (n, s, p0, p, fill) = row(tu, hdr);
+                eprintln!("hdr {hdr} TU {tu}: n {n} S {s} piece0 {p0} cont {p} fill {:.1}%", fill * 100.0);
+            }
+            // Every TU from the minimum to the whole-symbol threshold has a valid train.
+            for tu in 175..=700 {
+                row(tu, hdr);
+            }
+        }
+        assert_eq!(row(175, PQ_HEADER).0..=row(175, PQ_HEADER).1, 4..=576);
+        assert_eq!(row(175, PQ_SEGMENT_HEADER).0..=row(175, PQ_SEGMENT_HEADER).1, 4..=576);
+        assert_eq!((row(300, PQ_HEADER).0, row(300, PQ_HEADER).1), (3, 768));
+        assert_eq!((row(448, PQ_HEADER).0, row(448, PQ_HEADER).1), (2, 768));
+        assert_eq!((row(448, PQ_SEGMENT_HEADER).0, row(448, PQ_SEGMENT_HEADER).1), (2, 768));
+        assert_eq!((row(512, PQ_HEADER).0, row(512, PQ_HEADER).1), (2, 896));
+        assert_eq!((row(512, PQ_SEGMENT_HEADER).0, row(512, PQ_SEGMENT_HEADER).1), (2, 896));
+        assert_eq!((row(600, PQ_HEADER).0, row(600, PQ_HEADER).1), (2, 1088));
+        // Thresholds: the largest pieced S just below, a whole 576-byte symbol at and above.
+        assert_eq!((row(617, PQ_HEADER).0, row(617, PQ_HEADER).1), (2, MAX_PIECED_SYMBOL));
+        assert_eq!((row(618, PQ_HEADER).0, row(618, PQ_HEADER).1), (1, MIN_SYMBOL));
+        assert_eq!((row(626, PQ_SEGMENT_HEADER).0, row(626, PQ_SEGMENT_HEADER).1), (2, MAX_PIECED_SYMBOL));
+        assert_eq!((row(627, PQ_SEGMENT_HEADER).0, row(627, PQ_SEGMENT_HEADER).1), (1, MIN_SYMBOL));
+        assert_eq!(row(1280, PQ_HEADER).1, 1216);
     }
 
     #[test]
@@ -1015,13 +1101,17 @@ mod tests {
 
     /// A PQ kind-4 frame for block `id` of a `len`-byte unit at S = 576.
     fn symbol_frame(len: usize, id: u32) -> Vec<u8> {
-        let b = Decoder::block_len(len, MIN_SYMBOL, id);
+        symbol_frame_s(len, id, MIN_SYMBOL)
+    }
+    /// The same at S = `s`.
+    fn symbol_frame_s(len: usize, id: u32, s: usize) -> Vec<u8> {
+        let b = Decoder::block_len(len, s, id);
         let mut f = vec![4u8, 0, 0];
         f[1..3].copy_from_slice(&((17 + b) as u16).to_le_bytes());
         f.extend_from_slice(&0xABCD_u64.to_le_bytes());
         f.extend_from_slice(&id.to_le_bytes());
         f.extend_from_slice(&(len as u32).to_le_bytes());
-        f.push(symbol_code(MIN_SYMBOL).unwrap());
+        f.push(symbol_code(s).unwrap());
         f.extend((0..b).map(|i| (i * 7 + id as usize) as u8));
         f
     }
@@ -1045,8 +1135,9 @@ mod tests {
     fn pieces_round_trip_any_order() {
         for tu in TUS {
             let payload = tu - OVERHEAD;
+            let (s, n) = symbol_for_payload(payload, PQ_HEADER).unwrap();
             for id in [3u32, 8] {
-                let frame = symbol_frame(5000, id);
+                let frame = symbol_frame_s(5000, id, s);
                 if frame.len() <= payload {
                     // A short final block that fits one datagram is sent whole.
                     assert!(split_symbol_frame(&frame, payload).is_none());
@@ -1054,9 +1145,13 @@ mod tests {
                 }
                 let t = train(&frame, payload, 1000, 1);
                 let b = frame.len() - 20;
-                assert_eq!(t.len(), b.div_ceil(payload - 20), "tu {tu} B {b}");
+                assert_eq!(t.len(), 1 + (b - (payload - 20)).div_ceil(payload - 1), "tu {tu} B {b}");
+                assert!(t.iter().all(|(_, d)| d.len() <= payload));
                 if id == 3 {
-                    assert_eq!(t.len(), if tu == 175 { 5 } else { 2 }, "tu {tu}");
+                    // A full block: the train fills its n datagrams but for under 64 bytes.
+                    assert_eq!(t.len(), n, "tu {tu}");
+                    assert_eq!(t[0].1.len(), payload);
+                    assert!(n * payload - (frame.len() + n - 1) < SYMBOL_ALIGN);
                 }
                 for order in 0..3 {
                     let mut t = t.clone();
@@ -1104,7 +1199,7 @@ mod tests {
     fn pieces_loss_duplicate_missing_first_and_fork() {
         for tu in TUS {
             let payload = tu - OVERHEAD;
-            let frame = symbol_frame(5000, 1);
+            let frame = symbol_frame_s(5000, 1, symbol_for_payload(payload, PQ_HEADER).unwrap().0);
             let t = train(&frame, payload, 100, 1);
             // Any piece lost: the symbol is lost (never completes).
             for lost in 0..t.len() {
@@ -1149,14 +1244,29 @@ mod tests {
                 assert!(a.held() <= PIECE_SLOTS);
             }
             assert!(a.evicted > 0);
-            // Malformed first pieces: wrong L, wrong S, n out of range.
+            // Malformed first pieces, all dropped before anything is held: L past the datagram, L shorter than the
+            // header, piece 0 empty or the whole block, continuations too small for n or too large for
+            // MAX_PIECE_BYTES, S above MAX_PIECED_SYMBOL.
             let mut a = PieceAssembler::default();
+            let set_l = |l: usize| {
+                let mut bad = t[0].1.clone();
+                bad[1..3].copy_from_slice(&(l as u16).to_le_bytes());
+                bad
+            };
+            let b = frame.len() - 20;
+            let n = t.len();
+            for l in [t[0].1.len() - 2, 16, 17, 17 + b, 17 + b - (n - 1) + 1] {
+                assert_eq!(a.push(1, &set_l(l)), PieceInput::Dropped, "tu {tu} L {l}");
+            }
             let mut bad = t[0].1.clone();
-            bad[1] ^= 1;
-            assert_eq!(a.push(1, &bad), PieceInput::Dropped);
-            let mut bad = t[0].1.clone();
-            bad[19] = symbol_code(1152).unwrap();
+            bad[19] = symbol_code(1216).unwrap();
             assert_eq!(a.push(2, &bad), PieceInput::Dropped);
+            assert_eq!(a.held(), 0);
+            assert!(!piece_split_valid(1152, 2, 1));
+            assert!(piece_split_valid(1152, 2, 1152 - MAX_PIECE_BYTES));
+            assert!(!piece_split_valid(1152, 2, 1152 - MAX_PIECE_BYTES - 1));
+            assert!(!piece_split_valid(1152, 2, MAX_PIECE_BYTES + 1));
+            assert!(!piece_split_valid(1000, MAX_PIECES + 1, 100));
             assert_eq!(piece_kind(0x24), None);
             assert_eq!(piece_kind(0xA4), None);
             assert_eq!(piece_kind(0x34), Some(PieceKind::First { base: 4, n: 2 }));
@@ -1173,7 +1283,8 @@ mod tests {
         assert_eq!(symbol_for_room(payload - 20), 1216);
         let frame = symbol_frame(5000, 1);
         assert!(split_symbol_frame(&frame, payload).is_none());
-        // TU 635 is the smallest that carries a 576-byte symbol in one kind-6 datagram (22 + 29 + 576 = 627 < 635).
-        assert!(split_symbol_frame(&frame, 635 - OVERHEAD).is_none());
+        // TU 618 is the smallest that carries a 576-byte symbol in one kind-4 datagram (22 + 20 + 576).
+        assert!(split_symbol_frame(&frame, 618 - OVERHEAD).is_none());
+        assert!(split_symbol_frame(&frame, 617 - OVERHEAD).is_some());
     }
 }
