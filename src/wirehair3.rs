@@ -463,6 +463,11 @@ impl EncoderPlanJob {
         })
     }
 
+    /// Gives the plan the op storage of an old tape to fill (capacity only).
+    fn recycle_tape(&mut self, t: tape::Tape) {
+        self.ws.tape = t;
+    }
+
     /// Diagnostics: 0 while building the graph, else 1 + the plan phase.
     #[doc(hidden)]
     pub fn phase(&self) -> u8 {
@@ -573,6 +578,29 @@ impl<'a> Encoder<'a> {
         Self::from_plan_desc(std::borrow::Cow::Borrowed(plan), desc, message, None)
     }
 
+    /// Like [`Self::new`], reusing the storage of `prev` (any descriptor;
+    /// it is consumed): its intermediate blocks and, when it owns its plan,
+    /// the plan's op storage. Same result as [`Self::new`]; it saves the
+    /// allocation and first-touch cost of those buffers (~2 ms at K=60000).
+    /// Hold a spent encoder only while another one is coming: it keeps all
+    /// of its memory.
+    pub fn new_reusing(desc: Descriptor, message: &'a [u8], prev: Encoder<'_>) -> Result<Self> {
+        let Encoder { plan, d, .. } = prev;
+        let mut job = EncoderPlanJob::new(desc)?;
+        if let std::borrow::Cow::Owned(p) = plan {
+            if let Some(t) = p.tape.and_then(|t| std::sync::Arc::try_unwrap(t).ok()) {
+                job.recycle_tape(t);
+            }
+        }
+        let plan = loop {
+            let mut budget = i64::MAX;
+            if let Some(r) = job.run_units(&mut budget) {
+                break r?;
+            }
+        };
+        Self::from_plan_desc_in(std::borrow::Cow::Owned(plan), desc, message, None, d)
+    }
+
     fn from_plan(plan: std::borrow::Cow<'a, EncoderPlan>, message: &'a [u8]) -> Result<Self> {
         Self::from_plan_par(plan, message, None)
     }
@@ -583,8 +611,14 @@ impl<'a> Encoder<'a> {
     }
 
     fn from_plan_desc(plan: std::borrow::Cow<'a, EncoderPlan>, desc: Descriptor, message: &'a [u8], par: Option<&ParallelFor<'_>>) -> Result<Self> {
+        Self::from_plan_desc_in(plan, desc, message, par, tape::Strips::default())
+    }
+
+    fn from_plan_desc_in(plan: std::borrow::Cow<'a, EncoderPlan>, desc: Descriptor, message: &'a [u8], par: Option<&ParallelFor<'_>>, mut d: tape::Strips) -> Result<Self> {
         let last = last_block(&desc, message)?;
-        let mut d = tape::Strips::default();
+        if plan.tape.is_none() {
+            d = tape::Strips::default();
+        }
         if let Some(t) = &plan.tape {
             let sb = desc.block_bytes as usize;
             let k = desc.block_count as usize;
@@ -863,6 +897,25 @@ impl Decoder {
         Self::make(desc, max_extra_repairs, Graph { pm, keys, pre }, Some(Box::new(job)))
     }
 
+    /// Like [`Self::new`], reusing the buffers of `prev` (any descriptor; it
+    /// is consumed): received-row storage and intermediate blocks. Same behaviour as [`Self::new`]; it saves the allocation
+    /// and first-touch cost of those buffers. A spent decoder keeps all of
+    /// its memory, so hold one only while another decode is coming.
+    pub fn new_reusing(desc: Descriptor, max_extra_repairs: u32, prev: Decoder) -> Result<Self> {
+        let graph = build_graph(&desc)?;
+        Self::make_in(desc, max_extra_repairs, graph, None, Some(prev))
+    }
+
+    /// [`Self::new_deferred`] reusing the buffers of `prev`, as [`Self::new_reusing`].
+    pub fn new_deferred_reusing(desc: Descriptor, max_extra_repairs: u32, prev: Decoder) -> Result<Self> {
+        let k = desc.block_count;
+        let pm = prf::get_pc_params(k).ok_or(Error::InvalidSize)?;
+        let keys = graph_keys(&desc);
+        let pre = prf::Precode { offsets: Vec::new(), cols: Vec::new(), tag_coords_3: Vec::new(), tag_r: Vec::new() };
+        let job = prf::PrecodeJob::new(&pm, &keys);
+        Self::make_in(desc, max_extra_repairs, Graph { pm, keys, pre }, Some(Box::new(job)), Some(prev))
+    }
+
     /// Finishes the deferred precode graph: `Ok(true)` once built. Bounded by `units`
     /// unless `units` is `i64::MAX`.
     fn build_step(&mut self, units: &mut i64) -> Result<bool> {
@@ -878,6 +931,10 @@ impl Decoder {
     }
 
     fn make(desc: Descriptor, max_extra_repairs: u32, graph: Graph, pre_job: Option<Box<prf::PrecodeJob>>) -> Result<Self> {
+        Self::make_in(desc, max_extra_repairs, graph, pre_job, None)
+    }
+
+    fn make_in(desc: Descriptor, max_extra_repairs: u32, graph: Graph, pre_job: Option<Box<prf::PrecodeJob>>, prev: Option<Decoder>) -> Result<Self> {
         if max_extra_repairs > MAX_EXTRA_REPAIRS {
             return Err(Error::InvalidInput);
         }
@@ -885,19 +942,37 @@ impl Decoder {
         let sb = desc.block_bytes as usize;
         let k = desc.block_count as usize;
         let cap = k + extra as usize;
+        let (mut ids, mut slots, mut sys_row, mut repair_rows, mut d, strips, ws) = match prev {
+            // Every row is fully written when inserted, so old slot contents need no clearing.
+            // The solver workspace is not carried over: reusing it measured slower (K=60000: +5 ms).
+            Some(p) => (p.ids, p.slots, p.sys_row, p.repair_rows, p.d, p.strips, Workspace::default()),
+            None => (Vec::new(), Vec::new(), Vec::new(), std::collections::HashMap::new(), Vec::new(), tape::Strips::default(), Workspace::default()),
+        };
+        ids.clear();
+        ids.reserve(cap);
+        if slots.is_empty() {
+            slots = vec![0u8; cap * sb];
+        } else {
+            slots.resize(cap * sb, 0);
+        }
+        sys_row.clear();
+        sys_row.resize(k, 0);
+        repair_rows.clear();
+        repair_rows.reserve(extra as usize * 2);
+        d.clear();
         Ok(Decoder {
             desc,
             kern: kernels::select(),
             cap,
-            ids: Vec::with_capacity(cap),
-            slots: vec![0u8; cap * sb],
-            sys_row: vec![0; k],
+            ids,
+            slots,
+            sys_row,
             sys_count: 0,
-            repair_rows: std::collections::HashMap::with_capacity(extra as usize * 2),
-            d: Vec::new(),
-            strips: tape::Strips::default(),
+            repair_rows,
+            d,
+            strips,
             graph,
-            ws: Workspace::default(),
+            ws,
             decoded: false,
             sym_lanes: 0,
             job: None,
@@ -999,7 +1074,9 @@ impl Decoder {
                     job.planned = true;
                     let lay = tape::Layout { nslots: n, strips: sb / tape::STRIP };
                     self.strips.lay = Some(lay);
-                    self.strips.blocks = Vec::with_capacity(n * lay.strips);
+                    // Grown (zeroed) by the data steps; keeps a reused decoder's capacity.
+                    self.strips.blocks.clear();
+                    self.strips.blocks.reserve(n * lay.strips);
                 }
                 Some(Err(e)) => {
                     self.tried = job.rows;

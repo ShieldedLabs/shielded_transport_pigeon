@@ -21,6 +21,59 @@ fn per_op_us<F: FnMut()>(reps: u32, mut f: F) -> f64 {
 }
 
 #[test]
+
+/// Fresh `new` against `new_reusing` (a caller-held previous coder, like the
+/// C++ arena). Same K list/S env as `wirehair3_vs_v1`.
+#[test]
+#[ignore]
+fn wirehair3_reuse() {
+    let ks: Vec<u32> = std::env::var("WH3_BENCH_K")
+        .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![2, 16, 256, 1748, 16384, 60000]);
+    let s: u32 = std::env::var("WH3_BENCH_S").map(|v| v.parse().unwrap()).unwrap_or(1216);
+    println!("{:>6} | {:>10} {:>10} | {:>10} {:>10}", "K", "enc new", "dec new", "enc reuse", "dec reuse");
+    for &k in &ks {
+        let len = k as usize * s as usize - 3;
+        let msg: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8 ^ (i >> 9) as u8).collect();
+        let reps = reps_for(k);
+        let desc = Descriptor::new(len as u64, s, 1).unwrap();
+        let mut buf = vec![0u8; s as usize];
+        let enc = Encoder::new(desc, &msg).unwrap();
+        let pkts: Vec<(u32, Vec<u8>)> = (1..k + 6)
+            .map(|i| {
+                let n = enc.emit_packet_into(i, &mut buf).unwrap();
+                (i, buf[..n].to_vec())
+            })
+            .collect();
+        let mut out = vec![0u8; len];
+        let mut run_dec = |mut dec: Decoder, out: &mut [u8]| -> Decoder {
+            for (i, p) in &pkts {
+                if dec.push_packet(*i, p).unwrap() == DecodeStatus::Decoded {
+                    break;
+                }
+            }
+            dec.recover_into(out).unwrap();
+            dec
+        };
+        let enc_us = per_op_us(reps, || {
+            std::hint::black_box(Encoder::new(desc, &msg).unwrap());
+        });
+        let dec_us = per_op_us(reps, || {
+            std::hint::black_box(run_dec(Decoder::new(desc, 0).unwrap(), &mut out));
+        });
+        let mut held = Some(enc);
+        let renc_us = per_op_us(reps, || {
+            held = Some(Encoder::new_reusing(desc, &msg, held.take().unwrap()).unwrap());
+        });
+        let mut hd = Some(Decoder::new(desc, 0).unwrap());
+        let rdec_us = per_op_us(reps, || {
+            hd = Some(run_dec(Decoder::new_reusing(desc, 0, hd.take().unwrap()).unwrap(), &mut out));
+        });
+        assert!(out == msg);
+        println!("{:>6} | {:>10.1} {:>10.1} | {:>10.1} {:>10.1}", k, enc_us, dec_us, renc_us, rdec_us);
+    }
+}
+
 #[ignore]
 fn wirehair3_vs_v1() {
     let ks: Vec<u32> = std::env::var("WH3_BENCH_K")

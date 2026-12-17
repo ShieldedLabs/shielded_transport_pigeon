@@ -393,3 +393,62 @@ fn decoder_solve_job_report() {
         );
     }
 }
+
+/// Encoders and decoders built on a previous one's buffers (sizes up and
+/// down, different data) give exactly what fresh ones give.
+#[test]
+fn reusing_matches_fresh() {
+    let descs = [
+        Descriptor::new(1748 * 1216 - 5, 1216, 2).unwrap(),
+        Descriptor::new_pq(3000 * 1408 - 77, 1408).unwrap(),
+        Descriptor::new_pq(3000 * 1408, 1408).unwrap(),
+        Descriptor::new_pq(400 * 1408 - 77, 1408).unwrap(),
+        Descriptor::new_pq(40 * 1408, 1408).unwrap(),
+        Descriptor::new_pq(2 * 576 - 1, 576).unwrap(),
+        Descriptor::new_pq(1834 * 1408, 1408).unwrap(),
+    ];
+    let mut old_enc: Option<Encoder<'static>> = None;
+    let mut old_dec: Option<Decoder> = None;
+    let mut old_def: Option<Decoder> = None;
+    for (i, desc) in descs.into_iter().enumerate() {
+        let k = desc.block_count;
+        let m: &'static [u8] = Box::leak(msg(desc.message_bytes as usize, 77 + i as u64).into_boxed_slice());
+        let fresh = Encoder::new(desc, m).unwrap();
+        let enc = match old_enc.take() {
+            Some(p) => Encoder::new_reusing(desc, m, p).unwrap(),
+            None => Encoder::new(desc, m).unwrap(),
+        };
+        same_output(&fresh, &enc, k);
+        let (at, lost) = (k / 3, (k / 10).max(1));
+        let pk = pocket_packets(&enc, k, at, lost, 3);
+        let mut a = match old_dec.take() {
+            Some(p) => Decoder::new_reusing(desc, 8, p).unwrap(),
+            None => Decoder::new(desc, 8).unwrap(),
+        };
+        let mut done = false;
+        for (id, p) in &pk {
+            if a.push_packet(*id, p).unwrap() == DecodeStatus::Decoded {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "K={k}");
+        let mut r = vec![0u8; m.len()];
+        a.recover_into(&mut r).unwrap();
+        assert!(r == m, "K={k}");
+        let mut b = match old_def.take() {
+            Some(p) => Decoder::new_deferred_reusing(desc, 8, p).unwrap(),
+            None => Decoder::new_deferred(desc, 8).unwrap(),
+        };
+        for (id, p) in &pk {
+            b.push_packet_deferred(*id, p).unwrap();
+        }
+        while b.run_solve(&mut EncodeBudget::steps(1)).unwrap() != DecodeStatus::Decoded {}
+        let mut r = vec![0u8; m.len()];
+        b.recover_into(&mut r).unwrap();
+        assert!(r == m, "deferred K={k}");
+        old_enc = Some(enc);
+        old_dec = Some(a);
+        old_def = Some(b);
+    }
+}
