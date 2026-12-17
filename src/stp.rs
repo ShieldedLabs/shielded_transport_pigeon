@@ -1444,6 +1444,37 @@ impl EventRepairInfo {
         self.counter_overflow = of;
     }
 }
+/// Risk planning per logical root (PROTOCOL.md, "Design loss and risk"): `last_*` describe the newest root,
+/// `*_sum` add up over `roots` (ppm values are the fraction times 10^6). `ratchet_*` and `risk_anchor_upps`
+/// are the PQ risk anchor ratchet (zero ratchet on IK).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RiskTraceInfo {
+    pub roots: u64,
+    /// Roots admitted while the delay bound quieted presumed risk (rate 0).
+    pub quiet_roots: u64,
+    /// Roots admitted while whole-frame duplication was active.
+    pub dup_roots: u64,
+    pub risk_sum_ppm: u64,
+    /// rate / risk anchor.
+    pub ratio_sum_ppm: u64,
+    pub p_eff_sum_ppm: u64,
+    /// Proactive repairs planned at first unit admission.
+    pub proactive_sum: u64,
+    /// End-of-message tail reserve repairs added.
+    pub tail_sum: u64,
+    pub last_risk_ppm: u64,
+    pub last_ratio_ppm: u64,
+    pub last_p_eff_ppm: u64,
+    pub last_proactive: u64,
+    pub last_tail: u64,
+    pub last_dup: bool,
+    pub risk_anchor_upps: u64,
+    pub ratchet_upps: u64,
+    pub ratchet_rises: u64,
+    pub ratchet_resets: u64,
+    pub ratchet_samples: u64,
+    pub ratchet_limited_samples: u64,
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BudgetBaseInfo {
     pub roots: u64,
@@ -1809,6 +1840,7 @@ impl FecSendSlot {
         if tail.added != 0 {
             self.budget_plan(demand);
         }
+        crate::target_validation::trace_tail(&target_state, u64::from(self.n - old));
         let mut b = budget.lock().unwrap();
         b.target_tail_added = self.n - old;
     }
@@ -4107,7 +4139,11 @@ impl UnreliableSendBuffer {
             limited: false,
             cap_percent,
             target_tail_applied: false,
-            target_risk: crate::target_validation::risk_admission(&self.target_state),
+            target_risk: {
+                let a = crate::target_validation::risk_admission(&self.target_state);
+                crate::target_validation::trace_root(&self.target_state, &a);
+                a
+            },
             target_draw: crate::target_validation::draw(self.target_root_sequence),
             target_ordinal: self.target_root_sequence,
             target_app_tag: tag,
@@ -4185,6 +4221,11 @@ impl UnreliableSendBuffer {
                 .collect::<Vec<_>>();
             if let Some(b) = &restart_budget {
                 b.lock().unwrap().target_plans = plans.clone();
+            } else {
+                crate::target_validation::trace_proactive(
+                    &self.target_state,
+                    plans.iter().map(|p| u64::from(p.proactive)).sum(),
+                );
             }
             plans
         } else {
@@ -4296,9 +4337,11 @@ impl UnreliableSendBuffer {
                             limited: false,
                             cap_percent: a.repair_cap_percent(),
                             target_tail_applied: false,
-                            target_risk: crate::target_validation::risk_admission(
-                                &self.target_state,
-                            ),
+                            target_risk: {
+                                let a = crate::target_validation::risk_admission(&self.target_state);
+                                crate::target_validation::trace_root(&self.target_state, &a);
+                                a
+                            },
                             target_draw: 0,
                             target_ordinal: 0,
                             target_app_tag: [0; 8],
@@ -7327,6 +7370,7 @@ pub struct ConnectionStats {
     pub category_bonus_repairs: u64,
     pub event_repair: EventRepairInfo,
     pub budget_base: BudgetBaseInfo,
+    pub risk_trace: RiskTraceInfo,
     pub rand_bg_packets: u64,
     pub rand_bg_lost: u64,
     pub rand_p_ppm: u64,
@@ -10751,6 +10795,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         ) = crate::target_validation::rand_counters(
                                             &c.target_state,
                                         );
+                                        st.risk_trace = crate::target_validation::risk_trace(&c.target_state);
                                     }
                                     for q in &value.unreliable_send_buffer.queues {
                                         st.slipstream.merge(q.slipstream_info);

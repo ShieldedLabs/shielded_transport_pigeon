@@ -241,6 +241,34 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.tu_probes_lost,
                     s.spurious_losses
                 ) + &format!(
+                    " risk_roots={} risk_quiet_roots={} risk_dup_roots={} risk_sum_ppm={} risk_ratio_sum_ppm={} \
+                     risk_p_eff_sum_ppm={} risk_proactive_sum={} risk_tail_sum={} risk_last_ppm={} \
+                     risk_last_ratio_ppm={} risk_last_p_eff_ppm={} risk_last_proactive={} risk_last_tail={} \
+                     risk_last_dup={} risk_anchor_upps={} ratchet_upps={} ratchet_rises={} ratchet_resets={} \
+                     ratchet_samples={} ratchet_limited={} dup_datagrams={} dup_bytes={}",
+                    s.risk_trace.roots,
+                    s.risk_trace.quiet_roots,
+                    s.risk_trace.dup_roots,
+                    s.risk_trace.risk_sum_ppm,
+                    s.risk_trace.ratio_sum_ppm,
+                    s.risk_trace.p_eff_sum_ppm,
+                    s.risk_trace.proactive_sum,
+                    s.risk_trace.tail_sum,
+                    s.risk_trace.last_risk_ppm,
+                    s.risk_trace.last_ratio_ppm,
+                    s.risk_trace.last_p_eff_ppm,
+                    s.risk_trace.last_proactive,
+                    s.risk_trace.last_tail,
+                    s.risk_trace.last_dup as u64,
+                    s.risk_trace.risk_anchor_upps,
+                    s.risk_trace.ratchet_upps,
+                    s.risk_trace.ratchet_rises,
+                    s.risk_trace.ratchet_resets,
+                    s.risk_trace.ratchet_samples,
+                    s.risk_trace.ratchet_limited_samples,
+                    s.dup_datagrams,
+                    s.dup_bytes
+                ) + &format!(
                     " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={}",
                     p.thread_stats.max_loop_gap_ns,
                     p.thread_stats.loop_gaps_over_1ms,
@@ -969,8 +997,11 @@ fn part1(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                 let n = size_name(len);
                 let lat: Vec<f64> = (0..lat_reps(len)).filter_map(|_| run.latency(len)).collect();
                 rec.put("1-loopback", &n, "latency_ms", magic, median(lat) * 1e3);
+                let s0 = run.tx.stats();
                 let b = run.batch(len, batch_count(len));
+                let s1 = run.tx.stats();
                 assert_eq!(b.bad, 0, "corrupt messages");
+                risk_rows(rec, "1-loopback", &n, magic, &s0, &s1, b.bytes);
                 rec.put("1-loopback", &n, "MB/s", magic, b.bytes as f64 / b.secs / 1e6);
                 rec.put("1-loopback", &n, "delivered_frac", magic, b.delivered as f64 / b.expected as f64);
                 let per = |c: f64| c / b.bytes as f64;
@@ -987,6 +1018,35 @@ fn part1(rec: &mut Rec, reps: usize, sizes: &[usize]) {
     }
 }
 
+/// Bytes sent per byte delivered and the mean risk planning per logical root over a stats delta. Part 2 calls it
+/// with the condition as `n`, so its metrics carry the size from the caller's loop in `size`.
+fn risk_rows(
+    rec: &mut Rec,
+    part: &str,
+    n: &str,
+    magic: &str,
+    s0: &BTreeMap<String, u64>,
+    s1: &BTreeMap<String, u64>,
+    delivered: u64,
+) {
+    let d = |k: &str| s1.get(k).copied().unwrap_or(0).saturating_sub(s0.get(k).copied().unwrap_or(0)) as f64;
+    let size = if part.starts_with('2') { format!("{}_", size_tag(delivered)) } else { String::new() };
+    rec.put(part, n, &format!("{size}bytes_ratio"), magic, d("bytes_sent") / delivered.max(1) as f64);
+    let roots = d("risk_roots");
+    if roots > 0.0 {
+        rec.put(part, n, &format!("{size}risk"), magic, d("risk_sum_ppm") / roots / 1e6);
+        rec.put(part, n, &format!("{size}rate/anchor"), magic, d("risk_ratio_sum_ppm") / roots / 1e6);
+        rec.put(part, n, &format!("{size}p_eff"), magic, d("risk_p_eff_sum_ppm") / roots / 1e6);
+        rec.put(part, n, &format!("{size}proactive/root"), magic, d("risk_proactive_sum") / roots);
+        rec.put(part, n, &format!("{size}tail/root"), magic, d("risk_tail_sum") / roots);
+        rec.put(part, n, &format!("{size}dup_root_frac"), magic, d("risk_dup_roots") / roots);
+        rec.put(part, n, &format!("{size}quiet_root_frac"), magic, d("risk_quiet_roots") / roots);
+    }
+    rec.put(part, n, &format!("{size}dup_bytes_frac"), magic, d("dup_bytes") / delivered.max(1) as f64);
+}
+fn size_tag(len: u64) -> String {
+    size_name(len as usize)
+}
 fn bottleneck(rate_bps: f64, cross: bool) -> PathCfg {
     // Queue of 25 ms at the link rate, 10 ms one-way delay each way.
     PathCfg { rate_bps, delay_ns: 10_000_000, queue_bytes: (rate_bps / 8.0 * 0.025) as usize, cross }
@@ -1020,6 +1080,9 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                     rec.put("2-bottleneck", &cond, &format!("{n}_fwd_dgrams"), magic, c.fwd as f64);
                     let lost = s1.get("lost").copied().unwrap_or(0) - s0.get("lost").copied().unwrap_or(0);
                     rec.put("2-bottleneck", &cond, &format!("{n}_stp_lost"), magic, lost as f64);
+                    if t.is_some() {
+                        risk_rows(rec, "2-bottleneck", &cond, magic, &s0, &s1, len as u64);
+                    }
                     eprintln!("[{:.0}s]   {cond} {magic} {n}: {t:?} s, relay {c:?}", el());
                 }
                 // Small messages (1 KB on queue 1, every 50 ms) while 16 MiB goes on queue 0.

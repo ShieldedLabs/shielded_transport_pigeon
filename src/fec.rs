@@ -1778,6 +1778,103 @@ pub mod target_validation {
         event_ns: Option<u64>,
         rand: RandState,
         rand_guard_until_ns: u64,
+        /// PQ (`CONNECT_MAGIC1_PQ3`) connection: the risk anchor carries the sustained-delivery ratchet.
+        pq: bool,
+        ratchet: RiskRatchet,
+        trace: crate::stp::RiskTraceInfo,
+    }
+    /// Sustained lossless delivery a PQ connection must show before the risk anchor rises to it
+    /// (PROTOCOL.md, "Design loss and risk", "Risk anchor ratchet"): `N_SUSTAIN` smoothed RTTs of
+    /// continuous ACK-backed delivery at or above the level...
+    pub(crate) const N_SUSTAIN: u64 = 20;
+    /// ...and `N_QUIET` smoothed RTTs since the last accepted congestion event (or connection start).
+    pub(crate) const N_QUIET: u64 = 50;
+    const RATCHET_SAMPLES: usize = 32;
+    /// The risk anchor ratchet of a PQ connection. Only the risk computation (repair planning, tail
+    /// reserve, duplication) reads it; the congestion controller's rate curve never does.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct RiskRatchet {
+        /// Ratcheted level in the congestion controller's rate unit; 0 before the first rise.
+        pub level: u64,
+        /// Last accepted congestion event, or connection start; 0 until started.
+        quiet_since_ns: u64,
+        /// Start of the current run of unlimited delivery samples.
+        run_start_ns: Option<u64>,
+        /// Unlimited samples of the run, oldest first: (end, delivery rate). When full, the two oldest
+        /// merge into one (later end, lower rate), which keeps the window minimum conservative.
+        samples: [(u64, u64); RATCHET_SAMPLES],
+        len: usize,
+    }
+    impl RiskRatchet {
+        pub(crate) fn start(&mut self, now: u64) {
+            if self.quiet_since_ns == 0 {
+                self.quiet_since_ns = now.max(1);
+            }
+        }
+        /// An accepted congestion event: the ratchet falls to the new anchor and the quiet period restarts.
+        pub(crate) fn congestion(&mut self, now: u64, anchor: u64) {
+            self.level = anchor;
+            self.quiet_since_ns = now.max(1);
+            self.restart();
+        }
+        fn restart(&mut self) {
+            self.run_start_ns = None;
+            self.len = 0;
+        }
+        /// Rescales the level to a new rate unit (TU change); the run restarts.
+        pub(crate) fn rescale(&mut self, old: u64, new: u64) {
+            if new != 0 {
+                self.level = (u128::from(self.level) * u128::from(old) / u128::from(new)).min(u128::from(u64::MAX)) as u64;
+            }
+            self.restart();
+        }
+        /// One ACK-backed delivery-rate sample over `(now - span_ns, now]`. `limited`: the sender was
+        /// application-limited (or otherwise not data-active) at some point of it, so the run restarts.
+        /// Returns whether the level rose.
+        pub(crate) fn sample(&mut self, now: u64, span_ns: u64, rate: u64, limited: bool, srtt_ns: u64) -> bool {
+            if limited || span_ns == 0 || rate == 0 {
+                self.restart();
+                return false;
+            }
+            self.start(now);
+            if self.run_start_ns.is_none() {
+                self.run_start_ns = Some(now.saturating_sub(span_ns));
+            }
+            if self.len == RATCHET_SAMPLES {
+                self.samples[1] = (self.samples[1].0, self.samples[0].1.min(self.samples[1].1));
+                self.samples.copy_within(1.., 0);
+                self.len -= 1;
+            }
+            self.samples[self.len] = (now, rate);
+            self.len += 1;
+            if srtt_ns == 0 {
+                return false;
+            }
+            let cut = now.saturating_sub(N_SUSTAIN.saturating_mul(srtt_ns));
+            let old = self.samples[..self.len].iter().take_while(|s| s.0 <= cut).count().min(self.len - 1);
+            if old != 0 {
+                self.samples.copy_within(old..self.len, 0);
+                self.len -= old;
+            }
+            if self.run_start_ns.is_some_and(|t| t > cut)
+                || now.saturating_sub(self.quiet_since_ns) < N_QUIET.saturating_mul(srtt_ns)
+            {
+                return false;
+            }
+            let l = self.samples[..self.len].iter().map(|s| s.1).min().unwrap_or(0);
+            if l > self.level {
+                self.level = l;
+                return true;
+            }
+            false
+        }
+    }
+    fn risk_anchor(s: &RiskSnapshot) -> u64 {
+        if s.pq && s.anchor != 0 {
+            s.anchor.max(s.ratchet.level)
+        } else {
+            s.anchor
+        }
     }
     #[derive(Clone, Default)]
     pub(crate) struct RiskState(Arc<Mutex<RiskSnapshot>>);
@@ -1815,7 +1912,86 @@ pub mod target_validation {
         s.anchor = anchor;
         s.mode = mode;
         s.smoothed_rtt_ns = smoothed_rtt_ns;
+        if s.pq {
+            s.ratchet.start(risk_now_ns());
+        }
+        s.trace.risk_anchor_upps = risk_anchor(&s);
+        s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
+    }
+    /// Marks the connection as PQ: its risk anchor is `max(cc anchor, ratchet)`.
+    pub(crate) fn risk_set_pq(state: &RiskState, pq: bool) {
+        state.0.lock().unwrap().pq = pq;
+    }
+    /// A closed ACK-backed delivery window of a PQ connection: `rate` over `span_ns`, `limited` when the
+    /// sender was not data-active during it.
+    pub(crate) fn risk_delivery(state: &RiskState, span_ns: u64, rate: u64, limited: bool) {
+        let mut s = state.0.lock().unwrap();
+        if !s.pq {
+            return;
+        }
+        let srtt = s.smoothed_rtt_ns;
+        if s.ratchet.sample(risk_now_ns(), span_ns, rate, limited, srtt) {
+            s.trace.ratchet_rises += 1;
+        }
+        s.trace.ratchet_samples += 1;
+        s.trace.ratchet_limited_samples += u64::from(limited);
+        s.trace.ratchet_upps = s.ratchet.level;
+        s.trace.risk_anchor_upps = risk_anchor(&s);
+        refresh_latch(&mut s);
+    }
+    /// Any accepted congestion event at `anchor` (the new congestion-controller anchor).
+    pub(crate) fn risk_event(state: &RiskState, anchor: u64) {
+        let mut s = state.0.lock().unwrap();
+        if !s.pq {
+            return;
+        }
+        s.ratchet.congestion(risk_now_ns(), anchor);
+        s.trace.ratchet_resets += 1;
+        s.trace.ratchet_upps = s.ratchet.level;
+        refresh_latch(&mut s);
+    }
+    /// The rate unit changed (TU): the ratchet level follows the anchor's rescale.
+    pub(crate) fn risk_rescale(state: &RiskState, old: u64, new: u64) {
+        let mut s = state.0.lock().unwrap();
+        s.ratchet.rescale(old, new);
+        s.trace.ratchet_upps = s.ratchet.level;
+    }
+    pub(crate) fn risk_trace(state: &RiskState) -> crate::stp::RiskTraceInfo {
+        state.0.lock().unwrap().trace
+    }
+    /// Records the risk admission of a new logical root.
+    pub(crate) fn trace_root(state: &RiskState, a: &RiskAdmission) {
+        let mut s = state.0.lock().unwrap();
+        refresh_latch(&mut s);
+        let dup = dup_config() && duplicate_from(*s, risk_config());
+        let ppm = |x: f64| (x * 1e6).round().max(0.) as u64;
+        let quiet = s.rate == 0;
+        let t = &mut s.trace;
+        t.roots += 1;
+        t.last_risk_ppm = ppm(a.risk);
+        t.last_ratio_ppm = ppm(a.rate_over_anchor);
+        t.last_p_eff_ppm = ppm(a.p_eff);
+        t.last_proactive = 0;
+        t.last_tail = 0;
+        t.last_dup = dup;
+        t.risk_sum_ppm += t.last_risk_ppm;
+        t.ratio_sum_ppm += t.last_ratio_ppm;
+        t.p_eff_sum_ppm += t.last_p_eff_ppm;
+        t.dup_roots += u64::from(dup);
+        t.quiet_roots += u64::from(quiet);
+    }
+    /// Records proactive repairs planned at a unit's first admission (summed into its root).
+    pub(crate) fn trace_proactive(state: &RiskState, proactive: u64) {
+        let t = &mut state.0.lock().unwrap().trace;
+        t.last_proactive += proactive;
+        t.proactive_sum += proactive;
+    }
+    /// Records a root's end-of-message tail reserve (repairs added).
+    pub(crate) fn trace_tail(state: &RiskState, added: u64) {
+        let t = &mut state.0.lock().unwrap().trace;
+        t.last_tail += added;
+        t.tail_sum += added;
     }
     pub(crate) fn risk_rtt(state: &RiskState, sample_ns: u64, min_rtt_ns: u64) {
         let mut s = state.0.lock().unwrap();
@@ -2010,10 +2186,11 @@ pub mod target_validation {
         pub p_base: f64,
     }
     fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
-        let ratio = if s.anchor == 0 {
+        let anchor = risk_anchor(&s);
+        let ratio = if anchor == 0 {
             0.
         } else {
-            s.rate as f64 / s.anchor as f64
+            s.rate as f64 / anchor as f64
         };
         let ramp = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0., 1.);
         let cc = if s.anchor == 0 {
@@ -2066,10 +2243,11 @@ pub mod target_validation {
         }
     }
     fn admission_from(s: RiskSnapshot, cfg: Option<RiskConfig>, base: f64) -> RiskAdmission {
-        let ratio = if s.anchor == 0 {
+        let anchor = risk_anchor(&s);
+        let ratio = if anchor == 0 {
             0.
         } else {
-            s.rate as f64 / s.anchor as f64
+            s.rate as f64 / anchor as f64
         };
         let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
         let risk = cfg.map_or(0., |c| decision_risk(s, c, c.step == 1));
