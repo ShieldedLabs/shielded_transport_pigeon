@@ -375,6 +375,8 @@ pub struct PlanJob {
     /// Outputs straight from pass-1 values (no pass 2) are still a candidate.
     out_direct: bool,
     out_srcs: usize,
+    /// So few outputs that pass 2 cannot pay: its ops are not even recorded.
+    out_forced: bool,
 }
 
 /// Peeling state carried between steps.
@@ -739,7 +741,12 @@ impl PlanJob {
                     // Both passes plus the buckets, so the tape grows without copies.
                     let pass = ws.row_cols.len() + 3 * ws.order.len();
                     tape.reserve(2 * pass + 3 * ws.order.len() + 2 * nb);
-                    ws.pass2_ops.reserve(pass);
+                    // Each output takes at most its support and every inactive column.
+                    self.out_forced = self.want_outs && self.outs.len() * (sd + self.u) <= ws.order.len();
+                    ws.pass2_ops.clear();
+                    if !self.out_forced {
+                        ws.pass2_ops.reserve(pass);
+                    }
                     ws.bkt_off.clear();
                     ws.bkt_off.resize(nb + 1, 0);
                     self.enter(ws, if self.use_buckets { PH_BKT_COUNT } else { PH_PASS1 }, None);
@@ -773,9 +780,6 @@ impl PlanJob {
                     // Pass 2's ops (same rows, inactive columns kept) are recorded
                     // here too, while the row is at hand, and appended in PH_PASS2.
                     let mut p2 = std::mem::take(&mut ws.pass2_ops);
-                    if lo == 0 {
-                        p2.clear();
-                    }
                     for i in lo..hi {
                         let (v, r) = ws.order[i];
                         let (v, r) = (v as usize, r as usize);
@@ -783,7 +787,11 @@ impl PlanJob {
                         let cols = &ws.row_cols[ws.row_off[r] as usize..ws.row_off[r + 1] as usize];
                         let cs = &ws.col_state[..];
                         let v = v as u32;
-                        tape.set_filtered_dual(&mut p2, v, first, cols, |c| c != v && cs[c as usize] != INACTIVE, |c| c != v);
+                        if self.out_forced {
+                            tape.set_filtered(v, first, cols, |c| c != v && cs[c as usize] != INACTIVE);
+                        } else {
+                            tape.set_filtered_dual(&mut p2, v, first, cols, |c| c != v && cs[c as usize] != INACTIVE, |c| c != v);
+                        }
                     }
                     ws.pass2_ops = p2;
                     self.i = hi;
@@ -1243,7 +1251,7 @@ impl PlanJob {
                         ws.out_cols.resize(l * sd, 0);
                         // About u/2 inactive sources per output: not worth weighing
                         // when even half of that exceeds pass 2.
-                        self.out_direct = l * (self.u / 4 + 2) < p2;
+                        self.out_direct = self.out_forced || l * (self.u / 4 + 2) < p2;
                         self.out_srcs = 0;
                         ws.out_mask.clear();
                         if self.out_direct {
@@ -1271,7 +1279,7 @@ impl PlanJob {
                     }
                     self.i = hi;
                     if hi == l {
-                        if self.out_direct && self.out_srcs < p2 {
+                        if self.out_direct && (self.out_forced || self.out_srcs < p2) {
                             tape.out0 = tape.alloc(l);
                             tape.nout = l;
                             self.enter(ws, PH_OUT_DIRECT, None);

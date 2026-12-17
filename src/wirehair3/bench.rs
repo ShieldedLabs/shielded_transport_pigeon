@@ -451,6 +451,7 @@ fn tape_phases() {
             let pr: Vec<String> = ws.prof.windows(2).map(|w| format!("{} {:.1}", w[0].0, (w[1].1 - w[0].1).as_secs_f64() * 1e6)).collect();
             println!("  plan (us): {}", pr.join(" | "));
             let ns = ws.tape.nslots;
+            println!("  tape: {}", ws.tape.exp_sort_by_count(std::env::var("WH3_SORTN").is_ok()));
             let t = &ws.tape;
             let lay = tape::Layout { nslots: t.ndata, strips: s / 64 };
             let mut d = tape::Strips::default();

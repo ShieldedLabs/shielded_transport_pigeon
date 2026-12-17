@@ -52,6 +52,68 @@ pub struct Tape {
 }
 
 impl Tape {
+    /// Timing experiment (bench only): op statistics, and optionally the ops stably
+    /// sorted by source count (the result of running such a tape is meaningless).
+    #[cfg(test)]
+    pub fn exp_sort_by_count(&mut self, sort: bool) -> String {
+        let mut spans = Vec::new();
+        let mut pos = 0;
+        let mut hist = [0usize; 12];
+        let mut changes = 0;
+        let mut last = usize::MAX;
+        while pos < self.ops.len() {
+            let n = (self.ops[pos] >> 4) as usize;
+            hist[n.min(11)] += 1;
+            changes += (n != last) as usize;
+            last = n;
+            spans.push((self.ops[pos] & 15, n, pos));
+            pos += 2 + n;
+        }
+        let mut out = format!("{} ops, {} count changes, hist by srcs {:?}", spans.len(), changes, hist);
+        // Distance (in ops) from each slot source to the op that last wrote it, per segment.
+        let mut wrote = vec![usize::MAX; self.nslots];
+        let mut cuts = vec![0usize];
+        cuts.extend(self.marks.iter().copied());
+        cuts.push(self.ops.len());
+        let mut seg = 0;
+        let mut dh = vec![[0usize; 16]; cuts.len()];
+        let mut stage = vec![0usize; cuts.len()];
+        for (j, &(op, n, pos)) in spans.iter().enumerate() {
+            while pos >= cuts[seg + 1] {
+                seg += 1;
+            }
+            if op != OP_MUL {
+                for &sl in &self.ops[pos + 2..pos + 2 + n] {
+                    if sl & SRC != 0 {
+                        stage[seg] += 1;
+                    } else if wrote[sl as usize] != usize::MAX {
+                        let dist = j - wrote[sl as usize];
+                        dh[seg][(usize::BITS - dist.leading_zeros()).min(15) as usize] += 1;
+                    } else {
+                        dh[seg][0] += 1;
+                    }
+                }
+            }
+            let dst = self.ops[pos + 1];
+            if dst & SRC == 0 {
+                wrote[dst as usize] = j;
+            }
+        }
+        for sg in 0..cuts.len() - 1 {
+            out += &format!("\n    seg {sg}: stage srcs {}, slot srcs by log2(op distance) {:?}", stage[sg], dh[sg]);
+        }
+        if sort {
+            spans.sort_by_key(|x| (x.0, x.1));
+            let mut ops = Vec::with_capacity(self.ops.len());
+            for (_, n, pos) in spans {
+                ops.extend_from_slice(&self.ops[pos..pos + 2 + n]);
+            }
+            self.ops = ops;
+            self.marks.clear();
+        }
+        out
+    }
+
     pub fn clear(&mut self, nslots: usize) {
         self.ops.clear();
         self.consts.clear();
