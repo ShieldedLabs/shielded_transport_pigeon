@@ -260,8 +260,12 @@ pub fn siphash24_u64(k0: u64, k1: u64, m: u64) -> u64 {
 
 /// `wh3_derive_prf_keys`.
 pub fn derive_prf_keys(profile_id: u64, message_bytes: u64, block_bytes: u32, seed: u32, k: u32) -> PrfKeys {
+    derive_prf_keys_m1(profile_id, message_bytes ^ (block_bytes as u64).wrapping_mul(0x9E3779B97F4A7C15), seed, k)
+}
+
+/// [`derive_prf_keys`] with the length word `m1` given (the PQ profile passes 0).
+pub fn derive_prf_keys_m1(profile_id: u64, m1: u64, seed: u32, k: u32) -> PrfKeys {
     let m0 = profile_id ^ (seed as u64 | ((k as u64) << 32));
-    let m1 = message_bytes ^ (block_bytes as u64).wrapping_mul(0x9E3779B97F4A7C15);
     const MASTER: [u64; 2] = [0x5748334D53545230, 0x5748334D53545231];
     const SUB: [u64; 6] = [
         0x5748335355504B30,

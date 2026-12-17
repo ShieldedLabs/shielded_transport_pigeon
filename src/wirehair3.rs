@@ -35,6 +35,8 @@ mod adv;
 #[cfg(test)]
 mod jobs_test;
 #[cfg(test)]
+mod pq_test;
+#[cfg(test)]
 mod bench;
 
 use kernels::KernelTable;
@@ -47,6 +49,23 @@ pub const DESCRIPTOR_BYTES: usize = 32;
 pub const ENCODING_VERSION: u32 = 1;
 /// The standard profile id (`"WHV32026"`).
 pub const PROFILE_STANDARD_2026_12: u64 = 0x5748_5633_3230_3236;
+/// The PQ profile id (`"WHV3PQ26"`): like the standard profile, but the PRF
+/// keys use `m1 = 0` (no message length, no block size) and the seed is
+/// fixed per K ([`pq_seed`]), so the code depends on K alone and one
+/// [`EncoderPlan`] per K serves every message length and block size.
+pub const PROFILE_PQ_2026_12: u64 = 0x5748_5633_5051_3236;
+/// The fixed PQ seed.
+pub const PQ_SEED: u32 = 0;
+/// K values whose PQ code fails with [`PQ_SEED`] (precode/tag build or
+/// the systematic encoder solve), with their replacement seeds. Found by
+/// the offline sweep `pq_sweep` over K = 2..=60000.
+pub const PQ_SEED_EXCEPTIONS: &[(u32, u32)] = &[];
+
+/// The PQ profile seed for `k` blocks.
+pub fn pq_seed(k: u32) -> u32 {
+    PQ_SEED_EXCEPTIONS.iter().find(|e| e.0 == k).map_or(PQ_SEED, |e| e.1)
+}
+
 /// Smallest supported block count.
 pub const MIN_BLOCKS: u32 = 2;
 /// Largest supported block count (upstream regime Pc16).
@@ -95,6 +114,7 @@ pub enum DecodeStatus {
 /// u32 seed, all little-endian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Descriptor {
+    profile: u64,
     message_bytes: u64,
     block_bytes: u32,
     seed: u32,
@@ -103,6 +123,20 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
+    /// Validates and builds a PQ-profile descriptor ([`PROFILE_PQ_2026_12`];
+    /// the seed is [`pq_seed`] of K).
+    pub fn new_pq(message_bytes: u64, block_bytes: u32) -> Result<Self> {
+        let mut d = Self::new(message_bytes, block_bytes, 0)?;
+        d.profile = PROFILE_PQ_2026_12;
+        d.seed = pq_seed(d.block_count);
+        Ok(d)
+    }
+
+    /// The profile id.
+    pub fn profile(&self) -> u64 {
+        self.profile
+    }
+
     /// Validates and builds a standard-profile descriptor.
     pub fn new(message_bytes: u64, block_bytes: u32, seed: u32) -> Result<Self> {
         if block_bytes == 0 || !block_bytes.is_multiple_of(BLOCK_ALIGN) || block_bytes > MAX_BLOCK_BYTES || message_bytes == 0 {
@@ -115,6 +149,7 @@ impl Descriptor {
         }
         let rem = (message_bytes % bb) as u32;
         Ok(Descriptor {
+            profile: PROFILE_STANDARD_2026_12,
             message_bytes,
             block_bytes,
             seed,
@@ -127,7 +162,7 @@ impl Descriptor {
         let mut o = [0u8; DESCRIPTOR_BYTES];
         o[0..4].copy_from_slice(b"WHV3");
         o[4..8].copy_from_slice(&ENCODING_VERSION.to_le_bytes());
-        o[8..16].copy_from_slice(&PROFILE_STANDARD_2026_12.to_le_bytes());
+        o[8..16].copy_from_slice(&self.profile.to_le_bytes());
         o[16..24].copy_from_slice(&self.message_bytes.to_le_bytes());
         o[24..28].copy_from_slice(&self.block_bytes.to_le_bytes());
         o[28..32].copy_from_slice(&self.seed.to_le_bytes());
@@ -147,10 +182,17 @@ impl Descriptor {
         if le32(4) != ENCODING_VERSION {
             return Err(Error::UnsupportedVersion);
         }
-        if le64(8) != PROFILE_STANDARD_2026_12 {
-            return Err(Error::UnsupportedProfile);
+        match le64(8) {
+            PROFILE_STANDARD_2026_12 => Self::new(le64(16), le32(24), le32(28)),
+            PROFILE_PQ_2026_12 => {
+                let d = Self::new_pq(le64(16), le32(24))?;
+                if le32(28) != d.seed {
+                    return Err(Error::InvalidInput);
+                }
+                Ok(d)
+            }
+            _ => Err(Error::UnsupportedProfile),
         }
-        Self::new(le64(16), le32(24), le32(28))
     }
 
     pub fn message_bytes(&self) -> u64 {
@@ -192,7 +234,11 @@ pub struct Requirements {
 fn build_graph(desc: &Descriptor) -> Result<Graph> {
     let k = desc.block_count;
     let pm = prf::get_pc_params(k).ok_or(Error::InvalidSize)?;
-    let keys = prf::derive_prf_keys(PROFILE_STANDARD_2026_12, desc.message_bytes, desc.block_bytes, desc.seed, k);
+    let keys = if desc.profile == PROFILE_PQ_2026_12 {
+        prf::derive_prf_keys_m1(PROFILE_PQ_2026_12, 0, desc.seed, k)
+    } else {
+        prf::derive_prf_keys(PROFILE_STANDARD_2026_12, desc.message_bytes, desc.block_bytes, desc.seed, k)
+    };
     let mut pre = prf::Precode { offsets: Vec::new(), cols: Vec::new(), tag_coords_3: Vec::new(), tag_r: Vec::new() };
     if !prf::build_precode_and_tags(&pm, &keys, &mut pre) {
         return Err(Error::BadSeed);
