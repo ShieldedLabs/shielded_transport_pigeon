@@ -798,7 +798,8 @@ pub(crate) mod mtu_recovery {
     const STARTUP_PROMPT_TU: u64 = 1452;
     impl Recovery {
         pub(crate) fn new_connection(now: u64, ceiling: u64) -> Self {
-            // A connection starts at MIN_TU. Below STARTUP_TU it assesses the path with the
+            // A connection starts at MIN_TU (pqIK3: at its 448-byte handshake datagram size,
+            // set by the caller). Below STARTUP_TU it assesses the path with the
             // STARTUP_TU trial first; at STARTUP_TU that trial is moot, so it starts as if the
             // trial had succeeded and goes straight to the prompt STARTUP_PROMPT_TU step.
             let (startup, geometry_guard) = if ceiling <= MIN_TU {
@@ -1005,7 +1006,8 @@ pub(crate) mod mtu_recovery {
                 )
             })?;
             let (size, due) = match self.startup {
-                Startup::Candidate if current == MIN_TU && last == 0 => (STARTUP_TU, due),
+                // The initial TU is MIN_TU, or the 448-byte handshake size for pqIK3.
+                Startup::Candidate if current < STARTUP_TU && last == 0 => (STARTUP_TU, due),
                 Startup::Prompt if current == STARTUP_TU && size == STARTUP_PROMPT_TU => {
                     (size, self.upward_after.max(last))
                 }

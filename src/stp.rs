@@ -10189,9 +10189,25 @@ pub(crate) fn new_connected_with_startup(
         let hint =
             expected_send_bytes_per_second.unwrap_or(DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND);
         state.startup = crate::startup::Startup::new(now, hint, max_pps);
+        // pqIK3 starts at the handshake datagram size instead of MIN_TU: every Connected for
+        // pqIK3 (fresh, replacement or self-migration) is created only after this endpoint's own
+        // sending direction carried 448-byte handshake datagrams. The initiator holds a complete
+        // ServerHello, which the responder sends only for a complete ClientHello (C->S); the
+        // responder holds the initiator's first AEAD-valid packet, which needs the complete
+        // ServerHello (S->C). MIN_TU stays the floor for probing, failed probes and recovery.
+        if magic1 == CONNECT_MAGIC1_PQ3 && state.current_tu == crate::mtu_recovery::MIN_TU {
+            state.current_tu = PQ_HANDSHAKE_TU;
+        }
     }
     connection
 }
+/// Initial TU of a pqIK3 connection: the size of every pqIK3 handshake datagram.
+pub(crate) const PQ_HANDSHAKE_TU: u64 = crate::pq_wire::PQ_DATAGRAM_SIZE as u64;
+const _: () = assert!(
+    PQ_HANDSHAKE_TU > crate::mtu_recovery::MIN_TU
+        && PQ_HANDSHAKE_TU < crate::mtu_recovery::STARTUP_TU
+        && PQ_HANDSHAKE_TU <= ASSUMED_BIGGEST_POSSIBLE_UDP_PAYLOAD_ON_EXISTING_HARDWARE as u64
+);
 /// `max_message_size` is required local application configuration in both directions, clamped to 1 GiB. Oversized
 /// submissions return in `send_unreliable_oversized`. Both applications must configure compatible limits; no
 /// negotiation is added. Panics synchronously if its receive cap plus bookkeeping cannot fit the budget.
@@ -16245,6 +16261,38 @@ mod tests {
         r.upward_finished(1452, true);
         assert!(!r.geometry_guard_active());
         assert!(!r.assessment_unresolved());
+    }
+    /// pqIK3 starts at its 448-byte handshake datagram size, Noise IK at MIN_TU. From 448 the
+    /// STARTUP_TU trial still goes out at once; a failed trial keeps 448, the small probe stays
+    /// MIN_TU, and recovery drops to MIN_TU.
+    #[test]
+    fn pq_starts_at_handshake_tu_ik_at_minimum() {
+        use crate::mtu_recovery::{MIN_TU, STARTUP_TU};
+        let now = 5_000_000_000;
+        let connected = |magic1| match new_connected_with_startup(None, None, None, magic1, 0, now) {
+            ConnectionState::Connected(s) => s,
+            _ => unreachable!(),
+        };
+        let ik = connected(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b);
+        assert_eq!(ik.current_tu, MIN_TU);
+        assert_eq!(ik.recovery.upward_plan(MIN_TU, 0, 0, now).map(|p| p.0), Some(STARTUP_TU));
+        let mut pq = connected(CONNECT_MAGIC1_PQ3);
+        assert_eq!(pq.current_tu, PQ_HANDSHAKE_TU);
+        assert_eq!(PQ_HANDSHAKE_TU, 448);
+        assert!(pq.prepare_upward_probe(now), "startup trial due at once");
+        assert_eq!(pq.tu_probe_size, STARTUP_TU);
+        assert!(pq.recovery.assessment_unresolved());
+        pq.finish_upward_probe(false, now, now + 50_000_000);
+        assert_eq!(pq.current_tu, PQ_HANDSHAKE_TU, "a failed probe keeps the handshake TU");
+        assert!(!pq.recovery.assessment_unresolved());
+        let first = pq.recovery.probe_size(pq.current_tu);
+        pq.recovery.scheduled_probe_sent(now, first, false);
+        let second = pq.recovery.probe_size(pq.current_tu);
+        let mut probes = [first, second];
+        probes.sort();
+        assert_eq!(probes, [MIN_TU, PQ_HANDSHAKE_TU]);
+        pq.downshift_for_recovery(false, now + 100_000_000);
+        assert_eq!(pq.current_tu, MIN_TU, "recovery drops to MIN_TU");
     }
     /// Outage probes alternate MIN_TU and the current TU and are generic recovery records.
     /// A stalled peer loses the large ones and receipts the small ones late; after the
