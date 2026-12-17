@@ -1,7 +1,7 @@
 //! Tail-stall investigation: the exchange of tests/pq_handshake.rs over a loopback relay
-//! with independent loss in both directions, and a per-datagram fate log.
+//! that drops datagrams only inside short loss pockets (`Pockets`; PROTOCOL.md: never steady
+//! or random loss) or withholds a few consecutive ones on demand, with a per-datagram fate log.
 use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
-use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,9 +23,41 @@ struct Fate {
     dropped: bool,
 }
 
+/// Loss pockets for one direction (PROTOCOL.md: never steady or random loss). The path is lossless except inside
+/// a few short pockets, as when a flow probes above a bottleneck's capacity: `at` lists each pocket as (first
+/// datagram index, length), indices counted in that direction from 0 when the schedule is set. Inside a pocket
+/// each datagram is dropped independently with probability `q`, drawn from a seeded xorshift that advances only
+/// inside pockets. Outside every pocket nothing is dropped. (As in tests/pq_fec.rs.)
+#[derive(Clone, Default, Debug)]
+struct Pockets {
+    at: Vec<(u64, u64)>,
+    q: f64,
+    rng: u64,
+}
+impl Pockets {
+    fn new(at: &[(u64, u64)], q: f64, seed: u64) -> Self {
+        Pockets { at: at.to_vec(), q, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 }
+    }
+    fn drops(&mut self, i: u64) -> bool {
+        if !self.at.iter().any(|&(s, n)| (s..s + n).contains(&i)) {
+            return false;
+        }
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        ((self.rng >> 11) as f64 / (1u64 << 53) as f64) < self.q
+    }
+}
+/// The pocket schedule per direction ([a->b, b->a]) and the datagrams seen since it was set.
+#[derive(Default)]
+struct Schedule {
+    pockets: [Pockets; 2],
+    seen: [u64; 2],
+}
+
 struct Relay {
     stop: Arc<AtomicBool>,
-    loss_ppm: Arc<AtomicU64>,
+    loss: Arc<Mutex<Schedule>>,
     /// Drop the next this many datagrams a->b / b->a.
     burst: Arc<[AtomicU64; 2]>,
     log: Arc<Mutex<Vec<Fate>>>,
@@ -33,28 +65,18 @@ struct Relay {
     port: u16,
 }
 impl Relay {
-    /// Forwards between `a` and `b`. Drops a datagram at random with `loss_ppm`, and
-    /// always drops the a->b datagrams whose index is in `drop_fwd` and the b->a ones
-    /// in `drop_rev`.
-    fn start(
-        loss_ppm: u64,
-        seed: u64,
-        drop_fwd: HashSet<u64>,
-        drop_rev: HashSet<u64>,
-        a: SocketAddr,
-        b: SocketAddr,
-    ) -> Self {
+    /// Forwards between `a` and `b`, lossless until `set_pockets` or `burst` says otherwise.
+    fn start(a: SocketAddr, b: SocketAddr) -> Self {
         let sock = UdpSocket::bind("[::1]:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         let port = sock.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
-        let loss_ppm = Arc::new(AtomicU64::new(loss_ppm));
+        let loss = Arc::new(Mutex::new(Schedule::default()));
         let log = Arc::new(Mutex::new(Vec::new()));
         let burst = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
-        let (st, loss, lg, bu) = (stop.clone(), loss_ppm.clone(), log.clone(), burst.clone());
+        let (st, sched, lg, bu) = (stop.clone(), loss.clone(), log.clone(), burst.clone());
         let join = std::thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
-            let mut rng: u64 = seed | 1;
             let (mut nf, mut nr) = (0u64, 0u64);
             while !st.load(Ordering::Relaxed) {
                 let Ok((len, src)) = sock.recv_from(&mut buf) else { continue };
@@ -72,12 +94,13 @@ impl Relay {
                     nr += 1;
                     nr - 1
                 };
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                let dropped = rng % 1_000_000 < loss.load(Ordering::Relaxed)
-                    || if fwd { drop_fwd.contains(&idx) } else { drop_rev.contains(&idx) }
-                    || bu[!fwd as usize]
+                let dropped = {
+                    let mut l = sched.lock().unwrap();
+                    let d = !fwd as usize;
+                    let i = l.seen[d];
+                    l.seen[d] += 1;
+                    l.pockets[d].drops(i)
+                } || bu[!fwd as usize]
                         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                         .is_ok();
                 lg.lock().unwrap().push(Fate { t: now_us(), fwd, idx, len, dropped });
@@ -86,7 +109,17 @@ impl Relay {
                 }
             }
         });
-        Relay { stop, loss_ppm, burst, log, join: Some(join), port }
+        Relay { stop, loss, burst, log, join: Some(join), port }
+    }
+}
+impl Relay {
+    /// Starts a pocket schedule, indices counted from the next datagram in each direction.
+    fn set_pockets(&self, a_to_b: Pockets, b_to_a: Pockets) {
+        *self.loss.lock().unwrap() = Schedule { pockets: [a_to_b, b_to_a], seen: [0; 2] };
+    }
+    /// Datagrams seen per direction since the schedule was set.
+    fn seen(&self) -> [u64; 2] {
+        self.loss.lock().unwrap().seen
     }
 }
 impl Drop for Relay {
@@ -156,30 +189,21 @@ fn ik_key() -> IdentityKeyPair {
     new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap()
 }
 impl Pair {
-    /// Connects without loss, then sets the relay's loss to `loss_ppm`.
-    fn new(loss_ppm: u64, seed: u64, drop_fwd: &[u64], drop_rev: &[u64]) -> Self {
+    /// Connects over a lossless relay.
+    fn new() -> Self {
         let (tx_port, rx_port) = (free_port(), free_port());
         let a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
         let b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
         let rx_key = ik_key();
         let (rx_pump, mut rx) = make_pump(rx_port, vec![rx_key.clone()]);
         let rx_worker = Worker::start(rx_pump, "rx-pump");
-        let at_connect = if std::env::var_os("STP_LOSS_CONNECT").is_some() { loss_ppm } else { 0 };
-        let relay = Relay::start(
-            at_connect,
-            seed,
-            drop_fwd.iter().copied().collect(),
-            drop_rev.iter().copied().collect(),
-            a,
-            b,
-        );
+        let relay = Relay::start(a, b);
         let tx_key = ik_key();
         let (tx_pump, mut tx) = make_pump(tx_port, vec![tx_key.clone()]);
         let tx_worker = Worker::start(tx_pump, "tx-pump");
         assert!(tx.try_connect(&tx_key, STPAddress::from(Ipv6Addr::LOCALHOST, relay.port, &rx_key)));
         let tx_peer = wait_connected(&mut tx);
         let rx_peer = wait_connected(&mut rx);
-        relay.loss_ppm.store(loss_ppm, Ordering::Relaxed);
         Pair { tx, rx, _tx_worker: tx_worker, _rx_worker: rx_worker, relay, tx_peer, rx_peer }
     }
     /// The exchange of tests/pq_handshake.rs. Returns the index of the first message not
@@ -271,21 +295,32 @@ fn message(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// Random-loss reproduction (permitted for this investigation only): 10% loss both
-/// ways, `STP_RUNS` runs (default 15). Prints the outcome of each run and the fate log
-/// of stalled ones.
+/// Pocket at the tail of the exchange: one 35-datagram pocket per direction (q = 0.3, nothing
+/// dropped outside it) placed over the exchange's tail. A lossless calibration exchange gives
+/// the datagram count `n` per direction; run `r` of `STP_RUNS` (default 15) starts the pocket at
+/// `n * r / runs`, so the runs sweep it from the first message to past the last one. Prints the
+/// outcome of each run and the fate log of stalled ones. The last message (300 B) is a plain
+/// whole frame that is never retransmitted, so a drop of it is a stall by design.
 #[test]
 #[ignore]
-fn random_loss_exchange() {
+fn pocket_exchange() {
     let runs: u64 = std::env::var("STP_RUNS").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
+    let n = {
+        let mut p = Pair::new();
+        p.relay.set_pockets(Pockets::default(), Pockets::default());
+        assert!(p.exchange(Duration::from_secs(5), Duration::ZERO).is_none());
+        p.relay.seen()
+    };
+    eprintln!("lossless exchange: {n:?} datagrams a->b, b->a");
     let mut stalls = 0;
     for run in 0..runs {
         let seed = 0x1234_5678 + run * 0x9E37_79B9;
-        let loss = std::env::var("STP_LOSS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
-        let mut p = Pair::new(loss, seed, &[], &[]);
+        let mut p = Pair::new();
+        let at = |d: usize| [(n[d] * run / runs, 35)];
+        p.relay.set_pockets(Pockets::new(&at(0), 0.3, seed), Pockets::new(&at(1), 0.3, seed + 1));
         let t0 = now_us();
         let out = p.exchange(Duration::from_secs(3), Duration::from_secs(30));
-        eprintln!("run {run} seed {seed:#x}: {out:?}");
+        eprintln!("run {run} seed {seed:#x} pockets a->b {:?} b->a {:?}: {out:?}", at(0), at(1));
         if out.is_some() {
             stalls += 1;
             for s in [stats(&p.tx), stats(&p.rx)].into_iter().flatten() {
@@ -345,7 +380,7 @@ fn fec_unit_tail_survives_withheld_datagrams() {
     let len: usize = std::env::var("STP_LAST").ok().and_then(|s| s.parse().ok()).unwrap_or(20_000);
     for ack_dir in [false, true] {
         for n in [1u64, 2, 4, 8, 16] {
-            let mut p = Pair::new(0, 1, &[], &[]);
+            let mut p = Pair::new();
             assert!(p.exchange(Duration::from_secs(5), Duration::ZERO).is_none());
             std::thread::sleep(Duration::from_millis(300));
             let t0 = now_us();
@@ -372,17 +407,20 @@ fn fec_unit_tail_survives_withheld_datagrams() {
     }
 }
 
-/// Many sequential FEC-sized messages under random loss (permitted for this
-/// investigation only): prints the slowest and any that never arrive.
+/// Many sequential FEC-sized messages (each a FEC unit, alternating direction) across sparse
+/// loss pockets: in each direction a 35-datagram pocket (q = 0.3) every `STP_POCKET_EVERY`
+/// (400) datagrams, nothing dropped outside them. Prints the slowest messages; every message
+/// must arrive, and at least two pockets per direction must have been passed.
 #[test]
 #[ignore]
-fn random_loss_fec_sequence() {
+fn pocket_fec_sequence() {
     let len: usize = std::env::var("STP_LAST").ok().and_then(|s| s.parse().ok()).unwrap_or(20_000);
-    let loss: u64 = std::env::var("STP_LOSS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
+    let every: u64 = std::env::var("STP_POCKET_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
     let count: usize = std::env::var("STP_RUNS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
-    let mut p = Pair::new(0, 7, &[], &[]);
+    let mut p = Pair::new();
     assert!(p.exchange(Duration::from_secs(5), Duration::ZERO).is_none());
-    p.relay.loss_ppm.store(loss, Ordering::Relaxed);
+    let at: Vec<(u64, u64)> = (0..1000).map(|k| (every / 4 + k * every, 35)).collect();
+    p.relay.set_pockets(Pockets::new(&at, 0.3, 7), Pockets::new(&at, 0.3, 8));
     let mut times = Vec::new();
     let mut lost = 0;
     for s in [stats(&p.tx), stats(&p.rx)].into_iter().flatten() {
@@ -429,11 +467,17 @@ fn random_loss_fec_sequence() {
     }
     times.sort();
     eprintln!(
-        "len {len} loss {loss}: lost {lost}/{count}, median {:?}, p99 {:?}, max {:?}",
+        "len {len} pocket every {every}: lost {lost}/{count}, median {:?}, p99 {:?}, max {:?}",
         times[times.len() / 2],
         times[times.len() * 99 / 100],
         times.last().unwrap()
     );
+    let seen = p.relay.seen();
+    let passed = seen.map(|n| at.iter().filter(|&&(s, l)| s + l <= n).count());
+    let drops = p.relay.log.lock().unwrap().iter().filter(|f| f.dropped).count();
+    eprintln!("datagrams since the schedule {seen:?}, pockets passed {passed:?}, drops {drops}");
+    assert!(passed.iter().all(|&k| k >= 2), "too few pockets reached: {passed:?}");
+    assert_eq!(lost, 0, "messages never arrived");
 }
 
 /// Observation 2: a stream of small messages; the relay withholds `STP_BURST` (4)
@@ -445,7 +489,7 @@ fn small_stream_burst() {
     let at: usize = std::env::var("STP_AT").ok().and_then(|s| s.parse().ok()).unwrap_or(1368);
     let burst: u64 = std::env::var("STP_BURST").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
     let len: usize = std::env::var("STP_LAST").ok().and_then(|s| s.parse().ok()).unwrap_or(100);
-    let mut p = Pair::new(0, 9, &[], &[]);
+    let mut p = Pair::new();
     let mut got = vec![false; total];
     let recv = |p: &mut Pair, got: &mut Vec<bool>| {
         while let Some(ev) = p.rx.try_recv() {

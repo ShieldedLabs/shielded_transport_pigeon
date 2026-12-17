@@ -14,9 +14,10 @@
 //!   would wait more than `queue_ms` before serialisation is dropped: queue overflow), or the
 //!   fitted cellular uplink model of examples/support/cell_link.rs;
 //! - fixed one-way delay; a path MTU in IP bytes (UDP payload + 28);
-//! - loss on the link after the queue (the datagram still uses link time): RANDOM independent
-//!   loss (labelled as such everywhere), Gilbert-Elliott burst loss per packet (loss 1 in the
-//!   bad state, 0 in the good state) or in time (exponential good/bad periods);
+//! - optionally one loss pocket on the link after the queue (the datagram still uses link
+//!   time): datagrams `first..first + len` of that direction in the trial are each dropped
+//!   independently with probability `q`, nothing outside it (PROTOCOL.md: loss only in short
+//!   pockets, never steady or random loss over a run);
 //! - optional in-order hold (Wei's 5G uplink, /Users/sam/stpdiag/testlogs/wei_link_emu.py): a
 //!   sequence gap makes the receiver side hold later datagrams for `hold_ms`, then burst;
 //! - optional periodic outages in both directions (LEO handovers).
@@ -56,30 +57,13 @@ fn now_ns() -> u64 {
 
 // ------------------------------------------------------------------ link configuration
 #[derive(Clone, Debug)]
-enum Burst {
-    /// Per-packet Gilbert-Elliott: good->bad with p_gb, bad->good with p_bg.
-    Pkt { p_gb: f64, p_bg: f64 },
-    /// In time: exponential good and bad periods with these means.
-    Time { good_ns: f64, bad_ns: f64 },
-}
-impl Burst {
-    fn pkt(avg: f64, mean_burst: f64) -> Self {
-        let p_bg = 1.0 / mean_burst;
-        Burst::Pkt { p_gb: avg * p_bg / (1.0 - avg), p_bg }
-    }
-    fn time(avg: f64, bad_ms: f64) -> Self {
-        let bad_ns = bad_ms * 1e6;
-        Burst::Time { good_ns: bad_ns * (1.0 - avg) / avg, bad_ns }
-    }
-}
-#[derive(Clone, Debug)]
 struct Dir {
     rate_bps: f64,
     delay_ns: u64,
     queue_ns: u64,
     mtu: usize,
-    loss: f64,
-    burst: Option<Burst>,
+    /// One loss pocket: (first datagram index of this direction in the trial, length, drop probability).
+    pocket: Option<(u64, u64, f64)>,
     hold_ns: u64,
     cell: Option<(f64, &'static str)>,
 }
@@ -89,8 +73,7 @@ fn dir(mbit: f64, delay_ms: f64, queue_ms: f64) -> Dir {
         delay_ns: (delay_ms * 1e6) as u64,
         queue_ns: (queue_ms * 1e6) as u64,
         mtu: 1500,
-        loss: 0.0,
-        burst: None,
+        pocket: None,
         hold_ns: 0,
         cell: None,
     }
@@ -100,12 +83,8 @@ impl Dir {
         self.mtu = m;
         self
     }
-    fn loss(mut self, p: f64) -> Self {
-        self.loss = p;
-        self
-    }
-    fn burst(mut self, b: Burst) -> Self {
-        self.burst = Some(b);
+    fn pocket(mut self, first: u64, len: u64, q: f64) -> Self {
+        self.pocket = Some((first, len, q));
         self
     }
     fn hold(mut self, ms: f64) -> Self {
@@ -126,17 +105,8 @@ impl Dir {
         if self.mtu != 1500 {
             s += &format!(" mtu{}", self.mtu);
         }
-        if self.loss > 0.0 {
-            s += &format!(" RANDOM {}%", self.loss * 100.0);
-        }
-        match self.burst {
-            Some(Burst::Pkt { p_gb, p_bg }) => {
-                s += &format!(" GE-pkt {:.1}% b{:.0}", 100.0 * p_gb / (p_gb + p_bg), 1.0 / p_bg)
-            }
-            Some(Burst::Time { good_ns, bad_ns }) => {
-                s += &format!(" GE-time {:.1}% bad{:.0}ms", 100.0 * bad_ns / (good_ns + bad_ns), bad_ns / 1e6)
-            }
-            None => {}
+        if let Some((a, n, q)) = self.pocket {
+            s += &format!(" pocket {a}..{} q{q}", a + n);
         }
         if self.hold_ns > 0 {
             s += &format!(" hold{} ms", self.hold_ns / MS);
@@ -155,7 +125,7 @@ struct Outage {
 #[derive(Clone, Debug)]
 struct Profile {
     name: &'static str,
-    /// "" or a class label: RANDOM-LOSS, burst, ...
+    /// "" or a class label: pocket, shallow, ...
     class: &'static str,
     up: Dir,
     down: Dir,
@@ -184,7 +154,6 @@ fn profiles(n: usize) -> Vec<Profile> {
         sym("lan", "", dir(1000.0, 1.0, 1000.0), n),
         asym("fibre-cable", "", dir(100.0, 10.0, 50.0), dir(20.0, 10.0, 50.0), n),
         sym("wifi", "", dir(50.0, 5.0, 100.0), n),
-        sym("wifi-bursty", "burst", dir(50.0, 5.0, 100.0).burst(Burst::pkt(0.01, 5.0)), n),
         asym("lte", "", dir(20.0, 30.0, 500.0), dir(5.0, 30.0, 500.0), n),
         asym(
             "wei-5g",
@@ -205,16 +174,11 @@ fn profiles(n: usize) -> Vec<Profile> {
         leo("leo-blip-in-hs", Some((0, 700 * MS))),
         sym("mtu576", "", base20().mtu(576), n),
         sym("mtu1280", "", base20().mtu(1280), n),
-        sym("rand-1%", "RANDOM-LOSS", base20().loss(0.01), n),
-        sym("rand-5%", "RANDOM-LOSS", base20().loss(0.05), n),
-        sym("rand-10%", "RANDOM-LOSS", base20().loss(0.10), n),
-        sym("rand-20%", "RANDOM-LOSS", base20().loss(0.20), n),
-        sym("ge-2%-b3", "burst", base20().burst(Burst::pkt(0.02, 3.0)), n),
-        sym("ge-2%-b10", "burst", base20().burst(Burst::pkt(0.02, 10.0)), n),
-        sym("ge-5%-b3", "burst", base20().burst(Burst::pkt(0.05, 3.0)), n),
-        sym("ge-5%-b10", "burst", base20().burst(Burst::pkt(0.05, 10.0)), n),
-        sym("getime-2%-20ms", "burst", base20().burst(Burst::time(0.02, 20.0)), n),
-        sym("getime-5%-50ms", "burst", base20().burst(Burst::time(0.05, 50.0)), n),
+        // A handshake meets a loss pocket (someone's probing fills the queue): 35 datagrams at q 0.3
+        // from the first datagram of the trial (covers the whole handshake), or from the 4th (KeyFetch
+        // through, ClientHello and ServerHello inside it).
+        sym("pocket-hs", "pocket", base20().pocket(0, 35, 0.3), n),
+        sym("pocket-hs-late", "pocket", base20().pocket(3, 35, 0.3), n),
     ]
 }
 
@@ -261,10 +225,9 @@ fn classify(up: bool, d: &[u8]) -> (u8, u8) {
 const F_FWD: u8 = 0;
 const F_QUEUE: u8 = 1;
 const F_MTU: u8 = 2;
-const F_RANDOM: u8 = 3;
-const F_BURST: u8 = 4;
-const F_OUTAGE: u8 = 5;
-const FATE_NAMES: [&str; 6] = ["fwd", "queue", "mtu", "random", "burst", "outage"];
+const F_POCKET: u8 = 3;
+const F_OUTAGE: u8 = 4;
+const FATE_NAMES: [&str; 5] = ["fwd", "queue", "mtu", "pocket", "outage"];
 
 #[derive(Clone, Copy, Debug)]
 struct Rec {
@@ -295,9 +258,6 @@ impl Rng {
     fn u01(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
-    fn exp(&mut self, mean: f64) -> f64 {
-        -mean * (1.0 - self.u01()).ln()
-    }
 }
 
 // ------------------------------------------------------------------ relay
@@ -305,8 +265,6 @@ struct LinkState {
     cfg: Dir,
     link_free: u64,
     cell: Option<CellLink>,
-    ge_bad: bool,
-    ge_flip: u64,
     // in-order hold (wei_link_emu.py)
     sn: u64,
     rx_deliv: u64,
@@ -458,8 +416,6 @@ fn relay_loop(
         }),
         cfg: cfg.clone(),
         link_free: 0,
-        ge_bad: false,
-        ge_flip: 0,
         sn: 0,
         rx_deliv: 0,
         rx_next: 0,
@@ -560,32 +516,10 @@ fn relay_loop(
                 match depart {
                     None => fate = F_QUEUE,
                     Some(dep) => {
-                        // Loss on the link (after the queue).
-                        let lost_burst = match l.cfg.burst {
-                            Some(Burst::Pkt { p_gb, p_bg }) => {
-                                let u = rng.u01();
-                                l.ge_bad = if l.ge_bad { u >= p_bg } else { u < p_gb };
-                                l.ge_bad
-                            }
-                            Some(Burst::Time { good_ns, bad_ns }) => {
-                                if l.ge_flip == 0 {
-                                    l.ge_bad = rng.u01() < bad_ns / (good_ns + bad_ns);
-                                    let m = if l.ge_bad { bad_ns } else { good_ns };
-                                    l.ge_flip = t0 + rng.exp(m) as u64;
-                                }
-                                while l.ge_flip <= dep {
-                                    l.ge_bad = !l.ge_bad;
-                                    let m = if l.ge_bad { bad_ns } else { good_ns };
-                                    l.ge_flip += rng.exp(m).max(1.0) as u64;
-                                }
-                                l.ge_bad
-                            }
-                            None => false,
-                        };
-                        if lost_burst {
-                            fate = F_BURST;
-                        } else if l.cfg.loss > 0.0 && rng.u01() < l.cfg.loss {
-                            fate = F_RANDOM;
+                        // The loss pocket on the link (after the queue), by datagram index `sn`.
+                        let in_pocket = l.cfg.pocket.filter(|&(a, n, _)| (a..a + n).contains(&sn));
+                        if in_pocket.is_some_and(|(_, _, q)| rng.u01() < q) {
+                            fate = F_POCKET;
                         } else {
                             fate = F_FWD;
                             c.payloads[ri] = Some(d.to_vec());
@@ -726,8 +660,8 @@ struct Trial {
     dgrams_up: u64,
     dgrams_down: u64,
     /// Drops of handshake datagrams by fate (index = FATE_NAMES), up and down.
-    drops_up: [u32; 6],
-    drops_down: [u32; 6],
+    drops_up: [u32; 5],
+    drops_down: [u32; 5],
     /// ClientHello copy-1 send span at the relay (expected 10.4 ms for 30 at 0.358 ms).
     ch_copy1_span_ms: f64,
     late_max_ms: f64,
@@ -1015,9 +949,9 @@ fn summarise(profiles: &[Profile], rs: &[Trial]) -> String {
     s += &format!("{APP_KF_ATTEMPTS} calls (the application retries KeyFetchFailed at once).\n");
     s += "Copy columns: how many trials completed the message with copy 1/2/3/resend (KF = KeyFetchResponse, ";
     s += "CH = ClientHello, SH = ServerHello). bytes = UDP payload of handshake datagrams, mean per trial.\n";
-    s += "drops = handshake datagrams lost per trial (mean) by cause: q = queue overflow, b = burst (GE), ";
-    s += "r = RANDOM, m = MTU, o = outage.\n\n";
-    s += "| profile | class | link (down / up) | n | ok1 % | ok % | fail | p50 | p90 | max | KF p50 | KF copy | CH copy | SH copy | CH resends | budget-held trials | bytes up | bytes down | drops up q/b/r/m/o | drops down q/b/r/m/o | IK ok % | IK p50 | IK p90 |\n";
+    s += "drops = handshake datagrams lost per trial (mean) by cause: q = queue overflow, p = loss pocket, ";
+    s += "m = MTU, o = outage.\n\n";
+    s += "| profile | class | link (down / up) | n | ok1 % | ok % | fail | p50 | p90 | max | KF p50 | KF copy | CH copy | SH copy | CH resends | budget-held trials | bytes up | bytes down | drops up q/p/m/o | drops down q/p/m/o | IK ok % | IK p50 | IK p90 |\n";
     s += "|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|\n";
     for p in profiles {
         let pq: Vec<&Trial> = rs.iter().filter(|r| r.profile == p.name && r.proto == "pq").collect();
@@ -1049,7 +983,7 @@ fn summarise(profiles: &[Profile], rs: &[Trial]) -> String {
         let bu = pq.iter().map(|r| r.bytes_up as f64).sum::<f64>() / n;
         let bd = pq.iter().map(|r| r.bytes_down as f64).sum::<f64>() / n;
         let dr = |up: bool| {
-            let idx = [F_QUEUE, F_BURST, F_RANDOM, F_MTU, F_OUTAGE];
+            let idx = [F_QUEUE, F_POCKET, F_MTU, F_OUTAGE];
             idx.iter()
                 .map(|&i| {
                     let t: u32 = pq.iter().map(|r| if up { r.drops_up[i as usize] } else { r.drops_down[i as usize] }).sum();

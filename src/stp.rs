@@ -16035,9 +16035,13 @@ mod tests {
             match mode {
                 Encode::Steps(u64::MAX) => assert!(c.ready.iter().all(|&r| r)),
                 _ => {
-                    // Built in slices: not at the first source symbol, but before the source
-                    // phase ends, so the first repair never waits.
-                    assert!(!c.ready[0], "{mode:?}: built in one go");
+                    // Built in slices: before the source phase ends, so the first repair never
+                    // waits. Step budgets are deterministic and cannot finish at the first source
+                    // symbol; a 400 us time slice may (a k = 509 encode fits in one slice on a
+                    // fast machine), so only the step modes check that the build was spread out.
+                    if matches!(mode, Encode::Steps(_)) {
+                        assert!(!c.ready[0], "{mode:?}: built in one go");
+                    }
                     assert!(*c.ready.last().unwrap(), "{mode:?}: not ready by the last source symbol");
                     assert_eq!(c.stalls, 0, "{mode:?}");
                 }
