@@ -214,3 +214,52 @@ fn pencil_parts() {
     }
     println!("pencil 48x48 S={sb}: {:.2} us (ok {ok})", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
 }
+
+/// Parent's small-K report: encoder setup + 2 repairs, and a one-loss
+/// decode (K-1 systematic + 1 repair) + recover, at S (default 1216).
+#[test]
+#[ignore]
+fn small_k_report() {
+    use super::*;
+    let s: u32 = std::env::var("WH3_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1216);
+    for k in std::env::var("WH3_BENCH_K").unwrap_or("2,4,8,16,64".into()).split(',').map(|x| x.parse::<u32>().unwrap()) {
+        let len = k as usize * s as usize - 7;
+        let msg: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
+        let desc = Descriptor::new(len as u64, s, 3).unwrap();
+        let mut pk = vec![vec![0u8; s as usize]; k as usize + 2];
+        {
+            let enc = Encoder::new(desc, &msg).unwrap();
+            for id in 0..k + 2 {
+                let n = enc.emit_packet_into(id, &mut pk[id as usize]).unwrap();
+                pk[id as usize].truncate(n);
+            }
+        }
+        let n = 2000;
+        let mut buf = vec![0u8; s as usize];
+        let t = Instant::now();
+        for _ in 0..n {
+            let enc = Encoder::new(desc, std::hint::black_box(&msg)).unwrap();
+            enc.emit_packet_into(k, &mut buf).unwrap();
+            enc.emit_packet_into(k + 1, &mut buf).unwrap();
+            std::hint::black_box(&buf);
+        }
+        let e = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let mut out = vec![0u8; len];
+        let t = Instant::now();
+        for _ in 0..n {
+            let mut dec = Decoder::new(desc, 0).unwrap();
+            let mut st = DecodeStatus::NeedMore;
+            for id in (1..k).chain(std::iter::once(k)) {
+                st = dec.push_packet(id, &pk[id as usize]).unwrap();
+            }
+            if st != DecodeStatus::Decoded {
+                st = dec.push_packet(k + 1, &pk[k as usize + 1]).unwrap();
+            }
+            assert_eq!(st, DecodeStatus::Decoded);
+            dec.recover_into(&mut out).unwrap();
+        }
+        let d = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        assert_eq!(out, msg);
+        println!("K={k:3} S={s}: enc+2 repairs {e:7.1} us   1-loss decode+recover {d:7.1} us");
+    }
+}

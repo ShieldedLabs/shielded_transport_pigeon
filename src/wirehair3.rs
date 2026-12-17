@@ -226,16 +226,70 @@ fn emit_from_d(g: &Graph, k: &KernelTable, d: &[u8], sb: usize, id: u32, out: &m
     Ok(())
 }
 
+/// Largest lane count (rows) solved symbolically. The intermediate blocks
+/// are then kept as GF(2^64) coefficient vectors over the input rows and
+/// a block is formed by lane-wise multiply-adds of the rows.
+const SYM_MAX_LANES: usize = 64;
+
+fn sym_max_lanes() -> usize {
+    std::env::var("WH3_SYM").ok().and_then(|v| v.parse().ok()).unwrap_or(SYM_MAX_LANES).min(64)
+}
+
+/// Bytes per coefficient vector over `lanes` rows (whole 64-byte strips).
+fn sym_bytes(lanes: usize) -> usize {
+    lanes.div_ceil(8) * 64
+}
+
+/// Unit right-hand sides: row `j` is the vector with lane `j` = 1.
+struct UnitRows {
+    data: Vec<u8>,
+    sbc: usize,
+}
+
+impl UnitRows {
+    fn new(lanes: usize) -> Self {
+        let sbc = sym_bytes(lanes);
+        let mut data = vec![0u8; lanes * sbc];
+        for j in 0..lanes {
+            data[j * sbc + j * 8] = 1;
+        }
+        UnitRows { data, sbc }
+    }
+}
+
+impl RowSource for UnitRows {
+    fn row(&self, i: usize) -> &[u8] {
+        &self.data[i * self.sbc..(i + 1) * self.sbc]
+    }
+}
+
+/// Forms packet `id` from symbolic intermediates `c` (`sbc` bytes each) and
+/// the `lanes` input rows: out = sum over j of coef_j * row_j.
+#[allow(clippy::too_many_arguments)]
+fn emit_from_coef(g: &Graph, k: &KernelTable, c: &[u8], sbc: usize, lanes: usize, rows: &dyn RowSource, id: u32, cv: &mut [u8], out: &mut [u8]) -> Result<()> {
+    emit_from_d(g, k, c, sbc, id, cv)?;
+    out.fill(0);
+    for j in 0..lanes {
+        let w = u64::from_le_bytes(cv[j * 8..j * 8 + 8].try_into().unwrap());
+        match w {
+            0 => {}
+            1 => (k.xor_into)(out, rows.row(j)),
+            _ => (k.muladd)(out, rows.row(j), w),
+        }
+    }
+    Ok(())
+}
+
 struct MessageRows<'a> {
     msg: &'a [u8],
     sb: usize,
-    last: Vec<u8>,
+    last: &'a [u8],
     k: usize,
 }
 
 impl RowSource for MessageRows<'_> {
     fn row(&self, i: usize) -> &[u8] {
-        if i + 1 == self.k { &self.last } else { &self.msg[i * self.sb..(i + 1) * self.sb] }
+        if i + 1 == self.k { self.last } else { &self.msg[i * self.sb..(i + 1) * self.sb] }
     }
 }
 
@@ -246,6 +300,9 @@ pub struct Encoder<'a> {
     graph: Graph,
     kern: &'static KernelTable,
     d: Vec<u8>,
+    /// Symbolic mode: `d` holds coefficient vectors over the K source rows.
+    sym: bool,
+    last: Vec<u8>,
 }
 
 impl<'a> Encoder<'a> {
@@ -265,14 +322,23 @@ impl<'a> Encoder<'a> {
         let mut last = vec![0u8; sb];
         let fb = desc.final_block_bytes as usize;
         last[..fb].copy_from_slice(&message[(k - 1) * sb..]);
-        let rows = MessageRows { msg: message, sb, last, k };
         let ids: Vec<u32> = (0..k as u32).collect();
-        let mut d = vec![0u8; graph.pm.n as usize * sb];
         let mut ws = Workspace::default();
-        solver::solve(&graph, kern, &ids, &rows, sb, &mut ws, &mut d).map_err(|e| match e {
+        let sym = k <= sym_max_lanes() && sym_bytes(k) < sb;
+        let mut d;
+        let r = if sym {
+            let unit = UnitRows::new(k);
+            d = vec![0u8; graph.pm.n as usize * unit.sbc];
+            solver::solve(&graph, kern, &ids, &unit, unit.sbc, &mut ws, &mut d)
+        } else {
+            let rows = MessageRows { msg: message, sb, last: &last, k };
+            d = vec![0u8; graph.pm.n as usize * sb];
+            solver::solve(&graph, kern, &ids, &rows, sb, &mut ws, &mut d)
+        };
+        r.map_err(|e| match e {
             SolveError::BadSeed | SolveError::RankDeficient => Error::BadSeed,
         })?;
-        Ok(Encoder { desc, msg: message, graph, kern, d })
+        Ok(Encoder { desc, msg: message, graph, kern, d, sym, last })
     }
 
     pub fn descriptor(&self) -> Descriptor {
@@ -291,7 +357,15 @@ impl<'a> Encoder<'a> {
             out[..len].copy_from_slice(&self.msg[off..off + len]);
             return Ok(len);
         }
-        emit_from_d(&self.graph, self.kern, &self.d, sb, id, &mut out[..sb])?;
+        if self.sym {
+            let k = self.desc.block_count as usize;
+            let rows = MessageRows { msg: self.msg, sb, last: &self.last, k };
+            let mut cv = [0u8; 64 * 8];
+            let sbc = sym_bytes(k);
+            emit_from_coef(&self.graph, self.kern, &self.d, sbc, k, &rows, id, &mut cv[..sbc], &mut out[..sb])?;
+        } else {
+            emit_from_d(&self.graph, self.kern, &self.d, sb, id, &mut out[..sb])?;
+        }
         Ok(sb)
     }
 
@@ -331,6 +405,8 @@ pub struct Decoder {
     d: Vec<u8>,
     ws: Workspace,
     decoded: bool,
+    /// Symbolic mode: `d` holds coefficient vectors over this many rows.
+    sym_lanes: usize,
 }
 
 impl Decoder {
@@ -361,6 +437,7 @@ impl Decoder {
             graph,
             ws: Workspace::default(),
             decoded: false,
+            sym_lanes: 0,
         })
     }
 
@@ -393,7 +470,7 @@ impl Decoder {
         if self.decoded {
             if id < k {
                 let mut tmp = vec![0u8; sb];
-                emit_from_d(&self.graph, self.kern, &self.d, sb, id, &mut tmp)?;
+                self.emit_decoded(id, &mut tmp)?;
                 return if tmp[..len] == *data { Ok(DecodeStatus::Decoded) } else { Err(Error::DuplicateConflict) };
             }
             return Ok(DecodeStatus::Decoded);
@@ -428,9 +505,19 @@ impl Decoder {
 
     fn try_decode(&mut self) -> Result<DecodeStatus> {
         let sb = self.desc.block_bytes as usize;
-        let rows = SlotRows { data: &self.slots, sb };
-        match solver::solve(&self.graph, self.kern, &self.ids, &rows, sb, &mut self.ws, &mut self.d) {
+        let lanes = self.ids.len();
+        let sym = lanes <= sym_max_lanes() && sym_bytes(lanes) < sb;
+        let r = if sym {
+            let unit = UnitRows::new(lanes);
+            let n = self.graph.pm.n as usize;
+            solver::solve(&self.graph, self.kern, &self.ids, &unit, unit.sbc, &mut self.ws, &mut self.d[..n * unit.sbc])
+        } else {
+            let rows = SlotRows { data: &self.slots, sb };
+            solver::solve(&self.graph, self.kern, &self.ids, &rows, sb, &mut self.ws, &mut self.d)
+        };
+        match r {
             Ok(()) => {
+                self.sym_lanes = if sym { lanes } else { 0 };
                 self.decoded = true;
                 Ok(DecodeStatus::Decoded)
             }
@@ -457,12 +544,24 @@ impl Decoder {
             if let Some(r) = self.sys_row[i].checked_sub(1) {
                 dst.copy_from_slice(&self.row(r as usize)[..len]);
             } else if i + 1 < k {
-                emit_from_d(&self.graph, self.kern, &self.d, sb, i as u32, dst)?;
+                self.emit_decoded(i as u32, dst)?;
             } else {
-                emit_from_d(&self.graph, self.kern, &self.d, sb, i as u32, &mut tmp)?;
+                self.emit_decoded(i as u32, &mut tmp)?;
                 dst.copy_from_slice(&tmp[..len]);
             }
         }
         Ok(())
+    }
+
+    /// Forms block `id` (`sb` bytes) from the solved intermediates.
+    fn emit_decoded(&self, id: u32, out: &mut [u8]) -> Result<()> {
+        let sb = self.desc.block_bytes as usize;
+        if self.sym_lanes == 0 {
+            return emit_from_d(&self.graph, self.kern, &self.d, sb, id, out);
+        }
+        let rows = SlotRows { data: &self.slots, sb };
+        let sbc = sym_bytes(self.sym_lanes);
+        let mut cv = [0u8; 64 * 8];
+        emit_from_coef(&self.graph, self.kern, &self.d, sbc, self.sym_lanes, &rows, id, &mut cv[..sbc], out)
     }
 }
