@@ -55,6 +55,7 @@ pub struct Workspace {
     order: Vec<(u32, u32)>,
     inactive: Vec<u32>,
     fbits: Vec<u64>,
+    hcol: Vec<(u64, u64)>,
     resid_rows: Vec<u32>,
     dense: Vec<u64>,
     dense_rhs: Vec<u8>,
@@ -360,39 +361,81 @@ pub fn solve(
         }
     }
 
-    // ---- Heavy rows through buckets.
-    ws.bucket_bits.clear();
-    ws.bucket_bits.resize(nb * uw, 0);
-    for c in 0..n {
-        let tc = &g.pre.tag_coords_3[c * 3..c * 3 + 3];
-        for (axis, &t) in tc.iter().enumerate() {
-            let b = axis * m + t as usize;
-            for (x, y) in ws.bucket_bits[b * uw..b * uw + uw].iter_mut().zip(&ws.fbits[c * uw..c * uw + uw]) {
-                *x ^= *y;
-            }
-        }
-    }
+    // ---- Heavy rows: heavy_a/heavy_b (h x u) = TagA/TagB (h x n) * F (n x u).
+    // Either per column (cost ~ total F weight; wins at small K) or through
+    // the 3m tag buckets (cost ~ n * uw + 3m * h * uw).
     ws.heavy_a.clear();
     ws.heavy_a.resize(h * uw, 0);
     ws.heavy_b.clear();
     ws.heavy_b.resize(h * uw, 0);
-    for b in 0..nb {
-        let t = g.pre.tag_r[b];
-        let bits = &ws.bucket_bits[b * uw..b * uw + uw];
-        let mut ma = t.a;
-        while ma != 0 {
-            let r = ma.trailing_zeros() as usize;
-            ma &= ma - 1;
-            for (x, y) in ws.heavy_a[r * uw..r * uw + uw].iter_mut().zip(bits) {
-                *x ^= *y;
+    let fweight: usize = ws.fbits[..n * uw].iter().map(|x| x.count_ones() as usize).sum();
+    if fweight <= 3 * n * uw + nb * h * uw {
+        // hcol[j] = (A column j, B column j) as h-bit masks, then transpose.
+        ws.hcol.clear();
+        ws.hcol.resize(uw * 64, (0, 0));
+        for c in 0..n {
+            let f = &ws.fbits[c * uw..c * uw + uw];
+            if f.iter().all(|&x| x == 0) {
+                continue;
+            }
+            let tc = &g.pre.tag_coords_3[c * 3..c * 3 + 3];
+            let (t0, t1, t2) = (g.pre.tag_r[tc[0] as usize], g.pre.tag_r[m + tc[1] as usize], g.pre.tag_r[2 * m + tc[2] as usize]);
+            let (ma, mb) = (t0.a ^ t1.a ^ t2.a, t0.b ^ t1.b ^ t2.b);
+            for (w, &fw) in f.iter().enumerate() {
+                let mut bits = fw;
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let e = &mut ws.hcol[w * 64 + j];
+                    e.0 ^= ma;
+                    e.1 ^= mb;
+                }
             }
         }
-        let mut mb = t.b;
-        while mb != 0 {
-            let r = mb.trailing_zeros() as usize;
-            mb &= mb - 1;
-            for (x, y) in ws.heavy_b[r * uw..r * uw + uw].iter_mut().zip(bits) {
-                *x ^= *y;
+        let mut blk = [0u64; 64];
+        for w in 0..uw {
+            for part in 0..2 {
+                for j in 0..64 {
+                    let e = ws.hcol[w * 64 + j];
+                    blk[j] = if part == 0 { e.0 } else { e.1 };
+                }
+                transpose64(&mut blk);
+                let dst = if part == 0 { &mut ws.heavy_a } else { &mut ws.heavy_b };
+                for r in 0..h {
+                    dst[r * uw + w] = blk[r];
+                }
+            }
+        }
+    } else {
+        ws.bucket_bits.clear();
+        ws.bucket_bits.resize(nb * uw, 0);
+        for c in 0..n {
+            let tc = &g.pre.tag_coords_3[c * 3..c * 3 + 3];
+            for (axis, &t) in tc.iter().enumerate() {
+                let b = axis * m + t as usize;
+                for (x, y) in ws.bucket_bits[b * uw..b * uw + uw].iter_mut().zip(&ws.fbits[c * uw..c * uw + uw]) {
+                    *x ^= *y;
+                }
+            }
+        }
+        for b in 0..nb {
+            let t = g.pre.tag_r[b];
+            let bits = &ws.bucket_bits[b * uw..b * uw + uw];
+            let mut ma = t.a;
+            while ma != 0 {
+                let r = ma.trailing_zeros() as usize;
+                ma &= ma - 1;
+                for (x, y) in ws.heavy_a[r * uw..r * uw + uw].iter_mut().zip(bits) {
+                    *x ^= *y;
+                }
+            }
+            let mut mb = t.b;
+            while mb != 0 {
+                let r = mb.trailing_zeros() as usize;
+                mb &= mb - 1;
+                for (x, y) in ws.heavy_b[r * uw..r * uw + uw].iter_mut().zip(bits) {
+                    *x ^= *y;
+                }
             }
         }
     }
@@ -544,4 +587,44 @@ fn peel_value(k: &KernelTable, ws: &Workspace, src: &dyn RowSource, mrx: usize, 
 /// chunks were 10..50% slower); a strip-major tape executor may change this.
 fn chunk_bytes(sb: usize) -> usize {
     sb
+}
+
+/// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit
+/// `i` of row `j`.
+pub(crate) fn transpose64(a: &mut [u64; 64]) {
+    let mut j = 32;
+    let mut m: u64 = 0x0000_0000_FFFF_FFFF;
+    while j != 0 {
+        let mut k = 0;
+        while k < 64 {
+            let t = ((a[k] >> j) ^ a[k + j]) & m;
+            a[k] ^= t << j;
+            a[k + j] ^= t;
+            k = (k + j + 1) & !j;
+        }
+        j >>= 1;
+        m ^= m << j;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn transpose64_matches_naive() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut a = [0u64; 64];
+        for v in a.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *v = x;
+        }
+        let mut t = a;
+        super::transpose64(&mut t);
+        for i in 0..64 {
+            for j in 0..64 {
+                assert_eq!((a[i] >> j) & 1, (t[j] >> i) & 1);
+            }
+        }
+    }
 }
