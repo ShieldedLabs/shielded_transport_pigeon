@@ -393,6 +393,268 @@ impl Decoder {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Pieces: one S = 576 symbol split over several datagrams on a path whose datagram cannot carry it (TU < ~635).
+//
+// First piece: kind byte `((n + 1) << 4) | base` (base 4 or 6, n = 2..=MAX_PIECES pieces, so 0x34..0x96), then the
+// usual PQ kind-4/6 header (L covers header + piece 0 only) and piece 0. Continuation: one kind byte
+// `0xC0 | d` (d = 1..=PIECE_MAX_GAP) meaning "my predecessor piece is the packet with nonce - d", then the piece
+// bytes, then padding. Piece j holds `piece_range(n, B / n, B % n, j)` of the B-byte block. Each piece is the
+// first and only frame of its datagram.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Largest nonce gap a continuation can express (`0xC1..=0xCF`).
+pub const PIECE_MAX_GAP: u64 = 15;
+/// Continuation kind bytes are `PIECE_CONT_KIND | d`.
+pub const PIECE_CONT_KIND: u8 = 0xC0;
+/// Pieces older than this many nonces behind the newest are dropped.
+pub const PIECE_NONCE_WINDOW: u64 = 1024;
+/// A piece never holds more than this (n >= 2 pieces of a 576-byte symbol).
+pub const MAX_PIECE_BYTES: usize = MIN_SYMBOL.div_ceil(2);
+const PQ_HEADER: usize = 20;
+const PQ_SEGMENT_HEADER: usize = 29;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieceKind {
+    First { base: u8, n: usize },
+    Continuation { gap: u64 },
+}
+pub fn first_piece_kind(base: u8, n: usize) -> u8 {
+    debug_assert!(matches!(base, 4 | 6) && (2..=MAX_PIECES).contains(&n));
+    (((n + 1) as u8) << 4) | base
+}
+pub fn continuation_kind(gap: u64) -> Option<u8> {
+    (1..=PIECE_MAX_GAP).contains(&gap).then(|| PIECE_CONT_KIND | gap as u8)
+}
+pub fn piece_kind(kind: u8) -> Option<PieceKind> {
+    let (hi, lo) = (kind >> 4, kind & 0x0f);
+    if hi == PIECE_CONT_KIND >> 4 && lo != 0 {
+        return Some(PieceKind::Continuation { gap: lo as u64 });
+    }
+    let n = (hi as usize).checked_sub(1)?;
+    ((2..=MAX_PIECES).contains(&n) && matches!(lo, 4 | 6)).then_some(PieceKind::First { base: lo, n })
+}
+
+/// `(header bytes, block length B)` of a PQ symbol frame header in `frame` (kind byte ignored, base given).
+/// Pieces are only valid at S = `MIN_SYMBOL`.
+fn header_block(base: u8, frame: &[u8]) -> Option<(usize, usize)> {
+    let id = u32::from_le_bytes(frame.get(11..15)?.try_into().ok()?);
+    let (hdr, unit_len, code) = if base == 4 {
+        (PQ_HEADER, u32::from_le_bytes(frame.get(15..19)?.try_into().ok()?) as usize, *frame.get(19)?)
+    } else {
+        let total = u32::from_le_bytes(frame.get(24..28)?.try_into().ok()?) as usize;
+        (PQ_SEGMENT_HEADER, unit_extent(total, *frame.get(28)? as usize)?.1, *frame.get(15)?)
+    };
+    let s = symbol_from_code(code)?;
+    if s != MIN_SYMBOL {
+        return None;
+    }
+    block_count(unit_len, s)?;
+    Some((hdr, Decoder::block_len(unit_len, s, id)))
+}
+
+/// Sender: splits a complete PQ symbol frame (`[4 or 6][L][header][B bytes]`, nothing after it) for datagrams of
+/// `payload` bytes. `None` when it fits one datagram (n = 1: no change at all) or cannot be split. Returns the
+/// first piece's frame and the continuation pieces' bytes; each continuation goes out as
+/// `[continuation_kind(gap)][bytes]` in a later datagram, `gap` (1..=15) nonces after its predecessor.
+pub fn split_symbol_frame(frame: &[u8], payload: usize) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    if frame.len() <= payload {
+        return None;
+    }
+    let base = frame[0];
+    let (hdr, b) = header_block(base, frame)?;
+    if frame.len() != hdr + b {
+        return None;
+    }
+    let (n, small, extra) = piece_plan(b, payload.checked_sub(hdr)?, payload.checked_sub(1)?)?;
+    if n < 2 {
+        return None;
+    }
+    let data = &frame[hdr..];
+    let (_, len0) = piece_range(n, small, extra, 0);
+    let mut first = frame[..hdr + len0].to_vec();
+    first[0] = first_piece_kind(base, n);
+    first[1..3].copy_from_slice(&((hdr - 3 + len0) as u16).to_le_bytes());
+    let rest = (1..n)
+        .map(|j| {
+            let (start, len) = piece_range(n, small, extra, j);
+            data[start..start + len].to_vec()
+        })
+        .collect();
+    Some((first, rest))
+}
+
+struct HeldPiece {
+    nonce: u64,
+    /// `None` for a first piece.
+    prev: Option<u64>,
+    /// First piece: `(base, n, header bytes, B)`.
+    first: Option<(u8, usize, usize, usize)>,
+    /// First piece: its frame bytes (header + piece 0). Continuation: the datagram after the kind byte,
+    /// at most `MAX_PIECE_BYTES` (the piece and possibly padding; cut once B is known).
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PieceInput {
+    /// The datagram does not start with a piece kind.
+    NotPiece,
+    /// Held, waiting for the rest of its train.
+    Held,
+    /// A train completed: the reassembled symbol frame (`[4 or 6][L][header][B bytes]`).
+    Complete(Vec<u8>),
+    /// Discarded (malformed, duplicate, or a fork).
+    Dropped,
+}
+
+/// Receiver: bounded reassembly of piece trains for one connection. Holds at most `PIECE_SLOTS` pieces of at most
+/// `MAX_PIECE_BYTES + 29` bytes each (`PIECE_STATE_BYTES`, part of the PQ per-connection receive cap); the oldest
+/// is evicted first, and pieces more than `PIECE_NONCE_WINDOW` nonces old are dropped.
+#[derive(Default)]
+pub struct PieceAssembler {
+    held: std::collections::VecDeque<HeldPiece>,
+    newest: u64,
+    pub dropped: u64,
+    pub evicted: u64,
+}
+impl PieceAssembler {
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+    fn find(&self, nonce: u64) -> Option<usize> {
+        self.held.iter().position(|p| p.nonce == nonce)
+    }
+    /// Feeds one authenticated datagram payload received with `nonce`.
+    pub fn push(&mut self, nonce: u64, payload: &[u8]) -> PieceInput {
+        let Some(kind) = payload.first().and_then(|&k| piece_kind(k)) else {
+            return PieceInput::NotPiece;
+        };
+        self.newest = self.newest.max(nonce);
+        let floor = self.newest.saturating_sub(PIECE_NONCE_WINDOW);
+        let before = self.held.len();
+        self.held.retain(|p| p.nonce >= floor);
+        self.evicted += (before - self.held.len()) as u64;
+        if nonce < floor || self.find(nonce).is_some() {
+            self.dropped += 1;
+            return PieceInput::Dropped;
+        }
+        let piece = match kind {
+            PieceKind::First { base, n } => {
+                let Some((hdr, b)) = header_block(base, payload) else {
+                    self.dropped += 1;
+                    return PieceInput::Dropped;
+                };
+                let (len0, ok) = match piece_plan_for(b, n) {
+                    Some((small, extra)) => {
+                        let len0 = piece_range(n, small, extra, 0).1;
+                        let l = u16::from_le_bytes([payload[1], payload[2]]) as usize;
+                        (len0, l == hdr - 3 + len0 && payload.len() >= hdr + len0)
+                    }
+                    None => (0, false),
+                };
+                if !ok {
+                    self.dropped += 1;
+                    return PieceInput::Dropped;
+                }
+                HeldPiece { nonce, prev: None, first: Some((base, n, hdr, b)), bytes: payload[..hdr + len0].to_vec() }
+            }
+            PieceKind::Continuation { gap } => {
+                let Some(prev) = nonce.checked_sub(gap) else {
+                    self.dropped += 1;
+                    return PieceInput::Dropped;
+                };
+                if let Some(sibling) = self.held.iter().position(|p| p.prev == Some(prev)) {
+                    // Fork: two continuations claim one predecessor. Discard the train.
+                    self.discard_train(sibling);
+                    self.dropped += 1;
+                    return PieceInput::Dropped;
+                }
+                let end = payload.len().min(1 + MAX_PIECE_BYTES);
+                HeldPiece { nonce, prev: Some(prev), first: None, bytes: payload[1..end].to_vec() }
+            }
+        };
+        if self.held.len() >= PIECE_SLOTS {
+            self.held.pop_front();
+            self.evicted += 1;
+        }
+        self.held.push_back(piece);
+        self.try_complete(nonce)
+    }
+    /// Removes the piece at `i`, its predecessors back to the first piece, and their descendants.
+    fn discard_train(&mut self, i: usize) {
+        let mut doomed = vec![self.held[i].nonce];
+        let mut prev = self.held[i].prev;
+        for _ in 0..MAX_PIECES {
+            let Some(p) = prev.and_then(|p| self.find(p)) else { break };
+            doomed.push(self.held[p].nonce);
+            prev = self.held[p].prev;
+        }
+        for _ in 0..MAX_PIECES {
+            let more: Vec<u64> = self
+                .held
+                .iter()
+                .filter(|p| p.prev.is_some_and(|pr| doomed.contains(&pr)) && !doomed.contains(&p.nonce))
+                .map(|p| p.nonce)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            doomed.extend(more);
+        }
+        self.held.retain(|p| !doomed.contains(&p.nonce));
+    }
+    fn try_complete(&mut self, nonce: u64) -> PieceInput {
+        // Walk back to the first piece.
+        let mut cur = self.find(nonce).unwrap();
+        for _ in 0..MAX_PIECES {
+            if self.held[cur].first.is_some() {
+                break;
+            }
+            match self.held[cur].prev.and_then(|p| self.find(p)) {
+                Some(p) => cur = p,
+                None => return PieceInput::Held,
+            }
+        }
+        let Some((base, n, hdr, b)) = self.held[cur].first else {
+            return PieceInput::Held;
+        };
+        let (small, extra) = piece_plan_for(b, n).unwrap();
+        let mut chain = vec![cur];
+        while chain.len() < n {
+            let last = self.held[*chain.last().unwrap()].nonce;
+            match self.held.iter().position(|p| p.prev == Some(last)) {
+                Some(next) => chain.push(next),
+                None => return PieceInput::Held,
+            }
+        }
+        let first = &self.held[chain[0]].bytes;
+        let mut frame = Vec::with_capacity(hdr + b);
+        frame.extend_from_slice(&first[..]);
+        frame[0] = base;
+        frame[1..3].copy_from_slice(&((hdr - 3 + b) as u16).to_le_bytes());
+        let mut ok = true;
+        for (j, &i) in chain.iter().enumerate().skip(1) {
+            let len = piece_range(n, small, extra, j).1;
+            match self.held[i].bytes.get(..len) {
+                Some(bytes) => frame.extend_from_slice(bytes),
+                None => ok = false,
+            }
+        }
+        let nonces: Vec<u64> = chain.iter().map(|&i| self.held[i].nonce).collect();
+        self.held.retain(|p| !nonces.contains(&p.nonce));
+        if !ok {
+            self.dropped += 1;
+            return PieceInput::Dropped;
+        }
+        PieceInput::Complete(frame)
+    }
+}
+/// `(base, extra)` of an n-piece split of a B-byte block, if every piece is non-empty and fits `MAX_PIECE_BYTES`.
+fn piece_plan_for(b: usize, n: usize) -> Option<(usize, usize)> {
+    let (small, extra) = (b / n, b % n);
+    (small >= 1 && small + (extra != 0) as usize <= MAX_PIECE_BYTES).then_some((small, extra))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +882,169 @@ mod tests {
     fn round_trip_unit_cap() {
         round_trip(UNIT_CAP, 1408, 50);
         round_trip(UNIT_CAP, MIN_SYMBOL, 0);
+    }
+
+    /// A PQ kind-4 frame for block `id` of a `len`-byte unit at S = 576.
+    fn symbol_frame(len: usize, id: u32) -> Vec<u8> {
+        let b = Decoder::block_len(len, MIN_SYMBOL, id);
+        let mut f = vec![4u8, 0, 0];
+        f[1..3].copy_from_slice(&((17 + b) as u16).to_le_bytes());
+        f.extend_from_slice(&0xABCD_u64.to_le_bytes());
+        f.extend_from_slice(&id.to_le_bytes());
+        f.extend_from_slice(&(len as u32).to_le_bytes());
+        f.push(symbol_code(MIN_SYMBOL).unwrap());
+        f.extend((0..b).map(|i| (i * 7 + id as usize) as u8));
+        f
+    }
+    /// Datagrams `(nonce, payload)` of a train starting at `nonce`, `gap` nonces apart.
+    fn train(frame: &[u8], payload: usize, nonce: u64, gap: u64) -> Vec<(u64, Vec<u8>)> {
+        let (first, rest) = split_symbol_frame(frame, payload).expect("split");
+        assert!(first.len() <= payload);
+        let mut out = vec![(nonce, first)];
+        for (j, piece) in rest.into_iter().enumerate() {
+            let mut d = vec![continuation_kind(gap).unwrap()];
+            d.extend_from_slice(&piece);
+            d.resize(payload, 0xff);
+            out.push((nonce + gap * (j as u64 + 1), d));
+        }
+        out
+    }
+    const TUS: [usize; 2] = [175, 512];
+    const OVERHEAD: usize = 22;
+
+    #[test]
+    fn pieces_round_trip_any_order() {
+        for tu in TUS {
+            let payload = tu - OVERHEAD;
+            for id in [3u32, 8] {
+                let frame = symbol_frame(5000, id);
+                if frame.len() <= payload {
+                    // A short final block that fits one datagram is sent whole.
+                    assert!(split_symbol_frame(&frame, payload).is_none());
+                    continue;
+                }
+                let t = train(&frame, payload, 1000, 1);
+                let b = frame.len() - 20;
+                assert_eq!(t.len(), b.div_ceil(payload - 20), "tu {tu} B {b}");
+                if id == 3 {
+                    assert_eq!(t.len(), if tu == 175 { 5 } else { 2 }, "tu {tu}");
+                }
+                for order in 0..3 {
+                    let mut t = t.clone();
+                    match order {
+                        1 => t.reverse(),
+                        2 => t.rotate_left(1),
+                        _ => {}
+                    }
+                    let mut a = PieceAssembler::default();
+                    let mut got = None;
+                    for (k, (nonce, d)) in t.iter().enumerate() {
+                        match a.push(*nonce, d) {
+                            PieceInput::Complete(f) => {
+                                assert_eq!(k, t.len() - 1);
+                                got = Some(f);
+                            }
+                            PieceInput::Held => assert!(k < t.len() - 1),
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    assert_eq!(got.unwrap(), frame, "tu {tu} id {id} order {order}");
+                    assert_eq!(a.held(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_with_gaps_and_interleaved_datagrams() {
+        let frame = symbol_frame(5000, 2);
+        let mut a = PieceAssembler::default();
+        let t = train(&frame, 175 - OVERHEAD, 50, PIECE_MAX_GAP);
+        let n = t.len();
+        for (k, (nonce, d)) in t.into_iter().enumerate() {
+            // Non-piece datagrams in between are not pieces.
+            assert_eq!(a.push(nonce - 1, &[1, 0, 0]), PieceInput::NotPiece);
+            let r = a.push(nonce, &d);
+            assert_eq!(matches!(r, PieceInput::Complete(_)), k == n - 1);
+        }
+        assert!(continuation_kind(PIECE_MAX_GAP + 1).is_none());
+        assert!(continuation_kind(0).is_none());
+    }
+
+    #[test]
+    fn pieces_loss_duplicate_missing_first_and_fork() {
+        for tu in TUS {
+            let payload = tu - OVERHEAD;
+            let frame = symbol_frame(5000, 1);
+            let t = train(&frame, payload, 100, 1);
+            // Any piece lost: the symbol is lost (never completes).
+            for lost in 0..t.len() {
+                let mut a = PieceAssembler::default();
+                for (k, (nonce, d)) in t.iter().enumerate() {
+                    if k != lost {
+                        assert!(!matches!(a.push(*nonce, d), PieceInput::Complete(_)));
+                    }
+                }
+                assert!(a.held() < t.len());
+            }
+            // A duplicate (same nonce) is dropped and does not disturb the train.
+            let mut a = PieceAssembler::default();
+            assert_eq!(a.push(t[0].0, &t[0].1), PieceInput::Held);
+            assert_eq!(a.push(t[0].0, &t[0].1), PieceInput::Dropped);
+            let mut last = PieceInput::Held;
+            for (nonce, d) in &t[1..] {
+                last = a.push(*nonce, d);
+            }
+            assert_eq!(last, PieceInput::Complete(frame.clone()));
+            // A copy of a continuation under another nonce with the same gap points at another predecessor and
+            // never joins this train; with a gap pointing at the same predecessor it is a fork: train discarded.
+            let mut a = PieceAssembler::default();
+            a.push(t[0].0, &t[0].1);
+            assert_eq!(a.push(t[1].0, &t[1].1), if t.len() == 2 { PieceInput::Complete(frame.clone()) } else { PieceInput::Held });
+            if t.len() > 2 {
+                let mut fork = t[1].1.clone();
+                fork[0] = continuation_kind(2).unwrap();
+                assert_eq!(a.push(t[1].0 + 1, &fork), PieceInput::Dropped);
+                assert_eq!(a.held(), 0, "fork discards the train");
+                for (nonce, d) in &t[2..] {
+                    assert!(!matches!(a.push(*nonce, d), PieceInput::Complete(_)));
+                }
+            }
+            // Missing first piece: continuations are held only within the bound, oldest evicted first.
+            let mut a = PieceAssembler::default();
+            for round in 0..(PIECE_SLOTS as u64 + 10) {
+                let t = train(&frame, payload, 10_000 + round * 20, 1);
+                for (nonce, d) in &t[1..] {
+                    assert!(!matches!(a.push(*nonce, d), PieceInput::Complete(_)));
+                }
+                assert!(a.held() <= PIECE_SLOTS);
+            }
+            assert!(a.evicted > 0);
+            // Malformed first pieces: wrong L, wrong S, n out of range.
+            let mut a = PieceAssembler::default();
+            let mut bad = t[0].1.clone();
+            bad[1] ^= 1;
+            assert_eq!(a.push(1, &bad), PieceInput::Dropped);
+            let mut bad = t[0].1.clone();
+            bad[19] = symbol_code(1152).unwrap();
+            assert_eq!(a.push(2, &bad), PieceInput::Dropped);
+            assert_eq!(piece_kind(0x24), None);
+            assert_eq!(piece_kind(0xA4), None);
+            assert_eq!(piece_kind(0x34), Some(PieceKind::First { base: 4, n: 2 }));
+            assert_eq!(piece_kind(0x96), Some(PieceKind::First { base: 6, n: 8 }));
+            assert_eq!(piece_kind(0xC0), None);
+            assert_eq!(piece_kind(0xFF), None);
+        }
+    }
+
+    #[test]
+    fn no_pieces_when_the_symbol_fits() {
+        // TU 1280 (IPv6 minimum MTU): S = 1216 fits one datagram; nothing is split.
+        let payload = 1280 - OVERHEAD;
+        assert_eq!(symbol_for_room(payload - 20), 1216);
+        let frame = symbol_frame(5000, 1);
+        assert!(split_symbol_frame(&frame, payload).is_none());
+        // TU 635 is the smallest that carries a 576-byte symbol in one kind-6 datagram (22 + 29 + 576 = 627 < 635).
+        assert!(split_symbol_frame(&frame, 635 - OVERHEAD).is_none());
     }
 }
