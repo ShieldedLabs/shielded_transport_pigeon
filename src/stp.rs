@@ -8367,6 +8367,8 @@ pub struct ReassemblySlot {
     completed: bool,
     segment_parts: Option<SegmentParts>,
     segment_extents: Vec<(u32, u32)>,
+    /// The root's units are PQ units (`FecSegment::valid_pq`), set on admission.
+    segment_pq: bool,
     last_segment_ns: u64,
 }
 impl ReassemblySlot {
@@ -8380,6 +8382,7 @@ impl ReassemblySlot {
             completed: false,
             segment_parts: None,
             segment_extents: Vec::new(),
+            segment_pq: false,
             last_segment_ns: 0,
         }
     }
@@ -8466,7 +8469,7 @@ impl ReassemblySlot {
         now_ns: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
     ) -> bool {
-        if !segment.valid(layout.len)
+        if !(if layout.pq { segment.valid_pq(layout.len) } else { segment.valid(layout.len) })
             || segment.total as usize > budget.limit()
             || !valid_fec_symbol(layout, block_id, data_len)
         {
@@ -8483,6 +8486,10 @@ impl ReassemblySlot {
         if self.completed {
             return true;
         }
+        if self.segment_parts.is_some() && self.segment_pq != layout.pq {
+            return false;
+        }
+        self.segment_pq = layout.pq;
         if self.total_len.is_some_and(|n| n != segment.total)
             || (!self.buf.is_empty() && self.segment_parts.is_none())
             || !self.received.is_empty()
@@ -8565,7 +8572,7 @@ impl ReassemblySlot {
         let bound = self.package_id == segment.root
             && !self.completed
             && self.total_len == Some(segment.total)
-            && segment.valid(message.len())
+            && (if self.segment_pq { segment.valid_pq(message.len()) } else { segment.valid(message.len()) })
             && self
                 .segment_extents
                 .binary_search(&(segment.offset, message.len() as u32))
