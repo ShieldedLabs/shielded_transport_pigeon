@@ -1027,9 +1027,10 @@ struct StreamRes {
 fn risk_summary(d: &dyn Fn(&str) -> u64) -> String {
     let roots = d("risk_roots").max(1) as f64;
     format!(
-        "roots={} risk_mean={:.3} p_eff_mean={:.4} pro_per_root={:.2} tail_per_root={:.2} dup_roots={} quiet_roots={} dup_dgrams={}",
+        "roots={} risk_mean={:.3} ratio_mean={:.3} p_eff_mean={:.4} pro_per_root={:.2} tail_per_root={:.2} dup_roots={} quiet_roots={} dup_dgrams={}",
         d("risk_roots"),
         d("risk_sum_ppm") as f64 / 1e6 / roots,
+        d("risk_ratio_sum_ppm") as f64 / 1e6 / roots,
         d("risk_p_eff_sum_ppm") as f64 / 1e6 / roots,
         d("risk_proactive_sum") as f64 / roots,
         d("risk_tail_sum") as f64 / roots,
@@ -1178,6 +1179,8 @@ fn main() {
         let (path, jumbo) = path_for(cond);
         let (s, sizes): (usize, Vec<usize>) =
             if jumbo { (9152, vec![20_000, 65_536]) } else { (1408, vec![4_000, 20_000]) };
+        // --sizes a,b,c overrides the per-condition stream sizes (bytes).
+        let sizes: Vec<usize> = get("--sizes").map_or(sizes, |v| v.split(',').map(|x| x.parse().unwrap()).collect());
         for rep in 0..reps {
             let mut order: Vec<&String> = variants.iter().collect();
             if rep % 2 == 1 {
