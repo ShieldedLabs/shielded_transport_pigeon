@@ -246,7 +246,9 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                      risk_p_eff_sum_ppm={} risk_proactive_sum={} risk_tail_sum={} risk_last_ppm={} \
                      risk_last_ratio_ppm={} risk_last_p_eff_ppm={} risk_last_proactive={} risk_last_tail={} \
                      risk_last_dup={} risk_anchor_upps={} ratchet_upps={} ratchet_rises={} ratchet_resets={} \
-                     ratchet_samples={} ratchet_limited={} dup_datagrams={} dup_bytes={}",
+                     ratchet_samples={} ratchet_limited={} dup_datagrams={} dup_bytes={} \
+                     risk_probe_ns={} risk_floor_ns={} risk_band0_ns={} risk_band1_ns={} risk_band2_ns={} \
+                     risk_band3_ns={} risk_band4_ns={} risk_band5_ns={} risk_band6_ns={}",
                     s.risk_trace.roots,
                     s.risk_trace.slow_roots,
                     s.risk_trace.quiet_roots,
@@ -269,7 +271,16 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.risk_trace.ratchet_samples,
                     s.risk_trace.ratchet_limited_samples,
                     s.dup_datagrams,
-                    s.dup_bytes
+                    s.dup_bytes,
+                    s.risk_trace.probe_ns,
+                    s.risk_trace.floor_ns,
+                    s.risk_trace.ratio_band_ns[0],
+                    s.risk_trace.ratio_band_ns[1],
+                    s.risk_trace.ratio_band_ns[2],
+                    s.risk_trace.ratio_band_ns[3],
+                    s.risk_trace.ratio_band_ns[4],
+                    s.risk_trace.ratio_band_ns[5],
+                    s.risk_trace.ratio_band_ns[6]
                 ) + &format!(
                     " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={} fec_decode_max_slice_ns={} pump_waits={}",
                     p.thread_stats.max_loop_gap_ns,
@@ -1104,6 +1115,13 @@ fn risk_rows(
         rec.put(part, n, &format!("{size}slow_root_frac"), magic, d("risk_slow_roots") / roots);
     }
     rec.put(part, n, &format!("{size}dup_bytes_frac"), magic, d("dup_bytes") / delivered.max(1) as f64);
+    // PQ send-pass time probing vs at the floor, and by rate/anchor band (<=.5 <=.98 <=1 <=1.02 <=1.05 >1.05 none).
+    let t = d("risk_probe_ns") + d("risk_floor_ns");
+    if t > 0.0 {
+        rec.put(part, n, &format!("{size}probe_time_frac"), magic, d("risk_probe_ns") / t);
+        let bands: Vec<String> = (0..7).map(|i| format!("{:.3}", d(&format!("risk_band{i}_ns")) / t)).collect();
+        eprintln!("  {part} {n} {magic} {size}probe_frac={:.3} bands={}", d("risk_probe_ns") / t, bands.join("/"));
+    }
 }
 fn size_tag(len: u64) -> String {
     size_name(len as usize)

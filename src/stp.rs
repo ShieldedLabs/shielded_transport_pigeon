@@ -1477,6 +1477,12 @@ pub struct RiskTraceInfo {
     pub ratchet_resets: u64,
     pub ratchet_samples: u64,
     pub ratchet_limited_samples: u64,
+    /// PQ: send-pass time with risk > 0 (probing) and with risk 0 (repair floor only), ns.
+    pub probe_ns: u64,
+    pub floor_ns: u64,
+    /// PQ: send-pass time by rate_risk / risk_anchor band: <=0.5, <=0.98, <=1.0, <=1.02, <=1.05, >1.05,
+    /// anchor unknown.
+    pub ratio_band_ns: [u64; 7],
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BudgetBaseInfo {

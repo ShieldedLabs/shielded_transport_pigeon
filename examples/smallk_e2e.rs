@@ -232,7 +232,9 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                      risk_p_eff_sum_ppm={} risk_proactive_sum={} risk_tail_sum={} risk_last_ppm={} \
                      risk_last_ratio_ppm={} risk_last_p_eff_ppm={} risk_last_proactive={} risk_last_tail={} \
                      risk_last_dup={} risk_anchor_upps={} ratchet_upps={} ratchet_rises={} ratchet_resets={} \
-                     ratchet_samples={} ratchet_limited={} dup_datagrams={} dup_bytes={}",
+                     ratchet_samples={} ratchet_limited={} dup_datagrams={} dup_bytes={} \
+                     risk_probe_ns={} risk_floor_ns={} risk_band0_ns={} risk_band1_ns={} risk_band2_ns={} \
+                     risk_band3_ns={} risk_band4_ns={} risk_band5_ns={} risk_band6_ns={}",
                     s.risk_trace.roots,
                     s.risk_trace.slow_roots,
                     s.risk_trace.quiet_roots,
@@ -255,7 +257,16 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.risk_trace.ratchet_samples,
                     s.risk_trace.ratchet_limited_samples,
                     s.dup_datagrams,
-                    s.dup_bytes
+                    s.dup_bytes,
+                    s.risk_trace.probe_ns,
+                    s.risk_trace.floor_ns,
+                    s.risk_trace.ratio_band_ns[0],
+                    s.risk_trace.ratio_band_ns[1],
+                    s.risk_trace.ratio_band_ns[2],
+                    s.risk_trace.ratio_band_ns[3],
+                    s.risk_trace.ratio_band_ns[4],
+                    s.risk_trace.ratio_band_ns[5],
+                    s.risk_trace.ratio_band_ns[6]
                 ) + &format!(
                     " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={}",
                     p.thread_stats.max_loop_gap_ns,
@@ -1028,7 +1039,7 @@ struct StreamRes {
 fn risk_summary(d: &dyn Fn(&str) -> u64) -> String {
     let roots = d("risk_roots").max(1) as f64;
     format!(
-        "roots={} risk_mean={:.3} ratio_mean={:.3} p_eff_mean={:.4} pro_per_root={:.2} tail_per_root={:.2} dup_roots={} quiet_roots={} slow_roots={} dup_dgrams={}",
+        "roots={} risk_mean={:.3} ratio_mean={:.3} p_eff_mean={:.4} pro_per_root={:.2} tail_per_root={:.2} dup_roots={} quiet_roots={} slow_roots={} dup_dgrams={} probe_frac={:.3}",
         d("risk_roots"),
         d("risk_sum_ppm") as f64 / 1e6 / roots,
         d("risk_ratio_sum_ppm") as f64 / 1e6 / roots,
@@ -1038,7 +1049,8 @@ fn risk_summary(d: &dyn Fn(&str) -> u64) -> String {
         d("risk_dup_roots"),
         d("risk_quiet_roots"),
         d("risk_slow_roots"),
-        d("dup_datagrams")
+        d("dup_datagrams"),
+        d("risk_probe_ns") as f64 / (d("risk_probe_ns") + d("risk_floor_ns")).max(1) as f64
     )
 }
 impl Run {

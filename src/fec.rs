@@ -1786,6 +1786,8 @@ pub mod target_validation {
         /// send rate including application-limited windows and the allowed rate, both capped to the
         /// planning rate. `None` when backlogged, delay-quieted, or IK. See [`root_send_rate`].
         app: Option<(u64, u64)>,
+        /// Last `risk_rate` call (PQ time accounting).
+        acct_ns: u64,
     }
     /// Sustained lossless delivery a PQ connection must show before the risk anchor rises to it
     /// (PROTOCOL.md, "Design loss and risk", "Risk anchor ratchet"): `N_SUSTAIN` smoothed RTTs of
@@ -2018,6 +2020,26 @@ pub mod target_validation {
         s.trace.risk_anchor_upps = risk_anchor(&s);
         s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
+        if s.pq {
+            // Time at the floor vs probing, and in rate/anchor bands, for traces. Gaps are capped at 100 ms.
+            let now = risk_now_ns();
+            let dt = if s.acct_ns == 0 { 0 } else { now.saturating_sub(s.acct_ns).min(100_000_000) };
+            s.acct_ns = now;
+            let anchor = risk_anchor(&s);
+            let raw = raw_risk(*s, RISK_CONFIG);
+            if raw > 0. {
+                s.trace.probe_ns += dt;
+            } else {
+                s.trace.floor_ns += dt;
+            }
+            let band = if s.anchor == 0 || anchor == 0 {
+                6
+            } else {
+                let x = s.rate as f64 / anchor as f64;
+                [0.5, 0.98, 1.0, 1.02, 1.05, 1.1].iter().position(|&b| x <= b).unwrap_or(5)
+            };
+            s.trace.ratio_band_ns[band] += dt;
+        }
     }
     /// A closed ACK-backed delivery window of a PQ connection: `rate` over `span_ns`, `limited` when the
     /// sender was not data-active during it.
@@ -2306,6 +2328,11 @@ pub mod target_validation {
         let own = packets * UNIT_NS / h_ns;
         (u128::from(recent) + own).min(u128::from(allowed)) as u64
     }
+    /// PQ probing ramp: the sender is probing when rate_risk exceeds the risk anchor by more than pacing and
+    /// measurement jitter. At or below `PQ_PROBE_LO` x anchor (steady at the link rate, recovering after a
+    /// cut, application-limited) cc = 0; at `PQ_PROBE_HI` x and above (startup, growth past the anchor) cc = 1.
+    pub(crate) const PQ_PROBE_LO: f64 = 1.02;
+    pub(crate) const PQ_PROBE_HI: f64 = 1.05;
     fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
         let anchor = risk_anchor(&s);
         let ratio = if anchor == 0 {
@@ -2316,6 +2343,8 @@ pub mod target_validation {
         let ramp = |x: f64, lo: f64, hi: f64| ((x - lo) / (hi - lo)).clamp(0., 1.);
         let cc = if s.anchor == 0 {
             1.
+        } else if s.pq {
+            ramp(ratio, PQ_PROBE_LO, PQ_PROBE_HI)
         } else {
             ramp(ratio, c.lo, c.hi)
         };
@@ -2486,7 +2515,7 @@ pub mod target_validation {
             .ceil()
             .min(k as f64) as u32;
         let tail_draw = draw(mix_draw ^ 0x5441494c5f525356);
-        let reserve = if pq && root_slow {
+        let reserve = if pq && (root_slow || pq_floor_only(&a)) {
             0
         } else if kt == 0 {
             0
@@ -2635,9 +2664,6 @@ pub mod target_validation {
         a: RiskAdmission,
         pq: bool,
     ) -> Result<Plan, String> {
-        if pq && a.slow {
-            return slow_plan(k, mix_draw);
-        }
         if risk_config().is_none() && rand_enabled() {
             return plan_with_loss(k, selector, profile, mix_draw, Some((a.p_eff, None)), pq);
         }
@@ -2661,13 +2687,14 @@ pub mod target_validation {
             pq,
         )
     }
-    /// The plan of a slow PQ root ([`RiskAdmission::slow`]): the repair floor alone.
-    fn slow_plan(k: u32, mix_draw: u64) -> Result<Plan, String> {
-        if k == 0 || k > PQ_MAX_PLAN_K {
-            return Err("unsupported frozen target K/selector".into());
-        }
-        let r = pq_floor_repairs(k);
-        Ok(Plan { k, proactive: r, lower: r, upper: r, upper_probability: 1., mix_threshold: u64::MAX, mix_draw })
+    /// A PQ admission that is not probing: risk 0 at the loss floor. Its units plan the repair floor alone
+    /// and its tail no reserve (PROTOCOL.md, "Design loss and risk", PQ part).
+    pub(crate) fn pq_floor_only(a: &RiskAdmission) -> bool {
+        a.risk == 0. && a.p_eff <= tv_override().map_or(0.005, |o| o.0)
+    }
+    /// The derived draw resolving a unit's fractional floor.
+    fn floor_draw(root_draw: u64, unit_offset: u32) -> u64 {
+        draw(root_draw ^ 0x464c_4f4f_525f_5251 ^ u64::from(unit_offset))
     }
     fn validate_unit_extent(offset: u32, len: u32, total: u32) -> Result<(), String> {
         if len == 0 || total == 0 || offset.checked_add(len).is_none_or(|end| end > total) {
@@ -2675,6 +2702,7 @@ pub mod target_validation {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_at_unit_admission(
         k: u32,
         selector: u32,
@@ -2687,9 +2715,32 @@ pub mod target_validation {
         pq: bool,
     ) -> Result<Plan, String> {
         validate_unit_extent(unit_offset, unit_len, root_total)?;
-        if pq && a.slow {
-            return slow_plan(k, root_draw);
+        if !pq {
+            return plan_at_unit_body(k, selector, profile, root_draw, a, unit_offset, unit_len, root_total, false);
         }
+        // PQ: the repair floor, alone when not probing, else under the risk plan (PROTOCOL.md, "PQ repair floor").
+        if k == 0 || k > PQ_MAX_PLAN_K {
+            return Err("unsupported frozen target K/selector".into());
+        }
+        let f = pq_floor_repairs(k, unit_offset, unit_len, floor_draw(root_draw, unit_offset));
+        if pq_floor_only(&a) {
+            return Ok(Plan { k, proactive: f, lower: f, upper: f, upper_probability: 1., mix_threshold: u64::MAX, mix_draw: root_draw });
+        }
+        let plan = plan_at_unit_body(k, selector, profile, root_draw, a, unit_offset, unit_len, root_total, true)?;
+        Ok(pq_repair_floor(plan, f))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn plan_at_unit_body(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        root_draw: u64,
+        a: RiskAdmission,
+        unit_offset: u32,
+        unit_len: u32,
+        root_total: u32,
+        pq: bool,
+    ) -> Result<Plan, String> {
         if unit_len == root_total {
             return plan_at_admission(k, selector, profile, root_draw, a, pq);
         }
@@ -2816,16 +2867,28 @@ pub mod target_validation {
             return Ok(plan);
         }
         let (floor, _, _) = policy_parameters(profile, tv_override())?;
-        Ok(pq_repair_floor(pq_pocket_plan(plan, loss.map_or(floor, |l| l.0), floor)))
+        Ok(pq_pocket_plan(plan, loss.map_or(floor, |l| l.0), floor))
     }
-    /// PQ repair floor (PROTOCOL.md, "PQ repair floor"): every PQ plan of K >= 2 sources carries at least
-    /// `max(1, ceil(K / 100))` proactive repairs. A direct repair floor, not a design-loss floor. It is not
-    /// applied to the tail reserve, which the root's own floor repairs already cover.
-    pub(crate) fn pq_floor_repairs(k: u32) -> u32 {
-        if k < 2 { 0 } else { k.div_ceil(100).max(1) }
+    /// The PQ repair floor's free bytes: the first 50 KiB (51,200 bytes) of a root carry no floor repair.
+    pub(crate) const PQ_FLOOR_FREE_BYTES: u64 = 51_200;
+    /// PQ repair floor (PROTOCOL.md, "PQ repair floor"): a unit of `k >= 2` sources covering root bytes
+    /// `[offset, offset + len)` carries `E = 0.01 x (its bytes past the root's first 50 KiB) / S` repairs in
+    /// expectation, `S = len / k` its symbol size, i.e. `E = excess k / (100 len)` exactly in integers; the
+    /// fractional part is resolved by the deterministic draw `d` (`floor(E) + [d / 2^64 < frac(E)]`).
+    /// A direct repair floor, not a design-loss floor; the tail reserve gets none of its own.
+    pub(crate) fn pq_floor_repairs(k: u32, offset: u32, len: u32, d: u64) -> u32 {
+        if k < 2 || len == 0 {
+            return 0;
+        }
+        let (start, end) = (u64::from(offset), u64::from(offset) + u64::from(len));
+        let excess = end.saturating_sub(start.max(PQ_FLOOR_FREE_BYTES));
+        let num = u128::from(excess) * u128::from(k);
+        let den = 100 * u128::from(len);
+        let (whole, rem) = (num / den, num % den);
+        (whole + u128::from(u128::from(d) * den < rem << 64)) as u32
     }
-    pub(crate) fn pq_repair_floor(plan: Plan) -> Plan {
-        let f = pq_floor_repairs(plan.k);
+    /// `max(plan, f)`: lower, upper and the drawn count raised to the floor `f`.
+    pub(crate) fn pq_repair_floor(plan: Plan, f: u32) -> Plan {
         if plan.lower >= f {
             return plan;
         }
@@ -3366,12 +3429,12 @@ pub mod target_validation {
             let st = state(1500, 10_000, Some((1500, 40_000)));
             let a = risk_admission(&st, 3);
             assert!(a.slow && a.risk == 0., "{a:?}");
+            // Not probing: the repair floor alone, 0 below 50 KiB.
             let plan = plan_at_unit_admission(3, 2, CONFIG.0, 1, a, 0, 4000, 4000, true).unwrap();
-            assert_eq!((plan.proactive, plan.lower, plan.upper), (1, 1, 1));
-            for (k, r) in [(2, 1), (100, 1), (101, 2), (1834, 19), (60_000, 600)] {
-                let plan = plan_at_admission(k, 2, CONFIG.0, 1, a, true).unwrap();
-                assert_eq!((plan.proactive, plan.lower, plan.upper), (r, r, r), "k={k}");
-            }
+            assert_eq!((plan.proactive, plan.lower, plan.upper), (0, 0, 0));
+            // 1 MiB at S = 1408 (K = 745): E = 0.01 x (1048576 - 51200) x 745 / 1048576 = 7.086.
+            let plan = plan_at_unit_admission(745, 2, CONFIG.0, 1, a, 0, 1 << 20, 1 << 20, true).unwrap();
+            assert!(plan.lower == plan.upper && (7..=8).contains(&plan.proactive), "{plan:?}");
             // Not slow at or above half the anchor (risk 0 there still plans the floor rule).
             let a = risk_admission(&state(6000, 10_000, Some((6000, 40_000))), 3);
             assert!(!a.slow && a.risk == 0., "{a:?}");
@@ -3405,6 +3468,45 @@ pub mod target_validation {
             }
         }
         #[test]
+        fn smallrisk_floor_repairs() {
+            // E = 0.01 x max(0, B - 51200) / S, S = len / k; the draw resolves the fraction.
+            assert_eq!(pq_floor_repairs(3, 0, 4000, 0), 0);
+            assert_eq!(pq_floor_repairs(37, 0, 51_200, 0), 0);
+            assert_eq!(pq_floor_repairs(1, 0, 1 << 20, 0), 0, "K = 1 has no floor");
+            // 100 KiB root, k = 73: E = 51200 x 73 / 10240000 = 0.365.
+            assert_eq!(pq_floor_repairs(73, 0, 102_400, 0), 1);
+            assert_eq!(pq_floor_repairs(73, 0, 102_400, u64::MAX), 0);
+            let n = 4000u64;
+            let ones: u64 = (0..n).map(|i| u64::from(pq_floor_repairs(73, 0, 102_400, draw(i)))).sum();
+            assert!((ones as f64 / n as f64 - 0.365).abs() < 0.03, "{ones}");
+            // Second unit of a root: all its bytes count. 32 MiB unit, S = 9152 (k = 3667): E = 36.67.
+            let u = 32 << 20;
+            assert!((36..=37).contains(&pq_floor_repairs(3667, u, u, 5)));
+            // First unit carries the 50 KiB offset: E = (33554432 - 51200) x 3667 / (100 x 33554432) = 36.61.
+            assert!((36..=37).contains(&pq_floor_repairs(3667, 0, u, 5)));
+        }
+        #[test]
+        fn smallrisk_pq_probe_ramp() {
+            // At the anchor (steady at the link rate): PQ 0, IK 0.5.
+            for (pq, want) in [(true, 0.), (false, 0.5)] {
+                let st = RiskState::default();
+                risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, pq, None);
+                let raw = raw_risk(*st.0.lock().unwrap(), RISK_CONFIG);
+                assert!((raw - want).abs() < 1e-9, "pq={pq} {raw}");
+            }
+            // Recovering after a cut (below the anchor): 0. Growth 3.5% past it: halfway. 5% past: 1.
+            for (rate, want) in [(7_000, 0.), (10_350, 0.5), (10_500, 1.)] {
+                let st = RiskState::default();
+                risk_rate(&st, rate * PPS, 10_000 * PPS, 'C', SRTT, true, None);
+                let raw = raw_risk(*st.0.lock().unwrap(), RISK_CONFIG);
+                assert!((raw - want).abs() < 1e-6, "rate={rate} {raw}");
+            }
+            // Startup (no anchor yet): 1.
+            let st = RiskState::default();
+            risk_rate(&st, 10_000 * PPS, 0, 'S', SRTT, true, None);
+            assert_eq!(raw_risk(*st.0.lock().unwrap(), RISK_CONFIG), 1.);
+        }
+        #[test]
         fn smallrisk_pocket_plan_small_k() {
             let floor = POLICY.0;
             for k in 2..=POCKET_SMALL_K {
@@ -3413,9 +3515,8 @@ pub mod target_validation {
                     let plan = plan_at_admission(k, 2, CONFIG.0, draw(k as u64), a, true).unwrap();
                     assert_eq!((plan.proactive, plan.lower, plan.upper), (1, 1, 1), "k={k} p={p}");
                 }
-                // At the loss floor the pocket rule plans 0; the repair floor keeps 1.
                 let a = RiskAdmission { p_eff: floor, ..Default::default() };
-                assert_eq!(plan_at_admission(k, 2, CONFIG.0, 7, a, true).unwrap().upper, 1, "k={k}");
+                assert_eq!(plan_at_admission(k, 2, CONFIG.0, 7, a, true).unwrap().upper, 0, "k={k}");
             }
             // K = 1 and IK are unchanged.
             let a = RiskAdmission { p_eff: 0.1, ..Default::default() };
@@ -3437,12 +3538,11 @@ pub mod target_validation {
                         assert!(plan.upper >= prev_k && plan.upper >= prev_p[i], "k={k} p={p} {plan:?}");
                         prev_k = plan.upper;
                         prev_p[i] = plan.upper;
-                        assert!(plan.lower >= pq_floor_repairs(k), "k={k} p={p}");
                         if k > POCKET_SMALL_K {
-                            assert!(plan.upper <= eps.upper.max(pq_floor_repairs(k)), "k={k} p={p}");
+                            assert!(plan.upper <= eps.upper, "never above the epsilon rule: k={k} p={p}");
                         }
                         if k >= POCKET_BLEND_K {
-                            assert_eq!(plan, pq_repair_floor(eps), "k={k} p={p}");
+                            assert_eq!(plan, eps, "k={k} p={p}");
                         }
                     }
                 }
