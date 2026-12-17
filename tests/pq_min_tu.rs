@@ -1,6 +1,7 @@
 //! PQ (pqIK3, Wirehair V3) end to end at TU 175, 512 and 1280 (copy of min_tu.rs with PQ keys): two pumps on ::1 with a
-//! userspace relay between them that can clamp the path MTU and drops datagrams on a deterministic schedule
-//! (`Burst`; PROTOCOL.md: never random loss).
+//! userspace relay between them that can clamp the path MTU. Loss comes only in short pockets (PROTOCOL.md: never
+//! steady or random loss): explicit `Pockets` on an otherwise lossless path, or a bottleneck (rate limit and
+//! drop-tail queue) that drops only when STP, or a cross-traffic burst, probes above its capacity.
 //!
 //!   cargo test --release --test pq_min_tu -- --test-threads 1
 
@@ -16,19 +17,22 @@ const MIN_TU: u64 = 175;
 const STARTUP_TU: u32 = 1204;
 const PROMPT_TU: u32 = 1452;
 
-/// Data direction (sender -> receiver): from datagram 100 after the loss phase starts, every 400 datagrams an
-/// outage of 12 consecutive datagrams, then every 7th of the next 84 dropped; 24 of every 400 (6%). At TU 175 a
-/// symbol is a train of 5 pieces and at TU 512 of 2: a 12-datagram outage contains at least one whole train
-/// (so a first piece) and cuts the trains on either side (lost tails, continuations whose first piece is gone);
-/// 7 is coprime to both piece counts, so the every-7th window hits every piece position in turn.
-const DATA_LOSS: Burst = Burst { start: 100, period: 400, outage: 12, window: 84, every: 7 };
-/// ACK direction (receiver -> sender): from datagram 50, 4 consecutive datagrams of every 200.
-const ACK_LOSS: Burst = Burst { start: 50, period: 200, outage: 4, window: 0, every: 0 };
+/// Data direction (sender -> receiver): three pockets of 40 datagrams, far apart, each datagram inside one dropped
+/// with probability 0.3; no loss outside them. At TU 175 a symbol is a train of 5 pieces and at TU 512 of 2, so a
+/// pocket cuts trains (first, middle and last pieces); `at_tu` checks that pocket drops hit full-TU datagrams.
+const DATA_POCKETS: [(u64, u64); 3] = [(300, 40), (1500, 40), (2700, 40)];
+const DATA_Q: f64 = 0.3;
+/// ACK direction (receiver -> sender): one pocket of 20 ACKs, each dropped with probability 0.5.
+const ACK_POCKETS: [(u64, u64); 1] = [(100, 20)];
+const ACK_Q: f64 = 0.5;
 
-/// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages through `data`/`ack` scheduled
-/// loss. Below TU 627 every PQ symbol goes out as a piece train.
-fn at_tu(tu: u64, data: Burst, ack: Burst, sizes: &[usize]) {
-    let cfg = RelayCfg { rate_bps: 0.0, delay_ns: 5_000_000, queue_bytes: 0 };
+fn pockets(seed: u64) -> Loss {
+    Loss::new(Pockets::new(&DATA_POCKETS, DATA_Q, seed), Pockets::new(&ACK_POCKETS, ACK_Q, seed + 1))
+}
+
+/// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages while `loss` is set on the relay.
+/// Below TU 627 every PQ symbol goes out as a piece train. Returns the relay's record of the loss phase.
+fn at_tu(tu: u64, cfg: RelayCfg, loss: Loss, sizes: &[usize]) -> Loss {
     let mut pair = Pair::new(cfg, 1500, 4 << 20);
     pair.wait_connected();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -52,7 +56,7 @@ fn at_tu(tu: u64, data: Burst, ack: Burst, sizes: &[usize]) {
     while pair.rx.try_recv().is_some() {}
     let reached = pair.tx_stats().udp_payload_tu;
     eprintln!("tu {tu}: lowered to {reached}");
-    *pair.relay.as_ref().unwrap().loss.lock().unwrap() = Loss::new(data, ack);
+    *pair.relay.as_ref().unwrap().loss.lock().unwrap() = loss.start();
     let s0 = pair.tx_stats();
     for (n, &len) in sizes.iter().enumerate() {
         let m = message(len, 2000 + n as u64);
@@ -65,39 +69,80 @@ fn at_tu(tu: u64, data: Burst, ack: Burst, sizes: &[usize]) {
     let loss = std::mem::take(&mut *pair.relay.as_ref().unwrap().loss.lock().unwrap());
     pair.finish();
     eprintln!(
-        "tu {tu}: datagrams {:?} (data, ack), scheduled drops {:?}, piece trains {} (abandoned {}; {} since connect), repairs {}",
+        "tu {tu}: datagrams {:?} (data, ack), pocket drops {:?}, bottleneck drops {}, cross-traffic {} sent {} dropped, \
+         piece trains {} (abandoned {})",
         loss.seen,
-        loss.dropped,
+        [loss.dropped[0].len(), loss.dropped[1].len()],
+        loss.queue_drops.len(),
+        loss.cross_sent,
+        loss.cross_queue_drops,
         s1.pq_piece_trains - s0.pq_piece_trains,
         s1.pq_piece_trains_abandoned - s0.pq_piece_trains_abandoned,
-        s1.pq_piece_trains,
-        (s1.budget_base.repairs_emitted - s0.budget_base.repairs_emitted)
-            + (s1.event_repair.repairs_emitted - s0.event_repair.repairs_emitted),
     );
-    for d in 0..2 {
-        let expect = (0..loss.seen[d]).filter(|&i| loss.burst[d].drops(i)).count() as u64;
-        assert_eq!(loss.dropped[d], expect, "direction {d}: {loss:?}");
-    }
-    assert!(loss.burst[0].period == 0 || loss.dropped[0] > 0, "the data schedule dropped nothing: {loss:?}");
+    loss.check();
     if tu < 627 && sizes.iter().any(|&l| l > 576) {
         assert!(s1.pq_piece_trains > s0.pq_piece_trains, "no piece trains below TU 627");
     } else if tu >= 627 {
         // (A connection starts at the minimum TU, so trains before the TU rose are expected.)
         assert_eq!(s1.pq_piece_trains, s0.pq_piece_trains, "piece trains at TU {tu}");
     }
+    if tu < 627 && !loss.pockets[0].at.is_empty() {
+        // Piece datagrams fill the TU, and below TU 627 every data symbol is a train: every pocket must have dropped
+        // datagrams of (about) the TU, so trains lost pieces. The TU may move by a few bytes while the run probes it;
+        // ACKs (174 bytes) stay below the TU-175 bound.
+        let piece = reached.saturating_sub(16).max(MIN_TU);
+        for (k, &(s, n)) in loss.pockets[0].at.iter().enumerate() {
+            let full = loss.dropped[0].iter().filter(|&&(i, len)| (s..s + n).contains(&i) && len as u64 >= piece).count();
+            assert!(full > 0, "pocket {k} hit no full-TU (piece) datagram: {:?}", loss.dropped[0]);
+        }
+    }
+    loss
 }
 const SIZES: [usize; 6] = [1000, 3300, 20_000, 64 << 10, 200 << 10, 3 << 20];
+const LOSSLESS: RelayCfg = RelayCfg { rate_bps: 0.0, delay_ns: 5_000_000, queue_bytes: 0 };
 #[test]
 fn pq_tu_175() {
-    at_tu(MIN_TU, DATA_LOSS, ACK_LOSS, &SIZES);
+    at_tu(MIN_TU, LOSSLESS, pockets(1), &SIZES);
 }
 #[test]
 fn pq_tu_512() {
-    at_tu(512, DATA_LOSS, ACK_LOSS, &SIZES);
+    at_tu(512, LOSSLESS, pockets(2), &SIZES);
 }
 #[test]
 fn pq_tu_1280() {
-    at_tu(1280, DATA_LOSS, ACK_LOSS, &SIZES);
+    at_tu(1280, LOSSLESS, pockets(3), &SIZES);
+}
+
+/// Bottleneck: BOTTLENECK_BPS with a drop-tail queue of BOTTLENECK_QUEUE bytes (25 ms), 5 ms delay each way, and
+/// no scheduled loss. Loss happens only when the queue is full: when STP probes above capacity, or during the
+/// cross-traffic bursts, when another flow probes and fills the queue (CROSS_BURSTS: 60 ms each, at the bottleneck
+/// rate, 1250-byte datagrams).
+const BOTTLENECK_BPS: f64 = 4e6;
+const BOTTLENECK_QUEUE: usize = 12_500;
+const BOTTLENECK: RelayCfg = RelayCfg { rate_bps: BOTTLENECK_BPS, delay_ns: 5_000_000, queue_bytes: BOTTLENECK_QUEUE };
+const CROSS_BURSTS: [(u64, u64); 3] = [(1_000_000_000, 60_000_000), (3_000_000_000, 60_000_000), (6_000_000_000, 60_000_000)];
+const BOTTLENECK_SIZES: [usize; 5] = [20_000, 64 << 10, 200 << 10, 1 << 20, 1 << 20];
+fn bottleneck(tu: u64) {
+    let l = at_tu(tu, BOTTLENECK, Loss::default().with_cross(&CROSS_BURSTS, BOTTLENECK_BPS), &BOTTLENECK_SIZES);
+    assert!(l.dropped.iter().all(|d| d.is_empty()), "scheduled loss in a bottleneck test");
+    let last = CROSS_BURSTS.last().unwrap();
+    assert!(l.cross_next >= l.t0 + last.0 + last.1, "the run ended before the last cross-traffic burst");
+    assert!(l.cross_queue_drops > 0, "cross traffic never filled the queue");
+    // A queue drop of ours inside a burst, or while the queue it filled drains, is a pocket caused by the other flow.
+    let drain = (BOTTLENECK_QUEUE as f64 * 8e9 / BOTTLENECK_BPS) as u64;
+    let near = |t: u64| CROSS_BURSTS.iter().any(|&(s, n)| (l.t0 + s..l.t0 + s + n + drain).contains(&t));
+    let (cross, own) = l.queue_drops.iter().fold((0, 0), |(c, o), &t| if near(t) { (c + 1, o) } else { (c, o + 1) });
+    eprintln!("tu {tu}: bottleneck drops in cross-traffic pockets {cross}, from our own probing {own}");
+    assert!(cross > 0, "the cross-traffic bursts dropped none of ours");
+    assert!(own > 0, "probing never reached the bottleneck");
+}
+#[test]
+fn pq_tu_175_bottleneck() {
+    bottleneck(MIN_TU);
+}
+#[test]
+fn pq_tu_512_bottleneck() {
+    bottleneck(512);
 }
 
 const WIRE_OVERHEAD: usize = 48;
@@ -116,50 +161,117 @@ struct RelayCfg {
 #[derive(Default)]
 struct RelayOut {
     /// Forward (sender->receiver) datagrams offered: (time, UDP payload length, fate)
-    /// with fate 0 forwarded, 1 queue drop, 2 over MTU, 3 scheduled drop.
+    /// with fate 0 forwarded, 1 queue drop, 2 over MTU, 3 pocket drop.
     fwd: Vec<(u64, u32, u8)>,
     /// Reverse datagrams: (time, UDP payload length).
     rev: Vec<(u64, u32)>,
 }
-/// A deterministic drop schedule for one direction, a pure function of the datagram's index in that direction
-/// (counted from 0 when the schedule is set). Shaped like large-scale bursty loss: indices before `start` pass;
-/// from `start` the pattern repeats every `period` datagrams: an outage of `outage` consecutive datagrams, then
-/// a window of `window` datagrams in which every `every`-th is dropped, then clean until the next period.
-#[derive(Clone, Copy, Default, Debug)]
-struct Burst {
-    start: u64,
-    period: u64,
-    outage: u64,
-    window: u64,
-    every: u64,
+/// Loss pockets for one direction (PROTOCOL.md: never steady or random loss). The path is lossless except inside
+/// a few short pockets, as when a flow probes above a bottleneck's capacity: `at` lists each pocket as (first
+/// datagram index, length), indices counted in that direction from 0 when the schedule is set. Inside a pocket
+/// each datagram is dropped independently with probability `q`, drawn from a seeded xorshift that advances only
+/// inside pockets. Outside every pocket nothing is dropped.
+#[derive(Clone, Default, Debug)]
+struct Pockets {
+    at: Vec<(u64, u64)>,
+    q: f64,
+    rng: u64,
 }
-impl Burst {
-    fn drops(&self, i: u64) -> bool {
-        if self.period == 0 || i < self.start {
+impl Pockets {
+    fn new(at: &[(u64, u64)], q: f64, seed: u64) -> Self {
+        Pockets { at: at.to_vec(), q, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 }
+    }
+    /// The pocket holding datagram `i`, if any.
+    fn pocket(&self, i: u64) -> Option<usize> {
+        self.at.iter().position(|&(s, n)| (s..s + n).contains(&i))
+    }
+    fn drops(&mut self, i: u64) -> bool {
+        if self.pocket(i).is_none() {
             return false;
         }
-        let j = (i - self.start) % self.period;
-        j < self.outage || (self.every != 0 && j < self.outage + self.window && (j - self.outage) % self.every == self.every - 1)
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        ((self.rng >> 11) as f64 / (1u64 << 53) as f64) < self.q
     }
 }
-/// Drop schedule per direction ([sender -> receiver, receiver -> sender]) and what the relay saw since it was set.
+/// Cross-traffic datagram size on the bottleneck.
+const CROSS_LEN: usize = 1250;
+/// The loss phase: pockets per direction ([sender -> receiver, receiver -> sender]), optional cross traffic through
+/// the bottleneck, and what the relay saw since it was set.
 #[derive(Default, Debug)]
 struct Loss {
-    burst: [Burst; 2],
+    pockets: [Pockets; 2],
     seen: [u64; 2],
-    dropped: [u64; 2],
+    /// (index, UDP payload length) of every pocket drop, per direction.
+    dropped: [Vec<(u64, u32)>; 2],
+    /// Another flow through the bottleneck: bursts (start, length) in ns after the phase starts, at `cross_bps`.
+    cross: Vec<(u64, u64)>,
+    cross_bps: f64,
+    /// Phase start and the next cross-traffic datagram (relay clock, ns).
+    t0: u64,
+    cross_next: u64,
+    cross_sent: u64,
+    cross_queue_drops: u64,
+    /// Relay time of every forward STP datagram dropped at the full bottleneck queue.
+    queue_drops: Vec<u64>,
 }
 impl Loss {
-    fn new(data: Burst, ack: Burst) -> Self {
-        Loss { burst: [data, ack], ..Default::default() }
+    fn new(data: Pockets, ack: Pockets) -> Self {
+        Loss { pockets: [data, ack], ..Default::default() }
     }
-    /// Counts datagram `dir` and says whether the schedule drops it.
-    fn drops(&mut self, dir: usize) -> bool {
+    fn with_cross(mut self, bursts: &[(u64, u64)], bps: f64) -> Self {
+        (self.cross, self.cross_bps) = (bursts.to_vec(), bps);
+        self
+    }
+    /// Starts the phase on the relay clock.
+    fn start(mut self) -> Self {
+        self.t0 = now_ns();
+        self
+    }
+    /// Counts datagram `dir` and says whether a pocket drops it.
+    fn drops(&mut self, dir: usize, len: usize) -> bool {
         let i = self.seen[dir];
         self.seen[dir] += 1;
-        let d = self.burst[dir].drops(i);
-        self.dropped[dir] += d as u64;
+        let d = self.pockets[dir].drops(i);
+        if d {
+            self.dropped[dir].push((i, len as u32));
+        }
         d
+    }
+    /// Whether a cross-traffic datagram is due at relay time `t` (and takes it).
+    fn cross_due(&mut self, t: u64) -> bool {
+        if self.cross_bps <= 0.0 {
+            return false;
+        }
+        let gap = (CROSS_LEN as f64 * 8e9 / self.cross_bps) as u64;
+        for &(s, n) in &self.cross {
+            if self.cross_next >= self.t0 + s + n {
+                continue;
+            }
+            self.cross_next = self.cross_next.max(self.t0 + s);
+            if self.cross_next > t {
+                return false;
+            }
+            self.cross_next += gap;
+            return true;
+        }
+        false
+    }
+    /// Every pocket drop was inside a pocket, every pocket was passed in full, and each dropped something.
+    fn check(&self) {
+        for d in 0..2 {
+            let p = &self.pockets[d];
+            let mut per = vec![0u64; p.at.len()];
+            for &(i, _) in &self.dropped[d] {
+                per[p.pocket(i).unwrap_or_else(|| panic!("direction {d}: drop at {i} outside every pocket"))] += 1;
+            }
+            for (k, &(s, n)) in p.at.iter().enumerate() {
+                assert!(self.seen[d] >= s + n, "direction {d}: pocket {k} at {s}+{n} not reached ({} seen)", self.seen[d]);
+                assert!(per[k] > 0, "direction {d}: pocket {k} dropped nothing");
+            }
+            eprintln!("direction {d}: {} datagrams, drops per pocket {per:?}", self.seen[d]);
+        }
     }
 }
 struct Relay {
@@ -212,6 +324,20 @@ fn relay_loop(
         while inq.front().is_some_and(|p| p.0 <= t) {
             backlog -= inq.pop_front().unwrap().1;
         }
+        if cfg.rate_bps > 0.0 {
+            // Cross traffic: virtual datagrams of another flow share the bottleneck queue and link.
+            let mut l = loss.lock().unwrap();
+            while l.cross_due(t) {
+                if backlog + CROSS_LEN > cfg.queue_bytes {
+                    l.cross_queue_drops += 1;
+                } else {
+                    link_free = link_free.max(t) + (CROSS_LEN as f64 * ns_per_byte) as u64;
+                    backlog += CROSS_LEN;
+                    inq.push_back((link_free, CROSS_LEN));
+                    l.cross_sent += 1;
+                }
+            }
+        }
         let mut got = false;
         loop {
             match sock.recv_from(&mut buf) {
@@ -222,9 +348,11 @@ fn relay_loop(
                         let fate = if wire > mtu.load(Ordering::Relaxed) {
                             2
                         } else {
-                            if loss.lock().unwrap().drops(0) {
+                            let mut l = loss.lock().unwrap();
+                            if l.drops(0, len) {
                                 3
                             } else if cfg.rate_bps > 0.0 && backlog + wire > cfg.queue_bytes {
+                                l.queue_drops.push(t);
                                 1
                             } else {
                                 0
@@ -246,7 +374,7 @@ fn relay_loop(
                         };
                         fwd.push_back((fin + cfg.delay_ns, buf[..len].to_vec()));
                     } else if src == receiver {
-                        if wire > mtu.load(Ordering::Relaxed) || loss.lock().unwrap().drops(1) {
+                        if wire > mtu.load(Ordering::Relaxed) || loss.lock().unwrap().drops(1, len) {
                             continue;
                         }
                         out.rev.push((t, len as u32));

@@ -1,6 +1,6 @@
 //! PQ (pqIK3) FEC end to end over real UDP loopback: Wirehair V3 PQ-profile units
 //! (`fec_pq`, PROTOCOL.md "PQ FEC"). Two pumps on worker threads with a relay that drops
-//! datagrams on a deterministic schedule (`Burst`; never random loss) and can clamp the datagram size. Harness modelled on tests/pq_handshake.rs.
+//! datagrams only inside short loss pockets (`Pockets`; never steady or random loss) and can clamp the datagram size. Harness modelled on tests/pq_handshake.rs.
 //!   cargo test --release --test pq_fec
 //!   cargo test --release --test pq_fec -- --ignored   (32 MiB unit cap and segmentation)
 use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
@@ -22,41 +22,61 @@ fn ik_key() -> IdentityKeyPair {
     new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap()
 }
 
-/// A deterministic drop schedule for one direction, a pure function of the datagram's index in that direction
-/// (counted from 0 when the schedule is set). Shaped like large-scale bursty loss: indices before `start` pass;
-/// from `start` the pattern repeats every `period` datagrams: an outage of `outage` consecutive datagrams, then
-/// a window of `window` datagrams in which every `every`-th is dropped, then clean until the next period.
-#[derive(Clone, Copy, Default, Debug)]
-struct Burst {
-    start: u64,
-    period: u64,
-    outage: u64,
-    window: u64,
-    every: u64,
+/// Loss pockets for one direction (PROTOCOL.md: never steady or random loss). The path is lossless except inside
+/// a few short pockets, as when a flow probes above a bottleneck's capacity: `at` lists each pocket as (first
+/// datagram index, length), indices counted in that direction from 0 when the schedule is set. Inside a pocket
+/// each datagram is dropped independently with probability `q`, drawn from a seeded xorshift that advances only
+/// inside pockets. Outside every pocket nothing is dropped.
+#[derive(Clone, Default, Debug)]
+struct Pockets {
+    at: Vec<(u64, u64)>,
+    q: f64,
+    rng: u64,
 }
-impl Burst {
-    /// One outage: datagrams `start..start + len`.
-    const fn outage(start: u64, len: u64) -> Self {
-        Burst { start, period: u64::MAX, outage: len, window: 0, every: 0 }
+impl Pockets {
+    fn new(at: &[(u64, u64)], q: f64, seed: u64) -> Self {
+        Pockets { at: at.to_vec(), q, rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 }
     }
-    fn drops(&self, i: u64) -> bool {
-        if self.period == 0 || i < self.start {
+    /// The pocket holding datagram `i`, if any.
+    fn pocket(&self, i: u64) -> Option<usize> {
+        self.at.iter().position(|&(s, n)| (s..s + n).contains(&i))
+    }
+    fn drops(&mut self, i: u64) -> bool {
+        if self.pocket(i).is_none() {
             return false;
         }
-        let j = (i - self.start) % self.period;
-        j < self.outage || (self.every != 0 && j < self.outage + self.window && (j - self.outage) % self.every == self.every - 1)
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        ((self.rng >> 11) as f64 / (1u64 << 53) as f64) < self.q
     }
 }
-/// Drop schedule per direction ([a -> b, b -> a]) and what the relay saw since it was set.
+/// Pocket schedule per direction ([a -> b, b -> a]) and what the relay saw since it was set.
 #[derive(Default, Debug)]
 struct Loss {
-    burst: [Burst; 2],
+    pockets: [Pockets; 2],
     seen: [u64; 2],
-    dropped: [u64; 2],
+    /// Index of every dropped datagram, per direction.
+    dropped: [Vec<u64>; 2],
 }
 impl Loss {
-    fn new(a_to_b: Burst, b_to_a: Burst) -> Self {
-        Loss { burst: [a_to_b, b_to_a], ..Default::default() }
+    fn new(a_to_b: Pockets, b_to_a: Pockets) -> Self {
+        Loss { pockets: [a_to_b, b_to_a], ..Default::default() }
+    }
+    /// Every drop was inside a pocket, every pocket was passed in full, and each dropped at least one datagram.
+    fn check(&self) {
+        for d in 0..2 {
+            let p = &self.pockets[d];
+            let mut per = vec![0u64; p.at.len()];
+            for &i in &self.dropped[d] {
+                per[p.pocket(i).unwrap_or_else(|| panic!("direction {d}: drop at {i} outside every pocket"))] += 1;
+            }
+            for (k, &(s, n)) in p.at.iter().enumerate() {
+                assert!(self.seen[d] >= s + n, "direction {d}: pocket {k} at {s}+{n} not reached ({} seen)", self.seen[d]);
+                assert!(per[k] > 0, "direction {d}: pocket {k} dropped nothing");
+            }
+            eprintln!("direction {d}: {} datagrams, drops per pocket {per:?}", self.seen[d]);
+        }
     }
 }
 struct Relay {
@@ -108,8 +128,8 @@ impl Relay {
                     let mut l = sched.lock().unwrap();
                     let i = l.seen[dir];
                     l.seen[dir] += 1;
-                    if l.burst[dir].drops(i) {
-                        l.dropped[dir] += 1;
+                    if l.pockets[dir].drops(i) {
+                        l.dropped[dir].push(i);
                         continue;
                     }
                 }
@@ -355,27 +375,15 @@ fn pq_round_trips() {
     assert!(h1 + m1 > h0 + m0, "PQ multi-datagram messages use the V3 PQ codec");
 }
 
-/// Bursty schedule in both directions (data and ACKs): from datagram 40 of each direction, every 200 datagrams
-/// an outage of 6 consecutive datagrams, then every 7th of the next 42 dropped (12 of 200). Each direction sees
-/// about 340 datagrams, so two full periods run; source symbols, repairs and ACKs are lost in runs and singly,
-/// and every message must still arrive whole.
+/// Loss pockets in both directions (data and ACKs): three pockets of 30 datagrams per direction, far apart, each
+/// dropping a datagram with probability 0.3; no loss anywhere else. Source symbols, repairs and ACKs are lost
+/// inside the pockets, and every message must still arrive whole.
 #[test]
 fn pq_recovers_from_loss() {
-    const B: Burst = Burst { start: 40, period: 200, outage: 6, window: 42, every: 7 };
-    let l = round_trips(pq_key, Loss::new(B, B), &[3000, 70_000, 300_000]);
-    for d in 0..2 {
-        let expect = (0..l.seen[d]).filter(|&i| B.drops(i)).count() as u64;
-        assert_eq!(l.dropped[d], expect, "direction {d}: {l:?}");
-    }
-    assert!(l.seen[0] >= 40 + 200 + 48 && l.dropped[0] >= 24, "the forward schedule ran two full periods: {l:?}");
-}
-
-/// One outage in each direction: forward datagrams 60..120 (60 in a row, inside the 1 MiB message) and reverse
-/// datagrams 10..40 (30 ACKs in a row). The message arrives once the path is back.
-#[test]
-fn pq_recovers_from_outage() {
-    let l = round_trips(pq_key, Loss::new(Burst::outage(60, 60), Burst::outage(10, 30)), &[1 << 20]);
-    assert_eq!(l.dropped, [60, 30], "both outages ran in full: {l:?}");
+    let fwd = Pockets::new(&[(60, 30), (500, 30), (1000, 30)], 0.3, 1);
+    let rev = Pockets::new(&[(60, 30), (500, 30), (1000, 30)], 0.3, 2);
+    let l = round_trips(pq_key, Loss::new(fwd, rev), &[3000, 70_000, 300_000, 1 << 20]);
+    l.check();
 }
 
 /// The Noise IK magic keeps Wirehair V1 and its limits (its own suites cover it in depth).

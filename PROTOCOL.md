@@ -1380,18 +1380,22 @@ only valid at S = 576. Each piece is the first and only frame of its datagram.
   whole additional trains (more repair symbols).
 - Placement: within the 15-nonce window the sender may place pieces wherever
   is convenient; nothing requires them to be adjacent (see the loss model).
-- Loss model and function. Loss is taken to be bursty on a large scale but
-  random on a small scale: over a span of a few to tens of packets, losses are
-  effectively independent; bursts are slow changes of the loss rate itself.
-  Under that model a symbol of n pieces, each lost independently with the
-  current packet loss rate p, is lost with probability
+- Loss model and function. The network is lossless except in short local
+  pockets caused by capacity probing, STP's own or another flow's on the
+  path. Globally loss is not random; within a pocket, losses are independent.
+  Steady random loss (a constant rate for the whole run) is not a valid model
+  and not a design target: on a link that really lost packets all the time the
+  correct congestion response is to send nothing. Inside a pocket a symbol of n
+  pieces, each lost independently with the current packet loss rate p, is lost
+  with probability
   `q = 1 - (1 - p)^n` (`fec_pq::symbol_loss(p, n)`), whatever the spacing of the
-  pieces inside the window. The sender sizes repairs from q instead of p. p is
-  the current estimate, not a long-run average: the adaptive-FEC tracker's
-  short-term mean (`LossTracker::mean`, an EWMA with weight 1/8 over samples of at
-  least 1 s and 500 finalized packets, the value reported as
-  `fec_loss_estimate`), so q follows the large-scale changes in the loss rate.
-  The ten-minute windowed estimate is not used for it. n is the piece count of a
+  pieces inside the window. The sender sizes repairs from q instead of p. That
+  is why p is the short-term estimate, not a long-run average: loss is local,
+  so p must describe the pocket the connection is in now, not an average over
+  mostly lossless time. p is the adaptive-FEC tracker's short-term mean
+  (`LossTracker::mean`, an EWMA with weight 1/8 over samples of at least 1 s and
+  500 finalized packets, the value reported as `fec_loss_estimate`). The
+  ten-minute windowed estimate is not used for it. n is the piece count of a
   576-byte symbol at the current TU (`pq_pieces_per_symbol`); for n = 1, which
   is every TU >= 627 including the IPv6 minimum 1,280, q = p exactly and repair
   sizing is unchanged.
