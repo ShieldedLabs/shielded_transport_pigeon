@@ -1055,6 +1055,10 @@ fn bottleneck(rate_bps: f64, cross: bool) -> PathCfg {
 fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
     for (rate, cross) in [(100e6, false), (100e6, true), (20e6, false), (20e6, true)] {
         let cond = format!("{}Mbit{}", rate / 1e6, if cross { "+cross" } else { "" });
+        // WH3_COND=<condition>: run only that condition (diagnosis).
+        if std::env::var("WH3_COND").is_ok_and(|c| c != cond) {
+            continue;
+        }
         for r in 0..reps {
             let order: [&'static str; 2] = if r % 2 == 0 { ["ik", "pq"] } else { ["pq", "ik"] };
             for magic in order {
@@ -1082,6 +1086,13 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                     rec.put("2-bottleneck", &cond, &format!("{n}_stp_lost"), magic, lost as f64);
                     if t.is_some() {
                         risk_rows(rec, "2-bottleneck", &cond, magic, &s0, &s1, len as u64);
+                    }
+                    if std::env::var("WH3_COND").is_ok() {
+                        let pick = |k: &str| format!("{k}={}", s1.get(k).copied().unwrap_or(0));
+                        let keys = ["cc_rate_upps", "risk_anchor_upps", "ratchet_upps", "ratchet_rises", "ratchet_resets",
+                            "ratchet_samples", "ratchet_limited", "risk_last_ppm", "risk_last_ratio_ppm", "lost",
+                            "startup_active_ns", "app_limited", "svc_paused_ns", "out_paused_ns"];
+                        eprintln!("    {cond} {magic} {}: {}", size_name(len), keys.map(pick).join(" "));
                     }
                     eprintln!("[{:.0}s]   {cond} {magic} {n}: {t:?} s, relay {c:?}", el());
                 }
