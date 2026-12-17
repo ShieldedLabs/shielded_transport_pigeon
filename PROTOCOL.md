@@ -1377,12 +1377,29 @@ only valid at S = 576. Each piece is the first and only frame of its datagram.
 - Duplication: a piece is never sent as a duplication copy (a copy has another
   nonce and would break the chain). Redundancy for pieced symbols comes from
   whole additional trains (more repair symbols).
-- Loss: the sender sizes repairs from the symbol loss `1 - (1 - p)^n`, where p is
-  the measured packet loss (`fec_pq::symbol_loss`). For n = 1 it is exactly p.
+- Placement: within the 15-nonce window the sender may place pieces wherever
+  is convenient; nothing requires them to be adjacent (see the loss model).
+- Loss model and function. Loss is taken to be bursty on a large scale but
+  random on a small scale: over a span of a few to tens of packets, losses are
+  effectively independent; bursts are slow changes of the loss rate itself.
+  Under that model a symbol of n pieces, each lost independently with the
+  current packet loss rate p, is lost with probability
+  `q = 1 - (1 - p)^n` (`fec_pq::symbol_loss(p, n)`), whatever the spacing of the
+  pieces inside the window. The sender sizes repairs from q instead of p. p is
+  the current estimate, not a long-run average: the adaptive-FEC tracker's
+  short-term mean (`LossTracker::mean`, an EWMA with weight 1/8 over samples of at
+  least 1 s and 500 finalized packets, the value reported as
+  `fec_loss_estimate`), so q follows the large-scale changes in the loss rate.
+  The ten-minute windowed estimate is not used for it. n is the piece count of a
+  576-byte symbol at the current TU (`pq_pieces_per_symbol`); for n = 1, which
+  is every TU >= 627 including the IPv6 minimum 1,280, q = p exactly and repair
+  sizing is unchanged.
 
-Implementation status: the receiver implements piece reassembly; the sender
-does not yet emit trains. On a datagram too small for a 576-byte symbol the PQ
-sender falls back to plain fragments, which carry messages up to 2 MiB.
+Implementation status: the receiver implements piece reassembly and the
+sender's repair sizing uses q; the sender does not yet emit trains. Until it
+does, on a datagram too small for a 576-byte symbol (TU < 627) the PQ sender
+sends multi-datagram messages as plain fragments without FEC, so the loss of
+any fragment loses the message.
 
 ## Fixed-size arbitrary-window ACK
 
