@@ -2329,14 +2329,23 @@ pub const FEC_MAX_SOURCE_BLOCKS: usize = FEC_SEGMENT_BYTES.div_ceil(FEC_MIN_BLOC
 /// PQ symbol size S for a unit of `unit_len` bytes when a datagram has `payload_len` bytes for frames and the
 /// symbol frame header is `header` bytes: the largest multiple of 64 (576..=16384) that fits. `None` sends the
 /// message without FEC (plain fragments): when the unit fits one symbol (K = 1 gains nothing over fragments), or
-/// when the datagram cannot carry a 576-byte symbol.
+/// when the datagram can carry a 576-byte symbol neither whole nor as a piece train. When it cannot carry one
+/// whole (TU < 627 for kind 6), S is 576 and each symbol goes out as a piece train (`pq_piece_train`).
 fn pq_symbol_bytes(unit_len: usize, payload_len: usize, header: usize) -> Option<usize> {
     let room = payload_len.checked_sub(header)?;
     let s = crate::fec_pq::symbol_for_room(room);
-    if s > room || unit_len <= s {
+    if (s > room && !pq_piece_train(payload_len, header)) || unit_len <= s {
         return None;
     }
     crate::fec::MessageLayout::new_pq(unit_len, s).map(|_| s)
+}
+/// Whether a 576-byte PQ symbol with a `header`-byte frame header must and can be sent as a piece train
+/// (PROTOCOL.md "PQ symbol pieces") on datagrams of `payload_len` bytes.
+fn pq_piece_train(payload_len: usize, header: usize) -> bool {
+    let s = crate::fec_pq::MIN_SYMBOL;
+    payload_len < header + s
+        && crate::fec_pq::piece_plan(s, payload_len.saturating_sub(header), payload_len.saturating_sub(1))
+            .is_some_and(|(n, _, _)| n >= 2)
 }
 /// Datagrams one PQ symbol needs on a datagram of `payload_len` bytes: 1 whenever a 576-byte symbol fits a
 /// kind-6 frame (TU >= 627), else the piece count of a 576-byte symbol (`fec_pq::piece_plan`).
@@ -4761,7 +4770,15 @@ impl UnreliableSendBuffer {
                         .wire_id(f.next_id),
                 )
             };
-            if need > space {
+            // A PQ 576-byte symbol too wide for the datagram goes out as a piece train from an empty datagram
+            // (SendQueues::fill_packet_with_dup splits it); it is not "too big".
+            let train = {
+                let f = self.fec_send_slot.as_ref().unwrap();
+                f.pq && f.block_bytes == crate::fec_pq::MIN_SYMBOL
+                    && space == payload_len
+                    && pq_piece_train(payload_len, f.header_size())
+            };
+            if need > space && !train {
                 if space < payload_len {
                     return None;
                 }
@@ -5063,6 +5080,34 @@ pub struct SendQueues {
     target_duplicate: Option<(u64, Dscp, Vec<u8>)>,
     target_dup_pairs: HashMap<u64, [Option<bool>; 2]>,
     target_dup_fallbacks: u64,
+    /// PQ piece train being sent: its continuations still to go (PROTOCOL.md "PQ symbol pieces").
+    piece_train: Option<PieceTrain>,
+    /// Sent piece trains by first-piece sequence number, until every piece is resolved and acknowledged.
+    piece_trains: std::collections::BTreeMap<u64, PieceTrainLedger>,
+    /// Continuation sequence number -> its train's first-piece sequence number.
+    piece_conts: std::collections::BTreeMap<u64, u64>,
+    /// Piece trains abandoned because a continuation could not go out within `PIECE_MAX_GAP` nonces.
+    pub piece_trains_abandoned: u64,
+    pub piece_trains_sent: u64,
+}
+/// Sender side of a PQ piece train in flight.
+#[derive(Debug)]
+struct PieceTrain {
+    first: u64,
+    prev: u64,
+    owner: usize,
+    dscp: Dscp,
+    rest: VecDeque<Vec<u8>>,
+}
+/// Loss/ACK resolution of one piece train: its symbol tags live on the first piece and are finalized once
+/// every piece is resolved (lost if any piece is lost, or was never sent), and acknowledged once every piece is.
+#[derive(Debug)]
+struct PieceTrainLedger {
+    n: u8,
+    first_resolved: bool,
+    resolved: u8,
+    lost: bool,
+    acked: u8,
 }
 impl SendQueues {
     /// Marks every queue as belonging to a PQ connection (`magic1 == CONNECT_MAGIC1_PQ3`).
@@ -5105,6 +5150,11 @@ impl SendQueues {
             target_duplicate: None,
             target_dup_pairs: HashMap::new(),
             target_dup_fallbacks: 0,
+            piece_train: None,
+            piece_trains: Default::default(),
+            piece_conts: Default::default(),
+            piece_trains_abandoned: 0,
+            piece_trains_sent: 0,
         }
     }
     pub fn submit_messages(&mut self, queue: usize, messages: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
@@ -5146,7 +5196,9 @@ impl SendQueues {
         }
     }
     pub fn has_unsent_data(&self) -> bool {
-        self.target_copy_pending() || self.queues.iter().any(|q| q.has_unsent_data())
+        self.target_copy_pending()
+            || self.piece_train.is_some()
+            || self.queues.iter().any(|q| q.has_unsent_data())
     }
     fn set_tu_unresolved(&mut self, unresolved: bool) {
         for q in &mut self.queues {
@@ -5279,6 +5331,10 @@ impl SendQueues {
     /// A positive receipt arrived for `seq`: at most once per datagram, possibly after it was
     /// declared lost.
     fn fec_on_packet_acked(&mut self, seq: u64) {
+        // A piece train's symbol is acknowledged once all its pieces are, under the first piece's number.
+        let Some(seq) = self.piece_acked(seq) else {
+            return;
+        };
         for q in &mut self.queues {
             q.p4_lost_acked(seq);
         }
@@ -5331,8 +5387,97 @@ impl SendQueues {
             .remove(&(seq % PACKETS_WAITING_ACK_CAPACITY));
         self.fec_owner_tags
             .remove(&(seq % PACKETS_WAITING_ACK_CAPACITY));
+        let old = |k: u64| seq - k.min(seq) >= PACKETS_WAITING_ACK_CAPACITY;
+        while self.piece_trains.first_key_value().is_some_and(|(&k, _)| old(k)) {
+            self.piece_trains.pop_first();
+        }
+        while self.piece_conts.first_key_value().is_some_and(|(&k, _)| old(k)) {
+            self.piece_conts.pop_first();
+        }
+    }
+    /// `None` when `seq` is a piece whose train is not yet acknowledged in full; else the number to apply the
+    /// acknowledgement to (the first piece's, for a train).
+    fn piece_acked(&mut self, seq: u64) -> Option<u64> {
+        let first = self.piece_conts.get(&seq).copied().unwrap_or(seq);
+        let Some(t) = self.piece_trains.get_mut(&first) else {
+            return Some(seq);
+        };
+        t.acked += 1;
+        if t.acked < t.n {
+            return None;
+        }
+        if t.resolved >= t.n {
+            self.piece_trains.remove(&first);
+        }
+        Some(first)
+    }
+    /// Records the resolution of `count` pieces of the train first sent at `first`; when every piece is
+    /// resolved, finalizes the train's symbol tags (lost if any piece was).
+    fn piece_resolved(&mut self, first: u64, count: u8, lost: bool) {
+        let Some(t) = self.piece_trains.get_mut(&first) else {
+            return;
+        };
+        t.resolved = t.resolved.saturating_add(count);
+        t.lost |= lost;
+        if t.resolved < t.n {
+            return;
+        }
+        let lost = t.lost;
+        if t.acked >= t.n {
+            self.piece_trains.remove(&first);
+        }
+        self.fec_finalize_original(first, lost);
+    }
+    /// Ends the train being sent without its remaining continuations: they count as lost pieces.
+    fn abandon_piece_train(&mut self) {
+        if let Some(t) = self.piece_train.take() {
+            self.piece_trains_abandoned += 1;
+            self.piece_resolved(t.first, t.rest.len() as u8, true);
+        }
+    }
+    /// Sends the next continuation of the piece train in flight, `gap` nonces after its predecessor. A train
+    /// whose continuation cannot go out within `PIECE_MAX_GAP` nonces (or no longer fits the TU) is abandoned:
+    /// a stale continuation is never sent, and the symbol counts as lost.
+    fn fill_piece(&mut self, payload: &mut [u8]) -> usize {
+        let Some(t) = &mut self.piece_train else {
+            return 0;
+        };
+        let seq = self.next_packet_seq;
+        let bytes = t.rest.front().expect("a train in flight has a continuation");
+        let kind = seq
+            .checked_sub(t.prev)
+            .and_then(crate::fec_pq::continuation_kind);
+        let Some(kind) = kind.filter(|_| 1 + bytes.len() <= payload.len()) else {
+            self.abandon_piece_train();
+            return 0;
+        };
+        payload[0] = kind;
+        payload[1..1 + bytes.len()].copy_from_slice(bytes);
+        payload[1 + bytes.len()..].fill(0xff);
+        t.rest.pop_front();
+        t.prev = seq;
+        let (first, owner, dscp) = (t.first, t.owner, t.dscp);
+        if t.rest.is_empty() {
+            self.piece_train = None;
+        }
+        self.piece_conts.insert(seq, first);
+        self.last_dscp = dscp;
+        self.last_queue = owner;
+        if let Some(bytes) = self.scheduled_bytes.get_mut(owner) {
+            *bytes += payload.len() as u64;
+        }
+        payload.len()
     }
     fn fec_on_packet_finalized(&mut self, seq: u64, lost: bool) {
+        if let Some(&first) = self.piece_conts.get(&seq) {
+            self.piece_resolved(first, 1, lost);
+            return;
+        }
+        if let Some(t) = self.piece_trains.get_mut(&seq).filter(|t| !t.first_resolved) {
+            t.first_resolved = true;
+            self.piece_resolved(seq, 1, lost);
+            return;
+        }
         {
             let base = if self.target_dup_pairs.contains_key(&seq) {
                 Some(seq)
@@ -5452,6 +5597,10 @@ impl SendQueues {
             if self.target_copy_pending() {
                 return self.take_target_copy(payload);
             }
+            let used = self.fill_piece(payload);
+            if used > 0 {
+                return used;
+            }
             for q in &mut self.queues {
                 q.target_dup_no_chop = _duplicate;
             }
@@ -5481,6 +5630,7 @@ impl SendQueues {
         let mut blocked = 0u64;
         let mut cursor = 0;
         let mut class = None;
+        let mut piece = false;
         while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
             self.refresh_queue_rates();
             let mut candidate = None;
@@ -5513,10 +5663,54 @@ impl SendQueues {
                 q.fec_adaptive = self.fec_adaptive.take();
                 q.fec_packet_tags = self.fec_packet_tags.take();
                 q.fec_extra_packet_tags = std::mem::take(&mut self.fec_extra_packet_tags);
+                let mut train_frame = None;
                 let used = q
                     .next_fragment(payload.len(), payload.len() - cursor)
-                    .map(|frag| write_fragment(&mut payload[cursor..], frag))
+                    .map(|frag| {
+                        let len = pq_frame_len(&frag);
+                        if len > payload.len() - cursor {
+                            // A PQ symbol frame wider than the datagram: a piece train (next_fragment
+                            // only offers one into an empty datagram).
+                            let mut frame = vec![0u8; len];
+                            write_fragment(&mut frame, frag);
+                            train_frame = Some(frame);
+                            0
+                        } else {
+                            write_fragment(&mut payload[cursor..], frag)
+                        }
+                    })
                     .unwrap_or(0);
+                let used = match train_frame {
+                    Some(frame) => {
+                        debug_assert_eq!(cursor, 0);
+                        let (first, rest) = crate::fec_pq::split_symbol_frame(&frame, payload.len())
+                            .expect("a PQ piece train splits");
+                        payload[..first.len()].copy_from_slice(&first);
+                        let seq = self.next_packet_seq;
+                        self.piece_trains.insert(
+                            seq,
+                            PieceTrainLedger {
+                                n: 1 + rest.len() as u8,
+                                first_resolved: false,
+                                resolved: 0,
+                                lost: false,
+                                acked: 0,
+                            },
+                        );
+                        self.piece_train = Some(PieceTrain {
+                            first: seq,
+                            prev: seq,
+                            owner: i,
+                            dscp: q.packet_dscp.unwrap_or(Dscp::BestEffort),
+                            rest: rest.into(),
+                        });
+                        piece = true;
+                        self.piece_trains_sent += 1;
+                        // The first piece is the datagram's only frame.
+                        payload.len()
+                    }
+                    None => used,
+                };
                 self.fec_adaptive = q.fec_adaptive.take();
                 self.fec_packet_tags = q.fec_packet_tags.take();
                 self.fec_extra_packet_tags = std::mem::take(&mut q.fec_extra_packet_tags);
@@ -5553,7 +5747,8 @@ impl SendQueues {
             return 0;
         }
         pad_application_payload(payload, cursor);
-        if _duplicate {
+        // Piece datagrams are never duplicated: redundancy comes from further repair symbols.
+        if _duplicate && !piece {
             self.plan_target_copy(payload);
         }
         payload.len()
@@ -5641,6 +5836,25 @@ impl ReceiveQueue {
         self.bytes = 0;
         self.reservations.clear();
         std::mem::take(&mut self.messages)
+    }
+}
+/// Bytes a PQ symbol frame takes (header and symbol); 0 for every other fragment.
+fn pq_frame_len(frag: &UnreliableFragment<'_>) -> usize {
+    match frag {
+        UnreliableFragment::Fec {
+            pq: true,
+            segment,
+            data,
+            ..
+        } => {
+            data.len()
+                + if segment.is_some() {
+                    STP_PQ_SEGMENT_FEC_HEADER_SIZE
+                } else {
+                    STP_PQ_FEC_HEADER_SIZE
+                }
+        }
+        _ => 0,
     }
 }
 fn write_fragment(payload: &mut [u8], frag: UnreliableFragment<'_>) -> usize {
@@ -7116,6 +7330,9 @@ pub struct ConnectionStats {
     pub dup_bytes: u64,
     pub dup_messages: u64,
     pub dup_fallbacks: u64,
+    /// PQ piece trains started (symbols sent as pieces below TU 627) and abandoned unfinished.
+    pub pq_piece_trains: u64,
+    pub pq_piece_trains_abandoned: u64,
     pub rtt_us: u64,
     pub cc_rate_upps: u64,
     /// Recent minimum RTT the delay bound is taken from (zero before the first sample).
@@ -14123,6 +14340,8 @@ fn commit_connected_send(
     }
     {
         state.stats.dup_fallbacks = buf.target_dup_fallbacks;
+        state.stats.pq_piece_trains = buf.piece_trains_sent;
+        state.stats.pq_piece_trains_abandoned = buf.piece_trains_abandoned;
         if target_is_copy(plaintext) {
             state.stats.dup_datagrams += 1;
             state.stats.dup_bytes += len as u64;

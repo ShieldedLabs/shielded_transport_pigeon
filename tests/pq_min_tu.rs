@@ -15,8 +15,13 @@ const MIN_TU: u64 = 175;
 const STARTUP_TU: u32 = 1204;
 const PROMPT_TU: u32 = 1452;
 
-/// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages through 5% random loss.
-fn at_tu(tu: u64, sizes: &[usize]) {
+/// Lowers a connected PQ pair to `tu` bytes of UDP payload, then delivers messages through `loss_ppm` random loss,
+/// reporting each message's latency and goodput. Below TU 627 every PQ symbol goes out as a piece train.
+fn at_tu(tu: u64, loss_ppm: u64, sizes: &[usize]) {
+    at_tu_min_rate(tu, loss_ppm, sizes, 12_000.0)
+}
+/// `at_tu` with each message's timeout at least its length at `min_rate` bytes per second.
+fn at_tu_min_rate(tu: u64, loss_ppm: u64, sizes: &[usize], min_rate: f64) {
     let cfg = RelayCfg { rate_bps: 0.0, delay_ns: 5_000_000, queue_bytes: 0 };
     let mut pair = Pair::new(cfg, 1500, 4 << 20);
     pair.wait_connected();
@@ -41,29 +46,68 @@ fn at_tu(tu: u64, sizes: &[usize]) {
     while pair.rx.try_recv().is_some() {}
     let reached = pair.tx_stats().udp_payload_tu;
     eprintln!("tu {tu}: lowered to {reached}");
-    pair.relay.as_ref().unwrap().loss_ppm.store(50_000, Ordering::Relaxed);
+    pair.relay.as_ref().unwrap().loss_ppm.store(loss_ppm, Ordering::Relaxed);
+    let s0 = pair.tx_stats();
     for (n, &len) in sizes.iter().enumerate() {
         let m = message(len, 2000 + n as u64);
+        let t = Instant::now();
         pair.send(m.clone());
-        assert_eq!(pair.recv_data(Duration::from_secs(60)), m, "len {len} at TU {tu}");
-        eprintln!("tu {tu}: delivered {len}");
+        // At TU 175 the paced rate under random loss is a few hundred datagrams per second.
+        let timeout = Duration::from_secs(60).max(Duration::from_secs_f64(len as f64 / min_rate));
+        assert_eq!(pair.recv_data(timeout), m, "len {len} at TU {tu}");
+        let dt = t.elapsed().as_secs_f64();
+        eprintln!(
+            "tu {tu} loss {:.1}%: delivered {len} in {:.3} s, goodput {:.1} KB/s",
+            loss_ppm as f64 / 1e4,
+            dt,
+            len as f64 / dt / 1e3
+        );
     }
-    pair.finish();
+    let s1 = pair.tx_stats();
+    let out = pair.finish();
+    let lost = out.fwd.iter().filter(|r| r.2 == 3).count();
+    let sent = out.fwd.iter().filter(|r| r.2 != 2).count();
+    eprintln!(
+        "tu {tu} loss {:.1}%: datagrams {sent}, randomly dropped {lost}, piece trains {} (abandoned {}; {} since connect), repairs {}",
+        loss_ppm as f64 / 1e4,
+        s1.pq_piece_trains - s0.pq_piece_trains,
+        s1.pq_piece_trains_abandoned - s0.pq_piece_trains_abandoned,
+        s1.pq_piece_trains,
+        (s1.budget_base.repairs_emitted - s0.budget_base.repairs_emitted)
+            + (s1.event_repair.repairs_emitted - s0.event_repair.repairs_emitted),
+    );
+    if tu < 627 && sizes.iter().any(|&l| l > 576) {
+        assert!(s1.pq_piece_trains > s0.pq_piece_trains, "no piece trains below TU 627");
+    } else if tu >= 627 {
+        // (A connection starts at the minimum TU, so trains before the TU rose are expected.)
+        assert_eq!(s1.pq_piece_trains, s0.pq_piece_trains, "piece trains at TU {tu}");
+    }
 }
 const SIZES: [usize; 6] = [1000, 3300, 20_000, 64 << 10, 200 << 10, 3 << 20];
 #[test]
-#[ignore = "needs sender piece trains: below TU 627 the PQ sender has no FEC yet"]
 fn pq_tu_175() {
-    at_tu(MIN_TU, &SIZES);
+    at_tu(MIN_TU, 50_000, &SIZES);
 }
 #[test]
-#[ignore = "needs sender piece trains: below TU 627 the PQ sender has no FEC yet"]
 fn pq_tu_512() {
-    at_tu(512, &SIZES);
+    at_tu(512, 50_000, &SIZES);
 }
 #[test]
 fn pq_tu_1280() {
-    at_tu(1280, &SIZES);
+    at_tu(1280, 50_000, &SIZES);
+}
+/// Recovery sweep for the report: TU 175 and 512 at 1%, 5% and 10% loss, 2 KB to 1 MiB.
+///
+///   cargo test --release --test pq_min_tu -- --ignored --test-threads 1 --nocapture pq_loss_sweep
+#[test]
+#[ignore = "slow measurement sweep"]
+fn pq_loss_sweep() {
+    const SWEEP: [usize; 6] = [2000, 8 << 10, 20_000, 64 << 10, 256 << 10, 1 << 20];
+    for tu in [MIN_TU, 512] {
+        for loss in [10_000, 50_000, 100_000] {
+            at_tu_min_rate(tu, loss, &SWEEP, 3_000.0);
+        }
+    }
 }
 
 const WIRE_OVERHEAD: usize = 48;
