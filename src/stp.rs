@@ -6942,6 +6942,8 @@ impl ConnectedSendKind {
 #[derive(Debug)]
 pub struct ConnectionStateConnected {
     target_state: crate::target_validation::RiskState,
+    /// The current delivery window saw the sender limited (`note_risk_limited`): PQ risk ratchet input.
+    risk_window_limited: bool,
     /// Directional transport keys. Always Some on a live association; None only while a
     /// handshake completion installs them (and in unit tests), and then nothing is sent or accepted.
     pub cipher: Option<ConnectionCipherTriplet>,
@@ -7053,6 +7055,13 @@ impl ConnectionStateConnected {
     /// packet keeps it true until that probe is resolved.
     pub(crate) fn data_active(&self, unsent: bool) -> bool {
         unsent || self.packets_waiting_ack_tail < self.application_send_frontier
+    }
+    /// Marks the current delivery window limited (application-limited, held by the pump-wide cap, in an
+    /// outage, or not data-active): its sample does not count for the PQ risk anchor ratchet.
+    fn note_risk_limited(&mut self, data_active: bool) {
+        if !data_active || self.is_app_limited || self.out_share.held || self.outage.since_ns.is_some() {
+            self.risk_window_limited = true;
+        }
     }
     fn data_pacing_ready(&self, allowed_flight: u64) -> bool {
         self.packets_in_flight < allowed_flight && self.startup.pacing.ready(self.current_tu)
@@ -7192,6 +7201,7 @@ impl ConnectionStateConnected {
         }
         self.delay.rescale(old, charge);
         self.ack_capacity.rescale(old, charge);
+        crate::target_validation::risk_rescale(&self.target_state, old, charge);
         let d = &mut self.delivery_growth;
         d.last_rate_upps = rate_mul_div(d.last_rate_upps, old, charge).max(1);
         d.fresh =
@@ -7209,6 +7219,7 @@ pub fn new_connection_state_connected(
     timestamp_ns: u64,
 ) -> ConnectionState {
     ConnectionState::Connected(ConnectionStateConnected {
+        risk_window_limited: true,
         target_state: Default::default(),
         cipher,
         pq_migration: None,
@@ -11822,7 +11833,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         let unsent = existing_connection.unreliable_send_buffer.has_unsent_data();
                                         let active = state.data_active(unsent);
                                         state.ack_capacity.data_active(timestamp_ns, active);
-                                        state.delivery_growth.acknowledged_samples(
+                                        let delivery_sample = state.delivery_growth.acknowledged_samples(
                                             timestamp_ns,
                                             (newly_acked_data, delivery_latency_ns),
                                             (shadow_acked_data, shadow_latency_ns),
@@ -11830,6 +11841,20 @@ pub(crate) fn new_reference_pump_with_options(
                                             1,
                                             state.delivery_allowance(),
                                         );
+                                        state.note_risk_limited(active);
+                                        if let Some((rate, span)) = delivery_sample {
+                                            // PQ risk anchor ratchet (PROTOCOL.md, "Design loss and risk").
+                                            let limited = std::mem::take(&mut state.risk_window_limited);
+                                            state.note_risk_limited(active);
+                                            if state.magic1 == CONNECT_MAGIC1_PQ3 {
+                                                crate::target_validation::risk_delivery(
+                                                    &state.target_state,
+                                                    span,
+                                                    rate,
+                                                    limited,
+                                                );
+                                            }
+                                        }
                                         state.startup_delivered(timestamp_ns, delivered_network_bytes);
                                         state.loss_undo_check(timestamp_ns, &cc);
                                         if data_ack_progress {
@@ -13113,6 +13138,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         .has_unsent_data();
                                     let data_active = state.data_active(data_waiting);
                                     state.ack_capacity.data_active(current_time_now_ns, data_active);
+                                    state.note_risk_limited(data_active);
                                     let gated = pool_gate.budget.is_some() && data_active;
                                     let mut gate_took = false;
                                     let mut gate_refused = false;
@@ -13518,6 +13544,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         } else {
                                             state.RTT_mean as u64 * 100_000
                                         },
+                                        state.magic1 == CONNECT_MAGIC1_PQ3,
                                     );
                                     let allowed_packets_in_flight = state
                                         .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
@@ -14668,6 +14695,7 @@ fn update_app_limit(state: &mut ConnectionStateConnected, now_ns: u64, has_data:
         state.app_limit_time_offset = now_ns.saturating_sub(state.congestion_event_time_ns);
         state.delivery_growth.app_limited_since_ns = now_ns;
         state.is_app_limited = true;
+        state.risk_window_limited = true;
     } else if has_data && state.is_app_limited {
         let quiet_start = state.delivery_growth.app_limited_since_ns;
         state.delivery_growth.resume_after_quiet(now_ns, now_ns.saturating_sub(quiet_start), state.RTT_mean as u64 * 100_000);
@@ -15051,6 +15079,8 @@ fn accept_cc_event(state: &mut ConnectionStateConnected, buf: &mut SendQueues, e
     drain_accepted_cc_events(state, buf);
 }
 fn push_accepted_cc_event(state: &mut ConnectionStateConnected, e: AcceptedCcEvent) {
+    // Any accepted congestion event resets the PQ risk anchor ratchet to the new anchor.
+    crate::target_validation::risk_event(&state.target_state, state.congestion_event_rate_upps);
     if e.evidence_sent_ns == 0 || e.evidence_sent_ns == u64::MAX {
         state.accepted_cc_missing_anchor += 1;
         return;
@@ -15173,16 +15203,20 @@ impl DeliveryGrowth {
         rtt_ns: u64,
         floor: u64,
         allowance: u64,
-    ) {
+    ) -> Option<(u64, u64)> {
         let start = self.fresh.start_ns;
-        if self
+        let window = self.fresh.packets.saturating_add(fresh.0);
+        let closed = self
             .fresh
-            .acknowledged(now, fresh.0, fresh.1, rtt_ns, floor, allowance)
-        {
+            .acknowledged(now, fresh.0, fresh.1, rtt_ns, floor, allowance);
+        if closed {
             self.receipt_not_before_ns = start;
         }
         self.shadow
             .acknowledged(now, shadow.0, shadow.1, rtt_ns, floor, allowance);
+        // The closed fresh window as one delivery-rate sample: (rate, span).
+        let span = now.saturating_sub(start);
+        (closed && span != 0).then(|| (rate_mul_div(window, 1_000_000_000_000_000, span), span))
     }
     fn ceiling(&self) -> u64 {
         self.fresh.ceiling_upps.max(self.shadow.ceiling_upps)

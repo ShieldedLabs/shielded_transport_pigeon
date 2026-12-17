@@ -1869,6 +1869,98 @@ pub mod target_validation {
             false
         }
     }
+    #[cfg(test)]
+    mod risk_ratchet_tests {
+        use super::{RiskRatchet, N_QUIET, N_SUSTAIN};
+        const RTT: u64 = 1_000_000;
+        const T0: u64 = 1_000_000_000;
+        /// Feeds one per-RTT sample ending at `T0 + k` RTTs; returns the level after it.
+        fn at(r: &mut RiskRatchet, k: u64, rate: u64, limited: bool) -> u64 {
+            r.sample(T0 + k * RTT, RTT, rate, limited, RTT);
+            r.level
+        }
+        fn started() -> RiskRatchet {
+            let mut r = RiskRatchet::default();
+            r.start(T0);
+            r
+        }
+        #[test]
+        fn fec_ratchet_rises_only_after_sustain_and_quiet() {
+            assert_eq!((N_SUSTAIN, N_QUIET), (20, 50));
+            let mut r = started();
+            // Continuous delivery at >= 100 (minimum 100) from the start: 20 RTTs of it are not enough
+            // until 50 RTTs have passed since the start.
+            for k in 1..N_QUIET {
+                assert_eq!(at(&mut r, k, if k % 2 == 0 { 100 } else { 120 }, false), 0, "k={k}");
+            }
+            assert_eq!(at(&mut r, N_QUIET, 120, false), 100, "L is the window minimum, not the mean");
+            // Quiet long satisfied: a higher level needs 20 full RTTs at it.
+            for k in N_QUIET + 1..N_QUIET + N_SUSTAIN {
+                let level = at(&mut r, k, 200, false);
+                assert!((100..=120).contains(&level), "k={k} level={level}");
+            }
+            assert_eq!(at(&mut r, N_QUIET + N_SUSTAIN, 200, false), 200);
+            // Upward only: lower delivery never lowers it.
+            assert_eq!(at(&mut r, N_QUIET + N_SUSTAIN + 1, 50, false), 200);
+        }
+        #[test]
+        fn fec_ratchet_dip_restarts_window() {
+            let mut r = started();
+            for k in 1..=N_QUIET {
+                at(&mut r, k, 100, false);
+            }
+            assert_eq!(r.level, 100);
+            let dip = N_QUIET + 11;
+            for k in N_QUIET + 1..dip + N_SUSTAIN {
+                let level = at(&mut r, k, if k == dip { 150 } else { 200 }, false);
+                // Until the dip ages out, the window minimum is at most the dip.
+                assert!(level <= 150, "k={k} level={level}");
+            }
+            assert_eq!(at(&mut r, dip + N_SUSTAIN, 200, false), 200);
+        }
+        #[test]
+        fn fec_ratchet_app_limited_restarts_window() {
+            let mut r = started();
+            for k in 1..=N_QUIET {
+                at(&mut r, k, 100, false);
+            }
+            let limited = N_QUIET + 11;
+            // The application-limited sample breaks "continuously" although its rate is high.
+            for k in N_QUIET + 1..limited + N_SUSTAIN {
+                assert_eq!(at(&mut r, k, 200, k == limited), 100, "k={k}");
+            }
+            assert_eq!(at(&mut r, limited + N_SUSTAIN, 200, false), 200);
+        }
+        #[test]
+        fn fec_ratchet_congestion_event_resets() {
+            let mut r = started();
+            for k in 1..=N_QUIET {
+                at(&mut r, k, 300, false);
+            }
+            assert_eq!(r.level, 300);
+            let event = N_QUIET + 5;
+            r.congestion(T0 + event * RTT, 50);
+            assert_eq!(r.level, 50, "the ratchet falls to the new cc anchor");
+            // 20 RTTs of sustained delivery are not enough until 50 RTTs after the event.
+            for k in event + 1..event + N_QUIET {
+                assert_eq!(at(&mut r, k, 300, false), 50, "k={k}");
+            }
+            assert_eq!(at(&mut r, event + N_QUIET, 300, false), 300);
+        }
+        #[test]
+        fn fec_ratchet_fine_samples_merge_conservatively() {
+            // Samples much finer than an RTT overflow the ring; merging must keep the minimum.
+            let mut r = started();
+            let step = RTT / 10;
+            let mut level = 0;
+            for i in 1..=(N_QUIET * 10) {
+                let rate = if i == N_QUIET * 10 - 100 { 70 } else { 100 };
+                r.sample(T0 + i * step, step, rate, false, RTT);
+                level = r.level;
+            }
+            assert_eq!(level, 70);
+        }
+    }
     fn risk_anchor(s: &RiskSnapshot) -> u64 {
         if s.pq && s.anchor != 0 {
             s.anchor.max(s.ratchet.level)
@@ -1906,8 +1998,10 @@ pub mod target_validation {
         anchor: u64,
         mode: char,
         smoothed_rtt_ns: u64,
+        pq: bool,
     ) {
         let mut s = state.0.lock().unwrap();
+        s.pq = pq;
         s.rate = rate;
         s.anchor = anchor;
         s.mode = mode;
@@ -1918,10 +2012,6 @@ pub mod target_validation {
         s.trace.risk_anchor_upps = risk_anchor(&s);
         s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
-    }
-    /// Marks the connection as PQ: its risk anchor is `max(cc anchor, ratchet)`.
-    pub(crate) fn risk_set_pq(state: &RiskState, pq: bool) {
-        state.0.lock().unwrap().pq = pq;
     }
     /// A closed ACK-backed delivery window of a PQ connection: `rate` over `span_ns`, `limited` when the
     /// sender was not data-active during it.
