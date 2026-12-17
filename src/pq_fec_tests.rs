@@ -239,3 +239,78 @@ fn pq_sender_piece_trains() {
     assert!(dec.unwrap().recover_into(&mut out));
     assert_eq!(out, message);
 }
+
+/// Piece trains at the pqIK3 initial TU 448: a 576-byte symbol travels as 2 pieces (5 at TU 175). The assembler
+/// joins every whole train; a train missing its first or its last piece holds the other piece and never completes;
+/// the joined symbols decode the message.
+#[test]
+fn pq_piece_trains_at_the_handshake_tu() {
+    use crate::fec_pq::{piece_kind, PieceAssembler, PieceInput, PieceKind};
+    let payload_len = 448 - 22;
+    assert_eq!(pq_pieces_per_symbol(payload_len), 2);
+    let message: Vec<u8> = (0..64_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+    let mut sq = SendQueues::new(1, (1_000_000, 64 << 20, 64 << 20)).with_magic1(CONNECT_MAGIC1_PQ3);
+    sq.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+    assert!(sq.submit_messages(0, vec![message.clone()]).is_empty());
+    let mut rx = PieceAssembler::default();
+    let mut dec: Option<crate::fec_pq::Decoder> = None;
+    let (mut firsts, mut conts, mut joined, mut held, mut pos) = (0u32, 0u32, 0u32, 0u32, 0usize);
+    let mut done = false;
+    for seq in 1..20_000u64 {
+        sq.fec_prepare_packet(seq);
+        let mut payload = vec![0u8; payload_len];
+        let used = sq.fill_packet_with_dup(&mut payload, true);
+        if used == 0 {
+            break;
+        }
+        match piece_kind(payload[0]) {
+            Some(PieceKind::First { n, .. }) => {
+                assert_eq!(n, 2, "a 576-byte symbol is 2 pieces at TU 448");
+                firsts += 1;
+                pos = 0;
+            }
+            Some(PieceKind::Continuation { gap }) => {
+                assert_eq!(gap, 1);
+                conts += 1;
+                pos += 1;
+            }
+            None => {}
+        }
+        // Train 4 loses its first piece, train 7 its last.
+        if piece_kind(payload[0]).is_some() && ((firsts, pos) == (4, 0) || (firsts, pos) == (7, 1)) {
+            continue;
+        }
+        let frame = match rx.push(seq, &payload) {
+            PieceInput::Complete(frame) => {
+                joined += 1;
+                frame
+            }
+            PieceInput::NotPiece => payload.clone(),
+            PieceInput::Held => {
+                held += 1;
+                continue;
+            }
+            PieceInput::Dropped => continue,
+        };
+        assert!(![4, 7].contains(&firsts) || piece_kind(payload[0]).is_none(), "damaged train {firsts} completed");
+        assert_eq!(frame[0], 4);
+        let id = u32::from_le_bytes(frame[11..15].try_into().unwrap());
+        let len = u32::from_le_bytes(frame[15..19].try_into().unwrap()) as usize;
+        let flen = u16::from_le_bytes(frame[1..3].try_into().unwrap()) as usize + 3;
+        let d = dec.get_or_insert_with(|| crate::fec_pq::Decoder::new(len, MIN_SYMBOL).unwrap());
+        let _ = d.add(id, &frame[STP_PQ_FEC_HEADER_SIZE..flen]);
+        if d.is_done() {
+            done = true;
+            break;
+        }
+    }
+    eprintln!("TU 448: {firsts} first pieces, {conts} continuations, {joined} joined, {held} held");
+    assert!(firsts > 100 && conts + 1 >= firsts);
+    // Every whole train holds its first piece then completes on the continuation; train 7 holds its first
+    // piece forever, train 4's lone continuation is dropped or held.
+    assert!(held >= joined + 1 && held <= joined + 2, "held {held} joined {joined}");
+    assert!(done, "the joined symbols decode the message");
+    let mut out = vec![0u8; message.len()];
+    assert!(dec.unwrap().recover_into(&mut out));
+    assert_eq!(out, message);
+}
