@@ -94,6 +94,10 @@ pub fn piece_range(n: usize, base: usize, extra: usize, j: usize) -> (usize, usi
         (small * base + (j - small) * (base + 1), base + 1)
     }
 }
+/// Receive memory reserved per PQ connection for partial symbols (pieces awaiting the rest of their chain).
+pub const PIECE_STATE_BYTES: usize = PIECE_SLOTS * (MIN_SYMBOL + 128);
+/// Most partial pieces a PQ connection holds; the oldest is evicted first.
+pub const PIECE_SLOTS: usize = 64;
 /// Most pieces per symbol: MIN_SYMBOL over the smallest piece room STP allows (TU 175) stays below this.
 pub const MAX_PIECES: usize = 8;
 

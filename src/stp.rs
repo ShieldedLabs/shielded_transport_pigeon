@@ -304,6 +304,63 @@ pub(crate) fn read_frame(payload: &[u8]) -> Option<(WireFrame<'_>, usize)> {
     };
     Some((frame, end))
 }
+/// PQ (`CONNECT_MAGIC1_PQ3`) FEC symbol frame header sizes, including kind and L (PROTOCOL.md, "PQ FEC").
+pub const STP_PQ_FEC_HEADER_SIZE: usize = 20;
+pub const STP_PQ_SEGMENT_FEC_HEADER_SIZE: usize = 29;
+/// `read_frame` for a PQ connection: kinds 1-3 as on IK; kinds 4 and 6 use the PQ symbol layout; kind 5 and
+/// anything else is unknown. A kind 6 frame's unit offset and length are derived from its unit index.
+pub(crate) fn read_frame_pq(payload: &[u8]) -> Option<(WireFrame<'_>, usize)> {
+    let kind = *payload.first()?;
+    let base = target_dup_kind(kind).map_or(kind, |(base, _)| base);
+    if !matches!(base, 4 | 6) {
+        return read_frame(payload).map(|(f, n)| match f {
+            WireFrame::Fec { .. } => (WireFrame::Unknown, n),
+            f => (f, n),
+        });
+    }
+    let len = u16::from_le_bytes(payload.get(1..3)?.try_into().ok()?) as usize;
+    let end = 3usize.checked_add(len)?;
+    let body = payload.get(3..end)?;
+    let id = load_u64(body.get(..8)?);
+    let block_id = load_u32(body.get(8..12)?);
+    let frame = if base == 4 {
+        let code = *body.get(16)?;
+        match crate::fec_pq::symbol_from_code(code) {
+            Some(block_bytes) => WireFrame::Fec {
+                kind: STP_EXT_KIND_FEC,
+                id,
+                block_id,
+                message_len: load_u32(body.get(12..16)?) as usize,
+                block_bytes,
+                segment: None,
+                data: body.get(17..)?,
+            },
+            None => WireFrame::Unknown,
+        }
+    } else {
+        let code = *body.get(12)?;
+        let root = load_u64(body.get(13..21)?);
+        let total = load_u32(body.get(21..25)?);
+        let index = *body.get(25)? as usize;
+        let data = body.get(26..)?;
+        match (
+            crate::fec_pq::symbol_from_code(code),
+            crate::fec_pq::unit_extent(total as usize, index),
+        ) {
+            (Some(block_bytes), Some((offset, unit_len))) => WireFrame::Fec {
+                kind: STP_EXT_KIND_SEGMENT_FEC,
+                id,
+                block_id,
+                message_len: unit_len,
+                block_bytes,
+                segment: Some(FecSegment { root, total, offset: offset as u32 }),
+                data,
+            },
+            _ => WireFrame::Unknown,
+        }
+    };
+    Some((frame, end))
+}
 pub const fn max_single_datagram_message_size(magic: u64) -> Option<usize> {
     match total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(magic) {
         Some(overhead) => Some(
@@ -2263,6 +2320,19 @@ fn wire_fec_layout(len: usize, block_bytes: usize) -> Option<crate::fec::Message
     let layout = crate::fec::MessageLayout::new(len, block_bytes)?;
     (layout.k <= FEC_MAX_SOURCE_BLOCKS).then_some(layout)
 }
+/// The PQ counterpart of `wire_fec_layout`: S a multiple of 64 in 576..=16384, unit at most 32 MiB, K <= 60,000.
+/// A one-symbol unit (K = 1) is only valid as the last unit of a segmented message.
+pub(crate) fn wire_fec_layout_pq(
+    len: usize,
+    block_bytes: usize,
+    segment: Option<FecSegment>,
+) -> Option<crate::fec::MessageLayout> {
+    let layout = crate::fec::MessageLayout::new_pq(len, block_bytes)?;
+    if layout.k == 1 && segment.is_none_or(|s| s.offset as usize + len != s.total as usize) {
+        return None;
+    }
+    Some(layout)
+}
 const ADAPTIVE_PREFIX_CAP: usize = FEC_MIN_BLOCK_BYTES * FEC_INLINE_MAX_BLOCKS;
 pub(crate) const ADAPTIVE_MIN_UNIT_LEN: usize = FEC_MIN_BLOCK_BYTES + 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2283,6 +2353,17 @@ struct SegmentedSend {
     prefetch: Option<SegmentPrefetch>,
 }
 impl FecSegment {
+    /// PQ segment rule: several units, each at a multiple of the 32 MiB unit cap, every non-last unit exactly
+    /// 32 MiB, the last one the remainder.
+    fn valid_pq(self, len: usize) -> bool {
+        let total = self.total as usize;
+        let offset = self.offset as usize;
+        total <= MAX_JUMBOGRAM_LEN
+            && total > crate::fec_pq::UNIT_CAP
+            && offset % crate::fec_pq::UNIT_CAP == 0
+            && offset < total
+            && len == (total - offset).min(crate::fec_pq::UNIT_CAP)
+    }
     fn valid(self, len: usize) -> bool {
         let total = self.total as usize;
         let offset = self.offset as usize;
@@ -5962,7 +6043,7 @@ impl ConnectionTrackingData {
         magic2: u64,
         now: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-        connection_receive_limit: usize,
+        connection_receive_limit: ReceiveLimit,
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
@@ -6028,7 +6109,7 @@ impl ConnectionTrackingData {
         wire: &mut crate::pq_wire::Responder,
         now: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-        connection_receive_limit: usize,
+        connection_receive_limit: ReceiveLimit,
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
@@ -6085,7 +6166,7 @@ impl ConnectionTrackingData {
         receive_reservation: crate::receive_memory::Reservation,
         now: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-        connection_receive_limit: usize,
+        connection_receive_limit: ReceiveLimit,
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
@@ -6097,9 +6178,9 @@ impl ConnectionTrackingData {
             receive_reservation,
             receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
                 budget,
-                connection_receive_limit,
+                connection_receive_limit.for_magic(self.my_transport_identity_keypair.magic1),
             )
-            .with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
+            .with_worker_limit(receive_worker_limit_for(self.my_transport_identity_keypair.magic1, max_message_size, send_queue_count)),
             creation_time_ns: now,
             my_ip: self.my_ip,
             my_interface: self.my_interface,
@@ -7465,7 +7546,7 @@ pub fn connect_to_endpoint(
     send_buffer_params: (u32, u32, u32),
     send_queue_count: usize,
     budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-    connection_receive_limit: usize,
+    connection_receive_limit: ReceiveLimit,
     max_message_size: usize,
 ) {
     connect_to_endpoint_with_protocols(
@@ -7488,7 +7569,7 @@ fn connect_to_endpoint_with_protocols(
     send_buffer_params: (u32, u32, u32),
     send_queue_count: usize,
     budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-    connection_receive_limit: usize,
+    connection_receive_limit: ReceiveLimit,
     max_message_size: usize,
     application_protocols: &[u64],
     my_static: Option<&noise::StaticKey>,
@@ -7561,9 +7642,9 @@ fn connect_to_endpoint_with_protocols(
             receive_reservation,
             receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
                 budget,
-                connection_receive_limit,
+                connection_receive_limit.for_magic(my_connect_keypair.magic1),
             )
-            .with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
+            .with_worker_limit(receive_worker_limit_for(my_connect_keypair.magic1, max_message_size, send_queue_count)),
             creation_time_ns: monotonic_clock_ns(),
             my_ip: Ipv6Addr::UNSPECIFIED,
             my_interface: 0,
@@ -7588,7 +7669,7 @@ struct PqHelloContext<'a> {
     port: u16,
     destination: PacketDestination,
     budget: &'a std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-    connection_receive_limit: usize,
+    connection_receive_limit: ReceiveLimit,
     max_message_size: usize,
     send_queue_count: usize,
     send_buffer_params: (u32, u32, u32),
@@ -7851,9 +7932,13 @@ fn pq_client_hello(
                     receive_reservation,
                     receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
                         cx.budget,
-                        cx.connection_receive_limit,
+                        cx.connection_receive_limit.pq,
                     )
-                    .with_worker_limit(receive_worker_limit(cx.max_message_size, cx.send_queue_count)),
+                    .with_worker_limit(receive_worker_limit_for(
+                        CONNECT_MAGIC1_PQ3,
+                        cx.max_message_size,
+                        cx.send_queue_count,
+                    )),
                     creation_time_ns: now,
                     my_ip: cx.destination.address,
                     my_interface: cx.destination.interface,
@@ -7996,11 +8081,68 @@ fn service_pq_initiator(
 const VERBOSE: bool = 0 != (1);
 macro_rules! pod { ($($item:item)*) => { $(#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)] $item)* }; }
 fn segment_reassembly_peak(total: usize) -> usize {
-    total
-        + total.div_ceil(2)
-        + total.min(FEC_SEGMENT_BYTES)
-        + 256
-        + total.div_ceil(FEC_SEGMENT_BYTES) * 64
+    segment_reassembly_peak_with(total, FEC_SEGMENT_BYTES)
+}
+fn segment_reassembly_peak_with(total: usize, unit_cap: usize) -> usize {
+    total + total.div_ceil(2) + total.min(unit_cap) + 256 + total.div_ceil(unit_cap) * 64
+}
+/// Per-connection receive memory caps, one per connect magic. The IK value is exactly the pre-PQ-FEC one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReceiveLimit {
+    pub(crate) ik: usize,
+    pub(crate) pq: usize,
+}
+impl ReceiveLimit {
+    pub(crate) fn for_magic(self, magic1: u64) -> usize {
+        if magic1 == CONNECT_MAGIC1_PQ3 { self.pq } else { self.ik }
+    }
+}
+/// Decode workers per send queue on a PQ connection: a 32 MiB unit is large, and a sender has at most its active
+/// unit and one prefetched unit in flight per queue.
+const PQ_FEC_WORKERS_PER_QUEUE: usize = 2;
+fn receive_worker_capacity_dimension_pq(max_message_size: usize, queues: usize) -> usize {
+    let unit = max_message_size.min(crate::fec_pq::UNIT_CAP);
+    if unit.div_ceil(crate::fec_pq::MIN_SYMBOL) <= FEC_INLINE_MAX_BLOCKS {
+        return 0;
+    }
+    (queues * max_message_size.div_ceil(unit).min(PQ_FEC_WORKERS_PER_QUEUE)).min(MAX_FEC_DECODE_WORKERS)
+}
+pub(crate) fn receive_worker_limit_for(magic1: u64, max_message_size: usize, queues: usize) -> usize {
+    let dimension = if magic1 == CONNECT_MAGIC1_PQ3 {
+        receive_worker_capacity_dimension_pq(max_message_size, queues)
+    } else {
+        receive_worker_capacity_dimension(max_message_size, queues)
+    };
+    if dimension == 0 { 0 } else { MAX_FEC_DECODE_WORKERS }
+}
+/// The PQ counterpart of `receive_connection_memory_limit`: 32 MiB units, every symbol size the wire allows,
+/// plus the bounded partial-symbol (piece) state.
+pub fn receive_connection_memory_limit_pq(max_message_size: usize, queues: usize) -> Option<usize> {
+    if !(1..=64).contains(&queues) {
+        return None;
+    }
+    let max_message_size = max_message_size.min(MAX_JUMBOGRAM_LEN);
+    let cap = crate::fec_pq::UNIT_CAP;
+    let unit = max_message_size.min(cap);
+    let workers = receive_worker_capacity_dimension_pq(max_message_size, queues);
+    let mut decoder = 0;
+    for code in 0..=255u8 {
+        let Some(s) = crate::fec_pq::symbol_from_code(code) else {
+            continue;
+        };
+        let Some(layout) = crate::fec::MessageLayout::new_pq(unit, s) else {
+            continue;
+        };
+        let ingress = (unit + u16::MAX as usize + layout.k * FEC_INGRESS_SLOT_BYTES).min(MAX_FEC_INGRESS_BYTES);
+        decoder = decoder.max(crate::fec::receive_memory_charge(layout, workers != 0, ingress)?);
+    }
+    let codecs = if workers != 0 { workers } else { queues };
+    let metadata = 1024 * (256 + max_message_size.div_ceil(cap) * 64);
+    queues
+        .checked_mul(segment_reassembly_peak_with(max_message_size, cap))?
+        .checked_add(codecs.checked_mul(decoder)?)?
+        .checked_add(metadata)?
+        .checked_add(crate::fec_pq::PIECE_STATE_BYTES)
 }
 const SEGMENT_ROOT_METADATA: usize = 256;
 const FEC_INGRESS_SLOT_BYTES: usize = std::mem::size_of::<(u32, Vec<u8>)>() + 128;
@@ -9582,14 +9724,21 @@ pub(crate) fn new_reference_pump_with_options(
         options.receive_maximum.is_none() || (1..=max_message_size).contains(&receive_maximum),
         "receive_maximum must be 1..=max_message_size ({max_message_size})"
     );
-    let connection_receive_limit =
-        receive_connection_memory_limit(max_message_size, send_queue_count)
-            .expect("receive cap arithmetic overflow");
+    let connection_receive_limit = ReceiveLimit {
+        ik: receive_connection_memory_limit(max_message_size, send_queue_count)
+            .expect("receive cap arithmetic overflow"),
+        pq: receive_connection_memory_limit_pq(max_message_size, send_queue_count)
+            .expect("receive cap arithmetic overflow"),
+    };
+    // Only the IK cap is asserted against the process budget (unchanged). A larger PQ cap is still safe: admission
+    // charges the shared process budget and refuses what does not fit.
     assert!(
         connection_receive_limit
+            .ik
             .checked_add(RECEIVE_CONNECTION_BYTES)
             .is_some_and(|n| n <= receive_memory.limit()),
-        "max_message_size={max_message_size} with {send_queue_count} queues requires {connection_receive_limit} receive bytes plus connection bookkeeping; process budget is {}",
+        "max_message_size={max_message_size} with {send_queue_count} queues requires {} receive bytes plus connection bookkeeping; process budget is {}",
+        connection_receive_limit.ik,
         receive_memory.limit()
     );
     let cc = crate::ship::CC;
@@ -11297,9 +11446,13 @@ pub(crate) fn new_reference_pump_with_options(
                                     {
                                         memory_erased |= target_erased;
                                     }
-                                    while let Some((frame, consumed)) =
+                                    let pq_fec = existing_connection.my_transport_identity_keypair.magic1
+                                        == CONNECT_MAGIC1_PQ3;
+                                    while let Some((frame, consumed)) = if pq_fec {
+                                        read_frame_pq(remaining_payload)
+                                    } else {
                                         read_frame(remaining_payload)
-                                    {
+                                    } {
                                         remaining_payload = &remaining_payload[consumed..];
                                         if matches!(frame, WireFrame::Unknown) {
                                             continue;
@@ -11382,9 +11535,11 @@ pub(crate) fn new_reference_pump_with_options(
                                                 );
                                                 break 'conn;
                                             }
-                                            let Some(layout) =
+                                            let Some(layout) = (if pq_fec {
+                                                wire_fec_layout_pq(message_len, block_bytes, segment)
+                                            } else {
                                                 wire_fec_layout(message_len, block_bytes)
-                                            else {
+                                            }) else {
                                                 continue;
                                             };
                                             if !valid_fec_symbol(layout, block_id, data.len()) {
@@ -11396,7 +11551,8 @@ pub(crate) fn new_reference_pump_with_options(
                                                 continue;
                                             }
                                             if segment.is_some_and(|s| {
-                                                !s.valid(message_len) || s.root == package_id
+                                                !(if pq_fec { s.valid_pq(message_len) } else { s.valid(message_len) })
+                                                    || s.root == package_id
                                             }) {
                                                 continue;
                                             }

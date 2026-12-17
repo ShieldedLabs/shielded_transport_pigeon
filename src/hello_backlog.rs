@@ -81,7 +81,7 @@ pub(crate) struct HelloContext<'a> {
     pub pump_idle: &'a mut PumpIdle,
     pub waiting: &'a HashMap<ConnectionKey, (STPAddress, IdentityKeyPair, u64)>,
     pub receive_memory: &'a std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-    pub connection_receive_limit: usize,
+    pub connection_receive_limit: crate::stp::ReceiveLimit,
     pub max_message_size: usize,
     pub send_queue_count: usize,
     pub send_buffer_params: (u32, u32, u32),
@@ -343,9 +343,10 @@ fn accept(read: ReadHello, cx: &mut HelloContext<'_>) {
             receive_reservation,
             receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
                 cx.receive_memory,
-                cx.connection_receive_limit,
+                cx.connection_receive_limit.for_magic(my_kp.magic1),
             )
-            .with_worker_limit(receive_worker_limit(
+            .with_worker_limit(crate::stp::receive_worker_limit_for(
+                my_kp.magic1,
                 cx.max_message_size,
                 cx.send_queue_count,
             )),
