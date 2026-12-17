@@ -127,3 +127,90 @@ fn pq_symbol_loss_for_tu() {
     }
     assert!((crate::fec_pq::symbol_loss(0.05, tu(512)) - 0.0975).abs() < 1e-12);
 }
+
+/// Sender piece trains at TU 175: each continuation names its predecessor by nonce distance d (gaps from probes
+/// allowed), duplication never copies a piece datagram, a train that cannot continue within 15 nonces is
+/// abandoned (its symbol counted lost, no stale continuation), and the reassembled symbols decode the message.
+#[test]
+fn pq_sender_piece_trains() {
+    use crate::fec_pq::{piece_kind, PieceAssembler, PieceInput, PieceKind};
+    let payload_len = 175 - 22;
+    let message: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let mut sq = SendQueues::new(1, (1_000_000, 64 << 20, 64 << 20)).with_magic1(CONNECT_MAGIC1_PQ3);
+    sq.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+    assert!(sq.submit_messages(0, vec![message.clone()]).is_empty());
+    let mut rx = PieceAssembler::default();
+    let mut dec: Option<crate::fec_pq::Decoder> = None;
+    let mut seen = std::collections::HashSet::new();
+    let (mut firsts, mut conts, mut gaps) = (0, 0, 0);
+    let mut prev_piece: Option<u64> = None;
+    let mut abandon_at = None;
+    let mut seq = 0u64;
+    let mut done = false;
+    for step in 0..20_000 {
+        // Probes/keepalives take nonces between data packets: a gap of 2 every 3rd packet, and once a gap of
+        // 16 (beyond PIECE_MAX_GAP) right after a first piece.
+        let skip = if abandon_at == Some(step) { 16 } else if step % 3 == 2 { 2 } else { 1 };
+        for _ in 0..skip {
+            seq += 1;
+            sq.fec_prepare_packet(seq);
+        }
+        let mut payload = vec![0u8; payload_len];
+        let used = sq.fill_packet_with_dup(&mut payload, true);
+        if used == 0 {
+            break;
+        }
+        assert_eq!(used, payload_len);
+        assert!(seen.insert(payload.clone()), "a datagram was repeated (copied) at seq {seq}");
+        match piece_kind(payload[0]) {
+            Some(PieceKind::First { .. }) => {
+                firsts += 1;
+                assert!(!sq.target_copy_pending(), "a first piece was planned for duplication");
+                prev_piece = Some(seq);
+                if abandon_at.is_none() && firsts == 3 {
+                    abandon_at = Some(step + 1);
+                }
+            }
+            Some(PieceKind::Continuation { gap }) => {
+                conts += 1;
+                assert!(!sq.target_copy_pending());
+                let prev = prev_piece.expect("a continuation follows a piece");
+                assert_eq!(gap, seq - prev, "d names the predecessor's nonce");
+                assert!((1..=15).contains(&gap));
+                gaps += (gap > 1) as u32;
+                prev_piece = Some(seq);
+            }
+            None => {
+                // A whole frame (the short final source symbol fits one datagram); never a copy of a piece.
+                prev_piece = None;
+            }
+        }
+        if abandon_at == Some(step) {
+            assert!(piece_kind(payload[0]).is_none_or(|k| !matches!(k, PieceKind::Continuation { .. })), "a stale continuation was sent");
+            assert_eq!(sq.piece_trains_abandoned, 1);
+        }
+        let frame = match rx.push(seq, &payload) {
+            PieceInput::Complete(frame) => frame,
+            PieceInput::NotPiece => payload.clone(),
+            PieceInput::Held | PieceInput::Dropped => continue,
+        };
+        assert_eq!(frame[0], 4);
+        let id = u32::from_le_bytes(frame[11..15].try_into().unwrap());
+        let len = u32::from_le_bytes(frame[15..19].try_into().unwrap()) as usize;
+        assert_eq!(len, message.len());
+        let flen = u16::from_le_bytes(frame[1..3].try_into().unwrap()) as usize + 3;
+        let d = dec.get_or_insert_with(|| crate::fec_pq::Decoder::new(len, MIN_SYMBOL).unwrap());
+        let _ = d.add(id, &frame[STP_PQ_FEC_HEADER_SIZE..flen]);
+        if d.is_done() {
+            done = true;
+            break;
+        }
+    }
+    eprintln!("pieces: {firsts} first, {conts} continuations, {gaps} with d > 1, abandoned {}", sq.piece_trains_abandoned);
+    assert!(firsts > 30 && gaps > 0);
+    assert_eq!(sq.piece_trains_abandoned, 1);
+    assert!(done, "the symbols sent decode the message");
+    let mut out = vec![0u8; message.len()];
+    assert!(dec.unwrap().recover_into(&mut out));
+    assert_eq!(out, message);
+}
