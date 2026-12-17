@@ -60,7 +60,9 @@ fn adv_explore() {
             }
             id += 1;
         }
+        let t = std::time::Instant::now();
         let hh = if hi.len() == (k + extra) as usize { format!("{:?}", probe(&g, &hi, &mut ws)) } else { "n/a".into() };
+        let hh = format!("{hh} {:.1}ms", t.elapsed().as_secs_f64() * 1e3);
         println!("K={k} n={} p={} ucap={} rep(K,K+4,K+16)={:?} nohub={:?} hihalf={}", pm.n, pm.p, pm.default_ucap, rep, nh, hh);
     }
 }

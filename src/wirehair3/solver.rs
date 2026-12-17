@@ -163,7 +163,10 @@ pub fn solve(
 
     // ---- Peeling with inactivation (exact port of upstream's
     // run_inactivation_peel, so the inactive count u matches upstream).
-    peel_upstream(ws, n, n - pm.p as usize, mrx, m_rows);
+    if !peel_upstream(ws, n, n - pm.p as usize, mrx, m_rows, pm.default_ucap as usize) {
+        ws.last_inactive = ws.inactive.len();
+        return Err(SolveError::TooManyInactive);
+    }
     let _ = a;
 
     let u = ws.inactive.len();
@@ -540,7 +543,11 @@ impl PeelState {
 /// (compared against `default_ucap`) is the one upstream gets for the same
 /// rows in the same order. Fills `order` (pivot column, row), `inactive`,
 /// `col_state` and `row_used`.
-fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_rows: usize) {
+///
+/// The inactive count only grows, so the peel stops (returns false) as soon
+/// as it exceeds `ucap`: upstream finishes the peel and then rejects, with the
+/// same outcome. This keeps a rejected attempt at O(rows + ucap * live rows).
+fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_rows: usize, ucap: usize) -> bool {
     ws.row_deg.clear();
     ws.row_xor.clear();
     for r in 0..m_rows {
@@ -588,7 +595,12 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
     let mut live: Vec<u32> = Vec::new();
     let mut live_ready = false;
     let mut u_buf: Vec<u32> = Vec::new();
+    let mut ok = true;
     loop {
+        if ws.inactive.len() > ucap {
+            ok = false;
+            break;
+        }
         let mut deg1_row = usize::MAX;
         while st.pkt_head < st.pkt_tail {
             let r = st.deg1[st.pkt_head] as usize;
@@ -708,13 +720,17 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
         ws.row_used[best_row] = true;
         ws.order.push((piv as u32, best_row as u32));
     }
+    ws.queue = st.deg1;
+    if !ok {
+        return false;
+    }
     for v in 0..n {
         if ws.col_state[v] == ACTIVE {
             ws.col_state[v] = INACTIVE;
             ws.inactive.push(v as u32);
         }
     }
-    ws.queue = st.deg1;
+    ws.inactive.len() <= ucap
 }
 
 /// `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`.
