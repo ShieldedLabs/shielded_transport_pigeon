@@ -48,15 +48,19 @@ pub(crate) mod chacha20 {
 }
 /// ChaCha20-Poly1305 (RFC 8439) with the Noise nonce layout, the one AEAD STP
 /// uses: every data packet of both magics, the Noise IK and pqIK3 handshakes
-/// and REKEY. It is ring's implementation: BoringSSL's fused ChaCha20-Poly1305
-/// assembly, NEON on aarch64 and SSE4.1 or AVX2+BMI2 on x86_64 (chosen at run
-/// time), with separate ChaCha20 and Poly1305 code elsewhere. ring compares tags with `CRYPTO_memcmp` and
-/// zeroes the buffer when a tag does not verify, so no plaintext is released.
-/// Byte-identical to `chacha20poly1305` 0.10.1, which the tests check
-/// (the `aead_tests` module, src/crypto_aead_tests.rs).
+/// and REKEY. Byte-identical to `chacha20poly1305` 0.10.1, which the tests
+/// check (the `aead_tests` module, src/crypto_aead_tests.rs).
+///
+/// On aarch64 it is composed here from the `chacha20` 0.10 NEON core (eight
+/// blocks per call; the keystream is always asked for in whole eight-block
+/// batches, since that backend computes a full batch even for one block) and
+/// our Poly1305 (`crypto_poly1305.rs`, scalar 64-bit plus NEON). Elsewhere it
+/// is `chacha20poly1305` 0.10.1, whose ChaCha20 and Poly1305 pick AVX2 at run
+/// time on x86_64.
+///
+/// `open` checks the tag in constant time before decrypting anything; on
+/// failure `in_out` still holds the ciphertext.
 pub(crate) mod aead {
-    use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey};
-
     pub(crate) const KEYLEN: usize = 32;
     pub(crate) const TAGLEN: usize = 16;
 
@@ -68,17 +72,13 @@ pub(crate) mod aead {
         bytes
     }
 
-    fn key(k: &[u8; KEYLEN]) -> LessSafeKey {
-        LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, k).expect("32-byte key"))
-    }
-
     /// Encrypts `in_out` in place and returns the detached tag.
     pub(crate) fn seal(k: &[u8; KEYLEN], n: u64, ad: &[u8], in_out: &mut [u8]) -> [u8; TAGLEN] {
         seal_with_nonce(k, nonce(n), ad, in_out)
     }
 
-    /// Verifies `tag` over `ad` and the ciphertext in `in_out` and decrypts
-    /// it in place. On failure `in_out` is zeroed.
+    /// Verifies `tag` over `ad` and the ciphertext in `in_out` and, only if
+    /// it matches, decrypts in place.
     pub(crate) fn open(
         k: &[u8; KEYLEN],
         n: u64,
@@ -89,20 +89,126 @@ pub(crate) mod aead {
         open_with_nonce(k, nonce(n), ad, in_out, tag)
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) use self::composed::{open_with_nonce, seal_with_nonce};
+
+    #[cfg(target_arch = "aarch64")]
+    mod composed {
+        use super::{KEYLEN, TAGLEN};
+        use crate::crypto::poly1305::Poly1305;
+        use chacha20::cipher::array::Array;
+        use chacha20::cipher::{Block, KeyIvInit, StreamCipherCore};
+        use chacha20::{ChaChaCore, R20, variants::Ietf};
+        use subtle::ConstantTimeEq;
+
+        type Core = ChaChaCore<R20, Ietf>;
+        /// One batch: what the NEON backend computes per call.
+        const BATCH: usize = 8;
+        type Batch = [Block<Core>; BATCH];
+
+        /// Block 0 of the keystream for the one-time Poly1305 key, blocks
+        /// 1.. for the message (RFC 8439 §2.6, §2.8).
+        struct Keystream {
+            core: Core,
+            batch: Batch,
+        }
+
+        impl Keystream {
+            fn new(k: &[u8; KEYLEN], nonce: [u8; 12]) -> Self {
+                let mut core = Core::new(k.into(), &nonce.into());
+                let mut batch = Batch::default();
+                core.write_keystream_blocks(&mut batch);
+                Keystream { core, batch }
+            }
+
+            fn poly(&self) -> Poly1305 {
+                Poly1305::new(self.batch[0][..32].try_into().unwrap())
+            }
+
+            /// XORs the keystream from block 1 on into `buf`.
+            fn apply(mut self, buf: &mut [u8]) {
+                let first = buf.len().min((BATCH - 1) * 64);
+                let (head, rest) = buf.split_at_mut(first);
+                xor(head, &Array::slice_as_flattened(&self.batch)[64..]);
+                let whole = rest.len() / (BATCH * 64) * (BATCH * 64);
+                let (mid, tail) = rest.split_at_mut(whole);
+                self.core.apply_keystream_blocks(Array::slice_as_chunks_mut(mid).0);
+                if !tail.is_empty() {
+                    self.core.write_keystream_blocks(&mut self.batch);
+                    xor(tail, Array::slice_as_flattened(&self.batch));
+                }
+            }
+        }
+
+        impl Drop for Keystream {
+            fn drop(&mut self) {
+                // Best-effort wipe of the Poly1305 key and keystream.
+                for b in &mut self.batch {
+                    b.fill(0);
+                }
+                core::hint::black_box(&mut self.batch);
+            }
+        }
+
+        fn xor(buf: &mut [u8], ks: &[u8]) {
+            for (b, k) in buf.iter_mut().zip(ks) {
+                *b ^= k;
+            }
+        }
+
+        fn tag(mut poly: Poly1305, ad: &[u8], ct: &[u8]) -> [u8; TAGLEN] {
+            poly.update_padded(ad);
+            poly.update_padded(ct);
+            poly.lengths(ad.len(), ct.len());
+            poly.finalize()
+        }
+
+        pub(crate) fn seal_with_nonce(
+            k: &[u8; KEYLEN],
+            nonce: [u8; 12],
+            ad: &[u8],
+            in_out: &mut [u8],
+        ) -> [u8; TAGLEN] {
+            let ks = Keystream::new(k, nonce);
+            let poly = ks.poly();
+            ks.apply(in_out);
+            tag(poly, ad, in_out)
+        }
+
+        pub(crate) fn open_with_nonce(
+            k: &[u8; KEYLEN],
+            nonce: [u8; 12],
+            ad: &[u8],
+            in_out: &mut [u8],
+            expected: &[u8; TAGLEN],
+        ) -> Result<(), ()> {
+            let ks = Keystream::new(k, nonce);
+            let got = tag(ks.poly(), ad, in_out);
+            if !bool::from(got.ct_eq(expected)) {
+                return Err(());
+            }
+            ks.apply(in_out);
+            Ok(())
+        }
+    }
+
     /// `seal` with a raw 96-bit RFC 8439 nonce.
+    #[cfg(not(target_arch = "aarch64"))]
     pub(crate) fn seal_with_nonce(
         k: &[u8; KEYLEN],
         nonce: [u8; 12],
         ad: &[u8],
         in_out: &mut [u8],
     ) -> [u8; TAGLEN] {
-        let tag = key(k)
-            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(ad), in_out)
-            .expect("messages are far below the ChaCha20-Poly1305 length limit");
-        tag.as_ref().try_into().unwrap()
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
+        ChaCha20Poly1305::new(k.into())
+            .encrypt_in_place_detached(&nonce.into(), ad, in_out)
+            .expect("messages are far below the ChaCha20-Poly1305 length limit")
+            .into()
     }
 
     /// `open` with a raw 96-bit RFC 8439 nonce.
+    #[cfg(not(target_arch = "aarch64"))]
     pub(crate) fn open_with_nonce(
         k: &[u8; KEYLEN],
         nonce: [u8; 12],
@@ -110,18 +216,15 @@ pub(crate) mod aead {
         in_out: &mut [u8],
         tag: &[u8; TAGLEN],
     ) -> Result<(), ()> {
-        key(k)
-            .open_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(ad),
-                Tag::from(*tag),
-                in_out,
-                0..,
-            )
-            .map(|_| ())
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
+        ChaCha20Poly1305::new(k.into())
+            .decrypt_in_place_detached(&nonce.into(), ad, in_out, tag.into())
             .map_err(|_| ())
     }
 }
+#[cfg(target_arch = "aarch64")]
+#[path = "crypto_poly1305.rs"]
+pub(crate) mod poly1305;
 #[cfg(test)]
 #[path = "crypto_aead_tests.rs"]
 mod aead_tests;
@@ -129,7 +232,7 @@ pub mod noise {
     //! `Noise_IK_25519_ChaChaPoly_BLAKE2b`, the one Noise protocol STP speaks.
     //!
     //! Only the Noise protocol glue lives here. X25519, ChaCha20-Poly1305 and
-    //! BLAKE2b come from `curve25519-dalek`, `ring` (through `crate::crypto::aead`)
+    //! BLAKE2b come from `curve25519-dalek`, `crate::crypto::aead`
     //! and `blake2`. Section numbers (§) refer to the Noise Protocol Framework,
     //! revision 34.
     //!
@@ -388,8 +491,7 @@ pub mod noise {
         /// and returns its length. The caller has checked both lengths.
         ///
         /// On an authentication failure `out` holds a copy of the ciphertext
-        /// (as with Snow); the AEAD zeroes its output before that copy, so no
-        /// plaintext is released.
+        /// (as with Snow): the AEAD checks the tag before decrypting.
         fn decrypt(
             &self,
             n: u64,
@@ -400,10 +502,8 @@ pub mod noise {
             let len = ciphertext.len() - TAGLEN;
             let (body, tag) = ciphertext.split_at(len);
             out[..len].copy_from_slice(body);
-            if super::aead::open(&self.0, n, ad, &mut out[..len], tag.try_into().unwrap()).is_err() {
-                out[..len].copy_from_slice(body);
-                return Err(Error::Decrypt);
-            }
+            super::aead::open(&self.0, n, ad, &mut out[..len], tag.try_into().unwrap())
+                .map_err(|()| Error::Decrypt)?;
             Ok(len)
         }
 

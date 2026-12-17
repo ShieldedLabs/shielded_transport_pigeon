@@ -1,7 +1,8 @@
-//! Correctness evidence for `crypto::aead` (ring): RFC 8439 vectors, Project
-//! Wycheproof's ChaCha20-Poly1305 vectors, and a randomized differential test
-//! against `chacha20poly1305` 0.10.1, the implementation it replaced. Plus an
-//! ignored micro-benchmark (`aead_bench`).
+//! Correctness evidence for `crypto::aead` and, on aarch64, our Poly1305:
+//! RFC 8439 vectors, Project Wycheproof's ChaCha20-Poly1305 vectors, and
+//! randomized differential tests against `chacha20poly1305` 0.10.1 (the AEAD
+//! STP used before) and `poly1305` 0.8.0. Plus an ignored micro-benchmark
+//! (`aead_bench`).
 
 use super::aead::{self, KEYLEN, TAGLEN};
 use super::rng::ChaCha20Rng;
@@ -60,14 +61,14 @@ fn rfc8439_a_5() {
     assert!(pt.starts_with(b"Internet-Drafts are draft documents"));
     check_valid(&key, &nonce, &ad, &pt, &ct, &tag, "RFC 8439 A.5");
     // The same message with one tag bit flipped must not open, and must not
-    // leave plaintext behind.
+    // decrypt anything.
     let mut bad = tag.clone();
     bad[15] ^= 0x80;
     let mut buf = ct.clone();
     let k: &[u8; 32] = key.as_slice().try_into().unwrap();
     let r = aead::open_with_nonce(k, nonce.try_into().unwrap(), &ad, &mut buf, bad.as_slice().try_into().unwrap());
     assert!(r.is_err());
-    assert!(buf.iter().all(|&b| b == 0), "plaintext released on tag failure");
+    assert_eq!(buf, ct, "buffer changed on tag failure");
 }
 
 /// Pulls `"name": "value"` out of one Wycheproof test object.
@@ -106,7 +107,7 @@ fn wycheproof() {
                 let mut buf = ct.clone();
                 let r = aead::open_with_nonce(&key, iv.clone().try_into().unwrap(), &ad, &mut buf, &tag);
                 assert!(r.is_err(), "{what}: forged message opened");
-                assert!(buf.iter().all(|&b| b == 0), "{what}: plaintext released");
+                assert_eq!(buf, ct, "{what}: buffer changed");
                 // The reference agrees.
                 let mut buf = ct.clone();
                 assert!(
@@ -129,9 +130,10 @@ fn below(rng: &mut ChaCha20Rng, n: u64) -> usize {
 }
 
 /// Every length 0..=16384 with random keys, nonces, AD lengths and buffer
-/// offsets (unaligned): ring's output must equal chacha20poly1305 0.10.1's,
+/// offsets (unaligned): the output must equal chacha20poly1305 0.10.1's,
 /// open must invert it, and any single-bit change to ciphertext, tag, AD or
-/// nonce must fail with the buffer zeroed.
+/// nonce must fail and leave the buffer as it was. Some keys and messages are
+/// all ones, the largest clamped r and limbs, to stress carries.
 #[test]
 fn differential_against_chacha20poly1305_0_10_1() {
     let seed = [0x5a; 32];
@@ -142,6 +144,9 @@ fn differential_against_chacha20poly1305_0_10_1() {
     for len in 0..=16384usize {
         let mut key = [0u8; 32];
         rng.fill_bytes(&mut key);
+        if len % 7 == 3 {
+            key = [0xff; 32];
+        }
         let counter = rng.next_u64();
         let ad_len = match len % 8 {
             0 => below(&mut rng, 2049),
@@ -155,6 +160,9 @@ fn differential_against_chacha20poly1305_0_10_1() {
         let off = below(&mut rng, 16);
         let buf = &mut backing[off..off + len];
         rng.fill_bytes(buf);
+        if len % 5 == 2 {
+            buf.fill(0xff);
+        }
         let pt = buf.to_vec();
 
         // Reference, with the Noise nonce layout.
@@ -187,8 +195,64 @@ fn differential_against_chacha20poly1305_0_10_1() {
             let b = &mut backing[off..off + len];
             b.copy_from_slice(&c);
             assert!(aead::open(&key, n, &a, b, &t).is_err(), "forgery {kind} opened, len {len}");
-            assert!(b.iter().all(|&x| x == 0), "forgery {kind}: plaintext released, len {len}");
+            assert_eq!(b, &c[..], "forgery {kind}: buffer changed, len {len}");
         }
+    }
+}
+
+/// RFC 8439 Appendix A.3 #5-#11: Poly1305 carry and reduction edge cases.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn rfc8439_a_3_poly1305() {
+    use super::poly1305::Poly1305;
+    let text = include_str!("../tests/data/rfc8439_a3_poly1305.txt");
+    let mut n = 0;
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split(' ').collect();
+        let (key, data, tag) = (unhex(f[1]), unhex(f[2]), unhex(f[3]));
+        let mut p = Poly1305::new(key.as_slice().try_into().unwrap());
+        p.update_padded(&data);
+        assert_eq!(p.finalize().to_vec(), tag, "A.3 #{}", f[0]);
+        n += 1;
+    }
+    assert_eq!(n, 7);
+}
+
+/// Our Poly1305 against `poly1305` 0.8.0 over random and all-ones keys and
+/// messages up to 4 KiB, and its NEON engine against its scalar engine (the
+/// same message fed whole, then in pieces too short for NEON).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn poly1305_differential() {
+    use super::poly1305::{NEON_MIN, Poly1305};
+    use poly1305::universal_hash::{KeyInit as _, UniversalHash};
+    let mut rng = ChaCha20Rng::from_seed([0xa5; 32]);
+    let mut data = vec![0u8; 4112 + 16];
+    for i in 0..20_000usize {
+        let mut key = [0u8; 32];
+        rng.fill_bytes(&mut key);
+        if i % 4 == 1 {
+            key[..16].fill(0xff);
+        }
+        let len = if i < 4113 { i } else { below(&mut rng, 4097) };
+        let off = below(&mut rng, 16);
+        let msg = &mut data[off..off + len];
+        match i % 3 {
+            0 => msg.fill(0xff),
+            _ => rng.fill_bytes(msg),
+        }
+        let msg = &*msg;
+        let mut ours = Poly1305::new(&key);
+        ours.update_padded(msg);
+        let ours = ours.finalize();
+        let mut reference = poly1305::Poly1305::new(&key.into());
+        reference.update_padded(msg);
+        assert_eq!(ours[..], reference.finalize()[..], "len {len} key {i}");
+        let mut scalar = Poly1305::new(&key);
+        for piece in msg.chunks((NEON_MIN - 16).max(16)) {
+            scalar.update_padded(piece);
+        }
+        assert_eq!(scalar.finalize(), ours, "engines differ, len {len}");
     }
 }
 
@@ -196,7 +260,7 @@ fn differential_against_chacha20poly1305_0_10_1() {
 #[test]
 #[ignore]
 fn aead_bench() {
-    use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+    use chacha20_09::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
     use poly1305::universal_hash::{KeyInit as _, UniversalHash};
     use std::hint::black_box;
     use std::time::Instant;
@@ -235,6 +299,8 @@ fn aead_bench() {
         "{:>6} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>7} {:>7}",
         "len", "old seal", "old open", "old chacha", "old poly", "new seal", "new open", "seal x", "open x"
     );
+    #[cfg(target_arch = "aarch64")]
+    let mut new_polys = Vec::new();
     for len in [64usize, 576, 1232, 1452, 9216] {
         let mut buf = vec![0u8; len];
         let old_seal = time(len, |n| {
@@ -247,7 +313,7 @@ fn aead_bench() {
             old.decrypt_in_place_detached(&nonce(0).into(), &ad, &mut buf, &old_tag).unwrap();
         });
         let old_chacha = time(len, |n| {
-            let mut c = chacha20::ChaCha20::new(&key.into(), &nonce(n).into());
+            let mut c = chacha20_09::ChaCha20::new(&key.into(), &nonce(n).into());
             c.seek(64u64);
             c.apply_keystream(&mut buf);
         });
@@ -261,6 +327,14 @@ fn aead_bench() {
         let new_seal = time(len, |n| {
             black_box(aead::seal(&key, n, &ad, &mut buf));
         });
+        #[cfg(target_arch = "aarch64")]
+        new_polys.push(time(len, |_| {
+            let mut p = super::poly1305::Poly1305::new(&key);
+            p.update_padded(&ad);
+            p.update_padded(black_box(&buf));
+            p.lengths(ad.len(), len);
+            black_box(p.finalize());
+        }));
         let tag = aead::seal(&key, 0, &ad, &mut ct);
         let new_open = time(len, |_| {
             buf.copy_from_slice(&ct);
@@ -272,4 +346,6 @@ fn aead_bench() {
             old_open / new_open
         );
     }
+    #[cfg(target_arch = "aarch64")]
+    println!("new poly1305 alone (ns/B, same sizes): {new_polys:.3?}");
 }
