@@ -226,14 +226,18 @@ fn emit_from_d(g: &Graph, k: &KernelTable, d: &[u8], sb: usize, id: u32, out: &m
     Ok(())
 }
 
-/// Largest lane count (rows) solved symbolically. The intermediate blocks
-/// are then kept as GF(2^64) coefficient vectors over the input rows and
-/// a block is formed by lane-wise multiply-adds of the rows.
-const SYM_MAX_LANES: usize = 64;
-
-fn sym_max_lanes() -> usize {
-    std::env::var("WH3_SYM").ok().and_then(|v| v.parse().ok()).unwrap_or(SYM_MAX_LANES).min(64)
-}
+/// Symbolic small-K mode: the intermediate blocks are solved as GF(2^64)
+/// coefficient vectors over the input rows (one lane per row, 8 lanes per
+/// 64-byte strip), and a block is then formed by lane-wise multiply-adds
+/// of the rows. Bit-exact with the data path; cheaper when the coefficient
+/// vectors are much shorter than a block. These are the largest row counts
+/// that use it, measured at S = 1216 (Apple M-series, scalar kernels):
+/// decode is a single solve plus one K-term sum per lost block, so it wins
+/// up to K = 64 (83 vs 107 us). Every encoder repair costs K mul-adds
+/// (~0.32 us each at S = 1216), so the encoder stops at K = 16 (35 us setup
+/// + 5 us per repair, vs 91 us + 0.1 us).
+const SYM_MAX_LANES_DEC: usize = 64;
+const SYM_MAX_LANES_ENC: usize = 16;
 
 /// Bytes per coefficient vector over `lanes` rows (whole 64-byte strips).
 fn sym_bytes(lanes: usize) -> usize {
@@ -324,7 +328,7 @@ impl<'a> Encoder<'a> {
         last[..fb].copy_from_slice(&message[(k - 1) * sb..]);
         let ids: Vec<u32> = (0..k as u32).collect();
         let mut ws = Workspace::default();
-        let sym = k <= sym_max_lanes() && sym_bytes(k) < sb;
+        let sym = k <= SYM_MAX_LANES_ENC && sym_bytes(k) < sb;
         let mut d;
         let r = if sym {
             let unit = UnitRows::new(k);
@@ -360,7 +364,7 @@ impl<'a> Encoder<'a> {
         if self.sym {
             let k = self.desc.block_count as usize;
             let rows = MessageRows { msg: self.msg, sb, last: &self.last, k };
-            let mut cv = [0u8; 64 * 8];
+            let mut cv = [0u8; SYM_MAX_LANES_DEC * 8];
             let sbc = sym_bytes(k);
             emit_from_coef(&self.graph, self.kern, &self.d, sbc, k, &rows, id, &mut cv[..sbc], &mut out[..sb])?;
         } else {
@@ -506,7 +510,7 @@ impl Decoder {
     fn try_decode(&mut self) -> Result<DecodeStatus> {
         let sb = self.desc.block_bytes as usize;
         let lanes = self.ids.len();
-        let sym = lanes <= sym_max_lanes() && sym_bytes(lanes) < sb;
+        let sym = lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb;
         let n = self.graph.pm.n as usize;
         // Sized on first use: symbolic mode needs only n coefficient vectors.
         let need = n * if sym { sym_bytes(lanes) } else { sb };
@@ -566,7 +570,7 @@ impl Decoder {
         }
         let rows = SlotRows { data: &self.slots, sb };
         let sbc = sym_bytes(self.sym_lanes);
-        let mut cv = [0u8; 64 * 8];
+        let mut cv = [0u8; SYM_MAX_LANES_DEC * 8];
         emit_from_coef(&self.graph, self.kern, &self.d, sbc, self.sym_lanes, &rows, id, &mut cv[..sbc], out)
     }
 }
