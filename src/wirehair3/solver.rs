@@ -712,6 +712,10 @@ impl PlanJob {
                 PH_PASS1_INIT => {
                     self.use_buckets = ws.order.len() > nb;
                     self.bucket0 = tape.alloc(nb);
+                    // Both passes plus the buckets, so the tape grows without copies.
+                    let pass = ws.row_cols.len() + 3 * ws.order.len();
+                    tape.reserve(2 * pass + 3 * ws.order.len() + 2 * nb);
+                    ws.pass2_ops.reserve(pass);
                     ws.bkt_off.clear();
                     ws.bkt_off.resize(nb + 1, 0);
                     self.enter(ws, if self.use_buckets { PH_BKT_COUNT } else { PH_PASS1 }, None);
@@ -1205,6 +1209,9 @@ impl PlanJob {
                     let len = ws.pass2_ops.len();
                     let lo = self.i;
                     let hi = (lo + (*budget).max(1) as usize).min(len);
+                    if lo == 0 {
+                        tape.reserve(len);
+                    }
                     tape.append_raw(&ws.pass2_ops[lo..hi]);
                     *budget -= (hi - lo) as i64;
                     self.i = hi;

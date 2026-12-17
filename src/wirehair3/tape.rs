@@ -26,7 +26,7 @@ const OP_MULX_XOR: u32 = 2;
 const OP_XTIME_XOR: u32 = 3;
 const OP_MUL: u32 = 4;
 /// Rows ahead that staging prefetches.
-const PF_ROWS: usize = 12;
+const PF_ROWS: usize = 32;
 
 /// A recorded sequence of strip operations.
 #[derive(Default, Clone, PartialEq)]
@@ -62,6 +62,11 @@ impl Tape {
         let b = self.nslots;
         self.nslots += count;
         b as u32
+    }
+
+    /// Reserves room for `words` more op words.
+    pub fn reserve(&mut self, words: usize) {
+        self.ops.reserve(words);
     }
 
     /// Words of recorded ops (for budgeting).
