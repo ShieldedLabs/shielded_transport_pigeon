@@ -1159,6 +1159,54 @@ fn part3(rec: &mut Rec, reps: usize) {
     }
 }
 
+/// Part 4: lossless relay (no rate limit, 1 ms one-way delay, no scheduled loss) with the path MTU clamped so the
+/// TU falls to 512 or 175: throughput of back-to-back batches, where pacing (packets) is the limit. PQ symbols at
+/// these TUs travel as piece trains.
+fn part4(rec: &mut Rec, reps: usize) {
+    let path = PathCfg { rate_bps: 0.0, delay_ns: 1_000_000, queue_bytes: 0, cross: false };
+    for tu in [512usize, 175] {
+        let cond = format!("TU{tu}@lossless");
+        for r in 0..reps {
+            let order: [&'static str; 2] = if r % 2 == 0 { ["ik", "pq"] } else { ["pq", "ik"] };
+            for magic in order {
+                let mut run = Run::start(magic, Some(path));
+                run.warmup();
+                run.relay.as_ref().unwrap().mtu.store(tu + WIRE_OVERHEAD, Ordering::Relaxed);
+                let deadline = now_ns() + 60_000_000_000;
+                let mut reached = u64::MAX;
+                while now_ns() < deadline {
+                    run.latency(16 << 10);
+                    reached = run.tx.stats().get("tu").copied().unwrap_or(u64::MAX);
+                    if reached <= tu as u64 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                rec.put("4-tu-lossless", &cond, "tu_reached", magic, reached as f64);
+                for (len, n) in [(65_536usize, 32u64), (1 << 20, 4)] {
+                    let name = size_name(len);
+                    let s0 = run.tx.stats();
+                    run.relay.as_ref().unwrap().take();
+                    let b = run.batch(len, n);
+                    let c = run.relay.as_ref().unwrap().take();
+                    let s1 = run.tx.stats();
+                    let d = |k: &str| (s1.get(k).copied().unwrap_or(0) - s0.get(k).copied().unwrap_or(0)) as f64;
+                    let ok = b.delivered == b.expected;
+                    let mbs = if ok { b.bytes as f64 / b.secs / 1e6 } else { f64::NAN };
+                    rec.put("4-tu-lossless", &cond, &format!("{name}_MB/s"), magic, mbs);
+                    rec.put("4-tu-lossless", &cond, &format!("{name}_dgrams/msg"), magic, c.fwd as f64 / n as f64);
+                    rec.put("4-tu-lossless", &cond, &format!("{name}_trains/msg"), magic, d("trains") / n as f64);
+                    rec.put("4-tu-lossless", &cond, &format!("{name}_bytes_ratio"), magic, d("bytes_sent") / b.bytes.max(1) as f64);
+                    eprintln!(
+                        "[{:.0}s] rep {r} {cond} {magic} {name}: {:.3} s {mbs:.2} MB/s delivered {}/{} tu {reached} relay {c:?} trains {} abandoned {}",
+                        el(), b.secs, b.delivered, b.expected, d("trains"), d("abandoned")
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn sampler(dir: &str, file: String, pid: u32, secs: u64) -> Option<std::process::Child> {
     (dir != "none").then(|| {
         Command::new("sample")
@@ -1300,6 +1348,9 @@ fn main() {
     }
     if parts.contains(&3) {
         part3(&mut rec, reps);
+    }
+    if parts.contains(&4) {
+        part4(&mut rec, reps);
     }
     rec.table();
 }
