@@ -199,7 +199,12 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
             if let Some((_, s)) = p.connection_stats.iter().next() {
                 return format!(
                     "stats tu={} trains={} abandoned={} packets_sent={} bytes_sent={} lost={} rtt_us={} \
-                     fec_tail_ns={} fec_peak_workers={} local_drops={}",
+                     fec_tail_ns={} fec_peak_workers={} local_drops={} cc_rate_upps={} svc_paused_ns={} svc_episodes={} \
+                     svc_reasons={} out_paused_ns={} rx_lost={} rx_evicted={} fec_ingress_dropped={} fec_timeouts={} \
+                     fec_preempt={} spurious={} app_limited={} rx_packets={} \
+                     rx_completed={} acks_rx={} \
+                     compete={} regime_switches={} drain_probes={} min_rtt_ns={} startup_rtt_ns={} \
+                     startup_active_ns={} pacing_max_burst={} loss_undone={} tu_probes_lost={} spurious_losses={}",
                     s.udp_payload_tu,
                     s.pq_piece_trains,
                     s.pq_piece_trains_abandoned,
@@ -209,7 +214,32 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.rtt_us,
                     s.fec_decode_last_tail_ns,
                     s.fec_decode_peak_workers,
-                    s.local_send_drops
+                    s.local_send_drops,
+                    s.cc_rate_upps,
+                    s.cc_local_service_paused_ns,
+                    s.cc_local_service_episodes,
+                    s.cc_local_service_reasons,
+                    s.cc_out_total_paused_ns,
+                    s.rx_lost,
+                    s.rx_partial_evicted,
+                    s.fec_ingress_dropped_blocks,
+                    s.fec_decode_timeouts,
+                    s.fec_decode_preemptions,
+                    s.spurious_losses,
+                    s.cc_app_limited_entries,
+                    s.rx_packets,
+                    s.rx_messages_completed,
+                    s.ack_packets_received,
+                    s.cc_compete as u64,
+                    s.cc_regime_switches,
+                    s.cc_drain_probes,
+                    s.cc_min_rtt_ns,
+                    s.startup_rtt_ns,
+                    s.startup_active_time_ns,
+                    s.pacing_max_burst,
+                    s.cc_loss_events_undone,
+                    s.tu_probes_lost,
+                    s.spurious_losses
                 );
             }
             ep.request_protocol_stats();
@@ -910,6 +940,9 @@ fn lat_reps(len: usize) -> usize {
 }
 /// Messages per throughput batch.
 fn batch_count(len: usize) -> u64 {
+    if let Some(n) = std::env::var("PQ_IK_BATCH").ok().and_then(|v| v.parse().ok()) {
+        return n;
+    }
     match len {
         0..=65_536 => ((64usize << 20) / len).clamp(64, 100_000) as u64,
         65_537..=1_048_576 => 128,
@@ -1046,55 +1079,108 @@ fn part3(rec: &mut Rec, reps: usize) {
     }
 }
 
-/// Part 4: repeated back-to-back batches of `len` on loopback for `secs`, with `sample` attached to both children.
-fn profile(dir: &str, len: usize, secs: u64) {
-    std::fs::create_dir_all(dir).unwrap();
+fn sampler(dir: &str, file: String, pid: u32, secs: u64) -> Option<std::process::Child> {
+    (dir != "none").then(|| {
+        Command::new("sample")
+            .args([&pid.to_string(), &secs.to_string(), "1", "-mayDie", "-file", &format!("{dir}/{file}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    })
+}
+fn stat_delta(a: &BTreeMap<String, u64>, b: &BTreeMap<String, u64>) -> String {
+    b.iter().map(|(k, v)| format!("{k}={}", v.wrapping_sub(a.get(k).copied().unwrap_or(0)) as i64)).collect::<Vec<_>>().join(" ")
+}
+/// Part 4: `sample` (1 ms) attached to both children for `secs` on loopback. Default: completed batches of
+/// `batch_count(len)` messages one after another, the part-1 throughput state. `deep`: one submission of enough
+/// messages to last the whole window (the deep-queue state). `dir` = "none" runs without a sampler.
+fn profile(dir: &str, len: usize, secs: u64, deep: bool) {
+    if dir != "none" {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let name = format!("{}{}", size_name(len), if deep { "_deep" } else { "" });
     for magic in ["ik", "pq"] {
         let mut run = Run::start(magic, None);
         run.warmup();
         let count = batch_count(len);
-        // Time one batch to size the profiled window.
         let b = run.batch(len, count);
-        let batches = ((secs as f64 + 2.0) / b.secs).ceil().max(1.0) as u64;
-        let first = run.next_id;
-        run.next_id += batches * count;
-        run.tx.cmd(&format!("prep {len} {} {first}", batches * count));
-        run.tx.wait("ok", 600.0).expect("prep");
-        run.rx.cmd(&format!("expect {}", batches * count));
-        run.rx.wait("ok", 10.0).unwrap();
         let (tc0, rc0) = (run.tx.cpu(), run.rx.cpu());
-        run.tx.cmd("go 0");
-        std::thread::sleep(Duration::from_millis(500));
-        let name = size_name(len);
-        let samplers: Vec<_> = [(run.tx.pid(), "tx"), (run.rx.pid(), "rx")]
-            .iter()
-            .map(|&(pid, side)| {
-                Command::new("sample")
-                    .args([&pid.to_string(), &secs.to_string(), "1", "-mayDie", "-file", &format!("{dir}/{magic}_{name}_{side}.txt")])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap()
-            })
-            .collect();
-        for mut s in samplers {
-            let _ = s.wait();
+        let (st0, rs0) = (run.tx.stats(), run.rx.stats());
+        let (mut wall, mut bytes, mut msgs) = (0f64, 0f64, 0u64);
+        let (mut txc, mut rxc) = ((0f64, 0f64, 0f64, 0f64), (0f64, 0f64, 0f64, 0f64));
+        let add = |a: &mut (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
+            a.0 += b.0;
+            a.1 += b.1;
+            a.2 += b.2;
+            a.3 += b.3;
+        };
+        if deep {
+            let n = (((secs as f64 + 2.0) / b.secs).ceil().max(1.0) as u64) * count;
+            let first = run.next_id;
+            run.next_id += n;
+            run.tx.cmd(&format!("prep {len} {n} {first}"));
+            run.tx.wait("ok", 600.0).expect("prep");
+            run.rx.cmd(&format!("expect {n}"));
+            run.rx.wait("ok", 10.0).unwrap();
+            let (t0, r0) = (run.tx.cpu(), run.rx.cpu());
+            run.tx.cmd("go 0");
+            std::thread::sleep(Duration::from_millis(500));
+            let ss: Vec<_> = [(run.tx.pid(), "tx"), (run.rx.pid(), "rx")]
+                .iter()
+                .filter_map(|&(pid, side)| sampler(dir, format!("{magic}_{name}_{side}.txt"), pid, secs))
+                .collect();
+            for mut s in ss {
+                let _ = s.wait();
+            }
+            if dir == "none" {
+                std::thread::sleep(Duration::from_secs(secs));
+            }
+            let d = run.rx.wait("done", run.timeout(len as u64 * n)).unwrap();
+            let s = run.tx.wait("sent", 60.0).unwrap();
+            let (t1, r1) = (run.tx.cpu(), run.rx.cpu());
+            wall = (d[4].parse::<u64>().unwrap() - s[1].parse::<u64>().unwrap()) as f64 / 1e9;
+            bytes = d[2].parse().unwrap();
+            msgs = n;
+            (txc, rxc) = (t1.delta(&t0), r1.delta(&r0));
+        } else {
+            let mut ss: Vec<_> = [(run.tx.pid(), "tx"), (run.rx.pid(), "rx")]
+                .iter()
+                .filter_map(|&(pid, side)| sampler(dir, format!("{magic}_{name}_{side}.txt"), pid, secs))
+                .collect();
+            let end = now_ns() + secs * 1_000_000_000;
+            loop {
+                let b = run.batch(len, count);
+                wall += b.secs;
+                bytes += b.bytes as f64;
+                msgs += b.delivered;
+                add(&mut txc, b.tx_cpu);
+                add(&mut rxc, b.rx_cpu);
+                let running = ss.iter_mut().any(|s| matches!(s.try_wait(), Ok(None)));
+                if !running && now_ns() > end {
+                    break;
+                }
+            }
         }
-        let d = run.rx.wait("done", run.timeout(len as u64 * count * batches)).unwrap();
-        let s = run.tx.wait("sent", 60.0).unwrap();
-        let (tc1, rc1) = (run.tx.cpu(), run.rx.cpu());
-        let t = (d[4].parse::<u64>().unwrap() - s[1].parse::<u64>().unwrap()) as f64 / 1e9;
-        let bytes: f64 = d[2].parse().unwrap();
-        let (tx, rx) = (tc1.delta(&tc0), rc1.delta(&rc0));
+        let _ = (tc0, rc0);
+        let (st1, rs1) = (run.tx.stats(), run.rx.stats());
+        println!("P {magic} {name} tx delta: {}", stat_delta(&st0, &st1));
+        println!("P {magic} {name} rx delta: {}", stat_delta(&rs0, &rs1));
+        let d = |k: &str| st1.get(k).copied().unwrap_or(0) - st0.get(k).copied().unwrap_or(0);
         println!(
-            "P {magic} {name}: {:.0} MB/s over {t:.1} s; tx {:.3} ns/B (sys {:.3}, pump {:.3}), rx {:.3} ns/B (sys {:.3}, pump {:.3})",
-            bytes / t / 1e6,
-            tx.3 / bytes,
-            tx.1 / bytes,
-            tx.2 / bytes,
-            rx.3 / bytes,
-            rx.1 / bytes,
-            rx.2 / bytes
+            "P {magic} {name}: {:.0} MB/s over {wall:.1} s, {msgs} msgs; tx {:.3} ns/B (sys {:.3}, pump {:.3}), \
+             rx {:.3} ns/B (sys {:.3}, pump {:.3}); bytes_sent/delivered {:.3}, packets {}, lost {}, tu {}",
+            bytes / wall / 1e6,
+            txc.3 / bytes,
+            txc.1 / bytes,
+            txc.2 / bytes,
+            rxc.3 / bytes,
+            rxc.1 / bytes,
+            rxc.2 / bytes,
+            d("bytes_sent") as f64 / bytes,
+            d("packets_sent"),
+            d("lost"),
+            st1.get("tu").copied().unwrap_or(0)
         );
     }
 }
@@ -1123,7 +1209,7 @@ fn main() {
     if let Some(dir) = get("--profile") {
         let len = parse_size(&get("--profile-size").unwrap_or("16M".into()));
         let secs: u64 = get("--profile-secs").map_or(8, |s| s.parse().unwrap());
-        profile(&dir, len, secs);
+        profile(&dir, len, secs, args.iter().any(|a| a == "--deep"));
         return;
     }
     if parts.contains(&1) {
