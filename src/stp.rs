@@ -2113,12 +2113,12 @@ impl FecEncoderState {
 /// Pump time per send tick (per connection) given to building FEC encoders: active unit
 /// first, then parked/suspended/retained units, then the next segment's encoder. A large
 /// encode (2 MiB: ~2 ms here) is spread over several ticks while source symbols go out.
+const FEC_ENCODE_SLICE_NS: u64 = 400_000;
 /// Bytes of a PQ unit one segment-flush step copies into its root (about 100 us).
 const PQ_FLUSH_STEP_BYTES: usize = 2 << 20;
 /// Deferred FEC decode work (PQ replay/solve/recovery) one pump pass runs: the pump's
 /// longest decode step is this plus one bounded solver step (about 200 us at K = 60000).
 const FEC_DECODE_SLICE_NS: u64 = 250_000;
-const FEC_ENCODE_SLICE_NS: u64 = 400_000;
 /// The encoder of the next segment of a segmented message, built while the current segment
 /// is sending. It is a prediction of what `start_segment` will cut: used only if the range
 /// and width match exactly, otherwise dropped.
