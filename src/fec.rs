@@ -1782,6 +1782,10 @@ pub mod target_validation {
         pq: bool,
         ratchet: RiskRatchet,
         trace: crate::stp::RiskTraceInfo,
+        /// PQ sender not backlogged (application-limited or idle): `(recent, allowed)`, the measured data
+        /// send rate including application-limited windows and the allowed rate, both capped to the
+        /// planning rate. `None` when backlogged, delay-quieted, or IK. See [`root_send_rate`].
+        app: Option<(u64, u64)>,
     }
     /// Sustained lossless delivery a PQ connection must show before the risk anchor rises to it
     /// (PROTOCOL.md, "Design loss and risk", "Risk anchor ratchet"): `N_SUSTAIN` smoothed RTTs of
@@ -1999,10 +2003,12 @@ pub mod target_validation {
         mode: char,
         smoothed_rtt_ns: u64,
         pq: bool,
+        app: Option<(u64, u64)>,
     ) {
         let mut s = state.0.lock().unwrap();
         s.pq = pq;
         s.rate = rate;
+        s.app = if pq { app } else { None };
         s.anchor = anchor;
         s.mode = mode;
         s.smoothed_rtt_ns = smoothed_rtt_ns;
@@ -2070,6 +2076,7 @@ pub mod target_validation {
         t.p_eff_sum_ppm += t.last_p_eff_ppm;
         t.dup_roots += u64::from(dup);
         t.quiet_roots += u64::from(quiet);
+        t.slow_roots += u64::from(a.slow);
     }
     /// Records proactive repairs planned at a unit's first admission (summed into its root).
     pub(crate) fn trace_proactive(state: &RiskState, proactive: u64) {
@@ -2274,6 +2281,29 @@ pub mod target_validation {
         pub qd_ref_us: f64,
         pub mode: char,
         pub p_base: f64,
+        /// PQ root sent well below the risk anchor by an application-limited sender: no loss is
+        /// expected, so it plans no proactive repair and no tail reserve ([`SLOW_FRACTION`]).
+        pub slow: bool,
+    }
+    /// A PQ root is *slow* when the sender is not backlogged and the rate the root is actually sent at
+    /// ([`root_send_rate`]) is at most this fraction of the risk anchor (PROTOCOL.md, "Design loss and
+    /// risk", "Application-limited roots").
+    pub(crate) const SLOW_FRACTION: f64 = 0.5;
+    /// The rate a root of `packets` data packets is actually sent at by a non-backlogged PQ sender:
+    /// its own packets spread over the horizon `H = max(SRTT, packets / allowed)` (the time it takes at
+    /// the allowed pace, at least one smoothed RTT), on top of the recent send rate, capped to the
+    /// allowed rate. A root that by itself needs at least an RTT at the allowed pace is sent at the
+    /// allowed rate, exactly as before. Rates are in the congestion controller's unit (10^-6 packets/s).
+    pub(crate) fn root_send_rate(recent: u64, allowed: u64, packets: u64, srtt_ns: u64) -> u64 {
+        const UNIT_NS: u128 = 1_000_000_000_000_000; // rate unit x ns per second
+        if allowed == 0 {
+            return 0;
+        }
+        let packets = u128::from(packets);
+        let pace_ns = packets * UNIT_NS / u128::from(allowed);
+        let h_ns = pace_ns.max(u128::from(srtt_ns)).max(1);
+        let own = packets * UNIT_NS / h_ns;
+        (u128::from(recent) + own).min(u128::from(allowed)) as u64
     }
     fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
         let anchor = risk_anchor(&s);
@@ -2349,6 +2379,7 @@ pub mod target_validation {
             queue_delay_us: qd as f64 / 1000.,
             qd_ref_us: s.qd_ref_ns as f64 / 1000.,
             mode: s.mode,
+            slow: false,
         }
     }
     fn dup_config() -> bool {
@@ -2369,7 +2400,8 @@ pub mod target_validation {
         refresh_latch(&mut s);
         duplicate_from(*s, cfg)
     }
-    pub(crate) fn risk_admission(state: &RiskState) -> RiskAdmission {
+    /// Risk admission of a new root of `root_packets` data packets (source packets of the whole root).
+    pub(crate) fn risk_admission(state: &RiskState, root_packets: u64) -> RiskAdmission {
         let cfg = risk_config();
         let rand = rand_config();
         let base = if cfg.is_some() || rand.is_some() {
@@ -2379,7 +2411,19 @@ pub mod target_validation {
         };
         let mut s = state.0.lock().unwrap();
         refresh_latch(&mut s);
-        let a = rand_admission_from(*s, cfg, base, rand);
+        let mut view = *s;
+        let mut slow = false;
+        if let Some((recent, allowed)) = s.app {
+            view.rate = root_send_rate(recent, allowed, root_packets, s.smoothed_rtt_ns);
+            let anchor = risk_anchor(&s);
+            slow = s.anchor != 0 && anchor != 0 && view.rate as f64 <= SLOW_FRACTION * anchor as f64;
+        }
+        let mut a = rand_admission_from(view, cfg, base, rand);
+        if slow {
+            a.slow = true;
+            a.risk = 0.;
+            a.p_eff = base.max(a.p_base);
+        }
         if rand.is_some() {
             s.rand.p_base = a.p_base;
         }
@@ -2406,6 +2450,7 @@ pub mod target_validation {
         tail: Option<f64>,
         root_base: f64,
         pq: bool,
+        root_slow: bool,
     ) -> Result<TailPlan, String> {
         let Some(t) = tail else {
             return Ok(TailPlan::default());
@@ -2435,7 +2480,9 @@ pub mod target_validation {
             .ceil()
             .min(k as f64) as u32;
         let tail_draw = draw(mix_draw ^ 0x5441494c5f525356);
-        let reserve = if kt == 0 {
+        let reserve = if pq && root_slow {
+            0
+        } else if kt == 0 {
             0
         } else if kt <= MAX_PLAN_K {
             plan_for_risk(kt, selector, profile, tail_draw, a, Some(c), pq)?.proactive
@@ -2449,7 +2496,8 @@ pub mod target_validation {
                 tv_override(),
                 MAX_TAIL_PLAN_K,
                 pq,
-            )?
+            )
+            .map(|plan| if pq { pq_pocket_plan(plan, a.p_eff, tv_override().map_or(0.005, |o| o.0)) } else { plan })?
             .proactive
         };
         Ok(TailPlan {
@@ -2466,6 +2514,7 @@ pub mod target_validation {
         mix_draw: u64,
         root_base: f64,
         pq: bool,
+        root_slow: bool,
     ) -> Result<TailPlan, String> {
         let tail = tail_config();
         if tail.is_none() {
@@ -2486,6 +2535,7 @@ pub mod target_validation {
             tail,
             root_base,
             pq,
+            root_slow,
         )
     }
     pub fn configuration() -> (&'static str, f64, f64, u64) {
@@ -2579,6 +2629,9 @@ pub mod target_validation {
         a: RiskAdmission,
         pq: bool,
     ) -> Result<Plan, String> {
+        if pq && a.slow {
+            return slow_plan(k, mix_draw);
+        }
         if risk_config().is_none() && rand_enabled() {
             return plan_with_loss(k, selector, profile, mix_draw, Some((a.p_eff, None)), pq);
         }
@@ -2602,6 +2655,13 @@ pub mod target_validation {
             pq,
         )
     }
+    /// The plan of a slow PQ root ([`RiskAdmission::slow`]): no proactive repair.
+    fn slow_plan(k: u32, mix_draw: u64) -> Result<Plan, String> {
+        if k == 0 || k > PQ_MAX_PLAN_K {
+            return Err("unsupported frozen target K/selector".into());
+        }
+        Ok(Plan { k, proactive: 0, lower: 0, upper: 0, upper_probability: 1., mix_threshold: u64::MAX, mix_draw })
+    }
     fn validate_unit_extent(offset: u32, len: u32, total: u32) -> Result<(), String> {
         if len == 0 || total == 0 || offset.checked_add(len).is_none_or(|end| end > total) {
             return Err("invalid immutable unit extent".into());
@@ -2620,6 +2680,9 @@ pub mod target_validation {
         pq: bool,
     ) -> Result<Plan, String> {
         validate_unit_extent(unit_offset, unit_len, root_total)?;
+        if pq && a.slow {
+            return slow_plan(k, root_draw);
+        }
         if unit_len == root_total {
             return plan_at_admission(k, selector, profile, root_draw, a, pq);
         }
@@ -2741,7 +2804,61 @@ pub mod target_validation {
         loss: Option<(f64, Option<f64>)>,
         pq: bool,
     ) -> Result<Plan, String> {
-        plan_with_policy(k, selector, profile, mix_draw, loss, tv_override(), pq)
+        let plan = plan_with_policy(k, selector, profile, mix_draw, loss, tv_override(), pq)?;
+        if !pq {
+            return Ok(plan);
+        }
+        let (floor, _, _) = policy_parameters(profile, tv_override())?;
+        Ok(pq_pocket_plan(plan, loss.map_or(floor, |l| l.0), floor))
+    }
+    /// PQ pocket sizing (PROTOCOL.md, "Design loss and risk", "PQ pocket sizing"): loss happens only in
+    /// short local pockets, and inside a pocket two consecutive packets are never both lost. A root of
+    /// K <= [`POCKET_SMALL_K`] back-to-back sources loses at most one packet, so it plans exactly one
+    /// repair above the loss floor and none at it.
+    pub(crate) const POCKET_SMALL_K: u32 = 10;
+    /// Above that the pocket margin grows from 0 to [`POCKET_Z_MAX`] standard deviations of the pocket's
+    /// loss count, and from [`POCKET_BLEND_K`] sources on (where a pocket can cover a whole unit) the
+    /// binomial epsilon rule plans alone.
+    pub(crate) const POCKET_BLEND_K: u32 = 1000;
+    pub(crate) const POCKET_Z_MAX: f64 = 3.;
+    /// The pocket-model repair count for `k > POCKET_SMALL_K` sources at design loss `p`: the smallest
+    /// `r` with `r >= p n + z(k) sqrt(p n)`, `n = k + r` (mean and Poisson-bounded spread of the isolated
+    /// losses among the `n` packets sent), `z(k) = POCKET_Z_MAX ln(k/10) / ln(BLEND_K/10)`. Uses only
+    /// `sqrt` and the deterministic `ln_det`, so plans do not depend on libm.
+    pub(crate) fn pocket_repairs(k: u32, p: f64) -> u32 {
+        let small = f64::from(POCKET_SMALL_K);
+        let z = (POCKET_Z_MAX * (ln_det(f64::from(k) / small) / ln_det(f64::from(POCKET_BLEND_K) / small))).clamp(0., POCKET_Z_MAX);
+        // (1 - p) n - z sqrt(p) sqrt(n) - k = 0, solved for sqrt(n).
+        let b = z * p.sqrt();
+        let x = (b + (b * b + 4. * (1. - p) * f64::from(k)).sqrt()) / (2. * (1. - p));
+        let n = (x * x).ceil();
+        (n - f64::from(k)).max(0.) as u32
+    }
+    /// Applies the pocket rule to a PQ plan of `plan.k` sources at design loss `p` (`floor`: the loss floor).
+    /// K = 1 is unchanged (whole frames, duplicated at stepped risk 1).
+    pub(crate) fn pq_pocket_plan(plan: Plan, p: f64, floor: f64) -> Plan {
+        let k = plan.k;
+        let fixed = |r: u32| Plan {
+            k,
+            proactive: r,
+            lower: r,
+            upper: r,
+            upper_probability: 1.,
+            mix_threshold: u64::MAX,
+            mix_draw: plan.mix_draw,
+        };
+        if k < 2 || k >= POCKET_BLEND_K {
+            plan
+        } else if k <= POCKET_SMALL_K {
+            fixed(u32::from(p > floor))
+        } else {
+            let r = pocket_repairs(k, p);
+            if r < plan.upper {
+                fixed(r.min(plan.proactive))
+            } else {
+                plan
+            }
+        }
     }
     fn plan_with_policy(
         k: u32,
@@ -3193,6 +3310,92 @@ pub mod target_validation {
                     }
                     let ik = ikt.elapsed().as_secs_f64() / reps as f64 * 1e6;
                     println!("p {p} K {k}: old {old:.2} us, new PQ {new:.2} us, IK now {ik:.2} us ({x})");
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    mod smallrisk_tests {
+        use super::*;
+        const PPS: u64 = 1_000_000; // one packet per second in the rate unit
+        const SRTT: u64 = 50_000_000;
+        fn state(rate_pps: u64, anchor_pps: u64, app: Option<(u64, u64)>) -> RiskState {
+            let st = RiskState::default();
+            risk_rate(&st, rate_pps * PPS, anchor_pps * PPS, 'C', SRTT, true, app.map(|(r, a)| (r * PPS, a * PPS)));
+            st
+        }
+        #[test]
+        fn smallrisk_root_send_rate() {
+            // 3 packets spread over one SRTT (50 ms) on top of 1500 pkt/s.
+            assert_eq!(root_send_rate(1500 * PPS, 40_000 * PPS, 3, SRTT), 1560 * PPS);
+            // A root needing more than an SRTT at the allowed pace is sent at the allowed rate.
+            assert_eq!(root_send_rate(0, 40_000 * PPS, 72_000, SRTT), 40_000 * PPS);
+            assert_eq!(root_send_rate(0, 0, 3, SRTT), 0);
+        }
+        #[test]
+        fn smallrisk_app_limited_small_root_is_slow() {
+            let st = state(1500, 10_000, Some((1500, 40_000)));
+            let a = risk_admission(&st, 3);
+            assert!(a.slow && a.risk == 0., "{a:?}");
+            let plan = plan_at_unit_admission(3, 2, CONFIG.0, 1, a, 0, 4000, 4000, true).unwrap();
+            assert_eq!((plan.proactive, plan.upper), (0, 0));
+            // Not slow at or above half the anchor (risk 0 there still plans the floor rule).
+            let a = risk_admission(&state(6000, 10_000, Some((6000, 40_000))), 3);
+            assert!(!a.slow && a.risk == 0., "{a:?}");
+        }
+        #[test]
+        fn smallrisk_bursts_and_probing_keep_risk_one() {
+            // 100 MiB from idle: sent at the allowed rate, 4x the anchor.
+            let a = risk_admission(&state(0, 10_000, Some((0, 40_000))), 72_000);
+            assert!(!a.slow && a.risk == 1. && (a.p_eff - 0.1).abs() < 1e-12, "{a:?}");
+            // A 1000-packet root from idle: 20000 pkt/s over one SRTT, 2x the anchor.
+            let a = risk_admission(&state(0, 10_000, Some((0, 40_000))), 1000);
+            assert!(!a.slow && a.risk == 1., "{a:?}");
+            // Backlogged sender growing past the anchor (probing): no app term, risk 1, at any root size.
+            for n in [3, 1000] {
+                let a = risk_admission(&state(12_000, 10_000, None), n);
+                assert!(!a.slow && a.risk == 1., "{a:?}");
+            }
+        }
+        #[test]
+        fn smallrisk_pocket_plan_small_k() {
+            let floor = POLICY.0;
+            for k in 2..=POCKET_SMALL_K {
+                for p in [0.0011, 0.01, 0.05, 0.1] {
+                    let a = RiskAdmission { p_eff: p, ..Default::default() };
+                    let plan = plan_at_admission(k, 2, CONFIG.0, draw(k as u64), a, true).unwrap();
+                    assert_eq!((plan.proactive, plan.lower, plan.upper), (1, 1, 1), "k={k} p={p}");
+                }
+                let a = RiskAdmission { p_eff: floor, ..Default::default() };
+                assert_eq!(plan_at_admission(k, 2, CONFIG.0, 7, a, true).unwrap().proactive, 0, "k={k}");
+            }
+            // K = 1 and IK are unchanged.
+            let a = RiskAdmission { p_eff: 0.1, ..Default::default() };
+            assert_eq!(plan_at_admission(1, 2, CONFIG.0, 7, a, true).unwrap(), plan_with_policy(1, 2, CONFIG.0, 7, Some((0.1, RISK_CONFIG.eps)), tv_override(), true).unwrap());
+            assert_eq!(plan_at_admission(5, 2, CONFIG.0, 7, a, false).unwrap(), plan_with_policy(5, 2, CONFIG.0, 7, Some((0.1, RISK_CONFIG.eps)), tv_override(), false).unwrap());
+        }
+        #[test]
+        fn smallrisk_pocket_plan_monotone_and_converges() {
+            let ps = [0.001, 0.002, 0.005, 0.01, 0.03, 0.05, 0.07, 0.1];
+            let ks: Vec<u32> = (2..=60).chain((61..=3000).step_by(7)).chain([5000, 25000]).collect();
+            for &draw_seq in &[1u64, 99] {
+                let mut prev_p = vec![0u32; ks.len()];
+                for &p in &ps {
+                    let mut prev_k = 0;
+                    for (i, &k) in ks.iter().enumerate() {
+                        let a = RiskAdmission { p_eff: p, ..Default::default() };
+                        let plan = plan_at_admission(k, 2, CONFIG.0, draw(draw_seq), a, true).unwrap();
+                        let eps = plan_with_policy(k, 2, CONFIG.0, draw(draw_seq), Some((p, RISK_CONFIG.eps)), tv_override(), true).unwrap();
+                        assert!(plan.upper >= prev_k && plan.upper >= prev_p[i], "k={k} p={p} {plan:?}");
+                        prev_k = plan.upper;
+                        prev_p[i] = plan.upper;
+                        if k > POCKET_SMALL_K {
+                            assert!(plan.upper <= eps.upper, "never above the epsilon rule: k={k} p={p}");
+                        }
+                        if k >= POCKET_BLEND_K {
+                            assert_eq!(plan, eps, "k={k} p={p}");
+                        }
+                    }
                 }
             }
         }

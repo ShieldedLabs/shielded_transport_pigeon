@@ -1452,6 +1452,9 @@ pub struct RiskTraceInfo {
     pub roots: u64,
     /// Roots admitted while the delay bound quieted presumed risk (rate 0).
     pub quiet_roots: u64,
+    /// PQ roots sent well below the risk anchor by an application-limited sender: no proactive repair,
+    /// no tail reserve (PROTOCOL.md, "Application-limited roots").
+    pub slow_roots: u64,
     /// Roots admitted while whole-frame duplication was active.
     pub dup_roots: u64,
     pub risk_sum_ppm: u64,
@@ -1806,7 +1809,7 @@ impl FecSendSlot {
         let Some(budget) = self.repair_accounting.budget.clone() else {
             return;
         };
-        let (k, draw, root_base, target_state) = {
+        let (k, draw, root_base, root_slow, target_state) = {
             let b = budget.lock().unwrap();
             let mut root = b.root.lock().unwrap();
             if root.target_tail_applied {
@@ -1818,6 +1821,7 @@ impl FecSendSlot {
                 u32::try_from(k).expect("tail root K overflow"),
                 root.target_draw,
                 root.target_risk.p_base,
+                root.target_risk.slow,
                 root.target_state.clone(),
             )
         };
@@ -1830,6 +1834,7 @@ impl FecSendSlot {
             draw,
             root_base,
             self.pq,
+            root_slow,
         )
         .expect("STP_TV_RISK_TAIL reserve search failed");
         let old = self.n;
@@ -4204,7 +4209,8 @@ impl UnreliableSendBuffer {
         }
         len > FEC_SEGMENT_BYTES || self.may_segment(len, payload_len)
     }
-    fn ensure_budget_root(&mut self, root_message: &[u8]) {
+    /// `root_packets`: the root's data packets (sources of the whole root), for the risk admission.
+    fn ensure_budget_root(&mut self, root_message: &[u8], root_packets: u64) {
         let Some(a) = self.fec_adaptive.as_ref() else {
             return;
         };
@@ -4229,7 +4235,7 @@ impl UnreliableSendBuffer {
             cap_percent,
             target_tail_applied: false,
             target_risk: {
-                let a = crate::target_validation::risk_admission(&self.target_state);
+                let a = crate::target_validation::risk_admission(&self.target_state, root_packets);
                 crate::target_validation::trace_root(&self.target_state, &a);
                 a
             },
@@ -4270,8 +4276,9 @@ impl UnreliableSendBuffer {
                 .unwrap()
                 .record(segment.offset, message.len() as u32, k as u64);
         }
+        let root_packets = (k as u64 * total as u64).div_ceil(message.len().max(1) as u64);
         if restart_budget.is_none() {
-            self.ensure_budget_root(&message);
+            self.ensure_budget_root(&message, root_packets);
         }
         let a = self
             .fec_adaptive
@@ -4428,7 +4435,7 @@ impl UnreliableSendBuffer {
                             cap_percent: a.repair_cap_percent(),
                             target_tail_applied: false,
                             target_risk: {
-                                let a = crate::target_validation::risk_admission(&self.target_state);
+                                let a = crate::target_validation::risk_admission(&self.target_state, root_packets);
                                 crate::target_validation::trace_root(&self.target_state, &a);
                                 a
                             },
@@ -4572,7 +4579,7 @@ impl UnreliableSendBuffer {
         self.category_eligible = None;
         self.budget_root = None;
         let cap = if self.may_segment(msg.len(), payload_len) {
-            self.ensure_budget_root(&msg);
+            self.ensure_budget_root(&msg, msg.len().div_ceil(payload_len.max(1)) as u64);
             self.adaptive_unit_cap(payload_len, msg.len())
         } else {
             usize::MAX
@@ -13715,21 +13722,30 @@ pub(crate) fn new_reference_pump_with_options(
                                     // Gated: the FEC and risk planning hint (`PoolGate::share`).
                                     state.gate.plan_upps =
                                         gated.then(|| pool_gate.share(pool_window::PLAN_TOTAL, data_waiting));
+                                    let (risk_rate, risk_app) = if state.delay_quiets_risk(current_time_now_ns) {
+                                        (0, None)
+                                    } else {
+                                        let rate = allowed_bandwidth_upps
+                                            .min(state.gate.plan_upps.unwrap_or(u64::MAX));
+                                        // PQ: headroom the sender never uses is not probing; the risk ratio
+                                        // reads the rate it actually sends at. Backlogged: the measured send
+                                        // rate. Not backlogged: the recent send rate here, plus each new root's
+                                        // own packets at its admission (`root_send_rate`).
+                                        if state.magic1 == CONNECT_MAGIC1_PQ3 {
+                                            match state.risk_send.rate(current_time_now_ns) {
+                                                Some(sent) => (rate.min(sent), None),
+                                                None => {
+                                                    let recent = state.risk_send.recent(current_time_now_ns).min(rate);
+                                                    (recent, Some((recent, rate)))
+                                                }
+                                            }
+                                        } else {
+                                            (rate, None)
+                                        }
+                                    };
                                     crate::target_validation::risk_rate(
                                         &state.target_state,
-                                        if state.delay_quiets_risk(current_time_now_ns) {
-                                            0
-                                        } else {
-                                            let rate = allowed_bandwidth_upps
-                                                .min(state.gate.plan_upps.unwrap_or(u64::MAX));
-                                            // PQ: headroom the backlogged sender never uses is not probing;
-                                            // the risk ratio reads the rate it actually sends at.
-                                            if state.magic1 == CONNECT_MAGIC1_PQ3 {
-                                                rate.min(state.risk_send.rate(current_time_now_ns).unwrap_or(u64::MAX))
-                                            } else {
-                                                rate
-                                            }
-                                        },
+                                        risk_rate,
                                         state.congestion_event_rate_upps,
                                         cubic_mode,
                                         if state.RTT_mean == u16::MAX {
@@ -13738,6 +13754,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.RTT_mean as u64 * 100_000
                                         },
                                         state.magic1 == CONNECT_MAGIC1_PQ3,
+                                        risk_app,
                                     );
                                     let allowed_packets_in_flight = state
                                         .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
@@ -15317,6 +15334,8 @@ struct RiskSendRate {
     srtt_ns: u64,
     /// The last closed window's rate (congestion-controller unit), with its end.
     last: Option<(u64, u64)>,
+    /// The last closed window's rate and end, application-limited windows included.
+    last_any: Option<(u64, u64)>,
 }
 impl RiskSendRate {
     fn sent(&mut self, now: u64, srtt_ns: u64, limited: bool) {
@@ -15326,8 +15345,9 @@ impl RiskSendRate {
         }
         let span = now.saturating_sub(self.start_ns);
         if srtt_ns != 0 && span >= srtt_ns {
-            self.last = (!self.limited && !limited)
-                .then(|| (rate_mul_div(self.packets, 1_000_000_000_000_000, span), now));
+            let rate = rate_mul_div(self.packets, 1_000_000_000_000_000, span);
+            self.last = (!self.limited && !limited).then_some((rate, now));
+            self.last_any = Some((rate, now));
             self.start_ns = now.max(1);
             self.packets = 0;
             self.limited = false;
@@ -15340,6 +15360,22 @@ impl RiskSendRate {
     fn rate(&self, now: u64) -> Option<u64> {
         let (rate, end) = self.last?;
         (!self.limited && now.saturating_sub(end) <= 2 * self.srtt_ns.max(1)).then_some(rate)
+    }
+    /// The recent data send rate, application-limited sending included: the larger of the last closed
+    /// window (if it closed within two smoothed RTTs) and the open window over at least one smoothed RTT.
+    /// An idle sender's open window stretches over the idle time, so its rate falls toward 0.
+    fn recent(&self, now: u64) -> u64 {
+        let srtt = self.srtt_ns.max(1);
+        let closed = self
+            .last_any
+            .filter(|&(_, end)| now.saturating_sub(end) <= 2 * srtt)
+            .map_or(0, |(rate, _)| rate);
+        let open = if self.start_ns == 0 {
+            0
+        } else {
+            rate_mul_div(self.packets, 1_000_000_000_000_000, now.saturating_sub(self.start_ns).max(srtt))
+        };
+        closed.max(open)
     }
 }
 fn push_accepted_cc_event(state: &mut ConnectionStateConnected, e: AcceptedCcEvent) {
