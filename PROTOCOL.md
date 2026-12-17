@@ -2768,6 +2768,63 @@ lossless 500 Mbit/s path, 1000-byte messages every 1 ms. The rate reached
 6816 pps against a 750 pps anchor with no congestion event, and every whole
 message from about 300 ms on was sent twice.
 
+**PQ only (`CONNECT_MAGIC1_PQ3`): risk anchor ratchet and backlogged send
+rate.** The rules below apply only to the risk computation of a PQ connection
+(coded-parity admission, the tail reserve and duplication). The congestion
+controller's own rate curve and anchor never read them. An IK connection
+(`CONNECT_MAGIC1_IK`) uses the rule above unchanged. Model: the network is
+lossless except in short local pockets caused by capacity probing (ours or
+another flow's), so lossless delivery sustained at a rate is evidence that
+this rate is not a probe.
+
+    risk_anchor = max(anchor, ratchet)
+    cc          = ramp(rate_risk / risk_anchor, 0.98, 1.02)
+    rate_risk   = min(rate, send_rate)      (send_rate unknown → rate)
+
+`queue` and `raw = min(cc, queue)` are as above (qd_ref unknown → cc).
+
+The ratchet starts at 0, so risk_anchor is the anchor. It rises to a level L
+only when both of these hold, with N_SUSTAIN = 20 and N_QUIET = 50 (smoothed
+RTTs):
+
+- (a) every ACK-backed delivery-rate sample whose window overlaps the last
+  N_SUSTAIN × RTT is at least L, and those samples form one unbroken run that
+  started at least N_SUSTAIN × RTT ago. L is the minimum of the samples, not
+  their mean.
+- (b) at least N_QUIET × RTT have passed since the last accepted congestion
+  event of any kind, or since connection start if there has been none.
+
+A sample is one closed window of the fresh delivery evidence (see "Delivery
+growth limit"): the data packets newly acknowledged in it, divided by the
+window's span. A window closes after at least the feedback interval (RTT plus
+the peer's maximum ACK delay). A window in which the sender was ever
+application-limited, in an outage or not data-active breaks the run. So does
+a zero-rate window, and the run restarts at the next good sample. The
+pump-wide outgoing cap (`held`) does not break the run: delivery at a
+locally capped rate is still lossless delivery at that rate. The ratchet only
+moves upward. Every accepted congestion event sets it to the new anchor and
+restarts the quiet period of (b). A TU change rescales it like the anchor
+and restarts the run. Samples finer than the ring of 32 merge pairwise
+(latest end, lower rate), which can only lower L.
+
+send_rate is the data-packet rate the sender actually sent while
+backlogged. It is measured over consecutive windows of at least one smoothed
+RTT, so a single pacing burst does not spike it. A window in which the sender
+was application-limited or in an outage gives no value. So does a window
+whose end is more than 2 RTTs old, or one followed by an application-limited
+period. With no value, rate_risk = rate. The reason for rate_risk: rate is the
+allowed rate, which the delivery-growth limit lets run up to 2× (4× in
+startup) the delivered rate. On a sender limited by its own CPU or by the
+pump, the allowed rate therefore stays a constant factor above any
+delivery-backed anchor, however long lossless delivery lasts. Allowed
+headroom the sender never uses is not probing; sending above the sustained
+level is. The tail's kt uses the same rate_risk on PQ.
+
+Effect, lossless loopback: before this rule the risk was 1 on every root (rate
+/ anchor ≈ 300). With it the ratchet tracks the delivered rate, rate_risk
+tracks the sent rate, and the ratio settles near 1. The first roots of a
+connection, before N_QUIET × RTT, keep the old behaviour.
+
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
 else 0. Latch (HOLD = 1 RTT, HOLD_MAX = 10 RTT): when no latch is active and
