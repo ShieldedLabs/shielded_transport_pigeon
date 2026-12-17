@@ -367,7 +367,8 @@ fn accept(read: ReadHello, cx: &mut HelloContext<'_>) {
                 pq: None,
             },
             handshake_hash,
-            unreliable_send_buffer: SendQueues::new(cx.send_queue_count, cx.send_buffer_params),
+            unreliable_send_buffer: SendQueues::new(cx.send_queue_count, cx.send_buffer_params)
+                .with_magic1(my_kp.magic1),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
             unreliable_fec: FecRecvSlot::new_ring(1024),
