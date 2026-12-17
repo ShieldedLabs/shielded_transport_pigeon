@@ -48,7 +48,7 @@ fn same_output(a: &Encoder, b: &Encoder, k: u32) {
 
 #[test]
 fn job_matches_blocking_encoder() {
-    for &(k, s) in &[(2u32, 1216u32), (40, 1216), (300, 64), (1748, 1216), (5000, 192)] {
+    for &(k, s) in &[(2u32, 1216u32), (40, 1216), (300, 64), (1748, 1216), (5000, 192), (20000, 64)] {
         let m = msg((k * s) as usize - 3, k as u64);
         let desc = Descriptor::new(m.len() as u64, s, 5).unwrap();
         let reference = Encoder::new(desc, &m).unwrap();
@@ -65,6 +65,34 @@ fn job_matches_blocking_encoder() {
         while job.run(&mut EncodeBudget::steps(3)) == JobPoll::Pending {}
         same_output(&reference, &job.into_encoder().unwrap(), k);
         assert!(calls >= 1);
+    }
+}
+
+/// The sliced plan (one bounded step at a time) gives the blocking plan's tape.
+#[test]
+fn plan_job_matches_blocking_plan() {
+    for desc in [
+        Descriptor::new(1748 * 1216 - 5, 1216, 2).unwrap(),
+        Descriptor::new(30000 * 64, 64, 11).unwrap(),
+        Descriptor::new_pq(3000 * 1408 - 77, 1408).unwrap(),
+        Descriptor::new_pq(40 * 1408, 1408).unwrap(),
+    ] {
+        let reference = EncoderPlan::new(desc).unwrap();
+        let mut job = EncoderPlanJob::new(desc).unwrap();
+        let mut steps = 0;
+        let plan = loop {
+            steps += 1;
+            if let Some(r) = job.step() {
+                break r.unwrap();
+            }
+        };
+        assert!(job.step().is_some());
+        assert!(plan.coef == reference.coef);
+        assert_eq!(plan.tape.is_some(), reference.tape.is_some());
+        if let (Some(a), Some(b)) = (&plan.tape, &reference.tape) {
+            assert!(**a == **b, "tape differs for K={}", desc.block_count);
+            assert!(steps > 1);
+        }
     }
 }
 
@@ -119,6 +147,43 @@ fn jobs_report() {
             }
         }
         let total = t0.elapsed().as_secs_f64() * 1e3;
+        let mut full = Vec::new();
+        let t1 = Instant::now();
+        let mut job = EncoderJob::new(desc, &m).unwrap();
+        loop {
+            let t = Instant::now();
+            let r = job.run(&mut EncodeBudget::steps(1));
+            full.push(t.elapsed().as_secs_f64() * 1e6);
+            if r != JobPoll::Pending {
+                break;
+            }
+        }
+        let ftotal = t1.elapsed().as_secs_f64() * 1e3;
+        // Per-phase maximum plan step.
+        let mut pj = EncoderPlanJob::new(desc).unwrap();
+        let mut per: std::collections::BTreeMap<u8, (usize, f64)> = Default::default();
+        loop {
+            let ph = pj.phase();
+            let t = Instant::now();
+            let r = pj.step();
+            let us = t.elapsed().as_secs_f64() * 1e6;
+            let e = per.entry(ph).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 = e.1.max(us);
+            if r.is_some() {
+                break;
+            }
+        }
+        println!("  plan steps by phase (phase: count/max us): {:?}", per.iter().map(|(k, v)| format!("{k}:{}/{:.0}", v.0, v.1)).collect::<Vec<_>>().join(" "));
+        full.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |v: &Vec<f64>, x: f64| v[((v.len() - 1) as f64 * x) as usize];
+        println!(
+            "K={k} S={s}: full EncoderJob::new {} steps, total {ftotal:.2} ms, step us p50 {:.0} p99 {:.0} max {:.0}",
+            full.len(),
+            q(&full, 0.5),
+            q(&full, 0.99),
+            q(&full, 1.0)
+        );
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
         println!(

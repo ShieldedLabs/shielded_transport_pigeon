@@ -364,3 +364,19 @@ fn tape_phases() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn graph_speed() {
+    let s: u64 = 1216;
+    for k in std::env::var("WH3_BENCH_K").unwrap_or("1748,16384,60000".into()).split(',').map(|x| x.parse::<u64>().unwrap()) {
+        let desc = Descriptor::new(k * s, s as u32, 3).unwrap();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            std::hint::black_box(super::build_graph(&desc).unwrap());
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("K={k}: build_graph {best:.3} ms");
+    }
+}

@@ -31,7 +31,7 @@ const OP_SETF: u32 = 6;
 pub const LOAD_CHUNK: usize = 256;
 
 /// A recorded sequence of strip operations.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Tape {
     ops: Vec<u32>,
     consts: Vec<u64>,

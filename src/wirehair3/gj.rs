@@ -20,34 +20,49 @@ pub struct GjWs {
     blk: Vec<u32>,
 }
 
-/// Eliminates over `nrows` rows of `uw` words (`bits`) and records the data
-/// work on their blocks (physical row `i` is tape slot `base + i`; the
-/// combination tables use `GROUPS * 16` slots from `tab`). Only rows `< eligible` may become
-/// pivots; the others (heavy rows) are just reduced. Appends `(column,
-/// logical row)` for each pivot. Afterwards logical row `i` has its bits at
-/// `bits[i]` and its data at physical row `ws.perm[i]`.
-#[allow(clippy::too_many_arguments)]
-pub fn eliminate(
-    bits: &mut [u64],
-    uw: usize,
-    u: usize,
-    nrows: usize,
-    eligible: usize,
-    tape: &mut Tape,
-    base: u32,
-    ws: &mut GjWs,
-    pivots: &mut Vec<(u32, u32)>,
-) {
-    ws.perm.clear();
-    ws.perm.extend(0..nrows as u32);
-    ws.blk.clear();
-    ws.blk.resize(nrows, 0);
-    let tab = tape.alloc(GROUPS * 16);
-    let mut rank = 0usize;
-    let mut col = 0usize;
-    let mut before = [0u32; BLOCK];
-    let mut pphys = [0usize; BLOCK];
-    while col < u && rank < eligible {
+/// Resumable elimination: [`GjRun::start`], then [`GjRun::block`] until it
+/// returns true. Each block eliminates up to [`BLOCK`] pivots.
+#[derive(Default)]
+pub struct GjRun {
+    rank: usize,
+    col: usize,
+    tab: u32,
+    done: bool,
+}
+
+impl GjRun {
+    pub fn start(nrows: usize, tape: &mut Tape, ws: &mut GjWs) -> Self {
+        ws.perm.clear();
+        ws.perm.extend(0..nrows as u32);
+        ws.blk.clear();
+        ws.blk.resize(nrows, 0);
+        let tab = tape.alloc(GROUPS * 16);
+        GjRun { rank: 0, col: 0, tab, done: false }
+    }
+
+    /// One block of pivots; true when the elimination is complete.
+    #[allow(clippy::too_many_arguments)]
+    pub fn block(
+        &mut self,
+        bits: &mut [u64],
+        uw: usize,
+        u: usize,
+        nrows: usize,
+        eligible: usize,
+        tape: &mut Tape,
+        base: u32,
+        ws: &mut GjWs,
+        pivots: &mut Vec<(u32, u32)>,
+    ) -> bool {
+        if self.done || self.col >= u || self.rank >= eligible {
+            self.done = true;
+            return true;
+        }
+        let tab = self.tab;
+        let mut rank = self.rank;
+        let mut col = self.col;
+        let mut before = [0u32; BLOCK];
+        let mut pphys = [0usize; BLOCK];
         let mut n = 0usize;
         while col < u && n < BLOCK && rank < eligible {
             let (w, bit) = (col / 64, 1u64 << (col % 64));
@@ -93,7 +108,8 @@ pub fn eliminate(
             col += 1;
         }
         if n == 0 {
-            break;
+            self.done = true;
+            return true;
         }
         // P_t = (row at block start) ^ sum of earlier P's absorbed before pivoting.
         for t in 0..n {
@@ -143,5 +159,30 @@ pub fn eliminate(
             }
             tape.end_srcs(at);
         }
+        self.rank = rank;
+        self.col = col;
+        false
     }
+}
+
+/// Eliminates over `nrows` rows of `uw` words (`bits`) and records the data
+/// work on their blocks (physical row `i` is tape slot `base + i`; the
+/// combination tables use `GROUPS * 16` slots from `tab`). Only rows `< eligible` may become
+/// pivots; the others (heavy rows) are just reduced. Appends `(column,
+/// logical row)` for each pivot. Afterwards logical row `i` has its bits at
+/// `bits[i]` and its data at physical row `ws.perm[i]`.
+#[allow(clippy::too_many_arguments)]
+pub fn eliminate(
+    bits: &mut [u64],
+    uw: usize,
+    u: usize,
+    nrows: usize,
+    eligible: usize,
+    tape: &mut Tape,
+    base: u32,
+    ws: &mut GjWs,
+    pivots: &mut Vec<(u32, u32)>,
+) {
+    let mut run = GjRun::start(nrows, tape, ws);
+    while !run.block(bits, uw, u, nrows, eligible, tape, base, ws, pivots) {}
 }

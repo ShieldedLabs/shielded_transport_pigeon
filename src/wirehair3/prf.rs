@@ -456,23 +456,154 @@ pub struct Precode {
     pub tag_r: Vec<Tag96>,
 }
 
-/// `build_precode_and_tags_impl<uint16_t>`, serial path.
-pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) -> bool {
-    let n = pm.n as usize;
-    let s = pm.s as usize;
-    let max_d = (pm.c0 + pm.c1) as usize;
-    let m = pm.tag_m;
-    let m3 = 3 * m as usize;
-    let mut col_rows = vec![0u16; n * max_d];
-    let mut row_deg = vec![0u32; s];
+/// Tag-coordinate generator state carried between `PrecodeJob` steps.
+enum TagState {
+    Start,
+    Pool(Vec<u16>),
+    Lattice { sb: [[u8; 128]; 3], u: u32, v: u32, w: u32, dx: u32, dy: u32, dz: u32 },
+}
 
-    let mut rng = SipStream::new(keys.chk_k0, keys.chk_k1);
+/// Resumable `build_precode_and_tags`: the same computation in bounded slices.
+pub struct PrecodeJob {
+    pm: PcParams,
+    keys: PrfKeys,
+    phase: u8,
+    i: usize,
+    rng: SipStream,
+    col_rows: Vec<u16>,
+    row_deg: Vec<u32>,
+    tag: TagState,
+}
+
+/// Approximate cost (work units ~ ns) per column of each `PrecodeJob` loop.
+const COST_GEN: i64 = 14;
+const COST_FILL: i64 = 4;
+const COST_TAG: i64 = 6;
+
+/// Items of a loop over `i..n` that fit in `budget`, at least one.
+#[inline]
+fn chunk_end(i: usize, n: usize, budget: &mut i64, cost: i64) -> usize {
+    let room = (*budget / cost).max(1) as usize;
+    let hi = n.min(i.saturating_add(room));
+    *budget -= (hi - i) as i64 * cost;
+    hi
+}
+
+impl PrecodeJob {
+    pub fn new(pm: &PcParams, keys: &PrfKeys) -> Self {
+        PrecodeJob {
+            pm: *pm,
+            keys: *keys,
+            phase: 0,
+            i: 0,
+            rng: SipStream::new(keys.chk_k0, keys.chk_k1),
+            col_rows: Vec::new(),
+            row_deg: Vec::new(),
+            tag: TagState::Start,
+        }
+    }
+
+    /// Runs until `budget` work units are spent (at least one item).
+    /// Returns `Some(ok)` when finished.
+    pub fn step(&mut self, out: &mut Precode, budget: &mut i64) -> Option<bool> {
+        let n = self.pm.n as usize;
+        let s = self.pm.s as usize;
+        let max_d = (self.pm.c0 + self.pm.c1) as usize;
+        loop {
+            match self.phase {
+                0 => {
+                    self.col_rows = vec![0u16; n * max_d];
+                    self.row_deg = vec![0u32; s];
+                    self.phase = 1;
+                    self.i = 0;
+                }
+                1 => {
+                    let lo = self.i;
+                    let hi = chunk_end(lo, n, budget, COST_GEN);
+                    self.gen_cols(lo, hi);
+                    self.i = hi;
+                    if hi == n {
+                        self.phase = 2;
+                    }
+                }
+                2 => {
+                    let row_deg = &mut self.row_deg;
+                    out.offsets.clear();
+                    out.offsets.resize(s + 1, 0);
+                    let mut total = 0u32;
+                    for r in 0..s {
+                        let d = row_deg[r];
+                        out.offsets[r] = total;
+                        row_deg[r] = total;
+                        total += d;
+                    }
+                    out.offsets[s] = total;
+                    out.cols.clear();
+                    out.cols.resize(total as usize, 0);
+                    *budget -= s as i64 * 2 + total as i64;
+                    self.phase = 3;
+                    self.i = 0;
+                }
+                3 => {
+                    let lo = self.i;
+                    let hi = chunk_end(lo, n, budget, COST_FILL);
+                    let (col_rows, row_deg) = (&self.col_rows, &mut self.row_deg);
+                    for i in lo..hi {
+                        let cr = &col_rows[i * max_d..(i + 1) * max_d];
+                        for &r in cr {
+                            if r == SENTINEL16 {
+                                break;
+                            }
+                            let cur = &mut row_deg[r as usize];
+                            out.cols[*cur as usize] = i as u16;
+                            *cur += 1;
+                        }
+                    }
+                    self.i = hi;
+                    if hi == n {
+                        self.col_rows = Vec::new();
+                        self.row_deg = Vec::new();
+                        self.phase = 4;
+                    }
+                }
+                4 => {
+                    if !self.tags_start(out) {
+                        return Some(false);
+                    }
+                    *budget -= 3 * self.pm.tag_m as i64 * 20;
+                    self.i = 0;
+                    self.phase = 5;
+                    if matches!(self.tag, TagState::Start) {
+                        return Some(true);
+                    }
+                }
+                _ => {
+                    let lo = self.i;
+                    let hi = chunk_end(lo, n, budget, COST_TAG);
+                    self.tags_run(out, lo, hi);
+                    self.i = hi;
+                    if hi == n {
+                        self.tag = TagState::Start;
+                        return Some(true);
+                    }
+                }
+            }
+            if *budget <= 0 {
+                return None;
+            }
+        }
+    }
+
+    fn gen_cols(&mut self, lo: usize, hi: usize) {
+        let PrecodeJob { pm, rng, col_rows, row_deg, .. } = self;
+        let max_d = (pm.c0 + pm.c1) as usize;
+
     if pm.c0 == 2 && pm.c1 == 1 && pm.s >= 4 && pm.s <= 32768 {
         let bias_225 = pm.k >= 769 && pm.k <= 2048;
         let s0 = pm.s as u64;
         let s1 = pm.s as u64 - 1;
         let s2 = pm.s as u64 - 2;
-        for i in 0..n {
+        for i in lo..hi {
             let w = rng.next_u64();
             let has3 = if bias_225 { ((w >> 62) == 3) as u32 } else { (w >> 63) as u32 };
             let r0 = if bias_225 { ((w & 0xFFFFF) * s0) >> 20 } else { ((w & 0x1FFFFF) * s0) >> 21 } as u32;
@@ -499,7 +630,7 @@ pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) 
         let s2 = s0 - 2;
         let s3 = s0 - 3;
         let s4 = s0 - 4;
-        for i in 0..n {
+        for i in lo..hi {
             let w = rng.next_u64();
             let extra = (w >> 63) as u32;
             let draws = pm.c0 + extra;
@@ -566,7 +697,7 @@ pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) 
         let s3 = s0 - 3;
         let s4 = s0 - 4;
         let s5 = s0 - 5;
-        for i in 0..n {
+        for i in lo..hi {
             let w = rng.next_u64();
             let extra = (w >> 63) as u32;
             let draws = 5 + extra;
@@ -643,7 +774,7 @@ pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) 
         }
     } else {
         let c1_mask = (1u32 << pm.c1) - 1;
-        for i in 0..n {
+        for i in lo..hi {
             let bits = rng.next_u32() & c1_mask;
             let extra = if pm.c1 <= 2 { (bits & 1) + ((bits >> 1) & 1) } else { bits.count_ones() };
             let draws = if pm.c0 + extra <= pm.s { pm.c0 + extra } else { pm.s };
@@ -663,75 +794,46 @@ pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) 
         }
     }
 
-    out.offsets.clear();
-    out.offsets.resize(s + 1, 0);
-    let mut total = 0u32;
-    for r in 0..s {
-        let d = row_deg[r];
-        out.offsets[r] = total;
-        row_deg[r] = total;
-        total += d;
-    }
-    out.offsets[s] = total;
-    out.cols.clear();
-    out.cols.resize(total as usize, 0);
-    for i in 0..n {
-        let cr = &col_rows[i * max_d..(i + 1) * max_d];
-        for &r in cr {
-            if r == SENTINEL16 {
-                break;
-            }
-            let cur = &mut row_deg[r as usize];
-            out.cols[*cur as usize] = i as u16;
-            *cur += 1;
-        }
     }
 
-    // Pass 2: heavy tags and tag coordinates.
-    let invm = make_inv42(m);
-    let mut rng = SipStream::new(keys.tag_k0, keys.tag_k1);
-    let h_mask: u64 = if pm.h >= 64 { !0 } else { (1u64 << pm.h) - 1 };
-    out.tag_r.clear();
-    out.tag_r.resize(m3, Tag96::default());
-    if pm.h <= 32 {
-        for t in out.tag_r.iter_mut() {
-            let w0 = rng.next_u64();
-            t.a = w0 & h_mask;
-            t.b = (w0 >> pm.h) & h_mask;
-        }
-    } else {
-        for t in out.tag_r.iter_mut() {
-            let w0 = rng.next_u64();
-            let w1 = rng.next_u64();
-            t.a = w0 & h_mask;
-            t.b = ((w0 >> 48) | (w1 << 16)) & h_mask;
-        }
-    }
-    out.tag_coords_3.clear();
-    out.tag_coords_3.resize(3 * n, 0);
-    let tc = &mut out.tag_coords_3;
-    if pm.tag_dim == 2 {
-        let pop = m * m;
-        let mut pool: Vec<u16> = (0..pop).map(|i| i as u16).collect();
-        for i in 0..n {
-            let j = rng.next_uniform(pop - i as u32) as usize;
-            let code = pool[j] as u32;
-            pool[j] = pool[(pop - i as u32 - 1) as usize];
-            let r0 = div_inv42(code, invm);
-            let r1 = code - r0 * m;
-            let mut r2 = r0 + r1;
-            if r2 >= m {
-                r2 -= m;
+    /// Heavy tags, then the tag-coordinate generator setup (small tag sets run whole).
+    fn tags_start(&mut self, out: &mut Precode) -> bool {
+        let pm = self.pm;
+        let keys = self.keys;
+        let n = pm.n as usize;
+        let m = pm.tag_m;
+        let m3 = 3 * m as usize;
+        let invm = make_inv42(m);
+        let mut rng = SipStream::new(keys.tag_k0, keys.tag_k1);
+        let h_mask: u64 = if pm.h >= 64 { !0 } else { (1u64 << pm.h) - 1 };
+        out.tag_r.clear();
+        out.tag_r.resize(m3, Tag96::default());
+        if pm.h <= 32 {
+            for t in out.tag_r.iter_mut() {
+                let w0 = rng.next_u64();
+                t.a = w0 & h_mask;
+                t.b = (w0 >> pm.h) & h_mask;
             }
-            tc[i * 3] = r0 as u8;
-            tc[i * 3 + 1] = r1 as u8;
-            tc[i * 3 + 2] = r2 as u8;
+        } else {
+            for t in out.tag_r.iter_mut() {
+                let w0 = rng.next_u64();
+                let w1 = rng.next_u64();
+                t.a = w0 & h_mask;
+                t.b = ((w0 >> 48) | (w1 << 16)) & h_mask;
+            }
         }
-    } else {
-        let m2 = m * m;
-        let pop = m2 * m;
-        let inv2 = make_inv42(m2);
-        let pop_thresh = ((1u64 << 32) % pop as u64) as u32;
+        out.tag_coords_3.clear();
+        out.tag_coords_3.resize(3 * n, 0);
+        let tc = &mut out.tag_coords_3;
+        if pm.tag_dim == 2 {
+            let pop = m * m;
+            self.tag = TagState::Pool((0..pop).map(|i| i as u16).collect());
+        } else {
+            let m2 = m * m;
+            let pop = m2 * m;
+            let inv2 = make_inv42(m2);
+            let pop_thresh = ((1u64 << 32) % pop as u64) as u32;
+
         if pm.n <= 200 {
             let hcap: u32 = if pm.n <= 128 { 256 } else { 512 };
             let hmask = hcap - 1;
@@ -765,10 +867,12 @@ pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) 
                 tc[i * 3 + 1] = y as u8;
                 tc[i * 3 + 2] = z as u8;
             }
-        } else {
-            if !(2..=128).contains(&m) {
-                return false;
-            }
+                self.tag = TagState::Start;
+            } else {
+                if !(2..=128).contains(&m) {
+                    return false;
+                }
+
             let mut sb0 = [0u8; 128];
             let mut sb1 = [0u8; 128];
             let mut sb2 = [0u8; 128];
@@ -805,36 +909,87 @@ pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) 
                     dz = 1;
                 }
             }
-            let addm = |a: u32, b: u32| -> u32 {
-                let r = a + b;
-                if r >= m { r - m } else { r }
-            };
-            for i in 0..n {
-                let u1 = addm(addm(u, sb0[v as usize] as u32), sb1[w as usize] as u32);
-                let v1 = addm(addm(v, sb2[w as usize] as u32), sb0[u1 as usize] as u32);
-                let w1 = addm(addm(w, sb1[u1 as usize] as u32), sb2[v1 as usize] as u32);
-                if pm.n <= 8192 {
-                    let u2 = addm(addm(u1, sb2[v1 as usize] as u32), sb0[w1 as usize] as u32);
-                    let v2 = addm(addm(v1, sb1[w1 as usize] as u32), sb2[u2 as usize] as u32);
-                    tc[i * 3] = u2 as u8;
-                    tc[i * 3 + 1] = v2 as u8;
-                } else {
-                    tc[i * 3] = u1 as u8;
-                    tc[i * 3 + 1] = v1 as u8;
+                let _ = invm;
+                self.tag = TagState::Lattice { sb: [sb0, sb1, sb2], u, v, w, dx, dy, dz };
+            }
+        }
+        self.rng = rng;
+        true
+    }
+
+    fn tags_run(&mut self, out: &mut Precode, lo: usize, hi: usize) {
+        let pm = self.pm;
+        let m = pm.tag_m;
+        let invm = make_inv42(m);
+        let tc = &mut out.tag_coords_3;
+        let rng = &mut self.rng;
+        match &mut self.tag {
+            TagState::Start => {}
+            TagState::Pool(pool) => {
+                let pop = m * m;
+                for i in lo..hi {
+
+            let j = rng.next_uniform(pop - i as u32) as usize;
+            let code = pool[j] as u32;
+            pool[j] = pool[(pop - i as u32 - 1) as usize];
+            let r0 = div_inv42(code, invm);
+            let r1 = code - r0 * m;
+            let mut r2 = r0 + r1;
+            if r2 >= m {
+                r2 -= m;
+            }
+            tc[i * 3] = r0 as u8;
+            tc[i * 3 + 1] = r1 as u8;
+            tc[i * 3 + 2] = r2 as u8;
                 }
-                tc[i * 3 + 2] = w1 as u8;
-                w += dz;
-                let cy = (w >= m) as u32;
-                w -= cy * m;
-                v += dy + cy;
-                let cx = (v >= m) as u32;
-                v -= cx * m;
-                u += dx + cx;
-                if u >= m {
-                    u -= m;
+            }
+            TagState::Lattice { sb, u: pu, v: pv, w: pw, dx, dy, dz } => {
+                let [sb0, sb1, sb2] = &*sb;
+                let (dx, dy, dz) = (*dx, *dy, *dz);
+                let (mut u, mut v, mut w) = (*pu, *pv, *pw);
+                let addm = |a: u32, b: u32| -> u32 {
+                    let r = a + b;
+                    if r >= m { r - m } else { r }
+                };
+                for i in lo..hi {
+
+            let u1 = addm(addm(u, sb0[v as usize] as u32), sb1[w as usize] as u32);
+            let v1 = addm(addm(v, sb2[w as usize] as u32), sb0[u1 as usize] as u32);
+            let w1 = addm(addm(w, sb1[u1 as usize] as u32), sb2[v1 as usize] as u32);
+            if pm.n <= 8192 {
+                let u2 = addm(addm(u1, sb2[v1 as usize] as u32), sb0[w1 as usize] as u32);
+                let v2 = addm(addm(v1, sb1[w1 as usize] as u32), sb2[u2 as usize] as u32);
+                tc[i * 3] = u2 as u8;
+                tc[i * 3 + 1] = v2 as u8;
+            } else {
+                tc[i * 3] = u1 as u8;
+                tc[i * 3 + 1] = v1 as u8;
+            }
+            tc[i * 3 + 2] = w1 as u8;
+            w += dz;
+            let cy = (w >= m) as u32;
+            w -= cy * m;
+            v += dy + cy;
+            let cx = (v >= m) as u32;
+            v -= cx * m;
+            u += dx + cx;
+            if u >= m {
+                u -= m;
+            }
                 }
+                (*pu, *pv, *pw) = (u, v, w);
             }
         }
     }
-    true
+}
+
+/// `build_precode_and_tags_impl<uint16_t>`, serial path.
+pub fn build_precode_and_tags(pm: &PcParams, keys: &PrfKeys, out: &mut Precode) -> bool {
+    let mut job = PrecodeJob::new(pm, keys);
+    loop {
+        let mut budget = i64::MAX;
+        if let Some(ok) = job.step(out, &mut budget) {
+            return ok;
+        }
+    }
 }

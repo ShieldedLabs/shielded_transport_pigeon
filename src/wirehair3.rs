@@ -394,24 +394,13 @@ pub struct EncoderPlan {
 
 impl EncoderPlan {
     pub fn new(desc: Descriptor) -> Result<Self> {
-        let graph = build_graph(&desc)?;
-        let kern = kernels::select();
-        let sb = desc.block_bytes as usize;
-        let k = desc.block_count as usize;
-        let sym_max = if kern.fast_mul { SYM_MAX_LANES_ENC_FAST_MUL } else { SYM_MAX_LANES_ENC };
-        let mut coef = Vec::new();
-        let mut tape = None;
-        let ids: Vec<u32> = (0..k as u32).collect();
-        let mut ws = Workspace::default();
-        if k <= sym_max && sym_bytes(k) < sb {
-            let unit = UnitRows::new(k);
-            coef = vec![0u8; graph.pm.n as usize * unit.sbc];
-            solver::solve(&graph, kern, &ids, &unit, unit.sbc, &mut ws, &mut coef).map_err(|_| Error::BadSeed)?;
-        } else {
-            solver::plan(&graph, &ids, &mut ws).map_err(|_| Error::BadSeed)?;
-            tape = Some(std::sync::Arc::new(core::mem::take(&mut ws.tape)));
+        let mut job = EncoderPlanJob::new(desc)?;
+        loop {
+            let mut budget = i64::MAX;
+            if let Some(r) = job.run_units(&mut budget) {
+                return r;
+            }
         }
-        Ok(EncoderPlan { desc, graph, kern, coef, tape })
     }
 
     pub fn descriptor(&self) -> Descriptor {
@@ -421,6 +410,116 @@ impl EncoderPlan {
     /// True when encoders from this plan need no solve of their own.
     pub fn is_symbolic(&self) -> bool {
         !self.coef.is_empty()
+    }
+}
+
+/// Plan work units (roughly ns on an Apple M core) one [`EncoderPlanJob`]
+/// step (and so one plan step of an [`EncoderJob`]) runs.
+pub const PLAN_STEP_UNITS: i64 = 70_000;
+
+/// [`EncoderPlan::new`] in bounded slices: call [`Self::step`] until it
+/// returns the plan. The result is identical to [`EncoderPlan::new`] (it is
+/// the same code, run with an unlimited budget there).
+pub struct EncoderPlanJob {
+    desc: Descriptor,
+    kern: &'static KernelTable,
+    pm: prf::PcParams,
+    keys: prf::PrfKeys,
+    pre: prf::Precode,
+    pre_job: Option<prf::PrecodeJob>,
+    graph: Option<Graph>,
+    ids: Vec<u32>,
+    ws: Workspace,
+    job: solver::PlanJob,
+    done: bool,
+}
+
+impl EncoderPlanJob {
+    pub fn new(desc: Descriptor) -> Result<Self> {
+        let k = desc.block_count;
+        let pm = prf::get_pc_params(k).ok_or(Error::InvalidSize)?;
+        let keys = if desc.profile == PROFILE_PQ_2026_12 {
+            prf::derive_prf_keys_m1(PROFILE_PQ_2026_12, 0, desc.seed, k)
+        } else {
+            prf::derive_prf_keys(PROFILE_STANDARD_2026_12, desc.message_bytes, desc.block_bytes, desc.seed, k)
+        };
+        Ok(EncoderPlanJob {
+            desc,
+            kern: kernels::select(),
+            pm,
+            keys,
+            pre: prf::Precode { offsets: Vec::new(), cols: Vec::new(), tag_coords_3: Vec::new(), tag_r: Vec::new() },
+            pre_job: Some(prf::PrecodeJob::new(&pm, &keys)),
+            graph: None,
+            ids: Vec::new(),
+            ws: Workspace::default(),
+            job: solver::PlanJob::default(),
+            done: false,
+        })
+    }
+
+    /// Diagnostics: 0 while building the graph, else 1 + the plan phase.
+    #[doc(hidden)]
+    pub fn phase(&self) -> u8 {
+        if self.pre_job.is_some() { 0 } else { 1 + self.job.phase() }
+    }
+
+    /// One bounded step ([`PLAN_STEP_UNITS`]); `Some` with the plan (or the
+    /// error) when finished. Calling again after that returns `Some(Err(InvalidInput))`.
+    pub fn step(&mut self) -> Option<Result<EncoderPlan>> {
+        let mut budget = PLAN_STEP_UNITS;
+        self.run_units(&mut budget)
+    }
+
+    fn run_units(&mut self, budget: &mut i64) -> Option<Result<EncoderPlan>> {
+        if self.done {
+            return Some(Err(Error::InvalidInput));
+        }
+        let r = self.run_inner(budget);
+        if r.is_some() {
+            self.done = true;
+        }
+        r
+    }
+
+    fn run_inner(&mut self, budget: &mut i64) -> Option<Result<EncoderPlan>> {
+        let desc = self.desc;
+        let k = desc.block_count as usize;
+        if let Some(pj) = &mut self.pre_job {
+            match pj.step(&mut self.pre, budget) {
+                None => return None,
+                Some(false) => return Some(Err(Error::BadSeed)),
+                Some(true) => {
+                    self.pre_job = None;
+                    let pre = core::mem::replace(&mut self.pre, prf::Precode { offsets: Vec::new(), cols: Vec::new(), tag_coords_3: Vec::new(), tag_r: Vec::new() });
+                    self.graph = Some(Graph { pm: self.pm, keys: self.keys, pre });
+                    self.ids = (0..k as u32).collect();
+                    if *budget <= 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+        let graph = self.graph.as_ref().expect("graph built");
+        let kern = self.kern;
+        let sb = desc.block_bytes as usize;
+        let sym_max = if kern.fast_mul { SYM_MAX_LANES_ENC_FAST_MUL } else { SYM_MAX_LANES_ENC };
+        let mut coef = Vec::new();
+        let mut tape = None;
+        if k <= sym_max && sym_bytes(k) < sb {
+            let unit = UnitRows::new(k);
+            coef = vec![0u8; graph.pm.n as usize * unit.sbc];
+            if solver::solve(graph, kern, &self.ids, &unit, unit.sbc, &mut self.ws, &mut coef).is_err() {
+                return Some(Err(Error::BadSeed));
+            }
+        } else {
+            match self.job.step(graph, &self.ids, &mut self.ws, budget)? {
+                Ok(()) => tape = Some(std::sync::Arc::new(core::mem::take(&mut self.ws.tape))),
+                Err(_) => return Some(Err(Error::BadSeed)),
+            }
+        }
+        let graph = self.graph.take().expect("graph built");
+        Some(Ok(EncoderPlan { desc, graph, kern, coef, tape }))
     }
 }
 
@@ -548,13 +647,14 @@ pub const JOB_STEP_WORDS: usize = 16 << 10;
 /// returns [`JobPoll::Ready`], then [`Self::into_encoder`]. The encoder is
 /// bit-identical to [`Encoder::new`] / [`Encoder::with_plan`].
 ///
-/// One step is either the plan (graph, peel, elimination; message
-/// independent and not sliced: ~18 ms at K = 60000, absent with
-/// [`Self::with_plan`]) or [`JOB_STEP_WORDS`] words of the data tape.
+/// One step is either [`PLAN_STEP_UNITS`] of plan work (graph, peel,
+/// elimination; message independent, absent with [`Self::with_plan`]; see
+/// [`EncoderPlanJob`]) or [`JOB_STEP_WORDS`] words of the data tape.
 pub struct EncoderJob<'a> {
     desc: Descriptor,
     msg: &'a [u8],
     plan: Option<std::borrow::Cow<'a, EncoderPlan>>,
+    plan_job: Option<Box<EncoderPlanJob>>,
     last: Vec<u8>,
     d: tape::Strips,
     scratch: Vec<tape::Blk>,
@@ -580,7 +680,7 @@ impl<'a> EncoderJob<'a> {
     }
 
     fn make(desc: Descriptor, msg: &'a [u8], plan: Option<std::borrow::Cow<'a, EncoderPlan>>, last: Vec<u8>) -> Self {
-        EncoderJob { desc, msg, plan, last, d: tape::Strips::default(), scratch: Vec::new(), group: 0, pos: 0, copied: usize::MAX, state: JobPoll::Pending, steps: 0 }
+        EncoderJob { desc, msg, plan, plan_job: None, last, d: tape::Strips::default(), scratch: Vec::new(), group: 0, pos: 0, copied: usize::MAX, state: JobPoll::Pending, steps: 0 }
     }
 
     /// Steps run so far.
@@ -603,9 +703,22 @@ impl<'a> EncoderJob<'a> {
 
     fn step(&mut self) {
         let Some(plan) = &self.plan else {
-            match EncoderPlan::new(self.desc) {
-                Ok(p) => self.plan = Some(std::borrow::Cow::Owned(p)),
-                Err(e) => self.state = JobPoll::Failed(e),
+            if self.plan_job.is_none() {
+                match EncoderPlanJob::new(self.desc) {
+                    Ok(j) => self.plan_job = Some(Box::new(j)),
+                    Err(e) => {
+                        self.state = JobPoll::Failed(e);
+                        return;
+                    }
+                }
+            }
+            match self.plan_job.as_mut().expect("plan job").step() {
+                None => {}
+                Some(Ok(p)) => {
+                    self.plan = Some(std::borrow::Cow::Owned(p));
+                    self.plan_job = None;
+                }
+                Some(Err(e)) => self.state = JobPoll::Failed(e),
             }
             return;
         };
