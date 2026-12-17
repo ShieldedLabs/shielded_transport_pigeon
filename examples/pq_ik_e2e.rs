@@ -807,6 +807,19 @@ impl Run {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.batch(64 << 10, 64);
+        // Let path-MTU probing settle (loopback climbs from 1452 towards 9216 over the first megabytes), so every
+        // size is measured at the same TU: stop once the TU is unchanged over two further 16 MiB rounds.
+        let (mut last, mut same) = (0u64, 0);
+        for _ in 0..if self.path.is_none() { 12 } else { 0 } {
+            self.batch(1 << 20, 16);
+            let tu = self.tx.stats().get("tu").copied().unwrap_or(0);
+            same = if tu == last { same + 1 } else { 0 };
+            last = tu;
+            if same >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 
@@ -912,7 +925,7 @@ fn part1(rec: &mut Rec, reps: usize, sizes: &[usize]) {
             let mut run = Run::start(magic, None);
             run.warmup();
             let st = run.tx.stats();
-            eprintln!("rep {r} {magic}: warm, tu {}", st.get("tu").copied().unwrap_or(0));
+            eprintln!("[{:.0}s] rep {r} {magic}: warm, tu {}", el(), st.get("tu").copied().unwrap_or(0));
             for &len in sizes {
                 let n = size_name(len);
                 let lat: Vec<f64> = (0..lat_reps(len)).filter_map(|_| run.latency(len)).collect();
@@ -930,7 +943,7 @@ fn part1(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                 rec.put("1-loopback", &n, "rx_pump_ns/B", magic, per(b.rx_cpu.2));
             }
             let (ts, rs) = (run.tx.stats(), run.rx.stats());
-            eprintln!("rep {r} {magic}: tx {ts:?}\n  rx {rs:?}");
+            eprintln!("[{:.0}s] rep {r} {magic}: tx {ts:?}\n  rx {rs:?}", el());
         }
     }
 }
@@ -968,7 +981,7 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                     rec.put("2-bottleneck", &cond, &format!("{n}_fwd_dgrams"), magic, c.fwd as f64);
                     let lost = s1.get("lost").copied().unwrap_or(0) - s0.get("lost").copied().unwrap_or(0);
                     rec.put("2-bottleneck", &cond, &format!("{n}_stp_lost"), magic, lost as f64);
-                    eprintln!("  {cond} {magic} {n}: {t:?} s, relay {c:?}");
+                    eprintln!("[{:.0}s]   {cond} {magic} {n}: {t:?} s, relay {c:?}", el());
                 }
                 // Small messages (1 KB on queue 1, every 50 ms) while 16 MiB goes on queue 0.
                 run.relay.as_ref().unwrap().take();
@@ -984,7 +997,7 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                 rec.put("2-bottleneck", &cond, "ping_max_ms", magic, pct(1.0));
                 rec.put("2-bottleneck", &cond, "ping_lost", magic, lost as f64);
                 rec.put("2-bottleneck", &cond, "bulk_qdrops", magic, c.queue_drops as f64);
-                eprintln!("  {cond} {magic} bulk+pings: {secs:.2} s, {} pings, {lost} lost, relay {c:?}", lat.len());
+                eprintln!("[{:.0}s]   {cond} {magic} bulk+pings: {secs:.2} s, {} pings, {lost} lost, relay {c:?}", el(), lat.len());
             }
         }
     }
@@ -1009,7 +1022,7 @@ fn part3(rec: &mut Rec, reps: usize) {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                eprintln!("rep {r} {magic}: TU clamp {tu} -> {reached}");
+                eprintln!("[{:.0}s] rep {r} {magic}: TU clamp {tu} -> {reached}", el());
                 rec.put("3-smalltu", &cond, "tu_reached", magic, reached as f64);
                 for (len, n) in [(65_536usize, 5), (1 << 20, 3)] {
                     let name = size_name(len);
@@ -1026,7 +1039,7 @@ fn part3(rec: &mut Rec, reps: usize) {
                     rec.put("3-smalltu", &cond, &format!("{name}_abandoned"), magic, d("abandoned"));
                     rec.put("3-smalltu", &cond, &format!("{name}_qdrops"), magic, c.queue_drops as f64 / n as f64);
                     rec.put("3-smalltu", &cond, &format!("{name}_mtudrops"), magic, c.mtu_drops as f64);
-                    eprintln!("  {cond} {magic} {name}: relay {c:?}, trains {} abandoned {}", d("trains"), d("abandoned"));
+                    eprintln!("[{:.0}s]   {cond} {magic} {name}: relay {c:?}, trains {} abandoned {}", el(), d("trains"), d("abandoned"));
                 }
             }
         }
@@ -1098,6 +1111,7 @@ fn main() {
         }
         return;
     }
+    el();
     let get = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].clone());
     let parts: Vec<u32> = get("--part").unwrap_or("1,2,3".into()).split(',').map(|p| p.parse().unwrap()).collect();
     let reps: usize = get("--reps").map_or(3, |r| r.parse().unwrap());
@@ -1122,4 +1136,9 @@ fn main() {
         part3(&mut rec, reps);
     }
     rec.table();
+}
+static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Seconds since the coordinator started.
+fn el() -> f64 {
+    (now_ns() - *START.get_or_init(now_ns)) as f64 / 1e9
 }
