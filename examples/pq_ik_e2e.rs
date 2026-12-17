@@ -270,11 +270,12 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.dup_datagrams,
                     s.dup_bytes
                 ) + &format!(
-                    " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={}",
+                    " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={} pump_waits={}",
                     p.thread_stats.max_loop_gap_ns,
                     p.thread_stats.loop_gaps_over_1ms,
                     p.thread_stats.loop_gaps_over_10ms,
-                    p.thread_stats.loop_iterations
+                    p.thread_stats.loop_iterations,
+                    p.thread_stats.waits
                 );
             }
             ep.request_protocol_stats();
@@ -1078,13 +1079,28 @@ fn risk_rows(
 fn size_tag(len: u64) -> String {
     size_name(len as usize)
 }
+fn env_f64(k: &str) -> Option<f64> {
+    std::env::var(k).ok().and_then(|v| v.parse().ok())
+}
 fn bottleneck(rate_bps: f64, cross: bool) -> PathCfg {
-    // Queue of 25 ms at the link rate, 10 ms one-way delay each way.
-    PathCfg { rate_bps, delay_ns: 10_000_000, queue_bytes: (rate_bps / 8.0 * 0.025) as usize, cross }
+    // Queue of 25 ms at the link rate (WH3_QUEUE_MS), 10 ms one-way delay each way (WH3_OWD_MS).
+    let delay_ns = (env_f64("WH3_OWD_MS").unwrap_or(10.0) * 1e6) as u64;
+    let queue_s = env_f64("WH3_QUEUE_MS").unwrap_or(25.0) / 1e3;
+    PathCfg { rate_bps, delay_ns, queue_bytes: (rate_bps / 8.0 * queue_s) as usize, cross }
 }
 
 fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
-    for (rate, cross) in [(100e6, false), (100e6, true), (20e6, false), (20e6, true)] {
+    let mut conds = vec![(100e6, false), (100e6, true), (20e6, false), (20e6, true)];
+    // WH3_RATES=20,500 (Mbit/s) with WH3_CROSS=0|1|both (default both): other conditions.
+    if let Ok(r) = std::env::var("WH3_RATES") {
+        let cross: &[bool] = match std::env::var("WH3_CROSS").as_deref() {
+            Ok("0") => &[false],
+            Ok("1") => &[true],
+            _ => &[false, true],
+        };
+        conds = r.split(',').flat_map(|m| cross.iter().map(move |&c| (m.parse::<f64>().unwrap() * 1e6, c))).collect();
+    }
+    for (rate, cross) in conds {
         let cond = format!("{}Mbit{}", rate / 1e6, if cross { "+cross" } else { "" });
         // WH3_COND=<condition>: run only that condition (diagnosis).
         if std::env::var("WH3_COND").is_ok_and(|c| c != cond) {
@@ -1102,11 +1118,23 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                 rec.put("2-bottleneck", &cond, "idle_1KB_ms", magic, median(idle) * 1e3);
                 for &len in sizes {
                     let n = size_name(len);
-                    let s0 = run.tx.stats();
+                    let (s0, r0) = (run.tx.stats(), run.rx.stats());
+                    let (tc0, rc0) = (run.tx.cpu(), run.rx.cpu());
                     run.relay.as_ref().unwrap().take();
                     let t = run.latency(len);
                     let c = run.relay.as_ref().unwrap().take();
-                    let s1 = run.tx.stats();
+                    let (tc1, rc1) = (run.tx.cpu(), run.rx.cpu());
+                    let (s1, r1) = (run.tx.stats(), run.rx.stats());
+                    let d = |a: &BTreeMap<String, u64>, b: &BTreeMap<String, u64>, k: &str| {
+                        b.get(k).copied().unwrap_or(0).saturating_sub(a.get(k).copied().unwrap_or(0)) as f64
+                    };
+                    if let Some(t) = t {
+                        rec.put("2-bottleneck", &cond, &format!("{n}_tx_wakes/s"), magic, d(&s0, &s1, "pump_waits") / t);
+                        rec.put("2-bottleneck", &cond, &format!("{n}_rx_wakes/s"), magic, d(&r0, &r1, "pump_waits") / t);
+                        rec.put("2-bottleneck", &cond, &format!("{n}_tx_ns/B"), magic, tc1.delta(&tc0).3 / len as f64);
+                        rec.put("2-bottleneck", &cond, &format!("{n}_rx_ns/B"), magic, rc1.delta(&rc0).3 / len as f64);
+                    }
+                    rec.put("2-bottleneck", &cond, &format!("{n}_maxq_ms"), magic, c.max_backlog as f64 * 8e3 / rate);
                     rec.put("2-bottleneck", &cond, &format!("{n}_s"), magic, t.unwrap_or(f64::NAN));
                     if let Some(t) = t {
                         rec.put("2-bottleneck", &cond, &format!("{n}_Mbit/s"), magic, len as f64 * 8.0 / t / 1e6);

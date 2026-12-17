@@ -7577,6 +7577,8 @@ impl RxSeqTracker {
 pub struct NetworkThreadStats {
     pub kernel_rx_drops: Option<u64>,
     pub loop_iterations: u64,
+    /// Times the pump thread blocked (timed sleep or socket/notify wait) between passes.
+    pub waits: u64,
     pub max_loop_gap_ns: u64,
     pub loop_gaps_over_1ms: u64,
     pub loop_gaps_over_10ms: u64,
@@ -10408,6 +10410,7 @@ pub(crate) fn new_reference_pump_with_options(
                     }
                 }
                 if let Some(until) = active_wait {
+                    thread_stats.waits += 1;
                     std::thread::sleep(
                         until
                             .saturating_duration_since(std::time::Instant::now())
@@ -14033,6 +14036,7 @@ pub(crate) fn new_reference_pump_with_options(
                             );
                             wake_hint = active_wait;
                         } else if !thread_inner.has_request() {
+                            thread_stats.waits += 1;
                             thread_inner.wake.wait(
                                 socket,
                                 std::time::Duration::from_nanos(deadline.saturating_sub(now)).min(
