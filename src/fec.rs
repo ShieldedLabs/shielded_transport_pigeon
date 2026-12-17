@@ -28,6 +28,13 @@ pub mod fec {
         ingress_bytes: usize,
     ) -> Option<usize> {
         let mut bytes = layout.len;
+        if layout.pq {
+            bytes = bytes.checked_add(crate::fec_pq::decoder_charge(layout.len, layout.block_bytes)?)?;
+            if worker {
+                bytes = bytes.checked_add(ingress_bytes.checked_mul(2)?)?.checked_add(256 << 10)?;
+            }
+            return Some(bytes);
+        }
         for group in 0..layout.groups {
             let (_, len) = layout.group_bytes(group);
             bytes = bytes
@@ -192,8 +199,15 @@ pub mod fec {
         pub block_bytes: usize,
         pub k: usize,
         pub groups: usize,
+        /// PQ profile (Wirehair V3 `WHV3PQ26`, `crate::fec_pq`); false for the Noise IK Wirehair V1 layout.
+        pub pq: bool,
     }
     impl MessageLayout {
+        /// A PQ-profile unit (`crate::fec_pq` rules; K = 1 allowed here, callers restrict where it may appear).
+        pub fn new_pq(len: usize, block_bytes: usize) -> Option<Self> {
+            let k = crate::fec_pq::block_count(len, block_bytes)?;
+            Some(Self { len, block_bytes, k, groups: 1, pq: true })
+        }
         pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
             Self::with_group_limit(len, block_bytes, GROUP_MAX_BLOCKS)
         }
@@ -219,6 +233,7 @@ pub mod fec {
                 block_bytes,
                 k,
                 groups,
+                pq: false,
             })
         }
         pub fn group(&self, group: usize) -> (usize, usize) {
@@ -274,6 +289,7 @@ pub mod fec {
     pub struct MessageEncoder {
         layout: MessageLayout,
         encoders: Vec<Encoder>,
+        pq: Option<crate::fec_pq::Encoder>,
     }
     #[allow(unsafe_code)]
     unsafe impl Send for MessageEncoder {}
@@ -288,11 +304,19 @@ pub mod fec {
         if message.len() != layout.len {
             return None;
         }
+        if layout.pq {
+            let mut job = MessageEncodeJob::new(message, layout)?;
+            return match job.run(&mut wirehair::EncodeBudget::unlimited()) {
+                wirehair::JobPoll::Ready => job.finish(),
+                _ => None,
+            };
+        }
         if layout.groups == 1 {
             let encoder = encode(message, layout.block_bytes)?;
             return Some(MessageEncoder {
                 layout,
                 encoders: vec![encoder],
+                pq: None,
             });
         }
         let encoders = (0..layout.groups)
@@ -301,7 +325,7 @@ pub mod fec {
                 encode_range(message.clone(), start, len, layout.block_bytes)
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(MessageEncoder { layout, encoders })
+        Some(MessageEncoder { layout, encoders, pq: None })
     }
     /// Builds the same [`MessageEncoder`] as [`encode_message_layout`] in bounded steps
     /// (see [`wirehair::EncoderJob`]), one group after another, so the caller decides how
@@ -312,11 +336,26 @@ pub mod fec {
         encoders: Vec<Encoder>,
         current: Option<wirehair::EncoderJob>,
         failed: bool,
+        pq: Option<crate::fec_pq::EncodeJob>,
     }
     impl MessageEncodeJob {
         /// `None` where [`encode_message_layout`] would fail before encoding anything.
         pub fn new(message: Arc<Vec<u8>>, layout: MessageLayout) -> Option<Self> {
-            if message.len() != layout.len || !init() {
+            if message.len() != layout.len {
+                return None;
+            }
+            if layout.pq {
+                let job = crate::fec_pq::EncodeJob::new(message.clone(), 0, layout.len, layout.block_bytes)?;
+                return Some(Self {
+                    message,
+                    layout,
+                    encoders: Vec::new(),
+                    current: None,
+                    failed: false,
+                    pq: Some(job),
+                });
+            }
+            if !init() {
                 return None;
             }
             Some(Self {
@@ -325,6 +364,7 @@ pub mod fec {
                 encoders: Vec::with_capacity(layout.groups),
                 current: None,
                 failed: false,
+                pq: None,
             })
         }
         pub fn layout(&self) -> MessageLayout {
@@ -337,6 +377,9 @@ pub mod fec {
         /// the encoder; `Failed` means the blocking encoder would have failed too.
         pub fn run(&mut self, budget: &mut wirehair::EncodeBudget) -> wirehair::JobPoll {
             use wirehair::JobPoll;
+            if let Some(job) = &mut self.pq {
+                return job.run(budget);
+            }
             loop {
                 if self.failed {
                     return JobPoll::Failed(wirehair::WirehairResult::Error);
@@ -396,12 +439,20 @@ pub mod fec {
         }
         /// The finished encoder, if [`Self::run`] returned `Ready`.
         pub fn finish(self) -> Option<MessageEncoder> {
+            if let Some(job) = self.pq {
+                return Some(MessageEncoder {
+                    layout: self.layout,
+                    encoders: Vec::new(),
+                    pq: Some(job.finish()?),
+                });
+            }
             if self.failed || self.encoders.len() != self.layout.groups {
                 return None;
             }
             Some(MessageEncoder {
                 layout: self.layout,
                 encoders: self.encoders,
+                pq: None,
             })
         }
     }
@@ -411,6 +462,9 @@ pub mod fec {
             self.encoders.iter().map(|e| &*e.codec)
         }
         pub fn block_into(&mut self, id: u32, out: &mut [u8]) -> Option<usize> {
+            if let Some(pq) = &self.pq {
+                return pq.block_into(id, out);
+            }
             let (group, local) = self.layout.local_id(id);
             self.encoders[group].block_into(local, out)
         }
@@ -491,12 +545,23 @@ pub mod fec {
         complete: Vec<bool>,
         remaining: usize,
         output: Vec<u8>,
+        pq: Option<crate::fec_pq::Decoder>,
     }
     impl MessageDecoder {
         pub fn new(len: usize, block_bytes: usize) -> Option<Self> {
             Self::with_layout(MessageLayout::new(len, block_bytes)?)
         }
         pub fn with_layout(layout: MessageLayout) -> Option<Self> {
+            if layout.pq {
+                return Some(Self {
+                    layout,
+                    decoders: Vec::new(),
+                    complete: Vec::new(),
+                    remaining: 1,
+                    output: Vec::new(),
+                    pq: Some(crate::fec_pq::Decoder::new(layout.len, layout.block_bytes)?),
+                });
+            }
             if !init() {
                 return None;
             }
@@ -506,6 +571,7 @@ pub mod fec {
                 complete: vec![false; layout.groups],
                 remaining: layout.groups,
                 output: vec![0u8; layout.len],
+                pq: None,
             })
         }
         pub fn message_len(&self) -> usize {
@@ -518,6 +584,26 @@ pub mod fec {
             let expect = block_len(self.layout.len, self.layout.block_bytes, id);
             if data.len() != expect {
                 return Err(DecodeError::BadBlock);
+            }
+            if let Some(pq) = &mut self.pq {
+                if self.remaining == 0 {
+                    return Ok(DecodeStatus::Done);
+                }
+                return match pq.add(id, data) {
+                    Ok(crate::fec_pq::Push::NeedMore) => Ok(DecodeStatus::NeedMore),
+                    Ok(crate::fec_pq::Push::Done) => {
+                        let mut out = vec![0u8; self.layout.len];
+                        if !pq.recover_into(&mut out) {
+                            return Err(DecodeError::Failed(-1));
+                        }
+                        self.output = out;
+                        self.pq = None;
+                        self.remaining = 0;
+                        Ok(DecodeStatus::Done)
+                    }
+                    Err(crate::fec_pq::PushError::BadBlock) => Err(DecodeError::BadBlock),
+                    Err(crate::fec_pq::PushError::Failed) => Err(DecodeError::Failed(-1)),
+                };
             }
             let (group, local) = self.layout.local_id(id);
             if !self.complete[group] {
@@ -564,7 +650,7 @@ pub mod fec {
     }
     impl WorkerDecoder {
         pub(crate) fn new(layout: MessageLayout, first_id: u32) -> Option<Self> {
-            if layout.groups == 1
+            if !layout.pq && layout.groups == 1
                 && layout.k > crate::stp::FEC_INLINE_MAX_BLOCKS
                 && layout.k <= crate::stp::FEC_MAX_SOURCE_BLOCKS
                 && (first_id as usize) < layout.k
@@ -634,6 +720,7 @@ pub mod fec {
                 complete: vec![false],
                 remaining: 1,
                 output,
+                pq: None,
             });
             Ok(())
         }
