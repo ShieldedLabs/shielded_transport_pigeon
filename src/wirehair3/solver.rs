@@ -49,6 +49,8 @@ pub struct Graph {
 /// Reusable scratch for [`solve`]; buffers keep their capacity across calls.
 #[derive(Default)]
 pub struct Workspace {
+    /// Pass 2 ops, recorded during pass 1.
+    pass2_ops: Vec<u32>,
     row_off: Vec<u32>,
     row_cols: Vec<u32>,
     col_off: Vec<u32>,
@@ -731,11 +733,23 @@ impl PlanJob {
                 PH_PASS1 => {
                     let len = ws.order.len();
                     let lo = self.i;
-                    let hi = chunk_order(ws, lo, budget, C_RECORD, 6);
+                    let hi = chunk_order(ws, lo, budget, C_RECORD + 10, 9);
+                    // Pass 2's ops (same rows, inactive columns kept) are recorded
+                    // here too, while the row is at hand, and appended in PH_PASS2.
+                    let mut p2 = std::mem::take(&mut ws.pass2_ops);
+                    if lo == 0 {
+                        p2.clear();
+                    }
                     for i in lo..hi {
                         let (v, r) = ws.order[i];
-                        record_peel(tape, ws, mrx, v as usize, r as usize, true);
+                        let (v, r) = (v as usize, r as usize);
+                        let first = if r < mrx { Some(ws.row_pos[r]) } else { None };
+                        let cols = &ws.row_cols[ws.row_off[r] as usize..ws.row_off[r + 1] as usize];
+                        let cs = &ws.col_state[..];
+                        let v = v as u32;
+                        tape.set_filtered_dual(&mut p2, v, first, cols, |c| c != v && cs[c as usize] != INACTIVE, |c| c != v);
                     }
+                    ws.pass2_ops = p2;
                     self.i = hi;
                     if hi == len {
                         self.enter(ws, if self.use_buckets { PH_BKT_FILL } else { PH_PASS1_END }, None);
@@ -1084,13 +1098,12 @@ impl PlanJob {
                 }
                 // ---- Data pass 2: final peeled values.
                 PH_PASS2 => {
-                    let len = ws.order.len();
+                    // Copy the ops recorded in pass 1, in budgeted chunks.
+                    let len = ws.pass2_ops.len();
                     let lo = self.i;
-                    let hi = chunk_order(ws, lo, budget, C_RECORD, 6);
-                    for i in lo..hi {
-                        let (v, r) = ws.order[i];
-                        record_peel(tape, ws, mrx, v as usize, r as usize, false);
-                    }
+                    let hi = (lo + (*budget).max(1) as usize).min(len);
+                    tape.append_raw(&ws.pass2_ops[lo..hi]);
+                    *budget -= (hi - lo) as i64;
                     self.i = hi;
                     if hi == len {
                         return Some(Ok(()));
@@ -1337,17 +1350,6 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
 /// Records `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`; in pass 1
 /// (`skip_inactive`) the inactive columns count as zero.
 #[inline]
-fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool) {
-    let first = if r < mrx { Some(ws.row_pos[r]) } else { None };
-    let cols = &ws.row_cols[ws.row_off[r] as usize..ws.row_off[r + 1] as usize];
-    let v = v as u32;
-    if skip_inactive {
-        let cs = &ws.col_state[..];
-        tape.set_filtered(v, first, cols, |c| c != v && cs[c as usize] != INACTIVE);
-    } else {
-        tape.set_filtered(v, first, cols, |c| c != v);
-    }
-}
 
 /// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit
 /// `i` of row `j`.
