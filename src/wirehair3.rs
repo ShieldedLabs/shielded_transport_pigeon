@@ -395,6 +395,8 @@ pub struct EncoderPlan {
     /// The data work of the encoder solve (message independent), when not
     /// symbolic.
     tape: Option<std::sync::Arc<tape::Tape>>,
+    /// What [`Decoder::run_solve_with_plan`] needs besides the tape.
+    direct: Option<std::sync::Arc<solver::DirectForm>>,
 }
 
 impl EncoderPlan {
@@ -516,6 +518,7 @@ impl EncoderPlanJob {
         let sym_max = if kern.fast_mul { SYM_MAX_LANES_ENC_FAST_MUL } else { SYM_MAX_LANES_ENC };
         let mut coef = Vec::new();
         let mut tape = None;
+        let mut direct = None;
         if k <= sym_max && sym_bytes(k) < sb {
             let unit = UnitRows::new(k);
             coef = vec![0u8; graph.pm.n as usize * unit.sbc];
@@ -524,12 +527,15 @@ impl EncoderPlanJob {
             }
         } else {
             match self.job.step(graph, &self.ids, &mut self.ws, budget)? {
-                Ok(()) => tape = Some(std::sync::Arc::new(core::mem::take(&mut self.ws.tape))),
+                Ok(()) => {
+                    direct = Some(std::sync::Arc::new(self.job.take_direct_form(&mut self.ws, graph.pm.n as usize)));
+                    tape = Some(std::sync::Arc::new(core::mem::take(&mut self.ws.tape)));
+                }
                 Err(_) => return Some(Err(Error::BadSeed)),
             }
         }
         let graph = self.graph.take().expect("graph built");
-        Some(Ok(EncoderPlan { desc, graph, kern, coef, tape }))
+        Some(Ok(EncoderPlan { desc, graph, kern, coef, tape, direct }))
     }
 }
 
@@ -846,11 +852,38 @@ struct MixedRows<'a> {
     last: &'a [u8],
     /// Blocks of `msg` that are whole (`block_bytes` long).
     whole: usize,
+    /// What row [`ZERO_ROW`] reads: one block of zeros.
+    zero: &'a [u8],
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the solve from an encoder plan finds its matrix singular.
+    static PLAN_SOLVE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Row number of the all-zero row (a missing block in a solve from an encoder plan).
+const ZERO_ROW: u32 = u32::MAX;
+/// Missing blocks up to which [`Decoder::run_solve_with_plan`] solves from the encoder plan.
+pub const PLAN_SOLVE_MAX_MISSING: usize = 32;
+/// Whether solving `l` missing blocks from the encoder plan beats the decoder's own
+/// plan: it saves that plan (about K units) and pays `l * l` block multiplications
+/// in each of the `groups` strip groups (4 of them cost a unit).
+fn plan_solve_pays(l: usize, groups: usize, k: usize) -> bool {
+    (1..=PLAN_SOLVE_MAX_MISSING).contains(&l) && l * l * groups <= 4 * k
+}
+
+/// Tape words one step of that solve copies from the plan.
+const PLAN_COPY_WORDS: usize = 1 << 16;
+/// Rows one step of it places.
+const PLAN_ROWS_STEP: usize = 1 << 14;
 
 impl RowSource for MixedRows<'_> {
     #[inline]
     fn row(&self, i: usize) -> &[u8] {
+        if i == ZERO_ROW as usize {
+            return self.zero;
+        }
         if !self.ext[i] {
             return &self.slots[i * self.sb..(i + 1) * self.sb];
         }
@@ -911,6 +944,10 @@ pub struct Decoder {
     rec: Vec<u8>,
     /// Zero-padded copy of an in-place short final block.
     last_pad: Vec<u8>,
+    /// A solve from an encoder plan failed: the decoder's own plan from now on.
+    plan_off: bool,
+    /// One block of zeros: what a solve from an encoder plan reads for a missing block.
+    zero_row: Vec<u8>,
 }
 
 /// A resumable [`Decoder`] solve over its first `rows` rows: the matrix-only plan in
@@ -928,6 +965,19 @@ struct SolveJob {
     emitted: usize,
     /// Rows whose copied systematic block went to the message (in-place finish).
     copied: usize,
+    /// Solve from an encoder plan ([`Decoder::planned_step`]): its setup phase, 0 when
+    /// this is the decoder's own plan.
+    via: u8,
+    /// Its repair rows (decoder row numbers), one per missing block.
+    reps: Vec<u32>,
+    /// Bitmap of the missing blocks.
+    missing: Vec<u64>,
+    /// Stage position of each missing block.
+    upos: Vec<u32>,
+    /// First of the slots holding `rho`.
+    rho0: u32,
+    /// The matrix M (`rho = M * missing`), row major; its inverse once the setup is done.
+    mat: Vec<u64>,
 }
 
 impl Decoder {
@@ -1042,6 +1092,8 @@ impl Decoder {
             miss: Vec::new(),
             rec,
             last_pad: Vec::new(),
+            plan_off: false,
+            zero_row: Vec::new(),
         })
     }
 
@@ -1111,7 +1163,7 @@ impl Decoder {
             return Err(Error::InvalidInput);
         }
         while self.solve_pending() && budget.take() {
-            self.solve_step(None)?;
+            self.solve_step(None, None)?;
         }
         Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
@@ -1158,7 +1210,47 @@ impl Decoder {
             return Err(Error::InvalidSize);
         }
         while self.solve_pending() && budget.take() {
-            self.solve_step(Some(&mut *msg))?;
+            self.solve_step(Some(&mut *msg), None)?;
+        }
+        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+    }
+
+    /// Whether [`Self::run_solve_with_plan`] and [`Self::run_solve_in_place_with_plan`] have
+    /// work: a solve in progress, or at least K rows of which one is untried. Unlike
+    /// [`Self::solve_pending`] it does not count the precode graph of a
+    /// [`Self::new_deferred`] decoder, which a solve from the plan never needs.
+    pub fn solve_pending_with_plan(&self) -> bool {
+        !self.decoded && (self.job.is_some() || (self.ids.len() >= self.desc.block_count as usize && self.ids.len() > self.tried))
+    }
+
+    /// [`Self::run_solve`] with the encoder's plan of this code at hand (the same
+    /// descriptor, or in the PQ profile any descriptor of the same K), as a transport
+    /// that also sends has it cached. With few blocks missing (at most
+    /// [`PLAN_SOLVE_MAX_MISSING`], fewer when blocks are long and K small), the decoder
+    /// then makes no plan of its own and builds no precode graph: it runs the encoder's
+    /// data tape with the missing blocks as zeros and corrects them from as many repair
+    /// rows, which costs one extra strip group of data work instead of the whole matrix
+    /// plan. Otherwise, and when those repair rows do not determine the missing blocks,
+    /// it is [`Self::run_solve`].
+    /// Pass the same plan to every call of one solve.
+    pub fn run_solve_with_plan(&mut self, plan: &EncoderPlan, budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus> {
+        if self.in_place && !self.decoded {
+            return Err(Error::InvalidInput);
+        }
+        while self.solve_pending_with_plan() && budget.take() {
+            self.solve_step(None, Some(plan))?;
+        }
+        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+    }
+
+    /// [`Self::run_solve_in_place`] with the encoder's plan at hand, as
+    /// [`Self::run_solve_with_plan`].
+    pub fn run_solve_in_place_with_plan(&mut self, plan: &EncoderPlan, msg: &mut [u8], budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus> {
+        if msg.len() as u64 != self.desc.message_bytes {
+            return Err(Error::InvalidSize);
+        }
+        while self.solve_pending_with_plan() && budget.take() {
+            self.solve_step(Some(&mut *msg), Some(plan))?;
         }
         Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
@@ -1177,9 +1269,9 @@ impl Decoder {
         }
         self.job = None;
         self.build_step(&mut { i64::MAX })?;
-        self.solve_step(Some(&mut *msg))?;
+        self.solve_step(Some(&mut *msg), None)?;
         while self.job.is_some() {
-            self.solve_step(Some(&mut *msg))?;
+            self.solve_step(Some(&mut *msg), None)?;
         }
         Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
@@ -1187,7 +1279,7 @@ impl Decoder {
     /// The row source of a solve: `msg` is the in-place message buffer, if any.
     fn mixed_rows<'a>(&'a self, msg: &'a [u8]) -> MixedRows<'a> {
         let sb = self.desc.block_bytes as usize;
-        MixedRows { slots: &self.slots, sb, ids: &self.ids, ext: &self.row_ext, msg, last: &self.last_pad, whole: msg.len() / sb }
+        MixedRows { slots: &self.slots, sb, ids: &self.ids, ext: &self.row_ext, msg, last: &self.last_pad, whole: msg.len() / sb, zero: &self.zero_row }
     }
 
     /// Zero-padded copy of a short final block that is in place.
@@ -1234,13 +1326,250 @@ impl Decoder {
     /// ([`solver::PlanJob::with_outputs`]) and the intermediate blocks are not kept:
     /// every strip group runs in the same chunk, then its bytes of the missing blocks
     /// are written out.
-    fn solve_step(&mut self, mut msg: Option<&mut [u8]>) -> Result<()> {
-        if self.pre_job.is_some() {
+    /// The plan of the solve in progress is made: sets up its data steps.
+    fn begin_data(&mut self, msg: Option<&[u8]>) {
+        let sb = self.desc.block_bytes as usize;
+        let n = self.graph.pm.n as usize;
+        let nmiss = self.miss.len();
+        let lay = tape::Layout { nslots: n, strips: sb / tape::STRIP };
+        self.strips.lay = Some(lay);
+        // One group chunk, reused by every group; grown (zeroed) by the data steps.
+        self.strips.blocks.clear();
+        self.strips.blocks.reserve(n * lay.group());
+        self.rec.clear();
+        match msg {
+            Some(m) => self.pad_last(m),
+            // Fresh zeroed memory comes lazily from the OS; a reused buffer is
+            // cleared in bounded slices by the data steps.
+            None if self.rec.capacity() < nmiss * sb => self.rec = vec![0u8; nmiss * sb],
+            None => {}
+        }
+        let job = self.job.as_mut().expect("job");
+        job.planned = true;
+        (job.group, job.pos, job.staged, job.emitted) = (0, 0, 0, 0);
+        if nmiss == 0 {
+            // Nothing to recover: the plan's verdict is all that was needed.
+            job.group = lay.groups();
+        }
+    }
+
+    /// Starts a solve from encoder plan `p` over the first `rows` rows if it applies:
+    /// `p` is of this code, few blocks are missing and there is a repair row for each.
+    fn start_planned(&mut self, p: &EncoderPlan, rows: usize) -> bool {
+        let k = self.desc.block_count;
+        let pq = p.desc.profile == PROFILE_PQ_2026_12 && self.desc.profile == PROFILE_PQ_2026_12 && p.desc.block_count == k && p.desc.seed == self.desc.seed;
+        if self.plan_off || !(pq || p.desc == self.desc) || p.direct.is_none() || p.tape.is_none() {
+            return false;
+        }
+        let l = (0..k as usize).filter(|&i| self.sys_row[i] == 0).take(PLAN_SOLVE_MAX_MISSING + 1).count();
+        let sb = self.desc.block_bytes as usize;
+        let groups = tape::Layout { nslots: self.graph.pm.n as usize, strips: sb / tape::STRIP }.groups();
+        if !plan_solve_pays(l, groups, k as usize) {
+            return false;
+        }
+        let reps: Vec<u32> = (0..rows as u32).filter(|&r| self.ids[r as usize] >= k).take(l).collect();
+        if reps.len() < l {
+            return false;
+        }
+        self.miss.clear();
+        self.miss.extend((0..k).filter(|&i| self.sys_row[i as usize] == 0));
+        let mut missing = vec![0u64; (k as usize).div_ceil(64)];
+        for &i in &self.miss {
+            missing[i as usize / 64] |= 1 << (i % 64);
+        }
+        if self.zero_row.len() != sb {
+            self.zero_row = vec![0u8; sb];
+        }
+        let plan = solver::PlanJob::with_outputs(Vec::new());
+        self.job = Some(Box::new(SolveJob { rows, plan, planned: false, scratch: Vec::new(), group: 0, pos: 0, staged: 0, emitted: 0, copied: 0, via: 1, reps, missing, upos: Vec::new(), rho0: 0, mat: Vec::new() }));
+        true
+    }
+
+    /// One bounded step of the setup of a solve from encoder plan `p`, which replaces
+    /// the decoder's own plan. With the missing blocks read as zero, the plan's tape
+    /// up to its pass 2 gives `D0`, and for each chosen repair row
+    /// `rho = repair ^ (its support summed over D0)` is a combination `M * missing` of
+    /// the missing blocks over GF(2^64), every tape op being linear there. One run of
+    /// the tape on an impulse message (missing block `j` is a one in lane `j`, all else
+    /// zero) reads `M` off the `rho` slots, and `missing = M^-1 * rho` is applied to each
+    /// strip group after its tape run. `false`: not this way (singular `M`).
+    fn planned_step(&mut self, p: &EncoderPlan, msg: Option<&[u8]>) -> bool {
+        let (Some(pt), Some(df)) = (&p.tape, &p.direct) else { return false };
+        let job = self.job.as_mut().expect("job");
+        let l = self.miss.len();
+        let n = self.graph.pm.n as usize;
+        let sd = p.graph.pm.rule.max_supp_deg as usize;
+        let t = &mut self.ws.tape;
+        let zero = [0u64; 8];
+        match job.via {
+            1 => {
+                if job.pos == 0 {
+                    t.begin_copy(pt, 0);
+                    job.pos = 1;
+                }
+                let to = pt.p2_start.min(t.len() + PLAN_COPY_WORDS);
+                t.copy_ops(pt, to);
+                if to == pt.p2_start {
+                    job.upos.clear();
+                    job.upos.resize(l, u32::MAX);
+                    (job.via, job.pos) = (2, 0);
+                }
+            }
+            2 => {
+                // The plan's rows in its order, a missing block as the zero row.
+                let to = pt.row_order.len().min(job.pos + PLAN_ROWS_STEP);
+                for (pos, &i) in pt.row_order[..to].iter().enumerate().skip(job.pos) {
+                    if job.missing[i as usize / 64] >> (i % 64) & 1 != 0 {
+                        let Ok(u) = self.miss.binary_search(&i) else { return false };
+                        job.upos[u] = pos as u32;
+                        t.row_order.push(ZERO_ROW);
+                    } else {
+                        t.row_order.push(self.sys_row[i as usize] - 1);
+                    }
+                }
+                job.pos = to;
+                if to == pt.row_order.len() {
+                    (job.via, job.pos) = (3, 0);
+                }
+            }
+            3 => {
+                if job.upos.contains(&u32::MAX) {
+                    return false;
+                }
+                // Then the repair rows, and the op of each one's rho.
+                let base = t.row_order.len() as u32;
+                t.row_order.extend_from_slice(&job.reps);
+                t.nrows = t.row_order.len();
+                let ids: Vec<u32> = job.reps.iter().map(|&r| self.ids[r as usize]).collect();
+                let mut cols = vec![0u16; l * sd];
+                if !prf::sample_support_batch(&p.graph.pm, &p.graph.keys, Some(&ids), 0, l, &mut cols) {
+                    return false;
+                }
+                job.rho0 = t.alloc(l);
+                let mut mask = Vec::new();
+                for r in 0..l {
+                    let at = t.begin(false, job.rho0 + r as u32);
+                    t.push_src(tape::SRC | (base + r as u32));
+                    df.push_sum(t, &cols[r * sd..(r + 1) * sd], &mut mask);
+                    t.end_srcs(at);
+                }
+                job.mat.clear();
+                job.mat.resize(l * l, 0);
+                (job.via, job.group, job.pos, job.staged) = (4, 0, 0, 0);
+            }
+            4 => {
+                // The impulse run: missing block `u` in strip `u / 8`, lane `u % 8`.
+                let lay = tape::Layout { nslots: n, strips: l.div_ceil(8) };
+                let g = job.group;
+                let gs = lay.group_strips(g);
+                let chunk = n * lay.group();
+                if self.strips.blocks.len() < chunk {
+                    let to = chunk.min(self.strips.blocks.len() + JOB_STEP_WORDS);
+                    self.strips.blocks.resize(to, zero);
+                    return true;
+                }
+                // Group 0 is the widest; the stage stays zero but for the impulses.
+                let need = tape::stage_len(t, &lay, 0) + tape::extra_len(t, &lay, 0);
+                if job.scratch.len() < need {
+                    let to = need.min(job.scratch.len() + JOB_STEP_WORDS);
+                    job.scratch.resize(to, zero);
+                    return true;
+                }
+                let (sl, xl) = (tape::stage_len(t, &lay, g), tape::extra_len(t, &lay, g));
+                let (stage, x) = job.scratch.split_at_mut(sl);
+                let first = g * lay.group() * 8;
+                let us = first..l.min(first + gs * 8);
+                if job.staged == 0 {
+                    for u in us.clone() {
+                        stage[job.upos[u] as usize * gs + (u - first) / 8][u % 8] = 1;
+                    }
+                    job.staged = 1;
+                }
+                if job.pos < t.len() {
+                    let end = t.advance(job.pos, JOB_STEP_WORDS);
+                    tape::exec_group(t, self.kern, &lay, g, stage, &mut self.strips.blocks[..n * gs], &mut x[..xl], job.pos, end);
+                    job.pos = end;
+                    return true;
+                }
+                for r in 0..l {
+                    let s = (job.rho0 as usize - t.ndata + r) * gs;
+                    for u in us.clone() {
+                        job.mat[r * l + u] = x[s + (u - first) / 8][u % 8];
+                    }
+                }
+                for u in us {
+                    stage[job.upos[u] as usize * gs + (u - first) / 8][u % 8] = 0;
+                }
+                (job.group, job.pos, job.staged) = (g + 1, 0, 0);
+                if job.group == lay.groups() {
+                    job.via = 5;
+                }
+            }
+            _ => {
+                #[cfg(test)]
+                if PLAN_SOLVE_FAIL.with(|c| c.get()) {
+                    return false;
+                }
+                // T = M^-1 by Gauss-Jordan on [M | I]; rows as bytes for the kernels.
+                let w = (2 * l * 8).next_multiple_of(tape::STRIP);
+                let mut a = vec![0u8; l * w];
+                for r in 0..l {
+                    for c in 0..l {
+                        a[r * w + c * 8..][..8].copy_from_slice(&job.mat[r * l + c].to_le_bytes());
+                    }
+                    a[r * w + (l + r) * 8] = 1;
+                }
+                let lane = |a: &[u8], r: usize, c: usize| u64::from_le_bytes(a[r * w + c * 8..][..8].try_into().expect("lane"));
+                let mut piv = vec![0u8; w];
+                for c in 0..l {
+                    let Some(pr) = (c..l).find(|&r| lane(&a, r, c) != 0) else { return false };
+                    piv.copy_from_slice(&a[pr * w..(pr + 1) * w]);
+                    a.copy_within(c * w..(c + 1) * w, pr * w);
+                    let inv = kernels::gf64_inv(lane(&piv, 0, c));
+                    (self.kern.mul_in_place)(&mut piv, inv);
+                    a[c * w..(c + 1) * w].copy_from_slice(&piv);
+                    for r in (0..l).filter(|&r| r != c) {
+                        let f = lane(&a, r, c);
+                        if f != 0 {
+                            (self.kern.muladd)(&mut a[r * w..(r + 1) * w], &piv, f);
+                        }
+                    }
+                }
+                // missing[u] = XOR over r of T[u][r] * rho[r], which the data steps apply.
+                for u in 0..l {
+                    for r in 0..l {
+                        job.mat[u * l + r] = lane(&a, u, l + r);
+                    }
+                }
+                self.begin_data(msg);
+            }
+        }
+        true
+    }
+
+    fn solve_step(&mut self, mut msg: Option<&mut [u8]>, plan: Option<&EncoderPlan>) -> Result<()> {
+        let sb = self.desc.block_bytes as usize;
+        let k = self.desc.block_count as usize;
+        let via = self.job.as_ref().map_or(0, |j| j.via);
+        if via != 0 && !self.job.as_ref().is_some_and(|j| j.planned) {
+            if !plan.is_some_and(|p| self.planned_step(p, msg.as_deref())) {
+                // It cannot be done this way: the decoder's own plan takes over.
+                self.job = None;
+                self.plan_off = true;
+            }
+            return Ok(());
+        }
+        if let (None, Some(p)) = (&self.job, plan) {
+            let lanes = self.ids.len();
+            if lanes >= k && !(lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb) && self.start_planned(p, lanes) {
+                return Ok(());
+            }
+        }
+        // A solve from an encoder plan never needs the precode graph.
+        if self.pre_job.is_some() && via == 0 {
             self.build_step(&mut { PLAN_STEP_UNITS })?;
             return Ok(());
         }
-        let sb = self.desc.block_bytes as usize;
-        let k = self.desc.block_count as usize;
         if self.job.is_none() {
             let lanes = self.ids.len();
             if lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb {
@@ -1255,7 +1584,7 @@ impl Decoder {
             self.miss.clear();
             self.miss.extend((0..k as u32).filter(|&i| self.sys_row[i as usize] == 0));
             let plan = solver::PlanJob::with_outputs(self.miss.clone());
-            self.job = Some(Box::new(SolveJob { rows: lanes, plan, planned: false, scratch: Vec::new(), group: 0, pos: 0, staged: 0, emitted: 0, copied: 0 }));
+            self.job = Some(Box::new(SolveJob { rows: lanes, plan, planned: false, scratch: Vec::new(), group: 0, pos: 0, staged: 0, emitted: 0, copied: 0, via: 0, reps: Vec::new(), missing: Vec::new(), upos: Vec::new(), rho0: 0, mat: Vec::new() }));
             return Ok(());
         }
         let n = self.graph.pm.n as usize;
@@ -1265,27 +1594,7 @@ impl Decoder {
             let mut units = PLAN_STEP_UNITS;
             match job.plan.step(&self.graph, &self.ids[..job.rows], &mut self.ws, &mut units) {
                 None => {}
-                Some(Ok(())) => {
-                    job.planned = true;
-                    let lay = tape::Layout { nslots: n, strips: sb / tape::STRIP };
-                    self.strips.lay = Some(lay);
-                    // One group chunk, reused by every group; grown (zeroed) by the data steps.
-                    self.strips.blocks.clear();
-                    self.strips.blocks.reserve(n * lay.group());
-                    self.rec.clear();
-                    match &msg {
-                        Some(m) => self.pad_last(m),
-                        // Fresh zeroed memory comes lazily from the OS; a reused buffer is
-                        // cleared in bounded slices by the data steps.
-                        None if self.rec.capacity() < nmiss * sb => self.rec = vec![0u8; nmiss * sb],
-                        None => {}
-                    }
-                    if nmiss == 0 {
-                        // Nothing to recover: the plan's verdict is all that was needed.
-                        let job = self.job.as_mut().expect("job");
-                        job.group = lay.groups();
-                    }
-                }
+                Some(Ok(())) => self.begin_data(msg.as_deref()),
                 Some(Err(e)) => {
                     self.tried = job.rows;
                     self.job = None;
@@ -1348,7 +1657,7 @@ impl Decoder {
         let nst = t.row_order.len();
         if job.staged < nst {
             let to = nst.min(job.staged + JOB_STAGE_ROWS);
-            let rows = MixedRows { slots: &self.slots, sb, ids: &self.ids, ext: &self.row_ext, msg: msg.as_deref().unwrap_or(&[]), last: &self.last_pad, whole: self.desc.message_bytes as usize / sb };
+            let rows = MixedRows { slots: &self.slots, sb, ids: &self.ids, ext: &self.row_ext, msg: msg.as_deref().unwrap_or(&[]), last: &self.last_pad, whole: self.desc.message_bytes as usize / sb, zero: &self.zero_row };
             tape::stage_rows(t, &rows, &lay, g, stage, job.staged, to);
             job.staged = to;
             return Ok(());
@@ -1365,6 +1674,15 @@ impl Decoder {
             let to = nmiss.min(job.emitted + JOB_EMIT_BLOCKS);
             let off = g * lay.group() * tape::STRIP;
             let sd = self.graph.pm.rule.max_supp_deg as usize;
+            // Solve from an encoder plan: this group's rho, as bytes for the kernel.
+            let gb = gs * tape::STRIP;
+            let mut rho = [0u8; PLAN_SOLVE_MAX_MISSING * tape::GROUP_MAX * tape::STRIP];
+            if job.via != 0 {
+                for r in 0..nmiss {
+                    let s = (job.rho0 as usize - t.ndata + r) * gs;
+                    tape::put_blocks(&mut rho[r * gb..(r + 1) * gb], &x[s..s + gs]);
+                }
+            }
             for i in job.emitted..to {
                 // The destinations are cold and far apart: fetch them a few blocks ahead.
                 if let Some(&ahead) = self.miss.get(i + EMIT_PREFETCH) {
@@ -1386,7 +1704,14 @@ impl Decoder {
                     Some(m) => &mut m[id as usize * sb + off..][..len],
                     None => &mut self.rec[i * sb + off..][..len],
                 };
-                if t.nout != 0 {
+                if job.via != 0 {
+                    // missing[i] = XOR over r of T[i][r] * rho[r].
+                    let mut acc = [0u8; tape::GROUP_MAX * tape::STRIP];
+                    for r in 0..nmiss {
+                        (self.kern.muladd)(&mut acc[..gb], &rho[r * gb..(r + 1) * gb], job.mat[i * nmiss + r]);
+                    }
+                    dst.copy_from_slice(&acc[..len]);
+                } else if t.nout != 0 {
                     let s = (t.out0 as usize - t.ndata + i) * gs;
                     tape::put_blocks(dst, &x[s..s + gs]);
                 } else {
@@ -1510,9 +1835,9 @@ impl Decoder {
         if !sym && par.is_none() {
             // The resumable solve, run to its end: it recovers only the missing blocks.
             self.job = None;
-            self.solve_step(None)?;
+            self.solve_step(None, None)?;
             while self.job.is_some() {
-                self.solve_step(None)?;
+                self.solve_step(None, None)?;
             }
             return Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
         }

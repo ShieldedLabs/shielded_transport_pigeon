@@ -80,7 +80,7 @@ fn wirehair3_vs_v1() {
         .unwrap_or_else(|_| vec![2, 16, 256, 1748, 16384, 60000]);
     let s: u32 = std::env::var("WH3_BENCH_S").map(|v| v.parse().unwrap()).unwrap_or(1216);
     println!("S={s} kernels={}  times in us; emit = one repair packet; decode = new + K packets (id 0 lost, one repair) + recover", super::kernels::select().name);
-    println!("{:>6} | {:>10} {:>8} {:>10} {:>10} | {:>10} {:>8} {:>10} | {:>6}", "K", "v3 enc", "v3 emit", "v3 dec", "v3 dec-ip", "v1 enc", "v1 emit", "v1 dec", "inact");
+    println!("{:>6} | {:>10} {:>8} {:>10} {:>10} | {:>10} {:>8} {:>10} | {:>6}", "K", "v3 enc", "v3 emit", "v3 dec", "v3 dec-ip (-plan: NO_V1)", "v1 enc", "v1 emit", "v1 dec", "inact");
     for &k in &ks {
         let len = k as usize * s as usize - 3;
         let msg: Vec<u8> = (0..len).map(|i| (i as u32).wrapping_mul(2654435761) as u8 ^ (i >> 9) as u8).collect();
@@ -164,8 +164,33 @@ fn wirehair3_vs_v1() {
         });
         drop(held);
         assert!(home == msg);
+        // The same with the encoder's plan at hand (cached by a transport that also sends):
+        // few missing blocks are solved from it, with no decoder plan and no precode graph.
+        let plan = super::EncoderPlan::new(desc).unwrap();
+        home.fill(0);
+        let pln_us = per_op_us(reps, || {
+            let mut dec = Decoder::new_deferred(desc, 0).unwrap();
+            let mut st = DecodeStatus::NeedMore;
+            for (i, p) in &pkts {
+                if *i < k {
+                    let at = *i as usize * s as usize;
+                    home[at..at + p.len()].copy_from_slice(p);
+                    dec.push_in_place(*i).unwrap();
+                } else {
+                    dec.push_packet_deferred(*i, p).unwrap();
+                }
+                if dec.received() >= k as usize {
+                    st = dec.run_solve_in_place_with_plan(&plan, &mut home, &mut crate::wirehair::EncodeBudget::unlimited()).unwrap();
+                    if st == DecodeStatus::Decoded {
+                        break;
+                    }
+                }
+            }
+            assert!(st == DecodeStatus::Decoded);
+        });
+        assert!(home == msg);
         if std::env::var("WH3_NO_V1").is_ok() {
-            println!("{k:>6} | {enc_us:>10.1} {emit_us:>8.2} {dec_us:>10.1} {inp_us:>10.1} | {inact:>6}");
+            println!("{k:>6} | {enc_us:>10.1} {emit_us:>8.2} {dec_us:>10.1} {inp_us:>10.1} {pln_us:>10.1} | {inact:>6}");
             continue;
         }
 

@@ -49,6 +49,10 @@ pub struct Tape {
     /// ([`super::solver::PlanJob::with_outputs`]): `nout` slots from `out0`.
     pub out0: u32,
     pub nout: usize,
+    /// Op words before pass 2 (the final values of the peeled columns), when the
+    /// plan recorded one: up to there slot `c` of a peeled column holds its pass-1
+    /// value and the inactive columns are final ([`super::solver::DirectForm`]).
+    pub p2_start: usize,
 }
 
 impl Tape {
@@ -123,6 +127,23 @@ impl Tape {
         self.row_order.clear();
         self.out0 = 0;
         self.nout = 0;
+        self.p2_start = 0;
+    }
+
+    /// Starts this tape as `src` without its pass 2: slots and constants now, the
+    /// op words through [`Self::copy_ops`]. Rows ([`Self::row_order`]) are the caller's.
+    pub fn begin_copy(&mut self, src: &Tape, extra_words: usize) {
+        self.clear(src.nslots);
+        self.ndata = src.ndata;
+        self.marks.clear();
+        self.consts.extend_from_slice(&src.consts);
+        self.ops.reserve(src.p2_start + extra_words);
+    }
+
+    /// Copies the next op words of `src`, up to position `to`.
+    pub fn copy_ops(&mut self, src: &Tape, to: usize) {
+        let from = self.ops.len();
+        self.ops.extend_from_slice(&src.ops[from..to]);
     }
 
     /// Reserves `count` scratch slots; returns the first.

@@ -456,6 +456,103 @@ fn decoder_in_place_late_systematic() {
     }
 }
 
+/// Decodes `pk` with the encoder plan at hand, in place or not, `steps` budget steps per
+/// packet once K rows are in (0: all at once). Returns the decoder and the message.
+fn decode_with_plan(desc: Descriptor, plan: &EncoderPlan, pk: &[(u32, Vec<u8>)], in_place: bool, steps: u64) -> (Decoder, Vec<u8>) {
+    let k = desc.block_count;
+    let sb = desc.block_bytes as usize;
+    let mut buf = vec![0xA5u8; desc.message_bytes as usize];
+    let mut d = Decoder::new_deferred(desc, 8).unwrap();
+    let mut done = false;
+    for (id, p) in pk {
+        if in_place && *id < k {
+            let home = *id as usize * sb;
+            buf[home..home + p.len()].copy_from_slice(p);
+            d.push_in_place(*id).unwrap();
+        } else {
+            d.push_packet_deferred(*id, p).unwrap();
+        }
+        let mut b = if steps == 0 { EncodeBudget::unlimited() } else { EncodeBudget::steps(steps) };
+        let r = if in_place { d.run_solve_in_place_with_plan(plan, &mut buf, &mut b) } else { d.run_solve_with_plan(plan, &mut b) };
+        if r.unwrap() == DecodeStatus::Decoded {
+            done = true;
+            break;
+        }
+    }
+    let mut n = 0u64;
+    while !done {
+        n += 1;
+        assert!(n < 10_000_000 && d.solve_pending_with_plan());
+        let mut b = EncodeBudget::steps(1);
+        let r = if in_place { d.run_solve_in_place_with_plan(plan, &mut buf, &mut b) } else { d.run_solve_with_plan(plan, &mut b) };
+        done = r.unwrap() == DecodeStatus::Decoded;
+    }
+    assert!(!d.solve_pending_with_plan() && !d.solve_pending());
+    if !in_place {
+        d.recover_into(&mut buf).unwrap();
+    }
+    (d, buf)
+}
+
+/// With the encoder plan at hand, a few missing blocks are solved from it (no decoder
+/// plan, no precode graph): bit-exact, in place or not, stepped or at once, for every
+/// impulse layout (1..4 strips, and two groups where groups are two strips wide), with
+/// the short final block among the missing. More missing blocks take the decoder's own plan.
+#[test]
+fn decoder_solve_with_plan() {
+    let std_desc = Descriptor::new(1748 * 1216 - 5, 1216, 2).unwrap();
+    let cases: [(Descriptor, Option<Descriptor>, &[u32]); 4] = [
+        (std_desc, None, &[1, 8, 9, 32, 33]),
+        (Descriptor::new_pq(300 * 1408 - 77, 1408).unwrap(), Some(Descriptor::new_pq(300 * 64, 64).unwrap()), &[1, 2, 7, 16, 17, 31]),
+        (Descriptor::new_pq(1834 * 9152 - 3000, 9152).unwrap(), Some(Descriptor::new_pq(1834 * 64, 64).unwrap()), &[3, 14, 15]),
+        (Descriptor::new_pq(41000 * 64 - 9, 64).unwrap(), None, &[1, 17, 20, 32]),
+    ];
+    for (desc, plan_desc, losses) in cases {
+        let k = desc.block_count;
+        let m = msg(desc.message_bytes as usize, k as u64 + 5);
+        let enc = Encoder::new(desc, &m).unwrap();
+        let plan = EncoderPlan::new(plan_desc.unwrap_or(desc)).unwrap();
+        for (j, &lost) in losses.iter().enumerate() {
+            // The lost run ends with the final block every other time.
+            let at = if j % 2 == 0 { k - lost } else { k / 3 };
+            let pk = pocket_packets(&enc, k, at, lost, 2);
+            for (in_place, steps) in [(true, 1), (true, 0), (false, 1), (false, 0)] {
+                let (d, out) = decode_with_plan(desc, &plan, &pk, in_place, steps);
+                assert!(out == m, "K={k} lost={lost} in_place={in_place} steps={steps}");
+                // From the plan when that pays: the deferred graph was never built.
+                let groups = tape::Layout { nslots: d.graph.pm.n as usize, strips: desc.block_bytes as usize / tape::STRIP }.groups();
+                assert_eq!(d.pre_job.is_some(), plan_solve_pays(lost as usize, groups, k as usize), "K={k} lost={lost}");
+                assert!(!d.plan_off);
+            }
+        }
+    }
+}
+
+/// A plan of another code is not used, and a solve from the plan that finds its matrix
+/// singular hands over to the decoder's own plan: both still decode.
+#[test]
+fn decoder_solve_with_plan_falls_back() {
+    let desc = Descriptor::new(900 * 640 - 1, 640, 2).unwrap();
+    let k = desc.block_count;
+    let m = msg(desc.message_bytes as usize, 99);
+    let enc = Encoder::new(desc, &m).unwrap();
+    let pk = pocket_packets(&enc, k, 100, 5, 2);
+    let other = EncoderPlan::new(Descriptor::new(900 * 640 - 1, 640, 3).unwrap()).unwrap();
+    for in_place in [true, false] {
+        let (d, out) = decode_with_plan(desc, &other, &pk, in_place, 1);
+        assert!(out == m && d.pre_job.is_none() && !d.plan_off);
+    }
+    let plan = EncoderPlan::new(desc).unwrap();
+    PLAN_SOLVE_FAIL.with(|c| c.set(true));
+    for in_place in [true, false] {
+        let (d, out) = decode_with_plan(desc, &plan, &pk, in_place, 1);
+        assert!(out == m && d.pre_job.is_none() && d.plan_off);
+    }
+    PLAN_SOLVE_FAIL.with(|c| c.set(false));
+    let (d, out) = decode_with_plan(desc, &plan, &pk, true, 1);
+    assert!(out == m && d.pre_job.is_some() && !d.plan_off);
+}
+
 /// A rejected resumable attempt waits for a new row, then solves.
 #[test]
 fn decoder_solve_job_retries_after_more_rows() {
@@ -567,6 +664,43 @@ fn decoder_solve_job_report() {
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
         println!("  in place: solve {} steps total {total:.2} ms, step us p50 {:.0} p99 {:.0} max {:.0}", times.len(), p(0.5), p(0.99), p(1.0));
+        // In place with the encoder's plan at hand.
+        let plan = EncoderPlan::new(desc).unwrap();
+        buf.fill(0);
+        let mut d = Decoder::new_deferred(desc, 64).unwrap();
+        for (id, p) in &pk {
+            if *id < k {
+                let home = *id as usize * s as usize;
+                buf[home..home + p.len()].copy_from_slice(p);
+                d.push_in_place(*id).unwrap();
+            } else {
+                d.push_packet_deferred(*id, p).unwrap();
+            }
+        }
+        let mut times = Vec::new();
+        let t0 = Instant::now();
+        loop {
+            let t = Instant::now();
+            let r = d.run_solve_in_place_with_plan(&plan, &mut buf, &mut EncodeBudget::steps(1)).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+            if r == DecodeStatus::Decoded {
+                break;
+            }
+        }
+        let total = t0.elapsed().as_secs_f64() * 1e3;
+        assert!(buf == m);
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        println!(
+            "  in place, encoder plan{} (tape {} KiB + {} KiB for this): solve {} steps total {total:.2} ms, step us p50 {:.0} p99 {:.0} max {:.0}",
+            if d.pre_job.is_some() { "" } else { " (not used)" },
+            plan.tape.as_ref().map_or(0, |t| t.len() * 4 / 1024),
+            plan.direct.as_ref().map_or(0, |f| f.bytes() / 1024),
+            times.len(),
+            p(0.5),
+            p(0.99),
+            p(1.0)
+        );
     }
 }
 

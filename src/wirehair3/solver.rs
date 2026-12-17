@@ -103,6 +103,47 @@ const ACTIVE: u8 = 0;
 const PEELED: u8 = 1;
 const INACTIVE: u8 = 2;
 
+/// The matrix facts of a finished plan that give single blocks of the final `D`
+/// from the state before pass 2 ([`Tape::p2_start`]): column `c` is its slot then
+/// (peeled columns only) XOR the inactive columns in its F row.
+#[derive(Clone, Default)]
+pub struct DirectForm {
+    fbits: Vec<u64>,
+    uw: usize,
+    n: usize,
+    inactive: Vec<u32>,
+    col_state: Vec<u8>,
+}
+
+impl DirectForm {
+    /// Pushes, on the op open on `tape`, the sources whose XOR is the XOR of the
+    /// final `D` over `cols` (`SENTINEL16` entries skipped). `mask` is scratch.
+    pub fn push_sum(&self, tape: &mut Tape, cols: &[u16], mask: &mut Vec<u64>) {
+        mask.clear();
+        mask.resize(self.uw, 0);
+        for &c in cols {
+            if c != super::prf::SENTINEL16 {
+                xor_frow(mask, &self.fbits, self.n, self.uw, c as usize);
+                if self.col_state[c as usize] != INACTIVE {
+                    tape.push_src(c as u32);
+                }
+            }
+        }
+        for (w, &word) in mask.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                tape.push_src(self.inactive[w * 64 + m.trailing_zeros() as usize]);
+                m &= m - 1;
+            }
+        }
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.fbits.len() * 8 + self.inactive.len() * 4 + self.col_state.len()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SolveError {
     /// The received rows do not have full column rank.
@@ -425,6 +466,18 @@ impl PlanJob {
             ws.prof.push(("end", std::time::Instant::now()));
         }
         r
+    }
+
+    /// After a finished plan that recorded pass 2: what [`DirectForm`] needs, moved
+    /// out of `ws` (`n` columns).
+    pub fn take_direct_form(&self, ws: &mut Workspace, n: usize) -> DirectForm {
+        DirectForm {
+            fbits: core::mem::take(&mut ws.fbits),
+            uw: self.uw,
+            n,
+            inactive: core::mem::take(&mut ws.inactive),
+            col_state: core::mem::take(&mut ws.col_state),
+        }
     }
 
     fn enter(&mut self, ws: &mut Workspace, phase: u8, name: Option<&'static str>) {
@@ -1326,6 +1379,7 @@ impl PlanJob {
                     let hi = (lo + (*budget).max(1) as usize).min(len);
                     if lo == 0 {
                         tape.reserve(len);
+                        tape.p2_start = tape.len();
                     }
                     tape.append_raw(&ws.pass2_ops[lo..hi]);
                     *budget -= (hi - lo) as i64;
