@@ -1006,6 +1006,12 @@ length, identity, or data value. Other unknown kinds, including zero, remain
 length-delimited. Zero-length unknown bodies consume three bytes and cannot
 cause an infinite parsing loop.
 
+The kind 4/5/6 layouts in the two tables below, and the Wirehair V1 rules in
+"Wirehair symbol and segmentation validation", apply to the Noise IK magic1
+(`CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b`) only. A PQ connection
+(`CONNECT_MAGIC1_PQ3`) uses the same kinds 1-3 and the same frame stream, but
+its symbol frames, codec and limits are those of "PQ FEC (pqIK3 only)" below.
+
 | Kind | Frame | Body fields before data | Header bytes, incl. kind/length |
 |---:|---|---|---:|
 | 1 | whole plain message | none | 3 |
@@ -1255,6 +1261,145 @@ receiver keeps a per-root ledger of admitted extents:
 A sender's restarted unit uses a fresh unit ID, preserving its root, offset and
 length. These extent rules are part of the wire interpretation, not local
 tuning parameters.
+
+### PQ FEC (pqIK3 only)
+
+Applies only to connections whose magic1 is `CONNECT_MAGIC1_PQ3`. Nothing in
+this section changes the Noise IK magic1. There is no Wirehair V1 on a PQ
+connection: every multi-datagram FEC unit is Wirehair V3 with the PQ profile
+`WHV3PQ26` (`src/wirehair3`, `Descriptor::new_pq`, `src/fec_pq.rs`). The
+profile's keys depend only on K: no message length, no symbol size and the
+fixed seed `pq_seed(K)`. One encoder plan per K serves every unit of that K at
+any symbol size.
+
+Constants:
+
+| Name | Value | Meaning |
+|---|---:|---|
+| C (`fec_pq::UNIT_CAP`) | 32 MiB = 33,554,432 | largest unit; exact length of every non-last unit |
+| `MAX_K` | 60,000 | most source symbols per unit (2..=60,000; K = 1 see below) |
+| `MIN_SYMBOL` | 576 | least multiple of 64 with 60,000 x S >= C |
+| `MAX_SYMBOL` | 16,384 | largest S |
+| largest message | 1 GiB (`MAX_JUMBOGRAM_LEN`) | as on IK; bounded further by the receive maximum |
+
+**Symbol size S.** S is a multiple of 64 in 576..=16,384. It is carried as one
+byte `s_code = S/64 - 1`; codes 0..=7 (S < 576) are invalid and the frame is
+ignored before anything is allocated, so S that is not a multiple of 64 is not
+representable. The sender picks the largest multiple of 64 that fits the
+datagram after the symbol frame header (`symbol_for_room`). With the 22-byte
+connected overhead and the headers below: IPv6/1500 (UDP payload 1452, TU 1452)
+and IPv4/1500 both give S = 1408; TU 1280 gives S = 1216; S = 576 needs TU >= 618
+(kind 4) or 627 (kind 6).
+
+**Symbol frames.** All integers little-endian. Offsets relative to the kind byte.
+
+| Kind | Byte ranges and contents | Header bytes |
+|---|---|---:|
+| 4 | kind[0], L[1..3], unit_id[3..11], block_id[11..15], unit_len[15..19], s_code[19], symbol[20..3+L] | 20 |
+| 6 | kind[0], L[1..3], unit_id[3..11], block_id[11..15], s_code[15], root_id[16..24], total[24..28], unit_index[28], symbol[29..3+L] | 29 |
+
+Kind 5 does not exist on a PQ connection (no grouped codecs); a PQ receiver
+ignores it. Kind 6 carries no unit offset or unit length: `unit_offset =
+unit_index x C` and `unit_len = min(C, total - unit_offset)`, so every non-last
+unit is exactly C bytes by construction; a receiver ignores a frame whose
+`unit_offset >= total`. Duplication flags (0x10/0x20) work as on IK.
+
+**Units.** A message of more than one datagram and at most C bytes is one
+kind-4 unit. A larger message is segmented into kind-6 units of exactly C bytes
+and a last unit of the remainder. A last unit of at most S bytes has K = 1 and
+is a repetition code: block 0 is the unit, every repair id is the unit
+zero-padded to S. K = 1 is valid only for that last unit; a kind-4 unit, or a
+non-last kind-6 unit, with K = 1 is ignored. Block lengths are as on IK: source
+blocks are S bytes except a short final one, repairs are S. Source blocks are
+the message bytes themselves (systematic).
+
+**Threshold.** A message that fits one datagram is a kind-1 frame (unchanged).
+A larger message uses FEC when its first unit has K >= 2 at the chosen S;
+otherwise it is sent as plain fragments (kinds 2/3). With S chosen as above
+K >= 2 for every multi-datagram message whenever the datagram carries a full
+symbol, so plain fragments are used on a PQ connection only when the datagram
+cannot carry a 576-byte symbol (see pieces).
+
+**Receiver validation**, all on the first packet of a unit, before any decoder
+or memory is reserved: valid s_code; `1 <= unit_len <= C` and
+`ceil(unit_len/S) <= 60,000`; K = 1 only as a segmented last unit; for kind 6:
+`C < total <= 1 GiB`, `unit_offset` a multiple of C and `< total`, and the
+derived length; the message (or root total) within the connection's receive
+maximum (`Control::SetReceiveMaximum`); the root's memory charge within the
+receive budget. A root whose units disagree with these (for example a shorter
+non-last unit) never completes.
+
+**Receive budgets.** A PQ connection is charged against
+`receive_connection_memory_limit_pq(max, queues)`, the IK connection against
+the unchanged `receive_connection_memory_limit`. Both are derived from the
+process's maximum message size: units are `min(max, C)` bytes, so a process
+whose maximum is small does not budget for 32 MiB units. The PQ decoder charge
+is the largest `Decoder::requirements(...).arena_bytes` over every valid S, plus
+the unit output, plus ingress when decoded on a worker. PQ decode workers:
+`queues x min(units per message, 2)`, at most `MAX_FEC_DECODE_WORKERS`. Partial
+symbols (pieces) add `PIECE_STATE_BYTES` (64 x 704 bytes).
+
+**Sender.** Encoder plans for K <= 256 are cached process-wide (LRU, 64
+entries) and finish in one step. Larger K run a Wirehair V3 `EncoderJob` sliced
+by the existing `EncodeBudget` on the pump thread. Decoding of units above 256
+symbols runs on the existing decoder workers, single-threaded per unit.
+
+#### PQ symbol pieces
+
+When a datagram cannot carry one S = 576 symbol frame (TU below 618/627), a
+symbol is sent as a train of n = 2..=8 pieces in separate datagrams. Pieces are
+only valid at S = 576. Each piece is the first and only frame of its datagram.
+
+- First piece: kind byte `((n + 1) << 4) | base` with base 4 or 6 (0x34..0x96),
+  then the normal PQ kind-4/6 header; L covers the header and piece 0 only.
+- Continuation: one byte `0xC0 | d`, d = 1..=15, followed by the piece bytes and
+  padding. Its predecessor piece is the packet whose data nonce is
+  `nonce - d`. Data nonces are AEAD-authenticated and unique per direction;
+  probes, keepalives and other datagrams may sit between pieces as long as each
+  gap is at most 15.
+- The B-byte block (B = the block's length) is split as evenly as possible:
+  piece j holds `floor(B/n)` bytes, plus one for the last `B mod n` pieces;
+  `n = ceil(B / min(first room, continuation room))`. A continuation's length
+  is derived from B and n; the receiver takes that many bytes after its kind
+  byte and ignores the rest (padding).
+- The receiver follows the chain from the first piece; the symbol is complete
+  when the chain reaches n pieces, and the reassembled kind-4/6 frame is then
+  processed as if it had arrived whole. Any lost piece loses the symbol.
+- Two continuations naming the same predecessor are a fork: the train is
+  discarded. A duplicate nonce is dropped (replay protection already does).
+  A first piece whose L, S or n is inconsistent is dropped. A continuation
+  whose train is never completed (first piece missing) is held only within the
+  bound below.
+- State: at most 64 held pieces per connection (each at most 288 data bytes,
+  first pieces at most 29 + 288), charged once as `PIECE_STATE_BYTES` to the
+  connection's receive budget; the oldest is evicted first, and pieces more than
+  1024 nonces behind the newest piece are dropped.
+- Duplication: a piece is never sent as a duplication copy (a copy has another
+  nonce and would break the chain). Redundancy for pieced symbols comes from
+  whole additional trains (more repair symbols).
+- Placement: within the 15-nonce window the sender may place pieces wherever
+  is convenient; nothing requires them to be adjacent (see the loss model).
+- Loss model and function. Loss is taken to be bursty on a large scale but
+  random on a small scale: over a span of a few to tens of packets, losses are
+  effectively independent; bursts are slow changes of the loss rate itself.
+  Under that model a symbol of n pieces, each lost independently with the
+  current packet loss rate p, is lost with probability
+  `q = 1 - (1 - p)^n` (`fec_pq::symbol_loss(p, n)`), whatever the spacing of the
+  pieces inside the window. The sender sizes repairs from q instead of p. p is
+  the current estimate, not a long-run average: the adaptive-FEC tracker's
+  short-term mean (`LossTracker::mean`, an EWMA with weight 1/8 over samples of at
+  least 1 s and 500 finalized packets, the value reported as
+  `fec_loss_estimate`), so q follows the large-scale changes in the loss rate.
+  The ten-minute windowed estimate is not used for it. n is the piece count of a
+  576-byte symbol at the current TU (`pq_pieces_per_symbol`); for n = 1, which
+  is every TU >= 627 including the IPv6 minimum 1,280, q = p exactly and repair
+  sizing is unchanged.
+
+Implementation status: the receiver implements piece reassembly and the
+sender's repair sizing uses q; the sender does not yet emit trains. Until it
+does, on a datagram too small for a 576-byte symbol (TU < 627) the PQ sender
+sends multi-datagram messages as plain fragments without FEC, so the loss of
+any fragment loses the message.
 
 ## Fixed-size arbitrary-window ACK
 

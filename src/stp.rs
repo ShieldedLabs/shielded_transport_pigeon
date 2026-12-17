@@ -304,6 +304,63 @@ pub(crate) fn read_frame(payload: &[u8]) -> Option<(WireFrame<'_>, usize)> {
     };
     Some((frame, end))
 }
+/// PQ (`CONNECT_MAGIC1_PQ3`) FEC symbol frame header sizes, including kind and L (PROTOCOL.md, "PQ FEC").
+pub const STP_PQ_FEC_HEADER_SIZE: usize = 20;
+pub const STP_PQ_SEGMENT_FEC_HEADER_SIZE: usize = 29;
+/// `read_frame` for a PQ connection: kinds 1-3 as on IK; kinds 4 and 6 use the PQ symbol layout; kind 5 and
+/// anything else is unknown. A kind 6 frame's unit offset and length are derived from its unit index.
+pub(crate) fn read_frame_pq(payload: &[u8]) -> Option<(WireFrame<'_>, usize)> {
+    let kind = *payload.first()?;
+    let base = target_dup_kind(kind).map_or(kind, |(base, _)| base);
+    if !matches!(base, 4 | 6) {
+        return read_frame(payload).map(|(f, n)| match f {
+            WireFrame::Fec { .. } => (WireFrame::Unknown, n),
+            f => (f, n),
+        });
+    }
+    let len = u16::from_le_bytes(payload.get(1..3)?.try_into().ok()?) as usize;
+    let end = 3usize.checked_add(len)?;
+    let body = payload.get(3..end)?;
+    let id = load_u64(body.get(..8)?);
+    let block_id = load_u32(body.get(8..12)?);
+    let frame = if base == 4 {
+        let code = *body.get(16)?;
+        match crate::fec_pq::symbol_from_code(code) {
+            Some(block_bytes) => WireFrame::Fec {
+                kind: STP_EXT_KIND_FEC,
+                id,
+                block_id,
+                message_len: load_u32(body.get(12..16)?) as usize,
+                block_bytes,
+                segment: None,
+                data: body.get(17..)?,
+            },
+            None => WireFrame::Unknown,
+        }
+    } else {
+        let code = *body.get(12)?;
+        let root = load_u64(body.get(13..21)?);
+        let total = load_u32(body.get(21..25)?);
+        let index = *body.get(25)? as usize;
+        let data = body.get(26..)?;
+        match (
+            crate::fec_pq::symbol_from_code(code),
+            crate::fec_pq::unit_extent(total as usize, index),
+        ) {
+            (Some(block_bytes), Some((offset, unit_len))) => WireFrame::Fec {
+                kind: STP_EXT_KIND_SEGMENT_FEC,
+                id,
+                block_id,
+                message_len: unit_len,
+                block_bytes,
+                segment: Some(FecSegment { root, total, offset: offset as u32 }),
+                data,
+            },
+            _ => WireFrame::Unknown,
+        }
+    };
+    Some((frame, end))
+}
 pub const fn max_single_datagram_message_size(magic: u64) -> Option<usize> {
     match total_packet_payload_overhead_from_connect_magic1_inside_udp_payload(magic) {
         Some(overhead) => Some(
@@ -1175,6 +1232,8 @@ impl Drop for QueuedLedger {
 }
 #[derive(Debug)]
 pub struct UnreliableSendBuffer {
+    /// PQ connection (`CONNECT_MAGIC1_PQ3`): multi-datagram messages use Wirehair V3 PQ units (`crate::fec_pq`).
+    pq: bool,
     queued_ledger: QueuedLedger,
     /// What is left of the current send tick's FEC encode slice (`fec_encode_service`).
     fec_encode_budget: Option<crate::wirehair::EncodeBudget>,
@@ -1269,6 +1328,8 @@ pub struct UnreliableSendBuffer {
     target_state: crate::target_validation::RiskState,
 }
 pub struct FecSendSlot {
+    /// PQ unit (Wirehair V3 PQ profile); see `fec_layout`.
+    pq: bool,
     segment: Option<FecSegment>,
     root_lease: Option<std::sync::Arc<PackageLease>>,
     plan_ks: Option<PlanKs>,
@@ -1497,6 +1558,15 @@ struct RetainedFecSlot {
     expires_ns: u64,
 }
 impl FecSendSlot {
+    /// Symbol frame header bytes for this unit (kind 4 or 6; IK or PQ layout).
+    fn header_size(&self) -> usize {
+        match (self.pq, self.segment.is_some()) {
+            (false, false) => STP_FEC_FRAGMENT_HEADER_SIZE,
+            (false, true) => STP_SEGMENT_FEC_HEADER_SIZE,
+            (true, false) => STP_PQ_FEC_HEADER_SIZE,
+            (true, true) => STP_PQ_SEGMENT_FEC_HEADER_SIZE,
+        }
+    }
     /// P4 forget condition (a): k + 2 distinct symbols positively acknowledged. A grouped unit
     /// (more than one coding group; none below 2 MiB) needs k_g + 2 of every group g, because
     /// each group decodes on its own.
@@ -1520,7 +1590,7 @@ impl FecSendSlot {
         if self.group_lost.len() <= 1 {
             return self.p4_delivered >= self.k.saturating_add(2);
         }
-        let Some(layout) = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes)
+        let Some(layout) = fec_layout(self.pq, self.message.len(), self.block_bytes)
         else {
             return false;
         };
@@ -1535,7 +1605,7 @@ impl FecSendSlot {
         if groups <= 1 {
             return;
         }
-        let Some(layout) = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes)
+        let Some(layout) = fec_layout(self.pq, self.message.len(), self.block_bytes)
         else {
             return;
         };
@@ -1584,7 +1654,7 @@ impl FecSendSlot {
             .any(|&(a, b)| (a..b).contains(&ordinal))
     }
     fn refresh_base_plan(&mut self, a: &crate::fec_adapt::FecAdaptiveState) {
-        let layout = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
+        let layout = fec_layout(self.pq, self.message.len(), self.block_bytes).unwrap();
         let groups = layout.groups as u32;
         let eps = crate::fec_adapt::base_group_eps(self.base_codecs(&layout));
         let repairs = self.next_id.saturating_sub(self.k);
@@ -1786,7 +1856,7 @@ impl FecSendSlot {
                 return;
             }
         }
-        let layout = crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
+        let layout = fec_layout(self.pq, self.message.len(), self.block_bytes).unwrap();
         let groups = layout.groups as u32;
         let codecs = self.base_codecs(&layout);
         let repairs = self.next_id.saturating_sub(self.k);
@@ -1937,7 +2007,7 @@ impl FecSendSlot {
         };
         let margin = crate::fec_adapt::mean_repairs(pending as u64, a.p).max(2) as u32;
         let layout =
-            crate::fec::MessageLayout::new(self.message.len(), self.block_bytes).unwrap();
+            fec_layout(self.pq, self.message.len(), self.block_bytes).unwrap();
         let event = |g: usize| {
             self.repair_accounting
                 .event_bonus
@@ -2010,8 +2080,8 @@ enum FecEncoderState {
 }
 impl FecEncoderState {
     /// Starts building the encoder `encode_message(message, block_bytes)` would return.
-    fn start(message: std::sync::Arc<Vec<u8>>, block_bytes: usize) -> Self {
-        crate::fec::MessageLayout::new(message.len(), block_bytes)
+    fn start(message: std::sync::Arc<Vec<u8>>, block_bytes: usize, pq: bool) -> Self {
+        fec_layout(pq, message.len(), block_bytes)
             .and_then(|layout| crate::fec::MessageEncodeJob::new(message, layout))
             .map_or(FecEncoderState::Failed, |job| FecEncoderState::Building(Box::new(job)))
     }
@@ -2256,12 +2326,59 @@ fn connected_payload_admitted(len: usize) -> bool {
     len >= MIN_CONNECTED_PAYLOAD || len == crate::ack::ACK_PAYLOAD_LEN
 }
 pub const FEC_MAX_SOURCE_BLOCKS: usize = FEC_SEGMENT_BYTES.div_ceil(FEC_MIN_BLOCK_BYTES);
+/// PQ symbol size S for a unit of `unit_len` bytes when a datagram has `payload_len` bytes for frames and the
+/// symbol frame header is `header` bytes: the largest multiple of 64 (576..=16384) that fits. `None` sends the
+/// message without FEC (plain fragments): when the unit fits one symbol (K = 1 gains nothing over fragments), or
+/// when the datagram cannot carry a 576-byte symbol.
+fn pq_symbol_bytes(unit_len: usize, payload_len: usize, header: usize) -> Option<usize> {
+    let room = payload_len.checked_sub(header)?;
+    let s = crate::fec_pq::symbol_for_room(room);
+    if s > room || unit_len <= s {
+        return None;
+    }
+    crate::fec::MessageLayout::new_pq(unit_len, s).map(|_| s)
+}
+/// Datagrams one PQ symbol needs on a datagram of `payload_len` bytes: 1 whenever a 576-byte symbol fits a
+/// kind-6 frame (TU >= 627), else the piece count of a 576-byte symbol (`fec_pq::piece_plan`).
+fn pq_pieces_per_symbol(payload_len: usize) -> usize {
+    let s = crate::fec_pq::MIN_SYMBOL;
+    if payload_len >= STP_PQ_SEGMENT_FEC_HEADER_SIZE + s {
+        return 1;
+    }
+    crate::fec_pq::piece_plan(
+        s,
+        payload_len.saturating_sub(STP_PQ_SEGMENT_FEC_HEADER_SIZE),
+        payload_len.saturating_sub(1),
+    )
+    .map_or(1, |(n, _, _)| n)
+}
+/// The sender's unit layout: Wirehair V3 PQ profile on a PQ connection, Wirehair V1 otherwise.
+fn fec_layout(pq: bool, len: usize, block_bytes: usize) -> Option<crate::fec::MessageLayout> {
+    if pq {
+        crate::fec::MessageLayout::new_pq(len, block_bytes)
+    } else {
+        crate::fec::MessageLayout::new(len, block_bytes)
+    }
+}
 fn wire_fec_layout(len: usize, block_bytes: usize) -> Option<crate::fec::MessageLayout> {
     if len > FEC_SEGMENT_BYTES || block_bytes < FEC_MIN_BLOCK_BYTES {
         return None;
     }
     let layout = crate::fec::MessageLayout::new(len, block_bytes)?;
     (layout.k <= FEC_MAX_SOURCE_BLOCKS).then_some(layout)
+}
+/// The PQ counterpart of `wire_fec_layout`: S a multiple of 64 in 576..=16384, unit at most 32 MiB, K <= 60,000.
+/// A one-symbol unit (K = 1) is only valid as the last unit of a segmented message.
+pub(crate) fn wire_fec_layout_pq(
+    len: usize,
+    block_bytes: usize,
+    segment: Option<FecSegment>,
+) -> Option<crate::fec::MessageLayout> {
+    let layout = crate::fec::MessageLayout::new_pq(len, block_bytes)?;
+    if layout.k == 1 && segment.is_none_or(|s| s.offset as usize + len != s.total as usize) {
+        return None;
+    }
+    Some(layout)
 }
 const ADAPTIVE_PREFIX_CAP: usize = FEC_MIN_BLOCK_BYTES * FEC_INLINE_MAX_BLOCKS;
 pub(crate) const ADAPTIVE_MIN_UNIT_LEN: usize = FEC_MIN_BLOCK_BYTES + 1;
@@ -2283,6 +2400,17 @@ struct SegmentedSend {
     prefetch: Option<SegmentPrefetch>,
 }
 impl FecSegment {
+    /// PQ segment rule: several units, each at a multiple of the 32 MiB unit cap, every non-last unit exactly
+    /// 32 MiB, the last one the remainder.
+    fn valid_pq(self, len: usize) -> bool {
+        let total = self.total as usize;
+        let offset = self.offset as usize;
+        total <= MAX_JUMBOGRAM_LEN
+            && total > crate::fec_pq::UNIT_CAP
+            && offset % crate::fec_pq::UNIT_CAP == 0
+            && offset < total
+            && len == (total - offset).min(crate::fec_pq::UNIT_CAP)
+    }
     fn valid(self, len: usize) -> bool {
         let total = self.total as usize;
         let offset = self.offset as usize;
@@ -2564,6 +2692,8 @@ pub enum UnreliableFragment<'a> {
         offset: u32,
     },
     Fec {
+        /// PQ symbol frame layout (`read_frame_pq`).
+        pq: bool,
         segment: Option<FecSegment>,
         package_id: u64,
         message_len: u32,
@@ -2599,6 +2729,7 @@ impl UnreliableSendBuffer {
             fec_encode_budget: None,
             fec_prefetch_hits: 0,
             fec_prefetch_misses: 0,
+            pq: false,
             fec_adaptive: None,
             next_packet_seq: 0,
             fec_packet_tags: None,
@@ -2682,7 +2813,7 @@ impl UnreliableSendBuffer {
             && self.fec_send_slot.as_ref().is_none_or(|f| {
                 f.segment.is_none()
                     && f.message.len() <= FEC_SEGMENT_BYTES
-                    && crate::fec::MessageLayout::new(f.message.len(), f.block_bytes)
+                    && fec_layout(f.pq, f.message.len(), f.block_bytes)
                         .is_some_and(|l| l.groups == 1)
             })
     }
@@ -2832,13 +2963,9 @@ impl UnreliableSendBuffer {
                     .is_some_and(|r| Self::encoder_ready(&mut r.slot))
             });
             let needs_restart = |f: &FecSendSlot| {
-                let header = if f.segment.is_some() {
-                    STP_SEGMENT_FEC_HEADER_SIZE
-                } else {
-                    STP_FEC_FRAGMENT_HEADER_SIZE
-                };
+                let header = f.header_size();
                 let layout =
-                    crate::fec::MessageLayout::new(f.message.len(), f.block_bytes).unwrap();
+                    fec_layout(f.pq, f.message.len(), f.block_bytes).unwrap();
                 header
                     + crate::fec::block_len(
                         f.message.len(),
@@ -2948,7 +3075,7 @@ impl UnreliableSendBuffer {
                 || !self.segmented_class(m.len(), payload_len)
                     && self
                         .fec_block_bytes(m.len(), payload_len)
-                        .and_then(|b| crate::fec::MessageLayout::new(m.len(), b))
+                        .and_then(|b| fec_layout(self.pq, m.len(), b))
                         .is_some_and(|l| l.groups == 1)
         });
         let selected = self.partial_send_slot.is_some() || self.fec_send_slot.is_some();
@@ -2993,7 +3120,7 @@ impl UnreliableSendBuffer {
             let in_order = !unstarted(&context) || Some(context.send_package_id) == first_start;
             let ready = in_order
                 && context.fec_send_slot.as_mut().is_none_or(|f| {
-                    (f.block_bytes + STP_FEC_FRAGMENT_HEADER_SIZE <= payload_len
+                    (f.block_bytes + f.header_size() <= payload_len
                         || Self::encoder_initialized(f))
                         && Self::encoder_ready(f)
                 });
@@ -3027,7 +3154,9 @@ impl UnreliableSendBuffer {
     fn encoder_initialized(f: &mut FecSendSlot) -> bool {
         #[cfg(test)]
         if matches!(f.encoder, FecEncoderState::Deferred) {
-            f.encoder = match crate::fec::encode_message(f.message.clone(), f.block_bytes) {
+            f.encoder = match fec_layout(f.pq, f.message.len(), f.block_bytes)
+                .and_then(|l| crate::fec::encode_message_layout(f.message.clone(), l))
+            {
                 Some(encoder) => FecEncoderState::Ready(encoder),
                 None => FecEncoderState::Failed,
             };
@@ -3158,7 +3287,7 @@ impl UnreliableSendBuffer {
                 f.lost = f.lost.saturating_add(count);
                 {
                     let layout =
-                        crate::fec::MessageLayout::new(f.message.len(), f.block_bytes).unwrap();
+                        fec_layout(f.pq, f.message.len(), f.block_bytes).unwrap();
                     for ordinal in first..first + count {
                         let group = layout.local_id(layout.wire_id(ordinal)).0;
                         f.group_lost[group] = f.group_lost[group].saturating_add(1);
@@ -3694,7 +3823,7 @@ impl UnreliableSendBuffer {
                 return;
             }
             f.repair_accounting.event_sink = Some(sink.clone());
-            let layout = crate::fec::MessageLayout::new(f.message.len(), f.block_bytes).unwrap();
+            let layout = fec_layout(f.pq, f.message.len(), f.block_bytes).unwrap();
             f.repair_accounting.event_bonus = (0..layout.groups)
                 .map(|g| (q * layout.group(g).1 as u64).div_ceil(100) as u32)
                 .collect();
@@ -3851,6 +3980,9 @@ impl UnreliableSendBuffer {
         {
             return None;
         }
+        if self.pq {
+            return pq_symbol_bytes(message_len, payload_len, STP_PQ_FEC_HEADER_SIZE);
+        }
         let block_bytes = payload_len
             .checked_sub(STP_FEC_FRAGMENT_HEADER_SIZE)?
             .min(0x3fff);
@@ -3888,6 +4020,9 @@ impl UnreliableSendBuffer {
         self.geometry_unit_cap(payload_len, cap)
     }
     fn adaptive_unit_cap(&self, payload_len: usize, root_total: usize) -> usize {
+        if self.pq {
+            return crate::fec_pq::UNIT_CAP;
+        }
         if !self.exposure_sized() {
             return self.adaptive_unit_cap_floor(payload_len);
         }
@@ -3919,11 +4054,19 @@ impl UnreliableSendBuffer {
         self.geometry_unit_cap(payload_len, cap)
     }
     fn may_segment(&self, len: usize, payload_len: usize) -> bool {
+        if self.pq {
+            return self.fec_adaptive.is_some()
+                && len > crate::fec_pq::UNIT_CAP
+                && pq_symbol_bytes(crate::fec_pq::UNIT_CAP, payload_len, STP_PQ_SEGMENT_FEC_HEADER_SIZE).is_some();
+        }
         self.fec_adaptive.is_some()
             && len >= 2 * ADAPTIVE_MIN_UNIT_LEN
             && len > self.adaptive_unit_cap_floor(payload_len)
     }
     fn segmented_class(&self, len: usize, payload_len: usize) -> bool {
+        if self.pq {
+            return len > crate::fec_pq::UNIT_CAP;
+        }
         len > FEC_SEGMENT_BYTES || self.may_segment(len, payload_len)
     }
     fn ensure_budget_root(&mut self, root_message: &[u8]) {
@@ -3972,7 +4115,7 @@ impl UnreliableSendBuffer {
         restart_budget: Option<std::sync::Arc<std::sync::Mutex<BudgetSegment>>>,
         prebuilt: Option<FecEncoderState>,
     ) {
-        let layout = crate::fec::MessageLayout::new(message.len(), block_bytes).unwrap();
+        let layout = fec_layout(self.pq, message.len(), block_bytes).unwrap();
         let k = layout.k as u32;
         // A new root never coexists with sealed owners of an older message.
         self.p4_forget_sealed(P4Forget::Newer);
@@ -4123,7 +4266,7 @@ impl UnreliableSendBuffer {
         let six_x = None;
         let encoder = six_x
             .or(prebuilt)
-            .unwrap_or_else(|| FecEncoderState::start(message.clone(), block_bytes));
+            .unwrap_or_else(|| FecEncoderState::start(message.clone(), block_bytes, self.pq));
         let anchor = a.budget_base_active().then(|| a.data_anchor());
         let budget = if a.budget_base_active() {
             Some(restart_budget.unwrap_or_else(|| {
@@ -4224,6 +4367,7 @@ impl UnreliableSendBuffer {
             next_id: 0,
             encoder,
             block_buf: vec![0u8; block_bytes],
+            pq: self.pq,
             first_seq: self.next_packet_seq,
             lost: 0,
             n_planned: n,
@@ -4341,19 +4485,31 @@ impl UnreliableSendBuffer {
     }
     /// Starts or advances the encoder of the active segmented message's next segment, cut
     /// the way `start_segment` would cut it now. Only after the active unit's encoder is done.
+    /// `(cap, end, block_bytes)` of the unit starting at `start` of a `total`-byte segmented message. IK: the
+    /// adaptive cap and `segment_width`. PQ: every non-last unit is exactly `fec_pq::UNIT_CAP` bytes and S is the
+    /// largest multiple of 64 the datagram carries.
+    fn segment_geometry(&self, payload_len: usize, start: usize, total: usize) -> Option<(usize, usize, usize)> {
+        if self.pq {
+            let cap = crate::fec_pq::UNIT_CAP;
+            let end = start + (total - start).min(cap);
+            let s = pq_symbol_bytes(cap, payload_len, STP_PQ_SEGMENT_FEC_HEADER_SIZE)?;
+            return Some((cap, end, s));
+        }
+        let width = payload_len.checked_sub(STP_SEGMENT_FEC_HEADER_SIZE)?;
+        let cap = self.adaptive_unit_cap(payload_len, total);
+        let end = start + adaptive_unit_len(total - start, cap);
+        Some((cap, end, segment_width(end - start, width)))
+    }
     fn prefetch_next_segment(&mut self, budget: &mut crate::wirehair::EncodeBudget) {
         let Some(source) = self.segmented_send.as_ref() else {
             return;
         };
         if source.prefetch.is_none() {
             let payload_len = source.payload_len;
-            let Some(width) = payload_len.checked_sub(STP_SEGMENT_FEC_HEADER_SIZE) else {
+            let (start, total) = (source.offset, source.message.len());
+            let Some((_, end, block_bytes)) = self.segment_geometry(payload_len, start, total) else {
                 return;
             };
-            let (start, total) = (source.offset, source.message.len());
-            let cap = self.adaptive_unit_cap(payload_len, total);
-            let end = start + adaptive_unit_len(total - start, cap);
-            let block_bytes = segment_width(end - start, width);
             self.segmented_send.as_mut().unwrap().prefetch = Some(SegmentPrefetch {
                 start,
                 end,
@@ -4374,7 +4530,7 @@ impl UnreliableSendBuffer {
             }
             let message = std::sync::Arc::new(std::mem::take(v));
             p.state = PrefetchState::Encoding {
-                encoder: FecEncoderState::start(message.clone(), p.block_bytes),
+                encoder: FecEncoderState::start(message.clone(), p.block_bytes, self.pq),
                 message,
             };
         }
@@ -4383,13 +4539,11 @@ impl UnreliableSendBuffer {
         }
     }
     fn start_segment(&mut self, payload_len: usize) -> bool {
-        let Some(block_bytes) = payload_len.checked_sub(STP_SEGMENT_FEC_HEADER_SIZE) else {
-            return false;
-        };
         let source = self.segmented_send.as_ref().unwrap();
         let start = source.offset;
-        let cap = self.adaptive_unit_cap(payload_len, source.message.len());
-        let end = start + adaptive_unit_len(source.message.len() - start, cap);
+        let Some((cap, end, block_bytes)) = self.segment_geometry(payload_len, start, source.message.len()) else {
+            return false;
+        };
         let lease = match self.package_allocator.clone() {
             Some(ids) => {
                 let Some(lease) = ids.allocate() else {
@@ -4414,7 +4568,6 @@ impl UnreliableSendBuffer {
         let root_lease = source.root_lease.clone();
         let plan_ks = source.plan_ks.clone();
         plan_ks.lock().unwrap().cap = cap;
-        let block_bytes = segment_width(end - start, block_bytes);
         let source = self.segmented_send.as_mut().unwrap();
         let prefetch = source.prefetch.take();
         let (message, prebuilt) = match prefetch {
@@ -4510,6 +4663,12 @@ impl UnreliableSendBuffer {
         payload_len: usize,
         space: usize,
     ) -> Option<UnreliableFragment<'_>> {
+        if self.pq {
+            if let Some(a) = self.fec_adaptive.as_mut() {
+                // Repairs are sized from symbol loss: 1 - (1 - p)^n for n datagrams per symbol.
+                a.set_pieces(pq_pieces_per_symbol(payload_len));
+            }
+        }
         self.reclaim_finished_partial();
         self.interleave_select(payload_len, space);
         self.fec_prune_retained();
@@ -4594,14 +4753,10 @@ impl UnreliableSendBuffer {
             }
             let need = {
                 let f = self.fec_send_slot.as_ref().unwrap();
-                (if f.segment.is_some() {
-                    STP_SEGMENT_FEC_HEADER_SIZE
-                } else {
-                    STP_FEC_FRAGMENT_HEADER_SIZE
-                }) + crate::fec::block_len(
+                f.header_size() + crate::fec::block_len(
                     f.message.len(),
                     f.block_bytes,
-                    crate::fec::MessageLayout::new(f.message.len(), f.block_bytes)
+                    fec_layout(f.pq, f.message.len(), f.block_bytes)
                         .unwrap()
                         .wire_id(f.next_id),
                 )
@@ -4641,8 +4796,23 @@ impl UnreliableSendBuffer {
                             .target_prior_losses
                             .saturating_add(f.group_lost.iter().copied().sum::<u32>());
                     }
-                    let block_bytes =
-                        segment_width(f.message.len(), payload_len - STP_SEGMENT_FEC_HEADER_SIZE);
+                    let block_bytes = if f.pq {
+                        // A PQ unit keeps its extent; only S changes. If the TU no longer carries a symbol the
+                        // rest of the message is abandoned.
+                        match pq_symbol_bytes(
+                            crate::fec_pq::UNIT_CAP,
+                            payload_len,
+                            STP_PQ_SEGMENT_FEC_HEADER_SIZE,
+                        ) {
+                            Some(s) => s,
+                            None => {
+                                self.segmented_send = None;
+                                return self.next_fragment(payload_len, space);
+                            }
+                        }
+                    } else {
+                        segment_width(f.message.len(), payload_len - STP_SEGMENT_FEC_HEADER_SIZE)
+                    };
                     self.start_fec_group(
                         f.message,
                         block_bytes,
@@ -4693,9 +4863,17 @@ impl UnreliableSendBuffer {
                             .target_prior_losses
                             .saturating_add(f.group_lost.iter().copied().sum::<u32>());
                     }
+                    let block_bytes = if f.pq {
+                        match pq_symbol_bytes(f.message.len(), payload_len, STP_PQ_FEC_HEADER_SIZE) {
+                            Some(s) => s,
+                            None => return self.next_fragment(payload_len, space),
+                        }
+                    } else {
+                        payload_len - STP_FEC_FRAGMENT_HEADER_SIZE
+                    };
                     self.start_fec_group(
                         f.message,
-                        payload_len - STP_FEC_FRAGMENT_HEADER_SIZE,
+                        block_bytes,
                         None,
                         None,
                         None,
@@ -4771,7 +4949,7 @@ impl UnreliableSendBuffer {
                 }
             }
             let f = self.fec_send_slot.as_mut().unwrap();
-            let id = crate::fec::MessageLayout::new(f.message.len(), f.block_bytes)
+            let id = fec_layout(f.pq, f.message.len(), f.block_bytes)
                 .unwrap()
                 .wire_id(f.next_id);
             if let Some(len) = repair_len {
@@ -4795,6 +4973,7 @@ impl UnreliableSendBuffer {
                 }
                 self.packet_dscp = Some(dscp);
                 return Some(UnreliableFragment::Fec {
+                    pq: f.pq,
                     segment: f.segment,
                     package_id,
                     message_len: f.message.len() as u32,
@@ -4825,6 +5004,7 @@ impl UnreliableSendBuffer {
             let end = (start + f.block_bytes).min(f.message.len());
             self.packet_dscp = Some(dscp);
             return Some(UnreliableFragment::Fec {
+                pq: f.pq,
                 segment: f.segment,
                 package_id,
                 message_len: f.message.len() as u32,
@@ -4885,6 +5065,13 @@ pub struct SendQueues {
     target_dup_fallbacks: u64,
 }
 impl SendQueues {
+    /// Marks every queue as belonging to a PQ connection (`magic1 == CONNECT_MAGIC1_PQ3`).
+    pub fn with_magic1(mut self, magic1: u64) -> Self {
+        for q in &mut self.queues {
+            q.pq = magic1 == CONNECT_MAGIC1_PQ3;
+        }
+        self
+    }
     pub fn new(count: usize, bounds: (u32, u32, u32)) -> Self {
         assert!((1..=64).contains(&count));
         let ids = std::sync::Arc::new(PackageAllocator::new());
@@ -5487,6 +5674,33 @@ fn write_fragment(payload: &mut [u8], frag: UnreliableFragment<'_>) -> usize {
             )
         }
         UnreliableFragment::Fec {
+            pq: true,
+            segment,
+            package_id,
+            message_len,
+            block_bytes,
+            block_id,
+            data,
+        } => {
+            store_u64(&mut payload[3..11], package_id);
+            store_u32(&mut payload[11..15], block_id);
+            let code = crate::fec_pq::symbol_code(block_bytes as usize).expect("PQ symbol size");
+            let (kind, size) = if let Some(segment) = segment {
+                payload[15] = code;
+                store_u64(&mut payload[16..24], segment.root);
+                store_u32(&mut payload[24..28], segment.total);
+                payload[28] = u8::try_from(segment.offset as usize / crate::fec_pq::UNIT_CAP).expect("PQ unit index");
+                debug_assert_eq!(segment.offset as usize % crate::fec_pq::UNIT_CAP, 0);
+                (6, STP_PQ_SEGMENT_FEC_HEADER_SIZE)
+            } else {
+                store_u32(&mut payload[15..19], message_len);
+                payload[19] = code;
+                (4, STP_PQ_FEC_HEADER_SIZE)
+            };
+            (kind, size, data)
+        }
+        UnreliableFragment::Fec {
+            pq: false,
             segment,
             package_id,
             message_len,
@@ -5582,6 +5796,8 @@ pub struct ConnectionTrackingData {
     pub unreliable_send_buffer: SendQueues,
     receive_index: ReceiveIndex,
     pub unreliable_reassembly: Vec<ReassemblySlot>,
+    /// PQ: partial symbols sent in pieces (bounded; `fec_pq::PIECE_STATE_BYTES` of the PQ receive cap).
+    pq_pieces: Box<crate::fec_pq::PieceAssembler>,
     pub unreliable_fec: Vec<FecRecvSlot>,
 }
 impl ConnectionTrackingData {
@@ -5962,7 +6178,7 @@ impl ConnectionTrackingData {
         magic2: u64,
         now: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-        connection_receive_limit: usize,
+        connection_receive_limit: ReceiveLimit,
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
@@ -6028,7 +6244,7 @@ impl ConnectionTrackingData {
         wire: &mut crate::pq_wire::Responder,
         now: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-        connection_receive_limit: usize,
+        connection_receive_limit: ReceiveLimit,
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
@@ -6085,7 +6301,7 @@ impl ConnectionTrackingData {
         receive_reservation: crate::receive_memory::Reservation,
         now: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-        connection_receive_limit: usize,
+        connection_receive_limit: ReceiveLimit,
         max_message_size: usize,
         send_queue_count: usize,
         send_buffer_params: (u32, u32, u32),
@@ -6097,9 +6313,9 @@ impl ConnectionTrackingData {
             receive_reservation,
             receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
                 budget,
-                connection_receive_limit,
+                connection_receive_limit.for_magic(self.my_transport_identity_keypair.magic1),
             )
-            .with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
+            .with_worker_limit(receive_worker_limit_for(self.my_transport_identity_keypair.magic1, max_message_size, send_queue_count)),
             creation_time_ns: now,
             my_ip: self.my_ip,
             my_interface: self.my_interface,
@@ -6110,9 +6326,11 @@ impl ConnectionTrackingData {
             other_transport_identity: self.other_transport_identity.clone(),
             connection_state,
             handshake_hash,
-            unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
+            unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params)
+                .with_magic1(self.my_transport_identity_keypair.magic1),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
+            pq_pieces: Default::default(),
             unreliable_fec: FecRecvSlot::new_ring(1024),
         })
     }
@@ -7465,7 +7683,7 @@ pub fn connect_to_endpoint(
     send_buffer_params: (u32, u32, u32),
     send_queue_count: usize,
     budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-    connection_receive_limit: usize,
+    connection_receive_limit: ReceiveLimit,
     max_message_size: usize,
 ) {
     connect_to_endpoint_with_protocols(
@@ -7488,7 +7706,7 @@ fn connect_to_endpoint_with_protocols(
     send_buffer_params: (u32, u32, u32),
     send_queue_count: usize,
     budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-    connection_receive_limit: usize,
+    connection_receive_limit: ReceiveLimit,
     max_message_size: usize,
     application_protocols: &[u64],
     my_static: Option<&noise::StaticKey>,
@@ -7561,9 +7779,9 @@ fn connect_to_endpoint_with_protocols(
             receive_reservation,
             receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
                 budget,
-                connection_receive_limit,
+                connection_receive_limit.for_magic(my_connect_keypair.magic1),
             )
-            .with_worker_limit(receive_worker_limit(max_message_size, send_queue_count)),
+            .with_worker_limit(receive_worker_limit_for(my_connect_keypair.magic1, max_message_size, send_queue_count)),
             creation_time_ns: monotonic_clock_ns(),
             my_ip: Ipv6Addr::UNSPECIFIED,
             my_interface: 0,
@@ -7574,9 +7792,11 @@ fn connect_to_endpoint_with_protocols(
             other_transport_identity: endpoint.key.clone(),
             connection_state,
             handshake_hash: [0u8; 64],
-            unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params),
+            unreliable_send_buffer: SendQueues::new(send_queue_count, send_buffer_params)
+                .with_magic1(my_connect_keypair.magic1),
             receive_index: ReceiveIndex::default(),
             unreliable_reassembly: ReassemblySlot::new_ring(1024),
+            pq_pieces: Default::default(),
             unreliable_fec: FecRecvSlot::new_ring(1024),
         },
     );
@@ -7588,7 +7808,7 @@ struct PqHelloContext<'a> {
     port: u16,
     destination: PacketDestination,
     budget: &'a std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
-    connection_receive_limit: usize,
+    connection_receive_limit: ReceiveLimit,
     max_message_size: usize,
     send_queue_count: usize,
     send_buffer_params: (u32, u32, u32),
@@ -7851,9 +8071,13 @@ fn pq_client_hello(
                     receive_reservation,
                     receive_budget: crate::receive_memory::ReceiveMemoryBudget::connection_with_limit(
                         cx.budget,
-                        cx.connection_receive_limit,
+                        cx.connection_receive_limit.pq,
                     )
-                    .with_worker_limit(receive_worker_limit(cx.max_message_size, cx.send_queue_count)),
+                    .with_worker_limit(receive_worker_limit_for(
+                        CONNECT_MAGIC1_PQ3,
+                        cx.max_message_size,
+                        cx.send_queue_count,
+                    )),
                     creation_time_ns: now,
                     my_ip: cx.destination.address,
                     my_interface: cx.destination.interface,
@@ -7871,9 +8095,11 @@ fn pq_client_hello(
                         pq: Some(answer),
                     },
                     handshake_hash,
-                    unreliable_send_buffer: SendQueues::new(cx.send_queue_count, cx.send_buffer_params),
+                    unreliable_send_buffer: SendQueues::new(cx.send_queue_count, cx.send_buffer_params)
+                        .with_magic1(CONNECT_MAGIC1_PQ3),
                     receive_index: ReceiveIndex::default(),
                     unreliable_reassembly: ReassemblySlot::new_ring(1024),
+            pq_pieces: Default::default(),
                     unreliable_fec: FecRecvSlot::new_ring(1024),
                 },
             );
@@ -7996,11 +8222,68 @@ fn service_pq_initiator(
 const VERBOSE: bool = 0 != (1);
 macro_rules! pod { ($($item:item)*) => { $(#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)] $item)* }; }
 fn segment_reassembly_peak(total: usize) -> usize {
-    total
-        + total.div_ceil(2)
-        + total.min(FEC_SEGMENT_BYTES)
-        + 256
-        + total.div_ceil(FEC_SEGMENT_BYTES) * 64
+    segment_reassembly_peak_with(total, FEC_SEGMENT_BYTES)
+}
+fn segment_reassembly_peak_with(total: usize, unit_cap: usize) -> usize {
+    total + total.div_ceil(2) + total.min(unit_cap) + 256 + total.div_ceil(unit_cap) * 64
+}
+/// Per-connection receive memory caps, one per connect magic. The IK value is exactly the pre-PQ-FEC one.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiveLimit {
+    pub(crate) ik: usize,
+    pub(crate) pq: usize,
+}
+impl ReceiveLimit {
+    pub(crate) fn for_magic(self, magic1: u64) -> usize {
+        if magic1 == CONNECT_MAGIC1_PQ3 { self.pq } else { self.ik }
+    }
+}
+/// Decode workers per send queue on a PQ connection: a 32 MiB unit is large, and a sender has at most its active
+/// unit and one prefetched unit in flight per queue.
+const PQ_FEC_WORKERS_PER_QUEUE: usize = 2;
+fn receive_worker_capacity_dimension_pq(max_message_size: usize, queues: usize) -> usize {
+    let unit = max_message_size.min(crate::fec_pq::UNIT_CAP);
+    if unit.div_ceil(crate::fec_pq::MIN_SYMBOL) <= FEC_INLINE_MAX_BLOCKS {
+        return 0;
+    }
+    (queues * max_message_size.div_ceil(unit).min(PQ_FEC_WORKERS_PER_QUEUE)).min(MAX_FEC_DECODE_WORKERS)
+}
+pub(crate) fn receive_worker_limit_for(magic1: u64, max_message_size: usize, queues: usize) -> usize {
+    let dimension = if magic1 == CONNECT_MAGIC1_PQ3 {
+        receive_worker_capacity_dimension_pq(max_message_size, queues)
+    } else {
+        receive_worker_capacity_dimension(max_message_size, queues)
+    };
+    if dimension == 0 { 0 } else { MAX_FEC_DECODE_WORKERS }
+}
+/// The PQ counterpart of `receive_connection_memory_limit`: 32 MiB units, every symbol size the wire allows,
+/// plus the bounded partial-symbol (piece) state.
+pub fn receive_connection_memory_limit_pq(max_message_size: usize, queues: usize) -> Option<usize> {
+    if !(1..=64).contains(&queues) {
+        return None;
+    }
+    let max_message_size = max_message_size.min(MAX_JUMBOGRAM_LEN);
+    let cap = crate::fec_pq::UNIT_CAP;
+    let unit = max_message_size.min(cap);
+    let workers = receive_worker_capacity_dimension_pq(max_message_size, queues);
+    let mut decoder = 0;
+    for code in 0..=255u8 {
+        let Some(s) = crate::fec_pq::symbol_from_code(code) else {
+            continue;
+        };
+        let Some(layout) = crate::fec::MessageLayout::new_pq(unit, s) else {
+            continue;
+        };
+        let ingress = (unit + u16::MAX as usize + layout.k * FEC_INGRESS_SLOT_BYTES).min(MAX_FEC_INGRESS_BYTES);
+        decoder = decoder.max(crate::fec::receive_memory_charge(layout, workers != 0, ingress)?);
+    }
+    let codecs = if workers != 0 { workers } else { queues };
+    let metadata = 1024 * (256 + max_message_size.div_ceil(cap) * 64);
+    queues
+        .checked_mul(segment_reassembly_peak_with(max_message_size, cap))?
+        .checked_add(codecs.checked_mul(decoder)?)?
+        .checked_add(metadata)?
+        .checked_add(crate::fec_pq::PIECE_STATE_BYTES)
 }
 const SEGMENT_ROOT_METADATA: usize = 256;
 const FEC_INGRESS_SLOT_BYTES: usize = std::mem::size_of::<(u32, Vec<u8>)>() + 128;
@@ -8109,6 +8392,8 @@ pub struct ReassemblySlot {
     completed: bool,
     segment_parts: Option<SegmentParts>,
     segment_extents: Vec<(u32, u32)>,
+    /// The root's units are PQ units (`FecSegment::valid_pq`), set on admission.
+    segment_pq: bool,
     last_segment_ns: u64,
 }
 impl ReassemblySlot {
@@ -8122,6 +8407,7 @@ impl ReassemblySlot {
             completed: false,
             segment_parts: None,
             segment_extents: Vec::new(),
+            segment_pq: false,
             last_segment_ns: 0,
         }
     }
@@ -8208,7 +8494,7 @@ impl ReassemblySlot {
         now_ns: u64,
         budget: &std::sync::Arc<crate::receive_memory::ReceiveMemoryBudget>,
     ) -> bool {
-        if !segment.valid(layout.len)
+        if !(if layout.pq { segment.valid_pq(layout.len) } else { segment.valid(layout.len) })
             || segment.total as usize > budget.limit()
             || !valid_fec_symbol(layout, block_id, data_len)
         {
@@ -8225,6 +8511,10 @@ impl ReassemblySlot {
         if self.completed {
             return true;
         }
+        if self.segment_parts.is_some() && self.segment_pq != layout.pq {
+            return false;
+        }
+        self.segment_pq = layout.pq;
         if self.total_len.is_some_and(|n| n != segment.total)
             || (!self.buf.is_empty() && self.segment_parts.is_none())
             || !self.received.is_empty()
@@ -8307,7 +8597,7 @@ impl ReassemblySlot {
         let bound = self.package_id == segment.root
             && !self.completed
             && self.total_len == Some(segment.total)
-            && segment.valid(message.len())
+            && (if self.segment_pq { segment.valid_pq(message.len()) } else { segment.valid(message.len()) })
             && self
                 .segment_extents
                 .binary_search(&(segment.offset, message.len() as u32))
@@ -8743,6 +9033,7 @@ fn fec_receive_block_waking(
     package_id: u64,
     message_len: usize,
     block_bytes: usize,
+    pq: bool,
     block_id: u32,
     data: &[u8],
     done_tx: &std::sync::mpsc::Sender<FecCompletion>,
@@ -8755,7 +9046,11 @@ fn fec_receive_block_waking(
         return None;
     }
     slot.blocks_received = slot.blocks_received.saturating_add(1);
-    let layout = MessageLayout::new(message_len, block_bytes)?;
+    let layout = if pq {
+        MessageLayout::new_pq(message_len, block_bytes)?
+    } else {
+        MessageLayout::new(message_len, block_bytes)?
+    };
     if !valid_fec_symbol(layout, block_id, data.len()) {
         return None;
     }
@@ -8823,7 +9118,7 @@ fn fec_receive_block_waking(
             slot.reservation = Some(reservation);
             slot.state = FecRecvState::SourceOnly(Box::new(SourceOnly::new(layout)));
         } else {
-            slot.state = match MessageDecoder::new(message_len, block_bytes) {
+            slot.state = match MessageDecoder::with_layout(layout) {
                 Some(d) => {
                     slot.reservation = Some(reservation);
                     FecRecvState::Inline(Box::new(d))
@@ -9582,14 +9877,21 @@ pub(crate) fn new_reference_pump_with_options(
         options.receive_maximum.is_none() || (1..=max_message_size).contains(&receive_maximum),
         "receive_maximum must be 1..=max_message_size ({max_message_size})"
     );
-    let connection_receive_limit =
-        receive_connection_memory_limit(max_message_size, send_queue_count)
-            .expect("receive cap arithmetic overflow");
+    let connection_receive_limit = ReceiveLimit {
+        ik: receive_connection_memory_limit(max_message_size, send_queue_count)
+            .expect("receive cap arithmetic overflow"),
+        pq: receive_connection_memory_limit_pq(max_message_size, send_queue_count)
+            .expect("receive cap arithmetic overflow"),
+    };
+    // Only the IK cap is asserted against the process budget (unchanged). A larger PQ cap is still safe: admission
+    // charges the shared process budget and refuses what does not fit.
     assert!(
         connection_receive_limit
+            .ik
             .checked_add(RECEIVE_CONNECTION_BYTES)
             .is_some_and(|n| n <= receive_memory.limit()),
-        "max_message_size={max_message_size} with {send_queue_count} queues requires {connection_receive_limit} receive bytes plus connection bookkeeping; process budget is {}",
+        "max_message_size={max_message_size} with {send_queue_count} queues requires {} receive bytes plus connection bookkeeping; process budget is {}",
+        connection_receive_limit.ik,
         receive_memory.limit()
     );
     let cc = crate::ship::CC;
@@ -11297,9 +11599,37 @@ pub(crate) fn new_reference_pump_with_options(
                                     {
                                         memory_erased |= target_erased;
                                     }
-                                    while let Some((frame, consumed)) =
-                                        read_frame(remaining_payload)
+                                    let pq_fec = existing_connection.my_transport_identity_keypair.magic1
+                                        == CONNECT_MAGIC1_PQ3;
+                                    // PQ pieces (PROTOCOL.md "PQ symbol pieces"): a datagram that is a piece is held until its
+                                    // train completes, then the reassembled symbol frame is processed as if received whole.
+                                    let assembled;
+                                    if pq_fec
+                                        && remaining_payload
+                                            .first()
+                                            .is_some_and(|&k| crate::fec_pq::piece_kind(k).is_some())
                                     {
+                                        let pieces = &mut existing_connection.pq_pieces;
+                                        if pieces.reservation.is_none() {
+                                            pieces.reservation = existing_connection
+                                                .receive_budget
+                                                .reserve(crate::fec_pq::PIECE_STATE_BYTES);
+                                        }
+                                        remaining_payload = &[];
+                                        if pieces.reservation.is_some() {
+                                            if let crate::fec_pq::PieceInput::Complete(frame) = pieces.push(nonce, payload) {
+                                                assembled = frame;
+                                                remaining_payload = &assembled[..];
+                                            }
+                                        } else {
+                                            memory_erased = true;
+                                        }
+                                    }
+                                    while let Some((frame, consumed)) = if pq_fec {
+                                        read_frame_pq(remaining_payload)
+                                    } else {
+                                        read_frame(remaining_payload)
+                                    } {
                                         remaining_payload = &remaining_payload[consumed..];
                                         if matches!(frame, WireFrame::Unknown) {
                                             continue;
@@ -11382,9 +11712,11 @@ pub(crate) fn new_reference_pump_with_options(
                                                 );
                                                 break 'conn;
                                             }
-                                            let Some(layout) =
+                                            let Some(layout) = (if pq_fec {
+                                                wire_fec_layout_pq(message_len, block_bytes, segment)
+                                            } else {
                                                 wire_fec_layout(message_len, block_bytes)
-                                            else {
+                                            }) else {
                                                 continue;
                                             };
                                             if !valid_fec_symbol(layout, block_id, data.len()) {
@@ -11396,7 +11728,8 @@ pub(crate) fn new_reference_pump_with_options(
                                                 continue;
                                             }
                                             if segment.is_some_and(|s| {
-                                                !s.valid(message_len) || s.root == package_id
+                                                !(if pq_fec { s.valid_pq(message_len) } else { s.valid(message_len) })
+                                                    || s.root == package_id
                                             }) {
                                                 continue;
                                             }
@@ -11567,6 +11900,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                     package_id,
                                                     message_len,
                                                     block_bytes,
+                                                    pq_fec,
                                                     block_id,
                                                     data,
                                                     &fec_done_tx,
@@ -14941,6 +15275,7 @@ mod tests {
                 package,
                 message.len(),
                 1000,
+                false,
                 b,
                 &message[at..(at + 1000).min(message.len())],
                 &tx,
@@ -15411,3 +15746,6 @@ mod tests {
         assert!(build_magic2_offer::<MAGIC2_BLOCK_SIZE>(&ids[..33]).is_none());
     }
 }
+#[cfg(test)]
+#[path = "pq_fec_tests.rs"]
+mod pq_fec_tests;
