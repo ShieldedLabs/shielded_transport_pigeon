@@ -20,6 +20,9 @@ pub struct Fr4 {
 /// they are in `zero_mask` and left alone otherwise.
 pub fn apply(k: &KernelTable, sb: usize, outs: &mut [u8], ins: &[&[u8]], masks: &[u128], zero_mask: u128, fr: &mut Fr4) {
     debug_assert_eq!(ins.len(), masks.len());
+    if sb == 64 {
+        return apply64(outs, ins, masks, zero_mask);
+    }
     let mut touched = 0u128;
     let per_batch = 4 * BATCH_GROUPS;
     if fr.tab.len() < BATCH_GROUPS * 16 * sb {
@@ -106,5 +109,52 @@ pub fn apply(k: &KernelTable, sb: usize, outs: &mut [u8], ins: &[&[u8]], masks: 
         let r = z.trailing_zeros() as usize;
         z &= z - 1;
         outs[r * sb..(r + 1) * sb].fill(0);
+    }
+}
+
+/// [`apply`] for one 64-byte strip: per output, accumulate the selected
+/// inputs in registers (no tables, no kernel calls).
+fn apply64(outs: &mut [u8], ins: &[&[u8]], masks: &[u128], zero_mask: u128) {
+    let ld = |s: &[u8]| -> [u64; 8] { core::array::from_fn(|i| u64::from_ne_bytes(s[i * 8..i * 8 + 8].try_into().unwrap())) };
+    let nout = outs.len() / 64;
+    let mut touched = 0u128;
+    let mut rmask = [0u64; 128];
+    for c0 in (0..ins.len()).step_by(64) {
+        let c1 = (c0 + 64).min(ins.len());
+        rmask[..nout].fill(0);
+        for (i, &m) in masks[c0..c1].iter().enumerate() {
+            let mut rows = m;
+            while rows != 0 {
+                let r = rows.trailing_zeros() as usize;
+                rows &= rows - 1;
+                rmask[r] |= 1u64 << i;
+            }
+        }
+        for r in 0..nout {
+            let mut bits = rmask[r];
+            if bits == 0 {
+                continue;
+            }
+            let out = &mut outs[r * 64..r * 64 + 64];
+            let mut acc = if touched >> r & 1 != 0 { ld(out) } else { [0u64; 8] };
+            touched |= 1u128 << r;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let x = ld(&ins[c0 + i][..64]);
+                for l in 0..8 {
+                    acc[l] ^= x[l];
+                }
+            }
+            for l in 0..8 {
+                out[l * 8..l * 8 + 8].copy_from_slice(&acc[l].to_ne_bytes());
+            }
+        }
+    }
+    let mut z = zero_mask & !touched;
+    while z != 0 {
+        let r = z.trailing_zeros() as usize;
+        z &= z - 1;
+        outs[r * 64..r * 64 + 64].fill(0);
     }
 }
