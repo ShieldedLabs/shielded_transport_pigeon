@@ -105,3 +105,27 @@ fn wirehair3_vs_v1() {
         );
     }
 }
+
+#[test]
+#[ignore]
+fn xor_speed() {
+    let k = super::kernels::select();
+    let a = vec![1u8; 1216];
+    let mut b = vec![2u8; 1216];
+    let n = 1_000_000;
+    let t = Instant::now();
+    for _ in 0..n {
+        (k.xor_into)(std::hint::black_box(&mut b), std::hint::black_box(&a));
+    }
+    println!("xor_into 1216B: {:.2} ns", t.elapsed().as_nanos() as f64 / n as f64);
+    let t = Instant::now();
+    for _ in 0..n {
+        (k.mul_x_xor_into)(std::hint::black_box(&mut b), std::hint::black_box(&a));
+    }
+    println!("mul_x_xor 1216B: {:.2} ns", t.elapsed().as_nanos() as f64 / n as f64);
+    let t = Instant::now();
+    for _ in 0..n / 10 {
+        (k.muladd)(std::hint::black_box(&mut b), std::hint::black_box(&a), 0x1234_5678_9abc_def1);
+    }
+    println!("muladd 1216B: {:.2} ns", t.elapsed().as_nanos() as f64 / (n / 10) as f64);
+}

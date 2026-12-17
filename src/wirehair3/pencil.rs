@@ -11,6 +11,7 @@
 //! All matrix work is on `u64` bit masks; the block data sees XORs, `xtime`s
 //! and one scalar product per chain.
 
+use super::fr;
 use super::kernels::{gf64_inv, KernelTable};
 
 /// One deflation step: pivot row `p`, column `q`, null vector `v`, and the
@@ -26,6 +27,7 @@ struct Step {
 
 #[derive(Default)]
 pub struct PencilWs {
+    fr: fr::Fr4,
     y: Vec<u8>,
     x: Vec<u8>,
 }
@@ -287,14 +289,22 @@ pub fn solve(
     ws.y.resize(mc * sb, 0);
     ws.x.clear();
     ws.x.resize(mc * sb, 0);
-    for i in 0..mc {
-        let dst = &mut ws.y[i * sb..(i + 1) * sb];
-        let mut rows = g[i];
-        while rows != 0 {
-            let r = rows.trailing_zeros() as usize;
-            rows &= rows - 1;
-            (k.xor_into)(dst, &rhs[r * sb..(r + 1) * sb]);
+    {
+        let mut ins: [&[u8]; 64] = [&[]; 64];
+        let mut masks = [0u128; 64];
+        let mut n = 0;
+        for r in 0..h {
+            let mut m = 0u128;
+            for i in 0..mc {
+                m |= (((g[i] >> r) & 1) as u128) << i;
+            }
+            if m != 0 {
+                ins[n] = &rhs[r * sb..(r + 1) * sb];
+                masks[n] = m;
+                n += 1;
+            }
         }
+        fr::apply(k, sb, &mut ws.y, &ins[..n], &masks[..n], full(mc) as u128, &mut ws.fr);
     }
     // Chains in reverse.
     for ci in (0..nchains).rev() {
@@ -330,14 +340,21 @@ pub fn solve(
         }
     }
     // z = W x, scattered to the core columns.
-    for i in 0..mc {
-        let dst = &mut out[core_cols[i] as usize * sb..(core_cols[i] as usize + 1) * sb];
-        dst.fill(0);
+    {
+        let mut ins: [&[u8]; 64] = [&[]; 64];
+        let mut masks = [0u128; 64];
         for kk in 0..mc {
-            if (w[kk] >> i) & 1 != 0 {
-                (k.xor_into)(dst, &ws.x[kk * sb..(kk + 1) * sb]);
+            let mut m = 0u128;
+            let mut bits = w[kk];
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                m |= 1u128 << core_cols[i];
             }
+            ins[kk] = &ws.x[kk * sb..(kk + 1) * sb];
+            masks[kk] = m;
         }
+        fr::apply(k, sb, out, &ins[..mc], &masks[..mc], col_act as u128, &mut ws.fr);
     }
     // ---- Deflation back substitution, newest first.
     for st in steps[..nsteps].iter().rev() {

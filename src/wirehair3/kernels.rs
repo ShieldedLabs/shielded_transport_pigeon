@@ -20,6 +20,10 @@ pub struct KernelTable {
     pub name: &'static str,
     /// `dst ^= src`
     pub xor_into: fn(dst: &mut [u8], src: &[u8]),
+    /// `dst = XOR of srcs` (or `dst ^= XOR of srcs` when `accumulate`), one
+    /// 64-byte strip at a time so each destination strip is stored once.
+    /// `srcs` must be non-empty unless `accumulate`.
+    pub xor_many: fn(dst: &mut [u8], srcs: &[&[u8]], accumulate: bool),
     /// `dst ^= theta * src`, with `theta = x`, word by word.
     pub mul_x_xor_into: fn(dst: &mut [u8], src: &[u8]),
     /// `dst = theta * dst ^ src` (Horner step).
@@ -169,6 +173,14 @@ mod tests {
             assert_eq!(u64::from_le_bytes(d[w * 8..w * 8 + 8].try_into().unwrap()), gf64_mul(c, s));
             assert_eq!(u64::from_le_bytes(x[w * 8..w * 8 + 8].try_into().unwrap()), gf64_mul(2, s));
         }
+        let s2: Vec<u8> = src.iter().map(|x| x.wrapping_mul(7)).collect();
+        let mut m1 = src.clone();
+        (k.xor_many)(&mut m1, &[&s2, &src], true);
+        assert_eq!(m1, s2);
+        (k.xor_many)(&mut m1, &[&s2, &src], false);
+        let mut m2 = s2.clone();
+        (k.xor_into)(&mut m2, &src);
+        assert_eq!(m1, m2);
         let mut e = src.clone();
         (k.mul_in_place)(&mut e, c);
         assert_eq!(e, d);

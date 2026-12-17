@@ -22,6 +22,7 @@
 //! succeeds exactly when the system has full column rank.
 
 use super::kernels::KernelTable;
+use super::fr;
 use super::pencil;
 use super::prf::{PcParams, Precode, PrfKeys};
 
@@ -58,8 +59,9 @@ pub struct Workspace {
     dense_rhs: Vec<u8>,
     heavy_a: Vec<u64>,
     heavy_b: Vec<u64>,
-    heavy_rhs_a: Vec<u8>,
-    heavy_rhs_b: Vec<u8>,
+    heavy_rhs: Vec<u8>,
+    bucket_touched: Vec<bool>,
+    fr: fr::Fr4,
     bucket_bits: Vec<u64>,
     bucket_data: Vec<u8>,
     tmp_cols: Vec<u16>,
@@ -92,6 +94,7 @@ pub fn solve(
     ws: &mut Workspace,
     d: &mut [u8],
 ) -> Result<(), SolveError> {
+    let mut __pt = (std::time::Instant::now(), String::new());
     let pm = &g.pm;
     let n = pm.n as usize;
     let a = pm.a as usize;
@@ -103,6 +106,7 @@ pub fn solve(
     let sd = pm.rule.max_supp_deg as usize;
     debug_assert_eq!(d.len(), n * sb);
 
+    prof_mark(&mut __pt, "Row CSR: packet rows t");
     // ---- Row CSR: packet rows then LDPC rows.
     ws.tmp_cols.clear();
     ws.tmp_cols.resize(mrx * sd, 0);
@@ -126,6 +130,7 @@ pub fn solve(
         ws.row_off.push(ws.row_cols.len() as u32);
     }
 
+    prof_mark(&mut __pt, "Column CSR.");
     // ---- Column CSR.
     ws.col_off.clear();
     ws.col_off.resize(n + 1, 0);
@@ -151,6 +156,7 @@ pub fn solve(
         }
     }
 
+    prof_mark(&mut __pt, "Peeling with inactivat");
     // ---- Peeling with inactivation.
     ws.col_state.clear();
     ws.col_state.resize(n, ACTIVE);
@@ -270,6 +276,7 @@ pub fn solve(
         ws.col_uidx[c as usize] = i as u32;
     }
 
+    prof_mark(&mut __pt, "Symbolic propagation o");
     // ---- Symbolic propagation of peeled columns.
     ws.fbits.clear();
     ws.fbits.resize(n * uw, 0);
@@ -296,6 +303,7 @@ pub fn solve(
         ws.fbits[c as usize * uw + i / 64] |= 1u64 << (i % 64);
     }
 
+    prof_mark(&mut __pt, "Data pass 1: D0 for pe");
     // ---- Data pass 1: D0 for peeled columns with inactive = 0.
     for &c in &ws.inactive {
         d[c as usize * sb..(c as usize + 1) * sb].fill(0);
@@ -304,6 +312,7 @@ pub fn solve(
         peel_value(k, ws, src, mrx, sb, v as usize, r as usize, d);
     }
 
+    prof_mark(&mut __pt, "Residual binary rows.");
     // ---- Residual binary rows.
     ws.resid_rows.clear();
     for r in 0..m_rows {
@@ -334,23 +343,18 @@ pub fn solve(
         }
     }
 
+    prof_mark(&mut __pt, "Heavy rows through buc");
     // ---- Heavy rows through buckets.
     let m = pm.tag_m as usize;
     let nb = 3 * m;
     ws.bucket_bits.clear();
     ws.bucket_bits.resize(nb * uw, 0);
-    ws.bucket_data.clear();
-    ws.bucket_data.resize(nb * sb, 0);
     for c in 0..n {
         let tc = &g.pre.tag_coords_3[c * 3..c * 3 + 3];
-        let peeled = ws.col_state[c] != INACTIVE;
         for (axis, &t) in tc.iter().enumerate() {
             let b = axis * m + t as usize;
             for (x, y) in ws.bucket_bits[b * uw..b * uw + uw].iter_mut().zip(&ws.fbits[c * uw..c * uw + uw]) {
                 *x ^= *y;
-            }
-            if peeled {
-                (k.xor_into)(&mut ws.bucket_data[b * sb..(b + 1) * sb], &d[c * sb..(c + 1) * sb]);
             }
         }
     }
@@ -358,14 +362,9 @@ pub fn solve(
     ws.heavy_a.resize(h * uw, 0);
     ws.heavy_b.clear();
     ws.heavy_b.resize(h * uw, 0);
-    ws.heavy_rhs_a.clear();
-    ws.heavy_rhs_a.resize(h * sb, 0);
-    ws.heavy_rhs_b.clear();
-    ws.heavy_rhs_b.resize(h * sb, 0);
     for b in 0..nb {
         let t = g.pre.tag_r[b];
         let bits = &ws.bucket_bits[b * uw..b * uw + uw];
-        let bd = &ws.bucket_data[b * sb..(b + 1) * sb];
         let mut ma = t.a;
         while ma != 0 {
             let r = ma.trailing_zeros() as usize;
@@ -373,7 +372,6 @@ pub fn solve(
             for (x, y) in ws.heavy_a[r * uw..r * uw + uw].iter_mut().zip(bits) {
                 *x ^= *y;
             }
-            (k.xor_into)(&mut ws.heavy_rhs_a[r * sb..(r + 1) * sb], bd);
         }
         let mut mb = t.b;
         while mb != 0 {
@@ -382,10 +380,54 @@ pub fn solve(
             for (x, y) in ws.heavy_b[r * uw..r * uw + uw].iter_mut().zip(bits) {
                 *x ^= *y;
             }
-            (k.xor_into)(&mut ws.heavy_rhs_b[r * sb..(r + 1) * sb], bd);
         }
     }
+    // Heavy right-hand sides: rows [0, h) for A, [h, 2h) for B, from the
+    // peeled D0 values, either per column or through the buckets, whichever
+    // has fewer sources; applied four sources at a time.
+    ws.heavy_rhs.clear();
+    ws.heavy_rhs.resize(2 * h * sb, 0);
+    let mut ins: Vec<&[u8]> = Vec::with_capacity(nb.min(ws.order.len()));
+    let mut masks: Vec<u128> = Vec::with_capacity(ins.capacity());
+    if ws.order.len() <= nb {
+        for &(v, _) in &ws.order {
+            let v = v as usize;
+            let tc = &g.pre.tag_coords_3[v * 3..v * 3 + 3];
+            let (t0, t1, t2) = (g.pre.tag_r[tc[0] as usize], g.pre.tag_r[m + tc[1] as usize], g.pre.tag_r[2 * m + tc[2] as usize]);
+            ins.push(&d[v * sb..(v + 1) * sb]);
+            masks.push((t0.a ^ t1.a ^ t2.a) as u128 | (((t0.b ^ t1.b ^ t2.b) as u128) << h));
+        }
+    } else {
+        ws.bucket_touched.clear();
+        ws.bucket_touched.resize(nb, false);
+        ws.bucket_data.resize(nb * sb, 0);
+        for &(v, _) in &ws.order {
+            let v = v as usize;
+            let tc = &g.pre.tag_coords_3[v * 3..v * 3 + 3];
+            for (axis, &t) in tc.iter().enumerate() {
+                let b = axis * m + t as usize;
+                let dst = &mut ws.bucket_data[b * sb..(b + 1) * sb];
+                if ws.bucket_touched[b] {
+                    (k.xor_into)(dst, &d[v * sb..(v + 1) * sb]);
+                } else {
+                    dst.copy_from_slice(&d[v * sb..(v + 1) * sb]);
+                    ws.bucket_touched[b] = true;
+                }
+            }
+        }
+        for b in 0..nb {
+            if ws.bucket_touched[b] {
+                let t = g.pre.tag_r[b];
+                ins.push(&ws.bucket_data[b * sb..(b + 1) * sb]);
+                masks.push(t.a as u128 | ((t.b as u128) << h));
+            }
+        }
+    }
+    let zero = if 2 * h == 128 { u128::MAX } else { (1u128 << (2 * h)) - 1 };
+    fr::apply(k, sb, &mut ws.heavy_rhs, &ins, &masks, zero, &mut ws.fr);
+    drop(ins);
 
+    prof_mark(&mut __pt, "Gauss-Jordan over GF(2");
     // ---- Gauss-Jordan over GF(2) on residual rows.
     let mut pivots: Vec<(u32, u32)> = Vec::new(); // (column, dense row)
     let mut rank = 0usize;
@@ -421,13 +463,13 @@ pub fn solve(
                 for x in 0..uw {
                     ws.heavy_a[r * uw + x] ^= ws.dense[prow * uw + x];
                 }
-                (k.xor_into)(&mut ws.heavy_rhs_a[r * sb..(r + 1) * sb], &ws.dense_rhs[prow * sb..(prow + 1) * sb]);
+                (k.xor_into)(&mut ws.heavy_rhs[r * sb..(r + 1) * sb], &ws.dense_rhs[prow * sb..(prow + 1) * sb]);
             }
             if ws.heavy_b[r * uw + w] & bit != 0 {
                 for x in 0..uw {
                     ws.heavy_b[r * uw + x] ^= ws.dense[prow * uw + x];
                 }
-                (k.xor_into)(&mut ws.heavy_rhs_b[r * sb..(r + 1) * sb], &ws.dense_rhs[prow * sb..(prow + 1) * sb]);
+                (k.xor_into)(&mut ws.heavy_rhs[(h + r) * sb..(h + r + 1) * sb], &ws.dense_rhs[prow * sb..(prow + 1) * sb]);
             }
         }
     }
@@ -441,6 +483,7 @@ pub fn solve(
         return Err(SolveError::RankDeficient);
     }
 
+    prof_mark(&mut __pt, "Heavy core: the binary");
     // ---- Heavy core: the binary pencil (A + theta B) over the free columns.
     let mut pa = [0u64; 64];
     let mut pb = [0u64; 64];
@@ -451,12 +494,13 @@ pub fn solve(
             pb[r] |= ((ws.heavy_b[r * uw + w] & bit != 0) as u64) << j;
         }
         // rhs_a ^= theta * rhs_b
-        let (ra, rb) = (&mut ws.heavy_rhs_a[r * sb..(r + 1) * sb], &ws.heavy_rhs_b[r * sb..(r + 1) * sb]);
+        let (ha, hb) = ws.heavy_rhs.split_at_mut(h * sb);
+        let (ra, rb) = (&mut ha[r * sb..(r + 1) * sb], &hb[r * sb..(r + 1) * sb]);
         (k.mul_x_xor_into)(ra, rb);
     }
     ws.free_out.clear();
     ws.free_out.resize(f * sb, 0);
-    pencil::solve(k, h, f, &mut pa[..h], &mut pb[..h], &mut ws.heavy_rhs_a, sb, &mut ws.free_out, &mut ws.pencil)
+    pencil::solve(k, h, f, &mut pa[..h], &mut pb[..h], &mut ws.heavy_rhs[..h * sb], sb, &mut ws.free_out, &mut ws.pencil)
         .map_err(|_| SolveError::RankDeficient)?;
     let hr = &ws.free_out;
     // Free inactive columns.
@@ -480,11 +524,15 @@ pub fn solve(
         }
     }
 
+    prof_mark(&mut __pt, "Data pass 2: final pee");
     // ---- Data pass 2: final peeled values.
+    let __pt2 = &mut __pt;
     for idx in 0..ws.order.len() {
         let (v, r) = ws.order[idx];
         peel_value(k, ws, src, mrx, sb, v as usize, r as usize, d);
     }
+    prof_mark(__pt2, "end");
+    if std::env::var_os("WH3_PROF").is_some() { eprintln!("{}", __pt2.1); }
     Ok(())
 }
 
@@ -494,18 +542,30 @@ pub fn solve(
 fn peel_value(k: &KernelTable, ws: &Workspace, src: &dyn RowSource, mrx: usize, sb: usize, v: usize, r: usize, d: &mut [u8]) {
     let (lo, rest) = d.split_at_mut(v * sb);
     let (dst, hi) = rest.split_at_mut(sb);
+    let mut srcs: [&[u8]; 16] = [&[]; 16];
+    let mut ns = 0;
+    let mut acc = false;
     if r < mrx {
-        dst.copy_from_slice(src.row(r));
-    } else {
-        dst.fill(0);
+        srcs[0] = src.row(r);
+        ns = 1;
     }
     for idx in ws.row_off[r]..ws.row_off[r + 1] {
         let c = ws.row_cols[idx as usize] as usize;
         if c == v {
             continue;
         }
-        let srcb = if c < v { &lo[c * sb..(c + 1) * sb] } else { &hi[(c - v - 1) * sb..(c - v) * sb] };
-        (k.xor_into)(dst, srcb);
+        if ns == srcs.len() {
+            (k.xor_many)(dst, &srcs, acc);
+            acc = true;
+            ns = 0;
+        }
+        srcs[ns] = if c < v { &lo[c * sb..(c + 1) * sb] } else { &hi[(c - v - 1) * sb..(c - v) * sb] };
+        ns += 1;
+    }
+    if ns > 0 {
+        (k.xor_many)(dst, &srcs[..ns], acc);
+    } else if !acc {
+        dst.fill(0);
     }
 }
 
@@ -519,4 +579,10 @@ fn two_rows(buf: &mut [u8], i: usize, j: usize, sb: usize) -> (&mut [u8], &[u8])
         let (lo, hi) = buf.split_at_mut(i * sb);
         (&mut hi[..sb], &lo[j * sb..(j + 1) * sb])
     }
+}
+
+fn prof_mark(pt: &mut (std::time::Instant, String), name: &str) {
+    let e = pt.0.elapsed();
+    pt.1.push_str(&format!(" [{:.1}] {name}", e.as_secs_f64() * 1e6));
+    pt.0 = std::time::Instant::now();
 }

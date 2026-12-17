@@ -5,6 +5,7 @@ use super::{gf64_mul_x, KernelTable};
 pub static TABLE: KernelTable = KernelTable {
     name: "scalar",
     xor_into,
+    xor_many,
     mul_x_xor_into,
     xtime_xor,
     muladd,
@@ -21,6 +22,34 @@ fn xor_into(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
         let v = ld(d) ^ ld(s);
         d.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn xor_many(dst: &mut [u8], srcs: &[&[u8]], accumulate: bool) {
+    let (first, rest) = if accumulate {
+        (None, srcs)
+    } else {
+        (Some(srcs[0]), &srcs[1..])
+    };
+    for (si, d) in dst.chunks_exact_mut(64).enumerate() {
+        let off = si * 64;
+        let mut acc = [0u64; 8];
+        let init: &[u8] = match first {
+            Some(f) => &f[off..off + 64],
+            None => d,
+        };
+        for w in 0..8 {
+            acc[w] = ld(&init[w * 8..w * 8 + 8]);
+        }
+        for s in rest {
+            let s: &[u8; 64] = s[off..off + 64].try_into().unwrap();
+            for w in 0..8 {
+                acc[w] ^= ld(&s[w * 8..w * 8 + 8]);
+            }
+        }
+        for w in 0..8 {
+            d[w * 8..w * 8 + 8].copy_from_slice(&acc[w].to_le_bytes());
+        }
     }
 }
 
