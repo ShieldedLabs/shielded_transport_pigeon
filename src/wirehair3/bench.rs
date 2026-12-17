@@ -440,9 +440,16 @@ fn plan_loop() {
     let k: u32 = std::env::var("WH3_BENCH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(60000);
     let secs: f64 = std::env::var("WH3_PROF_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
     let desc = Descriptor::new(k as u64 * 1216, 1216, 3).unwrap();
+    // WH3_PROF_FULL=1: whole Encoder::new (plan and data) instead.
+    let full = std::env::var("WH3_PROF_FULL").is_ok();
+    let msg: Vec<u8> = if full { (0..k as usize * 1216).map(|i| (i * 7 + 3) as u8).collect() } else { Vec::new() };
     let t = Instant::now();
     while t.elapsed().as_secs_f64() < secs {
-        std::hint::black_box(EncoderPlan::new(desc).unwrap());
+        if full {
+            std::hint::black_box(Encoder::new(desc, &msg).unwrap());
+        } else {
+            std::hint::black_box(EncoderPlan::new(desc).unwrap());
+        }
     }
 }
 
