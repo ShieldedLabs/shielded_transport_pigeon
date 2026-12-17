@@ -99,7 +99,7 @@ pub struct Descriptor {
 impl Descriptor {
     /// Validates and builds a standard-profile descriptor.
     pub fn new(message_bytes: u64, block_bytes: u32, seed: u32) -> Result<Self> {
-        if block_bytes == 0 || block_bytes % BLOCK_ALIGN != 0 || block_bytes > MAX_BLOCK_BYTES || message_bytes == 0 {
+        if block_bytes == 0 || !block_bytes.is_multiple_of(BLOCK_ALIGN) || block_bytes > MAX_BLOCK_BYTES || message_bytes == 0 {
             return Err(Error::InvalidSize);
         }
         let bb = block_bytes as u64;

@@ -129,3 +129,18 @@ fn xor_speed() {
     }
     println!("muladd 1216B: {:.2} ns", t.elapsed().as_nanos() as f64 / (n / 10) as f64);
 }
+
+#[test]
+#[ignore]
+fn xor_many_speed() {
+    let k = super::kernels::select();
+    let srcs: Vec<Vec<u8>> = (0..6).map(|i| vec![i as u8; 1216]).collect();
+    let refs: Vec<&[u8]> = srcs.iter().map(|v| v.as_slice()).collect();
+    let mut b = vec![2u8; 1216];
+    let n = 1_000_000;
+    let t = Instant::now();
+    for _ in 0..n {
+        (k.xor_many)(std::hint::black_box(&mut b), std::hint::black_box(&refs[..5]), false);
+    }
+    println!("xor_many 5 srcs 1216B: {:.2} ns", t.elapsed().as_nanos() as f64 / n as f64);
+}

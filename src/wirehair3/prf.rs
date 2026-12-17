@@ -1,6 +1,7 @@
 //! Parameter schedule, SipHash-2-4 PRF key derivation, packet support sampler
 //! and precode/tag builder.  Port of upstream `codec/v3/wh3_prf.cpp`
-//! (serial, Pc16 paths only).
+//! (serial, Pc16 paths only). Formulas are kept in upstream form.
+#![allow(clippy::manual_div_ceil)]
 
 /// Pc16 limit: upstream regime Pc16 covers K <= 60000.
 pub const MAX_PC16_K: u32 = 60000;
