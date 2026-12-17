@@ -2602,6 +2602,17 @@ Target miss ε = **EPS = 0.002**. (Without EPS the target would be
 `p/(1 + (K/H)^E)` with P = 0.001, E = 1, H = 100/3. H and E are frozen
 configuration but are not used for planning while EPS is set.)
 
+PQ only (pqIK3): one plan covers a whole unit, K ≤ 60,000 (`fec_pq::MAX_K`).
+For K > 12 the sender evaluates `delivery` by truncated summation (from the mode
+outward, stopping once the remaining binomial mass is below 2^-54 of the total,
+`tail_delivery`) and finds r with a guess-and-refine search instead of a
+bisection; r is still the smallest r, at most the largest power of two
+≤ 60,000, that meets the target, and `delivery(K,lo,p)`, `delivery(K,hi,p)` in
+the Selector 2 mix below are the truncated values. Over K = 2..60,000,
+p = 0.001..0.1 and ε from 0.002 down to 2e-9 these plans (r and threshold) were
+identical to the full sum. IK planning (K ≤ 32,000, full sum) is unchanged.
+These are sender-local choices; the receiver does not depend on them.
+
 Selector 2 mixes adjacent integers: with hi = r, lo = r − 1,
 `w = clamp((1 − ε − delivery(K,lo,p)) / (delivery(K,hi,p) − delivery(K,lo,p)), 0, 1)`,
 `threshold = floor(w × 2^64)`; use hi if `w = 1` or `draw < threshold`,

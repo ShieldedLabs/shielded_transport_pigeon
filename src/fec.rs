@@ -2405,6 +2405,7 @@ pub mod target_validation {
         cfg: Option<RiskConfig>,
         tail: Option<f64>,
         root_base: f64,
+        pq: bool,
     ) -> Result<TailPlan, String> {
         let Some(t) = tail else {
             return Ok(TailPlan::default());
@@ -2437,7 +2438,7 @@ pub mod target_validation {
         let reserve = if kt == 0 {
             0
         } else if kt <= MAX_PLAN_K {
-            plan_for_risk(kt, selector, profile, tail_draw, a, Some(c))?.proactive
+            plan_for_risk(kt, selector, profile, tail_draw, a, Some(c), pq)?.proactive
         } else {
             plan_with_policy_max(
                 kt,
@@ -2447,6 +2448,7 @@ pub mod target_validation {
                 Some((a.p_eff, c.eps)),
                 tv_override(),
                 MAX_TAIL_PLAN_K,
+                pq,
             )?
             .proactive
         };
@@ -2463,6 +2465,7 @@ pub mod target_validation {
         selector: u32,
         mix_draw: u64,
         root_base: f64,
+        pq: bool,
     ) -> Result<TailPlan, String> {
         let tail = tail_config();
         if tail.is_none() {
@@ -2482,6 +2485,7 @@ pub mod target_validation {
             risk_config(),
             tail,
             root_base,
+            pq,
         )
     }
     pub fn configuration() -> (&'static str, f64, f64, u64) {
@@ -2565,7 +2569,7 @@ pub mod target_validation {
         ((good / total).clamp(0., 1.), terms)
     }
     pub fn frozen_plan(k: u32, selector: u32, profile: &str, mix_draw: u64) -> Result<Plan, String> {
-        plan_with_loss(k, selector, profile, mix_draw, None)
+        plan_with_loss(k, selector, profile, mix_draw, None, false)
     }
     pub(crate) fn plan_at_admission(
         k: u32,
@@ -2573,11 +2577,12 @@ pub mod target_validation {
         profile: &str,
         mix_draw: u64,
         a: RiskAdmission,
+        pq: bool,
     ) -> Result<Plan, String> {
         if risk_config().is_none() && rand_enabled() {
-            return plan_with_loss(k, selector, profile, mix_draw, Some((a.p_eff, None)));
+            return plan_with_loss(k, selector, profile, mix_draw, Some((a.p_eff, None)), pq);
         }
-        plan_for_risk(k, selector, profile, mix_draw, a, risk_config())
+        plan_for_risk(k, selector, profile, mix_draw, a, risk_config(), pq)
     }
     fn plan_for_risk(
         k: u32,
@@ -2586,6 +2591,7 @@ pub mod target_validation {
         mix_draw: u64,
         a: RiskAdmission,
         cfg: Option<RiskConfig>,
+        pq: bool,
     ) -> Result<Plan, String> {
         plan_with_loss(
             k,
@@ -2593,6 +2599,7 @@ pub mod target_validation {
             profile,
             mix_draw,
             cfg.map(|c| (a.p_eff, c.eps)),
+            pq,
         )
     }
     fn validate_unit_extent(offset: u32, len: u32, total: u32) -> Result<(), String> {
@@ -2610,10 +2617,11 @@ pub mod target_validation {
         unit_offset: u32,
         unit_len: u32,
         root_total: u32,
+        pq: bool,
     ) -> Result<Plan, String> {
         validate_unit_extent(unit_offset, unit_len, root_total)?;
         if unit_len == root_total {
-            return plan_at_admission(k, selector, profile, root_draw, a);
+            return plan_at_admission(k, selector, profile, root_draw, a, pq);
         }
         let loss = risk_config()
             .map(|c| (a.p_eff, c.eps))
@@ -2627,7 +2635,7 @@ pub mod target_validation {
             tv_override(),
         )?;
         let mix_draw = draw(root_draw ^ (0x554e495400000000 | u64::from(unit_offset)));
-        plan_with_loss(k, selector, profile, mix_draw, Some(loss))
+        plan_with_loss(k, selector, profile, mix_draw, Some(loss), pq)
     }
     pub(crate) fn adaptive_unit_packet_upper(
         k: u32,
@@ -2731,8 +2739,9 @@ pub mod target_validation {
         profile: &str,
         mix_draw: u64,
         loss: Option<(f64, Option<f64>)>,
+        pq: bool,
     ) -> Result<Plan, String> {
-        plan_with_policy(k, selector, profile, mix_draw, loss, tv_override())
+        plan_with_policy(k, selector, profile, mix_draw, loss, tv_override(), pq)
     }
     fn plan_with_policy(
         k: u32,
@@ -2741,9 +2750,109 @@ pub mod target_validation {
         mix_draw: u64,
         loss: Option<(f64, Option<f64>)>,
         policy: Option<(f64, f64, f64)>,
+        pq: bool,
     ) -> Result<Plan, String> {
-        plan_with_policy_max(k, selector, profile, mix_draw, loss, policy, MAX_PLAN_K)
+        let max_k = if pq { PQ_MAX_PLAN_K } else { MAX_PLAN_K };
+        plan_with_policy_max(k, selector, profile, mix_draw, loss, policy, max_k, pq)
     }
+    /// Largest K one PQ plan accepts: a whole PQ unit (`fec_pq::MAX_K`).
+    pub(crate) const PQ_MAX_PLAN_K: u32 = crate::fec_pq::MAX_K as u32;
+    /// PQ plans for K up to this use the full-sum bisection (as IK); it is faster there.
+    const PQ_FULL_SUM_K: u32 = 12;
+    const _: () = assert!(PQ_MAX_PLAN_K <= MAX_TAIL_PLAN_K);
+    /// Natural log from IEEE basic operations only (no platform libm), for the PQ reserve
+    /// search's starting point and secant steps. Accurate to about 1e-13; `x` must be > 0.
+    fn ln_det(x: f64) -> f64 {
+        let (mut x, mut e) = (x, 0i32);
+        if x < f64::MIN_POSITIVE {
+            x *= 18014398509481984.; // 2^54
+            e -= 54;
+        }
+        let bits = x.to_bits();
+        e += ((bits >> 52) & 0x7ff) as i32 - 1023;
+        let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+        if m > std::f64::consts::SQRT_2 {
+            m *= 0.5;
+            e += 1;
+        }
+        let s = (m - 1.) / (m + 1.);
+        let s2 = s * s;
+        let mut sum = 0.;
+        for d in [19., 17., 15., 13., 11., 9., 7., 5., 3.] {
+            sum = (sum + 1. / d) * s2;
+        }
+        2. * s * (1. + sum) + e as f64 * std::f64::consts::LN_2
+    }
+    /// PQ reserve search: the smallest r with `1 - tail_delivery(k, r, p) <= target`, r at most the
+    /// largest power of two <= `max_k` (the same bound as `reserve_upper`), with the truncated CDF at
+    /// r - 1 and r. Starts at a normal-approximation guess and refines by safeguarded secant steps on
+    /// ln(miss) inside the bracket, so it evaluates the CDF a handful of times instead of ~2 log2 r.
+    /// The result depends only on the exact predicate at the final bracket (r - 1 fails, r passes);
+    /// the guess and steps use `ln_det`, IEEE basic operations only, so they are platform independent.
+    fn pq_reserve(k: u32, p: f64, target: f64, max_k: u32) -> Result<(u32, f64, f64), String> {
+        let cdf = |r| tail_delivery(k, r, p).0;
+        let good = |d: f64| 1. - d <= target;
+        let cap = 1u32 << (31 - max_k.max(1).leading_zeros());
+        let d0 = cdf(0);
+        if good(d0) {
+            return Ok((0, d0, d0));
+        }
+        let lt = ln_det(target);
+        // Normal guess: z with Q(z) ~ target (Q(z) ~ phi(z)/z), then r - p(k+r) = z sd(k+r).
+        let mut z = (-2. * lt).sqrt();
+        for _ in 0..2 {
+            let v = 2. * (-lt - ln_det(z.max(1.)) - 0.9189385332046727);
+            z = if v > 0. { v.sqrt() } else { 0. };
+        }
+        let kf = k as f64;
+        let mut rg = kf * p / (1. - p);
+        for _ in 0..2 {
+            rg = (kf * p + z * ((kf + rg) * p * (1. - p)).sqrt()) / (1. - p);
+        }
+        let mut cand = if rg.is_finite() && rg < cap as f64 { (rg.ceil() as u32).max(1) } else { cap };
+        let (mut lo, mut dlo) = (0u32, d0);
+        let mut hi: Option<(u32, f64)> = None;
+        // The last two evaluated points with a finite ln(miss), for the secant.
+        let mut pts: [Option<(u32, f64)>; 2] = [None, None];
+        let mut steps = 0;
+        loop {
+            let d = cdf(cand);
+            let t = 1. - d;
+            if good(d) {
+                hi = Some((cand, d));
+            } else {
+                if cand == cap {
+                    return Err("unbounded frozen reserve".into());
+                }
+                (lo, dlo) = (cand, d);
+            }
+            if t > 0. {
+                pts = [pts[1], Some((cand, ln_det(t)))];
+            }
+            if let Some((h, dh)) = hi {
+                if h == lo + 1 {
+                    return Ok((h, dlo, dh));
+                }
+            }
+            steps += 1;
+            let top = hi.map_or(cap, |(h, _)| h - 1);
+            let secant = match pts {
+                [Some((r1, l1)), Some((r2, l2))] if steps <= 8 && l2 < l1 && r1 != r2 => {
+                    let slope = (l2 - l1) / (r2 as f64 - r1 as f64);
+                    let x = r2 as f64 + (lt - l2) / slope;
+                    x.is_finite().then(|| x.ceil().clamp(0., u32::MAX as f64) as u32)
+                }
+                _ => None,
+            };
+            cand = match (secant, hi) {
+                (Some(x), _) => x.clamp(lo + 1, top),
+                // No usable secant: bisect the bracket, or double the offset until one exists.
+                (None, Some((h, _))) => lo + (h - lo) / 2,
+                (None, None) => lo.saturating_mul(2).clamp(lo + 1, cap),
+            };
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     fn plan_with_policy_max(
         k: u32,
         selector: u32,
@@ -2752,6 +2861,7 @@ pub mod target_validation {
         loss: Option<(f64, Option<f64>)>,
         policy: Option<(f64, f64, f64)>,
         max_k: u32,
+        pq: bool,
     ) -> Result<Plan, String> {
         if max_k > MAX_TAIL_PLAN_K || k == 0 || k > max_k || !(1..=2).contains(&selector) {
             return Err("unsupported frozen target K/selector".into());
@@ -2767,17 +2877,22 @@ pub mod target_validation {
         if !target.is_finite() || target <= 0. || target > 1. || (max_k > MAX_PLAN_K && target == 1.) {
             return Err("invalid admission epsilon".into());
         }
-        let cdf = |r| {
-            if k <= MAX_PLAN_K {
-                delivery(k, r, p)
-            } else {
-                tail_delivery(k, r, p).0
-            }
+        // PQ above PQ_FULL_SUM_K: the truncated-sum secant search. At and below it (and for IK
+        // always) the original bisection, which is cheaper there than the search's setup.
+        let (hi, dlo, dhi) = if pq && k > PQ_FULL_SUM_K {
+            pq_reserve(k, p, target, max_k)?
+        } else {
+            let cdf = |r| {
+                if k <= MAX_PLAN_K {
+                    delivery(k, r, p)
+                } else {
+                    tail_delivery(k, r, p).0
+                }
+            };
+            let hi = reserve_upper(&cdf, target, max_k)?;
+            (hi, cdf(hi.saturating_sub(1)), cdf(hi))
         };
-        let hi = reserve_upper(&cdf, target, max_k)?;
         let lo = hi.saturating_sub(1);
-        let dlo = cdf(lo);
-        let dhi = cdf(hi);
         let w = if dhi > dlo {
             ((1. - target - dlo) / (dhi - dlo)).clamp(0., 1.)
         } else {
@@ -2801,5 +2916,285 @@ pub mod target_validation {
     }
     pub(crate) fn active() -> bool {
         true
+    }
+    #[cfg(test)]
+    mod plan_pq_tests {
+        use super::*;
+        /// The planning computation as it was before the PQ fast path (e91e408), verbatim.
+        fn old_plan(
+            k: u32,
+            selector: u32,
+            profile: &str,
+            mix_draw: u64,
+            loss: Option<(f64, Option<f64>)>,
+            policy: Option<(f64, f64, f64)>,
+            max_k: u32,
+        ) -> Result<Plan, String> {
+            if max_k > MAX_TAIL_PLAN_K || k == 0 || k > max_k || !(1..=2).contains(&selector) {
+                return Err("unsupported frozen target K/selector".into());
+            }
+            let (base, h, e) = policy_parameters(profile, policy)?;
+            let p = loss.map_or(base, |v| v.0);
+            if !p.is_finite() || p <= 0. || p >= 1. {
+                return Err("invalid admission design loss".into());
+            }
+            let target = loss
+                .and_then(|v| v.1)
+                .unwrap_or_else(|| p / (1. + (k as f64 / h).powf(e)));
+            if !target.is_finite() || target <= 0. || target > 1. || (max_k > MAX_PLAN_K && target == 1.) {
+                return Err("invalid admission epsilon".into());
+            }
+            let cdf = |r| {
+                if k <= MAX_PLAN_K {
+                    delivery(k, r, p)
+                } else {
+                    tail_delivery(k, r, p).0
+                }
+            };
+            let hi = reserve_upper(&cdf, target, max_k)?;
+            let lo = hi.saturating_sub(1);
+            let dlo = cdf(lo);
+            let dhi = cdf(hi);
+            let w = if dhi > dlo {
+                ((1. - target - dlo) / (dhi - dlo)).clamp(0., 1.)
+            } else {
+                0.
+            };
+            let threshold = (w * 18446744073709551616.).floor() as u64;
+            let proactive = if selector == 1 || w == 1. || mix_draw < threshold {
+                hi
+            } else {
+                lo
+            };
+            Ok(Plan {
+                k,
+                proactive,
+                lower: lo,
+                upper: hi,
+                upper_probability: w,
+                mix_threshold: threshold,
+                mix_draw,
+            })
+        }
+        /// Full-sum reference for PQ: the old search with `delivery` (all n terms) at every k.
+        fn full_sum_plan(k: u32, mix_draw: u64, p: f64, target: f64, max_k: u32) -> Plan {
+            let cdf = |r| delivery(k, r, p);
+            let hi = reserve_upper(&cdf, target, max_k).unwrap();
+            let lo = hi.saturating_sub(1);
+            let (dlo, dhi) = (cdf(lo), cdf(hi));
+            let w = if dhi > dlo { ((1. - target - dlo) / (dhi - dlo)).clamp(0., 1.) } else { 0. };
+            let threshold = (w * 18446744073709551616.).floor() as u64;
+            let proactive = if w == 1. || mix_draw < threshold { hi } else { lo };
+            Plan { k, proactive, lower: lo, upper: hi, upper_probability: w, mix_threshold: threshold, mix_draw }
+        }
+        fn same(a: &Result<Plan, String>, b: &Result<Plan, String>) -> bool {
+            match (a, b) {
+                (Ok(a), Ok(b)) => a == b && a.upper_probability.to_bits() == b.upper_probability.to_bits(),
+                (Err(a), Err(b)) => a == b,
+                _ => false,
+            }
+        }
+        const PROFILE: &str = CONFIG.0;
+        const IK_K: [u32; 14] = [1, 2, 3, 8, 50, 117, 230, 1000, 1834, 5000, 16000, 25000, 31999, 32000];
+        const PS: [f64; 7] = [0.001, 0.002, 0.005, 0.01, 0.03, 0.07, 0.1];
+        const EPSES: [Option<f64>; 5] = [Some(0.002), Some(0.002 * 0.32), Some(2e-6), Some(1e-12), None];
+        #[test]
+        fn ik_plans_are_bit_identical_to_the_old_code() {
+            let mut n = 0;
+            for &k in &IK_K {
+                for &p in &PS {
+                    for &eps in &EPSES {
+                        for sel in 1..=2 {
+                            for d in [0u64, 1 << 63, u64::MAX, draw(k as u64)] {
+                                let loss = Some((p, eps));
+                                let new = plan_with_policy(k, sel, PROFILE, d, loss, tv_override(), false);
+                                let old = old_plan(k, sel, PROFILE, d, loss, tv_override(), MAX_PLAN_K);
+                                assert!(same(&new, &old), "k {k} p {p} eps {eps:?}: {new:?} vs {old:?}");
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // IK still rejects K > 32000 per plan; the IK tail path above 32000 is unchanged.
+            for k in [32001, 40000, 60000] {
+                let loss = Some((0.01, Some(0.002)));
+                assert!(plan_with_policy(k, 2, PROFILE, 7, loss, tv_override(), false).is_err());
+                let new = plan_with_policy_max(k, 2, PROFILE, 7, loss, tv_override(), MAX_TAIL_PLAN_K, false);
+                let old = old_plan(k, 2, PROFILE, 7, loss, tv_override(), MAX_TAIL_PLAN_K);
+                assert!(same(&new, &old), "tail k {k}");
+            }
+            assert!(n > 2000);
+        }
+        /// Literal pins of IK plans (computed by the e91e408 code), so a change to the shared
+        /// helpers (`delivery`, `tail_delivery`, `reserve_upper`) is caught too.
+        #[test]
+        fn ik_plan_pins() {
+            for (k, p, eps, lower, upper, threshold) in IK_PINS {
+                let plan = plan_with_policy(k, 2, PROFILE, 0, Some((p, Some(eps))), tv_override(), false).unwrap();
+                assert_eq!((plan.lower, plan.upper, plan.mix_threshold), (lower, upper, threshold), "k {k} p {p} eps {eps}");
+            }
+        }
+        #[rustfmt::skip]
+        const IK_PINS: [(u32, f64, f64, u32, u32, u64); 30] = [
+            (2, 0.001, 0.002, 0, 0, 0),
+            (2, 0.001, 2e-7, 1, 2, 17239124315844468736),
+            (2, 0.01, 0.002, 0, 1, 16845052490531637248),
+            (2, 0.01, 2e-7, 2, 3, 17739063656179064832),
+            (2, 0.1, 0.002, 2, 3, 9678847199168729088),
+            (2, 0.1, 2e-7, 6, 7, 15087614751791476736),
+            (8, 0.001, 0.002, 0, 1, 13881285803761182720),
+            (8, 0.001, 2e-7, 1, 2, 18405097253987469312),
+            (8, 0.01, 0.002, 1, 2, 7972755494824045568),
+            (8, 0.01, 2e-7, 3, 4, 17687667816269156352),
+            (8, 0.1, 0.002, 4, 5, 12603406957485068288),
+            (8, 0.1, 2e-7, 9, 10, 17622771938367694848),
+            (230, 0.001, 0.002, 1, 2, 18212289617394634752),
+            (230, 0.001, 2e-7, 4, 5, 18365122494653257728),
+            (230, 0.01, 0.002, 7, 8, 7815569729902420992),
+            (230, 0.01, 2e-7, 13, 14, 2994486038978237440),
+            (230, 0.1, 0.002, 41, 42, 15576834781992122368),
+            (230, 0.1, 2e-7, 56, 57, 16712785526674892800),
+            (1834, 0.001, 0.002, 6, 7, 7251303222112370688),
+            (1834, 0.001, 2e-7, 11, 12, 14084327069133379584),
+            (1834, 0.01, 0.002, 31, 32, 12832406527328497664),
+            (1834, 0.01, 2e-7, 43, 44, 16039637918567309312),
+            (1834, 0.1, 0.002, 248, 249, 901602313581877888),
+            (1834, 0.1, 2e-7, 284, 285, 9649303043579115520),
+            (25000, 0.001, 0.002, 40, 41, 1722902880008586496),
+            (25000, 0.001, 2e-7, 53, 54, 14461590813227253760),
+            (25000, 0.01, 0.002, 299, 300, 4075596450567973888),
+            (25000, 0.01, 2e-7, 337, 338, 1472377177443031296),
+            (25000, 0.1, 0.002, 2938, 2939, 12139463905988055040),
+            (25000, 0.1, 2e-7, 3063, 3064, 16470733097160929280),
+        ];
+        #[test]
+        fn ln_det_matches_ln() {
+            for x in [1e-300, 1e-20, 2e-6, 0.002, 0.3, 0.5, 0.7071, 1., 1.5, 2., 10., 1e10, 5e-324, 2.2e-308] {
+                let (a, b) = (ln_det(x), x.ln());
+                assert!((a - b).abs() <= 1e-12 * b.abs().max(1.), "{x}: {a} vs {b}");
+            }
+        }
+        fn pq_grid_k() -> Vec<u32> {
+            let mut ks: Vec<u32> = (2..=64).collect();
+            let mut x = 64f64;
+            while x < 60000. {
+                x *= 1.09;
+                ks.push((x as u32).min(60000));
+            }
+            ks.extend([230, 1834, 25000, 32000, 32001, 58254, 60000]);
+            ks.sort();
+            ks.dedup();
+            ks
+        }
+        /// Difference between the PQ fast plan and the full-sum plan over a (k, p, ε) grid.
+        /// Returns rows (p, cases, upper diffs, max |Δupper|, threshold diffs, max rel Δw, proactive diffs/draws).
+        fn pq_diff(ks: &[u32], ps: &[f64], epses: &[f64], draws: u64) -> Vec<(f64, u64, u64, u32, u64, f64, u64, u64)> {
+            let mut rows = Vec::new();
+            for &p in ps {
+                let mut row = (p, 0u64, 0u64, 0u32, 0u64, 0f64, 0u64, 0u64);
+                for &k in ks {
+                    for &eps in epses {
+                        let new = plan_with_policy(k, 2, PROFILE, 0, Some((p, Some(eps))), tv_override(), true).unwrap();
+                        let old = full_sum_plan(k, 0, p, eps, PQ_MAX_PLAN_K);
+                        row.1 += 1;
+                        if new.upper != old.upper {
+                            row.2 += 1;
+                            row.3 = row.3.max(new.upper.abs_diff(old.upper));
+                        }
+                        if new.mix_threshold != old.mix_threshold {
+                            row.4 += 1;
+                            let rel = (new.upper_probability - old.upper_probability).abs();
+                            row.5 = row.5.max(rel);
+                        }
+                        for i in 0..draws {
+                            let d = draw(i ^ (u64::from(k) << 32));
+                            let pick = |pl: &Plan| if pl.upper_probability == 1. || d < pl.mix_threshold { pl.upper } else { pl.lower };
+                            row.7 += 1;
+                            if pick(&new) != pick(&old) {
+                                row.6 += 1;
+                            }
+                        }
+                    }
+                }
+                rows.push(row);
+            }
+            rows
+        }
+        #[test]
+        fn pq_plan_matches_full_sum_up_to_rounding() {
+            let ks = [2, 3, 8, 64, 230, 1834, 9000, 25000];
+            // The secant search itself, also where plans use the full sum (k <= PQ_FULL_SUM_K).
+            for k in 1..=64 {
+                for p in [0.001, 0.005, 0.03, 0.1] {
+                    for eps in [0.002, 2e-4, 2e-7, 1e-12] {
+                        let full = full_sum_plan(k, 0, p, eps, PQ_MAX_PLAN_K);
+                        let (hi, ..) = pq_reserve(k, p, eps, PQ_MAX_PLAN_K).unwrap();
+                        assert!(hi.abs_diff(full.upper) <= 1, "k {k} p {p} eps {eps}: {hi} vs {}", full.upper);
+                    }
+                }
+            }
+            for r in pq_diff(&ks, &[0.001, 0.005, 0.03, 0.1], &[0.002, 2e-4, 2e-7], 16) {
+                assert!(r.3 <= 1 && r.2 * 20 <= r.1, "{r:?}");
+                assert!(r.5 < 1e-6, "{r:?}");
+            }
+        }
+        #[test]
+        #[ignore = "report: cargo test --release --lib plan_pq_tests::pq_diff_report -- --ignored --nocapture"]
+        fn pq_diff_report() {
+            let ks = pq_grid_k();
+            let ps = [0.001, 0.0015, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.07, 0.1];
+            let epses = [0.002, 0.002 * 0.32, 0.002 * 0.01, 2e-6, 2e-9];
+            println!("k values {} ({}..{}), eps {epses:?}, 64 draws per case", ks.len(), ks[0], ks[ks.len() - 1]);
+            println!("p | cases | upper differs | max |d upper| | threshold differs | max |d w| | proactive differs / draws");
+            for r in pq_diff(&ks, &ps, &epses, 64) {
+                println!("{} | {} | {} | {} | {} | {:.3e} | {} / {}", r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7);
+            }
+        }
+        #[test]
+        fn pq_unit_above_32000_gets_a_proactive_plan() {
+            let a = RiskAdmission { p_eff: 0.005, ..Default::default() };
+            let (unit, total) = (32u32 << 20, 100u32 << 20);
+            for k in [32001, 37450, 58254, 60000] {
+                let plan = plan_at_unit_admission(k, 2, PROFILE, draw(1), a, 0, unit, total, true).unwrap();
+                assert!(plan.lower > 0 && plan.proactive >= plan.lower, "k {k}: {plan:?}");
+                assert!(plan_at_unit_admission(k, 2, PROFILE, draw(1), a, 0, unit, total, false).is_err());
+            }
+            assert!(plan_at_unit_admission(60001, 2, PROFILE, draw(1), a, 0, unit, total, true).is_err());
+        }
+        #[test]
+        #[ignore = "bench: cargo test --release --lib plan_pq_tests::pq_plan_bench -- --ignored --nocapture"]
+        fn pq_plan_bench() {
+            use std::time::Instant;
+            let total = 100u32 << 20;
+            for p in [0.001, 0.005, 0.03, 0.1] {
+                let a = RiskAdmission { p_eff: p, ..Default::default() };
+                for (k, len) in [(2, 1000), (8, 4000), (16, 9000), (32, 18000), (64, 36000), (128, 72000), (230, 300_000), (1834, 2_600_000), (25000, 32 << 20), (60000, 32 << 20)] {
+                    let len = len as u32;
+                    let reps = if k >= 25000 { 20 } else { 200 };
+                    let t = Instant::now();
+                    let mut x = 0u64;
+                    for i in 0..reps {
+                        x += plan_at_unit_admission(k, 2, PROFILE, i, a, 0, len, total, true).unwrap().proactive as u64;
+                    }
+                    let new = t.elapsed().as_secs_f64() / reps as f64 * 1e6;
+                    let loss = unit_loss(PROFILE, Some((p, Some(0.002))), 0, len, total, tv_override()).unwrap();
+                    let t = Instant::now();
+                    for i in 0..reps {
+                        let max = if k > MAX_PLAN_K { MAX_TAIL_PLAN_K } else { MAX_PLAN_K };
+                        x += old_plan(k, 2, PROFILE, i, Some(loss), tv_override(), max).unwrap().proactive as u64;
+                    }
+                    let old = t.elapsed().as_secs_f64() / reps as f64 * 1e6;
+                    let ikt = Instant::now();
+                    if k <= MAX_PLAN_K {
+                        for i in 0..reps {
+                            x += plan_at_unit_admission(k, 2, PROFILE, i, a, 0, len, total, false).unwrap().proactive as u64;
+                        }
+                    }
+                    let ik = ikt.elapsed().as_secs_f64() / reps as f64 * 1e6;
+                    println!("p {p} K {k}: old {old:.2} us, new PQ {new:.2} us, IK now {ik:.2} us ({x})");
+                }
+            }
+        }
     }
 }
