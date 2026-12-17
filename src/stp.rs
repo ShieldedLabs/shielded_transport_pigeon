@@ -6944,6 +6944,8 @@ pub struct ConnectionStateConnected {
     target_state: crate::target_validation::RiskState,
     /// The current delivery window saw the sender limited (`note_risk_limited`): PQ risk ratchet input.
     risk_window_limited: bool,
+    /// PQ risk input: the data rate actually sent while backlogged.
+    risk_send: RiskSendRate,
     /// Directional transport keys. Always Some on a live association; None only while a
     /// handshake completion installs them (and in unit tests), and then nothing is sent or accepted.
     pub cipher: Option<ConnectionCipherTriplet>,
@@ -7056,10 +7058,9 @@ impl ConnectionStateConnected {
     pub(crate) fn data_active(&self, unsent: bool) -> bool {
         unsent || self.packets_waiting_ack_tail < self.application_send_frontier
     }
-    /// Marks the current delivery window limited (application-limited, held by the pump-wide cap, in an
-    /// outage, or not data-active): its sample does not count for the PQ risk anchor ratchet.
+    /// Marks the current delivery window limited (application-limited, in an outage, or not data-active): its sample does not count for the PQ risk anchor ratchet.
     fn note_risk_limited(&mut self, data_active: bool) {
-        if !data_active || self.is_app_limited || self.out_share.held || self.outage.since_ns.is_some() {
+        if !data_active || self.is_app_limited || self.outage.since_ns.is_some() {
             self.risk_window_limited = true;
         }
     }
@@ -7220,6 +7221,7 @@ pub fn new_connection_state_connected(
 ) -> ConnectionState {
     ConnectionState::Connected(ConnectionStateConnected {
         risk_window_limited: true,
+        risk_send: RiskSendRate::default(),
         target_state: Default::default(),
         cipher,
         pq_migration: None,
@@ -13534,8 +13536,15 @@ pub(crate) fn new_reference_pump_with_options(
                                         if state.delay_quiets_risk(current_time_now_ns) {
                                             0
                                         } else {
-                                            allowed_bandwidth_upps
-                                                .min(state.gate.plan_upps.unwrap_or(u64::MAX))
+                                            let rate = allowed_bandwidth_upps
+                                                .min(state.gate.plan_upps.unwrap_or(u64::MAX));
+                                            // PQ: headroom the backlogged sender never uses is not probing;
+                                            // the risk ratio reads the rate it actually sends at.
+                                            if state.magic1 == CONNECT_MAGIC1_PQ3 {
+                                                rate.min(state.risk_send.rate(current_time_now_ns).unwrap_or(u64::MAX))
+                                            } else {
+                                                rate
+                                            }
                                         },
                                         state.congestion_event_rate_upps,
                                         cubic_mode,
@@ -14677,6 +14686,9 @@ fn commit_connected_send(
     state.packets_in_flight += 1;
     state.stats.packets_sent += 1;
     state.stats.bytes_sent += len as u64;
+    let srtt = if state.RTT_mean == u16::MAX { 0 } else { state.RTT_mean as u64 * 100_000 };
+    let limited = state.is_app_limited || state.outage.since_ns.is_some();
+    state.risk_send.sent(sent, srtt, limited);
     if !buf.target_copy_pending() || state.deferred_tu.is_some_and(|tu| tu >= state.current_tu) {
         if let Some(tu) = state.deferred_tu.take() {
             state.apply_effective_tu(tu, sent);
@@ -14696,6 +14708,7 @@ fn update_app_limit(state: &mut ConnectionStateConnected, now_ns: u64, has_data:
         state.delivery_growth.app_limited_since_ns = now_ns;
         state.is_app_limited = true;
         state.risk_window_limited = true;
+        state.risk_send.limited = true;
     } else if has_data && state.is_app_limited {
         let quiet_start = state.delivery_growth.app_limited_since_ns;
         state.delivery_growth.resume_after_quiet(now_ns, now_ns.saturating_sub(quiet_start), state.RTT_mean as u64 * 100_000);
@@ -15077,6 +15090,43 @@ fn drain_accepted_cc_events(state: &mut ConnectionStateConnected, buf: &mut Send
 fn accept_cc_event(state: &mut ConnectionStateConnected, buf: &mut SendQueues, e: AcceptedCcEvent) {
     push_accepted_cc_event(state, e);
     drain_accepted_cc_events(state, buf);
+}
+/// The data rate a PQ sender actually sends at, measured over windows of at least one smoothed RTT so a
+/// pacing burst does not spike it (PROTOCOL.md, "Design loss and risk"). Only a window in which the sender
+/// stayed backlogged (never application-limited, no outage) counts: an idle sender's rate says nothing about
+/// the rate its next message is sent at, so `rate` is `None` and the risk ratio keeps the allowed rate.
+#[derive(Debug, Default, Clone, Copy)]
+struct RiskSendRate {
+    start_ns: u64,
+    packets: u64,
+    limited: bool,
+    srtt_ns: u64,
+    /// The last closed window's rate (congestion-controller unit), with its end.
+    last: Option<(u64, u64)>,
+}
+impl RiskSendRate {
+    fn sent(&mut self, now: u64, srtt_ns: u64, limited: bool) {
+        self.srtt_ns = srtt_ns;
+        if self.start_ns == 0 {
+            *self = RiskSendRate { start_ns: now.max(1), srtt_ns, limited, ..*self };
+        }
+        let span = now.saturating_sub(self.start_ns);
+        if srtt_ns != 0 && span >= srtt_ns {
+            self.last = (!self.limited && !limited)
+                .then(|| (rate_mul_div(self.packets, 1_000_000_000_000_000, span), now));
+            self.start_ns = now.max(1);
+            self.packets = 0;
+            self.limited = false;
+        }
+        self.packets += 1;
+        self.limited |= limited;
+    }
+    /// The backlogged send rate, if the last window closed within two smoothed RTTs and the sender has
+    /// not been limited since; `None` otherwise.
+    fn rate(&self, now: u64) -> Option<u64> {
+        let (rate, end) = self.last?;
+        (!self.limited && now.saturating_sub(end) <= 2 * self.srtt_ns.max(1)).then_some(rate)
+    }
 }
 fn push_accepted_cc_event(state: &mut ConnectionStateConnected, e: AcceptedCcEvent) {
     // Any accepted congestion event resets the PQ risk anchor ratchet to the new anchor.
