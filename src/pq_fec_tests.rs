@@ -120,7 +120,7 @@ fn pq_symbol_loss_for_tu() {
     assert_eq!(tu(1280), 1);
     assert_eq!(tu(649), 1);
     assert_eq!(tu(512), 2);
-    assert_eq!(tu(175), 5);
+    assert_eq!(tu(175), 4);
     // n = 1: the loss the repair planner sees is exactly the measured packet loss.
     for p in [0.0, 0.001, 0.05, 0.3] {
         assert_eq!(crate::fec_pq::symbol_loss(p, tu(1280)), p);
@@ -231,31 +231,39 @@ fn pq_sender_piece_trains() {
     assert!(firsts > 30 && gaps > 0);
     assert_eq!(sq.piece_trains_abandoned, 1);
     assert_eq!(lost, 3, "the three scheduled pieces were sent and dropped");
-    // n = 5 at TU 175: a missing first piece leaves 4 continuations held, a missing third piece leaves pieces
-    // 0, 1, 3, 4 held (3 and 4 wait on the missing predecessor), a missing last piece leaves 4 held.
-    assert_eq!(held_of_lost, [4, 4, 4], "pieces of the damaged trains are held, never completed");
+    // n = 4 at TU 175 (S = 576): a missing first piece leaves 3 continuations held, a missing third piece leaves
+    // pieces 0, 1, 3 held (3 waits on the missing predecessor), a missing last piece leaves 3 held.
+    assert_eq!(held_of_lost, [3, 3, 3], "pieces of the damaged trains are held, never completed");
     assert!(done, "the symbols sent decode the message");
     let mut out = vec![0u8; message.len()];
     assert!(dec.unwrap().recover_into(&mut out));
     assert_eq!(out, message);
 }
 
-/// Piece trains at the pqIK3 initial TU 448: a 576-byte symbol travels as 2 pieces (5 at TU 175). The assembler
-/// joins every whole train; a train missing its first or its last piece holds the other piece and never completes;
-/// the joined symbols decode the message.
+/// Piece trains at the pqIK3 initial TU 448 (payload 426): a symbol frame cannot fit one datagram, so S is the largest
+/// multiple of 64 that fits the fewest datagrams able to carry 576 bytes: 2 pieces, S = 768 (406 + 425 bytes of room,
+/// rounded down). Piece 0 fills its datagram (406 symbol bytes); the continuation carries the other 362. The
+/// assembler joins every whole train; a train missing its first or its last piece holds the other piece and never
+/// completes; the joined symbols, decoded with the S their frames carry, decode the message.
 #[test]
 fn pq_piece_trains_at_the_handshake_tu() {
-    use crate::fec_pq::{piece_kind, PieceAssembler, PieceInput, PieceKind};
+    use crate::fec_pq::{piece_kind, piece_plan, piece_range, symbol_for_payload, symbol_from_code, PieceAssembler, PieceInput, PieceKind};
     let payload_len = 448 - 22;
+    // A single-unit message: kind-4 frames (20-byte header). Segmented messages (29-byte header) split the same way.
+    assert_eq!(symbol_for_payload(payload_len, STP_PQ_FEC_HEADER_SIZE), Some((768, 2)));
     assert_eq!(pq_pieces_per_symbol(payload_len), 2);
+    let first_room = payload_len - STP_PQ_FEC_HEADER_SIZE;
+    assert_eq!(piece_plan(768, first_room, payload_len - 1), Some((2, first_room)));
+    assert_eq!(piece_range(2, first_room, 768, 1), (406, 362), "piece 0 is longer than the continuation");
     let message: Vec<u8> = (0..64_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+    let k = message.len().div_ceil(768);
     let mut sq = SendQueues::new(1, (1_000_000, 64 << 20, 64 << 20)).with_magic1(CONNECT_MAGIC1_PQ3);
     sq.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
     assert!(sq.submit_messages(0, vec![message.clone()]).is_empty());
     let mut rx = PieceAssembler::default();
     let mut dec: Option<crate::fec_pq::Decoder> = None;
     let (mut firsts, mut conts, mut joined, mut held, mut pos) = (0u32, 0u32, 0u32, 0u32, 0usize);
-    let mut done = false;
+    let (mut added, mut done) = (0usize, false);
     for seq in 1..20_000u64 {
         sq.fec_prepare_packet(seq);
         let mut payload = vec![0u8; payload_len];
@@ -265,12 +273,14 @@ fn pq_piece_trains_at_the_handshake_tu() {
         }
         match piece_kind(payload[0]) {
             Some(PieceKind::First { n, .. }) => {
-                assert_eq!(n, 2, "a 576-byte symbol is 2 pieces at TU 448");
+                assert_eq!(n, 2, "a 768-byte symbol is 2 pieces at TU 448");
+                assert_eq!(used, payload_len, "piece 0 fills its datagram");
                 firsts += 1;
                 pos = 0;
             }
             Some(PieceKind::Continuation { gap }) => {
                 assert_eq!(gap, 1);
+                assert!(used >= 1 + 362, "continuation used {used}");
                 conts += 1;
                 pos += 1;
             }
@@ -296,16 +306,22 @@ fn pq_piece_trains_at_the_handshake_tu() {
         assert_eq!(frame[0], 4);
         let id = u32::from_le_bytes(frame[11..15].try_into().unwrap());
         let len = u32::from_le_bytes(frame[15..19].try_into().unwrap()) as usize;
+        let s = symbol_from_code(frame[19]).expect("valid s_code");
+        assert_eq!(s, 768, "the frame carries the actual S");
         let flen = u16::from_le_bytes(frame[1..3].try_into().unwrap()) as usize + 3;
-        let d = dec.get_or_insert_with(|| crate::fec_pq::Decoder::new(len, MIN_SYMBOL).unwrap());
+        assert_eq!(flen - STP_PQ_FEC_HEADER_SIZE, crate::fec_pq::Decoder::block_len(len, s, id), "joined frame of id {id}");
+        let d = dec.get_or_insert_with(|| crate::fec_pq::Decoder::new(len, s).unwrap());
         let _ = d.add(id, &frame[STP_PQ_FEC_HEADER_SIZE..flen]);
+        added += 1;
         if d.is_done() {
             done = true;
             break;
         }
     }
-    eprintln!("TU 448: {firsts} first pieces, {conts} continuations, {joined} joined, {held} held");
-    assert!(firsts > 100 && conts + 1 >= firsts);
+    eprintln!("TU 448: K {k}, {added} symbols added, {firsts} first pieces, {conts} continuations, {joined} joined, {held} held");
+    assert!(firsts as usize >= k && conts + 1 >= firsts);
+    // A short last source block (64,000 - 83 * 768 = 256 bytes) fits one datagram and travels whole.
+    assert!(added >= k && added - joined as usize <= 2, "added {added} joined {joined} K {k}");
     // Every whole train holds its first piece then completes on the continuation; train 7 holds its first
     // piece forever, train 4's lone continuation is dropped or held.
     assert!(held >= joined + 1 && held <= joined + 2, "held {held} joined {joined}");
@@ -313,4 +329,50 @@ fn pq_piece_trains_at_the_handshake_tu() {
     let mut out = vec![0u8; message.len()];
     assert!(dec.unwrap().recover_into(&mut out));
     assert_eq!(out, message);
+}
+
+/// The first unit of a segmented PQ message is copied into its own buffer in steps from the encode service, never in
+/// one 32 MiB copy on the send path: the send path returns nothing until the copy is done, every call stays short,
+/// and the unit then starts from the finished prefetch (a hit) and sends the message's bytes.
+#[test]
+fn pq_first_unit_copies_in_steps() {
+    let payload_len = 1452 - 22;
+    let message: Vec<u8> = (0..UNIT_CAP + 5000).map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3]).collect();
+    let mut sq = SendQueues::new(1, (1_000_000, 256 << 20, 256 << 20)).with_magic1(CONNECT_MAGIC1_PQ3);
+    sq.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+    assert!(sq.submit_messages(0, vec![message.clone()]).is_empty());
+    let (mut waits, mut max_fill, mut max_service) = (0u32, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut first = None;
+    for seq in 1..10_000u64 {
+        let t = std::time::Instant::now();
+        sq.queues[0].fec_encode_service(crate::wirehair::EncodeBudget::until(t + std::time::Duration::from_micros(200)));
+        max_service = max_service.max(t.elapsed());
+        sq.fec_prepare_packet(seq);
+        let mut payload = vec![0u8; payload_len];
+        let t = std::time::Instant::now();
+        let used = sq.fill_packet_with_dup(&mut payload, true);
+        max_fill = max_fill.max(t.elapsed());
+        if used == 0 {
+            // Waiting: the unit's prefetch is still copying, and holds only part of it.
+            let p = sq.queues[0].segmented_send.as_ref().unwrap().prefetch.as_ref().unwrap();
+            assert!(matches!(&p.state, PrefetchState::Copying(v) if v.len() < UNIT_CAP), "seq {seq}");
+            waits += 1;
+            continue;
+        }
+        first = Some(payload[..used].to_vec());
+        break;
+    }
+    let q = &sq.queues[0];
+    eprintln!("waits {waits} longest fill {max_fill:?} longest service {max_service:?} hits {} misses {}", q.fec_prefetch_hits, q.fec_prefetch_misses);
+    assert!(waits > 0, "the first unit started without waiting for its copy");
+    assert_eq!((q.fec_prefetch_hits, q.fec_prefetch_misses), (1, 0));
+    let f = q.fec_send_slot.as_ref().expect("the first unit started");
+    assert_eq!(f.message.len(), UNIT_CAP);
+    assert!(f.message[..] == message[..UNIT_CAP]);
+    let first = first.unwrap();
+    // The first datagram carries source block 0: the message's first bytes.
+    let s = f.block_bytes;
+    assert!(first.windows(64).any(|w| w == &message[..64]), "S {s}");
+    // No timing assertion (shared machines). The call that starts the unit still runs the unit's target plan
+    // (plan_at_unit_admission, about 1 ms at K = 25,000), not a copy.
 }
