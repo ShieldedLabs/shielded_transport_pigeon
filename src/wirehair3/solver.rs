@@ -425,7 +425,7 @@ impl PlanJob {
                     ws.row_hot.clear();
                     ws.row_hot.reserve(m_rows);
                     ws.col_off.clear();
-                    ws.col_off.resize(n + 1, 0);
+                    ws.col_off.resize(n + 2, 0);
                     self.enter(ws, PH_ROWS, Some("Row"));
                 }
                 // ---- Row CSR: packet rows then LDPC rows.
@@ -437,20 +437,28 @@ impl PlanJob {
                     if !super::prf::sample_support_batch(pm, &g.keys, Some(&ids[lo..hi]), 0, hi - lo, &mut ws.tmp_cols) {
                         return Some(Err(SolveError::BadSeed));
                     }
-                    // Row lists, column counts and peel row state in one pass.
+                    // Row lists, column counts and peel row state in one pass. Branch-free:
+                    // sentinels sit at the end of a row, are written past the row's end
+                    // (overwritten by the next row) and counted in the dummy col_off[n + 1].
+                    let mut len = ws.row_cols.len();
+                    ws.row_cols.resize(len + (hi - lo) * sd, 0);
+                    let rc = &mut ws.row_cols[..];
+                    let co = &mut ws.col_off[..];
                     for i in 0..hi - lo {
                         let (mut deg, mut x) = (0u32, 0u32);
-                        for &c in &ws.tmp_cols[i * sd..(i + 1) * sd] {
-                            if c != super::prf::SENTINEL16 {
-                                ws.row_cols.push(c as u32);
-                                ws.col_off[c as usize + 1] += 1;
-                                deg += 1;
-                                x ^= c as u32;
-                            }
+                        for (t, &c) in ws.tmp_cols[i * sd..(i + 1) * sd].iter().enumerate() {
+                            let ok = (c != super::prf::SENTINEL16) as u32;
+                            let c = (c as usize).min(n);
+                            rc[len + t] = c as u32;
+                            co[c + 1] += 1;
+                            deg += ok;
+                            x ^= c as u32 & ok.wrapping_neg();
                         }
+                        len += deg as usize;
                         ws.row_hot.push(deg << 16 | x);
-                        ws.row_off.push(ws.row_cols.len() as u32);
+                        ws.row_off.push(len as u32);
                     }
+                    ws.row_cols.truncate(len);
                     self.i = hi;
                     if hi == mrx {
                         self.enter(ws, PH_PRE_ROWS, None);

@@ -445,3 +445,21 @@ fn plan_loop() {
         std::hint::black_box(EncoderPlan::new(desc).unwrap());
     }
 }
+
+/// Support sampling alone (row ids 0..K), best of 5.
+#[test]
+#[ignore]
+fn support_speed() {
+    let k: u32 = std::env::var("WH3_BENCH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(60000);
+    let desc = Descriptor::new(k as u64 * 1216, 1216, 3).unwrap();
+    let g = super::build_graph(&desc).unwrap();
+    let sd = g.pm.rule.max_supp_deg as usize;
+    let mut out = vec![0u16; k as usize * sd];
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t = Instant::now();
+        assert!(super::prf::sample_support_batch(&g.pm, &g.keys, None, 0, k as usize, &mut out));
+        best = best.min(t.elapsed().as_secs_f64() * 1e3);
+    }
+    println!("K={k}: sample_support_batch {best:.3} ms");
+}
