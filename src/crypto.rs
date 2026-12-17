@@ -46,12 +46,91 @@ pub(crate) mod chacha20 {
         state[b] = state[b].rotate_left(7);
     }
 }
+/// ChaCha20-Poly1305 (RFC 8439) with the Noise nonce layout, the one AEAD STP
+/// uses: every data packet of both magics, the Noise IK and pqIK3 handshakes
+/// and REKEY. It is ring's implementation: BoringSSL's fused ChaCha20-Poly1305
+/// assembly, NEON on aarch64 and SSE4.1 or AVX2+BMI2 on x86_64 (chosen at run
+/// time), with separate ChaCha20 and Poly1305 code elsewhere. ring compares tags with `CRYPTO_memcmp` and
+/// zeroes the buffer when a tag does not verify, so no plaintext is released.
+/// Byte-identical to `chacha20poly1305` 0.10.1, which the tests check
+/// (the `aead_tests` module, src/crypto_aead_tests.rs).
+pub(crate) mod aead {
+    use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey};
+
+    pub(crate) const KEYLEN: usize = 32;
+    pub(crate) const TAGLEN: usize = 16;
+
+    /// The 96-bit nonce is 32 zero bits then the little-endian counter
+    /// (Noise §12.3).
+    fn nonce(n: u64) -> [u8; 12] {
+        let mut bytes = [0; 12];
+        bytes[4..].copy_from_slice(&n.to_le_bytes());
+        bytes
+    }
+
+    fn key(k: &[u8; KEYLEN]) -> LessSafeKey {
+        LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, k).expect("32-byte key"))
+    }
+
+    /// Encrypts `in_out` in place and returns the detached tag.
+    pub(crate) fn seal(k: &[u8; KEYLEN], n: u64, ad: &[u8], in_out: &mut [u8]) -> [u8; TAGLEN] {
+        seal_with_nonce(k, nonce(n), ad, in_out)
+    }
+
+    /// Verifies `tag` over `ad` and the ciphertext in `in_out` and decrypts
+    /// it in place. On failure `in_out` is zeroed.
+    pub(crate) fn open(
+        k: &[u8; KEYLEN],
+        n: u64,
+        ad: &[u8],
+        in_out: &mut [u8],
+        tag: &[u8; TAGLEN],
+    ) -> Result<(), ()> {
+        open_with_nonce(k, nonce(n), ad, in_out, tag)
+    }
+
+    /// `seal` with a raw 96-bit RFC 8439 nonce.
+    pub(crate) fn seal_with_nonce(
+        k: &[u8; KEYLEN],
+        nonce: [u8; 12],
+        ad: &[u8],
+        in_out: &mut [u8],
+    ) -> [u8; TAGLEN] {
+        let tag = key(k)
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(ad), in_out)
+            .expect("messages are far below the ChaCha20-Poly1305 length limit");
+        tag.as_ref().try_into().unwrap()
+    }
+
+    /// `open` with a raw 96-bit RFC 8439 nonce.
+    pub(crate) fn open_with_nonce(
+        k: &[u8; KEYLEN],
+        nonce: [u8; 12],
+        ad: &[u8],
+        in_out: &mut [u8],
+        tag: &[u8; TAGLEN],
+    ) -> Result<(), ()> {
+        key(k)
+            .open_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(ad),
+                Tag::from(*tag),
+                in_out,
+                0..,
+            )
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+}
+#[cfg(test)]
+#[path = "crypto_aead_tests.rs"]
+mod aead_tests;
 pub mod noise {
     //! `Noise_IK_25519_ChaChaPoly_BLAKE2b`, the one Noise protocol STP speaks.
     //!
     //! Only the Noise protocol glue lives here. X25519, ChaCha20-Poly1305 and
-    //! BLAKE2b come from the `curve25519-dalek`, `chacha20poly1305` and `blake2`
-    //! crates. Section numbers (§) refer to the Noise Protocol Framework,
+    //! BLAKE2b come from `curve25519-dalek`, `ring` (through `crate::crypto::aead`)
+    //! and `blake2`. Section numbers (§) refer to the Noise Protocol Framework,
     //! revision 34.
     //!
     //! ```text
@@ -76,7 +155,6 @@ pub mod noise {
     //! temporaries are outside that guarantee.
 
     use blake2::{Blake2b512, Digest};
-    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
     use curve25519_dalek::montgomery::MontgomeryPoint;
     use zeroize::{Zeroize, Zeroizing};
 
@@ -297,20 +375,11 @@ pub mod noise {
             Self(Secret::zeroed())
         }
 
-        /// The 96-bit nonce is 32 zero bits then the little-endian counter (§12.3).
-        fn nonce(n: u64) -> chacha20poly1305::Nonce {
-            let mut bytes = [0; 12];
-            bytes[4..].copy_from_slice(&n.to_le_bytes());
-            bytes.into()
-        }
-
         /// ENCRYPT(k, n, ad, plaintext) (§4.2): writes ciphertext then tag to
         /// `out` and returns their length. Panics if `out` is too short.
         fn encrypt(&self, n: u64, ad: &[u8], plaintext: &[u8], out: &mut [u8]) -> usize {
             out[..plaintext.len()].copy_from_slice(plaintext);
-            let tag = ChaCha20Poly1305::new((&*self.0).into())
-                .encrypt_in_place_detached(&Self::nonce(n), ad, &mut out[..plaintext.len()])
-                .unwrap();
+            let tag = super::aead::seal(&self.0, n, ad, &mut out[..plaintext.len()]);
             out[plaintext.len()..][..TAGLEN].copy_from_slice(&tag);
             plaintext.len() + TAGLEN
         }
@@ -318,7 +387,9 @@ pub mod noise {
         /// DECRYPT(k, n, ad, ciphertext) (§4.2): writes the plaintext to `out`
         /// and returns its length. The caller has checked both lengths.
         ///
-        /// On an authentication failure `out` holds a copy of the ciphertext.
+        /// On an authentication failure `out` holds a copy of the ciphertext
+        /// (as with Snow); the AEAD zeroes its output before that copy, so no
+        /// plaintext is released.
         fn decrypt(
             &self,
             n: u64,
@@ -327,15 +398,12 @@ pub mod noise {
             out: &mut [u8],
         ) -> Result<usize, Error> {
             let len = ciphertext.len() - TAGLEN;
-            out[..len].copy_from_slice(&ciphertext[..len]);
-            ChaCha20Poly1305::new((&*self.0).into())
-                .decrypt_in_place_detached(
-                    &Self::nonce(n),
-                    ad,
-                    &mut out[..len],
-                    ciphertext[len..].into(),
-                )
-                .map_err(|_| Error::Decrypt)?;
+            let (body, tag) = ciphertext.split_at(len);
+            out[..len].copy_from_slice(body);
+            if super::aead::open(&self.0, n, ad, &mut out[..len], tag.try_into().unwrap()).is_err() {
+                out[..len].copy_from_slice(body);
+                return Err(Error::Decrypt);
+            }
             Ok(len)
         }
 
