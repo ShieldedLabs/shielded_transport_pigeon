@@ -119,6 +119,137 @@ fn at_tu(tu: u64, cfg: RelayCfg, loss: Loss, sizes: &[usize]) -> Loss {
     }
     loss
 }
+/// pqIK3 handshake datagrams are all 448 bytes in both directions (PROTOCOL.md, "Selectors and reply prefixes").
+const PQ_HANDSHAKE_TU: u64 = 448;
+
+/// Waits for the receiver's (responder's) Connected and returns its key for the initiator.
+fn rx_connected(pair: &mut Pair) -> ConnectionKey {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        while let Some(ev) = pair.rx.try_recv() {
+            if let Event::Connected { peer, .. } = ev {
+                return peer;
+            }
+        }
+        assert!(Instant::now() < deadline, "responder connect timeout");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+fn rx_send(pair: &mut Pair, to: ConnectionKey, data: Vec<u8>) {
+    let mut m = data;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pair.rx.try_send(to, 0, Dscp::BestEffort, &mut m) {
+        assert!(Instant::now() < deadline, "send admission timeout");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+fn tx_recv(pair: &mut Pair, timeout: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        while let Some(ev) = pair.tx.try_recv() {
+            match ev {
+                Event::Message { data, .. } => return data,
+                Event::Disconnected { .. } => panic!("initiator disconnected"),
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < deadline, "receive timeout");
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// A pqIK3 connection starts at the 448-byte handshake size (Noise IK starts at 175: min_tu.rs), still tries 1204
+/// first and 1452 next, and ends at a normal TU on a 1500-byte path.
+#[test]
+fn pq_starts_at_the_handshake_tu_then_tries_1204_then_1452() {
+    let cfg = RelayCfg { rate_bps: 0.0, delay_ns: 20_000_000, queue_bytes: 0 };
+    let mut pair = Pair::new(cfg, 1500, 4 << 20);
+    pair.wait_connected();
+    let tu_at_connect = pair.tx_stats().udp_payload_tu;
+    let large = message(1 << 20, 2);
+    pair.send(large.clone());
+    assert_eq!(pair.recv_data(Duration::from_secs(30)), large);
+    std::thread::sleep(Duration::from_millis(300));
+    let tu_end = pair.tx_stats().udp_payload_tu;
+    let out = pair.finish();
+    let sizes: Vec<u32> = out.fwd.iter().map(|r| r.1).collect();
+    let first_big = sizes.iter().position(|&s| s >= STARTUP_TU);
+    let first_prompt = sizes.iter().position(|&s| s > STARTUP_TU);
+    eprintln!("tu at connect {tu_at_connect}, at end {tu_end}; first sizes {:?}", &sizes[..sizes.len().min(40)]);
+    // The 40 ms RTT keeps the 1204 trial unanswered when the stats are read.
+    assert_eq!(tu_at_connect, PQ_HANDSHAKE_TU, "a pqIK3 connection starts at the handshake TU");
+    let (b, p) = (first_big.expect("no 1204 trial"), first_prompt.expect("no 1452 step"));
+    assert_eq!(sizes[b], STARTUP_TU, "the first trial is 1204");
+    assert_eq!(sizes[p], PROMPT_TU, "the next step is 1452");
+    assert!(b < p);
+    assert!(tu_end >= PROMPT_TU as u64 && tu_end <= 1452, "tu {tu_end}");
+}
+
+/// Path clamped at 512 from the start: the 448-byte handshake passes, the 1204 trial fails. Both directions send
+/// data at 448 at once: the only datagrams between 175 and 448 bytes are small reachability probes (175; ACKs are
+/// 174), while 20 KB at TU 175 would take over 150 of them. The TU then climbs towards the clamp.
+#[test]
+fn pq_clamped_512_sends_at_the_handshake_tu_both_ways() {
+    let mut pair = Pair::new(LOSSLESS, 512 + WIRE_OVERHEAD, 4 << 20);
+    pair.wait_connected();
+    let server = rx_connected(&mut pair);
+    let up = message(20_000, 1);
+    let down = message(20_000, 2);
+    pair.send(up.clone());
+    rx_send(&mut pair, server, down.clone());
+    assert_eq!(pair.recv_data(Duration::from_secs(20)), up);
+    assert_eq!(tx_recv(&mut pair, Duration::from_secs(20)), down);
+    let tu = pair.tx_stats().udp_payload_tu;
+    let out = pair.finish();
+    let small_up = out.fwd.iter().filter(|r| r.2 == 0 && (MIN_TU as u32..PQ_HANDSHAKE_TU as u32).contains(&r.1)).count();
+    let small_down = out.rev.iter().filter(|r| (MIN_TU as u32..PQ_HANDSHAKE_TU as u32).contains(&r.1)).count();
+    let over = out.fwd.iter().filter(|r| r.2 == 2).map(|r| r.1).collect::<Vec<_>>();
+    eprintln!("tu {tu}; datagrams 175..448: up {small_up} down {small_down}; over the clamp {over:?}");
+    assert!(small_up <= 6 && small_down <= 6, "data below the handshake TU: up {small_up} down {small_down}");
+    assert!((PQ_HANDSHAKE_TU..=512).contains(&tu), "tu {tu}");
+}
+
+/// Path clamped at 512, then lowered below the handshake size right after connecting: data at 448 blackholes and
+/// recovery drops the TU to 175, where messages are delivered.
+#[test]
+fn pq_handshake_tu_recovers_to_the_minimum() {
+    let mut pair = Pair::new(LOSSLESS, 512 + WIRE_OVERHEAD, 4 << 20);
+    pair.wait_connected();
+    assert_eq!(pair.tx_stats().udp_payload_tu, PQ_HANDSHAKE_TU);
+    pair.relay.as_ref().unwrap().mtu.store(300 + WIRE_OVERHEAD, Ordering::Relaxed);
+    let m = message(64 << 10, 3);
+    pair.send(m.clone());
+    assert_eq!(pair.recv_data(Duration::from_secs(30)), m);
+    let tu = pair.tx_stats().udp_payload_tu;
+    let out = pair.finish();
+    eprintln!("tu {tu}; forward over the clamp {}", out.fwd.iter().filter(|r| r.2 == 2).count());
+    assert!(tu <= 300, "tu {tu} above the 300-byte path");
+}
+
+/// Path clamped at 300 from the start: the 448-byte handshake cannot pass, so the connection attempt fails.
+#[test]
+fn pq_clamped_300_handshake_fails() {
+    let mut pair = Pair::new(LOSSLESS, 300 + WIRE_OVERHEAD, 4 << 20);
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(60);
+    let reason = loop {
+        if let Some(ev) = pair.tx.try_recv() {
+            match ev {
+                Event::ConnectFailed { reason, .. } => break format!("{reason:?}"),
+                Event::Connected { .. } => panic!("connected through a 300-byte path"),
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < deadline, "no ConnectFailed");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let out = pair.finish();
+    let sizes: std::collections::BTreeSet<u32> = out.fwd.iter().map(|r| r.1).collect();
+    eprintln!("ConnectFailed {reason} after {:?}; forward sizes {sizes:?}, {} reverse", t0.elapsed(), out.rev.len());
+    assert!(out.fwd.iter().all(|r| r.1 == PQ_HANDSHAKE_TU as u32 && r.2 == 2));
+    assert!(out.rev.is_empty());
+}
+
 const SIZES: [usize; 6] = [1000, 3300, 20_000, 64 << 10, 200 << 10, 3 << 20];
 const LOSSLESS: RelayCfg = RelayCfg { rate_bps: 0.0, delay_ns: 5_000_000, queue_bytes: 0 };
 #[test]

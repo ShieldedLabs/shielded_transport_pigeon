@@ -491,7 +491,7 @@ Bytes 0..6 carry the packet id:
 | KeyFetchResponse fragment i, i = 0..7 | S → C | `sp[2] ff ff ff (0x40+i)` | 8 | 448 |
 | ClientHello fragment i, i = 0..29 | C → S | `magic1 + 2i` = `(0x89+2i) bb 1d 9a c1 50` | 30 | 448 |
 | ServerHello fragment i, i = 0..25 | S → C | `sp[2] ff ff ff i` | 26 | 448 |
-| First client message | C → S | ordinary connected header | 1 | 175 (initial TU) |
+| First client message | C → S | ordinary connected header | 1 | 448 (pqIK3 initial TU) |
 
 `sp` is the little-endian `sender_prefix` of the **responder's** `id` (bit zero
 clear). A receiver recognises the pqIK3 selector block by bytes 1..6 equal to
@@ -1649,10 +1649,11 @@ Invalid tags elicit neither ACKs nor frame allocation.
 
 The minimum TU is **175 bytes**: one byte more than the 174-byte encrypted ACK
 datagram (`6 + 152 + 16`), because packet class is told by size. It is the
-initial TU of every new connection, the floor recovery lowers to, and the size
-of the small reachability and outage probes. Its largest symbol header leaves
-`175 - 6 - 16 - 37 = 116` bytes, the minimum FEC symbol. At TU 1204 the sender
-width is 1145 bytes; a sender starts at TU 175 (width 116). Receiver
+initial TU of every new Noise IK connection, the floor recovery lowers to for
+both protocols, and the size of the small reachability and outage probes. Its
+largest symbol header leaves `175 - 6 - 16 - 37 = 116` bytes, the minimum FEC
+symbol. At TU 1204 the sender width is 1145 bytes; a Noise IK sender starts at
+TU 175 (width 116). Receiver
 source-block and memory admission bounds derive from the 116-byte minimum: a
 kind-6 extent is at least 117 bytes and the maximum 2 MiB unit has at most
 ceil(2 MiB/116) = 18079 source blocks.
@@ -1662,11 +1663,32 @@ and one 62-byte ServerHello per attempt. pqIK3 sends 448-byte datagrams: per
 copy, 30 for ClientHello (13440 bytes) and 26 for ServerHello (11648 bytes),
 three copies each per flight; KeyFetch is one 448-byte request and three copies
 of 8 response datagrams (10752 bytes). Its first client message is an ordinary
-175-byte packet.
+448-byte packet at the pqIK3 initial TU below.
 
 TU is directional and measured in **UDP payload bytes**, excluding UDP/IP
-headers. A sender starts at 175; there is no explicit MTU frame or negotiated
-common TU. All data receivers MUST accept valid STP packets independently of
+headers. A Noise IK sender starts at 175; there is no explicit MTU frame or
+negotiated common TU.
+
+**pqIK3 initial TU 448.** A pqIK3 sender starts at **448**, the size of every
+pqIK3 handshake datagram, because each side becomes Connected only after its
+own sending direction has carried 448-byte datagrams of this handshake:
+
+- The initiator becomes Connected on a complete ServerHello. The responder
+  sends ServerHello only for a complete ClientHello (30 × 448 bytes, C → S),
+  so C → S carries 448. The initiator's first packet is 448 bytes.
+- The responder becomes Connected on the initiator's first AEAD-valid packet,
+  which needs the complete ServerHello (26 × 448 bytes, S → C), so S → C
+  carries 448. Until then the responder sends no connected packets.
+
+This holds for a fresh connection, a parallel replacement and a self-migration
+alike: each is a complete pqIK3 handshake on the path it then uses. A local
+outgoing ceiling below 448 would bound it (the shipped ceiling is 9216).
+Nothing else changes: MIN_TU stays 175 for both protocols; the small
+reachability and outage probes are 175 bytes and alternate with the current
+TU; a failed probe leaves the current TU; recovery lowers to 175 and coarse
+search climbs from there; the 174-byte ACK and size-based packet class are
+unchanged. The startup trial below applies from 448 as from 175. At TU 448 a
+576-byte pqIK3 symbol travels as 2 pieces (5 at TU 175). All data receivers MUST accept valid STP packets independently of
 their own send TU. Receivers MUST accept non-ACK plaintext of 153 bytes
 (`175 - 22`) or more. Peers that implement the older 512-byte minimum (490-byte
 plaintext, 445-byte symbol) drop smaller packets, so both ends must implement
@@ -1846,7 +1868,8 @@ Default-on local size-recovery policy:
   preserve segmented root/offset, and never reopen a sealed root or mutate an
   existing unit's layout. Already-forgotten messages are not made reliable.
 - Startup trial and initial unit assessment (local sender policy; nothing
-  here is transmitted). A new connection starts at TU 175. Its first generic
+  here is transmitted). A new connection starts at TU 175 (pqIK3: 448, see
+  "Minimum TU and byte costs"). From any initial TU below 1204 its first generic
   larger-size trial is 1204, issued at the ordinary first-issuance deadline with
   no extra delay (startup state Candidate, then Issued when that attempt is
   issued). Only a fresh, accepted success of that exact 1204 attempt that is
@@ -1874,7 +1897,9 @@ Default-on local size-recovery policy:
   after ending. Local ceilings, failed-size bounds, outage/hold rules, and
   ordinary probe issuance/failure deadlines are unchanged.
   The guard neither waits for data nor creates an application-admission timer.
-  Data starts immediately at the mandatory initial TU 175. A terminal startup
+  Data starts immediately at the mandatory initial TU (175; pqIK3 448). pqIK3
+  unit selection does not use C at all (its units are 32 MiB, `S` 576), so the
+  guard and the eight-symbol cap act only on Noise IK. A terminal startup
   failure permits normal larger unit admission at the smaller effective TU;
   the eight-symbol cap MUST NOT remain indefinitely merely because the path
   cannot reach 1452.
@@ -2342,7 +2367,7 @@ literals.
 - After the existing association-confirmation gate, a sender MUST allow a
   one-time burst of **4 ordinary data packets**, each at the current TU, before
   a usable transport ACK RTT sample. This never authorizes pre-confirmation
-  application data and does not change the initial 175-byte TU. The allowance
+  application data and does not change the initial TU (175; pqIK3 448). The allowance
   is separate from ordinary byte-pacing credit: probes/ACKs neither consume it
   nor reduce it through maintenance debt, and spending it does not add pacing
   debt. Each packet still incurs its full network-byte, in-flight, loss and
