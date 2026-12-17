@@ -238,3 +238,158 @@ fn jobs_report() {
         );
     }
 }
+
+/// Packets for a pocket of `lost` consecutive systematic blocks starting at `at`,
+/// made up by `lost + extra` repairs: systematic first, then repairs.
+fn pocket_packets(enc: &Encoder, k: u32, at: u32, lost: u32, extra: u32) -> Vec<(u32, Vec<u8>)> {
+    let desc = enc.descriptor();
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; desc.block_bytes as usize];
+    for id in (0..k).filter(|i| *i < at || *i >= at + lost).chain(k..k + lost + extra) {
+        let n = enc.emit_packet_into(id, &mut buf).unwrap();
+        out.push((id, buf[..n].to_vec()));
+    }
+    out
+}
+
+/// The resumable solve (one bounded step per call, packets pushed while it runs)
+/// recovers exactly what the blocking solve does.
+#[test]
+fn decoder_solve_job_matches_blocking() {
+    for (desc, at, lost) in [
+        (Descriptor::new(1748 * 1216 - 5, 1216, 2).unwrap(), 100, 40),
+        (Descriptor::new_pq(3000 * 1408 - 77, 1408).unwrap(), 2900, 100),
+        (Descriptor::new_pq(400 * 1408 - 77, 1408).unwrap(), 0, 30),
+        (Descriptor::new_pq(40 * 1408, 1408).unwrap(), 5, 5),
+        (Descriptor::new_pq(41000 * 576 - 9, 576).unwrap(), 20000, 300),
+    ] {
+        let k = desc.block_count;
+        let m = msg(desc.message_bytes as usize, k as u64);
+        let enc = Encoder::new(desc, &m).unwrap();
+        let pk = pocket_packets(&enc, k, at, lost, 3);
+        let mut a = Decoder::new(desc, 8).unwrap();
+        let mut done_a = false;
+        for (id, p) in &pk {
+            if a.push_packet(*id, p).unwrap() == DecodeStatus::Decoded {
+                done_a = true;
+                break;
+            }
+        }
+        assert!(done_a);
+        let mut ra = vec![0u8; m.len()];
+        a.recover_into(&mut ra).unwrap();
+        assert!(ra == m);
+        // Interleave: each packet push is followed by one bounded step.
+        let mut b = Decoder::new_deferred(desc, 8).unwrap();
+        let mut it = pk.iter();
+        let mut steps = 0u64;
+        loop {
+            if let Some((id, p)) = it.next() {
+                b.push_packet_deferred(*id, p).unwrap();
+            }
+            steps += 1;
+            if b.run_solve(&mut EncodeBudget::steps(1)).unwrap() == DecodeStatus::Decoded {
+                break;
+            }
+            assert!(steps < 10_000_000);
+        }
+        assert!(!b.solve_pending());
+        let mut rb = vec![0u8; m.len()];
+        b.recover_into(&mut rb).unwrap();
+        assert!(rb == m, "K={k}");
+        let sb = desc.block_bytes as usize;
+        let mut blk = vec![0u8; sb];
+        for id in [at, k - 1, 0] {
+            let len = desc.packet_bytes(id) as usize;
+            b.recover_block(id, &mut blk[..len]).unwrap();
+            assert!(blk[..len] == m[id as usize * sb..id as usize * sb + len]);
+        }
+        // A consistent duplicate after decoding is accepted.
+        assert_eq!(b.push_packet_deferred(pk[0].0, &pk[0].1).unwrap(), DecodeStatus::Decoded);
+    }
+}
+
+/// A rejected resumable attempt waits for a new row, then solves.
+#[test]
+fn decoder_solve_job_retries_after_more_rows() {
+    let desc = Descriptor::new_pq(3000 * 1408, 1408).unwrap();
+    let k = desc.block_count;
+    let m = msg(desc.message_bytes as usize, 3);
+    let enc = Encoder::new(desc, &m).unwrap();
+    // Exactly K rows (often enough), then more repairs one at a time.
+    let pk = pocket_packets(&enc, k, 10, 50, 6);
+    let mut d = Decoder::new(desc, 8).unwrap();
+    let mut i = 0;
+    // A deferred graph is finished by the blocking push path too.
+    let mut e = Decoder::new_deferred(desc, 8).unwrap();
+    for (id, p) in &pk {
+        if e.push_packet(*id, p).unwrap() == DecodeStatus::Decoded {
+            break;
+        }
+    }
+    assert!(e.is_decoded());
+    while i < pk.len() {
+        d.push_packet_deferred(pk[i].0, &pk[i].1).unwrap();
+        i += 1;
+        if d.run_solve(&mut EncodeBudget::unlimited()).unwrap() == DecodeStatus::Decoded {
+            break;
+        }
+        assert!(!d.solve_pending());
+    }
+    assert!(i >= k as usize);
+    let mut out2 = vec![0u8; m.len()];
+    e.recover_into(&mut out2).unwrap();
+    assert!(out2 == m);
+    let mut out = vec![0u8; m.len()];
+    d.recover_into(&mut out).unwrap();
+    assert!(out == m);
+}
+
+/// Step times of the resumable decoder solve at large K (and Decoder::new).
+#[test]
+#[ignore]
+fn decoder_solve_job_report() {
+    let s: u32 = std::env::var("WH3_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(576);
+    for k in std::env::var("WH3_BENCH_K").unwrap_or("58000".into()).split(',').map(|x| x.parse::<u32>().unwrap()) {
+        let desc = Descriptor::new_pq(k as u64 * s as u64, s).unwrap();
+        let m = msg(desc.message_bytes as usize, 7);
+        let enc = Encoder::new(desc, &m).unwrap();
+        let lost = (k / 50).max(4);
+        let pk = pocket_packets(&enc, k, k / 3, lost, 4);
+        let t = Instant::now();
+        let mut d = Decoder::new_deferred(desc, 64).unwrap();
+        let tnew = t.elapsed().as_secs_f64() * 1e6;
+        let t = Instant::now();
+        for (id, p) in &pk {
+            d.push_packet_deferred(*id, p).unwrap();
+        }
+        let tpush = t.elapsed().as_secs_f64() * 1e3;
+        let mut times = Vec::new();
+        let t0 = Instant::now();
+        loop {
+            let t = Instant::now();
+            let r = d.run_solve(&mut EncodeBudget::steps(1)).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1e6);
+            if r == DecodeStatus::Decoded {
+                break;
+            }
+        }
+        let total = t0.elapsed().as_secs_f64() * 1e3;
+        let mut blk = vec![0u8; s as usize];
+        let mut emax = 0f64;
+        for id in k / 3..k / 3 + lost {
+            let t = Instant::now();
+            d.recover_block(id, &mut blk).unwrap();
+            emax = emax.max(t.elapsed().as_secs_f64() * 1e6);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        println!(
+            "K={k} S={s} lost={lost}: Decoder::new {tnew:.0} us, push all {tpush:.1} ms; solve {} steps total {total:.2} ms, step us p50 {:.0} p99 {:.0} max {:.0}; recover_block max {emax:.0} us",
+            times.len(),
+            p(0.5),
+            p(0.99),
+            p(1.0)
+        );
+    }
+}

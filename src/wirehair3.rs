@@ -231,14 +231,19 @@ pub struct Requirements {
     pub intermediate_count: u32,
 }
 
-fn build_graph(desc: &Descriptor) -> Result<Graph> {
+fn graph_keys(desc: &Descriptor) -> prf::PrfKeys {
     let k = desc.block_count;
-    let pm = prf::get_pc_params(k).ok_or(Error::InvalidSize)?;
-    let keys = if desc.profile == PROFILE_PQ_2026_12 {
+    if desc.profile == PROFILE_PQ_2026_12 {
         prf::derive_prf_keys_m1(PROFILE_PQ_2026_12, 0, desc.seed, k)
     } else {
         prf::derive_prf_keys(PROFILE_STANDARD_2026_12, desc.message_bytes, desc.block_bytes, desc.seed, k)
-    };
+    }
+}
+
+fn build_graph(desc: &Descriptor) -> Result<Graph> {
+    let k = desc.block_count;
+    let pm = prf::get_pc_params(k).ok_or(Error::InvalidSize)?;
+    let keys = graph_keys(desc);
     let mut pre = prf::Precode { offsets: Vec::new(), cols: Vec::new(), tag_coords_3: Vec::new(), tag_r: Vec::new() };
     if !prf::build_precode_and_tags(&pm, &keys, &mut pre) {
         return Err(Error::BadSeed);
@@ -815,6 +820,25 @@ pub struct Decoder {
     decoded: bool,
     /// Symbolic mode: `d` holds coefficient vectors over this many rows.
     sym_lanes: usize,
+    /// The resumable solve ([`Self::run_solve`]) in progress.
+    job: Option<Box<SolveJob>>,
+    /// Row count of the last rejected solve: no new attempt until more rows arrive.
+    tried: usize,
+    /// The precode graph still being built ([`Self::new_deferred`]).
+    pre_job: Option<Box<prf::PrecodeJob>>,
+}
+
+/// A resumable [`Decoder`] solve over its first `rows` rows: the matrix-only plan in
+/// [`PLAN_STEP_UNITS`] steps (rank/inactive rejection before any data work), then the data
+/// tape exactly as [`EncoderJob`] runs it.
+struct SolveJob {
+    rows: usize,
+    plan: solver::PlanJob,
+    planned: bool,
+    scratch: Vec<tape::Blk>,
+    group: usize,
+    pos: usize,
+    staged: usize,
 }
 
 impl Decoder {
@@ -824,11 +848,40 @@ impl Decoder {
 
     /// `max_extra_repairs` is the number of rows kept beyond `K` (0 selects the default 16; max 1024).
     pub fn new(desc: Descriptor, max_extra_repairs: u32) -> Result<Self> {
+        let graph = build_graph(&desc)?;
+        Self::make(desc, max_extra_repairs, graph, None)
+    }
+
+    /// Like [`Self::new`] but the precode graph is built in bounded steps by the
+    /// first [`Self::run_solve`] calls (a blocking [`Self::push_packet`] finishes it).
+    pub fn new_deferred(desc: Descriptor, max_extra_repairs: u32) -> Result<Self> {
+        let k = desc.block_count;
+        let pm = prf::get_pc_params(k).ok_or(Error::InvalidSize)?;
+        let keys = graph_keys(&desc);
+        let pre = prf::Precode { offsets: Vec::new(), cols: Vec::new(), tag_coords_3: Vec::new(), tag_r: Vec::new() };
+        let job = prf::PrecodeJob::new(&pm, &keys);
+        Self::make(desc, max_extra_repairs, Graph { pm, keys, pre }, Some(Box::new(job)))
+    }
+
+    /// Finishes the deferred precode graph: `Ok(true)` once built. Bounded by `units`
+    /// unless `units` is `i64::MAX`.
+    fn build_step(&mut self, units: &mut i64) -> Result<bool> {
+        let Some(job) = &mut self.pre_job else { return Ok(true) };
+        match job.step(&mut self.graph.pre, units) {
+            None => Ok(false),
+            Some(false) => Err(Error::BadSeed),
+            Some(true) => {
+                self.pre_job = None;
+                Ok(true)
+            }
+        }
+    }
+
+    fn make(desc: Descriptor, max_extra_repairs: u32, graph: Graph, pre_job: Option<Box<prf::PrecodeJob>>) -> Result<Self> {
         if max_extra_repairs > MAX_EXTRA_REPAIRS {
             return Err(Error::InvalidInput);
         }
         let extra = if max_extra_repairs == 0 { DEFAULT_MAX_EXTRA_REPAIRS } else { max_extra_repairs };
-        let graph = build_graph(&desc)?;
         let sb = desc.block_bytes as usize;
         let k = desc.block_count as usize;
         let cap = k + extra as usize;
@@ -847,6 +900,9 @@ impl Decoder {
             ws: Workspace::default(),
             decoded: false,
             sym_lanes: 0,
+            job: None,
+            tried: 0,
+            pre_job,
         })
     }
 
@@ -880,6 +936,151 @@ impl Decoder {
     }
 
     fn push_packet_with(&mut self, id: u32, data: &[u8], par: Option<&ParallelFor<'_>>) -> Result<DecodeStatus> {
+        if !self.insert(id, data)? {
+            return Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
+        }
+        if self.ids.len() < self.desc.block_count as usize {
+            return Ok(DecodeStatus::NeedMore);
+        }
+        // A blocking solve replaces any resumable one in progress (it would share `ws`).
+        self.job = None;
+        self.build_step(&mut i64::MAX)?;
+        self.try_decode(par)
+    }
+
+    /// Adds packet `id` like [`Self::push_packet`] but never solves: a due solve runs
+    /// in bounded steps through [`Self::run_solve`] ([`Self::solve_pending`]).
+    pub fn push_packet_deferred(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus> {
+        self.insert(id, data)?;
+        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+    }
+
+    /// True while [`Self::run_solve`] has work: a deferred graph to build, a solve in progress, or at least K rows
+    /// and more of them than at the last rejected attempt.
+    pub fn solve_pending(&self) -> bool {
+        !self.decoded
+            && (self.pre_job.is_some() || self.job.is_some() || (self.ids.len() >= self.desc.block_count as usize && self.ids.len() > self.tried))
+    }
+
+    /// Advances the pending solve while `budget` allows, one bounded step per budget
+    /// step: a [`PLAN_STEP_UNITS`] plan slice or [`JOB_STEP_WORDS`] words of the data
+    /// tape (like [`EncoderJob`]). The result is bit-identical to a blocking solve.
+    /// `Decoded` once solved; `NeedMore` while unsolved (see [`Self::solve_pending`]).
+    pub fn run_solve(&mut self, budget: &mut crate::wirehair::EncodeBudget) -> Result<DecodeStatus> {
+        while self.solve_pending() && budget.take() {
+            self.solve_step()?;
+        }
+        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+    }
+
+    fn solve_step(&mut self) -> Result<()> {
+        if self.pre_job.is_some() {
+            self.build_step(&mut PLAN_STEP_UNITS.clone())?;
+            return Ok(());
+        }
+        let sb = self.desc.block_bytes as usize;
+        let Some(job) = &mut self.job else {
+            let lanes = self.ids.len();
+            if lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb {
+                // Symbolic mode: a single small solve.
+                self.tried = lanes;
+                self.try_decode(None)?;
+                return Ok(());
+            }
+            self.job = Some(Box::new(SolveJob { rows: lanes, plan: solver::PlanJob::default(), planned: false, scratch: Vec::new(), group: 0, pos: 0, staged: 0 }));
+            return Ok(());
+        };
+        let n = self.graph.pm.n as usize;
+        if !job.planned {
+            let mut units = PLAN_STEP_UNITS;
+            match job.plan.step(&self.graph, &self.ids[..job.rows], &mut self.ws, &mut units) {
+                None => {}
+                Some(Ok(())) => {
+                    job.planned = true;
+                    let lay = tape::Layout { nslots: n, strips: sb / tape::STRIP };
+                    self.strips.lay = Some(lay);
+                    self.strips.blocks = Vec::with_capacity(n * lay.strips);
+                }
+                Some(Err(e)) => {
+                    self.tried = job.rows;
+                    self.job = None;
+                    if e == SolveError::BadSeed {
+                        return Err(Error::BadSeed);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let t = &self.ws.tape;
+        let lay = self.strips.lay.expect("solve layout");
+        let g = job.group;
+        let gs = lay.group_strips(g);
+        let (d0, d1) = (lay.group_start(g), lay.group_start(g) + n * gs);
+        // Fresh memory is zero-filled (first touch) in bounded slices.
+        if self.strips.blocks.len() < d1 {
+            let to = d1.min(self.strips.blocks.len() + JOB_STEP_WORDS);
+            self.strips.blocks.resize(to, [0u64; 8]);
+            return Ok(());
+        }
+        let (sl, xl) = (tape::stage_len(t, &lay, g), tape::extra_len(t, &lay, g));
+        if job.scratch.len() < sl + xl {
+            let to = (sl + xl).min(job.scratch.len() + JOB_STEP_WORDS);
+            job.scratch.resize(to, [0u64; 8]);
+            return Ok(());
+        }
+        let rows = SlotRows { data: &self.slots, sb };
+        let (stage, x) = job.scratch.split_at_mut(sl);
+        let nst = t.row_order.len();
+        if job.staged < nst {
+            let to = nst.min(job.staged + JOB_STAGE_ROWS);
+            tape::stage_rows(t, &rows, &lay, g, stage, job.staged, to);
+            job.staged = to;
+            return Ok(());
+        }
+        let end = t.advance(job.pos, JOB_STEP_WORDS);
+        tape::exec_group(t, self.kern, &lay, g, stage, &mut self.strips.blocks[d0..d1], &mut x[..xl], job.pos, end);
+        job.pos = end;
+        if end == t.len() {
+            job.group += 1;
+            job.pos = 0;
+            job.staged = 0;
+            if job.group == lay.groups() {
+                self.job = None;
+                self.sym_lanes = 0;
+                self.decoded = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes decoded block `id < K` (its [`Descriptor::packet_bytes`]) to the front of `out`.
+    pub fn recover_block(&self, id: u32, out: &mut [u8]) -> Result<()> {
+        if !self.decoded {
+            return Err(Error::NotReady);
+        }
+        if id >= self.desc.block_count {
+            return Err(Error::InvalidInput);
+        }
+        let sb = self.desc.block_bytes as usize;
+        let len = self.desc.packet_bytes(id) as usize;
+        if out.len() < len {
+            return Err(Error::BufferTooSmall);
+        }
+        if let Some(r) = self.sys_row[id as usize].checked_sub(1) {
+            out[..len].copy_from_slice(&self.row(r as usize)[..len]);
+        } else if out.len() >= sb {
+            self.emit_decoded(id, &mut out[..sb])?;
+        } else {
+            let mut tmp = vec![0u8; sb];
+            self.emit_decoded(id, &mut tmp)?;
+            out[..len].copy_from_slice(&tmp[..len]);
+        }
+        Ok(())
+    }
+
+    /// Stores packet `id`: `Ok(true)` when it is a new row, `Ok(false)` for a consistent
+    /// duplicate or any packet after decoding.
+    fn insert(&mut self, id: u32, data: &[u8]) -> Result<bool> {
         let len = self.desc.packet_bytes(id) as usize;
         if data.len() != len {
             return Err(Error::InvalidSize);
@@ -890,9 +1091,9 @@ impl Decoder {
             if id < k {
                 let mut tmp = vec![0u8; sb];
                 self.emit_decoded(id, &mut tmp)?;
-                return if tmp[..len] == *data { Ok(DecodeStatus::Decoded) } else { Err(Error::DuplicateConflict) };
+                return if tmp[..len] == *data { Ok(false) } else { Err(Error::DuplicateConflict) };
             }
-            return Ok(DecodeStatus::Decoded);
+            return Ok(false);
         }
         let prev = if id < k {
             self.sys_row[id as usize].checked_sub(1)
@@ -900,7 +1101,7 @@ impl Decoder {
             self.repair_rows.get(&id).copied()
         };
         if let Some(r) = prev {
-            return if self.row(r as usize)[..len] == *data { Ok(DecodeStatus::NeedMore) } else { Err(Error::DuplicateConflict) };
+            return if self.row(r as usize)[..len] == *data { Ok(false) } else { Err(Error::DuplicateConflict) };
         }
         if self.ids.len() >= self.cap {
             return Err(Error::PoolFull);
@@ -916,10 +1117,7 @@ impl Decoder {
         } else {
             self.repair_rows.insert(id, r as u32);
         }
-        if self.ids.len() < k as usize {
-            return Ok(DecodeStatus::NeedMore);
-        }
-        self.try_decode(par)
+        Ok(true)
     }
 
     fn try_decode(&mut self, par: Option<&ParallelFor<'_>>) -> Result<DecodeStatus> {
