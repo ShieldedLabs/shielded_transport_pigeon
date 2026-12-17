@@ -28,6 +28,7 @@ mod gj;
 pub(crate) mod pencil;
 pub mod prf;
 pub mod solver;
+pub mod tape;
 
 #[cfg(test)]
 mod adv;

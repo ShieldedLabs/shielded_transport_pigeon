@@ -7,7 +7,7 @@
 //! applies its mask through 4-bit combination tables and one multi-source
 //! XOR (the M4RI idea), instead of one block XOR per elimination.
 
-use super::kernels::KernelTable;
+use super::tape::Tape;
 
 /// Pivots per block: 6 groups of 4.
 pub const BLOCK: usize = 24;
@@ -18,24 +18,23 @@ pub struct GjWs {
     /// Logical row -> physical data row.
     pub perm: Vec<u32>,
     blk: Vec<u32>,
-    tab: Vec<u8>,
 }
 
-/// Eliminates over `nrows` rows of `uw` words (`bits`) and their data blocks
-/// (`data`, physical rows, `sb` bytes each). Only rows `< eligible` may become
+/// Eliminates over `nrows` rows of `uw` words (`bits`) and records the data
+/// work on their blocks (physical row `i` is tape slot `base + i`; the
+/// combination tables use `GROUPS * 16` slots from `tab`). Only rows `< eligible` may become
 /// pivots; the others (heavy rows) are just reduced. Appends `(column,
 /// logical row)` for each pivot. Afterwards logical row `i` has its bits at
 /// `bits[i]` and its data at physical row `ws.perm[i]`.
 #[allow(clippy::too_many_arguments)]
 pub fn eliminate(
-    k: &KernelTable,
     bits: &mut [u64],
     uw: usize,
     u: usize,
     nrows: usize,
     eligible: usize,
-    data: &mut [u8],
-    sb: usize,
+    tape: &mut Tape,
+    base: u32,
     ws: &mut GjWs,
     pivots: &mut Vec<(u32, u32)>,
 ) {
@@ -43,9 +42,7 @@ pub fn eliminate(
     ws.perm.extend(0..nrows as u32);
     ws.blk.clear();
     ws.blk.resize(nrows, 0);
-    if ws.tab.len() < GROUPS * 16 * sb {
-        ws.tab.resize(GROUPS * 16 * sb, 0);
-    }
+    let tab = tape.alloc(GROUPS * 16);
     let mut rank = 0usize;
     let mut col = 0usize;
     let mut before = [0u32; BLOCK];
@@ -104,38 +101,29 @@ pub fn eliminate(
             if m == 0 {
                 continue;
             }
-            let mut srcs: [&[u8]; BLOCK] = [&[]; BLOCK];
-            let mut ns = 0;
-            let dst_row = pphys[t];
-            // Split `data` so the destination is disjoint from the sources.
-            let (lo, rest) = data.split_at_mut(dst_row * sb);
-            let (dst, hi) = rest.split_at_mut(sb);
+            let at = tape.begin(true, base + pphys[t] as u32);
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let p = pphys[s];
-                srcs[ns] = if p < dst_row { &lo[p * sb..(p + 1) * sb] } else { &hi[(p - dst_row - 1) * sb..(p - dst_row) * sb] };
-                ns += 1;
+                tape.push_src(base + pphys[s] as u32);
             }
-            (k.xor_many)(dst, &srcs[..ns], true);
+            tape.end_srcs(at);
         }
         // Tables: tab[g][v] = XOR of P_{4g+i} for bits i of v.
         let ngroups = n.div_ceil(4);
         for g in 0..ngroups {
-            let base = g * 16 * sb;
+            let tb = tab + (g * 16) as u32;
             for v in 1..16usize {
                 let low = v.trailing_zeros() as usize;
                 if 4 * g + low >= n {
                     continue;
                 }
                 let rest_v = v & (v - 1);
-                let p = &data[pphys[4 * g + low] * sb..(pphys[4 * g + low] + 1) * sb];
-                let (lo, hi) = ws.tab.split_at_mut(base + v * sb);
-                let dst = &mut hi[..sb];
+                let p = base + pphys[4 * g + low] as u32;
                 if rest_v == 0 {
-                    dst.copy_from_slice(p);
+                    tape.set(tb + v as u32, &[p]);
                 } else if (rest_v.ilog2() as usize) + 4 * g < n {
-                    (k.xor_many)(dst, &[&lo[base + rest_v * sb..base + (rest_v + 1) * sb], p], false);
+                    tape.set(tb + v as u32, &[tb + rest_v as u32, p]);
                 }
             }
         }
@@ -146,17 +134,14 @@ pub fn eliminate(
                 continue;
             }
             ws.blk[i] = 0;
-            let mut srcs: [&[u8]; GROUPS] = [&[]; GROUPS];
-            let mut ns = 0;
+            let at = tape.begin(true, base + ws.perm[i]);
             for g in 0..ngroups {
-                let v = ((m >> (4 * g)) & 15) as usize;
+                let v = (m >> (4 * g)) & 15;
                 if v != 0 {
-                    srcs[ns] = &ws.tab[(g * 16 + v) * sb..(g * 16 + v + 1) * sb];
-                    ns += 1;
+                    tape.push_src(tab + g as u32 * 16 + v);
                 }
             }
-            let p = ws.perm[i] as usize;
-            (k.xor_many)(&mut data[p * sb..(p + 1) * sb], &srcs[..ns], true);
+            tape.end_srcs(at);
         }
     }
 }

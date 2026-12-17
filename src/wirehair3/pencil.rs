@@ -11,8 +11,8 @@
 //! All matrix work is on `u64` bit masks; the block data sees XORs, `xtime`s
 //! and one scalar product per chain.
 
-use super::fr;
-use super::kernels::{gf64_inv, KernelTable};
+use super::kernels::gf64_inv;
+use super::tape::Tape;
 
 /// One deflation step: pivot row `p`, column `q`, null vector `v`, and the
 /// off-pivot entries `ua`, `ub` of row `p`.
@@ -25,12 +25,6 @@ struct Step {
     ub: u64,
 }
 
-#[derive(Default)]
-pub struct PencilWs {
-    fr: fr::Fr4,
-    y: Vec<u8>,
-    x: Vec<u8>,
-}
 
 #[inline]
 fn parity(x: u64) -> u64 {
@@ -43,20 +37,11 @@ fn msb(x: u64) -> u32 {
 }
 
 /// Returns `Err(())` when the pencil has a nontrivial binary null vector
-/// (rank deficient). On success writes `f` blocks to `out` (column order).
-/// `a`, `b` and `rhs` (`h` rows of `sb` bytes) are consumed as scratch.
-#[allow(clippy::too_many_arguments, clippy::result_unit_err)]
-pub fn solve(
-    k: &KernelTable,
-    h: usize,
-    f: usize,
-    a: &mut [u64],
-    b: &mut [u64],
-    rhs: &mut [u8],
-    sb: usize,
-    out: &mut [u8],
-    ws: &mut PencilWs,
-) -> Result<(), ()> {
+/// (rank deficient). On success records the data work that writes the `f`
+/// solution blocks to slots `out..out + f` (column order). `a` and `b` are
+/// consumed as scratch, and so are the right-hand sides, slots `rhs..rhs + h`.
+#[allow(clippy::result_unit_err)]
+pub fn solve(tape: &mut Tape, h: usize, f: usize, a: &mut [u64], b: &mut [u64], rhs: u32, out: u32) -> Result<(), ()> {
     debug_assert!(h <= 64 && f <= 64);
     if f > h {
         return Err(());
@@ -137,8 +122,7 @@ pub fn solve(
             el &= el - 1;
             a[r] ^= a[p];
             b[r] ^= b[p];
-            let (dst, src) = two_rows(rhs, r, p, sb);
-            (k.xor_into)(dst, src);
+            tape.acc(rhs + r as u32, &[rhs + p as u32]);
         }
         col_act &= !qbit;
         row_act &= !(1u64 << p);
@@ -285,32 +269,28 @@ pub fn solve(
     }
 
     // ---- Data: y' = G rhs.
-    ws.y.clear();
-    ws.y.resize(mc * sb, 0);
-    ws.x.clear();
-    ws.x.resize(mc * sb, 0);
+    let y = tape.alloc(mc);
+    let x = tape.alloc(mc);
     {
-        let mut ins: [&[u8]; 64] = [&[]; 64];
-        let mut masks = [0u128; 64];
-        let mut rm = [0u128; 64];
+        let mut rm = [0u64; 64];
         for (i, &gi) in g[..mc].iter().enumerate() {
             let mut bits = gi;
             while bits != 0 {
                 let r = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                rm[r] |= 1u128 << i;
+                rm[r] |= 1u64 << i;
             }
         }
-        let mut n = 0;
-        for r in 0..h {
-            let m = rm[r];
-            if m != 0 {
-                ins[n] = &rhs[r * sb..(r + 1) * sb];
-                masks[n] = m;
-                n += 1;
+        // Transposed: y[i] = XOR of rhs rows r with bit i in rm[r].
+        for i in 0..mc {
+            let at = tape.begin(false, y + i as u32);
+            for (r, &m) in rm[..h].iter().enumerate() {
+                if m >> i & 1 != 0 {
+                    tape.push_src(rhs + r as u32);
+                }
             }
+            tape.end_srcs(at);
         }
-        fr::apply(k, sb, &mut ws.y, &ins[..n], &masks[..n], full(mc) as u128, &mut ws.fr);
     }
     // Chains in reverse.
     for ci in (0..nchains).rev() {
@@ -319,94 +299,86 @@ pub fn solve(
         let self_mask = (cm >> start) & full(len);
         let pinv = gf64_inv((1u64 << len) | self_mask);
         let last = start + len - 1;
+        let xl = x + last as u32;
         // Horner fold into x[last].
-        {
-            let y = &ws.y;
-            let xl = &mut ws.x[last * sb..(last + 1) * sb];
-            xl.copy_from_slice(&y[last * sb..(last + 1) * sb]);
-            for j in (start..last).rev() {
-                (k.xtime_xor)(xl, &y[j * sb..(j + 1) * sb]);
-            }
-            (k.mul_in_place)(xl, pinv);
-        }
+        tape.set(xl, &[y + last as u32]);
         for j in (start..last).rev() {
-            let (lo, hi) = ws.x.split_at_mut((j + 1) * sb);
-            let xj = &mut lo[j * sb..];
-            xj.copy_from_slice(&ws.y[(j + 1) * sb..(j + 2) * sb]);
-            (k.mul_x_xor_into)(xj, &hi[..sb]);
+            tape.xtime_xor(xl, y + j as u32);
+        }
+        tape.mul(xl, pinv);
+        for j in (start..last).rev() {
+            let xj = x + j as u32;
+            tape.set(xj, &[y + j as u32 + 1]);
+            tape.mulx_xor(xj, x + j as u32 + 1);
             if (self_mask >> (j + 1 - start)) & 1 != 0 {
-                (k.xor_into)(xj, &hi[(last - j - 1) * sb..(last - j) * sb]);
+                tape.acc(xj, &[xl]);
             }
         }
         let mut dep = cm & full(start);
         while dep != 0 {
             let r = dep.trailing_zeros() as usize;
             dep &= dep - 1;
-            (k.xor_into)(&mut ws.y[r * sb..(r + 1) * sb], &ws.x[last * sb..(last + 1) * sb]);
+            tape.acc(y + r as u32, &[xl]);
         }
     }
-    // z = W x, scattered to the core columns.
+    // z = W x, scattered to the core columns: out[core_cols[i]] = XOR of x[kk] with bit i in w[kk].
     {
-        let mut ins: [&[u8]; 64] = [&[]; 64];
-        let mut masks = [0u128; 64];
+        let mut wm = [0u64; 64]; // per output column: which x feed it
         for kk in 0..mc {
-            let mut m = 0u128;
             let mut bits = w[kk];
             while bits != 0 {
                 let i = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                m |= 1u128 << core_cols[i];
+                wm[core_cols[i] as usize] |= 1u64 << kk;
             }
-            ins[kk] = &ws.x[kk * sb..(kk + 1) * sb];
-            masks[kk] = m;
         }
-        fr::apply(k, sb, out, &ins[..mc], &masks[..mc], col_act as u128, &mut ws.fr);
+        let mut cols = col_act;
+        while cols != 0 {
+            let c = cols.trailing_zeros() as usize;
+            cols &= cols - 1;
+            let at = tape.begin(false, out + c as u32);
+            let mut m = wm[c];
+            while m != 0 {
+                let kk = m.trailing_zeros();
+                m &= m - 1;
+                tape.push_src(x + kk);
+            }
+            tape.end_srcs(at);
+        }
     }
     // ---- Deflation back substitution, newest first.
     for st in steps[..nsteps].iter().rev() {
         let (p, q) = (st.p as usize, st.q as usize);
-        let (lo, rest) = out.split_at_mut(q * sb);
-        let (wq, hi) = rest.split_at_mut(sb);
-        let col = |j: usize| -> &[u8] {
-            if j < q { &lo[j * sb..(j + 1) * sb] } else { &hi[(j - q - 1) * sb..(j - q) * sb] }
-        };
-        wq.fill(0);
-        let mut bits = st.ub;
-        while bits != 0 {
-            let j = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            (k.xor_into)(wq, col(j));
-        }
+        let wq = out + q as u32;
+        let rp = rhs + p as u32;
         // wq = theta * (sum ub) ^ rhs[p] ^ sum ua
         if st.ub != 0 {
-            (k.xtime_xor)(wq, &rhs[p * sb..(p + 1) * sb]);
+            let at = tape.begin(false, wq);
+            let mut bits = st.ub;
+            while bits != 0 {
+                let j = bits.trailing_zeros();
+                bits &= bits - 1;
+                tape.push_src(out + j);
+            }
+            tape.end_srcs(at);
+            tape.xtime_xor(wq, rp);
         } else {
-            wq.copy_from_slice(&rhs[p * sb..(p + 1) * sb]);
+            tape.set(wq, &[rp]);
         }
+        let at = tape.begin(true, wq);
         let mut bits = st.ua;
         while bits != 0 {
-            let j = bits.trailing_zeros() as usize;
+            let j = bits.trailing_zeros();
             bits &= bits - 1;
-            (k.xor_into)(wq, col(j));
+            tape.push_src(out + j);
         }
+        tape.end_srcs(at);
         let mut bits = st.v & !(1u64 << q);
         while bits != 0 {
-            let j = bits.trailing_zeros() as usize;
+            let j = bits.trailing_zeros();
             bits &= bits - 1;
-            let dst = if j < q { &mut lo[j * sb..(j + 1) * sb] } else { &mut hi[(j - q - 1) * sb..(j - q) * sb] };
-            (k.xor_into)(dst, wq);
+            tape.acc(out + j, &[wq]);
         }
     }
     Ok(())
-}
-
-#[inline]
-fn two_rows(buf: &mut [u8], i: usize, j: usize, sb: usize) -> (&mut [u8], &[u8]) {
-    if i < j {
-        let (lo, hi) = buf.split_at_mut(j * sb);
-        (&mut lo[i * sb..(i + 1) * sb], &hi[..sb])
-    } else {
-        let (lo, hi) = buf.split_at_mut(i * sb);
-        (&mut hi[..sb], &lo[j * sb..(j + 1) * sb])
-    }
 }

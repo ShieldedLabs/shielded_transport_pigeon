@@ -22,7 +22,7 @@
 //! succeeds exactly when the system has full column rank.
 
 use super::kernels::KernelTable;
-use super::fr;
+use super::tape::{self, Tape, SRC, STRIP};
 use super::gj;
 use super::pencil;
 use super::prf::{PcParams, Precode, PrfKeys};
@@ -59,18 +59,14 @@ pub struct Workspace {
     hcol: Vec<(u64, u64)>,
     resid_rows: Vec<u32>,
     dense: Vec<u64>,
-    dense_rhs: Vec<u8>,
     heavy_a: Vec<u64>,
     heavy_b: Vec<u64>,
-    heavy_rhs: Vec<u8>,
-    bucket_touched: Vec<bool>,
-    fr: fr::Fr4,
     gj: gj::GjWs,
     bucket_bits: Vec<u64>,
-    bucket_data: Vec<u8>,
+    bucket_list: Vec<Vec<u32>>,
     tmp_cols: Vec<u16>,
-    free_out: Vec<u8>,
-    pencil: pencil::PencilWs,
+    /// The recorded data work of the last [`plan`].
+    pub tape: Tape,
     /// Inactive-column count of the last solve (for tests and tuning).
     pub last_inactive: usize,
 }
@@ -93,6 +89,7 @@ pub enum SolveError {
 
 /// Solves for `D` (written to `d`, `N * S` bytes, block-major).
 /// `ids[i]` is the packet id of row `i`, whose data comes from `src.row(i)`.
+/// [`plan`] followed by the tape run over every strip.
 pub fn solve(
     g: &Graph,
     k: &KernelTable,
@@ -102,16 +99,62 @@ pub fn solve(
     ws: &mut Workspace,
     d: &mut [u8],
 ) -> Result<(), SolveError> {
+    plan(g, ids, ws)?;
+    let n = g.pm.n as usize;
+    let sb = block_bytes;
+    debug_assert_eq!(d.len(), n * sb);
+    let rows: Vec<&[u8]> = (0..ids.len()).map(|i| src.row(i)).collect();
+    let t = &ws.tape;
+    let mut buf = vec![[0u64; 8]; t.nslots];
+    for strip in 0..sb / STRIP {
+        tape::exec(t, k, &rows, strip, &mut buf, 0, t.len());
+        for c in 0..n {
+            let o = c * sb + strip * STRIP;
+            for l in 0..8 {
+                d[o + l * 8..o + l * 8 + 8].copy_from_slice(&buf[c][l].to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The matrix-only half of a solve: peels, eliminates and checks rank on
+/// the coefficient bits alone and records every block operation on
+/// `ws.tape` (slots `0..N` end up holding `D`; source slot `SRC | i` is row
+/// `i`, packet `ids[i]`). No block data is touched, so a rejected attempt
+/// costs only the matrix work.
+pub fn plan(g: &Graph, ids: &[u32], ws: &mut Workspace) -> Result<(), SolveError> {
     let pm = &g.pm;
     let n = pm.n as usize;
     let a = pm.a as usize;
     let s = pm.s as usize;
     let h = pm.h as usize;
-    let sb = block_bytes;
     let mrx = ids.len();
     let m_rows = mrx + s;
     let sd = pm.rule.max_supp_deg as usize;
-    debug_assert_eq!(d.len(), n * sb);
+    let mut tape = core::mem::take(&mut ws.tape);
+    tape.clear(n);
+    tape.nrows = mrx;
+    let r = plan_inner(g, ids, ws, &mut tape, n, a, s, h, mrx, m_rows, sd);
+    ws.tape = tape;
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_inner(
+    g: &Graph,
+    ids: &[u32],
+    ws: &mut Workspace,
+    tape: &mut Tape,
+    n: usize,
+    a: usize,
+    s: usize,
+    h: usize,
+    mrx: usize,
+    m_rows: usize,
+    sd: usize,
+) -> Result<(), SolveError> {
+    let pm = &g.pm;
 
     // ---- Row CSR: packet rows then LDPC rows.
     ws.tmp_cols.clear();
@@ -207,32 +250,29 @@ pub fn solve(
         ws.fbits[c as usize * uw + i / 64] |= 1u64 << (i % 64);
     }
 
-    // ---- Data pass 1: D0 for peeled columns with inactive = 0.
-    for &c in &ws.inactive {
-        d[c as usize * sb..(c as usize + 1) * sb].fill(0);
-    }
-    // Strip-chunked so a chunk of every block stays cache resident; when the
-    // heavy right-hand sides go through buckets, accumulate them here too.
+    // ---- Data pass 1: D0 for peeled columns with inactive = 0 (inactive
+    // sources are skipped). When the heavy right-hand sides go through the
+    // tag buckets, each bucket is one multi-source XOR afterwards.
     let m = pm.tag_m as usize;
     let nb = 3 * m;
     let use_buckets = ws.order.len() > nb;
-    if use_buckets {
-        ws.bucket_data.clear();
-        ws.bucket_data.resize(nb * sb, 0);
+    for i in 0..ws.order.len() {
+        let (v, r) = ws.order[i];
+        record_peel(tape, ws, mrx, v as usize, r as usize, true);
     }
-    let chunk = chunk_bytes(sb);
-    for o in (0..sb).step_by(chunk) {
-        let w = chunk.min(sb - o);
-        for &(v, r) in &ws.order {
-            let v = v as usize;
-            peel_value(k, ws, src, mrx, sb, v, r as usize, d, o, w);
-            if use_buckets {
-                let tc = &g.pre.tag_coords_3[v * 3..v * 3 + 3];
-                let dv = &d[v * sb + o..v * sb + o + w];
-                for (axis, &t) in tc.iter().enumerate() {
-                    let b = axis * m + t as usize;
-                    (k.xor_into)(&mut ws.bucket_data[b * sb + o..b * sb + o + w], dv);
-                }
+    let bucket0 = tape.alloc(nb);
+    if use_buckets {
+        ws.bucket_list.clear();
+        ws.bucket_list.resize(nb, Vec::new());
+        for &(v, _) in &ws.order {
+            let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
+            for (axis, &t) in tc.iter().enumerate() {
+                ws.bucket_list[axis * m + t as usize].push(v);
+            }
+        }
+        for b in 0..nb {
+            if !ws.bucket_list[b].is_empty() {
+                tape.set(bucket0 + b as u32, &ws.bucket_list[b]);
             }
         }
     }
@@ -247,13 +287,13 @@ pub fn solve(
     let q = ws.resid_rows.len();
     ws.dense.clear();
     ws.dense.resize(q * uw, 0);
-    ws.dense_rhs.clear();
-    ws.dense_rhs.resize(q * sb, 0);
+    // Dense right-hand sides: q residual rows then 2h heavy rows.
+    let rhs0 = tape.alloc(q + 2 * h);
     for (qi, &r) in ws.resid_rows.iter().enumerate() {
         let r = r as usize;
-        let rhs = &mut ws.dense_rhs[qi * sb..(qi + 1) * sb];
+        let at = tape.begin(false, rhs0 + qi as u32);
         if r < mrx {
-            rhs.copy_from_slice(src.row(r));
+            tape.push_src(SRC | r as u32);
         }
         let row = &mut ws.dense[qi * uw..(qi + 1) * uw];
         for idx in ws.row_off[r]..ws.row_off[r + 1] {
@@ -262,9 +302,10 @@ pub fn solve(
                 *x ^= *y;
             }
             if ws.col_state[c] != INACTIVE {
-                (k.xor_into)(rhs, &d[c * sb..(c + 1) * sb]);
+                tape.push_src(c as u32);
             }
         }
+        tape.end_srcs(at);
     }
 
     // ---- Heavy rows: heavy_a/heavy_b (h x u) = TagA/TagB (h x n) * F (n x u).
@@ -348,38 +389,33 @@ pub fn solve(
     // Heavy right-hand sides: rows [0, h) for A, [h, 2h) for B, from the
     // peeled D0 values, either per column or through the buckets, whichever
     // has fewer sources; applied four sources at a time.
-    ws.heavy_rhs.clear();
-    ws.heavy_rhs.resize(2 * h * sb, 0);
-    let mut ins: Vec<&[u8]> = Vec::with_capacity(nb.min(ws.order.len()));
-    let mut masks: Vec<u128> = Vec::with_capacity(ins.capacity());
-    if !use_buckets {
-        for &(v, _) in &ws.order {
-            let v = v as usize;
-            let tc = &g.pre.tag_coords_3[v * 3..v * 3 + 3];
-            let (t0, t1, t2) = (g.pre.tag_r[tc[0] as usize], g.pre.tag_r[m + tc[1] as usize], g.pre.tag_r[2 * m + tc[2] as usize]);
-            ins.push(&d[v * sb..(v + 1) * sb]);
-            masks.push((t0.a ^ t1.a ^ t2.a) as u128 | (((t0.b ^ t1.b ^ t2.b) as u128) << h));
-        }
-    } else {
-        ws.bucket_touched.clear();
-        ws.bucket_touched.resize(nb, false);
-        for &(v, _) in &ws.order {
-            let tc = &g.pre.tag_coords_3[v as usize * 3..v as usize * 3 + 3];
-            for (axis, &t) in tc.iter().enumerate() {
-                ws.bucket_touched[axis * m + t as usize] = true;
+    // Output row j (< 2h) gathers the inputs whose mask has bit j.
+    for j in 0..2 * h {
+        let at = tape.begin(false, rhs0 + (q + j) as u32);
+        let (part_b, r) = (j >= h, j % h);
+        if !use_buckets {
+            for &(v, _) in &ws.order {
+                let v = v as usize;
+                let tc = &g.pre.tag_coords_3[v * 3..v * 3 + 3];
+                let (t0, t1, t2) = (g.pre.tag_r[tc[0] as usize], g.pre.tag_r[m + tc[1] as usize], g.pre.tag_r[2 * m + tc[2] as usize]);
+                let mk = if part_b { t0.b ^ t1.b ^ t2.b } else { t0.a ^ t1.a ^ t2.a };
+                if mk >> r & 1 != 0 {
+                    tape.push_src(v as u32);
+                }
+            }
+        } else {
+            for b in 0..nb {
+                if !ws.bucket_list[b].is_empty() {
+                    let t = g.pre.tag_r[b];
+                    let mk = if part_b { t.b } else { t.a };
+                    if mk >> r & 1 != 0 {
+                        tape.push_src(bucket0 + b as u32);
+                    }
+                }
             }
         }
-        for b in 0..nb {
-            if ws.bucket_touched[b] {
-                let t = g.pre.tag_r[b];
-                ins.push(&ws.bucket_data[b * sb..(b + 1) * sb]);
-                masks.push(t.a as u128 | ((t.b as u128) << h));
-            }
-        }
+        tape.end_srcs(at);
     }
-    let zero = if 2 * h == 128 { u128::MAX } else { (1u128 << (2 * h)) - 1 };
-    fr::apply(k, sb, &mut ws.heavy_rhs, &ins, &masks, zero, &mut ws.fr);
-    drop(ins);
 
     // ---- Gauss-Jordan over GF(2) on residual rows; the 2h heavy rows (A
     // then B parts) ride along as rows that are reduced but never pivots.
@@ -387,10 +423,8 @@ pub fn solve(
     ws.dense.truncate(q * uw);
     ws.dense.extend_from_slice(&ws.heavy_a);
     ws.dense.extend_from_slice(&ws.heavy_b);
-    ws.dense_rhs.truncate(q * sb);
-    ws.dense_rhs.extend_from_slice(&ws.heavy_rhs);
     let mut pivots: Vec<(u32, u32)> = Vec::new(); // (column, logical row)
-    gj::eliminate(k, &mut ws.dense, uw, u, nrows, q, &mut ws.dense_rhs, sb, &mut ws.gj, &mut pivots);
+    gj::eliminate(&mut ws.dense, uw, u, nrows, q, tape, rhs0, &mut ws.gj, &mut pivots);
     let mut is_pivot = vec![false; u];
     for &(col, _) in &pivots {
         is_pivot[col as usize] = true;
@@ -410,46 +444,39 @@ pub fn solve(
             pa[r] |= ((ws.dense[(q + r) * uw + w] & bit != 0) as u64) << j;
             pb[r] |= ((ws.dense[(q + h + r) * uw + w] & bit != 0) as u64) << j;
         }
-        // rhs_a ^= theta * rhs_b (heavy rows are never permuted)
-        let (ha, hb) = ws.dense_rhs[q * sb..].split_at_mut(h * sb);
-        let (ra, rb) = (&mut ha[r * sb..(r + 1) * sb], &hb[r * sb..(r + 1) * sb]);
-        (k.mul_x_xor_into)(ra, rb);
     }
-    ws.free_out.clear();
-    ws.free_out.resize(f * sb, 0);
-    pencil::solve(k, h, f, &mut pa[..h], &mut pb[..h], &mut ws.dense_rhs[q * sb..(q + h) * sb], sb, &mut ws.free_out, &mut ws.pencil)
-        .map_err(|_| SolveError::RankDeficient)?;
-    let hr = &ws.free_out;
+    // rhs_a ^= theta * rhs_b (heavy rows are never permuted). Recorded only
+    // when f > 0: with no free column the pencil has nothing to solve.
+    if f > 0 {
+        for r in 0..h {
+            tape.mulx_xor(rhs0 + (q + r) as u32, rhs0 + (q + h + r) as u32);
+        }
+    }
+    let free_out = tape.alloc(f);
+    pencil::solve(tape, h, f, &mut pa[..h], &mut pb[..h], rhs0 + q as u32, free_out).map_err(|_| SolveError::RankDeficient)?;
     // Free inactive columns.
     for (j, &c) in free.iter().enumerate() {
-        let col = ws.inactive[c] as usize;
-        d[col * sb..(col + 1) * sb].copy_from_slice(&hr[j * sb..(j + 1) * sb]);
+        tape.set(ws.inactive[c], &[free_out + j as u32]);
     }
     // Pivot inactive columns: row = pivot + free columns.
     for &(col, pr) in &pivots {
         let pr = pr as usize;
         let pphys = ws.gj.perm[pr] as usize;
-        let dcol = ws.inactive[col as usize] as usize;
-        let (lo, rest) = d.split_at_mut(dcol * sb);
-        let (dst, hi) = rest.split_at_mut(sb);
-        dst.copy_from_slice(&ws.dense_rhs[pphys * sb..(pphys + 1) * sb]);
+        let dcol = ws.inactive[col as usize];
+        let at = tape.begin(false, dcol);
+        tape.push_src(rhs0 + pphys as u32);
         for &fc in &free {
             if ws.dense[pr * uw + fc / 64] & (1u64 << (fc % 64)) != 0 {
-                let fcol = ws.inactive[fc] as usize;
-                let srcb = if fcol < dcol { &lo[fcol * sb..(fcol + 1) * sb] } else { &hi[(fcol - dcol - 1) * sb..(fcol - dcol) * sb] };
-                (k.xor_into)(dst, srcb);
+                tape.push_src(ws.inactive[fc]);
             }
         }
+        tape.end_srcs(at);
     }
 
     // ---- Data pass 2: final peeled values.
-    let chunk = chunk_bytes(sb);
-    for o in (0..sb).step_by(chunk) {
-        let w = chunk.min(sb - o);
-        for idx in 0..ws.order.len() {
-            let (v, r) = ws.order[idx];
-            peel_value(k, ws, src, mrx, sb, v as usize, r as usize, d, o, w);
-        }
+    for i in 0..ws.order.len() {
+        let (v, r) = ws.order[i];
+        record_peel(tape, ws, mrx, v as usize, r as usize, false);
     }
     Ok(())
 }
@@ -733,45 +760,22 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
     ws.inactive.len() <= ucap
 }
 
-/// `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`.
+/// Records `D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]`; in pass 1
+/// (`skip_inactive`) the inactive columns count as zero.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn peel_value(k: &KernelTable, ws: &Workspace, src: &dyn RowSource, mrx: usize, sb: usize, v: usize, r: usize, d: &mut [u8], o: usize, w: usize) {
-    let (lo, rest) = d.split_at_mut(v * sb);
-    let (dst, hi) = rest.split_at_mut(sb);
-    let dst = &mut dst[o..o + w];
-    let mut srcs: [&[u8]; 16] = [&[]; 16];
-    let mut ns = 0;
-    let mut acc = false;
+fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool) {
+    let at = tape.begin(false, v as u32);
     if r < mrx {
-        srcs[0] = &src.row(r)[o..o + w];
-        ns = 1;
+        tape.push_src(SRC | r as u32);
     }
     for idx in ws.row_off[r]..ws.row_off[r + 1] {
-        let c = ws.row_cols[idx as usize] as usize;
-        if c == v {
+        let c = ws.row_cols[idx as usize];
+        if c as usize == v || (skip_inactive && ws.col_state[c as usize] == INACTIVE) {
             continue;
         }
-        if ns == srcs.len() {
-            (k.xor_many)(dst, &srcs, acc);
-            acc = true;
-            ns = 0;
-        }
-        srcs[ns] = if c < v { &lo[c * sb + o..c * sb + o + w] } else { &hi[(c - v - 1) * sb + o..(c - v - 1) * sb + o + w] };
-        ns += 1;
+        tape.push_src(c);
     }
-    if ns > 0 {
-        (k.xor_many)(dst, &srcs[..ns], acc);
-    } else if !acc {
-        dst.fill(0);
-    }
-}
-
-/// Bytes per chunk of the peeling passes (a multiple of 64). Whole blocks
-/// measured fastest with the scalar kernels on Apple M-series (128..512-byte
-/// chunks were 10..50% slower); a strip-major tape executor may change this.
-fn chunk_bytes(sb: usize) -> usize {
-    sb
+    tape.end_srcs(at);
 }
 
 /// In-place transpose of a 64x64 bit matrix: bit `j` of row `i` becomes bit

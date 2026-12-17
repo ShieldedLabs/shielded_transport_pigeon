@@ -202,15 +202,26 @@ fn pencil_parts() {
     let h = 48;
     let a0: Vec<u64> = (0..h).map(|_| rnd() & ((1 << h) - 1)).collect();
     let b0: Vec<u64> = (0..h).map(|_| rnd() & ((1 << h) - 1)).collect();
-    let rhs0: Vec<u8> = (0..h * sb).map(|_| rnd() as u8).collect();
-    let mut out = vec![0u8; h * sb];
-    let mut ws = super::pencil::PencilWs::default();
+    let rows: Vec<Vec<u8>> = (0..h).map(|_| (0..sb).map(|_| rnd() as u8).collect()).collect();
+    let rows: Vec<&[u8]> = rows.iter().map(|r| &r[..]).collect();
+    let mut tape = super::tape::Tape::default();
     let reps = 20_000;
     let mut ok = 0;
+    let mut buf = Vec::new();
     let t = Instant::now();
     for _ in 0..reps {
-        let (mut a, mut b, mut rhs) = (a0.clone(), b0.clone(), rhs0.clone());
-        ok += super::pencil::solve(k, h, h, &mut a, &mut b, &mut rhs, sb, &mut out, &mut ws).is_ok() as u32;
+        let (mut a, mut b) = (a0.clone(), b0.clone());
+        tape.clear(0);
+        let rhs = tape.alloc(h);
+        for r in 0..h {
+            tape.set(rhs + r as u32, &[super::tape::SRC | r as u32]);
+        }
+        let out = tape.alloc(h);
+        ok += super::pencil::solve(&mut tape, h, h, &mut a, &mut b, rhs, out).is_ok() as u32;
+        buf.resize(tape.nslots, [0u64; 8]);
+        for strip in 0..sb / 64 {
+            super::tape::exec(&tape, k, &rows, strip, &mut buf, 0, tape.len());
+        }
     }
     println!("pencil 48x48 S={sb}: {:.2} us (ok {ok})", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
 }
