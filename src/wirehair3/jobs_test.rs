@@ -252,6 +252,54 @@ fn pocket_packets(enc: &Encoder, k: u32, at: u32, lost: u32, extra: u32) -> Vec<
     out
 }
 
+/// Up to 64 rows are solved on coefficient vectors only while few blocks are missing:
+/// combining many missing blocks from the rows costs more than a solve on data.
+#[test]
+fn decoder_small_k_many_missing_solves_on_data() {
+    for (k, lost, sym) in [(64u32, 1u32, true), (64, 11, true), (64, 12, false), (64, 64, false), (48, 19, true), (48, 21, false), (32, 32, true), (16, 16, true)] {
+        let desc = Descriptor::new_pq(k as u64 * 1408 - 3, 1408).unwrap();
+        let m = msg(desc.message_bytes as usize, k as u64 * 131 + lost as u64);
+        let enc = Encoder::new(desc, &m).unwrap();
+        let pk = pocket_packets(&enc, k, 0, lost, 3);
+        let mut c = Decoder::new(desc, 8).unwrap();
+        for (id, p) in &pk {
+            if c.push_packet(*id, p).unwrap() == DecodeStatus::Decoded {
+                break;
+            }
+        }
+        assert_eq!(c.sym_lanes != 0, sym, "K={k} lost={lost}");
+        let mut rc = vec![0u8; m.len()];
+        c.recover_into(&mut rc).unwrap();
+        assert!(rc == m, "K={k} lost={lost}");
+        // Deferred, one step at a time.
+        let mut d = Decoder::new_deferred(desc, 8).unwrap();
+        let mut st = DecodeStatus::NeedMore;
+        for (id, p) in &pk {
+            d.push_packet_deferred(*id, p).unwrap();
+            while d.solve_pending() {
+                st = d.run_solve(&mut EncodeBudget::steps(1)).unwrap();
+            }
+            if st == DecodeStatus::Decoded {
+                break;
+            }
+        }
+        assert_eq!(d.sym_lanes != 0, sym, "deferred K={k} lost={lost}");
+        rc.fill(0);
+        d.recover_into(&mut rc).unwrap();
+        assert!(rc == m, "deferred K={k} lost={lost}");
+        // With the encoder's plan offered (symbolic itself up to 32 blocks): the same.
+        let plan = EncoderPlan::new(desc).unwrap();
+        for (in_place, steps) in [(true, 0), (false, 0), (true, 1), (false, 1)] {
+            let (d, out) = decode_with_plan(desc, &plan, &pk, in_place, steps);
+            assert!(out == m, "with plan K={k} lost={lost} in_place={in_place} steps={steps}");
+            // (One step per packet: more than K rows are in before the solve starts.)
+            if steps == 0 {
+                assert_eq!(d.sym_lanes != 0, sym, "with plan K={k} lost={lost} in_place={in_place}");
+            }
+        }
+    }
+}
+
 /// The resumable solve (one bounded step per call, packets pushed while it runs)
 /// recovers exactly what the blocking solve does.
 #[test]
@@ -326,6 +374,10 @@ fn decoder_in_place_matches_message() {
         (Descriptor::new_pq(40 * 1408, 1408).unwrap(), 5, 5, None),
         (Descriptor::new_pq(40 * 1408 - 1000, 1408).unwrap(), 30, 10, None),
         (Descriptor::new_pq(2 * 1408 - 1, 1408).unwrap(), 1, 1, None),
+        // Small K with many blocks missing: solved on data, not on coefficient vectors.
+        (Descriptor::new_pq(64 * 1408, 1408).unwrap(), 0, 64, None),
+        (Descriptor::new_pq(64 * 1408 - 100, 1408).unwrap(), 20, 30, None),
+        (Descriptor::new_pq(48 * 1408 - 7, 1408).unwrap(), 10, 21, None),
         (Descriptor::new_pq(41000 * 576 - 9, 576).unwrap(), 20000, 300, Some(true)),
     ] {
         let k = desc.block_count;

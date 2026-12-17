@@ -304,6 +304,10 @@ fn emit_from_d(g: &Graph, k: &KernelTable, d: &[u8], sb: usize, id: u32, out: &m
 /// the portable kernel, so it stops at K = 16 (35 us setup + 5 us per
 /// repair, vs 91 us + 0.1 us).
 const SYM_MAX_LANES_DEC: usize = 64;
+/// The symbolic decode is used while `missing * lanes^2` is at most this: measured
+/// against the solve on data at block sizes 1216 and 9152, it is ahead for any loss
+/// up to 32 lanes, and up to about 11 missing blocks at 64 lanes.
+const SYM_MAX_WORK: usize = 48_000;
 const SYM_MAX_LANES_ENC: usize = 16;
 const SYM_MAX_LANES_ENC_FAST_MUL: usize = 32;
 
@@ -1547,6 +1551,19 @@ impl Decoder {
         true
     }
 
+    /// Whether `lanes` rows are solved on coefficient vectors (one lane per row) and
+    /// the missing blocks combined from the row data by multiplications. That
+    /// combination costs `missing * lanes` block multiplications, so with many blocks
+    /// missing the solve on data is the cheaper one ([`SYM_MAX_WORK`]).
+    fn sym_solve(&self, lanes: usize) -> bool {
+        let sb = self.desc.block_bytes as usize;
+        if !(lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb) {
+            return false;
+        }
+        let miss = self.sys_row[..self.desc.block_count as usize].iter().filter(|&&r| r == 0).count();
+        miss * lanes * lanes <= SYM_MAX_WORK
+    }
+
     fn solve_step(&mut self, mut msg: Option<&mut [u8]>, plan: Option<&EncoderPlan>) -> Result<()> {
         let sb = self.desc.block_bytes as usize;
         let k = self.desc.block_count as usize;
@@ -1561,7 +1578,7 @@ impl Decoder {
         }
         if let (None, Some(p)) = (&self.job, plan) {
             let lanes = self.ids.len();
-            if lanes >= k && !(lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb) && self.start_planned(p, lanes) {
+            if lanes >= k && !self.sym_solve(lanes) && self.start_planned(p, lanes) {
                 return Ok(());
             }
         }
@@ -1572,7 +1589,7 @@ impl Decoder {
         }
         if self.job.is_none() {
             let lanes = self.ids.len();
-            if lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb {
+            if self.sym_solve(lanes) {
                 // Symbolic mode: a single small solve.
                 self.tried = lanes;
                 self.try_decode(None)?;
@@ -1831,7 +1848,7 @@ impl Decoder {
     fn try_decode(&mut self, par: Option<&ParallelFor<'_>>) -> Result<DecodeStatus> {
         let sb = self.desc.block_bytes as usize;
         let lanes = self.ids.len();
-        let sym = lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb;
+        let sym = self.sym_solve(lanes);
         if !sym && par.is_none() {
             // The resumable solve, run to its end: it recovers only the missing blocks.
             self.job = None;
