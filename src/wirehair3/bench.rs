@@ -20,8 +20,6 @@ fn per_op_us<F: FnMut()>(reps: u32, mut f: F) -> f64 {
     t.elapsed().as_secs_f64() * 1e6 / reps as f64
 }
 
-#[test]
-
 /// Fresh `new` against `new_reusing` (a caller-held previous coder, like the
 /// C++ arena). Same K list/S env as `wirehair3_vs_v1`.
 #[test]
@@ -74,6 +72,7 @@ fn wirehair3_reuse() {
     }
 }
 
+#[test]
 #[ignore]
 fn wirehair3_vs_v1() {
     let ks: Vec<u32> = std::env::var("WH3_BENCH_K")
