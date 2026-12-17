@@ -308,6 +308,9 @@ const SYM_MAX_LANES_DEC: usize = 64;
 /// against the solve on data at block sizes 1216 and 9152, it is ahead for any loss
 /// up to 32 lanes, and up to about 11 missing blocks at 64 lanes.
 const SYM_MAX_WORK: usize = 48_000;
+/// Output-sum mul-add bytes (`rows * block bytes` per missing block) one step of an
+/// in-place symbolic decode writes: about 45 us on an Apple M core.
+const SYM_EMIT_STEP_BYTES: usize = 1 << 20;
 const SYM_MAX_LANES_ENC: usize = 16;
 const SYM_MAX_LANES_ENC_FAST_MUL: usize = 32;
 
@@ -930,6 +933,10 @@ pub struct Decoder {
     decoded: bool,
     /// Symbolic mode: `d` holds coefficient vectors over this many rows.
     sym_lanes: usize,
+    /// Symbolic in-place decode: the next block id whose output sum is still to be
+    /// written to the caller's buffer (the coefficient solve is done; `decoded` is set,
+    /// but the solve is reported done only once this is `None`).
+    sym_emit: Option<u32>,
     /// The resumable solve ([`Self::run_solve`]) in progress.
     job: Option<Box<SolveJob>>,
     /// Row count of the last rejected solve: no new attempt until more rows arrive.
@@ -1087,6 +1094,7 @@ impl Decoder {
             ws,
             decoded: false,
             sym_lanes: 0,
+            sym_emit: None,
             job: None,
             tried: 0,
             pre_job,
@@ -1106,7 +1114,7 @@ impl Decoder {
     }
 
     pub fn is_decoded(&self) -> bool {
-        self.decoded
+        self.finished()
     }
 
     /// Received packet count held by the decoder.
@@ -1132,7 +1140,7 @@ impl Decoder {
 
     fn push_packet_with(&mut self, id: u32, data: &[u8], par: Option<&ParallelFor<'_>>) -> Result<DecodeStatus> {
         if !self.insert(id, data)? {
-            return Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
+            return Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
         }
         // With in-place rows a solve needs the message buffer: see `solve_in_place`.
         if self.ids.len() < self.desc.block_count as usize || self.in_place {
@@ -1148,14 +1156,15 @@ impl Decoder {
     /// in bounded steps through [`Self::run_solve`] ([`Self::solve_pending`]).
     pub fn push_packet_deferred(&mut self, id: u32, data: &[u8]) -> Result<DecodeStatus> {
         self.insert(id, data)?;
-        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+        Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
 
     /// True while [`Self::run_solve`] has work: a deferred graph to build, a solve in progress, or at least K rows
     /// and more of them than at the last rejected attempt.
     pub fn solve_pending(&self) -> bool {
-        !self.decoded
-            && (self.pre_job.is_some() || self.job.is_some() || (self.ids.len() >= self.desc.block_count as usize && self.ids.len() > self.tried))
+        self.sym_emit.is_some()
+            || !self.decoded
+                && (self.pre_job.is_some() || self.job.is_some() || (self.ids.len() >= self.desc.block_count as usize && self.ids.len() > self.tried))
     }
 
     /// Advances the pending solve while `budget` allows, one bounded step per budget
@@ -1169,7 +1178,7 @@ impl Decoder {
         while self.solve_pending() && budget.take() {
             self.solve_step(None, None)?;
         }
-        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+        Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
 
     /// Registers systematic packet `id` (`id < K`) as received *in place*: the caller
@@ -1186,7 +1195,7 @@ impl Decoder {
             return Err(Error::InvalidInput);
         }
         if self.decoded {
-            return Ok(DecodeStatus::Decoded);
+            return Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
         }
         if self.sys_row[id as usize] != 0 {
             return Ok(DecodeStatus::NeedMore);
@@ -1216,7 +1225,7 @@ impl Decoder {
         while self.solve_pending() && budget.take() {
             self.solve_step(Some(&mut *msg), None)?;
         }
-        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+        Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
 
     /// Whether [`Self::run_solve_with_plan`] and [`Self::run_solve_in_place_with_plan`] have
@@ -1224,7 +1233,7 @@ impl Decoder {
     /// [`Self::solve_pending`] it does not count the precode graph of a
     /// [`Self::new_deferred`] decoder, which a solve from the plan never needs.
     pub fn solve_pending_with_plan(&self) -> bool {
-        !self.decoded && (self.job.is_some() || (self.ids.len() >= self.desc.block_count as usize && self.ids.len() > self.tried))
+        self.sym_emit.is_some() || !self.decoded && (self.job.is_some() || (self.ids.len() >= self.desc.block_count as usize && self.ids.len() > self.tried))
     }
 
     /// [`Self::run_solve`] with the encoder's plan of this code at hand (the same
@@ -1244,7 +1253,7 @@ impl Decoder {
         while self.solve_pending_with_plan() && budget.take() {
             self.solve_step(None, Some(plan))?;
         }
-        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+        Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
 
     /// [`Self::run_solve_in_place`] with the encoder's plan at hand, as
@@ -1256,7 +1265,7 @@ impl Decoder {
         while self.solve_pending_with_plan() && budget.take() {
             self.solve_step(Some(&mut *msg), Some(plan))?;
         }
-        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+        Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
 
     /// Blocking [`Self::run_solve_in_place`]: with at least K rows, one whole solve
@@ -1265,19 +1274,21 @@ impl Decoder {
         if msg.len() as u64 != self.desc.message_bytes {
             return Err(Error::InvalidSize);
         }
-        if self.decoded {
+        if self.finished() {
             return Ok(DecodeStatus::Decoded);
         }
-        if self.ids.len() < self.desc.block_count as usize {
-            return Ok(DecodeStatus::NeedMore);
-        }
-        self.job = None;
-        self.build_step(&mut { i64::MAX })?;
-        self.solve_step(Some(&mut *msg), None)?;
-        while self.job.is_some() {
+        if self.sym_emit.is_none() {
+            if self.ids.len() < self.desc.block_count as usize {
+                return Ok(DecodeStatus::NeedMore);
+            }
+            self.job = None;
+            self.build_step(&mut { i64::MAX })?;
             self.solve_step(Some(&mut *msg), None)?;
         }
-        Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
+        while self.job.is_some() || self.sym_emit.is_some() {
+            self.solve_step(Some(&mut *msg), None)?;
+        }
+        Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore })
     }
 
     /// The row source of a solve: `msg` is the in-place message buffer, if any.
@@ -1300,13 +1311,21 @@ impl Decoder {
     }
 
     /// After a symbolic in-place solve: every block that is not in place goes to `msg`.
-    fn finish_sym_in_place(&mut self, msg: &mut [u8]) -> Result<()> {
+    /// One bounded step of the in-place symbolic output: from block `sym_emit` on, writes
+    /// the blocks that are not in place home, until about [`SYM_EMIT_STEP_BYTES`] of
+    /// output-sum mul-adds; the last step sets the decoder finished.
+    fn sym_emit_step(&mut self, msg: &mut [u8]) -> Result<()> {
         let sb = self.desc.block_bytes as usize;
-        self.pad_last(msg);
+        let Some(from) = self.sym_emit else { return Ok(()) };
         let mut tmp = vec![0u8; sb];
         let mut cv = [0u8; SYM_MAX_LANES_DEC * 8];
         let sbc = sym_bytes(self.sym_lanes);
-        for id in 0..self.desc.block_count {
+        let mut room = SYM_EMIT_STEP_BYTES;
+        for id in from..self.desc.block_count {
+            if room == 0 {
+                self.sym_emit = Some(id);
+                return Ok(());
+            }
             let len = self.desc.packet_bytes(id) as usize;
             let home = id as usize * sb;
             match self.sys_row[id as usize].checked_sub(1) {
@@ -1316,9 +1335,11 @@ impl Decoder {
                     let rows = self.mixed_rows(msg);
                     emit_from_coef(&self.graph, self.kern, &self.d, sbc, self.sym_lanes, &rows, id, &mut cv[..sbc], &mut tmp)?;
                     msg[home..home + len].copy_from_slice(&tmp[..len]);
+                    room = room.saturating_sub(self.sym_lanes * sb);
                 }
             }
         }
+        self.sym_emit = None;
         self.out_mode = OUT_IN_PLACE;
         Ok(())
     }
@@ -1564,7 +1585,18 @@ impl Decoder {
         miss * lanes * lanes <= SYM_MAX_WORK
     }
 
+    /// Solved and, in place, every missing block written home.
+    fn finished(&self) -> bool {
+        self.decoded && self.sym_emit.is_none()
+    }
+
     fn solve_step(&mut self, mut msg: Option<&mut [u8]>, plan: Option<&EncoderPlan>) -> Result<()> {
+        if self.sym_emit.is_some() {
+            return match msg {
+                Some(m) => self.sym_emit_step(m),
+                None => Err(Error::InvalidInput),
+            };
+        }
         let sb = self.desc.block_bytes as usize;
         let k = self.desc.block_count as usize;
         let via = self.job.as_ref().map_or(0, |j| j.via);
@@ -1594,7 +1626,9 @@ impl Decoder {
                 self.tried = lanes;
                 self.try_decode(None)?;
                 if let (true, Some(msg)) = (self.decoded, msg) {
-                    self.finish_sym_in_place(msg)?;
+                    // The output sums follow in bounded steps.
+                    self.pad_last(msg);
+                    self.sym_emit = Some(0);
                 }
                 return Ok(());
             }
@@ -1856,7 +1890,7 @@ impl Decoder {
             while self.job.is_some() {
                 self.solve_step(None, None)?;
             }
-            return Ok(if self.decoded { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
+            return Ok(if self.finished() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore });
         }
         let n = self.graph.pm.n as usize;
         let r = if sym {

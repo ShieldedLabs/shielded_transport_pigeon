@@ -53,6 +53,9 @@ fn pq_rx_decode_bench() {
                 }
             }
             let m = lost.iter().filter(|&&l| l).count();
+            if m == 0 {
+                continue;
+            }
             miss = m;
             let mut dec = Decoder::new(len, s).unwrap();
             dec.set_deferred(true);
@@ -80,6 +83,9 @@ fn pq_rx_decode_bench() {
                 nsteps += 1;
             }
             decs.push(t.elapsed().as_secs_f64() * 1e6);
+            if std::env::var("PQRX_VERBOSE").is_ok() {
+                println!("  rep {rep}: missing {m}, decode {:.0} us, max step so far {maxs:.0} us", decs[decs.len() - 1]);
+            }
             let mut out = vec![0u8; len];
             assert!(dec.recover_into(&mut out) && out == msg[..]);
         }
@@ -87,11 +93,11 @@ fn pq_rx_decode_bench() {
         decs.sort_by(f64::total_cmp);
         println!(
             "PQRX len={len} S={s} K={k} missing~{miss}: systematic adds {:.0} us, decode (repairs+steps) median {:.0} us min {:.0}, max step {:.0} us, steps/rep {}",
-            adds[reps / 2],
-            decs[reps / 2],
+            adds[adds.len() / 2],
+            decs[decs.len() / 2],
             decs[0],
             maxs,
-            nsteps / reps
+            nsteps / decs.len().max(1)
         );
     }
 }

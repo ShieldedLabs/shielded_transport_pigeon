@@ -508,6 +508,54 @@ fn decoder_in_place_late_systematic() {
     }
 }
 
+/// A symbolic (coefficient-vector) in-place solve writes its output sums in bounded
+/// steps: the solve is not reported done before the last one, a late systematic block
+/// written home meanwhile is harmless, and stepped and blocking give the message.
+#[test]
+fn decoder_in_place_symbolic_steps() {
+    for (k, lost) in [(40u32, 25u32), (32, 32), (16, 9)] {
+        let desc = Descriptor::new_pq(k as u64 * 9152 - 77, 9152).unwrap();
+        let sb = desc.block_bytes as usize;
+        let m = msg(desc.message_bytes as usize, k as u64 * 7 + lost as u64);
+        let enc = Encoder::new(desc, &m).unwrap();
+        let pk = pocket_packets(&enc, k, 0, lost, 2);
+        for blocking in [false, true] {
+            let mut buf = vec![0x5Au8; m.len()];
+            let mut d = Decoder::new_deferred(desc, 8).unwrap();
+            for (id, p) in &pk {
+                if *id < k {
+                    let home = *id as usize * sb;
+                    buf[home..home + p.len()].copy_from_slice(p);
+                    d.push_in_place(*id).unwrap();
+                } else {
+                    d.push_packet_deferred(*id, p).unwrap();
+                }
+            }
+            if blocking {
+                assert_eq!(d.solve_in_place(&mut buf).unwrap(), DecodeStatus::Decoded);
+            } else {
+                let mut steps = 0u64;
+                while d.run_solve_in_place(&mut buf, &mut EncodeBudget::steps(1)).unwrap() != DecodeStatus::Decoded {
+                    steps += 1;
+                    assert!(steps < 10_000 && d.solve_pending() && !d.is_decoded(), "K={k}");
+                    if steps == 2 {
+                        let id = lost / 2;
+                        let home = id as usize * sb;
+                        let len = desc.packet_bytes(id) as usize;
+                        buf[home..home + len].copy_from_slice(&m[home..home + len]);
+                        let r = d.push_in_place(id);
+                        assert!(matches!(r, Ok(DecodeStatus::NeedMore) | Err(Error::PoolFull)), "K={k}: {r:?}");
+                    }
+                }
+                // Coefficient solve, then at least two steps of output sums (1 MiB each).
+                assert!(lost < 20 || steps >= 3, "K={k}: {steps} steps");
+            }
+            assert!(d.is_decoded() && !d.solve_pending(), "K={k}");
+            assert!(buf == m, "K={k} blocking={blocking}");
+        }
+    }
+}
+
 /// Decodes `pk` with the encoder plan at hand, in place or not, `steps` budget steps per
 /// packet once K rows are in (0: all at once). Returns the decoder and the message.
 fn decode_with_plan(desc: Descriptor, plan: &EncoderPlan, pk: &[(u32, Vec<u8>)], in_place: bool, steps: u64) -> (Decoder, Vec<u8>) {

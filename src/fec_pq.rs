@@ -354,6 +354,13 @@ pub const INLINE_SOLVE_BYTES: usize = 256 << 10;
 /// Systematic ids one [`Decoder::run`] step registers with the solver (no data moves:
 /// each is a few stores, about 2 ns).
 const REGISTER_STEP_IDS: usize = 16 << 10;
+/// A small unit (K <= [`SYM_MAX_K`]) is solved inside [`Decoder::add`] only while its
+/// coefficient-vector decode, about 90 us plus 45 us per MiB of `missing * rows * S`
+/// output sums on an Apple M core, stays near 180 us: `missing * K * S` at most this.
+/// A heavier one goes to the decode service, which writes the sums in bounded steps.
+pub const INLINE_SYM_MAX_BYTES: usize = 2 << 20;
+/// Largest K whose decode can be symbolic (Wirehair V3 decodes up to 64 rows that way).
+const SYM_MAX_K: usize = 64;
 
 /// A PQ decoder for one unit, owned by the pump.
 ///
@@ -499,7 +506,10 @@ impl Decoder {
             }
             Self::feed(self.dec.as_mut().expect("solver"), id, data)?;
         }
-        if !self.deferred || self.k * self.s <= INLINE_SOLVE_BYTES {
+        // A small unit is solved here, unless its symbolic decode would be long
+        // (`missing * K * S`, rows taken as K): the service splits that one.
+        let inline = self.k * self.s <= INLINE_SOLVE_BYTES && (self.k > SYM_MAX_K || (self.k - self.sys) * self.k * self.s <= INLINE_SYM_MAX_BYTES);
+        if !self.deferred || inline {
             return self.run(&mut crate::wirehair::EncodeBudget::unlimited());
         }
         Ok(if self.done { Push::Done } else { Push::NeedMore })
