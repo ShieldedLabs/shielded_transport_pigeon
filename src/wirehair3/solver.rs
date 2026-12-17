@@ -23,6 +23,7 @@
 
 use super::kernels::KernelTable;
 use super::fr;
+use super::gj;
 use super::pencil;
 use super::prf::{PcParams, Precode, PrfKeys};
 
@@ -62,6 +63,7 @@ pub struct Workspace {
     heavy_rhs: Vec<u8>,
     bucket_touched: Vec<bool>,
     fr: fr::Fr4,
+    gj: gj::GjWs,
     bucket_bits: Vec<u64>,
     bucket_data: Vec<u8>,
     tmp_cols: Vec<u16>,
@@ -428,51 +430,16 @@ pub fn solve(
     drop(ins);
 
     prof_mark(&mut __pt, "Gauss-Jordan over GF(2");
-    // ---- Gauss-Jordan over GF(2) on residual rows.
-    let mut pivots: Vec<(u32, u32)> = Vec::new(); // (column, dense row)
-    let mut rank = 0usize;
-    for col in 0..u {
-        let (w, bit) = (col / 64, 1u64 << (col % 64));
-        let Some(pr) = (rank..q).find(|&i| ws.dense[i * uw + w] & bit != 0) else { continue };
-        if pr != rank {
-            for x in 0..uw {
-                ws.dense.swap(pr * uw + x, rank * uw + x);
-            }
-            let (lo, hi) = ws.dense_rhs.split_at_mut(pr * sb);
-            lo[rank * sb..(rank + 1) * sb].swap_with_slice(&mut hi[..sb]);
-        }
-        for i in 0..q {
-            if i != rank && ws.dense[i * uw + w] & bit != 0 {
-                for x in w..uw {
-                    let y = ws.dense[rank * uw + x];
-                    ws.dense[i * uw + x] ^= y;
-                }
-                let (dst, srcr) = two_rows(&mut ws.dense_rhs, i, rank, sb);
-                (k.xor_into)(dst, srcr);
-            }
-        }
-        pivots.push((col as u32, rank as u32));
-        rank += 1;
-    }
-    // Reduce heavy rows by the binary pivots.
-    for &(col, pr) in &pivots {
-        let (w, bit) = (col as usize / 64, 1u64 << (col % 64));
-        let prow = pr as usize;
-        for r in 0..h {
-            if ws.heavy_a[r * uw + w] & bit != 0 {
-                for x in 0..uw {
-                    ws.heavy_a[r * uw + x] ^= ws.dense[prow * uw + x];
-                }
-                (k.xor_into)(&mut ws.heavy_rhs[r * sb..(r + 1) * sb], &ws.dense_rhs[prow * sb..(prow + 1) * sb]);
-            }
-            if ws.heavy_b[r * uw + w] & bit != 0 {
-                for x in 0..uw {
-                    ws.heavy_b[r * uw + x] ^= ws.dense[prow * uw + x];
-                }
-                (k.xor_into)(&mut ws.heavy_rhs[(h + r) * sb..(h + r + 1) * sb], &ws.dense_rhs[prow * sb..(prow + 1) * sb]);
-            }
-        }
-    }
+    // ---- Gauss-Jordan over GF(2) on residual rows; the 2h heavy rows (A
+    // then B parts) ride along as rows that are reduced but never pivots.
+    let nrows = q + 2 * h;
+    ws.dense.truncate(q * uw);
+    ws.dense.extend_from_slice(&ws.heavy_a);
+    ws.dense.extend_from_slice(&ws.heavy_b);
+    ws.dense_rhs.truncate(q * sb);
+    ws.dense_rhs.extend_from_slice(&ws.heavy_rhs);
+    let mut pivots: Vec<(u32, u32)> = Vec::new(); // (column, logical row)
+    gj::eliminate(k, &mut ws.dense, uw, u, nrows, q, &mut ws.dense_rhs, sb, &mut ws.gj, &mut pivots);
     let mut is_pivot = vec![false; u];
     for &(col, _) in &pivots {
         is_pivot[col as usize] = true;
@@ -490,17 +457,17 @@ pub fn solve(
     for r in 0..h {
         for (j, &c) in free.iter().enumerate() {
             let (w, bit) = (c / 64, 1u64 << (c % 64));
-            pa[r] |= ((ws.heavy_a[r * uw + w] & bit != 0) as u64) << j;
-            pb[r] |= ((ws.heavy_b[r * uw + w] & bit != 0) as u64) << j;
+            pa[r] |= ((ws.dense[(q + r) * uw + w] & bit != 0) as u64) << j;
+            pb[r] |= ((ws.dense[(q + h + r) * uw + w] & bit != 0) as u64) << j;
         }
-        // rhs_a ^= theta * rhs_b
-        let (ha, hb) = ws.heavy_rhs.split_at_mut(h * sb);
+        // rhs_a ^= theta * rhs_b (heavy rows are never permuted)
+        let (ha, hb) = ws.dense_rhs[q * sb..].split_at_mut(h * sb);
         let (ra, rb) = (&mut ha[r * sb..(r + 1) * sb], &hb[r * sb..(r + 1) * sb]);
         (k.mul_x_xor_into)(ra, rb);
     }
     ws.free_out.clear();
     ws.free_out.resize(f * sb, 0);
-    pencil::solve(k, h, f, &mut pa[..h], &mut pb[..h], &mut ws.heavy_rhs[..h * sb], sb, &mut ws.free_out, &mut ws.pencil)
+    pencil::solve(k, h, f, &mut pa[..h], &mut pb[..h], &mut ws.dense_rhs[q * sb..(q + h) * sb], sb, &mut ws.free_out, &mut ws.pencil)
         .map_err(|_| SolveError::RankDeficient)?;
     let hr = &ws.free_out;
     // Free inactive columns.
@@ -511,10 +478,11 @@ pub fn solve(
     // Pivot inactive columns: row = pivot + free columns.
     for &(col, pr) in &pivots {
         let pr = pr as usize;
+        let pphys = ws.gj.perm[pr] as usize;
         let dcol = ws.inactive[col as usize] as usize;
         let (lo, rest) = d.split_at_mut(dcol * sb);
         let (dst, hi) = rest.split_at_mut(sb);
-        dst.copy_from_slice(&ws.dense_rhs[pr * sb..(pr + 1) * sb]);
+        dst.copy_from_slice(&ws.dense_rhs[pphys * sb..(pphys + 1) * sb]);
         for &fc in &free {
             if ws.dense[pr * uw + fc / 64] & (1u64 << (fc % 64)) != 0 {
                 let fcol = ws.inactive[fc] as usize;

@@ -23,6 +23,8 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod kernels;
+mod fr;
+mod gj;
 mod pencil;
 pub mod prf;
 pub mod solver;
