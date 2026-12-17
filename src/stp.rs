@@ -2488,6 +2488,9 @@ fn send_interval_ns(rate_upps: u64) -> u64 {
 /// hypervisor stalls of tens of milliseconds; 500 us bounds the added burst to
 /// about 15 packets at 30k pps and the added ACK latency to 0.5 ms.
 pub(crate) const ACTIVE_RETRY_NS: u64 = 500_000;
+/// Shortest timed wait for a pacing-limited peer's next batch (above the VM stall
+/// threshold); ACK, data and application wakes are not bounded by it.
+const PACE_MIN_WAIT_NS: u64 = crate::startup::PACE_QUANTUM_MIN_NS;
 /// Idle peers are served on this slow lane instead of every pass.
 const PUMP_SLOW_LANE_NS: u64 = 1_000_000_000;
 /// A peer that sent or heard a packet this recently is not idle (it may still
@@ -6986,6 +6989,8 @@ pub struct ConnectionStateConnected {
     pub RTT_sample_counts: [u16; 16],
     pub RTT_sample_cursor: u64,
     target_min_rtt_ns: u64,
+    /// When a pacing-limited pass expects a batch of credit (0: not pacing-limited).
+    pace_wake_ns: u64,
     pub RTT_mean: u16,
     pub RTT_mean_cursor: u64,
     pub ack_arrival_times: [u64; 16],
@@ -7063,6 +7068,9 @@ impl ConnectionStateConnected {
         if !data_active || self.is_app_limited || self.outage.since_ns.is_some() {
             self.risk_window_limited = true;
         }
+    }
+    fn pace_quantum_ns(&self) -> u64 {
+        crate::startup::pace_quantum_ns(self.delay.base_rtt_ns())
     }
     fn data_pacing_ready(&self, allowed_flight: u64) -> bool {
         self.packets_in_flight < allowed_flight && self.startup.pacing.ready(self.current_tu)
@@ -7263,6 +7271,7 @@ pub fn new_connection_state_connected(
         RTT_sample_counts: [0; 16],
         RTT_sample_cursor: 0,
         target_min_rtt_ns: u64::MAX,
+        pace_wake_ns: 0,
         RTT_mean: u16::MAX,
         RTT_mean_cursor: 0,
         ack_arrival_times: [0; 16],
@@ -10410,8 +10419,14 @@ pub(crate) fn new_reference_pump_with_options(
                     }
                 }
                 if let Some(until) = active_wait {
+                    // Active work: wait for the socket (ACK or data), an application or
+                    // worker notify, or the pacer/timer deadline `until`, whichever is first.
+                    // Not skipped for a pending request: admission can stay backpressured
+                    // while sending, and `until` is at most ACTIVE_RETRY_NS unless every
+                    // active peer is pacing-limited.
                     thread_stats.waits += 1;
-                    std::thread::sleep(
+                    thread_inner.wake.wait(
+                        socket,
                         until
                             .saturating_duration_since(std::time::Instant::now())
                             .min(
@@ -13576,8 +13591,6 @@ pub(crate) fn new_reference_pump_with_options(
                                     );
                                     let allowed_packets_in_flight = state
                                         .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
-                                    let time_between_sends_ns =
-                                        send_interval_ns(allowed_bandwidth_upps);
                                     let mut packet_send_allowance_now = state.startup.pacing.grant(
                                         allowed_bandwidth_upps,
                                         state.current_tu,
@@ -13586,6 +13599,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         // beyond one packet, so no burst on release.
                                         state.is_app_limited
                                             || (gated && state.gate.refused),
+                                        state.pace_quantum_ns(),
                                     );
                                     let pacing_first_sequence = state.send_sequence_number;
                                     let local_drops_before = state.stats.local_send_drops;
@@ -13756,10 +13770,21 @@ pub(crate) fn new_reference_pump_with_options(
                                         && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
                                         && state.packets_in_flight < allowed_packets_in_flight
                                         && state.stats.local_send_drops == local_drops_before;
+                                    // Pacing-limited: the pump wakes for this peer when a
+                                    // batch of credit has accrued, not on the active-retry poll.
                                     let pacing_wait = if packet_send_allowance_now > 0
                                         && state.startup.pacing.ready(state.current_tu) {
                                         0
-                                    } else { time_between_sends_ns };
+                                    } else {
+                                        state.startup.pacing.batch_wait_ns(
+                                            allowed_bandwidth_upps,
+                                            state.current_tu,
+                                            state.pace_quantum_ns(),
+                                        ).max(1)
+                                    };
+                                    state.pace_wake_ns = if eligible && pacing_wait > 0 {
+                                        state.startup.pacing.last_ns.saturating_add(pacing_wait)
+                                    } else { 0 };
                                     local_service_obligation(state, observed_ns, service_call, eligible, pacing_wait);
                                     if state.last_status_print_time + 1_000_000_000
                                         < current_time_now_ns
@@ -13926,7 +13951,15 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         if needs_active_retry(c, has_unsent && !gate_held) {
                                             active_retry = true;
-                                            include(now.saturating_add(ACTIVE_RETRY_NS));
+                                            if c.pace_wake_ns != 0 && c.outage.since_ns.is_none() {
+                                                // Pacing-limited: due when a batch of credit has
+                                                // accrued (ACKs and application work end the wait
+                                                // sooner), and at its own send-side timers.
+                                                include(c.pace_wake_ns.max(now.saturating_add(PACE_MIN_WAIT_NS)));
+                                                include(parked_send_deadline(c, now, &cc));
+                                            } else {
+                                                include(now.saturating_add(ACTIVE_RETRY_NS));
+                                            }
                                         } else {
                                             // Nothing to send now: served at its own
                                             // deadlines, not on every pass.
@@ -14032,7 +14065,7 @@ pub(crate) fn new_reference_pump_with_options(
                         if active_retry {
                             active_wait = Some(
                                 std::time::Instant::now()
-                                    + std::time::Duration::from_nanos(ACTIVE_RETRY_NS),
+                                    + std::time::Duration::from_nanos(deadline.saturating_sub(now)),
                             );
                             wake_hint = active_wait;
                         } else if !thread_inner.has_request() {
