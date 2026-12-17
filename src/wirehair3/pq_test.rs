@@ -61,6 +61,26 @@ fn pq_graph_independent_of_length_and_block_size() {
     }
 }
 
+/// One PQ plan per K encodes any length and block size bit-identically.
+#[test]
+fn pq_plan_reused_across_sizes() {
+    for k in [5u32, 40, 900] {
+        let plan = EncoderPlan::new(Descriptor::new_pq(k as u64 * 64, 64).unwrap()).unwrap();
+        for (s, cut) in [(64u32, 3u64), (640, 100), (1216, 1)] {
+            let desc = Descriptor::new_pq(k as u64 * s as u64 - cut, s).unwrap();
+            let m = upstream_msg(k, s, 1, desc.message_bytes() as usize);
+            let a = Encoder::new(desc, &m).unwrap();
+            let b = Encoder::with_pq_plan(&plan, desc, &m).unwrap();
+            let (mut x, mut y) = (vec![0u8; s as usize], vec![0u8; s as usize]);
+            for id in [0, k - 1, k, k + 9, 77_777] {
+                let n = a.emit_packet_into(id, &mut x).unwrap();
+                assert_eq!(b.emit_packet_into(id, &mut y).unwrap(), n);
+                assert_eq!(x[..n], y[..n], "K={k} S={s} id={id}");
+            }
+        }
+    }
+}
+
 /// Offline sweep: for every K, the PQ precode/tags build and the systematic
 /// encoder solve (ids 0..K) succeed with the fixed seed. Prints failures
 /// (candidates for `PQ_SEED_EXCEPTIONS`). WH3_SWEEP=lo..hi narrows it.

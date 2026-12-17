@@ -460,12 +460,25 @@ impl<'a> Encoder<'a> {
         Self::from_plan_par(std::borrow::Cow::Borrowed(plan), message, Some(par))
     }
 
+    /// PQ profile: one plan per K serves every message length and block
+    /// size. `plan` must come from a PQ descriptor with the same K as `desc`.
+    pub fn with_pq_plan(plan: &'a EncoderPlan, desc: Descriptor, message: &'a [u8]) -> Result<Self> {
+        if plan.desc.profile != PROFILE_PQ_2026_12 || desc.profile != PROFILE_PQ_2026_12 || plan.desc.block_count != desc.block_count {
+            return Err(Error::InvalidInput);
+        }
+        Self::from_plan_desc(std::borrow::Cow::Borrowed(plan), desc, message, None)
+    }
+
     fn from_plan(plan: std::borrow::Cow<'a, EncoderPlan>, message: &'a [u8]) -> Result<Self> {
         Self::from_plan_par(plan, message, None)
     }
 
     fn from_plan_par(plan: std::borrow::Cow<'a, EncoderPlan>, message: &'a [u8], par: Option<&ParallelFor<'_>>) -> Result<Self> {
         let desc = plan.desc;
+        Self::from_plan_desc(plan, desc, message, par)
+    }
+
+    fn from_plan_desc(plan: std::borrow::Cow<'a, EncoderPlan>, desc: Descriptor, message: &'a [u8], par: Option<&ParallelFor<'_>>) -> Result<Self> {
         let last = last_block(&desc, message)?;
         let mut d = tape::Strips::default();
         if let Some(t) = &plan.tape {
