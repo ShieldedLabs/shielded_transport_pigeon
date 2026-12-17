@@ -220,7 +220,7 @@ fn pencil_parts() {
         ok += super::pencil::solve(&mut tape, h, h, &mut a, &mut b, rhs, out).is_ok() as u32;
         buf.resize(tape.nslots, [0u64; 8]);
         for strip in 0..sb / 64 {
-            super::tape::exec(&tape, k, &rows, strip, &mut buf, 0, tape.len());
+            super::tape::exec::<1>(&tape, k, &rows, strip, &mut buf, 0, tape.len());
         }
     }
     println!("pencil 48x48 S={sb}: {:.2} us (ok {ok})", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
@@ -315,5 +315,52 @@ fn plan_setup_speed() {
             e.emit_packet_into(k + 1, &mut buf).unwrap();
         }
         println!("K={k} S={s}: with_plan + 2 repairs {:.2} us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    }
+}
+
+/// Plan (matrix) vs tape execution time for the encoder system.
+#[test]
+#[ignore]
+fn tape_phases() {
+    use super::*;
+    let s: usize = std::env::var("WH3_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(1216);
+    for k in std::env::var("WH3_BENCH_K").unwrap_or("60000".into()).split(',').map(|x| x.parse::<u32>().unwrap()) {
+        let len = k as usize * s;
+        let msg: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
+        let desc = Descriptor::new(len as u64, s as u32, 3).unwrap();
+        let g = build_graph(&desc).unwrap();
+        let ids: Vec<u32> = (0..k).collect();
+        let mut ws = solver::Workspace::default();
+        let kern = kernels::select();
+        let rows: Vec<&[u8]> = (0..k as usize).map(|i| &msg[i * s..(i + 1) * s]).collect();
+        let reps: usize = std::env::var("WH3_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        if std::env::var("WH3_PLAN_ONLY").is_ok() {
+            for _ in 0..reps {
+                solver::plan(&g, &ids, &mut ws).unwrap();
+            }
+            continue;
+        }
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            solver::plan(&g, &ids, &mut ws).unwrap();
+            let t1 = Instant::now();
+            let pr: Vec<String> = ws.prof.windows(2).map(|w| format!("{} {:.2}", w[0].0, (w[1].1 - w[0].1).as_secs_f64() * 1e3)).collect();
+            println!("  plan: {}", pr.join(" | "));
+            let ns = ws.tape.nslots;
+            let lay = tape::Layout { nslots: ns, strips: s / 64 };
+            let mut buf = vec![[0u64; 8]; lay.len()];
+            let t2 = Instant::now();
+            tape::exec_groups(&ws.tape, kern, &rows, &lay, 0..lay.groups(), &mut buf);
+            let t3 = Instant::now();
+            println!(
+                "K={k} S={s}: plan {:.2} ms, alloc {:.2} ms, exec {:.2} ms ({} slots, {} tape words, u={})",
+                (t1 - t0).as_secs_f64() * 1e3,
+                (t2 - t1).as_secs_f64() * 1e3,
+                (t3 - t2).as_secs_f64() * 1e3,
+                ns,
+                ws.tape.len(),
+                ws.last_inactive
+            );
+        }
     }
 }

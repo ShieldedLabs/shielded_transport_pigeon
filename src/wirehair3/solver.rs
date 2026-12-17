@@ -47,8 +47,7 @@ pub struct Workspace {
     row_cols: Vec<u32>,
     col_off: Vec<u32>,
     col_rows: Vec<u32>,
-    row_deg: Vec<u32>,
-    row_xor: Vec<u32>,
+    row_hot: Vec<u32>,
     row_used: Vec<bool>,
     col_state: Vec<u8>,
     col_uidx: Vec<u32>,
@@ -65,6 +64,10 @@ pub struct Workspace {
     bucket_bits: Vec<u64>,
     bucket_list: Vec<Vec<u32>>,
     tmp_cols: Vec<u16>,
+    row0: u32,
+    /// Phase timestamps of the last plan (profiling).
+    pub prof: Vec<(&'static str, std::time::Instant)>,
+    scratch: Vec<tape::Blk>,
     /// The recorded data work of the last [`plan`].
     pub tape: Tape,
     /// Inactive-column count of the last solve (for tests and tuning).
@@ -105,16 +108,40 @@ pub fn solve(
     debug_assert_eq!(d.len(), n * sb);
     let rows: Vec<&[u8]> = (0..ids.len()).map(|i| src.row(i)).collect();
     let t = &ws.tape;
-    let mut buf = vec![[0u64; 8]; t.nslots];
-    for strip in 0..sb / STRIP {
-        tape::exec(t, k, &rows, strip, &mut buf, 0, t.len());
+    let lay = tape::Layout { nslots: t.nslots, strips: sb / STRIP };
+    let mut buf = vec![[0u64; 8]; lay.len()];
+    tape::exec_groups(t, k, &rows, &lay, 0..lay.groups(), &mut buf);
+    for strip in 0..lay.strips {
         for c in 0..n {
             let o = c * sb + strip * STRIP;
+            let b = &buf[lay.at(c, strip)];
             for l in 0..8 {
-                d[o + l * 8..o + l * 8 + 8].copy_from_slice(&buf[c][l].to_le_bytes());
+                d[o + l * 8..o + l * 8 + 8].copy_from_slice(&b[l].to_le_bytes());
             }
         }
     }
+    Ok(())
+}
+
+/// Solves on data into strip-major storage: [`plan`], then the tape for
+/// every strip group (`sb` = block bytes, a multiple of 64).
+pub fn solve_strips(
+    g: &Graph,
+    k: &KernelTable,
+    ids: &[u32],
+    src: &dyn RowSource,
+    sb: usize,
+    ws: &mut Workspace,
+    d: &mut tape::Strips,
+) -> Result<(), SolveError> {
+    plan(g, ids, ws)?;
+    let rows: Vec<&[u8]> = (0..ids.len()).map(|i| src.row(i)).collect();
+    d.reset(g.pm.n as usize, sb / STRIP);
+    let mut scratch = core::mem::take(&mut ws.scratch);
+    for (gi, chunk) in d.group_chunks().into_iter().enumerate() {
+        tape::run_group(&ws.tape, k, &rows, sb / STRIP, gi, &mut scratch, chunk);
+    }
+    ws.scratch = scratch;
     Ok(())
 }
 
@@ -135,7 +162,12 @@ pub fn plan(g: &Graph, ids: &[u32], ws: &mut Workspace) -> Result<(), SolveError
     let mut tape = core::mem::take(&mut ws.tape);
     tape.clear(n);
     tape.nrows = mrx;
+    let row0 = tape.alloc(mrx);
+    tape.load_rows(row0, mrx);
+    ws.row0 = row0;
+    ws.prof.clear();
     let r = plan_inner(g, ids, ws, &mut tape, n, a, s, h, mrx, m_rows, sd);
+    ws.prof.push(("end", std::time::Instant::now()));
     ws.tape = tape;
     r
 }
@@ -156,6 +188,7 @@ fn plan_inner(
 ) -> Result<(), SolveError> {
     let pm = &g.pm;
 
+    ws.prof.push(("Row", std::time::Instant::now()));
     // ---- Row CSR: packet rows then LDPC rows.
     ws.tmp_cols.clear();
     ws.tmp_cols.resize(mrx * sd, 0);
@@ -179,6 +212,7 @@ fn plan_inner(
         ws.row_off.push(ws.row_cols.len() as u32);
     }
 
+    ws.prof.push(("Column", std::time::Instant::now()));
     // ---- Column CSR.
     ws.col_off.clear();
     ws.col_off.resize(n + 1, 0);
@@ -192,18 +226,19 @@ fn plan_inner(
     ws.col_rows.resize(ws.row_cols.len(), 0);
     {
         // Reuse row_deg as fill cursor.
-        ws.row_deg.clear();
-        ws.row_deg.extend_from_slice(&ws.col_off[..n]);
+        ws.row_hot.clear();
+        ws.row_hot.extend_from_slice(&ws.col_off[..n]);
         for r in 0..m_rows {
             for idx in ws.row_off[r]..ws.row_off[r + 1] {
                 let c = ws.row_cols[idx as usize] as usize;
-                let cur = ws.row_deg[c];
+                let cur = ws.row_hot[c];
                 ws.col_rows[cur as usize] = r as u32;
-                ws.row_deg[c] = cur + 1;
+                ws.row_hot[c] = cur + 1;
             }
         }
     }
 
+    ws.prof.push(("Peeling", std::time::Instant::now()));
     // ---- Peeling with inactivation (exact port of upstream's
     // run_inactivation_peel, so the inactive count u matches upstream).
     if !peel_upstream(ws, n, n - pm.p as usize, mrx, m_rows, pm.default_ucap as usize) {
@@ -224,6 +259,7 @@ fn plan_inner(
         ws.col_uidx[c as usize] = i as u32;
     }
 
+    ws.prof.push(("Symbolic", std::time::Instant::now()));
     // ---- Symbolic propagation of peeled columns.
     ws.fbits.clear();
     ws.fbits.resize(n * uw, 0);
@@ -250,6 +286,7 @@ fn plan_inner(
         ws.fbits[c as usize * uw + i / 64] |= 1u64 << (i % 64);
     }
 
+    ws.prof.push(("Data", std::time::Instant::now()));
     // ---- Data pass 1: D0 for peeled columns with inactive = 0 (inactive
     // sources are skipped). When the heavy right-hand sides go through the
     // tag buckets, each bucket is one multi-source XOR afterwards.
@@ -260,6 +297,8 @@ fn plan_inner(
         let (v, r) = ws.order[i];
         record_peel(tape, ws, mrx, v as usize, r as usize, true);
     }
+    tape.marks.clear();
+    tape.marks.push(tape.len());
     let bucket0 = tape.alloc(nb);
     if use_buckets {
         ws.bucket_list.clear();
@@ -277,6 +316,7 @@ fn plan_inner(
         }
     }
 
+    ws.prof.push(("Residual", std::time::Instant::now()));
     // ---- Residual binary rows.
     ws.resid_rows.clear();
     for r in 0..m_rows {
@@ -287,13 +327,14 @@ fn plan_inner(
     let q = ws.resid_rows.len();
     ws.dense.clear();
     ws.dense.resize(q * uw, 0);
+    tape.marks.push(tape.len());
     // Dense right-hand sides: q residual rows then 2h heavy rows.
     let rhs0 = tape.alloc(q + 2 * h);
     for (qi, &r) in ws.resid_rows.iter().enumerate() {
         let r = r as usize;
         let at = tape.begin(false, rhs0 + qi as u32);
         if r < mrx {
-            tape.push_src(SRC | r as u32);
+            tape.push_src(ws.row0 + r as u32);
         }
         let row = &mut ws.dense[qi * uw..(qi + 1) * uw];
         for idx in ws.row_off[r]..ws.row_off[r + 1] {
@@ -308,6 +349,7 @@ fn plan_inner(
         tape.end_srcs(at);
     }
 
+    ws.prof.push(("Heavy", std::time::Instant::now()));
     // ---- Heavy rows: heavy_a/heavy_b (h x u) = TagA/TagB (h x n) * F (n x u).
     // Either per column (cost ~ total F weight; wins at small K) or through
     // the 3m tag buckets (cost ~ n * uw + 3m * h * uw).
@@ -389,6 +431,7 @@ fn plan_inner(
     // Heavy right-hand sides: rows [0, h) for A, [h, 2h) for B, from the
     // peeled D0 values, either per column or through the buckets, whichever
     // has fewer sources; applied four sources at a time.
+    tape.marks.push(tape.len());
     // Output row j (< 2h) gathers the inputs whose mask has bit j.
     for j in 0..2 * h {
         let at = tape.begin(false, rhs0 + (q + j) as u32);
@@ -417,12 +460,14 @@ fn plan_inner(
         tape.end_srcs(at);
     }
 
+    ws.prof.push(("Gauss-Jordan", std::time::Instant::now()));
     // ---- Gauss-Jordan over GF(2) on residual rows; the 2h heavy rows (A
     // then B parts) ride along as rows that are reduced but never pivots.
     let nrows = q + 2 * h;
     ws.dense.truncate(q * uw);
     ws.dense.extend_from_slice(&ws.heavy_a);
     ws.dense.extend_from_slice(&ws.heavy_b);
+    tape.marks.push(tape.len());
     let mut pivots: Vec<(u32, u32)> = Vec::new(); // (column, logical row)
     gj::eliminate(&mut ws.dense, uw, u, nrows, q, tape, rhs0, &mut ws.gj, &mut pivots);
     let mut is_pivot = vec![false; u];
@@ -435,6 +480,7 @@ fn plan_inner(
         return Err(SolveError::RankDeficient);
     }
 
+    ws.prof.push(("Heavy", std::time::Instant::now()));
     // ---- Heavy core: the binary pencil (A + theta B) over the free columns.
     let mut pa = [0u64; 64];
     let mut pb = [0u64; 64];
@@ -473,6 +519,8 @@ fn plan_inner(
         tape.end_srcs(at);
     }
 
+    tape.marks.push(tape.len());
+    ws.prof.push(("Data", std::time::Instant::now()));
     // ---- Data pass 2: final peeled values.
     for i in 0..ws.order.len() {
         let (v, r) = ws.order[i];
@@ -481,7 +529,9 @@ fn plan_inner(
     Ok(())
 }
 
-const DEAD: u32 = u32::MAX;
+/// Peel row state: degree in the high 16 bits, XOR of the active columns
+/// in the low 16 (upstream `rs_hot`; N < 65536). Dead rows have degree DEAD.
+const DEAD: u32 = 0xFFFF;
 
 /// Kills column `v` (peeled or inactivated): updates the degree and xor of
 /// its live rows, queues rows that reach degree 1 (packet rows FIFO,
@@ -491,13 +541,14 @@ fn peel_kill(st: &mut PeelState, ws: &mut Workspace, v: usize) {
     ws.col_state[v] = INACTIVE; // provisional "not active"; the caller sets the final state
     for idx in ws.col_off[v]..ws.col_off[v + 1] {
         let r = ws.col_rows[idx as usize] as usize;
-        let d = ws.row_deg[r];
+        let hot = ws.row_hot[r];
+        let d = hot >> 16;
         if d == 0 || d == DEAD {
             continue;
         }
         let nd = d - 1;
-        ws.row_deg[r] = nd;
-        ws.row_xor[r] ^= v as u32;
+        let hot = (hot - (1 << 16)) ^ v as u32;
+        ws.row_hot[r] = hot;
         if nd == 1 {
             if r < st.mrx {
                 st.deg1[st.pkt_tail] = r as u32;
@@ -516,7 +567,7 @@ fn peel_kill(st: &mut PeelState, ws: &mut Workspace, v: usize) {
                     break;
                 }
             }
-            let b = ws.row_xor[r] ^ a;
+            let b = (hot & 0xFFFF) ^ a;
             let mut ra = st.find(a as usize);
             let mut rb = st.find(b as usize);
             if ra != rb {
@@ -575,12 +626,11 @@ impl PeelState {
 /// as it exceeds `ucap`: upstream finishes the peel and then rejects, with the
 /// same outcome. This keeps a rejected attempt at O(rows + ucap * live rows).
 fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_rows: usize, ucap: usize) -> bool {
-    ws.row_deg.clear();
-    ws.row_xor.clear();
+    ws.row_hot.clear();
     for r in 0..m_rows {
         let (b, e) = (ws.row_off[r] as usize, ws.row_off[r + 1] as usize);
-        ws.row_deg.push((e - b) as u32);
-        ws.row_xor.push(ws.row_cols[b..e].iter().fold(0, |x, &c| x ^ c));
+        debug_assert!(e - b < DEAD as usize);
+        ws.row_hot.push(((e - b) as u32) << 16 | ws.row_cols[b..e].iter().fold(0, |x, &c| x ^ c));
     }
     ws.row_used.clear();
     ws.row_used.resize(m_rows, false);
@@ -605,7 +655,7 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
     st.parent.resize(n, -1);
     // Initial degree-1 rows: packet rows FIFO, precode rows on the stack.
     for r in 0..m_rows {
-        if ws.row_deg[r] == 1 {
+        if ws.row_hot[r] >> 16 == 1 {
             if r < mrx {
                 st.deg1[st.pkt_tail] = r as u32;
                 st.pkt_tail += 1;
@@ -632,7 +682,7 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
         while st.pkt_head < st.pkt_tail {
             let r = st.deg1[st.pkt_head] as usize;
             st.pkt_head += 1;
-            if ws.row_deg[r] == 1 {
+            if ws.row_hot[r] >> 16 == 1 {
                 deg1_row = r;
                 break;
             }
@@ -641,15 +691,15 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
             while st.pre_top > 0 {
                 st.pre_top -= 1;
                 let r = st.deg1[m_rows - 1 - st.pre_top] as usize;
-                if ws.row_deg[r] == 1 {
+                if ws.row_hot[r] >> 16 == 1 {
                     deg1_row = r;
                     break;
                 }
             }
         }
         if deg1_row != usize::MAX {
-            let piv = ws.row_xor[deg1_row] as usize;
-            ws.row_deg[deg1_row] = DEAD;
+            let piv = (ws.row_hot[deg1_row] & 0xFFFF) as usize;
+            ws.row_hot[deg1_row] = DEAD << 16;
             peel_kill(&mut st, ws, piv);
             ws.col_state[piv] = PEELED;
             ws.row_used[deg1_row] = true;
@@ -683,7 +733,7 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
         if !live_ready {
             live.clear();
             for r in 0..m_rows {
-                let d = ws.row_deg[r];
+                let d = ws.row_hot[r] >> 16;
                 if d >= 2 && d != DEAD {
                     live.push(r as u32);
                     if d < best_deg {
@@ -697,7 +747,7 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
             let mut w = 0;
             for i in 0..live.len() {
                 let r = live[i] as usize;
-                let d = ws.row_deg[r];
+                let d = ws.row_hot[r] >> 16;
                 if d >= 2 && d != DEAD {
                     live[w] = r as u32;
                     w += 1;
@@ -734,7 +784,7 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
             }
             u_buf[b] = key;
         }
-        ws.row_deg[best_row] = DEAD;
+        ws.row_hot[best_row] = DEAD << 16;
         for t in 1..u_buf.len() {
             peel_kill(&mut st, ws, u_buf[t] as usize);
         }
@@ -766,7 +816,7 @@ fn peel_upstream(ws: &mut Workspace, n: usize, first_hub: usize, mrx: usize, m_r
 fn record_peel(tape: &mut Tape, ws: &Workspace, mrx: usize, v: usize, r: usize, skip_inactive: bool) {
     let at = tape.begin(false, v as u32);
     if r < mrx {
-        tape.push_src(SRC | r as u32);
+        tape.push_src(ws.row0 + r as u32);
     }
     for idx in ws.row_off[r]..ws.row_off[r + 1] {
         let c = ws.row_cols[idx as usize];

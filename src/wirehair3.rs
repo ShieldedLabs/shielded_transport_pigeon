@@ -216,6 +216,14 @@ fn requirements(desc: &Descriptor, extra_rows: u64, include_rx: bool) -> Require
     }
 }
 
+/// XOR of the strip-major intermediate blocks over packet `id`'s support.
+fn emit_from_strips(g: &Graph, d: &tape::Strips, id: u32, out: &mut [u8]) -> Result<()> {
+    let mut cols = [0u16; 6];
+    let deg = prf::sample_support(&g.pm, &g.keys, id, &mut cols, 0).ok_or(Error::BadSeed)? as usize;
+    d.xor_cols(&cols[..deg], out);
+    Ok(())
+}
+
 /// XOR of the intermediate blocks over packet `id`'s support.
 fn emit_from_d(g: &Graph, k: &KernelTable, d: &[u8], sb: usize, id: u32, out: &mut [u8]) -> Result<()> {
     let mut cols = [0u16; 6];
@@ -353,7 +361,7 @@ pub struct Encoder<'a> {
     msg: &'a [u8],
     plan: std::borrow::Cow<'a, EncoderPlan>,
     /// Intermediate blocks on data (empty for a symbolic plan).
-    d: Vec<u8>,
+    d: tape::Strips,
     last: Vec<u8>,
 }
 
@@ -382,12 +390,11 @@ impl<'a> Encoder<'a> {
         let mut last = vec![0u8; sb];
         let fb = desc.final_block_bytes as usize;
         last[..fb].copy_from_slice(&message[(k - 1) * sb..]);
-        let mut d = Vec::new();
+        let mut d = tape::Strips::default();
         if !plan.is_symbolic() {
             let ids: Vec<u32> = (0..k as u32).collect();
             let rows = MessageRows { msg: message, sb, last: &last, k };
-            d = vec![0u8; plan.graph.pm.n as usize * sb];
-            solver::solve(&plan.graph, plan.kern, &ids, &rows, sb, &mut Workspace::default(), &mut d).map_err(|_| Error::BadSeed)?;
+            solver::solve_strips(&plan.graph, plan.kern, &ids, &rows, sb, &mut Workspace::default(), &mut d).map_err(|_| Error::BadSeed)?;
         }
         Ok(Encoder { desc, msg: message, plan, d, last })
     }
@@ -416,7 +423,7 @@ impl<'a> Encoder<'a> {
             let sbc = sym_bytes(k);
             emit_from_coef(&p.graph, p.kern, &p.coef, sbc, k, &rows, id, &mut cv[..sbc], &mut out[..sb])?;
         } else {
-            emit_from_d(&p.graph, p.kern, &self.d, sb, id, &mut out[..sb])?;
+            emit_from_strips(&p.graph, &self.d, id, &mut out[..sb])?;
         }
         Ok(sb)
     }
@@ -455,6 +462,7 @@ pub struct Decoder {
     /// Repair id -> row index.
     repair_rows: std::collections::HashMap<u32, u32>,
     d: Vec<u8>,
+    strips: tape::Strips,
     ws: Workspace,
     decoded: bool,
     /// Symbolic mode: `d` holds coefficient vectors over this many rows.
@@ -486,6 +494,7 @@ impl Decoder {
             sys_count: 0,
             repair_rows: std::collections::HashMap::with_capacity(extra as usize * 2),
             d: Vec::new(),
+            strips: tape::Strips::default(),
             graph,
             ws: Workspace::default(),
             decoded: false,
@@ -560,17 +569,16 @@ impl Decoder {
         let lanes = self.ids.len();
         let sym = lanes <= SYM_MAX_LANES_DEC && sym_bytes(lanes) < sb;
         let n = self.graph.pm.n as usize;
-        // Sized on first use: symbolic mode needs only n coefficient vectors.
-        let need = n * if sym { sym_bytes(lanes) } else { sb };
-        if self.d.len() < need {
-            self.d.resize(need, 0);
-        }
         let r = if sym {
+            // Symbolic mode needs only n coefficient vectors.
             let unit = UnitRows::new(lanes);
+            if self.d.len() < n * unit.sbc {
+                self.d.resize(n * unit.sbc, 0);
+            }
             solver::solve(&self.graph, self.kern, &self.ids, &unit, unit.sbc, &mut self.ws, &mut self.d[..n * unit.sbc])
         } else {
             let rows = SlotRows { data: &self.slots, sb };
-            solver::solve(&self.graph, self.kern, &self.ids, &rows, sb, &mut self.ws, &mut self.d[..n * sb])
+            solver::solve_strips(&self.graph, self.kern, &self.ids, &rows, sb, &mut self.ws, &mut self.strips)
         };
         match r {
             Ok(()) => {
@@ -614,7 +622,7 @@ impl Decoder {
     fn emit_decoded(&self, id: u32, out: &mut [u8]) -> Result<()> {
         let sb = self.desc.block_bytes as usize;
         if self.sym_lanes == 0 {
-            return emit_from_d(&self.graph, self.kern, &self.d, sb, id, out);
+            return emit_from_strips(&self.graph, &self.strips, id, &mut out[..sb]);
         }
         let rows = SlotRows { data: &self.slots, sb };
         let sbc = sym_bytes(self.sym_lanes);
