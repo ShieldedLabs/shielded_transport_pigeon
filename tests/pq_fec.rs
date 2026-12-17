@@ -371,3 +371,30 @@ fn message(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+
+/// Loopback latency/throughput, PQ (Wirehair V3) vs IK (Wirehair V1). Sequential: each message is
+/// delivered before the next is sent. Prints the median of `reps` deliveries per size.
+#[test]
+#[ignore = "measurement; run with --release -- --ignored --nocapture pq_vs_ik"]
+fn pq_vs_ik_loopback() {
+    for (name, key) in [("IK", ik_key as fn() -> IdentityKeyPair), ("PQ", pq_key as fn() -> IdentityKeyPair)] {
+        MAXIMUM.with(|m| m.set(40 << 20));
+        let (mut p, tx_peer, _) = Pair::connected(0, key);
+        // Let the TU settle.
+        for _ in 0..20 {
+            p.deliver(true, tx_peer, &message(5000, 1), 30);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (len, reps) in [(1000usize, 50), (3000, 50), (20_000, 30), (65_536, 30), (1 << 20, 10), (16 << 20, 3)] {
+            let data = message(len, len as u64);
+            let mut t: Vec<Duration> = (0..reps).map(|_| p.deliver(true, tx_peer, &data, 120)).collect();
+            t.sort();
+            let med = t[t.len() / 2];
+            eprintln!(
+                "{name} {len:>9} B: median {:>9.3} ms  {:>8.1} MB/s",
+                med.as_secs_f64() * 1e3,
+                len as f64 / med.as_secs_f64() / 1e6
+            );
+        }
+    }
+}
