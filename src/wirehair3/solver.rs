@@ -54,6 +54,8 @@ pub struct Workspace {
     col_off: Vec<u32>,
     col_rows: Vec<u32>,
     row_hot: Vec<u32>,
+    /// Column CSR fill cursors.
+    col_fill: Vec<u32>,
     row_used: Vec<bool>,
     col_state: Vec<u8>,
     col_uidx: Vec<u32>,
@@ -418,6 +420,9 @@ impl PlanJob {
                     ws.row_off.clear();
                     ws.row_cols.clear();
                     ws.row_off.push(0);
+                    ws.row_hot.clear();
+                    ws.col_off.clear();
+                    ws.col_off.resize(n + 1, 0);
                     self.enter(ws, PH_ROWS, Some("Row"));
                 }
                 // ---- Row CSR: packet rows then LDPC rows.
@@ -429,12 +434,18 @@ impl PlanJob {
                     if !super::prf::sample_support_batch(pm, &g.keys, Some(&ids[lo..hi]), 0, hi - lo, &mut ws.tmp_cols) {
                         return Some(Err(SolveError::BadSeed));
                     }
+                    // Row lists, column counts and peel row state in one pass.
                     for i in 0..hi - lo {
+                        let (mut deg, mut x) = (0u32, 0u32);
                         for &c in &ws.tmp_cols[i * sd..(i + 1) * sd] {
                             if c != super::prf::SENTINEL16 {
                                 ws.row_cols.push(c as u32);
+                                ws.col_off[c as usize + 1] += 1;
+                                deg += 1;
+                                x ^= c as u32;
                             }
                         }
+                        ws.row_hot.push(deg << 16 | x);
                         ws.row_off.push(ws.row_cols.len() as u32);
                     }
                     self.i = hi;
@@ -447,28 +458,22 @@ impl PlanJob {
                     let hi = chunk_end(lo, s, budget, 16 * C_ENTRY);
                     for r in lo..hi {
                         let (b, e) = (g.pre.offsets[r] as usize, g.pre.offsets[r + 1] as usize);
-                        ws.row_cols.extend(g.pre.cols[b..e].iter().map(|&c| c as u32));
+                        let mut x = 0u32;
+                        for &c in &g.pre.cols[b..e] {
+                            ws.row_cols.push(c as u32);
+                            ws.col_off[c as usize + 1] += 1;
+                            x ^= c as u32;
+                        }
+                        debug_assert!(e - b < DEAD as usize);
+                        ws.row_hot.push(((e - b) as u32) << 16 | x);
                         ws.row_off.push(ws.row_cols.len() as u32);
                     }
                     self.i = hi;
                     if hi == s {
-                        ws.col_off.clear();
-                        ws.col_off.resize(n + 1, 0);
-                        self.enter(ws, PH_COL_COUNT, Some("Column"));
+                        self.enter(ws, PH_COL_PREFIX, Some("Column"));
                     }
                 }
                 // ---- Column CSR.
-                PH_COL_COUNT => {
-                    let lo = self.i;
-                    let hi = chunk_end(lo, ws.row_cols.len(), budget, 2 * C_ENTRY);
-                    for &c in &ws.row_cols[lo..hi] {
-                        ws.col_off[c as usize + 1] += 1;
-                    }
-                    self.i = hi;
-                    if hi == ws.row_cols.len() {
-                        self.enter(ws, PH_COL_PREFIX, None);
-                    }
-                }
                 PH_COL_PREFIX => {
                     for i in 0..n {
                         ws.col_off[i + 1] += ws.col_off[i];
@@ -476,9 +481,8 @@ impl PlanJob {
                     *budget -= n as i64;
                     ws.col_rows.clear();
                     ws.col_rows.resize(ws.row_cols.len(), 0);
-                    // row_hot is the fill cursor.
-                    ws.row_hot.clear();
-                    ws.row_hot.extend_from_slice(&ws.col_off[..n]);
+                    ws.col_fill.clear();
+                    ws.col_fill.extend_from_slice(&ws.col_off[..n]);
                     self.enter(ws, PH_COL_FILL, None);
                 }
                 PH_COL_FILL => {
@@ -487,32 +491,18 @@ impl PlanJob {
                     for r in lo..hi {
                         for idx in ws.row_off[r]..ws.row_off[r + 1] {
                             let c = ws.row_cols[idx as usize] as usize;
-                            let cur = ws.row_hot[c];
+                            let cur = ws.col_fill[c];
                             ws.col_rows[cur as usize] = r as u32;
-                            ws.row_hot[c] = cur + 1;
+                            ws.col_fill[c] = cur + 1;
                         }
                     }
                     self.i = hi;
                     if hi == m_rows {
-                        ws.row_hot.clear();
-                        self.enter(ws, PH_PEEL_HOT, Some("Peeling"));
+                        self.enter(ws, PH_PEEL_SETUP, Some("Peeling"));
                     }
                 }
                 // ---- Peeling with inactivation (exact port of upstream's
                 // run_inactivation_peel, so the inactive count u matches upstream).
-                PH_PEEL_HOT => {
-                    let lo = self.i;
-                    let hi = chunk_end(lo, m_rows, budget, 6 * C_ENTRY);
-                    for r in lo..hi {
-                        let (b, e) = (ws.row_off[r] as usize, ws.row_off[r + 1] as usize);
-                        debug_assert!(e - b < DEAD as usize);
-                        ws.row_hot.push(((e - b) as u32) << 16 | ws.row_cols[b..e].iter().fold(0, |x, &c| x ^ c));
-                    }
-                    self.i = hi;
-                    if hi == m_rows {
-                        self.enter(ws, PH_PEEL_SETUP, None);
-                    }
-                }
                 PH_PEEL_SETUP => {
                     ws.row_used.clear();
                     ws.row_used.resize(m_rows, false);
