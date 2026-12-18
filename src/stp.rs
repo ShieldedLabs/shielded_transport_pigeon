@@ -2507,9 +2507,14 @@ const RX_MOD_BATCH: u64 = 32;
 /// Hold bounds. The longest is the largest pacing quantum, and a hold is further
 /// capped by the active connections' own quantum; it does not exceed the 1 ms floor
 /// of the time-based ACK delay (PROTOCOL.md, ACK timing), and ACK timers still end a
-/// hold. The shortest stays above the VM timed-wait stall threshold.
+/// hold. The shortest stays above the VM timed-wait stall threshold: a hold that
+/// would have to be shorter is skipped, not shortened.
 const RX_MOD_MIN_NS: u64 = PACE_MIN_WAIT_NS;
 const RX_MOD_MAX_NS: u64 = crate::startup::PACE_QUANTUM_NS;
+/// A hold adds at most this fraction (1/n) of the smallest min RTT of the
+/// connections served recently, so a short path (loopback, LAN) whose request
+/// stream looks steady is never held: its min RTT / n is below RX_MOD_MIN_NS.
+const RX_MOD_RTT_DIV: u64 = 8;
 /// A stream counts as steady at no more than this mean datagram gap (2 per ms).
 const RX_MOD_STEADY_GAP_NS: u64 = 500_000;
 #[derive(Default)]
@@ -2520,13 +2525,24 @@ struct RxModeration {
     gap_ns: u64,
     busy: u8,
     last_rx_ns: u64,
+    /// Smallest known min RTT of the connections walked in this and the previous epoch
+    /// (a peer parked between its datagrams still counts for an epoch).
+    rtt_ns: Option<u64>,
+    prev_rtt_ns: Option<u64>,
 }
 impl RxModeration {
+    /// A connection with this min RTT (u64::MAX: none measured yet) is being served.
+    fn path(&mut self, min_rtt_ns: u64) {
+        if min_rtt_ns != u64::MAX {
+            self.rtt_ns = Some(self.rtt_ns.map_or(min_rtt_ns, |r| r.min(min_rtt_ns)));
+        }
+    }
     fn roll(&mut self, now: u64) {
         let span = now.saturating_sub(self.epoch_start_ns);
         if span < RX_MOD_EPOCH_NS {
             return;
         }
+        self.prev_rtt_ns = self.rtt_ns.take();
         // An epoch not followed at once by the next one (no pass for a while) breaks the run.
         let steady = span < 2 * RX_MOD_EPOCH_NS && self.count > 0;
         self.gap_ns = if steady { span / self.count } else { u64::MAX };
@@ -2555,9 +2571,15 @@ impl RxModeration {
         if self.busy < RX_MOD_BUSY_EPOCHS || now.saturating_sub(self.last_rx_ns) >= RX_MOD_STEADY_GAP_NS {
             return 0;
         }
-        self.gap_ns
-            .saturating_mul(RX_MOD_BATCH)
-            .clamp(RX_MOD_MIN_NS, cap.clamp(RX_MOD_MIN_NS, RX_MOD_MAX_NS))
+        let rtt = match (self.rtt_ns, self.prev_rtt_ns) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(u64::MAX),
+        };
+        let cap = cap.min(RX_MOD_MAX_NS).min(rtt / RX_MOD_RTT_DIV);
+        if cap < RX_MOD_MIN_NS {
+            return 0;
+        }
+        self.gap_ns.saturating_mul(RX_MOD_BATCH).clamp(RX_MOD_MIN_NS, cap)
     }
 }
 /// Idle peers are served on this slow lane instead of every pass.
@@ -14024,6 +14046,7 @@ pub(crate) fn new_reference_pump_with_options(
                                 }
                                 match &conn.connection_state {
                                     ConnectionState::Connected(c) => {
+                                        rx_moderation.path(c.target_min_rtt_ns);
                                         if let Some(m) = &c.pq_migration {
                                             include(m.wake_ns());
                                         }
