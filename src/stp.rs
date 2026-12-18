@@ -15447,10 +15447,17 @@ fn accept_cc_event(state: &mut ConnectionStateConnected, buf: &mut SendQueues, e
     push_accepted_cc_event(state, e);
     drain_accepted_cc_events(state, buf);
 }
-/// The data rate a PQ sender actually sends at, measured over windows of at least one smoothed RTT so a
-/// pacing burst does not spike it (PROTOCOL.md, "Design loss and risk"). Only a window in which the sender
+/// The data rate a PQ sender actually sends at, measured over windows of at least the feedback interval
+/// [`risk_feedback_ns`] (smoothed RTT plus the peer's maximum ACK delay), the shortest span any delivery
+/// sample behind the risk anchor covers, so a pacing burst or a scheduling stall does not spike it and the
+/// ratio compares rates measured on the same time scale (PROTOCOL.md, "Design loss and risk"). Only a window in which the sender
 /// stayed backlogged (never application-limited, no outage) counts: an idle sender's rate says nothing about
 /// the rate its next message is sent at, so `rate` is `None` and the risk ratio keeps the allowed rate.
+/// The feedback interval of a smoothed RTT: `srtt + ACK.max_delay_us`, the minimum span of a delivery
+/// sample ([`DeliveryEvidence`]).
+fn risk_feedback_ns(srtt_ns: u64) -> u64 {
+    srtt_ns.saturating_add(crate::ship::ACK.max_delay_us as u64 * 1000)
+}
 #[derive(Debug, Default, Clone)]
 struct RiskSendRate {
     start_ns: u64,
@@ -15459,6 +15466,8 @@ struct RiskSendRate {
     srtt_ns: u64,
     /// The last closed window's rate (congestion-controller unit), with its end.
     last: Option<(u64, u64)>,
+    /// The rate of the backlogged window right before `last`, if there was one.
+    prev: Option<u64>,
     /// Send history for application-limited roots, limited sending included: buckets `(start, packets)`
     /// of width `W / 64` (`W = pq_app_window_ns(SRTT)`, two smoothed RTTs and at least 50 ms), newest last,
     /// covering at least the last W.
@@ -15472,9 +15481,11 @@ impl RiskSendRate {
             self.limited = limited;
         }
         let span = now.saturating_sub(self.start_ns);
-        if srtt_ns != 0 && span >= srtt_ns {
+        if srtt_ns != 0 && span >= risk_feedback_ns(srtt_ns) {
             let rate = rate_mul_div(self.packets, 1_000_000_000_000_000, span);
-            self.last = (!self.limited && !limited).then_some((rate, now));
+            let backlogged = !self.limited && !limited;
+            self.prev = if backlogged { self.last.map(|l| l.0) } else { None };
+            self.last = backlogged.then_some((rate, now));
             self.start_ns = now.max(1);
             self.packets = 0;
             self.limited = false;
@@ -15517,11 +15528,13 @@ impl RiskSendRate {
         let w = crate::target_validation::pq_app_window_ns(self.srtt_ns);
         std::array::from_fn(|k| self.sent_within(now, w * k as u64 / 16))
     }
-    /// The backlogged send rate, if the last window closed within two smoothed RTTs and the sender has
-    /// not been limited since; `None` otherwise.
+    /// The backlogged send rate, if the last window closed within two feedback intervals and the sender
+    /// has not been limited since; `None` otherwise. With two consecutive backlogged windows it is the
+    /// lower of the two: sending sustained over two feedback intervals, not a burst confined to one.
     fn rate(&self, now: u64) -> Option<u64> {
         let (rate, end) = self.last?;
-        (!self.limited && now.saturating_sub(end) <= 2 * self.srtt_ns.max(1)).then_some(rate)
+        let rate = self.prev.map_or(rate, |p| p.min(rate));
+        (!self.limited && now.saturating_sub(end) <= 2 * risk_feedback_ns(self.srtt_ns.max(1))).then_some(rate)
     }
     /// The recent data send rate, application-limited sending included: the packets sent in the last
     /// `W = pq_app_window_ns(SRTT)` (two smoothed RTTs, at least 50 ms) over W. An idle sender's rate

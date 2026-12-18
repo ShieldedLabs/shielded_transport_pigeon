@@ -3031,11 +3031,27 @@ and restarts the run. Samples finer than the ring of 32 merge pairwise
 (latest end, lower rate), which can only lower L.
 
 send_rate is the data-packet rate the sender actually sent while
-backlogged. It is measured over consecutive windows of at least one smoothed
-RTT, so a single pacing burst does not spike it. A window in which the sender
+backlogged. It is measured over consecutive windows of at least the feedback
+interval F = SRTT + the ACK policy's maximum delay (10 ms), the shortest span
+of any delivery sample behind L and the evidence, so send_rate and the anchor
+are rates on the same time scale. When the last two windows were both
+backlogged, send_rate is the lower of the two: sending sustained over two
+feedback intervals, not a burst confined to one. A window in which the sender
 was application-limited or in an outage gives no value. So does a window
-whose end is more than 2 RTTs old, or one followed by an application-limited
-period. With no value, rate_risk = rate. The reason for rate_risk: rate is the
+whose end is more than 2 F old, or one followed by an application-limited
+period. With no value, rate_risk = rate.
+
+Why F and two windows, not one SRTT: on a sub-millisecond path (loopback,
+SRTT 0.1-2 ms) an SRTT window holds a handful of packets and its rate is
+pacing-burst and scheduler noise (measured on loopback, 20 KB messages: window
+median 13 packets over 0.35 ms, 5-95 % range 3 k-128 k packets/s), while every
+delivery sample spans at least F (≥ 10.2 ms). Even with F windows, a sender
+stalled by its own CPU alternates fast and slow windows, and comparing one
+window against the minimum of several delivery samples reads the fast ones as
+overshoot: the ratio sat at 1.3-1.47 (p 0.21-0.30) through a lossless 16 MiB
+transfer. Real probing raises the sent rate over many feedback intervals (the
+CC grows its rate per RTT), so the minimum of two consecutive windows still
+shows it, one F later; on a 20 ms path F is 30 ms. The reason for rate_risk: rate is the
 allowed rate, which the delivery-growth limit lets run up to 2× (4× in
 startup) the delivered rate. On a sender limited by its own CPU or by the
 pump, the allowed rate therefore stays a constant factor above any
