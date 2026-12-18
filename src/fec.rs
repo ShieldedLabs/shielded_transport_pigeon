@@ -2524,7 +2524,7 @@ pub mod target_validation {
         if pq {
             // PQ: the same p and repair curve over the tail's kt symbols at their root offset; the root's
             // still unsent repairs count against it (no stacking).
-            if k > PQ_MAX_PLAN_K || !t.is_finite() || t <= 0. {
+            if k > MAX_TAIL_PLAN_K || !t.is_finite() || t <= 0. {
                 return Err("unsupported tail exposure/root base".into());
             }
             let a = pq_admission(s);
@@ -2536,7 +2536,7 @@ pub mod target_validation {
                 let sym = u64::from(sym_bytes.max(1));
                 let mut e = pq_curve(kt, a.p_eff, u64::from(k - kt) * sym, u64::from(kt) * sym);
                 if kt > PQ_BLEND_K.0 {
-                    let eps = plan_with_policy(kt, selector, profile, tail_draw, Some((a.p_eff, c.eps)), tv_override(), true)?;
+                    let eps = plan_with_policy_max(kt, selector, profile, tail_draw, Some((a.p_eff, c.eps)), tv_override(), MAX_TAIL_PLAN_K, true)?;
                     e = pq_blend(kt, e, plan_mean(&eps));
                 }
                 pq_resolve(kt, e, tail_draw).proactive
@@ -3590,6 +3590,14 @@ pub mod target_validation {
                     println!("{row}");
                 }
             }
+        }
+        #[test]
+        fn smallrisk_tail_large_root() {
+            // A 100 MiB root (K = 74,473 at S = 1408) gets a PQ tail reserve; it must not be refused.
+            let st = state(12_000, 10_000, None);
+            risk_rtt(&st, 50_000_000, 50_000_000);
+            let t = tail_plan(&st, 74_473, 0, 2, 7, 0., true, 1408).unwrap();
+            assert!(t.k > 0 && t.added > 0, "{t:?}");
         }
         #[test]
         fn smallrisk_dup_threshold() {
