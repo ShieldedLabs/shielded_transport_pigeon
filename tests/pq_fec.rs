@@ -362,6 +362,20 @@ fn round_trips(key: fn() -> IdentityKeyPair, loss: Loss, sizes: &[usize]) -> Los
         p.deliver(true, tx_peer, &data, 60);
         p.deliver(false, rx_peer, &data, 60);
     }
+    // The datagram count per direction varies with ACK and TU timing; keep exchanging
+    // until both directions have passed their last pocket, so `check` sees every pocket.
+    for i in 0..64 {
+        let reached = {
+            let l = p.relay.loss.lock().unwrap();
+            (0..2).all(|d| l.pockets[d].at.iter().all(|&(s, n)| l.seen[d] >= s + n))
+        };
+        if reached {
+            break;
+        }
+        let data = message(20_000, 1000 + i);
+        p.deliver(true, tx_peer, &data, 60);
+        p.deliver(false, rx_peer, &data, 60);
+    }
     std::mem::take(&mut *p.relay.loss.lock().unwrap())
 }
 
