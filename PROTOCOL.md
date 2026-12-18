@@ -2997,6 +2997,15 @@ the sticky diagnostic `stalled`: the application sent faster in startup than
 retention could cover. A message no empty quota could hold is sent
 unretained (`unretained`) instead of waiting forever.
 
+Retention holds about one inflated RTT of what the queue sends, so a queue's
+quota covers startup up to roughly quota ÷ RTT (64 MiB at 130 ms is about
+3.9 Gbit/s; the quota is divided among the send queues). Above that the
+sender is paced by its confirmations, startup stops growing, and if that
+lasts for the stall time limit retention ends with the connection still in
+startup: its exit burst is then unprotected, as without this rule (measured
+with the quota forced to 200 kB at 100 Mbit/s: `stalled` set, and the burst
+and its losses arrive 1.5 to 2.3 s later than without the stall).
+
 Identity window. The receiver refuses a FEC unit once about 1024 newer
 message identities have passed it. While a retained unit has no acknowledged
 symbol (the receiver may hold nothing of it), the sender starts no identity
