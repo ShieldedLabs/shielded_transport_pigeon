@@ -694,16 +694,92 @@ impl SliceRead for ConnectionKey {
 struct PackageAllocator {
     next: std::sync::atomic::AtomicU64,
     live: std::sync::Mutex<usize>,
+    /// Startup retention id window (PROTOCOL.md, "Startup retention").
+    window: std::sync::Mutex<IdWindow>,
+}
+/// The receiver keeps 1024 message identities and, once that many were admitted, retires its
+/// lowest completed one for every new identity; an identity below the retired one that it never
+/// saw is refused from then on. A startup-retained unit of which no symbol is acknowledged yet
+/// may be such an identity, so the sender does not put more than `STARTUP_RETAIN_ID_WINDOW`
+/// newer identities on the wire while one is outstanding.
+#[derive(Debug, Default)]
+struct IdWindow {
+    /// Identities put on the wire so far (FEC units, segmented roots, chopped plain messages).
+    started: u64,
+    /// `started` at the start of each startup-retained unit with no symbol acknowledged yet.
+    unseen: std::collections::BTreeSet<u64>,
+    /// Startup-retained units alive (each holds its message identity lease).
+    holding: usize,
+    /// The stall time limit passed: the window no longer holds new identities back.
+    lifted: bool,
+}
+impl IdWindow {
+    fn open(&self) -> bool {
+        self.lifted
+            || self
+                .unseen
+                .first()
+                .is_none_or(|&oldest| self.started - oldest < STARTUP_RETAIN_ID_WINDOW)
+    }
+}
+/// One startup-retained FEC unit in the id window, from its start to its release.
+#[derive(Debug)]
+struct IdWindowEntry {
+    allocator: std::sync::Arc<PackageAllocator>,
+    unseen: Option<u64>,
+}
+impl IdWindowEntry {
+    /// The receiver acknowledged a symbol of the unit: it holds the identity.
+    fn seen(&mut self) {
+        if let Some(ordinal) = self.unseen.take() {
+            self.allocator.window.lock().unwrap().unseen.remove(&ordinal);
+        }
+    }
+}
+impl Drop for IdWindowEntry {
+    fn drop(&mut self) {
+        let mut w = self.allocator.window.lock().unwrap();
+        if let Some(ordinal) = self.unseen.take() {
+            w.unseen.remove(&ordinal);
+        }
+        w.holding -= 1;
+    }
 }
 impl PackageAllocator {
     fn new() -> Self {
         Self {
             next: std::sync::atomic::AtomicU64::new(0),
             live: std::sync::Mutex::new(0),
+            window: std::sync::Mutex::new(IdWindow::default()),
         }
     }
     fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
         self.next.load(order)
+    }
+    /// One more identity goes on the wire; `retain` enters it into the id window.
+    fn wire_start(self: &std::sync::Arc<Self>, retain: bool) -> Option<IdWindowEntry> {
+        let mut w = self.window.lock().unwrap();
+        let ordinal = w.started;
+        w.started += 1;
+        retain.then(|| {
+            w.unseen.insert(ordinal);
+            w.holding += 1;
+            IdWindowEntry {
+                allocator: self.clone(),
+                unseen: Some(ordinal),
+            }
+        })
+    }
+    /// A new identity may go on the wire without passing a retained one the receiver never saw.
+    fn window_open(&self) -> bool {
+        self.window.lock().unwrap().open()
+    }
+    fn lift_window(&self) {
+        self.window.lock().unwrap().lifted = true;
+    }
+    /// No identity is free and startup-retained units hold some of them.
+    fn retention_full(&self) -> bool {
+        *self.live.lock().unwrap() >= 1024 && self.window.lock().unwrap().holding != 0
     }
     fn allocate(self: &std::sync::Arc<Self>) -> Option<std::sync::Arc<PackageLease>> {
         let mut live = self.live.lock().unwrap();
@@ -911,6 +987,17 @@ impl RetentionQuota {
             quota: self.clone(),
             bytes,
         }))
+    }
+    /// An empty quota could hold `bytes`: waiting for room is not futile.
+    fn fits(&self, bytes: usize) -> bool {
+        bytes <= self.byte_limit && self.slot_limit != 0
+    }
+    fn has_room(&self, bytes: usize) -> bool {
+        let used = self.used.lock().unwrap();
+        bytes <= self.byte_limit.saturating_sub(used.0) && used.1 < self.slot_limit
+    }
+    fn used(&self) -> usize {
+        self.used.lock().unwrap().0
     }
 }
 #[derive(Debug)]
@@ -1322,6 +1409,22 @@ pub struct UnreliableSendBuffer {
     p4_outage: bool,
     /// Sealed P4 units forgotten, indexed by `P4Forget`.
     p4_forgets: [u64; 5],
+    /// Startup retention applies to messages started now (set at every send tick).
+    startup_retain: bool,
+    /// Quota lease of the unit about to start (`start_message` / `start_segment`), taken by
+    /// `start_fec_group`.
+    startup_pending: Option<std::sync::Arc<RetentionLease>>,
+    /// Retained single-datagram messages by message identity.
+    plain_retained: HashMap<u64, RetainedPlain>,
+    /// Retained single-datagram messages due a resend, oldest declared loss first.
+    plain_resend: VecDeque<u64>,
+    /// Startup retention refused the start of the next message or unit; cleared by a start.
+    startup_block: Option<StartupBlock>,
+    /// Startup retention diagnostics of this queue (`stalled` is sticky).
+    startup_info: StartupRetainInfo,
+    /// Next sweep of what startup retention keeps past its root, and the pump wake for it.
+    startup_sweep_ns: u64,
+    startup_wake_ns: u64,
     budget_root: Option<std::sync::Arc<std::sync::Mutex<BudgetRoot>>>,
     budget_sink: std::sync::Arc<std::sync::Mutex<BudgetBaseInfo>>,
     target_root_sequence: u64,
@@ -1377,6 +1480,8 @@ pub struct FecSendSlot {
     p4_acked: Vec<u64>,
     rescue_rounds: u8,
     retained_until_ns: Option<u64>,
+    /// Started under startup retention (PROTOCOL.md, "Startup retention").
+    startup: Option<StartupRetain>,
     original_symbols: Option<u32>,
     repair_accounting: RepairAccounting,
 }
@@ -1617,6 +1722,111 @@ struct RetainedFecSlot {
     package: u64,
     expires_ns: u64,
 }
+/// Startup retention (PROTOCOL.md, "Startup retention"): a message started before the
+/// connection's first accepted congestion event is kept past forget rule (b), and a stalled
+/// sender stops retaining new messages after this much cumulative stall time, so retention can
+/// cap a sender for at most this long.
+const STARTUP_RETAIN_STALL_LIMIT_NS: u64 = 1_000_000_000;
+/// Newer message identities the sender puts on the wire while a startup-retained unit has no
+/// acknowledged symbol: the receiver's 1024 identities less a margin for entries it holds
+/// incomplete.
+const STARTUP_RETAIN_ID_WINDOW: u64 = 768;
+/// Deficit top-up rounds of one startup-retained unit beyond its repair plan.
+const STARTUP_TOPUP_ROUNDS: u8 = 8;
+/// Resends of one startup-retained single-datagram message.
+const STARTUP_PLAIN_RESENDS: u8 = 8;
+/// P4 tag ordinal of a retained single-datagram message sent whole in one frame; fragment i of
+/// its chopped first send is tagged i + 1.
+const PLAIN_TAG_WHOLE: u32 = 0;
+/// How often a queue sweeps what startup retention keeps past its root for the forget cap.
+const STARTUP_SWEEP_NS: u64 = P4_FORGET_FLOOR_NS / 8;
+/// What a FEC unit started under startup retention holds until it is released.
+#[derive(Debug)]
+struct StartupRetain {
+    /// Retention quota charge, from the unit's start.
+    _lease: std::sync::Arc<RetentionLease>,
+    /// Id window entry (none on a queue without a shared allocator).
+    window: Option<IdWindowEntry>,
+    /// Its root is no longer the queue's newest: rule (b) passed over it.
+    detached: bool,
+    topups: u8,
+}
+/// A single-datagram message started under startup retention: its plaintext, kept until a
+/// datagram carrying all of it is acknowledged.
+#[derive(Debug)]
+struct RetainedPlain {
+    /// Moved in when the first send finished; empty until then.
+    msg: Vec<u8>,
+    dscp: Dscp,
+    _lease: std::sync::Arc<RetentionLease>,
+    /// The first send is complete (`msg` is here).
+    sent: bool,
+    /// Datagrams of a chopped first send, and a bit for each one acknowledged.
+    fragments: u8,
+    fragments_acked: u32,
+    /// Datagrams carrying it that are neither acknowledged nor declared lost.
+    outstanding: u32,
+    /// A resend waits in `plain_resend`.
+    queued: bool,
+    resends: u8,
+    last_commit_ns: u64,
+    expires_ns: u64,
+}
+impl RetainedPlain {
+    /// Cap (c) may forget it: nothing is unresolved, and no resend is due unless in outage.
+    fn cap_may_forget(&self, outage: bool) -> bool {
+        self.sent && self.outstanding == 0 && (outage || !self.queued)
+    }
+}
+/// Startup retention diagnostics (PROTOCOL.md, "Startup retention"), per connection in
+/// `ConnectionStats`. `stalled` and `timed_out` are sticky.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartupRetainInfo {
+    /// Retention held back new sending at least once because its memory quota, the message
+    /// identities or the id window had no room. The application was sending faster in startup
+    /// than retention can cover; new sending waited for confirmations.
+    pub stalled: bool,
+    /// New retention ended at the stall time limit instead of at a congestion event.
+    pub timed_out: bool,
+    /// Cumulative time new sending waited for retention room.
+    pub stall_ns: u64,
+    /// FEC units and single-datagram messages started under retention.
+    pub fec_units: u64,
+    pub plain_messages: u64,
+    /// Deficit top-up rounds beyond the repair plan, and single-datagram resends.
+    pub topup_rounds: u64,
+    pub plain_resends: u64,
+    /// Retained messages released without a delivery confirmation (cap, limits or outage).
+    pub released_unconfirmed: u64,
+    /// Messages started in startup without retention because they can never fit the quota.
+    pub unretained: u64,
+    /// Most bytes retention held at once.
+    pub peak_bytes: u64,
+}
+impl StartupRetainInfo {
+    fn merge(&mut self, other: Self) {
+        self.stalled |= other.stalled;
+        self.timed_out |= other.timed_out;
+        self.stall_ns += other.stall_ns;
+        self.fec_units += other.fec_units;
+        self.plain_messages += other.plain_messages;
+        self.topup_rounds += other.topup_rounds;
+        self.plain_resends += other.plain_resends;
+        self.released_unconfirmed += other.released_unconfirmed;
+        self.unretained += other.unretained;
+        self.peak_bytes += other.peak_bytes;
+    }
+}
+/// Why startup retention refused the start of a new message or unit.
+#[derive(Debug, Clone, Copy, Default)]
+struct StartupBlock {
+    /// Retention quota bytes it needs (zero: not waiting for the quota).
+    bytes: usize,
+    /// It needs a message identity and none is free.
+    id: bool,
+    /// It needs the id window open.
+    window: bool,
+}
 impl FecSendSlot {
     /// Symbol frame header bytes for this unit (kind 4 or 6; IK or PQ layout).
     fn header_size(&self) -> usize {
@@ -1645,6 +1855,10 @@ impl FecSendSlot {
     fn p4_cap_may_forget(&self, outage: bool) -> bool {
         self.p4_delivered_enough()
             || self.finalized_symbols >= self.next_id && (outage || self.next_id >= self.n)
+    }
+    /// Startup retention keeps this unit past its root (rule (b) passed over it).
+    fn detached(&self) -> bool {
+        self.startup.as_ref().is_some_and(|s| s.detached)
     }
     fn p4_delivered_enough(&self) -> bool {
         if self.group_lost.len() <= 1 {
@@ -1676,6 +1890,48 @@ impl FecSendSlot {
         if let Some(n) = self.p4_group_delivered.get_mut(group) {
             *n += 1;
         }
+    }
+    /// Startup retention, deficit top-up: every symbol sent for this startup-retained unit is
+    /// resolved, the repair plan has nothing left and the receipts are still short of
+    /// k + 2 (k_g + 2 in some group). Plans what is missing, outside the repair plan's bound,
+    /// for at most `STARTUP_TOPUP_ROUNDS` rounds. Returns whether symbols were planned.
+    fn startup_topup(&mut self) -> bool {
+        let Some(s) = &mut self.startup else {
+            return false;
+        };
+        if self.next_id < self.n
+            || self.finalized_symbols < self.next_id
+            || s.topups >= STARTUP_TOPUP_ROUNDS
+            || matches!(self.encoder, FecEncoderState::Failed)
+        {
+            return false;
+        }
+        let Some(layout) = fec_layout(self.pq, self.message.len(), self.block_bytes) else {
+            return false;
+        };
+        let deficit = if layout.groups <= 1 {
+            self.k.saturating_add(2).saturating_sub(self.p4_delivered)
+        } else {
+            (0..layout.groups)
+                .map(|g| {
+                    (layout.group(g).1 as u32 + 2)
+                        .saturating_sub(self.p4_group_delivered.get(g).copied().unwrap_or(0))
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        if deficit == 0 {
+            return false;
+        }
+        let Some(n) = deficit
+            .checked_mul(layout.groups as u32)
+            .and_then(|more| self.next_id.checked_add(more))
+        else {
+            return false;
+        };
+        s.topups += 1;
+        self.n = layout.round_plan(n);
+        true
     }
     fn event_attribute(&mut self, from: u32, to: u32) {
         let acc = &mut self.repair_accounting;
@@ -3019,6 +3275,14 @@ impl UnreliableSendBuffer {
             p4_gate: None,
             p4_outage: false,
             p4_forgets: [0; 5],
+            startup_retain: false,
+            startup_pending: None,
+            plain_retained: HashMap::new(),
+            plain_resend: VecDeque::new(),
+            startup_block: None,
+            startup_info: StartupRetainInfo::default(),
+            startup_sweep_ns: 0,
+            startup_wake_ns: u64::MAX,
             budget_root: None,
             budget_sink: std::sync::Arc::new(std::sync::Mutex::new(BudgetBaseInfo::default())),
             target_root_sequence: 0,
@@ -3409,7 +3673,7 @@ impl UnreliableSendBuffer {
         {
             return true;
         }
-        if self.partial_send_slot.is_some() {
+        if self.partial_send_slot.is_some() || !self.plain_resend.is_empty() {
             return true;
         }
         if self.fec_rescue_package.is_none() {
@@ -3476,6 +3740,9 @@ impl UnreliableSendBuffer {
                 continue;
             }
             let package = (tag >> 64) as u64;
+            if self.plain_finalized(seq, lost, tag) {
+                continue;
+            }
             if let Some(index) = self
                 .interleave_parked
                 .iter()
@@ -3530,6 +3797,11 @@ impl UnreliableSendBuffer {
                     f.refresh_plan(a);
                 }
             }
+            // Startup retention: a unit short of its receipts with nothing left to wait for and
+            // no repair planned gets its deficit planned.
+            if f.startup_topup() {
+                self.startup_info.topup_rounds += 1;
+            }
             if retained {
                 let ready = f.next_id < f.n;
                 let done = !ready && f.finalized_symbols >= f.next_id;
@@ -3541,9 +3813,11 @@ impl UnreliableSendBuffer {
                     self.rescue_ready_count -= 1;
                 }
                 if done {
-                    if self.p4_sealed {
+                    if self.p4_sealed || f.detached() {
                         self.p4_forgets[P4Forget::Finalized as usize] += 1;
                     }
+                    self.startup_info.released_unconfirmed +=
+                        u64::from(f.startup.is_some() && !f.p4_delivered_enough());
                     self.remove_retained(package);
                     self.p4_settle();
                 }
@@ -3594,15 +3868,21 @@ impl UnreliableSendBuffer {
         true
     }
     /// The socket accepted a datagram carrying `tag` at `sent`. Only this moves the forget cap of
-    /// a sealed unit, to `sent` plus the cap of this moment.
+    /// a sealed unit (or one startup retention keeps), to `sent` plus the cap of this moment.
     fn p4_tag_committed(&mut self, seq: u64, tag: u128, sent: u64) {
+        let hold = self.p4_forget_hold_ns;
+        if let Some(p) = self.plain_retained.get_mut(&((tag >> 64) as u64)) {
+            p.last_commit_ns = p.last_commit_ns.max(sent);
+            p.expires_ns = p.last_commit_ns.saturating_add(hold);
+            return;
+        }
         if self.p4_parked(tag, |q| q.p4_tag_committed(seq, tag, sent)) {
             return;
         }
-        let (sealed, hold) = (self.p4_sealed, self.p4_forget_hold_ns);
+        let sealed = self.p4_sealed;
         if let Some(f) = self.p4_slot_mut(seq, tag) {
             f.p4_last_commit_ns = f.p4_last_commit_ns.max(sent);
-            if sealed {
+            if sealed || f.detached() {
                 f.p4_expires_ns = f.p4_last_commit_ns.saturating_add(hold);
             }
         }
@@ -3610,9 +3890,13 @@ impl UnreliableSendBuffer {
     /// A positive receipt arrived for a datagram carrying `tag`. Each symbol counts once, whether
     /// the receipt is for the original, its duplicate copy, or a datagram already declared lost.
     fn p4_tag_acked(&mut self, seq: u64, tag: u128) {
+        if self.plain_acked(tag) {
+            return;
+        }
         if self.p4_parked(tag, |q| q.p4_tag_acked(seq, tag)) {
             return;
         }
+        let sealed = self.p4_sealed;
         let Some(f) = self.p4_slot_mut(seq, tag) else {
             return;
         };
@@ -3628,7 +3912,11 @@ impl UnreliableSendBuffer {
                 f.p4_count_delivered(ordinal);
             }
         }
-        if f.p4_delivered_enough() && self.p4_sealed {
+        // The receiver holds this unit's identity now: it leaves the id window.
+        if let Some(w) = f.startup.as_mut().and_then(|s| s.window.as_mut()) {
+            w.seen();
+        }
+        if f.p4_delivered_enough() && (sealed || f.detached()) {
             self.p4_forget_unit((tag >> 64) as u64, P4Forget::Delivered);
         }
     }
@@ -3639,16 +3927,82 @@ impl UnreliableSendBuffer {
             }
         }
     }
+    /// Startup retention: a datagram carrying a retained single-datagram message was
+    /// acknowledged. The whole frame, or every fragment of a chopped first send, delivers it.
+    fn plain_acked(&mut self, tag: u128) -> bool {
+        let package = (tag >> 64) as u64;
+        let Some(p) = self.plain_retained.get_mut(&package) else {
+            return false;
+        };
+        let ordinal = tag as u32;
+        if ordinal != PLAIN_TAG_WHOLE {
+            p.fragments_acked |= 1u32.checked_shl(ordinal - 1).unwrap_or(0);
+        }
+        let all = 1u32.checked_shl(p.fragments.into()).map_or(u32::MAX, |b| b - 1);
+        if ordinal == PLAIN_TAG_WHOLE || (p.sent && p.fragments != 0 && p.fragments_acked == all)
+        {
+            self.plain_release(package, true);
+        }
+        true
+    }
+    /// Startup retention: a datagram carrying a retained single-datagram message was resolved.
+    /// A loss queues one resend of the whole message, ahead of new messages.
+    fn plain_finalized(&mut self, seq: u64, lost: bool, tag: u128) -> bool {
+        let package = (tag >> 64) as u64;
+        let Some(p) = self.plain_retained.get_mut(&package) else {
+            return false;
+        };
+        p.outstanding = p.outstanding.saturating_sub(1);
+        if !lost {
+            return true;
+        }
+        self.p4_lost_tags
+            .entry(seq)
+            .or_insert_with(|| (seq, Vec::new()))
+            .1
+            .push(tag);
+        if p.queued {
+            return true;
+        }
+        if p.resends >= STARTUP_PLAIN_RESENDS {
+            self.plain_release(package, false);
+        } else {
+            p.queued = true;
+            // A chopped first send still in progress queues its resend when it finishes.
+            if p.sent {
+                self.plain_resend.push_back(package);
+            }
+        }
+        true
+    }
+    fn plain_release(&mut self, package: u64, delivered: bool) {
+        if let Some(p) = self.plain_retained.remove(&package) {
+            if p.queued {
+                self.plain_resend.retain(|&queued| queued != package);
+            }
+            self.startup_info.released_unconfirmed += u64::from(!delivered);
+            self.p4_settle();
+        }
+    }
     /// Forgets one sealed unit. A repair it was sending is cancelled with it; datagrams already
     /// serialized keep their bytes but find no owner on commit, receipt or loss.
     fn p4_forget_unit(&mut self, package: u64, cause: P4Forget) {
-        if self.fec_rescue_package == Some(package) && self.fec_send_slot.is_some() {
-            self.fec_send_slot = None;
+        let slot = if self.fec_rescue_package == Some(package) && self.fec_send_slot.is_some() {
+            let slot = self.fec_send_slot.take();
             self.fec_rescue_package = None;
             self.resume_suspended();
-        } else if self.remove_retained(package).is_none() {
+            slot
+        } else {
+            self.remove_retained(package).map(|r| r.slot)
+        };
+        let Some(slot) = slot else {
             return;
-        }
+        };
+        self.startup_info.released_unconfirmed += u64::from(
+            slot.startup.is_some()
+                && !matches!(cause, P4Forget::Delivered)
+                && !slot.p4_delivered_enough(),
+        );
         self.p4_forgets[cause as usize] += 1;
         self.p4_settle();
     }
@@ -3658,12 +4012,38 @@ impl UnreliableSendBuffer {
             .filter(|_| self.fec_send_slot.is_some());
         self.fec_retained.keys().copied().chain(active).collect()
     }
-    /// Forgets every unit of the sealed root.
+    /// Startup retention keeps `package` past rule (b): its root is no longer the newest on the
+    /// queue. From here it is forgotten when delivered, when resolved with no repair due, or at
+    /// the cap from its latest accepted send. False: not a startup-retained unit.
+    fn p4_detach(&mut self, package: u64) -> bool {
+        let hold = self.p4_forget_hold_ns;
+        let f = if self.fec_rescue_package == Some(package) {
+            self.fec_send_slot.as_mut()
+        } else {
+            self.fec_retained.get_mut(&package).map(|r| &mut r.slot)
+        };
+        let Some(f) = f else {
+            return false;
+        };
+        let Some(s) = &mut f.startup else {
+            return false;
+        };
+        if !s.detached {
+            s.detached = true;
+            f.p4_expires_ns = f.p4_last_commit_ns.saturating_add(hold);
+        }
+        true
+    }
+    /// Forgets every unit of the sealed root. Rule (b), a newer message on the queue, passes
+    /// over the units startup retention keeps.
     fn p4_forget_sealed(&mut self, cause: P4Forget) {
         if !self.p4_sealed {
             return;
         }
         for package in self.p4_sealed_packages() {
+            if matches!(cause, P4Forget::Newer) && self.p4_detach(package) {
+                continue;
+            }
             self.p4_forget_unit(package, cause);
         }
         self.p4_settle();
@@ -3672,9 +4052,19 @@ impl UnreliableSendBuffer {
     /// latest accepted send; a later RTT change does not move it, and it keeps running through an
     /// outage. A short unit is forgotten only once all its symbols are resolved
     /// (`p4_cap_may_forget`).
+    ///
+    /// Startup retention: units kept past their root (detached) and retained single-datagram
+    /// messages follow the same cap. They are swept at most every `STARTUP_SWEEP_NS`, a sealed
+    /// root's units on every call.
     fn p4_forget_expired(&mut self, now: u64) {
         self.p4_now_ns = self.p4_now_ns.max(now);
-        if !self.p4_sealed {
+        let rescue = self.fec_rescue_package.is_some() && self.fec_send_slot.is_some();
+        let kept = rescue || !self.fec_retained.is_empty() || !self.plain_retained.is_empty();
+        let sweep = kept && now >= self.startup_sweep_ns;
+        if !kept {
+            self.startup_wake_ns = u64::MAX;
+        }
+        if !self.p4_sealed && !sweep {
             return;
         }
         if let Some((_, last)) = self.p4_gate {
@@ -3692,9 +4082,15 @@ impl UnreliableSendBuffer {
         // forget a unit before its losses can be declared.
         let cur = self.p4_gate.map(|_| self.p4_forget_hold_ns);
         let outage = self.p4_outage;
+        let sealed = self.p4_sealed;
+        let due = |last_commit_ns: u64, expires_ns: u64| {
+            let current = cur.map_or(0, |h| last_commit_ns.saturating_add(h));
+            now >= expires_ns.max(floor).max(current)
+        };
         let expired = |f: &FecSendSlot| {
-            let current = cur.map_or(0, |h| f.p4_last_commit_ns.saturating_add(h));
-            now >= f.p4_expires_ns.max(floor).max(current) && f.p4_cap_may_forget(outage)
+            (sealed || f.detached())
+                && due(f.p4_last_commit_ns, f.p4_expires_ns)
+                && f.p4_cap_may_forget(outage)
         };
         if self.fec_rescue_package.is_some() && self.fec_send_slot.as_ref().is_some_and(expired) {
             self.p4_forget_unit(self.fec_rescue_package.unwrap(), P4Forget::Cap);
@@ -3708,11 +4104,54 @@ impl UnreliableSendBuffer {
         for package in packages {
             self.p4_forget_unit(package, P4Forget::Cap);
         }
+        if sweep {
+            let plain: Vec<u64> = self
+                .plain_retained
+                .iter()
+                .filter(|(_, p)| due(p.last_commit_ns, p.expires_ns) && p.cap_may_forget(outage))
+                .map(|(&p, _)| p)
+                .collect();
+            for package in plain {
+                self.plain_release(package, false);
+            }
+            // What startup retention still keeps past its root wakes the pump at its earliest
+            // cap, and no sooner than the next sweep.
+            self.startup_sweep_ns = now.saturating_add(STARTUP_SWEEP_NS);
+            let hold = self.p4_forget_hold_ns;
+            let earliest = self
+                .fec_retained
+                .values()
+                .map(|r| &r.slot)
+                .chain(
+                    self.fec_send_slot
+                        .as_ref()
+                        .filter(|_| self.fec_rescue_package.is_some()),
+                )
+                .filter(|f| f.detached())
+                .map(|f| (f.p4_expires_ns, f.p4_last_commit_ns))
+                .chain(
+                    self.plain_retained
+                        .values()
+                        .map(|p| (p.expires_ns, p.last_commit_ns)),
+                )
+                .map(|(expires_ns, last_commit_ns)| {
+                    expires_ns.max(last_commit_ns.saturating_add(hold))
+                })
+                .min();
+            self.startup_wake_ns = earliest.map_or(u64::MAX, |d| d.max(self.startup_sweep_ns));
+        }
         self.p4_settle();
     }
     fn p4_forget_deadline(&self) -> u64 {
+        // Past the silence mark the cap waits for a receipt (see below).
+        let startup = match self.p4_gate {
+            Some((_, last)) if self.startup_wake_ns >= last.saturating_add(P4_GATE_SILENCE_NS) => {
+                u64::MAX
+            }
+            _ => self.startup_wake_ns,
+        };
         if !self.p4_sealed {
-            return u64::MAX;
+            return startup;
         }
         self.fec_retained
             .values()
@@ -3739,16 +4178,27 @@ impl UnreliableSendBuffer {
                 }
                 None => d,
             })
+            .min(startup)
     }
-    /// A sealed root with no unit left is fully forgotten.
+    /// A sealed root with no unit left is fully forgotten. Units startup retention keeps past
+    /// their root (detached) are not the sealed root's.
     fn p4_settle(&mut self) {
+        let rescue = self.fec_rescue_package.is_some() && self.fec_send_slot.is_some();
         if self.p4_sealed
-            && self.fec_retained.is_empty()
-            && !(self.fec_rescue_package.is_some() && self.fec_send_slot.is_some())
+            && self.fec_retained.values().all(|r| r.slot.detached())
+            && !(rescue && !self.fec_send_slot.as_ref().is_some_and(|f| f.detached()))
         {
             self.p4_sealed = false;
+        }
+        if !self.p4_sealed
+            && !self.p4_open
+            && !rescue
+            && self.fec_retained.is_empty()
+            && self.plain_retained.is_empty()
+        {
             self.rescue_ready.clear();
             self.p4_lost_tags.clear();
+            self.plain_resend.clear();
         }
     }
     /// The root sealed with units still unresolved: keep them, within the retention quota, for
@@ -3771,6 +4221,10 @@ impl UnreliableSendBuffer {
             r.slot.p4_expires_ns = r.slot.p4_last_commit_ns.saturating_add(hold);
             if r.slot.p4_delivered_enough() {
                 self.p4_forget_unit(package, P4Forget::Delivered);
+                continue;
+            }
+            // A startup-retained unit holds its quota charge from its start.
+            if r.slot.startup.is_some() {
                 continue;
             }
             if r.slot.retention_lease.is_none() {
@@ -3837,19 +4291,34 @@ impl UnreliableSendBuffer {
             .max(self.fec_now_ns.saturating_add(1_000_000));
     }
     fn retain_fec(&mut self, mut slot: FecSendSlot, package: u64) {
-        if !(self.p4_open || self.p4_sealed) || matches!(slot.encoder, FecEncoderState::Failed)
-        {
+        if matches!(slot.encoder, FecEncoderState::Failed) {
             return;
+        }
+        if !(self.p4_open || self.p4_sealed) {
+            // Its root is gone: only startup retention keeps it.
+            let Some(s) = &mut slot.startup else {
+                return;
+            };
+            if !s.detached {
+                s.detached = true;
+                slot.p4_expires_ns = slot.p4_last_commit_ns.saturating_add(self.p4_forget_hold_ns);
+            }
         }
         slot.original_symbols.get_or_insert(slot.next_id);
         self.remove_retained(package);
+        let kept = self.p4_sealed || slot.detached();
+        if slot.startup_topup() {
+            self.startup_info.topup_rounds += 1;
+        }
         if slot.next_id >= slot.n && slot.finalized_symbols >= slot.next_id {
-            if self.p4_sealed {
+            if kept {
                 self.p4_forgets[P4Forget::Finalized as usize] += 1;
             }
+            self.startup_info.released_unconfirmed +=
+                u64::from(slot.startup.is_some() && !slot.p4_delivered_enough());
             return;
         }
-        if self.p4_sealed && slot.p4_delivered_enough() {
+        if kept && slot.p4_delivered_enough() {
             self.p4_forgets[P4Forget::Delivered as usize] += 1;
             return;
         }
@@ -3922,7 +4391,11 @@ impl UnreliableSendBuffer {
         if !self.interleave_parked.is_empty() {
             return true;
         }
-        if !self.message_queue.is_empty() || self.segmented_send.is_some() {
+        // Startup retention with no room holds new messages back: they are not unsent data
+        // until confirmations free room, so the connection counts as application-limited.
+        if (!self.message_queue.is_empty() || self.segmented_send.is_some())
+            && !self.startup_blocked()
+        {
             return true;
         }
         if let Some((msg, start_byte)) = &self.partial_send_slot {
@@ -3935,7 +4408,60 @@ impl UnreliableSendBuffer {
                 return true;
             }
         }
-        self.fec_suspended.as_ref().is_some_and(|f| f.next_id < f.n) || self.rescue_ready_count != 0
+        self.fec_suspended.as_ref().is_some_and(|f| f.next_id < f.n)
+            || self.rescue_ready_count != 0
+            || !self.plain_resend.is_empty()
+    }
+    /// Repairs or resends of startup-retained messages are due on this queue: they go before
+    /// new messages of every queue.
+    fn startup_work(&self) -> bool {
+        !self.plain_resend.is_empty()
+            || self.fec_rescue_package.is_some()
+                && self.fec_send_slot.as_ref().is_some_and(|f| f.startup.is_some())
+            || self.rescue_ready_count != 0
+                && self.rescue_ready.iter().any(|p| {
+                    self.fec_retained
+                        .get(p)
+                        .is_some_and(|r| r.slot.startup.is_some() && r.slot.next_id < r.slot.n)
+                })
+    }
+    /// The retained single-datagram message due a resend: whether it fits `space` of a datagram
+    /// of class `class` now. None: no resend is due.
+    fn plain_resend_due(&self, payload_len: usize, space: usize, class: Option<Dscp>) -> Option<bool> {
+        let p = self.plain_retained.get(self.plain_resend.front()?)?;
+        let need = p.msg.len() + STP_WHOLE_HEADER_SIZE;
+        Some(need > payload_len || need <= space && class.is_none_or(|c| c == p.dscp))
+    }
+    /// Picks the retained single-datagram message to resend whole into `space` and tags the
+    /// datagram with it. `Some(None)`: one is due but does not fit this datagram; it goes first
+    /// in the next one, ahead of new messages.
+    fn plain_resend_pick(&mut self, payload_len: usize, space: usize) -> Option<Option<u64>> {
+        loop {
+            let &package = self.plain_resend.front()?;
+            if !self.plain_resend_due(payload_len, space, self.packet_dscp)? {
+                return Some(None);
+            }
+            self.plain_resend.pop_front();
+            let p = self.plain_retained.get_mut(&package)?;
+            p.queued = false;
+            if p.msg.len() + STP_WHOLE_HEADER_SIZE > payload_len {
+                // The transmission unit shrank below it: it cannot go whole any more.
+                self.plain_release(package, false);
+                continue;
+            }
+            p.resends += 1;
+            p.outstanding += 1;
+            self.packet_dscp = Some(p.dscp);
+            self.startup_info.plain_resends += 1;
+            self.tag_symbol(package, PLAIN_TAG_WHOLE);
+            return Some(Some(package));
+        }
+    }
+    /// The id window is closed: no new message identity goes on the wire now.
+    fn id_window_closed(&self) -> bool {
+        self.package_allocator
+            .as_ref()
+            .is_some_and(|ids| !ids.window_open())
     }
     fn fec_expire_active_rescue(&mut self) {
         if self.fec_rescue_package.is_some()
@@ -3968,6 +4494,10 @@ impl UnreliableSendBuffer {
             return;
         };
         for (&package, r) in &mut self.fec_retained {
+            // Units startup retention keeps past their root are not this root's.
+            if r.slot.detached() {
+                continue;
+            }
             let ready = r.slot.next_id < r.slot.n;
             r.slot.refresh_plan(a);
             if !ready && r.slot.next_id < r.slot.n {
@@ -3995,11 +4525,29 @@ impl UnreliableSendBuffer {
             if self.message_queue.is_empty() && self.interleave_parked.is_empty() {
                 self.p4_seal_retained();
             } else {
-                self.fec_retained.clear();
-                self.retained_bytes = 0;
-                self.rescue_ready.clear();
-                self.rescue_ready_count = 0;
-                self.p4_lost_tags.clear();
+                // Rule (b): a newer message is on the queue. Startup retention keeps its units
+                // past it (detached), each under the cap from its latest accepted send.
+                let hold = self.p4_forget_hold_ns;
+                self.fec_retained.retain(|_, r| {
+                    let Some(s) = &mut r.slot.startup else {
+                        return false;
+                    };
+                    if !s.detached {
+                        s.detached = true;
+                        r.slot.p4_expires_ns = r.slot.p4_last_commit_ns.saturating_add(hold);
+                    }
+                    true
+                });
+                self.retained_bytes = self.fec_retained.values().map(|r| r.slot.message.len()).sum();
+                self.rescue_ready.retain(|p| self.fec_retained.contains_key(p));
+                self.rescue_ready_count = self
+                    .fec_retained
+                    .values()
+                    .filter(|r| r.slot.next_id > 0 && r.slot.next_id < r.slot.n)
+                    .count() as _;
+                if self.fec_retained.is_empty() && self.plain_retained.is_empty() {
+                    self.p4_lost_tags.clear();
+                }
             }
         }
     }
@@ -4163,7 +4711,22 @@ impl UnreliableSendBuffer {
                 self.queued_ledger.retire(msg_len, true);
                 if self.slipstream {
                 }
-                self.partial_send_slot = None;
+                let (msg, _) = self.partial_send_slot.take().unwrap();
+                // Startup retention keeps the plaintext of a single-datagram message.
+                let package = self.send_package_id;
+                if let Some(p) = self.plain_retained.get_mut(&package) {
+                    p.msg = msg;
+                    p.sent = true;
+                    if p.expires_ns == u64::MAX {
+                        p.expires_ns = self.p4_now_ns.saturating_add(self.p4_forget_hold_ns);
+                    }
+                    let all = 1u32.checked_shl(p.fragments.into()).map_or(u32::MAX, |b| b - 1);
+                    if p.fragments != 0 && p.fragments_acked == all {
+                        self.plain_release(package, true);
+                    } else if p.queued {
+                        self.plain_resend.push_back(package);
+                    }
+                }
                 self.package_lease = None;
                 self.send_package_id = self
                     .send_package_id
@@ -4357,6 +4920,7 @@ impl UnreliableSendBuffer {
         let k = layout.k as u32;
         // A new root never coexists with sealed owners of an older message.
         self.p4_forget_sealed(P4Forget::Newer);
+        let startup = self.startup_hold(message.len());
         let a = self
             .fec_adaptive
             .as_ref()
@@ -4623,6 +5187,7 @@ impl UnreliableSendBuffer {
             p4_acked: Vec::new(),
             rescue_rounds: 0,
             retained_until_ns: None,
+            startup,
             original_symbols: None,
             repair_accounting: RepairAccounting {
                 unbonused_n: n_base,
@@ -4679,10 +5244,108 @@ impl UnreliableSendBuffer {
             }
         }
     }
+    /// Startup retention applies to messages starting now. Interleaved and slipstream sending
+    /// move a root's retained units between contexts and are left as they were.
+    fn startup_retaining(&self) -> bool {
+        self.startup_retain && !self.slipstream && self.interleave_width == 1
+    }
+    /// Startup retention admission of a unit of `len` bytes about to start. `wire`: it puts a
+    /// new message identity on the wire (a FEC unit), so the id window must be open. `acquire`
+    /// takes its quota lease now (`startup_pending`); otherwise room for it is only checked.
+    /// False: there is no room, the start waits (`startup_block`) and new sending on this queue
+    /// stalls until confirmations free room. A unit no empty quota could hold is not retained
+    /// and does not wait.
+    fn startup_admit(&mut self, len: usize, wire: bool, acquire: bool) -> bool {
+        self.startup_pending = None;
+        let mut block = StartupBlock::default();
+        if wire
+            && self
+                .package_allocator
+                .as_ref()
+                .is_some_and(|ids| !ids.window_open())
+        {
+            block.window = true;
+        } else if self.startup_retaining() && self.retention_quota.fits(len) {
+            if !acquire {
+                if !self.retention_quota.has_room(len) {
+                    block.bytes = len;
+                }
+            } else if let Some(lease) = self.retention_quota.acquire(len) {
+                self.startup_pending = Some(lease);
+            } else {
+                block.bytes = len;
+            }
+        }
+        if block.window || block.bytes != 0 {
+            self.startup_stall(block);
+            return false;
+        }
+        true
+    }
+    fn startup_stall(&mut self, block: StartupBlock) {
+        self.startup_block = Some(block);
+        self.startup_info.stalled = true;
+    }
+    /// The start `startup_block` records still has no room.
+    fn startup_blocked(&self) -> bool {
+        self.startup_block.is_some_and(|b| {
+            let ids = self.package_allocator.as_ref();
+            (b.bytes != 0 && !self.retention_quota.has_room(b.bytes))
+                || (b.window && ids.is_some_and(|ids| !ids.window_open()))
+                || (b.id && ids.is_some_and(|ids| ids.retention_full()))
+        })
+    }
+    /// Startup retention of the FEC unit starting now: the quota lease taken at admission (or
+    /// now, when the unit started without one) and its id window entry.
+    fn startup_hold(&mut self, len: usize) -> Option<StartupRetain> {
+        let retaining = self.startup_retaining();
+        let lease = self.startup_pending.take().or_else(|| {
+            retaining
+                .then(|| self.retention_quota.acquire(len))
+                .flatten()
+        });
+        let window = self
+            .package_allocator
+            .as_ref()
+            .and_then(|ids| ids.wire_start(lease.is_some()));
+        self.startup_block = None;
+        let Some(lease) = lease else {
+            self.startup_info.unretained += u64::from(retaining);
+            return None;
+        };
+        self.startup_info.fec_units += 1;
+        Some(StartupRetain {
+            _lease: lease,
+            window,
+            detached: false,
+            topups: 0,
+        })
+    }
     fn start_message(&mut self, msg: Vec<u8>, payload_len: usize) -> bool {
         self.package_lease = None;
+        // Startup retention: a message sent as one whole frame or as one FEC unit is admitted
+        // before it takes a message identity; a segmented one is admitted unit by unit.
+        let whole = msg.len() <= payload_len.saturating_sub(STP_WHOLE_HEADER_SIZE);
+        let coded = !whole && self.fec_adaptive.is_some();
+        if (whole || coded)
+            && !self.startup_admit(
+                msg.len(),
+                coded,
+                whole || !self.may_segment(msg.len(), payload_len),
+            )
+        {
+            self.message_queue.push_front((self.current_dscp, msg));
+            return false;
+        }
         if let Some(ids) = self.package_allocator.clone() {
             let Some(lease) = ids.allocate() else {
+                self.startup_pending = None;
+                if ids.retention_full() {
+                    self.startup_stall(StartupBlock {
+                        id: true,
+                        ..Default::default()
+                    });
+                }
                 self.message_queue.push_front((self.current_dscp, msg));
                 return false;
             };
@@ -4707,6 +5370,10 @@ impl UnreliableSendBuffer {
             usize::MAX
         };
         if msg.len() > cap {
+            self.startup_pending = None;
+            if let Some(ids) = &self.package_allocator {
+                ids.wire_start(false);
+            }
             self.segmented_send = Some(SegmentedSend {
                 plan_ks: UnitPlan::new(cap),
                 message: std::sync::Arc::new(msg),
@@ -4721,6 +5388,32 @@ impl UnreliableSendBuffer {
         match self.fec_block_bytes(msg.len(), payload_len) {
             Some(block_bytes) => self.start_fec(std::sync::Arc::new(msg), block_bytes),
             None => {
+                // Startup retention of a single-datagram message: its plaintext is kept (moved
+                // in by `reclaim_finished_partial`) until a datagram carrying it is acknowledged.
+                let retaining = whole && self.startup_retaining();
+                match self.startup_pending.take().filter(|_| whole) {
+                    Some(lease) => {
+                        self.startup_info.plain_messages += 1;
+                        self.plain_retained.insert(
+                            self.send_package_id,
+                            RetainedPlain {
+                                msg: Vec::new(),
+                                dscp: self.current_dscp,
+                                _lease: lease,
+                                sent: false,
+                                fragments: 0,
+                                fragments_acked: 0,
+                                outstanding: 0,
+                                queued: false,
+                                resends: 0,
+                                last_commit_ns: 0,
+                                expires_ns: u64::MAX,
+                            },
+                        );
+                    }
+                    None => self.startup_info.unretained += u64::from(retaining),
+                }
+                self.startup_block = None;
                 self.partial_send_slot = Some((msg, 0));
             }
         }
@@ -4849,10 +5542,20 @@ impl UnreliableSendBuffer {
                 return false;
             }
         }
+        if !self.startup_admit(end - start, true, true) {
+            return false;
+        }
         let source = self.segmented_send.as_ref().unwrap();
         let lease = match self.package_allocator.clone() {
             Some(ids) => {
                 let Some(lease) = ids.allocate() else {
+                    self.startup_pending = None;
+                    if ids.retention_full() {
+                        self.startup_stall(StartupBlock {
+                            id: true,
+                            ..Default::default()
+                        });
+                    }
                     return false;
                 };
                 Some(lease)
@@ -4938,6 +5641,11 @@ impl UnreliableSendBuffer {
         {
             return None;
         }
+        if self.partial_send_slot.is_none() {
+            if let Some(fits) = self.plain_resend_due(payload_len, space, class) {
+                return fits.then_some(1);
+            }
+        }
         if self.partial_send_slot.is_none()
             && (self.fec_send_slot.is_some()
                 || self.segmented_send.is_some()
@@ -4959,7 +5667,7 @@ impl UnreliableSendBuffer {
         if offset == 0 && len + STP_WHOLE_HEADER_SIZE <= space {
             return Some(1);
         }
-        if offset == 0 && self.target_dup_no_chop {
+        if offset == 0 && (self.target_dup_no_chop || self.id_window_closed()) {
             return None;
         }
         let prefix = space.checked_sub(STP_FRAGMENT_HEADER_SIZE)?;
@@ -4985,6 +5693,23 @@ impl UnreliableSendBuffer {
         self.reclaim_finished_partial();
         self.interleave_select(payload_len, space);
         self.fec_prune_retained();
+        // Startup retention: a retained single-datagram message declared lost is resent whole,
+        // ahead of repairs and of new messages. It is an ordinary datagram frame: duplication
+        // and pacing treat it as any small message.
+        if self.partial_send_slot.is_none() {
+            match self.plain_resend_pick(payload_len, space) {
+                Some(Some(package)) => {
+                    return Some(UnreliableFragment::Plain {
+                        is_fin: true,
+                        package_id: package,
+                        data: &self.plain_retained[&package].msg,
+                        offset: 0,
+                    });
+                }
+                Some(None) => return None,
+                None => {}
+            }
+        }
         let rescue = if self.partial_send_slot.is_none() && self.fec_rescue_package.is_none() {
             self.ready_rescue_package()
         } else {
@@ -5343,11 +6068,13 @@ impl UnreliableSendBuffer {
             });
         }
         let (msg, start_byte) = self.partial_send_slot.as_ref().unwrap();
-        let whole = *start_byte == 0 && msg.len() + STP_WHOLE_HEADER_SIZE <= space;
+        let (len, start) = (msg.len(), *start_byte as usize);
+        let whole = start == 0 && len + STP_WHOLE_HEADER_SIZE <= space;
+        // Chopping puts the message's identity on the wire: not past a closed id window.
         if !whole
-            && *start_byte == 0
-            && msg.len() <= payload_len.saturating_sub(STP_WHOLE_HEADER_SIZE)
-            && self.target_dup_no_chop
+            && start == 0
+            && len <= payload_len.saturating_sub(STP_WHOLE_HEADER_SIZE)
+            && (self.target_dup_no_chop || self.id_window_closed())
         {
             return None;
         }
@@ -5356,12 +6083,30 @@ impl UnreliableSendBuffer {
         } else {
             STP_FRAGMENT_HEADER_SIZE
         })?;
-        let (msg, start_byte) = self.partial_send_slot.as_mut().unwrap();
-        let start = *start_byte as usize;
-        if frag_size == 0 && !msg.is_empty() {
+        if frag_size == 0 && len != 0 {
             return None;
         }
-        let ret_size = (msg.len() - start).min(frag_size);
+        let ret_size = (len - start).min(frag_size);
+        if !whole && start == 0 {
+            if let Some(ids) = &self.package_allocator {
+                ids.wire_start(false);
+            }
+        }
+        // Startup retention: the datagram is tagged with the retained message it carries.
+        let package = self.send_package_id;
+        let ordinal = self.plain_retained.get_mut(&package).map(|p| {
+            p.outstanding += 1;
+            if whole {
+                PLAIN_TAG_WHOLE
+            } else {
+                p.fragments = p.fragments.saturating_add(1);
+                p.fragments.into()
+            }
+        });
+        if let Some(ordinal) = ordinal {
+            self.tag_symbol(package, ordinal);
+        }
+        let (msg, start_byte) = self.partial_send_slot.as_mut().unwrap();
         *start_byte += ret_size as u32;
         self.packet_dscp = Some(dscp);
         Some(UnreliableFragment::Plain {
@@ -5401,6 +6146,23 @@ pub struct SendQueues {
     /// Piece trains abandoned because a continuation could not go out within `PIECE_MAX_GAP` nonces.
     pub piece_trains_abandoned: u64,
     pub piece_trains_sent: u64,
+    /// Startup retention (PROTOCOL.md, "Startup retention") is enabled for this connection.
+    startup_retain_enabled: bool,
+    /// Startup ended (first accepted congestion event) or the stall time limit passed: no new
+    /// message is retained from here on. Never re-armed.
+    startup_retain_over: bool,
+    startup_timed_out: bool,
+    /// Cumulative time new sending waited for retention room, and when the running stall was
+    /// last accounted (0: not stalled).
+    startup_stall_ns: u64,
+    startup_stall_mark_ns: u64,
+    /// Most bytes startup retention held at once.
+    startup_peak_bytes: u64,
+}
+/// `STP_STARTUP_RETAIN=1` in the environment enables startup retention for new connections.
+fn startup_retain_default() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("STP_STARTUP_RETAIN").is_ok_and(|v| v == "1"))
 }
 /// Sender side of a PQ piece train in flight.
 #[derive(Debug)]
@@ -5467,7 +6229,66 @@ impl SendQueues {
             piece_conts: Default::default(),
             piece_trains_abandoned: 0,
             piece_trains_sent: 0,
+            startup_retain_enabled: startup_retain_default(),
+            startup_retain_over: false,
+            startup_timed_out: false,
+            startup_stall_ns: 0,
+            startup_stall_mark_ns: 0,
+            startup_peak_bytes: 0,
         }
+    }
+    /// Enables or disables startup retention for messages started from now on.
+    pub fn set_startup_retain(&mut self, enabled: bool) {
+        self.startup_retain_enabled = enabled;
+    }
+    /// Startup retention, once per send tick. `startup`: the connection has not accepted its
+    /// first congestion event. New messages are retained while that holds and the stall time
+    /// limit has not passed; what is already retained stays under its own release rules.
+    fn startup_service(&mut self, now: u64, startup: bool) {
+        if !startup {
+            self.startup_retain_over = true;
+        }
+        let stalled = self.queues.iter().any(|q| q.startup_blocked());
+        if stalled && self.startup_stall_mark_ns != 0 {
+            self.startup_stall_ns += now.saturating_sub(self.startup_stall_mark_ns);
+        }
+        self.startup_stall_mark_ns = if stalled { now.max(1) } else { 0 };
+        if self.startup_stall_ns >= STARTUP_RETAIN_STALL_LIMIT_NS && !self.startup_timed_out {
+            // The sender was held back for the whole limit: retention stops for new messages
+            // and the id window stops holding new identities back.
+            self.startup_timed_out = true;
+            self.startup_retain_over = true;
+            if let Some(ids) = self.queues.first().and_then(|q| q.package_allocator.as_ref()) {
+                ids.lift_window();
+            }
+        }
+        let retain = self.startup_retain_enabled && !self.startup_retain_over;
+        let mut held = 0u64;
+        for q in &mut self.queues {
+            q.startup_retain = retain;
+            held += q.retention_quota.used() as u64;
+        }
+        self.startup_peak_bytes = self.startup_peak_bytes.max(held);
+    }
+    /// When the stall time limit ends a running stall.
+    fn startup_stall_deadline(&self) -> u64 {
+        if self.startup_stall_mark_ns == 0 || self.startup_timed_out {
+            return u64::MAX;
+        }
+        self.startup_stall_mark_ns.saturating_add(
+            STARTUP_RETAIN_STALL_LIMIT_NS.saturating_sub(self.startup_stall_ns),
+        )
+    }
+    /// Startup retention diagnostics of the whole connection.
+    pub fn startup_retain_info(&self) -> StartupRetainInfo {
+        let mut info = StartupRetainInfo::default();
+        for q in &self.queues {
+            info.merge(q.startup_info);
+        }
+        info.timed_out = self.startup_timed_out;
+        info.stall_ns = self.startup_stall_ns;
+        info.peak_bytes = self.startup_peak_bytes;
+        info
     }
     pub fn submit_messages(&mut self, queue: usize, messages: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         self.submit_classified_messages(
@@ -5674,6 +6495,7 @@ impl SendQueues {
             .map(|q| q.p4_forget_deadline())
             .min()
             .unwrap_or(u64::MAX)
+            .min(self.startup_stall_deadline())
     }
     fn fec_prepare_packet(&mut self, seq: u64) {
         for q in &mut self.queues {
@@ -5946,7 +6768,7 @@ impl SendQueues {
         while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
             self.refresh_queue_rates();
             let mut candidate = None;
-            let mut best = (true, u8::MAX, u64::MAX);
+            let mut best = (true, true, u8::MAX, u64::MAX);
             for step in 0..count {
                 let i = (self.next_queue + step) % count;
                 if !self.queue_active[i] || blocked & (1u64 << i) != 0 {
@@ -5957,7 +6779,8 @@ impl SendQueues {
                 {
                     let debt = class.is_some()
                         && self.scheduled_bytes[i] > self.service_clock + payload.len() as u64;
-                    let key = (debt, tier, self.scheduled_bytes[i]);
+                    // Repairs and resends of startup-retained messages go before new messages.
+                    let key = (!self.queues[i].startup_work(), debt, tier, self.scheduled_bytes[i]);
                     if key < best {
                         best = key;
                         candidate = Some(i);
@@ -6080,7 +6903,16 @@ impl SendQueues {
         );
         payload[0] |= TARGET_DUP_ORIGINAL;
         self.target_duplicate = Some((self.next_packet_seq, self.last_dscp, payload.to_vec()));
-        if fec {
+        // A tagged datagram (FEC symbols, startup-retained single-datagram messages) is resolved
+        // as a pair with its copy.
+        let index = self.next_packet_seq % PACKETS_WAITING_ACK_CAPACITY;
+        let tagged = self
+            .fec_packet_tags
+            .as_ref()
+            .is_some_and(|tags| tags.get(index as usize) != 0)
+            || self.fec_extra_packet_tags.contains_key(&index)
+            || self.fec_owner_tags.contains_key(&index);
+        if fec || tagged {
             self.target_dup_pairs
                 .insert(self.next_packet_seq, [None, None]);
         }
@@ -7649,6 +8481,8 @@ pub struct ConnectionStats {
     /// Maintenance bytes explicitly exempted after the byte-debt cap.
     pub network_maintenance_exempt_bytes: u64,
     pub slipstream: SlipstreamInfo,
+    /// Startup retention diagnostics (PROTOCOL.md, "Startup retention").
+    pub startup_retain: StartupRetainInfo,
     pub category_bonus_messages: u64,
     pub category_bonus_repairs: u64,
     pub event_repair: EventRepairInfo,
@@ -11128,6 +11962,8 @@ pub(crate) fn new_reference_pump_with_options(
                                         st.event_repair.merge(q.event_info());
                                         st.budget_base.merge(*q.budget_sink.lock().unwrap());
                                     }
+                                    st.startup_retain =
+                                        value.unreliable_send_buffer.startup_retain_info();
                                     st.event_repair.accepted_dropped += c.accepted_cc_dropped;
                                     st.event_repair.missing_anchor += c.accepted_cc_missing_anchor;
                                     st.fec_decode_peak_workers =
@@ -14848,6 +15684,7 @@ fn prepare_connected_send_tick(
     if state.outage.since_ns.is_none() {
         buf.set_time(now, state.RTT_mean as u64 * 100_000);
     }
+    buf.startup_service(now, state.startup_active());
     buf.p4_service(
         now,
         state.p4_forget_hold_ns(),
@@ -14880,7 +15717,10 @@ fn generic_probe_idle(state: &ConnectionStateConnected, buf: &SendQueues) -> boo
         && state.packets_waiting_ack_tail >= state.application_send_frontier
         && !buf.has_unsent_data()
         && !buf.queues.iter().any(|q| {
-            q.fec_send_slot.is_some() || q.fec_suspended.is_some() || !q.fec_retained.is_empty()
+            q.fec_send_slot.is_some()
+                || q.fec_suspended.is_some()
+                || !q.fec_retained.is_empty()
+                || !q.plain_retained.is_empty()
         })
         && !state.recovery.assessment_unresolved()
         && !state.recovery.geometry_guard_active()
