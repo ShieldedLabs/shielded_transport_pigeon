@@ -2486,6 +2486,17 @@ pub mod target_validation {
             // PQ: no background-loss estimator; p from the rate and queue signals.
             let mut a = pq_admission(view);
             a.slow = slow;
+            if pq_risk_log() {
+                eprintln!(
+                    "pqadm k={root_packets} app={:?} root_rate={} cc_anchor={} ratchet={} srtt_us={} p={:.4}",
+                    s.app,
+                    view.rate,
+                    s.anchor,
+                    s.ratchet.level,
+                    s.smoothed_rtt_ns / 1000,
+                    a.p_eff
+                );
+            }
             return a;
         }
         let a = rand_admission_from(view, cfg, base, rand);
@@ -3561,6 +3572,35 @@ pub mod target_validation {
                     }
                     prev_k = e;
                     prev_p[i] = e;
+                }
+            }
+        }
+        /// Large-K epsilon plan vs a cap at `p/(1-p) + 2 sigma`, `sigma = sqrt(K p)/(1-p)` repairs
+        /// (cargo test --release --lib smallrisk_cap_table -- --ignored --nocapture). Miss probabilities
+        /// are `1 - tail_delivery(K, r, p)` (the planner's own delivery model), the plan's mixed over its draw.
+        #[test]
+        #[ignore]
+        fn smallrisk_cap_table() {
+            let eps = RISK_CONFIG.eps;
+            println!("eps={eps:?}");
+            println!("| K | p | plan (eps rule) | plan % of K | p/(1-p) | cap = p/(1-p)+2σ | cap % of K | miss at plan | miss at cap |");
+            for k in [1000u32, 5000, 25_000, 60_000] {
+                for p in [0.01, 0.05, 0.1, 0.2, 0.3] {
+                    let plan = plan_with_policy_max(k, 2, CONFIG.0, 0, Some((p, eps)), tv_override(), MAX_TAIL_PLAN_K, true).unwrap();
+                    let m = plan_mean(&plan);
+                    let miss = |r: u32| 1. - tail_delivery(k, r, p).0;
+                    let w = plan.upper_probability;
+                    let miss_plan = (1. - w) * miss(plan.lower) + w * miss(plan.upper);
+                    let kf = f64::from(k);
+                    let sigma = (kf * p).sqrt() / (1. - p);
+                    let cap = (kf * p / (1. - p) + 2. * sigma).ceil() as u32;
+                    println!(
+                        "| {k} | {p} | {m:.1} | {:.2}% | {:.2}% | {cap} | {:.2}% | {miss_plan:.2e} | {:.2e} |",
+                        100. * m / kf,
+                        100. * p / (1. - p),
+                        100. * f64::from(cap) / kf,
+                        miss(cap)
+                    );
                 }
             }
         }
