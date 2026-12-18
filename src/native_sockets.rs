@@ -121,10 +121,17 @@ impl NetworkWake {
         }
     }
     pub(crate) fn wait(&self, socket: SockHandle, timeout: std::time::Duration) {
+        self.wait_for(socket, timeout, true);
+    }
+    /// Like `wait`, but with `readable` false a readable socket does not end it: receive
+    /// moderation lets a batch of datagrams queue in the kernel and drains them in one pass.
+    pub(crate) fn wait_for(&self, socket: SockHandle, timeout: std::time::Duration, readable: bool) {
         #[cfg(target_os = "linux")]
-        socket.wait_readable(self.fd, timeout);
+        socket.wait_readable(self.fd, timeout, readable);
         #[cfg(target_os = "macos")]
-        socket.wait_readable(self.kq, timeout);
+        socket.wait_readable(self.kq, timeout, readable);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = readable;
         // No readiness wait here (Windows, other Unix): poll at most every 150 us.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -400,10 +407,12 @@ mod linux {
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     pub struct SockHandle(sys::c_int, Option<Ipv6Addr>);
     impl SockHandle {
-        pub(crate) fn wait_readable(self, wake: sys::c_int, timeout: std::time::Duration) {
+        /// `readable` false: only the wake fd or the timeout end the wait (receive moderation).
+        pub(crate) fn wait_readable(self, wake: sys::c_int, timeout: std::time::Duration, readable: bool) {
             let mut fds = [
                 sys::pollfd {
-                    fd: self.0,
+                    // ppoll ignores a negative descriptor.
+                    fd: if readable { self.0 } else { -1 },
                     events: sys::POLLIN,
                     revents: 0,
                 },
@@ -1539,11 +1548,13 @@ mod macos {
         /// Blocks until this socket is readable, the wake event fires or `timeout` passes.
         /// The socket is (re-)added on every call: closing a socket drops its kqueue
         /// registration, and a replacement can reuse the descriptor number.
-        pub(crate) fn wait_readable(self, kq: sys::c_int, timeout: std::time::Duration) {
+        /// `readable` false keeps the socket registered but disabled, so only the wake event or the
+        /// timeout end the wait (receive moderation); the next readable wait enables it again.
+        pub(crate) fn wait_readable(self, kq: sys::c_int, timeout: std::time::Duration, readable: bool) {
             let add = sys::kevent {
                 ident: self.0 as usize,
                 filter: sys::EVFILT_READ,
-                flags: sys::EV_ADD,
+                flags: sys::EV_ADD | if readable { sys::EV_ENABLE } else { sys::EV_DISABLE },
                 fflags: 0,
                 data: 0,
                 udata: std::ptr::null_mut(),
@@ -2542,6 +2553,8 @@ pub(crate) mod platform {
         pub const EVFILT_READ: i16 = -1;
         pub const EVFILT_USER: i16 = -10;
         pub const EV_ADD: u16 = 0x1;
+        pub const EV_ENABLE: u16 = 0x4;
+        pub const EV_DISABLE: u16 = 0x8;
         pub const EV_CLEAR: u16 = 0x20;
         pub const NOTE_TRIGGER: u32 = 0x0100_0000;
         pub const F_SETFD: c_int = 2;
