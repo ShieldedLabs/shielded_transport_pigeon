@@ -2600,6 +2600,22 @@ pub mod target_validation {
         }
         a
     }
+    /// Bounds of a PQ repair-planning slice, in bytes (PROTOCOL.md, "PQ repair curve").
+    pub(crate) const PQ_SLICE_MIN_BYTES: u64 = 64 << 10;
+    pub(crate) const PQ_SLICE_MAX_BYTES: u64 = 1 << 20;
+    /// Source symbols of the next PQ planning slice: one smoothed RTT at the current rate, within
+    /// `PQ_SLICE_MIN_BYTES..=PQ_SLICE_MAX_BYTES` (`PQ_SLICE_MAX_BYTES` while the rate or RTT is unknown),
+    /// at least one symbol.
+    pub(crate) fn pq_slice_symbols(state: &RiskState, symbol_bytes: u64) -> u32 {
+        let s = *state.0.lock().unwrap();
+        let bytes = if s.rate == 0 || s.smoothed_rtt_ns == 0 {
+            PQ_SLICE_MAX_BYTES
+        } else {
+            let rtt = s.rate as f64 * s.smoothed_rtt_ns as f64 / 1e15 * symbol_bytes as f64;
+            (rtt as u64).clamp(PQ_SLICE_MIN_BYTES, PQ_SLICE_MAX_BYTES)
+        };
+        bytes.div_ceil(symbol_bytes.max(1)).clamp(1, u64::from(u32::MAX)) as u32
+    }
     fn tail_config() -> Option<f64> {
         Some(3.)
     }
@@ -2873,8 +2889,42 @@ pub mod target_validation {
         if k == 0 || k > PQ_MAX_PLAN_K {
             return Err("unsupported frozen target K/selector".into());
         }
-        let p = a.p_eff;
-        let mut e = pq_curve(k, p, u64::from(unit_offset), u64::from(unit_len));
+        let e = pq_curve(k, a.p_eff, u64::from(unit_offset), u64::from(unit_len));
+        pq_unit_plan(k, selector, profile, root_draw, a, e, unit_offset, unit_len, root_total)
+    }
+    /// PQ unit planned slice by slice (PROTOCOL.md, "PQ repair curve"): `e` is the curve summed over the
+    /// unit's slices, each at the p of its own start; `a.p_eff` is the source-weighted mean of those p,
+    /// used for the epsilon rule's mean at large K. Called once, when the unit's last source is sent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_at_unit_slices(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        root_draw: u64,
+        a: RiskAdmission,
+        e: f64,
+        unit_offset: u32,
+        unit_len: u32,
+        root_total: u32,
+    ) -> Result<Plan, String> {
+        validate_unit_extent(unit_offset, unit_len, root_total)?;
+        if k == 0 || k > PQ_MAX_PLAN_K {
+            return Err("unsupported frozen target K/selector".into());
+        }
+        pq_unit_plan(k, selector, profile, root_draw, a, e, unit_offset, unit_len, root_total)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn pq_unit_plan(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        root_draw: u64,
+        a: RiskAdmission,
+        mut e: f64,
+        unit_offset: u32,
+        unit_len: u32,
+        root_total: u32,
+    ) -> Result<Plan, String> {
         if k > PQ_BLEND_K.0 {
             let eps = plan_at_unit_body(k, selector, profile, root_draw, a, unit_offset, unit_len, root_total, true)?;
             e = pq_blend(k, e, plan_mean(&eps));

@@ -1327,6 +1327,19 @@ pub struct UnreliableSendBuffer {
     target_root_sequence: u64,
     target_state: crate::target_validation::RiskState,
 }
+/// A PQ unit whose repairs are planned slice by slice (PROTOCOL.md, "PQ repair curve"): the curve
+/// summed over the closed slices, each at the p sampled at its start.
+#[derive(Clone, Copy, Debug)]
+struct PqSlice {
+    root_packets: u64,
+    /// First source id of the open slice, its end (exclusive), and the p sampled at its start.
+    start: u32,
+    end: u32,
+    a: crate::target_validation::RiskAdmission,
+    /// Curve repairs of the closed slices, and the sum of p x sources over them.
+    e: f64,
+    p_sources: f64,
+}
 pub struct FecSendSlot {
     /// PQ unit (Wirehair V3 PQ profile); see `fec_layout`.
     pq: bool,
@@ -1348,6 +1361,8 @@ pub struct FecSendSlot {
     pub group_lost: Vec<u32>,
     pub n_planned: u32,
     pub loss_estimate: f64,
+    /// PQ unit planned slice by slice; `None` for every other unit.
+    pq_slice: Option<PqSlice>,
     finalized_symbols: u32,
     send_started_ns: u64,
     /// P4: latest committed UDP send carrying this unit, the forget-cap anchor.
@@ -1806,6 +1821,74 @@ impl FecSendSlot {
             acc.base_cap_bound = true;
         }
         root.sink.lock().unwrap().merge(delta);
+    }
+    /// Closes the open PQ planning slice once `next_id` reaches its end (or the unit's last source):
+    /// adds its curve at the p of its start, then opens the next slice at the p of now.
+    fn pq_slice_advance(&mut self) {
+        let Some(sl) = self.pq_slice.as_mut() else {
+            return;
+        };
+        if self.next_id != sl.end && self.next_id != self.k {
+            return;
+        }
+        let Some(budget) = &self.repair_accounting.budget else {
+            return;
+        };
+        let state = budget.lock().unwrap().root.lock().unwrap().target_state.clone();
+        let (len, k) = (self.message.len() as f64, f64::from(self.k));
+        let byte = |id: u32| (f64::from(id) * len / k).round() as u64;
+        let (from, to) = (byte(sl.start), byte(self.next_id));
+        let sources = self.next_id - sl.start;
+        let offset = u64::from(self.segment.map_or(0, |s| s.offset));
+        sl.e += crate::target_validation::pq_curve(sources, sl.a.p_eff, offset + from, to - from);
+        sl.p_sources += sl.a.p_eff * f64::from(sources);
+        if self.next_id < self.k {
+            let symbol = self.message.len().div_ceil(self.k as usize) as u64;
+            sl.start = self.next_id;
+            sl.end = self
+                .next_id
+                .saturating_add(crate::target_validation::pq_slice_symbols(&state, symbol))
+                .min(self.k);
+            sl.a = crate::target_validation::risk_admission(&state, sl.root_packets);
+        }
+    }
+    /// At a slice-planned PQ unit's last source: resolves its repairs from the summed curve (the
+    /// epsilon rule's mean at the source-weighted p above `PQ_BLEND_K.0`) into `base_b`, for the
+    /// following `refresh_plan` to reserve. Returns the planned repairs.
+    fn pq_slice_settle(&mut self, selector: u32) -> Option<u32> {
+        let sl = self.pq_slice.take()?;
+        let budget = self.repair_accounting.budget.clone()?;
+        let (draw, state, sink) = {
+            let b = budget.lock().unwrap();
+            let root = b.root.lock().unwrap();
+            (root.target_draw, root.target_state.clone(), root.sink.clone())
+        };
+        let mut a = sl.a;
+        a.p_eff = sl.p_sources / f64::from(self.k.max(1));
+        let unit_len = self.message.len() as u32;
+        let plan = crate::target_validation::plan_at_unit_slices(
+            self.k,
+            selector,
+            crate::target_validation::configuration().0,
+            draw,
+            a,
+            sl.e,
+            self.segment.map_or(0, |s| s.offset),
+            unit_len,
+            self.segment.map_or(unit_len, |s| s.total),
+        )
+        .unwrap_or_else(|_| {
+            sink.lock().unwrap().merge(BudgetBaseInfo {
+                counter_overflow: 1,
+                ..Default::default()
+            });
+            crate::target_validation::Plan::default()
+        });
+        budget.lock().unwrap().target_plans = vec![plan];
+        self.repair_accounting.base_b = vec![plan.proactive];
+        self.repair_accounting.base_r = self.repair_accounting.base_r.max(plan.proactive);
+        crate::target_validation::trace_proactive(&state, u64::from(plan.proactive));
+        Some(plan.proactive)
     }
     fn target_tail_complete(&mut self, selector: u32) {
         if selector == 0 {
@@ -4294,7 +4377,30 @@ impl UnreliableSendBuffer {
             .fec_adaptive
             .as_ref()
             .expect("adaptive FEC initialized before coding");
-        let target_plans = if a.target_selector() != 0 {
+        // PQ: a unit longer than one planning slice gets its repairs planned slice by slice, each
+        // slice at the p of its start, and settled at its last source (`pq_slice_settle`); until then
+        // it plans none. Repairs follow all of a unit's sources, so none is sent before the settle.
+        let pq_slice = if self.pq
+            && a.target_selector() != 0
+            && restart_budget.is_none()
+            && layout.groups == 1
+        {
+            let symbol = message.len().div_ceil(k.max(1) as usize) as u64;
+            let slice = crate::target_validation::pq_slice_symbols(&self.target_state, symbol);
+            (slice < k).then(|| PqSlice {
+                root_packets,
+                start: 0,
+                end: slice,
+                a: crate::target_validation::risk_admission(&self.target_state, root_packets),
+                e: 0.,
+                p_sources: 0.,
+            })
+        } else {
+            None
+        };
+        let target_plans = if pq_slice.is_some() {
+            vec![crate::target_validation::Plan::default()]
+        } else if a.target_selector() != 0 {
             let root = match &restart_budget {
                 Some(b) => b.lock().unwrap().root.clone(),
                 None => self.budget_root.clone().unwrap(),
@@ -4536,6 +4642,7 @@ impl UnreliableSendBuffer {
             lost: 0,
             n_planned: n,
             loss_estimate,
+            pq_slice,
         });
         // Small encoders (k <= FEC_INLINE_MAX_BLOCKS, at most ~360 KB: ~0.25 ms here) are
         // built whole right here, as 6.x did and as the receiver decodes them inline: their
@@ -5192,10 +5299,18 @@ impl UnreliableSendBuffer {
                 });
             }
             f.next_id += 1;
+            f.pq_slice_advance();
             if f.next_id == f.k {
                 if let Some(a) = &self.fec_adaptive {
                     if a.target_selector() != 0 {
+                        let settled = f.pq_slice_settle(a.target_selector());
                         f.refresh_plan(a);
+                        if let Some(r) = settled {
+                            let planned = f.k.saturating_add(r).min(f.n);
+                            f.n_planned = f.n_planned.max(planned);
+                            f.repair_accounting.unbonused_n =
+                                f.repair_accounting.unbonused_n.max(planned);
+                        }
                         f.target_tail_complete(a.target_selector());
                     }
                 }

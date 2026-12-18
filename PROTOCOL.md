@@ -2662,7 +2662,9 @@ MIX_SEED = 0x5354505f544d0001. The finalizer successively applies
 admission sequence; it does not depend on timing or outcomes.
 
 The risk admission (p_eff, ε) is evaluated **once** at a logical root's first
-admission and frozen for all its groups, segments and replans.
+admission and frozen for all its groups, segments and replans. PQ units longer
+than one planning slice are the exception: they re-sample p per slice ("PQ
+repair curve", slices).
 
 ##### PQ repair curve
 
@@ -2699,6 +2701,30 @@ lower = floor(E'), upper = lower + 1 (or lower = upper when E' is whole).
   curve over its exposure kt, placed at the root offset (K − kt) × S, blended
   above kt = 200; the root's still unsent repairs count against it, so the
   curve is never stacked.
+
+Slices. A unit's repairs are all sent after its last source, so its plan is
+needed only then. A PQ unit longer than one planning slice is therefore planned
+slice by slice instead of at the root's admission p:
+
+    slice = clamp(rate × SRTT × S, 64 KiB, 1 MiB) / S sources
+            rounded up (1 MiB / S while the rate or SRTT is unknown)
+
+- At the unit's start and at the end of each slice the sender samples p (the
+  admission rule above, for the root's packet count, at that moment) and the
+  length of the next slice. The last slice ends at the unit's last source.
+- Each slice adds the curve for its own sources and root byte range at its
+  own p: `E = Σ p_i × max(0, end_i − max(start_i, free_i)) / S`, so the
+  no-repair zone is still counted once per root.
+- At the last source, `E'` blends E with m_ε as above, m_ε taken at the
+  source-weighted mean of the slices' p, and r is resolved with the same unit
+  draw. Until then the unit plans no proactive repair; repairs for losses it
+  already learned of are added as usual. The tail reserve is computed after r,
+  so the unsent r counts against it.
+- A unit that fits in one slice (every message up to 64 KiB) is planned at
+  admission as before. So is a same-range restart, and the IK.
+
+This keeps a startup overshoot from setting p for a whole long message: only
+the slices sent during it plan at its p.
 
 Expected repairs E' (and E'/K) by root size B and symbol size S, from the
 planner (`cargo test --release --lib smallrisk_table -- --ignored`):
