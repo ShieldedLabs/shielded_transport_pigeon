@@ -993,6 +993,8 @@ pub(super) mod ack_capacity {
     /// ... and the capacity is the highest rate among this many of the last buckets. A sender that slowed down
     /// for a few seconds, application-limited or after a cut, keeps the capacity it showed before.
     const BUCKETS: usize = 8;
+    /// Recent windows kept for the loss anchor cap.
+    const RECENT_WINDOWS: usize = 4;
 
     /// Per-connection record of the rate at which data packets were acknowledged.
     #[derive(Debug, Default)]
@@ -1003,6 +1005,15 @@ pub(super) mod ack_capacity {
         closed: usize,
         /// Data-active time the open bucket has run.
         bucket_active_ns: u64,
+        /// Data-active time run in total, the clock of the recent window.
+        active_ns: u64,
+        /// The recent window: open since the data-active time `recent_start_ns` (at least one feedback interval
+        /// long), the packets acknowledged in it, and the rate, end and length of the last closed one.
+        recent_open: bool,
+        recent_start_ns: u64,
+        recent_packets: u64,
+        /// The last closed windows, newest first: (rate, end, length).
+        recent: [(u64, u64, u64); RECENT_WINDOWS],
         bucket_packets: u64,
         /// Last reading of the bucket clock; 0 before the first ACK, when no bucket is open.
         clock_ns: u64,
@@ -1017,14 +1028,28 @@ pub(super) mod ack_capacity {
                 return;
             }
             if self.running {
-                self.bucket_active_ns += now.saturating_sub(self.clock_ns);
+                let dt = now.saturating_sub(self.clock_ns);
+                self.bucket_active_ns += dt;
+                self.active_ns += dt;
             }
             self.clock_ns = self.clock_ns.max(now);
         }
         /// The sender is (`active`) or is not data-active from `now` on: DATA waiting or in flight.
         pub(in crate::stp) fn data_active(&mut self, now: u64, active: bool) {
             self.advance(now);
+            // On resuming, the next recent window opens at the next ACK: a window spanning the first RTT
+            // after a pause, when no ACK can arrive, would understate the rate.
+            if active && !self.running {
+                self.recent_open = false;
+            }
             self.running = active;
+        }
+        /// Data-active time run in total at `now`.
+        fn active_at(&self, now: u64) -> u64 {
+            match self.running && self.clock_ns != 0 {
+                true => self.active_ns + now.saturating_sub(self.clock_ns),
+                false => self.active_ns,
+            }
         }
         /// An ACK at `now` newly acknowledged `packets` data packets. A bucket closes at the first ACK by which
         /// it has run `BUCKET_NS` of data-active time and takes the rate over that time, so idle time between
@@ -1044,6 +1069,50 @@ pub(super) mod ack_capacity {
                 self.bucket_active_ns = 0;
             }
         }
+        /// The same ACK as seen by the recent window: the rate packets were acknowledged at over the last
+        /// feedback interval (smoothed RTT + the peer's maximum ACK delay) of data-active time. A window starts at
+        /// an ACK and counts the packets of the ACKs after it, so it holds only packets delivered within its span.
+        /// Call after `acknowledged` for the same ACK.
+        pub(in crate::stp) fn recent_acknowledged(&mut self, now: u64, packets: u64, rtt_ns: u64) {
+            let now = self.active_at(now);
+            if !self.recent_open {
+                self.recent_open = true;
+                self.recent_start_ns = now;
+                self.recent_packets = 0;
+                return;
+            }
+            self.recent_packets += packets;
+            let span = now.saturating_sub(self.recent_start_ns);
+            let window = rtt_ns.saturating_add(crate::ship::ACK.max_delay_us as u64 * 1000).max(1);
+            if span >= window {
+                self.recent.rotate_right(1);
+                self.recent[0] = (rate_mul_div(self.recent_packets, 1_000_000_000_000_000, span), now, span);
+                self.recent_start_ns = now;
+                self.recent_packets = 0;
+            }
+        }
+        /// The cap on a loss event's anchor at `now`: the highest closed bucket, or the highest rate of the last
+        /// `RECENT_WINDOWS` recent windows that closed within `RECENT_WINDOWS + 2` of their lengths of data-active
+        /// time, if that is higher. The buckets alone miss a sender that ramped up within the open bucket after
+        /// closing one while application-limited (startup after a slow warmup): its anchor would be capped at the
+        /// warmup rate, a few percent of the path. Several windows keep a burst of losses in the last one from
+        /// understating the delivered rate, and keep the windows from before a pause valid until the first ones
+        /// after it close.
+        pub(in crate::stp) fn loss_cap_upps(&self, now: u64) -> Option<u64> {
+            let now = self.active_at(now);
+            let recent = self
+                .recent
+                .iter()
+                .filter(|&&(rate, end, len)| {
+                    rate != 0 && now.saturating_sub(end) <= len.saturating_mul(RECENT_WINDOWS as u64 + 2)
+                })
+                .map(|&(rate, _, _)| rate)
+                .max();
+            match (self.capacity_upps(), recent) {
+                (Some(c), Some(r)) => Some(c.max(r)),
+                (c, r) => c.or(r),
+            }
+        }
         /// The highest rate of the last buckets, in micro-packets per second. None before any was measured.
         pub(in crate::stp) fn capacity_upps(&self) -> Option<u64> {
             self.rates_upps.iter().copied().max().filter(|&rate| rate != 0)
@@ -1054,6 +1123,10 @@ pub(super) mod ack_capacity {
                 *rate = rate_mul_div(*rate, old_charge, charge);
             }
             self.bucket_packets = rate_mul_div(self.bucket_packets, old_charge, charge);
+            for w in self.recent.iter_mut() {
+                w.0 = rate_mul_div(w.0, old_charge, charge);
+            }
+            self.recent_packets = rate_mul_div(self.recent_packets, old_charge, charge);
         }
     }
 }

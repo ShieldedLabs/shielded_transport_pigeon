@@ -11881,6 +11881,11 @@ pub(crate) fn new_reference_pump_with_options(
                                             state.loss_timer.observe(ack_latency_ns);
                                         }
                                         state.ack_capacity.acknowledged(timestamp_ns, newly_acked_data);
+                                        state.ack_capacity.recent_acknowledged(
+                                            timestamp_ns,
+                                            newly_acked_data,
+                                            state.RTT_mean as u64 * 100_000,
+                                        );
                                         // The bucket clock stops once this ACK resolved the last DATA in flight.
                                         let unsent = existing_connection.unreliable_send_buffer.has_unsent_data();
                                         let active = state.data_active(unsent);
@@ -15385,7 +15390,7 @@ fn apply_loss_congestion(
         discovered = discovered.min(state.delivery_growth.ceiling());
     }
     // The send rate can stand above what the path delivered: the anchor is at most the acknowledged rate.
-    if let Some(capacity) = state.ack_capacity.capacity_upps() {
+    if let Some(capacity) = state.ack_capacity.loss_cap_upps(current_time_now_ns) {
         discovered = discovered.min(capacity);
     }
     let undo = state.loss_undo_event(current_time_now_ns, cc);
@@ -15561,6 +15566,42 @@ mod tests {
         // A slower bucket does not lower the maximum; the spec mechanism would have said ~460 pps here.
         c.acknowledged(32 * S + 100_000_000, 5_000);
         assert_eq!(c.capacity_upps(), Some(10_004_000_000));
+    }
+    /// Ack capacity: a startup ramp inside the open bucket after an application-limited bucket closed is not
+    /// capped at the application-limited rate: the recent window (one feedback interval) carries it.
+    #[test]
+    fn ack_capacity_recent_window_lifts_stale_bucket_cap() {
+        const MS: u64 = 1_000_000;
+        const S: u64 = 1_000_000_000;
+        let rtt = 50 * MS;
+        let mut c = AckCapacity::default();
+        c.acknowledged(S, 0);
+        c.recent_acknowledged(S, 0, rtt);
+        c.data_active(S, true);
+        // 1 s application-limited at 200 pps: one bucket closes at ~200 pps.
+        for i in 1..=100 {
+            c.acknowledged(S + i * 10 * MS, 2);
+            c.recent_acknowledged(S + i * 10 * MS, 2, rtt);
+        }
+        assert_eq!(c.capacity_upps(), Some(200_000_000));
+        // Ramp to 8000 pps for 300 ms, all in the open bucket.
+        let t0 = 2 * S;
+        for i in 1..=300 {
+            c.acknowledged(t0 + i * MS, 8);
+            c.recent_acknowledged(t0 + i * MS, 8, rtt);
+        }
+        assert_eq!(c.capacity_upps(), Some(200_000_000), "the bucket cap alone is stale");
+        let cap = c.loss_cap_upps(t0 + 300 * MS).unwrap();
+        assert!((7_900_000_000..=8_100_000_000).contains(&cap), "recent window carries the ramp: {cap}");
+        // Long after the last window closed it no longer counts.
+        assert_eq!(c.loss_cap_upps(t0 + 10 * S), Some(200_000_000));
+        // A pause does not age it; the first window after the pause opens at its first ACK.
+        c.data_active(t0 + 300 * MS, false);
+        c.data_active(t0 + 20 * S, true);
+        assert!(c.loss_cap_upps(t0 + 20 * S + 60 * MS).unwrap() > 7_900_000_000, "the pause does not age the window");
+        c.acknowledged(t0 + 20 * S + 60 * MS, 8);
+        c.recent_acknowledged(t0 + 20 * S + 60 * MS, 8, rtt);
+        assert!(c.loss_cap_upps(t0 + 20 * S + 61 * MS).unwrap() > 7_900_000_000);
     }
     /// Data-active: unsent data or a DATA packet unresolved; probes and keep-alives alone are not.
     #[test]

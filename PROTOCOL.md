@@ -2247,8 +2247,21 @@ bucket's clock stops when the sender stops being data-active and resumes when
 it next is. A bucket closes at the first ACK by which it has run at least 1 s
 of data-active time, with the rate of its packets over that data-active time.
 The capacity is the highest rate of the last 8 closed buckets, in packets of
-the current TU; before the first bucket closes there is none and no cap. CE
-events are not capped. In COMPETE the event's
+the current TU; before the first bucket closes there is none. A recent
+window measures the same acknowledgements over the same data-active time:
+it opens at an ACK, counts the packets of the ACKs after it, and closes at
+the first ACK by which it has run at least one feedback interval (smoothed
+RTT + the maximum ACK delay), with the rate of its packets over that span;
+the next opens there. When the sender becomes data-active again after not
+being so, the open window is dropped and the next opens at the next ACK.
+The cap is the higher of the capacity and the highest rate of the last 4
+closed windows that closed within 6 of their own lengths of data-active
+time before the event; with neither there is no cap. Several windows keep a
+burst of losses in the newest one from understating the delivered rate.
+The buckets alone would cap a sender that closed a bucket while
+application-limited and then ramped up within the open one (startup after a
+slow warmup) at its warmup rate, a few percent of the path. CE events are
+not capped. In COMPETE the event's
 rate is that of the Cubic window as above.
 
 #### Pool window (several connections of one pump)
