@@ -2405,6 +2405,9 @@ pub mod target_validation {
     /// ([`root_send_rate`]) is at most this fraction of the risk anchor (PROTOCOL.md, "Design loss and
     /// risk", "Application-limited roots").
     pub(crate) const SLOW_FRACTION: f64 = 0.5;
+    /// The largest root, in packets, whose own size counts as phase slack against application-limited
+    /// delivery evidence (one 64 KiB message at a 1452-byte transfer unit).
+    const PQ_APP_ROOT_SLACK: u64 = 48;
     /// The application-limited averaging window of a PQ sender, `W = max(2 SRTT, 50 ms)`: the recent
     /// send rate, a root's own rate ([`root_send_rate`]) and the application-limited delivery evidence
     /// ([`AppEvidence`]) are all measured over at least W, so a lone small root over a tiny SRTT is
@@ -2558,6 +2561,16 @@ pub mod target_validation {
         let mut slow = false;
         if let Some((_, allowed, tail)) = s.app {
             view.rate = root_send_rate(&tail, allowed, root_packets, s.smoothed_rtt_ns);
+            // Granularity: a steady sender's count of roots in a window of W shifts by one root with the
+            // phase, so measured against the delivered evidence a steady flow reads up to one root high.
+            // Allow one root (at most PQ_APP_ROOT_SLACK packets) over its horizon on top of evidence.
+            let level = view.evidence.level();
+            if level != 0 && allowed != 0 {
+                let w = pq_app_window_ns(s.smoothed_rtt_ns) as f64;
+                let h = (root_packets as f64 * 1e15 / allowed as f64).max(w);
+                let slack = (root_packets.min(PQ_APP_ROOT_SLACK) as f64 * 1e15 / h) as u64;
+                view.evidence.cur = level.saturating_add(slack);
+            }
             let anchor = risk_anchor(&s);
             slow = s.anchor != 0 && anchor != 0 && view.rate as f64 <= SLOW_FRACTION * anchor as f64;
         }
@@ -3603,6 +3616,11 @@ pub mod target_validation {
                 assert_eq!(s.evidence.level(), 1500 * PPS);
                 assert_eq!(risk_anchor(&s), 1500 * PPS);
                 assert!((pq_p(&s).0 - P_FLOOR_PQ).abs() < 1e-12);
+            }
+            // Roots of a steady 1500 pkt/s flow the path has been delivering: the floor at any small size.
+            for n in [3, 15, 47] {
+                let a = risk_admission(&st, n);
+                assert_eq!(a.p_eff, P_FLOOR_PQ, "{n} {a:?}");
             }
             // Bursts from idle still probe: 1 MiB (720 packets, paced 18 ms at 40k pkt/s, counted over
             // W = 100 ms: 7200 pkt/s) and 100 MiB (sent at the allowed rate) both sit at the cap over

@@ -3028,20 +3028,38 @@ old) the allowed rate says nothing about what the sender puts on the path. Then
 the pass-time rate_risk is the *recent* send rate, and each new root is
 admitted with the rate it will actually be sent at:
 
-    recent    = max(rate of the last closed send window, application-limited
-                    windows included, if it ended within 2 SRTT (else 0),
-                    packets of the open window / max(its age, SRTT))
-    H         = max(SRTT, n / rate)          (n: the root's data packets,
+    W         = max(2 SRTT, 50 ms)           (the application-limited window)
+    recent    = data packets sent in the last W / W (application-limited
+                sending included)
+    H         = max(W, n / rate)             (n: the root's data packets,
                                               rate: the allowed rate)
-    root_rate = min(rate, recent + n / H)
+    prior     = data packets sent in (now + n / rate − H, now]
+    root_rate = min(rate, (prior + n) / H)   (the send rate over a window of
+                                              H that ends with this root)
     rate_risk = root_rate                    (at this root's admission)
 
 With no value (application-limited or idle sender), rate_risk at a send pass
 is `min(rate, recent)` rather than the allowed rate. A root that needs at
-least one SRTT at the allowed pace (n ≥ rate × SRTT) is sent at the allowed
-rate, so a large message from idle (100 MiB) is admitted exactly as before, at
-risk 1 when the allowed rate is above the anchor. A small root adds only
-n / SRTT, its own packets spread over one round trip.
+least W at the allowed pace (n ≥ rate × W) is sent at the allowed rate, so a
+large message from idle (100 MiB) is admitted exactly as before, at risk 1
+when the allowed rate is above the anchor. A small root is counted with what
+the sender sent in the rest of its window, so a lone 64 KiB message over a
+tiny SRTT is n / 50 ms, not n / SRTT, and a root of a steady stream counts the
+stream's rate once.
+
+Application-limited delivery evidence: ACK-backed delivery samples,
+application-limited ones included, are merged into windows of at least W;
+the evidence level D is the highest window rate in the current and previous
+hold periods (each max(N_SUSTAIN × SRTT, 1 s)), cleared by any accepted
+congestion event and rescaled with the anchor. Delivered traffic is a lower
+bound on what the path carries, so while the sender is not backlogged the risk
+anchor is max(anchor, ratchet, D); at a root's admission D is raised by the
+root's own packets (at most 48) over H, because a steady stream's count of
+roots in a window of W shifts by one root with its phase. Steady sending the
+path has been delivering then plans at 1% even under a stale low
+congestion-controller anchor; a rate increase above what was delivered, or a
+burst that needs W at the allowed pace, still raises p_rate. Backlogged
+senders do not use D.
 
 Such a root's p is then computed like any other's: p_rate from root_rate over
 the risk anchor. A small root sent well below the anchor plans at 1%, so a
