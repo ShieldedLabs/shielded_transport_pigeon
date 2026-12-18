@@ -9676,6 +9676,7 @@ fn refresh_clock_ns(_port: u16) -> u64 {
 const NETWORK_QUIET_NS: u64 = 1_000_000_000;
 const NETWORK_SETTLE_CAP_NS: u64 = 3_000_000_000;
 const NETWORK_FALLBACK_NS: u64 = 5_000_000_000;
+const NETWORK_WATCH_POLL_NS: u64 = 1_000_000;
 #[derive(Default)]
 struct LocalAddressRefresh {
     waiting: HashMap<ConnectionKey, (STPAddress, IdentityKeyPair, u64)>,
@@ -9687,6 +9688,9 @@ struct LocalAddressRefresh {
     first_event_ns: u64,
     last_event_ns: u64,
     next_fallback_ns: u64,
+    // The watcher is read at most once per NETWORK_WATCH_POLL_NS: each read is a syscall, and a busy pump passes
+    // thousands of times a second. Its events settle over far longer, so the delay is invisible.
+    next_watch_poll_ns: u64,
     // The last `source_failures()` count seen; a new one makes the check due at once.
     source_failures: u64,
     addresses: Vec<crate::netwatch::LocalAddress>,
@@ -9708,7 +9712,11 @@ impl LocalAddressRefresh {
             return true;
         }
         let hit = match &mut self.watch {
-            Some(watch) => watch.poll(),
+            Some(_) if now < self.next_watch_poll_ns => false,
+            Some(watch) => {
+                self.next_watch_poll_ns = now.saturating_add(NETWORK_WATCH_POLL_NS);
+                watch.poll()
+            }
             None => now >= self.next_fallback_ns,
         };
         if !hit {
