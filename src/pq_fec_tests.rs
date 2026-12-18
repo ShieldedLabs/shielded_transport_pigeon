@@ -138,7 +138,9 @@ fn pq_symbol_loss_for_tu() {
 fn pq_sender_piece_trains() {
     use crate::fec_pq::{piece_kind, PieceAssembler, PieceInput, PieceKind};
     let payload_len = 175 - 22;
-    let message: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    // 40 KB: the PQ repair curve plans about 6 repairs here, enough for the 4 symbols lost below (3 dropped
+    // pieces and the abandoned train).
+    let message: Vec<u8> = (0..40_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
     let mut sq = SendQueues::new(1, (1_000_000, 64 << 20, 64 << 20)).with_magic1(CONNECT_MAGIC1_PQ3);
     sq.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
     assert!(sq.submit_messages(0, vec![message.clone()]).is_empty());

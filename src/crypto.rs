@@ -228,7 +228,8 @@ pub(crate) mod poly1305;
 #[cfg(test)]
 #[path = "crypto_aead_tests.rs"]
 mod aead_tests;
-#[cfg(test)]
+// The review tests use the aarch64-only Poly1305 module.
+#[cfg(all(test, target_arch = "aarch64"))]
 #[path = "crypto_review_tests.rs"]
 mod review_tests;
 pub mod noise {

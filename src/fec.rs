@@ -1765,6 +1765,64 @@ pub mod target_validation {
     fn tv_override() -> Option<(f64, f64, f64)> {
         Some(POLICY)
     }
+    /// Application-limited delivery evidence of a PQ connection: ACK-backed delivery samples,
+    /// application-limited ones included, merged into windows of at least `W` ([`pq_app_window_ns`]);
+    /// `level` is the highest such window rate in the current and previous hold periods (each
+    /// `max(N_SUSTAIN SRTT, 1 s)`), cleared by any accepted congestion event. Delivered traffic is a
+    /// lower bound on what the path carries, so while the sender is not backlogged the risk anchor is
+    /// at least `level` ([`risk_anchor`]): steady sending the path has been delivering is not probing,
+    /// even when a stale congestion-controller anchor is far lower.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct AppEvidence {
+        acc_units: u128,
+        acc_span_ns: u64,
+        cur: u64,
+        prev: u64,
+        period_start_ns: u64,
+    }
+    impl AppEvidence {
+        pub(crate) fn level(&self) -> u64 {
+            self.cur.max(self.prev)
+        }
+        pub(crate) fn sample(&mut self, now: u64, span_ns: u64, rate: u64, srtt_ns: u64) {
+            let hold = srtt_ns.saturating_mul(N_SUSTAIN).max(1_000_000_000);
+            if self.period_start_ns == 0 {
+                self.period_start_ns = now.max(1);
+            }
+            while now.saturating_sub(self.period_start_ns) >= hold {
+                self.prev = self.cur;
+                self.cur = 0;
+                self.period_start_ns = self.period_start_ns.saturating_add(hold);
+                if now.saturating_sub(self.period_start_ns) >= hold {
+                    self.prev = 0;
+                    self.period_start_ns = now.max(1);
+                }
+            }
+            if span_ns == 0 {
+                return;
+            }
+            self.acc_units += u128::from(rate) * u128::from(span_ns);
+            self.acc_span_ns = self.acc_span_ns.saturating_add(span_ns);
+            if self.acc_span_ns >= pq_app_window_ns(srtt_ns) {
+                let r = (self.acc_units / u128::from(self.acc_span_ns)).min(u128::from(u64::MAX)) as u64;
+                self.cur = self.cur.max(r);
+                self.acc_units = 0;
+                self.acc_span_ns = 0;
+            }
+        }
+        pub(crate) fn clear(&mut self, now: u64) {
+            *self = AppEvidence { period_start_ns: now.max(1), ..Default::default() };
+        }
+        pub(crate) fn rescale(&mut self, old: u64, new: u64) {
+            if new != 0 {
+                let f = |x: u64| (u128::from(x) * u128::from(old) / u128::from(new)).min(u128::from(u64::MAX)) as u64;
+                self.cur = f(self.cur);
+                self.prev = f(self.prev);
+            }
+            self.acc_units = 0;
+            self.acc_span_ns = 0;
+        }
+    }
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     struct RiskSnapshot {
         rate: u64,
@@ -1781,7 +1839,16 @@ pub mod target_validation {
         /// PQ (`CONNECT_MAGIC1_PQ3`) connection: the risk anchor carries the sustained-delivery ratchet.
         pq: bool,
         ratchet: RiskRatchet,
+        evidence: AppEvidence,
         trace: crate::stp::RiskTraceInfo,
+        /// PQ sender not backlogged (application-limited or idle): [`AppSend`] `(recent, allowed, tail)`, the measured data
+        /// send rate including application-limited windows and the allowed rate, both capped to the
+        /// planning rate. `None` when backlogged, delay-quieted, or IK. See [`root_send_rate`].
+        app: Option<AppSend>,
+        /// Last `risk_rate` call (PQ time accounting).
+        acct_ns: u64,
+        /// Last `STP_PQ_RISK_LOG` line.
+        log_ns: u64,
     }
     /// Sustained lossless delivery a PQ connection must show before the risk anchor rises to it
     /// (PROTOCOL.md, "Design loss and risk", "Risk anchor ratchet"): `N_SUSTAIN` smoothed RTTs of
@@ -1963,7 +2030,8 @@ pub mod target_validation {
     }
     fn risk_anchor(s: &RiskSnapshot) -> u64 {
         if s.pq && s.anchor != 0 {
-            s.anchor.max(s.ratchet.level)
+            let app = if s.app.is_some() { s.evidence.level() } else { 0 };
+            s.anchor.max(s.ratchet.level).max(app)
         } else {
             s.anchor
         }
@@ -1992,6 +2060,12 @@ pub mod target_validation {
     fn refresh_latch(s: &mut RiskSnapshot) {
         update_latch(s, risk_config(), risk_now_ns());
     }
+    /// `STP_PQ_RISK_LOG` set: PQ connections print `pqrisk` lines (p_rate, p_queue, p) to stderr, at most
+    /// one per 20 ms. A measurement aid.
+    fn pq_risk_log() -> bool {
+        static LOG: OnceLock<bool> = OnceLock::new();
+        *LOG.get_or_init(|| std::env::var_os("STP_PQ_RISK_LOG").is_some())
+    }
     pub(crate) fn risk_rate(
         state: &RiskState,
         rate: u64,
@@ -1999,10 +2073,12 @@ pub mod target_validation {
         mode: char,
         smoothed_rtt_ns: u64,
         pq: bool,
+        app: Option<AppSend>,
     ) {
         let mut s = state.0.lock().unwrap();
         s.pq = pq;
         s.rate = rate;
+        s.app = if pq { app } else { None };
         s.anchor = anchor;
         s.mode = mode;
         s.smoothed_rtt_ns = smoothed_rtt_ns;
@@ -2012,6 +2088,44 @@ pub mod target_validation {
         s.trace.risk_anchor_upps = risk_anchor(&s);
         s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
+        if s.pq {
+            // Time at the floor vs probing, and in rate/anchor bands, for traces. Gaps are capped at 100 ms.
+            let now = risk_now_ns();
+            let dt = if s.acct_ns == 0 { 0 } else { now.saturating_sub(s.acct_ns).min(100_000_000) };
+            s.acct_ns = now;
+            let (p, p_rate, p_queue) = pq_p(&s);
+            if p > P_FLOOR_PQ {
+                s.trace.probe_ns += dt;
+            } else {
+                s.trace.floor_ns += dt;
+            }
+            let band = [P_FLOOR_PQ, 0.02, 0.05, 0.10, 0.20, PHI_PQ - 1e-9].iter().position(|&b| p <= b).unwrap_or(6);
+            s.trace.ratio_band_ns[band] += dt;
+            s.trace.p_ppm_us += (p * 1e6) as u64 * (dt / 1000);
+            let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
+            let qb = if s.qd_ref_ns == 0 {
+                5
+            } else {
+                let x = qd as f64 / s.qd_ref_ns as f64;
+                [0.25, 0.5, 0.75, 1.0].iter().position(|&b| x < b).unwrap_or(4)
+            };
+            s.trace.qd_band_ns[qb] += dt;
+            s.trace.last_p_rate_ppm = (p_rate * 1e6) as u64;
+            s.trace.last_p_queue_ppm = (p_queue * 1e6) as u64;
+            if pq_risk_log() && now.saturating_sub(s.log_ns) >= 20_000_000 {
+                s.log_ns = now;
+                let anchor = risk_anchor(&s);
+                eprintln!(
+                    "pqrisk t_ms={} p_rate={:.4} p_queue={:.4} p={:.4} ratio={:.3} dup={}",
+                    now / 1_000_000,
+                    p_rate,
+                    p_queue,
+                    p,
+                    if anchor == 0 { 0. } else { s.rate as f64 / anchor as f64 },
+                    u8::from(p >= PQ_DUP_P || s.latch_ns.is_some())
+                );
+            }
+        }
     }
     /// A closed ACK-backed delivery window of a PQ connection: `rate` over `span_ns`, `limited` when the
     /// sender was not data-active during it.
@@ -2021,6 +2135,7 @@ pub mod target_validation {
             return;
         }
         let srtt = s.smoothed_rtt_ns;
+        s.evidence.sample(risk_now_ns(), span_ns, rate, srtt);
         if s.ratchet.sample(risk_now_ns(), span_ns, rate, limited, srtt) {
             s.trace.ratchet_rises += 1;
         }
@@ -2037,6 +2152,7 @@ pub mod target_validation {
             return;
         }
         s.ratchet.congestion(risk_now_ns(), anchor);
+        s.evidence.clear(risk_now_ns());
         s.trace.ratchet_resets += 1;
         s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
@@ -2045,6 +2161,7 @@ pub mod target_validation {
     pub(crate) fn risk_rescale(state: &RiskState, old: u64, new: u64) {
         let mut s = state.0.lock().unwrap();
         s.ratchet.rescale(old, new);
+        s.evidence.rescale(old, new);
         s.trace.ratchet_upps = s.ratchet.level;
     }
     pub(crate) fn risk_trace(state: &RiskState) -> crate::stp::RiskTraceInfo {
@@ -2070,6 +2187,7 @@ pub mod target_validation {
         t.p_eff_sum_ppm += t.last_p_eff_ppm;
         t.dup_roots += u64::from(dup);
         t.quiet_roots += u64::from(quiet);
+        t.slow_roots += u64::from(a.slow);
     }
     /// Records proactive repairs planned at a unit's first admission (summed into its root).
     pub(crate) fn trace_proactive(state: &RiskState, proactive: u64) {
@@ -2196,6 +2314,10 @@ pub mod target_validation {
             return false;
         }
         let mut s = state.0.lock().unwrap();
+        if s.pq {
+            // PQ has no background-loss estimator (constant P_FLOOR_PQ).
+            return false;
+        }
         refresh_latch(&mut s);
         background_from(*s, risk_config(), risk_now_ns(), outage)
     }
@@ -2274,8 +2396,54 @@ pub mod target_validation {
         pub qd_ref_us: f64,
         pub mode: char,
         pub p_base: f64,
+        /// PQ root sent well below the risk anchor by an application-limited sender: no loss is
+        /// expected, so it plans only the repair floor ([`pq_floor_repairs`]) and no tail reserve
+        /// ([`SLOW_FRACTION`]).
+        pub slow: bool,
     }
+    /// A PQ root is *slow* when the sender is not backlogged and the rate the root is actually sent at
+    /// ([`root_send_rate`]) is at most this fraction of the risk anchor (PROTOCOL.md, "Design loss and
+    /// risk", "Application-limited roots").
+    pub(crate) const SLOW_FRACTION: f64 = 0.5;
+    /// The largest root, in packets, whose own size counts as phase slack against application-limited
+    /// delivery evidence (one 64 KiB message at a 1452-byte transfer unit).
+    const PQ_APP_ROOT_SLACK: u64 = 48;
+    /// The application-limited averaging window of a PQ sender, `W = max(2 SRTT, 50 ms)`: the recent
+    /// send rate, a root's own rate ([`root_send_rate`]) and the application-limited delivery evidence
+    /// ([`AppEvidence`]) are all measured over at least W, so a lone small root over a tiny SRTT is
+    /// not mistaken for a probe.
+    pub(crate) fn pq_app_window_ns(srtt_ns: u64) -> u64 {
+        const PQ_APP_WINDOW_MIN_NS: u64 = 50_000_000;
+        srtt_ns.saturating_mul(2).max(PQ_APP_WINDOW_MIN_NS)
+    }
+    /// The rate a root of `packets` data packets is actually sent at by a non-backlogged PQ sender:
+    /// its own packets spread over the horizon `H = max(packets / allowed, W)` (the time it takes at
+    /// the allowed pace, at least the window `W = max(2 SRTT, 50 ms)`, [`pq_app_window_ns`]), on top of
+    /// the recent send rate over W, capped to the allowed rate. A root that by itself needs at least W
+    /// at the allowed pace is sent at the allowed rate, exactly as before. Rates are in the congestion
+    /// controller's unit (10^-6 packets/s).
+    pub(crate) fn root_send_rate(tail: &[f64; 17], allowed: u64, packets: u64, srtt_ns: u64) -> u64 {
+        const UNIT_NS: f64 = 1e15; // rate unit x ns per second
+        if allowed == 0 {
+            return 0;
+        }
+        let w = pq_app_window_ns(srtt_ns) as f64;
+        let pace_ns = packets as f64 * UNIT_NS / allowed as f64;
+        let h_ns = pace_ns.max(w).max(1.);
+        // Packets already sent in the part of the window before this root, (now + pace - H, now].
+        let x = ((h_ns - pace_ns) / w * 16.).clamp(0., 16.);
+        let (i, f) = (x.floor() as usize, x.fract());
+        let prior = if i >= 16 { tail[16] } else { tail[i] + f * (tail[i + 1] - tail[i]) };
+        (((prior + packets as f64) * UNIT_NS / h_ns) as u64).min(allowed)
+    }
+    /// A PQ sender's recent send history while not backlogged: `(recent, allowed, tail)`, the send rate
+    /// over the window W and the allowed rate (congestion-controller unit), and `tail[k]`, the data
+    /// packets sent in the last `k W / 16` ([`pq_app_window_ns`]).
+    pub(crate) type AppSend = (u64, u64, [f64; 17]);
     fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
+        if s.pq {
+            return pq_risk_of(pq_p(&s).0);
+        }
         let anchor = risk_anchor(&s);
         let ratio = if anchor == 0 {
             0.
@@ -2316,14 +2484,22 @@ pub mod target_validation {
                 s.latch_ns = None;
             }
         }
-        if s.latch_ns.is_none() && raw_risk(*s, c) >= 1. {
+        if s.latch_ns.is_none() && step_hit(*s, c) {
             s.latch_ns = Some(now);
+        }
+    }
+    /// The stepped trigger: IK raw risk 1; PQ design loss at or above [`PQ_DUP_P`].
+    fn step_hit(s: RiskSnapshot, c: RiskConfig) -> bool {
+        if s.pq {
+            pq_p(&s).0 >= PQ_DUP_P
+        } else {
+            raw_risk(s, c) >= 1.
         }
     }
     fn decision_risk(s: RiskSnapshot, c: RiskConfig, step: bool) -> f64 {
         let raw = raw_risk(s, c);
         if step {
-            if raw >= 1. || (c.hold.is_some() && s.latch_ns.is_some()) {
+            if step_hit(s, c) || (c.hold.is_some() && s.latch_ns.is_some()) {
                 1.
             } else {
                 0.
@@ -2349,6 +2525,7 @@ pub mod target_validation {
             queue_delay_us: qd as f64 / 1000.,
             qd_ref_us: s.qd_ref_ns as f64 / 1000.,
             mode: s.mode,
+            slow: false,
         }
     }
     fn dup_config() -> bool {
@@ -2369,7 +2546,8 @@ pub mod target_validation {
         refresh_latch(&mut s);
         duplicate_from(*s, cfg)
     }
-    pub(crate) fn risk_admission(state: &RiskState) -> RiskAdmission {
+    /// Risk admission of a new root of `root_packets` data packets (source packets of the whole root).
+    pub(crate) fn risk_admission(state: &RiskState, root_packets: u64) -> RiskAdmission {
         let cfg = risk_config();
         let rand = rand_config();
         let base = if cfg.is_some() || rand.is_some() {
@@ -2379,11 +2557,64 @@ pub mod target_validation {
         };
         let mut s = state.0.lock().unwrap();
         refresh_latch(&mut s);
-        let a = rand_admission_from(*s, cfg, base, rand);
+        let mut view = *s;
+        let mut slow = false;
+        if let Some((_, allowed, tail)) = s.app {
+            view.rate = root_send_rate(&tail, allowed, root_packets, s.smoothed_rtt_ns);
+            // Granularity: a steady sender's count of roots in a window of W shifts by one root with the
+            // phase, so measured against the delivered evidence a steady flow reads up to one root high.
+            // Allow one root (at most PQ_APP_ROOT_SLACK packets) over its horizon on top of evidence.
+            let level = view.evidence.level();
+            if level != 0 && allowed != 0 {
+                let w = pq_app_window_ns(s.smoothed_rtt_ns) as f64;
+                let h = (root_packets as f64 * 1e15 / allowed as f64).max(w);
+                let slack = (root_packets.min(PQ_APP_ROOT_SLACK) as f64 * 1e15 / h) as u64;
+                view.evidence.cur = level.saturating_add(slack);
+            }
+            let anchor = risk_anchor(&s);
+            slow = s.anchor != 0 && anchor != 0 && view.rate as f64 <= SLOW_FRACTION * anchor as f64;
+        }
+        if s.pq {
+            // PQ: no background-loss estimator; p from the rate and queue signals.
+            let mut a = pq_admission(view);
+            a.slow = slow;
+            if pq_risk_log() {
+                eprintln!(
+                    "pqadm k={root_packets} app={:?} root_rate={} cc_anchor={} ratchet={} evidence={} srtt_us={} qd_us={} qd_ref_us={} p={:.4}",
+                    s.app.map(|(r, a, t)| (r, a, t[16] as u64)),
+                    view.rate,
+                    s.anchor,
+                    s.ratchet.level,
+                    s.evidence.level(),
+                    s.smoothed_rtt_ns / 1000,
+                    s.latest_rtt_ns.saturating_sub(s.min_rtt_ns) / 1000,
+                    s.qd_ref_ns / 1000,
+                    a.p_eff
+                );
+            }
+            return a;
+        }
+        let a = rand_admission_from(view, cfg, base, rand);
         if rand.is_some() {
             s.rand.p_base = a.p_base;
         }
         a
+    }
+    /// Bounds of a PQ repair-planning slice, in bytes (PROTOCOL.md, "PQ repair curve").
+    pub(crate) const PQ_SLICE_MIN_BYTES: u64 = 64 << 10;
+    pub(crate) const PQ_SLICE_MAX_BYTES: u64 = 1 << 20;
+    /// Source symbols of the next PQ planning slice: one smoothed RTT at the current rate, within
+    /// `PQ_SLICE_MIN_BYTES..=PQ_SLICE_MAX_BYTES` (`PQ_SLICE_MAX_BYTES` while the rate or RTT is unknown),
+    /// at least one symbol.
+    pub(crate) fn pq_slice_symbols(state: &RiskState, symbol_bytes: u64) -> u32 {
+        let s = *state.0.lock().unwrap();
+        let bytes = if s.rate == 0 || s.smoothed_rtt_ns == 0 {
+            PQ_SLICE_MAX_BYTES
+        } else {
+            let rtt = s.rate as f64 * s.smoothed_rtt_ns as f64 / 1e15 * symbol_bytes as f64;
+            (rtt as u64).clamp(PQ_SLICE_MIN_BYTES, PQ_SLICE_MAX_BYTES)
+        };
+        bytes.div_ceil(symbol_bytes.max(1)).clamp(1, u64::from(u32::MAX)) as u32
     }
     fn tail_config() -> Option<f64> {
         Some(3.)
@@ -2406,11 +2637,34 @@ pub mod target_validation {
         tail: Option<f64>,
         root_base: f64,
         pq: bool,
+        sym_bytes: u32,
     ) -> Result<TailPlan, String> {
         let Some(t) = tail else {
             return Ok(TailPlan::default());
         };
         let c = cfg.ok_or("tail requires risk")?;
+        if pq {
+            // PQ: the same p and repair curve over the tail's kt symbols at their root offset; the root's
+            // still unsent repairs count against it (no stacking).
+            if k > MAX_TAIL_PLAN_K || !t.is_finite() || t <= 0. {
+                return Err("unsupported tail exposure/root base".into());
+            }
+            let a = pq_admission(s);
+            let kt = ((s.rate as f64 / 1_000_000.) * (rtt_ns as f64 / 1e9) * t).ceil().min(k as f64) as u32;
+            let tail_draw = draw(mix_draw ^ 0x5441494c5f525356);
+            let reserve = if kt == 0 {
+                0
+            } else {
+                let sym = u64::from(sym_bytes.max(1));
+                let mut e = pq_curve(kt, a.p_eff, u64::from(k - kt) * sym, u64::from(kt) * sym);
+                if kt > PQ_BLEND_K.0 {
+                    let eps = plan_with_policy_max(kt, selector, profile, tail_draw, Some((a.p_eff, c.eps)), tv_override(), MAX_TAIL_PLAN_K, true)?;
+                    e = pq_blend(kt, e, plan_mean(&eps));
+                }
+                pq_resolve(kt, e, tail_draw).proactive
+            };
+            return Ok(TailPlan { risk: a.risk, k: kt, added: reserve.saturating_sub(remaining) });
+        }
         if k > MAX_TAIL_PLAN_K
             || !t.is_finite()
             || t <= 0.
@@ -2449,7 +2703,8 @@ pub mod target_validation {
                 tv_override(),
                 MAX_TAIL_PLAN_K,
                 pq,
-            )?
+            )
+            ?
             .proactive
         };
         Ok(TailPlan {
@@ -2466,6 +2721,7 @@ pub mod target_validation {
         mix_draw: u64,
         root_base: f64,
         pq: bool,
+        sym_bytes: u32,
     ) -> Result<TailPlan, String> {
         let tail = tail_config();
         if tail.is_none() {
@@ -2486,6 +2742,7 @@ pub mod target_validation {
             tail,
             root_base,
             pq,
+            sym_bytes,
         )
     }
     pub fn configuration() -> (&'static str, f64, f64, u64) {
@@ -2602,12 +2859,17 @@ pub mod target_validation {
             pq,
         )
     }
+    /// The derived draw resolving a PQ unit's fractional repair count.
+    fn unit_draw(root_draw: u64, unit_offset: u32) -> u64 {
+        draw(root_draw ^ 0x464c_4f4f_525f_5251 ^ u64::from(unit_offset))
+    }
     fn validate_unit_extent(offset: u32, len: u32, total: u32) -> Result<(), String> {
         if len == 0 || total == 0 || offset.checked_add(len).is_none_or(|end| end > total) {
             return Err("invalid immutable unit extent".into());
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_at_unit_admission(
         k: u32,
         selector: u32,
@@ -2620,6 +2882,67 @@ pub mod target_validation {
         pq: bool,
     ) -> Result<Plan, String> {
         validate_unit_extent(unit_offset, unit_len, root_total)?;
+        if !pq {
+            return plan_at_unit_body(k, selector, profile, root_draw, a, unit_offset, unit_len, root_total, false);
+        }
+        // PQ: the repair curve at p, blended into the epsilon rule at large K (PROTOCOL.md, "PQ repair curve").
+        if k == 0 || k > PQ_MAX_PLAN_K {
+            return Err("unsupported frozen target K/selector".into());
+        }
+        let e = pq_curve(k, a.p_eff, u64::from(unit_offset), u64::from(unit_len));
+        pq_unit_plan(k, selector, profile, root_draw, a, e, unit_offset, unit_len, root_total)
+    }
+    /// PQ unit planned slice by slice (PROTOCOL.md, "PQ repair curve"): `e` is the curve summed over the
+    /// unit's slices, each at the p of its own start; `a.p_eff` is the source-weighted mean of those p,
+    /// used for the epsilon rule's mean at large K. Called once, when the unit's last source is sent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_at_unit_slices(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        root_draw: u64,
+        a: RiskAdmission,
+        e: f64,
+        unit_offset: u32,
+        unit_len: u32,
+        root_total: u32,
+    ) -> Result<Plan, String> {
+        validate_unit_extent(unit_offset, unit_len, root_total)?;
+        if k == 0 || k > PQ_MAX_PLAN_K {
+            return Err("unsupported frozen target K/selector".into());
+        }
+        pq_unit_plan(k, selector, profile, root_draw, a, e, unit_offset, unit_len, root_total)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn pq_unit_plan(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        root_draw: u64,
+        a: RiskAdmission,
+        mut e: f64,
+        unit_offset: u32,
+        unit_len: u32,
+        root_total: u32,
+    ) -> Result<Plan, String> {
+        if k > PQ_BLEND_K.0 {
+            let eps = plan_at_unit_body(k, selector, profile, root_draw, a, unit_offset, unit_len, root_total, true)?;
+            e = pq_blend(k, e, plan_mean(&eps));
+        }
+        Ok(pq_resolve(k, e, unit_draw(root_draw, unit_offset)))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn plan_at_unit_body(
+        k: u32,
+        selector: u32,
+        profile: &str,
+        root_draw: u64,
+        a: RiskAdmission,
+        unit_offset: u32,
+        unit_len: u32,
+        root_total: u32,
+        pq: bool,
+    ) -> Result<Plan, String> {
         if unit_len == root_total {
             return plan_at_admission(k, selector, profile, root_draw, a, pq);
         }
@@ -2742,6 +3065,100 @@ pub mod target_validation {
         pq: bool,
     ) -> Result<Plan, String> {
         plan_with_policy(k, selector, profile, mix_draw, loss, tv_override(), pq)
+    }
+    /// PQ design loss cap (IK keeps `RiskConfig::phi`, 0.1).
+    pub(crate) const PHI_PQ: f64 = 0.30;
+    /// PQ design loss floor: the constant base design loss of a PQ connection (no background estimator).
+    pub(crate) const P_FLOOR_PQ: f64 = 0.01;
+    /// PQ duplicates whole-frame datagrams (stepped risk 1, with the latch) at design loss at or above this.
+    pub(crate) const PQ_DUP_P: f64 = 0.10;
+    /// PQ queue signal: `PHI_PQ x ramp(qd / qd_ref, lo, hi)`.
+    pub(crate) const PQ_QUEUE_RAMP: (f64, f64) = (0.5, 1.0);
+    /// PQ no-repair zone: the first `PQ_FREE_BYTES_P / p` bytes of a root carry no repair (51,200 at 1%).
+    pub(crate) const PQ_FREE_BYTES_P: f64 = 512.;
+    /// PQ blend into the epsilon rule: weight 0 at K <= lo sources, 1 at K >= hi, log-linear between.
+    pub(crate) const PQ_BLEND_K: (u32, u32) = (200, 1000);
+    /// PQ design loss from the snapshot (PROTOCOL.md, "Design loss and risk", PQ part):
+    /// `(p, p_rate, p_queue)`, `p = clamp(max(p_rate, p_queue), P_FLOOR_PQ, PHI_PQ)`,
+    /// `p_rate = 1 - risk_anchor / rate_risk` above the anchor (PHI_PQ with no anchor yet), else 0;
+    /// `p_queue = PHI_PQ x ramp(qd / qd_ref, PQ_QUEUE_RAMP)`, 0 with qd_ref unknown.
+    fn pq_p(s: &RiskSnapshot) -> (f64, f64, f64) {
+        let anchor = risk_anchor(s);
+        let p_rate = if s.anchor == 0 || anchor == 0 {
+            PHI_PQ
+        } else if s.rate > anchor {
+            1. - anchor as f64 / s.rate as f64
+        } else {
+            0.
+        };
+        let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
+        let p_queue = if s.qd_ref_ns == 0 {
+            0.
+        } else {
+            let (lo, hi) = PQ_QUEUE_RAMP;
+            PHI_PQ * ((qd as f64 / s.qd_ref_ns as f64 - lo) / (hi - lo)).clamp(0., 1.)
+        };
+        (p_rate.max(p_queue).clamp(P_FLOOR_PQ, PHI_PQ), p_rate, p_queue)
+    }
+    /// PQ continuous risk, for traces and the shared admission fields: where p sits between floor and cap.
+    fn pq_risk_of(p: f64) -> f64 {
+        ((p - P_FLOOR_PQ) / (PHI_PQ - P_FLOOR_PQ)).clamp(0., 1.)
+    }
+    fn pq_admission(s: RiskSnapshot) -> RiskAdmission {
+        let anchor = risk_anchor(&s);
+        let (p, _, _) = pq_p(&s);
+        RiskAdmission {
+            p_base: P_FLOOR_PQ,
+            risk: pq_risk_of(p),
+            p_eff: p,
+            rate_over_anchor: if anchor == 0 { 0. } else { s.rate as f64 / anchor as f64 },
+            queue_delay_us: s.latest_rtt_ns.saturating_sub(s.min_rtt_ns) as f64 / 1000.,
+            qd_ref_us: s.qd_ref_ns as f64 / 1000.,
+            mode: s.mode,
+            slow: false,
+        }
+    }
+    /// PQ expected repairs of a unit of `k` sources covering root bytes `[offset, offset + len)` at design
+    /// loss `p`: `E = p x (bytes of the unit past root offset 512 / p) / S`, `S = len / k`, i.e.
+    /// `p x excess x k / len`.
+    pub(crate) fn pq_curve(k: u32, p: f64, offset: u64, len: u64) -> f64 {
+        if len == 0 {
+            return 0.;
+        }
+        let free = PQ_FREE_BYTES_P / p;
+        let excess = ((offset + len) as f64 - (offset as f64).max(free)).max(0.);
+        p * excess * f64::from(k) / len as f64
+    }
+    /// Blends the curve `e` into the epsilon plan's mean `m` above `PQ_BLEND_K.0` sources:
+    /// `e + w(k) max(0, m - e)`, `w = ln(k / lo) / ln(hi / lo)` clamped to [0, 1] (deterministic `ln_det`).
+    pub(crate) fn pq_blend(k: u32, e: f64, m: f64) -> f64 {
+        let (lo, hi) = PQ_BLEND_K;
+        if k <= lo {
+            return e;
+        }
+        let w = (ln_det(f64::from(k) / f64::from(lo)) / ln_det(f64::from(hi) / f64::from(lo))).clamp(0., 1.);
+        e + w * (m - e).max(0.)
+    }
+    /// The mean of a Selector 2 plan.
+    fn plan_mean(plan: &Plan) -> f64 {
+        f64::from(plan.lower) + plan.upper_probability * f64::from(plan.upper - plan.lower)
+    }
+    /// A plan of `e` repairs in expectation, resolved by the draw `d`: `floor(e) + [d / 2^64 < frac(e)]`.
+    pub(crate) fn pq_resolve(k: u32, e: f64, d: u64) -> Plan {
+        let e = e.max(0.);
+        let lower = e.floor() as u32;
+        let frac = e - e.floor();
+        let threshold = (frac * 18446744073709551616.).floor() as u64;
+        let upper = if threshold == 0 { lower } else { lower + 1 };
+        Plan {
+            k,
+            proactive: if d < threshold { upper } else { lower },
+            lower,
+            upper,
+            upper_probability: if upper == lower { 1. } else { frac },
+            mix_threshold: if upper == lower { u64::MAX } else { threshold },
+            mix_draw: d,
+        }
     }
     fn plan_with_policy(
         k: u32,
@@ -3194,6 +3611,262 @@ pub mod target_validation {
                     let ik = ikt.elapsed().as_secs_f64() / reps as f64 * 1e6;
                     println!("p {p} K {k}: old {old:.2} us, new PQ {new:.2} us, IK now {ik:.2} us ({x})");
                 }
+            }
+        }
+    }
+    #[cfg(test)]
+    mod smallrisk_tests {
+        use super::*;
+        const PPS: u64 = 1_000_000; // one packet per second in the rate unit
+        const SRTT: u64 = 50_000_000;
+        fn state(rate_pps: u64, anchor_pps: u64, app: Option<(u64, u64)>) -> RiskState {
+            let st = RiskState::default();
+            risk_rate(&st, rate_pps * PPS, anchor_pps * PPS, 'C', SRTT, true, app.map(|(r, a)| (r * PPS, a * PPS, steady(r, SRTT))));
+            st
+        }
+        /// The send history of a sender steady at `pps` for at least W.
+        fn steady(pps: u64, srtt: u64) -> [f64; 17] {
+            let w = pq_app_window_ns(srtt) as f64 / 1e9;
+            std::array::from_fn(|k| pps as f64 * w * k as f64 / 16.)
+        }
+        fn p_of(st: &RiskState) -> (f64, f64, f64) {
+            pq_p(&st.0.lock().unwrap())
+        }
+        #[test]
+        fn smallrisk_root_send_rate() {
+            let near = |got: u64, want_pps: f64| (got as f64 / PPS as f64 - want_pps).abs() < 1.;
+            // Steady 1500 pkt/s, W = 2 SRTT = 100 ms: a 3-packet root paced at 40k pkt/s (75 us) counts the
+            // 99.925 ms of sending before it plus itself: 1500 pkt/s, not 1500 + its own 30.
+            let r = root_send_rate(&steady(1500, SRTT), 40_000 * PPS, 3, SRTT);
+            assert!(near(r, (1500. * 0.099925 + 3.) / 0.1), "{r}");
+            // Tiny SRTT (loopback): W is at least 50 ms, so a lone 47-packet root is 940 pkt/s, not 117k.
+            assert!(near(root_send_rate(&steady(0, 400_000), 137_000 * PPS, 47, 400_000), 940.));
+            // Periodic 47-packet roots every 43 ms, last one 43 ms ago, W = 50 ms: paced at 2400 pkt/s (19.6 ms),
+            // the window (now - 30.4 ms, now] holds none of it, so this root alone: 940 pkt/s.
+            let mut tail = [0.; 17];
+            for (k, t) in tail.iter_mut().enumerate() {
+                *t = if k as f64 * 50. / 16. >= 43. { 47. } else { 0. };
+            }
+            assert!(near(root_send_rate(&tail, 2_400 * PPS, 47, 20_000_000), 940.));
+            // A root needing more than W at the allowed pace is sent at the allowed rate.
+            assert_eq!(root_send_rate(&steady(0, SRTT), 40_000 * PPS, 72_000, SRTT), 40_000 * PPS);
+            assert_eq!(root_send_rate(&steady(5_000, SRTT), 8_600 * PPS, 720, 1_000_000), 8_600 * PPS);
+            assert_eq!(root_send_rate(&steady(0, SRTT), 0, 3, SRTT), 0);
+        }
+        #[test]
+        fn smallrisk_app_evidence() {
+            // App-limited delivery at 1500 pkt/s raises the anchor of a non-backlogged sender only.
+            let st = state(1500, 600, Some((1500, 40_000)));
+            assert!((p_of(&st).0 - PHI_PQ).abs() < 1e-9);
+            for _ in 0..10 {
+                risk_delivery(&st, SRTT, 1500 * PPS, true);
+            }
+            {
+                let s = st.0.lock().unwrap();
+                assert_eq!(s.evidence.level(), 1500 * PPS);
+                assert_eq!(risk_anchor(&s), 1500 * PPS);
+                assert!((pq_p(&s).0 - P_FLOOR_PQ).abs() < 1e-12);
+            }
+            // Roots of a steady 1500 pkt/s flow the path has been delivering: the floor at any small size.
+            for n in [3, 15, 47] {
+                let a = risk_admission(&st, n);
+                assert_eq!(a.p_eff, P_FLOOR_PQ, "{n} {a:?}");
+            }
+            // Bursts from idle still probe: 1 MiB (720 packets, paced 18 ms at 40k pkt/s, counted over
+            // W = 100 ms: 7200 pkt/s) and 100 MiB (sent at the allowed rate) both sit at the cap over
+            // an anchor of 600 and app-limited evidence of 1500 pkt/s.
+            let idle = state(0, 600, Some((0, 40_000)));
+            for _ in 0..10 {
+                risk_delivery(&idle, SRTT, 1500 * PPS, true);
+            }
+            for n in [720, 72_000] {
+                let a = risk_admission(&idle, n);
+                assert_eq!(a.p_eff, PHI_PQ, "{n} {a:?}");
+            }
+            // Backlogged: the evidence does not apply; the anchor is the congestion controller's.
+            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, true, None);
+            assert_eq!(risk_anchor(&st.0.lock().unwrap()), 600 * PPS);
+            // An accepted congestion event clears it.
+            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, true, Some((1500 * PPS, 40_000 * PPS, steady(1500, SRTT))));
+            risk_event(&st, 600 * PPS);
+            assert_eq!(risk_anchor(&st.0.lock().unwrap()), 600 * PPS);
+        }
+        #[test]
+        fn smallrisk_app_evidence_windows() {
+            let mut e = AppEvidence::default();
+            // Samples shorter than W merge: 50 ms at 100 and 50 ms at 300 -> one 100 ms window at 200.
+            e.sample(1_000_000_000, 50_000_000, 100, SRTT);
+            assert_eq!(e.level(), 0);
+            e.sample(1_050_000_000, 50_000_000, 300, SRTT);
+            assert_eq!(e.level(), 200);
+            // A lower later window does not lower it; it expires after two idle hold periods.
+            e.sample(1_200_000_000, 100_000_000, 50, SRTT);
+            assert_eq!(e.level(), 200);
+            e.sample(2_100_000_000, 0, 0, SRTT);
+            assert_eq!(e.level(), 200);
+            e.sample(3_100_000_000, 0, 0, SRTT);
+            assert_eq!(e.level(), 0);
+            // Rescale with the anchor.
+            e.sample(3_200_000_000, 100_000_000, 400, SRTT);
+            e.rescale(1, 2);
+            assert_eq!(e.level(), 200);
+        }
+        #[test]
+        fn smallrisk_pq_p_rate() {
+            // At or below the anchor: the 1% floor. Above: 1 - A / rate, capped at 30%.
+            for (rate, want) in [(7_000, 0.01), (10_000, 0.01), (10_200, 0.02 / 1.02), (10_500, 0.05 / 1.05), (11_000, 0.1 / 1.1), (12_500, 0.2), (20_000, 0.3)] {
+                let (p, _, q) = p_of(&state(rate, 10_000, None));
+                assert!((p - f64::max(want, 0.01)).abs() < 1e-9 && q == 0., "rate={rate} {p}");
+            }
+            // Startup (no anchor yet): the cap.
+            let st = RiskState::default();
+            risk_rate(&st, 10_000 * PPS, 0, 'S', SRTT, true, None);
+            assert_eq!(p_of(&st).0, PHI_PQ);
+            // IK is unchanged: at the anchor, raw risk = ramp(1.0; 0.98, 1.02) = 0.5.
+            let st = RiskState::default();
+            risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, false, None);
+            assert!((raw_risk(*st.0.lock().unwrap(), RISK_CONFIG) - 0.5).abs() < 1e-9);
+        }
+        #[test]
+        fn smallrisk_pq_p_queue() {
+            // A congestion event with 10 ms queue delay sets qd_ref = 10 ms. Then qd = 7.5 ms at the anchor:
+            // p_queue = 0.3 x ramp(0.75; 0.5, 1) = 0.15.
+            let st = RiskState::default();
+            risk_rtt(&st, 60_000_000, 50_000_000);
+            risk_congestion(&st, 10_000 * PPS, 50_000_000, 0., 0, false);
+            risk_rtt(&st, 57_500_000, 50_000_000);
+            risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, true, None);
+            let (p, r, q) = p_of(&st);
+            assert!((q - 0.15).abs() < 1e-9 && r == 0. && p == q, "{p} {r} {q}");
+        }
+        #[test]
+        fn smallrisk_app_limited_and_bursts() {
+            // App-limited small messages are sent well below the anchor: the 1% floor, no repair below 50 KiB.
+            let a = risk_admission(&state(1500, 10_000, Some((1500, 40_000))), 3);
+            assert!(a.p_eff == P_FLOOR_PQ && a.risk == 0., "{a:?}");
+            let plan = plan_at_unit_admission(3, 2, CONFIG.0, 1, a, 0, 4000, 4000, true).unwrap();
+            assert_eq!((plan.proactive, plan.upper), (0, 0));
+            // 100 MiB from idle: sent at the allowed rate, 4x the anchor: the cap.
+            let a = risk_admission(&state(0, 10_000, Some((0, 40_000))), 72_000);
+            assert_eq!(a.p_eff, PHI_PQ, "{a:?}");
+            // Backlogged growth 20% past the anchor: p = 1/6 at any root size.
+            for n in [3, 1000] {
+                let a = risk_admission(&state(12_000, 10_000, None), n);
+                assert!((a.p_eff - 1. / 6.).abs() < 1e-9, "{a:?}");
+            }
+        }
+        #[test]
+        fn smallrisk_curve() {
+            // E = p x max(0, B - 512 / p) / S.
+            assert_eq!(pq_curve(3, 0.01, 0, 4000), 0.);
+            assert_eq!(pq_curve(37, 0.01, 0, 51_200), 0.);
+            assert!((pq_curve(73, 0.01, 0, 102_400) - 0.365).abs() < 1e-12);
+            assert!((pq_curve(73, 0.1, 0, 102_400) - 0.1 * (102_400. - 5120.) * 73. / 102_400.).abs() < 1e-9);
+            // Second unit: no offset.
+            let u = 32u64 << 20;
+            assert!((pq_curve(3667, 0.01, u, u) - 36.67).abs() < 1e-9);
+            // Draw resolution: E = 0.365 -> 1 for draws below 0.365 x 2^64.
+            assert_eq!(pq_resolve(73, 0.365, 0).proactive, 1);
+            assert_eq!(pq_resolve(73, 0.365, u64::MAX).proactive, 0);
+            assert_eq!(pq_resolve(73, 2.0, 5), Plan { k: 73, proactive: 2, lower: 2, upper: 2, upper_probability: 1., mix_threshold: u64::MAX, mix_draw: 5 });
+        }
+        #[test]
+        fn smallrisk_plan_monotone_and_blends() {
+            // Expected repairs, monotone in K and p, never below the curve, the epsilon mean from K = 1000 on.
+            let ps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.3];
+            let ks: Vec<u32> = (2..=60).chain((61..=3000).step_by(7)).chain([5000, 25000, 60000]).collect();
+            let s = 1408u32;
+            let mut prev_p = vec![0f64; ks.len()];
+            for &p in &ps {
+                let mut prev_k = 0f64;
+                for (i, &k) in ks.iter().enumerate() {
+                    let a = RiskAdmission { p_eff: p, ..Default::default() };
+                    let len = k * s;
+                    let plan = plan_at_unit_admission(k, 2, CONFIG.0, 3, a, 0, len, len, true).unwrap();
+                    let e = plan_mean(&plan);
+                    let c = pq_curve(k, p, 0, u64::from(len));
+                    assert!(e >= c - 1e-9 && e + 1e-9 >= prev_k && e + 1e-9 >= prev_p[i], "k={k} p={p} {plan:?}");
+                    assert!(plan.upper - plan.lower <= 1);
+                    if k >= PQ_BLEND_K.1 {
+                        let eps = plan_with_policy(k, 2, CONFIG.0, 3, Some((p, RISK_CONFIG.eps)), tv_override(), true).unwrap();
+                        assert!((e - plan_mean(&eps).max(c)).abs() < 1e-6, "k={k} p={p}");
+                    }
+                    prev_k = e;
+                    prev_p[i] = e;
+                }
+            }
+        }
+        /// Large-K epsilon plan vs a cap at `p/(1-p) + 2 sigma`, `sigma = sqrt(K p)/(1-p)` repairs
+        /// (cargo test --release --lib smallrisk_cap_table -- --ignored --nocapture). Miss probabilities
+        /// are `1 - tail_delivery(K, r, p)` (the planner's own delivery model), the plan's mixed over its draw.
+        #[test]
+        #[ignore]
+        fn smallrisk_cap_table() {
+            let eps = RISK_CONFIG.eps;
+            println!("eps={eps:?}");
+            println!("| K | p | plan (eps rule) | plan % of K | p/(1-p) | cap = p/(1-p)+2σ | cap % of K | miss at plan | miss at cap |");
+            for k in [1000u32, 5000, 25_000, 60_000] {
+                for p in [0.01, 0.05, 0.1, 0.2, 0.3] {
+                    let plan = plan_with_policy_max(k, 2, CONFIG.0, 0, Some((p, eps)), tv_override(), MAX_TAIL_PLAN_K, true).unwrap();
+                    let m = plan_mean(&plan);
+                    let miss = |r: u32| 1. - tail_delivery(k, r, p).0;
+                    let w = plan.upper_probability;
+                    let miss_plan = (1. - w) * miss(plan.lower) + w * miss(plan.upper);
+                    let kf = f64::from(k);
+                    let sigma = (kf * p).sqrt() / (1. - p);
+                    let cap = (kf * p / (1. - p) + 2. * sigma).ceil() as u32;
+                    println!(
+                        "| {k} | {p} | {m:.1} | {:.2}% | {:.2}% | {cap} | {:.2}% | {miss_plan:.2e} | {:.2e} |",
+                        100. * m / kf,
+                        100. * p / (1. - p),
+                        100. * f64::from(cap) / kf,
+                        miss(cap)
+                    );
+                }
+            }
+        }
+        /// Prints the repair table (cargo test --release --lib smallrisk_table -- --ignored --nocapture).
+        #[test]
+        #[ignore]
+        fn smallrisk_table() {
+            let bs: [(&str, u64); 10] = [("4 KB", 4000), ("20 KB", 20_000), ("50 KB", 50_000), ("64 KiB", 65_536), ("100 KB", 100_000), ("256 KiB", 262_144), ("1 MiB", 1 << 20), ("16 MiB", 16 << 20), ("32 MiB", 32 << 20), ("100 MiB", 100 << 20)];
+            for s in [576u64, 1408, 9152] {
+                for p in [0.01, 0.02, 0.05, 0.1, 0.2, 0.3] {
+                    let mut row = format!("S={s} p={p}:");
+                    for (name, b) in bs {
+                        let unit = 32u64 << 20;
+                        let (mut e, mut kk, mut off) = (0f64, 0u64, 0u64);
+                        while off < b {
+                            let len = (b - off).min(unit);
+                            let k = len.div_ceil(s) as u32;
+                            let a = RiskAdmission { p_eff: p, ..Default::default() };
+                            let plan = plan_at_unit_admission(k, 2, CONFIG.0, 3, a, off as u32 % (1 << 31), len as u32, b.min(u64::from(u32::MAX)) as u32, true);
+                            let plan = match plan { Ok(x) => x, Err(_) => { let c = pq_curve(k, p, off, len); pq_resolve(k, c, 0) } };
+                            e += plan_mean(&plan);
+                            kk += u64::from(k);
+                            off += len;
+                        }
+                        row += &format!(" {name}: K={kk} E={e:.2} ({:.2}%)", 100. * e / kk as f64);
+                    }
+                    println!("{row}");
+                }
+            }
+        }
+        #[test]
+        fn smallrisk_tail_large_root() {
+            // A 100 MiB root (K = 74,473 at S = 1408) gets a PQ tail reserve; it must not be refused.
+            let st = state(12_000, 10_000, None);
+            risk_rtt(&st, 50_000_000, 50_000_000);
+            let t = tail_plan(&st, 74_473, 0, 2, 7, 0., true, 1408).unwrap();
+            assert!(t.k > 0 && t.added > 0, "{t:?}");
+        }
+        #[test]
+        fn smallrisk_dup_threshold() {
+            // Stepped duplication fires at p >= PQ_DUP_P: 1.11x the anchor yes, 1.05x no.
+            for (rate, want) in [(10_500, false), (11_200, true)] {
+                let st = state(rate, 10_000, None);
+                let s = *st.0.lock().unwrap();
+                assert_eq!(step_hit(s, RISK_CONFIG), want, "rate={rate}");
             }
         }
     }

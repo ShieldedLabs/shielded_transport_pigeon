@@ -2662,7 +2662,98 @@ MIX_SEED = 0x5354505f544d0001. The finalizer successively applies
 admission sequence; it does not depend on timing or outcomes.
 
 The risk admission (p_eff, ε) is evaluated **once** at a logical root's first
-admission and frozen for all its groups, segments and replans.
+admission and frozen for all its groups, segments and replans. PQ units longer
+than one planning slice are the exception: they re-sample p per slice ("PQ
+repair curve", slices).
+
+##### PQ repair curve
+
+PQ only (pqIK3); IK planning is unchanged. A PQ unit (or whole root) of K
+sources and `len` bytes at root byte offset `off`, admitted at design loss p
+("Design loss and risk", PQ part), plans in expectation
+
+    free = 512 B / p                       (51,200 at 1%, 25,600 at 2%,
+                                            10,240 at 5%, 5,120 at 10%, 1,707 at 30%)
+    E    = p × max(0, off + len − max(off, free)) / S,   S = len / K
+    E'   = E + w(K) × max(0, m_ε − E)      (K > 200)
+    w(K) = clamp(ln(K/200) / ln(1000/200), 0, 1)     (deterministic ln_det)
+    r    = floor(E') + [D < frac(E')]
+
+m_ε is the mean of the ordinary Selector 2 ε plan for the unit at p (above).
+D is a deterministic draw derived from the root's draw and the unit offset, so
+r equals E' in expectation, is reproducible and needs no libm. The plan is
+lower = floor(E'), upper = lower + 1 (or lower = upper when E' is whole).
+
+- The no-repair zone: the first 512 B / p bytes of a root carry none. A root
+  inside it gets no proactive repair (and, like any root, relies on the
+  reactive path; see the caveat in "Design loss and risk"). In a multi-unit
+  root each unit counts its own bytes, so only the first 32 MiB unit carries
+  the offset.
+- Below K = 200 the plan is the curve alone: on average p of the bytes past the
+  zone. From K = 1000 on it is max(curve, ε mean) — the binomial margin, which
+  at large K (where a pocket can cover a whole unit) is what keeps the miss rate
+  at ε. In between, a log-linear blend. E' is continuous and monotone in K, in
+  p and in the bytes.
+- K = 1: a one-symbol message travels as whole frames; it gets no coded repair
+  unless it extends past the zone (only possible at large S and high p), and is
+  duplicated while the stepped risk is 1 (p ≥ 10%).
+- The tail reserve ("End-of-message tail parity") uses the same p and the same
+  curve over its exposure kt, placed at the root offset (K − kt) × S, blended
+  above kt = 200; the root's still unsent repairs count against it, so the
+  curve is never stacked.
+
+Slices. A unit's repairs are all sent after its last source, so its plan is
+needed only then. A PQ unit longer than one planning slice is therefore planned
+slice by slice instead of at the root's admission p:
+
+    slice = clamp(rate × SRTT × S, 64 KiB, 1 MiB) / S sources
+            rounded up (1 MiB / S while the rate or SRTT is unknown)
+
+- At the unit's start and at the end of each slice the sender samples p (the
+  admission rule above, for the root's packet count, at that moment) and the
+  length of the next slice. The last slice ends at the unit's last source.
+- Each slice adds the curve for its own sources and root byte range at its
+  own p: `E = Σ p_i × max(0, end_i − max(start_i, free_i)) / S`, so the
+  no-repair zone is still counted once per root.
+- At the last source, `E'` blends E with m_ε as above, m_ε taken at the
+  source-weighted mean of the slices' p, and r is resolved with the same unit
+  draw. Until then the unit plans no proactive repair; repairs for losses it
+  already learned of are added as usual. The tail reserve is computed after r,
+  so the unsent r counts against it.
+- A unit that fits in one slice (every message up to 64 KiB) is planned at
+  admission as before. So is a same-range restart, and the IK.
+
+This keeps a startup overshoot from setting p for a whole long message: only
+the slices sent during it plan at its p.
+
+Expected repairs E' (and E'/K) by root size B and symbol size S, from the
+planner (`cargo test --release --lib smallrisk_table -- --ignored`):
+
+| S | p | 4 KB | 20 KB | 50 KB | 64 KiB | 100 KB | 256 KiB | 1 MiB | 16 MiB | 32 MiB | 100 MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 576 | 1% | 0.00 (0.00%) | 0.00 (0.00%) | 0.00 (0.00%) | 0.25 (0.22%) | 0.85 (0.49%) | 7.69 (1.69%) | 31.53 (1.73%) | 344.58 (1.18%) | 659.34 (1.13%) | 2111.86 (1.16%) |
+| 576 | 2% | 0.00 (0.00%) | 0.00 (0.00%) | 0.85 (0.98%) | 1.39 (1.22%) | 2.59 (1.49%) | 13.68 (3.00%) | 55.64 (3.06%) | 666.09 (2.29%) | 1289.88 (2.21%) | 4103.34 (2.25%) |
+| 576 | 5% | 0.00 (0.00%) | 0.85 (2.44%) | 3.46 (3.98%) | 4.81 (4.22%) | 7.81 (4.49%) | 30.81 (6.76%) | 125.59 (6.90%) | 1649.51 (5.66%) | 3230.40 (5.55%) | 10211.68 (5.61%) |
+| 576 | 10% | 0.00 (0.00%) | 2.60 (7.44%) | 7.81 (8.98%) | 10.51 (9.22%) | 16.51 (9.49%) | 59.31 (13.01%) | 246.47 (13.53%) | 3410.02 (11.71%) | 6717.84 (11.53%) | 21166.37 (11.63%) |
+| 576 | 20% | 0.50 (7.20%) | 6.10 (17.44%) | 16.51 (18.98%) | 21.91 (19.22%) | 33.91 (19.49%) | 120.71 (26.47%) | 525.22 (28.84%) | 7557.92 (25.95%) | 14953.41 (25.67%) | 47003.71 (25.82%) |
+| 576 | 30% | 1.20 (17.20%) | 9.60 (27.44%) | 25.21 (28.98%) | 33.31 (29.22%) | 51.31 (29.49%) | 191.91 (42.09%) | 878.28 (48.23%) | 12869.54 (44.18%) | 25511.74 (43.79%) | 80107.59 (44.00%) |
+| 1408 | 1% | 0.00 (0.00%) | 0.00 (0.00%) | 0.00 (0.00%) | 0.10 (0.22%) | 0.35 (0.49%) | 1.50 (0.80%) | 14.46 (1.94%) | 152.82 (1.28%) | 286.34 (1.20%) | 928.61 (1.25%) |
+| 1408 | 2% | 0.00 (0.00%) | 0.00 (0.00%) | 0.35 (0.98%) | 0.57 (1.22%) | 1.07 (1.49%) | 3.37 (1.80%) | 24.94 (3.35%) | 289.28 (2.43%) | 551.24 (2.31%) | 1769.95 (2.38%) |
+| 1408 | 5% | 0.00 (0.00%) | 0.37 (2.44%) | 1.43 (3.98%) | 1.98 (4.22%) | 3.23 (4.49%) | 8.98 (4.80%) | 54.58 (7.33%) | 701.94 (5.89%) | 1359.74 (5.71%) | 4324.86 (5.81%) |
+| 1408 | 10% | 0.00 (0.00%) | 1.12 (7.44%) | 3.23 (8.98%) | 4.33 (9.22%) | 6.83 (9.49%) | 18.33 (9.80%) | 104.55 (14.03%) | 1435.37 (12.05%) | 2805.10 (11.77%) | 8877.84 (11.92%) |
+| 1408 | 20% | 0.22 (7.20%) | 2.62 (17.44%) | 6.83 (18.98%) | 9.03 (19.22%) | 14.03 (19.49%) | 37.03 (19.80%) | 216.33 (29.04%) | 3155.95 (26.48%) | 6207.70 (26.05%) | 19576.02 (26.29%) |
+| 1408 | 30% | 0.52 (17.20%) | 4.12 (27.44%) | 10.43 (28.98%) | 13.73 (29.22%) | 21.23 (29.49%) | 55.73 (29.80%) | 353.36 (47.43%) | 5354.45 (44.93%) | 10563.13 (44.32%) | 33256.89 (44.66%) |
+| 9152 | 1% | 0.00 (0.00%) | 0.00 (0.00%) | 0.00 (0.00%) | 0.02 (0.22%) | 0.05 (0.49%) | 0.23 (0.80%) | 1.09 (0.95%) | 31.70 (1.73%) | 55.37 (1.51%) | 183.04 (1.60%) |
+| 9152 | 2% | 0.00 (0.00%) | 0.00 (0.00%) | 0.06 (0.98%) | 0.10 (1.22%) | 0.16 (1.49%) | 0.52 (1.80%) | 2.24 (1.95%) | 55.93 (3.05%) | 100.74 (2.75%) | 328.34 (2.87%) |
+| 9152 | 5% | 0.00 (0.00%) | 0.07 (2.44%) | 0.24 (3.98%) | 0.34 (4.22%) | 0.49 (4.49%) | 1.39 (4.80%) | 5.69 (4.95%) | 126.37 (6.89%) | 234.85 (6.40%) | 754.64 (6.58%) |
+| 9152 | 10% | 0.00 (0.00%) | 0.22 (7.44%) | 0.54 (8.98%) | 0.74 (9.22%) | 1.04 (9.49%) | 2.84 (9.80%) | 11.44 (9.95%) | 248.05 (13.53%) | 469.66 (12.81%) | 1496.42 (13.06%) |
+| 9152 | 20% | 0.07 (7.20%) | 0.52 (17.44%) | 1.14 (18.98%) | 1.54 (19.22%) | 2.14 (19.49%) | 5.74 (19.80%) | 22.94 (19.95%) | 528.72 (28.83%) | 1015.50 (27.69%) | 3211.25 (28.02%) |
+| 9152 | 30% | 0.17 (17.20%) | 0.82 (27.44%) | 1.74 (28.98%) | 2.34 (29.22%) | 3.24 (29.49%) | 8.64 (29.80%) | 34.44 (29.95%) | 884.20 (48.21%) | 1709.70 (46.62%) | 5382.38 (46.97%) |
+
+Below K = 200 the curve plans about p of the bytes. From K = 1000 the ε rule
+takes over, and since repairs are lost at the same rate it needs about
+p/(1 − p) plus the binomial margin: 1.2–1.9% at 1%, 11.5–14% at 10% and 44–48%
+at 30% (a large root admitted during startup or a steep climb pays that).
 
 ##### Segmented roots
 
@@ -2876,20 +2967,44 @@ lossless 500 Mbit/s path, 1000-byte messages every 1 ms. The rate reached
 6816 pps against a 750 pps anchor with no congestion event, and every whole
 message from about 300 ms on was sent twice.
 
-**PQ only (`CONNECT_MAGIC1_PQ3`): risk anchor ratchet and backlogged send
-rate.** The rules below apply only to the risk computation of a PQ connection
+**PQ only (`CONNECT_MAGIC1_PQ3`): design loss from rate overshoot and queue
+level.** The rules below apply only to the risk computation of a PQ connection
 (coded-parity admission, the tail reserve and duplication). The congestion
 controller's own rate curve and anchor never read them. An IK connection
-(`CONNECT_MAGIC1_IK`) uses the rule above unchanged. Model: the network is
-lossless except in short local pockets caused by capacity probing (ours or
-another flow's), so lossless delivery sustained at a rate is evidence that
-this rate is not a probe.
+(`CONNECT_MAGIC1_IK`) uses the rule above unchanged (SRC, RAND, PHI = 0.1).
+Model: the network is lossless except in short local pockets at a full
+bottleneck, caused by capacity probing (ours or another flow's). When a sender
+overshoots a full bottleneck at rate A, drop-tail drops the excess, so the loss
+inside the pocket is about 1 − A / rate.
 
+    P_FLOOR_PQ  = 0.01                       (constant; no RAND estimator)
+    PHI_PQ      = 0.30
     risk_anchor = max(anchor, ratchet)
-    cc          = ramp(rate_risk / risk_anchor, 0.98, 1.02)
-    rate_risk   = min(rate, send_rate)      (send_rate unknown → rate)
+    rate_risk   = min(rate, send_rate)       (send_rate unknown: see
+                                              "application-limited roots")
+    p_rate      = 1 − risk_anchor / rate_risk   if rate_risk > risk_anchor, else 0
+                  (PHI_PQ before the first anchor is known)
+    p_queue     = PHI_PQ × ramp(qd / qd_ref, 0.5, 1.0)   (qd_ref unknown → 0)
+    p           = clamp(max(p_rate, p_queue), P_FLOOR_PQ, PHI_PQ)
+    p_base = P_FLOOR_PQ,  p_eff = p,  risk = (p − P_FLOOR_PQ) / (PHI_PQ − P_FLOOR_PQ)
 
-`queue` and `raw = min(cc, queue)` are as above (qd_ref unknown → cc).
+p_rate is 2% at 1.02 × the risk anchor, 4.8% at 1.05×, 9% at 1.1×, 20% at
+1.25× and reaches the cap at 1.43×. A sender at or below the risk anchor with
+a quiet queue (steady at the ratcheted rate, recovering toward the anchor
+after a cut, application-limited) plans at exactly 1%. p_queue is a level
+signal: the controller aims for the smallest standing queue that still fills
+the link, so solo it stays under half of qd_ref and p_queue at 0; a queue held
+standing by another flow raises it. There is no 2× factor on the overshoot:
+a queue that is already filling is p_queue's case.
+
+p feeds the repair curve ("PQ repair curve"), the tail reserve (same curve)
+and duplication: the stepped risk is 1 when p ≥ PQ_DUP_P = 10% (about 1.11×
+the anchor, or qd ≥ 0.67 × qd_ref), with the latch below. The RAND estimator
+is not run on PQ. Trace: send-pass time with p above 1% (`probe_ns`) and at it
+(`floor_ns`), by p band (`ratio_band_ns`: = 1%, ≤ 2%, ≤ 5%, ≤ 10%, ≤ 20%,
+< 30%, = 30%), the time integral of p (`p_ppm_us`) and by qd / qd_ref band
+(`qd_band_ns`). `STP_PQ_RISK_LOG` prints p_rate, p_queue and p every 20 ms (a
+measurement aid).
 
 The ratchet starts at 0, so risk_anchor is the anchor. It rises to a level L
 only when both of these hold, with N_SUSTAIN = 20 and N_QUIET = 50 (smoothed
@@ -2933,6 +3048,60 @@ Effect, lossless loopback: before this rule the risk was 1 on every root (rate
 tracks the sent rate, and the ratio settles near 1. The first roots of a
 connection, before N_QUIET × RTT, keep the old behaviour.
 
+**PQ only: application-limited roots.** When the sender is not backlogged
+(send_rate has no value: the last window was application-limited, idle or too
+old) the allowed rate says nothing about what the sender puts on the path. Then
+the pass-time rate_risk is the *recent* send rate, and each new root is
+admitted with the rate it will actually be sent at:
+
+    W         = max(2 SRTT, 50 ms)           (the application-limited window)
+    recent    = data packets sent in the last W / W (application-limited
+                sending included)
+    H         = max(W, n / rate)             (n: the root's data packets,
+                                              rate: the allowed rate)
+    prior     = data packets sent in (now + n / rate − H, now]
+    root_rate = min(rate, (prior + n) / H)   (the send rate over a window of
+                                              H that ends with this root)
+    rate_risk = root_rate                    (at this root's admission)
+
+With no value (application-limited or idle sender), rate_risk at a send pass
+is `min(rate, recent)` rather than the allowed rate. A root that needs at
+least W at the allowed pace (n ≥ rate × W) is sent at the allowed rate, so a
+large message from idle (100 MiB) is admitted exactly as before, at risk 1
+when the allowed rate is above the anchor. A small root is counted with what
+the sender sent in the rest of its window, so a lone 64 KiB message over a
+tiny SRTT is n / 50 ms, not n / SRTT, and a root of a steady stream counts the
+stream's rate once.
+
+Application-limited delivery evidence: ACK-backed delivery samples,
+application-limited ones included, are merged into windows of at least W;
+the evidence level D is the highest window rate in the current and previous
+hold periods (each max(N_SUSTAIN × SRTT, 1 s)), cleared by any accepted
+congestion event and rescaled with the anchor. Delivered traffic is a lower
+bound on what the path carries, so while the sender is not backlogged the risk
+anchor is max(anchor, ratchet, D); at a root's admission D is raised by the
+root's own packets (at most 48) over H, because a steady stream's count of
+roots in a window of W shifts by one root with its phase. Steady sending the
+path has been delivering then plans at 1% even under a stale low
+congestion-controller anchor; a rate increase above what was delivered, or a
+burst that needs W at the allowed pace, still raises p_rate. Backlogged
+senders do not use D.
+
+Such a root's p is then computed like any other's: p_rate from root_rate over
+the risk anchor. A small root sent well below the anchor plans at 1%, so a
+root under 50 KiB plans no repair; a large root from idle that fills the link
+above the anchor plans at its overshoot (the cap from idle). A root at or below
+half the anchor is counted as **slow** in the trace (`risk_slow_roots`).
+Backlogged senders keep rate_risk = min(rate, send_rate), so a sender probing
+above the anchor keeps its full repair and duplication. Because the pass-time
+rate_risk of an application-limited sender is its recent rate, its stepped risk
+and duplication also follow what it sends, not the allowed rate.
+
+Caveat (a sender forgets a FEC message once the next message on the same queue
+is accepted, often before the loss timeout): a root inside the no-repair zone
+has no proactive repair, so a lost packet in a stream of back-to-back messages
+may lose the message; see the wh3 integration notes for the measured cost.
+
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
 else 0. Latch (HOLD = 1 RTT, HOLD_MAX = 10 RTT): when no latch is active and
@@ -2940,6 +3109,8 @@ else 0. Latch (HOLD = 1 RTT, HOLD_MAX = 10 RTT): when no latch is active and
 known, at 1 × RTT after the latest accepted congestion event that came
 after the latch time, or, if there is none, at 10 × RTT after latching. Low
 raw risk cannot cut a latch short. A still-high raw risk re-latches at once.
+On PQ the trigger `raw ≥ 1` reads `p ≥ PQ_DUP_P` (10%) in both places; the
+latch rule is the same.
 
 #### End-of-message tail parity
 
@@ -2951,6 +3122,10 @@ final segment is emitted (before sealing):
                risk admission with phi' = max(PHI, root p_base) and draw
                D(root_draw XOR 0x5441494c5f525356)   ("TAIL_RSV")
     added    = max(0, reserve − repairs still planned but not yet sent)
+
+PQ: reserve is the "PQ repair curve" for kt sources at the pass's p, placed at
+root offset (K − kt) × S, blended into the ε rule above kt = 200, with the same
+draw.
 
 `added` repairs are added to the owner's plan (kt = 0 gives 0). The 1:1
 loss top-up continues to apply afterwards. Only repair symbols count as
@@ -2970,10 +3145,13 @@ per-codec planning, the cap is 32000 and admission follows the rules above.
 
 #### Whole-message duplication
 
-When the stepped risk is 1, every datagram containing whole frames is
-duplicated as described in "Whole-message duplication flags".
+When the stepped risk is 1 (IK: raw ≥ 1; PQ: p ≥ 10%), every datagram
+containing whole frames is duplicated as described in "Whole-message duplication flags".
 
 #### RAND: background random-loss estimator
+
+IK only. A PQ connection runs no estimator; its base design loss is the
+constant P_FLOOR_PQ = 1%.
 
 Constants: RAND_MULT = 2, RAND_HALF = 4000 packets, RAND_MAX = 0.05.
 
