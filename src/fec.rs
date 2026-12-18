@@ -3604,6 +3604,17 @@ pub mod target_validation {
                 assert_eq!(risk_anchor(&s), 1500 * PPS);
                 assert!((pq_p(&s).0 - P_FLOOR_PQ).abs() < 1e-12);
             }
+            // Bursts from idle still probe: 1 MiB (720 packets, paced 18 ms at 40k pkt/s, counted over
+            // W = 100 ms: 7200 pkt/s) and 100 MiB (sent at the allowed rate) both sit at the cap over
+            // an anchor of 600 and app-limited evidence of 1500 pkt/s.
+            let idle = state(0, 600, Some((0, 40_000)));
+            for _ in 0..10 {
+                risk_delivery(&idle, SRTT, 1500 * PPS, true);
+            }
+            for n in [720, 72_000] {
+                let a = risk_admission(&idle, n);
+                assert_eq!(a.p_eff, PHI_PQ, "{n} {a:?}");
+            }
             // Backlogged: the evidence does not apply; the anchor is the congestion controller's.
             risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, true, None);
             assert_eq!(risk_anchor(&st.0.lock().unwrap()), 600 * PPS);
