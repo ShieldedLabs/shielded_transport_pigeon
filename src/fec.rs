@@ -1836,8 +1836,11 @@ pub mod target_validation {
         event_ns: Option<u64>,
         rand: RandState,
         rand_guard_until_ns: u64,
-        /// PQ (`CONNECT_MAGIC1_PQ3`) connection: the risk anchor carries the sustained-delivery ratchet.
-        pq: bool,
+        /// The design-loss model (PROTOCOL.md, "Design loss and risk"), set by the first `risk_rate`: p from
+        /// the rate and queue signals with the 1% floor and 30% cap, the risk anchor carrying the
+        /// sustained-delivery ratchet and app evidence, no background-loss estimator. Both handshakes use it;
+        /// `false` only in unit tests of the earlier IK risk ramp.
+        design: bool,
         ratchet: RiskRatchet,
         evidence: AppEvidence,
         trace: crate::stp::RiskTraceInfo,
@@ -2029,7 +2032,7 @@ pub mod target_validation {
         }
     }
     fn risk_anchor(s: &RiskSnapshot) -> u64 {
-        if s.pq && s.anchor != 0 {
+        if s.design && s.anchor != 0 {
             let app = if s.app.is_some() { s.evidence.level() } else { 0 };
             s.anchor.max(s.ratchet.level).max(app)
         } else {
@@ -2072,23 +2075,22 @@ pub mod target_validation {
         anchor: u64,
         mode: char,
         smoothed_rtt_ns: u64,
-        pq: bool,
         app: Option<AppSend>,
     ) {
         let mut s = state.0.lock().unwrap();
-        s.pq = pq;
+        s.design = true;
         s.rate = rate;
-        s.app = if pq { app } else { None };
+        s.app = app;
         s.anchor = anchor;
         s.mode = mode;
         s.smoothed_rtt_ns = smoothed_rtt_ns;
-        if s.pq {
+        if s.design {
             s.ratchet.start(risk_now_ns());
         }
         s.trace.risk_anchor_upps = risk_anchor(&s);
         s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
-        if s.pq {
+        if s.design {
             // Time at the floor vs probing, and in rate/anchor bands, for traces. Gaps are capped at 100 ms.
             let now = risk_now_ns();
             let dt = if s.acct_ns == 0 { 0 } else { now.saturating_sub(s.acct_ns).min(100_000_000) };
@@ -2131,7 +2133,7 @@ pub mod target_validation {
     /// sender was not data-active during it.
     pub(crate) fn risk_delivery(state: &RiskState, span_ns: u64, rate: u64, limited: bool) {
         let mut s = state.0.lock().unwrap();
-        if !s.pq {
+        if !s.design {
             return;
         }
         let srtt = s.smoothed_rtt_ns;
@@ -2148,7 +2150,7 @@ pub mod target_validation {
     /// Any accepted congestion event at `anchor` (the new congestion-controller anchor).
     pub(crate) fn risk_event(state: &RiskState, anchor: u64) {
         let mut s = state.0.lock().unwrap();
-        if !s.pq {
+        if !s.design {
             return;
         }
         s.ratchet.congestion(risk_now_ns(), anchor);
@@ -2314,7 +2316,7 @@ pub mod target_validation {
             return false;
         }
         let mut s = state.0.lock().unwrap();
-        if s.pq {
+        if s.design {
             // PQ has no background-loss estimator (constant P_FLOOR_PQ).
             return false;
         }
@@ -2441,7 +2443,7 @@ pub mod target_validation {
     /// packets sent in the last `k W / 16` ([`pq_app_window_ns`]).
     pub(crate) type AppSend = (u64, u64, [f64; 17]);
     fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
-        if s.pq {
+        if s.design {
             return pq_risk_of(pq_p(&s).0);
         }
         let anchor = risk_anchor(&s);
@@ -2490,7 +2492,7 @@ pub mod target_validation {
     }
     /// The stepped trigger: IK raw risk 1; PQ design loss at or above [`PQ_DUP_P`].
     fn step_hit(s: RiskSnapshot, c: RiskConfig) -> bool {
-        if s.pq {
+        if s.design {
             pq_p(&s).0 >= PQ_DUP_P
         } else {
             raw_risk(s, c) >= 1.
@@ -2574,7 +2576,7 @@ pub mod target_validation {
             let anchor = risk_anchor(&s);
             slow = s.anchor != 0 && anchor != 0 && view.rate as f64 <= SLOW_FRACTION * anchor as f64;
         }
-        if s.pq {
+        if s.design {
             // PQ: no background-loss estimator; p from the rate and queue signals.
             let mut a = pq_admission(view);
             a.slow = slow;
@@ -2673,7 +2675,10 @@ pub mod target_validation {
         {
             return Err("unsupported tail exposure/root base".into());
         }
-        let a = if root_base > 0. {
+        let a = if s.design {
+            // Design-loss model: the tail plans at the current p (no root base).
+            pq_admission(s)
+        } else if root_base > 0. {
             admission_from(
                 s,
                 Some(RiskConfig {
@@ -3621,7 +3626,7 @@ pub mod target_validation {
         const SRTT: u64 = 50_000_000;
         fn state(rate_pps: u64, anchor_pps: u64, app: Option<(u64, u64)>) -> RiskState {
             let st = RiskState::default();
-            risk_rate(&st, rate_pps * PPS, anchor_pps * PPS, 'C', SRTT, true, app.map(|(r, a)| (r * PPS, a * PPS, steady(r, SRTT))));
+            risk_rate(&st, rate_pps * PPS, anchor_pps * PPS, 'C', SRTT, app.map(|(r, a)| (r * PPS, a * PPS, steady(r, SRTT))));
             st
         }
         /// The send history of a sender steady at `pps` for at least W.
@@ -3684,10 +3689,10 @@ pub mod target_validation {
                 assert_eq!(a.p_eff, PHI_PQ, "{n} {a:?}");
             }
             // Backlogged: the evidence does not apply; the anchor is the congestion controller's.
-            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, true, None);
+            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, None);
             assert_eq!(risk_anchor(&st.0.lock().unwrap()), 600 * PPS);
             // An accepted congestion event clears it.
-            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, true, Some((1500 * PPS, 40_000 * PPS, steady(1500, SRTT))));
+            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, Some((1500 * PPS, 40_000 * PPS, steady(1500, SRTT))));
             risk_event(&st, 600 * PPS);
             assert_eq!(risk_anchor(&st.0.lock().unwrap()), 600 * PPS);
         }
@@ -3720,12 +3725,13 @@ pub mod target_validation {
             }
             // Startup (no anchor yet): the cap.
             let st = RiskState::default();
-            risk_rate(&st, 10_000 * PPS, 0, 'S', SRTT, true, None);
+            risk_rate(&st, 10_000 * PPS, 0, 'S', SRTT, None);
             assert_eq!(p_of(&st).0, PHI_PQ);
-            // IK is unchanged: at the anchor, raw risk = ramp(1.0; 0.98, 1.02) = 0.5.
+            // Both handshakes use the design-loss model: at the anchor, the 1% floor (the earlier IK ramp
+            // read raw risk 0.5 here).
             let st = RiskState::default();
-            risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, false, None);
-            assert!((raw_risk(*st.0.lock().unwrap(), RISK_CONFIG) - 0.5).abs() < 1e-9);
+            risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, None);
+            assert_eq!(p_of(&st).0, P_FLOOR_PQ);
         }
         #[test]
         fn smallrisk_pq_p_queue() {
@@ -3735,7 +3741,7 @@ pub mod target_validation {
             risk_rtt(&st, 60_000_000, 50_000_000);
             risk_congestion(&st, 10_000 * PPS, 50_000_000, 0., 0, false);
             risk_rtt(&st, 57_500_000, 50_000_000);
-            risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, true, None);
+            risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, None);
             let (p, r, q) = p_of(&st);
             assert!((q - 0.15).abs() < 1e-9 && r == 0. && p == q, "{p} {r} {q}");
         }

@@ -2668,7 +2668,8 @@ repair curve", slices).
 
 ##### PQ repair curve
 
-PQ only (pqIK3); IK planning is unchanged. A PQ unit (or whole root) of K
+PQ only (pqIK3). An IK unit plans with the ε rule at the same design loss p
+("Design loss and risk"). A PQ unit (or whole root) of K
 sources and `len` bytes at root byte offset `off`, admitted at design loss p
 ("Design loss and risk", PQ part), plans in expectation
 
@@ -2916,6 +2917,11 @@ never revive the owner.
 
 #### Design loss and risk
 
+Both handshakes now use the design-loss model below ("design loss from rate
+overshoot and queue level"), with its ratchet and application-limited rules.
+The RAND/PHI rule that follows is the earlier IK rule, kept for reference and
+for its unit tests; no connection uses it.
+
 Base floor: `p_base = min(max(RAND_MULT × p̂, P), RAND_MAX)` with P = 0.001
 (see RAND). Effective design loss:
 
@@ -2967,11 +2973,12 @@ lossless 500 Mbit/s path, 1000-byte messages every 1 ms. The rate reached
 6816 pps against a 750 pps anchor with no congestion event, and every whole
 message from about 300 ms on was sent twice.
 
-**PQ only (`CONNECT_MAGIC1_PQ3`): design loss from rate overshoot and queue
-level.** The rules below apply only to the risk computation of a PQ connection
-(coded-parity admission, the tail reserve and duplication). The congestion
-controller's own rate curve and anchor never read them. An IK connection
-(`CONNECT_MAGIC1_IK`) uses the rule above unchanged (SRC, RAND, PHI = 0.1).
+**Design loss from rate overshoot and queue level (both handshakes).** The
+rules below apply to the risk computation of every connection (coded-parity
+admission, the tail reserve and duplication). The congestion controller's own
+rate curve and anchor never read them. The `_PQ` suffixes are historical: an
+IK connection (`CONNECT_MAGIC1_IK`) uses the same constants, and plans its
+units with the ε rule at p instead of the PQ repair curve.
 Model: the network is lossless except in short local pockets at a full
 bottleneck, caused by capacity probing (ours or another flow's). When a sender
 overshoots a full bottleneck at rate A, drop-tail drops the excess, so the loss
@@ -2997,10 +3004,10 @@ the link, so solo it stays under half of qd_ref and p_queue at 0; a queue held
 standing by another flow raises it. There is no 2× factor on the overshoot:
 a queue that is already filling is p_queue's case.
 
-p feeds the repair curve ("PQ repair curve"), the tail reserve (same curve)
-and duplication: the stepped risk is 1 when p ≥ PQ_DUP_P = 10% (about 1.11×
+p feeds the repair curve ("PQ repair curve"; IK: the ε rule), the tail
+reserve (same planner) and duplication: the stepped risk is 1 when p ≥ PQ_DUP_P = 10% (about 1.11×
 the anchor, or qd ≥ 0.67 × qd_ref), with the latch below. The RAND estimator
-is not run on PQ. Trace: send-pass time with p above 1% (`probe_ns`) and at it
+is not run. Trace: send-pass time with p above 1% (`probe_ns`) and at it
 (`floor_ns`), by p band (`ratio_band_ns`: = 1%, ≤ 2%, ≤ 5%, ≤ 10%, ≤ 20%,
 < 30%, = 30%), the time integral of p (`p_ppm_us`) and by qd / qd_ref band
 (`qd_band_ns`). `STP_PQ_RISK_LOG` prints p_rate, p_queue and p every 20 ms (a
@@ -3031,11 +3038,27 @@ and restarts the run. Samples finer than the ring of 32 merge pairwise
 (latest end, lower rate), which can only lower L.
 
 send_rate is the data-packet rate the sender actually sent while
-backlogged. It is measured over consecutive windows of at least one smoothed
-RTT, so a single pacing burst does not spike it. A window in which the sender
+backlogged. It is measured over consecutive windows of at least the feedback
+interval F = SRTT + the ACK policy's maximum delay (10 ms), the shortest span
+of any delivery sample behind L and the evidence, so send_rate and the anchor
+are rates on the same time scale. When the last two windows were both
+backlogged, send_rate is the lower of the two: sending sustained over two
+feedback intervals, not a burst confined to one. A window in which the sender
 was application-limited or in an outage gives no value. So does a window
-whose end is more than 2 RTTs old, or one followed by an application-limited
-period. With no value, rate_risk = rate. The reason for rate_risk: rate is the
+whose end is more than 2 F old, or one followed by an application-limited
+period. With no value, rate_risk = rate.
+
+Why F and two windows, not one SRTT: on a sub-millisecond path (loopback,
+SRTT 0.1-2 ms) an SRTT window holds a handful of packets and its rate is
+pacing-burst and scheduler noise (measured on loopback, 20 KB messages: window
+median 13 packets over 0.35 ms, 5-95 % range 3 k-128 k packets/s), while every
+delivery sample spans at least F (≥ 10.2 ms). Even with F windows, a sender
+stalled by its own CPU alternates fast and slow windows, and comparing one
+window against the minimum of several delivery samples reads the fast ones as
+overshoot: the ratio sat at 1.3-1.47 (p 0.21-0.30) through a lossless 16 MiB
+transfer. Real probing raises the sent rate over many feedback intervals (the
+CC grows its rate per RTT), so the minimum of two consecutive windows still
+shows it, one F later; on a 20 ms path F is 30 ms. The reason for rate_risk: rate is the
 allowed rate, which the delivery-growth limit lets run up to 2× (4× in
 startup) the delivered rate. On a sender limited by its own CPU or by the
 pump, the allowed rate therefore stays a constant factor above any
@@ -3048,7 +3071,7 @@ Effect, lossless loopback: before this rule the risk was 1 on every root (rate
 tracks the sent rate, and the ratio settles near 1. The first roots of a
 connection, before N_QUIET × RTT, keep the old behaviour.
 
-**PQ only: application-limited roots.** When the sender is not backlogged
+**Application-limited roots (both handshakes).** When the sender is not backlogged
 (send_rate has no value: the last window was application-limited, idle or too
 old) the allowed rate says nothing about what the sender puts on the path. Then
 the pass-time rate_risk is the *recent* send rate, and each new root is
@@ -3145,13 +3168,13 @@ per-codec planning, the cap is 32000 and admission follows the rules above.
 
 #### Whole-message duplication
 
-When the stepped risk is 1 (IK: raw ≥ 1; PQ: p ≥ 10%), every datagram
+When the stepped risk is 1 (p ≥ 10%; under the earlier IK rule, raw ≥ 1), every datagram
 containing whole frames is duplicated as described in "Whole-message duplication flags".
 
 #### RAND: background random-loss estimator
 
-IK only. A PQ connection runs no estimator; its base design loss is the
-constant P_FLOOR_PQ = 1%.
+Part of the earlier IK rule; no connection runs it now. The base design loss
+is the constant P_FLOOR_PQ = 1%.
 
 Constants: RAND_MULT = 2, RAND_HALF = 4000 packets, RAND_MAX = 0.05.
 
