@@ -270,12 +270,13 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     s.dup_datagrams,
                     s.dup_bytes
                 ) + &format!(
-                    " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={} fec_decode_max_slice_ns={}",
+                    " max_loop_gap_ns={} gaps_1ms={} gaps_10ms={} loop_iterations={} fec_decode_max_slice_ns={} pump_waits={}",
                     p.thread_stats.max_loop_gap_ns,
                     p.thread_stats.loop_gaps_over_1ms,
                     p.thread_stats.loop_gaps_over_10ms,
                     p.thread_stats.loop_iterations,
-                    p.thread_stats.fec_decode_max_slice_ns
+                    p.thread_stats.fec_decode_max_slice_ns,
+                    p.thread_stats.waits
                 );
             }
             ep.request_protocol_stats();
@@ -606,6 +607,8 @@ struct Relay {
     port: u16,
     /// (arrival ns, UDP payload bytes) of the first `SIZE_LOG_CAP` sender-to-receiver datagrams (part 5).
     sizes: Arc<Mutex<Vec<(u64, usize)>>>,
+    /// Further (sender, receiver) pairs sharing the same bottleneck queue (competing flows).
+    pairs: Arc<Mutex<Vec<(SocketAddr, SocketAddr)>>>,
 }
 const SIZE_LOG_CAP: usize = 16384;
 impl Relay {
@@ -617,12 +620,13 @@ impl Relay {
         let mtu = Arc::new(AtomicUsize::new(1500));
         let counts = Arc::new(Mutex::new(RelayCounts::default()));
         let sizes = Arc::new(Mutex::new(Vec::new()));
-        let (st, m, c, z) = (stop.clone(), mtu.clone(), counts.clone(), sizes.clone());
+        let pairs = Arc::new(Mutex::new(vec![(sender, receiver)]));
+        let (st, m, c, z, pr) = (stop.clone(), mtu.clone(), counts.clone(), sizes.clone(), pairs.clone());
         let join = std::thread::Builder::new()
             .name("relay".into())
-            .spawn(move || relay_loop(cfg, sock, sender, receiver, st, m, c, z))
+            .spawn(move || relay_loop(cfg, sock, pr, st, m, c, z))
             .unwrap();
-        Relay { stop, mtu, counts, join: Some(join), port, sizes }
+        Relay { stop, mtu, counts, join: Some(join), port, sizes, pairs }
     }
     fn take(&self) -> RelayCounts {
         std::mem::take(&mut *self.counts.lock().unwrap())
@@ -644,8 +648,7 @@ fn burst(k: u64) -> (u64, u64) {
 fn relay_loop(
     cfg: PathCfg,
     sock: UdpSocket,
-    sender: SocketAddr,
-    receiver: SocketAddr,
+    pairs: Arc<Mutex<Vec<(SocketAddr, SocketAddr)>>>,
     stop: Arc<AtomicBool>,
     mtu: Arc<AtomicUsize>,
     counts: Arc<Mutex<RelayCounts>>,
@@ -655,8 +658,10 @@ fn relay_loop(
     let mut buf = vec![0u8; 65536];
     let mut inq: VecDeque<(u64, usize)> = VecDeque::new();
     let (mut backlog, mut link_free) = (0usize, 0u64);
-    let mut fwd: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
-    let mut rev: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+    let mut fwd: VecDeque<(u64, Vec<u8>, SocketAddr)> = VecDeque::new();
+    let mut rev: VecDeque<(u64, Vec<u8>, SocketAddr)> = VecDeque::new();
+    let mut known: Vec<(SocketAddr, SocketAddr)> = pairs.lock().unwrap().clone();
+    let primary = known[0].0;
     let t0 = now_ns();
     let (mut cross_k, mut cross_next) = (0u64, t0 + burst(0).0);
     let cross_gap = (CROSS_LEN as f64 * ns_per_byte) as u64;
@@ -695,11 +700,16 @@ fn relay_loop(
                 c.mtu_drops += 1;
                 continue;
             }
-            if src == sender {
+            if !known.iter().any(|p| p.0 == src || p.1 == src) {
+                known = pairs.lock().unwrap().clone();
+            }
+            if let Some(&(_, dst)) = known.iter().find(|p| p.0 == src) {
                 c.fwd += 1;
-                let mut z = sizes.lock().unwrap();
-                if z.len() < SIZE_LOG_CAP {
-                    z.push((t, len));
+                if src == primary {
+                    let mut z = sizes.lock().unwrap();
+                    if z.len() < SIZE_LOG_CAP {
+                        z.push((t, len));
+                    }
                 }
                 let fin = if cfg.rate_bps > 0.0 {
                     if backlog + wire > cfg.queue_bytes {
@@ -715,18 +725,20 @@ fn relay_loop(
                 } else {
                     t
                 };
-                fwd.push_back((fin + cfg.delay_ns, buf[..len].to_vec()));
-            } else if src == receiver {
+                fwd.push_back((fin + cfg.delay_ns, buf[..len].to_vec(), dst));
+            } else if let Some(&(dst, _)) = known.iter().find(|p| p.1 == src) {
                 c.rev += 1;
-                rev.push_back((t + cfg.delay_ns, buf[..len].to_vec()));
+                rev.push_back((t + cfg.delay_ns, buf[..len].to_vec(), dst));
             }
         }
         let t = now_ns();
         while fwd.front().is_some_and(|p| p.0 <= t) {
-            let _ = sock.send_to(&fwd.pop_front().unwrap().1, receiver);
+            let p = fwd.pop_front().unwrap();
+            let _ = sock.send_to(&p.1, p.2);
         }
         while rev.front().is_some_and(|p| p.0 <= t) {
-            let _ = sock.send_to(&rev.pop_front().unwrap().1, sender);
+            let p = rev.pop_front().unwrap();
+            let _ = sock.send_to(&p.1, p.2);
         }
         if got || !fwd.is_empty() || !rev.is_empty() {
             idle = 0;
@@ -785,6 +797,21 @@ impl Run {
         tx.wait("ready", 30.0).expect("tx ready");
         tx.wait("connected", 40.0).expect("connect");
         Run { tx, rx, relay, magic, next_id: 1, path }
+    }
+    /// A second connected pair whose data direction shares `via`'s relay bottleneck (a competing flow).
+    fn start_via(magic: &'static str, via: &Run) -> Self {
+        let (tx_port, rx_port) = (free_port(), free_port());
+        let a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
+        let b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut rx = Child::spawn(&s(&["child", "rx", magic, &rx_port.to_string(), "nolog"]), &format!("{magic}-rx2"));
+        rx.wait("ready", 30.0).expect("rx2 ready");
+        let relay = via.relay.as_ref().unwrap();
+        relay.pairs.lock().unwrap().push((a, b));
+        let mut tx = Child::spawn(&s(&["child", "tx", magic, &tx_port.to_string(), &relay.port.to_string()]), &format!("{magic}-tx2"));
+        tx.wait("ready", 30.0).expect("tx2 ready");
+        tx.wait("connected", 40.0).expect("connect2");
+        Run { tx, rx, relay: None, magic, next_id: 1, path: via.path }
     }
     /// Generous completion bound for `bytes`.
     fn timeout(&self, bytes: u64) -> f64 {
@@ -1079,14 +1106,35 @@ fn risk_rows(
 fn size_tag(len: u64) -> String {
     size_name(len as usize)
 }
+fn env_f64(k: &str) -> Option<f64> {
+    std::env::var(k).ok().and_then(|v| v.parse().ok())
+}
 fn bottleneck(rate_bps: f64, cross: bool) -> PathCfg {
-    // Queue of 25 ms at the link rate, 10 ms one-way delay each way.
-    PathCfg { rate_bps, delay_ns: 10_000_000, queue_bytes: (rate_bps / 8.0 * 0.025) as usize, cross }
+    // Queue of 25 ms at the link rate (WH3_QUEUE_MS), 10 ms one-way delay each way (WH3_OWD_MS).
+    let delay_ns = (env_f64("WH3_OWD_MS").unwrap_or(10.0) * 1e6) as u64;
+    let queue_s = env_f64("WH3_QUEUE_MS").unwrap_or(25.0) / 1e3;
+    PathCfg { rate_bps, delay_ns, queue_bytes: (rate_bps / 8.0 * queue_s) as usize, cross }
 }
 
 fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
-    for (rate, cross) in [(100e6, false), (100e6, true), (20e6, false), (20e6, true)] {
-        let cond = format!("{}Mbit{}", rate / 1e6, if cross { "+cross" } else { "" });
+    let mut conds = vec![(100e6, false), (100e6, true), (20e6, false), (20e6, true)];
+    // WH3_RATES=20,500 (Mbit/s) with WH3_CROSS=0|1|both (default both): other conditions.
+    if let Ok(r) = std::env::var("WH3_RATES") {
+        let cross: &[bool] = match std::env::var("WH3_CROSS").as_deref() {
+            Ok("0") => &[false],
+            Ok("1") => &[true],
+            _ => &[false, true],
+        };
+        conds = r.split(',').flat_map(|m| cross.iter().map(move |&c| (m.parse::<f64>().unwrap() * 1e6, c))).collect();
+    }
+    // WH3_COMPETE=1: no synthetic cross bursts; instead a second STP pair (same build and magic) shares the
+    // bottleneck and starts the same-size bulk transfer a quarter of the way into each >= 16 MiB transfer.
+    let compete = std::env::var("WH3_COMPETE").is_ok_and(|v| v == "1");
+    if compete {
+        conds.retain(|c| !c.1);
+    }
+    for (rate, cross) in conds {
+        let cond = format!("{}Mbit{}", rate / 1e6, if cross { "+cross" } else if compete { "+stp" } else { "" });
         // WH3_COND=<condition>: run only that condition (diagnosis).
         if std::env::var("WH3_COND").is_ok_and(|c| c != cond) {
             continue;
@@ -1100,6 +1148,11 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                 }
                 let mut run = Run::start(magic, Some(bottleneck(rate, cross)));
                 run.warmup();
+                let mut comp = compete.then(|| {
+                    let mut c = Run::start_via(magic, &run);
+                    c.warmup();
+                    c
+                });
                 let relay = run.relay.as_ref().unwrap();
                 relay.take();
                 // Idle small-message latency on the path.
@@ -1107,15 +1160,45 @@ fn part2(rec: &mut Rec, reps: usize, sizes: &[usize]) {
                 rec.put("2-bottleneck", &cond, "idle_1KB_ms", magic, median(idle) * 1e3);
                 for &len in sizes {
                     let n = size_name(len);
-                    let s0 = run.tx.stats();
+                    let (s0, r0) = (run.tx.stats(), run.rx.stats());
+                    let (tc0, rc0) = (run.tx.cpu(), run.rx.cpu());
                     run.relay.as_ref().unwrap().take();
-                    let rc0 = run.rx.cpu();
+                    // Competing flow: same size, starting a quarter of the way in at the link rate.
+                    let comp_thread = comp.take().filter(|_| len >= 16 << 20).map(|mut c| {
+                        let delay = Duration::from_secs_f64(len as f64 * 8.0 / rate / 4.0);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(delay);
+                            let t = c.latency(len);
+                            (c, delay.as_secs_f64(), t, now_ns())
+                        })
+                    });
+                    let t_start = now_ns();
                     let t = run.latency(len);
-                    let rc1 = run.rx.cpu();
+                    let t_main_end = now_ns();
+                    if let Some(h) = comp_thread {
+                        let (c, delay, ct, c_end) = h.join().unwrap();
+                        comp = Some(c);
+                        if let Some(ct) = ct {
+                            rec.put("2-bottleneck", &cond, &format!("{n}_comp_Mbit/s"), magic, len as f64 * 8.0 / ct / 1e6);
+                            // Both transfers over the union of their spans: the bottleneck's total use.
+                            let span = (t_main_end.max(c_end) - t_start) as f64 / 1e9;
+                            rec.put("2-bottleneck", &cond, &format!("{n}_both_Mbit/s"), magic, 2.0 * len as f64 * 8.0 / span / 1e6);
+                            let _ = delay;
+                        }
+                    }
                     let c = run.relay.as_ref().unwrap().take();
-                    let s1 = run.tx.stats();
-                    let r1 = run.rx.stats();
-                    rec.put("2-bottleneck", &cond, &format!("{n}_rx_ns/B"), magic, rc1.delta(&rc0).3 / len as f64);
+                    let (tc1, rc1) = (run.tx.cpu(), run.rx.cpu());
+                    let (s1, r1) = (run.tx.stats(), run.rx.stats());
+                    let d = |a: &BTreeMap<String, u64>, b: &BTreeMap<String, u64>, k: &str| {
+                        b.get(k).copied().unwrap_or(0).saturating_sub(a.get(k).copied().unwrap_or(0)) as f64
+                    };
+                    if let Some(t) = t {
+                        rec.put("2-bottleneck", &cond, &format!("{n}_tx_wakes/s"), magic, d(&s0, &s1, "pump_waits") / t);
+                        rec.put("2-bottleneck", &cond, &format!("{n}_rx_wakes/s"), magic, d(&r0, &r1, "pump_waits") / t);
+                        rec.put("2-bottleneck", &cond, &format!("{n}_tx_ns/B"), magic, tc1.delta(&tc0).3 / len as f64);
+                        rec.put("2-bottleneck", &cond, &format!("{n}_rx_ns/B"), magic, rc1.delta(&rc0).3 / len as f64);
+                    }
+                    rec.put("2-bottleneck", &cond, &format!("{n}_maxq_ms"), magic, c.max_backlog as f64 * 8e3 / rate);
                     // Receiver maxima since connect (cumulative over the sizes run so far).
                     let g = |k: &str| r1.get(k).copied().unwrap_or(0) as f64 / 1e3;
                     rec.put("2-bottleneck", &cond, &format!("{n}_rx_max_gap_us"), magic, g("max_loop_gap_ns"));

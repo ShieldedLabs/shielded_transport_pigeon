@@ -2476,11 +2476,105 @@ fn rate_mul_div(rate: u64, multiplier: u64, divisor: u64) -> u64 {
 fn send_interval_ns(rate_upps: u64) -> u64 {
     (1_000_000_000_000_000 / rate_upps.max(1)).max(1)
 }
-/// How long a pump with active transfer work sleeps before it checks again.
-/// Shorter sleeps on cloud VMs (observed on DigitalOcean below ~200 us) trigger
-/// hypervisor stalls of tens of milliseconds; 500 us bounds the added burst to
-/// about 15 packets at 30k pps and the added ACK latency to 0.5 ms.
+/// Longest timed wait of a pump with active transfer work that is not purely
+/// pacing-limited (flight-limited, ACK feedback pending); the wait also ends on a
+/// readable socket or a notify. Shorter timed waits on cloud VMs (observed on
+/// DigitalOcean below ~200 us) trigger hypervisor stalls of tens of milliseconds.
+/// Pacing-limited peers are woken by `pace_wake_ns` instead.
 pub(crate) const ACTIVE_RETRY_NS: u64 = 500_000;
+/// Shortest timed wait for a pacing-limited peer's next batch (above the VM stall
+/// threshold); ACK, data and application wakes are not bounded by it.
+const PACE_MIN_WAIT_NS: u64 = crate::startup::PACE_QUANTUM_MIN_NS;
+/// Receive moderation (interrupt coalescing). A pump that wakes on every readable
+/// datagram pays the wake, the pass and its fixed costs per datagram; a paced stream
+/// spaced by a bottleneck arrives one datagram at a time. While datagrams have
+/// arrived steadily for a while, the wait ignores the socket for a short hold and the
+/// next pass drains the batch queued in the kernel. Sparse traffic and bursts shorter
+/// than two epochs (single messages) are not held, so their latency is unchanged.
+/// Arrival rate is counted per epoch of at least this length.
+const RX_MOD_EPOCH_NS: u64 = 1_000_000;
+/// Epochs in a row, each with a mean gap of at most RX_MOD_STEADY_GAP_NS, before holding.
+const RX_MOD_BUSY_EPOCHS: u8 = 2;
+/// Target datagrams per held wake.
+const RX_MOD_BATCH: u64 = 32;
+/// Hold bounds. The longest is the largest pacing quantum, and a hold is further
+/// capped by the active connections' own quantum; it does not exceed the 1 ms floor
+/// of the time-based ACK delay (PROTOCOL.md, ACK timing), and ACK timers still end a
+/// hold. The shortest stays above the VM timed-wait stall threshold: a hold that
+/// would have to be shorter is skipped, not shortened.
+const RX_MOD_MIN_NS: u64 = PACE_MIN_WAIT_NS;
+const RX_MOD_MAX_NS: u64 = crate::startup::PACE_QUANTUM_NS;
+/// A hold adds at most this fraction (1/n) of the smallest min RTT of the
+/// connections served recently, so a short path (loopback, LAN) whose request
+/// stream looks steady is never held: its min RTT / n is below RX_MOD_MIN_NS.
+const RX_MOD_RTT_DIV: u64 = 8;
+/// A stream counts as steady at no more than this mean datagram gap (2 per ms).
+const RX_MOD_STEADY_GAP_NS: u64 = 500_000;
+#[derive(Default)]
+struct RxModeration {
+    epoch_start_ns: u64,
+    count: u64,
+    /// Mean datagram gap of the last complete epoch.
+    gap_ns: u64,
+    busy: u8,
+    last_rx_ns: u64,
+    /// Smallest known min RTT of the connections walked in this and the previous epoch
+    /// (a peer parked between its datagrams still counts for an epoch).
+    rtt_ns: Option<u64>,
+    prev_rtt_ns: Option<u64>,
+}
+impl RxModeration {
+    /// A connection with this min RTT (u64::MAX: none measured yet) is being served.
+    fn path(&mut self, min_rtt_ns: u64) {
+        if min_rtt_ns != u64::MAX {
+            self.rtt_ns = Some(self.rtt_ns.map_or(min_rtt_ns, |r| r.min(min_rtt_ns)));
+        }
+    }
+    fn roll(&mut self, now: u64) {
+        let span = now.saturating_sub(self.epoch_start_ns);
+        if span < RX_MOD_EPOCH_NS {
+            return;
+        }
+        self.prev_rtt_ns = self.rtt_ns.take();
+        // An epoch not followed at once by the next one (no pass for a while) breaks the run.
+        let steady = span < 2 * RX_MOD_EPOCH_NS && self.count > 0;
+        self.gap_ns = if steady { span / self.count } else { u64::MAX };
+        self.busy = if steady && self.gap_ns <= RX_MOD_STEADY_GAP_NS {
+            self.busy.saturating_add(1)
+        } else {
+            0
+        };
+        self.count = 0;
+        self.epoch_start_ns = now;
+    }
+    /// A pass read `packets` datagrams.
+    fn drained(&mut self, now: u64, packets: usize) {
+        if packets == 0 {
+            return;
+        }
+        self.roll(now);
+        self.count += packets as u64;
+        self.last_rx_ns = now;
+    }
+    /// How long the next wait may ignore the readable socket; 0 = not at all.
+    /// `cap`: the shortest pacing quantum of the active connections (a peer pacing in
+    /// batches of that length gains nothing from a longer hold).
+    fn hold_ns(&mut self, now: u64, cap: u64) -> u64 {
+        self.roll(now);
+        if self.busy < RX_MOD_BUSY_EPOCHS || now.saturating_sub(self.last_rx_ns) >= RX_MOD_STEADY_GAP_NS {
+            return 0;
+        }
+        let rtt = match (self.rtt_ns, self.prev_rtt_ns) {
+            (Some(a), Some(b)) => a.min(b),
+            (a, b) => a.or(b).unwrap_or(u64::MAX),
+        };
+        let cap = cap.min(RX_MOD_MAX_NS).min(rtt / RX_MOD_RTT_DIV);
+        if cap < RX_MOD_MIN_NS {
+            return 0;
+        }
+        self.gap_ns.saturating_mul(RX_MOD_BATCH).clamp(RX_MOD_MIN_NS, cap)
+    }
+}
 /// Idle peers are served on this slow lane instead of every pass.
 const PUMP_SLOW_LANE_NS: u64 = 1_000_000_000;
 /// A peer that sent or heard a packet this recently is not idle (it may still
@@ -2685,12 +2779,14 @@ fn send_age_ns(now: u64, sent: u64) -> u64 {
     now.saturating_sub(sent)
 }
 fn needs_active_retry(state: &ConnectionStateConnected, has_unsent_data: bool) -> bool {
+    active_sending(state, has_unsent_data) || (state.ack_timer != u64::MAX && state.active_ack_feedback)
+}
+fn active_sending(state: &ConnectionStateConnected, has_unsent_data: bool) -> bool {
     // In outage the send step only emits a due outage probe, so unsent or in-flight data cannot progress.
     // Its real wakeups are parked_send_deadline (outage.next_probe_ns) and expiry. Polling every 150 us here
     // spun the owner until expiry (~120 s) after a peer vanished mid-transfer.
-    let sending = state.outage.since_ns.is_none()
-        && (has_unsent_data || state.packets_waiting_ack_tail < state.active_send_frontier);
-    sending || (state.ack_timer != u64::MAX && state.active_ack_feedback)
+    state.outage.since_ns.is_none()
+        && (has_unsent_data || state.packets_waiting_ack_tail < state.active_send_frontier)
 }
 fn parked_send_deadline(state: &ConnectionStateConnected, now: u64, cc: &CongestionPolicy) -> u64 {
     if state.outage.since_ns.is_some() {
@@ -7017,6 +7113,8 @@ pub struct ConnectionStateConnected {
     pub RTT_sample_counts: [u16; 16],
     pub RTT_sample_cursor: u64,
     target_min_rtt_ns: u64,
+    /// When a pacing-limited pass expects a batch of credit (0: not pacing-limited).
+    pace_wake_ns: u64,
     pub RTT_mean: u16,
     pub RTT_mean_cursor: u64,
     pub ack_arrival_times: [u64; 16],
@@ -7094,6 +7192,9 @@ impl ConnectionStateConnected {
         if !data_active || self.is_app_limited || self.outage.since_ns.is_some() {
             self.risk_window_limited = true;
         }
+    }
+    fn pace_quantum_ns(&self) -> u64 {
+        crate::startup::pace_quantum_ns(self.delay.base_rtt_ns())
     }
     fn data_pacing_ready(&self, allowed_flight: u64) -> bool {
         self.packets_in_flight < allowed_flight && self.startup.pacing.ready(self.current_tu)
@@ -7294,6 +7395,7 @@ pub fn new_connection_state_connected(
         RTT_sample_counts: [0; 16],
         RTT_sample_cursor: 0,
         target_min_rtt_ns: u64::MAX,
+        pace_wake_ns: 0,
         RTT_mean: u16::MAX,
         RTT_mean_cursor: 0,
         ack_arrival_times: [0; 16],
@@ -7608,6 +7710,8 @@ impl RxSeqTracker {
 pub struct NetworkThreadStats {
     pub kernel_rx_drops: Option<u64>,
     pub loop_iterations: u64,
+    /// Times the pump thread blocked (timed sleep or socket/notify wait) between passes.
+    pub waits: u64,
     pub max_loop_gap_ns: u64,
     pub loop_gaps_over_1ms: u64,
     pub loop_gaps_over_10ms: u64,
@@ -9698,6 +9802,7 @@ fn refresh_clock_ns(_port: u16) -> u64 {
 const NETWORK_QUIET_NS: u64 = 1_000_000_000;
 const NETWORK_SETTLE_CAP_NS: u64 = 3_000_000_000;
 const NETWORK_FALLBACK_NS: u64 = 5_000_000_000;
+const NETWORK_WATCH_POLL_NS: u64 = 1_000_000;
 #[derive(Default)]
 struct LocalAddressRefresh {
     waiting: HashMap<ConnectionKey, (STPAddress, IdentityKeyPair, u64)>,
@@ -9709,6 +9814,9 @@ struct LocalAddressRefresh {
     first_event_ns: u64,
     last_event_ns: u64,
     next_fallback_ns: u64,
+    // The watcher is read at most once per NETWORK_WATCH_POLL_NS: each read is a syscall, and a busy pump passes
+    // thousands of times a second. Its events settle over far longer, so the delay is invisible.
+    next_watch_poll_ns: u64,
     // The last `source_failures()` count seen; a new one makes the check due at once.
     source_failures: u64,
     addresses: Vec<crate::netwatch::LocalAddress>,
@@ -9730,7 +9838,11 @@ impl LocalAddressRefresh {
             return true;
         }
         let hit = match &mut self.watch {
-            Some(watch) => watch.poll(),
+            Some(_) if now < self.next_watch_poll_ns => false,
+            Some(watch) => {
+                self.next_watch_poll_ns = now.saturating_add(NETWORK_WATCH_POLL_NS);
+                watch.poll()
+            }
             None => now >= self.next_fallback_ns,
         };
         if !hit {
@@ -10385,6 +10497,9 @@ pub(crate) fn new_reference_pump_with_options(
         let mut fec_sweep_keys = VecDeque::<ConnectionKey>::new();
         let mut fec_sweep_root_index = 0usize;
         let mut active_wait = None::<std::time::Instant>;
+        let mut rx_moderation = RxModeration::default();
+        // End of a receive-moderation hold for the pending active wait.
+        let mut rx_hold = None::<std::time::Instant>;
         let mut wake_hint = Some(std::time::Instant::now());
         let mut pending_receive = None;
         let mut refresh = LocalAddressRefresh::default();
@@ -10442,13 +10557,22 @@ pub(crate) fn new_reference_pump_with_options(
                     }
                 }
                 if let Some(until) = active_wait {
-                    std::thread::sleep(
-                        until
+                    // Active work: wait for the socket (ACK or data), an application or
+                    // worker notify, or the pacer/timer deadline `until`, whichever is first.
+                    // Not skipped for a pending request: admission can stay backpressured
+                    // while sending, and `until` is at most ACTIVE_RETRY_NS unless every
+                    // active peer is pacing-limited.
+                    thread_stats.waits += 1;
+                    let hold = rx_hold.take().map(|h| h.min(until));
+                    thread_inner.wake.wait_for(
+                        socket,
+                        hold.unwrap_or(until)
                             .saturating_duration_since(std::time::Instant::now())
                             .min(
                                 caller_deadline
                                     .saturating_duration_since(std::time::Instant::now()),
                             ),
+                        hold.is_none(),
                     );
                     let now = std::time::Instant::now();
                     if now >= caller_deadline {
@@ -12658,6 +12782,7 @@ pub(crate) fn new_reference_pump_with_options(
                     }
                     if receiving {
                         receiving = false;
+                        rx_moderation.drained(monotonic_clock_ns(), receive_round);
                         receive_round = 0;
                         // Parked peers whose own deadline or slow-lane tick has come.
                         pump_idle.wake_due(network_now);
@@ -13616,8 +13741,6 @@ pub(crate) fn new_reference_pump_with_options(
                                     );
                                     let allowed_packets_in_flight = state
                                         .allowed_flight(current_time_now_ns, allowed_bandwidth_upps);
-                                    let time_between_sends_ns =
-                                        send_interval_ns(allowed_bandwidth_upps);
                                     let mut packet_send_allowance_now = state.startup.pacing.grant(
                                         allowed_bandwidth_upps,
                                         state.current_tu,
@@ -13626,6 +13749,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         // beyond one packet, so no burst on release.
                                         state.is_app_limited
                                             || (gated && state.gate.refused),
+                                        state.pace_quantum_ns(),
                                     );
                                     let pacing_first_sequence = state.send_sequence_number;
                                     let local_drops_before = state.stats.local_send_drops;
@@ -13796,10 +13920,21 @@ pub(crate) fn new_reference_pump_with_options(
                                         && state.send_sequence_number - state.packets_waiting_ack_tail < PACKETS_WAITING_ACK_CAPACITY - 1
                                         && state.packets_in_flight < allowed_packets_in_flight
                                         && state.stats.local_send_drops == local_drops_before;
+                                    // Pacing-limited: the pump wakes for this peer when a
+                                    // batch of credit has accrued, not on the active-retry poll.
                                     let pacing_wait = if packet_send_allowance_now > 0
                                         && state.startup.pacing.ready(state.current_tu) {
                                         0
-                                    } else { time_between_sends_ns };
+                                    } else {
+                                        state.startup.pacing.batch_wait_ns(
+                                            allowed_bandwidth_upps,
+                                            state.current_tu,
+                                            state.pace_quantum_ns(),
+                                        ).max(1)
+                                    };
+                                    state.pace_wake_ns = if eligible && pacing_wait > 0 {
+                                        state.startup.pacing.last_ns.saturating_add(pacing_wait)
+                                    } else { 0 };
                                     local_service_obligation(state, observed_ns, service_call, eligible, pacing_wait);
                                     if state.last_status_print_time + 1_000_000_000
                                         < current_time_now_ns
@@ -13910,6 +14045,7 @@ pub(crate) fn new_reference_pump_with_options(
                         // pqIK3 responder flights and KeyFetch responses (pq_wire poll wakes).
                         include(pq_pump.wake_ns);
                         let mut active_retry = false;
+                        let mut rx_hold_cap = RX_MOD_MAX_NS;
                         if pump_idle.slow_lane_ns <= now {
                             pump_idle.slow_lane_ns = now.saturating_add(PUMP_SLOW_LANE_NS);
                         }
@@ -13953,6 +14089,7 @@ pub(crate) fn new_reference_pump_with_options(
                                 }
                                 match &conn.connection_state {
                                     ConnectionState::Connected(c) => {
+                                        rx_moderation.path(c.target_min_rtt_ns);
                                         if let Some(m) = &c.pq_migration {
                                             include(m.wake_ns());
                                         }
@@ -13966,7 +14103,18 @@ pub(crate) fn new_reference_pump_with_options(
                                         }
                                         if needs_active_retry(c, has_unsent && !gate_held) {
                                             active_retry = true;
-                                            include(now.saturating_add(ACTIVE_RETRY_NS));
+                                            if c.pace_wake_ns != 0 && c.outage.since_ns.is_none() {
+                                                // Pacing-limited: due when a batch of credit has
+                                                // accrued (ACKs and application work end the wait
+                                                // sooner), and at its own send-side timers.
+                                                include(c.pace_wake_ns.max(now.saturating_add(PACE_MIN_WAIT_NS)));
+                                                include(parked_send_deadline(c, now, &cc));
+                                            } else if active_sending(c, has_unsent && !gate_held) {
+                                                include(now.saturating_add(ACTIVE_RETRY_NS));
+                                            }
+                                            // Only ACK feedback pending: due at its ACK timer
+                                            // (included below) or the next datagram, no poll.
+                                            rx_hold_cap = rx_hold_cap.min(c.pace_quantum_ns());
                                         } else {
                                             // Nothing to send now: served at its own
                                             // deadlines, not on every pass.
@@ -14069,19 +14217,26 @@ pub(crate) fn new_reference_pump_with_options(
                             std::time::Instant::now()
                                 + std::time::Duration::from_nanos(deadline.saturating_sub(now)),
                         );
+                        // Receive moderation: a steady stream is drained in batches.
+                        let hold_ns = rx_moderation.hold_ns(now, rx_hold_cap).min(deadline.saturating_sub(now));
                         if active_retry {
+                            let wait_start = std::time::Instant::now();
                             active_wait = Some(
-                                std::time::Instant::now()
-                                    + std::time::Duration::from_nanos(ACTIVE_RETRY_NS),
+                                wait_start + std::time::Duration::from_nanos(deadline.saturating_sub(now)),
                             );
+                            rx_hold = (hold_ns > 0)
+                                .then(|| wait_start + std::time::Duration::from_nanos(hold_ns));
                             wake_hint = active_wait;
                         } else if !thread_inner.has_request() {
-                            thread_inner.wake.wait(
+                            thread_stats.waits += 1;
+                            let wait_ns = if hold_ns > 0 { hold_ns } else { deadline.saturating_sub(now) };
+                            thread_inner.wake.wait_for(
                                 socket,
-                                std::time::Duration::from_nanos(deadline.saturating_sub(now)).min(
+                                std::time::Duration::from_nanos(wait_ns).min(
                                     caller_deadline
                                         .saturating_duration_since(std::time::Instant::now()),
                                 ),
+                                hold_ns == 0,
                             );
                         }
                     }

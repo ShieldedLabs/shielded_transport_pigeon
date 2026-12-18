@@ -1133,8 +1133,10 @@ pub(super) mod ack_capacity {
 pub(super) mod local_service {
     //! Scheduling evidence from forfeited eligible pacing time. Never changes pacing.
     use crate::stp::*;
-    /// A pass is late only beyond the active-retry sleep it was scheduled with.
-    pub(in crate::stp) const SERVICE_LATE_GRACE_NS: u64 = ACTIVE_RETRY_NS;
+    /// A pass is late only beyond the wake slack the pacer keeps credit for (which
+    /// also covers the active-retry poll).
+    pub(in crate::stp) const SERVICE_LATE_GRACE_NS: u64 = crate::startup::PACE_WAKE_SLACK_NS;
+    const _: () = assert!(SERVICE_LATE_GRACE_NS >= ACTIVE_RETRY_NS);
     pub const LOCAL_SERVICE_LATE_CALL: u64 = 4;
     pub const LOCAL_SERVICE_WORK: u64 = 1;
     #[derive(Debug, Default)]
@@ -1201,7 +1203,7 @@ pub(super) mod local_service {
     /// In particular, a healthy frame-sized batch below its cap forfeits nothing.
     fn clipped_ns(state: &ConnectionStateConnected, now: u64) -> u64 {
         // Real startup/epoch resets retire the obligation; ordinary plans are
-        // created only with application backlog, so the existing cap is four.
+        // created only with application backlog, so the cap is the backlogged one.
         let s = &state.startup;
         let rate = state.stats.cc_rate_upps;
         if rate == 0 { return 0; }
@@ -1210,7 +1212,7 @@ pub(super) mod local_service {
         let earned = rate_mul_div(rate.saturating_mul(charge), elapsed, 1_000_000_000);
         let payment = s.pacing.debt.min(earned / 2);
         let raw = s.pacing.credit.saturating_add(earned - payment);
-        let cap = charge * 1_000_000 * 4;
+        let cap = crate::startup::BytePacing::cap(rate, state.current_tu, state.pace_quantum_ns());
         rate_mul_div(raw.saturating_sub(cap), 1_000_000_000, rate.saturating_mul(charge).max(1))
     }
     fn excluded(state: &ConnectionStateConnected, now: u64, call: u64, entered: u64) -> (u64, u64) {
@@ -1327,7 +1329,8 @@ pub(super) mod rate_cap {
     const OUT_WINDOW_NS: u64 = 100_000_000;
 
     /// Receive-side meter. Credit refills at `pps` up to `max(pps / 10, 4)` packets
-    /// (100 ms of the cap, at least the sender's four-packet catch-up burst): the
+    /// (100 ms of the cap, at least the sender's four-packet minimum credit cap; its
+    /// backlogged burst, a pacing batch plus wake slack, is about 2 ms of rate): the
     /// cap is on the average over that time, so a sender or receiver that stalls
     /// for tens of milliseconds and then catches up is not marked below the cap.
     /// A shorter credit caps the instantaneous rate instead and holds such a peer
@@ -1837,6 +1840,24 @@ pub(crate) mod startup {
         }
     }
 
+    /// Upper bound of the pacing quantum: credit for this much time at the pacing rate is
+    /// released as one batch (one pump wake). Tuned by measurement (PACEWAKE).
+    pub(crate) const PACE_QUANTUM_NS: u64 = 1_000_000;
+    /// Lower bound of the quantum: the pump's shortest timed pacing wait.
+    pub(crate) const PACE_QUANTUM_MIN_NS: u64 = 250_000;
+    /// A batch never exceeds this many network bytes (or one packet, if larger).
+    pub(crate) const PACE_MAX_BATCH_BYTES: u64 = 64 * 1024;
+    /// Credit beyond the batch the pacer keeps for a late pump wake. Credit past it is
+    /// forfeited (and local service may count it as local time).
+    pub(crate) const PACE_WAKE_SLACK_NS: u64 = 1_000_000;
+    /// Pacing quantum: at most an eighth of the path's base RTT, within the bounds above.
+    pub(crate) fn pace_quantum_ns(base_rtt_ns: u64) -> u64 {
+        if base_rtt_ns == 0 {
+            return PACE_QUANTUM_NS;
+        }
+        (base_rtt_ns / 8).clamp(PACE_QUANTUM_MIN_NS, PACE_QUANTUM_NS)
+    }
+
     /// Micro-network-byte credit/debt. Ordinary DATA is padded to the current TU
     /// and reserves it in full. Maintenance is live outside pacing, with bounded debt.
     #[derive(Debug, Default)]
@@ -1853,7 +1874,23 @@ pub(crate) mod startup {
             self.credit = 0;
             self.last_ns = now; // Never forgive an already incurred obligation.
         }
-        pub fn grant(&mut self, rate: u64, tu: u64, now: u64, idle: bool) -> u64 {
+        /// Credit (micro network bytes) one batch releases: a quantum at `rate`, at least
+        /// one packet, at most PACE_MAX_BATCH_BYTES.
+        pub fn batch(rate: u64, tu: u64, quantum_ns: u64) -> u64 {
+            let charge = network_charge(tu) * 1_000_000;
+            mul_div(rate * network_charge(tu), quantum_ns, 1_000_000_000)
+                .min(PACE_MAX_BATCH_BYTES * 1_000_000)
+                .max(charge)
+        }
+        /// Credit cap while backlogged: a batch plus the wake slack at `rate`, and never
+        /// below four packets.
+        pub fn cap(rate: u64, tu: u64, quantum_ns: u64) -> u64 {
+            let charge = network_charge(tu) * 1_000_000;
+            Self::batch(rate, tu, quantum_ns)
+                .saturating_add(mul_div(rate * network_charge(tu), PACE_WAKE_SLACK_NS, 1_000_000_000))
+                .max(4 * charge)
+        }
+        pub fn grant(&mut self, rate: u64, tu: u64, now: u64, idle: bool, quantum_ns: u64) -> u64 {
             let charge = network_charge(tu) * 1_000_000;
             let elapsed = now.saturating_sub(self.last_ns);
             self.last_ns = now;
@@ -1863,9 +1900,19 @@ pub(crate) mod startup {
             self.credit = self.credit.saturating_add(earned - payment).min(if idle {
                 charge
             } else {
-                4 * charge
+                Self::cap(rate, tu, quantum_ns)
             });
             self.startup_packets + self.credit / charge
+        }
+        /// Time from the last grant until credit reaches one batch (debt takes half of
+        /// what is earned while it lasts). Zero if a batch is already there.
+        pub fn batch_wait_ns(&self, rate: u64, tu: u64, quantum_ns: u64) -> u64 {
+            let need = Self::batch(rate, tu, quantum_ns).saturating_sub(self.credit);
+            if need == 0 {
+                return 0;
+            }
+            let earn = need + self.debt.min(need);
+            mul_div(earn, 1_000_000_000, (rate * network_charge(tu)).max(1)) + 1
         }
         pub fn ready(&self, tu: u64) -> bool {
             self.startup_packets != 0 || self.credit >= network_charge(tu) * 1_000_000

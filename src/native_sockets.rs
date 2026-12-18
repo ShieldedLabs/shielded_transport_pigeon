@@ -30,7 +30,24 @@ pub(crate) struct NetworkWake {
     fd: sys::c_int,
     #[cfg(cosmo)]
     tx: sys::c_int,
+    /// kqueue with the pump socket (EVFILT_READ, added on each wait: the socket can be
+    /// replaced) and an EVFILT_USER event that `notify` triggers.
+    #[cfg(target_os = "macos")]
+    kq: sys::c_int,
     pending: std::sync::atomic::AtomicBool,
+}
+#[cfg(target_os = "macos")]
+const WAKE_USER_IDENT: usize = 1;
+#[cfg(target_os = "macos")]
+fn wake_user_event(flags: u16, fflags: u32) -> sys::kevent {
+    sys::kevent {
+        ident: WAKE_USER_IDENT,
+        filter: sys::EVFILT_USER,
+        flags,
+        fflags,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    }
 }
 impl NetworkWake {
     pub(crate) fn new() -> std::io::Result<Self> {
@@ -58,7 +75,25 @@ impl NetworkWake {
                 pending: std::sync::atomic::AtomicBool::new(false),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let kq = unsafe { sys::kqueue() };
+            if kq < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            unsafe { sys::fcntl(kq, sys::F_SETFD, sys::FD_CLOEXEC) };
+            let add = wake_user_event(sys::EV_ADD | sys::EV_CLEAR, 0);
+            if unsafe { sys::kevent(kq, &add, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+                let e = std::io::Error::last_os_error();
+                unsafe { sys::close(kq) };
+                return Err(e);
+            }
+            Ok(Self {
+                kq,
+                pending: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             Ok(Self {
                 pending: std::sync::atomic::AtomicBool::new(false),
@@ -79,11 +114,26 @@ impl NetworkWake {
             let one = 1u8;
             sys::write(self.tx, &one as *const u8 as *const sys::c_void, 1);
         }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let trigger = wake_user_event(0, sys::NOTE_TRIGGER);
+            sys::kevent(self.kq, &trigger, 1, std::ptr::null_mut(), 0, std::ptr::null());
+        }
     }
     pub(crate) fn wait(&self, socket: SockHandle, timeout: std::time::Duration) {
+        self.wait_for(socket, timeout, true);
+    }
+    /// Like `wait`, but with `readable` false a readable socket does not end it: receive
+    /// moderation lets a batch of datagrams queue in the kernel and drains them in one pass.
+    pub(crate) fn wait_for(&self, socket: SockHandle, timeout: std::time::Duration, readable: bool) {
         #[cfg(target_os = "linux")]
-        socket.wait_readable(self.fd, timeout);
-        #[cfg(not(target_os = "linux"))]
+        socket.wait_readable(self.fd, timeout, readable);
+        #[cfg(target_os = "macos")]
+        socket.wait_readable(self.kq, timeout, readable);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = readable;
+        // No readiness wait here (Windows, other Unix): poll at most every 150 us.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = socket;
             std::thread::park_timeout(timeout.min(std::time::Duration::from_micros(150)));
@@ -101,6 +151,10 @@ impl Drop for NetworkWake {
         #[cfg(cosmo)]
         unsafe {
             sys::close(self.tx);
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            sys::close(self.kq);
         }
     }
 }
@@ -353,10 +407,12 @@ mod linux {
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     pub struct SockHandle(sys::c_int, Option<Ipv6Addr>);
     impl SockHandle {
-        pub(crate) fn wait_readable(self, wake: sys::c_int, timeout: std::time::Duration) {
+        /// `readable` false: only the wake fd or the timeout end the wait (receive moderation).
+        pub(crate) fn wait_readable(self, wake: sys::c_int, timeout: std::time::Duration, readable: bool) {
             let mut fds = [
                 sys::pollfd {
-                    fd: self.0,
+                    // ppoll ignores a negative descriptor.
+                    fd: if readable { self.0 } else { -1 },
                     events: sys::POLLIN,
                     revents: 0,
                 },
@@ -1489,6 +1545,29 @@ mod macos {
                 sys::close(self.0);
             }
         }
+        /// Blocks until this socket is readable, the wake event fires or `timeout` passes.
+        /// The socket is (re-)added on every call: closing a socket drops its kqueue
+        /// registration, and a replacement can reuse the descriptor number.
+        /// `readable` false keeps the socket registered but disabled, so only the wake event or the
+        /// timeout end the wait (receive moderation); the next readable wait enables it again.
+        pub(crate) fn wait_readable(self, kq: sys::c_int, timeout: std::time::Duration, readable: bool) {
+            let add = sys::kevent {
+                ident: self.0 as usize,
+                filter: sys::EVFILT_READ,
+                flags: sys::EV_ADD | if readable { sys::EV_ENABLE } else { sys::EV_DISABLE },
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let ts = sys::timespec {
+                tv_sec: timeout.as_secs() as i64,
+                tv_nsec: timeout.subsec_nanos() as i64,
+            };
+            let mut out = [add; 2];
+            unsafe {
+                sys::kevent(kq, &add, 1, out.as_mut_ptr(), 2, &ts);
+            }
+        }
     }
     /// Whether `udp_send_from` sends from the requested source.
     pub(crate) fn udp_pins_source(_socket: SockHandle) -> bool {
@@ -2444,7 +2523,42 @@ pub(crate) mod platform {
             pub fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
             pub fn mach_absolute_time() -> u64;
             pub fn mach_timebase_info(info: *mut mach_timebase_info) -> c_int;
+            pub fn kqueue() -> c_int;
+            pub fn kevent(
+                kq: c_int,
+                changes: *const kevent,
+                nchanges: c_int,
+                events: *mut kevent,
+                nevents: c_int,
+                timeout: *const timespec,
+            ) -> c_int;
         }
+        /// `struct kevent` (sys/event.h).
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug)]
+        pub struct kevent {
+            pub ident: usize,
+            pub filter: i16,
+            pub flags: u16,
+            pub fflags: u32,
+            pub data: isize,
+            pub udata: *mut c_void,
+        }
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug)]
+        pub struct timespec {
+            pub tv_sec: i64,
+            pub tv_nsec: i64,
+        }
+        pub const EVFILT_READ: i16 = -1;
+        pub const EVFILT_USER: i16 = -10;
+        pub const EV_ADD: u16 = 0x1;
+        pub const EV_ENABLE: u16 = 0x4;
+        pub const EV_DISABLE: u16 = 0x8;
+        pub const EV_CLEAR: u16 = 0x20;
+        pub const NOTE_TRIGGER: u32 = 0x0100_0000;
+        pub const F_SETFD: c_int = 2;
+        pub const FD_CLOEXEC: c_int = 1;
         #[inline]
         pub const fn CMSG_ALIGN(len: usize) -> usize {
             (len + 3) & !3
