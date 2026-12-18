@@ -1068,6 +1068,10 @@ fn part1(rec: &mut Rec, reps: usize, sizes: &[usize]) {
     for r in 0..reps {
         let order: [&'static str; 2] = if r % 2 == 0 { ["ik", "pq"] } else { ["pq", "ik"] };
         for magic in order {
+            // WH3_MAGIC=pq|ik: run only that magic.
+            if std::env::var("WH3_MAGIC").is_ok_and(|m| m != magic) {
+                continue;
+            }
             let mut run = Run::start(magic, None);
             run.warmup();
             let st = run.tx.stats();
