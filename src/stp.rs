@@ -12159,14 +12159,12 @@ pub(crate) fn new_reference_pump_with_options(
                                             // PQ risk anchor ratchet (PROTOCOL.md, "Design loss and risk").
                                             let limited = std::mem::take(&mut state.risk_window_limited);
                                             state.note_risk_limited(active);
-                                            if state.magic1 == CONNECT_MAGIC1_PQ3 {
-                                                crate::target_validation::risk_delivery(
-                                                    &state.target_state,
-                                                    span,
-                                                    rate,
-                                                    limited,
-                                                );
-                                            }
+                                            crate::target_validation::risk_delivery(
+                                                &state.target_state,
+                                                span,
+                                                rate,
+                                                limited,
+                                            );
                                         }
                                         state.startup_delivered(timestamp_ns, delivered_network_bytes);
                                         state.loss_undo_check(timestamp_ns, &cc);
@@ -13852,20 +13850,16 @@ pub(crate) fn new_reference_pump_with_options(
                                     } else {
                                         let rate = allowed_bandwidth_upps
                                             .min(state.gate.plan_upps.unwrap_or(u64::MAX));
-                                        // PQ: headroom the sender never uses is not probing; the risk ratio
-                                        // reads the rate it actually sends at. Backlogged: the measured send
-                                        // rate. Not backlogged: the recent send rate here, plus each new root's
-                                        // own packets at its admission (`root_send_rate`).
-                                        if state.magic1 == CONNECT_MAGIC1_PQ3 {
-                                            match state.risk_send.rate(current_time_now_ns) {
-                                                Some(sent) => (rate.min(sent), None),
-                                                None => {
-                                                    let recent = state.risk_send.recent(current_time_now_ns).min(rate);
-                                                    (recent, Some((recent, rate, state.risk_send.tail(current_time_now_ns))))
-                                                }
+                                        // Headroom the sender never uses is not probing; the risk ratio reads
+                                        // the rate it actually sends at. Backlogged: the measured send rate.
+                                        // Not backlogged: the recent send rate here, plus each new root's own
+                                        // packets at its admission (`root_send_rate`). Both handshakes.
+                                        match state.risk_send.rate(current_time_now_ns) {
+                                            Some(sent) => (rate.min(sent), None),
+                                            None => {
+                                                let recent = state.risk_send.recent(current_time_now_ns).min(rate);
+                                                (recent, Some((recent, rate, state.risk_send.tail(current_time_now_ns))))
                                             }
-                                        } else {
-                                            (rate, None)
                                         }
                                     };
                                     crate::target_validation::risk_rate(
@@ -13878,7 +13872,6 @@ pub(crate) fn new_reference_pump_with_options(
                                         } else {
                                             state.RTT_mean as u64 * 100_000
                                         },
-                                        state.magic1 == CONNECT_MAGIC1_PQ3,
                                         risk_app,
                                     );
                                     let allowed_packets_in_flight = state
