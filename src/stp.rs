@@ -4405,11 +4405,16 @@ impl UnreliableSendBuffer {
                 Some(b) => b.lock().unwrap().root.clone(),
                 None => self.budget_root.clone().unwrap(),
             };
-            let (draw, risk) = {
+            let (draw, mut risk) = {
                 let root = root.lock().unwrap();
                 (root.target_draw, root.target_risk)
             };
             let (unit_offset, unit_len) = (segment.map_or(0, |s| s.offset), message.len() as u32);
+            // IK: each later segment of a long root plans at the p of its own start, so a startup
+            // overshoot at the root's admission does not set p for the whole message.
+            if !self.pq && restart_budget.is_none() && unit_offset > 0 {
+                risk = crate::target_validation::risk_admission(&self.target_state, root_packets);
+            }
             let plans = (0..layout.groups)
                 .map(|g| {
                     crate::target_validation::plan_at_unit_admission(
