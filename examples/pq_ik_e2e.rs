@@ -302,6 +302,19 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
                     p.thread_stats.loop_iterations,
                     p.thread_stats.fec_decode_max_slice_ns,
                     p.thread_stats.waits
+                ) + &format!(
+                    " retain_peak_bytes={} retain_stalled={} retain_resends={} retain_topups={} retain_units={} \
+                     retain_plain={} retain_unconfirmed={} retain_unretained={} retain_stall_ns={} retain_timed_out={}",
+                    s.startup_retain.peak_bytes,
+                    s.startup_retain.stalled as u64,
+                    s.startup_retain.plain_resends,
+                    s.startup_retain.topup_rounds,
+                    s.startup_retain.fec_units,
+                    s.startup_retain.plain_messages,
+                    s.startup_retain.released_unconfirmed,
+                    s.startup_retain.unretained,
+                    s.startup_retain.stall_ns,
+                    s.startup_retain.timed_out as u64
                 );
             }
             ep.request_protocol_stats();

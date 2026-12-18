@@ -17084,6 +17084,314 @@ mod tests {
         );
         assert_eq!(picks.iter().sum::<u32>(), 60, "the lost unit still gets its repairs");
     }
+    // ---- Startup retention (PROTOCOL.md, "Startup retention") ----
+
+    fn packet_tag(q: &UnreliableSendBuffer, seq: u64) -> u128 {
+        q.fec_packet_tags
+            .as_ref()
+            .map_or(0, |tags| tags.get((seq % PACKETS_WAITING_ACK_CAPACITY) as usize))
+    }
+    /// Emits datagrams of one fragment each from `first` on while `more` accepts the fragment's
+    /// message identity; returns (packet number, tag) of each and the next packet number.
+    fn emit_while(
+        q: &mut UnreliableSendBuffer,
+        first: u64,
+        mut more: impl FnMut(u64) -> bool,
+    ) -> (Vec<(u64, u128)>, u64) {
+        let mut sent = Vec::new();
+        let mut seq = first;
+        loop {
+            q.fec_encode_service(crate::wirehair::EncodeBudget::steps(u64::MAX));
+            q.fec_prepare_packet(seq);
+            let package = match q.next_fragment(1200, 1200) {
+                Some(UnreliableFragment::Fec { package_id, .. }) => package_id,
+                Some(UnreliableFragment::Plain { package_id, .. }) => package_id,
+                None => break,
+            };
+            let tag = packet_tag(q, seq);
+            if tag != 0 {
+                q.p4_tag_committed(seq, tag, q.p4_now_ns);
+            }
+            sent.push((seq, tag));
+            seq += 1;
+            if !more(package) {
+                break;
+            }
+        }
+        q.fec_prepare_packet(seq);
+        (sent, seq)
+    }
+    fn startup_queue() -> UnreliableSendBuffer {
+        let mut q = UnreliableSendBuffer::new(1_000_000, 64 << 20, 64 << 20);
+        q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+        q.startup_retain = true;
+        q
+    }
+
+    /// A single-datagram message sent in startup whose datagram is declared lost is resent whole
+    /// ahead of newer messages; an acknowledgment releases the plaintext and its quota.
+    #[test]
+    fn startup_retention_resends_a_lost_single_datagram_message_first() {
+        let mut q = startup_queue();
+        let msgs: Vec<Vec<u8>> = (0..4).map(|i| test_message(900, i)).collect();
+        assert!(q.submit_messages(msgs[..3].to_vec()).is_empty());
+        let (sent, seq) = emit_while(&mut q, 0, |_| true);
+        assert_eq!(sent.len(), 3, "one whole message per datagram");
+        assert_eq!(q.plain_retained.len(), 3);
+        assert_eq!(q.retention_quota.used(), 2700);
+        assert!(!q.startup_work());
+        // B is acknowledged, A is declared lost; then a newer message D is accepted.
+        q.p4_tag_acked(sent[1].0, sent[1].1);
+        q.fec_on_packet_finalized(sent[1].0, false);
+        q.fec_on_packet_finalized(sent[0].0, true);
+        assert_eq!(q.plain_retained.len(), 2);
+        assert!(q.startup_work(), "the resend is due");
+        assert!(q.has_unsent_data());
+        assert!(q.submit_messages(vec![msgs[3].clone()]).is_empty());
+        q.fec_prepare_packet(seq);
+        let Some(UnreliableFragment::Plain {
+            is_fin: true,
+            offset: 0,
+            data,
+            ..
+        }) = q.next_fragment(1200, 1200)
+        else {
+            panic!("the lost message is resent whole first");
+        };
+        assert_eq!(data, &msgs[0][..], "A goes before D");
+        let resend = (seq, packet_tag(&q, seq));
+        assert_eq!(resend.1 >> 64, sent[0].1 >> 64, "same message, new datagram");
+        assert_eq!(q.startup_info.plain_resends, 1);
+        assert!(!q.startup_work());
+        q.fec_prepare_packet(seq + 1);
+        let Some(UnreliableFragment::Plain { data, .. }) = q.next_fragment(1200, 1200) else {
+            panic!("the new message follows");
+        };
+        assert_eq!(data, &msgs[3][..]);
+        let d = (seq + 1, packet_tag(&q, seq + 1));
+        q.fec_prepare_packet(seq + 2);
+        assert!(q.next_fragment(1200, 1200).is_none());
+        // The resend, C and D are acknowledged: nothing stays retained.
+        for (seq, tag) in [resend, sent[2], d] {
+            q.p4_tag_acked(seq, tag);
+            q.fec_on_packet_finalized(seq, false);
+        }
+        assert!(q.plain_retained.is_empty());
+        assert_eq!(q.retention_quota.used(), 0);
+        assert_eq!(q.startup_info.plain_messages, 4);
+        assert_eq!(q.startup_info.released_unconfirmed, 0);
+        assert!(!q.has_unsent_data());
+    }
+
+    /// A late acknowledgment of the datagram declared lost cancels the queued resend.
+    #[test]
+    fn startup_retention_drops_a_resend_when_the_lost_datagram_is_acknowledged() {
+        let mut q = startup_queue();
+        assert!(q.submit_messages(vec![test_message(900, 1), test_message(900, 2)]).is_empty());
+        let (sent, _) = emit_while(&mut q, 0, |_| true);
+        assert!(q.next_fragment(1200, 1200).is_none());
+        q.fec_on_packet_finalized(sent[0].0, true);
+        assert!(q.startup_work());
+        q.p4_lost_acked(sent[0].0);
+        assert!(!q.startup_work());
+        assert_eq!(q.plain_retained.len(), 1);
+        assert!(q.next_fragment(1200, 1200).is_none());
+    }
+
+    /// Without startup retention a single-datagram message is sent once and nothing is kept.
+    #[test]
+    fn single_datagram_messages_are_not_kept_outside_startup() {
+        let mut q = startup_queue();
+        q.startup_retain = false;
+        assert!(q.submit_messages(vec![test_message(900, 1), test_message(900, 2)]).is_empty());
+        let (sent, _) = emit_while(&mut q, 0, |_| true);
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|&(_, tag)| tag == 0), "untagged datagrams");
+        assert!(q.plain_retained.is_empty());
+        assert_eq!(q.retention_quota.used(), 0);
+        assert!(q.next_fragment(1200, 1200).is_none());
+    }
+
+    /// Sends one 64 KiB unit and then a newer one up to its first symbol. Returns the queue, the
+    /// first unit's identity, its (packet, tag) list and the next packet number.
+    fn unit_then_newer(retain: bool) -> (UnreliableSendBuffer, u64, Vec<(u64, u128)>, u64) {
+        let mut q = startup_queue();
+        q.startup_retain = retain;
+        assert!(q.submit_messages(vec![test_message(64 << 10, 5)]).is_empty());
+        let mut first = None;
+        let (mut sent, seq) = emit_while(&mut q, 0, |package| {
+            first.get_or_insert(package);
+            true
+        });
+        let first = first.unwrap();
+        assert!(sent.iter().all(|&(_, tag)| tag >> 64 == first as u128));
+        assert!(q.submit_messages(vec![test_message(64 << 10, 6)]).is_empty());
+        let (newer, seq) = emit_while(&mut q, seq, |package| package == first);
+        let (last, rest) = newer.split_last().unwrap();
+        assert_ne!(last.1 >> 64, first as u128, "the newer message started");
+        sent.extend_from_slice(rest);
+        (q, first, sent, seq)
+    }
+
+    /// Rule (b) passes over a unit sent in startup: it stays retained after a newer message is
+    /// accepted, a loss it cannot cover is repaired ahead of the newer message, and k + 2
+    /// receipts forget it.
+    #[test]
+    fn startup_retention_keeps_a_unit_past_a_newer_message_and_repairs_it_first() {
+        let (mut q, first, sent, seq) = unit_then_newer(true);
+        let r = q.fec_retained.get(&first).expect("kept past the newer message");
+        assert!(r.slot.detached());
+        assert_eq!(q.p4_forgets[P4Forget::Newer as usize], 0);
+        assert_eq!(q.retention_quota.used(), 2 * (64 << 10));
+        let k = r.slot.k;
+        // Enough symbols are declared lost to leave it 5 short of k + 2 receipts; the rest are
+        // acknowledged.
+        let lost = sent.len() + 5 - (k as usize + 2);
+        assert!(lost < sent.len());
+        for (i, &(seq, tag)) in sent.iter().enumerate() {
+            if i >= lost {
+                q.p4_tag_acked(seq, tag);
+            }
+            q.fec_on_packet_finalized(seq, i < lost);
+        }
+        assert!(q.fec_retained.contains_key(&first), "kept until its deficit is repaired");
+        assert!(q.startup_work(), "the deficit was planned");
+        // The top-up repairs preempt the newer message.
+        let (repairs, _) = emit_while(&mut q, seq, |package| package == first);
+        let (last, repairs) = repairs.split_last().unwrap();
+        assert_ne!(last.1 >> 64, first as u128);
+        assert!(!repairs.is_empty());
+        assert!(repairs.iter().all(|&(_, tag)| tag >> 64 == first as u128));
+        assert!(repairs.len() >= 5, "at least the deficit");
+        for (i, &(seq, tag)) in repairs.iter().enumerate() {
+            assert!(q.fec_retained.contains_key(&first), "short of k + 2 after {i} repairs");
+            q.p4_tag_acked(seq, tag);
+            q.fec_on_packet_finalized(seq, false);
+            if i == 4 {
+                break;
+            }
+        }
+        assert!(!q.fec_retained.contains_key(&first), "delivered: forgotten");
+        assert_eq!(q.p4_forgets[P4Forget::Delivered as usize], 1);
+        assert_eq!(q.retention_quota.used(), 64 << 10, "only the newer unit holds quota");
+        assert_eq!(q.startup_info.released_unconfirmed, 0);
+    }
+
+    /// Outside startup rule (b) is unchanged: the newer message forgets the older unit.
+    #[test]
+    fn a_newer_message_still_forgets_a_unit_outside_startup() {
+        let (q, first, _, _) = unit_then_newer(false);
+        assert!(!q.fec_retained.contains_key(&first));
+        assert_eq!(q.p4_forgets[P4Forget::Newer as usize], 1);
+        assert_eq!(q.retention_quota.used(), 0);
+        assert_eq!(q.startup_info, StartupRetainInfo::default());
+    }
+
+    /// A retained unit whose symbols were all resolved without k + 2 receipts and whose top-up
+    /// rounds are spent is released under the forget cap, counted as unconfirmed.
+    #[test]
+    fn startup_retention_releases_a_unit_under_the_forget_cap() {
+        let (mut q, first, sent, _) = unit_then_newer(true);
+        for &(seq, _) in &sent {
+            q.fec_on_packet_finalized(seq, true);
+        }
+        assert!(q.fec_retained.contains_key(&first));
+        // Its latest accepted send plus the hold passes with the repairs never sent.
+        let expires = q.fec_retained[&first].slot.p4_expires_ns;
+        assert_ne!(expires, u64::MAX);
+        q.p4_outage = true;
+        q.p4_forget_expired(expires);
+        assert!(!q.fec_retained.contains_key(&first));
+        assert_eq!(q.p4_forgets[P4Forget::Cap as usize], 1);
+        assert_eq!(q.startup_info.released_unconfirmed, 1);
+    }
+
+    /// With no room in the retention quota a new message waits: the queue reports no unsent
+    /// data (application-limited), latches `stalled`, and resumes when a confirmation frees room.
+    #[test]
+    fn startup_retention_stalls_new_sending_when_the_quota_is_full() {
+        let mut q = startup_queue();
+        q.retention_quota = std::sync::Arc::new(RetentionQuota {
+            byte_limit: 2000,
+            slot_limit: 4096,
+            used: std::sync::Mutex::new((0, 0)),
+        });
+        assert!(q.submit_messages((0..3).map(|i| test_message(900, i)).collect()).is_empty());
+        let (sent, seq) = emit_while(&mut q, 0, |_| true);
+        assert_eq!(sent.len(), 2, "the third message waits for room");
+        assert!(q.startup_info.stalled);
+        assert!(q.startup_blocked());
+        assert!(!q.has_unsent_data(), "a held-back message is not unsent data");
+        assert_eq!(q.message_queue.len(), 1);
+        q.p4_tag_acked(sent[0].0, sent[0].1);
+        q.fec_on_packet_finalized(sent[0].0, false);
+        assert!(!q.startup_blocked());
+        assert!(q.has_unsent_data());
+        let (sent, _) = emit_while(&mut q, seq, |_| true);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(q.plain_retained.len(), 2);
+        assert!(q.startup_info.stalled, "sticky");
+        assert_eq!(q.startup_info.unretained, 0);
+    }
+
+    /// A message no empty quota could hold is sent unretained instead of waiting forever.
+    #[test]
+    fn startup_retention_does_not_wait_for_a_message_larger_than_the_quota() {
+        let mut q = startup_queue();
+        q.retention_quota = std::sync::Arc::new(RetentionQuota {
+            byte_limit: 500,
+            slot_limit: 4096,
+            used: std::sync::Mutex::new((0, 0)),
+        });
+        assert!(q.submit_messages(vec![test_message(900, 1)]).is_empty());
+        let (sent, _) = emit_while(&mut q, 0, |_| true);
+        assert_eq!(sent.len(), 1);
+        assert!(q.plain_retained.is_empty());
+        assert!(!q.startup_info.stalled);
+        assert_eq!(q.startup_info.unretained, 1);
+    }
+
+    /// New retention ends with startup and never re-arms; a stalled sender stops retaining after
+    /// the stall time limit, which also wakes the send path.
+    #[test]
+    fn startup_retention_ends_with_startup_or_the_stall_limit() {
+        let mut s = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+        s.set_startup_retain(true);
+        s.startup_service(1_000, true);
+        assert!(s.queues.iter().all(|q| q.startup_retain));
+        s.startup_service(2_000, false);
+        assert!(s.queues.iter().all(|q| !q.startup_retain));
+        s.startup_service(3_000, true);
+        assert!(s.queues.iter().all(|q| !q.startup_retain), "never re-armed");
+        assert!(!s.startup_retain_info().timed_out);
+
+        let mut s = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+        s.set_startup_retain(true);
+        s.startup_service(1_000, true);
+        assert_eq!(s.startup_stall_deadline(), u64::MAX);
+        // Queue 1 waits for more room than its quota has free.
+        let lease = s.queues[1].retention_quota.acquire(20 << 20).unwrap();
+        s.queues[1].startup_stall(StartupBlock {
+            bytes: 20 << 20,
+            ..Default::default()
+        });
+        assert!(s.queues[1].startup_blocked());
+        s.startup_service(2_000, true);
+        assert_eq!(s.startup_stall_deadline(), 2_000 + STARTUP_RETAIN_STALL_LIMIT_NS);
+        assert_eq!(s.p4_forget_deadline(), 2_000 + STARTUP_RETAIN_STALL_LIMIT_NS);
+        s.startup_service(2_000 + STARTUP_RETAIN_STALL_LIMIT_NS / 2, true);
+        assert!(s.queues[0].startup_retain);
+        assert_eq!(s.startup_stall_deadline(), 2_000 + STARTUP_RETAIN_STALL_LIMIT_NS);
+        s.startup_service(2_000 + STARTUP_RETAIN_STALL_LIMIT_NS, true);
+        assert!(s.queues.iter().all(|q| !q.startup_retain));
+        let info = s.startup_retain_info();
+        assert!(info.timed_out && info.stalled);
+        assert_eq!(info.stall_ns, STARTUP_RETAIN_STALL_LIMIT_NS);
+        assert_eq!(info.peak_bytes, 20 << 20);
+        assert_eq!(s.startup_stall_deadline(), u64::MAX);
+        drop(lease);
+    }
+
     // ---- Idle incomplete units are retired for room, not by a fixed idle clock ----
     const SEC: u64 = 1_000_000_000;
     fn feed_unit(
