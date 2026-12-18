@@ -5,6 +5,11 @@
 //!   cargo run --release --example pq_ik_e2e -- [--part 1,2,3] [--reps N] [--sizes 100,1K,..,100M]
 //!       [--out FILE.csv] [--profile DIR --profile-size 16M --profile-secs 8]
 //!       [--part 5 --sizes5 20K,64k,1M]  (first message on a fresh connection; WH3_MAGIC=pq|ik runs one magic)
+//!       [--part 6 --sizes6 1000,4K,20K,100K --rates6 100,20 --secs6 3]  (startup message loss repro: from a cold
+//!       connection, back-to-back messages on one queue through a 1 BDP drop-tail bottleneck, 50 ms RTT, no random
+//!       loss; prints per run sent/delivered/LOST/B/B/latency and the lost id runs placed against the startup-exit
+//!       drop burst, then `RESULT part6 ...: PASS|FAIL`; exits 1 when any message was lost or delivered twice.
+//!       STP_STARTUP_RETAIN=1 only relabels the runs `retain`, for a branch that reads that variable)
 //!
 //! Three processes: this coordinator, a receiver child and a sender child (the same binary, `child rx|tx`), so
 //! getrusage of each child is the CPU of one side only (pump thread, FEC decode workers, its own main thread)
@@ -455,6 +460,28 @@ fn child_tx(magic: &str, port: u16, to: u16, first: Option<usize>) {
                     }
                     say(format!("s {id} {t}"));
                 }
+                Some("stream") => {
+                    // stream LEN SECS FIRST_ID PATH [MAX_BYTES]: submit LEN-byte messages back to back on queue 0 for
+                    // SECS (at most MAX_BYTES in total), writing "id submit_ns" per accepted message to PATH; then print `streamed N`.
+                    let (len, secs, first): (usize, f64, u64) =
+                        (w[1].parse().unwrap(), w[2].parse().unwrap(), w[3].parse().unwrap());
+                    let end = now_ns() + (secs * 1e9) as u64;
+                    let max_bytes: u64 = w.get(5).map_or(u64::MAX, |b| b.parse().unwrap());
+                    let mut log = String::new();
+                    let (mut id, mut m) = (first, build(first, len));
+                    while now_ns() < end && (id - first) * (len as u64) < max_bytes {
+                        if ep.try_send(peer, 0, Dscp::BestEffort, &mut m) {
+                            log.push_str(&format!("{id} {}\n", now_ns()));
+                            id += 1;
+                            m = build(id, len);
+                        } else {
+                            while ep.try_recv().is_some() {}
+                            std::thread::yield_now();
+                        }
+                    }
+                    std::fs::write(w[4], log).unwrap();
+                    say(format!("streamed {}", id - first));
+                }
                 Some("cpu") => say(cpu_line(&pump_cpu, sys::thread_cpu_ns())),
                 Some("stats") => say(stats_line(&ep)),
                 Some("quit") | None => {
@@ -618,6 +645,9 @@ struct RelayCounts {
     cross_sent: u64,
     cross_drops: u64,
     max_backlog: usize,
+    /// Monotonic ns of the first and last bottleneck queue drop since the last `take` (part 6).
+    first_drop_ns: u64,
+    last_drop_ns: u64,
 }
 struct Relay {
     stop: Arc<AtomicBool>,
@@ -734,6 +764,10 @@ fn relay_loop(
                 let fin = if cfg.rate_bps > 0.0 {
                     if backlog + wire > cfg.queue_bytes {
                         c.queue_drops += 1;
+                        if c.first_drop_ns == 0 {
+                            c.first_drop_ns = t;
+                        }
+                        c.last_drop_ns = t;
                         continue;
                     }
                     let fin = link_free.max(t) + (wire as f64 * ns_per_byte) as u64;
@@ -1381,6 +1415,159 @@ fn part5(rec: &mut Rec, reps: usize, sizes: &[usize]) {
 /// Part 4: lossless relay (no rate limit, 1 ms one-way delay, no scheduled loss) with the path MTU clamped so the
 /// TU falls to 512 or 175: throughput of back-to-back batches, where pacing (packets) is the limit. PQ symbols at
 /// these TUs travel as piece trains.
+/// Part 6: startup message loss. From a cold connection, stream `len`-byte messages back to back on queue 0 for
+/// `secs` across startup over a `rate` bottleneck with 50 ms RTT and a 1 BDP drop-tail queue, no random loss.
+/// Per run: messages submitted, delivered, lost (never delivered), bytes sent per byte delivered, completion
+/// latency (submit to delivery) p50/p99. `STP_STARTUP_RETAIN` in the environment reaches both children.
+fn part6(rec: &mut Rec, reps: usize, sizes: &[usize], rates: &[f64], secs: f64) -> u64 {
+    let magics: Vec<&'static str> = match std::env::var("WH3_MAGIC").as_deref() {
+        Ok("pq") => vec!["pq"],
+        Ok("ik") => vec!["ik"],
+        _ => vec!["ik", "pq"],
+    };
+    let tag = match std::env::var("STP_STARTUP_RETAIN").as_deref() {
+        Ok("1") => "retain",
+        _ => "base",
+    };
+    let (mut fails, mut total_lost, mut cases) = (0u64, 0u64, 0u64);
+    for &rate in rates {
+        let cond = format!("{}M_{tag}", rate / 1e6);
+        let path = PathCfg { rate_bps: rate, delay_ns: 25_000_000, queue_bytes: (rate / 8.0 * 0.050) as usize, cross: false };
+        for r in 0..reps {
+            for &len in sizes {
+                let n = size_name(len);
+                for k in 0..magics.len() {
+                    let magic = magics[(k + r) % magics.len()];
+                    let mut run = Run::start(magic, Some(path));
+                    run.rx.cmd("log 1");
+                    run.rx.wait("ok", 10.0).expect("log on");
+                    let file = std::env::temp_dir().join(format!("stp_part6_{}_{magic}.txt", std::process::id()));
+                    // The app offers 1.5x what the link carries in `secs`: always backlogged, without a minute-long drain.
+                    let max_bytes = (rate / 8.0 * secs * 1.5) as u64;
+                    run.tx.cmd(&format!("stream {len} {secs} 1 {} {max_bytes}", file.display()));
+                    let sent: u64 = run.tx.wait("streamed", secs + 60.0).expect("streamed")[1].parse().unwrap();
+                    let submits: Vec<(u64, u64)> = std::fs::read_to_string(&file)
+                        .unwrap()
+                        .lines()
+                        .map(|l| {
+                            let mut w = l.split(' ');
+                            (w.next().unwrap().parse().unwrap(), w.next().unwrap().parse().unwrap())
+                        })
+                        .collect();
+                    let _ = std::fs::remove_file(&file);
+                    // Drain: until no delivery for 4 s (bounded).
+                    let mut got: Vec<(u64, u64, u64)> = Vec::new();
+                    let deadline = now_ns() + 120_000_000_000;
+                    let mut quiet = now_ns();
+                    while now_ns() < deadline && now_ns() - quiet < 4_000_000_000 {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let m = run.rx.take_messages();
+                        if !m.is_empty() {
+                            quiet = now_ns();
+                            got.extend(m);
+                        }
+                        if got.len() as u64 >= sent {
+                            break;
+                        }
+                    }
+                    let st = run.tx.stats();
+                    let relay = run.relay.as_ref().unwrap().take();
+                    let mut first_rx: BTreeMap<u64, u64> = BTreeMap::new();
+                    let mut dups = 0u64;
+                    for &(id, _, t) in &got {
+                        if first_rx.insert(id, t).is_some() {
+                            dups += 1;
+                        }
+                    }
+                    let delivered = first_rx.len() as u64;
+                    let mut lat: Vec<f64> = submits
+                        .iter()
+                        .filter_map(|&(id, ts)| first_rx.get(&id).map(|&tr| (tr as f64 - ts as f64) / 1e6))
+                        .collect();
+                    lat.sort_by(f64::total_cmp);
+                    let pct = |p: f64| if lat.is_empty() { f64::NAN } else { lat[((lat.len() - 1) as f64 * p) as usize] };
+                    let lost: Vec<u64> = submits.iter().map(|s| s.0).filter(|id| !first_rx.contains_key(id)).collect();
+                    let bb = st.get("bytes_sent").copied().unwrap_or(0) as f64 / (delivered as f64 * len as f64);
+                    rec.put("6-startup", &cond, &format!("{n}_sent"), magic, sent as f64);
+                    rec.put("6-startup", &cond, &format!("{n}_lost"), magic, lost.len() as f64);
+                    rec.put("6-startup", &cond, &format!("{n}_dup_deliveries"), magic, dups as f64);
+                    rec.put("6-startup", &cond, &format!("{n}_B_per_B"), magic, bb);
+                    rec.put("6-startup", &cond, &format!("{n}_lat_p50_ms"), magic, pct(0.5));
+                    rec.put("6-startup", &cond, &format!("{n}_lat_p99_ms"), magic, pct(0.99));
+                    rec.put("6-startup", &cond, &format!("{n}_relay_drops"), magic, relay.queue_drops as f64);
+                    for key in ["retain_peak_bytes", "retain_stalled", "retain_resends"] {
+                        if let Some(v) = st.get(key) {
+                            rec.put("6-startup", &cond, &format!("{n}_{key}"), magic, *v as f64);
+                        }
+                    }
+                    // Where the losses sit relative to startup exit. The sender's wire time of a message is not
+                    // logged, so a lost run of ids is placed by when its delivered neighbours reached the receiver,
+                    // against the bottleneck's drop window (the startup-exit burst) on the same clock; t = 0 is the
+                    // first submit. `startup_active` is the controller's own time in startup.
+                    let t0 = submits.first().map_or(0, |s| s.1);
+                    let ms = |t: u64| (t as f64 - t0 as f64) / 1e6;
+                    let mut ranges: Vec<(u64, u64)> = Vec::new();
+                    for &id in &lost {
+                        match ranges.last_mut() {
+                            Some(r) if r.1 + 1 == id => r.1 = id,
+                            _ => ranges.push((id, id)),
+                        }
+                    }
+                    let near = |id: u64| {
+                        let before = first_rx.range(..id).next_back().map(|(_, &t)| ms(t));
+                        let after = first_rx.range(id..).next().map(|(_, &t)| ms(t));
+                        (before.unwrap_or(f64::NAN), after.unwrap_or(f64::NAN))
+                    };
+                    let (drop_a, drop_b) = if relay.queue_drops > 0 {
+                        (ms(relay.first_drop_ns), ms(relay.last_drop_ns))
+                    } else {
+                        (f64::NAN, f64::NAN)
+                    };
+                    // A lost run whose neighbours arrived within 500 ms of the first bottleneck drop is a startup-exit-burst loss
+                    // (later drops are steady-state congestion losses).
+                    let in_burst = ranges
+                        .iter()
+                        .filter(|r| {
+                            let (x, _) = near(r.0);
+                            let (_, y) = near(r.1 + 1);
+                            let t = if x.is_finite() { x } else { y };
+                            t >= drop_a && t <= drop_a + 500.0
+                        })
+                        .map(|r| r.1 - r.0 + 1)
+                        .sum::<u64>();
+                    rec.put("6-startup", &cond, &format!("{n}_lost_in_burst"), magic, in_burst as f64);
+                    let startup_ms = st.get("startup_active_ns").copied().unwrap_or(0) as f64 / 1e6;
+                    eprintln!(
+                        "[{:.0}s] rep {r} {cond} {magic} {n}: {} sent {sent} delivered {delivered} LOST {} (in startup-exit burst {in_burst}) \
+                         dups {dups} B/B {bb:.3} p50 {:.1} p99 {:.1} ms | relay drops {} at {drop_a:.0}..{drop_b:.0} ms, \
+                         startup_active {startup_ms:.0} ms",
+                        el(),
+                        if lost.is_empty() && dups == 0 { "PASS" } else { "FAIL" },
+                        lost.len(),
+                        pct(0.5),
+                        pct(0.99),
+                        relay.queue_drops
+                    );
+                    for r in ranges.iter().take(12) {
+                        let (x, _) = near(r.0);
+                        let (_, y) = near(r.1 + 1);
+                        eprintln!("    lost ids {}..{} ({}): neighbours delivered at {x:.0} / {y:.0} ms", r.0, r.1, r.1 - r.0 + 1);
+                    }
+                    if ranges.len() > 12 {
+                        eprintln!("    ... {} more lost runs", ranges.len() - 12);
+                    }
+                    fails += (!lost.is_empty() || dups > 0) as u64;
+                    total_lost += lost.len() as u64;
+                    cases += 1;
+                }
+            }
+        }
+    }
+    let verdict = if fails == 0 { "PASS" } else { "FAIL" };
+    println!("\nRESULT part6 {tag}: {verdict}: {total_lost} messages lost, {fails} of {cases} runs lost or duplicated a message");
+    fails
+}
+
 fn part4(rec: &mut Rec, reps: usize) {
     let path = PathCfg { rate_bps: 0.0, delay_ns: 1_000_000, queue_bytes: 0, cross: false };
     for tu in [512usize, 175] {
@@ -1572,10 +1759,20 @@ fn main() {
         let sizes5: Vec<usize> = get("--sizes5").unwrap_or("20K,64k,1M".into()).split(',').map(parse_size).collect();
         part5(&mut rec, reps, &sizes5);
     }
+    let mut part6_fails = 0;
+    if parts.contains(&6) {
+        let sizes6: Vec<usize> = get("--sizes6").unwrap_or("1000,4K,20K,100K".into()).split(',').map(parse_size).collect();
+        let rates: Vec<f64> = get("--rates6").unwrap_or("100,20".into()).split(',').map(|r| r.parse::<f64>().unwrap() * 1e6).collect();
+        let secs: f64 = get("--secs6").map_or(3.0, |s| s.parse().unwrap());
+        part6_fails = part6(&mut rec, reps, &sizes6, &rates, secs);
+    }
     if parts.contains(&4) {
         part4(&mut rec, reps);
     }
     rec.table();
+    if part6_fails > 0 {
+        std::process::exit(1);
+    }
 }
 static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// Seconds since the coordinator started.
