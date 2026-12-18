@@ -1,7 +1,7 @@
 //! wh3-smallk: small-K PQ messages, Wirehair V3 FEC vs plain fragments (STP_PQ_FEC_MIN_K) and zero proactive at low
 //! risk (STP_PQ_LOWRISK_ZERO). Built from pq_ik_e2e.rs (same children/relay). Notes: ~/scratch/wh3/notes/SMALLK.md.
 //!
-//!   cargo run --release --example smallk_e2e -- --cond a1452,a9216,b1452,b9216,c,d1452,d9216 [--reps N]
+//!   cargo run --release --example smallk_e2e -- --cond a1452,a9216,b1452,b9216,c,d1452,d9216,e1452 [--reps N]
 //!
 //! Loss only from the conditions the protocol's loss model allows: (a) lossless (loopback / zero-delay relay),
 //! (b) lossless 50 ms RTT relay, (c) bottleneck with cross-traffic bursts, (d) scheduled sparse pockets of 30-40
@@ -1167,6 +1167,8 @@ fn path_for(cond: &str) -> (Option<PathCfg>, bool) {
         "b" => Some(p(0.0, 25_000_000, false, false)),
         "c" => Some(p(50e6, 10_000_000, true, false)),
         "d" => Some(p(0.0, 25_000_000, false, true)),
+        // A real 25 Mbit bottleneck, 20 ms RTT, 25 ms queue, no cross traffic or pockets.
+        "e" => Some(p(25e6, 10_000_000, false, false)),
         _ => panic!("cond {cond}"),
     };
     (c, jumbo)
@@ -1243,7 +1245,11 @@ fn main() {
                     }
                 }
                 for &len in &sizes {
-                    let target_bps = get("--mbps").map_or(if cond.starts_with('c') { 20e6 } else { 40e6 }, |m| m.parse::<f64>().unwrap() * 1e6);
+                    let target_bps = get("--mbps").map_or(match &cond[..1] {
+                        "c" => 20e6,
+                        "e" => 12e6,
+                        _ => 40e6,
+                    }, |m| m.parse::<f64>().unwrap() * 1e6);
                     let gap_us = ((len as f64 * 8.0 / target_bps * 1e6) as u64).max(2000);
                     let count = ((secs * 1e6 / gap_us as f64) as u64).clamp(200, 4000);
                     let r = run.stream(len, count, gap_us);

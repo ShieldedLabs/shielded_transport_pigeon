@@ -13746,7 +13746,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 Some(sent) => (rate.min(sent), None),
                                                 None => {
                                                     let recent = state.risk_send.recent(current_time_now_ns).min(rate);
-                                                    (recent, Some((recent, rate)))
+                                                    (recent, Some((recent, rate, state.risk_send.tail(current_time_now_ns))))
                                                 }
                                             }
                                         } else {
@@ -15336,7 +15336,7 @@ fn accept_cc_event(state: &mut ConnectionStateConnected, buf: &mut SendQueues, e
 /// pacing burst does not spike it (PROTOCOL.md, "Design loss and risk"). Only a window in which the sender
 /// stayed backlogged (never application-limited, no outage) counts: an idle sender's rate says nothing about
 /// the rate its next message is sent at, so `rate` is `None` and the risk ratio keeps the allowed rate.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct RiskSendRate {
     start_ns: u64,
     packets: u64,
@@ -15344,26 +15344,63 @@ struct RiskSendRate {
     srtt_ns: u64,
     /// The last closed window's rate (congestion-controller unit), with its end.
     last: Option<(u64, u64)>,
-    /// The last closed window's rate and end, application-limited windows included.
-    last_any: Option<(u64, u64)>,
+    /// Send history for application-limited roots, limited sending included: buckets `(start, packets)`
+    /// of width `W / 64` (`W = pq_app_window_ns(SRTT)`, two smoothed RTTs and at least 50 ms), newest last,
+    /// covering at least the last W.
+    hist: std::collections::VecDeque<(u64, u32)>,
 }
 impl RiskSendRate {
     fn sent(&mut self, now: u64, srtt_ns: u64, limited: bool) {
         self.srtt_ns = srtt_ns;
         if self.start_ns == 0 {
-            *self = RiskSendRate { start_ns: now.max(1), srtt_ns, limited, ..*self };
+            self.start_ns = now.max(1);
+            self.limited = limited;
         }
         let span = now.saturating_sub(self.start_ns);
         if srtt_ns != 0 && span >= srtt_ns {
             let rate = rate_mul_div(self.packets, 1_000_000_000_000_000, span);
             self.last = (!self.limited && !limited).then_some((rate, now));
-            self.last_any = Some((rate, now));
             self.start_ns = now.max(1);
             self.packets = 0;
             self.limited = false;
         }
         self.packets += 1;
         self.limited |= limited;
+        let w = crate::target_validation::pq_app_window_ns(srtt_ns);
+        match self.hist.back_mut() {
+            Some((start, n)) if now.saturating_sub(*start) < w / 64 => *n = n.saturating_add(1),
+            _ => {
+                self.hist.push_back((now, 1));
+                while self.hist.len() > 2 && self.hist.get(1).is_some_and(|&(t, _)| now.saturating_sub(t) >= w) {
+                    self.hist.pop_front();
+                }
+                if self.hist.len() > 256 {
+                    self.hist.pop_front();
+                }
+            }
+        }
+    }
+    /// Data packets sent in `(now - span_ns, now]`, the bucket straddling the boundary prorated.
+    fn sent_within(&self, now: u64, span_ns: u64) -> f64 {
+        let t0 = now.saturating_sub(span_ns);
+        let mut total = 0.;
+        let mut next_start = now;
+        for &(start, n) in self.hist.iter().rev() {
+            if start >= t0 {
+                total += f64::from(n);
+            } else {
+                let width = next_start.saturating_sub(start).max(1);
+                total += f64::from(n) * (next_start.saturating_sub(t0).min(width) as f64 / width as f64);
+                break;
+            }
+            next_start = start;
+        }
+        total
+    }
+    /// Packets sent in the last `k W / 16`, `k = 0..=16`, for [`crate::target_validation::root_send_rate`].
+    fn tail(&self, now: u64) -> [f64; 17] {
+        let w = crate::target_validation::pq_app_window_ns(self.srtt_ns);
+        std::array::from_fn(|k| self.sent_within(now, w * k as u64 / 16))
     }
     /// The backlogged send rate, if the last window closed within two smoothed RTTs and the sender has
     /// not been limited since; `None` otherwise.
@@ -15371,21 +15408,12 @@ impl RiskSendRate {
         let (rate, end) = self.last?;
         (!self.limited && now.saturating_sub(end) <= 2 * self.srtt_ns.max(1)).then_some(rate)
     }
-    /// The recent data send rate, application-limited sending included: the larger of the last closed
-    /// window (if it closed within two smoothed RTTs) and the open window over at least one smoothed RTT.
-    /// An idle sender's open window stretches over the idle time, so its rate falls toward 0.
+    /// The recent data send rate, application-limited sending included: the packets sent in the last
+    /// `W = pq_app_window_ns(SRTT)` (two smoothed RTTs, at least 50 ms) over W. An idle sender's rate
+    /// falls to 0 within W.
     fn recent(&self, now: u64) -> u64 {
-        let srtt = self.srtt_ns.max(1);
-        let closed = self
-            .last_any
-            .filter(|&(_, end)| now.saturating_sub(end) <= 2 * srtt)
-            .map_or(0, |(rate, _)| rate);
-        let open = if self.start_ns == 0 {
-            0
-        } else {
-            rate_mul_div(self.packets, 1_000_000_000_000_000, now.saturating_sub(self.start_ns).max(srtt))
-        };
-        closed.max(open)
+        let w = crate::target_validation::pq_app_window_ns(self.srtt_ns);
+        (self.sent_within(now, w) * 1e15 / w as f64) as u64
     }
 }
 fn push_accepted_cc_event(state: &mut ConnectionStateConnected, e: AcceptedCcEvent) {

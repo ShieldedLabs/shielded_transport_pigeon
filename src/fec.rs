@@ -1765,6 +1765,64 @@ pub mod target_validation {
     fn tv_override() -> Option<(f64, f64, f64)> {
         Some(POLICY)
     }
+    /// Application-limited delivery evidence of a PQ connection: ACK-backed delivery samples,
+    /// application-limited ones included, merged into windows of at least `W` ([`pq_app_window_ns`]);
+    /// `level` is the highest such window rate in the current and previous hold periods (each
+    /// `max(N_SUSTAIN SRTT, 1 s)`), cleared by any accepted congestion event. Delivered traffic is a
+    /// lower bound on what the path carries, so while the sender is not backlogged the risk anchor is
+    /// at least `level` ([`risk_anchor`]): steady sending the path has been delivering is not probing,
+    /// even when a stale congestion-controller anchor is far lower.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct AppEvidence {
+        acc_units: u128,
+        acc_span_ns: u64,
+        cur: u64,
+        prev: u64,
+        period_start_ns: u64,
+    }
+    impl AppEvidence {
+        pub(crate) fn level(&self) -> u64 {
+            self.cur.max(self.prev)
+        }
+        pub(crate) fn sample(&mut self, now: u64, span_ns: u64, rate: u64, srtt_ns: u64) {
+            let hold = srtt_ns.saturating_mul(N_SUSTAIN).max(1_000_000_000);
+            if self.period_start_ns == 0 {
+                self.period_start_ns = now.max(1);
+            }
+            while now.saturating_sub(self.period_start_ns) >= hold {
+                self.prev = self.cur;
+                self.cur = 0;
+                self.period_start_ns = self.period_start_ns.saturating_add(hold);
+                if now.saturating_sub(self.period_start_ns) >= hold {
+                    self.prev = 0;
+                    self.period_start_ns = now.max(1);
+                }
+            }
+            if span_ns == 0 {
+                return;
+            }
+            self.acc_units += u128::from(rate) * u128::from(span_ns);
+            self.acc_span_ns = self.acc_span_ns.saturating_add(span_ns);
+            if self.acc_span_ns >= pq_app_window_ns(srtt_ns) {
+                let r = (self.acc_units / u128::from(self.acc_span_ns)).min(u128::from(u64::MAX)) as u64;
+                self.cur = self.cur.max(r);
+                self.acc_units = 0;
+                self.acc_span_ns = 0;
+            }
+        }
+        pub(crate) fn clear(&mut self, now: u64) {
+            *self = AppEvidence { period_start_ns: now.max(1), ..Default::default() };
+        }
+        pub(crate) fn rescale(&mut self, old: u64, new: u64) {
+            if new != 0 {
+                let f = |x: u64| (u128::from(x) * u128::from(old) / u128::from(new)).min(u128::from(u64::MAX)) as u64;
+                self.cur = f(self.cur);
+                self.prev = f(self.prev);
+            }
+            self.acc_units = 0;
+            self.acc_span_ns = 0;
+        }
+    }
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     struct RiskSnapshot {
         rate: u64,
@@ -1781,11 +1839,12 @@ pub mod target_validation {
         /// PQ (`CONNECT_MAGIC1_PQ3`) connection: the risk anchor carries the sustained-delivery ratchet.
         pq: bool,
         ratchet: RiskRatchet,
+        evidence: AppEvidence,
         trace: crate::stp::RiskTraceInfo,
-        /// PQ sender not backlogged (application-limited or idle): `(recent, allowed)`, the measured data
+        /// PQ sender not backlogged (application-limited or idle): [`AppSend`] `(recent, allowed, tail)`, the measured data
         /// send rate including application-limited windows and the allowed rate, both capped to the
         /// planning rate. `None` when backlogged, delay-quieted, or IK. See [`root_send_rate`].
-        app: Option<(u64, u64)>,
+        app: Option<AppSend>,
         /// Last `risk_rate` call (PQ time accounting).
         acct_ns: u64,
         /// Last `STP_PQ_RISK_LOG` line.
@@ -1971,7 +2030,8 @@ pub mod target_validation {
     }
     fn risk_anchor(s: &RiskSnapshot) -> u64 {
         if s.pq && s.anchor != 0 {
-            s.anchor.max(s.ratchet.level)
+            let app = if s.app.is_some() { s.evidence.level() } else { 0 };
+            s.anchor.max(s.ratchet.level).max(app)
         } else {
             s.anchor
         }
@@ -2013,7 +2073,7 @@ pub mod target_validation {
         mode: char,
         smoothed_rtt_ns: u64,
         pq: bool,
-        app: Option<(u64, u64)>,
+        app: Option<AppSend>,
     ) {
         let mut s = state.0.lock().unwrap();
         s.pq = pq;
@@ -2075,6 +2135,7 @@ pub mod target_validation {
             return;
         }
         let srtt = s.smoothed_rtt_ns;
+        s.evidence.sample(risk_now_ns(), span_ns, rate, srtt);
         if s.ratchet.sample(risk_now_ns(), span_ns, rate, limited, srtt) {
             s.trace.ratchet_rises += 1;
         }
@@ -2091,6 +2152,7 @@ pub mod target_validation {
             return;
         }
         s.ratchet.congestion(risk_now_ns(), anchor);
+        s.evidence.clear(risk_now_ns());
         s.trace.ratchet_resets += 1;
         s.trace.ratchet_upps = s.ratchet.level;
         refresh_latch(&mut s);
@@ -2099,6 +2161,7 @@ pub mod target_validation {
     pub(crate) fn risk_rescale(state: &RiskState, old: u64, new: u64) {
         let mut s = state.0.lock().unwrap();
         s.ratchet.rescale(old, new);
+        s.evidence.rescale(old, new);
         s.trace.ratchet_upps = s.ratchet.level;
     }
     pub(crate) fn risk_trace(state: &RiskState) -> crate::stp::RiskTraceInfo {
@@ -2342,22 +2405,38 @@ pub mod target_validation {
     /// ([`root_send_rate`]) is at most this fraction of the risk anchor (PROTOCOL.md, "Design loss and
     /// risk", "Application-limited roots").
     pub(crate) const SLOW_FRACTION: f64 = 0.5;
+    /// The application-limited averaging window of a PQ sender, `W = max(2 SRTT, 50 ms)`: the recent
+    /// send rate, a root's own rate ([`root_send_rate`]) and the application-limited delivery evidence
+    /// ([`AppEvidence`]) are all measured over at least W, so a lone small root over a tiny SRTT is
+    /// not mistaken for a probe.
+    pub(crate) fn pq_app_window_ns(srtt_ns: u64) -> u64 {
+        const PQ_APP_WINDOW_MIN_NS: u64 = 50_000_000;
+        srtt_ns.saturating_mul(2).max(PQ_APP_WINDOW_MIN_NS)
+    }
     /// The rate a root of `packets` data packets is actually sent at by a non-backlogged PQ sender:
-    /// its own packets spread over the horizon `H = max(SRTT, packets / allowed)` (the time it takes at
-    /// the allowed pace, at least one smoothed RTT), on top of the recent send rate, capped to the
-    /// allowed rate. A root that by itself needs at least an RTT at the allowed pace is sent at the
-    /// allowed rate, exactly as before. Rates are in the congestion controller's unit (10^-6 packets/s).
-    pub(crate) fn root_send_rate(recent: u64, allowed: u64, packets: u64, srtt_ns: u64) -> u64 {
-        const UNIT_NS: u128 = 1_000_000_000_000_000; // rate unit x ns per second
+    /// its own packets spread over the horizon `H = max(packets / allowed, W)` (the time it takes at
+    /// the allowed pace, at least the window `W = max(2 SRTT, 50 ms)`, [`pq_app_window_ns`]), on top of
+    /// the recent send rate over W, capped to the allowed rate. A root that by itself needs at least W
+    /// at the allowed pace is sent at the allowed rate, exactly as before. Rates are in the congestion
+    /// controller's unit (10^-6 packets/s).
+    pub(crate) fn root_send_rate(tail: &[f64; 17], allowed: u64, packets: u64, srtt_ns: u64) -> u64 {
+        const UNIT_NS: f64 = 1e15; // rate unit x ns per second
         if allowed == 0 {
             return 0;
         }
-        let packets = u128::from(packets);
-        let pace_ns = packets * UNIT_NS / u128::from(allowed);
-        let h_ns = pace_ns.max(u128::from(srtt_ns)).max(1);
-        let own = packets * UNIT_NS / h_ns;
-        (u128::from(recent) + own).min(u128::from(allowed)) as u64
+        let w = pq_app_window_ns(srtt_ns) as f64;
+        let pace_ns = packets as f64 * UNIT_NS / allowed as f64;
+        let h_ns = pace_ns.max(w).max(1.);
+        // Packets already sent in the part of the window before this root, (now + pace - H, now].
+        let x = ((h_ns - pace_ns) / w * 16.).clamp(0., 16.);
+        let (i, f) = (x.floor() as usize, x.fract());
+        let prior = if i >= 16 { tail[16] } else { tail[i] + f * (tail[i + 1] - tail[i]) };
+        (((prior + packets as f64) * UNIT_NS / h_ns) as u64).min(allowed)
     }
+    /// A PQ sender's recent send history while not backlogged: `(recent, allowed, tail)`, the send rate
+    /// over the window W and the allowed rate (congestion-controller unit), and `tail[k]`, the data
+    /// packets sent in the last `k W / 16` ([`pq_app_window_ns`]).
+    pub(crate) type AppSend = (u64, u64, [f64; 17]);
     fn raw_risk(s: RiskSnapshot, c: RiskConfig) -> f64 {
         if s.pq {
             return pq_risk_of(pq_p(&s).0);
@@ -2477,8 +2556,8 @@ pub mod target_validation {
         refresh_latch(&mut s);
         let mut view = *s;
         let mut slow = false;
-        if let Some((recent, allowed)) = s.app {
-            view.rate = root_send_rate(recent, allowed, root_packets, s.smoothed_rtt_ns);
+        if let Some((_, allowed, tail)) = s.app {
+            view.rate = root_send_rate(&tail, allowed, root_packets, s.smoothed_rtt_ns);
             let anchor = risk_anchor(&s);
             slow = s.anchor != 0 && anchor != 0 && view.rate as f64 <= SLOW_FRACTION * anchor as f64;
         }
@@ -2488,12 +2567,15 @@ pub mod target_validation {
             a.slow = slow;
             if pq_risk_log() {
                 eprintln!(
-                    "pqadm k={root_packets} app={:?} root_rate={} cc_anchor={} ratchet={} srtt_us={} p={:.4}",
-                    s.app,
+                    "pqadm k={root_packets} app={:?} root_rate={} cc_anchor={} ratchet={} evidence={} srtt_us={} qd_us={} qd_ref_us={} p={:.4}",
+                    s.app.map(|(r, a, t)| (r, a, t[16] as u64)),
                     view.rate,
                     s.anchor,
                     s.ratchet.level,
+                    s.evidence.level(),
                     s.smoothed_rtt_ns / 1000,
+                    s.latest_rtt_ns.saturating_sub(s.min_rtt_ns) / 1000,
+                    s.qd_ref_ns / 1000,
                     a.p_eff
                 );
             }
@@ -3476,19 +3558,79 @@ pub mod target_validation {
         const SRTT: u64 = 50_000_000;
         fn state(rate_pps: u64, anchor_pps: u64, app: Option<(u64, u64)>) -> RiskState {
             let st = RiskState::default();
-            risk_rate(&st, rate_pps * PPS, anchor_pps * PPS, 'C', SRTT, true, app.map(|(r, a)| (r * PPS, a * PPS)));
+            risk_rate(&st, rate_pps * PPS, anchor_pps * PPS, 'C', SRTT, true, app.map(|(r, a)| (r * PPS, a * PPS, steady(r, SRTT))));
             st
+        }
+        /// The send history of a sender steady at `pps` for at least W.
+        fn steady(pps: u64, srtt: u64) -> [f64; 17] {
+            let w = pq_app_window_ns(srtt) as f64 / 1e9;
+            std::array::from_fn(|k| pps as f64 * w * k as f64 / 16.)
         }
         fn p_of(st: &RiskState) -> (f64, f64, f64) {
             pq_p(&st.0.lock().unwrap())
         }
         #[test]
         fn smallrisk_root_send_rate() {
-            // 3 packets spread over one SRTT (50 ms) on top of 1500 pkt/s.
-            assert_eq!(root_send_rate(1500 * PPS, 40_000 * PPS, 3, SRTT), 1560 * PPS);
-            // A root needing more than an SRTT at the allowed pace is sent at the allowed rate.
-            assert_eq!(root_send_rate(0, 40_000 * PPS, 72_000, SRTT), 40_000 * PPS);
-            assert_eq!(root_send_rate(0, 0, 3, SRTT), 0);
+            let near = |got: u64, want_pps: f64| (got as f64 / PPS as f64 - want_pps).abs() < 1.;
+            // Steady 1500 pkt/s, W = 2 SRTT = 100 ms: a 3-packet root paced at 40k pkt/s (75 us) counts the
+            // 99.925 ms of sending before it plus itself: 1500 pkt/s, not 1500 + its own 30.
+            let r = root_send_rate(&steady(1500, SRTT), 40_000 * PPS, 3, SRTT);
+            assert!(near(r, (1500. * 0.099925 + 3.) / 0.1), "{r}");
+            // Tiny SRTT (loopback): W is at least 50 ms, so a lone 47-packet root is 940 pkt/s, not 117k.
+            assert!(near(root_send_rate(&steady(0, 400_000), 137_000 * PPS, 47, 400_000), 940.));
+            // Periodic 47-packet roots every 43 ms, last one 43 ms ago, W = 50 ms: paced at 2400 pkt/s (19.6 ms),
+            // the window (now - 30.4 ms, now] holds none of it, so this root alone: 940 pkt/s.
+            let mut tail = [0.; 17];
+            for (k, t) in tail.iter_mut().enumerate() {
+                *t = if k as f64 * 50. / 16. >= 43. { 47. } else { 0. };
+            }
+            assert!(near(root_send_rate(&tail, 2_400 * PPS, 47, 20_000_000), 940.));
+            // A root needing more than W at the allowed pace is sent at the allowed rate.
+            assert_eq!(root_send_rate(&steady(0, SRTT), 40_000 * PPS, 72_000, SRTT), 40_000 * PPS);
+            assert_eq!(root_send_rate(&steady(5_000, SRTT), 8_600 * PPS, 720, 1_000_000), 8_600 * PPS);
+            assert_eq!(root_send_rate(&steady(0, SRTT), 0, 3, SRTT), 0);
+        }
+        #[test]
+        fn smallrisk_app_evidence() {
+            // App-limited delivery at 1500 pkt/s raises the anchor of a non-backlogged sender only.
+            let st = state(1500, 600, Some((1500, 40_000)));
+            assert!((p_of(&st).0 - PHI_PQ).abs() < 1e-9);
+            for _ in 0..10 {
+                risk_delivery(&st, SRTT, 1500 * PPS, true);
+            }
+            {
+                let s = st.0.lock().unwrap();
+                assert_eq!(s.evidence.level(), 1500 * PPS);
+                assert_eq!(risk_anchor(&s), 1500 * PPS);
+                assert!((pq_p(&s).0 - P_FLOOR_PQ).abs() < 1e-12);
+            }
+            // Backlogged: the evidence does not apply; the anchor is the congestion controller's.
+            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, true, None);
+            assert_eq!(risk_anchor(&st.0.lock().unwrap()), 600 * PPS);
+            // An accepted congestion event clears it.
+            risk_rate(&st, 1500 * PPS, 600 * PPS, 'C', SRTT, true, Some((1500 * PPS, 40_000 * PPS, steady(1500, SRTT))));
+            risk_event(&st, 600 * PPS);
+            assert_eq!(risk_anchor(&st.0.lock().unwrap()), 600 * PPS);
+        }
+        #[test]
+        fn smallrisk_app_evidence_windows() {
+            let mut e = AppEvidence::default();
+            // Samples shorter than W merge: 50 ms at 100 and 50 ms at 300 -> one 100 ms window at 200.
+            e.sample(1_000_000_000, 50_000_000, 100, SRTT);
+            assert_eq!(e.level(), 0);
+            e.sample(1_050_000_000, 50_000_000, 300, SRTT);
+            assert_eq!(e.level(), 200);
+            // A lower later window does not lower it; it expires after two idle hold periods.
+            e.sample(1_200_000_000, 100_000_000, 50, SRTT);
+            assert_eq!(e.level(), 200);
+            e.sample(2_100_000_000, 0, 0, SRTT);
+            assert_eq!(e.level(), 200);
+            e.sample(3_100_000_000, 0, 0, SRTT);
+            assert_eq!(e.level(), 0);
+            // Rescale with the anchor.
+            e.sample(3_200_000_000, 100_000_000, 400, SRTT);
+            e.rescale(1, 2);
+            assert_eq!(e.level(), 200);
         }
         #[test]
         fn smallrisk_pq_p_rate() {
