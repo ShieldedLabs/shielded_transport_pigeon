@@ -25,7 +25,7 @@
 #vulgā prius STP_ENCODE_CLOCK_STRIDE = 8;
 #vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
-#vulgā Stp_Send_Frame; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure;
+#vulgā Stp_Send_Frame; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Tag_Pages; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure;
 #vulgā Stp_Wh_Codec; #vulgā Stp_Frame; #vulgā Stp_Pq_Split;
 #vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config;
 #vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_Trace; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
@@ -42,6 +42,8 @@
    @n8 codec_pool; n64 codec_lease; n64 codec_cached;
    @n8 codec_wait_prev; @n8 codec_wait_next; n64 codec_waiting;
    @Stp_Send_Tag tags; n64 tag_slots; @n8 duplicate; n64 duplicate_capacity;
+   // Paged tag window when tags is 0 (STP_TAG_WINDOW slots, memory on demand).
+   Stp_Send_Tag_Pages tag_pages;
    // Pending packet owner survives even when feedback tags are disabled.
    Stp_Send_Tag commit_tag;
    Stp_Wh_Cache local_cache; @Stp_Wh_Cache cache; Stp_Wh_Cache_Key codec_key; n64 codec_stamp;
@@ -86,7 +88,7 @@
    s.incremental%=0; s.encode_phase%=0; s.encode_source%=0; s.work%=0; s.codec_pool%=0; s.codec_lease%=0; s.codec_cached%=0; s.codec_wait_prev%=0; s.codec_wait_next%=0; s.codec_waiting%=0; s.encode_prewarm%=0; s.prewarm_started%=0; s.prewarm_failed_id%=0;
    s.memory%=0; s.big%=0; s.big_bytes%=0; s.big_ready%=0; s.share_next%=0; s.encode_clock%=0; s.encode_deadline%=0; s.encode_prefetch%=0; s.prefetch_unit.state%=0; s.prefetch_ready%=0; s.prefetch_stamp%=0; s.prefetch_failed%=0; s.prefetch_payload%=0; s.prefetch_hits%=0; s.prefetch_misses%=0;
    s.q% = q; s.fec% = fec; s.workspace% = workspace; s.workspace_bytes% = workspace_bytes;
-   s.symbol% = symbol; s.symbol_capacity% = symbol_capacity; s.tags% = tags; s.tag_slots% = tag_slots;
+   s.symbol% = symbol; s.symbol_capacity% = symbol_capacity; s.tags% = tags; s.tag_slots% = tag_slots; sī precleared==0 { memoriam_statue([]Stp_Send_Tag_Pages.{.i=s.tag_pages;.m=1;},0,); }
    s.duplicate% = duplicate; s.duplicate_capacity% = duplicate_capacity; s.commit_tag.valid%=0;
    stp_send_planner_init(s.planner,); stp_target_shipped_config_init(s.cfg,); stp_target_risk_init(s.risk,);
    s.exposure.rate_upps% = 0; s.exposure.rtt_ns% = 0; s.exposure.have_rtt% = 0;
@@ -215,6 +217,7 @@ prōcēdūra pq_enc(@Stp_Send_Policy s; -> @Stp_Pq_Encoder;) { #refer (@Stp_Pq_E
 prōcēdūra pq_head(-> n64;) { n64 b = quot_octētī(Stp_Pq_Encoder); #refer ((b + 63) / 64) * 64; }
 #vulgā prōcēdūra stp_send_policy_release_big(@Stp_Send_Policy s;)
 {
+   stp_send_tag_pages_free(s.tag_pages,);
    sī s.big%==0 { #refer; }
    sī s.codec_lease% && s.workspace%==s.big% { stp_send_policy_encode_cancel(s,); }
    stp_memory_free((@Stp_Memory)s.memory%,s.big%,); s.big%=0; s.big_bytes%=0; s.big_ready%=0;
@@ -585,7 +588,7 @@ prōcēdūra stp_send_policy_frame_write(@Stp_Send_Policy s; @n8 out; n64 payloa
       nisī { sī stp_send_accept(q,)==0 { written%=0; #refer 0; } stp_send_plain_framed(q,s.seq%,); }
       s.coded% = s.frame.kind% >= 4;
       sī s.coded% {
-         stp_send_tag_commit(s.tags%, s.tag_slots%, s.seq%, s.frame.id%, s.frame.block_id%, s.frame.block_bytes%,);
+         stp_send_ptag_commit(s.tags%,s.tag_slots%,s.tag_pages, s.seq%, s.frame.id%, s.frame.block_id%, s.frame.block_bytes%,);
          stp_send_tag_commit(s.commit_tag, 1, s.seq%, s.frame.id%, s.frame.block_id%, s.frame.block_bytes%,);
          n64 index = q.unit%; sī rescue { index = s.rescue.unit%; }
          stp_send_stats_frame(q, s.seq%, stp_send_at<Stp_Send_Unit,>(q.units%, index,), s.frame.block_id%,);
@@ -627,7 +630,7 @@ prōcēdūra stp_send_policy_frame_write(@Stp_Send_Policy s; @n8 out; n64 payloa
    sī duplicate && wholes != 0 && seq < 0x7fff_ffff_ffff_fffe && payload <= s.duplicate_capacity% {
       out% |= 0x10; stp_copy(s.duplicate%, out, payload,);
       s.duplicate_seq% = seq; s.duplicate_len% = payload; s.duplicate_class% = s.last_class%; s.duplicate_pending% = 1;
-      sī fec { stp_send_tag_duplicate(s.tags%, s.tag_slots%, seq,); stp_send_tag_duplicate(s.commit_tag,1,seq,); }
+      sī fec { stp_send_ptag_duplicate(s.tags%,s.tag_slots%,s.tag_pages, seq,); stp_send_tag_duplicate(s.commit_tag,1,seq,); }
    } #refer 1;
 }
 // Actual accepted-send time only (raw-ring publication for the frame adapter).
@@ -636,7 +639,7 @@ prōcēdūra stp_send_policy_frame_write(@Stp_Send_Policy s; @n8 out; n64 payloa
 {
    @Stp_Send_Queue q=s.q%; q.now%=now; stp_send_reclaim(q,);
    @Stp_Send_Tag t=stp_send_tag_owner(s.commit_tag,1,seq,);
-   sī t==0 { t=stp_send_tag_owner(s.tags%,s.tag_slots%,seq,); }
+   sī t==0 { t=stp_send_ptag_owner(s.tags%,s.tag_slots%,s.tag_pages,seq,); }
    sī t==0 { #refer; }
    dum n64 i=q.unit_live%; i<q.unit_count% {
       @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
@@ -662,9 +665,9 @@ prōcēdūra stp_send_policy_frame_write(@Stp_Send_Policy s; @n8 out; n64 payloa
    s.background[bit / 64]% &= mask ^ 0xffff_ffff_ffff_ffff; stp_target_rand_resolved(s.risk, s.cfg, background, (n64)lost,);
 }
 #vulgā prōcēdūra stp_send_policy_received(@Stp_Send_Policy s; n64 latest; n64 seq; n64 now;)
-{ s.q%.now%=now; stp_send_tag_received(s.q%,s.tags%,s.tag_slots%,latest,seq,); }
+{ s.q%.now%=now; stp_send_ptag_received(s.q%,s.tags%,s.tag_slots%,s.tag_pages,latest,seq,); }
 #vulgā prōcēdūra stp_send_policy_finalized(@Stp_Send_Policy s; n64 latest; n64 seq; n1 lost; n64 now;)
 {
-   s.q%.now%=now; stp_send_tag_finalize(s.q%, s.tags%, s.tag_slots%, latest, seq, lost,);
+   s.q%.now%=now; stp_send_ptag_finalize(s.q%, s.tags%,s.tag_slots%,s.tag_pages, latest, seq, lost,);
    stp_send_policy_outcome(s, seq, lost, now,);
 }
