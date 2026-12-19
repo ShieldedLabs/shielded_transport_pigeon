@@ -36,6 +36,12 @@ static cx_link_id link_id;
 static uint32_t gen;
 static uint8_t *want, *got;
 static size_t want_n, got_n;
+/* BURST=1 client: the messages sent, which were echoed, and how many */
+static uint8_t **b_all;
+static bool *b_seen;
+static int b_n, b_ok;
+static size_t b_size;
+static size_t b_len(int i) { return b_size ? b_size : 1 + ((size_t)i * 7919) % 60000; }
 static uint64_t handle;
 static bool resend, echoed;
 static uint64_t msgs, bytes, resends, migrations;
@@ -69,7 +75,7 @@ static void message(uint8_t *m, size_t len, uint64_t seed)
 
 /* server: echoes in flight, resent when STP reports them dropped (the
  * Rust client does not resend) */
-#define ECHO_MAX 256
+#define ECHO_MAX 8192
 static struct echo { uint64_t handle; cx_link_id link; uint32_t gen; uint8_t *m; size_t n; bool again; } echoes[ECHO_MAX];
 
 static void echo_send(cx_link_id link, uint32_t g, uint8_t *m, size_t n)
@@ -125,6 +131,14 @@ static void on_event(void *ctx, cx_stp_event *ev)
         bytes += ev->msg_len;
         if (server) {
             echo_send(ev->link, ev->generation, ev->msg, ev->msg_len);
+        } else if (b_seen) {
+            for (int i = 0; i < b_n; i++)
+                if (!b_seen[i] && ev->msg_len == b_len(i) && memcmp(ev->msg, b_all[i], b_len(i)) == 0) {
+                    b_seen[i] = true;
+                    b_ok++;
+                    break;
+                }
+            free(ev->msg);
         } else {
             free(got);
             got = ev->msg;
@@ -182,7 +196,7 @@ int main(int argc, char **argv)
     printf("ID %s\n", hx);
     cx_stp_config cfg;
     memset(&cfg, 0, sizeof cfg);
-    cfg.receive_max = 64u << 20;
+    cfg.receive_max = getenv("CPEER_RECEIVE_MAX") ? (uint64_t)strtoull(getenv("CPEER_RECEIVE_MAX"), NULL, 10) : 64u << 20;
     if (getenv("PQ_MIGRATE_MS")) cfg.pq_migrate_ms = (uint32_t)atoi(getenv("PQ_MIGRATE_MS"));
     static uint64_t apps[64];
     if (getenv("CPEER_APPS")) {
@@ -267,6 +281,27 @@ int main(int argc, char **argv)
     printf("CONNECTED in %.3f s\n", (double)(cx_now() - t0) / 1e9);
     cx_ns t1 = cx_now();
     int ok = 0;
+    /* BURST=1: send all n messages at once, then count n echoes of them
+     * (compared by length and content, in any order) */
+    if (getenv("BURST") && strcmp(getenv("BURST"), "1") == 0) {
+        cx_ns until = cx_now() + CX_SEC(getenv("ECHO_SECS") ? atoi(getenv("ECHO_SECS")) : 20);
+        b_all = all;
+        b_n = n;
+        b_size = size;
+        if (!(b_seen = calloc((size_t)n + 1, 1))) return 1;
+        for (int i = 0; i < n && !failed; i++) {
+            size_t len = size ? size : 1 + ((size_t)i * 7919) % 60000;
+            uint64_t h;
+            cx_err e;
+            while ((e = cx_stp_send(s, link_id, gen, all[i], len, &h)) == CX_E_AGAIN && cx_now() < until) step(CX_MS(1));
+            if (e != CX_OK) { printf("SEND ERROR %d\n", (int)e); failed = true; }
+        }
+        while (b_ok < n && !failed && cx_now() < until) step(CX_MS(10));
+        ok = b_ok;
+        printf("CLIENT DONE echoes %d/%d in %.3f s (0 resends, 0 migrations)\n", ok, n, (double)(cx_now() - t1) / 1e9);
+        cx_stp_destroy(s);
+        return ok == n ? 0 : 1;
+    }
     for (int i = 0; i < n && !failed; i++) {
         want_n = size ? size : 1 + ((size_t)i * 7919) % 60000;
         want = all[i];
@@ -304,6 +339,12 @@ int main(int argc, char **argv)
     printf("CLIENT DONE echoes %d/%d in %.3f s (%llu resends, %llu migrations, tu %u, piece trains %llu abandoned %llu)\n", ok, n,
            (double)(cx_now() - t1) / 1e9, (unsigned long long)resends, (unsigned long long)migrations,
            (unsigned)lst.tu_out, (unsigned long long)lst.pq_piece_trains, (unsigned long long)lst.pq_piece_trains_abandoned);
+    cx_stp_network_stats ns;
+    cx_stp_get_network_stats(s, &ns);
+    printf("CLIENT LOOP passes %llu, max gap %.1f ms, gaps over 1/10/100 ms %llu/%llu/%llu\n",
+           (unsigned long long)ns.loop_iterations, (double)ns.max_loop_gap_ns / 1e6,
+           (unsigned long long)ns.loop_gaps_over_1ms, (unsigned long long)ns.loop_gaps_over_10ms,
+           (unsigned long long)ns.loop_gaps_over_100ms);
     cx_stp_destroy(s);
     for (int i = 0; i < n; i++) free(all[i]);
     free(all);

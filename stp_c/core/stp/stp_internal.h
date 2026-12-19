@@ -46,7 +46,14 @@
 #define STP_HIST        262144u          /* replay/receipt/canonical window */
 #define STP_PAGE        960u             /* ACK bitmap positions */
 #define STP_PAGE_SLOTS  276
-#define STP_SENT_RING   8192u            /* retained sent metadata (power of 2) */
+/* Sent-packet records, by data nonce modulo STP_SENT_RING (Rust
+ * PACKETS_WAITING_ACK_CAPACITY, stp.rs:9015-9016): pages of STP_SENT_PG
+ * records committed on first use and released once STP_SENT_KEEP nonces
+ * behind the lowest pending one (stp_sent_trim). */
+#define STP_SENT_RING   262144u          /* power of 2 */
+#define STP_SENT_PG     1024u            /* records per page */
+#define STP_SENT_PAGES  (STP_SENT_RING / STP_SENT_PG)
+#define STP_SENT_KEEP   8192u            /* resolved records kept for late receipts */
 #define STP_LEDGER      32               /* outage/generic probe ledger */
 #define STP_EPOCH_MAX   0xFFFFFFFFu
 #define STP_REKEY_AGE   CX_SEC(600)
@@ -205,8 +212,9 @@ struct stp_assoc {
 
     /* feedback (ack.c) */
     stp_ackrx ack;
-    stp_sent *sent;                     /* STP_SENT_RING records */
+    stp_sent **sent;                    /* STP_SENT_PAGES page pointers */
     uint64_t sent_lo;                   /* lowest data nonce maybe pending */
+    uint64_t sent_trim;                 /* pages below this nonce released */
     bool has_rtt;
     cx_ns srtt, rttvar;
     uint64_t ce_seen;
@@ -445,6 +453,17 @@ cx_err stp_xmit(stp_assoc *a, const uint8_t *p, size_t n);
 void   stp_input(stp_assoc *a, const uint8_t *p, size_t n, uint8_t ecn, cx_ns now);
 void   stp_service(stp_assoc *a, cx_ns now);
 cx_ns  stp_assoc_deadline(const stp_assoc *a);
+/* The record slot of nonce n, NULL when its page is not committed (peek)
+ * or cannot be (make). */
+static inline stp_sent *stp_sent_peek(const stp_assoc *a, uint64_t n)
+{
+    if (!a->sent) return NULL;
+    stp_sent *pg = a->sent[(n % STP_SENT_RING) / STP_SENT_PG];
+    return pg ? &pg[n % STP_SENT_PG] : NULL;
+}
+stp_sent *stp_sent_make(stp_assoc *a, uint64_t n);
+void stp_sent_free(stp_assoc *a);
+
 static inline bool stp_alive(const stp_assoc *a) {
     return a->state != STP_A_DEAD && !a->link->closed;
 }

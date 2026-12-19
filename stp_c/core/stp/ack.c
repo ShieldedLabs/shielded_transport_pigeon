@@ -4,6 +4,7 @@
  * effects, RTT samples, CE baseline and the retained sent history with the
  * ordinary loss timeout of 3.13.1.
  */
+#include <stdlib.h>
 #include <string.h>
 #include "stp_tx.h"
 
@@ -234,9 +235,9 @@ cx_ns stp_ack_deadline(const stp_assoc *a)
 
 static stp_sent *sent_get(stp_assoc *a, uint64_t nonce)
 {
-    if (!a->sent || nonce >= a->next_ctr[STP_DATA]) return NULL;
-    stp_sent *se = &a->sent[nonce % STP_SENT_RING];
-    return se->state != STP_S_FREE && se->nonce == nonce ? se : NULL;
+    if (nonce >= a->next_ctr[STP_DATA]) return NULL;
+    stp_sent *se = stp_sent_peek(a, nonce);
+    return se && se->state != STP_S_FREE && se->nonce == nonce ? se : NULL;
 }
 
 static void sent_lose(stp_assoc *a, stp_sent *se, cx_ns now)
@@ -253,8 +254,8 @@ static void sent_lose(stp_assoc *a, stp_sent *se, cx_ns now)
 void stp_sent_record(stp_assoc *a, uint64_t nonce, size_t udp_len, int role,
                      void *tx_first, uint32_t tx_n, cx_ns now)
 {
-    if (!a->sent) return;
-    stp_sent *se = &a->sent[nonce % STP_SENT_RING];
+    stp_sent *se = stp_sent_make(a, nonce);
+    if (!se) return;                    /* out of memory: untracked */
     if (se->state == STP_S_PENDING) sent_lose(a, se, now);  /* ring full */
     se->nonce = nonce;
     se->t = now;
@@ -387,6 +388,36 @@ void stp_sent_service(stp_assoc *a, cx_ns now)
         }
         a->sent_lo++;
     }
+    /* release the pages wholly STP_SENT_KEEP behind the lowest pending nonce */
+    uint64_t keep = a->sent_lo > STP_SENT_KEEP ? a->sent_lo - STP_SENT_KEEP : 0;
+    if (keep >= a->sent_trim + STP_SENT_PG) {
+        uint64_t lo = keep / STP_SENT_PG * STP_SENT_PG;
+        uint64_t from = a->sent_trim / STP_SENT_PG * STP_SENT_PG;
+        if (lo - from > STP_SENT_RING) from = lo - STP_SENT_RING;
+        if (a->txs) tx_ring_trim(a, from, lo);
+        for (uint64_t b = from; b < lo; b += STP_SENT_PG) {
+            stp_sent **pg = &a->sent[(b % STP_SENT_RING) / STP_SENT_PG];
+            free(*pg);
+            *pg = NULL;
+        }
+        a->sent_trim = lo;
+    }
+}
+
+stp_sent *stp_sent_make(stp_assoc *a, uint64_t n)
+{
+    if (!a->sent) return NULL;
+    stp_sent **pg = &a->sent[(n % STP_SENT_RING) / STP_SENT_PG];
+    if (!*pg) *pg = calloc(STP_SENT_PG, sizeof **pg);
+    return *pg ? &(*pg)[n % STP_SENT_PG] : NULL;
+}
+
+void stp_sent_free(stp_assoc *a)
+{
+    if (!a->sent) return;
+    for (uint32_t i = 0; i < STP_SENT_PAGES; i++) free(a->sent[i]);
+    free(a->sent);
+    a->sent = NULL;
 }
 
 /* Earliest time at which a packet sent at t can time out, given that the
@@ -408,8 +439,8 @@ cx_ns stp_sent_deadline(const stp_assoc *a)
 {
     uint64_t next = a->next_ctr[STP_DATA];
     for (uint64_t n = a->sent_lo; n < next; n++) {
-        const stp_sent *se = &a->sent[n % STP_SENT_RING];
-        if (se->state == STP_S_PENDING && se->nonce == n)
+        const stp_sent *se = stp_sent_peek(a, n);
+        if (se && se->state == STP_S_PENDING && se->nonce == n)
             return loss_deadline(a, se->t);
     }
     return STP_NEVER;

@@ -197,6 +197,10 @@ int main(void)
         uint16_t port = 0;
         CHECK(cx_udp_bind(0, &srv) == CX_OK && cx_udp_local(srv, &any, &port) == CX_OK);
         CHECK(cx_udp_open(&to, port, &cl) == CX_OK);
+        if (!cl) {                              /* no route to 10.9.0.4: d0 is missing */
+            cx_udp_close(srv);
+            goto pinned_done;
+        }
         cx_udp_send(cl, (const uint8_t *)"hi", 2);
         struct pollfd p = { cx_udp_fd(srv), POLLIN, 0 };
         poll(&p, 1, 1000);
@@ -215,6 +219,7 @@ int main(void)
         cx_udp_close(cl);
         cx_udp_close(srv);
     }
+pinned_done:
 
     cx_netwatch_close(w);
     printf("netns_live: %d/%d checks passed\n", checks - fails, checks);
