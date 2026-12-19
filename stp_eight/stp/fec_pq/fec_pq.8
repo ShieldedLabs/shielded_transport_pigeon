@@ -1,0 +1,998 @@
+// FEC for the post-quantum (pqIK3) connect magic: Wirehair V3 with the PQ
+// profile (WHV3K001, seed fixed per K). A port of stp_rust/src/fec_pq.rs; the
+// Rust names map 1:1 with a fec_pq_ / FecPq / FEC_PQ_ prefix (see
+// stp_eight/FEC_PQ.md). The Noise IK magic keeps Wirehair V1.
+//
+// Rules (PROTOCOL.md, "PQ FEC"):
+// - symbol size S is a multiple of 64 in 576..=16384, carried as S/64 - 1;
+// - a unit holds at most FEC_PQ_UNIT_CAP (32 MiB) bytes and FEC_PQ_MAX_K
+//   (60,000) symbols; every non-last unit of a segmented message is exactly
+//   FEC_PQ_UNIT_CAP bytes;
+// - a unit of one symbol (K = 1) is a repetition code: block 0 is the unit,
+//   every repair id carries the unit zero-padded to S;
+// - when a datagram cannot carry one S-byte symbol, the symbol travels as n
+//   pieces (fec_pq_piece_plan).
+//
+// Option<T> results become a bool plus out parameters, or 0 where 0 is never
+// a valid value (noted per function). Memory comes from wh3_alloc/wh3_free.
+// The plan cache is process-wide and not locked: use it from one thread.
+using #import _ "../wirehair3/wirehair3"
+#import math "math"
+
+const FEC_PQ_UNIT_CAP uint64 = 32 << 20
+const FEC_PQ_MIN_SYMBOL uint64 = 576
+const FEC_PQ_MAX_SYMBOL uint64 = 16384
+const FEC_PQ_SYMBOL_ALIGN uint64 = 64
+const FEC_PQ_MAX_K uint64 = 60000
+const FEC_PQ_DECODER_EXTRA_ROWS uint32 = 24
+const FEC_PQ_PLAN_CACHE_MAX_K uint64 = 256
+const FEC_PQ_PLAN_CACHE_ENTRIES uint64 = 64
+const FEC_PQ_MAX_PIECED_SYMBOL uint64 = 1152
+const FEC_PQ_PIECE_SLOTS uint64 = 64
+const FEC_PQ_PIECE_STATE_BYTES uint64 = FEC_PQ_PIECE_SLOTS * (FEC_PQ_MIN_SYMBOL + 128)
+const FEC_PQ_MAX_PIECES uint64 = 8
+const FEC_PQ_INLINE_SOLVE_BYTES uint64 = 256 << 10
+const FEC_PQ_REGISTER_STEP_IDS uint64 = 16 << 10
+const FEC_PQ_INLINE_SYM_MAX_BYTES uint64 = 2 << 20
+const FEC_PQ_SYM_MAX_K uint64 = 64
+const FEC_PQ_PIECE_MAX_GAP uint64 = 15
+const FEC_PQ_PIECE_CONT_KIND uint8 = 0xC0
+const FEC_PQ_PIECE_NONCE_WINDOW uint64 = 1024
+const FEC_PQ_PQ_HEADER uint64 = 20
+const FEC_PQ_PQ_SEGMENT_HEADER uint64 = 29
+const FEC_PQ_MAX_PIECE_BYTES uint64 = FEC_PQ_MIN_SYMBOL + FEC_PQ_PQ_SEGMENT_HEADER - 1
+
+#inline func fec_pq_div_ceil(a uint64, b uint64) uint64 { return (a + b - 1) / b }
+#inline func fec_pq_min(a uint64, b uint64) uint64 { if a < b { return a }; return b }
+
+func fec_pq_valid_symbol(s uint64) bool {
+    return s % FEC_PQ_SYMBOL_ALIGN == 0 && s >= FEC_PQ_MIN_SYMBOL && s <= FEC_PQ_MAX_SYMBOL
+}
+// Wire code of S (S/64 - 1); 0 for an invalid S (valid codes are 8..255).
+func fec_pq_symbol_code(s uint64) uint64 {
+    if !fec_pq_valid_symbol(s) { return 0 }
+    return s / FEC_PQ_SYMBOL_ALIGN - 1
+}
+// S from its wire code; 0 for codes below MIN_SYMBOL.
+func fec_pq_symbol_from_code(code uint8) uint64 {
+    var s = (code.(uint64) + 1) * FEC_PQ_SYMBOL_ALIGN
+    if !fec_pq_valid_symbol(s) { return 0 }
+    return s
+}
+// Sender's S for room bytes of symbol data: the largest valid S that fits,
+// or MIN_SYMBOL (sent in pieces) when not even that fits.
+func fec_pq_symbol_for_room(room uint64) uint64 {
+    var s = room / FEC_PQ_SYMBOL_ALIGN * FEC_PQ_SYMBOL_ALIGN
+    if s < FEC_PQ_MIN_SYMBOL { return FEC_PQ_MIN_SYMBOL }
+    if s > FEC_PQ_MAX_SYMBOL { return FEC_PQ_MAX_SYMBOL }
+    return s
+}
+// Source symbols of a unit; 0 when the unit is invalid.
+func fec_pq_block_count(len uint64, s uint64) uint64 {
+    if !fec_pq_valid_symbol(s) || len == 0 || len > FEC_PQ_UNIT_CAP { return 0 }
+    var k = fec_pq_div_ceil(len, s)
+    if k > FEC_PQ_MAX_K { return 0 }
+    return k
+}
+// Units of a message of total bytes.
+func fec_pq_unit_count(total uint64) uint64 {
+    return fec_pq_div_ceil(total, FEC_PQ_UNIT_CAP)
+}
+// (offset, len) of unit index of a total-byte message; false past the end.
+func fec_pq_unit_extent(total uint64, index uint64, offset *uint64, len *uint64) bool {
+    if index > 0xFFFF_FFFF_FFFF_FFFF / FEC_PQ_UNIT_CAP { return false }
+    var o = index * FEC_PQ_UNIT_CAP
+    if o >= total { return false }
+    offset.* = o
+    len.* = fec_pq_min(total - o, FEC_PQ_UNIT_CAP)
+    return true
+}
+
+// How a B-byte symbol block is split into datagrams (rooms capped at
+// MAX_PIECE_BYTES): n pieces, piece 0 holding len0 bytes. False if n would
+// exceed MAX_PIECES or a room is zero.
+func fec_pq_piece_plan(b uint64, first_room uint64, cont_room uint64, n *uint64, len0 *uint64) bool {
+    var fr = fec_pq_min(first_room, FEC_PQ_MAX_PIECE_BYTES)
+    var cr = fec_pq_min(cont_room, FEC_PQ_MAX_PIECE_BYTES)
+    if fr == 0 || cr == 0 { return false }
+    if b <= fr { n.* = 1; len0.* = b; return true }
+    var m = 1 + fec_pq_div_ceil(b - fr, cr)
+    if m > FEC_PQ_MAX_PIECES { return false }
+    n.* = m; len0.* = fr
+    return true
+}
+// (start, len) of piece j of an n-piece split of a B-byte block whose piece 0
+// holds len0 bytes.
+func fec_pq_piece_range(n uint64, len0 uint64, b uint64, j uint64, start *uint64, len *uint64) void {
+    if j == 0 { start.* = 0; len.* = len0; return }
+    var m = n - 1
+    var base = (b - len0) / m
+    var extra = (b - len0) % m
+    var k = j - 1
+    var small = m - extra
+    if k < small {
+        start.* = len0 + k * base; len.* = base
+    } else {
+        start.* = len0 + small * base + (k - small) * (base + 1); len.* = base + 1
+    }
+}
+// (S, n) for a datagram of payload bytes whose symbol frames carry a
+// header-byte header; false when even MAX_PIECES datagrams cannot carry 576.
+func fec_pq_symbol_for_payload(payload uint64, header uint64, s_out *uint64, n_out *uint64) bool {
+    if payload < header { return false }
+    var room = payload - header
+    if room >= FEC_PQ_MIN_SYMBOL { s_out.* = fec_pq_symbol_for_room(room); n_out.* = 1; return true }
+    if payload < 1 { return false }
+    var first = fec_pq_min(room, FEC_PQ_MAX_PIECE_BYTES)
+    var cont = fec_pq_min(payload - 1, FEC_PQ_MAX_PIECE_BYTES)
+    if first == 0 || cont == 0 { return false }
+    var n = 1 + fec_pq_div_ceil(FEC_PQ_MIN_SYMBOL - first, cont)
+    if n > FEC_PQ_MAX_PIECES { return false }
+    s_out.* = (first + (n - 1) * cont) / FEC_PQ_SYMBOL_ALIGN * FEC_PQ_SYMBOL_ALIGN
+    n_out.* = n
+    return true
+}
+
+// x^n as Rust's f64::powi (LLVM __powidf2): square-and-multiply.
+func fec_pq_powi(a0 float64, n0 uint64) float64 {
+    var a = a0
+    var b = n0
+    var r = 1.0
+    for true {
+        if b & 1 != 0 { r *= a }
+        b /= 2
+        if b == 0 { break }
+        a *= a
+    }
+    return r
+}
+// Effective symbol loss when each symbol needs all n of its datagrams:
+// 1 - (1 - p)^n. Exactly p for n <= 1.
+func fec_pq_symbol_loss(p float64, n uint64) float64 {
+    if n <= 1 || !(p > 0.0) { return p }
+    var q = p
+    if q > 1.0 { q = 1.0 }
+    return 1.0 - fec_pq_powi(1.0 - q, n)
+}
+// The same in parts per million. Identity for n <= 1.
+func fec_pq_symbol_loss_ppm(ppm uint32, n uint64) uint32 {
+    if n <= 1 { return ppm }
+    var x = math.Round(fec_pq_symbol_loss(ppm.(float64) / 1000000.0, n) * 1000000.0)
+    if x > 1000000.0 { x = 1000000.0 }
+    if !(x > 0.0) { return 0 }
+    return x.(uint32)
+}
+
+// ---- Plan cache: one Wirehair V3 encoder plan per K (2..=PLAN_CACHE_MAX_K),
+// LRU, shared by reference count (the cache holds one reference).
+type FecPqPlan struct {
+    plan Wh3EncoderPlan
+    k uint64
+    refs uint64
+}
+type FecPqPlanCache struct {
+    plans [FEC_PQ_PLAN_CACHE_ENTRIES]*FecPqPlan   // oldest first
+    n uint64
+    hits uint64
+    misses uint64
+}
+var fec_pq_plans FecPqPlanCache
+
+// (hits, misses) of the plan cache since process start.
+func fec_pq_plan_cache_stats(hits *uint64, misses *uint64) void {
+    hits.* = fec_pq_plans.hits
+    misses.* = fec_pq_plans.misses
+}
+// Drops one reference to p (null is ignored); the last frees the plan.
+func fec_pq_plan_release(p *FecPqPlan) void {
+    if p == null { return }
+    p.refs -= 1
+    if p.refs == 0 {
+        wh3_encoder_plan_free(*p.plan)
+        wh3_free(p, sizeof(FecPqPlan).(uint64))
+    }
+}
+func fec_pq_plan_cache_remove(i uint64) void {
+    var c = *fec_pq_plans
+    for var j = i; j + 1 < c.n { c.plans[j] = c.plans[j + 1]; j += 1 }
+    c.n -= 1
+    c.plans[c.n] = null
+}
+// The PQ encoder plan for K (2..=PLAN_CACHE_MAX_K), from the LRU cache or
+// built and cached; null otherwise. The caller owns one reference
+// (fec_pq_plan_release).
+func fec_pq_cached_plan(k uint64) *FecPqPlan {
+    if k < 2 || k > FEC_PQ_PLAN_CACHE_MAX_K { return null }
+    var c = *fec_pq_plans
+    for var i uint64 = 0; i < c.n {
+        var p = c.plans[i]
+        if p.k == k {
+            fec_pq_plan_cache_remove(i)
+            c.plans[c.n] = p; c.n += 1
+            c.hits += 1
+            p.refs += 1
+            return p
+        }
+        i += 1
+    }
+    c.misses += 1
+    var desc Wh3Descriptor
+    if wh3_descriptor_new_pq(*desc, k * FEC_PQ_MIN_SYMBOL, FEC_PQ_MIN_SYMBOL.(uint32)) != WH3_OK { return null }
+    var p = wh3_alloc(sizeof(FecPqPlan).(uint64)).(*FecPqPlan)
+    if wh3_encoder_plan_new(*p.plan, *desc) != WH3_OK {
+        wh3_free(p, sizeof(FecPqPlan).(uint64))
+        return null
+    }
+    p.k = k
+    p.refs = 2
+    if c.n >= FEC_PQ_PLAN_CACHE_ENTRIES {
+        var old = c.plans[0]
+        fec_pq_plan_cache_remove(0)
+        fec_pq_plan_release(old)
+    }
+    c.plans[c.n] = p; c.n += 1
+    return p
+}
+// The cached plan for K if a local encoder put one there: a lookup only (no
+// build, no LRU promotion). null for K <= SYM_MAX_K. The caller owns one
+// reference.
+func fec_pq_peek_plan(k uint64) *FecPqPlan {
+    if k < FEC_PQ_SYM_MAX_K + 1 || k > FEC_PQ_PLAN_CACHE_MAX_K { return null }
+    var c = *fec_pq_plans
+    for var i uint64 = 0; i < c.n {
+        if c.plans[i].k == k { c.plans[i].refs += 1; return c.plans[i] }
+        i += 1
+    }
+    return null
+}
+
+// ---- Encoder: a finished PQ encoder for one unit, message[start..start+len].
+// The message bytes belong to the caller and must outlive the encoder.
+type FecPqEncoder struct {
+    has_enc bool
+    enc Wh3Encoder
+    plan *FecPqPlan
+    message [*]uint8
+    start uint64
+    len uint64
+    s uint64
+}
+// Writes block id into out (at least S bytes); returns its length, 0 on
+// failure (a block is never empty).
+func fec_pq_encoder_block_into(e *FecPqEncoder, id uint32, out [*]uint8, out_len uint64) uint64 {
+    if out_len < e.s { return 0 }
+    if e.has_enc {
+        var n uint64 = 0
+        if wh3_encoder_emit_packet_into(*e.enc, id, out, out_len, *n) != WH3_OK { return 0 }
+        return n
+    }
+    wh3_copy(out, e.message + e.start, e.len)
+    if id == 0 { return e.len }
+    wh3_zero(out + e.len, e.s - e.len)
+    return e.s
+}
+func fec_pq_encoder_s(e *FecPqEncoder) uint64 { return e.s }
+func fec_pq_encoder_len(e *FecPqEncoder) uint64 { return e.len }
+func fec_pq_encoder_free(e *FecPqEncoder) void {
+    if e.has_enc { wh3_encoder_free(*e.enc) }
+    fec_pq_plan_release(e.plan)
+    e.* = {0}
+}
+
+// ---- EncodeJob: builds a FecPqEncoder in bounded steps. Small K use a cached
+// plan and finish in the first step; larger K run a wh3 encoder job.
+const FEC_PQ_JOB_START uint64 = 0
+const FEC_PQ_JOB_RUNNING uint64 = 1
+const FEC_PQ_JOB_DONE uint64 = 2
+const FEC_PQ_JOB_FAILED uint64 = 3
+type FecPqEncodeJob struct {
+    state uint64
+    job *Wh3EncoderJob      // RUNNING
+    enc FecPqEncoder        // DONE
+    message [*]uint8
+    start uint64
+    len uint64
+    s uint64
+    k uint64
+}
+// A job for message[start..start+len] (message_len bytes in all) at symbol
+// size s; false for an invalid unit. The message must outlive the job and
+// its encoder.
+func fec_pq_encode_job_new(j *FecPqEncodeJob, message [*]uint8, message_len uint64, start uint64, len uint64, s uint64) bool {
+    j.* = {0}
+    var k = fec_pq_block_count(len, s)
+    if k == 0 { return false }
+    if start > message_len || len > message_len - start { return false }
+    j.message = message; j.start = start; j.len = len; j.s = s; j.k = k
+    j.state = FEC_PQ_JOB_START
+    return true
+}
+func fec_pq_encode_job_encoder(j *FecPqEncodeJob, plan *FecPqPlan) void {
+    j.enc.plan = plan
+    j.enc.message = j.message; j.enc.start = j.start; j.enc.len = j.len; j.enc.s = j.s
+    j.state = FEC_PQ_JOB_DONE
+}
+func fec_pq_encode_job_start(j *FecPqEncodeJob) void {
+    j.enc = {0}
+    if j.k == 1 { fec_pq_encode_job_encoder(j, null); return }
+    var desc Wh3Descriptor
+    if wh3_descriptor_new_pq(*desc, j.len, j.s.(uint32)) != WH3_OK { j.state = FEC_PQ_JOB_FAILED; return }
+    var unit = j.message + j.start
+    var plan = fec_pq_cached_plan(j.k)
+    if plan != null {
+        if wh3_encoder_with_pq_plan(*j.enc.enc, *plan.plan, *desc, unit, j.len) != WH3_OK {
+            fec_pq_plan_release(plan)
+            j.state = FEC_PQ_JOB_FAILED
+            return
+        }
+        j.enc.has_enc = true
+        fec_pq_encode_job_encoder(j, plan)
+        return
+    }
+    var job = wh3_alloc(sizeof(Wh3EncoderJob).(uint64)).(*Wh3EncoderJob)
+    if wh3_encoder_job_new(job, *desc, unit, j.len) != WH3_OK {
+        wh3_encoder_job_free(job)
+        wh3_free(job, sizeof(Wh3EncoderJob).(uint64))
+        j.state = FEC_PQ_JOB_FAILED
+        return
+    }
+    j.job = job
+    j.state = FEC_PQ_JOB_RUNNING
+}
+func fec_pq_encode_job_drop_job(j *FecPqEncodeJob) void {
+    if j.job != null {
+        wh3_encoder_job_free(j.job)
+        wh3_free(j.job, sizeof(Wh3EncoderJob).(uint64))
+        j.job = null
+    }
+}
+// Advances the job while budget allows: WH3_JOB_PENDING, WH3_JOB_READY or
+// WH3_JOB_FAILED.
+func fec_pq_encode_job_run(j *FecPqEncodeJob, budget *Wh3Budget) uint64 {
+    for true {
+        if j.state == FEC_PQ_JOB_DONE { return WH3_JOB_READY }
+        if j.state == FEC_PQ_JOB_FAILED { return WH3_JOB_FAILED }
+        if j.state == FEC_PQ_JOB_RUNNING {
+            var r = wh3_encoder_job_run(j.job, budget)
+            if r == WH3_JOB_PENDING { return WH3_JOB_PENDING }
+            if r == WH3_JOB_FAILED {
+                fec_pq_encode_job_drop_job(j)
+                j.state = FEC_PQ_JOB_FAILED
+                return WH3_JOB_FAILED
+            }
+            j.state = FEC_PQ_JOB_FAILED
+            j.enc = {0}
+            if wh3_encoder_job_into_encoder(j.job, *j.enc.enc) {
+                j.enc.has_enc = true
+                fec_pq_encode_job_encoder(j, null)
+            }
+            fec_pq_encode_job_drop_job(j)
+            continue
+        }
+        if !wh3_budget_take(budget) { return WH3_JOB_PENDING }
+        fec_pq_encode_job_start(j)
+    }
+    return WH3_JOB_FAILED
+}
+// Moves the encoder out once run returned WH3_JOB_READY; false otherwise.
+// The job is spent either way (no free needed after true).
+func fec_pq_encode_job_finish(j *FecPqEncodeJob, e *FecPqEncoder) bool {
+    if j.state != FEC_PQ_JOB_DONE { fec_pq_encode_job_free(j); return false }
+    e.* = j.enc
+    j.enc = {0}
+    j.state = FEC_PQ_JOB_FAILED
+    return true
+}
+// Frees whatever the job holds (an unfinished job, or an unclaimed encoder).
+func fec_pq_encode_job_free(j *FecPqEncodeJob) void {
+    fec_pq_encode_job_drop_job(j)
+    if j.state == FEC_PQ_JOB_DONE { fec_pq_encoder_free(*j.enc) }
+    j.state = FEC_PQ_JOB_FAILED
+}
+
+// Memory a FecPqDecoder for this unit may hold, including its output; 0 for
+// an invalid unit.
+func fec_pq_decoder_charge(len uint64, s uint64) uint64 {
+    var k = fec_pq_block_count(len, s)
+    if k == 0 { return 0 }
+    if k == 1 { return len + 4096 }
+    var desc Wh3Descriptor
+    if wh3_descriptor_new_pq(*desc, len, s.(uint32)) != WH3_OK { return 0 }
+    var r = wh3_decoder_requirements(*desc, FEC_PQ_DECODER_EXTRA_ROWS)
+    return r.arena_bytes + len + 4096
+}
+
+// ---- Decoder. Results of add and run (Rust Ok(Push) / Err(PushError)).
+const FEC_PQ_NEED_MORE uint64 = 0
+const FEC_PQ_DONE uint64 = 1
+// Wrong length or conflicting duplicate: ignore the packet.
+const FEC_PQ_BAD_BLOCK uint64 = 2
+// The unit cannot be decoded any more.
+const FEC_PQ_FAILED uint64 = 3
+
+// A PQ decoder for one unit. Systematic blocks are written straight into the
+// output; the Wirehair V3 solver is made on the first repair block, the
+// systematic blocks already home are registered with it in place, and the
+// solve writes only the missing blocks. A deferred decoder does that work in
+// bounded steps through fec_pq_decoder_run. The struct may be moved; it owns
+// heap state, released by fec_pq_decoder_free.
+type FecPqDecoder struct {
+    len uint64
+    s uint64
+    k uint64
+    out [*]uint8          // len bytes once the first block arrives
+    seen [*]uint64        // systematic blocks present in out (bitset)
+    seen_words uint64
+    sys uint64
+    dec *Wh3Decoder
+    plan *FecPqPlan
+    replay uint64
+    done bool
+    deferred bool
+}
+// A decoder for a len-byte unit at symbol size s; false for an invalid unit.
+func fec_pq_decoder_new(d *FecPqDecoder, len uint64, s uint64) bool {
+    d.* = {0}
+    var k = fec_pq_block_count(len, s)
+    if k == 0 { return false }
+    if k > 1 {
+        var desc Wh3Descriptor
+        if wh3_descriptor_new_pq(*desc, len, s.(uint32)) != WH3_OK { return false }
+    }
+    d.len = len; d.s = s; d.k = k
+    d.seen_words = fec_pq_div_ceil(k, 64)
+    d.seen = wh3_alloc(d.seen_words * 8).([*]uint64)
+    return true
+}
+func fec_pq_decoder_drop_dec(d *FecPqDecoder) void {
+    if d.dec != null {
+        wh3_decoder_free(d.dec)
+        wh3_free(d.dec, sizeof(Wh3Decoder).(uint64))
+        d.dec = null
+    }
+    fec_pq_plan_release(d.plan)
+    d.plan = null
+}
+func fec_pq_decoder_free(d *FecPqDecoder) void {
+    fec_pq_decoder_drop_dec(d)
+    if d.out != null { wh3_free(d.out, d.len) }
+    if d.seen != null { wh3_free(d.seen, d.seen_words * 8) }
+    d.* = {0}
+}
+// Leave solver work to run (unless the unit is at most INLINE_SOLVE_BYTES).
+func fec_pq_decoder_set_deferred(d *FecPqDecoder, deferred bool) void { d.deferred = deferred }
+// Length of block id.
+func fec_pq_decoder_block_len(len uint64, s uint64, id uint32) uint64 {
+    var k = fec_pq_div_ceil(len, s)
+    var i = id.(uint64)
+    if i + 1 < k || i >= k { return s }
+    return len - (k - 1) * s
+}
+func fec_pq_decoder_has(d *FecPqDecoder, id uint64) bool {
+    return (d.seen[id / 64] >> (id % 64)) & 1 != 0
+}
+func fec_pq_decoder_map(e uint64) uint64 {
+    if e == WH3_ERR_POOL_FULL || e == WH3_ERR_INVALID_SIZE || e == WH3_ERR_BAD_SEED || e == WH3_ERR_UNSUPPORTED_PROFILE || e == WH3_ERR_NOT_READY {
+        return FEC_PQ_FAILED
+    }
+    return FEC_PQ_BAD_BLOCK
+}
+// Pushes a repair row (a full row pool drops it). FEC_PQ_NEED_MORE or an error.
+func fec_pq_decoder_feed(dec *Wh3Decoder, id uint32, data [*]uint8, n uint64) uint64 {
+    var r = wh3_decoder_push_packet_deferred(dec, id, data, n)
+    if wh3_is_err(r) && r != WH3_ERR_POOL_FULL { return fec_pq_decoder_map(r) }
+    return FEC_PQ_NEED_MORE
+}
+// Registers systematic block id, already home in out (a full pool drops it).
+func fec_pq_decoder_register(dec *Wh3Decoder, id uint32) uint64 {
+    var r = wh3_decoder_push_in_place(dec, id)
+    if wh3_is_err(r) && r != WH3_ERR_POOL_FULL { return fec_pq_decoder_map(r) }
+    return FEC_PQ_NEED_MORE
+}
+func fec_pq_decoder_status(d *FecPqDecoder) uint64 {
+    if d.done { return FEC_PQ_DONE }
+    return FEC_PQ_NEED_MORE
+}
+// Adds block id (data_len bytes): FEC_PQ_NEED_MORE, FEC_PQ_DONE,
+// FEC_PQ_BAD_BLOCK or FEC_PQ_FAILED.
+func fec_pq_decoder_add(d *FecPqDecoder, id uint32, data [*]uint8, data_len uint64) uint64 {
+    if data_len != fec_pq_decoder_block_len(d.len, d.s, id) { return FEC_PQ_BAD_BLOCK }
+    if d.k == 1 {
+        if id != 0 {
+            for var i = d.len; i < data_len { if data[i] != 0 { return FEC_PQ_BAD_BLOCK }; i += 1 }
+        }
+        if d.done {
+            if mem_equal(d.out, data, d.len) { return FEC_PQ_DONE }
+            return FEC_PQ_BAD_BLOCK
+        }
+        if d.out == null { d.out = wh3_alloc(d.len).([*]uint8) }
+        wh3_copy(d.out, data, d.len)
+        d.done = true
+        return FEC_PQ_DONE
+    }
+    if d.out == null { d.out = wh3_alloc(d.len).([*]uint8) }
+    var i = id.(uint64)
+    if i < d.k {
+        var held = d.done || fec_pq_decoder_has(d, i)
+        var at = d.out + i * d.s
+        if held {
+            // A duplicate (or a block after completion) must match what is
+            // held; never rewritten: a pending in-place solve may read it.
+            if mem_equal(at, data, data_len) { return fec_pq_decoder_status(d) }
+            return FEC_PQ_BAD_BLOCK
+        }
+        wh3_copy(at, data, data_len)
+        d.seen[i / 64] |= 1.(uint64) << (i % 64)
+        d.sys += 1
+        if d.sys == d.k {
+            // Every source block arrived: nothing to solve.
+            fec_pq_decoder_drop_dec(d)
+            d.done = true
+            return FEC_PQ_DONE
+        }
+        if i < d.replay && d.dec != null {
+            var r = fec_pq_decoder_register(d.dec, id)
+            if r != FEC_PQ_NEED_MORE { return r }
+        }
+    } else {
+        if d.done { return FEC_PQ_DONE }
+        if d.dec == null {
+            var desc Wh3Descriptor
+            if wh3_descriptor_new_pq(*desc, d.len, d.s.(uint32)) != WH3_OK { return FEC_PQ_FAILED }
+            var dec = wh3_alloc(sizeof(Wh3Decoder).(uint64)).(*Wh3Decoder)
+            if wh3_decoder_new_deferred(dec, *desc, FEC_PQ_DECODER_EXTRA_ROWS) != WH3_OK {
+                wh3_decoder_free(dec)
+                wh3_free(dec, sizeof(Wh3Decoder).(uint64))
+                return FEC_PQ_FAILED
+            }
+            d.dec = dec
+            fec_pq_plan_release(d.plan)
+            d.plan = fec_pq_peek_plan(d.k)
+            d.replay = 0
+        }
+        var r = fec_pq_decoder_feed(d.dec, id, data, data_len)
+        if r != FEC_PQ_NEED_MORE { return r }
+    }
+    // A small unit is solved here, unless its symbolic decode would be long.
+    var inline = d.k * d.s <= FEC_PQ_INLINE_SOLVE_BYTES && (d.k > FEC_PQ_SYM_MAX_K || (d.k - d.sys) * d.k * d.s <= FEC_PQ_INLINE_SYM_MAX_BYTES)
+    if !d.deferred || inline {
+        var b = wh3_budget_unlimited()
+        return fec_pq_decoder_run(d, *b)
+    }
+    return fec_pq_decoder_status(d)
+}
+// True while run has work to do without new blocks.
+func fec_pq_decoder_pending(d *FecPqDecoder) bool {
+    if d.dec == null || d.done { return false }
+    if d.replay < d.k { return true }
+    if d.plan != null { return wh3_decoder_solve_pending_with_plan(d.dec) }
+    return wh3_decoder_solve_pending(d.dec)
+}
+// Advances registration and the in-place solve, one bounded step per budget
+// step: FEC_PQ_NEED_MORE, FEC_PQ_DONE or an error.
+func fec_pq_decoder_run(d *FecPqDecoder, budget *Wh3Budget) uint64 {
+    for fec_pq_decoder_pending(d) && wh3_budget_take(budget) {
+        if d.replay < d.k {
+            var to = fec_pq_min(d.k, d.replay + FEC_PQ_REGISTER_STEP_IDS)
+            for var i = d.replay; i < to {
+                if fec_pq_decoder_has(d, i) {
+                    var r = fec_pq_decoder_register(d.dec, i.(uint32))
+                    if r != FEC_PQ_NEED_MORE { return r }
+                }
+                i += 1
+            }
+            d.replay = to
+        } else {
+            var step = wh3_budget_steps(1)
+            var st uint64 = 0
+            if d.plan != null {
+                st = wh3_decoder_run_solve_in_place_with_plan(d.dec, *d.plan.plan, d.out, d.len, *step)
+            } else {
+                st = wh3_decoder_run_solve_in_place(d.dec, d.out, d.len, *step)
+            }
+            if wh3_is_err(st) { return fec_pq_decoder_map(st) }
+            if st == WH3_DECODED {
+                // Every missing block is at its home in out.
+                fec_pq_decoder_drop_dec(d)
+                d.done = true
+            }
+        }
+    }
+    return fec_pq_decoder_status(d)
+}
+func fec_pq_decoder_is_done(d *FecPqDecoder) bool { return d.done }
+func fec_pq_decoder_k(d *FecPqDecoder) uint64 { return d.k }
+// The decoded unit (len bytes) once done, else null. The buffer then belongs
+// to the caller (free it with fec_pq_unit_free(p, len)); the decoder is spent.
+func fec_pq_decoder_take(d *FecPqDecoder) [*]uint8 {
+    if !d.done { return null }
+    var p = d.out
+    d.out = null
+    return p
+}
+func fec_pq_unit_free(p [*]uint8, len uint64) void { wh3_free(p, len) }
+// Writes the decoded unit into out (exactly len bytes).
+func fec_pq_decoder_recover_into(d *FecPqDecoder, out [*]uint8, out_len uint64) bool {
+    if out_len != d.len || !d.done || d.out == null { return false }
+    wh3_copy(out, d.out, d.len)
+    return true
+}
+
+func mem_equal(a [*]uint8, b [*]uint8, n uint64) bool {
+    for var i uint64 = 0; i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+// ---- Pieces: one symbol (S <= MAX_PIECED_SYMBOL) split over several
+// datagrams on a path whose datagram cannot carry a 576-byte symbol frame.
+// First piece: kind ((n + 1) << 4) | base (base 4 or 6), the usual PQ
+// kind-4/6 header (L covers header + piece 0) and piece 0. Continuation: kind
+// 0xC0 | d (d = 1..=15: the predecessor is the packet with nonce - d), the
+// piece bytes, then padding.
+const FEC_PQ_PIECE_NONE uint8 = 0
+const FEC_PQ_PIECE_FIRST uint8 = 1
+const FEC_PQ_PIECE_CONTINUATION uint8 = 2
+// Rust Option<PieceKind>: tag NONE, FIRST (base, n) or CONTINUATION (gap).
+type FecPqPieceKind struct {
+    tag uint8
+    base uint8
+    n uint64
+    gap uint64
+}
+func fec_pq_first_piece_kind(base uint8, n uint64) uint8 {
+    return ((n + 1).(uint8) << 4) | base
+}
+// The kind byte of a continuation gap nonces after its predecessor; 0 when
+// gap is outside 1..=PIECE_MAX_GAP.
+func fec_pq_continuation_kind(gap uint64) uint8 {
+    if gap < 1 || gap > FEC_PQ_PIECE_MAX_GAP { return 0 }
+    return FEC_PQ_PIECE_CONT_KIND | gap.(uint8)
+}
+func fec_pq_piece_kind(kind uint8) FecPqPieceKind {
+    var r FecPqPieceKind
+    var hi = kind >> 4
+    var lo = kind & 0x0f
+    if hi == FEC_PQ_PIECE_CONT_KIND >> 4 && lo != 0 {
+        r.tag = FEC_PQ_PIECE_CONTINUATION; r.gap = lo.(uint64)
+        return r
+    }
+    if hi == 0 { return r }
+    var n = hi.(uint64) - 1
+    if n >= 2 && n <= FEC_PQ_MAX_PIECES && (lo == 4 || lo == 6) {
+        r.tag = FEC_PQ_PIECE_FIRST; r.base = lo; r.n = n
+    }
+    return r
+}
+
+#inline func fec_pq_le32(p [*]uint8) uint64 {
+    return p[0].(uint64) | (p[1].(uint64) << 8) | (p[2].(uint64) << 16) | (p[3].(uint64) << 24)
+}
+// (header bytes, block length B) of a PQ symbol frame header (kind byte
+// ignored, base given). Pieces are only valid for S <= MAX_PIECED_SYMBOL.
+func fec_pq_header_block(base uint8, frame [*]uint8, frame_len uint64, hdr *uint64, b *uint64) bool {
+    if frame_len < 15 { return false }
+    var id = fec_pq_le32(frame + 11).(uint32)
+    var h uint64 = 0
+    var unit_len uint64 = 0
+    var code uint8 = 0
+    if base == 4 {
+        if frame_len < 20 { return false }
+        h = FEC_PQ_PQ_HEADER; unit_len = fec_pq_le32(frame + 15); code = frame[19]
+    } else {
+        if frame_len < 29 { return false }
+        var total = fec_pq_le32(frame + 24)
+        var off uint64 = 0
+        if !fec_pq_unit_extent(total, frame[28].(uint64), *off, *unit_len) { return false }
+        h = FEC_PQ_PQ_SEGMENT_HEADER; code = frame[15]
+    }
+    var s = fec_pq_symbol_from_code(code)
+    if s == 0 || s > FEC_PQ_MAX_PIECED_SYMBOL { return false }
+    if fec_pq_block_count(unit_len, s) == 0 { return false }
+    hdr.* = h
+    b.* = fec_pq_decoder_block_len(unit_len, s, id)
+    return true
+}
+
+// The first piece is at most a kind-6 header plus MAX_PIECE_BYTES.
+const FEC_PQ_SPLIT_FIRST_MAX uint64 = FEC_PQ_PQ_SEGMENT_HEADER + FEC_PQ_MAX_PIECE_BYTES
+// Rust (Vec<u8>, Vec<Vec<u8>>): the first piece's frame (first[..first_len])
+// and n - 1 continuations; continuation j (1..n) is the rest_len[j] bytes at
+// frame + rest_start[j] of the frame that was split (not copied).
+type FecPqSplit struct {
+    n uint64
+    first_len uint64
+    first [FEC_PQ_SPLIT_FIRST_MAX]uint8
+    rest_start [FEC_PQ_MAX_PIECES]uint64
+    rest_len [FEC_PQ_MAX_PIECES]uint64
+}
+// Sender: splits a complete PQ symbol frame ([4 or 6][L][header][B bytes],
+// nothing after it) for datagrams of payload bytes. False when it fits one
+// datagram or cannot be split. Each continuation goes out as
+// [fec_pq_continuation_kind(gap)][bytes], gap (1..=15) nonces after its
+// predecessor.
+func fec_pq_split_symbol_frame(frame [*]uint8, frame_len uint64, payload uint64, out *FecPqSplit) bool {
+    if frame_len <= payload { return false }
+    var base = frame[0]
+    var hdr uint64 = 0
+    var b uint64 = 0
+    if !fec_pq_header_block(base, frame, frame_len, *hdr, *b) { return false }
+    if frame_len != hdr + b { return false }
+    if payload < hdr || payload < 1 { return false }
+    var n uint64 = 0
+    var len0 uint64 = 0
+    if !fec_pq_piece_plan(b, payload - hdr, payload - 1, *n, *len0) { return false }
+    if n < 2 { return false }
+    out.n = n
+    out.first_len = hdr + len0
+    wh3_copy(*out.first[0], frame, hdr + len0)
+    out.first[0] = fec_pq_first_piece_kind(base, n)
+    var l = hdr - 3 + len0
+    out.first[1] = (l & 0xff).(uint8); out.first[2] = ((l >> 8) & 0xff).(uint8)
+    out.rest_start[0] = 0; out.rest_len[0] = 0
+    for var j uint64 = 1; j < n {
+        var st uint64 = 0
+        var ln uint64 = 0
+        fec_pq_piece_range(n, len0, b, j, *st, *ln)
+        out.rest_start[j] = hdr + st; out.rest_len[j] = ln
+        j += 1
+    }
+    return true
+}
+
+// Whether an n-piece split of a B-byte block with a len0-byte piece 0 is
+// valid.
+func fec_pq_piece_split_valid(b uint64, n uint64, len0 uint64) bool {
+    return n >= 2 && n <= FEC_PQ_MAX_PIECES && len0 >= 1 && len0 <= FEC_PQ_MAX_PIECE_BYTES && len0 < b &&
+        b - len0 >= n - 1 && fec_pq_div_ceil(b - len0, n - 1) <= FEC_PQ_MAX_PIECE_BYTES
+}
+
+// PieceAssembler.push results (Rust PieceInput).
+// The datagram does not start with a piece kind.
+const FEC_PQ_PIECE_NOT_PIECE uint64 = 0
+// Held, waiting for the rest of its train.
+const FEC_PQ_PIECE_HELD uint64 = 1
+// A train completed: the frame is fec_pq_piece_assembler_frame(a), a.frame_len
+// bytes, valid until the next push.
+const FEC_PQ_PIECE_COMPLETE uint64 = 2
+// Discarded (malformed, duplicate, or a fork).
+const FEC_PQ_PIECE_DROPPED uint64 = 3
+
+const FEC_PQ_PIECE_SLOT_BYTES uint64 = FEC_PQ_MIN_SYMBOL + 128
+const FEC_PQ_PIECE_FRAME_MAX uint64 = FEC_PQ_PQ_SEGMENT_HEADER + FEC_PQ_MAX_PIECED_SYMBOL
+const FEC_PQ_PIECE_ARENA_BYTES uint64 = FEC_PQ_PIECE_STATE_BYTES + FEC_PQ_PIECE_FRAME_MAX
+
+type FecPqHeldPiece struct {
+    nonce uint64
+    has_prev bool       // false for a first piece
+    prev uint64
+    is_first bool
+    base uint8          // first piece: base, n, header bytes, B, piece 0 bytes
+    n uint64
+    hdr uint64
+    b uint64
+    len0 uint64
+    slot uint64         // bytes at arena + slot * PIECE_SLOT_BYTES
+    bytes_len uint64
+}
+// Receiver: bounded reassembly of piece trains for one connection. Holds at
+// most PIECE_SLOTS pieces (PIECE_STATE_BYTES of slots, allocated at the first
+// piece); the oldest is evicted first, and pieces more than
+// PIECE_NONCE_WINDOW nonces old are dropped. Zero it to start; release with
+// fec_pq_piece_assembler_free.
+type FecPqPieceAssembler struct {
+    // For the integrator: STP's charge of PIECE_STATE_BYTES against the
+    // connection's receive budget (Rust's reservation); never touched here.
+    reservation uint64
+    held [FEC_PQ_PIECE_SLOTS]FecPqHeldPiece   // oldest first
+    nheld uint64
+    used uint64          // bitset of busy slots
+    arena [*]uint8
+    newest uint64
+    dropped uint64
+    evicted uint64
+    frame_len uint64
+}
+func fec_pq_piece_assembler_held(a *FecPqPieceAssembler) uint64 { return a.nheld }
+func fec_pq_piece_assembler_frame(a *FecPqPieceAssembler) [*]uint8 {
+    return a.arena + FEC_PQ_PIECE_STATE_BYTES
+}
+func fec_pq_piece_assembler_free(a *FecPqPieceAssembler) void {
+    if a.arena != null { wh3_free(a.arena, FEC_PQ_PIECE_ARENA_BYTES) }
+    a.arena = null
+    a.nheld = 0
+    a.used = 0
+    a.frame_len = 0
+}
+func fec_pq_piece_bytes(a *FecPqPieceAssembler, i uint64) [*]uint8 {
+    return a.arena + a.held[i].slot * FEC_PQ_PIECE_SLOT_BYTES
+}
+func fec_pq_piece_find(a *FecPqPieceAssembler, nonce uint64) sint64 {
+    for var i uint64 = 0; i < a.nheld {
+        if a.held[i].nonce == nonce { return i.(sint64) }
+        i += 1
+    }
+    return -1
+}
+func fec_pq_piece_find_next(a *FecPqPieceAssembler, prev uint64) sint64 {
+    for var i uint64 = 0; i < a.nheld {
+        if a.held[i].has_prev && a.held[i].prev == prev { return i.(sint64) }
+        i += 1
+    }
+    return -1
+}
+func fec_pq_piece_remove(a *FecPqPieceAssembler, i uint64) void {
+    a.used &= ~(1.(uint64) << a.held[i].slot)
+    for var j = i; j + 1 < a.nheld { a.held[j] = a.held[j + 1]; j += 1 }
+    a.nheld -= 1
+}
+// Removes every held piece whose nonce is in list[..n] (order kept).
+func fec_pq_piece_remove_listed(a *FecPqPieceAssembler, list [*]uint64, n uint64) void {
+    var i uint64 = 0
+    for i < a.nheld {
+        var hit = false
+        for var t uint64 = 0; t < n { if list[t] == a.held[i].nonce { hit = true }; t += 1 }
+        if hit { fec_pq_piece_remove(a, i) } else { i += 1 }
+    }
+}
+func fec_pq_listed(list [*]uint64, n uint64, x uint64) bool {
+    for var t uint64 = 0; t < n { if list[t] == x { return true }; t += 1 }
+    return false
+}
+
+// Feeds one authenticated datagram payload received with nonce:
+// FEC_PQ_PIECE_NOT_PIECE, _HELD, _COMPLETE or _DROPPED.
+func fec_pq_piece_assembler_push(a *FecPqPieceAssembler, nonce uint64, payload [*]uint8, payload_len uint64) uint64 {
+    a.frame_len = 0
+    if payload_len == 0 { return FEC_PQ_PIECE_NOT_PIECE }
+    var kind = fec_pq_piece_kind(payload[0])
+    if kind.tag == FEC_PQ_PIECE_NONE { return FEC_PQ_PIECE_NOT_PIECE }
+    if nonce > a.newest { a.newest = nonce }
+    var floor uint64 = 0
+    if a.newest > FEC_PQ_PIECE_NONCE_WINDOW { floor = a.newest - FEC_PQ_PIECE_NONCE_WINDOW }
+    var i uint64 = 0
+    for i < a.nheld {
+        if a.held[i].nonce < floor { fec_pq_piece_remove(a, i); a.evicted += 1 } else { i += 1 }
+    }
+    if nonce < floor || fec_pq_piece_find(a, nonce) >= 0 {
+        a.dropped += 1
+        return FEC_PQ_PIECE_DROPPED
+    }
+    var p FecPqHeldPiece
+    p.nonce = nonce
+    var src = payload
+    var src_len uint64 = 0
+    if kind.tag == FEC_PQ_PIECE_FIRST {
+        var hdr uint64 = 0
+        var b uint64 = 0
+        if !fec_pq_header_block(kind.base, payload, payload_len, *hdr, *b) {
+            a.dropped += 1
+            return FEC_PQ_PIECE_DROPPED
+        }
+        // Piece 0's length comes from L; the split it implies is checked
+        // before anything is held.
+        var l = payload[1].(uint64) | (payload[2].(uint64) << 8)
+        var len0 uint64 = 0
+        if l > hdr - 3 { len0 = l - (hdr - 3) }
+        if l < hdr - 3 || !fec_pq_piece_split_valid(b, kind.n, len0) || payload_len < hdr + len0 {
+            a.dropped += 1
+            return FEC_PQ_PIECE_DROPPED
+        }
+        p.is_first = true; p.base = kind.base; p.n = kind.n; p.hdr = hdr; p.b = b; p.len0 = len0
+        src_len = hdr + len0
+    } else {
+        if nonce < kind.gap {
+            a.dropped += 1
+            return FEC_PQ_PIECE_DROPPED
+        }
+        var prev = nonce - kind.gap
+        var sibling = fec_pq_piece_find_next(a, prev)
+        if sibling >= 0 {
+            // Fork: two continuations claim one predecessor. Discard the train.
+            fec_pq_piece_discard_train(a, sibling.(uint64))
+            a.dropped += 1
+            return FEC_PQ_PIECE_DROPPED
+        }
+        p.has_prev = true; p.prev = prev
+        var end = fec_pq_min(payload_len, 1 + FEC_PQ_MAX_PIECE_BYTES)
+        src = payload + 1
+        src_len = end - 1
+    }
+    if a.nheld >= FEC_PQ_PIECE_SLOTS {
+        fec_pq_piece_remove(a, 0)
+        a.evicted += 1
+    }
+    if a.arena == null { a.arena = wh3_alloc(FEC_PQ_PIECE_ARENA_BYTES).([*]uint8) }
+    var slot = wh3_ctz(~a.used)
+    a.used |= 1.(uint64) << slot
+    p.slot = slot
+    p.bytes_len = src_len
+    a.held[a.nheld] = p
+    a.nheld += 1
+    wh3_copy(fec_pq_piece_bytes(a, a.nheld - 1), src, src_len)
+    return fec_pq_piece_try_complete(a, nonce)
+}
+// Removes the piece at i, its predecessors back to the first piece, and
+// their descendants.
+func fec_pq_piece_discard_train(a *FecPqPieceAssembler, i uint64) void {
+    var doomed [FEC_PQ_PIECE_SLOTS + FEC_PQ_MAX_PIECES + 1]uint64
+    var nd uint64 = 0
+    doomed[nd] = a.held[i].nonce; nd += 1
+    var has_prev = a.held[i].has_prev
+    var prev = a.held[i].prev
+    for var t uint64 = 0; t < FEC_PQ_MAX_PIECES {
+        t += 1
+        if !has_prev { break }
+        var p = fec_pq_piece_find(a, prev)
+        if p < 0 { break }
+        doomed[nd] = a.held[p].nonce; nd += 1
+        has_prev = a.held[p].has_prev
+        prev = a.held[p].prev
+    }
+    for var t uint64 = 0; t < FEC_PQ_MAX_PIECES {
+        t += 1
+        // Rust collects "more" against the doomed list before extending it.
+        var before = nd
+        for var h uint64 = 0; h < a.nheld {
+            var q = *a.held[h]
+            if q.has_prev && fec_pq_listed((*doomed).([*]uint64), before, q.prev) && !fec_pq_listed((*doomed).([*]uint64), before, q.nonce) {
+                doomed[nd] = q.nonce; nd += 1
+            }
+            h += 1
+        }
+        if nd == before { break }
+    }
+    fec_pq_piece_remove_listed(a, (*doomed).([*]uint64), nd)
+}
+func fec_pq_piece_try_complete(a *FecPqPieceAssembler, nonce uint64) uint64 {
+    // Walk back to the first piece.
+    var cur = fec_pq_piece_find(a, nonce).(uint64)
+    for var t uint64 = 0; t < FEC_PQ_MAX_PIECES {
+        t += 1
+        if a.held[cur].is_first { break }
+        if !a.held[cur].has_prev { return FEC_PQ_PIECE_HELD }
+        var p = fec_pq_piece_find(a, a.held[cur].prev)
+        if p < 0 { return FEC_PQ_PIECE_HELD }
+        cur = p.(uint64)
+    }
+    if !a.held[cur].is_first { return FEC_PQ_PIECE_HELD }
+    var f = a.held[cur]
+    var chain [FEC_PQ_MAX_PIECES]uint64
+    var nc uint64 = 0
+    chain[nc] = cur; nc += 1
+    for nc < f.n {
+        var next = fec_pq_piece_find_next(a, a.held[chain[nc - 1]].nonce)
+        if next < 0 { return FEC_PQ_PIECE_HELD }
+        chain[nc] = next.(uint64); nc += 1
+    }
+    var frame = fec_pq_piece_assembler_frame(a)
+    wh3_copy(frame, fec_pq_piece_bytes(a, chain[0]), f.bytes_len)
+    frame[0] = f.base
+    var l = f.hdr - 3 + f.b
+    frame[1] = (l & 0xff).(uint8); frame[2] = ((l >> 8) & 0xff).(uint8)
+    var fl = f.bytes_len
+    var ok = true
+    for var j uint64 = 1; j < nc {
+        var st uint64 = 0
+        var ln uint64 = 0
+        fec_pq_piece_range(f.n, f.len0, f.b, j, *st, *ln)
+        if a.held[chain[j]].bytes_len >= ln {
+            wh3_copy(frame + fl, fec_pq_piece_bytes(a, chain[j]), ln)
+            fl += ln
+        } else {
+            ok = false
+        }
+        j += 1
+    }
+    var nonces [FEC_PQ_MAX_PIECES]uint64
+    for var j uint64 = 0; j < nc { nonces[j] = a.held[chain[j]].nonce; j += 1 }
+    fec_pq_piece_remove_listed(a, (*nonces).([*]uint64), nc)
+    if !ok {
+        a.dropped += 1
+        return FEC_PQ_PIECE_DROPPED
+    }
+    a.frame_len = fl
+    return FEC_PQ_PIECE_COMPLETE
+}
