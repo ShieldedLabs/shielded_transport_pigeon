@@ -63,7 +63,7 @@ enum { CC_EV_LOSS = 0, CC_EV_MARKED = 1 };
 enum { CC_EVENT_EARLY = 0, CC_EVENT_TIMEOUT = 1, CC_EVENT_CE = 2 };
 enum { CC_SOLO = 0, CC_COMPETE = 1 };
 enum { CC_PROBE_IDLE = 0, CC_PROBE_DRAINING = 1, CC_PROBE_SAMPLING = 2 };
-enum { CC_LS_LATE_CALL = 1, CC_LS_WORK = 2 };
+enum { CC_LS_WORK = 1, CC_LS_LATE_CALL = 4 };   /* Rust LOCAL_SERVICE_* (bit 2 retired) */
 
 static inline uint64_t cc_sat_add(uint64_t a, uint64_t b) { return a + b < a ? UINT64_MAX : a + b; }
 static inline uint64_t cc_sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
