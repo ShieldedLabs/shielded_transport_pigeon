@@ -771,7 +771,10 @@ prōcēdūra wh3_dec_run(@Wh3_Decoder dc; @Wh3_Budget budget; -> n64; n64;)
 {
     sī len != dc.desc.message_bytes% { #refer (WH3_NEED_MORE, WH3_E_INVALID_SIZE,); }
     sī dc.job% != WH3_DJ_IDLE && dc.msg% != msg { #refer (WH3_NEED_MORE, WH3_E_INVALID_INPUT,); }
-    dc.msg% = msg;
+    // The caller's buffer is the output whether or not any systematic block was pushed in
+    // place (Rust solve_step: out_mode follows the msg argument). Without this a solve from
+    // repair packets alone skipped EMIT and reported Decoded over an untouched buffer.
+    dc.msg% = msg; dc.in_place% = 1;
     n64 st; n64 e;
     (st, e,) = wh3_dec_run(dc, budget,);
     #refer (st, e,);

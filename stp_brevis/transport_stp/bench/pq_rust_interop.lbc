@@ -11,7 +11,10 @@
 //   ... c MYPORT PEERPORT KEYHEX N MIGRATE_MS   also self-migrate every MIGRATE_MS (a message
 //                                               lost to a replaced association is resent)
 //   pq_rust_interop cz MYPORT PEERPORT KEYHEX N SIZE   as c, every message SIZE bytes (up to 40 MB)
-//   pq_rust_interop sz MYPORT COUNT             as s, accepting messages up to 40 MB
+//   pq_rust_interop sz MYPORT COUNT             as s, accepting messages up to 40 MB; checks
+//                                               each message against the client's pattern
+//   ... sz MYPORT COUNT LINGER_MS                 close LINGER_MS after queuing the last echo
+//                                               (the old fixed linger: cuts a slow echo off)
 // The client builds every message before connecting (as stp_c cpeer.c 45987f0): building a
 // large one on this only thread after connect stalls socket reads.
 // Build (--ai always):
@@ -33,6 +36,13 @@ prōcēdūra key(@Stp_Endpoint_Identity id; n64 base;)
 }
 prōcēdūra hexval(n8 c; -> n64;) { []n8 digits="0123456789abcdef"; dum n64 i=0; i<16 { sī digits[i]%==c { #refer i; } i+=1; } fail("hex",); #refer 0; }
 prōcēdūra pattern(n64 i; @n8 out; n64 n;) { dum n64 j=0; j<n { (out+(@n8)j)%=(n8)((j*31+i*7+(j>>11)) & 255); j+=1; } }
+// Bytes of d that differ from message i's pattern; first is the first such offset.
+prōcēdūra pattern_diff(n64 i; []n8 d; -> n64; n64;)
+{
+   n64 bad=0; n64 first=0;
+   dum n64 j=0; j<d.m { sī d[j]%!=(n8)((j*31+i*7+(j>>11)) & 255) { sī bad==0 { first=j; } bad+=1; } j+=1; }
+   #refer (bad, first,);
+}
 variābilis n64 fixed_size; variābilis [4096]@n8 built;
 prōcēdūra size_of(n64 i; -> n64;)
 {
@@ -117,7 +127,9 @@ prōcēdūra size_of(n64 i; -> n64;)
          }
          aliter sī ev.kind%==2 && server {
             // Echo: copy into an STP buffer, send on the sender's association.
-            n64 n=ev.data.m%; []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],ev.data%,);
+            n64 n=ev.data.m%;
+            sī big { n64 bad=0; n64 first=0; (bad, first,)=pattern_diff(done,ev.data%[0:n],); sī bad { print("server payload mismatch msg {} len {} bad {} first {}\n",done,n,bad,first,); fail("server payload",); } }
+            []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],ev.data%,);
             // A replaced association never takes it: drop, the client resends.
             n64 tries=0;
             dum stp_send_message(sctx,ev.handshake_hash[0],b[0:n],)==0 && tries<1000 {
@@ -155,6 +167,7 @@ prōcēdūra size_of(n64 i; -> n64;)
       // is still held by its send (unacknowledged), at most 30 s, then 1 s more
       // for the final ACKs. A fixed 3 s cut a slow post-loss echo off mid-transfer.
       n64 cap=stp_now()+30000000000; n64 linger=0;
+      sī a.m>3 { linger=stp_now()+number(a[3]%,)*1000000; }
       dum stp_now()<cap && (linger==0 || stp_now()<linger) {
          stp_linux_pump_ingest(sctx,64,stp_now()+1000000,); stp_linux_pump_epoch(sctx,stp_now()+1000000,64,); stp_linux_pump_wait(sctx,stp_now()+1000000,);
          sī linger==0 && (last_echo==0 || stp_send_pending(sctx,last_echo,)==0) { linger=stp_now()+1000000000; }
