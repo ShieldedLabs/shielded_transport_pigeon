@@ -59,7 +59,11 @@ fn main() {
         while !ep.try_send(peer, 0, Dscp::BestEffort, &mut m) { std::thread::sleep(Duration::from_millis(1)); }
         loop {
             assert!(Instant::now() < deadline, "FAIL echo timeout");
-            if let Some(ev) = ep.try_recv() { if let Event::Message { data, .. } = ev { assert!(data == want, "FAIL echo mismatch {i}"); println!("echo {i} ok {n} bytes"); break; } } else { std::thread::sleep(Duration::from_micros(200)); }
+            if let Some(ev) = ep.try_recv() { if let Event::Message { data, .. } = ev {
+                // A startup-retained single-datagram resend may deliver an earlier echo twice
+                // (PROTOCOL.md "Startup retention": kind 1 carries no identity).
+                if data != want && (0..i).any(|j| data == pattern(j, sizes[j])) { println!("echo duplicate of an earlier message ({} bytes)", data.len()); continue; }
+                assert!(data == want, "FAIL echo mismatch {i}: got {} bytes, want {}", data.len(), want.len()); println!("echo {i} ok {n} bytes"); break; } } else { std::thread::sleep(Duration::from_micros(200)); }
         }
     }
     println!("PASS {} messages", sizes.len());

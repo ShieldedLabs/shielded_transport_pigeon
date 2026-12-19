@@ -27,6 +27,17 @@ prōcēdūra key(@Stp_Endpoint_Identity id; n64 base; n64 identity_magic;)
 }
 prōcēdūra hexval(n8 c; -> n64;) { []n8 digits="0123456789abcdef"; dum n64 i=0; i<16 { sī digits[i]%==c { #refer i; } i+=1; } fail("hex",); #refer 0; }
 prōcēdūra pattern(n64 i; @n8 out; n64 n;) { dum n64 j=0; j<n { (out+(@n8)j)%=(n8)((j*31+i*7+(j>>11)) & 255); j+=1; } }
+// A startup-retained single-datagram resend may deliver a message twice (PROTOCOL.md
+// "Startup retention": kind 1 carries no identity): data is message i < upto.
+prōcēdūra earlier(n64 upto; []n8 data; -> n1;)
+{
+   dum n64 i=0; i<upto {
+      // Content only: the server does not know the client's sizes.
+      n1 same=1; dum n64 j=0; j<data.m && same { same=data[j]%==(n8)((j*31+i*7+(j>>11)) & 255); j+=1; } sī same { #refer 1; }
+      i+=1;
+   }
+   #refer 0;
+}
 variābilis [64]n64 sizes; variābilis n64 nsizes;
 // Every message is built before connecting (as stp_c cpeer.c 45987f0): building a large one
 // on this only thread after connect stalls socket reads, and the peer's delayed ACK ends its
@@ -107,6 +118,7 @@ prōcēdūra size_of(n64 i; -> n64;)
          #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
          sī ev.kind%==1 { connected=1; memoriam_duplicā(hash[0:64],ev.handshake_hash[0:64],); print("connected from port {} magic2 {}\n",ev.address.port%,format_int_hex(ev.magic2%,),); sī too_many { fail("33 IDs connected",); } }
          aliter sī ev.kind%==4 { sī too_many { cli_print("PASS 33 IDs: connect failed\n",); cli_exit(0,); } fail("connect failed",); }
+         aliter sī ev.kind%==2 && earlier(done,ev.data%,) { print("duplicate of an earlier message, {} bytes\n",ev.data.m%,); }
          aliter sī ev.kind%==2 && server {
             // Echo: copy into an STP buffer, send on the sender's association.
             n64 n=ev.data.m%; []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],ev.data%,);
