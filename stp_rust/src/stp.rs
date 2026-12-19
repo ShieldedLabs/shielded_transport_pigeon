@@ -8190,6 +8190,8 @@ pub struct ConnectionStateConnected {
     pub accepted_cc_missing_anchor: u64,
     pub declared_lost_field: Box<[u64; PACKETS_WAITING_ACK_WORDS]>,
     pub rx_tracker: RxSeqTracker,
+    /// Per-packet send records over the whole window: what ACK and startup accounting read.
+    pub(crate) sent_records: SentRecords,
 }
 impl ConnectionStateConnected {
     fn startup_active(&self) -> bool {
@@ -8472,6 +8474,7 @@ pub fn new_connection_state_connected(
         accepted_cc_missing_anchor: 0,
         declared_lost_field: Box::new([0; PACKETS_WAITING_ACK_WORDS]),
         rx_tracker: RxSeqTracker::default(),
+        sent_records: SentRecords::default(),
     })
 }
 impl ConnectionState {
@@ -8930,6 +8933,16 @@ impl ConnectionStateConnected {
         self.outage.pending_since_ns = None;
         self.recovery.acknowledged(sequence, now, self.current_tu)
     }
+    /// The send record a unique positive receipt consumes: (exact send time, delivered
+    /// ordinary DATA bytes, 0 for maintenance) and the UDP bytes sent. Covers the whole
+    /// window, as PROTOCOL.md counts every unique positive DATA receipt.
+    fn take_receipt_record(&mut self, index: u64) -> (Option<(u64, u64)>, Option<u16>) {
+        let r = self.sent_records.take(index);
+        (
+            r.map(|r| (r.time, if r.ordinary { r.bytes as u64 } else { 0 })),
+            r.map(|r| r.bytes),
+        )
+    }
     fn take_positive_receipt(&mut self, index: u64) -> Option<PositiveReceipt> {
         let bit = index % PACKETS_WAITING_ACK_CAPACITY;
         let mask = 1u64 << (bit % 64);
@@ -9061,6 +9074,97 @@ impl PacketTags {
             self.set(index, 0);
         }
         tag
+    }
+}
+/// What the sender put on the wire at one sequence: exact send time, UDP payload bytes, and
+/// whether it was ordinary DATA. Spans the whole PACKETS_WAITING_ACK_CAPACITY window (the
+/// pending window plus the late-receipt window behind it) so ACK accounting, startup delivered
+/// work included, never loses a packet to a smaller history. Paged lazily; a page is freed when
+/// its last live record is acknowledged or finalized as not lost.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SentRecord {
+    sequence: u64,
+    pub(crate) time: u64,
+    pub(crate) bytes: u16,
+    pub(crate) ordinary: bool,
+    live: bool,
+}
+const SENT_PAGE: usize = 256;
+#[derive(Debug)]
+struct SentPage {
+    slots: [SentRecord; SENT_PAGE],
+    live: usize,
+}
+#[derive(Debug)]
+pub(crate) struct SentRecords {
+    pages: Box<[Option<Box<SentPage>>]>,
+}
+impl Default for SentRecords {
+    fn default() -> Self {
+        Self {
+            pages: (0..PACKETS_WAITING_ACK_CAPACITY as usize / SENT_PAGE)
+                .map(|_| None)
+                .collect(),
+        }
+    }
+}
+impl SentRecords {
+    fn slot(sequence: u64) -> (usize, usize) {
+        let i = (sequence % PACKETS_WAITING_ACK_CAPACITY) as usize;
+        (i / SENT_PAGE, i % SENT_PAGE)
+    }
+    pub(crate) fn record(&mut self, sequence: u64, time: u64, bytes: u64, ordinary: bool) {
+        debug_assert!(bytes <= u16::MAX as u64);
+        let (p, s) = Self::slot(sequence);
+        let page = self.pages[p].get_or_insert_with(|| {
+            Box::new(SentPage {
+                slots: [SentRecord::default(); SENT_PAGE],
+                live: 0,
+            })
+        });
+        let slot = &mut page.slots[s];
+        if !slot.live {
+            page.live += 1;
+        }
+        *slot = SentRecord {
+            sequence,
+            time,
+            bytes: bytes as u16,
+            ordinary,
+            live: true,
+        };
+    }
+    pub(crate) fn get(&self, sequence: u64) -> Option<SentRecord> {
+        let (p, s) = Self::slot(sequence);
+        let r = self.pages[p].as_ref()?.slots[s];
+        (r.live && r.sequence == sequence).then_some(r)
+    }
+    /// Removes and returns the record: a positive receipt, or finalization without loss.
+    pub(crate) fn take(&mut self, sequence: u64) -> Option<SentRecord> {
+        let (p, s) = Self::slot(sequence);
+        let page = self.pages[p].as_mut()?;
+        let slot = &mut page.slots[s];
+        if !slot.live || slot.sequence != sequence {
+            return None;
+        }
+        let r = *slot;
+        slot.live = false;
+        page.live -= 1;
+        if page.live == 0 {
+            self.pages[p] = None;
+        }
+        Some(r)
+    }
+    /// Tail finalization: a lost packet keeps its record for a late receipt (until the slot is
+    /// reused one capacity later); anything else is done with it.
+    pub(crate) fn finalized(&mut self, sequence: u64, lost: bool) {
+        if !lost {
+            self.take(sequence);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn pages_in_use(&self) -> usize {
+        self.pages.iter().filter(|p| p.is_some()).count()
     }
 }
 pub fn increment_sequence_number_and_account(
@@ -12932,11 +13036,11 @@ pub(crate) fn new_reference_pump_with_options(
                                             existing_connection
                                                 .unreliable_send_buffer
                                                 .fec_on_packet_acked(index);
-                                            // Positive admission is unique, but PMTU accounting
-                                            // retires the ordinary record. Capture exact send time
-                                            // and delivered bytes before that retirement.
-                                            let retained = state.recovery.startup_receipt(index);
-                                            let pool_sent_bytes = state.recovery.sent_bytes(index);
+                                            // Positive admission is unique: take the packet's own
+                                            // send record (exact send time and UDP bytes) over the
+                                            // whole window. Only ordinary DATA is delivered work.
+                                            let (retained, pool_sent_bytes) =
+                                                state.take_receipt_record(index);
                                             let probe_sent_ns = state.last_sent_tu_probe_time_ns;
                                             small_recovery_proof |=
                                                 state.on_positive_receipt(index, timestamp_ns);
@@ -14665,6 +14769,9 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.recovery.packet_finalized(
                                             state.packets_waiting_ack_tail, lost,
                                         );
+                                        state
+                                            .sent_records
+                                            .finalized(state.packets_waiting_ack_tail, lost);
                                         rand_finalize_packet(
                                             state,
                                             state.packets_waiting_ack_tail,
@@ -15596,6 +15703,7 @@ fn drain_outage_until(
         state.packets_waiting_ack_field[(bit / 64) as usize] &= !(1 << (bit % 64));
         drain_accepted_cc_events(state, buf);
         state.recovery.packet_finalized(seq, lost);
+        state.sent_records.finalized(seq, lost);
         rand_finalize_packet(state, seq, lost);
         buf.fec_on_packet_finalized(seq, lost);
         state.packets_waiting_ack_tail += 1;
@@ -15915,6 +16023,9 @@ fn commit_connected_send(
         kind == ConnectedSendKind::Data,
         kind.is_generic(),
     );
+    state
+        .sent_records
+        .record(seq, sent, len as u64, kind == ConnectedSendKind::Data);
     if kind.is_generic() {
         let idle = generic_probe_idle(state, buf);
         state.recovery.scheduled_probe_sent(sent, len as u64, idle);
@@ -16871,6 +16982,54 @@ mod tests {
         c.acknowledged(t0 + 20 * S + 60 * MS, 8);
         c.recent_acknowledged(t0 + 20 * S + 60 * MS, 8, rtt);
         assert!(c.loss_cap_upps(t0 + 20 * S + 61 * MS).unwrap() > 7_900_000_000);
+    }
+    /// Startup delivered work counts every unique positive DATA receipt across the window, not
+    /// only the last few thousand sends kept by the PMTU history (regression: 200 ms RTT froze
+    /// startup progress once flight passed ~3840 packets).
+    #[test]
+    fn startup_receipts_counted_beyond_pmtu_history() {
+        let ConnectionState::Connected(mut st) = new_connection_state_connected(None, 0, 0, 0) else { unreachable!() };
+        let mut buf = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+        const N: u64 = 20_000;
+        let len = 1200usize;
+        let payload = vec![0u8; len];
+        for i in 0..N {
+            commit_connected_send(&mut st, &mut buf, ConnectedSendKind::Data, 1_000 + i, len, &payload, 0);
+        }
+        assert_eq!(st.send_sequence_number, N);
+        // The flight is wider than the PMTU history: its oldest records are gone there.
+        assert!(st.recovery.sent_bytes(0).is_none());
+        assert!(st.sent_records.pages_in_use() > 0);
+        let mut delivered = 0u64;
+        for seq in 0..N {
+            assert!(st.take_positive_receipt(seq).is_some());
+            let (retained, sent) = st.take_receipt_record(seq);
+            let (time, bytes) = retained.expect("send record kept across the window");
+            assert_eq!((time, sent), (1_000 + seq, Some(len as u16)));
+            delivered += network_charge(bytes);
+        }
+        assert_eq!(delivered, N * network_charge(len as u64));
+        // Unique: a duplicate receipt finds nothing, and every page is released.
+        assert_eq!(st.take_receipt_record(0), (None, None));
+        assert_eq!(st.sent_records.pages_in_use(), 0);
+    }
+    /// Lost packets keep their record for a late receipt; finalized non-lost ones release it.
+    #[test]
+    fn sent_records_lifecycle() {
+        let mut r = SentRecords::default();
+        r.record(5, 10, 1200, true);
+        r.record(6, 11, 100, false);
+        r.finalized(5, true);
+        r.finalized(6, false);
+        assert_eq!(r.get(6).map(|x| x.bytes), None);
+        assert_eq!(r.take(5).map(|x| (x.time, x.bytes, x.ordinary)), Some((10, 1200, true)));
+        assert_eq!(r.pages_in_use(), 0);
+        // A slot reused one capacity later belongs to the new sequence only.
+        r.record(7, 1, 1, true);
+        r.record(7 + PACKETS_WAITING_ACK_CAPACITY, 2, 2, true);
+        assert!(r.get(7).is_none());
+        assert_eq!(r.take(7 + PACKETS_WAITING_ACK_CAPACITY).map(|x| x.time), Some(2));
+        assert_eq!(r.pages_in_use(), 0);
     }
     /// Data-active: unsent data or a DATA packet unresolved; probes and keep-alives alone are not.
     #[test]

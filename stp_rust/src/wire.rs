@@ -919,15 +919,6 @@ pub(crate) mod mtu_recovery {
             }
             self.generic_index(sequence).map(|i| self.records[i].bytes)
         }
-        /// Exact retained time and actual ordinary UDP bytes for startup.
-        /// Maintenance can supply an RTT sample, but never delivered work.
-        pub(crate) fn startup_receipt(&self, sequence: u64) -> Option<(u64, u64)> {
-            let mut record = &self.records[sequence as usize % PACKET_RECORDS];
-            if record.sequence != sequence {
-                record = &self.records[self.generic_index(sequence)?];
-            }
-            Some((record.time, if record.ordinary { record.bytes as u64 } else { 0 }))
-        }
         pub(crate) fn is_generic(&self, sequence: u64) -> bool {
             let record = &self.records[sequence as usize % PACKET_RECORDS];
             if record.sequence == sequence {
