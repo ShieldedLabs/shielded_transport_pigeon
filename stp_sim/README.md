@@ -194,7 +194,7 @@ is their directory. Built by hand, from the repository root:
 ```
 B=/tmp/stpsim/bin; mkdir -p $B
 (cd interop/rust_peer && cargo build --release) && cp interop/rust_peer/target/release/stp_matrix_rust_peer $B/rust_peer
-c=stp_c/core; gcc -std=c11 -O2 -I$c/include -o $B/c_peer interop/c_echo_peer.c $c/stp/*.c $c/net/i4t6.c \
+c=stp_c/core; gcc -std=c11 -O2 -I$c/include -o $B/c_peer interop/c_echo_peer.c $c/stp/*.c $c/net/j4t6.c \
     $c/net/netwatch.c $c/crypto/*.c $c/base/*.c $c/platform/posix.c -lm -pthread
 clb "$PWD/" "$PWD/interop/brevis_echo_peer.lbc" $B/brevis_peer -r --ai --target_linux_nolibc
 sh /tmp/eight-tc-2026.12.16.d/8_compiler/8.exe interop/eight_echo_peer.8 -out $B/eight_peer
