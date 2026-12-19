@@ -777,8 +777,18 @@ prōcēdūra stp_connection_cc_record_outage_probe(@Stp_Connection_CC s; n64 seq
 }
 // The outage stream replaces the 250 ms generic clock; both padding sizes and
 // a current-TU copy advance it. Cap at 3.9 s to leave service slack below 4 s.
+#vulgā prōcēdūra stp_splitmix64(n64 x; -> n64;) {
+    n64 z = x + 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    #refer z ^ (z >> 31);
+}
+// Each gap is jittered to [3/4, 5/4) of the ladder step by a hash of the send time (Rust
+// a3d8208): the exact 250 ms * 2^k / 3.9 s ladder is commensurate with periodic loss, so once
+// one probe hit a burst every later probe did too.
 #vulgā prōcēdūra stp_connection_cc_outage_probe_sent(@Stp_Connection_CC s; n64 seq; n64 now;) {
-    stp_connection_cc_record_outage_probe(s, seq, now,); s.outage_next_probe_ns% = stp_math_add(now, s.outage_probe_interval_ns%,); s.outage_probe_interval_ns% = stp_math_min(stp_math_mul(s.outage_probe_interval_ns%, 2,), 3900000000,);
+    n64 interval = s.outage_probe_interval_ns%; n64 jitter = stp_splitmix64(now,) ? stp_math_max(interval / 2, 1,);
+    stp_connection_cc_record_outage_probe(s, seq, now,); s.outage_next_probe_ns% = stp_math_add(now, interval - interval / 4 + jitter,); s.outage_probe_interval_ns% = stp_math_min(stp_math_mul(s.outage_probe_interval_ns%, 2,), 3900000000,);
 }
 #vulgā prōcēdūra stp_connection_cc_outage_probe_due(@Stp_Connection_CC s; n64 now; -> n1;) { #refer s.in_outage% && s.tail% >= s.outage_drain_until% && now >= s.outage_next_probe_ns%; }
 #vulgā prōcēdūra stp_connection_cc_recent_outage_probe_acked(@Stp_Connection_CC s; @Stp_Bitmap_Ack a; n64 now; -> n1;) {

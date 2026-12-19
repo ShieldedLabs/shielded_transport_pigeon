@@ -38,7 +38,7 @@ fn main() {
             }
             std::thread::sleep(Duration::from_micros(200));
         }
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(40));
         println!("PASS {count} messages");
         return;
     }

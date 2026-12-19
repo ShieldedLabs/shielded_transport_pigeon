@@ -1,0 +1,20 @@
+// Outage probe jitter (Rust a3d8208): splitmix64 against reference values, and the next
+// probe at now + step - step/4 + splitmix64(now) % (step/2) with the ladder doubling.
+// Build/run (from stp_brevis/, --ai always):
+//   ./build.sh transport_stp/bench/probe_jitter_test.lbc /tmp/pj && /tmp/pj   prints "ok probe_jitter_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = probe_jitter_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../connection_cc.lbc"
+
+variābilis Stp_Connection_CC cc;
+prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL probe_jitter_test point={}\n", point,); cli_exit(1,); } }
+prōcēdūra probe_jitter_main() {
+   check(stp_splitmix64(0,) == 0xe220a8397b1dcdaf && stp_splitmix64(1234567890123,) == 0x9a253c9557cd08d8, 1,);
+   cc.outage_probe_interval_ns% = 250000000;
+   stp_connection_cc_outage_probe_sent(cc, 1, 1000000000,);
+   check(cc.outage_next_probe_ns% == 1202605069 && cc.outage_probe_interval_ns% == 500000000, 2,);
+   cc.outage_probe_interval_ns% = 250000000;
+   stp_connection_cc_outage_probe_sent(cc, 2, 7777777777,);
+   check(cc.outage_next_probe_ns% == 7978961768, 3,);
+   print("ok probe_jitter_test\n",);
+}

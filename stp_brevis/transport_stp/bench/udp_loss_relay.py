@@ -27,7 +27,7 @@ end = time.time() + secs
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(('::1', lp))
 u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); u.bind(('::1', 0))
 client = None; first = None; n = collections.Counter()
-next_burst = {True: None, False: None}; burst_left = {True: 0, False: 0}
+next_burst = {True: None, False: None}; burst_left = {True: 0, False: 0}; burst_at = {True: 0.0, False: 0.0}
 queue = collections.deque(); qbytes = 0; free_at = 0.0
 def deliver(up, d):
     if up: u.sendto(d, ('::1', tp)); n['up'] += 1
@@ -50,7 +50,11 @@ while time.time() < end:
         t = now - first; drop = any(not isinstance(st, str) and st <= t < st + du and w in ('both', 'up' if up else 'down') for st, du, w in outages)
         if burst and not drop:
             if next_burst[up] is None: next_burst[up] = now + burst[0]
-            if now >= next_burst[up]: burst_left[up] = burst[1]; next_burst[up] = now + burst[0]
+            # Time-based bursts: one starts every N ms on a fixed schedule. A burst that finds the
+            # link idle for 5 ms is spent. Arming it lazily on the next datagram dropped the first
+            # M datagrams after every idle gap, which is 100% loss for any flow below M per N ms.
+            while now >= next_burst[up]: burst_left[up] = burst[1]; burst_at[up] = next_burst[up]; next_burst[up] += burst[0]
+            if burst_left[up] > 0 and now - burst_at[up] > 0.005: burst_left[up] = 0
             if burst_left[up] > 0: burst_left[up] -= 1; drop = True
         if verbose: print('up' if up else 'down', len(d), d[:6].hex(), 'drop' if drop else '', flush=True)
         if drop: n['dropped'] += 1; continue
