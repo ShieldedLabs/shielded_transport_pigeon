@@ -124,7 +124,7 @@ prōcēdūra stp_send_multi_prewarm(@Stp_Send_Multi m; -> n64;)
    dum used + 3 <= payload {
       n64 pick=m.codec_pending%; sī pick==0 { pick = stp_send_fair_pick(m.fair, m.queues%, m.count%, payload, payload - used,); } sī pick == 0 { #dēsine; } n64 i = pick - 1;
       @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
-      sī i != 0 { p.risk% = first.risk%; p.cfg% = first.cfg%; p.exposure% = first.exposure%; }
+      sī i != 0 { memoriam_duplicā<Stp_Target_Risk_State,>([]Stp_Target_Risk_State.{.i=p.risk;.m=1;},[]Stp_Target_Risk_State.{.i=first.risk;.m=1;},); p.cfg% = first.cfg%; p.exposure% = first.exposure%; }
       // Only a shared connection workspace (no codec pool) lets another queue's
       // encode overwrite this queue's codec tables. A pooled codec lives in its
       // own leased slot and codec_grant clears have_codec whenever the slot
@@ -148,7 +148,7 @@ prōcēdūra stp_send_multi_prewarm(@Stp_Send_Multi m; -> n64;)
             sī other.cache% != p.cache% && overlap { stp_wh_cache_flush(other.cache%,); } j += 1;
          }
       }
-      sī i != 0 { first.risk% = p.risk%; }
+      sī i != 0 { memoriam_duplicā<Stp_Target_Risk_State,>([]Stp_Target_Risk_State.{.i=first.risk;.m=1;},[]Stp_Target_Risk_State.{.i=p.risk;.m=1;},); }
       sī status==4 { sī m.codec_pending%==0 { stall_mark(m,p,1,); } m.codec_pending%=i+1; sī used==0 { #refer 4; } #dēsine; }
       sī m.codec_pending% { stall_mark(m,p,0,); } m.codec_pending%=0;
       sī status > 1 { #refer status; }

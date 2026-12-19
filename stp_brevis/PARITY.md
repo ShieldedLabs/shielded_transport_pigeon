@@ -14,6 +14,7 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
 | Network watcher read at most once per ms (2eda6c0) | stp.rs:10809 NETWORK_WATCH_POLL_NS | pump/linux_netwatch.lbc:22, :234 | api_listen_test |
 | Idle-credit grant at the pool gate (C d2b2e83fd) | stp.rs pool gate | already in Brevis (pool_window.lbc) | pool_window_test |
 | Early ACK (gap/CE/first packet) and ACK delay from RTT_mean (0 before the first sample) | ship.rs ACK | already in Brevis (ack.lbc) | ack_feedback_test |
+| Design-loss risk for IK (3492cf2): p = clamp(max(1 - A/rate, phi * queue ramp), 1%, 15%), risk = (p - 1%)/(15% - 1%), duplicate at p >= 10%, no RAND background; risk anchor A raised by a ratchet (20 SRTT backlogged run, 50 SRTT after the last congestion event) and, not backlogged, by app-limited delivery evidence; risk rate = measured backlogged send rate, else the recent send rate with each root's own packets (root_send_rate); admission at ceil(k total / unit len) root packets, re-admitted per IK segment | fec.rs:1766 `RiskRatchet`, :1805 `AppEvidence`, :2076 `risk_rate`, :2134 `risk_delivery`, :2153 `risk_event`, `pq_p`, `root_send_rate`, :2560 `risk_admission`; stp.rs:14722, :13023, :15918, :16322 `RiskSendRate`, :8339 | fec/target.lbc:28-300; connection.lbc:291, :622, :869-940, :1050; connection_cc.lbc:558; send/planner.lbc:51, :64; send/multi.lbc:127 | risk_design_test (Rust risk_ratchet_tests, smallrisk_root_send_rate, smallrisk_app_evidence_windows, smallrisk_pq_p_rate); interop |
 
 ## Progress log
 
@@ -49,3 +50,4 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
   Rust peer: bench/rust_peer/target/release/brevis_peer; hs_interop:
   stp_rust/target/release/examples/hs_interop. Guide: the C library's port of the same
   Rust changes (Lingua Brevis tree, Cursus mobile core, "Rust parity" commits).
+- IK design-loss risk 3492cf2 ported. Not ported: trace/telemetry fields (slow_roots, risk_anchor/ratchet trace, floor-time accounting).

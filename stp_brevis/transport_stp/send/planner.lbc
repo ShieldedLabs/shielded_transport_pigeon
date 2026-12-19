@@ -11,7 +11,7 @@
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
 #vulgā Stp_Target_Tail_Plan;
 #vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config;
-#vulgā Stp_Target_Risk_State; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan;
+#vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan;
 #vulgā plexus Stp_Send_Exposure { n64 rate_upps; n64 rtt_ns; n64 have_rtt; n64 queues; n64 unresolved; n64 tu_unresolved; n64 geometry_guard; }
 #vulgā plexus Stp_Send_Planner {
    n64 have_root; n64 root; n64 ordinal; n64 draw; n64 source_symbols; n64 tail_applied;
@@ -47,7 +47,8 @@
    sī p.have_root% == 0 || p.root% != s.root% {
       sī p.ordinal% == 0xffff_ffff_ffff_ffff { #refer 1; }
       p.ordinal% += 1; p.have_root% = 1; p.root% = s.root%; p.draw% = stp_target_draw(p.ordinal%,);
-      p.source_symbols% = 0; p.tail_applied% = 0; stp_target_risk_admission(risk, cfg, q.now%, p.admission,);
+      // A preliminary admission for the exposure cap, from the uncut root's packet count.
+      p.source_symbols% = 0; p.tail_applied% = 0; stp_target_risk_admission(risk, cfg, q.now%, stp_math_div_ceil(s.len%, stp_math_max(payload - 37, cfg.min_block%,),), p.admission,);
    }
    n64 width = stp_math_max(payload - 37, cfg.min_block%,); n64 cap = 2097152;
    sī exposure.tu_unresolved% {
@@ -58,6 +59,9 @@
    width = stp_math_min(payload - 21, 16383,);
    sī s.segmented% || s.len% > cap { width = stp_math_min(payload - 37, stp_math_max(len - 1, cfg.min_block%,),); }
    n64 k = stp_math_div_ceil(len, width,);
+   // Rust ensure_budget_root / later IK segments: the admission at the root's packet
+   // count ceil(k total / unit len), for a non-backlogged sender's root send rate.
+   stp_target_risk_admission(risk, cfg, q.now%, stp_math_mul_div(k, s.len%, stp_math_max(len, 1,), 1,), p.admission,);
    n64 status = stp_target_plan_at_unit_admission(cfg, k, cfg.selector%, cfg.profile%, p.draw%, p.admission, s.offset%, len, s.len%, plan,);
    sī status { #refer 10 + status; }
    sī stp_send_plan(q, payload, k + plan.proactive%, 4,) == 0 { #refer 1; }
