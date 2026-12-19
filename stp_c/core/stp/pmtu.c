@@ -39,6 +39,7 @@ void tx_pmtu_init(stp_assoc *a)
 {
     tx_pmtu *p = &a->txs->pm;
     p->tu = CX_STP_TU_MIN_SEND;
+    p->guard = TX_GUARD_FIRST;          /* until the startup trials settle */
     p->scan = a->next_ctr[STP_DATA];
 }
 
@@ -118,6 +119,54 @@ static bool choose(const stp_assoc *a, cx_ns now, uint16_t *size, cx_ns *at)
     return true;
 }
 
+/* ------------------------------------------- startup geometry guard */
+
+/* Rust Recovery::geometry_guard_active: FIRST until the 1204 trial (TU_FIRST
+ * capped by the ceiling) resolves; PROMPT after it promoted the TU to 1204,
+ * until the 1452 trial goes (SECOND) and resolves. Anything else ends it,
+ * and it never comes back. Entering an outage ends it (live.c). */
+bool tx_pmtu_guard(const stp_assoc *a)
+{
+    return a->txs->pm.guard != TX_GUARD_DONE;
+}
+
+/* Rust refresh_startup, before each send tick: the guard ends once the TU
+ * reached the ceiling, or when the prompt 1452 trial is not the plan due now
+ * (no new clock waits for it). */
+void tx_pmtu_guard_refresh(stp_assoc *a, cx_ns now)
+{
+    tx_pmtu *p = &a->txs->pm;
+    if (p->guard == TX_GUARD_DONE) return;
+    uint16_t cur = stp_tx_tu(a), ceil = tx_pmtu_ceiling(a);
+    uint16_t c;
+    cx_ns at;
+    if (cur >= ceil
+        || (p->guard == TX_GUARD_PROMPT
+            && !(choose(a, now, &c, &at) && cur == TU_FIRST
+                 && c == (TU_PROMPT < ceil ? TU_PROMPT : ceil) && at <= now)))
+        p->guard = TX_GUARD_DONE;
+}
+
+static void guard_issued(stp_assoc *a, uint16_t c)
+{
+    tx_pmtu *p = &a->txs->pm;
+    uint16_t ceil = tx_pmtu_ceiling(a);
+    if (p->guard == TX_GUARD_FIRST && c == (TU_FIRST < ceil ? TU_FIRST : ceil)) return;
+    if (p->guard == TX_GUARD_PROMPT && c == (TU_PROMPT < ceil ? TU_PROMPT : ceil))
+        p->guard = TX_GUARD_SECOND;
+    else
+        p->guard = TX_GUARD_DONE;
+}
+
+static void guard_finished(stp_assoc *a, uint16_t c, bool promoted)
+{
+    tx_pmtu *p = &a->txs->pm;
+    if (p->guard == TX_GUARD_FIRST && promoted && c == TU_FIRST && tx_pmtu_ceiling(a) > TU_FIRST)
+        p->guard = TX_GUARD_PROMPT;
+    else
+        p->guard = TX_GUARD_DONE;
+}
+
 cx_ns tx_pmtu_deadline(const stp_assoc *a)
 {
     uint16_t c;
@@ -179,6 +228,7 @@ static void shrink(stp_assoc *a, cx_ns now)
     p->cand_out = false;                /* an older candidate proves nothing now */
     p->cand_nonce = UINT64_MAX;
     p->prompt = false;
+    p->guard = TX_GUARD_DONE;           /* the startup trials are over */
     p->shrinks++;
     p->big_progress = now;
     tx_tu_changed(a, old, now);
@@ -243,6 +293,7 @@ void tx_pmtu_service(stp_assoc *a, cx_ns now)
     tx_pmtu *p = &t->pm;
     ledger_scan(a);
     if (p->upper && now >= p->upper_until) p->upper = 0;
+    tx_pmtu_guard_refresh(a, now);
     uint16_t c;
     cx_ns at;
     if (!choose(a, now, &c, &at) || at > now) return;
@@ -252,6 +303,7 @@ void tx_pmtu_service(stp_assoc *a, cx_ns now)
         return;
     if (!stp_alive(a) || a->txs != t) return;
     tx_note_upward(a, nonce, c, now);
+    guard_issued(a, c);
     if (!p->init_done) p->init_done = true;
     else if (p->prompt) p->prompt = false;
     /* 3.16: an outstanding upward probe prevents idle backoff. Its loss
@@ -275,8 +327,12 @@ void tx_pmtu_resolved(stp_assoc *a, const tx_pkt *pk, bool acked, cx_ns now)
     uint16_t c = pk->size;
     bool recheck = p->upper && c == p->upper;
     if (acked) {
-        if (now - pk->t > tx_pmtu_bound(a) + CX_SEC(1)) return;   /* no proof */
+        if (now - pk->t > tx_pmtu_bound(a) + CX_SEC(1)) {        /* no proof */
+            guard_finished(a, c, false);
+            return;
+        }
         uint16_t old = p->tu;
+        guard_finished(a, c, c > p->tu && !a->outage);
         if (c > p->tu) p->tu = c;
         p->fails = 0;
         if (c == TU_FIRST || (c < TU_FIRST && c == tx_pmtu_ceiling(a)))
@@ -293,6 +349,8 @@ void tx_pmtu_resolved(stp_assoc *a, const tx_pkt *pk, bool acked, cx_ns now)
         if (recheck) p->bfails++;
         if (!upper_live(p, now) || c < p->upper) p->upper = c;
         p->upper_until = now + CX_SEC(30);
+        guard_finished(a, c, false);
     }
+    tx_pmtu_guard_refresh(a, now);
     arm_recheck(a, now);
 }

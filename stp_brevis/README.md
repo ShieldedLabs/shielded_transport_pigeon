@@ -79,6 +79,7 @@ Interop with the Rust reference (both directions):
     (cd ../stp_rust && cargo build --release --example hs_interop)
     ./build.sh transport_stp/bench/pq_rust_interop.lbc /tmp/pq_rust_interop
     transport_stp/bench/pq_rust_interop.sh ../stp_rust/target/release/examples/hs_interop /tmp/pq_rust_interop
+    transport_stp/bench/pq_geometry.sh /tmp/pq_rust_interop          # PQ startup geometry hold, Brevis-Brevis
 
 `transport_stp/bench/udp_loss_relay.py` puts outages, loss pockets, bursts or a
 bottleneck between the peers.

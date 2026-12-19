@@ -21,6 +21,7 @@
 // data plaintext >= 153, FEC width >= 116 (= 153 - 37 segment header), kind-6
 // unit extent >= 117, and at most ceil(2 MiB / 116) source blocks per unit.
 #vulgā prius STP_MIN_TU_BYTES = 175;
+#vulgā prius STP_PQ_HANDSHAKE_TU = 448; // pqIK3 initial TU: the size of every pqIK3 handshake datagram (Rust PQ_HANDSHAKE_TU)
 #vulgā prius STP_MIN_SYMBOL_BYTES = 116;
 #vulgā prius STP_MIN_DATA_BYTES = 153;
 #vulgā prius STP_MIN_UNIT_BYTES = 117;

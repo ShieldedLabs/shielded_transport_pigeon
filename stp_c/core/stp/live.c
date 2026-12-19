@@ -201,6 +201,7 @@ void stp_live_service(stp_assoc *a, cx_ns now)
     if (!a->outage && a->outstanding && now - a->outstanding_since >= stp_live_outage_delay(a)) {
         CX_INFO("stp", "link %u: outage", a->link->id);
         a->outage = true;
+        if (a->txs) a->txs->pm.guard = TX_GUARD_DONE;   /* Rust startup_cancel */
         a->outage_step = 0;
         a->outage_next = now;
         a->outage_at = now;

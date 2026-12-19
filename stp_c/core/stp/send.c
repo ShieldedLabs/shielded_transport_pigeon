@@ -566,7 +566,8 @@ static bool tu_unresolved(const stp_assoc *a)
     return !t->pm.init_done || t->pm.cand_out;
 }
 
-static bool geometry_guard(const stp_assoc *a) { return !a->txs->pm.init_done; }
+/* Rust startup_geometry_guard (Recovery::geometry_guard_active), pmtu.c. */
+static bool geometry_guard(const stp_assoc *a) { return tx_pmtu_guard(a); }
 
 static uint32_t geometry_unit_cap(const stp_assoc *a, uint32_t payload, uint32_t cap)
 {
@@ -1398,11 +1399,33 @@ static void sr_plain_start(struct stp_tx *t, tx_sq *s, tx_msg *m)
     s->blk_on = false;
 }
 
+/* Rust pq_startup_geometry_hold (PROTOCOL.md "PQ FEC", "Startup geometry
+ * hold"): while the startup geometry guard is active, a pqIK3 message whose
+ * first unit would have K > 8 at the current S does not start. A PQ unit
+ * keeps its S for its whole life (up to 32 MiB), so a unit cut at the
+ * 448-byte startup TU would go as two-piece S = 768 trains throughout. The
+ * guard ends on the startup trials' own outcomes (pmtu.c), which bounds the
+ * wait; the message then starts at the TU in force. */
+static bool pq_geometry_hold(const stp_assoc *a, uint64_t len, uint32_t payload)
+{
+    if (!a->pq || !geometry_guard(a)) return false;
+    size_t unit = len < PQF_UNIT_CAP ? (size_t)len : PQF_UNIT_CAP;
+    size_t S = pqf_symbol_bytes(unit, payload, len > PQF_UNIT_CAP ? PQF_SEG_HDR : PQF_HDR);
+    return S && (unit + S - 1) / S > 8;
+}
+
 /* Rust start_message, on m's queue. */
 static bool start_message(stp_assoc *a, tx_msg *m, uint32_t payload, cx_ns now)
 {
     struct stp_tx *t = a->txs;
     tx_sq *s = &t->sq[m->queue];
+    /* held: m stays at the head with everything behind it, and is not
+     * unsent data (sq_unsent, data_work) while the guard lasts */
+    if (pq_geometry_hold(a, m->len, payload)) {
+        s->pq_held = true;
+        return false;
+    }
+    s->pq_held = false;
     if (m->len <= payload - FEC_WHOLE_HEADER) {          /* whole / plain */
         if (!sr_admit(t, s, m->len, false, true)) return false;
         if (ids_refuse(t, s)) return false;
@@ -1535,11 +1558,18 @@ static void prefetch_service(stp_assoc *a, tx_sq *s, cx_ns deadline)
 }
 
 /* Rust has_unsent_data, for one queue. */
+/* Rust startup_blocked, or pq_geometry_held while the guard lasts: the
+ * queue's new data is held back and does not count as unsent. */
+static bool sq_held(const struct stp_tx *t, const tx_sq *s)
+{
+    return sr_blocked(t, s) || (s->pq_held && t->pm.guard != TX_GUARD_DONE);
+}
+
 static bool sq_unsent(const struct stp_tx *t, const tx_sq *s)
 {
     /* Rust has_unsent_data: startup retention with no room holds new
      * messages back; they are not unsent data until room frees */
-    bool blk = sr_blocked(t, s);
+    bool blk = sq_held(t, s);
     if ((s->whead[0] || s->whead[1]) && !blk) return true;
     if (s->rescue_ready || s->nplain_resend) return true;
     if (s->cur && ((s->cur->seg && !blk) || (!s->cur->seg && s->cur->sent_off < s->cur->len))) return true;
@@ -1870,11 +1900,11 @@ static bool data_work(const stp_assoc *a)
     const struct stp_tx *t = a->txs;
     if (t->dup_pending || t->train.on) return true;
     bool any_blk = false;
-    for (uint32_t q = 0; q < t->nq; q++) any_blk |= sr_blocked(t, &t->sq[q]);
+    for (uint32_t q = 0; q < t->nq; q++) any_blk |= sq_held(t, &t->sq[q]);
     if (t->nwait && !any_blk) return true;
     for (uint32_t q = 0; q < t->nq; q++) {
         const tx_sq *s = &t->sq[q];
-        bool blk = any_blk && sr_blocked(t, s);
+        bool blk = any_blk && sq_held(t, s);
         if ((s->whead[0] || s->whead[1]) && !blk) return true;
         if (s->cur && !(s->cur->seg && blk)) return true;
         if (s->rescue_ready || s->rescue >= 0 || s->suspended >= 0 || s->nplain_resend) return true;
@@ -2678,7 +2708,9 @@ static bool flight_open(const stp_assoc *a)
 bool stp_tx_has_work(const stp_assoc *a)
 {
     const struct stp_tx *t = a->txs;
-    return t && (data_work(a) || t->pm.cand_out);
+    /* Rust generic_probe_idle: not idle while the startup geometry guard
+     * lasts (a held PQ message is not data work) */
+    return t && (data_work(a) || t->pm.cand_out || tx_pmtu_guard(a));
 }
 
 void stp_tx_pump(stp_assoc *a, cx_ns now)
