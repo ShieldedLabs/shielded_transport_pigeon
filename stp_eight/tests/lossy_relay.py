@@ -36,6 +36,12 @@ for spec in a.drop_size:
 caddr = ("::1", a.client)
 front = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); front.bind(("::1", a.front))
 back = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); back.bind(("::1", a.back))
+# Large kernel buffers, as the peers set: a burst must not overflow the relay's own socket, which
+# would be loss nobody configured (and that the relay cannot count).
+for sk in (front, back):
+    for force, plain in ((33, socket.SO_RCVBUF), (32, socket.SO_SNDBUF)):
+        try: sk.setsockopt(socket.SOL_SOCKET, force, 16 << 20)
+        except OSError: sk.setsockopt(socket.SOL_SOCKET, plain, 16 << 20)
 stalls = []
 for s in a.stall:
     p = s.split(":"); stalls.append((float(p[0]), float(p[1]), p[2] if len(p) > 2 else "hold"))
