@@ -73,7 +73,7 @@ static cx_ip loopback6(void) { cx_ip ip; memset(&ip, 0, sizeof ip); ip.a[15] = 1
 
 static cx_stp *mk(void)
 {
-    cx_stp_config cfg = { .receive_max = 2u << 20, .receiver_slots = 1024, .i4t6_mode = 0 };
+    cx_stp_config cfg = { .receive_max = 2u << 20, .receiver_slots = 1024, .j4t6_mode = 0 };
     cx_stp *s = NULL;
     if (cx_stp_new(&cfg, on_ev, NULL, &s) != CX_OK) { fprintf(stderr, "cx_stp_new failed\n"); exit(1); }
     return s;

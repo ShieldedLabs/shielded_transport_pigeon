@@ -5,7 +5,7 @@
  *
  * Uses cx_crypto.h (PACKAGE ALREADY IN PROGRESS: cx_noise_ik_initiator_*,
  * cx_aead_seal/open, cx_x25519, cx_blake2b_512, cx_random, cx_wipe) and
- * cx_platform.h sockets, cx_i4t6.h bridge.
+ * cx_platform.h sockets, cx_j4t6.h relay.
  *
  * Model: one cx_stp per process, owned by the net thread. It holds any number
  * of links. A "link" is the client's handle for (local key pair, server
@@ -57,8 +57,8 @@ typedef enum cx_stp_reason {
     CX_STP_R_REPLACED = 4,         /* peer restarted the association with our key (resumable, L4171) */
     CX_STP_R_PROTOCOL = 5,         /* local fatal: over-limit extent, nonce exhaustion */
     CX_STP_R_HANDSHAKE_TIMEOUT = 6,/* no ServerHello within 30 s (ConnectFailed) */
-    CX_STP_R_NO_ROUTE = 7,         /* no socket/route and no bridge (ConnectFailed) */
-    CX_STP_R_BRIDGE_FAILED = 8,    /* I4T6 allocation refused/expired (ConnectFailed) */
+    CX_STP_R_NO_ROUTE = 7,         /* no socket/route and no relay (ConnectFailed) */
+    CX_STP_R_RELAY_FAILED = 8,     /* J4T6 relay unusable, or no BOUND within 30 s (ConnectFailed) */
     CX_STP_R_RECONNECT_FAILED = 9, /* roaming restart missed its 30 s deadline */
     CX_STP_R_INVALID_ADDRESS = 10, /* the server key is our own public key (self-connect; ConnectFailed) */
     CX_STP_R_KEY_FETCH_FAILED = 11,/* pqIK3: the responder's key blob could not be fetched or verified (ConnectFailed) */
@@ -124,8 +124,15 @@ typedef struct cx_stp_config {
     size_t receive_max;            /* bytes; ≥ announced HELLO receive_max (cx_session) and ≥ 1,052,261 */
     uint32_t receiver_slots;       /* identity slots per direction, default 1024 (L2152) */
     uint16_t tu_ceiling;           /* local ceiling ≤ 9216; 0 = 9216 */
-    int i4t6_mode;                 /* 0 off, 1 auto (default), 2 always */
-    const struct cx_i4t6_config *i4t6;  /* NULL = bridge unavailable */
+    /* J4T6 relay (cx_j4t6.h) for peers with a global IPv6 address
+     * (2000::/3; never loopback, ULA, link-local or IPv4 peers): 0 off,
+     * 1 auto (default: when cx_route_source finds no route to the peer or
+     * only a non-global source), 2 always. Over the relay the TU ceiling is
+     * 1232. j4t6 NULL = the published relays, a fresh token per relay open;
+     * pass a config for an own relay list, a pinned relay or a persistent
+     * token (the config is copied when the relay opens). */
+    int j4t6_mode;
+    const struct cx_j4t6_config *j4t6;
     cx_ns src_period;              /* source-address poll (3.17); 0 = default (1 s on
                                     * Android/iOS; see netwatch below). A platform that
                                     * calls cx_stp_network_changed may poll less often. */
@@ -422,7 +429,7 @@ typedef struct cx_stp_stats {
     uint32_t srtt_us, rttvar_us;
     uint64_t bytes_in, bytes_out, packets_lost;
     uint32_t epoch_out, epoch_in;
-    bool via_i4t6;
+    bool via_j4t6;
     uint64_t seq_numbers_used;          /* data-space counters consumed */
     uint64_t packets_sent;              /* data-class packets committed */
     uint64_t ack_packets_sent;

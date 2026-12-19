@@ -111,7 +111,7 @@ int main(int argc, char **argv)
     st.reply = UINT64_MAX;
     cx_stp_config cfg = {0};
     cfg.receive_max = 64u << 20;
-    cfg.i4t6_mode = 0;
+    cfg.j4t6_mode = 0;
     cx_stp *s;
     if (cx_stp_new(&cfg, on_event, &st, &s) != CX_OK) { fprintf(stderr, "cx_stp_new\n"); return 1; }
     /* Messages and checksums are prepared before connecting, as the Rust

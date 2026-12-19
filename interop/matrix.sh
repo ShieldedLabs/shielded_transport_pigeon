@@ -44,7 +44,7 @@ build() {
 	cp "${CARGO_TARGET_DIR:-$OUT/rust_target}/release/stp_matrix_rust_peer" "$BIN/rust_peer" || return 1
 	local c=$ROOT/stp_c/core
 	${CC:-gcc} -std=c11 -O2 -I"$c/include" -o "$BIN/c_peer" "$ROOT/interop/c_echo_peer.c" \
-		"$c"/stp/*.c "$c/net/i4t6.c" "$c/net/netwatch.c" "$c"/crypto/*.c "$c"/base/*.c \
+		"$c"/stp/*.c "$c/net/j4t6.c" "$c/net/netwatch.c" "$c"/crypto/*.c "$c"/base/*.c \
 		"$c/platform/posix.c" -lm -pthread || { echo "BUILD FAILED: c" >&2; return 1; }
 	# Brevis: --ai always. clb's exit status is not reliable (stp_brevis/build.sh).
 	local clb=${CLB:-$(command -v clb || echo "$HOME/.local/bin/clb")} log=$OUT/clb.log

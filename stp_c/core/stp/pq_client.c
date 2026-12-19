@@ -367,9 +367,9 @@ void stp_pq_mig_service(stp_assoc *a, cx_ns now)
     if (now < a->pqm_due) return;
     a->pqm_due = now + mig_interval(a->s);
     /* not while a redial attempt is in flight (3.17.4), the path is down or
-     * the association runs over an I4T6 bridge (not supported here):
+     * the association runs over a J4T6 relay (not supported here):
      * the next interval tries again */
-    if (a->link->cand || a->outage || a->via_br || !a->link->pqid) return;
+    if (a->link->cand || a->outage || a->via_relay || !a->link->pqid) return;
     uint8_t offer[CX_PQ_OFFER_BYTES];
     stp_offer_build(offer, CX_PQ_OFFER_IDS, &a->magic2, 1);
     if (cx_random(q->hs_id, sizeof q->hs_id) != CX_OK ||

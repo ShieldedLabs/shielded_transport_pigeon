@@ -57,6 +57,7 @@ static void assoc_free(stp_assoc *a)
     stp_rx_free(a);
     stp_sent_free(a);
     if (a->udp) cx_udp_close(a->udp);
+    stp_relay_release(a);
     cx_noise_hs_wipe(&a->hs);
     stp_pq_cli_free(a);
     stp_pq_mig_free(a);
@@ -115,8 +116,7 @@ void stp_retire(stp_assoc *a, cx_stp_event_kind ev_kind, cx_stp_reason why)
 static cx_err assoc_start(stp_link *l, cx_ns now, bool cand)
 {
     cx_stp *s = l->s;
-    bool br = !cand && stp_br_wanted(s, l);
-    if (br && !s->cfg.i4t6) return CX_E_UNSUPPORTED;     /* no broker configured */
+    bool br = !cand && stp_relay_wanted(s, l);
     stp_assoc *a = calloc(1, sizeof *a);
     if (!a) return CX_E_NOMEM;
     a->link = l;
@@ -149,7 +149,7 @@ static cx_err assoc_start(stp_link *l, cx_ns now, bool cand)
         return e;
     }
     l->a = a;
-    cx_err e = br ? stp_br_attach(a, now) : stp_hs_begin(a, now);
+    cx_err e = br ? stp_relay_attach(a, now) : stp_hs_begin(a, now);
     if (e != CX_OK) {
         l->a = NULL;
         assoc_free(a);
@@ -192,7 +192,7 @@ static cx_err xmit(stp_assoc *a, const uint8_t *p, size_t n)
     cx_stp *s = a->s;
     if (a->link->srv) return stp_srv_xmit(a, p, n);
     if (s->use_pipe) return s->pipe.send ? s->pipe.send(s->pipe.ctx, a->link->id, p, n) : CX_OK;
-    if (a->via_br) return stp_br_send(a, p, n);
+    if (a->via_relay) return stp_relay_send(a, p, n);
     if (!a->udp) return CX_E_CLOSED;
     return a->tx_tc ? cx_udp_send_tc(a->udp, p, n, a->tx_tc) : cx_udp_send(a->udp, p, n);
 }
@@ -207,7 +207,7 @@ cx_err stp_xmit(stp_assoc *a, const uint8_t *p, size_t n)
 void stp_service(stp_assoc *a, cx_ns now)
 {
     if (!stp_alive(a)) return;
-    if (a->br_wait) { stp_br_wait_service(a, now); return; }
+    if (a->relay_wait) { stp_relay_wait_service(a, now); return; }
     if (a->state == STP_A_HELLO) {
         if (a->srv_hs) stp_srv_hs_service(a, now);
         else stp_hs_service(a, now);
@@ -236,7 +236,7 @@ static cx_ns mind(cx_ns x, cx_ns y) { return x < y ? x : y; }
 cx_ns stp_assoc_deadline(const stp_assoc *a)
 {
     if (a->state == STP_A_DEAD) return STP_NEVER;
-    if (a->br_wait) {                           /* bridge readiness wakes via its fd */
+    if (a->relay_wait) {                        /* relay readiness wakes via its fd */
         cx_ns d = a->link->origin + STP_HS_EXPIRE + 1;
         return a->link->restarting ? mind(d, a->link->restart_deadline) : d;
     }
@@ -273,7 +273,7 @@ static void sweep(cx_stp *s)
             pp = &l->next;
         }
     }
-    stp_br_sweep(s);
+    stp_relay_sweep(s);
     if (s->srv) stp_srv_sweep(s);
 }
 
@@ -529,7 +529,7 @@ cx_err cx_stp_new(const cx_stp_config *cfg, cx_stp_event_fn fn, void *ctx, cx_st
     if (!s) return CX_E_NOMEM;
     stp_rxmod_init(&s->rxm);
     if (cfg) s->cfg = *cfg;
-    else s->cfg.i4t6_mode = 1;
+    else s->cfg.j4t6_mode = 1;
     if (!s->cfg.receive_max) s->cfg.receive_max = STP_RECEIVE_MAX_DEFAULT;
     if (s->cfg.receive_max_default > s->cfg.receive_max) { free(s); return CX_E_ARG; }
     s->rmax[0] = s->rmax[1] = s->cfg.receive_max;
@@ -619,7 +619,7 @@ void cx_stp_destroy(cx_stp *s)
     s->depth = 0;
     sweep(s);
     if (s->srv) stp_srv_destroy(s);
-    if (s->br) cx_i4t6_close(s->br);
+    if (s->relay) cx_j4t6_close(s->relay);
     cx_netwatch_close(s->nw);
     stp_ctl c;                                  /* unapplied controls are cancelled silently */
     while (cx_chan_pop(s->ctl, &c)) { }
@@ -706,7 +706,7 @@ static cx_err connect_link(cx_stp *s, stp_link *l, cx_link_id *out)
         return CX_OK;
     }
     cx_err e = stp_assoc_start(l, now);
-    if (e == CX_E_UNSUPPORTED) l->fail_pending = CX_STP_R_BRIDGE_FAILED;
+    if (e == CX_E_UNSUPPORTED) l->fail_pending = CX_STP_R_RELAY_FAILED;
     else if (e == CX_E_IO) l->fail_pending = CX_STP_R_NO_ROUTE;
     else if (e != CX_OK) {
         s->links = l->next;
@@ -856,8 +856,8 @@ size_t cx_stp_pollfds(cx_stp *s, struct pollfd *fds, size_t cap)
         n++;
     }
     if (s->srv) n += stp_srv_pollfds(s, fds + n, cap - n);
-    if (stp_br_fd(s) >= 0 && n < cap) {
-        fds[n].fd = stp_br_fd(s);
+    if (stp_relay_fd(s) >= 0 && n < cap) {
+        fds[n].fd = stp_relay_fd(s);
         fds[n].events = POLLIN;
         fds[n].revents = 0;
         n++;
@@ -869,7 +869,7 @@ size_t cx_stp_pollfds(cx_stp *s, struct pollfd *fds, size_t cap)
         n++;
     }
     /* Up to 2 fds per link (the association and a redial attempt, 3.17.4)
-     * plus the bridge. Callers pass a fixed cap (threads.c: 64 of fds[65],
+     * plus the relay. Callers pass a fixed cap (threads.c: 64 of fds[65],
      * the last slot is the waker); the n < cap guards keep us in bounds, a
      * link past the cap is only serviced by its deadline. */
     for (stp_link *l = s->links; l && n < cap; l = l->next) {
@@ -1013,7 +1013,7 @@ bool cx_stp_poll(cx_stp *s, const struct pollfd *fds, size_t n, cx_ns now)
     ctl_service(s);                             /* app controls, in ring order */
     for (stp_link *l = s->links; l; l = l->next)
         if (!l->closed) drain(s, l, now);
-    stp_br_poll(s, now);
+    stp_relay_poll(s, now);
     if (s->nw && now >= s->next_watch_poll) {
         s->next_watch_poll = now + STP_NETWATCH_POLL_NS;
         if (cx_netwatch_poll(s->nw)) cx_stp_network_changed(s);
@@ -1053,7 +1053,7 @@ cx_ns cx_stp_next_deadline(const cx_stp *s)
 {
     if (s->again) return 0;                     /* last pass made progress */
     if (cx_chan_len(s->ctl)) return 0;          /* controls wait in the ring */
-    cx_ns d = mind(stp_roam_deadline(s), stp_br_deadline(s));
+    cx_ns d = mind(stp_roam_deadline(s), stp_relay_deadline(s));
     if (s->rx_hold_until) d = mind(d, s->rx_hold_until);   /* end of a receive hold */
     if (s->srv) d = mind(d, stp_srv_deadline(s));
     for (const stp_link *l = s->links; l; l = l->next) {
@@ -1097,7 +1097,7 @@ cx_err cx_stp_get_stats(const cx_stp *s, cx_link_id link, cx_stp_stats *out)
     out->packets_lost = a->lost;
     out->epoch_out = a->tx.e;
     out->epoch_in = a->rx.e;
-    out->via_i4t6 = a->via_br;
+    out->via_j4t6 = a->via_relay;
     out->seq_numbers_used = a->next_ctr[STP_DATA];
     out->packets_sent = a->data_sent;
     out->ack_packets_sent = a->next_ctr[STP_ACKS];
