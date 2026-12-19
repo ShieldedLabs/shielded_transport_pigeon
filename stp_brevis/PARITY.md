@@ -124,19 +124,34 @@ so read pairings within a row only. Percentages against Rust<->Rust.
 | drop1204 | pq10 | 830 (800-838) | 879 (866-901) +6% | 864 (850-876) +4% | 837 (825-847) +1% |
 | drop1204 | pq34 | 1439 (1344-1478) | 1623 (1550-1814) +13% | 1457 (1409-1483) +1% | 1439 (1429-1542) +0% |
 
-bneck pq34 FAIL: every Brevis pairing hit pq_rust_interop's 40 s deadline
-(Rust<->Rust 10.2 s). Open item O1 below.
+bneck pq34 FAIL: every Brevis pairing hit pq_rust_interop's old 40 s deadline,
+and the Rust<->Rust 10.2 s was a measurement artifact; see O1 for the honest numbers.
 
 ### Open items
 
-- O1 PQ through a 4 MB/s bottleneck (lossy_relay --rate 4000000 --queue 80000,
-  20 ms RTT): a 34 MB pqIK3 echo takes 69 s Brevis<->Brevis (one run, deadline
-  raised to 110 s) against 10.2 s Rust<->Rust; Brevis client with Rust server
-  also times out, so the Brevis PQ sender is the slow side. After 40 s the
-  relay had forwarded 18.5k client datagrams (Rust: 32.8k in 10 s). It still
-  happens with brevis-stall (TU-shrink restart) merged in. IK on the same path
-  is at parity, so this is PQ-specific (PQ unit/repair pacing or CC under
-  tail drop). Not yet investigated.
+- O1 (resolved, not a Brevis defect) PQ 34 MB through the 4 MB/s bottleneck.
+  The Rust peer (bench/rust_peer/brevis_peer.rs) silently resent a message not
+  echoed after 5 s + 1 us per byte (39 s) and restarted its clock, so Rust<->Rust
+  reported only the echo of the resend: 10.2 s. Relay logs show the server echo
+  starting about 56 s after the first send. The resend is now opt-in
+  (RESEND_SECS), printed when it fires, and the time is taken from the first
+  send. pq_rust_interop's sized modes (cz/sz) now get 115 s. Median of 3, ms,
+  on the brevis-pq-bneck branch: Rust<->Rust 66871, Brevis<->Brevis 68296 (+2%),
+  Brevis client/Rust server 70067 (+5%), Rust client/Brevis server 67097 (+0%).
+  The slowness is common to both implementations and follows the spec: the
+  first 32 MiB unit (UNIT_CAP) is admitted at TU 1452, so its symbol width is
+  about 1344 B (Rust stp.rs:5525, Brevis send/planner.lbc:85). Loopback PMTU
+  probing then raises the TU to 9216, and the unit keeps its width while every
+  datagram is padded to the current TU (PROTOCOL.md "Application data is always
+  padded to the current TU" and "Only a newly admitted unit selects a width").
+  Rust, 34 MB at 4 MB/s, client-to-server UDP bytes per message byte: 1.14 at
+  MTU 1500 (20.3 s), 6.39 at MTU 9000 (65.4 s), 6.60 on loopback (66.8 s). The
+  echo leg, admitted after the TU grew, is 1.15-1.20 everywhere. Unthrottled
+  (lo, no rate) the transfer ends before the TU grows: 1.25-1.35. The
+  startup geometry hold (PROTOCOL.md) covers only the 448 to 1452 step, and it
+  works here: the unit is cut at 1452, not 448. parity_matrix.sh now prints
+  wire bytes per message byte for each direction. Whether a jumbo-path TU rise
+  should re-cut the unadmitted rest is a spec question, not tracked here.
 
 ## Parity table
 
