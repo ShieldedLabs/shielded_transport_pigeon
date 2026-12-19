@@ -360,13 +360,7 @@ static cx_err open_socket(struct stp_srv *v, const cx_ip *bind_ip, uint16_t port
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) { close(fd); return CX_E_IO; }
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
-    int buf = 8 << 20;
-    sopt(fd, SOL_SOCKET, SO_RCVBUF, buf);
-    sopt(fd, SOL_SOCKET, SO_SNDBUF, buf);
-#if defined(SO_RCVBUFFORCE)
-    (void)sopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, buf);    /* privileged only */
-    (void)sopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, buf);
-#endif
+    cx_udp_sockbufs((intptr_t)fd);
     if (v->family == AF_INET6) sopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0);
 #if !defined(_WIN32)
     /* IP ECN (Rust native_sockets.rs): datagrams go ECT(0); the received

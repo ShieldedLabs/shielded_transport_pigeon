@@ -269,6 +269,19 @@ static cx_err send_err(int err)
     }
 }
 
+/* Socket buffers: 16 MiB each way, halving until one is accepted, as the
+ * POSIX side does off Linux (see posix.c). stp_rust's Windows sockets keep
+ * the system default; C has always raised them here (the default is
+ * small), now to the size the other platforms ask for. */
+void cx_udp_sockbufs(intptr_t sock)
+{
+    static const int opts[2] = { SO_RCVBUF, SO_SNDBUF };
+    for (int i = 0; i < 2; i++)
+        for (int b = 16 << 20; b >= 64 << 10; b /= 2)
+            if (setsockopt((SOCKET)sock, SOL_SOCKET, opts[i], (const char *)&b, sizeof b) == 0)
+                break;
+}
+
 cx_err cx_udp_open(const cx_ip *peer, uint16_t port, cx_udp **out)
 {
     cx_udp *u = calloc(1, sizeof *u);
@@ -280,10 +293,8 @@ cx_err cx_udp_open(const cx_ip *peer, uint16_t port, cx_udp **out)
         free(u);
         return e;
     }
-    int buf = 4 << 20;
     DWORD df = 1;
-    setsockopt(u->s, SOL_SOCKET, SO_RCVBUF, (const char *)&buf, sizeof buf);
-    setsockopt(u->s, SOL_SOCKET, SO_SNDBUF, (const char *)&buf, sizeof buf);
+    cx_udp_sockbufs((intptr_t)u->s);
     /* DF for path-size discovery: an over-MTU datagram fails with WSAEMSGSIZE */
     if (cx_ip_is_v4mapped(peer))
         setsockopt(u->s, IPPROTO_IP, IP_DONTFRAGMENT, (const char *)&df, sizeof df);
@@ -412,9 +423,7 @@ cx_err cx_udp_bind(uint16_t port, cx_udp **out)
     setsockopt(u->s, IPPROTO_IPV6, IPV6_PKTINFO, (const char *)&one, sizeof one);
     setsockopt(u->s, IPPROTO_IP, IP_PKTINFO, (const char *)&one, sizeof one);
     setsockopt(u->s, IPPROTO_IPV6, 14 /* IPV6_DONTFRAG */, (const char *)&one, sizeof one);
-    int buf = 4 << 20;
-    setsockopt(u->s, SOL_SOCKET, SO_RCVBUF, (const char *)&buf, sizeof buf);
-    setsockopt(u->s, SOL_SOCKET, SO_SNDBUF, (const char *)&buf, sizeof buf);
+    cx_udp_sockbufs((intptr_t)u->s);
     *out = u;
     return CX_OK;
 }
