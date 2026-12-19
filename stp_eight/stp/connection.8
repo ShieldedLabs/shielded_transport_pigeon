@@ -2246,6 +2246,10 @@ func stp_connection_decode_max_slice_ns() uint64 { return stp_fec_decode_max_sli
     (((c).primary).exposure).unresolved = stp_fec_unresolved_data_packets(*((c).fec))
     (((c).primary).exposure).tu_unresolved = (((c).tu_settled == false)).(uint64)
     (((c).primary).exposure).geometry_guard = stp_recovery_geometry_guard(*(((c).cc).recovery))
+    for var gi uint64 = (0).(uint64); (gi < ((c).send).count) {
+        stp_send_set_geometry_guard(stp_send_at[Stp_Send_Queue](((c).send).queues, gi), ((((c).primary).exposure).geometry_guard != 0))
+        gi += (1).(uint64)
+    }
     (c).local_service_has_data = stp_connection_has_data(c)
     (c).pass_open = (1).(uint64)
     (c).pass_has_data = (c).local_service_has_data

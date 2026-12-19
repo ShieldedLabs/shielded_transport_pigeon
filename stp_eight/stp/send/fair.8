@@ -16,7 +16,8 @@ type Stp_Send_Fair struct {
 }
 
 func stp_send_has_unsent(q *Stp_Send_Queue) bool {
-    if ((q).head < (q).source_count) {
+    // A message held by the startup geometry hold is not unsent data (Rust has_unsent).
+    if ((q).head < (q).source_count) && ((q).pq_geometry_held == 0 || (q).geometry_guard == 0) {
         return true
     }
     if ((q).active < (q).source_count) {

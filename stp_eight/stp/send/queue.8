@@ -178,6 +178,11 @@ type Stp_Send_Queue struct {
     startup_blocked uint64      // a start is waiting for room: 1 bytes, 2 window, 4 id
     startup_block_bytes uint64
     startup_stalled uint64      // sticky: a start was ever blocked
+    // pqIK3 startup geometry hold (PROTOCOL.md PQ FEC, "Startup geometry hold"; Rust
+    // pq_startup_geometry_hold): the connection's startup geometry guard, and whether the
+    // head message is held by it (then it is not unsent data).
+    geometry_guard uint64
+    pq_geometry_held uint64
     last_payload uint64         // payload of the last datagram built (startup admission)
     stats_repairs uint64
     stats_budget_sources uint64
@@ -1006,7 +1011,26 @@ func stp_send_startup_admit(q *Stp_Send_Queue, s *Stp_Send_Source) bool {
     return true
 }
 
-func stp_send_start(q *Stp_Send_Queue) bool {
+// Rust pq_startup_geometry_hold: while the startup geometry guard is active, a PQ
+// message whose first unit (the message, or its first C bytes) would have K > 8 at the
+// S of this payload does not start; it is cut at the TU in force when the guard ends.
+func stp_send_pq_geometry_hold(q *Stp_Send_Queue, len uint64, payload uint64) bool {
+    if (q).pq == 0 || (q).geometry_guard == 0 || (q).fec == 0 { return false }
+    var unit uint64 = len
+    if unit > FEC_PQ_UNIT_CAP { unit = FEC_PQ_UNIT_CAP }
+    var header uint64 = 20
+    if len > FEC_PQ_UNIT_CAP { header = 29 }
+    var width uint64 = stp_send_pq_symbol(unit, payload, header)
+    return width != 0 && (unit + width - 1) / width > 8
+}
+
+// Updates the queue's view of the startup geometry guard; a hold ends with it.
+func stp_send_set_geometry_guard(q *Stp_Send_Queue, active bool) void {
+    (q).geometry_guard = active.(uint64)
+    if !active { (q).pq_geometry_held = 0 }
+}
+
+func stp_send_start(q *Stp_Send_Queue, payload uint64) bool {
     stp_send_reclaim(q)
     if ((q).active < (q).source_count) {
         return true
@@ -1015,6 +1039,11 @@ func stp_send_start(q *Stp_Send_Queue) bool {
         return false
     }
     var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).head)
+    if stp_send_pq_geometry_hold(q, (s).len, payload) {
+        (q).pq_geometry_held = 1
+        return false
+    }
+    (q).pq_geometry_held = 0
     if (stp_send_startup_admit(q, s) == false) {
         return false
     }
@@ -1068,7 +1097,7 @@ func stp_send_fec_wanted(q *Stp_Send_Queue, s *Stp_Send_Source, payload uint64) 
 }
 
 func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) bool {
-    if (((((q).pending != 0) || ((q).unit < (q).unit_count)) || (stp_send_start(q) == false)) || (payload < STP_MIN_DATA_BYTES)) {
+    if (((((q).pending != 0) || ((q).unit < (q).unit_count)) || (stp_send_start(q, payload) == false)) || (payload < STP_MIN_DATA_BYTES)) {
         return false
     }
     var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
@@ -1197,7 +1226,7 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
 }
 
 func stp_send_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_Frame) uint64 {
-    if ((((((q).pending != 0) || (space > payload)) || (payload > 65535)) || (space < 3)) || (stp_send_start(q) == false)) {
+    if ((((((q).pending != 0) || (space > payload)) || (payload > 65535)) || (space < 3)) || (stp_send_start(q, payload) == false)) {
         return (0).(uint64)
     }
     var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)

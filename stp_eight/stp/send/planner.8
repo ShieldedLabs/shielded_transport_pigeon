@@ -74,7 +74,7 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
     if ((payload < STP_MIN_DATA_BYTES) || (payload > 65535)) {
         return (2).(uint64)
     }
-    if (stp_send_start(q) == false) {
+    if (stp_send_start(q, payload) == false) {
         return (1).(uint64)
     }
     var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
@@ -117,15 +117,6 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         if !fec_pq_symbol_for_payload(payload, header, *width, *n1) { return (2).(uint64) }
     }
     var k uint64 = stp_math_div_ceil(len, width)
-    // PQ startup geometry hold: a PQ unit is never re-cut (one geometry for up to 32 MiB),
-    // so the first unit of a message wider than the startup geometry cap (8 symbols, the
-    // cap an IK unit gets above) is not cut while the startup TU trials are unresolved; it
-    // is cut at the promoted TU once they resolve (by acknowledgement or loss). Rust gets
-    // this only when its first-unit prefetch copy (stp.rs start_segment, 64 KiB per encode
-    // slice) outlasts the trial round trip, as on loopback; see PARITY.md.
-    if (q).pq != 0 && (exposure).geometry_guard != 0 && (s).offset == 0 && (p).source_symbols == 0 && k > (8).(uint64) {
-        return (1).(uint64)
-    }
     var admission Stp_Target_Risk_Admission = (p).admission
     if (((s).offset == 0) && (len == (s).len) && ((p).source_symbols == 0)) {
         // the unsegmented root: admitted with its k (Rust start_fec_group, ceil(k*total/len))
