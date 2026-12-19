@@ -5,7 +5,8 @@
 //!   cargo run --release --example pq_ik_e2e -- [--part 1,2,3] [--reps N] [--sizes 100,1K,..,100M]
 //!       [--out FILE.csv] [--profile DIR --profile-size 16M --profile-secs 8]
 //!       [--part 5 --sizes5 20K,64k,1M]  (first message on a fresh connection; WH3_MAGIC=pq|ik runs one magic)
-//!       (WH3_LOSS_PCT=5: random loss of that % of sender-to-receiver datagrams in the relay)
+//!       (WH3_LOSS_PCT=5: random loss of that % of sender-to-receiver datagrams in the relay;
+//!        WH3_TIMEOUT_S=300 adds that many seconds to every message timeout)
 //!
 //! Three processes: this coordinator, a receiver child and a sender child (the same binary, `child rx|tx`), so
 //! getrusage of each child is the CPU of one side only (pump thread, FEC decode workers, its own main thread)
@@ -851,7 +852,8 @@ impl Run {
     /// Generous completion bound for `bytes`.
     fn timeout(&self, bytes: u64) -> f64 {
         let rate = self.path.map_or(20e6, |p| if p.rate_bps > 0.0 { p.rate_bps / 8.0 / 4.0 } else { 20e6 });
-        30.0 + bytes as f64 / rate
+        let extra = std::env::var("WH3_TIMEOUT_S").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        30.0 + extra + bytes as f64 / rate
     }
     /// One message, nothing else in flight: seconds from submission to delivery, None if lost.
     fn latency(&mut self, len: usize) -> Option<f64> {
