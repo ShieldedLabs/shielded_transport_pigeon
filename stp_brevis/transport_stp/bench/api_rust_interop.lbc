@@ -28,6 +28,10 @@ prōcēdūra key(@Stp_Endpoint_Identity id; n64 base; n64 identity_magic;)
 prōcēdūra hexval(n8 c; -> n64;) { []n8 digits="0123456789abcdef"; dum n64 i=0; i<16 { sī digits[i]%==c { #refer i; } i+=1; } fail("hex",); #refer 0; }
 prōcēdūra pattern(n64 i; @n8 out; n64 n;) { dum n64 j=0; j<n { (out+(@n8)j)%=(n8)((j*31+i*7+(j>>11)) & 255); j+=1; } }
 variābilis [64]n64 sizes; variābilis n64 nsizes;
+// Every message is built before connecting (as stp_c cpeer.c 45987f0): building a large one
+// on this only thread after connect stalls socket reads, and the peer's delayed ACK ends its
+// startup early.
+variābilis [4096]@n8 built;
 prōcēdūra size_of(n64 i; -> n64;)
 {
    sī nsizes% { #refer sizes[i?nsizes%]%; }
@@ -56,7 +60,6 @@ prōcēdūra size_of(n64 i; -> n64;)
    @Stp_Endpoint_Identity me=campō_adlocā<Stp_Endpoint_Identity,>(1,).i;
    n64 deadline=stp_now()+120000000000;
    // 40 MB is too big for the stack: an anonymous mapping (mmap PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS).
-   []n8 want=[]n8.{.i=(@n8)stp_linux_call(9,0,40_000_000,3,0x22,0xFFFFFFFFFFFFFFFF,0,);.m=40_000_000;};
    []n8 hash=campō_adlocā<n8,>(64,); n1 connected=0; n64 count=number(a[2]%,); n64 done=0;
    sī server {
       key(me,101,identity_magic,); adfirmā(stp_try_listen(sctx,me,),);
@@ -77,6 +80,11 @@ prōcēdūra size_of(n64 i; -> n64;)
             i+=1; } }
       sī a.m>4 && a[4]%.m!=1 { []n8 kh=a[4]%; sī kh.m!=64 { fail("KEYHEX",); }
          dum n64 i=0; i<32 { to.public_key[i]%=(n8)(hexval(kh[2*i]%,)*16+hexval(kh[2*i+1]%,)); i+=1; } }
+      sī count>4096 { fail("COUNT over 4096",); }
+      dum n64 i=0; i<count {
+         // Up to 40 MB each: anonymous mappings (mmap PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS).
+         n64 n=size_of(i,); built[i]%=(@n8)stp_linux_call(9,0,n+1,3,0x22,0xFFFFFFFFFFFFFFFF,0,); pattern(i,built[i]%,n,); i+=1;
+      }
       sī stp_try_connect(sctx,me,to,)==0 { sī too_many { cli_print("PASS 33 IDs refused at connect\n",); cli_exit(0,); } fail("connect",); }
    }
    n1 sent=0;
@@ -89,7 +97,7 @@ prōcēdūra size_of(n64 i; -> n64;)
       stp_linux_pump_ingest(sctx,64,stp_now()+1000000,);
       stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
       sī server==0 && connected && sent==0 {
-         n64 n=size_of(done,); pattern(done,want.i,n,);
+         n64 n=size_of(done,); []n8 want=[]n8.{.i=built[done]%;.m=n;};
          []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],want[0:n],);
          sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; }
          stp_free(sctx,b.i,);
@@ -110,7 +118,7 @@ prōcēdūra size_of(n64 i; -> n64;)
          }
          aliter sī ev.kind%==2 {
             n64 n=size_of(done,);
-            sī ev.data.m%!=n { fail("echo size",); }
+            sī ev.data.m%!=n { fail("echo size",); } []n8 want=[]n8.{.i=built[done]%;.m=n;};
             dum n64 j=0; j<n { sī ev.data%[j]%!=want[j]% { fail("echo bytes",); } j+=1; }
             print("echo {} ok {} bytes {} ms\n",done,n,(stp_now()-t0)/1000000,); t0=stp_now(); done+=1; sent=0;
          }
