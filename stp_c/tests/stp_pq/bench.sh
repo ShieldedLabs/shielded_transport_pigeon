@@ -60,19 +60,19 @@ one() {
 	sp=$PORT cport=$PORT rp=$((PORT + 1)) bp=$((PORT + 2)); PORT=$((PORT + 3)); [ $PORT -gt 60990 ] && PORT=60600
 	ss=$(seed) cs=$(seed)
 	if [ "$mode" = ik ]; then export STP_IK=1; else unset STP_IK; fi
-	export PQ_PEER_MAX=$((size * 2)) PQ_PEER_SECONDS=90
-	if [ $srv = c ]; then timeout 100 "$CPEER" server $sp "$ss" 90 > "$out/srv" 2>&1 &
-	else timeout 100 "$RUST_PEER" server $sp "$ss" > "$out/srv" 2>&1 & fi
+	T=$((ECHO_SECS + 30)); export PQ_PEER_MAX=$((size * 2)) PQ_PEER_SECONDS=$T
+	if [ $srv = c ]; then timeout $((T + 10)) "$CPEER" server $sp "$ss" $T > "$out/srv" 2>&1 &
+	else timeout $((T + 10)) "$RUST_PEER" server $sp "$ss" > "$out/srv" 2>&1 & fi
 	spid=$! rpid=
 	o=$(relay_opts $path)
 	if [ "$o" != none ]; then
 		cport=$rp
 		# the client port is learnt by the relay; CLIENT is unused for that
-		timeout 100 python3 "$RELAY" $rp 0 $bp $sp $o --seconds 95 > "$out/relay" 2>&1 &
+		timeout $((T + 10)) python3 "$RELAY" $rp 0 $bp $sp $o --seconds $((T + 5)) > "$out/relay" 2>&1 &
 		rpid=$!
 	fi
 	sleep 0.5
-	timeout 80 "$(peer $cli)" client $cport "$cs" "$ss" 1 $size > "$out/cli" 2>&1
+	timeout $((ECHO_SECS + 20)) "$(peer $cli)" client $cport "$cs" "$ss" 1 $size > "$out/cli" 2>&1
 	kill $spid $rpid 2>/dev/null; wait $spid $rpid 2>/dev/null
 	t=$(sed -n 's/^CLIENT DONE echoes 1\/1 in \([0-9.]*\) s.*/\1/p' "$out/cli")
 	r=$(sed -n 's/.*(\([0-9][0-9]*\) resends.*/\1/p' "$out/cli")

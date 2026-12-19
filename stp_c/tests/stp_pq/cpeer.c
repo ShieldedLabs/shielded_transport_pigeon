@@ -182,7 +182,7 @@ int main(int argc, char **argv)
     printf("ID %s\n", hx);
     cx_stp_config cfg;
     memset(&cfg, 0, sizeof cfg);
-    cfg.receive_max = 64u << 20;
+    cfg.receive_max = getenv("CPEER_RECEIVE_MAX") ? (uint64_t)strtoull(getenv("CPEER_RECEIVE_MAX"), NULL, 10) : 64u << 20;
     if (getenv("PQ_MIGRATE_MS")) cfg.pq_migrate_ms = (uint32_t)atoi(getenv("PQ_MIGRATE_MS"));
     static uint64_t apps[64];
     if (getenv("CPEER_APPS")) {
