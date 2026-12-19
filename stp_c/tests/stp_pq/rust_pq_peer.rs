@@ -177,7 +177,9 @@ fn main() {
             assert!(Instant::now() < until, "send admission timeout");
             std::thread::sleep(Duration::from_micros(100));
         }
-        let mut again = Instant::now() + Duration::from_secs(2);
+        // PQ_PEER_RESEND_SECS: no-echo time before the message is sent again (default 2 s).
+        let resend = Duration::from_secs(std::env::var("PQ_PEER_RESEND_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+        let mut again = Instant::now() + resend;
         loop {
             match ep.try_recv() {
                 Some(Event::Message { data: got, .. }) => {
@@ -213,7 +215,7 @@ fn main() {
                     if Instant::now() > again {
                         let mut m = data.clone();
                         if ep.try_send(pk, 0, Dscp::BestEffort, &mut m) {
-                            again = Instant::now() + Duration::from_secs(2);
+                            again = Instant::now() + resend;
                         }
                     }
                     std::thread::sleep(Duration::from_micros(50));

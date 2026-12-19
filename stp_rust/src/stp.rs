@@ -17409,6 +17409,129 @@ mod tests {
         q.fec_prepare_packet(seq);
         (sent, seq)
     }
+    // ---- Queue TU (PROTOCOL.md "Queue TU") ----
+
+    fn queue_tu_queues() -> SendQueues {
+        let mut s = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+        s.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+        s
+    }
+    /// One datagram at plaintext capacity `current` (the effective TU); returns its plaintext.
+    fn queue_tu_fill(s: &mut SendQueues, seq: &mut u64, current: usize, duplicate: bool) -> Vec<u8> {
+        for q in &mut s.queues {
+            q.fec_encode_service(crate::wirehair::EncodeBudget::steps(u64::MAX));
+        }
+        s.fec_prepare_packet(*seq);
+        let mut p = vec![0u8; current];
+        let n = s.fill_packet_with_dup(&mut p, duplicate);
+        *seq += 1;
+        p.truncate(n);
+        p
+    }
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A raise waits for the queue's admitted unit to end; its next unit is admitted at the new TU.
+    #[test]
+    fn a_queue_keeps_its_tu_until_its_unit_ends_then_switches() {
+        let mut s = queue_tu_queues();
+        assert!(s.submit_messages(0, vec![test_message(64 << 10, 1), test_message(64 << 10, 2)]).is_empty());
+        let mut seq = 0;
+        assert_eq!(queue_tu_fill(&mut s, &mut seq, 1200, false).len(), 1200);
+        let width = s.queues[0].fec_send_slot.as_ref().unwrap().block_bytes;
+        let mut sizes = Vec::new();
+        let mut second = None;
+        for _ in 0..2000 {
+            let p = queue_tu_fill(&mut s, &mut seq, 9000, false);
+            if p.is_empty() {
+                break;
+            }
+            if p.len() == 9000 && second.is_none() {
+                second = s.queues[0].fec_send_slot.as_ref().map(|f| f.block_bytes);
+            }
+            sizes.push(p.len());
+        }
+        let old = sizes.iter().take_while(|&&n| n == 1200).count();
+        assert!(old > 40, "the first unit keeps the old size after the raise: {old}");
+        assert!(sizes[old..].iter().all(|&n| n == 9000), "switched once, never back: {sizes:?}");
+        assert!(sizes.len() > old, "the second unit is sent at the new TU");
+        let second = second.expect("second unit");
+        assert!(second > width, "admitted at the new TU: {second} vs {width}");
+    }
+
+    /// An idle queue takes a raise at once; its datagrams are never packed with another queue's
+    /// held smaller ones.
+    #[test]
+    fn an_idle_queue_switches_at_once_and_packs_only_equal_queue_tus() {
+        let mut s = queue_tu_queues();
+        assert!(s.submit_messages(0, vec![test_message(64 << 10, 3)]).is_empty());
+        let mut seq = 0;
+        assert_eq!(queue_tu_fill(&mut s, &mut seq, 1200, false).len(), 1200);
+        let small = test_message(300, 4);
+        assert!(s.submit_messages(1, vec![small.clone()]).is_empty());
+        let mut carried = None;
+        let mut sizes = Vec::new();
+        for _ in 0..200 {
+            let p = queue_tu_fill(&mut s, &mut seq, 9000, false);
+            if p.is_empty() {
+                break;
+            }
+            sizes.push(p.len());
+            if contains(&p, &small) {
+                carried = Some(p.len());
+            }
+        }
+        assert_eq!(carried, Some(9000), "the idle queue switched at once");
+        assert_eq!(s.queues[1].queue_payload_len, 9000);
+        assert_eq!(s.queues[0].queue_payload_len, 1200);
+        assert!(sizes.iter().all(|&n| n == 1200 || n == 9000));
+        assert_eq!(sizes.iter().filter(|&&n| n == 9000).count(), 1, "the 1200 datagrams carry no 9000 frames");
+    }
+
+    /// A connection-wide decrease clamps every queue TU at once, including one that holds a unit.
+    #[test]
+    fn a_tu_decrease_clamps_every_queue() {
+        let mut s = queue_tu_queues();
+        assert!(s.submit_messages(0, vec![test_message(64 << 10, 5)]).is_empty());
+        let mut seq = 0;
+        assert_eq!(queue_tu_fill(&mut s, &mut seq, 4000, false).len(), 4000);
+        assert!(s.submit_messages(1, vec![test_message(64 << 10, 6)]).is_empty());
+        let p = queue_tu_fill(&mut s, &mut seq, 9000, false);
+        assert!(p.len() == 4000 || p.len() == 9000);
+        for _ in 0..50 {
+            let p = queue_tu_fill(&mut s, &mut seq, 1000, false);
+            assert_eq!(p.len(), 1000);
+        }
+        assert_eq!(s.queues[0].queue_payload_len, 1000);
+        assert_eq!(s.queues[1].queue_payload_len, 1000);
+    }
+
+    /// A whole-duplicate copy keeps its original's queue TU in a data datagram; an outage probe
+    /// carrying it is the current TU.
+    #[test]
+    fn a_copy_keeps_the_queue_tu_and_a_probe_carrying_it_is_the_current_tu() {
+        let mut s = queue_tu_queues();
+        let mut seq = 0;
+        // A duplicated whole message at 1200; the TU rises before its copy, which stays 1200.
+        assert!(s.submit_messages(0, vec![test_message(300, 7)]).is_empty());
+        let original = queue_tu_fill(&mut s, &mut seq, 1200, true);
+        assert_eq!(original.len(), 1200);
+        assert!(s.target_copy_pending());
+        let copy = queue_tu_fill(&mut s, &mut seq, 9000, false);
+        assert_eq!(copy.len(), 1200);
+        assert_eq!(copy[1..], original[1..]);
+        // Another original at 1200; its copy goes in an outage probe at the current TU 9000.
+        assert!(s.submit_messages(0, vec![test_message(300, 8)]).is_empty());
+        let original = queue_tu_fill(&mut s, &mut seq, 1200, true);
+        assert_eq!(original.len(), 1200);
+        let mut probe = vec![0u8; 9000];
+        s.fec_prepare_packet(seq);
+        assert_eq!(s.take_target_copy(&mut probe), 9000);
+        assert_eq!(probe[1..1200], original[1..]);
+        assert!(probe[1200..].iter().all(|&b| b == 0xff));
+    }
+
     fn startup_queue() -> UnreliableSendBuffer {
         let mut q = UnreliableSendBuffer::new(1_000_000, 64 << 20, 64 << 20);
         q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
