@@ -58,3 +58,64 @@ No random independent loss: PROTOCOL.md forbids it in tests. `relay.py` is a cop
 | Eight  | `eight_echo_peer.8` (from `stp_eight/tests/stp_echo_peer.8`) | `sh 8.exe` |
 
 `rust_peer h SIZES` prints the reference hashes.
+
+## Performance gate: `perf.sh`
+
+The matrix above checks correctness at small bandwidth-delay products, so a port that
+caps its send window far below Rust's still passes it. `perf.sh` measures throughput and
+fails any pairing that is slower than Rust -> Rust on the same path.
+
+```sh
+EIGHT=/path/to/8.exe CARGO_TARGET_DIR=/tmp/stp-rt interop/perf.sh       # as root
+PROTOS=ik PATHS="rtt200" RUNS=3 SLOWER_PCT=15 interop/perf.sh           # a subset
+OUT=/tmp/stp_perf SUMMARY_ONLY=1 interop/perf.sh                        # re-print the grid
+```
+
+- **Paths.** tc in a private network namespace: both peers run on that namespace's
+  loopback (`::1`, MTU 1500) whose root qdisc is `netem`, so every datagram is delayed in
+  the kernel, with no userspace relay. `rtt100`, `rtt200` and `rtt400` add 50, 100 and
+  200 ms each way and no bottleneck: the window binds. `bottleneck` is 40 ms RTT into a
+  200 Mbit/s `tbf` with a 1 MB tail-drop queue (one BDP). `startup` is 20 ms RTT.
+  Namespaces are named `stpperf_<pid>_<path>` and removed on exit. Needs root, `ip`, `tc`
+  and the `sch_netem` and `sch_tbf` modules.
+- **Load.** Each run sends `SIZES` as consecutive echoed messages: by default 4 x 32 MiB
+  (128 MiB each way; 2 x 32 MiB on `bottleneck`). Brevis's peer accepts at most 40 MB a
+  message. Ports `PORT_BASE` and `PORT_BASE+1` (default 64000), inside the namespace.
+- **Metrics.** Total = the sum of the client's per-message round trips (startup
+  included); steady = the same without message 0. Mbit/s = echoed payload both ways over
+  total. `inf` = the most packets ever held in the netem delay line (sampled every 20
+  ms): packets in flight on the path, both directions, data and ACKs, so it works for
+  every peer without instrumentation.
+- **Gate.** `RUNS` (3) runs per cell, interleaved so host drift hits every pairing alike;
+  medians are compared with Rust -> Rust on the same protocol and path. A pairing FAILs
+  when its median total or steady time is more than `SLOWER_PCT` (15) percent above
+  Rust's, or when any of its runs fails functionally. The script then prints a `PERF GATE
+  FAILED` banner listing every failure and exits 1. Logs:
+  `$OUT/runs/<proto>_<path>_<client>_to_<server>/<run>/`.
+- **Why not `relay.py`.** Measured Rust -> Rust through `relay.py` with no delay, Rust's
+  congestion control settled at about 57k datagrams/s, the relay's own ceiling: below
+  what a high-BDP path needs (Rust alone reaches about 46k packets/s of 1452-byte
+  datagrams at 100 ms RTT here, and must be able to go faster without the relay being the
+  limit). The relay is also on the host loopback (MTU 65536), where STP uses larger
+  datagrams, so packet-count windows bind later than on a real 1500-byte path.
+- **Limits of the measurement.** Rust's own window is only filled once it leaves startup;
+  at 128 MiB per run Rust -> Rust holds a few thousand packets in flight, so a cap well
+  above that (C's 8192-entry sent ring) is not yet visible in time, only in `inf`. Raise
+  `SIZES` or use `rtt400` to probe larger windows; `capacity_check` covers them statically.
+
+## Capacity check: `capacity_check`
+
+`interop/capacity_check` lists every fixed-size ring, window, table and default in Rust
+that bounds data in flight, receive tracking, ACK ranges, id windows, message slots or
+queue depths, extracts the equivalent value from C, Brevis and Eight, and exits 1 when
+any is smaller than Rust's (or when a mapping no longer matches its source, so a moved
+limit cannot silently drop out). The mapping is hand-maintained in
+`interop/capacity_map.txt` (one regex per side, format in the file's header);
+`interop/capacity_check --write` regenerates the table with file:line on all four sides
+in [`CAPACITY.md`](CAPACITY.md). Fixed limits where Rust has none are listed for review
+but do not fail. Add a row whenever a port gains a fixed-size structure on the data path.
+
+```sh
+interop/capacity_check            # table and verdict; exit 1 on SMALLER or STALE
+interop/capacity_check --write    # also rewrite interop/CAPACITY.md
+```

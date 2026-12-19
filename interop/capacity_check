@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""interop/capacity_check: flag STP capacity limits smaller than Rust's.
+
+Reads interop/capacity_map.txt (format documented there), extracts every mapped
+value from the Rust, C, Brevis and Eight sources, and compares each implementation
+with Rust. Exit status: 0 when every mapped limit is at least Rust's; 1 when any is
+smaller (SMALLER) or a mapping no longer matches the source (STALE: re-map it).
+
+  interop/capacity_check            print the table and the verdicts
+  interop/capacity_check --write    also regenerate interop/CAPACITY.md
+"""
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAP = os.path.join(ROOT, "interop", "capacity_map.txt")
+DOC = os.path.join(ROOT, "interop", "CAPACITY.md")
+SIDES = ["rust", "c", "brevis", "eight"]
+
+_files = {}
+
+
+def lines_of(path):
+    if path not in _files:
+        with open(os.path.join(ROOT, path), encoding="utf-8", errors="replace") as f:
+            _files[path] = f.read().split("\n")
+    return _files[path]
+
+
+DEF_PATTERNS = [
+    r"\bconst\s+{n}\s*:\s*[\w:]+\s*=\s*(.+?);",           # Rust
+    r"#define\s+{n}\s+(.+?)\s*(?:/\*.*|//.*)?$",           # C
+    r"\bprius\s+{n}\s*=\s*(.+?);",                          # Brevis
+    r"\bconst\s+{n}(?:\s+\w+)?\s*=\s*(.+?)\s*(?://.*)?$",  # Eight
+]
+
+
+def define(path, name, depth):
+    for pat in DEF_PATTERNS:
+        rx = re.compile(pat.format(n=re.escape(name)))
+        for line in lines_of(path):
+            m = rx.search(line)
+            if m:
+                return evaluate(path, m.group(1), depth + 1)
+    raise ValueError("cannot resolve %s in %s" % (name, path))
+
+
+def evaluate(path, expr, depth=0):
+    if depth > 8:
+        raise ValueError("definition chain too deep: " + expr)
+    e = expr
+    e = re.sub(r"\bas\s+\w+", "", e)                    # Rust casts
+    e = re.sub(r"\.\(\w+\)", "", e)                      # Eight casts
+    e = re.sub(r"\((?:u?int\d+_t|size_t|unsigned)\)", "", e)  # C casts
+    e = re.sub(r"(?<=\d)_(?=\d)", "", e)                 # 1_000
+    e = re.sub(r"\b(0x[0-9a-fA-F]+|\d+)(?:u|ul|ull|U|UL|ULL|usize|u64|u32)\b", r"\1", e)
+
+    def name(m):
+        return str(define(path, m.group(0), depth))
+    e = re.sub(r"\b[A-Za-z_]\w*\b", name, e)
+    if not re.fullmatch(r"[0-9xa-fA-F+\-*/<>() ]+", e):
+        raise ValueError("unsupported expression: " + expr)
+    return int(eval(e.replace("/", "//"), {"__builtins__": {}}))
+
+
+def parse_map():
+    entries, cur = [], None
+    with open(MAP, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            if not line.strip():
+                cur = None
+                continue
+            if line.lstrip().startswith("#"):
+                continue
+            m = re.match(r"\[([\w-]+)\]\s+(.*)", line)
+            if m:
+                cur = {"key": m.group(1), "title": m.group(2), "notes": [],
+                       "specs": {s: [] for s in SIDES}}
+                entries.append(cur)
+                continue
+            if cur is None:
+                raise SystemExit("capacity_map.txt: line outside a block: " + line)
+            word, _, rest = line.strip().partition(" ")
+            rest = rest.strip()
+            if word == "note":
+                cur["notes"].append(rest)
+                continue
+            if word == "units":
+                cur["bytes"] = rest == "bytes"
+                continue
+            side, scale = word, 1
+            if "*" in word:
+                side, s = word.split("*")
+                scale = int(s)
+            if side not in SIDES:
+                raise SystemExit("capacity_map.txt: unknown side %r in [%s]" % (side, cur["key"]))
+            path, _, rx = rest.partition(" ")
+            if path == "none":
+                cur["specs"][side].append({"none": rx.strip()})
+            elif path == "unbounded":
+                cur["specs"][side].append({"none": rx.strip(), "unbounded": True})
+            else:
+                cur["specs"][side].append({"path": path, "rx": rx.strip(), "scale": scale})
+    return entries
+
+
+def extract(spec):
+    if "none" in spec:
+        return spec
+    out = dict(spec)
+    try:
+        rx = re.compile(spec["rx"])
+        for i, line in enumerate(lines_of(spec["path"]), 1):
+            m = rx.search(line)
+            if m:
+                out["line"] = i
+                out["value"] = evaluate(spec["path"], m.group(1)) * spec["scale"]
+                return out
+        out["error"] = "pattern not found"
+    except (OSError, ValueError, SyntaxError, re.error) as e:
+        out["error"] = str(e)
+    return out
+
+
+def human(v, nbytes):
+    if not nbytes:
+        return str(v)
+    for unit, n in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if v >= n and v % n == 0:
+            return "%d %s" % (v // n, unit)
+    return str(v)
+
+
+def main():
+    write = "--write" in sys.argv[1:]
+    entries = parse_map()
+    smaller, stale, review = [], [], []
+    for e in entries:
+        e["got"] = {s: [extract(sp) for sp in e["specs"][s]] for s in SIDES}
+        rust = [g for g in e["got"]["rust"] if "value" in g]
+        for s in SIDES:
+            for g in e["got"][s]:
+                if "error" in g:
+                    stale.append("%s %s: %s:%s: %s" % (e["key"], s, g["path"], g["rx"], g["error"]))
+            if not e["got"][s]:
+                stale.append("%s %s: no mapping (use 'none reason')" % (e["key"], s))
+        e["rust"] = min(g["value"] for g in rust) if rust else None
+        unbounded = any(g.get("unbounded") for g in e["got"]["rust"])
+        e["status"] = {}
+        for s in SIDES[1:]:
+            vals = [g for g in e["got"][s] if "value" in g]
+            if unbounded and not any("error" in g for g in e["got"][s]):
+                e["status"][s] = "FIXED" if vals else "n/a"
+                for g in vals:
+                    review.append("%s: %s %s (%s:%d), Rust has no fixed limit" % (
+                        e["key"], s, human(g["value"], e.get("bytes")), g["path"], g["line"]))
+            elif e["rust"] is None or any("error" in g for g in e["got"][s]):
+                e["status"][s] = "STALE"
+            elif not vals:
+                e["status"][s] = "n/a"
+            elif min(g["value"] for g in vals) < e["rust"]:
+                e["status"][s] = "SMALLER"
+                low = [g for g in vals if g["value"] < e["rust"]]
+                for g in low:
+                    smaller.append("%s: %s %s (%s:%d) < rust %s" % (
+                        e["key"], s, human(g["value"], e.get("bytes")), g["path"], g["line"], human(e["rust"], e.get("bytes"))))
+            else:
+                e["status"][s] = "ok"
+
+    def cell(e, s, md):
+        parts = []
+        for g in e["got"][s]:
+            if g.get("unbounded"):
+                parts.append("no fixed limit (%s)" % g["none"])
+            elif "none" in g:
+                parts.append("none (%s)" % g["none"])
+            elif "error" in g:
+                parts.append("STALE %s: %s" % (g["path"], g["error"]))
+            else:
+                loc = "%s:%d" % (g["path"], g["line"])
+                v = human(g["value"], e.get("bytes"))
+                parts.append("%s `%s`" % (v, loc) if md else "%s %s" % (v, loc))
+        txt = "; ".join(parts) or "-"
+        st = e["status"].get(s)
+        if st in ("SMALLER", "FIXED"):
+            txt = ("**%s** " % st if md else st + " ") + txt
+        return txt
+
+    for e in entries:
+        print("[%s] %s" % (e["key"], e["title"]))
+        for s in SIDES:
+            print("  %-7s %s" % (s, cell(e, s, False)))
+    print()
+    if write:
+        out = ["# STP capacity limits: Rust and its ports",
+               "",
+               "Generated by `interop/capacity_check --write` from `interop/capacity_map.txt`;",
+               "edit the map, not this file. Each row is a fixed-size ring, window, table or",
+               "default that bounds data in flight, receive tracking, ACK ranges, id windows,",
+               "message slots or queue depths. **SMALLER** marks a limit below Rust's: the",
+               "check fails on it. **FIXED** marks a fixed limit where Rust has no fixed",
+               "limit: listed for review, not failing. Where an implementation has several",
+               "limits that all bind, each is listed and the smallest counts.",
+               "",
+               "| limit | Rust | C | Brevis | Eight |",
+               "|---|---|---|---|---|"]
+        for e in entries:
+            title = "**%s** %s" % (e["key"], e["title"])
+            if e["notes"]:
+                title += "<br>" + " ".join(e["notes"])
+            out.append("| %s | %s |" % (title, " | ".join(cell(e, s, True) for s in SIDES)))
+        out.append("")
+        if review:
+            out += ["## Fixed limits where Rust has none (review, not failing)", ""] + ["- " + x for x in review] + [""]
+        if smaller:
+            out += ["## Mismatches (smaller than Rust)", ""] + ["- " + x for x in smaller] + [""]
+        with open(DOC, "w", encoding="utf-8") as f:
+            f.write("\n".join(out))
+        print("wrote", os.path.relpath(DOC, ROOT))
+    if review:
+        print("REVIEW: fixed limits where Rust has none (not failing; confirm each cannot bind):")
+        for x in review:
+            print("  " + x)
+    if stale:
+        print("STALE MAPPINGS (fix interop/capacity_map.txt):")
+        for x in stale:
+            print("  " + x)
+    if smaller:
+        print("CAPACITY CHECK FAILED: %d limit(s) smaller than Rust:" % len(smaller))
+        for x in smaller:
+            print("  " + x)
+    if stale or smaller:
+        return 1
+    print("capacity check PASS: every mapped limit is at least Rust's")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
