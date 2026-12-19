@@ -259,14 +259,14 @@ void stp_live_service(stp_assoc *a, cx_ns now)
  * observation, and the association would stay silent until expiry. Redial
  * when (a) in outage, (b) nothing fresh from the peer for 10 s, (c) the
  * platform lets us send (not a refused probe; the route check is in
- * roam.c), (d) no restart or redial pending; once per outage. Bridged
- * (I4T6) associations are not redialed here: the bridge owns the IPv4
+ * roam.c), (d) no restart or redial pending; once per outage. Relayed
+ * (J4T6) associations are not redialed here: the relay owns the IPv4
  * flow the NAT maps. */
 static cx_ns redial_time(const stp_assoc *a)
 {
     const stp_link *l = a->link;
     if (a->state != STP_A_CONNECTED || !a->outage || a->redial_done || a->outage_refused ||
-        a->via_br || l->restarting || l->cand || l->a != a || l->srv)
+        a->via_relay || l->restarting || l->cand || l->a != a || l->srv)
         return STP_NEVER;                       /* a responder never redials */
     cx_ns quiet = a->last_peer + STP_OUTAGE_REDIAL;
     return a->redial_at > quiet ? a->redial_at : quiet;

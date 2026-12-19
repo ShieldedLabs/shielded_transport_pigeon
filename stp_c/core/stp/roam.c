@@ -196,11 +196,11 @@ static const char *const verdict_name[] = {
 };
 
 /* The association's pinned source: its connected socket's own address
- * (V7-8), else the baseline observed at its start (pipe, I4T6 bridge). */
+ * (V7-8), else the baseline observed at its start (pipe, J4T6 relay). */
 static bool pinned_source(const cx_stp *s, const stp_link *l, cx_ip *src)
 {
     const stp_assoc *a = l->a;
-    if (!s->use_pipe && a->udp && !a->via_br && cx_udp_local(a->udp, src, NULL) == CX_OK) return true;
+    if (!s->use_pipe && a->udp && !a->via_relay && cx_udp_local(a->udp, src, NULL) == CX_OK) return true;
     if (!l->src_has) return false;
     *src = l->src;
     return true;

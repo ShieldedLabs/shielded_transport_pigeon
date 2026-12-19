@@ -17,7 +17,7 @@ for f in tools/stp_test/*.c tools/stp_identity_test.c tools/stp_retire_room_test
     $CC $FLAGS "$f" "$LIB" -lm -pthread -o "$OUT/$n"
     echo "built $OUT/$n"
 done
-S="$(ls core/stp/*.c | grep -v /send.c) core/net/i4t6.c core/net/netwatch.c $(ls core/crypto/*.c core/base/*.c) core/platform/posix.c"
+S="$(ls core/stp/*.c | grep -v /send.c) core/net/j4t6.c core/net/netwatch.c $(ls core/crypto/*.c core/base/*.c) core/platform/posix.c"
 $CC -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     -Icore/include -Icore/stp tools/stp_rescue_fairness_test.c $S -lm -pthread \
     -o "$OUT/stp_rescue_fairness_test"

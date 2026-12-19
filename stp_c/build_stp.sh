@@ -3,7 +3,7 @@
 #   ./build_stp.sh [linux|macos|windows] [test]
 # Output: build/stp-<os>/libcx_stp.a (Windows: also cx_stp.lib, same archive)
 # and build/stp-<os>/include/ (cx_stp.h and what it includes, cx_netwatch.h).
-# Sources: core/stp, core/crypto, core/net (i4t6 bridge, netwatch),
+# Sources: core/stp, core/crypto, core/net (j4t6 relay, netwatch),
 # core/base/base.c, and the OS layer: core/platform/posix.c (Linux, macOS)
 # or core/platform/win32.c (Windows).
 #
@@ -61,7 +61,7 @@ done
 rm -f "$OUT/libcx_stp.a"
 $AR rcs "$OUT/libcx_stp.a" $objs
 [ "$os" = windows ] && cp "$OUT/libcx_stp.a" "$OUT/cx_stp.lib"
-for h in cx_base.h cx_platform.h cx_addr.h cx_stp.h cx_stp_server.h cx_netwatch.h cx_i4t6.h; do
+for h in cx_base.h cx_platform.h cx_addr.h cx_stp.h cx_stp_server.h cx_netwatch.h cx_j4t6.h; do
 	cp "core/include/$h" "$OUT/include/"
 done
 echo "built $OUT/libcx_stp.a ($os, $CC)"

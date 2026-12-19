@@ -11,7 +11,7 @@ trap 'rm -rf "$out"' EXIT
 CC=${CC:-clang}
 WARN="-std=c11 -Wall -Wextra -Werror"
 INC="-I$root/core/include -I$root/core/stp"
-SRC="$(ls "$root"/core/base/*.c) $(ls "$root"/core/crypto/*.c) $root/core/platform/posix.c $(ls "$root"/core/stp/*.c) $root/core/net/i4t6.c $root/core/net/netwatch.c"
+SRC="$(ls "$root"/core/base/*.c) $(ls "$root"/core/crypto/*.c) $root/core/platform/posix.c $(ls "$root"/core/stp/*.c) $root/core/net/j4t6.c $root/core/net/netwatch.c"
 echo "== stp_ecn: asan+ubsan"
 $CC $WARN -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $INC -o "$out/t_asan" "$here/test_stp_ecn.c" $SRC -lm -pthread
 "$out/t_asan"

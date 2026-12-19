@@ -25,7 +25,7 @@
 #include "cx_stp.h"
 #include "cx_crypto.h"
 #include "cx_platform.h"
-#include "cx_i4t6.h"
+#include "cx_j4t6.h"
 #include "cx_pq3.h"
 #include "stp_pq.h"
 #include <pthread.h>
@@ -187,10 +187,10 @@ struct stp_assoc {
     uint32_t gen;
 
     /* transport binding */
-    cx_udp *udp;                        /* NULL with a test pipe or bridge */
-    bool via_br;                        /* carried by the I4T6 bridge (bridge.c) */
-    bool br_wait;                       /* bridged: hello not sent until READY */
-    uint16_t br_port;                   /* inner UDP port of this association */
+    cx_udp *udp;                        /* NULL with a test pipe or relay */
+    bool via_relay;                     /* carried by the J4T6 relay (relay.c) */
+    bool relay_wait;                    /* relayed: hello not sent until BOUND */
+    uint16_t relay_port;                /* inner UDP port of this association */
 
     /* handshake (handshake.c) */
     cx_noise_hs hs;
@@ -341,9 +341,8 @@ struct cx_stp {
     cx_ns net_first, net_last;          /* first and last pending event */
     uint64_t src_fail_seen;             /* cx_udp_source_failures at the last check */
     stp_assoc *zombies;                 /* retired, freed at sweep */
-    cx_i4t6 *br;                        /* shared I4T6 bridge (bridge.c) */
-    bool br_has_claim;
-    uint8_t br_claim[16];               /* last leased address, reclaimed */
+    cx_j4t6 *relay;                     /* shared J4T6 relay client (relay.c) */
+    uint64_t relay_epoch;               /* its address epoch seen last */
     uint64_t next_handle;
     int depth;                          /* active entry points (sweep at 0) */
     /* Pump progress (Rust stp.rs pump `should_sleep = false`): bumped for
@@ -603,22 +602,25 @@ bool     stp_dup_begin(stp_assoc *a, uint64_t nonce, const uint8_t *pt, size_t n
 uint8_t *stp_dup_take(stp_dup *d, const uint8_t *body, size_t L);
 void     stp_dup_end(stp_dup *d);
 
-/* ----------------------------------------------------------- bridge.c */
+/* ------------------------------------------------------------ relay.c */
 
-/* I4T6 policy: true when this link's association goes through the bridge
- * (mode always, or auto with no IPv6 route; global unicast peers only). */
-bool   stp_br_wanted(const cx_stp *s, const stp_link *l);
-/* Bind a fresh association to the bridge (opened on demand) with its own
- * inner port; the handshake starts once the bridge is READY. */
-cx_err stp_br_attach(stp_assoc *a, cx_ns now);
-cx_err stp_br_send(stp_assoc *a, const uint8_t *p, size_t n);
-/* Service the bridge, deliver queued datagrams, start waiting handshakes,
- * fail associations when the bridge fails. */
-void   stp_br_poll(cx_stp *s, cx_ns now);
-void   stp_br_wait_service(stp_assoc *a, cx_ns now);   /* br_wait expiry */
-cx_ns  stp_br_deadline(const cx_stp *s);
-int    stp_br_fd(const cx_stp *s);                       /* -1 = none */
-void   stp_br_sweep(cx_stp *s);                          /* close when unused */
+/* J4T6 policy: true when this link's association goes through the relay
+ * (mode always, or auto with no global IPv6 route; global unicast peers only). */
+bool   stp_relay_wanted(const cx_stp *s, const stp_link *l);
+cx_err stp_relay_open(cx_stp *s, cx_ns now);             /* on demand; shared */
+/* Bind a fresh association to the relay (opened on demand) with its own
+ * inner port; the handshake starts once the relay is BOUND. */
+cx_err stp_relay_attach(stp_assoc *a, cx_ns now);
+void   stp_relay_release(stp_assoc *a);                  /* unbinds its inner port */
+cx_err stp_relay_send(stp_assoc *a, const uint8_t *p, size_t n);
+/* Service the relay, deliver queued datagrams, start waiting handshakes,
+ * restart connected associations when the relay address changes. */
+void   stp_relay_poll(cx_stp *s, cx_ns now);
+void   stp_relay_wait_service(stp_assoc *a, cx_ns now);  /* relay_wait expiry */
+cx_ns  stp_relay_deadline(const cx_stp *s);
+int    stp_relay_fd(const cx_stp *s);                    /* -1 = none */
+void   stp_relay_sweep(cx_stp *s);                       /* close when unused */
+uint16_t stp_srv_relay_port(const cx_stp *s);            /* server.c: 0 = native socket */
 
 /* ------------------------------------------------------------- roam.c */
 
