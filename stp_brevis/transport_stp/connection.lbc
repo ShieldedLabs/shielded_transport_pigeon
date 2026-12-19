@@ -195,7 +195,9 @@ prōcēdūra stp_connection_ack_received_data(@Stp_Connection c;)
          sī stp_receive_cap_admit(share.in_total,c.config.rate_limits.in_total%,c.receive_now%,)==0 { over_cap=1; }
       }
    }
-   n1 unique=stp_ack_receive(c.ack,c.receive_nonce%,c.receive_now%,(n1)(c.receive_ce% || c.application_full% || over_cap),c.ack_timer,c.cc.rtt_mean%*100,c.receive_bytes%,);
+   // The ACK policy takes the reported RTT (Rust stats.rtt_us): 0 until the first sample, not the
+   // 65535 sentinel, so the first ACK delay is the 1 ms floor rather than the 10 ms cap.
+   n1 unique=stp_ack_receive(c.ack,c.receive_nonce%,c.receive_now%,(n1)(c.receive_ce% || c.application_full% || over_cap),c.ack_timer,c.cc.telemetry.rtt_us%,c.receive_bytes%,);
    sī unique && c.receive_ce%==0 { c.stats.rx_app_overload_ce_marks%+=(n64)c.application_full%; c.stats.rx_rate_cap_ce_marks%+=over_cap; }
 }
 #vulgā prōcēdūra stp_connection_application_full(@Stp_Connection c; n1 full;)
