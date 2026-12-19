@@ -79,7 +79,57 @@ func stp_send_unit_len(remaining uint64, cap uint64) uint64 {
     return remaining / count + (remaining - (remaining / count) * count != 0).(uint64)
 }
 
-type Stp_Send_Ids struct { next uint64; live uint64 }
+type Stp_Send_Ids struct {
+    next uint64
+    live uint64
+    // Startup retention id window (Rust IdWindow, stp.rs:666): identities started on the
+    // wire, the ordinals of startup units with no receipt yet (ascending), and whether the
+    // window was lifted (startup stall timed out).
+    started uint64
+    unseen_count uint64
+    unseen [1024]uint64
+    holding uint64     // startup-retained units alive
+    lifted uint64
+    startup_disabled uint64    // STP_STARTUP_RETAIN=0 (the config's startup_retain_off)
+    // Connection-wide startup retention state (Rust SendQueues::startup_service).
+    startup_enabled uint64
+    startup_over uint64
+    startup_timed_out uint64
+    startup_stall_ns uint64
+    startup_stall_mark uint64
+    startup_stalled_any uint64
+}
+const STP_STARTUP_ID_WINDOW = 768
+const STP_STARTUP_STALL_LIMIT_NS = 1000000000
+// A new identity goes on the wire: returns its unseen entry (ordinal + 1) when the start
+// holds startup retention, else 0.
+func stp_send_window_start(ids *Stp_Send_Ids, hold bool) uint64 {
+    var ordinal uint64 = ids.started
+    ids.started += 1
+    if !hold { return 0 }
+    ids.holding += 1
+    if ids.unseen_count >= 1024 { return 0 }
+    ids.unseen[ids.unseen_count] = ordinal
+    ids.unseen_count += 1
+    return ordinal + 1
+}
+func stp_send_window_drop(ids *Stp_Send_Ids, entry uint64) void {
+    if entry == 0 { return }
+    var i uint64 = 0
+    for i < ids.unseen_count && ids.unseen[i] != entry - 1 { i += 1 }
+    if i == ids.unseen_count { return }
+    for i + 1 < ids.unseen_count { ids.unseen[i] = ids.unseen[i + 1]; i += 1 }
+    ids.unseen_count -= 1
+}
+// No more than 768 identities started past the oldest startup unit with no receipt.
+func stp_send_window_open(ids *Stp_Send_Ids) bool {
+    if ids.lifted != 0 || ids.unseen_count == 0 { return true }
+    return ids.started - ids.unseen[0] < STP_STARTUP_ID_WINDOW
+}
+// Every identity is live and a startup unit holds one: a start must wait.
+func stp_send_ids_retention_full(ids *Stp_Send_Ids) bool {
+    return ids.live >= 1024 && ids.holding != 0
+}
 func stp_send_id_acquire(ids *Stp_Send_Ids, id *uint64) bool {
     if ids.live >= 1024 || ids.next == 0xffff_ffff_ffff_ffff { return false }
     id.* = ids.next; ids.next += 1; ids.live += 1

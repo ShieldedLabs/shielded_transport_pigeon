@@ -99,6 +99,7 @@ type Stp_Context_Config struct {
    peers       uint64    // simultaneous associations; 0 = 4
    ip          [16]uint8 // socket address, IPv6 or IPv4-mapped; zero = any (dual-stack)
    port        uint64    // socket port; 0 = the OS picks one (stp_local_port)
+   startup_retain_off uint64 // 1 = no startup retention (Rust STP_STARTUP_RETAIN=0)
    // Fine tier. tuning.maximum != 0 means the caller filled every member
    // (via stp_transport_config_default) and it is used as is, except peers.
    tuning         Stp_Transport_Config
@@ -348,6 +349,9 @@ func stp_context_config_default(c *Stp_Context_Config, max_message uint64) void 
 
    if c.peers != 0 {
       t.peers = c.peers
+   }
+   if c.startup_retain_off != 0 {
+      t.startup_retain_off = 1
    }
 
    s.tx_data = memory.stp_memory_alloc(m, TX_RING_BYTES)

@@ -89,6 +89,7 @@ type Node struct {
     var c stp.Stp_Context_Config
     stp.stp_context_config_default(*c, 67108992)
     stp.stp_transport_config_default(*c.tuning)
+    c.startup_retain_off = (process.GetEnvironment("STP_STARTUP_RETAIN") == "0").(uint64)
     c.tuning.applications.count = 1; c.tuning.applications.ids[0] = 0xd6647f915c394a7c
     c.tuning.maximum = 67108992
     c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 2048; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32

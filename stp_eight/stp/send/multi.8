@@ -235,6 +235,10 @@ func stp_send_multi_packet(m *Stp_Send_Multi, out [*]uint8, payload uint64, seq 
         (first).duplicate_len = payload
         (first).duplicate_class = (first).last_class
         (first).duplicate_pending = (1).(uint64)
+        for var i uint64 = (0).(uint64); (i < (m).count) {
+            stp_send_plain_duplicate((stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)).q, seq)
+            i += (1).(uint64)
+        }
         if (fec != 0) {
             for var i uint64 = (0).(uint64); (i < (m).count) {
                 var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)
@@ -300,6 +304,7 @@ func stp_send_multi_finalized(m *Stp_Send_Multi, latest uint64, seq uint64, lost
         var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)
         ((p).q).now = now
         stp_send_tag_finalize((p).q, (p).tags, (p).tag_slots, latest, seq, lost)
+        stp_send_plain_finalized((p).q, seq, lost)
         i += (1).(uint64)
     }
     stp_send_policy_outcome(((m).policies).(*Stp_Send_Policy), seq, lost, now)
