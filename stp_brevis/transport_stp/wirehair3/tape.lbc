@@ -1,0 +1,142 @@
+#incorporātus ā "wh3.lbc"
+// The data program of a solve: a list of block operations on slots.
+// Slots [0, n) are the intermediate blocks D, [n, n + nrows) the input rows
+// (row i is packet ids[i]), the rest temporaries. Ops never mention the
+// block size, so one tape serves every block size (the PQ plan reuse).
+// Op words (n32): w0 = kind << 28 | dst; then src for COPY/XOR/MULX/MULADD;
+// then lo, hi of the GF(2^64) constant for MULADD/SCALE.
+
+#vulgā prius WH3_OP_COPY = 0;
+#vulgā prius WH3_OP_XOR = 1;
+#vulgā prius WH3_OP_ZERO = 2;
+#vulgā prius WH3_OP_MULX = 3;     // dst ^= x * src
+#vulgā prius WH3_OP_MULADD = 4;   // dst ^= c * src
+#vulgā prius WH3_OP_SCALE = 5;    // dst = c * dst
+
+#vulgā plexus Wh3_Tape
+{
+    @SitulaMemoriae a;
+    []n32 w; n64 len;
+    n64 n; n64 nrows; n64 ntemp;
+    n64 nops;
+    n1 oom;
+}
+
+#vulgā prōcēdūra wh3_tape_init(@Wh3_Tape t; @SitulaMemoriae a; n64 n; n64 nrows;)
+{
+    t.a% = a; t.len% = 0; t.n% = n; t.nrows% = nrows; t.ntemp% = 0; t.nops% = 0; t.oom% = 0;
+    []n32 none; t.w% = none;
+}
+
+prōcēdūra wh3_tape_reserve(@Wh3_Tape t; n64 more; -> n1;)
+{
+    sī t.oom% { #refer 0; }
+    sī t.len% + more <= t.w%.m { #refer 1; }
+    n64 cap = t.w%.m * 2;
+    sī cap < 4096 { cap = 4096; }
+    dum cap < t.len% + more { cap = cap * 2; }
+    []n32 nw; n64 ok;
+    (nw, ok,) = situlā_adlocāre_tentā_nōn_statūtam<n32,>(t.a%, cap,);
+    sī ok == 0 { t.oom% = 1; #refer 0; }
+    sī t.len% > 0 { memoriam_duplicā<n32,>(nw[0:t.len%], t.w%[0:t.len%],); }
+    t.w% = nw;
+    #refer 1;
+}
+
+#vulgā prōcēdūra wh3_tape_op2(@Wh3_Tape t; n64 kind; n64 dst; n64 src;)
+{
+    sī wh3_tape_reserve(t, 2,) == 0 { #refer; }
+    t.w%[t.len%]% = (n32)((kind << 28) | dst);
+    t.w%[t.len% + 1]% = (n32)src;
+    t.len% = t.len% + 2;
+    t.nops% = t.nops% + 1;
+}
+
+#vulgā prōcēdūra wh3_tape_zero(@Wh3_Tape t; n64 dst;)
+{
+    sī wh3_tape_reserve(t, 1,) == 0 { #refer; }
+    t.w%[t.len%]% = (n32)((WH3_OP_ZERO << 28) | dst);
+    t.len% = t.len% + 1;
+    t.nops% = t.nops% + 1;
+}
+
+#vulgā prōcēdūra wh3_tape_muladd(@Wh3_Tape t; n64 dst; n64 src; n64 c;)
+{
+    sī c == 0 { #refer; }
+    sī c == 1 { wh3_tape_op2(t, WH3_OP_XOR, dst, src,); #refer; }
+    sī c == 2 { wh3_tape_op2(t, WH3_OP_MULX, dst, src,); #refer; }
+    sī wh3_tape_reserve(t, 4,) == 0 { #refer; }
+    t.w%[t.len%]% = (n32)((WH3_OP_MULADD << 28) | dst);
+    t.w%[t.len% + 1]% = (n32)src;
+    t.w%[t.len% + 2]% = (n32)(c & 0xFFFFFFFF);
+    t.w%[t.len% + 3]% = (n32)(c >> 32);
+    t.len% = t.len% + 4;
+    t.nops% = t.nops% + 1;
+}
+
+#vulgā prōcēdūra wh3_tape_scale(@Wh3_Tape t; n64 dst; n64 c;)
+{
+    sī c == 1 { #refer; }
+    sī wh3_tape_reserve(t, 3,) == 0 { #refer; }
+    t.w%[t.len%]% = (n32)((WH3_OP_SCALE << 28) | dst);
+    t.w%[t.len% + 1]% = (n32)(c & 0xFFFFFFFF);
+    t.w%[t.len% + 2]% = (n32)(c >> 32);
+    t.len% = t.len% + 3;
+    t.nops% = t.nops% + 1;
+}
+
+// Where slot data lives during execution.
+#vulgā plexus Wh3_Slots
+{
+    @n8 d;          // n blocks
+    @n8 temps;      // ntemp blocks
+    n64 sb;
+    n64 n; n64 nrows;
+    []n64 row_ptr;  // address of input row i
+}
+
+prōcēdūra intexenda wh3_slot_ptr(@Wh3_Slots s; n64 slot; -> @n8;)
+{
+    sī slot < s.n% { #refer s.d% + (@n8)(slot * s.sb%); }
+    n64 r = slot - s.n%;
+    sī r < s.nrows% { #refer (@n8)s.row_ptr%[r]%; }
+    #refer s.temps% + (@n8)((r - s.nrows%) * s.sb%);
+}
+
+// Runs tape words [pos, ...) until at least `ops` ops ran or the tape ends;
+// returns the new position.
+#vulgā prōcēdūra wh3_tape_exec(@Wh3_Tape t; @Wh3_Slots s; n64 pos; n64 ops; -> n64;)
+{
+    []n32 w = t.w%;
+    n64 end = t.len%;
+    n64 sb = s.sb%;
+    n64 done = 0;
+    dum pos < end && done < ops {
+        n64 w0 = w[pos]%;
+        n64 kind = w0 >> 28;
+        @n8 dst = wh3_slot_ptr(s, w0 & 0x0FFFFFFF,);
+        sī kind == WH3_OP_XOR {
+            wh3_xor_into(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb,);
+            pos += 2;
+        } aliter sī kind == WH3_OP_COPY {
+            wh3_copy(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb,);
+            pos += 2;
+        } aliter sī kind == WH3_OP_ZERO {
+            wh3_zero(dst, sb,);
+            pos += 1;
+        } aliter sī kind == WH3_OP_MULX {
+            wh3_mul_x_xor_into(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb,);
+            pos += 2;
+        } aliter sī kind == WH3_OP_MULADD {
+            n64 c = (n64)w[pos + 2]% | ((n64)w[pos + 3]% << 32);
+            wh3_muladd(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb, c,);
+            pos += 4;
+        } nisī {
+            n64 c = (n64)w[pos + 1]% | ((n64)w[pos + 2]% << 32);
+            wh3_mul_in_place(dst, sb, c,);
+            pos += 3;
+        }
+        done += 1;
+    }
+    #refer pos;
+}

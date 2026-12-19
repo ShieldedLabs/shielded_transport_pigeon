@@ -1,0 +1,176 @@
+#incorporātus ā "wh3.lbc"
+// GF(2^64) arithmetic (x^64 + x^4 + x^3 + x + 1) and bulk block kernels.
+// Port of stp_rust/src/wirehair3/kernels.rs and kernels/scalar.rs. Symbols
+// are sequences of little-endian 64-bit words; every length is a multiple
+// of 8 (block sizes are multiples of 64). On AMD64 the XOR kernels reuse the
+// V1 SSE2 routines of fulcra/stp_gf256_amd64.lbc; GF(2^64) multiplies use the
+// portable nibble-table method everywhere.
+
+#sī (TARGET_CPU_AMD64)
+#invocā "../../fulcra/stp_gf256_amd64.lbc"
+#fīnis
+
+#vulgā prius WH3_GF64_POLY = 0x1B;
+
+prōcēdūra intexenda wh3_ld64(@n8 p; n64 o; -> n64;) { #refer ((@n64)(p + (@n8)o))%; }
+prōcēdūra intexenda wh3_st64(@n8 p; n64 o; n64 v;) { ((@n64)(p + (@n8)o))% = v; }
+
+#vulgā prōcēdūra intexenda wh3_gf64_mul_x(n64 a; -> n64;)
+{
+    #refer (a << 1) ^ ((0 - (a >> 63)) & WH3_GF64_POLY);
+}
+
+#vulgā prōcēdūra intexenda wh3_gf64_reduce(n64 lo; n64 hi; -> n64;)
+{
+    n64 t = (hi >> 63) ^ (hi >> 61) ^ (hi >> 60);
+    #refer lo ^ hi ^ (hi << 1) ^ (hi << 3) ^ (hi << 4) ^ t ^ (t << 1) ^ (t << 3) ^ (t << 4);
+}
+
+#vulgā prōcēdūra wh3_gf64_mul(n64 a; n64 b; -> n64;)
+{
+    n64 lo = 0; n64 hi = 0;
+    s64 bit = 63;
+    dum bit >= 0 {
+        hi = (hi << 1) | (lo >> 63);
+        lo = lo << 1;
+        sī ((b >> (n64)bit) & 1) != 0 { lo = lo ^ a; }
+        bit -= 1;
+    }
+    #refer wh3_gf64_reduce(lo, hi,);
+}
+
+prōcēdūra wh3_spread32(n64 x; -> n64;)
+{
+    x = x & 0xFFFFFFFF;
+    x = (x | (x << 16)) & 0x0000FFFF0000FFFF;
+    x = (x | (x << 8)) & 0x00FF00FF00FF00FF;
+    x = (x | (x << 4)) & 0x0F0F0F0F0F0F0F0F;
+    x = (x | (x << 2)) & 0x3333333333333333;
+    #refer (x | (x << 1)) & 0x5555555555555555;
+}
+
+#vulgā prōcēdūra wh3_gf64_sqr(n64 a; -> n64;) { #refer wh3_gf64_reduce(wh3_spread32(a,), wh3_spread32(a >> 32,),); }
+
+prōcēdūra wh3_sq_n(n64 x; n64 n; -> n64;) { dum n > 0 { x = wh3_gf64_sqr(x,); n -= 1; } #refer x; }
+
+// Inverse by Itoh-Tsujii: a^(2^64 - 2). Returns 0 for a == 0.
+#vulgā prōcēdūra wh3_gf64_inv(n64 a; -> n64;)
+{
+    sī a == 0 { #refer 0; }
+    n64 b2 = wh3_gf64_mul(wh3_sq_n(a, 1,), a,);
+    n64 b3 = wh3_gf64_mul(wh3_sq_n(b2, 1,), a,);
+    n64 b6 = wh3_gf64_mul(wh3_sq_n(b3, 3,), b3,);
+    n64 b7 = wh3_gf64_mul(wh3_sq_n(b6, 1,), a,);
+    n64 b14 = wh3_gf64_mul(wh3_sq_n(b7, 7,), b7,);
+    n64 b15 = wh3_gf64_mul(wh3_sq_n(b14, 1,), a,);
+    n64 b30 = wh3_gf64_mul(wh3_sq_n(b15, 15,), b15,);
+    n64 b31 = wh3_gf64_mul(wh3_sq_n(b30, 1,), a,);
+    n64 b62 = wh3_gf64_mul(wh3_sq_n(b31, 31,), b31,);
+    n64 b63 = wh3_gf64_mul(wh3_sq_n(b62, 1,), a,);
+    #refer wh3_gf64_sqr(b63,);
+}
+
+// dst ^= src
+#vulgā prōcēdūra wh3_xor_into(@n8 dst; @n8 src; n64 len;)
+{
+    #sī (TARGET_CPU_AMD64)
+    stp_gf256_amd64_xor(dst, src, len,);
+    #nisī
+    n64 o = 0;
+    dum o + 32 <= len {
+        wh3_st64(dst, o, wh3_ld64(dst, o,) ^ wh3_ld64(src, o,),);
+        wh3_st64(dst, o + 8, wh3_ld64(dst, o + 8,) ^ wh3_ld64(src, o + 8,),);
+        wh3_st64(dst, o + 16, wh3_ld64(dst, o + 16,) ^ wh3_ld64(src, o + 16,),);
+        wh3_st64(dst, o + 24, wh3_ld64(dst, o + 24,) ^ wh3_ld64(src, o + 24,),);
+        o += 32;
+    }
+    dum o + 8 <= len { wh3_st64(dst, o, wh3_ld64(dst, o,) ^ wh3_ld64(src, o,),); o += 8; }
+    #fīnis
+}
+
+#vulgā prōcēdūra wh3_copy(@n8 dst; @n8 src; n64 len;)
+{
+    sī len == 0 || dst == src { #refer; }
+    memoriam_duplicā<n8,>([]n8.{ .i = dst; .m = len; }, []n8.{ .i = src; .m = len; },);
+}
+
+#vulgā prōcēdūra wh3_zero(@n8 dst; n64 len;)
+{
+    sī len == 0 { #refer; }
+    memoriam_statue<n8,>([]n8.{ .i = dst; .m = len; }, 0,);
+}
+
+// dst ^= x * src
+#vulgā prōcēdūra wh3_mul_x_xor_into(@n8 dst; @n8 src; n64 len;)
+{
+    n64 o = 0;
+    dum o + 8 <= len { wh3_st64(dst, o, wh3_ld64(dst, o,) ^ wh3_gf64_mul_x(wh3_ld64(src, o,),),); o += 8; }
+}
+
+// dst = x * dst ^ src (Horner step)
+#vulgā prōcēdūra wh3_xtime_xor(@n8 dst; @n8 src; n64 len;)
+{
+    n64 o = 0;
+    dum o + 8 <= len { wh3_st64(dst, o, wh3_gf64_mul_x(wh3_ld64(dst, o,),) ^ wh3_ld64(src, o,),); o += 8; }
+}
+
+// Nibble tables: t[i*16 + n] = c * (n x^(4i)); t has 256 entries.
+prōcēdūra wh3_mul_tables(n64 c; @n64 t;)
+{
+    n64 base = c;
+    n64 i = 0;
+    dum i < 16 {
+        n64 b1 = base;
+        n64 b2 = wh3_gf64_mul_x(b1,);
+        n64 b4 = wh3_gf64_mul_x(b2,);
+        n64 b8 = wh3_gf64_mul_x(b4,);
+        @n64 row = (@n64)((@n8)t + (@n8)(i * 128));
+        (row)% = 0;
+        ((@n64)((@n8)row + (@n8)8))% = b1;
+        ((@n64)((@n8)row + (@n8)16))% = b2;
+        ((@n64)((@n8)row + (@n8)24))% = b1 ^ b2;
+        ((@n64)((@n8)row + (@n8)32))% = b4;
+        ((@n64)((@n8)row + (@n8)40))% = b4 ^ b1;
+        ((@n64)((@n8)row + (@n8)48))% = b4 ^ b2;
+        ((@n64)((@n8)row + (@n8)56))% = b4 ^ b2 ^ b1;
+        n64 n = 0;
+        dum n < 8 { ((@n64)((@n8)row + (@n8)(64 + n * 8)))% = ((@n64)((@n8)row + (@n8)(n * 8)))% ^ b8; n += 1; }
+        base = wh3_gf64_mul_x(b8,);
+        i += 1;
+    }
+}
+
+prōcēdūra intexenda wh3_mul_tab(@n8 t; n64 s; -> n64;)
+{
+    n64 r = 0;
+    n64 i = 0;
+    dum i < 16 {
+        r = r ^ ((@n64)(t + (@n8)((i * 16 + ((s >> (4 * i)) & 15)) * 8)))%;
+        i += 1;
+    }
+    #refer r;
+}
+
+// dst ^= c * src in GF(2^64), word by word.
+#vulgā prōcēdūra wh3_muladd(@n8 dst; @n8 src; n64 len; n64 c;)
+{
+    sī c == 0 { #refer; }
+    sī c == 1 { wh3_xor_into(dst, src, len,); #refer; }
+    sī c == 2 { wh3_mul_x_xor_into(dst, src, len,); #refer; }
+    []n64 t = campō_adlocā<n64,>(256,);
+    wh3_mul_tables(c, t.i,);
+    @n8 tb = (@n8)t.i;
+    n64 o = 0;
+    dum o + 8 <= len { wh3_st64(dst, o, wh3_ld64(dst, o,) ^ wh3_mul_tab(tb, wh3_ld64(src, o,),),); o += 8; }
+}
+
+// dst = c * dst in GF(2^64), word by word.
+#vulgā prōcēdūra wh3_mul_in_place(@n8 dst; n64 len; n64 c;)
+{
+    sī c == 1 { #refer; }
+    []n64 t = campō_adlocā<n64,>(256,);
+    wh3_mul_tables(c, t.i,);
+    @n8 tb = (@n8)t.i;
+    n64 o = 0;
+    dum o + 8 <= len { wh3_st64(dst, o, wh3_mul_tab(tb, wh3_ld64(dst, o,),),); o += 8; }
+}

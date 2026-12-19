@@ -1,0 +1,868 @@
+#incorporātus ā "wh3.lbc"
+// Wirehair V3 (profile WHV3K001): parameter schedule, SipHash-2-4 PRF key
+// derivation, packet support sampler and precode/tag builder.
+// Port of stp_rust/src/wirehair3/prf.rs (itself upstream codec/v3/wh3_prf.cpp,
+// serial path). Column ids are n32 (SENTINEL = 0xFFFFFFFF).
+
+#vulgā prius WH3_MAX_PC16_K = 58368;
+#vulgā prius WH3_MAX_K = 60000;
+#vulgā prius WH3_MIN_BLOCKS = 2;
+#vulgā prius WH3_SENTINEL = 4294967295;
+
+#vulgā plexus Wh3_Params
+{
+    n64 k; n64 s; n64 h; n64 n; n64 p; n64 a;
+    n64 tag_m; n64 tag_dim; n64 c0; n64 c1; n64 default_ucap;
+    // support rule
+    n64 draw_w; n64 max_supp_deg;
+    n64 sel_t0; n64 sel_t1; n64 d0_a; n64 d0_p; n64 d1_a; n64 d1_p; n64 d2_a;
+}
+
+#vulgā plexus Wh3_Keys
+{
+    n64 sup_k0; n64 sup_k1; n64 chk_k0; n64 chk_k1; n64 tag_k0; n64 tag_k1;
+}
+
+#vulgā plexus Wh3_Tag96 { n64 a; n64 b; }
+
+prōcēdūra intexenda wh3_align_up(n64 x; n64 a; -> n64;) { #refer (x + a - 1) & (0 - a); }
+
+// get_pc_params; returns 0 when K is outside 2..=60000.
+#vulgā prōcēdūra wh3_get_pc_params(n64 k; @Wh3_Params p; -> n1;)
+{
+    memoriam_statue<n8,>([]n8.{ .i = (@n8)p; .m = quot_octētī(Wh3_Params); }, 0,);
+    sī k < WH3_MIN_BLOCKS || k > WH3_MAX_K { #refer 0; }
+    p.k% = k; p.h% = 48; p.tag_dim% = 3;
+    sī k <= 16 {
+        p.h% = 32;
+        sī k <= 8 { p.s% = 26 + 2 * (k - 2); p.p% = 20; p.sel_t0% = 16; p.sel_t1% = 29; }
+        nisī { p.s% = 38; p.p% = 24; p.sel_t0% = 13; p.sel_t1% = 27; }
+        p.tag_m% = 21; p.c0% = 9; p.c1% = 1;
+        p.default_ucap% = ictus_ēlige(k <= 3, 64, 80);
+        p.draw_w% = 20; p.max_supp_deg% = 6;
+        p.d0_a% = 4; p.d0_p% = 2; p.d1_a% = 5; p.d1_p% = 1; p.d2_a% = 6;
+    } aliter sī k <= 63 {
+        p.h% = 32;
+        p.s% = ictus_ēlige(k <= 57, 38, 95 - k);
+        p.p% = 24; p.tag_m% = 21;
+        sī k <= 32 { p.c0% = 9; } aliter sī k <= 48 { p.c0% = 7; } nisī { p.c0% = 6; }
+        p.c1% = 1; p.default_ucap% = 80;
+        p.draw_w% = 20; p.max_supp_deg% = 6;
+        p.sel_t0% = 10; p.d0_a% = 4; p.d0_p% = 2;
+        p.sel_t1% = 24; p.d1_a% = 5; p.d1_p% = 1; p.d2_a% = 6;
+    } aliter sī k <= 128 {
+        p.h% = 32; p.s% = 32;
+        sī k <= 68 { p.p% = 24; } aliter sī k <= 96 { p.p% = 28; } nisī { p.p% = 32; }
+        p.tag_m% = 21; p.c0% = 5; p.c1% = 1; p.default_ucap% = 96;
+        p.draw_w% = 20; p.max_supp_deg% = 6;
+        p.sel_t0% = 9; p.d0_a% = 4; p.d0_p% = 2;
+        p.sel_t1% = 23; p.d1_a% = 5; p.d1_p% = 1; p.d2_a% = 6;
+    } aliter sī k <= 256 {
+        p.h% = 32;
+        p.s% = ictus_ēlige(k <= 192, 36, 40);
+        p.p% = 48; p.tag_m% = 29; p.c0% = 4; p.c1% = 1; p.default_ucap% = 112;
+        p.draw_w% = 20; p.max_supp_deg% = 6;
+        p.sel_t0% = 13; p.d0_a% = 2; p.d0_p% = 4;
+        p.sel_t1% = 23; p.d1_a% = 3; p.d1_p% = 3; p.d2_a% = 6;
+    } aliter sī k <= 512 {
+        p.h% = 48;
+        p.s% = wh3_align_up(36 + ((k - 256) * 12) / 256, 4,);
+        p.p% = wh3_align_up(60 + ((k - 256) * 28) / 256, 4,);
+        p.tag_m% = 31; p.c0% = 2; p.c1% = 1;
+        p.default_ucap% = wh3_align_up(p.p% + 52, 8,);
+        p.draw_w% = 20; p.max_supp_deg% = 6;
+        p.sel_t0% = 16; p.d0_a% = 2; p.d0_p% = 4;
+        p.sel_t1% = 24; p.d1_a% = 3; p.d1_p% = 3; p.d2_a% = 6;
+    } aliter sī k <= 1024 {
+        p.h% = 32;
+        sī k == 513 { p.s% = 64; } nisī { p.s% = wh3_align_up(64 + ((k - 512) * 8) / 512, 4,); }
+        p.p% = wh3_align_up(80 + ((k - 512) * 8) / 512, 4,);
+        p.default_ucap% = 144; p.tag_m% = 31; p.c0% = 2; p.c1% = 1;
+        p.draw_w% = 20; p.max_supp_deg% = 6;
+        p.sel_t0% = 16; p.d0_a% = 2; p.d0_p% = 4;
+        p.sel_t1% = 22; p.d1_a% = 3; p.d1_p% = 3; p.d2_a% = 6;
+    } aliter sī k <= 2048 {
+        p.h% = 32;
+        p.s% = wh3_align_up(72 + ((k - 1024) * 96) / 1024, 4,);
+        p.p% = wh3_align_up(128 + ((k - 1024) * 48) / 1024, 4,);
+        p.default_ucap% = wh3_align_up(p.p% + 48, 8,);
+        p.tag_m% = 31; p.c0% = 2; p.c1% = 1;
+        p.draw_w% = 24; p.max_supp_deg% = 5;
+        p.sel_t0% = 14; p.d0_a% = 2; p.d0_p% = 3;
+        p.sel_t1% = 21; p.d1_a% = 3; p.d1_p% = 2; p.d2_a% = 5;
+    } aliter sī k <= 4096 {
+        p.s% = wh3_align_up((k * 96 + 1023) / 1024, 8,);
+        sī k > 3840 { p.s% = p.s% + 8; }
+        p.p% = wh3_align_up(180 + ((k - 2048) * 44) / 2048, 8,);
+        p.tag_m% = 47; p.c0% = 2; p.c1% = 1;
+        p.default_ucap% = wh3_align_up(p.p% + 48, 16,);
+        p.draw_w% = 24; p.max_supp_deg% = 5;
+        p.sel_t0% = 17; p.d0_a% = 2; p.d0_p% = 3;
+        p.sel_t1% = 22; p.d1_a% = 3; p.d1_p% = 2; p.d2_a% = 5;
+    } aliter sī k <= 16384 {
+        p.h% = 32;
+        p.s% = wh3_align_up(408 + ((k - 4096) * 1256) / 12288, 8,);
+        p.p% = wh3_align_up(192 + ((k - 4096) * 64) / 12288, 8,);
+        p.tag_m% = ictus_ēlige(k <= 6144, 47, 55);
+        p.c0% = 2; p.c1% = 1;
+        sī k <= 4352 { p.default_ucap% = 272; }
+        nisī { p.default_ucap% = wh3_align_up(272 + ((k - 4352) * 304) / 12032, 16,); }
+        p.draw_w% = 24; p.max_supp_deg% = 5;
+        p.sel_t0% = 17; p.d0_a% = 2; p.d0_p% = 3;
+        p.sel_t1% = 22; p.d1_a% = 3; p.d1_p% = 2; p.d2_a% = 5;
+    } aliter sī k <= WH3_MAX_PC16_K {
+        p.h% = 48;
+        p.s% = wh3_align_up((k * 104 + 1023) / 1024, 32,);
+        p.p% = 256;
+        p.tag_m% = ictus_ēlige(k <= 32768, 80, 87);
+        p.c0% = 2; p.c1% = 1;
+        p.draw_w% = 24; p.max_supp_deg% = 5;
+        p.sel_t0% = 17; p.d0_a% = 2; p.d0_p% = 3;
+        p.sel_t1% = 22; p.d1_a% = 3; p.d1_p% = 2; p.d2_a% = 5;
+        p.default_ucap% = wh3_align_up(320 + (k * 15) / 1024, 64,);
+    } nisī {
+        // Regime E (Pc32), K in 58369..=60000.
+        p.s% = wh3_align_up((k * 104 + 1023) / 1024, 64,);
+        p.p% = 256; p.tag_m% = 87; p.c0% = 2; p.c1% = 1;
+        n64 ucap_e = wh3_align_up(384 + (k * 88) / 8192, 32,);
+        p.default_ucap% = ictus_ēlige(ucap_e > 1280, ucap_e, 1280);
+        p.draw_w% = 24; p.max_supp_deg% = 5;
+        p.sel_t0% = 17; p.d0_a% = 2; p.d0_p% = 3;
+        p.sel_t1% = 22; p.d1_a% = 3; p.d1_p% = 2; p.d2_a% = 5;
+    }
+    p.n% = p.k% + p.s% + p.h%;
+    p.a% = p.n% - p.p%;
+    #refer 1;
+}
+
+prōcēdūra intexenda wh3_rotl(n64 x; n64 b; -> n64;) { #refer (x << b) | (x >> (64 - b)); }
+
+// SipHash-2-4 of one 8-byte little-endian message word.
+#vulgā prōcēdūra wh3_siphash24_u64(n64 k0; n64 k1; n64 m; -> n64;)
+{
+    n64 v0 = 0x736f6d6570736575 ^ k0;
+    n64 v1 = 0x646f72616e646f6d ^ k1;
+    n64 v2 = 0x6c7967656e657261 ^ k0;
+    n64 v3 = 0x7465646279746573 ^ k1;
+    v3 = v3 ^ m;
+    n64 r = 0;
+    dum r < 2 {
+        v0 = v0 + v1; v1 = wh3_rotl(v1, 13,) ^ v0; v0 = wh3_rotl(v0, 32,);
+        v2 = v2 + v3; v3 = wh3_rotl(v3, 16,) ^ v2;
+        v0 = v0 + v3; v3 = wh3_rotl(v3, 21,) ^ v0;
+        v2 = v2 + v1; v1 = wh3_rotl(v1, 17,) ^ v2; v2 = wh3_rotl(v2, 32,);
+        r += 1;
+    }
+    v0 = v0 ^ m;
+    n64 b = 8 << 56;
+    v3 = v3 ^ b;
+    r = 0;
+    dum r < 2 {
+        v0 = v0 + v1; v1 = wh3_rotl(v1, 13,) ^ v0; v0 = wh3_rotl(v0, 32,);
+        v2 = v2 + v3; v3 = wh3_rotl(v3, 16,) ^ v2;
+        v0 = v0 + v3; v3 = wh3_rotl(v3, 21,) ^ v0;
+        v2 = v2 + v1; v1 = wh3_rotl(v1, 17,) ^ v2; v2 = wh3_rotl(v2, 32,);
+        r += 1;
+    }
+    v0 = v0 ^ b;
+    v2 = v2 ^ 255;
+    r = 0;
+    dum r < 4 {
+        v0 = v0 + v1; v1 = wh3_rotl(v1, 13,) ^ v0; v0 = wh3_rotl(v0, 32,);
+        v2 = v2 + v3; v3 = wh3_rotl(v3, 16,) ^ v2;
+        v0 = v0 + v3; v3 = wh3_rotl(v3, 21,) ^ v0;
+        v2 = v2 + v1; v1 = wh3_rotl(v1, 17,) ^ v2; v2 = wh3_rotl(v2, 32,);
+        r += 1;
+    }
+    #refer v0 ^ v1 ^ v2 ^ v3;
+}
+
+// derive_prf_keys_konly (WHV3K001): m0 = profile, m1 = seed | K << 32.
+#vulgā prōcēdūra wh3_derive_keys(n64 profile; n64 seed; n64 k; @Wh3_Keys out;)
+{
+    n64 m0 = profile;
+    n64 m1 = (seed & 4294967295) | (k << 32);
+    n64 mk0 = wh3_siphash24_u64(m0, m1, 0x5748334D53545230,);
+    n64 mk1 = wh3_siphash24_u64(m0, m1, 0x5748334D53545231,);
+    out.sup_k0% = wh3_siphash24_u64(mk0, mk1, 0x5748335355504B30,);
+    out.sup_k1% = wh3_siphash24_u64(mk0, mk1, 0x5748335355504B31,);
+    out.chk_k0% = wh3_siphash24_u64(mk0, mk1, 0x57483343484B4B30,);
+    out.chk_k1% = wh3_siphash24_u64(mk0, mk1, 0x57483343484B4B31,);
+    out.tag_k0% = wh3_siphash24_u64(mk0, mk1, 0x5748335441474B30,);
+    out.tag_k1% = wh3_siphash24_u64(mk0, mk1, 0x5748335441474B31,);
+}
+
+// Counter-mode SipHash stream (SipStreamBatch, one word at a time).
+#vulgā plexus Wh3_Sip { n64 k0; n64 k1; n64 ctr; n64 cached_hi; n64 has_hi; }
+
+prōcēdūra wh3_sip_init(@Wh3_Sip st; n64 k0; n64 k1;)
+{
+    st.k0% = k0; st.k1% = k1; st.ctr% = 0; st.cached_hi% = 0; st.has_hi% = 0;
+}
+
+prōcēdūra wh3_sip_next_u64(@Wh3_Sip st; -> n64;)
+{
+    n64 v = wh3_siphash24_u64(st.k0%, st.k1%, st.ctr%,);
+    st.ctr% = st.ctr% + 1;
+    #refer v;
+}
+
+prōcēdūra wh3_sip_next_u32(@Wh3_Sip st; -> n64;)
+{
+    sī st.has_hi% != 0 { st.has_hi% = 0; #refer st.cached_hi%; }
+    n64 w = wh3_sip_next_u64(st,);
+    st.cached_hi% = w >> 32;
+    st.has_hi% = 1;
+    #refer w & 0xFFFFFFFF;
+}
+
+prōcēdūra wh3_sip_uniform_pre(@Wh3_Sip st; n64 m; n64 thresh; -> n64;)
+{
+    sī m <= 1 { #refer 0; }
+    dum 1 {
+        n64 x = wh3_sip_next_u32(st,);
+        n64 prod = x * m;
+        sī (prod & 0xFFFFFFFF) >= thresh { #refer prod >> 32; }
+    }
+    #refer 0;
+}
+
+prōcēdūra wh3_sip_uniform(@Wh3_Sip st; n64 m; -> n64;)
+{
+    sī m <= 1 { #refer 0; }
+    n64 thresh = 0x100000000 ? m;
+    #refer wh3_sip_uniform_pre(st, m, thresh,);
+}
+
+prōcēdūra intexenda wh3_make_inv42(n64 d; -> n64;) { #refer ((1 << 42) + d - 1) / d; }
+prōcēdūra intexenda wh3_div_inv42(n64 x; n64 inv42; -> n64;) { #refer (x * inv42) >> 42; }
+
+// Per-degree-class constants of the support sampler.
+#vulgā plexus Wh3_Classes
+{
+    [3]n64 valid;
+    [6]n64 take;       // class*2 + seg
+    [18]n64 thresh;    // class*6 + i
+}
+
+prōcēdūra wh3_classes_mk(@Wh3_Params pm; @Wh3_Classes cl; n64 c; n64 d; n64 hp;)
+{
+    cl.valid[c]% = 0;
+    sī d > pm.a% || hp > pm.p% || d + hp > pm.max_supp_deg% { #refer; }
+    cl.valid[c]% = 1;
+    cl.take[c * 2]% = d; cl.take[c * 2 + 1]% = hp;
+    n64 w_pow32 = 1 << pm.draw_w%;
+    n64 ti = 0;
+    n64 j = pm.a% - d;
+    dum j < pm.a% { cl.thresh[c * 6 + ti]% = w_pow32 ? (j + 1); ti += 1; j += 1; }
+    j = pm.p% - hp;
+    dum j < pm.p% { cl.thresh[c * 6 + ti]% = w_pow32 ? (j + 1); ti += 1; j += 1; }
+}
+
+#vulgā prōcēdūra wh3_classes_new(@Wh3_Params pm; @Wh3_Classes cl; -> n1;)
+{
+    sī pm.draw_w% == 0 || pm.draw_w% > 24 || pm.max_supp_deg% == 0 || pm.max_supp_deg% > 6 || 5 + pm.max_supp_deg% * pm.draw_w% > 128 { #refer 0; }
+    wh3_classes_mk(pm, cl, 0, pm.d0_a%, pm.d0_p%,);
+    wh3_classes_mk(pm, cl, 1, pm.d1_a%, pm.d1_p%,);
+    wh3_classes_mk(pm, cl, 2, pm.d2_a%, 0,);
+    #refer 1;
+}
+
+// sample_support_with: support columns of pkt_id into out[0..6] (unused =
+// SENTINEL). Returns (degree, ok,). has_hi0: hi0 is the retry-0 high hash.
+#vulgā prōcēdūra wh3_sample_support_with(@Wh3_Params pm; @Wh3_Keys keys; @Wh3_Classes cl; n64 pkt_id; []n32 out; n64 start_retry; n64 lo_0; n64 hi_0; n1 has_hi0; -> n64; n1;)
+{
+    n64 draw_w = pm.draw_w%;
+    n64 w_mask = (1 << draw_w) - 1;
+    n64 fixed_sel = lo_0 & 0x1F;
+    n64 cls = 2;
+    sī fixed_sel < pm.sel_t0% { cls = 0; } aliter sī fixed_sel < pm.sel_t1% { cls = 1; }
+    sī cl.valid[cls]% == 0 { #refer (0, 0,); }
+    n64 retry = start_retry;
+    dum retry < 16 {
+        n64 ctr_lo = pkt_id | (retry << 33);
+        n64 ctr_hi = ctr_lo | (1 << 32);
+        n64 lo = lo_0;
+        sī retry != 0 { lo = wh3_siphash24_u64(keys.sup_k0%, keys.sup_k1%, ctr_lo,); }
+        n64 hi = 0;
+        sī retry == 0 && has_hi0 { hi = hi_0; } nisī { hi = wh3_siphash24_u64(keys.sup_k0%, keys.sup_k1%, ctr_hi,); }
+        n64 cnt = 0;
+        n1 ok = 1;
+        n64 seg = 0;
+        dum seg < 2 && ok {
+            n64 base = ictus_ēlige(seg == 0, 0, pm.a%);
+            n64 m_pop = ictus_ēlige(seg == 0, pm.a%, pm.p%);
+            n64 seg_start = cnt;
+            n64 j = m_pop - cl.take[cls * 2 + seg]%;
+            dum j < m_pop {
+                n64 bit_off = 5 + cnt * draw_w;
+                n64 x_t = 0;
+                sī bit_off < 64 {
+                    x_t = lo >> bit_off;
+                    sī bit_off + draw_w > 64 { x_t = x_t | (hi << (64 - bit_off)); }
+                } nisī { x_t = hi >> (bit_off - 64); }
+                x_t = x_t & w_mask;
+                n64 prod = x_t * (j + 1);
+                n64 r_mod = prod & w_mask;
+                sī r_mod < cl.thresh[cls * 6 + cnt]% { ok = 0; #dēsine; }
+                n64 pos = base + (prod >> draw_w);
+                n1 exists = 0;
+                n64 q = seg_start;
+                dum q < cnt { sī (n64)out[q]% == pos { exists = 1; } q += 1; }
+                sī exists { out[cnt]% = (n32)(base + j); } nisī { out[cnt]% = (n32)pos; }
+                cnt += 1;
+                j += 1;
+            }
+            seg += 1;
+        }
+        sī ok {
+            n64 q = cnt;
+            dum q < 6 { out[q]% = (n32)WH3_SENTINEL; q += 1; }
+            #refer (cnt, 1,);
+        }
+        retry += 1;
+    }
+    #refer (0, 0,);
+}
+
+#vulgā prōcēdūra wh3_sample_support(@Wh3_Params pm; @Wh3_Keys keys; n64 pkt_id; []n32 out; n64 start_retry; -> n64; n1;)
+{
+    @Wh3_Classes cl = campō_adlocā<Wh3_Classes,>(1,).i;
+    sī wh3_classes_new(pm, cl,) == 0 { #refer (0, 0,); }
+    n64 lo_0 = wh3_siphash24_u64(keys.sup_k0%, keys.sup_k1%, pkt_id,);
+    n64 d; n1 ok;
+    (d, ok,) = wh3_sample_support_with(pm, keys, cl, pkt_id, out, start_retry, lo_0, 0, 0,);
+    #refer (d, ok,);
+}
+
+// sample_support_batch: rows for ids[i] (ids.m != 0) or id_base + i (wrapping
+// u32) into out (count * max_supp_deg columns).
+#vulgā prōcēdūra wh3_sample_support_batch(@Wh3_Params pm; @Wh3_Keys keys; []n32 ids; n64 id_base; n64 count; []n32 out; -> n1;)
+{
+    @Wh3_Classes cl = campō_adlocā<Wh3_Classes,>(1,).i;
+    sī wh3_classes_new(pm, cl,) == 0 { #refer 0; }
+    n64 stride = pm.max_supp_deg%;
+    []n32 cols = campō_adlocā<n32,>(6,);
+    n64 i = 0;
+    dum i < count {
+        n64 id = 0;
+        sī ids.m != 0 { id = ids[i]%; } nisī { id = (id_base + i) & 0xFFFFFFFF; }
+        n64 lo = wh3_siphash24_u64(keys.sup_k0%, keys.sup_k1%, id,);
+        n64 hi = wh3_siphash24_u64(keys.sup_k0%, keys.sup_k1%, id | (1 << 32),);
+        n64 d; n1 ok;
+        (d, ok,) = wh3_sample_support_with(pm, keys, cl, id, cols, 0, lo, hi, 1,);
+        sī ok == 0 { #refer 0; }
+        n64 q = 0;
+        dum q < stride { out[i * stride + q]% = cols[q]%; q += 1; }
+        i += 1;
+    }
+    #refer 1;
+}
+
+// ---------------------------------------------------------------------------
+// Precode / tag builder (PrecodeJob).
+
+#vulgā plexus Wh3_Precode
+{
+    []n32 offsets;        // s+1 CSR row offsets
+    []n32 cols;           // nnz
+    []n8 tag_coords_3;    // 3n
+    []Wh3_Tag96 tag_r;    // 3*tag_m
+}
+
+prius WH3_TAG_START = 0;
+prius WH3_TAG_POOL = 1;
+prius WH3_TAG_LATTICE = 2;
+
+#vulgā plexus Wh3_PrecodeJob
+{
+    @Wh3_Params pm;
+    @Wh3_Keys keys;
+    @SitulaMemoriae arena;
+    n64 phase; n64 i;
+    Wh3_Sip rng;
+    []n32 col_rows; []n32 row_deg;
+    n64 tag; []n32 pool;
+    []n8 sb;   // 3*128 lattice shuffles
+    n64 u; n64 v; n64 w; n64 dx; n64 dy; n64 dz;
+    n1 oom;
+}
+
+prius WH3_COST_GEN = 14;
+prius WH3_COST_FILL = 4;
+prius WH3_COST_TAG = 6;
+
+// Items of a loop over i..n that fit in budget, at least one.
+#vulgā prōcēdūra wh3_chunk_end(n64 i; n64 n; @s64 budget; s64 cost; -> n64;)
+{
+    s64 room = budget% / cost;
+    sī room < 1 { room = 1; }
+    n64 hi = i + (n64)room;
+    sī hi > n || hi < i { hi = n; }
+    budget% = budget% - (s64)(hi - i) * cost;
+    #refer hi;
+}
+
+#vulgā prōcēdūra wh3_precode_job_init(@Wh3_PrecodeJob j; @Wh3_Params pm; @Wh3_Keys keys; @SitulaMemoriae arena;)
+{
+    memoriam_statue<n8,>([]n8.{ .i = (@n8)j; .m = quot_octētī(Wh3_PrecodeJob); }, 0,);
+    j.pm% = pm; j.keys% = keys; j.arena% = arena;
+    wh3_sip_init(j.rng, keys.chk_k0%, keys.chk_k1%,);
+}
+
+prōcēdūra intexenda wh3_min(n64 a; n64 b; -> n64;) { #refer ictus_ēlige(a < b, a, b); }
+prōcēdūra intexenda wh3_max(n64 a; n64 b; -> n64;) { #refer ictus_ēlige(a < b, b, a); }
+prōcēdūra intexenda wh3_ge(n64 a; n64 b; -> n64;) { #refer ictus_ēlige(a >= b, 1, 0); }
+
+prōcēdūra wh3_gen_cols(@Wh3_PrecodeJob job; n64 lo; n64 hi;)
+{
+    @Wh3_Params pm = job.pm%;
+    @Wh3_Sip rng = job.rng;
+    []n32 cr_all = job.col_rows%;
+    []n32 row_deg = job.row_deg%;
+    n64 max_d = pm.c0% + pm.c1%;
+    n64 s = pm.s%;
+    n64 i = lo;
+    sī pm.c0% == 2 && pm.c1% == 1 && s >= 4 && s <= 32768 {
+        n1 bias_225 = pm.k% >= 769 && pm.k% <= 2048;
+        n64 s0 = s; n64 s1 = s - 1; n64 s2 = s - 2;
+        dum i < hi {
+            n64 w = wh3_sip_next_u64(rng,);
+            n64 has3 = 0; n64 r0 = 0; n64 r1 = 0; n64 r2 = 0;
+            sī bias_225 {
+                has3 = ictus_ēlige((w >> 62) == 3, 1, 0);
+                r0 = ((w & 0xFFFFF) * s0) >> 20;
+                r1 = (((w >> 20) & 0x1FFFFF) * s1) >> 21;
+                r2 = (((w >> 41) & 0x1FFFFF) * s2) >> 21;
+            } nisī {
+                has3 = w >> 63;
+                r0 = ((w & 0x1FFFFF) * s0) >> 21;
+                r1 = (((w >> 21) & 0x1FFFFF) * s1) >> 21;
+                r2 = (((w >> 42) & 0x1FFFFF) * s2) >> 21;
+            }
+            r1 += wh3_ge(r1, r0,);
+            n64 lo01 = wh3_min(r0, r1,); n64 hi01 = wh3_max(r0, r1,);
+            r2 += wh3_ge(r2, lo01,);
+            r2 += wh3_ge(r2, hi01,);
+            cr_all[i * 3]% = (n32)r0;
+            cr_all[i * 3 + 1]% = (n32)r1;
+            row_deg[r0]% += 1;
+            row_deg[r1]% += 1;
+            sī has3 != 0 { cr_all[i * 3 + 2]% = (n32)r2; row_deg[r2]% += 1; }
+            nisī { cr_all[i * 3 + 2]% = (n32)WH3_SENTINEL; }
+            i += 1;
+        }
+    } aliter sī (pm.c0% == 3 || pm.c0% == 4) && pm.c1% == 1 && s >= 8 && s <= 128 {
+        dum i < hi {
+            n64 w = wh3_sip_next_u64(rng,);
+            n64 draws = pm.c0% + (w >> 63);
+            n64 r0 = ((w & 0xFFF) * s) >> 12;
+            n64 r1 = (((w >> 12) & 0xFFF) * (s - 1)) >> 12;
+            r1 += wh3_ge(r1, r0,);
+            n64 a0 = wh3_min(r0, r1,); n64 a1 = wh3_max(r0, r1,);
+            n64 r2 = (((w >> 24) & 0xFFF) * (s - 2)) >> 12;
+            r2 += wh3_ge(r2, a0,);
+            r2 += wh3_ge(r2, a1,);
+            n64 b0 = a0; n64 b1 = a1; n64 b2 = r2; n64 t = 0;
+            sī b2 < b1 { t = b1; b1 = b2; b2 = t; sī b1 < b0 { t = b0; b0 = b1; b1 = t; } }
+            n64 r3 = (((w >> 36) & 0xFFF) * (s - 3)) >> 12;
+            r3 += wh3_ge(r3, b0,);
+            r3 += wh3_ge(r3, b1,);
+            r3 += wh3_ge(r3, b2,);
+            n64 base = i * max_d;
+            cr_all[base]% = (n32)r0; cr_all[base + 1]% = (n32)r1; cr_all[base + 2]% = (n32)r2;
+            row_deg[r0]% += 1; row_deg[r1]% += 1; row_deg[r2]% += 1;
+            sī draws >= 4 { cr_all[base + 3]% = (n32)r3; row_deg[r3]% += 1; }
+            nisī { cr_all[base + 3]% = (n32)WH3_SENTINEL; }
+            sī max_d >= 5 {
+                sī draws >= 5 {
+                    n64 c0s = b0; n64 c1s = b1; n64 c2s = b2; n64 c3s = r3;
+                    sī c3s < c2s { t = c2s; c2s = c3s; c3s = t;
+                        sī c2s < c1s { t = c1s; c1s = c2s; c2s = t;
+                            sī c1s < c0s { t = c0s; c0s = c1s; c1s = t; } } }
+                    n64 r4 = (((w >> 48) & 0xFFF) * (s - 4)) >> 12;
+                    r4 += wh3_ge(r4, c0s,);
+                    r4 += wh3_ge(r4, c1s,);
+                    r4 += wh3_ge(r4, c2s,);
+                    r4 += wh3_ge(r4, c3s,);
+                    cr_all[base + 4]% = (n32)r4; row_deg[r4]% += 1;
+                } nisī { cr_all[base + 4]% = (n32)WH3_SENTINEL; }
+            }
+            i += 1;
+        }
+    } aliter sī pm.c0% == 5 && pm.c1% == 1 && s >= 8 && s <= 128 {
+        dum i < hi {
+            n64 w = wh3_sip_next_u64(rng,);
+            n64 draws = 5 + (w >> 63);
+            n64 r0 = ((w & 0x3FF) * s) >> 10;
+            n64 r1 = (((w >> 10) & 0x3FF) * (s - 1)) >> 10;
+            r1 += wh3_ge(r1, r0,);
+            n64 a0 = wh3_min(r0, r1,); n64 a1 = wh3_max(r0, r1,);
+            n64 r2 = (((w >> 20) & 0x3FF) * (s - 2)) >> 10;
+            r2 += wh3_ge(r2, a0,);
+            r2 += wh3_ge(r2, a1,);
+            n64 b0 = a0; n64 b1 = a1; n64 b2 = r2; n64 t = 0;
+            sī b2 < b1 { t = b1; b1 = b2; b2 = t; sī b1 < b0 { t = b0; b0 = b1; b1 = t; } }
+            n64 r3 = (((w >> 30) & 0x3FF) * (s - 3)) >> 10;
+            r3 += wh3_ge(r3, b0,);
+            r3 += wh3_ge(r3, b1,);
+            r3 += wh3_ge(r3, b2,);
+            n64 c0s = b0; n64 c1s = b1; n64 c2s = b2; n64 c3s = r3;
+            sī c3s < c2s { t = c2s; c2s = c3s; c3s = t;
+                sī c2s < c1s { t = c1s; c1s = c2s; c2s = t;
+                    sī c1s < c0s { t = c0s; c0s = c1s; c1s = t; } } }
+            n64 r4 = (((w >> 40) & 0x3FF) * (s - 4)) >> 10;
+            r4 += wh3_ge(r4, c0s,);
+            r4 += wh3_ge(r4, c1s,);
+            r4 += wh3_ge(r4, c2s,);
+            r4 += wh3_ge(r4, c3s,);
+            n64 base = i * max_d;
+            cr_all[base]% = (n32)r0; cr_all[base + 1]% = (n32)r1; cr_all[base + 2]% = (n32)r2;
+            cr_all[base + 3]% = (n32)r3; cr_all[base + 4]% = (n32)r4;
+            row_deg[r0]% += 1; row_deg[r1]% += 1; row_deg[r2]% += 1; row_deg[r3]% += 1; row_deg[r4]% += 1;
+            sī max_d >= 6 {
+                sī draws >= 6 {
+                    n64 d0s = c0s; n64 d1s = c1s; n64 d2s = c2s; n64 d3s = c3s; n64 d4s = r4;
+                    sī d4s < d3s { t = d3s; d3s = d4s; d4s = t;
+                        sī d3s < d2s { t = d2s; d2s = d3s; d3s = t;
+                            sī d2s < d1s { t = d1s; d1s = d2s; d2s = t;
+                                sī d1s < d0s { t = d0s; d0s = d1s; d1s = t; } } } }
+                    n64 r5 = (((w >> 50) & 0x3FF) * (s - 5)) >> 10;
+                    r5 += wh3_ge(r5, d0s,);
+                    r5 += wh3_ge(r5, d1s,);
+                    r5 += wh3_ge(r5, d2s,);
+                    r5 += wh3_ge(r5, d3s,);
+                    r5 += wh3_ge(r5, d4s,);
+                    cr_all[base + 5]% = (n32)r5; row_deg[r5]% += 1;
+                } nisī { cr_all[base + 5]% = (n32)WH3_SENTINEL; }
+            }
+            i += 1;
+        }
+    } aliter sī pm.c0% >= 6 && pm.c0% <= 11 && pm.c1% == 1 && s >= 16 && s <= 64 {
+        // 2-word Lehmer unranking (10-bit chunks), K <= 63 (WHV3K001).
+        []n64 sorted = campō_adlocā<n64,>(12,);
+        dum i < hi {
+            n64 w0 = wh3_sip_next_u64(rng,);
+            n64 w1 = wh3_sip_next_u64(rng,);
+            n64 extra = w1 >> 63;
+            n64 draws = pm.c0% + extra;
+            n64 base = i * max_d;
+            n64 d = 0;
+            dum d < draws {
+                n64 chunk10 = 0;
+                sī d < 6 { chunk10 = (w0 >> (d * 10)) & 0x3FF; } nisī { chunk10 = (w1 >> ((d - 6) * 10)) & 0x3FF; }
+                n64 r = (chunk10 * (s - d)) >> 10;
+                n64 q = 0;
+                dum q < d { r += wh3_ge(r, sorted[q]%,); q += 1; }
+                cr_all[base + d]% = (n32)r;
+                row_deg[r]% += 1;
+                n64 pos = d;
+                dum pos > 0 && sorted[pos - 1]% > r { sorted[pos]% = sorted[pos - 1]%; pos -= 1; }
+                sorted[pos]% = r;
+                d += 1;
+            }
+            sī extra == 0 { cr_all[base + pm.c0%]% = (n32)WH3_SENTINEL; }
+            i += 1;
+        }
+    } nisī {
+        n64 c1_mask = (1 << pm.c1%) - 1;
+        dum i < hi {
+            n64 bits = wh3_sip_next_u32(rng,) & c1_mask;
+            n64 extra = 0;
+            sī pm.c1% <= 2 { extra = (bits & 1) + ((bits >> 1) & 1); } nisī { extra = ictus_cpop(bits); }
+            n64 draws = ictus_ēlige(pm.c0% + extra <= s, pm.c0% + extra, s);
+            n64 base = i * max_d;
+            n64 cnt = 0;
+            n64 j = s - draws;
+            dum j < s {
+                n64 pos = wh3_sip_uniform(rng, j + 1,);
+                n1 dup = 0;
+                n64 q = 0;
+                dum q < cnt { sī (n64)cr_all[base + q]% == pos { dup = 1; } q += 1; }
+                n64 r = ictus_ēlige(dup != 0, j, pos);
+                cr_all[base + cnt]% = (n32)r;
+                cnt += 1;
+                row_deg[r]% += 1;
+                j += 1;
+            }
+            dum cnt < max_d { cr_all[base + cnt]% = (n32)WH3_SENTINEL; cnt += 1; }
+            i += 1;
+        }
+    }
+}
+
+// Zeroed arena allocation; ok == 0 when the arena is exhausted.
+#vulgā prōcēdūra wh3_alloc<T,>(@SitulaMemoriae a; n64 count; -> []T; n1;)
+{
+    []T r; n64 ok;
+    sī count == 0 { count = 1; }
+    (r, ok,) = situlā_adlocāre_tentā<T,>(a, count,);
+    #refer (r, ok != 0,);
+}
+
+// Unzeroed arena allocation.
+#vulgā prōcēdūra wh3_alloc_raw<T,>(@SitulaMemoriae a; n64 count; -> []T; n1;)
+{
+    []T r; n64 ok;
+    sī count == 0 { count = 1; }
+    (r, ok,) = situlā_adlocāre_tentā_nōn_statūtam<T,>(a, count,);
+    #refer (r, ok != 0,);
+}
+
+prōcēdūra wh3_gcd(n64 a; n64 b; -> n64;)
+{
+    dum b != 0 { n64 t = a ? b; a = b; b = t; }
+    #refer a;
+}
+
+// Heavy tags, then the tag-coordinate generator setup. Returns 0 on failure.
+prōcēdūra wh3_tags_start(@Wh3_PrecodeJob job; @Wh3_Precode out; -> n1;)
+{
+    @Wh3_Params pm = job.pm%;
+    @Wh3_Keys keys = job.keys%;
+    n64 n = pm.n%;
+    n64 m = pm.tag_m%;
+    n64 m3 = 3 * m;
+    n64 invm = wh3_make_inv42(m,);
+    @Wh3_Sip rng = job.rng;
+    wh3_sip_init(rng, keys.tag_k0%, keys.tag_k1%,);
+    n64 h = pm.h%;
+    n64 h_mask = ictus_ēlige(h >= 64, 0xFFFFFFFFFFFFFFFF, (1 << h) - 1);
+    n1 ok;
+    (out.tag_r%, ok,) = wh3_alloc<Wh3_Tag96,>(job.arena%, m3,);
+    sī ok == 0 { job.oom% = 1; #refer 0; }
+    []Wh3_Tag96 tr = out.tag_r%;
+    n64 t = 0;
+    dum t < m3 {
+        n64 w0 = wh3_sip_next_u64(rng,);
+        sī h <= 32 {
+            tr[t].a% = w0 & h_mask;
+            tr[t].b% = (w0 >> h) & h_mask;
+        } nisī {
+            n64 w1 = wh3_sip_next_u64(rng,);
+            tr[t].a% = w0 & h_mask;
+            tr[t].b% = ((w0 >> 48) | (w1 << 16)) & h_mask;
+        }
+        t += 1;
+    }
+    (out.tag_coords_3%, ok,) = wh3_alloc<n8,>(job.arena%, 3 * n,);
+    sī ok == 0 { job.oom% = 1; #refer 0; }
+    []n8 tc = out.tag_coords_3%;
+    sī pm.tag_dim% == 2 {
+        n64 pop = m * m;
+        (job.pool%, ok,) = wh3_alloc<n32,>(job.arena%, pop,);
+        sī ok == 0 { job.oom% = 1; #refer 0; }
+        n64 q = 0;
+        dum q < pop { job.pool%[q]% = (n32)q; q += 1; }
+        job.tag% = WH3_TAG_POOL;
+        #refer 1;
+    }
+    n64 m2 = m * m;
+    n64 pop = m2 * m;
+    n64 inv2 = wh3_make_inv42(m2,);
+    n64 pop_thresh = 0x100000000 ? pop;
+    sī n <= 200 {
+        n64 hcap = ictus_ēlige(n <= 128, 256, 512);
+        n64 hmask = hcap - 1;
+        []n32 htab = campō_adlocā<n32,>(512,);
+        n64 q = 0;
+        dum q < hcap { htab[q]% = 0xFFFFFFFF; q += 1; }
+        n64 i = 0;
+        dum i < n {
+            n64 j = 0;
+            dum 1 {
+                j = wh3_sip_uniform_pre(rng, pop, pop_thresh,);
+                n64 slot = ((((j * 0x9E3779B1) & 0xFFFFFFFF) * hcap) >> 32) & hmask;
+                n1 dup = 0;
+                dum 1 {
+                    n64 cur = htab[slot]%;
+                    sī cur == 0xFFFFFFFF { htab[slot]% = (n32)j; #dēsine; }
+                    sī cur == j { dup = 1; #dēsine; }
+                    slot = (slot + 1) & hmask;
+                }
+                sī dup == 0 { #dēsine; }
+            }
+            n64 x = wh3_div_inv42(j, inv2,);
+            n64 rem = j - x * m2;
+            n64 y = wh3_div_inv42(rem, invm,);
+            n64 z = rem - y * m;
+            tc[i * 3]% = (n8)x; tc[i * 3 + 1]% = (n8)y; tc[i * 3 + 2]% = (n8)z;
+            i += 1;
+        }
+        job.tag% = WH3_TAG_START;
+        #refer 1;
+    }
+    sī m < 2 || m > 128 { #refer 0; }
+    sī job.sb%.m == 0 {
+        (job.sb%, ok,) = wh3_alloc<n8,>(job.arena%, 384,);
+        sī ok == 0 { job.oom% = 1; #refer 0; }
+    }
+    []n8 sb = job.sb%;
+    n64 k = 0;
+    dum k < m { sb[k]% = (n8)k; sb[128 + k]% = (n8)k; sb[256 + k]% = (n8)k; k += 1; }
+    k = m - 1;
+    dum k >= 1 {
+        n64 j0 = wh3_sip_uniform(rng, k + 1,);
+        n8 tmp = sb[k]%; sb[k]% = sb[j0]%; sb[j0]% = tmp;
+        n64 j1 = wh3_sip_uniform(rng, k + 1,);
+        tmp = sb[128 + k]%; sb[128 + k]% = sb[128 + j1]%; sb[128 + j1]% = tmp;
+        n64 j2 = wh3_sip_uniform(rng, k + 1,);
+        tmp = sb[256 + k]%; sb[256 + k]% = sb[256 + j2]%; sb[256 + j2]% = tmp;
+        k -= 1;
+    }
+    job.u% = wh3_sip_uniform(rng, m,);
+    job.v% = wh3_sip_uniform(rng, m,);
+    job.w% = wh3_sip_uniform(rng, m,);
+    n64 dx = 1; n64 dy = 1; n64 dz = 1;
+    sī m > 2 {
+        dx = 1 + wh3_sip_uniform(rng, m - 1,);
+        dy = 1 + wh3_sip_uniform(rng, m - 1,);
+        dz = 1 + wh3_sip_uniform(rng, m - 1,);
+    }
+    dum wh3_gcd(dz, m,) != 1 { dz += 1; sī dz >= m { dz = 1; } }
+    job.dx% = dx; job.dy% = dy; job.dz% = dz;
+    job.tag% = WH3_TAG_LATTICE;
+    #refer 1;
+}
+
+prōcēdūra intexenda wh3_addm(n64 a; n64 b; n64 m; -> n64;) { n64 r = a + b; sī r >= m { r -= m; } #refer r; }
+
+prōcēdūra wh3_tags_run(@Wh3_PrecodeJob job; @Wh3_Precode out; n64 lo; n64 hi;)
+{
+    @Wh3_Params pm = job.pm%;
+    n64 m = pm.tag_m%;
+    n64 invm = wh3_make_inv42(m,);
+    []n8 tc = out.tag_coords_3%;
+    @Wh3_Sip rng = job.rng;
+    n64 i = lo;
+    sī job.tag% == WH3_TAG_POOL {
+        []n32 pool = job.pool%;
+        n64 pop = m * m;
+        dum i < hi {
+            n64 j = wh3_sip_uniform(rng, pop - i,);
+            n64 code = pool[j]%;
+            pool[j]% = pool[pop - i - 1]%;
+            n64 r0 = wh3_div_inv42(code, invm,);
+            n64 r1 = code - r0 * m;
+            n64 r2 = r0 + r1;
+            sī r2 >= m { r2 -= m; }
+            tc[i * 3]% = (n8)r0; tc[i * 3 + 1]% = (n8)r1; tc[i * 3 + 2]% = (n8)r2;
+            i += 1;
+        }
+    } aliter sī job.tag% == WH3_TAG_LATTICE {
+        []n8 sb = job.sb%;
+        n64 dx = job.dx%; n64 dy = job.dy%; n64 dz = job.dz%;
+        n64 u = job.u%; n64 v = job.v%; n64 w = job.w%;
+        n1 two = pm.n% <= 8192;
+        dum i < hi {
+            n64 u1 = wh3_addm(wh3_addm(u, sb[v]%, m,), sb[128 + w]%, m,);
+            n64 v1 = wh3_addm(wh3_addm(v, sb[256 + w]%, m,), sb[u1]%, m,);
+            n64 w1 = wh3_addm(wh3_addm(w, sb[128 + u1]%, m,), sb[256 + v1]%, m,);
+            sī two {
+                n64 u2 = wh3_addm(wh3_addm(u1, sb[256 + v1]%, m,), sb[w1]%, m,);
+                n64 v2 = wh3_addm(wh3_addm(v1, sb[128 + w1]%, m,), sb[256 + u2]%, m,);
+                tc[i * 3]% = (n8)u2; tc[i * 3 + 1]% = (n8)v2;
+            } nisī {
+                tc[i * 3]% = (n8)u1; tc[i * 3 + 1]% = (n8)v1;
+            }
+            tc[i * 3 + 2]% = (n8)w1;
+            w += dz;
+            n64 cy = ictus_ēlige(w >= m, 1, 0);
+            w -= cy * m;
+            v += dy + cy;
+            n64 cx = ictus_ēlige(v >= m, 1, 0);
+            v -= cx * m;
+            u += dx + cx;
+            sī u >= m { u -= m; }
+            i += 1;
+        }
+        job.u% = u; job.v% = v; job.w% = w;
+    }
+}
+
+// Runs until budget is spent (at least one item). Returns (done, ok,).
+#vulgā prōcēdūra wh3_precode_job_step(@Wh3_PrecodeJob job; @Wh3_Precode out; @s64 budget; -> n1; n1;)
+{
+    @Wh3_Params pm = job.pm%;
+    n64 n = pm.n%;
+    n64 s = pm.s%;
+    n64 max_d = pm.c0% + pm.c1%;
+    n1 ok;
+    dum 1 {
+        n64 ph = job.phase%;
+        sī ph == 0 {
+            (job.col_rows%, ok,) = wh3_alloc<n32,>(job.arena%, n * max_d,);
+            sī ok == 0 { job.oom% = 1; #refer (1, 0,); }
+            (job.row_deg%, ok,) = wh3_alloc<n32,>(job.arena%, s,);
+            sī ok == 0 { job.oom% = 1; #refer (1, 0,); }
+            job.phase% = 1; job.i% = 0;
+        } aliter sī ph == 1 {
+            n64 lo = job.i%;
+            n64 hi = wh3_chunk_end(lo, n, budget, WH3_COST_GEN,);
+            wh3_gen_cols(job, lo, hi,);
+            job.i% = hi;
+            sī hi == n { job.phase% = 2; }
+        } aliter sī ph == 2 {
+            []n32 row_deg = job.row_deg%;
+            (out.offsets%, ok,) = wh3_alloc<n32,>(job.arena%, s + 1,);
+            sī ok == 0 { job.oom% = 1; #refer (1, 0,); }
+            []n32 offs = out.offsets%;
+            n64 total = 0;
+            n64 r = 0;
+            dum r < s { n64 d = row_deg[r]%; offs[r]% = (n32)total; row_deg[r]% = (n32)total; total += d; r += 1; }
+            offs[s]% = (n32)total;
+            (out.cols%, ok,) = wh3_alloc<n32,>(job.arena%, total,);
+            sī ok == 0 { job.oom% = 1; #refer (1, 0,); }
+            budget% = budget% - (s64)(s * 2 + total);
+            job.phase% = 3; job.i% = 0;
+        } aliter sī ph == 3 {
+            n64 lo = job.i%;
+            n64 hi = wh3_chunk_end(lo, n, budget, WH3_COST_FILL,);
+            []n32 col_rows = job.col_rows%;
+            []n32 row_deg = job.row_deg%;
+            []n32 cols = out.cols%;
+            n64 i = lo;
+            dum i < hi {
+                n64 q = 0;
+                dum q < max_d {
+                    n64 r = col_rows[i * max_d + q]%;
+                    sī r == WH3_SENTINEL { #dēsine; }
+                    cols[row_deg[r]%]% = (n32)i;
+                    row_deg[r]% += 1;
+                    q += 1;
+                }
+                i += 1;
+            }
+            job.i% = hi;
+            sī hi == n { job.phase% = 4; }
+        } aliter sī ph == 4 {
+            sī wh3_tags_start(job, out,) == 0 { #refer (1, 0,); }
+            budget% = budget% - (s64)(3 * pm.tag_m% * 20);
+            job.i% = 0;
+            job.phase% = 5;
+            sī job.tag% == WH3_TAG_START { #refer (1, 1,); }
+        } nisī {
+            n64 lo = job.i%;
+            n64 hi = wh3_chunk_end(lo, n, budget, WH3_COST_TAG,);
+            wh3_tags_run(job, out, lo, hi,);
+            job.i% = hi;
+            sī hi == n { job.tag% = WH3_TAG_START; #refer (1, 1,); }
+        }
+        sī budget% <= 0 { #refer (0, 0,); }
+    }
+    #refer (0, 0,);
+}
+
+#vulgā prōcēdūra wh3_build_precode(@Wh3_Params pm; @Wh3_Keys keys; @SitulaMemoriae arena; @Wh3_Precode out; -> n1;)
+{
+    @Wh3_PrecodeJob job = campō_adlocā<Wh3_PrecodeJob,>(1,).i;
+    wh3_precode_job_init(job, pm, keys, arena,);
+    []s64 budget = campō_adlocā<s64,>(1,);
+    dum 1 {
+        budget[0]% = 0x7FFFFFFFFFFFFFFF;
+        n1 done; n1 ok;
+        (done, ok,) = wh3_precode_job_step(job, out, budget.i,);
+        sī done { #refer ok; }
+    }
+    #refer 0;
+}

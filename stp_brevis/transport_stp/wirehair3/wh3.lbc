@@ -1,0 +1,7 @@
+// Wirehair V3 (profile WHV3K001) codec: port of stp_rust/src/wirehair3.rs.
+#vulgā SitulaMemoriae;
+#incorporā "kernels.lbc"
+#incorporā "prf.lbc"
+#incorporā "tape.lbc"
+#incorporā "solver.lbc"
+#incorporā "codec.lbc"
