@@ -50,4 +50,4 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
   Rust peer: bench/rust_peer/target/release/brevis_peer; hs_interop:
   stp_rust/target/release/examples/hs_interop. Guide: the C library's port of the same
   Rust changes (Lingua Brevis tree, Cursus mobile core, "Rust parity" commits).
-- IK design-loss risk 3492cf2 ported. Not ported: trace/telemetry fields (slow_roots, risk_anchor/ratchet trace, floor-time accounting).
+- IK design-loss risk 3492cf2 ported, with 6ff9e1f (send rate over feedback intervals, lower of two windows), c37af71 (each later IK segment admitted at its own start) and dd47e6c (PHI 15%). Not ported: trace/telemetry fields (slow_roots, risk_anchor/ratchet trace, floor-time accounting).
