@@ -353,6 +353,26 @@ func main(args []string) void {
             secret(2, server_secret.data)
             stp.stp_x25519_public(server_secret.data, address.public_key.data)
         }
+        // Make every message and its checksum before connecting (as stp_c cpeer
+        // 45987f0): filling a large one on this, the only thread, after connect
+        // leaves the socket unread long enough that the server's first RTT sample
+        // carries the stall and its startup ends early.
+        var made [256][]uint8
+        var made_sum [256]uint64
+        var made_count uint64 = 0
+        for a := first; a < args.count {
+            if args[a] == "g" && a + 2 < args.count { a += 3; continue }
+            if args[a] == "hold" && a + 1 < args.count { a += 2; continue }
+            if args[a] == "again" { a += 1; continue }
+            assert(made_count < 256)
+            var mlen = number(args[a])
+            made[made_count] = stp.stp_alloc(node.ctx, mlen)
+            fill(made[made_count].data, mlen)
+            made_sum[made_count] = fnv(made[made_count].data, mlen)
+            made_count += 1
+            a += 1
+        }
+        var made_next uint64 = 0
         var c0 = stp.stp_now()
         assert(stp.stp_try_connect(node.ctx, *node.identity, *address))
         var deadline = stp.stp_now() + number(args[3]) * 1000000000
@@ -446,9 +466,9 @@ func main(args []string) void {
                 continue
             }
             var len = number(args[a])
-            var message = stp.stp_alloc(node.ctx, len)
-            fill(message.data, len)
-            var sum = fnv(message.data, len)
+            var message = made[made_next]
+            var sum = made_sum[made_next]
+            made_next += 1
             var want = node.returned + 1
             var t0 = stp.stp_now()
             fmt.Println("SEND {} {}", len, sum)
