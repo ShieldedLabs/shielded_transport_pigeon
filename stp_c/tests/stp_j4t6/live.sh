@@ -7,8 +7,9 @@
 #   3. C server behind the relay pinned to infra-hel2 with a persistent
 #      vault-wrapped token, 2 native-IPv6 client associations; run twice: the
 #      second run must get the same relay address (same token file).
-# Exit 0 = all pass. A run whose only fault is a repeated message delivery
-# (an STP-level effect seen over the relay's RTT) prints WARN and exits 3.
+# Exit 0 = all pass. Repeated deliveries of a message are reported but are not
+# a failure: STP allows duplication and deliberately duplicates small messages
+# at startup and under estimated loss, so applications must tolerate them.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -32,7 +33,6 @@ step() {   # name, command...
     grep -v '^\[' "$out/log"
     case $r in
     0) echo "PASS $name" ;;
-    3) echo "WARN $name (duplicate deliveries)"; [ $rc -ne 0 ] || rc=3 ;;
     *) tail -15 "$out/err"; echo "FAIL $name ($r)"; rc=1 ;;
     esac
 }
