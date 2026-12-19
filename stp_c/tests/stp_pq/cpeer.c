@@ -36,6 +36,12 @@ static cx_link_id link_id;
 static uint32_t gen;
 static uint8_t *want, *got;
 static size_t want_n, got_n;
+/* BURST=1 client: the messages sent, which were echoed, and how many */
+static uint8_t **b_all;
+static bool *b_seen;
+static int b_n, b_ok;
+static size_t b_size;
+static size_t b_len(int i) { return b_size ? b_size : 1 + ((size_t)i * 7919) % 60000; }
 static uint64_t handle;
 static bool resend, echoed;
 static uint64_t msgs, bytes, resends, migrations;
@@ -69,7 +75,7 @@ static void message(uint8_t *m, size_t len, uint64_t seed)
 
 /* server: echoes in flight, resent when STP reports them dropped (the
  * Rust client does not resend) */
-#define ECHO_MAX 256
+#define ECHO_MAX 8192
 static struct echo { uint64_t handle; cx_link_id link; uint32_t gen; uint8_t *m; size_t n; bool again; } echoes[ECHO_MAX];
 
 static void echo_send(cx_link_id link, uint32_t g, uint8_t *m, size_t n)
@@ -125,6 +131,14 @@ static void on_event(void *ctx, cx_stp_event *ev)
         bytes += ev->msg_len;
         if (server) {
             echo_send(ev->link, ev->generation, ev->msg, ev->msg_len);
+        } else if (b_seen) {
+            for (int i = 0; i < b_n; i++)
+                if (!b_seen[i] && ev->msg_len == b_len(i) && memcmp(ev->msg, b_all[i], b_len(i)) == 0) {
+                    b_seen[i] = true;
+                    b_ok++;
+                    break;
+                }
+            free(ev->msg);
         } else {
             free(got);
             got = ev->msg;
@@ -267,6 +281,27 @@ int main(int argc, char **argv)
     printf("CONNECTED in %.3f s\n", (double)(cx_now() - t0) / 1e9);
     cx_ns t1 = cx_now();
     int ok = 0;
+    /* BURST=1: send all n messages at once, then count n echoes of them
+     * (compared by length and content, in any order) */
+    if (getenv("BURST") && strcmp(getenv("BURST"), "1") == 0) {
+        cx_ns until = cx_now() + CX_SEC(getenv("ECHO_SECS") ? atoi(getenv("ECHO_SECS")) : 20);
+        b_all = all;
+        b_n = n;
+        b_size = size;
+        if (!(b_seen = calloc((size_t)n + 1, 1))) return 1;
+        for (int i = 0; i < n && !failed; i++) {
+            size_t len = size ? size : 1 + ((size_t)i * 7919) % 60000;
+            uint64_t h;
+            cx_err e;
+            while ((e = cx_stp_send(s, link_id, gen, all[i], len, &h)) == CX_E_AGAIN && cx_now() < until) step(CX_MS(1));
+            if (e != CX_OK) { printf("SEND ERROR %d\n", (int)e); failed = true; }
+        }
+        while (b_ok < n && !failed && cx_now() < until) step(CX_MS(10));
+        ok = b_ok;
+        printf("CLIENT DONE echoes %d/%d in %.3f s (0 resends, 0 migrations)\n", ok, n, (double)(cx_now() - t1) / 1e9);
+        cx_stp_destroy(s);
+        return ok == n ? 0 : 1;
+    }
     for (int i = 0; i < n && !failed; i++) {
         want_n = size ? size : 1 + ((size_t)i * 7919) % 60000;
         want = all[i];

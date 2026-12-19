@@ -4,7 +4,8 @@
 #   RUST_PEER=.../examples/pq_peer sh bench.sh
 # Env: CPEER (prebuilt cpeer), PORT (base, default 60600), RUNS (5),
 # KEEP_SLOW (seconds: keep a slower run's logs in KEEP_DIR, default /tmp),
-# MODES ("ik pq"), SIZES ("10000000 34000000"), PAIRS ("cc cr rc rr", server
+# BURST_N (send that many SIZE-byte messages at once and time all their
+# echoes, e.g. BURST_N=2000 SIZES=1000), MODES ("ik pq"), SIZES ("10000000 34000000"), PAIRS ("cc cr rc rr", server
 # then client), PATHS (names below), ECHO_SECS (60), RELAY (lossy_relay.py).
 # Paths: direct (no relay), d20/d50 (RTT 20/50 ms), bneck (20 ms RTT, 4 MB/s,
 # 80 kB queue), blackout (20 ms RTT, two 300 ms drop-everything bursts),
@@ -31,6 +32,7 @@ RUNS=${RUNS:-5}
 MODES=${MODES:-"ik pq"}
 SIZES=${SIZES:-"10000000 34000000"}
 PAIRS=${PAIRS:-"cc cr rc rr"}
+[ -n "${BURST_N:-}" ] && export BURST=1
 PATHS=${PATHS:-"direct d20 d50 bneck blackout drop1204 outage"}
 export ECHO_SECS=${ECHO_SECS:-60} RESEND_SECS=${RESEND_SECS:-60}
 seed() { head -c 128 /dev/urandom | od -An -tx1 -v | tr -d ' \n'; }
@@ -73,13 +75,13 @@ one() {
 		rpid=$!
 	fi
 	sleep 0.5
-	timeout $((ECHO_SECS + 20)) "$(peer $cli)" client $cport "$cs" "$ss" 1 $size > "$out/cli" 2>&1
+	timeout $((ECHO_SECS + 20)) "$(peer $cli)" client $cport "$cs" "$ss" ${BURST_N:-1} $size > "$out/cli" 2>&1
 	kill $spid $rpid 2>/dev/null; wait $spid $rpid 2>/dev/null
-	t=$(sed -n 's/^CLIENT DONE echoes 1\/1 in \([0-9.]*\) s.*/\1/p' "$out/cli")
+	n=${BURST_N:-1}; t=$(sed -n "s/^CLIENT DONE echoes $n\/$n in \([0-9.]*\) s.*/\1/p" "$out/cli")
 	r=$(sed -n 's/.*(\([0-9][0-9]*\) resends.*/\1/p' "$out/cli")
 	printf '%-8s %-2s %-8s %-2s %s %s\n' $path $mode $size $pair "${t:-FAIL}" "${r:--}"
 	# KEEP_SLOW=SECS DIR: keep the logs of a run slower than SECS (or failed)
-	if [ -n "$KEEP_SLOW" ] && awk -v t="${t:-999}" -v k="$KEEP_SLOW" 'BEGIN { exit !(t > k) }'; then
+	if [ -n "${KEEP_SLOW:-}" ] && awk -v t="${t:-999}" -v k="$KEEP_SLOW" 'BEGIN { exit !(t > k) }'; then
 		d=${KEEP_DIR:-/tmp}/bench.$path.$mode.$size.$pair.$$.$i; mkdir -p "$d"; cp "$out"/* "$d"/ 2>/dev/null
 	fi
 }

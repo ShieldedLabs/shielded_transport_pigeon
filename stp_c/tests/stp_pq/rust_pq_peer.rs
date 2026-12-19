@@ -171,6 +171,39 @@ fn main() {
     let resend_after = Duration::from_secs_f64(
         std::env::var("RESEND_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0),
     );
+    // BURST=1: send all n messages at once, then count n echoes (no resends)
+    if std::env::var("BURST").map(|v| v == "1").unwrap_or(false) {
+        let until = Instant::now() + Duration::from_secs(std::env::var("ECHO_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
+        let mut want = std::collections::HashMap::new();
+        for i in 0..n {
+            let len = if size == 0 { 1 + (i * 7919) % 60000 } else { size };
+            let data = message(len, i as u64 + 1);
+            let mut m = data.clone();
+            while !ep.try_send(pk, 0, Dscp::BestEffort, &mut m) {
+                assert!(Instant::now() < until, "send admission timeout");
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            *want.entry(data).or_insert(0u32) += 1;
+        }
+        while ok < n && Instant::now() < until {
+            match ep.try_recv() {
+                Some(Event::Message { data: got, .. }) => {
+                    if let Some(c) = want.get_mut(&got) {
+                        if *c > 0 {
+                            *c -= 1;
+                            ok += 1;
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_micros(50)),
+            }
+        }
+        println!("CLIENT DONE echoes {ok}/{n} in {:.3} s (0 resends, 0 migrations)", t1.elapsed().as_secs_f64());
+        stop.store(true, Ordering::Release);
+        let _ = join.join();
+        std::process::exit(if ok == n { 0 } else { 1 });
+    }
     for i in 0..n {
         let len = if size == 0 { 1 + (i * 7919) % 60000 } else { size };
         let data = message(len, i as u64 + 1);
