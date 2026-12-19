@@ -402,7 +402,7 @@ prōcēdūra stp_connection_queue_config_valid(@Stp_Connection_Queue_Config q; -
       stp_send_queue_init_ready(q,a.sources%,a.source_count%,a.units%,a.unit_count%,c.ids,(n1)cfg.setup_precleared%,);
       q.target_us%=a.target_us%; q.min_bytes%=a.min_bytes%; q.max_bytes%=a.max_bytes%; q.fec%=(n64)a.fec%;
       c.tag_capacity%=stp_math_min(c.tag_capacity%,a.tag_count%,);
-      stp_send_policy_init_ready(policy,q,c.fec,cfg.codec_workspace%,cfg.codec_bytes%,c.symbol[0],16384,a.tags%,a.tag_count%,c.duplicate[0],9216,(n1)cfg.setup_precleared%,); q.fec%=(n64)a.fec%; q.min_block%=STP_MIN_SYMBOL_BYTES; policy.cfg.min_block%=q.min_block%; policy.codec_pool%=cfg.codec_pool%; policy.incremental%=cfg.incremental%; sī cfg.incremental% { policy.work%=cfg.codec_work%+(@n8)(i*quot_octētī(Stp_Wh_Work)); sī cfg.setup_precleared%==0 { memoriam_statue([]Stp_Wh_Work.{.i=(@Stp_Wh_Work)policy.work%;.m=1;},0,); } } i+=1;
+      stp_send_policy_init_ready(policy,q,c.fec,cfg.codec_workspace%,cfg.codec_bytes%,c.symbol[0],16384,a.tags%,a.tag_count%,c.duplicate[0],9216,(n1)cfg.setup_precleared%,); q.fec%=(n64)a.fec%; q.min_block%=STP_MIN_SYMBOL_BYTES; policy.cfg.min_block%=q.min_block%; policy.codec_pool%=cfg.codec_pool%; policy.memory%=cfg.memory%; policy.incremental%=cfg.incremental%; sī cfg.incremental% { policy.work%=cfg.codec_work%+(@n8)(i*quot_octētī(Stp_Wh_Work)); sī cfg.setup_precleared%==0 { memoriam_statue([]Stp_Wh_Work.{.i=(@Stp_Wh_Work)policy.work%;.m=1;},0,); } } i+=1;
    }
    sī stp_send_multi_init(c.send,(@n8)policies,queues,count,)==0 { stp_receiver_clear(c.rx,); #refer 0; }
    c.network_pacing_ns%=now; c.quiet_since_ns%=now; c.ack_timer%=0xffff_ffff_ffff_ffff; c.ack_sequence%=STP_ACK_SPACE;
@@ -496,13 +496,19 @@ prōcēdūra close_step(@Stp_Connection c; -> n1;)
          c.destroy_source%+=1; scanned+=1;
       }
       sī c.destroy_queue%<c.send.count% { #refer 0; }
-      sī stp_receiver_clear_step(c.rx,)==0 { #refer 0; } c.initialized%=0; #refer 1;
+        sī stp_receiver_clear_step(c.rx,)==0 { #refer 0; } stp_connection_release_big(c,); c.initialized%=0; #refer 1;
    }
    dum n64 qi=0; qi<c.send.count% {
       @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,);
       dum n64 i=0; i<q.source_count% { sī (stp_send_at<Stp_Send_Source,>(q.sources%,i,)).state% { #refer 0; } i+=1; } qi+=1;
    }
-   stp_receiver_clear(c.rx,); memoriam_statue([]Stp_Connection.{.i=c;.m=1;},0,); #refer 1;
+   stp_connection_release_big(c,); stp_receiver_clear(c.rx,); memoriam_statue([]Stp_Connection.{.i=c;.m=1;},0,); #refer 1;
+}
+// Big PQ encoder workspaces (send/policy.lbc pq_big_select) go back to the endpoint memory.
+prōcēdūra stp_connection_release_big(@Stp_Connection c;)
+{
+   sī c.send.policies%==0 { #refer; }
+   dum n64 qi=0; qi<c.send.count% { stp_send_policy_release_big(stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)c.send.policies%,qi,),); qi+=1; }
 }
 // No idle timer or allocation: only committed generic probes advance the
 // ladder. ACKs, keepalives and PMTU probes never constitute app activity.

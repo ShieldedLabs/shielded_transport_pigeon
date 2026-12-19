@@ -14,6 +14,7 @@
 #invocā "../fec_pq_codec.lbc"
 #invocā "../fec_pq.lbc"
 #invocā "../wirehair3/wh3.lbc"
+#invocā "../memory.lbc"
 // Rust FEC_INLINE_MAX_BLOCKS (stp.rs, 19bd30c): a unit of at most this many source
 // blocks is built whole when it starts, with the synchronous solver (one bounded
 // call, ~5x cheaper than the resumable work machine, identical codec state).
@@ -69,6 +70,12 @@
    // PQ piece train started by the last fragment (multi.lbc sends its continuations): the
    // whole symbol frame and its split.
    n64 piece_started; n64 piece_len; Stp_Pq_Split piece_split; [1184]n8 piece_frame;
+   // A PQ unit whose V3 encoder outgrows a codec slot (a 32 MiB unit needs ~87 MB, a slot
+   // is 16 MiB) is encoded in a workspace of its own from the endpoint memory (Rust and
+   // C allocate each encoder): big, big_bytes, valid for big_key while big_ready. memory:
+   // the connection's Stp_Memory (0: no big encoders). Freed by the next unit that fits
+   // a slot and by stp_send_policy_release_big (connection destroy).
+   @n8 memory; @n8 big; n64 big_bytes; n64 big_ready; Stp_Wh_Cache_Key big_key;
 }
 // Workspace aligned8/disjoint from source, symbol and packet. Caller owns ALL
 // storage. Recommended tags=262144, copy buffer>=max plaintext payload.
@@ -77,7 +84,7 @@
 #vulgā prōcēdūra stp_send_policy_init_ready(@Stp_Send_Policy s; @Stp_Send_Queue q; @StpFecState fec; @n8 workspace; n64 workspace_bytes; @n8 symbol; n64 symbol_capacity; @Stp_Send_Tag tags; n64 tag_slots; @n8 duplicate; n64 duplicate_capacity; n1 precleared;)
 {
    s.incremental%=0; s.encode_phase%=0; s.encode_source%=0; s.work%=0; s.codec_pool%=0; s.codec_lease%=0; s.codec_cached%=0; s.codec_wait_prev%=0; s.codec_wait_next%=0; s.codec_waiting%=0; s.encode_prewarm%=0; s.prewarm_started%=0; s.prewarm_failed_id%=0;
-   s.share_next%=0; s.encode_clock%=0; s.encode_deadline%=0; s.encode_prefetch%=0; s.prefetch_unit.state%=0; s.prefetch_ready%=0; s.prefetch_stamp%=0; s.prefetch_failed%=0; s.prefetch_payload%=0; s.prefetch_hits%=0; s.prefetch_misses%=0;
+   s.memory%=0; s.big%=0; s.big_bytes%=0; s.big_ready%=0; s.share_next%=0; s.encode_clock%=0; s.encode_deadline%=0; s.encode_prefetch%=0; s.prefetch_unit.state%=0; s.prefetch_ready%=0; s.prefetch_stamp%=0; s.prefetch_failed%=0; s.prefetch_payload%=0; s.prefetch_hits%=0; s.prefetch_misses%=0;
    s.q% = q; s.fec% = fec; s.workspace% = workspace; s.workspace_bytes% = workspace_bytes;
    s.symbol% = symbol; s.symbol_capacity% = symbol_capacity; s.tags% = tags; s.tag_slots% = tag_slots;
    s.duplicate% = duplicate; s.duplicate_capacity% = duplicate_capacity; s.commit_tag.valid%=0;
@@ -206,6 +213,30 @@ prōcēdūra share_preempt(@Stp_Send_Policy s;)
 // it is valid exactly while the policy holds that workspace with have_codec.
 prōcēdūra pq_enc(@Stp_Send_Policy s; -> @Stp_Pq_Encoder;) { #refer (@Stp_Pq_Encoder)s.workspace%; }
 prōcēdūra pq_head(-> n64;) { n64 b = quot_octētī(Stp_Pq_Encoder); #refer ((b + 63) / 64) * 64; }
+#vulgā prōcēdūra stp_send_policy_release_big(@Stp_Send_Policy s;)
+{
+   sī s.big%==0 { #refer; }
+   sī s.codec_lease% && s.workspace%==s.big% { stp_send_policy_encode_cancel(s,); }
+   stp_memory_free((@Stp_Memory)s.memory%,s.big%,); s.big%=0; s.big_bytes%=0; s.big_ready%=0;
+}
+// The encode about to run on the codec lease: in the big workspace when the unit's encoder
+// does not fit a pooled slot. 0: no memory for it.
+prōcēdūra pq_big_select(@Stp_Send_Policy s; @Stp_Send_Unit u; -> n1;)
+{
+   sī s.memory%==0 || s.codec_pool%==0 { #refer 1; }
+   n64 need=pq_head()+stp_pq_encoder_bytes(u.len%,u.width%,);
+   @Stp_Codec_Pool pool=(@Stp_Codec_Pool)s.codec_pool%;
+   sī need<=pool.bytes% {
+      sī s.big% && s.workspace%==s.big% { s.workspace%=pool.data%+(@n8)((s.codec_lease%-1)*pool.bytes%); s.workspace_bytes%=pool.bytes%; s.have_codec%=0; }
+      stp_send_policy_release_big(s,); #refer 1;
+   }
+   sī s.big_bytes%<need {
+      sī s.big% { stp_memory_free((@Stp_Memory)s.memory%,s.big%,); s.big%=0; s.big_bytes%=0; s.big_ready%=0; }
+      n64 bytes=((need+4095)/4096)*4096;
+      s.big%=stp_memory_alloc((@Stp_Memory)s.memory%,bytes,); sī s.big%==0 { #refer 0; } s.big_bytes%=bytes;
+   }
+   s.workspace%=s.big%; s.workspace_bytes%=s.big_bytes%; #refer 1;
+}
 prōcēdūra encode_step_pq(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source; n64 id; -> n64;)
 {
    @Stp_Wh_Cache_Key key=campō_adlocā<Stp_Wh_Cache_Key,>(1,).i;
@@ -219,9 +250,12 @@ prōcēdūra encode_step_pq(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Sour
       s.encode_key%=key%; s.encode_unit%=u; s.encode_id%=id;
       sī codec_acquire(s,)==0 { #refer STP_WH_BUSY; }
       s.encode_source%=source; source.refs%+=1; s.encode_retry%=0; s.encode_cache%=0;
-      sī s.have_codec% && s.workspace_bytes%>pq_head() && pq_enc(s,).state%==STP_PQ_ENC_READY && stp_wh_cache_key_equal(s.codec_key,key,) { s.encode_phase%=7; }
+      sī pq_big_select(s,u,)==0 { #refer encode_finish(s,STP_WH_OOM,); }
+      n1 big=s.big%!=0 && s.workspace%==s.big%;
+      sī big && s.big_ready% && pq_enc(s,).state%==STP_PQ_ENC_READY && stp_wh_cache_key_equal(s.big_key,key,) { s.encode_phase%=7; }
+      aliter sī big==0 && s.have_codec% && s.workspace_bytes%>pq_head() && pq_enc(s,).state%==STP_PQ_ENC_READY && stp_wh_cache_key_equal(s.codec_key,key,) { s.encode_phase%=7; }
       nisī {
-         s.codec_touched%=1; s.have_codec%=0; s.encode_phase%=6;
+         s.codec_touched%=1; s.have_codec%=0; s.encode_phase%=6; sī big { s.big_ready%=0; }
          sī s.workspace_bytes%<=pq_head() || stp_pq_encoder_init(pq_enc(s,),source.data%+(@n8)u.offset%,u.len%,u.width%,)==0 { #refer encode_finish(s,STP_WH_INVALID_INPUT,); }
       }
       #refer STP_WH_BUSY;
@@ -234,6 +268,7 @@ prōcēdūra encode_step_pq(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Sour
       sī state==STP_PQ_ENC_START || state==STP_PQ_ENC_RUNNING { #refer STP_WH_BUSY; }
       sī state!=STP_PQ_ENC_READY { #refer encode_finish(s,STP_WH_OOM,); }
       s.have_codec%=1; s.codec_id%=u.id%; s.codec_key%=key%;
+      sī s.big% && s.workspace%==s.big% { s.big_ready%=1; s.big_key%=key%; s.have_codec%=0; }
       sī s.encode_prewarm% { s.encode_prewarm%=0; encode_finish(s,STP_WH_SUCCESS,); #refer STP_WH_BUSY; }
       s.encode_phase%=7;
    }
