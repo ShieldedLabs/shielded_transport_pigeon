@@ -328,16 +328,19 @@ static void test_raise_lower(void)
     CHECK(p.sd.msgs == 1 && p.sd.disconnected == 0);
     CHECK(control(&p, p.sv, &p.sd, peer, h, 300000, 11) == CX_STP_RMAX_APPLIED);
     CHECK(p.sd.rm_value[0] == 300000);
-    /* a single-packet message is never retransmitted (PROTOCOL.md, sender
-     * packing policy): the withheld one is lost; a new one lands */
+    /* the withheld datagram has no receipt: startup retention (on by
+     * default, PROTOCOL.md "Startup retention") resends the message whole,
+     * and after the raise it lands, as in Rust ("withheld like a memory
+     * refusal and retransmitted later"); a new one lands too */
+    int base = p.sd.msgs;
     CHECK(send_n(p.cl, p.link, p.cd.gen[p.link], 20) == CX_OK);
-    cnt c = { &p.sd.msgs, 2 };
+    cnt c = { &p.sd.msgs, base + 2 };
     run(p.both, 2, NULL, reached, &c, 5);
-    CHECK(p.sd.msgs == 2 && p.sd.last_len == 20);
+    CHECK(p.sd.msgs == base + 2 && p.sd.last_len == 20);
     CHECK(send_n(p.cl, p.link, p.cd.gen[p.link], 250000) == CX_OK);
-    cnt c3 = { &p.sd.msgs, 3 };
+    cnt c3 = { &p.sd.msgs, base + 3 };
     run(p.both, 2, NULL, reached, &c3, 5);
-    CHECK(p.sd.msgs == 3 && p.sd.last_len == 250000);
+    CHECK(p.sd.msgs == base + 3 && p.sd.last_len == 250000);
     /* invalid values change nothing */
     CHECK(control(&p, p.sv, &p.sd, peer, h, 0, 12) == CX_STP_RMAX_INVALID);
     CHECK(control(&p, p.sv, &p.sd, peer, h, ((size_t)4 << 20) + 1, 13) == CX_STP_RMAX_INVALID);
@@ -346,13 +349,13 @@ static void test_raise_lower(void)
     /* lower: 20000 passes, 20001 closes */
     CHECK(control(&p, p.sv, &p.sd, peer, h, 20000, 15) == CX_STP_RMAX_APPLIED);
     CHECK(send_n(p.cl, p.link, p.cd.gen[p.link], 20000) == CX_OK);
-    cnt c4 = { &p.sd.msgs, 4 };
+    cnt c4 = { &p.sd.msgs, base + 4 };
     run(p.both, 2, NULL, reached, &c4, 5);
-    CHECK(p.sd.msgs == 4);
+    CHECK(p.sd.msgs == base + 4);
     CHECK(send_n(p.cl, p.link, p.cd.gen[p.link], 20001) == CX_OK);
     cnt d = { &p.sd.disconnected, 1 };
     run(p.both, 2, NULL, reached, &d, 5);
-    CHECK(p.sd.msgs == 4 && p.sd.reasons[CX_STP_R_PROTOCOL] == 1);
+    CHECK(p.sd.msgs == base + 4 && p.sd.reasons[CX_STP_R_PROTOCOL] == 1);
     /* the association is gone: a control for it is UNKNOWN */
     CHECK(control(&p, p.sv, &p.sd, peer, h, 1000, 16) == CX_STP_RMAX_UNKNOWN);
     pair_down(&p);

@@ -84,6 +84,16 @@ typedef struct tx_fec {
     uint64_t ready_order;               /* rescue FIFO order */
     uint32_t q;                         /* owning logical send queue */
     int next;                           /* free list */
+    /* Startup retention (Rust FecSendSlot.startup, StartupRetain): kept
+     * until delivered, charged sr_bytes of its queue's retention quota from
+     * its start; detached: kept past rule (b), forgotten at its own cap. */
+    bool sr, detached;
+    bool win;                           /* holds an id window entry (no symbol acked yet) */
+    uint8_t topups;
+    uint32_t sr_bytes;
+    uint32_t lease;                     /* P4 retention quota charge (bytes), 0 none */
+    uint64_t win_ord;                   /* the entry's start ordinal */
+    cx_ns last_commit, expires;         /* Rust p4_last_commit_ns, p4_expires_ns */
 } tx_fec;
 
 /* One frame of a sent packet. */
@@ -95,7 +105,29 @@ typedef struct tx_item {
     tx_msg *m;                          /* TX_I_MSG */
     uint32_t first, count;              /* FEC ordinals */
     uint32_t bytes;                     /* TX_I_MSG: message bytes carried */
+    uint64_t pid;                       /* TX_I_MSG: retained plain message (tx_plain.pid), 0 none */
+    uint32_t ord;                       /* TX_I_MSG: its tag ordinal, 0 a whole frame, i+1 fragment i */
 } tx_item;
+
+/* A single-datagram message startup retention keeps (Rust RetainedPlain):
+ * resent unchanged, whole, when a datagram of it is lost, until all its
+ * fragments are acknowledged. */
+typedef struct tx_plain {
+    uint64_t pid;                       /* local key, increasing along stp_tx.pl */
+    bool dead;                          /* released; its slot goes at the next compaction */
+    tx_msg *m;                          /* holds a ref and a pend of m */
+    uint32_t q;
+    bool sent;                          /* its first send is complete */
+    bool queued;                        /* a resend waits */
+    uint8_t frags;                      /* fragments of its first send */
+    uint8_t resends;
+    uint32_t acked;                     /* fragment bitmask */
+    uint32_t outstanding;
+    uint64_t qorder;                    /* resend FIFO order */
+    cx_ns last_commit, expires;
+    uint8_t *data;                      /* a copy of the message, resent unchanged */
+    uint32_t len;
+} tx_plain;
 
 enum { TX_P_APP = 1, TX_P_UPWARD };
 #define TX_PKT_INLINE 4                 /* frames tracked inline per packet */
@@ -111,6 +143,7 @@ typedef struct tx_pkt {
     bool done;                          /* acknowledged */
     bool dup;                           /* half of a duplicate pair */
     bool items_settled;                 /* items already accounted */
+    bool items_lost, late_acked;        /* settled as lost; a late receipt counted */
     bool bg;                            /* rand background packet */
     uint64_t partner;                   /* the other copy's nonce */
     /* pqIK3 piece train (Rust piece_trains / piece_conts): the first
@@ -138,6 +171,8 @@ struct tx_msg {
     bool seg;                           /* segmented (kind 6) */
     uint64_t root_id;                   /* kind 6 root id */
     bool partial;                       /* whole/plain partial send */
+    uint64_t pl_pid;                    /* startup retention of this single-datagram message (tx_plain), 0 none */
+    uint8_t pl_frags;                   /* fragments of its first send */
     uint64_t plain_id;
     uint32_t sent_off;                  /* partial: bytes framed */
     bool framed;                        /* partial: a frame was written (empty message) */
@@ -312,6 +347,20 @@ typedef struct tx_sq {
     /* scheduler (Rust scheduled_bytes / queue_active) */
     uint64_t sched;
     bool on;
+    /* retention quota (Rust RetentionQuota): P4 retained units and startup
+     * retention share 64 MiB and 4096 units split over the queues */
+    uint64_t rq_bytes;
+    uint32_t rq_slots;
+    /* startup retention (Rust startup_pending / startup_block) */
+    uint32_t sr_pending;                /* lease taken at admission, bytes; 0 none */
+    bool sr_has_pending;
+    bool blk_on, blk_window;            /* a start waits for room */
+    uint32_t blk_bytes;
+    uint32_t nplain_resend;             /* retained plain messages with a resend queued */
+    cx_ns sweep_at, wake_at;            /* Rust startup_sweep_ns, startup_wake_ns */
+    /* diagnostics (Rust StartupRetainInfo, per queue) */
+    bool sr_stalled;
+    uint64_t sr_fec_units, sr_plain, sr_topups, sr_resends, sr_released, sr_unretained;
 } tx_sq;
 
 struct stp_tx {
@@ -332,7 +381,20 @@ struct stp_tx {
     tx_fec *f;
     int fcap, ffree;
     cx_ns p4_hold, p4_resume;
+    cx_ns p4_now;                       /* the latest pump or send time (Rust p4_now_ns) */
     bool was_outage;
+    /* startup retention (Rust SendQueues startup_*, IdWindow) */
+    bool sr_enabled, sr_over, sr_timed_out, sr_retain;
+    uint64_t rq_byte_limit;             /* each queue's retention quota */
+    uint32_t rq_slot_limit;
+    cx_ns sr_stall_ns, sr_stall_mark;
+    uint64_t sr_peak;
+    uint64_t win_started;               /* identities put on the wire */
+    bool win_lifted;
+    uint32_t win_unseen;                /* retained units holding an entry */
+    tx_plain *pl;                       /* retained plain messages, pid increasing */
+    uint32_t npl, plcap, pl_live;
+    uint64_t pl_next, pl_qorder;
     /* target duplication */
     bool dup_pending;
     uint8_t dup_buf[CX_STP_TU_MAX];

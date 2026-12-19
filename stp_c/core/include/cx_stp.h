@@ -444,6 +444,20 @@ typedef struct cx_stp_stats {
     uint64_t queued_bytes;              /* copied bytes not yet admitted */
     uint64_t pq_piece_trains;           /* pqIK3 symbols sent as piece trains */
     uint64_t pq_piece_trains_abandoned; /* trains whose rest could not go */
+    /* Startup retention diagnostics (Rust ConnectionStats.startup_retain,
+     * StartupRetainInfo): during congestion-control startup every message is
+     * kept until delivered. stalled: a start ever waited for retention room
+     * (sticky); timed_out: stalls reached the 1 s limit and retention ended;
+     * stall_ns: time spent waiting; fec_units / plain_messages: units and
+     * single-datagram messages retained; topup_rounds: loss top-ups planned;
+     * plain_resends: whole resends sent; released_unconfirmed: let go
+     * before delivered; unretained: started while retaining but without
+     * room; peak_bytes: most quota bytes held at once. */
+    struct {
+        bool stalled, timed_out;
+        uint64_t stall_ns, fec_units, plain_messages, topup_rounds, plain_resends;
+        uint64_t released_unconfirmed, unretained, peak_bytes;
+    } startup_retain;
 } cx_stp_stats;
 cx_err cx_stp_get_stats(const cx_stp *s, cx_link_id link, cx_stp_stats *out);
 
