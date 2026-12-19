@@ -1266,11 +1266,13 @@ tuning parameters.
 
 Applies only to connections whose magic1 is `CONNECT_MAGIC1_PQ3`. Nothing in
 this section changes the Noise IK magic1. There is no Wirehair V1 on a PQ
-connection: every multi-datagram FEC unit is Wirehair V3 with the PQ profile
-`WHV3PQ26` (`src/wirehair3`, `Descriptor::new_pq`, `src/fec_pq.rs`). The
-profile's keys depend only on K: no message length, no symbol size and the
-fixed seed `pq_seed(K)`. One encoder plan per K serves every unit of that K at
-any symbol size.
+connection: every multi-datagram FEC unit is Wirehair V3, upstream profile
+`WHV3K001` (catid/wirehair 431f9c4) with the fixed seed `pq_seed(K)`
+(`src/wirehair3`, `Descriptor::new_pq`, `src/fec_pq.rs`). The profile's keys
+depend only on K and the seed: no message length and no symbol size. One
+encoder plan per K serves every unit of that K at any symbol size. (Before
+2026-12-19 this was STP's own `WHV3PQ26`, derived from upstream fab0d13; the
+two are not wire compatible.)
 
 Constants:
 

@@ -589,7 +589,7 @@ fn support_speed() {
     let desc = Descriptor::new(k as u64 * 1216, 1216, 3).unwrap();
     let g = super::build_graph(&desc).unwrap();
     let sd = g.pm.rule.max_supp_deg as usize;
-    let mut out = vec![0 as prf::Col; k as usize * sd];
+    let mut out = vec![0 as super::prf::Col; k as usize * sd];
     let mut best = f64::MAX;
     for _ in 0..5 {
         let t = Instant::now();
@@ -608,12 +608,12 @@ fn micro_random_xor() {
         for n in [200usize, 500, 1000, 2000, 4000, 8000, 16000, 66000] {
             let d = vec![[1u64; 8]; n * g];
             let mut x = 88172645463325252u64;
-            let cols: Vec<prf::Col> = (0..n * 6)
+            let cols: Vec<super::prf::Col> = (0..n * 6)
                 .map(|_| {
                     x ^= x << 13;
                     x ^= x >> 7;
                     x ^= x << 17;
-                    (x % n as u64) as prf::Col
+                    (x % n as u64) as super::prf::Col
                 })
                 .collect();
             let mut acc = [[0u64; 8]; tape::GROUP_MAX];

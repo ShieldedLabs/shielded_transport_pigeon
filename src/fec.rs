@@ -199,7 +199,7 @@ pub mod fec {
         pub block_bytes: usize,
         pub k: usize,
         pub groups: usize,
-        /// PQ profile (Wirehair V3 `WHV3PQ26`, `crate::fec_pq`); false for the Noise IK Wirehair V1 layout.
+        /// PQ profile (Wirehair V3 `WHV3K001`, seed fixed per K, `crate::fec_pq`); false for the Noise IK Wirehair V1 layout.
         pub pq: bool,
     }
     impl MessageLayout {

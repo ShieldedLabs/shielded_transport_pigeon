@@ -1,4 +1,4 @@
-//! FEC for the post-quantum (`pqIK3`) connect magic: Wirehair V3 with the PQ profile ("WHV3PQ26").
+//! FEC for the post-quantum (`pqIK3`) connect magic: Wirehair V3 with the PQ profile (upstream "WHV3K001", seed fixed per K).
 //!
 //! The Noise IK magic keeps Wirehair V1 (`crate::fec`); nothing here is used on that path.
 //!

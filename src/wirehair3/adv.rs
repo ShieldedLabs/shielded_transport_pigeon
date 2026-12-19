@@ -130,10 +130,10 @@ pub(crate) fn scenarios(desc: &Descriptor, extra: u32) -> Vec<(String, Vec<u32>)
 }
 
 /// The codes this grid covers: (K, max_extra_repairs); S = 64, seed 7.
-pub(crate) const ADV_GRID: &[(u32, u32)] = &[(64, 0), (256, 0), (1748, 0), (1748, 64), (4096, 0), (16384, 0)];
+pub(crate) const ADV_GRID: &[(u32, u32)] = &[(2, 0), (16, 0), (64, 0), (128, 0), (256, 0), (1748, 0), (1748, 64), (4096, 0), (16384, 0), (58369, 0), (60000, 16)];
 
 /// Writes the id lists to `WH3_ADV_OUT` as `k{K}_s64_seed7_len{len}_x{extra}_{name}.ids`;
-/// `~/scratch/wh3/oracle/wh3vec --ids K S seed len FILE extra` gives upstream's per-push results.
+/// the oracle (`gen ids K S seed len FILE extra`, see WH3_UPSTREAM_DIFF.md) gives upstream's per-push results.
 #[test]
 #[ignore]
 fn adv_gen() {

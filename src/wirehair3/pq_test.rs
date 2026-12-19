@@ -1,4 +1,4 @@
-//! PQ profile: keys from K alone (m1 = 0, fixed seed).
+//! PQ profile: WHV3K001 (keys from K and the seed alone) with the seed fixed per K.
 
 use super::*;
 
@@ -18,7 +18,7 @@ fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(1469598103934665603u64, |h, &x| (h ^ x as u64).wrapping_mul(1099511628211))
 }
 
-/// Byte-for-byte against a copy of upstream with the same m1 = 0 change.
+/// Byte-for-byte against upstream catid/wirehair 431f9c4 (WHV3K001, seed 0).
 #[test]
 fn pq_matches_patched_upstream() {
     let data = include_str!("../../tests/data/wirehair3/pq_vectors.txt");
