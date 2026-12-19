@@ -558,7 +558,7 @@ prōcēdūra adversarial([]n8 dir; n64 kmax;)
 
 // In-place decode: systematic blocks land at home in the message buffer,
 // repairs go through push_packet_deferred, run_solve_in_place in small steps.
-prōcēdūra in_place(n64 k; n64 s; n64 seed;)
+prōcēdūra in_place(n64 k; n64 s; n64 seed; n1 none;)
 {
     used% = 0;
     n64 len = k * s - 7;
@@ -576,7 +576,7 @@ prōcēdūra in_place(n64 k; n64 s; n64 seed;)
     []n64 st = campō_adlocā<n64,>(1,); st[0]% = seed | 1;
     n64 lost = 0;
     dum n64 id = 0; id < k {
-        sī xs(st.i,) ? 10 == 0 { lost += 1; }
+        sī none || xs(st.i,) ? 10 == 0 { lost += 1; }
         nisī {
             n64 n = wh3_descriptor_packet_bytes(d, id,);
             wh3_copy(out + (@n8)(id * s), msg + (@n8)(id * s), n,);
@@ -671,7 +671,9 @@ prōcēdūra wh3u_main()
     bad_seed(16, 5451127, 5451128,); bad_seed(64, 673917, 673918,);
     pq_vectors(dir,); print("pq vectors done\n",);
     pq_plan_reuse();
-    in_place(2, 64, 5,); in_place(100, 128, 9,); in_place(3000, 64, 3,);
+    in_place(2, 64, 5, 0,); in_place(100, 128, 9, 0,); in_place(3000, 64, 3, 0,);
+    // No block in place at all (every systematic block lost): the buffer is still the output.
+    in_place(2, 64, 7, 1,); in_place(100, 128, 11, 1,); in_place(332, 1344, 13, 1,);
     deferred(2, 64, 4,); deferred(700, 192, 8,);
     print("in-place / deferred done\n",);
     adversarial(dir, kmax,);
