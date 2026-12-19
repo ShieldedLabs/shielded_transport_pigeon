@@ -211,6 +211,23 @@ func main(args []string) void {
     fmt.Println("connecting to {}", text[0:text_len].(string))
     var address stp.Stp_Endpoint_Address
     assert(stp.stp_parse_endpoint_address(*address, text[0:text_len]))
+    // Make every message before connecting (as stp_peer and stp_c cpeer 45987f0):
+    // filling a large one on this, the only thread, after connect leaves the socket
+    // unread long enough to skew the server's first RTT sample.
+    var list = args[4]
+    var made [256][]uint8
+    var made_count uint64 = 0
+    var p = 0
+    for p < list.count {
+        var q = p
+        for q < list.count && list[q] != ',' { q += 1 }
+        var mlen = number(list[p:q])
+        p = q + 1
+        assert(made_count < 256)
+        made[made_count] = stp.stp_alloc(node.ctx, mlen)
+        fill(made[made_count].data, mlen, made_count)
+        made_count += 1
+    }
     assert(stp.stp_try_connect(node.ctx, *node.identity, *address))
     for !node.connected {
         if stp.stp_now() > deadline { fmt.Println("FAIL connect timeout"); os.Exit(1) }
@@ -222,16 +239,10 @@ func main(args []string) void {
         var delay = t_conn + number(args[5]) * 1000000
         for stp.stp_now() < delay { step(*node) }
     }
-    var list = args[4]
     var i uint64 = 0
-    var p = 0
-    for p < list.count {
-        var q = p
-        for q < list.count && list[q] != ',' { q += 1 }
-        var len = number(list[p:q])
-        p = q + 1
-        var message = stp.stp_alloc(node.ctx, len)
-        fill(message.data, len, i)
+    for i < made_count {
+        var message = made[i]
+        var len = message.count.(uint64)
         want_len = len; want_seed = i; echo_ok = false; echo_bad = false
         var t0 = stp.stp_now()
         assert(stp.stp_send_message(node.ctx, node.hash.data, message))
