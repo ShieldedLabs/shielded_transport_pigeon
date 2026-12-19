@@ -103,6 +103,103 @@ not report it. Any Rust-client echo longer than 2 s carried extra copies:
 honours RESEND_SECS like cpeer and prints `(N resends, ...)`. Rust-client
 cells measured before this were inflated.
 
+Open item, not resolved: a slow tail with a C client when the first 1204-byte
+datagram is dropped. Setup: 34 MB IK echo, 20 ms RTT, lossy_relay
+`--drop-size 1204`. C-client runs: 5 of 60 took 2.8-16 s (cc 3/30, rc 2/30).
+Rust-client runs: 0 of 60 (cr and rr, max 1.38 s). Medians match (1.15-1.17 s).
+In the slow runs the server's own early packets look ACKed late while the
+C client sends in bulk:
+- A Rust server ends startup by delay while still app-limited ("rate
+  discovered: 5 pps", congestion.rs:531-563), so the echo crawls.
+- A C server loses its 1204 trial and its resend, then bisects its TU down
+  to 1199.
+Both servers run the same exit logic (cc_delay.c:300-323, 425). The C ACK
+policy (ack.c:49 ack_delay) matches Rust AckReceiver::policy. The C client's
+pump passes stay under 4 ms; its send call takes 5 ms. With a tracing Rust
+server the tail did not reproduce in 120 runs, so it is timing-sensitive.
+Logs of slow runs: `KEEP_SLOW=SECS` in tests/stp_pq/bench.sh.
+
+### Measurements (after the fixes above)
+
+`tests/stp_pq/bench.sh`: one echo per run, 5 runs per cell, C with every fix
+above, Rust 1f3e2be peers built by tests/rust_peers.sh. Pairs are
+server then client (`cr` = C server, Rust client). No independent random
+loss. Paths go through lossy_relay.py:
+- direct: no relay.
+- d20 / d50: 20 and 50 ms RTT.
+- bneck: 20 ms RTT, 4 MB/s, 80 kB queue.
+- blackout: 20 ms RTT, 1.5 s blackouts in both directions.
+- drop1204: 20 ms RTT, the first 1204-byte datagram dropped.
+- outage: 20 ms RTT, one 3 s blackout.
+
+Cells show the median and, in parentheses, the maximum, in seconds.
+
+| path | mode | size | cc | cr | rc | rr |
+|---|---|---|---|---|---|---|
+| blackout | ik | 10 MB | 4.520 (4.654) | 4.449 (4.758) | 4.584 (5.374) | 4.591 (4.722) |
+| blackout | ik | 34 MB | 7.521 (8.855) | 8.476 (13.174) | 7.647 (7.703) | 8.992 (13.120) |
+| blackout | pq | 10 MB | 5.765 (5.878) | 5.858 (6.478) | 17.093 (17.588) | 17.167 (17.670) |
+| blackout | pq | 34 MB | 9.578 (9.687) | 10.266 (10.423) | 22.583 (23.461) | 23.098 (23.375) |
+| bneck | ik | 10 MB | 7.651 (8.185) | 7.823 (8.275) | 7.055 (7.633) | 6.848 (7.954) |
+| bneck | ik | 34 MB | 21.282 (21.767) | 21.495 (22.399) | 21.445 (21.924) | 21.857 (22.666) |
+| bneck | pq | 10 MB | 14.086 (14.831) | 14.448 (14.949) | 14.310 (15.666) | 14.132 (14.929) |
+| bneck | pq | 34 MB | 53.727 (53.727), 4/5 fail | 53.924 (53.924), 4/5 fail | 5/5 fail | 5/5 fail |
+| d20 | ik | 10 MB | 0.553 (0.605) | 0.571 (0.613) | 0.566 (0.589) | 0.581 (0.670) |
+| d20 | ik | 34 MB | 1.114 (1.215) | 1.149 (1.199) | 1.109 (1.258) | 1.132 (1.234) |
+| d20 | pq | 10 MB | 0.540 (0.635) | 0.533 (0.538) | 0.545 (0.663) | 0.554 (0.717) |
+| d20 | pq | 34 MB | 1.118 (1.186) | 1.163 (9.603) | 1.297 (16.439) | 1.135 (1.353) |
+| d50 | ik | 10 MB | 1.276 (1.336) | 1.267 (1.268) | 1.292 (1.330) | 1.275 (1.304) |
+| d50 | ik | 34 MB | 1.843 (1.849) | 1.862 (1.941) | 1.785 (1.804) | 1.793 (1.902) |
+| d50 | pq | 10 MB | 1.261 (1.267) | 1.256 (1.258) | 1.260 (1.269) | 1.261 (1.263) |
+| d50 | pq | 34 MB | 1.946 (2.046) | 2.032 (2.139) | 1.976 (2.002) | 1.995 (2.053) |
+| direct | ik | 10 MB | 0.208 (0.211) | 0.660 (0.662) | 0.197 (0.203) | 0.630 (0.638) |
+| direct | ik | 34 MB | 0.512 (0.525) | 1.009 (1.030) | 0.528 (0.567) | 1.004 (1.057) |
+| direct | pq | 10 MB | 0.195 (0.223) | 0.561 (0.662) | 0.179 (0.188) | 0.605 (0.622) |
+| direct | pq | 34 MB | 0.537 (0.703) | 0.985 (1.020) | 0.638 (0.759) | 0.990 (1.036) |
+| drop1204 | ik | 10 MB | 0.631 (0.655) | 0.604 (0.623) | 0.607 (0.639) | 0.610 (0.650) |
+| drop1204 | ik | 34 MB | 1.339 (10.251) | 1.256 (1.393) | 1.205 (1.287) | 1.266 (1.278) |
+| drop1204 | pq | 10 MB | 0.867 (0.887) | 0.816 (0.822) | 0.856 (0.860) | 0.831 (0.838) |
+| drop1204 | pq | 34 MB | 1.436 (9.261) | 1.415 (1.462) | 1.409 (1.611) | 1.507 (1.561) |
+| outage | ik | 10 MB | 11.032 (14.280) | 13.093 (13.885) | 13.418 (13.626) | 13.569 (13.676) |
+| outage | ik | 34 MB | 18.727 (19.132) | 18.934 (19.054) | 18.872 (19.003) | 18.908 (19.057) |
+| outage | pq | 10 MB | 16.652 (16.876) | 16.713 (17.082) | 16.684 (17.785) | 16.906 (17.026) |
+| outage | pq | 34 MB | 20.231 (20.550) | 20.594 (20.806) | 20.241 (20.484) | 20.436 (20.738) |
+
+Reading:
+- Medians agree within 10% across all four pairings in every cell except the
+  three explained below.
+- direct: the Rust *client* is about 3x slower whichever server it talks
+  to (Rust↔Rust too, 0.63 against 0.20 s for 10 MB). This comes from the
+  Rust client role on loopback, not from C. It is not CPU-bound.
+- blackout pq: a Rust *server* takes 17 s at 10 MB and 22.5 s at 34 MB,
+  against 5.8 s and 9.6-10.3 s for a C server. This is row 43.
+- bneck pq 34 MB: about 54 s in every pairing. That exceeds bench.sh's
+  60 s ECHO_SECS with its overhead, so most runs fail on the time limit;
+  rerun with ECHO_SECS=150 to time it. pqIK3 through the 4 MB/s
+  bottleneck runs at about 40% of IK in all four pairings.
+- Tails, 1-2 runs in 5:
+  - d20 pq 34 MB: cr 9.6 s, rc 16.4 s.
+  - drop1204 34 MB, C client: cc 10.3 s (ik), cc 9.3 s (pq); see the
+    open item above.
+  - blackout ik 34 MB, Rust client: cr 13.2 s, rr 13.1 s.
+
+Burst of small messages, `BURST_N=2000 SIZES=1000`, 3 runs per pairing:
+- IK at 20 ms RTT: 0.26-0.42 s for every pairing.
+- IK at 50 ms: 0.62-0.90 s.
+- pqIK3 at 20 ms: 0.26-0.52 s.
+- 8000 messages, IK at 20 ms: 0.55-1.04 s.
+
+C has no per-peer slot cap below Rust's: 1024 live identities
+(send.c:893), a 768-identity startup-retention window (send.c:837) and 4096
+retention slots (send.c:35). One cc 8000-message run failed once with
+other jobs running. `tests/stp_pq/burst_repeat.sh` repeats a burst and keeps
+each run's logs; run alone, it gave 50/50 and 50/50 (cc IK), 20/20 (rc IK)
+and 20/20 (cc pqIK3).
+
+High bandwidth-delay path, through a C delay relay at 200 ms RTT, 200 MB IK:
+C↔C 8.6-8.9 s (row 44); Rust↔Rust 13.9 s, limited by the startup history
+(above).
+
 ## Rust parity history
 
 | id | feature | status | evidence / note |

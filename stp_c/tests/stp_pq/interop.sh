@@ -8,7 +8,7 @@
 # LOSS (default "0.05"), MIG_N (messages of the self-migration runs, 400), CC,
 # RUN_SECS (client run limit, 90; server and relay live 10-30 s longer),
 # ECHO_SECS (per-message echo limit, 20), RESEND_SECS (client: resend after this long without an echo, 2), SIZE (message bytes, 0 = 1 + (i*7919)%60000), LOSSES (default "0 $LOSS"),
-# NO_MIG=1 skips the self-migration runs, MAXLEN (relay drops datagrams
+# NO_MIG=1 skips the self-migration runs (STP_IK=1 does too), MAXLEN (relay drops datagrams
 # longer than this: a path MTU pinning the TU; uses the relay at loss 0 too),
 # DELAY_MS (relay holds every datagram this long each way; uses the relay at
 # loss 0 too), STP_IK=1 (both peers use Noise IK instead of pqIK3).
@@ -112,6 +112,9 @@ for loss in $LOSSES; do
 done
 MIG_N=${MIG_N:-400}
 [ -n "${NO_MIG:-}" ] && LOSSES=
+# self-migration is pqIK3 only (PROTOCOL.md "Hourly self-migration"; Rust
+# stp.rs:8111, C pq_client.c): a Noise IK association never migrates
+[ "${STP_IK:-}" = 1 ] && LOSSES=
 for loss in $LOSSES; do
 	run c rust $loss 300
 	run rust c $loss 300
