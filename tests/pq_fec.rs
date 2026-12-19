@@ -355,7 +355,13 @@ impl Pair {
 /// Delivers each size tx -> rx, then rx -> tx, with `loss` set on the relay once connected; returns the
 /// relay's counts for the schedule.
 fn round_trips(key: fn() -> IdentityKeyPair, loss: Loss, sizes: &[usize]) -> Loss {
+    round_trips_mtu(key, loss, sizes, u64::MAX)
+}
+
+/// [`round_trips`] with the relay dropping datagrams longer than `max_len` (a path MTU clamp).
+fn round_trips_mtu(key: fn() -> IdentityKeyPair, loss: Loss, sizes: &[usize], max_len: u64) -> Loss {
     let (mut p, tx_peer, rx_peer) = Pair::connected(key);
+    p.relay.max_len.store(max_len, Ordering::Relaxed);
     *p.relay.loss.lock().unwrap() = loss;
     for (i, &len) in sizes.iter().enumerate() {
         let data = message(len, i as u64 + 7);
@@ -396,7 +402,11 @@ fn pq_round_trips() {
 fn pq_recovers_from_loss() {
     let fwd = Pockets::new(&[(60, 30), (500, 30), (1000, 30)], 0.3, 1);
     let rev = Pockets::new(&[(60, 30), (500, 30), (1000, 30)], 0.3, 2);
-    let l = round_trips(pq_key, Loss::new(fwd, rev), &[3000, 70_000, 300_000, 1 << 20]);
+    // Clamp the path at a 1500-byte MTU (1472 UDP payload). On loopback the TU probe can otherwise climb to
+    // 4-9 KiB when its probes miss the first pocket; with datagrams that large the reverse direction carries
+    // only ~600-1000 datagrams and each 20 KB top-up adds ~4, so the third pocket (datagram 1000) is never
+    // reached and `check` fails without any message having been lost.
+    let l = round_trips_mtu(pq_key, Loss::new(fwd, rev), &[3000, 70_000, 300_000, 1 << 20], 1472);
     l.check();
 }
 
