@@ -74,6 +74,7 @@ static void rig_open(rig *r, bool retain)
     r->t->sr_retain = retain;                      /* Rust startup_queue: q.startup_retain = true */
     r->t->p4_hold = CX_MS(250);
     r->t->pm.init_done = true;                     /* the TU is resolved: units are not exposure-sized */
+    r->t->pm.guard = TX_GUARD_DONE;                /* (the startup geometry guard is over) */
     for (int i = 0; i < nd; i++) pkt_clear(&D[i].pkt);
     nd = 0;
     sent_ok = sent_failed = 0;

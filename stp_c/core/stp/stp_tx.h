@@ -293,6 +293,7 @@ typedef struct tx_pmtu {
     uint16_t hold_at;
     bool init_done;                     /* 1204 tried */
     bool prompt;                        /* 1204 succeeded: 1452 promptly */
+    uint8_t guard;                      /* startup geometry guard, TX_GUARD_* */
     /* generic probe RTT (3.14) */
     bool g_has;
     cx_ns g_s, g_v;
@@ -308,6 +309,12 @@ void     tx_pmtu_init(stp_assoc *a);
 uint16_t tx_pmtu_ceiling(const stp_assoc *a);
 cx_ns    tx_pmtu_bound(const stp_assoc *a);           /* B */
 void     tx_pmtu_service(stp_assoc *a, cx_ns now);     /* maybe send upward */
+/* The one-shot startup geometry guard (Rust GeometryGuard): active from the
+ * connection until the 1204 trial fails or is moot, or, after its success,
+ * until the prompt 1452 trial resolves or is not due at once. */
+enum { TX_GUARD_FIRST, TX_GUARD_PROMPT, TX_GUARD_SECOND, TX_GUARD_DONE };
+void     tx_pmtu_guard_refresh(stp_assoc *a, cx_ns now);
+bool     tx_pmtu_guard(const stp_assoc *a);
 cx_ns    tx_pmtu_deadline(const stp_assoc *a);
 void     tx_pmtu_resolved(stp_assoc *a, const tx_pkt *p, bool acked, cx_ns now);
 void     tx_pmtu_data_acked(stp_assoc *a, const tx_pkt *p, cx_ns now);
@@ -356,6 +363,7 @@ typedef struct tx_sq {
     uint32_t sr_pending;                /* lease taken at admission, bytes; 0 none */
     bool sr_has_pending;
     bool blk_on, blk_window, blk_id;    /* a start waits for room */
+    bool pq_held;                       /* head held by the PQ startup geometry hold */
     uint32_t blk_bytes;
     uint32_t nplain_resend;             /* retained plain messages with a resend queued */
     cx_ns sweep_at, wake_at;            /* Rust startup_sweep_ns, startup_wake_ns */
