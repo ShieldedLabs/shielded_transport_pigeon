@@ -1,5 +1,7 @@
 //! Poly1305 (RFC 8439 §2.5) for `crypto::aead` on aarch64, where the
-//! RustCrypto `poly1305` crate (0.8, 0.9.1) only has its 32-bit "soft" code.
+//! RustCrypto `poly1305` crate (0.8, 0.9.1) only has its 32-bit "soft" code,
+//! and on x86_64, where its AVX2 backend is slower than the scalar engine
+//! here for packet-sized messages (see `crypto::aead`).
 //!
 //! Two engines share one state, `h` in base 2^64 (`h[2]` holds bits 128 and
 //! up, always below 8):
