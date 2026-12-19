@@ -877,8 +877,55 @@ static void sr_stall(tx_sq *s, bool window, uint32_t bytes)
 {
     s->blk_on = true;
     s->blk_window = window;
+    s->blk_id = false;
     s->blk_bytes = bytes;
     s->sr_stalled = true;
+}
+
+/* Rust PackageAllocator.live: message identities alive at once, at most
+ * TX_IDS_LIVE_MAX, the receiver's identity window. A lease is held by every
+ * FEC unit (its own id), by a segmented message's root while it still
+ * starts units or a unit of it is alive, and by a plain message until it is
+ * framed. A start that finds them all taken waits. */
+#define TX_IDS_LIVE_MAX 1024u
+
+static uint32_t ids_live(struct stp_tx *t)
+{
+    uint32_t n = 0, e = ++t->live_epoch;
+    for (int i = 0; i < t->fcap; i++) {
+        tx_fec *f = &t->f[i];
+        if (f->state == TXF_FREE) continue;
+        n++;
+        if (f->seg && f->m && f->m->live_mark != e) { f->m->live_mark = e; n++; }
+    }
+    for (uint32_t q = 0; q < t->nq; q++) {
+        tx_msg *m = t->sq[q].cur;
+        if (!m) continue;
+        if (m->seg) { if (m->live_mark != e) { m->live_mark = e; n++; } }
+        else if (m->partial) n++;
+    }
+    return n;
+}
+
+static bool ids_full(struct stp_tx *t) { return ids_live(t) >= TX_IDS_LIVE_MAX; }
+
+/* Rust retention_full: no identity free while startup-retained units hold some. */
+static bool ids_retention_full(struct stp_tx *t)
+{
+    if (!ids_full(t)) return false;
+    for (int i = 0; i < t->fcap; i++)
+        if (t->f[i].state != TXF_FREE && t->f[i].sr) return true;
+    return false;
+}
+
+/* Rust allocate failing at a start: the quota lease taken is dropped; with
+ * retained units holding the identities the start is a stall. */
+static bool ids_refuse(struct stp_tx *t, tx_sq *s)
+{
+    if (!ids_full(t)) return false;
+    sr_drop_pending(s);
+    if (ids_retention_full(t)) { sr_stall(s, false, 0); s->blk_id = true; }
+    return true;
 }
 
 /* Rust startup_admit: a start that puts a new identity on the wire waits
@@ -906,7 +953,8 @@ static bool sr_admit(struct stp_tx *t, tx_sq *s, uint64_t len, bool wire, bool a
 static bool sr_blocked(const struct stp_tx *t, const tx_sq *s)
 {
     if (!s->blk_on) return false;
-    return (s->blk_bytes && !rq_has_room(t, s, s->blk_bytes)) || (s->blk_window && !win_open(t));
+    return (s->blk_bytes && !rq_has_room(t, s, s->blk_bytes)) || (s->blk_window && !win_open(t))
+        || (s->blk_id && ids_retention_full((struct stp_tx *)t));
 }
 
 /* Rust startup_hold: the FEC unit starting now keeps the lease taken at
@@ -1296,6 +1344,7 @@ static bool start_segment(stp_assoc *a, tx_sq *s, uint32_t payload, cx_ns now)
         }
         m->seg_payload = payload;
         if (!sr_admit(a->txs, s, plen, true, true)) return false;
+        if (ids_refuse(a->txs, s)) return false;
         return fec_start(a, m, m->admitted, plen, S, true, now);
     }
     uint32_t cap = adaptive_unit_cap(a, s, payload, m->len);
@@ -1311,6 +1360,7 @@ static bool start_segment(stp_assoc *a, tx_sq *s, uint32_t payload, cx_ns now)
     uint32_t pw = payload > FEC_SEGMENT_FEC_HEADER ? payload - FEC_SEGMENT_FEC_HEADER : 0;
     m->seg_payload = payload;
     if (!sr_admit(a->txs, s, len, true, true)) return false;
+    if (ids_refuse(a->txs, s)) return false;
     return fec_start(a, m, m->admitted, len, segment_width(len, pw), true, now);
 }
 
@@ -1355,6 +1405,7 @@ static bool start_message(stp_assoc *a, tx_msg *m, uint32_t payload, cx_ns now)
     tx_sq *s = &t->sq[m->queue];
     if (m->len <= payload - FEC_WHOLE_HEADER) {          /* whole / plain */
         if (!sr_admit(t, s, m->len, false, true)) return false;
+        if (ids_refuse(t, s)) return false;
         if (m->streamed && !stage_fill(m, m->len)) return false;
         m->partial = true;
         m->sent_off = 0;
@@ -1369,6 +1420,7 @@ static bool start_message(stp_assoc *a, tx_msg *m, uint32_t payload, cx_ns now)
          * as plain fragments */
         bool pseg = m->len > PQF_UNIT_CAP && pqf_symbol_bytes(PQF_UNIT_CAP, payload, PQF_SEG_HDR);
         if (!sr_admit(t, s, m->len, true, !pseg)) return false;
+        if (ids_refuse(t, s)) return false;
         if (pseg) {
             sr_drop_pending(s);
             ensure_root(a, s, 0);
@@ -1395,6 +1447,7 @@ static bool start_message(stp_assoc *a, tx_msg *m, uint32_t payload, cx_ns now)
     }
     bool mseg = may_segment(a, m->len, payload);
     if (!sr_admit(t, s, m->len, true, !mseg)) return false;
+    if (ids_refuse(t, s)) return false;
     if (mseg) {
         ensure_root(a, s, 0);
         uint32_t cap = adaptive_unit_cap(a, s, payload, m->len);
@@ -1699,7 +1752,7 @@ static size_t next_fragment(stp_assoc *a, tx_sq *s, uint8_t *p, uint32_t space, 
         if (need > space && !train) {
             if (space < payload) return 0;
             if (s->rescue >= 0) return 0;
-            fec_restart(a, si, payload);                   /* the TU shrank */
+            if (!ids_full(t)) fec_restart(a, si, payload); /* the TU shrank (Rust: waits for an id) */
             return 0;
         }
         if (f->next_id >= f->k && !fec_encoder_ready(f)) {

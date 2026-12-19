@@ -170,6 +170,7 @@ struct tx_msg {
     bool all_admitted;
     bool seg;                           /* segmented (kind 6) */
     uint64_t root_id;                   /* kind 6 root id */
+    uint32_t live_mark;                 /* ids_live: root counted this pass */
     bool partial;                       /* whole/plain partial send */
     uint64_t pl_pid;                    /* startup retention of this single-datagram message (tx_plain), 0 none */
     uint8_t pl_frags;                   /* fragments of its first send */
@@ -354,7 +355,7 @@ typedef struct tx_sq {
     /* startup retention (Rust startup_pending / startup_block) */
     uint32_t sr_pending;                /* lease taken at admission, bytes; 0 none */
     bool sr_has_pending;
-    bool blk_on, blk_window;            /* a start waits for room */
+    bool blk_on, blk_window, blk_id;    /* a start waits for room */
     uint32_t blk_bytes;
     uint32_t nplain_resend;             /* retained plain messages with a resend queued */
     cx_ns sweep_at, wake_at;            /* Rust startup_sweep_ns, startup_wake_ns */
@@ -371,6 +372,7 @@ struct stp_tx {
     uint64_t qbytes[CX_STP_MAX_QUEUES];
     tx_sq *sq;
     uint32_t nq;
+    uint32_t live_epoch;                /* ids_live pass counter */
     uint64_t qclock;                    /* Rust service_clock */
     uint32_t qnext;                     /* Rust next_queue */
     uint32_t nwait;                     /* messages on the waiting lists */

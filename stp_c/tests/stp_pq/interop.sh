@@ -6,7 +6,7 @@
 #   RUST_PEER=/tmp/pqc-rust/target/release/examples/pq_peer sh interop.sh
 # Env: CPEER (prebuilt cpeer), PORT (base, default 41700), N (messages, 40),
 # LOSS (default "0.05"), MIG_N (messages of the self-migration runs, 400), CC,
-# SIZE (message bytes, 0 = 1 + (i*7919)%60000), LOSSES (default "0 $LOSS"),
+# ECHO_SECS (per-message echo limit, 20), SIZE (message bytes, 0 = 1 + (i*7919)%60000), LOSSES (default "0 $LOSS"),
 # NO_MIG=1 skips the self-migration runs, MAXLEN (relay drops datagrams
 # longer than this: a path MTU pinning the TU; uses the relay at loss 0 too).
 set -u

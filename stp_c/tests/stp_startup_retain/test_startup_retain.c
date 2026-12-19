@@ -476,6 +476,37 @@ static void test_id_window(void)
     rig_close(&r);
 }
 
+/* Rust PackageAllocator: 1024 identities live at most; a start finding
+ * none waits, a stall while startup-retained units hold them. */
+static void test_live_identity_cap(void)
+{
+    rig r;
+    rig_open(&r, true);
+    submit(&r, 64 << 10, 1);
+    dgram *d = emit(&r);
+    CHECK(d && d->fec >= 0 && r.t->f[d->fec].sr, "a retained unit");
+    int fake[TX_IDS_LIVE_MAX];
+    int nf = 0;
+    while (ids_live(r.t) < TX_IDS_LIVE_MAX) {
+        int i = fec_alloc(r.t);
+        if (i < 0) break;
+        r.t->f[i].state = TXF_RETAINED;                 /* an identity held elsewhere */
+        r.t->f[i].m = NULL;
+        r.t->f[i].seg = false;
+        fake[nf++] = i;
+    }
+    CHECK(ids_live(r.t) == TX_IDS_LIVE_MAX, "1024 live");
+    tx_sq *s = &r.t->sq[0];
+    tx_msg *m = s->cur;
+    CHECK(ids_refuse(r.t, s) && s->blk_id && sr_blocked(r.t, s), "a start waits, blocked on an id");
+    (void)m;
+    r.t->f[fake[--nf]].state = TXF_FREE;
+    CHECK(!ids_full(r.t) && !sr_blocked(r.t, s), "an identity released: the start proceeds");
+    CHECK(!ids_refuse(r.t, s), "not refused");
+    for (int j = 0; j < nf; j++) r.t->f[fake[j]].state = TXF_FREE;
+    rig_close(&r);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -492,6 +523,7 @@ int main(void)
     test_ends_with_startup_or_the_stall_limit();
     test_sealed_unit_delivered_by_its_sources();
     test_id_window();
+    test_live_identity_cap();
     printf("%d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
