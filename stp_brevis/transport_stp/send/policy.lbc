@@ -478,7 +478,7 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
       // Acceptance must succeed before publishing packet tags/stats or the
       // source's release watermark. A stale forgotten rescue emits nothing.
       sī rescue { sī stp_send_rescue_accept(q,s.rescue,)==0 { written%=0; stp_send_policy_encode_cancel(s,); #prōcēde; } }
-      nisī { sī stp_send_accept(q,)==0 { written%=0; #refer 0; } }
+      nisī { sī stp_send_accept(q,)==0 { written%=0; #refer 0; } stp_send_plain_framed(q,s.seq%,); }
       s.coded% = s.frame.kind% >= 4;
       sī s.coded% {
          stp_send_tag_commit(s.tags%, s.tag_slots%, s.seq%, s.frame.id%, s.frame.block_id%, s.frame.block_bytes%,);
@@ -486,7 +486,7 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
          n64 index = q.unit%; sī rescue { index = s.rescue.unit%; }
          stp_send_stats_frame(q, s.seq%, stp_send_at<Stp_Send_Unit,>(q.units%, index,), s.frame.block_id%,);
       }
-      n64 owner=q.active%; sī rescue { owner=stp_send_at<Stp_Send_Unit,>(q.units%,s.rescue.unit%,).source%; }
+      n64 owner=q.active%; sī rescue==0 && q.last_resend% { owner=q.last_resend%-1; } sī rescue { owner=stp_send_at<Stp_Send_Unit,>(q.units%,s.rescue.unit%,).source%; }
       @Stp_Send_Source framed=stp_send_at<Stp_Send_Source,>(q.sources%,owner,); framed.release_has_frame%=1; framed.release_seq%=s.seq%;
       stp_send_queued_framed(q, s.seq%,); s.last_class% = q.packet_class%; stp_send_policy_finish(s,);
       sī s.coded% && rescue==0 { stp_send_policy_prewarm(s,); }

@@ -18,6 +18,7 @@ variābilis [4]Stp_Send_Unit units;
 variābilis Stp_Send_Queue q;
 variābilis Stp_Send_Ids ids;
 variābilis [64]Stp_Send_Tag tags;
+variābilis Stp_Send_Frame frame;
 
 prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL sr_queue_test point={}\n", point,); cli_exit(1,); } }
 prōcēdūra fresh() {
@@ -54,7 +55,7 @@ prōcēdūra sr_queue_main() {
     // acknowledged, 2 and 5 lost: every symbol resolved, the plan exhausted, 1 short of k + 2.
     retained_unit(1, 6,);
     dum n64 i = 0; i < 6 { stp_send_tag_finalize(q, tags[0], 64, 6, i + 1, i == 2 || i == 5,); i += 1; }
-    check(q.live_units% == 1 && units[0].topups% == 1 && units[0].n% == 7 && units[0].state% == 4 && q.sr_topups% == 1, 6,);
+    check(q.live_units% == 1 && units[0].topups% == 1 && units[0].n% == 7 && units[0].state% == 4 && q.sr_topups% == 1 && stp_send_sr_work(q,), 6,);
     // Rounds run out: released unconfirmed.
     units[0].topups% = STP_SR_TOPUP_ROUNDS; units[0].n% = 4; units[0].state% = 3;
     stp_send_reclaim(q,);
@@ -77,5 +78,46 @@ prōcēdūra sr_queue_main() {
     fresh(); q.retained_limit% = 500; q.sr_retain% = 1;
     check(stp_send_submit(q, data[0], 900, 0, 3,), 14,);
     check(stp_send_sr_head_blocked(q,) == 0 && stp_send_start(q,) && q.sr_unretained% == 1 && q.retained_bytes% == 0, 15,);
+    // Plain messages (Rust startup_retention_resends_a_lost_single_datagram_message_first):
+    // three 900-byte messages, one per datagram; B acknowledged, A lost; a newer D is
+    // accepted, and A is resent whole before D.
+    fresh(); q.sr_retain% = 1;
+    dum n64 i = 0; i < 3 { data[i * 900]% = (n8)(i + 1); check(stp_send_submit(q, data[i * 900], 900, 0, 10 + i,), 16,); i += 1; }
+    dum n64 i = 0; i < 3 {
+        n64 r = stp_send_peek(q, 1200, 1200, frame,); 
+        check(r == 1 && frame.kind% == 1 && frame.len% == 900, 17,);
+        check(stp_send_accept(q,), 18,); stp_send_plain_framed(q, i + 1,); i += 1;
+    }
+    check(stp_send_peek(q, 1200, 1200, frame,) == 0, 19,);
+    check(q.plain_live% == 3 && q.retained_bytes% == 2700 && stp_send_has_unsent(q,) == 0, 20,);
+    stp_send_plain_outcome(q, 2, 0,);
+    stp_send_plain_outcome(q, 1, 1,);
+    check(q.plain_live% == 2 && q.retained_bytes% == 1800 && q.plain_resend_count% == 1 && stp_send_has_unsent(q,), 21,);
+    check(stp_send_submit(q, data[3000], 900, 0, 13,), 22,);
+    check(stp_send_peek(q, 1200, 1200, frame,) == 1 && frame.kind% == 1 && frame.len% == 900 && frame.data% == data[0], 23,);
+    check(stp_send_accept(q,), 24,); stp_send_plain_framed(q, 4,);
+    check(stp_send_peek(q, 1200, 1200, frame,) == 1 && frame.data% == data[3000], 25,);
+    check(stp_send_accept(q,), 26,); stp_send_plain_framed(q, 5,);
+    // The resend, C and D acknowledged: nothing retained.
+    stp_send_plain_outcome(q, 4, 0,); stp_send_plain_outcome(q, 3, 0,); stp_send_plain_outcome(q, 5, 0,);
+    check(stp_send_peek(q, 1200, 1200, frame,) == 0, 27,);
+    check(q.plain_live% == 0 && q.retained_bytes% == 0 && q.sr_plain_messages% == 4 && q.sr_released_unconfirmed% == 0 && stp_send_has_unsent(q,) == 0, 28,);
+    // Lost every time: released unconfirmed after STP_SR_PLAIN_RESENDS resends.
+    fresh(); q.sr_retain% = 1;
+    check(stp_send_submit(q, data[0], 900, 0, 20,), 29,);
+    check(stp_send_peek(q, 1200, 1200, frame,) == 1 && stp_send_accept(q,), 30,); stp_send_plain_framed(q, 1,);
+    stp_send_plain_outcome(q, 1, 1,); n64 seq = 2;
+    dum stp_send_peek(q, 1200, 1200, frame,) == 1 { check(stp_send_accept(q,), 31,); stp_send_plain_framed(q, seq,); stp_send_plain_outcome(q, seq, 1,); seq += 1; }
+    check(seq == 2 + STP_SR_PLAIN_RESENDS && q.plain_live% == 0 && q.retained_bytes% == 0 && q.sr_released_unconfirmed% == 1, 32,);
+    // Identity window: an unseen retained unit (id 10) holds starts at 768 identities past it.
+    retained_unit(1, 4,); q.sr_window% = 1;
+    check(stp_send_submit(q, data[0], 900, 0, 30,), 33,);
+    ids.next% = 10 + STP_SR_ID_WINDOW - 1;
+    check(stp_send_sr_head_blocked(q,) == 0, 34,);
+    ids.next% = 10 + STP_SR_ID_WINDOW;
+    check(stp_send_sr_head_blocked(q,) && stp_send_start(q,) == 0, 35,);
+    // One acknowledged symbol: the receiver holds the identity, the window moves on.
+    stp_send_tag_finalize(q, tags[0], 64, 4, 4, 0,);
+    check(stp_send_sr_head_blocked(q,) == 0 && stp_send_start(q,), 36,);
     print("ok sr_queue_test\n",);
 }

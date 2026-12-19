@@ -506,7 +506,7 @@ prōcēdūra stp_connection_idle_probe_eligible(@Stp_Connection c; -> n1;)
    sī stp_recovery_assessment_unresolved(c.cc.recovery,) || stp_recovery_geometry_guard(c.cc.recovery,) { #refer 0; }
    dum n64 qi=0; qi<c.send.count% {
       @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,);
-      sī q.live_units% || q.pending% || stp_send_has_unsent(q,) { #refer 0; } qi+=1;
+      sī q.live_units% || q.plain_live% || q.pending% || stp_send_has_unsent(q,) { #refer 0; } qi+=1;
    }
    // Retained RX assemblies/consumer leases alone are not new app activity.
    #refer 1;
@@ -947,8 +947,12 @@ prōcēdūra stp_risk_send_within(@Stp_Risk_Send r; n64 now; n64 span_ns; -> f64
    sī stalled && c.sr_mark_ns% { c.sr_stall_ns%=stp_math_add(c.sr_stall_ns%,stp_math_sub(now,c.sr_mark_ns%,),); }
    c.sr_mark_ns%=0; sī stalled { c.sr_mark_ns%=stp_math_max(now,1,); }
    sī c.sr_stall_ns%>=STP_SR_STALL_LIMIT_NS && c.sr_timed_out%==0 { c.sr_timed_out%=1; c.sr_over%=1; }
-   n64 retain=c.sr_enabled% && c.sr_over%==0; n64 held=0;
-   dum n64 qi=0; qi<c.send.count% { @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,); q.sr_retain%=retain; held+=q.retained_bytes%; qi+=1; }
+   n64 retain=c.sr_enabled% && c.sr_over%==0; n64 held=0; n64 floor=0;
+   dum n64 qi=0; qi<c.send.count% { n64 o=stp_send_sr_unseen(stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,),); sī o && (floor==0 || o<floor) { floor=o; } qi+=1; }
+   dum n64 qi=0; qi<c.send.count% {
+      @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,);
+      q.sr_retain%=retain; q.sr_window%=c.sr_timed_out%==0; q.sr_unseen_floor%=floor; held+=q.retained_bytes%; qi+=1;
+   }
    c.sr_peak_bytes%=stp_math_max(c.sr_peak_bytes%,held,);
 }
 // Rust data_active: application data waiting, or data in flight up to the last data packet sent.

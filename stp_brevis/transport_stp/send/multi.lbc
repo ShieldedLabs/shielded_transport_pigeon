@@ -196,13 +196,13 @@ prōcēdūra stp_send_multi_queued_commit(@Stp_Send_Multi m; n64 seq;)
 { dum n64 i = 0; i < m.count% { stp_send_event_accepted(stp_send_at<Stp_Send_Queue,>(m.queues%, i,), kind,); i += 1; } }
 #vulgā prōcēdūra stp_send_multi_received(@Stp_Send_Multi m; n64 latest; n64 seq; n64 now;)
 {
-   dum n64 i=0; i<m.count% { @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,); stp_send_policy_received(p,latest,seq,now,); i+=1; }
+   dum n64 i=0; i<m.count% { @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,); stp_send_policy_received(p,latest,seq,now,); stp_send_plain_outcome(p.q%,seq,0,); i+=1; }
 }
 #vulgā prōcēdūra stp_send_multi_finalized(@Stp_Send_Multi m; n64 latest; n64 seq; n1 lost; n64 now;)
 {
    dum n64 i = 0; i < m.count% {
       @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
-      p.q%.now%=now; stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, seq, lost,); i += 1;
+      p.q%.now%=now; stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, seq, lost,); stp_send_plain_outcome(p.q%, seq, lost,); i += 1;
    }
    stp_send_policy_outcome((@Stp_Send_Policy)m.policies%, seq, lost, now,);
 }
