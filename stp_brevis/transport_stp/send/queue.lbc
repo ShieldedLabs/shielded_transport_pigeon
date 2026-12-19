@@ -73,6 +73,9 @@
    // Plain retention: sources tracked, resends queued, the pending frame is a resend
    // of (index + 1), the last accepted plain frame's source (index + 1) and kind.
    n64 plain_live; n64 plain_track; n64 plain_resend_count; n64 pending_resend; n64 last_plain; n64 last_plain_kind; n64 last_resend; n64 sr_plain_messages; n64 sr_plain_resends; n64 sr_fec_units;
+   // The queue TU as a plaintext payload length (PROTOCOL.md "Queue TU", Rust queue_payload_len):
+   // the size of every application-data datagram this queue frames. 0 until the queue first frames.
+   n64 queue_payload;
 }
 // All arrays/ids live until queue teardown. Immutable source bytes stay live until take_released.
 // Zero-init ids once per connection; share ids between queues only under caller serialization.
@@ -83,7 +86,7 @@
    q.filled% = 0; q.target_us% = 0; q.min_bytes% = 0; q.rate% = 0; q.overhead_ppm% = 0; q.min_block% = STP_MIN_SYMBOL_BYTES;
    q.now% = 0; q.rtt_ns% = 0; q.forget_rtt_ns% = 0; q.p4_gate% = 0; q.p4_gate_resume_ns% = 0; q.p4_gate_last_ns% = 0; q.p4_outage% = 0; q.retained_bytes% = 0; q.retained_leases% = 0; q.unit_len_next% = 0; q.fec% = 0; q.pq% = 0;
    q.packet_class% = 0; q.packet_has_class% = 0; q.pending% = 0; q.pending_len% = 0;
-   q.pending_kind% = 0; q.packet_bytes% = 0; q.scratch_written% = 0; q.ready_clock% = 0; q.no_chop% = 0;
+   q.pending_kind% = 0; q.packet_bytes% = 0; q.scratch_written% = 0; q.ready_clock% = 0; q.no_chop% = 0; q.queue_payload% = 0;
    q.sources% = sources; q.source_count% = count; q.units% = units; q.unit_count% = unit_count; q.ids% = ids;
    q.head% = count; q.tail% = count; q.active% = count; q.unit% = unit_count;
    q.max_bytes% = 0xffff_ffff; q.retained_limit% = 67108864; q.retained_slots% = 4096; q.unit_cap% = 2097152;
@@ -432,6 +435,24 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 { stp_send_reclaim(q,); dum n64 i = 0; i < q.source_count% { @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, i,); sī s.state% == 4 && stp_send_source_release_ready(q,s,) { s.state% = 0; #refer i + 1; } i += 1; } #refer 0; }
 #vulgā prōcēdūra stp_send_begin_packet(@Stp_Send_Queue q;)
 { q.packet_has_class% = 0; q.packet_bytes% = 0; }
+// Rust holds_unit: an admitted FEC unit of this queue still has equations to send (the open
+// unit, or a retained unit with rescue repairs due), so the queue keeps its TU.
+prōcēdūra stp_send_holds_unit(@Stp_Send_Queue q; -> n1;)
+{
+   sī q.unit% < q.unit_count% { @Stp_Send_Unit open = stp_send_at<Stp_Send_Unit,>(q.units%, q.unit%,); sī open.sent% < open.n% { #refer 1; } }
+   dum n64 i = q.unit_live%; i < q.unit_count% {
+      @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, i,);
+      sī u.state% == 4 && u.sent% < u.n% { #refer 1; } i = u.pool_next%;
+   } #refer 0;
+}
+// Rust queue_payload: the queue TU (PROTOCOL.md "Queue TU") as a plaintext payload length, given
+// current, the payload of the connection's effective TU. A decrease clamps at once; a raise is
+// taken only while no admitted unit holds, so the next unit is admitted at the new TU.
+#vulgā prōcēdūra stp_send_queue_payload(@Stp_Send_Queue q; n64 current; -> n64;)
+{
+   sī q.queue_payload% == 0 || q.queue_payload% > current || (q.queue_payload% < current && stp_send_holds_unit(q,) == 0) { q.queue_payload% = current; }
+   #refer q.queue_payload%;
+}
 // ---- Startup retention of plain messages (Rust plain_retained, plain_acked, plain_lost) ----
 #vulgā prius STP_SR_PLAIN_RESENDS = 8;
 // The first send is done: keep the message (one source ref) until it is delivered.

@@ -30,6 +30,7 @@
    // The piece train in flight: its owner policy holds the frame and split; next is the next
    // continuation (1..n), prev the predecessor's sequence number.
    n64 piece_live; n64 piece_owner; n64 piece_first; n64 piece_prev; n64 piece_next; n64 piece_class;
+   n64 piece_len; // plaintext length of every datagram of the train: its queue TU
    n64 piece_trains_sent; n64 piece_trains_abandoned;
    [64]Stp_Send_Piece_Ledger pieces; }
 // Initialize each policy first. All queues share ids and FEC; each owns its
@@ -136,7 +137,7 @@ prōcēdūra piece_find_cont(@Stp_Send_Multi m; n64 seq; -> n64;)
    }
    #refer 0;
 }
-prōcēdūra piece_start(@Stp_Send_Multi m; n64 owner; n64 seq; n64 class; n64 n;)
+prōcēdūra piece_start(@Stp_Send_Multi m; n64 owner; n64 seq; n64 class; n64 n; n64 len;)
 {
    // Ledgers older than the ack window are dropped (Rust fec_prepare_packet); else the oldest.
    n64 slot = 0; n64 oldest = 0xffff_ffff_ffff_ffff;
@@ -149,7 +150,7 @@ prōcēdūra piece_start(@Stp_Send_Multi m; n64 owner; n64 seq; n64 class; n64 n
    }
    @Stp_Send_Piece_Ledger t = m.pieces[slot - 1];
    t.live% = 1; t.first% = seq; t.n% = n; t.first_resolved% = 0; t.resolved% = 0; t.lost% = 0; t.acked% = 0; t.conts% = 0;
-   m.piece_live% = 1; m.piece_owner% = owner; m.piece_first% = seq; m.piece_prev% = seq; m.piece_next% = 1; m.piece_class% = class;
+   m.piece_live% = 1; m.piece_owner% = owner; m.piece_first% = seq; m.piece_prev% = seq; m.piece_next% = 1; m.piece_class% = class; m.piece_len% = len;
    m.piece_trains_sent% += 1;
 }
 // Finalizes the train's tags on the first piece in every policy.
@@ -186,14 +187,16 @@ prōcēdūra piece_fill(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; -> n1;
    @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, m.piece_owner%,);
    n64 start = 0; n64 len = 0; (start, len,) = stp_pq_piece_range(p.piece_split.n%, p.piece_split.len0%, p.piece_split.b%, m.piece_next%,);
    n64 kind = 0; sī seq > m.piece_prev% { kind = stp_pq_continuation_kind(seq - m.piece_prev%,); }
-   sī kind == 0 || 1 + len > payload { piece_abandon(m, seq,); #refer 0; }
+   // Every piece is the train's queue TU; a connection TU below it ends the train.
+   n64 dlen = m.piece_len%;
+   sī kind == 0 || 1 + len > dlen || dlen > payload { piece_abandon(m, seq,); #refer 0; }
    n64 used = stp_pq_continuation_write(p.piece_frame[0], p.piece_split, m.piece_next%, seq - m.piece_prev%, out,);
-   memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,);
+   memoriam_statue([]n8.{.i=out + (@n8)used;.m=dlen - used;},255,);
    n64 slot = piece_find(m, m.piece_first%,);
    sī slot != 0 { @Stp_Send_Piece_Ledger t = m.pieces[slot - 1]; sī t.conts% < 8 { t.cont[t.conts%]% = seq; t.conts% += 1; } }
    m.piece_prev% = seq; m.piece_next% += 1; sī m.piece_next% >= p.piece_split.n% { m.piece_live% = 0; }
    @Stp_Send_Policy first = (@Stp_Send_Policy)m.policies%; first.last_class% = m.piece_class%;
-   m.fair.scheduled[m.piece_owner%]% += payload; m.fair.last_queue% = m.piece_owner%;
+   m.fair.scheduled[m.piece_owner%]% += dlen; m.fair.last_queue% = m.piece_owner%;
    #refer 1;
 }
 #vulgā prōcēdūra stp_send_multi_packet(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; @n64 written; -> n64;)
@@ -202,16 +205,20 @@ prōcēdūra piece_fill(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; -> n1;
    @Stp_Send_Policy first = (@Stp_Send_Policy)m.policies%;
    sī first.duplicate_pending% {
       sī seq != first.duplicate_seq% + 1 || payload < first.duplicate_len% { #refer 2; }
+      // A whole-duplicate copy keeps its original's size (PROTOCOL.md "Queue TU").
       stp_copy(out, first.duplicate%, first.duplicate_len%,); out% = (out% & 15) | 0x20;
-      memoriam_statue([]n8.{.i=out + (@n8)first.duplicate_len%;.m=payload - first.duplicate_len%;},255,);
-      written% = payload; first.last_class% = first.duplicate_class%; first.duplicate_pending% = 0; #refer 1;
+      written% = first.duplicate_len%; first.last_class% = first.duplicate_class%; first.duplicate_pending% = 0; #refer 1;
    }
-   sī m.piece_live% && piece_fill(m, out, payload, seq,) { written% = payload; #refer 1; }
+   sī m.piece_live% && piece_fill(m, out, payload, seq,) { written% = m.piece_len%; #refer 1; }
    stp_send_fair_begin(m.fair, m.queues%, m.count%,);
    n64 duplicate = stp_target_duplicate_now(first.risk, first.cfg, first.q%.now%,); n64 used = 0;
-   dum used + 3 <= payload {
-      n64 pick=m.codec_pending%; sī pick==0 { pick = stp_send_fair_pick(m.fair, m.queues%, m.count%, payload, payload - used,); } sī pick == 0 { #dēsine; } n64 i = pick - 1;
+   // The datagram's plaintext length: the queue TU of its first frame's queue; later frames come
+   // only from queues with that same queue TU (PROTOCOL.md "Queue TU").
+   n64 dlen = payload;
+   dum used + 3 <= dlen {
+      n64 pick=m.codec_pending%; sī pick==0 { pick = stp_send_fair_pick(m.fair, m.queues%, m.count%, payload, dlen, used,); } sī pick == 0 { #dēsine; } n64 i = pick - 1;
       @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
+      sī used == 0 { dlen = stp_send_queue_payload(p.q%, payload,); }
       sī i != 0 { memoriam_duplicā<Stp_Target_Risk_State,>([]Stp_Target_Risk_State.{.i=p.risk;.m=1;},[]Stp_Target_Risk_State.{.i=first.risk;.m=1;},); p.cfg% = first.cfg%; p.exposure% = first.exposure%; }
       // Only a shared connection workspace (no codec pool) lets another queue's
       // encode overwrite this queue's codec tables. A pooled codec lives in its
@@ -220,7 +227,7 @@ prōcēdūra piece_fill(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; -> n1;
       // unit each time two queues took turns.
       sī m.codec_owner% != i && p.codec_pool% == 0 { p.have_codec% = 0; }
       p.seq% = seq; p.q%.no_chop% = duplicate;
-      n64 status = stp_send_policy_fragment(p, out + (@n8)used, payload, payload - used, m.fair.scratch_written,);
+      n64 status = stp_send_policy_fragment(p, out + (@n8)used, dlen, dlen - used, m.fair.scratch_written,);
       // Cached/systematic/control-only visits never transfer transient ownership.
       sī p.codec_touched% {
          m.codec_owner% = i;
@@ -244,20 +251,30 @@ prōcēdūra piece_fill(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; -> n1;
       nisī {
          first.last_class% = p.last_class%; stp_send_fair_record(m.fair, m.queues%, m.count%, i, m.fair.scratch_written%,); used += m.fair.scratch_written%;
          // The first piece is the datagram's only frame; piece datagrams are never duplicated.
-         sī p.piece_started% { p.piece_started% = 0; piece_start(m, i, seq, p.last_class%, p.piece_split.n%,); written% = payload; #refer 1; }
+         sī p.piece_started% { p.piece_started% = 0; piece_start(m, i, seq, p.last_class%, p.piece_split.n%, dlen,); written% = dlen; #refer 1; }
       }
    }
-   sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,); written% = payload;
+   sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=dlen - used;},255,); written% = dlen;
    first.scratch_written% = 0; n64 wholes = 0; n64 fec = 0;
-   dum stp_frame_next(out, payload, first.scratch_written, first.scan,) == 1 {
+   dum stp_frame_next(out, dlen, first.scratch_written, first.scan,) == 1 {
       sī first.scan.kind% == 1 { wholes += 1; } sī first.scan.kind% >= 4 && first.scan.kind% <= 6 { fec = 1; }
    }
    sī duplicate && wholes != 0 && seq >= 0x7fff_ffff_ffff_fffe { first.dup_fallbacks% += 1; }
-   sī duplicate && wholes != 0 && seq < 0x7fff_ffff_ffff_fffe && payload <= first.duplicate_capacity% {
-      out% |= 0x10; stp_copy(first.duplicate%, out, payload,);
-      first.duplicate_seq% = seq; first.duplicate_len% = payload; first.duplicate_class% = first.last_class%; first.duplicate_pending% = 1;
+   sī duplicate && wholes != 0 && seq < 0x7fff_ffff_ffff_fffe && dlen <= first.duplicate_capacity% {
+      out% |= 0x10; stp_copy(first.duplicate%, out, dlen,);
+      first.duplicate_seq% = seq; first.duplicate_len% = dlen; first.duplicate_class% = first.last_class%; first.duplicate_pending% = 1;
       sī fec { dum n64 i = 0; i < m.count% { @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,); stp_send_ptag_duplicate(p.tags%,p.tag_slots%,p.tag_pages, seq,); stp_send_tag_duplicate(p.commit_tag,1,seq,); i += 1; } }
    } #refer 1;
+}
+// Rust take_target_copy: the pending whole-duplicate copy in an outage probe. The copy keeps
+// its original's size; the probe carrying it is padded to payload, the current TU
+// (PROTOCOL.md "Queue TU"). 1 when written, as stp_send_multi_packet.
+#vulgā prōcēdūra stp_send_multi_probe_copy(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; @n64 written; -> n64;)
+{
+   @Stp_Send_Policy first = (@Stp_Send_Policy)m.policies%; sī first.duplicate_pending% == 0 { written% = 0; #refer 2; }
+   n64 status = stp_send_multi_packet(m, out, payload, seq, written,);
+   sī status == 1 && written% < payload { memoriam_statue([]n8.{.i=out + (@n8)written%;.m=payload - written%;},255,); written% = payload; }
+   #refer status;
 }
 prōcēdūra stp_send_multi_queued_commit(@Stp_Send_Multi m; n64 seq;)
 {

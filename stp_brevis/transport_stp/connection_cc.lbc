@@ -76,6 +76,9 @@
     n64 loss_window_start_ns; n64 loss_count; n64 ecn_pending; n64 ecn_seq; n64 ecn_sent_ns;
     StpCongestionPolicy scratch_policy;
     Stp_CC_Evidence fresh; Stp_CC_Evidence shadow; n64 delivery_last_rate; n64 receipt_not_before_ns; n64 delivery_epoch_ns;
+    // The last closed fresh window was backlogged: not app-limited, data-active and outside an outage
+    // throughout (Rust DeliveryGrowth.backlogged). A startup exit anchors on nothing else.
+    n64 delivery_backlogged;
     n64 packets_lost; n64 spurious_losses; n64 rtt_samples; n64 ack_packets; n64 accepted_missing_anchor; n64 accepted_dropped;
     // STP 5.0.0: delay response, regrowth class of the last event, acknowledged capacity.
     Stp_Delay_Response delay; n64 regrowth_class; Stp_Ack_Capacity ack_capacity;
@@ -117,7 +120,7 @@ prōcēdūra stp_connection_cc_evidence_init(@Stp_CC_Evidence e; n64 now; n64 ce
     s.app_limited% = 0; s.app_limit_offset% = 0; s.max_pps% = 0; s.have_max_pps% = 0; s.loss_window_start_ns% = 0; s.loss_count% = 0;
     s.ecn_pending% = 0; s.ecn_seq% = 0; s.ecn_sent_ns% = 0;
     stp_connection_cc_evidence_init(s.fresh, now, 100000000,); stp_connection_cc_evidence_init(s.shadow, now, 100000000,);
-    s.delivery_last_rate% = 100000000; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now;
+    s.delivery_last_rate% = 100000000; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now; s.delivery_backlogged% = 0;
     s.packets_lost% = 0; s.spurious_losses% = 0; s.rtt_samples% = 0; s.ack_packets% = 0; s.accepted_missing_anchor% = 0; s.accepted_dropped% = 0;
     s.app_limited_since_ns% = now; s.probe_failed_count% = 0; s.probe_obsolete% = 0; s.deferred_tu% = 0; s.have_deferred_tu% = 0; s.probe_identity% = 0xffffffffffffffff; s.probe_fresh_until% = 0; s.deferred_sequence% = 0xffffffffffffffff; s.deferred_sent% = 0; s.deferred_fresh_until% = 0;
     s.outage_since_ns% = 0; s.outage_pending_ns% = 0; s.outage_has_pending% = 0; s.outage_next_probe_ns% = 0; s.outage_probe_interval_ns% = 0; s.outage_resume_rate% = 0;
@@ -205,7 +208,7 @@ prōcēdūra stp_connection_cc_startup_sample(@Stp_Connection_CC s; n64 rtt; n64
     // This is the explicit conservative initial allowance, not a bandwidth
     // observation. Subsequent growth must pass ordinary delivery ceilings.
     stp_connection_cc_evidence_init(s.fresh,now,rate,); stp_connection_cc_evidence_init(s.shadow,now,rate,);
-    s.delivery_last_rate%=rate; s.receipt_not_before_ns%=now; s.delivery_epoch_ns%=now; s.app_limited_since_ns%=now;
+    s.delivery_last_rate%=rate; s.receipt_not_before_ns%=now; s.delivery_epoch_ns%=now; s.app_limited_since_ns%=now; s.delivery_backlogged%=0;
 }
 prōcēdūra stp_connection_cc_startup_delivered(@Stp_Connection_CC s; n64 now; n64 bytes;) {
     sī s.startup_done% || s.startup_rtt_ns%==0 { #refer; }
@@ -304,7 +307,8 @@ prōcēdūra stp_connection_cc_cut(@Stp_Connection_CC s; n64 sent; n64 now; n64 
     aliter sī ce == 0 && mode != 82 { discovered = (discovered + stp_math_u64((f64)s.event_rate_upps% * c.rate_rp%,)) / 2; }
     // The accepted cut that exits startup retracts its unobserved allowance.
     // Read the pre-cut flag: subsequent normal-mode cuts use the unchanged curve.
-    sī s.startup_done%==0 { discovered=stp_math_min(discovered,stp_math_max(s.fresh.ceiling_upps%,s.shadow.ceiling_upps%,),); }
+    // Only against backlogged evidence: an idle or app-limited window measured the application.
+    sī s.startup_done%==0 && s.delivery_backlogged% { discovered=stp_math_min(discovered,stp_math_max(s.fresh.ceiling_upps%,s.shadow.ceiling_upps%,),); }
     n1 undo = 0;
     sī ce == 0 {
         // The send rate can stand above what the path delivered: a loss event
@@ -584,7 +588,7 @@ prōcēdūra stp_connection_cc_ack_next(@Stp_Connection_CC s; @Stp_Bitmap_Ack a;
         n64 capped=stp_math_min(s.event_rate_upps%,bootstrap,); s.event_rate_upps%=capped; s.startup_done%=1;
         s.event_time_ns%=now; stp_connection_cc_reset_local_guard(s,now,); s.app_limit_offset%=0; s.loss_count%=0;
         stp_connection_cc_evidence_init(s.fresh,now,capped,); stp_connection_cc_evidence_init(s.shadow,now,capped,);
-        s.delivery_last_rate%=capped; s.receipt_not_before_ns%=now; s.delivery_epoch_ns%=now; s.app_limited_since_ns%=now; s.ecn_pending%=0;
+        s.delivery_last_rate%=capped; s.receipt_not_before_ns%=now; s.delivery_epoch_ns%=now; s.app_limited_since_ns%=now; s.delivery_backlogged%=0; s.ecn_pending%=0;
         // A CE that ends startup regrows like any CE event (marked), with its absolute slope.
         s.regrowth_class%=STP_REGROWTH_MARKED;
         stp_connection_cc_event(s,r,2,s.ecn_seq%,s.ecn_sent_ns%,now,);
@@ -825,7 +829,7 @@ prōcēdūra stp_connection_cc_record_outage_probe(@Stp_Connection_CC s; n64 seq
     // A broken path retires startup permanently. Resume normal CC from
     // the conservative retained rate, never age/reseed through the outage.
     s.startup_ack_ns%=now; s.recovery.next_probe%=stp_math_add(now,STP_RECOVERY_PERIOD,);
-    s.event_rate_upps% = anchor; s.event_time_ns% = now; stp_connection_cc_reset_local_guard(s, now,); stp_connection_cc_evidence_init(s.fresh, now, anchor,); stp_connection_cc_evidence_init(s.shadow, now, anchor,); s.delivery_last_rate% = anchor; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now; s.app_limited_since_ns% = now; s.startup_done% = 1;
+    s.event_rate_upps% = anchor; s.event_time_ns% = now; stp_connection_cc_reset_local_guard(s, now,); stp_connection_cc_evidence_init(s.fresh, now, anchor,); stp_connection_cc_evidence_init(s.shadow, now, anchor,); s.delivery_last_rate% = anchor; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now; s.app_limited_since_ns% = now; s.delivery_backlogged% = 0; s.startup_done% = 1;
     dum n64 i = 0; i < 16 { s.ack_arrivals[i]% = 0; i += 1; } s.ack_pace_estimate% = 0; s.loss_count% = 0; s.loss_window_start_ns% = now; s.app_limit_offset% = 0; stp_delay_resume_outage(s.delay, now,); s.probe_failed_count% = 0; #refer paused;
 }
 // Exact parked_send_deadline from the pinned service loop. The general
@@ -846,12 +850,13 @@ prōcēdūra stp_connection_cc_delivered_upps(@Stp_Connection_CC s; -> n64;) {
 // The delivery evidence starts over at rate (DeliveryGrowth::new).
 #vulgā prōcēdūra stp_connection_cc_delivery_restart(@Stp_Connection_CC s; n64 now; n64 rate;) {
     stp_connection_cc_evidence_init(s.fresh, now, rate,); stp_connection_cc_evidence_init(s.shadow, now, rate,);
-    s.delivery_last_rate% = rate; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now; s.app_limited_since_ns% = now;
+    s.delivery_last_rate% = rate; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now; s.app_limited_since_ns% = now; s.delivery_backlogged% = 0;
 }
 // Startup ends with the queue above B: the anchor is the delivered rate plus a
-// quarter, at most the startup rate.
+// quarter, at most the startup rate. Without backlogged delivery evidence the
+// anchor is the startup rate reached (Rust end_startup_at_delivery).
 prōcēdūra stp_connection_cc_end_startup_at_delivery(@Stp_Connection_CC s; n64 now;) {
-    n64 delivered = stp_connection_cc_delivered_upps(s,);
+    n64 delivered = 0xffffffffffffffff; sī s.delivery_backlogged% { delivered = stp_connection_cc_delivered_upps(s,); }
     n64 anchor = stp_math_min(stp_math_mul(delivered, STP_DELAY_STARTUP_EXIT_ANCHOR_PCT,) / 100, stp_connection_cc_startup_rate(s, s.startup_progress_ns%,),);
     s.event_rate_upps% = stp_math_max(stp_cc_local_rate_limit(anchor, s.max_pps%, s.have_max_pps%,), 1,);
     s.event_time_ns% = now; stp_connection_cc_reset_local_guard(s, now,);
@@ -931,10 +936,12 @@ prōcēdūra stp_connection_cc_end_startup_at_delivery(@Stp_Connection_CC s; n64
         stp_delay_probe_pass(d, now, rtt * 100000, ack_pace_ns, steady, outage, s.packets_in_flight%, probe_cap,);
         n1 over = rtt > bound;
         sī over && outage == 0 && d.regime% != STP_DELAY_COMPETE { d.binding_ns% = now; }
-        sī over == 0 || outage || d.probe% != STP_DELAY_PROBE_IDLE { d.over_since_ns% = 0; }
+        // Only a backlogged sender builds a queue: the time over B counts while data waits to be sent.
+        sī over == 0 || outage || d.probe% != STP_DELAY_PROBE_IDLE || s.app_limited% { d.over_since_ns% = 0; }
         aliter sī d.over_since_ns% == 0 { d.over_since_ns% = now; }
         n1 sustained = d.over_since_ns% != 0 && stp_math_sub(now, d.over_since_ns%,) >= stp_math_max(bound * 100000, STP_DELAY_STARTUP_EXIT_MIN_NS,);
-        sī sustained && s.startup_done% == 0 && outage == 0 { stp_connection_cc_end_startup_at_delivery(s, now,); }
+        // Until a backlogged delivery window has closed there is no rate to anchor on: startup continues.
+        sī sustained && s.startup_done% == 0 && outage == 0 && s.delivery_backlogged% { stp_connection_cc_end_startup_at_delivery(s, now,); }
     }
     n1 compete = d.regime% == STP_DELAY_COMPETE;
     n64 flight_rtt = rtt; sī have_bound && compete == 0 { flight_rtt = stp_math_min(rtt, bound,); }
