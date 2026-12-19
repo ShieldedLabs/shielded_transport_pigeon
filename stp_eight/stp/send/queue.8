@@ -1116,6 +1116,12 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
         stp_send_window_start((q).ids, false)
     }
     var len uint64 = stp_send_unit_len(((s).len - (s).offset), cap)
+    if (q).pq != 0 {
+        // Rust segment_geometry: a PQ unit is C bytes (the last one the rest), at the
+        // unit_offset / C the wire carries, and a segmented message's S is that of C.
+        len = (s).len - (s).offset
+        if len > FEC_PQ_UNIT_CAP { len = FEC_PQ_UNIT_CAP }
+    }
     var width uint64 = (payload - (21).(uint64))
     if ((s).segmented != 0) {
         width = (payload - (37).(uint64))
@@ -1130,6 +1136,7 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
         var header uint64 = 20
         if (s).segmented != 0 { header = 29 }
         width = stp_send_pq_symbol(len, payload, header)
+        if (s).segmented != 0 { width = stp_send_pq_symbol(FEC_PQ_UNIT_CAP, payload, header) }
         if width == 0 && (s).segmented != 0 && len < (s).len - (s).offset {
             return false
         }

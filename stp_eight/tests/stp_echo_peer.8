@@ -27,6 +27,7 @@ type Node struct {
     hash [64]uint8
     connected bool
     disconnected bool
+    reason uint64
     failed bool
     echo bool
     received uint64
@@ -136,7 +137,7 @@ type Node struct {
                 check(e.data)
             }
         }
-        if e.kind == stp.STP_EVENT_DISCONNECTED { n.disconnected = true }
+        if e.kind == stp.STP_EVENT_DISCONNECTED { n.disconnected = true; n.reason = e.reason }
         if e.kind == stp.STP_EVENT_CONNECT_FAILED { n.failed = true }
         stp.stp_free_event(e)
         e = stp.stp_next_event(n.ctx)
@@ -263,7 +264,7 @@ func main(args []string) void {
         stp.stp_free(node.ctx, message.data)
         for !echo_ok {
             if echo_bad { fmt.Println("FAIL echo mismatch message {}", i); os.Exit(1) }
-            if node.disconnected { fmt.Println("FAIL disconnected"); os.Exit(1) }
+            if node.disconnected { fmt.Println("FAIL disconnected reason {}", node.reason); os.Exit(1) }
             if stp.stp_now() > deadline { fmt.Println("FAIL timeout after {} messages", i); os.Exit(1) }
             step(*node)
         }

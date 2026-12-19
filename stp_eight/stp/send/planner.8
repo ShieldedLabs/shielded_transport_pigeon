@@ -106,6 +106,8 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
     if (q).pq != 0 { cap = FEC_PQ_UNIT_CAP }
     (q).unit_cap = cap
     var len uint64 = stp_send_unit_len(((s).len - (s).offset), cap)
+    // PQ units are C-aligned (the wire carries unit_offset / C): C bytes, then the rest.
+    if (q).pq != 0 { len = stp_math_min((s).len - (s).offset, FEC_PQ_UNIT_CAP) }
     width = stp_math_min((payload - (21).(uint64)), (16383).(uint64))
     if (((s).segmented != 0) || ((s).len > cap)) {
         width = stp_math_min((payload - (37).(uint64)), stp_math_max((len - (1).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64)))
