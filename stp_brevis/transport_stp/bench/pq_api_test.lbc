@@ -12,7 +12,7 @@
 //   5. B self-migrates (interval 2 s): both ends see REPLACED + Connected with a
 //      new hash; message each way.
 // Ports 42201-42203; A binds port 0. Build and run (from the repository root; --ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/pq_api_test.lbc" /tmp/pq_api_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/pq_api_test.lbc" /tmp/pq_api_test -r --ai --target_linux_nolibc
 //   systemd-run --user --scope -q -p MemoryMax=2G timeout 300 /tmp/pq_api_test   prints "ok pq_api_test"
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = pq_api_test_main; }
 #invocā "../../fulcra/print.lbc"
@@ -131,7 +131,7 @@ prōcēdūra p3_failed(-> n1;) { #refer sides[3].failed%==1 || sides[3].connecte
 
    // B's first packet confirmed the association: A stops the remaining
    // ServerHello copies (copy 3 alone would last 26 x 44.8 ms). Pump past the
-   // whole unstopped flight and check A sent at most ~one copy plus the
+   // whole unstopped flight and check A sent at most <tilde>one copy plus the
    // KeyFetch answer, not all three copies (Rust stops at confirmation).
    t0%=clock(); pump_until(settled,5,"phase 1 settle",);
    []n64 k=campō_adlocā<n64,>(8,); memoriam_statue(k,0,); stp_pq_stats(a,k.i,);

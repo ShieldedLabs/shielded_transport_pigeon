@@ -37,7 +37,7 @@
 // A server sized for many peers queues up to one hello per peer slot, at most
 // Rust's HELLO_BACKLOG (1024): a burst of visitors arriving together (200 at
 // once overflowed 8 x 16) is answered in one pass instead of after the
-// clients' hello retransmission. Memory stays bounded (~430 KiB at 1024).
+// clients' hello retransmission. Memory stays bounded (about 430 KiB at 1024).
 #vulgā prius STP_RX_BACKLOG_MAX = 1024;
 #vulgā prius STP_RX_BACKLOG_BYTES = 359;
 #vulgā plexus Stp_Rx_Backlog { Stp_Udp_Packet packet; n64 serial; [359]n8 payload; }

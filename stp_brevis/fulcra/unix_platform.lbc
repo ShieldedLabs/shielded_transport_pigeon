@@ -1,11 +1,11 @@
 
 // ============================================================================
-// unix_platform.lbc — the merged unix runtime: arm64 macOS + x86-64 Linux.
+// unix_platform.lbc - the merged unix runtime: arm64 macOS + x86-64 Linux.
 // Replaces linux_platform2.lbc and mac_platform.lbc. Public API is unix_-prefixed
 // (unix_syscall_*, unix_read_entire_file, unix_spmd_*, ...); remaining mac_* names
 // are Darwin-only framework bridges (objc / IOSurface / AudioQueue / IOHID / TIS).
-// The branch discriminator is the omnipresent TARGET_CPU_* — the TARGET_OS_*
-// option only reaches the top particle — and in this repo arm64 unix = macOS,
+// The branch discriminator is the omnipresent TARGET_CPU_* - the TARGET_OS_*
+// option only reaches the top particle - and in this repo arm64 unix = macOS,
 // amd64 unix = Linux (TARGET_OS_LINUX_NOLIBC selects the freestanding entry).
 // ============================================================================
 
@@ -87,7 +87,7 @@ prōcēdūra clāra_ā_utf8_long([]n8 utf8; -> n8; n64;) /* (clear char, number 
     // 4-byte sequences and stray continuation bytes (a caller stepping byte-wise
     // through an unknown char lands here mid-sequence) can never match the table,
     // but used to leave utf8.m = THE WHOLE REMAINING BUFFER, making the packing
-    // loop below O(file tail) per stray byte — measured ~3% of a full compile.
+    // loop below O(file tail) per stray byte - measured about 3% of a full compile.
     // No table entry is 4 bytes, so clamping to 4 preserves the (0,0) result.
     aliter sī utf8.m > 4 { utf8.m = 4; }
 
@@ -151,9 +151,9 @@ prōcēdūra print_natural_hex_number_to_callback(n64 number; @prōc([]n8;) call
     callback(buf[char_count:],);
 }
 
-// Is `name` present in the environment block, with any value (or none)? The env array is
+// Is 'name' present in the environment block, with any value (or none)? The env array is
 // the NULL-terminated run of pointers just past argv's own NULL slot, so it starts at
-// argv[argc+1] — the same place both branches' entry code finds it.
+// argv[argc+1] - the same place both branches' entry code finds it.
 prōcēdūra env_flag_present(@@n8 argv; n64 argc; []n8 name; -> n64;)
 {
     []@n8 ev; ev.i = argv; ev.m = (n64)-1;
@@ -170,7 +170,7 @@ prōcēdūra env_flag_present(@@n8 argv; n64 argc; []n8 name; -> n64;)
 
 // BREVIS_NO_TRAP_HANDLER in the environment: skip installing abort_proc, so every trap
 // falls straight through to the OS/debugger with nothing having touched it first. Read
-// once by the main thread before any lane exists, then read-only — a lane consults it in
+// once by the main thread before any lane exists, then read-only - a lane consults it in
 // __brevis_entrypoint_lane rather than re-walking the environment.
 variābilis n64 no_trap_handler;
 
@@ -270,7 +270,7 @@ prōcēdūra unix_mutex_lock_with_optional_try(@Sera m; n64 spin_femtoseconds; n
 #sī (TARGET_CPU_ARM64)
 
 // ============================================================================
-// arm64 macOS branch — the native Darwin runtime (Linux branch follows the #nisī).
+// arm64 macOS branch - the native Darwin runtime (Linux branch follows the #nisī).
 // circum lives in x28 (not TLS); syscalls go through svc #0x80 (BSD class 2,
 // number = 0x2000000 | n, in x16). Entry is _main (LC_MAIN, via dyld+libSystem).
 // Stubs conservatively save x1..x15 around svc (the LB-preserved contract slots
@@ -671,10 +671,10 @@ prōcēdūra __brevis_entrypoint()
     // the preamble's super/sub-actor accessors work. The scratch situla is
     // MAP_NORESERVE-style lazy anon memory on Darwin (pages back on touch), so the big
     // per-actor arenas cost only address space until used. Every actor's trap fields
-    // (defectū_circumstantia / prōcēdūra_defectuī) start 0 — a program installs its own.
+    // (defectū_circumstantia / prōcēdūra_defectuī) start 0 - a program installs its own.
     n32 hart_count = (n32)unix_get_physical_core_count();
 
-    // BREVIS_NO_SPMD in the environment collapses the fleet to a single lane — the same
+    // BREVIS_NO_SPMD in the environment collapses the fleet to a single lane - the same
     // shape a one-hart Serenum boot has, and the way to run any Brevis program (the
     // compiler included) single-threaded for debugging. A program never branches on
     // fleet-or-no-fleet: a fleet always exists, it just sometimes has one lane. dyld's
@@ -732,7 +732,7 @@ prōcēdūra __brevis_entrypoint()
             a.local_actor_index% = (n32)i - 1;
             a.sub_actor_count% = 0;
             // On mac the pthread allocates (and guard-pages) its own thread stack, which
-            // is NOT the linux actōris_memoria region — so leave actōris_memoria 0, or the
+            // is NOT the linux actōris_memoria region - so leave actōris_memoria 0, or the
             // debug stack guard would compare the pthread sp against an unrelated floor and
             // trap spuriously. Lanes thus run without the overflow guard (like the main
             // thread); the pthread guard page still catches a genuine overflow as SIGSEGV.
@@ -784,7 +784,7 @@ prōcēdūra __brevis_entrypoint()
 #vulgā prōcēdūra print_stacktrace() { blocking_write_to_console("(stack trace unavailable on mac)\n",); }
 
 // ============================================================================
-// Trap runtime (Darwin/arm64) — the BSD-signal analogue of the Linux branch's
+// Trap runtime (Darwin/arm64) - the BSD-signal analogue of the Linux branch's
 // __trap_entry path. Darwin's native signal delivery (sigaction + a trampoline
 // + sigreturn on a per-thread altstack, editing the ucontext in place) is the
 // DIRECT equivalent of linux's rt_sigaction path, and the one that preserves the
@@ -802,8 +802,8 @@ prōcēdūra __brevis_entrypoint()
 //   -1 null  -2 bounds-excl  -3 bounds-incl  -4 n1  -5 assert  -6 dīrue
 //   -7 stack-ovf ;  2 illegal (SIGILL/SIGFPE)  3 foreign breakpoint
 //   4/6 load/store misaligned (SIGBUS)  12/13/15 instr/load/store page fault.
-// A deliberate check arrives as `brk #N` (N = the cause magnitude) from an
-// __ns_abort_* stub reached by `bl`, so x30 (lr) is the site's continue point
+// A deliberate check arrives as 'brk #N' (N = the cause magnitude) from an
+// __ns_abort_* stub reached by 'bl', so x30 (lr) is the site's continue point
 // and x0/x1 hold the staged operands. The n1 result is yes_resume_execution:
 // 1 -> sigreturn resumes at the (edited) frame; 0 -> reset the signal to SIG_DFL
 // and re-fire so the process dies at the true site (core dump / debugger see it).
@@ -843,14 +843,14 @@ prōcēdūra __brevis_entrypoint()
 // Every thread runs this before program_start, so a program calling it again just
 // gets its existing handler back rather than a second megabyte of trap stack. A
 // program wanting a handler of its own writes the two circum fields directly
-// (see spmd_experiment) — that overwrites this one, which is the point.
+// (see spmd_experiment) - that overwrites this one, which is the point.
 #vulgā prōcēdūra unix_install_default_trap_handler()
 {
     sī circum.prōcēdūra_defectuī% { #refer; }
     @Circumstantia d = situlā_adlocā<Circumstantia,>(circum.situla_data%, 1,).i;
     []n64 dz; dz.i = (@n64)d; dz.m = quot_octētī(Circumstantia) / 8;
     dum n64 z = 0; z < dz.m { dz[z]% = 0; z += 1; }
-    // The trap stack is written before it is read, so skip the 1 MiB of zeroing —
+    // The trap stack is written before it is read, so skip the 1 MiB of zeroing -
     // it now runs on every lane of every program, not just the ones that opted in.
     d.actōris_memoria% = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, 1024*1024,);
     d.situla_data% = circum.situla_data%;
@@ -934,7 +934,7 @@ prōcēdūra __brevis_entrypoint()
 
 // ---- _lb_sigaltstack: mmap a 64 KiB region and register it as this thread's
 //      signal altstack. stack_t { ss_sp@0; ss_size@8; ss_flags(int)@16 }. Clobbers
-//      x0..x5, x9, x10, x16; preserves x30 (no inner bl), so it is `bl`-callable. ----
+//      x0..x5, x9, x10, x16; preserves x30 (no inner bl), so it is 'bl'-callable. ----
 _lb_sigaltstack:
     sub sp, sp, #48
     mov x0, #0
@@ -1101,7 +1101,7 @@ _lb_trap_entry:
 ***
 
 
-// ---- file IO + host driver procs (unix_* API; basic.lbc·s hosted path uses these) ----
+// ---- file IO + host driver procs (unix_* API; basic.lbc.s hosted path uses these) ----
 #vulgā prōcēdūra unix_read_entire_file([]n8 clear_path; -> []n8; n64;)
 {
     #situla trānsitōria: temp_sit;
@@ -1166,8 +1166,8 @@ _lb_trap_entry:
     unix_syscall_close(fd,);
 }
 
-// NB: the path must be converted clear→UTF-8 (like unix_write_entire_file), not copied
-// raw — a raw copy hands the kernel clear-encoded bytes and the syscall silently misses.
+// NB: the path must be converted clear->UTF-8 (like unix_write_entire_file), not copied
+// raw - a raw copy hands the kernel clear-encoded bytes and the syscall silently misses.
 #vulgā prōcēdūra unix_unlink([]n8 clear_path; -> s64;)
 {
     #situla trānsitōria: sit;
@@ -1275,14 +1275,14 @@ _lb_trap_entry:
     ret
 ***
 
-// system(3)-equivalent: fork, exec `/bin/sh -c <command>`, wait, return the child's
+// system(3)-equivalent: fork, exec '/bin/sh -c <command>', wait, return the child's
 // exit status (0 = success). Used by amd_finish_build's --target_mac driver to run
-// `as`+`ld`. Mirrors the amd64/linux unix_system contract.
+// 'as'+'ld'. Mirrors the amd64/linux unix_system contract.
 //
 // The conversions are inlined rather than factored into a helper on purpose: returning a
 // []n8 sub-slice from a small leaf proc miscompiles on the arm64 backend (the caller gets
 // the right .m but a stale .i), so we build every C string in-place. execve also wants
-// NUL-terminated UTF-8 — constant paths are written as raw ASCII, and the clear-encoded
+// NUL-terminated UTF-8 - constant paths are written as raw ASCII, and the clear-encoded
 // command is converted codepoint-by-codepoint (cf. unix_write_entire_file).
 #vulgā prōcēdūra unix_system([]n8 command; -> s64;)
 {
@@ -1322,14 +1322,14 @@ _lb_trap_entry:
     sī pid == 0
     {
         unix_syscall_execve(sh_path.i, argv.i, envp,);
-        unix_exit(127,);   // execve returned → it failed; leave with 127 like a shell
+        unix_exit(127,);   // execve returned -> it failed; leave with 127 like a shell
     }
 
     []s64 st = situlā_adlocā<s64,>(circum.situla_data%, 1,);
     st[0]% = 0;
     unix_syscall_wait4(pid, st.i, 0, (@n8)0,);
     s64 status = st[0]%;
-    // WIFEXITED: the low 7 bits are the terminating signal (0 → normal exit, code in
+    // WIFEXITED: the low 7 bits are the terminating signal (0 -> normal exit, code in
     // bits 8..15). A signalled child yields a nonzero status, which reads as failure.
     sī (status & 0x7f) == 0 { #refer (status >> 8) & 0xff; }
     #refer status;
@@ -1390,32 +1390,32 @@ _lb_trap_entry:
 }
 
 // ============================================================================
-// mac GUI bridge — the primitives unix_future_gui.lbc builds its native
+// mac GUI bridge - the primitives unix_future_gui.lbc builds its native
 // window + zero-copy IOSurface renderer on. These adapt the Lingua Brevis arm64
 // convention (args x0..x7, return x0, circum pinned in x28) to the AAPCS64 C ABI
 // and reference libSystem/objc/CoreFoundation/IOSurface/AppKit symbols.
 //
-// Each C-call stub mirrors the syscall-stub frame but ALSO saves x29/x30 (a `bl`
-// clobbers the link register) and calls `bl _sym` instead of `svc`. We preserve
+// Each C-call stub mirrors the syscall-stub frame but ALSO saves x29/x30 (a 'bl'
+// clobbers the link register) and calls 'bl _sym' instead of 'svc'. We preserve
 // the LB contract registers a C call clobbers (x1..x15); x16/x17/x29 are LB
 // scratch and x19..x28 are AAPCS64 callee-saved (so circum in x28 survives for
 // free). The result lands in x0 = LB return slot 0. Args pass straight through:
 // LB arg_i == C arg register x_i for the first eight arguments.
 //
-// Frameworks are pulled in by `mac_gui_link` below via Mach-O `.linker_option`
-// load commands (LC_LINKER_OPTION) that Apple `ld` auto-resolves — no change to
-// the stock `-lSystem -syslibroot` link line is needed. Because that proc (and
+// Frameworks are pulled in by 'mac_gui_link' below via Mach-O '.linker_option'
+// load commands (LC_LINKER_OPTION) that Apple 'ld' auto-resolves - no change to
+// the stock '-lSystem -syslibroot' link line is needed. Because that proc (and
 // these stubs) are only reachable from a GUI program, a normal clb build dead-
 // strips them and keeps zero framework dependencies.
 // ============================================================================
 
 // Emit the framework link directives AND force AppKit/QuartzCore to actually load.
-// A `.linker_option -framework` is dead-stripped unless a real symbol from the
+// A '.linker_option -framework' is dead-stripped unless a real symbol from the
 // framework is referenced; our AppKit/Foundation/QuartzCore use is entirely via
 // the objc runtime (string lookups), which is NOT such a reference. So we touch
-// two `$`-free data symbols — _NSApp (AppKit) and _CACurrentMediaTime (QuartzCore,
-// which drags Foundation in too) — via the GOT. (We cannot name the tidy
-// _OBJC_CLASS_$_… symbols: `$` has no clear codepoint and is dropped from the
+// two '<dollar>'-free data symbols - _NSApp (AppKit) and _CACurrentMediaTime (QuartzCore,
+// which drags Foundation in too) - via the GOT. (We cannot name the tidy
+// _OBJC_CLASS_<dollar>_... symbols: '<dollar>' has no clear codepoint and is dropped from the
 // emitted asm.) IOSurface/CoreFoundation/CoreGraphics link via their used C
 // symbols already; the extra directives here are harmless. Scratch x16/x17 keep
 // the loads off the LB contract registers. Called once from present_open (mac).
@@ -1438,7 +1438,7 @@ _lb_trap_entry:
 // Convert a clear-encoded LB string to a NUL-terminated UTF-8 (= ASCII for the
 // class/selector names we use) buffer in the arena, and return its pointer. Every
 // character we need (letters, ':', ' ', '.', digits) has a clear codepoint, so a
-// straight clear→UTF-8 pass yields the ASCII the objc runtime expects.
+// straight clear->UTF-8 pass yields the ASCII the objc runtime expects.
 #vulgā prōcēdūra mac_cstr([]n8 clear; -> @n8;)
 {
     []n8 dest = situlā_adlocā<n8,>(circum.situla_data%, clear.m*4 + 1,);
@@ -1537,7 +1537,7 @@ _lb_trap_entry:
 ***
 
 // id objc_msgSend(id recv, SEL sel, NSRect{0,0,w,h}, style, backing, defer).
-// initWithContentRect: takes an NSRect (4 doubles, an HFA → d0..d3) plus three
+// initWithContentRect: takes an NSRect (4 doubles, an HFA -> d0..d3) plus three
 // integers. We synthesise the rect from integer w,h with scvtf and shuffle the
 // trailing integer args into x2/x3/x4.
 #vulgā prōcēdūra compīlāta mac_msg_rect(n64 recv; n64 sel; n64 w; n64 h; n64 style; n64 backing; n64 defer; -> n64;)
@@ -1573,7 +1573,7 @@ _lb_trap_entry:
     ret
 ***
 
-// [layer setContentsRect:{0, 0, win_w/side, win_h/side}] — display only the valid
+// [layer setContentsRect:{0, 0, win_w/side, win_h/side}] - display only the valid
 // window-sized top-left sub-rect of the square side*side buffer (the rest of the
 // surface is unrendered). Without this CoreAnimation stretches the WHOLE square
 // surface to fill the window, so the unrendered remainder bleeds in once the
@@ -1835,7 +1835,7 @@ _lb_trap_entry:
     ret
 ***
 
-// Boolean IOSurfaceIsInUse(IOSurfaceRef) — the PresentIdleNotify analogue.
+// Boolean IOSurfaceIsInUse(IOSurfaceRef) - the PresentIdleNotify analogue.
 #vulgā prōcēdūra compīlāta mac_iosurface_in_use(n64 surf; -> n64;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -1947,7 +1947,7 @@ _lb_trap_entry:
     ret
 ***
 
-// femtoseconds → nanosleep (the mac side of unix_sleep_femtoseconds). A 64-bit
+// femtoseconds -> nanosleep (the mac side of unix_sleep_femtoseconds). A 64-bit
 // femtosecond count covers any GUI-scale sleep (1 ms = 1e12 fs).
 #vulgā prōcēdūra mac_sleep_femtoseconds(n64 fs;)
 {
@@ -1957,10 +1957,10 @@ _lb_trap_entry:
 
 // ---- CVDisplayLink render driver -------------------------------------------
 // A CVDisplayLink fires a C callback exactly once per physical display refresh,
-// on a dedicated high-priority thread — so we get EXACTLY one render event per
+// on a dedicated high-priority thread - so we get EXACTLY one render event per
 // real frame, and it keeps firing during the modal resize loop (its thread is
 // independent of the main run loop). Because CoreVideo calls the callback with an
-// arbitrary x28 — but LB pins `circum` in x28 — the trampoline reloads a saved
+// arbitrary x28 - but LB pins 'circum' in x28 - the trampoline reloads a saved
 // circum before entering LB. The callback's first argument (the link, x0) is
 // passed straight through as the LB tick's first argument, so the tick can query
 // this frame's exact refresh period.
@@ -1997,7 +1997,7 @@ _lb_render_trampoline:
     adrp x9, _g_render_fp@PAGE
     add x9, x9, _g_render_fp@PAGEOFF
     ldr x9, [x9]
-    blr x9                 // present_render_tick(link)  — x0 already holds the link
+    blr x9                 // present_render_tick(link)  - x0 already holds the link
     mov x0, #0             // kCVReturnSuccess
     ldr x28, [sp, #16]
     ldp x29, x30, [sp], #32
@@ -2117,7 +2117,7 @@ _lb_render_trampoline:
     ret
 ***
 
-// CVDisplayLinkSetCurrentCGDisplay(link, displayID) — retarget the link to the
+// CVDisplayLinkSetCurrentCGDisplay(link, displayID) - retarget the link to the
 // display the window is currently on, so its cadence + period follow the monitor.
 #vulgā prōcēdūra compīlāta mac_cvdisplaylink_set_display(n64 link; n64 display_id;)
 ***
@@ -2145,7 +2145,7 @@ _lb_render_trampoline:
     ret
 ***
 
-// CVDisplayLinkGetActualOutputVideoRefreshPeriod(link) × 1e15 = femtoseconds per
+// CVDisplayLinkGetActualOutputVideoRefreshPeriod(link) x 1e15 = femtoseconds per
 // frame on the link's CURRENT display. Returns 0 until the link has measured its
 // timing (the caller keeps the last good value).
 #vulgā prōcēdūra compīlāta mac_cvdisplaylink_period_fs(n64 link; -> n64;)
@@ -2166,7 +2166,7 @@ _lb_render_trampoline:
     movk x9, #0x8D7E, lsl #32
     movk x9, #0x0003, lsl #48
     scvtf d1, x9
-    fmul d0, d0, d1                  // period × 1e15
+    fmul d0, d0, d1                  // period x 1e15
     fcvtzs x0, d0                     // femtoseconds
     ldp x1, x2, [sp]
     ldp x3, x4, [sp, #16]
@@ -2181,12 +2181,12 @@ _lb_render_trampoline:
     ret
 ***
 
-// The NOMINAL refresh period in femtoseconds — an exact rational for the display's mode,
-// constant frame to frame (the ACTUAL variant above jitters ±a few µs of measurement
+// The NOMINAL refresh period in femtoseconds - an exact rational for the display's mode,
+// constant frame to frame (the ACTUAL variant above jitters +/-a few us of measurement
 // noise). CVDisplayLinkGetNominalOutputVideoRefreshPeriod returns a CVTime by value:
 // { int64 timeValue; int32 timeScale; int32 flags } = 16 bytes, so x0 = timeValue and
-// x1 = (flags<<32)|timeScale. period_seconds = timeValue / timeScale; ×1e15 for fs. Zero
-// if the mode has no nominal rate (flags kCVTimeIsIndefinite) — caller keeps its last value.
+// x1 = (flags<<32)|timeScale. period_seconds = timeValue / timeScale; x1e15 for fs. Zero
+// if the mode has no nominal rate (flags kCVTimeIsIndefinite) - caller keeps its last value.
 #vulgā prōcēdūra compīlāta mac_cvdisplaylink_nominal_period_fs(n64 link; -> n64;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -2210,7 +2210,7 @@ _lb_render_trampoline:
     movk x9, #0x8D7E, lsl #32
     movk x9, #0x0003, lsl #48
     scvtf d1, x9
-    fmul d0, d0, d1                  // period × 1e15
+    fmul d0, d0, d1                  // period x 1e15
     fcvtzu x0, d0                    // femtoseconds
     b 2f
 1:
@@ -2234,7 +2234,7 @@ _lb_render_trampoline:
 // fp arguments: d0/d1 are loaded from the raw bit patterns in f0/f1. arm64
 // passes integer and fp args in separate register files, so a/b slide into
 // x2/x3 as usual regardless of where the fp formals sit in the selector. A
-// `float` formal reads s0 = the LOW 32 bits of d0, so pass float bits in f0's
+// 'float' formal reads s0 = the LOW 32 bits of d0, so pass float bits in f0's
 // low word. Used by the CoreHaptics rumble path (times, durations, intensity).
 #vulgā prōcēdūra compīlāta mac_msg_ff(n64 recv; n64 sel; n64 a; n64 b; n64 f0; n64 f1; -> n64;)
 ***
@@ -2266,8 +2266,8 @@ _lb_render_trampoline:
 
 // ---- GameController / CoreHaptics extern constants -------------------------
 // These frameworks are reached only through the objc runtime (objc_getClass),
-// which creates no link-time symbol reference — so each getter both fetches an
-// extern `NSString *const` the rumble path needs anyway AND carries its
+// which creates no link-time symbol reference - so each getter both fetches an
+// extern 'NSString *const' the rumble path needs anyway AND carries its
 // framework's .linker_option, twinning the mac_gui_force_link trick. The GOT
 // slot holds &constant; one more load yields the NSString itself.
 #vulgā prōcēdūra compīlāta mac_gc_locality_default(-> n64;)
@@ -2300,7 +2300,7 @@ _lb_render_trampoline:
     ret
 ***
 
-// The ieee-double bit pattern of an integer — for the mac_msg_ff bridges,
+// The ieee-double bit pattern of an integer - for the mac_msg_ff bridges,
 // whose fp arguments travel as raw bit patterns (LB has no float type).
 #vulgā prōcēdūra compīlāta mac_double_bits(s64 v; -> n64;)
 ***
@@ -2309,7 +2309,7 @@ _lb_render_trampoline:
     ret
 ***
 
-// double(num)/double(den) as a bit pattern — fractional constants (e.g. 25 ms
+// double(num)/double(den) as a bit pattern - fractional constants (e.g. 25 ms
 // = ratio(25, 1000)) without float syntax on the LB side.
 #vulgā prōcēdūra compīlāta mac_double_ratio_bits(s64 num; s64 den; -> n64;)
 ***
@@ -2320,7 +2320,7 @@ _lb_render_trampoline:
     ret
 ***
 
-// a × b on double bit patterns.
+// a x b on double bit patterns.
 #vulgā prōcēdūra compīlāta mac_double_mul_bits(n64 a; n64 b; -> n64;)
 ***
     fmov d0, x0
@@ -2418,7 +2418,7 @@ _lb_render_trampoline:
     ret
 ***
 
-// OSStatus AudioQueueAllocateBuffer(aq, bytes, &buf) — buf written through out_buf.
+// OSStatus AudioQueueAllocateBuffer(aq, bytes, &buf) - buf written through out_buf.
 #vulgā prōcēdūra compīlāta mac_aq_alloc_buffer(n64 aq; n64 bytes; @n8 out_buf; -> n64;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -2507,12 +2507,12 @@ _lb_render_trampoline:
 
 // ---- AudioQueue C callbacks (pure asm, NO circum) --------------------------
 // Both callbacks fire on AudioToolbox's internal threads, where x28 is not ours
-// and no Circumstantia exists — so unlike the CVDisplayLink render trampoline
+// and no Circumstantia exists - so unlike the CVDisplayLink render trampoline
 // they never enter LB code. They only touch a control block the audio bridge
 // thread publishes here, staging data for it; the bridge thread (a normal LB
 // thread) does all protocol work. Control block layout (LB allocates + fills):
 //   +0  mic ring base          +8  ring mask (frames)
-//   +16 cap — mic frames staged (input cb bumps, dmb-published)
+//   +16 cap - mic frames staged (input cb bumps, dmb-published)
 //   +24 free-ring[8] of played-out output AudioQueueBuffer*
 //   +88 free head (output cb bumps, dmb-published)
 //   +96 free tail (bridge thread only; the callbacks never touch it)
@@ -2566,7 +2566,7 @@ _lb_aq_in_cb:
 
 // ---- IOKit HID (raw gamepads GameController won't adopt, e.g. 8BitDo) ------
 // IOHIDManager matched narrowly (the caller builds the matching dict), value
-// callback scheduled on the MAIN runloop — it fires inside the main thread's
+// callback scheduled on the MAIN runloop - it fires inside the main thread's
 // event pump, so x28 already IS the main circum; the trampoline reinstalls the
 // stashed one anyway (cheap, and robust if scheduling ever moves).
 
@@ -2880,7 +2880,7 @@ _lb_aq_in_cb:
 ***
 
 // IOReturn IOHIDDeviceSetReport(dev, type, id, buf, len). type: 1 = output,
-// 2 = feature. LB args land exactly on the C registers — straight through.
+// 2 = feature. LB args land exactly on the C registers - straight through.
 #vulgā prōcēdūra compīlāta mac_hid_set_report(n64 dev; n64 type; n64 id; @n8 buf; n64 len; -> n64;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -3041,7 +3041,7 @@ _lb_aq_in_cb:
     ret
 ***
 
-// const UInt8* CFDataGetBytePtr(CFDataRef) — the UCKeyboardLayout bytes.
+// const UInt8* CFDataGetBytePtr(CFDataRef) - the UCKeyboardLayout bytes.
 #vulgā prōcēdūra compīlāta mac_cfdata_ptr(n64 data; -> n64;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -3068,7 +3068,7 @@ _lb_aq_in_cb:
     ret
 ***
 
-// UInt8 LMGetKbdType(void) — the physical keyboard type UCKeyTranslate wants.
+// UInt8 LMGetKbdType(void) - the physical keyboard type UCKeyTranslate wants.
 #vulgā prōcēdūra compīlāta mac_kbd_type(-> n64;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -3097,9 +3097,9 @@ _lb_aq_in_cb:
 ***
 
 // OSStatus UCKeyTranslate(layout, vk, kUCKeyActionDown, mods, kbdType, 0,
-//                         &dead_state, 8, &actual_len, out16) — the 9th/10th C
+//                         &dead_state, 8, &actual_len, out16) - the 9th/10th C
 // args go on the stack. mods is the Carbon modifierKeyState ((EventModifiers
-// >> 8) & 0xFF: shift 2, caps 4, option 8 — cmd/ctrl deliberately excluded by
+// >> 8) & 0xFF: shift 2, caps 4, option 8 - cmd/ctrl deliberately excluded by
 // the caller so shortcuts still reveal the letter they would type).
 // dead_ptr: u32 dead-key state, carried across calls; alen_ptr: u64 out count;
 // buf16: at least 8 UniChars.
@@ -3170,7 +3170,7 @@ _lb_aq_in_cb:
 ***
 
 // The NSString const kCAFilterNearest (QuartzCore, already linked by the gui
-// anchor) — for [layer setMagnificationFilter:]/[setMinificationFilter:], so a
+// anchor) - for [layer setMagnificationFilter:]/[setMinificationFilter:], so a
 // pixel buffer is never smoothed if any scaling does happen.
 #vulgā prōcēdūra compīlāta mac_ca_filter_nearest(-> n64;)
 ***
@@ -3210,7 +3210,7 @@ _lb_aq_in_cb:
     ret
 ***
 
-// double bit pattern -> signed 32.32 fixed point (value × 2^32, truncated).
+// double bit pattern -> signed 32.32 fixed point (value x 2^32, truncated).
 // x16 as the constant scratch: x1..x15 must survive a bridge (house ABI).
 #vulgā prōcēdūra compīlāta mac_double_bits_to_32_32(n64 bits; -> s64;)
 ***
@@ -3668,7 +3668,7 @@ _lb_aq_in_cb:
     ret
 ***
 
-// IMP returning YES — the override for canBecomeKeyWindow on the borderless
+// IMP returning YES - the override for canBecomeKeyWindow on the borderless
 // fullscreen window class (borderless NSWindows refuse key status by default).
 #vulgā prōcēdūra compīlāta mac_yes_imp_addr(-> n64;)
 ***
@@ -3734,7 +3734,7 @@ _lb_yes_imp:
     ret
 ***
 
-// IOReturn IOHIDDeviceGetReport(dev, type, id, buf, @len) — len is in/out.
+// IOReturn IOHIDDeviceGetReport(dev, type, id, buf, @len) - len is in/out.
 #vulgā prōcēdūra compīlāta mac_hid_get_report(n64 dev; n64 type; n64 id; @n8 buf; @n8 lenp; -> n64;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -3922,14 +3922,14 @@ _lb_hid_trampoline:
     adrp x9, _g_hid_fp@PAGE
     add x9, x9, _g_hid_fp@PAGEOFF
     ldr x9, [x9]
-    blr x9                 // lb_cb(context, result, sender, value) — x0..x3 pass through
+    blr x9                 // lb_cb(context, result, sender, value) - x0..x3 pass through
     ldr x28, [sp, #16]
     ldp x29, x30, [sp], #32
     ret
 ***
 
 // AudioQueueOutputCallback(ud x0, aq x1, buf x2): the queue is done playing
-// `buf` — push it onto the free-ring for the bridge thread to refill.
+// 'buf' - push it onto the free-ring for the bridge thread to refill.
 #vulgā prōcēdūra compīlāta mac_aq_out_cb_addr(-> n64;)
 ***
     adrp x0, _lb_aq_out_cb@PAGE
@@ -3950,7 +3950,7 @@ _lb_aq_out_cb:
 1:  ret
 ***
 
-// void CFRelease(CFTypeRef) — release IOSurfaces/CFNumbers/CFDictionaries.
+// void CFRelease(CFTypeRef) - release IOSurfaces/CFNumbers/CFDictionaries.
 #vulgā prōcēdūra compīlāta mac_cfrelease(n64 obj;)
 ***
     stp x29, x30, [sp, #-16]!
@@ -3982,7 +3982,7 @@ _lb_aq_out_cb:
 // ============================================================================
 // SPMD / multi-core platform layer (used by spmd_experiment.lbc).
 // These carry the same unix_* names as their Linux siblings in the branch below,
-// so the shared SPMD code compiles unchanged on both platforms — exactly the
+// so the shared SPMD code compiles unchanged on both platforms - exactly the
 // pattern this file already uses for unix_read_entire_file / unix_system / etc.
 // Threads use libSystem's pthreads (valid TSD for any libc call), NOT a raw
 // bsdthread_create; each LB thread gets its OWN x28=circum (the arm64 backend
@@ -4032,7 +4032,7 @@ _lb_aq_out_cb:
 // clock_gettime_nsec_np(CLOCK_UPTIME_RAW=8) -> uint64 ns, then ns * 1e6 = fs
 // (128-bit product: lo=mul, hi=umulh). LB returns the two words in x0, x1.
 // The mac twin of unix_syscall_machine_time_femtoseconds: like linux (post-c915459)
-// this just asks the kernel for a monotonic clock — mac never had the rdtsc read or
+// this just asks the kernel for a monotonic clock - mac never had the rdtsc read or
 // the per-core TSC offset calibration, so there was no calibration apparatus to delete.
 #vulgā prōcēdūra compīlāta unix_syscall_machine_time_femtoseconds(-> [2]n64;)
 ***
@@ -4129,10 +4129,10 @@ _lb_aq_out_cb:
 
 // Physical core count (NOT logical/hyperthreads) via sysctl hw.physicalcpu. On
 // Apple Silicon this is every P+E core (no SMT); on Intel Macs it excludes the
-// hyperthread siblings — the faithful analogue of the Linux sysfs leader walk.
+// hyperthread siblings - the faithful analogue of the Linux sysfs leader walk.
 #vulgā prōcēdūra unix_get_physical_core_count(-> n64;)
 {
-    // Uses scālā_adlocā (frame allocator), NOT circum.situla — __brevis_entrypoint calls
+    // Uses scālā_adlocā (frame allocator), NOT circum.situla - __brevis_entrypoint calls
     // this to size the fleet BEFORE circum/situla exist, so it must not touch circum.
     []n8 name = u"hw.physicalcpu";
     []n8 buf = campō_adlocā<n8,>(32,);
@@ -4229,7 +4229,7 @@ _lb_thread_trampoline:
 }
 
 // ============================================================================
-// SPMD fleet runtime — the mac twin of the Linux branch's pinned-fleet layer
+// SPMD fleet runtime - the mac twin of the Linux branch's pinned-fleet layer
 // (linux moved it out of spmd_experiment.lbc into the platform). Byte-for-byte
 // the same orchestration as linux; only the underlying primitives differ (mac's
 // pthread spawn + sysctl core count above). The shared ictus_* atomics/fences,
@@ -4238,7 +4238,7 @@ _lb_thread_trampoline:
 
 // 128-byte aligned, 384 large: the 128 B portable pointer table
 // (BrevisPlatformSPMDBlock, filled at startup, read-only after) followed by two 128 B
-// halves — the broadcast pair (boundary-frequency writes, lanes spin-read) and the
+// halves - the broadcast pair (boundary-frequency writes, lanes spin-read) and the
 // traffic pair (lane-AMO'd words, one per 64B line so region joins and barrier
 // arrivals never serialize on one line).
 plexus MacSPMDBlock {
@@ -4258,7 +4258,7 @@ plexus MacSPMDBlock {
 // (spmd_block.open), runs the dispatched kernel, and accounts its arrival/finish in
 // the shared status word. The kernel and its parameter live on the SUPER actor
 // context (read through the preamble's super-actor accessor). The between-episode
-// park always sleeps — an idle fleet must not burn cores — so episode START pays up
+// park always sleeps - an idle fleet must not burn cores - so episode START pays up
 // to one sleep quantum of wake latency per lane. Waits inside an episode (the
 // kernel's barrier calls, the super's episode waits) carry their own spin hints.
 prōcēdūra __brevis_entrypoint_lane(n64 arg;) {
@@ -4271,7 +4271,7 @@ prōcēdūra __brevis_entrypoint_lane(n64 arg;) {
    ictus_amoadd_d_rl(spmd_block.startup_ready, 1);
    dum 1 {
       dum spmd_block.open% == 0 || spmd_block.status% >> 63 {
-         // yield, not a bare pause — see the linux twin: the floating main thread
+         // yield, not a bare pause - see the linux twin: the floating main thread
          // oversubscribes the fleet, so a co-located lane must cede or stall it.
          sī spmd_block.spin_mode% { ictus_pause(); unix_syscall_yield(); }
          // A one-lane program (UNIX_PLATFORM_ONE_LANE) does not use the fleet: its idle
@@ -4313,13 +4313,13 @@ prōcēdūra __brevis_entrypoint_lane(n64 arg;) {
    #refer ticket;
 }
 
-// Fleet-wide park policy — see unix_spmd_set_spin_mode, the linux twin.
+// Fleet-wide park policy - see unix_spmd_set_spin_mode, the linux twin.
 #vulgā prōcēdūra unix_spmd_set_spin_mode(n1 on;) {
    ((@MacSPMDBlock)circum._platform_spmd_block_pointer%).spin_mode% = (n32)on;
 }
 
 // The budgeted park loop, inlined at all three wait sites below exactly as in
-// unix_spmd_barrier_wait — see the linux twin for the full story. `spin` is the live
+// unix_spmd_barrier_wait - see the linux twin for the full story. 'spin' is the live
 // budget in femtoseconds, decaying to 0 once a finite budget is spent:
 //   - finite budget left  -> tight pause (bounded stall, so no yield); decay it.
 //   - infinite (-1), OR spent under spin_mode -> pause + yield. Both cede the core,
@@ -4809,8 +4809,8 @@ prōcēdūra compīlāta get_linux_argv(-> @@n8;)
 
 // Reserved (not committed) per scratch arena. The arena is MAP_NORESERVE and we
 // spawn as/ld via clone(CLONE_VM|CLONE_VFORK) rather than fork(), so a big reserve
-// no longer breaks linking. Peak real use is ~200-440 MB; 8 GiB is generous
-// headroom and stays well under any address-space cap (incl. Valgrind's ~48 GiB).
+// no longer breaks linking. Peak real use is about 200-440 MB; 8 GiB is generous
+// headroom and stays well under any address-space cap (incl. Valgrind's about 48 GiB).
 #vulgā prius UNIX_SCRATCH_ARENA_SIZE = 8 * 1024 * 1048576;
 
 // A failure context's arenas only ever back the trap handler own work (formatting
@@ -4819,7 +4819,7 @@ prius UNIX_TRAP_ARENA_SIZE = 16 * 1048576;
 
 // has to be 128 byte aligned. Must be 384 large: the 128 B portable pointer table
 // (BrevisPlatformSPMDBlock, filled at startup, read-only after) followed by two 128 B
-// halves — the broadcast pair (boundary-frequency writes, lanes spin-read) and the
+// halves - the broadcast pair (boundary-frequency writes, lanes spin-read) and the
 // traffic pair (lane-AMO'd words, one per 64B line so region joins and barrier
 // arrivals never serialize on the same line).
 plexus LinuxSPMDBlock {
@@ -4842,9 +4842,9 @@ plexus LinuxSPMDBlock {
 // the shared status word. The kernel and its parameter live on the SUPER actor
 // context (the lane reads them through the preamble's super-actor accessor). The
 // between-episode park sleeps in the kernel on a futex (park_seq) until go_wide opens
-// the next episode and wakes it — an idle fleet must not burn cores. It used to
+// the next episode and wakes it - an idle fleet must not burn cores. It used to
 // sleep-poll a 1 ms nanosleep: every lane woke 1000 times a second forever, which on a
-// 1-vCPU server with 16 lanes was ~10% of the machine with nothing to do. The futex
+// 1-vCPU server with 16 lanes was about 10% of the machine with nothing to do. The futex
 // park costs nothing while idle and starts an episode without the quantum of latency.
 // Waits inside an episode (the kernel's barrier calls, the super's episode waits) carry
 // their own spin hints.
@@ -4912,13 +4912,13 @@ prōcēdūra __brevis_entrypoint_lane(n64 arg;) {
 // Fleet-wide park policy: with spin_mode on, lanes waiting for an episode and every
 // exhausted-budget wait (super and lanes alike) pure-spin instead of the 1 ms sleep
 // poll. Episode dispatch drops from a sleep quantum to microseconds; the cost is
-// hart_count cores burning while idle — so scope it tightly (see fulcra/dennis_for.lbc)
+// hart_count cores burning while idle - so scope it tightly (see fulcra/dennis_for.lbc)
 // and never leave it on across frames of non-parallel work.
 #vulgā prōcēdūra unix_spmd_set_spin_mode(n1 on;) {
    ((@LinuxSPMDBlock)circum._platform_spmd_block_pointer%).spin_mode% = (n32)on;
 }
 
-// The budgeted park loop, inlined at all three wait sites below. `spin` is the live
+// The budgeted park loop, inlined at all three wait sites below. 'spin' is the live
 // budget in femtoseconds, decaying to 0 once the finite budget is spent:
 //   - finite budget left  -> tight pause (bounded stall, so no yield); decay it.
 //   - infinite (-1), OR spent under spin_mode -> pause + sched_yield. Both cede the
@@ -4928,7 +4928,7 @@ prōcēdūra __brevis_entrypoint_lane(n64 arg;) {
 //     infinite budget never reaches 0 so it never consults spin_mode.
 //   - spent, no spin_mode -> sleep-poll the 1 ms quantum.
 // spin_start is the wait's entry time (clock lo word; now - start is wrap-safe unsigned,
-// lo alone spans ~5.1 h, so a real budget can never falsely appear elapsed).
+// lo alone spans about 5.1 h, so a real budget can never falsely appear elapsed).
 #vulgā prōcēdūra unix_spmd_barrier_wait(n64 ticket; n64 spin_fs;) {
    @LinuxSPMDBlock spmd_block = (@LinuxSPMDBlock)circum._platform_spmd_block_pointer%;
    n64 spin = spin_fs;
@@ -4984,13 +4984,13 @@ prōcēdūra __brevis_entrypoint()
 
     // This main thread's hidden trap stack, registered with the kernel: the sigframe
     // for every trap lands here (SA_ONSTACK), never on the possibly-overflowed or
-    // corrupt faulting stack. Per-thread state — spawned lanes register their own in
+    // corrupt faulting stack. Per-thread state - spawned lanes register their own in
     // __new_thread_entrypoint.
     unix_syscall_sigaltstack();
 
     // The simulated serenum kernel: route every trap signal (debug-check int3s and
     // genuine hardware faults alike) through __trap_entry, which calls the faulting
-    // actor's Brevis trap handler if circum carries one — and lets the trap fall
+    // actor's Brevis trap handler if circum carries one - and lets the trap fall
     // through to the OS/debugger if not. Process-wide, installed once.
     unix_install_trap_signals();
 
@@ -5011,7 +5011,7 @@ prōcēdūra __brevis_entrypoint()
 
     // Clamp every pin to the cpu set we were launched with. setaffinity can WIDEN a
     // thread's mask past its inherited one (the kernel checks only the cgroup
-    // cpuset), so without this a `taskset -c` on the program would silently leak
+    // cpuset), so without this a 'taskset -c' on the program would silently leak
     // lanes onto forbidden cpus. getaffinity writes only the kernel's nr_cpus-worth
     // of leading bytes; the rest of the buffer is mmap-zero, which correctly
     // excludes those cpus.
@@ -5042,14 +5042,14 @@ prōcēdūra __brevis_entrypoint()
         sī kept { hart_count = (n32)kept; }
     }
 
-    // BREVIS_NO_SPMD in the environment collapses the fleet to a single lane — the same
+    // BREVIS_NO_SPMD in the environment collapses the fleet to a single lane - the same
     // shape a one-hart Serenum boot has, and the way to run any Brevis program (the
     // compiler included) single-threaded for debugging. A program never branches on
     // fleet-or-no-fleet: a fleet always exists, it just sometimes has one lane. envp sits
     // right after argv's NULL slot (ELF ABI start stack; glibc's main() argv points into
     // the same block), so no new entry asm is needed. Presence turns it on, any value.
     // Clamped here, AFTER the affinity fill: the sibling walk in the topology proc indexes
-    // masks by real physical-core count, so the table must be sized for all of them —
+    // masks by real physical-core count, so the table must be sized for all of them -
     // the single lane just pins to core 0's mask.
     sī env_flag_present(get_linux_argv(), get_linux_argc(), u"BREVIS_NO_SPMD",) { hart_count = 1; }
     // Compile-time twin: a program that never goes wide (a quiet network daemon) passes
@@ -5061,7 +5061,7 @@ prōcēdūra __brevis_entrypoint()
     n64 actor_count = (n64)hart_count + 1;
 
     // One allocation carved into the SPMD block (first 384 B: the 128 B portable pointer
-    // table + the two 128 B coordination halves) and the contiguous actor array — each
+    // table + the two 128 B coordination halves) and the contiguous actor array - each
     // Circumstantia is 128 B, and the array must stay contiguous for the preamble's
     // super/sub-actor accessors. The base is page-aligned, +384 keeps the array
     // 128-aligned, and nothing follows it, so no padding is needed. Each actor's big
@@ -5091,7 +5091,7 @@ prōcēdūra __brevis_entrypoint()
         // not exist yet, so each thread installs its own once it has become its actor
         // (main just below, lanes in __brevis_entrypoint_lane).
 
-        // Each thread's own scratch situla — a clean, separate mapping.
+        // Each thread's own scratch situla - a clean, separate mapping.
         a.situla_campō_0% = situla_memoriae_spatiō_creā(unix_sȳstēmate_adlocā(UNIX_SCRATCH_ARENA_SIZE,),);
         a.situla_campō_1% = situla_memoriae_spatiō_creā(unix_sȳstēmate_adlocā(UNIX_SCRATCH_ARENA_SIZE,),);
         a.situla_data% = a.situla_campō_0%;
@@ -5107,7 +5107,7 @@ prōcēdūra __brevis_entrypoint()
         {
             a.local_actor_index% = (n32)i - 1;
             a.sub_actor_count% = 0;
-            // The lane's 8 MiB stack — a clean mapping. Its top 16 KiB hold the lane's
+            // The lane's 8 MiB stack - a clean mapping. Its top 16 KiB hold the lane's
             // 16352-byte trap altstack and 32-byte TLS tail, so stack_top is 16 KiB down;
             // actōris_memoria = the whole region (its .i is the overflow floor).
             a.actōris_memoria% = unix_sȳstēmate_adlocā(8*1024*1024,);
@@ -5348,7 +5348,7 @@ prōcēdūra compīlāta unix_syscall_madvise(@n8 addr; n64 length; s64 advice; 
 ***
 
 // Sparse reservations are ordinary demand-paged mappings, including scratch arenas and
-// lane stacks. Suppress THP even on `always` hosts: touching one word must not commit 2 MiB.
+// lane stacks. Suppress THP even on 'always' hosts: touching one word must not commit 2 MiB.
 // This is mapping-local advice; it does not change process or system THP policy.
 #vulgā prōcēdūra unix_sȳstēmate_adlocā(n64 numerus_octētī; -> []n8;)
 {
@@ -5361,7 +5361,7 @@ prōcēdūra compīlāta unix_syscall_madvise(@n8 addr; n64 length; s64 advice; 
 }
 
 // Explicit opt-in for measured dense hot buffers. PMD alignment and MADV_HUGEPAGE
-// retain the compiler arena optimization (17.5k -> 224 minor faults, ~7% compile gain).
+// retain the compiler arena optimization (17.5k -> 224 minor faults, about 7% compile gain).
 // Advice is best effort; callers must work with ordinary pages as well.
 prius UNIX_HUGE_PAGE = 2 * 1024 * 1024;
 
@@ -5508,7 +5508,7 @@ prōcēdūra compīlāta pgo_tabulae_crūdae(-> @n64; @n64; n64;)
 // Every thread runs this before program_start, so a program calling it again just
 // gets its existing handler back rather than a second megabyte of trap stack. A
 // program wanting a handler of its own writes the two circum fields directly
-// (see spmd_experiment) — that overwrites this one, which is the point.
+// (see spmd_experiment) - that overwrites this one, which is the point.
 #vulgā prōcēdūra unix_install_default_trap_handler()
 {
     sī circum.prōcēdūra_defectuī% { #refer; }
@@ -5528,10 +5528,10 @@ prōcēdūra compīlāta pgo_tabulae_crūdae(-> @n64; @n64; n64;)
 // A ready-made trap handler a program installs (unix_install_default_trap_handler) to
 // get a diagnostic + stack trace on any trap. NOT installed by default. The signature
 // is the universal trap-handler contract (see the __trap_entry block below): trap_frame
-// is the platform frame — on linux the raw &ucontext — and cause/epc/tval/tval2 are the
+// is the platform frame - on linux the raw &ucontext - and cause/epc/tval/tval2 are the
 // simulated RISC-V trap params. The n1 result means yes_resume_execution; this handler
 // always refuses (#refer 0), so after printing, the original trap falls through to the
-// OS as if it had never been handled — the process dies by the real fault, and the exit
+// OS as if it had never been handled - the process dies by the real fault, and the exit
 // code, core dump and any attached debugger all see the true site.
 // The trap_report cause table for a program's own handler; trap_report.lbc is bound to
 // this platform's number printers here, so it is reachable only through this door.
@@ -5548,14 +5548,14 @@ prōcēdūra compīlāta pgo_tabulae_crūdae(-> @n64; @n64; n64;)
         unix_exit_no_crash();
     }
     trap_report(cause, tval, tval2, blocking_write_to_console,);
-    // epc is the exact failing site and the sigframe rsp (ucontext gregs +160 — already
+    // epc is the exact failing site and the sigframe rsp (ucontext gregs +160 - already
     // normalized past a check stub call by __trap_entry) is the failing proc's rsp,
     // whose [rsp+0]=caller-sp (next) / [rsp+8]=return address is the CallstackNode
-    // every prologue stores (no_tree.lbc — there is no rbp chain). So the trace is
+    // every prologue stores (no_tree.lbc - there is no rbp chain). So the trace is
     // uniform: a synthetic top frame at the site, chaining up from rsp.
     //
     // @todo Genuine stack overflow (release) prints only this top node. The nodes are
-    // NOT corrupted — every completed frame is intact — but the faulting instruction is
+    // NOT corrupted - every completed frame is intact - but the faulting instruction is
     // usually the creation of the NEXT frame (the prologue node store into memory past
     // the stack limit), so the sigframe rsp points at a frame that was never written
     // and is unmapped: the walk re-faults on its first deref, and since SIGSEGV is
@@ -5563,7 +5563,7 @@ prōcēdūra compīlāta pgo_tabulae_crūdae(-> @n64; @n64; n64;)
     // Whether it is the call push (rsp = last complete frame, deep trace works) or the
     // prologue store (rsp = the unmapped frame, 1 node) that crosses the boundary is a
     // page-alignment lottery. Cheap fix, verified in gdb: on a store fault within
-    // [rsp, rsp+16) — the signature of a frame-establishment fault — the pending node
+    // [rsp, rsp+16) - the signature of a frame-establishment fault - the pending node
     // is still in the sigframe registers (rax = caller-sp = next, rdx = the return
     // address), so root the walk at {next=ucontext rax, ra=ucontext rdx} instead of
     // rsp. Robust fix: probe each node pointer with a syscall (write to a null fd
@@ -5587,7 +5587,7 @@ prōcēdūra abort_due_to_assertion_failure([]n8 assertion;)
 ***
     # Force SIGSEGV back to its default action before the deliberate null deref below,
     # so it terminates the process (rc 139 + core) even if the program opted into
-    # catching SIGSEGV — otherwise this fault would re-enter the trap handler and loop.
+    # catching SIGSEGV - otherwise this fault would re-enter the trap handler and loop.
     sub rsp, 32
     xor rax, rax
     mov [rsp], rax        # sa_handler = SIG_DFL
@@ -5617,7 +5617,7 @@ prōcēdūra compīlāta __trap_restorer()
 
 // The universal Brevis trap-handler contract (simulating the future serenum kernel):
 //   prōc(@n8 trap_frame; n64 cause; n64 epc; n64 tval; n64 tval2; -> n1;)
-// trap_frame is the PLATFORM frame — on linux the raw &ucontext, so a handler may edit
+// trap_frame is the PLATFORM frame - on linux the raw &ucontext, so a handler may edit
 // the saved registers directly (gregs base is ucontext+40; within it rbx@88 rdx@96
 // rax@104 rcx@112 rsp@120 rip@128 err@152, i.e. ucontext+128/136/144/152/160/168/192).
 // cause/epc/tval/tval2 mirror the RISC-V privileged-ISA trap CSRs; deliberate debug
@@ -5631,11 +5631,11 @@ prōcēdūra compīlāta __trap_restorer()
 // yes_resume_execution: 1 -> rt_sigreturn resumes at the (possibly edited) sigframe;
 // 0 -> the trap falls through to the OS as if there had never been a handler.
 
-// __trap_entry — the per-thread simulated serenum kernel, installed for SIGILL/SIGTRAP/
+// __trap_entry - the per-thread simulated serenum kernel, installed for SIGILL/SIGTRAP/
 // SIGBUS/SIGFPE/SIGSEGV at startup (unix_install_trap_signals). SA_SIGINFO, running on
 // the hidden per-thread altstack: rdi=signum, rsi=&siginfo, rdx=&ucontext. It intercepts
 // iff the faulting circum names a handler (+8) and a trap circum (+0) AND that trap
-// circum has a trap stack (actōris_memoria +64) — then it runs the handler on the trap
+// circum has a trap stack (actōris_memoria +64) - then it runs the handler on the trap
 // stack under the trap circum, restoring the faulting circum afterwards. Otherwise, and
 // when a handler refuses, the trap goes to the OS: reset the signal to SIG_DFL and let
 // it re-fire at the original site. A deliberate check arrives as int3 from a
@@ -5769,7 +5769,7 @@ prōcēdūra compīlāta __trap_entry()
     jmp .Ldie_ret
 .Lforeign_trap:
     # Not our int3 (kill or a stray SIGTRAP): rip may not sit just past an int3, so
-    # rewinding could land mid-instruction — re-queue the signal instead; it delivers
+    # rewinding could land mid-instruction - re-queue the signal instead; it delivers
     # under SIG_DFL when the sigreturn unblocks it.
     push rdi
     mov rax, 39               # SYS_getpid
@@ -5787,7 +5787,7 @@ prōcēdūra compīlāta __trap_entry()
 ***
 
 // Route every trap signal through __trap_entry: SIGILL(4), SIGTRAP(5), SIGBUS(7),
-// SIGFPE(8), SIGSEGV(11). Called once at startup (__brevis_entrypoint) — dispositions
+// SIGFPE(8), SIGSEGV(11). Called once at startup (__brevis_entrypoint) - dispositions
 // are process-wide; the per-thread pieces are the altstack every thread registers
 // (unix_syscall_sigaltstack) and the faulting circum __trap_entry consults. The
 // platform abort exit (unix_exit_no_crash) still dies cleanly: it resets SIGSEGV to
@@ -5847,9 +5847,9 @@ prōcēdūra compīlāta unix_install_trap_signals()
     ret
 ***
 
-// Register THIS thread's hidden trap altstack (per-thread kernel state — every thread
+// Register THIS thread's hidden trap altstack (per-thread kernel state - every thread
 // does its own; spawned lanes get theirs in __new_thread_entrypoint). Maps its own
-// 64 KiB region (no caller-supplied buffer): enough for the sigframe (~3.4 KiB with
+// 64 KiB region (no caller-supplied buffer): enough for the sigframe (about 3.4 KiB with
 // AVX-512) plus whatever runs before __trap_entry switches to the trap stack.
 #vulgā prōcēdūra compīlāta unix_syscall_sigaltstack()
 ***
@@ -5904,8 +5904,8 @@ prōcēdūra compīlāta unix_install_trap_signals()
 /*  Both builds leave through exit_group, NOT libc's exit(), even when we are linked
     against libc. A program can quit from any thread, and the threads unix_syscall_spawn_thread
     makes are raw clone(CLONE_SETTLS) lanes: %fs points at our own 16-byte TLS block, not at a
-    glibc `struct pthread`. libc's exit() runs __call_tls_dtors first, whose very first act is
-    `mov %fs:(tls_dtor_list_offset), %rbx` - far outside our block. On a lane that either faults
+    glibc 'struct pthread'. libc's exit() runs __call_tls_dtors first, whose very first act is
+    'mov %fs:(tls_dtor_list_offset), %rbx' - far outside our block. On a lane that either faults
     outright or loads garbage and dereferences it, so every clb diagnostic used to print its
     "Errās" and then die with a second, bogus SIGSEGV report instead of exiting 1.
     Nothing here needs atexit handlers: the console is a bare write(2) and files are written
@@ -5923,11 +5923,11 @@ prōcēdūra compīlāta unix_install_trap_signals()
     syscall
 ***
 
-// ---- process-control syscalls: drive `as`/`ld` from inside clb -------------
+// ---- process-control syscalls: drive 'as'/'ld' from inside clb -------------
 // These let clb run the post-compile assemble+link step itself (the --target_linux
 // modes) instead of a shell script. unix_system() is the libc system() equivalent.
 
-// Spawn a child that runs execve on `path`, WITHOUT the fork() address-space copy. Uses
+// Spawn a child that runs execve on 'path', WITHOUT the fork() address-space copy. Uses
 // clone(CLONE_VM|CLONE_VFORK|SIGCHLD): the child shares our memory and we are
 // suspended until it execve/_exits, so no COW duplication of our (huge, NORESERVE)
 // arenas -> no fork-ENOMEM. The child only touches registers before execve, so the
@@ -6055,7 +6055,7 @@ prōcēdūra compīlāta unix_install_trap_signals()
 // called directly). %fs/TLS is already live via CLONE_SETTLS. The child stack holds
 // [arg][fn] planted by the spawner -- pop them and run fn(arg), then SYS_exit the
 // thread. Do NOT re-run __brevis_entrypoint's once-per-process init; if this thread
-// needs a live `circum`, fn (the usage code) installs it as its first act.
+// needs a live 'circum', fn (the usage code) installs it as its first act.
 // The 16 KiB ABOVE aligned stack_top hold a 16352-byte trap altstack followed by
 // the 32-byte TLS tail; sigaltstack must never overlap that live TLS. Altstack
 // registration is per-thread, so the child does it. Spawners still carve exactly
@@ -6153,7 +6153,7 @@ prōcēdūra compīlāta __new_thread_entrypoint()
     ret
 ***
 
-// (getrandom wrapper already exists later in this file — unix_get_random_u64 uses it.)
+// (getrandom wrapper already exists later in this file - unix_get_random_u64 uses it.)
 
 #vulgā prōcēdūra compīlāta unix_syscall_exit_group(n64 code;)
 ***
@@ -6228,7 +6228,7 @@ prōcēdūra compīlāta __new_thread_entrypoint()
 ***
 
 // Convert a clear string to a NUL-terminated UTF-8 C string in the arena.
-// (LB text is "clear"-encoded — indices into clear_to_utf8_buf — not raw
+// (LB text is "clear"-encoded - indices into clear_to_utf8_buf - not raw
 // bytes, so it must be transcoded before handing to the kernel / a shell.)
 prōcēdūra unix_cstr_dup([]n8 clear; -> @n8;)
 {
@@ -6243,7 +6243,7 @@ prōcēdūra unix_cstr_dup([]n8 clear; -> @n8;)
     #refer dest.i;
 }
 
-// libc system() equivalent: run `command` through /bin/sh -c and return its
+// libc system() equivalent: run 'command' through /bin/sh -c and return its
 // wait status (0 == exited cleanly with code 0). execve does not search PATH,
 // so /bin/sh is named outright. The child inherits the real environment, as
 // system(3) does and as the arm64 build of this procedure already did: a bare
@@ -6757,7 +6757,7 @@ prōcēdūra unix_cstr_dup([]n8 clear; -> @n8;)
    // first non-digit. sysfs files mis-report size via lseek, so we can't use
    // unix_read_entire_file -- read into a fixed buffer instead.
    //
-   // When `masks` is non-empty (16 n64 words = one 1024-bit kernel cpu_set_t per
+   // When 'masks' is non-empty (16 n64 words = one 1024-bit kernel cpu_set_t per
    // core, masks.m = core_count*16, pre-zeroed) it is additionally filled with each
    // core's hardware-thread set. No list parsing needed beyond the leader: every
    // cpuN contributes its own bit to its leader's core, so the union over the walk
@@ -6816,7 +6816,7 @@ prōcēdūra unix_cstr_dup([]n8 clear; -> @n8;)
          }
          aliter sī masks.m
          {
-            // SMT sibling: its leader (`first` < cpu, lists ascend) already planted
+            // SMT sibling: its leader ('first' < cpu, lists ascend) already planted
             // its bit in some core's mask -- find that core, add this thread's bit.
             dum n64 ci = 0; ci < physical
             {
@@ -6838,20 +6838,20 @@ prōcēdūra unix_cstr_dup([]n8 clear; -> @n8;)
 
 
 // Monotonic time in femtoseconds, {lo; hi} little-endian. This was an rdtsc read against
-// a startup-calibrated rate plus a per-core offset table — an apparatus that existed only
+// a startup-calibrated rate plus a per-core offset table - an apparatus that existed only
 // for machines like this one, where firmware desyncs the per-core TSC so badly the kernel
 // disables it as a clocksource (dmesg: "Measured N cycles TSC warp between CPUs"). With
 // the TSC off the clocksource neither the vDSO nor CPUID can hand us a usable rate, so
-// calibration meant a startup sleep plus an all-core migration scan — dead, non-overlapped
-// startup on every run — to rebuild a worse copy of what the kernel already knows. And we
+// calibration meant a startup sleep plus an all-core migration scan - dead, non-overlapped
+// startup on every run - to rebuild a worse copy of what the kernel already knows. And we
 // spend the precision nowhere: the only hot reader is the finite-budget park loop (which
 // self-limits to a sleep) and the frame timer samples once per frame. So just ask the
-// kernel. clock_gettime is ~1.2 us here (a syscall into an HPET MMIO read) vs ~18 ns for
+// kernel. clock_gettime is about 1.2 us here (a syscall into an HPET MMIO read) vs about 18 ns for
 // rdtscp, irrelevant at those call rates, and it deletes the calibration, the 32 KB offset
 // table, and the startup glue outright. MONOTONIC_RAW is unslewed by NTP, so a budget
 // delta never straddles a rate adjustment.
-// fs = tv_sec*1e15 + tv_nsec*1e6 (128-bit); callers use the lo word — deltas are wrap-safe
-// unsigned and the lo word alone spans ~5.1 h.
+// fs = tv_sec*1e15 + tv_nsec*1e6 (128-bit); callers use the lo word - deltas are wrap-safe
+// unsigned and the lo word alone spans about 5.1 h.
 // The timeslice_now clock of the portable block: CLOCK_MONOTONIC_RAW nanoseconds, the
 // same clock unix_syscall_machine_time_femtoseconds scales (584 years fit in 64 bits).
 #vulgā prōcēdūra compīlāta unix_syscall_machine_time_nanoseconds(-> n64;)

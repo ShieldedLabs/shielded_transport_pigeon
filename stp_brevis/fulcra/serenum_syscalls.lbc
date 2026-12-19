@@ -154,7 +154,7 @@
    #refer completion_encode(tag, status,);
 }
 
-/// serenum_syscalls — the raw Serenum kernel ABI: every syscall stub and the layouts they take.
+/// serenum_syscalls - the raw Serenum kernel ABI: every syscall stub and the layouts they take.
 /*
     THE SYSCALLS AND NOTHING ELSE, split out of serenum_platform.lbc so that code which is not
     a program can reach the kernel: a DLL (--dll) has no prīncipium_jussuum and no
@@ -257,8 +257,8 @@
 #vulgā prius SERENUM_SYSCALL_COUNT = 62;
 
 /*  THE KERNEL'S GRAIN. Every allocation and every mapping is a whole number of these and
-    every virtual address handed to the kernel is aligned to one. It is not an Sv39 size —
-    the kernel writes sixteen 4 KiB leaves per grain and never one alone — so 64 KiB is a
+    every virtual address handed to the kernel is aligned to one. It is not an Sv39 size -
+    the kernel writes sixteen 4 KiB leaves per grain and never one alone - so 64 KiB is a
     policy the kernel enforces rather than something the hardware knows. It was 2 MiB, the
     Sv39 level-1 leaf, and a program that wanted one page of anything paid all of it.
     Matches PAGE_SIZE in bootloader/page_alloc.lbc; change both together.
@@ -637,7 +637,7 @@
     synthesize that - the chord reads the REAL key bitmap, never an injected
     one.
 
-    One synthetic input event into the ring of the slot `pid` holds; -1 is
+    One synthetic input event into the ring of the slot 'pid' holds; -1 is
     "my own". THE PID FORM IS THE POINT: a parent drives a UHI child from
     outside, which is the only way a compositor can be tested without a human
     at the keyboard. The kernel refuses anything that is not the caller's own
@@ -752,7 +752,7 @@
     and bootloader/vf2l/nuggets.lbc, because a program is a separate build with
     no particle in common with the kernel. Change all three together.
 
-    NOT CHEAP, BUT NOW YIELDED. A 1080p frame is 8.3 MB, ~130k cache lines,
+    NOT CHEAP, BUT NOW YIELDED. A 1080p frame is 8.3 MB, about 130k cache lines,
     roughly 1.7 ms - a slice and a half of kernel time, which the kernel breaks
     up on a time budget rather than running to the end. Ask for the bytes that
     were actually written, never for the whole buffer out of caution: the rows
@@ -867,7 +867,7 @@
     physical_devices.lbc's Present_Slot, which is itself a reduced clone of
     fulcra/unix_future_gui.lbc's. The alignment rules are load-bearing and
     inherited verbatim: no n64 member inside the discrete arm (modes_w is
-    [2]n32 so `bits` stays at byte 48), and _button_gap keeps the bitmap off
+    [2]n32 so 'bits' stays at byte 48), and _button_gap keeps the bitmap off
     byte 44.
 */
 #vulgā prius INPUT_NONE       = 0;
@@ -902,7 +902,7 @@
       {   // INPUT_DISCRETE / D_BUTTON - the absolute unified 512-bit bitmap
          n32 dsub;             // 32
          [2]n32 modes_w;       // 36
-         n32 _button_gap;      // 44   keeps `bits` at 48
+         n32 _button_gap;      // 44   keeps 'bits' at 48
          [64]n8 bits;          // 48 .. 112
       }
       {   // INPUT_CONTINUOUS - a CONT_AXES bundle of deltas
@@ -1063,7 +1063,7 @@
       display_modes   mode_count + 1 entries, published by the driver, sorted
                       biggest drawn area first from index 1 (0 is the blank).
       queue_next      the client writes {offset, pitch, mode} as ONE word; the
-                      driver moves it into `current` only after the vblank that
+                      driver moves it into 'current' only after the vblank that
                       latched it, so "current == what I queued" is the whole
                       frame-pacing handshake.
       atomic_audio_state  {advance << 16 | cursor}, in 48 kHz frames. The client
@@ -1419,7 +1419,7 @@
 // The kernel's TrapFrame, 632 bytes: pc, x1..x31, the three counters, eleven
 // performance counters, f0..f31, satp. What env_call_frame/debug_frame copies.
 #vulgā plexus User_Trap_Frame { n64 pc; [31]n64 int_regs; n64 time; n64 cycle; n64 instret; [11]n64 perf; [32]n64 floats; n64 satp; }
-// Kernel-confirmed thread/fleet state. `stopped` means no context can re-enter user code.
+// Kernel-confirmed thread/fleet state. 'stopped' means no context can re-enter user code.
 #vulgā plexus Serenum_Thread_Report {
    n64 known; n64 running; n64 stopped; n64 exit_code; n64 faulted;
    n64 cause; n64 pc; n64 tval; n64 tval2; n64 fault_actor;
@@ -1556,7 +1556,7 @@
 
 /*  The calling thread's own watchdog. on = 0 or femtoseconds = 0 turns it off;
     otherwise, when the kernel next goes to run this thread more than
-    `femtoseconds` from now, the thread takes a watchdog exception (mcause 24, or
+    'femtoseconds' from now, the thread takes a watchdog exception (mcause 24, or
     25 "on the OTHER mode" if it moved between L1 and the L2, either way, while
     armed) through the ordinary fault path. Calling again re-arms it. Answers
     1 armed, 0 off.
@@ -1744,8 +1744,8 @@
    c.ret
 ***
 
-/*  ONE RUN OF PAGES, SHARED WITH A REACHABLE PROCESS (ra = 30). `own` is this program's own
-    address of the run - its first page - and `target_vaddr` is where it is to appear in the
+/*  ONE RUN OF PAGES, SHARED WITH A REACHABLE PROCESS (ra = 30). 'own' is this program's own
+    address of the run - its first page - and 'target_vaddr' is where it is to appear in the
     other one; the answer is the bytes mapped, or 0. Both sides then touch the same memory
     with plain loads and stores, which is the one thing 16, 17 and the console rings cannot
     do: they all move bytes THROUGH the kernel, and a status word one side polls while the
@@ -1911,8 +1911,8 @@
     tick means nothing without the rate, and the two boards differ by six. Asked once, by
     timer_calibrate at startup, and turned into a multiply and a shift; nothing reads it again.
 
-    This is the whole of the kernel's clock now. There used to be a syscall_time_ms beside it —
-    index 23, one rdtime and one divide, done kernel-side — and it is gone: it read the same
+    This is the whole of the kernel's clock now. There used to be a syscall_time_ms beside it -
+    index 23, one rdtime and one divide, done kernel-side - and it is gone: it read the same
     counter this program can read itself, so it bought a mode switch and returned a coarser
     answer for it. syscall_machine_time_femtoseconds is what replaced it, and tempus_from_ms
     in fulcra/time.lbc is how a caller that thinks in milliseconds still gets to.

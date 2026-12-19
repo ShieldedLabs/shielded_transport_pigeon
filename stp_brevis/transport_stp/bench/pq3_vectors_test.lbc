@@ -7,7 +7,7 @@
 // operations (incl. implicit rejection), both handshake messages, the handshake
 // hash, the raw Split keys (or the Rust transport check ciphertexts).
 // args: [vector files...] (default: the two files above, relative to the cwd)
-// build: clb "$PWD/" "$PWD/transport_stp/bench/pq3_vectors_test.lbc" /tmp/pq3v -r --ai --target_linux_nolibc
+// build: clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/pq3_vectors_test.lbc" /tmp/pq3v -r --ai --target_linux_nolibc
 //  run from stp_brevis/transport_stp/bench
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=pqv_main; }
 #invocā "../../fulcra/print.lbc"

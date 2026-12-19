@@ -2,7 +2,7 @@
 // Ring records are core-defined fixed-width ownership tokens, never packet bytes.
 // Core owns peer validation, payload bounds, allocation destruction, pending lifecycle
 // FIFO and the per-(association,queue) send lanes that carry accepted sends
-// (Rust lockfree send lanes). The port `send` ring carries ONLY sends that
+// (Rust lockfree send lanes). The port 'send' ring carries ONLY sends that
 // try_send already dropped and counted, back to the pump for SourceReleased.
 // send_pending/send_epoch/send_blocked are the lane budget's pending count,
 // release epoch and the app owner's refused-at epoch (+1; 0 none). See contract.md.

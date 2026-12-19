@@ -1,4 +1,4 @@
-/// ip_info — the reader for the instruction-pointer information trie (instruction_pointer_info.md).
+/// ip_info - the reader for the instruction-pointer information trie (instruction_pointer_info.md).
 /*  One shared decoder for every platform's stack printer. Nothing here names a magic global: the
     caller supplies the execution address IP, the loaded artifact base B and the root table, so
     the reader is the same code whether the root is _ip_info_root of this artifact or a test blob.

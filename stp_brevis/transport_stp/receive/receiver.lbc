@@ -101,7 +101,7 @@ prōcēdūra stp_rx_root_release_step(@Stp_Receiver r; @Stp_Rx_Slot s; @n8 data;
 { sī rtt_us == 6553500 || rtt_us == 0xffff_ffff_ffff_ffff { rtt_us = 0; } #refer stp_rx_max(2000000000, stp_rx_min(rtt_us, 0x3fff_ffff_ffff,) * 4000,); }
 // Wirehair decoder workspace per source block beyond 2*len + 1 MiB. Measured peak over
 // widths 116..1400, units up to 2 MiB (K <= 18079), 0-50% loss: at most 358 bytes per
-// block (width 116-132); the old 256 ran out of memory for K >= ~7600 at narrow widths.
+// block (width 116-132); the old 256 ran out of memory for K >= about 7600 at narrow widths.
 #vulgā prius STP_RX_DECODER_BLOCK_BYTES = 512;
 #vulgā prōcēdūra stp_rx_decoder_charge(n64 len; n64 width; n1 worker; n64 ingress; -> n64;)
 {
@@ -391,7 +391,7 @@ prōcēdūra stp_rx_accept(@Stp_Receiver r; @Stp_Rx_Slot s;)
 }
 // The non-incremental plain path keeps a sorted range array; every insert scans and
 // shifts it. Memory is charged per range, but a hostile peer sending tiny disjoint
-// fragments of one 2 MiB message could grow it to ~1M ranges and make each later
+// fragments of one 2 MiB message could grow it to about 1M ranges and make each later
 // fragment cost megabytes of work. Legitimate fragments are hundreds of bytes, so a
 // fragment that would open a range past this cap is withheld like a memory refusal
 // (Rust stp.rs MAX_PLAIN_RANGES, C core rx.h RX_IV_MAX).

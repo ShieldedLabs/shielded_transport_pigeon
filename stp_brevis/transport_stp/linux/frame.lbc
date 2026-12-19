@@ -234,7 +234,7 @@ prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
    n64 wake=due; sī until<wake { wake=until; } sī wake<=now { #refer 0; }
    // Receive moderation: a steady stream is drained in batches (ppoll ignores the
    // socket for the hold; the wake fd and the deadlines still end it).
-   n64 hold=frame_rx_hold(state,now,); sī hold && (events&1) { sī now+hold<wake { wake=now+hold; } events&=~1; }
+   n64 hold=frame_rx_hold(state,now,); sī hold && (events&1) { sī now+hold<wake { wake=now+hold; } events&=(-1^1); }
    // Linux pollfd {i32 fd,i16 events,i16 revents}; conditional POLLOUT comes
    // from the same advisory state used by multi-fd UI owners.
    []n64 fds=campō_adlocā<n64,>(2,); fds[0]%=((n64)loop.socket% & 0xffff_ffff) | (events<<32);
@@ -282,7 +282,7 @@ prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
    n64 wake=due; sī until<wake { wake=until; } sī wake<=now { #refer 0; }
    // Receive moderation: a steady stream is drained in batches (ppoll ignores the
    // socket for the hold; the wake fd and the deadlines still end it).
-   n64 hold=frame_rx_hold(state,now,); sī hold && (events&1) { sī now+hold<wake { wake=now+hold; } events&=~1; }
+   n64 hold=frame_rx_hold(state,now,); sī hold && (events&1) { sī now+hold<wake { wake=now+hold; } events&=(-1^1); }
    []n64 fds=campō_adlocā<n64,>(2,); fds[0]%=((n64)loop.socket% & 0xFFFFFFFF) | (events<<32);
    fds[1]%=((n64)e.port%.wake.fd% & 0xFFFFFFFF) | ((n64)1<<32);
    []n64 ts=campō_adlocā<n64,>(2,); n64 timeout=wake-now; ts[0]%=timeout/1000000000; ts[1]%=timeout-ts[0]%*1000000000;

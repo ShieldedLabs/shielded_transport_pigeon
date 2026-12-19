@@ -11,7 +11,7 @@
 //   A last argument "pq" uses pqIK3 identities on both sides (server: PQ engine with PEERS/4
 //   (at least 16) concurrent handshakes; client: ClientHello flights, the server's key blob
 //   preloaded as Rust's KeyCache::preload, since the spec's per-IP key-fetch budget (64 KiB/s)
-//   admits ~6 fetches/s from one loopback address). "pqkf" instead fetches the key over the wire
+//   admits about 6 fetches/s from one loopback address). "pqkf" instead fetches the key over the wire
 //   and retries failed connects. The server prints its PQ counters with each stat line.
 #invocā "../../../fulcra/cli_fs.lbc" nexibus { cli_main = stpload_main; }
 #invocā "../../../fulcra/print.lbc"

@@ -120,7 +120,7 @@ prōcēdūra stp_ack_sat_sub(n64 a; n64 b; -> n64;) { sī b > a { #refer 0; } #r
    n64 due = now;
    // The delay counts from the later of this arrival and the last ACK: a
    // receiver working through a backlog (arrival stamps older than its last
-   // ACK) still batches `every` packets or waits max_delay, instead of finding
+   // ACK) still batches 'every' packets or waits max_delay, instead of finding
    // each ACK already due and acknowledging every packet it services.
    n64 start = now; sī r.has_last_ack% && r.last_ack_ns% > start { start = r.last_ack_ns%; }
    sī had_highest && r.pending% < stp_ack_max(every, 1,) { due = stp_ack_sat_add(start, max_delay * 1000,); }
@@ -145,7 +145,7 @@ prōcēdūra stp_ack_sat_sub(n64 a; n64 b; -> n64;) { sī b > a { #refer 0; } #r
    a.delay_us% = stp_ack_min(stp_ack_sat_sub(now, r.sample_time_ns%,) / 1000, 0xffff_ffff,);
    dum n64 i = 0; i < 15 { a.bitmap[i]% = 0; i += 1; }
    sī r.receipts.has_highest% == 0 { #refer; }
-   // Word at a time (was a replay_fresh call per bit, ~8% of a busy server):
+   // Word at a time (was a replay_fresh call per bit, about 8% of a busy server):
    // bit j of word w is seq s0+j, s0=base+64w, set iff floor<=seq<=highest
    // and the history bit of seq is set (history is a power-of-two ring).
    n64 hfloor = 0; sī highest >= STP_REPLAY_BITS - 1 { hfloor = highest - (STP_REPLAY_BITS - 1); }

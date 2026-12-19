@@ -884,7 +884,7 @@ prōcēdūra stp_connection_local_excluded(@Stp_Connection c; n64 now; n64 call;
 // Deadline of the upward TU probe, but only while tx() could issue it: not in
 // outage, room in the flight, no copy pending and no probe in flight. A
 // congestion-blocked sender (peer gone mid-transfer) cannot send the probe, so
-// its past due time kept the owner at zero timeout until outage entry (~2 s).
+// its past due time kept the owner at zero timeout until outage entry (about 2 s).
 // ACK input, loss timers and outage entry wake that sender instead. The plan
 // is still evaluated every time: it refreshes the recovery TU startup state.
 #vulgā prōcēdūra stp_connection_upward_deadline(@Stp_Connection c; n64 now; -> n64;)
@@ -1194,7 +1194,7 @@ prōcēdūra stp_connection_tx_build(@Stp_Connection c; n64 now; @Stp_Connection
    sī c.config.incremental% {
       // One bounded codec step per tx() starves a large encode on a slow CPU:
       // each call also pays a full connection step, and nothing can be sent
-      // until the encoder is ready (a k~770 solve took ~2 s on Serenum and the
+      // until the encoder is ready (a kabout 770 solve took about 2 s on Serenum and the
       // receiver dropped the silent message). Keep stepping while the encode
       // runs, within a small per-call budget, so latency stays bounded.
       // The deadline also bounds encoders started while this tx builds packets

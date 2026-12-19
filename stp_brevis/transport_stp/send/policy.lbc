@@ -17,7 +17,7 @@
 #invocā "../memory.lbc"
 // Rust FEC_INLINE_MAX_BLOCKS (stp.rs, 19bd30c): a unit of at most this many source
 // blocks is built whole when it starts, with the synchronous solver (one bounded
-// call, ~5x cheaper than the resumable work machine, identical codec state).
+// call, about 5x cheaper than the resumable work machine, identical codec state).
 #vulgā prius STP_FEC_INLINE_MAX_BLOCKS = 256;
 // Codec steps between clock reads inside an encode drive loop. One step is a
 // small bounded quantum (64 statements, bulk ops <= STP_WH_WORK_BYTES), so 8
@@ -70,7 +70,7 @@
    // PQ piece train started by the last fragment (multi.lbc sends its continuations): the
    // whole symbol frame and its split.
    n64 piece_started; n64 piece_len; Stp_Pq_Split piece_split; [1184]n8 piece_frame;
-   // A PQ unit whose V3 encoder outgrows a codec slot (a 32 MiB unit needs ~87 MB, a slot
+   // A PQ unit whose V3 encoder outgrows a codec slot (a 32 MiB unit needs about 87 MB, a slot
    // is 16 MiB) is encoded in a workspace of its own from the endpoint memory (Rust and
    // C allocate each encoder): big, big_bytes, valid for big_key while big_ready. memory:
    // the connection's Stp_Memory (0: no big encoders). Freed by the next unit that fits

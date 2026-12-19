@@ -1,7 +1,7 @@
 // api_two_identities_test: one client endpoint (one UDP port) dials the SAME server
 // twice at the same time, from two client identities, and checks both associations
 // carry a message each way, each arriving on its own association.
-//   clb "$PWD/" "$PWD/transport_stp/bench/api_two_identities_test.lbc" /tmp/api_two_identities_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/api_two_identities_test.lbc" /tmp/api_two_identities_test -r --ai --target_linux_nolibc
 //   timeout 120 /tmp/api_two_identities_test      prints "ok api_two_identities_test"
 // A record of STP behaviour, not a request to change it: the concurrent check FAILS
 // by design. An endpoint keys an association by the remote alone (stp_endpoint_key,

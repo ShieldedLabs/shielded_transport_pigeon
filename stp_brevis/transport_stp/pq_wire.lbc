@@ -263,7 +263,7 @@ prōcēdūra pq_ident(@Stp_Pq_Engine q; @Stp_Endpoint_Identity local; @n64 slot;
    sī stp_equal((@n8)s.id.id, (@n8)local.public_key, 32,) == 0 { s.used% = 0; stp_pq_identity_wipe(s.id,); #refer 0; }
    slot% = k; #refer s.id;
 }
-/* The listening PQ identity with public id `id` (endpoint index + 1), or 0. */
+/* The listening PQ identity with public id 'id' (endpoint index + 1), or 0. */
 prōcēdūra pq_listening(@Stp_Endpoint e; @n8 id; -> n64;)
 {
    dum n64 i = 0; i < e.identities.m% {

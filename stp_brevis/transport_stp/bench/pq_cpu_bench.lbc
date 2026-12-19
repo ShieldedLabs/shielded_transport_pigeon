@@ -1,9 +1,9 @@
 // pq_cpu_bench: pqIK3 handshake CPU per message, the same measurement as Rust's
-// `cargo test --release pq3_timing -- --ignored --nocapture` (src/pq3_tests.rs):
+// 'cargo test --release pq3_timing -- --ignored --nocapture' (src/pq3_tests.rs):
 // write1 / read1 / write2 / read2 per handshake and identity keygen, averaged
 // over ROUNDS (default 50), plus the KEM primitives. Linux or Serenum console
 // (cli_main). Build (--ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/pq_cpu_bench.lbc" /tmp/pq_cpu_bench -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/pq_cpu_bench.lbc" /tmp/pq_cpu_bench -r --ai --target_linux_nolibc
 //   /tmp/pq_cpu_bench [ROUNDS]
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=pq_cpu_bench_main; }
 #invocā "../../fulcra/print.lbc"

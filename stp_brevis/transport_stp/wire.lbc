@@ -115,7 +115,7 @@
    sī id==0 || a.count%>STP_MAX_APPLICATIONS { #refer 0; }
    dum n64 i=0; i<a.count% { sī a.ids[i]%==id { #refer 1; } i+=1; } #refer 0;
 }
-// Build an offer of `slots` ID slots (32: Noise IK, 257 bytes; 64: pqIK3, 513
+// Build an offer of 'slots' ID slots (32: Noise IK, 257 bytes; 64: pqIK3, 513
 // bytes). Fails, leaving out untouched, on an invalid list or one longer than slots.
 #vulgā prōcēdūra stp_build_offer_slots(@n8 out; @Stp_Applications a; n64 slots; -> n1;)
 {

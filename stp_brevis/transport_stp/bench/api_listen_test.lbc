@@ -13,7 +13,7 @@
 //      which never listened. B refuses the hello although it comes from the
 //      exact address and key of its live association with A.
 // Ports 42101-42104; A binds port 0 (system-chosen). Build and run (from the repository root; --ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/api_listen_test.lbc" /tmp/api_listen_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/api_listen_test.lbc" /tmp/api_listen_test -r --ai --target_linux_nolibc
 //   systemd-run --user --scope -q -p MemoryMax=2G timeout 300 /tmp/api_listen_test   prints "ok api_listen_test"
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_listen_test_main; }
 #invocā "../../fulcra/print.lbc"

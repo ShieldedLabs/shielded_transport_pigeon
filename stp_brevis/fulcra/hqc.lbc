@@ -387,7 +387,7 @@ prōcēdūra hqc_sample_mod(@Keccak_Ctx x; @[277]n64 v; n64 w;) {
 /* ------------------------------------------------------------------- PKE */
 
 /* (pk, dk_seed) from seed_pke: I = SHA3-512(seed || 2); dk_seed = I[0:32],
- * ek_seed = I[32:64]; y, x ~ rej(SHAKE256(dk_seed)); h ~ SHAKE256(ek_seed);
+ * ek_seed = I[32:64]; y, x <tilde> rej(SHAKE256(dk_seed)); h <tilde> SHAKE256(ek_seed);
  * pk = ek_seed || bytes(x + y h) */
 prōcēdūra hqc_pke_keygen(@n8 seed_pke; @n8 pk; @n8 dk_seed;) {
    @[64]n8 ii = campō_adlocā<[64]n8,>(1,).i;

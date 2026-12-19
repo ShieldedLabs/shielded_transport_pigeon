@@ -1,4 +1,4 @@
-/// trap_report — the one message table for a trap's cause, shared by every platform's default handler.
+/// trap_report - the one message table for a trap's cause, shared by every platform's default handler.
 
 /*  THE UNIVERSAL TRAP HANDLER CONTRACT names a cause the same way on every platform:
     RISC-V mcause numbers for what the hardware raised (2 illegal instruction, 3 a foreign

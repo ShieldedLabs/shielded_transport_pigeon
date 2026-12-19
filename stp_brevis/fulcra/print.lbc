@@ -9,7 +9,7 @@
 #vulgā prōcēdūra intexenda arena_print([]n8 format; ... -> []n8;)
 { #refer arena_print_va(format, parametra_adjūncta, genera_parametrōrum_adjūnctōrum,); }
 
-// Same, but taking the vararg arrays explicitly so a caller with its own `...` can forward them.
+// Same, but taking the vararg arrays explicitly so a caller with its own '...' can forward them.
 #vulgā prōcēdūra intexenda arena_print_va([]n8 format; []@n8 parametra_adjūncta; []@Genus genera_parametrōrum_adjūnctōrum; -> []n8;)
 {
     []n8 ret = situlā_adlocā<n8,>(circum.situla_data%, 0,);
