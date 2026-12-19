@@ -27,6 +27,9 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 | fec_decode_max_slice_ns thread stat | stp.rs NetworkThreadStats (0807ab1) | endpoint_statistics.8, endpoint.8 Stp_Endpoint_Stats | echo peers print fec_decode_max_slice_us |
 | PQ encoder: K <= 256 built inline, larger a budgeted EncodeJob in the send tick's slice; repairs wait while it builds | stp.rs FecEncoderState::Building, fec_encode_service, FEC_ENCODE_SLICE_NS | send/policy.8 pq_encode, pq_prestart, pq_job_drive | interop PQ 10 MB |
 | PQ encoder per unit (FecSendSlot.encoder), freed with the unit; bounded by unit retention (64 MiB, 4096 slots); waiting repair's build stepped first | stp.rs FecSendSlot, fec_encode_service, FEC_RETAIN_SOURCE_BYTES/SLOTS | send/queue.8 Stp_Send_Unit.pq_codec, stp_send_unit_pq_codec_free; send/policy.8 pq_job_start, pq_job_drive, pq_next_job | interop PQ 34 MB |
+| UDP socket buffers 16 MiB (SO_RCVBUFFORCE/SO_SNDBUFFORCE, else plain) | native_sockets.rs | platform/socket.8 bind | IK 10 MB at 20 ms RTT 0.60 s |
+| One FEC encode slice per pump pass, then receive | stp.rs FEC_ENCODE_SLICE_NS, pump loop | connection.8 encode_slice_ran, pump/frame.8 frame_service | 34 MB PQ direct |
+| Retention charge = unit bytes; PQ unit quota taken at root seal (delivered enough: forget) | stp.rs retain_fec, p4_seal_retained, segment prefetch copy | send/queue.8 stp_send_lease, stp_send_retain; send/repair.8 stp_send_close_root | 34 MB PQ under receive loss |
 | pqIK3 starts at TU 448 (handshake size); first startup trial below STARTUP_TU | stp.rs new_connected_with_startup (PQ_HANDSHAKE_TU), wire.rs upward_plan `current < STARTUP_TU` | connection.8 protocol_ready, fec/recovery.8 stp_recovery_upward_plan | relay log: first data 448 B |
 | Startup geometry hold: while the guard is active a PQ message whose first unit has K > 8 at S = pq_symbol_bytes(min(len,C), payload, 20/29) does not start; not unsent data; retried when the guard ends, no timer | PROTOCOL.md PQ FEC "Startup geometry hold"; stp.rs pq_startup_geometry_hold, start_message, has_unsent, set_startup_geometry_guard (0ff7628) | send/queue.8 stp_send_pq_geometry_hold, stp_send_start, stp_send_set_geometry_guard; send/fair.8 stp_send_has_unsent; connection.8 exposure refresh | 2 MB at 40 ms RTT: forward datagrams 3998 -> 1891 |
 
@@ -53,9 +56,39 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 - Segmented PQ units are C-aligned, as in Rust segment_geometry: Eight used to
   balance them (34 MB -> 2 x 17 MB), which the PQ frame's unit_offset / C cannot
   carry (closed with reason 5).
-- Open: 34 MB PQ Eight <-> Eight direct on loopback (no relay) stalls in some runs
-  past a 60 s timeout. Through lossy_relay.py, and against Rust in both directions,
-  it passes.
+- IK over real RTTs (10 MB echo, 6 runs/cell, relay with 16 MiB buffers): Eight <-> Eight
+  was 1.3-1.8 s at 20 ms RTT, 2.1-3.0 s at 50 ms, 2.4-3.0 s at 20 ms with the first 1204 B
+  trial dropped; Rust <-> Rust 0.54-0.57 / 1.25-1.29 / 1.35-1.78 s. Cause: the endpoint
+  socket (platform/socket.8 bind) kept the default 208 KiB receive buffer, so loopback
+  bursts overflowed it (Udp6RcvbufErrors, 500-1500 per run) - loss nobody configured,
+  which the congestion controller answered. Rust native_sockets sets 16 MiB
+  (SO_RCVBUFFORCE, else SO_RCVBUF). The relay itself had the same defect (default
+  buffers: about 1100-1500 uncounted drops per run), fixed first. After (all fixes
+  below too): 0.62-0.64 / 1.33-1.37 / 1.14-1.16 s, Rust same run 0.54-0.58 / 1.25-1.29 /
+  1.46-1.58 s. A 4 MB/s bottleneck was and is equal (6.4-8.2 s). Remaining: Eight about
+  60-80 ms slower at 20-50 ms RTT, not traced further.
+- 34 MB PQ Eight <-> Eight direct (no relay) stalled past 60 s in 16/24 runs (3
+  parallel streams), two causes:
+  1. Same receive-buffer drops (fixed above): 24/24 passed then, but bimodal (1.05 s or
+     8.7 s). The slow mode: the PQ encoder plan job for the 32 MiB unit ran on the pump
+     thread in 400 us slices, but frame_service kept granting slices until the 20 ms
+     epoch ended, so no datagram was ingested for ~20 ms; the ACKs of the first flight
+     looked lost (spurious), startup ended at a few hundred packets/s and grew linearly.
+     Rust runs one FEC_ENCODE_SLICE_NS slice per pump pass and goes back to recv.
+     Fixed (connection.8 encode_slice_ran, pump/frame.8 frame_service): the epoch ends
+     after a sliced encode visit. After: EE 8/8 0.98-1.08 s.
+  2. Under receive loss (reproduced with a build forced to 208 KiB socket buffers: EE
+     7/24 runs stalled; Rust sender into the same Eight receiver 16/16 passed) the
+     sender dropped the 445 KB tail unit as it finished: stp_send_retain charged the
+     whole message (34 MB) against the 64 MiB quota next to the first unit's 32 MiB
+     startup lease. Its losses were never repaired. Rust charges a unit's own bytes
+     (a segmented unit holds its segment copy) and checks the PQ unit's quota only at
+     root seal (p4_seal_retained: forget when delivered enough, else acquire or
+     forget). Fixed in send/queue.8 (Stp_Send_Unit.leased, stp_send_lease) and
+     send/repair.8 stp_send_close_root. After: small-buffer EE 24/24 + 10/10; normal
+     build EE direct 30/30 at 0.75-1.14 s; ER 6/6 0.95-1.01 s, RE 6/6 0.90-1.08 s,
+     RR 6/6 0.82-0.98 s.
+- lossy_relay.py: --drop-nth DIR:FIRST:COUNT[:EVERY] for targeted drops.
 
 ## Guides (notes)
 
