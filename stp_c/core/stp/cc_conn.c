@@ -159,6 +159,7 @@ void cc_growth_init(cc_growth *g, uint64_t now, uint64_t floor)
     g->receipt_not_before_ns = now;
     g->epoch_ns = now;
     g->app_limited_since_ns = now;
+    g->backlogged = false;
 }
 
 void cc_growth_resume_after_quiet(cc_growth *g, uint64_t now, uint64_t quiet_ns, uint64_t rtt_ns)
@@ -289,7 +290,9 @@ bool cc_apply_loss(cc_state *s, uint64_t send_time, uint64_t now, uint64_t max_p
         uint64_t boundary = (uint64_t)((double)s->event_rate_upps * CC_SHIP.rate_rp);
         discovered = (discovered + boundary) / 2;
     }
-    if (cc_startup_active(s)) {
+    /* only against backlogged evidence: an idle or app-limited window
+     * measured the application, not the path (PROTOCOL.md, "Startup") */
+    if (cc_startup_active(s) && s->growth.backlogged) {
         uint64_t c = cc_growth_ceiling(&s->growth);
         if (c < discovered) discovered = c;
     }
@@ -346,7 +349,9 @@ bool cc_apply_ecn(cc_state *s, uint64_t now, uint64_t max_pps)
         uint64_t r_pg = (uint64_t)((double)s->event_rate_upps * CC_SHIP.rate_pg);
         discovered = r_pg + (uint64_t)((double)cc_sat_sub(discovered, r_pg) * 0.5);
     }
-    if (cc_startup_active(s)) {
+    /* only against backlogged evidence: an idle or app-limited window
+     * measured the application, not the path (PROTOCOL.md, "Startup") */
+    if (cc_startup_active(s) && s->growth.backlogged) {
         uint64_t c = cc_growth_ceiling(&s->growth);
         if (c < discovered) discovered = c;
     }

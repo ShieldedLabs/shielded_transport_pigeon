@@ -392,6 +392,7 @@ void tx_cc_ack_done(stp_assoc *a, cx_ns rtt, bool ce, uint64_t sample, uint64_t 
     if (s->growth.sample_span_ns) { /* PQ risk anchor ratchet (PROTOCOL.md, "Design loss and risk") */
         bool limited = !t->risk.window_clean;
         t->risk.window_clean = true;
+        s->growth.backlogged = !limited;
         note_risk_limited(t, active);
         fec_risk_delivery(&t->risk, s->growth.sample_rate_upps, s->growth.sample_span_ns, limited, n);
     }

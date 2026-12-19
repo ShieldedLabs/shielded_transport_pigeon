@@ -302,8 +302,10 @@ void cc_startup_tu(cc_state *s, uint64_t tu, uint64_t now)
     g->last_rate_upps = r ? r : 1;
     uint64_t fc = cc_mul_div(g->fresh.ceiling_upps, old, charge), sc = cc_mul_div(g->shadow.ceiling_upps, old, charge);
     uint64_t als = g->app_limited_since_ns;
+    bool backlogged = g->backlogged;
     cc_growth_init(g, now, 1);
     g->app_limited_since_ns = als;
+    g->backlogged = backlogged;
     g->fresh.ceiling_upps = fc ? fc : 1;
     g->shadow.ceiling_upps = sc ? sc : 1;
     g->last_rate_upps = r ? r : 1;

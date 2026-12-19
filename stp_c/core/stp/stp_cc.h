@@ -84,6 +84,10 @@ typedef struct {
     /* the last cc_growth_samples' closed fresh window as one delivery-rate
      * sample (Rust acknowledged_samples' return); span 0: none */
     uint64_t sample_rate_upps, sample_span_ns;
+    /* the last closed fresh window was backlogged: not application-limited,
+     * data-active and outside an outage throughout (Rust
+     * DeliveryGrowth.backlogged; PROTOCOL.md, "Startup exit") */
+    bool backlogged;
 } cc_growth;
 
 typedef struct {
