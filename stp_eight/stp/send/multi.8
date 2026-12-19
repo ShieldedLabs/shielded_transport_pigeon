@@ -19,6 +19,14 @@ type Stp_Send_Multi struct {
     codec_pending uint64
 }
 
+// The connection's FEC profile: 1 on pqIK3 (PQ FEC units), 0 on Noise IK.
+func stp_send_multi_set_pq(m *Stp_Send_Multi, pq uint64) void {
+    for var i uint64 = (0).(uint64); (i < (m).count) {
+        stp_send_at[Stp_Send_Queue]((m).queues, i).pq = pq
+        i += 1
+    }
+}
+
 func stp_send_multi_init(m *Stp_Send_Multi, policies [*]uint8, queues *Stp_Send_Queue, count uint64) bool {
     if ((count == 0) || (count > 64)) {
         return false

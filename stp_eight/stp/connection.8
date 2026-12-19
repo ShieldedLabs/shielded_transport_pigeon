@@ -2350,6 +2350,7 @@ func stp_connection_waited(c *Stp_Connection, start uint64, due uint64, resumed 
                         kind = (5).(uint64)
                         var _local_11 [1]uint64
                         var written *uint64 = ((_local_11).data).(*uint64)
+                        stp_send_multi_set_pq(*((c).send), (c.association.magic1 == STP_PQ3_MAGIC1).(uint64))
                         if (stp_send_multi_packet(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written) != 1) {
                             stp_connection_close(c, now, (5).(uint64))
                             return false
@@ -2386,6 +2387,7 @@ func stp_connection_waited(c *Stp_Connection, start uint64, due uint64, resumed 
                         }
                         var _local_12 [1]uint64
                         var written *uint64 = ((_local_12).data).(*uint64)
+                        stp_send_multi_set_pq(*((c).send), (c.association.magic1 == STP_PQ3_MAGIC1).(uint64))
                         var status uint64 = stp_send_multi_packet(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written)
                         stp_connection_local_demand(c)
                         (c).local_service_fill_empty = (((status != 1))).(uint64)

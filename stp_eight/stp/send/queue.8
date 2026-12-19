@@ -4,6 +4,7 @@ using #import _ "../wire"
 using #import _ "../statistics"
 using #import _ "../platform/atomic"
 using #import _ "../platform/wait"
+using #import _ "../fec_pq/fec_pq"
 func stp_send_at[T](base *T, index uint64) *T {
     return (base.([*]uint8) + index * sizeof(T).(uint64)).(*T)
 }
@@ -114,6 +115,8 @@ type Stp_Send_Queue struct {
     retained_limit uint64
     retained_slots uint64
     fec uint64
+    // 1 on a pqIK3 connection: FEC units use the PQ profile (fec_pq, PROTOCOL.md "PQ FEC").
+    pq uint64
     unit_cap uint64
     packet_class uint64
     packet_has_class uint64
@@ -185,6 +188,7 @@ func stp_send_queue_init_ready(q *Stp_Send_Queue, sources *Stp_Send_Source, coun
     (q).p4_outage = (0).(uint64)
     (q).retained_bytes = (0).(uint64)
     (q).fec = (0).(uint64)
+    (q).pq = (0).(uint64)
     (q).packet_class = (0).(uint64)
     (q).packet_has_class = (0).(uint64)
     (q).pending = (0).(uint64)
@@ -1014,6 +1018,27 @@ func stp_send_start(q *Stp_Send_Queue) bool {
     return true
 }
 
+// PQ symbol size for a unit of unit_len at this payload (Rust pq_symbol_bytes): the
+// largest symbol a datagram carries after the kind 4 (20) or kind 6 (29) header; 0
+// when the unit fits one symbol (or no symbol fits). Pieced symbols are not used yet.
+func stp_send_pq_symbol(unit_len uint64, payload uint64, header uint64) uint64 {
+    var width uint64 = 0
+    var n uint64 = 0
+    if !fec_pq_symbol_for_payload(payload, header, *width, *n) { return 0 }
+    if n != 1 || unit_len <= width { return 0 }
+    if fec_pq_block_count(unit_len, width) == 0 { return 0 }
+    return width
+}
+
+// Whether the active source goes as FEC (Rust fec_block_bytes): not when it fits one
+// datagram as kind 1; on PQ also not when its first unit is one symbol.
+func stp_send_fec_wanted(q *Stp_Send_Queue, s *Stp_Send_Source, payload uint64) bool {
+    if (q).fec == 0 || (s).len <= payload - 3 { return false }
+    if (q).pq == 0 { return true }
+    if (s).len > FEC_PQ_UNIT_CAP { return true }
+    return stp_send_pq_symbol((s).len, payload, 20) != 0
+}
+
 func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) bool {
     if (((((q).pending != 0) || ((q).unit < (q).unit_count)) || (stp_send_start(q) == false)) || (payload < STP_MIN_DATA_BYTES)) {
         return false
@@ -1023,7 +1048,9 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
         return false
     }
     var cap uint64 = (q).unit_cap
-    if ((cap < STP_MIN_UNIT_BYTES) || (cap > 2097152)) {
+    if (q).pq != 0 {
+        cap = FEC_PQ_UNIT_CAP
+    } else if ((cap < STP_MIN_UNIT_BYTES) || (cap > 2097152)) {
         return false
     }
     if (((s).len > cap) && ((s).segmented == 0)) {
@@ -1042,7 +1069,21 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
     if (width > (len - (1).(uint64))) {
         width = (len - (1).(uint64))
     }
-    if (width < STP_MIN_SYMBOL_BYTES) {
+    if (q).pq != 0 {
+        var header uint64 = 20
+        if (s).segmented != 0 { header = 29 }
+        width = stp_send_pq_symbol(len, payload, header)
+        if width == 0 && (s).segmented != 0 && len < (s).len - (s).offset {
+            return false
+        }
+        if width == 0 && (s).segmented != 0 {
+            // The last unit of a segmented message may be one symbol (K = 1).
+            var n1 uint64 = 0
+            if !fec_pq_symbol_for_payload(payload, header, *width, *n1) || n1 != 1 { return false }
+            if len > width { return false }
+        }
+        if width == 0 { return false }
+    } else if (width < STP_MIN_SYMBOL_BYTES) {
         return false
     }
     var k uint64 = (((len + width) - (1).(uint64)) / width)
@@ -1140,7 +1181,8 @@ func stp_send_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_
     (f).total = (s).len
     (f).data = ((s).data + (s).offset)
     var remaining uint64 = ((s).len - (s).offset)
-    if ((((q).unit < (q).unit_count) || ((s).segmented != 0)) || (((q).fec != 0) && ((s).len > (payload - (3).(uint64))))) {
+    (f).pq = (0).(uint64)
+    if ((((q).unit < (q).unit_count) || ((s).segmented != 0)) || stp_send_fec_wanted(q, s, payload)) {
         if ((q).unit >= (q).unit_count) {
             return (3).(uint64)
         }
@@ -1150,6 +1192,11 @@ func stp_send_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_
         if ((u).len < (s).len) {
             header = (37).(uint64)
             (f).kind = (6).(uint64)
+        }
+        if (q).pq != 0 {
+            (f).pq = 1
+            header = 20
+            if (f).kind == 6 { header = 29 }
         }
         if (space < (header + (u).width)) {
             return (0).(uint64)

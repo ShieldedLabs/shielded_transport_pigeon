@@ -78,7 +78,7 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         return (1).(uint64)
     }
     var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
-    if (((q).unit < (q).unit_count) || (((s).segmented == 0) && (((q).fec == 0) || ((s).len <= (payload - (3).(uint64)))))) {
+    if (((q).unit < (q).unit_count) || (((s).segmented == 0) && (stp_send_fec_wanted(q, s, payload) == false))) {
         return (0).(uint64)
     }
     if (((p).have_root == 0) || ((p).root != (s).root)) {
@@ -103,11 +103,18 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
     if ((exposure).geometry_guard != 0) {
         cap = stp_math_min(cap, ((8).(uint64) * width))
     }
+    if (q).pq != 0 { cap = FEC_PQ_UNIT_CAP }
     (q).unit_cap = cap
     var len uint64 = stp_send_unit_len(((s).len - (s).offset), cap)
     width = stp_math_min((payload - (21).(uint64)), (16383).(uint64))
     if (((s).segmented != 0) || ((s).len > cap)) {
         width = stp_math_min((payload - (37).(uint64)), stp_math_max((len - (1).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64)))
+    }
+    if (q).pq != 0 {
+        var header uint64 = 20
+        if (s).segmented != 0 || (s).len > cap { header = 29 }
+        var n1 uint64 = 0
+        if !fec_pq_symbol_for_payload(payload, header, *width, *n1) || n1 != 1 { return (2).(uint64) }
     }
     var k uint64 = stp_math_div_ceil(len, width)
     var admission Stp_Target_Risk_Admission = (p).admission
@@ -120,7 +127,12 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         // stays); root packets ceil(k * total / len).
         stp_target_risk_admission(risk, cfg, (q).now, stp_math_mul_div(k, (s).len, len, 1), *admission)
     }
-    var status uint64 = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
+    var status uint64 = (0).(uint64)
+    if (q).pq != 0 {
+        status = stp_target_pq_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
+    } else {
+        status = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
+    }
     if (status != 0) {
         return ((10).(uint64) + status)
     }

@@ -7,6 +7,7 @@ using #import _ "planner"
 using #import _ "../wire"
 using #import _ "../fec/adaptive"
 using #import _ "../fec/target"
+using #import _ "../fec_pq/fec_pq"
 using #import _ "../wirehair/codec"
 using #import _ "../wirehair/cache"
 // Rust V7-2 (b24ee4b/ed13f65, stp.rs FEC_ENCODE_SLICE_NS; Brevis bcdfed3f9 uses the same
@@ -37,6 +38,10 @@ type Stp_Codec_Pool struct {
 
 type Stp_Send_Policy struct {
     q *Stp_Send_Queue
+    // PQ FEC (fec_pq): the encoder of the unit named by pq_key.
+    pq_have uint64
+    pq_key Stp_Wh_Cache_Key
+    pq_enc FecPqEncoder
     fec *StpFecState
     planner Stp_Send_Planner
     cfg Stp_Target_Config
@@ -707,9 +712,53 @@ func stp_send_policy_encode_drive(s *Stp_Send_Policy) bool {
     return (((s).encode_phase != 0) && ((s).encode_unit != *((s).prefetch)))
 }
 
+// PQ unit symbol id into s.symbol (Rust fec_pq Encoder): a source symbol is the unit's
+// bytes; a repair symbol comes from the unit's encoder, built on first use.
+#local func pq_encode(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, id uint64) uint64 {
+    if (u).width == 0 || (s).symbol_capacity < (u).width { return STP_WH_INVALID_INPUT }
+    if id < (u).k {
+        var off uint64 = id * (u).width
+        var n uint64 = stp_math_min((u).width, (u).len - off)
+        stp_copy((s).symbol, (source).data + ((u).offset + off), n)
+        (s).scratch_written = n
+        return STP_WH_SUCCESS
+    }
+    var key Stp_Wh_Cache_Key
+    key.queue = ((s).q).(uint64)
+    key.unit = (u).(uint64)
+    key.id = (u).id
+    key.source = (source).(uint64)
+    key.data = ((source).data).(uint64)
+    key.token = (source).token
+    key.offset = (u).offset
+    key.len = (u).len
+    key.width = (u).width
+    if (s).pq_have == 0 || stp_wh_cache_key_equal(*(s).pq_key, *key) == false {
+        if (s).pq_have != 0 { fec_pq_encoder_free(*(s).pq_enc); (s).pq_have = 0 }
+        var job FecPqEncodeJob
+        if !fec_pq_encode_job_new(*job, (source).data, (source).len, (u).offset, (u).len, (u).width) {
+            return STP_WH_INVALID_INPUT
+        }
+        var budget Wh3Budget = wh3_budget_unlimited()
+        if fec_pq_encode_job_run(*job, *budget) != WH3_JOB_READY || !fec_pq_encode_job_finish(*job, *(s).pq_enc) {
+            fec_pq_encode_job_free(*job)
+            return STP_WH_ERROR
+        }
+        (s).pq_key = key
+        (s).pq_have = 1
+    }
+    var n uint64 = fec_pq_encoder_block_into(*(s).pq_enc, id.(uint32), (s).symbol, (s).symbol_capacity)
+    if n == 0 { return STP_WH_ERROR }
+    (s).scratch_written = n
+    return STP_WH_SUCCESS
+}
+
 func stp_send_policy_encode(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, id uint64) uint64 {
     if (((u).state == 0) || ((source).state == 0)) {
         return STP_WH_INVALID_INPUT
+    }
+    if ((s).q).pq != 0 {
+        return pq_encode(s, u, source, id)
     }
     if ((s).incremental != 0) {
         if ((s).encode_ready != 0) {
