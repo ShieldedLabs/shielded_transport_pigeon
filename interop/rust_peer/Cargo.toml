@@ -1,0 +1,15 @@
+# Rust echo peer of the cross-implementation interop matrix (interop/matrix.sh),
+# built against ../../stp_rust:
+#   cargo build --release --manifest-path interop/rust_peer/Cargo.toml
+[package]
+name = "stp_matrix_rust_peer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+shielded_transport_pigeon = { path = "../../stp_rust" }
+curve25519-dalek = "4.1.3"
+
+[workspace]

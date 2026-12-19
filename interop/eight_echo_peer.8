@@ -1,0 +1,307 @@
+// Eight echo peer of the cross-implementation interop matrix (interop/matrix.sh,
+// interop/README.md "Common peer interface"; derived from stp_eight/tests/stp_echo_peer.8).
+// Loopback [::1].
+//   eight_echo_peer s MYPORT PEERPORT COUNT [DRAIN_MS]  echoes COUNT messages, then
+//                                       lingers DRAIN_MS (default 30000), prints PASS
+//   eight_echo_peer c MYPORT PEERPORT SIZE[,SIZE...] [DELAY_MS]
+//                                       connects to [::1]:PEERPORT from MYPORT, sends
+//                                       each message and checks its echo; PASS/FAIL
+//   optional trailing BIND_IP (and for c, SERVER_IP), default ::1
+// Keys: a 32-byte secret, byte i = i + base (server 101, client 1). Noise IK: the
+// X25519 private key. STP_PQ=1: pqIK3 from the 128-byte identity seed ChaCha20
+// (key = secret, nonce 0, blocks 0 and 1) expands the secret to (Rust
+// new_keypair_from_connect_magic1_with_seed); the address key is the identity id.
+// Message i of n bytes is byte j = (j*31 + i*7 + (j>>11)) & 255; the client prints
+// the FNV-1a 64 hash of each echo. Exit 0 on PASS, 1 on FAIL or timeout.
+// Public API plus the crypto package's ChaCha20 block. The server starts with no
+// listening identity and calls stp_try_listen once its socket is up; the client
+// never listens. MYPORT 0 binds an OS-chosen port (printed as "PORT n").
+// Build: 8.exe interop/eight_echo_peer.8 -out BUILD/eight_peer
+#import stp "../stp_eight/stp"
+#import chacha "../stp_eight/stp/crypto/chacha20_poly1305"
+#import fmt "format"
+#import os "os"
+#import process "process"
+
+type Node struct {
+    memory *stp.Stp_Memory
+    ctx *stp.Stp_Ctx
+    identity stp.Stp_Endpoint_Identity
+    hash [64]uint8
+    connected bool
+    disconnected bool
+    reason uint64
+    failed bool
+    echo bool
+    received uint64
+}
+
+#local var node Node
+
+#local func number(s string) uint64 {
+    var v uint64 = 0
+    for i := 0; i < s.count { v = v * 10 + (s[i] - '0').(uint64); i += 1 }
+    return v
+}
+
+#local func secret(base uint8, out [*]uint8) void {
+    for i := 0.(uint64); i < 32 { out[i] = (i.(uint8) + base).(uint8); i += 1 }
+}
+
+#local func fill(p [*]uint8, len uint64, seed uint64) void {
+    for j := 0.(uint64); j < len { p[j] = ((j * 31 + seed * 7 + (j >> 11)) & 255).(uint8); j += 1 }
+}
+
+#local func hex(c uint8) uint64 {
+    if c >= '0' && c <= '9' { return (c - '0').(uint64) }
+    if c >= 'a' && c <= 'f' { return (c - 'a').(uint64) + 10 }
+    return (c - 'A').(uint64) + 10
+}
+
+// IPv6 text with at most one "::" (no embedded IPv4) into out[16].
+#local func parse_ip(s string, out [*]uint8) void {
+    var groups [8]uint64
+    var count uint64 = 0
+    var gap uint64 = 8
+    var i = 0
+    for i < s.count {
+        if s[i] == ':' && i + 1 < s.count && s[i + 1] == ':' { gap = count; i += 2; continue }
+        if s[i] == ':' { i += 1; continue }
+        var v uint64 = 0
+        for i < s.count && s[i] != ':' { v = v * 16 + hex(s[i]); i += 1 }
+        groups[count] = v; count += 1
+    }
+    for j := 0.(uint64); j < 16 { out[j] = 0; j += 1 }
+    var at uint64 = 0
+    for g := 0.(uint64); g < count {
+        if g == gap { at = 8 - (count - g) }
+        out[at * 2] = (groups[g] >> 8).(uint8); out[at * 2 + 1] = (groups[g] & 255).(uint8)
+        at += 1; g += 1
+    }
+}
+
+#local var bind_ip string = "::1"
+#local var use_pq = false
+#local var pq_identity [1]stp.Stp_Pq3_Identity
+
+#local func pq_seed(base uint8, out [*]uint8) void {
+    var key [32]uint8
+    var nonce [12]uint8
+    secret(base, key.data)
+    for i := 0; i < 12 { nonce[i] = 0; i += 1 }
+    chacha.chacha20_block(key.data, nonce.data, 0, out)
+    var block [64]uint8
+    chacha.chacha20_block(key.data, nonce.data, 1, block.data)
+    for i := 0; i < 64 { out[64 + i] = block[i]; i += 1 }
+}
+
+#local func start(n *Node, base uint8, port uint64) void {
+    n.memory = stp.stp_memory_init(1 << 30, 1 << 29)
+    assert(n.memory != null)
+    var c stp.Stp_Context_Config
+    stp.stp_context_config_default(*c, 67108992)
+    stp.stp_transport_config_default(*c.tuning)
+    c.startup_retain_off = (process.GetEnvironment("STP_STARTUP_RETAIN") == "0").(uint64)
+    c.tuning.applications.count = 1; c.tuning.applications.ids[0] = 0xd6647f915c394a7c
+    c.tuning.maximum = 67108992
+    c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 2048; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
+    c.peers = 2
+    parse_ip(bind_ip, c.ip.data)
+    c.port = port
+    n.ctx = stp.stp_context_init(n.memory, *c)
+    if n.ctx == null { fmt.Println("FAIL cannot bind [{}]:{}", bind_ip, port); os.Exit(1) }
+    fmt.Println("PORT {}", stp.stp_local_port(n.ctx))
+    if use_pq {
+        var seed [128]uint8
+        pq_seed(base, seed.data)
+        stp.stp_pq3_identity_from_seed(*(pq_identity[0]), seed.data)
+        stp.stp_pq3_endpoint_identity(*n.identity, *(pq_identity[0]))
+        return
+    }
+    n.identity.magic = stp.STP_MAGIC1_NOISE
+    secret(base, n.identity.secret.data)
+    stp.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
+}
+
+// Rust fec_decode_max_slice_ns, in microseconds.
+#local func decode_slice_us(n *Node) uint64 {
+    var st stp.Stp_Endpoint_Stats
+    stp.stp_stats(n.ctx, *st)
+    return st.fec_decode_max_slice_ns / 1000
+}
+
+#local func step(n *Node) void {
+    var until = stp.stp_now() + 20000000
+    stp.stp_pump_ingest(n.ctx, 64, until)
+    stp.stp_pump_epoch(n.ctx, until, 256)
+    for var e = stp.stp_next_event(n.ctx); e != null {
+        if e.kind == stp.STP_EVENT_CONNECTED { n.connected = true; n.hash = e.handshake_hash }
+        if e.kind == stp.STP_EVENT_RECEIVED {
+            n.received += 1
+            if n.echo {
+                var copy = stp.stp_alloc(n.ctx, e.data.count.(uint64))
+                for j := 0; j < e.data.count { copy[j] = e.data[j]; j += 1 }
+                assert(stp.stp_send_message(n.ctx, e.handshake_hash.data, copy))
+                stp.stp_free(n.ctx, copy.data)
+            } else {
+                check(e.data)
+            }
+        }
+        if e.kind == stp.STP_EVENT_DISCONNECTED { n.disconnected = true; n.reason = e.reason }
+        if e.kind == stp.STP_EVENT_CONNECT_FAILED { n.failed = true }
+        stp.stp_free_event(e)
+        e = stp.stp_next_event(n.ctx)
+    }
+    stp.stp_pump_wait(n.ctx, stp.stp_now() + 1000000)
+}
+
+#local var want_len uint64 = 0
+#local var want_seed uint64 = 0
+#local var echo_ok bool = false
+#local var echo_bad bool = false
+#local var echo_fnv uint64 = 0
+#local var echo_got uint64 = 0
+
+#local func check(data []uint8) void {
+    var h uint64 = 0xcbf29ce484222325
+    for j := 0; j < data.count { h = (h ^ data[j].(uint64)) * 0x100000001b3; j += 1 }
+    echo_fnv = h; echo_got = data.count.(uint64)
+    var ok = data.count.(uint64) == want_len
+    if ok {
+        for j := 0.(uint64); j < want_len {
+            if data[j] != ((j * 31 + want_seed * 7 + (j >> 11)) & 255).(uint8) { ok = false; break }
+            j += 1
+        }
+    }
+    if ok { echo_ok = true } else { echo_bad = true }
+}
+
+#local var fnv_text [16]uint8
+
+#local func fnv_hex(h uint64) string {
+    for i := 0; i < 16 {
+        var d = ((h >> (60 - 4 * i.(uint64))) & 15).(uint8)
+        if d < 10 { fnv_text[i] = '0' + d } else { fnv_text[i] = 'a' + d - 10 }
+        i += 1
+    }
+    var s string
+    s.data = fnv_text.data
+    s.count = 16
+    return s
+}
+
+func main(args []string) void {
+    if args.count < 5 { fmt.Println("usage: stp_echo_peer s MYPORT PEERPORT COUNT [DRAIN_MS] | c MYPORT PEERPORT SIZES [DELAY_MS]"); os.Exit(2) }
+    var t_start = stp.stp_now()
+    var deadline = t_start + 300000000000
+    use_pq = process.GetEnvironment("STP_PQ") == "1"
+    // Optional: argument 6 is the address to bind, argument 7 (client) the server address.
+    if args.count >= 7 { bind_ip = args[6] }
+    var target_ip string = "::1"
+    if args.count >= 8 { target_ip = args[7] }
+    if args[1] == "s" {
+        node.echo = true
+        start(*node, 101, number(args[2]))
+        // Listen only after the socket is up and has been pumped.
+        var warm = stp.stp_now() + 100000000
+        for stp.stp_now() < warm { step(*node) }
+        assert(stp.stp_try_listen(node.ctx, *node.identity))
+        fmt.Println("LISTENING")
+        var count = number(args[4])
+        for node.received < count {
+            if stp.stp_now() > deadline { fmt.Println("FAIL timeout after {} messages", node.received); os.Exit(1) }
+            step(*node)
+        }
+        // The last echo is only enqueued: at a 175-byte path a 3 MB echo takes seconds.
+        var drain uint64 = 30000
+        if args.count >= 6 && number(args[5]) > 0 { drain = number(args[5]) }
+        var linger = stp.stp_now() + drain * 1000000
+        for stp.stp_now() < linger { step(*node) }
+        fmt.Println("PASS {} messages in {} ms fec_decode_max_slice_us {}", count, (stp.stp_now() - t_start) / 1000000, decode_slice_us(*node))
+        os.Exit(0)
+    }
+    start(*node, 1, number(args[2]))
+    var target stp.Stp_Endpoint_Address
+    parse_ip(target_ip, target.ip.data); target.port = number(args[3]); target.magic = stp.STP_MAGIC1_NOISE
+    if use_pq {
+        var server_seed [128]uint8
+        pq_seed(101, server_seed.data)
+        var server_pq [1]stp.Stp_Pq3_Identity
+        stp.stp_pq3_identity_from_seed(*(server_pq[0]), server_seed.data)
+        var server_identity stp.Stp_Endpoint_Identity
+        stp.stp_pq3_endpoint_identity(*server_identity, *(server_pq[0]))
+        target.magic = stp.STP_PQ3_MAGIC1
+        for k := 0.(uint64); k < 32 { target.public_key[k] = server_identity.public_key[k]; k += 1 }
+    } else {
+        var server_secret [32]uint8
+        secret(101, server_secret.data)
+        stp.stp_x25519_public(server_secret.data, target.public_key.data)
+    }
+    // Round-trip the address through its text form, as a user would.
+    var text [128]uint8
+    var text_len = stp.stp_format_endpoint_address(*target, text[:])
+    fmt.Println("connecting to {}", text[0:text_len].(string))
+    var address stp.Stp_Endpoint_Address
+    assert(stp.stp_parse_endpoint_address(*address, text[0:text_len]))
+    // Make every message before connecting (as stp_peer and stp_c cpeer 45987f0):
+    // filling a large one on this, the only thread, after connect leaves the socket
+    // unread long enough to skew the server's first RTT sample.
+    var list = args[4]
+    var made [256][]uint8
+    var made_count uint64 = 0
+    var p = 0
+    for p < list.count {
+        var q = p
+        for q < list.count && list[q] != ',' { q += 1 }
+        var mlen = number(list[p:q])
+        p = q + 1
+        assert(made_count < 256)
+        made[made_count] = stp.stp_alloc(node.ctx, mlen)
+        fill(made[made_count].data, mlen, made_count)
+        made_count += 1
+    }
+    assert(stp.stp_try_connect(node.ctx, *node.identity, *address))
+    for !node.connected {
+        if stp.stp_now() > deadline { fmt.Println("FAIL connect timeout"); os.Exit(1) }
+        step(*node)
+        if node.failed {
+            // The handshake was lost (a pq KeyFetch is sent once, PROTOCOL.md 3.1):
+            // retrying is the application's part. Back off 100-355 ms (as stp_peer).
+            node.failed = false
+            fmt.Println("connect failed, retrying")
+            var again = stp.stp_now() + 100000000 + ((stp.stp_now() >> 10) & 255) * 1000000
+            for stp.stp_now() < again { step(*node) }
+            for !stp.stp_try_connect(node.ctx, *node.identity, *address) {
+                if stp.stp_now() > deadline { fmt.Println("FAIL connect timeout"); os.Exit(1) }
+                step(*node)
+            }
+        }
+    }
+    var t_conn = stp.stp_now()
+    fmt.Println("connected after {} ms", (t_conn - t_start) / 1000000)
+    if args.count >= 6 {
+        var delay = t_conn + number(args[5]) * 1000000
+        for stp.stp_now() < delay { step(*node) }
+    }
+    var i uint64 = 0
+    for i < made_count {
+        var message = made[i]
+        var len = message.count.(uint64)
+        want_len = len; want_seed = i; echo_ok = false; echo_bad = false
+        var t0 = stp.stp_now()
+        assert(stp.stp_send_message(node.ctx, node.hash.data, message))
+        stp.stp_free(node.ctx, message.data)
+        for !echo_ok {
+            if echo_bad { fmt.Println("FAIL echo mismatch message {} bytes {} fnv {}", i, echo_got, fnv_hex(echo_fnv)); os.Exit(1) }
+            if node.disconnected { fmt.Println("FAIL disconnected reason {}", node.reason); os.Exit(1) }
+            if stp.stp_now() > deadline { fmt.Println("FAIL timeout after {} messages", i); os.Exit(1) }
+            step(*node)
+        }
+        fmt.Println("ok message {} bytes {} round trip {} ms fnv {}", i, len, (stp.stp_now() - t0) / 1000000, fnv_hex(echo_fnv))
+        i += 1
+    }
+    var linger = stp.stp_now() + 500000000
+    for stp.stp_now() < linger { step(*node) }
+    fmt.Println("PASS {} messages in {} ms fec_decode_max_slice_us {}", i, (stp.stp_now() - t_start) / 1000000, decode_slice_us(*node))
+    os.Exit(0)
+}
