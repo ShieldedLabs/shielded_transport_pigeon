@@ -1,0 +1,47 @@
+// rx_backlog_test: the RX hello backlog holds Rust's HELLO_BACKLOG (1024)
+// ClientHellos behind a full exceptional FIFO, whatever the FIFO size and peer
+// count, and its record pages are allocated by a burst and given back when it
+// drains: an idle path holds none. Fake 359-byte hellos from distinct ports
+// go straight into stp_rx_path_ingest; stp_rx_path_step then consumes them
+// (their Noise fails).
+//   clb ./ ./transport_stp/bench/rx_backlog_test.lbc /tmp/rx_backlog_test --target_linux_nolibc --ai -r
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = rxb_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+#invocā "../rx_path.lbc"
+#invocā "../wire.lbc"
+#invocā "../../fulcra/stp_udp_packet.lbc"
+
+prōcēdūra fail([]n8 why; n64 v;) { cli_print("FAIL rx_backlog_test ",); cli_print(why,); print(" {}\n", v,); cli_exit(1,); }
+variābilis n64 noise;
+prōcēdūra entropy(@n8 out; n64 n; -> n1;) { dum n64 i = 0; i < n { noise% = noise% * 6364136223846793005 + 1442695040888963407; (out + (@n8)i)% = (n8)(noise% >> 33); i += 1; } #refer 1; }
+prōcēdūra pages(@Stp_Rx_Path path; -> n64;) { n64 n = 0; dum n64 k = 0; k < 16 { sī path.backlog_pages[k]% { n += 1; } k += 1; } #refer n; }
+prōcēdūra rxb_main()
+{
+   @n8 mem = stp_linux_memory_init(1073741824, 268435456,); adfirmā(mem,);
+   @Stp_Context_Config c = campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;}, 0,); c.linux_port% = 42473; stp_context_config_default(c, 2_000_000,);
+   @STPCtx s = stp_context_init_linux(mem, c,); adfirmā(s,);
+   @n8 e = (@n8)stp_ctx_endpoint_address(s,);
+   @Stp_Rx_Path path = campō_adlocā<Stp_Rx_Path,>(1,).i;
+   sī stp_rx_path_init(path, e, mem, 16, 4, 42474,) == 0 { fail("init", 0,); }
+   sī path.backlog_capacity% != 1024 || pages(path,) != 0 { fail("idle backlog", pages(path,),); }
+   @n8 d = campō_adlocā<n8,>(359,).i; @Stp_Udp_Packet pk = campō_adlocā<Stp_Udp_Packet,>(1,).i;
+   n64 admitted = 0;
+   dum n64 i = 0; i < 1100 {
+      memoriam_statue([]n8.{d, 359,}, 0,); stp_store_le(d, 6, STP_MAGIC1_NOISE,); stp_store_le(d + (@n8)8, 8, i + 1,);
+      memoriam_statue([]Stp_Udp_Packet.{.i=pk;.m=1;}, 0,);
+      pk.data% = d; pk.capacity% = 359; pk.length% = 359; pk.port% = 20000 + i; pk.ip[10]% = 255; pk.ip[11]% = 255; pk.ip[12]% = 127; pk.ip[15]% = 1;
+      sī stp_rx_path_ingest(path, pk,) { admitted += 1; }
+      i += 1;
+   }
+   // 4 in the exceptional FIFO, 1024 behind it.
+   sī admitted != 1028 || path.backlog_count% != 1024 || path.backlog_full% != 72 { fail("admitted", admitted,); }
+   sī pages(path,) != 16 { fail("pages in a full backlog", pages(path,),); }
+   n64 steps = 0;
+   dum path.backlog_count% || path.exception_count% { stp_rx_path_step(path, entropy,); steps += 1; sī steps > 100000 { fail("never drained", path.backlog_count%,); } }
+   sī pages(path,) != 0 { fail("pages after drain", pages(path,),); }
+   sī stp_rx_path_destroy(path,) == 0 { fail("destroy", 0,); }
+   stp_destroy(s,);
+   print("PASS rx_backlog_test ({} steps)\n", steps,);
+}
