@@ -4,8 +4,8 @@
 //!   cargo run --release --example wh3_compare -- fail [K,K,..] [trials-scale]
 //!   cargo run --release --example wh3_compare -- speed [K,K,..] [S,S,..]
 //!
-//! fail: per trial, packets ids 0,1,2,.. are each lost with probability 1/2 (so about half the received packets are
-//! repairs) and the survivors are pushed in order until `Decoded`; the trial records how many it took beyond K.
+//! fail: per trial, packets ids 0,1,2,.. are each lost with probability 1/2 (WH3_LOSS=percent; WH3_REPAIRS_ONLY=1
+//! also drops every systematic packet) and the survivors are pushed in order until `Decoded`; the trial records how many it took beyond K.
 //! Printed: P(not decoded with K+0), K+1, K+2 received, with a 95% Wilson upper bound when zero failures.
 //! The PQ code is fixed per K (K-only keys, fixed seed), so trials differ only in the loss pattern; S = 64.
 //!
@@ -48,6 +48,8 @@ fn fail(ks: &[u32], scale: f64) {
         let t0 = Instant::now();
         let mut buf = vec![0u8; s as usize];
         let mut dec_prev: Option<Decoder> = None;
+        let loss_pct: u64 = std::env::var("WH3_LOSS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+        let repairs_only = std::env::var("WH3_REPAIRS_ONLY").is_ok();
         for t in 0..trials {
             let mut lr = Xs((t as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ ((k as u64) << 32) | 1);
             let mut dec = match dec_prev.take() {
@@ -57,7 +59,7 @@ fn fail(ks: &[u32], scale: f64) {
             let mut pushed = 0u32;
             let mut id = 0u32;
             let extra = loop {
-                if lr.next() & 1 == 0 {
+                if (lr.next() % 100) < loss_pct || (repairs_only && id < k) {
                     id += 1;
                     continue;
                 }
@@ -96,7 +98,7 @@ fn speed(ks: &[u32], ss: &[u32]) {
             let desc = Descriptor::new_pq(len, s).unwrap();
             let mut rng = Xs(0x1234_5678_9ABC_DEF1 ^ k as u64);
             let msg: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
-            let reps = ((200_000_000u64 / len.max(1)) as u32).clamp(3, 2000);
+            let reps = ((1_000_000_000u64 / len.max(1)) as u32).clamp(9, 4000);
             // encode
             let mut enc_t = Vec::new();
             for _ in 0..reps {
