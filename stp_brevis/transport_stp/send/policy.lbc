@@ -219,7 +219,6 @@ prōcēdūra pq_enc(@Stp_Send_Policy s; -> @Stp_Pq_Encoder;) { #refer (@Stp_Pq_E
 prōcēdūra pq_head(-> n64;) { n64 b = quot_octētī(Stp_Pq_Encoder); #refer ((b + 63) / 64) * 64; }
 #vulgā prōcēdūra stp_send_policy_release_big(@Stp_Send_Policy s;)
 {
-   stp_send_tag_pages_free(s.tag_pages,);
    sī s.big%==0 { #refer; }
    sī s.codec_lease% && s.workspace%==s.big% { stp_send_policy_encode_cancel(s,); }
    stp_memory_free((@Stp_Memory)s.memory%,s.big%,); s.big%=0; s.big_bytes%=0; s.big_ready%=0;

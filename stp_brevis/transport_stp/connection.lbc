@@ -559,11 +559,16 @@ prōcēdūra close_step(@Stp_Connection c; -> n1;)
    }
    stp_connection_release_big(c,); stp_receiver_clear(c.rx,); memoriam_statue([]Stp_Connection.{.i=c;.m=1;},0,); #refer 1;
 }
-// Big PQ encoder workspaces (send/policy.lbc pq_big_select) go back to the endpoint memory.
+// Connection teardown: big PQ encoder workspaces (send/policy.lbc pq_big_select) and the
+// paged send tags go back to the endpoint memory. Only here: pq_big_select also calls
+// stp_send_policy_release_big mid-connection, where the tags of packets in flight live on.
 prōcēdūra stp_connection_release_big(@Stp_Connection c;)
 {
    sī c.send.policies%==0 { #refer; }
-   dum n64 qi=0; qi<c.send.count% { stp_send_policy_release_big(stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)c.send.policies%,qi,),); qi+=1; }
+   dum n64 qi=0; qi<c.send.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)c.send.policies%,qi,);
+      stp_send_policy_release_big(p,); stp_send_tag_pages_free(p.tag_pages,); qi+=1;
+   }
 }
 // No idle timer or allocation: only committed generic probes advance the
 // ladder. ACKs, keepalives and PMTU probes never constitute app activity.
