@@ -10,6 +10,10 @@ Client talks to [::1]:FRONT (relay forwards to SERVER from BACK); the server tal
 --dir both|c2s|s2c   which direction loss/stall apply to (default both)
 --drop-size B[:N]  drop the first N (default 1) datagrams of exactly B bytes per applying
                 direction, e.g. --drop-size 1204 loses the first startup TU trial
+--drop-nth DIR:FIRST:COUNT[:EVERY]  targeted drop in DIR (c2s|s2c) of data datagrams (>= 1000 B),
+                counted from 1: of those numbered FIRST, FIRST+EVERY, ... (EVERY default 1), drop
+                COUNT. E.g. s2c:24300:200:2 drops every other one of 400 near a 34 MB tail.
+                Repeatable; independent of --dir
 --log FILE      one line per datagram: seconds since the first data datagram, direction, bytes, verdict
 Prints a summary on SIGTERM or after --seconds."""
 import argparse, heapq, random, select, signal, socket, sys, time
@@ -25,6 +29,7 @@ ap.add_argument("--seed", type=int, default=7)
 ap.add_argument("--seconds", type=float, default=300)
 ap.add_argument("--log", default="")
 ap.add_argument("--drop-size", action="append", default=[])
+ap.add_argument("--drop-nth", action="append", default=[])
 a = ap.parse_args()
 rng = random.Random(a.seed)
 log = open(a.log, "w") if a.log else None
@@ -33,6 +38,10 @@ for spec in a.drop_size:
     b, _, cnt = spec.partition(":")
     for d in ("c2s", "s2c"):
         if a.dir in ("both", d): dropsize[(d, int(b))] = int(cnt or 1)
+dropnth = []
+for spec in a.drop_nth:
+    p = spec.split(":"); dropnth.append((p[0], int(p[1]), int(p[2]), int(p[3]) if len(p) > 3 else 1))
+bigcount = {"c2s": 0, "s2c": 0}
 caddr = ("::1", a.client)
 front = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); front.bind(("::1", a.front))
 back = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); back.bind(("::1", a.back))
@@ -74,6 +83,14 @@ while time.time() < end:
         if not hs and t0 is None: t0 = now
         at = now + a.delay / 1000.0
         if log: log.write("%.6f %s %d " % (now - (t0 or now), d, n))
+        if not hs and n >= 1000:
+            bigcount[d] += 1; k = bigcount[d]; hit = False
+            for (dd, first, count, every) in dropnth:
+                if dd == d and k >= first and (k - first) % every == 0 and (k - first) // every < count: hit = True
+            if hit:
+                stat[d][1] += 1
+                if log: log.write("drop\n")
+                continue
         if not hs and applies:
             if dropsize.get((d, n), 0) > 0:
                 dropsize[(d, n)] -= 1; stat[d][1] += 1
