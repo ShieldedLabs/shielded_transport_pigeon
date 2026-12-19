@@ -33,11 +33,11 @@ prōcēdūra retained_unit(n64 sr; n64 n;) {
     @Stp_Send_Unit u = units[0];
     u.state% = 3; u.source% = 0; u.id% = 10; u.offset% = 0; u.len% = 334; u.width% = 120;
     u.k% = 3; u.n% = n; u.sent% = n; u.finalized% = 0; u.base% = 1; u.policy% = 4; u.sealed% = 1;
-    u.delivered% = 0; u.sources% = 0; u.lost% = 0; u.sr% = sr; u.topups% = 0; u.last_send% = 0;
+    u.delivered% = 0; u.sources% = 0; u.lost% = 0; u.sr% = sr; u.topups% = 0; u.last_send% = 0; u.charge% = 334;
     u.expires% = 0xffff_ffff_ffff_ffff; u.ready_order% = 1; u.pool_next% = 4; u.pool_prev% = 4;
     s.data% = data[0]; s.len% = 334; s.root% = 9; s.segmented% = 0; s.state% = 3; s.root_live% = 0; s.sr% = 0;
-    s.refs% = 1; s.retained_refs% = 1; s.emitted% = 1; s.offset% = 334; s.newer% = 0;
-    q.retained_bytes% = 334; q.unit_live% = 0; q.live_units% = 1; q.unit_free% = 1; q.ready_clock% = 1;
+    s.refs% = 1; s.emitted% = 1; s.offset% = 334; s.newer% = 0;
+    q.retained_bytes% = 334; q.retained_leases% = 1; q.unit_live% = 0; q.live_units% = 1; q.unit_free% = 1; q.ready_clock% = 1;
     dum n64 i = 1; i < 4 { units[i].state% = 0; units[i].pool_next% = i + 1; units[i].pool_prev% = 4; i += 1; }
     stp_send_tags_init(tags[0], 64,);
     dum n64 i = 0; i < n { check(stp_send_tag_commit(tags[0], 64, i + 1, 10, i, 120,), 1,); i += 1; }
@@ -73,11 +73,11 @@ prōcēdūra sr_queue_main() {
     // The retained unit is delivered: room, and the head starts retained.
     dum n64 i = 0; i < 3 { stp_send_tag_finalize(q, tags[0], 64, 4, i + 1, 0,); i += 1; }
     check(stp_send_sr_head_blocked(q,) == 0 && stp_send_has_unsent(q,), 12,);
-    check(stp_send_start(q,) && q.sr_blocked% == 0 && q.retained_bytes% == 900 && q.sr_messages% == 1, 13,);
+    check(stp_send_start(q,) && q.sr_blocked% == 0 && q.retained_bytes% == 900 && q.retained_leases% == 1, 13,);
     // Larger than the whole quota: starts unretained, no wait.
     fresh(); q.retained_limit% = 500; q.sr_retain% = 1;
     check(stp_send_submit(q, data[0], 900, 0, 3,), 14,);
-    check(stp_send_sr_head_blocked(q,) == 0 && stp_send_start(q,) && q.sr_unretained% == 1 && q.retained_bytes% == 0, 15,);
+    check(stp_send_sr_head_blocked(q,) == 0 && stp_send_start(q,) && q.retained_bytes% == 0 && q.retained_leases% == 0, 15,);
     // Plain messages (Rust startup_retention_resends_a_lost_single_datagram_message_first):
     // three 900-byte messages, one per datagram; B acknowledged, A lost; a newer D is
     // accepted, and A is resent whole before D.
@@ -119,5 +119,23 @@ prōcēdūra sr_queue_main() {
     // One acknowledged symbol: the receiver holds the identity, the window moves on.
     stp_send_tag_finalize(q, tags[0], 64, 4, 4, 0,);
     check(stp_send_sr_head_blocked(q,) == 0 && stp_send_start(q,), 36,);
+    // Per-unit leases (Rust start_segment / startup_hold): a 3000-byte message over a 1500-byte
+    // quota is segmented into 1000-byte units, each retained under its own lease; the next
+    // unit waits for room while the first holds 1000 bytes.
+    fresh(); q.fec% = 1; q.unit_cap% = 1000; q.retained_limit% = 1500; q.sr_retain% = 1;
+    check(stp_send_submit(q, data[0], 3000, 0, 40,), 37,);
+    check(stp_send_peek(q, 1200, 1200, frame,) == 3 && q.unit_len_next% == 1000 && q.retained_leases% == 0, 38,);
+    check(stp_send_plan(q, 1200, 2, 4,), 39,);
+    check(q.retained_bytes% == 1000 && q.retained_leases% == 1 && units[q.unit%].charge% == 1000 && units[q.unit%].sr% && q.sr_fec_units% == 1, 40,);
+    n64 first = q.unit%; n64 r = 0;
+    dum n64 i = 0; i < 4 { r = stp_send_peek(q, 1200, 1200, frame,); sī r != 1 { #dēsine; } check(stp_send_accept(q,), 41,); i += 1; }
+    check(r == 0 && q.sr_blocked% && q.sr_stalls% == 1 && stp_send_sr_head_blocked(q,), 42,);
+    stp_send_drop_unit(q, first,);
+    check(q.retained_bytes% == 0 && q.retained_leases% == 0 && stp_send_peek(q, 1200, 1200, frame,) == 3 && q.sr_blocked% == 0, 43,);
+    check(stp_send_plan(q, 1200, 2, 4,) && q.retained_bytes% == 1000 && q.sr_fec_units% == 2, 44,);
+    // Retention off: units start unretained, no lease.
+    fresh(); q.fec% = 1; q.unit_cap% = 1000; q.retained_limit% = 1500;
+    check(stp_send_submit(q, data[0], 3000, 0, 41,) && stp_send_peek(q, 1200, 1200, frame,) == 3 && stp_send_plan(q, 1200, 2, 4,), 45,);
+    check(q.retained_leases% == 0 && units[q.unit%].charge% == 0 && units[q.unit%].sr% == 0, 46,);
     print("ok sr_queue_test\n",);
 }

@@ -31,8 +31,8 @@ prōcēdūra setup(n64 sent;) {
     u.delivered% = 0; u.sources% = 0; u.lost% = 0;
     u.expires% = 0xffff_ffff_ffff_ffff; u.ready_order% = 1; u.pool_next% = 1; u.pool_prev% = 1;
     s.data% = data[0]; s.len% = 334; s.root% = 9; s.segmented% = 0; s.state% = 3; s.root_live% = 1;
-    s.refs% = 1; s.retained_refs% = 1; s.emitted% = 1; s.offset% = 334;
-    q.retained_bytes% = 334; q.unit_live% = 0; q.live_units% = 1; q.unit_free% = 1; q.ready_clock% = 1;
+    s.refs% = 1; s.emitted% = 1; s.offset% = 334;
+    q.retained_bytes% = 334; q.retained_leases% = 1; q.unit_live% = 0; u.charge% = 334; q.live_units% = 1; q.unit_free% = 1; q.ready_clock% = 1;
     stp_send_tags_init(tags[0], 64,);
     dum n64 i = 0; i < sent { check(stp_send_tag_commit(tags[0], 64, i + 1, 10, i, 120,), 1,); i += 1; }
 }
