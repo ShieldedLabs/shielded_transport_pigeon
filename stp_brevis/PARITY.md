@@ -57,6 +57,12 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
 - Tools: build.sh ENTRY OUT [linux|serenum|serenum_isa1]; run_tests.sh [OUT] [TESTS];
   bench/ik_rust_interop.sh RUSTPEER BREVIS PORTBASE SIZES [relay opts];
   bench/pq_rust_interop.sh HS_INTEROP BREVIS [trials] [scenarios].
+  IK interop at random loss: relay option `--loss P[:SEED]` (e.g. `--loss 0.05:1`). Both IK
+  harnesses (brevis_peer.rs, api_rust_interop.lbc) resend a message whose echo has not come
+  back after 5 s and ignore a repeat of an earlier echo: after startup a lost single-datagram
+  message is lost for good (rule (b), send once) and a startup-retained plain resend may be
+  delivered twice (PROTOCOL.md "Startup retention"); Rust<->Rust needs the same. The servers
+  serve 40 s after their last echo so a resent last message is answered.
   Rust peer: bench/rust_peer/target/release/brevis_peer; hs_interop:
   stp_rust/target/release/examples/hs_interop. Guide: the C library's port of the same
   Rust changes (Lingua Brevis tree, Cursus mobile core, "Rust parity" commits).

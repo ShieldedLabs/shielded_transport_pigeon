@@ -98,19 +98,25 @@ prōcēdūra size_of(n64 i; -> n64;)
       }
       sī stp_try_connect(sctx,me,to,)==0 { sī too_many { cli_print("PASS 33 IDs refused at connect\n",); cli_exit(0,); } fail("connect",); }
    }
-   n1 sent=0;
-   dum done<count {
-      sī stp_now()>deadline {
+   n1 sent=0; n64 sent_at=0; n64 linger=0;
+   // The server keeps serving 40 s after its last echo (as the Rust peer does), so a client's
+   // resend of a lost last echo is answered.
+   dum done<count || server && (linger==0 || stp_now()<linger) {
+      sī server && done>=count && linger==0 { linger=stp_now()+40000000000; }
+      sī stp_now()>deadline && done<count {
          @Stp_Endpoint_Stats st=campō_adlocā<Stp_Endpoint_Stats,>(1,).i; stp_stats(sctx,st,);
          print("stats sent {} received {} send_dropped_unknown {} oversized {} invalid_queue {} receive_dropped_full {} inbound_refused_full {} hello_queued {}\n",st.sent%,st.received%,st.send_dropped_unknown%,st.send_dropped_oversized%,st.send_dropped_invalid_queue%,st.receive_dropped_full%,st.inbound_refused_full%,st.hello_queued%,);
          fail("timeout",);
       }
       stp_linux_pump_ingest(sctx,64,stp_now()+1000000,);
       stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
-      sī server==0 && connected && sent==0 {
+        // Application-level resend after 5 s without the echo (as stp_c tests/stp_pq interop
+        // RESEND_SECS): a single-datagram message lost after startup is lost for good.
+        sī server==0 && sent && stp_now()-sent_at>5000000000 { sent=0; print("resend {}\n",done,); }
+        sī server==0 && connected && sent==0 {
          n64 n=size_of(done,); []n8 want=[]n8.{.i=built[done]%;.m=n;};
          []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],want[0:n],);
-         sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; }
+           sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; sent_at=stp_now(); }
          stp_free(sctx,b.i,);
       }
       @Stp_Endpoint_Event ev=stp_next_event(sctx,);
@@ -118,7 +124,14 @@ prōcēdūra size_of(n64 i; -> n64;)
          #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
          sī ev.kind%==1 { connected=1; memoriam_duplicā(hash[0:64],ev.handshake_hash[0:64],); print("connected from port {} magic2 {}\n",ev.address.port%,format_int_hex(ev.magic2%,),); sī too_many { fail("33 IDs connected",); } }
          aliter sī ev.kind%==4 { sī too_many { cli_print("PASS 33 IDs: connect failed\n",); cli_exit(0,); } fail("connect failed",); }
-         aliter sī ev.kind%==2 && earlier(done,ev.data%,) { print("duplicate of an earlier message, {} bytes\n",ev.data.m%,); }
+         aliter sī ev.kind%==2 && server==0 && earlier(done,ev.data%,) { print("duplicate of an earlier message, {} bytes\n",ev.data.m%,); }
+         aliter sī ev.kind%==2 && server && done>0 && earlier(done,ev.data%,) && earlier(done-1,ev.data%,)==0 {
+            // A resend of the last message: echoed again, not counted.
+            n64 n=ev.data.m%; []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],ev.data%,);
+            sī stp_send_message(sctx,ev.handshake_hash[0],b[0:n],) { print("echo again {} bytes\n",n,); }
+            stp_free(sctx,b.i,);
+         }
+         aliter sī ev.kind%==2 && server && earlier(done,ev.data%,) { print("duplicate of an earlier message, {} bytes\n",ev.data.m%,); }
          aliter sī ev.kind%==2 && server {
             // Echo: copy into an STP buffer, send on the sender's association.
             n64 n=ev.data.m%; []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],ev.data%,);
@@ -137,11 +150,6 @@ prōcēdūra size_of(n64 i; -> n64;)
       }
       stp_linux_pump_wait(sctx,stp_now()+1000000,);
    }
-   sī server {
-      // Let the last echo reach the peer before closing.
-      n64 linger=stp_now()+3000000000;
-      dum stp_now()<linger { stp_linux_pump_ingest(sctx,64,stp_now()+1000000,); stp_linux_pump_epoch(sctx,stp_now()+1000000,64,); stp_linux_pump_wait(sctx,stp_now()+1000000,); }
-   }
-   print("PASS {} messages\n",count,);
+print("PASS {} messages\n",count,);
    stp_destroy(sctx,); stp_memory_cleanup(mem,); cli_exit(0,);
 }
