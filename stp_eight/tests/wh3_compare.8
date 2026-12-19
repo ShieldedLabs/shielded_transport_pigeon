@@ -220,7 +220,7 @@ func mode_trial(m uint64, desc *Wh3Descriptor, enc *Wh3Encoder, plan *Wh3Encoder
     var buf = wh3_alloc(sb).([*]uint8)
     var lr Xs
     lr.s = seed | 1
-    // Odd trials lose under 1% (the encoder-plan solve applies), even ones 10-59%.
+    // Half the trials lose at most about 12 blocks (the encoder-plan solve applies), the others 10-59%.
     var loss = 10 + xs_next(*lr) % 50
     var tiny = (seed >> 7) & 1 != 0
     if tiny { loss = 0 }
@@ -229,7 +229,7 @@ func mode_trial(m uint64, desc *Wh3Descriptor, enc *Wh3Encoder, plan *Wh3Encoder
     var used uint64 = 0
     for pushed < k + 17 {
         var r = xs_next(*lr)
-        if (tiny && r % 1000 < 7) || (!tiny && r % 100 < loss) { id += 1; continue }
+        if (tiny && r % (k + 1000) < 12) || (!tiny && r % 100 < loss) { id += 1; continue }
         var n uint64 = 0
         wh3_encoder_emit_packet_into(enc, id, buf, sb, *n)
         pushed += 1

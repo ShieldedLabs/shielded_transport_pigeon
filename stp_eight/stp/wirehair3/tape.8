@@ -6,6 +6,7 @@
 // are the intermediate blocks D, the rest are scratch. A slot id with
 // WH3_SRC set names staged input row (id & ~WH3_SRC) instead.
 using #import _ "kernels"
+#import simd "simd"
 
 const WH3_STRIP uint64 = 64
 const WH3_SRC uint32 = 0x8000_0000
@@ -183,7 +184,7 @@ func wh3_exec_group(t *Wh3Tape, lay *Wh3Layout, g uint64, stage [*]uint8, d [*]u
     var n = t.ndata
     var ops = t.ops.p
     var pos = from
-    var acc [32]uint64
+    var sps [512][*]uint8
     for pos < to {
         var w = ops[pos]
         var cnt = (w >> 4).(uint64)
@@ -194,30 +195,26 @@ func wh3_exec_group(t *Wh3Tape, lay *Wh3Layout, g uint64, stage [*]uint8, d [*]u
         if dsti < n { dst = ((d + dsti * sb).(rawptr)).([*]uint64) } else { dst = ((x + (dsti - n) * sb).(rawptr)).([*]uint64) }
         var op = w & 15
         if op == WH3_OP_SET || op == WH3_OP_ACC {
-            if op == WH3_OP_ACC {
-                for var l uint64 = 0; l < nw { acc[l] = dst[l]; l += 1 }
-            } else {
-                for var l uint64 = 0; l < nw { acc[l] = 0; l += 1 }
-            }
-            for var q uint64 = 0; q < cnt {
+            // Source addresses once, then each 64-byte strip summed in
+            // four 16-byte registers.
+            var ns uint64 = 0
+            var qn = cnt
+            for var q uint64 = 0; q < qn {
                 var s = srcs[q]
-                var sp [*]uint64
+                var sp [*]uint8
                 if (s & WH3_SRC) != 0 {
-                    sp = ((stage + (s & ~WH3_SRC).(uint64) * sb).(rawptr)).([*]uint64)
+                    sp = stage + (s & ~WH3_SRC).(uint64) * sb
                 } else if s.(uint64) < n {
-                    sp = ((d + s.(uint64) * sb).(rawptr)).([*]uint64)
+                    sp = d + s.(uint64) * sb
                 } else {
-                    sp = ((x + (s.(uint64) - n) * sb).(rawptr)).([*]uint64)
+                    sp = x + (s.(uint64) - n) * sb
                 }
-                var l uint64 = 0
-                for l < nw {
-                    acc[l] ^= sp[l]; acc[l + 1] ^= sp[l + 1]; acc[l + 2] ^= sp[l + 2]; acc[l + 3] ^= sp[l + 3]
-                    acc[l + 4] ^= sp[l + 4]; acc[l + 5] ^= sp[l + 5]; acc[l + 6] ^= sp[l + 6]; acc[l + 7] ^= sp[l + 7]
-                    l += 8
-                }
+                if ns == 512 { wh3_sum_strips(dst, sps.data, ns, sb, op == WH3_OP_ACC); ns = 0; op = WH3_OP_ACC }
+                sps[ns] = sp
+                ns += 1
                 q += 1
             }
-            for var l uint64 = 0; l < nw { dst[l] = acc[l]; l += 1 }
+            wh3_sum_strips(dst, sps.data, ns, sb, op == WH3_OP_ACC)
         } else if op == WH3_OP_MUL {
             var c = t.consts.p[srcs[0]]
             wh3_mul_in_place((dst.(rawptr)).([*]uint8), c, sb)
@@ -237,6 +234,33 @@ func wh3_exec_group(t *Wh3Tape, lay *Wh3Layout, g uint64, stage [*]uint8, d [*]u
                 for var l uint64 = 0; l < nw { dst[l] = wh3_gf64_mul_x(dst[l]) ^ sp[l]; l += 1 }
             }
         }
+    }
+}
+
+// dst (sb bytes) = XOR of the ns sources (or dst ^= it when accumulate).
+func wh3_sum_strips(dst0 [*]uint64, sps [*][*]uint8, ns uint64, sb uint64, accumulate bool) void #disable(.boundscheck | .nullcheck) {
+    var dst = (dst0.(rawptr)).([*]uint8)
+    var off uint64 = 0
+    for off < sb {
+        var a0 simd.Uint64s; var a1 simd.Uint64s; var a2 simd.Uint64s; var a3 simd.Uint64s
+        var dp = ((dst + off).(rawptr)).([*]uint64)
+        if accumulate {
+            a0 = simd.LoadUint64sPtr(dp); a1 = simd.LoadUint64sPtr(dp + 2)
+            a2 = simd.LoadUint64sPtr(dp + 4); a3 = simd.LoadUint64sPtr(dp + 6)
+        } else {
+            a0 = simd.BroadcastUint64s(0); a1 = a0; a2 = a0; a3 = a0
+        }
+        for var q uint64 = 0; q < ns {
+            var sp = ((sps[q] + off).(rawptr)).([*]uint64)
+            a0 = simd.Uint64sXor(a0, simd.LoadUint64sPtr(sp))
+            a1 = simd.Uint64sXor(a1, simd.LoadUint64sPtr(sp + 2))
+            a2 = simd.Uint64sXor(a2, simd.LoadUint64sPtr(sp + 4))
+            a3 = simd.Uint64sXor(a3, simd.LoadUint64sPtr(sp + 6))
+            q += 1
+        }
+        simd.Uint64sStorePtr(a0, dp); simd.Uint64sStorePtr(a1, dp + 2)
+        simd.Uint64sStorePtr(a2, dp + 4); simd.Uint64sStorePtr(a3, dp + 6)
+        off += WH3_STRIP
     }
 }
 
@@ -280,17 +304,23 @@ func wh3_strips_reset(s *Wh3Strips, n uint64, strips uint64) void {
     return s.blocks + wh3_lay_group_start(*s.lay, g) * WH3_STRIP
 }
 // out (whole strips) = XOR of blocks cols.
-func wh3_strips_xor_cols(s *Wh3Strips, cols [*]uint32, ncols uint64, out [*]uint8) void {
+func wh3_strips_xor_cols(s *Wh3Strips, cols [*]uint32, ncols uint64, out [*]uint8) void #disable(.boundscheck | .nullcheck) {
     var lay = *s.lay
     for var st uint64 = 0; st < lay.strips {
         var o = ((out + st * WH3_STRIP).(rawptr)).([*]uint64)
         var a = ((s.blocks + wh3_lay_at(lay, cols[0].(uint64), st) * WH3_STRIP).(rawptr)).([*]uint64)
-        for var l uint64 = 0; l < 8 { o[l] = a[l]; l += 1 }
+        var a0 = simd.LoadUint64sPtr(a); var a1 = simd.LoadUint64sPtr(a + 2)
+        var a2 = simd.LoadUint64sPtr(a + 4); var a3 = simd.LoadUint64sPtr(a + 6)
         for var q uint64 = 1; q < ncols {
             var b = ((s.blocks + wh3_lay_at(lay, cols[q].(uint64), st) * WH3_STRIP).(rawptr)).([*]uint64)
-            for var l uint64 = 0; l < 8 { o[l] ^= b[l]; l += 1 }
+            a0 = simd.Uint64sXor(a0, simd.LoadUint64sPtr(b))
+            a1 = simd.Uint64sXor(a1, simd.LoadUint64sPtr(b + 2))
+            a2 = simd.Uint64sXor(a2, simd.LoadUint64sPtr(b + 4))
+            a3 = simd.Uint64sXor(a3, simd.LoadUint64sPtr(b + 6))
             q += 1
         }
+        simd.Uint64sStorePtr(a0, o); simd.Uint64sStorePtr(a1, o + 2)
+        simd.Uint64sStorePtr(a2, o + 4); simd.Uint64sStorePtr(a3, o + 6)
         st += 1
     }
 }

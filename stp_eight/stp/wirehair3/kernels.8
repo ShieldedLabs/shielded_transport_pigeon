@@ -8,10 +8,58 @@
 
 const WH3_GF64_POLY uint64 = 0x1B
 
-// ---- Memory: page-granular buffers that never move.
+// ---- Memory: page-granular zeroed buffers that never move.
+// Sizes up to 16 MiB round up to a power of two and freed ones are kept in a
+// per-thread cache (at most WH3_CACHE_SLOTS per size, 64 MiB in all): a
+// mapping per buffer costs more than the codec work at small K. A cached
+// buffer is zeroed over the requested size when it is handed out again.
+const WH3_CACHE_MIN uint64 = 14   // 16 KiB
+const WH3_CACHE_MAX uint64 = 24   // 16 MiB
+const WH3_CACHE_SLOTS = 128
+const WH3_CACHE_BYTES uint64 = 64 << 20
+type Wh3Cache struct {
+    p [11][WH3_CACHE_SLOTS]rawptr
+    n [11]uint64
+    bytes uint64
+}
+// Made on a thread's first wh3_alloc; kept for the thread's life (threads
+// that exit leave theirs, a few pages, behind).
+#thread var wh3_cache *Wh3Cache = null
+func wh3_cache_get() *Wh3Cache {
+    if wh3_cache == null {
+        var sz = ((sizeof(Wh3Cache).(uint64) + 16383) / 16384 * 16384).(ssize)
+        var p = mem.Reserve(sz)
+        assert(p != null && mem.Commit(p, sz), "wh3: out of memory")
+        wh3_cache = p.(*Wh3Cache)
+    }
+    return wh3_cache
+}
+
+// log2 of the mapping size for bytes (classes up to WH3_CACHE_MAX), or 0 for
+// a larger, page-rounded one.
+func wh3_size_class(bytes uint64) uint64 {
+    var c = WH3_CACHE_MIN
+    for c <= WH3_CACHE_MAX {
+        if bytes <= (1.(uint64) << c) { return c }
+        c += 1
+    }
+    return 0
+}
 func wh3_alloc(bytes uint64) rawptr {
+    var c = wh3_size_class(bytes)
     var sz = ((bytes + 16383) / 16384 * 16384).(ssize)
-    if sz == 0 { sz = 16384 }
+    if c != 0 {
+        sz = (1.(uint64) << c).(ssize)
+        var i = c - WH3_CACHE_MIN
+        var w = wh3_cache_get()
+        if w.n[i] != 0 {
+            w.n[i] -= 1
+            var q = w.p[i][w.n[i]]
+            w.bytes -= sz.(uint64)
+            if bytes != 0 { mem.PtrZero(ptr: q, count: bytes.(ssize)) }
+            return q
+        }
+    }
     var p = mem.Reserve(sz)
     assert(p != null, "wh3: out of address space")
     assert(mem.Commit(p, sz), "wh3: out of memory")
@@ -19,8 +67,19 @@ func wh3_alloc(bytes uint64) rawptr {
 }
 func wh3_free(p rawptr, bytes uint64) void {
     if p == null { return }
+    var c = wh3_size_class(bytes)
     var sz = ((bytes + 16383) / 16384 * 16384).(ssize)
-    if sz == 0 { sz = 16384 }
+    if c != 0 {
+        sz = (1.(uint64) << c).(ssize)
+        var i = c - WH3_CACHE_MIN
+        var w = wh3_cache_get()
+        if w.n[i] < WH3_CACHE_SLOTS && w.bytes + sz.(uint64) <= WH3_CACHE_BYTES {
+            w.p[i][w.n[i]] = p
+            w.n[i] += 1
+            w.bytes += sz.(uint64)
+            return
+        }
+    }
     mem.Unreserve(p, sz)
 }
 func wh3_copy(dst rawptr, src rawptr, n uint64) void {
@@ -63,7 +122,9 @@ func wh3_v32_push(v *Wh3VecU32, x uint32) void {
 // Sets the length to n; new entries are set to x.
 func wh3_v32_resize(v *Wh3VecU32, n uint64, x uint32) void {
     wh3_v32_reserve(v, n)
-    for var i = v.n; i < n { v.p[i] = x; i += 1 }
+    if n > v.n {
+        if x == 0 { wh3_zero((v.p + v.n).(rawptr), (n - v.n) * 4) } else { for var i = v.n; i < n { v.p[i] = x; i += 1 } }
+    }
     v.n = n
 }
 func wh3_v32_free(v *Wh3VecU32) void { wh3_free(v.p, v.cap * 4); v.p = null; v.n = 0; v.cap = 0 }
@@ -83,7 +144,9 @@ func wh3_v64_push(v *Wh3VecU64, x uint64) void {
 }
 func wh3_v64_resize(v *Wh3VecU64, n uint64, x uint64) void {
     wh3_v64_reserve(v, n)
-    for var i = v.n; i < n { v.p[i] = x; i += 1 }
+    if n > v.n {
+        if x == 0 { wh3_zero((v.p + v.n).(rawptr), (n - v.n) * 8) } else { for var i = v.n; i < n { v.p[i] = x; i += 1 } }
+    }
     v.n = n
 }
 // Sets the length to n with every entry zero.
@@ -109,7 +172,9 @@ func wh3_v8_push(v *Wh3VecU8, x uint8) void {
 }
 func wh3_v8_resize(v *Wh3VecU8, n uint64, x uint8) void {
     wh3_v8_reserve(v, n)
-    for var i = v.n; i < n { v.p[i] = x; i += 1 }
+    if n > v.n {
+        if x == 0 { wh3_zero(v.p + v.n, n - v.n) } else { for var i = v.n; i < n { v.p[i] = x; i += 1 } }
+    }
     v.n = n
 }
 func wh3_v8_free(v *Wh3VecU8) void { wh3_free(v.p, v.cap); v.p = null; v.n = 0; v.cap = 0 }
