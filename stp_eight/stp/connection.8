@@ -215,6 +215,10 @@ type Stp_Connection struct {
     service_now uint64
     // tx() time of the last full FEC encode slice (one STP_FEC_ENCODE_SLICE_NS per tick).
     encode_slice_now uint64
+    // A full encode slice ran since the pump last looked: the pump ends its epoch so the
+    // driver flushes TX and reads the socket before the next slice (Rust: one slice per
+    // send tick, then back to recv).
+    encode_slice_ran bool
     service_deadline uint64
     pacing_granted uint64
     // Rust pace_wake_ns: when a pacing-limited pass expects a batch of credit (0: not limited).
@@ -2355,6 +2359,7 @@ func stp_connection_waited(c *Stp_Connection, start uint64, due uint64, resumed 
         var more bool = stp_send_multi_encode_drive(*((c).send))
         if (more && ((c).encode_slice_now != now) && (((c).config).monotonic_clock != null)) {
             (c).encode_slice_now = now
+            (c).encode_slice_ran = true
             var begin uint64 = ((c).config).monotonic_clock()
             // Brevis ac0eb9bc5: the slice deadline is checked every STP_ENCODE_CLOCK_STRIDE
             // bounded codec steps, not after each one (a few us of overshoot at most).

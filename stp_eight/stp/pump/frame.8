@@ -855,6 +855,7 @@ func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
         observed_generation = (p).generation
         e.pump_current = p.([*]uint8)
         var visited bool = false
+        var sliced bool = false
         if ((p).active != 0) {
             stp_endpoint_ready_mark(e, p)
             stp_endpoint_send_mark(e, p)
@@ -933,6 +934,10 @@ func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
                     continue
                 }
             }
+            if c.encode_slice_ran {
+                c.encode_slice_ran = false
+                sliced = true
+            }
             stp_connection_local_settle(c)
         }
         if stp_pump_pool_visit_end(e, observed_peer, observed_generation) {
@@ -956,6 +961,14 @@ func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
             frame_idle_set(e, p, 0)
         }
         stp_endpoint_flush(e)
+        if sliced {
+            // A 400 us FEC encode slice ran. Like Rust's pump pass, end the epoch here so
+            // the driver writes the queued datagrams and ingests received ones (ACKs)
+            // before the next slice; looping on encode work until `until` held both back
+            // for up to 20 ms (late ACKs read as timeout loss in startup).
+            (pump).wakeup_ns = now
+            return
+        }
     }
 }
 
