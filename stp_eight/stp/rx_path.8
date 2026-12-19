@@ -423,7 +423,17 @@ func stp_rx_path_step_output(path *Stp_Rx_Path, entropy func(p0 [*]uint8, p1 uin
                 return false
             }
             stp_connection_application_full(c, (stp_ring_has_space(((e).port).events) == false))
-            stp_connection_input_plain(c, (*(((slot).payload)[0])).([*]uint8), ((slot).packet).length, (slot).nonce, (slot).status, (slot).fresh, ((slot).packet).timestamp_ns, ((slot).packet).congested)
+            // Rust reads one datagram and processes it at once, its receive timestamp read
+            // just before (stp.rs:12140-12160, native_sockets.rs:843); a backlog waits
+            // unstamped in the kernel. Here the backlog waits in this path's ring, so the
+            // packet is stamped when it is processed: a read-time stamp made ACK timers
+            // (stamp + delay) already due for every queued packet and spread the
+            // inter-arrival gaps the ACK policy measures (5x Rust's ACKs in a burst).
+            var arrived uint64 = ((slot).packet).timestamp_ns
+            if (((c).config).monotonic_clock != null) {
+                arrived = stp_math_max(arrived, ((c).config).monotonic_clock())
+            }
+            stp_connection_input_plain(c, (*(((slot).payload)[0])).([*]uint8), ((slot).packet).length, (slot).nonce, (slot).status, (slot).fresh, arrived, ((slot).packet).congested)
             (slot).started = (1).(uint64)
             // v7 V7-8 (Rust pin_source): the association is pinned to the local address
             // its peer first reached it on; a network change that breaks it is found by

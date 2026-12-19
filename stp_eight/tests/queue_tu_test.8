@@ -9,6 +9,8 @@
 #import fm "../stp/send/framing"
 #import rp "../stp/send/repair"
 #import fa "../stp/fec/adaptive"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
 #import fmt "format"
 #import os "os"
 
@@ -29,7 +31,7 @@ type Rig struct {
     policies [2]sp.Stp_Send_Policy
     sources [2][64]sq.Stp_Send_Source
     units [2][64]sq.Stp_Send_Unit
-    tags [2][4096]rp.Stp_Send_Tag
+    tags [2][8]rp.Stp_Send_Tag_Page
     ids fm.Stp_Send_Ids
     fec fa.StpFecState
     symbol [9216]uint8
@@ -39,6 +41,7 @@ type Rig struct {
 }
 
 var rig Rig
+var tag_memory mem.Stp_Memory
 var workspace [2097152]uint64
 var out [65536]uint8
 var messages [8][65536]uint8
@@ -50,6 +53,7 @@ func setup() void {
     var z [*]uint8 = (*rig).([*]uint8)
     for var b uint64 = 0; b < sizeof(Rig).(uint64) { z[b] = 0; b += 1 }
     rig.now = 1000000000
+    check(lmem.stp_linux_memory_init(*tag_memory, (1 << 30).(uint64), (1 << 28).(uint64)), "tag memory")
     fa.stp_fec_init(*rig.fec, fa.stp_fec_default_config(), rig.now, 1)
     for var i uint64 = 0; i < 2 {
         var qq = q(i)
@@ -57,7 +61,7 @@ func setup() void {
         qq.target_us = 1000000
         qq.min_bytes = 64 << 20
         qq.max_bytes = 64 << 20
-        sp.stp_send_policy_init(p(i), qq, *rig.fec, workspace.data.([*]uint8), 2097152 * 8, rig.symbol.data, 9216, (rig.tags[i]).data.(*rp.Stp_Send_Tag), TAGS, rig.duplicate.data, 9216)
+        sp.stp_send_policy_init(p(i), qq, *rig.fec, workspace.data.([*]uint8), 2097152 * 8, rig.symbol.data, 9216, *((rig.tags[i])[0]), TAGS, (*tag_memory).([*]uint8), rig.duplicate.data, 9216)
         qq.fec = 1
         qq.now = rig.now
         i += 1

@@ -94,13 +94,14 @@ type Node struct {
     c.startup_retain_off = (process.GetEnvironment("STP_STARTUP_RETAIN") == "0").(uint64)
     c.tuning.applications.count = 1; c.tuning.applications.ids[0] = 0xd6647f915c394a7c
     c.tuning.maximum = 67108992
-    c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 2048; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
+    c.tuning.queues = 1
     c.peers = 2
     parse_ip(bind_ip, c.ip.data)
     c.port = port
     n.ctx = stp.stp_context_init(n.memory, *c)
     if n.ctx == null { fmt.Println("FAIL cannot bind [{}]:{}", bind_ip, port); os.Exit(1) }
     fmt.Println("PORT {}", stp.stp_local_port(n.ctx))
+    if process.GetEnvironment("STP_MEM") == "1" { fmt.Println("MEM init used {} peak {}", n.memory.used, n.memory.peak) }
     if use_pq {
         var seed [128]uint8
         pq_seed(base, seed.data)
@@ -120,6 +121,20 @@ type Node struct {
     return st.fec_decode_max_slice_ns / 1000
 }
 
+#local var echo_q [4096][]uint8
+#local var echo_head uint64 = 0
+#local var echo_tail uint64 = 0
+#local var echo_hash [64]uint8
+
+#local func echo_flush(n *Node) void {
+    for echo_head < echo_tail {
+        var m = echo_q[echo_head % 4096]
+        if !stp.stp_send_message(n.ctx, echo_hash.data, m) { return }
+        stp.stp_free(n.ctx, m.data)
+        echo_head += 1
+    }
+}
+
 #local func step(n *Node) void {
     var until = stp.stp_now() + 20000000
     stp.stp_pump_ingest(n.ctx, 64, until)
@@ -131,8 +146,11 @@ type Node struct {
             if n.echo {
                 var copy = stp.stp_alloc(n.ctx, e.data.count.(uint64))
                 for j := 0; j < e.data.count { copy[j] = e.data[j]; j += 1 }
-                assert(stp.stp_send_message(n.ctx, e.handshake_hash.data, copy))
-                stp.stp_free(n.ctx, copy.data)
+                // Backpressure (burst mode): queue the echo and retry it every step.
+                assert(echo_tail - echo_head < 4096)
+                echo_q[echo_tail % 4096] = copy
+                echo_hash = e.handshake_hash
+                echo_tail += 1
             } else {
                 check(e.data)
             }
@@ -142,6 +160,7 @@ type Node struct {
         stp.stp_free_event(e)
         e = stp.stp_next_event(n.ctx)
     }
+    echo_flush(n)
     stp.stp_pump_wait(n.ctx, stp.stp_now() + 1000000)
 }
 
@@ -149,6 +168,7 @@ type Node struct {
 #local var want_seed uint64 = 0
 #local var echo_ok bool = false
 #local var echo_bad bool = false
+#local var burst_got uint64 = 0
 
 #local func check(data []uint8) void {
     var ok = data.count.(uint64) == want_len
@@ -158,7 +178,7 @@ type Node struct {
             j += 1
         }
     }
-    if ok { echo_ok = true } else { echo_bad = true }
+    if ok { echo_ok = true; burst_got += 1 } else { echo_bad = true }
 }
 
 func main(args []string) void {
@@ -254,6 +274,29 @@ func main(args []string) void {
         var delay = t_conn + number(args[5]) * 1000000
         for stp.stp_now() < delay { step(*node) }
     }
+    // STP_BURST=N: send N copies of the first message at once (seed 0) and time
+    // until all N echoes are back; the server is started with COUNT N.
+    var burst = number(process.GetEnvironment("STP_BURST"))
+    if burst > 0 {
+        want_len = made[0].count.(uint64); want_seed = 0; echo_bad = false; burst_got = 0
+        var b0 = stp.stp_now()
+        for k := 0.(uint64); k < burst {
+            for !stp.stp_send_message(node.ctx, node.hash.data, made[0]) {
+                if stp.stp_now() > deadline { fmt.Println("FAIL send backpressure timeout"); os.Exit(1) }
+                step(*node)
+            }
+            k += 1
+        }
+        for burst_got < burst {
+            if echo_bad { fmt.Println("FAIL echo mismatch"); os.Exit(1) }
+            if node.disconnected { fmt.Println("FAIL disconnected reason {}", node.reason); os.Exit(1) }
+            if stp.stp_now() > deadline { fmt.Println("FAIL timeout after {} echoes", burst_got); os.Exit(1) }
+            step(*node)
+        }
+        fmt.Println("ok burst {} bytes {} round trip {} ms", burst, want_len, (stp.stp_now() - b0) / 1000000)
+        fmt.Println("PASS {} messages in {} ms fec_decode_max_slice_us {}", burst, (stp.stp_now() - t_start) / 1000000, decode_slice_us(*node))
+        os.Exit(0)
+    }
     var i uint64 = 0
     for i < made_count {
         var message = made[i]
@@ -273,6 +316,13 @@ func main(args []string) void {
     }
     var linger = stp.stp_now() + 500000000
     for stp.stp_now() < linger { step(*node) }
+    if process.GetEnvironment("STP_MEM") == "1" {
+        // Connected but idle: pump for 8 s (past the keepalive) and report what stays.
+        fmt.Println("MEM busy peak {} used {}", node.memory.peak, node.memory.used)
+        var idle = stp.stp_now() + 8000000000
+        for stp.stp_now() < idle { step(*node) }
+        fmt.Println("MEM idle used {}", node.memory.used)
+    }
     fmt.Println("PASS {} messages in {} ms fec_decode_max_slice_us {}", i, (stp.stp_now() - t_start) / 1000000, decode_slice_us(*node))
     os.Exit(0)
 }

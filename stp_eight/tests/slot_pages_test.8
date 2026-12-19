@@ -1,0 +1,127 @@
+// slot_pages_test: paged send source/unit tables (connection queues). An idle queue holds
+// no pages; a submit makes source pages on demand up to the cap; unit pages push their
+// entries on the free list; a stale index past the present pages reads a zeroed stray
+// entry; the release cursor wraps over the present span; an idle queue frees every page
+// and makes them again on reuse; a directory release frees what a queue left.
+// Build and run: 8.exe stp_eight/tests/slot_pages_test.8 -out build/slot_pages_test
+//                build/slot_pages_test     prints "ok slot_pages_test", exit 0
+#import sq "../stp/send/queue"
+#import fm "../stp/send/framing"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
+#import fmt "format"
+#import os "os"
+
+func check(yes bool, why string) void {
+    if !yes {
+        fmt.Println("FAIL slot_pages_test {}", why)
+        os.Exit((1).(sint32))
+    }
+}
+
+var memory mem.Stp_Memory
+var q sq.Stp_Send_Queue
+var ids fm.Stp_Send_Ids
+var source_dir [4]sq.Stp_Send_Source_Page
+var unit_dir [3]sq.Stp_Send_Unit_Page
+var data [64]uint8
+
+func make_idle(q *sq.Stp_Send_Queue) void {
+    for var i uint64 = 0; i < sq.stp_send_source_span(q) {
+        sq.stp_send_source_at(q, i).state = 0
+        i += 1
+    }
+    q.head = q.source_count
+    q.tail = q.source_count
+    q.active = q.source_count
+    q.unit = q.unit_count
+    q.pending = 0
+    q.filled = 0
+}
+
+func main() void {
+    check(lmem.stp_linux_memory_init(*memory, (1 << 32).(uint64), (1 << 30).(uint64)), "memory")
+    check(sq.stp_send_slot_page_count(100) == 4, "source directory")
+    check(sq.stp_send_slot_page_count(70) == 3, "unit directory")
+    var base uint64 = memory.used
+    sq.stp_send_queue_init(*q, null, 100, null, 70, *ids)
+    sq.stp_send_queue_bind_pages(*q, *source_dir[0], *unit_dir[0], (*memory).([*]uint8))
+    q.min_bytes = (1 << 30).(uint64)
+    q.max_bytes = (1 << 40).(uint64)
+    check(q.source_alloc == 0 && q.unit_alloc == 0 && q.page_live == 0, "idle queue holds no pages")
+    check(memory.used == base, "no memory before use")
+    check(q.unit_free == q.unit_count, "empty free list")
+    check(!sq.stp_send_pages_idle(*q), "nothing to trim")
+
+    // Sources: pages made on demand, cap 100 (4 pages, the last partial).
+    for var i uint64 = 0; i < 40 {
+        check(sq.stp_send_submit(*q, data.data, 64, 0, i + 1), "submit")
+        i += 1
+    }
+    check(q.source_alloc == 64 && q.page_live == 2, "two source pages for 40 messages")
+    check(memory.used > base, "pages charged")
+    for var i uint64 = 40; i < 100 {
+        check(sq.stp_send_submit(*q, data.data, 64, 0, i + 1), "submit to cap")
+        i += 1
+    }
+    check(q.source_alloc == 100 && q.page_live == 4, "cap reached, partial last page")
+    check(!sq.stp_send_submit(*q, data.data, 64, 0, 999), "refused past the cap")
+    check(sq.stp_send_source_at(*q, 99).token == 100, "last slot holds its message")
+
+    // Units: each page pushes its entries, lowest index first.
+    check(sq.stp_send_unit_grow(*q), "unit page 1")
+    check(q.unit_alloc == 32 && q.unit_free == 0, "free list starts at 0")
+    check(sq.stp_send_unit_grow(*q) && sq.stp_send_unit_grow(*q), "unit pages 2, 3")
+    check(q.unit_alloc == 70, "unit cap")
+    check(!sq.stp_send_unit_grow(*q), "no unit page past the cap")
+    var n uint64 = 0
+    var want uint64 = 64
+    for var i uint64 = q.unit_free; i < q.unit_count {
+        check(i == want, "free list order")
+        n += 1
+        want += 1
+        if want == 70 { want = 32 } else if want == 64 { want = 0 }
+        if n == 6 { want = 32 }
+        i = sq.stp_send_unit_at(*q, i).pool_next
+        if n > 70 { break }
+    }
+    check(n == 70, "every unit free once")
+
+    // Release cursor wraps over the present span.
+    var s = sq.stp_send_source_at(*q, 70)
+    s.state = 4
+    s.release_reason = 0
+    s.release_has_frame = 0
+    q.release_cursor = 90
+    var got uint64 = 0
+    for var tries uint64 = 0; tries < 8 && got == 0 {
+        got = sq.stp_send_take_released_step(*q)
+        tries += 1
+    }
+    check(got == 71, "release found past the wrap")
+
+    // Idle: every page goes; stale indices read a zeroed stray entry.
+    check(!sq.stp_send_pages_idle(*q), "busy sources keep pages")
+    make_idle(*q)
+    check(sq.stp_send_pages_idle(*q), "idle")
+    sq.stp_send_pages_free(*q)
+    check(q.page_live == 0 && q.source_alloc == 0 && q.unit_alloc == 0, "pages freed")
+    check(memory.used == base, "memory back")
+    var stray = sq.stp_send_source_at(*q, 5)
+    check(stray.state == 0 && stray.token == 0, "stale source reads free")
+    stray.state = 3
+    check(sq.stp_send_source_at(*q, 5).state == 0, "stray rezeroed")
+    var su = sq.stp_send_unit_at(*q, 40)
+    check(su.state == 0 && su.pool_next == q.unit_count, "stale unit reads free")
+
+    // Reuse after the trim.
+    check(sq.stp_send_submit(*q, data.data, 64, 0, 7), "submit after trim")
+    check(q.source_alloc == 32 && q.page_live == 1, "one page again")
+    check(sq.stp_send_unit_grow(*q), "unit page again")
+    check(q.page_peak == 7, "peak pages")
+
+    // Teardown of a directory the queue left.
+    sq.stp_send_slot_pages_release(*source_dir[0], 100, *unit_dir[0], 70, (*memory).([*]uint8))
+    check(memory.used == base, "directory release frees all")
+    fmt.Println("ok slot_pages_test")
+}

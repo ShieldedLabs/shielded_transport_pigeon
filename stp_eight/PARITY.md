@@ -1,5 +1,229 @@
 # stp_eight parity with stp_rust
 
+## Audit vs Rust 1f3e2be
+
+Audit of 2026-12-19 (branch eight-audit). Reference: stp_rust v11.0.0 at 1f3e2be and
+PROTOCOL.md. Paths are relative to stp_rust/src (Rust) and stp_eight/stp (Eight). Method:
+PROTOCOL.md was read section by section and each behaviour mapped to its Rust and Eight code.
+Rust constants were matched against Eight constants by name (110 names match with equal values;
+51 more differ only in spelling, an expression in Rust against a folded literal in Eight; the
+rest are renamed in Eight and were checked by hand where they are behavioural). Rust commits
+after 7cdbde5 (a3d8208, 0ff7628, 0ce7ee7) are ported (log below); aa488c4 only adds a test tool.
+Every row is backed by the code reading plus run_unit.sh (unit tests that mirror Rust's), the
+interop matrix and the timing matrix at the end of this section.
+
+Status: S = same, D = different (deliberate or architectural; reason given), M = missing.
+
+### Wire and cryptography
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Magic2 offer: 32 slots IK, 64 slots PQ, application negotiation | stp.rs:67, wire.rs | wire.8:184-262, pump/handshake.8:328; tests/offer64_test.8 | S |
+| Frame kinds, frame walk, symbol validity (IK, PQ) | wire.rs, fec_pq.rs:37-51 | wire.8:269-469 | S |
+| Connected header, AEAD, nonce, rekey ratchet | stp.rs:7907 | packet_crypto.8:24-93, noise.8:86-91 | S |
+| ACK frame: base, 15-byte bitmap, pages, CE count | wire.rs:21-97, 385-411 | ack.8:18-98 | S |
+| ACK policy: every max(8, 50 ACK budget) .. 64 packets, delay clamp(RTT/8, 1, 10 ms) | wire.rs:268-283 | ack.8:141-150 | S |
+| Fresh-page immediate feedback, page repeats (3) | wire.rs:316-340 | ack.8:232-265 | S |
+| CE count monotone and bounded by sent | wire.rs:340-356 | ack.8:267 | S |
+| Replay window (data and ACK spaces) | wire.rs:420-490 | sequence.8:84, ack.8:157 | S |
+| Noise IK handshake, applications in hello | stp.rs (Noise) | noise.8:190-339, noise_incremental.8 | S |
+| pqIK3 messages 1/2, identity blobs, ML-KEM/X25519 hybrid | pq3.rs:665-940 | pq3.8:201-318; tests/pq_vectors.8 | S |
+| PQ hello/server-hello fragments, selectors, key fetch request/response | pq_wire.rs:118-400 | pq_wire.8:38-125, pq_server.8:134+ | S |
+| PQ copy pacer (three copies, spacing) | pq_wire.rs:397-442 | pq_wire.8:34-35, 145-162 | S |
+| PQ responder table, expiry, make_room, reply | pq_wire.rs:671-1015 | pq_server.8; tests/pq_server_test.8 | S |
+| WHV3K001 / Wirehair codec, PQ unit layout and piece plan | fec_pq.rs:55-160, 637-851 | fec_pq/fec_pq.8, wirehair3/; tests/fec_pq_test.8, wh3_* | S |
+| Padding of application payloads | stp.rs:7167 | send/framing.8 | S |
+
+### Handshake, associations, migration
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Handshake retry 10 ms then 2.5 s; client 30 s, responder 15 s | stp.rs:15716 | association.8:316-365, pump/handshake.8:1043 | S |
+| Replacement candidates (15 s, 32 per pump, 250 ms per association, 64/s) | stp.rs:7553-7794 | endpoint_owner.8:1177-1389 | S |
+| Hello backlog: 1024 hellos, duplicate drop, quantum 0.25-2 ms, 3 deferred passes | hello_backlog.rs:23-28, 249 | rx_path.8:48-127, 263, 275; noise_incremental.8 | D: Eight is a single-owner pump with no network thread; its backlog is sized from the exceptional FIFO and Noise is sliced by noise_incremental. Same stats and drop rules. |
+| PQ initiator, migration, hourly self-migration | stp.rs:7407, 9578, 11505 | association.8:29, 403-430; connection.8:2401; endpoint_owner.8:1431-1482 | S |
+| Network change watch, source replacement | netwatch.rs:93-200 | platform/netwatch.8:427-503, endpoint_owner.8:1059 | S |
+
+### Liveness and outage
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Outage after 2 s without ACK progress | stp.rs:15604 | connection_cc.8:1790-1888 | S |
+| Outage probes at 0, 0.25, 0.5, 1, 2, 3.9 s; 32-tuple ledger; 120 s expiry | stp.rs:15509-15636 | connection_cc.8:140, 1818-1955 | S |
+| Resume after outage (delay and receive state) | stp.rs:15636 | connection_cc.8:1917, cc_delay.8:289, receive/receiver.8:598 | S |
+| Keepalive 5 s | stp.rs | pump/frame.8:528, connection.8:339 | S |
+
+### Congestion control and pacing (congestion.rs, stp.rs CC)
+
+The Eight files are line-for-line translations of congestion.rs; constants agree.
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Startup seed, growth, first congestion, startup TU | stp.rs:8234-8323, congestion.rs | connection_cc.8:536-588, 1395; fec/congestion.8:234-241 | S |
+| RTT sampling, SRTT/RTTVAR, quantized mean, reanchor | stp.rs:16035-16079 | connection_cc.8:1002-1125, fec/congestion.8:178-226 | S |
+| Loss timeout max(RTT*k+10 ms, SRTT+max(4 RTTVAR, 1 ms), ...) | congestion.rs | connection_cc.8:1014 | S |
+| Cubic regrowth, compete, loss undo, loss anchor cap | congestion.rs:66-366 | fec/congestion.8:60-178, connection_cc.8:857, 2075 | S |
+| Delay response, drain probe | congestion.rs:66-531 | cc_delay.8:79-289 | S |
+| ACK-capacity estimator | congestion.rs:1026-1218 | cc_delay.8:318-398; tests/ack_capacity_test.8 | S |
+| ECN response | stp.rs:16287 | connection_cc.8:185 | S |
+| Pool window, per-connection gate, handoff, probe defer | pool_window.rs, congestion.rs:1356-1716 | pool_window.8:148-578; tests/pool_window_test.8, pool_data_active_test.8 | S |
+| Byte pacing, pacing quantum RTT/8 in [min, 1 ms], batch | congestion.rs:1798-1921, stp.rs:8228 | fec/congestion.8:257-305 | S |
+| Out-total fair share, receive cap admit, rate limits | stp.rs | cc_rate_cap.8:20-76, endpoint.8:1646 | S |
+| Local service obligation | stp.rs | connection_cc.8:459-532 | S |
+| App-limited accounting | stp.rs:15969 | connection_cc.8:1558 | S |
+| Packet tag window: 262144 packets in flight, tags paged on demand | stp.rs:9015-9030 (PacketTags) | send/repair.8:263-493, connection.8:1565, context.8:72; tests/tag_pages_test.8 | S since 74f3533 (was D: flat 2048-slot default capped flight; the IK/PQ RTT gap) |
+
+### TU discovery
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Boundary retry, settled plan, upward plan, generic records, stall budget | wire.rs:668-1263 | fec/recovery.8:80-235 | S |
+| Upward probe prepare/finish, downshift for recovery | stp.rs:8834-8904 | connection_cc.8:1640-1782, fec/recovery.8:449 | S |
+| Minimum TU 175 path | stp.rs | tests/min_tu_175*.8 | S |
+| DF / PMTU socket options | native_sockets.rs:527 | platform/udp.8:56 | S |
+
+### FEC, risk and PQ planning
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Design loss, risk evidence, ratchet, target duplicate, admission | stp.rs:183-262, fec.rs | fec/risk.8, fec/target.8:133-357; tests/risk_test.8 | S |
+| Background RAND estimator | PROTOCOL.md 3354: no connection runs it | fec/target.8:268 (unused like Rust) | S |
+| Adaptive unit cap, exposure cap, balanced parts | stp.rs:2652-2673, 4853 | send/planner.8:37-107, send/framing.8:90 | S |
+| Budget plan, PQ slice planning, piece train | stp.rs:2052-2116, 2770 | send/queue.8:1104-1373 | S |
+| Async budgeted encode, worker decode, decode max slice | stp.rs:10771, fec.rs:343-461 | send/policy.8:323-867, receive/receiver.8:2246, connection.8:2003 | S |
+| Startup geometry guard | stp.rs:6403 | send/queue.8:1039-1050, send/policy.8:166 | S |
+| Span/loss tracker, set_pieces, PIECE_STATE_BYTES | fec.rs | fec/adaptive.8:23-198 | S |
+
+### Send retention (startup and policy 4)
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Retention quota: on a full quota the new unit is forgotten | stp.rs:4241-4272, 4327 | send/queue.8:767-819 | S (the older note "evicts oldest" was stale) |
+| Forget hold, cap, delivered-enough | stp.rs:1713-1750, 4093-4176 | send/queue.8:572-649 | S |
+| Sweep of expired plain and detached units every STARTUP_SWEEP_NS (31.25 ms); wake = max(earliest cap, next sweep) | stp.rs:1750, 4093-4176 | send/queue.8 stp_send_sweep_begin/sweep_end/sealed_settle/forget_deadline (after stp_send_reclaim); delay_done skips a detached unit off-tick without a sealed root; plain_expire only on a tick; connection.8 maintenance/service deadlines use stp_send_forget_deadline | = (eight-followup) |
+| Startup admit, stall limit, retry of lost startup trial, prompt trial not resent | stp.rs:5295-5360, 4465 | send/queue.8:1009, send/framing.8:116, send/policy.8:988; tests/startup_retain_test.8, startup_retry_test.8 | S |
+| Event repair of policy-4 units | stp.rs:4589 | send/queue.8:587 | S |
+| fec-off plain packing | none in Rust (every queue is FEC) | send/queue.8:1468 stp_send_pack_plain has no callers | S (old note moot) |
+
+### Receive
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| Segment reassembly, plain range bound | stp.rs:9950-10091 | receive/receiver.8:751-991; tests/plain_range_test.8 | S |
+| Receive memory limits, worker limit, decoder charge | stp.rs:9694-9759, fec.rs:16-25 | receive/receiver.8:228-348 | S |
+| Retire idle unit for room (least recently active) | stp.rs:10347 | receive/receiver.8:1977; tests/retire_for_room.8 | S |
+| Receive moderation | stp.rs | tests/rx_moderation_test.8 | S |
+
+### Fixed-size rings, tables and limits
+
+| Table | Rust | Eight | |
+|---|---|---|---|
+| Packet tags (in-flight packets) | 262144, lazily paged (stp.rs:9015-9030) | 262144 default, paged on demand, freed when idle (context.8:72, send/repair.8:263-493); max 262144 | S since 74f3533 (was 2048 flat) |
+| Live message ids per queue | IdWindow 1024 (stp.rs:696-700) | framing.8:152 1024 | S |
+| Send sources / units per queue | bounded only by the id window (1024) | 1024 / 1024, paged on demand, freed when idle (send/queue.8, context.8:70-71); tests/slot_pages_test.8 | S since a538d74 (was 8 / 32 flat: capped bursts at ~7 messages per RTT) |
+| Lane (send) ring, event (receive) ring, control ring | RingConfig send 128, receive 128, control 32 (lockfree.rs:26-31) | ring_capacity 128 for all three (context.8:76) | S since 220dc97 (was 64: the event ring filled in 1 KB bursts and marked local app-overload CE, stp.rs:13765 / connection.8:358, cutting startup) |
+| Queued send messages | max_queued_messages 65536 (lockfree.rs:41) | send_messages 65536 | S |
+| Send lanes | 1024 (lockfree.rs:40) | (peers + arenas) * queues, sized by the endpoint config | D: Eight sizes lanes from its explicit peer count |
+| Receive id slots | new_ring(1024) (stp.rs:7754-7755) | rx_slots 1024 | S |
+| Hello backlog | 1024 | see Handshake table | D (architectural) |
+| message_slots (endpoint receive buffers) | no counterpart (Vec per message) | 16 default, grows with ring | D: Eight-only buffer pool; not throughput limiting (A/B with 1024 unchanged) |
+
+Memory (echo peer client, peers 2, queues 1, IK 34 MB at 20 ms RTT; /tmp/eaud/mem_final.txt):
+pre-audit (2048 flat tags, 8/32 flat slots) init 75071488 B, busy peak 111079424, idle 75071488;
+now (220dc97) init 74604544 (-467 KB), busy peak 110874624, idle 74604544 (all pages freed).
+Flat 262144 tags would have cost 32 MiB per peer-queue; paged they cost one 256 KiB page per
+2048 packets in flight.
+
+### API
+
+| Behaviour | Rust | Eight | |
+|---|---|---|---|
+| try_send/queued_send_bytes/try_connect/try_listen/stop_listen/try_disconnect(_association)/set receive maximum/set rate limits/try_recv/stats/protocol stats/readiness | lockfree.rs:452-759 | endpoint.8:1230-1762, endpoint_statistics.8:101, package.8:506-1065 | S |
+| Threads: Rust runs a network thread behind lock-free rings | lockfree.rs, native_sockets.rs | single-owner pump (package.8 stp_pump*) | D: architectural; the_browser drives the pump |
+
+### Timing against Rust
+
+Echo round trip in ms, median [min-max] of 5 runs, columns are server+client (E = Eight, R = Rust),
+ratios against Rust<->Rust. No random loss. Paths through tests/lossy_relay.py: rtt20 / rtt50
+(--delay 10 / 25), bneck4MB (4 MB/s bottleneck), blackouts (burst blackouts), drop1204 (first
+1204-byte datagrams dropped). The host was shared with other agents' benchmarks, so +-10% is noise
+on single cells; look for rows that are off in every pairing.
+
+Before the audit (base, HEAD at start of branch):
+
+```
+path       hs   MB    | EE                ER                RE                RR                | EE/RR ER/RR RE/RR
+rtt20      IK   10    |   636 [  623-  888]    609 [  555-  843]    592 [  566-  645]    595 [  541-  688] |  1.07  1.02  0.99
+rtt20      IK   34    |  1259 [ 1190- 1358]   1172 [ 1082- 1315]   1364 [ 1142- 1455]   1208 [ 1068- 1264] |  1.04  0.97  1.13
+rtt50      IK   10    |  1319 [ 1311- 1376]   1276 [ 1261- 1281]   1333 [ 1310- 1346]   1274 [ 1255- 1328] |  1.04  1.00  1.05
+rtt50      IK   34    |  2120 [ 2098- 2149]   1872 [ 1822- 1961]   2082 [ 2032- 2288]   1796 [ 1788- 1988] |  1.18  1.04  1.16
+```
+
+After (220dc97 library, a538d74 echo peer; /tmp/eaud/final.txt):
+
+```
+path       hs   MB    | EE                ER                RE                RR                | EE/RR ER/RR RE/RR
+direct     IK   10    |   411 [  372-  788]    679 [  627-  682]    381 [  318-  525]    583 [  467-  606] |  0.70  1.16  0.65
+direct     IK   34    |  1177 [  913- 1204]   1045 [  997- 1163]    851 [  792- 1214]    970 [  829- 1057] |  1.21  1.08  0.88
+direct     PQ   10    |   506 [  488-  551]    489 [  425-  514]    556 [  407-  579]    602 [  454-  607] |  0.84  0.81  0.92
+direct     PQ   34    |  1153 [ 1068- 1809]   1006 [  957- 1519]   1037 [  983- 1125]    954 [  852-  985] |  1.21  1.05  1.09
+rtt20      IK   10    |   614 [  595-  715]    599 [  554-  668]    593 [  583-  664]    573 [  561-  671] |  1.07  1.05  1.03
+rtt20      IK   34    |  1268 [ 1210- 1400]   1195 [ 1132- 1597]   1296 [ 1134- 1587]   1137 [ 1096- 1521] |  1.12  1.05  1.14
+rtt20      PQ   10    |   573 [  547-  690]    562 [  537-  582]    583 [  539-  645]    567 [  517-  577] |  1.01  0.99  1.03
+rtt20      PQ   34    |  1541 [ 1345- 2456]   1316 [ 1266-15983]   1192 [ 1128- 1510]   1183 [ 1105- 1599] |  1.30  1.11  1.01
+rtt50      IK   10    |  1300 [ 1281- 1318]   1273 [ 1258- 1274]   1310 [ 1286- 1315]   1262 [ 1256- 1332] |  1.03  1.01  1.04
+rtt50      IK   34    |  1972 [ 1864- 2358]   1832 [ 1812- 1837]   1872 [ 1860- 2091]   1859 [ 1780- 1902] |  1.06  0.99  1.01
+rtt50      PQ   10    |  1269 [ 1265- 1286]   1255 [ 1245- 1268]   1264 [ 1254- 1275]   1256 [ 1243- 1266] |  1.01  1.00  1.01
+rtt50      PQ   34    |  2282 [ 2048- 2754]   2254 [ 1965- 2947]   2137 [ 2106- 2421]   2210 [ 1994- 2510] |  1.03  1.02  0.97
+bneck4MB   IK   10    |  7567 [ 6578- 7958]   6941 [ 6642- 7834]   6720 [ 6656- 7259]   7592 [ 7388- 7663] |  1.00  0.91  0.89
+bneck4MB   IK   34    | 22188 [21729-22589]  21614 [21316-22589]  22092 [21330-22691]  22201 [21125-22341] |  1.00  0.97  1.00
+bneck4MB   PQ   10    | 11300 [10488-14368]  13976 [13853-14271]  12809 [11318-14352]  13799 [13779-14010] |  0.82  1.01  0.93
+bneck4MB   PQ   34    | 68444 [67922-69020]  67331 [66840-67712]  68934 [67462-69518]  66920 [63231-67205] |  1.02  1.01  1.03
+blackouts  IK   10    | 15514 [13381-16371]  15456 [14047-15842]  15477 [13357-16685]  15454 [14266-17257] |  1.00  1.00  1.00
+blackouts  IK   34    | 16874 [16770-18673]  19205 [18407-19558]  18231 [16545-18709]  19172 [17938-19486] |  0.88  1.00  0.95
+blackouts  PQ   10    |  5735 [ 5650- 5891]   5694 [ 5654-11711]   5674 [ 5638- 5866]   5781 [ 5775- 5843] |  0.99  0.98  0.98
+blackouts  PQ   34    |  9995 [ 9579-13168]   9927 [ 9608-10224]   9847 [ 9769-17492]   9780 [ 9549-16998] |  1.02  1.02  1.01
+drop1204   IK   10    |   692 [  631-  706]    618 [  597-  643]    649 [  623-  805]    651 [  585-  692] |  1.06  0.95  1.00
+drop1204   IK   34    |  1296 [ 1189- 1466]   1282 [ 1154- 1380]   1395 [ 1296- 1509]   1051 [ 1046- 1234] |  1.23  1.22  1.33
+drop1204   PQ   10    |   895 [  883-  906]    877 [  830-  907]    821 [  812-  832]    841 [  838-  860] |  1.06  1.04  0.98
+drop1204   PQ   34    |  1813 [ 1622-16379]   1558 [ 1453- 2000]   1837 [ 1657- 1862]   1414 [ 1351- 1563] |  1.28  1.10  1.30
+```
+
+2000 x 1 KB burst (STP_BURST), round trip ms, 5 runs (a538d74, before the ring fix):
+rtt20 EE 381-521, ER 391-424, RE 360-506, RR 260-267; rtt50 EE 753-1181, ER 714-775,
+RE 799-1213, RR 614-625. Before the slot paging (8/32 flat) the same burst took 7574 ms at rtt20.
+Direct (no relay), 220dc97: Eight 209-260, Rust 193-195.
+
+Interop matrix (tests/interop_matrix.sh, 220dc97): 8/8 PASS, Eight<->Rust both directions, IK
+and PQ, 100 B to 34 MB, direct and through the relay with no loss. run_unit.sh: 23/23 ok.
+
+### Open items and decisions
+
+1. STARTUP_SWEEP: done on eight-followup. Eight copies Rust's 31.25 ms tick (stp.rs:1750,
+   4093-4210): send/queue.8 stp_send_sweep_begin/sweep_end/forget_deadline; tested in
+   tests/startup_retain_test.8 (plain kept past the cap until the tick; detached unit kept
+   between ticks with no sealed root).
+2. rtt20 PQ 34 MB tail stall (one run in ~3 to 20 takes 15-16 s): early startup delay exit
+   with no delivery evidence, anchor at 5 pps. Rust<->Rust also hits it (1 in 30). Handed to the
+   Rust side: /root/dev/stp-handoff/pq34-stall.md. Not fixed in Eight on purpose.
+3. 1 KB burst residual through the relay (1.4x at rtt20, 1.2-1.35x at rtt50): after the send-out
+   both Eight sides hold ~1300 packets in flight without ACK progress for ~120 ms, then exit
+   startup on delay (connection_cc.8:2034). Not CPU: direct, Eight is as fast as Rust. Not traced
+   to the end.
+4. drop1204 34 MB cells read 1.1-1.3x, but the Eight time matches its own rtt20 time (the drop
+   itself costs ~30 ms); the Rust baseline was fast in that batch. Same rtt20 34 MB residual
+   (1.05-1.14), not drop-specific.
+5. The IK RTT gap from the earlier notes (50-90 ms over 10 MB at 20/50 ms RTT) was the flat
+   2048-tag window capping flight; with 262144 paged tags rtt20/rtt50 IK10 are within 1-7%.
+
+Older notes further down this file are working history. Their open gaps are settled by this audit:
+"retain() evicts oldest" is stale (send/queue.8:767-819 forgets the new unit on quota, as Rust);
+"fec-off pack_plain not retained" is moot (no caller; Rust has no fec-off queue); the RAND
+estimator is unused in both; slice planning, budgeted encode, worker decode, PIECE_STATE_BYTES
+reservation, LossTracker set_pieces and hourly self-migration are ported (rows above). Only the
+STARTUP_SWEEP tick remained (item 1, since done).
+
+
 ## Parity table
 
 Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.

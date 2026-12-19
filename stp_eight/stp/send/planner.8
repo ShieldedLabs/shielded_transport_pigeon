@@ -77,7 +77,7 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
     if (stp_send_start(q, payload) == false) {
         return (1).(uint64)
     }
-    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+    var s *Stp_Send_Source = stp_send_source_at(q, (q).active)
     if (((q).unit < (q).unit_count) || (((s).segmented == 0) && (stp_send_fec_wanted(q, s, payload) == false))) {
         return (0).(uint64)
     }
@@ -151,7 +151,7 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         return (1).(uint64)
     }
     if sliced {
-        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+        var u *Stp_Send_Unit = stp_send_unit_at(q, (q).unit)
         (u).slice_live = 1
         (u).slice_root_packets = root_packets
         (u).slice_start = 0
@@ -169,8 +169,8 @@ func stp_send_target_refresh(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Ta
     if ((q).unit >= (q).unit_count) {
         return (0).(uint64)
     }
-    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
-    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    var u *Stp_Send_Unit = stp_send_unit_at(q, (q).unit)
+    var s *Stp_Send_Source = stp_send_source_at(q, (u).source)
     var demand uint64 = ((((u).k + (u).base) + (u).lost) + (u).tail)
     if (demand > 0xffff_ffff) {
         return (1).(uint64)

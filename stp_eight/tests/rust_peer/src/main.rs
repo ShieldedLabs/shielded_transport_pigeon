@@ -119,6 +119,44 @@ fn main() {
         while Instant::now() < connected.unwrap() + Duration::from_millis(delay) {
             std::thread::sleep(Duration::from_millis(1));
         }
+        // STP_BURST=N: send N copies of the first message (seed 0) at once and time
+        // until all N echoes are back; the server is started with COUNT N.
+        let burst: usize = std::env::var("STP_BURST").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if burst > 0 {
+            let want = fill(sizes[0], 0);
+            let t0 = Instant::now();
+            for _ in 0..burst {
+                send(&mut ep, peer, want.clone(), deadline);
+            }
+            let mut got = 0;
+            while got < burst {
+                if let Some(ev) = ep.try_recv() {
+                    match ev {
+                        Event::Message { data, .. } => {
+                            if data != want {
+                                println!("FAIL echo mismatch");
+                                std::process::exit(1);
+                            }
+                            got += 1;
+                        }
+                        Event::ConnectFailed { .. } | Event::Disconnected { .. } => {
+                            println!("FAIL disconnected");
+                            std::process::exit(1);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if Instant::now() > deadline {
+                    println!("FAIL timeout after {got} echoes");
+                    std::process::exit(1);
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            println!("ok burst {burst} bytes {} round trip {} ms", sizes[0], t0.elapsed().as_millis());
+            println!("PASS {burst} messages in {} ms fec_decode_max_slice_us {}", start.elapsed().as_millis(), decode_slice_us(&ep));
+            return;
+        }
         for (i, &n) in sizes.iter().enumerate() {
             let want = fill(n, i);
             let t0 = Instant::now();

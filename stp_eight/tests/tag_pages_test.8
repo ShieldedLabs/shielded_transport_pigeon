@@ -1,0 +1,88 @@
+// tag_pages_test: the send packet-tag ring (Rust PacketTags, a 262144-entry ring
+// stored in pages made on demand) is paged in Eight too. A 262144-slot ring holds
+// no pages until a sequence is committed; pages appear as sequences advance and
+// are freed once the tail is a page past them, or after 2 s idle behind the tail;
+// a duplicate's tag is still found from the next sequence across a page edge;
+// release frees everything back to the context memory.
+// Build and run: sh stp_eight/tests/build.sh tag_pages_test; stp_eight/build/tag_pages_test
+#import rp "../stp/send/repair"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
+#import fmt "format"
+#import os "os"
+
+func check(yes bool, why string) void {
+    if !yes {
+        fmt.Println("FAIL tag_pages_test {}", why)
+        os.Exit((1).(sint32))
+    }
+}
+
+var memory mem.Stp_Memory
+var tags rp.Stp_Send_Tags
+var dir [128]rp.Stp_Send_Tag_Page
+var small mem.Stp_Memory
+var tight rp.Stp_Send_Tags
+var tight_dir [128]rp.Stp_Send_Tag_Page
+
+func main() void {
+    check(lmem.stp_linux_memory_init(*memory, (1 << 32).(uint64), (1 << 30).(uint64)), "memory")
+    var slots uint64 = 262144
+    check(rp.stp_send_tag_page_count(slots) == 128, "page count")
+    check(rp.stp_send_tag_page_count(512) == 1, "small ring is one page")
+    var base uint64 = memory.used
+    rp.stp_send_tags_bind(*tags, *dir[0], slots, (*memory).([*]uint8))
+    check(tags.live == 0 && memory.used == base, "idle ring holds no pages")
+    check(rp.stp_send_tags_owner(*tags, 5) == null, "no tag before commit")
+
+    // 5000 packets in flight: three pages.
+    var now uint64 = 1000000000
+    for var s uint64 = 1; s <= 5000 {
+        check(rp.stp_send_tags_commit(*tags, s, 7, s, 1200, now), "commit")
+        s += 1
+    }
+    check(tags.live == 3, "three pages for 5000 in flight")
+    check(memory.used > base, "pages charged to memory")
+    var t = rp.stp_send_tags_owner(*tags, 4097)
+    check(t != null && t.seq == 4097 && t.package == 7, "owner")
+
+    // A duplicate of 4095 sent as 4096 (the first sequence of the next page).
+    rp.stp_send_tags_duplicate(*tags, 4095)
+    t = rp.stp_send_tags_owner(*tags, 4096)
+    check(t != null && t.seq == 4096, "own tag wins")
+
+    // Tail at 4096: page 0 (hi 2048) is a page behind it and goes; page 1 (hi 4096) stays.
+    rp.stp_send_tags_trim(*tags, 4096, now)
+    check(tags.live == 2, "page a page behind the tail freed")
+    check(rp.stp_send_tags_owner(*tags, 100) == null, "freed page has no tags")
+    t = rp.stp_send_tags_owner(*tags, 4095)
+    check(t != null && t.seq == 4095, "late ACK keeps the page just behind the tail")
+
+    // Tail at the head: the last pages wait for the idle time, then go.
+    rp.stp_send_tags_trim(*tags, 5001, now + 1000000000)
+    check(tags.live == 2, "recent pages kept")
+    rp.stp_send_tags_trim(*tags, 5001, now + 2000000000)
+    check(tags.live == 0, "idle pages freed")
+    check(memory.used == base, "memory back to base")
+
+    // Wrap: sequence slots + 1 reuses page 0 and finds only its own tag.
+    check(rp.stp_send_tags_commit(*tags, slots + 1, 8, 1, 1200, now), "commit after wrap")
+    check(rp.stp_send_tags_owner(*tags, 1) == null, "old lap not returned")
+    t = rp.stp_send_tags_owner(*tags, slots + 1)
+    check(t != null && t.package == 8, "new lap tag")
+
+    // Refused memory (a 64 KB cap, below one 128 KB page): commit fails, refusals
+    // counted, reserve says no.
+    check(lmem.stp_linux_memory_init(*small, (1 << 24).(uint64), (1 << 16).(uint64)), "small memory")
+    rp.stp_send_tags_bind(*tight, *tight_dir[0], slots, (*small).([*]uint8))
+    check(rp.stp_send_tags_reserve(*tight, 3000, now) == false, "reserve refused")
+    check(rp.stp_send_tags_commit(*tight, 3000, 9, 1, 1200, now) == false, "commit refused")
+    check(tight.refusals == 2 && tight.live == 0, "refusals counted")
+    check(rp.stp_send_tags_reserve(*tags, 3000, now), "reserve")
+    check(tags.live == 2, "reserved page")
+
+    rp.stp_send_tag_pages_release(*dir[0], slots, (*memory).([*]uint8))
+    check(memory.used == base, "release frees every page")
+    check(dir[0].data == null && dir[1].data == null, "directory cleared")
+    fmt.Println("ok tag_pages_test peak {} pages", tags.peak)
+}
