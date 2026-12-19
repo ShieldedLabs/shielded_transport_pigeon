@@ -3,6 +3,7 @@
 # Rust peers in every pairing, over a deterministic relay path (no random loss).
 #   RUST_PEER=.../examples/pq_peer sh bench.sh
 # Env: CPEER (prebuilt cpeer), PORT (base, default 60600), RUNS (5),
+# KEEP_SLOW (seconds: keep a slower run's logs in KEEP_DIR, default /tmp),
 # MODES ("ik pq"), SIZES ("10000000 34000000"), PAIRS ("cc cr rc rr", server
 # then client), PATHS (names below), ECHO_SECS (60), RELAY (lossy_relay.py).
 # Paths: direct (no relay), d20/d50 (RTT 20/50 ms), bneck (20 ms RTT, 4 MB/s,
@@ -77,6 +78,10 @@ one() {
 	t=$(sed -n 's/^CLIENT DONE echoes 1\/1 in \([0-9.]*\) s.*/\1/p' "$out/cli")
 	r=$(sed -n 's/.*(\([0-9][0-9]*\) resends.*/\1/p' "$out/cli")
 	printf '%-8s %-2s %-8s %-2s %s %s\n' $path $mode $size $pair "${t:-FAIL}" "${r:--}"
+	# KEEP_SLOW=SECS DIR: keep the logs of a run slower than SECS (or failed)
+	if [ -n "$KEEP_SLOW" ] && awk -v t="${t:-999}" -v k="$KEEP_SLOW" 'BEGIN { exit !(t > k) }'; then
+		d=${KEEP_DIR:-/tmp}/bench.$path.$mode.$size.$pair.$$.$i; mkdir -p "$d"; cp "$out"/* "$d"/ 2>/dev/null
+	fi
 }
 for path in $PATHS; do for mode in $MODES; do for size in $SIZES; do
 	i=0; while [ $i -lt $RUNS ]; do

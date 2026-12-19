@@ -304,6 +304,12 @@ int main(int argc, char **argv)
     printf("CLIENT DONE echoes %d/%d in %.3f s (%llu resends, %llu migrations, tu %u, piece trains %llu abandoned %llu)\n", ok, n,
            (double)(cx_now() - t1) / 1e9, (unsigned long long)resends, (unsigned long long)migrations,
            (unsigned)lst.tu_out, (unsigned long long)lst.pq_piece_trains, (unsigned long long)lst.pq_piece_trains_abandoned);
+    cx_stp_network_stats ns;
+    cx_stp_get_network_stats(s, &ns);
+    printf("CLIENT LOOP passes %llu, max gap %.1f ms, gaps over 1/10/100 ms %llu/%llu/%llu\n",
+           (unsigned long long)ns.loop_iterations, (double)ns.max_loop_gap_ns / 1e6,
+           (unsigned long long)ns.loop_gaps_over_1ms, (unsigned long long)ns.loop_gaps_over_10ms,
+           (unsigned long long)ns.loop_gaps_over_100ms);
     cx_stp_destroy(s);
     for (int i = 0; i < n; i++) free(all[i]);
     free(all);
