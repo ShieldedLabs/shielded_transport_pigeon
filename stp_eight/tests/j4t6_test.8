@@ -1,0 +1,184 @@
+// J4T6 client checks without a relay: DATA packet build (against a Python reference
+// checksum), inbound parse, per-port queues, BOUND / REFUSED handling, the token file
+// (moved from the_browser tools/j4t6_check.8, 7874370b).
+// Run: build.sh j4t6_test && stp_eight/build/j4t6_test [NEW_TOKEN_PATH]
+
+#import "os"
+#import fmt "format"
+#import j "../stp/j4t6/j4t6"
+#import settings "../stp/j4t6/settings"
+
+var client_c j.Client
+var client_r j.Client
+var file_f settings.TokenFile
+var file_g settings.TokenFile
+
+var failed = false
+
+func check(ok bool, what string) void {
+    if ok { os.WriteStdout("PASS ") } else { os.WriteStdout("FAIL "); failed = true }
+    os.WriteStdout(what)
+    os.WriteStdout("\n")
+}
+
+// 2a01:4f9:c012:91d7::1234 and 2a01:4f8:c015:4dca::1
+func ip6(out *[16]uint8, a uint64, b uint64, c uint64, d uint64, last uint64) void {
+    out.* = [16]uint8{}
+    out[0] = (a >> 8).(uint8); out[1] = (a & 255).(uint8)
+    out[2] = (b >> 8).(uint8); out[3] = (b & 255).(uint8)
+    out[4] = (c >> 8).(uint8); out[5] = (c & 255).(uint8)
+    out[6] = (d >> 8).(uint8); out[7] = (d & 255).(uint8)
+    out[14] = (last >> 8).(uint8); out[15] = (last & 255).(uint8)
+}
+
+var token [16]uint8
+var src [16]uint8
+var dst [16]uint8
+
+// A DATA packet to dst:dport carrying the 2-byte sequence number seq; inner IPv6 into out.
+func packet(out []uint8, dport uint64, seq uint64) uint64 {
+    var payload [2]uint8
+    payload[0] = (seq >> 8).(uint8); payload[1] = (seq & 255).(uint8)
+    var buf [200]uint8
+    var n = j.build_data(buf[:], token.data, src.data, dst.data, 4000, dport, payload[:], 0)
+    for i := 0.(uint64); i + 20 < n { out[i] = buf[i + 20]; i += 1 }
+    return n - 20
+}
+
+func eq(a [16]uint8, b [16]uint8) bool {
+    for i := 0.(uint64); i < 16 { if a[i] != b[i] { return false }; i += 1 }
+    return true
+}
+
+func main(raw []string) void {
+    for i := 0.(uint64); i < 16 { token[i] = (i + 1).(uint8); i += 1 }
+    ip6(*src, 0x2a01, 0x4f9, 0xc012, 0x91d7, 0x1234)
+    ip6(*dst, 0x2a01, 0x4f8, 0xc015, 0x4dca, 1)
+
+    // ---- build ----
+    var buf [200]uint8
+    var n = j.build_data(buf[:], token.data, src.data, dst.data, 4000, 4588, "hello".([]uint8), 0)
+    check(n == 20 + 48 + 5, "DATA length")
+    check(buf[0] == 0x22 && buf[1] == 4 && buf[2] == 0x38 && buf[3] == 6, "client magic")
+    check(buf[4] == 1 && buf[19] == 16, "token")
+    check(buf[20] == 0x60 && buf[24] == 0 && buf[25] == 13 && buf[26] == 17 && buf[27] == 64, "IPv6 header")
+    check(buf[60] == 0x0f && buf[61] == 0xa0 && buf[62] == 0x11 && buf[63] == 0xec && buf[65] == 13, "UDP header")
+    check(buf[66] == 0xca && buf[67] == 0x83, "UDP checksum, odd payload (reference ca83)")
+    n = j.build_data(buf[:], token.data, src.data, dst.data, 4000, 4588, "hello!".([]uint8), 0)
+    check(buf[66] == 0xca && buf[67] == 0x60, "UDP checksum, even payload (reference ca60)")
+    var big [1233]uint8
+    var huge [1400]uint8
+    check(j.build_data(huge[:], token.data, src.data, dst.data, 4000, 4588, big[:], 0) == 0, "payload over 1232 refused")
+    check(j.build_data(huge[:], token.data, src.data, dst.data, 4000, 4588, big[0:1232], 0) == 1300, "1280-byte packet")
+    check(j.build_data(buf[:], token.data, src.data, dst.data, 0, 4588, "x".([]uint8), 0) == 0, "source port 0 refused")
+    var ctl [25]uint8
+    check(j.build_control(ctl[:], token.data, 0, 77) == 25 && ctl[20] == 0 && ctl[24] == 77 && ctl[4] == 1, "BIND")
+    check(j.build_control(ctl[:], token.data, 2, 78) == 25 && ctl[20] == 2 && ctl[24] == 78 && ctl[4] == 0, "PING (zero token)")
+
+    // ---- parse ----
+    var inner [100]uint8
+    var m = packet(inner[:], 4588, 7)
+    check(j.parse_data(inner.data, m, dst.data) == 4588, "inbound parses to its port")
+    check(j.parse_data(inner.data, m, src.data) == 0, "not our address: dropped")
+    inner[49] ^= 1
+    check(j.parse_data(inner.data, m, dst.data) == 0, "bad checksum: dropped")
+    inner[49] ^= 1
+    check(j.parse_data(inner.data, m - 1, dst.data) == 0, "truncated: dropped")
+    inner[6] = 6
+    check(j.parse_data(inner.data, m, dst.data) == 0, "not UDP: dropped")
+
+    // ---- per-port queues ----
+    var c = *client_c
+    c.address = dst
+    c.bound = true
+    check(j.bind_port(c, 4588) == 4588, "bind 4588")
+    check(j.bind_port(c, 4588) == 0, "bind 4588 twice refused")
+    check(j.bind_port(c, 5000) == 5000, "bind 5000")
+    var e = j.bind_port(c, 0)
+    check(e >= 49152 && e <= 65535, "ephemeral port")
+    var accepted = 0.(uint64)
+    for s := 0.(uint64); s < 1030 {
+        m = packet(inner[:], 4588, s)
+        if j.deliver(c, inner.data, m) { accepted += 1 }
+        s += 1
+    }
+    check(accepted == 1024, fmt.Sprint("4588 queue holds 1024 (got {})", accepted))
+    check(c.ports[0].dropped == 6, "4588 overflow drops only its own 6")
+    m = packet(inner[:], 5000, 9)
+    check(j.deliver(c, inner.data, m), "5000 unaffected by the full 4588 queue")
+    m = packet(inner[:], 6000, 9)
+    check(!j.deliver(c, inner.data, m) && c.dropped_unbound == 1, "unbound port dropped")
+    var data [1232]uint8
+    var from [16]uint8
+    var port uint64
+    var ok = true
+    for s := 0.(uint64); s < 1024 {
+        var r = j.recv_from(c, 4588, data[:], *from, *port, null)
+        if r != 2 || data[0].(uint64) != s >> 8 || data[1].(uint64) != (s & 255) || port != 4000 || from[15] != 0x34 { ok = false }
+        s += 1
+    }
+    check(ok, "4588 FIFO order, source address and port")
+    check(j.recv_from(c, 4588, data[:], *from, *port, null) == j.Again, "4588 drained")
+    check(j.recv_from(c, 5000, data[:], *from, *port, null) == 2 && data[1] == 9, "5000 delivers")
+    m = packet(inner[:], 5000, 10)
+    j.deliver(c, inner.data, m)
+    var tiny [1]uint8
+    check(j.recv_from(c, 5000, tiny[:], *from, *port, null) == j.Truncated, "short buffer: Truncated")
+    j.close_port(c, 4588)
+    m = packet(inner[:], 4588, 1)
+    check(!j.deliver(c, inner.data, m), "closed port dropped")
+    check(j.recv_from(c, 4588, data[:], *from, *port, null) == j.Failed, "recv on closed port fails")
+    check(j.bind_port(c, 4588) == 4588 && j.recv_from(c, 4588, data[:], *from, *port, null) == j.Again, "rebound port starts empty")
+
+    // ---- relay answers ----
+    var r = *client_r
+    r.nrelays = 2
+    r.relays[0] = j.relay4(192, 0, 2, 1, 27311)
+    r.relays[1] = j.relay4(192, 0, 2, 2, 24619)
+    r.state = j.Binding; r.pending = true; r.id = 77; r.backoff = j.Second
+    var bound [25]uint8
+    bound[0] = 0x22; bound[1] = 6; bound[2] = 0x38; bound[3] = 4; bound[4] = 0; bound[8] = 77
+    for i := 0.(uint64); i < 16 { bound[9 + i] = dst[i]; i += 1 }
+    j.receive_packet(r, bound[:], r.relays[1].ip.data, 27311, 1)
+    check(!r.bound, "BOUND from another address ignored")
+    bound[8] = 78
+    j.receive_packet(r, bound[:], r.relays[0].ip.data, 27311, 1)
+    check(!r.bound, "BOUND with a stale ID ignored")
+    bound[8] = 77
+    j.receive_packet(r, bound[:], r.relays[0].ip.data, 27311, 1)
+    check(r.bound && r.state == j.Bound && r.address[15] == 1 && !r.pending, "BOUND learns the address")
+    check(r.keepalive_at >= 1 + j.KeepaliveNS && r.keepalive_at <= 1 + j.KeepaliveNS + 10 * j.Second, "keepalive 20-30 s later")
+    var refused [10]uint8
+    refused[0] = 0x22; refused[1] = 6; refused[2] = 0x38; refused[3] = 4; refused[4] = 1
+    r.state = j.Binding; r.pending = true; r.id = 90; refused[8] = 90; refused[9] = 2
+    j.receive_packet(r, refused[:], r.relays[0].ip.data, 27311, 2)
+    check(r.relay == 1 && r.reason == j.Full && r.reason_relay == 0 && !r.bound, "FULL: next relay")
+    var old = r.token
+    refused[8] = r.id.(uint8); refused[7] = (r.id >> 8).(uint8); refused[6] = (r.id >> 16).(uint8); refused[5] = (r.id >> 24).(uint8)
+    refused[9] = 1
+    j.receive_packet(r, refused[:], r.relays[1].ip.data, 24619, 3)
+    var changed = false
+    for i := 0.(uint64); i < 16 { if r.token[i] != old[i] { changed = true }; i += 1 }
+    check(changed && r.relay == 1 && r.reason == j.Reserved, "RESERVED: new token, same relay")
+
+    // ---- persistent token file (argument: a path that does not exist yet) ----
+    var args = os.Args(raw)
+    if args.count > 1 {
+        var path = args[1]
+        var f = *file_f
+        check(settings.open(f, path), "token file created")
+        var first = f.token
+        var g = *file_g
+        check(!settings.open(g, path) && g.busy, "token file locked while open")
+        settings.close(f)
+        check(settings.open(f, path) && eq(f.token, first), "token file reopened: same token")
+        check(settings.renew(f) && !eq(f.token, first), "renew: new token")
+        var renewed = f.token
+        settings.close(f)
+        check(settings.open(f, path) && eq(f.token, renewed), "renewed token persisted")
+        settings.close(f)
+    }
+
+    if failed { os.WriteStdout("j4t6_check: FAILED\n"); os.Exit(1) }
+    os.WriteStdout("j4t6_check: all passed\n")
+}

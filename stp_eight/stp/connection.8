@@ -632,6 +632,20 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
     }
 }
 
+// J4T6 (stp_c pmtu.c): ceiling is the UDP payload limit of the route to this
+// peer (1232 through a relay), 0 = none. The connection's TU ceiling becomes the
+// lower of it and the configured one; a current TU above it steps down.
+func stp_connection_route_ceiling(c *Stp_Connection, ceiling uint64, now uint64) void {
+    var want uint64 = 9216
+    if ((c).config).max_udp_payload != 0 { want = ((c).config).max_udp_payload }
+    if ceiling != 0 && ceiling < want { want = ceiling }
+    if ((c).cc).max_udp_payload == want { return }
+    ((c).cc).max_udp_payload = want
+    if ((c).cc).current_tu > want { stp_connection_cc_apply_tu(*((c).cc), want, now) }
+    stp_recovery_set_ceiling(*(((c).cc).recovery), want)
+    (c).service_resume = true
+}
+
 func stp_connection_max_udp_payload_valid(bytes uint64) bool {
     return ((bytes == 0) || ((bytes >= 512) && (bytes <= 9216))) // the 359-byte handshake needs more than the 175 minimum
 }

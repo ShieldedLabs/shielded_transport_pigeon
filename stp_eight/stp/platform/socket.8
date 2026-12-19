@@ -19,6 +19,7 @@ type Socket struct { handle uint64; open bool; started bool; error sint32; port 
     #local func local_socket(fd uint64, addr rawptr, size *sint32) sint32 #extern(system, "getsockname")
     #local func receive(fd uint64, dst [*]uint8, cap sint32, flags sint32, addr rawptr, size *sint32) sint32 #extern(system, "recvfrom")
     #local func transmit(fd uint64, src [*]uint8, size sint32, flags sint32, addr rawptr, addrsize sint32) sint32 #extern(system, "sendto")
+    #local func connect_socket(fd uint64, addr rawptr, size sint32) sint32 #extern(system, "connect")
 } else {
     #if #config.target_os == .linux {
         #local const system = #library("libc.so.6", system: true)
@@ -54,6 +55,7 @@ type Socket struct { handle uint64; open bool; started bool; error sint32; port 
     #local func local_socket(fd sint32, addr rawptr, size *uint32) sint32 #extern(system, "getsockname")
     #local func receive(fd sint32, dst [*]uint8, cap uint64, flags sint32, addr rawptr, size *uint32) sint64 #extern(system, "recvfrom")
     #local func transmit(fd sint32, src [*]uint8, size uint64, flags sint32, addr rawptr, addrsize uint32) sint64 #extern(system, "sendto")
+    #local func connect_socket(fd sint32, addr rawptr, size uint32) sint32 #extern(system, "connect")
 }
 func is_v4(ip [*]uint8) bool {
     if ip == null { return false }
@@ -72,6 +74,34 @@ else {
     else { addr[0] = family }
     addr[2] = (port >> 8).(uint8); addr[3] = (port & 255).(uint8)
     if ip != null { for i := 0; i < 16 { addr[8+i] = ip[i]; i += 1 } }
+}
+// The source address the kernel would use toward IPv6 ip:port (a UDP connect,
+// which sends nothing, then getsockname): false when there is no route (J4T6
+// policy, stp_c cx_route_source).
+func route_source(ip [*]uint8, port uint64, source *[16]uint8) bool {
+    source.* = [16]uint8{}
+    var addr [28]uint8
+    address(*addr, ip, port)
+    #if #config.target_os == .windows {
+        var data [64]uint64
+        if startup(0x0202, (*data).(rawptr)) != 0 { return false }
+        var fd = socket(family, 2, 17)
+        var ok = fd != 0xffff_ffff_ffff_ffff && connect_socket(fd, (*addr).(rawptr), 28) == 0
+        var size sint32 = 28
+        if ok { ok = local_socket(fd, (*addr).(rawptr), *size) == 0 && size == 28 }
+        if fd != 0xffff_ffff_ffff_ffff { close_socket(fd) }
+        cleanup()
+    } else {
+        var fd = socket(family, 2, 17)
+        if fd < 0 { return false }
+        var ok = connect_socket(fd, (*addr).(rawptr), 28) == 0
+        var size uint32 = 28
+        if ok { ok = local_socket(fd, (*addr).(rawptr), *size) == 0 && size == 28 }
+        close_socket(fd)
+    }
+    if !ok { return false }
+    for i := 0; i < 16 { source[i] = addr[8+i]; i += 1 }
+    return true
 }
 func close(s *Socket) bool {
     var ok = true
