@@ -527,9 +527,15 @@ pub(super) mod delay_response {
         }
     }
     impl ConnectionStateConnected {
-        /// Ends startup without a congestion event, at the measured delivery rate.
+        /// Ends startup without a congestion event, at the measured delivery rate. Only backlogged delivery
+        /// evidence measures the path: evidence from an idle or application-limited window measures what the
+        /// application offered, so without backlogged evidence the anchor is the startup rate reached.
         fn end_startup_at_delivery(&mut self, now: u64) {
-            let delivered = self.delivery_growth.ceiling() / self.delivery_allowance().max(1);
+            let delivered = if self.delivery_growth.backlogged() {
+                self.delivery_growth.ceiling() / self.delivery_allowance().max(1)
+            } else {
+                u64::MAX
+            };
             let anchor =
                 (delivered.saturating_mul(STARTUP_EXIT_ANCHOR_PCT) / 100).min(self.startup_rate(None));
             self.congestion_event_rate_upps = local_rate_limit(anchor, self.startup.max_pps).max(1);
@@ -723,16 +729,19 @@ pub(super) mod delay_response {
                 if over && !outage && d.regime != Regime::Compete {
                     d.binding_ns = now;
                 }
-                if !over || outage || d.probe != Probe::Idle {
+                // Only a backlogged sender builds a queue: the time over B counts while data waits to be sent.
+                if !over || outage || d.probe != Probe::Idle || self.is_app_limited {
                     d.over_since_ns = 0;
                 } else if d.over_since_ns == 0 {
                     d.over_since_ns = now;
                 }
-                // The queue this sender builds is deeper than the bound tolerates: the path rate is reached.
+                // The queue this sender builds is deeper than the bound tolerates: the path rate is reached. The
+                // rate it is reached at is the backlogged delivery rate; until a backlogged delivery window has
+                // closed there is none to anchor on, and startup continues.
                 let sustained = d.over_since_ns != 0
                     && now.saturating_sub(d.over_since_ns)
                         >= (bound * 100_000).max(STARTUP_EXIT_MIN_NS);
-                if sustained && self.startup_active() && !outage {
+                if sustained && self.startup_active() && !outage && self.delivery_growth.backlogged() {
                     self.end_startup_at_delivery(now);
                 }
             }
@@ -759,6 +768,106 @@ pub(super) mod delay_response {
             }
             d.gate_pass_ns = now;
             allowed
+        }
+    }
+
+    /// Startup's delay exit and its anchor need backlogged delivery evidence (PROTOCOL.md, "Startup"; the pq34
+    /// stall: an idle echo server saw its few RTT samples inflated by the other direction's queue, ended startup
+    /// at 1.25 x the delivery of its idle windows, 4 pps, and then echoed 34 MB at that rate).
+    #[cfg(test)]
+    mod startup_exit_tests {
+        use super::*;
+        const MS: u64 = 1_000_000;
+        const T0: u64 = 5_000 * MS;
+        /// A PQ connection in startup with M = 20 ms.
+        fn connected() -> ConnectionStateConnected {
+            let ConnectionState::Connected(mut s) =
+                new_connected_with_startup(None, None, None, CONNECT_MAGIC1_PQ3, 0, T0)
+            else {
+                unreachable!()
+            };
+            s.startup_sample(20 * MS, T0);
+            s.delay.sample(20 * MS, T0, true);
+            s.RTT_mean = 200;
+            s
+        }
+        /// One closed delivery window ending at `now`: `packets` acknowledged over `span`, marked limited or not
+        /// as the ACK handler marks it.
+        fn window(s: &mut ConnectionStateConnected, now: u64, packets: u64, limited: bool) {
+            s.risk_window_limited = limited;
+            let rtt = s.RTT_mean as u64 * 100_000;
+            let allowance = s.delivery_allowance();
+            let closed = s.delivery_growth.acknowledged_samples(now, (packets, rtt), (packets, rtt), rtt, 1, allowance);
+            assert!(closed.is_some(), "the window closes");
+            let limited = std::mem::take(&mut s.risk_window_limited);
+            s.delivery_growth.backlogged = !limited;
+        }
+        /// Send passes every 5 ms over `ms` with the smoothed RTT at `rtt_100us`.
+        fn passes(s: &mut ConnectionStateConnected, from: u64, ms: u64, rtt_100us: u16) -> u64 {
+            s.RTT_mean = rtt_100us;
+            let mut t = from;
+            while t < from + ms * MS {
+                s.allowed_flight(t, 1_000_000_000);
+                t += 5 * MS;
+            }
+            t
+        }
+        #[test]
+        fn idle_sender_keeps_startup_through_inflated_rtt() {
+            let mut s = connected();
+            // The echo server during the client's upload: app-limited, one packet acknowledged per 100 ms.
+            s.is_app_limited = true;
+            let mut t = T0;
+            for _ in 0..5 {
+                t += 100 * MS;
+                window(&mut s, t, 1, true);
+            }
+            assert!(s.delivery_growth.ceiling() < 100 * 1_000_000, "idle evidence is tiny");
+            // Its few samples stand at 65 ms, above B = 55 ms, for 400 ms with nothing in flight.
+            s.packets_in_flight = 0;
+            passes(&mut s, t, 400, 650);
+            assert!(s.startup_active(), "an idle sender's RTT is not its own queue");
+        }
+        #[test]
+        fn backlogged_exit_waits_for_backlogged_evidence() {
+            let mut s = connected();
+            s.is_app_limited = true;
+            let mut t = T0 + 100 * MS;
+            window(&mut s, t, 1, true);
+            // The echo starts; the RTT is still inflated and the next window is not closed yet.
+            s.is_app_limited = false;
+            s.packets_in_flight = 50;
+            t = passes(&mut s, t, 300, 650);
+            assert!(s.startup_active(), "no backlogged evidence: no exit");
+            // A backlogged window delivers 2000 packets in 100 ms.
+            window(&mut s, t, 2000, false);
+            passes(&mut s, t, 10, 650);
+            assert!(!s.startup_active(), "sustained over B with backlogged evidence ends startup");
+            let anchor = s.congestion_event_rate_upps / 1_000_000;
+            assert!(anchor >= 1_000, "anchored on the backlogged delivery, not idle evidence: {anchor} pps");
+        }
+        #[test]
+        fn delay_exit_anchors_on_backlogged_delivery() {
+            let mut s = connected();
+            s.is_app_limited = false;
+            s.packets_in_flight = 50;
+            let t = T0 + 100 * MS;
+            window(&mut s, t, 300, false);
+            let delivered = s.delivery_growth.ceiling() / 4;
+            let startup = s.startup_rate(None);
+            passes(&mut s, t, 150, 650);
+            assert!(!s.startup_active());
+            let expect = local_rate_limit((delivered * STARTUP_EXIT_ANCHOR_PCT / 100).min(startup), s.startup.max_pps);
+            assert_eq!(s.congestion_event_rate_upps, expect.max(1));
+        }
+        #[test]
+        fn exit_without_backlogged_evidence_keeps_the_startup_rate() {
+            let mut s = connected();
+            s.is_app_limited = true;
+            window(&mut s, T0 + 100 * MS, 1, true);
+            let startup = s.startup_rate(None);
+            s.end_startup_at_delivery(T0 + 100 * MS);
+            assert_eq!(s.congestion_event_rate_upps, local_rate_limit(startup, s.startup.max_pps).max(1));
         }
     }
 }

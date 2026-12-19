@@ -13165,6 +13165,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         if let Some((rate, span)) = delivery_sample {
                                             // PQ risk anchor ratchet (PROTOCOL.md, "Design loss and risk").
                                             let limited = std::mem::take(&mut state.risk_window_limited);
+                                            state.delivery_growth.backlogged = !limited;
                                             state.note_risk_limited(active);
                                             crate::target_validation::risk_delivery(
                                                 &state.target_state,
@@ -16426,9 +16427,10 @@ fn apply_ecn_congestion(
         let r_pg = (state.congestion_event_rate_upps as f64 * cc.rate_pg) as u64;
         discovered = r_pg + ((discovered.saturating_sub(r_pg)) as f64 * 0.5) as u64;
     }
-    // Retract synthetic startup credit on the cut that exits startup only.
+    // Retract synthetic startup credit on the cut that exits startup only, and only against backlogged
+    // evidence: an idle or app-limited window measured the application, not the path (PROTOCOL.md, "Startup").
     // Ordinary-mode cuts must not mistake app-limited evidence for capacity.
-    if state.startup_active() {
+    if state.startup_active() && state.delivery_growth.backlogged() {
         discovered = discovered.min(state.delivery_growth.ceiling());
     }
     // In COMPETE a CE event cuts the Cubic window like a loss event; the rate curve is not driving the rate.
@@ -16655,6 +16657,9 @@ struct DeliveryGrowth {
     receipt_not_before_ns: u64,
     epoch_ns: u64,
     app_limited_since_ns: u64,
+    /// The last closed fresh window was backlogged: not application-limited, data-active and outside an
+    /// outage throughout. Only such evidence measures the path; a startup exit anchors on nothing else.
+    backlogged: bool,
 }
 impl DeliveryGrowth {
     fn new(now: u64, floor: u64) -> Self {
@@ -16665,7 +16670,11 @@ impl DeliveryGrowth {
             receipt_not_before_ns: now,
             epoch_ns: now,
             app_limited_since_ns: now,
+            backlogged: false,
         }
+    }
+    fn backlogged(&self) -> bool {
+        self.backlogged
     }
     fn resume_after_quiet(&mut self, now: u64, quiet_ns: u64, rtt_ns: u64) {
         let feedback = rtt_ns.saturating_add(crate::ship::ACK.max_delay_us as u64 * 1000);
@@ -16764,9 +16773,10 @@ fn apply_loss_congestion(
         let boundary = (state.congestion_event_rate_upps as f64 * cc.rate_rp) as u64;
         discovered = (discovered + boundary) / 2;
     }
-    // Retract synthetic startup credit on the cut that exits startup only.
+    // Retract synthetic startup credit on the cut that exits startup only, and only against backlogged
+    // evidence: an idle or app-limited window measured the application, not the path (PROTOCOL.md, "Startup").
     // Ordinary-mode cuts must not mistake app-limited evidence for capacity.
-    if state.startup_active() {
+    if state.startup_active() && state.delivery_growth.backlogged() {
         discovered = discovered.min(state.delivery_growth.ceiling());
     }
     // The send rate can stand above what the path delivered: the anchor is at most the acknowledged rate.
