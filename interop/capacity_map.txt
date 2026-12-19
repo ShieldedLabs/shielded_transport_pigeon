@@ -44,7 +44,7 @@ note  The perf gate measures what the peers configure: an override below Rust's 
 rust    stp_rust/src/stp.rs                           const PACKETS_WAITING_ACK_CAPACITY: \w+ = (.+);
 c       none  c_echo_peer.c sets no window
 brevis  none  brevis_echo_peer.lbc keeps the default tags
-eight   interop/eight_echo_peer.8                     c\.tuning\.tags = (\d+)
+eight   none  eight_echo_peer.8 keeps the default tags
 
 [replay] Receive replay window (packet numbers tracked for duplicate rejection)
 rust    stp_rust/src/wire.rs                          const REPLAY_BITS: \w+ = (.+);
