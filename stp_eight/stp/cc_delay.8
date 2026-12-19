@@ -305,19 +305,76 @@ const STP_ACK_CAPACITY_BUCKET_NS = 1000000000
 const STP_ACK_CAPACITY_BUCKETS = 8
 // bucket_active_ns: data-active time the open bucket has run; clock_ns: last
 // clock reading, 0 before the first ACK; running: data-active at that reading.
-type Stp_Ack_Capacity struct { rates_upps [8]uint64; closed uint64; bucket_active_ns uint64; bucket_packets uint64; clock_ns uint64; running bool }
+// Recent windows kept for the loss anchor cap (Rust RECENT_WINDOWS).
+const STP_ACK_CAPACITY_RECENT = 4
+// active_ns: data-active time run in total, the clock of the recent window. The recent window is
+// open since the data-active time recent_start_ns (at least one feedback interval long) with
+// recent_packets acknowledged in it; recent_*: the last closed windows, newest first.
+type Stp_Ack_Capacity struct {
+    rates_upps [8]uint64; closed uint64; bucket_active_ns uint64; bucket_packets uint64; clock_ns uint64; running bool
+    active_ns uint64; recent_open bool; recent_start_ns uint64; recent_packets uint64
+    recent_rate [4]uint64; recent_end [4]uint64; recent_len [4]uint64
+}
 func stp_ack_capacity_init(a *Stp_Ack_Capacity) void {
     for var i uint64 = 0; i < STP_ACK_CAPACITY_BUCKETS { a.rates_upps[i] = 0; i += 1 }
     a.closed = 0; a.bucket_active_ns = 0; a.bucket_packets = 0; a.clock_ns = 0; a.running = false
+    a.active_ns = 0; a.recent_open = false; a.recent_start_ns = 0; a.recent_packets = 0
+    for var i uint64 = 0; i < STP_ACK_CAPACITY_RECENT { a.recent_rate[i] = 0; a.recent_end[i] = 0; a.recent_len[i] = 0; i += 1 }
 }
 func stp_ack_capacity_advance(a *Stp_Ack_Capacity, now uint64) void {
     if a.clock_ns == 0 { return }
-    if a.running { a.bucket_active_ns = stp_math_add(a.bucket_active_ns, stp_math_sub(now, a.clock_ns)) }
+    if a.running {
+        var dt uint64 = stp_math_sub(now, a.clock_ns)
+        a.bucket_active_ns = stp_math_add(a.bucket_active_ns, dt)
+        a.active_ns = stp_math_add(a.active_ns, dt)
+    }
     a.clock_ns = stp_math_max(a.clock_ns, now)
 }
-// The sender is (active) or is not data-active from now on.
+// The sender is (active) or is not data-active from now on. On resuming, the next recent window
+// opens at the next ACK: a window spanning the first RTT after a pause would understate the rate.
 func stp_ack_capacity_data_active(a *Stp_Ack_Capacity, now uint64, active bool) void {
-    stp_ack_capacity_advance(a, now); a.running = active
+    stp_ack_capacity_advance(a, now)
+    if active && !a.running { a.recent_open = false }
+    a.running = active
+}
+#local func stp_ack_capacity_active_at(a *Stp_Ack_Capacity, now uint64) uint64 {
+    if a.running && a.clock_ns != 0 { return stp_math_add(a.active_ns, stp_math_sub(now, a.clock_ns)) }
+    return a.active_ns
+}
+// The recent window (Rust recent_acknowledged): acknowledged packets over at least one feedback
+// interval (rtt + ACK max delay) of data-active time.
+func stp_ack_capacity_recent_acknowledged(a *Stp_Ack_Capacity, now_ uint64, packets uint64, rtt_ns uint64) void {
+    var now uint64 = stp_ack_capacity_active_at(a, now_)
+    if !a.recent_open {
+        a.recent_open = true; a.recent_start_ns = now; a.recent_packets = 0
+        return
+    }
+    a.recent_packets = stp_math_add(a.recent_packets, packets)
+    var span uint64 = stp_math_sub(now, a.recent_start_ns)
+    var window uint64 = stp_math_max(stp_math_add(rtt_ns, 10000000), 1)
+    if span >= window {
+        var i uint64 = STP_ACK_CAPACITY_RECENT - 1
+        for i > 0 {
+            a.recent_rate[i] = a.recent_rate[i - 1]; a.recent_end[i] = a.recent_end[i - 1]; a.recent_len[i] = a.recent_len[i - 1]
+            i -= 1
+        }
+        a.recent_rate[0] = stp_cc_rate_mul_div(a.recent_packets, 1000000000000000, span)
+        a.recent_end[0] = now; a.recent_len[0] = span
+        a.recent_start_ns = now; a.recent_packets = 0
+    }
+}
+// The loss anchor cap (Rust loss_cap_upps): the higher of the bucket capacity and the recent
+// windows still valid (closed within RECENT+2 of their lengths of data-active time); 0: none.
+func stp_ack_capacity_loss_cap_upps(a *Stp_Ack_Capacity, now_ uint64) uint64 {
+    var now uint64 = stp_ack_capacity_active_at(a, now_)
+    var best uint64 = stp_ack_capacity_upps(a)
+    for var i uint64 = 0; i < STP_ACK_CAPACITY_RECENT {
+        if a.recent_rate[i] != 0 && stp_math_sub(now, a.recent_end[i]) <= stp_math_mul(a.recent_len[i], STP_ACK_CAPACITY_RECENT + 2) {
+            best = stp_math_max(best, a.recent_rate[i])
+        }
+        i += 1
+    }
+    return best
 }
 // An ACK newly acknowledged packets data packets. A bucket closes at the first
 // ACK by which it has run a bucket of data-active time, with the rate over it.
@@ -341,4 +398,6 @@ func stp_ack_capacity_upps(a *Stp_Ack_Capacity) uint64 {
 func stp_ack_capacity_rescale(a *Stp_Ack_Capacity, old_charge uint64, charge uint64) void {
     for var i uint64 = 0; i < STP_ACK_CAPACITY_BUCKETS { a.rates_upps[i] = stp_cc_rate_mul_div(a.rates_upps[i], old_charge, charge); i += 1 }
     a.bucket_packets = stp_cc_rate_mul_div(a.bucket_packets, old_charge, charge)
+    for var i uint64 = 0; i < STP_ACK_CAPACITY_RECENT { a.recent_rate[i] = stp_cc_rate_mul_div(a.recent_rate[i], old_charge, charge); i += 1 }
+    a.recent_packets = stp_cc_rate_mul_div(a.recent_packets, old_charge, charge)
 }

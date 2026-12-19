@@ -785,7 +785,8 @@ func stp_connection_cc_note_risk_limited(s *Stp_Connection_CC, data_active bool)
     }
     var undo uint64 = (0).(uint64)
     if (ce == 0) {
-        var capacity uint64 = stp_ack_capacity_upps(*((s).ack_capacity))
+        // The loss anchor cap: bucket capacity or the recent acknowledged rate (Rust 7754530).
+        var capacity uint64 = stp_ack_capacity_loss_cap_upps(*((s).ack_capacity), now)
         if (capacity != 0) {
             discovered = stp_math_min(discovered, capacity)
         }
@@ -1351,6 +1352,7 @@ func stp_connection_cc_ack(s *Stp_Connection_CC, a *Stp_Bitmap_Ack, now uint64, 
         stp_connection_cc_loss_observe(s, latency)
     }
     stp_ack_capacity_acknowledged(*((s).ack_capacity), now, fresh_packets)
+    stp_ack_capacity_recent_acknowledged(*((s).ack_capacity), now, fresh_packets, ((s).rtt_mean * (100000).(uint64)))
     var start uint64 = ((s).fresh).start_ns
     var window uint64 = stp_math_add(((s).fresh).packets, fresh_packets)
     var floor uint64 = stp_connection_cc_rate_floor(s)

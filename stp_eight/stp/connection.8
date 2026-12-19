@@ -330,7 +330,8 @@ func stp_connection_stats(c *Stp_Connection, out *Stp_Connection_Stats) void {
             }
         }
     }
-    var unique bool = stp_ack_receive(*((c).ack), (c).receive_nonce, (c).receive_now, (((c).receive_ce || (c).application_full) || (over_cap != 0)), *((c).ack_timer), (((c).cc).rtt_mean * (100).(uint64)), (c).receive_bytes)
+    // ACK delay from Rust stats.rtt_us: the windowed RTT_mean, 0 before the first sample.
+    var unique bool = stp_ack_receive(*((c).ack), (c).receive_nonce, (c).receive_now, (((c).receive_ce || (c).application_full) || (over_cap != 0)), *((c).ack_timer), (((c).cc).telemetry).rtt_us, (c).receive_bytes)
     if (unique && ((c).receive_ce == false)) {
         ((c).stats).rx_app_overload_ce_marks += (((c).application_full)).(uint64)
         ((c).stats).rx_rate_cap_ce_marks += over_cap
