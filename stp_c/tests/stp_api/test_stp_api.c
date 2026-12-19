@@ -357,14 +357,25 @@ static void test_rate_in_and_total(void)
     run(p.both, 2, NULL, NULL, 0.05);
     uint32_t sg = p.sd.gen[peer];
     uint64_t c0 = p.cd.bytes;
+    cx_stp_stats ss0;
+    CHECK(cx_stp_get_stats(p.sv, peer, &ss0) == CX_OK);
     cx_ns t0 = cx_now();
     for (int i = 0; i < 4; i++) CHECK(send_tag(p.sv, peer, sg, 0, 't', 150000) == CX_OK);
     bytes_w w2 = { &p.cd, c0 + 600000 };
     run(p.both, 2, bytes_reached, &w2, 20);
     uint64_t ms = ms_since(t0);
-    printf("rate out_total: 600 kB at 1000 pps in %llu ms\n", (unsigned long long)ms);
+    cx_stp_stats ss1;
+    CHECK(cx_stp_get_stats(p.sv, peer, &ss1) == CX_OK);
+    uint64_t pk = ss1.packets_sent - ss0.packets_sent;
+    printf("rate out_total: 600 kB at 1000 pps in %llu ms, packets_sent %llu\n", (unsigned long long)ms,
+           (unsigned long long)pk);
     CHECK(p.cd.bytes >= c0 + 600000);
-    CHECK(ms >= 350);
+    /* The cap is packets per second, not bytes: by now the responder's TU
+     * discovery has taken it past 1452 (2048 on loopback), so 600 kB is
+     * ~300-350 packets, not ~430, and a fixed ms >= 350 bound fails at the
+     * cap itself. Check the packet rate: at most 1000 pps plus 10 % slack. */
+    CHECK(pk > 250);
+    CHECK(pk * 1000 <= ms * 1100);
     pair_down(&p);
 }
 
