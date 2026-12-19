@@ -1,0 +1,891 @@
+#incorporātus ā "wh3.lbc"
+// Wirehair V3 solve planner.
+//
+// The peel (rows, column CSR, peeling with inactivation, DSU inactivation,
+// greedy inactivation, the u > ucap rejection) is an exact port of
+// stp_rust/src/wirehair3/solver.rs (upstream run_inactivation_peel), so the
+// inactive count and so every NeedMore / TooManyInactive decision matches.
+//
+// What follows the peel is this port's own elimination: the intermediate
+// blocks D are the unique solution of a full-column-rank system, so any
+// correct elimination yields byte-identical output, and it fails exactly
+// when the system is rank deficient. All block work is recorded on a tape
+// (see tape.lbc) of slot operations that never depends on the block size:
+//   pass 1:  D0[v] = Y_r ^ XOR (peeled D0 in row r), inactive columns = 0;
+//   GF(2) bit vectors F[v] over the u inactive columns (D = D0 + F . I);
+//   residual binary rows (unused packet / LDPC rows) and the h heavy rows
+//   (A + x B over the 3m tag buckets) give a u-column system on I;
+//   Gauss-Jordan on the binary rows (only pivot rows emit data ops), the
+//   heavy rows substituted (they stay of the form A + x B), a small dense
+//   GF(2^64) solve on the free columns, back substitution;
+//   pass 2:  D[v] = Y_r ^ XOR (final D in row r) in peel order.
+
+prius WH3_DEAD = 0xFFFF;
+prius WH3_ACTIVE = 0;
+prius WH3_INACTIVE = 1;
+prius WH3_PEELED = 2;
+
+#vulgā prius WH3_SOLVE_OK = 0;
+#vulgā prius WH3_SOLVE_RANK = 1;
+#vulgā prius WH3_SOLVE_TOO_MANY = 2;
+#vulgā prius WH3_SOLVE_BAD_SEED = 3;
+#vulgā prius WH3_SOLVE_OOM = 4;
+#vulgā prius WH3_SOLVE_MORE = 5;
+
+prius WH3_C_ROW = 60;
+prius WH3_C_ENTRY = 1;
+prius WH3_C_PEEL_ITER = 8;
+prius WH3_C_PEEL_TOUCH = 4;
+
+// Phases.
+prius WH3_PH_START = 0;
+prius WH3_PH_ROWS = 1;
+prius WH3_PH_PRE_ROWS = 2;
+prius WH3_PH_COL_PREFIX = 3;
+prius WH3_PH_COL_FILL = 4;
+prius WH3_PH_PEEL_SETUP = 5;
+prius WH3_PH_PEEL_DEG1 = 6;
+prius WH3_PH_PEEL_HUBS = 7;
+prius WH3_PH_PEEL = 8;
+prius WH3_PH_PEEL_TAIL = 9;
+prius WH3_PH_FBITS = 10;
+prius WH3_PH_RESID = 11;
+prius WH3_PH_HEAVY = 12;
+prius WH3_PH_GJ = 13;
+prius WH3_PH_FREE = 14;
+prius WH3_PH_EMIT = 15;
+prius WH3_PH_DONE = 16;
+
+#vulgā plexus Wh3_Solve
+{
+    @Wh3_Params pm; @Wh3_Keys keys; @Wh3_Precode pre;
+    @SitulaMemoriae a;
+    []n32 ids; n64 mrx; n64 m_rows; n64 n;
+    n64 phase; n64 i; n64 result;
+    // rows / columns
+    []n32 row_off; []n32 row_cols; n64 rc_len; []n64 row_hot;
+    []n32 col_off; []n32 col_fill; []n32 col_rows;
+    []n8 row_used; []n8 col_state;
+    // peel state
+    []n32 deg1; n64 pkt_head; n64 pkt_tail; n64 pre_top;
+    []s32 parent; []s32 dsu_next; []n32 dsu_val; n64 dsu_len;
+    []s32 bucket; n64 peak;
+    []n32 live; n64 live_len; n1 live_ready; []n32 u_buf;
+    []n32 order_piv; []n32 order_row; n64 nord;
+    []n32 inactive; n64 u; n64 uw;
+    // elimination
+    []n32 uidx;            // column -> inactive index, or SENTINEL
+    []n64 fbits;           // n * uw
+    []n32 resid;           // residual binary rows
+    n64 nres;
+    []n64 rbits;           // nres * uw
+    []n32 rslot;           // temp slot of each residual row (SENTINEL until emitted)
+    []n64 ha; []n64 hb;    // h * uw heavy masks
+    []n32 piv_row;         // inactive col -> residual row index (pivot) or SENTINEL
+    []n32 row_piv;         // residual row -> pivot col or SENTINEL
+    []n32 gj_ops;          // (dst row, src row) recorded during GJ
+    n64 ngj;
+    []n32 free_cols; n64 nfree;
+    []n64 gmat;            // h x (nfree + 1 rhs marker) GF(2^64) matrix
+    // tape (see tape.lbc); gjt: recorded GJ row ops; gft: GF(2^64) ops
+    Wh3_Tape tape; Wh3_Tape gjt; Wh3_Tape gft;
+}
+
+#vulgā prōcēdūra wh3_solve_init(@Wh3_Solve s; @Wh3_Params pm; @Wh3_Keys keys; @Wh3_Precode pre; @SitulaMemoriae a; []n32 ids;)
+{
+    memoriam_statue<n8,>([]n8.{ .i = (@n8)s; .m = quot_octētī(Wh3_Solve); }, 0,);
+    s.pm% = pm; s.keys% = keys; s.pre% = pre; s.a% = a; s.ids% = ids;
+    s.mrx% = ids.m;
+    s.n% = pm.n%;
+    s.m_rows% = ids.m + pm.s%;
+    s.phase% = WH3_PH_START;
+    s.result% = WH3_SOLVE_MORE;
+}
+
+// Allocation helper: sets the OOM result on failure.
+prōcēdūra wh3_s_alloc32(@Wh3_Solve s; n64 count; -> []n32; n1;)
+{
+    []n32 r; n1 ok;
+    (r, ok,) = wh3_alloc<n32,>(s.a%, count,);
+    sī ok == 0 { s.result% = WH3_SOLVE_OOM; }
+    #refer (r, ok,);
+}
+
+prōcēdūra wh3_s_alloc64(@Wh3_Solve s; n64 count; -> []n64; n1;)
+{
+    []n64 r; n1 ok;
+    (r, ok,) = wh3_alloc<n64,>(s.a%, count,);
+    sī ok == 0 { s.result% = WH3_SOLVE_OOM; }
+    #refer (r, ok,);
+}
+
+prōcēdūra wh3_dsu_find(@Wh3_Solve s; n64 x; -> n64;)
+{
+    []s32 parent = s.parent%;
+    dum parent[x]% >= 0 {
+        n64 p = (n64)parent[x]%;
+        sī parent[p]% >= 0 { parent[x]% = parent[p]%; }
+        x = (n64)parent[x]%;
+    }
+    #refer x;
+}
+
+// peel_kill: returns the column degree (work units).
+prōcēdūra wh3_peel_kill(@Wh3_Solve s; n64 v; -> n64;)
+{
+    []n8 col_state = s.col_state%;
+    []n64 row_hot = s.row_hot%;
+    []n32 col_off = s.col_off%;
+    []n32 col_rows = s.col_rows%;
+    []n32 row_off = s.row_off%;
+    []n32 row_cols = s.row_cols%;
+    col_state[v]% = WH3_INACTIVE;
+    n64 idx = col_off[v]%;
+    n64 iend = col_off[v + 1]%;
+    dum idx < iend {
+        n64 r = col_rows[idx]%;
+        idx += 1;
+        n64 hot = row_hot[r]%;
+        n64 d = hot >> 32;
+        sī d == 0 || d == WH3_DEAD { #prōcēde; }
+        n64 nd = d - 1;
+        hot = (hot - 0x100000000) ^ v;
+        row_hot[r]% = hot;
+        sī nd == 1 {
+            sī r < s.mrx% { s.deg1%[s.pkt_tail%]% = (n32)r; s.pkt_tail% = s.pkt_tail% + 1; }
+            nisī { s.deg1%[s.m_rows% - 1 - s.pre_top%]% = (n32)r; s.pre_top% = s.pre_top% + 1; }
+        } aliter sī nd == 2 {
+            n64 a = 0xFFFFFFFF;
+            n64 q = row_off[r]%;
+            n64 qe = row_off[r + 1]%;
+            dum q < qe {
+                n64 c = row_cols[q]%;
+                sī col_state[c]% == WH3_ACTIVE { a = c; #dēsine; }
+                q += 1;
+            }
+            n64 b = (hot & 0xFFFFFFFF) ^ a;
+            n64 ra = wh3_dsu_find(s, a,);
+            n64 rb = wh3_dsu_find(s, b,);
+            sī ra != rb {
+                []s32 parent = s.parent%;
+                sī parent[ra]% > parent[rb]% { n64 t = ra; ra = rb; rb = t; }
+                parent[ra]% = parent[ra]% + parent[rb]%;
+                parent[rb]% = (s32)ra;
+                n64 sz = (n64)(0 - parent[ra]%);
+                n64 bh = 64 - ictus_clz(sz);
+                n64 node = s.dsu_len%;
+                s.dsu_next%[node]% = s.bucket%[bh]%;
+                s.dsu_val%[node]% = (n32)ra;
+                s.dsu_len% = node + 1;
+                s.bucket%[bh]% = (s32)node;
+                sī bh > s.peak% { s.peak% = bh; }
+            }
+        }
+    }
+    #refer col_off[v + 1]% - col_off[v]%;
+}
+
+// peel_run: returns 0 = budget spent, 1 = finished, 2 = too many inactive.
+prōcēdūra wh3_peel_run(@Wh3_Solve s; @s64 budget; -> n64;)
+{
+    n64 ucap = s.pm%.default_ucap%;
+    n64 m_rows = s.m_rows%;
+    n64 n = s.n%;
+    dum 1 {
+        sī budget% <= 0 { #refer 0; }
+        budget% = budget% - WH3_C_PEEL_ITER;
+        sī s.u% > ucap { #refer 2; }
+        []n64 row_hot = s.row_hot%;
+        []n32 deg1 = s.deg1%;
+        n64 deg1_row = WH3_SENTINEL;
+        dum s.pkt_head% < s.pkt_tail% {
+            n64 r = deg1[s.pkt_head%]%;
+            s.pkt_head% = s.pkt_head% + 1;
+            sī (row_hot[r]% >> 32) == 1 { deg1_row = r; #dēsine; }
+        }
+        sī deg1_row == WH3_SENTINEL {
+            dum s.pre_top% > 0 {
+                s.pre_top% = s.pre_top% - 1;
+                n64 r = deg1[m_rows - 1 - s.pre_top%]%;
+                sī (row_hot[r]% >> 32) == 1 { deg1_row = r; #dēsine; }
+            }
+        }
+        sī deg1_row != WH3_SENTINEL {
+            n64 piv = row_hot[deg1_row]% & 0xFFFFFFFF;
+            row_hot[deg1_row]% = WH3_DEAD << 32;
+            budget% = budget% - WH3_C_PEEL_TOUCH * (s64)wh3_peel_kill(s, piv,);
+            s.col_state%[piv]% = WH3_PEELED;
+            s.row_used%[deg1_row]% = 1;
+            s.order_piv%[s.nord%]% = (n32)piv; s.order_row%[s.nord%]% = (n32)deg1_row; s.nord% = s.nord% + 1;
+            #prōcēde;
+        }
+        n1 did_dsu = 0;
+        dum s.peak% > 0 {
+            s64 node = s.bucket%[s.peak%]%;
+            sī node < 0 { s.peak% = s.peak% - 1; #prōcēde; }
+            s.bucket%[s.peak%]% = s.dsu_next%[(n64)node]%;
+            n64 v = s.dsu_val%[(n64)node]%;
+            sī s.col_state%[v]% != WH3_ACTIVE || s.parent%[v]% >= 0 { #prōcēde; }
+            s.inactive%[s.u%]% = (n32)v; s.u% = s.u% + 1;
+            budget% = budget% - WH3_C_PEEL_TOUCH * (s64)wh3_peel_kill(s, v,);
+            did_dsu = 1;
+            #dēsine;
+        }
+        sī did_dsu { #prōcēde; }
+
+        n64 best_row = WH3_SENTINEL;
+        n64 best_deg = WH3_DEAD;
+        []n32 live = s.live%;
+        sī s.live_ready% == 0 {
+            n64 nl = 0;
+            n64 r = 0;
+            dum r < m_rows {
+                n64 d = row_hot[r]% >> 32;
+                sī d >= 2 && d != WH3_DEAD {
+                    live[nl]% = (n32)r; nl += 1;
+                    sī d < best_deg { best_deg = d; best_row = r; }
+                }
+                r += 1;
+            }
+            s.live_len% = nl;
+            budget% = budget% - (s64)m_rows;
+            s.live_ready% = nl <= n;
+        } nisī {
+            budget% = budget% - (s64)s.live_len%;
+            n64 w = 0;
+            n64 i = 0;
+            dum i < s.live_len% {
+                n64 r = live[i]%;
+                n64 d = row_hot[r]% >> 32;
+                sī d >= 2 && d != WH3_DEAD {
+                    live[w]% = (n32)r; w += 1;
+                    sī d < best_deg { best_deg = d; best_row = r; }
+                }
+                i += 1;
+            }
+            s.live_len% = w;
+        }
+        sī best_row == WH3_SENTINEL { #refer 1; }
+        []n32 row_off = s.row_off%;
+        sī row_off[best_row + 1]% - row_off[best_row]% > 64 { s.live_ready% = 0; }
+        []n32 u_buf = s.u_buf%;
+        []n32 col_off = s.col_off%;
+        n64 nu = 0;
+        n64 q = row_off[best_row]%;
+        dum q < row_off[best_row + 1]% {
+            n64 c = s.row_cols%[q]%;
+            sī s.col_state%[c]% == WH3_ACTIVE { u_buf[nu]% = (n32)c; nu += 1; }
+            q += 1;
+        }
+        n64 ai = 1;
+        dum ai < nu {
+            n64 key = u_buf[ai]%;
+            n64 kd = col_off[key + 1]% - col_off[key]%;
+            n64 b = ai;
+            dum b > 0 {
+                n64 pc = u_buf[b - 1]%;
+                sī col_off[pc + 1]% - col_off[pc]% <= kd { #dēsine; }
+                u_buf[b]% = (n32)pc;
+                b -= 1;
+            }
+            u_buf[b]% = (n32)key;
+            ai += 1;
+        }
+        row_hot[best_row]% = WH3_DEAD << 32;
+        n64 t = 1;
+        dum t < nu { budget% = budget% - WH3_C_PEEL_TOUCH * (s64)wh3_peel_kill(s, u_buf[t]%,); t += 1; }
+        n64 piv = u_buf[0]%;
+        budget% = budget% - WH3_C_PEEL_TOUCH * (s64)wh3_peel_kill(s, piv,);
+        s.col_state%[piv]% = WH3_PEELED;
+        t = 1;
+        dum t < nu { s.inactive%[s.u%]% = u_buf[t]%; s.u% = s.u% + 1; t += 1; }
+        s.row_used%[best_row]% = 1;
+        s.order_piv%[s.nord%]% = (n32)piv; s.order_row%[s.nord%]% = (n32)best_row; s.nord% = s.nord% + 1;
+    }
+    #refer 0;
+}
+
+// Builds the rows, the column CSR and peels. Returns 1 when the step made
+// the phase advance past the peel (or the solve ended: see s.result).
+prōcēdūra wh3_solve_step_peel(@Wh3_Solve s; @s64 budget;)
+{
+    @Wh3_Params pm = s.pm%;
+    n64 n = s.n%;
+    n64 mrx = s.mrx%;
+    n64 m_rows = s.m_rows%;
+    n64 sd = pm.max_supp_deg%;
+    n64 ps = pm.s%;
+    n1 ok;
+    n64 ph = s.phase%;
+    sī ph == WH3_PH_START {
+        (s.row_off%, ok,) = wh3_s_alloc32(s, m_rows + 1,); sī ok == 0 { #refer; }
+        n64 nnz = mrx * sd + s.pre%.cols%.m;
+        (s.row_cols%, ok,) = wh3_s_alloc32(s, nnz + sd,); sī ok == 0 { #refer; }
+        (s.row_hot%, ok,) = wh3_s_alloc64(s, m_rows,); sī ok == 0 { #refer; }
+        (s.col_off%, ok,) = wh3_s_alloc32(s, n + 2,); sī ok == 0 { #refer; }
+        s.rc_len% = 0;
+        s.i% = 0;
+        s.phase% = WH3_PH_ROWS;
+    } aliter sī ph == WH3_PH_ROWS {
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, mrx, budget, WH3_C_ROW,);
+        []n32 rc = s.row_cols%;
+        []n32 co = s.col_off%;
+        []n32 cols6 = campō_adlocā<n32,>(6,);
+        @Wh3_Classes cl = campō_adlocā<Wh3_Classes,>(1,).i;
+        sī wh3_classes_new(pm, cl,) == 0 { s.result% = WH3_SOLVE_BAD_SEED; #refer; }
+        n64 len = s.rc_len%;
+        n64 r = lo;
+        dum r < hi {
+            n64 id = s.ids%[r]%;
+            n64 lo0 = wh3_siphash24_u64(s.keys%.sup_k0%, s.keys%.sup_k1%, id,);
+            n64 hi0 = wh3_siphash24_u64(s.keys%.sup_k0%, s.keys%.sup_k1%, id | 0x100000000,);
+            n64 dg; n1 sok;
+            (dg, sok,) = wh3_sample_support_with(pm, s.keys%, cl, id, cols6, 0, lo0, hi0, 1,);
+            sī sok == 0 { s.result% = WH3_SOLVE_BAD_SEED; #refer; }
+            n64 x = 0;
+            n64 t = 0;
+            dum t < dg {
+                n64 c = cols6[t]%;
+                rc[len + t]% = (n32)c;
+                co[c + 1]% += 1;
+                x = x ^ c;
+                t += 1;
+            }
+            len += dg;
+            s.row_hot%[r]% = (dg << 32) | x;
+            s.row_off%[r + 1]% = (n32)len;
+            r += 1;
+        }
+        s.rc_len% = len;
+        s.i% = hi;
+        sī hi == mrx { s.i% = 0; s.phase% = WH3_PH_PRE_ROWS; }
+    } aliter sī ph == WH3_PH_PRE_ROWS {
+        n64 lo = s.i%;
+        []n32 off = s.pre%.offsets%;
+        []n32 pcols = s.pre%.cols%;
+        []n32 rc = s.row_cols%;
+        []n32 co = s.col_off%;
+        n64 len = s.rc_len%;
+        n64 r = lo;
+        dum r < ps {
+            n64 b = off[r]%;
+            n64 e = off[r + 1]%;
+            n64 x = 0;
+            n64 q = b;
+            dum q < e {
+                n64 c = pcols[q]%;
+                rc[len]% = (n32)c; len += 1;
+                co[c + 1]% += 1;
+                x = x ^ c;
+                q += 1;
+            }
+            s.row_hot%[mrx + r]% = ((e - b) << 32) | x;
+            s.row_off%[mrx + r + 1]% = (n32)len;
+            budget% = budget% - (s64)((e - b) * 6 * WH3_C_ENTRY + 4);
+            r += 1;
+            sī budget% <= 0 { #dēsine; }
+        }
+        s.rc_len% = len;
+        s.i% = r;
+        sī r == ps { s.phase% = WH3_PH_COL_PREFIX; }
+    } aliter sī ph == WH3_PH_COL_PREFIX {
+        []n32 co = s.col_off%;
+        n64 i = 0;
+        dum i < n { co[i + 1]% += co[i]%; i += 1; }
+        (s.col_fill%, ok,) = wh3_s_alloc32(s, n,); sī ok == 0 { #refer; }
+        memoriam_duplicā<n32,>(s.col_fill%, co[0:n],);
+        (s.col_rows%, ok,) = wh3_s_alloc32(s, s.rc_len%,); sī ok == 0 { #refer; }
+        budget% = budget% - (s64)(3 * n);
+        s.i% = 0;
+        s.phase% = WH3_PH_COL_FILL;
+    } aliter sī ph == WH3_PH_COL_FILL {
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, m_rows, budget, 14 * WH3_C_ENTRY,);
+        []n32 ro = s.row_off%;
+        []n32 rc = s.row_cols%;
+        []n32 cf = s.col_fill%;
+        []n32 cr = s.col_rows%;
+        n64 r = lo;
+        dum r < hi {
+            n64 q = ro[r]%;
+            n64 qe = ro[r + 1]%;
+            dum q < qe {
+                n64 c = rc[q]%;
+                n64 cur = cf[c]%;
+                cr[cur]% = (n32)r;
+                cf[c]% = (n32)(cur + 1);
+                q += 1;
+            }
+            r += 1;
+        }
+        s.i% = hi;
+        sī hi == m_rows { s.phase% = WH3_PH_PEEL_SETUP; }
+    } aliter sī ph == WH3_PH_PEEL_SETUP {
+        []n32 t32;
+        (s.row_used%, ok,) = wh3_alloc<n8,>(s.a%, m_rows,); sī ok == 0 { s.result% = WH3_SOLVE_OOM; #refer; }
+        (s.col_state%, ok,) = wh3_alloc<n8,>(s.a%, n,); sī ok == 0 { s.result% = WH3_SOLVE_OOM; #refer; }
+        (s.deg1%, ok,) = wh3_s_alloc32(s, m_rows,); sī ok == 0 { #refer; }
+        (s.parent%, ok,) = wh3_alloc<s32,>(s.a%, n,); sī ok == 0 { s.result% = WH3_SOLVE_OOM; #refer; }
+        memoriam_statue<n8,>([]n8.{ .i = (@n8)s.parent%.i; .m = n * 4; }, 0xFF,);
+        (s.dsu_next%, ok,) = wh3_alloc<s32,>(s.a%, n,); sī ok == 0 { s.result% = WH3_SOLVE_OOM; #refer; }
+        (s.dsu_val%, ok,) = wh3_s_alloc32(s, n,); sī ok == 0 { #refer; }
+        (s.bucket%, ok,) = wh3_alloc<s32,>(s.a%, 66,); sī ok == 0 { s.result% = WH3_SOLVE_OOM; #refer; }
+        memoriam_statue<n8,>([]n8.{ .i = (@n8)s.bucket%.i; .m = 66 * 4; }, 0xFF,);
+        (s.live%, ok,) = wh3_s_alloc32(s, m_rows,); sī ok == 0 { #refer; }
+        (s.u_buf%, ok,) = wh3_s_alloc32(s, n,); sī ok == 0 { #refer; }
+        (s.order_piv%, ok,) = wh3_s_alloc32(s, n,); sī ok == 0 { #refer; }
+        (s.order_row%, ok,) = wh3_s_alloc32(s, n,); sī ok == 0 { #refer; }
+        (s.inactive%, ok,) = wh3_s_alloc32(s, n + 64,); sī ok == 0 { #refer; }
+        budget% = budget% - (s64)((m_rows + n) / 4);
+        s.i% = 0;
+        s.phase% = WH3_PH_PEEL_DEG1;
+    } aliter sī ph == WH3_PH_PEEL_DEG1 {
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, m_rows, budget, 1,);
+        n64 r = lo;
+        dum r < hi {
+            sī (s.row_hot%[r]% >> 32) == 1 {
+                sī r < mrx { s.deg1%[s.pkt_tail%]% = (n32)r; s.pkt_tail% = s.pkt_tail% + 1; }
+                nisī { s.deg1%[m_rows - 1 - s.pre_top%]% = (n32)r; s.pre_top% = s.pre_top% + 1; }
+            }
+            r += 1;
+        }
+        s.i% = hi;
+        sī hi == m_rows { s.phase% = WH3_PH_PEEL_HUBS; s.i% = n - pm.p%; }
+    } aliter sī ph == WH3_PH_PEEL_HUBS {
+        dum s.i% < n {
+            n64 v = s.i%;
+            budget% = budget% - WH3_C_PEEL_ITER - WH3_C_PEEL_TOUCH * (s64)wh3_peel_kill(s, v,);
+            s.inactive%[s.u%]% = (n32)v; s.u% = s.u% + 1;
+            s.i% = v + 1;
+            sī budget% <= 0 { #dēsine; }
+        }
+        sī s.i% == n { s.phase% = WH3_PH_PEEL; }
+    } aliter sī ph == WH3_PH_PEEL {
+        n64 r = wh3_peel_run(s, budget,);
+        sī r == 2 { s.result% = WH3_SOLVE_TOO_MANY; #refer; }
+        sī r == 1 { s.phase% = WH3_PH_PEEL_TAIL; }
+    } aliter sī ph == WH3_PH_PEEL_TAIL {
+        n64 v = 0;
+        dum v < n {
+            sī s.col_state%[v]% == WH3_ACTIVE { s.col_state%[v]% = WH3_INACTIVE; s.inactive%[s.u%]% = (n32)v; s.u% = s.u% + 1; }
+            v += 1;
+        }
+        budget% = budget% - (s64)(n / 2);
+        sī s.u% > pm.default_ucap% { s.result% = WH3_SOLVE_TOO_MANY; #refer; }
+        s.uw% = (s.u% + 63) / 64;
+        s.i% = 0;
+        s.phase% = WH3_PH_FBITS;
+    }
+}
+
+prius WH3_PH_EMIT_RHS = 20;
+prius WH3_PH_EMIT_GJ = 21;
+prius WH3_PH_EMIT_TAIL = 22;
+prius WH3_PH_PASS2 = 23;
+
+prōcēdūra intexenda wh3_bit(@n64 v; n64 j; -> n64;) { #refer (((@n64)((@n8)v + (@n8)((j >> 6) * 8)))% >> (j & 63)) & 1; }
+
+prōcēdūra wh3_xor_words(@n64 dst; @n64 src; n64 nw;)
+{
+    n64 i = 0;
+    dum i < nw {
+        @n64 d = (@n64)((@n8)dst + (@n8)(i * 8));
+        d% = d% ^ ((@n64)((@n8)src + (@n8)(i * 8)))%;
+        i += 1;
+    }
+}
+
+prōcēdūra intexenda wh3_fb(@Wh3_Solve s; []n64 base; n64 row; -> @n64;) { #refer (@n64)((@n8)base.i + (@n8)(row * s.uw% * 8)); }
+
+// D[v] = Y_r ^ XOR_{c in row r, c != v} D[c]; pass 1 skips inactive columns.
+prōcēdūra wh3_emit_row(@Wh3_Solve s; @Wh3_Tape t; n64 dst; n64 v; n64 r; n1 pass1;)
+{
+    n1 first = 1;
+    sī r < s.mrx% { wh3_tape_op2(t, WH3_OP_COPY, dst, s.n% + r,); first = 0; }
+    n64 q = s.row_off%[r]%;
+    n64 qe = s.row_off%[r + 1]%;
+    dum q < qe {
+        n64 c = s.row_cols%[q]%;
+        q += 1;
+        sī c == v { #prōcēde; }
+        sī pass1 && s.uidx%[c]% != WH3_SENTINEL { #prōcēde; }
+        sī first { wh3_tape_op2(t, WH3_OP_COPY, dst, c,); first = 0; }
+        nisī { wh3_tape_op2(t, WH3_OP_XOR, dst, c,); }
+    }
+    sī first { wh3_tape_zero(t, dst,); }
+}
+
+prōcēdūra intexenda wh3_tb(@Wh3_Solve s; -> n64;) { #refer s.n% + s.mrx%; }
+
+prōcēdūra wh3_solve_step_elim(@Wh3_Solve s; @s64 budget;)
+{
+    @Wh3_Params pm = s.pm%;
+    n64 n = s.n%;
+    n64 u = s.u%;
+    n64 uw = s.uw%;
+    n64 h = pm.h%;
+    n64 m = pm.tag_m%;
+    n64 m3 = 3 * m;
+    n64 nres = s.nres%;
+    @Wh3_Tape t = s.tape;
+    n1 ok;
+    n64 ph = s.phase%;
+    sī ph == WH3_PH_FBITS {
+        sī s.i% == 0 && s.uidx%.m == 0 {
+            (s.uidx%, ok,) = wh3_s_alloc32(s, n,); sī ok == 0 { #refer; }
+            memoriam_statue<n8,>([]n8.{ .i = (@n8)s.uidx%.i; .m = n * 4; }, 0xFF,);
+            n64 q = 0;
+            dum q < u { s.uidx%[s.inactive%[q]%]% = (n32)q; q += 1; }
+            (s.fbits%, ok,) = wh3_s_alloc64(s, n * uw,); sī ok == 0 { #refer; }
+            q = 0;
+            dum q < u {
+                n64 c = s.inactive%[q]%;
+                s.fbits%[c * uw + (q >> 6)]% = 1 << (q & 63);
+                q += 1;
+            }
+            wh3_tape_init(t, s.a%, n, s.mrx%,);
+            budget% = budget% - (s64)(n + u);
+        }
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, s.nord%, budget, (s64)(8 + 4 * uw),);
+        n64 i = lo;
+        dum i < hi {
+            n64 v = s.order_piv%[i]%;
+            n64 r = s.order_row%[i]%;
+            @n64 fv = wh3_fb(s, s.fbits%, v,);
+            n64 q = s.row_off%[r]%;
+            n64 qe = s.row_off%[r + 1]%;
+            dum q < qe {
+                n64 c = s.row_cols%[q]%;
+                sī c != v { wh3_xor_words(fv, wh3_fb(s, s.fbits%, c,), uw,); }
+                q += 1;
+            }
+            wh3_emit_row(s, t, v, v, r, 1,);
+            i += 1;
+        }
+        s.i% = hi;
+        sī t.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+        sī hi == s.nord% { s.i% = 0; s.phase% = WH3_PH_RESID; }
+    } aliter sī ph == WH3_PH_RESID {
+        sī s.resid%.m == 0 {
+            nres = s.m_rows% - s.nord%;
+            s.nres% = nres;
+            (s.resid%, ok,) = wh3_s_alloc32(s, nres,); sī ok == 0 { #refer; }
+            (s.rbits%, ok,) = wh3_s_alloc64(s, nres * uw,); sī ok == 0 { #refer; }
+            n64 q = 0;
+            n64 r = 0;
+            dum r < s.m_rows% { sī s.row_used%[r]% == 0 { s.resid%[q]% = (n32)r; q += 1; } r += 1; }
+            budget% = budget% - (s64)s.m_rows%;
+        }
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, nres, budget, (s64)(8 + 6 * uw),);
+        n64 i = lo;
+        dum i < hi {
+            n64 r = s.resid%[i]%;
+            @n64 fr = wh3_fb(s, s.rbits%, i,);
+            n64 q = s.row_off%[r]%;
+            dum q < s.row_off%[r + 1]% { wh3_xor_words(fr, wh3_fb(s, s.fbits%, s.row_cols%[q]%,), uw,); q += 1; }
+            i += 1;
+        }
+        s.i% = hi;
+        sī hi == nres { s.i% = 0; s.phase% = WH3_PH_HEAVY; }
+    } aliter sī ph == WH3_PH_HEAVY {
+        // Heavy masks via the 3m tag buckets, and the bucket data program.
+        []n64 bf; 
+        (bf, ok,) = wh3_s_alloc64(s, m3 * uw,); sī ok == 0 { #refer; }
+        []n8 tc = s.pre%.tag_coords_3%;
+        n64 tb = wh3_tb(s,);
+        n64 b = 0;
+        dum b < m3 + 2 * h { wh3_tape_zero(t, tb + b,); b += 1; }
+        n64 j = 0;
+        dum j < n {
+            n64 b0 = tc[3 * j]%;
+            n64 b1 = m + tc[3 * j + 1]%;
+            n64 b2 = 2 * m + tc[3 * j + 2]%;
+            @n64 fj = wh3_fb(s, s.fbits%, j,);
+            wh3_xor_words(wh3_fb(s, bf, b0,), fj, uw,);
+            wh3_xor_words(wh3_fb(s, bf, b1,), fj, uw,);
+            wh3_xor_words(wh3_fb(s, bf, b2,), fj, uw,);
+            sī s.col_state%[j]% == WH3_PEELED {
+                wh3_tape_op2(t, WH3_OP_XOR, tb + b0, j,);
+                wh3_tape_op2(t, WH3_OP_XOR, tb + b1, j,);
+                wh3_tape_op2(t, WH3_OP_XOR, tb + b2, j,);
+            }
+            j += 1;
+        }
+        (s.ha%, ok,) = wh3_s_alloc64(s, h * uw,); sī ok == 0 { #refer; }
+        (s.hb%, ok,) = wh3_s_alloc64(s, h * uw,); sī ok == 0 { #refer; }
+        []Wh3_Tag96 tr = s.pre%.tag_r%;
+        b = 0;
+        dum b < m3 {
+            n64 ma = tr[b].a%;
+            n64 mb = tr[b].b%;
+            n64 r = 0;
+            dum r < h {
+                sī ((ma >> r) & 1) != 0 { wh3_xor_words(wh3_fb(s, s.ha%, r,), wh3_fb(s, bf, b,), uw,); wh3_tape_op2(t, WH3_OP_XOR, tb + m3 + r, tb + b,); }
+                sī ((mb >> r) & 1) != 0 { wh3_xor_words(wh3_fb(s, s.hb%, r,), wh3_fb(s, bf, b,), uw,); wh3_tape_op2(t, WH3_OP_XOR, tb + m3 + h + r, tb + b,); }
+                r += 1;
+            }
+            b += 1;
+        }
+        budget% = budget% - (s64)(n * (3 * uw + 6) + m3 * h * (uw + 2));
+        sī t.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+        // GJ state.
+        (s.piv_row%, ok,) = wh3_s_alloc32(s, u,); sī ok == 0 { #refer; }
+        memoriam_statue<n8,>([]n8.{ .i = (@n8)s.piv_row%.i; .m = u * 4; }, 0xFF,);
+        (s.row_piv%, ok,) = wh3_s_alloc32(s, nres,); sī ok == 0 { #refer; }
+        memoriam_statue<n8,>([]n8.{ .i = (@n8)s.row_piv%.i; .m = nres * 4; }, 0xFF,);
+        s.i% = 0;
+        s.phase% = WH3_PH_GJ;
+    } aliter sī ph == WH3_PH_GJ {
+        @Wh3_Tape g = s.gjt;
+        sī s.i% == 0 { wh3_tape_init(g, s.a%, 0, 0,); }
+        dum s.i% < u {
+            n64 j = s.i%;
+            n64 p = WH3_SENTINEL;
+            n64 q = 0;
+            dum q < nres {
+                sī s.row_piv%[q]% == WH3_SENTINEL && wh3_bit(wh3_fb(s, s.rbits%, q,), j,) != 0 { p = q; #dēsine; }
+                q += 1;
+            }
+            budget% = budget% - (s64)nres;
+            sī p != WH3_SENTINEL {
+                s.row_piv%[p]% = (n32)j;
+                s.piv_row%[j]% = (n32)p;
+                @n64 fp = wh3_fb(s, s.rbits%, p,);
+                q = 0;
+                dum q < nres {
+                    sī q != p {
+                        @n64 fq = wh3_fb(s, s.rbits%, q,);
+                        sī wh3_bit(fq, j,) != 0 { wh3_xor_words(fq, fp, uw,); wh3_tape_op2(g, 0, q, p,); budget% = budget% - (s64)uw; }
+                    }
+                    q += 1;
+                }
+                n64 r = 0;
+                dum r < h {
+                    @n64 fa = wh3_fb(s, s.ha%, r,);
+                    sī wh3_bit(fa, j,) != 0 { wh3_xor_words(fa, fp, uw,); wh3_tape_op2(g, 0, nres + r, p,); }
+                    @n64 fb2 = wh3_fb(s, s.hb%, r,);
+                    sī wh3_bit(fb2, j,) != 0 { wh3_xor_words(fb2, fp, uw,); wh3_tape_op2(g, 0, nres + h + r, p,); }
+                    r += 1;
+                }
+            }
+            s.i% = j + 1;
+            sī g.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+            sī budget% <= 0 { #dēsine; }
+        }
+        sī s.i% == u { s.i% = 0; s.phase% = WH3_PH_FREE; }
+    } aliter sī ph == WH3_PH_FREE {
+        (s.free_cols%, ok,) = wh3_s_alloc32(s, u,); sī ok == 0 { #refer; }
+        n64 nf = 0;
+        n64 j = 0;
+        dum j < u { sī s.piv_row%[j]% == WH3_SENTINEL { s.free_cols%[nf]% = (n32)j; nf += 1; } j += 1; }
+        s.nfree% = nf;
+        sī nf > h { s.result% = WH3_SOLVE_RANK; #refer; }
+        n64 tb = wh3_tb(s,);
+        n64 ha0 = tb + m3;
+        // h x nf GF(2^64) matrix; heavy row r's data is temp HA_r after the
+        // combine HA_r ^= x * HB_r.
+        (s.gmat%, ok,) = wh3_s_alloc64(s, h * nf + 2 * h + nf,); sī ok == 0 { #refer; }
+        []n64 gm = s.gmat%;
+        n64 r = 0;
+        dum r < h {
+            n64 q = 0;
+            dum q < nf {
+                n64 fc = s.free_cols%[q]%;
+                gm[r * nf + q]% = wh3_bit(wh3_fb(s, s.ha%, r,), fc,) | (wh3_bit(wh3_fb(s, s.hb%, r,), fc,) << 1);
+                q += 1;
+            }
+            r += 1;
+        }
+        n64 used0 = h * nf;          // gm[used0 + r]: row r is a pivot row
+        n64 hp0 = h * nf + 2 * h;     // gm[hp0 + q]: pivot row of free column q
+        @Wh3_Tape g = s.gft;
+        wh3_tape_init(g, s.a%, 0, 0,);
+        n64 q = 0;
+        dum q < nf {
+            n64 pr = WH3_SENTINEL;
+            r = 0;
+            dum r < h { sī gm[used0 + r]% == 0 && gm[r * nf + q]% != 0 { pr = r; #dēsine; } r += 1; }
+            sī pr == WH3_SENTINEL { s.result% = WH3_SOLVE_RANK; #refer; }
+            gm[used0 + pr]% = 1;
+            gm[hp0 + q]% = pr;
+            n64 inv = wh3_gf64_inv(gm[pr * nf + q]%,);
+            n64 c2 = q;
+            dum c2 < nf { gm[pr * nf + c2]% = wh3_gf64_mul(gm[pr * nf + c2]%, inv,); c2 += 1; }
+            wh3_tape_scale(g, ha0 + pr, inv,);
+            r = 0;
+            dum r < h {
+                n64 c = gm[r * nf + q]%;
+                sī r != pr && c != 0 {
+                    c2 = q;
+                    dum c2 < nf { gm[r * nf + c2]% = gm[r * nf + c2]% ^ wh3_gf64_mul(c, gm[pr * nf + c2]%,); c2 += 1; }
+                    wh3_tape_muladd(g, ha0 + r, ha0 + pr, c,);
+                }
+                r += 1;
+            }
+            q += 1;
+        }
+        sī g.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+        budget% = budget% - (s64)(h * nf * nf * 4);
+        // Rank is full: emit the rest of the data program.
+        (s.rslot%, ok,) = wh3_s_alloc32(s, nres,); sī ok == 0 { #refer; }
+        n64 np = 0;
+        q = 0;
+        dum q < nres {
+            sī s.row_piv%[q]% != WH3_SENTINEL { s.rslot%[q]% = (n32)(tb + m3 + 2 * h + np); np += 1; }
+            nisī { s.rslot%[q]% = (n32)WH3_SENTINEL; }
+            q += 1;
+        }
+        t.ntemp% = m3 + 2 * h + np;
+        s.i% = 0;
+        s.phase% = WH3_PH_EMIT_RHS;
+    } aliter sī ph == WH3_PH_EMIT_RHS {
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, nres, budget, 16,);
+        n64 q = lo;
+        dum q < hi {
+            n64 slot = s.rslot%[q]%;
+            sī slot != WH3_SENTINEL {
+                n64 r = s.resid%[q]%;
+                wh3_emit_row(s, t, slot, WH3_SENTINEL, r, 1,);
+            }
+            q += 1;
+        }
+        s.i% = hi;
+        sī t.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+        sī hi == nres { s.i% = 0; s.phase% = WH3_PH_EMIT_GJ; }
+    } aliter sī ph == WH3_PH_EMIT_GJ {
+        @Wh3_Tape g = s.gjt;
+        n64 tb = wh3_tb(s,);
+        n64 nw = g.len%;
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, nw / 2, budget, 4,);
+        n64 k = lo;
+        dum k < hi {
+            n64 dq = g.w%[2 * k]% & 0x0FFFFFFF;
+            n64 sp = g.w%[2 * k + 1]%;
+            n64 src = s.rslot%[sp]%;
+            sī dq < nres {
+                n64 dst = s.rslot%[dq]%;
+                sī dst != WH3_SENTINEL { wh3_tape_op2(t, WH3_OP_XOR, dst, src,); }
+            } nisī {
+                wh3_tape_op2(t, WH3_OP_XOR, tb + m3 + (dq - nres), src,);
+            }
+            k += 1;
+        }
+        s.i% = hi;
+        sī t.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+        sī hi == nw / 2 { s.i% = 0; s.phase% = WH3_PH_EMIT_TAIL; }
+    } aliter sī ph == WH3_PH_EMIT_TAIL {
+        n64 tb = wh3_tb(s,);
+        n64 ha0 = tb + m3;
+        n64 r = 0;
+        dum r < h { wh3_tape_op2(t, WH3_OP_MULX, ha0 + r, ha0 + h + r,); r += 1; }
+        // GF(2^64) solve ops, copied verbatim.
+        @Wh3_Tape g = s.gft;
+        sī wh3_tape_reserve(t, g.len%,) {
+            sī g.len% > 0 { memoriam_duplicā<n32,>(t.w%[t.len%:g.len%], g.w%[0:g.len%],); }
+            t.len% = t.len% + g.len%;
+            t.nops% = t.nops% + g.nops%;
+        }
+        n64 nf = s.nfree%;
+        []n64 gm = s.gmat%;
+        n64 hp0 = h * nf + 2 * h;
+        n64 q = 0;
+        dum q < nf {
+            wh3_tape_op2(t, WH3_OP_COPY, s.inactive%[s.free_cols%[q]%]%, ha0 + gm[hp0 + q]%,);
+            q += 1;
+        }
+        n64 j = 0;
+        dum j < u {
+            n64 p = s.piv_row%[j]%;
+            sī p != WH3_SENTINEL {
+                n64 dst = s.inactive%[j]%;
+                wh3_tape_op2(t, WH3_OP_COPY, dst, s.rslot%[p]%,);
+                @n64 fp = wh3_fb(s, s.rbits%, p,);
+                q = 0;
+                dum q < nf {
+                    n64 fc = s.free_cols%[q]%;
+                    sī wh3_bit(fp, fc,) != 0 { wh3_tape_op2(t, WH3_OP_XOR, dst, s.inactive%[fc]%,); }
+                    q += 1;
+                }
+            }
+            j += 1;
+        }
+        budget% = budget% - (s64)(u * (nf + 4));
+        sī t.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+        s.i% = 0;
+        s.phase% = WH3_PH_PASS2;
+    } aliter sī ph == WH3_PH_PASS2 {
+        n64 lo = s.i%;
+        n64 hi = wh3_chunk_end(lo, s.nord%, budget, 16,);
+        n64 i = lo;
+        dum i < hi {
+            n64 v = s.order_piv%[i]%;
+            wh3_emit_row(s, t, v, v, s.order_row%[i]%, 0,);
+            i += 1;
+        }
+        s.i% = hi;
+        sī t.oom% { s.result% = WH3_SOLVE_OOM; #refer; }
+        sī hi == s.nord% { s.phase% = WH3_PH_DONE; s.result% = WH3_SOLVE_OK; }
+    }
+}
+
+// One bounded step. Returns WH3_SOLVE_MORE while unfinished, else the result.
+#vulgā prōcēdūra wh3_solve_step(@Wh3_Solve s; @s64 budget; -> n64;)
+{
+    dum s.result% == WH3_SOLVE_MORE {
+        sī s.phase% < WH3_PH_FBITS { wh3_solve_step_peel(s, budget,); }
+        nisī { wh3_solve_step_elim(s, budget,); }
+        sī budget% <= 0 { #dēsine; }
+    }
+    #refer s.result%;
+}
+
+// ---------------------------------------------------------------------------
+// Workspace bounds (bytes). Generous: arena alignment, the worst-case
+// inactive count (ucap) and dense Gauss-Jordan, tape growth by doubling.
+
+#vulgā prōcēdūra wh3_graph_bytes(@Wh3_Params pm; -> n64;)
+{
+    n64 n = pm.n%; n64 s = pm.s%; n64 m = pm.tag_m%;
+    n64 max_d = pm.c0% + pm.c1%;
+    #refer (s + 1) * 4 + n * max_d * 8 + s * 4 + 3 * n + 3 * m * 16 + m * m * 4 + 384 + 16 * 64;
+}
+
+prōcēdūra wh3_tape_words_bound(@Wh3_Params pm; n64 rows; -> n64; n64;)
+{
+    n64 n = pm.n%; n64 h = pm.h%; n64 m3 = 3 * pm.tag_m%;
+    n64 u = pm.default_ucap%;
+    n64 nnz = rows * pm.max_supp_deg% + n * (pm.c0% + pm.c1%);
+    n64 nres = rows - pm.k% + u + 8;   // m_rows - peeled <= rows - K - h + ucap
+    n64 gj = 2 * (nres + 2 * h) * u;
+    n64 main = 2 * (nnz + n) + (m3 + 2 * h) + 6 * n + 2 * m3 * h + 2 * nnz + gj + 4 * h * h + 3 * h + 2 * h + 2 * u * (h + 2) + 2 * (nnz + n);
+    #refer (main, gj,);
+}
+
+#vulgā prōcēdūra wh3_solve_scratch_bytes(@Wh3_Params pm; n64 rows; -> n64;)
+{
+    n64 n = pm.n%; n64 h = pm.h%; n64 m3 = 3 * pm.tag_m%;
+    n64 u = pm.default_ucap%;
+    n64 uw = (u + 63) / 64 + 1;
+    n64 mr = rows + pm.s%;
+    n64 nnz = rows * pm.max_supp_deg% + n * (pm.c0% + pm.c1%);
+    n64 nres = rows - pm.k% + u + 8;
+    n64 b = 4 * (mr + 1) + 4 * (nnz + 8) + 8 * mr + 4 * (n + 2) + 4 * n + 4 * nnz + mr + n + 4 * mr
+        + 12 * n + 264 + 4 * mr + 4 * n + 8 * n + 4 * (n + 64) + 4 * n
+        + 8 * n * uw + 4 * nres + 8 * nres * uw + 8 * m3 * uw + 16 * h * uw + 8 * u + 8 * nres
+        + 8 * (h * h + 3 * h) + quot_octētī(Wh3_Solve) + 40 * 64;
+    n64 main; n64 gj;
+    (main, gj,) = wh3_tape_words_bound(pm, rows,);
+    #refer b + 4 * (3 * main + 2 * gj + 3 * (4 * h * h + 3 * h)) + 3 * 16384;
+}
+
+// Temporaries of the data program: buckets, heavy rows, pivot rows.
+#vulgā prōcēdūra wh3_tape_temp_bytes(@Wh3_Params pm; n64 rows; n64 sb; -> n64;)
+{
+    #refer (3 * pm.tag_m% + 2 * pm.h% + pm.default_ucap% + 2) * sb + 8 * rows + 128;
+}

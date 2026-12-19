@@ -1,0 +1,681 @@
+// Wirehair V3 (WHV3K001) unit vectors: mirror of the rest of
+// stp_rust/tests/wirehair3_vectors.rs and src/wirehair3/{pq_test,adv}.rs:
+//   random round trips, upstream golden boundaries, byte-exact repairs,
+//   decode and bad-seed witnesses, PQ vectors (pq_vectors.txt), PQ plan reuse,
+//   adversarial per-push results (adversarial.txt), in-place and deferred decode.
+// args: DATA_DIR (stp_rust/tests/data/wirehair3) [kmax] [portable]
+// build: ./build.sh transport_stp/bench/wh3_unit_test.lbc /tmp/wh3u   (from stp_brevis)
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=wh3u_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../wirehair3/wh3.lbc"
+
+variābilis n64 failures; variābilis n64 checks;
+variābilis @n8 base; variābilis n64 base_bytes; variābilis n64 used;
+
+prōcēdūra ck([]n8 what; n64 a; n64 b; n64 k;)
+{
+    checks% += 1;
+    sī a != b { print("FAIL {} K={} ({} vs {})\n", format_unicode(what,), k, a, b,); failures% += 1; }
+}
+
+// Bump allocation from the test region (64-byte aligned); reset with used% = 0.
+prōcēdūra take(n64 n; -> @n8;)
+{
+    @n8 p = base% + (@n8)used%;
+    used% = used% + ((n + 63) & (0 - 64));
+    sī used% > base_bytes% { print("FAIL test region exhausted\n",); cli_exit(2,); }
+    #refer p;
+}
+
+prōcēdūra xs(@n64 st; -> n64;)
+{
+    n64 x = st%;
+    x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17);
+    st% = x;
+    #refer x;
+}
+
+prōcēdūra message(n64 seed; n64 len; -> @n8;)
+{
+    @n8 m = take(len,);
+    []n64 st = campō_adlocā<n64,>(1,);
+    st[0]% = seed | 1;
+    dum n64 i = 0; i < len { (m + (@n8)i)% = (n8)xs(st.i,); i += 1; }
+    #refer m;
+}
+
+// pq_test.rs's fnv: offset basis 1469598103934665603 (sic, not FNV's).
+prōcēdūra fnv(@n8 p; n64 len; -> n64;)
+{
+    n64 h = 1469598103934665603;
+    dum n64 i = 0; i < len { h = (h ^ (n64)(p + (@n8)i)%) * 0x100000001b3; i += 1; }
+    #refer h;
+}
+
+prōcēdūra same(@n8 a; @n8 b; n64 len; -> n1;)
+{
+    #refer memoriane_eadem<n8,>([]n8.{ .i = a; .m = len; }, []n8.{ .i = b; .m = len; },);
+}
+
+prōcēdūra new_encoder(@Wh3_Descriptor d; @n8 msg; n64 len; -> @Wh3_Encoder; n64;)
+{
+    @Wh3_Encoder e = (@Wh3_Encoder)take(quot_octētī(Wh3_Encoder),);
+    n64 b = wh3_encoder_workspace_bytes(d, 0,);
+    n64 r = wh3_encoder_new(e, d, msg, len, take(b,), b,);
+    #refer (e, r,);
+}
+
+prōcēdūra new_decoder(@Wh3_Descriptor d; n64 extra; -> @Wh3_Decoder;)
+{
+    @Wh3_Decoder dc = (@Wh3_Decoder)take(quot_octētī(Wh3_Decoder),);
+    n64 b = wh3_decoder_workspace_bytes(d, extra,);
+    n64 r = wh3_decoder_new(dc, d, extra, take(b,), b,);
+    ck(u"decoder new", r, WH3_OK, d.block_count%,);
+    #refer dc;
+}
+
+prōcēdūra random_round_trips()
+{
+    []n64 rng = campō_adlocā<n64,>(1,);
+    rng[0]% = 0x9E3779B97F4A7C15;
+    dum n64 cas = 0; cas < 60 {
+        used% = 0;
+        n64 k;
+        n64 c = cas ? 4;
+        sī c == 0 { k = 2 + xs(rng.i,) ? 15; }
+        aliter sī c == 1 { k = 17 + xs(rng.i,) ? 240; }
+        aliter sī c == 2 { k = 257 + xs(rng.i,) ? 1800; }
+        nisī { k = 2 + xs(rng.i,) ? 64; }
+        n64 s = 64 * (1 + xs(rng.i,) ? 6);
+        n64 len = (k - 1) * s + 1 + xs(rng.i,) ? s;
+        n64 seed = xs(rng.i,) & 0xFFFFFFFF;
+        @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+        ck(u"rt desc", wh3_descriptor_new(d, len, s, seed,), WH3_OK, k,);
+        ck(u"rt K", d.block_count%, k, k,);
+        @n8 msg = take(len,);
+        dum n64 i = 0; i < len { (msg + (@n8)i)% = (n8)xs(rng.i,); i += 1; }
+        @Wh3_Encoder e; n64 r;
+        (e, r,) = new_encoder(d, msg, len,);
+        ck(u"rt enc", r, WH3_OK, k,);
+        n64 loss = xs(rng.i,) ? 60;
+        @Wh3_Decoder dc = new_decoder(d, 64,);
+        @n8 buf = take(s,);
+        n64 id = 0; n64 pushed = 0; n1 ok = 0;
+        dum pushed < k + 40 {
+            n1 lose = 0;
+            sī id < k { sī xs(rng.i,) ? 100 < loss { lose = 1; } }
+            sī lose == 0 {
+                n64 n; n64 err; n64 st;
+                (n, err,) = wh3_encoder_emit_packet_into(e, id, buf, s,);
+                pushed += 1;
+                (st, err,) = wh3_decoder_push_packet(dc, id, buf, n,);
+                sī err != WH3_OK { ck(u"rt push", err, WH3_OK, k,); #dēsine; }
+                sī st == WH3_DECODED { ok = 1; #dēsine; }
+            }
+            id += 1;
+        }
+        ck(u"rt decoded", ok, 1, k,);
+        @n8 out = take(len,);
+        ck(u"rt recover", wh3_decoder_recover_into(dc, out, len,), WH3_OK, k,);
+        ck(u"rt same", same(out, msg, len,), 1, k,);
+        cas += 1;
+    }
+}
+
+prōcēdūra splitmix(@n64 s; -> n64;)
+{
+    s% = s% + 0x9E3779B97F4A7C15;
+    n64 z = s%;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    #refer z ^ (z >> 31);
+}
+
+prōcēdūra boundary(n64 k; n64 seed; n64 want;)
+{
+    used% = 0;
+    n64 len = k * 64;
+    @n8 m = take(len,);
+    n64 fseed = 0xF00D0000 ^ k;
+    []n64 st = campō_adlocā<n64,>(1,);
+    st[0]% = fseed ^ 0x9E3779B97F4A7C15;
+    n64 i = 0;
+    dum i + 8 <= len {
+        n64 v = splitmix(st.i,);
+        dum n64 j = 0; j < 8 { (m + (@n8)(i + j))% = (n8)(v >> (8 * j)); j += 1; }
+        i += 8;
+    }
+    dum i < len { (m + (@n8)i)% = (n8)((i * 73 + fseed) & 0xFF); i += 1; }
+    @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+    ck(u"boundary desc", wh3_descriptor_new(d, len, 64, seed,), WH3_OK, k,);
+    @Wh3_Encoder e; n64 r;
+    (e, r,) = new_encoder(d, m, len,);
+    ck(u"boundary enc", r, WH3_OK, k,);
+    @n8 reps = take(256,);
+    []n64 ids = campō_adlocā<n64,>(4,);
+    ids[0]% = k; ids[1]% = k + 1; ids[2]% = k + 17; ids[3]% = 0xFFFFFFFF;
+    dum n64 q = 0; q < 4 {
+        n64 n; n64 err;
+        (n, err,) = wh3_encoder_emit_repair_into(e, ids[q]%, reps + (@n8)(q * 64), 64,);
+        ck(u"boundary repair", err, WH3_OK, k,);
+        q += 1;
+    }
+    n64 h = 0x243F6A8885A308D3 ^ 256;
+    dum n64 j = 0; j < 256 {
+        h = h ^ (n64)(reps + (@n8)j)%;
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9;
+        j += 1;
+    }
+    ck(u"boundary digest", h ^ (h >> 31), want, k,);
+}
+
+prōcēdūra boundaries()
+{
+    boundary(2, 0x20261214, 0xef0c904df61eb60b,); boundary(16, 0x20261206, 0x1793c8e47f48b224,);
+    boundary(48, 0x20261226, 0xaea3af7768c0bd07,); boundary(49, 0x20261227, 0xec488ba365ac2170,);
+    boundary(63, 0x20261229, 0xc488855e5ce98fe1,); boundary(64, 0x20261256, 0xf1a3933dd69c62b7,);
+    boundary(128, 0x20261296, 0x7c7affec9ceabee7,); boundary(129, 0x20261297, 0x1ff18b36589de2ee,);
+    boundary(256, 0x20261316, 0x8641366496b2d007,); boundary(512, 0x20261016, 0x0bffd354a4a6d79f,);
+    boundary(513, 0x20261017, 0x9e34af3d40b58fce,); boundary(1024, 0x20261616, 0x8f325eadf7124536,);
+    boundary(1025, 0x20261617, 0xdc10678288561f40,); boundary(2048, 0x20261a16, 0x5483125f4c705477,);
+    boundary(4096, 0x20260216, 0x7a9c3796791298c2,); boundary(4097, 0x20260217, 0xf232470651d981ab,);
+    boundary(16384, 0x20265216, 0x9eb753bafb7e0967,); boundary(16385, 0x20265217, 0x77a1b9238cb9e36a,);
+    boundary(58368, 0x2026f616, 0x852715defbfbcb14,); boundary(58369, 0x2026f617, 0x14b845f7c1839200,);
+    boundary(60000, 0x2026f876, 0x8ad75523c508c00e,);
+}
+
+prōcēdūra hexv(n64 c; -> n64;)
+{
+    sī c >= 48 && c <= 57 { #refer c - 48; }
+    sī c >= 97 && c <= 102 { #refer c - 87; }
+    sī c >= 65 && c <= 70 { #refer c - 55; }
+    #refer 255;
+}
+
+// Compares len bytes at p with the hex string h.
+prōcēdūra hex_eq(@n8 p; []n8 h; -> n1;)
+{
+    sī h.m ? 2 != 0 { #refer 0; }
+    dum n64 i = 0; i < h.m / 2 {
+        sī (n64)(p + (@n8)i)% != ((hexv(h[2 * i]%,) << 4) | hexv(h[2 * i + 1]%,)) { #refer 0; }
+        i += 1;
+    }
+    #refer 1;
+}
+
+prōcēdūra byte_exact(n64 k; n64 s; n64 mb; []n8 dh; n64 id0; []n8 h0; n64 id1; []n8 h1; n64 id2; []n8 h2;)
+{
+    used% = 0;
+    @n8 m = take(mb,);
+    dum n64 j = 0; j < mb { (m + (@n8)j)% = (n8)((j * 131 + k * 17 + s) & 0xFF); j += 1; }
+    @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+    ck(u"byte-exact desc", wh3_descriptor_new(d, mb, s, 0,), WH3_OK, k,);
+    @n8 ser = take(32,);
+    wh3_descriptor_serialize(d, ser,);
+    ck(u"byte-exact desc bytes", hex_eq(ser, dh,), 1, k,);
+    @Wh3_Encoder e; n64 r;
+    (e, r,) = new_encoder(d, m, mb,);
+    @n8 buf = take(s,);
+    n64 n; n64 err;
+    (n, err,) = wh3_encoder_emit_repair_into(e, id0, buf, s,); ck(u"byte-exact repair", hex_eq(buf, h0,), 1, k,);
+    (n, err,) = wh3_encoder_emit_repair_into(e, id1, buf, s,); ck(u"byte-exact repair", hex_eq(buf, h1,), 1, k,);
+    (n, err,) = wh3_encoder_emit_repair_into(e, id2, buf, s,); ck(u"byte-exact repair", hex_eq(buf, h2,), 1, k,);
+}
+
+prōcēdūra byte_exacts()
+{
+    byte_exact(63, 64, 4032, u"57485633010000003130304b33564857c00f0000000000004000000000000000",
+        63, u"0b28779fd8e4d6f283f35e30ac697cf8145dc3b9790f4c0600f450891909a3a23dc580ba8bedcae2c0c5da3259f5d8ebbc74e040c2821f90540c7aaf244f9a09",
+        64, u"eab9d5c25ce21dd7318da6b1077731a95d9f5c6a47b1e6792ab45d844c08ba9fe3e93efb09526da6fe34f376224c2a8d80e563605c8e32f74a0f4610055dd6d1",
+        162, u"3fc85e0e1d672b9e7813423bef6aace112d74ca849d3932c1832f5405fbbe99258b8483969c739b72262ea71e575954e07d5ff234ae1cd02d90c81e09f1c6e82",);
+    byte_exact(64, 64, 4093, u"57485633010000003130304b33564857fd0f0000000000004000000000000000",
+        64, u"29c483394d9f59915b199393113e9d3cdfbeb834809bd164c96d2de1337902a9386f395ab3b80c8d25b0dcb49722a75275a1a80ed55f210701f18f2312724ccb",
+        65, u"06388065f84bad4ea7d45c02993c2e834e9db11cd6b9da2cb1460edbc642ec0774bccdb9b6cbbda3525d812ccc59f78f6e9f953053cdb23d714f6ab23e8715c3",
+        163, u"ef53fec65aec5399946d5570ea33091606cd1010f9f44f3ebe1bf3be51037103e9f869c0e79acf2807d1cbdda074b59ce7b76e117bb0df7069a03a926592464c",);
+}
+
+// Decode witness: NeedMore on every push but the last, Decoded on it.
+prōcēdūra witness(n64 k; n64 seed; []n64 ids;)
+{
+        n64 len = k * 64;
+    @n8 msg = message(k * 1000003 + 64 * 7 + seed, len,);
+    @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+    wh3_descriptor_new(d, len, 64, seed,);
+    @Wh3_Encoder e; n64 r;
+    (e, r,) = new_encoder(d, msg, len,);
+    ck(u"witness enc", r, WH3_OK, k,);
+    @Wh3_Decoder dc = new_decoder(d, 64,);
+    @n8 buf = take(64,);
+    dum n64 i = 0; i < ids.m {
+        n64 n; n64 err; n64 st;
+        (n, err,) = wh3_encoder_emit_packet_into(e, ids[i]%, buf, 64,);
+        (st, err,) = wh3_decoder_push_packet(dc, ids[i]%, buf, n,);
+        ck(u"witness push err", err, WH3_OK, k,);
+        ck(u"witness push status", st, ictus_ēlige(i + 1 == ids.m, WH3_DECODED, WH3_NEED_MORE), k,);
+        i += 1;
+    }
+    @n8 out = take(len,);
+    ck(u"witness recover", wh3_decoder_recover_into(dc, out, len,), WH3_OK, k,);
+    ck(u"witness same", same(out, msg, len,), 1, k,);
+}
+
+prōcēdūra run_ids(n64 a; n64 n; -> []n64;)
+{
+    []n64 v = []n64.{ .i = (@n64)take(8 * n,); .m = n; };
+    dum n64 i = 0; i < n { v[i]% = a + i; i += 1; }
+    #refer v;
+}
+
+prōcēdūra witnesses()
+{
+    used% = 0; witness(3, 3272780956, run_ids(1045694, 4,),);
+    used% = 0; witness(4, 4164219045, run_ids(130661, 5,),);
+    used% = 0; witness(16, 3862437505, run_ids(419989, 17,),);
+    used% = 0; witness(64, 3093627173, run_ids(903377, 65,),);
+    used% = 0; witness(256, 1498787, run_ids(256, 257,),);
+    used% = 0; witness(63, 3285203941, run_ids(183726, 64,),);
+    []n64 a = campō_adlocā<n64,>(6,);
+    a[0]% = 3053; a[1]% = 4122; a[2]% = 9352; a[3]% = 4; a[4]% = 10211; a[5]% = 5;
+    used% = 0; witness(4, 0, a,);
+    []n64 b = campō_adlocā<n64,>(18,);
+    b[0]% = 11306; b[1]% = 14432; b[2]% = 3465;
+    dum n64 i = 0; i < 13 { b[3 + i]% = 16 + i; i += 1; }
+    b[16]% = 25166; b[17]% = 29;
+    used% = 0; witness(16, 0, b,);
+    []n64 c = campō_adlocā<n64,>(66,);
+    c[0]% = 69719; c[1]% = 159942; c[2]% = 141903;
+    dum n64 i = 0; i < 61 { c[3 + i]% = 64 + i; i += 1; }
+    c[64]% = 187969; c[65]% = 125;
+    used% = 0; witness(64, 0, c,);
+}
+
+prōcēdūra bad_seed(n64 k; n64 bad; n64 good;)
+{
+    used% = 0;
+    n64 len = k * 64;
+    @n8 msg = take(len,);
+    memoriam_statue<n8,>([]n8.{ .i = msg; .m = len; }, 0x5A,);
+    @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+    wh3_descriptor_new(d, len, 64, bad,);
+    @Wh3_Encoder e; n64 r;
+    (e, r,) = new_encoder(d, msg, len,);
+    ck(u"bad seed", r, WH3_E_BAD_SEED, k,);
+    wh3_descriptor_new(d, len, 64, good,);
+    (e, r,) = new_encoder(d, msg, len,);
+    ck(u"retry seed", r, WH3_OK, k,);
+}
+
+prōcēdūra starts([]n8 s; []n8 p; -> n1;)
+{
+    sī s.m < p.m { #refer 0; }
+    #refer memoriane_eadem<n8,>(s[0:p.m], p,);
+}
+
+prōcēdūra num([]n8 s; n64 at; -> n64; n64;)
+{
+    n64 v = 0;
+    dum at < s.m && s[at]% >= 48 && s[at]% <= 57 { v = v * 10 + (s[at]% - 48); at += 1; }
+    #refer (v, at,);
+}
+
+prōcēdūra hexnum([]n8 s; n64 at; -> n64; n64;)
+{
+    n64 v = 0;
+    dum at < s.m && hexv(s[at]%,) != 255 { v = (v << 4) | hexv(s[at]%,); at += 1; }
+    #refer (v, at,);
+}
+
+prōcēdūra skip_ws([]n8 s; n64 at; -> n64;)
+{
+    dum at < s.m && s[at]% == 32 { at += 1; }
+    #refer at;
+}
+
+prōcēdūra read_file([]n8 dir; []n8 name; -> []n8;)
+{
+    []n8 data; n64 status;
+    []n8 path = []n8.{ .i = take(dir.m + name.m + 1,); .m = dir.m + name.m + 1; };
+    memoriam_duplicā<n8,>(path[0:dir.m], dir,);
+    path[dir.m]% = '/';
+    memoriam_duplicā<n8,>(path[dir.m + 1:name.m], name,);
+    (data, status,) = cli_read(path,);
+    sī status != 0 { print("FAIL cannot read {}\n", format_clear(path,),); failures% += 1; }
+    #refer data;
+}
+
+prōcēdūra pq_vectors([]n8 dir;)
+{
+    []n8 data = read_file(dir, "pq_vectors.txt",);
+    n64 ck_ = 0;
+    n64 ck0 = 0; n64 cs = 0; n64 cl = 0;
+    @Wh3_Descriptor d = (@Wh3_Descriptor)0; @n8 msg = (@n8)0; @n8 buf = (@n8)0;
+    n64 at = 0;
+    dum at < data.m {
+        n64 le = at; dum le < data.m && data[le]% != 10 { le += 1; }
+        []n8 line = data[at:le - at];
+        at = le + 1;
+        sī line.m == 0 || line[0]% == 35 { #prōcēde; }
+        n64 k; n64 s; n64 len; n64 id; n64 want; n64 p;
+        (k, p,) = num(line, 0,); (s, p,) = num(line, skip_ws(line, p,),); (len, p,) = num(line, skip_ws(line, p,),);
+        (id, p,) = num(line, skip_ws(line, p,),); (want, p,) = hexnum(line, skip_ws(line, p,),);
+        sī k != ck0 || s != cs || len != cl {
+            used% = 0;
+            ck0 = k; cs = s; cl = len;
+            msg = message(k * 1000003 + s * 7 + WH3_PQ_SEED, len,);
+            d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+            ck(u"pq desc", wh3_descriptor_new_pq(d, len, s,), WH3_OK, k,);
+            ck(u"pq K", d.block_count%, k, k,);
+            ck(u"pq seed", d.seed%, wh3_pq_seed(k,), k,);
+            buf = take(s,);
+        }
+        n64 mark = used%;
+        @Wh3_Encoder e; n64 r;
+        (e, r,) = new_encoder(d, msg, len,);
+        n64 n; n64 err;
+        (n, err,) = wh3_encoder_emit_packet_into(e, id, buf, s,);
+        ck(u"pq packet fnv", fnv(buf, n,), want, k,);
+        used% = mark;
+        ck_ += 1;
+    }
+    sī ck_ < 80 { print("FAIL pq vectors: only {} lines\n", ck_,); failures% += 1; }
+}
+
+prōcēdūra pq_plan_reuse()
+{
+    []n64 ks = campō_adlocā<n64,>(3,); ks[0]% = 5; ks[1]% = 40; ks[2]% = 900;
+    dum n64 ki = 0; ki < 3 {
+        used% = 0;
+        n64 k = ks[ki]%;
+        @Wh3_Descriptor pd = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+        wh3_descriptor_new_pq(pd, k * 64, 64,);
+        @Wh3_EncoderPlan plan = (@Wh3_EncoderPlan)take(quot_octētī(Wh3_EncoderPlan),);
+        n64 pb = wh3_plan_workspace_bytes(pd,);
+        ck(u"pq plan", wh3_plan_new(plan, pd, take(pb,), pb,), WH3_OK, k,);
+        n64 mark = used%;
+        dum n64 si = 0; si < 3 {
+            used% = mark;
+            n64 s = ictus_ēlige(si == 0, 64, ictus_ēlige(si == 1, 640, 1216));
+            n64 cut = ictus_ēlige(si == 0, 3, ictus_ēlige(si == 1, 100, 1));
+            n64 len = k * s - cut;
+            @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+            wh3_descriptor_new_pq(d, len, s,);
+            @n8 m = message(k * 1000003 + s * 7 + 1, len,);
+            @Wh3_Encoder a; n64 r;
+            (a, r,) = new_encoder(d, m, len,);
+            @Wh3_Encoder b = (@Wh3_Encoder)take(quot_octētī(Wh3_Encoder),);
+            n64 eb = wh3_encoder_workspace_bytes(d, 1,);
+            ck(u"with_pq_plan", wh3_encoder_with_pq_plan(b, plan, d, m, len, take(eb,), eb,), WH3_OK, k,);
+            @n8 x = take(s,); @n8 y = take(s,);
+            []n64 ids = campō_adlocā<n64,>(5,);
+            ids[0]% = 0; ids[1]% = k - 1; ids[2]% = k; ids[3]% = k + 9; ids[4]% = 77777;
+            dum n64 q = 0; q < 5 {
+                n64 n1_; n64 n2_; n64 e1; n64 e2;
+                (n1_, e1,) = wh3_encoder_emit_packet_into(a, ids[q]%, x, s,);
+                (n2_, e2,) = wh3_encoder_emit_packet_into(b, ids[q]%, y, s,);
+                ck(u"plan reuse len", n1_, n2_, k,);
+                ck(u"plan reuse bytes", same(x, y, n1_,), 1, k,);
+                q += 1;
+            }
+            si += 1;
+        }
+        ki += 1;
+    }
+}
+
+// adversarial.txt: "K extra name code*count ...": per-push results of the
+// id sequences of src/wirehair3/adv.rs scenarios().
+variābilis n64 nohub_next; variābilis n64 nohub_hub0;
+variābilis @Wh3_Params adv_pm; variābilis @Wh3_Keys adv_keys;
+
+prōcēdūra next_nohub(-> n64;)
+{
+    []n32 cols = campō_adlocā<n32,>(8,);
+    dum 1 {
+        n64 id = nohub_next%;
+        nohub_next% = id + 1;
+        n64 dg; n1 ok;
+        (dg, ok,) = wh3_sample_support(adv_pm%, adv_keys%, id, cols, 0,);
+        n1 all = 1;
+        dum n64 i = 0; i < dg { sī (n64)cols[i]% >= nohub_hub0% { all = 0; } i += 1; }
+        sī all { #refer id; }
+    }
+    #refer 0;
+}
+
+// The id list of scenario `name` (u"rep", u"mixN", u"sysmix").
+prōcēdūra scenario_ids(n64 k; n64 extra; []n8 name; -> []n64;)
+{
+    n64 total = k + ictus_ēlige(extra == 0, 16, extra) + 4;
+    []n64 v = []n64.{ .i = (@n64)take(8 * (total + k),); .m = total + k; };
+    n64 nv = 0;
+    // next_nohub is shared across the scenarios of one code, in order:
+    // rep, mix20, mix50, ..., mix1000, sysmix. Replay the earlier ones.
+    nohub_next% = k + 1000000;
+    []n64 rates = campō_adlocā<n64,>(10,);
+    rates[0]% = 20; rates[1]% = 50; rates[2]% = 60; rates[3]% = 70; rates[4]% = 80;
+    rates[5]% = 100; rates[6]% = 200; rates[7]% = 300; rates[8]% = 500; rates[9]% = 1000;
+    sī starts(name, u"rep",) {
+        dum nv < total { v[nv]% = k + nv; nv += 1; }
+        #refer v[0:nv];
+    }
+    []n64 st = campō_adlocā<n64,>(1,);
+    dum n64 pi = 0; pi < 10 {
+        st[0]% = 0x9e3779b97f4a7c15 ^ ((pi + 1) * 0x12345678);
+        n64 seq = k;
+        nv = 0;
+        dum nv < total {
+            sī xs(st.i,) ? 1000 < rates[pi]% { v[nv]% = next_nohub(); }
+            nisī { v[nv]% = seq; seq += 1; }
+            nv += 1;
+        }
+        // name "mixN"
+        sī starts(name, u"mix",) {
+            n64 r; n64 e; (r, e,) = num(name, 3,);
+            sī r == rates[pi]% { #refer v[0:nv]; }
+        }
+        pi += 1;
+    }
+    st[0]% = 0xdeadbeefcafef00d;
+    nv = 0;
+    dum n64 i = 0; i < k { sī xs(st.i,) ? 3 != 0 { v[nv]% = i; nv += 1; } i += 1; }
+    n64 i = nv;
+    dum i > 1 {
+        i -= 1;
+        n64 j = xs(st.i,) ? (i + 1);
+        n64 t = v[i]%; v[i]% = v[j]%; v[j]% = t;
+    }
+    dum nv < total {
+        sī xs(st.i,) ? 2 == 0 { v[nv]% = next_nohub(); } nisī { v[nv]% = 2 * k + nv; }
+        nv += 1;
+    }
+    #refer v[0:nv];
+}
+
+prōcēdūra push_code(n64 st; n64 err; -> n64;)
+{
+    sī err == WH3_OK { #refer ictus_ēlige(st == WH3_DECODED, 0, 1); }
+    sī err == 2 || err == 3 || err == 7 || err == 9 || err == 10 || err == 11 || err == 12 { #refer err; }
+    #refer 99;
+}
+
+prōcēdūra adversarial([]n8 dir; n64 kmax;)
+{
+    []n8 data = read_file(dir, "adversarial.txt",);
+    n64 lines = 0;
+    n64 at = 0;
+    dum at < data.m {
+        n64 le = at; dum le < data.m && data[le]% != 10 { le += 1; }
+        []n8 line = data[at:le - at];
+        at = le + 1;
+        sī line.m == 0 || line[0]% == 35 { #prōcēde; }
+        n64 k; n64 extra; n64 p;
+        (k, p,) = num(line, 0,); (extra, p,) = num(line, skip_ws(line, p,),);
+        p = skip_ws(line, p,);
+        n64 ne = p; dum ne < line.m && line[ne]% != 32 { ne += 1; }
+        []n8 name = line[p:ne - p];
+        p = ne;
+        sī k > kmax { #prōcēde; }
+        used% = 0;
+        n64 len = k * 64 - 5;
+        @n8 msg = message(k * 1000003 + 64 * 7 + 7, len,);
+        @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+        wh3_descriptor_new(d, len, 64, 7,);
+        adv_pm% = (@Wh3_Params)take(quot_octētī(Wh3_Params),);
+        adv_keys% = (@Wh3_Keys)take(quot_octētī(Wh3_Keys),);
+        wh3_get_pc_params(k, adv_pm%,);
+        wh3_derive_keys(d.profile%, d.seed%, k, adv_keys%,);
+        nohub_hub0% = adv_pm%.n% - adv_pm%.p%;
+        []n64 ids = scenario_ids(k, extra, name,);
+        @Wh3_Encoder e; n64 r;
+        (e, r,) = new_encoder(d, msg, len,);
+        @Wh3_Decoder dc = new_decoder(d, extra,);
+        @n8 buf = take(64,);
+        n64 i = 0;
+        n1 bad = 0;
+        dum p < line.m && bad == 0 {
+            p = skip_ws(line, p,);
+            sī p >= line.m { #dēsine; }
+            n64 code; n64 cnt;
+            (code, p,) = num(line, p,);
+            (cnt, p,) = num(line, p + 1,);
+            dum n64 c = 0; c < cnt {
+                sī i >= ids.m { bad = 1; #dēsine; }
+                n64 n; n64 err; n64 st;
+                (n, err,) = wh3_encoder_emit_packet_into(e, ids[i]%, buf, 64,);
+                (st, err,) = wh3_decoder_push_packet(dc, ids[i]%, buf, n,);
+                n64 got = push_code(st, err,);
+                sī got != code { print("FAIL adversarial K={} {} push {}: {} want {}\n", k, name, i, got, code,); bad = 1; #dēsine; }
+                i += 1; c += 1;
+            }
+        }
+        sī i != ids.m && bad == 0 { print("FAIL adversarial K={} {}: {} ids, {} results\n", k, name, ids.m, i,); bad = 1; }
+        checks% += 1;
+        sī bad { failures% += 1; }
+        lines += 1;
+    }
+    print("adversarial: {} scenarios\n", lines,);
+}
+
+// In-place decode: systematic blocks land at home in the message buffer,
+// repairs go through push_packet_deferred, run_solve_in_place in small steps.
+prōcēdūra in_place(n64 k; n64 s; n64 seed;)
+{
+    used% = 0;
+    n64 len = k * s - 7;
+    @n8 msg = message(seed * 31 + k, len,);
+    @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+    wh3_descriptor_new(d, len, s, seed,);
+    @Wh3_Encoder e; n64 r;
+    (e, r,) = new_encoder(d, msg, len,);
+    @Wh3_Decoder dc = (@Wh3_Decoder)take(quot_octētī(Wh3_Decoder),);
+    n64 b = wh3_decoder_workspace_bytes(d, 0,);
+    ck(u"in-place deferred new", wh3_decoder_new_deferred(dc, d, 0, take(b,), b,), WH3_OK, k,);
+    @n8 out = take(len,);
+    memoriam_statue<n8,>([]n8.{ .i = out; .m = len; }, 0,);
+    @n8 buf = take(s,);
+    []n64 st = campō_adlocā<n64,>(1,); st[0]% = seed | 1;
+    n64 lost = 0;
+    dum n64 id = 0; id < k {
+        sī xs(st.i,) ? 10 == 0 { lost += 1; }
+        nisī {
+            n64 n = wh3_descriptor_packet_bytes(d, id,);
+            wh3_copy(out + (@n8)(id * s), msg + (@n8)(id * s), n,);
+            n64 sts; n64 err; (sts, err,) = wh3_decoder_push_in_place(dc, id,);
+            ck(u"push_in_place", err, WH3_OK, k,);
+        }
+        id += 1;
+    }
+    @Wh3_Budget bud = (@Wh3_Budget)take(quot_octētī(Wh3_Budget),);
+    n64 rid = k;
+    n64 status = WH3_NEED_MORE;
+    n64 guard = 0;
+    dum status != WH3_DECODED && guard < 100000 {
+        sī wh3_decoder_solve_pending(dc,) == 0 {
+            n64 n; n64 err; n64 sts;
+            (n, err,) = wh3_encoder_emit_packet_into(e, rid, buf, s,);
+            (sts, err,) = wh3_decoder_push_packet_deferred(dc, rid, buf, n,);
+            ck(u"push deferred", err, WH3_OK, k,);
+            rid += 1;
+        }
+        wh3_budget_steps(bud, 3,);
+        n64 err;
+        (status, err,) = wh3_decoder_run_solve_in_place(dc, out, len, bud,);
+        sī err != WH3_OK { ck(u"run_solve_in_place", err, WH3_OK, k,); #dēsine; }
+        guard += 1;
+    }
+    ck(u"in-place decoded", status, WH3_DECODED, k,);
+    ck(u"in-place same", same(out, msg, len,), 1, k,);
+    ck(u"in-place repairs", rid - k >= lost, 1, k,);
+}
+
+// Deferred decode with a budgeted run_solve and recover_block.
+prōcēdūra deferred(n64 k; n64 s; n64 seed;)
+{
+    used% = 0;
+    n64 len = k * s - 3;
+    @n8 msg = message(seed * 17 + k, len,);
+    @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+    wh3_descriptor_new(d, len, s, seed,);
+    @Wh3_Encoder e; n64 r;
+    (e, r,) = new_encoder(d, msg, len,);
+    @Wh3_Decoder dc = (@Wh3_Decoder)take(quot_octētī(Wh3_Decoder),);
+    n64 b = wh3_decoder_workspace_bytes(d, 0,);
+    ck(u"deferred new", wh3_decoder_new_deferred(dc, d, 0, take(b,), b,), WH3_OK, k,);
+    @n8 buf = take(s,);
+    @Wh3_Budget bud = (@Wh3_Budget)take(quot_octētī(Wh3_Budget),);
+    n64 id = k / 3;
+    n64 status = WH3_NEED_MORE;
+    dum status != WH3_DECODED && id < 4 * k + 100 {
+        n64 n; n64 err;
+        (n, err,) = wh3_encoder_emit_packet_into(e, id, buf, s,);
+        (status, err,) = wh3_decoder_push_packet_deferred(dc, id, buf, n,);
+        id += 1;
+        dum wh3_decoder_solve_pending(dc,) {
+            wh3_budget_steps(bud, 2,);
+            (status, err,) = wh3_decoder_run_solve(dc, bud,);
+            ck(u"run_solve", err, WH3_OK, k,);
+        }
+    }
+    ck(u"deferred decoded", status, WH3_DECODED, k,);
+    dum n64 q = 0; q < k {
+        n64 n; n64 err;
+        (n, err,) = wh3_decoder_recover_block(dc, q, buf, s,);
+        ck(u"recover_block", err, WH3_OK, k,);
+        ck(u"recover_block same", same(buf, msg + (@n8)(q * s), n,), 1, k,);
+        q += 1;
+    }
+}
+
+prōcēdūra wh3u_main()
+{
+    [][]n8 a = cli_args();
+    []n8 dir = "../stp_rust/tests/data/wirehair3";
+    sī a.m > 0 { dir = a[0]%; }
+    n64 kmax = 60000;
+    sī a.m > 1 {
+        kmax = 0;
+        dum n64 i = 0; i < a[1]%.m && a[1]%[i]% >= '0' && a[1]%[i]% <= '9' { kmax = kmax * 10 + (a[1]%[i]% - '0'); i += 1; }
+    }
+    // Third argument "portable": force the portable GF(2^64) kernels.
+    #sī (TARGET_CPU_AMD64)
+    sī a.m > 2 && a[2]%.m > 0 && a[2]%[0]% == 'p' { wh3_use_clmul% = 2; print("portable kernels\n",); }
+    #fīnis
+    base_bytes% = 0x40000000;
+    @n8 raw = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, base_bytes% + 64,).i;
+    base% = raw + (@n8)((64 - ((n64)raw & 63)) & 63);
+    failures% = 0; checks% = 0;
+    random_round_trips(); print("random round trips done\n",);
+    boundaries(); print("boundaries done\n",);
+    byte_exacts();
+    witnesses(); print("witnesses done\n",);
+    bad_seed(16, 5451127, 5451128,); bad_seed(64, 673917, 673918,);
+    pq_vectors(dir,); print("pq vectors done\n",);
+    pq_plan_reuse();
+    in_place(2, 64, 5,); in_place(100, 128, 9,); in_place(3000, 64, 3,);
+    deferred(2, 64, 4,); deferred(700, 192, 8,);
+    print("in-place / deferred done\n",);
+    adversarial(dir, kmax,);
+    sī failures% != 0 || checks% == 0 { print("FAIL wh3-unit: {} of {} checks failed\n", failures%, checks%,); cli_exit(1,); }
+    print("PASS wh3-unit: {} checks\n", checks%,);
+    cli_exit(0,);
+}

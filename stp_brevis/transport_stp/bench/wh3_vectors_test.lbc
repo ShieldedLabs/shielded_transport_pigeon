@@ -1,0 +1,213 @@
+// Wirehair V3 (WHV3K001) golden vectors: mirror of
+// stp_rust/tests/wirehair3_vectors.rs over stp_rust/tests/data/wirehair3/golden.
+// For every file: descriptor bytes, block geometry, every listed packet
+// (bytes or FNV-1a 64) from the encoder, and every decode line (the decoder
+// reports Decoded exactly at the listed packet count and recovers the message).
+// args: golden files.
+// build: ./build.sh transport_stp/bench/wh3_vectors_test.lbc /tmp/wh3v   (from stp_brevis)
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=wh3v_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../wirehair3/wh3.lbc"
+
+variābilis n64 failures; variābilis n64 checks;
+variābilis @n8 ws_base; variābilis n64 ws_bytes;
+
+prōcēdūra fail_msg([]n8 path; []n8 what; n64 a; n64 b;)
+{
+    print("FAIL {} {} ({} vs {})\n", format_clear(path,), format_unicode(what,), a, b,);
+    failures% += 1;
+}
+
+prōcēdūra check([]n8 path; []n8 what; n64 got; n64 want;)
+{
+    checks% += 1;
+    sī got != want { fail_msg(path, what, got, want,); }
+}
+
+prōcēdūra hexv(n64 c; -> n64;)
+{
+    sī c >= 48 && c <= 57 { #refer c - 48; }
+    sī c >= 97 && c <= 102 { #refer c - 87; }
+    sī c >= 65 && c <= 70 { #refer c - 55; }
+    #refer 255;
+}
+
+prōcēdūra starts([]n8 s; []n8 p; -> n1;)
+{
+    sī s.m < p.m { #refer 0; }
+    #refer memoriane_eadem<n8,>(s[0:p.m], p,);
+}
+
+// Decimal number at s[at..]; returns (value, next index).
+prōcēdūra num([]n8 s; n64 at; -> n64; n64;)
+{
+    n64 v = 0;
+    dum at < s.m && s[at]% >= 48 && s[at]% <= 57 { v = v * 10 + (s[at]% - 48); at += 1; }
+    #refer (v, at,);
+}
+
+prōcēdūra hexnum([]n8 s; n64 at; -> n64; n64;)
+{
+    n64 v = 0;
+    dum at < s.m && hexv(s[at]%,) != 255 { v = (v << 4) | hexv(s[at]%,); at += 1; }
+    #refer (v, at,);
+}
+
+#vulgā prōcēdūra wh3t_message(n64 seed; n64 len; @n8 out;)
+{
+    n64 st = seed | 1;
+    n64 i = 0;
+    dum i < len {
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17);
+        (out + (@n8)i)% = (n8)st;
+        i += 1;
+    }
+}
+
+#vulgā prōcēdūra wh3t_fnv(@n8 p; n64 len; -> n64;)
+{
+    n64 h = 0xcbf29ce484222325;
+    n64 i = 0;
+    dum i < len { h = (h ^ (n64)(p + (@n8)i)%) * 0x100000001b3; i += 1; }
+    #refer h;
+}
+
+prōcēdūra field_after([]n8 line; []n8 key; -> n64;)
+{
+    n64 i = 0;
+    dum i + key.m <= line.m {
+        sī memoriane_eadem<n8,>(line[i:key.m], key,) {
+            n64 v; n64 e; (v, e,) = num(line, i + key.m,);
+            #refer v;
+        }
+        i += 1;
+    }
+    #refer 0xFFFFFFFFFFFFFFFF;
+}
+
+prōcēdūra run_file([]n8 path;)
+{
+    []n8 data; n64 status; (data, status,) = cli_read(path,);
+    sī status != 0 { print("FAIL cannot read {}\n", format_clear(path,),); failures% += 1; #refer; }
+    n64 k = 0; n64 s = 0; n64 seed = 0; n64 len = 0; n64 mseed = 0;
+    n64 e; n64 at = 0;
+    // Pass 1: header.
+    dum at < data.m {
+        n64 le = at; dum le < data.m && data[le]% != 10 { le += 1; }
+        []n8 line = data[at:le - at];
+        at = le + 1;
+        sī starts(line, u"K ",) { (k, e,) = num(line, 2,); }
+        sī starts(line, u"S ",) { (s, e,) = num(line, 2,); }
+        sī starts(line, u"seed ",) { (seed, e,) = num(line, 5,); }
+        sī starts(line, u"len ",) { (len, e,) = num(line, 4,); }
+        sī starts(line, u"msg_xorshift ",) { (mseed, e,) = num(line, 13,); }
+        sī starts(line, u"pkt ",) { #dēsine; }
+    }
+    sī (s ? 64) != 0 || k > 60000 { print("skip {}\n", format_clear(path,),); #refer; }
+    // Workspace: message | packet buffer | encoder ws | decoder ws.
+    @n8 msg = ws_base%;
+    n64 used = (len + 63) & (0 - 64);
+    @n8 pkt = ws_base% + (@n8)used;
+    used += s;
+    @n8 rec = ws_base% + (@n8)used;
+    used += (len + 63) & (0 - 64);
+    @n8 ews = ws_base% + (@n8)used;
+    n64 rest = ws_bytes% - used;
+    n64 ews_bytes = rest / 2;
+    @n8 dws = ews + (@n8)ews_bytes;
+    n64 dws_bytes = rest - ews_bytes;
+    wh3t_message(mseed, len, msg,);
+    @Wh3_Descriptor desc = campō_adlocā<Wh3_Descriptor,>(1,).i;
+    check(path, u"descriptor new", wh3_descriptor_new(desc, len, s, seed,), WH3_OK,);
+    []n8 ser = campō_adlocā<n8,>(32,);
+    wh3_descriptor_serialize(desc, ser.i,);
+    @Wh3_Descriptor d2 = campō_adlocā<Wh3_Descriptor,>(1,).i;
+    check(path, u"validate", wh3_descriptor_validate(ser.i, 32, d2,), WH3_OK,);
+    check(path, u"validate K", d2.block_count%, k,);
+    @Wh3_Encoder enc = campō_adlocā<Wh3_Encoder,>(1,).i;
+    n64 eb = wh3_encoder_workspace_bytes(desc, 0,);
+    n64 db = wh3_decoder_workspace_bytes(desc, 0,);
+    sī eb > ews_bytes || db > dws_bytes { print("FAIL workspace bounds too big {} {}\n", eb, db,); failures% += 1; #refer; }
+    check(path, u"encoder new", wh3_encoder_new(enc, desc, msg, len, ews, eb,), WH3_OK,);
+    at = 0;
+    n64 npk = 0;
+    n64 ndec = 0;
+    dum at < data.m {
+        n64 le = at; dum le < data.m && data[le]% != 10 { le += 1; }
+        []n8 line = data[at:le - at];
+        at = le + 1;
+        sī starts(line, u"desc ",) {
+            n64 i = 0;
+            dum i < 32 { check(path, u"desc byte", ser[i]%, (hexv(line[5 + 2 * i]%,) << 4) | hexv(line[6 + 2 * i]%,),); i += 1; }
+        }
+        sī starts(line, u"req ",) {
+            check(path, u"final_block_bytes", desc.final_block_bytes%, field_after(line, u"final_block_bytes=",),);
+            check(path, u"block_count", desc.block_count%, field_after(line, u"block_count=",),);
+        }
+        sī starts(line, u"pkt ",) {
+            n64 id; n64 n;
+            (id, e,) = num(line, 4,);
+            (n, e,) = num(line, e + 1,);
+            e += 1;
+            n64 got; n64 err;
+            (got, err,) = wh3_encoder_emit_packet_into(enc, id, pkt, s,);
+            check(path, u"emit err", err, WH3_OK,);
+            check(path, u"emit len", got, n,);
+            sī starts(line[e:line.m - e], u"fnv:",) {
+                n64 want; n64 e2; (want, e2,) = hexnum(line, e + 4,);
+                n64 h = wh3t_fnv(pkt, n,);
+                checks% += 1;
+                sī h != want { print("FAIL {} pkt {} fnv\n", format_clear(path,), id,); failures% += 1; }
+            } nisī {
+                n64 i = 0;
+                n1 same = 1;
+                dum i < n { sī (n64)(pkt + (@n8)i)% != ((hexv(line[e + 2 * i]%,) << 4) | hexv(line[e + 2 * i + 1]%,)) { same = 0; } i += 1; }
+                checks% += 1;
+                sī same == 0 { print("FAIL {} pkt {} bytes\n", format_clear(path,), id,); failures% += 1; }
+            }
+            npk += 1;
+        }
+        sī starts(line, u"decode ",) {
+            n64 used = field_after(line, u"used=",);
+            n64 ip = 0;
+            dum ip < line.m && starts(line[ip:line.m - ip], u"ids=",) == 0 { ip += 1; }
+            ip += 4;
+            @Wh3_Decoder dec = campō_adlocā<Wh3_Decoder,>(1,).i;
+            check(path, u"decoder new", wh3_decoder_new(dec, desc, 0, dws, db,), WH3_OK,);
+            n64 cnt = 0;
+            n64 first = 0;
+            dum ip < line.m {
+                n64 id; (id, ip,) = num(line, ip,);
+                ip += 1;
+                n64 got; n64 err;
+                (got, err,) = wh3_encoder_emit_packet_into(enc, id, pkt, s,);
+                n64 st;
+                (st, err,) = wh3_decoder_push_packet(dec, id, pkt, got,);
+                cnt += 1;
+                sī err != WH3_OK { print("FAIL {} decode push err {} at {}\n", format_clear(path,), err, cnt,); failures% += 1; #dēsine; }
+                sī st == WH3_DECODED { first = cnt; #dēsine; }
+            }
+            check(path, u"decode used", first, used,);
+            sī first != 0 {
+                check(path, u"recover", wh3_decoder_recover_into(dec, rec, len,), WH3_OK,);
+                checks% += 1;
+                sī memoriane_eadem<n8,>([]n8.{ .i = rec; .m = len; }, []n8.{ .i = msg; .m = len; },) == 0 { print("FAIL {} recovered message differs\n", format_clear(path,),); failures% += 1; }
+            }
+            ndec += 1;
+        }
+    }
+    print("{}: K={} {} packets {} decodes\n", format_clear(path,), k, npk, ndec,);
+}
+
+prōcēdūra wh3v_main()
+{
+    [][]n8 a = cli_args();
+    ws_bytes% = 0x40000000;
+    @n8 raw = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, ws_bytes% + 64,).i;
+    ws_base% = raw + (@n8)((64 - ((n64)raw & 63)) & 63);
+    failures% = 0; checks% = 0;
+    dum n64 i = 0; i < a.m { run_file(a[i]%,); i += 1; }
+    sī failures% != 0 || checks% == 0 { print("FAIL wh3-vectors: {} of {} checks failed\n", failures%, checks%,); cli_exit(1,); }
+    print("PASS wh3-vectors: {} checks\n", checks%,);
+    cli_exit(0,);
+}
