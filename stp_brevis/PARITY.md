@@ -41,7 +41,7 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
   in `git log ff2a99b..7cdbde5` (Wirehair V3 and PQ FEC, risk model IK/PQ, loss
   anchor cap 7754530, pacing batches 0554cbe/9361d65, netwatch once per ms 2eda6c0,
   receive moderation b85a745/4e1fed8, startup retention e7d4f88..7abfb2d, PQ TU 448
-  8a40158, WHV3K001 77129d7, early ACK, ECN).
+  8a40158, WHV3K001 77129d7, early ACK, ECN). All of these have since been ported: see the table.
 - Import fixes: test ports moved into 42000-42999 (api_listen 421xx, pq_api 422xx,
   api_two_identities 42301, association_race 42411/2); build comments rewritten for
   stp_brevis/ as clb root; build.sh (always --ai), run_tests.sh; rust_peer/Cargo.toml
