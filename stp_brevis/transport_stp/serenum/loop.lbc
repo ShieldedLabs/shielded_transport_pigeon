@@ -146,7 +146,7 @@ prōcēdūra ns_shrink(@Net_Sleep s; n64 cap;)
 #vulgā Stp_Applications; #vulgā Stp_Rate_Limits;
 #vulgā Stp_Connection_Event; #vulgā Stp_Connection; #vulgā Stp_Serenum_Udp; #vulgā Stp_Association;
 #vulgā Stp_Connection_Tx; #vulgā Stp_Ipv6_Udp; #vulgā Sleep_Predicate; #vulgā Net_Sleep;
-#vulgā Stp_Connection_Stats; #vulgā Stp_Rx_Seq_Tracker; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Connection_Stats; #vulgā Stp_Rx_Seq_Tracker; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
 #vulgā Stp_Association; #vulgā Stp_Connection_CC; #vulgā Stp_CC_Result; #vulgā Stp_CC_Telemetry;
 #vulgā Stp_Noise; #vulgā Stp_Noise_Result; #vulgā Stp_Epoch_Bounds; #vulgā Stp_Packet_Crypto; #vulgā Stp_Receive_Sequences;
 #vulgā StpRecovery; #vulgā StpRecoverySent; #vulgā StpCongestionPolicy;
@@ -156,7 +156,7 @@ prōcēdūra ns_shrink(@Net_Sleep s; n64 cap;)
 #vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
 #vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
 #vulgā Stp_Send_Policy; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure; #vulgā Stp_Send_Frame;
-#vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config; #vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State;
+#vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config; #vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_Trace; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State;
 #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
 #vulgā Stp_Receive_Telemetry; #vulgā Stp_Receiver; #vulgā Stp_Receive_Budget; #vulgā Stp_Receive_Result;
 #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Ids;

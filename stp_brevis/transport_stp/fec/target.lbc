@@ -36,12 +36,20 @@
 // design: the design-loss model (Rust RiskSnapshot.design, set by the first
 // risk_rate, both handshakes). has_app: not backlogged (Rust s.app): the recent
 // send rate, the allowed rate and the tail of sent packets (root_send_rate).
+// Rust RiskTraceInfo: risk admission and design-loss traces (ConnectionStats.risk_trace).
+#vulgā plexus Stp_Risk_Trace {
+ n64 roots; n64 quiet_roots; n64 slow_roots; n64 dup_roots; n64 risk_sum_ppm; n64 ratio_sum_ppm; n64 p_eff_sum_ppm;
+ n64 proactive_sum; n64 tail_sum; n64 last_risk_ppm; n64 last_ratio_ppm; n64 last_p_eff_ppm; n64 last_proactive; n64 last_tail; n64 last_dup;
+ n64 risk_anchor_upps; n64 ratchet_upps; n64 ratchet_rises; n64 ratchet_resets; n64 ratchet_samples; n64 ratchet_limited_samples;
+ n64 probe_ns; n64 floor_ns; [7]n64 ratio_band_ns; n64 p_ppm_us; n64 last_p_rate_ppm; n64 last_p_queue_ppm; [6]n64 qd_band_ns;
+}
 #vulgā plexus Stp_Target_Risk_State {
  n64 rate; n64 anchor; n64 latest_rtt_ns; n64 min_rtt_ns; n64 qd_ref_ns; n64 mode;
  n64 smoothed_rtt_ns; n64 has_latch; n64 latch_ns; n64 has_event; n64 event_ns;
  Stp_Target_Rand_State random; n64 rand_guard_until_ns;
  n64 design; Stp_Risk_Ratchet ratchet; Stp_Risk_App_Evidence evidence;
  n64 has_app; n64 app_recent; n64 app_allowed; [17]f64 app_tail;
+ Stp_Risk_Trace trace; n64 acct_ns; // acct_ns: the last risk_rate (time accounting)
 }
 #vulgā plexus Stp_Target_Risk_Admission {
  f64 risk; f64 p_eff; f64 rate_over_anchor; f64 queue_delay_us; f64 qd_ref_us; n64 mode; f64 p_base; n64 slow;
@@ -121,6 +129,7 @@ prōcēdūra stp_target_expm1(f64 x; -> f64;) {
  s.design% = 0; s.ratchet.level% = 0; s.ratchet.quiet_since_ns% = 0; s.ratchet.has_run% = 0; s.ratchet.run_start_ns% = 0; s.ratchet.len% = 0;
  s.evidence.acc_hi% = 0; s.evidence.acc_lo% = 0; s.evidence.acc_span_ns% = 0; s.evidence.cur% = 0; s.evidence.prev% = 0; s.evidence.period_start_ns% = 0;
  s.has_app% = 0; s.app_recent% = 0; s.app_allowed% = 0; dum n64 i = 0; i < 17 { s.app_tail[i]% = 0.0; i += 1; }
+ memoriam_statue([]Stp_Risk_Trace.{.i=s.trace;.m=1;},0,); s.acct_ns% = 0;
 }
 // ---- Design loss and risk (Rust fec.rs target_validation, PROTOCOL.md "Design loss and risk") ----
 #vulgā prōcēdūra stp_phi_pq(-> f64;) { #refer 0.15; }
@@ -276,24 +285,50 @@ prōcēdūra stp_target_ramp(f64 x; f64 lo; f64 hi; -> f64;) { #refer stp_math_c
  s.rate% = rate; s.anchor% = anchor; s.mode% = mode; s.smoothed_rtt_ns% = smoothed_rtt_ns;
  s.design% = 1; stp_risk_ratchet_start(s.ratchet, now,);
  s.has_app% = has_app; sī has_app { s.app_recent% = rate; s.app_allowed% = app_allowed; dum n64 i = 0; i < 17 { s.app_tail[i]% = app_tail[i]%; i += 1; } }
+ s.trace.risk_anchor_upps% = stp_target_risk_anchor(s,); s.trace.ratchet_upps% = s.ratchet.level%;
  stp_target_update_latch(s, c, now,);
+ stp_target_trace_time(s, now,);
+}
+// Rust risk_rate time accounting: send-pass time at the floor vs probing, by design-loss band
+// and by qd / qd_ref band (gaps capped at 100 ms), the p integral and the latest p_rate, p_queue.
+prōcēdūra stp_target_trace_time(@Stp_Target_Risk_State s; n64 now;) {
+ n64 dt = 0; sī s.acct_ns% != 0 { dt = stp_math_min(stp_math_sub(now, s.acct_ns%,), 100000000,); }
+ s.acct_ns% = now;
+ f64 p; f64 p_rate; f64 p_queue; (p, p_rate, p_queue,) = stp_target_pq_p_at(s, s.rate%, stp_target_risk_anchor(s,),);
+ sī p > stp_p_floor_pq() { s.trace.probe_ns% += dt; } nisī { s.trace.floor_ns% += dt; }
+ n64 band = 6;
+ sī p <= stp_p_floor_pq() { band = 0; } aliter sī p <= 0.02 { band = 1; } aliter sī p <= 0.05 { band = 2; }
+ aliter sī p <= 0.10 { band = 3; } aliter sī p <= 0.125 { band = 4; } aliter sī p <= stp_phi_pq() - 0.000000001 { band = 5; }
+ s.trace.ratio_band_ns[band]% += dt;
+ s.trace.p_ppm_us% += stp_math_u64(p * 1000000.0,) * (dt / 1000);
+ n64 qb = 5;
+ sī s.qd_ref_ns% != 0 {
+  f64 x = (f64)stp_math_sub(s.latest_rtt_ns%, s.min_rtt_ns%,) / (f64)s.qd_ref_ns%;
+  qb = 4; sī x < 0.25 { qb = 0; } aliter sī x < 0.5 { qb = 1; } aliter sī x < 0.75 { qb = 2; } aliter sī x < 1.0 { qb = 3; }
+ }
+ s.trace.qd_band_ns[qb]% += dt;
+ s.trace.last_p_rate_ppm% = stp_math_u64(p_rate * 1000000.0,); s.trace.last_p_queue_ppm% = stp_math_u64(p_queue * 1000000.0,);
 }
 // A delivery sample of span_ns at rate; limited: the window was not backlogged (Rust risk_delivery).
 #vulgā prōcēdūra stp_target_risk_delivery(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; n64 span_ns; n64 rate; n64 limited;) {
  sī s.design% == 0 { #refer; }
  stp_risk_evidence_sample(s.evidence, now, span_ns, rate, s.smoothed_rtt_ns%,);
- stp_risk_ratchet_sample(s.ratchet, now, span_ns, rate, limited, s.smoothed_rtt_ns%,);
+ sī stp_risk_ratchet_sample(s.ratchet, now, span_ns, rate, limited, s.smoothed_rtt_ns%,) { s.trace.ratchet_rises% += 1; }
+ s.trace.ratchet_samples% += 1; s.trace.ratchet_limited_samples% += limited != 0;
+ s.trace.ratchet_upps% = s.ratchet.level%; s.trace.risk_anchor_upps% = stp_target_risk_anchor(s,);
  stp_target_update_latch(s, c, now,);
 }
 // An accepted congestion event at the post-event anchor (Rust risk_event).
 #vulgā prōcēdūra stp_target_risk_event(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; n64 anchor;) {
  sī s.design% == 0 { #refer; }
  stp_risk_ratchet_congestion(s.ratchet, now, anchor,); stp_risk_evidence_clear(s.evidence, now,);
+ s.trace.ratchet_resets% += 1; s.trace.ratchet_upps% = s.ratchet.level%;
  stp_target_update_latch(s, c, now,);
 }
 // The rate unit changed with the packet charge old -> new (Rust risk_rescale).
 #vulgā prōcēdūra stp_target_risk_rescale(@Stp_Target_Risk_State s; n64 old; n64 new;) {
  stp_risk_ratchet_rescale(s.ratchet, old, new,); stp_risk_evidence_rescale(s.evidence, old, new,);
+ s.trace.ratchet_upps% = s.ratchet.level%;
 }
 #vulgā prōcēdūra stp_target_risk_rtt(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; n64 sample_ns; n64 min_rtt_ns;) {
  s.latest_rtt_ns% = sample_ns; s.min_rtt_ns% = min_rtt_ns; stp_target_update_latch(s, c, now,);
@@ -368,6 +403,21 @@ prōcēdūra stp_target_decision_risk(@Stp_Target_Risk_State s; @Stp_Target_Risk
  sī c.risk.enabled% == 0 { #refer 0; }
  #refer stp_target_duplicate_at_risk(1, stp_target_decision_risk(s, c.risk, c.risk.step% != 0,),);
 }
+// Rust trace_root: the risk admission of a new logical root.
+#vulgā prōcēdūra stp_target_trace_root(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; @Stp_Target_Risk_Admission a;) {
+ stp_target_update_latch(s, c, now,);
+ n64 dup = 0; sī c.risk.enabled% { dup = stp_target_duplicate_at_risk(1, stp_target_decision_risk(s, c.risk, c.risk.step% != 0,),); }
+ @Stp_Risk_Trace t = s.trace;
+ t.roots% += 1;
+ t.last_risk_ppm% = stp_target_round_u64(a.risk% * 1000000.0,); t.last_ratio_ppm% = stp_target_round_u64(a.rate_over_anchor% * 1000000.0,);
+ t.last_p_eff_ppm% = stp_target_round_u64(a.p_eff% * 1000000.0,);
+ t.last_proactive% = 0; t.last_tail% = 0; t.last_dup% = dup;
+ t.risk_sum_ppm% += t.last_risk_ppm%; t.ratio_sum_ppm% += t.last_ratio_ppm%; t.p_eff_sum_ppm% += t.last_p_eff_ppm%;
+ t.dup_roots% += dup; t.quiet_roots% += s.rate% == 0; t.slow_roots% += a.slow% != 0;
+}
+// Rust trace_proactive / trace_tail: repairs planned at a unit's first admission, a root's tail reserve.
+#vulgā prōcēdūra stp_target_trace_proactive(@Stp_Target_Risk_State s; n64 proactive;) { s.trace.last_proactive% += proactive; s.trace.proactive_sum% += proactive; }
+#vulgā prōcēdūra stp_target_trace_tail(@Stp_Target_Risk_State s; n64 added;) { s.trace.last_tail% += added; s.trace.tail_sum% += added; }
 #vulgā prōcēdūra stp_target_draw(n64 sequence; -> n64;) {
  n64 z = STP_TARGET_MIX_SEED + sequence * 0x9e3779b97f4a7c15;
  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9; z = (z ^ (z >> 27)) * 0x94d049bb133111eb; #refer z ^ (z >> 31);

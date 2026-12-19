@@ -29,7 +29,7 @@
 #invocā "fec/recovery.lbc"
 #invocā "fec/math.lbc"
 #invocā "statistics.lbc"
-#vulgā Stp_Connection_Stats; #vulgā Stp_Rx_Seq_Tracker; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Connection_Stats; #vulgā Stp_Rx_Seq_Tracker; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
 #vulgā Stp_Association; #vulgā Stp_Connection_CC; #vulgā Stp_CC_Result; #vulgā Stp_CC_Telemetry;
 #vulgā Stp_Noise; #vulgā Stp_Noise_Result; #vulgā Stp_Epoch_Bounds; #vulgā Stp_Packet_Crypto; #vulgā Stp_Receive_Sequences;
 #vulgā StpRecovery; #vulgā StpRecoverySent; #vulgā StpCongestionPolicy;
@@ -39,7 +39,7 @@
 #vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
 #vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
 #vulgā Stp_Send_Policy; #vulgā Stp_Pq_Split; #vulgā Stp_Send_Piece_Ledger; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure; #vulgā Stp_Send_Frame;
-#vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config; #vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State;
+#vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config; #vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_Trace; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State;
 #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
 #vulgā Stp_Receive_Telemetry; #vulgā Stp_Receiver; #vulgā Stp_Receive_Budget; #vulgā Stp_Receive_Result;
 #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Ids;
@@ -130,8 +130,15 @@
    dum n64 qi=0; qi<c.send.count% {
       @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,);
       stp_slipstream_info_merge(out.slipstream,q.slipstream_info,); stp_event_repair_info_merge(out.event_repair,q.event_info,); stp_budget_base_info_merge(out.budget_base,q.budget_info,);
-      out.category_bonus_messages%+=q.category_bonus_messages%; out.category_bonus_repairs%+=q.category_bonus_repairs%; qi+=1;
+      out.category_bonus_messages%+=q.category_bonus_messages%; out.category_bonus_repairs%+=q.category_bonus_repairs%;
+      out.startup_retain.stalled%|=q.sr_stalls%!=0; out.startup_retain.fec_units%+=q.sr_fec_units%; out.startup_retain.plain_messages%+=q.sr_plain_messages%;
+      out.startup_retain.topup_rounds%+=q.sr_topups%; out.startup_retain.plain_resends%+=q.sr_plain_resends%;
+      out.startup_retain.released_unconfirmed%+=q.sr_released_unconfirmed%; out.startup_retain.unretained%+=q.sr_unretained%; qi+=1;
    }
+   // Rust startup_retain_info, risk_trace and the PQ piece-train counters.
+   out.startup_retain.timed_out%=c.sr_timed_out%; out.startup_retain.stall_ns%=c.sr_stall_ns%; out.startup_retain.peak_bytes%=c.sr_peak_bytes%;
+   sī c.primary%!=0 { out.risk_trace%=c.primary%.risk.trace%; }
+   out.pq_piece_trains%=c.send.piece_trains_sent%; out.pq_piece_trains_abandoned%=c.send.piece_trains_abandoned%;
    out.event_repair.accepted_dropped%+=c.cc.accepted_dropped%; out.event_repair.missing_anchor%+=c.cc.accepted_missing_anchor%;
    sī c.primary%!=0 { (out.rand_bg_packets%,out.rand_bg_lost%,out.rand_p_ppm%,out.rand_p_base_ppm%,)=stp_target_rand_counters(c.primary%.risk,c.primary%.cfg,); }
    sī c.fec_active% { out.fec_loss_estimate%=c.fec.p%; out.fec_last_loss_sample%=c.fec.tracker.last_sample%; }

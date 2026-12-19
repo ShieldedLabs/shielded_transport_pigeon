@@ -11,6 +11,7 @@ variābilis Stp_Risk_App_Evidence evidence;
 variābilis Stp_Target_Risk_State risk;
 variābilis Stp_Target_Config cfg;
 variābilis [17]f64 tail;
+variābilis Stp_Target_Risk_Admission adm;
 prōcēdūra RTT(-> n64;) { #refer 1000000; }
 prōcēdūra T0(-> n64;) { #refer 1000000000; }
 prōcēdūra PPS(-> n64;) { #refer 1000000; }
@@ -108,9 +109,24 @@ prōcēdūra pq_p_tests() {
   i += 1;
  }
 }
+// Rust RiskTraceInfo: risk_rate time accounting (100 ms cap) and the per-root trace.
+prōcēdūra trace_tests() {
+ stp_target_risk_init(risk,);
+ stp_target_risk_rate(risk, cfg, T0(), 12500, 10000, 0, SRTT(), 0, 0, tail,);
+ check(risk.trace.probe_ns% == 0 && risk.trace.floor_ns% == 0, "trace: first pass only anchors the clock",);
+ stp_target_risk_rate(risk, cfg, T0() + 50000000, 12500, 10000, 0, SRTT(), 0, 0, tail,);
+ check(risk.trace.probe_ns% == 50000000 && risk.trace.ratio_band_ns[6]% == 50000000, "trace: probing at p = 15%",);
+ stp_target_risk_rate(risk, cfg, T0() + 400000000, 7000, 10000, 0, SRTT(), 0, 0, tail,);
+ check(risk.trace.floor_ns% == 100000000 && risk.trace.ratio_band_ns[0]% == 100000000, "trace: floor time, gap capped at 100 ms",);
+ check(risk.trace.qd_band_ns[5]% == 150000000 && risk.trace.risk_anchor_upps% == 10000, "trace: no qd_ref band, anchor",);
+ check(risk.trace.p_ppm_us% == 150000 * 50000 + 10000 * 100000, "trace: p integral",);
+ @Stp_Target_Risk_Admission a = adm; stp_target_risk_admission(risk, cfg, T0() + 400000000, 10, a,);
+ stp_target_trace_root(risk, cfg, T0() + 400000000, a,); stp_target_trace_proactive(risk, 3,); stp_target_trace_tail(risk, 2,);
+ check(risk.trace.roots% == 1 && risk.trace.last_proactive% == 3 && risk.trace.tail_sum% == 2 && risk.trace.risk_sum_ppm% == risk.trace.last_risk_ppm% && risk.trace.quiet_roots% == 0, "trace: root",);
+}
 prōcēdūra risk_design_test_main()
 {
  stp_target_config_init(cfg, 0, 0, 0, 0, 0,);
- ratchet_tests(); root_send_rate_tests(); evidence_tests(); pq_p_tests();
+ ratchet_tests(); root_send_rate_tests(); evidence_tests(); pq_p_tests(); trace_tests();
  print("ok risk_design_test\n",);
 }

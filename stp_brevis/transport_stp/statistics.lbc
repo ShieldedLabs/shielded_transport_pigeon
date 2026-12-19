@@ -4,6 +4,13 @@
 // This is a snapshot schema, not a substitute for instrumenting its producers.
 #invocā "wire.lbc"
 #invocā "fec/math.lbc"
+#invocā "fec/target.lbc"
+#vulgā Stp_Risk_Trace;
+// Rust StartupRetainInfo (ConnectionStats.startup_retain).
+#vulgā plexus Stp_Startup_Retain_Info {
+   n64 stalled; n64 timed_out; n64 stall_ns; n64 fec_units; n64 plain_messages; n64 topup_rounds;
+   n64 plain_resends; n64 released_unconfirmed; n64 unretained; n64 peak_bytes;
+}
 #vulgā plexus Stp_Slipstream_Info {
    n64 heads_evaluated; n64 heads_eligible; n64 ineligible_short; n64 ineligible_long; n64 ineligible_other;
    n64 follower_starts_tiny_whole_or_packed; n64 follower_starts_ordinary_fec; n64 follower_starts_segmented_giant;
@@ -64,6 +71,9 @@
    // cc_local_service_entries/excluded_ns/late/work above.
    n64 network_maintenance_exempt_bytes; n64 startup_rtt_ns; n64 startup_active_time_ns;
    n64 packets_acked; n64 cc_local_service_reasons;
+   // Rust startup_retain, risk_trace (RiskTraceInfo) and the PQ piece-train counters.
+   Stp_Startup_Retain_Info startup_retain; Stp_Risk_Trace risk_trace;
+   n64 pq_piece_trains; n64 pq_piece_trains_abandoned;
 }
 #vulgā prōcēdūra stp_connection_stats_clear(@Stp_Connection_Stats s;) { memoriam_statue([]Stp_Connection_Stats.{.i=s;.m=1;},0,); }
 // Merge checked counters exactly: saturation sets the sticky overflow marker.

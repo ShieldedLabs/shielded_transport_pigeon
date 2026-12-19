@@ -2,7 +2,7 @@
 // once; native retry must reuse them without calling packet again for that seq.
 #invocā "queue.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
 #invocā "framing.lbc"
 #invocā "repair.lbc"
 #invocā "planner.lbc"
@@ -27,7 +27,7 @@
 #vulgā Stp_Send_Frame; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure;
 #vulgā Stp_Wh_Codec; #vulgā Stp_Frame; #vulgā Stp_Pq_Split;
 #vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config;
-#vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
+#vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_Trace; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
 #vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
 // Endpoint-owner-only bounded TX workspace pool. A lease spans one entire
 // incremental solve/symbol operation, never a tick. No locks or allocation.

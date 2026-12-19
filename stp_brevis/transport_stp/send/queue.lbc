@@ -3,7 +3,7 @@
 #invocā "../wire.lbc"
 #invocā "../fec_pq.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
 #invocā "../../fulcra/stp_atomic.lbc"
 #invocā "../../fulcra/stp_wait.lbc"
 #vulgā Stp_Send_Ids;
@@ -63,7 +63,7 @@
    n64 sr_messages; n64 sr_unretained; n64 sr_topups; n64 sr_released_unconfirmed; n64 sr_stalls;
    // Plain retention: sources tracked, resends queued, the pending frame is a resend
    // of (index + 1), the last accepted plain frame's source (index + 1) and kind.
-   n64 plain_live; n64 plain_track; n64 plain_resend_count; n64 pending_resend; n64 last_plain; n64 last_plain_kind; n64 last_resend; n64 sr_plain_messages;
+   n64 plain_live; n64 plain_track; n64 plain_resend_count; n64 pending_resend; n64 last_plain; n64 last_plain_kind; n64 last_resend; n64 sr_plain_messages; n64 sr_plain_resends; n64 sr_fec_units;
 }
 // All arrays/ids live until queue teardown. Immutable source bytes stay live until take_released.
 // Zero-init ids once per connection; share ids between queues only under caller serialization.
@@ -86,7 +86,7 @@
    memoriam_statue([]Stp_Slipstream_Info.{.i=q.slipstream_info;.m=1;},0,); memoriam_statue([]Stp_Event_Repair_Info.{.i=q.event_info;.m=1;},0,); memoriam_statue([]Stp_Budget_Base_Info.{.i=q.budget_info;.m=1;},0,);
    q.category_bonus_messages% = 0; q.category_bonus_repairs% = 0; q.budget_enabled% = 0; q.budget_have_root% = 0; q.budget_root% = 0;
    q.stats_pending% = 0; q.stats_seq% = 0; q.stats_sources% = 0; q.stats_repairs% = 0; q.stats_budget_sources% = 0; q.stats_budget_repairs% = 0;
-   q.plain_live% = 0; q.plain_track% = 0; q.last_resend% = 0; q.plain_resend_count% = 0; q.pending_resend% = 0; q.last_plain% = 0; q.last_plain_kind% = 0; q.sr_plain_messages% = 0;
+   q.plain_live% = 0; q.plain_track% = 0; q.last_resend% = 0; q.plain_resend_count% = 0; q.pending_resend% = 0; q.last_plain% = 0; q.last_plain_kind% = 0; q.sr_plain_messages% = 0; q.sr_plain_resends% = 0; q.sr_fec_units% = 0;
    q.sr_retain% = 0; q.sr_blocked% = 0; q.sr_window% = 0; q.sr_unseen_floor% = 0; q.sr_messages% = 0; q.sr_unretained% = 0; q.sr_topups% = 0; q.sr_released_unconfirmed% = 0; q.sr_stalls% = 0;
    sī precleared==0 { dum n64 i = 0; i < unit_count {
       @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(units, i,); u.state% = 0; u.codec_stamp% = 0; u.pool_next% = i + 1; u.pool_prev% = unit_count; i += 1;
@@ -665,7 +665,7 @@ prōcēdūra stp_send_plan_pq(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload
    q.last_plain% = 0; q.last_resend% = 0;
    sī q.pending% && q.pending_resend% {
       n64 index = q.pending_resend% - 1; @Stp_Send_Source r = stp_send_at<Stp_Send_Source,>(q.sources%, index,);
-      q.packet_class% = r.class%; q.packet_has_class% = 1; r.plain_resends% += 1; r.plain_queued% = 0; q.plain_resend_count% -= 1;
+      q.packet_class% = r.class%; q.packet_has_class% = 1; r.plain_resends% += 1; r.plain_queued% = 0; q.plain_resend_count% -= 1; q.sr_plain_resends% += 1;
       q.last_plain% = index + 1; q.last_plain_kind% = 2; q.last_resend% = index + 1;
       q.packet_bytes% += 3 + q.pending_len%; q.pending% = 0; q.pending_resend% = 0; #refer 1;
    }
