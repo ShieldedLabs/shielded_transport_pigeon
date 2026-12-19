@@ -699,6 +699,8 @@ prōcēdūra stp_connection_receive_resume(@Stp_Connection c; n64 now;)
       sī result.delivery_has% {
          // Design-loss risk anchor ratchet and app-limited evidence (PROTOCOL.md, "Design loss and risk").
          n64 limited=c.risk_window_limited%; c.risk_window_limited%=0;
+         // Startup exits need backlogged evidence: the window just closed was not limited (Rust DeliveryGrowth.backlogged).
+         c.cc.delivery_backlogged%=(n64)(limited==0);
          sī active==0 || c.cc.app_limited% || c.cc.in_outage% { c.risk_window_limited%=1; }
          stp_target_risk_delivery(c.primary%.risk,c.primary%.cfg,now,result.delivery_span_ns%,result.delivery_rate%,limited,);
       }
