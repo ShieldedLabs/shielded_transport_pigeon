@@ -40,6 +40,7 @@ prius PQ_COPY_GAP = 10000000;
 prius PQ_MAX_LATE = 10000000;
 prius PQ_CH_RETRY = 1000000000;
 prius PQ_KF_FAIL = 1000000000;
+prius PQ_KF_RESEND = 200000000;
 prius PQ_REASM_LIFE = 5000000000;
 prius PQ_HS_PER_SEC = 256;
 prius PQ_KF_IP_RATE = 65536;
@@ -845,10 +846,13 @@ prōcēdūra pq_respond(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Pq_Rx x; n64 now
       }
       sī t.state% == 1 {
          @Stp_Connection c = pq_tx_connection(e, t, now,);
-         sī t.kf_sent% == 0 {
+         // The key fetch request goes out again every PQ_KF_RESEND while no reply
+         // fragment has arrived: a lost request, or one the responder dropped by
+         // its per-IP key fetch rate limit, would otherwise fail the connect.
+         sī t.kf_sent% == 0 || (t.kf_mask% == 0 && now >= t.kf_sent% + PQ_KF_RESEND) {
             pq_zero(d, STP_PQ_DGRAM,); stp_store_le(d, 6, STP_MAGIC1_PQ + 60,); stp_copy(d + (@n8)6, (@n8)t.remote_id, 32,);
             sī send(ctx, d, STP_PQ_DGRAM, (@n8)t.ip, t.port%, (@n8)0,) { q.sent% = q.sent% + 1; }
-            t.kf_sent% = 1;
+            t.kf_sent% = now | 1;
          }
          sī t.kf_mask% == PQ_ALL_KF {
             @Stp_Pq_Peer peer = campō_adlocā<Stp_Pq_Peer,>(1,).i;
@@ -857,7 +861,10 @@ prōcēdūra pq_respond(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Pq_Rx x; n64 now
                sī pq_start_flight(q, e, t, peer, c.association.applications, now, entropy,) == 0 { pq_tx_fail(e, t, c, now, 7,); }
             } nisī { pq_tx_fail(e, t, c, now, 7,); }
          } aliter sī now >= t.kf_fail% { pq_tx_fail(e, t, c, now, 2,); }
-         nisī { sī t.kf_fail% < next { next = t.kf_fail%; } }
+         nisī {
+            sī t.kf_fail% < next { next = t.kf_fail%; }
+            sī t.kf_mask% == 0 && t.kf_sent% + PQ_KF_RESEND < next { next = t.kf_sent% + PQ_KF_RESEND; }
+         }
       }
       sī t.state% == 2 {
          @Stp_Connection c = pq_tx_connection(e, t, now,);

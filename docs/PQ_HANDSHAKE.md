@@ -215,7 +215,8 @@ appears in bytes 0..6 (`sp` = the sender's 2-byte `sender_prefix`):
 **Which messages are copied.** KeyFetchResponse, ClientHello and ServerHello
 (messages 2, 3 and 4) are sent in three copies at 20 / 0.8 / 0.08 Mbit/s,
 with a 10 ms idle gap before copies 2 and 3.
-KeyFetchRequest and the first client message (1 and 5) are sent once.
+The first client message (5) is sent once; KeyFetchRequest (1) is resent every
+200 ms until a response fragment arrives.
 
 | Datagram (448 B unless noted) | Range | Contents |
 |---|---|---|
@@ -458,7 +459,9 @@ KeyFetchResponse   fragment i = sender_prefix[2] ‖ ff ff ff ‖ (0x40+i) ‖ s
   and the blob length is fixed by `magic1`, so no count, length or nonce field
   is needed. A forged fragment cannot be accepted, only make the hash check
   fail, which an attacker able to forge could achieve by dropping packets.
-- The client sends the KeyFetchRequest **once**. The server answers it with the
+- The client sends the KeyFetchRequest, and resends it every 200 ms while no
+  response fragment has arrived (the deadline stays measured from the first
+  request). The server answers each request it does not rate-limit with the
   KeyFetchResponse in three whole copies at 20 / 0.8 / 0.08 Mbit/s with 10 ms
   gaps: copy 1 done at 1.4 ms, copy 2 at 47 ms, copy 3 at 416 ms. Without acknowledgements the server
   always sends all three copies (24 datagrams, 10752 B). The client merges

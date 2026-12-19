@@ -621,8 +621,11 @@ in bytes 0..32 with bytes 32..64 zero (Noise IK fills all 64 with BLAKE2b).
 An initiator needs the responder's blob; KeyFetch retrieves it in plaintext from
 the responder. The data is public and self-authenticating against `id`.
 
-- The client sends one KeyFetchRequest, **once**; it is never retransmitted
-  within a fetch.
+- The client sends a KeyFetchRequest and resends the same request every
+  **200 ms** while no response fragment has arrived (a lost request, or one the
+  server dropped by its per-IP KeyFetch rate limit, would otherwise fail the
+  fetch). It stops resending at the first fragment. The resends do not move the
+  fetch deadline below, which is measured from the first request.
 - A server answers only for `id`s of its own pqIK3 identities. Unknown `id`,
   malformed requests and requests refused by local rate limits get no reply.
   It sends the KeyFetchResponse in **three whole copies** (below), 24 datagrams,
@@ -654,8 +657,9 @@ KeyFetchResponse, ClientHello and ServerHello (messages 2-4) are each sent as
 last datagram slot of the previous copy ends (an idle gap, so a shallow
 bottleneck queue drains and a short outage hits fewer copies of one index).
 Copy 2 at 0.8 Mbit/s plus 28 bytes of IP/UDP header per datagram stays under a
-1 Mbit/s bottleneck. KeyFetchRequest and the first client message
-(messages 1 and 5) are sent once. Retransmissions are byte-identical. This
+1 Mbit/s bottleneck. The first client message (message 5) is sent once;
+KeyFetchRequest (message 1) is resent every 200 ms until a response fragment
+arrives (KeyFetch, above). Retransmissions are byte-identical. This
 implementation rebases a schedule that falls more than 10 ms behind instead of
 bursting (local).
 

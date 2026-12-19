@@ -118,6 +118,9 @@ prōcēdūra ctx_create(@n8 memory; @Stp_Context_Config c; -> @STPCtx;)
    adfirmā(stp_context_setup(st.context,memory,c,0,0,),);
    #refer s;
 }
+// Bytes of STP memory a context with config c takes for its tables (after
+// stp_context_config_default), not counting codec slots, messages or pqIK3. 0: invalid c.
+#vulgā prōcēdūra stp_context_bytes(@Stp_Context_Config c; -> n64;) { #refer stp_context_required_bytes(c,1,); }
 
 #sī (TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT)
 // Opens and owns the UDP socket: c.linux_ip (zero: :: dual-stack), c.linux_port (0: ephemeral).
@@ -139,6 +142,9 @@ prōcēdūra ctx_create(@n8 memory; @Stp_Context_Config c; -> @STPCtx;)
 // Sleep until input, the context's next deadline, or 'until', whichever is first.
 #vulgā prōcēdūra stp_linux_pump_wait(@STPCtx s; n64 until;)
 { @Ctx_State st=ctx_state(s,); adfirmā(stp_linux_frame_wait(st.frame,until,)>=0,); }
+// As stp_linux_pump_wait, also waking when the owner's own descriptor fd is readable.
+#vulgā prōcēdūra stp_linux_pump_wait_fd(@STPCtx s; n64 until; s64 fd;)
+{ @Ctx_State st=ctx_state(s,); adfirmā(stp_linux_frame_wait_fd(st.frame,until,fd,)>=0,); }
 prōcēdūra ctx_close(@Ctx_State st; -> n1;) { #refer stp_linux_frame_close(st.frame,); }
 prōcēdūra ctx_closed(@Ctx_State st; -> n1;) { #refer st.frame.state%==0; }
 prōcēdūra ctx_free_platform(@Ctx_State st;) {}
@@ -214,6 +220,11 @@ prōcēdūra ctx_free_platform(@Ctx_State st;) { adfirmā(stp_memory_free(st.mem
 // Enable pqIK3 (STP_MAGIC1_PQ identities and addresses) with room for
 // 'handshakes' concurrent responder and client handshakes (about 60 KB each),
 // taken from the context's memory. Call before the first pump call. 0: no memory.
+// A responder slot stays taken until the initiator's first packet or a 15 s
+// timeout, so a server should not use a small count: clients that connect and
+// leave would hold every slot. STP_PQ_HANDSHAKES_DEFAULT (128, about 7.5 MB) is
+// the count to use unless the program has a reason for another.
+#vulgā prius STP_PQ_HANDSHAKES_DEFAULT = 128;
 #vulgā prōcēdūra stp_enable_pq(@STPCtx s; n64 handshakes; -> n1;)
 {
    @Ctx_State st=ctx_state(s,); @Stp_Endpoint e=ctx_endpoint(s,);
@@ -243,6 +254,11 @@ prōcēdūra ctx_free_platform(@Ctx_State st;) { adfirmā(stp_memory_free(st.mem
 // The outcome arrives as event kind 1 (connected) or 4 (connect failed).
 #vulgā prōcēdūra stp_try_connect(@STPCtx s; @Stp_Endpoint_Identity from; @Stp_Endpoint_Address remote; -> n1;)
 { adfirmā(remote!=0 && ctx_valid_identity(from,),); #refer stp_endpoint_try_connect(ctx_endpoint(s,),from,remote,); }
+// Close the association named by its peer key and the 64-byte handshake_hash of its
+// Connected event (both as the events carry them), freeing its peer slot now instead
+// of at its timeout. 0: the control ring is full (retry). A Disconnected event follows.
+#vulgā prōcēdūra stp_try_disconnect(@STPCtx s; @Stp_Endpoint_Key key; @n8 hash64; -> n1;)
+{ adfirmā(key!=0 && hash64!=0,); #refer stp_endpoint_try_disconnect(ctx_endpoint(s,),key,hash64,); }
 
 // A buffer in STP memory for stp_send_message, released with stp_free.
 #vulgā prōcēdūra stp_try_alloc(@STPCtx s; n64 bytes; -> []n8; n1;)

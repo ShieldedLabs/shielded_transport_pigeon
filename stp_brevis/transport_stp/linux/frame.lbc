@@ -227,6 +227,10 @@ prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
 // ingest+epoch before another wait. Port admission racing eventfd reset is then
 // observed by next_wakeup even if its coalesced notification was suppressed.
 #vulgā prōcēdūra stp_linux_frame_wait(@Stp_Linux_Frame loop; n64 until; -> s64;)
+{ #refer stp_linux_frame_wait_fd(loop,until,-1,); }
+// As stp_linux_frame_wait, also waking when extra (an owner's own socket, < 0: none)
+// is readable; the caller reads it. An interrupted wait (EINTR) returns 0.
+#vulgā prōcēdūra stp_linux_frame_wait_fd(@Stp_Linux_Frame loop; n64 until; s64 extra; -> s64;)
 {
    sī loop.state%==0 || loop.error% { #refer -1; }
    @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; @Stp_Endpoint e=(@Stp_Endpoint)state.pump.endpoint%;
@@ -237,10 +241,13 @@ prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
    n64 hold=frame_rx_hold(state,now,); sī hold && (events&1) { sī now+hold<wake { wake=now+hold; } events&=(-1^1); }
    // Linux pollfd {i32 fd,i16 events,i16 revents}; conditional POLLOUT comes
    // from the same advisory state used by multi-fd UI owners.
-   []n64 fds=campō_adlocā<n64,>(2,); fds[0]%=((n64)loop.socket% & 0xffff_ffff) | (events<<32);
+   []n64 fds=campō_adlocā<n64,>(3,); fds[0]%=((n64)loop.socket% & 0xffff_ffff) | (events<<32);
    fds[1]%=((n64)e.port%.wake.fd% & 0xffff_ffff) | ((n64)1<<32);
+   fds[2]%=((n64)extra & 0xffff_ffff) | ((n64)1<<32);
+   n64 count=2; sī extra>=0 { count=3; }
    []n64 ts=campō_adlocā<n64,>(2,); n64 timeout=wake-now; ts[0]%=timeout/1000000000; ts[1]%=timeout-ts[0]%*1000000000;
-   s64 result=stp_linux_call(271,(n64)fds.i,2,(n64)ts.i,0,0,0,);
+   s64 result=stp_linux_call(271,(n64)fds.i,count,(n64)ts.i,0,0,0,);
+   sī result == -4 { result=0; }
    sī (fds[1]%>>48) & 1 { @n64 count=campō_adlocā<n64,>(1,).i; stp_linux_call(0,(n64)e.port%.wake.fd%,(n64)count,8,0,0,0,); }
    stp_atomic_swap(e.port%.wake.pending,0,);
    sī result>=0 { stp_endpoint_owner_waited(e,now,due,stp_linux_now(),); }
