@@ -201,3 +201,15 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
   Tests: tests/startup_retain_test.8 ok; 18/18 unit ok; IK interop @5% seeds 1,3,7,13 x3 pairings PASS + loss 0 both dirs PASS; earlier seed sweep 1-12 PASS (1 drain-race fail, re-runs PASS).
   Gaps vs Rust: fec-off pack_plain path not retained; per-queue Eight retain() still evicts oldest sealed unit (Rust forgets the new one on quota) - check later; no separate STARTUP_SWEEP timer (cap_due covers plain units).
 - PQ interop (STP_PQ=1) fails for messages >=1000 B even at loss 0 and at HEAD before retention: pre-existing, Rust 11 PQ uses WH3 fec_pq -> phase 2b.
+- Retention follow-ups: Rust retain_fec has NO quota at retain time; quota/lease only at p4_seal_retained (sealed units: acquire, else forget Quota). Eight retain() checks quota for every unit and evicts oldest sealed. Pre-existing divergence (Rust 7.0.0 too) - fix later.
+- 9361d65: docs/comments only (nothing to port).
+- rxmod (b85a745 + 4e1fed8): RxModeration{epoch_start,count,gap,busy,last_rx,rtt,prev_rtt}; EPOCH 1ms, BUSY_EPOCHS 2, BATCH 32, MIN=PACE_QUANTUM_MIN_NS, MAX=PACE_QUANTUM_NS, STEADY_GAP 500us, RTT_DIV 8.
+  roll(now): span<EPOCH return; prev_rtt=rtt,rtt=None; steady=span<2*EPOCH&&count>0; gap=steady?span/count:MAX; busy=steady&&gap<=STEADY?busy+1:0; count=0; epoch_start=now.
+  drained(now,n): n==0 ret; roll; count+=n; last_rx=now.  path(min_rtt): rtt=min (MAX ignored).
+  hold_ns(now,cap): roll; busy<2 || now-last_rx>=STEADY -> 0; rtt=min(rtt,prev) or MAX; cap=min(cap,MAX,rtt/8); cap<MIN -> 0; clamp(gap*32, MIN, cap).
+  Pump: rx_hold_cap=MAX, per connected conn path(target_min_rtt); active-retry ACK-only branch: rx_hold_cap=min(pace_quantum); hold=min(hold, deadline-now); wait ignores the socket (fd -1) for hold if >0; drained(now, receive_round) after each receive phase.
+  needs_active_retry split: active_sending (no ack part) decides 500us include; ACK-only = due at ack timer.
+  Eight drivers: package.8 stp_pump_ingest/epoch/wait (echo peer, browser; wait = stp_network_wake_wait(socket) until next_wakeup) and linux/loop.8 (endpoint loop; active retry = blind stp_linux_sleep_for 500us = old pre-0554cbe Rust!).
+  Eight frame pump: per-conn service_deadline (connection.8 ~2171 service_active_retry only for data -> ACK-only no poll already). rxmod plan: RxModeration in Stp_Ctx (package.8); drained after stp_pump_ingest (taken); stp_pump_wait computes cap=min pace quantum (stp_connection_pace_quantum_ns) over active peers + path(c.cc.min_rtt_ns) and waits socket -1 for hold. package.8 stp_pump_wait ~1038, ingest ~969.
+- rxmod DONE (uncommitted->commit next): stp/pump/rx_moderation.8 (+tests/rx_moderation_test.8 ok, in run_unit.sh), frame.8 stp_frame_pump_rx_cap, platform/wait.8 stp_network_wake_wait_for(readable) (win notify-only wait), package.8 Stp_Ctx.rx_mod, ingest->drained, stp_pump_wait hold. linux/loop.8 NOT changed (still blind 500us sleep, pre-0554cbe). Interop 1k/1M/10M loss0 3 pairings PASS.
+  rxmod verified: 20 MB over relay delay 20ms (Rust cli -> Eight srv) PASS 5.5 s, strace: 398 of 9616 ppolls are notify-only 1 ms holds.

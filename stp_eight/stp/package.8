@@ -48,6 +48,7 @@
    os     "platform/system"
    text   "address_text"
    pq3    "pq3"
+   rxm    "pump/rx_moderation"
 )
 
 const STP_MAGIC1_NOISE = wire.STP_MAGIC1_NOISE
@@ -177,6 +178,8 @@ type Stp_Ctx struct {
    send_blocked      bool
    stopped           bool
    last_send_dropped bool
+   // Receive moderation (Rust b85a745): stp_pump_wait's socket hold.
+   rx_mod            rxm.Stp_Rx_Moderation
 }
 
 // ---- memory ----
@@ -312,6 +315,7 @@ func stp_context_config_default(c *Stp_Context_Config, max_message uint64) void 
 
    wire.stp_zero[Stp_Ctx](s)
    s.memory = m
+   rxm.stp_rx_moderation_init(*s.rx_mod, 0)
    s.release_events = c.release_events
    s.owns_socket = owns_socket
    if owns_socket {
@@ -991,6 +995,9 @@ func stp_pump_ingest(s *Stp_Ctx, packets uint64, until uint64) uint64 {
       }
    }
 
+   if taken != 0 {
+      rxm.stp_rx_moderation_drained(*s.rx_mod, d.timestamp_ns, taken)
+   }
    return taken
 }
 
@@ -1037,6 +1044,16 @@ func stp_pump_wait(s *Stp_Ctx, until uint64) void {
    }
 
    if wake_at <= now {
+      return
+   }
+
+   // Receive moderation: while a steady stream arrives, wait without the socket
+   // for a short hold so the next ingest drains a batch.
+   var cap = frame.stp_frame_pump_rx_cap(*s.pump, *s.rx_mod)
+   var hold = rxm.stp_rx_moderation_hold_ns(*s.rx_mod, now, cap)
+   if hold > 0 {
+      if hold > wake_at - now { hold = wake_at - now }
+      wake.stp_network_wake_wait_for(*s.endpoint.port.wake, s.socket.handle.(sint64), hold, false)
       return
    }
 

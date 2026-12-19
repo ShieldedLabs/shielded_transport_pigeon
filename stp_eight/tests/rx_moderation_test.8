@@ -1,0 +1,70 @@
+// rx_moderation_test: receive moderation (Rust b85a745 + 4e1fed8) decisions.
+// Build and run: 8.exe stp_eight/tests/rx_moderation_test.8 -out build/rx_moderation_test
+//                build/rx_moderation_test     prints "ok rx_moderation_test", exit 0
+#import rm "../stp/pump/rx_moderation"
+#import fmt "format"
+#import os "os"
+
+func check(yes bool, why string) void {
+    if !yes {
+        fmt.Println("FAIL rx_moderation_test {}", why)
+        os.Exit((1).(sint32))
+    }
+}
+
+const MS uint64 = 1000000
+
+// Feed `per_ms` datagrams per ms (in one drained call each 1/per_ms ms) for `ms` ms.
+func stream(m *rm.Stp_Rx_Moderation, start uint64, ms uint64, per_ms uint64, rtt uint64) uint64 {
+    var now = start
+    var step = MS / per_ms
+    for var i uint64 = 0; i < ms * per_ms {
+        rm.stp_rx_moderation_path(m, rtt)
+        rm.stp_rx_moderation_drained(m, now, 1)
+        now += step
+        i += 1
+    }
+    return now
+}
+
+func main() void {
+    var m rm.Stp_Rx_Moderation
+    // Steady 16/ms over a 40 ms path: gap 62.5 us -> 32 * gap = 2 ms, capped at
+    // min(cap 1 ms, MAX 1 ms, rtt/8 5 ms) = 1 ms.
+    rm.stp_rx_moderation_init(*m, 0)
+    var now = stream(*m, 0, 4, 16, 40 * MS)
+    check(m.busy >= 2, "steady stream is busy")
+    check(rm.stp_rx_moderation_hold_ns(*m, now - 62500 + 10, 1 * MS) == 1 * MS, "hold capped at 1 ms")
+    // The cap (a pacing quantum) bounds it, and a cap under MIN skips the hold.
+    rm.stp_rx_moderation_init(*m, 0)
+    now = stream(*m, 0, 4, 16, 40 * MS)
+    check(rm.stp_rx_moderation_hold_ns(*m, now - 62500 + 10, 400000) == 400000, "cap bounds the hold")
+    check(rm.stp_rx_moderation_hold_ns(*m, now - 62500 + 10, 200000) == 0, "cap under MIN: no hold")
+    // A short path (loopback): rtt/8 under MIN, never held (4e1fed8).
+    rm.stp_rx_moderation_init(*m, 0)
+    now = stream(*m, 0, 4, 16, 100000)
+    check(rm.stp_rx_moderation_hold_ns(*m, now - 62500 + 10, 1 * MS) == 0, "short path not held")
+    // No measured RTT: unbounded by RTT.
+    rm.stp_rx_moderation_init(*m, 0)
+    now = stream(*m, 0, 4, 16, rm.STP_RX_MOD_NONE)
+    check(rm.stp_rx_moderation_hold_ns(*m, now - 62500 + 10, 1 * MS) == 1 * MS, "unknown rtt holds")
+    // A slow stream (1 per ms: gap 1 ms > 500 us) is not busy.
+    rm.stp_rx_moderation_init(*m, 0)
+    now = stream(*m, 0, 6, 1, 40 * MS)
+    check(rm.stp_rx_moderation_hold_ns(*m, now - MS + 10, 1 * MS) == 0, "sparse stream not held")
+    // Quiet for 500 us since the last datagram: no hold.
+    rm.stp_rx_moderation_init(*m, 0)
+    now = stream(*m, 0, 4, 16, 40 * MS)
+    check(rm.stp_rx_moderation_hold_ns(*m, now - 62500 + 500000, 1 * MS) == 0, "quiet socket not held")
+    // A gap of 2 epochs breaks the run.
+    rm.stp_rx_moderation_init(*m, 0)
+    now = stream(*m, 0, 4, 16, 40 * MS)
+    now = stream(*m, now + 3 * MS, 1, 16, 40 * MS)
+    check(rm.stp_rx_moderation_hold_ns(*m, now - 62500 + 10, 1 * MS) == 0, "a pause resets busy")
+    // A fast stream: 64/ms, gap 15.6 us, 32 * gap = 500 us.
+    rm.stp_rx_moderation_init(*m, 0)
+    now = stream(*m, 0, 4, 64, 40 * MS)
+    var h = rm.stp_rx_moderation_hold_ns(*m, now - 15625 + 10, 1 * MS)
+    check(h == 500000, "hold = 32 gaps")
+    fmt.Println("ok rx_moderation_test")
+}
