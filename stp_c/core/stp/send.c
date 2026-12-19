@@ -558,12 +558,13 @@ static uint64_t exposure_k0(uint64_t w)
 }
 
 /* tu_unresolved / startup geometry guard, mapped onto C's path-size
- * search: unresolved until the first answer and while a candidate is
- * outstanding; the guard holds until the first answer. */
+ * search: unresolved until the first answer (a lost first 1204 trial's
+ * resend included, pmtu.c) and while a candidate is outstanding; the guard
+ * holds until the first answer. */
 static bool tu_unresolved(const stp_assoc *a)
 {
     const struct stp_tx *t = a->txs;
-    return !t->pm.init_done || t->pm.cand_out;
+    return tx_pmtu_assessment_unresolved(a) || t->pm.cand_out;
 }
 
 /* Rust startup_geometry_guard (Recovery::geometry_guard_active), pmtu.c. */

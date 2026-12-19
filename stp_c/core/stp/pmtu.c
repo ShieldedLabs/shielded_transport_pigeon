@@ -3,7 +3,9 @@
  *
  * Upward search: one all-padding candidate outstanding at a time, sent
  * outside DATA pacing (its bytes become maintenance debt, pace.c). The
- * first candidate is 1204, a 1204 success permits 1452 promptly, then the
+ * first candidate is 1204, resent once at once if that first attempt is
+ * lost (the loss sets no bound and counts no failure), a 1204 success
+ * (first or resend) permits 1452 promptly, then the
  * rungs 1472, 2048, 4096, 8192, 9216, all restricted by the local ceiling
  * (cfg.tu_ceiling, and 1232 = CX_I4T6_MAX_PAYLOAD over the bridge). A lost
  * candidate is a failed upper bound for 30 s; while upper-current > 8 the
@@ -93,6 +95,11 @@ static bool choose(const stp_assoc *a, cx_ns now, uint16_t *size, cx_ns *at)
     if (!p->init_done) {
         c = TU_FIRST < ceil ? TU_FIRST : ceil;
         t = now;
+    } else if (p->retry == TX_RETRY_PENDING && cur < TU_FIRST) {
+        /* Rust Startup::Retry: the lost first trial's one resend, due at
+         * the last upward send (no 500 ms floor); the hold still applies. */
+        c = TU_FIRST < ceil ? TU_FIRST : ceil;
+        t = p->last_up;
     } else if (p->prompt) {
         c = TU_PROMPT < ceil ? TU_PROMPT : ceil;
         t = now;
@@ -130,14 +137,33 @@ bool tx_pmtu_guard(const stp_assoc *a)
     return a->txs->pm.guard != TX_GUARD_DONE;
 }
 
+/* Rust startup_cancel (outage entry, an effective shrink, TU at the
+ * ceiling): the guard ends and a pending or outstanding resend of the first
+ * trial is dropped; nothing re-arms them. */
+void tx_pmtu_startup_cancel(stp_assoc *a)
+{
+    tx_pmtu *p = &a->txs->pm;
+    p->guard = TX_GUARD_DONE;
+    p->retry = TX_RETRY_NONE;
+}
+
+/* Rust assessment_unresolved, part of send.c tu_unresolved: the first trial
+ * not yet sent, or lost with its resend pending or out. */
+bool tx_pmtu_assessment_unresolved(const stp_assoc *a)
+{
+    const tx_pmtu *p = &a->txs->pm;
+    return !p->init_done || p->retry == TX_RETRY_PENDING || p->retry == TX_RETRY_ISSUED;
+}
+
 /* Rust refresh_startup, before each send tick: the guard ends once the TU
  * reached the ceiling, or when the prompt 1452 trial is not the plan due now
  * (no new clock waits for it). */
 void tx_pmtu_guard_refresh(stp_assoc *a, cx_ns now)
 {
     tx_pmtu *p = &a->txs->pm;
-    if (p->guard == TX_GUARD_DONE) return;
     uint16_t cur = stp_tx_tu(a), ceil = tx_pmtu_ceiling(a);
+    if (cur >= ceil) p->retry = TX_RETRY_NONE;
+    if (p->guard == TX_GUARD_DONE) return;
     uint16_t c;
     cx_ns at;
     if (cur >= ceil
@@ -228,7 +254,7 @@ static void shrink(stp_assoc *a, cx_ns now)
     p->cand_out = false;                /* an older candidate proves nothing now */
     p->cand_nonce = UINT64_MAX;
     p->prompt = false;
-    p->guard = TX_GUARD_DONE;           /* the startup trials are over */
+    tx_pmtu_startup_cancel(a);          /* the startup trials are over */
     p->shrinks++;
     p->big_progress = now;
     tx_tu_changed(a, old, now);
@@ -287,6 +313,23 @@ static void arm_recheck(stp_assoc *a, cx_ns now)
     if (p->upper_until < p->bcheck_at + CX_SEC(1)) p->upper_until = p->bcheck_at + CX_SEC(1);
 }
 
+/* The upward candidate c chosen by choose() went out as nonce. */
+static void upward_issued(stp_assoc *a, uint64_t nonce, uint16_t c, cx_ns now)
+{
+    tx_pmtu *p = &a->txs->pm;
+    uint16_t ceil = tx_pmtu_ceiling(a), first = TU_FIRST < ceil ? TU_FIRST : ceil;
+    guard_issued(a, c);
+    /* Rust upward_issued: Candidate -> Issued, Retry -> RetryIssued, else Done */
+    if (!p->init_done) p->retry = c == first ? TX_RETRY_FIRST : TX_RETRY_NONE;
+    else p->retry = p->retry == TX_RETRY_PENDING && c == first ? TX_RETRY_ISSUED : TX_RETRY_NONE;
+    if (!p->init_done) p->init_done = true;
+    else if (p->prompt) p->prompt = false;
+    p->cand_out = true;
+    p->cand_nonce = nonce;
+    p->cand_size = c;
+    p->last_up = now;
+}
+
 void tx_pmtu_service(stp_assoc *a, cx_ns now)
 {
     struct stp_tx *t = a->txs;
@@ -303,9 +346,7 @@ void tx_pmtu_service(stp_assoc *a, cx_ns now)
         return;
     if (!stp_alive(a) || a->txs != t) return;
     tx_note_upward(a, nonce, c, now);
-    guard_issued(a, c);
-    if (!p->init_done) p->init_done = true;
-    else if (p->prompt) p->prompt = false;
+    upward_issued(a, nonce, c, now);
     /* 3.16: an outstanding upward probe prevents idle backoff. Its loss
      * leaves data outstanding, so generic probes must resume at the
      * active cadence (live.c PROBE_ACTIVE) to show progress before the
@@ -313,10 +354,6 @@ void tx_pmtu_service(stp_assoc *a, cx_ns now)
      * stp_live_outage_delay) could fire on an idle association. */
     a->idle_stage = 0;
     if (a->probe_next > now + CX_MS(250)) a->probe_next = now + CX_MS(250);
-    p->cand_out = true;
-    p->cand_nonce = nonce;
-    p->cand_size = c;
-    p->last_up = now;
 }
 
 void tx_pmtu_resolved(stp_assoc *a, const tx_pkt *pk, bool acked, cx_ns now)
@@ -326,6 +363,18 @@ void tx_pmtu_resolved(stp_assoc *a, const tx_pkt *pk, bool acked, cx_ns now)
     p->cand_out = false;
     uint16_t c = pk->size;
     bool recheck = p->upper && c == p->upper;
+    uint8_t retry = p->retry;
+    p->retry = TX_RETRY_NONE;           /* any outcome ends Issued / RetryIssued */
+    uint16_t ceil = tx_pmtu_ceiling(a);
+    if (!acked && retry == TX_RETRY_FIRST && c == (TU_FIRST < ceil ? TU_FIRST : ceil)
+        && c > stp_tx_tu(a)) {
+        /* Rust upward_lost: the first trial's declared loss is weak evidence.
+         * No failed-size bound, no failure counted, the guard stays FIRST;
+         * the one resend is due at once (choose). */
+        p->retry = TX_RETRY_PENDING;
+        tx_pmtu_guard_refresh(a, now);
+        return;
+    }
     if (acked) {
         if (now - pk->t > tx_pmtu_bound(a) + CX_SEC(1)) {        /* no proof */
             guard_finished(a, c, false);
