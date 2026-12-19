@@ -116,6 +116,10 @@ typedef struct cx_udp_meta {
     uint32_t ifindex;         /* the interface it arrived on */
 } cx_udp_meta;
 cx_err cx_udp_bind(uint16_t port, cx_udp **out);
+/* Raise a UDP socket's receive and send buffers to 16 MiB as stp_rust does
+ * (Linux: SO_*BUFFORCE, then the plain option). Best effort; every UDP
+ * socket the library opens gets it. sock: an fd, or a Windows SOCKET. */
+void cx_udp_sockbufs(intptr_t sock);
 cx_err cx_udp_recv_from(cx_udp *u, uint8_t *buf, size_t cap, size_t *n, cx_udp_meta *m);
 cx_err cx_udp_send_from(cx_udp *u, const uint8_t *p, size_t n, const cx_ip *peer, uint16_t port,
                         const cx_ip *src, uint32_t ifindex);

@@ -787,10 +787,14 @@ pub(crate) mod mtu_recovery {
         SecondIssued,
         Done,
     }
+    // Candidate -> Issued (first STARTUP_TU trial) -> on its declared loss Retry -> RetryIssued
+    // (the one prompt resend); a promoted success of either goes to Prompt.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Startup {
         Candidate,
         Issued,
+        Retry,
+        RetryIssued,
         Prompt,
         Done,
     }
@@ -1008,6 +1012,9 @@ pub(crate) mod mtu_recovery {
             let (size, due) = match self.startup {
                 // The initial TU is MIN_TU, or the 448-byte handshake size for pqIK3.
                 Startup::Candidate if current < STARTUP_TU && last == 0 => (STARTUP_TU, due),
+                // One lost datagram is weak evidence: resend the trial at once, without the
+                // send-attempt floor. Its first loss recorded no failed-size bound.
+                Startup::Retry if current < STARTUP_TU => (STARTUP_TU, self.upward_after.max(last)),
                 Startup::Prompt if current == STARTUP_TU && size == STARTUP_PROMPT_TU => {
                     (size, self.upward_after.max(last))
                 }
@@ -1019,7 +1026,10 @@ pub(crate) mod mtu_recovery {
             self.startup
         }
         pub(crate) fn assessment_unresolved(&self) -> bool {
-            matches!(self.startup, Startup::Candidate | Startup::Issued)
+            matches!(
+                self.startup,
+                Startup::Candidate | Startup::Issued | Startup::Retry | Startup::RetryIssued
+            )
         }
         pub(crate) fn geometry_guard_active(&self) -> bool {
             self.geometry_guard != GeometryGuard::Done
@@ -1050,11 +1060,10 @@ pub(crate) mod mtu_recovery {
                 }
                 _ => GeometryGuard::Done,
             };
-            self.startup = if self.startup == Startup::Candidate && size == STARTUP_TU.min(self.ceiling)
-            {
-                Startup::Issued
-            } else {
-                Startup::Done
+            self.startup = match self.startup {
+                Startup::Candidate if size == STARTUP_TU.min(self.ceiling) => Startup::Issued,
+                Startup::Retry if size == STARTUP_TU.min(self.ceiling) => Startup::RetryIssued,
+                _ => Startup::Done,
             };
         }
         pub(crate) fn upward_finished(&mut self, size: u64, promoted: bool) {
@@ -1066,13 +1075,24 @@ pub(crate) mod mtu_recovery {
                 }
                 _ => GeometryGuard::Done,
             };
-            if self.startup == Startup::Issued {
+            if matches!(self.startup, Startup::Issued | Startup::RetryIssued) {
                 self.startup = if promoted && size == STARTUP_TU && self.ceiling > STARTUP_TU {
                     Startup::Prompt
                 } else {
                     Startup::Done
                 };
             }
+        }
+        /// The upward probe of `size` was declared lost. The first startup trial's loss arms its
+        /// one prompt retry and returns true: the caller records no failed-size bound and no
+        /// upward failure for it. Any other loss finishes the attempt and returns false.
+        pub(crate) fn upward_lost(&mut self, size: u64) -> bool {
+            if self.startup == Startup::Issued && size == STARTUP_TU.min(self.ceiling) {
+                self.startup = Startup::Retry;
+                return true;
+            }
+            self.upward_finished(size, false);
+            false
         }
         pub(crate) fn startup_cancel(&mut self) {
             self.startup = Startup::Done;

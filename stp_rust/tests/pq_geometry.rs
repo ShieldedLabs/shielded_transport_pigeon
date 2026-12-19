@@ -24,7 +24,7 @@ struct Counts {
 struct Relay {
     stop: Arc<AtomicBool>,
     counts: Arc<Counts>,
-    /// a -> b datagrams dropped by the targeted drop (at most one).
+    /// a -> b datagrams dropped by the targeted drop (at most one) or the size black hole.
     dropped: Arc<AtomicU64>,
     joins: Vec<std::thread::JoinHandle<()>>,
     port: u16,
@@ -32,8 +32,9 @@ struct Relay {
 impl Relay {
     /// Forwards between `a` and `b`, each datagram held `delay` (constant, so order is kept). When `drop_len` is
     /// non-zero the first a -> b datagram of exactly that length is dropped (a single targeted drop, never random
-    /// loss); nothing else is lost.
-    fn start(a: SocketAddr, b: SocketAddr, delay: Duration, drop_len: u64) -> Self {
+    /// loss). When `blackhole` is non-zero every a -> b datagram of at least that length is dropped (a PMTU black
+    /// hole). Nothing else is lost.
+    fn start(a: SocketAddr, b: SocketAddr, delay: Duration, drop_len: u64, blackhole: u64) -> Self {
         let sock = bind_free();
         sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         let port = sock.local_addr().unwrap().port();
@@ -63,6 +64,10 @@ impl Relay {
                     d.store(1, Ordering::Relaxed);
                     continue;
                 }
+                if dir == 0 && blackhole != 0 && len as u64 >= blackhole {
+                    d.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let _ = tx.send((Instant::now() + delay, dst, buf[..len].to_vec()));
             }
         });
@@ -88,20 +93,22 @@ impl Drop for Relay {
         }
     }
 }
-/// A free UDP port in 50000..=50999 (this suite stays inside that range), from a per-process, per-call offset.
+/// A free UDP port in 50000..=50999 (this suite stays inside that range; STP_GEOM_PORT_BASE moves the
+/// 1000-port window), from a per-process, per-call offset.
 fn free_port() -> u16 {
     bind_free().local_addr().unwrap().port()
 }
 fn bind_free() -> UdpSocket {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = u64::from(std::process::id()) * 37;
+    let window = std::env::var("STP_GEOM_PORT_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(50_000u16);
     for _ in 0..1000 {
-        let port = 50_000 + ((base + NEXT.fetch_add(1, Ordering::Relaxed)) % 1000) as u16;
+        let port = window + ((base + NEXT.fetch_add(1, Ordering::Relaxed)) % 1000) as u16;
         if let Ok(s) = UdpSocket::bind(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)) {
             return s;
         }
     }
-    panic!("no free UDP port in 50000..=50999");
+    panic!("no free UDP port in {window}..{}", window + 1000);
 }
 fn make_pump(port: u16, key: &IdentityKeyPair, maximum: usize) -> (Pump, LockfreeEndpoint) {
     let (pump, mut ep) = new_pump_with_options(
@@ -186,7 +193,7 @@ struct Run {
 
 /// Connects tx -> rx (magic1 `magic1`) through a relay with one-way `delay` and an optional targeted drop, sends
 /// one `len`-byte message as soon as the initiator reports Connected, and waits for it.
-fn transfer(magic1: u64, len: usize, delay: Duration, drop_len: u64, timeout: Duration) -> Run {
+fn transfer(magic1: u64, len: usize, delay: Duration, drop_len: u64, blackhole: u64, timeout: Duration) -> Run {
     let (tx_port, rx_port) = (free_port(), free_port());
     let a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), tx_port);
     let b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), rx_port);
@@ -194,7 +201,7 @@ fn transfer(magic1: u64, len: usize, delay: Duration, drop_len: u64, timeout: Du
     let rx_key = key(magic1);
     let (rx_pump, mut rx) = make_pump(rx_port, &rx_key, maximum);
     let _rx_worker = Worker::start(rx_pump, "rx-pump");
-    let relay = Relay::start(a, b, delay, drop_len);
+    let relay = Relay::start(a, b, delay, drop_len, blackhole);
     let tx_key = key(magic1);
     let (tx_pump, mut tx) = make_pump(tx_port, &tx_key, maximum);
     let _tx_worker = Worker::start(tx_pump, "tx-pump");
@@ -238,7 +245,7 @@ const LEN: usize = 2_000_000;
 /// with repairs). Cut at the startup TU it is S 768, K 2605: ~2900 datagrams even at TU 1452.
 #[test]
 fn pq_unit_waits_for_startup_trials_on_a_delayed_path() {
-    let r = transfer(CONNECT_MAGIC1_PQ3, LEN, Duration::from_millis(20), 0, Duration::from_secs(60));
+    let r = transfer(CONNECT_MAGIC1_PQ3, LEN, Duration::from_millis(20), 0, 0, Duration::from_secs(60));
     eprintln!("PQ 2 MB over 40 ms RTT: {r:?}");
     assert!(
         r.datagrams < 2200 && r.large * 10 > r.datagrams * 9,
@@ -250,7 +257,7 @@ fn pq_unit_waits_for_startup_trials_on_a_delayed_path() {
 /// message goes at the TU then in force.
 #[test]
 fn pq_lost_trial_does_not_stall() {
-    let r = transfer(CONNECT_MAGIC1_PQ3, LEN, Duration::ZERO, 1204, Duration::from_secs(60));
+    let r = transfer(CONNECT_MAGIC1_PQ3, LEN, Duration::ZERO, 1204, 0, Duration::from_secs(60));
     eprintln!("PQ 2 MB, loopback, first 1204 datagram dropped: {r:?}");
     assert_eq!(r.dropped, 1, "the 1204 trial was sent and dropped");
     assert!(r.elapsed < Duration::from_secs(5), "the hold outlived the trial's give-up: {r:?}");
@@ -264,6 +271,7 @@ fn ik_delayed_path_unchanged() {
         LEN,
         Duration::from_millis(20),
         0,
+        0,
         Duration::from_secs(60),
     );
     eprintln!("IK 2 MB over 40 ms RTT: {r:?}");
@@ -271,7 +279,7 @@ fn ik_delayed_path_unchanged() {
 
 /// Measurement: STP_GEOM_LEN bytes (default 10 MB), STP_GEOM_DELAY_MS one-way delay (default 0),
 /// STP_GEOM_DROP the length of the one a -> b datagram to drop (default none), STP_GEOM_RUNS runs (default 5),
-/// STP_GEOM_IK=1 for Noise IK.
+/// STP_GEOM_BLACKHOLE drops every a -> b datagram of at least that length (default none), STP_GEOM_IK=1 for Noise IK.
 #[test]
 #[ignore = "measurement; run with --release -- --ignored --nocapture repro"]
 fn repro() {
@@ -279,15 +287,16 @@ fn repro() {
     let len = var("STP_GEOM_LEN", 10_000_000) as usize;
     let delay = Duration::from_millis(var("STP_GEOM_DELAY_MS", 0));
     let drop_len = var("STP_GEOM_DROP", 0);
+    let blackhole = var("STP_GEOM_BLACKHOLE", 0);
     let magic1 = if var("STP_GEOM_IK", 0) == 1 {
         CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b
     } else {
         CONNECT_MAGIC1_PQ3
     };
     for i in 0..var("STP_GEOM_RUNS", 5) {
-        let r = transfer(magic1, len, delay, drop_len, Duration::from_secs(300));
+        let r = transfer(magic1, len, delay, drop_len, blackhole, Duration::from_secs(300));
         eprintln!(
-            "run {i}: len {len} delay {delay:?} drop {drop_len}: {:.3} s, {} datagrams a->b ({} >= 1204 B), max {} B, dropped {}",
+            "run {i}: len {len} delay {delay:?} drop {drop_len} blackhole {blackhole}: {:.3} s, {} datagrams a->b ({} >= 1204 B), max {} B, dropped {}",
             r.elapsed.as_secs_f64(),
             r.datagrams,
             r.large,

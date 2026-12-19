@@ -8894,8 +8894,7 @@ impl ConnectionStateConnected {
             self.promote_tu(self.tu_probe_size, now);
             self.tu_probe_failed_count = 0;
             self.recovery.upward_finished(self.tu_probe_size, true);
-        } else {
-            self.recovery.upward_finished(self.tu_probe_size, false);
+        } else if !self.recovery.upward_lost(self.tu_probe_size) {
             self.recovery
                 .upward_failed(self.current_tu, self.tu_probe_size, now);
             self.tu_probe_failed_count = self.tu_probe_failed_count.saturating_add(1);
@@ -18018,6 +18017,10 @@ mod tests {
         assert_eq!(pq.tu_probe_size, STARTUP_TU);
         assert!(pq.recovery.assessment_unresolved());
         pq.finish_upward_probe(false, now, now + 50_000_000);
+        assert!(pq.recovery.assessment_unresolved(), "one lost trial is resent");
+        assert!(pq.prepare_upward_probe(now + 50_000_000), "the resend is due at once");
+        assert_eq!(pq.tu_probe_size, STARTUP_TU);
+        pq.finish_upward_probe(false, now + 50_000_000, now + 100_000_000);
         assert_eq!(pq.current_tu, PQ_HANDSHAKE_TU, "a failed probe keeps the handshake TU");
         assert!(!pq.recovery.assessment_unresolved());
         let first = pq.recovery.probe_size(pq.current_tu);
@@ -18028,6 +18031,113 @@ mod tests {
         assert_eq!(probes, [MIN_TU, PQ_HANDSHAKE_TU]);
         pq.downshift_for_recovery(false, now + 100_000_000);
         assert_eq!(pq.current_tu, MIN_TU, "recovery drops to MIN_TU");
+    }
+    /// Noise IK connection with its startup trial issued (sent at `now`), for the retry tests.
+    fn ik_trial_issued(now: u64) -> ConnectionStateConnected {
+        use crate::mtu_recovery::STARTUP_TU;
+        let ConnectionState::Connected(mut s) = new_connected_with_startup(
+            None,
+            None,
+            None,
+            CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b,
+            0,
+            now,
+        ) else {
+            unreachable!()
+        };
+        assert!(s.prepare_upward_probe(now));
+        assert_eq!(s.tu_probe_size, STARTUP_TU);
+        s.last_sent_tu_probe_time_ns = now;
+        s
+    }
+    /// A lost first STARTUP_TU trial is resent at once (inside the 500 ms send-attempt floor),
+    /// records no failed-size bound or upward failure, and a promoted resend continues exactly
+    /// like a promoted first trial: prompt 1452 with the geometry guard kept.
+    #[test]
+    fn lost_startup_trial_is_resent_and_succeeds() {
+        use crate::mtu_recovery::{Startup, MIN_TU, STARTUP_TU};
+        let now = 5_000_000_000;
+        let ms = 1_000_000;
+        let mut s = ik_trial_issued(now);
+        s.finish_upward_probe(false, now, now + 60 * ms);
+        assert_eq!(s.current_tu, MIN_TU);
+        assert_eq!(s.tu_probe_failed_count, 0, "the first loss is no upward failure");
+        assert_eq!(s.recovery.startup_state(), Startup::Retry);
+        assert!(s.recovery.assessment_unresolved());
+        assert!(s.recovery.geometry_guard_active());
+        assert_eq!(s.upward_probe_due(now + 60 * ms), Some(now), "no send-attempt floor");
+        assert!(s.prepare_upward_probe(now + 60 * ms));
+        assert_eq!(s.tu_probe_size, STARTUP_TU, "the resend is the same size, no bisection");
+        assert_eq!(s.recovery.startup_state(), Startup::RetryIssued);
+        s.last_sent_tu_probe_time_ns = now + 60 * ms;
+        s.finish_upward_probe(true, now + 60 * ms, now + 100 * ms);
+        assert_eq!(s.current_tu, STARTUP_TU);
+        assert_eq!(s.recovery.startup_state(), Startup::Prompt);
+        assert!(!s.recovery.assessment_unresolved());
+        assert!(s.recovery.geometry_guard_active());
+        assert!(s.prepare_upward_probe(now + 100 * ms), "prompt second trial at once");
+        assert_eq!(s.tu_probe_size, 1452);
+        assert!(s.recovery.geometry_guard_active());
+        s.finish_upward_probe(true, now + 100 * ms, now + 140 * ms);
+        assert_eq!(s.current_tu, 1452);
+        assert!(!s.recovery.geometry_guard_active());
+    }
+    /// Both the trial and its one resend lost: the assessment and the geometry guard end, and
+    /// only now is the failed-size bound recorded (bisection below 1204 after the floor).
+    #[test]
+    fn lost_startup_trial_and_resend_end_startup() {
+        use crate::mtu_recovery::{Startup, MIN_TU, STARTUP_TU};
+        let now = 5_000_000_000;
+        let ms = 1_000_000;
+        let mut s = ik_trial_issued(now);
+        s.finish_upward_probe(false, now, now + 60 * ms);
+        assert!(s.prepare_upward_probe(now + 60 * ms));
+        s.last_sent_tu_probe_time_ns = now + 60 * ms;
+        s.finish_upward_probe(false, now + 60 * ms, now + 120 * ms);
+        assert_eq!(s.current_tu, MIN_TU);
+        assert_eq!(s.recovery.startup_state(), Startup::Done);
+        assert!(!s.recovery.assessment_unresolved());
+        assert!(!s.recovery.geometry_guard_active());
+        assert_eq!(s.tu_probe_failed_count, 1);
+        let plan = s.recovery.upward_plan(MIN_TU, now + 60 * ms, 1, now + 120 * ms);
+        assert_eq!(plan, Some(((MIN_TU + STARTUP_TU) / 2, now + 560 * ms)));
+        assert!(!s.prepare_upward_probe(now + 120 * ms), "no third prompt attempt");
+    }
+    /// The 1452 prompt trial after a promoted resend gets no resend of its own.
+    #[test]
+    fn lost_prompt_trial_is_not_resent() {
+        use crate::mtu_recovery::{Startup, STARTUP_TU};
+        let now = 5_000_000_000;
+        let ms = 1_000_000;
+        let mut s = ik_trial_issued(now);
+        s.finish_upward_probe(false, now, now + 60 * ms);
+        assert!(s.prepare_upward_probe(now + 60 * ms));
+        s.last_sent_tu_probe_time_ns = now + 60 * ms;
+        s.finish_upward_probe(true, now + 60 * ms, now + 100 * ms);
+        assert!(s.prepare_upward_probe(now + 100 * ms));
+        assert_eq!(s.tu_probe_size, 1452);
+        s.last_sent_tu_probe_time_ns = now + 100 * ms;
+        s.finish_upward_probe(false, now + 100 * ms, now + 160 * ms);
+        assert_eq!(s.current_tu, STARTUP_TU);
+        assert_eq!(s.recovery.startup_state(), Startup::Done);
+        assert!(!s.recovery.geometry_guard_active());
+        assert_eq!(s.tu_probe_failed_count, 1);
+        assert!(!s.prepare_upward_probe(now + 160 * ms), "ordinary floor applies");
+        assert!(s.upward_probe_due(now + 160 * ms).unwrap() >= now + 600 * ms);
+    }
+    /// Outage entry while the resend is pending cancels it like the first trial.
+    #[test]
+    fn startup_cancel_drops_pending_resend() {
+        use crate::mtu_recovery::{Startup, MIN_TU};
+        let now = 5_000_000_000;
+        let mut s = ik_trial_issued(now);
+        s.finish_upward_probe(false, now, now + 60_000_000);
+        assert_eq!(s.recovery.startup_state(), Startup::Retry);
+        s.recovery.startup_cancel();
+        assert!(!s.recovery.assessment_unresolved());
+        assert!(!s.recovery.geometry_guard_active());
+        let plan = s.recovery.upward_plan(MIN_TU, now, 0, now + 60_000_000);
+        assert_eq!(plan.map(|p| p.0), Some(1452), "ordinary coarse search, no bound recorded");
     }
     /// Outage probes alternate MIN_TU and the current TU and are generic recovery records.
     /// A stalled peer loses the large ones and receipts the small ones late; after the

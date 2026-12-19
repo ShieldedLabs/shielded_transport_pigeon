@@ -294,6 +294,57 @@ uint64_t cx_udp_source_failures(void) { return atomic_load(&udp_source_failures)
 
 /* ================================================================ UDP */
 
+/* Socket buffers, as stp_rust's native_sockets: 16 MiB each way. The
+ * default (~208 KiB on Linux) overflows under loopback and LAN bursts, and
+ * the congestion controller reads those kernel drops as network loss.
+ * Linux: SO_*BUFFORCE first (ignores net.core.[rw]mem_max; needs
+ * CAP_NET_ADMIN), then the plain option, which the kernel caps at the
+ * sysctl. Elsewhere (Darwin, BSD) a size above kern.ipc.maxsockbuf is
+ * refused outright, so halve from 16 MiB until one is accepted. A failure
+ * or shortfall is not an error; it is reported once per process, as Rust
+ * reports it (Rust on every socket; a phone opens many). */
+#define UDP_SOCKBUF (16 << 20)
+
+static void udp_sockbuf(int fd, int opt, int force, const char *name)
+{
+    static _Atomic int warned;
+    int want = UDP_SOCKBUF;
+#if defined(SO_RCVBUFFORCE)
+    if (setsockopt(fd, SOL_SOCKET, force, &want, sizeof want) != 0 &&
+        setsockopt(fd, SOL_SOCKET, opt, &want, sizeof want) != 0) {
+        if (!atomic_exchange(&warned, 1))
+            CX_WARN("udp", "%s %d failed (errno %d)", name, want, errno);
+        return;
+    }
+    int got = 0;
+    socklen_t gl = sizeof got;
+    /* Linux reports twice the set value (bookkeeping overhead) */
+    if (getsockopt(fd, SOL_SOCKET, opt, &got, &gl) == 0 && got < want &&
+        !atomic_exchange(&warned, 1))
+        CX_WARN("udp", "%s is %d bytes, wanted %d (raise net.core.%s_max)",
+                name, got, want, opt == SO_RCVBUF ? "rmem" : "wmem");
+#else
+    (void)force;
+    for (int b = want; b >= 64 << 10; b /= 2)
+        if (setsockopt(fd, SOL_SOCKET, opt, &b, sizeof b) == 0)
+            return;
+    if (!atomic_exchange(&warned, 1))
+        CX_WARN("udp", "%s: no size from %d down to 64 KiB accepted (errno %d)",
+                name, want, errno);
+#endif
+}
+
+void cx_udp_sockbufs(intptr_t fd)
+{
+#if defined(SO_RCVBUFFORCE)
+    udp_sockbuf((int)fd, SO_RCVBUF, SO_RCVBUFFORCE, "SO_RCVBUF");
+    udp_sockbuf((int)fd, SO_SNDBUF, SO_SNDBUFFORCE, "SO_SNDBUF");
+#else
+    udp_sockbuf((int)fd, SO_RCVBUF, 0, "SO_RCVBUF");
+    udp_sockbuf((int)fd, SO_SNDBUF, 0, "SO_SNDBUF");
+#endif
+}
+
 /* UDP_GRO lets the kernel hand over a run of equal-sized datagrams of one
  * flow as one buffer (one stack traversal and one wakeup for many
  * packets); a slot holds one such run, at most 64 KiB. Each datagram is
@@ -334,9 +385,7 @@ cx_err cx_udp_open(const cx_ip *peer, uint16_t port, cx_udp **out)
         free(u);
         return e;
     }
-    int buf = 4 << 20;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+    cx_udp_sockbufs(fd);
 #if defined(__APPLE__)
     /* Darwin: DF without the kernel's own path-MTU clamp; a datagram over
      * the interface MTU fails with EMSGSIZE (-> CX_E_TOO_LARGE). */
@@ -663,7 +712,7 @@ cx_err cx_udp_bind(uint16_t port, cx_udp **out)
     }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    int zero = 0, one = 1, buf = 4 << 20;
+    int zero = 0, one = 1;
 #if defined(__APPLE__)
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
@@ -686,8 +735,7 @@ cx_err cx_udp_bind(uint16_t port, cx_udp **out)
     setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &pmtu, sizeof pmtu);
     setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtu4, sizeof pmtu4);  /* v4-mapped traffic */
 #endif
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+    cx_udp_sockbufs(fd);
     u->fd = fd;
     *out = u;
     return CX_OK;

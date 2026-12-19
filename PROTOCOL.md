@@ -1936,21 +1936,44 @@ Default-on local size-recovery policy:
   "Minimum TU and byte costs"). From any initial TU below 1204 its first generic
   larger-size trial is 1204, issued at the ordinary first-issuance deadline with
   no extra delay (startup state Candidate, then Issued when that attempt is
-  issued). Only a fresh, accepted success of that exact 1204 attempt that is
-  promoted allows **one** prompt 1452 attempt once 1204 is effective; it bypasses
-  only the 500 ms send-attempt floor (hold, failed-size bounds and every
-  other eligibility rule still apply). Afterwards, and in every other case,
-  ordinary coarse search applies. The initial *assessment* is **unresolved**
-  while the state is Candidate or Issued. It settles once, when the 1204 trial
-  reaches an outcome and any promotion it caused is effective; a failed trial,
-  a cancellation, outage entry, or an effective shrink also ends it. Nothing
-  re-arms the assessment for the connection.
+  issued). One lost datagram is weak evidence of a path limit, so the first
+  1204 trial gets **one prompt retry**: when that first attempt's outcome is a
+  declared loss (the ordinary native loss declaration of an upward probe, the
+  same failure deadline as any upward probe), the loss establishes **no**
+  failed-size bound and does not count as an upward failure; the state becomes
+  Retry and an attempt of the same size (1204, bounded by any local outgoing
+  ceiling) is due at once. Like the prompt 1452 attempt, it bypasses only the
+  500 ms send-attempt floor (hold, failed-size bounds and every other
+  eligibility rule still apply); issuing it makes the state RetryIssued. Its
+  outcome is handled exactly as the first attempt's would have been, except
+  that it has no retry of its own: its loss is an ordinary upward failure
+  (failed-size bound, failure count). Only the first 1204 attempt is retried;
+  a positive but unpromotable receipt (stale proof, outage) is not a loss and
+  gets no retry, and no other attempt (the 1452 trial, later discovery) does.
+  Only a fresh, accepted success of an exact 1204 attempt (first or retry) that
+  is promoted allows **one** prompt 1452 attempt once 1204 is effective; it
+  bypasses only the 500 ms send-attempt floor (hold, failed-size bounds and
+  every other eligibility rule still apply). Afterwards, and in every other
+  case, ordinary coarse search applies. The initial *assessment* is
+  **unresolved** while the state is Candidate, Issued, Retry or RetryIssued.
+  It settles once, when the 1204 trial (its retry, if the first was lost)
+  reaches an outcome and any promotion it caused is effective; a failed retry,
+  a cancellation, outage entry, or an effective shrink also ends it,
+  including while the retry is pending or in flight (no retry is issued after
+  that; a pending retry is simply dropped). Nothing re-arms the assessment for
+  the connection. Against a real black hole the retry costs one extra
+  loss-declaration interval of an upward probe (its ordinary loss timeout,
+  which early in a connection can be several round trips) before the
+  failed-size bound and interior refinement begin, and before the geometry
+  guard ends.
 - **One-shot startup geometry guard.** Separately from that first-trial
   assessment, a new connection starts with an active geometry guard. While it
   is active, each newly admitted unit uses `C = min(C0, 8 × W)`, with C0 and W
   defined under segmented unit selection below. No existing unit is changed.
-  The guard ends once the first startup trial fails, is canceled, or becomes
-  ineffective through outage/shrink. If the exact 1204 trial is accepted and
+  A lost first 1204 attempt whose retry is pending or in flight keeps the
+  guard. The guard ends once the startup trial fails (the retry is lost or the
+  outcome is otherwise not a promotion), is canceled, or becomes
+  ineffective through outage/shrink. If the exact 1204 trial (first or retry) is accepted and
   effectively promoted, keep the guard through its one permitted prompt second
   trial, normally 1452 and bounded by any local outgoing ceiling. It ends on
   that second trial's terminal outcome, including any successful effective
