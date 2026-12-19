@@ -226,6 +226,15 @@ func stp_send_close_root(q *Stp_Send_Queue, root uint64) bool {
                 var next uint64 = (u).pool_next
                 (q).unit_visits += (1).(uint64)
                 if ((((((u).state == 3) || ((u).state == 4)) && ((u).source == i)) && ((u).policy == 4)) && ((u).sealed == 0)) {
+                    // Rust p4_seal_retained: a unit delivered enough is forgotten; one not
+                    // under startup retention takes its quota charge now or is forgotten.
+                    if ((u).startup == 0) && ((u).leased == 0) {
+                        if stp_send_delivered_enough(u) || (stp_send_lease(q, u) == false) {
+                            stp_send_drop_unit(q, j)
+                            j = next
+                            continue
+                        }
+                    }
                     (u).sealed = (1).(uint64)
                     stp_send_delay_deadline(q, u)
                     stp_send_delay_done(q, j)
