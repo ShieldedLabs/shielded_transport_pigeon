@@ -114,6 +114,25 @@ func bind(s *Socket, ip [*]uint8, port uint64) bool {
         if socket_option(s.handle.(sint32), 1, 33, *want, 4) != 0 { socket_option(s.handle.(sint32), 1, 8, *want, 4) }
         if socket_option(s.handle.(sint32), 1, 32, *want, 4) != 0 { socket_option(s.handle.(sint32), 1, 7, *want, 4) }
     }
+    // PMTU probing policy, as Rust (native_sockets.rs set_pmtu_probe): datagrams are never
+    // fragmented locally, so a TU probe larger than the link MTU fails instead of passing as
+    // IP fragments. Without it a 1500-byte link let the TU climb to 9216 in fragments; at a
+    // bottleneck the dropped fragments clogged reassembly, every large datagram died, and
+    // recovery downshifted the connection to MIN_TU.
+    var probe sint32 = 3
+    #if #config.target_os == .linux {
+        // IP_MTU_DISCOVER and IPV6_MTU_DISCOVER = IP_PMTUDISC_PROBE.
+        if socket_option(s.handle.(sint32), 0, 10, *probe, 4) != 0 { s.error = last_error(); close(s); return false }
+        if socket_option(s.handle.(sint32), 41, 23, *probe, 4) != 0 { s.error = last_error(); close(s); return false }
+    } else #if #config.target_os == .macos {
+        // IPV6_DONTFRAG = 1.
+        var one sint32 = 1
+        if socket_option(s.handle.(sint32), 41, 62, *one, 4) != 0 { s.error = last_error(); close(s); return false }
+    } else #if #config.target_os == .windows {
+        // IP_MTU_DISCOVER and IPV6_MTU_DISCOVER (71) = IP_PMTUDISC_PROBE.
+        if socket_option(s.handle, 0, 71, *probe, 4) != 0 { s.error = last_error(); close(s); return false }
+        if socket_option(s.handle, 41, 71, *probe, 4) != 0 { s.error = last_error(); close(s); return false }
+    }
     #if #config.target_os == .windows {
         var one uint32 = 1
         if nonblock(s.handle, 0x8004667e, *one) != 0 { s.error = last_error(); close(s); return false }
