@@ -17,14 +17,14 @@
 # usage: run.sh rust PORT          Rust receiver (reference)
 #        run.sh brevis SINK PORT   Brevis receiver (a Brevis stp_sink binary)
 #        run.sh c PORT             C core receiver (initiator; Rust serves)
-# with no arguments: run.sh c 41800.
+# with no arguments: run.sh c 60800.
 # env: RUST_TREE (../../../stp_rust), HOLD (130), WAIT (150), BIG (3145728).
 # Takes ~3 minutes.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 CORE=$HERE/../..
 RUST=${RUST_TREE:-$CORE/../stp_rust}
-[ $# -eq 0 ] && set -- c 41800
+[ $# -eq 0 ] && set -- c 60800
 MODE=$1; shift
 WORK=${WORK:-/tmp/stp_c_retire_interop}
 mkdir -p $WORK
