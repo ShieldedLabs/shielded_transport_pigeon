@@ -27,6 +27,7 @@ type Node struct {
     hash [64]uint8
     connected bool
     disconnected bool
+    failed bool
     echo bool
     received uint64
 }
@@ -136,6 +137,7 @@ type Node struct {
             }
         }
         if e.kind == stp.STP_EVENT_DISCONNECTED { n.disconnected = true }
+        if e.kind == stp.STP_EVENT_CONNECT_FAILED { n.failed = true }
         stp.stp_free_event(e)
         e = stp.stp_next_event(n.ctx)
     }
@@ -232,6 +234,18 @@ func main(args []string) void {
     for !node.connected {
         if stp.stp_now() > deadline { fmt.Println("FAIL connect timeout"); os.Exit(1) }
         step(*node)
+        if node.failed {
+            // The handshake was lost (a pq KeyFetch is sent once, PROTOCOL.md 3.1):
+            // retrying is the application's part. Back off 100-355 ms (as stp_peer).
+            node.failed = false
+            fmt.Println("connect failed, retrying")
+            var again = stp.stp_now() + 100000000 + ((stp.stp_now() >> 10) & 255) * 1000000
+            for stp.stp_now() < again { step(*node) }
+            for !stp.stp_try_connect(node.ctx, *node.identity, *address) {
+                if stp.stp_now() > deadline { fmt.Println("FAIL connect timeout"); os.Exit(1) }
+                step(*node)
+            }
+        }
     }
     var t_conn = stp.stp_now()
     fmt.Println("connected after {} ms", (t_conn - t_start) / 1000000)
