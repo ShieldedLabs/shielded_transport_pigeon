@@ -27,6 +27,7 @@
 #include "cx_stp_server.h"
 #include "cx_platform.h"
 #include "cx_pq3.h"
+#include "cx_crypto.h"
 
 static cx_stp *s;
 static bool server, connected, failed;
@@ -158,6 +159,8 @@ static void step(cx_ns cap)
     cx_stp_poll(s, fds, n, cx_now());
 }
 
+static bool ik;
+
 int main(int argc, char **argv)
 {
     if (argc < 4) {
@@ -169,7 +172,11 @@ int main(int argc, char **argv)
     uint8_t seed[128];
     if (seed_of(argv[3], seed)) return 2;
     static cx_pq_identity me, peer;
+    /* STP_IK=1: Noise IK, the X25519 key whose private key is the seed's
+     * first 32 bytes (rust_pq_peer.rs does the same) */
+    ik = getenv("STP_IK") && strcmp(getenv("STP_IK"), "1") == 0;
     cx_pq_identity_from_seed(&me, seed);
+    if (ik) cx_x25519_base(me.pub.id, seed);
     char hx[129];
     hexs(hx, me.pub.id, 32);
     printf("ID %s\n", hx);
@@ -191,7 +198,7 @@ int main(int argc, char **argv)
         cx_stp_listen_config lc;
         memset(&lc, 0, sizeof lc);
         lc.port = port;
-        if (cx_stp_listen(s, &lc) != CX_OK || !cx_stp_try_listen_pq(s, seed)) return 1;
+        if (cx_stp_listen(s, &lc) != CX_OK || !(ik ? cx_stp_try_listen(s, seed) : cx_stp_try_listen_pq(s, seed))) return 1;
         printf("LISTENING %u\n", port);
         fflush(stdout);
         cx_ns end = cx_now() + (cx_ns)((argc > 4 ? atof(argv[4]) : 60.0) * 1e9);
@@ -219,6 +226,7 @@ int main(int argc, char **argv)
     } else {
         if (seed_of(argv[4], pseed)) return 2;
         cx_pq_identity_from_seed(&peer, pseed);
+        if (ik) cx_x25519_base(peer.pub.id, pseed);
     }
     int n = atoi(argv[5]);
     size_t size = (size_t)atol(argv[6]);
@@ -228,7 +236,7 @@ int main(int argc, char **argv)
     ep.port = port;
     memcpy(ep.key, peer.pub.id, 32);
     cx_ns t0 = cx_now();
-    if (cx_stp_connect_pq(s, &ep, seed, &link_id) != CX_OK) return 1;
+    if ((ik ? cx_stp_connect(s, &ep, seed, &link_id) : cx_stp_connect_pq(s, &ep, seed, &link_id)) != CX_OK) return 1;
     /* the KeyFetchRequest is sent once (PROTOCOL.md KeyFetch); under loss
      * the application retries */
     for (;;) {
@@ -236,7 +244,7 @@ int main(int argc, char **argv)
         if (connected || !failed || fetch_failed == 0 || fetch_failed > 3) break;
         printf("KEYFETCH RETRY %d\n", fetch_failed);
         failed = false;
-        if (cx_stp_connect_pq(s, &ep, seed, &link_id) != CX_OK) return 1;
+        if ((ik ? cx_stp_connect(s, &ep, seed, &link_id) : cx_stp_connect_pq(s, &ep, seed, &link_id)) != CX_OK) return 1;
     }
     if (!connected) {
         printf("CONNECT %s\n", failed ? "FAILED" : "TIMEOUT");
@@ -252,7 +260,7 @@ int main(int argc, char **argv)
         message(want, want_n, (uint64_t)i + 1);
         bool match = false, first = true;
         resend = true;
-        cx_ns until = cx_now() + CX_SEC(20), again = 0;
+        cx_ns until = cx_now() + CX_SEC(getenv("ECHO_SECS") ? atoi(getenv("ECHO_SECS")) : 20), again = 0;
         while (!match && !failed && cx_now() < until) {
             /* also resend when no echo came for 2 s: the echo itself may have
              * been dropped on the way back */
@@ -263,7 +271,7 @@ int main(int argc, char **argv)
                     resend = false;
                     if (!first) resends++;
                     first = false;
-                    again = cx_now() + CX_SEC(2);
+                    again = cx_now() + CX_SEC(getenv("RESEND_SECS") ? atoi(getenv("RESEND_SECS")) : 2);
                 } else if (e != CX_E_AGAIN) {
                     printf("SEND ERROR %d\n", (int)e);
                     failed = true;

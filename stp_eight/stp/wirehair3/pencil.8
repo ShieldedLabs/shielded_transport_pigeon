@@ -1,0 +1,353 @@
+// The heavy core: solve (A + theta B) x = rhs for binary h x f matrices A, B
+// (f <= h <= 64) over GF(2^64) (Rust stp_rust/src/wirehair3/pencil.rs):
+// singular-B deflation, binary left inverse of B_core, then cyclic Krylov
+// chains of T. Matrix work is on u64 bit masks; data work goes to the tape.
+using #import _ "kernels"
+using #import _ "tape"
+
+// In-place 64x64 bit-matrix transpose: bit j of a[i] becomes bit i of a[j].
+func wh3_transpose64(a [*]uint64) void {
+    var j uint64 = 32
+    var m uint64 = 0x0000_0000_FFFF_FFFF
+    for j != 0 {
+        var k uint64 = 0
+        for k < 64 {
+            var t = ((a[k] >> j) ^ a[k + j]) & m
+            a[k] ^= t << j
+            a[k + j] ^= t
+            k = (k + j + 1) & ~j
+        }
+        j >>= 1
+        m ^= m << j
+    }
+}
+
+#inline func wh3_parity(x uint64) uint64 { return wh3_popcnt(x) & 1 }
+#inline func wh3_msb(x uint64) uint64 { return 63 - wh3_clz(x) }
+#inline func wh3_full(n uint64) uint64 {
+    if n == 64 { return 0xFFFF_FFFF_FFFF_FFFF }
+    return (1.(uint64) << n) - 1
+}
+#inline func wh3_tape_acc1(t *Wh3Tape, dst uint32, s uint32) void {
+    var a [1]uint32
+    a[0] = s
+    wh3_tape_acc(t, dst, a.data, 1)
+}
+#inline func wh3_tape_set1(t *Wh3Tape, dst uint32, s uint32) void {
+    var a [1]uint32
+    a[0] = s
+    wh3_tape_set(t, dst, a.data, 1)
+}
+
+// Sifts v against the pivot basis; returns the remainder, *cm the combination.
+func wh3_pencil_sift(v uint64, piv_vec [*]uint64, piv_comb [*]uint64, cm_out *uint64) uint64 {
+    var rem = v
+    var cm uint64 = 0
+    for rem != 0 {
+        var m = wh3_msb(rem)
+        if piv_vec[m] == 0 { break }
+        rem ^= piv_vec[m]
+        cm ^= piv_comb[m]
+    }
+    cm_out.* = cm
+    return rem
+}
+
+// False when the pencil has a nontrivial binary null vector. On success the
+// tape writes the f solution blocks to slots out..out+f. a, b (h rows) and
+// the rhs slots rhs..rhs+h are consumed as scratch.
+func wh3_pencil_solve(tape *Wh3Tape, h uint64, f uint64, a [*]uint64, b [*]uint64, rhs uint32, out uint32) bool {
+    if f > h { return false }
+    if f == 0 { return true }
+    var row_act = wh3_full(h)
+    var col_act = wh3_full(f)
+    var st_p [64]uint64; var st_q [64]uint64; var st_v [64]uint64; var st_ua [64]uint64; var st_ub [64]uint64
+    var nsteps uint64 = 0
+
+    // ---- 1. Singular-B deflation.
+    for col_act != 0 {
+        var colvec [64]uint64
+        for var r uint64 = 0; r < h {
+            if (row_act >> r) & 1 != 0 { colvec[r] = b[r] & col_act }
+            r += 1
+        }
+        wh3_transpose64(colvec.data)
+        var pv [64]uint64
+        var pc [64]uint64
+        var kernel uint64 = 0
+        var cols = col_act
+        for cols != 0 {
+            var j = wh3_ctz(cols)
+            cols &= cols - 1
+            var vec = colvec[j]
+            var comb = 1.(uint64) << j
+            for vec != 0 {
+                var m = wh3_msb(vec)
+                if pv[m] == 0 { pv[m] = vec; pc[m] = comb; break }
+                vec ^= pv[m]
+                comb ^= pc[m]
+            }
+            if vec == 0 { kernel = comb; break }
+        }
+        if kernel == 0 { break }
+        var v = kernel
+        var amask uint64 = 0
+        var rows = row_act
+        for rows != 0 {
+            var r = wh3_ctz(rows)
+            rows &= rows - 1
+            amask |= wh3_parity(a[r] & v) << r
+        }
+        if amask == 0 { return false }
+        var p = wh3_ctz(amask)
+        var q = wh3_ctz(v)
+        var qbit = 1.(uint64) << q
+        rows = row_act
+        for rows != 0 {
+            var r = wh3_ctz(rows)
+            rows &= rows - 1
+            a[r] = (a[r] & ~qbit) | (((amask >> r) & 1) << q)
+            b[r] &= ~qbit
+        }
+        var el = amask & ~(1.(uint64) << p)
+        for el != 0 {
+            var r = wh3_ctz(el)
+            el &= el - 1
+            a[r] ^= a[p]
+            b[r] ^= b[p]
+            wh3_tape_acc1(tape, rhs + r.(uint32), rhs + p.(uint32))
+        }
+        col_act &= ~qbit
+        row_act &= ~(1.(uint64) << p)
+        st_p[nsteps] = p; st_q[nsteps] = q; st_v[nsteps] = v
+        st_ua[nsteps] = a[p] & col_act; st_ub[nsteps] = b[p] & col_act
+        nsteps += 1
+    }
+
+    // ---- 2. Left inverse of B_core, T = L A_core.
+    var mc = wh3_popcnt(col_act)
+    var core_cols [64]uint64
+    {
+        var c = col_act
+        var i uint64 = 0
+        for c != 0 { core_cols[i] = wh3_ctz(c); c &= c - 1; i += 1 }
+    }
+    var core_idx [64]uint64
+    for var i uint64 = 0; i < mc { core_idx[core_cols[i]] = i; i += 1 }
+    var lcomb [64]uint64
+    if mc > 0 {
+        var bb [64]uint64
+        var comb [64]uint64
+        var rows = row_act
+        for rows != 0 {
+            var r = wh3_ctz(rows)
+            rows &= rows - 1
+            bb[r] = b[r] & col_act
+            comb[r] = 1.(uint64) << r
+        }
+        var unpiv = row_act
+        for var i uint64 = 0; i < mc {
+            var bit = 1.(uint64) << core_cols[i]
+            var cand = unpiv
+            var pr uint64 = 64
+            for cand != 0 {
+                var r = wh3_ctz(cand)
+                cand &= cand - 1
+                if bb[r] & bit != 0 { pr = r; break }
+            }
+            if pr == 64 { return false }
+            unpiv &= ~(1.(uint64) << pr)
+            var pb = bb[pr]; var pcomb = comb[pr]
+            var sh = core_cols[i]
+            var others = row_act & ~(1.(uint64) << pr)
+            for var r uint64 = 0; r < 64 {
+                var m = (0.(uint64) - ((bb[r] >> sh) & 1)) & (0.(uint64) - ((others >> r) & 1))
+                bb[r] ^= pb & m
+                comb[r] ^= pcomb & m
+                r += 1
+            }
+            lcomb[i] = pr
+            i += 1
+        }
+        for var i uint64 = 0; i < mc { lcomb[i] = comb[lcomb[i]]; i += 1 }
+    }
+    var t [64]uint64
+    for var i uint64 = 0; i < mc {
+        var acc uint64 = 0
+        var rows = lcomb[i]
+        for rows != 0 {
+            var r = wh3_ctz(rows)
+            rows &= rows - 1
+            acc ^= a[r]
+        }
+        // compress(acc & col_act)
+        var cr uint64 = 0
+        var bits = acc & col_act
+        for bits != 0 {
+            var j = wh3_ctz(bits)
+            bits &= bits - 1
+            cr |= 1.(uint64) << core_idx[j]
+        }
+        t[i] = cr
+        i += 1
+    }
+
+    // ---- 3. Krylov chains of T.
+    var w [64]uint64
+    var piv_vec [64]uint64
+    var piv_comb [64]uint64
+    var ch_start [64]uint64; var ch_len [64]uint64; var ch_cm [64]uint64
+    var nchains uint64 = 0
+    var kk uint64 = 0
+    for kk < mc {
+        var seed uint64 = 0
+        for piv_vec[seed] != 0 { seed += 1 }
+        var start = kk
+        var v = 1.(uint64) << seed
+        for {
+            var cm uint64 = 0
+            var rem = wh3_pencil_sift(v, piv_vec.data, piv_comb.data, *cm)
+            if rem != 0 {
+                w[kk] = v
+                var m = wh3_msb(rem)
+                piv_vec[m] = rem
+                piv_comb[m] = cm ^ (1.(uint64) << kk)
+                kk += 1
+                // v = T v
+                var tvr uint64 = 0
+                for var i uint64 = 0; i < mc { tvr |= wh3_parity(t[i] & v) << i; i += 1 }
+                v = tvr
+            } else {
+                ch_start[nchains] = start; ch_len[nchains] = kk - start; ch_cm[nchains] = cm
+                nchains += 1
+                break
+            }
+        }
+    }
+    var g [64]uint64
+    for var j uint64 = 0; j < mc {
+        var cm uint64 = 0
+        wh3_pencil_sift(1.(uint64) << j, piv_vec.data, piv_comb.data, *cm)
+        var bits = cm
+        for bits != 0 {
+            var r = wh3_ctz(bits)
+            bits &= bits - 1
+            g[r] ^= lcomb[j]
+        }
+        j += 1
+    }
+
+    // ---- Data: y' = G rhs.
+    var y = wh3_tape_alloc(tape, mc)
+    var x = wh3_tape_alloc(tape, mc)
+    {
+        var rm [64]uint64
+        for var i uint64 = 0; i < mc {
+            var bits = g[i]
+            for bits != 0 {
+                var r = wh3_ctz(bits)
+                bits &= bits - 1
+                rm[r] |= 1.(uint64) << i
+            }
+            i += 1
+        }
+        for var i uint64 = 0; i < mc {
+            var at = wh3_tape_begin(tape, false, y + i.(uint32))
+            for var r uint64 = 0; r < h {
+                if (rm[r] >> i) & 1 != 0 { wh3_tape_push_src(tape, rhs + r.(uint32)) }
+                r += 1
+            }
+            wh3_tape_end_srcs(tape, at)
+            i += 1
+        }
+    }
+    // Chains in reverse.
+    for var ci = nchains; ci > 0 {
+        ci -= 1
+        var start = ch_start[ci]; var len = ch_len[ci]; var cm = ch_cm[ci]
+        var self_mask = (cm >> start) & wh3_full(len)
+        var pinv = wh3_gf64_inv((1.(uint64) << len) | self_mask)
+        var last = start + len - 1
+        var xl = x + last.(uint32)
+        wh3_tape_set1(tape, xl, y + last.(uint32))
+        for var j = last; j > start {
+            j -= 1
+            wh3_tape_xtime_xor(tape, xl, y + j.(uint32))
+        }
+        wh3_tape_mul(tape, xl, pinv)
+        for var j = last; j > start {
+            j -= 1
+            var xj = x + j.(uint32)
+            wh3_tape_set1(tape, xj, y + j.(uint32) + 1)
+            wh3_tape_mulx_xor(tape, xj, x + j.(uint32) + 1)
+            if (self_mask >> (j + 1 - start)) & 1 != 0 { wh3_tape_acc1(tape, xj, xl) }
+        }
+        var dep = cm & wh3_full(start)
+        for dep != 0 {
+            var r = wh3_ctz(dep)
+            dep &= dep - 1
+            wh3_tape_acc1(tape, y + r.(uint32), xl)
+        }
+    }
+    // z = W x, scattered to the core columns.
+    {
+        var wm [64]uint64
+        for var k2 uint64 = 0; k2 < mc {
+            var bits = w[k2]
+            for bits != 0 {
+                var i = wh3_ctz(bits)
+                bits &= bits - 1
+                wm[core_cols[i]] |= 1.(uint64) << k2
+            }
+            k2 += 1
+        }
+        var cols = col_act
+        for cols != 0 {
+            var c = wh3_ctz(cols)
+            cols &= cols - 1
+            var at = wh3_tape_begin(tape, false, out + c.(uint32))
+            var m = wm[c]
+            for m != 0 {
+                var k3 = wh3_ctz(m)
+                m &= m - 1
+                wh3_tape_push_src(tape, x + k3.(uint32))
+            }
+            wh3_tape_end_srcs(tape, at)
+        }
+    }
+    // ---- Deflation back substitution, newest first.
+    for var si = nsteps; si > 0 {
+        si -= 1
+        var p = st_p[si]; var q = st_q[si]
+        var wq = out + q.(uint32)
+        var rp = rhs + p.(uint32)
+        if st_ub[si] != 0 {
+            var at = wh3_tape_begin(tape, false, wq)
+            var bits = st_ub[si]
+            for bits != 0 {
+                var j = wh3_ctz(bits)
+                bits &= bits - 1
+                wh3_tape_push_src(tape, out + j.(uint32))
+            }
+            wh3_tape_end_srcs(tape, at)
+            wh3_tape_xtime_xor(tape, wq, rp)
+        } else {
+            wh3_tape_set1(tape, wq, rp)
+        }
+        var at = wh3_tape_begin(tape, true, wq)
+        var bits = st_ua[si]
+        for bits != 0 {
+            var j = wh3_ctz(bits)
+            bits &= bits - 1
+            wh3_tape_push_src(tape, out + j.(uint32))
+        }
+        wh3_tape_end_srcs(tape, at)
+        bits = st_v[si] & ~(1.(uint64) << q)
+        for bits != 0 {
+            var j = wh3_ctz(bits)
+            bits &= bits - 1
+            wh3_tape_acc1(tape, out + j.(uint32), wq)
+        }
+    }
+    return true
+}

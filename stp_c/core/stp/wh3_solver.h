@@ -24,7 +24,8 @@ typedef struct wh3_graph {
 /* Reusable scratch for a plan; buffers keep their capacity. */
 typedef struct wh3_workspace {
     wh3_u32v pass2_ops;
-    wh3_u32v row_off, row_cols, col_off, col_rows, row_hot, col_fill;
+    wh3_u32v row_off, row_cols, col_off, col_rows, col_fill;
+    wh3_u64v row_hot; /* peel row state: degree << 32 | xor of active columns */
     wh3_u8v row_used, col_state;
     wh3_u32v col_uidx, queue;
     wh3_p32v order;
@@ -37,13 +38,13 @@ typedef struct wh3_workspace {
     wh3_u64v dense, heavy_a, heavy_b;
     wh3_gj_ws gj;
     wh3_u64v bucket_bits;
-    wh3_u16v tmp_cols;
+    wh3_u32v tmp_cols; /* wh3_col */
     wh3_u32v row_pos;
     wh3_u32v bkt_off, bkt_cur, bkt_cols;
     wh3_blkv scratch;
     wh3_tape tape;   /* the recorded data work of the last plan */
     size_t last_inactive;
-    wh3_u16v out_cols; /* supports of requested outputs (max_supp_deg each) */
+    wh3_u32v out_cols; /* wh3_col supports of requested outputs (max_supp_deg each) */
     wh3_u64v out_mask;
 } wh3_workspace;
 
@@ -60,7 +61,7 @@ typedef struct wh3_direct_form {
     wh3_u32v inactive;
     wh3_u8v col_state;
 } wh3_direct_form;
-void wh3_direct_form_push_sum(const wh3_direct_form *df, wh3_tape *tape, const uint16_t *cols, size_t ncols,
+void wh3_direct_form_push_sum(const wh3_direct_form *df, wh3_tape *tape, const wh3_col *cols, size_t ncols,
                               wh3_u64v *mask);
 size_t wh3_direct_form_bytes(const wh3_direct_form *df);
 void wh3_direct_form_free(wh3_direct_form *df);

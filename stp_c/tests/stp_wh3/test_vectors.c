@@ -1,7 +1,7 @@
 /*
  * test_vectors.c -- C port of Rust STP tests/wirehair3_vectors.rs: the
- * Wirehair V3 golden vectors of the C++ reference (catid/wirehair fab0d13,
- * copied to golden/) and randomized round trips.
+ * Wirehair V3 golden vectors of the C++ reference (catid/wirehair 431f9c4,
+ * WHV3K001; ../stp_rust/tests/data/wirehair3/golden) and randomized round trips.
  * Usage: test_vectors <golden dir>
  */
 #define _POSIX_C_SOURCE 200809L

@@ -44,6 +44,8 @@ type Stp_Netwatch struct {
     opened bool; watching bool
     first_event_ns uint64; last_event_ns uint64; next_fallback_ns uint64
     source_failures uint64; events uint64; checks uint64; broken uint64
+    // Rust NETWORK_WATCH_POLL_NS (2eda6c0): the watcher is read at most once per ms.
+    next_poll_ns uint64
     // Address table of the last check.
     // truncated: the table was full, so a missing address is no evidence of a change.
     count uint64; truncated bool; address [4096]uint8; interface [256]uint64; flags [256]uint64
@@ -479,7 +481,9 @@ func stp_netwatch_poll(w *Stp_Netwatch, now uint64, source_failures uint64) uint
         return 2
     }
     #if #config.target_os == .macos || #config.target_os == .windows {
-        if w.watching && poll_os(w) {
+        var read = false
+        if w.watching && now >= w.next_poll_ns { w.next_poll_ns = now + 1000000; read = poll_os(w) }
+        if read {
             w.events += 1
             if w.first_event_ns == 0 { w.first_event_ns = now }
             w.last_event_ns = now

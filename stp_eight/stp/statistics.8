@@ -5,6 +5,32 @@
 using #import _ "wire"
 #local using #import _ "fec/math"
 
+// Startup retention (Rust StartupRetainInfo, stp.rs:1789).
+type Stp_Startup_Retain_Info struct {
+   stalled uint64               // new sending waited for retention room at least once
+   timed_out uint64             // retention ended at the stall time limit
+   stall_ns uint64              // cumulative time new sending waited for room
+   fec_units uint64             // FEC units started under retention
+   plain_messages uint64        // single-datagram messages started under retention
+   topup_rounds uint64          // deficit top-up rounds beyond the repair plan
+   plain_resends uint64         // single-datagram resends
+   released_unconfirmed uint64  // retained messages released without a delivery confirmation
+   unretained uint64            // started in startup without retention: can never fit the quota
+   peak_bytes uint64            // most bytes retention held at once
+}
+func stp_startup_retain_info_merge(a *Stp_Startup_Retain_Info, b *Stp_Startup_Retain_Info) void {
+   a.stalled |= b.stalled
+   a.timed_out |= b.timed_out
+   a.stall_ns += b.stall_ns
+   a.fec_units += b.fec_units
+   a.plain_messages += b.plain_messages
+   a.topup_rounds += b.topup_rounds
+   a.plain_resends += b.plain_resends
+   a.released_unconfirmed += b.released_unconfirmed
+   a.unretained += b.unretained
+   a.peak_bytes = stp_math_max(a.peak_bytes, b.peak_bytes)
+}
+
 type Stp_Slipstream_Info struct {
    heads_evaluated uint64
    heads_eligible uint64
@@ -62,6 +88,10 @@ type Stp_Budget_Base_Info struct {
 }
 type Stp_Connection_Stats struct {
    slipstream Stp_Slipstream_Info
+   startup_retain Stp_Startup_Retain_Info
+   // PQ piece trains sent, and those abandoned before all continuations went out.
+   pq_piece_trains uint64
+   pq_piece_trains_abandoned uint64
    category_bonus_messages uint64
    category_bonus_repairs uint64
    event_repair Stp_Event_Repair_Info

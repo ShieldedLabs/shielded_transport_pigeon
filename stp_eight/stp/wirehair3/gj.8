@@ -1,0 +1,251 @@
+// Blocked Gauss-Jordan elimination over GF(2) with deferred block data
+// (Rust stp_rust/src/wirehair3/gj.rs). Coefficient bits are eliminated
+// eagerly; block data is deferred per block of pivots and applied through
+// combination tables recorded on the tape (the M4RI idea).
+using #import _ "kernels"
+using #import _ "tape"
+
+const WH3_GJ_BLOCK uint64 = 48
+const WH3_GJ_GB uint64 = 6
+const WH3_GJ_SMALL_U uint64 = 128
+const WH3_GJ_SMALL_BLOCK uint64 = 24
+
+type Wh3GjWs struct {
+    perm Wh3VecU32   // logical row -> physical data row
+    blk Wh3VecU64
+    wmask Wh3VecU64
+    wpiv_r [64]uint64 // pivots of the current word: logical row
+    wpiv_m [64]uint64 //   and the mask absorbed before pivoting
+    wpiv_n uint64
+    wtab Wh3VecU64
+    wcur uint64
+    wcol Wh3VecU64
+    wload bool
+}
+func wh3_gjws_free(ws *Wh3GjWs) void {
+    wh3_v32_free(*ws.perm); wh3_v64_free(*ws.blk); wh3_v64_free(*ws.wmask)
+    wh3_v64_free(*ws.wtab); wh3_v64_free(*ws.wcol)
+}
+
+// Brings the bit words right of word wcur up to date with its pivots.
+func wh3_gj_flush_word(bits [*]uint64, uw uint64, nrows uint64, ws *Wh3GjWs) void {
+    var w = ws.wcur
+    if ws.wload {
+        for var i uint64 = 0; i < nrows { bits[i * uw + w] = ws.wcol.p[i]; i += 1 }
+        ws.wload = false
+    }
+    var np = ws.wpiv_n
+    var tw = uw - w - 1
+    if np == 0 { return }
+    if tw == 0 {
+        ws.wpiv_n = 0
+        wh3_zero(ws.wmask.p, nrows * 8)
+        return
+    }
+    for var t uint64 = 0; t < np {
+        var r = ws.wpiv_r[t]
+        var m = ws.wpiv_m[t]
+        for m != 0 {
+            var si = wh3_ctz(m)
+            m &= m - 1
+            var rs = ws.wpiv_r[si]
+            for var x = w + 1; x < uw { bits[r * uw + x] ^= bits[rs * uw + x]; x += 1 }
+        }
+        t += 1
+    }
+    var ng = wh3_div_ceil(np, 8)
+    wh3_v64_zeroed(*ws.wtab, ng * 256 * tw)
+    for var g uint64 = 0; g < ng {
+        var cnt = wh3_min(np - 8 * g, 8)
+        var tg = ws.wtab.p + g * 256 * tw
+        for var v uint64 = 1; v < (1.(uint64) << cnt) {
+            var low = wh3_ctz(v)
+            var rest = v & (v - 1)
+            var r = ws.wpiv_r[8 * g + low]
+            for var x uint64 = 0; x < tw { tg[v * tw + x] = tg[rest * tw + x] ^ bits[r * uw + w + 1 + x]; x += 1 }
+            v += 1
+        }
+        g += 1
+    }
+    for var i uint64 = 0; i < nrows {
+        var m = ws.wmask.p[i]
+        if m != 0 {
+            ws.wmask.p[i] = 0
+            var row = bits + i * uw + w + 1
+            for var g uint64 = 0; g < ng {
+                var v = (m >> (8 * g)) & 255
+                if v != 0 {
+                    var e = ws.wtab.p + (g * 256 + v) * tw
+                    for var x uint64 = 0; x < tw { row[x] ^= e[x]; x += 1 }
+                }
+                g += 1
+            }
+        }
+        i += 1
+    }
+    ws.wpiv_n = 0
+}
+
+// Resumable elimination: start, then block until it returns true.
+type Wh3GjRun struct {
+    rank uint64
+    col uint64
+    tab uint32
+    done bool
+    bs uint64
+    gb uint64
+}
+
+// u is the column count (an upper bound on the pivots).
+func wh3_gj_start(run *Wh3GjRun, nrows uint64, u uint64, tape *Wh3Tape, ws *Wh3GjWs) void {
+    wh3_v32_resize(*ws.perm, 0, 0)
+    wh3_v32_reserve(*ws.perm, nrows)
+    for var i uint64 = 0; i < nrows { ws.perm.p[i] = i.(uint32); i += 1 }
+    ws.perm.n = nrows
+    wh3_v64_zeroed(*ws.blk, nrows)
+    wh3_v64_zeroed(*ws.wmask, nrows)
+    ws.wpiv_n = 0
+    ws.wcur = 0
+    ws.wload = false
+    wh3_v64_zeroed(*ws.wcol, nrows)
+    var bs = WH3_GJ_BLOCK; var gb = WH3_GJ_GB
+    if u < WH3_GJ_SMALL_U { bs = WH3_GJ_SMALL_BLOCK; gb = 4 }
+    run.tab = wh3_tape_alloc(tape, wh3_div_ceil(wh3_min(bs, wh3_max(u, 1)), gb) << gb)
+    run.rank = 0; run.col = 0; run.done = false; run.bs = bs; run.gb = gb
+}
+
+#inline func wh3_pv(col uint64, row uint64) uint64 { return (col << 32) | row }
+
+// One block of pivots; true when the elimination is complete. Pivots are
+// appended to pivots as (column << 32) | logical row.
+func wh3_gj_block(run *Wh3GjRun, bits [*]uint64, uw uint64, u uint64, nrows uint64, eligible uint64, tape *Wh3Tape, base uint32, ws *Wh3GjWs, pivots *Wh3VecU64) bool {
+    if run.done || run.col >= u || run.rank >= eligible {
+        wh3_gj_flush_word(bits, uw, nrows, ws)
+        run.done = true
+        return true
+    }
+    var tab = run.tab
+    var rank = run.rank
+    var col = run.col
+    var before [48]uint64
+    var pphys [48]uint64
+    var n uint64 = 0
+    var wcol = ws.wcol.p
+    var blk = ws.blk.p
+    var wmask = ws.wmask.p
+    var perm = ws.perm.p
+    for col < u && n < run.bs && rank < eligible {
+        var w = col / 64
+        var sh = col % 64
+        if w != ws.wcur || !ws.wload {
+            wh3_gj_flush_word(bits, uw, nrows, ws)
+            ws.wcur = w
+            for var i uint64 = 0; i < nrows { wcol[i] = bits[i * uw + w]; i += 1 }
+            ws.wload = true
+        }
+        var bit = 1.(uint64) << sh
+        var pr = rank
+        for pr < eligible && (wcol[pr] & bit) == 0 { pr += 1 }
+        if pr == eligible { col += 1; continue }
+        if pr != rank {
+            for var x = w + 1; x < uw {
+                var t = bits[pr * uw + x]; bits[pr * uw + x] = bits[rank * uw + x]; bits[rank * uw + x] = t
+                x += 1
+            }
+            var t = wcol[pr]; wcol[pr] = wcol[rank]; wcol[rank] = t
+            var tp = perm[pr]; perm[pr] = perm[rank]; perm[rank] = tp
+            t = blk[pr]; blk[pr] = blk[rank]; blk[rank] = t
+            t = wmask[pr]; wmask[pr] = wmask[rank]; wmask[rank] = t
+        }
+        before[n] = blk[rank]
+        blk[rank] = 0
+        ws.wpiv_r[ws.wpiv_n] = rank
+        ws.wpiv_m[ws.wpiv_n] = wmask[rank]
+        ws.wpiv_n += 1
+        wmask[rank] = 0
+        var pw = wcol[rank]
+        var blkbit = 1.(uint64) << n
+        var wbit = 1.(uint64) << (ws.wpiv_n - 1)
+        var pm = wmask[rank]; var pb = blk[rank]
+        for var i uint64 = 0; i < nrows {
+            var mask = 0.(uint64) - ((wcol[i] >> sh) & 1)
+            wcol[i] ^= pw & mask
+            blk[i] ^= blkbit & mask
+            wmask[i] ^= wbit & mask
+            i += 1
+        }
+        wcol[rank] = pw
+        wmask[rank] = pm
+        blk[rank] = pb
+        wh3_v64_push(pivots, wh3_pv(col, rank))
+        pphys[n] = perm[rank].(uint64)
+        n += 1
+        rank += 1
+        col += 1
+    }
+    if n == 0 {
+        wh3_gj_flush_word(bits, uw, nrows, ws)
+        run.done = true
+        return true
+    }
+    for var t uint64 = 0; t < n {
+        var m = before[t]
+        if m != 0 {
+            var at = wh3_tape_begin(tape, true, base + pphys[t].(uint32))
+            for m != 0 {
+                var s = wh3_ctz(m)
+                m &= m - 1
+                wh3_tape_push_src(tape, base + pphys[s].(uint32))
+            }
+            wh3_tape_end_srcs(tape, at)
+        }
+        t += 1
+    }
+    var gb = run.gb
+    var ge = 1.(uint64) << gb
+    var ngroups = wh3_div_ceil(n, gb)
+    var two [2]uint32
+    for var g uint64 = 0; g < ngroups {
+        var tb = tab + (g * ge).(uint32)
+        for var v uint64 = 1; v < ge {
+            var low = wh3_ctz(v)
+            if gb * g + low < n {
+                var rest_v = v & (v - 1)
+                var p = base + pphys[gb * g + low].(uint32)
+                if rest_v == 0 {
+                    two[0] = p
+                    wh3_tape_set(tape, tb + v.(uint32), two.data, 1)
+                } else if wh3_ilog2(rest_v) + gb * g < n {
+                    two[0] = tb + rest_v.(uint32); two[1] = p
+                    wh3_tape_set(tape, tb + v.(uint32), two.data, 2)
+                }
+            }
+            v += 1
+        }
+        g += 1
+    }
+    for var i uint64 = 0; i < nrows {
+        var m = blk[i]
+        if m != 0 {
+            blk[i] = 0
+            var at = wh3_tape_begin(tape, true, base + perm[i])
+            for var g uint64 = 0; g < ngroups {
+                var v = (m >> (gb * g)) & (ge - 1)
+                if v != 0 { wh3_tape_push_src(tape, tab + (g * ge + v).(uint32)) }
+                g += 1
+            }
+            wh3_tape_end_srcs(tape, at)
+        }
+        i += 1
+    }
+    run.rank = rank
+    run.col = col
+    return false
+}
+
+// Eliminates over nrows rows of uw words; see gj.rs eliminate.
+func wh3_gj_eliminate(bits [*]uint64, uw uint64, u uint64, nrows uint64, eligible uint64, tape *Wh3Tape, base uint32, ws *Wh3GjWs, pivots *Wh3VecU64) void {
+    var run Wh3GjRun
+    wh3_gj_start(*run, nrows, u, tape, ws)
+    for !wh3_gj_block(*run, bits, uw, u, nrows, eligible, tape, base, ws, pivots) {}
+}

@@ -71,10 +71,28 @@ fn make(port: u16, listen: Option<&IdentityKeyPair>) -> (Arc<AtomicBool>, std::t
     (stop, join, ep)
 }
 
+/// The identity of SEED: pqIK3, or with STP_IK=1 a Noise IK key whose X25519
+/// private key is the seed's first 32 bytes (cpeer.c does the same).
+fn identity(seed: &[u8; 128]) -> IdentityKeyPair {
+    if std::env::var("STP_IK").is_ok_and(|v| v == "1") {
+        let mut private = [0u8; 32];
+        private.copy_from_slice(&seed[..32]);
+        let public = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(private).to_bytes();
+        IdentityKeyPair {
+            magic1: CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b,
+            private: private.to_vec(),
+            public: public.to_vec(),
+            pq: None,
+        }
+    } else {
+        new_pq_keypair_from_identity_seed(seed)
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let port: u16 = a[2].parse().unwrap();
-    let me = new_pq_keypair_from_identity_seed(&seed(&a[3]));
+    let me = identity(&seed(&a[3]));
     println!("ID {}", hexs(&me.public));
     if a[1] == "server" {
         let secs: u64 = std::env::var("PQ_PEER_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
@@ -106,7 +124,7 @@ fn main() {
         let _ = join.join();
         return;
     }
-    let peer = new_pq_keypair_from_identity_seed(&seed(&a[4]));
+    let peer = identity(&seed(&a[4]));
     let n: usize = a[5].parse().unwrap();
     let size: usize = a[6].parse().unwrap();
     let (stop, join, mut ep) = make(0, None);
@@ -150,7 +168,7 @@ fn main() {
         let len = if size == 0 { 1 + (i * 7919) % 60000 } else { size };
         let data = message(len, i as u64 + 1);
         let mut m = data.clone();
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + Duration::from_secs(std::env::var("ECHO_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
         while !ep.try_send(pk, 0, Dscp::BestEffort, &mut m) {
             assert!(Instant::now() < until, "send admission timeout");
             std::thread::sleep(Duration::from_micros(100));

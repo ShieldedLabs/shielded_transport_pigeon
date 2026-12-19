@@ -1,5 +1,6 @@
 // Ported from connection.lbc; Shielded Labs STP wire6 (MIT).
 using #import _ "association"
+using #import _ "fec_pq/fec_pq"
 using #import _ "wire"
 using #import _ "crypto/wipe"
 using #import _ "wirehair/codec"
@@ -9,6 +10,7 @@ using #import _ "connection_cc"
 using #import _ "cc_delay"
 using #import _ "cc_rate_cap"
 using #import _ "pool_window"
+using #import _ "fec/risk"
 using #import _ "receive/receiver"
 using #import _ "send/queue"
 using #import _ "send/framing"
@@ -61,6 +63,8 @@ type Stp_Connection_Config struct {
     arena_epoch uint64
     codec_work [*]uint8
     memory [*]uint8
+    // 1 turns startup retention off (Rust STP_STARTUP_RETAIN=0 / set_startup_retain(false)).
+    startup_retain_off uint64
     sources *Stp_Send_Source
     source_count uint64
     units *Stp_Send_Unit
@@ -109,6 +113,8 @@ type Stp_Connection_Event struct {
 }
 
 type Stp_Connection struct {
+    // PQ symbol pieces (PROTOCOL.md "PQ symbol pieces"): trains being reassembled.
+    pq_pieces FecPqPieceAssembler
     stats Stp_Connection_Stats
     rx_tracker Stp_Rx_Seq_Tracker
     stats_pacing_active bool
@@ -211,6 +217,11 @@ type Stp_Connection struct {
     encode_slice_now uint64
     service_deadline uint64
     pacing_granted uint64
+    // Rust pace_wake_ns: when a pacing-limited pass expects a batch of credit (0: not limited).
+    pace_wake_ns uint64
+    // The service deadline before the 500 us active retry, and whether that retry applies.
+    service_base_deadline uint64
+    service_active_retry uint64
     pacing_remaining uint64
     rate_upps uint64
     allowed_flight uint64
@@ -247,15 +258,21 @@ func stp_connection_stats(c *Stp_Connection, out *Stp_Connection_Stats) void {
     (out).packets_lost = ((c).cc).packets_lost
     (out).spurious_losses = ((c).cc).spurious_losses
     (out).tu_probes_lost = ((c).cc).tu_probes_lost
+    (out).pq_piece_trains = ((c).send).piece_trains_sent
+    (out).pq_piece_trains_abandoned = ((c).send).piece_trains_abandoned
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
         stp_slipstream_info_merge(*((out).slipstream), *((q).slipstream_info))
+        stp_startup_retain_info_merge(*((out).startup_retain), *((q).startup_info))
         stp_event_repair_info_merge(*((out).event_repair), *((q).event_info))
         stp_budget_base_info_merge(*((out).budget_base), *((q).budget_info))
         (out).category_bonus_messages += (q).category_bonus_messages
         (out).category_bonus_repairs += (q).category_bonus_repairs
         qi += (1).(uint64)
     }
+    ((out).startup_retain).stalled = ((c).ids).startup_stalled_any
+    ((out).startup_retain).timed_out = ((c).ids).startup_timed_out
+    ((out).startup_retain).stall_ns = ((c).ids).startup_stall_ns
     ((out).event_repair).accepted_dropped += ((c).cc).accepted_dropped
     ((out).event_repair).missing_anchor += ((c).cc).accepted_missing_anchor
     if ((c).primary != null) {
@@ -329,7 +346,8 @@ func stp_connection_stats(c *Stp_Connection, out *Stp_Connection_Stats) void {
             }
         }
     }
-    var unique bool = stp_ack_receive(*((c).ack), (c).receive_nonce, (c).receive_now, (((c).receive_ce || (c).application_full) || (over_cap != 0)), *((c).ack_timer), (((c).cc).rtt_mean * (100).(uint64)), (c).receive_bytes)
+    // ACK delay from Rust stats.rtt_us: the windowed RTT_mean, 0 before the first sample.
+    var unique bool = stp_ack_receive(*((c).ack), (c).receive_nonce, (c).receive_now, (((c).receive_ce || (c).application_full) || (over_cap != 0)), *((c).ack_timer), (((c).cc).telemetry).rtt_us, (c).receive_bytes)
     if (unique && ((c).receive_ce == false)) {
         ((c).stats).rx_app_overload_ce_marks += (((c).application_full)).(uint64)
         ((c).stats).rx_rate_cap_ce_marks += over_cap
@@ -379,6 +397,8 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
     (c).network_credit = (0).(uint64)
     (c).network_pacing_ns = now
     (c).pacing_granted = (0).(uint64)
+    (c).pace_wake_ns = (0).(uint64)
+    (c).service_active_retry = (0).(uint64)
     (c).pacing_remaining = (0).(uint64)
     (c).rate_upps = (0).(uint64)
 }
@@ -549,6 +569,12 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             i += (1).(uint64)
         }
     }
+    // Any accepted congestion event resets the risk anchor ratchet to the new anchor
+    // (Rust push_accepted_cc_event).
+    for var i uint64 = (0).(uint64); (i < (r).event_count) {
+        stp_target_risk_event(*(((c).primary).risk), *(((c).primary).cfg), now, ((c).cc).event_rate_upps)
+        i += (1).(uint64)
+    }
     if ((((r).recovery_proof != 0) && (((c).cc).current_tu > STP_RECOVERY_SMALL)) && (stp_recovery_ready(*(((c).cc).recovery), observed, ((c).cc).current_tu) != 0)) {
         stp_connection_cc_downshift(*((c).cc), observed, ((c).primary).duplicate_pending, pending_data)
     }
@@ -664,6 +690,16 @@ func stp_connection_init(c *Stp_Connection, cfg *Stp_Connection_Config, now uint
         stp_zero[Stp_Connection](c)
     }
     stp_copy((*((c).config)).([*]uint8), (cfg).([*]uint8), ((1).(uint64) * sizeof(Stp_Connection_Config).(uint64)))
+    ((c).ids).started = (0).(uint64)
+    ((c).ids).unseen_count = (0).(uint64)
+    ((c).ids).holding = (0).(uint64)
+    ((c).ids).lifted = (0).(uint64)
+    ((c).ids).startup_disabled = (((cfg).startup_retain_off != 0)).(uint64)
+    ((c).ids).startup_over = (0).(uint64)
+    ((c).ids).startup_timed_out = (0).(uint64)
+    ((c).ids).startup_stall_ns = (0).(uint64)
+    ((c).ids).startup_stall_mark = (0).(uint64)
+    ((c).ids).startup_stalled_any = (0).(uint64)
     var rx_ok bool = false
     if (((cfg).prepared_slots != null) && ((cfg).setup_precleared == 0)) {
         stp_fill((cfg).prepared_slots, ((stp_connection_rx_slots(cfg) * sizeof(Stp_Rx_Slot).(uint64)) * sizeof(uint8).(uint64)), 0)
@@ -958,6 +994,11 @@ func stp_connection_destroy(c *Stp_Connection) bool {
     if (((((((c).association).state != 4) || ((c).event_kind != 0)) || (((c).message).flags != 0)) || ((c).connected_event != 0)) || ((c).closed_event != 0)) {
         return false
     }
+    if (c).pq_pieces.reservation != 0 {
+        stp_rx_release_charge(*(c).rx, (c).pq_pieces.reservation)
+        (c).pq_pieces.reservation = 0
+    }
+    fec_pq_piece_assembler_free(*(c).pq_pieces)
     if (((c).config).incremental != 0) {
         var scanned uint64 = (0).(uint64)
         for (((c).destroy_queue < ((c).send).count) && (scanned < 32)) {
@@ -1091,7 +1132,13 @@ func stp_connection_submit(c *Stp_Connection, data [*]uint8, len uint64, dscp ui
     var f *Stp_Frame = ((_local_3).data).(*Stp_Frame)
     for (((c).receive_pending != 0) && ((((c).message).flags & STP_RX_COMPLETE) == 0)) {
         var before uint64 = (c).receive_cursor
-        var status uint64 = stp_frame_next(stp_connection_plain(c), (c).receive_len, *((c).receive_cursor), f)
+        var status uint64 = (0).(uint64)
+        if c.association.magic1 == STP_PQ3_MAGIC1 {
+            c.rx.pq = 1
+            status = stp_frame_next_pq(stp_connection_plain(c), (c).receive_len, *((c).receive_cursor), f)
+        } else {
+            status = stp_frame_next(stp_connection_plain(c), (c).receive_len, *((c).receive_cursor), f)
+        }
         if (status != 1) {
             (c).receive_pending = (0).(uint64)
             stp_receive_release_wholes(*((c).rx))
@@ -1222,7 +1269,16 @@ func stp_connection_input_plain(c *Stp_Connection, plain [*]uint8, len uint64, n
         var result *Stp_CC_Result = ((_local_7).data).(*Stp_CC_Result)
         var acked bool = stp_connection_cc_ack(*((c).cc), a, now, (ce).(uint64), result)
         // Ack capacity: the bucket clock stops once this ACK resolved the last data in flight.
-        stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, stp_connection_data_active(c))
+        var active bool = stp_connection_data_active(c)
+        stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, active)
+        stp_connection_risk_sync(c)
+        stp_connection_cc_note_risk_limited(*((c).cc), active)
+        if ((result).has_delivery != 0) {
+            // Risk anchor ratchet and app evidence (PROTOCOL.md "Design loss and risk").
+            var limited bool = (((c).cc).risk_window_limited != 0)
+            ((c).cc).risk_window_limited = (0).(uint64)
+            stp_target_risk_delivery(*(((c).primary).risk), *(((c).primary).cfg), now, (result).delivery_rate, (result).delivery_span_ns, limited)
+        }
         // Rust startup_sample (stp.rs:5498) resets the byte pacer at the ACK's
         // clock: startup_packets=0, credit=0, last=now (debt survives). The next
         // service, its local-service exclusion and any repeated service at this
@@ -1265,6 +1321,24 @@ func stp_connection_input_plain(c *Stp_Connection, plain [*]uint8, len uint64, n
     (c).receive_pending = (1).(uint64)
     (c).receive_withhold = false
     (c).suppress_wholes = false
+    // A PQ piece is held until its train completes; the reassembled symbol frame is then
+    // processed as if received whole (Rust pq_pieces).
+    if c.association.magic1 == STP_PQ3_MAGIC1 && (c).receive_len != 0 && fec_pq_piece_kind((plain).*).tag != FEC_PQ_PIECE_NONE {
+        // The assembler's state is reserved once from the receive budget (Rust
+        // PIECE_STATE_BYTES); without it pieces are dropped.
+        if (c).pq_pieces.reservation == 0 && stp_rx_acquire(*(c).rx, FEC_PQ_PIECE_STATE_BYTES) {
+            (c).pq_pieces.reservation = FEC_PQ_PIECE_STATE_BYTES
+        }
+        if (c).pq_pieces.reservation == 0 {
+            (c).receive_len = 0
+        } else if fec_pq_piece_assembler_push(*(c).pq_pieces, nonce, plain, (c).receive_len) == FEC_PQ_PIECE_COMPLETE {
+            plain = fec_pq_piece_assembler_frame(*(c).pq_pieces)
+            (c).receive_plain = plain
+            (c).receive_len = (c).pq_pieces.frame_len
+        } else {
+            (c).receive_len = 0
+        }
+    }
     if ((plain).* != 255) {
         (c).active_ack_feedback = true
     }
@@ -1486,9 +1560,20 @@ func stp_connection_maintenance_deadline(c *Stp_Connection, now uint64) uint64 {
     if ((c).locally_blocked || ((c).shrink_phase != 0)) {
         eligible = (0).(uint64)
     }
-    var wait uint64 = stp_math_max(((1000000000000000).(uint64) / stp_math_max((c).rate_upps, (1).(uint64))), (1).(uint64))
-    if (((c).pacing_remaining != 0) && (((c).startup_packets != 0) || ((c).network_credit >= (stp_cc_network_charge(((c).cc).current_tu) * (1000000).(uint64))))) {
-        wait = (0).(uint64)
+    // Pacing-limited: the pump wakes for this peer when a batch of credit has accrued, not on
+    // the active-retry poll (Rust 0554cbe pace_wake_ns).
+    var wait uint64 = (0).(uint64)
+    if !(((c).pacing_remaining != 0) && (((c).startup_packets != 0) || ((c).network_credit >= (stp_cc_network_charge(((c).cc).current_tu) * (1000000).(uint64))))) {
+        var rate uint64 = stp_math_mul((c).rate_upps, (1).(uint64))
+        wait = stp_math_max(stp_cc_pacing_batch_wait_ns(rate, ((c).cc).current_tu, stp_connection_pace_quantum_ns(c), (c).network_credit, (c).network_debt), (1).(uint64))
+    }
+    (c).pace_wake_ns = (0).(uint64)
+    if ((eligible != 0) && (wait > 0)) {
+        (c).pace_wake_ns = stp_math_add((c).network_pacing_ns, wait)
+        if ((c).service_active_retry != 0) && (((c).cc).in_outage == 0) {
+            // due at the batch (at least PACE_MIN_WAIT_NS away), not at the 500 us poll
+            (c).service_deadline = stp_math_min((c).service_base_deadline, stp_math_max((c).pace_wake_ns, stp_math_add((c).service_now, STP_PACE_QUANTUM_MIN_NS)))
+        }
     }
     // Rust observed_ns: a fresh monotonic read at the pass end, not the pass clock.
     // Packet boundaries inside a pass only overwrite the plan, so they defer
@@ -1569,7 +1654,9 @@ func stp_connection_local_yield(c *Stp_Connection, now uint64, reason uint64) vo
         var earned uint64 = stp_cc_rate_mul_div(rate, stp_math_sub(now, (c).network_pacing_ns), (1000000000).(uint64))
         var payment uint64 = stp_math_min((c).network_debt, (earned / (2).(uint64)))
         var raw uint64 = stp_math_add((c).network_credit, (earned - payment))
-        clip = stp_cc_rate_mul_div(stp_math_sub(raw, stp_math_mul(charge, (4000000).(uint64))), (1000000000).(uint64), stp_math_max(rate, (1).(uint64)))
+        // over the backlogged credit cap (Rust 0554cbe: a batch plus the wake slack)
+        var cap uint64 = stp_cc_pacing_cap((c).rate_upps, ((c).cc).current_tu, stp_connection_pace_quantum_ns(c))
+        clip = stp_cc_rate_mul_div(stp_math_sub(raw, cap), (1000000000).(uint64), stp_math_max(rate, (1).(uint64)))
     }
     var pause uint64 = stp_math_min(stp_math_min(stp_math_sub(now, ((c).cc).local_plan_observed_ns), stp_math_sub(now, late)), clip)
     var reason uint64 = (0).(uint64)
@@ -1598,10 +1685,64 @@ func stp_connection_local_observe(c *Stp_Connection, now uint64) void {
     stp_connection_cc_local_service(*((c).cc), now, ex.v0, ex.v1, extra)
 }
 
+// Rust SendQueues::startup_service (stp.rs:6280): retention ends at the first accepted
+// congestion event, or once starts were held back for STP_STARTUP_STALL_LIMIT_NS in all,
+// which also lifts the id window.
+func stp_connection_startup_service(c *Stp_Connection, now uint64) void {
+    var ids *Stp_Send_Ids = *((c).ids)
+    if (((c).cc).startup_done != 0) {
+        (ids).startup_over = (1).(uint64)
+    }
+    var stalled bool = false
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        if ((stp_send_at[Stp_Send_Queue](((c).send).queues, qi)).startup_blocked != 0) {
+            stalled = true
+        }
+        qi += (1).(uint64)
+    }
+    if (stalled && ((ids).startup_stall_mark != 0) && (now > (ids).startup_stall_mark)) {
+        (ids).startup_stall_ns += (now - (ids).startup_stall_mark)
+    }
+    (ids).startup_stall_mark = (0).(uint64)
+    if stalled {
+        (ids).startup_stall_mark = stp_math_max(now, (1).(uint64))
+        (ids).startup_stalled_any = (1).(uint64)
+    }
+    if (((ids).startup_stall_ns >= STP_STARTUP_STALL_LIMIT_NS) && ((ids).startup_timed_out == 0)) {
+        (ids).startup_timed_out = (1).(uint64)
+        (ids).startup_over = (1).(uint64)
+        (ids).lifted = (1).(uint64)
+    }
+    var retain uint64 = ((((ids).startup_disabled == 0) && ((ids).startup_over == 0))).(uint64)
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        (q).startup_retain = retain
+        if (retain == 0) {
+            (q).startup_blocked = (0).(uint64)
+        }
+        qi += (1).(uint64)
+    }
+}
+
+// Rust set_startup_retain: turn startup retention on or off for new messages.
+func stp_connection_set_startup_retain(c *Stp_Connection, enabled bool) void {
+    ((c).ids).startup_disabled = ((enabled == false)).(uint64)
+}
+
+// When the stall limit ends a running stall (Rust startup_stall_deadline).
+func stp_connection_startup_stall_deadline(c *Stp_Connection) uint64 {
+    var ids *Stp_Send_Ids = *((c).ids)
+    if (((ids).startup_stall_mark == 0) || ((ids).startup_timed_out != 0)) {
+        return (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    return stp_send_sat_add((ids).startup_stall_mark, (STP_STARTUP_STALL_LIMIT_NS - stp_math_min((ids).startup_stall_ns, STP_STARTUP_STALL_LIMIT_NS)))
+}
+
 func stp_connection_sender_maintenance(c *Stp_Connection, now uint64) void {
     if (((c).initialized == 0) || (((c).association).state != 3)) {
         return
     }
+    stp_connection_startup_service(c, now)
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
         (q).now = now
@@ -1650,6 +1791,17 @@ func stp_connection_pool_data_active(c *Stp_Connection) bool {
 // Data-active for the ack-capacity bucket clock (Rust data_active; Brevis
 // stp_connection_data_active): data unsent, or a DATA packet (kind 3 or 5) not yet
 // resolved. ACK-only, keep-alive and probe packets alone do not count.
+// A TU change the controller made: rescale the target risk rates (Rust risk_rescale).
+func stp_connection_risk_sync(c *Stp_Connection) void {
+    if (((c).cc).risk_rescale_pending != 0) {
+        ((c).cc).risk_rescale_pending = (0).(uint64)
+        stp_target_risk_rescale(*(((c).primary).risk), ((c).cc).risk_rescale_old, ((c).cc).risk_rescale_new)
+    }
+}
+// Rust pace_quantum_ns: from the delay controller's base RTT.
+func stp_connection_pace_quantum_ns(c *Stp_Connection) uint64 {
+    return stp_cc_pace_quantum_ns(stp_delay_floor_or(*(((c).cc).delay), (((c).cc).delay).min_rtt_ns))
+}
 func stp_connection_data_active(c *Stp_Connection) bool {
     return (stp_connection_has_data(c) != 0) || (((c).cc).tail < (c).idle_probe_app_frontier)
 }
@@ -1845,7 +1997,9 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
         (c).stats_pacing_active = false
     }
     (c).service_now = now
-    stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, stp_connection_data_active(c))
+    var service_active bool = stp_connection_data_active(c)
+    stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, service_active)
+    stp_connection_cc_note_risk_limited(*((c).cc), service_active)
     (c).last_could_send_ns = now
     (c).pacing_granted = (0).(uint64)
     (c).pacing_remaining = (0).(uint64)
@@ -1980,20 +2134,37 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
         rtt = (((c).cc).rtt_mean * (100000).(uint64))
     }
     // A delay bound that holds the flight without loss events makes loss risk a non-issue.
-    var risk_rate uint64 = stp_connection_pool_plan(c, rate)
-    if stp_connection_cc_delay_quiets_risk(*((c).cc), now) {
-        risk_rate = (0).(uint64)
+    // Headroom the sender never uses is not probing; the risk ratio reads the rate it actually
+    // sends at. Backlogged: the measured send rate. Not backlogged: the recent send rate here,
+    // plus each new root's own packets at its admission (root_send_rate). Both handshakes.
+    var risk_rate uint64 = (0).(uint64)
+    var has_app bool = false
+    var app_allowed uint64 = (0).(uint64)
+    var app_tail [17]float64
+    if !stp_connection_cc_delay_quiets_risk(*((c).cc), now) {
+        var plan_rate uint64 = stp_connection_pool_plan(c, rate)
+        var has_sent bool = false
+        var sent_rate uint64 = stp_risk_send_rate(*(((c).cc).risk_send), now, *has_sent)
+        if has_sent {
+            risk_rate = stp_math_min(plan_rate, sent_rate)
+        } else {
+            risk_rate = stp_math_min(stp_risk_send_recent(*(((c).cc).risk_send), now), plan_rate)
+            has_app = true
+            app_allowed = plan_rate
+            stp_risk_send_tail(*(((c).cc).risk_send), now, app_tail.data)
+        }
     }
-    stp_target_risk_rate(*(((c).primary).risk), *(((c).primary).cfg), now, risk_rate, ((c).cc).event_rate_upps, mode, rtt)
+    stp_target_risk_rate(*(((c).primary).risk), *(((c).primary).cfg), now, risk_rate, ((c).cc).event_rate_upps, mode, rtt, has_app, risk_rate, app_allowed, app_tail.data)
     // Old larger packets count at their maximum cost on a downshift (inside allowed_flight).
     (c).allowed_flight = stp_connection_cc_allowed_flight(*((c).cc), now, rate)
-    (c).pacing_granted = stp_cc_byte_pacing_grant(rate, ((c).cc).current_tu, now, *((c).network_pacing_ns), *((c).network_credit), *((c).network_debt), (((((c).cc).app_limited != 0) || ((hold).gated && (hold).refused))).(uint64), ((((c).network_seed == 0) && (((c).cc).startup_rtt_ns != 0))).(uint64))
+    (c).pacing_granted = stp_cc_byte_pacing_grant(rate, ((c).cc).current_tu, now, *((c).network_pacing_ns), *((c).network_credit), *((c).network_debt), (((((c).cc).app_limited != 0) || ((hold).gated && (hold).refused))).(uint64), ((((c).network_seed == 0) && (((c).cc).startup_rtt_ns != 0))).(uint64), stp_connection_pace_quantum_ns(c))
     if (((c).cc).startup_rtt_ns != 0) {
         (c).startup_packets = (0).(uint64)
     }
     (c).pacing_granted += (c).startup_packets
     (c).network_seed = ((c).cc).startup_rtt_ns
     (c).pacing_remaining = (c).pacing_granted
+    stp_connection_startup_service(c, now)
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
         (q).now = now
@@ -2029,14 +2200,14 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
     (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add((c).last_sent_data_ns, (5000000001).(uint64)))
     (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_upward_deadline(c, now))
     (c).service_deadline = stp_math_min((c).service_deadline, (((c).cc).recovery).next_probe)
-    // V7-3: unsent data cannot progress in outage; only ACK feedback retries.
-    if (c.cc.in_outage == 0 && (stp_connection_has_data(c) != 0 || c.transmit_len != 0)) || c.active_ack_feedback {
-        (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add(now, (500000).(uint64)))
-    }
+    // V7-3: unsent data cannot progress in outage. Rust b85a745: a connection whose only
+    // active work is ACK feedback is due at its ACK timer, not on the 500 us poll.
+    (c).service_active_retry = ((c.cc.in_outage == 0 && (stp_connection_has_data(c) != 0 || c.transmit_len != 0))).(uint64)
     if ((((c).association).crypto).has_previous) {
         (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add((((c).association).crypto).previous_deadline, (1).(uint64)))
     }
     (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_maintenance_deadline(c, now))
+    (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_startup_stall_deadline(c))
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
         for var i uint64 = (q).unit_live; (i < (q).unit_count) {
@@ -2045,6 +2216,10 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
             i = (u).pool_next
         }
         qi += (1).(uint64)
+    }
+    (c).service_base_deadline = (c).service_deadline
+    if ((c).service_active_retry != 0) {
+        (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add(now, (500000).(uint64)))
     }
     return (c).service_deadline
 }
@@ -2203,6 +2378,7 @@ func stp_connection_waited(c *Stp_Connection, start uint64, due uint64, resumed 
                         kind = (5).(uint64)
                         var _local_11 [1]uint64
                         var written *uint64 = ((_local_11).data).(*uint64)
+                        stp_send_multi_set_pq(*((c).send), (c.association.magic1 == STP_PQ3_MAGIC1).(uint64))
                         if (stp_send_multi_packet(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written) != 1) {
                             stp_connection_close(c, now, (5).(uint64))
                             return false
@@ -2239,6 +2415,7 @@ func stp_connection_waited(c *Stp_Connection, start uint64, due uint64, resumed 
                         }
                         var _local_12 [1]uint64
                         var written *uint64 = ((_local_12).data).(*uint64)
+                        stp_send_multi_set_pq(*((c).send), (c.association.magic1 == STP_PQ3_MAGIC1).(uint64))
                         var status uint64 = stp_send_multi_packet(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written)
                         stp_connection_local_demand(c)
                         (c).local_service_fill_empty = (((status != 1))).(uint64)
@@ -2389,6 +2566,7 @@ func stp_connection_tx_commit(c *Stp_Connection, now uint64, status sint64) void
             stp_connection_close(c, now, (5).(uint64))
             return
         }
+        stp_connection_risk_sync(c)
         if (kind == 3) {
             stp_send_multi_committed(*((c).send), seq, now)
         } else {

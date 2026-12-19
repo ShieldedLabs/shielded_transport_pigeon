@@ -6,7 +6,8 @@
 #   RUST_PEER=/tmp/pqc-rust/target/release/examples/pq_peer sh interop.sh
 # Env: CPEER (prebuilt cpeer), PORT (base, default 41700), N (messages, 40),
 # LOSS (default "0.05"), MIG_N (messages of the self-migration runs, 400), CC,
-# SIZE (message bytes, 0 = 1 + (i*7919)%60000), LOSSES (default "0 $LOSS"),
+# RUN_SECS (client run limit, 90; server and relay live 10-30 s longer),
+# ECHO_SECS (per-message echo limit, 20), RESEND_SECS (C client: resend after this long without an echo, 2), SIZE (message bytes, 0 = 1 + (i*7919)%60000), LOSSES (default "0 $LOSS"),
 # NO_MIG=1 skips the self-migration runs, MAXLEN (relay drops datagrams
 # longer than this: a path MTU pinning the TU; uses the relay at loss 0 too).
 set -u
@@ -24,6 +25,7 @@ if [ -z "$CPEER" ]; then
 	CPEER=$out/cpeer
 fi
 PORT=${PORT:-41700}
+RUN_SECS=${RUN_SECS:-90}
 N=${N:-40}
 LOSS=${LOSS:-0.05}
 SIZE=${SIZE:-0}
@@ -52,24 +54,24 @@ for p in ($PORT, $PORT + 1):
 	sp=$PORT; PORT=$((PORT + 2)); cp_=$sp
 	ss=$(seed) cs=$(seed)
 	if [ "$srv" = c ]; then
-		timeout 120 $SCOPE "$CPEER" server $sp "$ss" 100 > "$out/srv" 2>/dev/null &
+		timeout $((RUN_SECS + 30)) $SCOPE "$CPEER" server $sp "$ss" $((RUN_SECS + 10)) > "$out/srv" 2>/dev/null &
 	else
-		PQ_PEER_SECONDS=100 timeout 120 $SCOPE "$RUST_PEER" server $sp "$ss" > "$out/srv" 2>/dev/null &
+		PQ_PEER_SECONDS=$((RUN_SECS + 10)) timeout $((RUN_SECS + 30)) $SCOPE "$RUST_PEER" server $sp "$ss" > "$out/srv" 2>/dev/null &
 	fi
 	spid=$!
 	rpid=
 	if [ "$loss" != 0 ] || [ -n "$MAXLEN" ]; then
 		cp_=$((sp + 1))
-		timeout 120 python3 "$here/loss_relay.py" $cp_ $sp "$loss" 100 $MAXLEN > "$out/relay" 2>&1 &
+		timeout $((RUN_SECS + 30)) python3 "$here/loss_relay.py" $cp_ $sp "$loss" $((RUN_SECS + 10)) $MAXLEN > "$out/relay" 2>&1 &
 		rpid=$!
 	fi
 	sleep 1
 	nmsg=$N
 	if [ -n "$mig" ]; then export PQ_MIGRATE_MS=$mig; nmsg=$MIG_N; else unset PQ_MIGRATE_MS; fi
 	if [ "$cli" = c ]; then
-		timeout 90 $SCOPE "$CPEER" client $cp_ "$cs" "$ss" $nmsg "$SIZE" > "$out/cli" 2>/dev/null
+		timeout $RUN_SECS $SCOPE "$CPEER" client $cp_ "$cs" "$ss" $nmsg "$SIZE" > "$out/cli" 2>/dev/null
 	else
-		timeout 90 $SCOPE "$RUST_PEER" client $cp_ "$cs" "$ss" $nmsg "$SIZE" > "$out/cli" 2>/dev/null
+		timeout $RUN_SECS $SCOPE "$RUST_PEER" client $cp_ "$cs" "$ss" $nmsg "$SIZE" > "$out/cli" 2>/dev/null
 	fi
 	rc=$?
 	kill $spid $rpid 2>/dev/null; wait $spid $rpid 2>/dev/null

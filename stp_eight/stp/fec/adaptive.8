@@ -3,12 +3,14 @@
 // Port of fec/adaptive.lbc. Multi-result: F_Result{v0..}. Flags stay uint64.
 #local using #import _ "repair"
 #local using #import _ "math"
+#local using #import _ "../fec_pq/fec_pq"
 
 type StpFecConfig struct { eps float64; min_loss float64; initial_loss float64; max_redundancy float64; extra_blocks uint64; bucket_ns uint64; min_packets uint64; slot_ns uint64; slots uint64; window_ns uint64 }
 type StpLossSlot struct { index uint64; finalized uint64; lost uint64 }
 type StpLossTracker struct { cfg StpFecConfig; start_ns uint64; finalized uint64; lost uint64; ring [16]StpLossSlot; have_sample uint64; last_sample float64; cached float64; mean float64; last_refresh_ns uint64 }
 type StpSpanLoss struct { data_sent [4096]uint64; history [1024]uint64; counts [16]uint32; hist [9216]uint32; epochs [2]uint64; seen uint64; lost_total uint64; sent_total uint64; pending_peak uint64 }
-type StpFecState struct { tracker StpLossTracker; last_finalized uint64; last_lost uint64; p float64; span StpSpanLoss; data_generation uint64; base_now_ns uint64; base_horizon uint64 }
+// pieces: datagrams per symbol (PQ piece trains); p is the symbol loss 1 - (1 - mean)^pieces.
+type StpFecState struct { tracker StpLossTracker; last_finalized uint64; last_lost uint64; p float64; span StpSpanLoss; data_generation uint64; base_now_ns uint64; base_horizon uint64; pieces uint64 }
 
 #local const U64Max uint64 = 0xffffffffffffffff
 
@@ -163,13 +165,21 @@ func stp_fec_init_ready(a *StpFecState, cfg StpFecConfig, now uint64, generation
     if !precleared { stp_span_init(*a.span) }
     else { a.span.epochs[0] = U64Max; a.span.epochs[1] = U64Max; a.span.seen = 0; a.span.lost_total = 0; a.span.sent_total = 0; a.span.pending_peak = 0 }
     a.last_finalized = 0; a.last_lost = 0; a.p = stp_math_fmax(cfg.initial_loss, cfg.min_loss)
-    a.data_generation = generation; a.base_now_ns = now; a.base_horizon = 0
+    a.data_generation = generation; a.base_now_ns = now; a.base_horizon = 0; a.pieces = 1
+}
+// Rust set_pieces: datagrams per symbol used to turn packet loss into symbol loss.
+func stp_fec_set_pieces(a *StpFecState, pieces0 uint64) void {
+    var pieces = stp_math_max(pieces0, 1)
+    if pieces != a.pieces {
+        a.pieces = pieces
+        a.p = fec_pq_symbol_loss(a.tracker.mean, pieces)
+    }
 }
 func stp_fec_on_tick(a *StpFecState, now uint64) void {
     a.base_now_ns = stp_math_max(a.base_now_ns, now)
     stp_loss_on_tick(*a.tracker, now, a.span.seen - a.last_finalized, a.span.lost_total - a.last_lost)
     a.last_finalized = a.span.seen; a.last_lost = a.span.lost_total
-    a.p = a.tracker.mean
+    a.p = fec_pq_symbol_loss(a.tracker.mean, stp_math_max(a.pieces, 1))
 }
 func stp_fec_on_data_sent(a *StpFecState, seq uint64) void { stp_span_on_data_sent(*a.span, seq) }
 func stp_fec_on_sequence_finalized(a *StpFecState, seq uint64, lost uint64, now uint64) void {

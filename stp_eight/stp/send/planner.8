@@ -78,7 +78,7 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         return (1).(uint64)
     }
     var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
-    if (((q).unit < (q).unit_count) || (((s).segmented == 0) && (((q).fec == 0) || ((s).len <= (payload - (3).(uint64)))))) {
+    if (((q).unit < (q).unit_count) || (((s).segmented == 0) && (stp_send_fec_wanted(q, s, payload) == false))) {
         return (0).(uint64)
     }
     if (((p).have_root == 0) || ((p).root != (s).root)) {
@@ -91,7 +91,9 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         (p).draw = stp_target_draw((p).ordinal)
         (p).source_symbols = (0).(uint64)
         (p).tail_applied = (0).(uint64)
-        stp_target_risk_admission(risk, cfg, (q).now, *((p).admission))
+        // A segmented root admits for all its packets (Rust: len.div_ceil(payload_len)); an
+        // unsegmented root re-admits below with its k.
+        stp_target_risk_admission(risk, cfg, (q).now, stp_math_div_ceil((s).len, payload), *((p).admission))
     }
     var width uint64 = stp_math_max((payload - (37).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64))
     var cap uint64 = (2097152).(uint64)
@@ -101,19 +103,61 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
     if ((exposure).geometry_guard != 0) {
         cap = stp_math_min(cap, ((8).(uint64) * width))
     }
+    if (q).pq != 0 { cap = FEC_PQ_UNIT_CAP }
     (q).unit_cap = cap
     var len uint64 = stp_send_unit_len(((s).len - (s).offset), cap)
     width = stp_math_min((payload - (21).(uint64)), (16383).(uint64))
     if (((s).segmented != 0) || ((s).len > cap)) {
         width = stp_math_min((payload - (37).(uint64)), stp_math_max((len - (1).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64)))
     }
+    if (q).pq != 0 {
+        var header uint64 = 20
+        if (s).segmented != 0 || (s).len > cap { header = 29 }
+        var n1 uint64 = 0
+        if !fec_pq_symbol_for_payload(payload, header, *width, *n1) { return (2).(uint64) }
+    }
     var k uint64 = stp_math_div_ceil(len, width)
-    var status uint64 = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *((p).admission), (s).offset, len, (s).len, plan)
+    var admission Stp_Target_Risk_Admission = (p).admission
+    if (((s).offset == 0) && (len == (s).len) && ((p).source_symbols == 0)) {
+        // the unsegmented root: admitted with its k (Rust start_fec_group, ceil(k*total/len))
+        stp_target_risk_admission(risk, cfg, (q).now, k, *((p).admission))
+        admission = (p).admission
+    } else if (((s).offset > 0) && ((risk).design != 0)) {
+        // ik-risk: every later segment re-checks risk for its own unit (the root's admission
+        // stays); root packets ceil(k * total / len).
+        stp_target_risk_admission(risk, cfg, (q).now, stp_math_mul_div(k, (s).len, len, 1), *admission)
+    }
+    var status uint64 = (0).(uint64)
+    // PQ slice planning (Rust c223ea1): a unit longer than one planning slice plans none now.
+    var sliced bool = false
+    var root_packets uint64 = stp_math_mul_div(k, (s).len, len, 1)
+    if (q).pq != 0 && (cfg).selector != 0 && k > 0 {
+        sliced = stp_target_pq_slice_symbols(risk, stp_math_div_ceil(len, k)) < k
+    }
+    if sliced {
+        stp_zero[Stp_Target_Plan](plan)
+        (plan).k = k
+    } else if (q).pq != 0 {
+        status = stp_target_pq_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
+    } else {
+        status = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
+    }
     if (status != 0) {
         return ((10).(uint64) + status)
     }
     if (stp_send_plan(q, payload, (k + (plan).proactive), (4).(uint64)) == false) {
         return (1).(uint64)
+    }
+    if sliced {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+        (u).slice_live = 1
+        (u).slice_root_packets = root_packets
+        (u).slice_start = 0
+        (u).slice_end = stp_target_pq_slice_symbols(risk, stp_math_div_ceil(len, k))
+        (u).slice_draw = (p).draw
+        (u).slice_e = 0.0
+        (u).slice_p_sources = 0.0
+        stp_target_risk_admission(risk, cfg, (q).now, root_packets, *(u).slice_a)
     }
     (p).source_symbols += k
     return (0).(uint64)
@@ -133,7 +177,7 @@ func stp_send_target_refresh(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Ta
         (u).n = demand
         stp_send_budget_refresh(q, u)
     }
-    if ((((p).tail_applied != 0) || (((u).offset + (u).len) != (s).len)) || (((u).sent < (u).k) && ((((u).sent + (1).(uint64)) != (u).k) || ((u).n != (u).k)))) {
+    if ((u).slice_live != 0 || (((p).tail_applied != 0) || (((u).offset + (u).len) != (s).len)) || (((u).sent < (u).k) && ((((u).sent + (1).(uint64)) != (u).k) || ((u).n != (u).k)))) {
         return (0).(uint64)
     }
     var pending_repair uint64 = ((u).n - stp_math_max((u).sent, (u).k))

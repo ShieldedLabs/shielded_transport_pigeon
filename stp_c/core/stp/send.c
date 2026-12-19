@@ -182,9 +182,35 @@ static void fec_release(stp_assoc *a, int i)
     }
 }
 
+/* Rust p4_delivered_enough: every source symbol acknowledged (systematic
+ * code: delivered), else k + 2 receipts. One coding group always here. */
 static bool fec_delivered_enough(const tx_fec *f)
 {
-    return f->delivered >= f->k + 2 || f->src_delivered >= f->k;
+    return f->src_delivered >= f->k || f->delivered >= f->k + 2;
+}
+
+/* ------------------------------------------- retention quota (Rust RetentionQuota) */
+
+static uint64_t rq_byte_limit(const struct stp_tx *t) { return t->rq_byte_limit; }
+static uint32_t rq_slot_limit(const struct stp_tx *t) { return t->rq_slot_limit; }
+/* An empty quota could hold b bytes: waiting for room is not futile. */
+static bool rq_fits(const struct stp_tx *t, uint64_t b) { return b <= rq_byte_limit(t) && rq_slot_limit(t) != 0; }
+static bool rq_has_room(const struct stp_tx *t, const tx_sq *s, uint64_t b)
+{
+    return b <= rq_byte_limit(t) - (s->rq_bytes < rq_byte_limit(t) ? s->rq_bytes : rq_byte_limit(t)) &&
+           s->rq_slots < rq_slot_limit(t);
+}
+static bool rq_acquire(const struct stp_tx *t, tx_sq *s, uint64_t b)
+{
+    if (!rq_has_room(t, s, b)) return false;
+    s->rq_bytes += b;
+    s->rq_slots++;
+    return true;
+}
+static void rq_release(tx_sq *s, uint64_t b)
+{
+    s->rq_bytes -= b <= s->rq_bytes ? b : s->rq_bytes;
+    if (s->rq_slots) s->rq_slots--;
 }
 
 /* Give the unit's verdict to its message (once). */
@@ -209,6 +235,18 @@ static void fec_forget(stp_assoc *a, int i)
     tx_fec *f = &t->f[i];
     if (f->state == TXF_FREE || f->state == TXF_GONE) return;
     tx_sq *s = &t->sq[f->q];
+    /* Rust p4_forget_unit / slot drop: the quota leases and the id window
+     * entry go with the unit; a startup-retained unit let go before it was
+     * delivered is counted (released_unconfirmed). */
+    if (f->sr) {
+        s->sr_released += !fec_delivered_enough(f);
+        rq_release(s, f->sr_bytes);
+        f->sr = false;
+        f->sr_bytes = 0;
+    }
+    if (f->lease) { rq_release(s, f->lease); f->lease = 0; }
+    if (f->win) { f->win = false; t->win_unseen--; }
+    f->detached = false;
     if (f->state == TXF_RETAINED) {
         s->nretained--;
         if (f->ready) { f->ready = false; s->rescue_ready--; }
@@ -458,7 +496,9 @@ static bool item_fec(struct stp_tx *t, tx_pkt *p, int i, uint32_t ord)
     return true;
 }
 
-static bool item_msg(tx_pkt *p, tx_msg *m, uint32_t bytes)
+/* m NULL: a startup-retention resend, tagged with pid alone. pid tags the
+ * frame for the retained message (Rust tag_symbol(package, ord)). */
+static bool item_msg(tx_pkt *p, tx_msg *m, uint32_t bytes, uint64_t pid, uint32_t ord)
 {
     if (p->n >= 0xffff) return false;
     tx_item *it = pkt_push(p);
@@ -466,8 +506,12 @@ static bool item_msg(tx_pkt *p, tx_msg *m, uint32_t bytes)
     it->type = TX_I_MSG;
     it->m = m;
     it->bytes = bytes;
-    m->refs++;
-    m->pend++;
+    it->pid = pid;
+    it->ord = ord;
+    if (m) {
+        m->refs++;
+        m->pend++;
+    }
     return true;
 }
 
@@ -683,15 +727,47 @@ static cx_ns p4_hold(const stp_assoc *a, cx_ns now)
     return h > TX_P4_MIN_HOLD ? h : TX_P4_MIN_HOLD;
 }
 
+static bool p4_cap_may_forget(const stp_assoc *a, const tx_fec *f)
+{
+    return fec_delivered_enough(f) || (f->finalized >= f->next_id && (a->outage || f->next_id >= f->n));
+}
+
+/* Rust p4_detach: startup retention keeps the unit past rule (b) (its root
+ * is no longer the newest on the queue); from here it is forgotten when
+ * delivered, when resolved with no repair due, or at the cap from its
+ * latest accepted send. */
+static void p4_detach(struct stp_tx *t, tx_fec *f)
+{
+    if (f->detached) return;
+    f->detached = true;
+    f->expires = f->last_commit + t->p4_hold;
+}
+
+/* Rust p4_settle: a sealed root with no unit left (startup units kept past
+ * it do not count) is fully forgotten. */
+static void p4_settle(struct stp_tx *t, tx_sq *s)
+{
+    if (!s->p4_sealed) return;
+    uint32_t q = (uint32_t)(s - t->sq);
+    for (int i = 0; i < t->fcap; i++)
+        if (t->f[i].state == TXF_RETAINED && t->f[i].q == q && !t->f[i].detached) return;
+    s->p4_sealed = false;
+}
+
 /* Retained units of queue s are forgotten when a newer message arrives on
- * it (Rust: each queue's own submit). */
+ * it (rule (b); Rust: each queue's own submit). Startup retention keeps its
+ * units past it, detached. */
 static void p4_forget_sealed(stp_assoc *a, tx_sq *s)
 {
     struct stp_tx *t = a->txs;
     if (!s->p4_sealed) return;
     uint32_t q = (uint32_t)(s - t->sq);
-    for (int i = 0; i < t->fcap; i++)
-        if (t->f[i].state == TXF_RETAINED && t->f[i].q == q) fec_forget(a, i);
+    for (int i = 0; i < t->fcap; i++) {
+        tx_fec *f = &t->f[i];
+        if (f->state != TXF_RETAINED || f->q != q) continue;
+        if (f->sr) p4_detach(t, f);
+        else fec_forget(a, i);
+    }
     s->p4_sealed = false;
 }
 
@@ -701,7 +777,29 @@ static bool queue_idle(const tx_sq *s)
     return !s->cur && !s->whead[0] && !s->whead[1];
 }
 
-static void p4_finish_if_idle(stp_assoc *a, tx_sq *s)
+static void p4_forget_expired(stp_assoc *a, tx_sq *s, cx_ns now);
+
+/* Rust p4_seal_retained: the root sealed with units unresolved keeps them,
+ * within the retention quota, for late loss top-up. Each unit's expiry is
+ * fixed here from its latest accepted send; one already past it goes now. */
+static void p4_seal_retained(stp_assoc *a, tx_sq *s, cx_ns now)
+{
+    struct stp_tx *t = a->txs;
+    s->p4_sealed = true;
+    uint32_t q = (uint32_t)(s - t->sq);
+    for (int i = 0; i < t->fcap; i++) {
+        tx_fec *f = &t->f[i];
+        if (f->state != TXF_RETAINED || f->q != q) continue;
+        f->expires = f->last_commit + t->p4_hold;
+        if (fec_delivered_enough(f)) { fec_forget(a, i); continue; }       /* Delivered */
+        if (f->sr) continue;                                    /* its own lease */
+        if (!f->lease && rq_acquire(t, s, f->len)) f->lease = f->len;
+        if (!f->lease) fec_forget(a, i);                        /* Quota */
+    }
+    p4_forget_expired(a, s, now);
+}
+
+static void p4_finish_if_idle(stp_assoc *a, tx_sq *s, cx_ns now)
 {
     struct stp_tx *t = a->txs;
     if (!s->p4_open || s->active >= 0 || s->suspended >= 0 || s->rescue >= 0 ||
@@ -711,31 +809,383 @@ static void p4_finish_if_idle(stp_assoc *a, tx_sq *s)
     s->p4_closing = false;
     s->p4_tail_done = false;
     s->have_root = false;
+    if (queue_idle(s)) { p4_seal_retained(a, s, now); return; }
+    /* Rule (b): a newer message is on the queue. Startup retention keeps
+     * its units past it (detached). */
     uint32_t q = (uint32_t)(s - t->sq);
-    bool idle = queue_idle(s);
-    if (idle) {
-        s->p4_sealed = true;
-        s->p4_expires = s->p4_last_commit + t->p4_hold;
+    for (int i = 0; i < t->fcap; i++) {
+        tx_fec *f = &t->f[i];
+        if (f->state != TXF_RETAINED || f->q != q) continue;
+        if (f->sr) p4_detach(t, f);
+        else fec_forget(a, i);
     }
+}
+
+/* ------------------------------------------------- startup retention
+ *
+ * Rust SendQueues startup_*: during congestion-control startup, until the
+ * first congestion event, every message is retained until delivered, its
+ * losses topped up (PROTOCOL.md "Startup retention"). Retained units and
+ * plain messages hold leases of the queue's retention quota; a start that
+ * finds none waits (the queue is app-limited), and stalls adding up to a
+ * second end retention for the connection. */
+
+#define TX_SR_STALL_LIMIT   CX_MS(1000)
+#define TX_SR_ID_WINDOW     768u
+#define TX_SR_TOPUP_ROUNDS  8u
+#define TX_SR_PLAIN_RESENDS 8u
+#define TX_SR_SWEEP         (CX_MS(250) / 8)
+
+/* Rust startup_retain_default: on unless STP_STARTUP_RETAIN=0. */
+static bool stp_startup_retain_default(void)
+{
+    static int v = -1;                                      /* benign race: same value */
+    if (v < 0) {
+        const char *e = getenv("STP_STARTUP_RETAIN");
+        v = !(e && strcmp(e, "0") == 0);
+    }
+    return v != 0;
+}
+
+/* Rust IdWindow::open: identities put on the wire since the oldest
+ * retained unit with no acknowledged symbol stay under TX_SR_ID_WINDOW. */
+static bool win_open(const struct stp_tx *t)
+{
+    if (t->win_lifted || !t->win_unseen) return true;
+    uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < t->fcap; i++)
-        if (t->f[i].state == TXF_RETAINED && t->f[i].q == q && (!idle || fec_delivered_enough(&t->f[i])))
-            fec_forget(a, i);
+        if (t->f[i].state != TXF_FREE && t->f[i].win && t->f[i].win_ord < oldest) oldest = t->f[i].win_ord;
+    return oldest == UINT64_MAX || t->win_started - oldest < TX_SR_ID_WINDOW;
+}
+
+static uint64_t win_start(struct stp_tx *t) { return t->win_started++; }
+
+static void win_seen(struct stp_tx *t, tx_fec *f)
+{
+    if (f->win) { f->win = false; t->win_unseen--; }
+}
+
+/* Rust startup_retaining (q.startup_retain = enabled && !over). */
+static bool sr_retaining(const struct stp_tx *t) { return t->sr_retain; }
+
+static void sr_drop_pending(tx_sq *s)
+{
+    if (s->sr_has_pending) { rq_release(s, s->sr_pending); s->sr_has_pending = false; s->sr_pending = 0; }
+}
+
+static void sr_stall(tx_sq *s, bool window, uint32_t bytes)
+{
+    s->blk_on = true;
+    s->blk_window = window;
+    s->blk_id = false;
+    s->blk_bytes = bytes;
+    s->sr_stalled = true;
+}
+
+/* Rust PackageAllocator.live: message identities alive at once, at most
+ * TX_IDS_LIVE_MAX, the receiver's identity window. A lease is held by every
+ * FEC unit (its own id), by a segmented message's root while it still
+ * starts units or a unit of it is alive, and by a plain message until it is
+ * framed. A start that finds them all taken waits. */
+#define TX_IDS_LIVE_MAX 1024u
+
+static uint32_t ids_live(struct stp_tx *t)
+{
+    uint32_t n = 0, e = ++t->live_epoch;
+    for (int i = 0; i < t->fcap; i++) {
+        tx_fec *f = &t->f[i];
+        if (f->state == TXF_FREE) continue;
+        n++;
+        if (f->seg && f->m && f->m->live_mark != e) { f->m->live_mark = e; n++; }
+    }
+    for (uint32_t q = 0; q < t->nq; q++) {
+        tx_msg *m = t->sq[q].cur;
+        if (!m) continue;
+        if (m->seg) { if (m->live_mark != e) { m->live_mark = e; n++; } }
+        else if (m->partial) n++;
+    }
+    return n;
+}
+
+static bool ids_full(struct stp_tx *t) { return ids_live(t) >= TX_IDS_LIVE_MAX; }
+
+/* Rust retention_full: no identity free while startup-retained units hold some. */
+static bool ids_retention_full(struct stp_tx *t)
+{
+    if (!ids_full(t)) return false;
+    for (int i = 0; i < t->fcap; i++)
+        if (t->f[i].state != TXF_FREE && t->f[i].sr) return true;
+    return false;
+}
+
+/* Rust allocate failing at a start: the quota lease taken is dropped; with
+ * retained units holding the identities the start is a stall. */
+static bool ids_refuse(struct stp_tx *t, tx_sq *s)
+{
+    if (!ids_full(t)) return false;
+    sr_drop_pending(s);
+    if (ids_retention_full(t)) { sr_stall(s, false, 0); s->blk_id = true; }
+    return true;
+}
+
+/* Rust startup_admit: a start that puts a new identity on the wire waits
+ * while the id window is closed; while retaining, one the quota could
+ * hold waits for room (acquire: takes its lease now, sr_pending). */
+static bool sr_admit(struct stp_tx *t, tx_sq *s, uint64_t len, bool wire, bool acquire)
+{
+    sr_drop_pending(s);
+    if (wire && !win_open(t)) { sr_stall(s, true, 0); return false; }
+    if (sr_retaining(t) && rq_fits(t, len)) {
+        if (!acquire) {
+            if (!rq_has_room(t, s, len)) { sr_stall(s, false, (uint32_t)len); return false; }
+        } else if (rq_acquire(t, s, len)) {
+            s->sr_has_pending = true;
+            s->sr_pending = (uint32_t)len;
+        } else if (len) {
+            sr_stall(s, false, (uint32_t)len);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Rust startup_blocked: the start recorded still has no room. */
+static bool sr_blocked(const struct stp_tx *t, const tx_sq *s)
+{
+    if (!s->blk_on) return false;
+    return (s->blk_bytes && !rq_has_room(t, s, s->blk_bytes)) || (s->blk_window && !win_open(t))
+        || (s->blk_id && ids_retention_full((struct stp_tx *)t));
+}
+
+/* Rust startup_hold: the FEC unit starting now keeps the lease taken at
+ * admission (or takes one) and enters the id window. */
+static void sr_hold(struct stp_tx *t, tx_sq *s, tx_fec *f)
+{
+    bool retaining = sr_retaining(t);
+    uint32_t lease = 0;
+    bool have = false;
+    if (s->sr_has_pending) { have = true; lease = s->sr_pending; s->sr_has_pending = false; s->sr_pending = 0; }
+    else if (retaining && rq_acquire(t, s, f->len)) { have = true; lease = f->len; }
+    uint64_t ord = win_start(t);
+    s->blk_on = false;
+    f->sr = false;
+    f->detached = false;
+    f->topups = 0;
+    f->win = false;
+    if (!have) { s->sr_unretained += retaining; return; }
+    f->sr = true;
+    f->sr_bytes = lease;
+    f->win = true;
+    f->win_ord = ord;
+    t->win_unseen++;
+    s->sr_fec_units++;
+}
+
+/* Rust FecSendSlot::startup_topup: a startup-retained unit short of its
+ * receipts with nothing left to wait for and no repair planned gets its
+ * deficit planned (at most TX_SR_TOPUP_ROUNDS rounds). */
+static bool sr_topup(struct stp_tx *t, tx_fec *f)
+{
+    if (!f->sr || f->next_id < f->n || f->finalized < f->next_id || f->topups >= TX_SR_TOPUP_ROUNDS ||
+        f->enc_failed)
+        return false;
+    uint32_t deficit = 0;
+    if (f->src_delivered < f->k && f->k + 2 > f->delivered) deficit = f->k + 2 - f->delivered;
+    if (!deficit) return false;
+    uint64_t n = (uint64_t)f->next_id + deficit;
+    f->n = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+    f->topups++;
+    t->sq[f->q].sr_topups++;
+    return true;
+}
+
+/* ---- retained plain (single-datagram) messages, Rust RetainedPlain */
+
+static tx_plain *pl_find(struct stp_tx *t, uint64_t pid)
+{
+    uint32_t lo = 0, hi = t->npl;                           /* pids increase along pl */
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (t->pl[mid].pid < pid) lo = mid + 1; else hi = mid;
+    }
+    return pid && lo < t->npl && t->pl[lo].pid == pid && !t->pl[lo].dead ? &t->pl[lo] : NULL;
+}
+
+static tx_plain *pl_new(struct stp_tx *t)
+{
+    if (t->npl == t->plcap) {
+        /* compact removed entries first */
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < t->npl; i++) if (!t->pl[i].dead) t->pl[w++] = t->pl[i];
+        t->npl = w;
+        if (t->npl == t->plcap) {
+            uint32_t nc = t->plcap ? t->plcap * 2 : 16;
+            tx_plain *np = realloc(t->pl, nc * sizeof *np);
+            if (!np) return NULL;
+            t->pl = np;
+            t->plcap = nc;
+        }
+    }
+    tx_plain *p = &t->pl[t->npl++];
+    memset(p, 0, sizeof *p);
+    p->pid = ++t->pl_next;
+    p->expires = STP_NEVER;
+    t->pl_live++;
+    return p;
+}
+
+/* Rust plain_release: the message leaves retention, delivered or not. */
+static void pl_release(stp_assoc *a, tx_plain *p, bool delivered)
+{
+    struct stp_tx *t = a->txs;
+    tx_sq *s = &t->sq[p->q];
+    s->sr_released += !delivered;
+    rq_release(s, p->len);
+    if (p->queued) s->nplain_resend--;
+    tx_msg *m = p->m;
+    free(p->data);
+    p->data = NULL;
+    p->dead = true;
+    t->pl_live--;
+    if (m) {
+        if (delivered) m->acked += p->len; else m->failed = true;
+        m->refs--;
+        m->pend--;
+        msg_check(a, m);
+    }
+}
+
+/* Rust plain_acked: a receipt (late too) for a tag of p. */
+static void pl_acked(stp_assoc *a, uint64_t pid, uint32_t ord)
+{
+    tx_plain *p = pl_find(a->txs, pid);
+    if (!p) return;
+    if (ord == 0) { pl_release(a, p, true); return; }
+    if (ord <= 32) p->acked |= 1u << (ord - 1);
+    uint32_t all = p->frags >= 32 ? UINT32_MAX : (1u << p->frags) - 1;
+    if (p->sent && (p->acked & all) == all) pl_release(a, p, true);
+}
+
+/* Rust plain_finalized: a datagram carrying a tag of p resolved. A loss
+ * queues one whole resend (after TX_SR_PLAIN_RESENDS, the message goes). */
+static void pl_finalized(stp_assoc *a, uint64_t pid, bool lost)
+{
+    struct stp_tx *t = a->txs;
+    tx_plain *p = pl_find(t, pid);
+    if (!p) return;
+    if (p->outstanding) p->outstanding--;
+    if (!lost || p->queued) return;
+    if (p->resends >= TX_SR_PLAIN_RESENDS) { pl_release(a, p, false); return; }
+    p->queued = true;
+    p->qorder = ++t->pl_qorder;
+    if (p->sent) t->sq[p->q].nplain_resend++;
+}
+
+/* Rust RetainedPlain::cap_may_forget */
+static bool pl_cap_may_forget(const tx_plain *p, bool outage)
+{
+    return p->sent && p->outstanding == 0 && (outage || !p->queued);
+}
+
+/* The first send of the retained message in cur completed (Rust
+ * reclaim_finished_partial moves its plaintext in). */
+static void pl_first_sent(struct stp_tx *t, tx_msg *m)
+{
+    tx_plain *p = pl_find(t, m->pl_pid);
+    if (!p || p->sent) return;
+    p->sent = true;
+    if (p->queued) t->sq[p->q].nplain_resend++;
+}
+
+/* The earliest queued resend of queue q. */
+static tx_plain *pl_resend_head(struct stp_tx *t, uint32_t q)
+{
+    if (!t->sq[q].nplain_resend) return NULL;
+    tx_plain *best = NULL;
+    for (uint32_t i = 0; i < t->npl; i++) {
+        tx_plain *p = &t->pl[i];
+        if (!p->dead && p->q == q && p->queued && p->sent && (!best || p->qorder < best->qorder)) best = p;
+    }
+    return best;
+}
+
+/* ---- the forget cap */
+
+/* Rust p4_forget_expired, for queue s: sealed units, and the units and
+ * plain messages startup retention keeps (swept every TX_SR_SWEEP), go at
+ * their cap once nothing is left to wait for. */
+static void p4_forget_expired(stp_assoc *a, tx_sq *s, cx_ns now)
+{
+    struct stp_tx *t = a->txs;
+    uint32_t q = (uint32_t)(s - t->sq);
+    bool kept = s->rescue >= 0 || s->nretained;
+    bool plain_kept = false;
+    for (uint32_t i = 0; i < t->npl && !plain_kept; i++) plain_kept = !t->pl[i].dead && t->pl[i].q == q;
+    kept |= plain_kept;
+    bool sweep = kept && now >= s->sweep_at;
+    if (!kept) s->wake_at = STP_NEVER;
+    if (!s->p4_sealed && !sweep) return;
+    if (a->last_peer && now - a->last_peer >= TX_P4_GATE_SILENCE) return;
+    cx_ns floor = t->p4_resume + t->p4_hold;
+    cx_ns hold = t->p4_hold;
+    bool sealed = s->p4_sealed;
+    for (int i = 0; i < t->fcap; i++) {
+        tx_fec *f = &t->f[i];
+        if (f->state != TXF_RETAINED || f->q != q || !(sealed || f->detached)) continue;
+        cx_ns due = f->expires;
+        if (floor > due) due = floor;
+        if (f->last_commit + hold > due) due = f->last_commit + hold;
+        if (now >= due && p4_cap_may_forget(a, f)) fec_forget(a, i);   /* Cap */
+    }
+    if (sweep) {
+        for (uint32_t i = 0; i < t->npl; i++) {
+            tx_plain *p = &t->pl[i];
+            if (p->dead || p->q != q) continue;
+            cx_ns due = p->expires;
+            if (floor > due) due = floor;
+            if (p->last_commit + hold > due) due = p->last_commit + hold;
+            if (now >= due && pl_cap_may_forget(p, a->outage)) pl_release(a, p, false);
+            if (!stp_alive(a) || a->txs != t) return;
+        }
+        s->sweep_at = now + TX_SR_SWEEP;
+        cx_ns earliest = STP_NEVER;
+        for (int i = 0; i < t->fcap; i++) {
+            tx_fec *f = &t->f[i];
+            if (f->state != TXF_RETAINED || f->q != q || !f->detached) continue;
+            cx_ns d = f->expires > f->last_commit + hold ? f->expires : f->last_commit + hold;
+            if (d < earliest) earliest = d;
+        }
+        for (uint32_t i = 0; i < t->npl; i++) {
+            tx_plain *p = &t->pl[i];
+            if (p->dead || p->q != q) continue;
+            cx_ns d = p->expires > p->last_commit + hold ? p->expires : p->last_commit + hold;
+            if (d < earliest) earliest = d;
+        }
+        s->wake_at = earliest == STP_NEVER ? STP_NEVER : (earliest > s->sweep_at ? earliest : s->sweep_at);
+    }
+    p4_settle(t, s);
 }
 
 /* The active unit sent everything planned: retain it for rescue, or let
- * it go. The retention quota is split over the queues (Rust
- * RetentionQuota::new(count)). */
+ * it go (Rust retain_fec). P4 retained units take their quota lease at the
+ * seal; startup-retained ones hold theirs from the start. */
 static void fec_finish_active(stp_assoc *a, tx_sq *s)
 {
     struct stp_tx *t = a->txs;
     int i = s->active;
     tx_fec *f = &t->f[i];
     s->active = -1;
-    bool keep = (s->p4_open || s->p4_sealed) && f->len <= TX_FEC_RETAIN_SOURCE_BYTES / t->nq &&
-                s->nretained < TX_FEC_RETAIN_SLOTS / t->nq &&
-                !(f->next_id >= f->n && f->finalized >= f->next_id) &&
-                !(s->p4_sealed && fec_delivered_enough(f));
-    if (!keep) { fec_forget(a, i); return; }
+    if (f->enc_failed) { fec_forget(a, i); return; }
+    if (!(s->p4_open || s->p4_sealed)) {
+        if (!f->sr) { fec_forget(a, i); return; }      /* its root is gone: only startup retention keeps it */
+        p4_detach(t, f);
+    }
+    bool kept = s->p4_sealed || f->detached;
+    sr_topup(t, f);
+    if ((f->next_id >= f->n && f->finalized >= f->next_id) || (kept && fec_delivered_enough(f))) {
+        fec_forget(a, i);
+        return;
+    }
     f->state = TXF_RETAINED;
     s->nretained++;
     rescue_mark(t, f);
@@ -749,6 +1199,7 @@ static void reclaim(stp_assoc *a, tx_sq *s)
     if (c && c->partial && c->sent_off >= c->len && (c->len || c->framed)) {
         s->cur = NULL;
         c->all_admitted = true;
+        if (c->pl_pid) pl_first_sent(t, c);
         q_release(a, t, c);
         msg_check(a, c);
         if (!stp_alive(a) || a->txs != t) return;
@@ -764,7 +1215,7 @@ static void reclaim(stp_assoc *a, tx_sq *s)
         if (f->next_id >= f->n || f->state != TXF_ACTIVE) fec_finish_active(a, s);
     }
     if (s->cur && s->cur->seg && s->cur->all_admitted && s->active < 0) { s->cur = NULL; pf_drop(s); }
-    p4_finish_if_idle(a, s);
+    p4_finish_if_idle(a, s, t->p4_now);
 }
 
 /* ------------------------------------------------- unit admission */
@@ -861,6 +1312,8 @@ static bool fec_start(stp_assoc *a, tx_msg *m, uint32_t off, uint32_t len, uint3
     s->root.source_symbols += f->k;
     f->first_seq = a->next_ctr[STP_DATA];
     f->started = now;
+    f->expires = STP_NEVER;
+    sr_hold(t, s, f);                           /* Rust start_fec: startup_hold */
     m->refs++;
     m->pend++;
     m->admitted = off + len;
@@ -890,6 +1343,8 @@ static bool start_segment(stp_assoc *a, tx_sq *s, uint32_t payload, cx_ns now)
             if (!stage_fill(m, plen)) return false;
         }
         m->seg_payload = payload;
+        if (!sr_admit(a->txs, s, plen, true, true)) return false;
+        if (ids_refuse(a->txs, s)) return false;
         return fec_start(a, m, m->admitted, plen, S, true, now);
     }
     uint32_t cap = adaptive_unit_cap(a, s, payload, m->len);
@@ -904,7 +1359,43 @@ static bool start_segment(stp_assoc *a, tx_sq *s, uint32_t payload, cx_ns now)
     }
     uint32_t pw = payload > FEC_SEGMENT_FEC_HEADER ? payload - FEC_SEGMENT_FEC_HEADER : 0;
     m->seg_payload = payload;
+    if (!sr_admit(a->txs, s, len, true, true)) return false;
+    if (ids_refuse(a->txs, s)) return false;
     return fec_start(a, m, m->admitted, len, segment_width(len, pw), true, now);
+}
+
+/* Startup retention of the single-datagram message m starting now (Rust
+ * start_message, plain branch): it keeps the lease taken at admission. */
+static void sr_plain_start(struct stp_tx *t, tx_sq *s, tx_msg *m)
+{
+    bool retaining = sr_retaining(t);
+    m->pl_pid = 0;
+    if (s->sr_has_pending) {
+        uint32_t lease = s->sr_pending;
+        s->sr_has_pending = false;
+        s->sr_pending = 0;
+        tx_plain *p = pl_new(t);
+        uint8_t *d = p ? malloc(m->len ? m->len : 1) : NULL;
+        if (!p || !d) {
+            if (p) { p->dead = true; t->pl_live--; }
+            rq_release(s, lease);
+            s->sr_unretained += retaining;
+        } else {
+            memcpy(d, msg_bytes(m), m->len);
+            p->data = d;
+            p->len = m->len;
+            p->q = m->queue;
+            p->m = m;
+            m->refs++;
+            m->pend++;
+            m->pl_pid = p->pid;
+            m->pl_frags = 0;
+            s->sr_plain++;
+        }
+    } else {
+        s->sr_unretained += retaining;
+    }
+    s->blk_on = false;
 }
 
 /* Rust start_message, on m's queue. */
@@ -913,21 +1404,29 @@ static bool start_message(stp_assoc *a, tx_msg *m, uint32_t payload, cx_ns now)
     struct stp_tx *t = a->txs;
     tx_sq *s = &t->sq[m->queue];
     if (m->len <= payload - FEC_WHOLE_HEADER) {          /* whole / plain */
+        if (!sr_admit(t, s, m->len, false, true)) return false;
+        if (ids_refuse(t, s)) return false;
         if (m->streamed && !stage_fill(m, m->len)) return false;
         m->partial = true;
         m->sent_off = 0;
         q_release(a, t, m);
         s->cur = m;
+        sr_plain_start(t, s, m);
         return true;
     }
     if (a->pq) {
         /* Rust start_message / may_segment / fec_block_bytes, PQ: segments
          * past 32 MiB; a message that fits one symbol (or has no S) goes
          * as plain fragments */
-        if (m->len > PQF_UNIT_CAP && pqf_symbol_bytes(PQF_UNIT_CAP, payload, PQF_SEG_HDR)) {
+        bool pseg = m->len > PQF_UNIT_CAP && pqf_symbol_bytes(PQF_UNIT_CAP, payload, PQF_SEG_HDR);
+        if (!sr_admit(t, s, m->len, true, !pseg)) return false;
+        if (ids_refuse(t, s)) return false;
+        if (pseg) {
+            sr_drop_pending(s);
             ensure_root(a, s, 0);
             m->seg = true;
             m->root_id = new_id(t);
+            (void)win_start(t);
             s->cur = m;
             (void)start_segment(a, s, payload, now);    /* false: staged later */
             return true;
@@ -935,6 +1434,8 @@ static bool start_message(stp_assoc *a, tx_msg *m, uint32_t payload, cx_ns now)
         uint32_t S = (uint32_t)pqf_symbol_bytes(m->len, payload, PQF_HDR);
         if (!S) {
             if (m->streamed && !stage_fill(m, m->len)) return false;
+            sr_drop_pending(s);
+            s->blk_on = false;
             m->partial = true;
             m->sent_off = 0;
             q_release(a, t, m);
@@ -944,12 +1445,17 @@ static bool start_message(stp_assoc *a, tx_msg *m, uint32_t payload, cx_ns now)
         if (m->streamed && !stage_fill(m, m->len)) return false;
         return fec_start(a, m, 0, m->len, S, false, now);
     }
-    if (may_segment(a, m->len, payload)) {
+    bool mseg = may_segment(a, m->len, payload);
+    if (!sr_admit(t, s, m->len, true, !mseg)) return false;
+    if (ids_refuse(t, s)) return false;
+    if (mseg) {
         ensure_root(a, s, 0);
         uint32_t cap = adaptive_unit_cap(a, s, payload, m->len);
         if (m->len > cap) {
+            sr_drop_pending(s);
             m->seg = true;
             m->root_id = new_id(t);
+            (void)win_start(t);
             s->cur = m;
             if (!start_segment(a, s, payload, now)) return true;   /* staged later */
             return true;
@@ -1031,8 +1537,12 @@ static void prefetch_service(stp_assoc *a, tx_sq *s, cx_ns deadline)
 /* Rust has_unsent_data, for one queue. */
 static bool sq_unsent(const struct stp_tx *t, const tx_sq *s)
 {
-    if (s->whead[0] || s->whead[1] || s->rescue_ready) return true;
-    if (s->cur && (s->cur->seg || s->cur->sent_off < s->cur->len)) return true;
+    /* Rust has_unsent_data: startup retention with no room holds new
+     * messages back; they are not unsent data until room frees */
+    bool blk = sr_blocked(t, s);
+    if ((s->whead[0] || s->whead[1]) && !blk) return true;
+    if (s->rescue_ready || s->nplain_resend) return true;
+    if (s->cur && ((s->cur->seg && !blk) || (!s->cur->seg && s->cur->sent_off < s->cur->len))) return true;
     if (s->active >= 0 && t->f[s->active].next_id < t->f[s->active].n) return true;
     if (s->rescue >= 0 && t->f[s->rescue].next_id < t->f[s->rescue].n) return true;
     return s->suspended >= 0 && t->f[s->suspended].next_id < t->f[s->suspended].n;
@@ -1147,6 +1657,14 @@ static int fill_tier(stp_assoc *a, tx_sq *s, uint32_t payload, uint32_t space, b
     if (!stp_alive(a)) return -1;
     if (first) return 0;
     bool partial = s->cur && s->cur->partial;
+    if (!partial) {
+        /* Rust plain_resend_due: a startup-retention resend goes first */
+        const tx_plain *r = pl_resend_head(a->txs, (uint32_t)(s - a->txs->sq));
+        if (r) {
+            uint64_t need = (uint64_t)r->len + FEC_WHOLE_HEADER;
+            return need > payload || need <= space ? 1 : -1;
+        }
+    }
     if (!partial && (s->active >= 0 || s->rescue >= 0 || (s->cur && s->cur->seg) || s->rescue_ready)) return -1;
     uint32_t len, off;
     if (partial) { len = s->cur->len; off = s->cur->sent_off; }
@@ -1158,7 +1676,7 @@ static int fill_tier(stp_assoc *a, tx_sq *s, uint32_t payload, uint32_t space, b
     }
     if (payload < FEC_WHOLE_HEADER || len > payload - FEC_WHOLE_HEADER) return -1;
     if (off == 0 && len + FEC_WHOLE_HEADER <= space) return 1;
-    if (off == 0 && no_chop) return -1;
+    if (off == 0 && (no_chop || !win_open(a->txs))) return -1;
     if (space <= FEC_PLAIN_HEADER) return -1;
     uint32_t prefix = space - FEC_PLAIN_HEADER;
     if (off > 0) return len - off <= prefix ? 3 : -1;
@@ -1176,6 +1694,29 @@ static size_t next_fragment(stp_assoc *a, tx_sq *s, uint8_t *p, uint32_t space, 
     if (!stp_alive(a) || a->txs != t) return 0;
     if (a->pq) fec_adaptive_set_pieces(&t->ad, pqf_pieces_per_symbol(payload));   /* loss per symbol */
     bool partial = s->cur && s->cur->partial;
+    /* Rust plain_resend_pick: a retained single-datagram message declared
+     * lost is resent whole, unchanged, ahead of repairs and new messages */
+    while (!partial && s->nplain_resend) {
+        tx_plain *r = pl_resend_head(t, q);
+        if (!r) break;
+        uint32_t need = r->len + FEC_WHOLE_HEADER;
+        if (need <= payload && need > space) return 0;          /* first in the next datagram */
+        r->queued = false;
+        s->nplain_resend--;
+        if (need > payload) {                                   /* the TU shrank below it */
+            pl_release(a, r, false);
+            if (!stp_alive(a) || a->txs != t) return 0;
+            continue;
+        }
+        if (c->pkt->n >= 0xffff) { r->queued = true; s->nplain_resend++; return 0; }
+        size_t w = stp_put_whole(p, space, r->data, r->len);
+        if (!w || !item_msg(c->pkt, NULL, r->len, r->pid, 0)) { r->queued = true; s->nplain_resend++; return 0; }
+        r->resends++;
+        r->outstanding++;
+        s->sr_resends++;
+        c->whole = true;
+        return w;
+    }
     if (!partial && s->rescue < 0 && s->rescue_ready) {
         int r = ready_rescue(t, q);
         if (r >= 0) {
@@ -1211,7 +1752,7 @@ static size_t next_fragment(stp_assoc *a, tx_sq *s, uint8_t *p, uint32_t space, 
         if (need > space && !train) {
             if (space < payload) return 0;
             if (s->rescue >= 0) return 0;
-            fec_restart(a, si, payload);                   /* the TU shrank */
+            if (!ids_full(t)) fec_restart(a, si, payload); /* the TU shrank (Rust: waits for an id) */
             return 0;
         }
         if (f->next_id >= f->k && !fec_encoder_ready(f)) {
@@ -1284,7 +1825,7 @@ static size_t next_fragment(stp_assoc *a, tx_sq *s, uint8_t *p, uint32_t space, 
     if (!partial) return 0;
     tx_msg *m = s->cur;
     bool whole = m->sent_off == 0 && m->len + FEC_WHOLE_HEADER <= space;
-    if (!whole && m->sent_off == 0 && c->no_chop) return 0;
+    if (!whole && m->sent_off == 0 && (c->no_chop || !win_open(t))) return 0;
     uint32_t hdr = whole ? FEC_WHOLE_HEADER : FEC_PLAIN_HEADER;
     if (space <= hdr && m->len) return 0;
     if (space < hdr) return 0;
@@ -1295,10 +1836,18 @@ static size_t next_fragment(stp_assoc *a, tx_sq *s, uint8_t *p, uint32_t space, 
     size_t w;
     if (whole) w = stp_put_whole(p, space, src, n);
     else {
-        if (m->sent_off == 0) m->plain_id = new_id(t);
+        if (m->sent_off == 0) { m->plain_id = new_id(t); (void)win_start(t); }
         w = stp_put_frag(p, space, m->sent_off + n == m->len, m->plain_id, m->sent_off, src + m->sent_off, n);
     }
-    if (!w || !item_msg(c->pkt, m, n)) return 0;
+    /* Rust: a retained message's frames are tagged, whole 0, fragment i as i + 1 */
+    tx_plain *pr = m->pl_pid ? pl_find(t, m->pl_pid) : NULL;
+    uint32_t ord = 0;
+    if (pr && !whole) ord = ++m->pl_frags;
+    if (!w || !item_msg(c->pkt, m, n, pr ? pr->pid : 0, ord)) return 0;
+    if (pr) {
+        pr->outstanding++;
+        pr->frags = m->pl_frags;
+    }
     m->sent_off += n;
     m->framed = true;
     if (whole) c->whole = true;
@@ -1319,11 +1868,32 @@ bool stp_tx_active(const stp_assoc *a)
 static bool data_work(const stp_assoc *a)
 {
     const struct stp_tx *t = a->txs;
-    if (t->dup_pending || t->nwait || t->train.on) return true;
+    if (t->dup_pending || t->train.on) return true;
+    bool any_blk = false;
+    for (uint32_t q = 0; q < t->nq; q++) any_blk |= sr_blocked(t, &t->sq[q]);
+    if (t->nwait && !any_blk) return true;
     for (uint32_t q = 0; q < t->nq; q++) {
         const tx_sq *s = &t->sq[q];
-        if (s->cur || s->rescue_ready || s->rescue >= 0 || s->suspended >= 0) return true;
+        bool blk = any_blk && sr_blocked(t, s);
+        if ((s->whead[0] || s->whead[1]) && !blk) return true;
+        if (s->cur && !(s->cur->seg && blk)) return true;
+        if (s->rescue_ready || s->rescue >= 0 || s->suspended >= 0 || s->nplain_resend) return true;
         if (s->active >= 0 && t->f[s->active].next_id < t->f[s->active].n) return true;
+    }
+    return false;
+}
+
+/* Rust startup_work: repairs or resends of startup-retained messages are
+ * due on queue s; they go before new messages of every queue. */
+static bool sq_startup_work(const struct stp_tx *t, const tx_sq *s)
+{
+    if (s->nplain_resend) return true;
+    if (s->rescue >= 0 && t->f[s->rescue].sr) return true;
+    if (!s->rescue_ready) return false;
+    uint32_t q = (uint32_t)(s - t->sq);
+    for (int i = 0; i < t->fcap; i++) {
+        const tx_fec *f = &t->f[i];
+        if (f->state == TXF_RETAINED && f->ready && f->q == q && f->sr && f->next_id < f->n) return true;
     }
     return false;
 }
@@ -1364,6 +1934,7 @@ static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c,
     bool first = true;
     while (used + FEC_WHOLE_HEADER <= cap) {
         int best = -1;
+        bool bidle = true;
         bool bdebt = true;
         int btier = 0x100;
         uint64_t bsched = UINT64_MAX;
@@ -1375,8 +1946,12 @@ static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c,
             if (!stp_alive(a) || a->txs != t) return 0;
             if (tier < 0) continue;
             bool debt = !first && s->sched > t->qclock + cap;
-            if (debt < bdebt || (debt == bdebt && (tier < btier || (tier == btier && s->sched < bsched)))) {
+            bool idle = !sq_startup_work(t, s);                 /* Rust: (!startup_work, debt, tier, bytes) */
+            if (idle < bidle ||
+                (idle == bidle &&
+                 (debt < bdebt || (debt == bdebt && (tier < btier || (tier == btier && s->sched < bsched)))))) {
                 best = (int)i;
+                bidle = idle;
                 bdebt = debt;
                 btier = tier;
                 bsched = s->sched;
@@ -1404,14 +1979,29 @@ static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c,
     return used;
 }
 
-/* The P4 cap of the queues whose units this packet carried moves. */
-static void p4_committed(struct stp_tx *t, uint64_t fecq, cx_ns now)
+/* Rust p4_tag_committed: the socket accepted a datagram carrying these
+ * tags; only this moves the forget cap of a sealed or startup-kept unit,
+ * and of a retained plain message, to now plus the cap of this moment. */
+static void p4_committed(struct stp_tx *t, const tx_pkt *p, uint64_t fecq, cx_ns now)
 {
     for (uint32_t q = 0; q < t->nq; q++) {
         if (!(fecq >> q & 1)) continue;
         tx_sq *s = &t->sq[q];
         if (now > s->p4_last_commit) s->p4_last_commit = now;
-        if (s->p4_sealed) s->p4_expires = s->p4_last_commit + t->p4_hold;
+    }
+    for (int i = 0; i < p->n; i++) {
+        const tx_item *it = &p->it[i];
+        if (it->type == TX_I_MSG && it->pid) {
+            tx_plain *r = pl_find(t, it->pid);
+            if (!r) continue;
+            if (now > r->last_commit) r->last_commit = now;
+            r->expires = r->last_commit + t->p4_hold;
+        } else if (it->type == TX_I_FEC && it->fec >= 0 && it->fec < t->fcap) {
+            tx_fec *f = &t->f[it->fec];
+            if (f->state == TXF_FREE || f->gen != it->gen) continue;
+            if (now > f->last_commit) f->last_commit = now;
+            if (t->sq[f->q].p4_sealed || f->detached) f->expires = f->last_commit + t->p4_hold;
+        }
     }
 }
 
@@ -1551,7 +2141,8 @@ static bool send_one(stp_assoc *a, cx_ns now)
     record(a, nonce, tu, now);
     rec->bg = fec_rand_background(&t->risk, a->outage, now);
     fec_adaptive_on_data_sent(&t->ad, nonce);
-    if (c.fec) p4_committed(t, c.fecq, now);
+    t->p4_now = now > t->p4_now ? now : t->p4_now;
+    p4_committed(t, rec, c.fecq, now);
     if (c.train) {                                          /* a train starts */
         rec->pc_n = c.train;
         t->train.on = true;
@@ -1585,6 +2176,7 @@ static void item_fec_resolve(stp_assoc *a, const tx_item *it, bool acked, uint64
                 fec_mark_delivered(a, f, o);
                 if (!a->txs || a->txs != t) return;
             }
+            win_seen(t, f);
         } else {
             f->lost += it->count;
             f->group_lost += it->count;
@@ -1595,6 +2187,20 @@ static void item_fec_resolve(stp_assoc *a, const tx_item *it, bool acked, uint64
                 else rescue_mark(t, f);
             }
         }
+    }
+    /* Rust fec_finalize_tags: a startup-retained unit short of its receipts
+     * with nothing left in flight is topped up */
+    if ((f->state == TXF_ACTIVE || f->state == TXF_RETAINED) && f->epoch == it->epoch && sr_topup(t, f) &&
+        f->state == TXF_RETAINED)
+        rescue_mark(t, f);
+    /* Rust p4_tag_acked: kept past the root (sealed or detached) and delivered */
+    if (acked && f->state == TXF_RETAINED && (t->sq[f->q].p4_sealed || f->detached) && fec_delivered_enough(f)) {
+        fec_forget(a, it->fec);                             /* Rust: Delivered */
+        if (f->state == TXF_GONE && f->inflight == 0) {
+            fec_settle(a, f, f->delivered >= f->k);
+            fec_release(a, it->fec);
+        }
+        return;
     }
     if (f->state == TXF_RETAINED && !f->ready && t->sq[f->q].rescue != it->fec && f->finalized >= f->next_id &&
         f->next_id >= f->n) {
@@ -1611,19 +2217,67 @@ static void item_resolve(stp_assoc *a, const tx_item *it, bool acked, uint64_t s
 {
     if (it->type == TX_I_FEC) { item_fec_resolve(a, it, acked, seq); return; }
     if (it->type != TX_I_MSG) return;
+    struct stp_tx *t = a->txs;
+    if (it->pid) {
+        /* startup retention: the message's verdict waits for its release */
+        if (acked) pl_acked(a, it->pid, it->ord);
+        if (!stp_alive(a) || a->txs != t) return;
+        pl_finalized(a, it->pid, !acked);
+        if (!stp_alive(a) || a->txs != t) return;
+    }
     tx_msg *m = it->m;
-    if (acked) m->acked += it->bytes; else m->failed = true;
+    if (!m) return;
+    if (!it->pid) {
+        if (acked) m->acked += it->bytes; else m->failed = true;
+    }
     m->refs--;
     m->pend--;
     msg_check(a, m);
+}
+
+/* A receipt for a datagram already declared lost (Rust p4_tag_acked: each
+ * symbol counts once, whether the receipt is for the original, its copy, or
+ * a datagram declared lost). */
+static void items_late_ack(stp_assoc *a, tx_pkt *p)
+{
+    struct stp_tx *t = a->txs;
+    for (int i = 0; i < p->n && a->txs == t; i++) {
+        const tx_item *it = &p->it[i];
+        if (it->type == TX_I_MSG) {
+            if (it->pid) pl_acked(a, it->pid, it->ord);
+            continue;
+        }
+        if (it->type != TX_I_FEC || it->fec < 0 || it->fec >= t->fcap) continue;
+        tx_fec *f = &t->f[it->fec];
+        if (f->state == TXF_FREE || f->gen != it->gen || f->epoch != it->epoch) continue;
+        for (uint32_t o = it->first; o < it->first + it->count; o++) {
+            fec_mark_delivered(a, f, o);
+            if (!a->txs || a->txs != t) return;
+        }
+        win_seen(t, f);
+        if (f->state == TXF_RETAINED && (t->sq[f->q].p4_sealed || f->detached) && fec_delivered_enough(f)) {
+            fec_forget(a, it->fec);
+            if (f->state == TXF_GONE && f->inflight == 0) {
+                fec_settle(a, f, f->delivered >= f->k);
+                fec_release(a, it->fec);
+            }
+        }
+    }
 }
 
 /* Settle a packet's items (once). */
 static void items_settle(stp_assoc *a, tx_pkt *p, bool acked)
 {
     struct stp_tx *t = a->txs;
-    if (p->items_settled) return;
+    if (p->items_settled) {
+        if (acked && p->items_lost && !p->late_acked) {
+            p->late_acked = true;
+            items_late_ack(a, p);
+        }
+        return;
+    }
     p->items_settled = true;
+    p->items_lost = !acked;
     for (int i = 0; i < p->n && a->txs == t; i++) item_resolve(a, &p->it[i], acked, p->nonce);
 }
 
@@ -1701,44 +2355,68 @@ void stp_tx_resolved(stp_assoc *a, void *tx_first, uint32_t tx_n, bool acked, cx
 
 /* ------------------------------------------------- P4 forget cap */
 
-static bool p4_cap_may_forget(const stp_assoc *a, const tx_fec *f)
+/* Rust SendQueues::startup_service, once per send tick. startup: the
+ * connection has not taken its first congestion event. New messages are
+ * retained while that holds and stalls have not added up to the limit. */
+static void startup_service(struct stp_tx *t, cx_ns now, bool startup)
 {
-    return fec_delivered_enough(f) || (f->finalized >= f->next_id && (a->outage || f->next_id >= f->n));
+    if (!startup) t->sr_over = true;
+    bool stalled = false;
+    for (uint32_t q = 0; q < t->nq && !stalled; q++) stalled = sr_blocked(t, &t->sq[q]);
+    if (stalled && t->sr_stall_mark) t->sr_stall_ns += now > t->sr_stall_mark ? now - t->sr_stall_mark : 0;
+    t->sr_stall_mark = stalled ? (now ? now : 1) : 0;
+    if (t->sr_stall_ns >= TX_SR_STALL_LIMIT && !t->sr_timed_out) {
+        /* held back for the whole limit: retention stops for new messages,
+         * the id window stops holding identities back */
+        t->sr_timed_out = true;
+        t->sr_over = true;
+        t->win_lifted = true;
+    }
+    t->sr_retain = t->sr_enabled && !t->sr_over;
+    uint64_t held = 0;
+    for (uint32_t q = 0; q < t->nq; q++) held += t->sq[q].rq_bytes;
+    if (held > t->sr_peak) t->sr_peak = held;
+}
+
+static cx_ns startup_stall_deadline(const struct stp_tx *t)
+{
+    if (!t->sr_stall_mark || t->sr_timed_out) return STP_NEVER;
+    return t->sr_stall_mark + (TX_SR_STALL_LIMIT - t->sr_stall_ns);
 }
 
 static void p4_service(stp_assoc *a, cx_ns now)
 {
     struct stp_tx *t = a->txs;
     t->p4_hold = p4_hold(a, now);
+    if (now > t->p4_now) t->p4_now = now;
     for (uint32_t q = 0; q < t->nq; q++) {
-        tx_sq *s = &t->sq[q];
-        if (!s->p4_sealed) continue;
-        bool any = false;
-        for (int i = 0; i < t->fcap; i++) any |= t->f[i].state == TXF_RETAINED && t->f[i].q == q;
-        if (!any && s->rescue < 0) { s->p4_sealed = false; continue; }   /* p4_settle */
-        if (a->last_peer && now - a->last_peer > TX_P4_GATE_SILENCE && !a->outage) return;
-        cx_ns due = s->p4_expires;
-        if (t->p4_resume + t->p4_hold > due) due = t->p4_resume + t->p4_hold;
-        if (s->p4_last_commit + t->p4_hold > due) due = s->p4_last_commit + t->p4_hold;
-        if (now < due) continue;
-        for (int i = 0; i < t->fcap; i++) {
-            tx_fec *f = &t->f[i];
-            if (f->state == TXF_RETAINED && f->q == q && i != s->rescue && p4_cap_may_forget(a, f)) fec_forget(a, i);
-        }
+        p4_forget_expired(a, &t->sq[q], now);
+        if (!stp_alive(a) || a->txs != t) return;
     }
 }
 
+/* Rust p4_forget_deadline, all queues, and the stall limit. */
 static cx_ns p4_deadline(const stp_assoc *a)
 {
     const struct stp_tx *t = a->txs;
-    cx_ns d = STP_NEVER;
+    cx_ns silent = a->last_peer ? a->last_peer + TX_P4_GATE_SILENCE : STP_NEVER;
+    cx_ns d = startup_stall_deadline(t);
     for (uint32_t q = 0; q < t->nq; q++) {
         const tx_sq *s = &t->sq[q];
+        cx_ns startup = s->wake_at >= silent ? STP_NEVER : s->wake_at;
+        if (startup < d) d = startup;
         if (!s->p4_sealed) continue;
-        cx_ns due = s->p4_expires;
-        if (t->p4_resume + t->p4_hold > due) due = t->p4_resume + t->p4_hold;
-        if (s->p4_last_commit + t->p4_hold > due) due = s->p4_last_commit + t->p4_hold;
-        if (due < d) d = due;
+        cx_ns m = STP_NEVER;
+        for (int i = 0; i < t->fcap; i++) {
+            const tx_fec *f = &t->f[i];
+            if (f->state != TXF_RETAINED || f->q != q || !p4_cap_may_forget(a, f)) continue;
+            cx_ns due = f->expires > f->last_commit + t->p4_hold ? f->expires : f->last_commit + t->p4_hold;
+            if (due < m) m = due;
+        }
+        if (m == STP_NEVER) continue;
+        if (t->p4_resume + t->p4_hold > m) m = t->p4_resume + t->p4_hold;
+        if (m >= silent) continue;
+        if (m < d) d = m;
     }
     return d;
 }
@@ -1754,7 +2432,13 @@ cx_err stp_tx_init(stp_assoc *a)
     t->nq = a->s->nq ? a->s->nq : 1;
     t->sq = calloc(t->nq, sizeof *t->sq);
     if (!t->sq) { free(t->ring); free(t); return CX_E_NOMEM; }
-    for (uint32_t q = 0; q < t->nq; q++) t->sq[q].active = t->sq[q].suspended = t->sq[q].rescue = -1;
+    for (uint32_t q = 0; q < t->nq; q++) {
+        t->sq[q].active = t->sq[q].suspended = t->sq[q].rescue = -1;
+        t->sq[q].wake_at = STP_NEVER;
+    }
+    t->sr_enabled = stp_startup_retain_default();
+    t->rq_byte_limit = TX_FEC_RETAIN_SOURCE_BYTES / t->nq;   /* Rust RetentionQuota::new, per queue */
+    t->rq_slot_limit = TX_FEC_RETAIN_SLOTS / t->nq;
     t->exp_q = 1;
     t->ffree = -1;
     t->next_id = 1;
@@ -1772,6 +2456,19 @@ void stp_tx_free(stp_assoc *a, bool notify)
     struct stp_tx *t = a->txs;
     if (!t) return;
     a->txs = NULL;
+    for (uint32_t i = 0; i < t->npl; i++) {                 /* startup-retained messages */
+        tx_plain *p = &t->pl[i];
+        if (p->dead) continue;
+        free(p->data);
+        tx_msg *m = p->m;
+        if (!m) continue;
+        m->refs--;
+        m->pend--;
+        bool listed = false;
+        for (tx_msg *h = t->head; h && !listed; h = h->next) listed = h == m;
+        if (!listed && m->refs == 0) msg_free(m);           /* else freed below */
+    }
+    free(t->pl);
     for (uint32_t q = 0; q < t->nq; q++) pf_drop(&t->sq[q]);
     for (tx_msg *m = t->head; m; m = m->next) q_release(a, t, m);
     for (tx_msg *m = t->head, *nx; m; m = nx) {
@@ -1797,7 +2494,7 @@ void stp_tx_free(stp_assoc *a, bool notify)
         tx_pkt *p = &t->ring[i];
         if (p->items_settled) continue;
         for (int j = 0; j < p->n; j++)
-            if (p->it[j].type == TX_I_MSG) p->it[j].m->refs--;
+            if (p->it[j].type == TX_I_MSG && p->it[j].m) p->it[j].m->refs--;
     }
     /* free messages now unreferenced: walk slots and ring again */
     for (int i = 0; i < t->fcap; i++)
@@ -2004,7 +2701,9 @@ void stp_tx_pump(stp_assoc *a, cx_ns now)
         if (!stp_alive(a) || a->txs != t) return;
         nx = t->head;
     }
+    startup_service(t, now, cc_startup_active(&t->cc.s));
     p4_service(a, now);
+    if (!stp_alive(a) || a->txs != t) return;
     /* live.c runs after us and is about to enter outage (3.16.2): do not
      * slip a packet in at that instant (see stp_live_outage_delay). */
     if (a->outstanding && now - a->outstanding_since >= stp_live_outage_delay(a)) return;
@@ -2112,6 +2811,21 @@ void stp_tx_stats(const stp_assoc *a, cx_stp_stats *out)
     out->queued_bytes = t->queued;
     out->pq_piece_trains = t->st_piece_trains;
     out->pq_piece_trains_abandoned = t->st_piece_trains_abandoned;
+    /* Rust startup_retain_info: the connection's queues summed */
+    memset(&out->startup_retain, 0, sizeof out->startup_retain);
+    out->startup_retain.timed_out = t->sr_timed_out;
+    out->startup_retain.stall_ns = t->sr_stall_ns;
+    out->startup_retain.peak_bytes = t->sr_peak;
+    for (uint32_t q = 0; q < t->nq; q++) {
+        const tx_sq *s = &t->sq[q];
+        out->startup_retain.stalled |= s->sr_stalled;
+        out->startup_retain.fec_units += s->sr_fec_units;
+        out->startup_retain.plain_messages += s->sr_plain;
+        out->startup_retain.topup_rounds += s->sr_topups;
+        out->startup_retain.plain_resends += s->sr_resends;
+        out->startup_retain.released_unconfirmed += s->sr_released;
+        out->startup_retain.unretained += s->sr_unretained;
+    }
 }
 
 void stp_tx_debug_dump(const stp_assoc *a, cx_ns now)

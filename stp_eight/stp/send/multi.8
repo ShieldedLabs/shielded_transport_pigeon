@@ -10,6 +10,7 @@ using #import _ "fair"
 using #import _ "../wire"
 using #import _ "../fec/adaptive"
 using #import _ "../fec/target"
+using #import _ "../fec_pq/fec_pq"
 type Stp_Send_Multi struct {
     policies [*]uint8
     queues *Stp_Send_Queue
@@ -17,12 +18,161 @@ type Stp_Send_Multi struct {
     fair Stp_Send_Fair
     codec_owner uint64
     codec_pending uint64
+    // PQ piece trains (PROTOCOL.md "PQ symbol pieces", Rust PieceTrain / PieceTrainLedger).
+    train_owner uint64           // 1 + queue of the train being sent; 0: none
+    train_first uint64
+    train_prev uint64
+    train_next uint64            // next continuation (1..split.n-1)
+    split FecPqSplit
+    ledger [STP_SEND_PIECE_LEDGER]Stp_Send_Piece_Train
+    ledger_live uint64
+    piece_trains_sent uint64
+    piece_trains_abandoned uint64
+}
+
+const STP_SEND_PIECE_LEDGER uint64 = 256
+
+// One piece train's resolution: its symbol tags live on the first piece; they are
+// finalized once every piece is resolved (lost if any piece was), and acknowledged once
+// every piece is.
+type Stp_Send_Piece_Train struct {
+    live uint64
+    first uint64
+    n uint64
+    conts [8]uint64              // sequence numbers of continuations 1..n-1
+    sent uint64                  // pieces sent so far (first included)
+    first_resolved uint64
+    resolved uint64
+    lost uint64
+    acked uint64
+}
+
+#local func piece_train_find(m *Stp_Send_Multi, seq uint64, cont *bool) *Stp_Send_Piece_Train {
+    if (m).ledger_live == 0 { return null }
+    for var i uint64 = 0; i < STP_SEND_PIECE_LEDGER {
+        var t *Stp_Send_Piece_Train = *((m).ledger[i])
+        if t.live != 0 {
+            if t.first == seq { (cont).* = false; return t }
+            for var j uint64 = 1; j < t.sent {
+                if t.conts[j] == seq { (cont).* = true; return t }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    return null
+}
+
+#local func piece_train_drop(m *Stp_Send_Multi, t *Stp_Send_Piece_Train) void {
+    if t.live != 0 { t.live = 0; (m).ledger_live -= 1 }
+}
+
+#local func piece_finalize_all(m *Stp_Send_Multi, latest uint64, seq uint64, lost bool, now uint64) void {
+    for var i uint64 = (0).(uint64); (i < (m).count) {
+        var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)
+        ((p).q).now = now
+        stp_send_tag_finalize((p).q, (p).tags, (p).tag_slots, latest, seq, lost)
+        stp_send_plain_finalized((p).q, seq, lost)
+        i += (1).(uint64)
+    }
+    stp_send_policy_outcome(((m).policies).(*Stp_Send_Policy), seq, lost, now)
+}
+
+// count pieces of train t resolved; when all are, the train's symbol tags are finalized.
+#local func piece_resolved(m *Stp_Send_Multi, t *Stp_Send_Piece_Train, count uint64, lost bool, latest uint64, now uint64) void {
+    t.resolved += count
+    if lost { t.lost = 1 }
+    if t.resolved < t.n { return }
+    var first uint64 = t.first
+    var was_lost bool = t.lost != 0
+    if t.acked >= t.n { piece_train_drop(m, t) }
+    piece_finalize_all(m, latest, first, was_lost, now)
+}
+
+// Ends the train being sent without its remaining continuations: they count as lost.
+#local func piece_abandon(m *Stp_Send_Multi, latest uint64, now uint64) void {
+    if (m).train_owner == 0 { return }
+    (m).train_owner = 0
+    (m).piece_trains_abandoned += 1
+    var cont bool = false
+    var t *Stp_Send_Piece_Train = piece_train_find(m, (m).train_first, *cont)
+    if t != null { piece_resolved(m, t, t.n - t.sent, true, latest, now) }
+}
+
+// Rust fill_piece: the next continuation of the train in flight, gap nonces after its
+// predecessor; a train whose continuation cannot go out within PIECE_MAX_GAP nonces (or
+// no longer fits) is abandoned. Returns 1 with the datagram written, 0 for none.
+#local func piece_fill(m *Stp_Send_Multi, out [*]uint8, payload uint64, seq uint64, written *uint64) uint64 {
+    if (m).train_owner == 0 { return 0 }
+    var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), (m).train_owner - 1)
+    var j uint64 = (m).train_next
+    var len uint64 = (m).split.rest_len[j]
+    var kind uint8 = 0
+    if seq > (m).train_prev { kind = fec_pq_continuation_kind(seq - (m).train_prev) }
+    if kind == 0 || 1 + len > payload {
+        piece_abandon(m, seq, ((p).q).now)
+        return 0
+    }
+    out[0] = kind
+    stp_copy(out + 1, (p).piece_buf.data + (m).split.rest_start[j], len)
+    stp_fill(out + (1 + len), payload - (1 + len), 255)
+    (written).* = payload
+    var cont bool = false
+    var t *Stp_Send_Piece_Train = piece_train_find(m, (m).train_first, *cont)
+    if t != null { t.conts[t.sent] = seq; t.sent += 1 }
+    (m).train_prev = seq
+    (m).train_next = j + 1
+    if (m).train_next >= (m).split.n { (m).train_owner = 0 }
+    (((m).policies).(*Stp_Send_Policy)).last_class = (p).last_class
+    return 1
+}
+
+// A new train from policy i's piece_buf: the first piece is the datagram's only frame.
+#local func piece_start(m *Stp_Send_Multi, i uint64, out [*]uint8, payload uint64, seq uint64) uint64 {
+    var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)
+    (p).piece_new = 0
+    if !fec_pq_split_symbol_frame((p).piece_buf.data, (p).piece_len, payload, *(m).split) { return 0 }
+    stp_copy(out, (m).split.first.data, (m).split.first_len)
+    var slot *Stp_Send_Piece_Train = null
+    var oldest *Stp_Send_Piece_Train = null
+    for var k uint64 = 0; k < STP_SEND_PIECE_LEDGER {
+        var t *Stp_Send_Piece_Train = *((m).ledger[k])
+        if t.live == 0 && slot == null { slot = t }
+        if t.live != 0 && (oldest == null || t.first < oldest.first) { oldest = t }
+        k += 1
+    }
+    if slot == null { piece_train_drop(m, oldest); slot = oldest }
+    stp_fill(slot.([*]uint8), sizeof(Stp_Send_Piece_Train).(uint64), 0)
+    slot.live = 1
+    slot.first = seq
+    slot.n = (m).split.n
+    slot.sent = 1
+    (m).ledger_live += 1
+    (m).train_owner = i + 1
+    (m).train_first = seq
+    (m).train_prev = seq
+    (m).train_next = 1
+    (m).piece_trains_sent += 1
+    return (m).split.first_len
+}
+
+// The connection's FEC profile: 1 on pqIK3 (PQ FEC units), 0 on Noise IK.
+func stp_send_multi_set_pq(m *Stp_Send_Multi, pq uint64) void {
+    for var i uint64 = (0).(uint64); (i < (m).count) {
+        stp_send_at[Stp_Send_Queue]((m).queues, i).pq = pq
+        i += 1
+    }
 }
 
 func stp_send_multi_init(m *Stp_Send_Multi, policies [*]uint8, queues *Stp_Send_Queue, count uint64) bool {
     if ((count == 0) || (count > 64)) {
         return false
     }
+    (m).train_owner = 0
+    (m).ledger_live = 0
+    stp_fill((m).ledger.data.([*]uint8), STP_SEND_PIECE_LEDGER * sizeof(Stp_Send_Piece_Train).(uint64), 0)
+    (m).piece_trains_sent = 0
+    (m).piece_trains_abandoned = 0
     var first *Stp_Send_Policy = (policies).(*Stp_Send_Policy)
     for var i uint64 = (0).(uint64); (i < count) {
         var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy]((policies).(*Stp_Send_Policy), i)
@@ -138,8 +288,12 @@ func stp_send_multi_packet(m *Stp_Send_Multi, out [*]uint8, payload uint64, seq 
         (first).duplicate_pending = (0).(uint64)
         return (1).(uint64)
     }
+    if piece_fill(m, out, payload, seq, written) != 0 {
+        return 1
+    }
     stp_send_fair_begin(*((m).fair), (m).queues, (m).count)
     var duplicate uint64 = stp_target_duplicate_now(*((first).risk), *((first).cfg), ((first).q).now)
+    var pieced bool = false
     var used uint64 = (0).(uint64)
     for ((used + (3).(uint64)) <= payload) {
         var pick uint64 = (m).codec_pending
@@ -205,12 +359,27 @@ func stp_send_multi_packet(m *Stp_Send_Multi, out [*]uint8, payload uint64, seq 
             stp_send_fair_block(*((m).fair), i)
         } else {
             (first).last_class = (p).last_class
+            if (p).piece_new != 0 {
+                // Offered only into an empty datagram: the first piece is its only frame.
+                var flen uint64 = piece_start(m, i, out, payload, seq)
+                if flen == 0 { return 2 }
+                ((m).fair).scratch_written = payload
+                stp_send_fair_record(*((m).fair), (m).queues, (m).count, i, payload)
+                used = flen
+                pieced = true
+                break
+            }
             stp_send_fair_record(*((m).fair), (m).queues, (m).count, i, ((m).fair).scratch_written)
             used += ((m).fair).scratch_written
         }
     }
     if (used == 0) {
         return (0).(uint64)
+    }
+    if pieced {
+        stp_fill((out + used), ((payload - used) * sizeof(uint8).(uint64)), 255)
+        (written).* = payload
+        return 1
     }
     stp_fill((out + used), ((payload - used) * sizeof(uint8).(uint64)), 255)
     (written).* = payload
@@ -235,6 +404,10 @@ func stp_send_multi_packet(m *Stp_Send_Multi, out [*]uint8, payload uint64, seq 
         (first).duplicate_len = payload
         (first).duplicate_class = (first).last_class
         (first).duplicate_pending = (1).(uint64)
+        for var i uint64 = (0).(uint64); (i < (m).count) {
+            stp_send_plain_duplicate((stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)).q, seq)
+            i += (1).(uint64)
+        }
         if (fec != 0) {
             for var i uint64 = (0).(uint64); (i < (m).count) {
                 var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)
@@ -287,7 +460,18 @@ func stp_send_multi_event_accepted(m *Stp_Send_Multi, kind uint64) void {
     }
 }
 
-func stp_send_multi_received(m *Stp_Send_Multi, latest uint64, seq uint64, now uint64) void {
+func stp_send_multi_received(m *Stp_Send_Multi, latest uint64, seq0 uint64, now uint64) void {
+    // A piece train's symbol is acknowledged once all its pieces are, under the first
+    // piece's number (Rust piece_acked).
+    var seq uint64 = seq0
+    var cont bool = false
+    var t *Stp_Send_Piece_Train = piece_train_find(m, seq0, *cont)
+    if t != null {
+        t.acked += 1
+        if t.acked < t.n { return }
+        seq = t.first
+        if t.resolved >= t.n { piece_train_drop(m, t) }
+    }
     for var i uint64 = (0).(uint64); (i < (m).count) {
         var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)
         stp_send_policy_received(p, latest, seq, now)
@@ -296,10 +480,24 @@ func stp_send_multi_received(m *Stp_Send_Multi, latest uint64, seq uint64, now u
 }
 
 func stp_send_multi_finalized(m *Stp_Send_Multi, latest uint64, seq uint64, lost bool, now uint64) void {
+    var cont bool = false
+    var t *Stp_Send_Piece_Train = piece_train_find(m, seq, *cont)
+    if t != null {
+        if cont {
+            piece_resolved(m, t, 1, lost, latest, now)
+            return
+        }
+        if t.first_resolved == 0 {
+            t.first_resolved = 1
+            piece_resolved(m, t, 1, lost, latest, now)
+            return
+        }
+    }
     for var i uint64 = (0).(uint64); (i < (m).count) {
         var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](((m).policies).(*Stp_Send_Policy), i)
         ((p).q).now = now
         stp_send_tag_finalize((p).q, (p).tags, (p).tag_slots, latest, seq, lost)
+        stp_send_plain_finalized((p).q, seq, lost)
         i += (1).(uint64)
     }
     stp_send_policy_outcome(((m).policies).(*Stp_Send_Policy), seq, lost, now)

@@ -146,6 +146,20 @@ func stp_wait_deadline_at(now uint64, timeout_ns uint64, hz uint64) uint64 {
          if result <= 1 { return 1 }
          return -5
       }
+      // Notify-only wait: the socket's readiness is ignored (receive moderation).
+      #local func wake_wait_notify(w *Stp_Network_Wake, timeout_ns uint64) sint64 {
+         if w.fd == -1 { return -22 }
+         var handles = [1]rawptr{w.fd.(uint64).(rawptr)}
+         var milliseconds = timeout_ns / 1000000
+         if timeout_ns % 1000000 != 0 { milliseconds += 1 }
+         if milliseconds > 0xffff_fffe { milliseconds = 0xffff_fffe }
+         var result = wait_handles(1, handles.data, 0, milliseconds.(uint32))
+         if reset_event(w.fd.(uint64).(rawptr)) == 0 { return -5 }
+         stp_atomic_swap(*w.pending, 0)
+         if result == 258 { return 0 }
+         if result == 0 { return 1 }
+         return -5
+      }
       func stp_network_wake_close(w *Stp_Network_Wake) void {
          if w.fd != -1 { close_handle(w.fd.(uint64).(rawptr)); w.fd = -1 }
          if w.socket_event != null { close_handle(w.socket_event); w.socket_event = null }
@@ -238,5 +252,18 @@ func stp_wait_deadline_at(now uint64, timeout_ns uint64, hz uint64) uint64 {
       } else {
          #error("STP wait backend supports Linux, macOS and Windows")
       }
+   }
+}
+
+// Rust wake.wait_for(socket, timeout, readable): as stp_network_wake_wait, but
+// with readable false the socket's readiness does not end the wait; only a
+// notify or the timeout does (receive moderation's hold, Rust b85a745).
+func stp_network_wake_wait_for(w *Stp_Network_Wake, socket sint64, timeout_ns uint64, readable bool) sint64 {
+   if readable { return stp_network_wake_wait(w, socket, timeout_ns) }
+   #if #config.target_os == .windows {
+      return wake_wait_notify(w, timeout_ns)
+   } else {
+      // poll/ppoll ignore an entry whose descriptor is negative.
+      return stp_network_wake_wait(w, -1, timeout_ns)
    }
 }

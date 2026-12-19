@@ -4,6 +4,9 @@ using #import _ "../wire"
 type Stp_Send_Frame struct {
     kind uint64; id uint64; offset uint64; block_id uint64; unit_len uint64; block_bytes uint64
     root uint64; total uint64; unit_offset uint64; data [*]uint8; len uint64
+    // 1: a kind 4/6 frame in the PQ layout (PROTOCOL.md "PQ FEC"): s_code instead of
+    // the 16-bit block size, kind 6 with a unit index instead of the offset.
+    pq uint64
 }
 
 // Transactional: validate extents before writes. Buffers must not overlap.
@@ -13,6 +16,9 @@ func stp_send_frame_write(f *Stp_Send_Frame, out [*]uint8, capacity uint64, writ
     if kind == 2 || kind == 3 { header = 15 }
     if kind == 4 || kind == 5 { header = 21 }
     if kind == 6 { header = 37 }
+    if f.pq != 0 && kind == 4 { header = 20 }
+    if f.pq != 0 && kind == 6 { header = 29 }
+    if f.pq != 0 && (kind == 5 || (kind >= 4 && (f.block_bytes % 64 != 0 || f.block_bytes < 576 || f.block_bytes > 16384 || f.unit_offset % 33554432 != 0 || f.unit_offset / 33554432 > 255))) { return false }
     if out == null || (f.len != 0 && f.data == null) || kind < 1 || kind > 6 || f.len > 65535 - header + 3 || header > capacity || f.len > capacity - header { return false }
     if (kind == 2 || kind == 3) && f.offset > 0xffff_ffff { return false }
     if kind >= 4 && (f.block_id > 0xffff_ffff || f.unit_len > 0xffff_ffff || f.block_bytes > 65535) { return false }
@@ -21,12 +27,24 @@ func stp_send_frame_write(f *Stp_Send_Frame, out [*]uint8, capacity uint64, writ
     stp_store_le(out + 1, 2, header - 3 + f.len)
     if header >= 15 { stp_store_le(out + 3, 8, f.id) }
     if kind == 2 || kind == 3 { stp_store_le(out + 11, 4, f.offset) }
-    if kind >= 4 {
+    if f.pq != 0 && kind >= 4 {
+        stp_store_le(out + 11, 4, f.block_id)
+        var code = f.block_bytes / 64 - 1
+        if kind == 4 {
+            stp_store_le(out + 15, 4, f.unit_len)
+            out[19] = code.(uint8)
+        } else {
+            out[15] = code.(uint8)
+            stp_store_le(out + 16, 8, f.root)
+            stp_store_le(out + 24, 4, f.total)
+            out[28] = (f.unit_offset / 33554432).(uint8)
+        }
+    } else if kind >= 4 {
         stp_store_le(out + 11, 4, f.block_id)
         stp_store_le(out + 15, 4, f.unit_len)
         stp_store_le(out + 19, 2, f.block_bytes)
     }
-    if kind == 6 {
+    if kind == 6 && f.pq == 0 {
         stp_store_le(out + 21, 8, f.root)
         stp_store_le(out + 29, 4, f.total)
         stp_store_le(out + 33, 4, f.unit_offset)
@@ -79,7 +97,57 @@ func stp_send_unit_len(remaining uint64, cap uint64) uint64 {
     return remaining / count + (remaining - (remaining / count) * count != 0).(uint64)
 }
 
-type Stp_Send_Ids struct { next uint64; live uint64 }
+type Stp_Send_Ids struct {
+    next uint64
+    live uint64
+    // Startup retention id window (Rust IdWindow, stp.rs:666): identities started on the
+    // wire, the ordinals of startup units with no receipt yet (ascending), and whether the
+    // window was lifted (startup stall timed out).
+    started uint64
+    unseen_count uint64
+    unseen [1024]uint64
+    holding uint64     // startup-retained units alive
+    lifted uint64
+    startup_disabled uint64    // STP_STARTUP_RETAIN=0 (the config's startup_retain_off)
+    // Connection-wide startup retention state (Rust SendQueues::startup_service).
+    startup_enabled uint64
+    startup_over uint64
+    startup_timed_out uint64
+    startup_stall_ns uint64
+    startup_stall_mark uint64
+    startup_stalled_any uint64
+}
+const STP_STARTUP_ID_WINDOW = 768
+const STP_STARTUP_STALL_LIMIT_NS = 1000000000
+// A new identity goes on the wire: returns its unseen entry (ordinal + 1) when the start
+// holds startup retention, else 0.
+func stp_send_window_start(ids *Stp_Send_Ids, hold bool) uint64 {
+    var ordinal uint64 = ids.started
+    ids.started += 1
+    if !hold { return 0 }
+    ids.holding += 1
+    if ids.unseen_count >= 1024 { return 0 }
+    ids.unseen[ids.unseen_count] = ordinal
+    ids.unseen_count += 1
+    return ordinal + 1
+}
+func stp_send_window_drop(ids *Stp_Send_Ids, entry uint64) void {
+    if entry == 0 { return }
+    var i uint64 = 0
+    for i < ids.unseen_count && ids.unseen[i] != entry - 1 { i += 1 }
+    if i == ids.unseen_count { return }
+    for i + 1 < ids.unseen_count { ids.unseen[i] = ids.unseen[i + 1]; i += 1 }
+    ids.unseen_count -= 1
+}
+// No more than 768 identities started past the oldest startup unit with no receipt.
+func stp_send_window_open(ids *Stp_Send_Ids) bool {
+    if ids.lifted != 0 || ids.unseen_count == 0 { return true }
+    return ids.started - ids.unseen[0] < STP_STARTUP_ID_WINDOW
+}
+// Every identity is live and a startup unit holds one: a start must wait.
+func stp_send_ids_retention_full(ids *Stp_Send_Ids) bool {
+    return ids.live >= 1024 && ids.holding != 0
+}
 func stp_send_id_acquire(ids *Stp_Send_Ids, id *uint64) bool {
     if ids.live >= 1024 || ids.next == 0xffff_ffff_ffff_ffff { return false }
     id.* = ids.next; ids.next += 1; ids.live += 1

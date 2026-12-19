@@ -356,6 +356,61 @@ func stp_frame_next(input [*]uint8, len uint64, cursor *uint64, f *Stp_Frame) ui
     return (1).(uint64)
 }
 
+// PQ (CONNECT_MAGIC1_PQ3) FEC frame headers, kind and L included (PROTOCOL.md "PQ FEC").
+const STP_PQ_FEC_HEADER_SIZE uint64 = 20
+const STP_PQ_SEGMENT_FEC_HEADER_SIZE uint64 = 29
+const STP_PQ_UNIT_CAP uint64 = 33554432
+
+// Rust read_frame_pq: kinds 1-3 as on IK; kinds 4 and 6 use the PQ symbol layout
+// (block_bytes = (s_code + 1) * 64; a kind 6 unit's offset and length come from its
+// unit index); kind 5 and a kind 6 unit index past the message are unknown (kind 0).
+func stp_frame_next_pq(input [*]uint8, len uint64, cursor *uint64, f *Stp_Frame) uint64 {
+    var start uint64 = (cursor).*
+    if start >= len { return 0 }
+    var raw uint64 = (input + start).*.(uint64)
+    var kind uint64 = stp_frame_kind(raw)
+    if kind != 4 && kind != 5 && kind != 6 {
+        return stp_frame_next(input, len, cursor, f)
+    }
+    if (len - start) < 3 { return 2 }
+    var body uint64 = stp_load_le(input + (start + 1), 2)
+    if body > ((len - start) - 3) { return 2 }
+    (cursor).* = start + 3 + body
+    stp_fill(f.([*]uint8), sizeof(Stp_Frame).(uint64), 0)
+    f.raw_kind = raw
+    f.body_len = body
+    var metadata uint64 = 17
+    if kind == 6 { metadata = 26 }
+    if kind == 5 || body < metadata {
+        // Unknown on a PQ connection (kind 5), or too short for its header.
+        f.kind = 0
+        if kind != 5 { return 2 }
+        return 1
+    }
+    var p [*]uint8 = input + (start + 3)
+    f.kind = kind
+    f.id = stp_load_le(p, 8)
+    f.block_id = stp_load_le(p + 8, 4)
+    if kind == 4 {
+        f.unit_len = stp_load_le(p + 12, 4)
+        f.block_bytes = ((p + 16).*.(uint64) + 1) * 64
+    } else {
+        f.block_bytes = ((p + 12).*.(uint64) + 1) * 64
+        f.root_id = stp_load_le(p + 13, 8)
+        f.total = stp_load_le(p + 21, 4)
+        f.unit_offset = (p + 25).*.(uint64) * STP_PQ_UNIT_CAP
+        if f.unit_offset >= f.total {
+            f.kind = 0
+        } else {
+            f.unit_len = f.total - f.unit_offset
+            if f.unit_len > STP_PQ_UNIT_CAP { f.unit_len = STP_PQ_UNIT_CAP }
+        }
+    }
+    f.data = p + metadata
+    f.data_len = body - metadata
+    return 1
+}
+
 func stp_symbol_valid(f *Stp_Frame) bool {
     if (((f).kind != 4) && ((f).kind != 6)) {
         return false
@@ -385,6 +440,30 @@ func stp_symbol_valid(f *Stp_Frame) bool {
         }
     }
     return true
+}
+
+// Rust wire_fec_layout_pq + valid_fec_symbol + FecSegment::valid_pq for a frame
+// read by stp_frame_next_pq: S a multiple of 64 in 576..16384, unit 1..32 MiB,
+// K <= 60000; K = 1 only for the last unit of a segmented message; every symbol
+// exactly its block's length.
+func stp_symbol_valid_pq(f *Stp_Frame) bool {
+    if f.kind != 4 && f.kind != 6 { return false }
+    var len = f.unit_len
+    var width = f.block_bytes
+    if width % 64 != 0 || width < 576 || width > 16384 { return false }
+    if len == 0 || len > STP_PQ_UNIT_CAP { return false }
+    var k = (len + width - 1) / width
+    if k > 60000 { return false }
+    if f.kind == 6 {
+        if f.total > STP_MAX_MESSAGE_BYTES || f.total <= STP_PQ_UNIT_CAP { return false }
+        if f.unit_offset >= f.total { return false }
+        if k == 1 && f.unit_offset + len != f.total { return false }
+    } else if k == 1 {
+        return false
+    }
+    var want = width
+    if f.block_id == k - 1 { want = len - (k - 1) * width }
+    return f.data_len == want
 }
 
 func stp_frame_whole(packet [*]uint8, capacity uint64, used *uint64, data [*]uint8, len uint64) bool {

@@ -1,5 +1,28 @@
 # stp_eight parity with stp_rust
 
+## Parity table
+
+Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
+
+| Rule | Rust | Eight | Test |
+|---|---|---|---|
+| Design loss: p = clamp(max(p_rate, p_queue), 1% floor, 15% cap) | fec.rs:3075-3110 (PHI_PQ, P_FLOOR_PQ, pq_p) | fec/target.8:153 stp_target_design_p, fec/risk.8:14-16 | risk_test |
+| Design admission (p_base floor, risk of p, p_eff) | fec.rs:3112 pq_admission | fec/target.8:164 | risk_test |
+| Duplication at design p >= 10% (stepped latch) | fec.rs:3079 PQ_DUP_P, :2494 step_hit | fec/target.8:222 | risk_test |
+| No background (RAND) estimator under design loss | fec.rs:2136 | fec/target.8 stp_target_rand_background | - |
+| Tail plans at current design p | fec.rs:2724 tail_from | fec/target.8:564 | - |
+| Root admission with root packets; not backlogged: root_send_rate + app slack | fec.rs:2560-2600, :2427 root_send_rate | fec/target.8 stp_target_risk_admission, fec/risk.8:190 | risk_test |
+| Per-segment risk re-check (IK, later segments) | stp.rs:5009 | send/planner.8:119 | interop |
+| Root packets: segmented ceil(len/payload), unsegmented ceil(k*total/len) | stp.rs:4966, :5399 | send/planner.8:94, :114 | - |
+| AppEvidence (W-window mean, per N_SUSTAIN SRTT period) | fec.rs:1776 | fec/risk.8:86 | risk_test |
+| RiskRatchet (clean run, N_QUIET, lowest sample) | fec.rs:1866 | fec/risk.8:148 | risk_test |
+| risk_delivery from the closed fresh delivery window | stp.rs:16535 acknowledged_samples, :13036 | connection_cc.8:1360, connection.8:1237 | interop |
+| note_risk_limited (app-limited, outage, not data-active) | stp.rs:8193, :13031, :14331 | connection_cc.8:721, connection.8:1237, service | - |
+| risk_event on every accepted congestion event | stp.rs:16420 | connection.8:553 | - |
+| risk_rescale on TU change | stp.rs:8339 | connection_cc.8 apply_tu, connection.8:1670 | - |
+| RiskSendRate meter (backlogged rate, recent, tail) | stp.rs:16333, :15918 | fec/risk.8:206-294, connection_cc.8:612 | risk_test |
+| Risk rate: backlogged min(rate, sent), else recent + AppSend | stp.rs:14725-14752 | connection.8:2008 | interop |
+
 ## Progress log
 
 - Import: the_browser origin/master 74e0abe `vendor/stp8` copied as `stp_eight/`
@@ -10,3 +33,239 @@
 - association_race now uses UDP 43411/43412 (shared test machine port range).
 - stp_echo_peer.8: `STP_PQ=1` selects pqIK3 (seed byte i = (i + base) & 255).
 - tests/rust_peer: Rust peer with the same command line, built against ../stp_rust.
+- Rust peer: `STP_PQ=1` uses `new_pq_keypair_from_identity_seed`. At import, pqIK3
+  Eight client -> Rust server: handshake and 100 B pass, 100 kB stalls (PQ FEC wire).
+
+## Guides (notes)
+
+- C port: lingua_brevis branches stp-c-* (latest stp-c-cap15 0108d3c4b).
+  Its rows are in private_cōdex/cursus_android/PARITY.md on
+  stp-c-cap15: ik-risk c8a4c819f/6c0577bd3, early ACK 304138218, loss-anchor cap
+  4c4d7fc3a, pool-gate grant d2b2e83fd, batched pacing 77c3d77df, netwatch 1 ms
+  bf79d18c3, rxmod 3cbad672c, ECN 67d5feee1/e64218150, PQ plan 443c97350, PQ wire
+  49fd362ce/d176e4d69/ca4e11afa, WH3 C 6bbdff769, cap 15% 0108d3c4b, ACK-only
+  exempt from pool window 2680a6faf.
+- Rust log 87a5023..7cdbde5 (src, stp_rust/src, PROTOCOL.md): /tmp/stp8_rustlog.txt
+  (176 commits). Eight already has: pqIK3 handshake/migration/offer64, hello backlog,
+  rescue fairness a762f7f, strict responder cfaf2dd, ack capacity 7a9fe19,
+  plaintext removal aa8e2ab, plain range 89e601c, listen 07e470c, receive max 9a8e285.
+  IK to port: ik-risk (3492cf2, 6ff9e1f, c37af71, dd47e6c cap 15%, infra 0d8cd07,
+  95e8cf2, 947eeba, 79be092, 7a1d3b2), early ACK/first-RTT (C 304138218),
+  793532b ACK page, 7754530 loss anchor cap, pool-gate grant idle, batched pacing
+  0554cbe/9361d65, ECN/CE, rxmod b85a745/4e1fed8, netwatch 2eda6c0, ff2a99b ACKs
+  exempt from pool window, 47d3d9c idle peers, startup retention (e7d4f88, 7871f9f,
+  b77a8f3, 7abfb2d).
+  PQ to port: wirehair3 K001 (77129d7, 8704c3d; ~6.5k lines Rust; C port of the older
+  PQ26 profile in lb-stp-cap15 core/stp/wh3*.c ~6k lines), fec_pq (954fac8...),
+  PQ planning (C 443c97350 fec_plan.c), PQ wire/piece trains, TU 448 (8a40158),
+  pq pacing 63f642e. Brevis transport_stp has none of the PQ FEC or ik-risk.
+- Eight sizes: wirehair/codec.8 7750, connection.8 2437, receive/receiver.8 2340,
+  connection_cc.8 2149, endpoint.8 1804, send/queue.8 1160, send/policy.8 1063,
+  fec/{adaptive,target,recovery,congestion}.8.
+- Parent: import merged to main a6ecd6b. Agent eight-wh3 (branch eight-wh3) ports WHV3K001 to stp/wirehair3/*.8;
+  merge it when needed (disjoint files). New toolchain 2026.12.16.d: parent will send path.
+- ik-risk guide: C diff saved /tmp/c_ikrisk.diff (lb c8a4c819f, 820 lines). Eight
+  map: risk state fec/target.8 (Stp_Target_Risk_State, stp_target_risk_rate :166,
+  raw_risk :133, decision_risk :218, risk_admission :237, duplicate_now :250,
+  tail_plan :477); planner send/planner.8 (admit_target :73, target_refresh :122);
+  connection_cc.8 risk_note :695, delay_quiets_risk :2046.
+- ik-risk mapping notes: Rust stp.rs ensure_budget_root :4899 (root_packets), start_fec_group
+  :4946 (root_packets = ceil(k*total/len) :4966; per-segment re-admission :5010 when !pq &&
+  restart none && offset>0), segmenting start :5399 (root admit with ceil(len/payload)).
+  Rust risk model fec.rs: AppEvidence :1776, RiskRatchet :1866, risk_anchor :2034,
+  root_send_rate :2427, raw_risk :2445, update_latch :2475, step_hit :2494, P_FLOOR_PQ
+  :3077, PQ_DUP_P :3079, pq_p :3090, pq_admission :3112. C current: lb-stp-cap15
+  core/stp/fec_plan.c :789-1210 (evidence, ratchet, root_send_rate, admission).
+  Eight: admission at new root in send/planner.8 stp_send_admit_target :84-95.
+- C risk extract: /tmp/c_risk.c (fec_plan.c 780-1220), /tmp/c_risk.h (structs+consts)
+- Plan for ik-risk: new file stp/fec/risk.8 = translation of /tmp/c_risk.c (C structs in
+  lb-stp-cap15 core/stp/stp_fec.h :74-152: fec_risk_config, consts PHI 0.15, floor 0.01,
+  dup 0.10, N_SUSTAIN 20, N_QUIET 50, RATCHET_SAMPLES 32, SLOW 0.5, APP_ROOT_SLACK 48,
+  SEND_HIST 260; fec_app_evidence, fec_ratchet, fec_risk_send, fec_risk). Then wire into
+  Eight's Stp_Target_Risk_State users (connection.8 :548, :1246, :1987; planner.8).
+- C call sites for risk (lb-stp-cap15 core/stp): cc.c :53 risk_event on congestion,
+  :60 note_risk_limited (!data_active||app_limited||outage -> window_clean=false),
+  :196-213 risk rate: risk=min(rate,plan_upps); send_rate? min : app{allowed=risk,
+  recent=min(recent,risk), tail}; fec_risk_rate(risk, event_rate, mode, rtt, app);
+  :248 send meter sent(now, rtt, app_limited||outage) on every data packet;
+  :255 app-limited entry -> window_clean=false, send.limited=true;
+  :386-394 after growth samples: if sample_span: limited=!window_clean; window_clean=true;
+  note_risk_limited; fec_risk_delivery(sample_rate, span, limited); :482 rescale on TU.
+  cc_conn.c cc_growth_samples :186: span/rate of the closed fresh window
+  (rate = window_pkts*1e15/span, window = fresh.packets + fresh_n before ack).
+  Eight: fresh evidence closes at connection_cc.8 :1323-1326 (hook delivery there);
+  risk_rate call connection.8 :1987 (risk_rate = pool_plan(rate), 0 if delay quiets);
+  stp_connection_cc_sent connection_cc.8 :588.
+- ik-risk plan: (1) stp/fec/risk.8 translating /tmp/c_risk.c chunk by chunk;
+  (2) extend Stp_Target_Risk_State (fec/target.8) with design, evidence, ratchet, send
+  meter, app {allowed,recent,tail[17]}, window_clean, smoothed rtt; (3) admission takes
+  root_packets (design branch); (4) hooks: cc_sent -> send meter; fresh evidence close
+  connection_cc.8 :1326 -> delivery sample; risk_congestion -> risk_event; TU change ->
+  rescale; connection.8 :1987 -> app send/rate.
+- Eight syntax refs: fec/target.8 head (imports `#local using #import _ "math"`), struct
+  Stp_Target_Risk_State :34, Risk_Admission :39, shipped config :54. u128 helpers
+  pool_window.8 stp_pool_u128_mul/add/div (div truncates; saturate by hand: hi>=d).
+  C consts: CC_ACK_MAX_DELAY_NS 10 ms. risk.8 written from /tmp/c_risk.c 1-79 first.
+- ik-risk ported (commit below): risk.8 + target.8 design branch + CC/connection hooks.
+  Unit tests 17/17 (risk_test new), IK interop 100 B-10 MB both directions pass.
+- Done so far: ik-risk (2c2d3a0-ish), loss cap 7754530 + ACK rtt_us, pacing batches/pace wake
+  0554cbe, ACK-only no poll, netwatch 1 ms (2268f28). Already in Eight at import: early ACK on
+  CE/gaps (ack.8), pool ACK exempt ff2a99b, idle peers 47d3d9c, ACK page 793532b.
+- Not yet: rx moderation (b85a745 pump part), startup retention (Rust stp.rs :1725-1800 structs,
+  :4237-4330 retained FEC, :5281, :6196; Eight send/queue.8 + repair.8 rules a/b/c).
+- WH3 API from eight-wh3 b81a944: `#import _ "<rel>/stp/wirehair3/wirehair3"`; wh3_descriptor_new_pq,
+  wh3_encoder_with_pq_plan, emit_packet_into/emit_repair_into, Wh3Decoder push_packet/run_solve/
+  recover_into, WH3_NEED_MORE/WH3_DECODED, wh3_is_err.
+- retention refs: Rust diff /tmp/rust_retain.diff (e7d4f88+b77a8f3+7abfb2d); C WIP /tmp/c_retain_wip.diff (wt-stp-c uncommitted)
+- Retention notes (Rust e7d4f88+b77a8f3+7abfb2d, diff in /tmp/rust_retain.diff, C WIP /tmp/c_retain_wip.diff):
+  Eight send/queue.8 model: source state 0 free/1 queued/2 active/3 done(refs)/4 releasable; unit state 2 active,3 retained,4 retained+ready;
+  policy 4 = P4, u.sealed; source.newer=1 set in stp_send_submit (rule b) -> stp_send_delay_done drops; submit also drops sealed P4 units.
+  Plain (kind 1 whole / 2,3 fragments) messages have no retention in Eight yet. u.delivered = receipts count (need + sources count < k for 7abfb2d).
+  Rust consts: STALL_LIMIT 1s, ID_WINDOW 768, TOPUP_ROUNDS 8, PLAIN_RESENDS 8, PLAIN_TAG_WHOLE 0 (frag i -> i+1), SWEEP = P4_FORGET_FLOOR/8.
+  Retain on by default; env STP_STARTUP_RETAIN=0 turns off; ends at first accepted cc event (startup_active) or 1s cumulative stall (lifts id window).
+- Parent: new compiler /tmp/eight-tc-2026.12.16.d/8_compiler/8.exe (base/ beside); README must name 8_compiler 2026.12.16.d from code/8_compiler on Judah's wiki.
+- 8_compiler 2026.12.16.d: all 26 tests/peers build unchanged, 17 unit tests ok, IK smoke 100,1000000 loss 0 PASS both directions (Eight srv/Rust cli, Rust srv/Eight cli).
+- Open: job 2398 (34 MB @5% loss, both directions) FAILED, but binaries were rebuilt mid-run; rerun clean to see if real.
+- 34 MB @5% loss rerun clean with new compiler (job 2566): FAIL both dirs. Eight srv/Rust cli: no output, both timeout (124). Rust srv/Eight cli: Eight client "FAIL disconnected" after 1 MB, srv PASS 3 messages. Next: check old compiler build (/tmp/eight-tc) and commit 2a43e14 to bisect.
+- 34 MB@5% failure explained: harness DRAIN too short for 34 MB echo (Rust/Rust fails same; DRAIN=60000 Rust/Rust and Rust srv/Eight cli PASS).
+  Eight srv + seed 7 loss 0.05 stalls on message 1: the 100 B echo (one 175 B datagram, s2c at 1 ms) is dropped and the Eight sender never resends it
+  (base 2a43e14 same; Eight/Eight same; Rust/Rust PASS). That is the "resend lost single-datagram messages" part of startup retention (e7d4f88).
+  ACCEPTANCE TEST for retention: DRAIN=3000 TMO=40 sh tests/interop.sh build/stp_echo_peer $R 100,1000000 0.05 (seed 7). Debug peer: tests/zz_dbg_peer.8 (uncommitted; delete), relay trace /tmp/relay_trace.py.
+- Rust retention design read so far (stp_rust/src/stp.rs @7cdbde5):
+  * consts 1735-1752; RetainedPlain 1762 {msg,dscp,lease,sent,fragments,fragments_acked(bits),outstanding,queued,resends,last_commit_ns,expires_ns}; cap_may_forget = sent && outstanding==0 && (outage||!queued).
+  * StartupRetain {lease, window, detached (rule b passed over it), topups}.
+  * plain_acked 3962: ordinal 0 (whole) acked -> release(delivered); fragment i tag i+1 -> bit; all fragments acked & sent -> release.
+  * plain_finalized 3980: outstanding--; if lost: (record p4_lost_tags for late ack) if !queued: resends>=8 -> release(unconfirmed) else queued=true and push plain_resend if sent.
+  * plain_resend_due 4460: front of plain_resend; need=len+3; due-but-doesn't-fit -> goes first next datagram ahead of new messages; pick 4468: if len+3>payload release; resends++, outstanding++, tag(package,0).
+  * startup_work 4447: plain_resend nonempty or startup rescue active/ready -> goes before NEW messages of EVERY queue.
+  * reclaim_finished_partial 4720: when plain partial send finishes, plain_retained[pkg].msg=msg, sent=true, expires=now+p4_forget_hold if MAX; if all fragments acked -> release; elif queued -> push resend.
+  * startup_retaining = startup_retain && !slipstream && interleave_width==1.
+  * startup_admit(len, wire, acquire) 5290: window closed (wire) -> block; elif retaining && quota.fits(len): acquire lease or block. Block -> startup_stall (stalled sticky), message pushed back to front of queue, return false.
+  * start_message 5356: whole = len <= payload-3; coded = !whole && fec; admit(len, coded, whole || !may_segment). Then for whole non-FEC: plain_retained insert with lease (fragments etc 0); else unretained++.
+  * startup_hold(len) 5332 for FEC unit start: lease = pending or acquire(len) if retaining; window = ids.wire_start(lease.is_some()); fec_units++.
+  * FEC unit: p4_delivered_enough (1871): p4_sources>=k, or (ungrouped) p4_delivered >= k+2; grouped: every group deficit 0. Eight u.delivered counts receipts (no sources split yet).
+  * startup_topup (1928): if startup && next_id>=n && finalized>=next_id && topups<8 && encoder ok: deficit = (sources>=k ? 0 : k+2-delivered) (grouped: max group deficit); if deficit: topups++, n = round_plan(next_id + deficit*groups).
+  * p4_tag_acked 3930: on ack, window entry seen(); if delivered_enough && (sealed || detached) -> forget(Delivered).
+  * Eight mapping: "detached" = Eight's source.newer flag passing over a startup unit -> instead of dropping (stp_send_delay_done / submit rule b), keep it while u.startup!=0.
+  * p4_forget_expired 4089: cap (c) also applies to plain_retained (cap_may_forget) and to detached startup units (expired = (sealed||detached) && due && cap_may_forget). Sweep every STARTUP_SWEEP_NS when anything kept.
+  * retain_fec 4323: root gone & startup -> detached=true, expires=last_commit+hold; startup_topup() before the finalized check (topup_rounds++).
+  * Eight already has rule (c) via stp_send_delay_deadline/delay_done using u.expires; reuse it for startup units and for retained plains.
+  * IdWindow 666: started (ids on wire: FEC units, segmented roots, chopped plain), unseen set (started ordinal of startup units with no ack), holding; open = lifted || started-oldest_unseen < 768. Allocate refuses when live>=1024; retention_full = live>=1024 && holding!=0 -> stall(id).
+  * SendQueues 6170+: startup_service(now, startup) each send tick: !startup -> over; stalled = any q.startup_blocked; accumulate stall_ns; >=1s -> timed_out, over, lift_window; retain = enabled && !over -> q.startup_retain each queue; peak bytes.
+- Eight send/queue.8 map (for retention): Stp_Send_Ids {next,live} in send/framing.8:82 (shared per connection, c.ids; tests/rescue_fairness.8:34 inits one).
+  source fields line 14; unit fields 35 (delivered = receipts, no sources count -> add `sources` for p4_delivered_enough sources>=k; single group always, see comment 515).
+  stp_send_source_unref 429, drop_unit 443 (releases retained bytes, id), forget_hold 489, delay_deadline 498 (expires=last_send+hold), cap_may_forget 520, cap_at 527, cap_due 546,
+  delay_done 557 (P4 sealed only: delivered>=k+2 drop; finalized>=sent&&sent>=n drop; source.newer drop [rule b]; gate; cap), rescue_plan_unit 585 (not P4), retain 613 (quota: retained_bytes/limit/slots, evicts oldest sealed), reclaim 686 (unit done -> retain; source done -> state 3/4),
+  submit 731 (marks all sources newer; drops all sealed P4 units [rule b]), start 839 (acquires root id).
+  Plain frames: policy.8 kind 1 whole (no tag; coded==0), 2/3 chopped fragments.
+- send/repair.8 map: Stp_Send_Tag 235 {valid,seq,package,first,count,duplicate,outcomes(bit4 finalized,bit8 counted, 32..63 width),loss_bits}; tag_commit 255(seq,package,ordinal,width); tag_received 309 -> matches unit by u.id==t.package, u.delivered += count, delay_done; tag_finalize 342 -> stp_send_finalize 40 (finalized/lost; P4 demand n=k+base+lost+tail; delay_done; ready requeue; drop if finalized&&!sealed P4).
+  close_root 199 seals P4 units (repair.8:222). Plain kind-1 frames are not tagged at all today.
+- Retention port plan (Eight): (1) id window in Stp_Send_Ids (unseen ordinals array <=1024 since holding<=live); (2) unit fields startup/detached/topups/unseen/sources;
+  (3) rule b exemption for startup units in submit + delay_done (detach: expires=last_send+hold); (4) delivered_enough incl sources>=k; (5) topup; (6) retained plain table per queue (tag kind-1 frames with ordinal 0, fragments i+1), ack/finalize -> release/resend, resends ahead of new messages;
+  (7) admission stall (quota/window/id) + per-tick startup_service in connection (end at first accepted cc event; 1s stall limit); (8) STP_STARTUP_RETAIN env (Eight peer: os getenv?).
+- Parent: eight-wh3 DONE at 8dad5c6 (stp_eight/WH3.md, EIGHT_OPT=1 for speed). Merge after retention, for fec_pq.
+- More Eight map: per-datagram build: send/multi.8 stp_send_multi_packet 123 -> fair pick -> policy.8 stp_send_policy_fragment 791 (finish/reclaim, rescue_peek, admit_target, target_refresh, peek, encode, frame_write, accept, tag_commit only for coded kind>=4 at 900, queued_framed).
+  policy_packet 926 (duplicate of datagrams with whole frames at seq+1, tag_duplicate). Receipt: multi_received 290 -> policy_received 1054 -> tag_received; multi_finalized 298 -> tag_finalize.
+  owner_committed 996 sets u.last_send. queue.8: plan 861 (non-segmented unit takes s.root id: u.id=s.root, s.root_live=0), peek 957 (plain: kind1 whole if offset0 && len+3<=space; else kind2/3 chop, at most 2 frags since fill_tier only chops if rest fits next datagram), accept 1037, fill_tier 1067, pack_plain 1105 (fec off path).
+  Rust startup = state.startup_active() (stp.rs:8165), passed to buf.startup_service(now, startup) at 15720. Rust startup_blocked 5322: bytes && !quota.has_room || window && !window_open || id && retention_full.
+- DESIGN for plain retention in Eight: reuse Stp_Send_Unit with policy 5 (plain), state 3 only (never 4 so rescue_peek ignores), u.id = s.root (taken like non-segmented plan), refs source;
+  fields plain_frags/plain_acked/outstanding/queued/resends + up to 2 outstanding seq slots {seq, dup(seq+1), lost mask}; plain_received/plain_finalized(q, seq, lost) hooked next to tag_received/tag_finalize; resend whole (len+3) ahead of new messages in policy_fragment.
+- Rust RetentionQuota (stp.rs:963): byte_limit=FEC_RETAIN_SOURCE_BYTES/count, slot_limit=FEC_RETAIN_SLOTS/count; acquire fails if bytes>limit-used or slots full; fits(b)=b<=limit&&slots!=0; has_room. Sealed units also lease at 4261 (retain).
+  Eight equivalent: q.retained_bytes/retained_limit/retained_slots (send/queue.8 retain 613). Startup lease = count u.len into retained_bytes at admission (unit u.lease=1).
+- Eight hooks: connection.8 stp_connection_sender_maintenance ~1638 and send tick ~2062 loop queues calling stp_send_p4_service: add stp_send_startup_service(ids, queues, count, now, cc.startup_done==0) there (connection_cc.8:158 startup_done).
+- Rust sealed-unit retention (stp.rs ~4245-4262): expires=last_commit+hold; delivered_enough -> forget; startup unit keeps its lease; else acquire lease, none -> forget(Quota) (NO evict-oldest). Eight retain 613 evicts oldest sealed: check later if that's a parity gap (rule c quota).
+- queue.8 line refs (pre-retention edit): Stp_Send_Unit struct 35-67 (last field delivered); retain 613; submit 731 (marks prior sources newer 748; drops sealed P4 units 755-761 = rule b -> skip u.startup!=0 units, set detached).
+- IMPL PLAN part 1 (FEC startup units): unit fields startup/detached/topups/unseen/sources; plan(): u.startup=q.startup_retain, q.startup_bytes+=u.len (lease; NOT in retained_bytes/retained_refs);
+  drop_unit: startup -> startup_bytes-=len; retain(): startup unit skips quota/refs/evict, never evicted; quota used = retained_bytes+startup_bytes.
+  delay_done 557: allow (sealed||detached); newer && startup -> detached=1 not drop; enough = delivered>=k+2 || sources>=k; finalized>=sent&&sent>=n && startup && topups<8 -> topup n=sent+deficit, ready.
+  tag_received: sources += ids in [first,first+count) below k.
+  Part 2 plain retention (policy 5 units). Part 3 admission stall/id window/startup_service/env.
+- PROGRESS part 1 (uncommitted, queue.8): unit fields startup/detached/topups/unseen/sources added; queue fields startup_retain/startup_bytes/startup_blocked/startup_block_bytes/startup_stalled (+init);
+  drop_unit releases startup lease + stp_send_window_seen(ids,u) [TODO define]; retain(): startup units skip quota (count in slots; used=retained+startup bytes), never evicted; retain_ready helper;
+  plan(): startup=1 if q.startup_retain && policy 4, startup_bytes+=len, stp_send_window_hold(ids,u) [TODO define]; submit rule b -> stp_send_detach for startup; delay_done rewritten (delivered_enough incl sources, topup, detach); stp_send_topup.
+  TODO: (u).failed field exists? check; tag_received sources count; owner_committed deadline; window funcs in framing.8; plain retention; startup_service; env.
+  window funcs done (framing.8 Stp_Send_Ids grown; queue.8 window_hold/seen wrappers). Next: started++ for non-startup FEC unit starts + chopped plain; tag_received sources+seen; owner_committed deadline for detached.
+- PROGRESS part 1 done & compiles (echo peer): framing.8 window funcs (start/drop/open/retention_full, holding); plan() wire_start for all P4 units; repair.8 tag_received counts sources + window seen; policy.8 owner_committed deadline also for detached.
+- Part 2 design (plain retention): receipts flow connection.8:531 multi_received(latest,seq) -> per policy tag_received; finalized connection.8:544 multi_finalized(latest,seq,lost) -> tag_finalize per policy (received seqs also get finalized lost=false? CHECK).
+  Plain unit policy 5 created in policy_fragment after accept for kind 1 or kind2 offset0 with s.len<=payload-3 while q.startup_retain; kind3 -> slot fragment 1. Slots: plain_seq[2](seq+1), plain_frag[2], plain_dup[2], plain_lost[2]. Dup: policy_packet duplicate_pending -> mark slots seq as dup (copy at seq+1).
+  Received(seq) -> acked bit; all frags acked -> drop unit. Finalized lost (both copies if dup) -> if all slots resolved & not acked: resends>=8 drop else queued -> resend whole (len+3) first in policy_fragment. fec-off pack_plain path not covered.
+- Part 2 code written at end of send/queue.8 (plain_sent/settle/duplicate/received/finalized/due/resend_peek/resend_accept/expire). TODO hook into policy.8 (fragment after accept, resend before admit; policy_packet duplicate; received/finalized in policy+multi). No cap wake timer for plain yet (Rust STARTUP_SWEEP).
+- Parts 2+3 implemented (plain retention hooks in policy/multi; startup_admit in stp_send_start; stp_connection_startup_service in connection.8; cfg.startup_retain_off; ids init). ACCEPTANCE PASS all 3 pairings (seed 7, 5%). Next: unit tests, seed sweep, 34MB DRAIN=60000, env in peer, cap wake/stall deadline, commit.
+- Added: cap_due wakes for plain units (queue.8), stall deadline in service_deadline (connection.8), cfg startup_retain_off in context.8 + package.8 config, echo peer reads STP_STARTUP_RETAIN. Unit tests 17/17 ok.
+- Sweep seeds 1-9 @5% (100,1000,100000,1000000): all PASS except Eight srv/Rust cli seeds 1, 9 (timeout). 34MB DRAIN=60000 PASS both dirs. Retain=0 smoke PASS.
+  Seed 1 trace: Eight srv got 100 & 1000 B, its 1000 B echo never arrives: s2c 1452 passes 7.7ms, s2c 1204 dropped 8.5ms, then no resend (only acks/probes). Investigating (base/retain-off/E-E runs: job 3432).
+- Regression bisect seed 1 Eight srv: base 2a43e14 & 6bcec69 pass 2/2; 0f5b3d8 (ik-risk) 1/2, 6e6b3c2 0/2, 2268f28 1/2 -> flaky failure introduced by ik-risk commit. Debugging in /tmp/dbgtree copy with prints.
+- FIX: stp_send_has_unsent (send/fair.8) must report a queued plain resend, else no datagram is built (seed 1 fail). The ik-risk 'regression' was just base luck (dups); retention covers it, like Rust.
+- Startup retention DONE (commit below): send/queue.8 (unit startup/detached/topups/unseen/sources, plain policy-5 units, admit, topup, detach, info counters), send/framing.8 (Stp_Send_Ids id window + startup state), send/policy.8 + send/multi.8 hooks, send/fair.8 has_unsent, send/repair.8 sources/seen, connection.8 (startup_service, stall deadline, set_startup_retain, stats), statistics.8 Stp_Startup_Retain_Info, context/package config startup_retain_off, echo peer STP_STARTUP_RETAIN.
+  Tests: tests/startup_retain_test.8 ok; 18/18 unit ok; IK interop @5% seeds 1,3,7,13 x3 pairings PASS + loss 0 both dirs PASS; earlier seed sweep 1-12 PASS (1 drain-race fail, re-runs PASS).
+  Gaps vs Rust: fec-off pack_plain path not retained; per-queue Eight retain() still evicts oldest sealed unit (Rust forgets the new one on quota) - check later; no separate STARTUP_SWEEP timer (cap_due covers plain units).
+- PQ interop (STP_PQ=1) fails for messages >=1000 B even at loss 0 and at HEAD before retention: pre-existing, Rust 11 PQ uses WH3 fec_pq -> phase 2b.
+- Retention follow-ups: Rust retain_fec has NO quota at retain time; quota/lease only at p4_seal_retained (sealed units: acquire, else forget Quota). Eight retain() checks quota for every unit and evicts oldest sealed. Pre-existing divergence (Rust 7.0.0 too) - fix later.
+- 9361d65: docs/comments only (nothing to port).
+- rxmod (b85a745 + 4e1fed8): RxModeration{epoch_start,count,gap,busy,last_rx,rtt,prev_rtt}; EPOCH 1ms, BUSY_EPOCHS 2, BATCH 32, MIN=PACE_QUANTUM_MIN_NS, MAX=PACE_QUANTUM_NS, STEADY_GAP 500us, RTT_DIV 8.
+  roll(now): span<EPOCH return; prev_rtt=rtt,rtt=None; steady=span<2*EPOCH&&count>0; gap=steady?span/count:MAX; busy=steady&&gap<=STEADY?busy+1:0; count=0; epoch_start=now.
+  drained(now,n): n==0 ret; roll; count+=n; last_rx=now.  path(min_rtt): rtt=min (MAX ignored).
+  hold_ns(now,cap): roll; busy<2 || now-last_rx>=STEADY -> 0; rtt=min(rtt,prev) or MAX; cap=min(cap,MAX,rtt/8); cap<MIN -> 0; clamp(gap*32, MIN, cap).
+  Pump: rx_hold_cap=MAX, per connected conn path(target_min_rtt); active-retry ACK-only branch: rx_hold_cap=min(pace_quantum); hold=min(hold, deadline-now); wait ignores the socket (fd -1) for hold if >0; drained(now, receive_round) after each receive phase.
+  needs_active_retry split: active_sending (no ack part) decides 500us include; ACK-only = due at ack timer.
+  Eight drivers: package.8 stp_pump_ingest/epoch/wait (echo peer, browser; wait = stp_network_wake_wait(socket) until next_wakeup) and linux/loop.8 (endpoint loop; active retry = blind stp_linux_sleep_for 500us = old pre-0554cbe Rust!).
+  Eight frame pump: per-conn service_deadline (connection.8 ~2171 service_active_retry only for data -> ACK-only no poll already). rxmod plan: RxModeration in Stp_Ctx (package.8); drained after stp_pump_ingest (taken); stp_pump_wait computes cap=min pace quantum (stp_connection_pace_quantum_ns) over active peers + path(c.cc.min_rtt_ns) and waits socket -1 for hold. package.8 stp_pump_wait ~1038, ingest ~969.
+- rxmod DONE (uncommitted->commit next): stp/pump/rx_moderation.8 (+tests/rx_moderation_test.8 ok, in run_unit.sh), frame.8 stp_frame_pump_rx_cap, platform/wait.8 stp_network_wake_wait_for(readable) (win notify-only wait), package.8 Stp_Ctx.rx_mod, ingest->drained, stp_pump_wait hold. linux/loop.8 NOT changed (still blind 500us sleep, pre-0554cbe). Interop 1k/1M/10M loss0 3 pairings PASS.
+  rxmod verified: 20 MB over relay delay 20ms (Rust cli -> Eight srv) PASS 5.5 s, strace: 398 of 9616 ppolls are notify-only 1 ms holds.
+- COMMITTED: 936fa38 startup retention; 19dc4c5 rxmod. Unit 19/19 ok. Parent informed of 936fa38 (not yet of 19dc4c5).
+- NEXT IK: pool-gate grant idle; retain() quota divergence (Rust: quota only at seal, forget new); linux/loop.8 blind active sleep (pre-0554cbe); then PQ (merge eight-wh3 8dad5c6).
+- Remaining IK after 19dc4c5: pool-gate grant idle (C d2b2e83fd), ECN/CE (C 67d5feee1/e64218150) - check if Eight has; retain quota divergence; linux/loop.8.
+- pool-gate grant idle: ALREADY in Eight (connection.8:2126 idle = app_limited || gated&&refused).
+- ECN: no Rust commits in 87a5023..7cdbde5; Eight has ecn at import. Remaining IK: retain quota, linux/loop.8.
+- retain quota: send/queue.8 stp_send_retain no longer evicts the oldest retained unit; a unit over the quota is forgotten (Rust P4Forget::Quota). Granularity still Eight's (source bytes charged once per source at retain, all retained units count as slots; Rust leases per sealed unit at p4_seal_retained). Interop @5% seeds 5,9 PASS.
+- linux/loop.8 is not imported by anything (stp, tests, peers); left as is (blind 500 us active sleep = pre-0554cbe). Drivers that matter: package.8 stp_pump_*.
+- COMMITTED 52d8c6d retain quota; merged eight-wh3 -> c630361. Parent informed (rxmod, quota, IK done, starting PQ).
+## Phase 2b PQ plan
+- Rust PQ files: fec_pq.rs 1428 (UNIT_CAP 32MiB, MIN_SYMBOL 576, MAX_SYMBOL 16384, MAX_K 60000, DECODER_EXTRA_ROWS 24, plan cache K<=256 x64, symbol_for_room/payload, piece_plan/range, symbol_loss(_ppm), Encoder/EncodeJob, decoder_charge, Decoder (INLINE_SOLVE_BYTES 256K, INLINE_SYM_MAX 2M), pieces: PIECE_MAX_GAP 15, PIECE_CONT_KIND 0xC0, NONCE_WINDOW 1024, MAX_PIECE_BYTES 604, PieceAssembler, split_symbol_frame), pq_wire.rs 1311 (pre-conn layer), pq3.rs 953; stp.rs ~126 refs to fec_pq/piece.
+- Spec: PROTOCOL.md 1265-1470 "PQ FEC (pqIK3 only)" + "PQ symbol pieces" 1371; "PQ repair curve" 2671. PQ connection = magic1 CONNECT_MAGIC1_PQ3: NO Wirehair V1 at all.
+- Rust PQ commits to port (87a5023..7cdbde5): 954fac8 fec_pq; 5c51d4d/716a13f/bcf3e0f/683c8fd piece trains; 4f73b03/9779204/ee9ebcf in-place decode; c223ea1 slice planning; 79be092/95e8cf2/4d86b42/0d8cd07 PQ risk; 63f642e copies pacing; b6b03d8/0dedbe2 self-migration; 50a4733 pq_wire; d32ae85 handshake off rx path; 0807ab1 stats.
+- PQ FEC wire (PROTOCOL 1265+): S mult of 64 in 576..16384, s_code=S/64-1 (codes 0..7 invalid -> ignore before alloc); symbol_for_room = largest 64-mult fitting after header.
+  Kind 4: kind,L[1..3],unit_id[3..11],block_id[11..15],unit_len[15..19],s_code[19],symbol[20..] hdr 20. Kind 6: kind,L,unit_id[3..11],block_id[11..15],s_code[15],root_id[16..24],total[24..28],unit_index[28],symbol[29..] hdr 29. No kind 5 on PQ (ignore).
+  kind6 unit_offset=index*C, unit_len=min(C,total-off), ignore off>=total. Units: <=C one kind-4 unit; larger -> kind-6 C-units + remainder; last unit <=S has K=1 repetition (repair = unit zero-padded to S); K=1 invalid for kind4/non-last kind6.
+  Threshold: 1 datagram -> kind 1; else FEC if first unit K>=2 at chosen S else plain 2/3. Pieces below TU 618 (k4)/627 (k6). Sender rules: train starts only in empty datagram, continuations first in next data packets with d<=15 else abandon (symbol lost); tags on first piece seq; pieces never duplicated; stats pq_piece_trains/_abandoned.
+- Eight PQ state now: association.8 magic1 (STP_MAGIC1_NOISE vs PQ3), a.pq Stp_Pq_Hs, pq_blob; files pq3.8 pq_assoc.8 pq_cache.8 pq_server.8 pq_wire.8 (handshake). Data path (send/, fec/, receive/) has NO PQ branch: PQ conns use Wirehair V1 like IK -> Rust 11 rejects/ignores -> PQ >=1000B fails. Need: per-connection pq flag into send queues + receive, fec_pq module (stp/fec_pq/*.8) on WH3.
+- PQ integration map (stp.rs fn@line): read_frame_pq 312, valid_pq 2828, pq_symbol_bytes 2757, pq_piece_train 2767, pq_pieces_per_symbol 2775, connected_payload_admitted 2747, fec_layout 2779, pq_slice_advance/settle 2113/2144, FecEncoderState::start 2500, fec_block_bytes 4803, adaptive_unit_cap 4848, may_segment 4882, segmented_class 4892, start_fec_group 4939, segment_geometry 5492, next_fragment 5714, q.pq set 6223, piece_acked/resolved/abandon/fill_piece 6567-6608, fec_on_packet_finalized 6638, fill_packet_with_dup 6762, pq_frame_len 7019, write_fragment 7037, pq_pieces assembler 7191 + rx 13179, receive limits 9665-9707.
+  fec.rs: receive_memory_charge 25, Encoder pq 292/EncodeJob 339, Decoder pq 548-675, LossTracker pieces set_pieces 1335 (p=symbol_loss(mean,pieces)), PQ risk 2389-3214 (risk_config, pq_app_window_ns, risk_admission, pq_slice_symbols, tail_from, plan_at_unit_*, pq_unit_plan, plan_with_loss, pq_p, pq_admission, pq_curve, pq_blend, pq_resolve, pq_reserve, plan_with_policy_max).
+  Asked parent (after 52d8c6d) to fan out part A (pure fec_pq.rs module) to another agent; awaiting reply.
+- Parent: eight-fecpq (branch eight-fecpq from c630361) does part A in stp/fec_pq/, tests/fec_pq_test.8, FEC_PQ.md. I do B; stay out of stp/fec_pq/; merge when done.
+- PQ rx map: wire.8 stp_frame_next (~line 300-357, kind meta 4/5=18, 6=34; f fields id block_id unit_len block_bytes root_id total unit_offset data data_len) + stp_symbol_valid wire.8:359. Callers: receiver.8:431 (reserve wholes), 2294, connection.8:1125 (main rx loop, c.receive_cursor; stp_receive_frame(*c.rx,f,...)), connection.8:2521, send/policy.8:994, multi.8:220 (own-frame scans).
+  receiver.8 stp_receive_frame 1919; FEC validity at ~2045 (stp_symbol_valid, kind6 root==id); stp_rx_fec_add(r,s,f,now) results 1 done/2 withhold/3 pending/4 close; kind6 -> stp_rx_root_finish.
+  Rust rx: pq_fec = magic1==PQ3; pieces: piece_kind(first byte) -> PieceAssembler.push(nonce,payload) (reservation PIECE_STATE_BYTES from receive budget, else memory_erased) -> Complete(frame) processed as datagram; read_frame_pq: kind 4/6 PQ layout (+dup kinds via target_dup_kind), kind 5/FEC from read_frame -> Unknown; layout=wire_fec_layout_pq(len,S,segment) = fec_pq::block_count(len,S) (valid S, 0<len<=32MiB, K<=60000) and K==1 only for last kind6 unit; valid_fec_symbol: id<K -> block_len exact else ==S; segment.valid_pq: total<=MAX_JUMBO, total>UNIT_CAP, off%CAP==0, off<total, len==min(CAP,total-off).
+- PQ B step 1 (uncommitted): wire.8 stp_frame_next_pq + STP_PQ_FEC_HEADER_SIZE 20 / SEGMENT 29 / STP_PQ_UNIT_CAP (f.kind=0 for kind5/bad index, block_bytes=(code+1)*64). Not yet wired into callers.
+  Eight receiver stp_receive_frame: kind<2||>6 -> IGNORED; stale checks; kind 2/3 plain; FEC branch later (~1960-2148) ends in stp_rx_fec_add (receive/ fec decode). Next: receive PQ validation (layout_pq, valid_fec_symbol, valid_pq), PQ decoder branch in stp_rx_fec_add (needs eight-fecpq Decoder API), conn flag pq (association magic1 == PQ3) -> connection.8:1125 use _pq parser; pieces assembler before parse.
+- PQ B step 2 (uncommitted, compiles): wire.8 stp_symbol_valid_pq; Stp_Receiver.pq (receiver.8) used for validity; connection.8 rx loop (~1125) uses stp_frame_next_pq when association.magic1==STP_PQ3_MAGIC1 and sets c.rx.pq=1.
+  Eight rx decode is V1-bound: stp_wh_* (create/decode/recover, async stp_wh_work_*) in receiver.8 1267-1860, fec_async; source-only state (K<=256, source blocks) is codec-free. PQ needs Wh3 decoder branch (Rust MessageDecoder.pq: add -> Push NeedMore/Done, set_deferred for worker, pending(), run(budget)). WAIT for eight-fecpq Decoder API.
+- Send map for PQ: send/queue.8 stp_send_plan (~1017): cap=q.unit_cap (rejects >2 MiB!), width=payload-21 (seg: -37) clamp 16383, len-1, >=MIN_SYMBOL; k=ceil(len/width); unit fields set ~1080. Encoding: send/policy.8 encode cache (key.width 394/741, frame width 584), stp_wh_* V1. PQ needs: q.pq; width=fec_pq symbol_for_payload(payload,20|29) (+pieces); unit_len<=S -> no FEC; cap 32MiB; WH3 encoder; PQ frame write (kind4 hdr20, kind6 hdr29 w/ unit_index).
+  Rust fec_block_bytes 4803: no FEC if len<=payload-WHOLE_HDR; pq -> pq_symbol_bytes(len,payload,20). may_segment pq: adaptive && len>UNIT_CAP && pq_symbol_bytes(UNIT_CAP,payload,29); segmented_class pq: len>UNIT_CAP; adaptive_unit_cap pq: UNIT_CAP. pq_symbol_bytes(u,payload,hdr): (s,_)=symbol_for_payload; u<=s -> None; layout_pq valid. pq_piece_train(s,payload,hdr): payload<hdr+s && s<=MAX_PIECED_SYMBOL && piece_plan(s,payload-hdr,payload-1).n>=2. pq_pieces_per_symbol(payload)=symbol_for_payload(payload,29).n or 1.
+  Eight fec/target.8 already has pq_p (line ~151); risk.8 has pq_app_window_ns. Rust fec.rs PQ risk fns: pq_slice_symbols, plan_at_unit_slices, pq_unit_plan, pq_risk_of, pq_admission, pq_curve, pq_blend, plan_mean, pq_resolve, plan_with_policy, PQ_FULL_SUM_K 12, ln_det, pq_reserve -> check which exist in target.8.
+- COMMITTED e074d1e PQ rx parse/validate. IK @5% seed3 PASS after it.
+- fec_pq API (eight-fecpq 9d8dd29 compiles; import `using #import _ "<rel>/stp/fec_pq/fec_pq"`): prefix fec_pq_/FecPq/FEC_PQ_. consts UNIT_CAP MIN_SYMBOL MAX_SYMBOL MAX_K MAX_PIECED_SYMBOL PIECE_STATE_BYTES MAX_PIECES INLINE_SOLVE_BYTES INLINE_SYM_MAX_BYTES PIECE_MAX_GAP PIECE_CONT_KIND PIECE_NONCE_WINDOW MAX_PIECE_BYTES.
+  math: valid_symbol(s) bool; symbol_code(s) (0 none); symbol_from_code(u8); symbol_for_room; block_count(len,s) (0 none); unit_count; unit_extent(total,i,*off,*len) bool; piece_plan(b,first,cont,*n,*len0) bool; piece_range(n,len0,b,j,*start,*len); symbol_for_payload(payload,hdr,*s,*n) bool; symbol_loss(p,n) f64; symbol_loss_ppm(ppm u32,n) u32.
+  Encoder: FecPqEncodeJob j; encode_job_new(*j,msg,msg_len,start,len,s) bool; encode_job_run(*j,*Wh3Budget)->WH3_JOB_PENDING/READY/FAILED; encode_job_finish(*j,*FecPqEncoder) bool; encode_job_free; encoder_block_into(*e,id u32,out,out_len)->len (0 fail); encoder_free. msg borrowed.
+  Decoder: FecPqDecoder; decoder_new(*d,len,s) bool; set_deferred(*d,bool); decoder_add(*d,id u32,data,len)->FEC_PQ_NEED_MORE 0/DONE 1/BAD_BLOCK 2/FAILED 3; decoder_pending; decoder_run(*d,*Wh3Budget); is_done; decoder_k; decoder_block_len(len,s,id); recover_into(*d,out,len) bool; decoder_take(*d)[*]u8 (free fec_pq_unit_free(p,len)); decoder_free; decoder_charge(len,s) (0 none).
+  Pieces: first_piece_kind(base,n) u8; continuation_kind(gap) (0 none); piece_kind(u8)->FecPqPieceKind{tag FEC_PQ_PIECE_NONE/FIRST/CONTINUATION, base,n,gap}; split_symbol_frame(frame,len,payload,*FecPqSplit{n,first_len,first[..],rest_start[j],rest_len[j]}) bool; FecPqPieceAssembler (zero init; .reservation mine; dropped/evicted) push(*a,nonce,payload,len)->FEC_PQ_PIECE_NOT_PIECE/HELD/COMPLETE/DROPPED; frame via fec_pq_piece_assembler_frame(*a), a.frame_len; held(*a); free.
+  Memory: wh3 page maps, no workspace.
+- PQ B step 3 (uncommitted): fec/target.8 PQ plan port: plan_with_policy_max_pq (pq_reserve for k>12), ln_det, pq_curve, pq_blend, plan_mean, pq_resolve, pq_reserve, pq_slice_symbols, pq_plan_at_unit_admission, pq_plan_at_unit_slices.
+- target.8 PQ plan port VERIFIED vs Rust (probe test in /tmp/rustpq copy): ln_det, pq_curve, pq_reserve x5, pq_resolve, pq_blend identical.
+- Rust a3d8208 (outage probe jitter) PORTED: connection_cc.8 stp_connection_cc_outage_probe_sent next = now + step - step/4 + splitmix64(now) % max(step/2,1); stp_connection_cc_splitmix64 (splitmix64(0) checked = 0xe220a8397b1dcdaf). IK @5% seed 4 PASS both dirs.
+- PQ B step 4 (uncommitted): queue.8 q.pq, stp_send_pq_symbol, stp_send_fec_wanted, stp_send_plan PQ width/cap, peek PQ header + f.pq; planner.8 PQ cap/width/plan; framing.8 f.pq write; target.8 PQ plan. q.pq not yet set anywhere.
+- PQ B step 5 (uncommitted, compiles): q.pq set from association via stp_send_multi_set_pq (connection.8 before both multi_packet calls); policy.8 pq_encode (source copy, repair via fec_pq encode job unlimited budget); receiver.8 pq_fec_add (fec_state 5, slot pq_live/pq_dec, recover into arena buf). PQ loss0 1k-1M PASS Rust srv/Eight cli and Eight/Eight; Eight srv/Rust cli FAILS at 1000: Rust sends 448-B datagrams early (small TU) => PIECES needed (rx first).
+- COMMITTED PQ WIP (q.pq, encode, decode, PQ plan) and merged eight-fecpq 5b461d1 (FEC_PQ.md). Next: rx pieces in connection.8 ~1305 (after suppress_wholes=false): piece_kind(plain[0]).tag!=NONE -> push(nonce) -> COMPLETE: receive_plain=frame, len=frame_len; else nothing. Then tx pieces.
+- rx pieces DONE (connection.8 pq_pieces assembler; freed in destroy; no receive-budget reservation of PIECE_STATE_BYTES yet). PQ loss0 Eight srv/Rust cli 100..1M PASS.
+- TX pieces design (Rust 6200-6900): PieceTrain{first,prev,owner,dscp,rest} in flight; ledger piece_trains[first]{n,first_resolved,resolved,lost,acked}, piece_conts[seq]=first. fill_packet: copy pending first, then fill_piece (cont kind=continuation_kind(seq-prev) and fits, else abandon: resolved(first, rest.len, lost) + abandoned++), then queues. next_fragment offers pieced frame only into empty datagram; len>room -> write frame to temp, split_symbol_frame(frame,payload) -> first piece is datagram's only frame; trains_sent++. acked(seq): piece_acked -> None until all acked, then ack under first. finalized(seq): cont -> resolved(first,1,lost); first (!first_resolved) -> resolved(seq,1,lost); all resolved -> fec_finalize_original(first, lostany). Prune both maps when seq-k >= PACKETS_WAITING_ACK_CAPACITY.
+  Eight plan: ledger in Stp_Send_Multi (send/multi.8).
+- tx pieces implemented (uncommitted): queue.8 stp_send_pq_piece_train + peek train in empty datagram; repair.8 rescue_peek PQ header/train; policy.8 piece_buf/piece_new (frame written whole when wider); multi.8 Stp_Send_Piece_Train ledger[256], piece_fill/start/abandon/resolved, received/finalized mapping, piece_trains_sent/abandoned.
+- COMMIT PQ pieces tx + stats pq_piece_trains(_abandoned). Verified: Eight cli sends piece train (payload 153, n 4) to Rust; unit 20/20; IK @5% s6 PASS; PQ @5% s8 100..10MB PASS both dirs.
+- COMMIT: StpFecState.pieces + stp_fec_set_pieces (symbol loss, policy_fragment on PQ), piece assembler PIECE_STATE_BYTES reservation (stp_rx_acquire; released in destroy; no memory_erased signal). PQ @5% s11 both + E/E 10% PASS.
+- COMMITTED 95b01df. 63f642e copy pacing ALREADY in Eight (pq_wire.8 spacing 179200/4480000/44800000 = 20/0.8/0.08 Mbit, COPY_GAP 10ms). Migration, hello backlog: already (line 49).
+- c223ea1 slice planning design (in progress): Eight unit sent counts sources+repairs; stp_send_accept (queue.8 ~1283) does sent+=1 and offset+=len when sent==n. Admission: planner.8 stp_send_admit_target -> stp_target_pq_plan_at_unit_admission -> stp_send_plan(q,payload,k+proactive,4) (base = n-k). Tail: stp_send_target_refresh applies tail when sent+1==k && n==k or sent>=k -> must skip while slice live. Plan: unit fields slice_live/root_packets/start/end/a/e/p_sources/draw; queue gets pointers to cfg+risk (queue.8 does not import target: target.8 imports risk, math, wire only, so OK); advance+settle in stp_send_accept before the sent==n check; settle sets base=proactive, n=max(n,k+r).
+- PQ slice planning (Rust c223ea1) PORTED: queue.8 Stp_Send_Unit slice_* fields, stp_send_pq_slice_advance/settle called from stp_send_accept (before the sent==n offset step); planner.8 admit_target plans none for sliced PQ units (root_packets = mul_div(k, s.len, len, up)); tail skipped while slice live; queue.slice_cfg/slice_risk point at the policy's. Observed: 10 MB at 5% loss settles k 8681 e 1001.6 p 0.115 r 1237. Verified unit 20/20; IK @5% 100..10MB both dirs PASS; PQ @5% E/R, R/E PASS; PQ @10% E/E 4 parallel PASS.
+- Harness note: E/E 10 MB at 10% under parallel load "FAIL crc=124" with server PASS is DRAIN too short (server exits during its echo); DRAIN=30000 passes. One earlier run of the PREVIOUS commit (95b01df) had srv exit 139 (segfault) under parallel load: not reproduced since (11 runs); open.
+- COMMITTED db58808 (slice planning). Remaining PQ: in-place decode 4f73b03/9779204/ee9ebcf (worker/deferred; Eight decodes synchronously), d32ae85 handshake off rx path (hello backlog already; check sliced Noise/cached static), 0807ab1 stat fec_decode_max_slice_ns, 4d86b42 PQ risk (check). 50a4733 pq_wire already in Eight (pq_wire.8).
+- 4d86b42 PQ risk design: ALREADY in Eight (target.8 design path: step_hit design p >= STP_RISK_DUP_P, design admission). Remaining: in-place/deferred decode on worker + 0807ab1 stat, d32ae85 check.
+- d32ae85: covered: Eight has rx_path.8 hello backlog (Stp_Rx_Backlog, hello_backlog_full stat) and noise_incremental.8 sliced Noise; cached StaticKey and NEON ChaCha are performance only. REMAINING PQ: deferred/in-place budgeted decode on a worker (4f73b03/9779204/ee9ebcf; Eight decodes PQ units synchronously on rx) + 0807ab1 fec_decode_max_slice_ns; async budgeted PQ encode jobs (Eight encodes synchronously). Both are performance and latency only; the wire is identical.
