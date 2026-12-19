@@ -261,13 +261,6 @@ type Stp_Send_Tag struct {
     loss_bits uint64
 }
 
-func stp_send_tags_init(tags *Stp_Send_Tag, slots uint64) void {
-    for var i uint64 = (0).(uint64); (i < slots) {
-        (stp_send_at[Stp_Send_Tag](tags, i)).valid = (0).(uint64)
-        i += (1).(uint64)
-    }
-}
-
 // Paged packet tags (Rust PacketTags, stp.rs:9015-9030: a PACKETS_WAITING_ACK_CAPACITY
 // ring stored in pages made on demand). The ring of `slots` tags indexed by
 // seq % slots is split into pages of page_slots tags. A page is allocated from
