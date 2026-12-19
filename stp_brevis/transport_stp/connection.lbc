@@ -421,6 +421,10 @@ prōcēdūra stp_connection_protocol_ready(@Stp_Connection c; n64 now;)
    // A PQ association codes with PQ geometry, the V3 codec and PQ frame headers.
    dum n64 qi=0; qi<c.send.count% { stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,).pq%=c.association.pq%; qi+=1; }
    sī c.association.pq% { stp_receiver_use_pq(c.rx,); }
+   // pqIK3 starts at the handshake datagram size instead of the minimum TU: this endpoint's own
+   // sending direction already carried 448-byte handshake datagrams (Rust 8a40158). The minimum
+   // TU stays the floor for probing, failed probes and recovery.
+   sī c.association.pq% && c.cc.current_tu% == STP_MIN_TU_BYTES { c.cc.current_tu% = STP_PQ_HANDSHAKE_TU; }
 }
 #vulgā prōcēdūra stp_connection_response_ready(@Stp_Connection c; n64 now;) { stp_connection_protocol_ready(c,now,); }
 #vulgā prōcēdūra stp_connection_handshake_ready(@Stp_Connection c; n64 now;)

@@ -100,7 +100,8 @@ prōcēdūra stp_recovery_observe_rtt(@StpRecovery r; n64 raw;) {
             nisī { due = stp_math_max(stp_math_max(r.upper_until%, r.upward_after%,), stp_math_add(last, stp_recovery_upward_retry_delay(failures,),),); }
         } nisī { due = stp_math_max(r.upward_after%, stp_math_add(last, stp_recovery_upward_retry_delay(failures,),),); }
     }
-    sī r.startup% == 0 && current == r.small% && last == 0 { size = 1204; }
+    // The initial TU is the minimum, or the 448-byte handshake size for pqIK3 (Rust 8a40158).
+    sī r.startup% == 0 && current < 1204 && last == 0 { size = 1204; }
     aliter sī r.startup% == 2 && current == 1204 && size == 1452 { due = stp_math_max(r.upward_after%, last,); }
     #refer (stp_math_min(size, r.ceiling%,), due, 1,);
 }
