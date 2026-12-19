@@ -100,7 +100,7 @@ The Eight files are line-for-line translations of congestion.rs; constants agree
 |---|---|---|---|
 | Retention quota: on a full quota the new unit is forgotten | stp.rs:4241-4272, 4327 | send/queue.8:767-819 | S (the older note "evicts oldest" was stale) |
 | Forget hold, cap, delivered-enough | stp.rs:1713-1750, 4093-4176 | send/queue.8:572-649 | S |
-| Sweep of expired plain and detached units every STARTUP_SWEEP_NS (31.25 ms); wake = max(earliest cap, next sweep) | stp.rs:1750, 4093-4176 | connection.8:1490-1500 wakes at each exact cap; send/queue.8:634, 1777 | D (decision item 1) |
+| Sweep of expired plain and detached units every STARTUP_SWEEP_NS (31.25 ms); wake = max(earliest cap, next sweep) | stp.rs:1750, 4093-4176 | send/queue.8 stp_send_sweep_begin/sweep_end/sealed_settle/forget_deadline (after stp_send_reclaim); delay_done skips a detached unit off-tick without a sealed root; plain_expire only on a tick; connection.8 maintenance/service deadlines use stp_send_forget_deadline | = (eight-followup) |
 | Startup admit, stall limit, retry of lost startup trial, prompt trial not resent | stp.rs:5295-5360, 4465 | send/queue.8:1009, send/framing.8:116, send/policy.8:988; tests/startup_retain_test.8, startup_retry_test.8 | S |
 | Event repair of policy-4 units | stp.rs:4589 | send/queue.8:587 | S |
 | fec-off plain packing | none in Rust (every queue is FEC) | send/queue.8:1468 stp_send_pack_plain has no callers | S (old note moot) |
@@ -199,10 +199,10 @@ and PQ, 100 B to 34 MB, direct and through the relay with no loss. run_unit.sh: 
 
 ### Open items and decisions
 
-1. STARTUP_SWEEP: Rust sweeps expired plain/detached startup units every 31.25 ms
-   (stp.rs:1750, 4093-4176); Eight wakes at each unit's exact cap (connection.8:1490-1500,
-   send/queue.8:634). Eight can forget up to 31.25 ms earlier. Batching CPU work in Rust;
-   decision whether to copy the tick.
+1. STARTUP_SWEEP: done on eight-followup. Eight copies Rust's 31.25 ms tick (stp.rs:1750,
+   4093-4210): send/queue.8 stp_send_sweep_begin/sweep_end/forget_deadline; tested in
+   tests/startup_retain_test.8 (plain kept past the cap until the tick; detached unit kept
+   between ticks with no sealed root).
 2. rtt20 PQ 34 MB tail stall (one run in ~3 to 20 takes 15-16 s): early startup delay exit
    with no delivery evidence, anchor at 5 pps. Rust<->Rust also hits it (1 in 30). Handed to the
    Rust side: /root/dev/stp-handoff/pq34-stall.md. Not fixed in Eight on purpose.
@@ -221,7 +221,7 @@ Older notes further down this file are working history. Their open gaps are sett
 "fec-off pack_plain not retained" is moot (no caller; Rust has no fec-off queue); the RAND
 estimator is unused in both; slice planning, budgeted encode, worker decode, PIECE_STATE_BYTES
 reservation, LossTracker set_pieces and hourly self-migration are ported (rows above). Only the
-STARTUP_SWEEP tick remains (item 1).
+STARTUP_SWEEP tick remained (item 1, since done).
 
 
 ## Parity table

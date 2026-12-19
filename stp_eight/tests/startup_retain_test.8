@@ -100,6 +100,33 @@ func main() void {
     sq.stp_send_plain_received(*q, 51)
     check(q.live_units == 0, "both fragments acknowledged release it")
 
+    // The startup sweep (Rust STARTUP_SWEEP_NS = 31.25 ms): a retained plain message meets
+    // the cap only on a sweep tick, and the wake is the next tick, not the cap itself.
+    q.now = 2000000000; q.startup_sweep_ns = 0; q.p4_outage = 1
+    activate(*q, s, *ids, data.data)
+    sq.stp_send_plain_sent(*q, 70, 1, 0, 1200)
+    sq.stp_send_plain_finalized(*q, 70, true)
+    var pu = unit(us, q.unit_live)
+    var cap = sq.stp_send_cap_at(*q, pu)
+    check(cap > q.now + 20000000 && cap != 0xffff_ffff_ffff_ffff, "plain cap set")
+    q.now = cap - 10000000
+    sq.stp_send_reclaim(*q)
+    check(q.live_units == 1, "plain kept before the cap")
+    check(q.startup_sweep_ns == q.now + 31250000, "next sweep 31.25 ms on")
+    check(q.startup_wake_ns == q.startup_sweep_ns, "wake at the sweep, not at the cap")
+    check(sq.stp_send_forget_deadline(*q) == q.startup_sweep_ns, "forget deadline is the sweep")
+    q.now = cap + 1000000
+    sq.stp_send_reclaim(*q)
+    check(q.live_units == 1, "past the cap between sweeps: still kept")
+    q.now = q.startup_sweep_ns - 1
+    sq.stp_send_reclaim(*q)
+    check(q.live_units == 1, "1 ns before the sweep: still kept")
+    q.now = q.now + 1
+    sq.stp_send_reclaim(*q)
+    check(q.live_units == 0, "forgotten at the sweep")
+    check(q.startup_wake_ns == 0xffff_ffff_ffff_ffff, "nothing kept: no startup wake")
+    q.p4_outage = 0
+
     // Retention off: nothing is kept.
     q.startup_retain = 0
     activate(*q, s, *ids, data.data)
@@ -121,6 +148,16 @@ func main() void {
     s.newer = 1
     check(!sq.stp_send_delay_done(*q, 0), "rule b keeps a startup unit")
     check(u.detached == 1, "detached")
+    // A detached unit past its cap waits for the sweep tick while no sealed root is retained.
+    q.p4_outage = 1
+    u.expires = q.now + 1000000
+    q.now = u.expires + 1
+    q.startup_sweep_ns = q.now + 20000000
+    sq.stp_send_reclaim(*q)
+    check(q.live_units == 1 && q.sealed_root == 0, "detached unit kept between sweeps")
+    check(sq.stp_send_forget_deadline(*q) == q.startup_wake_ns, "no sealed root: only the startup wake")
+    q.p4_outage = 0
+    u.expires = 0xffff_ffff_ffff_ffff
     // k distinct source receipts are enough.
     u.sources = 3
     check(sq.stp_send_delay_done(*q, 0), "k source receipts release it")

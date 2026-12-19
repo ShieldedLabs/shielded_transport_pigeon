@@ -1513,11 +1513,7 @@ func stp_connection_maintenance_deadline(c *Stp_Connection, now uint64) uint64 {
     var due uint64 = stp_association_migration_wake_ns(*((c).association))
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
-        for var i uint64 = (q).unit_live; (i < (q).unit_count) {
-            var u *Stp_Send_Unit = stp_send_unit_at(q, i)
-            due = stp_math_min(due, stp_send_cap_due(q, u))
-            i = (u).pool_next
-        }
+        due = stp_math_min(due, stp_send_forget_deadline(q))
         qi += (1).(uint64)
     }
     if (((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) {
@@ -2291,11 +2287,7 @@ func stp_connection_decode_max_slice_ns() uint64 { return stp_fec_decode_max_sli
     (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_startup_stall_deadline(c))
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
-        for var i uint64 = (q).unit_live; (i < (q).unit_count) {
-            var u *Stp_Send_Unit = stp_send_unit_at(q, i)
-            (c).service_deadline = stp_math_min((c).service_deadline, stp_send_cap_due(q, u))
-            i = (u).pool_next
-        }
+        (c).service_deadline = stp_math_min((c).service_deadline, stp_send_forget_deadline(q))
         qi += (1).(uint64)
     }
     (c).service_base_deadline = (c).service_deadline

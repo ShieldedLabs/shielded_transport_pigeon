@@ -133,6 +133,14 @@ type Stp_Send_Queue struct {
     p4_gate_resume_ns uint64
     p4_gate_last_ns uint64
     p4_outage uint64
+    // Startup retention sweep (Rust STARTUP_SWEEP_NS, stp.rs:1750, 4093-4176): detached units
+    // and retained plain messages are checked against the cap at most every 31.25 ms, a sealed
+    // root's units on every call. sweep_now is 1 inside stp_send_reclaim on a sweep tick;
+    // sealed_root is Rust's p4_sealed (a sealed unit not detached is retained).
+    startup_sweep_ns uint64
+    startup_wake_ns uint64
+    sweep_now uint64
+    sealed_root uint64
     retained_bytes uint64
     retained_limit uint64
     retained_slots uint64
@@ -449,6 +457,10 @@ func stp_send_queue_init_ready(q *Stp_Send_Queue, sources *Stp_Send_Source, coun
     (q).p4_gate_resume_ns = (0).(uint64)
     (q).p4_gate_last_ns = (0).(uint64)
     (q).p4_outage = (0).(uint64)
+    (q).startup_sweep_ns = (0).(uint64)
+    (q).startup_wake_ns = (0xffff_ffff_ffff_ffff).(uint64)
+    (q).sweep_now = (0).(uint64)
+    (q).sealed_root = (0).(uint64)
     (q).retained_bytes = (0).(uint64)
     (q).fec = (0).(uint64)
     (q).pq = (0).(uint64)
@@ -913,6 +925,11 @@ func stp_send_delay_done(q *Stp_Send_Queue, index uint64) bool {
         }
         stp_send_detach(q, u)
     }
+    // A detached unit meets the cap only on a sweep tick, or on any call while a sealed
+    // root's units are retained (Rust p4_forget_expired, stp.rs:4093-4140).
+    if (((u).detached != 0) && ((q).sealed_root == 0) && ((q).sweep_now == 0)) {
+        return false
+    }
     // No positive receipt for a while: the path may be stalled with our symbols in it.
     if (((q).p4_gate != 0) && ((q).now >= stp_send_sat_add((q).p4_gate_last_ns, STP_P4_GATE_SILENCE_NS))) {
         return false
@@ -1114,6 +1131,7 @@ func stp_send_reclaim(q *Stp_Send_Queue) void {
             }
         }
     }
+    stp_send_sweep_begin(q)
     for var i uint64 = (q).unit_live; (i < (q).unit_count) {
         var u *Stp_Send_Unit = stp_send_unit_at(q, i)
         var next uint64 = (u).pool_next
@@ -1121,7 +1139,9 @@ func stp_send_reclaim(q *Stp_Send_Queue) void {
         if ((u).policy == 4) {
             stp_send_delay_done(q, i)
         } else if ((u).policy == 5) {
-            stp_send_plain_expire(q, i)
+            if ((q).sweep_now != 0) {
+                stp_send_plain_expire(q, i)
+            }
         } else {
             if ((((u).state == 3) || ((u).state == 4)) && ((u).expires <= (q).now)) {
                 stp_send_drop_unit(q, i)
@@ -1129,6 +1149,100 @@ func stp_send_reclaim(q *Stp_Send_Queue) void {
         }
         i = next
     }
+    if ((q).sweep_now != 0) {
+        stp_send_sweep_end(q)
+    }
+    stp_send_sealed_settle(q)
+}
+
+const STP_STARTUP_SWEEP_NS = 31250000
+
+// Rust p4_forget_expired head (stp.rs:4093-4103): whether startup retention keeps anything,
+// and whether this call is a sweep tick. sealed_root is fixed for the call, as Rust's p4_sealed.
+func stp_send_sweep_begin(q *Stp_Send_Queue) void {
+    var kept bool = false
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_unit_at(q, i)
+        if (((u).state == 3) || ((u).state == 4)) {
+            kept = true
+            break
+        }
+        i = (u).pool_next
+    }
+    if !kept {
+        (q).startup_wake_ns = (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    (q).sweep_now = (kept && ((q).now >= (q).startup_sweep_ns)).(uint64)
+    // On a sweep the silence gate skips the whole pass (Rust returns before the sweep
+    // reschedules), so the next call sweeps again.
+    if (((q).p4_gate != 0) && ((q).now >= stp_send_sat_add((q).p4_gate_last_ns, STP_P4_GATE_SILENCE_NS))) {
+        (q).sweep_now = (0).(uint64)
+    }
+}
+
+// Rust stp.rs:4151-4175: the next sweep, and the wake at the earliest cap of what startup
+// retention keeps past its root, no sooner than that sweep.
+func stp_send_sweep_end(q *Stp_Send_Queue) void {
+    (q).sweep_now = (0).(uint64)
+    (q).startup_sweep_ns = stp_send_sat_add((q).now, STP_STARTUP_SWEEP_NS)
+    var hold uint64 = stp_send_forget_hold(q)
+    var earliest uint64 = (0xffff_ffff_ffff_ffff).(uint64)
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_unit_at(q, i)
+        if ((((u).policy == 4) && ((u).detached != 0)) || ((u).policy == 5)) {
+            var d uint64 = (u).expires
+            var c uint64 = stp_send_sat_add((u).last_send, hold)
+            if (c > d) {
+                d = c
+            }
+            if (d < earliest) {
+                earliest = d
+            }
+        }
+        i = (u).pool_next
+    }
+    if ((earliest != 0xffff_ffff_ffff_ffff) && (earliest < (q).startup_sweep_ns)) {
+        earliest = (q).startup_sweep_ns
+    }
+    (q).startup_wake_ns = earliest
+}
+
+// Rust p4_settle (stp.rs:4218-4226): the root is sealed while a sealed unit that is not
+// detached is retained.
+func stp_send_sealed_settle(q *Stp_Send_Queue) void {
+    (q).sealed_root = (0).(uint64)
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_unit_at(q, i)
+        if (((u).policy == 4) && ((u).sealed != 0) && ((u).detached == 0)) {
+            (q).sealed_root = (1).(uint64)
+            break
+        }
+        i = (u).pool_next
+    }
+}
+
+// Rust p4_forget_deadline (stp.rs:4179-4210): the startup wake (none past the silence
+// mark), and while a root is sealed the earliest cap of its units.
+func stp_send_forget_deadline(q *Stp_Send_Queue) uint64 {
+    var due uint64 = (q).startup_wake_ns
+    if (((q).p4_gate != 0) && (due >= stp_send_sat_add((q).p4_gate_last_ns, STP_P4_GATE_SILENCE_NS))) {
+        due = (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    stp_send_sealed_settle(q)
+    if ((q).sealed_root == 0) {
+        return due
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_unit_at(q, i)
+        if ((u).policy == 4) {
+            var d uint64 = stp_send_cap_due(q, u)
+            if (d < due) {
+                due = d
+            }
+        }
+        i = (u).pool_next
+    }
+    return due
 }
 
 func stp_send_submit(q *Stp_Send_Queue, data [*]uint8, len uint64, class uint64, token uint64) bool {
