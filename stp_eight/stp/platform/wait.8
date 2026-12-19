@@ -72,6 +72,24 @@ func stp_wait_deadline_at(now uint64, timeout_ns uint64, hz uint64) uint64 {
       stp_atomic_swap(*w.pending, 0)
       return result
    }
+   // As stp_network_wake_wait, also ending when socket2 (the J4T6 relay socket,
+   // negative = none) is readable.
+   func stp_network_wake_wait2(w *Stp_Network_Wake, socket sint64, socket2 sint64, timeout_ns uint64) sint64 {
+      var fds [3]uint64
+      fds[0] = (socket.(uint64) & 0xffff_ffff) | (1 << 32)
+      fds[1] = (w.fd.(uint64) & 0xffff_ffff) | (1 << 32)
+      fds[2] = (socket2.(uint64) & 0xffff_ffff) | (1 << 32)
+      var ts [2]uint64
+      ts[0] = timeout_ns / 1000000000
+      ts[1] = timeout_ns - ts[0] * 1000000000
+      var result = stp_linux_call(STP_SYS_PPOLL, stp_linux_addr(*fds), 3, stp_linux_addr(*ts), 0, 8, 0)
+      if ((fds[1] >> 48) & 1) != 0 {
+         var count uint64 = 0
+         stp_linux_call(STP_SYS_READ, w.fd.(uint64), stp_linux_addr(*count), 8, 0, 0, 0)
+      }
+      stp_atomic_swap(*w.pending, 0)
+      return result
+   }
    func stp_network_wake_close(w *Stp_Network_Wake) void {
       if w.fd >= 0 { stp_linux_close(w.fd); w.fd = -1 }
    }
@@ -142,6 +160,30 @@ func stp_wait_deadline_at(now uint64, timeout_ns uint64, hz uint64) uint64 {
          if reset_event(w.fd.(uint64).(rawptr)) == 0 { return -5 }
          stp_atomic_swap(*w.pending, 0)
          if status != 0 || release != 0 { return -5 }
+         if result == 258 { return 0 }
+         if result <= 1 { return 1 }
+         return -5
+      }
+      // As stp_network_wake_wait, also ending when socket2 (the J4T6 relay
+      // socket, negative = none) is readable: both sockets signal one event.
+      func stp_network_wake_wait2(w *Stp_Network_Wake, socket sint64, socket2 sint64, timeout_ns uint64) sint64 {
+         if socket2 < 0 { return stp_network_wake_wait(w, socket, timeout_ns) }
+         if w.fd == -1 || w.socket_event == null { return -22 }
+         if event_select(socket.(uint64), w.socket_event, 33) != 0 { return -5 }
+         if event_select(socket2.(uint64), w.socket_event, 33) != 0 { event_select(socket.(uint64), null, 0); return -5 }
+         var handles = [2]rawptr{w.fd.(uint64).(rawptr), w.socket_event}
+         var milliseconds = timeout_ns / 1000000
+         if timeout_ns % 1000000 != 0 { milliseconds += 1 }
+         if milliseconds > 0xffff_fffe { milliseconds = 0xffff_fffe }
+         var result = wait_handles(2, handles.data, 0, milliseconds.(uint32))
+         var events [6]uint64
+         var status = network_events(socket.(uint64), w.socket_event, (*events).(rawptr))
+         var status2 = network_events(socket2.(uint64), w.socket_event, (*events).(rawptr))
+         var release = event_select(socket.(uint64), null, 0)
+         var release2 = event_select(socket2.(uint64), null, 0)
+         if reset_event(w.fd.(uint64).(rawptr)) == 0 { return -5 }
+         stp_atomic_swap(*w.pending, 0)
+         if status != 0 || status2 != 0 || release != 0 || release2 != 0 { return -5 }
          if result == 258 { return 0 }
          if result <= 1 { return 1 }
          return -5
@@ -238,6 +280,24 @@ func stp_wait_deadline_at(now uint64, timeout_ns uint64, hz uint64) uint64 {
             if timeout_ns % 1000000 != 0 { milliseconds += 1 }
             if milliseconds > 0x7fff_ffff { milliseconds = 0x7fff_ffff }
             var result = poll_fds((*fds).(rawptr), 2, milliseconds.(sint32))
+            if (fds[1] >> 48 & 1) != 0 {
+               var bytes [128]uint8
+               read_fd(w.fd.(sint32), (*bytes).(rawptr), 128)
+            }
+            stp_atomic_swap(*w.pending, 0)
+            return result.(sint64)
+         }
+         // As stp_network_wake_wait, also ending when socket2 (the J4T6 relay
+         // socket, negative = none) is readable.
+         func stp_network_wake_wait2(w *Stp_Network_Wake, socket sint64, socket2 sint64, timeout_ns uint64) sint64 {
+            var fds [3]uint64
+            fds[0] = socket.(uint64) & 0xffff_ffff | (1 << 32)
+            fds[1] = w.fd.(uint64) & 0xffff_ffff | (1 << 32)
+            fds[2] = socket2.(uint64) & 0xffff_ffff | (1 << 32)
+            var milliseconds = timeout_ns / 1000000
+            if timeout_ns % 1000000 != 0 { milliseconds += 1 }
+            if milliseconds > 0x7fff_ffff { milliseconds = 0x7fff_ffff }
+            var result = poll_fds((*fds).(rawptr), 3, milliseconds.(sint32))
             if (fds[1] >> 48 & 1) != 0 {
                var bytes [128]uint8
                read_fd(w.fd.(sint32), (*bytes).(rawptr), 128)

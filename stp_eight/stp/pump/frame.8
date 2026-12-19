@@ -35,6 +35,10 @@ type Stp_Frame_IO struct {
     // the local address its peer reached it on (p.local_ip), not the kernel's per-send
     // choice. Linux only.
     pin_source uint64
+    // J4T6 (optional, null = none): the UDP payload ceiling toward ip:port from
+    // the association's local address (p3, zero = unpinned), 0 = no limit. The coarse facade answers 1232 for a peer it reaches through a relay
+    // (stp_c pmtu.c); the connection's TU ceiling follows it before each send.
+    route_ceiling func(p0 [*]uint8, p1 [*]uint8, p2 uint64, p3 [*]uint8) uint64
 }
 
 // Slow lane: idle peers (frame_peer_idle) are visited only by a full pass this
@@ -889,6 +893,9 @@ func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
             }
             if stp_endpoint_peer_event(e, (pump).cursor) {
                 progressed = true
+            }
+            if pump.io.route_ceiling != null && tx_ring != null && c.protocol_ready != 0 {
+                stp_connection_route_ceiling(c, pump.io.route_ceiling(pump.io.context, p.key.ip.data, p.key.port, p.local_ip.data), pump.peer_now)
             }
             if (((tx_ring != null) && stp_endpoint_replacement_tx(e, (pump).cursor, (pump).peer_now)) && stp_connection_tx(c, (pump).peer_now, tx)) {
                 progressed = true

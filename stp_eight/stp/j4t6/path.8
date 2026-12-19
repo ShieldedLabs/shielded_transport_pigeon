@@ -1,0 +1,226 @@
+// J4T6 path selection for an STP context's owned socket (the coarse tier, package.8):
+// which datagrams leave through the relay, and the relay client's lifecycle. Policy
+// as stp_c (cx_stp.h j4t6_mode, cx_j4t6.h): only a global IPv6 peer (2000::/3; never
+// loopback, ULA, link-local or IPv4) is relayed; AUTO relays it when the host has no
+// route to it or only a non-global source, ALWAYS relays it unconditionally. An
+// association that a peer reached through the relay keeps the relay address as its
+// local address (pin_source), so its replies go back through the relay in every mode.
+#import j "j4t6"
+#import udp "../platform/socket"
+
+const STP_J4T6_OFF uint64 = 0
+const STP_J4T6_AUTO uint64 = 1
+const STP_J4T6_ALWAYS uint64 = 2
+// UDP payload over the relay: the 1280-byte IPv6 minimum MTU less 48 header bytes.
+const STP_J4T6_TU uint64 = 1232
+const STP_J4T6_MAX_RELAYS uint64 = 8
+
+#local const CACHE uint64 = 256
+#local const HISTORY uint64 = 8
+#local const POLICY_TTL_NS uint64 = 30000000000
+#local const RETRY_NS uint64 = 5000000000
+
+#local const PENDING uint64 = 16
+
+// A datagram held while the relay binding is being made (a few tens of ms), so a
+// connect's first hello is not lost to a binding that is about to exist.
+#local type Pending struct {
+    ip [16]uint8
+    port uint64
+    tclass uint64
+    size uint64
+    data [STP_J4T6_TU]uint8
+}
+
+#local type Route struct {
+    ip [16]uint8
+    relay bool
+    until uint64
+}
+
+type Stp_J4t6_Path struct {
+    mode uint64
+    relays [STP_J4T6_MAX_RELAYS]j.Relay
+    nrelays uint64
+    pin bool
+    token [16]uint8          // zero = a fresh random token at each open
+    port uint64              // the context's UDP port, used as the inner port
+    client j.Client
+    opened bool              // client open with the inner port bound
+    failed_at uint64         // last failed open (no IPv4 route): retried after RETRY_NS
+    tried bool
+    // Relay addresses this context has been bound to, so associations pinned to an
+    // earlier one (before a failover) still route through the relay.
+    history [HISTORY][16]uint8
+    history_next uint64
+    history_count uint64
+    cache [CACHE]Route
+    pending [PENDING]Pending
+    pending_count uint64
+    pending_at uint64         // when the oldest held datagram was queued
+    sent uint64              // datagrams handed to the relay
+    dropped uint64           // relayed datagrams dropped: relay not open or not yet bound
+    received uint64          // datagrams received through the relay
+}
+
+#local func zero16(p [*]uint8) bool {
+    var x uint8 = 0
+    for var i uint64 = 0; i < 16 { x |= p[i]; i += 1 }
+    return x == 0
+}
+
+#local func same16(a [*]uint8, b [*]uint8) bool {
+    for var i uint64 = 0; i < 16 { if a[i] != b[i] { return false }; i += 1 }
+    return true
+}
+
+// A peer J4T6 may carry: a global unicast IPv6 address (2000::/3).
+func stp_j4t6_eligible(ip [*]uint8) bool {
+    return ip != null && (ip[0] & 0xe0) == 0x20
+}
+
+// The policy decision for peer ip:port (stp_c cx_j4t6.h): never for an ineligible
+// peer; ALWAYS relays; AUTO relays when the host has no route to the peer or would
+// send from a non-global source (ULA, link-local, an IPv4-only host).
+func stp_j4t6_policy(mode uint64, ip [*]uint8, port uint64) bool {
+    if mode == STP_J4T6_OFF || !stp_j4t6_eligible(ip) { return false }
+    if mode == STP_J4T6_ALWAYS { return true }
+    var source [16]uint8
+    if !udp.route_source(ip, port, *source) { return true }
+    return !stp_j4t6_eligible(source.data)
+}
+
+// mode STP_J4T6_*; relays[0:n] (n = 0: the published relays); pin: relays[0] only,
+// no failover; token: 16 bytes or null (fresh random token).
+func stp_j4t6_path_init(p *Stp_J4t6_Path, mode uint64, relays []j.Relay, pin bool, token [*]uint8, port uint64) bool {
+    p.* = Stp_J4t6_Path{}
+    p.mode = mode
+    p.port = port
+    p.pin = pin
+    if mode > STP_J4T6_ALWAYS { return false }
+    if relays.count == 0 {
+        p.nrelays = j.published(p.relays[:])
+    } else {
+        if relays.count.(uint64) > STP_J4T6_MAX_RELAYS { return false }
+        for var i uint64 = 0; i < relays.count.(uint64) {
+            if !j.relay_valid(*relays[i.(ssize)]) { return false }
+            p.relays[i] = relays[i.(ssize)]
+            i += 1
+        }
+        p.nrelays = relays.count.(uint64)
+    }
+    if pin { p.nrelays = 1 }
+    if token != null { for var i uint64 = 0; i < 16 { p.token[i] = token[i]; i += 1 } }
+    return true
+}
+
+// Opens the relay client and binds the inner port (once; a failure is retried after
+// RETRY_NS). True while open.
+func stp_j4t6_path_open(p *Stp_J4t6_Path, now uint64) bool {
+    if p.opened { return true }
+    if p.mode == STP_J4T6_OFF { return false }
+    if p.tried && now < p.failed_at + RETRY_NS { return false }
+    p.tried = true
+    p.failed_at = now
+    var token []uint8 = []uint8{}
+    if !zero16(p.token.data) { token = p.token[:] }
+    if !j.open(*p.client, p.relays[0:p.nrelays.(ssize)], token, now) { return false }
+    if j.bind_port(*p.client, p.port) != p.port { j.close(*p.client); return false }
+    p.opened = true
+    return true
+}
+
+func stp_j4t6_path_close(p *Stp_J4t6_Path) void {
+    if p.opened { j.close(*p.client); p.opened = false }
+}
+
+// True when ip is one of this context's relay addresses (the current or an earlier one).
+func stp_j4t6_path_is_relay_address(p *Stp_J4t6_Path, ip [*]uint8) bool {
+    if p.history_count == 0 || zero16(ip) { return false }
+    for var i uint64 = 0; i < p.history_count {
+        if same16(p.history[i].data, ip) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Reads the relay socket and records a new binding's address.
+func stp_j4t6_path_service(p *Stp_J4t6_Path, now uint64) void {
+    if !p.opened { return }
+    j.service(*p.client, now, 64)
+    if p.client.bound && !stp_j4t6_path_is_relay_address(p, p.client.address.data) {
+        p.history[p.history_next] = p.client.address
+        p.history_next = (p.history_next + 1) % HISTORY
+        if p.history_count < HISTORY { p.history_count += 1 }
+    }
+}
+
+// Whether a datagram from local_ip (zero = unpinned) to ip:port goes through the relay.
+func stp_j4t6_path_relayed(p *Stp_J4t6_Path, local_ip [*]uint8, ip [*]uint8, port uint64, now uint64) bool {
+    if p.mode == STP_J4T6_OFF { return false }
+    if !zero16(local_ip) { return stp_j4t6_path_is_relay_address(p, local_ip) }
+    if !stp_j4t6_eligible(ip) { return false }
+    var h uint64 = 0
+    for var i uint64 = 0; i < 16 { h = (h * 31) + ip[i].(uint64); i += 1 }
+    var r = *p.cache[h % CACHE]
+    if r.until > now && same16(r.ip.data, ip) { return r.relay }
+    r.ip = [16]uint8{}
+    for var i uint64 = 0; i < 16 { r.ip[i] = ip[i]; i += 1 }
+    r.relay = stp_j4t6_policy(p.mode, ip, port)
+    r.until = now + POLICY_TTL_NS
+    return r.relay
+}
+
+// Sends a relayed datagram, or holds it (up to PENDING, for at most 2 s) while the
+// relay is not yet bound. False: dropped.
+func stp_j4t6_path_send(p *Stp_J4t6_Path, ip [*]uint8, port uint64, data []uint8, tclass uint64, now uint64) bool {
+    if !stp_j4t6_path_open(p, now) { p.dropped += 1; return false }
+    var n = j.send_to(*p.client, p.port, ip, port, data, tclass)
+    if n >= 0 { p.sent += 1; return true }
+    if n != j.Again || data.count.(uint64) > STP_J4T6_TU || p.pending_count >= PENDING { p.dropped += 1; return false }
+    var q = *p.pending[p.pending_count]
+    for var i uint64 = 0; i < 16 { q.ip[i] = ip[i]; i += 1 }
+    q.port = port; q.tclass = tclass; q.size = data.count.(uint64)
+    for var i uint64 = 0; i < q.size { q.data[i] = data[i.(ssize)]; i += 1 }
+    if p.pending_count == 0 { p.pending_at = now }
+    p.pending_count += 1
+    return true
+}
+
+// Sends the held datagrams once bound; drops them after 2 s unbound.
+func stp_j4t6_path_flush_pending(p *Stp_J4t6_Path, now uint64) void {
+    if p.pending_count == 0 { return }
+    if !p.opened || (!p.client.bound && now > p.pending_at + 2000000000) {
+        p.dropped += p.pending_count; p.pending_count = 0; return
+    }
+    if !p.client.bound { return }
+    for var i uint64 = 0; i < p.pending_count {
+        var q = *p.pending[i]
+        if j.send_to(*p.client, p.port, q.ip.data, q.port, q.data[0:q.size.(ssize)], q.tclass) >= 0 { p.sent += 1 } else { p.dropped += 1 }
+        i += 1
+    }
+    p.pending_count = 0
+}
+
+// Absolute time the relay client needs servicing; 0 = never (not open).
+func stp_j4t6_path_deadline(p *Stp_J4t6_Path) uint64 {
+    if !p.opened { return 0 }
+    return j.next_deadline(*p.client)
+}
+
+// True while relay datagrams for the context's port wait in the client.
+func stp_j4t6_path_queued(p *Stp_J4t6_Path) bool {
+    if !p.opened { return false }
+    for var k uint64 = 0; k < j.MaxPorts {
+        var q = *p.client.ports[k]
+        if q.open && q.port == p.port && q.count != 0 { return true }
+        k += 1
+    }
+    return false
+}
+
+// The relay socket's handle, or -1 when not open.
+func stp_j4t6_path_socket(p *Stp_J4t6_Path) sint64 {
+    if !p.opened || !p.client.socket.open { return -1 }
+    return p.client.socket.handle.(sint64)
+}

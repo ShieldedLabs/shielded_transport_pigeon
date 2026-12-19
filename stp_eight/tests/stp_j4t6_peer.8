@@ -1,0 +1,353 @@
+// Live J4T6 test peer (public API only, stp_eight/stp/package.8): an STP echo server
+// and client, either of which may sit behind a J4T6 relay.
+//   stp_j4t6_peer s PORT SECONDS     echo server on [::]:PORT for SECONDS, then PASS
+//   stp_j4t6_peer c ADDRESS SIZES    connects to ADDRESS ([IPV6]:PORT:MAGIC:KEY, as the
+//                                    server prints) and checks the echo of each message
+//                                    of SIZES (comma-separated bytes); PASS/FAIL
+//   stp_j4t6_peer u                  plain UDP over the relay: two clients bound at
+//                                    hel2 and hil2 send each other datagrams; PASS/FAIL
+// Environment: J4T6_MODE off|auto|always (default auto), J4T6_PIN 0|1 (pin to published
+// relay hel2 | hil2), J4T6_TOKEN FILE (persistent token file), J4T6_LISTEN=1 (bind at
+// the relay at start; the server prints "RELAY [ADDR]:PORT:MAGIC:KEY").
+// Keys: server private bytes i+101, client i+1 (Noise IK). Message i of n bytes is
+// byte j = (j*31 + i*7 + (j>>11)) & 255. Exit 0 on PASS, 1 on FAIL or timeout.
+// Build: tests/build.sh stp_j4t6_peer
+#import stp "../stp"
+#import fmt "format"
+#import os "os"
+#import process "process"
+
+#local var memory *stp.Stp_Memory
+#local var ctx *stp.Stp_Ctx
+#local var identity stp.Stp_Endpoint_Identity
+#local var token_file stp.Stp_J4t6_Token_File
+
+#local func number(s string) uint64 {
+    var v uint64 = 0
+    for i := 0; i < s.count { v = v * 10 + (s[i] - '0').(uint64); i += 1 }
+    return v
+}
+
+#local func secret(base uint8, out [*]uint8) void {
+    for i := 0.(uint64); i < 32 { out[i] = (i.(uint8) + base).(uint8); i += 1 }
+}
+
+#local func fill(p [*]uint8, len uint64, seed uint64) void {
+    for j := 0.(uint64); j < len { p[j] = ((j * 31 + seed * 7 + (j >> 11)) & 255).(uint8); j += 1 }
+}
+
+#local func start(base uint8, port uint64) void {
+    memory = stp.stp_memory_init(1 << 30, 1 << 29)
+    assert(memory != null)
+    var c stp.Stp_Context_Config
+    stp.stp_context_config_default(*c, 4 << 20)
+    c.peers = 64
+    c.port = port
+    var mode = process.GetEnvironment("J4T6_MODE")
+    if mode == "off" { c.j4t6_mode = stp.STP_J4T6_OFF }
+    if mode == "always" { c.j4t6_mode = stp.STP_J4T6_ALWAYS }
+    var pin = process.GetEnvironment("J4T6_PIN")
+    if pin.count != 0 && !stp.stp_j4t6_config_pin_published(*c, number(pin)) { fmt.Println("FAIL pin {}", pin); os.Exit(1) }
+    var path = process.GetEnvironment("J4T6_TOKEN")
+    if path.count != 0 {
+        if !stp.stp_j4t6_token_open(*token_file, path) { fmt.Println("FAIL token file {}: {}", path, token_file.error); os.Exit(1) }
+        c.j4t6_token = token_file.token
+    }
+    c.j4t6_listen = process.GetEnvironment("J4T6_LISTEN") == "1"
+    ctx = stp.stp_context_init(memory, *c)
+    if ctx == null { fmt.Println("FAIL cannot open the context (port {}, relay {})", port, c.j4t6_listen); os.Exit(1) }
+    fmt.Println("PORT {}", stp.stp_local_port(ctx))
+    identity.magic = stp.STP_MAGIC1_NOISE
+    secret(base, identity.secret.data)
+    stp.stp_x25519_public(identity.secret.data, identity.public_key.data)
+}
+
+#local func counters(label string) void {
+    var a uint64; var b uint64; var c uint64
+    stp.stp_j4t6_counters(ctx, *a, *b, *c)
+    fmt.Println("{} relay sent {} dropped {} received {} error {}", label, a, b, c, stp.stp_j4t6_error(ctx))
+}
+
+#local func print_address(label string, ip [*]uint8) void {
+    var a stp.Stp_Endpoint_Address
+    for i := 0; i < 16 { a.ip[i] = ip[i]; i += 1 }
+    a.port = stp.stp_local_port(ctx); a.magic = stp.STP_MAGIC1_NOISE
+    for k := 0; k < 32 { a.public_key[k] = identity.public_key[k]; k += 1 }
+    var text [128]uint8
+    var n = stp.stp_format_endpoint_address(*a, text[:])
+    fmt.Println("{} {}", label, text[0:n].(string))
+}
+
+// ---- server ----
+
+#local type Echo struct { hash [64]uint8; data []uint8 }
+#local var echo_q [8192]Echo
+#local var echo_head uint64 = 0
+#local var echo_tail uint64 = 0
+#local var associations uint64 = 0
+#local var messages uint64 = 0
+#local var bytes_total uint64 = 0
+
+#local func serve_step() void {
+    var until = stp.stp_now() + 20000000
+    stp.stp_pump(ctx, until)
+    for var e = stp.stp_next_event(ctx); e != null {
+        if e.kind == stp.STP_EVENT_CONNECTED { associations += 1; fmt.Println("CONNECTED {}", associations) }
+        if e.kind == stp.STP_EVENT_RECEIVED {
+            messages += 1; bytes_total += e.data.count.(uint64)
+            var copy = stp.stp_alloc(ctx, e.data.count.(uint64))
+            for j := 0; j < e.data.count { copy[j] = e.data[j]; j += 1 }
+            assert(echo_tail - echo_head < 8192)
+            echo_q[echo_tail % 8192] = Echo{hash: e.handshake_hash, data: copy}
+            echo_tail += 1
+        }
+        stp.stp_free_event(e)
+        e = stp.stp_next_event(ctx)
+    }
+    for echo_head < echo_tail {
+        var m = *echo_q[echo_head % 8192]
+        if !stp.stp_send_message(ctx, m.hash.data, m.data) {
+            // Dropped association: skip its echo; backpressure: retry next step.
+            if stp.stp_last_send_dropped(ctx) { stp.stp_free(ctx, m.data.data); echo_head += 1; continue }
+            return
+        }
+        stp.stp_free(ctx, m.data.data)
+        echo_head += 1
+    }
+}
+
+#local func server(port uint64, seconds uint64) void {
+    start(101, port)
+    var t0 = stp.stp_now()
+    var end = t0 + seconds * 1000000000
+    var warm = t0 + 100000000
+    for stp.stp_now() < warm { serve_step() }
+    assert(stp.stp_try_listen(ctx, *identity))
+    var native [16]uint8
+    print_address("NATIVE", native.data)
+    var printed = false
+    var relay [16]uint8
+    for stp.stp_now() < end {
+        serve_step()
+        if !printed && stp.stp_j4t6_address(ctx, *relay) {
+            printed = true
+            print_address("RELAY", relay.data)
+            fmt.Println("RELAY_AFTER {} ms", (stp.stp_now() - t0) / 1000000)
+        }
+        if printed {
+            var now [16]uint8
+            if stp.stp_j4t6_address(ctx, *now) {
+                var same = true
+                for i := 0; i < 16 { if now[i] != relay[i] { same = false }; i += 1 }
+                if !same { print_address("RELAY_CHANGED", now.data); relay = now }
+            }
+        }
+    }
+    counters("server")
+    fmt.Println("PASS server associations {} messages {} bytes {} relay_error {}", associations, messages, bytes_total, stp.stp_j4t6_error(ctx))
+    os.Exit(0)
+}
+
+// ---- client ----
+
+#local var connected = false
+#local var failed = false
+#local var disconnected = false
+#local var hash [64]uint8
+#local var want_len uint64 = 0
+#local var want_seed uint64 = 0
+#local var echo_ok = false
+#local var echo_bad = false
+
+#local func check(data []uint8) void {
+    var ok = data.count.(uint64) == want_len
+    if ok {
+        for j := 0.(uint64); j < want_len {
+            if data[j] != ((j * 31 + want_seed * 7 + (j >> 11)) & 255).(uint8) { ok = false; break }
+            j += 1
+        }
+    }
+    if ok { echo_ok = true } else { echo_bad = true }
+}
+
+#local func client_step() void {
+    stp.stp_pump(ctx, stp.stp_now() + 20000000)
+    for var e = stp.stp_next_event(ctx); e != null {
+        if e.kind == stp.STP_EVENT_CONNECTED { connected = true; hash = e.handshake_hash }
+        if e.kind == stp.STP_EVENT_RECEIVED { check(e.data) }
+        if e.kind == stp.STP_EVENT_DISCONNECTED { disconnected = true }
+        if e.kind == stp.STP_EVENT_CONNECT_FAILED { failed = true }
+        stp.stp_free_event(e)
+        e = stp.stp_next_event(ctx)
+    }
+}
+
+#local func client(text string, list string) void {
+    var t_start = stp.stp_now()
+    var deadline = t_start + 40000000000
+    start(1, number(process.GetEnvironment("J4T6_PORT")))
+    if process.GetEnvironment("J4T6_LISTEN") == "1" {
+        // Bound at the relay before connecting (J4T6_DELAY_MS later): lets a test
+        // harness open a host firewall toward this relay address first.
+        var mine [16]uint8
+        for !stp.stp_j4t6_address(ctx, *mine) {
+            if stp.stp_now() > deadline { counters("FAIL relay bind timeout"); os.Exit(1) }
+            client_step()
+        }
+        print_address("CLIENT_RELAY", mine.data)
+        var go = stp.stp_now() + number(process.GetEnvironment("J4T6_DELAY_MS")) * 1000000
+        for stp.stp_now() < go { client_step() }
+    }
+    var address stp.Stp_Endpoint_Address
+    if !stp.stp_parse_endpoint_address(*address, text.([]uint8)) { fmt.Println("FAIL bad address {}", text); os.Exit(1) }
+    var made [64][]uint8
+    var made_count uint64 = 0
+    var p = 0
+    for p < list.count {
+        var q = p
+        for q < list.count && list[q] != ',' { q += 1 }
+        var mlen = number(list[p:q])
+        p = q + 1
+        assert(made_count < 64)
+        made[made_count] = stp.stp_alloc(ctx, mlen)
+        fill(made[made_count].data, mlen, made_count)
+        made_count += 1
+    }
+    assert(stp.stp_try_connect(ctx, *identity, *address))
+    for !connected {
+        if stp.stp_now() > deadline { counters("FAIL connect timeout"); os.Exit(1) }
+        client_step()
+        if failed {
+            failed = false
+            counters("connect failed, retrying")
+            for !stp.stp_try_connect(ctx, *identity, *address) { client_step() }
+        }
+    }
+    var t_conn = stp.stp_now()
+    var relay [16]uint8
+    if stp.stp_j4t6_address(ctx, *relay) { print_address("VIA_RELAY", relay.data) } else { fmt.Println("VIA_NATIVE") }
+    fmt.Println("connected after {} ms", (t_conn - t_start) / 1000000)
+    var total uint64 = 0
+    for var i uint64 = 0; i < made_count {
+        var message = made[i]
+        var len = message.count.(uint64)
+        want_len = len; want_seed = i; echo_ok = false; echo_bad = false
+        var t0 = stp.stp_now()
+        assert(stp.stp_send_message(ctx, hash.data, message))
+        stp.stp_free(ctx, message.data)
+        for !echo_ok {
+            if echo_bad { fmt.Println("FAIL echo mismatch message {}", i); os.Exit(1) }
+            if disconnected { fmt.Println("FAIL disconnected"); os.Exit(1) }
+            if stp.stp_now() > deadline { fmt.Println("FAIL timeout after {} messages", i); os.Exit(1) }
+            client_step()
+        }
+        total += len
+        fmt.Println("ok message {} bytes {} round trip {} ms", i, len, (stp.stp_now() - t0) / 1000000)
+        i += 1
+    }
+    var st stp.Stp_Endpoint_Stats
+    stp.stp_stats(ctx, *st)
+    counters("client")
+    fmt.Println("PASS {} messages {} bytes in {} ms", made_count, total, (stp.stp_now() - t_start) / 1000000)
+    os.Exit(0)
+}
+
+// ---- plain UDP over the relay ----
+
+#local var ua stp.Stp_J4t6_Client
+#local var ub stp.Stp_J4t6_Client
+
+#local func udp_test() void {
+    var all [2]stp.Stp_J4t6_Relay
+    assert(stp.stp_j4t6_published(all[:]) == 2)
+    var now = stp.stp_now()
+    if !stp.stp_j4t6_udp_open(*ua, all[0:1], []uint8{}, now) || !stp.stp_j4t6_udp_open(*ub, all[1:2], []uint8{}, now) { fmt.Println("FAIL open"); os.Exit(1) }
+    var pa = stp.stp_j4t6_udp_bind(*ua, 4001)
+    var pb = stp.stp_j4t6_udp_bind(*ub, 0)
+    if pa != 4001 || pb == 0 { fmt.Println("FAIL bind {} {}", pa, pb); os.Exit(1) }
+    var aa [16]uint8; var ab [16]uint8
+    var deadline = now + 20000000000
+    for !(stp.stp_j4t6_udp_address(*ua, *aa) && stp.stp_j4t6_udp_address(*ub, *ab)) {
+        if stp.stp_now() > deadline { fmt.Println("FAIL bind timeout"); os.Exit(1) }
+        stp.stp_j4t6_udp_service(*ua, stp.stp_now()); stp.stp_j4t6_udp_service(*ub, stp.stp_now())
+    }
+    var got_a uint64 = 0; var got_b uint64 = 0
+    var buf [2048]uint8
+    var msg [1232]uint8
+    for var i = 0; i < 20 {
+        fill(msg.data, 1232, i.(uint64))
+        assert(stp.stp_j4t6_udp_send_to(*ua, pa, ab.data, pb, msg[0:(100 + i * 56)], 0) >= 0)
+        assert(stp.stp_j4t6_udp_send_to(*ub, pb, aa.data, pa, msg[0:(100 + i * 56)], 0) >= 0)
+        i += 1
+    }
+    deadline = stp.stp_now() + 5000000000
+    for (got_a < 20 || got_b < 20) && stp.stp_now() < deadline {
+        stp.stp_j4t6_udp_service(*ua, stp.stp_now()); stp.stp_j4t6_udp_service(*ub, stp.stp_now())
+        var ip [16]uint8; var sport uint64; var tclass uint64
+        for stp.stp_j4t6_udp_recv_from(*ua, pa, buf[:], *ip, *sport, *tclass) > 0 { if sport == pb { got_a += 1 } }
+        for stp.stp_j4t6_udp_recv_from(*ub, pb, buf[:], *ip, *sport, *tclass) > 0 { if sport == pa { got_b += 1 } }
+    }
+    stp.stp_j4t6_udp_close(*ua); stp.stp_j4t6_udp_close(*ub)
+    if got_a < 18 || got_b < 18 { fmt.Println("FAIL udp received {} {} of 20", got_a, got_b); os.Exit(1) }
+    fmt.Println("PASS udp hel2<->hil2 received {} and {} of 20", got_a, got_b)
+    os.Exit(0)
+}
+
+// Probe: from a relay binding, send datagrams to native IPV6 PORT (e.g. a UDP echo)
+// and count replies.
+#local func udp_probe(target string, port uint64) void {
+    var a stp.Stp_Endpoint_Address
+    if !stp.stp_parse_endpoint_address(*a, target.([]uint8)) { fmt.Println("FAIL address"); os.Exit(1) }
+    var now = stp.stp_now()
+    if !stp.stp_j4t6_udp_open(*ua, []stp.Stp_J4t6_Relay{}, []uint8{}, now) { fmt.Println("FAIL open"); os.Exit(1) }
+    var pa = stp.stp_j4t6_udp_bind(*ua, 4002)
+    var aa [16]uint8
+    var deadline = now + 20000000000
+    for !stp.stp_j4t6_udp_address(*ua, *aa) {
+        if stp.stp_now() > deadline { fmt.Println("FAIL bind timeout"); os.Exit(1) }
+        stp.stp_j4t6_udp_service(*ua, stp.stp_now())
+    }
+    print_address_raw(aa.data, pa)
+    var msg [64]uint8
+    for var i = 0; i < 5 { assert(stp.stp_j4t6_udp_send_to(*ua, pa, a.ip.data, port, msg[0:(10 + i)], 0) >= 0); i += 1 }
+    var got uint64 = 0
+    var buf [2048]uint8
+    deadline = stp.stp_now() + 3000000000
+    for stp.stp_now() < deadline {
+        stp.stp_j4t6_udp_service(*ua, stp.stp_now())
+        var ip [16]uint8; var sport uint64; var tclass uint64
+        for stp.stp_j4t6_udp_recv_from(*ua, pa, buf[:], *ip, *sport, *tclass) > 0 { got += 1 }
+    }
+    fmt.Println("probe replies {} of 5", got)
+    // Then echo whatever arrives for 8 s (a native sender opens its firewall first).
+    deadline = stp.stp_now() + 8000000000
+    var echoed uint64 = 0
+    for stp.stp_now() < deadline {
+        stp.stp_j4t6_udp_service(*ua, stp.stp_now())
+        var ip [16]uint8; var sport uint64; var tclass uint64
+        for var n = stp.stp_j4t6_udp_recv_from(*ua, pa, buf[:], *ip, *sport, *tclass); n >= 0 {
+            stp.stp_j4t6_udp_send_to(*ua, pa, ip.data, sport, buf[0:n.(uint64)], 0); echoed += 1
+            n = stp.stp_j4t6_udp_recv_from(*ua, pa, buf[:], *ip, *sport, *tclass)
+        }
+    }
+    fmt.Println("echoed {}", echoed)
+    os.Exit(0)
+}
+
+#local func print_address_raw(ip [*]uint8, port uint64) void {
+    var a stp.Stp_Endpoint_Address
+    for i := 0; i < 16 { a.ip[i] = ip[i]; i += 1 }
+    a.port = port; a.magic = stp.STP_MAGIC1_NOISE
+    var text [128]uint8
+    var n = stp.stp_format_endpoint_address(*a, text[:])
+    fmt.Println("BOUND {}", text[0:n].(string))
+}
+
+func main(args []string) void {
+    if args.count >= 2 && args[1] == "u" { udp_test() }
+    if args.count >= 4 && args[1] == "p" { udp_probe(args[2], number(args[3])) }
+    if args.count >= 4 && args[1] == "s" { server(number(args[2]), number(args[3])) }
+    if args.count >= 4 && args[1] == "c" { client(args[2], args[3]) }
+    fmt.Println("usage: stp_j4t6_peer s PORT SECONDS | c ADDRESS SIZES | u")
+    os.Exit(2)
+}

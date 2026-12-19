@@ -1,0 +1,582 @@
+// Private persisted J4T6 token, for programs that want a stable relay address
+// (j4t6_protocol.txt: the address is the relay's pool prefix plus a keyed hash of
+// the token, so the same token gets the same address on the same relay). Programs
+// that do not need one use j4t6.open's fresh random token and store nothing.
+//
+// File format: 16 raw token bytes. The token is client-random, nonzero, never an
+// account credential, and separate from any STP identity. open keeps an exclusive
+// lock until close, so two live processes never share a token (the relay's binding
+// follows the last sender). renew replaces the token after REFUSED RESERVED.
+//
+// Checks before any byte is trusted or written: final path component is not a
+// symlink/reparse point, regular file, single link, owned by this user,
+// owner-only access (POSIX mode exactly 0600; Windows owner = user and every
+// DACL ACE an allow for the user, SYSTEM or Administrators), length 0/16,
+// nonzero token. Length 0 only appears after a crash between private creation
+// and the first write; it is refilled under the lock. Nothing here prints or
+// logs token bytes; error strings are fixed. (Moved from the_browser src/net/j4t6_settings.8, 7874370b.)
+using #import _ "../platform/system"
+#local #import "intrinsics"
+
+const Slots = 8
+const PathMax = 1024
+
+type TokenFile struct {
+    token [16]uint8
+    opened bool
+    busy bool // last open failed only because another holder has the lock
+    error string
+    handle uintptr // descriptor or HANDLE plus one; 0 when closed
+}
+
+#if #config.target_os == .linux {
+    #local const system = #library("libc.so.6", system: true)
+    #local func c_getenv(name [*]uint8) [*]uint8 #extern(system, "getenv")
+    #local const AT_FDCWD sintptr = -100
+    #local const O_RDONLY uintptr = 0
+    #local const O_RDWR uintptr = 2
+    #local const O_CREAT uintptr = 0x40
+    #local const O_EXCL uintptr = 0x80
+    #local const O_NONBLOCK uintptr = 0x800
+    #local const O_CLOEXEC uintptr = 0x80000
+    #if #config.target_arch == .x64 {
+        #local const SYS_CLOSE sintptr = 3
+        #local const SYS_FSTAT sintptr = 5
+        #local const SYS_PREAD sintptr = 17
+        #local const SYS_PWRITE sintptr = 18
+        #local const SYS_FLOCK sintptr = 73
+        #local const SYS_FSYNC sintptr = 74
+        #local const SYS_GETEUID sintptr = 107
+        #local const SYS_OPENAT sintptr = 257
+        #local const O_DIRECTORY uintptr = 0x10000
+        #local const O_NOFOLLOW uintptr = 0x20000
+        // struct stat: dev 0, ino 8, nlink u64 16, mode u32 24, uid u32 28, size 48
+        #local const ST_NLINK_WIDE = true
+        #local const ST_NLINK = 16
+        #local const ST_MODE = 24
+        #local const ST_UID = 28
+        #local const ST_SIZE = 48
+    } else {
+        #local const SYS_CLOSE sintptr = 57
+        #local const SYS_FSTAT sintptr = 80
+        #local const SYS_PREAD sintptr = 67
+        #local const SYS_PWRITE sintptr = 68
+        #local const SYS_FLOCK sintptr = 32
+        #local const SYS_FSYNC sintptr = 82
+        #local const SYS_GETEUID sintptr = 175
+        #local const SYS_OPENAT sintptr = 56
+        #local const O_DIRECTORY uintptr = 0x4000
+        #local const O_NOFOLLOW uintptr = 0x8000
+        // generic struct stat: dev 0, ino 8, mode u32 16, nlink u32 20, uid u32 24, size 48
+        #local const ST_NLINK_WIDE = false
+        #local const ST_NLINK = 20
+        #local const ST_MODE = 16
+        #local const ST_UID = 24
+        #local const ST_SIZE = 48
+    }
+    #local func sys(n sintptr, a uintptr, b uintptr, c uintptr, d uintptr) sintptr {
+        return intrinsics.Syscall(n, a, b, c, d, 0, 0)
+    }
+} else #if #config.target_os == .macos {
+    #local const system = #library("/usr/lib/libSystem.B.dylib", system: true)
+    #local func c_getenv(name [*]uint8) [*]uint8 #extern(system, "getenv")
+    #local func c_close(fd sint32) sint32 #extern(system, "close")
+    #local func c_pread(fd sint32, bytes rawptr, count uint64, offset sint64) sint64 #extern(system, "pread")
+    #local func c_pwrite(fd sint32, bytes rawptr, count uint64, offset sint64) sint64 #extern(system, "pwrite")
+    #local func c_fsync(fd sint32) sint32 #extern(system, "fsync")
+    #local func c_flock(fd sint32, operation sint32) sint32 #extern(system, "flock")
+    #local func c_geteuid() uint32 #extern(system, "geteuid")
+    #local func c_errno() *sint32 #extern(system, "__error")
+    #if #config.target_arch == .x64 {
+        #local func c_fstat(fd sint32, info rawptr) sint32 #extern(system, "fstat$INODE64")
+    } else {
+        #local func c_fstat(fd sint32, info rawptr) sint32 #extern(system, "fstat")
+    }
+    #local const O_RDONLY uintptr = 0
+    #local const O_RDWR uintptr = 2
+    #local const O_NONBLOCK uintptr = 4
+    #local const O_NOFOLLOW uintptr = 0x100
+    #local const O_CREAT uintptr = 0x200
+    #local const O_EXCL uintptr = 0x800
+    #local const O_DIRECTORY uintptr = 0x100000
+    #local const O_CLOEXEC uintptr = 0x1000000
+    // struct stat (64-bit inode): mode u16 4, nlink u16 6, uid u32 16, size 96
+    #local const ST_MODE = 4
+    #local const ST_NLINK = 6
+    #local const ST_UID = 16
+    #local const ST_SIZE = 96
+} else #if #config.target_os == .windows {
+    #local type SecurityAttributes struct { length uint32; descriptor rawptr; inherit uint32 }
+    #local type Overlapped struct { internal uint64; internal_high uint64; offset uint32; offset_high uint32; event rawptr }
+    #local const kernel = #library("kernel32.dll", system: true)
+    #local const advapi = #library("advapi32.dll", system: true)
+    #local func CreateFileW(path rawptr, access uint32, share uint32, security rawptr, disposition uint32, flags uint32, template rawptr) uintptr #extern(kernel, "CreateFileW")
+    #local func CloseHandle(handle uintptr) sint32 #extern(kernel, "CloseHandle")
+    #local func ReadFile(handle uintptr, bytes rawptr, count uint32, done *uint32, overlapped *Overlapped) sint32 #extern(kernel, "ReadFile")
+    #local func WriteFile(handle uintptr, bytes rawptr, count uint32, done *uint32, overlapped *Overlapped) sint32 #extern(kernel, "WriteFile")
+    #local func FlushFileBuffers(handle uintptr) sint32 #extern(kernel, "FlushFileBuffers")
+    #local func GetFileInformationByHandle(handle uintptr, info rawptr) sint32 #extern(kernel, "GetFileInformationByHandle")
+    #local func GetFileType(handle uintptr) uint32 #extern(kernel, "GetFileType")
+    #local func GetLastError() uint32 #extern(kernel, "GetLastError")
+    #local func GetCurrentProcess() uintptr #extern(kernel, "GetCurrentProcess")
+    #local func LocalFree(memory rawptr) rawptr #extern(kernel, "LocalFree")
+    #local func GetEnvironmentVariableW(name rawptr, value rawptr, size uint32) uint32 #extern(kernel, "GetEnvironmentVariableW")
+    #local func OpenProcessToken(process uintptr, access uint32, token *uintptr) sint32 #extern(advapi, "OpenProcessToken")
+    #local func GetTokenInformation(token uintptr, kind uint32, info rawptr, length uint32, needed *uint32) sint32 #extern(advapi, "GetTokenInformation")
+    #local func InitializeSecurityDescriptor(sd rawptr, revision uint32) sint32 #extern(advapi, "InitializeSecurityDescriptor")
+    #local func InitializeAcl(acl rawptr, size uint32, revision uint32) sint32 #extern(advapi, "InitializeAcl")
+    #local func AddAccessAllowedAce(acl rawptr, revision uint32, mask uint32, sid rawptr) sint32 #extern(advapi, "AddAccessAllowedAce")
+    #local func SetSecurityDescriptorOwner(sd rawptr, sid rawptr, defaulted sint32) sint32 #extern(advapi, "SetSecurityDescriptorOwner")
+    #local func SetSecurityDescriptorDacl(sd rawptr, present sint32, acl rawptr, defaulted sint32) sint32 #extern(advapi, "SetSecurityDescriptorDacl")
+    #local func SetSecurityDescriptorControl(sd rawptr, mask uint16, bits uint16) sint32 #extern(advapi, "SetSecurityDescriptorControl")
+    #local func GetSecurityInfo(handle uintptr, kind uint32, info uint32, owner *[*]uint8, group rawptr, dacl *[*]uint8, sacl rawptr, sd *rawptr) uint32 #extern(advapi, "GetSecurityInfo")
+    #local func GetAce(acl rawptr, index uint32, ace *[*]uint8) sint32 #extern(advapi, "GetAce")
+    #local const INVALID uintptr = 0xffffffffffffffff
+} else {
+    #assert(false, "j4t6_settings supports Linux, macOS and Windows")
+}
+
+#local func fail(l *TokenFile, message string) bool { l.error = message; return false }
+#local func rd16(p [*]uint8, at uint64) uint32 { return p[at].(uint32) | (p[at + 1].(uint32) << 8) }
+#local func rd32(p [*]uint8, at uint64) uint32 { return rd16(p, at) | (rd16(p, at + 2) << 16) }
+#local func rd64(p [*]uint8, at uint64) uint64 { return rd32(p, at).(uint64) | (rd32(p, at + 4).(uint64) << 32) }
+#local func wipe(dst []uint8) void { for b in *dst { b.* = 0 } }
+#local func nonzero(bytes []uint8) bool {
+    var seen uint8 = 0
+    for b in bytes { seen |= b }
+    return seen != 0
+}
+// Native global unicast, as the upstream server requires before any socket.
+func valid_address(address []uint8) bool { return address.count == 16 && (address[0] & 0xE0) == 0x20 }
+
+// ---- default path -------------------------------------------------------
+
+#local func put(buffer []uint8, at *uint64, text string) bool {
+    if at.* + text.count.(uint64) > buffer.count.(uint64) { return false }
+    for c in text { buffer[at.*] = c; at.* += 1 }
+    return true
+}
+#local func put_number(buffer []uint8, at *uint64, value uint64) bool {
+    var digits [20]uint8
+    var n uint64 = 0
+    var v = value
+    for { digits[n] = ('0' + (v % 10)).(uint8); n += 1; v /= 10; if v == 0 { break } }
+    if at.* + n > buffer.count.(uint64) { return false }
+    for n > 0 { n -= 1; buffer[at.*] = digits[n]; at.* += 1 }
+    return true
+}
+#local func put_name(buffer []uint8, at *uint64, slot uint64) bool {
+    var ok = put(buffer, at, "stp-j4t6")
+    if slot > 0 { ok = ok && put(buffer, at, "-") && put_number(buffer, at, slot) }
+    return ok && put(buffer, at, ".token")
+}
+
+// Per-user token file path, written into buffer. POSIX:
+// $HOME/.stp-j4t6[-SLOT].token. Windows:
+// %LOCALAPPDATA%\stp-j4t6[-SLOT].token. No directory is created.
+// Returns "" when the variable is unset/relative/too long, the buffer is too
+// small, or slot >= Slots.
+func default_path(buffer []uint8, slot uint64) string {
+    if slot >= Slots { return "" }
+    var at uint64 = 0
+    #if #config.target_os == .windows {
+        var name [13]uint16
+        var source = "LOCALAPPDATA"
+        for c, i in source { name[i] = c.(uint16) }
+        var wide [520]uint16
+        var n = GetEnvironmentVariableW(name.data, wide.data, 520)
+        if n == 0 || n >= 520 { return "" }
+        // Absolute only: X:\ or X:/ (UNC and relative profile paths refused).
+        var letter = wide[0] | 0x20
+        if n < 3 || letter < 'a' || letter > 'z' || wide[1] != ':' || (wide[2] != '\\' && wide[2] != '/') { return "" }
+        var i uint32 = 0
+        for i < n {
+            var c = wide[i].(uint32)
+            i += 1
+            if c >= 0xD800 && c < 0xDC00 && i < n && wide[i] >= 0xDC00 && wide[i] < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (wide[i].(uint32) - 0xDC00); i += 1
+            } else if c >= 0xD800 && c < 0xE000 { return "" }
+            if c == 0 { return "" }
+            var bytes [4]uint8
+            var count uint64 = 1
+            if c < 0x80 { bytes[0] = c.(uint8) }
+            else if c < 0x800 { bytes[0] = (0xC0 | (c >> 6)).(uint8); bytes[1] = (0x80 | (c & 0x3F)).(uint8); count = 2 }
+            else if c < 0x10000 { bytes[0] = (0xE0 | (c >> 12)).(uint8); bytes[1] = (0x80 | ((c >> 6) & 0x3F)).(uint8); bytes[2] = (0x80 | (c & 0x3F)).(uint8); count = 3 }
+            else { bytes[0] = (0xF0 | (c >> 18)).(uint8); bytes[1] = (0x80 | ((c >> 12) & 0x3F)).(uint8); bytes[2] = (0x80 | ((c >> 6) & 0x3F)).(uint8); bytes[3] = (0x80 | (c & 0x3F)).(uint8); count = 4 }
+            if at + count > buffer.count.(uint64) { return "" }
+            for var k uint64 = 0; k < count { buffer[at] = bytes[k]; at += 1; k += 1 }
+        }
+        if buffer[at - 1] != '\\' && buffer[at - 1] != '/' { if !put(buffer, *at, "\\") { return "" } }
+    } else {
+        var key = [5]uint8{'H', 'O', 'M', 'E', 0}
+        var home = c_getenv(key.data)
+        if home == null || home[0] != '/' { return "" }
+        var n uint64 = 0
+        for home[n] != 0 {
+            if n >= PathMax || at >= buffer.count.(uint64) { return "" }
+            buffer[at] = home[n]; at += 1; n += 1
+        }
+        if buffer[at - 1] != '/' { if !put(buffer, *at, "/") { return "" } }
+        if !put(buffer, *at, ".") { return "" }
+    }
+    if !put_name(buffer, *at, slot) || at >= PathMax { return "" }
+    return buffer[0:at].(string)
+}
+
+// ---- platform file primitives ---------------------------------------------
+
+// Copy path into dst with a terminating NUL; false for empty/too long/NUL.
+#local func c_path(path string, dst []uint8) bool {
+    if path.count == 0 || path.count.(uint64) + 1 > dst.count.(uint64) || path.count > PathMax { return false }
+    for c, i in path { if c == 0 { return false } dst[i] = c }
+    dst[path.count] = 0
+    return true
+}
+
+#if #config.target_os != .windows {
+    #local func raw_close(fd sintptr) void {
+        #if #config.target_os == .linux { sys(SYS_CLOSE, fd.(uintptr), 0, 0, 0) } else { c_close(fd.(sint32)) }
+    }
+    #local func raw_open(path [*]uint8, flags uintptr) sintptr {
+        #if #config.target_os == .linux {
+            return sys(SYS_OPENAT, AT_FDCWD.(uintptr, bits), path.(uintptr), flags, 384)
+        } else {
+            // open(2) by syscall: libc open's mode argument is variadic.
+            var fd = intrinsics.Syscall(5, path.(uintptr), flags, 384, 0, 0, 0)
+            if fd < 0 { return -1 }
+            return fd
+        }
+    }
+    #local func raw_fsync(fd sintptr) bool {
+        #if #config.target_os == .linux { return sys(SYS_FSYNC, fd.(uintptr), 0, 0, 0) == 0 } else { return c_fsync(fd.(sint32)) == 0 }
+    }
+    // 1 locked, 0 busy, -1 other failure.
+    #local func raw_lock(fd sintptr) sint64 {
+        #if #config.target_os == .linux {
+            var r = sys(SYS_FLOCK, fd.(uintptr), 6, 0, 0) // LOCK_EX | LOCK_NB
+            if r == 0 { return 1 }
+            if r == -11 { return 0 }
+            return -1
+        } else {
+            if c_flock(fd.(sint32), 6) == 0 { return 1 }
+            if c_errno().* == 35 { return 0 }
+            return -1
+        }
+    }
+    #local func raw_pread(fd sintptr, dst [*]uint8, count uint64, offset uint64) sint64 {
+        #if #config.target_os == .linux { return sys(SYS_PREAD, fd.(uintptr), dst.(uintptr), count.(uintptr), offset.(uintptr)).(sint64) }
+        else { return c_pread(fd.(sint32), dst, count, offset.(sint64)) }
+    }
+    #local func raw_pwrite(fd sintptr, src [*]uint8, count uint64, offset uint64) sint64 {
+        #if #config.target_os == .linux { return sys(SYS_PWRITE, fd.(uintptr), src.(uintptr), count.(uintptr), offset.(uintptr)).(sint64) }
+        else { return c_pwrite(fd.(sint32), src, count, offset.(sint64)) }
+    }
+    // Owner-only regular single-link file; size returned through size.
+    #local func private_file(fd sintptr, size *uint64) bool {
+        var st [32]uint64 // 256 bytes, aligned, larger than every struct stat used
+        var p = (*st).([*]uint8)
+        var mode uint32 = 0
+        var nlink uint64 = 0
+        var uid uint32 = 0
+        var euid uint32 = 0
+        #if #config.target_os == .linux {
+            if sys(SYS_FSTAT, fd.(uintptr), p.(uintptr), 0, 0) != 0 { return false }
+            mode = rd32(p, ST_MODE)
+            if ST_NLINK_WIDE { nlink = rd64(p, ST_NLINK) } else { nlink = rd32(p, ST_NLINK).(uint64) }
+            euid = sys(SYS_GETEUID, 0, 0, 0, 0).(uint32)
+        } else {
+            if c_fstat(fd.(sint32), p) != 0 { return false }
+            mode = rd16(p, ST_MODE)
+            nlink = rd16(p, ST_NLINK).(uint64)
+            euid = c_geteuid()
+        }
+        uid = rd32(p, ST_UID)
+        size.* = rd64(p, ST_SIZE)
+        // S_IFREG | 0600 exactly: no group/other bits, no setuid/sticky.
+        return (mode & 0xFFFF) == 0x8180 && uid == euid && nlink == 1
+    }
+    #local func sync_parent(path []uint8) bool {
+        var dir [PathMax + 2]uint8
+        var slash sint64 = -1
+        for c, i in path { if c == '/' { slash = i.(sint64) } }
+        if slash < 0 { dir[0] = '.'; dir[1] = 0 }
+        else if slash == 0 { dir[0] = '/'; dir[1] = 0 }
+        else { for var i sint64 = 0; i < slash { dir[i] = path[i]; i += 1 } dir[slash] = 0 }
+        var fd = raw_open(dir.data, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if fd < 0 { return false }
+        var ok = raw_fsync(fd)
+        raw_close(fd)
+        return ok
+    }
+}
+
+#if #config.target_os == .windows {
+    #local func wide_path(path string, dst []uint16) bool {
+        if path.count == 0 || path.count > PathMax { return false }
+        for c in path { if c == 0 { return false } }
+        var n = utf8_to_utf16(path, dst)
+        // Plain Win32 paths only; long \\?\ forms are refused, not rewritten.
+        return n > 0 && n < 248
+    }
+    #local func utf8_to_utf16(text string, out []uint16) sint64 {
+        var at sint64 = 0
+        var w sint64 = 0
+        for at < text.count {
+            var c = text[at].(uint32)
+            var extra sint64 = 0
+            var min uint32 = 0
+            if c < 0x80 { extra = 0 }
+            else if (c & 0xE0) == 0xC0 { c &= 0x1F; extra = 1; min = 0x80 }
+            else if (c & 0xF0) == 0xE0 { c &= 0x0F; extra = 2; min = 0x800 }
+            else if (c & 0xF8) == 0xF0 { c &= 0x07; extra = 3; min = 0x10000 }
+            else { return -1 }
+            if at + extra >= text.count && extra > 0 { if at + extra > text.count - 1 { return -1 } }
+            for var k sint64 = 1; k <= extra {
+                var b = text[at + k].(uint32)
+                if (b & 0xC0) != 0x80 { return -1 }
+                c = (c << 6) | (b & 0x3F); k += 1
+            }
+            if c < min || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { return -1 }
+            at += 1 + extra
+            if c >= 0x10000 {
+                if w + 3 > out.count { return -1 }
+                c -= 0x10000
+                out[w] = (0xD800 + (c >> 10)).(uint16); out[w + 1] = (0xDC00 + (c & 0x3FF)).(uint16); w += 2
+            } else {
+                if w + 2 > out.count { return -1 }
+                out[w] = c.(uint16); w += 1
+            }
+        }
+        out[w] = 0
+        return w
+    }
+    // TOKEN_USER into buffer; returns the user SID pointer or null.
+    #local func user_sid(buffer []uint64) [*]uint8 {
+        var token uintptr = 0
+        if OpenProcessToken(GetCurrentProcess(), 8, *token) == 0 { return null } // TOKEN_QUERY
+        var needed uint32 = 0
+        var ok = GetTokenInformation(token, 1, buffer.data, (buffer.count * 8).(uint32), *needed) != 0 // TokenUser
+        CloseHandle(token)
+        if !ok { return null }
+        return buffer.data.(*rawptr).*.([*]uint8)
+    }
+    #local func sid_size(sid [*]uint8) uint64 { return 8 + 4 * sid[1].(uint64) }
+    #local func same_sid(a [*]uint8, b [*]uint8) bool {
+        if a == null || b == null || a[0] != 1 || b[0] != 1 || a[1] > 15 || a[1] != b[1] { return false }
+        var n = sid_size(a)
+        for var i uint64 = 0; i < n { if a[i] != b[i] { return false } i += 1 }
+        return true
+    }
+    #local func trusted_sid(sid [*]uint8) bool {
+        // S-1-5-18 (LocalSystem), S-1-5-32-544 (Administrators)
+        var system = [12]uint8{1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0}
+        var admins = [16]uint8{1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0}
+        return same_sid(sid, system.data) || same_sid(sid, admins.data)
+    }
+    // Owner is the user; DACL present and only allow ACEs for user/SYSTEM/Administrators.
+    #local func private_handle(h uintptr, user [*]uint8, size *uint64) bool {
+        if GetFileType(h) != 1 { return false } // FILE_TYPE_DISK
+        var info [7]uint64 // BY_HANDLE_FILE_INFORMATION, 52 bytes
+        var p = (*info).([*]uint8)
+        if GetFileInformationByHandle(h, p) == 0 { return false }
+        // No directory, reparse point or device; exactly one link.
+        if (rd32(p, 0) & 0x450) != 0 || rd32(p, 40) != 1 { return false }
+        size.* = (rd32(p, 32).(uint64) << 32) | rd32(p, 36).(uint64)
+        var owner [*]uint8 = null
+        var dacl [*]uint8 = null
+        var sd rawptr = null
+        if GetSecurityInfo(h, 1, 5, *owner, null, *dacl, null, *sd) != 0 { return false } // SE_FILE_OBJECT, OWNER|DACL
+        var ok = sd != null && same_sid(owner, user) && dacl != null
+        if ok {
+            var count = rd16(dacl, 4)
+            for var i uint32 = 0; ok && i < count {
+                var ace [*]uint8 = null
+                if GetAce(dacl, i, *ace) == 0 || ace == null { ok = false }
+                else if ace[0] != 0 { ok = false } // only ACCESS_ALLOWED_ACE
+                else {
+                    var sid = (ace.(uintptr) + 8).([*]uint8)
+                    ok = same_sid(sid, user) || trusted_sid(sid)
+                }
+                i += 1
+            }
+        }
+        if sd != null { LocalFree(sd) }
+        return ok
+    }
+    #local func win_io(h uintptr, data [*]uint8, count uint32, offset uint64, write bool) bool {
+        var done uint32 = 0
+        var at uint32 = 0
+        for at < count {
+            var ov Overlapped
+            ov.offset = (offset + at.(uint64)).(uint32)
+            var r sint32 = 0
+            var p = (data.(uintptr) + at.(uintptr)).([*]uint8)
+            if write { r = WriteFile(h, p, count - at, *done, *ov) } else { r = ReadFile(h, p, count - at, *done, *ov) }
+            if r == 0 || done == 0 { return false }
+            at += done
+        }
+        return true
+    }
+}
+
+// ---- token file API ------------------------------------------------------------
+
+#local func check_loaded(l *TokenFile, length uint64) bool {
+    if !nonzero(l.token[:]) { return fail(l, "J4T6 token is zero") }
+    return true
+}
+
+// Load or create the private token file file at path and hold it exclusively.
+func open(l *TokenFile, path string) bool {
+    if l.opened || l.handle != 0 { return fail(l, "J4T6 token already open") }
+    wipe(l.token[:]); l.busy = false; l.error = ""
+    var ok = open_inner(l, path)
+    if ok { l.opened = true; return true }
+    var message = l.error
+    var busy = l.busy
+    close(l)
+    l.error = message; l.busy = busy
+    return false
+}
+
+#local func open_inner(l *TokenFile, path string) bool {
+    #if #config.target_os == .windows {
+        var wide [PathMax + 2]uint16
+        if !wide_path(path, wide[:]) { return fail(l, "J4T6 token path invalid or too long") }
+        var user_buffer [64]uint64
+        var user = user_sid(user_buffer[:])
+        if user == null { return fail(l, "Cannot read current user SID") }
+        var acl [64]uint64
+        var sd [8]uint64
+        var attributes SecurityAttributes
+        if InitializeAcl(*acl, 512, 2) == 0 || AddAccessAllowedAce(*acl, 2, 0x1F01FF, user) == 0 ||
+            InitializeSecurityDescriptor(*sd, 1) == 0 || SetSecurityDescriptorOwner(*sd, user, 0) == 0 ||
+            SetSecurityDescriptorDacl(*sd, 1, *acl, 0) == 0 || SetSecurityDescriptorControl(*sd, 0x1000, 0x1000) == 0 {
+            return fail(l, "Cannot build private token file ACL")
+        }
+        attributes.length = sizeof(SecurityAttributes).(uint32)
+        attributes.descriptor = *sd
+        // Share mode 0 is the lock: no other open while held, including other processes.
+        // FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL
+        var h = CreateFileW(wide.data, 0xC0000000, 0, *attributes, 1, 0x00200080, null) // CREATE_NEW
+        if h == INVALID {
+            var code = GetLastError()
+            if code == 32 { l.busy = true; return fail(l, "J4T6 token file in use") }
+            h = CreateFileW(wide.data, 0xC0000000, 0, null, 3, 0x00200080, null) // OPEN_EXISTING
+            if h == INVALID {
+                if GetLastError() == 32 { l.busy = true; return fail(l, "J4T6 token file in use") }
+                return fail(l, "Cannot open J4T6 token file")
+            }
+        }
+        l.handle = h + 1
+        var length uint64 = 0
+        if !private_handle(h, user, *length) { return fail(l, "J4T6 token file must be a private regular file owned by this user") }
+        if length != 0 && length != 16 { return fail(l, "J4T6 token file has invalid length") }
+        if length == 0 {
+            if !stp_os_entropy(l.token.data, 16) { return fail(l, "OS entropy unavailable for J4T6 token") }
+            if !nonzero(l.token[:]) { return fail(l, "OS entropy returned zero J4T6 token") }
+            if !win_io(h, l.token.data, 16, 0, true) { return fail(l, "Cannot write J4T6 token file") }
+            length = 16
+        } else {
+            if !win_io(h, l.token.data, 16, 0, false) { return fail(l, "Cannot read J4T6 token file") }
+        }
+        if !check_loaded(l, length) { return false }
+        if FlushFileBuffers(h) == 0 { return fail(l, "Cannot flush J4T6 token file") }
+        return true
+    } else {
+        var cpath [PathMax + 2]uint8
+        if !c_path(path, cpath[:]) { return fail(l, "J4T6 token path invalid or too long") }
+        var base = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        var fd = raw_open(cpath.data, base | O_CREAT | O_EXCL)
+        if fd < 0 { fd = raw_open(cpath.data, base) }
+        if fd < 0 { return fail(l, "Cannot open J4T6 token file (symlink, missing directory or no access)") }
+        l.handle = fd.(uintptr) + 1
+        var length uint64 = 0
+        if !private_file(fd, *length) { return fail(l, "J4T6 token file must be a regular 0600 single-link file owned by this user") }
+        var locked = raw_lock(fd)
+        if locked == 0 { l.busy = true; return fail(l, "J4T6 token file in use") }
+        if locked < 0 { return fail(l, "Cannot lock J4T6 token file") }
+        // Re-read size under the lock: a racing creator may have filled it.
+        if !private_file(fd, *length) { return fail(l, "J4T6 token file must be a regular 0600 single-link file owned by this user") }
+        if length != 0 && length != 16 { return fail(l, "J4T6 token file has invalid length") }
+        if length == 0 {
+            if !stp_os_entropy(l.token.data, 16) { return fail(l, "OS entropy unavailable for J4T6 token") }
+            if !nonzero(l.token[:]) { return fail(l, "OS entropy returned zero J4T6 token") }
+            if !write_all(fd, l.token.data, 0) { return fail(l, "Cannot write J4T6 token file") }
+            length = 16
+        } else {
+            if !read_all(fd, l.token.data, 0) { return fail(l, "Cannot read J4T6 token file") }
+        }
+        if !check_loaded(l, length) { return false }
+        // Surviving bytes are not proof an earlier fsync completed.
+        if !raw_fsync(fd) || !sync_parent(path.([]uint8)) { return fail(l, "Cannot sync J4T6 token file") }
+        return true
+    }
+}
+
+#if #config.target_os != .windows {
+    #local func read_all(fd sintptr, dst [*]uint8, offset uint64) bool {
+        var at uint64 = 0
+        for at < 16 {
+            var got = raw_pread(fd, (dst.(uintptr) + at.(uintptr)).([*]uint8), 16 - at, offset + at)
+            if got == -4 { continue }
+            if got <= 0 { return false }
+            at += got.(uint64)
+        }
+        return true
+    }
+    #local func write_all(fd sintptr, src [*]uint8, offset uint64) bool {
+        var at uint64 = 0
+        for at < 16 {
+            var put = raw_pwrite(fd, (src.(uintptr) + at.(uintptr)).([*]uint8), 16 - at, offset + at)
+            if put == -4 { continue }
+            if put <= 0 { return false }
+            at += put.(uint64)
+        }
+        return raw_fsync(fd)
+    }
+}
+
+// A new random token, persisted before it is used (after REFUSED RESERVED: that
+// token's address is unusable on the relay). On a write failure the handle is
+// closed and the old token may remain in the file.
+func renew(l *TokenFile) bool {
+    if !l.opened || l.handle == 0 { return fail(l, "J4T6 token file not open") }
+    if !stp_os_entropy(l.token.data, 16) || !nonzero(l.token[:]) { return fail(l, "OS entropy unavailable for J4T6 token") }
+    var ok = false
+    #if #config.target_os == .windows {
+        var h = l.handle - 1
+        ok = win_io(h, l.token.data, 16, 0, true) && FlushFileBuffers(h) != 0
+    } else {
+        ok = write_all((l.handle - 1).(sintptr), l.token.data, 0)
+    }
+    if !ok { close(l); return fail(l, "Cannot persist J4T6 token") }
+    return true
+}
+
+// Wipe the token and retoken file the lock. Safe on a closed token file.
+func close(l *TokenFile) bool {
+    wipe(l.token[:])
+    l.opened = false
+    var ok = true
+    if l.handle != 0 {
+        #if #config.target_os == .windows { ok = CloseHandle(l.handle - 1) != 0 }
+        else { raw_close((l.handle - 1).(sintptr)) }
+        l.handle = 0
+    }
+    return ok
+}
+
+// Default per-user pool: tries slots 0..Slots-1, skipping only locked
+// (busy) slots; any other failure (malformed, permissive, foreign) stops.
+func open_default(l *TokenFile, buffer []uint8) bool {
+    for var slot uint64 = 0; slot < Slots {
+        var path = default_path(buffer, slot)
+        if path.count == 0 { l.busy = false; return fail(l, "No private per-user J4T6 token location") }
+        if open(l, path) { return true }
+        if !l.busy { return false }
+        slot += 1
+    }
+    l.busy = true
+    return fail(l, "All J4T6 token slots in use")
+}
