@@ -1,0 +1,46 @@
+blake3/  (pqIK3 hash; built by core/crypto/cx_blake3.c, portable code only)
+  source:   official BLAKE3 C implementation, BLAKE3 1.8.9 (the c/ directory of
+            the blake3 1.8.9 crate as published on crates.io, which the Rust
+            STP reference links): blake3.c blake3.h blake3_impl.h
+            blake3_dispatch.c blake3_portable.c, LICENSE_CC0, LICENSE_A2
+  license:  CC0-1.0 OR Apache-2.0 (dual)
+  local changes: none. Not compiled on their own (build scripts exclude
+            core/vendor); cx_blake3.c includes them with the SIMD back ends
+            disabled and every global renamed cx_b3_*.
+
+mlkem-native/  (ML-KEM-768, FIPS 203; built by core/crypto/cx_mlkem768.c)
+  source:   https://github.com/pq-code-package/mlkem-native tag v1.1.0,
+            commit d2cae2be: mlkem/mlkem_native.{c,h}, mlkem_native_config.h,
+            mlkem/src/*.{c,h} + zetas.inc, mlkem/src/fips202/*.{c,h}
+            (portable C only; the native/ assembly back ends are not vendored)
+  license:  Apache-2.0 OR ISC OR MIT (LICENSE)
+  local changes: none. Single-unit build with every function static
+            (MLK_CONFIG_*_API_QUALIFIER), the derandomized API only.
+  checked:  C2SP CCTV accumulated vectors for ML-KEM-768 (100 and 10000 cases,
+            the ml-kem 0.3.8 crate's tests/accumulated.rs digests), and the
+            Rust STP reference's tests/pq3_vectors.txt (tests/pq3).
+
+hqc/  (HQC-128 = HQC v5.1.0 "HQC-1"; built by core/crypto/cx_hqc128.c)
+  source:   https://gitlab.com/pqc-hqc/hqc tag v5.1.0, commit 06567ccb, the
+            reference implementation, flattened into one directory:
+            src/common/*.{c,h}, src/common/hqc-1/hqc-kem.h, src/ref/*.{c,h},
+            src/ref/hqc-1/*.h, lib/fips202/fips202.{c,h}, LICENSE
+  license:  public domain (LICENSE)
+  local changes: hqc.h, parsing.h and vector.h: a stray, unused
+            "#include <immintrin.h>" (x86 only; breaks ARM builds) replaced by
+            a comment. gf2x.c: schoolbook_mul (the Karatsuba leaf, ~90% of a
+            handshake) multiplies word by word with PCLMULQDQ (x86-64, cpuid
+            check) or PMULL (AArch64: Apple, getauxval HWCAP_PMULL, or a
+            crypto-extension target) when present; otherwise, and with
+            -DCX_HQC_NO_CLMUL, the reference loop runs unchanged. Both paths
+            pass the 256-case xcheck. sha256 after the changes:
+              hqc.h: 89430005b484ba9e82e84efddfc753c2115fcb33259c00d5de0f618c73c6e73c
+              parsing.h: d28a1cdd42a690e42d84016435b0360d47a9c1354ad6d79c64eeeff4b06ab7cc
+              vector.h: 5ef040f18fae434168ba674853c83b40460b4a793388fdb7a2cd92caa7de4ae9
+              gf2x.c: 729e65de723375e27d9285a376e7f52c76fab213f7671ecd02267c7a30bcfae6
+            cx_hqc128.c includes the files as one unit, renames every global
+            cx_hqc_*, and calls the deterministic internal functions
+            (hqc_kem_keygen_internal / _encaps_internal / _decaps_internal)
+            the Rust fork (ShieldedLabs kems, hqc-kem, tag hqc-v5.1.0) ports.
+  checked:  the fork's kat/xcheck-hqc-1.txt (256 cases: keygen, encaps,
+            decaps, implicit rejection) and tests/pq3_vectors.txt.

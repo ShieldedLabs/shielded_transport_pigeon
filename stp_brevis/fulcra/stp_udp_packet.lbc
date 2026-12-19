@@ -1,0 +1,9 @@
+// Physical UDP datagram metadata shared by portable Endpoint ingress and adapters.
+// Layout is the existing Linux packet descriptor, unchanged. No platform policy.
+#vulgā plexus Stp_Udp_Packet {
+   @n8 data; n64 capacity; n64 length;
+   [16]n8 ip; n64 port; n64 scope;
+   n64 dscp; n1 congested; n1 ecn_enabled; n1 ecn_signal;
+   n64 timestamp_ns; s64 error; n64 flags;
+   [16]n8 local_ip; n64 interface_index; n1 source_override;
+}

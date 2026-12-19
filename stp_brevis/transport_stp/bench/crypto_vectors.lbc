@@ -1,0 +1,62 @@
+// crypto_vectors: prints X25519 (one-shot and incremental) and ChaCha20-Poly1305
+// results for pseudo-random inputs, lengths 0..4200 and misaligned buffers, so
+// crypto_vectors.py can check every line against the `cryptography` package.
+//
+// Build and run (from the repo root; every compile passes --ai):
+//   clb "$PWD/" "$PWD/transport_stp/bench/crypto_vectors.lbc" /tmp/crypto_vectors -r --ai --target_linux_nolibc
+//   /tmp/crypto_vectors | python3 transport_stp/bench/crypto_vectors.py
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = crypto_vectors_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/x25519.lbc"
+#invocā "../../fulcra/x25519_incremental.lbc"
+#invocā "../../fulcra/chacha20_poly1305.lbc"
+variābilis n64 rng_state;
+prōcēdūra rng(-> n64;)
+{
+   n64 x=rng_state%; x=x^(x<<13); x=x^(x>>7); x=x^(x<<17); rng_state%=x; #refer x;
+}
+prōcēdūra md(n64 a; n64 b; -> n64;) { #refer a-(a/b)*b; }
+prōcēdūra fill(@n8 p; n64 n;) { dum n64 i=0; i<n { (p+(@n8)i)%=(n8)(rng()>>24); i+=1; } }
+variābilis []n8 hexbuf;
+prōcēdūra hex(@n8 p; n64 n; -> []n8;)
+{
+   []n8 d=u"0123456789abcdef";
+   dum n64 i=0; i<n { n64 b=(n64)(p+(@n8)i)%; hexbuf%[2*i]%=d[b>>4]%; hexbuf%[2*i+1]%=d[b&15]%; i+=1; }
+   sī n==0 { hexbuf%[0]%=45; #refer hexbuf%[0:1]; }
+   #refer hexbuf%[0:2*n];
+}
+prōcēdūra crypto_vectors_main()
+{
+   hexbuf%=campō_adlocā<n8,>(20000,);
+   rng_state%=0x9e3779b97f4a7c15;
+   @[32]n8 sec=campō_adlocā<[32]n8,>(1,).i; @[32]n8 pub=campō_adlocā<[32]n8,>(1,).i;
+   @[32]n8 o1=campō_adlocā<[32]n8,>(1,).i; @[32]n8 o2=campō_adlocā<[32]n8,>(1,).i;
+   @Stp_X25519_Work w=campō_adlocā<Stp_X25519_Work,>(1,).i;
+   dum n64 c=0; c<3000 {
+      fill((@n8)sec,32,); fill((@n8)pub,32,);
+      sī md(c,3,)==0 { stp_x25519_public((@n8)sec,(@n8)o1,); dum n64 i=0; i<32 { pub[i]%=0; i+=1; } pub[0]%=9; } nisī { stp_x25519((@n8)sec,(@n8)pub,(@n8)o1,); }
+      stp_x25519_work_begin(w,(@n8)sec,(@n8)pub,); n64 budget=1+md(c,7,); sī md(c,5,)>=3 { budget=18+md(c,41,)*7; } dum stp_x25519_work_step(w,budget,)!=0 {}
+      print("X {}",format_unicode(hex((@n8)sec,32,),),); print(" {}",format_unicode(hex((@n8)pub,32,),),); print(" {}",format_unicode(hex((@n8)o1,32,),),); print(" {} {}\n",format_unicode(hex(w.output,32,),),w.status%,);
+      stp_x25519_work_cancel(w,);
+      c+=1;
+   }
+   @n8 key=campō_adlocā<n8,>(32,).i; @n8 nonce=campō_adlocā<n8,>(12,).i; @n8 aad=campō_adlocā<n8,>(64,).i;
+   @n8 pt=campō_adlocā<n8,>(9000,).i; @n8 ct=campō_adlocā<n8,>(9000,).i; @n8 back=campō_adlocā<n8,>(9000,).i; @[16]n8 tag=campō_adlocā<[16]n8,>(1,).i;
+   n64 len=0;
+   dum len<4200 {
+      n64 al=md(rng(),40,); sī md(len,5,)==0 { al=0; }
+      n64 po=md(rng(),16,); n64 co=md(rng(),16,); sī md(len,4,)==0 { co=po; }
+      fill(key,32,); fill(nonce,12,); fill(aad,al,); fill(pt+(@n8)po,len,);
+      n1 inplace=md(len,3,)==0;
+      @n8 dst=ct+(@n8)co; sī inplace { dst=pt+(@n8)po; memoriam_duplicā<n8,>([]n8.{.i=back;.m=len;},[]n8.{.i=pt+(@n8)po;.m=len;},); } nisī { memoriam_duplicā<n8,>([]n8.{.i=back;.m=len;},[]n8.{.i=pt+(@n8)po;.m=len;},); }
+      chacha20_poly1305_encrypt(key,nonce,aad,al,pt+(@n8)po,len,dst,(@n8)tag,);
+      print("A {}",format_unicode(hex(key,32,),),); print(" {}",format_unicode(hex(nonce,12,),),); print(" {}",format_unicode(hex(aad,al,),),); print(" {}",format_unicode(hex(back,len,),),);
+      print(" {}",format_unicode(hex(dst,len,),),); print(" {}",format_unicode(hex((@n8)tag,16,),),);
+      // decrypt (into a misaligned buffer) must restore the plaintext and accept the tag
+      @n8 out=back+(@n8)(md(rng(),16,));
+      n1 ok=chacha20_poly1305_decrypt(key,nonce,aad,al,dst,len,out,(@n8)tag,);
+      print(" {}\n",format_unicode(hex(out,len,),),); sī ok==0 { print("DECRYPT_REJECTED {}\n",len,); }
+      sī len<300 { len+=1; } nisī { len+=1+md(rng(),37,); }
+   }
+   print("END\n",);
+}

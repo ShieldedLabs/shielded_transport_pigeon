@@ -1,0 +1,103 @@
+// STP profile 6 compact counter reconstruction and independent replay spaces.
+// Port of Shielded Labs sequence.rs, revision fc4d161c1123190860c39ca8a218e9a2d59f9d10 (MIT).
+#vulgā prius STP_ACK_SPACE = 0x8000_0000_0000_0000;
+#vulgā prius STP_COUNTER_MASK = 0x7fff_ffff;
+#vulgā prius STP_MAX_COUNTER = 0x7fff_ffff_ffff_fffe;
+#vulgā prius STP_REPLAY_BITS = 262144;
+
+#vulgā prōcēdūra stp_reconstruct(n64 low; n1 has_largest; n64 largest; n1 ack; -> n64;)
+{
+   n64 anchor = 0;
+   sī has_largest { anchor = largest & 0x7fff_ffff_ffff_ffff; }
+   n64 base = (anchor & 0xffff_ffff_8000_0000) | (low & STP_COUNTER_MASK);
+   n64 best = 0; n64 best_distance = 0xffff_ffff_ffff_ffff;
+   dum n64 i = 0; i < 3 {
+      n64 candidate = base; n1 legal = 1;
+      sī i == 0 { sī base < 0x8000_0000 { legal = 0; } nisī { candidate = base - 0x8000_0000; } }
+      sī i == 2 { candidate = base + 0x8000_0000; }
+      sī legal && candidate <= STP_MAX_COUNTER {
+         n64 distance = anchor - candidate; sī candidate > anchor { distance = candidate - anchor; }
+         sī distance < best_distance || (distance == best_distance && candidate < best) {
+            best = candidate; best_distance = distance;
+         }
+      }
+      i += 1;
+   }
+   sī ack { best = best | STP_ACK_SPACE; }
+   #refer best;
+}
+
+#vulgā plexus Stp_Replay_Space {
+   [4096]n64 history;
+   n64 highest;
+   n1 has_highest;
+}
+#vulgā plexus Stp_Receive_Sequences {
+   Stp_Replay_Space data;
+   Stp_Replay_Space ack;
+   [2]n64 authenticated;
+   [2]n1 has_authenticated;
+}
+#vulgā prōcēdūra stp_replay_init(@Stp_Replay_Space s;)
+{
+   stp_replay_init_ready(s,0,);
+}
+#vulgā prōcēdūra stp_replay_init_ready(@Stp_Replay_Space s; n1 precleared;)
+{ s.highest%=0; s.has_highest%=0; sī precleared==0 { dum n64 i=0; i<4096 { s.history[i]%=0; i+=1; } } }
+#vulgā prōcēdūra stp_sequences_init(@Stp_Receive_Sequences s;)
+{
+   stp_sequences_init_ready(s,0,);
+}
+#vulgā prōcēdūra stp_sequences_init_ready(@Stp_Receive_Sequences s; n1 precleared;)
+{
+   stp_replay_init_ready(s.data,precleared,); stp_replay_init_ready(s.ack,precleared,);
+   dum n64 i = 0; i < 2 { s.authenticated[i]% = 0; s.has_authenticated[i]% = 0; i += 1; }
+}
+#vulgā prōcēdūra stp_replay_fresh(@Stp_Replay_Space s; n64 seq; -> n1;)
+{
+   sī s.has_highest% == 0 || seq > s.highest% { #refer 1; }
+   n64 floor = 0;
+   sī s.highest% >= STP_REPLAY_BITS - 1 { floor = s.highest% - (STP_REPLAY_BITS - 1); }
+   #refer seq >= floor && (s.history[(seq & (STP_REPLAY_BITS - 1)) / 64]% & ((n64)1 << (seq & 63))) == 0;
+}
+#vulgā prōcēdūra stp_replay_commit(@Stp_Replay_Space s; n64 seq; -> n1;)
+{
+   sī s.has_highest% {
+      n64 floor = 0;
+      sī s.highest% >= STP_REPLAY_BITS - 1 { floor = s.highest% - (STP_REPLAY_BITS - 1); }
+      sī seq < floor { #refer 0; }
+      sī seq > s.highest% {
+         sī seq - s.highest% >= STP_REPLAY_BITS {
+            dum n64 i = 0; i < 4096 { s.history[i]% = 0; i += 1; }
+         } nisī {
+            dum n64 k = s.highest% + 1; k <= seq {
+               s.history[(k & (STP_REPLAY_BITS - 1)) / 64]% &= (0xffff_ffff_ffff_ffff ^ ((n64)1 << (k & 63))); k += 1;
+            }
+         }
+      }
+   }
+   n64 slot = (seq & (STP_REPLAY_BITS - 1)) / 64; n64 bit = (n64)1 << (seq & 63);
+   sī s.history[slot]% & bit { #refer 0; }
+   s.history[slot]% |= bit;
+   sī s.has_highest% == 0 || seq > s.highest% { s.highest% = seq; }
+   s.has_highest% = 1;
+   #refer 1;
+}
+#vulgā prōcēdūra stp_compact_candidate(@Stp_Receive_Sequences s; n64 wire; n1 ack; -> n64;)
+{ #refer stp_reconstruct(wire, s.has_authenticated[(n64)ack]%, s.authenticated[(n64)ack]%, ack,); }
+#vulgā prōcēdūra stp_sequence_authenticated(@Stp_Receive_Sequences s; n64 nonce;)
+{
+   n64 space = nonce >> 63; n64 counter = nonce & 0x7fff_ffff_ffff_ffff;
+   sī s.has_authenticated[space]% == 0 || counter > s.authenticated[space]% { s.authenticated[space]% = counter; }
+   s.has_authenticated[space]% = 1;
+}
+#vulgā prōcēdūra stp_sequence_fresh(@Stp_Receive_Sequences s; n64 nonce; -> n1;)
+{
+   sī nonce & STP_ACK_SPACE { #refer stp_replay_fresh(s.ack, nonce & 0x7fff_ffff_ffff_ffff,); }
+   #refer stp_replay_fresh(s.data, nonce,);
+}
+#vulgā prōcēdūra stp_sequence_commit(@Stp_Receive_Sequences s; n64 nonce; -> n1;)
+{
+   sī nonce & STP_ACK_SPACE { #refer stp_replay_commit(s.ack, nonce & 0x7fff_ffff_ffff_ffff,); }
+   #refer stp_replay_commit(s.data, nonce,);
+}

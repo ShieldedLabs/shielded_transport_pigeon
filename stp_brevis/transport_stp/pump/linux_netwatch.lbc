@@ -1,0 +1,252 @@
+// v7 V7-7 (Rust STP v7 netwatch.rs, commits 3893df1/5c2cc16): Linux network change
+// watcher and per-association path check. A NETLINK_ROUTE socket subscribed to link,
+// address and route changes is drained (nonblocking) at the start of every network
+// epoch: one recvfrom when nothing happened. A hit only schedules the check, which runs
+// once the events have been quiet for STP_NETWATCH_QUIET_NS and at most
+// STP_NETWATCH_SETTLE_CAP_NS after the first of them; a send refused for its pinned
+// source makes it due at once. Without a watcher the check runs every
+// STP_NETWATCH_FALLBACK_NS. The check judges each association pinned to a local source
+// on its own (stp_netwatch_verdict): only broken ones are torn down; every other
+// association keeps running untouched. A failed lookup is never evidence of a change.
+// Differences from Rust: no RTM_GETLINK (an interface going down is seen through its
+// routes), and only address events are deduplicated (route/link events always hit).
+#invocā "linux_addresses.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#vulgā prius STP_NETWATCH_QUIET_NS = 1000000000;
+#vulgā prius STP_NETWATCH_SETTLE_CAP_NS = 3000000000;
+#vulgā prius STP_NETWATCH_FALLBACK_NS = 5000000000;
+#vulgā prius STP_NETWATCH_ADDRESSES = 64;
+// Verdicts (Rust PathVerdict).
+#vulgā prius STP_PATH_INTACT = 0;
+#vulgā prius STP_PATH_ADDRESS_GONE = 1;
+#vulgā prius STP_PATH_ADDRESS_UNUSABLE = 2;
+#vulgā prius STP_PATH_INTERFACE_MOVED = 3;
+#vulgā prius STP_PATH_UNREACHABLE = 4;
+#vulgā plexus Stp_Netwatch {
+   s64 fd; n64 opened; n64 first_event_ns; n64 last_event_ns; n64 next_fallback_ns; n64 source_failures;
+   n64 events; n64 checks; n64 broken;
+   // Address table of the last check: v4 as v4-mapped; flags bit0 tentative, bit1 DAD failed.
+   n64 count; n64 valid; [1024]n8 address; [64]n64 interface; [64]n64 flags;
+}
+prōcēdūra stp_nw_u16(@n8 p; -> n64;) { #refer (n64)p% | ((n64)(p + (@n8)1)% << 8); }
+prōcēdūra stp_nw_mapped(@n8 out; @n8 v4;)
+{ memoriam_statue([]n8.{.i=out;.m=16;},0,); (out + (@n8)10)% = 255; (out + (@n8)11)% = 255; memoriam_duplicā([]n8.{out + (@n8)12, 4,}, []n8.{v4, 4,},); }
+prōcēdūra stp_nw_equal(@n8 a; @n8 b; -> n1;) { dum n64 i = 0; i < 16 { sī (a + (@n8)i)% != (b + (@n8)i)% { #refer 0; } i += 1; } #refer 1; }
+#vulgā prōcēdūra stp_netwatch_loopback(@n8 ip; -> n1;)
+{
+   sī stp_addr_loopback(ip,) { #refer 1; }
+   #refer stp_addr_zero_range(ip, 0, 10,) && (ip + (@n8)10)% == 255 && (ip + (@n8)11)% == 255 && (ip + (@n8)12)% == 127;
+}
+#vulgā prōcēdūra stp_netwatch_link_local(@n8 ip; -> n1;)
+{
+   sī stp_addr_linklocal(ip,) { #refer 1; }
+   #refer stp_addr_zero_range(ip, 0, 10,) && (ip + (@n8)10)% == 255 && (ip + (@n8)11)% == 255 && (ip + (@n8)12)% == 169 && (ip + (@n8)13)% == 254;
+}
+#vulgā prōcēdūra stp_nw_unspecified(@n8 ip; -> n1;) { #refer stp_addr_zero_range(ip, 0, 16,); }
+#vulgā prōcēdūra stp_netwatch_init(@Stp_Netwatch w;)
+{ memoriam_statue([]Stp_Netwatch.{.i=w;.m=1;},0,); w.fd% = -1; }
+#vulgā prōcēdūra stp_netwatch_close(@Stp_Netwatch w;)
+{ sī w.fd% >= 0 { stp_linux_close(w.fd%,); } w.fd% = -1; }
+// socket(AF_NETLINK, SOCK_RAW|NONBLOCK|CLOEXEC, NETLINK_ROUTE), bound to
+// RTMGRP_LINK|IPV4_IFADDR|IPV4_ROUTE|IPV6_IFADDR|IPV6_ROUTE.
+prōcēdūra stp_nw_open(@Stp_Netwatch w;)
+{
+   s64 fd = stp_linux_call(41, 16, 0x80803, 0, 0, 0, 0,); sī fd < 0 { #refer; }
+   []n32 nl = campō_adlocā<n32,>(3,); nl[0]% = 16; nl[1]% = 0; nl[2]% = 0x551;
+   sī stp_linux_call(49, (n64)fd, (n64)nl.i, 12, 0, 0, 0,) < 0 { stp_linux_close(fd,); #refer; }
+   w.fd% = fd;
+}
+// One RTM_NEWADDR/DELADDR payload (after nlmsghdr): (address, interface, flags) or 0.
+prōcēdūra stp_nw_parse_address(@n8 msg; n64 length; @n8 out; -> n1; n64; n64;)
+{
+   sī length < 24 { #refer (0,0,0,); }
+   n64 family = (msg + (@n8)16)%; n64 flags = (msg + (@n8)18)%; n64 interface = stp_addr_read32(msg + (@n8)20,);
+   @n8 address = 0; @n8 local = 0; n64 at = 24;
+   dum at + 4 <= length {
+      @n8 attr = msg + (@n8)at; n64 size = stp_nw_u16(attr,); n64 kind = stp_nw_u16(attr + (@n8)2,);
+      sī size < 4 || size > length - at { #refer (0,0,0,); }
+      sī kind == 1 { address = attr; } sī kind == 2 { local = attr; }
+      sī kind == 8 && size >= 8 { flags = stp_addr_read32(attr + (@n8)4,); }
+      at += (size + 3) & 0xffff_ffff_ffff_fffc;
+   }
+   sī local != 0 { address = local; } sī address == 0 { #refer (0,0,0,); }
+   n64 size = stp_nw_u16(address,);
+   sī family == 10 && size >= 20 { memoriam_duplicā([]n8.{out,16,}, []n8.{address + (@n8)4,16,},); }
+   aliter sī family == 2 && size >= 8 { stp_nw_mapped(out, address + (@n8)4,); }
+   nisī { #refer (0,0,0,); }
+   // IFA_F_TENTATIVE 0x40, IFA_F_DADFAILED 0x08.
+   n64 mapped = 0; sī flags & 0x40 { mapped |= 1; } sī flags & 0x08 { mapped |= 2; }
+   #refer (1, interface, mapped,);
+}
+prōcēdūra stp_nw_find(@Stp_Netwatch w; @n8 ip; n64 interface; -> n64;)
+{
+   n64 any = 0xffff_ffff_ffff_ffff;
+   dum n64 i = 0; i < w.count% {
+      sī stp_nw_equal(w.address[i * 16], ip,) {
+         sī interface == 0 || w.interface[i]% == interface { #refer i; }
+         sī any == 0xffff_ffff_ffff_ffff { any = i; }
+      }
+      i += 1;
+   }
+   #refer any;
+}
+// Dedupe (Rust observe): an address event matters only when it adds, removes, or
+// changes the tentative/DAD state of an (address, interface) the last check saw.
+prōcēdūra stp_nw_observe(@Stp_Netwatch w; @n8 msg; n64 length; -> n1;)
+{
+   n64 kind = stp_nw_u16(msg + (@n8)4,);
+   sī kind == 20 || kind == 21 {
+      sī w.valid% == 0 { #refer 1; }
+      []n8 ip = campō_adlocā<n8,>(16,); n1 ok; n64 interface; n64 flags;
+      (ok, interface, flags,) = stp_nw_parse_address(msg, length, ip.i,); sī ok == 0 { #refer 1; }
+      n64 at = stp_nw_find(w, ip.i, interface,);
+      sī at == 0xffff_ffff_ffff_ffff || w.interface[at]% != interface { #refer 1; }
+      sī kind == 21 { #refer 1; }
+      #refer (w.flags[at]% & 3) != (flags & 3);
+   }
+   // RTM_NEWROUTE/DELROUTE: a cloned (cache) route is not a change.
+   sī (kind == 24 || kind == 25) && length >= 28 && (stp_addr_read32(msg + (@n8)24,) & 0x200) { #refer 0; }
+   #refer 1;
+}
+// Drain the watcher. True on a hit (ENOBUFS: events were lost, so also a hit).
+prōcēdūra stp_nw_drain(@Stp_Netwatch w; -> n1;)
+{
+   sī w.fd% < 0 { #refer 0; }
+   []n64 words = campō_adlocā<n64,>(1024,); @n8 bytes = (@n8)words.i; n1 hit = 0;
+   dum 1 {
+      s64 got = stp_linux_call(45, (n64)w.fd%, (n64)bytes, 8192, 64, 0, 0,);
+      sī got == -105 { hit = 1; } aliter sī got <= 0 { #refer hit; }
+      nisī {
+         n64 pos = 0;
+         dum pos + 16 <= (n64)got {
+            @n8 msg = bytes + (@n8)pos; n64 length = stp_addr_read32(msg,);
+            sī length < 16 || length > (n64)got - pos { pos = (n64)got; }
+            nisī { sī stp_nw_observe(w, msg, length,) { hit = 1; } pos += (length + 3) & 0xffff_ffff_ffff_fffc; }
+         }
+      }
+   }
+   #refer hit;
+}
+// Read the address table (RTM_GETADDR dump, AF_UNSPEC). False when it could not be read.
+prōcēdūra stp_nw_addresses(@Stp_Netwatch w; -> n1;)
+{
+   s64 fd = stp_linux_call(41, 16, 0x80003, 0, 0, 0, 0,); sī fd < 0 { #refer 0; }
+   []n64 request = campō_adlocā<n64,>(3,); []n64 dst = campō_adlocā<n64,>(2,);
+   memoriam_statue([]n8.{.i=(@n8)request.i;.m=24;},0,); memoriam_statue([]n8.{.i=(@n8)dst.i;.m=16;},0,);
+   request[0]% = 24 | ((n64)22 << 32) | ((n64)0x301 << 48); request[1]% = 2; dst[0]% = 16;
+   sī stp_linux_call(44, (n64)fd, (n64)request.i, 24, 0, (n64)dst.i, 12,) < 0 { stp_linux_close(fd,); #refer 0; }
+   []n64 words = campō_adlocā<n64,>(4096,); @n8 bytes = (@n8)words.i; @n64 pollfd = campō_adlocā<n64,>(1,).i;
+   w.count% = 0;
+   dum 1 {
+      pollfd% = ((n64)fd & 0xffff_ffff) | ((n64)1 << 32);
+      sī stp_linux_call(7, (n64)pollfd, 1, 1000, 0, 0, 0,) <= 0 { stp_linux_close(fd,); #refer 0; }
+      s64 got = stp_linux_call(45, (n64)fd, (n64)bytes, 32768, 0, 0, 0,);
+      sī got <= 0 { stp_linux_close(fd,); #refer 0; }
+      n64 pos = 0;
+      dum pos + 16 <= (n64)got {
+         @n8 msg = bytes + (@n8)pos; n64 length = stp_addr_read32(msg,); n64 kind = stp_nw_u16(msg + (@n8)4,);
+         sī length < 16 || length > (n64)got - pos { stp_linux_close(fd,); #refer 0; }
+         sī kind == 3 { stp_linux_close(fd,); w.valid% = 1; #refer 1; }
+         sī kind == 2 { stp_linux_close(fd,); #refer 0; }
+         sī kind == 20 && w.count% < STP_NETWATCH_ADDRESSES {
+            n1 ok; n64 interface; n64 flags;
+            (ok, interface, flags,) = stp_nw_parse_address(msg, length, w.address[w.count% * 16],);
+            sī ok { w.interface[w.count%]% = interface; w.flags[w.count%]% = flags; w.count% += 1; }
+         }
+         pos += (length + 3) & 0xffff_ffff_ffff_fffc;
+      }
+   }
+   stp_linux_close(fd,); #refer 0;
+}
+// Route to the peer (RTM_GETROUTE). 0 unknown, 1 route (interface, local), 2 unreachable.
+prōcēdūra stp_nw_route(@n8 peer; -> n64; n64; n1;)
+{
+   s64 fd = stp_linux_call(41, 16, 0x80003, 0, 0, 0, 0,); sī fd < 0 { #refer (0,0,0,); }
+   n1 v4 = stp_addr_zero_range(peer, 0, 10,) && (peer + (@n8)10)% == 255 && (peer + (@n8)11)% == 255;
+   []n64 request = campō_adlocā<n64,>(8,); []n64 dst = campō_adlocā<n64,>(2,);
+   memoriam_statue([]n8.{.i=(@n8)request.i;.m=64;},0,); memoriam_statue([]n8.{.i=(@n8)dst.i;.m=16;},0,); dst[0]% = 16;
+   @n8 r = (@n8)request.i; n64 length = 48;
+   sī v4 { length = 36; }
+   stp_addr_write32(r, length,); (r + (@n8)4)% = 26; (r + (@n8)6)% = 1; stp_addr_write32(r + (@n8)8, 3,);
+   // rtmsg {family, dst_len, ...}; RTA_DST.
+   sī v4 { (r + (@n8)16)% = 2; (r + (@n8)17)% = 32; (r + (@n8)28)% = 8; (r + (@n8)30)% = 1; memoriam_duplicā([]n8.{r + (@n8)32, 4,}, []n8.{peer + (@n8)12, 4,},); }
+   nisī { (r + (@n8)16)% = 10; (r + (@n8)17)% = 128; (r + (@n8)28)% = 20; (r + (@n8)30)% = 1; memoriam_duplicā([]n8.{r + (@n8)32, 16,}, []n8.{peer, 16,},); }
+   sī stp_linux_call(44, (n64)fd, (n64)r, length, 0, (n64)dst.i, 12,) < 0 { stp_linux_close(fd,); #refer (0,0,0,); }
+   []n64 words = campō_adlocā<n64,>(1024,); @n8 bytes = (@n8)words.i; @n64 pollfd = campō_adlocā<n64,>(1,).i;
+   pollfd% = ((n64)fd & 0xffff_ffff) | ((n64)1 << 32);
+   sī stp_linux_call(7, (n64)pollfd, 1, 1000, 0, 0, 0,) <= 0 { stp_linux_close(fd,); #refer (0,0,0,); }
+   s64 got = stp_linux_call(45, (n64)fd, (n64)bytes, 8192, 0, 0, 0,); stp_linux_close(fd,);
+   sī got < 16 { #refer (0,0,0,); }
+   n64 size = stp_addr_read32(bytes,); n64 kind = stp_nw_u16(bytes + (@n8)4,);
+   sī size < 16 || size > (n64)got { #refer (0,0,0,); }
+   sī kind == 2 && size >= 20 {
+      s64 error = (s64)(s32)stp_addr_read32(bytes + (@n8)16,);
+      sī error == -101 || error == -113 || error == -1 { #refer (2,0,0,); } #refer (0,0,0,);
+   }
+   sī kind != 24 || size < 28 { #refer (0,0,0,); }
+   n64 type = (bytes + (@n8)23)%;
+   // RTN_BLACKHOLE 6, RTN_UNREACHABLE 7, RTN_PROHIBIT 8, RTN_THROW 9.
+   sī type >= 6 && type <= 9 { #refer (2,0,0,); }
+   n64 interface = 0; n64 at = 28;
+   dum at + 4 <= size {
+      @n8 attr = bytes + (@n8)at; n64 asize = stp_nw_u16(attr,); n64 akind = stp_nw_u16(attr + (@n8)2,);
+      sī asize < 4 || asize > size - at { #refer (0,0,0,); }
+      sī akind == 4 && asize >= 8 { interface = stp_addr_read32(attr + (@n8)4,); }
+      at += (asize + 3) & 0xffff_ffff_ffff_fffc;
+   }
+   #refer (1, interface, type == 2,);
+}
+// Rust check_path: is the association whose local address is local (interface) still
+// usable to reach peer?
+#vulgā prōcēdūra stp_netwatch_verdict(@Stp_Netwatch w; @n8 local; n64 interface; @n8 peer; -> n64;)
+{
+   sī stp_netwatch_loopback(peer,) || stp_netwatch_loopback(local,) || stp_nw_unspecified(local,) { #refer STP_PATH_INTACT; }
+   n64 held = stp_nw_find(w, local, interface,);
+   sī held == 0xffff_ffff_ffff_ffff { #refer STP_PATH_ADDRESS_GONE; }
+   sī w.flags[held]% & 3 { #refer STP_PATH_ADDRESS_UNUSABLE; }
+   sī stp_netwatch_link_local(peer,) { #refer STP_PATH_INTACT; }
+   n64 answer; n64 route_interface; n1 route_local; (answer, route_interface, route_local,) = stp_nw_route(peer,);
+   sī answer == 0 { #refer STP_PATH_INTACT; }
+   sī answer == 2 { #refer STP_PATH_UNREACHABLE; }
+   // A peer that is one of our own addresses is reached through loopback.
+   sī route_local || stp_nw_find(w, peer, 0,) != 0xffff_ffff_ffff_ffff { #refer STP_PATH_INTACT; }
+   sī route_interface == 0 || route_interface == w.interface[held]% { #refer STP_PATH_INTACT; }
+   // Weak host model: any copy of the address on the route's interface is fine.
+   n64 copy = stp_nw_find(w, local, route_interface,);
+   sī copy != 0xffff_ffff_ffff_ffff && w.interface[copy]% == route_interface { #refer STP_PATH_INTACT; }
+   #refer STP_PATH_INTERFACE_MOVED;
+}
+// Poll at the start of a network epoch. Returns 1 when the check is due now; the
+// caller then refreshes its sources and calls stp_netwatch_checked. The very first
+// call opens the watcher and asks for a baseline refresh (2) without a per-peer check.
+#vulgā prōcēdūra stp_netwatch_poll(@Stp_Netwatch w; n64 now; n64 source_failures; -> n64;)
+{
+   sī w.opened% == 0 {
+      w.opened% = 1; stp_nw_open(w,); w.source_failures% = source_failures;
+      w.next_fallback_ns% = now + STP_NETWATCH_FALLBACK_NS; stp_nw_addresses(w,); #refer 2;
+   }
+   sī stp_nw_drain(w,) {
+      w.events% += 1; sī w.first_event_ns% == 0 { w.first_event_ns% = now; } w.last_event_ns% = now;
+   }
+   sī source_failures != w.source_failures% {
+      w.source_failures% = source_failures; sī w.first_event_ns% == 0 { w.first_event_ns% = now; } #refer 1;
+   }
+   sī w.fd% < 0 && now >= w.next_fallback_ns% { w.next_fallback_ns% = now + STP_NETWATCH_FALLBACK_NS; #refer 1; }
+   sī w.first_event_ns% != 0 && now >= stp_netwatch_due(w,) { #refer 1; }
+   #refer 0;
+}
+// The next time the check can become due without a new event (for the wait deadline).
+#vulgā prōcēdūra stp_netwatch_due(@Stp_Netwatch w; -> n64;)
+{
+   sī w.opened% == 0 { #refer 0; }
+   sī w.first_event_ns% != 0 {
+      n64 quiet = w.last_event_ns% + STP_NETWATCH_QUIET_NS; n64 cap = w.first_event_ns% + STP_NETWATCH_SETTLE_CAP_NS;
+      sī quiet < cap { #refer quiet; } #refer cap;
+   }
+   sī w.fd% < 0 { #refer w.next_fallback_ns%; }
+   #refer 0xffff_ffff_ffff_ffff;
+}
+// Begin a due check: clear the pending event and read the address table. False when
+// the table could not be read (then no association is judged).
+#vulgā prōcēdūra stp_netwatch_begin(@Stp_Netwatch w; -> n1;)
+{ w.first_event_ns% = 0; w.checks% += 1; #refer stp_nw_addresses(w,); }

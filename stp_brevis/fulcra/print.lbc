@@ -1,0 +1,827 @@
+#invocā "time.lbc"
+
+#vulgā prōcēdūra intexenda print([]n8 format; ...)
+{ callback_print_inner(circum.prōcēdūra_ad_notās_clārās_rescrībendās%, format, parametra_adjūncta, genera_parametrōrum_adjūnctōrum,); }
+
+// Format into circum.situla_data and return the freshly-allocated bytes. The formatters build their
+// FormatStructs on the stack (campō_adlocā), so the only situla_data allocations between the two 0-length
+// probes are __arena_print's output chunks - contiguous, so [start, end) is exactly the formatted text.
+#vulgā prōcēdūra intexenda arena_print([]n8 format; ... -> []n8;)
+{ #refer arena_print_va(format, parametra_adjūncta, genera_parametrōrum_adjūnctōrum,); }
+
+// Same, but taking the vararg arrays explicitly so a caller with its own `...` can forward them.
+#vulgā prōcēdūra intexenda arena_print_va([]n8 format; []@n8 parametra_adjūncta; []@Genus genera_parametrōrum_adjūnctōrum; -> []n8;)
+{
+    []n8 ret = situlā_adlocā<n8,>(circum.situla_data%, 0,);
+    callback_print_inner(__arena_print, format, parametra_adjūncta, genera_parametrōrum_adjūnctōrum,);
+    ret.m = (n64)(situlā_adlocā<n8,>(circum.situla_data%, 0,).i - ret.i);
+    #refer ret;
+}
+prōcēdūra __arena_print([]n8 push;)
+{ memoriam_duplicā(situlā_adlocā<n8,>(circum.situla_data%, push.m,), push,); }
+
+#vulgā prōcēdūra intexenda callback_print(@prōc([]n8;) callback; []n8 format; ...)
+{ callback_print_inner(callback, format, parametra_adjūncta, genera_parametrōrum_adjūnctōrum,); }
+
+#vulgā prōcēdūra retexenda callback_print_inner(@prōc([]n8;) callback; []n8 format; []@n8 parametra_adjūncta; []@Genus genera_parametrōrum_adjūnctōrum;)
+{
+    n64 auto_specifier_index = 0;
+    n64 start = 0;
+    dum start < format.m
+    {
+        []n8 f = format[start:];
+        n64 len = 0;
+        n8 p = '0';
+        dum len < f.m
+        {
+            n8 c = f[len]%;
+            sī c == '{' { #dēsine; }
+            len += 1;
+            p = c;
+        }
+        len -= (len < f.m) & (p == '\\');
+        []n8 push = f[0:len];
+        start += len;
+        callback(push,);
+
+        sī p == '\\' { callback("{",); start += 2; #prōcēde; }
+
+        sī start < format.m
+        {
+            []n8 f = format[start:];
+            adfirmā(f[0]% == '{',);
+            n64 end = 0;
+            dum f[end]% != '}'
+            {
+                end += 1;
+                sī end >= f.m
+                { print("Error: Unterminated format specifier in format string: {}\nFormat strings are CLEAR text: write a plain \"...\" literal (not u\"...\" or UTF-8 bytes).\n", format_clear(format,),); ictus_dīrue(); }
+            }
+            end += 1;
+            f.m = end;
+            start += end;
+            []n8 str = f[1:]; str.m -= 1;
+            n64 acc = 0;
+            sī str.m == 0 { acc = auto_specifier_index; }
+            dum n64 i = 0; i < str.m
+            {
+                n8 c = str[i]%;
+                sī c > '9' { print("Error: Bad format specifier index, '{}', in format string: {}\nMust be empty or an unsigned decimal number. Format strings are CLEAR text: write a plain \"...\" literal (not u\"...\" or UTF-8 bytes); pass UTF-8 text as an argument wrapped in format_unicode(x,).\n", format_clear(f,), format_clear(format,),); ictus_dīrue(); }
+                acc *= 10;
+                acc += c;
+                i += 1;
+            }
+            auto_specifier_index = acc + 1;
+
+            sī acc >= parametra_adjūncta.m
+            { print("Error: Format specifier index is {} but only {} variable arguments were given.\n", acc, parametra_adjūncta.m,); ictus_dīrue(); }
+
+            callback_print_inner_print_value(callback, parametra_adjūncta[acc]%, genera_parametrōrum_adjūnctōrum[acc]%,);
+        }
+    }
+}
+
+prōcēdūra callback_print_inner_print_value(@prōc([]n8;) callback; @n8 value_ptr; @Genus type_pointer;)
+{
+    @FormatStruct tfs = campō_adlocā<FormatStruct,>(1,).i;
+    #dīverte type_pointer.discrīmen%
+    {
+        cētera { ictus_dīrue(); }
+        sī GenerisDiscrīmen.n1
+        sī GenerisDiscrīmen.n8
+        { tfs% = format_int(((@n8)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.n16
+        { tfs% = format_int(((@n16)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.n32
+        { tfs% = format_int(((@n32)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.n64
+        { tfs% = format_int(((@n64)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.s8
+        { tfs% = format_sint(((@s8)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.s16
+        { tfs% = format_sint(((@s16)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.s32
+        { tfs% = format_sint(((@s32)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.s64
+        { tfs% = format_sint(((@s64)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.f16
+        { tfs% = format_float(((@f16)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.f32
+        { tfs% = format_float(((@f32)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.f64
+        { tfs% = format_float(((@f64)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.ōrdinis
+        {
+            @Genus sub_type = type_pointer.elementum%;
+            n32 array_len = type_pointer.ōrdinis_magnitūdō%;
+            n32 sub_size = sub_type.magnitūdō%;
+            callback("[",);
+            dum n64 i = 0; i < array_len
+            {
+                callback_print_inner_print_value(callback, value_ptr, sub_type,);
+                value_ptr += (@n8)sub_size;
+                i += 1;
+                sī i < array_len { callback(", ",); }
+                nisī { callback(",",); }
+            }
+            callback("]",);
+        }
+        // Pointers (indicis) and relative pointers (indicis_relātīvī), split by width. The unwidthed
+        // aliases equal the _64 members, so the _8/_16/_32/_64 cases cover them. Read the matching width
+        // so a 4-byte s32@ isn't read as 8 bytes. prōcēdūrae is a code pointer (8 bytes).
+        sī GenerisDiscrīmen.indicis8
+        sī GenerisDiscrīmen.indicis_relātīvī8
+        { tfs% = format_int_hex((n64)((@n8)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.indicis16
+        sī GenerisDiscrīmen.indicis_relātīvī16
+        { tfs% = format_int_hex((n64)((@n16)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.indicis32
+        sī GenerisDiscrīmen.indicis_relātīvī32
+        { tfs% = format_int_hex((n64)((@n32)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        sī GenerisDiscrīmen.indicis64
+        sī GenerisDiscrīmen.indicis_relātīvī64
+        sī GenerisDiscrīmen.prōcēdūrae
+        { tfs% = format_int_hex(((@n64)value_ptr)%,); callback_print_inner_print_fs(callback, tfs,); }
+        // Non-relative slices ([]T): {@T, n64 len} = 16 bytes regardless of the spatiī_N member.
+        sī GenerisDiscrīmen.spatiī8
+        sī GenerisDiscrīmen.spatiī16
+        sī GenerisDiscrīmen.spatiī32
+        sī GenerisDiscrīmen.spatiī64
+        {
+            [2]n64 value = ((@[2]n64)value_ptr)%;
+            callback("{.i=",); tfs% = format_int_hex(value[0],); callback_print_inner_print_fs(callback, tfs,);
+            callback(" .m=",); tfs% = format_int(value[1],); callback_print_inner_print_fs(callback, tfs,);
+            callback("}",);
+        }
+        // Relative spatia ([sN]T): {sN .i, sN .m}, so the whole value is 2/4/8/16 bytes by width.
+        sī GenerisDiscrīmen.spatiī_relātīvī8
+        {
+            [2]n8 value = ((@[2]n8)value_ptr)%;
+            callback("{.i=",); tfs% = format_int_hex((n64)value[0],); callback_print_inner_print_fs(callback, tfs,);
+            callback(" .m=",); tfs% = format_int((n64)value[1],); callback_print_inner_print_fs(callback, tfs,);
+            callback("}",);
+        }
+        sī GenerisDiscrīmen.spatiī_relātīvī16
+        {
+            [2]n16 value = ((@[2]n16)value_ptr)%;
+            callback("{.i=",); tfs% = format_int_hex((n64)value[0],); callback_print_inner_print_fs(callback, tfs,);
+            callback(" .m=",); tfs% = format_int((n64)value[1],); callback_print_inner_print_fs(callback, tfs,);
+            callback("}",);
+        }
+        sī GenerisDiscrīmen.spatiī_relātīvī32
+        {
+            [2]n32 value = ((@[2]n32)value_ptr)%;
+            callback("{.i=",); tfs% = format_int_hex((n64)value[0],); callback_print_inner_print_fs(callback, tfs,);
+            callback(" .m=",); tfs% = format_int((n64)value[1],); callback_print_inner_print_fs(callback, tfs,);
+            callback("}",);
+        }
+        sī GenerisDiscrīmen.spatiī_relātīvī64
+        {
+            [2]n64 value = ((@[2]n64)value_ptr)%;
+            callback("{.i=",); tfs% = format_int_hex(value[0],); callback_print_inner_print_fs(callback, tfs,);
+            callback(" .m=",); tfs% = format_int(value[1],); callback_print_inner_print_fs(callback, tfs,);
+            callback("}",);
+        }
+        sī GenerisDiscrīmen.ēnumerātiōnis
+        sī GenerisDiscrīmen.ēnumerātiōnis_bitōrum
+        {
+            [][s32]n8 names = type_pointer.ēnumerātiōnis_nōmina%;
+            []n64 values = type_pointer.ēnumerātiōnis_valōrēs%;
+            GenerisDiscrīmen basis = type_pointer.ēnumerātiōnis_basis%;
+            n64 cmp;
+            #dīverte basis
+            {
+                cētera { ictus_dīrue(); }
+                sī GenerisDiscrīmen.n1
+                sī GenerisDiscrīmen.n8  { cmp =  ((@n8)value_ptr)%; }
+                sī GenerisDiscrīmen.n16 { cmp = ((@n16)value_ptr)%; }
+                sī GenerisDiscrīmen.n32 { cmp = ((@n32)value_ptr)%; }
+                sī GenerisDiscrīmen.n64 { cmp = ((@n64)value_ptr)%; }
+                sī GenerisDiscrīmen.s8  { cmp = (n64)  ((@s8)value_ptr)%; }
+                sī GenerisDiscrīmen.s16 { cmp = (n64) ((@s16)value_ptr)%; }
+                sī GenerisDiscrīmen.s32 { cmp = (n64) ((@s32)value_ptr)%; }
+                sī GenerisDiscrīmen.s64 { cmp = (n64) ((@s64)value_ptr)%; }
+            }
+            n64 i = 0;
+            dum i < values.m
+            {
+                sī cmp == values[i]%
+                {
+                    callback(names[i]%,);
+                    #dēsine;
+                }
+                i += 1;
+            }
+            sī i >= values.m
+            { tfs% = format_int_hex(cmp,); callback_print_inner_print_fs(callback, tfs,); }
+        }
+        sī GenerisDiscrīmen.concrētiōnis
+        { callback_print_inner_print_value(callback, value_ptr, type_pointer.concrētiōnis_elementum%,); }
+        sī GenerisDiscrīmen.plexūs
+        {
+            []n8 cmp = type_pointer.nōmen%;
+            sī memoriane_eadem(cmp, "FormatStruct",)
+            { callback_print_inner_print_fs(callback, (@FormatStruct)value_ptr,); }
+            aliter sī memoriane_eadem(cmp, "Tempus",)
+            { callback_print_inner_print_tempus(callback, (@Tempus)value_ptr,); }
+            // aliter sī memoriane_eadem(cmp, "FormatBytes",)
+            // {
+            //     FormatBytes fb = ((@FormatBytes)value_ptr)%;
+            //     fb.procedure(callback, fb.bytes,);
+            // }
+            nisī
+            {
+                [][s32]n8 names = type_pointer.plexūs_nōmina%;
+                []s32@Genus types = type_pointer.plexūs_genera%;
+                []n32 positions = type_pointer.plexūs_positiōnēs%;
+
+                n64 member_count = 0;
+                dum n64 i = 0; i < names.m
+                {
+                    member_count += names[i].m% != 0;
+                    i += 1;
+                }
+                n8 fancy = member_count > 6;
+
+                n8 before = 0;
+                sī fancy
+                { callback("{\n",); }
+                nisī
+                { callback("{",); }
+                dum n64 i = 0; i < names.m
+                {
+                    #prōlātā { i += 1; }
+                    sī names[i].m% == 0 { #prōcēde; }
+
+                    sī fancy
+                    {
+                        sī before { callback("\n    .",); }
+                        nisī { callback("    .",); }
+                    }
+                    nisī
+                    {
+                        sī before { callback(" .",); }
+                        nisī { callback(".",); }
+                    }
+                    callback(names[i]%,);
+                    sī fancy
+                    { callback(" = ",); }
+                    nisī
+                    { callback("=",); }
+                    callback_print_inner_print_value(callback, value_ptr + (@n8)positions[i]%, types[i]%,);
+                    before = 1;
+                }
+                sī fancy
+                { callback("\n}",); }
+                nisī
+                { callback("}",); }
+            }
+        }
+    }
+}
+
+prōcēdūra retexenda callback_print_inner_print_fs(@prōc([]n8;) callback; @FormatStruct fs;)
+{
+    #dīverte fs.sub_type% {
+        cētera { print("FormatStructSubType: {}\n", fs.sub_type%,); ictus_dīrue(); }
+        sī FormatStructSubType.FormatInt { #intexe callback_print_inner_print_format_int(callback, fs.format_int,); }
+        sī FormatStructSubType.FormatFloat { #intexe callback_print_inner_print_format_float(callback, fs.format_float,); }
+        sī FormatStructSubType.FormatBytes { fs.format_bytes.procedure%(callback, fs.format_bytes.bytes%,); }
+    }
+}
+
+ēnumerātiō FormatStructSubType ex n8
+{
+    FormatInt;
+    FormatBytes;
+    FormatFloat;
+}
+
+plexus FormatStruct
+{
+    FormatStructSubType sub_type;
+    #lāminae {
+        FormatInt format_int;
+        FormatBytes format_bytes;
+        FormatFloat format_float;
+    }
+}
+
+plexus FormatInt
+{
+    n8 base_and_sign8;
+    n8 digits_per_comma;
+    n8 comma_char;
+    n8 padding_char;
+    n16 padding;
+    n64 magnitude;
+}
+
+plexus FormatBytes
+{
+    @prōc(@prōc([]n8;); []n8;) procedure;
+    []n8 bytes;
+}
+
+#vulgā FormatStruct;
+#vulgā FormatStructSubType;
+#vulgā FormatInt;
+#vulgā FormatBytes;
+#vulgā FormatFloat;
+// Re-exported so the public arena_print_va (which names []@Genus) can be imported across particles.
+#vulgā GenerisDiscrīmen;
+#vulgā Genus;
+#vulgā prōcēdūra intexenda format_int(n64 n; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatInt;
+    FormatInt f;
+    f.base_and_sign8 = 10;
+    f.magnitude = n;
+    base.format_int% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_sint(s64 n; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatInt;
+    FormatInt f;
+    f.base_and_sign8 = 10;
+    f.magnitude = (n64)n;
+    sī n < 0 { f.magnitude = 0 - (n64)n; f.base_and_sign8 |= 0x80; }
+    base.format_int% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_int_hex(n64 n; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatInt;
+    FormatInt f;
+    f.base_and_sign8 = 16;
+    f.magnitude = n;
+    f.digits_per_comma = 4;
+    f.comma_char = '_';
+    base.format_int% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_int_sb64(n64 n; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatInt;
+    FormatInt f;
+    f.base_and_sign8 = 64;
+    f.magnitude = n;
+    base.format_int% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_int_min_width(n64 n; n16 width; n8 char; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatInt;
+    FormatInt f;
+    f.base_and_sign8 = 10;
+    f.magnitude = n;
+    n16 digits = 1;
+    dum n64 acc = f.magnitude; acc { acc /= 10; digits += 1; }
+    sī digits < width
+    { f.padding = width - digits; }
+    f.padding_char = char;
+    base.format_int% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_sint_min_width(s64 n; n16 width; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatInt;
+    FormatInt f;
+    f.base_and_sign8 = 10;
+    f.magnitude = (n64)n;
+    n16 digits = 1;
+    sī n < 0 { f.magnitude = 0 - (n64)n; f.base_and_sign8 |= 0x80; digits += 1; }
+    dum n64 acc = f.magnitude; acc { acc /= 10; digits += 1; }
+    sī digits < width
+    { f.padding = width - digits; }
+    f.padding_char = ' ';
+    base.format_int% = f;
+    #refer base%;
+}
+
+
+prōcēdūra retexenda callback_print_inner_print_format_int(@prōc([]n8;) callback; @FormatInt f;)
+{
+    FormatInt f = f%;
+    []n8 buf = campō_adlocā<n8,>(1,); buf[0]% = f.padding_char;
+    dum n64 i = 0; i < f.padding { callback(buf,); i += 1; }
+    sī f.base_and_sign8 & 0x80 { callback("-",); }
+    n64 base = f.base_and_sign8 & 0x7f;
+
+    []n8 buf = campō_adlocā<n8,>(128,);
+    n64 put = 128;
+
+    n64 comma_counter = 0;
+    []n8 chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    n64 acc = f.magnitude;
+    sī acc == 0
+    { callback("0",); }
+    aliter sī base > chars.m
+    {
+        dum acc {
+            n64 r = acc ? base;
+            acc /= base;
+            put -= 1;
+            buf[put]% = (n8)r;
+            comma_counter += 1;
+            sī acc && comma_counter == f.digits_per_comma
+            {
+                put -= 1;
+                buf[put]% = f.comma_char;
+                comma_counter = 0;
+            }
+        }
+        callback(buf[put:],);
+    }
+    nisī
+    {
+        dum acc {
+            n64 r = acc ? base;
+            acc /= base;
+            put -= 1;
+            buf[put]% = chars[r]%;
+            comma_counter += 1;
+            sī acc && comma_counter == f.digits_per_comma
+            {
+                put -= 1;
+                buf[put]% = f.comma_char;
+                comma_counter = 0;
+            }
+        }
+        callback(buf[put:],);
+    }
+}
+
+
+#vulgā prōcēdūra intexenda format_clear([]n8 bytes; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatBytes;
+    FormatBytes fb;
+    fb.procedure = _format_clear_procedure;
+    fb.bytes = bytes;
+    base.format_bytes% = fb;
+    #refer base%;
+}
+prōcēdūra _format_clear_procedure(@prōc([]n8;) callback; []n8 bytes;)
+{ callback(bytes,); }
+
+#vulgā prōcēdūra intexenda format_unicode([]n8 bytes; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatBytes;
+    FormatBytes fb;
+    fb.procedure = _format_unicode_procedure;
+    fb.bytes = bytes;
+    base.format_bytes% = fb;
+    #refer base%;
+}
+
+// The clāra -> Unicode table: entry c is the UTF-8 encoding of clāra c, packed little-endian
+// into an n32 (first byte lowest).
+#vulgā commūnis [?]n32 clear_to_utf8_table = n32.[
+    0x000030, 0x000031, 0x000032, 0x000033, 0x000034, 0x000035, 0x000036, 0x000037,
+    0x000038, 0x000039, 0x000041, 0x000061, 0x0080C4, 0x0081C4, 0x000042, 0x000062,
+    0x000043, 0x000063, 0x000044, 0x000064, 0x000045, 0x000065, 0x0092C4, 0x0093C4,
+    0x000046, 0x000066, 0x000047, 0x000067, 0x000048, 0x000068, 0x000049, 0x000069,
+    0x00AAC4, 0x00ABC4, 0x00004A, 0x00006A, 0x00004B, 0x00006B, 0x00004C, 0x00006C,
+    0x00004D, 0x00006D, 0x00004E, 0x00006E, 0x00004F, 0x00006F, 0x008CC5, 0x008DC5,
+    0x000050, 0x000070, 0x000051, 0x000071, 0x000052, 0x000072, 0x000053, 0x000073,
+    0x000054, 0x000074, 0x000055, 0x000075, 0x00AAC5, 0x00ABC5, 0x000056, 0x000076,
+    0x000057, 0x000077, 0x000058, 0x000078, 0x000059, 0x000079, 0x00B2C8, 0x00B3C8,
+    0x00005A, 0x00007A, 0x000021, 0x000022, 0x000023, 0x000025, 0x000026, 0x000027,
+    0x000028, 0x000029, 0x00002A, 0x00002B, 0x00002C, 0x00002D, 0x00002E, 0x00002F,
+    0x00003A, 0x00003B, 0x00003C, 0x00003D, 0x00003E, 0x00003F, 0x000040, 0x00005B,
+    0x00005C, 0x00005D, 0x00005E, 0x00005F, 0x00007B, 0x00007C, 0x00007D, 0xB080E2,
+    0x000020, 0x00000A,
+];
+prōcēdūra _format_unicode_procedure(@prōc([]n8;) callback; []n8 bytes;)
+{
+    dum n64 i = 0; i < bytes.m
+    {
+        []n8 utf8 = bytes[i:];
+        n8 c1 = utf8[0]%;
+
+        sī c1 & 0xE0 == 0xC0 { sī utf8.m < 2 { #dēsine; } utf8.m = 2; }
+        aliter sī c1 & 0xE0 == 0xE0 { sī utf8.m < 3 { #dēsine; } utf8.m = 3; }
+        nisī { utf8.m = 1; }
+        i += utf8.m;
+
+        n32 u = lege_n32_partim_sine_gradū(utf8.i, utf8.m,);
+        u &= (n32)0xffff_ffff >> ((4 - utf8.m) << 3);
+
+        []n32 table = clear_to_utf8_table;
+        dum n64 i = 0; i < table.m
+        {
+            sī table[i]% == u
+            {
+                []n8 buf = campō_adlocā<n8,>(1,);
+                buf[0]% = (n8)i;
+                callback(buf,);
+                #dēsine;
+            }
+            i += 1;
+        }
+    }
+}
+
+// default - variable width on both sides, aka normal printf
+// 1 - total width, arbitrary decimal
+
+// variable fractional gets truncated first
+// then, most significant integer, '.' must always remain.
+// ALL 1 WIDTH TOTAL floats, are the char '.'
+
+// spaces at the end will be trimmed if total width is 0.
+
+
+plexus FormatFloat
+{
+    n8 fraction_width_space8; // 0 width means default
+    // based and no locale pilled, always '.'
+    n8 total_width; // zero means variable
+    f64 value;
+}
+
+#vulgā prōcēdūra intexenda format_float(f64 v; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatFloat;
+
+    FormatFloat f;
+    f.value = v;
+    base.format_float% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_float_truncate_fraction(f64 v; n64 truncate_to; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatFloat;
+
+    FormatFloat f;
+    f.value = v;
+    f.fraction_width_space8 = 0x80 | (n8)(0x7f & truncate_to);
+    base.format_float% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_float_pad_to_width(f64 v; n64 pad_to; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatFloat;
+
+    FormatFloat f;
+    f.value = v;
+    f.total_width = (n8)pad_to;
+    base.format_float% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_float_exact_fraction(f64 v; n64 fraction_width; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatFloat;
+
+    FormatFloat f;
+    f.value = v;
+    f.fraction_width_space8 = (n8)(0x7f & fraction_width);
+    base.format_float% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_float_exact_width_and_fraction(f64 v; n64 total_width; n64 fraction_width; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatFloat;
+
+    FormatFloat f;
+    f.value = v;
+    f.fraction_width_space8 = (n8)(0x7f & fraction_width);
+    f.total_width = (n8)total_width;
+    base.format_float% = f;
+    #refer base%;
+}
+#vulgā prōcēdūra intexenda format_float_exact_width_and_fraction_space(f64 v; n64 total_width; n64 fraction_width; -> FormatStruct;)
+{
+    @FormatStruct base = campō_adlocā<FormatStruct,>(1,).i;
+    base.sub_type% = FormatStructSubType.FormatFloat;
+
+    FormatFloat f;
+    f.value = v;
+    f.fraction_width_space8 = 0x80 | (n8)(0x7f & fraction_width);
+    f.total_width = (n8)total_width;
+    base.format_float% = f;
+    #refer base%;
+}
+
+prōcēdūra retexenda callback_print_inner_print_format_float(@prōc([]n8;) callback; @FormatFloat f;)
+{
+    FormatFloat f = f%;
+    
+    // Default
+    // f.fraction_width_space8 = 0x0;
+    // f.total_width = 0;
+    
+    // Max precision 3 with truncate.
+    // f.fraction_width_space8 = 0x83;
+    // f.total_width = 0;
+    
+    // Total width 6
+    // f.fraction_width_space8 = 0x0;
+    // f.total_width = 6;
+    
+    // Always precision 3
+    // f.fraction_width_space8 = 0x03;
+    // f.total_width = 0;
+    
+    // Total width 10, always precision 3.
+    // f.fraction_width_space8 = 0x03;
+    // f.total_width = 10;
+    
+    // Total width 10, padd to 3 chars after decimal.
+    // f.fraction_width_space8 = 0x83;
+    // f.total_width = 10;
+    
+    
+    n8 put_space_masked = ' ' & (0 - (f.fraction_width_space8 & 0x80 != 0));
+    n8 config_frac_size = 0x7f & f.fraction_width_space8;
+    n8 dynamic_frac_size = config_frac_size == 0;
+    
+    n64 bits = trānsmūtā<n64,>(f.value,);
+    n8 is_neg = (n8)(bits >> 63);
+    bits &= 0x7fff_ffff_ffff_ffff;
+    f64 f_abs = trānsmūtā<f64,>(bits,);
+    
+    n64 integer = (n64)(s64)f_abs;
+    f64 f_frac = f_abs - (f64)integer;
+    f64 f_frac_prime = f_frac * 1000000000000000.0;
+    n64 fraction = (n64)(s64)f_frac_prime;
+    fraction += fraction ? 10 >= 5;
+    fraction /= 10;
+    
+    // max precision after decimal is 0.3333 3333 3333 33 aka 4 + 4 + 4 + 2 = 14 digits
+
+    []n8 frac_digits = campō_adlocā<n8,>(14,);
+    n64 acc = fraction;
+    n64 i = frac_digits.m;
+    dum i > 1
+    {
+        n8 digit = (n8)(acc ? 10);
+        acc /= 10;
+        n8 is_zero = digit == '0';
+        digit |= (0 - is_zero) & put_space_masked;
+        i -= 1;
+        frac_digits[i]% = digit;
+        frac_digits.m -= is_zero & (dynamic_frac_size | (f.total_width == 0));
+        sī (is_zero == 0) | ((i <= config_frac_size) & (put_space_masked == 0))
+        { #dēsine; }
+    }
+    dum i
+    {
+        n8 digit = (n8)(acc ? 10);
+        acc /= 10;
+        i -= 1;
+        frac_digits[i]% = digit;
+    }
+    sī dynamic_frac_size == 0 && frac_digits.m > config_frac_size
+    { frac_digits.m = config_frac_size; }
+    
+    
+    []n8 int_digits = campō_adlocā<n8,>(20,);
+    sī integer == 0
+    {
+        int_digits[0]% = '0';
+        int_digits.m = 1;
+    }
+    nisī
+    {
+        int_digits = int_digits[:1];
+        dum n64 acc = integer; acc
+        {
+            n8 digit = (n8)(acc ? 10);
+            acc /= 10;
+            int_digits[0]% = digit;
+            sī acc
+            { int_digits.i -= 1; int_digits.m += 1; }
+        }
+    }
+    
+    []n8 sign_digit = "-";
+    sign_digit.m = is_neg;
+    
+    n64 width = sign_digit.m + int_digits.m + 1 + frac_digits.m;
+    sī f.total_width
+    {
+        sī width > f.total_width
+        {
+            n64 cut = width - f.total_width;
+            sī frac_digits.m >= cut
+            { frac_digits.m -= cut; }
+            nisī
+            {
+                cut -= frac_digits.m;
+                frac_digits.m = 0;
+                sī int_digits.m >= cut
+                { int_digits = int_digits[cut:]; }
+                nisī
+                {
+                    cut -= int_digits.m;
+                    int_digits.m = 0;
+                    adfirmā(cut == sign_digit.m,);
+                    sign_digit.m = 0;
+                }
+            }
+        }
+        aliter sī width < f.total_width
+        {
+            callback("                                                                                                                                "[0:f.total_width-width],);
+        }
+    }
+    sī sign_digit.m { callback(sign_digit,); }
+    callback(int_digits,);
+    callback(".",);
+    callback(frac_digits,);
+}
+
+/*  A Tempus prints as a duration: exactly 3 digits after the decimal point, and the finest
+    prefix (fs/ps/ns/us/ms/s) that keeps the integer part within 4 digits - "4899.485 ms",
+    not "4.899 s", because the finer unit shows more of the value. Seconds are the largest
+    unit; past 9999 s the integer part just grows ("3823984.483 s"), which is why that arm
+    works in 128 bits while the small arm fits comfortably in one word (< 10^16 fs * 1000).
+*/
+prōcēdūra retexenda callback_print_inner_print_tempus(@prōc([]n8;) callback; @Tempus value;)
+{
+    Tempus t = value%;
+    sī t == tempus_invalid() { callback("tempus_invalid",); #refer; }
+    sī t.hi < 0 { callback("-",); t = tempus_neg(t,); }
+
+    @FormatStruct tfs = campō_adlocā<FormatStruct,>(1,).i;
+    []n8 frac_digits = campō_adlocā<n8,>(3,);
+    n64 milli_units;   // the whole duration in 1/1000ths of the chosen unit
+
+    sī t.hi == 0 && t.lo < 10_000_000_000_000_000
+    {
+        commūnis [5]n64 scales = n64.[ 1, 1_000, 1_000_000, 1_000_000_000, 1_000_000_000_000, ];
+        n64 unit = 0;
+        dum unit < 4 && t.lo >= scales[unit]% * 10_000 { unit += 1; }
+        milli_units = ((t.lo * 1000) + (scales[unit]% / 2)) / scales[unit]%;
+        // Rounding can push 9999.9996 up to 10000.000; re-round in the next unit instead.
+        sī milli_units >= 10_000_000
+        {
+            unit += 1;
+            sī unit < 5 { milli_units = ((t.lo * 1000) + (scales[unit]% / 2)) / scales[unit]%; }
+            nisī { milli_units = ((t.lo * 1000) + 500_000_000_000_000) / 1_000_000_000_000_000; }
+        }
+
+        tfs% = format_int(milli_units / 1000,);
+        callback_print_inner_print_fs(callback, tfs,);
+        frac_digits[0]% = (n8)((milli_units / 100) ? 10);
+        frac_digits[1]% = (n8)((milli_units / 10) ? 10);
+        frac_digits[2]% = (n8)(milli_units ? 10);
+        callback(".",);
+        callback(frac_digits,);
+        callback(" ",);
+        sī unit < 5
+        {
+            []n8 letter = "fpnum"[unit:];
+            letter.m = 1;
+            callback(letter,);
+        }
+        callback("s",);
+        #refer;
+    }
+
+    Tempus sec = tempus_div_s64(t, 1_000_000_000_000_000,);
+    Tempus rem = tempus_sub(t, tempus_mul_s64(sec, 1_000_000_000_000_000,),);
+    milli_units = ((rem.lo * 1000) + 500_000_000_000_000) / 1_000_000_000_000_000;
+    sī milli_units >= 1000 { milli_units -= 1000; sec = tempus_add(sec, Tempus.{ 1, 0, },); }
+
+    sī sec.hi == 0
+    {
+        tfs% = format_int(sec.lo,);
+        callback_print_inner_print_fs(callback, tfs,);
+    }
+    nisī
+    {
+        // Seconds can be up to 1.7*10^23: print in two base-10^18 chunks, low one zero-padded.
+        Tempus high_chunk = tempus_div_s64(sec, 1_000_000_000_000_000_000,);
+        Tempus low_chunk = tempus_sub(sec, tempus_mul_s64(high_chunk, 1_000_000_000_000_000_000,),);
+        tfs% = format_int(high_chunk.lo,);
+        callback_print_inner_print_fs(callback, tfs,);
+        []n8 low_digits = campō_adlocā<n8,>(18,);
+        n64 acc = low_chunk.lo;
+        n64 i = 18;
+        dum i { i -= 1; low_digits[i]% = (n8)(acc ? 10); acc /= 10; }
+        callback(low_digits,);
+    }
+    frac_digits[0]% = (n8)((milli_units / 100) ? 10);
+    frac_digits[1]% = (n8)((milli_units / 10) ? 10);
+    frac_digits[2]% = (n8)(milli_units ? 10);
+    callback(".",);
+    callback(frac_digits,);
+    callback(" s",);
+}

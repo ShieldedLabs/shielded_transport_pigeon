@@ -1,0 +1,299 @@
+// Queueing-delay response, regrowth class and acknowledged capacity of the
+// sender. Shielded Labs STP 5.0.0 congestion.rs delay_response / regrowth /
+// ack_capacity (MIT). All times are monotonic ns; zero means unset.
+//
+// The sender keeps M, a recent minimum RTT, and holds its flight to what the
+// rate sends in the delay bound B = 1.5 M + 25 ms plus ack pace. Short drain
+// probes keep M honest and classify the queue left once the sender's own share
+// has drained. A queue that stays belongs to a competitor: the sender changes
+// from the SOLO regime to COMPETE, drops the delay bound and follows an RFC 9438
+// Cubic window until a probe finds the path empty again.
+#invocā "fec/math.lbc"
+#invocā "fec/congestion.lbc"
+#vulgā prius STP_DELAY_BOUND_MIN_RTT_PCT = 150;
+#vulgā prius STP_DELAY_BOUND_SLACK_NS = 25000000;
+// Packets allowed in flight while a drain probe runs (the probe cap's floor).
+#vulgā prius STP_DELAY_DRAIN_FLIGHT = 4;
+// A probe holds the flight to this share of the delivered rate times the floor RTT.
+#vulgā prius STP_DELAY_DRAIN_SHARE_PCT = 50;
+// Time constant of the busy share (2 s), and the share below which no probe starts.
+#vulgā prius STP_DELAY_BUSY_TAU_NS = 2000000000;
+#vulgā prius STP_DELAY_DRAIN_SLACK_NS = 300000000;
+#vulgā prius STP_DELAY_SAMPLING_RTT_MAX_NS = 2500000000;
+#vulgā prius STP_DELAY_SAMPLING_SLACK_NS = 100000000;
+#vulgā prius STP_DELAY_PROBE_SAMPLES = 3;
+#vulgā prius STP_DELAY_PROBE_INTERVAL_MIN_NS = 8000000000;
+#vulgā prius STP_DELAY_PROBE_INTERVAL_MAX_NS = 24000000000;
+#vulgā prius STP_DELAY_MIN_RTT_FRESH_NS = 1000000;
+#vulgā prius STP_DELAY_STARTUP_STALE_MIN_NS = 8000000000;
+#vulgā prius STP_DELAY_PROBE_FOUND_PCT = 60;
+#vulgā prius STP_DELAY_PROBE_FLAT_PCT = 85;
+#vulgā prius STP_DELAY_OCCUPIED_BOUNDS = 2;
+#vulgā prius STP_DELAY_REGIME_CONFIRM_NS = 1000000000;
+#vulgā prius STP_DELAY_EARLY_PROBE_BOUNDS = 3;
+#vulgā prius STP_DELAY_EARLY_PROBE_MIN_NS = 2000000000;
+#vulgā prius STP_DELAY_ACK_STALL_MIN_NS = 250000000;
+#vulgā prius STP_DELAY_STARTUP_EXIT_MIN_NS = 100000000;
+#vulgā prius STP_DELAY_STARTUP_EXIT_ANCHOR_PCT = 125;
+#vulgā prius STP_DELAY_RISK_QUIET_RTTS = 32;
+#vulgā prius STP_DELAY_RISK_QUIET_HOLD_NS = 1000000000;
+#vulgā prius STP_DELAY_QWIN_MIN_NS = 50000000;
+// Rust 6.0.0 QCLAMP_MARGIN_NS: the queue clamp's threshold is at least this much
+// above the minimum RTT (radio uplinks hold packets tens of ms above it).
+#vulgā prius STP_DELAY_QCLAMP_MARGIN_NS = 75000000;
+// The window of the RTT floor: a sample stays in the floor for one to two windows.
+#vulgā prius STP_DELAY_FLOOR_AGE_NS = 300000000000;
+// Regime: 0 SOLO (the delay bound holds the flight), 1 COMPETE (Cubic window).
+#vulgā prius STP_DELAY_SOLO = 0;
+#vulgā prius STP_DELAY_COMPETE = 1;
+// Probe: 0 idle, 1 draining (flight held to probe_cap), 2 sampling.
+#vulgā prius STP_DELAY_PROBE_IDLE = 0;
+#vulgā prius STP_DELAY_PROBE_DRAINING = 1;
+#vulgā prius STP_DELAY_PROBE_SAMPLING = 2;
+// RFC 9438 Cubic constants C, beta and the Reno-friendly slope alpha.
+prōcēdūra stp_delay_cubic_c(-> f64;) { #refer 0.4; }
+prōcēdūra stp_delay_cubic_beta(-> f64;) { #refer 0.7; }
+prōcēdūra stp_delay_cubic_alpha(-> f64;) { #refer 0.53; }
+prōcēdūra stp_delay_busy_min(-> f64;) { #refer 0.25; }
+#vulgā plexus Stp_Delay_Response {
+    n64 min_rtt_ns; n64 fresh_ns;
+    n64 floor_rtt_ns; n64 floor_window_min_ns; n64 floor_ns;
+    n64 probe; n64 probe_pre_rtt_ns; n64 probe_drained_ns; n64 probe_deadline_ns; n64 probe_post_ns; n64 probe_samples; n64 probe_end_ns;
+    n64 interval_ns; n64 over_since_ns; n64 binding_ns; n64 last_loss_event_ns; n64 ack_pace_ns;
+    n64 flight_gated; n64 gate_pass_ns; n64 flight_gated_ns;
+    n64 busy; f64 busy_frac;
+    n64 probe_start_ns; n64 probe_cap;
+    n64 regime; n64 verdict_pending; n64 verdict_ns; n64 next_probe_ns; n64 compete_interval_ns;
+    n64 high_since_ns; n64 high_gated_ns;
+    f64 cubic_wmax; f64 cubic_k_s; n64 cubic_epoch_ns; n64 cubic_pass_ns;
+    n64 resync;
+    n64 qwin_start_ns; n64 qwin_min_ns; n64 qwin_prev_min_ns; n64 qwin_len_ns;
+    n64 queue_clamped; n64 drain_probes; n64 regime_switches;
+}
+// The part of the delay response a loss event changes (loss undo puts it back).
+#vulgā plexus Stp_Delay_Loss_State { n64 regime; n64 last_loss_event_ns; f64 cubic_wmax; f64 cubic_k_s; n64 cubic_epoch_ns; }
+#vulgā prōcēdūra stp_delay_init(@Stp_Delay_Response d;) {
+    d.min_rtt_ns%=0; d.fresh_ns%=0; d.floor_rtt_ns%=0; d.floor_window_min_ns%=0; d.floor_ns%=0;
+    d.probe%=0; d.probe_pre_rtt_ns%=0; d.probe_drained_ns%=0; d.probe_deadline_ns%=0; d.probe_post_ns%=0; d.probe_samples%=0; d.probe_end_ns%=0;
+    d.interval_ns%=0; d.over_since_ns%=0; d.binding_ns%=0; d.last_loss_event_ns%=0; d.ack_pace_ns%=0;
+    d.flight_gated%=0; d.gate_pass_ns%=0; d.flight_gated_ns%=0; d.busy%=0; d.busy_frac%=0.0; d.probe_start_ns%=0; d.probe_cap%=0;
+    d.regime%=0; d.verdict_pending%=0; d.verdict_ns%=0; d.next_probe_ns%=0; d.compete_interval_ns%=0; d.high_since_ns%=0; d.high_gated_ns%=0;
+    d.cubic_wmax%=0.0; d.cubic_k_s%=0.0; d.cubic_epoch_ns%=0; d.cubic_pass_ns%=0; d.resync%=0;
+    d.qwin_start_ns%=0; d.qwin_min_ns%=0; d.qwin_prev_min_ns%=0; d.qwin_len_ns%=0; d.queue_clamped%=0; d.drain_probes%=0; d.regime_switches%=0;
+}
+// The delay bound B in ns for a minimum RTT of min_rtt_ns.
+// Rust clamp_threshold_ns: max(B, M + 75 ms).
+#vulgā prōcēdūra stp_delay_clamp_threshold_ns(n64 min_rtt_ns; -> n64;) { #refer stp_math_max(stp_delay_bound_ns(min_rtt_ns,),stp_math_add(min_rtt_ns,STP_DELAY_QCLAMP_MARGIN_NS,),); }
+#vulgā prōcēdūra stp_delay_bound_ns(n64 min_rtt_ns; -> n64;) { #refer stp_math_add(stp_math_mul(min_rtt_ns,STP_DELAY_BOUND_MIN_RTT_PCT,)/100,STP_DELAY_BOUND_SLACK_NS,); }
+// Real cube root (f64::cbrt); 0 and non-positive inputs map to 0 like cbrt(0).
+prōcēdūra stp_delay_cbrt(f64 x; -> f64;) {
+    sī (x > 0.0) == 0 { sī x < 0.0 { #refer 0.0 - stp_delay_cbrt(0.0 - x,); } #refer x; }
+    f64 y = stp_math_exp(stp_math_ln(x,) / 3.0,);
+    // Two Newton steps bring the exp/ln estimate to cbrt's last bits.
+    y = y - (y * y * y - x) / (3.0 * y * y); y = y - (y * y * y - x) / (3.0 * y * y);
+    #refer y;
+}
+// RFC 9438 K in seconds for a window maximum of wmax packets.
+#vulgā prōcēdūra stp_delay_cubic_k(f64 wmax; -> f64;) { #refer stp_delay_cbrt(wmax * (1.0 - stp_delay_cubic_beta()) / stp_delay_cubic_c(),); }
+// RFC 9438 window in packets t_s seconds after the congestion event: the larger
+// of the Cubic curve C (t - K)^3 + Wmax and the line beta Wmax + alpha t / RTT.
+#vulgā prōcēdūra stp_delay_cubic_window(f64 t_s; f64 k_s; f64 wmax; f64 rtt_s; -> f64;) {
+    f64 d = t_s - k_s; f64 cubic = stp_delay_cubic_c() * d * d * d + wmax;
+    f64 reno = stp_delay_cubic_beta() * wmax + stp_delay_cubic_alpha() * t_s / rtt_s;
+    // f64::max: a NaN operand yields the other.
+    #refer stp_math_fmax(cubic, reno,);
+}
+// The RTT floor, at most min_rtt_ns; min_rtt_ns itself before a sample set a floor.
+#vulgā prōcēdūra stp_delay_floor_or(@Stp_Delay_Response d; n64 min_rtt_ns; -> n64;) { sī d.floor_rtt_ns%==0 { #refer min_rtt_ns; } #refer stp_math_min(d.floor_rtt_ns%,min_rtt_ns,); }
+// Every delay-corrected RTT sample. startup is whether startup is still active.
+#vulgā prōcēdūra stp_delay_sample(@Stp_Delay_Response d; n64 sample; n64 now; n64 startup;) {
+    sī sample==0 { #refer; }
+    sī d.floor_ns%==0 || stp_math_sub(now,d.floor_ns%,)>=STP_DELAY_FLOOR_AGE_NS {
+        // A new window: the floor is the previous window's minimum until a lower sample arrives.
+        sī d.floor_window_min_ns%==0 { d.floor_rtt_ns%=sample; } nisī { d.floor_rtt_ns%=stp_math_min(d.floor_window_min_ns%,sample,); }
+        d.floor_window_min_ns%=sample; d.floor_ns%=stp_math_max(now,1,);
+    } nisī { d.floor_window_min_ns%=stp_math_min(d.floor_window_min_ns%,sample,); d.floor_rtt_ns%=stp_math_min(d.floor_rtt_ns%,sample,); }
+    sī d.qwin_start_ns%==0 || stp_math_sub(now,d.qwin_start_ns%,)>=stp_math_max(d.qwin_len_ns%,STP_DELAY_QWIN_MIN_NS,) {
+        d.qwin_prev_min_ns%=d.qwin_min_ns%; d.qwin_min_ns%=sample; d.qwin_start_ns%=stp_math_max(now,1,);
+    } nisī { d.qwin_min_ns%=stp_math_min(d.qwin_min_ns%,sample,); }
+    sī d.interval_ns%==0 { d.interval_ns%=STP_DELAY_PROBE_INTERVAL_MIN_NS; d.fresh_ns%=now; }
+    sī d.probe%==STP_DELAY_PROBE_SAMPLING && stp_math_sub(now,sample,)>=d.probe_drained_ns% {
+        sī d.probe_samples%==0 { d.probe_post_ns%=sample; } nisī { d.probe_post_ns%=stp_math_min(d.probe_post_ns%,sample,); }
+        d.probe_samples%+=1;
+        sī d.probe_samples%>=STP_DELAY_PROBE_SAMPLES { stp_delay_finish_probe(d,now,1,); }
+        #refer;
+    }
+    // Startup ends once the smoothed RTT stays above B. An M from before a long
+    // quiet time does not describe the path startup is about to probe; staleness
+    // is judged by fresh_ns, not by the age of the last sample.
+    sī startup && sample>d.min_rtt_ns% && stp_math_sub(now,d.fresh_ns%,)>=STP_DELAY_STARTUP_STALE_MIN_NS { d.min_rtt_ns%=sample; d.fresh_ns%=now; #refer; }
+    sī d.min_rtt_ns%==0 || sample<=d.min_rtt_ns% { d.min_rtt_ns%=sample; d.fresh_ns%=now; }
+    aliter sī sample<=d.min_rtt_ns%+STP_DELAY_MIN_RTT_FRESH_NS { d.fresh_ns%=now; }
+}
+prōcēdūra stp_delay_probe_due_inner(@Stp_Delay_Response d; n64 now; n64 rtt_ns; n64 ack_pace_ns; n64 steady; -> n1;) {
+    n1 scheduled = d.next_probe_ns%!=0 && now>=d.next_probe_ns%;
+    sī d.regime%==STP_DELAY_COMPETE { d.high_since_ns%=0; #refer scheduled; }
+    n64 bound=stp_delay_bound_ns(stp_delay_floor_or(d,d.min_rtt_ns%,),);
+    // The ack-pace term is capped at B: at a starved rate ack pace is the packet interval.
+    sī steady==0 || rtt_ns<=stp_math_mul(stp_math_add(bound,stp_math_min(ack_pace_ns,bound,),),STP_DELAY_EARLY_PROBE_BOUNDS,) { d.high_since_ns%=0; }
+    aliter sī d.high_since_ns%==0 { d.high_since_ns%=stp_math_max(now,1,); d.high_gated_ns%=d.flight_gated_ns%; }
+    nisī {
+        n64 held=stp_math_sub(now,d.high_since_ns%,);
+        sī held>=stp_math_max(stp_math_mul(rtt_ns,4,),STP_DELAY_EARLY_PROBE_MIN_NS,) {
+            n64 gated=stp_math_sub(d.flight_gated_ns%,d.high_gated_ns%,);
+            // Either way the window starts over (after the probe, when one starts).
+            d.high_since_ns%=stp_math_max(now,1,); d.high_gated_ns%=d.flight_gated_ns%;
+            sī gated>=held/2 { #refer 1; }
+        }
+    }
+    n64 since=stp_math_max(d.fresh_ns%,d.probe_end_ns%,);
+    #refer scheduled || (since!=0 && stp_math_sub(now,since,)>=d.interval_ns%);
+}
+// An application-limited sender is held by neither the bound nor the Cubic
+// rate: the probe waits until it is busy.
+prōcēdūra stp_delay_probe_due(@Stp_Delay_Response d; n64 now; n64 rtt_ns; n64 ack_pace_ns; n64 steady; -> n1;) {
+    n1 due=stp_delay_probe_due_inner(d,now,rtt_ns,ack_pace_ns,steady,);
+    #refer due && d.busy_frac%>=stp_delay_busy_min();
+}
+// Once per send pass with a known M: runs the probe phases.
+#vulgā prōcēdūra stp_delay_probe_pass(@Stp_Delay_Response d; n64 now; n64 rtt_ns; n64 ack_pace_ns; n64 steady; n64 outage; n64 in_flight; n64 cap;) {
+    sī d.probe%==STP_DELAY_PROBE_IDLE {
+        sī stp_delay_probe_due(d,now,rtt_ns,ack_pace_ns,steady,) && outage==0 {
+            d.probe%=STP_DELAY_PROBE_DRAINING; d.probe_start_ns%=now; d.probe_cap%=cap; d.probe_pre_rtt_ns%=rtt_ns; d.probe_samples%=0;
+            d.probe_deadline_ns%=now+2*rtt_ns+STP_DELAY_DRAIN_SLACK_NS;
+        }
+    } aliter sī d.probe%==STP_DELAY_PROBE_DRAINING {
+        sī in_flight<=d.probe_cap% || now>=d.probe_deadline_ns% {
+            d.probe%=STP_DELAY_PROBE_SAMPLING; d.probe_drained_ns%=now;
+            d.probe_deadline_ns%=now+stp_math_min(rtt_ns,STP_DELAY_SAMPLING_RTT_MAX_NS,)*3/2+STP_DELAY_SAMPLING_SLACK_NS;
+        }
+    } nisī {
+        sī now>=d.probe_deadline_ns% || outage { stp_delay_finish_probe(d,now,(n64)(now>=d.probe_deadline_ns% && outage==0 && d.probe_samples%>0),); }
+    }
+}
+// A probe ends: classify the post-drain minimum against the bound B of the M the
+// probe started with, move M by the regime's rule and count verdicts toward a
+// regime change. EMPTY at or below B, OCCUPIED above 2 x (B + ack pace) of the
+// floor, otherwise undecided. sampled==0: no post-drain sample, no verdict.
+prōcēdūra stp_delay_finish_probe(@Stp_Delay_Response d; n64 now; n64 sampled;) {
+    n64 post=d.probe_post_ns%; n64 pre=d.probe_pre_rtt_ns%; n64 old=d.min_rtt_ns%;
+    n64 bound=stp_delay_bound_ns(old,);
+    n1 empty=sampled && post<=bound;
+    n64 floor_bound=stp_delay_bound_ns(stp_delay_floor_or(d,old,),);
+    n1 occupied=sampled && post>stp_math_mul(stp_math_add(floor_bound,stp_math_min(d.ack_pace_ns%,floor_bound,),),STP_DELAY_OCCUPIED_BOUNDS,);
+    n64 was=d.regime%;
+    d.probe%=STP_DELAY_PROBE_IDLE; d.probe_end_ns%=now; d.probe_samples%=0; d.high_since_ns%=0; d.drain_probes%+=1;
+    // The other regime needs two verdicts for it in a row, the second at least
+    // REGIME_CONFIRM_NS after the first.
+    n1 toward=occupied; sī was==STP_DELAY_COMPETE { toward=empty; }
+    n1 confirmed=toward && d.verdict_pending% && stp_math_sub(now,d.verdict_ns%,)>=STP_DELAY_REGIME_CONFIRM_NS;
+    sī was==STP_DELAY_COMPETE {
+        // M may fall, never rise.
+        sī sampled && post<old { d.min_rtt_ns%=post; d.fresh_ns%=now; }
+    } nisī {
+        n1 found=sampled && stp_math_mul(post,100,)<stp_math_mul(pre,STP_DELAY_PROBE_FOUND_PCT,);
+        sī found { d.interval_ns%=STP_DELAY_PROBE_INTERVAL_MIN_NS; } nisī { d.interval_ns%=stp_math_min(d.interval_ns%*2,STP_DELAY_PROBE_INTERVAL_MAX_NS,); }
+        sī empty { d.min_rtt_ns%=post; d.fresh_ns%=now; }
+        aliter sī occupied==0 && sampled && stp_math_mul(post,100,)>=stp_math_mul(pre,STP_DELAY_PROBE_FLAT_PCT,) {
+            // The drain barely lowered the RTT: the path delay itself rose above B.
+            d.min_rtt_ns%=post; d.fresh_ns%=now; d.interval_ns%=STP_DELAY_PROBE_INTERVAL_MIN_NS;
+        }
+    }
+    sī confirmed {
+        d.verdict_pending%=0; d.regime_switches%+=1;
+        sī was==STP_DELAY_COMPETE {
+            d.regime%=STP_DELAY_SOLO; d.next_probe_ns%=0; d.resync%=1; d.interval_ns%=STP_DELAY_PROBE_INTERVAL_MIN_NS; d.fresh_ns%=now; d.over_since_ns%=0;
+        } nisī {
+            d.regime%=STP_DELAY_COMPETE; d.resync%=0; d.cubic_epoch_ns%=0; d.compete_interval_ns%=STP_DELAY_PROBE_INTERVAL_MIN_NS; d.next_probe_ns%=now+STP_DELAY_PROBE_INTERVAL_MIN_NS;
+        }
+    } aliter sī toward {
+        sī d.verdict_pending%==0 { d.verdict_pending%=1; d.verdict_ns%=now; }
+        d.next_probe_ns%=stp_math_max(stp_math_add(d.verdict_ns%,STP_DELAY_REGIME_CONFIRM_NS,),now,);
+    } nisī {
+        d.verdict_pending%=0; d.next_probe_ns%=0;
+        sī was==STP_DELAY_COMPETE {
+            d.compete_interval_ns%=stp_math_max(stp_math_min(d.compete_interval_ns%*2,STP_DELAY_PROBE_INTERVAL_MAX_NS,),STP_DELAY_PROBE_INTERVAL_MIN_NS,);
+            d.next_probe_ns%=now+d.compete_interval_ns%;
+        }
+    }
+}
+#vulgā prōcēdūra stp_delay_loss_event(@Stp_Delay_Response d; n64 now;) { d.last_loss_event_ns%=now; }
+// What a loss event changes here (loss_event, compete_event), kept to undo the event.
+#vulgā prōcēdūra stp_delay_loss_state(@Stp_Delay_Response d; @Stp_Delay_Loss_State out;) {
+    out.regime%=d.regime%; out.last_loss_event_ns%=d.last_loss_event_ns%; out.cubic_wmax%=d.cubic_wmax%; out.cubic_k_s%=d.cubic_k_s%; out.cubic_epoch_ns%=d.cubic_epoch_ns%;
+}
+// Puts back the state from before the loss event at event_ns. 0, and nothing
+// changed, if the regime changed since.
+#vulgā prōcēdūra stp_delay_undo_loss_event(@Stp_Delay_Response d; @Stp_Delay_Loss_State saved; n64 event_ns; n64 now; -> n1;) {
+    sī d.regime%!=saved.regime% { #refer 0; }
+    d.last_loss_event_ns%=saved.last_loss_event_ns%;
+    sī saved.regime%==STP_DELAY_COMPETE {
+        // The Cubic window resumes where it stood at the event: the time spent cut does not grow it.
+        d.cubic_wmax%=saved.cubic_wmax%; d.cubic_k_s%=saved.cubic_k_s%;
+        sī saved.cubic_epoch_ns%==0 { d.cubic_epoch_ns%=0; }
+        nisī { d.cubic_epoch_ns%=stp_math_max(stp_math_min(stp_math_add(saved.cubic_epoch_ns%,stp_math_sub(now,event_ns,),),now,),1,); }
+        d.cubic_pass_ns%=now;
+    }
+    #refer 1;
+}
+// End of a send pass: whether data is left waiting on the flight limit / at all.
+#vulgā prōcēdūra stp_delay_pass_end(@Stp_Delay_Response d; n64 flight_gated; n64 busy;) { d.flight_gated%=flight_gated; d.busy%=busy; }
+// A TU change: the Cubic window maximum is in packets and follows the rate's conversion.
+#vulgā prōcēdūra stp_delay_rescale(@Stp_Delay_Response d; n64 old_charge; n64 charge;) { d.cubic_wmax%=d.cubic_wmax%*((f64)old_charge/(f64)charge); }
+// The regime survives an outage, but verdicts from before it do not count and
+// COMPETE restarts its Cubic window from the resume rate at the next send pass.
+#vulgā prōcēdūra stp_delay_resume_outage(@Stp_Delay_Response d; n64 now;) {
+    d.cubic_epoch_ns%=0; d.verdict_pending%=0; d.high_since_ns%=0;
+    sī d.regime%==STP_DELAY_COMPETE { d.next_probe_ns%=stp_math_max(d.next_probe_ns%,now+STP_DELAY_REGIME_CONFIRM_NS,); } nisī { d.next_probe_ns%=0; }
+}
+// Regrowth class of the last congestion event (STP 5.0.0 regrowth): 0 loss
+// (also before the first event), 1 CE marks. It sets the least slope of the
+// rate curve after the event, in micro-packets per second per second.
+#vulgā prius STP_REGROWTH_LOSS = 0;
+#vulgā prius STP_REGROWTH_MARKED = 1;
+// The slope itself is fec/congestion.lbc stp_cc_regrowth_uppsps.
+// Rate at which data packets were acknowledged, in buckets of 1 s of
+// data-active time; the capacity is the highest rate of the last 8 closed
+// buckets (STP 5.0.0 ack_capacity; Rust congestion.rs AckCapacity). The bucket
+// clock runs only while the sender is data-active: time it is not belongs to
+// no bucket, so idle time does not lower the capacity.
+#vulgā prius STP_ACK_CAPACITY_BUCKET_NS = 1000000000;
+#vulgā prius STP_ACK_CAPACITY_BUCKETS = 8;
+// bucket_active_ns: data-active time the open bucket has run; clock_ns: last
+// clock reading, 0 before the first ACK; running: data-active at that reading.
+#vulgā plexus Stp_Ack_Capacity { [8]n64 rates_upps; n64 closed; n64 bucket_active_ns; n64 bucket_packets; n64 clock_ns; n64 running; }
+#vulgā prōcēdūra stp_ack_capacity_init(@Stp_Ack_Capacity a;) {
+    dum n64 i = 0; i < STP_ACK_CAPACITY_BUCKETS { a.rates_upps[i]% = 0; i += 1; }
+    a.closed% = 0; a.bucket_active_ns% = 0; a.bucket_packets% = 0; a.clock_ns% = 0; a.running% = 0;
+}
+prōcēdūra stp_ack_capacity_advance(@Stp_Ack_Capacity a; n64 now;) {
+    sī a.clock_ns% == 0 { #refer; }
+    sī a.running% { a.bucket_active_ns% = stp_math_add(a.bucket_active_ns%, stp_math_sub(now, a.clock_ns%,),); }
+    a.clock_ns% = stp_math_max(a.clock_ns%, now,);
+}
+// The sender is (active != 0) or is not data-active from now on.
+#vulgā prōcēdūra stp_ack_capacity_data_active(@Stp_Ack_Capacity a; n64 now; n64 active;) {
+    stp_ack_capacity_advance(a, now,); a.running% = (n64)(active != 0);
+}
+// An ACK newly acknowledged packets data packets. A bucket closes at the first
+// ACK by which it has run a bucket of data-active time, with the rate over it.
+#vulgā prōcēdūra stp_ack_capacity_acknowledged(@Stp_Ack_Capacity a; n64 now; n64 packets;) {
+    sī a.clock_ns% == 0 { a.clock_ns% = stp_math_max(now, 1,); }
+    stp_ack_capacity_advance(a, now,);
+    a.bucket_packets% = stp_math_add(a.bucket_packets%, packets,);
+    n64 span = a.bucket_active_ns%;
+    sī span >= STP_ACK_CAPACITY_BUCKET_NS {
+        a.rates_upps[a.closed% ? STP_ACK_CAPACITY_BUCKETS]% = stp_cc_rate_mul_div(a.bucket_packets%, 1000000000000000, span,);
+        a.closed% += 1; a.bucket_packets% = 0; a.bucket_active_ns% = 0;
+    }
+}
+// The highest rate of the last buckets; 0 before any was measured.
+#vulgā prōcēdūra stp_ack_capacity_upps(@Stp_Ack_Capacity a; -> n64;) {
+    n64 best = 0; dum n64 i = 0; i < STP_ACK_CAPACITY_BUCKETS { best = stp_math_max(best, a.rates_upps[i]%,); i += 1; }
+    #refer best;
+}
+// The packet size changed: rates are in packets of the current size.
+#vulgā prōcēdūra stp_ack_capacity_rescale(@Stp_Ack_Capacity a; n64 old_charge; n64 charge;) {
+    dum n64 i = 0; i < STP_ACK_CAPACITY_BUCKETS { a.rates_upps[i]% = stp_cc_rate_mul_div(a.rates_upps[i]%, old_charge, charge,); i += 1; }
+    a.bucket_packets% = stp_cc_rate_mul_div(a.bucket_packets%, old_charge, charge,);
+}

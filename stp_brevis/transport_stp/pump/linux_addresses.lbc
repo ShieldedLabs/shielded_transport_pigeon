@@ -1,0 +1,186 @@
+// Linux public SockHandle/address helpers. Direct rtnetlink enumeration replaces
+// libc getifaddrs; RTM_GETADDR order is the order Linux getifaddrs uses for IPv6.
+// No external packets are sent: route probes use UDP connect+getsockname only.
+#invocā "linux_sockets.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#vulgā Stp_Udp_Packet;
+#vulgā prōcēdūra stp_addr_read32(@n8 p; -> n64;) { #refer (n64)((@n32)p)%; }
+#vulgā prōcēdūra stp_addr_write32(@n8 p; n64 x;) { ((@n32)p)% = (n32)x; }
+#vulgā prōcēdūra stp_addr_zero_range(@n8 ip; n64 start; n64 length; -> n1;)
+{ dum n64 i = start; i < start + length { sī (ip + (@n8)i)% { #refer 0; } i += 1; } #refer 1; }
+#vulgā prōcēdūra stp_addr_loopback(@n8 ip; -> n1;)
+{ #refer stp_addr_zero_range(ip, 0, 15,) && (ip + (@n8)15)% == 1; }
+#vulgā prōcēdūra stp_addr_linklocal(@n8 ip; -> n1;)
+{ #refer ip% == 254 && ((ip + (@n8)1)% & 192) == 128; }
+// Same first-usable heuristic as native_sockets.rs: count every IPv6 address;
+// skip loopback/multicast/link-local/suffix-zero; a first usable address directly
+// after the sole leading loopback means correctly configured => no override.
+// Startup may wait for a complete dump. Pump observations never wait for socket
+// readiness and never retry EINTR; an unfinished snapshot is retried next call.
+prōcēdūra stp_addr_dump_first_mode(@n8 out; n1 wait; -> s64;)
+{
+   n64 kind=0x80003; n64 timeout=1000; n64 nonblocking=0;
+   sī wait==0 { kind|=0x800; timeout=0; nonblocking=64; }
+   s64 fd = stp_linux_call(41, 16, kind, 0, 0, 0, 0,); sī fd < 0 { #refer fd; }
+   []n64 request = campō_adlocā<n64,>(3,); []n64 dst = campō_adlocā<n64,>(2,);
+   memoriam_statue([]n8.{.i=(@n8)request.i;.m=24;},0,); memoriam_statue([]n8.{.i=(@n8)dst.i;.m=16;},0,);
+   // nlmsghdr {len=24,type=RTM_GETADDR=22,flags=REQUEST|DUMP,seq=1,pid=0}
+   request[0]% = 24 | ((n64)22 << 32) | ((n64)0x301 << 48);
+   request[1]% = 1; request[2]% = 10; dst[0]% = 16;
+   s64 sent = stp_linux_call(44, (n64)fd, (n64)request.i, 24, nonblocking, (n64)dst.i, 12,);
+   sī sent < 0 { stp_linux_close(fd,); #refer sent; }
+   []n64 words = campō_adlocā<n64,>(8192,); @n8 bytes = (@n8)words.i;
+   @n64 pollfd = campō_adlocā<n64,>(1,).i;
+   @n32 peer_length = campō_adlocā<n32,>(1,).i;
+   n64 index = 0; n1 first_loopback = 0; s64 selected = 2; n1 interrupted = 0;
+   dum 1 {
+      pollfd% = ((n64)fd & 0xffff_ffff) | ((n64)1 << 32);
+      s64 ready = stp_linux_call(7, (n64)pollfd, 1, timeout, 0, 0, 0,);
+      sī ready == -4 && wait==0 { stp_linux_close(fd,); #refer ready; }
+      sī ready != -4 {
+         sī ready <= 0 { stp_linux_close(fd,); sī ready == 0 { sī wait==0 { #refer -11; } #refer -110; } #refer ready; }
+         peer_length% = 12;
+         s64 received = stp_linux_call(45, (n64)fd, (n64)bytes, 65536, 32 | nonblocking, (n64)dst.i, (n64)peer_length,);
+         sī received == -4 && wait==0 { stp_linux_close(fd,); #refer received; }
+         sī received != -4 {
+            sī received <= 0 || received > 65536 { stp_linux_close(fd,); sī received >= 0 { #refer -90; } #refer received; }
+            // Only kernel-origin replies, never user-injected netlink datagrams.
+            sī peer_length% < 12 || stp_addr_read32((@n8)dst.i + (@n8)4,) != 0 { stp_linux_close(fd,); #refer -71; }
+            n64 pos = 0;
+            dum pos + 16 <= (n64)received {
+               @n8 msg = bytes + (@n8)pos; n64 length = stp_addr_read32(msg,);
+               sī length < 16 || length > (n64)received - pos { stp_linux_close(fd,); #refer -71; }
+               n64 kind = (n64)(msg + (@n8)4)% | ((n64)(msg + (@n8)5)% << 8);
+               n64 flags = (n64)(msg + (@n8)6)% | ((n64)(msg + (@n8)7)% << 8);
+               sī stp_addr_read32(msg + (@n8)8,) == 1 {
+                  sī flags & 16 { interrupted = 1; }
+                  sī kind == 3 {
+                     stp_linux_close(fd,); sī interrupted { #refer -4; }
+                     sī length >= 20 { s64 error = (s64)(s32)stp_addr_read32(msg + (@n8)16,); sī error < 0 { #refer error; } }
+                     sī selected == 2 { #refer 0; } #refer selected;
+                  }
+                  sī kind == 2 && length >= 20 {
+                     s64 error = (s64)(s32)stp_addr_read32(msg + (@n8)16,);
+                     sī error < 0 { stp_linux_close(fd,); #refer error; }
+                  }
+                  sī kind == 4 { stp_linux_close(fd,); #refer -105; }
+                  sī kind == 20 && length >= 24 && (msg + (@n8)16)% == 10 && selected == 2 {
+                     @n8 address = 0; @n8 local = 0; n64 at = 24;
+                     dum at + 4 <= length {
+                        @n8 attr = msg + (@n8)at;
+                        n64 size = (n64)attr% | ((n64)(attr + (@n8)1)% << 8);
+                        n64 attr_kind = (n64)(attr + (@n8)2)% | ((n64)(attr + (@n8)3)% << 8);
+                        sī size < 4 || size > length - at { stp_linux_close(fd,); #refer -71; }
+                        sī size >= 20 && attr_kind == 1 { address = attr + (@n8)4; }
+                        sī size >= 20 && attr_kind == 2 { local = attr + (@n8)4; }
+                        at += (size + 3) & 0xffff_ffff_ffff_fffc;
+                     }
+                     sī local != 0 { address = local; }
+                     sī address != 0 {
+                        index += 1;
+                        sī stp_addr_loopback(address,) { sī index == 1 { first_loopback = 1; } }
+                        aliter sī address% != 255 && stp_addr_linklocal(address,) == 0 && stp_addr_zero_range(address, 8, 8,) == 0 {
+                           selected = 1; sī index == 2 && first_loopback { selected = 0; }
+                           memoriam_duplicā([]n8.{out,16,}, []n8.{address,16,},);
+                        }
+                     }
+                  }
+               }
+               pos += (length + 3) & 0xffff_ffff_ffff_fffc;
+            }
+         }
+      }
+   }
+   stp_linux_close(fd,); #refer -5;
+}
+#vulgā prōcēdūra stp_udp_first_usable_ipv6(@n8 out; -> s64;)
+{
+   // A changed address dump is retried, never used as a partial snapshot.
+   s64 result = -4; dum result == -4 { result = stp_addr_dump_first_mode(out,1,); } #refer result;
+}
+#vulgā plexus Stp_Udp_Socket { s64 fd; [16]n8 known_good_ip; n1 has_known_good; n1 auto_source; }
+// Null bind_ip explicitly requests the upstream wildcard+auto-interface behavior.
+// A non-null bind_ip always suppresses that heuristic, including explicit ::.
+#vulgā prōcēdūra stp_udp_socket_open(@Stp_Udp_Socket s; @n8 bind_ip; n64 port; -> s64;)
+{
+   s.fd% = -1; s.has_known_good% = 0; s.auto_source%=bind_ip==0; memoriam_statue([]n8.{.i=s.known_good_ip[0];.m=16;},0,);
+   []n8 any = campō_adlocā<n8,>(16,); memoriam_statue([]n8.{.i=any.i;.m=16;},0,);
+   sī bind_ip == 0 {
+      s64 found = stp_udp_first_usable_ipv6(s.known_good_ip[0],);
+      sī found < 0 { #refer found; } s.has_known_good% = found == 1; bind_ip = any.i;
+   }
+   s.fd% = stp_udp_open(bind_ip, port,); #refer s.fd%;
+}
+#vulgā prōcēdūra stp_udp_socket_send(@Stp_Udp_Socket s; @Stp_Udp_Packet p; -> s64;)
+{
+   p.source_override% = s.has_known_good%;
+   sī s.has_known_good% {
+      memoriam_duplicā([]n8.{p.local_ip[0],16,}, []n8.{s.known_good_ip[0],16,},); p.interface_index% = 0;
+   }
+   #refer stp_udp_send(s.fd%,p,);
+}
+#vulgā prōcēdūra stp_udp_socket_recv(@Stp_Udp_Socket s; @Stp_Udp_Packet p; -> s64;)
+{ #refer stp_udp_recv(s.fd%,p,); }
+#vulgā prōcēdūra stp_udp_socket_close(@Stp_Udp_Socket s;)
+{ sī s.fd% >= 0 { stp_linux_close(s.fd%,); s.fd% = -1; } }
+// Probe a caller-selected destination without sending a datagram. IPv4 uses
+// AF_INET exactly as upstream, and result is normalised to mapped IPv6.
+#vulgā prōcēdūra stp_udp_probe_source(@n8 target; n64 port; @Stp_Udp_Packet result; -> s64;)
+{
+   n1 v4 = stp_udp_is_v4(target,); n64 family = 10; n64 addr_length = 28; sī v4 { family = 2; addr_length = 16; }
+   s64 fd = stp_linux_call(41, family, 2, 17, 0, 0, 0,); sī fd < 0 { #refer fd; }
+   []n64 addr_words = campō_adlocā<n64,>(16,); @n8 addr = (@n8)addr_words.i;
+   stp_udp_sockaddr(addr,target,port,0,);
+   sī v4 {
+      memoriam_statue([]n8.{.i=addr;.m=16;},0,); addr% = 2;
+      (addr + (@n8)2)% = (n8)(port >> 8); (addr + (@n8)3)% = (n8)port;
+      memoriam_duplicā([]n8.{addr + (@n8)4,4,}, []n8.{target + (@n8)12,4,},);
+   }
+   s64 status = stp_linux_call(42,(n64)fd,(n64)addr,addr_length,0,0,0,);
+   @n32 local_length = campō_adlocā<n32,>(1,).i; local_length% = 128;
+   sī status >= 0 { status = stp_linux_call(51,(n64)fd,(n64)addr,(n64)local_length,0,0,0,); }
+   stp_linux_close(fd,); sī status < 0 { #refer status; }
+   result.port% = (n64)(addr + (@n8)2)% * 256 + (n64)(addr + (@n8)3)%;
+   sī v4 {
+      memoriam_statue([]n8.{.i=result.ip[0];.m=16;},0,); result.ip[10]% = 255; result.ip[11]% = 255;
+      memoriam_duplicā([]n8.{result.ip[12],4,}, []n8.{addr + (@n8)4,4,},);
+   } nisī { memoriam_duplicā([]n8.{result.ip[0],16,}, []n8.{addr + (@n8)8,16,},); }
+   #refer 0;
+}
+// Return true only for the same usable-address predicates as pinned upstream.
+#vulgā prōcēdūra stp_udp_usable_probed(@n8 ip; n1 v4; -> n1;)
+{
+   sī stp_addr_zero_range(ip,0,16,) || stp_addr_loopback(ip,) || stp_addr_linklocal(ip,) { #refer 0; }
+   sī v4 == 0 && (ip% == 255 || stp_addr_zero_range(ip,8,8,)) { #refer 0; } #refer 1;
+}
+// Fresh route observations. Every failure, including resource refusal, is
+// absence, never an endpoint error. Do not reuse the startup fallback as a probe.
+#vulgā prōcēdūra stp_udp_probe_source_addresses(@Stp_Udp_Socket s; @Stp_Udp_Packet v4; @Stp_Udp_Packet v6; -> s64;)
+{
+   []n8 target=campō_adlocā<n8,>(16,); memoriam_statue([]n8.{.i=target.i;.m=16;},0,);
+   target[10]%=255; target[11]%=255; dum n64 i=12; i<16 { target[i]%=1; i+=1; }
+   n64 found=0;
+   sī stp_udp_probe_source(target.i,53,v4,)==0 && stp_udp_usable_probed(v4.ip[0],1,) { found|=1; }
+   memoriam_statue([]n8.{.i=target.i;.m=16;},0,); target[0]%=0x26; target[1]%=6; target[2]%=0x47; target[4]%=0x47; target[14]%=0x11; target[15]%=0x11;
+   sī stp_udp_probe_source(target.i,53,v6,)==0 && stp_udp_usable_probed(v6.ip[0],0,) { found|=2; }
+   #refer (s64)found;
+}
+// Observe the exact refreshed wildcard send-source selection, including when
+// no route exists. Incomplete/failed nonblocking dumps are unknown: retain the
+// last completed send policy, never publish partial bytes or fall back to a
+// different route merely because the dump is not ready. Retry next public call.
+#vulgā prōcēdūra stp_udp_refresh_sources(@Stp_Udp_Socket s; @Stp_Udp_Packet v4; @Stp_Udp_Packet v6; -> n64;)
+{
+   n64 found=(n64)stp_udp_probe_source_addresses(s,v4,v6,);
+   sī s.auto_source% {
+      []n8 address=campō_adlocā<n8,>(16,); s64 result=stp_addr_dump_first_mode(address.i,0,);
+      sī result>=0 {
+         s.has_known_good%=result==1;
+         sī result==1 { memoriam_duplicā([]n8.{s.known_good_ip[0],16,},address,); }
+      }
+   } nisī { s.has_known_good%=0; }
+   sī s.has_known_good% {
+      memoriam_duplicā([]n8.{v6.ip[0],16,},[]n8.{s.known_good_ip[0],16,},); found|=2;
+   }
+   #refer found;
+}

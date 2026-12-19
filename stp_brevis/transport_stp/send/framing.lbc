@@ -1,0 +1,64 @@
+// STP wire6 sender: exact write_fragment and MessageLayout arithmetic.
+#invocā "../wire.lbc"
+#vulgā plexus Stp_Send_Frame {
+   n64 kind; n64 id; n64 offset; n64 block_id; n64 unit_len; n64 block_bytes;
+   n64 root; n64 total; n64 unit_offset; @n8 data; n64 len;
+}
+// Transactional: validate extents before writes. Buffers must not overlap.
+#vulgā prōcēdūra stp_send_frame_write(@Stp_Send_Frame f; @n8 out; n64 capacity; @n64 written; -> n1;)
+{
+   n64 header = 3; n64 kind = f.kind%;
+   sī kind == 2 || kind == 3 { header = 15; }
+   sī kind == 4 || kind == 5 { header = 21; }
+   sī kind == 6 { header = 37; }
+   sī kind < 1 || kind > 6 || f.len% > 65535 - header + 3 || header > capacity || f.len% > capacity - header { #refer 0; }
+   sī (kind == 2 || kind == 3) && f.offset% > 0xffff_ffff { #refer 0; }
+   sī kind >= 4 && (f.block_id% > 0xffff_ffff || f.unit_len% > 0xffff_ffff || f.block_bytes% > 65535) { #refer 0; }
+   sī kind == 6 && (f.total% > 0xffff_ffff || f.unit_offset% > 0xffff_ffff) { #refer 0; }
+   out% = (n8)kind; stp_store_le(out + (@n8)1, 2, header - 3 + f.len%,);
+   sī header >= 15 { stp_store_le(out + (@n8)3, 8, f.id%,); }
+   sī kind == 2 || kind == 3 { stp_store_le(out + (@n8)11, 4, f.offset%,); }
+   sī kind >= 4 {
+      stp_store_le(out + (@n8)11, 4, f.block_id%,); stp_store_le(out + (@n8)15, 4, f.unit_len%,);
+      stp_store_le(out + (@n8)19, 2, f.block_bytes%,);
+   }
+   sī kind == 6 {
+      stp_store_le(out + (@n8)21, 8, f.root%,); stp_store_le(out + (@n8)29, 4, f.total%,); stp_store_le(out + (@n8)33, 4, f.unit_offset%,);
+   }
+   stp_copy(out + (@n8)header, f.data%, f.len%,); written% = header + f.len%; #refer 1;
+}
+#vulgā plexus Stp_Send_Layout { n64 len; n64 width; n64 k; n64 groups; }
+#vulgā prōcēdūra stp_send_layout(@Stp_Send_Layout l; n64 len; n64 width; -> n1;)
+{
+   sī width == 0 || width > 65535 || len > 0xffff_ffff { #refer 0; }
+   n64 k = (len + width - 1) / width; sī k < 2 { #refer 0; }
+   l.len% = len; l.width% = width; l.k% = k; l.groups% = 1;
+   sī k > 64000 { l.groups% = (k + 63999) / 64000; }
+   #refer 1;
+}
+#vulgā prōcēdūra stp_send_group_start(@Stp_Send_Layout l; n64 group; -> n64;)
+{ n64 extra = (l.k% - (l.k% / l.groups%) * l.groups%); n64 add = group; sī add > extra { add = extra; } #refer group * (l.k% / l.groups%) + add; }
+#vulgā prōcēdūra stp_send_group_k(@Stp_Send_Layout l; n64 group; -> n64;)
+{ n64 k = l.k% / l.groups%; sī group < (l.k% - (l.k% / l.groups%) * l.groups%) { k += 1; } #refer k; }
+#vulgā prōcēdūra stp_send_wire_id(@Stp_Send_Layout l; n64 sent; -> n64;)
+{
+   sī sent >= l.k% || l.groups% == 1 { #refer sent; }
+   n64 base = l.k% / l.groups%; n64 rows = base * l.groups%;
+   n64 group = (sent - (sent / l.groups%) * l.groups%); n64 row = sent / l.groups%;
+   sī sent >= rows { group = sent - rows; row = base; }
+   #refer stp_send_group_start(l, group,) + row;
+}
+#vulgā prōcēdūra stp_send_round_plan(@Stp_Send_Layout l; n64 n; -> n64;)
+{ sī n <= l.k% { #refer l.k%; } #refer l.k% + ((n - l.k% + l.groups% - 1) / l.groups%) * l.groups%; }
+#vulgā prōcēdūra stp_send_unit_len(n64 remaining; n64 cap; n64 min_unit; -> n64;)
+{
+   sī remaining == 0 { #refer 0; } sī cap == 0 { cap = 1; }
+   n64 count = (remaining + cap - 1) / cap; n64 limit = remaining / min_unit;
+   sī count > limit { count = limit; } sī count == 0 { count = 1; }
+   #refer remaining / count + (n64)((remaining - (remaining / count) * count) != 0);
+}
+#vulgā plexus Stp_Send_Ids { n64 next; n64 live; }
+#vulgā prōcēdūra stp_send_id_acquire(@Stp_Send_Ids ids; @n64 id; -> n1;)
+{ sī ids.live% >= 1024 || ids.next% == 0xffff_ffff_ffff_ffff { #refer 0; } id% = ids.next%; ids.next% += 1; ids.live% += 1; #refer 1; }
+#vulgā prōcēdūra stp_send_id_release(@Stp_Send_Ids ids; -> n1;)
+{ sī ids.live% == 0 { #refer 0; } ids.live% -= 1; #refer 1; }

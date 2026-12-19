@@ -1,0 +1,127 @@
+// api_rust_interop: the public STP API (Linux) against the Rust reference peer
+// (rust_peer/brevis_peer.rs: cargo build --release in rust_peer/, which depends on ../stp_rust).
+// Same keys and message pattern as the Rust side.
+//   api_rust_interop s MYPORT COUNT           listen (key base 101), echo COUNT messages, print PASS
+//   api_rust_interop c MYPORT PEERPORT N      connect (key base 1) to [::1]:PEERPORT,
+//                                             send N messages of growing size, check the echoes
+//   ... c MYPORT PEERPORT N KEYHEX            peer key given as 64 hex digits (the server prints
+//   ... c MYPORT PEERPORT N KEYHEX|- SIZES   SIZES: comma list of message sizes (bytes, <= 40000000), cycled
+//                                             `keyhex HEX`; Rust examples/hs_interop serve does too)
+//   ... cx MYPORT PEERPORT N [KEYHEX]         offer 33 application IDs: a Noise IK connect must
+//                                             fail (the 257-byte offer holds 32; no truncation)
+// Noise IK identities (STP has no plaintext mode).
+// Build (--ai always):
+//   clb "$PWD/" "$PWD/transport_stp/bench/api_rust_interop.lbc" /tmp/api_rust_interop -r --ai --target_linux_nolibc
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_rust_interop_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#invocā "../wire.lbc"
+#invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+prōcēdūra fail([]n8 why;) { cli_print("FAIL api_rust_interop ",); cli_print(why,); cli_print("\n",); cli_exit(1,); }
+prōcēdūra number([]n8 text; -> n64;) { n64 v=0; dum n64 i=0; i<text.m { sī text[i]%<'0' || text[i]%>'9' { fail("number",); } v=v*10+(n64)(text[i]%-'0'); i+=1; } #refer v; }
+prōcēdūra key(@Stp_Endpoint_Identity id; n64 base; n64 identity_magic;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,);
+   id.magic%=identity_magic; dum n64 i=0; i<32 { id.secret[i]%=(n8)(i+base); i+=1; }
+   stp_x25519_public(id.secret[0],id.public_key[0],);
+}
+prōcēdūra hexval(n8 c; -> n64;) { []n8 digits="0123456789abcdef"; dum n64 i=0; i<16 { sī digits[i]%==c { #refer i; } i+=1; } fail("hex",); #refer 0; }
+prōcēdūra pattern(n64 i; @n8 out; n64 n;) { dum n64 j=0; j<n { (out+(@n8)j)%=(n8)((j*31+i*7+(j>>11)) & 255); j+=1; } }
+variābilis [64]n64 sizes; variābilis n64 nsizes;
+prōcēdūra size_of(n64 i; -> n64;)
+{
+   sī nsizes% { #refer sizes[i?nsizes%]%; }
+   n64 k=i?5;
+   sī k==0 { #refer 5; } sī k==1 { #refer 1200; } sī k==2 { #refer 3000; } sī k==3 { #refer 70000; } #refer 1000000;
+}
+#vulgā prōcēdūra api_rust_interop_main()
+{
+   [][]n8 a=cli_args();
+   sī a.m<3 { cli_print("usage: api_rust_interop s MYPORT COUNT | c MYPORT PEERPORT N [KEYHEX|- [SIZES]]\n",); cli_exit(2,); }
+   n64 t0=stp_now();
+   n1 server=a[0]%[0]%=='s';
+   n64 identity_magic=STP_MAGIC1_NOISE;
+   @n8 mem=stp_linux_memory_init(1073741824,268435456,); adfirmā(mem,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   c.linux_port%=number(a[1]%,);
+   stp_context_config_default(c,40_000_000,);
+   n1 too_many=a[0]%.m==2 && a[0]%[1]%=='x';
+   sī too_many {
+      c.applications.count%=33;
+      dum n64 i=0; i<32 { c.applications.ids[i]%=0x5100000000000000+i; i+=1; }
+      c.applications.ids[32]%=0xD6647F915C394A7C;
+   }
+   @STPCtx sctx=stp_context_init_linux(mem,c,);
+   @Stp_Endpoint_Identity me=campō_adlocā<Stp_Endpoint_Identity,>(1,).i;
+   n64 deadline=stp_now()+120000000000;
+   // 40 MB is too big for the stack: an anonymous mapping (mmap PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS).
+   []n8 want=[]n8.{.i=(@n8)stp_linux_call(9,0,40_000_000,3,0x22,0xFFFFFFFFFFFFFFFF,0,);.m=40_000_000;};
+   []n8 hash=campō_adlocā<n8,>(64,); n1 connected=0; n64 count=number(a[2]%,); n64 done=0;
+   sī server {
+      key(me,101,identity_magic,); adfirmā(stp_try_listen(sctx,me,),);
+      []n8 digits="0123456789abcdef"; []n8 hx=campō_adlocā<n8,>(65,);
+      dum n64 i=0; i<32 { hx[2*i]%=digits[(n64)(me.public_key[i]%>>4)]%; hx[2*i+1]%=digits[(n64)(me.public_key[i]% & 15)]%; i+=1; }
+      hx[64]%='\n'; cli_print("keyhex ",); cli_print(hx,);
+   }
+   nisī {
+      key(me,1,identity_magic,); count=number(a[3]%,);
+      @Stp_Endpoint_Identity them=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; key(them,101,identity_magic,);
+      @Stp_Endpoint_Address to=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
+      memoriam_statue([]Stp_Endpoint_Address.{.i=to;.m=1;},0,);
+      to.ip[15]%=1; to.port%=number(a[2]%,); to.magic%=identity_magic;
+      memoriam_duplicā(to.public_key[0:32],them.public_key[0:32],);
+      sī a.m>5 { []n8 l=a[5]%; n64 v=0; dum n64 i=0; i<=l.m {
+            sī (i==l.m) || (l[i]%==',') { sī nsizes%<64 && v>0 && v<=40_000_000 { sizes[nsizes%]%=v; nsizes%+=1; } v=0; }
+            nisī { sī l[i]%<'0' || l[i]%>'9' { fail("SIZES",); } v=v*10+(n64)(l[i]%-'0'); }
+            i+=1; } }
+      sī a.m>4 && a[4]%.m!=1 { []n8 kh=a[4]%; sī kh.m!=64 { fail("KEYHEX",); }
+         dum n64 i=0; i<32 { to.public_key[i]%=(n8)(hexval(kh[2*i]%,)*16+hexval(kh[2*i+1]%,)); i+=1; } }
+      sī stp_try_connect(sctx,me,to,)==0 { sī too_many { cli_print("PASS 33 IDs refused at connect\n",); cli_exit(0,); } fail("connect",); }
+   }
+   n1 sent=0;
+   dum done<count {
+      sī stp_now()>deadline {
+         @Stp_Endpoint_Stats st=campō_adlocā<Stp_Endpoint_Stats,>(1,).i; stp_stats(sctx,st,);
+         print("stats sent {} received {} send_dropped_unknown {} oversized {} invalid_queue {} receive_dropped_full {} inbound_refused_full {} hello_queued {}\n",st.sent%,st.received%,st.send_dropped_unknown%,st.send_dropped_oversized%,st.send_dropped_invalid_queue%,st.receive_dropped_full%,st.inbound_refused_full%,st.hello_queued%,);
+         fail("timeout",);
+      }
+      stp_linux_pump_ingest(sctx,64,stp_now()+1000000,);
+      stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
+      sī server==0 && connected && sent==0 {
+         n64 n=size_of(done,); pattern(done,want.i,n,);
+         []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],want[0:n],);
+         sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; }
+         stp_free(sctx,b.i,);
+      }
+      @Stp_Endpoint_Event ev=stp_next_event(sctx,);
+      dum ev {
+         #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
+         sī ev.kind%==1 { connected=1; memoriam_duplicā(hash[0:64],ev.handshake_hash[0:64],); print("connected from port {} magic2 {}\n",ev.address.port%,format_int_hex(ev.magic2%,),); sī too_many { fail("33 IDs connected",); } }
+         aliter sī ev.kind%==4 { sī too_many { cli_print("PASS 33 IDs: connect failed\n",); cli_exit(0,); } fail("connect failed",); }
+         aliter sī ev.kind%==2 && server {
+            // Echo: copy into an STP buffer, send on the sender's association.
+            n64 n=ev.data.m%; []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],ev.data%,);
+            dum stp_send_message(sctx,ev.handshake_hash[0],b[0:n],)==0 {
+               sī stp_now()>deadline { fail("echo send",); }
+               stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
+            }
+            stp_free(sctx,b.i,); done+=1; print("echo {} bytes\n",n,);
+         }
+         aliter sī ev.kind%==2 {
+            n64 n=size_of(done,);
+            sī ev.data.m%!=n { fail("echo size",); }
+            dum n64 j=0; j<n { sī ev.data%[j]%!=want[j]% { fail("echo bytes",); } j+=1; }
+            print("echo {} ok {} bytes {} ms\n",done,n,(stp_now()-t0)/1000000,); t0=stp_now(); done+=1; sent=0;
+         }
+      }
+      stp_linux_pump_wait(sctx,stp_now()+1000000,);
+   }
+   sī server {
+      // Let the last echo reach the peer before closing.
+      n64 linger=stp_now()+3000000000;
+      dum stp_now()<linger { stp_linux_pump_ingest(sctx,64,stp_now()+1000000,); stp_linux_pump_epoch(sctx,stp_now()+1000000,64,); stp_linux_pump_wait(sctx,stp_now()+1000000,); }
+   }
+   print("PASS {} messages\n",count,);
+   stp_destroy(sctx,); stp_memory_cleanup(mem,); cli_exit(0,);
+}

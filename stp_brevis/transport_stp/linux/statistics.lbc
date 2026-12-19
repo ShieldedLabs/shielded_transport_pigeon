@@ -1,0 +1,14 @@
+// Linux compatibility import: portable immutable snapshots live in the shared
+// boundary. OS telemetry sampling remains in linux/loop.lbc.
+#invocā "../endpoint_statistics.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
+#vulgā Stp_Connection_Stats; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Endpoint; #vulgā Stp_Endpoint_Key; #vulgā Stp_Endpoint_Peer; #vulgā Stp_Endpoint_Address;
+#vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Listen; #vulgā Stp_Endpoint_Event; #vulgā Stp_Endpoint_Buffer; #vulgā Stp_Endpoint_Ledger; #vulgā Stp_Endpoint_Lane; #vulgā Stp_Send_Account;
+#vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake;
+#vulgā Stp_Network_Thread_Stats; #vulgā Stp_Endpoint_Protocol_Peer;
+#vulgā Stp_Endpoint_Queue_Free; #vulgā Stp_Endpoint_Protocol_Snapshot;
+#vulgā stp_endpoint_thread_iteration; #vulgā stp_endpoint_attach_protocol_snapshots;
+#vulgā stp_endpoint_request_protocol_stats; #vulgā stp_endpoint_try_protocol_stats;
+#vulgā stp_endpoint_release_protocol_stats;
+#vulgā stp_endpoint_owner_protocol_stats_begin; #vulgā stp_endpoint_owner_protocol_stats_publish;

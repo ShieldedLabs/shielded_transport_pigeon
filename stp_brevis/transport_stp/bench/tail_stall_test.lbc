@@ -1,0 +1,157 @@
+// tail_stall: Rust tests/tail_stall.rs fec_unit_tail_survives_withheld_datagrams
+// (shielded_transport_pigeon 4213239) at the socketless public API; the test is the
+// network (as in api_datagram_test). Two endpoints exchange 100/5000/70000/300
+// bytes losslessly, idle 300 ms, then the link withholds the next N datagrams of one
+// direction (N = 1 2 4 8 16; the data direction rx->tx, then the ACK direction
+// tx->rx) and rx sends one 20000-byte message (a multi-datagram FEC unit) to tx. It
+// must arrive within 2 s: losing a unit's tail, or the ACKs about it, must be
+// repaired rather than stall until a timeout. The drop is a deterministic burst,
+// never random loss (spec banner). Build/run (--ai always):
+//   clb "$PWD/" "$PWD/transport_stp/bench/tail_stall_test.lbc" /tmp/tail_stall_test -r --ai --target_linux_nolibc
+//   systemd-run --user --scope -q -p MemoryMax=2G timeout 300 /tmp/tail_stall_test   prints "ok tail_stall_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = tail_stall_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../transport_stp.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../connection.lbc"
+#invocā "../statistics.lbc"
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#invocā "../../fulcra/serenum_platform.lbc"
+prōcēdūra window(-> []n8;) { #refer global_address_space_reserve_aligned(1073741824,2097152,); }
+#nisī
+prōcēdūra window(-> []n8;) { #refer []n8.{0,1073741824,}; }
+#fīnis
+plexus Side {
+   @n8 mem; @STPCtx sctx; Stp_Udp_Address address; [64]n8 hash; n64 connected;
+   n64 messages; n64 last_len; n64 bad;
+}
+variābilis [2]Side sides; // 0 = tx (connects, finally receives), 1 = rx (listens, finally sends)
+variābilis [2]n64 withhold; // datagrams still to drop, by sending side: [0] tx->rx, [1] rx->tx
+variābilis n64 dropped; variābilis n64 expect_seed; variābilis @n8 link_buffer;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL tail_stall_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra pat(n64 seed; n64 i; -> n8;) { #refer (n8)(i*131+seed*17+(i>>9)); }
+prōcēdūra identity(@Stp_Endpoint_Identity id; n64 seed;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,);
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(seed*41+i+7); i+=1; }
+   stp_x25519_public(id.secret[0],id.public_key[0],);
+}
+prōcēdūra start(@Side s; n64 index;)
+{
+   memoriam_statue([]Side.{.i=s;.m=1;},0,);
+   s.mem%=stp_memory_init(window(),268435456,); adfirmā(s.mem%,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   stp_context_config_default(c,2_000_000,);
+   s.sctx%=stp_context_init(s.mem%,c,);
+   s.address.ip[0]%=0xfd; s.address.ip[15]%=(n8)(index+1); s.address.port%=4000+index;
+}
+// One round: each side runs an epoch; its datagrams cross the link unless withheld.
+prōcēdūra round()
+{
+   []n8 buffer=[]n8.{link_buffer%,STP_SERENUM_DATAGRAM_MAX,};
+   @Stp_Udp_Address to=campō_adlocā<Stp_Udp_Address,>(1,).i;
+   dum n64 i=0; i<2 {
+      @Side s=sides[i]; @Side other=sides[1-i];
+      stp_serenum_pump_epoch(s.sctx%,stp_now()+1000000,64,);
+      n64 n=stp_serenum_pump_drain(s.sctx%,to,buffer,);
+      dum n {
+         sī withhold[i]%>0 { withhold[i]%-=1; dropped%+=1; }
+         nisī { stp_serenum_pump_ingest(other.sctx%,s.address,buffer[0:n],); }
+         n=stp_serenum_pump_drain(s.sctx%,to,buffer,);
+      }
+      @Stp_Endpoint_Event ev=stp_next_event(s.sctx%,);
+      dum ev {
+         #prōlātā { stp_free_event(ev,); ev=stp_next_event(s.sctx%,); }
+         sī ev.kind%==1 { s.connected%+=1; memoriam_duplicā(s.hash[0:64],ev.handshake_hash[0:64],); }
+         aliter sī ev.kind%==2 {
+            n64 len=ev.data.m%; s.last_len%=len; s.messages%+=1;
+            dum n64 j=0; j<len { sī ev.data%[j]%!=pat(expect_seed%,j,) { s.bad%+=1; j=len; } j+=1; }
+         }
+         aliter sī ev.kind%==3 || ev.kind%==4 { check(0,"connection failed or closed",); }
+      }
+      i+=1;
+   }
+}
+prōcēdūra step()
+{
+   round();
+   n64 wake=stp_serenum_pump_next_wakeup(sides[0].sctx%,); n64 wake1=stp_serenum_pump_next_wakeup(sides[1].sctx%,);
+   sī wake1<wake { wake=wake1; }
+   n64 now=stp_now(); sī wake>now+1000000 { wake=now+1000000; }
+   dum stp_now()<wake {}
+}
+prōcēdūra send(@Side from; n64 seed; n64 n;)
+{
+   []n8 b=stp_alloc(from.sctx%,n,);
+   dum n64 i=0; i<n { b[i]%=pat(seed,i,); i+=1; }
+   expect_seed%=seed;
+   n64 until=stp_now()+5000000000;
+   dum stp_send_message(from.sctx%,from.hash[0],b[0:n],)==0 { check(stp_now()<until,"send admitted",); step(); }
+   stp_free(from.sctx%,b.i,);
+}
+// Delivers one message from -> to; the nanoseconds it took, or all ones after `seconds`.
+prōcēdūra deliver(@Side from; @Side to; n64 seed; n64 n; n64 seconds; -> n64;)
+{
+   n64 before=to.messages%; n64 t0=stp_now();
+   send(from,seed,n,);
+   n64 until=t0+seconds*1000000000;
+   dum to.messages%==before { sī stp_now()>until { #refer 0xffffffffffffffff; } step(); }
+   check(to.last_len%==n && to.bad%==0,"message content",);
+   #refer stp_now()-t0;
+}
+// The Rust v8 ConnectionStats fields added to Stp_Connection_Stats are live after
+// the lossless exchange: packets ACKed and startup's first RTT recorded.
+prōcēdūra connection_stats_check(@Side s;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)stp_ctx_endpoint_address(s.sctx%,); n64 seen=0;
+   dum n64 i=0; i<e.peers.m% {
+      @Stp_Connection c=(@Stp_Connection)e.peers%[i].connection%;
+      sī c!=0 {
+         @Stp_Connection_Stats k=campō_adlocā<Stp_Connection_Stats,>(1,).i; stp_connection_stats(c,k,);
+         sī k.packets_acked%>0 && k.startup_rtt_ns%>0 { seen+=1; }
+      }
+      i+=1;
+   }
+   check(seen>=1,"stats packets_acked/startup_rtt_ns live on a connection",);
+}
+prōcēdūra scenario(n1 ack_dir; n64 burst; -> n1;)
+{
+   start(sides[0],0,); start(sides[1],1,);
+   withhold[0]%=0; withhold[1]%=0; dropped%=0;
+   @Stp_Endpoint_Identity id_tx=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_tx,1,);
+   @Stp_Endpoint_Identity id_rx=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_rx,2,);
+   check(stp_try_listen(sides[1].sctx%,id_rx,),"listen",);
+   @Stp_Endpoint_Address to=campō_adlocā<Stp_Endpoint_Address,>(1,).i; memoriam_statue([]Stp_Endpoint_Address.{.i=to;.m=1;},0,);
+   memoriam_duplicā(to.ip[0:16],sides[1].address.ip[0:16],); to.port%=sides[1].address.port%; to.magic%=STP_MAGIC1_NOISE;
+   memoriam_duplicā(to.public_key[0:32],id_rx.public_key[0:32],);
+   check(stp_try_connect(sides[0].sctx%,id_tx,to,),"connect",);
+   n64 until=stp_now()+10000000000;
+   dum sides[0].connected%==0 || sides[1].connected%==0 { check(stp_now()<until,"connect timeout",); step(); }
+   check(deliver(sides[0],sides[1],1,100,10,)!=0xffffffffffffffff,"exchange 100",);
+   check(deliver(sides[1],sides[0],2,5000,10,)!=0xffffffffffffffff,"exchange 5000",);
+   check(deliver(sides[0],sides[1],3,70000,10,)!=0xffffffffffffffff,"exchange 70000",);
+   check(deliver(sides[1],sides[0],4,300,10,)!=0xffffffffffffffff,"exchange 300",);
+   n64 idle=stp_now()+300000000; dum stp_now()<idle { step(); }
+   sī ack_dir { withhold[0]%=burst; } nisī { withhold[1]%=burst; }
+   n64 took=deliver(sides[1],sides[0],5,20000,10,);
+   n1 ok=took<2000000000;
+   sī ack_dir { cli_print("ack ",); } nisī { cli_print("data",); }
+   sī took==0xffffffffffffffff { print(" burst {}: NOT delivered in 10 s (dropped {})\n",burst,dropped%,); }
+   nisī { print(" burst {}: delivered in {} ms (dropped {})\n",burst,took/1000000,dropped%,); sī ok==0 { cli_print("  STALL: over 2 s\n",); } }
+   connection_stats_check(sides[0],); connection_stats_check(sides[1],);
+   dum n64 i=0; i<2 { stp_destroy(sides[i].sctx%,); stp_memory_cleanup(sides[i].mem%,); i+=1; }
+   #refer ok;
+}
+#vulgā prōcēdūra tail_stall_test_main()
+{
+   link_buffer%=campō_adlocā<n8,>(STP_SERENUM_DATAGRAM_MAX,).i;
+   n64 stalls=0;
+   dum n64 d=0; d<2 {
+      n64 burst=1;
+      dum burst<=16 { sī scenario(d==1,burst,)==0 { stalls+=1; } burst*=2; }
+      d+=1;
+   }
+   check(stalls==0,"a withheld burst stalled the FEC unit tail",);
+   cli_print("ok tail_stall_test\n",); cli_exit(0,);
+}

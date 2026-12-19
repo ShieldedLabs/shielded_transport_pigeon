@@ -1,0 +1,949 @@
+// Stateful STP send/ACK/loss control. Shielded Labs fc4d161c (MIT).
+// All times are monotonic ns. RTT_mean is in 100us ticks, NOT us.
+// The caller commits accepted UDP sends only; no allocation or I/O here.
+#invocā "ack.lbc"
+#invocā "fec/congestion.lbc"
+#invocā "fec/math.lbc"
+#invocā "fec/recovery.lbc"
+#invocā "cc_delay.lbc"
+#invocā "cc_rate_cap.lbc"
+#vulgā StpRecovery;
+#vulgā StpRecoverySent;
+#vulgā Stp_Delay_Response; #vulgā Stp_Delay_Loss_State; #vulgā Stp_Ack_Capacity; #vulgā Stp_Receive_Cap;
+#vulgā Stp_Bitmap_Ack;
+#vulgā StpCongestionPolicy;
+#vulgā prius STP_CC_CAPACITY = 262144;
+// Evidence reasons, not CPU-capacity estimates. Late service tolerates the
+// existing cooperative 500us retry quantum after known ordinary eligibility.
+#vulgā prius STP_LOCAL_SERVICE_WORK = 1;
+#vulgā prius STP_LOCAL_SERVICE_DEADLINE = 2;
+#vulgā prius STP_LOCAL_SERVICE_LATE = 4;
+#vulgā prius STP_LOCAL_SERVICE_MAX_WORK = 8;
+#vulgā prius STP_LOCAL_SERVICE_ENCODER = 16;
+// tx() time budget for stepping a running incremental encode (connection.lbc tx_build).
+#vulgā prius STP_ENCODE_DRIVE_BUDGET_NS = 400000;
+#vulgā prius STP_LOCAL_SERVICE_GRACE_NS = 500000;
+#vulgā plexus Stp_CC_Receipt { n64 sequence; n64 sent_ns; n64 kind; } // 1 pending data,2 probe,3 late,4 pre-outage
+#vulgā plexus Stp_CC_Finalized { n64 sequence; n64 sent_ns; n64 lost; n64 probe; }
+#vulgā plexus Stp_CC_Event { n64 kind; n64 sequence; n64 sent_ns; n64 feedback_ns; } // upstream: 0 early,1 timeout,2 CE
+#vulgā plexus Stp_CC_Result {
+    [961]Stp_CC_Receipt receipts; [961]Stp_CC_Finalized finalized; [64]Stp_CC_Event events;
+    n64 receipt_count; n64 finalized_count; n64 event_count; n64 valid;
+    n64 data_progress; n64 recovery_proof; n64 highest; n64 more;
+    // Rust risk_congestion at each accepted cut (stp.rs:11943 CE, 12186 loss):
+    // the post-cut event rate and RTT, replayed by the connection's feedback.
+    // The cut moves the guard to now, so one call cuts at most once.
+    n64 risk_count; n64 risk_anchor; n64 risk_rtt_ns; n64 risk_queue;
+}
+#vulgā plexus Stp_CC_Evidence { n64 start_ns; n64 packets; n64 latency_ns; n64 oldest_send_ns; n64 previous_packets; n64 previous_coverage_ns; n64 ceiling_upps; }
+// Public cumulative congestion and service telemetry.
+#vulgā plexus Stp_CC_Telemetry {
+    n64 rtt_us; n64 cc_app_limited_entries;
+    n64 cc_app_limited_ns; n64 cc_local_service_excluded_ns; n64 cc_curve_paused_ns;
+    n64 cc_local_service_entries; n64 cc_local_service_work; n64 cc_local_service_deadline; n64 cc_local_service_late; n64 cc_local_service_encoder; n64 cc_local_service_max_work;
+    n64 cc_local_service_reasons;
+}
+#vulgā plexus Stp_Connection_CC {
+    Stp_CC_Telemetry telemetry;
+    [4096]n64 pending; [4096]n64 lost; [1024]n64 send_time_band;
+    n64 send_time_head; n64 next_sequence; n64 tail; n64 packets_in_flight; n64 active_frontier;
+    n64 probe_sequence; n64 probe_sent_ns; n64 probe_size; n64 probe_failed_count; n64 probe_obsolete; n64 deferred_tu; n64 have_deferred_tu;
+    n64 probe_identity; n64 probe_fresh_until; n64 deferred_sequence; n64 deferred_sent; n64 deferred_fresh_until;
+    StpRecovery recovery; n64 current_tu; n64 max_udp_payload; // creation-only local ceiling, normalized to512..9216
+    n64 min_tu; // sender minimum TU (start, floor, small probes); 0 = STP_MIN_TU_BYTES; kept across init
+    n64 highest_peer_acked; n64 has_highest_peer_acked; n64 peer_ack_delay_us; n64 peer_ce_count;
+    n64 last_ack_ns; n64 last_pacing_ack_ns; n64 last_peer_ns;
+    n64 srtt_ns; n64 rttvar_ns;
+    [16]n64 rtt_sums; [16]n64 rtt_counts; [16]n64 ack_arrivals;
+    n64 rtt_cursor; n64 rtt_mean_cursor; n64 rtt_mean; n64 ack_pace_estimate; n64 min_rtt_ns;
+    [3]n64 hole_newest; n64 hole_newest_count; n64 hole_cursor; n64 confirmed_before;
+    [16]n64 hole_end; [16]n64 hole_since; n64 hole_count;
+    n64 ignore_loss_before; n64 in_outage; n64 p4_feedback_resume_ns; // when positive receipts last resumed after >= 250 ms without one
+    n64 outage_since_ns; n64 outage_pending_ns; n64 outage_has_pending; n64 outage_next_probe_ns; n64 outage_probe_interval_ns; n64 outage_resume_rate;
+    [32]n64 outage_probe_seq; [32]n64 outage_probe_sent; n64 outage_probe_cursor; n64 outage_max_probe_age_ns; n64 outage_drain_until;
+    n64 outage_pre_anchor; n64 outage_pre_startup_done; n64 outage_ignored_losses; n64 outage_ignored_spurious;
+    n64 packets_sent; n64 bytes_sent; n64 packets_acked; n64 pool_acked_bytes; n64 max_in_flight; n64 tu_probes_lost;
+    n64 loss_guard_ns; // physical accepted-event time, never shifted with curve age
+    n64 event_time_ns; n64 event_rate_upps; n64 startup_done; n64 actual_rate_upps;
+    n64 expected_send_bytes_per_second; n64 startup_rtt_ns; n64 startup_seed_ubps; n64 startup_progress_ns; n64 startup_ack_ns;
+    n64 flight_charge; // conservative maximum charge of any outstanding packet
+    n64 app_limited; n64 app_limit_offset; n64 app_limited_since_ns; n64 max_pps; n64 have_max_pps;
+    n64 local_service_limited; n64 local_service_reason; n64 local_service_observed_ns; n64 local_service_due_ns; n64 pause_observed_ns;
+    n64 local_shift_ns; // local-only virtual shifts since the current event anchor
+    n64 loss_window_start_ns; n64 loss_count; n64 ecn_pending; n64 ecn_seq; n64 ecn_sent_ns;
+    StpCongestionPolicy scratch_policy;
+    Stp_CC_Evidence fresh; Stp_CC_Evidence shadow; n64 delivery_last_rate; n64 receipt_not_before_ns; n64 delivery_epoch_ns;
+    n64 packets_lost; n64 spurious_losses; n64 rtt_samples; n64 ack_packets; n64 accepted_missing_anchor; n64 accepted_dropped;
+    // STP 5.0.0: delay response, regrowth class of the last event, acknowledged capacity.
+    Stp_Delay_Response delay; n64 regrowth_class; Stp_Ack_Capacity ack_capacity;
+    // Loss undo: signals counted toward the next event, and the last undoable event (undo_valid).
+    n64 undo_first_seq; n64 undo_last_seq; n64 undo_valid; n64 undo_next_seq; n64 undo_trigger_seq; n64 undo_event_ns; n64 undo_deadline_ns;
+    n64 undo_tu; n64 undo_anchor_upps; n64 undo_age_ns; n64 undo_k_ns; n64 undo_class; n64 undo_guard_ns; Stp_Delay_Loss_State undo_delay; n64 loss_events_undone;
+    // Pump-wide outgoing cap share: held by the shared level since out_held_ns, local shift then, rate wanted without it.
+    n64 out_held; n64 out_held_ns; n64 out_local_shift_ns; n64 out_want_upps; n64 out_total_paused_ns;
+    // Rust LocalService: the plan's observation time and pump call, and the
+    // exclusion already accounted for it (due lives in local_service_due_ns).
+    n64 local_plan_observed_ns; n64 local_plan_call; n64 local_accounted_ns;
+    // Use window of the pump-wide outgoing cap: sequence at its start, rates of the last two windows.
+    n64 out_mark; n64 out_used0_upps; n64 out_used1_upps;
+    // Receive meter of RateLimits in_per_connection.
+    Stp_Receive_Cap receive_cap;
+}
+#vulgā prōcēdūra stp_connection_cc_result_init(@Stp_CC_Result r;) { r.receipt_count% = 0; r.finalized_count% = 0; r.event_count% = 0; r.valid% = 0; r.data_progress% = 0; r.recovery_proof% = 0; r.highest% = 0; r.more% = 0; r.risk_count% = 0; r.risk_anchor% = 0; r.risk_rtt_ns% = 0; r.risk_queue% = 0; }
+prōcēdūra stp_connection_cc_evidence_init(@Stp_CC_Evidence e; n64 now; n64 ceiling;) { e.start_ns% = now; e.packets% = 0; e.latency_ns% = 0; e.oldest_send_ns% = 0xffffffffffffffff; e.previous_packets% = 0; e.previous_coverage_ns% = 0; e.ceiling_upps% = ceiling; }
+#vulgā prōcēdūra stp_connection_cc_min_tu(@Stp_Connection_CC s; -> n64;) { sī s.min_tu% { #refer s.min_tu%; } #refer STP_RECOVERY_SMALL; }
+#vulgā prōcēdūra stp_connection_cc_init(@Stp_Connection_CC s; n64 now;) { stp_connection_cc_init_ready(s,now,0,); }
+#vulgā prōcēdūra stp_connection_cc_init_ready(@Stp_Connection_CC s; n64 now; n1 precleared;) {
+    s.telemetry.rtt_us% = 0; s.telemetry.cc_app_limited_entries% = 0;
+    s.telemetry.cc_app_limited_ns%=0; s.telemetry.cc_local_service_excluded_ns%=0; s.telemetry.cc_curve_paused_ns%=0;
+    s.telemetry.cc_local_service_entries%=0; s.telemetry.cc_local_service_work%=0; s.telemetry.cc_local_service_deadline%=0; s.telemetry.cc_local_service_late%=0; s.telemetry.cc_local_service_encoder%=0; s.telemetry.cc_local_service_max_work%=0; s.telemetry.cc_local_service_reasons%=0;
+    s.local_service_limited%=0; s.local_service_reason%=0; s.local_service_observed_ns%=now; s.local_service_due_ns%=0xffffffffffffffff; s.pause_observed_ns%=now;
+    s.local_shift_ns%=0;
+    sī precleared==0 { dum n64 i = 0; i < 4096 { s.pending[i]% = 0; s.lost[i]% = 0; i += 1; }
+    dum n64 i = 0; i < 1024 { s.send_time_band[i]% = 0; i += 1; } }
+    dum n64 i = 0; i < 16 { s.rtt_sums[i]% = 0; s.rtt_counts[i]% = 0; s.ack_arrivals[i]% = 0; s.hole_end[i]% = 0; s.hole_since[i]% = 0; i += 1; }
+    dum n64 i = 0; i < 3 { s.hole_newest[i]% = 0; i += 1; }
+    s.send_time_head% = 0; s.next_sequence% = 0; s.tail% = 0; s.packets_in_flight% = 0; s.active_frontier% = 0;
+    s.probe_sequence% = 0xffffffffffffffff; s.probe_sent_ns% = 0; s.probe_size% = 0; s.current_tu% = stp_connection_cc_min_tu(s,); s.max_udp_payload% = 9216; s.recovery.small% = stp_connection_cc_min_tu(s,); stp_recovery_init_ready(s.recovery, now, 1,precleared,);
+    s.highest_peer_acked% = 0; s.has_highest_peer_acked% = 0; s.peer_ack_delay_us% = 0; s.peer_ce_count% = 0;
+    s.last_ack_ns% = now; s.last_pacing_ack_ns% = now; s.last_peer_ns% = now; s.srtt_ns% = 0; s.rttvar_ns% = 0;
+    s.rtt_cursor% = 0; s.rtt_mean_cursor% = 0; s.rtt_mean% = 65535; s.ack_pace_estimate% = 0; s.min_rtt_ns% = 0xffffffffffffffff;
+    s.hole_newest_count% = 0; s.hole_cursor% = 0; s.confirmed_before% = 0; s.hole_count% = 0; s.ignore_loss_before% = 0; s.in_outage% = 0; s.p4_feedback_resume_ns% = 0;
+    s.loss_guard_ns%=now; s.event_time_ns% = 0; s.event_rate_upps% = 100000000; s.startup_done% = 0; s.actual_rate_upps% = 0;
+    s.expected_send_bytes_per_second%=STP_DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND; s.startup_rtt_ns%=0; s.startup_seed_ubps%=0; s.startup_progress_ns%=0; s.startup_ack_ns%=now; s.flight_charge%=0;
+    s.app_limited% = 0; s.app_limit_offset% = 0; s.max_pps% = 0; s.have_max_pps% = 0; s.loss_window_start_ns% = 0; s.loss_count% = 0;
+    s.ecn_pending% = 0; s.ecn_seq% = 0; s.ecn_sent_ns% = 0;
+    stp_connection_cc_evidence_init(s.fresh, now, 100000000,); stp_connection_cc_evidence_init(s.shadow, now, 100000000,);
+    s.delivery_last_rate% = 100000000; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now;
+    s.packets_lost% = 0; s.spurious_losses% = 0; s.rtt_samples% = 0; s.ack_packets% = 0; s.accepted_missing_anchor% = 0; s.accepted_dropped% = 0;
+    s.app_limited_since_ns% = now; s.probe_failed_count% = 0; s.probe_obsolete% = 0; s.deferred_tu% = 0; s.have_deferred_tu% = 0; s.probe_identity% = 0xffffffffffffffff; s.probe_fresh_until% = 0; s.deferred_sequence% = 0xffffffffffffffff; s.deferred_sent% = 0; s.deferred_fresh_until% = 0;
+    s.outage_since_ns% = 0; s.outage_pending_ns% = 0; s.outage_has_pending% = 0; s.outage_next_probe_ns% = 0; s.outage_probe_interval_ns% = 0; s.outage_resume_rate% = 0;
+    dum n64 i = 0; i < 32 { s.outage_probe_seq[i]% = 0; s.outage_probe_sent[i]% = 0; i += 1; }
+    s.outage_probe_cursor% = 0; s.outage_max_probe_age_ns% = 0; s.outage_drain_until% = 0; s.outage_pre_anchor% = 0; s.outage_pre_startup_done% = 0; s.outage_ignored_losses% = 0; s.outage_ignored_spurious% = 0;
+    s.packets_sent% = 0; s.bytes_sent% = 0; s.packets_acked% = 0; s.pool_acked_bytes% = 0; s.max_in_flight% = 0; s.tu_probes_lost% = 0; s.scratch_policy% = stp_cc_default_policy();
+    stp_delay_init(s.delay,); s.regrowth_class% = STP_REGROWTH_LOSS; stp_ack_capacity_init(s.ack_capacity,);
+    s.undo_first_seq% = 0; s.undo_last_seq% = 0; s.undo_valid% = 0; s.undo_next_seq% = 0; s.undo_trigger_seq% = 0; s.undo_event_ns% = 0; s.undo_deadline_ns% = 0;
+    s.undo_tu% = 0; s.undo_anchor_upps% = 0; s.undo_age_ns% = 0; s.undo_k_ns% = 0; s.undo_class% = 0; s.undo_guard_ns% = 0; stp_delay_loss_state(s.delay, s.undo_delay,); s.loss_events_undone% = 0;
+    s.out_held% = 0; s.out_held_ns% = 0; s.out_local_shift_ns% = 0; s.out_want_upps% = 0; s.out_total_paused_ns% = 0; s.local_plan_observed_ns% = 0; s.local_plan_call% = 0; s.local_accounted_ns% = 0;
+    s.out_mark% = 0; s.receive_cap.level% = 0; s.receive_cap.last_ns% = 0; s.receive_cap.started% = 0; s.out_used0_upps% = 0; s.out_used1_upps% = 0;
+}
+// Local service exclusion is a measured finite interval, applied before curve
+// or ACK evaluation. The public local flag describes the last assessed owner
+// interval; it does NOT speculatively freeze all future time between callbacks.
+// Application-empty still owns its original open-ended frozen-age clock.
+prōcēdūra stp_connection_cc_pause_account(@Stp_Connection_CC s; n64 now;) {
+    n64 elapsed=stp_math_sub(now,s.pause_observed_ns%,); s.pause_observed_ns%=stp_math_max(now,s.pause_observed_ns%,);
+    sī s.app_limited% {
+        s.telemetry.cc_app_limited_ns%=stp_math_add(s.telemetry.cc_app_limited_ns%,elapsed,);
+        s.telemetry.cc_curve_paused_ns%=stp_math_add(s.telemetry.cc_curve_paused_ns%,elapsed,);
+    }
+}
+// Rust LocalService::service_connection after excluded(): account only the
+// part of this plan's exclusion not yet accounted. While app-limited, the part
+// of the pause before the app-limit began shortens the offset; otherwise the
+// curve anchor slides, never past now. The whole pause advances startup ACK
+// credit. extra carries LB-only telemetry bits (DEADLINE, MAX_WORK, ENCODER).
+#vulgā prōcēdūra stp_connection_cc_local_service(@Stp_Connection_CC s; n64 now; n64 total; n64 reason; n64 extra;) {
+    stp_connection_cc_pause_account(s,now,);
+    n64 new_episode=(n64)(s.local_accounted_ns%==0);
+    n64 pause=stp_math_sub(total,s.local_accounted_ns%,);
+    sī pause {
+        n64 start=stp_math_sub(now,pause,); n64 local_only=pause;
+        sī s.app_limited% {
+            local_only=stp_math_min(stp_math_sub(s.app_limited_since_ns%,start,),pause,);
+            n64 before=s.app_limit_offset%; s.app_limit_offset%=stp_math_sub(before,local_only,); local_only=before-s.app_limit_offset%;
+            s.event_time_ns%=stp_math_sub(now,s.app_limit_offset%,);
+        } nisī {
+            n64 before=s.event_time_ns%; s.event_time_ns%=stp_math_min(stp_math_add(before,local_only,),now,); local_only=stp_math_sub(s.event_time_ns%,before,);
+            s.telemetry.cc_curve_paused_ns%=stp_math_add(s.telemetry.cc_curve_paused_ns%,local_only,);
+        }
+        s.local_shift_ns%=stp_math_add(s.local_shift_ns%,local_only,);
+        s.startup_ack_ns%=stp_math_min(stp_math_add(s.startup_ack_ns%,pause,),now,);
+        s.telemetry.cc_local_service_excluded_ns%=stp_math_add(s.telemetry.cc_local_service_excluded_ns%,pause,);
+        s.telemetry.cc_local_service_reasons%|=reason;
+        sī new_episode {
+            s.telemetry.cc_local_service_entries%=stp_math_add(s.telemetry.cc_local_service_entries%,1,);
+            sī reason==STP_LOCAL_SERVICE_WORK { s.telemetry.cc_local_service_work%=stp_math_add(s.telemetry.cc_local_service_work%,1,); }
+            sī reason==STP_LOCAL_SERVICE_LATE { s.telemetry.cc_local_service_late%=stp_math_add(s.telemetry.cc_local_service_late%,1,); }
+            sī extra & STP_LOCAL_SERVICE_DEADLINE { s.telemetry.cc_local_service_deadline%=stp_math_add(s.telemetry.cc_local_service_deadline%,1,); }
+            sī extra & STP_LOCAL_SERVICE_MAX_WORK { s.telemetry.cc_local_service_max_work%=stp_math_add(s.telemetry.cc_local_service_max_work%,1,); }
+            sī extra & STP_LOCAL_SERVICE_ENCODER { s.telemetry.cc_local_service_encoder%=stp_math_add(s.telemetry.cc_local_service_encoder%,1,); }
+        }
+    }
+    s.local_accounted_ns%=stp_math_max(s.local_accounted_ns%,total,);
+    s.local_service_limited%=(n64)(total!=0); s.local_service_reason%=0; sī total { s.local_service_reason%=reason|extra; }
+    s.local_service_observed_ns%=now;
+}
+// Rust local_service_obligation: a new plan at the end of a send pass.
+#vulgā prōcēdūra stp_connection_cc_local_obligation(@Stp_Connection_CC s; n64 now; n64 call; n64 eligible; n64 wait;) {
+    s.local_plan_call%=call; s.local_plan_observed_ns%=now; s.local_accounted_ns%=0;
+    s.local_service_due_ns%=0xffffffffffffffff; sī eligible { s.local_service_due_ns%=stp_math_add(now,wait,); }
+}
+#vulgā prōcēdūra stp_connection_cc_local_clear(@Stp_Connection_CC s; n64 now;) {
+    stp_connection_cc_pause_account(s,now,); s.local_service_limited%=0; s.local_service_reason%=0; s.local_service_observed_ns%=stp_math_max(now,s.local_service_observed_ns%,);
+}
+// RTT reanchoring, app-empty pauses and local service exclusions move only
+// the curve coordinate. They cannot erase physical post-event loss evidence.
+prōcēdūra stp_connection_cc_guard(@Stp_Connection_CC s; -> n64;) { #refer s.loss_guard_ns%; }
+// No historical100pps minimum, including after startup exit.
+#vulgā prōcēdūra stp_connection_cc_rate_floor(@Stp_Connection_CC s; -> n64;) { #refer 1; }
+#vulgā prōcēdūra stp_connection_cc_startup_rate(@Stp_Connection_CC s; n64 progress; -> n64;) {
+    sī s.startup_seed_ubps%==0 { #refer stp_cc_local_rate_limit(s.event_rate_upps%,s.max_pps%,s.have_max_pps%,); }
+    n64 bytes=stp_cc_startup_byte_rate(s.startup_seed_ubps%,s.startup_rtt_ns%,progress,s.expected_send_bytes_per_second%,);
+    #refer stp_cc_local_rate_limit(bytes/stp_cc_network_charge(s.current_tu%,),s.max_pps%,s.have_max_pps%,);
+}
+prōcēdūra stp_connection_cc_startup_sample(@Stp_Connection_CC s; n64 rtt; n64 now;) {
+    sī s.startup_done% || s.startup_rtt_ns% || s.in_outage% { #refer; }
+    n64 seed=stp_cc_startup_seed(rtt,); sī seed==0 { #refer; }
+    n64 charge=stp_cc_network_charge(s.current_tu%,);
+    n64 rate=stp_cc_local_rate_limit(seed/charge,s.max_pps%,s.have_max_pps%,);
+    s.startup_rtt_ns%=rtt; s.startup_seed_ubps%=rate*charge; s.startup_progress_ns%=0; s.startup_ack_ns%=now;
+    s.event_rate_upps%=rate; s.event_time_ns%=now; stp_connection_cc_reset_local_guard(s,now,); s.app_limit_offset%=0;
+    // This is the explicit conservative initial allowance, not a bandwidth
+    // observation. Subsequent growth must pass ordinary delivery ceilings.
+    stp_connection_cc_evidence_init(s.fresh,now,rate,); stp_connection_cc_evidence_init(s.shadow,now,rate,);
+    s.delivery_last_rate%=rate; s.receipt_not_before_ns%=now; s.delivery_epoch_ns%=now; s.app_limited_since_ns%=now;
+}
+prōcēdūra stp_connection_cc_startup_delivered(@Stp_Connection_CC s; n64 now; n64 bytes;) {
+    sī s.startup_done% || s.startup_rtt_ns%==0 { #refer; }
+    // Queued RX preserves arrival timestamps. Once a local exclusion advances
+    // this virtual clock, an older ACK must not rewind it and re-credit loss.
+    // Keep the historical no-local path exactly unchanged.
+    sī s.local_shift_ns% { now=stp_math_max(now,s.startup_ack_ns%,); }
+    n64 elapsed=stp_math_sub(now,s.startup_ack_ns%,); s.startup_ack_ns%=now;
+    // Time held by the pump-wide outgoing cap is no startup progress either.
+    sī s.app_limited% || s.out_held% || s.in_outage% || bytes==0 { #refer; }
+    n64 rate=stp_connection_cc_startup_rate(s,s.startup_progress_ns%,);
+    n64 volume=stp_math_mul_div(bytes,1000000000000000,stp_math_max(rate*stp_cc_network_charge(s.current_tu%,),1,),0,);
+    // No ACK compression, late batch or outage can buy more than oneR0 at a
+    // time, elapsed backlogged time, or delivered bytes/current send rate.
+    n64 credit=stp_math_min(stp_math_min(elapsed,s.startup_rtt_ns%,),volume,);
+    s.startup_progress_ns%=stp_math_add(s.startup_progress_ns%,credit,);
+}
+// The lossy 4.194304ms/1024-band timestamp representation is intentional:
+// 0 means older than history, MAX means unsent. Keep it for loss evidence and
+// attribution; only expiry age/deadlines prefer retained exact send metadata.
+#vulgā prōcēdūra stp_connection_cc_send_time(@Stp_Connection_CC s; n64 seq; -> n64;) {
+    sī seq >= s.send_time_band[s.send_time_head% ? 1024]% { #refer 0xffffffffffffffff; }
+    n64 cursor = s.send_time_head%; n64 floor = stp_math_sub(cursor, 1023,);
+    dum cursor > floor { sī s.send_time_band[(cursor - 1) ? 1024]% <= seq && seq < s.send_time_band[cursor ? 1024]% { #refer cursor * 0x400000; } cursor -= 1; }
+    #refer 0;
+}
+#vulgā prōcēdūra stp_connection_cc_can_send(@Stp_Connection_CC s; -> n1;) { #refer s.next_sequence% < 0x7fffffffffffffff && s.next_sequence% >= s.tail% && s.next_sequence% - s.tail% < STP_CC_CAPACITY - 1; }
+#vulgā prōcēdūra stp_connection_cc_sent(@Stp_Connection_CC s; n64 seq; n64 now; n64 bytes; n64 ordinary; n64 generic; n64 probe; -> n1;) {
+    sī seq != s.next_sequence% || stp_connection_cc_can_send(s,) == 0 || bytes > 65535 { #refer 0; }
+    n64 bit = seq ? STP_CC_CAPACITY; s.pending[bit / 64]% |= (n64)1 << (bit ? 64);
+    n64 head = now / 0x400000;
+    sī head >= s.send_time_head% + 1023 {
+        dum n64 i = 0; i < 1024 { s.send_time_band[i]% = seq; i += 1; }
+        s.send_time_band[head ? 1024]% = seq + 1; s.send_time_head% = head;
+    } aliter sī head > s.send_time_head% {
+        dum n64 i = s.send_time_head% + 1; i < head { s.send_time_band[i ? 1024]% = seq; i += 1; }
+        s.send_time_band[head ? 1024]% = seq + 1; s.send_time_head% = head;
+    } nisī { s.send_time_band[head ? 1024]% = seq + 1; }
+    s.next_sequence% += 1; sī generic == 0 { s.active_frontier% = s.next_sequence%; }
+    sī s.outage_has_pending% == 0 { s.outage_has_pending% = 1; s.outage_pending_ns% = now; }
+    stp_recovery_sent(s.recovery, seq, bytes, now, ordinary, generic,);
+    sī generic { stp_recovery_scheduled_probe_sent(s.recovery, now, bytes,); sī s.in_outage% { stp_connection_cc_outage_probe_sent(s, seq, now,); } }
+    sī s.packets_in_flight%==0 { s.flight_charge%=0; }
+    s.flight_charge%=stp_math_max(s.flight_charge%,stp_cc_network_charge(bytes,),);
+    sī probe { s.probe_sequence% = seq; s.probe_identity% = seq; s.probe_sent_ns% = now; s.probe_size% = bytes;
+        // Freeze before this probe's ACK can lengthen the RTT-derived budget.
+        s.probe_fresh_until% = stp_math_add(now, stp_math_add(stp_recovery_stall_budget(s.recovery,),1000000000,),);
+    }
+    nisī { s.packets_in_flight% += 1; s.packets_sent% += 1; s.bytes_sent% += bytes; s.max_in_flight% = stp_math_max(s.max_in_flight%, s.packets_in_flight%,); }
+    #refer 1;
+}
+#vulgā prōcēdūra stp_connection_cc_ack_valid(@Stp_Connection_CC s; @Stp_Bitmap_Ack a; -> n1;) {
+    sī a.highest% >= s.next_sequence% { #refer 0; }
+    n64 bytes; n64 have; (bytes, have,) = stp_recovery_sent_bytes(s.recovery, a.sample_seq%,);
+    sī have == 0 && a.sample_seq% == s.probe_sequence% && a.sample_seq% < s.next_sequence% { bytes = s.probe_size%; have = 1; }
+    #refer have == 0 || bytes == a.sample_udp_payload_bytes%;
+}
+prōcēdūra stp_connection_cc_state_rate(@Stp_Connection_CC s; n64 t; @StpCongestionPolicy c; -> n64; n64;) {
+    sī s.startup_done%==0 { #refer (stp_connection_cc_startup_rate(s,s.startup_progress_ns%,),73,); }
+    n64 rate; n64 mode; (rate, mode,) = stp_cc_cubic_rate(t, s.event_rate_upps%, stp_cc_curve_k_ns(c, s.rtt_mean%,), c, s.regrowth_class%,); #refer (rate, mode,);
+}
+// In COMPETE a congestion event cuts the Cubic window: Wmax is the rate at the
+// event over the smoothed RTT. Returns (that rate, 1), or (0, 0) outside COMPETE.
+prōcēdūra stp_connection_cc_compete_event(@Stp_Connection_CC s; n64 now; -> n64; n1;) {
+    sī s.delay.regime% != STP_DELAY_COMPETE || s.startup_done% == 0 { #refer (0, 0,); }
+    f64 rtt_s = (f64)stp_math_max(s.rtt_mean%, 1,) * 0.0001;
+    n64 rate = s.actual_rate_upps%;
+    sī rate == 0 { s.delay.cubic_epoch_ns% = 0; #refer (0, 0,); }
+    s.delay.cubic_wmax% = (f64)rate * 0.000001 * rtt_s; s.delay.cubic_k_s% = stp_delay_cubic_k(s.delay.cubic_wmax%,);
+    s.delay.cubic_epoch_ns% = stp_math_max(now, 1,); s.delay.cubic_pass_ns% = now;
+    #refer (rate, 1,);
+}
+prōcēdūra stp_connection_cc_risk_note(@Stp_Connection_CC s; @Stp_CC_Result r; n64 queue;) {
+    n64 rtt = 0; sī s.rtt_mean% != 65535 { rtt = s.rtt_mean% * 100000; }
+    r.risk_count% += 1; r.risk_anchor% = s.event_rate_upps%; r.risk_rtt_ns% = rtt; r.risk_queue% = queue;
+}
+prōcēdūra stp_connection_cc_event(@Stp_Connection_CC s; @Stp_CC_Result r; n64 kind; n64 seq; n64 sent; n64 now;) {
+    sī sent == 0 || sent == 0xffffffffffffffff { s.accepted_missing_anchor% += 1; #refer; }
+    sī r.event_count% == 64 { s.accepted_dropped% += 1; #refer; }
+    n64 i = r.event_count%; r.events[i].kind% = kind; r.events[i].sequence% = seq; r.events[i].sent_ns% = sent; r.events[i].feedback_ns% = now; r.event_count% += 1;
+}
+prōcēdūra stp_connection_cc_cut(@Stp_Connection_CC s; n64 sent; n64 now; n64 ce; -> n1;) {
+    s.scratch_policy% = stp_cc_default_policy(); @StpCongestionPolicy c = s.scratch_policy; n64 rtt = s.rtt_mean% * 100000;
+    n64 guard = stp_math_add(stp_connection_cc_guard(s,), stp_math_u64((f64)rtt * c.event_guard_rtts%,),);
+    sī sent <= guard { #refer 0; }
+    // The single shifted curve is a conservative cut bound for old sends,
+    // not reconstructed historical throughput. No per-send curve history.
+    n64 dt = stp_math_sub(sent,s.event_time_ns%,); n64 k = stp_cc_curve_k_ns(c, s.rtt_mean%,); n64 discovered; n64 mode;
+    (discovered, mode,) = stp_connection_cc_state_rate(s, dt, c,);
+    sī ce && mode == 80 { (discovered, mode,) = stp_connection_cc_state_rate(s, (k + dt) / 2, c,); mode = 80; }
+    sī mode == 73 {
+        // One delivered-R0 backoff, then hand off to the unchanged normal
+        // congestion curve. No hint-generated event and no100pps floor.
+        discovered=stp_connection_cc_startup_rate(s,stp_math_sub(s.startup_progress_ns%,s.startup_rtt_ns%,),);
+    } aliter sī ce && (mode == 71 || mode == 83) { n64 pg = stp_math_u64((f64)s.event_rate_upps% * c.rate_pg%,); discovered = pg + stp_math_u64((f64)stp_math_sub(discovered, pg,) * 0.5,); }
+    aliter sī ce == 0 && mode != 82 { discovered = (discovered + stp_math_u64((f64)s.event_rate_upps% * c.rate_rp%,)) / 2; }
+    // The accepted cut that exits startup retracts its unobserved allowance.
+    // Read the pre-cut flag: subsequent normal-mode cuts use the unchanged curve.
+    sī s.startup_done%==0 { discovered=stp_math_min(discovered,stp_math_max(s.fresh.ceiling_upps%,s.shadow.ceiling_upps%,),); }
+    n1 undo = 0;
+    sī ce == 0 {
+        // The send rate can stand above what the path delivered: a loss event
+        // anchors at most at the acknowledged rate.
+        n64 capacity = stp_ack_capacity_upps(s.ack_capacity,); sī capacity != 0 { discovered = stp_math_min(discovered, capacity,); }
+        undo = stp_connection_cc_undo_event(s, now, c,);
+        stp_delay_loss_event(s.delay, now,);
+    }
+    // In COMPETE the event cuts the Cubic window; the rate recorded is the rate at the event.
+    n64 compete; n1 competing; (compete, competing,) = stp_connection_cc_compete_event(s, now,);
+    sī competing { discovered = compete; }
+    sī ce { s.regrowth_class% = STP_REGROWTH_MARKED; } nisī { s.regrowth_class% = STP_REGROWTH_LOSS; }
+    sī s.actual_rate_upps% { discovered = stp_math_min(discovered, s.actual_rate_upps%,); }
+    s.event_rate_upps% = stp_cc_local_rate_limit(discovered, s.max_pps%, s.have_max_pps%,);
+    s.event_time_ns% = now; stp_connection_cc_reset_local_guard(s, now,);
+    // reset_local_guard drops the undo record; this event's own is kept.
+    s.undo_valid% = undo;
+    s.app_limit_offset% = 0; s.loss_count% = 0; s.startup_done% = 1; #refer 1;
+}
+// The rate state restarts at now: the guard moves, a loss event before it can
+// no longer be undone, and the local service plan and shift are dropped.
+#vulgā prōcēdūra stp_connection_cc_reset_local_guard(@Stp_Connection_CC s; n64 now;) {
+    s.loss_guard_ns% = now; s.undo_valid% = 0; s.local_shift_ns% = 0; stp_connection_cc_retire_local_plan(s,);
+}
+// Rust retire_local_plan: the cached plan (due, accounted) is dropped; the shift stays.
+#vulgā prōcēdūra stp_connection_cc_retire_local_plan(@Stp_Connection_CC s;) {
+    s.local_service_due_ns% = 0xffffffffffffffff; s.local_accounted_ns% = 0;
+}
+// Before a loss event changes the rate state, records what undoing it puts
+// back (STP 5.0.0 loss_undo_event). 0 for the event that ends startup, which has
+// no curve to go back to.
+prōcēdūra stp_connection_cc_undo_event(@Stp_Connection_CC s; n64 now; @StpCongestionPolicy c; -> n1;) {
+    sī s.startup_done% == 0 || s.rtt_mean% == 65535 { #refer 0; }
+    n64 rtt_ns = s.rtt_mean% * 100000;
+    s.undo_next_seq% = s.undo_first_seq%; s.undo_trigger_seq% = s.undo_last_seq%; s.undo_event_ns% = now;
+    s.undo_deadline_ns% = stp_math_add(now, 4 * rtt_ns,); s.undo_tu% = s.current_tu%; s.undo_anchor_upps% = s.event_rate_upps%;
+    s.undo_age_ns% = stp_math_sub(now, s.event_time_ns%,); s.undo_k_ns% = stp_cc_curve_k_ns(c, s.rtt_mean%,); s.undo_class% = s.regrowth_class%;
+    s.undo_guard_ns% = stp_connection_cc_guard(s,); stp_delay_loss_state(s.delay, s.undo_delay,);
+    #refer 1;
+}
+// After the acknowledgements of an ACK are taken: undoes the last loss event if
+// every packet it judged lost was acknowledged (STP 5.0.0 loss_undo_check).
+#vulgā prōcēdūra stp_connection_cc_undo_check(@Stp_Connection_CC s; n64 now; -> n1;) {
+    n64 tail = s.tail%;
+    // Below this the loss detectors have judged every packet: the timeout below the tail, ACK holes below their cursor.
+    n64 judged = stp_math_min(stp_math_max(tail, s.hole_cursor%,), s.next_sequence%,);
+    sī s.undo_valid% == 0 { #refer 0; }
+    sī now > s.undo_deadline_ns% || s.in_outage% || s.current_tu% != s.undo_tu% || s.rtt_mean% == 65535 || stp_math_sub(judged, s.undo_next_seq%,) > STP_CC_CAPACITY {
+        s.undo_valid% = 0; #refer 0;
+    }
+    dum s.undo_next_seq% < judged {
+        n64 bit = s.undo_next_seq% ? STP_CC_CAPACITY; n64 word;
+        // Below the tail a packet not acknowledged is declared lost; from the tail on it is still waiting.
+        sī s.undo_next_seq% < tail { word = s.lost[bit / 64]%; } nisī { word = s.pending[bit / 64]%; }
+        sī ((word >> (bit ? 64)) & 1) != 0 { #refer 0; }
+        s.undo_next_seq% += 1;
+    }
+    sī s.undo_next_seq% <= s.undo_trigger_seq% { #refer 0; }
+    s.undo_valid% = 0;
+    sī stp_delay_undo_loss_event(s.delay, s.undo_delay, s.undo_event_ns%, now,) == 0 { #refer 0; }
+    s.scratch_policy% = stp_cc_default_policy();
+    // The curve of the RTT of now is entered where it reaches the rate the old curve had at the event.
+    n64 k = stp_cc_curve_k_ns(s.scratch_policy, s.rtt_mean%,); n64 age = s.undo_age_ns%;
+    sī k != s.undo_k_ns% && k != 0 && s.undo_k_ns% != 0 {
+        n64 hi; n64 have; (hi, have,) = stp_cc_rtt_reanchor_age(s.undo_age_ns%, s.undo_anchor_upps%, s.undo_k_ns%, k, s.scratch_policy, s.undo_class%,);
+        sī have { age = hi; }
+    }
+    s.event_rate_upps% = s.undo_anchor_upps%; s.event_time_ns% = stp_math_sub(now, age,);
+    sī s.app_limited% { s.app_limit_offset% = age; }
+    s.regrowth_class% = s.undo_class%; s.loss_guard_ns% = s.undo_guard_ns%;
+    // The local plan was made on the cut curve (retire_local_plan: keep the shift).
+    stp_connection_cc_retire_local_plan(s,);
+    s.loss_count% = 0; s.loss_events_undone% += 1;
+    #refer 1;
+}
+prōcēdūra stp_connection_cc_count_loss(@Stp_Connection_CC s; n64 seq; n64 sent; n64 now; -> n1;) {
+    sī seq < s.confirmed_before% { #refer 0; }
+    n64 rtt = s.rtt_mean% * 100000; sī stp_math_sub(now, s.loss_window_start_ns%,) > rtt { s.loss_window_start_ns% = now; s.loss_count% = 0; }
+    StpCongestionPolicy c = stp_cc_default_policy();
+    sī seq < s.ignore_loss_before% || sent <= stp_math_add(stp_connection_cc_guard(s,), stp_math_u64((f64)rtt * c.event_guard_rtts,),) { #refer 0; }
+    s.loss_count% = stp_math_add(s.loss_count%, 1,);
+    // Loss undo: the signals of the next event, first to last.
+    sī s.loss_count% <= 1 { s.undo_first_seq% = seq; } s.undo_last_seq% = seq;
+    #refer s.loss_count% >= c.loss_threshold;
+}
+prōcēdūra stp_connection_cc_newest(@Stp_Connection_CC s; n64 seq;) {
+    dum n64 i = 0; i < s.hole_newest_count% { sī s.hole_newest[i]% == seq { #refer; } i += 1; }
+    n64 incoming = seq; n64 valid = 1;
+    dum n64 i = 0; i < 3 { sī valid && (i >= s.hole_newest_count% || incoming > s.hole_newest[i]%) { n64 old = s.hole_newest[i]%; s.hole_newest[i]% = incoming; incoming = old; sī i >= s.hole_newest_count% { valid = 0; } } i += 1; }
+    s.hole_newest_count% = stp_math_min(s.hole_newest_count% + 1, 3,);
+}
+prōcēdūra stp_connection_cc_holes(@Stp_Connection_CC s; n64 now; @Stp_CC_Result r;) {
+    sī s.in_outage% || s.rtt_mean% == 65535 || s.hole_newest_count% < 3 { #refer; }
+    n64 grace = stp_math_max(s.rtt_mean% * 100000 / 16, 1000000,);
+    n64 seq = stp_math_max(stp_math_max(s.hole_cursor%, s.tail%,), s.ignore_loss_before%,); n64 covered = seq;
+    sī s.hole_count% { covered = stp_math_max(covered, s.hole_end[s.hole_count% - 1]%,); }
+    sī s.hole_newest[2]% > covered { n64 i = stp_math_min(s.hole_count%, 15,); s.hole_end[i]% = s.hole_newest[2]%; s.hole_since[i]% = now; s.hole_count% = stp_math_min(s.hole_count% + 1, 16,); }
+    StpCongestionPolicy c = stp_cc_default_policy(); n64 guard = stp_math_add(stp_connection_cc_guard(s,), stp_math_u64((f64)(s.rtt_mean% * 100000) * c.event_guard_rtts,),);
+    dum s.hole_count% {
+        n64 end = s.hole_end[0]%; sī end > seq && stp_math_sub(now, s.hole_since[0]%,) < grace { #dēsine; }
+        dum n64 i = 1; i < s.hole_count% { s.hole_end[i - 1]% = s.hole_end[i]%; s.hole_since[i - 1]% = s.hole_since[i]%; i += 1; } s.hole_count% -= 1;
+        dum seq < end {
+            n64 bit = seq ? STP_CC_CAPACITY; n64 mask = (n64)1 << (bit ? 64);
+            sī s.pending[bit / 64]% & mask { n64 sent = stp_connection_cc_send_time(s, seq,);
+                sī seq != s.probe_sequence% && sent != 0 && sent != 0xffffffffffffffff && sent > guard {
+                    n1 trigger = stp_connection_cc_count_loss(s, seq, sent, now,); s.confirmed_before% = seq + 1;
+                    sī trigger && stp_connection_cc_cut(s, sent, now, 0,) { stp_connection_cc_risk_note(s, r, 0,); stp_connection_cc_event(s, r, 0, seq, sent, now,); }
+                }
+            } seq += 1;
+        }
+    } s.hole_cursor% = seq;
+}
+#vulgā prōcēdūra stp_connection_cc_loss_observe(@Stp_Connection_CC s; n64 latency;) {
+    n64 sample = stp_math_max(latency, 100000,);
+    sī s.srtt_ns% == 0 { s.srtt_ns% = sample; s.rttvar_ns% = sample / 2; }
+    nisī { n64 diff = stp_math_sub(s.srtt_ns%, sample,) | stp_math_sub(sample, s.srtt_ns%,); s.rttvar_ns% = (3 * s.rttvar_ns% + diff) / 4; s.srtt_ns% = (7 * s.srtt_ns% + sample) / 8; }
+}
+#vulgā prōcēdūra stp_connection_cc_timeout(@Stp_Connection_CC s; n64 now; -> n64;) {
+    StpCongestionPolicy c = stp_cc_default_policy(); n64 minimum = stp_math_u64((f64)(s.rtt_mean% * 100000) * c.loss_timeout_rtts,) + 10000000;
+    #refer stp_math_max(stp_math_max(minimum, stp_math_add(s.srtt_ns%, stp_math_max(4 * s.rttvar_ns%, 1000000,),),), stp_math_min(stp_math_mul(stp_math_sub(now, s.last_ack_ns%,), 2,), 1000000000,),);
+}
+// Only newly evaluated evidence gets the startup allowance. Exiting startup
+// does not erase retained ceilings, delivery_last_rate or overlapping history.
+prōcēdūra stp_connection_cc_evidence_allowance(@Stp_Connection_CC s; -> n64;) {
+    sī s.startup_done%==0 { #refer 4; } #refer 2;
+}
+prōcēdūra stp_connection_cc_evidence_ack(@Stp_CC_Evidence e; n64 now; n64 packets; n64 latency; n64 rtt; n64 floor; n64 allowance; -> n1;) {
+    sī packets == 0 { #refer 0; }
+    e.ceiling_upps% = stp_math_max(e.ceiling_upps%, stp_math_mul(floor, allowance,),); e.packets% = stp_math_add(e.packets%, packets,); e.latency_ns% = stp_math_max(e.latency_ns%, latency,); e.oldest_send_ns% = stp_math_min(e.oldest_send_ns%, stp_math_sub(now, latency,),);
+    n64 span = stp_math_sub(now, e.start_ns%,); n64 feedback = stp_math_max(stp_math_max(stp_math_add(rtt, 10000000,), e.latency_ns%,), 1,);
+    n64 coverage = stp_math_max(span, stp_math_sub(now, e.oldest_send_ns%,),); n64 elapsed = stp_math_max(stp_math_add(span, e.previous_coverage_ns%,), coverage,);
+    sī elapsed >= feedback && (e.previous_packets% != 0 || span >= feedback) {
+        n64 rate = stp_cc_rate_mul_div(stp_math_add(e.packets%, e.previous_packets%,), 1000000000000000, elapsed,); n64 ceiling = stp_math_min(stp_math_mul(stp_math_max(rate, floor,), allowance,), STP_CC_MAX_RATE_UPPS,);
+        sī span < feedback { e.ceiling_upps% = stp_math_max(e.ceiling_upps%, ceiling,); } nisī { e.ceiling_upps% = ceiling; }
+    }
+    sī span < feedback { #refer 0; }
+    e.previous_packets% = e.packets%; e.previous_coverage_ns% = coverage; e.start_ns% = now; e.packets% = 0; e.latency_ns% = 0; e.oldest_send_ns% = 0xffffffffffffffff; #refer 1;
+}
+#vulgā prōcēdūra stp_connection_cc_resume_quiet(@Stp_Connection_CC s; n64 now; n64 quiet;) {
+    sī quiet < stp_math_add(s.rtt_mean% * 100000, 10000000,) { #refer; }
+    stp_connection_cc_evidence_init(s.fresh, now, s.fresh.ceiling_upps%,); stp_connection_cc_evidence_init(s.shadow, now, s.shadow.ceiling_upps%,); s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now;
+}
+#vulgā prōcēdūra stp_connection_cc_delivery_limit(@Stp_Connection_CC s; n64 proposed; -> n64;) { n64 ceiling = stp_math_max(s.fresh.ceiling_upps%, s.shadow.ceiling_upps%,); n64 rate = stp_math_min(proposed, stp_math_max(ceiling, s.delivery_last_rate%,),); s.delivery_last_rate% = rate; #refer rate; }
+#vulgā prōcēdūra stp_connection_cc_update_rtt(@Stp_Connection_CC s; n64 now;) {
+    sī s.rtt_cursor% == s.rtt_mean_cursor% { #refer; } s.rtt_mean_cursor% = s.rtt_cursor%; n64 previous = s.rtt_mean%; n64 sum = 0; n64 count = 0;
+    dum n64 i = 0; i < stp_math_min(s.rtt_cursor%, 16,) { sum += s.rtt_sums[i]%; count += s.rtt_counts[i]%; i += 1; }
+    s.rtt_mean% = stp_cc_quantized_rtt_mean(sum, count,); sī s.rtt_cursor% != 0 { s.telemetry.rtt_us% = s.rtt_mean% * 100; } sī s.rtt_mean% == previous { #refer; }
+    // The rolling RTT mean controls flight/loss, not startup's rate/shoulder.
+    sī s.startup_done%==0 { #refer; }
+    s.scratch_policy% = stp_cc_default_policy(); n64 oldk = stp_cc_curve_k_ns(s.scratch_policy, previous,); n64 newk = stp_cc_curve_k_ns(s.scratch_policy, s.rtt_mean%,);
+    n64 current = stp_math_sub(now, s.event_time_ns%,); n64 hi = 0; n64 have = 0;
+    sī previous == 65535 { hi = newk; have = 1; }
+    aliter sī oldk > 0 && newk > 0 { (hi, have,) = stp_cc_rtt_reanchor_age(current, s.event_rate_upps%, oldk, newk, s.scratch_policy, s.regrowth_class%,); }
+    sī have { s.event_time_ns% = stp_math_sub(now, hi,); sī s.app_limited% { s.app_limit_offset% = hi; } }
+}
+prōcēdūra stp_connection_cc_ack_pace(@Stp_Connection_CC s; n64 now; n64 ticks;) {
+    n64 slot = s.rtt_cursor% ? 16; s.rtt_sums[slot]% = (n64)(n32)ticks; s.rtt_counts[slot]% = 1; s.ack_arrivals[slot]% = now; s.rtt_cursor% += 1; s.rtt_samples% += 1;
+    n64 n = stp_math_min(s.rtt_cursor%, 16,); sī n < 2 { #refer; }
+    // A gap up to the peer's ACK delay is its ACK pacing whatever the RTT:
+    // below every_packets per max_delay its ACKs are timer-driven. Clamped at 2
+    // RTT alone, a slow sender on a short path was allowed one or two packets in
+    // flight per delayed ACK (STP 5.0.0: max(2 RTT, ACK.max_delay = 10 ms)).
+    n64 clamp = stp_math_max(s.rtt_mean% * 200000, 10000 * 1000,);
+    n64 sum = 0; n64 count = 0;
+    dum n64 i = 1; i < n { n64 cur = s.ack_arrivals[(s.rtt_cursor% - i) ? 16]%; n64 prev = s.ack_arrivals[(s.rtt_cursor% - 1 - i) ? 16]%; sī prev != 0 && cur > prev { sum += stp_math_min(cur - prev, clamp,); count += 1; } i += 1; }
+    sī count == 0 { #refer; } n64 mean = sum / count; n64 maximum = mean;
+    dum n64 i = 1; i < n { n64 cur = s.ack_arrivals[(s.rtt_cursor% - i) ? 16]%; n64 prev = s.ack_arrivals[(s.rtt_cursor% - 1 - i) ? 16]%; sī prev != 0 && cur > prev && cur - prev <= mean * 2 { maximum = stp_math_max(maximum, cur - prev,); } i += 1; }
+    s.ack_pace_estimate% = (n64)(n16)(maximum / 100000);
+}
+// A decoded ACK is required. BitmapAck::relevant masks bitmap bits by both
+// rings, then acknowledged() appends the independent sample AFTER the bitmap.
+// Next bitmap position >= bit whose packet is present in the ACK and still
+// pending or lost (960 when none): the bit-by-bit scan, a word at a time. Exact:
+// processing a receipt clears only its own ring bit, and the 960-wide window
+// cannot alias in the 262144-bit ring.
+prōcēdūra stp_connection_cc_ack_next(@Stp_Connection_CC s; @Stp_Bitmap_Ack a; n64 bit; -> n64;) {
+    dum bit < 960 {
+        n64 wi = bit / 64; n64 word = a.bitmap[wi]% >> (bit ? 64);
+        sī word {
+            n64 ring = (a.receipt_base% + bit) ? STP_CC_CAPACITY; n64 rw = ring / 64; n64 ro = ring ? 64;
+            n64 live = (s.pending[rw]% | s.lost[rw]%) >> ro;
+            sī ro { n64 rw2 = (rw + 1) ? (STP_CC_CAPACITY / 64); live |= (s.pending[rw2]% | s.lost[rw2]%) << (64 - ro); }
+            n64 h = word & live;
+            sī h {
+                n64 j = 0;
+                sī (h & 0xffffffff) == 0 { j += 32; h >>= 32; } sī (h & 0xffff) == 0 { j += 16; h >>= 16; }
+                sī (h & 0xff) == 0 { j += 8; h >>= 8; } sī (h & 0xf) == 0 { j += 4; h >>= 4; }
+                sī (h & 0x3) == 0 { j += 2; h >>= 2; } sī (h & 0x1) == 0 { j += 1; }
+                #refer bit + j;
+            }
+        }
+        bit = (wi + 1) * 64;
+    }
+    #refer 960;
+}
+#vulgā prōcēdūra stp_connection_cc_ack(@Stp_Connection_CC s; @Stp_Bitmap_Ack a; n64 now; n64 ecn_marked; @Stp_CC_Result r; -> n1;) {
+    stp_connection_cc_result_init(r,); sī stp_connection_cc_ack_valid(s, a,) == 0 { #refer 0; }
+    stp_connection_cc_pause_account(s,now,);
+    r.valid% = 1; r.highest% = a.highest%; s.last_peer_ns% = now; s.peer_ack_delay_us% = a.delay_us%; s.ack_packets% += 1;
+    n64 before_seed=s.startup_rtt_ns%; n64 bootstrap=stp_cc_local_rate_limit(s.event_rate_upps%,s.max_pps%,s.have_max_pps%,);
+    sī s.actual_rate_upps% { bootstrap=stp_math_min(bootstrap,s.actual_rate_upps%,); }
+    // Rust bootstrap_ubps: congestion_discovery_rate in network bytes at the pre-ACK TU.
+    n64 bootstrap_ubps=stp_math_mul(bootstrap,stp_cc_network_charge(s.current_tu%,),);
+    n1 ce=stp_ack_update_ce(s.peer_ce_count,a.ce_count%,s.next_sequence%,);
+    n64 delivered_bytes=0; n64 latency = 0; n64 fresh_packets = 0; n64 fresh_latency = 0; n64 shadow_packets = 0; n64 shadow_latency = 0;
+    n64 oldest = 0xffffffffffffffff; n64 oldest_seq = 0; n64 ticks = 0; n64 have_ticks = 0;
+    n64 bit = 0; n64 sample_done = 0; n64 sample_ring = a.sample_seq% ? STP_CC_CAPACITY;
+    n64 sample_in_bitmap = (n64)stp_ack_contains(a, a.sample_seq%,) && ((s.pending[sample_ring / 64]% | s.lost[sample_ring / 64]%) & ((n64)1 << (sample_ring ? 64))) != 0;
+    dum bit < 960 || sample_done == 0 {
+        n64 seq = a.sample_seq%; n64 from_bitmap = 0;
+        n64 hit = stp_connection_cc_ack_next(s, a, bit,);
+        sī hit < 960 { seq = a.receipt_base% + hit; from_bitmap = 1; bit = hit + 1; } nisī { bit = 960; }
+        sī from_bitmap == 0 { sī sample_done || sample_in_bitmap { #dēsine; } sample_done = 1; }
+        sī seq < s.next_sequence% && (s.has_highest_peer_acked% == 0 || seq > s.highest_peer_acked%) { s.highest_peer_acked% = seq; s.has_highest_peer_acked% = 1; }
+        n64 ring = seq ? STP_CC_CAPACITY; n64 mask = (n64)1 << (ring ? 64); n64 kind = 0;
+        sī seq >= s.tail% && seq < s.next_sequence% && (s.pending[ring / 64]% & mask) != 0 { s.pending[ring / 64]% &= 0xffffffffffffffff ^ mask; kind = 1; sī seq == s.probe_sequence% { kind = 2; } }
+        aliter sī seq < s.tail% && s.tail% - seq <= STP_CC_CAPACITY && (s.lost[ring / 64]% & mask) != 0 { s.lost[ring / 64]% &= 0xffffffffffffffff ^ mask; kind = 3; sī seq < s.ignore_loss_before% { kind = 4; } }
+        sī kind == 0 { #prōcēde; }
+        n64 sent = stp_connection_cc_send_time(s, seq,);
+        // ACKs sample retained exact send time, not the next4.194ms band.
+        // Loss/history quantization remains unchanged.
+        n64 exact; n64 have; (exact,have,)=stp_recovery_sent_time(s.recovery,seq,); sī have { sent=exact; }
+        n64 ordinary_bytes=0; @StpRecoverySent record=s.recovery.records[seq ? 3840];
+        sī record.sequence%==seq+1 && record.ordinary% { ordinary_bytes=stp_cc_network_charge((n64)record.bytes%,); }
+        // Pool window (V7-6): packets first acknowledged and their wire bytes (the sent size, else the current TU).
+        sī kind <= 2 {
+            n64 pool_bytes; n64 pool_have; (pool_bytes, pool_have,) = stp_recovery_sent_bytes(s.recovery, seq,);
+            sī pool_have == 0 || pool_bytes == 0 { pool_bytes = s.current_tu%; }
+            s.packets_acked% += 1; s.pool_acked_bytes% += stp_cc_network_charge(pool_bytes,);
+        }
+        n64 out = r.receipt_count%; r.receipts[out].sequence% = seq; r.receipts[out].sent_ns% = sent; r.receipts[out].kind% = kind; r.receipt_count% += 1;
+        sī stp_recovery_is_generic(s.recovery, seq,) == 0 { s.last_pacing_ack_ns% = now; }
+        sī stp_math_sub(now, s.last_ack_ns%,) >= 250000000 { s.p4_feedback_resume_ns% = now; } // 250 ms = STP_P4_GATE_SILENCE_NS
+        s.last_ack_ns% = now; s.outage_has_pending% = 0;
+        r.recovery_proof% |= stp_recovery_acknowledged(s.recovery, seq, now, s.current_tu%,);
+        sī kind <= 2 {
+            sī sent != 0 && sent != 0xffffffffffffffff { sī sent < oldest { oldest_seq = seq; } oldest = stp_math_min(oldest, sent,); }
+            sī kind == 2 { s.probe_sequence% = 0xffffffffffffffff; }
+            nisī { stp_connection_cc_newest(s, seq,); r.data_progress% = 1; adfirmā(s.packets_in_flight% > 0,); s.packets_in_flight% -= 1; }
+        } nisī { s.spurious_losses% += 1; sī kind == 4 { s.outage_ignored_spurious% += 1; } }
+        sī sent != 0 && sent != 0xffffffffffffffff {
+            n64 raw = stp_math_sub(now, sent,); latency = stp_math_max(latency, raw,);
+            sī (kind == 1 || kind == 3) && sent >= s.delivery_epoch_ns% { shadow_packets += 1; shadow_latency = stp_math_max(shadow_latency, raw,); sī sent >= s.receipt_not_before_ns% { fresh_packets += 1; fresh_latency = stp_math_max(fresh_latency, raw,); } }
+            sī (kind==1 || kind==3) && sent>=s.delivery_epoch_ns% {
+                delivered_bytes=stp_math_add(delivered_bytes,ordinary_bytes,);
+            }
+            sī seq == a.sample_seq% && a.delay_us% * 1000 < raw {
+                n64 sample = stp_math_max(raw - a.delay_us% * 1000, 100000,); s.min_rtt_ns% = stp_math_min(s.min_rtt_ns%, sample,); ticks = sample / 100000; have_ticks = 1; stp_delay_sample(s.delay, sample, now, s.startup_done% == 0,); stp_connection_cc_startup_sample(s,sample,now,);
+            }
+        }
+    }
+    sī latency { stp_connection_cc_loss_observe(s, latency,); }
+    stp_ack_capacity_acknowledged(s.ack_capacity, now, fresh_packets,);
+    n64 start = s.fresh.start_ns%; n64 floor=stp_connection_cc_rate_floor(s,); n64 allowance=stp_connection_cc_evidence_allowance(s,);
+    sī stp_connection_cc_evidence_ack(s.fresh, now, fresh_packets, fresh_latency, s.rtt_mean% * 100000, floor, allowance,) { s.receipt_not_before_ns% = start; }
+    stp_connection_cc_evidence_ack(s.shadow, now, shadow_packets, shadow_latency, s.rtt_mean% * 100000, floor, allowance,);
+    stp_connection_cc_startup_delivered(s,now,delivered_bytes,);
+    stp_connection_cc_undo_check(s, now,);
+    sī r.data_progress% { stp_connection_cc_holes(s, now, r,); }
+    sī have_ticks { stp_connection_cc_ack_pace(s, now, ticks,); }
+    // Rust: CE feedback records the oldest newly acked send as pending CE
+    // evidence (stp.rs ACK path), then a first-sample CE ends startup at the
+    // end of the ACK (startup_first_congestion) with that stored evidence.
+    sī ecn_marked || ce { n64 anchor = oldest; n64 seq = oldest_seq; sī oldest == 0xffffffffffffffff { anchor = stp_connection_cc_send_time(s, a.sample_seq%,); seq = a.sample_seq%; }
+        sī anchor != 0 && anchor != 0xffffffffffffffff { s.ecn_pending% = 1; s.ecn_sent_ns% = anchor; s.ecn_seq% = seq; }
+    }
+    sī before_seed==0 && (ecn_marked || ce) && s.startup_done%==0 && s.startup_rtt_ns% {
+        stp_connection_cc_update_rtt(s,now,);
+        // One ACK can promote TU before delivering the first RTT/CE. Compare
+        // network-byte rates, not a pre-promotion packet rate with a new-TU seed.
+        bootstrap=stp_math_max(bootstrap_ubps/stp_cc_network_charge(s.current_tu%,),1,);
+        n64 capped=stp_math_min(s.event_rate_upps%,bootstrap,); s.event_rate_upps%=capped; s.startup_done%=1;
+        s.event_time_ns%=now; stp_connection_cc_reset_local_guard(s,now,); s.app_limit_offset%=0; s.loss_count%=0;
+        stp_connection_cc_evidence_init(s.fresh,now,capped,); stp_connection_cc_evidence_init(s.shadow,now,capped,);
+        s.delivery_last_rate%=capped; s.receipt_not_before_ns%=now; s.delivery_epoch_ns%=now; s.app_limited_since_ns%=now; s.ecn_pending%=0;
+        // A CE that ends startup regrows like any CE event (marked), with its absolute slope.
+        s.regrowth_class%=STP_REGROWTH_MARKED;
+        stp_connection_cc_event(s,r,2,s.ecn_seq%,s.ecn_sent_ns%,now,);
+    }
+    #refer 1;
+}
+// Ordered finalization is separately budgeted. Early ACK holes are congestion
+// evidence only; they do NOT declare loss, release flight, or finalize FEC.
+#vulgā prōcēdūra stp_connection_cc_step(@Stp_Connection_CC s; n64 now; n64 budget; @Stp_CC_Result r;) {
+    stp_connection_cc_pause_account(s,now,); stp_connection_cc_result_init(r,); stp_connection_cc_update_rtt(s, now,);
+    sī s.ecn_pending% { s.ecn_pending% = 0; sī stp_connection_cc_cut(s, s.ecn_sent_ns%, now, 1,) { stp_connection_cc_risk_note(s, r, 1,); stp_connection_cc_event(s, r, 2, s.ecn_seq%, s.ecn_sent_ns%, now,); } }
+    n64 timeout = stp_connection_cc_timeout(s, now,); n64 remaining = stp_math_min(budget, 961,);
+    dum s.tail% < s.next_sequence% && remaining {
+        n64 seq = s.tail%; n64 bit = seq ? STP_CC_CAPACITY; n64 mask = (n64)1 << (bit ? 64); s.lost[bit / 64]% &= 0xffffffffffffffff ^ mask;
+        n64 lost = 0; n64 probe = 0; n64 sent = stp_connection_cc_send_time(s, seq,);
+        sī s.pending[bit / 64]% & mask {
+            // Rust: expiry ages the history-band send time (stp.rs send_time).
+            sī sent != 0 && (s.rtt_mean% == 0 || stp_math_sub(now, sent,) < timeout) { #dēsine; }
+            n64 evidence = sent; sī evidence == 0 { evidence = stp_math_sub(now, 4295000000,); }
+            sī seq == s.probe_sequence% { probe = 1; s.probe_sequence% = 0xffffffffffffffff; s.tu_probes_lost% += 1; }
+            nisī {
+                sī stp_connection_cc_count_loss(s, seq, evidence, now,) && stp_connection_cc_cut(s, evidence, now, 0,) { stp_connection_cc_risk_note(s, r, 0,); stp_connection_cc_event(s, r, 1, seq, sent, now,); }
+                adfirmā(s.packets_in_flight% > 0,); s.packets_in_flight% -= 1; s.packets_lost% += 1; sī seq < s.ignore_loss_before% { s.outage_ignored_losses% += 1; } s.lost[bit / 64]% |= mask; lost = 1;
+            }
+        }
+        s.pending[bit / 64]% &= 0xffffffffffffffff ^ mask;
+        n64 out = r.finalized_count%; r.finalized[out].sequence% = seq; r.finalized[out].sent_ns% = sent; r.finalized[out].lost% = lost; r.finalized[out].probe% = probe; r.finalized_count% += 1;
+        s.tail% += 1; remaining -= 1;
+    }
+    s.event_rate_upps% = stp_math_max(s.event_rate_upps%, stp_connection_cc_rate_floor(s,),); r.more% = s.tail% < s.next_sequence% && remaining == 0;
+}
+#vulgā prōcēdūra stp_connection_cc_deadline(@Stp_Connection_CC s; n64 now; -> n64;) {
+    n64 due = 0xffffffffffffffff; sī s.ecn_pending% || s.rtt_cursor% != s.rtt_mean_cursor% { due = now; }
+    sī s.tail% < s.next_sequence% { n64 seq = s.tail%; n64 bit = seq ? STP_CC_CAPACITY;
+        sī (s.pending[bit / 64]% & ((n64)1 << (bit ? 64))) == 0 { #refer now; }
+        n64 sent = stp_connection_cc_send_time(s, seq,); sī sent == 0 { #refer now; }
+        due = stp_math_min(due, stp_math_add(sent, stp_connection_cc_timeout(s, now,),),);
+    } #refer due;
+}
+#vulgā prōcēdūra stp_connection_cc_rate(@Stp_Connection_CC s; n64 now; -> n64; n64;) {
+    n64 t = stp_math_sub(now, s.event_time_ns%,); sī s.app_limited% { t = s.app_limit_offset%; }
+    s.scratch_policy% = stp_cc_default_policy(); n64 rate; n64 mode; (rate, mode,) = stp_connection_cc_state_rate(s, t, s.scratch_policy,); #refer (rate, mode,);
+}
+// Root calls this prelude after the outage gate and before step(), exactly the
+// service-loop ordering. Kept explicit so receive-only ACK processing does not
+// accidentally anchor startup or advance app-limited curve time.
+#vulgā prōcēdūra stp_connection_cc_service_anchor(@Stp_Connection_CC s; n64 now;) {
+    sī s.event_time_ns% == 0 { s.event_rate_upps% = 100000000; s.event_time_ns% = now; stp_connection_cc_reset_local_guard(s, now,); }
+    sī s.app_limited% { s.event_time_ns% = stp_math_sub(now, s.app_limit_offset%,); }
+    stp_connection_cc_out_hold_pause(s, now,);
+}
+// Time held by the pump-wide outgoing cap is not curve time. A hold covers the
+// whole interval since out_held_ns, so what local service already slid inside
+// it is not excluded a second time.
+#vulgā prōcēdūra stp_connection_cc_out_hold_pause(@Stp_Connection_CC s; n64 now;) {
+    sī s.out_held% == 0 { #refer; }
+    n64 local = stp_math_sub(s.local_shift_ns%, s.out_local_shift_ns%,);
+    n64 pause = stp_math_sub(stp_math_sub(now, s.out_held_ns%,), local,);
+    n64 before = s.event_time_ns%;
+    s.event_time_ns% = stp_math_max(stp_math_min(stp_math_add(before, pause,), now,), before,);
+    s.out_total_paused_ns% = stp_math_add(s.out_total_paused_ns%, s.event_time_ns% - before,);
+    s.out_held_ns% = stp_math_max(now, s.out_held_ns%,); s.out_local_shift_ns% = s.local_shift_ns%;
+}
+// Records, after a service, whether the shared level held this connection and
+// what it would send at without it. A hold starts at now.
+#vulgā prōcēdūra stp_connection_cc_out_hold_set(@Stp_Connection_CC s; n64 held; n64 want_upps; n64 now;) {
+    sī held && s.out_held% == 0 { s.out_held_ns% = now; s.out_local_shift_ns% = s.local_shift_ns%; }
+    s.out_held% = held; s.out_want_upps% = want_upps;
+}
+#vulgā prōcēdūra stp_connection_cc_app_limit(@Stp_Connection_CC s; n64 now; n64 has_data;) {
+    stp_connection_cc_pause_account(s,now,);
+    sī has_data==0 || s.app_limited% { s.startup_ack_ns%=now; }
+    sī has_data == 0 && s.app_limited% == 0 {
+        s.telemetry.cc_app_limited_entries% += 1;
+        s.app_limit_offset%=stp_math_sub(now,s.event_time_ns%,);
+        s.app_limited_since_ns%=now; s.app_limited%=1;
+    } aliter sī has_data && s.app_limited% {
+        stp_connection_cc_resume_quiet(s,now,stp_math_sub(now,s.app_limited_since_ns%,),);
+        s.event_time_ns%=stp_math_sub(now,s.app_limit_offset%,); s.app_limited%=0;
+    }
+}
+#vulgā prōcēdūra stp_connection_cc_apply_tu(@Stp_Connection_CC s; n64 tu; n64 now;) {
+    sī tu > s.max_udp_payload% { #refer; }
+    sī tu < s.current_tu% { s.probe_failed_count% = 0; s.probe_obsolete% = 1; }
+    n64 old=stp_cc_network_charge(s.current_tu%,); n64 charge=stp_cc_network_charge(tu,);
+    sī s.startup_done%==0 && s.startup_seed_ubps% && s.startup_rtt_ns% {
+        n64 raw=stp_cc_startup_byte_rate(s.startup_seed_ubps%,s.startup_rtt_ns%,s.startup_progress_ns%,s.expected_send_bytes_per_second%,)/old;
+        n64 limited=stp_cc_local_rate_limit(raw,s.max_pps%,s.have_max_pps%,);
+        sī limited<raw {
+            // A packet-rate cap must not bank hidden exponential progress
+            // that a larger TU could release as a network-byte-rate jump.
+            n64 ceiling=stp_math_max(stp_math_max(s.fresh.ceiling_upps%,s.shadow.ceiling_upps%,),s.delivery_last_rate%,);
+            n64 target=stp_math_min(limited,stp_math_max(ceiling,1,),)*old;
+            sī target<s.startup_seed_ubps% { s.startup_seed_ubps%=target; s.startup_progress_ns%=0; }
+            nisī {
+                n64 lo=0; n64 hi=s.startup_progress_ns%;
+                dum lo<hi { n64 mid=lo+(hi-lo)/2; sī mid<hi { mid+=1; }
+                    n64 bytes=stp_cc_startup_byte_rate(s.startup_seed_ubps%,s.startup_rtt_ns%,mid,s.expected_send_bytes_per_second%,);
+                    sī bytes<=target { lo=mid; } nisī { hi=mid-1; }
+                } s.startup_progress_ns%=lo;
+            } s.startup_ack_ns%=now;
+        }
+    }
+    // Integer conversion must not erase the one-micropps floor (notably max_pps=0).
+    // Zero actual rate still means no service sample.
+    s.event_rate_upps%=stp_math_max(stp_cc_rate_mul_div(s.event_rate_upps%,old,charge,),1,);
+    sī s.actual_rate_upps% { s.actual_rate_upps%=stp_math_max(stp_cc_rate_mul_div(s.actual_rate_upps%,old,charge,),1,); }
+    stp_delay_rescale(s.delay,old,charge,); stp_ack_capacity_rescale(s.ack_capacity,old,charge,);
+    s.delivery_last_rate%=stp_math_max(stp_cc_rate_mul_div(s.delivery_last_rate%,old,charge,),1,);
+    s.fresh.ceiling_upps%=stp_math_max(stp_cc_rate_mul_div(s.fresh.ceiling_upps%,old,charge,),1,);
+    s.shadow.ceiling_upps%=stp_math_max(stp_cc_rate_mul_div(s.shadow.ceiling_upps%,old,charge,),1,);
+    // Packet-count delivery windows cannot span a packet-size change.
+    stp_connection_cc_evidence_init(s.fresh,now,s.fresh.ceiling_upps%,);
+    stp_connection_cc_evidence_init(s.shadow,now,s.shadow.ceiling_upps%,);
+    s.receipt_not_before_ns%=now; s.delivery_epoch_ns%=now;
+    stp_recovery_effective_tu(s.recovery, s.current_tu%, tu, now,); s.current_tu% = tu;
+}
+#vulgā prōcēdūra stp_connection_cc_promote_tu(@Stp_Connection_CC s; n64 tu; n64 now; n64 pending_data_space_send;) {
+    sī tu > s.max_udp_payload% { #refer; }
+    sī tu>=s.max_udp_payload% && pending_data_space_send==0 { stp_recovery_startup_cancel(s.recovery,); }
+    sī pending_data_space_send { s.deferred_tu% = tu; s.have_deferred_tu% = 1; } nisī { s.have_deferred_tu% = 0; stp_connection_cc_apply_tu(s, tu, now,); }
+}
+// Revalidation is also maintenance while local TX retains prepared ciphertext:
+// expiration ends the guard without touching that packet or applying a TU.
+#vulgā prōcēdūra stp_connection_cc_revalidate_upward(@Stp_Connection_CC s; n64 now;) {
+    sī s.have_deferred_tu%==0 || s.deferred_tu%<=s.current_tu% { #refer; }
+    n64 tu=s.deferred_tu%;
+    n64 valid=s.in_outage%==0 && s.probe_obsolete%==0 && tu<=s.max_udp_payload% && s.deferred_sequence%==s.probe_identity% && s.deferred_sent%==s.probe_sent_ns% && now<=s.deferred_fresh_until% && stp_recovery_can_promote(s.recovery,tu,s.deferred_sent%,now,);
+    sī valid==0 { s.have_deferred_tu%=0; stp_recovery_upward_finished(s.recovery,tu,0,); }
+}
+#vulgā prōcēdūra stp_connection_cc_after_send(@Stp_Connection_CC s; n64 now; n64 copy_pending;) {
+    stp_connection_cc_revalidate_upward(s,now,);
+    sī s.have_deferred_tu%==0 || (copy_pending && s.deferred_tu%<s.current_tu%) { #refer; }
+    n64 tu=s.deferred_tu%; s.have_deferred_tu%=0;
+    sī tu>s.current_tu% { stp_recovery_upward_finished(s.recovery,tu,1,); }
+    stp_connection_cc_apply_tu(s,tu,now,);
+    sī tu>=s.max_udp_payload% { stp_recovery_startup_cancel(s.recovery,); }
+}
+// Recovery already uses arbitrary byte-sized midpoint TUs. Bound its candidate
+// without changing retry timing; share this gate so a ceiling cannot busy-wake.
+prōcēdūra stp_connection_cc_upward_plan(@Stp_Connection_CC s; n64 now; -> n64; n64; n64;) {
+    // Upstream refresh_tu_startup precedes every plan (service, prepare, finish).
+    stp_recovery_refresh_startup(s.recovery, s.current_tu%, s.probe_sent_ns%, s.probe_failed_count%, now,);
+    sī s.have_deferred_tu% { #refer (0,0,0,); }
+    n64 size; n64 due; n64 have; (size, due, have,) = stp_recovery_upward_plan(s.recovery, s.current_tu%, s.probe_sent_ns%, s.probe_failed_count%, now,);
+    sī have==0 || size<=s.current_tu% { #refer (0,0,0,); } #refer (size,due,1,);
+}
+#vulgā prōcēdūra stp_connection_cc_upward_deadline(@Stp_Connection_CC s; n64 now; -> n64;) {
+    n64 size; n64 due; n64 have; (size, due, have,) = stp_connection_cc_upward_plan(s,now,); sī have { #refer due; } #refer 0xffffffffffffffff;
+}
+#vulgā prōcēdūra stp_connection_cc_prepare_upward(@Stp_Connection_CC s; n64 now; -> n1;) {
+    n64 size; n64 due; n64 have; (size, due, have,) = stp_connection_cc_upward_plan(s,now,);
+    sī have == 0 || now < due { #refer 0; } stp_recovery_upward_issued(s.recovery, size,); s.probe_size% = size; s.probe_obsolete% = 0; s.probe_fresh_until%=0; #refer 1;
+}
+#vulgā prōcēdūra stp_connection_cc_finish_upward(@Stp_Connection_CC s; n64 success; n64 sent; n64 now; n64 pending_data_space_send;) {
+    s.probe_sequence% = 0xffffffffffffffff;
+    sī s.probe_obsolete% || s.probe_size% <= s.current_tu% || s.probe_size% > s.max_udp_payload% { stp_recovery_upward_finished(s.recovery, s.probe_size%, 0,); #refer; }
+    sī success {
+        sī s.in_outage% || (s.probe_fresh_until% && now>s.probe_fresh_until%) || stp_recovery_can_promote(s.recovery, s.probe_size%, sent, now,) == 0 { stp_recovery_upward_finished(s.recovery, s.probe_size%, 0,); #refer; }
+        s.deferred_sequence%=s.probe_identity%; s.deferred_sent%=sent;
+        s.deferred_fresh_until%=s.probe_fresh_until%;
+        sī s.deferred_fresh_until%==0 { s.deferred_fresh_until%=stp_math_add(sent,stp_math_add(stp_recovery_stall_budget(s.recovery,),1000000000,),); }
+        stp_connection_cc_promote_tu(s, s.probe_size%, now, pending_data_space_send,); s.probe_failed_count% = 0;
+        sī s.have_deferred_tu%==0 { stp_recovery_upward_finished(s.recovery,s.probe_size%,1,); }
+        // Resolve an unavailable prompt second trial immediately, not on data.
+        n64 size; n64 due; n64 have; (size,due,have,) = stp_connection_cc_upward_plan(s,now,);
+    } nisī { stp_recovery_upward_finished(s.recovery, s.probe_size%, 0,); stp_recovery_upward_failed(s.recovery, s.current_tu%, s.probe_size%, now,); s.probe_failed_count% = stp_math_add(s.probe_failed_count%, 1,); }
+}
+#vulgā prōcēdūra stp_connection_cc_downshift(@Stp_Connection_CC s; n64 now; n64 copy_pending; n64 pending_data_space_send;) {
+    s.probe_obsolete%=1; stp_recovery_downshifted(s.recovery, now,); sī copy_pending { s.deferred_tu% = stp_connection_cc_min_tu(s,); s.have_deferred_tu% = 1; } nisī { stp_connection_cc_promote_tu(s, stp_connection_cc_min_tu(s,), now, pending_data_space_send,); }
+}
+#vulgā prōcēdūra stp_connection_cc_expired(@Stp_Connection_CC s; n64 now; n64 authenticated_peer_liveness; -> n1;) {
+    n64 activity = s.last_ack_ns%; sī authenticated_peer_liveness { activity = stp_math_max(activity, s.last_peer_ns%,); } #refer stp_math_sub(now, activity,) >= 120000000000;
+}
+#vulgā prōcēdūra stp_connection_cc_should_enter_outage(@Stp_Connection_CC s; n64 now; -> n1;) {
+    #refer s.in_outage% == 0 && s.next_sequence% > s.tail% && s.outage_has_pending% && stp_math_sub(now, stp_math_max(s.outage_pending_ns%, s.last_ack_ns%,),) >= 2000000000;
+}
+prōcēdūra stp_connection_cc_record_outage_probe(@Stp_Connection_CC s; n64 seq; n64 now;) {
+    // Incoming-only traffic can extend expiry indefinitely. Probes outside the
+    // resumption ledger/age bound must not fill the pending ring and stop NAT keepalives.
+    dum n64 i=0; i<32 {
+        n64 sent=s.outage_probe_sent[i]%;
+        sī sent && stp_math_sub(now,sent,)>stp_math_max(s.outage_max_probe_age_ns%,4000000000,) {
+            s.outage_drain_until%=stp_math_max(s.outage_drain_until%,s.outage_probe_seq[i]%+1,);
+        } i+=1;
+    }
+    n64 i = s.outage_probe_cursor%;
+    sī s.outage_probe_sent[i]% { s.outage_drain_until%=stp_math_max(s.outage_drain_until%,s.outage_probe_seq[i]%+1,); }
+    s.outage_probe_seq[i]% = seq; s.outage_probe_sent[i]% = now; s.outage_probe_cursor% = (i + 1) ? 32;
+}
+// The outage stream replaces the 250 ms generic clock; both padding sizes and
+// a current-TU copy advance it. Cap at 3.9 s to leave service slack below 4 s.
+#vulgā prōcēdūra stp_connection_cc_outage_probe_sent(@Stp_Connection_CC s; n64 seq; n64 now;) {
+    stp_connection_cc_record_outage_probe(s, seq, now,); s.outage_next_probe_ns% = stp_math_add(now, s.outage_probe_interval_ns%,); s.outage_probe_interval_ns% = stp_math_min(stp_math_mul(s.outage_probe_interval_ns%, 2,), 3900000000,);
+}
+#vulgā prōcēdūra stp_connection_cc_outage_probe_due(@Stp_Connection_CC s; n64 now; -> n1;) { #refer s.in_outage% && s.tail% >= s.outage_drain_until% && now >= s.outage_next_probe_ns%; }
+#vulgā prōcēdūra stp_connection_cc_recent_outage_probe_acked(@Stp_Connection_CC s; @Stp_Bitmap_Ack a; n64 now; -> n1;) {
+    sī s.in_outage% == 0 { #refer 0; }
+    dum n64 i = 0; i < 32 { n64 seq = s.outage_probe_seq[i]%; n64 sent = s.outage_probe_sent[i]%; n64 bit = seq ? STP_CC_CAPACITY;
+        sī sent != 0 && sent >= s.outage_since_ns% && sent <= now && (a.sample_seq% == seq || stp_ack_contains(a, seq,)) && seq >= s.tail% && seq < s.next_sequence% && (s.pending[bit / 64]% & ((n64)1 << (bit ? 64))) != 0 && now - sent <= stp_math_max(s.outage_max_probe_age_ns%, 4000000000,) { #refer 1; } i += 1;
+    } #refer 0;
+}
+#vulgā prōcēdūra stp_connection_cc_drain_outage(@Stp_Connection_CC s; n64 budget; @Stp_CC_Result r;) {
+    stp_connection_cc_result_init(r,); n64 remaining = stp_math_min(budget, 961,);
+    dum s.tail% < s.outage_drain_until% && remaining {
+        n64 seq = s.tail%; n64 bit = seq ? STP_CC_CAPACITY; n64 mask = (n64)1 << (bit ? 64); n64 pending = (s.pending[bit / 64]% & mask) != 0; n64 lost = pending && seq != s.probe_sequence%;
+        sī pending { sī lost { adfirmā(s.packets_in_flight% > 0,); s.packets_in_flight% -= 1; s.packets_lost% += 1; s.outage_ignored_losses% += 1; s.lost[bit / 64]% |= mask; } nisī { s.tu_probes_lost% += 1; } }
+        s.pending[bit / 64]% &= 0xffffffffffffffff ^ mask; n64 i = r.finalized_count%; r.finalized[i].sequence% = seq; r.finalized[i].sent_ns% = stp_connection_cc_send_time(s, seq,); r.finalized[i].lost% = lost; r.finalized[i].probe% = pending && seq == s.probe_sequence%; r.finalized_count% += 1; s.tail% += 1; remaining -= 1;
+    }
+    r.more% = s.tail% < s.outage_drain_until%;
+    sī r.more% == 0 { s.probe_sequence% = 0xffffffffffffffff; stp_recovery_startup_cancel(s.recovery,); s.ecn_pending% = 0; s.loss_count% = 0; s.actual_rate_upps% = 0; }
+}
+#vulgā prōcēdūra stp_connection_cc_enter_outage(@Stp_Connection_CC s; n64 now; n64 budget; @Stp_CC_Result r;) {
+    stp_connection_cc_local_clear(s,now,); stp_connection_cc_retire_local_plan(s,);
+    sī s.have_deferred_tu% && s.deferred_tu%>s.current_tu% { s.have_deferred_tu%=0; }
+    s.probe_obsolete%=1; stp_recovery_startup_cancel(s.recovery,);
+    // No DATA is paced in an outage: nothing is held by, or claimed from, the pump-wide outgoing cap.
+    stp_connection_cc_out_hold_set(s, 0, 0, now,);
+    s.outage_pre_anchor% = s.event_rate_upps%; s.outage_pre_startup_done% = s.startup_done%; s.in_outage% = 1; s.outage_since_ns% = now; s.outage_probe_cursor% = 0;
+    dum n64 i = 0; i < 32 { s.outage_probe_seq[i]% = 0; s.outage_probe_sent[i]% = 0; i += 1; }
+    s.outage_next_probe_ns% = now; s.outage_probe_interval_ns% = 250000000; s.outage_resume_rate% = stp_math_min(stp_math_max(s.actual_rate_upps%, 1,), 100000000,); s.actual_rate_upps% = 0; s.outage_max_probe_age_ns% = stp_math_max(4000000000, 2 * s.rtt_mean% * 100000,); s.outage_drain_until% = s.next_sequence%; stp_connection_cc_drain_outage(s, budget, r,);
+}
+// Root shifts retained send-owner/receive-worker deadlines by the returned
+// paused ns and resets its pacing clock/credit when this resumes an outage.
+#vulgā prōcēdūra stp_connection_cc_resume_outage(@Stp_Connection_CC s; n64 now; -> n64;) {
+    sī s.in_outage% == 0 { #refer 0; } s.in_outage% = 0; n64 paused = stp_math_sub(now, s.outage_since_ns%,); s.ignore_loss_before% = s.next_sequence%; n64 short_resume = paused <= 1000000000 && s.outage_pre_startup_done%; n64 anchor = s.outage_resume_rate%; sī short_resume { anchor = s.outage_pre_anchor%; }
+    anchor = stp_math_max(stp_cc_local_rate_limit(anchor, s.max_pps%, s.have_max_pps%,), 1,);
+    // A broken path retires startup permanently. Resume normal CC from
+    // the conservative retained rate, never age/reseed through the outage.
+    s.startup_ack_ns%=now; s.recovery.next_probe%=stp_math_add(now,STP_RECOVERY_PERIOD,);
+    s.event_rate_upps% = anchor; s.event_time_ns% = now; stp_connection_cc_reset_local_guard(s, now,); stp_connection_cc_evidence_init(s.fresh, now, anchor,); stp_connection_cc_evidence_init(s.shadow, now, anchor,); s.delivery_last_rate% = anchor; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now; s.app_limited_since_ns% = now; s.startup_done% = 1;
+    dum n64 i = 0; i < 16 { s.ack_arrivals[i]% = 0; i += 1; } s.ack_pace_estimate% = 0; s.loss_count% = 0; s.loss_window_start_ns% = now; s.app_limit_offset% = 0; stp_delay_resume_outage(s.delay, now,); s.probe_failed_count% = 0; #refer paused;
+}
+// Exact parked_send_deadline from the pinned service loop. The general
+// deadline() above additionally requests immediate local bookkeeping work.
+#vulgā prōcēdūra stp_connection_cc_parked_send_deadline(@Stp_Connection_CC s; n64 now; -> n64;) {
+    n64 due = 0xffffffffffffffff;
+    sī s.tail% < s.next_sequence% {
+        n64 sent = stp_connection_cc_send_time(s, s.tail%,); sī s.rtt_mean% != 0 { sī sent == 0 { due = now; } nisī { due = stp_math_add(sent, stp_connection_cc_timeout(s, now,),); } }
+        sī s.outage_has_pending% { due = stp_math_min(due, stp_math_add(stp_math_max(s.outage_pending_ns%, s.last_ack_ns%,), 2000000000,),); }
+    }
+    sī s.in_outage% { due = stp_math_min(due, s.outage_next_probe_ns%,); } #refer due;
+}
+// ---- STP 5.0.0 delay response at connection level (congestion.rs delay_response) ----
+// What the path delivered: the delivery ceiling over its startup/steady allowance.
+prōcēdūra stp_connection_cc_delivered_upps(@Stp_Connection_CC s; -> n64;) {
+    #refer stp_math_max(s.fresh.ceiling_upps%, s.shadow.ceiling_upps%,) / stp_math_max(stp_connection_cc_evidence_allowance(s,), 1,);
+}
+// The delivery evidence starts over at rate (DeliveryGrowth::new).
+#vulgā prōcēdūra stp_connection_cc_delivery_restart(@Stp_Connection_CC s; n64 now; n64 rate;) {
+    stp_connection_cc_evidence_init(s.fresh, now, rate,); stp_connection_cc_evidence_init(s.shadow, now, rate,);
+    s.delivery_last_rate% = rate; s.receipt_not_before_ns% = now; s.delivery_epoch_ns% = now; s.app_limited_since_ns% = now;
+}
+// Startup ends with the queue above B: the anchor is the delivered rate plus a
+// quarter, at most the startup rate.
+prōcēdūra stp_connection_cc_end_startup_at_delivery(@Stp_Connection_CC s; n64 now;) {
+    n64 delivered = stp_connection_cc_delivered_upps(s,);
+    n64 anchor = stp_math_min(stp_math_mul(delivered, STP_DELAY_STARTUP_EXIT_ANCHOR_PCT,) / 100, stp_connection_cc_startup_rate(s, s.startup_progress_ns%,),);
+    s.event_rate_upps% = stp_math_max(stp_cc_local_rate_limit(anchor, s.max_pps%, s.have_max_pps%,), 1,);
+    s.event_time_ns% = now; stp_connection_cc_reset_local_guard(s, now,);
+    s.app_limit_offset% = 0; s.loss_count% = 0; s.startup_done% = 1;
+    stp_connection_cc_delivery_restart(s, now, s.event_rate_upps%,);
+}
+// Before the rate of a send pass: a COMPETE -> SOLO change re-anchors the curve
+// at the rate the Cubic window reached; COMPETE ends startup.
+#vulgā prōcēdūra stp_connection_cc_delay_pre_rate(@Stp_Connection_CC s; n64 now;) {
+    sī s.delay.resync% {
+        s.delay.resync% = 0; n64 rate = s.actual_rate_upps%;
+        sī rate != 0 {
+            s.event_rate_upps% = stp_math_max(stp_cc_local_rate_limit(stp_math_u64((f64)rate / stp_cc_default_policy().beta,), s.max_pps%, s.have_max_pps%,), 1,);
+            s.event_time_ns% = now; s.app_limit_offset% = 0;
+        }
+    }
+    sī s.delay.regime% == STP_DELAY_COMPETE && s.startup_done% == 0 { stp_connection_cc_end_startup_at_delivery(s, now,); }
+}
+// SOLO: a standing queue above max(B, M + 75 ms) (the lower of the last two window minimums)
+// clamps the rate to what was delivered and re-anchors the curve there.
+#vulgā prōcēdūra stp_connection_cc_queue_clamp(@Stp_Connection_CC s; n64 now; n64 rate; -> n64;) {
+    @Stp_Delay_Response d = s.delay;
+    n64 standing = stp_math_min(d.qwin_prev_min_ns%, d.qwin_min_ns%,);
+    n1 active = d.regime% == STP_DELAY_SOLO && d.probe% == STP_DELAY_PROBE_IDLE && s.startup_done% && s.app_limited% == 0 && s.in_outage% == 0
+        && d.min_rtt_ns% != 0 && d.qwin_prev_min_ns% != 0 && standing > stp_delay_clamp_threshold_ns(d.min_rtt_ns%,);
+    n64 delivered = stp_connection_cc_delivered_upps(s,);
+    d.queue_clamped% = active;
+    sī active == 0 || delivered == 0 { #refer rate; }
+    n64 r = stp_math_max(stp_math_min(rate, delivered,), STP_RATE_FLOOR_UPPS,);
+    s.event_rate_upps% = stp_math_max(stp_cc_local_rate_limit(stp_math_u64((f64)r / stp_cc_default_policy().beta,), s.max_pps%, s.have_max_pps%,), 1,);
+    s.event_time_ns% = now; s.app_limit_offset% = 0;
+    #refer r;
+}
+// COMPETE: the rate is the RFC 9438 window over the smoothed RTT. Returns (rate, 1), or (0, 0) in SOLO.
+#vulgā prōcēdūra stp_connection_cc_compete_rate(@Stp_Connection_CC s; n64 now; n64 curve; -> n64; n1;) {
+    @Stp_Delay_Response d = s.delay;
+    sī d.regime% != STP_DELAY_COMPETE || s.rtt_mean% == 65535 { #refer (0, 0,); }
+    f64 rtt_s = (f64)stp_math_max(s.rtt_mean%, 1,) * 0.0001;
+    sī d.cubic_epoch_ns% == 0 {
+        n64 start = stp_math_max(stp_connection_cc_delivery_bound(s, stp_cc_local_rate_limit(stp_math_max(curve, 1,), s.max_pps%, s.have_max_pps%,),), STP_RATE_FLOOR_UPPS,);
+        d.cubic_wmax% = (f64)start * 0.000001 * rtt_s; d.cubic_k_s% = 0.0; d.cubic_epoch_ns% = stp_math_max(now, 1,); d.cubic_pass_ns% = now;
+    }
+    // Time without demand does not grow the window.
+    sī s.app_limited% || s.out_held% { d.cubic_epoch_ns% = stp_math_max(stp_math_min(stp_math_add(d.cubic_epoch_ns%, stp_math_sub(now, d.cubic_pass_ns%,),), now,), 1,); }
+    d.cubic_pass_ns% = now;
+    f64 t = (f64)stp_math_sub(now, d.cubic_epoch_ns%,) * 0.000000001;
+    f64 w = stp_delay_cubic_window(t, d.cubic_k_s%, d.cubic_wmax%, rtt_s,);
+    #refer (stp_math_max(stp_math_u64(w / rtt_s * 1000000.0,), STP_RATE_FLOOR_UPPS,), 1,);
+}
+// Delivery bound without recording it (DeliveryGrowth::bound).
+#vulgā prōcēdūra stp_connection_cc_delivery_bound(@Stp_Connection_CC s; n64 proposed; -> n64;) {
+    #refer stp_math_min(proposed, stp_math_max(stp_math_max(s.fresh.ceiling_upps%, s.shadow.ceiling_upps%,), s.delivery_last_rate%,),);
+}
+// Whether the delay bound has held the flight lately with no loss event: the
+// loss-risk estimate then counts no rate.
+#vulgā prōcēdūra stp_connection_cc_delay_quiets_risk(@Stp_Connection_CC s; n64 now; -> n1;) {
+    sī s.startup_done% == 0 || s.rtt_mean% == 65535 { #refer 0; }
+    n64 rtt = s.rtt_mean% * 100000; @Stp_Delay_Response d = s.delay;
+    #refer d.binding_ns% != 0 && stp_math_sub(now, d.binding_ns%,) <= STP_DELAY_RISK_QUIET_HOLD_NS + 2 * rtt
+        && stp_math_sub(now, d.last_loss_event_ns%,) >= stp_math_mul(STP_DELAY_RISK_QUIET_RTTS, rtt,);
+}
+// The flight limit of a send pass in packets (congestion.rs allowed_flight).
+#vulgā prōcēdūra stp_connection_cc_allowed_flight(@Stp_Connection_CC s; n64 now; n64 rate; -> n64;) {
+    @Stp_Delay_Response d = s.delay; n64 rtt = s.rtt_mean%; n64 ack_pace_ns = s.ack_pace_estimate% * 100000;
+    n1 have_bound = d.min_rtt_ns% != 0; n64 bound = 0; sī have_bound { bound = stp_delay_bound_ns(d.min_rtt_ns%,) / 100000; }
+    n64 delivered = stp_connection_cc_delivered_upps(s,); sī delivered == 0 { delivered = rate; } nisī { delivered = stp_math_min(delivered, rate,); }
+    d.qwin_len_ns% = rtt * 100000;
+    n64 floor100 = stp_delay_floor_or(d, d.min_rtt_ns%,) / 100000;
+    n64 probe_cap = stp_math_max(stp_cc_rate_mul_div(delivered, floor100, 10000,) / 1000000 * STP_DELAY_DRAIN_SHARE_PCT / 100, STP_DELAY_DRAIN_FLIGHT,);
+    sī d.gate_pass_ns% != 0 {
+        f64 dt = (f64)stp_math_sub(now, d.gate_pass_ns%,); f64 b = 0.0; sī d.busy% { b = 1.0; }
+        d.busy_frac% = d.busy_frac% + (b - d.busy_frac%) * stp_math_fmin(dt / 2000000000.0, 1.0,);
+    }
+    sī have_bound {
+        n64 outage = s.in_outage%;
+        n1 steady = s.startup_done% && outage == 0 && rtt != 65535 && stp_math_sub(now, s.last_ack_ns%,) <= stp_math_max(stp_math_mul(4, ack_pace_ns,), STP_DELAY_ACK_STALL_MIN_NS,);
+        stp_delay_probe_pass(d, now, rtt * 100000, ack_pace_ns, steady, outage, s.packets_in_flight%, probe_cap,);
+        n1 over = rtt > bound;
+        sī over && outage == 0 && d.regime% != STP_DELAY_COMPETE { d.binding_ns% = now; }
+        sī over == 0 || outage || d.probe% != STP_DELAY_PROBE_IDLE { d.over_since_ns% = 0; }
+        aliter sī d.over_since_ns% == 0 { d.over_since_ns% = now; }
+        n1 sustained = d.over_since_ns% != 0 && stp_math_sub(now, d.over_since_ns%,) >= stp_math_max(bound * 100000, STP_DELAY_STARTUP_EXIT_MIN_NS,);
+        sī sustained && s.startup_done% == 0 && outage == 0 { stp_connection_cc_end_startup_at_delivery(s, now,); }
+    }
+    n1 compete = d.regime% == STP_DELAY_COMPETE;
+    n64 flight_rtt = rtt; sī have_bound && compete == 0 { flight_rtt = stp_math_min(rtt, bound,); }
+    n64 bdp = stp_cc_rate_mul_div(rate, flight_rtt, 10000,); n64 saw = stp_cc_rate_mul_div(rate, s.ack_pace_estimate%, 10000,);
+    n64 allowed = stp_math_max(stp_math_add(bdp, saw,) / 1000000, 1,);
+    sī have_bound && d.probe% != STP_DELAY_PROBE_IDLE { allowed = stp_math_min(allowed, stp_math_max(d.probe_cap%, STP_DELAY_DRAIN_FLIGHT,),); }
+    sī have_bound == 0 || compete {
+        n64 charge = stp_cc_network_charge(s.current_tu%,);
+        allowed = stp_math_max(stp_cc_rate_mul_div(allowed, charge, stp_math_max(charge, s.flight_charge%,),), 1,);
+    }
+    d.ack_pace_ns% = ack_pace_ns;
+    sī d.gate_pass_ns% != 0 && d.flight_gated% { d.flight_gated_ns% = stp_math_add(d.flight_gated_ns%, stp_math_sub(now, d.gate_pass_ns%,),); }
+    d.gate_pass_ns% = now;
+    #refer allowed;
+}
+// ---- STP 5.0.0 OutShare: this connection's part in the pump-wide outgoing cap ----
+// OutShare demand: what the connection may send without the level, if it has
+// data waiting, and at least what it recently sent (the larger of the last two windows).
+#vulgā prōcēdūra stp_out_share_demand(@Stp_Connection_CC s; -> n64;) { #refer stp_math_max(stp_math_max(s.out_want_upps%, s.out_used0_upps%,), s.out_used1_upps%,); }
+// One connection in OutTotal::update. sequence counts its sent packets. Returns
+// 1 when it claims a share (not in an outage: an outage sends no DATA).
+#vulgā prōcēdūra stp_out_share_visit(@Stp_Connection_CC s; n64 phase; n64 sequence; n64 elapsed; -> n1;) {
+    sī phase == 1 { s.out_mark% = sequence; s.out_used0_upps% = 0; s.out_used1_upps% = 0; }
+    aliter sī phase == 2 {
+        n64 sent = stp_math_sub(sequence, s.out_mark%,); s.out_mark% = sequence;
+        s.out_used1_upps% = s.out_used0_upps%; s.out_used0_upps% = stp_math_mul_div(sent, 1000000000000000, stp_math_max(elapsed, 1,), 0,);
+    }
+    sī s.in_outage% { s.out_held% = 0; s.out_want_upps% = 0; #refer 0; }
+    #refer 1;
+}

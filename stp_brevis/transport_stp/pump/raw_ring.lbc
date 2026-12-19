@@ -1,0 +1,44 @@
+// Borrow/commit view of the NET port V2 byte ring. Identical record layout on
+// Linux, Serenum, and intermediate writer rings. No allocation or locks.
+#invocā "../../fulcra/serenum_port_v2.lbc"
+#invocā "../../fulcra/stp_atomic.lbc"
+#vulgā plexus Stp_Raw_Ring { @n8 data; n64 bytes; @n64 write; @n64 read; }
+#vulgā plexus Stp_Raw_Record { @n8 data; n64 len; n64 stamp; n64 end; }
+#vulgā prōcēdūra stp_raw_ring_init(@Stp_Raw_Ring ring; @n8 data; n64 bytes; @n64 write; @n64 read; -> n1;)
+{
+   sī port_ring_shape_ok(data,bytes,)==0 || write==0 || read==0 || ((n64)write & 7) || ((n64)read & 7) { #refer 0; }
+   ring.data%=data; ring.bytes%=bytes; ring.write%=write; ring.read%=read; #refer 1;
+}
+#vulgā prōcēdūra stp_raw_ring_push(@Stp_Raw_Ring ring; @n8 data; n64 len; n64 stamp; -> n1;)
+{ #refer port_ring_push(ring.data%,ring.bytes%,ring.write%,ring.read%,[]n8.{data,len,},stamp,); }
+// 1 borrowed,0 empty,-1 corrupt (discarded). At most one wrap marker checked.
+#vulgā prōcēdūra stp_raw_ring_peek(@Stp_Raw_Ring ring; @Stp_Raw_Record out; -> s64;)
+{
+   out.data%=0; out.len%=0; out.stamp%=0; out.end%=0;
+   sī port_ring_shape_ok(ring.data%,ring.bytes%,)==0 { #refer -1; }
+   n64 w=stp_atomic_load(ring.write%,); n64 r=stp_atomic_load(ring.read%,); sī w==r { #refer 0; }
+   n64 have=w-r; n64 at=r & (ring.bytes%-1);
+   sī have>ring.bytes% || (have & 7) || (r & 7) { stp_atomic_store(ring.read%,w,); #refer -1; }
+   n64 len=(n64)((@n16)(ring.data%+(@n8)at))%;
+   sī len==0 {
+      n64 rest=ring.bytes%-at; n64 next=(n64)((@n16)ring.data%)%;
+      sī rest>=have || rest>=port_ring_need(PORT_RING_MAX_PACKET,) || next==0 || next>PORT_RING_MAX_PACKET || port_ring_need(next,)<=rest { stp_atomic_store(ring.read%,w,); #refer -1; }
+      r+=rest; at=0; have=w-r; len=next;
+   }
+   n64 need=port_ring_need(len,);
+   sī len>PORT_RING_MAX_PACKET || at+need>ring.bytes% || need>have || ((@n16)(ring.data%+(@n8)(at+2)))%!=0 || ((@n32)(ring.data%+(@n8)(at+4)))%!=0 { stp_atomic_store(ring.read%,w,); #refer -1; }
+   out.data%=ring.data%+(@n8)(at+16); out.len%=len; out.stamp%=((@n64)(ring.data%+(@n8)(at+8)))%; out.end%=r+need; #refer 1;
+}
+#vulgā prōcēdūra stp_raw_ring_commit(@Stp_Raw_Ring ring; @Stp_Raw_Record record;)
+{ stp_atomic_store(ring.read%,record.end%,); }
+// Zip without changing the format, timestamps or ownership on destination full.
+// Each producer acquires its own ring once per epoch; zipper is sole dst writer.
+#vulgā prōcēdūra stp_raw_ring_zip(@Stp_Raw_Ring dst; @Stp_Raw_Ring src; n64 packets; -> n64;)
+{
+   sī dst==src || dst.data%==src.data% { #refer 0; }
+   @Stp_Raw_Record record=campō_adlocā<Stp_Raw_Record,>(1,).i; n64 moved=0;
+   dum moved<packets && stp_raw_ring_peek(src,record,)==1 {
+      sī stp_raw_ring_push(dst,record.data%,record.len%,record.stamp%,)==0 { #refer moved; }
+      stp_raw_ring_commit(src,record,); moved+=1;
+   } #refer moved;
+}

@@ -1,0 +1,64 @@
+// sizes: print sizeof of STP persistent records and stp_context_required_bytes for profiles.
+#invocā "../../../fulcra/cli_fs.lbc" nexibus { cli_main = sizes_main; }
+#invocā "../../../fulcra/print.lbc"
+#invocā "../../context.lbc"
+#invocā "../../endpoint.lbc"
+#invocā "../../connection.lbc"
+#invocā "../../receive/receiver.lbc"
+#invocā "../../send/queue.lbc"
+#invocā "../../send/policy.lbc"
+#invocā "../../wirehair/codec.lbc"
+prōcēdūra one([]n8 name; @Stp_Context_Config c;)
+{
+   n64 b=stp_context_required_bytes(c,1,);
+   print("profile {} peers={} queues={} sources={} units={} tags={} rx_slots={} ring={} msgslots={} codec_slots={} codec_bytes={} required={}\n",name,c.peers%,c.queues%,c.sources%,c.units%,c.tags%,c.rx_slots%,c.ring_capacity%,c.message_slots%,c.codec_slots%,stp_context_codec_bytes(c,),b,);
+}
+prōcēdūra sizes_main()
+{
+   print("Stp_Endpoint {}\n",quot_octētī(Stp_Endpoint),);
+   print("Stp_Endpoint_Peer {}\n",quot_octētī(Stp_Endpoint_Peer),);
+   print("Stp_Endpoint_Event {}\n",quot_octētī(Stp_Endpoint_Event),);
+   print("Stp_Endpoint_Buffer {}\n",quot_octētī(Stp_Endpoint_Buffer),);
+   print("Stp_Endpoint_Send {}\n",quot_octētī(Stp_Endpoint_Send),);
+   print("Stp_Endpoint_Lane {}\n",quot_octētī(Stp_Endpoint_Lane),);
+   print("Stp_Endpoint_Ledger {}\n",quot_octētī(Stp_Endpoint_Ledger),);
+   print("Stp_Endpoint_Control {}\n",quot_octētī(Stp_Endpoint_Control),);
+   print("Stp_Connection {}\n",quot_octētī(Stp_Connection),);
+   print("Stp_Connection_Config {}\n",quot_octētī(Stp_Connection_Config),);
+   print("Stp_Connection_Queue_Config {}\n",quot_octētī(Stp_Connection_Queue_Config),);
+   print("Stp_Send_Queue {}\n",quot_octētī(Stp_Send_Queue),);
+   print("Stp_Send_Policy {}\n",quot_octētī(Stp_Send_Policy),);
+   print("Stp_Send_Source {}\n",quot_octētī(Stp_Send_Source),);
+   print("Stp_Send_Unit {}\n",quot_octētī(Stp_Send_Unit),);
+   print("Stp_Send_Tag {}\n",quot_octētī(Stp_Send_Tag),);
+   print("Stp_Rx_Slot {}\n",quot_octētī(Stp_Rx_Slot),);
+   print("Stp_Wh_Work {}\n",quot_octētī(Stp_Wh_Work),);
+   print("Stp_Codec_Pool {}\n",quot_octētī(Stp_Codec_Pool),);
+   print("Stp_Connection_Stats {}\n",quot_octētī(Stp_Connection_Stats),);
+   print("Stp_Rx_Seq_Tracker {}\n",quot_octētī(Stp_Rx_Seq_Tracker),);
+   print("Stp_Association {}\n",quot_octētī(Stp_Association),);
+   print("Stp_Connection_CC {}\n",quot_octētī(Stp_Connection_CC),);
+   print("Stp_Receiver {}\n",quot_octētī(Stp_Receiver),);
+   print("Stp_Send_Ids {}\n",quot_octētī(Stp_Send_Ids),);
+   print("Stp_Ack_Receiver {}\n",quot_octētī(Stp_Ack_Receiver),);
+   print("Stp_Replay_Space {}\n",quot_octētī(Stp_Replay_Space),);
+   print("StpFecState {}\n",quot_octētī(StpFecState),);
+   print("Stp_Send_Multi {}\n",quot_octētī(Stp_Send_Multi),);
+   print("Stp_Receive_Result {}\n",quot_octētī(Stp_Receive_Result),);
+   print("Stp_Noise {}\n",quot_octētī(Stp_Noise),);
+   print("Stp_Packet_Crypto {}\n",quot_octētī(Stp_Packet_Crypto),);
+   print("StpRecovery {}\n",quot_octētī(StpRecovery),);
+   print("Stp_Connection_Event {}\n",quot_octētī(Stp_Connection_Event),);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); one("default",c,);
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=128; one("default_p128",c,);
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=1024; one("default_p1024",c,);
+   // serenum_website cursus_site.lbc:767
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=128; c.queues%=4; c.sources%=256; c.units%=1024; c.message_slots%=256; c.ring_capacity%=1024; one("site_p128",c,);
+   // browser link protocol_cursus.lbc:1574
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=2; c.queues%=4; c.sources%=32; c.units%=128; c.message_slots%=64; c.ring_capacity%=128; one("browser_p2",c,);
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=1024; c.queues%=1; c.sources%=4; c.units%=8; c.tags%=64; c.rx_slots%=16; one("small_p1024",c,);
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=1; one("default_p1",c,);
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=2; one("default_p2",c,);
+   cli_exit(0,);
+}

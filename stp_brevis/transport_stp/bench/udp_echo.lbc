@@ -1,0 +1,102 @@
+// udp_echo: Serenum NET V2 owned-port UDP echo + hand-off latency probe (night-appport).
+// Usage: udp_echo PORT SECONDS
+// Echoes every datagram back to its source. A payload starting with 'T' (>=24 bytes) gets
+// bytes 8..15 overwritten with the WM->app RX hand-off latency in microseconds (now - the
+// WM's enqueue stamp) and 16..23 with the number of packets drained in that pass.
+// At the end prints a log2 histogram of RX hand-off latency and the WM-side TX sojourn
+// diagnostics from the port page (app push -> WM pop).
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=echo_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/serenum_platform.lbc"
+#invocā "../../fulcra/serenum_udp.lbc"
+#invocā "../../fulcra/serenum_udp_frame.lbc"
+#invocā "../../fulcra/serenum_port_v2.lbc"
+
+variābilis Stp_Serenum_Udp udp;
+variābilis Stp_Ipv6_Udp_From from;
+variābilis [4]Sleep_Predicate predicates;
+variābilis Net_Sleep sleep;
+variābilis n64 clock_hz;
+variābilis [32]n64 hist;
+variābilis [32]n64 batch_hist;
+variābilis n64 lat_sum;
+variābilis n64 lat_max;
+variābilis n64 echoed;
+variābilis n64 refused;
+variābilis n64 rejected;
+variābilis n64 waits;
+variābilis n64 passes;
+
+prōcēdūra fail(n64 line;) { print("FAIL udp_echo line={}\n",line,); cli_exit(1,); }
+prōcēdūra bare([]n8 text; -> n64;) { sī text.m>3 && text[1]%==':' && text[2]%=='/' { #refer 3; } #refer 0; }
+prōcēdūra number([]n8 text; -> n64;)
+{ n64 i=bare(text,); n64 n=0; sī text.m<=i || text.m-i>=20 { fail(1,); } dum i<text.m { sī text[i]%<'0' || text[i]%>'9' { fail(2,); } n=n*10+(n64)(text[i]%-'0'); i+=1; } #refer n; }
+prōcēdūra hex16(@n8 ip;) { []n8 digits="0123456789abcdef"; []n8 text=campō_adlocā<n8,>(32,); dum n64 i=0; i<16 { n64 b=(n64)(ip+(@n8)i)%; text[2*i]%=digits[b>>4]%; text[2*i+1]%=digits[b & 15]%; i+=1; } cli_print(text,); }
+prōcēdūra us_of(n64 ticks; -> n64;) { #refer ticks*1000000/clock_hz%; }
+prōcēdūra log2b(n64 v; -> n64;) { n64 b=0; dum v>1 && b<31 { v=v>>1; b+=1; } #refer b; }
+prōcēdūra wr64(@n8 p; n64 at; n64 v;) { dum n64 i=0; i<8 { (p+(@n8)(at+i))%=(n8)(v>>(8*i)); i+=1; } }
+prōcēdūra rd64(@n8 p; n64 at; -> n64;) { n64 v=0; dum n64 i=0; i<8 { v|=((n64)(p+(@n8)(at+i))%)<<(8*i); i+=1; } #refer v; }
+variābilis [1500]n8 blastbuf;
+variābilis [16]n8 blast_ip;
+// 'B' request: count at 8, size at 16, seconds at 24 (0 = 20). Sends count datagrams of size back to the source as fast as the TX ring takes them.
+prōcēdūra blast(@n8 d; n64 port;)
+{
+   n64 count=rd64(d,8,); n64 size=rd64(d,16,); sī size<16 { size=16; } sī size>1400 { size=1400; }
+   n64 secs=rd64(d,24,); sī secs==0 || secs>600 { secs=20; }   // optional duration at 24 (net-fair: long floods)
+   n64 t0=rdtime(); n64 full=0; n64 i=0; n64 end=t0+secs*clock_hz%;
+   dum i<count && rdtime()<end {
+      blastbuf[0]%=(n8)0x44; wr64(blastbuf[0],8,i,);
+      s64 s=stp_serenum_udp_sendto(udp,blast_ip[0],port,blastbuf[0],size,0,0,);
+      sī s==1 { i+=1; } nisī { full+=1; syscall_yield(); }
+   }
+   n64 us=us_of(rdtime()-t0,);
+   print("BLAST sent={} size={} us={} full_yields={} pps={}\n",i,size,us,full,i*1000000/(us+1),);
+}
+prōcēdūra word(n64 off; -> n64;) { #refer stp_serenum_word(udp.port,off,)%; }
+
+prōcēdūra echo_main()
+{
+   [][]n8 a=cli_args();
+   sī a.m!=2 { print("usage: udp_echo PORT SECONDS\n",); cli_exit(2,); }
+   n64 port=number(a[0]%,); n64 seconds=number(a[1]%,);
+   n64 hz=syscall_get_timer_tick_rate(); sī hz==0 { fail(3,); } clock_hz%=hz;
+   n64 status=2; n64 t0=rdtime();
+   dum 1 { status=stp_serenum_udp_open_general(udp,port,); sī status!=2 || rdtime()-t0>10*hz { #dēsine; } syscall_sleep_until_any(0,0,rdtime()+hz/10,); }
+   sī status!=0 { print("FAIL open status={}\n",status,); cli_exit(1,); }
+   cli_print("LEASE ",); hex16(udp.port.address[0],); print(" port={}\n",port,);
+   n64 end_ns=stp_serenum_now()+seconds*1000000000;
+   dum stp_serenum_now()<end_ns {
+      stp_serenum_udp_watch(udp,sleep,predicates[0],);
+      passes%+=1;
+      n64 n=0; n64 got=0;
+      dum n<64 {
+         s64 r=stp_serenum_udp_recvfrom(udp,from,);
+         sī r==0 { #dēsine; }
+         n+=1;
+         sī r!=1 { rejected%+=1; #prōcēde; }
+         n64 lat=0; n64 now=rdtime(); sī now>from.enqueue_ticks% { lat=now-from.enqueue_ticks%; }
+         n64 us=us_of(lat,); lat_sum%+=us; sī us>lat_max% { lat_max%=us; } hist[log2b(us,)]%+=1;
+         got+=1;
+         // 'S' + seconds at 8: stop reading for that long, so the port's RX ring fills (net-fair receive test).
+         sī from.payload.len%>=16 && from.payload.data%%==(n8)0x53 { n64 ss=rd64(from.payload.data%,8,); sī ss>600 { ss=600; } syscall_sleep_until_any(0,0,rdtime()+ss*clock_hz%,); #prōcēde; }
+         sī from.payload.len%>=24 && from.payload.data%%==(n8)0x42 { dum n64 k=0; k<16 { blast_ip[k]%=(from.source[0]+(@n8)k)%; k+=1; } blast(from.payload.data%,from.source_port%,); #prōcēde; }
+         @n8 d=from.payload.data%; n64 len=from.payload.len%;
+         sī len>=48 && d%==(n8)0x54 { wr64(d,8,us,); wr64(d,16,got,); wr64(d,40,us_of(now,),); }
+         s64 s=stp_serenum_udp_sendto(udp,from.source[0],from.source_port%,d,len,0,0,);
+         sī s==1 { echoed%+=1; } nisī { refused%+=1; }
+      }
+      sī got { batch_hist[log2b(got,)]%+=1; }
+      sī n==0 { waits%+=1; stp_serenum_udp_wait(sleep,end_ns,0,); }
+   }
+   n64 rx=echoed%+refused%;
+   print("ECHO echoed={} refused={} rejected={} passes={} waits={}\n",echoed%,refused%,rejected%,passes%,waits%,);
+   sī rx { print("RXLAT_US mean={} max={}\n",lat_sum%/rx,lat_max%,); }
+   cli_print("RXLAT_HIST_LOG2US",); dum n64 i=0; i<24 { print(" {}",hist[i]%,); i+=1; } cli_print("\n",);
+   cli_print("BATCH_HIST_LOG2",); dum n64 i=0; i<8 { print(" {}",batch_hist[i]%,); i+=1; } cli_print("\n",);
+   n64 popped=word(0x208,);
+   print("PORT tx_sent={} tx_popped={} deferred={} rx_dropped={} rx_delivered={} threshold={} turns={}\n",word(0x60,),popped,word(0x210,),word(0x68,),word(0x70,),word(0x200,),word(0x230,),);
+   n64 soj_mean=0; sī popped { soj_mean=us_of(word(0x220,),)/popped; }
+   print("TXSOJ_US mean={} max={} ema_us={}\n",soj_mean,us_of(word(0x228,),),us_of(word(0x218,),),);
+   stp_serenum_udp_close(udp,);
+   print("PASS udp_echo\n",); cli_exit(0,);
+}

@@ -1,0 +1,32 @@
+// Application-frame UDP port demultiplexer. Owns the shared RX-ring consumer.
+// Bounded packets AND fresh clock deadline; handlers must not retain ring data.
+#invocā "raw_ring.lbc"
+#invocā "../../fulcra/serenum_udp_frame.lbc"
+#invocā "../../fulcra/stp_udp_packet.lbc"
+#invocā "../wire.lbc"
+#vulgā Stp_Raw_Ring; #vulgā Stp_Raw_Record; #vulgā Stp_Udp_Packet;
+#vulgā plexus Stp_Udp_Route { n64 port; @n8 context; @prōc(@n8; @Stp_Udp_Packet; -> n1;) ingest; }
+#vulgā plexus Stp_Udp_Dispatch_Stats { n64 records; n64 malformed; n64 unknown_port; n64 accepted; n64 refused; n64 corrupt; }
+#vulgā prōcēdūra stp_udp_dispatch(@Stp_Raw_Ring ring; @n8 local_ip; []Stp_Udp_Route routes; n64 packets; n64 until; @prōc(-> n64;) clock; @prōc(n64; -> n64;) stamp_ns; @Stp_Udp_Dispatch_Stats stats; -> n64;)
+{
+   sī routes.m>64 || packets>4096 || clock==0 || stamp_ns==0 { #refer 0; }
+   @Stp_Raw_Record record=campō_adlocā<Stp_Raw_Record,>(1,).i;
+   @Stp_Ipv6_Udp_From view=campō_adlocā<Stp_Ipv6_Udp_From,>(1,).i;
+   @Stp_Udp_Packet packet=campō_adlocā<Stp_Udp_Packet,>(1,).i;
+   n64 consumed=0;
+   dum consumed<packets && clock()<until {
+      s64 status=stp_raw_ring_peek(ring,record,); sī status==0 { #refer consumed; } sī status<0 { stats.corrupt%+=1; #refer consumed; }
+      n1 valid=0; n64 port=0;
+      sī record.len%>=48 { port=((n64)(record.data%+(@n8)42)%<<8) | (n64)(record.data%+(@n8)43)%; valid=stp_ipv6_udp_parse_from([]n8.{record.data%,record.len%,},local_ip,port,view,); }
+      sī valid {
+         n64 route=0; dum route<routes.m && routes[route].port%!=port { route+=1; }
+         sī route==routes.m || routes[route].ingest%==0 { stats.unknown_port%+=1; }
+         nisī {
+            memoriam_statue([]Stp_Udp_Packet.{.i=packet;.m=1;},0,); packet.data%=view.payload.data%; packet.capacity%=view.payload.len%; packet.length%=view.payload.len%; packet.port%=view.source_port%; packet.dscp%=view.payload.dscp%; packet.congested%=view.payload.ce%; packet.timestamp_ns%=stamp_ns(record.stamp%,);
+            stp_copy(packet.ip[0],view.source[0],16,); stp_copy(packet.local_ip[0],view.destination[0],16,);
+            sī routes[route].ingest%(routes[route].context%,packet,) { stats.accepted%+=1; } nisī { stats.refused%+=1; }
+         }
+      } nisī { stats.malformed%+=1; }
+      stp_raw_ring_commit(ring,record,); stats.records%+=1; consumed+=1;
+   } #refer consumed;
+}

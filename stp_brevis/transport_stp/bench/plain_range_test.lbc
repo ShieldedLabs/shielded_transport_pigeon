@@ -1,0 +1,54 @@
+// plain_range_test: the non-incremental plain path (sorted range array) must not let
+// a hostile peer grow one message's range list without bound. Tiny disjoint
+// fragments of a 2 MiB message, sent high offset first (every insert at the front),
+// are withheld once STP_RX_PLAIN_RANGES_MAX ranges exist; fragments that touch an
+// existing range still land, and the message still completes byte-exact.
+// Without the cap the first phase is ~1M front inserts into a growing array:
+// quadratic work that does not finish in minutes.
+//
+// Build and run (from the repo root; every compile passes --ai):
+//   clb "$PWD/" "$PWD/transport_stp/bench/plain_range_test.lbc" /tmp/plain_range_test -r --ai --target_linux_nolibc
+//   /tmp/plain_range_test        prints "ok plain_range_test ...", exit 0
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = plain_range_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../linux/memory.lbc"
+#invocā "../memory.lbc"
+#invocā "../wire.lbc"
+#invocā "../receive/receiver.lbc"
+variābilis Stp_Memory memory;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { print("FAIL plain_range_test {}\n",why,); cli_exit(1,); } }
+prōcēdūra feed(@Stp_Receiver r; @Stp_Frame f; @Stp_Receive_Result out; n64 offset; @n8 byte; n64 kind; -> n64;)
+{
+   f.kind%=kind; f.id%=1; f.offset%=offset; f.data%=byte; f.data_len%=1;
+   #refer stp_receive_frame(r,f,1000000000,1000,out,);
+}
+prōcēdūra plain_range_test_main()
+{
+   n64 total=STP_MAX_UNIT_BYTES; n64 maximum=total;
+   n64 bytes=stp_receiver_workspace_bound(maximum,); check(bytes!=0,"workspace bound",);
+   @Stp_Receiver r=campō_adlocā<Stp_Receiver,>(1,).i; check(stp_linux_memory_setup(memory,4294967296,1073741824,),"memory",); @n8 work=stp_memory_alloc(memory,bytes,); check(work!=0,"workspace",);
+   check(stp_receiver_init(r,maximum,work,bytes,),"receiver init",);
+   check(r.incremental%==0,"non-incremental default",);
+   @Stp_Frame f=campō_adlocā<Stp_Frame,>(1,).i; @Stp_Receive_Result out=campō_adlocā<Stp_Receive_Result,>(1,).i;
+   @n8 byte=campō_adlocā<n8,>(1,).i;
+   n64 accepted=0; n64 withheld=0; n64 off=total;
+   dum off>=2 {
+      off-=2; byte%=(n8)off; n64 flags=feed(r,f,out,off,byte,2,);
+      check((flags & (STP_RX_CLOSE | STP_RX_STOP))==0,"close on a disjoint fragment",);
+      sī flags & STP_RX_WITHHOLD { withheld+=1; } aliter sī 1 { accepted+=1; }
+   }
+   print("disjoint: {} accepted, {} withheld\n",accepted,withheld,);
+   check(accepted==STP_RX_PLAIN_RANGES_MAX,"accepted ranges != cap",);
+   check(withheld==total/2-STP_RX_PLAIN_RANGES_MAX,"withheld count",);
+   // Fill downward from the top: each fragment touches the range above it.
+   n64 complete=0; off=total;
+   dum off>0 {
+      off-=1; byte%=(n8)off; n64 kind=2; sī off==total-1 { kind=3; }
+      n64 flags=feed(r,f,out,off,byte,kind,);
+      check((flags & (STP_RX_WITHHOLD | STP_RX_CLOSE | STP_RX_STOP))==0,"touching fragment refused",);
+      sī flags & STP_RX_COMPLETE { complete+=1; check(out.len%==total,"completed length",);
+         dum n64 i=0; i<total { check((out.data%+(@n8)i)%==(n8)i,"completed bytes",); i+=1; } }
+   }
+   check(complete==1,"message did not complete",);
+   print("ok plain_range_test cap {}\n",STP_RX_PLAIN_RANGES_MAX,);
+}

@@ -1,0 +1,15 @@
+// spin: a CPU-only load with the same shape as udp_echo's blast (yield in a loop, never sleep), no network.
+// Usage: spin SECONDS. The net-fair test uses it to tell CPU competition from packet competition.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=spin_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/serenum_platform.lbc"
+
+prōcēdūra spin_main()
+{
+   [][]n8 a=cli_args();
+   sī a.m!=1 { print("usage: spin SECONDS\n",); cli_exit(2,); }
+   n64 s=0; []n8 t=a[0]%; dum n64 i=0; i<t.m { s=s*10+(n64)(t[i]%-'0'); i+=1; }
+   n64 hz=syscall_get_timer_tick_rate(); n64 end=rdtime()+s*hz; n64 n=0;
+   dum rdtime()<end { syscall_yield(); n+=1; }
+   print("SPIN yields={}\n",n,);
+}

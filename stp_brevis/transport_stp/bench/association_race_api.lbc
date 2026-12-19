@@ -1,0 +1,22 @@
+// association_race_api: the per-association command API as association_race_test
+// uses it, current form (key + handshake hash). association_race_run.sh swaps in
+// association_race_api_old.lbc to build the same test against origin/master's
+// key/generation-only API and show the races there.
+#invocā "../context.lbc"
+#invocā "../linux/memory.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../message.lbc"
+// Untyped (@n8) signatures: the shim exports no transport types.
+#vulgā prōcēdūra race_named(-> n1;) { #refer 1; }
+#vulgā prōcēdūra race_disconnect(@n8 e; @n8 key; @n8 hash; -> n1;)
+{ #refer stp_endpoint_try_disconnect((@Stp_Endpoint)e,(@Stp_Endpoint_Key)key,hash,); }
+#vulgā prōcēdūra race_send(@n8 e; @n8 m; @n8 key; @n8 hash; n64 token; -> n1;)
+{ #refer stp_message_send((@Stp_Endpoint)e,(@Stp_Message)m,(@Stp_Endpoint_Key)key,hash,0,0,token,); }
+#vulgā prōcēdūra race_receive_maximum(@n8 e; @n8 key; @n8 hash; n64 generation; n64 bytes; n64 token; -> n1;)
+{ #refer stp_endpoint_try_receive_maximum((@Stp_Endpoint)e,(@Stp_Endpoint_Key)key,hash,bytes,token,); }
+#vulgā prōcēdūra race_stale_disconnects(@n8 e; -> n64;) { #refer ((@Stp_Endpoint)e).stale_disconnects%; }
+// Setup calls whose names differ between the trees (both shims export them).
+#vulgā prōcēdūra race_config_default(@n8 c;) { memoriam_statue([]n8.{c,quot_octētī(Stp_Context_Config),},0,); stp_context_config_default((@Stp_Context_Config)c,0,); }
+#vulgā prōcēdūra race_memory_init(@n8 m; n64 reserve; n64 limit; -> n1;) { #refer stp_linux_memory_setup((@Stp_Memory)m,reserve,limit,); }
+#vulgā prōcēdūra race_context_init(@n8 context; @n8 memory; @n8 c; @n8 id; -> n1;) { #refer stp_context_setup((@Stp_Context)context,memory,(@Stp_Context_Config)c,id,1,); }
+#vulgā prōcēdūra race_connect(@n8 e; @n8 remote; -> n1;) { @Stp_Endpoint p=(@Stp_Endpoint)e; #refer stp_endpoint_try_connect(p,p.identities%[0],(@Stp_Endpoint_Address)remote,); }

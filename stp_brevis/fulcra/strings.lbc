@@ -1,0 +1,1159 @@
+#invocā "print.lbc"
+
+// The clāra -> Unicode table: entry c is the UTF-8 encoding of clāra c, packed little-endian
+// into an n32 (first byte lowest).
+commūnis [?]n32 clear_to_utf8_buf = n32.[
+    0x000030, 0x000031, 0x000032, 0x000033, 0x000034, 0x000035, 0x000036, 0x000037,
+    0x000038, 0x000039, 0x000041, 0x000061, 0x0080C4, 0x0081C4, 0x000042, 0x000062,
+    0x000043, 0x000063, 0x000044, 0x000064, 0x000045, 0x000065, 0x0092C4, 0x0093C4,
+    0x000046, 0x000066, 0x000047, 0x000067, 0x000048, 0x000068, 0x000049, 0x000069,
+    0x00AAC4, 0x00ABC4, 0x00004A, 0x00006A, 0x00004B, 0x00006B, 0x00004C, 0x00006C,
+    0x00004D, 0x00006D, 0x00004E, 0x00006E, 0x00004F, 0x00006F, 0x008CC5, 0x008DC5,
+    0x000050, 0x000070, 0x000051, 0x000071, 0x000052, 0x000072, 0x000053, 0x000073,
+    0x000054, 0x000074, 0x000055, 0x000075, 0x00AAC5, 0x00ABC5, 0x000056, 0x000076,
+    0x000057, 0x000077, 0x000058, 0x000078, 0x000059, 0x000079, 0x00B2C8, 0x00B3C8,
+    0x00005A, 0x00007A, 0x000021, 0x000022, 0x000023, 0x000025, 0x000026, 0x000027,
+    0x000028, 0x000029, 0x00002A, 0x00002B, 0x00002C, 0x00002D, 0x00002E, 0x00002F,
+    0x00003A, 0x00003B, 0x00003C, 0x00003D, 0x00003E, 0x00003F, 0x000040, 0x00005B,
+    0x00005C, 0x00005D, 0x00005E, 0x00005F, 0x00007B, 0x00007C, 0x00007D, 0xB080E2,
+    0x000020, 0x00000A,
+];
+
+// UTF-8 -> clāra for the single-byte range: entry b is the clāra of byte b, 0xFF when it has none.
+commūnis [?]n8 fast_u_ad_c_buf = n8.[
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x69, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x68, 0x4A, 0x4B, 0x4C, 0xFF, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D,
+    0x5E, 0x0A, 0x0E, 0x10, 0x12, 0x14, 0x18, 0x1A, 0x1C, 0x1E, 0x22, 0x24, 0x26, 0x28, 0x2A, 0x2C,
+    0x30, 0x32, 0x34, 0x36, 0x38, 0x3A, 0x3E, 0x40, 0x42, 0x44, 0x48, 0x5F, 0x60, 0x61, 0x62, 0x63,
+    0xFF, 0x0B, 0x0F, 0x11, 0x13, 0x15, 0x19, 0x1B, 0x1D, 0x1F, 0x23, 0x25, 0x27, 0x29, 0x2B, 0x2D,
+    0x31, 0x33, 0x35, 0x37, 0x39, 0x3B, 0x3F, 0x41, 0x43, 0x45, 0x49, 0x64, 0x65, 0x66, 0xFF, 0xFF,
+];
+
+// Reverse lookup for multi-byte UTF-8, keyed ((b0 & 7) << 6) | (b1 & 0x3F); 0xFF when empty.
+// GENERATED FROM clear_to_utf8_buf above: regenerate the two together.
+commūnis [?]n8 u_ad_c_rev_buf = n8.[
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0x46, 0x47, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x67, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x0C, 0x0D, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0x16, 0x17, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x20, 0x21, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x2E, 0x2F, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3C, 0x3D, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+#vulgā prōcēdūra utf8_ā_clārā(n8 c; []n8 mem; -> []n8;)
+{
+    sī (n64)c >= clear_to_utf8_buf.m
+    { #refer mem[0:0]; }
+
+    n64 u = clear_to_utf8_buf[((n64)c)]%;
+
+    []n8 uarr = mem;
+    sī u & 0xff000000 { uarr.m = 4; }
+    aliter sī u & 0xff0000 { uarr.m = 3; }
+    aliter sī u & 0xff00 { uarr.m = 2; }
+    aliter sī u & 0xff { uarr.m = 1; }
+    nisī { uarr.m = 0; }
+    sī mem.m < uarr.m { uarr.m = mem.m; }
+
+    dum n64 i = 0; i < uarr.m
+    {
+        uarr[i]% = (n8)(u & 0xff);
+        u = u >> 8;
+        i += 1;
+    }
+    #refer uarr;
+}
+
+prōcēdūra clāra_ā_utf8([]n8 utf8; -> n8; n64;) /* (clear char, number of bytes consumed) */
+{
+    n8 first_byte = utf8.i%;
+    sī first_byte & 0x80 == 0
+    {
+        n8 value = fast_u_ad_c_buf[first_byte]%;
+        #refer (value, value != 0xff,);
+    }
+    n8 a; n64 b;
+    (a, b,) = clāra_ā_utf8_long(utf8,);
+    #refer (a, b,);
+}
+
+prōcēdūra clāra_ā_utf8_long([]n8 utf8; -> n8; n64;) /* (clear char, number of bytes consumed) */
+{
+    sī utf8.m > 2 && (utf8[0]% & 0xE0) == 0xC0 { utf8.m = 2; }
+    aliter sī utf8.m > 3 && (utf8[0]% & 0xE0) == 0xE0 { utf8.m = 3; }
+    // 4-byte sequences and stray continuation bytes (a caller stepping byte-wise
+    // through an unknown char lands here mid-sequence) can never match the table,
+    // but used to leave utf8.m = THE WHOLE REMAINING BUFFER, making the packing
+    // loop below O(file tail) per stray byte — measured ~3% of a full compile.
+    // No table entry is 4 bytes, so clamping to 4 preserves the (0,0) result.
+    aliter sī utf8.m > 4 { utf8.m = 4; }
+
+    n64 u = 0;
+    n64 consumed_count = utf8.m;
+    dum utf8.m
+    {
+        u |= (n64) utf8[utf8.m - 1]%;
+        utf8.m -= 1;
+        sī utf8.m { u = u << 8; }
+    }
+
+    // Constant-time reverse lookup instead of scanning the whole forward table:
+    // the key folds the utf8 page byte and first continuation byte
+    // ((b0 & 7) << 6 | b1 & 0x3F), which is collision-free for the current clāra
+    // set. u_ad_c_rev_buf is GENERATED FROM clear_to_utf8_buf — regenerate
+    // them together. The verify against the forward table keeps unknown input
+    // correct, with the old scan as the fallback.
+    n64 key = ((u & 0x7) << 6) | ((u >> 8) & 0x3F);
+    n8 c = u_ad_c_rev_buf[key]%;
+    sī c != 0xff {
+        n64 o = clear_to_utf8_buf[((n64)c)]%;
+        sī u == o
+        { #refer (c, consumed_count,); }
+    }
+
+    dum n64 i = 0; i < clear_to_utf8_buf.m
+    {
+        n64 o = clear_to_utf8_buf[i]%;
+        sī u == o
+        { #refer ((n8)i, consumed_count,); }
+
+        i += 1;
+    }
+    #refer (0, 0,);
+}
+
+
+prius s64_min = -0x8000000000000000;
+prius s64_max = 0x7FFFFFFFFFFFFFFF;
+
+#vulgā prōcēdūra cōnstitue_in_chartā_clārā_notās_clārās([]n8 charta; []n8 clārās; -> n64;)
+{
+    n64 i = 0;
+    dum i < clārās.m
+    {
+        charta[i]% = clārās[i]%;
+        i = i + 1;
+    }
+    #refer clārās.m;
+}
+
+#vulgā prōcēdūra TODO_fix_first_foreign_function_not_exported() {}
+
+#vulgā prōcēdūra cōnstitue_in_chartā_clārā_notās_commūnēs([]n8 charta; []n8 commūnēs; -> n64;)
+{
+    n64 i = 0;
+    n64 u = 0;
+    dum u < commūnēs.m
+    {
+        n8 clear; n64 consumed;
+        (clear, consumed,) = clāra_ā_utf8(commūnēs[u:(commūnēs.m-u)],);
+        sī consumed == 0
+        {
+            u += 1;
+            #prōcēde;
+        }
+        charta[i]% = clear;
+        u = u + consumed;
+        i = i + 1;
+    }
+    #refer i;
+}
+
+#vulgā prōcēdūra cōnstitue_in_chartā_clārā_numerum_nātīvum([]n8 charta; n64 numerum; -> n64;)
+{
+    sī numerum == 0
+    {
+        charta[0]% = 0;
+        #refer 1;
+    }
+    nisī
+    {
+        []n8 charta_notārum = campō_adlocā<n8,>(20,);
+        n64 numerus_notārum = 0;
+        dum numerum > 0
+        {
+            n64 pars_numeri = numerum ? 10;
+            charta_notārum[numerus_notārum]% = (n8)pars_numeri;
+            numerus_notārum = numerus_notārum + 1;
+            numerum = numerum / 10;
+        }
+
+        n64 i = 0;
+        dum numerus_notārum > 0
+        {
+            numerus_notārum = numerus_notārum - 1;
+            n8 nota_clāra = charta_notārum[numerus_notārum]%;
+            charta[i]% = nota_clāra;
+            i = i + 1;
+        }
+        #refer i;
+    }
+}
+
+#vulgā prōcēdūra cōnstitue_in_chartā_clārā_numerum_signātum([]n8 charta; s64 numerum; -> n64;)
+{
+    sī numerum >= 0
+    { #refer cōnstitue_in_chartā_clārā_numerum_nātīvum(charta, (n64)numerum,); }
+    nisī
+    {
+        charta[0]% = 0x55;
+        #refer 1 + cōnstitue_in_chartā_clārā_numerum_nātīvum(charta[1:(charta.m - 1)], (n64)(numerum * -1),);
+    }
+}
+
+#vulgā prōcēdūra cōnstitue_in_chartā_clārā_numerum_nātīvum_sēdecimālem([]n8 charta; n64 numerum; -> n64;)
+{
+    sī numerum == 0
+    {
+        cōnstitue_in_chartā_clārā_notās_clārās(charta, "0x0",);
+        #refer 3;
+    }
+    nisī
+    {
+        []n8 charta_notārum = campō_adlocā<n8,>(16,);
+        n64 numerus_notārum = 0;
+        dum numerum > 0
+        {
+            n8 nota = (n8)(numerum ? 16);
+            numerum /= 16;
+
+            sī nota == 10
+            { nota = 0xa; }
+            aliter sī nota == 11
+            { nota = 0xe; }
+            aliter sī nota == 12
+            { nota = 0x10; }
+            aliter sī nota == 13
+            { nota = 0x12; }
+            aliter sī nota == 14
+            { nota = 0x14; }
+            aliter sī nota == 15
+            { nota = 0x18; }
+
+            charta_notārum[numerus_notārum]% = nota;
+            numerus_notārum += 1;
+        }
+
+        cōnstitue_in_chartā_clārā_notās_clārās(charta, "0x",);
+        n64 index_in_chartā = 2;
+        dum numerus_notārum > 0
+        {
+            numerus_notārum = numerus_notārum - 1;
+            n8 nota_clāra = charta_notārum[numerus_notārum]%;
+            charta[index_in_chartā]% = nota_clāra;
+            index_in_chartā = index_in_chartā + 1;
+        }
+        #refer index_in_chartā;
+    }
+
+}
+
+#vulgā prōcēdūra cōnstitue_in_chartā_clārā_clārās_fōrmātās([]n8 charta; []n8 clārās; ... -> n64;)
+{
+    n64 index_in_clārās = 0; /* pointer into the clear letters */
+    n64 index_in_adjūncta = 0; /* pointer into the additional */
+
+    n64 index_in_chartā = 0;
+
+    n8 līnea_indiciī_fōrmam_mūtantis;
+    n64 numerus_indiciī_fōrmam_mūtantis = 0;
+    n64 cumulānsne_indicium = 0;
+
+    dum index_in_clārās < clārās.m
+    {
+        sī cumulānsne_indicium
+        {
+            sī clārās[index_in_clārās]% == 0x64
+            {
+                charta[index_in_chartā]% = 0x64;
+                index_in_chartā = index_in_chartā + 1;
+                cumulānsne_indicium = 0;
+            }
+            nisī
+            {
+                sī clārās[index_in_clārās]% == 0x66
+                {
+                    n64 index_ad_quantitātem = (n64)parametra_adjūncta[index_in_adjūncta]%;
+
+                    sī numerus_indiciī_fōrmam_mūtantis && līnea_indiciī_fōrmam_mūtantis == 0x26
+                    {
+                        @n64 index_ad_nātīvum = (@n64) index_ad_quantitātem; /* suboptimal */
+                        index_in_chartā = index_in_chartā +
+                            cōnstitue_in_chartā_clārā_numerum_nātīvum_sēdecimālem(
+                                charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                index_ad_nātīvum%,
+                            );
+                    }
+
+                    sī numerus_indiciī_fōrmam_mūtantis == 0 && (genera_parametrōrum_adjūnctōrum[index_in_adjūncta]%.discrīmen% == GenerisDiscrīmen.n8 || genera_parametrōrum_adjūnctōrum[index_in_adjūncta]%.discrīmen% == GenerisDiscrīmen.n1) /* byte - octētus */
+                    {
+                        @n8 index_ad_octētum = (@n8) index_ad_quantitātem;
+                        index_in_chartā = index_in_chartā +
+                            cōnstitue_in_chartā_clārā_numerum_nātīvum_sēdecimālem(
+                                charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                index_ad_octētum%,
+                            );
+                    }
+                    sī numerus_indiciī_fōrmam_mūtantis == 0 && genera_parametrōrum_adjūnctōrum[index_in_adjūncta]%.discrīmen% == GenerisDiscrīmen.n64 /* numerus nātīvus */
+                    {
+                        @n64 index_ad_nātīvum = (@n64) index_ad_quantitātem;
+                        index_in_chartā = index_in_chartā +
+                            cōnstitue_in_chartā_clārā_numerum_nātīvum(
+                                charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                index_ad_nātīvum%,
+                            );
+                    }
+                    sī numerus_indiciī_fōrmam_mūtantis == 0 && genera_parametrōrum_adjūnctōrum[index_in_adjūncta]%.discrīmen% == GenerisDiscrīmen.s64 /* numerus signātus */
+                    {
+                        @s64 index_ad_signātum = (@s64) index_ad_quantitātem;
+                        index_in_chartā = index_in_chartā +
+                            cōnstitue_in_chartā_clārā_numerum_signātum(
+                                charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                index_ad_signātum%,
+                            );
+                    }
+                    sī numerus_indiciī_fōrmam_mūtantis == 0 && genera_parametrōrum_adjūnctōrum[index_in_adjūncta]%.discrīmen% == GenerisDiscrīmen.indicis /* index */
+                    {
+                        @n64 index_ad_indicem = (@n64) index_ad_quantitātem;
+                        index_in_chartā = index_in_chartā +
+                            cōnstitue_in_chartā_clārā_numerum_nātīvum_sēdecimālem(
+                                charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                index_ad_indicem%,
+                            );
+                    }
+                    sī genera_parametrōrum_adjūnctōrum[index_in_adjūncta]%.discrīmen% == GenerisDiscrīmen.spatiī /* spatium */
+                    {
+                        @[]n8 index_ad_spatium = (@[]n8) index_ad_quantitātem;
+                        []n8 spatium = index_ad_spatium%;
+                        sī numerus_indiciī_fōrmam_mūtantis && līnea_indiciī_fōrmam_mūtantis == 'c'
+                        {
+                            cōnstitue_in_chartā_clārā_notās_clārās(
+                                charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                spatium,
+                            );
+                            index_in_chartā = index_in_chartā + spatium.m;
+                        }
+                        sī numerus_indiciī_fōrmam_mūtantis && līnea_indiciī_fōrmam_mūtantis == 'u'
+                        {
+                            index_in_chartā = index_in_chartā +
+                                cōnstitue_in_chartā_clārā_notās_commūnēs(
+                                    charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                    spatium,
+                                );
+                        }
+                        sī numerus_indiciī_fōrmam_mūtantis == 0
+                        {
+                            index_in_chartā = index_in_chartā +
+                                cōnstitue_in_chartā_clārā_clārās_fōrmātās(
+                                    charta[index_in_chartā:(charta.m - index_in_chartā)],
+                                    "spatium {{ index: {}, magnitūdō: {}, }",
+                                    spatium.i,
+                                    spatium.m,
+                                );
+                        }
+                    }
+
+                    index_in_adjūncta = index_in_adjūncta + 1;
+                    cumulānsne_indicium = 0;
+                }
+                nisī
+                {
+                    līnea_indiciī_fōrmam_mūtantis = clārās[index_in_clārās]%;
+                    numerus_indiciī_fōrmam_mūtantis = numerus_indiciī_fōrmam_mūtantis + 1;
+                }
+            }
+            index_in_clārās = index_in_clārās + 1;
+        }
+        nisī
+        {
+            sī clārās[index_in_clārās]% == 0x64
+            { cumulānsne_indicium = 1; numerus_indiciī_fōrmam_mūtantis = 0; }
+            nisī
+            {
+                charta[index_in_chartā]% = clārās[index_in_clārās]%;
+                index_in_chartā = index_in_chartā + 1;
+            }
+            index_in_clārās = index_in_clārās + 1;
+        }
+    }
+    #refer index_in_chartā;
+}
+
+#vulgā prōcēdūra unicode_is_number(n8 unicode; -> n64;)
+{
+    #refer unicode >= 0x30 && unicode <= 0x39;
+}
+
+#vulgā prōcēdūra byte_array_contains([]n8 array; n8 item; -> n64;)
+{
+    n64 found = 0;
+    n64 index = 0;
+    dum index < array.m
+    {
+        sī array[index]% == item
+        { found = 1; #dēsine; }
+        index = index + 1;
+    }
+    #refer found;
+}
+
+#vulgā SitulaMemoriae;
+#vulgā prōcēdūra string_split([]n8 src; @SitulaMemoriae dest_arena; []n8 split_chars; -> [][]n8;)
+{
+    [][]n8 outbuffer;
+    outbuffer.i = (@[]n8)situlā_adlocā<n8,>(dest_arena, quot_octētī([]n8)*2,).i;
+    outbuffer.m = 0; /* set this at end */
+    @[]n8 outbuffer_mem = outbuffer.i + quot_octētī([]n8)*2;
+
+    @n8 start = src.i;
+    @n8 c_pointer = src.i;
+    @n8 c_end = src.i + (@n8)src.m;
+
+    @n8 split_end = split_chars.i + (@n8)split_chars.m;
+    @[]n8 out_pointer = outbuffer.i;
+    dum c_pointer < c_end
+    {
+        n8 c = c_pointer%;
+        dum @n8 split = split_chars.i; split < split_end
+        {
+            sī c == split%
+            {
+                sī out_pointer >= outbuffer_mem
+                {
+                    situlā_adlocā<n8,>(dest_arena, 32,);
+                    outbuffer_mem += 32;
+                }
+                sī start < c_pointer
+                {
+                    out_pointer.i% = start;
+                    out_pointer.m% = (n64)(c_pointer - start);
+                    out_pointer += 16;
+                }
+                start = c_pointer + 1;
+
+                #dēsine;
+            }
+            split += 1;
+        }
+        c_pointer += 1;
+    }
+    sī out_pointer >= outbuffer_mem
+    {
+        situlā_adlocā<n8,>(dest_arena, 16,);
+        outbuffer_mem += 16;
+    }
+    sī start < c_pointer
+    {
+        out_pointer.i% = start;
+        out_pointer.m% = (n64)(c_pointer - start);
+        out_pointer += 16;
+    }
+    outbuffer.m = (n64)(out_pointer - outbuffer.i) >> 4;
+    #refer outbuffer;
+}
+
+#vulgā prōcēdūra string_split_keep_all([]n8 src; @SitulaMemoriae dest_arena; []n8 split_chars; -> [][]n8;)
+{
+    [][]n8 outbuffer;
+    outbuffer.i = (@[]n8)situlā_adlocā<n8,>(dest_arena, quot_octētī([]n8)*2,).i;
+    outbuffer.m = 0; /* set this at end */
+    @[]n8 outbuffer_mem = outbuffer.i + quot_octētī([]n8)*2;
+
+    @n8 start = src.i;
+    @n8 c_pointer = src.i;
+    @n8 c_end = src.i + (@n8)src.m;
+
+    @n8 split_end = split_chars.i + (@n8)split_chars.m;
+    @[]n8 out_pointer = outbuffer.i;
+    dum c_pointer < c_end
+    {
+        n8 c = c_pointer%;
+        dum @n8 split = split_chars.i; split < split_end
+        {
+            sī c == split%
+            {
+                sī out_pointer >= outbuffer_mem
+                {
+                    situlā_adlocā<n8,>(dest_arena, 32,);
+                    outbuffer_mem += 32;
+                }
+                out_pointer.i% = start;
+                out_pointer.m% = (n64)(c_pointer + 1 - start);
+                out_pointer += 16;
+                start = c_pointer + 1;
+
+                #dēsine;
+            }
+            split += 1;
+        }
+        c_pointer += 1;
+    }
+    sī out_pointer >= outbuffer_mem
+    {
+        situlā_adlocā<n8,>(dest_arena, 16,);
+        outbuffer_mem += 16;
+    }
+    sī start < c_pointer
+    {
+        out_pointer.i% = start;
+        out_pointer.m% = (n64)(c_pointer + 1 - start);
+        out_pointer += 16;
+    }
+    outbuffer.m = (n64)(out_pointer - outbuffer.i) >> 4;
+    #refer outbuffer;
+}
+
+#vulgā prōcēdūra string_split_single([]n8 src; @SitulaMemoriae dest_arena; n8 split_char; -> [][]n8;)
+{
+/* Tune this and the above procedure for a better common case. */
+    [][]n8 outbuffer;
+    outbuffer.i = (@[]n8)situlā_adlocā<n8,>(dest_arena, 0,).i;
+    outbuffer.m = 0;
+    n64 start = 0;
+    n64 inside = 0;
+    n64 count = 0;
+    dum n64 i = 0; i <= src.m
+    {
+        sī inside == 0
+        {
+            sī i < src.m && src[i]% != split_char
+            { inside = 1; start = i; }
+            i += 1;
+        }
+        nisī
+        {
+            sī i == src.m || src[i]% == split_char
+            {
+                sī count >= outbuffer.m
+                {
+                    situlā_adlocā<n8,>(dest_arena, quot_octētī([]n8),);
+                    outbuffer.m += 1;
+                }
+                outbuffer[count]% = src[start:(i - start)];
+                count += 1;
+                inside = 0;
+            }
+            i += 1;
+        }
+    }
+    #refer outbuffer[0:count];
+}
+
+
+#vulgā prōcēdūra nota_commūnis_estne_vacua(n8 nota; -> n64;)
+{
+    #refer nota == u' ' || nota == u'\n';
+}
+#vulgā prōcēdūra nota_clāra_estne_vacua(n8 nota; -> n64;)
+{
+    #refer nota == " "[0]% || nota == "\n"[0]%;
+}
+
+/* TODO polish */
+#vulgā prōcēdūra lege_s64_ā_commūnibus([]n8 commūnēs; -> s64;)
+{
+    sī commūnēs[0]% == u'-'
+    { #refer -lege_s64_ā_commūnibus(commūnēs[1:commūnēs.m - 1],); }
+
+    #refer (s64) lege_n64_ā_commūnibus(commūnēs,);
+}
+
+#vulgā prōcēdūra lege_n64_ā_commūnibus([]n8 commūnēs; -> n64;)
+{
+    n64 numerus_lēctus; n64 quot_lēctī_sunt; /* octētī lēctī */
+    (numerus_lēctus, quot_lēctī_sunt,) = legere_tentā_n64_ā_commūnibus(commūnēs,);
+    sī quot_lēctī_sunt != commūnēs.m
+    {
+        print(
+            "Erras! Legere n64 nōn possum ā commūnibus '{}'. Octētus {} est malum.\n",
+            format_unicode(commūnēs,),
+            quot_lēctī_sunt,
+        );
+        ictus_dīrue();
+    }
+    #refer numerus_lēctus;
+}
+
+#vulgā prōcēdūra lege_s64_ā_clārīs([]n8 clārās; -> s64;)
+{
+    sī clārās[0]% == '-'
+    { #refer -lege_s64_ā_clārīs(clārās[1:clārās.m - 1],); }
+
+    #refer (s64) lege_n64_ā_clārīs(clārās,);
+}
+
+#vulgā prōcēdūra lege_n64_ā_clārīs([]n8 clārās; -> n64;)
+{
+    n64 numerus_lēctus; n64 quot_lēctī_sunt; /* octētī lēctī */
+    (numerus_lēctus, quot_lēctī_sunt,) = legere_tentā_n64_ā_clārīs(clārās,);
+    sī quot_lēctī_sunt != clārās.m
+    {
+        print(
+            "Erras! Legere n64 nōn possum ā clārīs '{}'. Octētus {} est malum.\n",
+            format_clear(clārās,),
+            quot_lēctī_sunt,
+        );
+        ictus_dīrue();
+    }
+    #refer numerus_lēctus;
+}
+
+/* try to parse n64 from unicode characters, returns (result, number_of_chars_read,) */
+#vulgā prōcēdūra legere_tentā_n64_ā_commūnibus([]n8 commūnēs; -> n64; n64;)
+{
+    sī commūnēs.m >= 2 && memoriane_eadem(commūnēs[0:2], u"0x",)
+    {
+        []n8 sub = commūnēs[2:commūnēs.m - 2];
+
+        n64 pos = 1;
+        n64 i = 1;
+        sī sub.m == 0
+        {
+            #refer (s64_max, 0,);
+        }
+        dum i < sub.m
+        {
+            sī sub[i]% != u'_'
+            { pos = pos * 16; }
+            i = i + 1;
+        }
+        n64 acc = 0;
+        n64 j = 0;
+        dum j < sub.m
+        {
+            n8 digit = sub[j]%;
+            sī digit >= 0x30 && digit <= 0x39
+            {
+                acc = acc + ((n64)(digit - 0x30)) * pos;
+            }
+            aliter sī digit >= 0x41 && digit <= 0x46
+            {
+                acc = acc + ((n64)(digit - 0x41 + 0xA)) * pos;
+            }
+            aliter sī digit >= 0x61 && digit <= 0x66
+            {
+                acc = acc + ((n64)(digit - 0x61 + 0xA)) * pos;
+            }
+            aliter sī digit == u'_'
+            {
+                j += 1; #prōcēde;
+            }
+            nisī
+            {
+                #refer (s64_max, 2 + j,);
+            }
+
+            pos = pos / 16;
+            j = j + 1;
+        }
+        #refer (acc, commūnēs.m,);
+    }
+    nisī
+    {
+        n64 pos = 1;
+        n64 i = 1;
+        sī commūnēs.m == 0
+        {
+            #refer (s64_max, 0,);
+        }
+        dum i < commūnēs.m
+        {
+            sī commūnēs[i]% != u'_'
+            { pos = pos * 10; }
+            i = i + 1;
+        }
+        n64 acc = 0;
+        n64 j = 0;
+        dum j < commūnēs.m
+        {
+            n8 digit = commūnēs[j]%;
+
+            sī digit == u'_'
+            { j += 1; #prōcēde; }
+
+            sī 0 == (digit >= 0x30 && digit <= 0x39)
+            { #refer (s64_max, j,); }
+            acc = acc + ((n64)(commūnēs[j]% - 0x30)) * pos;
+            pos = pos / 10;
+            j = j + 1;
+        }
+        #refer (acc, commūnēs.m,);
+    }
+}
+
+
+/* try to parse n64 from clear characters, returns (result, number_of_chars_read,) */
+#vulgā prōcēdūra legere_tentā_n64_ā_clārīs([]n8 clārae; -> n64; n64;)
+{
+    sī clārae.m >= 2 && memoriane_eadem(clārae[0:2], "0x",)
+    {
+        []n8 sub = clārae[2:clārae.m - 2];
+
+        n64 pos = 1;
+        n64 i = 1;
+        sī sub.m == 0
+        {
+            #refer (s64_max, 0,);
+        }
+        dum i < sub.m
+        {
+            sī sub[i]% != '_'
+            { pos = pos * 16; }
+            i = i + 1;
+        }
+        n64 acc = 0;
+        n64 j = 0;
+        dum j < sub.m
+        {
+            n8 digit = sub[j]%;
+            sī digit <= '9'
+            {}
+            aliter sī digit == 'A' || digit == 'a'
+            { digit = 0xA; }
+            aliter sī digit == 'B' || digit == 'b'
+            { digit = 0xB; }
+            aliter sī digit == 'C' || digit == 'c'
+            { digit = 0xC; }
+            aliter sī digit == 'D' || digit == 'd'
+            { digit = 0xD; }
+            aliter sī digit == 'E' || digit == 'e'
+            { digit = 0xE; }
+            aliter sī digit == 'F' || digit == 'f'
+            { digit = 0xF; }
+            aliter sī digit == '_'
+            { j += 1; #prōcēde; }
+            nisī
+            { #refer (s64_max, 2+j,); }
+
+            acc = acc + ((n64)digit) * pos;
+            pos = pos / 16;
+            j = j + 1;
+        }
+        #refer (acc, 2+j,);
+    }
+    nisī
+    {
+        n64 pos = 1;
+        n64 i = 1;
+        sī clārae.m == 0
+        {
+            #refer (s64_max, 0,);
+        }
+        dum i < clārae.m
+        {
+            sī clārae[i]% != '_'
+            { pos = pos * 10; }
+            i = i + 1;
+        }
+        n64 acc = 0;
+        n64 j = 0;
+        dum j < clārae.m
+        {
+            n8 digit = clārae[j]%;
+
+            sī digit == '_'
+            { j += 1; #prōcēde; }
+
+            sī 0 == (digit <= 9)
+            { #refer (s64_max, j,); }
+            acc = acc + ((n64)digit) * pos;
+            pos = pos / 10;
+            j = j + 1;
+        }
+        #refer (acc, j,);
+    }
+}
+
+#vulgā prōcēdūra scan_for_char([]n8 chars; n64 start; n8 char; -> n64;)
+{
+    n64 j = start;
+    dum j < chars.m && chars[j]% != char
+    { j += 1; }
+    #refer j;
+}
+
+// Input-only Unicode space aliases. The CLEAR tables stay unchanged.
+prōcēdūra source_space_width([]n8 bytes; -> n64;)
+{
+    sī bytes.m < 2 { #refer 0; }
+    n8 b0 = bytes[0]%;
+    n8 b1 = bytes[1]%;
+    sī b0 == 0xC2 && b1 == 0xA0 { #refer 2; }
+    sī bytes.m < 3 { #refer 0; }
+    n8 b2 = bytes[2]%;
+    sī b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 { #refer 3; }
+    sī b0 == 0xE2 && b1 == 0x80 && b2 >= 0x80 && b2 <= 0x8A { #refer 3; }
+    sī b0 == 0xE2 && b1 == 0x80 && b2 == 0xAF { #refer 3; }
+    sī b0 == 0xE2 && b1 == 0x81 && b2 == 0x9F { #refer 3; }
+    sī b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 { #refer 3; }
+    #refer 0;
+}
+
+#vulgā prōcēdūra cōnstitue_clārās_ā_commūnibus(@SitulaMemoriae sit; []n8 commūnēs; -> []n8;)
+{
+    []n8 out_buffer = situlā_adlocā<n8,>(sit, commūnēs.m,);
+    n64 put_index = 0;
+
+    @n8 clear = out_buffer.i;
+    []n8 unicode = commūnēs;
+    dum unicode.m
+    {
+        // SWAR fast path: 8 bytes per pass while everything is ASCII that maps to
+        // a valid clāra. Both gates are one high-bit test - ASCII is < 0x80, and
+        // every valid clāra is < 0x80 (invalid bytes map to 0xff in the table).
+        //
+        // The store cursor has to be 8-aligned for the wide store; it only ever leaves
+        // alignment behind a multi-byte character, and the scalar step below walks it back
+        // (one byte per ASCII char), so the fast path resumes within a handful of characters.
+        dum unicode.m >= 8 && ((n64)clear & 7) == 0
+        {
+            n64 chunk = lege_n64_sine_gradū(unicode.i,);
+            sī chunk & 0x8080_8080_8080_8080 { #dēsine; }
+            n64 vals = (n64)fast_u_ad_c_buf[chunk & 0xff]%;
+            vals |= ((n64)fast_u_ad_c_buf[(chunk >> 8) & 0xff]%) << 8;
+            vals |= ((n64)fast_u_ad_c_buf[(chunk >> 16) & 0xff]%) << 16;
+            vals |= ((n64)fast_u_ad_c_buf[(chunk >> 24) & 0xff]%) << 24;
+            vals |= ((n64)fast_u_ad_c_buf[(chunk >> 32) & 0xff]%) << 32;
+            vals |= ((n64)fast_u_ad_c_buf[(chunk >> 40) & 0xff]%) << 40;
+            vals |= ((n64)fast_u_ad_c_buf[(chunk >> 48) & 0xff]%) << 48;
+            vals |= ((n64)fast_u_ad_c_buf[chunk >> 56]%) << 56;
+            sī vals & 0x8080_8080_8080_8080 { #dēsine; }
+            ((@n64)clear)% = vals;
+            clear += 8;
+            unicode = unicode[8:];
+        }
+        sī unicode.m == 0 { #dēsine; }
+
+        n64 num;
+        {
+            n8 first_byte = unicode.i%;
+            sī first_byte == 0x09
+            {
+                clear% = ' ';
+                num = 1;
+            }
+            aliter sī first_byte & 0x80 == 0
+            {
+                n8 value = fast_u_ad_c_buf[first_byte]%;
+                clear% = value;
+                num = value != 0xff;
+            }
+            nisī
+            {
+                num = source_space_width(unicode,);
+                sī num != 0 { clear% = ' '; }
+                nisī { (clear%, num,) = clāra_ā_utf8_long(unicode,); }
+            }
+        }
+        clear += (@n8)(num != 0);
+        unicode = unicode[num + (num == 0):];
+    }
+    out_buffer.m = (n64)(clear - out_buffer.i);
+
+    #refer out_buffer;
+}
+
+#vulgā prōcēdūra cōnstitue_commūnēs_clārīs(@SitulaMemoriae sit; []n8 clārae; -> []n8;)
+{
+    @n8 next_com = situlā_adlocā_nōn_statūtam<n8,>(sit, 4*clārae.m,).i;
+    []n8 ret;
+    ret.i = next_com;
+    dum n64 c = 0; c < clārae.m
+    {
+        // SWAR fast path: 8 clārās that all map to single-byte utf8, packed into
+        // one store. Valid clārās are < 0x80 so the chunk gate is one test; a
+        // clāra past the table's end aborts on the lookup like the scalar path.
+        // The 8-alignment gate on the store cursor is the same deal as in
+        // cōnstitue_clārās_ā_commūnibus: only a multi-byte encoding can knock it off, and the
+        // scalar step below walks it back a byte at a time.
+        dum c + 8 <= clārae.m && ((n64)next_com & 7) == 0
+        {
+            n64 chunk = lege_n64_sine_gradū(clārae[c:].i,);
+            sī chunk & 0x8080_8080_8080_8080 { #dēsine; }
+            n64 u0 = (n64)clear_to_utf8_buf[(chunk & 0xff)]%;
+            n64 u1 = (n64)clear_to_utf8_buf[((chunk >> 8) & 0xff)]%;
+            n64 u2 = (n64)clear_to_utf8_buf[((chunk >> 16) & 0xff)]%;
+            n64 u3 = (n64)clear_to_utf8_buf[((chunk >> 24) & 0xff)]%;
+            n64 u4 = (n64)clear_to_utf8_buf[((chunk >> 32) & 0xff)]%;
+            n64 u5 = (n64)clear_to_utf8_buf[((chunk >> 40) & 0xff)]%;
+            n64 u6 = (n64)clear_to_utf8_buf[((chunk >> 48) & 0xff)]%;
+            n64 u7 = (n64)clear_to_utf8_buf[(chunk >> 56)]%;
+            sī (u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7) & 0xffff_ff80 { #dēsine; }
+            ((@n64)next_com)% = u0 | (u1 << 8) | (u2 << 16) | (u3 << 24) | (u4 << 32) | (u5 << 40) | (u6 << 48) | (u7 << 56);
+            next_com += 8;
+            c += 8;
+        }
+        sī c >= clārae.m { #dēsine; }
+
+        n32 u = clear_to_utf8_buf[((n64)clārae[c]%)]%;
+
+        // Bytewise: next_com has no alignment guarantee, and a wide store here would also
+        // scribble past the encoding's own length (harmless when the next character
+        // overwrites it, but not at the end of the buffer).
+        n64 encoded = (n64)(  (u & 0xff != 0) +
+                              (u & 0xff00 != 0) +
+                              (u & 0xff0000 != 0) +
+                              (u & 0xff000000 != 0));
+        dum n64 k = 0; k < encoded
+        { next_com% = (n8)(u >> (k * 8)); next_com += 1; k += 1; }
+
+        c += 1;
+    }
+    ret.m = (n64)(next_com - ret.i);
+    #refer ret;
+}
+
+#vulgā prōcēdūra cōnstitue_clārās_conjūnctās(@SitulaMemoriae sit; []n8 a; []n8 b; -> []n8;)
+{
+    []n8 dest = situlā_adlocā<n8,>(sit, a.m + b.m,);
+    n64 d = 0;
+    dum n64 i = 0; i < a.m
+    { dest[d]% = a[i]%; d += 1; i += 1; }
+    dum n64 i = 0; i < b.m
+    { dest[d]% = b[i]%; d += 1; i += 1; }
+    #refer dest;
+}
+
+#vulgā prōcēdūra cōnstitue_clārās_numerō_nātīvō(@SitulaMemoriae sit; n64 numerum; -> []n8;)
+{
+    sī numerum == 0
+    {
+        #refer "0";
+    }
+    nisī
+    {
+        []n8 clārās = situlā_adlocā<n8,>(sit, 20,);
+        clārās.m = cōnstitue_in_chartā_clārā_numerum_nātīvum(clārās, numerum,);
+        #refer clārās;
+    }
+}
+
+#vulgā prōcēdūra cōnstitue_clārās_numerō_signātō(@SitulaMemoriae sit; s64 numerum; -> []n8;)
+{
+    sī numerum >= 0
+    { #refer cōnstitue_clārās_numerō_nātīvō(sit, (n64)numerum,); }
+    nisī
+    {
+        []n8 temp = cōnstitue_clārās_numerō_nātīvō(sit, (n64)(numerum * -1),);
+        []n8 ret = situlā_adlocā<n8,>(sit, temp.m + 1,);
+        ret[0]% = '-';
+        dum n64 i = 0; i < temp.m
+        {
+            ret[i + 1]% = temp[i]%;
+            i += 1;
+        }
+        #refer ret;
+    }
+}
+
+#vulgā prōcēdūra cōnstitue_clārās_numerō_nātīvō_sēdecimālī(@SitulaMemoriae sit; n64 numerum; -> []n8;)
+{
+    sī numerum == 0
+    {
+        #refer "0x0";
+    }
+    nisī
+    {
+        []n8 charta_notārum = campō_adlocā<n8,>(20,);
+        n64 numerus_notārum = 0;
+        dum numerum > 0
+        {
+            n64 pars_numeri = numerum ? 16;
+            n8 nota = 0;
+            sī pars_numeri <= 9
+            { nota = (n8)pars_numeri; }
+
+            sī pars_numeri == 10
+            { nota = 'A'; }
+            sī pars_numeri == 11
+            { nota = 'B'; }
+            sī pars_numeri == 12
+            { nota = 'C'; }
+            sī pars_numeri == 13
+            { nota = 'D'; }
+            sī pars_numeri == 14
+            { nota = 'E'; }
+            sī pars_numeri == 15
+            { nota = 'F'; }
+
+            charta_notārum[numerus_notārum]% = nota;
+            numerus_notārum = numerus_notārum + 1;
+            numerum = numerum / 16;
+        }
+
+        []n8 clārās = situlā_adlocā<n8,>(sit, numerus_notārum + 2,);
+        clārās[0]% = '0';
+        clārās[1]% = 'x';
+
+        n64 i = 0;
+        dum numerus_notārum > 0
+        {
+            numerus_notārum -= 1;
+            clārās[i+2]% = charta_notārum[numerus_notārum]%;
+            i += 1;
+        }
+        #refer clārās;
+    }
+}
+
+#vulgā GenerisDiscrīmen;
+#vulgā Genus;
+#vulgā prōcēdūra cōnstitue_clārās_indice_genereque(@SitulaMemoriae sit; n64 index; @Genus genus; n64 sēdecimālis; -> []n8;)
+{
+    #dīverte genus.discrīmen%
+    {
+    cētera
+    { ictus_dīrue(); }
+    sī GenerisDiscrīmen.n64
+    {
+        sī sēdecimālis
+        { #refer cōnstitue_clārās_numerō_nātīvō_sēdecimālī(sit, ((@n64)index)%,); }
+        nisī
+        { #refer cōnstitue_clārās_numerō_nātīvō(sit, ((@n64)index)%,); }
+    }
+    sī GenerisDiscrīmen.n32
+    {
+        sī sēdecimālis
+        { #refer cōnstitue_clārās_numerō_nātīvō_sēdecimālī(sit, ((@n32)index)%,); }
+        nisī
+        { #refer cōnstitue_clārās_numerō_nātīvō(sit, ((@n32)index)%,); }
+    }
+    sī GenerisDiscrīmen.n1
+    sī GenerisDiscrīmen.n8
+    { #refer cōnstitue_clārās_numerō_nātīvō_sēdecimālī(sit, ((@n8)index)%,); }
+    sī GenerisDiscrīmen.indicis
+    { #refer cōnstitue_clārās_numerō_nātīvō_sēdecimālī(sit, ((@n64)index)%,); }
+    sī GenerisDiscrīmen.s64
+    {
+        sī sēdecimālis
+        { #refer cōnstitue_clārās_numerō_nātīvō_sēdecimālī(sit, ((@n64)index)%,); }
+        nisī
+        { #refer cōnstitue_clārās_numerō_signātō(sit, ((@s64)index)%,); }
+    }
+    sī GenerisDiscrīmen.ōrdinis
+    {
+        @Genus elementi = genus.elementum%;
+        n64 el_bytes = elementi.magnitūdō%;
+
+        []n8 string = situlā_adlocā<n8,>(sit, 1,);
+        string[0]% = '[';
+        dum n64 i = 0; n64 c = genus.ōrdinis_magnitūdō%; i < c
+        {
+            sī i != 0
+            {
+                adfirmā(string.i + (@n8)string.m == situlā_adlocā<n8,>(sit, 2,).i,);
+                string.m += 2;
+                string[string.m - 2]% = ',';
+                string[string.m - 1]% = ' ';
+            }
+
+            []n8 temp_string = cōnstitue_clārās_indice_genereque(sit, index + i * el_bytes, elementi, sēdecimālis,);
+
+            adfirmā(string.i + (@n8)string.m == situlā_adlocā<n8,>(sit, temp_string.m,).i,);
+            n64 insert_at = string.m;
+            string.m += temp_string.m;
+
+            dum n64 i = 0; i < temp_string.m
+            {
+                string[insert_at + i]% = temp_string[i]%;
+                i += 1;
+            }
+            i += 1;
+        }
+        adfirmā(string.i + (@n8)string.m == situlā_adlocā<n8,>(sit, 1,).i,);
+        string.m += 1;
+        string[string.m - 1]% = ']';
+        #refer string;
+    }
+    sī GenerisDiscrīmen.spatiī
+    {
+
+        []n8 str0 = "spatium { ";
+        []n8 str1 = cōnstitue_clārās_numerō_nātīvō_sēdecimālī(sit, ((@n64)index + 0)%,);
+        []n8 str2 = ", ";
+        []n8 str3 = cōnstitue_clārās_numerō_nātīvō(sit, ((@n64)index + 8)%,);
+        []n8 str4 = " }";
+
+        n64 j = 0;
+        []n8 buf = situlā_adlocā<n8,>(sit, str0.m + str1.m + str2.m + str3.m + str4.m,);
+
+        dum n64 i = 0; i < str0.m { buf[j]% = str0[i]%; j += 1; i += 1; }
+        dum n64 i = 0; i < str1.m { buf[j]% = str1[i]%; j += 1; i += 1; }
+        dum n64 i = 0; i < str2.m { buf[j]% = str2[i]%; j += 1; i += 1; }
+        dum n64 i = 0; i < str3.m { buf[j]% = str3[i]%; j += 1; i += 1; }
+        dum n64 i = 0; i < str4.m { buf[j]% = str4[i]%; j += 1; i += 1; }
+        #refer buf;
+    }
+    sī GenerisDiscrīmen.plexūs
+    {
+        #refer "struct";
+    }
+    }
+}
+
+#vulgā prōcēdūra ball_park_string_edit_distance([]n8 s1; []n8 s2; -> n64;)
+{
+    dum s1.m && s2.m && s1[0]% == s2[0]%
+    { s1 = s1[1:]; s2 = s2[1:]; }
+
+    dum s1.m && s2.m && s1[s1.m - 1]% == s2[s2.m - 1]%
+    { s1 = s1[0:s1.m - 1]; s2 = s2[0:s2.m - 1]; }
+
+    sī s1.m > 3
+    {
+        sī s1.m > s2.m
+        { #refer s1.m; }
+        #refer s2.m;
+    }
+
+    #refer string_edit_distance(s1, s2,);
+}
+
+#vulgā prōcēdūra string_edit_distance([]n8 s1; []n8 s2; -> n64;)
+{
+    sī s1.m == 0
+    { #refer s2.m; }
+    sī s2.m == 0
+    { #refer s1.m; }
+
+    sī s1[s1.m - 1]% == s2[s2.m - 1]%
+    { #refer string_edit_distance(s1[0:s1.m - 1], s2[0:s2.m - 1],); }
+
+    n64 a = string_edit_distance(s1, s2[0:s2.m - 1],);
+    n64 b = string_edit_distance(s1[0:s1.m - 1], s2,);
+    n64 c = string_edit_distance(s1[0:s1.m - 1], s2[0:s2.m - 1],);
+
+    sī a < b && a < c
+    { #refer a + 1; }
+    sī b < c
+    { #refer b + 1; }
+    #refer c + 1;
+}

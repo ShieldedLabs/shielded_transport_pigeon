@@ -1,0 +1,392 @@
+// Pool window (Shielded Labs STP V7-6, Rust src/pool_window.rs and congestion.rs
+// PoolGate, MIT): packet conservation across the connections of one pump while
+// several of them send at once, so that they share an uplink queue like one
+// connection instead of stacking.
+//
+// A connection is active while it has application data in flight or waiting
+// (stp_connection_data_active). The pump is pooled while two or more connections
+// are active. With at most one active connection the window does not exist (no
+// budget, no gate): a lone connection sends exactly as without the window.
+//
+// B = bytes in flight over the active connections beyond their own path pipes,
+// plus held bytes: connection i counts max(0, inflight_i - rate_i x base_i). A
+// gated datagram (data, repair, keepalive, TU and recovery probes) may leave only
+// while B < W; the budget W - B is recomputed at every service pass and
+// decremented as datagrams leave. W = max(floor, w): w starts at 32 full packets,
+// grows while the window binds (slow start, then about one packet per
+// max(RTT, 100 ms)), and is multiplied by 0.7 on a shared signal (q > 100 ms, or
+// loss at least 1% of the resolved packets). Silence probes, held bytes and the
+// age bound keep the gate from deadlocking. ACK-only datagrams are exempt: the
+// window never gates, delays or thins them. See PROTOCOL.md "Pool window".
+//
+// Brevis layout: the window and the gate are pump-wide (Stp_Rate_Share.pool), the
+// per-connection state is Stp_Pool_Conn in the connection. One pass is fed view
+// by view (stp_pool_pass_begin / _view / _end) so the pump walks only its ACTIVE
+// lane: idle peers have no data and nothing in flight and are not visited.
+// Deliberate difference: the lost and acknowledged-packet signals are the sums of
+// per-connection deltas, not differences of pump-wide sums, so a connection that
+// leaves the pass set (idle) and returns does not replay its old counters as new
+// losses. With a fixed set of connections both are the same.
+#invocā "fec/math.lbc"
+
+#vulgā prius STP_POOL_MS = 1000000;
+// Queue allowance Q: the queueing delay above which the pool cuts, and the floor's time span.
+#vulgā prius STP_POOL_Q_NS = 100000000;
+// Floor of W: this many full packets per active connection.
+#vulgā prius STP_POOL_FLOOR_PKTS = 2;
+// Multiplicative decrease of w on a shared signal, per mille.
+#vulgā prius STP_POOL_MD_PM = 700;
+// First silence probe after this long without an ACK pump-wide (at least 2 x RTT).
+#vulgā prius STP_POOL_PROBE_NS = 1000000000;
+// Hard age bound: a connection that heard no ACK for this long no longer counts in B.
+#vulgā prius STP_POOL_AGE_NS = 10000000000;
+// Initial w, in full packets.
+#vulgā prius STP_POOL_INIT_PKTS = 32;
+// Lower bound of the held-bytes decay time constant once ACKs flow.
+#vulgā prius STP_POOL_HELD_TAU_NS = 1000000000;
+// Out of the pooled state this long: w returns to its initial value.
+#vulgā prius STP_POOL_RESET_NS = 1000000000;
+// The loss signal needs at least this many lost per mille of the packets resolved.
+#vulgā prius STP_POOL_LOSS_PM = 10;
+// Additive growth: about one full packet per max(RTT, this).
+#vulgā prius STP_POOL_GROW_NS = 100000000;
+// The pool total from which a gated connection's FEC and risk planning hint is divided.
+#vulgā prius STP_POOL_PLAN_TOTAL = 10000000;
+// Pool probes (recovery and upward TU) defer to data for at most this long after due.
+#vulgā prius STP_POOL_PROBE_DEFER_NS = 250000000;
+// E slots: 500 ms each over 10 s of non-silent time (at most 21 live).
+#vulgā prius STP_POOL_EST_SLOTS = 32;
+
+// One connection, as seen at the start of a service pass.
+#vulgā plexus Stp_Pool_View {
+    n64 active; n64 base_ns; n64 srtt_ns; n64 acked_bytes; n64 lost; n64 last_ack_ns;
+    n64 sent_bytes; n64 sent_pkts; n64 inflight_pkts; n64 acked_pkts;
+}
+// Per-connection state. Window part (Rust Conn): gen is the pass that last saw it.
+// Gate part (Rust GateHold + per-service flags): gated, took and data_refused are
+// per service; refused/probe_* carry to the next service. acked_seen/served are
+// the pump's bookkeeping.
+#vulgā plexus Stp_Pool_Conn {
+    n64 gen; n64 acked; n64 t; n64 rate_bps; n64 lost; n64 sent_b; n64 sent_p; n64 avg; n64 acked_p;
+    // d_takes/d_denied: diagnostics only (gated datagrams taken, gate checks denied).
+    n64 d_takes; n64 d_denied;
+    n64 gated; n64 took; n64 data_refused; n64 other_refused; n64 refused; n64 probe_yielded; n64 probe_deferred; n64 plan_upps; n64 have_plan;
+    n64 acked_seen; n64 served; n64 data_active;
+}
+#vulgā plexus Stp_Pool_Window {
+    n64 full; n64 w; n64 slow_start;
+    // Diagnostics only (never read by the window): signal cuts, silence probes,
+    // and the last pass's D, q, B (held included), floor and active count.
+    n64 d_cuts_q; n64 d_cuts_l; n64 d_probes; n64 d_d_ns; n64 d_q_ns; n64 d_b; n64 d_floor; n64 d_active; n64 d_silent;
+    n64 slot_t; n64 slot_bytes; [32]n64 est_t; [32]n64 est_b; n64 est_head; n64 est_count; n64 e_bps; n64 act_clock;
+    n64 last_pass; n64 acked_prev; n64 last_ack; n64 silence_end; n64 silent; n64 last_cut; n64 last_probe;
+    n64 refusals_prev; n64 t0; n64 held; n64 hold_start; n64 probe_k; n64 probe_w;
+    n64 last_active; n64 was_pooled; n64 unpooled_since;
+    n64 lw_t; [2]n64 lw_lost; [2]n64 lw_acked;
+    n64 r_min; n64 r_max; n64 gen;
+    // Pass accumulators (between begin and end).
+    n64 p_now; n64 p_dt; n64 p_rmin; n64 p_rmax; n64 p_active; n64 p_rate_sum; n64 p_inflight_any; n64 p_b; n64 p_flight;
+    n64 p_dw_hi; n64 p_dw_lo; n64 p_dsum_hi; n64 p_dsum_lo; n64 p_qw_hi; n64 p_qw_lo; n64 p_qsum_hi; n64 p_qsum_lo;
+    n64 p_new_lost; n64 p_acked_pkts_new; n64 p_lost_bytes_new; n64 p_acked_wire; n64 p_any_rx;
+}
+// The pump-wide gate (Rust PoolGate). has_budget=0: the window does not apply.
+// d_*: diagnostics only: gated datagrams taken, gate checks passed and denied (data, other).
+#vulgā plexus Stp_Pool_Gate { n64 has_budget; s64 budget; n64 refusals; n64 waiting_last; n64 waiting_now; n64 d_takes; n64 d_ready; n64 d_denied_data; n64 d_denied_other; }
+// Everything one pump shares for the pool. pooled: two or more data-active
+// connections at the last pass; pass: the pass counter of the pump's service
+// passes; acked_total: bytes acknowledged pump-wide, cumulative.
+// pass_ns/pass_call: time and pump service call of the last pass.
+#vulgā plexus Stp_Pool { Stp_Pool_Window win; Stp_Pool_Gate gate; n64 enabled; n64 pooled; n64 pass; n64 acked_total; n64 pass_ns; n64 pass_call; }
+
+// Timer thresholds of one pass (ns): hold, silent, silence_end, near, probe.
+#vulgā prōcēdūra stp_pool_timers(n64 r_min; n64 r_max; -> n64; n64; n64; n64; n64;) {
+    #refer (stp_math_max(100 * STP_POOL_MS, r_min * 5 / 4,), stp_math_max(200 * STP_POOL_MS, r_min * 3 / 2,), stp_math_max(500 * STP_POOL_MS, r_min * 2,), stp_math_max(1000 * STP_POOL_MS, r_max * 2,), stp_math_max(STP_POOL_PROBE_NS, r_min * 2,),);
+}
+// `lost` of `lost + acked` resolved packets is at least LOSS_PM per mille.
+#vulgā prōcēdūra stp_pool_loss_share_ok(n64 lost; n64 acked; -> n1;) { #refer lost * 1000 >= STP_POOL_LOSS_PM * (lost + acked); }
+
+// 128-bit helpers: a x b as (hi, lo); (hi, lo) + (h, l); (hi, lo) / d (d != 0, quotient fits).
+prōcēdūra stp_pool_mul_wide(n64 a; n64 b; -> n64; n64;) {
+    n64 a0 = a & 0xffffffff; n64 a1 = a >> 32; n64 b0 = b & 0xffffffff; n64 b1 = b >> 32;
+    n64 p0 = a0 * b0; n64 p1 = a0 * b1; n64 p2 = a1 * b0;
+    n64 mid = (p0 >> 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff);
+    n64 hi = a1 * b1 + (p1 >> 32) + (p2 >> 32) + (mid >> 32); n64 lo = (mid << 32) | (p0 & 0xffffffff);
+    #refer (hi, lo,);
+}
+prōcēdūra stp_pool_add_wide(n64 hi; n64 lo; n64 h; n64 l; -> n64; n64;) {
+    n64 sum = lo + l; n64 carry = 0; sī sum < lo { carry = 1; }
+    #refer (hi + h + carry, sum,);
+}
+prōcēdūra stp_pool_div_wide(n64 hi; n64 lo; n64 d; -> n64;) {
+    sī hi >= d { #refer 0xffffffffffffffff; }
+    sī hi == 0 { #refer lo / d; }
+    n64 rem = hi; n64 q = 0; n64 i = 64;
+    dum i { i -= 1; n64 carry = rem >> 63; rem = (rem << 1) | ((lo >> i) & 1); sī carry || rem >= d { rem -= d; q |= 1 << i; } }
+    #refer q;
+}
+
+// `full`: the wire size of a full packet (bytes).
+#vulgā prōcēdūra stp_pool_window_init(@Stp_Pool_Window w; n64 full;) {
+    w.full% = full; w.w% = STP_POOL_INIT_PKTS * full; w.slow_start% = 1;
+    w.d_cuts_q% = 0; w.d_cuts_l% = 0; w.d_probes% = 0; w.d_d_ns% = 0; w.d_q_ns% = 0; w.d_b% = 0; w.d_floor% = 0; w.d_active% = 0; w.d_silent% = 0;
+    w.slot_t% = 0; w.slot_bytes% = 0; w.est_head% = 0; w.est_count% = 0; w.e_bps% = 0; w.act_clock% = 0;
+    w.last_pass% = 0; w.acked_prev% = 0; w.last_ack% = 0; w.silence_end% = 0; w.silent% = 0; w.last_cut% = 0; w.last_probe% = 0;
+    w.refusals_prev% = 0; w.t0% = 0; w.held% = 0; w.hold_start% = 0; w.probe_k% = 0; w.probe_w% = 0;
+    w.last_active% = 0; w.was_pooled% = 0; w.unpooled_since% = 0;
+    w.lw_t% = 0; w.lw_lost[0]% = 0; w.lw_lost[1]% = 0; w.lw_acked[0]% = 0; w.lw_acked[1]% = 0;
+    w.r_min% = 0; w.r_max% = 0; w.gen% = 1;
+}
+#vulgā prōcēdūra stp_pool_conn_init(@Stp_Pool_Conn c;) {
+    c.gen% = 0; c.acked% = 0; c.t% = 0; c.rate_bps% = 0; c.lost% = 0; c.sent_b% = 0; c.sent_p% = 0; c.avg% = 0; c.acked_p% = 0;
+    c.d_takes% = 0; c.d_denied% = 0; c.gated% = 0; c.took% = 0; c.data_refused% = 0; c.other_refused% = 0; c.refused% = 0; c.probe_yielded% = 0; c.probe_deferred% = 0; c.plan_upps% = 0; c.have_plan% = 0;
+    c.acked_seen% = 0; c.served% = 0; c.data_active% = 0;
+}
+#vulgā prōcēdūra stp_pool_gate_init(@Stp_Pool_Gate g;) { g.has_budget% = 0; g.budget% = 0; g.refusals% = 0; g.waiting_last% = 0; g.waiting_now% = 0; g.d_takes% = 0; g.d_ready% = 0; g.d_denied_data% = 0; g.d_denied_other% = 0; }
+#vulgā prōcēdūra stp_pool_init(@Stp_Pool p; n64 full;) {
+    stp_pool_window_init(p.win, full,); stp_pool_gate_init(p.gate,); p.enabled% = 0; p.pooled% = 0; p.pass% = 0; p.acked_total% = 0; p.pass_ns% = 0; p.pass_call% = 0;
+}
+
+// Back to the initial window (w, slow start, held bytes, silence, probe state).
+prōcēdūra stp_pool_window_reset(@Stp_Pool_Window w;) {
+    w.w% = STP_POOL_INIT_PKTS * w.full%; w.slow_start% = 1; w.held% = 0; w.hold_start% = 0; w.silent% = 0;
+    w.last_probe% = 0; w.probe_k% = 0; w.probe_w% = 0; w.last_cut% = 0;
+}
+
+// A service pass starts at now: feed every connected connection with
+// stp_pool_pass_view, then stp_pool_pass_end.
+#vulgā prōcēdūra stp_pool_pass_begin(@Stp_Pool_Window w; n64 now;) {
+    w.gen% += 1; w.p_now% = now;
+    w.p_rmin% = 0xffffffffffffffff; w.p_rmax% = 0; w.p_active% = 0; w.p_rate_sum% = 0; w.p_inflight_any% = 0; w.p_b% = 0; w.p_flight% = 0;
+    w.p_dw_hi% = 0; w.p_dw_lo% = 0; w.p_dsum_hi% = 0; w.p_dsum_lo% = 0; w.p_qw_hi% = 0; w.p_qw_lo% = 0; w.p_qsum_hi% = 0; w.p_qsum_lo% = 0;
+    w.p_new_lost% = 0; w.p_acked_pkts_new% = 0; w.p_lost_bytes_new% = 0; w.p_acked_wire% = 0; w.p_any_rx% = 0;
+}
+#vulgā prōcēdūra stp_pool_pass_view(@Stp_Pool_Window w; @Stp_Pool_Conn c; @Stp_Pool_View v;) {
+    n64 now = w.p_now%;
+    // A connection missing from the previous pass starts over (Rust: conns.retain(seen == now)).
+    sī c.gen% + 1 != w.gen% && c.gen% != w.gen% {
+        c.acked% = 0; c.t% = 0; c.rate_bps% = 0; c.avg% = w.full%; c.lost% = v.lost%; c.sent_b% = v.sent_bytes%; c.sent_p% = v.sent_pkts%; c.acked_p% = v.acked_pkts%;
+    }
+    c.gen% = w.gen%;
+    n64 dp = stp_math_sub(v.sent_pkts%, c.sent_p%,);
+    sī dp > 0 { n64 mean = stp_math_sub(v.sent_bytes%, c.sent_b%,) / dp; c.avg% = (c.avg% * 7 + mean) / 8; }
+    c.sent_p% = v.sent_pkts%; c.sent_b% = v.sent_bytes%;
+    n64 unit = c.avg%;
+    // E counts WIRE bytes, as B does: acknowledged data packets x this connection's mean wire size.
+    n64 dack = stp_math_sub(v.acked_pkts%, c.acked_p%,);
+    w.p_acked_wire% += dack * unit; w.p_acked_pkts_new% += dack; c.acked_p% = v.acked_pkts%;
+    n64 dlost = stp_math_sub(v.lost%, c.lost%,);
+    w.p_lost_bytes_new% += dlost * unit; w.p_new_lost% += dlost; c.lost% = v.lost%;
+    n64 inflight = v.inflight_pkts% * unit;
+    // Delivery rate of this connection, EWMA with a 1 s time constant over 10 ms+ steps.
+    sī c.t% == 0 { c.t% = now; c.acked% = v.acked_bytes%; }
+    aliter sī stp_math_sub(now, c.t%,) >= 10000000 {
+        n64 el = now - c.t%; n64 d = stp_math_sub(v.acked_bytes%, c.acked%,);
+        n64 inst = stp_math_mul_div(d, 1000000000, el, 0,); n64 a = stp_math_min(el, 1000000000,);
+        n64 h1; n64 l1; (h1, l1,) = stp_pool_mul_wide(c.rate_bps%, 1000000000 - a,);
+        n64 h2; n64 l2; (h2, l2,) = stp_pool_mul_wide(inst, a,);
+        (h1, l1,) = stp_pool_add_wide(h1, l1, h2, l2,);
+        c.rate_bps% = stp_pool_div_wide(h1, l1, 1000000000,); c.t% = now; c.acked% = v.acked_bytes%;
+    }
+    sī v.inflight_pkts% > 0 { w.p_inflight_any% = 1; }
+    w.p_any_rx% = stp_math_max(w.p_any_rx%, v.last_ack_ns%,);
+    sī v.active% == 0 { #refer; }
+    sī v.inflight_pkts% > 0 {
+        n64 r = v.base_ns%; sī v.srtt_ns% > 0 { r = v.srtt_ns%; }
+        sī r > 0 { w.p_rmin% = stp_math_min(w.p_rmin%, r,); w.p_rmax% = stp_math_max(w.p_rmax%, r,); }
+    }
+    w.p_active% += 1; w.p_rate_sum% += c.rate_bps%;
+    // Hard age bound: a connection that heard nothing for AGE_NS no longer counts.
+    n1 aged = inflight > 0 && stp_math_sub(now, v.last_ack_ns%,) > STP_POOL_AGE_NS;
+    sī aged == 0 {
+        w.p_flight% += inflight;
+        // Only the bytes beyond the connection's own path pipe count.
+        n64 pipe = stp_math_mul_div(c.rate_bps%, v.base_ns%, 1000000000, 0,);
+        w.p_b% += stp_math_sub(inflight, pipe,);
+    }
+    sī v.base_ns% > 0 {
+        n64 wgt = stp_math_max(c.rate_bps%, 1,);
+        n64 h; n64 l;
+        (w.p_dw_hi%, w.p_dw_lo%,) = stp_pool_add_wide(w.p_dw_hi%, w.p_dw_lo%, 0, wgt,);
+        (h, l,) = stp_pool_mul_wide(wgt, v.base_ns%,); (w.p_dsum_hi%, w.p_dsum_lo%,) = stp_pool_add_wide(w.p_dsum_hi%, w.p_dsum_lo%, h, l,);
+        // Fresh: an ACK within max(200 ms, this connection's RTT).
+        n64 fresh = stp_math_max(v.srtt_ns%, 200000000,);
+        sī v.srtt_ns% > 0 && stp_math_sub(now, v.last_ack_ns%,) < fresh {
+            (w.p_qw_hi%, w.p_qw_lo%,) = stp_pool_add_wide(w.p_qw_hi%, w.p_qw_lo%, 0, wgt,);
+            (h, l,) = stp_pool_mul_wide(wgt, stp_math_sub(v.srtt_ns%, v.base_ns%,),); (w.p_qsum_hi%, w.p_qsum_lo%,) = stp_pool_add_wide(w.p_qsum_hi%, w.p_qsum_lo%, h, l,);
+        }
+    }
+}
+// acked_total: bytes acknowledged pump-wide, cumulative; refusals: the gate's
+// cumulative refusals. Returns (budget W - B, has): has 0 when the window does
+// not apply (at most one active connection).
+#vulgā prōcēdūra stp_pool_pass_end(@Stp_Pool_Window w; n64 acked_total; n64 refusals; -> s64; n64;) {
+    n64 now = w.p_now%;
+    sī w.t0% == 0 { w.t0% = now; w.last_pass% = now; w.slot_t% = now; w.last_ack% = now; w.acked_prev% = acked_total; }
+    n64 dt = stp_math_sub(now, w.last_pass%,); w.last_pass% = now;
+    n64 acked = stp_math_sub(acked_total, w.acked_prev%,); w.acked_prev% = acked_total;
+    n64 acked_pkts_new = w.p_acked_pkts_new%;
+    n1 bound = refusals > w.refusals_prev%; w.refusals_prev% = refusals;
+    n64 t_hold; n64 t_silent; n64 t_silence_end; n64 t_near; n64 t_probe;
+    (t_hold, t_silent, t_silence_end, t_near, t_probe,) = stp_pool_timers(w.r_min%, w.r_max%,);
+    n64 active = w.p_active%;
+    sī w.p_rmax% > 0 { w.r_min% = w.p_rmin%; w.r_max% = w.p_rmax%; }
+    n64 d_ns = 0; sī w.p_dw_hi% || w.p_dw_lo% { d_ns = stp_pool_div_wide(w.p_dsum_hi%, w.p_dsum_lo%, w.p_dw_lo%,); sī w.p_dw_hi% { d_ns = 0; } }
+    n64 q_mean = 0; sī w.p_qw_lo% { q_mean = stp_pool_div_wide(w.p_qsum_hi%, w.p_qsum_lo%, w.p_qw_lo%,); }
+    n64 qw = w.p_qw_lo%;
+
+    // Pooled-state edges. Entering: w starts at max(w, B). Out of it for RESET_NS: the initial window.
+    sī active >= 2 {
+        sī w.was_pooled% == 0 { w.w% = stp_math_max(w.w%, w.p_b%,); }
+        w.was_pooled% = 1;
+    } nisī {
+        sī w.was_pooled% { w.was_pooled% = 0; w.unpooled_since% = now; }
+        sī w.unpooled_since% != 0 && stp_math_sub(now, w.unpooled_since%,) >= STP_POOL_RESET_NS { w.unpooled_since% = 0; stp_pool_window_reset(w,); }
+    }
+
+    // Bytes declared lost while no ACK arrived pump-wide for the hold time stay in B.
+    sī acked == 0 && stp_math_sub(now, w.last_ack%,) >= t_hold {
+        sī w.held% == 0 && w.p_lost_bytes_new% > 0 { w.hold_start% = now; }
+        w.held% += w.p_lost_bytes_new%;
+    } aliter sī acked > 0 && w.held% > 0 && w.last_probe% > w.hold_start% {
+        // FIFO uplink: an answer to a probe sent after the hold began releases everything.
+        w.held% = 0;
+    } aliter sī w.silent% == 0 || acked > 0 {
+        // ACKs flow again: release by the acknowledged bytes and decay with tau = max(D + Q, HELD_TAU_NS).
+        n64 tau = stp_math_max(d_ns + STP_POOL_Q_NS, STP_POOL_HELD_TAU_NS,);
+        n64 decay = stp_math_mul_div(w.held%, stp_math_min(dt, tau,), tau, 0,);
+        w.held% = stp_math_sub(w.held%, acked + stp_math_max(decay, 1,),);
+    }
+    sī stp_math_sub(now, w.last_ack%,) > STP_POOL_AGE_NS { w.held% = 0; }
+    // Any positive receipt on any member after the hold began: the path is alive.
+    sī w.held% > 0 && w.p_any_rx% > w.hold_start% { w.held% = 0; }
+    // Silence: data in flight and no ACK pump-wide.
+    sī acked > 0 {
+        sī w.silent% && stp_math_sub(now, w.last_ack%,) >= t_silence_end { w.silence_end% = now; }
+        w.silent% = 0; w.last_ack% = now;
+    } aliter sī w.p_inflight_any% == 0 && w.held% == 0 { w.last_ack% = now; }
+    aliter sī stp_math_sub(now, w.last_ack%,) >= t_silent { w.silent% = 1; }
+
+    // E: delivery per 500 ms slot; slot timestamps live on a clock that stops during silence.
+    sī w.silent% == 0 { w.act_clock% += dt; }
+    w.slot_bytes% += w.p_acked_wire%;
+    sī stp_math_sub(now, w.slot_t%,) >= 500000000 {
+        n64 el = now - w.slot_t%;
+        n64 bps = stp_math_mul_div(w.slot_bytes%, 1000000000, el, 0,);
+        sī bps > 0 {
+            sī w.est_count% == STP_POOL_EST_SLOTS { w.est_head% = (w.est_head% + 1) ? STP_POOL_EST_SLOTS; w.est_count% -= 1; }
+            n64 at = (w.est_head% + w.est_count%) ? STP_POOL_EST_SLOTS; w.est_t[at]% = w.act_clock%; w.est_b[at]% = bps; w.est_count% += 1;
+        }
+        w.slot_t% = now; w.slot_bytes% = 0;
+        dum w.est_count% && stp_math_sub(w.act_clock%, w.est_t[w.est_head%]%,) > 10000000000 { w.est_head% = (w.est_head% + 1) ? STP_POOL_EST_SLOTS; w.est_count% -= 1; }
+        n64 e = 0; n64 i = 0;
+        dum i < w.est_count% { e = stp_math_max(e, w.est_b[(w.est_head% + i) ? STP_POOL_EST_SLOTS]%,); i += 1; }
+        w.e_bps% = e;
+    }
+
+    // Shared signals.
+    n64 new_lost = w.p_new_lost%;
+    n64 cut_gap = stp_math_max(d_ns + STP_POOL_Q_NS, 50000000,);
+    n1 near_silence = w.silent% || stp_math_sub(now, w.silence_end%,) < t_near;
+    n1 q_sig = active >= 2 && qw > 0 && q_mean > STP_POOL_Q_NS;
+    // The loss signal also needs LOSS_PM per mille of the packets resolved over the last one to two cut gaps.
+    sī stp_math_sub(now, w.lw_t%,) >= cut_gap { w.lw_t% = now; w.lw_lost[1]% = w.lw_lost[0]%; w.lw_lost[0]% = 0; w.lw_acked[1]% = w.lw_acked[0]%; w.lw_acked[0]% = 0; }
+    w.lw_lost[0]% += new_lost; w.lw_acked[0]% += acked_pkts_new;
+    n1 l_sig = active >= 2 && new_lost >= 2 && near_silence == 0 && stp_pool_loss_share_ok(w.lw_lost[0]% + w.lw_lost[1]%, w.lw_acked[0]% + w.lw_acked[1]%,);
+    sī (q_sig || l_sig) && stp_math_sub(now, w.last_cut%,) >= cut_gap {
+        w.last_cut% = now; w.slow_start% = 0;
+        sī q_sig { w.d_cuts_q% += 1; } nisī { w.d_cuts_l% += 1; }
+        w.w% = stp_math_max(w.w% * STP_POOL_MD_PM / 1000, w.full% * 4,);
+    } aliter sī bound && acked > 0 {
+        // Growth only while the window binds.
+        sī w.slow_start% { w.w% += acked; }
+        nisī {
+            // max(1, (D + q) / GROW_NS) full packets per whole flight of acknowledged bytes.
+            n64 mult = stp_math_max((d_ns + q_mean) / STP_POOL_GROW_NS, 1,);
+            n64 per = stp_math_max(stp_math_max(w.w%, w.p_flight%,), 1,);
+            n64 h; n64 l; (h, l,) = stp_pool_mul_wide(acked, w.full% * mult,);
+            w.w% += stp_pool_div_wide(h, l, per,);
+        }
+    }
+
+    // At most one queue allowance of the pool's delivery (never below 4 packets).
+    n64 q_b = stp_math_mul_div(w.p_rate_sum%, STP_POOL_Q_NS, 1000000000, 0,);
+    n64 floor = stp_math_min(STP_POOL_FLOOR_PKTS * active * w.full%, stp_math_max(q_b, 4 * w.full%,),);
+    n64 b = w.p_b% + w.held%;
+    n64 win = stp_math_max(w.w%, floor,);
+    // Probe in complete silence: two full packets pump-wide, after the probe time, then at doubling intervals (cap 4 x).
+    sī acked > 0 { w.probe_k% = 0; w.probe_w% = 0; }
+    n64 gap = t_probe << stp_math_min(w.probe_k%, 2,);
+    sī b >= win && stp_math_sub(now, w.last_ack%,) >= t_probe && stp_math_sub(now, w.last_probe%,) >= gap {
+        w.last_probe% = now; w.probe_k% += 1; win = b + 2 * w.full%; w.probe_w% = win; w.d_probes% += 1;
+    } aliter sī w.probe_w% > 0 { win = stp_math_max(win, w.probe_w%,); }
+    w.last_active% = active;
+    w.d_d_ns% = d_ns; w.d_q_ns% = q_mean; w.d_b% = b; w.d_floor% = floor; w.d_active% = active; w.d_silent% = w.silent%;
+    sī active >= 2 { #refer ((s64)win - (s64)b, 1,); }
+    #refer (0, 0,);
+}
+
+// While pooled and not silent: the floor (full packets/s) of every member's own
+// rate, the pool's delivery E divided among the active connections. 0 = none.
+#vulgā prōcēdūra stp_pool_floor_pps(@Stp_Pool_Window w; -> n64;) {
+    sī (w.last_active% >= 2 && w.e_bps% > 0 && w.silent% == 0) == 0 { #refer 0; }
+    #refer stp_math_max(w.e_bps% / w.last_active% / stp_math_max(w.full%, 1,), 1,);
+}
+// The pool's delivery rate E in full packets/s (0 = none): the rate the surviving
+// connection is handed when the pool dissolves.
+#vulgā prōcēdūra stp_pool_handoff_pps(@Stp_Pool_Window w; -> n64;) {
+    sī w.e_bps% == 0 { #refer 0; }
+    #refer stp_math_max(w.e_bps% / stp_math_max(w.full%, 1,), 1,);
+}
+
+// Gate (Rust PoolGate). A service pass starts with waiting connections having data.
+#vulgā prōcēdūra stp_pool_gate_pass_start(@Stp_Pool_Gate g; n64 waiting_at_start;) { g.waiting_last% = stp_math_max(g.waiting_now%, waiting_at_start,); g.waiting_now% = 0; }
+#vulgā prōcēdūra stp_pool_gate_note_waiting(@Stp_Pool_Gate g;) { g.waiting_now% += 1; }
+#vulgā prōcēdūra stp_pool_gate_waiting(@Stp_Pool_Gate g; -> n64;) { #refer stp_math_max(g.waiting_last%, g.waiting_now%,); }
+// The share of total for one connection: divided among the waiting connections,
+// counting this one when it waits (self_waiting) or adding it when it does not.
+#vulgā prōcēdūra stp_pool_gate_share(@Stp_Pool_Gate g; n64 total; n64 self_waiting; -> n64;) {
+    n64 n = stp_pool_gate_waiting(g,);
+    sī self_waiting { n = stp_math_max(n, 1,); } nisī { n += 1; }
+    #refer stp_math_max(total / n, 1,);
+}
+#vulgā prōcēdūra stp_pool_gate_others_waiting(@Stp_Pool_Gate g; n64 self_waiting; -> n1;) { #refer stp_pool_gate_waiting(g,) > self_waiting; }
+#vulgā prōcēdūra stp_pool_gate_open(@Stp_Pool_Gate g; -> n1;) { #refer g.has_budget% == 0 || g.budget% > 0; }
+// May a gated datagram leave (per service: one gated datagram per connection)?
+// A refusal is recorded in c.data_refused for data (data=1), else c.other_refused.
+#vulgā prōcēdūra stp_pool_gate_ready(@Stp_Pool_Gate g; @Stp_Pool_Conn c; n64 data; -> n1;) {
+    sī c.gated% == 0 { #refer 1; }
+    sī c.took% { #refer 0; }
+    sī stp_pool_gate_open(g,) { g.d_ready% += 1; #refer 1; }
+    sī data { c.data_refused% = 1; g.d_denied_data% += 1; c.d_denied% += 1; } nisī { c.other_refused% = 1; g.d_denied_other% += 1; c.d_denied% += 1; }
+    #refer 0;
+}
+// Start of one service of a connection (Rust: gated, gate_took, gate_refused,
+// data_refused; note_waiting when gated with data waiting).
+#vulgā prōcēdūra stp_pool_service_start(@Stp_Pool_Gate g; @Stp_Pool_Conn c; n64 data_active; n64 data_waiting;) {
+    c.gated% = g.has_budget% && data_active; c.took% = 0; c.data_refused% = 0; c.other_refused% = 0;
+    sī c.gated% && data_waiting { stp_pool_gate_note_waiting(g,); }
+}
+// Refused by the gate in this service (has_data: data still waiting at its end).
+#vulgā prōcēdūra stp_pool_service_refused(@Stp_Pool_Conn c; n64 has_data; -> n1;) {
+    #refer c.gated% && (c.other_refused% || (c.data_refused% && has_data));
+}
+// A gated datagram of bytes (network charge) left.
+#vulgā prōcēdūra stp_pool_gate_take(@Stp_Pool_Gate g; @Stp_Pool_Conn c; n64 bytes;) {
+    sī c.gated% == 0 { #refer; }
+    sī stp_pool_gate_open(g,) && g.has_budget% { g.budget% = g.budget% - (s64)bytes; }
+    c.took% = 1; g.d_takes% += 1; c.d_takes% += 1;
+}
+// Does a due probe defer to data (own data waiting and not yet yielded once, or
+// others waiting and less than PROBE_DEFER_NS past due)?
+#vulgā prōcēdūra stp_pool_probe_defers(@Stp_Pool_Conn c; n64 data_waiting; n64 others_waiting; n64 now; n64 due; -> n1;) {
+    sī c.gated% == 0 { #refer 0; }
+    n1 own = data_waiting && c.probe_yielded% == 0;
+    sī own { c.probe_deferred% = 1; }
+    #refer own || (others_waiting && now < stp_math_add(due, STP_POOL_PROBE_DEFER_NS,));
+}
+#vulgā prōcēdūra stp_pool_tu_probe_defers(n64 due; n64 now; -> n1;) { #refer due != 0xffffffffffffffff && now < stp_math_add(due, STP_POOL_PROBE_DEFER_NS,); }
+// End of one service of a gated connection: whether it was refused.
+#vulgā prōcēdūra stp_pool_gate_service(@Stp_Pool_Gate g; @Stp_Pool_Conn c; n64 refused;) {
+    c.refused% = refused; c.probe_deferred% = 0;
+    sī refused { g.refusals% += 1; }
+}

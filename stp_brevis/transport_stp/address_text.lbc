@@ -1,0 +1,177 @@
+// Endpoint address text:
+//    [IPV6]:PORT:MAGIC:KEY
+// MAGIC is the low 6 bytes of magic1 (little-endian) and KEY the 32-byte public
+// key, both unpadded base64url (A-Z a-z 0-9 - _). An IPv4 peer is the mapped
+// form, printed ::ffff:a.b.c.d. Rust has no Display/FromStr for STPAddress; this
+// bracketed form is the one its Debug impl prints and STPAddress::parse reads
+// (src/stp.rs, 4213239). Everything else is Brevis's own: parsing also takes a
+// bare IPv4/IPv6 host and the cursus form "cursus:HOST:PORT:MAGIC:KEY/PATH" (the
+// path is ignored), whose HOST must be IPv6 and not IPv4-mapped (Cursus spec 2.3)
+// and whose MAGIC must be Noise IK, never plaintext (Cursus spec 3.2.2).
+#invocā "endpoint.lbc"
+#invocā "wire.lbc"
+#vulgā Stp_Endpoint_Address;
+prōcēdūra text_ipv4([]n8 text; []n8 ip; -> n1;)
+{
+   n64 at=0; [4]n8 parts;
+   dum n64 part=0; part<4 {
+      n64 start=at; n64 value=0;
+      dum at<text.m && text[at]%>=48 && text[at]%<=57 {
+         value=value*10+(n64)text[at]%-48; at+=1; sī at-start>3 || value>255 { #refer 0; }
+      }
+      sī at==start || (at-start>1 && text[start]%==48) { #refer 0; }
+      parts[part]=(n8)value;
+      sī part<3 { sī at>=text.m || text[at]%!=46 { #refer 0; } at+=1; }
+      part+=1;
+   }
+   sī at!=text.m { #refer 0; }
+   dum n64 i=0; i<16 { ip[i]%=0; i+=1; } ip[10]%=255; ip[11]%=255;
+   dum n64 i=0; i<4 { ip[12+i]%=parts[i]; i+=1; } #refer 1;
+}
+prōcēdūra text_hex(n8 c; -> n64;)
+{
+   sī c>=48 && c<=57 { #refer (n64)c-48; }
+   sī c>=97 && c<=102 { #refer (n64)c-97+10; }
+   sī c>=65 && c<=70 { #refer (n64)c-65+10; } #refer 256;
+}
+// Numeric IPv6 with :: compression and an optional final dotted quad.
+prōcēdūra text_ipv6([]n8 text; []n8 ip; -> n1;)
+{
+   sī text.m<2 || text.m>45 { #refer 0; }
+   []n8 bytes=campō_adlocā<n8,>(16,); n64 at=0; n64 words=0; n64 compressed=9;
+   sī text[0]%==58 { sī text[1]%!=58 { #refer 0; } compressed=0; at=2; }
+   dum at<text.m {
+      sī words>=8 { #refer 0; } n64 start=at; n1 dotted=0;
+      dum at<text.m && text[at]%!=58 { sī text[at]%==46 { dotted=1; } at+=1; }
+      sī dotted {
+         sī at!=text.m || words>6 { #refer 0; } []n8 v4=campō_adlocā<n8,>(16,);
+         sī text_ipv4(text[start:at-start],v4,)==0 { #refer 0; }
+         dum n64 i=0; i<4 { bytes[words*2+i]%=v4[12+i]%; i+=1; } words+=2;
+      } nisī {
+         sī at==start || at-start>4 { #refer 0; } n64 value=0;
+         dum n64 i=start; i<at {
+            n64 digit=text_hex(text[i]%,); sī digit>15 { #refer 0; } value=value*16+digit; i+=1;
+         }
+         bytes[words*2]%=(n8)(value/256); bytes[words*2+1]%=(n8)value; words+=1;
+      }
+      sī at<text.m {
+         at+=1; sī at==text.m { #refer 0; }
+         sī text[at]%==58 { sī compressed!=9 { #refer 0; } compressed=words; at+=1; }
+      }
+   }
+   sī compressed==9 { sī words!=8 { #refer 0; } }
+   nisī {
+      sī words>=8 { #refer 0; } n64 gap=8-words; n64 i=words;
+      dum i>compressed { i-=1; bytes[(i+gap)*2]%=bytes[i*2]%; bytes[(i+gap)*2+1]%=bytes[i*2+1]%; }
+      dum n64 i=compressed*2; i<(compressed+gap)*2 { bytes[i]%=0; i+=1; }
+   }
+   memoriam_duplicā(ip,bytes,); #refer 1;
+}
+prōcēdūra text_digit(n8 c; -> n64;)
+{
+   sī c>=65 && c<=90 { #refer (n64)c-65; }
+   sī c>=97 && c<=122 { #refer (n64)c-97+26; }
+   sī c>=48 && c<=57 { #refer (n64)c-48+52; }
+   sī c==45 { #refer 62; } sī c==95 { #refer 63; } #refer 64;
+}
+// Exactly out.m bytes from unpadded base64url; unused tail bits must be zero.
+prōcēdūra text_base64_decode([]n8 text; []n8 out; -> n1;)
+{
+   sī text.m!=(out.m*8+5)/6 { #refer 0; }
+   n64 bits=0; n64 held=0; n64 at=0;
+   dum n64 i=0; i<text.m {
+      n64 d=text_digit(text[i]%,); sī d>63 { #refer 0; }
+      bits=(bits<<6)|d; held+=6;
+      sī held>=8 { held-=8; out[at]%=(n8)(bits>>held); at+=1; bits&=(1<<held)-1; }
+      i+=1;
+   }
+   #refer bits==0;
+}
+prōcēdūra text_base64_encode([]n8 bytes; []n8 out; n64 at; -> n64;)
+{
+   []n8 alphabet=u"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+   n64 bits=0; n64 held=0;
+   dum n64 i=0; i<bytes.m {
+      bits=(bits<<8)|(n64)bytes[i]%; held+=8;
+      dum held>=6 { held-=6; out[at]%=alphabet[(bits>>held)&63]%; at+=1; }
+      bits&=(1<<held)-1; i+=1;
+   }
+   sī held { out[at]%=alphabet[(bits<<(6-held))&63]%; at+=1; } #refer at;
+}
+#vulgā prōcēdūra stp_parse_endpoint_address(@Stp_Endpoint_Address out; []n8 text; -> n1;)
+{
+   sī out==0 || text.m>256 { #refer 0; }
+   n64 begin=0; n64 end=text.m; n1 cursus=0;
+   sī text.m>=7 && text[0]%==99 && text[1]%==117 && text[2]%==114 && text[3]%==115 && text[4]%==117 && text[5]%==115 && text[6]%==58 {
+      cursus=1; begin=7; n64 slash=begin; dum slash<text.m && text[slash]%!=47 { slash+=1; } end=slash;
+   }
+   // The last three colons split host, port, magic and key.
+   n64 split=end; n64 colons=0; [3]n64 at;
+   dum split>begin && colons<3 { split-=1; sī text[split]%==58 { at[colons]=split; colons+=1; } }
+   sī colons!=3 || at[2]==begin { #refer 0; }
+   []n8 host=text[begin:at[2]-begin];
+   sī host.m>=2 && host[0]%==91 { sī host[host.m-1]%!=93 { #refer 0; } host=host[1:host.m-2]; }
+   []n8 ip=campō_adlocā<n8,>(16,);
+   sī text_ipv6(host,ip,)==0 && text_ipv4(host,ip,)==0 { #refer 0; }
+   // A cursus: form is a Cursus address, whose host is IPv6 only (Cursus spec 2.3):
+   // no dot, no brackets, never IPv4-mapped. Plain STP endpoint text keeps IPv4.
+   sī cursus {
+      sī host.m!=at[2]-begin { #refer 0; }
+      dum n64 i=0; i<host.m { sī host[i]%==46 { #refer 0; } i+=1; }
+      n1 mapped=ip[10]%==255 && ip[11]%==255;
+      dum n64 i=0; i<10 { sī ip[i]%!=0 { mapped=0; } i+=1; }
+      sī mapped { #refer 0; }
+   }
+   n64 port=0; n64 digits=at[1]-at[2]-1; sī digits==0 || digits>5 { #refer 0; }
+   dum n64 i=at[2]+1; i<at[1] { n8 c=text[i]%; sī c<48 || c>57 { #refer 0; } port=port*10+(n64)c-48; i+=1; }
+   sī port==0 || port>65535 { #refer 0; }
+   []n8 magic=campō_adlocā<n8,>(6,); []n8 key=campō_adlocā<n8,>(32,);
+   sī text_base64_decode(text[at[1]+1:at[0]-at[1]-1],magic,)==0 || text_base64_decode(text[at[0]+1:end-at[0]-1],key,)==0 { #refer 0; }
+   n64 m=0; dum n64 i=0; i<6 { m|=(n64)magic[i]%<<(i*8); i+=1; } sī m==0 { #refer 0; }
+   // Cursus has exactly one handshake, Noise IK (Cursus spec 2.5.2, 3.2.2): a cursus:
+   // form with any other selector is not an address. STP has no plaintext mode, so
+   // no form accepts the reserved former plaintext selector ("qzmupjQf").
+   sī cursus && m!=STP_MAGIC1_NOISE { #refer 0; }
+   sī m==STP_MAGIC1_RESERVED_PLAIN { #refer 0; }
+   memoriam_statue([]Stp_Endpoint_Address.{.i=out;.m=1;},0,);
+   memoriam_duplicā(out.ip[0:16],ip,); out.port%=port; out.magic%=m; memoriam_duplicā(out.public_key[0:32],key,);
+   #refer 1;
+}
+prōcēdūra text_decimal([]n8 out; n64 at; n64 value; -> n64;)
+{
+   n64 divisor=1; dum value/divisor>=10 { divisor*=10; }
+   dum divisor { out[at]%=(n8)(48+value/divisor); value?=divisor; divisor/=10; at+=1; } #refer at;
+}
+// The bracketed form (as Rust STPAddress Debug prints it). Returns the bytes written; 0 if out is shorter than 128.
+#vulgā prōcēdūra stp_format_endpoint_address(@Stp_Endpoint_Address a; []n8 out; -> n64;)
+{
+   sī a==0 || out.m<128 { #refer 0; }
+   []n8 digits=u"0123456789abcdef"; n64 at=0; out[at]%=91; at+=1;
+   n1 mapped=a.ip[10]%==255 && a.ip[11]%==255;
+   dum n64 j=0; j<10 { sī a.ip[j]%!=0 { mapped=0; } j+=1; }
+   sī mapped {
+      memoriam_duplicā(out[at:7],u"::ffff:",); at+=7;
+      dum n64 j=0; j<4 { sī j { out[at]%=46; at+=1; } at=text_decimal(out,at,(n64)a.ip[12+j]%,); j+=1; }
+   } nisī {
+      // RFC 5952: the longest run (>= 2) of zero words becomes ::, the first on a tie.
+      n64 best=8; n64 longest=1;
+      dum n64 i=0; i<8 {
+         n64 start=i; dum i<8 && a.ip[i*2]%==0 && a.ip[i*2+1]%==0 { i+=1; }
+         sī i-start>longest { best=start; longest=i-start; } sī i==start { i+=1; }
+      }
+      n64 i=0;
+      dum i<8 {
+         sī i==best { out[at]%=58; out[at+1]%=58; at+=2; i+=longest; }
+         nisī {
+            sī i && i!=best+longest { out[at]%=58; at+=1; }
+            n64 word=(n64)a.ip[i*2]%*256+(n64)a.ip[i*2+1]%; n64 shift=12; n1 lead=1;
+            dum n64 k=0; k<4 { n64 d=(word>>shift)&15; sī d || lead==0 || k==3 { out[at]%=digits[d]%; at+=1; lead=0; } shift-=4; k+=1; }
+            i+=1;
+         }
+      }
+   }
+   out[at]%=93; out[at+1]%=58; at+=2; at=text_decimal(out,at,a.port%,); out[at]%=58; at+=1;
+   []n8 magic=campō_adlocā<n8,>(6,); dum n64 i=0; i<6 { magic[i]%=(n8)(a.magic%>>(i*8)); i+=1; }
+   at=text_base64_encode(magic,out,at,); out[at]%=58; at+=1;
+   #refer text_base64_encode(a.public_key[0:32],out,at,);
+}

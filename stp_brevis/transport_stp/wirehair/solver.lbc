@@ -1,0 +1,306 @@
+#incorporātus ā "codec.lbc"
+// Sparse solve implementation included in codec.lbc's particle.
+// These synchronous equations are also the source of codec.lbc's persisted
+// continuations: generated incrementally from the production source.
+// Keep allocation order, PCG consumption and RHS indirection identical in both.
+// Copyright (c) 2012-2018 Christopher A. Taylor. BSD-3-Clause; see license.
+prōcēdūra wh_bit([]n64 bits; n64 bit;)
+{ bits[bit >> 6]% ^= 1 << (bit & 63); }
+prōcēdūra intexenda wh_rhs(@Stp_Wh_Codec c; n64 row; -> @n8;)
+{ #refer (@n8)c.matrix_values%[row]%; }
+prōcēdūra wh_recovery(@Stp_Wh_Codec c; n64 col; -> @n8;)
+{
+ sī col >= c.n% { #refer wh_rhs(c, c.pivots%[c.deferred% + col - c.n%]%,); }
+ sī c.state%[col]% == 2 { #refer wh_rhs(c, c.pivots%[c.cmap%[col]%]%,); }
+ #refer c.recovery%[col * c.block_pitch%];
+}
+prōcēdūra wh_term(@Stp_Wh_Codec c; []n64 bits; @n8 value; n64 col;)
+{
+ sī col >= c.n% { wh_bit(bits, c.deferred% + col - c.n%,); }
+ nisī {
+  stp_wh_xor((@n8)bits.i, (@n8)c.expression%[col * c.pitch%], c.pitch% * 8,);
+  sī c.state%[col]% == 1 { stp_wh_xor(value, c.recovery%[col * c.block_pitch%], c.bb%,); }
+ }
+}
+// wh_term without the value XOR: returns the peeled block to XOR, or 0.
+prōcēdūra wh_term_bits(@Stp_Wh_Codec c; []n64 bits; n64 col; -> @n8;)
+{
+ sī col >= c.n% { wh_bit(bits, c.deferred% + col - c.n%,); #refer (@n8)0; }
+ stp_wh_xor((@n8)bits.i, (@n8)c.expression%[col * c.pitch%], c.pitch% * 8,);
+ sī c.state%[col]% == 1 { #refer c.recovery%[col * c.block_pitch%]; }
+ #refer (@n8)0;
+}
+prōcēdūra wh_expression_rows(@Stp_Wh_Codec c;)
+{
+ []n64 srcs = scālā_adlocā<n64,>(80,);
+ dum n64 col = 0; col < c.n% {
+  sī c.state%[col]% == 2 { wh_bit(c.expression%[col * c.pitch%:c.pitch%], c.cmap%[col]%,); }
+  col += 1;
+ }
+ dum n64 p = 0; p < c.peeled% {
+  n64 col = c.peel_cols%[p]%; n64 r = c.peel_rows%[p]%;
+  @n8 value = c.recovery%[col * c.block_pitch%];
+  []n64 bits = c.expression%[col * c.pitch%:c.pitch%];
+  // value = input ^ peeled terms in one gathered pass (same XORs as wh_term).
+  srcs[0]% = (n64)wh_input(c, r,); n64 count = 1;
+  dum n64 j = 0; j < c.lengths%[r]% + 3 {
+   n64 term = c.terms%[r]%[j]%;
+   sī term != col {
+    sī term >= c.n% { wh_bit(bits, c.deferred% + term - c.n%,); }
+    nisī {
+     stp_wh_xor((@n8)bits.i, (@n8)c.expression%[term * c.pitch%], c.pitch% * 8,);
+     sī c.state%[term]% == 1 { sī count == 80 { stp_wh_xor_gather(value, srcs, count, c.bb%,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)c.recovery%[term * c.block_pitch%]; count += 1; }
+    }
+   } j += 1;
+  }
+  stp_wh_xor_gather(value, srcs, count, c.bb%,); p += 1;
+ }
+}
+prōcēdūra wh_expand(@Stp_Wh_Codec c; n64 row; []n64 bits; @n8 value;)
+{
+ @n8 dest = c.matrix%[row * c.matrix_stride%];
+ dum n64 i = 0; i < c.columns% { (dest + (@n8)i)% = (n8)((bits[i >> 6]% >> (i & 63)) & 1); i += 1; }
+ sī value != 0 { { @n8 bulk_dst=wh_rhs(c, row,); @n8 bulk_src=value; n64 bulk_bytes=c.bb%; stp_wh_copy(bulk_dst, bulk_src, bulk_bytes,); } }
+}
+prōcēdūra wh_dense_rows(@Stp_Wh_Codec c; -> n64;)
+{
+ n64 d = c.dense%; n64 pitch = c.pitch%; n64 bb = c.bb%;
+ // Accumulate directly into the residual RHS, sharing inactive recovery storage.
+ []n64 dense_bits = wh_take64(c, d * pitch,);
+ []n64 temp = wh_take64(c, pitch,); []n8 value = wh_take(c, bb,);
+ []n64 rows = wh_take64(c, d,); []n64 bits = wh_take64(c, d,);
+ sī c.alloc_failed% { #refer STP_WH_OOM; }
+ @Stp_Wh_Pcg rng = scālā_adlocā<Stp_Wh_Pcg,>(1,).i; stp_wh_pcg_seed(rng, c.d_seed%, 0,);
+ []n64 srcs = scālā_adlocā<n64,>(64,);
+ dum n64 base = 0; base < c.n% {
+  stp_wh_shuffle(rng, rows, d,); stp_wh_shuffle(rng, bits, d,);
+  memoriam_statue([]n8.{.i=(@n8)temp.i;.m=pitch * 8;},0,); memoriam_statue([]n8.{.i=value.i;.m=bb;},0,);
+  n64 set_count = (d + 1) >> 1;
+  n64 nsrc = 0;
+  dum n64 i = 0; i < set_count {
+   n64 col = base + bits[i]%;
+   sī col < c.n% { @n8 v = wh_term_bits(c, temp, col,); sī v != (@n8)0 {
+    sī nsrc == 64 { stp_wh_xor_gather(value.i, srcs, nsrc, bb,); srcs[0]% = (n64)value.i; nsrc = 1; }
+    srcs[nsrc]% = (n64)v; nsrc += 1; } } i += 1;
+  }
+  sī nsrc { stp_wh_xor_gather(value.i, srcs, nsrc, bb,); }
+  n64 ri = 0; n64 row = rows[ri]%; ri += 1;
+  stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+  stp_wh_xor(wh_rhs(c, row,), value.i, bb,);
+  dum n64 pass = 0; pass < 2 {
+   stp_wh_shuffle(rng, bits, d,); n64 count = d >> 1;
+   sī pass { count = count - 1 + (d & 1); }
+   dum n64 i = 0; i < count {
+    n64 col0 = base + bits[i]%; n64 col1 = base + bits[set_count + i]%;
+    @n8 a = (@n8)0; @n8 b = (@n8)0; n64 na = 0;
+    sī col0 < c.n% { a = wh_term_bits(c, temp, col0,); sī a != (@n8)0 { na = 1; } }
+    sī col1 < c.n% { @n8 v = wh_term_bits(c, temp, col1,); sī v != (@n8)0 { sī na { b = v; na = 2; } nisī { a = v; na = 1; } } }
+    row = rows[ri]%; ri += 1;
+    stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+    stp_wh_xor_step(value.i, wh_rhs(c, row,), a, b, na, bb,); i += 1;
+   } pass += 1;
+  }
+  base += d;
+ }
+ // Identical RNG consumption to add_invertible_gf2_matrix, independent of bit alignment.
+ stp_wh_pcg_seed(rng, stp_wh_matrix_seed(d,), 0,);
+ dum n64 row = 0; row < d {
+  n64 word = 0;
+  dum n64 bit = 0; bit < d {
+   sī (bit & 63) == 0 { word = stp_wh_random64(rng,); }
+   sī (word >> (bit & 63)) & 1 { wh_bit(dense_bits[row * pitch:pitch], c.deferred% + bit,); }
+   bit += 1;
+  }
+  wh_expand(c, row, dense_bits[row * pitch:pitch], 0,); row += 1;
+ }
+ #refer STP_WH_SUCCESS;
+}
+prōcēdūra wh_build_matrix(@Stp_Wh_Codec c; -> n64;)
+{
+ c.columns% = c.deferred% + c.mix%; c.pitch% = (c.columns% + 63) >> 6;
+ c.expression% = wh_take64(c, c.n% * c.pitch%,);
+ c.matrix_rows% = c.row_count% - c.peeled% + c.dense% + 6;
+ c.matrix_stride% = (c.columns% + 7) & 0xfffffffffffffff8;
+ c.matrix% = wh_take(c, c.matrix_rows% * c.matrix_stride%,);
+ c.pivots% = wh_take64(c, c.matrix_rows%,); c.matrix_origins% = wh_take64(c, c.matrix_rows%,);
+ c.matrix_values% = wh_take64(c, c.matrix_rows%,);
+ sī c.alloc_failed% { #refer STP_WH_OOM; }
+ // Inactive original and mixing blocks have no constant term. Use those blocks
+ // as residual RHS storage; peeled constants remain disjoint and immutable here.
+ dum n64 r = 0; r < c.mix% { c.matrix_values%[r]% = (n64)c.recovery%[(c.n% + r) * c.block_pitch%]; r += 1; }
+ n64 slot = c.mix%;
+ dum n64 col = 0; col < c.n% {
+  sī c.state%[col]% == 2 { c.matrix_values%[slot]% = (n64)c.recovery%[col * c.block_pitch%]; slot += 1; } col += 1;
+ }
+ dum slot < c.matrix_rows% {
+  []n8 value = wh_take(c, c.block_pitch%,); c.matrix_values%[slot]% = (n64)value.i; slot += 1;
+ }
+ sī c.alloc_failed% { #refer STP_WH_OOM; }
+ sī c.mode% == 1 {
+  // Encoder has exactly N rows: residual RHS [0,mix) are dense/heavy,
+  // and [mix,mix+deferred) are all overwritten by wh_expand below.
+  // wh_term reads only peeled constants, copied in peel order before use;
+  // inactive originals contribute expression bits, never their raw RHS.
+  memoriam_statue([]n8.{.i=c.recovery%[c.n% * c.block_pitch%];.m=c.mix% * c.block_pitch%;},0,);
+  // Preserve the public recovery view's zero pitch padding as well.
+  sī c.bb% < c.block_pitch% {
+   dum n64 col = 0; col < c.n% {
+    memoriam_statue([]n8.{.i=c.recovery%[col * c.block_pitch% + c.bb%];.m=c.block_pitch% - c.bb%;},0,); col += 1;
+   }
+  }
+ } nisī { memoriam_statue([]n8.{.i=c.recovery%.i;.m=c.recovery%.m;},0,); }
+ wh_expression_rows(c,);
+ n64 result = wh_dense_rows(c,); sī result { #refer result; }
+ n64 heavy_cols = c.mix%; sī heavy_cols > 18 { heavy_cols = 18; }
+ dum n64 r = 0; r < 6 {
+  dum n64 j = 0; j < heavy_cols {
+   c.matrix%[(c.dense% + r) * c.matrix_stride% + c.columns% - heavy_cols + j]% = wh_heavy[r * 18 + j]%; j += 1;
+  } r += 1;
+ }
+ []n64 bits = wh_take64(c, c.pitch%,); []n8 value = wh_take(c, c.bb%,);
+ sī c.alloc_failed% { #refer STP_WH_OOM; }
+ n64 dest = c.dense% + 6; []n64 srcs = scālā_adlocā<n64,>(80,);
+ dum n64 r = 0; r < c.row_count% {
+  sī c.used_rows%[r]% == 0 {
+   // RHS = input ^ peeled terms, gathered straight into the row's RHS
+   // (same XORs as wh_term into value, then wh_expand's copy).
+   memoriam_statue([]n8.{.i=(@n8)bits.i;.m=c.pitch% * 8;},0,);
+   @n8 out = wh_rhs(c, dest,); srcs[0]% = (n64)wh_input(c, r,); n64 count = 1;
+   dum n64 j = 0; j < c.lengths%[r]% + 3 {
+    @n8 v = wh_term_bits(c, bits, c.terms%[r]%[j]%,);
+    sī v != (@n8)0 { sī count == 80 { stp_wh_xor_gather(out, srcs, count, c.bb%,); srcs[0]% = (n64)out; count = 1; } srcs[count]% = (n64)v; count += 1; }
+    j += 1;
+   }
+   stp_wh_xor_gather(out, srcs, count, c.bb%,);
+   wh_expand(c, dest, bits, (@n8)0,); c.matrix_origins%[dest]% = r + 1; dest += 1;
+  } r += 1;
+ }
+ dum n64 r = 0; r < c.matrix_rows% { c.pivots%[r]% = r; r += 1; }
+ sī c.mode% == 1 {
+  // Encoder (square, full rank or BAD_PEEL_SEED): search the binary rows
+  // before the six heavy rows, so heavy pivots come last and binary rows
+  // never pick up GF(256) fill-in. The solution is unique; wh_recovery reads
+  // it through pivots, so the result bytes do not depend on this order.
+  n64 k = c.dense%;
+  dum n64 r = c.dense% + 6; r < c.matrix_rows% { c.pivots%[k]% = r; k += 1; r += 1; }
+  dum n64 r = 0; r < 6 { c.pivots%[k]% = c.dense% + r; k += 1; r += 1; }
+ }
+ #refer STP_WH_SUCCESS;
+}
+prōcēdūra wh_finish(@Stp_Wh_Codec c; -> n64;)
+{
+ n64 cols = c.columns%; n64 stride = c.matrix_stride%;
+ // Back-substitute in RHS storage. Keep the pivot permutation as the logical
+ // recovery map: scattering now could overwrite another unsolved RHS block.
+ n64 back = cols; []n64 srcs = scālā_adlocā<n64,>(80,);
+ dum back {
+  back -= 1; @n8 row = c.matrix%[c.pivots%[back]% * stride];
+  @n8 value = wh_rhs(c, c.pivots%[back]%,);
+  // GF(256) terms first, then every unit term in gathered passes (same sums).
+  srcs[0]% = (n64)value; n64 count = 1;
+  dum n64 j = back + 1; j < cols {
+   n64 scale = (row + (@n8)j)%;
+   sī scale == 1 {
+    sī count == 80 { stp_wh_xor_gather(value, srcs, count, c.bb%,); count = 1; }
+    srcs[count]% = (n64)wh_rhs(c, c.pivots%[j]%,); count += 1;
+   } aliter sī scale { stp_wh_muladd(value, wh_rhs(c, c.pivots%[j]%,), scale, c.bb%,); } j += 1;
+  }
+  sī count > 1 { stp_wh_xor_gather(value, srcs, count, c.bb%,); }
+ }
+ // Re-evaluate sparse peeled equations in forward order; this avoids a dense
+ // O(N*inactive*block_bytes) final substitution over the compressed expressions.
+ dum n64 p = 0; p < c.peeled% {
+  n64 col = c.peel_cols%[p]%; n64 r = c.peel_rows%[p]%; @n8 value = c.recovery%[col * c.block_pitch%];
+  srcs[0]% = (n64)wh_input(c, r,); n64 count = 1;
+  dum n64 j = 0; j < c.lengths%[r]% + 3 {
+   n64 term = c.terms%[r]%[j]%;
+   sī term != col { sī count == 80 { stp_wh_xor_gather(value, srcs, count, c.bb%,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)wh_recovery(c, term,); count += 1; } j += 1;
+  }
+  stp_wh_xor_gather(value, srcs, count, c.bb%,); p += 1;
+ }
+ #refer STP_WH_SUCCESS;
+}
+// Encoder elimination (mode 1: square, and rank < columns only ends in
+// BAD_PEEL_SEED). Same pivots and the same coefficient row operations as
+// wh_eliminate, but the RHS work is reordered: the coefficient pass runs
+// first and leaves each row's multiplier for column j in its eliminated
+// entry j and each pivot's inverse in its diagonal; then every pivot RHS is
+// formed once, left-looking, as rhs ^ sum(multiplier * earlier pivot RHS)
+// with all unit terms in one gathered pass, and scaled once. GF(256) sums
+// are exact and order-free, so the solved blocks are byte-identical.
+prōcēdūra wh_eliminate_encoder(@Stp_Wh_Codec c; -> n64;)
+{
+ n64 cols = c.columns%; n64 stride = c.matrix_stride%; n64 rows = c.matrix_rows%;
+ c.replacement% = 0xffffffffffffffff;
+ dum n64 col = 0; col < cols {
+  n64 found = col;
+  dum found < rows && c.matrix%[c.pivots%[found]% * stride + col]% == 0 { found += 1; }
+  sī found == rows { #refer STP_WH_NEED_MORE; }
+  n64 swap = c.pivots%[col]%; c.pivots%[col]% = c.pivots%[found]%; c.pivots%[found]% = swap;
+  @n8 pivot = c.matrix%[c.pivots%[col]% * stride]; n64 diagonal = (pivot + (@n8)col)%; n64 inverse = 1;
+  sī diagonal != 1 { inverse = stp_wh_gf_inv(diagonal,); stp_wh_scale(pivot + (@n8)col, inverse, cols - col,); }
+  dum n64 r = col + 1; r < rows {
+   @n8 target = c.matrix%[c.pivots%[r]% * stride]; n64 scale = (target + (@n8)col)%;
+   sī scale { stp_wh_muladd(target + (@n8)col, pivot + (@n8)col, scale, cols - col,); (target + (@n8)col)% = (n8)scale; } r += 1;
+  }
+  (pivot + (@n8)col)% = (n8)inverse; col += 1;
+ }
+ []n64 srcs = scālā_adlocā<n64,>(80,);
+ dum n64 k = 0; k < cols {
+  @n8 row = c.matrix%[c.pivots%[k]% * stride]; @n8 value = wh_rhs(c, c.pivots%[k]%,);
+  srcs[0]% = (n64)value; n64 count = 1;
+  dum n64 j = 0; j < k {
+   n64 scale = (row + (@n8)j)%;
+   sī scale == 1 {
+    sī count == 80 { stp_wh_xor_gather(value, srcs, count, c.bb%,); count = 1; }
+    srcs[count]% = (n64)wh_rhs(c, c.pivots%[j]%,); count += 1;
+   } aliter sī scale { stp_wh_muladd(value, wh_rhs(c, c.pivots%[j]%,), scale, c.bb%,); } j += 1;
+  }
+  sī count > 1 { stp_wh_xor_gather(value, srcs, count, c.bb%,); }
+  n64 inverse = (row + (@n8)k)%; sī inverse != 1 { stp_wh_scale(value, inverse, c.bb%,); }
+  k += 1;
+ }
+ #refer wh_finish(c,);
+}
+prōcēdūra wh_eliminate(@Stp_Wh_Codec c; -> n64;)
+{
+ n64 rank = 0; n64 cols = c.columns%; n64 stride = c.matrix_stride%;
+ sī c.mode% == 1 { #refer wh_eliminate_encoder(c,); }
+ c.replacement% = 0xffffffffffffffff;
+ dum n64 col = 0; col < cols {
+  n64 found = rank;
+  dum found < c.matrix_rows% && c.matrix%[c.pivots%[found]% * stride + col]% == 0 { found += 1; }
+  sī found == c.matrix_rows% { col += 1; #prōcēde; }
+  n64 swap = c.pivots%[rank]%; c.pivots%[rank]% = c.pivots%[found]%; c.pivots%[found]% = swap;
+  @n8 pivot = c.matrix%[c.pivots%[rank]% * stride]; n64 diagonal = (pivot + (@n8)col)%;
+  sī diagonal != 1 {
+   n64 inverse = stp_wh_gf_inv(diagonal,);
+   stp_wh_scale(pivot + (@n8)col, inverse, cols - col,);
+   stp_wh_scale(wh_rhs(c, c.pivots%[rank]%,), inverse, c.bb%,);
+  }
+  dum n64 r = rank + 1; r < c.matrix_rows% {
+   @n8 target = c.matrix%[c.pivots%[r]% * stride]; n64 scale = (target + (@n8)col)%;
+   sī scale {
+    stp_wh_muladd(target + (@n8)col, pivot + (@n8)col, scale, cols - col,);
+    stp_wh_muladd(wh_rhs(c, c.pivots%[r]%,), wh_rhs(c, c.pivots%[rank]%,), scale, c.bb%,);
+   } r += 1;
+  }
+  rank += 1; col += 1;
+ }
+ sī rank != cols {
+  // A dependent packet row can be replaced when the 32 extra retained slots fill.
+  dum n64 i = rank; i < c.matrix_rows% {
+   n64 origin = c.matrix_origins%[c.pivots%[i]%]%;
+   sī origin > c.n% { c.replacement% = origin - 1; #dēsine; } i += 1;
+  }
+  #refer STP_WH_NEED_MORE;
+ }
+ #refer wh_finish(c,);
+}
+prōcēdūra wh_solve(@Stp_Wh_Codec c; -> n64;)
+{
+ c.used% = c.base_used%; c.alloc_failed% = 0;
+ n64 result = wh_peel(c,); sī result { #refer result; }
+ result = wh_build_matrix(c,); sī result { #refer result; }
+ #refer wh_eliminate(c,);
+}

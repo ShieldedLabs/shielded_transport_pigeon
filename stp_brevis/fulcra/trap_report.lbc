@@ -1,0 +1,88 @@
+/// trap_report — the one message table for a trap's cause, shared by every platform's default handler.
+
+/*  THE UNIVERSAL TRAP HANDLER CONTRACT names a cause the same way on every platform:
+    RISC-V mcause numbers for what the hardware raised (2 illegal instruction, 3 a foreign
+    breakpoint, 4 and 6 misaligned, 12, 13 and 15 page faults), and NEGATIVE numbers for
+    the compiler's own checks (-1 index near zero, -2 and -3 bounds, -4 an n1 that is not
+    0 or 1, -5 adfirmā, -6 ictus_dīrue, -7 stack overflow). Serenum gets the first set from
+    the trap and reads the second off the check site; the unix platforms build both from
+    the signal. Whichever way they arrive, the words for them are these, so a program's
+    crash reads the same on the board and on the laptop.
+
+    Bound by the platform rather than invoked bare, because the two number printers are
+    each platform's own:
+
+       #invocā "trap_report.lbc" nexibus {
+          trap_print_natural = print_natural_number_to_callback;
+          trap_print_hex     = print_natural_hex_number_to_callback;
+       }
+*/
+prōcēdūra supera trap_print_natural(n64 number; @prōc([]n8;) callback;);
+prōcēdūra supera trap_print_hex(n64 number; @prōc([]n8;) callback;);
+
+#vulgā prōcēdūra trap_report(n64 cause; n64 tval; n64 tval2; @prōc([]n8;) sink;)
+{
+    s64 c = (s64)cause;
+    sī c == -1
+    {
+        sink("Errās! Index prope zerum. / Index close to zero.\n Index: ",);
+        trap_print_hex(tval, sink,);
+        sink("\n",);
+    }
+    aliter sī c == -2
+    {
+        sink("Errās! Index nōn intrā terminum. / You err! Index not within bound.\n Index: ",);
+        trap_print_natural(tval, sink,);
+        sink("\n Terminus / Bound: ",);
+        trap_print_natural(tval2, sink,);
+        sink("\n",);
+    }
+    aliter sī c == -3
+    {
+        sink("Errās! Index extrā terminum. / You err! Index outside bound.\n Index: ",);
+        trap_print_natural(tval, sink,);
+        sink("\n Terminus / Bound: ",);
+        trap_print_natural(tval2, sink,);
+        sink("\n",);
+    }
+    aliter sī c == -4
+    {
+        sink("Errās! Bitum n1 nōn est 0 vel 1. / You err! Loaded n1 is not 0 or 1.\n Valor / Value: ",);
+        trap_print_hex(tval, sink,);
+        sink("\n",);
+    }
+    aliter sī c == -5
+    {
+        // adfirmā: the check site staged the source text as tval = text.i, tval2 = text.m.
+        []n8 assertion; assertion.i = (@n8)tval; assertion.m = tval2;
+        sink("Dēfēcit adfirmātiō '",);
+        sink(assertion,);
+        sink("'. Anglicē, the assertion failed.\n",);
+    }
+    aliter sī c == -6
+    { sink("Dīruō. / I am aborting.\n",); }
+    aliter sī c == -7
+    { sink("Errās! Cumulus superfluus. / You err! Stack overflow.\n",); }
+    aliter sī c == 2
+    { sink("Errās! Iussum illicitum. / You err! Illegal instruction.\n",); }
+    aliter sī c == 3
+    { sink("Pūnctum sistendī aliēnum. / A foreign breakpoint trap.\n",); }
+    aliter sī c == 4 || c == 6
+    {
+        sink("Errās! Tāctus memoriae nōn ālineātus. / You err! Misaligned memory access.\n Locus / Address: ",);
+        trap_print_hex(tval, sink,);
+        sink("\n",);
+    }
+    aliter sī c == 12 || c == 13 || c == 15
+    {
+        sink("Errās! Tāctus memoriae malus. / You err! Bad memory access.\n Locus / Address: ",);
+        trap_print_hex(tval, sink,);
+        sink("\n",);
+    }
+    nisī
+    {
+        sink("Errās! Cāsus ignōtus. / Unknown trap cause: ",);
+        trap_print_hex(cause, sink,);
+        sink("\n",);
+    }
+}

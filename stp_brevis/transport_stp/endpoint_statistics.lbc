@@ -1,0 +1,116 @@
+// Portable publicPump statistics boundary. Default-profile thread counters match
+// stp.rs NetworkThreadStats; kernel_rx_drops is an explicit Option<u64> pair.
+#invocā "statistics.lbc"
+#invocā "endpoint.lbc"
+#invocā "pump/port.lbc"
+#invocā "../fulcra/stp_atomic.lbc"
+#invocā "connection.lbc"
+#invocā "send/queue.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
+#vulgā Stp_Connection_Stats; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Endpoint; #vulgā Stp_Endpoint_Key; #vulgā Stp_Endpoint_Peer; #vulgā Stp_Endpoint_Address;
+#vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Listen; #vulgā Stp_Endpoint_Event; #vulgā Stp_Endpoint_Buffer; #vulgā Stp_Endpoint_Ledger; #vulgā Stp_Endpoint_Lane; #vulgā Stp_Send_Account;
+#vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake;
+#vulgā plexus Stp_Network_Thread_Stats {
+   n64 kernel_rx_drops; n1 have_kernel_rx_drops;
+   n64 loop_iterations; n64 max_loop_gap_ns; n64 loop_gaps_over_1ms;
+   n64 loop_gaps_over_10ms; n64 loop_gaps_over_100ms;
+   n64 recv_queue_dropped_messages;
+}
+// Called once at the same outer-loop boundary as frozen stp.rs7610. Both owners
+// use the raw monotonic protocol clock; time spent in callers counts in the gap.
+#vulgā prōcēdūra stp_endpoint_thread_iteration(@Stp_Network_Thread_Stats stats; @n64 last; n64 now;)
+{
+   sī last%!=0 {
+      n64 gap=0; sī now>last% { gap=now-last%; }
+      sī gap>stats.max_loop_gap_ns% { stats.max_loop_gap_ns%=gap; }
+      sī gap>1000000 { stats.loop_gaps_over_1ms%+=1; }
+      sī gap>10000000 { stats.loop_gaps_over_10ms%+=1; }
+      sī gap>100000000 { stats.loop_gaps_over_100ms%+=1; }
+   }
+   last%=now; stats.loop_iterations%+=1;
+}
+#vulgā plexus Stp_Endpoint_Protocol_Peer { Stp_Endpoint_Key peer; Stp_Connection_Stats stats; }
+#vulgā plexus Stp_Endpoint_Queue_Free { Stp_Endpoint_Key peer; n64 queue; n64 bytes; }
+// Native protocol_stats deliberately leaves current_connections, received and
+// rejected/oversized/invalid messages empty (wants_snapshot() is reference-only).
+// Rows and their arrays are one immutable lease; releasing is explicit so that a
+// bounded arena can never be overwritten while an application still reads it.
+#vulgā plexus Stp_Endpoint_Protocol_Snapshot {
+   @Stp_Endpoint owner; n64 busy; n64 generation;
+   []Stp_Endpoint_Protocol_Peer connection_stats; n64 connection_stats_count;
+   []Stp_Endpoint_Queue_Free unreliable_send_free_bytes; n64 unreliable_send_free_bytes_count;
+   n64 exchange_processing_ns; Stp_Network_Thread_Stats thread_stats;
+   n64 current_connections_count; n64 received_unreliable_messages_count;
+   n64 send_unreliable_rejected_count; n64 send_unreliable_oversized_count;
+   n64 send_unreliable_invalid_queue_count;
+}
+// Attach before loop initialization. Each slot must fit the worst case, so
+// snapshots never truncate, allocate, or silently lose an admitted stats request.
+#vulgā prōcēdūra stp_endpoint_attach_protocol_snapshots(@Stp_Endpoint e; []Stp_Endpoint_Protocol_Snapshot pool; -> n1;)
+{
+   sī stp_atomic_load(e.running,) || pool.m==0 || e.protocol_count% { #refer 0; }
+   dum n64 i=0; i<pool.m {
+      sī pool[i].connection_stats.m%<e.peers.m% || pool[i].unreliable_send_free_bytes.m%<e.peers.m%*e.queue_count% { #refer 0; } i+=1;
+   }
+   dum n64 i=0; i<pool.m { pool[i].owner%=e; pool[i].busy%=0; pool[i].generation%=0; i+=1; }
+   e.protocol_storage%=(@n8)pool.i; e.protocol_count%=pool.m; #refer 1;
+}
+#vulgā prōcēdūra stp_endpoint_request_protocol_stats(@Stp_Endpoint e; -> n1;)
+{
+   sī e.protocol_count%==0 || stp_atomic_load(e.running,)==0 || stp_atomic_load(e.port%.stop,) { #refer 0; }
+   stp_port_request_stats(e.port%,); #refer 1;
+}
+#vulgā prōcēdūra stp_endpoint_try_protocol_stats(@Stp_Endpoint e; -> @Stp_Endpoint_Protocol_Snapshot;)
+{
+   @Stp_Endpoint_Protocol_Snapshot result=(@Stp_Endpoint_Protocol_Snapshot)stp_port_take_stats(e.port%,);
+   sī result!=0 { stp_atomic_store(result.busy,2,); } #refer result;
+}
+#vulgā prōcēdūra stp_endpoint_release_protocol_stats(@Stp_Endpoint e; @Stp_Endpoint_Protocol_Snapshot snapshot; n64 generation; -> n1;)
+{
+   sī snapshot==0 || snapshot.owner%!=e || stp_atomic_load(snapshot.busy,)!=2 || stp_atomic_load(snapshot.generation,)!=generation { #refer 0; }
+   stp_atomic_store(snapshot.busy,0,); stp_atomic_add(e.protocol_leases,0xffff_ffff_ffff_ffff,); stp_network_wake_notify(e.port%.wake,); #refer 1;
+}
+// Paired internal pump-owner helpers; no interleaved reentry or other owner.
+// Begin holds the port stats exchange lock, but does not sample clock/telemetry.
+// The same owner must publish this exact endpoint's returned slot before return;
+// publish does not accept arbitrary application pointers or another endpoint's slot.
+// Split preserves Linux's begin -> started clock -> OS sample -> populate order.
+#vulgā prōcēdūra stp_endpoint_owner_protocol_stats_begin(@Stp_Endpoint e; -> @Stp_Endpoint_Protocol_Snapshot;)
+{
+   sī e.protocol_count%==0 || stp_atomic_load(e.port%.stats_requested,)==0 || stp_atomic_load(e.port%.stats_result,) { #refer 0; }
+   []Stp_Endpoint_Protocol_Snapshot pool=[]Stp_Endpoint_Protocol_Snapshot.{(@Stp_Endpoint_Protocol_Snapshot)e.protocol_storage%,e.protocol_count%,};
+   n64 slot=0; dum slot<pool.m && stp_atomic_load(pool[slot].busy,) { slot+=1; }
+   sī slot==pool.m || stp_port_begin_stats(e.port%,)==0 { #refer 0; }
+   #refer pool[slot];
+}
+// Complete exactly one successful begin, on the same pump owner. Telemetry is
+// caller-supplied, not guessed: the adapter owns CPU/kernel sampling and cache.
+// clock is required and called once, after population (the original boundary).
+#vulgā prōcēdūra stp_endpoint_owner_protocol_stats_publish(@Stp_Endpoint e; @Stp_Endpoint_Protocol_Snapshot snapshot; @Stp_Network_Thread_Stats thread_stats; n64 network_cpu_user_us; n64 network_cpu_sys_us; n64 started; @prōc(-> n64;) clock; -> n1;)
+{
+   snapshot.generation%+=1; stp_atomic_store(snapshot.busy,1,); snapshot.connection_stats_count%=0; snapshot.unreliable_send_free_bytes_count%=0;
+   snapshot.current_connections_count%=0; snapshot.received_unreliable_messages_count%=0; snapshot.send_unreliable_rejected_count%=0;
+   snapshot.send_unreliable_oversized_count%=0; snapshot.send_unreliable_invalid_queue_count%=0;
+   dum n64 pi=0; pi<e.peers.m% {
+      @Stp_Endpoint_Peer p=(e.peers%)[pi];
+      sī p.active%==1 {
+         @Stp_Connection c=(@Stp_Connection)p.connection%;
+         sī c.association.state%!=4 {
+            dum n64 qi=0; qi<c.send.count% {
+               @Stp_Endpoint_Queue_Free free=(snapshot.unreliable_send_free_bytes%)[snapshot.unreliable_send_free_bytes_count%];
+               free.peer%=p.key%; free.queue%=qi; free.bytes%=stp_send_free_bytes(stp_connection_queue(c,qi,),); snapshot.unreliable_send_free_bytes_count%+=1; qi+=1;
+            }
+            sī c.association.state%==3 {
+               @Stp_Endpoint_Protocol_Peer row=(snapshot.connection_stats%)[snapshot.connection_stats_count%]; row.peer%=p.key%; stp_connection_stats(c,row.stats,);
+               row.stats.network_cpu_user_us%=network_cpu_user_us; row.stats.network_cpu_sys_us%=network_cpu_sys_us; snapshot.connection_stats_count%+=1;
+            }
+         }
+      } pi+=1;
+   }
+   snapshot.thread_stats%=thread_stats%; snapshot.exchange_processing_ns%=clock()-started; stp_atomic_add(e.protocol_leases,1,);
+   sī stp_port_publish_stats(e.port%,(@n8)snapshot,)==0 {
+      stp_atomic_store(snapshot.busy,0,); stp_atomic_add(e.protocol_leases,0xffff_ffff_ffff_ffff,); stp_atomic_store(e.port%.stats_active,0,); stp_atomic_store(e.port%.stats_requested,1,); #refer 0;
+   }
+   #refer 1;
+}

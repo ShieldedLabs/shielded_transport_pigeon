@@ -1,0 +1,64 @@
+// In-place message ownership for the serialized frame-loop API. Handles are
+// values; stale copies cannot release a reused allocation (generation checked).
+#invocā "endpoint.lbc"
+#invocā "memory.lbc"
+#invocā "wire.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
+#vulgā Stp_Endpoint; #vulgā Stp_Endpoint_Key; #vulgā Stp_Endpoint_Event;
+#vulgā Stp_Endpoint_Address; #vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Listen; #vulgā Stp_Endpoint_Peer;
+#vulgā Stp_Endpoint_Buffer; #vulgā Stp_Endpoint_Ledger; #vulgā Stp_Endpoint_Lane; #vulgā Stp_Endpoint_Send; #vulgā Stp_Send_Account;
+#vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake;
+#vulgā Stp_Memory; #vulgā Stp_Memory_Extent;
+#vulgā plexus Stp_Message {
+   @n8 data; n64 len; @Stp_Memory memory; n64 generation;
+   @Stp_Endpoint endpoint; n64 lease; n64 lease_generation;
+}
+#vulgā prōcēdūra stp_message_alloc(@Stp_Memory memory; n64 len; @Stp_Message out; -> n1;)
+{
+   sī len>STP_MAX_MESSAGE_BYTES { #refer 0; }
+   @n8 data=stp_memory_alloc(memory,len,); sī data==0 { #refer 0; }
+   @Stp_Memory_Extent e=stp_memory_find(memory,data,); e.state%=1;
+   memoriam_statue([]Stp_Message.{.i=out;.m=1;},0,); out.data%=data; out.len%=len; out.memory%=memory; out.generation%=e.generation%; #refer 1;
+}
+#vulgā prōcēdūra stp_message_free(@Stp_Message message; -> n1;)
+{
+   sī message.memory%==0 { #refer 0; }
+   @Stp_Memory_Extent e=stp_memory_find(message.memory%,message.data%,);
+   sī e==0 || e.generation%!=message.generation% { #refer 0; }
+   sī message.endpoint%!=0 {
+      sī e.state%!=3 { #refer 0; }
+      @Stp_Endpoint_Event event=campō_adlocā<Stp_Endpoint_Event,>(1,).i; memoriam_statue([]Stp_Endpoint_Event.{.i=event;.m=1;},0,);
+      event.kind%=2; event.data.i%=message.data%; event.lease%=message.lease%; event.generation%=message.lease_generation%;
+      sī stp_endpoint_release(message.endpoint%,event,)==0 { #refer 0; }
+   } nisī { sī e.state%!=1 || stp_memory_free(message.memory%,message.data%,)==0 { #refer 0; } }
+   memoriam_statue([]Stp_Message.{.i=message;.m=1;},0,); #refer 1;
+}
+// handshake_hash: the 64-byte hash of the association the send is for (the
+// Connected/Message event's); see Stp_Endpoint_Send.
+#vulgā prōcēdūra stp_message_send(@Stp_Endpoint endpoint; @Stp_Message message; @Stp_Endpoint_Key peer; @n8 handshake_hash; n64 queue; n64 dscp; n64 token; -> n1;)
+{
+   sī endpoint.memory%!=(@n8)message.memory% || message.memory%==0 || message.endpoint%!=0 { #refer 0; }
+   @Stp_Memory_Extent e=stp_memory_find(message.memory%,message.data%,);
+   sī e==0 || e.generation%!=message.generation% || e.state%!=1 || message.len%>e.backed% { #refer 0; }
+   @Stp_Endpoint_Send send=campō_adlocā<Stp_Endpoint_Send,>(1,).i; memoriam_statue([]Stp_Endpoint_Send.{.i=send;.m=1;},0,);
+   send.peer%=peer%; send.handshake_hash%=handshake_hash; send.queue%=queue; send.dscp%=dscp; send.token%=token; send.data%=message.data%; send.len%=message.len%;
+   sī stp_endpoint_try_send(endpoint,send,)==0 { #refer 0; }
+   // Dropped with the port drop ring full: released at once, as Rust drops the
+   // payload inside try_send. The allocation is freed and the handle emptied.
+   sī send.drop% { stp_memory_free(message.memory%,message.data%,); memoriam_statue([]Stp_Message.{.i=message;.m=1;},0,); #refer 1; }
+   e.state%=2; #refer 1;
+}
+// Returns every event, not just data: SourceReleased restores the send handle's
+// writable/freeable ownership; lifecycle events carry an empty Message handle.
+#vulgā prōcēdūra stp_message_receive(@Stp_Endpoint endpoint; @Stp_Endpoint_Event event; @Stp_Message out; -> n1;)
+{
+   sī stp_endpoint_try_recv(endpoint,event,)==0 { #refer 0; }
+   memoriam_statue([]Stp_Message.{.i=out;.m=1;},0,);
+   sī (event.kind%==2 || event.kind%==5) && endpoint.memory%!=0 {
+      @Stp_Memory memory=(@Stp_Memory)endpoint.memory%; @Stp_Memory_Extent e=stp_memory_find(memory,event.data.i%,);
+      sī e!=0 {
+         out.data%=event.data.i%; out.len%=event.data.m%; out.memory%=memory; out.generation%=e.generation%;
+         sī event.kind%==2 { out.endpoint%=endpoint; out.lease%=event.lease%; out.lease_generation%=event.generation%; }
+      }
+   } #refer 1;
+}

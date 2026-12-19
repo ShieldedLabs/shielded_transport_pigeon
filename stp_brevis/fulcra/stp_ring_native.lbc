@@ -1,0 +1,32 @@
+// Fixed-record SPSC publication, not Serenum NETAPI byte rings.
+// Descriptor ABI: head@0, tail@64, storage@128, capacity@136, stride@144.
+#sī (^TARGET_CPU_AMD64) #invocā "stp_atomic.lbc" #fīnis
+#sī (TARGET_CPU_AMD64)
+#invocā "stp_linux_native.lbc"
+#vulgā prōcēdūra stp_ring_native_push(@n8 ring; @n8 record; -> n1;)
+{ #refer stp_linux_ring_push(ring,record,); }
+#vulgā prōcēdūra stp_ring_native_pop(@n8 ring; @n8 record; -> n1;)
+{ #refer stp_linux_ring_pop(ring,record,); }
+#nisī
+// AQ observes the opposite owner's publication; RL publishes only after the
+// entire record has been copied. Unaligned storage/records use byte accesses.
+#vulgā prōcēdūra stp_ring_native_push(@n8 ring; @n8 record; -> n1;)
+{
+   @n64 head=(@n64)ring; @n64 tail=(@n64)(ring+(@n8)64);
+   n64 t=stp_atomic_load(tail,); n64 capacity=((@n64)(ring+(@n8)136))%;
+   sī t-stp_atomic_load(head,)==capacity { #refer 0; }
+   n64 stride=((@n64)(ring+(@n8)144))%; @n8 storage=(@n8)((@n64)(ring+(@n8)128))%;
+   @n8 slot=storage+(@n8)((t & (capacity-1))*stride);
+   dum n64 i=0; i<stride { (slot+(@n8)i)%=(record+(@n8)i)%; i+=1; }
+   stp_atomic_store(tail,t+1,); #refer 1;
+}
+#vulgā prōcēdūra stp_ring_native_pop(@n8 ring; @n8 record; -> n1;)
+{
+   @n64 head=(@n64)ring; @n64 tail=(@n64)(ring+(@n8)64);
+   n64 h=stp_atomic_load(head,); sī h==stp_atomic_load(tail,) { #refer 0; }
+   n64 capacity=((@n64)(ring+(@n8)136))%; n64 stride=((@n64)(ring+(@n8)144))%;
+   @n8 storage=(@n8)((@n64)(ring+(@n8)128))%; @n8 slot=storage+(@n8)((h & (capacity-1))*stride);
+   dum n64 i=0; i<stride { (record+(@n8)i)%=(slot+(@n8)i)%; i+=1; }
+   stp_atomic_store(head,h+1,); #refer 1;
+}
+#fīnis

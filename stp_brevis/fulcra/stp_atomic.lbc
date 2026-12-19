@@ -1,0 +1,62 @@
+// Aligned atomic words shared by protocol accounting and platform adapters.
+// No OS dependency. No unsynchronized fallback on unsupported architectures.
+#sī (TARGET_CPU_AMD64)
+#vulgā prōcēdūra compīlāta stp_atomic_load(@n64 p; -> n64;)
+***
+    mov rbx, [rbx]
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_atomic_store(@n64 p; n64 value;)
+***
+    mov [rbx], rsi
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_atomic_swap(@n64 p; n64 value; -> n64;)
+***
+    mov rax, rsi
+    xchg [rbx], rax
+    mov rbx, rax
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_atomic_add(@n64 p; n64 value; -> n64;)
+***
+    mov rax, rsi
+    lock xadd [rbx], rax
+    mov rbx, rax
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_atomic_add32(@n32 p; n32 value; -> n32;)
+***
+    mov eax, esi
+    lock xadd [rbx], eax
+    mov ebx, eax
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_atomic_load32(@n32 p; -> n32;)
+***
+    mov ebx, [rbx]
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_atomic_fence()
+***
+    mfence
+    ret
+***
+#nisī
+// D1's RV_SRISA1 implements the A extension. AQ/RL RMWs also provide the
+// sequentially consistent accounting/publication handshake used on Linux.
+#vulgā prōcēdūra stp_atomic_load(@n64 p; -> n64;)
+{ #refer ictus_amoadd_d_aq(p, 0); }
+#vulgā prōcēdūra stp_atomic_store(@n64 p; n64 value;)
+{ ictus_amoswap_d_rl(p, value); }
+#vulgā prōcēdūra stp_atomic_swap(@n64 p; n64 value; -> n64;)
+{ #refer ictus_amoswap_d_aqrl(p, value); }
+#vulgā prōcēdūra stp_atomic_add(@n64 p; n64 value; -> n64;)
+{ #refer ictus_amoadd_d_aqrl(p, value); }
+#vulgā prōcēdūra stp_atomic_add32(@n32 p; n32 value; -> n32;)
+{ #refer (n32)(ictus_amoadd_w_aqrl(p, value) & 0xffff_ffff); }
+#vulgā prōcēdūra stp_atomic_load32(@n32 p; -> n32;)
+{ #refer (n32)(ictus_amoadd_w_aq(p, 0) & 0xffff_ffff); }
+#vulgā prōcēdūra stp_atomic_fence()
+{ ictus_fence_rw_rw(); }
+#fīnis

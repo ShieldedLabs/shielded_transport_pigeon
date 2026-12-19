@@ -1,0 +1,116 @@
+// Pure, bounded IPv6/UDP framing. No kernel, allocation, or retained packet borrow.
+// This adapter deliberately accepts only fixed-header unfragmented UDP: extension
+// headers (including fragments) are rejected rather than parsed at a false offset.
+#vulgā plexus Stp_Ipv6_Udp { @n8 data; n64 len; n64 dscp; n1 ce; }
+prōcēdūra word(@n8 p; n64 at; -> n64;)
+{ #refer ((n64)(p + (@n8)at)% << 8) | (n64)(p + (@n8)(at + 1))%; }
+prōcēdūra put(@n8 p; n64 at; n64 value;)
+{ (p + (@n8)at)% = (n8)(value >> 8); (p + (@n8)(at + 1))% = (n8)value; }
+// Includes pseudoheader, UDP checksum word, and a zero-padded odd tail.
+#vulgā prōcēdūra stp_ipv6_udp_sum(@n8 packet; n64 udp_len; -> n64;)
+{
+   n64 sum = 17 + udp_len; n64 i = 8; n64 end = 40 + udp_len;
+   // Aligned packets: add native little-endian 64-bit loads as 32-bit halves,
+   // fold, then byte-swap -- the one's-complement sum is byte-order independent
+   // (RFC 1071), so this equals the big-endian 16-bit word sum below.
+   sī ((n64)packet & 7) == 0 {
+      n64 le = 0;
+      dum i + 8 <= end { n64 w = ((@n64)(packet + (@n8)i))%; le += (w & 0xFFFF_FFFF) + (w >> 32); i += 8; }
+      dum le >> 16 { le = (le & 65535) + (le >> 16); }
+      sum += ((le & 255) << 8) | (le >> 8);
+   }
+   dum i + 1 < end { sum += word(packet, i,); i += 2; }
+   sī udp_len & 1 { sum += (n64)(packet + (@n8)(39 + udp_len))% << 8; }
+   dum sum >> 16 { sum = (sum & 65535) + (sum >> 16); }
+   #refer sum;
+}
+#vulgā prōcēdūra stp_ipv6_udp_build([]n8 dst; @n8 local; @n8 remote; n64 local_port; n64 remote_port; []n8 payload; n64 dscp; n1 ecn; -> n64;)
+{ #refer stp_ipv6_udp_build_checksum(dst, local, remote, local_port, remote_port, payload, dscp, ecn, 1,); }
+// checksum=0 leaves the UDP checksum field zero: only for a consumer that
+// rebuilds the headers itself (a kernel UDP socket), never for raw IPv6 output.
+#vulgā prōcēdūra stp_ipv6_udp_build_checksum([]n8 dst; @n8 local; @n8 remote; n64 local_port; n64 remote_port; []n8 payload; n64 dscp; n1 ecn; n1 checksum; -> n64;)
+{
+   sī local == 0 || remote == 0 || dst.i == 0 || payload.i == 0 || payload.m > 9216 || payload.m == 0 || dst.m < 48 + payload.m || local_port == 0 || local_port > 65535 || remote_port == 0 || remote_port > 65535 || dscp > 63 { #refer 0; }
+   n64 length = payload.m + 8; n64 tc = (dscp << 2) | 2; sī ecn { tc |= 3; }
+   dum n64 i = 0; i < 48 { dst[i]% = 0; i += 1; }
+   dst[0]% = (n8)(0x60 | (tc >> 4)); dst[1]% = (n8)(tc << 4);
+   put(dst.i, 4, length,); dst[6]% = 17; dst[7]% = 64;
+   dum n64 i = 0; i < 16 { dst[8 + i]% = (local + (@n8)i)%; dst[24 + i]% = (remote + (@n8)i)%; i += 1; }
+   put(dst.i, 40, local_port,); put(dst.i, 42, remote_port,); put(dst.i, 44, length,);
+   memoriam_duplicā<n8,>(dst[48:payload.m], payload,);
+   sī checksum { n64 sum = stp_ipv6_udp_sum(dst.i, length,) ^ 65535; sī sum == 0 { sum = 65535; } put(dst.i, 46, sum,); }
+   #refer payload.m + 48;
+}
+// Neutral IPv6-only receive view. Payload borrows the caller's copied record;
+// endpoint bytes are copied. enqueue_ticks is producer rdtime(), NOT nanoseconds.
+// Pure parsing leaves it zero; the owned ring adapter fills it on accepted RX.
+#vulgā plexus Stp_Ipv6_Udp_From {
+   Stp_Ipv6_Udp payload; [16]n8 source; [16]n8 destination;
+   n64 source_port; n64 destination_port; n64 enqueue_ticks;
+}
+#vulgā prōcēdūra stp_ipv6_udp_from_clear(@Stp_Ipv6_Udp_From out;)
+{
+   out.payload.data% = 0; out.payload.len% = 0; out.payload.dscp% = 0; out.payload.ce% = 0;
+   out.source_port% = 0; out.destination_port% = 0; out.enqueue_ticks% = 0;
+   dum n64 i = 0; i < 16 { out.source[i]% = 0; out.destination[i]% = 0; i += 1; }
+}
+// General API is IPv6 unicast only: no unspecified, multicast, or v4-mapped
+// tuples. This does not retroactively change the historical strict API policy.
+#vulgā prōcēdūra stp_ipv6_udp_unicast(@n8 address; -> n1;)
+{
+   sī address == 0 || address% == 255 { #refer 0; }
+   n64 any = 0; n64 prefix = 0;
+   dum n64 i = 0; i < 16 { any |= (n64)(address + (@n8)i)%; sī i < 10 { prefix |= (n64)(address + (@n8)i)%; } i += 1; }
+   sī any == 0 || (prefix == 0 && (address + (@n8)10)% == 255 && (address + (@n8)11)% == 255) { #refer 0; }
+   #refer 1;
+}
+// Shared fixed-header validation, including exact local endpoint and checksum.
+prōcēdūra parse_local([]n8 packet; @n8 local; n64 local_port; @Stp_Ipv6_Udp out; -> n1;)
+{
+   out.data% = 0; out.len% = 0; out.dscp% = 0; out.ce% = 0;
+   sī packet.i == 0 || local == 0 || packet.m < 49 || packet.m > 9264 || packet[0]% >> 4 != 6 || packet[6]% != 17 { #refer 0; }
+   n64 length = word(packet.i, 4,);
+   sī length < 9 || length != packet.m - 40 || word(packet.i, 44,) != length || word(packet.i, 46,) == 0 { #refer 0; }
+   sī word(packet.i, 42,) != local_port || memoriane_eadem<n8,>([]n8.{ .i = packet.i + (@n8)24; .m = 16; }, []n8.{ .i = local; .m = 16; },) == 0 { #refer 0; }
+   sī stp_ipv6_udp_sum(packet.i, length,) != 65535 { #refer 0; }
+   n64 tc = ((n64)(packet[0]% & 15) << 4) | ((n64)packet[1]% >> 4);
+   out.data% = packet.i + (@n8)48; out.len% = length - 8; out.dscp% = tc >> 2; out.ce% = (tc & 3) == 3; #refer 1;
+}
+// Existing strict signature and byte policy: remote is NEVER a wildcard.
+#vulgā prōcēdūra stp_ipv6_udp_parse([]n8 packet; @n8 local; @n8 remote; n64 local_port; n64 remote_port; @Stp_Ipv6_Udp out; -> n1;)
+{
+   out.data% = 0; out.len% = 0; out.dscp% = 0; out.ce% = 0;
+   sī remote == 0 || packet.i == 0 || packet.m < 49 || packet.m > 9264 { #refer 0; }
+   sī word(packet.i, 40,) != remote_port || memoriane_eadem<n8,>([]n8.{ .i = packet.i + (@n8)8; .m = 16; }, []n8.{ .i = remote; .m = 16; },) == 0 { #refer 0; }
+   #refer parse_local(packet, local, local_port, out,);
+}
+#vulgā prōcēdūra stp_ipv6_udp_parse_from([]n8 packet; @n8 local; n64 local_port; @Stp_Ipv6_Udp_From out; -> n1;)
+{
+   stp_ipv6_udp_from_clear(out,);
+   sī local_port == 0 || local_port > 65535 || stp_ipv6_udp_unicast(local,) == 0 || packet.i == 0 || packet.m < 49 || packet.m > 9264 { #refer 0; }
+   sī word(packet.i, 40,) == 0 || stp_ipv6_udp_unicast(packet.i + (@n8)8,) == 0 { #refer 0; }
+   sī parse_local(packet, local, local_port, out.payload,) == 0 { #refer 0; }
+   dum n64 i = 0; i < 16 { out.source[i]% = packet[8 + i]%; out.destination[i]% = packet[24 + i]%; i += 1; }
+   out.source_port% = word(packet.i, 40,); out.destination_port% = local_port; #refer 1;
+}
+// Structural relevance only, NOT authentication or authority to change connection,
+// route, MTU, or keys. No extension walking, quoted payload copy, or retained borrow.
+// A truncated quote need only include the original IPv6/UDP headers; its original
+// UDP checksum cannot be verified without the missing payload. The enclosing ICMP
+// checksum, including the IPv6 pseudoheader and an odd final byte, is always checked.
+#vulgā prōcēdūra stp_ipv6_icmp_port_unreachable_matches([]n8 packet; @n8 local; @n8 remote; n64 local_port; n64 remote_port; -> n1;)
+{
+   sī packet.i == 0 || local == 0 || remote == 0 || local_port == 0 || local_port > 65535 || remote_port == 0 || remote_port > 65535 || packet.m < 96 || packet.m > 9264 { #refer 0; }
+   sī packet[0]% >> 4 != 6 || packet[6]% != 58 || word(packet.i, 4,) != packet.m - 40 { #refer 0; }
+   sī memoriane_eadem<n8,>([]n8.{ .i = packet.i + (@n8)8; .m = 16; }, []n8.{ .i = remote; .m = 16; },) == 0 || memoriane_eadem<n8,>([]n8.{ .i = packet.i + (@n8)24; .m = 16; }, []n8.{ .i = local; .m = 16; },) == 0 || packet[40]% != 1 || packet[41]% != 4 { #refer 0; }
+   sī packet[48]% >> 4 != 6 || packet[54]% != 17 || memoriane_eadem<n8,>([]n8.{ .i = packet.i + (@n8)56; .m = 16; }, []n8.{ .i = local; .m = 16; },) == 0 || memoriane_eadem<n8,>([]n8.{ .i = packet.i + (@n8)72; .m = 16; }, []n8.{ .i = remote; .m = 16; },) == 0 { #refer 0; }
+   n64 length = word(packet.i, 52,);
+   sī length < 9 || length > 9224 || word(packet.i, 92,) != length || packet.m - 88 > length || word(packet.i, 94,) == 0 { #refer 0; }
+   sī word(packet.i, 88,) != local_port || word(packet.i, 90,) != remote_port { #refer 0; }
+   n64 sum = 58 + packet.m - 40;
+   dum n64 i = 8; i < 40 { sum += word(packet.i, i,); i += 2; }
+   dum n64 i = 40; i + 1 < packet.m { sum += word(packet.i, i,); i += 2; }
+   sī packet.m & 1 { sum += (n64)packet[packet.m - 1]% << 8; }
+   dum sum >> 16 { sum = (sum & 65535) + (sum >> 16); }
+   #refer sum == 65535;
+}

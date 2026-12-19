@@ -1,0 +1,287 @@
+// Keccak-f[1600] and the FIPS 202 functions built on it: SHA3-256, SHA3-512,
+// SHAKE128 and SHAKE256 (one-shot and incremental absorb/squeeze). ML-KEM
+// (fulcra/ml_kem.lbc) and HQC (fulcra/hqc.lbc) use it.
+//
+// Pure computation, no platform imports outside the DEMO block, so it builds
+// for Linux, Serenum and the kernel alike. Lanes are little-endian, the byte
+// order of every target, so the state is also addressed as 200 bytes.
+//
+// Public API:
+//   Keccak_Ctx  keccak_init(c, rate_bytes, domain)  keccak_absorb(c, data, len)
+//               keccak_squeeze(c, out, len)   (the first squeeze pads; absorb after it is an error)
+//   shake128_init(c)  shake256_init(c)  sha3_256_init(c)  sha3_512_init(c)
+//   sha3_256(data, len, out32)  sha3_512(data, len, out64)
+//   shake128(data, len, out, outlen)  shake256(data, len, out, outlen)
+//
+// Self-test (Linux): clb ./ ./fulcra/keccak.lbc /tmp/keccak_test --target_linux_nolibc -r --ai -oDEMO
+
+commūnis [24]n64 keccak_rc = n64.[
+   0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+   0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+   0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+   0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+   0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+   0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+];
+
+prōcēdūra keccak_f1600(@[25]n64 s;) {
+   n64 a0 = s[0]%;
+   n64 a1 = s[1]%;
+   n64 a2 = s[2]%;
+   n64 a3 = s[3]%;
+   n64 a4 = s[4]%;
+   n64 a5 = s[5]%;
+   n64 a6 = s[6]%;
+   n64 a7 = s[7]%;
+   n64 a8 = s[8]%;
+   n64 a9 = s[9]%;
+   n64 a10 = s[10]%;
+   n64 a11 = s[11]%;
+   n64 a12 = s[12]%;
+   n64 a13 = s[13]%;
+   n64 a14 = s[14]%;
+   n64 a15 = s[15]%;
+   n64 a16 = s[16]%;
+   n64 a17 = s[17]%;
+   n64 a18 = s[18]%;
+   n64 a19 = s[19]%;
+   n64 a20 = s[20]%;
+   n64 a21 = s[21]%;
+   n64 a22 = s[22]%;
+   n64 a23 = s[23]%;
+   n64 a24 = s[24]%;
+   dum n64 round = 0; round < 24 {
+      n64 c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
+      n64 c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+      n64 c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
+      n64 c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
+      n64 c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+      n64 d0 = c4 ^ ictus_roli(c1, 1);
+      n64 d1 = c0 ^ ictus_roli(c2, 1);
+      n64 d2 = c1 ^ ictus_roli(c3, 1);
+      n64 d3 = c2 ^ ictus_roli(c4, 1);
+      n64 d4 = c3 ^ ictus_roli(c0, 1);
+      n64 t0 = a0 ^ d0; n64 b0 = t0;
+      n64 t1 = a1 ^ d1; n64 b10 = ictus_roli(t1, 1);
+      n64 t2 = a2 ^ d2; n64 b20 = ictus_roli(t2, 62);
+      n64 t3 = a3 ^ d3; n64 b5 = ictus_roli(t3, 28);
+      n64 t4 = a4 ^ d4; n64 b15 = ictus_roli(t4, 27);
+      n64 t5 = a5 ^ d0; n64 b16 = ictus_roli(t5, 36);
+      n64 t6 = a6 ^ d1; n64 b1 = ictus_roli(t6, 44);
+      n64 t7 = a7 ^ d2; n64 b11 = ictus_roli(t7, 6);
+      n64 t8 = a8 ^ d3; n64 b21 = ictus_roli(t8, 55);
+      n64 t9 = a9 ^ d4; n64 b6 = ictus_roli(t9, 20);
+      n64 t10 = a10 ^ d0; n64 b7 = ictus_roli(t10, 3);
+      n64 t11 = a11 ^ d1; n64 b17 = ictus_roli(t11, 10);
+      n64 t12 = a12 ^ d2; n64 b2 = ictus_roli(t12, 43);
+      n64 t13 = a13 ^ d3; n64 b12 = ictus_roli(t13, 25);
+      n64 t14 = a14 ^ d4; n64 b22 = ictus_roli(t14, 39);
+      n64 t15 = a15 ^ d0; n64 b23 = ictus_roli(t15, 41);
+      n64 t16 = a16 ^ d1; n64 b8 = ictus_roli(t16, 45);
+      n64 t17 = a17 ^ d2; n64 b18 = ictus_roli(t17, 15);
+      n64 t18 = a18 ^ d3; n64 b3 = ictus_roli(t18, 21);
+      n64 t19 = a19 ^ d4; n64 b13 = ictus_roli(t19, 8);
+      n64 t20 = a20 ^ d0; n64 b14 = ictus_roli(t20, 18);
+      n64 t21 = a21 ^ d1; n64 b24 = ictus_roli(t21, 2);
+      n64 t22 = a22 ^ d2; n64 b9 = ictus_roli(t22, 61);
+      n64 t23 = a23 ^ d3; n64 b19 = ictus_roli(t23, 56);
+      n64 t24 = a24 ^ d4; n64 b4 = ictus_roli(t24, 14);
+      a0 = b0 ^ ((b1 ^ 0xFFFFFFFFFFFFFFFF) & b2);
+      a1 = b1 ^ ((b2 ^ 0xFFFFFFFFFFFFFFFF) & b3);
+      a2 = b2 ^ ((b3 ^ 0xFFFFFFFFFFFFFFFF) & b4);
+      a3 = b3 ^ ((b4 ^ 0xFFFFFFFFFFFFFFFF) & b0);
+      a4 = b4 ^ ((b0 ^ 0xFFFFFFFFFFFFFFFF) & b1);
+      a5 = b5 ^ ((b6 ^ 0xFFFFFFFFFFFFFFFF) & b7);
+      a6 = b6 ^ ((b7 ^ 0xFFFFFFFFFFFFFFFF) & b8);
+      a7 = b7 ^ ((b8 ^ 0xFFFFFFFFFFFFFFFF) & b9);
+      a8 = b8 ^ ((b9 ^ 0xFFFFFFFFFFFFFFFF) & b5);
+      a9 = b9 ^ ((b5 ^ 0xFFFFFFFFFFFFFFFF) & b6);
+      a10 = b10 ^ ((b11 ^ 0xFFFFFFFFFFFFFFFF) & b12);
+      a11 = b11 ^ ((b12 ^ 0xFFFFFFFFFFFFFFFF) & b13);
+      a12 = b12 ^ ((b13 ^ 0xFFFFFFFFFFFFFFFF) & b14);
+      a13 = b13 ^ ((b14 ^ 0xFFFFFFFFFFFFFFFF) & b10);
+      a14 = b14 ^ ((b10 ^ 0xFFFFFFFFFFFFFFFF) & b11);
+      a15 = b15 ^ ((b16 ^ 0xFFFFFFFFFFFFFFFF) & b17);
+      a16 = b16 ^ ((b17 ^ 0xFFFFFFFFFFFFFFFF) & b18);
+      a17 = b17 ^ ((b18 ^ 0xFFFFFFFFFFFFFFFF) & b19);
+      a18 = b18 ^ ((b19 ^ 0xFFFFFFFFFFFFFFFF) & b15);
+      a19 = b19 ^ ((b15 ^ 0xFFFFFFFFFFFFFFFF) & b16);
+      a20 = b20 ^ ((b21 ^ 0xFFFFFFFFFFFFFFFF) & b22);
+      a21 = b21 ^ ((b22 ^ 0xFFFFFFFFFFFFFFFF) & b23);
+      a22 = b22 ^ ((b23 ^ 0xFFFFFFFFFFFFFFFF) & b24);
+      a23 = b23 ^ ((b24 ^ 0xFFFFFFFFFFFFFFFF) & b20);
+      a24 = b24 ^ ((b20 ^ 0xFFFFFFFFFFFFFFFF) & b21);
+      a0 = a0 ^ keccak_rc[round]%;
+      round += 1;
+   }
+   s[0]% = a0;
+   s[1]% = a1;
+   s[2]% = a2;
+   s[3]% = a3;
+   s[4]% = a4;
+   s[5]% = a5;
+   s[6]% = a6;
+   s[7]% = a7;
+   s[8]% = a8;
+   s[9]% = a9;
+   s[10]% = a10;
+   s[11]% = a11;
+   s[12]% = a12;
+   s[13]% = a13;
+   s[14]% = a14;
+   s[15]% = a15;
+   s[16]% = a16;
+   s[17]% = a17;
+   s[18]% = a18;
+   s[19]% = a19;
+   s[20]% = a20;
+   s[21]% = a21;
+   s[22]% = a22;
+   s[23]% = a23;
+   s[24]% = a24;
+}
+
+
+#vulgā plexus Keccak_Ctx {
+   [25]n64 s;
+   n64 rate;        /* bytes per block: 168 SHAKE128, 136 SHAKE256/SHA3-256, 72 SHA3-512 */
+   n64 pos;         /* absorb: bytes taken into the current block; squeeze: bytes read from it */
+   n64 domain;      /* 0x1F SHAKE, 0x06 SHA3 */
+   n64 squeezing;
+}
+
+#vulgā prōcēdūra keccak_init(@Keccak_Ctx c; n64 rate; n64 domain;) {
+   dum n64 i = 0; i < 25 { c.s[i]% = 0; i += 1; }
+   c.rate% = rate; c.pos% = 0; c.domain% = domain; c.squeezing% = 0;
+}
+#vulgā prōcēdūra shake128_init(@Keccak_Ctx c;) { keccak_init(c, 168, 0x1F,); }
+#vulgā prōcēdūra shake256_init(@Keccak_Ctx c;) { keccak_init(c, 136, 0x1F,); }
+#vulgā prōcēdūra sha3_256_init(@Keccak_Ctx c;) { keccak_init(c, 136, 0x06,); }
+#vulgā prōcēdūra sha3_512_init(@Keccak_Ctx c;) { keccak_init(c, 72, 0x06,); }
+
+#vulgā prōcēdūra keccak_absorb(@Keccak_Ctx c; @n8 data; n64 len;) {
+   @n8 st = (@n8)c.s;
+   n64 rate = c.rate%;
+   n64 pos = c.pos%;
+   n64 i = 0;
+   /* whole lanes when aligned to a lane boundary */
+   dum i < len {
+      sī (pos & 7) == 0 && len - i >= 8 && pos + 8 <= rate {
+         n64 lane = pos >> 3;
+         c.s[lane]% = c.s[lane]% ^ lege_n64_sine_gradū(data + (@n8)i,);
+         pos += 8; i += 8;
+      } nisī {
+         (st + (@n8)pos)% = (st + (@n8)pos)% ^ (data + (@n8)i)%;
+         pos += 1; i += 1;
+      }
+      sī pos == rate { keccak_f1600((@[25]n64)c.s,); pos = 0; }
+   }
+   c.pos% = pos;
+}
+
+prōcēdūra keccak_pad(@Keccak_Ctx c;) {
+   @n8 st = (@n8)c.s;
+   n64 pos = c.pos%;
+   (st + (@n8)pos)% = (st + (@n8)pos)% ^ (n8)c.domain%;
+   n64 last = c.rate% - 1;
+   (st + (@n8)last)% = (st + (@n8)last)% ^ 0x80;
+   keccak_f1600((@[25]n64)c.s,);
+   c.pos% = 0; c.squeezing% = 1;
+}
+
+#vulgā prōcēdūra keccak_squeeze(@Keccak_Ctx c; @n8 out; n64 len;) {
+   sī c.squeezing% == 0 { keccak_pad(c,); }
+   @n8 st = (@n8)c.s;
+   n64 rate = c.rate%;
+   n64 pos = c.pos%;
+   n64 i = 0;
+   dum i < len {
+      sī pos == rate { keccak_f1600((@[25]n64)c.s,); pos = 0; }
+      sī (pos & 7) == 0 && len - i >= 8 && pos + 8 <= rate {
+         scrībe_n64_sine_gradū(out + (@n8)i, c.s[pos >> 3]%,);
+         pos += 8; i += 8;
+      } nisī {
+         (out + (@n8)i)% = (st + (@n8)pos)%;
+         pos += 1; i += 1;
+      }
+   }
+   c.pos% = pos;
+}
+
+#vulgā prōcēdūra sha3_256(@n8 data; n64 len; @n8 out32;) {
+   @Keccak_Ctx c = campō_adlocā<Keccak_Ctx,>(1,).i; sha3_256_init(c,); keccak_absorb(c, data, len,); keccak_squeeze(c, out32, 32,);
+}
+#vulgā prōcēdūra sha3_512(@n8 data; n64 len; @n8 out64;) {
+   @Keccak_Ctx c = campō_adlocā<Keccak_Ctx,>(1,).i; sha3_512_init(c,); keccak_absorb(c, data, len,); keccak_squeeze(c, out64, 64,);
+}
+#vulgā prōcēdūra shake128(@n8 data; n64 len; @n8 out; n64 outlen;) {
+   @Keccak_Ctx c = campō_adlocā<Keccak_Ctx,>(1,).i; shake128_init(c,); keccak_absorb(c, data, len,); keccak_squeeze(c, out, outlen,);
+}
+#vulgā prōcēdūra shake256(@n8 data; n64 len; @n8 out; n64 outlen;) {
+   @Keccak_Ctx c = campō_adlocā<Keccak_Ctx,>(1,).i; shake256_init(c,); keccak_absorb(c, data, len,); keccak_squeeze(c, out, outlen,);
+}
+
+/* ------------------------------------------------------------------- DEMO */
+
+#sī (DEMO)
+   #invocā "print.lbc"
+   #invocā "strings.lbc"
+   #sī (TARGET_CPU_AMD64)
+     #sī (TARGET_OS_LINUX_NOLIBC)
+       #invocā "unix_platform.lbc" optiōnibus { TARGET_OS_LINUX_NOLIBC; } nexibus { program_start = keccak_demo_start; }
+     #nisī
+       #invocā "unix_platform.lbc" nexibus { program_start = keccak_demo_start; }
+     #fīnis
+   #nisī
+     #invocā "../fulcra/serenum_platform.lbc" nexibus { program_start = keccak_demo_start; }
+     #vulgā prīncipium_jussuum;
+   #fīnis
+
+   variābilis n64 keccak_demo_failures;
+   prōcēdūra keccak_check([]n8 name; @n8 bytes; n64 n; []n8 expected_hex;) {
+      []n8 hexbuf = campō_adlocā<n8,>(2048,);
+      dum n64 i = 0; i < n {
+         n64 b = (n64)((bytes + (@n8)i)%); n64 hi = b >> 4; n64 lo = b & 15;
+         sī hi < 10 { hexbuf[2 * i]% = (n8)(48 + hi); } nisī { hexbuf[2 * i]% = (n8)(87 + hi); }
+         sī lo < 10 { hexbuf[2 * i + 1]% = (n8)(48 + lo); } nisī { hexbuf[2 * i + 1]% = (n8)(87 + lo); }
+         i += 1;
+      }
+      []n8 got = hexbuf[0:2 * n];
+      n1 ok = got.m == expected_hex.m;
+      dum n64 i = 0; ok && i < got.m { sī got[i]% != expected_hex[i]% { ok = 0; } i += 1; }
+      sī ok { print("PASS {}\n", format_unicode(name,),); }
+      nisī { keccak_demo_failures% += 1; print("FAIL {}\n     got      {}\n     expected {}\n", format_unicode(name,), format_unicode(got,), format_unicode(expected_hex,),); }
+   }
+
+   prōcēdūra keccak_demo_start() {
+      @[1024]n8 out = campō_adlocā<[1024]n8,>(1,).i;
+      @[1000]n8 m = campō_adlocā<[1000]n8,>(1,).i;
+      dum n64 i = 0; i < 1000 { m[i]% = (n8)(i ? 251); i += 1; }
+      keccak_demo_failures% = 0;
+      []n8 abc = u"abc";
+      sha3_256(abc.i, 3, (@n8)out,);
+      keccak_check(u"sha3-256 abc", (@n8)out, 32, u"3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",);
+      sha3_256(abc.i, 0, (@n8)out,);
+      keccak_check(u"sha3-256 empty", (@n8)out, 32, u"a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",);
+      sha3_512(abc.i, 3, (@n8)out,);
+      keccak_check(u"sha3-512 abc", (@n8)out, 64, u"b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",);
+      shake128(abc.i, 3, (@n8)out, 40,);
+      keccak_check(u"shake128 abc 40", (@n8)out, 40, u"5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc844c50af32acd3f2c",);
+      shake256(abc.i, 3, (@n8)out, 40,);
+      keccak_check(u"shake256 abc 40", (@n8)out, 40, u"483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386",);
+      sha3_256((@n8)m, 1000, (@n8)out,);
+      keccak_check(u"sha3-256 1000", (@n8)out, 32, u"48e66a01861d0eadaacdb7a6ae7db6b9ac79242ecced4154a9fbb33c4e3cc571",);
+      sha3_512((@n8)m, 1000, (@n8)out,);
+      keccak_check(u"sha3-512 1000", (@n8)out, 64, u"b8030d306ae990bc794bfb3a6100f67851889d6c272257afac7d1077a18660d6ea8d0da5d2299c3ebaa0d34baf62cc58ac1fd4476506cf512a4897bb083a6fc4",);
+      shake128((@n8)m, 1000, (@n8)out, 500,);
+      keccak_check(u"shake128 1000 -> 500 tail", (@n8)out + (@n8)468, 32, u"025eadc1f23004fd57e457a8c3a8ab84c0b74fbdb8f08d67888dc769604dfda5",);
+      /* incremental: absorb in odd pieces, squeeze in odd pieces */
+      @Keccak_Ctx c = campō_adlocā<Keccak_Ctx,>(1,).i;
+      shake256_init(c,);
+      keccak_absorb(c, (@n8)m, 7,); keccak_absorb(c, (@n8)m + (@n8)7, 130,); keccak_absorb(c, (@n8)m + (@n8)137, 863,);
+      keccak_squeeze(c, (@n8)out, 3,); keccak_squeeze(c, (@n8)out + (@n8)3, 140,); keccak_squeeze(c, (@n8)out + (@n8)143, 157,);
+      keccak_check(u"shake256 incremental 1000 -> 300 tail", (@n8)out + (@n8)268, 32, u"073c6bdad4492c1d44c3eb5c7da93d8323d0f4948d66aa50b27e78840e063735",);
+      sī keccak_demo_failures% { print("FAILURES: {}\n", keccak_demo_failures%,); }
+      nisī { print("ALL OK\n",); }
+   }
+#fīnis
