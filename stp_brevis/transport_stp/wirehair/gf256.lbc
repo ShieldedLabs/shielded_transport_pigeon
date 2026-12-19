@@ -52,9 +52,14 @@ prōcēdūra intexenda wh_avx2_set(@n8 out; @n64 srcs; n64 count; n64 len; -> n6
 }
 #vulgā prōcēdūra stp_wh_xor(@n8 out; @n8 src; n64 len;)
 {
- // Short aligned extents (expression bit rows) skip the SIMD call's fixed cost.
- sī len <= 64 && (((n64)out | (n64)src | len) & 7) == 0 {
-  dum n64 w = 0; w < len { ((@n64)(out + (@n8)w))% ^= ((@n64)(src + (@n8)w))%; w += 8; }
+ // Short extents at the same offset mod 8 (bit rows, GE matrix rows from a
+ // column on) skip the SIMD call's fixed cost: bytes to an 8-byte boundary,
+ // aligned words, then bytes.
+ sī len < 128 && (((n64)out ^ (n64)src) & 7) == 0 {
+  n64 w = 0;
+  dum w < len && (((n64)out + w) & 7) { (out + (@n8)w)% ^= (src + (@n8)w)%; w += 1; }
+  dum w + 8 <= len { ((@n64)(out + (@n8)w))% ^= ((@n64)(src + (@n8)w))%; w += 8; }
+  dum w < len { (out + (@n8)w)% ^= (src + (@n8)w)%; w += 1; }
   #refer;
  }
  #sī (TARGET_CPU_AMD64)
