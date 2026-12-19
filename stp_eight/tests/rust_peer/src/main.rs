@@ -43,6 +43,19 @@ fn send(ep: &mut LockfreeEndpoint, peer: ConnectionKey, mut bytes: Vec<u8>, dead
     }
 }
 
+// NetworkThreadStats::fec_decode_max_slice_ns, in microseconds (u64::MAX if unread).
+fn decode_slice_us(ep: &LockfreeEndpoint) -> u64 {
+    ep.request_protocol_stats();
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        if let Some(s) = ep.try_protocol_stats() {
+            return s.thread_stats.fec_decode_max_slice_ns / 1000;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    u64::MAX
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
@@ -136,7 +149,7 @@ fn main() {
             println!("ok message {i} bytes {n} round trip {} ms", t0.elapsed().as_millis());
         }
         std::thread::sleep(Duration::from_millis(500));
-        println!("PASS {} messages in {} ms", sizes.len(), start.elapsed().as_millis());
+        println!("PASS {} messages in {} ms fec_decode_max_slice_us {}", sizes.len(), start.elapsed().as_millis(), decode_slice_us(&ep));
     } else {
         let mine = key(101, pq);
         assert!(ep.try_listen(&mine));
@@ -169,7 +182,7 @@ fn main() {
             let _ = ep.try_recv();
             std::thread::sleep(Duration::from_millis(1));
         }
-        println!("PASS {count} messages in {} ms", start.elapsed().as_millis());
+        println!("PASS {count} messages in {} ms fec_decode_max_slice_us {}", start.elapsed().as_millis(), decode_slice_us(&ep));
     }
     stop.store(true, std::sync::atomic::Ordering::Release);
     let _ = worker.join();

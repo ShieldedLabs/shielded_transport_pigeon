@@ -111,6 +111,13 @@ type Node struct {
     stp.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
 }
 
+// Rust fec_decode_max_slice_ns, in microseconds.
+#local func decode_slice_us(n *Node) uint64 {
+    var st stp.Stp_Endpoint_Stats
+    stp.stp_stats(n.ctx, *st)
+    return st.fec_decode_max_slice_ns / 1000
+}
+
 #local func step(n *Node) void {
     var until = stp.stp_now() + 20000000
     stp.stp_pump_ingest(n.ctx, 64, until)
@@ -178,7 +185,7 @@ func main(args []string) void {
         if args.count >= 6 && number(args[5]) > 0 { drain = number(args[5]) }
         var linger = stp.stp_now() + drain * 1000000
         for stp.stp_now() < linger { step(*node) }
-        fmt.Println("PASS {} messages in {} ms", count, (stp.stp_now() - t_start) / 1000000)
+        fmt.Println("PASS {} messages in {} ms fec_decode_max_slice_us {}", count, (stp.stp_now() - t_start) / 1000000, decode_slice_us(*node))
         os.Exit(0)
     }
     start(*node, 1, number(args[2]))
@@ -240,6 +247,6 @@ func main(args []string) void {
     }
     var linger = stp.stp_now() + 500000000
     for stp.stp_now() < linger { step(*node) }
-    fmt.Println("PASS {} messages in {} ms", i, (stp.stp_now() - t_start) / 1000000)
+    fmt.Println("PASS {} messages in {} ms fec_decode_max_slice_us {}", i, (stp.stp_now() - t_start) / 1000000, decode_slice_us(*node))
     os.Exit(0)
 }
