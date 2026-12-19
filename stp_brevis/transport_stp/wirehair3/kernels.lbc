@@ -153,6 +153,43 @@
 
 // PCLMULQDQ kernels: 0 not probed yet, 2 absent, 3 in use (idempotent lazy probe).
 #vulgā variābilis n64 wh3_use_clmul;
+// 0 = not probed, 1 = SSE2 baseline, 2 = AVX2 (probed once, as wh3_use_clmul).
+#vulgā variābilis n64 wh3_amd64_path;
+// AVX2 multi-source XOR set (dst = XOR of the count blocks at srcs); 0 when it
+// does not apply. All 32-byte aligned: the kernel that never toggles EFLAGS.AC;
+// all at one offset mod 32: a byte head, then that kernel; else len >= 32
+// pays one AC toggle per call. The same dispatch as V2's wh_avx2_set.
+prōcēdūra wh3_avx2_set(@n8 out; @n64 srcs; n64 count; n64 len; -> n64;)
+{
+    sī wh3_amd64_path% == 0 { wh3_amd64_path% = 1 + stp_gf256_amd64_avx2(1,); }
+    sī count == 0 || wh3_amd64_path% != 2 { #refer 0; }
+    n64 any = (n64)out; n64 skew = 0;
+    dum n64 k = 0; k < count { n64 p = (srcs + (@n64)(k * 8))%; any |= p; skew |= p ^ (n64)out; k += 1; }
+    sī (any & 31) == 0 { stp_gf256_amd64_xor_set_avx2a(out, srcs, count, len,); #refer 1; }
+    sī (skew & 31) == 0 && count <= 8 {
+        n64 h = (32 - ((n64)out & 31)) & 31; sī h > len { h = len; }
+        n64 i = 0;
+        // V3 extents are 8-byte multiples: whole words of the head first.
+        sī ((n64)out & 7) == 0 {
+            dum i + 8 <= h {
+                n64 v = ((@n64)((@n8)(srcs%) + (@n8)i))%;
+                dum n64 k = 1; k < count { v ^= ((@n64)((@n8)((srcs + (@n64)(k * 8))%) + (@n8)i))%; k += 1; }
+                ((@n64)(out + (@n8)i))% = v; i += 8;
+            }
+        }
+        dum i < h {
+            n8 v = ((@n8)(srcs%) + (@n8)i)%;
+            dum n64 k = 1; k < count { v ^= ((@n8)((srcs + (@n64)(k * 8))%) + (@n8)i)%; k += 1; }
+            (out + (@n8)i)% = v; i += 1;
+        }
+        sī h == len { #refer 1; }
+        @[8]n64 moved = campō_adlocā<[8]n64,>(1,).i;
+        dum n64 k = 0; k < count { ((@n64)moved + (@n64)(k * 8))% = (srcs + (@n64)(k * 8))% + h; k += 1; }
+        stp_gf256_amd64_xor_set_avx2a(out + (@n8)h, (@n64)moved, count, len - h,); #refer 1;
+    }
+    sī len >= 32 { stp_gf256_amd64_xor_set_avx2(out, srcs, count, len,); #refer 1; }
+    #refer 0;
+}
 #fīnis
 
 #vulgā prius WH3_GF64_POLY = 0x1B;
@@ -243,6 +280,8 @@ prōcēdūra wh3_sq_n(n64 x; n64 n; -> n64;) { dum n > 0 { x = wh3_gf64_sqr(x,);
 #vulgā prōcēdūra wh3_xor_into(@n8 dst; @n8 src; n64 len;)
 {
     #sī (TARGET_CPU_AMD64)
+    @[2]n64 s = campō_adlocā<[2]n64,>(1,).i; s[0]% = (n64)dst; s[1]% = (n64)src;
+    sī wh3_avx2_set(dst, (@n64)s, 2, len,) { #refer; }
     stp_gf256_amd64_xor(dst, src, len,);
     #nisī
     n64 o = 0;
@@ -261,6 +300,8 @@ prōcēdūra wh3_sq_n(n64 x; n64 n; -> n64;) { dum n > 0 { x = wh3_gf64_sqr(x,);
 {
     sī len == 0 || dst == src { #refer; }
     #sī (TARGET_CPU_AMD64)
+    { @[1]n64 s = campō_adlocā<[1]n64,>(1,).i; s[0]% = (n64)src;
+      sī wh3_avx2_set(dst, (@n64)s, 1, len,) { #refer; } }
     sī len >= 64 { stp_gf256_amd64_copy_unaligned(dst, src, len,); #refer; }
     #fīnis
     memoriam_duplicā<n8,>([]n8.{ .i = dst; .m = len; }, []n8.{ .i = src; .m = len; },);
