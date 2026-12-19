@@ -1,0 +1,110 @@
+// PQ FEC codec (fec_pq_codec.lbc): encoder blocks and decoder results as Rust fec_pq.rs
+// Encoder/Decoder give them: K = 1 repetition (zero-padded repairs, nonzero padding is a bad
+// block), round trips at several K and S with lost source blocks replaced by repairs, the
+// deferred decoder driven by budgeted runs, duplicates that must match, and a mismatching
+// duplicate (bad block).
+// Build/run (from stp_brevis/, --ai always):
+//   ./build.sh transport_stp/bench/fec_pq_codec_test.lbc /tmp/fpqc && /tmp/fpqc   prints "ok fec_pq_codec_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = fec_pq_codec_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../fec_pq_codec.lbc"
+#invocā "../fec_pq.lbc"
+#invocā "../wire.lbc"
+#invocā "../fec/math.lbc"
+#invocā "../wirehair3/wh3.lbc"
+
+variābilis @n8 base; variābilis n64 base_bytes; variābilis n64 used;
+variābilis Stp_Pq_Encoder enc;
+variābilis Stp_Pq_Decoder dec;
+variābilis Wh3_Budget budget;
+
+prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL fec_pq_codec_test point={}\n", point,); cli_exit(1,); } }
+prōcēdūra take(n64 n; -> @n8;)
+{
+   @n8 p = base% + (@n8)used%; used% = used% + ((n + 63) & (0 - 64));
+   sī used% > base_bytes% { print("FAIL test region exhausted\n",); cli_exit(2,); } #refer p;
+}
+
+// Encodes unit (len, s), then decodes from sources except every drop-th (from id first)
+// plus repairs from id K on; deferred runs the solver in budget steps. Checks the result.
+prōcēdūra round(n64 len; n64 s; n64 drop; n1 deferred; n64 point;)
+{
+   used% = 0;
+   @n8 unit = take(len,); dum n64 i = 0; i < len { (unit + (@n8)i)% = (n8)(i * 131 + (i >> 9) * 7 + len); i += 1; }
+   check(stp_pq_encoder_init(enc, unit, len, s,), point,);
+   n64 wsb = stp_pq_encoder_bytes(len, s,); @n8 ews = 0; sī wsb { ews = take(wsb,); }
+   wh3_budget_steps(budget, 1,); n64 st = stp_pq_encoder_run(enc, budget, ews, wsb,);
+   sī enc.k% == 1 { check(st == STP_PQ_ENC_READY, point + 1,); }
+   dum st == STP_PQ_ENC_RUNNING || st == STP_PQ_ENC_START { wh3_budget_steps(budget, 64,); st = stp_pq_encoder_run(enc, budget, ews, wsb,); }
+   check(st == STP_PQ_ENC_READY, point + 2,);
+   n64 k = enc.k%;
+   @n8 out = take(len,); @n8 seen = take(stp_pq_seen_bytes(len, s,),); @n8 block = take(s,);
+   check(stp_pq_decoder_init(dec, len, s, out, seen, 1,), point + 3,); dec.deferred% = deferred;
+   n64 lost = 0; n64 r = STP_PQ_PUSH_NEED_MORE;
+   dum n64 id = 0; id < k {
+      n64 bl = stp_pq_encoder_block(enc, id, block, s,);
+      check(bl == stp_pq_block_len(len, s, id,), point + 4,);
+      check(stp_pq_same(block, unit + (@n8)(id * s), bl,), point + 5,);
+      sī drop != 0 && id ? drop == 0 { lost += 1; } nisī {
+         r = stp_pq_decoder_add(dec, id, block, bl,); check(r == STP_PQ_PUSH_NEED_MORE || r == STP_PQ_PUSH_DONE, point + 6,);
+         // A duplicate that matches is accepted; one that differs is a bad block.
+         sī id == 0 && r == STP_PQ_PUSH_NEED_MORE {
+            check(stp_pq_decoder_add(dec, 0, block, bl,) == STP_PQ_PUSH_NEED_MORE, point + 7,);
+            block% = block% ^ 1; check(stp_pq_decoder_add(dec, 0, block, bl,) == STP_PQ_PUSH_BAD_BLOCK, point + 8,); block% = block% ^ 1;
+         }
+      }
+      id += 1;
+   }
+   check((lost == 0) == (r == STP_PQ_PUSH_DONE), point + 9,);
+   n64 rid = k; n64 sent = 0;
+   dum r == STP_PQ_PUSH_NEED_MORE && sent < lost + 30 {
+      n64 bl = stp_pq_encoder_block(enc, rid, block, s,); check(bl == s, point + 10,);
+      sī stp_pq_decoder_needs_solver(dec, rid,) { n64 b = stp_pq_solver_bytes(len, s,); stp_pq_decoder_attach(dec, take(b,), b,); }
+      r = stp_pq_decoder_add(dec, rid, block, bl,);
+      dum r == STP_PQ_PUSH_NEED_MORE && stp_pq_decoder_pending(dec,) { wh3_budget_steps(budget, 3,); r = stp_pq_decoder_run(dec, budget,); }
+      check(r == STP_PQ_PUSH_NEED_MORE || r == STP_PQ_PUSH_DONE, point + 11,);
+      rid += 1; sent += 1;
+   }
+   check(r == STP_PQ_PUSH_DONE && stp_pq_same(out, unit, len,), point + 12,);
+   check(sent <= lost + 3, point + 13,);
+   // After completion every block (and repair) is Done; a corrupted source is still bad.
+   n64 bl = stp_pq_encoder_block(enc, k, block, s,);
+   check(stp_pq_decoder_add(dec, k, block, bl,) == STP_PQ_PUSH_DONE, point + 14,);
+   bl = stp_pq_encoder_block(enc, 0, block, s,); block% = block% ^ 0x80;
+   check(stp_pq_decoder_add(dec, 0, block, bl,) == STP_PQ_PUSH_BAD_BLOCK, point + 15,);
+}
+prōcēdūra repetition()
+{
+   used% = 0; n64 len = 300; n64 s = 576;
+   @n8 unit = take(len,); dum n64 i = 0; i < len { (unit + (@n8)i)% = (n8)(i + 1); i += 1; }
+   check(stp_pq_encoder_init(enc, unit, len, s,) && enc.k% == 1 && stp_pq_encoder_bytes(len, s,) == 0, 1,);
+   wh3_budget_steps(budget, 0,); check(stp_pq_encoder_run(enc, budget, 0, 0,) == STP_PQ_ENC_START, 2,);
+   wh3_budget_steps(budget, 1,); check(stp_pq_encoder_run(enc, budget, 0, 0,) == STP_PQ_ENC_READY, 3,);
+   @n8 block = take(s,);
+   check(stp_pq_encoder_block(enc, 0, block, s,) == len && stp_pq_same(block, unit, len,), 4,);
+   check(stp_pq_encoder_block(enc, 0, block, s - 1,) == 0, 5,);
+   check(stp_pq_encoder_block(enc, 7, block, s,) == s && stp_pq_same(block, unit, len,) && (block + (@n8)(s - 1))% == 0, 6,);
+   @n8 out = take(len,); @n8 seen = take(8,);
+   check(stp_pq_decoder_init(dec, len, s, out, seen, 1,) && stp_pq_decoder_charge(len, s,) == len + 4096, 7,);
+   (block + (@n8)400)% = 1; check(stp_pq_decoder_add(dec, 7, block, s,) == STP_PQ_PUSH_BAD_BLOCK, 8,);
+   (block + (@n8)400)% = 0; check(stp_pq_decoder_add(dec, 7, block, s - 1,) == STP_PQ_PUSH_BAD_BLOCK, 9,);
+   check(stp_pq_decoder_add(dec, 7, block, s,) == STP_PQ_PUSH_DONE && stp_pq_same(out, unit, len,), 10,);
+   check(stp_pq_decoder_add(dec, 0, block, len,) == STP_PQ_PUSH_DONE, 11,);
+   block% = block% ^ 1; check(stp_pq_decoder_add(dec, 0, block, len,) == STP_PQ_PUSH_BAD_BLOCK, 12,);
+}
+prōcēdūra fec_pq_codec_main() {
+   base_bytes% = 160 << 20;
+   @n8 raw = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, base_bytes% + 64,).i;
+   base% = raw + (@n8)((64 - ((n64)raw & 63)) & 63);
+   repetition();
+   round(1000, 576, 0, 0, 100,);
+   round(1000, 576, 2, 0, 200,);
+   round(5000, 576, 3, 0, 300,);
+   round(5000, 1024, 2, 1, 400,);
+   round(60000, 576, 5, 0, 500,);
+   round(60000, 576, 5, 1, 600,);
+   round(200000, 1408, 4, 1, 700,);
+   round(1000000, 1408, 7, 1, 800,);
+   round(4000000, 16384, 9, 1, 900,);
+   print("ok fec_pq_codec_test\n",);
+}

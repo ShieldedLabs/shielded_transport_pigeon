@@ -1,0 +1,433 @@
+// FEC geometry and piece trains for the post-quantum (pqIK3) connect magic: Wirehair V3
+// with the PQ profile (WHV3K001). Port of stp_rust/src/fec_pq.rs (PROTOCOL.md "PQ FEC").
+// The Noise IK magic keeps Wirehair V1; nothing here is used on that path.
+//
+// - S is a multiple of 64 in 576..=16384, carried as S/64 - 1 in one byte;
+// - a unit holds at most STP_PQ_UNIT_CAP (32 MiB) bytes and STP_PQ_MAX_K symbols, and
+//   every non-last unit of a segmented message is exactly STP_PQ_UNIT_CAP bytes;
+// - a unit of one symbol (K = 1) is a repetition code: block 0 is the unit, every repair
+//   id carries the unit zero-padded to S;
+// - when a datagram cannot carry one S-byte symbol, the symbol travels as n pieces.
+#invocā "wire.lbc"
+#invocā "fec/math.lbc"
+#vulgā Stp_Frame;
+
+#vulgā prius STP_PQ_UNIT_CAP = 33554432;
+#vulgā prius STP_PQ_MIN_SYMBOL = 576;
+#vulgā prius STP_PQ_MAX_SYMBOL = 16384;
+#vulgā prius STP_PQ_SYMBOL_ALIGN = 64;
+#vulgā prius STP_PQ_MAX_K = 60000;
+// Rows a decoder keeps beyond K before it gives up on a unit.
+#vulgā prius STP_PQ_DECODER_EXTRA_ROWS = 24;
+// Plans are cached for K up to this (the inline, small-message range); at most this many.
+#vulgā prius STP_PQ_PLAN_CACHE_MAX_K = 256;
+#vulgā prius STP_PQ_PLAN_CACHE_ENTRIES = 64;
+// Largest S symbol_for_payload picks for a piece train.
+#vulgā prius STP_PQ_MAX_PIECED_SYMBOL = 1152;
+// Most partial pieces a PQ connection holds; the oldest is evicted first.
+#vulgā prius STP_PQ_PIECE_SLOTS = 64;
+// Most pieces per symbol.
+#vulgā prius STP_PQ_MAX_PIECES = 8;
+// Receive memory reserved per PQ connection for partial symbols: PIECE_SLOTS * (MIN_SYMBOL + 128).
+#vulgā prius STP_PQ_PIECE_STATE_BYTES = 45056;
+// Largest nonce gap a continuation can express (0xC1..=0xCF).
+#vulgā prius STP_PQ_PIECE_MAX_GAP = 15;
+#vulgā prius STP_PQ_PIECE_CONT_KIND = 0xC0;
+// Pieces older than this many nonces behind the newest are dropped.
+#vulgā prius STP_PQ_PIECE_NONCE_WINDOW = 1024;
+// A piece never holds more than MIN_SYMBOL + PQ_SEGMENT_HEADER - 1 bytes.
+#vulgā prius STP_PQ_MAX_PIECE_BYTES = 604;
+// Symbol frame headers including kind and L: kind 4 (whole unit) and kind 6 (segment).
+#vulgā prius STP_PQ_HEADER = 20;
+#vulgā prius STP_PQ_SEGMENT_HEADER = 29;
+// Most bytes of a reassembled pieced frame (segment header + MAX_PIECED_SYMBOL).
+#vulgā prius STP_PQ_PIECED_FRAME_MAX = 1181;
+
+#vulgā prōcēdūra stp_pq_valid_symbol(n64 s; -> n1;)
+{ #refer s ? STP_PQ_SYMBOL_ALIGN == 0 && s >= STP_PQ_MIN_SYMBOL && s <= STP_PQ_MAX_SYMBOL; }
+// Wire code of S (S/64 - 1); 0 when S is invalid (a valid code is at least 8).
+#vulgā prōcēdūra stp_pq_symbol_code(n64 s; -> n64;)
+{ sī stp_pq_valid_symbol(s,) == 0 { #refer 0; } #refer s / STP_PQ_SYMBOL_ALIGN - 1; }
+// S from its wire code; 0 for codes below MIN_SYMBOL or above one byte.
+#vulgā prōcēdūra stp_pq_symbol_from_code(n64 code; -> n64;)
+{ sī code > 255 { #refer 0; } n64 s = (code + 1) * STP_PQ_SYMBOL_ALIGN; sī stp_pq_valid_symbol(s,) == 0 { #refer 0; } #refer s; }
+// Sender's S for a datagram with room bytes for symbol data: the largest valid S that fits,
+// or MIN_SYMBOL (sent in pieces) when not even that fits.
+#vulgā prōcēdūra stp_pq_symbol_for_room(n64 room; -> n64;)
+{
+   n64 s = room / STP_PQ_SYMBOL_ALIGN * STP_PQ_SYMBOL_ALIGN;
+   sī s < STP_PQ_MIN_SYMBOL { #refer STP_PQ_MIN_SYMBOL; } sī s > STP_PQ_MAX_SYMBOL { #refer STP_PQ_MAX_SYMBOL; } #refer s;
+}
+// Source symbols of a unit; 0 when the unit is invalid (K = 1 is valid here).
+#vulgā prōcēdūra stp_pq_block_count(n64 len; n64 s; -> n64;)
+{
+   sī stp_pq_valid_symbol(s,) == 0 || len == 0 || len > STP_PQ_UNIT_CAP { #refer 0; }
+   n64 k = stp_math_div_ceil(len, s,); sī k > STP_PQ_MAX_K { #refer 0; } #refer k;
+}
+// Length of block id of a len-byte unit at symbol size s.
+#vulgā prōcēdūra stp_pq_block_len(n64 len; n64 s; n64 id; -> n64;)
+{
+   n64 k = stp_math_div_ceil(len, s,);
+   sī id + 1 < k || id >= k { #refer s; } #refer len - (k - 1) * s;
+}
+#vulgā prōcēdūra stp_pq_unit_count(n64 total; -> n64;) { #refer stp_math_div_ceil(total, STP_PQ_UNIT_CAP,); }
+// (offset, len) of unit index of a total-byte message; 0 when there is no such unit.
+#vulgā prōcēdūra stp_pq_unit_extent(n64 total; n64 index; -> n1; n64; n64;)
+{
+   sī index >= 0xffffffffffffffff / STP_PQ_UNIT_CAP { #refer (0, 0, 0,); }
+   n64 at = index * STP_PQ_UNIT_CAP; sī at >= total { #refer (0, 0, 0,); }
+   #refer (1, at, stp_math_min(total - at, STP_PQ_UNIT_CAP,),);
+}
+
+// How a b-byte symbol block is split into datagrams: piece 0 holds len0 = min(b, first_room)
+// bytes, the other b - len0 bytes are split evenly over the n - 1 continuations. Rooms are
+// capped at MAX_PIECE_BYTES. 0 when n would exceed MAX_PIECES or a room is zero.
+#vulgā prōcēdūra stp_pq_piece_plan(n64 b; n64 first_room; n64 cont_room; -> n1; n64; n64;)
+{
+   n64 first = stp_math_min(first_room, STP_PQ_MAX_PIECE_BYTES,); n64 cont = stp_math_min(cont_room, STP_PQ_MAX_PIECE_BYTES,);
+   sī first == 0 || cont == 0 { #refer (0, 0, 0,); }
+   sī b <= first { #refer (1, 1, b,); }
+   n64 count = 1 + stp_math_div_ceil(b - first, cont,);
+   sī count > STP_PQ_MAX_PIECES { #refer (0, 0, 0,); }
+   #refer (1, count, first,);
+}
+// (start, len) of piece j: the continuations hold (b - len0) / (n - 1) bytes each, plus one
+// for the last (b - len0) % (n - 1) of them.
+#vulgā prōcēdūra stp_pq_piece_range(n64 n; n64 len0; n64 b; n64 j; -> n64; n64;)
+{
+   sī j == 0 { #refer (0, len0,); }
+   n64 m = n - 1; n64 base = (b - len0) / m; n64 extra = (b - len0) ? m;
+   n64 k = j - 1; n64 small = m - extra;
+   sī k < small { #refer (len0 + k * base, base,); }
+   #refer (len0 + small * base + (k - small) * (base + 1), base + 1,);
+}
+// The symbol size S for a datagram of payload bytes whose symbol frames carry a header-byte
+// header: the largest multiple of 64 whose frame fits one datagram if a 576-byte one does,
+// else (piece trains) the largest multiple of 64 that fills the fewest datagrams able to carry
+// 576 bytes. 0 when even MAX_PIECES datagrams cannot carry 576 bytes.
+// Returns (ok, S, n).
+#vulgā prōcēdūra stp_pq_symbol_for_payload(n64 payload; n64 header; -> n1; n64; n64;)
+{
+   sī payload < header { #refer (0, 0, 0,); }
+   n64 room = payload - header;
+   sī room >= STP_PQ_MIN_SYMBOL { #refer (1, stp_pq_symbol_for_room(room,), 1,); }
+   sī payload == 0 { #refer (0, 0, 0,); }
+   n64 first = stp_math_min(room, STP_PQ_MAX_PIECE_BYTES,); n64 cont = stp_math_min(payload - 1, STP_PQ_MAX_PIECE_BYTES,);
+   sī first == 0 || cont == 0 { #refer (0, 0, 0,); }
+   n64 count = 1 + stp_math_div_ceil(STP_PQ_MIN_SYMBOL - first, cont,);
+   sī count > STP_PQ_MAX_PIECES { #refer (0, 0, 0,); }
+   #refer (1, (first + (count - 1) * cont) / STP_PQ_SYMBOL_ALIGN * STP_PQ_SYMBOL_ALIGN, count,);
+}
+
+// Rust pq_symbol_bytes: the S a unit of len bytes is coded with on payload-byte datagrams and
+// header-byte frame headers, or 0 when it is sent plain (len <= S, or no valid block count).
+#vulgā prōcēdūra stp_pq_symbol_bytes(n64 len; n64 payload; n64 header; -> n64;)
+{
+   n1 ok = 0; n64 s = 0; n64 n = 0; (ok, s, n,) = stp_pq_symbol_for_payload(payload, header,);
+   sī ok == 0 || len <= s || stp_pq_block_count(len, s,) == 0 { #refer 0; }
+   #refer s;
+}
+
+// Effective symbol loss when each symbol needs all n of its datagrams: 1 - (1 - p)^n.
+#vulgā prōcēdūra stp_pq_symbol_loss(f64 p; n64 n; -> f64;)
+{
+   sī n <= 1 || (p > 0.0) == 0 { #refer p; }
+   #refer 1.0 - stp_math_powi(1.0 - stp_math_fmin(p, 1.0,), n,);
+}
+// The same in parts per million (rounded, at most 1e6). Identity for n <= 1.
+#vulgā prōcēdūra stp_pq_symbol_loss_ppm(n64 ppm; n64 n; -> n64;)
+{
+   sī n <= 1 { #refer ppm; }
+   f64 x = stp_pq_symbol_loss((f64)ppm / 1000000.0, n,) * 1000000.0;
+   n64 r = stp_math_u64(x + 0.5,); sī r > 1000000 { #refer 1000000; } #refer r;
+}
+
+// Piece kinds. First piece: ((n + 1) << 4) | base (base 4 or 6, n = 2..=MAX_PIECES, so
+// 0x34..0x96), then the PQ kind-4/6 header (L covers header + piece 0) and piece 0.
+// Continuation: 0xC0 | d (d = 1..=PIECE_MAX_GAP), the predecessor being nonce - d, then the
+// piece bytes, then padding. Each piece is the first and only frame of its datagram.
+#vulgā prōcēdūra stp_pq_first_piece_kind(n64 base; n64 n; -> n64;) { #refer ((n + 1) << 4) | base; }
+// 0 when gap is out of range.
+#vulgā prōcēdūra stp_pq_continuation_kind(n64 gap; -> n64;)
+{ sī gap == 0 || gap > STP_PQ_PIECE_MAX_GAP { #refer 0; } #refer STP_PQ_PIECE_CONT_KIND | gap; }
+// (what, base, n, gap): what 0 not a piece; 1 first piece (base, n); 2 continuation (gap).
+#vulgā prōcēdūra stp_pq_piece_kind(n64 kind; -> n64; n64; n64; n64;)
+{
+   n64 hi = (kind >> 4) & 15; n64 lo = kind & 15;
+   sī hi == (STP_PQ_PIECE_CONT_KIND >> 4) && lo != 0 { #refer (2, 0, 0, lo,); }
+   sī hi == 0 { #refer (0, 0, 0, 0,); }
+   n64 count = hi - 1;
+   sī count < 2 || count > STP_PQ_MAX_PIECES || (lo != 4 && lo != 6) { #refer (0, 0, 0, 0,); }
+   #refer (1, lo, count, 0,);
+}
+// (header bytes, block length) of a PQ symbol frame header (kind byte ignored, base given).
+// Pieces are only valid for S <= MAX_PIECED_SYMBOL.
+// Returns (ok, header bytes, B).
+#vulgā prōcēdūra stp_pq_header_block(n64 base; @n8 frame; n64 len; -> n1; n64; n64;)
+{
+   sī len < 15 { #refer (0, 0, 0,); }
+   n64 id = stp_load_le(frame + (@n8)11, 4,); n64 unit_len = 0; n64 code = 0; n64 hdr = 0;
+   sī base == 4 {
+      sī len < 20 { #refer (0, 0, 0,); }
+      hdr = STP_PQ_HEADER; unit_len = stp_load_le(frame + (@n8)15, 4,); code = (n64)(frame + (@n8)19)%;
+   } nisī {
+      sī len < 29 { #refer (0, 0, 0,); }
+      n64 total = stp_load_le(frame + (@n8)24, 4,); n1 ok = 0; n64 off = 0;
+      (ok, off, unit_len,) = stp_pq_unit_extent(total, (n64)(frame + (@n8)28)%,);
+      sī ok == 0 { #refer (0, 0, 0,); }
+      hdr = STP_PQ_SEGMENT_HEADER; code = (n64)(frame + (@n8)15)%;
+   }
+   n64 s = stp_pq_symbol_from_code(code,);
+   sī s == 0 || s > STP_PQ_MAX_PIECED_SYMBOL || stp_pq_block_count(unit_len, s,) == 0 { #refer (0, 0, 0,); }
+   #refer (1, hdr, stp_pq_block_len(unit_len, s, id,),);
+}
+// Whether an n-piece split of a b-byte block with a len0-byte piece 0 is valid.
+#vulgā prōcēdūra stp_pq_piece_split_valid(n64 b; n64 n; n64 len0; -> n1;)
+{
+   sī n < 2 || n > STP_PQ_MAX_PIECES || len0 == 0 || len0 > STP_PQ_MAX_PIECE_BYTES || len0 >= b { #refer 0; }
+   #refer b - len0 >= n - 1 && stp_math_div_ceil(b - len0, n - 1,) <= STP_PQ_MAX_PIECE_BYTES;
+}
+
+// Rust pq_piece_train: an s-byte PQ symbol with a header-byte frame header must and can go as
+// a piece train on payload-byte datagrams (its frame does not fit, s is a pieced size, and it
+// splits into 2..=MAX_PIECES pieces).
+#vulgā prōcēdūra stp_pq_piece_train(n64 s; n64 payload; n64 header; -> n1;)
+{
+   sī payload >= header + s || s > STP_PQ_MAX_PIECED_SYMBOL || payload < header + 1 { #refer 0; }
+   n1 ok = 0; n64 n = 0; n64 len0 = 0; (ok, n, len0,) = stp_pq_piece_plan(s, payload - header, payload - 1,);
+   #refer ok && n >= 2;
+}
+// Rust pq_pieces_per_symbol: datagrams one kind-6 PQ symbol needs on payload-byte datagrams.
+#vulgā prōcēdūra stp_pq_pieces_per_symbol(n64 payload; -> n64;)
+{
+   n1 ok = 0; n64 s = 0; n64 n = 0; (ok, s, n,) = stp_pq_symbol_for_payload(payload, STP_PQ_SEGMENT_HEADER,);
+   sī ok == 0 || n == 0 { #refer 1; } #refer n;
+}
+// Sender: how a complete PQ symbol frame ([4 or 6][L][header][B bytes], nothing after it)
+// splits for datagrams of payload bytes.
+#vulgā plexus Stp_Pq_Split { n64 base; n64 n; n64 len0; n64 hdr; n64 b; }
+// 0 when the frame fits one datagram (no change) or cannot be split.
+#vulgā prōcēdūra stp_pq_split_plan(@n8 frame; n64 len; n64 payload; @Stp_Pq_Split sp; -> n1;)
+{
+   sī len <= payload || len == 0 { #refer 0; }
+   n64 base = (n64)frame%; n1 ok = 0; n64 hdr = 0; n64 b = 0;
+   (ok, hdr, b,) = stp_pq_header_block(base, frame, len,);
+   sī ok == 0 || len != hdr + b || payload < hdr || payload == 0 { #refer 0; }
+   n64 n = 0; n64 len0 = 0;
+   (ok, n, len0,) = stp_pq_piece_plan(b, payload - hdr, payload - 1,);
+   sī ok == 0 || n < 2 { #refer 0; }
+   sp.base% = base; sp.n% = n; sp.len0% = len0; sp.hdr% = hdr; sp.b% = b; #refer 1;
+}
+// Writes piece 0 of the split (the first-piece frame) to out; returns its length.
+#vulgā prōcēdūra stp_pq_first_piece_write(@n8 frame; @Stp_Pq_Split sp; @n8 out; -> n64;)
+{
+   n64 len = sp.hdr% + sp.len0%; stp_copy(out, frame, len,);
+   out% = (n8)stp_pq_first_piece_kind(sp.base%, sp.n%,);
+   stp_store_le(out + (@n8)1, 2, sp.hdr% - 3 + sp.len0%,); #refer len;
+}
+// Writes continuation j (1..n) as [continuation_kind(gap)][bytes] to out; returns its length
+// (without padding), 0 for a bad gap.
+#vulgā prōcēdūra stp_pq_continuation_write(@n8 frame; @Stp_Pq_Split sp; n64 j; n64 gap; @n8 out; -> n64;)
+{
+   n64 kind = stp_pq_continuation_kind(gap,); sī kind == 0 { #refer 0; }
+   n64 start = 0; n64 len = 0; (start, len,) = stp_pq_piece_range(sp.n%, sp.len0%, sp.b%, j,);
+   out% = (n8)kind; stp_copy(out + (@n8)1, frame + (@n8)(sp.hdr% + start), len,); #refer 1 + len;
+}
+
+// Receiver: bounded reassembly of piece trains for one connection. At most PIECE_SLOTS
+// pieces; the oldest is evicted first, and pieces more than PIECE_NONCE_WINDOW nonces old
+// are dropped.
+#vulgā prius STP_PQ_HELD_BYTES = 640;
+#vulgā plexus Stp_Pq_Held {
+   n64 nonce; n64 prev; n64 has_prev; n64 first; n64 base; n64 n; n64 hdr; n64 b; n64 len0; n64 len;
+   // First piece: header + piece 0. Continuation: the datagram after the kind byte (at most MAX_PIECE_BYTES).
+   [640]n8 bytes;
+}
+#vulgā plexus Stp_Pq_Pieces {
+   [64]Stp_Pq_Held slot; [64]n64 order; [64]n64 doom; n64 held; n64 newest; n64 dropped; n64 evicted;
+}
+#vulgā prius STP_PQ_PIECE_NOT = 0;
+#vulgā prius STP_PQ_PIECE_HELD = 1;
+#vulgā prius STP_PQ_PIECE_COMPLETE = 2;
+#vulgā prius STP_PQ_PIECE_DROPPED = 3;
+#vulgā prōcēdūra stp_pq_pieces_init(@Stp_Pq_Pieces m;)
+{
+   m.held% = 0; m.newest% = 0; m.dropped% = 0; m.evicted% = 0;
+   dum n64 i = 0; i < STP_PQ_PIECE_SLOTS { m.order[i]% = i; m.doom[i]% = 0; i += 1; }
+}
+// The held piece at age position i.
+prōcēdūra stp_pq_at(@Stp_Pq_Pieces m; n64 i; -> @Stp_Pq_Held;) { #refer m.slot[m.order[i]%]; }
+// Age position of the piece with this nonce, or held when none.
+prōcēdūra stp_pq_find(@Stp_Pq_Pieces m; n64 nonce; -> n64;)
+{ dum n64 i = 0; i < m.held% { sī stp_pq_at(m, i,).nonce% == nonce { #refer i; } i += 1; } #refer m.held%; }
+// Age position of the first piece whose predecessor is prev, or held when none.
+prōcēdūra stp_pq_find_child(@Stp_Pq_Pieces m; n64 prev; -> n64;)
+{
+   dum n64 i = 0; i < m.held% { @Stp_Pq_Held p = stp_pq_at(m, i,); sī p.has_prev% && p.prev% == prev { #refer i; } i += 1; }
+   #refer m.held%;
+}
+// Removes the doomed positions, keeping age order; returns how many were removed.
+prōcēdūra stp_pq_compact(@Stp_Pq_Pieces m; -> n64;)
+{
+   n64 keep = 0; n64 gone = 0; []n64 freed = campō_adlocā<n64,>(64,);
+   dum n64 i = 0; i < m.held% {
+      n64 slot = m.order[i]%;
+      sī m.doom[i]% { freed[gone]% = slot; gone += 1; } nisī { m.order[keep]% = slot; keep += 1; }
+      m.doom[i]% = 0; i += 1;
+   }
+   dum n64 j = 0; j < gone { m.order[keep + j]% = freed[j]%; j += 1; }
+   m.held% = keep; #refer gone;
+}
+prōcēdūra stp_pq_doomed_nonce(@Stp_Pq_Pieces m; n64 nonce; -> n1;)
+{ dum n64 i = 0; i < m.held% { sī m.doom[i]% && stp_pq_at(m, i,).nonce% == nonce { #refer 1; } i += 1; } #refer 0; }
+// Removes the piece at i, its predecessors back to the first piece, and their descendants.
+prōcēdūra stp_pq_discard_train(@Stp_Pq_Pieces m; n64 i;)
+{
+   []n64 more = campō_adlocā<n64,>(64,);
+   m.doom[i]% = 1; @Stp_Pq_Held h = stp_pq_at(m, i,); n64 has = h.has_prev%; n64 prev = h.prev%;
+   dum n64 step = 0; step < STP_PQ_MAX_PIECES && has {
+      n64 p = stp_pq_find(m, prev,); sī p == m.held% { step = STP_PQ_MAX_PIECES; } nisī {
+         m.doom[p]% = 1; @Stp_Pq_Held q = stp_pq_at(m, p,); has = q.has_prev%; prev = q.prev%; step += 1;
+      }
+   }
+   dum n64 round = 0; round < STP_PQ_MAX_PIECES {
+      n64 count = 0;
+      dum n64 j = 0; j < m.held% {
+         @Stp_Pq_Held q = stp_pq_at(m, j,);
+         sī m.doom[j]% == 0 && q.has_prev% && stp_pq_doomed_nonce(m, q.prev%,) { more[count]% = j; count += 1; }
+         j += 1;
+      }
+      sī count == 0 { round = STP_PQ_MAX_PIECES; } nisī {
+         dum n64 k = 0; k < count { m.doom[more[k]%]% = 1; k += 1; } round += 1;
+      }
+   }
+   stp_pq_compact(m,);
+}
+prōcēdūra stp_pq_try_complete(@Stp_Pq_Pieces m; n64 nonce; @n8 out; -> n64; n64;)
+{
+   n64 cur = stp_pq_find(m, nonce,);
+   dum n64 step = 0; step < STP_PQ_MAX_PIECES {
+      @Stp_Pq_Held h = stp_pq_at(m, cur,);
+      sī h.first% { step = STP_PQ_MAX_PIECES; } nisī {
+         sī h.has_prev% == 0 { #refer (STP_PQ_PIECE_HELD, 0,); }
+         n64 p = stp_pq_find(m, h.prev%,); sī p == m.held% { #refer (STP_PQ_PIECE_HELD, 0,); }
+         cur = p; step += 1;
+      }
+   }
+   @Stp_Pq_Held first = stp_pq_at(m, cur,);
+   sī first.first% == 0 { #refer (STP_PQ_PIECE_HELD, 0,); }
+   n64 n = first.n%; n64 len0 = first.len0%; n64 b = first.b%; n64 hdr = first.hdr%;
+   []n64 chain = campō_adlocā<n64,>(8,); chain[0]% = cur; n64 links = 1;
+   dum links < n {
+      n64 next = stp_pq_find_child(m, stp_pq_at(m, chain[links - 1]%,).nonce%,);
+      sī next == m.held% { #refer (STP_PQ_PIECE_HELD, 0,); }
+      chain[links]% = next; links += 1;
+   }
+   stp_copy(out, first.bytes[0], first.len%,);
+   out% = (n8)first.base%; stp_store_le(out + (@n8)1, 2, hdr - 3 + b,);
+   n64 at = first.len%; n1 ok = 1;
+   dum n64 j = 1; j < n {
+      n64 start = 0; n64 len = 0; (start, len,) = stp_pq_piece_range(n, len0, b, j,);
+      @Stp_Pq_Held h = stp_pq_at(m, chain[j]%,);
+      sī h.len% >= len { stp_copy(out + (@n8)at, h.bytes[0], len,); at += len; } nisī { ok = 0; }
+      j += 1;
+   }
+   dum n64 j = 0; j < n { m.doom[chain[j]%]% = 1; j += 1; }
+   stp_pq_compact(m,);
+   sī ok == 0 { m.dropped% += 1; #refer (STP_PQ_PIECE_DROPPED, 0,); }
+   #refer (STP_PQ_PIECE_COMPLETE, hdr + b,);
+}
+// Feeds one authenticated datagram payload received with nonce. out (at least
+// STP_PQ_PIECED_FRAME_MAX bytes) receives a completed symbol frame ([4 or 6][L][header][B]).
+// Returns (result, completed frame length).
+#vulgā prōcēdūra stp_pq_pieces_push(@Stp_Pq_Pieces m; n64 nonce; @n8 payload; n64 len; @n8 out; -> n64; n64;)
+{
+   sī len == 0 { #refer (STP_PQ_PIECE_NOT, 0,); }
+   n64 kind = 0; n64 base = 0; n64 n = 0; n64 gap = 0;
+   (kind, base, n, gap,) = stp_pq_piece_kind((n64)payload%,);
+   sī kind == 0 { #refer (STP_PQ_PIECE_NOT, 0,); }
+   sī nonce > m.newest% { m.newest% = nonce; }
+   n64 floor = stp_math_sub(m.newest%, STP_PQ_PIECE_NONCE_WINDOW,);
+   dum n64 i = 0; i < m.held% { sī stp_pq_at(m, i,).nonce% < floor { m.doom[i]% = 1; } i += 1; }
+   m.evicted% += stp_pq_compact(m,);
+   sī nonce < floor || stp_pq_find(m, nonce,) != m.held% { m.dropped% += 1; #refer (STP_PQ_PIECE_DROPPED, 0,); }
+   n64 hdr = 0; n64 b = 0; n64 len0 = 0; n64 prev = 0; n64 keep = 0;
+   sī kind == 1 {
+      n1 ok = 0; (ok, hdr, b,) = stp_pq_header_block(base, payload, len,);
+      sī ok == 0 { m.dropped% += 1; #refer (STP_PQ_PIECE_DROPPED, 0,); }
+      // Piece 0's length comes from L; the split it implies is checked before anything is held.
+      n64 l = stp_load_le(payload + (@n8)1, 2,);
+      sī l < hdr - 3 { m.dropped% += 1; #refer (STP_PQ_PIECE_DROPPED, 0,); }
+      len0 = l - (hdr - 3);
+      sī stp_pq_piece_split_valid(b, n, len0,) == 0 || len < hdr + len0 { m.dropped% += 1; #refer (STP_PQ_PIECE_DROPPED, 0,); }
+      keep = hdr + len0;
+   } nisī {
+      sī nonce < gap { m.dropped% += 1; #refer (STP_PQ_PIECE_DROPPED, 0,); }
+      prev = nonce - gap;
+      n64 sibling = stp_pq_find_child(m, prev,);
+      sī sibling != m.held% {
+         // Fork: two continuations claim one predecessor. Discard the train.
+         stp_pq_discard_train(m, sibling,); m.dropped% += 1; #refer (STP_PQ_PIECE_DROPPED, 0,);
+      }
+      keep = stp_math_min(len, 1 + STP_PQ_MAX_PIECE_BYTES,) - 1;
+   }
+   sī m.held% >= STP_PQ_PIECE_SLOTS { m.doom[0]% = 1; stp_pq_compact(m,); m.evicted% += 1; }
+   @Stp_Pq_Held h = m.slot[m.order[m.held%]%]; m.held% += 1;
+   h.nonce% = nonce; h.prev% = prev; h.has_prev% = kind == 2; h.first% = kind == 1; h.base% = base; h.n% = n;
+   h.hdr% = hdr; h.b% = b; h.len0% = len0; h.len% = keep;
+   sī kind == 1 { stp_copy(h.bytes[0], payload, keep,); } nisī { stp_copy(h.bytes[0], payload + (@n8)1, keep,); }
+   n64 r = 0; n64 out_len = 0; (r, out_len,) = stp_pq_try_complete(m, nonce, out,); #refer (r, out_len,);
+}
+
+// stp_frame_next for a PQ connection: kinds 1-3 as on IK; kinds 4 and 6 use the PQ symbol
+// layout (kind 4: id 8, block 4, unit_len 4, S code 1; kind 6: id 8, block 4, S code 1,
+// root 8, total 4, unit index 1); kind 5 and an invalid S code or unit index are unknown
+// (f.kind 0). block_bytes is S; a kind 6 frame's unit offset and length come from its index.
+#vulgā prōcēdūra stp_frame_next_pq(@n8 input; n64 len; @n64 cursor; @Stp_Frame f; -> n64;)
+{
+   n64 start = cursor%; sī start >= len { #refer 0; }
+   n64 kind = stp_frame_kind((n64)(input + (@n8)start)%,);
+   sī kind != 4 && kind != 6 {
+      n64 r = stp_frame_next(input, len, cursor, f,);
+      sī r == 1 && f.kind% == 5 { f.kind% = 0; }
+      #refer r;
+   }
+   sī len - start < 3 { #refer 2; }
+   n64 body = stp_load_le(input + (@n8)(start + 1), 2,);
+   sī body > len - start - 3 { #refer 2; }
+   n64 metadata = 17; sī kind == 6 { metadata = 26; }
+   sī body < metadata { #refer 2; }
+   @n8 p = input + (@n8)(start + 3);
+   f.kind% = kind; f.raw_kind% = (n64)(input + (@n8)start)%; f.body_len% = body;
+   f.offset% = 0; f.root_id% = 0; f.total% = 0; f.unit_offset% = 0;
+   f.id% = stp_load_le(p, 8,); f.block_id% = stp_load_le(p + (@n8)8, 4,);
+   sī kind == 4 {
+      f.unit_len% = stp_load_le(p + (@n8)12, 4,); f.block_bytes% = stp_pq_symbol_from_code((n64)(p + (@n8)16)%,);
+   } nisī {
+      f.block_bytes% = stp_pq_symbol_from_code((n64)(p + (@n8)12)%,);
+      f.root_id% = stp_load_le(p + (@n8)13, 8,); f.total% = stp_load_le(p + (@n8)21, 4,);
+      n1 ok = 0; n64 off = 0; n64 unit = 0;
+      (ok, off, unit,) = stp_pq_unit_extent(f.total%, (n64)(p + (@n8)25)%,);
+      sī ok == 0 { f.block_bytes% = 0; } f.unit_offset% = off; f.unit_len% = unit;
+   }
+   sī f.block_bytes% == 0 { f.kind% = 0; }
+   f.data% = p + (@n8)metadata; f.data_len% = body - metadata;
+   cursor% = start + 3 + body; #refer 1;
+}
+// stp_symbol_valid for a PQ symbol frame: a valid unit (K = 1 included), the block length
+// of a source id or S for a repair id, and the PQ segment rule for kind 6 (several units,
+// each at a multiple of the 32 MiB cap, every non-last one exactly the cap).
+#vulgā prōcēdūra stp_symbol_valid_pq(@Stp_Frame f; -> n1;)
+{
+   sī f.kind% != 4 && f.kind% != 6 { #refer 0; }
+   n64 s = f.block_bytes%; n64 len = f.unit_len%;
+   n64 k = stp_pq_block_count(len, s,); sī k == 0 { #refer 0; }
+   n64 want = s; sī f.block_id% < k { want = stp_pq_block_len(len, s, f.block_id%,); }
+   sī f.data_len% != want { #refer 0; }
+   sī f.kind% == 6 {
+      n64 total = f.total%; n64 off = f.unit_offset%;
+      sī total > STP_MAX_MESSAGE_BYTES || total <= STP_PQ_UNIT_CAP || off ? STP_PQ_UNIT_CAP != 0 || off >= total { #refer 0; }
+      sī len != stp_math_min(total - off, STP_PQ_UNIT_CAP,) { #refer 0; }
+   }
+   #refer 1;
+}

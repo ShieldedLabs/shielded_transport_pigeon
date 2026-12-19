@@ -14,6 +14,8 @@
    Stp_Noise noise; Stp_Packet_Crypto crypto;
    [359]n8 hello; n64 hello_len; n64 created_ns; n64 last_hello_sent_ns;
    n64 connected_ns;
+   // pqIK3 association (magic1 stays NOISE for the packet crypto): PQ FEC on the data path.
+   n64 pq;
 }
 #vulgā prōcēdūra stp_association_init(@Stp_Association a;)
 {
@@ -35,7 +37,7 @@ prōcēdūra stp_public_less(@n8 left32; @n8 right32; -> n1;)
 }
 prōcēdūra stp_association_identities(@Stp_Association a; n64 magic; @n8 local32; @n8 remote32;)
 {
-   a.magic1% = magic; stp_copy((@n8)a.local_public, local32, 32,); stp_copy((@n8)a.remote_public, remote32, 32,);
+   a.magic1% = magic; a.pq% = 0; stp_copy((@n8)a.local_public, local32, 32,); stp_copy((@n8)a.remote_public, remote32, 32,);
    a.local_prefix% = stp_prefix(local32,); a.remote_prefix% = stp_prefix(remote32,);
 }
 // Adopt an already authenticated trial without repeating Noise DH. Existing

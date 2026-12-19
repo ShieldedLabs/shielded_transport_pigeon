@@ -34,8 +34,40 @@
 // STP metadata options as stp_udp_open. Callback is mandatory: it destroys any
 // outstanding caller-owned source tokens if close/stop occurs with full rings.
 // Port/rings/event pool outlive this object and all outstanding app leases.
+// STP_STARTUP_RETAIN=0 in /proc/self/environ (Rust startup_retain_default: any other value,
+// or none, leaves startup retention on). Read once per process.
+variābilis n64 stp_linux_env_read;
+#vulgā prōcēdūra stp_linux_startup_retain_env()
+{
+   sī stp_linux_env_read% { #refer; }
+   stp_linux_env_read% = 1;
+   []n8 name = u"/proc/self/environ"; []n8 want = u"STP_STARTUP_RETAIN=0";
+   []n8 path = campō_adlocā<n8,>(32,);
+   dum n64 i = 0; i < name.m { path[i]% = name[i]%; i += 1; }
+   path[name.m]% = 0;
+   s64 fd = stp_linux_call(257, 0xffff_ffff_ffff_ff9c, (n64)path.i, 0x80000, 0, 0, 0,);
+   sī fd < 0 { #refer; }
+   []n8 buffer = campō_adlocā<n8,>(4096,);
+   // matched: bytes of the current entry equal to want so far; bad: the entry differs.
+   n64 matched = 0; n1 bad = 0; n1 found = 0; s64 got = 1;
+   dum got > 0 || got == -4 {
+      got = stp_linux_call(0, (n64)fd, (n64)buffer.i, 4096, 0, 0, 0,);
+      sī got > 0 {
+         dum n64 i = 0; i < (n64)got {
+            n8 c = buffer[i]%;
+            sī c == 0 { sī bad == 0 && matched == want.m { found = 1; } matched = 0; bad = 0; }
+            aliter sī bad == 0 && matched < want.m && c == want[matched]% { matched += 1; }
+            nisī { bad = 1; }
+            i += 1;
+         }
+      }
+   }
+   stp_linux_call(3, (n64)fd, 0, 0, 0, 0, 0,);
+   stp_startup_retain_off% = found;
+}
 #vulgā prōcēdūra stp_linux_endpoint_init(@Stp_Linux_Endpoint loop; @Stp_Endpoint endpoint; s64 fd; @prōc(n64; @n8; n64;) destroy_source; -> n1;)
 {
+   stp_linux_startup_retain_env();
    sī fd<0 || stp_endpoint_owner_start(endpoint,stp_linux_now,destroy_source,)==0 { #refer 0; }
    memoriam_statue([]Stp_Linux_Endpoint.{.i=loop;.m=1;},0,); loop.endpoint%=endpoint; loop.socket%=fd; loop.destroy_source%=destroy_source; loop.source.fd%=fd;
    loop.receive.data%=(@n8)loop.receive_data; loop.receive.capacity%=9216; loop.receiving%=1; loop.should_sleep%=1; loop.wakeup_ns%=stp_linux_now(); #refer 1;

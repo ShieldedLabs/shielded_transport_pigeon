@@ -9,11 +9,13 @@
 #                                EVERY_MS (per direction)
 #     --rate BPS --queue BYTES   bottleneck: serialise at BPS bits/s through a BYTES
 #                                tail-drop queue (both directions share it)
+#     --loss P[:SEED]            also drop each datagram with probability P (seeded random,
+#                                independent: the "5% loss" the other STP interop runs use)
 #     -v                         log every datagram
 # One client. Prints counts at exit.
-import socket, sys, time, select, collections
+import socket, sys, time, select, collections, random
 lp, tp, secs = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
-outages = []; burst = None; rate = 0; qcap = 0; verbose = False
+outages = []; burst = None; rate = 0; qcap = 0; verbose = False; loss = 0.0; rng = random.Random(1)
 a = sys.argv[4:]; i = 0
 while i < len(a):
     if a[i] == '--outage':
@@ -21,13 +23,14 @@ while i < len(a):
     elif a[i] == '--burst': e, l = a[i + 1].split(':'); burst = (float(e) / 1e3, int(l)); i += 2
     elif a[i] == '--rate': rate = float(a[i + 1]); i += 2
     elif a[i] == '--queue': qcap = int(a[i + 1]); i += 2
+    elif a[i] == '--loss': f = a[i + 1].split(':'); loss = float(f[0]); rng = random.Random(int(f[1]) if len(f) > 1 else 1); i += 2
     elif a[i] == '-v': verbose = True; i += 1
     else: raise SystemExit('unknown option ' + a[i])
 end = time.time() + secs
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(('::1', lp))
 u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); u.bind(('::1', 0))
 client = None; first = None; n = collections.Counter()
-next_burst = {True: None, False: None}; burst_left = {True: 0, False: 0}
+next_burst = {True: None, False: None}; burst_left = {True: 0, False: 0}; burst_at = {True: 0.0, False: 0.0}
 queue = collections.deque(); qbytes = 0; free_at = 0.0
 def deliver(up, d):
     if up: u.sendto(d, ('::1', tp)); n['up'] += 1
@@ -50,8 +53,13 @@ while time.time() < end:
         t = now - first; drop = any(not isinstance(st, str) and st <= t < st + du and w in ('both', 'up' if up else 'down') for st, du, w in outages)
         if burst and not drop:
             if next_burst[up] is None: next_burst[up] = now + burst[0]
-            if now >= next_burst[up]: burst_left[up] = burst[1]; next_burst[up] = now + burst[0]
+            # Time-based bursts: one starts every N ms on a fixed schedule. A burst that finds the
+            # link idle for 5 ms is spent. Arming it lazily on the next datagram dropped the first
+            # M datagrams after every idle gap, which is 100% loss for any flow below M per N ms.
+            while now >= next_burst[up]: burst_left[up] = burst[1]; burst_at[up] = next_burst[up]; next_burst[up] += burst[0]
+            if burst_left[up] > 0 and now - burst_at[up] > 0.005: burst_left[up] = 0
             if burst_left[up] > 0: burst_left[up] -= 1; drop = True
+        if loss and not drop and rng.random() < loss: drop = True
         if verbose: print('up' if up else 'down', len(d), d[:6].hex(), 'drop' if drop else '', flush=True)
         if drop: n['dropped'] += 1; continue
         if rate:

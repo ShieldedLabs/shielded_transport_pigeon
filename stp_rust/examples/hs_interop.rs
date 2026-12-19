@@ -10,6 +10,7 @@
 //! (pqIK3 offers up to 64; a Noise IK connect with more than 32 fails InvalidAddress).
 //! HS_MAGIC1=pq makes `serve` listen with a pqIK3 identity (default Noise IK); `connect`
 //! uses the target address's magic1. Both print the negotiated magic2 as `magic2 0x..`.
+//! HS_MAX=BYTES sets the endpoint's maximum message size (default 4 MiB).
 //! ADDRESS is `[ip]:port:magic1:key`, or a Brevis stp_sink line `cursus:IP:PORT:MAGIC1:KEY/`.
 use shielded_transport_pigeon::{pump::Event, pump::port::lockfree::*, stp::*};
 use std::time::{Duration, Instant};
@@ -37,7 +38,7 @@ fn endpoint(port: u16, magic1: u64) -> (Pump, LockfreeEndpoint, IdentityKeyPair)
         port,
         None,
         (1_000_000, 32 << 20, 32 << 20),
-        4 << 20,
+        std::env::var("HS_MAX").ok().map(|v| v.parse().expect("HS_MAX bytes")).unwrap_or(4 << 20),
         NetworkThreadOptions {
             application_protocols: application_protocols(),
             ..Default::default()
@@ -135,6 +136,7 @@ fn main() {
             }
             let deadline = start + Duration::from_secs(30);
             let mut connect_ms = vec![None; clients];
+            let mut retries = vec![0u32; clients];
             while connect_ms.iter().any(Option::is_none) {
                 assert!(Instant::now() < deadline, "connect timed out");
                 for (i, ep) in eps.iter_mut().enumerate() {
@@ -144,7 +146,13 @@ fn main() {
                                 connect_ms[i] = Some(start.elapsed().as_secs_f64() * 1e3);
                                 println!("magic2 {magic2:#018x}");
                             }
-                            Event::ConnectFailed { reason, .. } => panic!("connect failed: {reason:?}"),
+                            // A lost KeyFetch is the application's to retry (as the Brevis client does).
+                            Event::ConnectFailed { reason, .. } => {
+                                retries[i] += 1;
+                                assert!(retries[i] <= 5, "connect failed: {reason:?}");
+                                println!("connect failed: {reason:?}, retry {}", retries[i]);
+                                assert!(ep.try_connect(&keys[i], target.clone()));
+                            }
                             _ => {}
                         }
                     }

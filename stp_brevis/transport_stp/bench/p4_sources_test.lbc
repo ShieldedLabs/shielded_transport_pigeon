@@ -1,0 +1,52 @@
+// P4 forget condition (a) with source receipts (Rust 7abfb2d p4_delivered): a
+// sealed unit whose k source symbols (ids 0..k-1) are all positively acknowledged
+// is delivered and forgotten, though short of k + 2 receipts; a unit with a lost
+// source symbol still needs k + 2 receipts. Queue-level, no network.
+// Build/run (from stp_brevis/, --ai always):
+//   ./build.sh transport_stp/bench/p4_sources_test.lbc /tmp/p4st && /tmp/p4st   prints "ok p4_sources_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = p4_sources_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../send/queue.lbc"
+#invocā "../send/framing.lbc"
+#invocā "../send/repair.lbc"
+
+variābilis [1000]n8 data;
+variābilis [1]Stp_Send_Source sources;
+variābilis [1]Stp_Send_Unit units;
+variābilis Stp_Send_Queue q;
+variābilis Stp_Send_Ids ids;
+variābilis [64]Stp_Send_Tag tags;
+
+prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL p4_sources_test point={}\n", point,); cli_exit(1,); } }
+
+// One sealed unit (id 10, k 3, n 8) with sent datagrams, one symbol each:
+// ordinal i in datagram seq i+1.
+prōcēdūra setup(n64 sent;) {
+    ids.next% = 13; ids.live% = 2;
+    @Stp_Send_Source s = sources[0];
+    stp_send_queue_init(q, s, 1, units[0], 1, ids,);
+    @Stp_Send_Unit u = units[0];
+    u.state% = 4; u.source% = 0; u.id% = 10; u.offset% = 0; u.len% = 334; u.width% = 120;
+    u.k% = 3; u.n% = 8; u.sent% = sent; u.finalized% = 0; u.base% = 3; u.policy% = 4; u.sealed% = 1;
+    u.delivered% = 0; u.sources% = 0; u.lost% = 0;
+    u.expires% = 0xffff_ffff_ffff_ffff; u.ready_order% = 1; u.pool_next% = 1; u.pool_prev% = 1;
+    s.data% = data[0]; s.len% = 334; s.root% = 9; s.segmented% = 0; s.state% = 3; s.root_live% = 1;
+    s.refs% = 1; s.emitted% = 1; s.offset% = 334;
+    q.retained_bytes% = 334; q.retained_leases% = 1; q.unit_live% = 0; u.charge% = 334; q.live_units% = 1; q.unit_free% = 1; q.ready_clock% = 1;
+    stp_send_tags_init(tags[0], 64,);
+    dum n64 i = 0; i < sent { check(stp_send_tag_commit(tags[0], 64, i + 1, 10, i, 120,), 1,); i += 1; }
+}
+prōcēdūra p4_sources_main() {
+    // All three sources acknowledged: delivered at 3 receipts.
+    setup(3,);
+    dum n64 i = 0; i < 3 { stp_send_tag_finalize(q, tags[0], 64, 3, i + 1, 0,); i += 1; }
+    check(q.live_units% == 0, 2,);
+    // Source 0 lost, sources 1, 2 and repairs 3, 4 acknowledged: delivered only at k + 2 = 5.
+    setup(6,);
+    stp_send_tag_finalize(q, tags[0], 64, 6, 1, 1,);
+    dum n64 i = 1; i < 5 { stp_send_tag_finalize(q, tags[0], 64, 6, i + 1, 0,); i += 1; }
+    check(q.live_units% == 1 && units[0].sources% == 2 && units[0].delivered% == 4, 3,);
+    stp_send_tag_finalize(q, tags[0], 64, 6, 6, 0,);
+    check(q.live_units% == 0, 4,);
+    print("ok p4_sources_test\n",);
+}

@@ -1,0 +1,30 @@
+// Brevis half of pq_plan_vectors.sh: the same grid through fec/target.lbc.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = pqv_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../fec/target.lbc"
+#invocā "../fec/math.lbc"
+prōcēdūra bits(f64 x; -> n64;) { #refer trānsmūtā<n64,>(x,); }
+prōcēdūra pqv_main()
+{
+   []n64 ks = campō_adlocā<n64,>(16,); ks[0]% = 13; ks[1]% = 20; ks[2]% = 50; ks[3]% = 117; ks[4]% = 201; ks[5]% = 230; ks[6]% = 500; ks[7]% = 999; ks[8]% = 1000; ks[9]% = 1834; ks[10]% = 5000; ks[11]% = 16000; ks[12]% = 31999; ks[13]% = 32000; ks[14]% = 45000; ks[15]% = 60000;
+   []f64 ps = campō_adlocā<f64,>(6,); ps[0]% = 0.01; ps[1]% = 0.02; ps[2]% = 0.0375; ps[3]% = 0.07; ps[4]% = 0.1; ps[5]% = 0.15;
+   []f64 ts = campō_adlocā<f64,>(4,); ts[0]% = 0.002; ts[1]% = 0.0001; ts[2]% = 0.000002; ts[3]% = 0.000000001;
+   []f64 xs = campō_adlocā<f64,>(9,); xs[0]% = trānsmūtā<f64,>(0x01a56e1fc2f8f359,); xs[1]% = 0.000002; xs[2]% = 0.002; xs[3]% = 0.3; xs[4]% = 0.7071; xs[5]% = 1.5; xs[6]% = 10.0; xs[7]% = trānsmūtā<f64,>(0x4202a05f20000000,); xs[8]% = trānsmūtā<f64,>(0x0000000000000001,);
+   []n64 offs = campō_adlocā<n64,>(5,); offs[0]% = 0; offs[1]% = 0; offs[2]% = 5000; offs[3]% = 33554432; offs[4]% = 0;
+   []n64 lens = campō_adlocā<n64,>(5,); lens[0]% = 1000; lens[1]% = 100000; lens[2]% = 70000; lens[3]% = 33554432; lens[4]% = 1;
+   dum n64 i = 0; i < 16 { dum n64 j = 0; j < 6 { dum n64 l = 0; l < 4 {
+      n64 st; n64 r; f64 dl; f64 dh; (st, r, dl, dh,) = stp_target_pq_reserve(ks[i]%, ps[j]%, ts[l]%, 60000,);
+      sī st { print("R {} {} {} 6 0 0 0\n", ks[i]%, bits(ps[j]%,), bits(ts[l]%,),); }
+      nisī { print("R {} {} {} 0 {} {} {}\n", ks[i]%, bits(ps[j]%,), bits(ts[l]%,), r, bits(dl,), bits(dh,),); }
+      l += 1; } j += 1; } i += 1; }
+   dum n64 i = 0; i < 9 { print("L {} {}\n", bits(xs[i]%,), bits(stp_target_ln_det(xs[i]%,),),); i += 1; }
+   n64 d = 0x9e3779b97f4a7c15;
+   @Stp_Target_Plan plan = campō_adlocā<Stp_Target_Plan,>(1,).i;
+   dum n64 i = 0; i < 16 { dum n64 j = 0; j < 6 { dum n64 x = 0; x < 5 {
+      f64 e = stp_target_pq_curve(ks[i]%, ps[j]%, offs[x]%, lens[x]%,);
+      f64 b = stp_target_pq_blend(ks[i]%, e, e * 1.7 + 3.0,);
+      d = d * 6364136223846793005 + 1442695040888963407;
+      stp_target_pq_resolve(ks[i]%, b, d, plan,);
+      print("C {} {} {} {} {} {} {} {} {} {} {} {}\n", ks[i]%, bits(ps[j]%,), offs[x]%, lens[x]%, bits(e,), bits(b,), d, plan.proactive%, plan.lower%, plan.upper%, bits(plan.upper_probability%,), plan.mix_threshold%,);
+      x += 1; } j += 1; } i += 1; }
+}

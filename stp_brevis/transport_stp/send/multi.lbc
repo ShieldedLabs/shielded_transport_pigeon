@@ -3,7 +3,7 @@
 #invocā "../wirehair/cache.lbc"
 #invocā "queue.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info; #vulgā Stp_Risk_Trace;
 #invocā "framing.lbc"
 #invocā "repair.lbc"
 #invocā "planner.lbc"
@@ -13,13 +13,25 @@
 #invocā "../fec/target.lbc"
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
 #vulgā Stp_Send_Fair;
+#invocā "../fec_pq.lbc"
+// PQ piece trains (Rust PieceTrainLedger / piece_trains / piece_conts): a symbol's tags live on
+// its first piece; they are finalized once every piece is resolved (lost if any piece was lost
+// or never sent) and acknowledged once every piece is.
+#vulgā plexus Stp_Send_Piece_Ledger { n64 live; n64 first; n64 n; n64 first_resolved; n64 resolved; n64 lost; n64 acked; n64 conts; [8]n64 cont; }
+#vulgā prius STP_SEND_PIECE_LEDGERS = 64;
+#vulgā prius STP_SEND_PIECE_WINDOW = 262144; // Rust PACKETS_WAITING_ACK_CAPACITY
 // Deliberately opaque policy array here: import policy.lbc to access its fields.
 #vulgā plexus Stp_Send_Multi { @n8 policies; @Stp_Send_Queue queues; n64 count; Stp_Send_Fair fair; n64 codec_owner; n64 codec_pending;
    // A repair waiting for its encoder (codec_pending): how often, and for how long
    // (ns, on the policies' encode_clock). What early encode and prefetch remove.
    n64 encode_stalls; n64 encode_stall_ns; n64 stall_begin;
    // The subset whose encoder was still being built (solver phases 1-3) when the repair asked.
-   n64 build_stalls; n64 build_stall_ns; n64 stall_build; }
+   n64 build_stalls; n64 build_stall_ns; n64 stall_build;
+   // The piece train in flight: its owner policy holds the frame and split; next is the next
+   // continuation (1..n), prev the predecessor's sequence number.
+   n64 piece_live; n64 piece_owner; n64 piece_first; n64 piece_prev; n64 piece_next; n64 piece_class;
+   n64 piece_trains_sent; n64 piece_trains_abandoned;
+   [64]Stp_Send_Piece_Ledger pieces; }
 // Initialize each policy first. All queues share ids and FEC; each owns its
 // independent tags. Workspace/symbol/copy buffers may SHARE under serialization.
 // Policy0 cfg/risk/exposure is authoritative; synchronized per frame.
@@ -109,6 +121,81 @@ prōcēdūra stp_send_multi_prewarm(@Stp_Send_Multi m; -> n64;)
    n1 more=stp_send_policy_encode_drive(stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,m.codec_pending%-1,),);
    stp_send_multi_encode_cleanup(m,); #refer more && m.codec_pending%!=0;
 }
+prōcēdūra piece_find(@Stp_Send_Multi m; n64 first; -> n64;)
+{
+   dum n64 i = 0; i < STP_SEND_PIECE_LEDGERS { sī m.pieces[i].live% && m.pieces[i].first% == first { #refer i + 1; } i += 1; }
+   #refer 0;
+}
+// The ledger slot whose train has continuation seq, 0 when none.
+prōcēdūra piece_find_cont(@Stp_Send_Multi m; n64 seq; -> n64;)
+{
+   dum n64 i = 0; i < STP_SEND_PIECE_LEDGERS {
+      @Stp_Send_Piece_Ledger t = m.pieces[i];
+      sī t.live% && seq > t.first% { dum n64 j = 0; j < t.conts% { sī t.cont[j]% == seq { #refer i + 1; } j += 1; } }
+      i += 1;
+   }
+   #refer 0;
+}
+prōcēdūra piece_start(@Stp_Send_Multi m; n64 owner; n64 seq; n64 class; n64 n;)
+{
+   // Ledgers older than the ack window are dropped (Rust fec_prepare_packet); else the oldest.
+   n64 slot = 0; n64 oldest = 0xffff_ffff_ffff_ffff;
+   dum n64 i = 0; i < STP_SEND_PIECE_LEDGERS {
+      @Stp_Send_Piece_Ledger t = m.pieces[i];
+      sī t.live% && seq - t.first% >= STP_SEND_PIECE_WINDOW { t.live% = 0; }
+      sī t.live% == 0 { slot = i + 1; #dēsine; }
+      sī t.first% < oldest { oldest = t.first%; slot = i + 1; }
+      i += 1;
+   }
+   @Stp_Send_Piece_Ledger t = m.pieces[slot - 1];
+   t.live% = 1; t.first% = seq; t.n% = n; t.first_resolved% = 0; t.resolved% = 0; t.lost% = 0; t.acked% = 0; t.conts% = 0;
+   m.piece_live% = 1; m.piece_owner% = owner; m.piece_first% = seq; m.piece_prev% = seq; m.piece_next% = 1; m.piece_class% = class;
+   m.piece_trains_sent% += 1;
+}
+// Finalizes the train's tags on the first piece in every policy.
+prōcēdūra piece_finalize(@Stp_Send_Multi m; n64 latest; n64 first; n1 lost;)
+{
+   dum n64 i = 0; i < m.count% {
+      @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
+      stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, first, lost,); i += 1;
+   }
+}
+// Rust piece_resolved: count more pieces of the train at slot resolved.
+prōcēdūra piece_resolved(@Stp_Send_Multi m; n64 slot; n64 count; n1 lost; n64 latest;)
+{
+   @Stp_Send_Piece_Ledger t = m.pieces[slot - 1];
+   t.resolved% += count; sī lost { t.lost% = 1; }
+   sī t.resolved% < t.n% { #refer; }
+   n64 first = t.first%; n1 train_lost = (n1)t.lost%;
+   sī t.acked% >= t.n% { t.live% = 0; }
+   piece_finalize(m, latest, first, train_lost,);
+}
+// Rust abandon_piece_train: the remaining continuations count as lost pieces.
+prōcēdūra piece_abandon(@Stp_Send_Multi m; n64 latest;)
+{
+   sī m.piece_live% == 0 { #refer; }
+   m.piece_live% = 0; m.piece_trains_abandoned% += 1;
+   @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, m.piece_owner%,);
+   n64 slot = piece_find(m, m.piece_first%,);
+   sī slot != 0 { piece_resolved(m, slot, p.piece_split.n% - m.piece_next%, 1, latest,); }
+}
+// Rust fill_piece: the next continuation, gap nonces after its predecessor; a train whose
+// continuation cannot go within PIECE_MAX_GAP nonces (or no longer fits) is abandoned.
+prōcēdūra piece_fill(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; -> n1;)
+{
+   @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, m.piece_owner%,);
+   n64 start = 0; n64 len = 0; (start, len,) = stp_pq_piece_range(p.piece_split.n%, p.piece_split.len0%, p.piece_split.b%, m.piece_next%,);
+   n64 kind = 0; sī seq > m.piece_prev% { kind = stp_pq_continuation_kind(seq - m.piece_prev%,); }
+   sī kind == 0 || 1 + len > payload { piece_abandon(m, seq,); #refer 0; }
+   n64 used = stp_pq_continuation_write(p.piece_frame[0], p.piece_split, m.piece_next%, seq - m.piece_prev%, out,);
+   memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,);
+   n64 slot = piece_find(m, m.piece_first%,);
+   sī slot != 0 { @Stp_Send_Piece_Ledger t = m.pieces[slot - 1]; sī t.conts% < 8 { t.cont[t.conts%]% = seq; t.conts% += 1; } }
+   m.piece_prev% = seq; m.piece_next% += 1; sī m.piece_next% >= p.piece_split.n% { m.piece_live% = 0; }
+   @Stp_Send_Policy first = (@Stp_Send_Policy)m.policies%; first.last_class% = m.piece_class%;
+   m.fair.scheduled[m.piece_owner%]% += payload; m.fair.last_queue% = m.piece_owner%;
+   #refer 1;
+}
 #vulgā prōcēdūra stp_send_multi_packet(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; @n64 written; -> n64;)
 {
    written% = 0; sī m.count% == 0 || m.count% > 64 || payload < STP_MIN_DATA_BYTES || payload > 65535 { #refer 2; }
@@ -119,12 +206,13 @@ prōcēdūra stp_send_multi_prewarm(@Stp_Send_Multi m; -> n64;)
       memoriam_statue([]n8.{.i=out + (@n8)first.duplicate_len%;.m=payload - first.duplicate_len%;},255,);
       written% = payload; first.last_class% = first.duplicate_class%; first.duplicate_pending% = 0; #refer 1;
    }
+   sī m.piece_live% && piece_fill(m, out, payload, seq,) { written% = payload; #refer 1; }
    stp_send_fair_begin(m.fair, m.queues%, m.count%,);
    n64 duplicate = stp_target_duplicate_now(first.risk, first.cfg, first.q%.now%,); n64 used = 0;
    dum used + 3 <= payload {
       n64 pick=m.codec_pending%; sī pick==0 { pick = stp_send_fair_pick(m.fair, m.queues%, m.count%, payload, payload - used,); } sī pick == 0 { #dēsine; } n64 i = pick - 1;
       @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
-      sī i != 0 { p.risk% = first.risk%; p.cfg% = first.cfg%; p.exposure% = first.exposure%; }
+      sī i != 0 { memoriam_duplicā<Stp_Target_Risk_State,>([]Stp_Target_Risk_State.{.i=p.risk;.m=1;},[]Stp_Target_Risk_State.{.i=first.risk;.m=1;},); p.cfg% = first.cfg%; p.exposure% = first.exposure%; }
       // Only a shared connection workspace (no codec pool) lets another queue's
       // encode overwrite this queue's codec tables. A pooled codec lives in its
       // own leased slot and codec_grant clears have_codec whenever the slot
@@ -148,13 +236,15 @@ prōcēdūra stp_send_multi_prewarm(@Stp_Send_Multi m; -> n64;)
             sī other.cache% != p.cache% && overlap { stp_wh_cache_flush(other.cache%,); } j += 1;
          }
       }
-      sī i != 0 { first.risk% = p.risk%; }
+      sī i != 0 { memoriam_duplicā<Stp_Target_Risk_State,>([]Stp_Target_Risk_State.{.i=first.risk;.m=1;},[]Stp_Target_Risk_State.{.i=p.risk;.m=1;},); }
       sī status==4 { sī m.codec_pending%==0 { stall_mark(m,p,1,); } m.codec_pending%=i+1; sī used==0 { #refer 4; } #dēsine; }
       sī m.codec_pending% { stall_mark(m,p,0,); } m.codec_pending%=0;
       sī status > 1 { #refer status; }
       sī status == 0 { stp_send_fair_block(m.fair, i,); }
       nisī {
          first.last_class% = p.last_class%; stp_send_fair_record(m.fair, m.queues%, m.count%, i, m.fair.scratch_written%,); used += m.fair.scratch_written%;
+         // The first piece is the datagram's only frame; piece datagrams are never duplicated.
+         sī p.piece_started% { p.piece_started% = 0; piece_start(m, i, seq, p.last_class%, p.piece_split.n%,); written% = payload; #refer 1; }
       }
    }
    sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,); written% = payload;
@@ -196,13 +286,30 @@ prōcēdūra stp_send_multi_queued_commit(@Stp_Send_Multi m; n64 seq;)
 { dum n64 i = 0; i < m.count% { stp_send_event_accepted(stp_send_at<Stp_Send_Queue,>(m.queues%, i,), kind,); i += 1; } }
 #vulgā prōcēdūra stp_send_multi_received(@Stp_Send_Multi m; n64 latest; n64 seq; n64 now;)
 {
-   dum n64 i=0; i<m.count% { @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,); stp_send_policy_received(p,latest,seq,now,); i+=1; }
+   // Rust piece_acked: a train's symbol is acknowledged once all its pieces are, under the
+   // first piece's number.
+   n64 tagged = seq; n64 slot = piece_find_cont(m, seq,); sī slot == 0 { slot = piece_find(m, seq,); }
+   sī slot != 0 {
+      @Stp_Send_Piece_Ledger t = m.pieces[slot - 1]; t.acked% += 1;
+      sī t.acked% < t.n% { tagged = 0xffff_ffff_ffff_ffff; }
+      nisī { tagged = t.first%; sī t.resolved% >= t.n% { t.live% = 0; } }
+   }
+   dum n64 i=0; i<m.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,);
+      sī tagged != 0xffff_ffff_ffff_ffff { stp_send_policy_received(p,latest,tagged,now,); } nisī { p.q%.now%=now; }
+      stp_send_plain_outcome(p.q%,seq,0,); i+=1;
+   }
 }
 #vulgā prōcēdūra stp_send_multi_finalized(@Stp_Send_Multi m; n64 latest; n64 seq; n1 lost; n64 now;)
 {
+   // Rust fec_on_packet_finalized: pieces resolve their train; its tags finalize with the last.
+   n1 tags = 1; n64 slot = piece_find_cont(m, seq,);
+   sī slot != 0 { tags = 0; }
+   nisī { slot = piece_find(m, seq,); sī slot != 0 && m.pieces[slot - 1].first_resolved% == 0 { m.pieces[slot - 1].first_resolved% = 1; tags = 0; } nisī { slot = 0; } }
    dum n64 i = 0; i < m.count% {
       @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
-      p.q%.now%=now; stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, seq, lost,); i += 1;
+      p.q%.now%=now; sī tags { stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, seq, lost,); } stp_send_plain_outcome(p.q%, seq, lost,); i += 1;
    }
+   sī slot != 0 { piece_resolved(m, slot, 1, lost, latest,); }
    stp_send_policy_outcome((@Stp_Send_Policy)m.policies%, seq, lost, now,);
 }

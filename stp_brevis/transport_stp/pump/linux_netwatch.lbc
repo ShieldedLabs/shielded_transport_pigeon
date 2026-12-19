@@ -16,6 +16,10 @@
 #vulgā prius STP_NETWATCH_SETTLE_CAP_NS = 3000000000;
 #vulgā prius STP_NETWATCH_FALLBACK_NS = 5000000000;
 #vulgā prius STP_NETWATCH_ADDRESSES = 64;
+// The watcher is read at most once per STP_NETWATCH_POLL_NS (Rust 2eda6c0
+// NETWORK_WATCH_POLL_NS): each read is a syscall and a busy pump passes thousands
+// of times a second; its events settle over far longer.
+#vulgā prius STP_NETWATCH_POLL_NS = 1000000;
 // Verdicts (Rust PathVerdict).
 #vulgā prius STP_PATH_INTACT = 0;
 #vulgā prius STP_PATH_ADDRESS_GONE = 1;
@@ -24,7 +28,7 @@
 #vulgā prius STP_PATH_UNREACHABLE = 4;
 #vulgā plexus Stp_Netwatch {
    s64 fd; n64 opened; n64 first_event_ns; n64 last_event_ns; n64 next_fallback_ns; n64 source_failures;
-   n64 events; n64 checks; n64 broken;
+   n64 events; n64 checks; n64 broken; n64 next_watch_poll_ns;
    // Address table of the last check: v4 as v4-mapped; flags bit0 tentative, bit1 DAD failed.
    n64 count; n64 valid; [1024]n8 address; [64]n64 interface; [64]n64 flags;
 }
@@ -216,6 +220,8 @@ prōcēdūra stp_nw_route(@n8 peer; -> n64; n64; n1;)
    sī copy != 0xffff_ffff_ffff_ffff && w.interface[copy]% == route_interface { #refer STP_PATH_INTACT; }
    #refer STP_PATH_INTERFACE_MOVED;
 }
+prōcēdūra stp_nw_drain_timed(@Stp_Netwatch w; n64 now; -> n1;)
+{ sī w.fd% >= 0 { w.next_watch_poll_ns% = now + STP_NETWATCH_POLL_NS; } #refer stp_nw_drain(w,); }
 // Poll at the start of a network epoch. Returns 1 when the check is due now; the
 // caller then refreshes its sources and calls stp_netwatch_checked. The very first
 // call opens the watcher and asks for a baseline refresh (2) without a per-peer check.
@@ -225,7 +231,7 @@ prōcēdūra stp_nw_route(@n8 peer; -> n64; n64; n1;)
       w.opened% = 1; stp_nw_open(w,); w.source_failures% = source_failures;
       w.next_fallback_ns% = now + STP_NETWATCH_FALLBACK_NS; stp_nw_addresses(w,); #refer 2;
    }
-   sī stp_nw_drain(w,) {
+   sī now >= w.next_watch_poll_ns% && stp_nw_drain_timed(w, now,) {
       w.events% += 1; sī w.first_event_ns% == 0 { w.first_event_ns% = now; } w.last_event_ns% = now;
    }
    sī source_failures != w.source_failures% {

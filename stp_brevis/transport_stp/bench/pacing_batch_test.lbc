@@ -1,0 +1,32 @@
+// Pacing batches (Rust 0554cbe, congestion.rs startup::pace_*): the quantum
+// from the base RTT, the batch and the backlogged credit cap, the batch wait,
+// and the grant's cap. Socketless.
+// Build (from stp_brevis/): ./build.sh transport_stp/bench/pacing_batch_test.lbc /tmp/pacing_batch_test
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = pacing_batch_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../fec/congestion.lbc"
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { print("FAIL pacing_batch_test {}\n",why,); cli_exit(1,); } }
+variābilis n64 last; variābilis n64 credit; variābilis n64 debt;
+prōcēdūra pacing_batch_test_main()
+{
+   n64 MS=1000000; n64 tu=1200; n64 charge=(tu+48)*1000000;
+   check(stp_cc_pace_quantum_ns(0,)==MS, "quantum without a base RTT",);
+   check(stp_cc_pace_quantum_ns(800000,)==250000, "quantum floor",);
+   check(stp_cc_pace_quantum_ns(4*MS,)==500000, "quantum = base RTT / 8",);
+   check(stp_cc_pace_quantum_ns(100*MS,)==MS, "quantum ceiling",);
+   n64 rate=10000*1000000; // 10000 pps
+   check(stp_cc_pace_batch(rate,tu,MS,)==10*charge, "batch = quantum at rate",);
+   check(stp_cc_pace_batch(100*1000000,tu,MS,)==charge, "batch at least one packet",);
+   check(stp_cc_pace_batch(1000000*1000000,tu,MS,)==65536*1000000, "batch at most 64 KiB",);
+   check(stp_cc_pace_cap(rate,tu,MS,)==20*charge, "cap = batch + 1 ms slack",);
+   check(stp_cc_pace_cap(100*1000000,tu,MS,)==4*charge, "cap at least four packets",);
+   check(stp_cc_pace_batch_wait_ns(rate,tu,MS,0,0,)==MS+1, "wait for a whole batch",);
+   check(stp_cc_pace_batch_wait_ns(rate,tu,MS,10*charge,0,)==0, "no wait with a batch in hand",);
+   check(stp_cc_pace_batch_wait_ns(rate,tu,MS,0,5*charge,)==3*MS/2+1, "debt takes half the earnings",);
+   check(stp_cc_byte_pacing_grant(rate,tu,0,last,credit,debt,0,1,MS,)==0, "reset grants nothing",);
+   check(stp_cc_byte_pacing_grant(rate,tu,5*MS,last,credit,debt,0,0,MS,)==20, "backlogged grant capped at the cap",);
+   credit%=0;
+   check(stp_cc_byte_pacing_grant(rate,tu,10*MS,last,credit,debt,1,0,MS,)==1, "idle grant capped at one packet",);
+   print("ok pacing_batch_test\n",);
+
+}

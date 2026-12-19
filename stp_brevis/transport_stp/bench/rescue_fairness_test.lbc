@@ -40,11 +40,11 @@ prōcēdūra rescue_fairness_main() {
         u.k% = 3; u.n% = 6; u.sent% = 3; u.finalized% = 3; u.base% = 3; u.policy% = 4; u.sealed% = 1;
         u.expires% = 0xffff_ffff_ffff_ffff; u.ready_order% = i + 1; u.pool_next% = i + 1; u.pool_prev% = i - 1;
         sī i == 0 { u.pool_prev% = 3; }
-        offset += len; i += 1;
+        u.charge% = len; offset += len; i += 1;
     }
     s.data% = data[0]; s.len% = 1000; s.root% = 9; s.segmented% = 1; s.state% = 3; s.root_live% = 1;
-    s.refs% = 3; s.retained_refs% = 3; s.emitted% = 1; s.offset% = 1000;
-    q.retained_bytes% = 1000; q.unit_live% = 0; q.live_units% = 3; q.unit_free% = 3; q.ready_clock% = 3;
+    s.refs% = 3; s.emitted% = 1; s.offset% = 1000;
+    q.retained_bytes% = 1000; q.retained_leases% = 3; q.unit_live% = 0; q.live_units% = 3; q.unit_free% = 3; q.ready_clock% = 3;
     picks[0]% = 0; picks[1]% = 0; picks[2]% = 0;
     n64 round = 0;
     dum round < 40 {

@@ -13,12 +13,80 @@
 #invocā "../fec/math.lbc"
 #invocā "../../fulcra/stp_linux_native.lbc"
 #invocā "../wire.lbc"
+#invocā "../connection.lbc"
 #vulgā Stp_Udp_Socket;
 #vulgā plexus Stp_Linux_Frame { @n8 memory; @n8 state; s64 socket; s64 error; n64 deadline; n64 acquired; n64 released; n64 receives; n64 sends; n64 dropped; n64 send_dropped; s64 last_send_error; n64 source_failures; }
+// Receive moderation (Rust b85a745/4e1fed8, stp.rs RxModeration). When datagrams
+// have arrived steadily for a while, the wait ignores the socket for a short
+// hold and the next ingest drains the batch queued in the kernel. Sparse
+// traffic and bursts shorter than two epochs are not held. Arrival rate is
+// counted per epoch of at least RX_MOD_EPOCH_NS.
+#vulgā prius RX_MOD_EPOCH_NS = 1000000;
+// Epochs in a row, each with a mean gap of at most RX_MOD_STEADY_GAP_NS, before holding.
+#vulgā prius RX_MOD_BUSY_EPOCHS = 2;
+// Target datagrams per held wake.
+#vulgā prius RX_MOD_BATCH = 32;
+// Hold bounds: the shortest timed pacing wait, the largest pacing quantum.
+#vulgā prius RX_MOD_MIN_NS = 250000;
+#vulgā prius RX_MOD_MAX_NS = 1000000;
+// A hold adds at most 1/n of the smallest min RTT of the connections served
+// recently: a short path (loopback, LAN) is never held.
+#vulgā prius RX_MOD_RTT_DIV = 8;
+// A stream counts as steady at no more than this mean datagram gap (2 per ms).
+#vulgā prius RX_MOD_STEADY_GAP_NS = 500000;
+// rtt_ns/prev_rtt_ns: smallest min RTT of the connections seen in this and the
+// previous epoch; 0 = none.
+plexus Rx_Moderation { n64 epoch_start_ns; n64 count; n64 gap_ns; n64 busy; n64 last_rx_ns; n64 rtt_ns; n64 prev_rtt_ns; }
+prōcēdūra rxm_path(@Rx_Moderation m; n64 min_rtt_ns;)
+{ sī min_rtt_ns==0 || min_rtt_ns==0xffff_ffff_ffff_ffff { #refer; } sī m.rtt_ns%==0 || min_rtt_ns<m.rtt_ns% { m.rtt_ns%=min_rtt_ns; } }
+prōcēdūra rxm_roll(@Rx_Moderation m; n64 now;)
+{
+   n64 span=stp_math_sub(now,m.epoch_start_ns%,); sī span<RX_MOD_EPOCH_NS { #refer; }
+   m.prev_rtt_ns%=m.rtt_ns%; m.rtt_ns%=0;
+   // An epoch not followed at once by the next one (no pass for a while) breaks the run.
+   n1 steady=span<2*RX_MOD_EPOCH_NS && m.count%>0;
+   m.gap_ns%=0xffff_ffff_ffff_ffff; sī steady { m.gap_ns%=span/m.count%; }
+   sī steady && m.gap_ns%<=RX_MOD_STEADY_GAP_NS { sī m.busy%<255 { m.busy%+=1; } } nisī { m.busy%=0; }
+   m.count%=0; m.epoch_start_ns%=now;
+}
+// An ingest read packets datagrams.
+prōcēdūra rxm_drained(@Rx_Moderation m; n64 now; n64 packets;)
+{ sī packets==0 { #refer; } rxm_roll(m,now,); m.count%+=packets; m.last_rx_ns%=now; }
+// How long the next wait may ignore the readable socket; 0 = not at all. cap:
+// the shortest pacing quantum of the active connections.
+prōcēdūra rxm_hold_ns(@Rx_Moderation m; n64 now; n64 cap; -> n64;)
+{
+   rxm_roll(m,now,);
+   sī m.busy%<RX_MOD_BUSY_EPOCHS || stp_math_sub(now,m.last_rx_ns%,)>=RX_MOD_STEADY_GAP_NS { #refer 0; }
+   n64 rtt=0xffff_ffff_ffff_ffff;
+   sī m.rtt_ns% { rtt=m.rtt_ns%; } sī m.prev_rtt_ns% && m.prev_rtt_ns%<rtt { rtt=m.prev_rtt_ns%; }
+   n64 c=stp_math_min(stp_math_min(cap,RX_MOD_MAX_NS,),rtt/RX_MOD_RTT_DIV,);
+   sī c<RX_MOD_MIN_NS { #refer 0; }
+   #refer stp_math_min(stp_math_max(stp_math_mul(m.gap_ns%,RX_MOD_BATCH,),RX_MOD_MIN_NS,),c,);
+}
+// The hold for the wait that follows a pass: walks the endpoint's active peers
+// for their min RTT and the pacing quantum of those with active transfer work.
+prōcēdūra frame_rx_hold(@Linux_Frame_State state; n64 now; -> n64;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)state.pump.endpoint%; n64 cap=RX_MOD_MAX_NS;
+   @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.pump_active_head%;
+   dum p!=0 {
+      sī p.active% && p.connection%!=0 {
+         @Stp_Connection c=(@Stp_Connection)p.connection%;
+         sī c.initialized% && c.association.state%==3 {
+            rxm_path(state.rxm,c.cc.delay.min_rtt_ns%,);
+            sī stp_connection_active_work(c,) { cap=stp_math_min(cap,stp_connection_pace_quantum(c,),); }
+         }
+      }
+      p=(@Stp_Endpoint_Peer)p.pump_next_active%;
+   }
+   #refer rxm_hold_ns(state.rxm,now,cap,);
+}
 plexus Linux_Frame_State {
    Stp_Frame_Pump pump; Stp_Rx_Path rx; Stp_Raw_Ring tx; n64 write; n64 read;
    Stp_Udp_Packet packet; [9216]n8 receive; [65536]n8 tx_data;
    n64 scope; [16]n8 local_ip; Stp_Udp_Socket source; Stp_Netwatch watch;
+   Rx_Moderation rxm;
 }
 // Nonblocking, ONE entropy attempt. Readiness/failure is explicit; no EINTR loop
 // and no blocking getrandom on the application's frame thread.
@@ -116,14 +184,16 @@ prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
    sī loop.state%==0 || loop.error% { #refer 0; } @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; n64 count=0;
    // One clock read per datagram: the receive timestamp stp_udp_recv takes
    // serves as the next deadline check.
-   n64 now=stp_linux_now();
+   n64 now=stp_linux_now(); n64 got_any=0;
    dum count<packets && now<until {
       sī state.rx.count%>=state.rx.capacity% { #refer count; }
       s64 got=frame_scope_recv(state,loop.socket%,state.packet,); sī got<0 {
          sī got==-11 || got==-4 { #refer count; } sī got!=-90 { loop.error%=got; #refer count; } loop.dropped%+=1; now=stp_linux_now();
-      } nisī { now=state.packet.timestamp_ns%; sī stp_rx_path_ingest(state.rx,state.packet,)==0 { loop.dropped%+=1; } loop.receives%+=1; }
+      } nisī { now=state.packet.timestamp_ns%; sī stp_rx_path_ingest(state.rx,state.packet,)==0 { loop.dropped%+=1; } loop.receives%+=1; got_any+=1; }
       count+=1;
-   } #refer count;
+   }
+   rxm_drained(state.rxm,now,got_any,);
+   #refer count;
 }
 #vulgā prōcēdūra stp_linux_frame_epoch(@Stp_Linux_Frame loop; n64 until; n64 max_work; -> n64;)
 {
@@ -162,6 +232,9 @@ prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
    @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; @Stp_Endpoint e=(@Stp_Endpoint)state.pump.endpoint%;
    n64 due; n64 events; (due,events,)=stp_linux_frame_poll_state(loop,); n64 now=stp_linux_now();
    n64 wake=due; sī until<wake { wake=until; } sī wake<=now { #refer 0; }
+   // Receive moderation: a steady stream is drained in batches (ppoll ignores the
+   // socket for the hold; the wake fd and the deadlines still end it).
+   n64 hold=frame_rx_hold(state,now,); sī hold && (events&1) { sī now+hold<wake { wake=now+hold; } events&=~1; }
    // Linux pollfd {i32 fd,i16 events,i16 revents}; conditional POLLOUT comes
    // from the same advisory state used by multi-fd UI owners.
    []n64 fds=campō_adlocā<n64,>(2,); fds[0]%=((n64)loop.socket% & 0xffff_ffff) | (events<<32);
@@ -207,6 +280,9 @@ prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
    sī stp_atomic_swap(e.port%.wake.pending,0,) { #refer 0; }
    n64 due; n64 events; (due,events,)=stp_linux_frame_network_poll_state(loop,); n64 now=stp_linux_now();
    n64 wake=due; sī until<wake { wake=until; } sī wake<=now { #refer 0; }
+   // Receive moderation: a steady stream is drained in batches (ppoll ignores the
+   // socket for the hold; the wake fd and the deadlines still end it).
+   n64 hold=frame_rx_hold(state,now,); sī hold && (events&1) { sī now+hold<wake { wake=now+hold; } events&=~1; }
    []n64 fds=campō_adlocā<n64,>(2,); fds[0]%=((n64)loop.socket% & 0xFFFFFFFF) | (events<<32);
    fds[1]%=((n64)e.port%.wake.fd% & 0xFFFFFFFF) | ((n64)1<<32);
    []n64 ts=campō_adlocā<n64,>(2,); n64 timeout=wake-now; ts[0]%=timeout/1000000000; ts[1]%=timeout-ts[0]%*1000000000;

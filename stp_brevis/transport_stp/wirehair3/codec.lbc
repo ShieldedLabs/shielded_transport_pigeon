@@ -1,0 +1,883 @@
+#incorporātus ā "wh3.lbc"
+// Wirehair V3 public API: descriptor, encoder plan, encoder (and its
+// budgeted job), decoder (blocking, deferred and in-place). Mirrors
+// stp_rust/src/wirehair3.rs; see stp_brevis/WH3.md for the mapping.
+
+#vulgā prius WH3_DESCRIPTOR_BYTES = 32;
+#vulgā prius WH3_ENCODING_VERSION = 1;
+#vulgā prius WH3_PROFILE_K001 = 0x574856334B303031;
+#vulgā prius WH3_PROFILE_STANDARD_2026_12 = 0x574856334B303031;
+#vulgā prius WH3_PROFILE_PQ_2026_12 = 0x574856334B303031;
+#vulgā prius WH3_PQ_SEED = 0;
+#vulgā prius WH3_BLOCK_ALIGN = 64;
+#vulgā prius WH3_MAX_BLOCK_BYTES = 0x4000000;
+#vulgā prius WH3_DEFAULT_MAX_EXTRA_REPAIRS = 16;
+#vulgā prius WH3_MAX_EXTRA_REPAIRS = 1024;
+#vulgā prius WH3_PLAN_STEP_UNITS = 70000;
+#vulgā prius WH3_PLAN_SOLVE_MAX_MISSING = 32;
+// Bytes of block data one job step moves (Rust JOB_STEP_WORDS 64-byte words).
+#vulgā prius WH3_JOB_STEP_BYTES = 0x100000;
+
+// Errors (values of upstream WirehairV3Result; OUT_OF_MEMORY is this port's
+// "workspace too small").
+#vulgā prius WH3_OK = 0;
+#vulgā prius WH3_E_INVALID_INPUT = 2;
+#vulgā prius WH3_E_INVALID_SIZE = 3;
+#vulgā prius WH3_E_UNSUPPORTED_VERSION = 4;
+#vulgā prius WH3_E_UNSUPPORTED_PROFILE = 5;
+#vulgā prius WH3_E_BUFFER_TOO_SMALL = 7;
+#vulgā prius WH3_E_OUT_OF_MEMORY = 8;
+#vulgā prius WH3_E_POOL_FULL = 9;
+#vulgā prius WH3_E_DUPLICATE_CONFLICT = 10;
+#vulgā prius WH3_E_BAD_SEED = 11;
+#vulgā prius WH3_E_NOT_READY = 12;
+
+// DecodeStatus.
+#vulgā prius WH3_NEED_MORE = 0;
+#vulgā prius WH3_DECODED = 1;
+
+// JobPoll.
+#vulgā prius WH3_JOB_PENDING = 0;
+#vulgā prius WH3_JOB_READY = 1;
+#vulgā prius WH3_JOB_FAILED = 2;
+
+#vulgā plexus Wh3_Descriptor
+{
+    n64 profile; n64 message_bytes; n64 block_bytes; n64 seed; n64 block_count; n64 final_block_bytes;
+}
+
+// crate::wirehair::EncodeBudget: a step count, or unlimited.
+#vulgā plexus Wh3_Budget { n64 unlimited; n64 remaining; }
+
+#vulgā prōcēdūra wh3_budget_unlimited(@Wh3_Budget b;) { b.unlimited% = 1; b.remaining% = 0; }
+#vulgā prōcēdūra wh3_budget_steps(@Wh3_Budget b; n64 steps;) { b.unlimited% = 0; b.remaining% = steps; }
+#vulgā prōcēdūra wh3_budget_take(@Wh3_Budget b; -> n1;)
+{
+    sī b.unlimited% != 0 { #refer 1; }
+    sī b.remaining% == 0 { #refer 0; }
+    b.remaining% = b.remaining% - 1;
+    #refer 1;
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor
+
+#vulgā prōcēdūra wh3_descriptor_new(@Wh3_Descriptor d; n64 message_bytes; n64 block_bytes; n64 seed; -> n64;)
+{
+    sī block_bytes == 0 || (block_bytes ? WH3_BLOCK_ALIGN) != 0 || block_bytes > WH3_MAX_BLOCK_BYTES || message_bytes == 0 { #refer WH3_E_INVALID_SIZE; }
+    n64 k = (message_bytes + block_bytes - 1) / block_bytes;
+    sī k < WH3_MIN_BLOCKS || k > WH3_MAX_K { #refer WH3_E_INVALID_SIZE; }
+    n64 rem = message_bytes ? block_bytes;
+    d.profile% = WH3_PROFILE_K001;
+    d.message_bytes% = message_bytes;
+    d.block_bytes% = block_bytes;
+    d.seed% = seed & 0xFFFFFFFF;
+    d.block_count% = k;
+    d.final_block_bytes% = ictus_ēlige(rem != 0, rem, block_bytes);
+    #refer WH3_OK;
+}
+
+// pq_seed: WHV3K001 has no exceptions; every K uses seed 0.
+#vulgā prōcēdūra wh3_pq_seed(n64 k; -> n64;) { #refer WH3_PQ_SEED; }
+
+#vulgā prōcēdūra wh3_descriptor_new_pq(@Wh3_Descriptor d; n64 message_bytes; n64 block_bytes; -> n64;)
+{
+    n64 e = wh3_descriptor_new(d, message_bytes, block_bytes, 0,);
+    sī e != WH3_OK { #refer e; }
+    d.seed% = wh3_pq_seed(d.block_count%,);
+    #refer WH3_OK;
+}
+
+prōcēdūra wh3_put_le(@n8 p; n64 v; n64 bytes;)
+{
+    n64 i = 0;
+    dum i < bytes { (p + (@n8)i)% = (n8)(v >> (8 * i)); i += 1; }
+}
+
+prōcēdūra wh3_get_le(@n8 p; n64 bytes; -> n64;)
+{
+    n64 v = 0;
+    n64 i = 0;
+    dum i < bytes { v = v | ((n64)(p + (@n8)i)% << (8 * i)); i += 1; }
+    #refer v;
+}
+
+// Writes the 32-byte descriptor to out.
+#vulgā prōcēdūra wh3_descriptor_serialize(@Wh3_Descriptor d; @n8 out;)
+{
+    wh3_put_le(out, 0x33564857, 4,);   // "WHV3"
+    wh3_put_le(out + (@n8)4, WH3_ENCODING_VERSION, 4,);
+    wh3_put_le(out + (@n8)8, d.profile%, 8,);
+    wh3_put_le(out + (@n8)16, d.message_bytes%, 8,);
+    wh3_put_le(out + (@n8)24, d.block_bytes%, 4,);
+    wh3_put_le(out + (@n8)28, d.seed%, 4,);
+}
+
+// Descriptor::validate (upstream check order).
+#vulgā prōcēdūra wh3_descriptor_validate(@n8 bytes; n64 len; @Wh3_Descriptor d; -> n64;)
+{
+    sī len < WH3_DESCRIPTOR_BYTES { #refer WH3_E_INVALID_INPUT; }
+    sī wh3_get_le(bytes, 4,) != 0x33564857 { #refer WH3_E_INVALID_INPUT; }
+    sī wh3_get_le(bytes + (@n8)4, 4,) != WH3_ENCODING_VERSION { #refer WH3_E_UNSUPPORTED_VERSION; }
+    sī wh3_get_le(bytes + (@n8)8, 8,) != WH3_PROFILE_K001 { #refer WH3_E_UNSUPPORTED_PROFILE; }
+    #refer wh3_descriptor_new(d, wh3_get_le(bytes + (@n8)16, 8,), wh3_get_le(bytes + (@n8)24, 4,), wh3_get_le(bytes + (@n8)28, 4,),);
+}
+
+#vulgā prōcēdūra wh3_descriptor_packet_bytes(@Wh3_Descriptor d; n64 id; -> n64;)
+{
+    sī ((id + 1) & 0xFFFFFFFF) == d.block_count% { #refer d.final_block_bytes%; }
+    #refer d.block_bytes%;
+}
+
+#vulgā prōcēdūra wh3_descriptor_intermediate_count(@Wh3_Descriptor d; -> n64;)
+{
+    @Wh3_Params pm = campō_adlocā<Wh3_Params,>(1,).i;
+    sī wh3_get_pc_params(d.block_count%, pm,) == 0 { #refer 0; }
+    #refer pm.n%;
+}
+
+// ---------------------------------------------------------------------------
+// Graph and encoder plan
+
+#vulgā plexus Wh3_Graph { Wh3_Params pm; Wh3_Keys keys; Wh3_Precode pre; }
+
+prius WH3_PLAN_BUILDING = 0;
+prius WH3_PLAN_READY = 1;
+prius WH3_PLAN_FAILED = 2;
+
+#vulgā plexus Wh3_EncoderPlan
+{
+    Wh3_Descriptor desc;
+    Wh3_Graph g;
+    Wh3_Tape tape;
+    @SitulaMemoriae a;
+    n64 state; n64 err;
+    // build state
+    n64 stage;
+    Wh3_PrecodeJob pj;
+    @Wh3_Solve sv;
+    []n32 ids;
+    n64 h0;
+}
+
+prōcēdūra wh3_arena(@n8 ws; n64 bytes; -> @SitulaMemoriae;)
+{
+    #refer situla_memoriae_spatiō_creā([]n8.{ .i = ws; .m = bytes; },);
+}
+
+// Starts building a plan in workspace ws (the plan keeps using it).
+#vulgā prōcēdūra wh3_plan_begin(@Wh3_EncoderPlan p; @Wh3_Descriptor desc; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    memoriam_statue<n8,>([]n8.{ .i = (@n8)p; .m = quot_octētī(Wh3_EncoderPlan); }, 0,);
+    memoriam_duplicā<n8,>([]n8.{ .i = (@n8)p.desc; .m = quot_octētī(Wh3_Descriptor); }, []n8.{ .i = (@n8)desc; .m = quot_octētī(Wh3_Descriptor); },);
+    sī wh3_get_pc_params(desc.block_count%, p.g.pm,) == 0 { p.state% = WH3_PLAN_FAILED; p.err% = WH3_E_INVALID_SIZE; #refer p.err%; }
+    wh3_derive_keys(desc.profile%, desc.seed%, desc.block_count%, p.g.keys,);
+    sī ws_bytes < 4096 { p.state% = WH3_PLAN_FAILED; p.err% = WH3_E_OUT_OF_MEMORY; #refer p.err%; }
+    p.a% = wh3_arena(ws, ws_bytes,);
+    wh3_precode_job_init(p.pj, p.g.pm, p.g.keys, p.a%,);
+    p.state% = WH3_PLAN_BUILDING;
+    p.stage% = 0;
+    #refer WH3_OK;
+}
+
+prōcēdūra wh3_plan_fail(@Wh3_EncoderPlan p; n64 err; -> n64;)
+{
+    p.state% = WH3_PLAN_FAILED; p.err% = err;
+    #refer WH3_PLAN_FAILED;
+}
+
+// Moves the finished tape down to the scratch start and drops the scratch.
+prōcēdūra wh3_plan_compact(@Wh3_EncoderPlan p; -> n1;)
+{
+    @Wh3_Tape t = p.tape;
+    n64 len = t.len%;
+    situla_memoriae_spatiō_restore_height(p.a%, p.h0%,);
+    []n32 nw; n64 ok;
+    (nw, ok,) = situlā_adlocāre_tentā_nōn_statūtam<n32,>(p.a%, len + 1,);
+    sī ok == 0 { #refer 0; }
+    []n32 ow = t.w%;
+    n64 i = 0;
+    sī (n64)nw.i != (n64)ow.i { dum i < len { nw[i]% = ow[i]%; i += 1; } }
+    t.w% = nw[0:len];
+    t.a% = p.a%;
+    #refer 1;
+}
+
+// One bounded step of plan building; returns the plan state.
+#vulgā prōcēdūra wh3_plan_step(@Wh3_EncoderPlan p; @s64 budget; -> n64;)
+{
+    dum p.state% == WH3_PLAN_BUILDING {
+        sī p.stage% == 0 {
+            n1 done; n1 ok;
+            (done, ok,) = wh3_precode_job_step(p.pj, p.g.pre, budget,);
+            sī done {
+                sī ok == 0 { #refer wh3_plan_fail(p, ictus_ēlige(p.pj.oom% != 0, WH3_E_OUT_OF_MEMORY, WH3_E_BAD_SEED),); }
+                n64 k = p.desc.block_count%;
+                n1 ok2;
+                @Wh3_Solve sv; []Wh3_Solve svs;
+                (svs, ok2,) = wh3_alloc<Wh3_Solve,>(p.a%, 1,);
+                sī ok2 == 0 { #refer wh3_plan_fail(p, WH3_E_OUT_OF_MEMORY,); }
+                p.sv% = svs.i;
+                (p.ids%, ok2,) = wh3_alloc<n32,>(p.a%, k,);
+                sī ok2 == 0 { #refer wh3_plan_fail(p, WH3_E_OUT_OF_MEMORY,); }
+                n64 i = 0;
+                dum i < k { p.ids%[i]% = (n32)i; i += 1; }
+                p.h0% = situla_memoriae_spatiō_save_height(p.a%,);
+                wh3_solve_init(p.sv%, p.g.pm, p.g.keys, p.g.pre, p.a%, p.ids%,);
+                p.stage% = 1;
+            }
+        } nisī {
+            n64 r = wh3_solve_step(p.sv%, budget,);
+            sī r == WH3_SOLVE_OK {
+                memoriam_duplicā<n8,>([]n8.{ .i = (@n8)p.tape; .m = quot_octētī(Wh3_Tape); }, []n8.{ .i = (@n8)p.sv%.tape; .m = quot_octētī(Wh3_Tape); },);
+                sī wh3_plan_compact(p,) == 0 { #refer wh3_plan_fail(p, WH3_E_OUT_OF_MEMORY,); }
+                p.sv% = (@Wh3_Solve)0;
+                p.state% = WH3_PLAN_READY;
+                p.err% = WH3_OK;
+                #refer WH3_PLAN_READY;
+            }
+            sī r == WH3_SOLVE_OOM { #refer wh3_plan_fail(p, WH3_E_OUT_OF_MEMORY,); }
+            sī r != WH3_SOLVE_MORE { #refer wh3_plan_fail(p, WH3_E_BAD_SEED,); }
+        }
+        sī budget% <= 0 { #dēsine; }
+    }
+    #refer p.state%;
+}
+
+// EncoderPlan::new: builds the whole plan. Returns the error.
+#vulgā prōcēdūra wh3_plan_new(@Wh3_EncoderPlan p; @Wh3_Descriptor desc; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    n64 e = wh3_plan_begin(p, desc, ws, ws_bytes,);
+    sī e != WH3_OK { #refer e; }
+    []s64 budget = campō_adlocā<s64,>(1,);
+    dum p.state% == WH3_PLAN_BUILDING { budget[0]% = 0x7FFFFFFFFFFFFFFF; wh3_plan_step(p, budget.i,); }
+    #refer p.err%;
+}
+
+// ---------------------------------------------------------------------------
+// Encoder (and EncoderJob: an encoder whose setup runs in budgeted steps)
+
+#vulgā plexus Wh3_Encoder
+{
+    Wh3_Descriptor desc;
+    @Wh3_EncoderPlan plan;     // own_plan or a borrowed plan
+    Wh3_EncoderPlan own_plan;
+    @SitulaMemoriae a;         // data arena (own plan's arena when it has one)
+    @n8 msg;
+    @n8 last;                  // zero-padded final block
+    @n8 d;                     // n intermediate blocks
+    Wh3_Slots slots;
+    n64 stage; n64 pos; n64 h_temps;
+    n64 state; n64 err;
+}
+
+prōcēdūra wh3_enc_reset(@Wh3_Encoder e; @Wh3_Descriptor desc; @n8 msg; n64 len; -> n64;)
+{
+    memoriam_statue<n8,>([]n8.{ .i = (@n8)e; .m = quot_octētī(Wh3_Encoder); }, 0,);
+    memoriam_duplicā<n8,>([]n8.{ .i = (@n8)e.desc; .m = quot_octētī(Wh3_Descriptor); }, []n8.{ .i = (@n8)desc; .m = quot_octētī(Wh3_Descriptor); },);
+    e.msg% = msg;
+    e.state% = WH3_JOB_PENDING;
+    sī len != desc.message_bytes% { e.state% = WH3_JOB_FAILED; e.err% = WH3_E_INVALID_SIZE; #refer e.err%; }
+    #refer WH3_OK;
+}
+
+// EncoderJob::new: a job that builds its own plan (in ws) first.
+#vulgā prōcēdūra wh3_encoder_job_new(@Wh3_Encoder e; @Wh3_Descriptor desc; @n8 msg; n64 len; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    n64 r = wh3_enc_reset(e, desc, msg, len,);
+    sī r != WH3_OK { #refer r; }
+    r = wh3_plan_begin(e.own_plan, desc, ws, ws_bytes,);
+    sī r != WH3_OK { e.state% = WH3_JOB_FAILED; e.err% = r; #refer r; }
+    e.plan% = e.own_plan;
+    e.a% = e.own_plan.a%;
+    e.stage% = 0;
+    #refer WH3_OK;
+}
+
+// EncoderJob::with_plan / Encoder::with_pq_plan setup: plan must be ready
+// and match desc's profile, K and seed (block size and length may differ).
+#vulgā prōcēdūra wh3_encoder_job_with_pq_plan(@Wh3_Encoder e; @Wh3_EncoderPlan plan; @Wh3_Descriptor desc; @n8 msg; n64 len; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    n64 r = wh3_enc_reset(e, desc, msg, len,);
+    sī r != WH3_OK { #refer r; }
+    sī plan.state% != WH3_PLAN_READY || plan.desc.profile% != desc.profile% || plan.desc.block_count% != desc.block_count% || plan.desc.seed% != desc.seed% {
+        e.state% = WH3_JOB_FAILED; e.err% = WH3_E_INVALID_INPUT; #refer e.err%;
+    }
+    sī ws_bytes < 4096 { e.state% = WH3_JOB_FAILED; e.err% = WH3_E_OUT_OF_MEMORY; #refer e.err%; }
+    e.plan% = plan;
+    e.a% = wh3_arena(ws, ws_bytes,);
+    e.stage% = 1;
+    #refer WH3_OK;
+}
+
+#vulgā prōcēdūra wh3_encoder_job_with_plan(@Wh3_Encoder e; @Wh3_EncoderPlan plan; @n8 msg; n64 len; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    #refer wh3_encoder_job_with_pq_plan(e, plan, plan.desc, msg, len, ws, ws_bytes,);
+}
+
+prōcēdūra wh3_enc_fail(@Wh3_Encoder e; n64 err; -> n64;)
+{
+    e.state% = WH3_JOB_FAILED; e.err% = err;
+    #refer WH3_JOB_FAILED;
+}
+
+// Blocks moved per data step.
+prōcēdūra wh3_ops_per_step(n64 sb; -> n64;)
+{
+    n64 o = WH3_JOB_STEP_BYTES / sb;
+    sī o < 1 { o = 1; }
+    #refer o;
+}
+
+prōcēdūra wh3_enc_step(@Wh3_Encoder e;)
+{
+    @Wh3_EncoderPlan p = e.plan%;
+    sī e.stage% == 0 {
+        []s64 budget = campō_adlocā<s64,>(1,);
+        budget[0]% = WH3_PLAN_STEP_UNITS;
+        n64 st = wh3_plan_step(p, budget.i,);
+        sī st == WH3_PLAN_FAILED { wh3_enc_fail(e, p.err%,); #refer; }
+        sī st == WH3_PLAN_READY { e.stage% = 1; }
+        #refer;
+    }
+    n64 sb = e.desc.block_bytes%;
+    n64 k = e.desc.block_count%;
+    n64 n = p.g.pm.n%;
+    sī e.stage% == 1 {
+        // Output storage, the padded final block and the input row table.
+        []n8 dd; n1 ok;
+        (dd, ok,) = wh3_alloc<n8,>(e.a%, n * sb,);
+        sī ok == 0 { wh3_enc_fail(e, WH3_E_OUT_OF_MEMORY,); #refer; }
+        e.d% = dd.i;
+        []n8 lb;
+        (lb, ok,) = wh3_alloc<n8,>(e.a%, sb,);
+        sī ok == 0 { wh3_enc_fail(e, WH3_E_OUT_OF_MEMORY,); #refer; }
+        e.last% = lb.i;
+        wh3_copy(lb.i, e.msg% + (@n8)((k - 1) * sb), e.desc.final_block_bytes%,);
+        e.h_temps% = situla_memoriae_spatiō_save_height(e.a%,);
+        []n64 rp;
+        (rp, ok,) = wh3_alloc<n64,>(e.a%, k,);
+        sī ok == 0 { wh3_enc_fail(e, WH3_E_OUT_OF_MEMORY,); #refer; }
+        n64 i = 0;
+        dum i < k { rp[i]% = (n64)(e.msg% + (@n8)(i * sb)); i += 1; }
+        rp[k - 1]% = (n64)e.last%;
+        []n8 tmp;
+        (tmp, ok,) = wh3_alloc_raw<n8,>(e.a%, p.tape.ntemp% * sb + 64,);
+        sī ok == 0 { wh3_enc_fail(e, WH3_E_OUT_OF_MEMORY,); #refer; }
+        @Wh3_Slots s = e.slots;
+        s.d% = e.d%; s.temps% = tmp.i; s.sb% = sb; s.n% = n; s.nrows% = k; s.row_ptr% = rp;
+        e.pos% = 0;
+        e.stage% = 2;
+        #refer;
+    }
+    sī e.stage% == 2 {
+        e.pos% = wh3_tape_exec(p.tape, e.slots, e.pos%, wh3_ops_per_step(sb,),);
+        sī e.pos% >= p.tape.len% {
+            situla_memoriae_spatiō_restore_height(e.a%, e.h_temps%,);
+            e.stage% = 3;
+            e.state% = WH3_JOB_READY;
+        }
+    }
+}
+
+// EncoderJob::run: steps while the budget allows; returns the JobPoll.
+#vulgā prōcēdūra wh3_encoder_job_run(@Wh3_Encoder e; @Wh3_Budget budget; -> n64;)
+{
+    dum e.state% == WH3_JOB_PENDING && wh3_budget_take(budget,) { wh3_enc_step(e,); }
+    #refer e.state%;
+}
+
+// EncoderJob::into_encoder: the job is the encoder once READY.
+#vulgā prōcēdūra wh3_encoder_job_ready(@Wh3_Encoder e; -> n1;) { #refer e.state% == WH3_JOB_READY; }
+
+prōcēdūra wh3_enc_finish(@Wh3_Encoder e; -> n64;)
+{
+    @Wh3_Budget b = campō_adlocā<Wh3_Budget,>(1,).i;
+    wh3_budget_unlimited(b,);
+    sī wh3_encoder_job_run(e, b,) == WH3_JOB_READY { #refer WH3_OK; }
+    #refer e.err%;
+}
+
+// Encoder::new: builds the plan (in ws) and solves for the intermediate blocks.
+#vulgā prōcēdūra wh3_encoder_new(@Wh3_Encoder e; @Wh3_Descriptor desc; @n8 msg; n64 len; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    n64 r = wh3_encoder_job_new(e, desc, msg, len, ws, ws_bytes,);
+    sī r != WH3_OK { #refer r; }
+    #refer wh3_enc_finish(e,);
+}
+
+// Encoder::with_plan.
+#vulgā prōcēdūra wh3_encoder_with_plan(@Wh3_Encoder e; @Wh3_EncoderPlan plan; @n8 msg; n64 len; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    n64 r = wh3_encoder_job_with_plan(e, plan, msg, len, ws, ws_bytes,);
+    sī r != WH3_OK { #refer r; }
+    #refer wh3_enc_finish(e,);
+}
+
+// Encoder::with_pq_plan.
+#vulgā prōcēdūra wh3_encoder_with_pq_plan(@Wh3_Encoder e; @Wh3_EncoderPlan plan; @Wh3_Descriptor desc; @n8 msg; n64 len; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    n64 r = wh3_encoder_job_with_pq_plan(e, plan, desc, msg, len, ws, ws_bytes,);
+    sī r != WH3_OK { #refer r; }
+    #refer wh3_enc_finish(e,);
+}
+
+// XOR of D over the support of id into out[0..sb].
+prōcēdūra wh3_emit_from_d(@Wh3_Params pm; @Wh3_Keys keys; @n8 d; n64 sb; n64 id; @n8 out; -> n64;)
+{
+    []n32 cols = campō_adlocā<n32,>(6,);
+    n64 deg; n1 ok;
+    (deg, ok,) = wh3_sample_support(pm, keys, id, cols, 0,);
+    sī ok == 0 { #refer WH3_E_BAD_SEED; }
+    wh3_copy(out, d + (@n8)((n64)cols[0]% * sb), sb,);
+    n64 i = 1;
+    dum i < deg { wh3_xor_into(out, d + (@n8)((n64)cols[i]% * sb), sb,); i += 1; }
+    #refer WH3_OK;
+}
+
+// Encoder::emit_packet_into: returns (bytes written, error).
+#vulgā prōcēdūra wh3_encoder_emit_packet_into(@Wh3_Encoder e; n64 id; @n8 out; n64 cap; -> n64; n64;)
+{
+    sī e.state% != WH3_JOB_READY { #refer (0, WH3_E_NOT_READY,); }
+    id = id & 0xFFFFFFFF;
+    n64 sb = e.desc.block_bytes%;
+    n64 len = wh3_descriptor_packet_bytes(e.desc, id,);
+    sī cap < len { #refer (0, WH3_E_BUFFER_TOO_SMALL,); }
+    sī id < e.desc.block_count% {
+        wh3_copy(out, e.msg% + (@n8)(id * sb), len,);
+        #refer (len, WH3_OK,);
+    }
+    @Wh3_EncoderPlan p = e.plan%;
+    n64 r = wh3_emit_from_d(p.g.pm, p.g.keys, e.d%, sb, id, out,);
+    sī r != WH3_OK { #refer (0, r,); }
+    #refer (sb, WH3_OK,);
+}
+
+#vulgā prōcēdūra wh3_encoder_emit_repair_into(@Wh3_Encoder e; n64 id; @n8 out; n64 cap; -> n64; n64;)
+{
+    sī (id & 0xFFFFFFFF) < e.desc.block_count% { #refer (0, WH3_E_INVALID_INPUT,); }
+    n64 l; n64 r;
+    (l, r,) = wh3_encoder_emit_packet_into(e, id, out, cap,);
+    #refer (l, r,);
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+
+prius WH3_DJ_IDLE = 0;
+prius WH3_DJ_SOLVE = 1;
+prius WH3_DJ_EXEC = 2;
+prius WH3_DJ_EMIT = 3;
+
+#vulgā plexus Wh3_Decoder
+{
+    Wh3_Descriptor desc;
+    Wh3_Graph g;
+    Wh3_PrecodeJob pj;
+    n64 pre_state;            // 0 building, 1 ready
+    @SitulaMemoriae a;
+    n64 cap; n64 sb; n64 n;
+    []n32 ids; n64 nids;
+    []n8 row_ext;             // row i lives in the in-place message
+    @n8 slots;                // cap blocks
+    @n8 d;                    // n blocks (the solution)
+    @n8 scratch;              // 2 blocks
+    []n32 htab; n64 hmask;    // id -> index + 1
+    n1 decoded; n1 in_place; n64 tried;
+    // solve job
+    n64 job; n64 job_rows; n64 h_job; n64 pos; n64 emit_i;
+    Wh3_Solve sv;
+    Wh3_Slots xs;
+    @n8 msg;                  // in-place message
+}
+
+// Bytes of workspace a decoder needs (generous bound; see WH3.md).
+#vulgā prōcēdūra wh3_decoder_workspace_bytes(@Wh3_Descriptor desc; n64 extra; -> n64;)
+{
+    @Wh3_Params pm = campō_adlocā<Wh3_Params,>(1,).i;
+    sī wh3_get_pc_params(desc.block_count%, pm,) == 0 { #refer 0; }
+    sī extra == 0 { extra = WH3_DEFAULT_MAX_EXTRA_REPAIRS; }
+    n64 cap = desc.block_count% + extra;
+    n64 sb = desc.block_bytes%;
+    n64 blocks = (cap + pm.n% + 2) * sb + 8 * cap * 2 + 16 * cap;
+    #refer blocks + wh3_solve_scratch_bytes(pm, cap,) + wh3_graph_bytes(pm,) + wh3_tape_temp_bytes(pm, cap, sb,) + 65536;
+}
+
+prōcēdūra wh3_dec_lookup(@Wh3_Decoder dc; n64 id; -> n64;)
+{
+    n64 hmask = dc.hmask%;
+    n64 slot = ((id * 0x9E3779B1) >> 7) & hmask;
+    dum 1 {
+        n64 v = dc.htab%[slot]%;
+        sī v == 0 { #refer WH3_SENTINEL; }
+        sī (n64)dc.ids%[v - 1]% == id { #refer v - 1; }
+        slot = (slot + 1) & hmask;
+    }
+    #refer WH3_SENTINEL;
+}
+
+prōcēdūra wh3_dec_hash_add(@Wh3_Decoder dc; n64 id; n64 idx;)
+{
+    n64 hmask = dc.hmask%;
+    n64 slot = ((id * 0x9E3779B1) >> 7) & hmask;
+    dum dc.htab%[slot]% != 0 { slot = (slot + 1) & hmask; }
+    dc.htab%[slot]% = (n32)(idx + 1);
+}
+
+// Decoder::new_deferred: the precode graph is built by the solve job.
+#vulgā prōcēdūra wh3_decoder_new_deferred(@Wh3_Decoder dc; @Wh3_Descriptor desc; n64 extra; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    memoriam_statue<n8,>([]n8.{ .i = (@n8)dc; .m = quot_octētī(Wh3_Decoder); }, 0,);
+    memoriam_duplicā<n8,>([]n8.{ .i = (@n8)dc.desc; .m = quot_octētī(Wh3_Descriptor); }, []n8.{ .i = (@n8)desc; .m = quot_octētī(Wh3_Descriptor); },);
+    sī extra > WH3_MAX_EXTRA_REPAIRS { #refer WH3_E_INVALID_INPUT; }
+    sī extra == 0 { extra = WH3_DEFAULT_MAX_EXTRA_REPAIRS; }
+    sī wh3_get_pc_params(desc.block_count%, dc.g.pm,) == 0 { #refer WH3_E_INVALID_SIZE; }
+    wh3_derive_keys(desc.profile%, desc.seed%, desc.block_count%, dc.g.keys,);
+    sī ws_bytes < 4096 { #refer WH3_E_OUT_OF_MEMORY; }
+    dc.a% = wh3_arena(ws, ws_bytes,);
+    n64 k = desc.block_count%;
+    n64 sb = desc.block_bytes%;
+    n64 n = dc.g.pm.n%;
+    dc.cap% = k + extra; dc.sb% = sb; dc.n% = n;
+    n1 ok;
+    (dc.ids%, ok,) = wh3_alloc_raw<n32,>(dc.a%, dc.cap%,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    (dc.row_ext%, ok,) = wh3_alloc<n8,>(dc.a%, dc.cap%,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    n64 hs = 16;
+    dum hs < 2 * dc.cap% { hs = hs * 2; }
+    (dc.htab%, ok,) = wh3_alloc<n32,>(dc.a%, hs,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    dc.hmask% = hs - 1;
+    []n8 b;
+    (b, ok,) = wh3_alloc_raw<n8,>(dc.a%, dc.cap% * sb,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    dc.slots% = b.i;
+    (b, ok,) = wh3_alloc_raw<n8,>(dc.a%, n * sb,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    dc.d% = b.i;
+    (b, ok,) = wh3_alloc_raw<n8,>(dc.a%, 2 * sb,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    dc.scratch% = b.i;
+    wh3_precode_job_init(dc.pj, dc.g.pm, dc.g.keys, dc.a%,);
+    dc.pre_state% = 0;
+    #refer WH3_OK;
+}
+
+// Decoder::new: builds the precode graph now.
+#vulgā prōcēdūra wh3_decoder_new(@Wh3_Decoder dc; @Wh3_Descriptor desc; n64 extra; @n8 ws; n64 ws_bytes; -> n64;)
+{
+    n64 r = wh3_decoder_new_deferred(dc, desc, extra, ws, ws_bytes,);
+    sī r != WH3_OK { #refer r; }
+    []s64 budget = campō_adlocā<s64,>(1,);
+    dum dc.pre_state% == 0 {
+        budget[0]% = 0x7FFFFFFFFFFFFFFF;
+        n1 done; n1 ok;
+        (done, ok,) = wh3_precode_job_step(dc.pj, dc.g.pre, budget.i,);
+        sī done {
+            sī ok == 0 { #refer ictus_ēlige(dc.pj.oom% != 0, WH3_E_OUT_OF_MEMORY, WH3_E_BAD_SEED); }
+            dc.pre_state% = 1;
+        }
+    }
+    #refer WH3_OK;
+}
+
+#vulgā prōcēdūra wh3_decoder_status(@Wh3_Decoder dc; -> n64;) { #refer ictus_ēlige(dc.decoded% != 0, WH3_DECODED, WH3_NEED_MORE); }
+#vulgā prōcēdūra wh3_decoder_received(@Wh3_Decoder dc; -> n64;) { #refer dc.nids%; }
+#vulgā prōcēdūra wh3_decoder_is_decoded(@Wh3_Decoder dc; -> n1;) { #refer dc.decoded%; }
+
+// Block id of the decoded message into out (packet_bytes(id) bytes).
+prōcēdūra wh3_dec_block(@Wh3_Decoder dc; n64 id; @n8 out; -> n64;)
+{
+    n64 len = wh3_descriptor_packet_bytes(dc.desc, id,);
+    n64 idx = wh3_dec_lookup(dc, id,);
+    sī idx != WH3_SENTINEL {
+        sī dc.row_ext%[idx]% != 0 { wh3_copy(out, dc.msg% + (@n8)(id * dc.sb%), len,); }
+        nisī { wh3_copy(out, dc.slots% + (@n8)(idx * dc.sb%), len,); }
+        #refer WH3_OK;
+    }
+    @n8 tmp = dc.scratch%;
+    n64 r = wh3_emit_from_d(dc.g.pm, dc.g.keys, dc.d%, dc.sb%, id, tmp,);
+    sī r != WH3_OK { #refer r; }
+    wh3_copy(out, tmp, len,);
+    #refer WH3_OK;
+}
+
+// insert: returns (changed, error).
+prōcēdūra wh3_dec_insert(@Wh3_Decoder dc; n64 id; @n8 data; n64 len; -> n1; n64;)
+{
+    id = id & 0xFFFFFFFF;
+    n64 want = wh3_descriptor_packet_bytes(dc.desc, id,);
+    sī len != want { #refer (0, WH3_E_INVALID_SIZE,); }
+    n64 k = dc.desc.block_count%;
+    sī dc.decoded% {
+        sī id < k {
+            @n8 tmp = dc.scratch% + (@n8)dc.sb%;
+            sī dc.in_place% { wh3_copy(tmp, dc.msg% + (@n8)(id * dc.sb%), len,); }
+            nisī {
+                n64 r = wh3_dec_block(dc, id, tmp,);
+                sī r != WH3_OK { #refer (0, r,); }
+            }
+            sī memoriane_eadem<n8,>([]n8.{ .i = tmp; .m = len; }, []n8.{ .i = data; .m = len; },) { #refer (0, WH3_OK,); }
+            #refer (0, WH3_E_DUPLICATE_CONFLICT,);
+        }
+        #refer (0, WH3_OK,);
+    }
+    n64 idx = wh3_dec_lookup(dc, id,);
+    sī idx != WH3_SENTINEL {
+        sī dc.row_ext%[idx]% != 0 { #refer (0, WH3_OK,); }
+        sī memoriane_eadem<n8,>([]n8.{ .i = dc.slots% + (@n8)(idx * dc.sb%); .m = len; }, []n8.{ .i = data; .m = len; },) { #refer (0, WH3_OK,); }
+        #refer (0, WH3_E_DUPLICATE_CONFLICT,);
+    }
+    sī dc.nids% >= dc.cap% { #refer (0, WH3_E_POOL_FULL,); }
+    n64 i = dc.nids%;
+    @n8 slot = dc.slots% + (@n8)(i * dc.sb%);
+    wh3_copy(slot, data, len,);
+    sī len < dc.sb% { wh3_zero(slot + (@n8)len, dc.sb% - len,); }
+    dc.ids%[i]% = (n32)id;
+    dc.row_ext%[i]% = 0;
+    wh3_dec_hash_add(dc, id, i,);
+    dc.nids% = i + 1;
+    #refer (1, WH3_OK,);
+}
+
+#vulgā prōcēdūra wh3_decoder_solve_pending(@Wh3_Decoder dc; -> n1;)
+{
+    sī dc.decoded% { #refer 0; }
+    #refer dc.pre_state% == 0 || dc.job% != WH3_DJ_IDLE || (dc.nids% >= dc.desc.block_count% && dc.nids% > dc.tried%);
+}
+
+// The solve uses no plan: same results as the planned Rust path.
+#vulgā prōcēdūra wh3_decoder_solve_pending_with_plan(@Wh3_Decoder dc; -> n1;) { #refer wh3_decoder_solve_pending(dc,); }
+
+prōcēdūra wh3_dec_abort_job(@Wh3_Decoder dc;)
+{
+    situla_memoriae_spatiō_restore_height(dc.a%, dc.h_job%,);
+    dc.job% = WH3_DJ_IDLE;
+}
+
+// One step of the solve job; returns an error (OK while running).
+prōcēdūra wh3_dec_step(@Wh3_Decoder dc; -> n64;)
+{
+    n64 sb = dc.sb%;
+    n64 k = dc.desc.block_count%;
+    sī dc.pre_state% == 0 {
+        []s64 budget = campō_adlocā<s64,>(1,);
+        budget[0]% = WH3_PLAN_STEP_UNITS;
+        n1 done; n1 ok;
+        (done, ok,) = wh3_precode_job_step(dc.pj, dc.g.pre, budget.i,);
+        sī done {
+            sī ok == 0 { #refer ictus_ēlige(dc.pj.oom% != 0, WH3_E_OUT_OF_MEMORY, WH3_E_BAD_SEED); }
+            dc.pre_state% = 1;
+        }
+        #refer WH3_OK;
+    }
+    sī dc.job% == WH3_DJ_IDLE {
+        dc.job_rows% = dc.nids%;
+        dc.h_job% = situla_memoriae_spatiō_save_height(dc.a%,);
+        wh3_solve_init(dc.sv, dc.g.pm, dc.g.keys, dc.g.pre, dc.a%, dc.ids%[0:dc.job_rows%],);
+        dc.job% = WH3_DJ_SOLVE;
+        #refer WH3_OK;
+    }
+    sī dc.job% == WH3_DJ_SOLVE {
+        []s64 budget = campō_adlocā<s64,>(1,);
+        budget[0]% = WH3_PLAN_STEP_UNITS;
+        n64 r = wh3_solve_step(dc.sv, budget.i,);
+        sī r == WH3_SOLVE_MORE { #refer WH3_OK; }
+        sī r == WH3_SOLVE_RANK || r == WH3_SOLVE_TOO_MANY {
+            dc.tried% = dc.job_rows%;
+            wh3_dec_abort_job(dc,);
+            #refer WH3_OK;
+        }
+        sī r != WH3_SOLVE_OK {
+            wh3_dec_abort_job(dc,);
+            #refer ictus_ēlige(r == WH3_SOLVE_OOM, WH3_E_OUT_OF_MEMORY, WH3_E_BAD_SEED);
+        }
+        // Data: input row pointers and temporaries.
+        n64 rows = dc.job_rows%;
+        []n64 rp; n1 ok;
+        (rp, ok,) = wh3_alloc_raw<n64,>(dc.a%, rows,);
+        sī ok == 0 { wh3_dec_abort_job(dc,); #refer WH3_E_OUT_OF_MEMORY; }
+        []n8 tmp;
+        (tmp, ok,) = wh3_alloc_raw<n8,>(dc.a%, dc.sv.tape.ntemp% * sb + 64,);
+        sī ok == 0 { wh3_dec_abort_job(dc,); #refer WH3_E_OUT_OF_MEMORY; }
+        []n8 lastb;
+        (lastb, ok,) = wh3_alloc<n8,>(dc.a%, sb,);
+        sī ok == 0 { wh3_dec_abort_job(dc,); #refer WH3_E_OUT_OF_MEMORY; }
+        n64 i = 0;
+        dum i < rows {
+            n64 id = dc.ids%[i]%;
+            sī dc.row_ext%[i]% != 0 {
+                sī id == k - 1 && dc.desc.final_block_bytes% < sb {
+                    wh3_copy(lastb.i, dc.msg% + (@n8)(id * sb), dc.desc.final_block_bytes%,);
+                    rp[i]% = (n64)lastb.i;
+                } nisī { rp[i]% = (n64)(dc.msg% + (@n8)(id * sb)); }
+            } nisī { rp[i]% = (n64)(dc.slots% + (@n8)(i * sb)); }
+            i += 1;
+        }
+        @Wh3_Slots s = dc.xs;
+        s.d% = dc.d%; s.temps% = tmp.i; s.sb% = sb; s.n% = dc.n%; s.nrows% = rows; s.row_ptr% = rp;
+        dc.pos% = 0;
+        dc.job% = WH3_DJ_EXEC;
+        #refer WH3_OK;
+    }
+    sī dc.job% == WH3_DJ_EXEC {
+        dc.pos% = wh3_tape_exec(dc.sv.tape, dc.xs, dc.pos%, wh3_ops_per_step(sb,),);
+        sī dc.pos% >= dc.sv.tape.len% { dc.job% = WH3_DJ_EMIT; dc.emit_i% = 0; }
+        #refer WH3_OK;
+    }
+    // EMIT: in place, every systematic block not living in the message goes home.
+    sī dc.in_place% {
+        n64 per = wh3_ops_per_step(sb,);
+        n64 cnt = 0;
+        dum dc.emit_i% < k && cnt < per {
+            n64 id = dc.emit_i%;
+            n64 len = wh3_descriptor_packet_bytes(dc.desc, id,);
+            n64 idx = wh3_dec_lookup(dc, id,);
+            @n8 home = dc.msg% + (@n8)(id * sb);
+            sī idx == WH3_SENTINEL {
+                n64 r = wh3_emit_from_d(dc.g.pm, dc.g.keys, dc.d%, sb, id, dc.scratch%,);
+                sī r != WH3_OK { wh3_dec_abort_job(dc,); #refer r; }
+                wh3_copy(home, dc.scratch%, len,);
+                cnt += 1;
+            } aliter sī dc.row_ext%[idx]% == 0 {
+                wh3_copy(home, dc.slots% + (@n8)(idx * sb), len,);
+                cnt += 1;
+            }
+            dc.emit_i% = id + 1;
+        }
+        sī dc.emit_i% < k { #refer WH3_OK; }
+    }
+    wh3_dec_abort_job(dc,);
+    dc.decoded% = 1;
+    #refer WH3_OK;
+}
+
+prōcēdūra wh3_dec_run(@Wh3_Decoder dc; @Wh3_Budget budget; -> n64; n64;)
+{
+    dum wh3_decoder_solve_pending(dc,) && wh3_budget_take(budget,) {
+        n64 r = wh3_dec_step(dc,);
+        sī r != WH3_OK { #refer (WH3_NEED_MORE, r,); }
+    }
+    #refer (wh3_decoder_status(dc,), WH3_OK,);
+}
+
+// Decoder::run_solve: returns (status, error).
+#vulgā prōcēdūra wh3_decoder_run_solve(@Wh3_Decoder dc; @Wh3_Budget budget; -> n64; n64;)
+{
+    sī dc.in_place% && dc.decoded% == 0 { #refer (WH3_NEED_MORE, WH3_E_INVALID_INPUT,); }
+    n64 st; n64 e;
+    (st, e,) = wh3_dec_run(dc, budget,);
+    #refer (st, e,);
+}
+
+// Decoder::run_solve_in_place: msg (message_bytes) holds the pushed
+// in-place systematic blocks; on Decoded it holds the whole message.
+#vulgā prōcēdūra wh3_decoder_run_solve_in_place(@Wh3_Decoder dc; @n8 msg; n64 len; @Wh3_Budget budget; -> n64; n64;)
+{
+    sī len != dc.desc.message_bytes% { #refer (WH3_NEED_MORE, WH3_E_INVALID_SIZE,); }
+    sī dc.job% != WH3_DJ_IDLE && dc.msg% != msg { #refer (WH3_NEED_MORE, WH3_E_INVALID_INPUT,); }
+    dc.msg% = msg;
+    n64 st; n64 e;
+    (st, e,) = wh3_dec_run(dc, budget,);
+    #refer (st, e,);
+}
+
+// The *_with_plan variants: the plan is not needed for a correct result.
+#vulgā prōcēdūra wh3_decoder_run_solve_in_place_with_plan(@Wh3_Decoder dc; @Wh3_EncoderPlan plan; @n8 msg; n64 len; @Wh3_Budget budget; -> n64; n64;)
+{
+    n64 st; n64 e;
+    (st, e,) = wh3_decoder_run_solve_in_place(dc, msg, len, budget,);
+    #refer (st, e,);
+}
+
+#vulgā prōcēdūra wh3_decoder_run_solve_with_plan(@Wh3_Decoder dc; @Wh3_EncoderPlan plan; @Wh3_Budget budget; -> n64; n64;)
+{
+    n64 st; n64 e;
+    (st, e,) = wh3_decoder_run_solve(dc, budget,);
+    #refer (st, e,);
+}
+
+// Decoder::push_packet_deferred: stores the packet; solving waits for run_solve.
+#vulgā prōcēdūra wh3_decoder_push_packet_deferred(@Wh3_Decoder dc; n64 id; @n8 data; n64 len; -> n64; n64;)
+{
+    n1 ch; n64 e;
+    (ch, e,) = wh3_dec_insert(dc, id, data, len,);
+    #refer (wh3_decoder_status(dc,), e,);
+}
+
+// Decoder::push_packet: stores the packet and, from K packets on, solves.
+#vulgā prōcēdūra wh3_decoder_push_packet(@Wh3_Decoder dc; n64 id; @n8 data; n64 len; -> n64; n64;)
+{
+    n1 ch; n64 e;
+    (ch, e,) = wh3_dec_insert(dc, id, data, len,);
+    sī e != WH3_OK { #refer (wh3_decoder_status(dc,), e,); }
+    sī ch == 0 || dc.decoded% { #refer (wh3_decoder_status(dc,), WH3_OK,); }
+    sī dc.nids% < dc.desc.block_count% || dc.in_place% { #refer (WH3_NEED_MORE, WH3_OK,); }
+    dc.tried% = 0;
+    @Wh3_Budget b = campō_adlocā<Wh3_Budget,>(1,).i;
+    wh3_budget_unlimited(b,);
+    n64 st;
+    (st, e,) = wh3_dec_run(dc, b,);
+    #refer (st, e,);
+}
+
+// Decoder::push_in_place: systematic block id already sits at its home in
+// the message buffer later given to run_solve_in_place.
+#vulgā prōcēdūra wh3_decoder_push_in_place(@Wh3_Decoder dc; n64 id; -> n64; n64;)
+{
+    id = id & 0xFFFFFFFF;
+    sī id >= dc.desc.block_count% { #refer (WH3_NEED_MORE, WH3_E_INVALID_INPUT,); }
+    sī dc.decoded% { #refer (WH3_DECODED, WH3_OK,); }
+    sī wh3_dec_lookup(dc, id,) != WH3_SENTINEL { #refer (WH3_NEED_MORE, WH3_OK,); }
+    sī dc.nids% >= dc.cap% { #refer (WH3_NEED_MORE, WH3_E_POOL_FULL,); }
+    n64 i = dc.nids%;
+    dc.ids%[i]% = (n32)id;
+    dc.row_ext%[i]% = 1;
+    wh3_dec_hash_add(dc, id, i,);
+    dc.nids% = i + 1;
+    dc.in_place% = 1;
+    #refer (WH3_NEED_MORE, WH3_OK,);
+}
+
+// Decoder::recover_block: returns (bytes, error).
+#vulgā prōcēdūra wh3_decoder_recover_block(@Wh3_Decoder dc; n64 id; @n8 out; n64 cap; -> n64; n64;)
+{
+    sī dc.decoded% == 0 { #refer (0, WH3_E_NOT_READY,); }
+    id = id & 0xFFFFFFFF;
+    sī id >= dc.desc.block_count% { #refer (0, WH3_E_INVALID_INPUT,); }
+    n64 len = wh3_descriptor_packet_bytes(dc.desc, id,);
+    sī cap < len { #refer (0, WH3_E_BUFFER_TOO_SMALL,); }
+    sī dc.in_place% { #refer (0, WH3_E_NOT_READY,); }
+    n64 r = wh3_dec_block(dc, id, out,);
+    sī r != WH3_OK { #refer (0, r,); }
+    #refer (len, WH3_OK,);
+}
+
+// Decoder::recover_into: the whole message into out (cap >= message_bytes).
+#vulgā prōcēdūra wh3_decoder_recover_into(@Wh3_Decoder dc; @n8 out; n64 cap; -> n64;)
+{
+    sī dc.decoded% == 0 || dc.in_place% { #refer WH3_E_NOT_READY; }
+    sī cap < dc.desc.message_bytes% { #refer WH3_E_BUFFER_TOO_SMALL; }
+    n64 id = 0;
+    dum id < dc.desc.block_count% {
+        n64 r = wh3_dec_block(dc, id, out + (@n8)(id * dc.sb%),);
+        sī r != WH3_OK { #refer r; }
+        id += 1;
+    }
+    #refer WH3_OK;
+}
+
+// Bytes of workspace an encoder plan needs.
+#vulgā prōcēdūra wh3_plan_workspace_bytes(@Wh3_Descriptor desc; -> n64;)
+{
+    @Wh3_Params pm = campō_adlocā<Wh3_Params,>(1,).i;
+    sī wh3_get_pc_params(desc.block_count%, pm,) == 0 { #refer 0; }
+    #refer wh3_graph_bytes(pm,) + wh3_solve_scratch_bytes(pm, desc.block_count%,) + 8 * desc.block_count% + 65536;
+}
+
+// Bytes of workspace an encoder (or EncoderJob) needs; with_plan: it uses a
+// ready plan (Encoder::with_plan / with_pq_plan) instead of building one.
+#vulgā prōcēdūra wh3_encoder_workspace_bytes(@Wh3_Descriptor desc; n1 with_plan; -> n64;)
+{
+    @Wh3_Params pm = campō_adlocā<Wh3_Params,>(1,).i;
+    sī wh3_get_pc_params(desc.block_count%, pm,) == 0 { #refer 0; }
+    n64 sb = desc.block_bytes%;
+    n64 data = (pm.n% + 1) * sb + wh3_tape_temp_bytes(pm, desc.block_count%, sb,) + 65536;
+    sī with_plan { #refer data; }
+    #refer data + wh3_plan_workspace_bytes(desc,);
+}

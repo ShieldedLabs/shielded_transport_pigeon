@@ -12,7 +12,8 @@
 #   bottleneck  2 Mbit/s through a 3 KiB tail-drop queue (a 448-byte flight overflows it)
 #   pq_rust_interop.sh RUST_HS_INTEROP BREVIS_PQ_RUST_INTEROP [TRIALS] [SCENARIOS]
 # defaults: TRIALS 3, SCENARIOS "clean outage outage_kf outage_sh burst bottleneck". Prints one line per run and a summary;
-# exit status 0 when every run passed. Uses ports from 42510 up (10 per trial; the Rust pump also binds PORT+1) on ::1.
+# exit status 0 when every run passed. Uses ports from 42510 up (10 per trial; the Rust pump also binds PORT+1) on ::1;
+# PQ_INTEROP_PORT=BASE moves them to BASE+10 up.
 # Build (from stp_brevis/; build.sh always passes --ai):
 #   ./build.sh transport_stp/bench/pq_rust_interop.lbc /tmp/pq_rust_interop
 #   (cd ../stp_rust && cargo build --release --example hs_interop)   -> stp_rust/target/release/examples/hs_interop
@@ -22,7 +23,7 @@ opts() { case $1 in clean) ;; outage) echo "--outage 0:1500";; outage_kf) echo "
 # hs_interop takes [ip]:port:magic1:key in unpadded base64url; the Brevis side prints the key in hex.
 pqaddr() { python3 -c 'import sys,base64; e=lambda b: base64.urlsafe_b64encode(b).decode().rstrip("="); print("[::1]:%s:%s:%s" % (sys.argv[1], e(bytes.fromhex("89bb1d9ac150")), e(bytes.fromhex(sys.argv[2]))))' "$1" "$2"; }
 here=$(dirname "$0"); relay="$here/udp_loss_relay.py"; log=${TMPDIR:-/tmp}/pq_rust_interop.$$
-mkdir -p "$log"; pass=0; fail=0; port=42500
+mkdir -p "$log"; pass=0; fail=0; port=${PQ_INTEROP_PORT:-42500}
 # Cap memory with a systemd user scope where one is available.
 if systemd-run --user --scope -q true 2>/dev/null; then run() { systemd-run --user --scope -q -p MemoryMax=2G timeout "$@"; }
 else run() { timeout "$@"; }; fi

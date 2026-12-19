@@ -22,7 +22,8 @@
 #vulgā prius STP_LOCAL_SERVICE_ENCODER = 16;
 // tx() time budget for stepping a running incremental encode (connection.lbc tx_build).
 #vulgā prius STP_ENCODE_DRIVE_BUDGET_NS = 400000;
-#vulgā prius STP_LOCAL_SERVICE_GRACE_NS = 500000;
+// A pass is late only beyond the pacer's wake slack (Rust SERVICE_LATE_GRACE_NS = PACE_WAKE_SLACK_NS).
+#vulgā prius STP_LOCAL_SERVICE_GRACE_NS = 1000000;
 #vulgā plexus Stp_CC_Receipt { n64 sequence; n64 sent_ns; n64 kind; } // 1 pending data,2 probe,3 late,4 pre-outage
 #vulgā plexus Stp_CC_Finalized { n64 sequence; n64 sent_ns; n64 lost; n64 probe; }
 #vulgā plexus Stp_CC_Event { n64 kind; n64 sequence; n64 sent_ns; n64 feedback_ns; } // upstream: 0 early,1 timeout,2 CE
@@ -34,6 +35,8 @@
     // the post-cut event rate and RTT, replayed by the connection's feedback.
     // The cut moves the guard to now, so one call cuts at most once.
     n64 risk_count; n64 risk_anchor; n64 risk_rtt_ns; n64 risk_queue;
+    // The closed fresh delivery window as one sample (Rust acknowledged_samples).
+    n64 delivery_has; n64 delivery_rate; n64 delivery_span_ns;
 }
 #vulgā plexus Stp_CC_Evidence { n64 start_ns; n64 packets; n64 latency_ns; n64 oldest_send_ns; n64 previous_packets; n64 previous_coverage_ns; n64 ceiling_upps; }
 // Public cumulative congestion and service telemetry.
@@ -89,7 +92,7 @@
     // Receive meter of RateLimits in_per_connection.
     Stp_Receive_Cap receive_cap;
 }
-#vulgā prōcēdūra stp_connection_cc_result_init(@Stp_CC_Result r;) { r.receipt_count% = 0; r.finalized_count% = 0; r.event_count% = 0; r.valid% = 0; r.data_progress% = 0; r.recovery_proof% = 0; r.highest% = 0; r.more% = 0; r.risk_count% = 0; r.risk_anchor% = 0; r.risk_rtt_ns% = 0; r.risk_queue% = 0; }
+#vulgā prōcēdūra stp_connection_cc_result_init(@Stp_CC_Result r;) { r.receipt_count% = 0; r.finalized_count% = 0; r.event_count% = 0; r.valid% = 0; r.data_progress% = 0; r.recovery_proof% = 0; r.highest% = 0; r.more% = 0; r.risk_count% = 0; r.risk_anchor% = 0; r.risk_rtt_ns% = 0; r.risk_queue% = 0; r.delivery_has% = 0; r.delivery_rate% = 0; r.delivery_span_ns% = 0; }
 prōcēdūra stp_connection_cc_evidence_init(@Stp_CC_Evidence e; n64 now; n64 ceiling;) { e.start_ns% = now; e.packets% = 0; e.latency_ns% = 0; e.oldest_send_ns% = 0xffffffffffffffff; e.previous_packets% = 0; e.previous_coverage_ns% = 0; e.ceiling_upps% = ceiling; }
 #vulgā prōcēdūra stp_connection_cc_min_tu(@Stp_Connection_CC s; -> n64;) { sī s.min_tu% { #refer s.min_tu%; } #refer STP_RECOVERY_SMALL; }
 #vulgā prōcēdūra stp_connection_cc_init(@Stp_Connection_CC s; n64 now;) { stp_connection_cc_init_ready(s,now,0,); }
@@ -306,7 +309,7 @@ prōcēdūra stp_connection_cc_cut(@Stp_Connection_CC s; n64 sent; n64 now; n64 
     sī ce == 0 {
         // The send rate can stand above what the path delivered: a loss event
         // anchors at most at the acknowledged rate.
-        n64 capacity = stp_ack_capacity_upps(s.ack_capacity,); sī capacity != 0 { discovered = stp_math_min(discovered, capacity,); }
+        n64 capacity = stp_ack_capacity_loss_cap_upps(s.ack_capacity, now,); sī capacity != 0 { discovered = stp_math_min(discovered, capacity,); }
         undo = stp_connection_cc_undo_event(s, now, c,);
         stp_delay_loss_event(s.delay, now,);
     }
@@ -555,8 +558,13 @@ prōcēdūra stp_connection_cc_ack_next(@Stp_Connection_CC s; @Stp_Bitmap_Ack a;
     }
     sī latency { stp_connection_cc_loss_observe(s, latency,); }
     stp_ack_capacity_acknowledged(s.ack_capacity, now, fresh_packets,);
+    stp_ack_capacity_recent_acknowledged(s.ack_capacity, now, fresh_packets, s.rtt_mean% * 100000,);
     n64 start = s.fresh.start_ns%; n64 floor=stp_connection_cc_rate_floor(s,); n64 allowance=stp_connection_cc_evidence_allowance(s,);
-    sī stp_connection_cc_evidence_ack(s.fresh, now, fresh_packets, fresh_latency, s.rtt_mean% * 100000, floor, allowance,) { s.receipt_not_before_ns% = start; }
+    n64 window = stp_math_add(s.fresh.packets%, fresh_packets,);
+    sī stp_connection_cc_evidence_ack(s.fresh, now, fresh_packets, fresh_latency, s.rtt_mean% * 100000, floor, allowance,) {
+        s.receipt_not_before_ns% = start; n64 span = stp_math_sub(now, start,);
+        sī span != 0 { r.delivery_has% = 1; r.delivery_rate% = stp_cc_rate_mul_div(window, 1000000000000000, span,); r.delivery_span_ns% = span; }
+    }
     stp_connection_cc_evidence_ack(s.shadow, now, shadow_packets, shadow_latency, s.rtt_mean% * 100000, floor, allowance,);
     stp_connection_cc_startup_delivered(s,now,delivered_bytes,);
     stp_connection_cc_undo_check(s, now,);
@@ -769,8 +777,18 @@ prōcēdūra stp_connection_cc_record_outage_probe(@Stp_Connection_CC s; n64 seq
 }
 // The outage stream replaces the 250 ms generic clock; both padding sizes and
 // a current-TU copy advance it. Cap at 3.9 s to leave service slack below 4 s.
+#vulgā prōcēdūra stp_splitmix64(n64 x; -> n64;) {
+    n64 z = x + 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    #refer z ^ (z >> 31);
+}
+// Each gap is jittered to [3/4, 5/4) of the ladder step by a hash of the send time (Rust
+// a3d8208): the exact 250 ms * 2^k / 3.9 s ladder is commensurate with periodic loss, so once
+// one probe hit a burst every later probe did too.
 #vulgā prōcēdūra stp_connection_cc_outage_probe_sent(@Stp_Connection_CC s; n64 seq; n64 now;) {
-    stp_connection_cc_record_outage_probe(s, seq, now,); s.outage_next_probe_ns% = stp_math_add(now, s.outage_probe_interval_ns%,); s.outage_probe_interval_ns% = stp_math_min(stp_math_mul(s.outage_probe_interval_ns%, 2,), 3900000000,);
+    n64 interval = s.outage_probe_interval_ns%; n64 jitter = stp_splitmix64(now,) ? stp_math_max(interval / 2, 1,);
+    stp_connection_cc_record_outage_probe(s, seq, now,); s.outage_next_probe_ns% = stp_math_add(now, interval - interval / 4 + jitter,); s.outage_probe_interval_ns% = stp_math_min(stp_math_mul(s.outage_probe_interval_ns%, 2,), 3900000000,);
 }
 #vulgā prōcēdūra stp_connection_cc_outage_probe_due(@Stp_Connection_CC s; n64 now; -> n1;) { #refer s.in_outage% && s.tail% >= s.outage_drain_until% && now >= s.outage_next_probe_ns%; }
 #vulgā prōcēdūra stp_connection_cc_recent_outage_probe_acked(@Stp_Connection_CC s; @Stp_Bitmap_Ack a; n64 now; -> n1;) {

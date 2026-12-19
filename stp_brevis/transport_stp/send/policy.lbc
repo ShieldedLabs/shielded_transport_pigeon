@@ -2,7 +2,7 @@
 // once; native retry must reuse them without calling packet again for that seq.
 #invocā "queue.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
 #invocā "framing.lbc"
 #invocā "repair.lbc"
 #invocā "planner.lbc"
@@ -11,6 +11,10 @@
 #invocā "../fec/target.lbc"
 #invocā "../wirehair/codec.lbc"
 #invocā "../wirehair/cache.lbc"
+#invocā "../fec_pq_codec.lbc"
+#invocā "../fec_pq.lbc"
+#invocā "../wirehair3/wh3.lbc"
+#invocā "../memory.lbc"
 // Rust FEC_INLINE_MAX_BLOCKS (stp.rs, 19bd30c): a unit of at most this many source
 // blocks is built whole when it starts, with the synchronous solver (one bounded
 // call, ~5x cheaper than the resumable work machine, identical codec state).
@@ -22,9 +26,9 @@
 #vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
 #vulgā Stp_Send_Frame; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure;
-#vulgā Stp_Wh_Codec; #vulgā Stp_Frame;
+#vulgā Stp_Wh_Codec; #vulgā Stp_Frame; #vulgā Stp_Pq_Split;
 #vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config;
-#vulgā Stp_Target_Risk_State; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
+#vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_Trace; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
 #vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
 // Endpoint-owner-only bounded TX workspace pool. A lease spans one entire
 // incremental solve/symbol operation, never a tick. No locks or allocation.
@@ -63,6 +67,15 @@
    // prefetch_stamp. prefetch_failed: 1 + offset of a prefetch not retried.
    n64 encode_prefetch; Stp_Send_Unit prefetch_unit; Stp_Wh_Cache_Key prefetch_key; n64 prefetch_ready; n64 prefetch_stamp; n64 prefetch_failed;
    n64 prefetch_payload; n64 prefetch_hits; n64 prefetch_misses;
+   // PQ piece train started by the last fragment (multi.lbc sends its continuations): the
+   // whole symbol frame and its split.
+   n64 piece_started; n64 piece_len; Stp_Pq_Split piece_split; [1184]n8 piece_frame;
+   // A PQ unit whose V3 encoder outgrows a codec slot (a 32 MiB unit needs ~87 MB, a slot
+   // is 16 MiB) is encoded in a workspace of its own from the endpoint memory (Rust and
+   // C allocate each encoder): big, big_bytes, valid for big_key while big_ready. memory:
+   // the connection's Stp_Memory (0: no big encoders). Freed by the next unit that fits
+   // a slot and by stp_send_policy_release_big (connection destroy).
+   @n8 memory; @n8 big; n64 big_bytes; n64 big_ready; Stp_Wh_Cache_Key big_key;
 }
 // Workspace aligned8/disjoint from source, symbol and packet. Caller owns ALL
 // storage. Recommended tags=262144, copy buffer>=max plaintext payload.
@@ -71,7 +84,7 @@
 #vulgā prōcēdūra stp_send_policy_init_ready(@Stp_Send_Policy s; @Stp_Send_Queue q; @StpFecState fec; @n8 workspace; n64 workspace_bytes; @n8 symbol; n64 symbol_capacity; @Stp_Send_Tag tags; n64 tag_slots; @n8 duplicate; n64 duplicate_capacity; n1 precleared;)
 {
    s.incremental%=0; s.encode_phase%=0; s.encode_source%=0; s.work%=0; s.codec_pool%=0; s.codec_lease%=0; s.codec_cached%=0; s.codec_wait_prev%=0; s.codec_wait_next%=0; s.codec_waiting%=0; s.encode_prewarm%=0; s.prewarm_started%=0; s.prewarm_failed_id%=0;
-   s.share_next%=0; s.encode_clock%=0; s.encode_deadline%=0; s.encode_prefetch%=0; s.prefetch_unit.state%=0; s.prefetch_ready%=0; s.prefetch_stamp%=0; s.prefetch_failed%=0; s.prefetch_payload%=0; s.prefetch_hits%=0; s.prefetch_misses%=0;
+   s.memory%=0; s.big%=0; s.big_bytes%=0; s.big_ready%=0; s.share_next%=0; s.encode_clock%=0; s.encode_deadline%=0; s.encode_prefetch%=0; s.prefetch_unit.state%=0; s.prefetch_ready%=0; s.prefetch_stamp%=0; s.prefetch_failed%=0; s.prefetch_payload%=0; s.prefetch_hits%=0; s.prefetch_misses%=0;
    s.q% = q; s.fec% = fec; s.workspace% = workspace; s.workspace_bytes% = workspace_bytes;
    s.symbol% = symbol; s.symbol_capacity% = symbol_capacity; s.tags% = tags; s.tag_slots% = tag_slots;
    s.duplicate% = duplicate; s.duplicate_capacity% = duplicate_capacity; s.commit_tag.valid%=0;
@@ -150,7 +163,7 @@ prōcēdūra encode_unref(@Stp_Send_Policy s;)
 }
 #vulgā prōcēdūra stp_send_policy_encode_cancel(@Stp_Send_Policy s;)
 {
-   sī s.encode_phase% { stp_wh_work_cancel((@Stp_Wh_Work)s.work%,); }
+   sī s.encode_phase% && s.encode_phase% < 6 { stp_wh_work_cancel((@Stp_Wh_Work)s.work%,); }
    codec_unwait(s,); encode_unref(s,); codec_release(s,);
    s.encode_driven%=0; s.encode_ready%=0; s.encode_phase%=0; s.encode_cache%=0; s.encode_unit%=0; s.encode_rescue%=0; s.rescue.valid%=0; s.encode_prewarm%=0; s.encode_prefetch%=0;
 }
@@ -193,8 +206,79 @@ prōcēdūra share_preempt(@Stp_Send_Policy s;)
    dum o!=0 && o!=s { sī stp_send_policy_encode_pending(o,) { stp_send_policy_encode_cancel(o,); } o=(@Stp_Send_Policy)o.share_next%; }
 }
 // BUSY is not failure/no-data: no frame/source/sequence admission until terminal.
+// PQ units (Rust fec_pq::Encoder): the V3 encoder is built in the codec workspace (phase 6,
+// bounded wh3 steps), then each repair is emitted from it (phase 7). No repair cache: the
+// encoder is kept while the policy holds the codec (have_codec, codec_key).
+// The PQ encoder state lives at the head of the codec workspace, its wh3 storage after it:
+// it is valid exactly while the policy holds that workspace with have_codec.
+prōcēdūra pq_enc(@Stp_Send_Policy s; -> @Stp_Pq_Encoder;) { #refer (@Stp_Pq_Encoder)s.workspace%; }
+prōcēdūra pq_head(-> n64;) { n64 b = quot_octētī(Stp_Pq_Encoder); #refer ((b + 63) / 64) * 64; }
+#vulgā prōcēdūra stp_send_policy_release_big(@Stp_Send_Policy s;)
+{
+   sī s.big%==0 { #refer; }
+   sī s.codec_lease% && s.workspace%==s.big% { stp_send_policy_encode_cancel(s,); }
+   stp_memory_free((@Stp_Memory)s.memory%,s.big%,); s.big%=0; s.big_bytes%=0; s.big_ready%=0;
+}
+// The encode about to run on the codec lease: in the big workspace when the unit's encoder
+// does not fit a pooled slot. 0: no memory for it.
+prōcēdūra pq_big_select(@Stp_Send_Policy s; @Stp_Send_Unit u; -> n1;)
+{
+   sī s.memory%==0 || s.codec_pool%==0 { #refer 1; }
+   n64 need=pq_head()+stp_pq_encoder_bytes(u.len%,u.width%,);
+   @Stp_Codec_Pool pool=(@Stp_Codec_Pool)s.codec_pool%;
+   sī need<=pool.bytes% {
+      sī s.big% && s.workspace%==s.big% { s.workspace%=pool.data%+(@n8)((s.codec_lease%-1)*pool.bytes%); s.workspace_bytes%=pool.bytes%; s.have_codec%=0; }
+      stp_send_policy_release_big(s,); #refer 1;
+   }
+   sī s.big_bytes%<need {
+      sī s.big% { stp_memory_free((@Stp_Memory)s.memory%,s.big%,); s.big%=0; s.big_bytes%=0; s.big_ready%=0; }
+      n64 bytes=((need+4095)/4096)*4096;
+      s.big%=stp_memory_alloc((@Stp_Memory)s.memory%,bytes,); sī s.big%==0 { #refer 0; } s.big_bytes%=bytes;
+   }
+   s.workspace%=s.big%; s.workspace_bytes%=s.big_bytes%; #refer 1;
+}
+prōcēdūra encode_step_pq(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source; n64 id; -> n64;)
+{
+   @Stp_Wh_Cache_Key key=campō_adlocā<Stp_Wh_Cache_Key,>(1,).i;
+   key.queue%=(n64)s.q%; key.unit%=(n64)u; key.id%=u.id%; key.source%=(n64)source; key.data%=(n64)source.data%; key.token%=source.token%; key.offset%=u.offset%; key.len%=u.len%; key.width%=u.width%;
+   sī s.encode_phase% || s.codec_waiting% || s.codec_lease% {
+      sī s.encode_prewarm% && id!=s.encode_id% && s.encode_unit%==u && stp_wh_cache_key_equal(s.encode_key,key,) { s.encode_prewarm%=0; s.encode_id%=id; }
+      sī s.encode_id%!=id || stp_wh_cache_key_equal(s.encode_key,key,)==0 { stp_send_policy_encode_cancel(s,); s.have_codec%=0; }
+   }
+   sī s.encode_phase%==0 { share_preempt(s,); }
+   sī s.encode_phase%==0 {
+      s.encode_key%=key%; s.encode_unit%=u; s.encode_id%=id;
+      sī codec_acquire(s,)==0 { #refer STP_WH_BUSY; }
+      s.encode_source%=source; source.refs%+=1; s.encode_retry%=0; s.encode_cache%=0;
+      sī pq_big_select(s,u,)==0 { #refer encode_finish(s,STP_WH_OOM,); }
+      n1 big=s.big%!=0 && s.workspace%==s.big%;
+      sī big && s.big_ready% && pq_enc(s,).state%==STP_PQ_ENC_READY && stp_wh_cache_key_equal(s.big_key,key,) { s.encode_phase%=7; }
+      aliter sī big==0 && s.have_codec% && s.workspace_bytes%>pq_head() && pq_enc(s,).state%==STP_PQ_ENC_READY && stp_wh_cache_key_equal(s.codec_key,key,) { s.encode_phase%=7; }
+      nisī {
+         s.codec_touched%=1; s.have_codec%=0; s.encode_phase%=6; sī big { s.big_ready%=0; }
+         sī s.workspace_bytes%<=pq_head() || stp_pq_encoder_init(pq_enc(s,),source.data%+(@n8)u.offset%,u.len%,u.width%,)==0 { #refer encode_finish(s,STP_WH_INVALID_INPUT,); }
+      }
+      #refer STP_WH_BUSY;
+   }
+   sī s.encode_driven% { s.encode_driven%=0; #refer STP_WH_BUSY; }
+   sī s.encode_phase%==6 {
+      @Wh3_Budget budget=campō_adlocā<Wh3_Budget,>(1,).i; wh3_budget_steps(budget,64,);
+      sī s.incremental%==0 { wh3_budget_unlimited(budget,); }
+      n64 state=stp_pq_encoder_run(pq_enc(s,),budget,s.workspace%+(@n8)pq_head(),s.workspace_bytes%-pq_head(),);
+      sī state==STP_PQ_ENC_START || state==STP_PQ_ENC_RUNNING { #refer STP_WH_BUSY; }
+      sī state!=STP_PQ_ENC_READY { #refer encode_finish(s,STP_WH_OOM,); }
+      s.have_codec%=1; s.codec_id%=u.id%; s.codec_key%=key%;
+      sī s.big% && s.workspace%==s.big% { s.big_ready%=1; s.big_key%=key%; s.have_codec%=0; }
+      sī s.encode_prewarm% { s.encode_prewarm%=0; encode_finish(s,STP_WH_SUCCESS,); #refer STP_WH_BUSY; }
+      s.encode_phase%=7;
+   }
+   n64 bytes=stp_pq_encoder_block(pq_enc(s,),id,s.symbol%,s.symbol_capacity%,);
+   sī bytes==0 { #refer encode_finish(s,STP_WH_INVALID_INPUT,); }
+   s.scratch_written%=bytes; #refer encode_finish(s,STP_WH_SUCCESS,);
+}
 prōcēdūra encode_step(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source; n64 id; -> n64;)
 {
+   sī s.q%.pq% { #refer encode_step_pq(s,u,source,id,); }
    @Stp_Wh_Cache_Key key=campō_adlocā<Stp_Wh_Cache_Key,>(1,).i;
    key.queue%=(n64)s.q%; key.unit%=(n64)u; key.id%=u.id%; key.source%=(n64)source; key.data%=(n64)source.data%; key.token%=source.token%; key.offset%=u.offset%; key.len%=u.len%; key.width%=u.width%;
    sī s.encode_prefetch% && (s.codec_pool%==0 || s.codec_lease%) && s.encode_unit%!=u {
@@ -338,7 +422,7 @@ prōcēdūra prefetch_take(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Sourc
 prōcēdūra prefetch_start(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source;)
 {
    @Stp_Send_Queue q=s.q%;
-   sī s.prefetch_ready% || stp_send_policy_encode_pending(s,) || share_busy(s,) || source.state%==0 || u.len%>=source.len% { #refer; }
+   sī q.pq% || s.prefetch_ready% || stp_send_policy_encode_pending(s,) || share_busy(s,) || source.state%==0 || u.len%>=source.len% { #refer; }
    n64 off=u.offset%+u.len%; sī off>=source.len% { #refer; }
    sī s.prefetch_failed%==off+1 && s.prefetch_key.data%==(n64)source.data% && s.prefetch_key.token%==source.token% { #refer; }
    n64 cap=q.unit_cap%; sī cap<q.min_block%+1 || cap>2097152 { #refer; }
@@ -393,6 +477,12 @@ prōcēdūra prefetch_start(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Sour
       }
       #refer encode_step(s,u,source,id,);
    }
+   sī s.q%.pq% {
+      // Synchronous PQ encode: set up, then run the build to completion.
+      n64 status=encode_step(s,u,source,id,);
+      dum status==STP_WH_BUSY && s.encode_phase%!=0 { s.encode_driven%=0; status=encode_step(s,u,source,id,); }
+      #refer status;
+   }
    sī codec_acquire(s,)==0 { #refer STP_WH_BUSY; }
    sī s.cache%.workspace% != s.workspace% || s.cache%.bytes% != s.workspace_bytes% {
       s.cache% = s.local_cache; stp_wh_cache_init(s.cache%, s.workspace%, s.workspace_bytes%,); s.have_codec% = 0;
@@ -434,6 +524,19 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
 // One frame; used by the fair multi-queue scheduler too. 0 no fit, 1 emitted,
 // 2 invalid budgets, 3 target policy error. Encoder failure forgets repairs just
 // as upstream FecEncoderState::Failed (systematic bytes already sent survive).
+// Writes the peeked frame; a PQ frame wider than the (empty) datagram becomes a piece train:
+// its first piece fills this datagram alone (padded), the continuations follow (multi.lbc).
+prōcēdūra stp_send_policy_frame_write(@Stp_Send_Policy s; @n8 out; n64 payload; n64 space; @n64 written; -> n1;)
+{
+   @Stp_Send_Frame f = s.frame; n64 header = 20; sī f.kind% == 6 { header = 29; }
+   sī f.pq% == 0 || f.kind% < 4 || header + f.len% <= space { #refer stp_send_frame_write(f, out, space, written,); }
+   sī space != payload || stp_pq_piece_train(f.block_bytes%, payload, header,) == 0 { #refer 0; }
+   sī stp_send_frame_write(f, s.piece_frame[0], 1184, s.piece_len,) == 0 { #refer 0; }
+   sī stp_pq_split_plan(s.piece_frame[0], s.piece_len%, payload, s.piece_split,) == 0 { #refer 0; }
+   n64 first = stp_pq_first_piece_write(s.piece_frame[0], s.piece_split, out,);
+   memoriam_statue([]n8.{.i=out + (@n8)first;.m=payload - first;},255,);
+   s.piece_started% = 1; written% = payload; #refer 1;
+}
 #vulgā prōcēdūra stp_send_policy_fragment(@Stp_Send_Policy s; @n8 out; n64 payload; n64 space; @n64 written; -> n64;)
 {
    // Publish actual shared-workspace writes, not merely scheduler visits.
@@ -474,11 +577,12 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
          } nisī { s.frame.data% = s.symbol%; s.frame.len% = s.scratch_written%; result = 1; }
          sī status != 0 { #prōcēde; }
       }
-      sī stp_send_frame_write(s.frame, out, space, written,) == 0 { sī rescue == 0 { stp_send_cancel(q,); } #refer 2; }
+      s.piece_started% = 0;
+      sī stp_send_policy_frame_write(s, out, payload, space, written,) == 0 { sī rescue == 0 { stp_send_cancel(q,); } #refer 2; }
       // Acceptance must succeed before publishing packet tags/stats or the
       // source's release watermark. A stale forgotten rescue emits nothing.
       sī rescue { sī stp_send_rescue_accept(q,s.rescue,)==0 { written%=0; stp_send_policy_encode_cancel(s,); #prōcēde; } }
-      nisī { sī stp_send_accept(q,)==0 { written%=0; #refer 0; } }
+      nisī { sī stp_send_accept(q,)==0 { written%=0; #refer 0; } stp_send_plain_framed(q,s.seq%,); }
       s.coded% = s.frame.kind% >= 4;
       sī s.coded% {
          stp_send_tag_commit(s.tags%, s.tag_slots%, s.seq%, s.frame.id%, s.frame.block_id%, s.frame.block_bytes%,);
@@ -486,7 +590,7 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
          n64 index = q.unit%; sī rescue { index = s.rescue.unit%; }
          stp_send_stats_frame(q, s.seq%, stp_send_at<Stp_Send_Unit,>(q.units%, index,), s.frame.block_id%,);
       }
-      n64 owner=q.active%; sī rescue { owner=stp_send_at<Stp_Send_Unit,>(q.units%,s.rescue.unit%,).source%; }
+      n64 owner=q.active%; sī rescue==0 && q.last_resend% { owner=q.last_resend%-1; } sī rescue { owner=stp_send_at<Stp_Send_Unit,>(q.units%,s.rescue.unit%,).source%; }
       @Stp_Send_Source framed=stp_send_at<Stp_Send_Source,>(q.sources%,owner,); framed.release_has_frame%=1; framed.release_seq%=s.seq%;
       stp_send_queued_framed(q, s.seq%,); s.last_class% = q.packet_class%; stp_send_policy_finish(s,);
       sī s.coded% && rescue==0 { stp_send_policy_prewarm(s,); }
@@ -536,7 +640,7 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
    sī t==0 { #refer; }
    dum n64 i=q.unit_live%; i<q.unit_count% {
       @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
-      sī u.id%==t.package% { u.last_send%=now; sī u.sealed% { stp_send_delay_deadline(q,u,); } #refer; } i=u.pool_next%;
+      sī u.id%==t.package% { u.last_send%=now; sī u.sealed% || u.sr% { stp_send_delay_deadline(q,u,); } #refer; } i=u.pool_next%;
    }
 }
 #vulgā prōcēdūra stp_send_policy_committed(@Stp_Send_Policy s; n64 seq; n64 now;)

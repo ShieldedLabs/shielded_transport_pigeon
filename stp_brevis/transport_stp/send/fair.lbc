@@ -1,7 +1,7 @@
 // Exact default SendQueues service-clock + (debt,tier,scheduled_bytes) selection.
 #invocā "queue.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info; #vulgā Stp_Risk_Trace;
 #invocā "framing.lbc"
 #invocā "../wire.lbc"
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids; #vulgā Stp_Send_Frame;
@@ -11,7 +11,8 @@
 }
 #vulgā prōcēdūra stp_send_has_unsent(@Stp_Send_Queue q; -> n1;)
 {
-   sī q.head% < q.source_count% { #refer 1; }
+   sī q.head% < q.source_count% && stp_send_sr_head_blocked(q,) == 0 { #refer 1; }
+   sī q.plain_resend_count% != 0 { #refer 1; }
    sī q.active% < q.source_count% {
       @Stp_Send_Source source = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
       sī source.emitted% == 0 || source.offset% < source.len% { #refer 1; }
@@ -49,7 +50,8 @@ prōcēdūra stp_send_fair_clock(@Stp_Send_Fair f; n64 count;)
 #vulgā prōcēdūra stp_send_fair_pick(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; n64 payload; n64 space; -> n64;)
 {
    sī count == 0 || count > 64 || space > payload { #refer 0; }
-   n64 candidate = count; n64 best_debt = 1; n64 best_tier = 255; n64 best_bytes = 0xffff_ffff_ffff_ffff;
+   // Repairs and resends of startup-retained messages go before new messages (Rust startup_work key).
+   n64 candidate = count; n64 best_idle = 1; n64 best_debt = 1; n64 best_tier = 255; n64 best_bytes = 0xffff_ffff_ffff_ffff;
    dum n64 step = 0; step < count {
       n64 i = (f.next% + step) ? count;
       sī f.active[i]% != 0 && (f.blocked% & (1 << i)) == 0 {
@@ -58,8 +60,9 @@ prōcēdūra stp_send_fair_clock(@Stp_Send_Fair f; n64 count;)
          sī f.has_class% { tier = stp_send_fill_tier(q, payload, space,); valid = tier != 0; }
          sī valid {
             n64 debt = (n64)(f.has_class% != 0 && f.scheduled[i]% > f.service% + payload);
-            sī debt < best_debt || (debt == best_debt && (tier < best_tier || (tier == best_tier && f.scheduled[i]% < best_bytes))) {
-               candidate = i; best_debt = debt; best_tier = tier; best_bytes = f.scheduled[i]%;
+            n64 idle = (n64)(stp_send_sr_work(q,) == 0);
+            sī idle < best_idle || (idle == best_idle && (debt < best_debt || (debt == best_debt && (tier < best_tier || (tier == best_tier && f.scheduled[i]% < best_bytes))))) {
+               candidate = i; best_idle = idle; best_debt = debt; best_tier = tier; best_bytes = f.scheduled[i]%;
             }
          }
       } step += 1;

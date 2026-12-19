@@ -1,0 +1,122 @@
+// Wirehair V3 decode-success sweep: for each K, PATTERNS random loss patterns
+// (systematic ids lost with 1/4 probability, then repairs), each decoded from
+// exactly K, K+1 and K+2 received packets with fresh decoders.
+// Reports the failure counts at K, K+1, K+2 and checks every success
+// recovers the message byte-exactly. Fails (exit 1) on a wrong recovery or
+// on an error other than NeedMore. Decode failure at K+2 is reported, and
+// fails the test only when more than 1% of patterns fail there.
+//   wh3_sweep_test [Ks] [patterns]   (default 2,16,64,128,1000,10000,60000; 300)
+// build: ./build.sh transport_stp/bench/wh3_sweep_test.lbc /tmp/wh3s
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = wh3s_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../wirehair3/wh3.lbc"
+
+variābilis @n8 base; variābilis n64 base_bytes; variābilis n64 used;
+
+prōcēdūra take(n64 n; -> @n8;)
+{
+    @n8 p = base% + (@n8)used%;
+    used% = used% + ((n + 63) & (0 - 64));
+    sī used% > base_bytes% { print("test region exhausted\n",); cli_exit(2,); }
+    #refer p;
+}
+
+prōcēdūra xs(@n64 st; -> n64;)
+{
+    n64 x = st%;
+    x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17);
+    st% = x;
+    #refer x;
+}
+
+prōcēdūra list([]n8 a; []n64 out; -> n64;)
+{
+    n64 n = 0; n64 v = 0; n1 any = 0;
+    dum n64 i = 0; i <= a.m {
+        sī i < a.m && a[i]% >= '0' && a[i]% <= '9' { v = v * 10 + (a[i]% - '0'); any = 1; }
+        nisī { sī any && n < out.m { out[n]% = v; n += 1; } v = 0; any = 0; }
+        i += 1;
+    }
+    #refer n;
+}
+
+prōcēdūra wh3s_main()
+{
+    [][]n8 a = cli_args();
+    base_bytes% = 0x60000000;
+    @n8 raw = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, base_bytes% + 64,).i;
+    base% = raw + (@n8)((64 - ((n64)raw & 63)) & 63);
+    []n64 ks = campō_adlocā<n64,>(16,);
+    n64 nk = 7;
+    ks[0]% = 2; ks[1]% = 16; ks[2]% = 64; ks[3]% = 128; ks[4]% = 1000; ks[5]% = 10000; ks[6]% = 60000;
+    sī a.m > 0 { nk = list(a[0]%, ks,); }
+    n64 patterns = 300;
+    sī a.m > 1 { []n64 v = campō_adlocā<n64,>(1,); sī list(a[1]%, v,) == 1 { patterns = v[0]%; } }
+    n1 bad = 0;
+    print("K patterns fail@K fail@K+1 fail@K+2\n",);
+    dum n64 ki = 0; ki < nk {
+        used% = 0;
+        n64 k = ks[ki]%;
+        n64 s = 64;
+        n64 len = k * s - 9;
+        sī k == 2 { len = 100; }
+        @Wh3_Descriptor d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
+        n64 r = wh3_descriptor_new_pq(d, len, s,);
+        sī r != WH3_OK || d.block_count% != k { print("FAIL descriptor K={}\n", k,); cli_exit(1,); }
+        []n64 rng = campō_adlocā<n64,>(1,);
+        rng[0]% = 0x5EED0000 ^ k;
+        @n8 msg = take(len,);
+        dum n64 i = 0; i < len { (msg + (@n8)i)% = (n8)xs(rng.i,); i += 1; }
+        @Wh3_Encoder e = (@Wh3_Encoder)take(quot_octētī(Wh3_Encoder),);
+        n64 eb = wh3_encoder_workspace_bytes(d, 0,);
+        r = wh3_encoder_new(e, d, msg, len, take(eb,), eb,);
+        sī r != WH3_OK { print("FAIL encoder K={} {}\n", k, r,); cli_exit(1,); }
+        // Every packet id the patterns can use: ids < 2K+64.
+        n64 nid = 2 * k + 64;
+        @n8 pkts = take(nid * s,);
+        []n64 plen = []n64.{ .i = (@n64)take(8 * nid,); .m = nid; };
+        dum n64 i = 0; i < nid { n64 err; (plen[i]%, err,) = wh3_encoder_emit_packet_into(e, i, pkts + (@n8)(i * s), s,); i += 1; }
+        []n64 ids = []n64.{ .i = (@n64)take(8 * (k + 2),); .m = k + 2; };
+        @n8 out = take(len,);
+        n64 db = wh3_decoder_workspace_bytes(d, 0,);
+        @n8 dws = take(db,);
+        @Wh3_Decoder dc = (@Wh3_Decoder)take(quot_octētī(Wh3_Decoder),);
+        []n64 fails = campō_adlocā<n64,>(3,);
+        fails[0]% = 0; fails[1]% = 0; fails[2]% = 0;
+        dum n64 p = 0; p < patterns {
+            // Pattern: surviving systematic ids, then repair ids from a random start.
+            n64 n = 0;
+            dum n64 i = 0; i < k && n < k + 2 { sī xs(rng.i,) ? 4 != 0 { ids[n]% = i; n += 1; } i += 1; }
+            n64 rid = k + xs(rng.i,) ? (k + 64 - (k + 2 - n) + 1);
+            dum n < k + 2 { ids[n]% = rid; rid += 1; n += 1; }
+            // Shuffle so repairs and systematic blocks interleave.
+            n64 i = n;
+            dum i > 1 { i -= 1; n64 j = xs(rng.i,) ? (i + 1); n64 t = ids[i]%; ids[i]% = ids[j]%; ids[j]% = t; }
+            dum n64 x = 0; x < 3 {
+                r = wh3_decoder_new(dc, d, 0, dws, db,);
+                sī r != WH3_OK { print("FAIL decoder K={} {}\n", k, r,); cli_exit(1,); }
+                n64 st = WH3_NEED_MORE;
+                dum n64 q = 0; q < k + x {
+                    n64 err;
+                    (st, err,) = wh3_decoder_push_packet(dc, ids[q]%, pkts + (@n8)(ids[q]% * s), plen[ids[q]%]%,);
+                    sī err != WH3_OK { print("FAIL push K={} err {}\n", k, err,); bad = 1; }
+                    q += 1;
+                }
+                sī st == WH3_DECODED {
+                    r = wh3_decoder_recover_into(dc, out, len,);
+                    sī r != WH3_OK || memoriane_eadem<n8,>([]n8.{ .i = out; .m = len; }, []n8.{ .i = msg; .m = len; },) == 0 {
+                        print("FAIL wrong recovery K={} pattern {} +{}\n", k, p, x,); bad = 1;
+                    }
+                } nisī { fails[x]% += 1; }
+                x += 1;
+            }
+            p += 1;
+        }
+        print("{} {} {} {} {}\n", k, patterns, fails[0]%, fails[1]%, fails[2]%,);
+        sī fails[2]% * 100 > patterns { print("FAIL K={}: too many failures at K+2\n", k,); bad = 1; }
+        ki += 1;
+    }
+    sī bad { print("FAIL wh3-sweep\n",); cli_exit(1,); }
+    print("PASS wh3-sweep\n",);
+    cli_exit(0,);
+}
