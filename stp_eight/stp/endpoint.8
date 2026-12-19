@@ -1732,6 +1732,9 @@ type Stp_Endpoint_Stats struct {
     pq_migrations_started uint64 // self-migration attempts started as pqIK3 initiator
     pq_migrations uint64         // self-migrations completed (old association replaced)
     pq_migration_failures uint64 // attempts dropped; the old association continued
+    // Rust NetworkThreadStats::fec_decode_max_slice_ns: the network thread's longest
+    // pump pass of PQ worker decode slices (budget STP_FEC_DECODE_SLICE_NS).
+    fec_decode_max_slice_ns uint64
 }
 
 func stp_endpoint_stats(e *Stp_Endpoint, out *Stp_Endpoint_Stats) void {
@@ -1753,6 +1756,7 @@ func stp_endpoint_stats(e *Stp_Endpoint, out *Stp_Endpoint_Stats) void {
     (out).pq_migrations_started = stp_atomic_load(*((p).pq_migrations_started))
     (out).pq_migrations = stp_atomic_load(*((p).pq_migrations))
     (out).pq_migration_failures = stp_atomic_load(*((p).pq_migration_failures))
+    (out).fec_decode_max_slice_ns = stp_connection_decode_max_slice_ns()
 }
 
 func stp_endpoint_readiness(e *Stp_Endpoint) *Stp_Ready {

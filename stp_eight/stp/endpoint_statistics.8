@@ -14,6 +14,8 @@ type Stp_Network_Thread_Stats struct {
     loop_gaps_over_10ms uint64
     loop_gaps_over_100ms uint64
     recv_queue_dropped_messages uint64
+    // Rust fec_decode_max_slice_ns: longest pump pass of PQ worker decode slices.
+    fec_decode_max_slice_ns uint64
 }
 
 func stp_endpoint_thread_iteration(stats *Stp_Network_Thread_Stats, last *uint64, now uint64) void {
@@ -165,6 +167,7 @@ func stp_endpoint_owner_protocol_stats_publish(e *Stp_Endpoint, snapshot *Stp_En
         pi += (1).(uint64)
     }
     (snapshot).thread_stats = (thread_stats).*
+    ((snapshot).thread_stats).fec_decode_max_slice_ns = stp_connection_decode_max_slice_ns()
     (snapshot).exchange_processing_ns = (clock() - started)
     stp_atomic_add(*((e).protocol_leases), (1).(uint64))
     if (stp_port_publish_stats((e).port, (snapshot).([*]uint8)) == false) {

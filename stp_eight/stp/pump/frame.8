@@ -977,6 +977,7 @@ func stp_frame_pump_epoch(pump *Stp_Frame_Pump, until uint64, max_work uint64) u
     (pump).network_complete = (0).(uint64)
     var ring *Stp_Raw_Ring = ((pump).io).acquire_tx(((pump).io).context)
     (pump).epochs += (1).(uint64)
+    stp_connection_decode_pass_begin()
     var before uint64 = (pump).work
     frame_service(pump, ring, until, max_work)
     if pump.peer_started != 0 {

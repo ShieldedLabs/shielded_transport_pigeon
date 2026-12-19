@@ -133,6 +133,8 @@ type Stp_Receiver struct {
     cleanup_cursor uint64
     codec_work [*]uint8
     job_slot *Stp_Rx_Slot
+    // 1 while some PQ worker decode may have solver work (stp_receive_decode_service).
+    pq_pending uint64
     job_frame Stp_Frame
     job_phase uint64
     job_upgrade uint64
@@ -1135,11 +1137,12 @@ func stp_rx_root_admit(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64
 // bytes (so no slot with payload, root flush or idle retirement), no completed
 // lease, whole, codec job, copy retry or sweep in progress (Brevis 9c4143305).
 func stp_receive_quiet(r *Stp_Receiver) bool {
-    return r.used == 0 && r.completed == null && r.completed_charge == 0 && r.whole_head == null && r.maintenance_cursor == 0 && r.root_work_ns == 0 && r.copy_pending == null && r.job_slot == null
+    return r.used == 0 && r.completed == null && r.completed_charge == 0 && r.whole_head == null && r.maintenance_cursor == 0 && r.root_work_ns == 0 && r.copy_pending == null && r.job_slot == null && r.pq_pending == 0
 }
 func stp_receive_work_deadline(r *Stp_Receiver, now uint64) uint64 {
     if now >= 0xffff_ffff_ffff_fffe { return 0xffff_ffff_ffff_ffff }
     if r.maintenance_cursor != 0 { return now }
+    if r.pq_pending != 0 { return now }
     var due uint64 = 0xffff_ffff_ffff_ffff
     if r.root_work_ns != 0 { due = r.root_work_ns }
     if r.copy_pending != null {
@@ -1662,25 +1665,50 @@ func stp_rx_source_has(s *Stp_Rx_Slot, id uint64) bool {
     return (3).(uint64)
 }
 
+// Rust FEC_INLINE_MAX_BLOCKS: a PQ unit of more source blocks is a worker decode.
+const STP_RX_PQ_INLINE_MAX_BLOCKS = 256
+
 // A PQ FEC symbol (Rust MessageDecoder, pq): the unit's fec_pq decoder takes every
-// symbol; on decode the unit is copied into the slot buffer. Results as stp_rx_fec_add.
+// symbol and decodes in place into the slot buffer. A unit of more than 256 blocks
+// is a worker decode (Rust FecRecvState::Worker, ee9ebcf): it holds a decode worker,
+// its decoder is deferred, and the solve runs in budgeted slices from
+// stp_receive_decode_service off the receive path. Results as stp_rx_fec_add.
 #local func pq_fec_add(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) uint64 {
     if (s).done != 0 { return 0 }
     if (s).fec_state == 0 {
         var charge uint64 = fec_pq_decoder_charge((s).unit_len, (s).width)
         if charge == 0 { ((r).telemetry).fec_ingress_dropped_blocks += 1; return 2 }
+        var worker = fec_pq_block_count((s).unit_len, (s).width) > STP_RX_PQ_INLINE_MAX_BLOCKS
+        if worker && stp_rx_worker_full(r) {
+            stp_rx_fec_refused(r, s, true)
+            return 2
+        }
         if stp_rx_charge(r, s, charge + (s).unit_len) == false {
             stp_rx_fec_refused(r, s, false)
             return 2
         }
-        if !fec_pq_decoder_new(*(s).pq_dec, (s).unit_len, (s).width) {
+        (s).buf = stp_rx_alloc(*((r).arena), (s).unit_len)
+        if (s).buf == null || !fec_pq_decoder_new(*(s).pq_dec, (s).unit_len, (s).width) {
+            stp_rx_free(*((r).arena), (s).buf)
+            (s).buf = null
             stp_rx_shrink(r, s, 0)
             ((r).telemetry).fec_ingress_dropped_blocks += 1
             return 2
         }
+        fec_pq_decoder_use_out(*(s).pq_dec, (s).buf)
         (s).pq_live = 1
         (s).remaining = fec_pq_decoder_k(*(s).pq_dec)
         (s).fec_state = 5
+        if worker {
+            fec_pq_decoder_set_deferred(*(s).pq_dec, true)
+            (s).worker = 1
+            (r).workers += 1
+            (r).worker_peak = stp_rx_max((r).worker_peak, (r).workers)
+            if (r).process != null {
+                ((r).process).workers += 1
+                ((r).process).worker_peak = stp_rx_max(((r).process).worker_peak, ((r).process).workers)
+            }
+        }
     }
     if (s).pq_live == 0 { return 0 }
     var result uint64 = fec_pq_decoder_add(*(s).pq_dec, (f).block_id.(uint32), (f).data, (f).data_len)
@@ -1696,18 +1724,20 @@ func stp_rx_source_has(s *Stp_Rx_Slot, id uint64) bool {
     }
     stp_rx_accept(r, s)
     (s).last_ns = stp_rx_clock(r, now)
-    if result != FEC_PQ_DONE { return 0 }
-    (s).buf = stp_rx_alloc(*((r).arena), (s).unit_len)
-    if (s).buf == null || !fec_pq_decoder_recover_into(*(s).pq_dec, (s).buf, (s).unit_len) {
-        stp_rx_clear_payload(r, s)
-        ((r).telemetry).fec_ingress_dropped_blocks += 1
-        return 2
+    if result != FEC_PQ_DONE {
+        if fec_pq_decoder_pending(*(s).pq_dec) { (r).pq_pending = 1 }
+        return 0
     }
+    stp_rx_pq_finish(r, s)
+    return 1
+}
+
+// The unit is decoded in (s).buf: release the decoder.
+#local func stp_rx_pq_finish(r *Stp_Receiver, s *Stp_Rx_Slot) void {
     (s).capacity = (s).unit_len
     fec_pq_decoder_free(*(s).pq_dec)
     (s).pq_live = 0
     (s).remaining = 0
-    return 1
 }
 
 func stp_rx_fec_add(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) uint64 {
@@ -2206,6 +2236,61 @@ func stp_receive_frame(r *Stp_Receiver, f *Stp_Frame, now_ns uint64, rtt_us uint
             stp_rx_emit(r, s, out, (s).unit_len)
         }
     }
+    return (out).flags
+}
+
+// Rust decode_service (ee9ebcf): advance the deferred PQ worker decodes within
+// budget, off the receive path. A unit that finishes is delivered through out as
+// stp_receive_frame would deliver it, and the service stops there so the caller
+// can hand it on; call again for the rest. Returns out.flags.
+func stp_receive_decode_service(r *Stp_Receiver, budget *Wh3Budget, now_ns uint64, out *Stp_Receive_Result) uint64 {
+    stp_receive_release(r)
+    stp_fill((out).([*]uint8), sizeof(Stp_Receive_Result).(uint64), (0).(uint8))
+    if (r).pq_pending == 0 { return 0 }
+    var pending = false
+    for var i uint64 = 0; i < (r).count && !wh3_budget_is_spent(budget) {
+        var s *Stp_Rx_Slot = stp_rx_slot(r, i)
+        i += 1
+        if (s).pq_live == 0 || (s).done != 0 || !fec_pq_decoder_pending(*(s).pq_dec) { continue }
+        var result = fec_pq_decoder_run(*(s).pq_dec, budget)
+        if result == FEC_PQ_NEED_MORE {
+            if fec_pq_decoder_pending(*(s).pq_dec) { pending = true }
+            continue
+        }
+        if result == FEC_PQ_FAILED {
+            ((r).telemetry).fec_ingress_dropped_blocks += 1
+            if (s).segment_total != 0 {
+                (r).pq_pending = 1
+                (out).flags = STP_RX_CLOSE | STP_RX_STOP
+                return (out).flags
+            }
+            stp_rx_clear_payload(r, s)
+            continue
+        }
+        if result != FEC_PQ_DONE { continue }
+        // Done: look again at the rest on the next call.
+        (r).pq_pending = 1
+        stp_rx_pq_finish(r, s)
+        if (s).worker != 0 {
+            var tail uint64 = stp_rx_age(stp_rx_clock(r, now_ns), (s).last_ns)
+            ((r).telemetry).fec_decode_last_tail_ns = tail
+            ((r).telemetry).fec_decode_max_tail_ns = stp_rx_max(((r).telemetry).fec_decode_max_tail_ns, tail)
+        }
+        if (s).segment_total != 0 {
+            var root *Stp_Rx_Slot = stp_rx_find(r, (s).root)
+            if root == null || (root).role != 2 {
+                stp_rx_clear_payload(r, s)
+                (s).done = 1
+                return (out).flags
+            }
+            stp_rx_root_finish(r, root, s, out)
+        } else {
+            stp_rx_emit(r, s, out, (s).unit_len)
+        }
+        return (out).flags
+    }
+    if wh3_budget_is_spent(budget) { pending = true }
+    (r).pq_pending = pending.(uint64)
     return (out).flags
 }
 

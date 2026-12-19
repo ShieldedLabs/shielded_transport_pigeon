@@ -235,6 +235,7 @@ func stp_linux_endpoint_protocol_stats(loop *Stp_Linux_Endpoint) bool {
         pi += (1).(uint64)
     }
     (snapshot).thread_stats = (loop).thread_stats
+    ((snapshot).thread_stats).fec_decode_max_slice_ns = stp_connection_decode_max_slice_ns()
     (snapshot).exchange_processing_ns = (stp_linux_now() - started)
     stp_atomic_add(*((e).protocol_leases), (1).(uint64))
     if (stp_port_publish_stats((e).port, (snapshot).([*]uint8)) == false) {
@@ -290,6 +291,7 @@ func stp_linux_endpoint_run_until(loop *Stp_Linux_Endpoint, until uint64) void {
             return
         }
         stp_endpoint_thread_iteration((*((loop).thread_stats)).(*Stp_Network_Thread_Stats), *((loop).last_loop_start_ns), now)
+        stp_connection_decode_pass_begin()
         if ((loop).active_retry_until > now) {
             var wait uint64 = (loop).active_retry_until
             if (until < wait) {

@@ -1975,6 +1975,51 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
     return 0xffff_ffff_ffff_ffff
 }
 
+// Rust FEC_DECODE_SLICE_NS (ee9ebcf): one pump pass spends at most this on PQ
+// worker decodes, shared by all its connections. Eight's network loop is one
+// thread, so the pass state is per thread; stp_connection_decode_pass_begin
+// starts a pass.
+const STP_FEC_DECODE_SLICE_NS uint64 = 250000
+#thread var stp_decode_pass uint64 = 1
+#thread var stp_decode_pass_seen uint64 = 0
+#thread var stp_decode_pass_start uint64 = 0
+// Rust NetworkThreadStats::fec_decode_max_slice_ns (0807ab1): the longest pass of
+// decode service, first slice start to last slice end.
+#thread var stp_fec_decode_max_slice_ns uint64 = 0
+
+func stp_connection_decode_pass_begin() void { stp_decode_pass += 1 }
+func stp_connection_decode_max_slice_ns() uint64 { return stp_fec_decode_max_slice_ns }
+
+// Rust decode_service: run this connection's due PQ worker decodes within the
+// pass budget; a unit that completes is delivered like one completed by a frame.
+#local func stp_connection_decode_service(c *Stp_Connection, now uint64) void {
+    var clock = ((c).config).monotonic_clock
+    if clock == null || ((c).rx).pq_pending == 0 { return }
+    for (c).receive_pending == 0 && ((((c).message).flags & STP_RX_COMPLETE) == 0) && ((c).rx).pq_pending != 0 && ((c).association).state == 3 {
+        var start uint64 = clock()
+        // A driver that never begins passes gets a fresh budget once the last is 1 ms old.
+        if stp_decode_pass_seen != stp_decode_pass || stp_math_sub(start, stp_decode_pass_start) >= 4 * STP_FEC_DECODE_SLICE_NS {
+            stp_decode_pass_seen = stp_decode_pass
+            stp_decode_pass_start = start
+        }
+        var deadline uint64 = stp_decode_pass_start + STP_FEC_DECODE_SLICE_NS
+        if start >= deadline { return }
+        var budget Wh3Budget = wh3_budget_until(deadline, clock)
+        var flags uint64 = stp_receive_decode_service(*((c).rx), *budget, now, *((c).message))
+        var spent uint64 = stp_math_sub(clock(), stp_decode_pass_start)
+        if spent > stp_fec_decode_max_slice_ns { stp_fec_decode_max_slice_ns = spent }
+        if (flags & STP_RX_COMPLETE) != 0 {
+            ((c).stats).rx_messages_completed += 1
+            return
+        }
+        ((c).message).flags = 0
+        if (flags & STP_RX_CLOSE) != 0 {
+            stp_connection_close(c, now, 4)
+            return
+        }
+    }
+}
+
 #local func stp_connection_service(c *Stp_Connection, now uint64) uint64 {
     var never uint64 = (0xffff_ffff_ffff_ffff).(uint64)
     if (((c).initialized == 0) || (((c).association).state == 4)) {
@@ -2056,6 +2101,7 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
             ((c).message).flags = (0).(uint64)
         }
     }
+    stp_connection_decode_service(c, now)
     if ((c).locally_blocked && ((c).transmit_len != 0)) {
         (c).retry_only = true
         (c).service_deadline = stp_math_min(stp_math_add(now, (500000).(uint64)), stp_connection_maintenance_deadline(c, now))

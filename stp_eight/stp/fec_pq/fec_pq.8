@@ -429,6 +429,7 @@ type FecPqDecoder struct {
     replay uint64
     done bool
     deferred bool
+    out_external bool     // out belongs to the caller (fec_pq_decoder_use_out)
 }
 // A decoder for a len-byte unit at symbol size s; false for an invalid unit.
 func fec_pq_decoder_new(d *FecPqDecoder, len uint64, s uint64) bool {
@@ -455,9 +456,16 @@ func fec_pq_decoder_drop_dec(d *FecPqDecoder) void {
 }
 func fec_pq_decoder_free(d *FecPqDecoder) void {
     fec_pq_decoder_drop_dec(d)
-    if d.out != null { wh3_free(d.out, d.len) }
+    if d.out != null && !d.out_external { wh3_free(d.out, d.len) }
     if d.seen != null { wh3_free(d.seen, d.seen_words * 8) }
     d.* = {0}
+}
+// Decode into the caller's buffer (len bytes, outliving the decoder) instead of
+// one the decoder allocates: the unit is then decoded in place there, with no
+// copy on completion (Rust hands its output Vec over). Call before the first add.
+func fec_pq_decoder_use_out(d *FecPqDecoder, out [*]uint8) void {
+    d.out = out
+    d.out_external = true
 }
 // Leave solver work to run (unless the unit is at most INLINE_SOLVE_BYTES).
 func fec_pq_decoder_set_deferred(d *FecPqDecoder, deferred bool) void { d.deferred = deferred }
