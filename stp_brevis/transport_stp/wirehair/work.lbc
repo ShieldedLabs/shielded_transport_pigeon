@@ -1,0 +1,763 @@
+#incorporātus ā "codec.lbc"
+// Resumable Wirehair work: the synchronous codec split into coarse bounded steps.
+// Copyright (c) 2012-2018 Christopher A. Taylor. BSD-3-Clause; see license.
+//
+// Each phase (create, feed copy/plan, peel, matrix build, expression rows, dense
+// rows, binary rows, elimination, back substitution, peeled re-evaluation, and the
+// symbol/save/recover loops) runs the same row/pivot bodies as codec.lbc and
+// solver.lbc, in the same order, resumable at row granularity. Allocation order
+// and PCG consumption are identical; a zeroed allocation is taken raw and its
+// range zeroed in bounded chunks before anything reads it. GF(256) sums are exact
+// and order-free, so splitting a gathered XOR pass at a step boundary leaves the
+// bytes unchanged. The finished codec equals a synchronous one.
+//
+// Zero-initialize Work once. While BUSY its address MUST remain stable. One work
+// item owns its codec. All pointed-to buffers (including written and recovery
+// descriptors) must remain live until terminal status/cancel. Quota zero
+// performs no work. A step does about quota * STP_WH_WORK_BYTES / 64 bytes of
+// block work (quota 64 is one Rust STEP_BYTES step), finishing the row, pivot
+// row or column scan it is in; the largest indivisible units are one greedy
+// peeling column scan (N words) and one encode/decode symbol (one row of blocks).
+// No clock is sampled here: the owner checks its clock between steps.
+// Work must be disjoint from codec, workspace and every retained input/output
+// buffer/descriptor. Cancellation invalidates create/feed/decode codecs.
+// Encode/save/recover cancellation leaves the codec usable and output unspecified
+// (recover may modify admission_refs scratch). Neither cancellation nor reset
+// erases caller buffers or frees caller-owned workspace.
+// Save invalidates r.rows before touching rows, and publishes it only together
+// with successful terminal completion. Cancelled partial snapshots reject encode.
+// All other output buffers/descriptors/written are usable only after SUCCESS.
+#vulgā prius STP_WH_BUSY = 10;
+#vulgā prius STP_WH_WORK_BYTES = 16384;
+#vulgā Stp_Wh_Pcg;
+#vulgā Stp_Wh_Row;
+#vulgā plexus Stp_Wh_Work {
+ n64 pc; n64 result; n64 mutating; @Stp_Wh_Codec codec;
+ n64 op; n64 sres; n64 z0; n64 z1;
+ // Arguments of the begun operation.
+ n64 mode; n64 message_bytes; n64 block_bytes; @n8 ptr; n64 len; n64 id; n64 capacity; @n64 written; @Stp_Wh_Recovery rec;
+ // Loop cursors.
+ n64 s; n64 i; n64 j; n64 k; n64 e; n64 base; n64 pass; n64 ri; n64 count; n64 set_count;
+ n64 col; n64 rank; n64 dest; n64 inv; n64 best; n64 best_w2; n64 best_refs;
+ n64 dense_bits; n64 temp; n64 value; n64 rows; n64 bits;
+ [1]Stp_Wh_Pcg rng;
+}
+prius WH_PC_CREATE = 1;
+prius WH_PC_FEED_CHECK = 2;
+prius WH_PC_FEED_COPY = 3;
+prius WH_PC_FEED_PLAN = 4;
+prius WH_PC_SOLVE = 10;
+prius WH_PC_PEEL_EDGES = 11;
+prius WH_PC_PEEL = 12;
+prius WH_PC_BUILD_ALLOC = 20;
+prius WH_PC_BUILD_VALUES = 21;
+prius WH_PC_BUILD_CLEAR = 22;
+prius WH_PC_EXPR_BITS = 23;
+prius WH_PC_EXPR_ROWS = 24;
+prius WH_PC_DENSE_ALLOC = 25;
+prius WH_PC_DENSE = 26;
+prius WH_PC_DENSE_INV = 27;
+prius WH_PC_HEAVY = 28;
+prius WH_PC_ROWS = 29;
+prius WH_PC_ELIM_ENC = 40;
+prius WH_PC_ELIM_RHS = 41;
+prius WH_PC_ELIM_GEN = 42;
+prius WH_PC_BACK = 50;
+prius WH_PC_FINISH_PEEL = 51;
+prius WH_PC_SOLVED = 60;
+prius WH_PC_DECODE = 70;
+prius WH_PC_ENCODE = 80;
+prius WH_PC_RECOVERY_ENCODE = 81;
+prius WH_PC_SAVE = 82;
+prius WH_PC_SAVE_COPY = 83;
+prius WH_PC_RECOVER = 84;
+prius WH_PC_RECOVER_COPY = 85;
+prius WH_PC_RECOVER_MISSING = 86;
+prius WH_PC_SUCCESS = 99;
+prius WH_OP_FEED = 1;
+prius WH_OP_DECODE = 2;
+
+#vulgā prōcēdūra stp_wh_work_status(@Stp_Wh_Work w; -> n64;)
+{ sī w == 0 { #refer STP_WH_INVALID_INPUT; } sī w.pc% { #refer STP_WH_BUSY; } #refer w.result%; }
+#vulgā prōcēdūra stp_wh_work_cancel(@Stp_Wh_Work w;)
+{ sī w != 0 { sī w.pc% && w.mutating% && w.codec% != 0 { w.codec%.mode% = 0; }
+  w.pc% = 0; w.result% = STP_WH_INVALID_INPUT; w.codec% = 0; w.mutating% = 0; w.z0% = 0; w.z1% = 0; } }
+#vulgā prōcēdūra stp_wh_work_reset(@Stp_Wh_Work w;)
+{ stp_wh_work_cancel(w,); }
+prōcēdūra wh_work_start(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 mutating; n64 pc; -> n64;)
+{
+ sī w == 0 || w.pc% { #refer STP_WH_INVALID_INPUT; }
+ w.codec% = c; w.mutating% = mutating; w.result% = STP_WH_BUSY; w.op% = 0; w.z0% = 0; w.z1% = 0; w.pc% = pc;
+ #refer STP_WH_BUSY;
+}
+#vulgā prōcēdūra stp_wh_create_begin(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 mode; n64 message_bytes; n64 block_bytes; @n8 workspace; n64 workspace_bytes; -> n64;)
+{
+ n64 start = wh_work_start(w, c, 1, WH_PC_CREATE,); sī start != STP_WH_BUSY { #refer start; }
+ w.mode% = mode; w.message_bytes% = message_bytes; w.block_bytes% = block_bytes; w.ptr% = workspace; w.len% = workspace_bytes;
+ #refer STP_WH_BUSY;
+}
+#vulgā prōcēdūra stp_wh_encoder_feed_begin(@Stp_Wh_Work w; @Stp_Wh_Codec c; @n8 message; n64 len; -> n64;)
+{
+ n64 start = wh_work_start(w, c, 1, WH_PC_FEED_CHECK,); sī start != STP_WH_BUSY { #refer start; }
+ w.ptr% = message; w.len% = len; #refer STP_WH_BUSY;
+}
+#vulgā prōcēdūra stp_wh_decode_begin(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 id; @n8 data; n64 len; -> n64;)
+{
+ n64 start = wh_work_start(w, c, 1, WH_PC_DECODE,); sī start != STP_WH_BUSY { #refer start; }
+ w.id% = id; w.ptr% = data; w.len% = len; #refer STP_WH_BUSY;
+}
+#vulgā prōcēdūra stp_wh_encode_begin(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 id; @n8 out; n64 capacity; @n64 written; -> n64;)
+{
+ n64 start = wh_work_start(w, c, 0, WH_PC_ENCODE,); sī start != STP_WH_BUSY { #refer start; }
+ w.id% = id; w.ptr% = out; w.capacity% = capacity; w.written% = written; #refer STP_WH_BUSY;
+}
+#vulgā prōcēdūra stp_wh_recover_begin(@Stp_Wh_Work w; @Stp_Wh_Codec c; @n8 out; n64 len; -> n64;)
+{
+ n64 start = wh_work_start(w, c, 0, WH_PC_RECOVER,); sī start != STP_WH_BUSY { #refer start; }
+ w.ptr% = out; w.len% = len; #refer STP_WH_BUSY;
+}
+#vulgā prōcēdūra stp_wh_recovery_save_begin(@Stp_Wh_Work w; @Stp_Wh_Codec c; @Stp_Wh_Recovery r; @n8 rows; n64 capacity; -> n64;)
+{
+ n64 start = wh_work_start(w, c, 0, WH_PC_SAVE,); sī start != STP_WH_BUSY { #refer start; }
+ w.rec% = r; w.ptr% = rows; w.capacity% = capacity; #refer STP_WH_BUSY;
+}
+#vulgā prōcēdūra stp_wh_recovery_encode_begin(@Stp_Wh_Work w; @Stp_Wh_Recovery r; n64 id; @n8 out; n64 capacity; @n64 written; -> n64;)
+{
+ n64 start = wh_work_start(w, 0, 0, WH_PC_RECOVERY_ENCODE,); sī start != STP_WH_BUSY { #refer start; }
+ w.rec% = r; w.id% = id; w.ptr% = out; w.capacity% = capacity; w.written% = written; #refer STP_WH_BUSY;
+}
+
+prōcēdūra intexenda wh_spend(n64 left; n64 bytes; -> n64;)
+{ sī bytes >= left { #refer 0; } #refer left - bytes; }
+prōcēdūra wh_w_done(@Stp_Wh_Work w; n64 result;)
+{ w.pc% = 0; w.result% = result; w.codec% = 0; w.mutating% = 0; }
+prōcēdūra wh_w_solved(@Stp_Wh_Work w; n64 result;)
+{ w.sres% = result; w.pc% = WH_PC_SOLVED; }
+prōcēdūra intexenda wh_aligned_used(@Stp_Wh_Codec c; -> n64;)
+{ #refer (c.used% + 7) & 0xfffffffffffffff8; }
+// Zero [arena + start, arena + used) in bounded chunks, then continue at pc.
+prōcēdūra wh_w_zero_then(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 start; n64 pc;)
+{
+ w.z0% = (n64)c.arena% + start; w.z1% = (n64)c.arena% + c.used%;
+ sī w.z1% < w.z0% { w.z1% = w.z0%; } w.pc% = pc;
+}
+prōcēdūra wh_w_zero(@Stp_Wh_Work w; n64 left; -> n64;)
+{
+ n64 bytes = w.z1% - w.z0%; n64 room = left * 4; sī room < 4096 { room = 4096; }
+ sī bytes > room { bytes = room; }
+ memoriam_statue([]n8.{.i=(@n8)w.z0%;.m=bytes;},0,); w.z0% += bytes;
+ #refer wh_spend(left, bytes >> 2,);
+}
+prōcēdūra wh_take64r(@Stp_Wh_Codec c; n64 count; -> []n64;)
+{ #refer wh_take64_opt(c, count, 0,); }
+prōcēdūra intexenda wh_view64(n64 at; n64 count; -> []n64;)
+{ []n64 a; a.i = (@n64)at; a.m = count; #refer a; }
+
+// ---- create / feed ----
+prōcēdūra wh_w_create(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 result = wh_create_layout(c, w.mode%, w.message_bytes%, w.block_bytes%, w.ptr%, w.len%, 0,);
+ sī result { wh_w_done(w, result,); #refer left; }
+ // Encoder recovery stays raw; every other allocation reads as zero.
+ sī c.mode% == 1 { w.z0% = (n64)c.arena%; w.z1% = (n64)c.input%.i + c.input%.m; }
+ nisī { w.z0% = (n64)c.arena%; w.z1% = (n64)c.arena% + c.used%; }
+ w.pc% = WH_PC_SUCCESS; #refer wh_spend(left, 256,);
+}
+prōcēdūra wh_w_feed_check(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ sī c == 0 || c.mode% != 1 || c.row_count% || w.ptr% == 0 || w.len% != c.message_bytes% { wh_w_done(w, STP_WH_INVALID_INPUT,); #refer left; }
+ w.op% = WH_OP_FEED; w.i% = 0; w.pc% = WH_PC_FEED_COPY; #refer left;
+}
+prōcēdūra wh_w_feed_copy(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 id = w.i%; n64 n = c.n%; n64 bb = c.bb%; n64 pitch = c.block_pitch%; @n8 message = w.ptr%;
+ dum id < n && left != 0 {
+  n64 bytes = bb; sī id + 1 == n { bytes = c.final_bytes%; }
+  stp_wh_copy(c.input%[id * pitch], message + (@n8)(id * bb), bytes,); id += 1;
+  left = wh_spend(left, (bytes >> 1) + 16,);
+ }
+ w.i% = id; sī id == n { w.i% = 0; w.pc% = WH_PC_FEED_PLAN; }
+ #refer left;
+}
+prōcēdūra wh_w_feed_plan(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 id = w.i%; n64 n = c.n%;
+ dum id < n && left != 0 {
+  n64 planned = wh_plan_row(c, id, id,); sī planned { c.mode% = 0; wh_w_done(w, planned,); #refer left; }
+  left = wh_spend(left, 64 + c.lengths%[id]% * 16,); id += 1;
+ }
+ w.i% = id; sī id == n { c.row_count% = n; w.pc% = WH_PC_SOLVE; }
+ #refer left;
+}
+prōcēdūra wh_w_decode(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 result = wh_decode_admit(c, w.id%, w.ptr%, w.len%,);
+ sī result == WH_SOLVE_NEEDED { w.op% = WH_OP_DECODE; w.pc% = WH_PC_SOLVE; }
+ nisī { wh_w_done(w, result,); }
+ #refer wh_spend(left, w.len% + 256,);
+}
+prōcēdūra wh_w_settle(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ sī w.op% == WH_OP_FEED { wh_w_done(w, wh_feed_settle(c, w.sres%,),); }
+ nisī { wh_w_done(w, wh_decode_settle(c, w.sres%,),); }
+ #refer left;
+}
+
+// ---- peel (wh_peel) ----
+prōcēdūra wh_w_solve(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ c.used% = c.base_used%; c.alloc_failed% = 0;
+ n64 n = c.n%; n64 rows = c.row_count%; n64 edges = 0;
+ dum n64 r = 0; r < rows { edges += c.lengths%[r]%; r += 1; }
+ n64 z = wh_aligned_used(c,);
+ c.state% = wh_take64r(c, n,); c.cmap% = wh_take64r(c, n + c.mix%,); c.head% = wh_take64r(c, n,);
+ c.edge_row% = wh_take64r(c, edges,); c.edge_next% = wh_take64r(c, edges,);
+ c.degree% = wh_take64r(c, rows,); c.active_xor% = wh_take64r(c, rows,);
+ c.w2% = wh_take64r(c, n,); c.refs% = wh_take64r(c, n,);
+ c.queue% = wh_take64r(c, rows,); c.peel_cols% = wh_take64r(c, n,); c.peel_rows% = wh_take64r(c, n,);
+ c.used_rows% = wh_take64r(c, rows,); sī c.alloc_failed% { wh_w_solved(w, STP_WH_OOM,); #refer left; }
+ c.queue_read% = 0; c.queue_write% = 0; c.peeled% = 0; c.deferred% = 0;
+ w.i% = 0; w.e% = 0; wh_w_zero_then(w, c, z, WH_PC_PEEL_EDGES,);
+ #refer wh_spend(left, rows * 2 + 64,);
+}
+prōcēdūra wh_w_peel_edges(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 rows = c.row_count%; n64 r = w.i%; n64 e = w.e%;
+ dum r < rows && left != 0 {
+  n64 len = c.lengths%[r]%; c.degree%[r]% = len; []n16 t = c.terms%[r]%;
+  dum n64 j = 0; j < len {
+   n64 col = t[j]%; c.edge_row%[e]% = r; c.edge_next%[e]% = c.head%[col]%; c.head%[col]% = e + 1;
+   c.active_xor%[r]% ^= col; c.refs%[col]% += 1; sī len == 2 { c.w2%[col]% += 1; } e += 1; j += 1;
+  }
+  sī len == 1 { c.queue%[c.queue_write%]% = r; c.queue_write% += 1; } r += 1;
+  left = wh_spend(left, len * 32 + 32,);
+ }
+ w.i% = r; w.e% = e; sī r == rows { w.s% = 0; w.pc% = WH_PC_PEEL; }
+ #refer left;
+}
+// s 0: outer loop test; s 1: drain the queue; s 2: greedy column scan, resumable
+// at column granularity (nothing mutates state/w2/refs while it is suspended).
+prōcēdūra wh_w_peel(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 n = c.n%;
+ dum left != 0 {
+  sī w.s% == 0 {
+   sī c.peeled% + c.deferred% >= n { w.pc% = WH_PC_BUILD_ALLOC; #refer left; }
+   w.s% = 1;
+  }
+  sī w.s% == 1 && c.queue_read% < c.queue_write% {
+   n64 r = c.queue%[c.queue_read%]%; c.queue_read% += 1;
+   sī c.degree%[r]% == 1 {
+    n64 col = c.active_xor%[r]%; c.state%[col]% = 1; c.used_rows%[r]% = 1;
+    c.peel_cols%[c.peeled%]% = col; c.peel_rows%[c.peeled%]% = r; c.peeled% += 1;
+    wh_remove_column(c, col,); left = wh_spend(left, c.refs%[col]% * 48,);
+   }
+   left = wh_spend(left, 32,); #prōcēde;
+  }
+  sī w.s% == 1 {
+   sī c.peeled% + c.deferred% == n { w.pc% = WH_PC_BUILD_ALLOC; #refer left; }
+   w.col% = 0; w.best% = n; w.best_w2% = 0; w.best_refs% = 0; w.s% = 2;
+  }
+  n64 col = w.col%; n64 best = w.best%; n64 best_w2 = w.best_w2%; n64 best_refs = w.best_refs%;
+  n64 end = left >> 3; sī end < 1024 { end = 1024; } end += col; sī end > n { end = n; }
+  []n64 state = c.state%; []n64 w2 = c.w2%; []n64 refs = c.refs%;
+  dum col < end {
+   sī state[col]% == 0 && (best == n || w2[col]% > best_w2 || (w2[col]% == best_w2 && refs[col]% >= best_refs)) {
+    best = col; best_w2 = w2[col]%; best_refs = refs[col]%;
+   } col += 1;
+  }
+  left = wh_spend(left, (end - w.col%) * 8,);
+  w.col% = col; w.best% = best; w.best_w2% = best_w2; w.best_refs% = best_refs;
+  sī col < n { #prōcēde; }
+  sī best == n { wh_w_solved(w, STP_WH_ERROR,); #refer left; }
+  c.state%[best]% = 2; c.cmap%[best]% = c.deferred%; c.deferred% += 1; wh_remove_column(c, best,);
+  w.s% = 0; left = wh_spend(left, 64 + c.refs%[best]% * 48,);
+ }
+ #refer left;
+}
+
+// ---- wh_build_matrix ----
+prōcēdūra wh_w_build_alloc(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ c.columns% = c.deferred% + c.mix%; c.pitch% = (c.columns% + 63) >> 6;
+ n64 z = wh_aligned_used(c,);
+ c.expression% = wh_take64r(c, c.n% * c.pitch%,);
+ c.matrix_rows% = c.row_count% - c.peeled% + c.dense% + 6;
+ c.matrix_stride% = (c.columns% + 7) & 0xfffffffffffffff8;
+ c.matrix% = wh_take_raw(c, c.matrix_rows% * c.matrix_stride%,);
+ c.pivots% = wh_take64r(c, c.matrix_rows%,); c.matrix_origins% = wh_take64r(c, c.matrix_rows%,);
+ c.matrix_values% = wh_take64r(c, c.matrix_rows%,);
+ sī c.alloc_failed% { wh_w_solved(w, STP_WH_OOM,); #refer left; }
+ wh_w_zero_then(w, c, z, WH_PC_BUILD_VALUES,); #refer wh_spend(left, 64,);
+}
+prōcēdūra wh_w_build_values(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ dum n64 r = 0; r < c.mix% { c.matrix_values%[r]% = (n64)c.recovery%[(c.n% + r) * c.block_pitch%]; r += 1; }
+ n64 slot = c.mix%;
+ dum n64 col = 0; col < c.n% {
+  sī c.state%[col]% == 2 { c.matrix_values%[slot]% = (n64)c.recovery%[col * c.block_pitch%]; slot += 1; } col += 1;
+ }
+ n64 z = wh_aligned_used(c,);
+ dum slot < c.matrix_rows% {
+  []n8 value = wh_take_raw(c, c.block_pitch%,); c.matrix_values%[slot]% = (n64)value.i; slot += 1;
+ }
+ sī c.alloc_failed% { wh_w_solved(w, STP_WH_OOM,); #refer left; }
+ w.i% = 0; wh_w_zero_then(w, c, z, WH_PC_BUILD_CLEAR,); #refer wh_spend(left, c.n% * 2 + 64,);
+}
+prōcēdūra wh_w_build_clear(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ sī c.mode% == 1 {
+  // See wh_build_matrix: dense/heavy residual RHS and the recovery pitch padding.
+  sī c.bb% < c.block_pitch% {
+   // Pitch padding is at most 7 bytes: plain stores, resumable by column.
+   n64 col = w.i%; n64 pad = c.block_pitch% - c.bb%; n64 pitch = c.block_pitch%;
+   @n8 at = c.recovery%[col * pitch + c.bb%];
+   dum col < c.n% && left != 0 {
+    dum n64 b = 0; b < pad { (at + (@n8)b)% = 0; b += 1; }
+    at += (@n8)pitch; col += 1; left = wh_spend(left, 16,);
+   }
+   w.i% = col; sī col < c.n% { #refer left; }
+  }
+  w.z0% = (n64)c.recovery%[c.n% * c.block_pitch%]; w.z1% = w.z0% + c.mix% * c.block_pitch%;
+ } nisī { w.z0% = (n64)c.recovery%.i; w.z1% = w.z0% + c.recovery%.m; }
+ w.i% = 0; w.pc% = WH_PC_EXPR_BITS; #refer left;
+}
+// wh_expression_rows
+prōcēdūra wh_w_expr_bits(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 col = w.i%; n64 n = c.n%; n64 pitch = c.pitch%;
+ dum col < n && left != 0 {
+  sī c.state%[col]% == 2 { wh_bit(c.expression%[col * pitch:pitch], c.cmap%[col]%,); }
+  col += 1; left = wh_spend(left, 2,);
+ }
+ w.i% = col; sī col == n { w.i% = 0; w.pc% = WH_PC_EXPR_ROWS; }
+ #refer left;
+}
+prōcēdūra wh_w_expr_rows(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ []n64 srcs = scālā_adlocā<n64,>(80,);
+ n64 p = w.i%; n64 pitch = c.pitch%; n64 bb = c.bb%;
+ dum p < c.peeled% && left != 0 {
+  n64 col = c.peel_cols%[p]%; n64 r = c.peel_rows%[p]%;
+  @n8 value = c.recovery%[col * c.block_pitch%];
+  []n64 bits = c.expression%[col * pitch:pitch];
+  srcs[0]% = (n64)wh_input(c, r,); n64 count = 1; n64 blocks = 1;
+  n64 terms = c.lengths%[r]% + 3; []n16 t = c.terms%[r]%;
+  dum n64 j = 0; j < terms {
+   n64 term = t[j]%;
+   sī term != col {
+    sī term >= c.n% { wh_bit(bits, c.deferred% + term - c.n%,); }
+    nisī {
+     stp_wh_xor((@n8)bits.i, (@n8)c.expression%[term * pitch], pitch * 8,);
+     sī c.state%[term]% == 1 { sī count == 80 { stp_wh_xor_gather(value, srcs, count, bb,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)c.recovery%[term * c.block_pitch%]; count += 1; blocks += 1; }
+    }
+   } j += 1;
+  }
+  stp_wh_xor_gather(value, srcs, count, bb,); p += 1;
+  left = wh_spend(left, terms * pitch * 8 + blocks * bb,);
+ }
+ w.i% = p; sī p == c.peeled% { w.pc% = WH_PC_DENSE_ALLOC; }
+ #refer left;
+}
+
+// ---- wh_dense_rows ----
+prōcēdūra wh_w_dense_alloc(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 d = c.dense%; n64 pitch = c.pitch%; n64 bb = c.bb%;
+ n64 z = wh_aligned_used(c,);
+ []n64 dense_bits = wh_take64r(c, d * pitch,);
+ []n64 temp = wh_take64r(c, pitch,); []n8 value = wh_take_raw(c, bb,);
+ []n64 rows = wh_take64r(c, d,); []n64 bits = wh_take64r(c, d,);
+ sī c.alloc_failed% { wh_w_solved(w, STP_WH_OOM,); #refer left; }
+ w.dense_bits% = (n64)dense_bits.i; w.temp% = (n64)temp.i; w.value% = (n64)value.i;
+ w.rows% = (n64)rows.i; w.bits% = (n64)bits.i;
+ stp_wh_pcg_seed(w.rng[0], c.d_seed%, 0,);
+ w.base% = 0; w.s% = 0; wh_w_zero_then(w, c, z, WH_PC_DENSE,); #refer wh_spend(left, 64,);
+}
+// s 0: group start; 1: set-column sum; 2: pass start; 3: pass rows.
+prōcēdūra wh_w_dense(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 d = c.dense%; n64 pitch = c.pitch%; n64 bb = c.bb%; n64 n = c.n%;
+ []n64 dense_bits = wh_view64(w.dense_bits%, d * pitch,); []n64 temp = wh_view64(w.temp%, pitch,);
+ @n8 value = (@n8)w.value%; []n64 rows = wh_view64(w.rows%, d,); []n64 bits = wh_view64(w.bits%, d,);
+ @Stp_Wh_Pcg rng = w.rng[0];
+ []n64 srcs = scālā_adlocā<n64,>(64,);
+ dum left != 0 {
+  n64 s = w.s%; n64 base = w.base%;
+  sī s == 0 {
+   sī base >= n {
+    // Identical RNG consumption to add_invertible_gf2_matrix.
+    stp_wh_pcg_seed(rng, stp_wh_matrix_seed(d,), 0,);
+    w.i% = 0; w.pc% = WH_PC_DENSE_INV; #refer left;
+   }
+   stp_wh_shuffle(rng, rows, d,); stp_wh_shuffle(rng, bits, d,);
+   memoriam_statue([]n8.{.i=(@n8)temp.i;.m=pitch * 8;},0,); memoriam_statue([]n8.{.i=value;.m=bb;},0,);
+   w.set_count% = (d + 1) >> 1; w.i% = 0; w.s% = 1; left = wh_spend(left, d * 4 + pitch * 8 + (bb >> 2),);
+  } aliter sī s == 1 {
+   n64 set_count = w.set_count%; n64 i = w.i%;
+   // value is zero at the group start, so accumulating into it equals the
+   // synchronous overwrite of its first gather.
+   srcs[0]% = (n64)value; n64 nsrc = 1;
+   dum i < set_count && left != 0 {
+    n64 col = base + bits[i]%;
+    sī col < n { @n8 v = wh_term_bits(c, temp, col,); left = wh_spend(left, pitch * 8,); sī v != (@n8)0 {
+     sī nsrc == 64 { stp_wh_xor_gather(value, srcs, nsrc, bb,); srcs[0]% = (n64)value; nsrc = 1; }
+     srcs[nsrc]% = (n64)v; nsrc += 1; left = wh_spend(left, bb,); } } nisī { left = wh_spend(left, 1,); } i += 1;
+   }
+   sī nsrc > 1 { stp_wh_xor_gather(value, srcs, nsrc, bb,); }
+   w.i% = i;
+   sī i == set_count {
+    n64 row = rows[0]%; w.ri% = 1;
+    stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+    stp_wh_xor(wh_rhs(c, row,), value, bb,);
+    w.pass% = 0; w.s% = 2; left = wh_spend(left, pitch * 8 + bb,);
+   }
+  } aliter sī s == 2 {
+   stp_wh_shuffle(rng, bits, d,); n64 count = d >> 1;
+   sī w.pass% { count = count - 1 + (d & 1); }
+   w.count% = count; w.i% = 0; w.s% = 3; left = wh_spend(left, d * 4,);
+  } nisī {
+   n64 set_count = w.set_count%; n64 count = w.count%; n64 i = w.i%; n64 ri = w.ri%;
+   dum i < count && left != 0 {
+    n64 col0 = base + bits[i]%; n64 col1 = base + bits[set_count + i]%;
+    @n8 a = (@n8)0; @n8 b = (@n8)0; n64 na = 0;
+    sī col0 < n { a = wh_term_bits(c, temp, col0,); sī a != (@n8)0 { na = 1; } }
+    sī col1 < n { @n8 v = wh_term_bits(c, temp, col1,); sī v != (@n8)0 { sī na { b = v; na = 2; } nisī { a = v; na = 1; } } }
+    n64 row = rows[ri]%; ri += 1;
+    stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+    stp_wh_xor_step(value, wh_rhs(c, row,), a, b, na, bb,); i += 1;
+    left = wh_spend(left, pitch * 24 + (na + 2) * bb,);
+   }
+   w.i% = i; w.ri% = ri;
+   sī i == count {
+    w.pass% += 1;
+    sī w.pass% < 2 { w.s% = 2; } nisī { w.base% = base + d; w.s% = 0; }
+   }
+  }
+ }
+ #refer left;
+}
+prōcēdūra wh_w_dense_inv(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 d = c.dense%; n64 pitch = c.pitch%; []n64 dense_bits = wh_view64(w.dense_bits%, d * pitch,);
+ @Stp_Wh_Pcg rng = w.rng[0]; n64 row = w.i%;
+ dum row < d && left != 0 {
+  n64 word = 0;
+  dum n64 bit = 0; bit < d {
+   sī (bit & 63) == 0 { word = stp_wh_random64(rng,); }
+   sī (word >> (bit & 63)) & 1 { wh_bit(dense_bits[row * pitch:pitch], c.deferred% + bit,); }
+   bit += 1;
+  }
+  wh_expand(c, row, dense_bits[row * pitch:pitch], 0,); row += 1;
+  left = wh_spend(left, d + c.columns% * 2,);
+ }
+ w.i% = row; sī row == d { w.pc% = WH_PC_HEAVY; }
+ #refer left;
+}
+prōcēdūra wh_w_heavy(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 heavy_cols = c.mix%; sī heavy_cols > 18 { heavy_cols = 18; }
+ dum n64 r = 0; r < 6 {
+  dum n64 j = 0; j < heavy_cols {
+   c.matrix%[(c.dense% + r) * c.matrix_stride% + c.columns% - heavy_cols + j]% = wh_heavy[r * 18 + j]%; j += 1;
+  } r += 1;
+ }
+ n64 z = wh_aligned_used(c,);
+ []n64 bits = wh_take64r(c, c.pitch%,); []n8 value = wh_take_raw(c, c.bb%,);
+ sī c.alloc_failed% { wh_w_solved(w, STP_WH_OOM,); #refer left; }
+ w.bits% = (n64)bits.i; w.dest% = c.dense% + 6; w.i% = 0;
+ wh_w_zero_then(w, c, z, WH_PC_ROWS,); #refer wh_spend(left, 128,);
+}
+prōcēdūra wh_w_rows(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ []n64 srcs = scālā_adlocā<n64,>(80,);
+ n64 pitch = c.pitch%; n64 bb = c.bb%; []n64 bits = wh_view64(w.bits%, pitch,);
+ n64 r = w.i%; n64 dest = w.dest%; n64 rows = c.row_count%;
+ dum r < rows && left != 0 {
+  sī c.used_rows%[r]% == 0 {
+   memoriam_statue([]n8.{.i=(@n8)bits.i;.m=pitch * 8;},0,);
+   @n8 out = wh_rhs(c, dest,); srcs[0]% = (n64)wh_input(c, r,); n64 count = 1; n64 blocks = 1;
+   n64 terms = c.lengths%[r]% + 3; []n16 t = c.terms%[r]%;
+   dum n64 j = 0; j < terms {
+    @n8 v = wh_term_bits(c, bits, t[j]%,);
+    sī v != (@n8)0 { sī count == 80 { stp_wh_xor_gather(out, srcs, count, bb,); srcs[0]% = (n64)out; count = 1; } srcs[count]% = (n64)v; count += 1; blocks += 1; }
+    j += 1;
+   }
+   stp_wh_xor_gather(out, srcs, count, bb,);
+   wh_expand(c, dest, bits, (@n8)0,); c.matrix_origins%[dest]% = r + 1; dest += 1;
+   left = wh_spend(left, terms * pitch * 8 + blocks * bb + c.columns% * 2,);
+  } nisī { left = wh_spend(left, 1,); }
+  r += 1;
+ }
+ w.i% = r; w.dest% = dest;
+ sī r == rows {
+  dum n64 r = 0; r < c.matrix_rows% { c.pivots%[r]% = r; r += 1; }
+  c.replacement% = 0xffffffffffffffff; w.col% = 0; w.rank% = 0; w.s% = 0;
+  sī c.mode% == 1 {
+   n64 k = c.dense%;
+   dum n64 r = c.dense% + 6; r < c.matrix_rows% { c.pivots%[k]% = r; k += 1; r += 1; }
+   dum n64 r = 0; r < 6 { c.pivots%[k]% = c.dense% + r; k += 1; r += 1; }
+   w.pc% = WH_PC_ELIM_ENC;
+  } nisī { w.pc% = WH_PC_ELIM_GEN; }
+  left = wh_spend(left, c.matrix_rows%,);
+ }
+ #refer left;
+}
+
+// ---- wh_eliminate_encoder ----
+prōcēdūra wh_w_elim_enc(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 cols = c.columns%; n64 stride = c.matrix_stride%; n64 rows = c.matrix_rows%;
+ n64 col = w.col%; n64 r = w.i%;
+ dum col < cols && left != 0 {
+  sī w.s% == 0 {
+   n64 found = col;
+   dum found < rows && c.matrix%[c.pivots%[found]% * stride + col]% == 0 { found += 1; }
+   sī found == rows { w.col% = col; wh_w_solved(w, STP_WH_NEED_MORE,); #refer left; }
+   n64 swap = c.pivots%[col]%; c.pivots%[col]% = c.pivots%[found]%; c.pivots%[found]% = swap;
+   @n8 pivot = c.matrix%[c.pivots%[col]% * stride]; n64 diagonal = (pivot + (@n8)col)%; n64 inverse = 1;
+   sī diagonal != 1 { inverse = stp_wh_gf_inv(diagonal,); stp_wh_scale(pivot + (@n8)col, inverse, cols - col,); }
+   w.inv% = inverse; r = col + 1; w.s% = 1;
+   left = wh_spend(left, found - col + cols - col + 8,); #prōcēde;
+  }
+  @n8 pivot = c.matrix%[c.pivots%[col]% * stride];
+  dum r < rows && left != 0 {
+   @n8 target = c.matrix%[c.pivots%[r]% * stride]; n64 scale = (target + (@n8)col)%;
+   sī scale { stp_wh_muladd(target + (@n8)col, pivot + (@n8)col, scale, cols - col,); (target + (@n8)col)% = (n8)scale; left = wh_spend(left, (cols - col) * 2,); }
+   nisī { left = wh_spend(left, 1,); }
+   r += 1;
+  }
+  sī r == rows { (pivot + (@n8)col)% = (n8)w.inv%; col += 1; w.s% = 0; }
+ }
+ w.col% = col; w.i% = r;
+ sī col == cols { w.k% = 0; w.j% = 0; w.pc% = WH_PC_ELIM_RHS; }
+ #refer left;
+}
+prōcēdūra wh_w_elim_rhs(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 cols = c.columns%; n64 stride = c.matrix_stride%; n64 bb = c.bb%;
+ []n64 srcs = scālā_adlocā<n64,>(80,);
+ n64 k = w.k%; n64 j = w.j%;
+ dum k < cols && left != 0 {
+  @n8 row = c.matrix%[c.pivots%[k]% * stride]; @n8 value = wh_rhs(c, c.pivots%[k]%,);
+  srcs[0]% = (n64)value; n64 count = 1;
+  dum j < k && left != 0 {
+   n64 scale = (row + (@n8)j)%;
+   sī scale == 1 {
+    sī count == 80 { stp_wh_xor_gather(value, srcs, count, bb,); count = 1; }
+    srcs[count]% = (n64)wh_rhs(c, c.pivots%[j]%,); count += 1; left = wh_spend(left, bb,);
+   } aliter sī scale { stp_wh_muladd(value, wh_rhs(c, c.pivots%[j]%,), scale, bb,); left = wh_spend(left, bb * 2,); }
+   nisī { left = wh_spend(left, 1,); }
+   j += 1;
+  }
+  sī count > 1 { stp_wh_xor_gather(value, srcs, count, bb,); }
+  sī j < k { #dēsine; }
+  n64 inverse = (row + (@n8)k)%; sī inverse != 1 { stp_wh_scale(value, inverse, bb,); left = wh_spend(left, bb,); }
+  k += 1; j = 0;
+ }
+ w.k% = k; w.j% = j;
+ sī k == cols { w.k% = cols; w.s% = 0; w.pc% = WH_PC_BACK; }
+ #refer left;
+}
+// ---- wh_eliminate (decoder) ----
+prōcēdūra wh_w_elim_gen(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 cols = c.columns%; n64 stride = c.matrix_stride%; n64 rows = c.matrix_rows%; n64 bb = c.bb%;
+ n64 col = w.col%; n64 rank = w.rank%; n64 r = w.i%;
+ dum col < cols && left != 0 {
+  sī w.s% == 0 {
+   n64 found = rank;
+   dum found < rows && c.matrix%[c.pivots%[found]% * stride + col]% == 0 { found += 1; }
+   left = wh_spend(left, found - rank + 1,);
+   sī found == rows { col += 1; #prōcēde; }
+   n64 swap = c.pivots%[rank]%; c.pivots%[rank]% = c.pivots%[found]%; c.pivots%[found]% = swap;
+   @n8 pivot = c.matrix%[c.pivots%[rank]% * stride]; n64 diagonal = (pivot + (@n8)col)%;
+   sī diagonal != 1 {
+    n64 inverse = stp_wh_gf_inv(diagonal,);
+    stp_wh_scale(pivot + (@n8)col, inverse, cols - col,);
+    stp_wh_scale(wh_rhs(c, c.pivots%[rank]%,), inverse, bb,);
+    left = wh_spend(left, cols - col + bb,);
+   }
+   r = rank + 1; w.s% = 1; #prōcēde;
+  }
+  @n8 pivot = c.matrix%[c.pivots%[rank]% * stride]; @n8 pivot_rhs = wh_rhs(c, c.pivots%[rank]%,);
+  dum r < rows && left != 0 {
+   @n8 target = c.matrix%[c.pivots%[r]% * stride]; n64 scale = (target + (@n8)col)%;
+   sī scale {
+    stp_wh_muladd(target + (@n8)col, pivot + (@n8)col, scale, cols - col,);
+    stp_wh_muladd(wh_rhs(c, c.pivots%[r]%,), pivot_rhs, scale, bb,);
+    left = wh_spend(left, (cols - col + bb) * 2,);
+   } nisī { left = wh_spend(left, 1,); }
+   r += 1;
+  }
+  sī r == rows { rank += 1; col += 1; w.s% = 0; }
+ }
+ w.col% = col; w.rank% = rank; w.i% = r;
+ sī col == cols {
+  sī rank != cols {
+   dum n64 i = rank; i < rows {
+    n64 origin = c.matrix_origins%[c.pivots%[i]%]%;
+    sī origin > c.n% { c.replacement% = origin - 1; #dēsine; } i += 1;
+   }
+   wh_w_solved(w, STP_WH_NEED_MORE,); #refer left;
+  }
+  w.k% = cols; w.s% = 0; w.pc% = WH_PC_BACK;
+ }
+ #refer left;
+}
+// ---- wh_finish ----
+prōcēdūra wh_w_back(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 cols = c.columns%; n64 stride = c.matrix_stride%; n64 bb = c.bb%;
+ []n64 srcs = scālā_adlocā<n64,>(80,);
+ n64 back = w.k%; n64 j = w.j%;
+ dum (back != 0 || w.s% != 0) && left != 0 {
+  sī w.s% == 0 { back -= 1; j = back + 1; w.s% = 1; }
+  @n8 row = c.matrix%[c.pivots%[back]% * stride]; @n8 value = wh_rhs(c, c.pivots%[back]%,);
+  srcs[0]% = (n64)value; n64 count = 1;
+  dum j < cols && left != 0 {
+   n64 scale = (row + (@n8)j)%;
+   sī scale == 1 {
+    sī count == 80 { stp_wh_xor_gather(value, srcs, count, bb,); count = 1; }
+    srcs[count]% = (n64)wh_rhs(c, c.pivots%[j]%,); count += 1; left = wh_spend(left, bb,);
+   } aliter sī scale { stp_wh_muladd(value, wh_rhs(c, c.pivots%[j]%,), scale, bb,); left = wh_spend(left, bb * 2,); }
+   nisī { left = wh_spend(left, 1,); }
+   j += 1;
+  }
+  sī count > 1 { stp_wh_xor_gather(value, srcs, count, bb,); }
+  sī j == cols { w.s% = 0; }
+ }
+ w.k% = back; w.j% = j;
+ sī back == 0 && w.s% == 0 { w.i% = 0; w.pc% = WH_PC_FINISH_PEEL; }
+ #refer left;
+}
+prōcēdūra wh_w_finish_peel(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ []n64 srcs = scālā_adlocā<n64,>(80,);
+ n64 p = w.i%; n64 bb = c.bb%;
+ dum p < c.peeled% && left != 0 {
+  n64 col = c.peel_cols%[p]%; n64 r = c.peel_rows%[p]%; @n8 value = c.recovery%[col * c.block_pitch%];
+  srcs[0]% = (n64)wh_input(c, r,); n64 count = 1;
+  n64 terms = c.lengths%[r]% + 3; []n16 t = c.terms%[r]%;
+  dum n64 j = 0; j < terms {
+   n64 term = t[j]%;
+   sī term != col { sī count == 80 { stp_wh_xor_gather(value, srcs, count, bb,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)wh_recovery(c, term,); count += 1; } j += 1;
+  }
+  stp_wh_xor_gather(value, srcs, count, bb,); p += 1;
+  left = wh_spend(left, terms * bb,);
+ }
+ w.i% = p; sī p == c.peeled% { wh_w_solved(w, STP_WH_SUCCESS,); }
+ #refer left;
+}
+
+// ---- symbols, snapshots, recovery ----
+prōcēdūra wh_w_save(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 bytes = stp_wh_recovery_bytes(c,);
+ sī bytes == 0 || w.rec% == 0 || w.ptr% == 0 || w.capacity% < bytes { wh_w_done(w, STP_WH_INVALID_INPUT,); #refer left; }
+ w.rec%.rows% = (@n8)0; w.i% = 0; w.pc% = WH_PC_SAVE_COPY; #refer left;
+}
+prōcēdūra wh_w_save_copy(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 col = w.i%; n64 cols = c.n% + c.mix%; n64 pitch = c.block_pitch%; n64 bb = c.bb%; @n8 rows = w.ptr%;
+ dum col < cols && left != 0 {
+  stp_wh_copy(rows + (@n8)(col * pitch), wh_recovery(c, col,), bb,); col += 1;
+  left = wh_spend(left, (bb >> 1) + 16,);
+ }
+ w.i% = col;
+ sī col == cols {
+  @Stp_Wh_Recovery r = w.rec%;
+  r.n% = c.n%; r.bb% = c.bb%; r.pitch% = c.block_pitch%; r.mix% = c.mix%; r.p_seed% = c.p_seed%;
+  r.prime% = c.prime%; r.mix_prime% = c.mix_prime%; r.rows% = rows; wh_w_done(w, STP_WH_SUCCESS,);
+ }
+ #refer left;
+}
+prōcēdūra wh_w_recover(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ sī c == 0 { wh_w_done(w, STP_WH_INVALID_INPUT,); #refer left; }
+ sī c.mode% == 2 { wh_w_done(w, STP_WH_NEED_MORE,); #refer left; }
+ sī c.mode% != 4 || w.ptr% == 0 || w.len% != c.message_bytes% { wh_w_done(w, STP_WH_INVALID_INPUT,); #refer left; }
+ memoriam_statue([]n8.{.i=c.admission_refs%.i;.m=c.n%;},0,);
+ w.i% = 0; w.pc% = WH_PC_RECOVER_COPY; #refer wh_spend(left, c.n% >> 2,);
+}
+prōcēdūra wh_w_recover_copy(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 r = w.i%; @n8 out = w.ptr%;
+ dum r < c.row_count% && left != 0 {
+  n64 id = c.ids%[r]%; sī id < c.n% {
+   n64 bytes = c.bb%; sī id + 1 == c.n% { bytes = c.final_bytes%; }
+   stp_wh_copy(out + (@n8)(id * c.bb%), wh_input(c, r,), bytes,); c.admission_refs%[id]% = 1;
+   left = wh_spend(left, (bytes >> 1) + 16,);
+  } nisī { left = wh_spend(left, 1,); }
+  r += 1;
+ }
+ w.i% = r;
+ sī r == c.row_count% {
+  sī c.direct_original% == 0 { w.i% = 0; w.pc% = WH_PC_RECOVER_MISSING; } nisī { wh_w_done(w, STP_WH_SUCCESS,); }
+ }
+ #refer left;
+}
+prōcēdūra wh_w_recover_missing(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
+{
+ n64 id = w.i%; @n8 out = w.ptr%;
+ dum id < c.n% && left != 0 {
+  sī c.admission_refs%[id]% == 0 {
+   n64 bytes = c.bb%; sī id + 1 == c.n% { bytes = c.final_bytes%; }
+   wh_symbol(c, id, out + (@n8)(id * c.bb%), bytes,); left = wh_spend(left, bytes * 8,);
+  } nisī { left = wh_spend(left, 1,); }
+  id += 1;
+ }
+ w.i% = id; sī id == c.n% { wh_w_done(w, STP_WH_SUCCESS,); }
+ #refer left;
+}
+
+#vulgā prōcēdūra stp_wh_work_step(@Stp_Wh_Work w; n64 quota; -> n64;)
+{
+ sī w == 0 { #refer STP_WH_INVALID_INPUT; }
+ sī w.pc% == 0 { #refer w.result%; }
+ sī quota == 0 { #refer STP_WH_BUSY; }
+ n64 left = quota * (STP_WH_WORK_BYTES / 64);
+ @Stp_Wh_Codec c = w.codec%;
+ dum w.pc% && left != 0 {
+  n64 pc = w.pc%;
+  sī w.z0% < w.z1% { left = wh_w_zero(w, left,); }
+  aliter sī pc == WH_PC_CREATE { left = wh_w_create(w, c, left,); }
+  aliter sī pc == WH_PC_FEED_CHECK { left = wh_w_feed_check(w, c, left,); }
+  aliter sī pc == WH_PC_FEED_COPY { left = wh_w_feed_copy(w, c, left,); }
+  aliter sī pc == WH_PC_FEED_PLAN { left = wh_w_feed_plan(w, c, left,); }
+  aliter sī pc == WH_PC_SOLVE { left = wh_w_solve(w, c, left,); }
+  aliter sī pc == WH_PC_PEEL_EDGES { left = wh_w_peel_edges(w, c, left,); }
+  aliter sī pc == WH_PC_PEEL { left = wh_w_peel(w, c, left,); }
+  aliter sī pc == WH_PC_BUILD_ALLOC { left = wh_w_build_alloc(w, c, left,); }
+  aliter sī pc == WH_PC_BUILD_VALUES { left = wh_w_build_values(w, c, left,); }
+  aliter sī pc == WH_PC_BUILD_CLEAR { left = wh_w_build_clear(w, c, left,); }
+  aliter sī pc == WH_PC_EXPR_BITS { left = wh_w_expr_bits(w, c, left,); }
+  aliter sī pc == WH_PC_EXPR_ROWS { left = wh_w_expr_rows(w, c, left,); }
+  aliter sī pc == WH_PC_DENSE_ALLOC { left = wh_w_dense_alloc(w, c, left,); }
+  aliter sī pc == WH_PC_DENSE { left = wh_w_dense(w, c, left,); }
+  aliter sī pc == WH_PC_DENSE_INV { left = wh_w_dense_inv(w, c, left,); }
+  aliter sī pc == WH_PC_HEAVY { left = wh_w_heavy(w, c, left,); }
+  aliter sī pc == WH_PC_ROWS { left = wh_w_rows(w, c, left,); }
+  aliter sī pc == WH_PC_ELIM_ENC { left = wh_w_elim_enc(w, c, left,); }
+  aliter sī pc == WH_PC_ELIM_RHS { left = wh_w_elim_rhs(w, c, left,); }
+  aliter sī pc == WH_PC_ELIM_GEN { left = wh_w_elim_gen(w, c, left,); }
+  aliter sī pc == WH_PC_BACK { left = wh_w_back(w, c, left,); }
+  aliter sī pc == WH_PC_FINISH_PEEL { left = wh_w_finish_peel(w, c, left,); }
+  aliter sī pc == WH_PC_SOLVED { left = wh_w_settle(w, c, left,); }
+  aliter sī pc == WH_PC_DECODE { left = wh_w_decode(w, c, left,); }
+  aliter sī pc == WH_PC_ENCODE {
+   wh_w_done(w, stp_wh_encode(c, w.id%, w.ptr%, w.capacity%, w.written%,),); left = 0;
+  } aliter sī pc == WH_PC_RECOVERY_ENCODE {
+   wh_w_done(w, stp_wh_recovery_encode(w.rec%, w.id%, w.ptr%, w.capacity%, w.written%,),); left = 0;
+  }
+  aliter sī pc == WH_PC_SAVE { left = wh_w_save(w, c, left,); }
+  aliter sī pc == WH_PC_SAVE_COPY { left = wh_w_save_copy(w, c, left,); }
+  aliter sī pc == WH_PC_RECOVER { left = wh_w_recover(w, c, left,); }
+  aliter sī pc == WH_PC_RECOVER_COPY { left = wh_w_recover_copy(w, c, left,); }
+  aliter sī pc == WH_PC_RECOVER_MISSING { left = wh_w_recover_missing(w, c, left,); }
+  aliter sī pc == WH_PC_SUCCESS { wh_w_done(w, STP_WH_SUCCESS,); }
+  nisī { stp_wh_work_cancel(w,); w.result% = STP_WH_ERROR; #refer STP_WH_ERROR; }
+ }
+ sī w.pc% { #refer STP_WH_BUSY; }
+ #refer w.result%;
+}

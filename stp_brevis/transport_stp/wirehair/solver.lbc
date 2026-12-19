@@ -1,8 +1,7 @@
 #incorporātus ā "codec.lbc"
 // Sparse solve implementation included in codec.lbc's particle.
-// These synchronous equations are also the source of codec.lbc's persisted
-// continuations: generated incrementally from the production source.
-// Keep allocation order, PCG consumption and RHS indirection identical in both.
+// work.lbc runs the same bodies resumably, phase by phase; keep allocation
+// order, PCG consumption and RHS indirection identical in both (wh2_work_test).
 // Copyright (c) 2012-2018 Christopher A. Taylor. BSD-3-Clause; see license.
 prōcēdūra wh_bit([]n64 bits; n64 bit;)
 { bits[bit >> 6]% ^= 1 << (bit & 63); }
