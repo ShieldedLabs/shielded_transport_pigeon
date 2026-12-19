@@ -10,6 +10,7 @@
 //! (pqIK3 offers up to 64; a Noise IK connect with more than 32 fails InvalidAddress).
 //! HS_MAGIC1=pq makes `serve` listen with a pqIK3 identity (default Noise IK); `connect`
 //! uses the target address's magic1. Both print the negotiated magic2 as `magic2 0x..`.
+//! HS_MAX=BYTES sets the endpoint's maximum message size (default 4 MiB).
 //! ADDRESS is `[ip]:port:magic1:key`, or a Brevis stp_sink line `cursus:IP:PORT:MAGIC1:KEY/`.
 use shielded_transport_pigeon::{pump::Event, pump::port::lockfree::*, stp::*};
 use std::time::{Duration, Instant};
@@ -37,7 +38,7 @@ fn endpoint(port: u16, magic1: u64) -> (Pump, LockfreeEndpoint, IdentityKeyPair)
         port,
         None,
         (1_000_000, 32 << 20, 32 << 20),
-        4 << 20,
+        std::env::var("HS_MAX").ok().map(|v| v.parse().expect("HS_MAX bytes")).unwrap_or(4 << 20),
         NetworkThreadOptions {
             application_protocols: application_protocols(),
             ..Default::default()

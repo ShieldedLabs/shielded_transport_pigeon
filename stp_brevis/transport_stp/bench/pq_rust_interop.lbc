@@ -10,10 +10,15 @@
 //                                               fillers, Cursus last
 //   ... c MYPORT PEERPORT KEYHEX N MIGRATE_MS   also self-migrate every MIGRATE_MS (a message
 //                                               lost to a replaced association is resent)
+//   pq_rust_interop cz MYPORT PEERPORT KEYHEX N SIZE   as c, every message SIZE bytes (up to 40 MB)
+//   pq_rust_interop sz MYPORT COUNT             as s, accepting messages up to 40 MB
+// The client builds every message before connecting (as stp_c cpeer.c 45987f0): building a
+// large one on this only thread after connect stalls socket reads.
 // Build (--ai always):
 //   clb "$PWD/" "$PWD/transport_stp/bench/pq_rust_interop.lbc" /tmp/pq_rust_interop -r --ai --target_linux_nolibc
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = pq_rust_interop_main; }
 #invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
 #invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
 variābilis @STPCtx g_ctx;
 prōcēdūra fail([]n8 why;) {
@@ -28,8 +33,10 @@ prōcēdūra key(@Stp_Endpoint_Identity id; n64 base;)
 }
 prōcēdūra hexval(n8 c; -> n64;) { []n8 digits="0123456789abcdef"; dum n64 i=0; i<16 { sī digits[i]%==c { #refer i; } i+=1; } fail("hex",); #refer 0; }
 prōcēdūra pattern(n64 i; @n8 out; n64 n;) { dum n64 j=0; j<n { (out+(@n8)j)%=(n8)((j*31+i*7+(j>>11)) & 255); j+=1; } }
+variābilis n64 fixed_size; variābilis [4096]@n8 built;
 prōcēdūra size_of(n64 i; -> n64;)
 {
+   sī fixed_size% { #refer fixed_size%; }
    n64 k=i?5;
    sī k==0 { #refer 5; } sī k==1 { #refer 1200; } sī k==2 { #refer 3000; } sī k==3 { #refer 70000; } #refer 1000000;
 }
@@ -38,11 +45,15 @@ prōcēdūra size_of(n64 i; -> n64;)
    [][]n8 a=cli_args();
    sī a.m<3 { cli_print("usage: pq_rust_interop s MYPORT COUNT | c MYPORT PEERPORT KEYHEX N\n",); cli_exit(2,); }
    n1 server=a[0]%[0]%=='s';
-   @n8 mem=stp_linux_memory_init(1073741824,268435456,); adfirmā(mem,);
+   // `z` modes: a 32 MiB PQ unit's receive (~295-423 MB cap) and encoder need more than 256 MiB.
+   n1 big=a[0]%.m==2 && a[0]%[1]%=='z'; n64 reserve=1073741824; n64 limit=268435456; sī big { reserve=4294967296; limit=2147483648; }
+   @n8 mem=stp_linux_memory_init(reserve,limit,); adfirmā(mem,);
    @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
    memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
    c.linux_port%=number(a[1]%,);
-   stp_context_config_default(c,2_000_000,);
+   // `cz` / `sz`: messages up to 40 MB (PQ units up to 32 MiB).
+   n64 maximum=2_000_000; sī a[0]%.m==2 && a[0]%[1]%=='z' { maximum=40_000_000; }
+   stp_context_config_default(c,maximum,);
    // Offer/accept Crosslink and Cursus (0xD6647F915C394A7C, the C core's default
    // application): the C peer (cursus_android tests/stp_pq/cpeer.c) offers only Cursus.
    c.applications.count%=2; c.applications.ids[0]%=0x89444182b302528e; // Crosslink
@@ -59,8 +70,7 @@ prōcēdūra size_of(n64 i; -> n64;)
    @Stp_Endpoint_Identity me=campō_adlocā<Stp_Endpoint_Identity,>(1,).i;
    @Stp_Endpoint_Address to=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
    n64 deadline=stp_now()+40000000000;
-   []n8 want=campō_adlocā<n8,>(1000000,);
-   []n8 prevbuf=campō_adlocā<n8,>(1000000,);
+[]n8 prevbuf=campō_adlocā<n8,>(1000000,);
    []n8 hash=campō_adlocā<n8,>(64,); n1 connected=0; n64 count=number(a[2]%,); n64 done=0;
    sī server {
       key(me,101,); adfirmā(stp_try_listen(sctx,me,),);
@@ -74,7 +84,14 @@ prōcēdūra size_of(n64 i; -> n64;)
       memoriam_statue([]Stp_Endpoint_Address.{.i=to;.m=1;},0,);
       to.ip[15]%=1; to.port%=number(a[2]%,); to.magic%=STP_MAGIC1_PQ;
       dum n64 i=0; i<32 { to.public_key[i]%=(n8)(hexval(kh[2*i]%,)*16+hexval(kh[2*i+1]%,)); i+=1; }
-      sī a.m>5 { sī stp_set_pq_migration(sctx,number(a[5]%,),5000,)==0 { fail("migration",); } }
+      n1 sized=a[0]%.m==2 && a[0]%[1]%=='z';
+      sī sized { sī a.m<6 { fail("cz needs SIZE",); } fixed_size%=number(a[5]%,); sī fixed_size%==0 || fixed_size%>40000000 { fail("SIZE",); } }
+      sī a.m>5 && sized==0 { sī stp_set_pq_migration(sctx,number(a[5]%,),5000,)==0 { fail("migration",); } }
+      sī count>4096 { fail("N over 4096",); }
+      dum n64 i=0; i<count {
+         // Anonymous mappings (mmap PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS).
+         n64 n=size_of(i,); built[i]%=(@n8)stp_linux_call(9,0,n+1,3,0x22,0xFFFFFFFFFFFFFFFF,0,); pattern(i,built[i]%,n,); i+=1;
+      }
       adfirmā(stp_try_connect(sctx,me,to,),);
    }
    n1 sent=0; n64 retries=0; n1 retry=0;
@@ -83,7 +100,7 @@ prōcēdūra size_of(n64 i; -> n64;)
       stp_linux_pump_ingest(sctx,64,stp_now()+1000000,);
       stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
       sī server==0 && connected && sent==0 {
-         n64 n=size_of(done,); pattern(done,want.i,n,);
+         n64 n=size_of(done,); []n8 want=[]n8.{.i=built[done]%;.m=n;};
          []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],want[0:n],);
          sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; }
          stp_free(sctx,b.i,);
@@ -110,7 +127,7 @@ prōcēdūra size_of(n64 i; -> n64;)
             stp_free(sctx,b.i,); done+=1; print("echo {} bytes\n",n,);
          }
          aliter sī ev.kind%==2 {
-            n64 n=size_of(done,);
+            n64 n=size_of(done,); []n8 want=[]n8.{.i=built[done]%;.m=n;};
             n1 dup=0;
             // After a migration resend the peer may echo an earlier message again.
             n64 back=1;
@@ -132,7 +149,7 @@ prōcēdūra size_of(n64 i; -> n64;)
       sī retry { retry=0; adfirmā(stp_try_connect(sctx,me,to,),); }
       stp_linux_pump_wait(sctx,stp_now()+1000000,);
    }
-   sī server==0 && a.m>5 { []n64 k=campō_adlocā<n64,>(2,); adfirmā(stp_pq_migration_stats(sctx,k.i,),); print("migrations started {} completed {}\n",k[0]%,k[1]%,); }
+   sī server==0 && a.m>5 && fixed_size%==0 { []n64 k=campō_adlocā<n64,>(2,); adfirmā(stp_pq_migration_stats(sctx,k.i,),); print("migrations started {} completed {}\n",k[0]%,k[1]%,); }
    sī server {
       // Let the last echo reach the peer before closing.
       n64 linger=stp_now()+3000000000;
