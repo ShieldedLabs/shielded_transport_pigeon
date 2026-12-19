@@ -3019,8 +3019,10 @@ may then be refused when its repair arrives.
 Not covered: a queue in slipstream mode or with an interleave width above 1
 (the shipped width is 1); those send as before.
 
-This implementation enables it per process with `STP_STARTUP_RETAIN=1`, or
-per connection with `SendQueues::set_startup_retain`; it is off otherwise.
+Startup retention is the normal behaviour of every connection, IK and PQ.
+For benchmarks against the old rule this implementation can turn it off per
+process with `STP_STARTUP_RETAIN=0`, or per connection with
+`SendQueues::set_startup_retain(false)`.
 `ConnectionStats.startup_retain` reports `stalled`, `timed_out`, `stall_ns`,
 `peak_bytes`, the retained units and messages, resends, top-up rounds,
 `released_unconfirmed` and `unretained`.

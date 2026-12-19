@@ -9,7 +9,8 @@
 //!       connection, back-to-back messages on one queue through a 1 BDP drop-tail bottleneck, 50 ms RTT, no random
 //!       loss; prints per run sent/delivered/LOST/B/B/latency and the lost id runs placed against the startup-exit
 //!       drop burst, then `RESULT part6 ...: PASS|FAIL`; exits 1 when any message was lost or delivered twice.
-//!       STP_STARTUP_RETAIN=1 only relabels the runs `retain`, for a branch that reads that variable)
+//!       startup retention is on by default and the runs are labelled `retain`; STP_STARTUP_RETAIN=0 turns it off
+//!       and labels them `base`)
 //!
 //! Three processes: this coordinator, a receiver child and a sender child (the same binary, `child rx|tx`), so
 //! getrusage of each child is the CPU of one side only (pump thread, FEC decode workers, its own main thread)
@@ -1439,8 +1440,8 @@ fn part6(rec: &mut Rec, reps: usize, sizes: &[usize], rates: &[f64], secs: f64) 
         _ => vec!["ik", "pq"],
     };
     let tag = match std::env::var("STP_STARTUP_RETAIN").as_deref() {
-        Ok("1") => "retain",
-        _ => "base",
+        Ok("0") => "base",
+        _ => "retain",
     };
     let (mut fails, mut total_lost, mut cases) = (0u64, 0u64, 0u64);
     for &rate in rates {

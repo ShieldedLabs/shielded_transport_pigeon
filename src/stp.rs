@@ -6159,10 +6159,11 @@ pub struct SendQueues {
     /// Most bytes startup retention held at once.
     startup_peak_bytes: u64,
 }
-/// `STP_STARTUP_RETAIN=1` in the environment enables startup retention for new connections.
+/// Startup retention is on for new connections; `STP_STARTUP_RETAIN=0` in the environment turns it
+/// off (for benchmarks against the old rule).
 fn startup_retain_default() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("STP_STARTUP_RETAIN").is_ok_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var("STP_STARTUP_RETAIN").map_or(true, |v| v != "0"))
 }
 /// Sender side of a PQ piece train in flight.
 #[derive(Debug)]
@@ -17349,6 +17350,19 @@ mod tests {
         assert!(q.plain_retained.is_empty());
         assert!(!q.startup_info.stalled);
         assert_eq!(q.startup_info.unretained, 1);
+    }
+
+    /// Startup retention is the default for a new connection (unless the process opted out with
+    /// `STP_STARTUP_RETAIN=0`), and `set_startup_retain(false)` turns it off.
+    #[test]
+    fn startup_retention_is_on_by_default_and_can_be_turned_off() {
+        let opted_out = std::env::var("STP_STARTUP_RETAIN").is_ok_and(|v| v == "0");
+        let mut s = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+        s.startup_service(1_000, true);
+        assert_eq!(s.queues.iter().all(|q| q.startup_retain), !opted_out);
+        s.set_startup_retain(false);
+        s.startup_service(2_000, true);
+        assert!(s.queues.iter().all(|q| !q.startup_retain));
     }
 
     /// New retention ends with startup and never re-arms; a stalled sender stops retaining after
