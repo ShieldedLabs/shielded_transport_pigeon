@@ -17,15 +17,10 @@
  * were made for and are refused (CX_E_CLOSED) on a different one
  * (L3410-L3414).
  *
- * Sender policy (spec-sanctioned simplifications, see SPEC_CHECKLIST stp):
- * messages ≤ one packet capacity go as kind 1 whole frames (several per
- * packet when they fit); larger messages (UPLOADs, big INPUTs) go as kind 2/3
- * plain fragments; no coding, no duplication flags on send. Congestion:
- * AIMD on the spec's loss/RTT definitions with pacing (charge TU+48), startup
- * 4 packets then ≤ 100 pps until an RTT sample (L2671-L2681). Path size: the
- * upward search of 3.14 (rungs 1204…9216; ceiling 1232 over I4T6). The
- * RECEIVE side implements everything (kinds 1,2,3,4,5,6, flags 0x10/0x20,
- * epochs, any TU up to 9216).
+ * Sender and receiver follow the Rust reference (stp_rust) and PROTOCOL.md:
+ * coded units with risk-planned repair, the Rust congestion controller and
+ * pacing, TU discovery, outage and migration. stp_c/PARITY.md records the
+ * parity state and the deliberate differences.
  */
 #ifndef CX_STP_H
 #define CX_STP_H
