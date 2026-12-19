@@ -133,7 +133,7 @@ pub(crate) fn scenarios(desc: &Descriptor, extra: u32) -> Vec<(String, Vec<u32>)
 pub(crate) const ADV_GRID: &[(u32, u32)] = &[(2, 0), (16, 0), (64, 0), (128, 0), (256, 0), (1748, 0), (1748, 64), (4096, 0), (16384, 0), (58369, 0), (60000, 16)];
 
 /// Writes the id lists to `WH3_ADV_OUT` as `k{K}_s64_seed7_len{len}_x{extra}_{name}.ids`;
-/// the oracle (`gen ids K S seed len FILE extra`, see WH3_UPSTREAM_DIFF.md) gives upstream's per-push results.
+/// the oracle (`scripts/wh3_oracle`, `gen ids K S seed len FILE extra`) gives upstream's per-push results.
 #[test]
 #[ignore]
 fn adv_gen() {
