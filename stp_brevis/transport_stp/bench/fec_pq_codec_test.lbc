@@ -39,7 +39,7 @@ prōcēdūra round(n64 len; n64 s; n64 drop; n1 deferred; n64 point;)
    check(st == STP_PQ_ENC_READY, point + 2,);
    n64 k = enc.k%;
    @n8 out = take(len,); @n8 seen = take(stp_pq_seen_bytes(len, s,),); @n8 block = take(s,);
-   check(stp_pq_decoder_init(dec, len, s, out, seen,), point + 3,); dec.deferred% = deferred;
+   check(stp_pq_decoder_init(dec, len, s, out, seen, 1,), point + 3,); dec.deferred% = deferred;
    n64 lost = 0; n64 r = STP_PQ_PUSH_NEED_MORE;
    dum n64 id = 0; id < k {
       n64 bl = stp_pq_encoder_block(enc, id, block, s,);
@@ -85,7 +85,7 @@ prōcēdūra repetition()
    check(stp_pq_encoder_block(enc, 0, block, s - 1,) == 0, 5,);
    check(stp_pq_encoder_block(enc, 7, block, s,) == s && stp_pq_same(block, unit, len,) && (block + (@n8)(s - 1))% == 0, 6,);
    @n8 out = take(len,); @n8 seen = take(8,);
-   check(stp_pq_decoder_init(dec, len, s, out, seen,) && stp_pq_decoder_charge(len, s,) == len + 4096, 7,);
+   check(stp_pq_decoder_init(dec, len, s, out, seen, 1,) && stp_pq_decoder_charge(len, s,) == len + 4096, 7,);
    (block + (@n8)400)% = 1; check(stp_pq_decoder_add(dec, 7, block, s,) == STP_PQ_PUSH_BAD_BLOCK, 8,);
    (block + (@n8)400)% = 0; check(stp_pq_decoder_add(dec, 7, block, s - 1,) == STP_PQ_PUSH_BAD_BLOCK, 9,);
    check(stp_pq_decoder_add(dec, 7, block, s,) == STP_PQ_PUSH_DONE && stp_pq_same(out, unit, len,), 10,);

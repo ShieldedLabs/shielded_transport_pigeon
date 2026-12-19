@@ -4,6 +4,7 @@
 #invocā "association.lbc"
 #invocā "noise.lbc"
 #invocā "wire.lbc"
+#invocā "fec_pq.lbc"
 #vulgā Stp_Applications; #vulgā Stp_Rate_Limits;
 #invocā "wirehair/codec.lbc"
 #invocā "sequence.lbc"
@@ -540,7 +541,8 @@ prōcēdūra stp_connection_receive_resume(@Stp_Connection c; n64 now;)
    @Stp_Frame f=campō_adlocā<Stp_Frame,>(1,).i;
    dum c.receive_pending% && (c.message.flags% & STP_RX_COMPLETE)==0 {
       n64 before=c.receive_cursor%;
-      n64 status=stp_frame_next(stp_connection_plain(c,),c.receive_len%,c.receive_cursor,f,);
+      c.rx.pq%=c.association.pq%; n64 status=0;
+      sī c.rx.pq% { status=stp_frame_next_pq(stp_connection_plain(c,),c.receive_len%,c.receive_cursor,f,); } nisī { status=stp_frame_next(stp_connection_plain(c,),c.receive_len%,c.receive_cursor,f,); }
       sī status!=1 {
          c.receive_pending%=0; stp_receive_release_wholes(c.rx,);
          sī c.receive_withhold%==0 { stp_connection_ack_received_data(c,); }

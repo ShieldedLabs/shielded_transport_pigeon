@@ -111,19 +111,28 @@ prōcēdūra stp_pq_align(@n8 p; -> @n8;) { #refer (@n8)(((n64)p + 63) & (0 - 64
    @Wh3_Descriptor d = campō_adlocā<Wh3_Descriptor,>(1,).i; sī wh3_descriptor_new_pq(d, len, s,) != WH3_OK { #refer 0; }
    #refer wh3_decoder_workspace_bytes(d, STP_PQ_DECODER_EXTRA_ROWS,) + len + 4096;
 }
-// out: len bytes (zeroed here), seen: stp_pq_seen_bytes. 0 for an invalid unit.
-#vulgā prōcēdūra stp_pq_decoder_init(@Stp_Pq_Decoder d; n64 len; n64 s; @n8 out; @n8 seen; -> n1;)
+// out: len bytes (zeroed here when zero; otherwise the caller zeroes every block it does
+// not mark with stp_pq_decoder_mark), seen: stp_pq_seen_bytes. 0 for an invalid unit.
+#vulgā prōcēdūra stp_pq_decoder_init(@Stp_Pq_Decoder d; n64 len; n64 s; @n8 out; @n8 seen; n1 zero; -> n1;)
 {
    n64 k = stp_pq_block_count(len, s,); sī k == 0 { #refer 0; }
    sī k > 1 { sī wh3_descriptor_new_pq(d.desc, len, s,) != WH3_OK { #refer 0; } }
    d.len% = len; d.s% = s; d.k% = k; d.out% = out; d.seen% = seen; d.sys% = 0; d.replay% = 0; d.done% = 0; d.deferred% = 0;
    d.has_dec% = 0; d.ws% = 0; d.ws_bytes% = 0;
    memoriam_statue([]n8.{.i = seen; .m = stp_pq_seen_bytes(len, s,);}, 0,);
-   sī k > 1 { memoriam_statue([]n8.{.i = out; .m = len;}, 0,); }
+   sī k > 1 && zero { memoriam_statue([]n8.{.i = out; .m = len;}, 0,); }
    #refer 1;
 }
 #vulgā prōcēdūra stp_pq_decoder_has(@Stp_Pq_Decoder d; n64 id; -> n1;)
 { #refer ((d.seen% + (@n8)(id / 8))% & ((n8)1 << (id & 7))) != 0; }
+// Source block id is already in place in out (a source-only assembly upgraded to a decoder:
+// Rust SourceOnly::decoder replays its blocks before any repair). Only before any repair.
+#vulgā prōcēdūra stp_pq_decoder_mark(@Stp_Pq_Decoder d; n64 id;)
+{
+   sī id >= d.k% || stp_pq_decoder_has(d, id,) { #refer; }
+   @n8 bit = d.seen% + (@n8)(id / 8); bit% |= (n8)1 << (id & 7); d.sys% += 1;
+   sī d.k% == 1 || d.sys% == d.k% { d.done% = 1; }
+}
 // Whether the next block id needs a solver workspace first (stp_pq_decoder_attach).
 #vulgā prōcēdūra stp_pq_decoder_needs_solver(@Stp_Pq_Decoder d; n64 id; -> n1;)
 { #refer d.k% > 1 && id >= d.k% && d.done% == 0 && d.has_dec% == 0 && d.ws% == 0; }
