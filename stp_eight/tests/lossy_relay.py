@@ -14,6 +14,8 @@ Client talks to [::1]:FRONT (relay forwards to SERVER from BACK); the server tal
                 counted from 1: of those numbered FIRST, FIRST+EVERY, ... (EVERY default 1), drop
                 COUNT. E.g. s2c:24300:200:2 drops every other one of 400 near a 34 MB tail.
                 Repeatable; independent of --dir
+--drop-above B  drop every data datagram of B bytes or more in the applying directions (a
+                size black hole, e.g. --drop-above 1204)
 --log FILE      one line per datagram: seconds since the first data datagram, direction, bytes, verdict
 Prints a summary on SIGTERM or after --seconds."""
 import argparse, heapq, random, select, signal, socket, sys, time
@@ -30,6 +32,7 @@ ap.add_argument("--seconds", type=float, default=300)
 ap.add_argument("--log", default="")
 ap.add_argument("--drop-size", action="append", default=[])
 ap.add_argument("--drop-nth", action="append", default=[])
+ap.add_argument("--drop-above", type=int, default=0)
 a = ap.parse_args()
 rng = random.Random(a.seed)
 log = open(a.log, "w") if a.log else None
@@ -92,6 +95,10 @@ while time.time() < end:
                 if log: log.write("drop\n")
                 continue
         if not hs and applies:
+            if a.drop_above and n >= a.drop_above:
+                stat[d][1] += 1
+                if log: log.write("drop\n")
+                continue
             if dropsize.get((d, n), 0) > 0:
                 dropsize[(d, n)] -= 1; stat[d][1] += 1
                 if log: log.write("drop\n")
