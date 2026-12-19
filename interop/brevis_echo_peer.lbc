@@ -2,8 +2,9 @@
 // (interop/matrix.sh; the common interface is in interop/README.md). Public STP API (Linux).
 //   brevis_echo_peer s MYPORT PEERPORT COUNT [DRAIN_MS]     listen on MYPORT, echo COUNT
 //                                                           messages, linger, PASS
-//   brevis_echo_peer c MYPORT PEERPORT SIZE[,SIZE...] [DELAY_MS]
-//                                                           connect to [::1]:PEERPORT, send each
+//   brevis_echo_peer c MYPORT PEERPORT SIZE[,SIZE...] [DELAY_MS [PEER_IP]]
+//                                                           connect to [::1]:PEERPORT (or to the
+//                                                           IPv6 literal PEER_IP), send each
 //                                                           message, check its echo, PASS/FAIL
 //   sp / cp: as s / c with pqIK3 (the other peers take STP_PQ=1; Brevis has no environment)
 // Keys: a 32-byte secret, byte i = i + base (server 101, client 1). Noise IK: the X25519
@@ -43,6 +44,33 @@ prōcēdūra hex16(n64 h; -> []n8;)
    []n8 digits="0123456789abcdef";
    dum n64 i=0; i<16 { hex_text[i]%=digits[(h>>(60-4*i)) & 15]%; i+=1; }
    #refer hex_text[0:16];
+}
+// An IPv6 literal (hex groups, at most one "::") into to.ip.
+variābilis [8]n64 ip_groups;
+prōcēdūra parse_ip6([]n8 t; @Stp_Endpoint_Address to;)
+{
+   n64 ng=0; n64 gap=99; n64 v=0; n64 nd=0; n64 i=0;
+   dum i<=t.m {
+      sī (i==t.m) || (t[i]%==':') {
+         sī nd>0 { sī ng>=8 { fail("PEER_IP",); } ip_groups[ng]%=v; ng+=1; v=0; nd=0; }
+         sī (i+1<t.m) && (t[i]%==':') && (t[i+1]%==':') { sī gap!=99 { fail("PEER_IP",); } gap=ng; i+=1; }
+      }
+      nisī {
+         []n8 lo="0123456789abcdef"; []n8 up="0123456789ABCDEF"; n8 c=t[i]%; n64 d=99;
+         dum n64 h=0; h<16 { sī (lo[h]%==c) || (up[h]%==c) { d=h; } h+=1; }
+         sī (d==99) || (nd>=4) { fail("PEER_IP",); }
+         v=v*16+d; nd+=1;
+      }
+      i+=1;
+   }
+   sī gap==99 { sī ng!=8 { fail("PEER_IP",); } gap=8; }
+   dum n64 k=0; k<8 {
+      n64 val=0;
+      sī k<gap { val=ip_groups[k]%; }
+      nisī { sī k>=gap+8-ng { val=ip_groups[k-(8-ng)]%; } }
+      to.ip[2*k]%=(n8)(val>>8); to.ip[2*k+1]%=(n8)(val&255);
+      k+=1;
+   }
 }
 variābilis [64]n64 sizes; variābilis n64 nsizes; variābilis [64]@n8 built;
 // One pump pass: socket reads, protocol work, a short wait.
@@ -101,7 +129,7 @@ prōcēdūra pump(@STPCtx sctx;)
    @Stp_Endpoint_Identity them=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; key(them,101,pq,);
    @Stp_Endpoint_Address to=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
    memoriam_statue([]Stp_Endpoint_Address.{.i=to;.m=1;},0,);
-   to.ip[15]%=1; to.port%=number(a[2]%,); to.magic%=them.magic%;
+   to.ip[15]%=1; sī a.m>5 { parse_ip6(a[5]%,to,); } to.port%=number(a[2]%,); to.magic%=them.magic%;
    memoriam_duplicā(to.public_key[0:32],them.public_key[0:32],);
    { []n8 l=a[3]%; n64 v=0; dum n64 i=0; i<=l.m {
         sī (i==l.m) || (l[i]%==',') { sī nsizes%>=64 || v==0 || v>40_000_000 { fail("SIZES",); } sizes[nsizes%]%=v; nsizes%+=1; v=0; }
