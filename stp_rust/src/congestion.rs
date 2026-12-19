@@ -1924,7 +1924,9 @@ pub(crate) mod startup {
                     self.startup_packets -= 1;
                     return 0;
                 }
-                let charge = network_charge(tu.max(bytes)) * 1_000_000;
+                // A queue-TU datagram below the current TU is charged its own size.
+                let _ = tu;
+                let charge = network_charge(bytes) * 1_000_000;
                 self.debt = self.debt.saturating_add(charge.saturating_sub(self.credit));
                 self.credit = self.credit.saturating_sub(charge);
                 return 0;

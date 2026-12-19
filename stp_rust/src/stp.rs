@@ -1371,6 +1371,9 @@ pub struct UnreliableSendBuffer {
     interleave_width: usize,
     interleave_parked: VecDeque<MessageSendContext>,
     interleave_last_packet: Option<u64>,
+    /// The queue TU as a plaintext payload length (PROTOCOL.md "Queue TU"): the datagram size of
+    /// every application-data datagram this queue frames. 0 until the queue first frames.
+    queue_payload_len: usize,
     slipstream: bool,
     slipstream_head: bool,
     slipstream_eligible: Option<bool>,
@@ -3278,6 +3281,7 @@ impl UnreliableSendBuffer {
             interleave_width: 1,
             interleave_parked: VecDeque::new(),
             interleave_last_packet: None,
+            queue_payload_len: 0,
             slipstream: false,
             slipstream_head: true,
             slipstream_eligible: None,
@@ -3693,6 +3697,28 @@ impl UnreliableSendBuffer {
             };
         }
         !f.encoder.is_building()
+    }
+    /// An admitted FEC unit of this queue still has equations to send (the unit holds the queue TU).
+    fn holds_unit(&self) -> bool {
+        let open = |f: &Option<FecSendSlot>| f.as_ref().is_some_and(|f| f.next_id < f.n);
+        let sealing = self.p4_closing && self.fec_rescue_package.is_none();
+        (open(&self.fec_send_slot) && !sealing)
+            || self.fec_suspended.is_some()
+            || self.rescue_ready_count != 0
+            || self.interleave_parked.iter().any(|c| open(&c.fec_send_slot))
+    }
+    /// The queue TU (PROTOCOL.md "Queue TU") as a plaintext payload length, given `current`, the
+    /// payload length of the connection's effective TU. A decrease clamps at once; a raise is taken
+    /// only while no admitted unit is open, so the next unit is admitted at the new TU. Never lowers
+    /// on its own.
+    fn queue_payload(&mut self, current: usize) -> usize {
+        if self.queue_payload_len == 0
+            || self.queue_payload_len > current
+            || (self.queue_payload_len < current && !self.holds_unit())
+        {
+            self.queue_payload_len = current;
+        }
+        self.queue_payload_len
     }
     fn can_emit(&mut self) -> bool {
         self.reclaim_finished_partial();
@@ -6231,6 +6257,8 @@ fn startup_retain_default() -> bool {
 struct PieceTrain {
     first: u64,
     prev: u64,
+    /// Plaintext length of every datagram of the train: the queue TU it was split at.
+    len: usize,
     owner: usize,
     dscp: Dscp,
     rest: VecDeque<Vec<u8>>,
@@ -6644,10 +6672,13 @@ impl SendQueues {
         let kind = seq
             .checked_sub(t.prev)
             .and_then(crate::fec_pq::continuation_kind);
-        let Some(kind) = kind.filter(|_| 1 + bytes.len() <= payload.len()) else {
+        // Every piece is the train's queue TU; a connection TU below it ends the train.
+        let len = t.len;
+        let Some(kind) = kind.filter(|_| 1 + bytes.len() <= len && len <= payload.len()) else {
             self.abandon_piece_train();
             return 0;
         };
+        let payload = &mut payload[..len];
         payload[0] = kind;
         payload[1..1 + bytes.len()].copy_from_slice(bytes);
         payload[1 + bytes.len()..].fill(0xff);
@@ -6773,8 +6804,9 @@ impl SendQueues {
             "TU cannot shrink across a pending copy"
         );
         payload[..bytes.len()].copy_from_slice(&bytes);
-        // A copy is application data: it fills the TU of the datagram that
-        // carries it, including a TU that grew after the original was sent.
+        // A copy is application data: it fills the datagram that carries it. In a data
+        // datagram that is the original's size (its queue TU); an outage probe carrying
+        // it stays at the connection's current TU.
         payload[bytes.len()..].fill(0xff);
         payload[0] = (payload[0] & 0x0f) | TARGET_DUP_COPY;
         self.last_dscp = dscp;
@@ -6782,17 +6814,19 @@ impl SendQueues {
     }
     /// Fills one application-data payload. `payload` is the whole plaintext
     /// capacity of the current effective TU. The result is either 0 (nothing
-    /// to send, no datagram) or exactly `payload.len()`: every datagram that
-    /// carries application bytes is 0xff-padded to the current TU, so its
-    /// size never depends on message lengths. Do not trim the result.
+    /// to send, no datagram) or the plaintext length of the datagram: the queue
+    /// TU of the queue it carries frames from (PROTOCOL.md "Queue TU"), at most
+    /// `payload.len()`, 0xff-padded, so its size never depends on message
+    /// lengths. Do not trim the result.
     fn fill_packet(&mut self, payload: &mut [u8]) -> usize {
         let duplicate = crate::target_validation::duplicate_now(&self.target_state);
         self.fill_packet_with_dup(payload, duplicate)
     }
     fn fill_packet_with_dup(&mut self, payload: &mut [u8], _duplicate: bool) -> usize {
         {
-            if self.target_copy_pending() {
-                return self.take_target_copy(payload);
+            if let Some((_, _, bytes)) = &self.target_duplicate {
+                let len = bytes.len().min(payload.len());
+                return self.take_target_copy(&mut payload[..len]);
             }
             let used = self.fill_piece(payload);
             if used > 0 {
@@ -6828,7 +6862,11 @@ impl SendQueues {
         let mut cursor = 0;
         let mut class = None;
         let mut piece = false;
-        while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
+        // The datagram takes the queue TU of its first frame's queue; later frames come only from
+        // queues with that same queue TU (PROTOCOL.md "Queue TU").
+        let current = payload.len();
+        let mut dlen = current;
+        while cursor + STP_WHOLE_HEADER_SIZE <= dlen {
             self.refresh_queue_rates();
             let mut candidate = None;
             let mut best = (true, true, u8::MAX, u64::MAX);
@@ -6837,9 +6875,11 @@ impl SendQueues {
                 if !self.queue_active[i] || blocked & (1u64 << i) != 0 {
                     continue;
                 }
-                if let Some(tier) =
-                    self.queues[i].fill_tier(payload.len(), payload.len() - cursor, class)
-                {
+                let len = self.queues[i].queue_payload(current);
+                if cursor > 0 && len != dlen {
+                    continue;
+                }
+                if let Some(tier) = self.queues[i].fill_tier(len, len - cursor, class) {
                     let debt = class.is_some()
                         && self.scheduled_bytes[i] > self.service_clock + payload.len() as u64;
                     // Repairs and resends of startup-retained messages go before new messages.
@@ -6853,6 +6893,10 @@ impl SendQueues {
             let Some(i) = candidate else {
                 break;
             };
+            if cursor == 0 {
+                dlen = self.queues[i].queue_payload(current);
+            }
+            let payload = &mut payload[..dlen];
             self.select_packet_owner(i);
             while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
                 let q = &mut self.queues[i];
@@ -6898,6 +6942,7 @@ impl SendQueues {
                         self.piece_train = Some(PieceTrain {
                             first: seq,
                             prev: seq,
+                            len: payload.len(),
                             owner: i,
                             dscp: q.packet_dscp.unwrap_or(Dscp::BestEffort),
                             rest: rest.into(),
@@ -6944,12 +6989,13 @@ impl SendQueues {
             }
             return 0;
         }
+        let payload = &mut payload[..dlen];
         pad_application_payload(payload, cursor);
         // Piece datagrams are never duplicated: redundancy comes from further repair symbols.
         if _duplicate && !piece {
             self.plan_target_copy(payload);
         }
-        payload.len()
+        dlen
     }
     fn plan_target_copy(&mut self, payload: &mut [u8]) {
         let (messages, fec) = target_dup_counts(payload);
@@ -6980,6 +7026,12 @@ impl SendQueues {
                 .insert(self.next_packet_seq, [None, None]);
         }
     }
+}
+static QUEUE_TU_BELOW_CURRENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Diagnostic: application-data datagrams this process sent below the connection's current TU
+/// because their queue still held a smaller queue TU (PROTOCOL.md "Queue TU").
+pub fn queue_tu_below_current_datagrams() -> u64 {
+    QUEUE_TU_BELOW_CURRENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub const MAX_RECV_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Default)]
@@ -15007,8 +15059,11 @@ pub(crate) fn new_reference_pump_with_options(
                             connection_tracking_data.unreliable_send_buffer.fec_prepare_packet(state.send_sequence_number);
                             { unreliable_payload_size = connection_tracking_data.unreliable_send_buffer.fill_packet(&mut packet_memory_send[..payload_size]); }
                             unreliable_payload_size > 0 } {
-                            // Every datagram with application data is exactly the current TU.
-                            assert_eq!(unreliable_payload_size, payload_size, "application data must fill the current TU");
+                            // Every datagram with application data is exactly its queue's TU, at most the current TU.
+                            assert!(unreliable_payload_size <= payload_size, "application data exceeds the current TU");
+                            if unreliable_payload_size < payload_size {
+                                QUEUE_TU_BELOW_CURRENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             let virtual_nonce = state.send_sequence_number;
                             let Some(packet_len) = seal_connected_packet(&mut state.cipher, connection_tracking_data.two_byte_send_prefix,
                                 virtual_nonce, &packet_memory_send[..unreliable_payload_size], &mut packet_memory_encrypted[..], current_time_now_ns) else { return false; };
@@ -15019,7 +15074,7 @@ pub(crate) fn new_reference_pump_with_options(
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::Data, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
                                 &packet_memory_send[..unreliable_payload_size], connection_tracking_data.two_byte_send_prefix);
-                            gate_take(&mut pool_gate, gated, network_charge(state.current_tu), &mut gate_took);
+                            gate_take(&mut pool_gate, gated, network_charge(packet_len as u64), &mut gate_took);
                             state.gate.probe_yielded |= state.gate.probe_deferred;
                             packet_send_allowance_now = packet_send_allowance_now.saturating_sub(1); }
                                     let pacing_burst =
