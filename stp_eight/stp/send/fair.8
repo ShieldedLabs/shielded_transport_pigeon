@@ -26,6 +26,10 @@ func stp_send_has_unsent(q *Stp_Send_Queue) bool {
             return true
         }
     }
+    // Only FEC units (policy 0-4) or plain units with a resend queued can hold unsent data.
+    if (((q).n_p4 == 0) && ((q).n_other == 0) && ((q).n_plain_queued == 0)) {
+        return false
+    }
     for var i uint64 = (q).unit_live; (i < (q).unit_count) {
         var u *Stp_Send_Unit = stp_send_unit_at(q, i)
         (q).unit_visits += 1

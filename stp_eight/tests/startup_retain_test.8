@@ -139,13 +139,14 @@ func main() void {
     u.state = 3; u.source = 0; u.id = 7; u.len = 100; u.width = 40; u.k = 3; u.n = 3; u.sent = 3
     u.finalized = 3; u.delivered = 1; u.sources = 1; u.policy = 4; u.sealed = 1; u.startup = 1
     u.expires = 0xffff_ffff_ffff_ffff; u.topups = 0; u.detached = 0
-    s.state = 3; s.refs = 1; s.newer = 0; s.root_live = 0
+    s.state = 3; s.refs = 1; s.ordinal = q.submit_ordinal; s.root_live = 0
+    q.n_p4_sealed = 1; q.n_sealed_root = 1
     q.startup_bytes = 100
     check(!sq.stp_send_delay_done(*q, 0), "a startup unit short of receipts is kept")
     check(u.n == 7 && u.state == 4 && u.topups == 1, "deficit topped up")
     check(q.startup_info.topup_rounds == 1, "topup_rounds counted")
     // A newer message passes over it: detached, not forgotten.
-    s.newer = 1
+    q.submit_ordinal += 1
     check(!sq.stp_send_delay_done(*q, 0), "rule b keeps a startup unit")
     check(u.detached == 1, "detached")
     // A detached unit past its cap waits for the sweep tick while no sealed root is retained.
