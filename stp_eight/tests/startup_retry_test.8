@@ -1,0 +1,156 @@
+// Startup trial retry (PROTOCOL.md "Startup trial and initial unit assessment"):
+// a lost first 1204 trial is resent once, at once. Mirrors the stp_rust unit tests
+// pq_starts_at_handshake_tu_ik_at_minimum, lost_startup_trial_is_resent_and_succeeds,
+// lost_startup_trial_and_resend_end_startup, lost_prompt_trial_is_not_resent and
+// startup_cancel_drops_pending_resend (stp.rs, 0ce7ee7). Startup states: Candidate=0,
+// Issued=1, Prompt=2, Done=3, Retry=4, RetryIssued=5.
+//   sh 8.exe stp_eight/tests/startup_retry_test.8 -out stp_eight/build/startup_retry_test
+using #import _ "../stp/wire"
+using #import _ "../stp/fec/recovery"
+using #import _ "../stp/connection_cc"
+#import fmt "format"
+#import os "os"
+
+const MS uint64 = 1000000
+const NOW uint64 = 5000000000
+const MIN_TU uint64 = STP_RECOVERY_SMALL
+const STARTUP_TU uint64 = 1204
+const PQ_HANDSHAKE_TU uint64 = 448
+const DONE uint64 = 3
+const RETRY uint64 = 4
+const RETRY_ISSUED uint64 = 5
+const PROMPT uint64 = 2
+
+#local var cc Stp_Connection_CC
+var failures uint64 = 0
+func check(ok bool, what string) void {
+    if !ok { failures += 1; fmt.Println("FAIL {}", what) }
+}
+
+// Rust finish_upward_probe(success, sent, now) with nothing waiting to send.
+#local func finish(s *Stp_Connection_CC, success bool, sent uint64, now uint64) void {
+    stp_connection_cc_finish_upward(s, success.(uint64), sent, now, 0)
+}
+#local func guard(s *Stp_Connection_CC) bool { return stp_recovery_geometry_guard(*s.recovery) != 0 }
+#local func unresolved(s *Stp_Connection_CC) bool { return stp_recovery_assessment_unresolved(*s.recovery) != 0 }
+#local func state(s *Stp_Connection_CC) uint64 { return stp_recovery_startup_state(*s.recovery) }
+
+// Noise IK connection with its startup trial issued (sent at NOW).
+#local func ik_trial_issued() *Stp_Connection_CC {
+    stp_connection_cc_init(*cc, NOW)
+    check(stp_connection_cc_prepare_upward(*cc, NOW), "ik: startup trial due at once")
+    check(cc.probe_size == STARTUP_TU, "ik: trial is 1204")
+    cc.probe_sent_ns = NOW
+    return *cc
+}
+
+func pq_starts_at_handshake_tu_ik_at_minimum() void {
+    stp_connection_cc_init(*cc, NOW)
+    check(cc.current_tu == MIN_TU, "ik starts at MIN_TU")
+    check(stp_recovery_upward_plan(*cc.recovery, MIN_TU, 0, 0, NOW).v0 == STARTUP_TU, "ik plan 1204")
+    stp_connection_cc_init(*cc, NOW)
+    cc.current_tu = PQ_HANDSHAKE_TU // connection.8 protocol_ready for pqIK3
+    var s = *cc
+    check(stp_connection_cc_prepare_upward(s, NOW), "pq: startup trial due at once")
+    check(s.probe_size == STARTUP_TU, "pq: trial 1204")
+    check(unresolved(s), "pq: unresolved")
+    s.probe_sent_ns = NOW
+    finish(s, false, NOW, NOW + 50 * MS)
+    check(unresolved(s), "pq: one lost trial is resent")
+    check(stp_connection_cc_prepare_upward(s, NOW + 50 * MS), "pq: the resend is due at once")
+    check(s.probe_size == STARTUP_TU, "pq: resend 1204")
+    s.probe_sent_ns = NOW + 50 * MS
+    finish(s, false, NOW + 50 * MS, NOW + 100 * MS)
+    check(s.current_tu == PQ_HANDSHAKE_TU, "pq: a failed probe keeps the handshake TU")
+    check(!unresolved(s), "pq: resolved")
+    var first = stp_recovery_probe_size(*s.recovery, s.current_tu)
+    stp_recovery_scheduled_probe_sent(*s.recovery, NOW, first)
+    var second = stp_recovery_probe_size(*s.recovery, s.current_tu)
+    check((first == MIN_TU && second == PQ_HANDSHAKE_TU) || (first == PQ_HANDSHAKE_TU && second == MIN_TU), "pq: outage probes MIN_TU and 448")
+    stp_connection_cc_downshift(s, NOW + 100 * MS, 0, 0)
+    check(s.current_tu == MIN_TU, "pq: recovery drops to MIN_TU")
+}
+
+func lost_startup_trial_is_resent_and_succeeds() void {
+    var s = ik_trial_issued()
+    finish(s, false, NOW, NOW + 60 * MS)
+    check(s.current_tu == MIN_TU, "a: MIN_TU")
+    check(s.probe_failed_count == 0, "a: the first loss is no upward failure")
+    check(state(s) == RETRY, "a: Retry")
+    check(unresolved(s), "a: unresolved")
+    check(guard(s), "a: guard kept")
+    var due = stp_connection_cc_upward_due(s, NOW + 60 * MS)
+    check(due.has && due.due == NOW, "a: no send-attempt floor")
+    check(stp_connection_cc_prepare_upward(s, NOW + 60 * MS), "a: resend issued")
+    check(s.probe_size == STARTUP_TU, "a: the resend is the same size, no bisection")
+    check(state(s) == RETRY_ISSUED, "a: RetryIssued")
+    s.probe_sent_ns = NOW + 60 * MS
+    finish(s, true, NOW + 60 * MS, NOW + 100 * MS)
+    check(s.current_tu == STARTUP_TU, "a: promoted to 1204")
+    check(state(s) == PROMPT, "a: Prompt")
+    check(!unresolved(s), "a: resolved")
+    check(guard(s), "a: guard through the prompt second trial")
+    check(stp_connection_cc_prepare_upward(s, NOW + 100 * MS), "a: prompt second trial at once")
+    check(s.probe_size == 1452, "a: 1452")
+    check(guard(s), "a: guard while 1452 in flight")
+    s.probe_sent_ns = NOW + 100 * MS
+    finish(s, true, NOW + 100 * MS, NOW + 140 * MS)
+    check(s.current_tu == 1452, "a: 1452 promoted")
+    check(!guard(s), "a: guard over")
+}
+
+func lost_startup_trial_and_resend_end_startup() void {
+    var s = ik_trial_issued()
+    finish(s, false, NOW, NOW + 60 * MS)
+    check(stp_connection_cc_prepare_upward(s, NOW + 60 * MS), "b: resend issued")
+    s.probe_sent_ns = NOW + 60 * MS
+    finish(s, false, NOW + 60 * MS, NOW + 120 * MS)
+    check(s.current_tu == MIN_TU, "b: MIN_TU")
+    check(state(s) == DONE, "b: Done")
+    check(!unresolved(s), "b: resolved")
+    check(!guard(s), "b: guard over")
+    check(s.probe_failed_count == 1, "b: one upward failure")
+    var plan = stp_recovery_upward_plan(*s.recovery, MIN_TU, NOW + 60 * MS, 1, NOW + 120 * MS)
+    check(plan.v2 != 0 && plan.v0 == (MIN_TU + STARTUP_TU) / 2 && plan.v1 == NOW + 560 * MS, "b: bisection below 1204 after the floor")
+    check(!stp_connection_cc_prepare_upward(s, NOW + 120 * MS), "b: no third prompt attempt")
+}
+
+func lost_prompt_trial_is_not_resent() void {
+    var s = ik_trial_issued()
+    finish(s, false, NOW, NOW + 60 * MS)
+    check(stp_connection_cc_prepare_upward(s, NOW + 60 * MS), "c: resend issued")
+    s.probe_sent_ns = NOW + 60 * MS
+    finish(s, true, NOW + 60 * MS, NOW + 100 * MS)
+    check(stp_connection_cc_prepare_upward(s, NOW + 100 * MS), "c: prompt trial")
+    check(s.probe_size == 1452, "c: 1452")
+    s.probe_sent_ns = NOW + 100 * MS
+    finish(s, false, NOW + 100 * MS, NOW + 160 * MS)
+    check(s.current_tu == STARTUP_TU, "c: stays 1204")
+    check(state(s) == DONE, "c: Done")
+    check(!guard(s), "c: guard over")
+    check(s.probe_failed_count == 1, "c: one upward failure")
+    check(!stp_connection_cc_prepare_upward(s, NOW + 160 * MS), "c: ordinary floor applies")
+    var due = stp_connection_cc_upward_due(s, NOW + 160 * MS)
+    check(due.has && due.due >= NOW + 600 * MS, "c: next attempt after the floor")
+}
+
+func startup_cancel_drops_pending_resend() void {
+    var s = ik_trial_issued()
+    finish(s, false, NOW, NOW + 60 * MS)
+    check(state(s) == RETRY, "d: Retry")
+    stp_recovery_startup_cancel(*s.recovery)
+    check(!unresolved(s), "d: resolved")
+    check(!guard(s), "d: guard over")
+    var plan = stp_recovery_upward_plan(*s.recovery, MIN_TU, NOW, 0, NOW + 60 * MS)
+    check(plan.v2 != 0 && plan.v0 == 1452, "d: ordinary coarse search, no bound recorded")
+}
+
+func main(args []string) void {
+    pq_starts_at_handshake_tu_ik_at_minimum()
+    lost_startup_trial_is_resent_and_succeeds()
+    lost_startup_trial_and_resend_end_startup()
+    lost_prompt_trial_is_not_resent()
+    startup_cancel_drops_pending_resend()
+    if failures != 0 { fmt.Println("startup_retry_test: {} failures", failures); os.Exit(1) }
+    fmt.Println("startup_retry_test: ok")
+}

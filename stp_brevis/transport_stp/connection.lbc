@@ -116,6 +116,11 @@
    n64 sr_enabled; n64 sr_over; n64 sr_timed_out; n64 sr_stall_ns; n64 sr_mark_ns; n64 sr_peak_bytes;
    n64 local_service_has_data; n64 pass_open; n64 pass_has_data; n64 local_service_fill_empty; n64 local_service_drops_before; n64 local_service_budget_reason;
    n64 encode_tick_now; n64 encode_tick_deadline;
+   // This pass's encode slice was granted (encode_tick_deadline, shared by the encode
+   // service and encoders started while packets are built). With encode work still
+   // pending the pump ends its epoch, so the driver flushes TX and ingests datagrams
+   // (ACKs) before the next slice (Rust: one FEC_ENCODE_SLICE_NS slice per pump pass).
+   n64 encode_slice_ran;
    n64 service_now; n64 service_deadline; n64 pace_wake_ns; n64 pacing_granted; n64 pacing_remaining; n64 rate_upps; n64 allowed_flight; n64 out_held; n64 out_want; n1 tu_settled; n1 retry_only; n1 retry_done; n1 service_resume;
 }
 // Snapshot is a copy: provisional receive bursts and an unfinished caller service
@@ -1199,7 +1204,7 @@ prōcēdūra stp_connection_tx_build(@Stp_Connection c; n64 now; @Stp_Connection
       n64 deadline=0;
       sī c.config.monotonic_clock%!=0 {
          sī c.encode_tick_deadline%!=0 && c.encode_tick_now%==now { deadline=c.encode_tick_deadline%; }
-         nisī { deadline=c.config.monotonic_clock%()+STP_ENCODE_DRIVE_BUDGET_NS; c.encode_tick_now%=now; c.encode_tick_deadline%=deadline; }
+         nisī { deadline=c.config.monotonic_clock%()+STP_ENCODE_DRIVE_BUDGET_NS; c.encode_tick_now%=now; c.encode_tick_deadline%=deadline; c.encode_slice_ran%=1; }
       }
       stp_send_multi_encode_budget(c.send,c.config.monotonic_clock%,deadline,);
       sī stp_send_multi_encode_drive(c.send,) && c.config.monotonic_clock%!=0 {
