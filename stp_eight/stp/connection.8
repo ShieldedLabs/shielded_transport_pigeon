@@ -212,6 +212,11 @@ type Stp_Connection struct {
     encode_slice_now uint64
     service_deadline uint64
     pacing_granted uint64
+    // Rust pace_wake_ns: when a pacing-limited pass expects a batch of credit (0: not limited).
+    pace_wake_ns uint64
+    // The service deadline before the 500 us active retry, and whether that retry applies.
+    service_base_deadline uint64
+    service_active_retry uint64
     pacing_remaining uint64
     rate_upps uint64
     allowed_flight uint64
@@ -381,6 +386,8 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
     (c).network_credit = (0).(uint64)
     (c).network_pacing_ns = now
     (c).pacing_granted = (0).(uint64)
+    (c).pace_wake_ns = (0).(uint64)
+    (c).service_active_retry = (0).(uint64)
     (c).pacing_remaining = (0).(uint64)
     (c).rate_upps = (0).(uint64)
 }
@@ -1503,9 +1510,20 @@ func stp_connection_maintenance_deadline(c *Stp_Connection, now uint64) uint64 {
     if ((c).locally_blocked || ((c).shrink_phase != 0)) {
         eligible = (0).(uint64)
     }
-    var wait uint64 = stp_math_max(((1000000000000000).(uint64) / stp_math_max((c).rate_upps, (1).(uint64))), (1).(uint64))
-    if (((c).pacing_remaining != 0) && (((c).startup_packets != 0) || ((c).network_credit >= (stp_cc_network_charge(((c).cc).current_tu) * (1000000).(uint64))))) {
-        wait = (0).(uint64)
+    // Pacing-limited: the pump wakes for this peer when a batch of credit has accrued, not on
+    // the active-retry poll (Rust 0554cbe pace_wake_ns).
+    var wait uint64 = (0).(uint64)
+    if !(((c).pacing_remaining != 0) && (((c).startup_packets != 0) || ((c).network_credit >= (stp_cc_network_charge(((c).cc).current_tu) * (1000000).(uint64))))) {
+        var rate uint64 = stp_math_mul((c).rate_upps, (1).(uint64))
+        wait = stp_math_max(stp_cc_pacing_batch_wait_ns(rate, ((c).cc).current_tu, stp_connection_pace_quantum_ns(c), (c).network_credit, (c).network_debt), (1).(uint64))
+    }
+    (c).pace_wake_ns = (0).(uint64)
+    if ((eligible != 0) && (wait > 0)) {
+        (c).pace_wake_ns = stp_math_add((c).network_pacing_ns, wait)
+        if ((c).service_active_retry != 0) && (((c).cc).in_outage == 0) {
+            // due at the batch (at least PACE_MIN_WAIT_NS away), not at the 500 us poll
+            (c).service_deadline = stp_math_min((c).service_base_deadline, stp_math_max((c).pace_wake_ns, stp_math_add((c).service_now, STP_PACE_QUANTUM_MIN_NS)))
+        }
     }
     // Rust observed_ns: a fresh monotonic read at the pass end, not the pass clock.
     // Packet boundaries inside a pass only overwrite the plan, so they defer
@@ -1586,7 +1604,9 @@ func stp_connection_local_yield(c *Stp_Connection, now uint64, reason uint64) vo
         var earned uint64 = stp_cc_rate_mul_div(rate, stp_math_sub(now, (c).network_pacing_ns), (1000000000).(uint64))
         var payment uint64 = stp_math_min((c).network_debt, (earned / (2).(uint64)))
         var raw uint64 = stp_math_add((c).network_credit, (earned - payment))
-        clip = stp_cc_rate_mul_div(stp_math_sub(raw, stp_math_mul(charge, (4000000).(uint64))), (1000000000).(uint64), stp_math_max(rate, (1).(uint64)))
+        // over the backlogged credit cap (Rust 0554cbe: a batch plus the wake slack)
+        var cap uint64 = stp_cc_pacing_cap((c).rate_upps, ((c).cc).current_tu, stp_connection_pace_quantum_ns(c))
+        clip = stp_cc_rate_mul_div(stp_math_sub(raw, cap), (1000000000).(uint64), stp_math_max(rate, (1).(uint64)))
     }
     var pause uint64 = stp_math_min(stp_math_min(stp_math_sub(now, ((c).cc).local_plan_observed_ns), stp_math_sub(now, late)), clip)
     var reason uint64 = (0).(uint64)
@@ -1673,6 +1693,10 @@ func stp_connection_risk_sync(c *Stp_Connection) void {
         ((c).cc).risk_rescale_pending = (0).(uint64)
         stp_target_risk_rescale(*(((c).primary).risk), ((c).cc).risk_rescale_old, ((c).cc).risk_rescale_new)
     }
+}
+// Rust pace_quantum_ns: from the delay controller's base RTT.
+func stp_connection_pace_quantum_ns(c *Stp_Connection) uint64 {
+    return stp_cc_pace_quantum_ns(stp_delay_floor_or(*(((c).cc).delay), (((c).cc).delay).min_rtt_ns))
 }
 func stp_connection_data_active(c *Stp_Connection) bool {
     return (stp_connection_has_data(c) != 0) || (((c).cc).tail < (c).idle_probe_app_frontier)
@@ -2029,7 +2053,7 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
     stp_target_risk_rate(*(((c).primary).risk), *(((c).primary).cfg), now, risk_rate, ((c).cc).event_rate_upps, mode, rtt, has_app, risk_rate, app_allowed, app_tail.data)
     // Old larger packets count at their maximum cost on a downshift (inside allowed_flight).
     (c).allowed_flight = stp_connection_cc_allowed_flight(*((c).cc), now, rate)
-    (c).pacing_granted = stp_cc_byte_pacing_grant(rate, ((c).cc).current_tu, now, *((c).network_pacing_ns), *((c).network_credit), *((c).network_debt), (((((c).cc).app_limited != 0) || ((hold).gated && (hold).refused))).(uint64), ((((c).network_seed == 0) && (((c).cc).startup_rtt_ns != 0))).(uint64))
+    (c).pacing_granted = stp_cc_byte_pacing_grant(rate, ((c).cc).current_tu, now, *((c).network_pacing_ns), *((c).network_credit), *((c).network_debt), (((((c).cc).app_limited != 0) || ((hold).gated && (hold).refused))).(uint64), ((((c).network_seed == 0) && (((c).cc).startup_rtt_ns != 0))).(uint64), stp_connection_pace_quantum_ns(c))
     if (((c).cc).startup_rtt_ns != 0) {
         (c).startup_packets = (0).(uint64)
     }
@@ -2071,10 +2095,9 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
     (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add((c).last_sent_data_ns, (5000000001).(uint64)))
     (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_upward_deadline(c, now))
     (c).service_deadline = stp_math_min((c).service_deadline, (((c).cc).recovery).next_probe)
-    // V7-3: unsent data cannot progress in outage; only ACK feedback retries.
-    if (c.cc.in_outage == 0 && (stp_connection_has_data(c) != 0 || c.transmit_len != 0)) || c.active_ack_feedback {
-        (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add(now, (500000).(uint64)))
-    }
+    // V7-3: unsent data cannot progress in outage. Rust b85a745: a connection whose only
+    // active work is ACK feedback is due at its ACK timer, not on the 500 us poll.
+    (c).service_active_retry = ((c.cc.in_outage == 0 && (stp_connection_has_data(c) != 0 || c.transmit_len != 0))).(uint64)
     if ((((c).association).crypto).has_previous) {
         (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add((((c).association).crypto).previous_deadline, (1).(uint64)))
     }
@@ -2087,6 +2110,10 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
             i = (u).pool_next
         }
         qi += (1).(uint64)
+    }
+    (c).service_base_deadline = (c).service_deadline
+    if ((c).service_active_retry != 0) {
+        (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add(now, (500000).(uint64)))
     }
     return (c).service_deadline
 }

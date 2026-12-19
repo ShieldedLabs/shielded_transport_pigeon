@@ -57,7 +57,7 @@ fn main() {
     let (pump, mut ep) = new_pump_with_options(
         port,
         None,
-        (1_000_000, 32 << 20, 32 << 20),
+        (1_000_000, 64 << 20, 64 << 20),
         64 << 20,
         NetworkThreadOptions { application_protocols: vec![0xD664_7F91_5C39_4A7C], ..Default::default() },
     );
