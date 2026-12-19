@@ -1137,7 +1137,7 @@ fn risk_rows(
         rec.put(part, n, &format!("{size}p_time_mean"), magic, p_mean);
         rec.put(part, n, &format!("{size}pqueue_time_frac"), magic, (d("risk_qd2_ns") + d("risk_qd3_ns") + d("risk_qd4_ns")) / t);
         eprintln!(
-            "  {part} {n} {magic} {size}p>1%_frac={:.3} p_mean={p_mean:.4} pbands(=1/2/5/10/20/<30/=30%)={} qd/qdref(<.25/.5/.75/1/>=1/none)={}",
+            "  {part} {n} {magic} {size}p>1%_frac={:.3} p_mean={p_mean:.4} pbands(=1/2/5/10/12.5/<15/=15%)={} qd/qdref(<.25/.5/.75/1/>=1/none)={}",
             d("risk_probe_ns") / t,
             bands.join("/"),
             qd.join("/")

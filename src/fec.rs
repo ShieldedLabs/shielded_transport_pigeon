@@ -1837,7 +1837,7 @@ pub mod target_validation {
         rand: RandState,
         rand_guard_until_ns: u64,
         /// The design-loss model (PROTOCOL.md, "Design loss and risk"), set by the first `risk_rate`: p from
-        /// the rate and queue signals with the 1% floor and 30% cap, the risk anchor carrying the
+        /// the rate and queue signals with the 1% floor and 15% cap, the risk anchor carrying the
         /// sustained-delivery ratchet and app evidence, no background-loss estimator. Both handshakes use it;
         /// `false` only in unit tests of the earlier IK risk ramp.
         design: bool,
@@ -2101,7 +2101,7 @@ pub mod target_validation {
             } else {
                 s.trace.floor_ns += dt;
             }
-            let band = [P_FLOOR_PQ, 0.02, 0.05, 0.10, 0.20, PHI_PQ - 1e-9].iter().position(|&b| p <= b).unwrap_or(6);
+            let band = [P_FLOOR_PQ, 0.02, 0.05, 0.10, 0.125, PHI_PQ - 1e-9].iter().position(|&b| p <= b).unwrap_or(6);
             s.trace.ratio_band_ns[band] += dt;
             s.trace.p_ppm_us += (p * 1e6) as u64 * (dt / 1000);
             let qd = s.latest_rtt_ns.saturating_sub(s.min_rtt_ns);
@@ -3072,7 +3072,7 @@ pub mod target_validation {
         plan_with_policy(k, selector, profile, mix_draw, loss, tv_override(), pq)
     }
     /// PQ design loss cap (IK keeps `RiskConfig::phi`, 0.1).
-    pub(crate) const PHI_PQ: f64 = 0.30;
+    pub(crate) const PHI_PQ: f64 = 0.15;
     /// PQ design loss floor: the constant base design loss of a PQ connection (no background estimator).
     pub(crate) const P_FLOOR_PQ: f64 = 0.01;
     /// PQ duplicates whole-frame datagrams (stepped risk 1, with the latch) at design loss at or above this.
@@ -3718,8 +3718,8 @@ pub mod target_validation {
         }
         #[test]
         fn smallrisk_pq_p_rate() {
-            // At or below the anchor: the 1% floor. Above: 1 - A / rate, capped at 30%.
-            for (rate, want) in [(7_000, 0.01), (10_000, 0.01), (10_200, 0.02 / 1.02), (10_500, 0.05 / 1.05), (11_000, 0.1 / 1.1), (12_500, 0.2), (20_000, 0.3)] {
+            // At or below the anchor: the 1% floor. Above: 1 - A / rate, capped at 15%.
+            for (rate, want) in [(7_000, 0.01), (10_000, 0.01), (10_200, 0.02 / 1.02), (10_500, 0.05 / 1.05), (11_000, 0.1 / 1.1), (11_500, 0.015 / 0.115), (12_500, 0.15), (20_000, 0.15)] {
                 let (p, _, q) = p_of(&state(rate, 10_000, None));
                 assert!((p - f64::max(want, 0.01)).abs() < 1e-9 && q == 0., "rate={rate} {p}");
             }
@@ -3736,14 +3736,14 @@ pub mod target_validation {
         #[test]
         fn smallrisk_pq_p_queue() {
             // A congestion event with 10 ms queue delay sets qd_ref = 10 ms. Then qd = 7.5 ms at the anchor:
-            // p_queue = 0.3 x ramp(0.75; 0.5, 1) = 0.15.
+            // p_queue = 0.15 x ramp(0.75; 0.5, 1) = 0.075.
             let st = RiskState::default();
             risk_rtt(&st, 60_000_000, 50_000_000);
             risk_congestion(&st, 10_000 * PPS, 50_000_000, 0., 0, false);
             risk_rtt(&st, 57_500_000, 50_000_000);
             risk_rate(&st, 10_000 * PPS, 10_000 * PPS, 'C', SRTT, None);
             let (p, r, q) = p_of(&st);
-            assert!((q - 0.15).abs() < 1e-9 && r == 0. && p == q, "{p} {r} {q}");
+            assert!((q - 0.075).abs() < 1e-9 && r == 0. && p == q, "{p} {r} {q}");
         }
         #[test]
         fn smallrisk_app_limited_and_bursts() {
@@ -3755,10 +3755,10 @@ pub mod target_validation {
             // 100 MiB from idle: sent at the allowed rate, 4x the anchor: the cap.
             let a = risk_admission(&state(0, 10_000, Some((0, 40_000))), 72_000);
             assert_eq!(a.p_eff, PHI_PQ, "{a:?}");
-            // Backlogged growth 20% past the anchor: p = 1/6 at any root size.
+            // Backlogged growth 15% past the anchor: p = 0.15 / 1.15 at any root size.
             for n in [3, 1000] {
-                let a = risk_admission(&state(12_000, 10_000, None), n);
-                assert!((a.p_eff - 1. / 6.).abs() < 1e-9, "{a:?}");
+                let a = risk_admission(&state(11_500, 10_000, None), n);
+                assert!((a.p_eff - 0.15 / 1.15).abs() < 1e-9, "{a:?}");
             }
         }
         #[test]
@@ -3837,7 +3837,7 @@ pub mod target_validation {
         fn smallrisk_table() {
             let bs: [(&str, u64); 10] = [("4 KB", 4000), ("20 KB", 20_000), ("50 KB", 50_000), ("64 KiB", 65_536), ("100 KB", 100_000), ("256 KiB", 262_144), ("1 MiB", 1 << 20), ("16 MiB", 16 << 20), ("32 MiB", 32 << 20), ("100 MiB", 100 << 20)];
             for s in [576u64, 1408, 9152] {
-                for p in [0.01, 0.02, 0.05, 0.1, 0.2, 0.3] {
+                for p in [0.01, 0.02, 0.05, 0.1, 0.15] {
                     let mut row = format!("S={s} p={p}:");
                     for (name, b) in bs {
                         let unit = 32u64 << 20;

@@ -2674,7 +2674,7 @@ sources and `len` bytes at root byte offset `off`, admitted at design loss p
 ("Design loss and risk", PQ part), plans in expectation
 
     free = 512 B / p                       (51,200 at 1%, 25,600 at 2%,
-                                            10,240 at 5%, 5,120 at 10%, 1,707 at 30%)
+                                            10,240 at 5%, 5,120 at 10%, 3,413 at 15%)
     E    = p × max(0, off + len − max(off, free)) / S,   S = len / K
     E'   = E + w(K) × max(0, m_ε − E)      (K > 200)
     w(K) = clamp(ln(K/200) / ln(1000/200), 0, 1)     (deterministic ln_det)
@@ -2736,25 +2736,22 @@ planner (`cargo test --release --lib smallrisk_table -- --ignored`):
 | 576 | 2% | 0.00 (0.00%) | 0.00 (0.00%) | 0.85 (0.98%) | 1.39 (1.22%) | 2.59 (1.49%) | 13.68 (3.00%) | 55.64 (3.06%) | 666.09 (2.29%) | 1289.88 (2.21%) | 4103.34 (2.25%) |
 | 576 | 5% | 0.00 (0.00%) | 0.85 (2.44%) | 3.46 (3.98%) | 4.81 (4.22%) | 7.81 (4.49%) | 30.81 (6.76%) | 125.59 (6.90%) | 1649.51 (5.66%) | 3230.40 (5.55%) | 10211.68 (5.61%) |
 | 576 | 10% | 0.00 (0.00%) | 2.60 (7.44%) | 7.81 (8.98%) | 10.51 (9.22%) | 16.51 (9.49%) | 59.31 (13.01%) | 246.47 (13.53%) | 3410.02 (11.71%) | 6717.84 (11.53%) | 21166.37 (11.63%) |
-| 576 | 20% | 0.50 (7.20%) | 6.10 (17.44%) | 16.51 (18.98%) | 21.91 (19.22%) | 33.91 (19.49%) | 120.71 (26.47%) | 525.22 (28.84%) | 7557.92 (25.95%) | 14953.41 (25.67%) | 47003.71 (25.82%) |
-| 576 | 30% | 1.20 (17.20%) | 9.60 (27.44%) | 25.21 (28.98%) | 33.31 (29.22%) | 51.31 (29.49%) | 191.91 (42.09%) | 878.28 (48.23%) | 12869.54 (44.18%) | 25511.74 (43.79%) | 80107.59 (44.00%) |
+| 576 | 15% | 0.15 (2.20%) | 4.35 (12.44%) | 12.16 (13.98%) | 16.21 (14.22%) | 25.21 (14.49%) | 89.07 (19.53%) | 378.46 (20.78%) | 5365.19 (18.42%) | 10597.96 (18.19%) | 33342.53 (18.32%) |
 | 1408 | 1% | 0.00 (0.00%) | 0.00 (0.00%) | 0.00 (0.00%) | 0.10 (0.22%) | 0.35 (0.49%) | 1.50 (0.80%) | 14.46 (1.94%) | 152.82 (1.28%) | 286.34 (1.20%) | 928.61 (1.25%) |
 | 1408 | 2% | 0.00 (0.00%) | 0.00 (0.00%) | 0.35 (0.98%) | 0.57 (1.22%) | 1.07 (1.49%) | 3.37 (1.80%) | 24.94 (3.35%) | 289.28 (2.43%) | 551.24 (2.31%) | 1769.95 (2.38%) |
 | 1408 | 5% | 0.00 (0.00%) | 0.37 (2.44%) | 1.43 (3.98%) | 1.98 (4.22%) | 3.23 (4.49%) | 8.98 (4.80%) | 54.58 (7.33%) | 701.94 (5.89%) | 1359.74 (5.71%) | 4324.86 (5.81%) |
 | 1408 | 10% | 0.00 (0.00%) | 1.12 (7.44%) | 3.23 (8.98%) | 4.33 (9.22%) | 6.83 (9.49%) | 18.33 (9.80%) | 104.55 (14.03%) | 1435.37 (12.05%) | 2805.10 (11.77%) | 8877.84 (11.92%) |
-| 1408 | 20% | 0.22 (7.20%) | 2.62 (17.44%) | 6.83 (18.98%) | 9.03 (19.22%) | 14.03 (19.49%) | 37.03 (19.80%) | 216.33 (29.04%) | 3155.95 (26.48%) | 6207.70 (26.05%) | 19576.02 (26.29%) |
-| 1408 | 30% | 0.52 (17.20%) | 4.12 (27.44%) | 10.43 (28.98%) | 13.73 (29.22%) | 21.23 (29.49%) | 55.73 (29.80%) | 353.36 (47.43%) | 5354.45 (44.93%) | 10563.13 (44.32%) | 33256.89 (44.66%) |
+| 1408 | 15% | 0.07 (2.20%) | 1.87 (12.44%) | 5.03 (13.98%) | 6.68 (14.22%) | 10.43 (14.49%) | 27.68 (14.80%) | 157.98 (21.20%) | 2247.12 (18.86%) | 4409.24 (18.50%) | 13923.41 (18.70%) |
 | 9152 | 1% | 0.00 (0.00%) | 0.00 (0.00%) | 0.00 (0.00%) | 0.02 (0.22%) | 0.05 (0.49%) | 0.23 (0.80%) | 1.09 (0.95%) | 31.70 (1.73%) | 55.37 (1.51%) | 183.04 (1.60%) |
 | 9152 | 2% | 0.00 (0.00%) | 0.00 (0.00%) | 0.06 (0.98%) | 0.10 (1.22%) | 0.16 (1.49%) | 0.52 (1.80%) | 2.24 (1.95%) | 55.93 (3.05%) | 100.74 (2.75%) | 328.34 (2.87%) |
 | 9152 | 5% | 0.00 (0.00%) | 0.07 (2.44%) | 0.24 (3.98%) | 0.34 (4.22%) | 0.49 (4.49%) | 1.39 (4.80%) | 5.69 (4.95%) | 126.37 (6.89%) | 234.85 (6.40%) | 754.64 (6.58%) |
 | 9152 | 10% | 0.00 (0.00%) | 0.22 (7.44%) | 0.54 (8.98%) | 0.74 (9.22%) | 1.04 (9.49%) | 2.84 (9.80%) | 11.44 (9.95%) | 248.05 (13.53%) | 469.66 (12.81%) | 1496.42 (13.06%) |
-| 9152 | 20% | 0.07 (7.20%) | 0.52 (17.44%) | 1.14 (18.98%) | 1.54 (19.22%) | 2.14 (19.49%) | 5.74 (19.80%) | 22.94 (19.95%) | 528.72 (28.83%) | 1015.50 (27.69%) | 3211.25 (28.02%) |
-| 9152 | 30% | 0.17 (17.20%) | 0.82 (27.44%) | 1.74 (28.98%) | 2.34 (29.22%) | 3.24 (29.49%) | 8.64 (29.80%) | 34.44 (29.95%) | 884.20 (48.21%) | 1709.70 (46.62%) | 5382.38 (46.97%) |
+| 9152 | 15% | 0.02 (2.20%) | 0.37 (12.44%) | 0.84 (13.98%) | 1.14 (14.22%) | 1.59 (14.49%) | 4.29 (14.80%) | 17.19 (14.95%) | 380.94 (20.77%) | 727.67 (19.84%) | 2308.17 (20.14%) |
 
 Below K = 200 the curve plans about p of the bytes. From K = 1000 the ε rule
 takes over, and since repairs are lost at the same rate it needs about
-p/(1 − p) plus the binomial margin: 1.2–1.9% at 1%, 11.5–14% at 10% and 44–48%
-at 30% (a large root admitted during startup or a steep climb pays that).
+p/(1 − p) plus the binomial margin: 1.2–1.9% at 1%, 11.5–14% at 10% and 18–21%
+at 15% (a large root admitted during startup or a steep climb pays that).
 
 ##### Segmented roots
 
@@ -2985,7 +2982,7 @@ overshoots a full bottleneck at rate A, drop-tail drops the excess, so the loss
 inside the pocket is about 1 − A / rate.
 
     P_FLOOR_PQ  = 0.01                       (constant; no RAND estimator)
-    PHI_PQ      = 0.30
+    PHI_PQ      = 0.15
     risk_anchor = max(anchor, ratchet)
     rate_risk   = min(rate, send_rate)       (send_rate unknown: see
                                               "application-limited roots")
@@ -2995,8 +2992,8 @@ inside the pocket is about 1 − A / rate.
     p           = clamp(max(p_rate, p_queue), P_FLOOR_PQ, PHI_PQ)
     p_base = P_FLOOR_PQ,  p_eff = p,  risk = (p − P_FLOOR_PQ) / (PHI_PQ − P_FLOOR_PQ)
 
-p_rate is 2% at 1.02 × the risk anchor, 4.8% at 1.05×, 9% at 1.1×, 20% at
-1.25× and reaches the cap at 1.43×. A sender at or below the risk anchor with
+p_rate is 2% at 1.02 × the risk anchor, 4.8% at 1.05×, 9% at 1.1×, 13% at
+1.15× and reaches the cap at 1.18×. A sender at or below the risk anchor with
 a quiet queue (steady at the ratcheted rate, recovering toward the anchor
 after a cut, application-limited) plans at exactly 1%. p_queue is a level
 signal: the controller aims for the smallest standing queue that still fills
@@ -3008,8 +3005,8 @@ p feeds the repair curve ("PQ repair curve"; IK: the ε rule), the tail
 reserve (same planner) and duplication: the stepped risk is 1 when p ≥ PQ_DUP_P = 10% (about 1.11×
 the anchor, or qd ≥ 0.67 × qd_ref), with the latch below. The RAND estimator
 is not run. Trace: send-pass time with p above 1% (`probe_ns`) and at it
-(`floor_ns`), by p band (`ratio_band_ns`: = 1%, ≤ 2%, ≤ 5%, ≤ 10%, ≤ 20%,
-< 30%, = 30%), the time integral of p (`p_ppm_us`) and by qd / qd_ref band
+(`floor_ns`), by p band (`ratio_band_ns`: = 1%, ≤ 2%, ≤ 5%, ≤ 10%, ≤ 12.5%,
+< 15%, = 15%), the time integral of p (`p_ppm_us`) and by qd / qd_ref band
 (`qd_band_ns`). `STP_PQ_RISK_LOG` prints p_rate, p_queue and p every 20 ms (a
 measurement aid).
 

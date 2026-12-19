@@ -1495,7 +1495,7 @@ pub struct RiskTraceInfo {
     /// PQ: send-pass time with design loss above the 1% floor and at it, ns.
     pub probe_ns: u64,
     pub floor_ns: u64,
-    /// PQ: send-pass time by design loss band: =1%, <=2%, <=5%, <=10%, <=20%, <30%, =30%.
+    /// PQ: send-pass time by design loss band: =1%, <=2%, <=5%, <=10%, <=12.5%, <15%, =15%.
     pub ratio_band_ns: [u64; 7],
     /// PQ: time integral of the design loss, ppm x us; and the latest p_rate, p_queue.
     pub p_ppm_us: u64,
