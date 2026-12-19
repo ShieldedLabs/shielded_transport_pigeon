@@ -502,7 +502,7 @@ func fec_pq_decoder_add(d *FecPqDecoder, id uint32, data [*]uint8, data_len uint
             for var i = d.len; i < data_len { if data[i] != 0 { return FEC_PQ_BAD_BLOCK }; i += 1 }
         }
         if d.done {
-            if mem_equal(d.out, data, d.len) { return FEC_PQ_DONE }
+            if fec_pq_mem_equal(d.out, data, d.len) { return FEC_PQ_DONE }
             return FEC_PQ_BAD_BLOCK
         }
         if d.out == null { d.out = wh3_alloc(d.len).([*]uint8) }
@@ -518,7 +518,7 @@ func fec_pq_decoder_add(d *FecPqDecoder, id uint32, data [*]uint8, data_len uint
         if held {
             // A duplicate (or a block after completion) must match what is
             // held; never rewritten: a pending in-place solve may read it.
-            if mem_equal(at, data, data_len) { return fec_pq_decoder_status(d) }
+            if fec_pq_mem_equal(at, data, data_len) { return fec_pq_decoder_status(d) }
             return FEC_PQ_BAD_BLOCK
         }
         wh3_copy(at, data, data_len)
@@ -618,7 +618,7 @@ func fec_pq_decoder_recover_into(d *FecPqDecoder, out [*]uint8, out_len uint64) 
     return true
 }
 
-func mem_equal(a [*]uint8, b [*]uint8, n uint64) bool {
+func fec_pq_mem_equal(a [*]uint8, b [*]uint8, n uint64) bool {
     for var i uint64 = 0; i < n {
         if a[i] != b[i] { return false }
         i += 1
