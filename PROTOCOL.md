@@ -2822,10 +2822,16 @@ A unit of a segmented message that is not the last is still released as soon
 as every symbol sent for it is finalized with no deficit. Once the root is
 sealed, each unit still held is forgotten at the first of:
 
-- (a) positive receipts cover at least k + 2 of its symbols, or every symbol
-  sent for it is finalized with no deficit. A unit with more than one coding
-  group (none at or below 2 MiB) needs k_g + 2 receipts in every group g,
-  since each group decodes on its own. A symbol counts once, when the first
+- (a) positive receipts cover all k of its source symbols (ids 0..k-1), or at
+  least k + 2 of its symbols, or every symbol sent for it is finalized with no
+  deficit. The code is systematic: a receiver holding every source symbol
+  holds the message as sent and completes it with no decode, so no repair is
+  owed; k + 2 is the target only when some source symbol is lost or
+  unconfirmed and the receiver must decode from repairs. A unit with more than
+  one coding group (none at or below 2 MiB) needs, in every group g, all of
+  its k_g source symbols or k_g + 2 receipts, since each group decodes on its
+  own. A PQ symbol sent as a piece train counts only once every piece of it is
+  acknowledged. A symbol counts once, when the first
   positive receipt for a datagram carrying it arrives: this includes a receipt
   for a datagram already declared lost, does not wait for ordered
   finalization, and counts an original and its duplicate copy as one;
@@ -2963,13 +2969,14 @@ Release. What is already retained is not released at the congestion event:
 the loss reports of the exit burst arrive about one inflated RTT later. Each
 retained message stays until the first of:
 
-- it is delivered: receipts for k + 2 symbols of a unit (k_g + 2 in every
-  group), as (a); for a single-datagram message, a receipt for a datagram
+- it is delivered, as (a): receipts for every source symbol of a unit, or
+  for k + 2 of its symbols (per group: all k_g source symbols or k_g + 2); for a single-datagram message, a receipt for a datagram
   carrying it whole (or for every fragment of a chopped first send). A late
   receipt for a datagram already declared lost counts and cancels a resend
   not yet sent;
 - every symbol sent for it is resolved (acknowledged or declared lost) and
-  its deficit is repaired. A unit short of k + 2 receipts with nothing in
+  its deficit is repaired. A unit not delivered by (a), so short of k + 2
+  receipts with a source symbol unacknowledged, with nothing in
   flight and its repair plan exhausted has the missing count planned again,
   outside the plan's bound, for at most 8 rounds; a single-datagram message
   is resent at most 8 times. After that it is released undelivered and

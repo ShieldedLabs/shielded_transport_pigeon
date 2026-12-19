@@ -1477,6 +1477,11 @@ pub struct FecSendSlot {
     /// group (the per-group counts are kept only for a grouped unit).
     p4_delivered: u32,
     p4_group_delivered: Vec<u32>,
+    /// P4: source symbols (ordinals below k, Wirehair ids 0..k-1) with a positive receipt, in
+    /// total and per coding group. The code is systematic: a receiver holding every source symbol
+    /// of a unit (of a group) holds the message itself, so it is delivered with no repair.
+    p4_sources: u32,
+    p4_group_sources: Vec<u32>,
     p4_acked: Vec<u64>,
     rescue_rounds: u8,
     retained_until_ns: Option<u64>,
@@ -1837,9 +1842,9 @@ impl FecSendSlot {
             (true, true) => STP_PQ_SEGMENT_FEC_HEADER_SIZE,
         }
     }
-    /// P4 forget condition (a): k + 2 distinct symbols positively acknowledged. A grouped unit
-    /// (more than one coding group; none below 2 MiB) needs k_g + 2 of every group g, because
-    /// each group decodes on its own.
+    /// P4 forget condition (a): every source symbol, or k + 2 distinct symbols, positively
+    /// acknowledged (`p4_delivered_enough`). A grouped unit (more than one coding group; none
+    /// below 2 MiB) needs that of every group g, because each group decodes on its own.
     /// P4 cap (c) may forget this unit only when it is delivered enough or every symbol sent
     /// for it is resolved (acknowledged or declared lost). A short unit whose last symbols are
     /// still unresolved has no loss to repair yet: the loss timer (which includes twice the
@@ -1860,7 +1865,13 @@ impl FecSendSlot {
     fn detached(&self) -> bool {
         self.startup.as_ref().is_some_and(|s| s.detached)
     }
+    /// Delivered: every source symbol has a receipt (the receiver holds the message as sent, no
+    /// decode), or, when some source symbol is lost or unconfirmed, k + 2 symbols do (the receiver
+    /// decodes from repairs). Per coding group for a grouped unit.
     fn p4_delivered_enough(&self) -> bool {
+        if self.p4_sources >= self.k {
+            return true;
+        }
         if self.group_lost.len() <= 1 {
             return self.p4_delivered >= self.k.saturating_add(2);
         }
@@ -1868,13 +1879,25 @@ impl FecSendSlot {
         else {
             return false;
         };
-        (0..layout.groups).all(|g| {
-            self.p4_group_delivered.get(g).copied().unwrap_or(0) >= layout.group(g).1 as u32 + 2
-        })
+        (0..layout.groups).all(|g| self.p4_group_deficit(&layout, g) == 0)
     }
-    /// Counts the positive receipt of one symbol towards its coding group.
+    /// Receipts group `g` of a grouped unit still lacks: none once all its source symbols have
+    /// one, else what is short of k_g + 2.
+    fn p4_group_deficit(&self, layout: &crate::fec::MessageLayout, g: usize) -> u32 {
+        let k_g = layout.group(g).1 as u32;
+        if self.p4_group_sources.get(g).copied().unwrap_or(0) >= k_g {
+            return 0;
+        }
+        (k_g + 2).saturating_sub(self.p4_group_delivered.get(g).copied().unwrap_or(0))
+    }
+    /// Counts the positive receipt of one symbol (send ordinal) towards its coding group.
     fn p4_count_delivered(&mut self, ordinal: u32) {
         self.p4_delivered += 1;
+        // Ordinals below k carry the k source ids (`MessageLayout::wire_id`), each once.
+        let source = ordinal < self.k;
+        if source {
+            self.p4_sources += 1;
+        }
         let groups = self.group_lost.len();
         if groups <= 1 {
             return;
@@ -1885,23 +1908,29 @@ impl FecSendSlot {
         };
         if self.p4_group_delivered.len() < groups {
             self.p4_group_delivered.resize(groups, 0);
+            self.p4_group_sources.resize(groups, 0);
         }
         let group = layout.local_id(layout.wire_id(ordinal)).0;
         if let Some(n) = self.p4_group_delivered.get_mut(group) {
             *n += 1;
         }
+        if source {
+            if let Some(n) = self.p4_group_sources.get_mut(group) {
+                *n += 1;
+            }
+        }
     }
     /// Startup retention, deficit top-up: every symbol sent for this startup-retained unit is
-    /// resolved, the repair plan has nothing left and the receipts are still short of
-    /// k + 2 (k_g + 2 in some group). Plans what is missing, outside the repair plan's bound,
+    /// resolved, the repair plan has nothing left, some source symbol lacks a receipt and the
+    /// receipts are still short of k + 2 (both in some group, for a grouped unit). Plans what is missing, outside the repair plan's bound,
     /// for at most `STARTUP_TOPUP_ROUNDS` rounds. Returns whether symbols were planned.
     fn startup_topup(&mut self) -> bool {
-        let Some(s) = &mut self.startup else {
+        let Some(topups) = self.startup.as_ref().map(|s| s.topups) else {
             return false;
         };
         if self.next_id < self.n
             || self.finalized_symbols < self.next_id
-            || s.topups >= STARTUP_TOPUP_ROUNDS
+            || topups >= STARTUP_TOPUP_ROUNDS
             || matches!(self.encoder, FecEncoderState::Failed)
         {
             return false;
@@ -1909,14 +1938,13 @@ impl FecSendSlot {
         let Some(layout) = fec_layout(self.pq, self.message.len(), self.block_bytes) else {
             return false;
         };
-        let deficit = if layout.groups <= 1 {
+        let deficit = if self.p4_sources >= self.k {
+            0
+        } else if layout.groups <= 1 {
             self.k.saturating_add(2).saturating_sub(self.p4_delivered)
         } else {
             (0..layout.groups)
-                .map(|g| {
-                    (layout.group(g).1 as u32 + 2)
-                        .saturating_sub(self.p4_group_delivered.get(g).copied().unwrap_or(0))
-                })
+                .map(|g| self.p4_group_deficit(&layout, g))
                 .max()
                 .unwrap_or(0)
         };
@@ -1929,7 +1957,9 @@ impl FecSendSlot {
         else {
             return false;
         };
-        s.topups += 1;
+        if let Some(s) = &mut self.startup {
+            s.topups += 1;
+        }
         self.n = layout.round_plan(n);
         true
     }
@@ -5184,6 +5214,8 @@ impl UnreliableSendBuffer {
             p4_expires_ns: u64::MAX,
             p4_delivered: 0,
             p4_group_delivered: Vec::new(),
+            p4_sources: 0,
+            p4_group_sources: Vec::new(),
             p4_acked: Vec::new(),
             rescue_rounds: 0,
             retained_until_ns: None,
@@ -17275,6 +17307,67 @@ mod tests {
         assert!(!q.fec_retained.contains_key(&first), "delivered: forgotten");
         assert_eq!(q.p4_forgets[P4Forget::Delivered as usize], 1);
         assert_eq!(q.retention_quota.used(), 64 << 10, "only the newer unit holds quota");
+        assert_eq!(q.startup_info.released_unconfirmed, 0);
+    }
+
+    /// The code is systematic: receipts for every source symbol deliver a retained unit even
+    /// with every repair lost, so it is released at once with no top-up. Losing one source
+    /// symbol instead leaves it short of k + 2 receipts: topped up and kept until it has them.
+    #[test]
+    fn startup_retention_releases_a_unit_whose_source_symbols_are_all_acknowledged() {
+        let symbols = |tag: u128| (tag as u32, ((tag >> 32) & 0xffff_ffff) as u32);
+        // All source symbols acknowledged, every repair declared lost.
+        let (mut q, first, sent, _) = unit_then_newer(true);
+        let k = q.fec_retained[&first].slot.k;
+        assert!(sent.iter().any(|&(_, tag)| symbols(tag).0 >= k), "repairs were sent too");
+        for &(seq, tag) in &sent {
+            let (from, count) = symbols(tag);
+            assert!(from + count <= k || from >= k, "a datagram mixes source and repair");
+            let source = from < k;
+            if source {
+                q.p4_tag_acked(seq, tag);
+            }
+            q.fec_on_packet_finalized(seq, !source);
+        }
+        assert!(!q.fec_retained.contains_key(&first), "delivered: released");
+        assert_eq!(q.p4_forgets[P4Forget::Delivered as usize], 1);
+        assert_eq!(q.startup_info.topup_rounds, 0);
+        assert!(!q.startup_work(), "nothing planned for it");
+        assert_eq!(q.retention_quota.used(), 64 << 10, "only the newer unit holds quota");
+
+        // The same, except one source symbol is lost too: the receiver must decode from
+        // repairs, so the unit is topped up to k + 2 receipts.
+        let (mut q, first, sent, seq) = unit_then_newer(true);
+        let k = q.fec_retained[&first].slot.k;
+        let mut receipts = 0;
+        for (i, &(seq, tag)) in sent.iter().enumerate() {
+            let acked = i > 0 && symbols(tag).0 < k;
+            if acked {
+                q.p4_tag_acked(seq, tag);
+                receipts += symbols(tag).1;
+            }
+            q.fec_on_packet_finalized(seq, !acked);
+        }
+        assert_eq!(symbols(sent[0].1).0, 0, "the lost datagram carries a source symbol");
+        assert!(receipts < k + 2);
+        assert!(q.fec_retained.contains_key(&first), "kept: decodes from repairs");
+        // Loss repair or the top-up (whichever has the plan room) owes it repairs.
+        assert!(q.startup_work(), "the deficit was planned");
+        let (repairs, _) = emit_while(&mut q, seq, |package| package == first);
+        let repairs = &repairs[..repairs.len() - 1];
+        assert!(repairs.iter().all(|&(_, tag)| tag >> 64 == first as u128));
+        for &(seq, tag) in repairs {
+            assert!(q.fec_retained.contains_key(&first), "short of k + 2 at {receipts}");
+            q.p4_tag_acked(seq, tag);
+            q.fec_on_packet_finalized(seq, false);
+            receipts += symbols(tag).1;
+            if receipts >= k + 2 {
+                break;
+            }
+        }
+        assert!(receipts >= k + 2, "topped up to k + 2");
+        assert!(!q.fec_retained.contains_key(&first), "delivered at k + 2: released");
+        assert_eq!(q.p4_forgets[P4Forget::Delivered as usize], 1);
         assert_eq!(q.startup_info.released_unconfirmed, 0);
     }
 
