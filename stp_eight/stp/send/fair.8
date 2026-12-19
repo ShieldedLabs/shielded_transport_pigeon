@@ -21,13 +21,13 @@ func stp_send_has_unsent(q *Stp_Send_Queue) bool {
         return true
     }
     if ((q).active < (q).source_count) {
-        var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+        var source *Stp_Send_Source = stp_send_source_at(q, (q).active)
         if (((source).emitted == 0) || ((source).offset < (source).len)) {
             return true
         }
     }
     for var i uint64 = (q).unit_live; (i < (q).unit_count) {
-        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        var u *Stp_Send_Unit = stp_send_unit_at(q, i)
         (q).unit_visits += 1
         if ((((u).state == 2) || ((u).state == 4)) && ((u).sent < (u).n)) {
             return true

@@ -26,10 +26,14 @@ using #import _ "fec/recovery"
 using #import _ "fec/math"
 using #import _ "statistics"
 type Stp_Connection_Queue_Config struct {
-    sources *Stp_Send_Source
+    sources *Stp_Send_Source // flat table, or null with source_pages
     source_count uint64
     units *Stp_Send_Unit
     unit_count uint64
+    // Paged tables (directories of stp_send_slot_page_count(count) entries): pages are
+    // made on demand from the connection memory and freed when the queue is idle.
+    source_pages *Stp_Send_Source_Page
+    unit_pages *Stp_Send_Unit_Page
     tags *Stp_Send_Tag_Page // directory of stp_send_tag_page_count(tag_count) pages
     tag_count uint64
     target_us uint64
@@ -379,8 +383,8 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
     (c).idle_probe_stage = (0).(uint64)
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
-        for var i uint64 = (0).(uint64); (i < (q).unit_count) {
-            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        for var i uint64 = (0).(uint64); (i < stp_send_unit_span(q)) {
+            var u *Stp_Send_Unit = stp_send_unit_at(q, i)
             if ((u).state != 0) {
                 if (((u).policy != 4) || ((u).sealed == 0)) {
                     (u).expires = stp_math_add((u).expires, paused)
@@ -441,7 +445,7 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, (c).shrink_queue)
         var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), (c).shrink_queue)
         if ((c).shrink_phase == 2) {
-            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).shrink_source)
+            var source *Stp_Send_Source = stp_send_source_at(q, (c).shrink_source)
             if ((c).shrink_cursor == (q).unit_count) {
                 (source).state = (3).(uint64)
                 if ((source).refs == 0) {
@@ -452,7 +456,7 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
                 work += (1).(uint64)
                 continue
             }
-            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (c).shrink_cursor)
+            var u *Stp_Send_Unit = stp_send_unit_at(q, (c).shrink_cursor)
             if (((u).state != 0) && ((u).source == (c).shrink_source)) {
                 stp_send_drop_unit(q, (c).shrink_cursor)
             }
@@ -466,13 +470,13 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             work += (1).(uint64)
             continue
         }
-        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (c).shrink_cursor)
+        var u *Stp_Send_Unit = stp_send_unit_at(q, (c).shrink_cursor)
         work += (1).(uint64)
         if ((u).state == 0) {
             (c).shrink_cursor += (1).(uint64)
             continue
         }
-        var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+        var source *Stp_Send_Source = stp_send_source_at(q, (u).source)
         var header uint64 = (21).(uint64)
         if ((u).len < (source).len) {
             header = (37).(uint64)
@@ -509,7 +513,7 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             stp_send_cancel(q)
             (q).active = (q).source_count
         }
-        if (((q).unit < (q).unit_count) && ((stp_send_at[Stp_Send_Unit]((q).units, (q).unit)).source == index)) {
+        if (((q).unit < (q).unit_count) && ((stp_send_unit_at(q, (q).unit)).source == index)) {
             (q).unit = (q).unit_count
         }
         if ((((p).planner).have_root != 0) && (((p).planner).root == (source).root)) {
@@ -655,7 +659,7 @@ func stp_connection_queue_config_default(q *Stp_Connection_Queue_Config) void {
 }
 
 #local func stp_connection_queue_config_valid(q *Stp_Connection_Queue_Config) bool {
-    return (((((((((q).sources != null) && ((q).source_count != 0)) && ((q).units != null)) && ((q).unit_count != 0)) && ((q).tags != null)) && ((q).tag_count >= 2)) && ((q).tag_count <= STP_CC_CAPACITY)) && ((q).min_bytes <= (q).max_bytes))
+    return (((q).sources != null) || ((q).source_pages != null)) && ((q).source_count != 0) && (((q).units != null) || ((q).unit_pages != null)) && ((q).unit_count != 0) && ((q).tags != null) && ((q).tag_count >= 2) && ((q).tag_count <= STP_CC_CAPACITY) && ((q).min_bytes <= (q).max_bytes)
 }
 
 func stp_connection_init(c *Stp_Connection, cfg *Stp_Connection_Config, now uint64) bool {
@@ -763,6 +767,9 @@ func stp_connection_init(c *Stp_Connection, cfg *Stp_Connection_Config, now uint
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, i)
         var policy *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](policies, i)
         stp_send_queue_init_ready(q, (a).sources, (a).source_count, (a).units, (a).unit_count, *((c).ids), ((cfg).setup_precleared != 0))
+        if ((a).source_pages != null) {
+            stp_send_queue_bind_pages(q, (a).source_pages, (a).unit_pages, (cfg).memory)
+        }
         (q).target_us = (a).target_us
         (q).min_bytes = (a).min_bytes
         (q).max_bytes = (a).max_bytes
@@ -919,17 +926,17 @@ func stp_connection_close(c *Stp_Connection, now uint64, reason uint64) void {
     }
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
-        for var i uint64 = (0).(uint64); (i < (q).source_count) {
-            var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+        for var i uint64 = (0).(uint64); (i < stp_send_source_span(q)) {
+            var s *Stp_Send_Source = stp_send_source_at(q, i)
             stp_send_source_stop(q, s)
             i += (1).(uint64)
         }
-        for var i uint64 = (0).(uint64); (i < (q).unit_count) {
+        for var i uint64 = (0).(uint64); (i < stp_send_unit_span(q)) {
             stp_send_drop_unit(q, i)
             i += (1).(uint64)
         }
-        for var i uint64 = (0).(uint64); (i < (q).source_count) {
-            var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+        for var i uint64 = (0).(uint64); (i < stp_send_source_span(q)) {
+            var s *Stp_Send_Source = stp_send_source_at(q, i)
             if ((s).state != 0) {
                 (s).state = (4).(uint64)
             }
@@ -956,39 +963,39 @@ func stp_connection_close(c *Stp_Connection, now uint64, reason uint64) void {
         if ((c).close_cursor == 0) {
             stp_send_policy_encode_cancel(stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), (c).close_queue))
         }
-        var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), (q).source_count)
+        var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), stp_send_source_span(q))
         for ((c).close_cursor < end) {
-            var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).close_cursor)
+            var s *Stp_Send_Source = stp_send_source_at(q, (c).close_cursor)
             stp_send_source_stop(q, s)
             (c).close_cursor += (1).(uint64)
         }
-        if ((c).close_cursor == (q).source_count) {
+        if ((c).close_cursor >= stp_send_source_span(q)) {
             (c).close_phase = (2).(uint64)
             (c).close_cursor = (0).(uint64)
         }
         return false
     }
     if ((c).close_phase == 2) {
-        var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), (q).unit_count)
+        var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), stp_send_unit_span(q))
         for ((c).close_cursor < end) {
             stp_send_drop_unit(q, (c).close_cursor)
             (c).close_cursor += (1).(uint64)
         }
-        if ((c).close_cursor == (q).unit_count) {
+        if ((c).close_cursor >= stp_send_unit_span(q)) {
             (c).close_phase = (3).(uint64)
             (c).close_cursor = (0).(uint64)
         }
         return false
     }
-    var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), (q).source_count)
+    var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), stp_send_source_span(q))
     for ((c).close_cursor < end) {
-        var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).close_cursor)
+        var s *Stp_Send_Source = stp_send_source_at(q, (c).close_cursor)
         if ((s).state != 0) {
             (s).state = (4).(uint64)
         }
         (c).close_cursor += (1).(uint64)
     }
-    if ((c).close_cursor == (q).source_count) {
+    if ((c).close_cursor >= stp_send_source_span(q)) {
         stp_send_queued_drop(q)
         (q).filled = (0).(uint64)
         (q).pending = (0).(uint64)
@@ -1020,7 +1027,7 @@ func stp_connection_destroy(c *Stp_Connection) bool {
                 (c).destroy_source = (0).(uint64)
                 continue
             }
-            if ((stp_send_at[Stp_Send_Source]((q).sources, (c).destroy_source)).state != 0) {
+            if ((stp_send_source_at(q, (c).destroy_source)).state != 0) {
                 return false
             }
             (c).destroy_source += (1).(uint64)
@@ -1033,13 +1040,17 @@ func stp_connection_destroy(c *Stp_Connection) bool {
             return false
         }
         stp_send_multi_tags_release(*((c).send))
+        for var pi uint64 = (0).(uint64); (pi < ((c).send).count) {
+            stp_send_pages_free(stp_send_at[Stp_Send_Queue](((c).send).queues, pi))
+            pi += (1).(uint64)
+        }
         (c).initialized = (0).(uint64)
         return true
     }
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
-        for var i uint64 = (0).(uint64); (i < (q).source_count) {
-            if ((stp_send_at[Stp_Send_Source]((q).sources, i)).state != 0) {
+        for var i uint64 = (0).(uint64); (i < stp_send_source_span(q)) {
+            if ((stp_send_source_at(q, i)).state != 0) {
                 return false
             }
             i += (1).(uint64)
@@ -1418,10 +1429,13 @@ func stp_connection_event(c *Stp_Connection, e *Stp_Connection_Event) bool {
                 } else {
                     released = stp_send_take_released(q)
                 }
+                if (released == 0) {
+                    stp_send_policy_pages_trim(stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), qi), (c).last_could_send_ns)
+                }
                 if (released != 0) {
                     (c).event_source = (released - (1).(uint64))
                     (c).event_kind = (4).(uint64)
-                    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).event_source)
+                    var s *Stp_Send_Source = stp_send_source_at(q, (c).event_source)
                     ((c).released).data = (s).data
                     ((c).released).len = (s).len
                     ((c).released).token = (s).token
@@ -1500,7 +1514,7 @@ func stp_connection_maintenance_deadline(c *Stp_Connection, now uint64) uint64 {
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
         for var i uint64 = (q).unit_live; (i < (q).unit_count) {
-            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+            var u *Stp_Send_Unit = stp_send_unit_at(q, i)
             due = stp_math_min(due, stp_send_cap_due(q, u))
             i = (u).pool_next
         }
@@ -2278,7 +2292,7 @@ func stp_connection_decode_max_slice_ns() uint64 { return stp_fec_decode_max_sli
     for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
         for var i uint64 = (q).unit_live; (i < (q).unit_count) {
-            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+            var u *Stp_Send_Unit = stp_send_unit_at(q, i)
             (c).service_deadline = stp_math_min((c).service_deadline, stp_send_cap_due(q, u))
             i = (u).pool_next
         }

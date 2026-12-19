@@ -233,8 +233,8 @@ func stp_frame_pump_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
     }
     for var qi uint64 = (0).(uint64); (((c).initialized != 0) && (qi < ((c).send).count)) {
         var q *Stp_Send_Queue = stp_connection_queue(c, qi)
-        for var si uint64 = (0).(uint64); (si < (q).source_count) {
-            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, si)
+        for var si uint64 = (0).(uint64); (si < stp_send_source_span(q)) {
+            var source *Stp_Send_Source = stp_send_source_at(q, si)
             if (((source).state == 4) && stp_send_source_release_ready(q, source)) {
                 return true
             }
@@ -360,8 +360,8 @@ func stp_frame_pump_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
     if (((q).filled != 0) && (((q).filled > capacity) || ((send).len > (capacity - (q).filled)))) {
         return false
     }
-    for var i uint64 = (0).(uint64); (i < (q).source_count) {
-        if ((stp_send_at[Stp_Send_Source]((q).sources, i)).state == 0) {
+    for var i uint64 = (0).(uint64); (i < stp_send_source_span(q)) {
+        if ((stp_send_source_at(q, i)).state == 0) {
             return true
         }
         i += (1).(uint64)
@@ -484,8 +484,8 @@ func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
         var q *Stp_Send_Queue = stp_connection_queue(c, qi)
         // A NORMAL source awaiting its final TX commit is output work, not
         // runnable release work; failed/stopped releases need no TX commit.
-        for var si uint64 = 0; si < q.source_count {
-            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source](q.sources, si)
+        for var si uint64 = 0; si < stp_send_source_span(q) {
+            var source *Stp_Send_Source = stp_send_source_at(q, si)
             if source.state == 4 && stp_send_source_release_ready(q, source) { return true }
             si += 1
         }
@@ -536,8 +536,8 @@ func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
     if c.association.crypto.has_previous || stp_send_multi_encode_runnable(*c.send) || !stp_receive_quiet(*c.rx) { return false }
     for var qi uint64 = 0; qi < c.send.count {
         var q *Stp_Send_Queue = stp_connection_queue(c, qi)
-        for var si uint64 = 0; si < q.source_count {
-            if stp_send_at[Stp_Send_Source](q.sources, si).state != 0 { return false }
+        for var si uint64 = 0; si < stp_send_source_span(q) {
+            if stp_send_source_at(q, si).state != 0 { return false }
             si += 1
         }
         qi += 1
@@ -555,8 +555,8 @@ func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
     if c.event_kind != 0 || c.connected_event != 0 || c.closed_event != 0 || (c.message.flags & STP_RX_COMPLETE) != 0 { return true }
     for var qi uint64 = 0; c.initialized != 0 && qi < c.send.count {
         var q *Stp_Send_Queue = stp_connection_queue(c, qi)
-        for var si uint64 = 0; si < q.source_count {
-            if stp_send_at[Stp_Send_Source](q.sources, si).state == 4 { return true }
+        for var si uint64 = 0; si < stp_send_source_span(q) {
+            if stp_send_source_at(q, si).state == 4 { return true }
             si += 1
         }
         qi += 1

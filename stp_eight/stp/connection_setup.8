@@ -81,7 +81,11 @@ func stp_connection_setup_step(w *Stp_Connection_Setup) uint64 {
     if ((w).phase == 2) {
         var q *Stp_Connection_Queue_Config = stp_send_at[Stp_Connection_Queue_Config]((cfg).queue_configs, (w).queue)
         var done bool = false
-        if ((w).span == 0) {
+        if (((w).span <= 1) && ((q).source_pages != null)) {
+            // Paged tables: free what an earlier connection left; nothing to clear.
+            stp_send_slot_pages_release((q).source_pages, (q).source_count, (q).unit_pages, (q).unit_count, (cfg).memory)
+            done = true
+        } else if ((w).span == 0) {
             done = clear(w, ((q).sources).([*]uint8), ((q).source_count * sizeof(Stp_Send_Source).(uint64)))
         } else if ((w).span == 1) {
             done = clear(w, ((q).units).([*]uint8), ((q).unit_count * sizeof(Stp_Send_Unit).(uint64)))
@@ -96,6 +100,10 @@ func stp_connection_setup_step(w *Stp_Connection_Setup) uint64 {
             done = clear(w, ((cfg).codec_work + ((w).queue * sizeof(Stp_Wh_Work).(uint64))), sizeof(Stp_Wh_Work).(uint64))
         } else {
             var end uint64 = stp_math_min(((w).units + (32).(uint64)), (q).unit_count)
+            if ((q).units == null) {
+                end = (0).(uint64)
+                (w).units = (q).unit_count
+            }
             for ((w).units < end) {
                 var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (w).units)
                 (u).pool_next = ((w).units + (1).(uint64))
@@ -178,12 +186,13 @@ func stp_connection_setup_release(connection [*]uint8, config [*]uint8) bool {
     release_range(*r, cfg.prepared_slots, stp_connection_rx_slots(cfg) * sizeof(Stp_Rx_Slot).(uint64))
     for var q uint64 = 0; q < cfg.queue_count {
         var a = stp_send_at[Stp_Connection_Queue_Config](cfg.queue_configs, q)
-        release_range(*r, (a.sources).([*]uint8), a.source_count * sizeof(Stp_Send_Source).(uint64))
+        if a.sources != null { release_range(*r, (a.sources).([*]uint8), a.source_count * sizeof(Stp_Send_Source).(uint64)) }
+        stp_send_slot_pages_release(a.source_pages, a.source_count, a.unit_pages, a.unit_count, cfg.memory)
         q += 1
     }
     for var q uint64 = 0; q < cfg.queue_count {
         var a = stp_send_at[Stp_Connection_Queue_Config](cfg.queue_configs, q)
-        release_range(*r, (a.units).([*]uint8), a.unit_count * sizeof(Stp_Send_Unit).(uint64))
+        if a.units != null { release_range(*r, (a.units).([*]uint8), a.unit_count * sizeof(Stp_Send_Unit).(uint64)) }
         q += 1
     }
     for var q uint64 = 0; q < cfg.queue_count {

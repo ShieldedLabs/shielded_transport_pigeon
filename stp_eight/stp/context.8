@@ -67,8 +67,10 @@ func stp_context_config_default(c *Stp_Context_Config) void {
     (c).maximum = (2097152).(uint64)
     (c).peers = (4).(uint64)
     (c).queues = (1).(uint64)
-    (c).sources = (256).(uint64) // Rust has no per-queue source cap below its 1024-id window; 8 capped bursts at ~7 messages per RTT
-    (c).units = (256).(uint64)
+    // Caps of the paged per-queue source/unit tables (pages made on demand, freed when
+    // idle): Rust's only cap here is its 1024-id window (IdWindow, stp.rs).
+    (c).sources = (1024).(uint64)
+    (c).units = (1024).(uint64)
     (c).tags = (262144).(uint64) // = STP_CC_CAPACITY, Rust PACKETS_WAITING_ACK_CAPACITY; paged on demand
     (c).codec_bytes = (16777216).(uint64)
     (c).ring_capacity = (64).(uint64)
@@ -178,7 +180,7 @@ func stp_context_required_bytes(c *Stp_Context_Config) uint64 {
     var _local_0 [1]uint64
     var bytes *uint64 = ((_local_0).data).(*uint64)
     (bytes).* = (0).(uint64)
-    if (budget[Stp_Endpoint](bytes, (1).(uint64), (1).(uint64)) == false) || (budget[Stp_Port](bytes, (1).(uint64), (1).(uint64)) == false) || (budget[Stp_Ring](bytes, (3).(uint64), (1).(uint64)) == false) || (budget[Stp_Endpoint_Peer](bytes, arenas, (1).(uint64)) == false) || (budget[uint64](bytes, index, (1).(uint64)) == false) || (budget[Stp_Endpoint_Event](bytes, ((arenas * (2).(uint64)) + (1).(uint64)), (1).(uint64)) == false) || (budget[Stp_Endpoint_Buffer](bytes, (c).message_slots, (1).(uint64)) == false) || (budget[Stp_Endpoint_Ledger](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Endpoint_Send](bytes, cap, (1).(uint64)) == false) || (budget[Stp_Endpoint_Lane](bytes, stp_context_send_lanes(c, pq), (1).(uint64)) == false) || (budget[Stp_Endpoint_Send](bytes, stp_context_send_lanes(c, pq), cap) == false) || (budget[Stp_Endpoint_Control](bytes, cap, (1).(uint64)) == false) || (budget[Stp_Endpoint_Event](bytes, cap, (1).(uint64)) == false) || (budget[Stp_Connection](bytes, arenas, (1).(uint64)) == false) || (budget[Stp_Connection_Config](bytes, arenas, (1).(uint64)) == false) || (budget[Stp_Connection_Queue_Config](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Send_Queue](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Send_Policy](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Send_Source](bytes, pq, (c).sources) == false) || (budget[Stp_Send_Unit](bytes, pq, (c).units) == false) || (budget[Stp_Send_Tag_Page](bytes, pq, stp_send_tag_page_count((c).tags)) == false) || (budget[Stp_Rx_Slot](bytes, arenas, stp_context_rx_slots(c)) == false) || (budget[Stp_Wh_Work](bytes, (pq + arenas), (1).(uint64)) == false) || (budget[Stp_Codec_Pool](bytes, (1).(uint64), (1).(uint64)) == false) || (budget[uint64](bytes, stp_context_codec_slots(c), (3).(uint64)) == false) || (budget[uint8](bytes, stp_context_codec_slots(c), (c).codec_bytes) == false) {
+    if (budget[Stp_Endpoint](bytes, (1).(uint64), (1).(uint64)) == false) || (budget[Stp_Port](bytes, (1).(uint64), (1).(uint64)) == false) || (budget[Stp_Ring](bytes, (3).(uint64), (1).(uint64)) == false) || (budget[Stp_Endpoint_Peer](bytes, arenas, (1).(uint64)) == false) || (budget[uint64](bytes, index, (1).(uint64)) == false) || (budget[Stp_Endpoint_Event](bytes, ((arenas * (2).(uint64)) + (1).(uint64)), (1).(uint64)) == false) || (budget[Stp_Endpoint_Buffer](bytes, (c).message_slots, (1).(uint64)) == false) || (budget[Stp_Endpoint_Ledger](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Endpoint_Send](bytes, cap, (1).(uint64)) == false) || (budget[Stp_Endpoint_Lane](bytes, stp_context_send_lanes(c, pq), (1).(uint64)) == false) || (budget[Stp_Endpoint_Send](bytes, stp_context_send_lanes(c, pq), cap) == false) || (budget[Stp_Endpoint_Control](bytes, cap, (1).(uint64)) == false) || (budget[Stp_Endpoint_Event](bytes, cap, (1).(uint64)) == false) || (budget[Stp_Connection](bytes, arenas, (1).(uint64)) == false) || (budget[Stp_Connection_Config](bytes, arenas, (1).(uint64)) == false) || (budget[Stp_Connection_Queue_Config](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Send_Queue](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Send_Policy](bytes, pq, (1).(uint64)) == false) || (budget[Stp_Send_Source_Page](bytes, pq, stp_send_slot_page_count((c).sources)) == false) || (budget[Stp_Send_Unit_Page](bytes, pq, stp_send_slot_page_count((c).units)) == false) || (budget[Stp_Send_Tag_Page](bytes, pq, stp_send_tag_page_count((c).tags)) == false) || (budget[Stp_Rx_Slot](bytes, arenas, stp_context_rx_slots(c)) == false) || (budget[Stp_Wh_Work](bytes, (pq + arenas), (1).(uint64)) == false) || (budget[Stp_Codec_Pool](bytes, (1).(uint64), (1).(uint64)) == false) || (budget[uint64](bytes, stp_context_codec_slots(c), (3).(uint64)) == false) || (budget[uint8](bytes, stp_context_codec_slots(c), (c).codec_bytes) == false) {
         return (0).(uint64)
     }
     return (bytes).*
@@ -233,8 +235,10 @@ func stp_context_init(context *Stp_Context, memory [*]uint8, c *Stp_Context_Conf
     var queue_configs []Stp_Connection_Queue_Config = take[Stp_Connection_Queue_Config](storage, height, pq)
     var queues []Stp_Send_Queue = take[Stp_Send_Queue](storage, height, pq)
     var policies []Stp_Send_Policy = take[Stp_Send_Policy](storage, height, pq)
-    var sources []Stp_Send_Source = take[Stp_Send_Source](storage, height, (pq * (c).sources))
-    var units []Stp_Send_Unit = take[Stp_Send_Unit](storage, height, (pq * (c).units))
+    var source_dir uint64 = stp_send_slot_page_count((c).sources)
+    var unit_dir uint64 = stp_send_slot_page_count((c).units)
+    var sources []Stp_Send_Source_Page = take[Stp_Send_Source_Page](storage, height, (pq * source_dir))
+    var units []Stp_Send_Unit_Page = take[Stp_Send_Unit_Page](storage, height, (pq * unit_dir))
     var tag_pages uint64 = stp_send_tag_page_count((c).tags)
     var tags []Stp_Send_Tag_Page = take[Stp_Send_Tag_Page](storage, height, (pq * tag_pages))
     var slots []Stp_Rx_Slot = take[Stp_Rx_Slot](storage, height, (arenas * rx_slots))
@@ -287,9 +291,11 @@ func stp_context_init(context *Stp_Context, memory [*]uint8, c *Stp_Context_Conf
             var at uint64 = ((i * (c).queues) + q)
             var qc *Stp_Connection_Queue_Config = *((queue_configs)[at])
             stp_connection_queue_config_default(qc)
-            (qc).sources = *((sources)[(at * (c).sources)])
+            (qc).sources = null
+            (qc).source_pages = *((sources)[(at * source_dir)])
             (qc).source_count = (c).sources
-            (qc).units = *((units)[(at * (c).units)])
+            (qc).units = null
+            (qc).unit_pages = *((units)[(at * unit_dir)])
             (qc).unit_count = (c).units
             (qc).tags = *((tags)[(at * tag_pages)])
             (qc).tag_count = (c).tags

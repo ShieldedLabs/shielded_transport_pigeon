@@ -307,14 +307,39 @@ func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpF
 #local func encode_unref(s *Stp_Send_Policy) void {
     if ((s).encode_source != null) {
         var index uint64 = (0).(uint64)
-        for ((index < ((s).q).source_count) && (stp_send_at[Stp_Send_Source](((s).q).sources, index) != (s).encode_source)) {
+        for ((index < stp_send_source_span((s).q)) && (stp_send_source_at((s).q, index) != (s).encode_source)) {
             index += (1).(uint64)
         }
-        if (index < ((s).q).source_count) {
+        if (index < stp_send_source_span((s).q)) {
             stp_send_source_unref((s).q, index)
         }
         (s).encode_source = null
     }
+}
+
+// Frees the queue's slot pages when it has been idle (no entry in use): an idle peer
+// holds no source or unit memory. Checked at most every 100 ms.
+func stp_send_policy_pages_trim(s *Stp_Send_Policy, now uint64) void {
+    var q *Stp_Send_Queue = (s).q
+    if ((q == null) || ((q).source_pages == null) || (((q).source_alloc == 0) && ((q).unit_alloc == 0))) {
+        return
+    }
+    if (now < (q).page_trim_ns) {
+        return
+    }
+    (q).page_trim_ns = (now + (100000000).(uint64))
+    if (((s).encode_phase != 0) || ((s).encode_source != null) || ((s).pq_waiting != 0) || ((s).encode_prewarm != 0)) {
+        return
+    }
+    if (stp_send_pages_idle(q) == false) {
+        return
+    }
+    (s).encode_unit = null
+    (s).encode_cache = (0).(uint64)
+    (s).encode_ready = (0).(uint64)
+    (s).pq_drive = null
+    (s).pq_wait = null
+    stp_send_pages_free(q)
 }
 
 func stp_send_policy_encode_live(s *Stp_Send_Policy) bool {
@@ -328,7 +353,7 @@ func stp_send_policy_encode_live(s *Stp_Send_Policy) bool {
     if ((((((u).state == 0) || ((u).id != ((s).encode_key).id)) || ((u).offset != ((s).encode_key).offset)) || ((u).len != ((s).encode_key).len)) || ((u).width != ((s).encode_key).width)) {
         return false
     }
-    var source *Stp_Send_Source = stp_send_at[Stp_Send_Source](((s).q).sources, (u).source)
+    var source *Stp_Send_Source = stp_send_source_at((s).q, (u).source)
     return ((((source).(uint64) == ((s).encode_key).source) && (((source).data).(uint64) == ((s).encode_key).data)) && ((source).token == ((s).encode_key).token))
 }
 
@@ -631,7 +656,7 @@ func stp_send_policy_encode_runnable(s *Stp_Send_Policy) bool {
         return
     }
     var f *Stp_Send_Unit = *((s).prefetch)
-    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+    var u *Stp_Send_Unit = stp_send_unit_at(q, (q).unit)
     (s).prefetch_live = (0).(uint64)
     var running bool = ((s).encode_unit == f) && ((s).encode_phase != 0)
     if (((f).source != (u).source) || ((f).offset != (u).offset) || ((f).len != (u).len) || ((f).width != (u).width) || ((u).codec_stamp != 0)) {
@@ -641,7 +666,7 @@ func stp_send_policy_encode_runnable(s *Stp_Send_Policy) bool {
         (f).state = (0).(uint64)
         return
     }
-    var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    var source *Stp_Send_Source = stp_send_source_at(q, (u).source)
     var _local_4 [1]Stp_Wh_Cache_Key
     var old *Stp_Wh_Cache_Key = ((_local_4).data).(*Stp_Wh_Cache_Key)
     var _local_5 [1]Stp_Wh_Cache_Key
@@ -678,17 +703,17 @@ func stp_send_policy_encode_runnable(s *Stp_Send_Policy) bool {
     }
     if ((q).pq != 0) {
         // A PQ queue builds no Wirehair V1 codec, only its fec_pq encoder.
-        var pu *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+        var pu *Stp_Send_Unit = stp_send_unit_at(q, (q).unit)
         if ((pu).state != 0) && ((pu).source < (q).source_count) {
-            pq_prestart(s, pu, stp_send_at[Stp_Send_Source]((q).sources, (pu).source))
+            pq_prestart(s, pu, stp_send_source_at(q, (pu).source))
         }
         return
     }
     if (stp_send_policy_encode_pending(s) || (((s).codec_pool == null) && ((s).prewarm_solo == 0))) {
         return
     }
-    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
-    var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    var u *Stp_Send_Unit = stp_send_unit_at(q, (q).unit)
+    var source *Stp_Send_Source = stp_send_source_at(q, (u).source)
     if (((u).state == 0) || ((source).state == 0) || ((u).k < 2)) {
         return
     }
@@ -725,7 +750,7 @@ func stp_send_policy_encode_drive(s *Stp_Send_Policy) bool {
     }
     var source *Stp_Send_Source = (s).encode_source
     if ((s).encode_phase == 0) {
-        source = stp_send_at[Stp_Send_Source](((s).q).sources, ((s).encode_unit).source)
+        source = stp_send_source_at((s).q, ((s).encode_unit).source)
     }
     (s).encode_driven = (0).(uint64)
     var status uint64 = encode_step(s, (s).encode_unit, source, (s).encode_id)
@@ -767,7 +792,7 @@ const STP_PQ_INLINE_MAX_BLOCKS uint64 = 256
     var q *Stp_Send_Queue = (s).q
     var i uint64 = (q).unit_live
     for i < (q).unit_count {
-        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        var u *Stp_Send_Unit = stp_send_unit_at(q, i)
         if pq_building(u) { return u }
         i = (u).pool_next
     }
@@ -808,8 +833,8 @@ const STP_PQ_INLINE_MAX_BLOCKS uint64 = 256
 // Connection close: free every unit's encoder.
 func stp_send_policy_pq_release(s *Stp_Send_Policy) void {
     var q *Stp_Send_Queue = (s).q
-    for var i uint64 = 0; i < (q).unit_count {
-        stp_send_unit_pq_codec_free(stp_send_at[Stp_Send_Unit]((q).units, i))
+    for var i uint64 = 0; i < stp_send_unit_span(q) {
+        stp_send_unit_pq_codec_free(stp_send_unit_at(q, i))
         i += 1
     }
     (s).pq_drive = null
@@ -1037,8 +1062,8 @@ func stp_send_policy_fragment(s *Stp_Send_Policy, out [*]uint8, payload uint64, 
             if (rescue != 0) {
                 index = ((s).rescue).unit
             }
-            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
-            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+            var u *Stp_Send_Unit = stp_send_unit_at(q, index)
+            var source *Stp_Send_Source = stp_send_source_at(q, (u).source)
             (s).encode_rescue = rescue
             var status uint64 = stp_send_policy_encode(s, u, source, ((s).frame).block_id)
             if (status == STP_WH_BUSY) {
@@ -1106,13 +1131,13 @@ func stp_send_policy_fragment(s *Stp_Send_Policy, out [*]uint8, payload uint64, 
             if (rescue != 0) {
                 index = ((s).rescue).unit
             }
-            stp_send_stats_frame(q, (s).seq, stp_send_at[Stp_Send_Unit]((q).units, index), ((s).frame).block_id)
+            stp_send_stats_frame(q, (s).seq, stp_send_unit_at(q, index), ((s).frame).block_id)
         }
         var owner uint64 = (q).active
         if (rescue != 0) {
-            owner = (stp_send_at[Stp_Send_Unit]((q).units, ((s).rescue).unit)).source
+            owner = (stp_send_unit_at(q, ((s).rescue).unit)).source
         }
-        var framed *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, owner)
+        var framed *Stp_Send_Source = stp_send_source_at(q, owner)
         (framed).release_has_frame = (1).(uint64)
         (framed).release_seq = (s).seq
         stp_send_queued_framed(q, (s).seq)
@@ -1209,7 +1234,7 @@ func stp_send_policy_owner_committed(s *Stp_Send_Policy, seq uint64, now uint64)
         return
     }
     for var i uint64 = (q).unit_live; (i < (q).unit_count) {
-        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        var u *Stp_Send_Unit = stp_send_unit_at(q, i)
         if ((u).id == (t).package) {
             (u).last_send = now
             if (((u).sealed != 0) || ((u).detached != 0)) {

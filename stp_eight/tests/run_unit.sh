@@ -3,7 +3,7 @@
 # repository root. association_race binds UDP 43411/43412.
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D" || exit 1
 fail=0
-for t in ${*:-ack_capacity_test association_race crypto_vectors min_tu_175 min_tu_175_ack min_tu_175_stage2 offer64_test plain_range_test pool_data_active_test pool_window_test pq_server_test pq_vectors rescue_fairness retire_for_room stp_tail_stall wh_identity risk_test startup_retain_test startup_retry_test rx_moderation_test fec_pq_test tag_pages_test}; do
+for t in ${*:-ack_capacity_test association_race crypto_vectors min_tu_175 min_tu_175_ack min_tu_175_stage2 offer64_test plain_range_test pool_data_active_test pool_window_test pq_server_test pq_vectors rescue_fairness retire_for_room stp_tail_stall wh_identity risk_test startup_retain_test startup_retry_test rx_moderation_test fec_pq_test tag_pages_test slot_pages_test}; do
   s=$(date +%s)
   timeout 600 stp_eight/build/$t > stp_eight/build/$t.out 2>&1; rc=$?
   r=ok; [ $rc = 0 ] || { r=FAIL; fail=1; }

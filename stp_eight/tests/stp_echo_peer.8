@@ -94,7 +94,7 @@ type Node struct {
     c.startup_retain_off = (process.GetEnvironment("STP_STARTUP_RETAIN") == "0").(uint64)
     c.tuning.applications.count = 1; c.tuning.applications.ids[0] = 0xd6647f915c394a7c
     c.tuning.maximum = 67108992
-    c.tuning.queues = 1; c.tuning.sources = 256; c.tuning.units = 256; c.tuning.tags = 262144; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
+    c.tuning.queues = 1; c.tuning.tags = 262144; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
     c.peers = 2
     parse_ip(bind_ip, c.ip.data)
     c.port = port
