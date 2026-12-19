@@ -131,49 +131,28 @@
     ret
 ***
 
-// rbx=a, rsi=b -> rbx = a*b in GF(2^64). Touches no memory; saves the flags.
+// rbx=a, rsi=b -> rbx = a*b in GF(2^64). Touches no memory and no flags
+// (SSE only, reduction by two more carryless multiplies by 0x1B).
 #vulgā prōcēdūra compīlāta wh3_amd64_gf64_mul(n64 a; n64 b; -> n64;)
 ***
-    pushfq
     movq xmm0, rbx
     movq xmm1, rsi
     pclmulqdq xmm0, xmm1, 0x00
-    movq rax, xmm0
-    psrldq xmm0, 8
-    movq rdx, xmm0
-    mov rbx, rdx
-    shr rbx, 63
-    mov rcx, rdx
-    shr rcx, 61
-    xor rbx, rcx
-    mov rcx, rdx
-    shr rcx, 60
-    xor rbx, rcx
-    xor rax, rdx
-    mov rcx, rdx
-    shl rcx, 1
-    xor rax, rcx
-    mov rcx, rdx
-    shl rcx, 3
-    xor rax, rcx
-    shl rdx, 4
-    xor rax, rdx
-    xor rax, rbx
-    mov rcx, rbx
-    shl rcx, 1
-    xor rax, rcx
-    mov rcx, rbx
-    shl rcx, 3
-    xor rax, rcx
-    shl rbx, 4
-    xor rax, rbx
-    mov rbx, rax
-    popfq
+    mov eax, 0x1b
+    movq xmm2, rax
+    movdqa xmm1, xmm0
+    psrldq xmm1, 8
+    pclmulqdq xmm1, xmm2, 0x00
+    pxor xmm0, xmm1
+    psrldq xmm1, 8
+    pclmulqdq xmm1, xmm2, 0x00
+    pxor xmm0, xmm1
+    movq rbx, xmm0
     ret
 ***
 
 // PCLMULQDQ kernels: 0 not probed yet, 2 absent, 3 in use (idempotent lazy probe).
-variābilis n64 wh3_use_clmul;
+#vulgā variābilis n64 wh3_use_clmul;
 #fīnis
 
 #vulgā prius WH3_GF64_POLY = 0x1B;
