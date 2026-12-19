@@ -83,10 +83,17 @@ prōcēdūra wh_fixup([]n8 t; n64 n; -> n64;)
  n64 f = wh_fixup(wh_peel_seed_fixups, n,); sī f { #refer f - 1; }
  sī n < 2048 { #refer wh_small_peel_seeds[n]%; } #refer wh_peel_seeds[n ? 2048]%;
 }
+// The rare wrap past b stays out of line: inlined, clb if-converted it and ran
+// its division on every step of every row walk.
+prōcēdūra retexenda wh_next_column_far(n64 x; n64 p; n64 a; -> n64;)
+{
+ n64 distance = p - x; sī a >= distance { #refer a - distance; }
+ #refer ((a << 16) - distance) ? a;
+}
 #vulgā prōcēdūra stp_wh_next_column(n64 x; n64 b; n64 p; n64 a; -> n64;)
 {
  x += a; sī x >= p { x -= p; }
- sī x >= b { n64 distance = p - x; sī a >= distance { x = a - distance; } nisī { x = ((a << 16) - distance) ? a; } }
+ sī x >= b { x = wh_next_column_far(x, p, a,); }
  #refer x;
 }
 #vulgā prōcēdūra stp_wh_row(@Stp_Wh_Row row; n64 id; n64 seed; n64 n; n64 mix;)

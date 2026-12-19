@@ -51,12 +51,18 @@ pub(crate) mod chacha20 {
 /// and REKEY. Byte-identical to `chacha20poly1305` 0.10.1, which the tests
 /// check (the `aead_tests` module, src/crypto_aead_tests.rs).
 ///
-/// On aarch64 it is composed here from the `chacha20` 0.10 NEON core (eight
-/// blocks per call; the keystream is always asked for in whole eight-block
-/// batches, since that backend computes a full batch even for one block) and
-/// our Poly1305 (`crypto_poly1305.rs`, scalar 64-bit plus NEON). Elsewhere it
-/// is `chacha20poly1305` 0.10.1, whose ChaCha20 and Poly1305 pick AVX2 at run
-/// time on x86_64.
+/// On aarch64 and x86_64 it is composed here from the `chacha20` 0.10 core
+/// (NEON on aarch64, eight blocks per call, so the keystream is always asked
+/// for in whole eight-block batches; AVX2 or SSE2 picked at run time on
+/// x86_64) and our Poly1305 (`crypto_poly1305.rs`: scalar 64-bit everywhere,
+/// plus NEON on aarch64). Elsewhere it is `chacha20poly1305` 0.10.1.
+///
+/// x86_64 used `chacha20poly1305` 0.10.1 until v11: its `poly1305` 0.8 AVX2
+/// backend calls its intrinsics out of line and precomputes r^2..r^4 per key
+/// (once per packet), so it ran at 1.25 ns/B for a 1452 B packet and 20 ns/B
+/// for 64 B, against 0.33 ns/B for our scalar engine. Sealing was a third of
+/// a bulk sender's CPU and held a 50 ms, 200 MB transfer to about 87k packets
+/// per second (the `aead_bench` test prints the comparison).
 ///
 /// `open` checks the tag in constant time before decrypting anything; on
 /// failure `in_out` still holds the ciphertext.
@@ -89,10 +95,10 @@ pub(crate) mod aead {
         open_with_nonce(k, nonce(n), ad, in_out, tag)
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub(crate) use self::composed::{open_with_nonce, seal_with_nonce};
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     mod composed {
         use super::{KEYLEN, TAGLEN};
         use crate::crypto::poly1305::Poly1305;
@@ -193,7 +199,7 @@ pub(crate) mod aead {
     }
 
     /// `seal` with a raw 96-bit RFC 8439 nonce.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) fn seal_with_nonce(
         k: &[u8; KEYLEN],
         nonce: [u8; 12],
@@ -208,7 +214,7 @@ pub(crate) mod aead {
     }
 
     /// `open` with a raw 96-bit RFC 8439 nonce.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) fn open_with_nonce(
         k: &[u8; KEYLEN],
         nonce: [u8; 12],
@@ -222,14 +228,14 @@ pub(crate) mod aead {
             .map_err(|_| ())
     }
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[path = "crypto_poly1305.rs"]
 pub(crate) mod poly1305;
 #[cfg(test)]
 #[path = "crypto_aead_tests.rs"]
 mod aead_tests;
 // The review tests use the aarch64-only Poly1305 module.
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[path = "crypto_review_tests.rs"]
 mod review_tests;
 pub mod noise {

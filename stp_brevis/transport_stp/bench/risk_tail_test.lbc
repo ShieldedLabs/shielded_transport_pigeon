@@ -1,0 +1,48 @@
+// stp_risk_send_tail computes the 17 RiskSendRate::tail spans (Rust stp.rs
+// RiskSendRate::tail) in one newest-to-oldest pass. This checks every value
+// bit-for-bit against the separate per-span scans (the Rust shape) over
+// randomized send histories: bursts, gaps, wraps of the 256-bucket ring.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=risk_tail_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../connection.lbc"
+#invocā "../fec/target.lbc"
+#invocā "../fec/math.lbc"
+
+// Reference: the per-span scan (Rust RiskSendRate::sent_within).
+prōcēdūra within(@Stp_Risk_Send r; n64 now; n64 span_ns; -> f64;) {
+   n64 t0=stp_math_sub(now,span_ns,); f64 total=0.0; n64 next_start=now; n64 i=r.hist_len%;
+   dum i {
+      i-=1; n64 b=(r.hist_head%+i)?STP_RISK_SEND_HIST; n64 start=r.hist_start[b]%; f64 n=(f64)r.hist_n[b]%;
+      sī start>=t0 { total+=n; }
+      nisī {
+         n64 width=stp_math_max(stp_math_sub(next_start,start,),1,);
+         total+=n*((f64)stp_math_min(stp_math_sub(next_start,t0,),width,)/(f64)width); #refer total;
+      }
+      next_start=start;
+   } #refer total;
+}
+prōcēdūra risk_tail_main() {
+   []n64 rs=campō_adlocā<n64,>(quot_octētī(Stp_Risk_Send)/8+1,); @Stp_Risk_Send r=(@Stp_Risk_Send)rs.i;
+   []f64 ts=campō_adlocā<f64,>(17,); @[17]f64 tail=(@[17]f64)ts.i; n64 x=0x9e3779b97f4a7c15; n64 checks=0; n64 bad=0;
+   dum n64 trial=0; trial<40 {
+      memoriam_statue([]Stp_Risk_Send.{.i=r;.m=1;},0,); stp_risk_send_init(r,);
+      n64 now=1000000000+trial*7919; n64 srtt=(trial?7+1)*5000000;
+      dum n64 s=0; s<6000 {
+         x=x^(x<<13); x=x^(x>>7); x=x^(x<<17);
+         n64 gap=x?20000; sī (x>>20)?97==0 { gap=(x>>8)?80000000; }
+         now+=gap; stp_risk_send_sent(r,now,srtt,(n64)((x>>40)?13==0),);
+         sī s?37==0 {
+            n64 at=now+(x>>30)?3000000; stp_risk_send_tail(r,at,tail,);
+            n64 w=stp_pq_app_window_ns(srtt,);
+            dum n64 k=0; k<17 {
+               f64 want=within(r,at,w*k/16,); f64 got=ts[k]%;
+               sī want != got { bad+=1; } checks+=1; k+=1;
+            }
+         }
+         s+=1;
+      }
+      trial+=1;
+   }
+   sī bad { print("FAIL risk_tail: {} of {} values differ\n",bad,checks,); cli_exit(1,); }
+   print("PASS risk_tail: {} values bit-identical\n",checks,);
+}

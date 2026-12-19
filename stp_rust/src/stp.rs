@@ -1371,6 +1371,9 @@ pub struct UnreliableSendBuffer {
     interleave_width: usize,
     interleave_parked: VecDeque<MessageSendContext>,
     interleave_last_packet: Option<u64>,
+    /// The queue TU as a plaintext payload length (PROTOCOL.md "Queue TU"): the datagram size of
+    /// every application-data datagram this queue frames. 0 until the queue first frames.
+    queue_payload_len: usize,
     slipstream: bool,
     slipstream_head: bool,
     slipstream_eligible: Option<bool>,
@@ -3278,6 +3281,7 @@ impl UnreliableSendBuffer {
             interleave_width: 1,
             interleave_parked: VecDeque::new(),
             interleave_last_packet: None,
+            queue_payload_len: 0,
             slipstream: false,
             slipstream_head: true,
             slipstream_eligible: None,
@@ -3693,6 +3697,28 @@ impl UnreliableSendBuffer {
             };
         }
         !f.encoder.is_building()
+    }
+    /// An admitted FEC unit of this queue still has equations to send (the unit holds the queue TU).
+    fn holds_unit(&self) -> bool {
+        let open = |f: &Option<FecSendSlot>| f.as_ref().is_some_and(|f| f.next_id < f.n);
+        let sealing = self.p4_closing && self.fec_rescue_package.is_none();
+        (open(&self.fec_send_slot) && !sealing)
+            || self.fec_suspended.is_some()
+            || self.rescue_ready_count != 0
+            || self.interleave_parked.iter().any(|c| open(&c.fec_send_slot))
+    }
+    /// The queue TU (PROTOCOL.md "Queue TU") as a plaintext payload length, given `current`, the
+    /// payload length of the connection's effective TU. A decrease clamps at once; a raise is taken
+    /// only while no admitted unit is open, so the next unit is admitted at the new TU. Never lowers
+    /// on its own.
+    fn queue_payload(&mut self, current: usize) -> usize {
+        if self.queue_payload_len == 0
+            || self.queue_payload_len > current
+            || (self.queue_payload_len < current && !self.holds_unit())
+        {
+            self.queue_payload_len = current;
+        }
+        self.queue_payload_len
     }
     fn can_emit(&mut self) -> bool {
         self.reclaim_finished_partial();
@@ -6231,6 +6257,8 @@ fn startup_retain_default() -> bool {
 struct PieceTrain {
     first: u64,
     prev: u64,
+    /// Plaintext length of every datagram of the train: the queue TU it was split at.
+    len: usize,
     owner: usize,
     dscp: Dscp,
     rest: VecDeque<Vec<u8>>,
@@ -6644,10 +6672,13 @@ impl SendQueues {
         let kind = seq
             .checked_sub(t.prev)
             .and_then(crate::fec_pq::continuation_kind);
-        let Some(kind) = kind.filter(|_| 1 + bytes.len() <= payload.len()) else {
+        // Every piece is the train's queue TU; a connection TU below it ends the train.
+        let len = t.len;
+        let Some(kind) = kind.filter(|_| 1 + bytes.len() <= len && len <= payload.len()) else {
             self.abandon_piece_train();
             return 0;
         };
+        let payload = &mut payload[..len];
         payload[0] = kind;
         payload[1..1 + bytes.len()].copy_from_slice(bytes);
         payload[1 + bytes.len()..].fill(0xff);
@@ -6773,8 +6804,9 @@ impl SendQueues {
             "TU cannot shrink across a pending copy"
         );
         payload[..bytes.len()].copy_from_slice(&bytes);
-        // A copy is application data: it fills the TU of the datagram that
-        // carries it, including a TU that grew after the original was sent.
+        // A copy is application data: it fills the datagram that carries it. In a data
+        // datagram that is the original's size (its queue TU); an outage probe carrying
+        // it stays at the connection's current TU.
         payload[bytes.len()..].fill(0xff);
         payload[0] = (payload[0] & 0x0f) | TARGET_DUP_COPY;
         self.last_dscp = dscp;
@@ -6782,17 +6814,19 @@ impl SendQueues {
     }
     /// Fills one application-data payload. `payload` is the whole plaintext
     /// capacity of the current effective TU. The result is either 0 (nothing
-    /// to send, no datagram) or exactly `payload.len()`: every datagram that
-    /// carries application bytes is 0xff-padded to the current TU, so its
-    /// size never depends on message lengths. Do not trim the result.
+    /// to send, no datagram) or the plaintext length of the datagram: the queue
+    /// TU of the queue it carries frames from (PROTOCOL.md "Queue TU"), at most
+    /// `payload.len()`, 0xff-padded, so its size never depends on message
+    /// lengths. Do not trim the result.
     fn fill_packet(&mut self, payload: &mut [u8]) -> usize {
         let duplicate = crate::target_validation::duplicate_now(&self.target_state);
         self.fill_packet_with_dup(payload, duplicate)
     }
     fn fill_packet_with_dup(&mut self, payload: &mut [u8], _duplicate: bool) -> usize {
         {
-            if self.target_copy_pending() {
-                return self.take_target_copy(payload);
+            if let Some((_, _, bytes)) = &self.target_duplicate {
+                let len = bytes.len().min(payload.len());
+                return self.take_target_copy(&mut payload[..len]);
             }
             let used = self.fill_piece(payload);
             if used > 0 {
@@ -6828,7 +6862,11 @@ impl SendQueues {
         let mut cursor = 0;
         let mut class = None;
         let mut piece = false;
-        while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
+        // The datagram takes the queue TU of its first frame's queue; later frames come only from
+        // queues with that same queue TU (PROTOCOL.md "Queue TU").
+        let current = payload.len();
+        let mut dlen = current;
+        while cursor + STP_WHOLE_HEADER_SIZE <= dlen {
             self.refresh_queue_rates();
             let mut candidate = None;
             let mut best = (true, true, u8::MAX, u64::MAX);
@@ -6837,9 +6875,11 @@ impl SendQueues {
                 if !self.queue_active[i] || blocked & (1u64 << i) != 0 {
                     continue;
                 }
-                if let Some(tier) =
-                    self.queues[i].fill_tier(payload.len(), payload.len() - cursor, class)
-                {
+                let len = self.queues[i].queue_payload(current);
+                if cursor > 0 && len != dlen {
+                    continue;
+                }
+                if let Some(tier) = self.queues[i].fill_tier(len, len - cursor, class) {
                     let debt = class.is_some()
                         && self.scheduled_bytes[i] > self.service_clock + payload.len() as u64;
                     // Repairs and resends of startup-retained messages go before new messages.
@@ -6853,6 +6893,10 @@ impl SendQueues {
             let Some(i) = candidate else {
                 break;
             };
+            if cursor == 0 {
+                dlen = self.queues[i].queue_payload(current);
+            }
+            let payload = &mut payload[..dlen];
             self.select_packet_owner(i);
             while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
                 let q = &mut self.queues[i];
@@ -6898,6 +6942,7 @@ impl SendQueues {
                         self.piece_train = Some(PieceTrain {
                             first: seq,
                             prev: seq,
+                            len: payload.len(),
                             owner: i,
                             dscp: q.packet_dscp.unwrap_or(Dscp::BestEffort),
                             rest: rest.into(),
@@ -6944,12 +6989,13 @@ impl SendQueues {
             }
             return 0;
         }
+        let payload = &mut payload[..dlen];
         pad_application_payload(payload, cursor);
         // Piece datagrams are never duplicated: redundancy comes from further repair symbols.
         if _duplicate && !piece {
             self.plan_target_copy(payload);
         }
-        payload.len()
+        dlen
     }
     fn plan_target_copy(&mut self, payload: &mut [u8]) {
         let (messages, fec) = target_dup_counts(payload);
@@ -6980,6 +7026,12 @@ impl SendQueues {
                 .insert(self.next_packet_seq, [None, None]);
         }
     }
+}
+static QUEUE_TU_BELOW_CURRENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Diagnostic: application-data datagrams this process sent below the connection's current TU
+/// because their queue still held a smaller queue TU (PROTOCOL.md "Queue TU").
+pub fn queue_tu_below_current_datagrams() -> u64 {
+    QUEUE_TU_BELOW_CURRENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub const MAX_RECV_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Default)]
@@ -8190,6 +8242,8 @@ pub struct ConnectionStateConnected {
     pub accepted_cc_missing_anchor: u64,
     pub declared_lost_field: Box<[u64; PACKETS_WAITING_ACK_WORDS]>,
     pub rx_tracker: RxSeqTracker,
+    /// Per-packet send records over the whole window: what ACK and startup accounting read.
+    pub(crate) sent_records: SentRecords,
 }
 impl ConnectionStateConnected {
     fn startup_active(&self) -> bool {
@@ -8472,6 +8526,7 @@ pub fn new_connection_state_connected(
         accepted_cc_missing_anchor: 0,
         declared_lost_field: Box::new([0; PACKETS_WAITING_ACK_WORDS]),
         rx_tracker: RxSeqTracker::default(),
+        sent_records: SentRecords::default(),
     })
 }
 impl ConnectionState {
@@ -8930,6 +8985,16 @@ impl ConnectionStateConnected {
         self.outage.pending_since_ns = None;
         self.recovery.acknowledged(sequence, now, self.current_tu)
     }
+    /// The send record a unique positive receipt consumes: (exact send time, delivered
+    /// ordinary DATA bytes, 0 for maintenance) and the UDP bytes sent. Covers the whole
+    /// window, as PROTOCOL.md counts every unique positive DATA receipt.
+    fn take_receipt_record(&mut self, index: u64) -> (Option<(u64, u64)>, Option<u16>) {
+        let r = self.sent_records.take(index);
+        (
+            r.map(|r| (r.time, if r.ordinary { r.bytes as u64 } else { 0 })),
+            r.map(|r| r.bytes),
+        )
+    }
     fn take_positive_receipt(&mut self, index: u64) -> Option<PositiveReceipt> {
         let bit = index % PACKETS_WAITING_ACK_CAPACITY;
         let mask = 1u64 << (bit % 64);
@@ -9061,6 +9126,97 @@ impl PacketTags {
             self.set(index, 0);
         }
         tag
+    }
+}
+/// What the sender put on the wire at one sequence: exact send time, UDP payload bytes, and
+/// whether it was ordinary DATA. Spans the whole PACKETS_WAITING_ACK_CAPACITY window (the
+/// pending window plus the late-receipt window behind it) so ACK accounting, startup delivered
+/// work included, never loses a packet to a smaller history. Paged lazily; a page is freed when
+/// its last live record is acknowledged or finalized as not lost.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SentRecord {
+    sequence: u64,
+    pub(crate) time: u64,
+    pub(crate) bytes: u16,
+    pub(crate) ordinary: bool,
+    live: bool,
+}
+const SENT_PAGE: usize = 256;
+#[derive(Debug)]
+struct SentPage {
+    slots: [SentRecord; SENT_PAGE],
+    live: usize,
+}
+#[derive(Debug)]
+pub(crate) struct SentRecords {
+    pages: Box<[Option<Box<SentPage>>]>,
+}
+impl Default for SentRecords {
+    fn default() -> Self {
+        Self {
+            pages: (0..PACKETS_WAITING_ACK_CAPACITY as usize / SENT_PAGE)
+                .map(|_| None)
+                .collect(),
+        }
+    }
+}
+impl SentRecords {
+    fn slot(sequence: u64) -> (usize, usize) {
+        let i = (sequence % PACKETS_WAITING_ACK_CAPACITY) as usize;
+        (i / SENT_PAGE, i % SENT_PAGE)
+    }
+    pub(crate) fn record(&mut self, sequence: u64, time: u64, bytes: u64, ordinary: bool) {
+        debug_assert!(bytes <= u16::MAX as u64);
+        let (p, s) = Self::slot(sequence);
+        let page = self.pages[p].get_or_insert_with(|| {
+            Box::new(SentPage {
+                slots: [SentRecord::default(); SENT_PAGE],
+                live: 0,
+            })
+        });
+        let slot = &mut page.slots[s];
+        if !slot.live {
+            page.live += 1;
+        }
+        *slot = SentRecord {
+            sequence,
+            time,
+            bytes: bytes as u16,
+            ordinary,
+            live: true,
+        };
+    }
+    pub(crate) fn get(&self, sequence: u64) -> Option<SentRecord> {
+        let (p, s) = Self::slot(sequence);
+        let r = self.pages[p].as_ref()?.slots[s];
+        (r.live && r.sequence == sequence).then_some(r)
+    }
+    /// Removes and returns the record: a positive receipt, or finalization without loss.
+    pub(crate) fn take(&mut self, sequence: u64) -> Option<SentRecord> {
+        let (p, s) = Self::slot(sequence);
+        let page = self.pages[p].as_mut()?;
+        let slot = &mut page.slots[s];
+        if !slot.live || slot.sequence != sequence {
+            return None;
+        }
+        let r = *slot;
+        slot.live = false;
+        page.live -= 1;
+        if page.live == 0 {
+            self.pages[p] = None;
+        }
+        Some(r)
+    }
+    /// Tail finalization: a lost packet keeps its record for a late receipt (until the slot is
+    /// reused one capacity later); anything else is done with it.
+    pub(crate) fn finalized(&mut self, sequence: u64, lost: bool) {
+        if !lost {
+            self.take(sequence);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn pages_in_use(&self) -> usize {
+        self.pages.iter().filter(|p| p.is_some()).count()
     }
 }
 pub fn increment_sequence_number_and_account(
@@ -12932,11 +13088,11 @@ pub(crate) fn new_reference_pump_with_options(
                                             existing_connection
                                                 .unreliable_send_buffer
                                                 .fec_on_packet_acked(index);
-                                            // Positive admission is unique, but PMTU accounting
-                                            // retires the ordinary record. Capture exact send time
-                                            // and delivered bytes before that retirement.
-                                            let retained = state.recovery.startup_receipt(index);
-                                            let pool_sent_bytes = state.recovery.sent_bytes(index);
+                                            // Positive admission is unique: take the packet's own
+                                            // send record (exact send time and UDP bytes) over the
+                                            // whole window. Only ordinary DATA is delivered work.
+                                            let (retained, pool_sent_bytes) =
+                                                state.take_receipt_record(index);
                                             let probe_sent_ns = state.last_sent_tu_probe_time_ns;
                                             small_recovery_proof |=
                                                 state.on_positive_receipt(index, timestamp_ns);
@@ -14665,6 +14821,9 @@ pub(crate) fn new_reference_pump_with_options(
                                         state.recovery.packet_finalized(
                                             state.packets_waiting_ack_tail, lost,
                                         );
+                                        state
+                                            .sent_records
+                                            .finalized(state.packets_waiting_ack_tail, lost);
                                         rand_finalize_packet(
                                             state,
                                             state.packets_waiting_ack_tail,
@@ -14900,8 +15059,11 @@ pub(crate) fn new_reference_pump_with_options(
                             connection_tracking_data.unreliable_send_buffer.fec_prepare_packet(state.send_sequence_number);
                             { unreliable_payload_size = connection_tracking_data.unreliable_send_buffer.fill_packet(&mut packet_memory_send[..payload_size]); }
                             unreliable_payload_size > 0 } {
-                            // Every datagram with application data is exactly the current TU.
-                            assert_eq!(unreliable_payload_size, payload_size, "application data must fill the current TU");
+                            // Every datagram with application data is exactly its queue's TU, at most the current TU.
+                            assert!(unreliable_payload_size <= payload_size, "application data exceeds the current TU");
+                            if unreliable_payload_size < payload_size {
+                                QUEUE_TU_BELOW_CURRENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             let virtual_nonce = state.send_sequence_number;
                             let Some(packet_len) = seal_connected_packet(&mut state.cipher, connection_tracking_data.two_byte_send_prefix,
                                 virtual_nonce, &packet_memory_send[..unreliable_payload_size], &mut packet_memory_encrypted[..], current_time_now_ns) else { return false; };
@@ -14912,7 +15074,7 @@ pub(crate) fn new_reference_pump_with_options(
                             finish_connected_send(state, &mut connection_tracking_data.unreliable_send_buffer,
                                 ConnectedSendKind::Data, send_time_ns, current_time_now_ns, &packet_memory_encrypted[..packet_len],
                                 &packet_memory_send[..unreliable_payload_size], connection_tracking_data.two_byte_send_prefix);
-                            gate_take(&mut pool_gate, gated, network_charge(state.current_tu), &mut gate_took);
+                            gate_take(&mut pool_gate, gated, network_charge(packet_len as u64), &mut gate_took);
                             state.gate.probe_yielded |= state.gate.probe_deferred;
                             packet_send_allowance_now = packet_send_allowance_now.saturating_sub(1); }
                                     let pacing_burst =
@@ -15596,6 +15758,7 @@ fn drain_outage_until(
         state.packets_waiting_ack_field[(bit / 64) as usize] &= !(1 << (bit % 64));
         drain_accepted_cc_events(state, buf);
         state.recovery.packet_finalized(seq, lost);
+        state.sent_records.finalized(seq, lost);
         rand_finalize_packet(state, seq, lost);
         buf.fec_on_packet_finalized(seq, lost);
         state.packets_waiting_ack_tail += 1;
@@ -15915,6 +16078,9 @@ fn commit_connected_send(
         kind == ConnectedSendKind::Data,
         kind.is_generic(),
     );
+    state
+        .sent_records
+        .record(seq, sent, len as u64, kind == ConnectedSendKind::Data);
     if kind.is_generic() {
         let idle = generic_probe_idle(state, buf);
         state.recovery.scheduled_probe_sent(sent, len as u64, idle);
@@ -16872,6 +17038,54 @@ mod tests {
         c.recent_acknowledged(t0 + 20 * S + 60 * MS, 8, rtt);
         assert!(c.loss_cap_upps(t0 + 20 * S + 61 * MS).unwrap() > 7_900_000_000);
     }
+    /// Startup delivered work counts every unique positive DATA receipt across the window, not
+    /// only the last few thousand sends kept by the PMTU history (regression: 200 ms RTT froze
+    /// startup progress once flight passed ~3840 packets).
+    #[test]
+    fn startup_receipts_counted_beyond_pmtu_history() {
+        let ConnectionState::Connected(mut st) = new_connection_state_connected(None, 0, 0, 0) else { unreachable!() };
+        let mut buf = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+        const N: u64 = 20_000;
+        let len = 1200usize;
+        let payload = vec![0u8; len];
+        for i in 0..N {
+            commit_connected_send(&mut st, &mut buf, ConnectedSendKind::Data, 1_000 + i, len, &payload, 0);
+        }
+        assert_eq!(st.send_sequence_number, N);
+        // The flight is wider than the PMTU history: its oldest records are gone there.
+        assert!(st.recovery.sent_bytes(0).is_none());
+        assert!(st.sent_records.pages_in_use() > 0);
+        let mut delivered = 0u64;
+        for seq in 0..N {
+            assert!(st.take_positive_receipt(seq).is_some());
+            let (retained, sent) = st.take_receipt_record(seq);
+            let (time, bytes) = retained.expect("send record kept across the window");
+            assert_eq!((time, sent), (1_000 + seq, Some(len as u16)));
+            delivered += network_charge(bytes);
+        }
+        assert_eq!(delivered, N * network_charge(len as u64));
+        // Unique: a duplicate receipt finds nothing, and every page is released.
+        assert_eq!(st.take_receipt_record(0), (None, None));
+        assert_eq!(st.sent_records.pages_in_use(), 0);
+    }
+    /// Lost packets keep their record for a late receipt; finalized non-lost ones release it.
+    #[test]
+    fn sent_records_lifecycle() {
+        let mut r = SentRecords::default();
+        r.record(5, 10, 1200, true);
+        r.record(6, 11, 100, false);
+        r.finalized(5, true);
+        r.finalized(6, false);
+        assert_eq!(r.get(6).map(|x| x.bytes), None);
+        assert_eq!(r.take(5).map(|x| (x.time, x.bytes, x.ordinary)), Some((10, 1200, true)));
+        assert_eq!(r.pages_in_use(), 0);
+        // A slot reused one capacity later belongs to the new sequence only.
+        r.record(7, 1, 1, true);
+        r.record(7 + PACKETS_WAITING_ACK_CAPACITY, 2, 2, true);
+        assert!(r.get(7).is_none());
+        assert_eq!(r.take(7 + PACKETS_WAITING_ACK_CAPACITY).map(|x| x.time), Some(2));
+        assert_eq!(r.pages_in_use(), 0);
+    }
     /// Data-active: unsent data or a DATA packet unresolved; probes and keep-alives alone are not.
     #[test]
     fn data_active_ignores_probes() {
@@ -17195,6 +17409,129 @@ mod tests {
         q.fec_prepare_packet(seq);
         (sent, seq)
     }
+    // ---- Queue TU (PROTOCOL.md "Queue TU") ----
+
+    fn queue_tu_queues() -> SendQueues {
+        let mut s = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+        s.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));
+        s
+    }
+    /// One datagram at plaintext capacity `current` (the effective TU); returns its plaintext.
+    fn queue_tu_fill(s: &mut SendQueues, seq: &mut u64, current: usize, duplicate: bool) -> Vec<u8> {
+        for q in &mut s.queues {
+            q.fec_encode_service(crate::wirehair::EncodeBudget::steps(u64::MAX));
+        }
+        s.fec_prepare_packet(*seq);
+        let mut p = vec![0u8; current];
+        let n = s.fill_packet_with_dup(&mut p, duplicate);
+        *seq += 1;
+        p.truncate(n);
+        p
+    }
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// A raise waits for the queue's admitted unit to end; its next unit is admitted at the new TU.
+    #[test]
+    fn a_queue_keeps_its_tu_until_its_unit_ends_then_switches() {
+        let mut s = queue_tu_queues();
+        assert!(s.submit_messages(0, vec![test_message(64 << 10, 1), test_message(64 << 10, 2)]).is_empty());
+        let mut seq = 0;
+        assert_eq!(queue_tu_fill(&mut s, &mut seq, 1200, false).len(), 1200);
+        let width = s.queues[0].fec_send_slot.as_ref().unwrap().block_bytes;
+        let mut sizes = Vec::new();
+        let mut second = None;
+        for _ in 0..2000 {
+            let p = queue_tu_fill(&mut s, &mut seq, 9000, false);
+            if p.is_empty() {
+                break;
+            }
+            if p.len() == 9000 && second.is_none() {
+                second = s.queues[0].fec_send_slot.as_ref().map(|f| f.block_bytes);
+            }
+            sizes.push(p.len());
+        }
+        let old = sizes.iter().take_while(|&&n| n == 1200).count();
+        assert!(old > 40, "the first unit keeps the old size after the raise: {old}");
+        assert!(sizes[old..].iter().all(|&n| n == 9000), "switched once, never back: {sizes:?}");
+        assert!(sizes.len() > old, "the second unit is sent at the new TU");
+        let second = second.expect("second unit");
+        assert!(second > width, "admitted at the new TU: {second} vs {width}");
+    }
+
+    /// An idle queue takes a raise at once; its datagrams are never packed with another queue's
+    /// held smaller ones.
+    #[test]
+    fn an_idle_queue_switches_at_once_and_packs_only_equal_queue_tus() {
+        let mut s = queue_tu_queues();
+        assert!(s.submit_messages(0, vec![test_message(64 << 10, 3)]).is_empty());
+        let mut seq = 0;
+        assert_eq!(queue_tu_fill(&mut s, &mut seq, 1200, false).len(), 1200);
+        let small = test_message(300, 4);
+        assert!(s.submit_messages(1, vec![small.clone()]).is_empty());
+        let mut carried = None;
+        let mut sizes = Vec::new();
+        for _ in 0..200 {
+            let p = queue_tu_fill(&mut s, &mut seq, 9000, false);
+            if p.is_empty() {
+                break;
+            }
+            sizes.push(p.len());
+            if contains(&p, &small) {
+                carried = Some(p.len());
+            }
+        }
+        assert_eq!(carried, Some(9000), "the idle queue switched at once");
+        assert_eq!(s.queues[1].queue_payload_len, 9000);
+        assert_eq!(s.queues[0].queue_payload_len, 1200);
+        assert!(sizes.iter().all(|&n| n == 1200 || n == 9000));
+        assert_eq!(sizes.iter().filter(|&&n| n == 9000).count(), 1, "the 1200 datagrams carry no 9000 frames");
+    }
+
+    /// A connection-wide decrease clamps every queue TU at once, including one that holds a unit.
+    #[test]
+    fn a_tu_decrease_clamps_every_queue() {
+        let mut s = queue_tu_queues();
+        assert!(s.submit_messages(0, vec![test_message(64 << 10, 5)]).is_empty());
+        let mut seq = 0;
+        assert_eq!(queue_tu_fill(&mut s, &mut seq, 4000, false).len(), 4000);
+        assert!(s.submit_messages(1, vec![test_message(64 << 10, 6)]).is_empty());
+        let p = queue_tu_fill(&mut s, &mut seq, 9000, false);
+        assert!(p.len() == 4000 || p.len() == 9000);
+        for _ in 0..50 {
+            let p = queue_tu_fill(&mut s, &mut seq, 1000, false);
+            assert_eq!(p.len(), 1000);
+        }
+        assert_eq!(s.queues[0].queue_payload_len, 1000);
+        assert_eq!(s.queues[1].queue_payload_len, 1000);
+    }
+
+    /// A whole-duplicate copy keeps its original's queue TU in a data datagram; an outage probe
+    /// carrying it is the current TU.
+    #[test]
+    fn a_copy_keeps_the_queue_tu_and_a_probe_carrying_it_is_the_current_tu() {
+        let mut s = queue_tu_queues();
+        let mut seq = 0;
+        // A duplicated whole message at 1200; the TU rises before its copy, which stays 1200.
+        assert!(s.submit_messages(0, vec![test_message(300, 7)]).is_empty());
+        let original = queue_tu_fill(&mut s, &mut seq, 1200, true);
+        assert_eq!(original.len(), 1200);
+        assert!(s.target_copy_pending());
+        let copy = queue_tu_fill(&mut s, &mut seq, 9000, false);
+        assert_eq!(copy.len(), 1200);
+        assert_eq!(copy[1..], original[1..]);
+        // Another original at 1200; its copy goes in an outage probe at the current TU 9000.
+        assert!(s.submit_messages(0, vec![test_message(300, 8)]).is_empty());
+        let original = queue_tu_fill(&mut s, &mut seq, 1200, true);
+        assert_eq!(original.len(), 1200);
+        let mut probe = vec![0u8; 9000];
+        s.fec_prepare_packet(seq);
+        assert_eq!(s.take_target_copy(&mut probe), 9000);
+        assert_eq!(probe[1..1200], original[1..]);
+        assert!(probe[1200..].iter().all(|&b| b == 0xff));
+    }
+
     fn startup_queue() -> UnreliableSendBuffer {
         let mut q = UnreliableSendBuffer::new(1_000_000, 64 << 20, 64 << 20);
         q.fec_adaptive = Some(crate::fec_adapt::FecAdaptiveState::new(crate::ship::FEC, 0));

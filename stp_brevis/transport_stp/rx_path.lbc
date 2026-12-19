@@ -25,20 +25,20 @@
    n64 local_port; n64 serial; n64 accepted; n64 dropped_full; n64 dropped_exception_full;
    n64 rejected; n64 replay; n64 consumed; n64 stale; n64 exceptional;
    // Handshake-initiation backlog behind a full exceptional FIFO (see below).
-   @Stp_Rx_Backlog backlog; n64 backlog_capacity; n64 backlog_head; n64 backlog_count; n64 backlogged; n64 backlog_oversize; n64 backlog_full; n64 duplicate_hello;
+   [16]@Stp_Rx_Backlog backlog_pages; n64 backlog_capacity; n64 backlog_head; n64 backlog_count; n64 backlogged; n64 backlog_oversize; n64 backlog_full; n64 duplicate_hello;
 }
 // A burst of Noise initiations (359-byte ClientHellos) larger than the
 // exceptional FIFO waits here, in arrival order, instead of being dropped:
-// STP_RX_BACKLOG_PER_EXCEPTION compact records per exceptional slot, faulted in
-// at init like the FIFO. Invariant: a nonempty backlog means the FIFO is full;
+// up to Rust's HELLO_BACKLOG (1024) compact records. Records come in pages of
+// STP_RX_BACKLOG_PAGE taken from the path memory when a burst needs them and
+// given back when the backlog drains, so an idle path holds none (Rust's
+// VecDeque grows the same way). Invariant: a nonempty backlog means the FIFO is full;
 // every packet that is not older than the backlog's tail queues behind it, so
 // the exceptional order is one FIFO (backlog entries are its youngest part).
-#vulgā prius STP_RX_BACKLOG_PER_EXCEPTION = 16;
-// A server sized for many peers queues up to one hello per peer slot, at most
-// Rust's HELLO_BACKLOG (1024): a burst of visitors arriving together (200 at
-// once overflowed 8 x 16) is answered in one pass instead of after the
-// clients' hello retransmission. Memory stays bounded (about 430 KiB at 1024).
+// A burst of visitors arriving together is answered in one pass instead of
+// after the clients' hello retransmission. At most about 470 KiB in use.
 #vulgā prius STP_RX_BACKLOG_MAX = 1024;
+#vulgā prius STP_RX_BACKLOG_PAGE = 64;
 #vulgā prius STP_RX_BACKLOG_BYTES = 359;
 #vulgā plexus Stp_Rx_Backlog { Stp_Udp_Packet packet; n64 serial; [359]n8 payload; }
 #vulgā prōcēdūra stp_rx_path_init(@Stp_Rx_Path path; @n8 endpoint; @n8 memory; n64 packets; n64 exceptional; n64 local_port; -> n1;)
@@ -48,19 +48,31 @@
    path.packets%=(@Stp_Rx_Record)stp_memory_alloc(m,packets*quot_octētī(Stp_Rx_Record),); sī path.packets%==0 { #refer 0; }
    path.exceptions%=(@Stp_Rx_Record)stp_memory_alloc(m,exceptional*quot_octētī(Stp_Rx_Record),);
    sī path.exceptions%==0 { stp_memory_free(m,(@n8)path.packets%,); path.packets%=0; #refer 0; }
-   n64 backlog=exceptional*STP_RX_BACKLOG_PER_EXCEPTION; n64 slots=((@Stp_Endpoint)endpoint).peers.m%;
-   sī slots>STP_RX_BACKLOG_MAX { slots=STP_RX_BACKLOG_MAX; } sī slots>backlog { backlog=slots; }
-   path.backlog%=(@Stp_Rx_Backlog)stp_memory_alloc(m,backlog*quot_octētī(Stp_Rx_Backlog),);
-   sī path.backlog%==0 { stp_memory_free(m,(@n8)path.exceptions%,); stp_memory_free(m,(@n8)path.packets%,); path.packets%=0; path.exceptions%=0; #refer 0; }
-   // Fault in every byte BEFORE exposing ingest. No lazy OS backing in ingest.
+   // Fault in every byte BEFORE exposing ingest. The hello backlog is the one
+   // exception: its pages are allocated by a burst (rx_backlog_page).
    memoriam_statue([]n8.{.i=(@n8)path.packets%;.m=packets*quot_octētī(Stp_Rx_Record);},0,); memoriam_statue([]n8.{.i=(@n8)path.exceptions%;.m=exceptional*quot_octētī(Stp_Rx_Record);},0,);
-   memoriam_statue([]n8.{.i=(@n8)path.backlog%;.m=backlog*quot_octētī(Stp_Rx_Backlog);},0,);
-   path.endpoint%=endpoint; path.memory%=memory; path.capacity%=packets; path.exception_capacity%=exceptional; path.backlog_capacity%=backlog; path.local_port%=local_port; #refer 1;
+   path.endpoint%=endpoint; path.memory%=memory; path.capacity%=packets; path.exception_capacity%=exceptional; path.backlog_capacity%=STP_RX_BACKLOG_MAX; path.local_port%=local_port; #refer 1;
 }
 prōcēdūra rx_record(@Stp_Rx_Record base; n64 index; -> @Stp_Rx_Record;)
 { #refer (@Stp_Rx_Record)((@n8)base+(@n8)(index*quot_octētī(Stp_Rx_Record))); }
 prōcēdūra rx_backlog_record(@Stp_Rx_Path path; n64 i; -> @Stp_Rx_Backlog;)
-{ #refer (@Stp_Rx_Backlog)((@n8)path.backlog%+(@n8)(((path.backlog_head%+i) ? path.backlog_capacity%)*quot_octētī(Stp_Rx_Backlog))); }
+{
+   n64 k=(path.backlog_head%+i) ? path.backlog_capacity%;
+   #refer (@Stp_Rx_Backlog)((@n8)path.backlog_pages[k/STP_RX_BACKLOG_PAGE]%+(@n8)((k ? STP_RX_BACKLOG_PAGE)*quot_octētī(Stp_Rx_Backlog)));
+}
+// Make sure the record for queue position i has its page. 0: no memory.
+prōcēdūra rx_backlog_page(@Stp_Rx_Path path; n64 i; -> n1;)
+{
+   n64 k=((path.backlog_head%+i) ? path.backlog_capacity%)/STP_RX_BACKLOG_PAGE;
+   sī path.backlog_pages[k]%==0 { path.backlog_pages[k]%=(@Stp_Rx_Backlog)stp_memory_alloc((@Stp_Memory)path.memory%,STP_RX_BACKLOG_PAGE*quot_octētī(Stp_Rx_Backlog),); }
+   #refer path.backlog_pages[k]%!=0;
+}
+// The backlog drained: give its pages back and restart at record 0.
+prōcēdūra rx_backlog_trim(@Stp_Rx_Path path; -> n1;)
+{
+   dum n64 k=0; k<16 { sī path.backlog_pages[k]% { sī stp_memory_free((@Stp_Memory)path.memory%,(@n8)path.backlog_pages[k]%,)==0 { #refer 0; } path.backlog_pages[k]%=0; } k+=1; }
+   path.backlog_head%=0; #refer 1;
+}
 prōcēdūra rx_same_packet(@Stp_Udp_Packet a; @n8 data; @Stp_Udp_Packet packet; -> n1;)
 { #refer a.port%==packet.port% && a.length%==packet.length% && stp_equal(a.ip[0],packet.ip[0],16,) && stp_equal(data,packet.data%,packet.length%,); }
 prōcēdūra rx_queued_duplicate(@Stp_Rx_Path path; @Stp_Udp_Packet packet; -> n1;)
@@ -89,6 +101,7 @@ prōcēdūra rx_backlog_refill(@Stp_Rx_Path path;)
       stp_copy(slot.payload[0],b.payload[0],b.packet.length%,); slot.started%=0; slot.serial%=b.serial%;
       memoriam_statue([]n8.{.i=b.payload[0];.m=STP_RX_BACKLOG_BYTES;},0,);
       path.backlog_head%=(path.backlog_head%+1) ? path.backlog_capacity%; path.backlog_count%-=1; path.exception_count%+=1;
+      sī path.backlog_count%==0 { adfirmā(rx_backlog_trim(path,),); }
    }
 }
 #vulgā prōcēdūra stp_rx_path_ingest(@Stp_Rx_Path path; @Stp_Udp_Packet packet; -> n1;)
@@ -148,6 +161,7 @@ prōcēdūra rx_backlog_refill(@Stp_Rx_Path path;)
    sī path.exception_count%==path.exception_capacity% || path.backlog_count% {
       sī packet.length%>STP_RX_BACKLOG_BYTES { path.backlog_oversize%+=1; path.dropped_exception_full%+=1; #refer 0; }
       sī path.backlog_count%==path.backlog_capacity% { path.backlog_full%+=1; path.dropped_exception_full%+=1; sī hello { stp_atomic_add(e.port%.hello_backlog_full,1,); } #refer 0; }
+      sī rx_backlog_page(path,path.backlog_count%,)==0 { path.backlog_full%+=1; path.dropped_exception_full%+=1; sī hello { stp_atomic_add(e.port%.hello_backlog_full,1,); } #refer 0; }
       @Stp_Rx_Backlog b=rx_backlog_record(path,path.backlog_count%,);
       memoriam_mōvē<Stp_Udp_Packet,>([]Stp_Udp_Packet.{.i=b.packet;.m=1;},[]Stp_Udp_Packet.{.i=packet;.m=1;},); b.packet.data%=0; b.packet.capacity%=STP_RX_BACKLOG_BYTES;
       stp_copy(b.payload[0],packet.data%,packet.length%,); path.serial%+=1; b.serial%=path.serial%;
@@ -261,6 +275,6 @@ prōcēdūra rx_offer_exceptions(@Stp_Rx_Path path; @prōc(@n8; n64; -> n1;) ent
 {
    sī path.count% || path.exception_count% || path.backlog_count% { #refer 0; }
    @Stp_Memory m=(@Stp_Memory)path.memory%;
-   sī stp_memory_free(m,(@n8)path.packets%,)==0 || stp_memory_free(m,(@n8)path.exceptions%,)==0 || stp_memory_free(m,(@n8)path.backlog%,)==0 { #refer 0; }
-   path.packets%=0; path.exceptions%=0; path.backlog%=0; #refer 1;
+   sī stp_memory_free(m,(@n8)path.packets%,)==0 || stp_memory_free(m,(@n8)path.exceptions%,)==0 || rx_backlog_trim(path,)==0 { #refer 0; }
+   path.packets%=0; path.exceptions%=0; #refer 1;
 }

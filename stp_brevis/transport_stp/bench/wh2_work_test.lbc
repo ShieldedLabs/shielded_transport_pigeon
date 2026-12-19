@@ -1,0 +1,160 @@
+// Wirehair V2: the resumable work machine against the synchronous codec.
+// Encoder: create+feed result, solve shape, accounting, every recovery row
+// (recovery_save) and a run of repair symbols must be byte-identical, for
+// quotas 1, 7, 64 and unbounded. Decoder: the same packet sequence (sources
+// with a fixed pattern of gaps, then repairs) through stp_wh_decode and
+// through decode_begin steps must give the same results and recover the message.
+//   wh2_work_test [random_cases] [seed]
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = wh2w_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../wirehair/codec.lbc"
+
+variābilis @n8 base; variābilis n64 base_bytes; variābilis n64 used;
+variābilis n64 rng; variābilis n64 fails; variābilis n64 cases;
+variābilis @Stp_Wh_Work work;
+
+prōcēdūra take(n64 n; -> @n8;)
+{
+ @n8 p = base% + (@n8)used%;
+ used% = used% + ((n + 63) & (0 - 64));
+ sī used% > base_bytes% { print("FAIL test region exhausted\n",); cli_exit(2,); }
+ #refer p;
+}
+prōcēdūra next(-> n64;)
+{ n64 x = rng%; x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); rng% = x; #refer x; }
+prōcēdūra arg([]n8 a; -> n64;)
+{ n64 v = 0; dum n64 i = 0; i < a.m { sī a[i]% >= '0' && a[i]% <= '9' { v = v * 10 + (a[i]% - '0'); } i += 1; } #refer v; }
+prōcēdūra same(@n8 a; @n8 b; n64 len; -> n64;)
+{ dum n64 i = 0; i < len { sī (a + (@n8)i)% != (b + (@n8)i)% { #refer 0; } i += 1; } #refer 1; }
+prōcēdūra run(n64 quota; -> n64;)
+{
+ n64 status = stp_wh_work_status(work%,); n64 steps = 0;
+ dum status == STP_WH_BUSY {
+  n64 q = quota; sī quota == 0 { q = 0xffffffffffff; }
+  status = stp_wh_work_step(work%, q,); steps += 1;
+ }
+ #refer status;
+}
+prōcēdūra fail(n64 k; n64 s; n64 len; n64 quota; n64 what;)
+{ print("FAIL K={} S={} len={} quota={} check={}\n", k, s, len, quota, what,); fails% = fails% + 1; }
+// Returns 1 when the encoder was compared (success on both sides).
+prōcēdūra check_encoder(n64 k; n64 s; n64 len; @n8 msg; n64 wb; n64 quota; -> n64;)
+{
+ n64 mark = used%;
+ @n8 ws1 = take(wb,); @n8 ws2 = take(wb,);
+ @Stp_Wh_Codec c1 = (@Stp_Wh_Codec)take(quot_octētī(Stp_Wh_Codec),);
+ @Stp_Wh_Codec c2 = (@Stp_Wh_Codec)take(quot_octētī(Stp_Wh_Codec),);
+ n64 r1 = stp_wh_create(c1, 1, len, s, ws1, wb,); sī r1 == 0 { r1 = stp_wh_encoder_feed(c1, msg, len,); }
+ n64 r2 = stp_wh_create_begin(work%, c2, 1, len, s, ws2, wb,); r2 = run(quota,);
+ sī r2 == 0 { stp_wh_encoder_feed_begin(work%, c2, msg, len,); r2 = run(quota,); }
+ n64 ok = 1; cases% = cases% + 1;
+ sī r1 != r2 { fail(k, s, len, quota, 1,); used% = mark; #refer 0; }
+ sī r1 { used% = mark; #refer 0; }
+ sī c1.mode% != c2.mode% || c1.deferred% != c2.deferred% || c1.peeled% != c2.peeled% || c1.used% != c2.used%
+  || c1.peak_used% != c2.peak_used% || c1.base_used% != c2.base_used% || c1.columns% != c2.columns% { fail(k, s, len, quota, 2,); used% = mark; #refer 0; }
+ n64 rb = stp_wh_recovery_bytes(c1,);
+ @n8 rows1 = take(rb,); @n8 rows2 = take(rb,);
+ @Stp_Wh_Recovery v1 = (@Stp_Wh_Recovery)take(quot_octētī(Stp_Wh_Recovery),);
+ @Stp_Wh_Recovery v2 = (@Stp_Wh_Recovery)take(quot_octētī(Stp_Wh_Recovery),);
+ sī stp_wh_recovery_save(c1, v1, rows1, rb,) { fail(k, s, len, quota, 3,); used% = mark; #refer 0; }
+ stp_wh_recovery_save_begin(work%, c2, v2, rows2, rb,);
+ sī run(quota,) { fail(k, s, len, quota, 4,); used% = mark; #refer 0; }
+ // Compare the bb bytes of each row (pitch padding of a snapshot is not written).
+ dum n64 col = 0; col < c1.n% + c1.mix% {
+  sī same(rows1 + (@n8)(col * c1.block_pitch%), rows2 + (@n8)(col * c1.block_pitch%), c1.bb%,) == 0 { fail(k, s, len, quota, 5,); used% = mark; #refer 0; }
+  col += 1;
+ }
+ @n8 o1 = take(s,); @n8 o2 = take(s,); @n8 o3 = take(s,); []n64 wr = campō_adlocā<n64,>(3,);
+ n64 first = k - 2; sī k > 40 { first = k - 1 - next() ? 8; }
+ dum n64 id = first; id < k + 24 {
+  sī stp_wh_encode(c1, id, o1, s, wr[0],) { fail(k, s, len, quota, 6,); ok = 0; #dēsine; }
+  stp_wh_encode_begin(work%, c2, id, o2, s, wr[1],);
+  sī run(quota,) || wr[1]% != wr[0]% || same(o1, o2, wr[0]%,) == 0 { fail(k, s, len, quota, 7,); ok = 0; #dēsine; }
+  sī id >= k {
+   stp_wh_recovery_encode_begin(work%, v2, id, o3, s, wr[2],);
+   sī run(quota,) || wr[2]% != wr[0]% || same(o1, o3, wr[0]%,) == 0 { fail(k, s, len, quota, 8,); ok = 0; #dēsine; }
+  }
+  id += 1;
+ }
+ used% = mark; #refer ok;
+}
+// Decoder: sources except every third (and the last), then repairs from id K.
+prōcēdūra check_decoder(n64 k; n64 s; n64 len; @n8 msg; n64 wb; n64 quota;)
+{
+ n64 mark = used%;
+ @n8 ews = take(wb,); @Stp_Wh_Codec e = (@Stp_Wh_Codec)take(quot_octētī(Stp_Wh_Codec),);
+ sī stp_wh_create(e, 1, len, s, ews, wb,) || stp_wh_encoder_feed(e, msg, len,) { used% = mark; #refer; }
+ @n8 ws1 = take(wb,); @n8 ws2 = take(wb,);
+ @Stp_Wh_Codec c1 = (@Stp_Wh_Codec)take(quot_octētī(Stp_Wh_Codec),);
+ @Stp_Wh_Codec c2 = (@Stp_Wh_Codec)take(quot_octētī(Stp_Wh_Codec),);
+ n64 r1 = stp_wh_create(c1, 2, len, s, ws1, wb,);
+ stp_wh_create_begin(work%, c2, 2, len, s, ws2, wb,); n64 r2 = run(quota,);
+ sī r1 != r2 { fail(k, s, len, quota, 10,); used% = mark; #refer; }
+ sī r1 { used% = mark; #refer; }
+ @n8 pkt = take(s,); []n64 wr = campō_adlocā<n64,>(1,);
+ n64 id = 0; n64 done = 0; n64 sent = 0;
+ dum done == 0 && sent < k + 200 {
+  sī id < k && (id ? 3 == 2 || id + 1 == k) { id += 1; #prōcēde; }
+  sī stp_wh_encode(e, id, pkt, s, wr[0],) { fail(k, s, len, quota, 11,); used% = mark; #refer; }
+  r1 = stp_wh_decode(c1, id, pkt, wr[0]%,);
+  stp_wh_decode_begin(work%, c2, id, pkt, wr[0]%,); r2 = run(quota,);
+  sī r1 != r2 || c1.mode% != c2.mode% || c1.row_count% != c2.row_count% || c1.used% != c2.used% || c1.replacement% != c2.replacement% {
+   fail(k, s, len, quota, 12,); used% = mark; #refer;
+  }
+  sī r1 == 0 { done = 1; } aliter sī r1 != STP_WH_NEED_MORE { fail(k, s, len, quota, 13,); used% = mark; #refer; }
+  id += 1; sent += 1;
+ }
+ sī done == 0 { fail(k, s, len, quota, 14,); used% = mark; #refer; }
+ @n8 out1 = take(len,); @n8 out2 = take(len,);
+ r1 = stp_wh_recover(c1, out1, len,);
+ stp_wh_recover_begin(work%, c2, out2, len,); r2 = run(quota,);
+ sī r1 || r2 || same(out1, msg, len,) == 0 || same(out2, msg, len,) == 0 { fail(k, s, len, quota, 15,); }
+ used% = mark;
+}
+prōcēdūra check(n64 k; n64 s; n64 tail; n64 decoder;)
+{
+ n64 len = (k - 1) * s + tail;
+ n64 mark = used%;
+ @n8 msg = take(len,);
+ dum n64 i = 0; i < len { (msg + (@n8)i)% = (n8)next(); i += 1; }
+ // The pessimistic bound is quadratic in K; real solves need far less.
+ n64 wb = stp_wh_workspace_bound(len, s,); n64 cap = 48 * len + 8 * k * 64 + 0x400000;
+ sī wb > cap { wb = cap; }
+ n64 compared = check_encoder(k, s, len, msg, wb, 0,);
+ check_encoder(k, s, len, msg, wb, 1,); check_encoder(k, s, len, msg, wb, 7,); check_encoder(k, s, len, msg, wb, 64,);
+ sī compared == 0 { print("note K={} S={} len={} sync encoder did not succeed\n", k, s, len,); }
+ sī decoder { check_decoder(k, s, len, msg, wb, 64,); check_decoder(k, s, len, msg, wb, 3,); }
+ used% = mark;
+}
+prōcēdūra wh2w_main()
+{
+ [][]n8 a = cli_args();
+ base_bytes% = 0x60000000;
+ @n8 raw = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, base_bytes% + 64,).i;
+ base% = raw + (@n8)((64 - ((n64)raw & 63)) & 63);
+ work% = (@Stp_Wh_Work)take(quot_octētī(Stp_Wh_Work),);
+ memoriam_statue([]n8.{.i=(@n8)work%;.m=quot_octētī(Stp_Wh_Work);},0,);
+ n64 randoms = 40; sī a.m > 0 { randoms = arg(a[0]%,); }
+ rng% = 0x9e3779b97f4a7c15; sī a.m > 1 { rng% = arg(a[1]%,) * 2654435761 + 1; }
+ // Every small K with assorted block and tail sizes.
+ dum n64 k = 2; k <= 64 {
+  check(k, 1, 1, 1,); check(k, 8, 3, 1,); check(k, 9, 9, 1,); check(k, 1452, 1 + k * 13, 1,);
+  k += 1;
+ }
+ []n64 big = campō_adlocā<n64,>(12,);
+ big[0]% = 127; big[1]% = 128; big[2]% = 255; big[3]% = 256; big[4]% = 1000; big[5]% = 1444;
+ big[6]% = 4000; big[7]% = 10000; big[8]% = 32000; big[9]% = 64000;
+ dum n64 i = 0; i < 10 {
+  n64 k = big[i]%; n64 s = 1452; sī k > 4000 { s = 16 + k ? 7; }
+  check(k, s, s - 5, k <= 10000,); i += 1;
+ }
+ dum n64 i = 0; i < randoms {
+  n64 k = 2 + next() ? 63999;
+  n64 smax = 0x200000 / k; sī smax > 1452 { smax = 1452; } sī smax < 2 { smax = 2; }
+  n64 s = 1 + next() ? smax; n64 tail = 1 + next() ? s;
+  check(k, s, tail, k <= 3000,); i += 1;
+ }
+ print("cases {} failures {}\n", cases%, fails%,);
+ sī fails% { print("FAIL\n",); cli_exit(1,); }
+ print("PASS\n",);
+}

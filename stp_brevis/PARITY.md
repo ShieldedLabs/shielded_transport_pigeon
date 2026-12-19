@@ -3,6 +3,156 @@
 Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
 `transport_stp/`, tests under `transport_stp/bench/`.
 
+## Audit vs Rust 1f3e2be
+
+Audit of December 2026 against stp_rust at origin/main 1f3e2be (11.0.0) and
+PROTOCOL.md at the same commit. Rust changes since the previous reference
+7cdbde5 (efbf9bc, 0ce7ee7, 0a8a43f, aa488c4, 0ff7628, 92d7d11, 8385d75, ea76595,
+a3d8208) are all doc, test tooling or already ported (rows below).
+Status: **same** (behaviour and constants match), **diff** (with both
+locations), **missing**. Rust paths are `stp_rust/src/`, Brevis paths
+`transport_stp/`.
+
+| PROTOCOL.md section / behaviour | Rust | Brevis | Status |
+|---|---|---|---|
+| Address text form, magic1 IK and pqIK3 | stp.rs:502 | address_text.lbc, wire.lbc | same |
+| magic2 application offer, Crosslink default | stp.rs:51 | wire.lbc:9 | same; see decision D1 (Cursus id) |
+| Noise IK handshake, simultaneous connect, tie break, parallel replacement | stp.rs (handshake) | noise.lbc, association.lbc, pump/handshake.lbc | same (Rust peer interop both ways, run_tests IK cases) |
+| pqIK3 handshake, KeyFetch, three-copy pacer, 30 s / 1 h migration | pq3.rs:169, pq_wire.rs:84,110 | pq3.lbc:63, pq_wire.lbc:40-55 | same (hs_interop both ways) |
+| KeyFetch response limits (local policy) | pq_wire.rs:1107: 64 KiB/s per IP, 4 MiB/s total, 65536 IPs, 4096 flights | pq_wire.lbc:44-56: same rates, 65536 exact IPs (prune full buckets when full), 4096 flights, same check order | **fixed** a4fa4b0: was 64 hashed IPs / 16 flights; tables on demand from the endpoint memory (flight pages of 64 freed when the last flight ends; IP table 256..131072 slots) |
+| ClientHello admission (local policy) | hello_backlog.rs:15: 1024 queued hellos, digest dedup, 250 us-2 ms quantum, 3 deferred passes | rx_path.lbc:36-43: 1024 queued hellos behind the RX exceptional FIFO, 16 pages of 64 records allocated by a burst and freed when it drains; pump/handshake.lbc:30: up to 16 handshakes run at once, round-robin quanta, records allocated per handshake | **fixed** 5d6b0c8: the queue was max(exceptional x 16, min(peer slots, 1024)), preallocated (64 at transport_stp defaults). Remaining diff: Rust runs one hello at a time with digest dedup; Brevis runs up to min(16, FIFO) at once and dedups by source (local policy, not wire) |
+| Packet crypto, nonce, replay window 262144 | crypto.rs, wire.rs:4 | packet_crypto.lbc, sequence.lbc:6 | same |
+| ACK wire format, feedback pages, bitmap | wire.rs:285 | ack.lbc:138 | same (ack_feedback_test) |
+| ACK policy (every n / max delay) | wire.rs:268 | ack.lbc:67 | same |
+| ACK policy input RTT before first sample | stp.rs:13781 passes stats.rtt_us (0) | connection.lbc:198 passed 6553500 (sentinel) | **fixed** f85d1b1 |
+| ACK delay start | wire.rs:240: now + max delay | ack.lbc:126: max(now, last ACK) + max delay | diff, deliberate (backlog batching of stamped arrivals, from the Lingua Brevis import); decision D4 |
+| Liveness, keepalive, outage entry 2 s, probes 250 ms..3.9 s, 120 s expiry, 15 s replacement | stp.rs:15426-15431 | connection_cc.lbc:760-830, outage | same |
+| Rate CC: allowed flight, delay bound, ack pace | congestion.rs:680-762 | connection_cc.lbc:917-952 | same (read line by line) |
+| Pacing quantum/batch/slack | congestion.rs:1845 | fec/congestion.lbc:120-175 | same (per-pass trace: grant = rate x elapsed) |
+| Startup seed, 4x growth, delivery bound | stp.rs:8203 | fec/congestion.lbc:103 | same (identical 20 ms ramp bins, Rust vs Brevis sender) |
+| Pool window timers | pool_window.rs:201 | pool_window.lbc:102 | same |
+| Design-loss risk, FEC sizing | stp.rs:1579 | connection.lbc:921, fec/target.lbc:145 | same (rows in the table below) |
+| Retention, P4 repair, tail | stp.rs:703 | send/queue.lbc, send/repair.lbc | same (rows below) |
+| TU discovery: 1204 startup trial, 1452 promotion, 1472 probe, 500 ms floor | stp.rs:18086 | fec/recovery.lbc:7,104 | same (relay traces: identical probe times) |
+| Receive moderation | stp.rs:2901 | linux/frame.lbc (frame_rx_hold) | same |
+| Network watch, source change | netwatch.rs, stp.rs:7205 | pump/linux_netwatch.lbc | same on Linux; Serenum has no netwatch |
+| Wirehair V2 (IK) / V3 K001 (PQ) codecs | wirehair.rs, wirehair3.rs | wirehair/, wirehair3/ | same output (codec tests); V3 solver workspace differs (row below) |
+| Send window: packets waiting for ACK | stp.rs:1689 PACKETS_WAITING_ACK_CAPACITY 262144, PacketTags pages of 256 allocated on demand (stp.rs:3715-3770) | context.lbc:64 default tags 2048 flat per queue, gates connection.lbc tag_capacity | **fixed** b7ac5c0: default 262144, send/repair.lbc Stp_Send_Tag_Pages 256-tag chunks from the context memory, freed 512 sequences behind the ordered tail |
+| Fixed tables: replay history, CC pending/lost bits, send-time bands, RX reorder, SR ids, retain slots, plaintext ranges, CC events, ACK holes, replacements, hello backlog | wire.rs:4, stp.rs:8142, 8665, 1741, 1702, 2740, 1690, 16126 | sequence.lbc:31 [4096]n64, connection_cc.lbc:51, statistics.lbc:136, STP_SR_ID_WINDOW 768, queue.lbc:89 4096, STP_RX_PLAIN_RANGES_MAX 8192, [64] events, [16] holes | same sizes |
+| ACK feedback pages | wire.rs:205 VecDeque trimmed to the HISTORY_BITS floor | ack.lbc:52 [276] pages (262144/960 + 2) | same bound |
+| Per-peer API queues (units 32, sources 8, message slots 16, ring 64, rx slots 1024) | growable queues, MAX_RECV_QUEUE_BYTES 64 MiB stp.rs:6984 | context.lbc:57-66 defaults, caller configurable | diff, static by design (Serenum memory). They do not limit below Rust: the message size limit is the caller's maximum (Rust max_message_size), capped at STP_MAX_MESSAGE_BYTES 1 GiB (wire.lbc:19) = Rust MAX_JUMBOGRAM_LEN (stp.rs:10794); 32 units x 2 MiB covers the 64 MiB retain limit; 34 MB echoes run at Rust's rate. The one difference: an application that stops reading backs up after message_slots (16) delivered messages and not after 64 MiB (Rust MAX_RECV_QUEUE_BYTES); flow control then holds the sender, and nothing is lost |
+| Message ceiling 1 GiB, local maximum (not negotiated) | stp.rs:7603 | wire.lbc:19, context.lbc:95 | same |
+| Threading | pump thread plus app thread | one pump per endpoint (single thread) | diff, architectural |
+
+Constants: every `const` in stp_rust/src (non-test) was matched by value
+against Brevis `prius` constants (decimal and hex); the remaining unmatched ones
+are hello_backlog.rs digest dedup and quantum (D2), API buffer sizes
+(MAX_SECRET_KEY_SIZE and friends, not applicable to fixed-size Brevis keys) and
+wirehair3 SYM_MAX_WORK (Rust solver heuristic; Brevis output is identical).
+
+### Fixed in this audit
+
+- f85d1b1: ACK policy RTT before the first sample (table above).
+- b7ac5c0: send window. The 2048-tag default pinned the sender at 2047
+  packets waiting for ACK (traced: about 130 ms of a 34 MB IK echo at 50 ms
+  RTT); now 262144 like Rust, paged on demand. IK echo medians of 7 (Brevis
+  both ends, old 2048 / new paged / Rust-Rust): 50 ms RTT 34 MB 2191 / 2086 /
+  1841 ms, 10 MB 1317 / 1305 / 1259; 20 ms RTT 34 MB 1545 / 1583 / 1161, 10 MB
+  663 / 683 / 580 (20 ms: noise level). Tag memory per queue: old 128 KiB
+  (2048 x 64 B) reserved per peer; new 48 KiB idle (3 chunks) and 224 KiB peak
+  at full rate, 50 ms RTT (14 chunks of 16 KiB).
+- 9fada3e (bench): the Rust->Brevis IK "total_ms ~ 40.4 s" was a harness
+  artifact: ik_rust_interop.sh timed until the Brevis server exited, and both
+  servers (Rust brevis_peer too) linger 40 s after their last echo. Both
+  clients now print send-to-echo time and the script reports it both ways.
+  brevis_peer gained a pqIK3 mode so PQ can be measured in all four pairings;
+  parity_matrix.sh runs the matrix below.
+- 7cbdee2, 693f834: pump CPU. Wirehair work quanta 512 -> 16384 bytes; the pacing
+  batch wait is computed only when the pacer is not ready (as stp.rs:14964);
+  stp_risk_send_tail scans its history once (bit-identical, risk_tail_test). IK
+  34 MB at 20 ms, medians of 7: 1490 -> 1469 ms. Remaining CPU gap (server,
+  whole echo: 1058 ms Brevis against 684 Rust, of which about 140 ms is Wirehair
+  and about 300 ms is spread across the per-packet path) goes to the
+  brevis-wh-resumable and brevis-pump-opt branches.
+- a4fa4b0: KeyFetch limits at Rust's sizes (D3), pq_kf_limit_test.
+- 5d6b0c8: hello backlog always 1024, paged on demand (D2), rx_backlog_test.
+
+### Decision items
+
+- D1 Cursus application id: PROTOCOL.md:102 and Rust MAGIC2_APP_CURSUS use
+  0xeb4c_b1b1_136a_9855; the Brevis/C ecosystem (lingua_brevis Cursus,
+  hs_interop alias brevis-cursus) uses 0xD664_7F91_5C39_4A7C. The library is
+  neutral (Crosslink default); the ecosystem must pick one.
+- D2 ClientHello admission: the queue is now Rust's 1024 (5d6b0c8). Left: Rust
+  runs one queued hello at a time with a time quantum and digest dedup; Brevis
+  runs up to 16 at once (bounded by the RX FIFO) in Noise microquanta. Local
+  policy, not wire, and Brevis admits at least as many.
+- D3 KeyFetch tables: done (a4fa4b0), Rust's 65536 IPs / 4096 flights, on demand.
+- D4 ACK delay start: keep (Brevis services stamped backlogs) or switch to
+  Rust's now + max delay.
+- D5 IK throughput: see the measurement notes. The gap is CPU, not protocol.
+
+### Echo matrix (baseline)
+
+Send-to-echo ms, median (min-max) of 5, from parity_matrix.sh with Brevis at 1f3e2be (before the fixes above), with other benchmarks running at the same time,
+so read pairings within a row only. Percentages against Rust<->Rust.
+
+| path | transfer | Rust<->Rust | Brevis<->Brevis | Brevis client, Rust server | Rust client, Brevis server |
+|---|---|---|---|---|---|
+| direct | ik10 | 564 (553-596) | 365 (350-448) -35% | 291 (281-329) -48% | 602 (590-633) +7% |
+| direct | ik34 | 939 (887-994) | 1310 (1182-1380) +40% | 1126 (1024-1149) +20% | 1208 (1077-1228) +29% |
+| direct | pq10 | 575 (459-611) | 294 (272-326) -49% | 247 (221-256) -57% | 541 (493-623) -6% |
+| direct | pq34 | 992 (964-1116) | 909 (852-944) -8% | 763 (695-823) -23% | 1116 (1025-1191) +12% |
+| rtt20 | ik10 | 582 (553-735) | 701 (671-815) +20% | 614 (608-647) +5% | 664 (603-685) +14% |
+| rtt20 | ik34 | 1149 (1103-1227) | 1621 (1595-1784) +41% | 1502 (1435-1631) +31% | 1369 (1352-1421) +19% |
+| rtt20 | pq10 | 553 (538-562) | 649 (625-679) +17% | 600 (567-632) +8% | 573 (548-743) +4% |
+| rtt20 | pq34 | 1226 (1184-1254) | 1382 (1373-1453) +13% | 1433 (1222-2187) +17% | 1242 (1192-1260) +1% |
+| rtt50 | ik10 | 1257 (1252-1263) | 1320 (1316-1334) +5% | 1330 (1314-1463) +6% | 1274 (1253-1285) +1% |
+| rtt50 | ik34 | 1845 (1803-1952) | 2220 (2169-2256) +20% | 2047 (2047-2104) +11% | 1983 (1905-2008) +7% |
+| rtt50 | pq10 | 1247 (1242-1251) | 1422 (1353-1527) +14% | 1347 (1311-1619) +8% | 1275 (1274-1311) +2% |
+| rtt50 | pq34 | 1987 (1949-2103) | 2753 (2541-3200) +39% | 2193 (2161-2222) +10% | 2495 (2383-2842) +26% |
+| bneck | ik10 | 7388 (7072-7623) | 6906 (6342-7195) -7% | 7637 (6697-7975) +3% | 6833 (6538-7020) -8% |
+| bneck | ik34 | 22255 (21214-22361) | 21603 (20600-22417) -3% | 21817 (21514-22772) -2% | 22037 (21630-22753) -1% |
+| bneck | pq10 | 13855 (13733-14086) | 13092 (12859-15151) -6% | 13033 (12942-13227) -6% | 13629 (2517-13901) -2% |
+| bneck | pq34 | 10236 (10127-10429) | FAIL x5 | FAIL x5 | FAIL x5 |
+| blackout | ik10 | 6198 (4947-6443) | 6085 (4815-6218) -2% | 5142 (4779-5209) -17% | 6008 (4909-6402) -3% |
+| blackout | ik34 | 6899 (6612-8430) | 7517 (6654-8091) +9% | 7131 (6552-8195) +3% | 6870 (6791-8160) +0% |
+| blackout | pq10 | 8497 (8285-8674) | 10625 (8088-14131) +25% | 9455 (9312-11336) +11% | 8513 (8260-10958) +0% |
+| blackout | pq34 | 11994 (11087-12376) | 15913 (13974-16465) +33% | 15122 (13716-19568) +26% | 12047 (11328-12197) +0% |
+| drop1204 | ik10 | 608 (593-632) | 695 (674-715) +14% | 644 (607-675) +6% | 676 (611-709) +11% |
+| drop1204 | ik34 | 1057 (1043-1159) | 1646 (1628-1940) +56% | 1464 (1353-1514) +39% | 1417 (1321-1478) +34% |
+| drop1204 | pq10 | 830 (800-838) | 879 (866-901) +6% | 864 (850-876) +4% | 837 (825-847) +1% |
+| drop1204 | pq34 | 1439 (1344-1478) | 1623 (1550-1814) +13% | 1457 (1409-1483) +1% | 1439 (1429-1542) +0% |
+
+bneck pq34 FAIL: every Brevis pairing hit pq_rust_interop's old 40 s deadline,
+and the Rust<->Rust 10.2 s was a measurement artifact; see O1 for the honest numbers.
+
+### Open items
+
+- O1 (resolved, not a Brevis defect) PQ 34 MB through the 4 MB/s bottleneck.
+  The Rust peer (bench/rust_peer/brevis_peer.rs) silently resent a message not
+  echoed after 5 s + 1 us per byte (39 s) and restarted its clock, so Rust<->Rust
+  reported only the echo of the resend: 10.2 s. Relay logs show the server echo
+  starting about 56 s after the first send. The resend is now opt-in
+  (RESEND_SECS), printed when it fires, and the time is taken from the first
+  send. pq_rust_interop's sized modes (cz/sz) now get 115 s. Median of 3, ms,
+  on the brevis-pq-bneck branch: Rust<->Rust 66871, Brevis<->Brevis 68296 (+2%),
+  Brevis client/Rust server 70067 (+5%), Rust client/Brevis server 67097 (+0%).
+  The slowness is common to both implementations and follows the spec: the
+  first 32 MiB unit (UNIT_CAP) is admitted at TU 1452, so its symbol width is
+  about 1344 B (Rust stp.rs:5525, Brevis send/planner.lbc:85). Loopback PMTU
+  probing then raises the TU to 9216, and the unit keeps its width while every
+  datagram is padded to the current TU (PROTOCOL.md "Application data is always
+  padded to the current TU" and "Only a newly admitted unit selects a width").
+  Rust, 34 MB at 4 MB/s, client-to-server UDP bytes per message byte: 1.14 at
+  MTU 1500 (20.3 s), 6.39 at MTU 9000 (65.4 s), 6.60 on loopback (66.8 s). The
+  echo leg, admitted after the TU grew, is 1.15-1.20 everywhere. Unthrottled
+  (lo, no rate) the transfer ends before the TU grows: 1.25-1.35. The
+  startup geometry hold (PROTOCOL.md) covers only the 448 to 1452 step, and it
+  works here: the unit is cut at 1452, not 448. parity_matrix.sh now prints
+  wire bytes per message byte for each direction. Whether a jumbo-path TU rise
+  should re-cut the unadmitted rest is a spec question, not tracked here.
+
 ## Parity table
 
 | Rule | Rust | Brevis | Test |
@@ -28,6 +178,7 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
 | PQ repair planner: curve p x bytes past 512/p of the root, blended toward the epsilon rule's mean between K 200 and 1000, resolved by the unit draw; pq_reserve for K > the full-sum limit; PQ tail over the tail's bytes | fec.rs pq_curve, pq_blend, pq_resolve, pq_reserve, plan_at_unit_admission(pq), tail_from(pq) | fec/target.lbc:478-640 | pq_plan_vectors.sh (873 vectors, bit-identical with the extracted Rust functions) |
 | PQ planning slices: a unit longer than one slice (one SRTT at rate, 64 KiB-1 MiB) plans no repair until its last source, each slice's curve at the p of its start; root admission once per root at ceil(k total / unit len) packets | stp.rs pq_slice_advance, pq_slice_settle, start_fec_group; fec.rs pq_slice_symbols | send/planner.lbc:79 stp_send_admit_pq, :105 stp_send_pq_slices; fec/target.lbc:536 | pq_rust_interop.sh (clean, burst, bottleneck, outage_sh) |
 | PQ receive cap: 32 MiB units, the largest decoder charge over every wire symbol size, 2 decode workers per queue (max 8), plus the piece state; taken when the association is PQ. The V3 decoder term is wh3's workspace bound, so the Brevis cap is above Rust's (e.g. 32 MiB, 1 queue: 422831935 vs 294739043 bytes); the worker dimension is identical | stp.rs receive_connection_memory_limit_pq, receive_worker_capacity_dimension_pq, ReceiveLimit::for_magic | receive/receiver.lbc stp_receive_memory_limit_pq, stp_receiver_use_pq; connection.lbc protocol_ready | rx_limit_pq_test |
+| TU shrink under a unit in flight: a unit whose symbol frame no longer fits the shrunk TU (and, PQ, cannot go as a piece train) does not end its message. A retained unit (repairs only) is dropped; the unit sending originals restarts over the same extent under a fresh unit ID at the current width; a whole (unsegmented) message restarts from its start under a fresh message ID; only a segmented message the TU can no longer carry a symbol of is abandoned (UNSENDABLE). Brevis used to cancel every such message, which stalled a 34 MB PQ transfer under drop-nth c2s:22000:2000:1 (size recovery briefly at TU 175) | stp.rs next_fragment (needs_restart, segmented restart, start_message), pq_symbol_bytes | connection.lbc:225 stp_connection_tu_recover | tu_shrink_test (200000 B under a 1000 B size black hole); pq_rust_interop drop-nth |
 
 ## Progress log
 
@@ -77,3 +228,5 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
 - UDP socket buffers (checked against the Eight fix 'Eight left the default 208 KiB receive buffer'): Brevis already matches Rust native_sockets.rs. stp_udp_open (transport_stp/pump/linux_sockets.lbc:48-49) sets 16 MiB with SO_RCVBUFFORCE falling back to SO_RCVBUF, and the same for SNDBUF (strace: both FORCE calls return 0 as root). Udp6RcvbufErrors stayed at 0 over 10 MB IK at 20/50 ms RTT and 34 MB PQ direct. The transport has only a Linux socket driver, so there are no Darwin constants to carry. Serenum: the frame is socketless (serenum/frame.lbc, the app owns the NET port and its ring), so there is no buffer to size.
 - Encode slices per pump pass (Rust: one FEC_ENCODE_SLICE_NS slice per pass, then back to recv): stp_connection_tx_build granted a fresh 400 us slice on each visit with a new pass clock, so one epoch could run several slices before the driver flushed TX and ingested ACKs, up to the app's `until`. Now the connection notes each fresh grant (connection.lbc encode_slice_ran), and frame_service ends the epoch after such a visit while encode work is pending (pump/frame.lbc, after stp_endpoint_flush). It fires about 70 (client) / 320 (server) times per 34 MB PQ echo. No measurable change with the benches' 1 ms epochs, nor with 20 ms epochs on 34 MB PQ at 20 ms RTT. Kept as parity.
 - P4 seal-time lease (Rust retain_fec / p4_seal_retained): a unit of an unsealed P4 root is retained without a quota charge, and no longer dropped at its original end for want of room (send/queue.lbc stp_send_retain). At the seal (send/repair.lbc stp_send_close_root) a unit that stp_send_delay_done does not forget takes the lease of its own bytes, or is forgotten when the quota has no room. A startup-retained unit keeps the lease it took at its start. Brevis never had the Eight defect (the whole message charged next to the first unit's charge): the start lease is dropped at the first segmented unit. But it charged P4 units at their original end and, with no room and nothing evictable, dropped an unsealed unit (possible when a 32 MiB unit exceeds the queue's 64 MiB / queue_count share).
+- Blackout stall (34 MB PQ echo, 300 ms c2s blackout at 0.7 s; 1-2 of 8 Brevis-Brevis runs hung): not a transport stall. The blackout lands at the start of the echo; the loss cut (startup, capped by the ACK capacity of the app-limited request phase, 250-3500 pps) and the linear climb after it are the Rust law (a Rust server in the same spot discovers 1.5-8k pps and climbs the same way), but the pq_rust_interop server closed a fixed 3 s after queuing its echo, mid-transfer, while the Rust hs_interop server lingers 60 s. The server now lingers while stp_send_pending (transport_stp.lbc) reports the echo buffer still held by its send, at most 30 s. Post-merge: Brevis-Brevis 18/20 -> 20/20; both Rust pairings 20/20.
+- PQ unit decoded as zeros (34 MB PQ echo, c2s blackout over the end of the upload; about 1 run in 16-60 with a 300 ms blackout at 0.7 s, 4-5 of 12-16 with the blackout started at client datagram 23600-24000): the server reported the message complete with bytes 2^25 to the end all zero, the whole second 32 MiB unit. Cause: wirehair3/codec.lbc ran the EMIT stage of a solve only when dc.in_place was set, and only wh3_decoder_push_in_place set it. When every source block of a unit was lost (unit 2 is ~320 symbols, sent in a few ms, all inside the blackout) the receiver's decoder held no systematic block, so wh3_decoder_run_solve_in_place solved from the rescue's repair blocks, skipped EMIT and returned Decoded over the still zeroed unit buffer; fec_pq_codec.lbc stp_pq_decoder_run then marked the unit done. Rust (wirehair3.rs solve_step: out_mode = OUT_IN_PLACE whenever a msg buffer is passed), C (wh3.c:1358) and Eight (wirehair3.8:1488) key the output on the msg argument and were never affected. Brevis now sets in_place in wh3_decoder_run_solve_in_place. Tests: fec_pq_codec_test (rounds with every source block lost) and wh3_unit_test (in_place with no block pushed) fail before and pass after.

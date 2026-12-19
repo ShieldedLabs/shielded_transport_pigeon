@@ -303,7 +303,7 @@ func stp_cc_byte_pacing_grant(rate uint64, tu uint64, now uint64, last *uint64, 
 }
 
 func stp_cc_byte_pacing_charge(credit *uint64, debt *uint64, tu uint64, bytes uint64, data uint64) uint64 {
-    var charge uint64 = (stp_cc_network_charge(stp_math_max(tu, bytes)) * (1000000).(uint64))
+    var charge uint64 = (stp_cc_network_charge(bytes) * (1000000).(uint64))
     if (data != 0) {
         (debt).* = stp_math_add((debt).*, stp_math_sub(charge, (credit).*))
         (credit).* = stp_math_sub((credit).*, charge)

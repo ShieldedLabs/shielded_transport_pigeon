@@ -107,8 +107,11 @@ func stp_send_fair_begin(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64)
     return true
 }
 
-func stp_send_fair_pick(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64, payload uint64, space uint64) uint64 {
-    if (((count == 0) || (count > 64)) || (space > payload)) {
+// payload is the current TU's payload; dlen the datagram's size (the queue TU of its first
+// frame's queue) and used the bytes already in it. Once a datagram has a frame, only queues
+// whose queue TU equals dlen add to it (PROTOCOL.md "Queue TU").
+func stp_send_fair_pick(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64, payload uint64, dlen uint64, used uint64) uint64 {
+    if (((count == 0) || (count > 64)) || (dlen > payload) || (used > dlen)) {
         return 0
     }
     var candidate uint64 = count
@@ -121,10 +124,11 @@ func stp_send_fair_pick(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64, 
             var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, i)
             (q).packet_has_class = (f).has_class
             (q).packet_class = (f).class
+            var len uint64 = stp_send_queue_payload(q, payload)
             var tier uint64 = 0
-            var valid bool = true
-            if ((f).has_class != 0) {
-                tier = stp_send_fill_tier(q, payload, space)
+            var valid bool = (used == 0) || (len == dlen)
+            if valid && ((f).has_class != 0) && (len >= used) {
+                tier = stp_send_fill_tier(q, len, (len - used))
                 valid = (tier != 0)
             }
             if valid {
@@ -189,17 +193,21 @@ func stp_send_fair_pack_plain(f *Stp_Send_Fair, queues *Stp_Send_Queue, count ui
         return false
     }
     var used uint64 = 0
-    for ((used + 3) <= payload) {
-        var pick uint64 = stp_send_fair_pick(f, queues, count, payload, (payload - used))
+    var dlen uint64 = payload
+    for ((used + 3) <= dlen) {
+        var pick uint64 = stp_send_fair_pick(f, queues, count, payload, dlen, used)
         if (pick == 0) {
             break
         }
         var i uint64 = (pick - 1)
         var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, i)
-        if (stp_send_peek(q, payload, (payload - used), scratch) != 1) {
+        if (used == 0) {
+            dlen = stp_send_queue_payload(q, payload)
+        }
+        if (stp_send_peek(q, dlen, (dlen - used), scratch) != 1) {
             stp_send_fair_block(f, i)
         } else {
-            if (stp_send_frame_write(scratch, (out + used), (payload - used), *((f).scratch_written)) == false) {
+            if (stp_send_frame_write(scratch, (out + used), (dlen - used), *((f).scratch_written)) == false) {
                 stp_send_cancel(q)
                 return false
             }
@@ -211,7 +219,7 @@ func stp_send_fair_pack_plain(f *Stp_Send_Fair, queues *Stp_Send_Queue, count ui
     if (used == 0) {
         return false
     }
-    stp_fill((out + used), (payload - used), 255)
-    (written).* = payload
+    stp_fill((out + used), (dlen - used), 255)
+    (written).* = dlen
     return true
 }

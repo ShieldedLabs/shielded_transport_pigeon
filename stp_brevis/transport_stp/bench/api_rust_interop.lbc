@@ -53,7 +53,6 @@ prōcēdūra size_of(n64 i; -> n64;)
 {
    [][]n8 a=cli_args();
    sī a.m<3 { cli_print("usage: api_rust_interop s MYPORT COUNT | c MYPORT PEERPORT N [KEYHEX|- [SIZES]]\n",); cli_exit(2,); }
-   n64 t0=stp_now();
    n1 server=a[0]%[0]%=='s';
    n64 identity_magic=STP_MAGIC1_NOISE;
    @n8 mem=stp_linux_memory_init(1073741824,268435456,); adfirmā(mem,);
@@ -112,7 +111,8 @@ prōcēdūra size_of(n64 i; -> n64;)
       stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
         // Application-level resend after 5 s without the echo (as stp_c tests/stp_pq interop
         // RESEND_SECS): a single-datagram message lost after startup is lost for good.
-        sī server==0 && sent && stp_now()-sent_at>5000000000 { sent=0; print("resend {}\n",done,); }
+        // The wait is 5 s plus 1 s per MB, so a large message on a slow path is not sent twice.
+      sī server==0 && sent && stp_now()-sent_at>5000000000+size_of(done,)*1000 { sent=0; print("resend {}\n",done,); }
         sī server==0 && connected && sent==0 {
          n64 n=size_of(done,); []n8 want=[]n8.{.i=built[done]%;.m=n;};
          []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],want[0:n],);
@@ -145,7 +145,7 @@ prōcēdūra size_of(n64 i; -> n64;)
             n64 n=size_of(done,);
             sī ev.data.m%!=n { fail("echo size",); } []n8 want=[]n8.{.i=built[done]%;.m=n;};
             dum n64 j=0; j<n { sī ev.data%[j]%!=want[j]% { fail("echo bytes",); } j+=1; }
-            print("echo {} ok {} bytes {} ms\n",done,n,(stp_now()-t0)/1000000,); t0=stp_now(); done+=1; sent=0;
+            print("echo {} ok {} bytes {} ms\n",done,n,(stp_now()-sent_at)/1000000,); done+=1; sent=0;
          }
       }
       stp_linux_pump_wait(sctx,stp_now()+1000000,);

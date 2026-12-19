@@ -1,0 +1,160 @@
+// brevis_echo_peer: the Brevis STP echo peer of the cross-implementation interop matrix
+// (interop/matrix.sh; the common interface is in interop/README.md). Public STP API (Linux).
+//   brevis_echo_peer s MYPORT PEERPORT COUNT [DRAIN_MS]     listen on MYPORT, echo COUNT
+//                                                           messages, linger, PASS
+//   brevis_echo_peer c MYPORT PEERPORT SIZE[,SIZE...] [DELAY_MS]
+//                                                           connect to [::1]:PEERPORT, send each
+//                                                           message, check its echo, PASS/FAIL
+//   sp / cp: as s / c with pqIK3 (the other peers take STP_PQ=1; Brevis has no environment)
+// Keys: a 32-byte secret, byte i = i + base (server 101, client 1). Noise IK: the X25519
+// private key. pqIK3: stp_pq_identity_init of the secret (ChaCha20 expands it to the
+// 128-byte identity seed, as Rust new_keypair_from_connect_magic1_with_seed); the address
+// key is the identity id. Message i of n bytes: byte j = (j*31 + i*7 + (j>>11)) & 255,
+// compared byte for byte; the client prints the FNV-1a 64 hash of every echo. Application
+// id: Cursus only. Messages up to 40 MB. No application-level resend.
+// Build (--ai always), from the repository root:
+//   clb "<dollar>PWD/" "<dollar>PWD/interop/brevis_echo_peer.lbc" OUT -r --ai --target_linux_nolibc
+#invocā "../stp_brevis/fulcra/cli_fs.lbc" nexibus { cli_main = brevis_echo_peer_main; }
+#invocā "../stp_brevis/fulcra/print.lbc"
+#invocā "../stp_brevis/fulcra/stp_linux_native.lbc"
+#invocā "../stp_brevis/transport_stp/transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+prōcēdūra fail([]n8 why;) { cli_print("FAIL ",); cli_print(why,); cli_print("\n",); cli_exit(1,); }
+prōcēdūra number([]n8 text; -> n64;) { n64 v=0; dum n64 i=0; i<text.m { sī text[i]%<'0' || text[i]%>'9' { fail("number",); } v=v*10+(n64)(text[i]%-'0'); i+=1; } #refer v; }
+prōcēdūra key(@Stp_Endpoint_Identity id; n64 base; n1 pq;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,);
+   sī pq {
+      []n8 seed=campō_adlocā<n8,>(32,); dum n64 i=0; i<32 { seed[i]%=(n8)(i+base); i+=1; }
+      stp_pq_identity_init(id,seed.i,);
+   }
+   nisī {
+      id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(i+base); i+=1; }
+      stp_x25519_public(id.secret[0],id.public_key[0],);
+   }
+}
+prōcēdūra pattern(n64 i; @n8 out; n64 n;) { dum n64 j=0; j<n { (out+(@n8)j)%=(n8)((j*31+i*7+(j>>11)) & 255); j+=1; } }
+prōcēdūra fnv([]n8 data; -> n64;)
+{
+   n64 h=0xcbf29ce484222325; dum n64 j=0; j<data.m { h=(h ^ (n64)data[j]%)*0x100000001b3; j+=1; } #refer h;
+}
+variābilis [17]n8 hex_text;
+prōcēdūra hex16(n64 h; -> []n8;)
+{
+   []n8 digits="0123456789abcdef";
+   dum n64 i=0; i<16 { hex_text[i]%=digits[(h>>(60-4*i)) & 15]%; i+=1; }
+   #refer hex_text[0:16];
+}
+variābilis [64]n64 sizes; variābilis n64 nsizes; variābilis [64]@n8 built;
+// One pump pass: socket reads, protocol work, a short wait.
+prōcēdūra pump(@STPCtx sctx;)
+{
+   stp_linux_pump_ingest(sctx,64,stp_now()+1000000,);
+   stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
+}
+#vulgā prōcēdūra brevis_echo_peer_main()
+{
+   [][]n8 a=cli_args();
+   sī a.m<4 { cli_print("usage: brevis_echo_peer s|sp MYPORT PEERPORT COUNT [DRAIN_MS] | c|cp MYPORT PEERPORT SIZES [DELAY_MS]\n",); cli_exit(2,); }
+   n64 t_start=stp_now(); n64 deadline=t_start+300000000000;
+   n1 server=a[0]%[0]%=='s'; n1 pq=a[0]%.m==2 && a[0]%[1]%=='p';
+   // A 32 MiB PQ unit's receive and encoder need more than 256 MiB (pq_rust_interop 'z').
+   @n8 mem=stp_linux_memory_init(4294967296,2147483648,); adfirmā(mem,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   sī server { c.linux_port%=number(a[1]%,); }
+   stp_context_config_default(c,40_000_000,);
+   c.applications.count%=1; c.applications.ids[0]%=0xD6647F915C394A7C; // Cursus
+   @STPCtx sctx=stp_context_init_linux(mem,c,);
+   sī pq { sī stp_enable_pq(sctx,8,)==0 { fail("stp_enable_pq",); } }
+   @Stp_Endpoint_Identity me=campō_adlocā<Stp_Endpoint_Identity,>(1,).i;
+   []n8 hash=campō_adlocā<n8,>(64,);
+   sī server {
+      n64 count=number(a[3]%,); n64 drain=3000; sī a.m>4 { drain=number(a[4]%,); }
+      key(me,101,pq,); sī stp_try_listen(sctx,me,)==0 { fail("listen",); }
+      cli_print("LISTENING\n",);
+      n64 done=0; n64 linger=0;
+      dum done<count || linger==0 || stp_now()<linger {
+         sī done>=count && linger==0 { linger=stp_now()+drain*1000000; }
+         sī stp_now()>deadline && done<count { print("FAIL timeout after {} messages\n",done,); cli_exit(1,); }
+         pump(sctx,);
+         @Stp_Endpoint_Event ev=stp_next_event(sctx,);
+         dum ev {
+            #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
+            sī ev.kind%==1 { print("connected from port {} magic2 {}\n",ev.address.port%,format_int_hex(ev.magic2%,),); }
+            aliter sī ev.kind%==3 { print("disconnected reason {}\n",ev.reason%,); }
+            aliter sī ev.kind%==2 {
+               // Echo: copy into an STP buffer, send on the sender's association.
+               n64 n=ev.data.m%; []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],ev.data%,);
+               dum stp_send_message(sctx,ev.handshake_hash[0],b[0:n],)==0 {
+                  sī stp_now()>deadline { fail("echo send",); }
+                  stp_linux_pump_epoch(sctx,stp_now()+1000000,64,);
+               }
+               stp_free(sctx,b.i,); done+=1;
+            }
+         }
+         stp_linux_pump_wait(sctx,stp_now()+1000000,);
+      }
+      print("PASS {} messages in {} ms\n",count,(stp_now()-t_start)/1000000,);
+      stp_destroy(sctx,); stp_memory_cleanup(mem,); cli_exit(0,);
+   }
+   key(me,1,pq,);
+   @Stp_Endpoint_Identity them=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; key(them,101,pq,);
+   @Stp_Endpoint_Address to=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
+   memoriam_statue([]Stp_Endpoint_Address.{.i=to;.m=1;},0,);
+   to.ip[15]%=1; to.port%=number(a[2]%,); to.magic%=them.magic%;
+   memoriam_duplicā(to.public_key[0:32],them.public_key[0:32],);
+   { []n8 l=a[3]%; n64 v=0; dum n64 i=0; i<=l.m {
+        sī (i==l.m) || (l[i]%==',') { sī nsizes%>=64 || v==0 || v>40_000_000 { fail("SIZES",); } sizes[nsizes%]%=v; nsizes%+=1; v=0; }
+        nisī { sī l[i]%<'0' || l[i]%>'9' { fail("SIZES",); } v=v*10+(n64)(l[i]%-'0'); }
+        i+=1; } }
+   // Every message is built before connecting (as stp_c cpeer.c 45987f0), in anonymous
+   // mappings (mmap PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS).
+   dum n64 i=0; i<nsizes% {
+      n64 n=sizes[i]%; built[i]%=(@n8)stp_linux_call(9,0,n+1,3,0x22,0xFFFFFFFFFFFFFFFF,0,); pattern(i,built[i]%,n,); i+=1;
+   }
+   sī stp_try_connect(sctx,me,to,)==0 { fail("connect",); }
+   n1 connected=0; n64 retries=0; n64 done=0; n1 sent=0; n64 t0=0; n64 start_at=0;
+   n64 delay=0; sī a.m>4 { delay=number(a[4]%,)*1000000; }
+   dum done<nsizes% {
+      sī stp_now()>deadline { sī connected { print("FAIL timeout after {} messages\n",done,); } nisī { print("FAIL connect timeout\n",); } cli_exit(1,); }
+      pump(sctx,);
+      sī connected && sent==0 && stp_now()>=start_at {
+         n64 n=sizes[done]%; []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],[]n8.{.i=built[done]%;.m=n;},);
+         sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; }
+         stp_free(sctx,b.i,);
+      }
+      @Stp_Endpoint_Event ev=stp_next_event(sctx,);
+      n1 retry=0;
+      dum ev {
+         #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
+         sī ev.kind%==1 {
+            sī connected==0 { print("connected after {} ms magic2 {}\n",(stp_now()-t_start)/1000000,format_int_hex(ev.magic2%,),); start_at=stp_now()+delay; }
+            nisī { print("connected again\n",); }
+            connected=1; memoriam_duplicā(hash[0:64],ev.handshake_hash[0:64],);
+         }
+         aliter sī ev.kind%==3 { print("FAIL disconnected reason {}\n",ev.reason%,); cli_exit(1,); }
+         aliter sī ev.kind%==4 {
+            // A lost KeyFetch fails the connect: retrying is the application's part (as in Rust).
+            retries+=1; sī retries>5 || pq==0 { print("FAIL connect failed reason {}\n",ev.reason%,); cli_exit(1,); }
+            print("connect failed, retry {}\n",retries,); retry=1;
+         }
+         aliter sī ev.kind%==2 && sent {
+            n64 n=sizes[done]%; []n8 want=[]n8.{.i=built[done]%;.m=n;};
+            n1 same=ev.data.m%==n;
+            dum n64 j=0; same && j<n { same=ev.data%[j]%==want[j]%; j+=1; }
+            sī same==0 { print("FAIL echo mismatch message {} bytes {} fnv ",done,ev.data.m%,); cli_print(hex16(fnv(ev.data%,),),); cli_print("\n",); cli_exit(1,); }
+            print("ok message {} bytes {} round trip {} ms fnv ",done,n,(stp_now()-t0)/1000000,); cli_print(hex16(fnv(ev.data%,),),); cli_print("\n",);
+            done+=1; sent=0; t0=stp_now();
+         }
+         aliter sī ev.kind%==2 { print("FAIL unexpected message of {} bytes\n",ev.data.m%,); cli_exit(1,); }
+      }
+      sī sent==0 { t0=stp_now(); }
+      sī retry { sī stp_try_connect(sctx,me,to,)==0 { fail("connect",); } }
+      stp_linux_pump_wait(sctx,stp_now()+1000000,);
+   }
+   // Let the last ACKs reach the server.
+   n64 linger=stp_now()+500000000;
+   dum stp_now()<linger { pump(sctx,); stp_linux_pump_wait(sctx,stp_now()+1000000,); }
+   print("PASS {} messages in {} ms\n",nsizes%,(stp_now()-t_start)/1000000,);
+   stp_destroy(sctx,); stp_memory_cleanup(mem,); cli_exit(0,);
+}

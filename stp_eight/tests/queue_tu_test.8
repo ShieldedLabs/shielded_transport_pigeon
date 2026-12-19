@@ -1,0 +1,230 @@
+// queue_tu_test: the per-queue TU (PROTOCOL.md "Queue TU"; Rust 80c62cf stp.rs tests
+// a_queue_keeps_its_tu_until_its_unit_ends_then_switches, an_idle_queue_switches_at_once_and_
+// packs_only_equal_queue_tus, a_tu_decrease_clamps_every_queue, a_copy_keeps_the_queue_tu_and_
+// a_probe_carrying_it_is_the_current_tu), at the send multi level: two FEC queues, no connection.
+// Build and run: tests/build.sh queue_tu_test; build/queue_tu_test   prints "ok queue_tu_test"
+#import sm "../stp/send/multi"
+#import sp "../stp/send/policy"
+#import sq "../stp/send/queue"
+#import fm "../stp/send/framing"
+#import rp "../stp/send/repair"
+#import fa "../stp/fec/adaptive"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
+#import fmt "format"
+#import os "os"
+
+func check(yes bool, why string) void {
+    if !yes {
+        fmt.Println("FAIL queue_tu_test {}", why)
+        os.Exit((1).(sint32))
+    }
+}
+
+const SOURCES uint64 = 64
+const UNITS uint64 = 64
+const TAGS uint64 = 4096
+
+type Rig struct {
+    m sm.Stp_Send_Multi
+    queues [2]sq.Stp_Send_Queue
+    policies [2]sp.Stp_Send_Policy
+    sources [2][64]sq.Stp_Send_Source
+    units [2][64]sq.Stp_Send_Unit
+    tags [2][8]rp.Stp_Send_Tag_Page
+    ids fm.Stp_Send_Ids
+    fec fa.StpFecState
+    symbol [9216]uint8
+    duplicate [9216]uint8
+    now uint64
+    seq uint64
+}
+
+var rig Rig
+var tag_memory mem.Stp_Memory
+var workspace [2097152]uint64
+var out [65536]uint8
+var messages [8][65536]uint8
+
+func q(i uint64) *sq.Stp_Send_Queue { return (rig.queues.data.([*]uint8) + i * sizeof(sq.Stp_Send_Queue).(uint64)).(*sq.Stp_Send_Queue) }
+func p(i uint64) *sp.Stp_Send_Policy { return (rig.policies.data.([*]uint8) + i * sizeof(sp.Stp_Send_Policy).(uint64)).(*sp.Stp_Send_Policy) }
+
+func setup() void {
+    var z [*]uint8 = (*rig).([*]uint8)
+    for var b uint64 = 0; b < sizeof(Rig).(uint64) { z[b] = 0; b += 1 }
+    rig.now = 1000000000
+    check(lmem.stp_linux_memory_init(*tag_memory, (1 << 30).(uint64), (1 << 28).(uint64)), "tag memory")
+    fa.stp_fec_init(*rig.fec, fa.stp_fec_default_config(), rig.now, 1)
+    for var i uint64 = 0; i < 2 {
+        var qq = q(i)
+        sq.stp_send_queue_init(qq, (rig.sources[i]).data.(*sq.Stp_Send_Source), SOURCES, (rig.units[i]).data.(*sq.Stp_Send_Unit), UNITS, *rig.ids)
+        qq.target_us = 1000000
+        qq.min_bytes = 64 << 20
+        qq.max_bytes = 64 << 20
+        sp.stp_send_policy_init(p(i), qq, *rig.fec, workspace.data.([*]uint8), 2097152 * 8, rig.symbol.data, 9216, *((rig.tags[i])[0]), TAGS, (*tag_memory).([*]uint8), rig.duplicate.data, 9216)
+        qq.fec = 1
+        qq.now = rig.now
+        i += 1
+    }
+    // No risk-driven whole-duplicate copies (Rust's fill passes duplicate=false); the copy
+    // test arms one itself.
+    p(0).cfg.duplicate = 0
+    check(sm.stp_send_multi_init(*rig.m, rig.policies.data.([*]uint8), q(0), 2), "multi init")
+}
+
+func message(slot uint64, len uint64, tag uint64) [*]uint8 {
+    var d [*]uint8 = (messages[slot]).data
+    var x uint64 = tag * 0x9e3779b97f4a7c15 + 1
+    for var b uint64 = 0; b < len {
+        x = x * 6364136223846793005 + 1442695040888963407
+        d[b] = ((x >> 56) & 255).(uint8)
+        b += 1
+    }
+    return d
+}
+
+func submit(queue uint64, slot uint64, len uint64, tag uint64) void {
+    check(sq.stp_send_submit(q(queue), message(slot, len, tag), len, 0, tag), "submit")
+}
+
+// One datagram at plaintext capacity current (the effective TU); returns its length, 0 when
+// nothing was sent.
+func fill(current uint64) uint64 {
+    rig.now += 10000
+    q(0).now = rig.now
+    q(1).now = rig.now
+    var written uint64 = 0
+    var status = sm.stp_send_multi_packet(*rig.m, out.data, current, rig.seq, *written)
+    check(status != 2, "packet error")
+    if status != 1 { return 0 }
+    sm.stp_send_multi_committed(*rig.m, rig.seq, rig.now)
+    rig.seq += 1
+    return written
+}
+
+func contains(len uint64, needle [*]uint8, nlen uint64) bool {
+    for var i uint64 = 0; i + nlen <= len {
+        var j uint64 = 0
+        for j < nlen && out[i + j] == needle[j] { j += 1 }
+        if j == nlen { return true }
+        i += 1
+    }
+    return false
+}
+
+func open_width(qq *sq.Stp_Send_Queue) uint64 {
+    if qq.unit >= qq.unit_count { return 0 }
+    return (qq.units.([*]uint8) + qq.unit * sizeof(sq.Stp_Send_Unit).(uint64)).(*sq.Stp_Send_Unit).width
+}
+
+// A raise waits for the queue's admitted unit to end; its next unit is admitted at the new TU.
+func keeps_until_unit_ends() void {
+    setup()
+    submit(0, 0, 64 << 10, 1)
+    submit(0, 1, 64 << 10, 2)
+    check(fill(1200) == 1200, "first datagram at 1200")
+    var width = open_width(q(0))
+    check(width != 0, "a unit is open")
+    var old uint64 = 0
+    var after uint64 = 0
+    var second uint64 = 0
+    for var n uint64 = 0; n < 2000 {
+        var len = fill(9000)
+        if len == 0 { break }
+        if len == 1200 {
+            check(after == 0, "switched once, never back")
+            old += 1
+        } else {
+            check(len == 9000, "only 1200 or 9000")
+            if after == 0 { second = open_width(q(0)) }
+            after += 1
+        }
+        n += 1
+    }
+    check(old > 40, "the first unit keeps the old size after the raise")
+    check(after > 0, "the second unit is sent at the new TU")
+    check(second > width, "the second unit is admitted at the new TU")
+}
+
+// An idle queue takes a raise at once; its datagrams are never packed with another queue's
+// held smaller ones.
+func idle_switches_at_once() void {
+    setup()
+    submit(0, 0, 64 << 10, 3)
+    check(fill(1200) == 1200, "first datagram at 1200")
+    var small [*]uint8 = message(1, 300, 4)
+    submit(1, 1, 300, 4)
+    var carried uint64 = 0
+    var big uint64 = 0
+    for var n uint64 = 0; n < 200 {
+        var len = fill(9000)
+        if len == 0 { break }
+        check(len == 1200 || len == 9000, "only 1200 or 9000")
+        if len == 9000 { big += 1 }
+        if contains(len, small, 300) { carried = len }
+        n += 1
+    }
+    check(carried == 9000, "the idle queue switched at once")
+    check(q(1).queue_payload == 9000, "queue 1 at 9000")
+    check(q(0).queue_payload == 1200, "queue 0 held at 1200")
+    check(big == 1, "the 1200 datagrams carry no 9000 frames")
+}
+
+// A connection-wide decrease clamps every queue TU at once, including one that holds a unit.
+func decrease_clamps() void {
+    setup()
+    submit(0, 0, 64 << 10, 5)
+    check(fill(4000) == 4000, "first datagram at 4000")
+    submit(1, 1, 64 << 10, 6)
+    var len = fill(9000)
+    check(len == 4000 || len == 9000, "4000 or 9000")
+    for var n uint64 = 0; n < 50 {
+        // Units admitted wider than the new TU wait for the connection's shrink sweep
+        // (stp_connection_tu_recover), which this level does not run: nothing is sent at a
+        // held, larger queue TU.
+        var l1 = fill(1000)
+        check(l1 == 0 || l1 == 1000, "every datagram at 1000 after the decrease")
+        n += 1
+    }
+    check(q(0).queue_payload == 1000, "queue 0 clamped")
+    check(q(1).queue_payload == 1000, "queue 1 clamped")
+}
+
+// A whole-duplicate copy keeps its original's queue TU in a data datagram; an outage probe
+// carrying it is the current TU. The duplicate decision is risk-driven, so the copy is
+// armed here as stp_send_multi_packet arms it (Rust passes duplicate=true).
+func arm_copy(len uint64) void {
+    var first = p(0)
+    for var b uint64 = 0; b < len { first.duplicate[b] = out[b]; b += 1 }
+    first.duplicate_seq = rig.seq - 1
+    first.duplicate_len = len
+    first.duplicate_pending = 1
+}
+
+func copy_keeps_size() void {
+    setup()
+    var original [1200]uint8
+    submit(0, 0, 300, 7)
+    check(fill(1200) == 1200, "original at 1200")
+    for var b uint64 = 0; b < 1200 { original[b] = out[b]; b += 1 }
+    arm_copy(1200)
+    check(fill(9000) == 1200, "the copy keeps its original's size")
+    for var b uint64 = 1; b < 1200 { check(out[b] == original[b], "copy bytes"); b += 1 }
+    submit(0, 1, 300, 8)
+    check(fill(1200) == 1200, "second original at 1200")
+    for var b uint64 = 0; b < 1200 { original[b] = out[b]; b += 1 }
+    arm_copy(1200)
+    var written uint64 = 0
+    check(sm.stp_send_multi_probe_copy(*rig.m, out.data, 9000, rig.seq, *written) == 1, "probe copy")
+    check(written == 9000, "the probe is the current TU")
+    for var b uint64 = 1; b < 1200 { check(out[b] == original[b], "probe copy bytes"); b += 1 }
+    for var b uint64 = 1200; b < 9000 { check(out[b] == 255, "probe padding"); b += 1 }
+}
+
+func main() void {
+    keeps_until_unit_ends()
+    idle_switches_at_once()
+    decrease_clamps()
+    copy_keeps_size()
+    fmt.Println("ok queue_tu_test")
+}

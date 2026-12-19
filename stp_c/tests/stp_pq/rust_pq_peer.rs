@@ -161,24 +161,30 @@ fn main() {
             }
         }
     };
+    // Generated before the clock starts, as cpeer.c does, so a bulk run
+    // times the transport and not this byte-at-a-time generator.
+    let all: Vec<Vec<u8>> = (0..n)
+        .map(|i| message(if size == 0 { 1 + (i * 7919) % 60000 } else { size }, i as u64 + 1))
+        .collect();
     let t1 = Instant::now();
     let mut ok = 0;
     let mut migrations = 0;
-    for i in 0..n {
-        let len = if size == 0 { 1 + (i * 7919) % 60000 } else { size };
-        let data = message(len, i as u64 + 1);
+    for (i, data) in all.iter().enumerate() {
+        let len = data.len();
         let mut m = data.clone();
         let until = Instant::now() + Duration::from_secs(std::env::var("ECHO_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
         while !ep.try_send(pk, 0, Dscp::BestEffort, &mut m) {
             assert!(Instant::now() < until, "send admission timeout");
             std::thread::sleep(Duration::from_micros(100));
         }
-        let mut again = Instant::now() + Duration::from_secs(2);
+        // PQ_PEER_RESEND_SECS: no-echo time before the message is sent again (default 2 s).
+        let resend = Duration::from_secs(std::env::var("PQ_PEER_RESEND_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2));
+        let mut again = Instant::now() + resend;
         loop {
             match ep.try_recv() {
                 Some(Event::Message { data: got, .. }) => {
                     // an echo of an earlier copy of a previous message is stale
-                    if got == data {
+                    if got == *data {
                         ok += 1;
                         break;
                     }
@@ -209,7 +215,7 @@ fn main() {
                     if Instant::now() > again {
                         let mut m = data.clone();
                         if ep.try_send(pk, 0, Dscp::BestEffort, &mut m) {
-                            again = Instant::now() + Duration::from_secs(2);
+                            again = Instant::now() + resend;
                         }
                     }
                     std::thread::sleep(Duration::from_micros(50));

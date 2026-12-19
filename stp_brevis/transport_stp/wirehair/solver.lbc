@@ -1,8 +1,7 @@
 #incorporātus ā "codec.lbc"
 // Sparse solve implementation included in codec.lbc's particle.
-// These synchronous equations are also the source of codec.lbc's persisted
-// continuations: generated incrementally from the production source.
-// Keep allocation order, PCG consumption and RHS indirection identical in both.
+// work.lbc runs the same bodies resumably, phase by phase; keep allocation
+// order, PCG consumption and RHS indirection identical in both (wh2_work_test).
 // Copyright (c) 2012-2018 Christopher A. Taylor. BSD-3-Clause; see license.
 prōcēdūra wh_bit([]n64 bits; n64 bit;)
 { bits[bit >> 6]% ^= 1 << (bit & 63); }
@@ -18,7 +17,7 @@ prōcēdūra wh_term(@Stp_Wh_Codec c; []n64 bits; @n8 value; n64 col;)
 {
  sī col >= c.n% { wh_bit(bits, c.deferred% + col - c.n%,); }
  nisī {
-  stp_wh_xor((@n8)bits.i, (@n8)c.expression%[col * c.pitch%], c.pitch% * 8,);
+  stp_wh_xor_words((@n64)bits.i, (@n64)c.expression%[col * c.pitch%], c.pitch%,);
   sī c.state%[col]% == 1 { stp_wh_xor(value, c.recovery%[col * c.block_pitch%], c.bb%,); }
  }
 }
@@ -26,7 +25,7 @@ prōcēdūra wh_term(@Stp_Wh_Codec c; []n64 bits; @n8 value; n64 col;)
 prōcēdūra wh_term_bits(@Stp_Wh_Codec c; []n64 bits; n64 col; -> @n8;)
 {
  sī col >= c.n% { wh_bit(bits, c.deferred% + col - c.n%,); #refer (@n8)0; }
- stp_wh_xor((@n8)bits.i, (@n8)c.expression%[col * c.pitch%], c.pitch% * 8,);
+ stp_wh_xor_words((@n64)bits.i, (@n64)c.expression%[col * c.pitch%], c.pitch%,);
  sī c.state%[col]% == 1 { #refer c.recovery%[col * c.block_pitch%]; }
  #refer (@n8)0;
 }
@@ -37,23 +36,27 @@ prōcēdūra wh_expression_rows(@Stp_Wh_Codec c;)
   sī c.state%[col]% == 2 { wh_bit(c.expression%[col * c.pitch%:c.pitch%], c.cmap%[col]%,); }
   col += 1;
  }
+ // Codec fields in locals: the loops no longer reload them through c.
+ n64 n = c.n%; n64 pitch = c.pitch%; n64 bp = c.block_pitch%; n64 bb = c.bb%; n64 deferred = c.deferred%;
+ []n64 state = c.state%; []n64 expression = c.expression%; @n8 recovery = c.recovery%[0];
  dum n64 p = 0; p < c.peeled% {
   n64 col = c.peel_cols%[p]%; n64 r = c.peel_rows%[p]%;
-  @n8 value = c.recovery%[col * c.block_pitch%];
-  []n64 bits = c.expression%[col * c.pitch%:c.pitch%];
+  @n8 value = recovery + (@n8)(col * bp);
+  []n64 bits = expression[col * pitch:pitch];
   // value = input ^ peeled terms in one gathered pass (same XORs as wh_term).
   srcs[0]% = (n64)wh_input(c, r,); n64 count = 1;
-  dum n64 j = 0; j < c.lengths%[r]% + 3 {
-   n64 term = c.terms%[r]%[j]%;
+  []n16 terms = c.terms%[r]%; n64 len = c.lengths%[r]% + 3;
+  dum n64 j = 0; j < len {
+   n64 term = terms[j]%;
    sī term != col {
-    sī term >= c.n% { wh_bit(bits, c.deferred% + term - c.n%,); }
+    sī term >= n { wh_bit(bits, deferred + term - n,); }
     nisī {
-     stp_wh_xor((@n8)bits.i, (@n8)c.expression%[term * c.pitch%], c.pitch% * 8,);
-     sī c.state%[term]% == 1 { sī count == 80 { stp_wh_xor_gather(value, srcs, count, c.bb%,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)c.recovery%[term * c.block_pitch%]; count += 1; }
+     stp_wh_xor_words((@n64)bits.i, (@n64)expression[term * pitch], pitch,);
+     sī state[term]% == 1 { sī count == 80 { stp_wh_xor_gather(value, srcs, count, bb,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)(recovery + (@n8)(term * bp)); count += 1; }
     }
    } j += 1;
   }
-  stp_wh_xor_gather(value, srcs, count, c.bb%,); p += 1;
+  stp_wh_xor_gather(value, srcs, count, bb,); p += 1;
  }
 }
 prōcēdūra wh_expand(@Stp_Wh_Codec c; n64 row; []n64 bits; @n8 value;)
@@ -85,7 +88,7 @@ prōcēdūra wh_dense_rows(@Stp_Wh_Codec c; -> n64;)
   }
   sī nsrc { stp_wh_xor_gather(value.i, srcs, nsrc, bb,); }
   n64 ri = 0; n64 row = rows[ri]%; ri += 1;
-  stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+  stp_wh_xor_words((@n64)dense_bits[row * pitch], (@n64)temp.i, pitch,);
   stp_wh_xor(wh_rhs(c, row,), value.i, bb,);
   dum n64 pass = 0; pass < 2 {
    stp_wh_shuffle(rng, bits, d,); n64 count = d >> 1;
@@ -96,7 +99,7 @@ prōcēdūra wh_dense_rows(@Stp_Wh_Codec c; -> n64;)
     sī col0 < c.n% { a = wh_term_bits(c, temp, col0,); sī a != (@n8)0 { na = 1; } }
     sī col1 < c.n% { @n8 v = wh_term_bits(c, temp, col1,); sī v != (@n8)0 { sī na { b = v; na = 2; } nisī { a = v; na = 1; } } }
     row = rows[ri]%; ri += 1;
-    stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+    stp_wh_xor_words((@n64)dense_bits[row * pitch], (@n64)temp.i, pitch,);
     stp_wh_xor_step(value.i, wh_rhs(c, row,), a, b, na, bb,); i += 1;
    } pass += 1;
   }
@@ -144,8 +147,14 @@ prōcēdūra wh_build_matrix(@Stp_Wh_Codec c; -> n64;)
   memoriam_statue([]n8.{.i=c.recovery%[c.n% * c.block_pitch%];.m=c.mix% * c.block_pitch%;},0,);
   // Preserve the public recovery view's zero pitch padding as well.
   sī c.bb% < c.block_pitch% {
+   // Inline stores, not a call per column: bytes to an 8-byte boundary, then
+   // words (block_pitch is a multiple of 64 and the blocks 64-byte aligned).
+   n64 pitch = c.block_pitch%; @n8 base = c.recovery%[0];
    dum n64 col = 0; col < c.n% {
-    memoriam_statue([]n8.{.i=c.recovery%[col * c.block_pitch% + c.bb%];.m=c.block_pitch% - c.bb%;},0,); col += 1;
+    n64 o = col * pitch + c.bb%; n64 e = (col + 1) * pitch;
+    dum o < e && (((n64)base + o) & 7) { (base + (@n8)o)% = 0; o += 1; }
+    dum o < e { ((@n64)(base + (@n8)o))% = 0; o += 8; }
+    col += 1;
    }
   }
  } nisī { memoriam_statue([]n8.{.i=c.recovery%.i;.m=c.recovery%.m;},0,); }
@@ -209,14 +218,22 @@ prōcēdūra wh_finish(@Stp_Wh_Codec c; -> n64;)
  }
  // Re-evaluate sparse peeled equations in forward order; this avoids a dense
  // O(N*inactive*block_bytes) final substitution over the compressed expressions.
+ n64 bp = c.block_pitch%; n64 bb = c.bb%; @n8 recovery = c.recovery%[0]; []n64 state = c.state%; n64 n = c.n%;
  dum n64 p = 0; p < c.peeled% {
-  n64 col = c.peel_cols%[p]%; n64 r = c.peel_rows%[p]%; @n8 value = c.recovery%[col * c.block_pitch%];
+  n64 col = c.peel_cols%[p]%; n64 r = c.peel_rows%[p]%; @n8 value = recovery + (@n8)(col * bp);
   srcs[0]% = (n64)wh_input(c, r,); n64 count = 1;
-  dum n64 j = 0; j < c.lengths%[r]% + 3 {
-   n64 term = c.terms%[r]%[j]%;
-   sī term != col { sī count == 80 { stp_wh_xor_gather(value, srcs, count, c.bb%,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)wh_recovery(c, term,); count += 1; } j += 1;
+  []n16 terms = c.terms%[r]%; n64 len = c.lengths%[r]% + 3;
+  dum n64 j = 0; j < len {
+   n64 term = terms[j]%;
+   sī term != col {
+    sī count == 80 { stp_wh_xor_gather(value, srcs, count, bb,); srcs[0]% = (n64)value; count = 1; }
+    // wh_recovery inline for the common peeled column.
+    sī term < n && state[term]% == 1 { srcs[count]% = (n64)(recovery + (@n8)(term * bp)); }
+    nisī { srcs[count]% = (n64)wh_recovery(c, term,); }
+    count += 1;
+   } j += 1;
   }
-  stp_wh_xor_gather(value, srcs, count, c.bb%,); p += 1;
+  stp_wh_xor_gather(value, srcs, count, bb,); p += 1;
  }
  #refer STP_WH_SUCCESS;
 }

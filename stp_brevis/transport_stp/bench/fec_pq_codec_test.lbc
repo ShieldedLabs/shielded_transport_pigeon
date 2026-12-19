@@ -1,6 +1,7 @@
 // PQ FEC codec (fec_pq_codec.lbc): encoder blocks and decoder results as Rust fec_pq.rs
 // Encoder/Decoder give them: K = 1 repetition (zero-padded repairs, nonzero padding is a bad
-// block), round trips at several K and S with lost source blocks replaced by repairs, the
+// block), round trips at several K and S with lost source blocks replaced by repairs (also
+// with every source block lost: a decode from repair blocks alone), the
 // deferred decoder driven by budgeted runs, duplicates that must match, and a mismatching
 // duplicate (bad block).
 // Build/run (from stp_brevis/, --ai always):
@@ -25,7 +26,7 @@ prōcēdūra take(n64 n; -> @n8;)
    sī used% > base_bytes% { print("FAIL test region exhausted\n",); cli_exit(2,); } #refer p;
 }
 
-// Encodes unit (len, s), then decodes from sources except every drop-th (from id first)
+// Encodes unit (len, s), then decodes from sources except every drop-th (drop 1: no source)
 // plus repairs from id K on; deferred runs the solver in budget steps. Checks the result.
 prōcēdūra round(n64 len; n64 s; n64 drop; n1 deferred; n64 point;)
 {
@@ -106,5 +107,12 @@ prōcēdūra fec_pq_codec_main() {
    round(200000, 1408, 4, 1, 700,);
    round(1000000, 1408, 7, 1, 800,);
    round(4000000, 16384, 9, 1, 900,);
+   // Every source block lost (a blackout over the whole original train): the decoder holds
+   // no systematic block and must still write the unit, not report an untouched buffer.
+   round(5000, 576, 1, 0, 1000,);
+   round(5000, 576, 1, 1, 1100,);
+   round(200000, 1408, 1, 1, 1200,);
+   round(445568, 1344, 1, 0, 1300,);
+   round(445568, 1408, 1, 1, 1400,);
    print("ok fec_pq_codec_test\n",);
 }

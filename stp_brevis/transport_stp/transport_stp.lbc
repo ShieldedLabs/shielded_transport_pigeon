@@ -261,6 +261,9 @@ prōcēdūra ctx_free_platform(@Ctx_State st;) { adfirmā(stp_memory_free(st.mem
    adfirmā(e!=0 && (e.state%==1 || e.state%==2),);
    sī e.state%==1 { adfirmā(stp_memory_free(st.memory%,data,),); } nisī { e.state%=4; }
 }
+// Whether a send still holds the buffer containing data (its source is not yet released).
+#vulgā prōcēdūra stp_send_pending(@STPCtx s; @n8 data; -> n1;)
+{ @Stp_Memory_Extent e=stp_memory_find_within(ctx_state(s,).memory%,data,); #refer e!=0 && e.refs%>0; }
 // A send's reference is done (the internal source-release event).
 prōcēdūra ctx_released(@Ctx_State st; @n8 data;)
 {
@@ -341,6 +344,8 @@ prōcēdūra ctx_track(@Ctx_State st; @Stp_Endpoint_Event ev;)
       sī s.event.kind%==5 { ctx_released(st,s.event.data.i%,); }
       aliter sī s.event.kind%==2 { adfirmā(stp_endpoint_release(e,s.event,),); }
    }
+   // The PQ key-fetch tables live in the endpoint memory: free them first.
+   stp_pq_release((@n8)e,);
    adfirmā(stp_context_destroy(st.context,),); ctx_free_platform(st,);
    @Stp_Memory m=st.memory%;
    // The PQ engine holds identity secrets and handshake state: wipe, then free.

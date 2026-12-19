@@ -1,4 +1,4 @@
-//! Correctness evidence for `crypto::aead` and, on aarch64, our Poly1305:
+//! Correctness evidence for `crypto::aead` and, on aarch64 and x86_64, our Poly1305:
 //! RFC 8439 vectors, Project Wycheproof's ChaCha20-Poly1305 vectors, and
 //! randomized differential tests against `chacha20poly1305` 0.10.1 (the AEAD
 //! STP used before) and `poly1305` 0.8.0. Plus an ignored micro-benchmark
@@ -201,7 +201,7 @@ fn differential_against_chacha20poly1305_0_10_1() {
 }
 
 /// RFC 8439 Appendix A.3 #5-#11: Poly1305 carry and reduction edge cases.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 fn rfc8439_a_3_poly1305() {
     use super::poly1305::Poly1305;
@@ -221,10 +221,16 @@ fn rfc8439_a_3_poly1305() {
 /// Our Poly1305 against `poly1305` 0.8.0 over random and all-ones keys and
 /// messages up to 4 KiB, and its NEON engine against its scalar engine (the
 /// same message fed whole, then in pieces too short for NEON).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 fn poly1305_differential() {
-    use super::poly1305::{NEON_MIN, Poly1305};
+    use super::poly1305::Poly1305;
+    #[cfg(target_arch = "aarch64")]
+    use super::poly1305::NEON_MIN;
+    // x86_64 has only the scalar engine; the pieces then check incremental
+    // updates against the whole message.
+    #[cfg(not(target_arch = "aarch64"))]
+    const NEON_MIN: usize = 256;
     use poly1305::universal_hash::{KeyInit as _, UniversalHash};
     let mut rng = ChaCha20Rng::from_seed([0xa5; 32]);
     let mut data = vec![0u8; 4112 + 16];
@@ -299,7 +305,7 @@ fn aead_bench() {
         "{:>6} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>7} {:>7}",
         "len", "old seal", "old open", "old chacha", "old poly", "new seal", "new open", "seal x", "open x"
     );
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let mut new_polys = Vec::new();
     for len in [64usize, 576, 1232, 1452, 9216] {
         let mut buf = vec![0u8; len];
@@ -327,7 +333,7 @@ fn aead_bench() {
         let new_seal = time(len, |n| {
             black_box(aead::seal(&key, n, &ad, &mut buf));
         });
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         new_polys.push(time(len, |_| {
             let mut p = super::poly1305::Poly1305::new(&key);
             p.update_padded(&ad);
@@ -346,6 +352,6 @@ fn aead_bench() {
             old_open / new_open
         );
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     println!("new poly1305 alone (ns/B, same sizes): {new_polys:.3?}");
 }
