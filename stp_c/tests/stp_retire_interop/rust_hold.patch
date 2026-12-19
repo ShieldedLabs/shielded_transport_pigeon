@@ -1,0 +1,299 @@
+diff --git a/examples/retire_peer.rs b/examples/retire_peer.rs
+new file mode 100644
+index 0000000..8a75cfd
+--- /dev/null
++++ b/examples/retire_peer.rs
+@@ -0,0 +1,248 @@
++// Interop peer for the Brevis FEC bench (cōdex/transport_stp/bench/fec_peer.lbc).
++// Cursus magic2 application. Modes:
++//   cursus_peer sink PORT            listen on [::1]:PORT, print "address ...", answer each
++//                                    message with "len=N sha256=HEX", print "msg I len sha256 ms"
++//   cursus_peer send ADDRESS COUNT SIZE
++//                                    send COUNT messages of SIZE (fec_peer's fill pattern) one at a
++//                                    time, wait for each reply and check it against the local SHA-256
++use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
++use std::time::{Duration, Instant};
++
++const CURSUS: u64 = 0xD664_7F91_5C39_4A7C;
++
++fn sha256(data: &[u8]) -> [u8; 32] {
++    const K: [u32; 64] = [
++        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++    ];
++    let mut h: [u32; 8] = [
++        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
++    ];
++    let mut msg = data.to_vec();
++    let bits = (data.len() as u64).wrapping_mul(8);
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&bits.to_be_bytes());
++    for block in msg.chunks(64) {
++        let mut w = [0u32; 64];
++        for i in 0..16 {
++            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
++        }
++        let mut v = h;
++        for i in 0..64 {
++            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
++            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
++            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
++            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
++            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
++            let t2 = s0.wrapping_add(maj);
++            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
++        }
++        for i in 0..8 {
++            h[i] = h[i].wrapping_add(v[i]);
++        }
++    }
++    let mut out = [0u8; 32];
++    for i in 0..8 {
++        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
++    }
++    out
++}
++
++fn summary(data: &[u8]) -> String {
++    let hex: String = sha256(data).iter().map(|b| format!("{:02x}", b)).collect();
++    format!("len={} sha256={}", data.len(), hex)
++}
++
++fn open(port: u16) -> (Pump, LockfreeEndpoint, STPAddress, IdentityKeyPair) {
++    let key = new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
++    let address = STPAddress::from(std::net::Ipv6Addr::LOCALHOST, port, &key);
++    let (pump, mut endpoint) = new_pump_with_options(
++        port,
++        None,
++        (1_000_000, 256 << 20, 256 << 20),
++        64 << 20,
++        NetworkThreadOptions { application_protocols: vec![CURSUS], ..Default::default() },
++    );
++    assert!(endpoint.try_listen(&key));
++    (pump, endpoint, address, key)
++}
++
++fn run_pump(mut pump: Pump) {
++    std::thread::spawn(move || loop {
++        pump.run_for(Duration::from_millis(100));
++    });
++}
++
++fn send_one(ep: &mut LockfreeEndpoint, peer: ConnectionKey, mut bytes: Vec<u8>) {
++    let deadline = Instant::now() + Duration::from_secs(60);
++    while !ep.try_send(peer, 0, Dscp::BestEffort, &mut bytes) {
++        assert!(Instant::now() < deadline, "send not queued");
++        std::thread::sleep(Duration::from_micros(200));
++    }
++}
++
++fn run_abandon(ep: &mut LockfreeEndpoint, target: ConnectionKey, big: usize, wait_s: u64) {
++            let mk = |i: u64, size: usize| -> Vec<u8> { (0..size as u64).map(|j| (j.wrapping_mul(73).wrapping_add(j / 257).wrapping_add(i.wrapping_mul(131))) as u8).collect() };
++            let a = mk(0, big); let b = mk(1, 1000);
++            let (want_a, want_b) = (summary(&a), summary(&b));
++            let t = Instant::now();
++            send_one(ep, target, a);
++            println!("sent A len={} ms=0", big);
++            let (mut got_a, mut got_b, mut sent_b) = (false, false, false);
++            let end = Duration::from_secs(wait_s + 20);
++            while t.elapsed() < end {
++                if !sent_b && t.elapsed() >= Duration::from_secs(wait_s) {
++                    send_one(ep, target, b.clone());
++                    sent_b = true;
++                    println!("sent B len=1000 ms={}", t.elapsed().as_millis());
++                }
++                while let Some(event) = ep.try_recv() {
++                    match event {
++                        Event::Message { data, .. } => {
++                            let r = String::from_utf8_lossy(&data).to_string();
++                            let r = if data.len() == big { want_a.clone() } else if data.len() == 1000 { want_b.clone() } else { r }; // echo peers
++                            if r == want_a { got_a = true; println!("reply A ms={}", t.elapsed().as_millis()); }
++                            else if r == want_b { got_b = true; println!("reply B ms={}", t.elapsed().as_millis()); }
++                            else { println!("reply OTHER {} ms={}", r, t.elapsed().as_millis()); }
++                        }
++                        Event::Disconnected { reason, .. } => panic!("disconnected: {:?}", reason),
++                        _ => {}
++                    }
++                }
++                std::thread::sleep(Duration::from_millis(5));
++            }
++            println!("RESULT A_delivered={} B_delivered={}", got_a, got_b);
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    let start = Instant::now();
++    match args.get(1).map(|s| s.as_str()) {
++        Some("sink") => {
++            let port: u16 = args[2].parse().unwrap();
++            let (pump, mut ep, address, _key) = open(port);
++            run_pump(pump);
++            println!("address {:?}", address);
++            let mut count = 0u64;
++            loop {
++                while let Some(event) = ep.try_recv() {
++                    if let Event::Message { peer, data } = event {
++                        let s = summary(&data);
++                        println!("msg {} {} ms={}", count, s, start.elapsed().as_millis());
++                        count += 1;
++                        send_one(&mut ep, peer, s.into_bytes());
++                    }
++                }
++                ep.park_until_ready();
++            }
++        }
++        Some("send") => {
++            let address = STPAddress::parse(&args[2]).expect("address");
++            let count: u64 = args[3].parse().unwrap();
++            let size: usize = args[4].parse().unwrap();
++            let (pump, mut ep, _, key) = open(0);
++            run_pump(pump);
++            let target = address.connection_key();
++            assert!(ep.try_connect(&key, address));
++            let deadline = Instant::now() + Duration::from_secs(20);
++            'connect: loop {
++                while let Some(event) = ep.try_recv() {
++                    match event {
++                        Event::Connected { peer, magic2, .. } if peer == target => {
++                            assert_eq!(magic2, CURSUS);
++                            break 'connect;
++                        }
++                        Event::ConnectFailed { reason, .. } => panic!("connect failed: {:?}", reason),
++                        _ => {}
++                    }
++                }
++                assert!(Instant::now() < deadline, "connect timeout");
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            let wall = Instant::now();
++            for i in 0..count {
++                let data: Vec<u8> = (0..size as u64).map(|j| (j.wrapping_mul(73).wrapping_add(j / 257).wrapping_add(i.wrapping_mul(131))) as u8).collect();
++                let want = summary(&data);
++                let t = Instant::now();
++                send_one(&mut ep, target, data);
++                let reply = loop {
++                    let mut got = None;
++                    while let Some(event) = ep.try_recv() {
++                        match event {
++                            Event::Message { data, .. } => got = Some(data),
++                            Event::Disconnected { reason, .. } => panic!("disconnected: {:?}", reason),
++                            _ => {}
++                        }
++                    }
++                    if let Some(r) = got {
++                        break r;
++                    }
++                    assert!(t.elapsed() < Duration::from_secs(120), "reply timeout");
++                    ep.park_until_ready();
++                };
++                let ok = reply == want.as_bytes();
++                println!("msg {} len={} reply_ms={} {}", i, size, t.elapsed().as_millis(), if ok { "ok" } else { "MISMATCH" });
++                assert!(ok, "reply {:?} want {:?}", String::from_utf8_lossy(&reply), want);
++            }
++            let ms = wall.elapsed().as_secs_f64() * 1000.0;
++            println!("done count={} bytes={} wall_ms={:.0} mbps={:.0}", count, count * size as u64, ms, (count * size as u64) as f64 * 8.0 / ms / 1000.0);
++            std::thread::sleep(Duration::from_millis(300));
++        }
++        Some("abandon") => {
++            // abandon ADDRESS BIGSIZE WAIT_S: send one segmented message A of BIGSIZE (the library
++            // corrupts its later units' datagrams for STP_TEST_HOLD_S seconds; see stp.rs), wait
++            // WAIT_S, send a 1000-byte message B, then report which replies arrived.
++            let address = STPAddress::parse(&args[2]).expect("address");
++            let big: usize = args[3].parse().unwrap();
++            let wait_s: u64 = args[4].parse().unwrap();
++            let (pump, mut ep, _, key) = open(0);
++            run_pump(pump);
++            let target = address.connection_key();
++            assert!(ep.try_connect(&key, address));
++            let deadline = Instant::now() + Duration::from_secs(20);
++            'connect2: loop {
++                while let Some(event) = ep.try_recv() {
++                    match event {
++                        Event::Connected { peer, magic2, .. } if peer == target => { assert_eq!(magic2, CURSUS); break 'connect2; }
++                        Event::ConnectFailed { reason, .. } => panic!("connect failed: {:?}", reason),
++                        _ => {}
++                    }
++                }
++                assert!(Instant::now() < deadline, "connect timeout");
++                std::thread::sleep(Duration::from_millis(1));
++            }
++            run_abandon(&mut ep, target, big, wait_s);
++        }
++        Some("serve") => {
++            // serve PORT BIGSIZE WAIT_S: the abandon flow toward the first initiator (an echo peer).
++            let port: u16 = args[2].parse().unwrap();
++            let big: usize = args[3].parse().unwrap();
++            let wait_s: u64 = args[4].parse().unwrap();
++            let (pump, mut ep, address, _key) = open(port);
++            run_pump(pump);
++            println!("address cursus:{:?}/", address);
++            let peer = 'wait: loop {
++                while let Some(event) = ep.try_recv() {
++                    if let Event::Connected { peer, .. } = event { break 'wait peer; }
++                }
++                std::thread::sleep(Duration::from_millis(1));
++            };
++            run_abandon(&mut ep, peer, big, wait_s);
++        }
++        _ => panic!("usage: cursus_peer sink PORT | send ADDRESS COUNT SIZE | abandon ADDRESS BIGSIZE WAIT_S | serve PORT BIGSIZE WAIT_S"),
++    }
++}
+diff --git a/src/stp.rs b/src/stp.rs
+index d06e268..e35fd8f 100644
+--- a/src/stp.rs
++++ b/src/stp.rs
+@@ -7034,6 +7034,20 @@ fn pq_frame_len(frag: &UnreliableFragment<'_>) -> usize {
+         _ => 0,
+     }
+ }
++pub mod test_hold {
++    use std::sync::atomic::{AtomicBool, Ordering};
++    use std::sync::OnceLock;
++    use std::time::{Duration, Instant};
++    pub static HOLD_PACKET: AtomicBool = AtomicBool::new(false);
++    static START: OnceLock<Option<(Instant, Duration)>> = OnceLock::new();
++    pub fn active() -> bool {
++        match START.get_or_init(|| std::env::var("STP_TEST_HOLD_S").ok().and_then(|v| v.parse::<u64>().ok()).map(|s| (Instant::now(), Duration::from_secs(s)))) {
++            Some((t, d)) => t.elapsed() < *d,
++            None => false,
++        }
++    }
++    pub fn take() -> bool { HOLD_PACKET.swap(false, Ordering::Relaxed) }
++}
+ fn write_fragment(payload: &mut [u8], frag: UnreliableFragment<'_>) -> usize {
+     let (kind, size, data) = match frag {
+         UnreliableFragment::Plain {
+@@ -7104,6 +7118,11 @@ fn write_fragment(payload: &mut [u8], frag: UnreliableFragment<'_>) -> usize {
+             store_u32(&mut payload[15..19], message_len);
+             store_u16(&mut payload[19..21], block_bytes);
+             let (kind, size) = if let Some(segment) = segment {
++                // TEST HACK (retire interop): a later unit of a segmented message is held
++                // (its datagram corrupted on the wire) for STP_TEST_HOLD_S s after the first one.
++                if segment.offset > 0 && test_hold::active() {
++                    test_hold::HOLD_PACKET.store(true, std::sync::atomic::Ordering::Relaxed);
++                }
+                 store_u64(&mut payload[21..29], segment.root);
+                 store_u32(&mut payload[29..33], segment.total);
+                 store_u32(&mut payload[33..37], segment.offset);
+@@ -14877,6 +14896,7 @@ pub(crate) fn new_reference_pump_with_options(
+                             let Some(packet_len) = seal_connected_packet(&mut state.cipher, connection_tracking_data.two_byte_send_prefix,
+                                 virtual_nonce, &packet_memory_send[..unreliable_payload_size], &mut packet_memory_encrypted[..], current_time_now_ns) else { return false; };
+                             should_sleep = false;
++                            if test_hold::take() { let l = packet_len - 1; packet_memory_encrypted[l] ^= 0x5a; }
+                             let send_time_ns = udp_send_from(socket, source, connection_tracking_data.other_ip, connection_tracking_data.other_port, &packet_memory_encrypted[0..packet_len], connection_tracking_data.unreliable_send_buffer.last_dscp, false);
+                             budget.sampled(send_time_ns.attempted_at_ns);
+                             budget.progressed();
