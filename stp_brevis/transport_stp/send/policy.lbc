@@ -12,6 +12,7 @@
 #invocā "../wirehair/codec.lbc"
 #invocā "../wirehair/cache.lbc"
 #invocā "../fec_pq_codec.lbc"
+#invocā "../fec_pq.lbc"
 #invocā "../wirehair3/wh3.lbc"
 // Rust FEC_INLINE_MAX_BLOCKS (stp.rs, 19bd30c): a unit of at most this many source
 // blocks is built whole when it starts, with the synchronous solver (one bounded
@@ -24,7 +25,7 @@
 #vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
 #vulgā Stp_Send_Frame; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure;
-#vulgā Stp_Wh_Codec; #vulgā Stp_Frame;
+#vulgā Stp_Wh_Codec; #vulgā Stp_Frame; #vulgā Stp_Pq_Split;
 #vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config;
 #vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
 #vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
@@ -65,6 +66,9 @@
    // prefetch_stamp. prefetch_failed: 1 + offset of a prefetch not retried.
    n64 encode_prefetch; Stp_Send_Unit prefetch_unit; Stp_Wh_Cache_Key prefetch_key; n64 prefetch_ready; n64 prefetch_stamp; n64 prefetch_failed;
    n64 prefetch_payload; n64 prefetch_hits; n64 prefetch_misses;
+   // PQ piece train started by the last fragment (multi.lbc sends its continuations): the
+   // whole symbol frame and its split.
+   n64 piece_started; n64 piece_len; Stp_Pq_Split piece_split; [1184]n8 piece_frame;
 }
 // Workspace aligned8/disjoint from source, symbol and packet. Caller owns ALL
 // storage. Recommended tags=262144, copy buffer>=max plaintext payload.
@@ -485,6 +489,19 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
 // One frame; used by the fair multi-queue scheduler too. 0 no fit, 1 emitted,
 // 2 invalid budgets, 3 target policy error. Encoder failure forgets repairs just
 // as upstream FecEncoderState::Failed (systematic bytes already sent survive).
+// Writes the peeked frame; a PQ frame wider than the (empty) datagram becomes a piece train:
+// its first piece fills this datagram alone (padded), the continuations follow (multi.lbc).
+prōcēdūra stp_send_policy_frame_write(@Stp_Send_Policy s; @n8 out; n64 payload; n64 space; @n64 written; -> n1;)
+{
+   @Stp_Send_Frame f = s.frame; n64 header = 20; sī f.kind% == 6 { header = 29; }
+   sī f.pq% == 0 || f.kind% < 4 || header + f.len% <= space { #refer stp_send_frame_write(f, out, space, written,); }
+   sī space != payload || stp_pq_piece_train(f.block_bytes%, payload, header,) == 0 { #refer 0; }
+   sī stp_send_frame_write(f, s.piece_frame[0], 1184, s.piece_len,) == 0 { #refer 0; }
+   sī stp_pq_split_plan(s.piece_frame[0], s.piece_len%, payload, s.piece_split,) == 0 { #refer 0; }
+   n64 first = stp_pq_first_piece_write(s.piece_frame[0], s.piece_split, out,);
+   memoriam_statue([]n8.{.i=out + (@n8)first;.m=payload - first;},255,);
+   s.piece_started% = 1; written% = payload; #refer 1;
+}
 #vulgā prōcēdūra stp_send_policy_fragment(@Stp_Send_Policy s; @n8 out; n64 payload; n64 space; @n64 written; -> n64;)
 {
    // Publish actual shared-workspace writes, not merely scheduler visits.
@@ -525,7 +542,8 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
          } nisī { s.frame.data% = s.symbol%; s.frame.len% = s.scratch_written%; result = 1; }
          sī status != 0 { #prōcēde; }
       }
-      sī stp_send_frame_write(s.frame, out, space, written,) == 0 { sī rescue == 0 { stp_send_cancel(q,); } #refer 2; }
+      s.piece_started% = 0;
+      sī stp_send_policy_frame_write(s, out, payload, space, written,) == 0 { sī rescue == 0 { stp_send_cancel(q,); } #refer 2; }
       // Acceptance must succeed before publishing packet tags/stats or the
       // source's release watermark. A stale forgotten rescue emits nothing.
       sī rescue { sī stp_send_rescue_accept(q,s.rescue,)==0 { written%=0; stp_send_policy_encode_cancel(s,); #prōcēde; } }

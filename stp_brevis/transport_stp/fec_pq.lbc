@@ -188,6 +188,21 @@
    #refer b - len0 >= n - 1 && stp_math_div_ceil(b - len0, n - 1,) <= STP_PQ_MAX_PIECE_BYTES;
 }
 
+// Rust pq_piece_train: an s-byte PQ symbol with a header-byte frame header must and can go as
+// a piece train on payload-byte datagrams (its frame does not fit, s is a pieced size, and it
+// splits into 2..=MAX_PIECES pieces).
+#vulgā prōcēdūra stp_pq_piece_train(n64 s; n64 payload; n64 header; -> n1;)
+{
+   sī payload >= header + s || s > STP_PQ_MAX_PIECED_SYMBOL || payload < header + 1 { #refer 0; }
+   n1 ok = 0; n64 n = 0; n64 len0 = 0; (ok, n, len0,) = stp_pq_piece_plan(s, payload - header, payload - 1,);
+   #refer ok && n >= 2;
+}
+// Rust pq_pieces_per_symbol: datagrams one kind-6 PQ symbol needs on payload-byte datagrams.
+#vulgā prōcēdūra stp_pq_pieces_per_symbol(n64 payload; -> n64;)
+{
+   n1 ok = 0; n64 s = 0; n64 n = 0; (ok, s, n,) = stp_pq_symbol_for_payload(payload, STP_PQ_SEGMENT_HEADER,);
+   sī ok == 0 || n == 0 { #refer 1; } #refer n;
+}
 // Sender: how a complete PQ symbol frame ([4 or 6][L][header][B bytes], nothing after it)
 // splits for datagrams of payload bytes.
 #vulgā plexus Stp_Pq_Split { n64 base; n64 n; n64 len0; n64 hdr; n64 b; }

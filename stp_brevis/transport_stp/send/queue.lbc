@@ -638,7 +638,9 @@ prōcēdūra stp_send_plan_pq(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload
       @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, q.unit%,); n64 header = 21;
       f.kind% = 4; sī u.len% < s.len% { header = 37; f.kind% = 6; }
       sī q.pq% { header = 20; sī f.kind% == 6 { header = 29; } }
-      sī space < header + u.width% { #refer 0; }
+      // A PQ symbol frame wider than the datagram goes as a piece train, offered only into an
+      // empty datagram (Rust next_fragment pq_piece_train).
+      sī space < header + u.width% && (q.pq% == 0 || space != payload || stp_pq_piece_train(u.width%, payload, header,) == 0) { #refer 0; }
       f.id% = u.id%; f.block_id% = u.sent%; f.unit_len% = u.len%; f.block_bytes% = u.width%; f.unit_offset% = u.offset%;
       f.len% = u.width%; f.data% = 0;
       sī u.sent% < u.k% {
