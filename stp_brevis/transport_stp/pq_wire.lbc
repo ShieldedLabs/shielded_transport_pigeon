@@ -13,6 +13,7 @@
 #invocā "../fulcra/blake3.lbc"
 #invocā "endpoint_owner.lbc"
 #invocā "fec/math.lbc"
+#invocā "memory.lbc"
 #invocā "packet_crypto.lbc"
 #invocā "wire.lbc"
 #invocā "endpoint.lbc"
@@ -46,8 +47,15 @@ prius PQ_KF_ALL_RATE = 4194304;
 prius PQ_KF_RESP_BYTES = 10752;
 prius PQ_IDENTS = 8;
 prius PQ_KEYS = 16;
-prius PQ_KF_OUT = 16;
-prius PQ_KF_IPS = 64;
+/* Rust KeyFetchLimits::default (pq_wire.rs): 4096 response flights and 65536
+   tracked IPs. Both tables are allocated from the endpoint memory on demand, so
+   an idle endpoint holds none of them: flights in pages of PQ_KF_PAGE, IPs in an
+   open-addressed table that doubles up to twice the tracked maximum. */
+prius PQ_KF_OUT = 4096;
+prius PQ_KF_PAGE = 64;
+prius PQ_KF_PAGES = 64;
+prius PQ_KF_IPS = 65536;
+prius PQ_KF_IP_SLOTS_MIN = 256;
 prius PQ_NEVER = 0xffff_ffff_ffff_ffff;
 /* pending CH work per service call (each costs a few ms of KEM work) */
 prius PQ_WORK_PER_SERVICE = 2;
@@ -87,13 +95,15 @@ plexus Stp_Pq_Mig { n64 generation; n64 next; n64 ident; }
 plexus Stp_Pq_Kf_Out {
    n64 state; [16]n8 ip; n64 port; [16]n8 local_ip; n64 interface_index; n64 ident; [32]n8 id; Stp_Pq_Pacer pacer;
 }
+/* A tracked key-fetch source IP and its byte bucket. used 0: an empty slot. */
+plexus Stp_Pq_Kf_Ip { [16]n8 ip; n64 used; Stp_Pq_Bucket bucket; }
 plexus Stp_Pq_Engine {
    @n8 endpoint; @prōc(-> n64;) clock;
    n64 rx_count; @Stp_Pq_Rx rx; n64 tx_count; @Stp_Pq_Tx tx;
    [8]Stp_Pq_Ident_Slot idents; n64 ident_next;
    [16]Stp_Pq_Key_Slot keys; n64 key_stamp;
-   [16]Stp_Pq_Kf_Out kf;
-   Stp_Pq_Bucket hs_bucket; Stp_Pq_Bucket kf_all; [64]Stp_Pq_Bucket kf_ip;
+   [64]@Stp_Pq_Kf_Out kf_pages; n64 kf_live;
+   Stp_Pq_Bucket hs_bucket; Stp_Pq_Bucket kf_all; @Stp_Pq_Kf_Ip kf_ip; n64 kf_ip_slots; n64 kf_ip_count;
    n64 serial; n64 next_due;
    n64 mig_count; @Stp_Pq_Mig mig; n64 mig_interval; n64 mig_timeout; n64 mig_due; n64 mig_started; n64 mig_done;
    [448]n8 dgram;
@@ -325,26 +335,113 @@ prōcēdūra pq_ingest_ch(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Udp_Packet pac
    stp_copy((@n8)r.body + (@n8)(i * PQ_SLICE), p + (@n8)14, c,);
    #refer 1;
 }
+prōcēdūra pq_memory(@Stp_Pq_Engine q; -> @Stp_Memory;) { #refer (@Stp_Memory)((@Stp_Endpoint)q.endpoint%).memory%; }
+prōcēdūra pq_kf_hash(@n8 ip; n64 mask; -> n64;)
+{
+   n64 h = stp_load_le(ip, 8,) ^ (stp_load_le(ip + (@n8)8, 8,) * 0x9e3779b97f4a7c15);
+   h = (h ^ (h >> 31)) * 0xbf58476d1ce4e5b9; h = h ^ (h >> 29); #refer h & mask;
+}
+/* Slot of ip in a table of slots entries: its own, else the empty one it goes in. */
+prōcēdūra pq_kf_ip_find(@Stp_Pq_Kf_Ip table; n64 slots; @n8 ip; -> @Stp_Pq_Kf_Ip;)
+{
+   n64 i = pq_kf_hash(ip, slots - 1,);
+   dum 1 {
+      @Stp_Pq_Kf_Ip x = (@Stp_Pq_Kf_Ip)((n64)table + i * quot_octētī(Stp_Pq_Kf_Ip));
+      sī x.used% == 0 || stp_equal((@n8)x.ip, ip, 16,) { #refer x; }
+      i = (i + 1) & (slots - 1);
+   }
+   #refer 0;
+}
+/* Rehash the tracked IPs into a table of slots entries, dropping full (idle)
+   buckets when prune is set (Rust: per_ip.retain(not full)). 0: no memory. */
+prōcēdūra pq_kf_ip_rebuild(@Stp_Pq_Engine q; n64 slots; n1 prune; n64 now; -> n1;)
+{
+   @Stp_Pq_Kf_Ip fresh = (@Stp_Pq_Kf_Ip)stp_memory_alloc(pq_memory(q,), slots * quot_octētī(Stp_Pq_Kf_Ip),);
+   sī fresh == 0 { #refer 0; }
+   n64 count = 0;
+   dum n64 i = 0; i < q.kf_ip_slots% {
+      @Stp_Pq_Kf_Ip x = (@Stp_Pq_Kf_Ip)((n64)q.kf_ip% + i * quot_octētī(Stp_Pq_Kf_Ip));
+      sī x.used% && (prune == 0 || stp_pq_bucket_take(x.bucket, PQ_KF_IP_RATE, PQ_KF_IP_RATE, PQ_KF_IP_RATE, now, 0,) == 0) {
+         @Stp_Pq_Kf_Ip y = pq_kf_ip_find(fresh, slots, (@n8)x.ip,);
+         stp_copy((@n8)y, (@n8)x, quot_octētī(Stp_Pq_Kf_Ip),); count += 1;
+      }
+      i += 1;
+   }
+   sī q.kf_ip% { stp_memory_free(pq_memory(q,), (@n8)q.kf_ip%,); }
+   q.kf_ip% = fresh; q.kf_ip_slots% = slots; q.kf_ip_count% = count; #refer 1;
+}
+/* The byte bucket of a requesting IP, tracked from now on (a new one is full).
+   0: the table holds PQ_KF_IPS buckets that are not full, or no memory. */
+prōcēdūra pq_kf_ip_bucket(@Stp_Pq_Engine q; @n8 ip; n64 now; -> @Stp_Pq_Bucket;)
+{
+   sī q.kf_ip% {
+      @Stp_Pq_Kf_Ip x = pq_kf_ip_find(q.kf_ip%, q.kf_ip_slots%, ip,);
+      sī x.used% { #refer x.bucket; }
+   }
+   sī q.kf_ip_count% >= PQ_KF_IPS {
+      sī pq_kf_ip_rebuild(q, q.kf_ip_slots%, 1, now,) == 0 || q.kf_ip_count% >= PQ_KF_IPS { #refer 0; }
+   }
+   sī q.kf_ip% == 0 || 2 * (q.kf_ip_count% + 1) > q.kf_ip_slots% {
+      n64 slots = PQ_KF_IP_SLOTS_MIN; sī q.kf_ip% { slots = 2 * q.kf_ip_slots%; }
+      sī pq_kf_ip_rebuild(q, slots, 0, now,) == 0 { #refer 0; }
+   }
+   @Stp_Pq_Kf_Ip y = pq_kf_ip_find(q.kf_ip%, q.kf_ip_slots%, ip,);
+   stp_copy((@n8)y.ip, ip, 16,); y.used% = 1; y.bucket.tokens% = PQ_KF_IP_RATE * 1000000000; y.bucket.last% = now;
+   q.kf_ip_count% = q.kf_ip_count% + 1; #refer y.bucket;
+}
+prōcēdūra pq_kf_flight(@Stp_Pq_Engine q; n64 k; -> @Stp_Pq_Kf_Out;)
+{ #refer (@Stp_Pq_Kf_Out)((n64)q.kf_pages[k / PQ_KF_PAGE]% + (k ? PQ_KF_PAGE) * quot_octētī(Stp_Pq_Kf_Out)); }
+/* A free flight record, adding a page when every allocated one is busy. */
+prōcēdūra pq_kf_free_flight(@Stp_Pq_Engine q; -> @Stp_Pq_Kf_Out;)
+{
+   n64 page = 0;
+   dum page < PQ_KF_PAGES && q.kf_pages[page]% != 0 { page += 1; }
+   sī q.kf_live% < page * PQ_KF_PAGE {
+      dum n64 k = 0; k < page * PQ_KF_PAGE { @Stp_Pq_Kf_Out o = pq_kf_flight(q, k,); sī o.state% == 0 { #refer o; } k += 1; }
+   }
+   sī page == PQ_KF_PAGES { #refer 0; }
+   q.kf_pages[page]% = (@Stp_Pq_Kf_Out)stp_memory_alloc(pq_memory(q,), PQ_KF_PAGE * quot_octētī(Stp_Pq_Kf_Out),);
+   #refer q.kf_pages[page]%;
+}
+/* The last flight ended: give the flight pages back, so an endpoint between
+   key-fetch bursts holds none. The IP table stays, as Rust's per_ip map does. */
+prōcēdūra pq_kf_trim(@Stp_Pq_Engine q;)
+{
+   dum n64 page = 0; page < PQ_KF_PAGES && q.kf_pages[page]% != 0 { stp_memory_free(pq_memory(q,), (@n8)q.kf_pages[page]%,); q.kf_pages[page]% = 0; page += 1; }
+}
+/* Key-fetch table state into out[0..4]: flights in progress, tracked IPs, IP
+   table slots, flight records allocated. 0 without PQ. */
+#vulgā prōcēdūra stp_pq_kf_stats(@n8 endpoint; @n64 out; -> n1;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint; sī e.pq% == 0 { #refer 0; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%; n64 records = 0;
+   dum records < PQ_KF_PAGES * PQ_KF_PAGE && q.kf_pages[records / PQ_KF_PAGE]% != 0 { records += PQ_KF_PAGE; }
+   out% = q.kf_live%; (out + (@n64)8)% = q.kf_ip_count%; (out + (@n64)16)% = q.kf_ip_slots%; (out + (@n64)24)% = records; #refer 1;
+}
+/* Free the on-demand PQ tables (call before releasing the engine memory). */
+#vulgā prōcēdūra stp_pq_release(@n8 endpoint;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint; sī e.pq% == 0 { #refer; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%; q.kf_live% = 0; pq_kf_trim(q,);
+   sī q.kf_ip% { stp_memory_free(pq_memory(q,), (@n8)q.kf_ip%,); q.kf_ip% = 0; q.kf_ip_slots% = 0; q.kf_ip_count% = 0; }
+}
 prōcēdūra pq_ingest_kf_request(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Udp_Packet packet; n64 now; -> n1;)
 {
    @n8 p = packet.data%;
    sī pq_all_zero(p + (@n8)38, STP_PQ_DGRAM - 38,) == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
    n64 which = pq_listening(e, p + (@n8)6,);
    sī which == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
-   n64 h = (stp_load_le((@n8)packet.ip + (@n8)8, 8,) ^ stp_load_le((@n8)packet.ip, 8,)); h = (h ^ (h >> 29) ^ (h >> 47)) & (PQ_KF_IPS - 1);
-   @Stp_Pq_Bucket ipb = q.kf_ip[h];
-   sī stp_pq_bucket_take(ipb, PQ_KF_IP_RATE, PQ_KF_IP_RATE, PQ_KF_RESP_BYTES, now, 0,) == 0 || stp_pq_bucket_take(q.kf_all, PQ_KF_ALL_RATE, PQ_KF_ALL_RATE, PQ_KF_RESP_BYTES, now, 0,) == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
-   dum n64 k = 0; k < PQ_KF_OUT {
-      @Stp_Pq_Kf_Out o = q.kf[k];
-      sī o.state% == 0 {
-         stp_pq_bucket_take(ipb, PQ_KF_IP_RATE, PQ_KF_IP_RATE, PQ_KF_RESP_BYTES, now, 1,); stp_pq_bucket_take(q.kf_all, PQ_KF_ALL_RATE, PQ_KF_ALL_RATE, PQ_KF_RESP_BYTES, now, 1,);
-         o.state% = 1; stp_copy((@n8)o.ip, (@n8)packet.ip, 16,); o.port% = packet.port%; stp_copy((@n8)o.local_ip, (@n8)packet.local_ip, 16,); o.interface_index% = packet.interface_index%;
-         o.ident% = which - 1; stp_copy((@n8)o.id, p + (@n8)6, 32,); stp_pq_pacer_start(o.pacer, PQ_KF_FRAGS, now,); q.next_due% = 0;
-         #refer 1;
-      }
-      k += 1;
-   }
-   q.dropped% = q.dropped% + 1; #refer 1;
+   // Rust KeyFetchServer::on_request: flights, then the tracked-IP table, then
+   // both buckets must hold a whole response.
+   sī q.kf_live% >= PQ_KF_OUT { q.dropped% = q.dropped% + 1; #refer 1; }
+   @Stp_Pq_Bucket ipb = pq_kf_ip_bucket(q, (@n8)packet.ip, now,);
+   sī ipb == 0 || stp_pq_bucket_take(ipb, PQ_KF_IP_RATE, PQ_KF_IP_RATE, PQ_KF_RESP_BYTES, now, 0,) == 0 || stp_pq_bucket_take(q.kf_all, PQ_KF_ALL_RATE, PQ_KF_ALL_RATE, PQ_KF_RESP_BYTES, now, 0,) == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
+   @Stp_Pq_Kf_Out o = pq_kf_free_flight(q,);
+   sī o == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
+   stp_pq_bucket_take(ipb, PQ_KF_IP_RATE, PQ_KF_IP_RATE, PQ_KF_RESP_BYTES, now, 1,); stp_pq_bucket_take(q.kf_all, PQ_KF_ALL_RATE, PQ_KF_ALL_RATE, PQ_KF_RESP_BYTES, now, 1,);
+   o.state% = 1; stp_copy((@n8)o.ip, (@n8)packet.ip, 16,); o.port% = packet.port%; stp_copy((@n8)o.local_ip, (@n8)packet.local_ip, 16,); o.interface_index% = packet.interface_index%;
+   o.ident% = which - 1; stp_copy((@n8)o.id, p + (@n8)6, 32,); stp_pq_pacer_start(o.pacer, PQ_KF_FRAGS, now,); q.next_due% = 0; q.kf_live% = q.kf_live% + 1;
+   #refer 1;
 }
 /* A reply datagram (ServerHello or key-fetch fragment) for a client attempt. 0: not ours. */
 prōcēdūra pq_ingest_reply(@Stp_Pq_Engine q; @Stp_Udp_Packet packet; -> n1;)
@@ -705,12 +802,13 @@ prōcēdūra pq_respond(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Pq_Rx x; n64 now
       k += 1;
    }
    // 3. key fetch replies
-   dum n64 k = 0; k < PQ_KF_OUT {
-      @Stp_Pq_Kf_Out o = q.kf[k];
+   n64 kf_records = 0; dum kf_records < PQ_KF_PAGES * PQ_KF_PAGE && q.kf_pages[kf_records / PQ_KF_PAGE]% != 0 { kf_records += PQ_KF_PAGE; }
+   dum n64 k = 0; k < kf_records && q.kf_live% {
+      @Stp_Pq_Kf_Out o = pq_kf_flight(q, k,);
       sī o.state% == 1 {
          n64 w = pq_listening(e, (@n8)o.id,); @Stp_Pq_Identity ident = 0;
          sī w { ident = pq_ident(q, (e.identities%)[w - 1], (@n64)campō_adlocā<n64,>(1,).i,); }
-         sī ident == 0 { o.state% = 0; }
+         sī ident == 0 { o.state% = 0; q.kf_live% = q.kf_live% - 1; sī q.kf_live% == 0 { pq_kf_trim(q,); } }
          nisī {
             n64 i = stp_pq_pacer_next(o.pacer, now,);
             dum i != PQ_NEVER {
@@ -719,7 +817,7 @@ prōcēdūra pq_respond(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Pq_Rx x; n64 now
                sī send(ctx, d, STP_PQ_DGRAM, (@n8)o.ip, o.port%, (@n8)o.local_ip,) { q.sent% = q.sent% + 1; }
                i = stp_pq_pacer_next(o.pacer, now,);
             }
-            sī o.pacer.state% == 2 { o.state% = 0; q.kf_answered% = q.kf_answered% + 1; }
+            sī o.pacer.state% == 2 { o.state% = 0; q.kf_answered% = q.kf_answered% + 1; q.kf_live% = q.kf_live% - 1; sī q.kf_live% == 0 { pq_kf_trim(q,); } }
             nisī { n64 due = stp_pq_pacer_due(o.pacer,); sī due < next { next = due; } }
          }
       }
