@@ -359,8 +359,9 @@ attempt; the steady interval is 3.9 s so that no gap exceeds 4 s.
 This stream MUST continue alternating 175-byte and current-TU
 probes (all small at TU 175). The first outage probe continues the generic
 alternator without resetting it; no extra generic probe is sent on the entry tick.
-A pending whole-packet copy MUST occupy the first slot at the current TU to
-preserve its original+1 nonce; the next slot MUST be small. Generic padding
+A pending whole-packet copy MUST occupy the first slot at the current TU (a
+probe, not a queue-TU datagram) to preserve its original+1 nonce; the next
+slot MUST be small. Generic padding
 probes use BE; a copy retains its application DSCP. Probe deadlines MUST NOT
 be more than 4 s apart: this is both a backoff cap and a minimum keepalive
 frequency for UDP/NAT state. No jitter, rounding, congestion pacing, application
@@ -1069,10 +1070,10 @@ may send no flagged pairs at all. The frozen sender does the following.
   Every whole frame in it is protected; this is not a random fraction. Packed wholes share one duplicated datagram, and a
   high-risk small message is not split to fill the tail of a datagram.
 - A flagged copy MUST carry the same frames and application bytes as its
-  original, apart from the first-kind flag nibble. Like every packet with
-  application data it MUST be padded to the TU current when it is sent: if
-  the sender's TU grows between pair members, the copy appends additional
-  `ff` padding to fill the new TU, so exact plaintext length equality is not
+  original, apart from the first-kind flag nibble. It MUST be padded to its
+  original's size (the original's queue TU), even if the sender's TU grows
+  between pair members; only an outage-recovery probe carrying it is padded
+  to the current TU ("Queue TU"), so exact plaintext length equality is not
   required. A TU decrease is deferred until a pending copy has been sent. The
   copy MUST use a fresh data-space nonce exactly the original's nonce + 1. This sender
   also retains the original DSCP and takes a separate pacing, flight and
@@ -1758,21 +1759,60 @@ their own send TU. Receivers MUST accept non-ACK plaintext of 153 bytes
 plaintext, 445-byte symbol) drop smaller packets, so both ends must implement
 this revision.
 
-**Application data is always padded to the current TU.** Every datagram that
-contains real message data MUST be exactly the sender's current effective TU
-in UDP payload bytes: the plaintext is filled with `ff` padding up to
-`TU - 22` bytes. This
-covers every frame kind 1 to 6 and every way such a frame is sent: whole
-messages, packed wholes, plain fragments including the final partial fragment
-of a message, FEC source and repair symbols, whole-duplicate copies, and a
-copy carried by an outage-recovery probe. A sender MUST NOT trim such a
-datagram to its framed length, to the 175-byte minimum or to any other size
-that depends on the messages in it. The TU itself can change (PMTU discovery
-raises it, recovery lowers it); at any moment all application-data datagrams
-of a sender have the one current size, and a change is driven by the path,
-not by message lengths. What the application sends must not be readable from
-datagram sizes. A receiver cannot verify this, because it does not know the
-sender's TU; it is a sender obligation.
+**Application data is always padded to its queue TU.** Every send queue has
+a **queue TU**, at most the sender's current effective TU. Every datagram that
+contains real message data MUST be exactly the queue TU of the queue its frames
+come from, in UDP payload bytes: the plaintext is filled with `ff` padding up
+to `queue TU - 22` bytes. This covers every frame kind 1 to 6 and every way
+such a frame is sent: whole messages, packed wholes, plain fragments including
+the final partial fragment of a message, FEC source and repair symbols
+(including PQ symbol pieces and rescue repairs) and whole-duplicate copies. A
+sender MUST NOT trim such a datagram to its framed length, to the 175-byte
+minimum or to any other size that depends on the messages in it. What the
+application sends must not be readable from datagram sizes. A receiver cannot
+verify this, because it does not know the sender's TUs; it is a sender
+obligation. Receivers MUST accept application data of any valid size up to
+their receive maximum, whatever size they last saw from that sender.
+
+**Queue TU (sender policy, IK and PQ).** A queue *holds* its queue TU while
+one of its admitted FEC units still has unsent equations: unsent systematic
+or planned repair symbols, a suspended unit, or a retained unit with repair
+due. The queue TU then changes only as follows:
+
+- **Raise.** When the effective TU is above the queue TU and the queue does
+  not hold it (it is idle, between units, or sending plain or whole frames),
+  the queue TU becomes the effective TU at once, before its next frame is
+  chosen; so a new unit is always admitted at the queue TU current at its
+  admission. A queue that holds keeps its queue TU until its units end, then
+  switches. A unit therefore keeps one datagram size from admission to its
+  last equation, and the queue's next unit is admitted at the new TU. The
+  queue TU never falls on its own.
+- **Decrease.** When the effective TU falls below a queue TU, that queue TU
+  falls to the effective TU at once, for every queue. Units admitted wider
+  than the new TU are handled as specified for a TU shrink (PQ symbol pieces,
+  or a restart of the unit at the smaller TU; "TU-shrink replanning").
+- **Packed datagrams.** A datagram takes the queue TU of the queue of its
+  first frame; frames of other queues MAY be packed into it only if their
+  queue TU is equal to it. A queue whose queue TU changes in the middle of a
+  datagram contributes no further frames to that datagram.
+- **Copies.** A whole-duplicate copy is padded to its original's size (the
+  original's queue TU), not to a TU that grew between them. An
+  outage-recovery probe that carries a pending copy is a probe: it is the
+  current effective TU, and the copy's frames are padded up to that.
+
+**Privacy (accepted leak).** While a raise is in progress, queues that hold
+send smaller datagrams than queues that have switched, so datagram sizes can
+tell such queues apart, and a queue's last datagram of the old size roughly
+reveals when its unit ended. This is accepted: TU raises are rare (mostly
+during startup), and the leak is limited to the units in flight at that
+moment. Apart from that, sizes still never depend on message lengths: a queue
+TU is always a TU the path selected, and a switch is driven by a path change.
+
+**Interoperation.** The queue TU is a sender-only rule. Earlier senders pad
+every datagram to the effective TU, which is the case where every queue TU
+equals it. Receivers are unaffected: frames carry their own lengths and
+symbol widths, and the receive rules above already require any valid size
+from one sender in any mix, independent of the receiver's own TU.
 
 Packets without application data are not covered and keep the size selected
 for them: ACKs (fixed 174 bytes),
@@ -1781,8 +1821,9 @@ reachability probes (175 or current TU), outage probes (175 or current TU) and
 upward PMTU probes (the probed size). A size test must not become a different
 size. Actual UDP lengths are recorded in send history, ACK size validation,
 byte statistics and loss/recovery accounting; for application data that
-length is the TU at the time of sending. Packet-rate pacing charges one slot
-per datagram. Local upward
+length is the queue TU at the time of sending. Pacing charges an
+application-data datagram its actual size, so a datagram below the current TU
+costs less than a full slot. Local upward
 discovery searches up to 9216 bytes using best-effort (BE) all-`ff` padding probes. Only an exact new
 positive receipt of the recorded probe, at most `B + 1 s` old (B defined below),
 can promote TU. Its full accepted timestamp is paired with its recorded nonce.
@@ -1828,15 +1869,17 @@ message, coded-unit drain, positive receipt of that unit, or retained repair
 lifetime merely to apply upward promotion. A coded unit's identity, source
 extent, nominal symbol width, K and encoder remain fixed after admission.
 Unsent systematic and repair equations of that unit retain that layout; they
-are framed and padded in packets of the current effective TU. Only a newly
+are framed and padded in packets of their queue's TU, which stays at the
+unit's admission TU until the queue's units end ("Queue TU"). Only a newly
 admitted unit selects a width from the new TU. An upward change MUST NOT re-split
 an admitted extent or reclassify an active FEC unit as WHOLE.
 
 **Prepared packets and proof lifetime.** An already-sealed, uncommitted packet
 is completed or abandoned under the existing TX ownership rules before changing
 effective TU; ciphertext MUST NOT be modified or resealed under a reused nonce.
-A pending plaintext intentional copy may grow by appending padding and using
-its next fresh nonce, as already specified. A sender that defers effective
+A pending plaintext intentional copy keeps its original's size ("Queue TU")
+and uses its next fresh nonce, as already specified; only an outage probe
+carrying it grows it to the current TU. A sender that defers effective
 promotion retains the exact proof identity and its original send time, with
 the freshness deadline derived without admitting that proof's own delayed ACK
 into its justification. At effective promotion it revalidates the deadline and
