@@ -22,6 +22,10 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 | risk_rescale on TU change | stp.rs:8339 | connection_cc.8 apply_tu, connection.8:1670 | - |
 | RiskSendRate meter (backlogged rate, recent, tail) | stp.rs:16333, :15918 | fec/risk.8:206-294, connection_cc.8:612 | risk_test |
 | Risk rate: backlogged min(rate, sent), else recent + AppSend | stp.rs:14725-14752 | connection.8:2008 | interop |
+| PQ unit of K > 256 blocks: decode worker, deferred decoder, in place | stp.rs FecRecvState::Worker, fec.rs set_deferred (4f73b03, 9779204, ee9ebcf) | receive/receiver.8 pq_fec_add, fec_pq/fec_pq.8 fec_pq_decoder_use_out | interop PQ 10 MB |
+| Deferred decodes run in slices of a 250 us per-pump-pass budget | stp.rs FEC_DECODE_SLICE_NS, fec_decode_due | receive/receiver.8 stp_receive_decode_service, connection.8 stp_connection_decode_service | interop PQ @5% |
+| fec_decode_max_slice_ns thread stat | stp.rs NetworkThreadStats (0807ab1) | endpoint_statistics.8, endpoint.8 Stp_Endpoint_Stats | echo peers print fec_decode_max_slice_us |
+| PQ encoder: K <= 256 built inline, larger a budgeted EncodeJob in the send tick's slice; repairs wait while it builds | stp.rs FecEncoderState::Building, fec_encode_service, FEC_ENCODE_SLICE_NS | send/policy.8 pq_encode, pq_prestart, pq_job_drive | interop PQ 10 MB |
 
 ## Progress log
 
@@ -269,3 +273,34 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 - COMMITTED db58808 (slice planning). Remaining PQ: in-place decode 4f73b03/9779204/ee9ebcf (worker/deferred; Eight decodes synchronously), d32ae85 handshake off rx path (hello backlog already; check sliced Noise/cached static), 0807ab1 stat fec_decode_max_slice_ns, 4d86b42 PQ risk (check). 50a4733 pq_wire already in Eight (pq_wire.8).
 - 4d86b42 PQ risk design: ALREADY in Eight (target.8 design path: step_hit design p >= STP_RISK_DUP_P, design admission). Remaining: in-place/deferred decode on worker + 0807ab1 stat, d32ae85 check.
 - d32ae85: covered: Eight has rx_path.8 hello backlog (Stp_Rx_Backlog, hello_backlog_full stat) and noise_incremental.8 sliced Noise; cached StaticKey and NEON ChaCha are performance only. REMAINING PQ: deferred/in-place budgeted decode on a worker (4f73b03/9779204/ee9ebcf; Eight decodes PQ units synchronously on rx) + 0807ab1 fec_decode_max_slice_ns; async budgeted PQ encode jobs (Eight encodes synchronously). Both are performance and latency only; the wire is identical.
+- PQ worker decode PORTED (27f6cf8): K > 256 units take a decode worker (refused when full, as V1) and a
+  deferred fec_pq decoder that decodes in place into the slot buffer (no copy at completion).
+  stp_receive_decode_service runs the solve; stp_connection_decode_service gives each pump pass
+  (stp_frame_pump_epoch / linux loop iteration) a 250 us budget shared by all connections, with a
+  fallback fresh budget after 1 ms for drivers that never begin passes. A finished unit is delivered
+  through c.message like a frame-completed one. Stat fec_decode_max_slice_ns: thread stats and
+  Stp_Endpoint_Stats.
+- PQ budgeted encode PORTED (86922ba): one fec_pq encoder and one EncodeJob per policy. K <= 256
+  builds inline on first repair; a larger unit's job starts from stp_send_policy_prewarm when its
+  symbols go out (PQ queues no longer run the V1 Wirehair prewarm, which encoded PQ units with the
+  wrong codec) and is stepped by stp_send_policy_encode_drive (one wh3 step per call) in the
+  connection's STP_FEC_ENCODE_SLICE_NS tick slice. A repair asked for while it builds returns busy;
+  pq_waiting then keeps the frame for the next fragment, like encode_ready for V1. The job holds a
+  source reference and is cancelled when its unit is gone, on MTU shrink, and at close (which also
+  frees the encoder).
+- Slice stat, optimized builds, 10/20/30 MB PQ units: at 0% loss Eight 648-674 us, Rust 496-663 us;
+  at 5% loss (10 and 30 MB, 5 seeds each) Eight 576-2965 us, Rust 638-3978 us. The budget is 250 us;
+  both overshoot it by one solver step.
+- Segfault at 95b01df (exit 139): the core of the crashed debug build shows a
+  hardware fault, not an Eight bug. rip 0x1457345, fault on instruction fetch; the leaf callee
+  (16-bit big-endian load) had just executed `pop rbp; ret`, rsp is 8 above the stack slot, and that
+  slot still holds the correct return address 0x457345. The jump target is that address with bit 24
+  flipped. No crash in 110 loaded runs: 8 (or 6) parallel Eight-Eight PQ runs at 10% loss,
+  100 B-10 MB, DRAIN=30000, debug builds with bounds and null checks (30 on 0e721ee, 80 on this
+  branch). The only failures were timeouts where a lost KeyFetch left stp_echo_peer waiting
+  without retrying (fixed in 553108f; 40/40 pass after it).
+- stp_peer and stp_echo_peer make their messages before connecting (stp_c cpeer 45987f0). Open
+  finding: in Eight-Eight PQ runs at 5% loss (optimized), 10 MB round trips are bimodal, about 11 s
+  or about 22 s (Rust-Rust: about 9 s). Before the change about half the runs were fast; with
+  messages made before connect, 0 of 14 were. Sending right after connect seems to push
+  Eight's startup into its slow mode. Not investigated further.
