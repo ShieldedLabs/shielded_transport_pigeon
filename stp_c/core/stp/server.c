@@ -111,8 +111,8 @@ struct stp_srv {
     uint32_t hq_deferred;                       /* passes deferred for a full receive batch */
     bool more;                                  /* the socket was not drained */
     uint32_t npeers, npending, nrepl;
-    cx_ns rate_start;
-    uint32_t rate_used;
+    cx_ns rate_start, resp_start;               /* Rust replacement_work, replacement_responses */
+    uint32_t rate_used, resp_used;
     cx_stp_server_stats st;
     uint8_t (*rx)[STP_UDP_MAX + 64];            /* SRV_RX_BATCH receive buffers */
     /* Pool window (Rust pool_window.rs, stp.rs pump ~10448): the members are
@@ -587,12 +587,18 @@ void stp_srv_confirm(stp_assoc *a, cx_ns now)
     stp_emit(s, &ev);
 }
 
+/* Rust ReplacementRate::admit: SRV_REPL_RATE per one-second window. */
+static bool bucket_admit(cx_ns *start, uint32_t *used, cx_ns now)
+{
+    if (now - *start >= CX_SEC(1)) { *start = now; *used = 0; }
+    if (*used >= SRV_REPL_RATE) return false;
+    (*used)++;
+    return true;
+}
+
 static bool rate_admit(struct stp_srv *v, cx_ns now)
 {
-    if (now - v->rate_start >= CX_SEC(1)) { v->rate_start = now; v->rate_used = 0; }
-    if (v->rate_used >= SRV_REPL_RATE) return false;
-    v->rate_used++;
-    return true;
+    return bucket_admit(&v->rate_start, &v->rate_used, now);
 }
 
 void stp_srv_hs_service(stp_assoc *a, cx_ns now)
@@ -615,7 +621,9 @@ void stp_srv_hs_service(stp_assoc *a, cx_ns now)
     }
     if (now < a->hs_next) return;
     a->hs_next = now + HS_RETRY;
-    if (cand && !rate_admit(l->srv, now)) return;   /* resends share the replacement rate */
+    /* a candidate's resends have their own budget (Rust replacement_responses);
+     * a refused one is a dropped flight */
+    if (cand && !bucket_admit(&l->srv->resp_start, &l->srv->resp_used, now)) return;
     (void)stp_xmit(a, a->hello, CX_NOISE_REPLY_BYTES);  /* same bytes */
     a->hs_sent++;
 }
