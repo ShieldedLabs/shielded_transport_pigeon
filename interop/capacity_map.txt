@@ -1,0 +1,207 @@
+# interop/capacity_map.txt: the hand-maintained mapping read by interop/capacity_check.
+#
+# Every fixed-size ring, window, table and default limit in stp_rust that bounds data
+# in flight, reassembly, receive tracking, ACK ranges, id windows, message slots or
+# queue depths, with its equivalent in C, Brevis and Eight. capacity_check extracts
+# each value from the source, flags any implementation smaller than Rust, and fails
+# when a pattern no longer matches (a renamed or moved limit must be re-mapped here,
+# not silently dropped).
+#
+# Format: a block per limit, blocks separated by blank lines.
+#   [key] title                         one line
+#   note  text                          optional, any number of lines
+#   units bytes                         optional: print the values as KiB/MiB/GiB
+#   rust  PATH  REGEX                   one capture group: the value expression
+#   c     PATH  REGEX                   (also brevis, eight); repeat a side for several
+#                                       limits that all bind: the smallest one counts
+#   SIDE*64  PATH  REGEX                the value is a count of 64-bit words: times 64
+#   SIDE  none  reason                  no equivalent limit (not compared)
+# The value expression may use integer literals, + - * / << >> ( ), and names of
+# constants defined in the same file (const / #define / prius), resolved recursively.
+# Paths are relative to the repository root. Regexes are Python re, searched line by
+# line; the first matching line counts.
+
+[inflight] Packets in flight per connection: sent packets awaiting ACK (the send window)
+note  Rust's packet tags and wait list span PACKETS_WAITING_ACK_CAPACITY packets.
+note  Eight and Brevis bound in-flight packets by the context's tags ring (tag_capacity = min(STP_CC_CAPACITY, tags)).
+rust    stp_rust/src/stp.rs                           const PACKETS_WAITING_ACK_CAPACITY: \w+ = (.+);
+c       stp_c/core/stp/stp_internal.h                 #define STP_SENT_RING\s+(\S+)
+c       stp_c/core/stp/stp_cc.h                       #define CC_WAIT_CAPACITY\s+(\S+)
+brevis  stp_brevis/transport_stp/context.lbc          c\.tags%==0 \{ c\.tags%=(\d+);
+brevis  stp_brevis/transport_stp/connection_cc.lbc    prius STP_CC_CAPACITY = (\w+);
+eight   stp_eight/stp/context.8                       \(c\)\.tags = \((\d+)\)
+eight   stp_eight/stp/connection_cc.8                 const STP_CC_CAPACITY = (\w+)
+
+[inflight-max] Largest configurable in-flight window (config validation ceiling)
+note  Even a caller that raises tags cannot reach Rust's window when this is smaller.
+rust    stp_rust/src/stp.rs                           const PACKETS_WAITING_ACK_CAPACITY: \w+ = (.+);
+c       stp_c/core/stp/stp_internal.h                 #define STP_SENT_RING\s+(\S+)
+brevis  stp_brevis/transport_stp/context.lbc          c\.tags%>(\d+)
+eight   stp_eight/stp/context.8                       \(\(c\)\.tags > (\d+)\)
+
+[inflight-peer] Interop peer override of the in-flight window (interop/*_echo_peer)
+note  The perf gate measures what the peers configure: an override below Rust's window caps the test itself.
+rust    stp_rust/src/stp.rs                           const PACKETS_WAITING_ACK_CAPACITY: \w+ = (.+);
+c       none  c_echo_peer.c sets no window
+brevis  none  brevis_echo_peer.lbc keeps the default tags
+eight   interop/eight_echo_peer.8                     c\.tuning\.tags = (\d+)
+
+[replay] Receive replay window (packet numbers tracked for duplicate rejection)
+rust    stp_rust/src/wire.rs                          const REPLAY_BITS: \w+ = (.+);
+c       stp_c/core/stp/stp_internal.h                 #define STP_HIST\s+(\S+)
+brevis  stp_brevis/transport_stp/sequence.lbc         prius STP_REPLAY_BITS = (\w+);
+eight   stp_eight/stp/sequence.8                      const STP_REPLAY_BITS(?: uint64)? = (\w+)
+
+[ack-history] Receive history for ACK generation (packet numbers remembered)
+rust    stp_rust/src/wire.rs                          const HISTORY_BITS: \w+ = (.+);
+c       stp_c/core/stp/stp_internal.h                 #define STP_HIST\s+(\S+)
+brevis*64  stp_brevis/transport_stp/sequence.lbc      \[(\d+)\]n64 history;
+eight*64   stp_eight/stp/sequence.8                   history \[(\d+)\]uint64
+
+[ack-bitmap] ACK bitmap positions per ACK
+rust    stp_rust/src/wire.rs                          const ACK_BITMAP_BITS: \w+ = (.+);
+c       stp_c/core/stp/stp_internal.h                 #define STP_PAGE\s+(\S+)
+brevis  stp_brevis/transport_stp/ack.lbc              prius STP_ACK_BITMAP_BITS = (\w+);
+eight   stp_eight/stp/ack.8                           const STP_ACK_BITMAP_BITS\s*(?:uint64)?\s*= (\w+)
+
+[ack-holes] CC hole ranges pending (ACK holes tracked before loss is declared)
+rust    stp_rust/src/stp.rs                           const ACK_HOLE_PENDING_RANGES: \w+ = (.+);
+c       stp_c/core/stp/stp_cc.h                       #define CC_HOLE_RANGES\s+(\S+)
+brevis  stp_brevis/transport_stp/connection_cc.lbc    \[(\d+)\]n64 hole_end;
+eight   stp_eight/stp/connection_cc.8                 hole_end \[(\d+)\]uint64
+
+[cc-events] CC event queue depth
+rust    stp_rust/src/stp.rs                           const CC_EVENT_QUEUE_CAP: \w+ = (.+);
+c       stp_c/core/stp/stp_cc.h                       #define CC_EVENT_QUEUE_CAP\s+(\S+)
+brevis  stp_brevis/transport_stp/connection_cc.lbc    \[(\d+)\]Stp_CC_Event events;
+eight   stp_eight/stp/connection_cc.8                 events \[(\d+)\]Stp_CC_Event
+
+[plain-ranges] Receive: plain (unfragmented-message) identity ranges tracked
+rust    stp_rust/src/stp.rs                           const MAX_PLAIN_RANGES: \w+ = (.+);
+c       stp_c/core/stp/rx.h                           #define RX_IV_MAX\s+(\S+)
+brevis  stp_brevis/transport_stp/receive/receiver.lbc prius STP_RX_PLAIN_RANGES_MAX = (\w+);
+eight   stp_eight/stp/receive/receiver.8              const STP_RX_PLAIN_RANGES_MAX\s*(?:uint64)?\s*= (\w+)
+
+[fec-ingress] Receive: FEC decoder ingress bytes per unit
+units bytes
+rust    stp_rust/src/stp.rs                           const MAX_FEC_INGRESS_BYTES: \w+ = (.+);
+c       stp_c/core/stp/stp_pqfec.h                    #define PQF_UNIT_CAP\s+(.+?)\s*(?:/\*|$)
+brevis  stp_brevis/transport_stp/receive/receiver.lbc ingress=stp_rx_min\((\d+),
+eight   stp_eight/stp/receive/receiver.8              var ingress uint64 = stp_rx_min\(\((\d+)\)
+
+[retain-bytes] Send: FEC source bytes retained for repair
+units bytes
+rust    stp_rust/src/stp.rs                           const FEC_RETAIN_SOURCE_BYTES: \w+ = (.+);
+c       stp_c/core/stp/send.c                         #define TX_FEC_RETAIN_SOURCE_BYTES\s+(.+?)\s*(?:/\*|$)
+brevis  stp_brevis/transport_stp/send/queue.lbc       q\.retained_limit% = (\d+);
+eight   stp_eight/stp/send/queue.8                    \(q\)\.retained_limit = \((\d+)\)
+
+[retain-slots] Send: FEC units retained for repair
+rust    stp_rust/src/stp.rs                           const FEC_RETAIN_SLOTS: \w+ = (.+);
+c       stp_c/core/stp/send.c                         #define TX_FEC_RETAIN_SLOTS\s+(\S+)
+brevis  stp_brevis/transport_stp/send/queue.lbc       q\.retained_slots% = (\d+);
+eight   stp_eight/stp/send/queue.8                    \(q\)\.retained_slots = \((\d+)\)
+
+[startup-ids] Send: message-identity window during startup
+rust    stp_rust/src/stp.rs                           const STARTUP_RETAIN_ID_WINDOW: \w+ = (.+);
+c       stp_c/core/stp/send.c                         #define TX_SR_ID_WINDOW\s+(\S+)
+brevis  stp_brevis/transport_stp/send/queue.lbc       prius STP_SR_ID_WINDOW = (\w+);
+eight   stp_eight/stp/send/framing.8                  const STP_STARTUP_ID_WINDOW = (\w+)
+
+[recovery-records] Path-MTU / recovery probe records
+rust    stp_rust/src/wire.rs                          const RECORDS: \w+ = (.+);
+c       stp_c/core/stp/stp_internal.h                 #define STP_SENT_RING\s+(\S+)
+brevis  stp_brevis/transport_stp/fec/recovery.lbc     \[(\d+)\]StpRecoverySent records;
+eight   stp_eight/stp/fec/recovery.8                  records \[(\d+)\]StpRecoverySent
+note  C keeps per-packet recovery state in its sent ring (STP_SENT_RING).
+
+[fec-max-k] FEC: most source symbols per unit (adaptive plan K)
+rust    stp_rust/src/fec.rs                           const MAX_PLAN_K: \w+ = (.+);
+c       stp_c/core/stp/stp_fec.h                      #define FEC_MAX_PLAN_K\s+(\S+)
+brevis  stp_brevis/transport_stp/fec/target.lbc       prius STP_TARGET_MAX_K = (\w+);
+eight   stp_eight/stp/fec/target.8                    const STP_TARGET_MAX_K uint64 = (\w+)
+
+[pq-unit] pqIK3 FEC: unit byte cap
+units bytes
+rust    stp_rust/src/fec_pq.rs                        const UNIT_CAP: \w+ = (.+);
+c       stp_c/core/stp/stp_pqfec.h                    #define PQF_UNIT_CAP\s+(.+?)\s*(?:/\*|$)
+brevis  stp_brevis/transport_stp/fec_pq.lbc           prius STP_PQ_UNIT_CAP = (\w+);
+eight   stp_eight/stp/wire.8                          const STP_PQ_UNIT_CAP\s*(?:uint64)?\s*= (\w+)
+
+[pq-max-k] pqIK3 FEC: most source symbols per unit
+rust    stp_rust/src/fec_pq.rs                        const MAX_K: \w+ = (.+);
+c       stp_c/core/stp/stp_pqfec.h                    #define PQF_MAX_K\s+(\S+)
+brevis  stp_brevis/transport_stp/fec_pq.lbc           prius STP_PQ_MAX_K = (\w+);
+eight   stp_eight/stp/fec/target.8                    const STP_TARGET_PQ_MAX_PLAN_K uint64 = (\w+)
+
+[pq-piece-slots] pqIK3: piece-train reassembly slots per connection
+rust    stp_rust/src/fec_pq.rs                        const PIECE_SLOTS: \w+ = (.+);
+c       stp_c/core/stp/stp_pqfec.h                    #define PQF_PIECE_SLOTS\s+(\S+)
+brevis  stp_brevis/transport_stp/fec_pq.lbc           prius STP_PQ_PIECE_SLOTS = (\w+);
+eight   stp_eight/stp/fec_pq/fec_pq.8                 const FEC_PQ_PIECE_SLOTS uint64 = (\w+)
+
+[pq-nonce-window] pqIK3: piece nonce replay window
+rust    stp_rust/src/fec_pq.rs                        const PIECE_NONCE_WINDOW: \w+ = (.+);
+c       stp_c/core/stp/stp_pqfec.h                    #define PQF_PIECE_NONCE_WINDOW\s+(\S+)
+brevis  stp_brevis/transport_stp/fec_pq.lbc           prius STP_PQ_PIECE_NONCE_WINDOW = (\w+);
+eight   stp_eight/stp/fec_pq/fec_pq.8                 const FEC_PQ_PIECE_NONCE_WINDOW uint64 = (\w+)
+
+[send-messages] Send: messages queued per endpoint (default)
+rust    stp_rust/src/lockfree.rs                      max_queued_messages: (\d+),
+c       stp_c/core/stp/assoc.c                        q_max_msgs = .*\? s->cfg\.max_queued_messages : (\d+);
+brevis  stp_brevis/transport_stp/endpoint.lbc         sī messages==0 \{ messages=(\d+);
+eight   stp_eight/stp/endpoint.8                      messages = \(([1-9]\d*)\)\.\(uint64\)
+
+[send-global] Send: bytes queued per endpoint (default global budget)
+units bytes
+rust    stp_rust/src/lockfree.rs                      unwrap_or\(\((\d+ \* \d+ \* \d+)\)\.max\(4 \*
+c       stp_c/core/stp/assoc.c                        : \(qmax > .* : \(uint64_t\)(\d+ << \d+)\);
+brevis  stp_brevis/transport_stp/endpoint.lbc         sī global==0 \{ global=(\d+);
+eight   stp_eight/stp/endpoint.8                      global = \(([1-9]\d*)\)\.\(uint64\)
+
+[listen-slots] Server: identities listening at once
+rust    stp_rust/src/lockfree.rs                      pub const LISTEN_SLOTS: \w+ = (.+);
+c       stp_c/core/stp/stp_internal.h                 #define STP_LISTEN_SLOTS\s+(\S+)
+brevis  stp_brevis/transport_stp/endpoint.lbc         prius STP_LISTEN_SLOTS = (\w+);
+eight   stp_eight/stp/endpoint.8                      const STP_ENDPOINT_LISTEN_CAPACITY = (\w+)
+
+[hello-backlog] Server: ClientHellos queued awaiting handshake
+rust    stp_rust/src/hello_backlog.rs                 const HELLO_BACKLOG: \w+ = (.+);
+c       stp_c/core/include/cx_stp_server.h            backlog;\s*/\* queued initiations, 0 = (\d+)
+brevis  stp_brevis/transport_stp/rx_path.lbc          prius STP_RX_BACKLOG_MAX = (\w+);
+eight   stp_eight/stp/rx_path.8                       const STP_RX_BACKLOG_MAX\s*(?:uint64)?\s*= (\w+)
+
+[sockbuf] UDP socket receive/send buffer requested
+units bytes
+rust    stp_rust/src/native_sockets.rs                (\d+ << 20)
+c       stp_c/core/platform/posix.c                   #define UDP_SOCKBUF\s+\(?(.+?)\)?\s*(?:/\*|$)
+brevis  stp_brevis/transport_stp/pump/linux_sockets.lbc  (16777216|\d+ << 20)
+eight   stp_eight/stp/platform/udp.8                  (16777216|\d+ << 20)
+
+[tx-units] Send: FEC units (coded message segments) in flight per connection
+note  No fixed Rust pool found (not verified exhaustively). Eight/Brevis keep a fixed per-connection pool (context units; the interop Eight peer sets 32).
+rust    unbounded  no fixed pool found
+c       none  not mapped yet
+brevis  stp_brevis/transport_stp/context.lbc          c\.units%==0 \{ c\.units%=(\d+);
+eight   stp_eight/stp/context.8                       \(c\)\.units = \((\d+)\)
+
+[tx-sources] Send: source messages being framed at once per connection
+note  No fixed Rust source pool found (not verified exhaustively).
+rust    unbounded  no fixed source pool
+c       none  not mapped yet
+brevis  stp_brevis/transport_stp/context.lbc          c\.sources%==0 \{ c\.sources%=(\d+);
+eight   stp_eight/stp/context.8                       \(c\)\.sources = \((\d+)\)
+
+[lane-ring] Send: records per send-lane ring
+note  Rust's lanes are bounded by bytes and messages (send-global, send-messages), not a record ring.
+rust    unbounded  lanes bounded by bytes/messages only
+c       none  not mapped yet
+brevis  stp_brevis/transport_stp/context.lbc          c\.ring_capacity%==0 \{ c\.ring_capacity%=(\d+);
+eight   stp_eight/stp/context.8                       \(c\)\.ring_capacity = \((\d+)\)
+
+[message-slots] Receive: completed messages buffered for the application per endpoint
+note  Rust's receive queue is bounded by bytes (MAX_RECV_QUEUE_BYTES), not a slot count.
+rust    unbounded  byte-bounded receive queue (MAX_RECV_QUEUE_BYTES)
+c       none  not mapped yet
+brevis  stp_brevis/transport_stp/context.lbc          c\.message_slots%==0 \{ c\.message_slots%=(\d+);
+eight   stp_eight/stp/context.8                       \(c\)\.message_slots = \((\d+)\)

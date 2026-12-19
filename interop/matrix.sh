@@ -13,6 +13,7 @@
 #   CARGO (cargo), CARGO_TARGET_DIR ($OUT/rust_target), CC (gcc), CLB (clb on PATH,
 #   then ~/.local/bin/clb), EIGHT (the Eight compiler 8.exe, run as "sh $EIGHT")
 #   PORT_BASE=63000: UDP ports PORT_BASE .. PORT_BASE+999 (4 per run slot)
+#   BUILD_ONLY=1: build the peers into $OUT/bin and exit (interop/perf.sh uses it)
 # Paths (relay.py; no random independent loss, PROTOCOL.md "Testing"):
 #   direct    client -> server on ::1
 #   delay     relay with 10 ms one-way delay (20 ms RTT)
@@ -148,6 +149,7 @@ run_one() {
 
 trap 'kill $(jobs -p) 2>/dev/null; pkill -P $$ 2>/dev/null; exit 130' INT TERM
 if [ "$BUILD" = 1 ]; then build || exit 1; fi
+[ "${BUILD_ONLY:-0}" = 1 ] && exit 0
 "$BIN/rust_peer" h "$SIZES" | awk '{print $2, $4, $NF}' >"$OUT/reference"
 
 slot=0
