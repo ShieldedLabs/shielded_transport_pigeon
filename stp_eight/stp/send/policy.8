@@ -849,6 +849,14 @@ func stp_send_policy_fragment(s *Stp_Send_Policy, out [*]uint8, payload uint64, 
     if ((((payload < STP_MIN_DATA_BYTES) || (payload > 65535)) || (space > payload)) || (space < 3)) {
         return (2).(uint64)
     }
+    if (q).pq != 0 && (s).fec != null {
+        // Repairs are sized from symbol loss: 1 - (1 - p)^n for n datagrams per symbol
+        // (Rust pq_pieces_per_symbol: the kind 6 symbol's piece count).
+        var pw uint64 = 0
+        var pn uint64 = 1
+        if !fec_pq_symbol_for_payload(payload, 29, *pw, *pn) { pn = 1 }
+        stp_fec_set_pieces((s).fec, pn)
+    }
     (q).last_payload = payload
     var tries uint64 = (0).(uint64)
     for (tries < (((q).unit_count + (q).source_count) + (2).(uint64))) {

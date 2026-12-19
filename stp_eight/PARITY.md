@@ -262,3 +262,4 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
   Eight plan: ledger in Stp_Send_Multi (send/multi.8).
 - tx pieces implemented (uncommitted): queue.8 stp_send_pq_piece_train + peek train in empty datagram; repair.8 rescue_peek PQ header/train; policy.8 piece_buf/piece_new (frame written whole when wider); multi.8 Stp_Send_Piece_Train ledger[256], piece_fill/start/abandon/resolved, received/finalized mapping, piece_trains_sent/abandoned.
 - COMMIT PQ pieces tx + stats pq_piece_trains(_abandoned). Verified: Eight cli sends piece train (payload 153, n 4) to Rust; unit 20/20; IK @5% s6 PASS; PQ @5% s8 100..10MB PASS both dirs.
+- COMMIT: StpFecState.pieces + stp_fec_set_pieces (symbol loss, policy_fragment on PQ), piece assembler PIECE_STATE_BYTES reservation (stp_rx_acquire; released in destroy; no memory_erased signal). PQ @5% s11 both + E/E 10% PASS.

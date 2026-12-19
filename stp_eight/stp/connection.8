@@ -994,6 +994,10 @@ func stp_connection_destroy(c *Stp_Connection) bool {
     if (((((((c).association).state != 4) || ((c).event_kind != 0)) || (((c).message).flags != 0)) || ((c).connected_event != 0)) || ((c).closed_event != 0)) {
         return false
     }
+    if (c).pq_pieces.reservation != 0 {
+        stp_rx_release_charge(*(c).rx, (c).pq_pieces.reservation)
+        (c).pq_pieces.reservation = 0
+    }
     fec_pq_piece_assembler_free(*(c).pq_pieces)
     if (((c).config).incremental != 0) {
         var scanned uint64 = (0).(uint64)
@@ -1320,7 +1324,14 @@ func stp_connection_input_plain(c *Stp_Connection, plain [*]uint8, len uint64, n
     // A PQ piece is held until its train completes; the reassembled symbol frame is then
     // processed as if received whole (Rust pq_pieces).
     if c.association.magic1 == STP_PQ3_MAGIC1 && (c).receive_len != 0 && fec_pq_piece_kind((plain).*).tag != FEC_PQ_PIECE_NONE {
-        if fec_pq_piece_assembler_push(*(c).pq_pieces, nonce, plain, (c).receive_len) == FEC_PQ_PIECE_COMPLETE {
+        // The assembler's state is reserved once from the receive budget (Rust
+        // PIECE_STATE_BYTES); without it pieces are dropped.
+        if (c).pq_pieces.reservation == 0 && stp_rx_acquire(*(c).rx, FEC_PQ_PIECE_STATE_BYTES) {
+            (c).pq_pieces.reservation = FEC_PQ_PIECE_STATE_BYTES
+        }
+        if (c).pq_pieces.reservation == 0 {
+            (c).receive_len = 0
+        } else if fec_pq_piece_assembler_push(*(c).pq_pieces, nonce, plain, (c).receive_len) == FEC_PQ_PIECE_COMPLETE {
             plain = fec_pq_piece_assembler_frame(*(c).pq_pieces)
             (c).receive_plain = plain
             (c).receive_len = (c).pq_pieces.frame_len
