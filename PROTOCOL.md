@@ -1,5 +1,10 @@
 # STP wire protocol
 
+> **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
+> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> wire, and implementations may stop interoperating between versions. Use Noise IK
+> for production.
+
 > **FOR AGENTS: NEVER MEASURE RANDOM LOSS.** Random (independent, per-packet)
 > loss never exists in the real world and is not representative. Do not use it
 > in tests, benchmarks, simulations or analysis of STP, and do not draw
@@ -1344,6 +1349,28 @@ symbol. When it cannot (TU < 618/627), S is the pieced size above and every
 symbol is sent as a piece train (see pieces); a message larger than one datagram
 but at most S bytes then has K = 1 and goes as plain fragments.
 
+**Startup geometry hold.** A unit's S is fixed when the unit is cut and a
+kind-4 unit is the whole message (up to C), so a unit cut at the 448-byte
+startup TU sends every symbol as an S = 768 two-piece train for its whole life,
+even after the startup trials raise the TU to 1452 (S = 1408). Therefore, while
+the one-shot startup geometry guard (TU discovery, below) is active, a pqIK3
+sender MUST NOT start a message whose first unit would have K > 8 at the S of
+the current TU: the first unit is the whole message (kind 4) or its first C
+bytes (kind 6), and K = ceil(first unit length / S) with S chosen as above.
+Such a message stays queued, together with everything queued behind it, and is
+cut when the guard ends, at the TU then in force. The wait is bounded by the
+guard's own terminal events: the 1204 trial's acceptance and then the prompt
+second trial's outcome, or the first trial's failure, cancellation or
+ineffectiveness, each under the ordinary probe failure deadlines; it adds no
+timer of its own. A message that fits one datagram, goes as plain fragments, or
+has K <= 8 at the current S starts immediately. The hold decides only when a
+message starts. It never re-plans or restarts a unit already cut, and it does
+not apply to later units of a segmented message or to messages started after
+the guard ends. While held, the message is not unsent data (the connection is
+application-limited), as with a message held back by startup retention. The
+wire format is unchanged. Noise IK does not use this hold; its startup guard
+caps unit size instead (C = min(C0, 8 × W)).
+
 **Receiver validation**, all on the first packet of a unit, before any decoder
 or memory is reserved: valid s_code; `1 <= unit_len <= C` and
 `ceil(unit_len/S) <= 60,000`; K = 1 only as a segmented last unit; for kind 6:
@@ -1935,8 +1962,11 @@ Default-on local size-recovery policy:
   ordinary probe issuance/failure deadlines are unchanged.
   The guard neither waits for data nor creates an application-admission timer.
   Data starts immediately at the mandatory initial TU (175; pqIK3 448). pqIK3
-  unit selection does not use C at all (its units are 32 MiB, `S` 576), so the
-  guard and the eight-symbol cap act only on Noise IK. A terminal startup
+  unit selection does not use C at all (its units are 32 MiB), so the
+  eight-symbol unit cap acts only on Noise IK. On pqIK3 the same guard instead
+  holds a message whose first unit would have K > 8 until the guard ends (PQ
+  FEC, "Startup geometry hold"); a message with K <= 8 starts immediately at
+  448. A terminal startup
   failure permits normal larger unit admission at the smaller effective TU;
   the eight-symbol cap MUST NOT remain indefinitely merely because the path
   cannot reach 1452.

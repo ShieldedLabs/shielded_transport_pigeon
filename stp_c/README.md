@@ -1,5 +1,10 @@
 # stp_c — STP in C
 
+> **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
+> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> wire, and implementations may stop interoperating between versions. Use Noise IK
+> for production.
+
 A C11 implementation of the Shielded Transport Pigeon protocol
 (`../PROTOCOL.md`), wire-compatible with the Rust reference in `../stp_rust`:
 Noise IK and pqIK3 handshakes, the encrypted datagram format, receipts and

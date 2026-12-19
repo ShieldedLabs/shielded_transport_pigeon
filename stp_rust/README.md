@@ -1,5 +1,10 @@
 # Shielded Transport Pigeon (STP)
 
+> **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
+> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> wire, and implementations may stop interoperating between versions. Use Noise IK
+> for production.
+
 **Encrypted UDP messages, with scheduling owned by your application and isolated per-peer send lanes.**
 
 STP combines post-quantum hybrid authentication (pqIK3: X25519 + ML-KEM-768 +

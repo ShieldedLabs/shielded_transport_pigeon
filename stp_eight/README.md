@@ -1,5 +1,10 @@
 # stp_eight
 
+> **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
+> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> wire, and implementations may stop interoperating between versions. Use Noise IK
+> for production.
+
 Shielded Transport Pigeon in the Eight language: a native port (no Rust or C
 runtime) of the protocol whose reference implementation is `../stp_rust`.
 Noise IK (X25519, ChaCha20-Poly1305, BLAKE2b) and the post-quantum pqIK3
