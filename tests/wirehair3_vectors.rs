@@ -4,7 +4,7 @@
 //! in the same format (files `k{K}_s{S}_seed{seed}_len{len}.txt`); cases whose S is not a multiple of 64 or whose
 //! K exceeds 60000 are skipped, since this port rejects them by design.
 
-use shielded_transport_pigeon::wirehair3::{DecodeStatus, Decoder, Descriptor, Encoder};
+use shielded_transport_pigeon::wirehair3::{DecodeStatus, Decoder, Descriptor, Encoder, Error};
 use std::path::{Path, PathBuf};
 
 fn fnv1a64(b: &[u8]) -> u64 {
@@ -325,5 +325,63 @@ fn upstream_byte_exact_packets() {
             let n = enc.emit_repair_into(id, &mut buf).unwrap();
             assert_eq!(buf[..n].to_vec(), hex(h), "K={k} repair {id}");
         }
+    }
+}
+
+enum Ids {
+    Run(u32, u32),
+    List(&'static [u32]),
+}
+
+// Upstream mined_decode_recovery_witnesses (K, seed, packet ids): NeedMore until the last id, Decoded on it. Upstream
+// records them at S=31; the rank behaviour does not depend on S, so this runs them at S=64 (checked against the
+// upstream C++ at S=64 too).
+const UPSTREAM_DECODE_WITNESSES: &[(u32, u32, Ids)] = &[
+    (3, 3272780956, Ids::Run(1045694, 4)),
+    (4, 4164219045, Ids::Run(130661, 5)),
+    (16, 3862437505, Ids::Run(419989, 17)),
+    (64, 3093627173, Ids::Run(903377, 65)),
+    (256, 1498787, Ids::Run(256, 257)),
+    (63, 3285203941, Ids::Run(183726, 64)),
+    (4, 0, Ids::List(&[3053, 4122, 9352, 4, 10211, 5])),
+    (16, 0, Ids::List(&[11306, 14432, 3465, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 25166, 29])),
+    (64, 0, Ids::List(&[69719, 159942, 141903, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 187969, 125])),
+];
+
+// Upstream mined_encoder_bad_seed_witnesses (K, bad seed, retry seed).
+const UPSTREAM_BAD_SEEDS: &[(u32, u32, u32)] = &[(16, 5451127, 5451128), (64, 673917, 673918)];
+
+#[test]
+fn upstream_decode_witnesses() {
+    for (k, seed, ids) in UPSTREAM_DECODE_WITNESSES {
+        let ids: Vec<u32> = match ids {
+            Ids::Run(a, n) => (*a..a + n).collect(),
+            Ids::List(l) => l.to_vec(),
+        };
+        let msg = message(*k as u64 * 1000003 + 64 * 7 + *seed as u64, *k as usize * 64);
+        let desc = Descriptor::new(msg.len() as u64, 64, *seed).unwrap();
+        let enc = Encoder::new(desc, &msg).unwrap();
+        let mut dec = Decoder::new(desc, 64).unwrap();
+        let mut buf = vec![0u8; 64];
+        for (i, &id) in ids.iter().enumerate() {
+            let n = enc.emit_packet_into(id, &mut buf).unwrap();
+            let st = dec.push_packet(id, &buf[..n]).unwrap();
+            let want = if i + 1 == ids.len() { DecodeStatus::Decoded } else { DecodeStatus::NeedMore };
+            assert_eq!(st, want, "K={k} seed={seed} push {i}");
+        }
+        let mut out = vec![0u8; msg.len()];
+        dec.recover_into(&mut out).unwrap();
+        assert!(out == msg, "K={k} seed={seed}");
+    }
+}
+
+#[test]
+fn upstream_bad_seed_witnesses() {
+    for &(k, bad, retry) in UPSTREAM_BAD_SEEDS {
+        let msg = vec![0x5Au8; k as usize * 64];
+        let d = Descriptor::new(msg.len() as u64, 64, bad).unwrap();
+        assert!(matches!(Encoder::new(d, &msg), Err(Error::BadSeed)), "K={k} seed {bad}");
+        let d = Descriptor::new(msg.len() as u64, 64, retry).unwrap();
+        assert!(Encoder::new(d, &msg).is_ok(), "K={k} seed {retry}");
     }
 }

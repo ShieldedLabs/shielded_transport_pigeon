@@ -5,6 +5,7 @@
 //!   cargo run --release --example pq_ik_e2e -- [--part 1,2,3] [--reps N] [--sizes 100,1K,..,100M]
 //!       [--out FILE.csv] [--profile DIR --profile-size 16M --profile-secs 8]
 //!       [--part 5 --sizes5 20K,64k,1M]  (first message on a fresh connection; WH3_MAGIC=pq|ik runs one magic)
+//!       (WH3_LOSS_PCT=5: random loss of that % of sender-to-receiver datagrams in the relay)
 //!
 //! Three processes: this coordinator, a receiver child and a sender child (the same binary, `child rx|tx`), so
 //! getrusage of each child is the CPU of one side only (pump thread, FEC decode workers, its own main thread)
@@ -686,6 +687,11 @@ fn relay_loop(
     let (mut cross_k, mut cross_next) = (0u64, t0 + burst(0).0);
     let cross_gap = (CROSS_LEN as f64 * ns_per_byte) as u64;
     let mut idle = 0u32;
+    // WH3_LOSS_PCT=<p>: drop each sender-to-receiver datagram with probability p % (deterministic xorshift),
+    // a steady random loss for FEC comparisons; off by default (PROTOCOL.md loss model).
+    let loss = std::env::var("WH3_LOSS_PCT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let loss_thr = (loss / 100.0 * u32::MAX as f64) as u64;
+    let mut loss_rng = 0x2545_F491_4F6C_DD1Du64;
     while !stop.load(Ordering::Relaxed) {
         let t = now_ns();
         while inq.front().is_some_and(|p| p.0 <= t) {
@@ -725,6 +731,15 @@ fn relay_loop(
             }
             if let Some(&(_, dst)) = known.iter().find(|p| p.0 == src) {
                 c.fwd += 1;
+                if loss_thr > 0 {
+                    loss_rng ^= loss_rng << 13;
+                    loss_rng ^= loss_rng >> 7;
+                    loss_rng ^= loss_rng << 17;
+                    if (loss_rng >> 32) < loss_thr {
+                        c.queue_drops += 1;
+                        continue;
+                    }
+                }
                 if src == primary {
                     let mut z = sizes.lock().unwrap();
                     if z.len() < SIZE_LOG_CAP {
