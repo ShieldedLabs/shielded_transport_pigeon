@@ -63,7 +63,7 @@ enum { CC_EV_LOSS = 0, CC_EV_MARKED = 1 };
 enum { CC_EVENT_EARLY = 0, CC_EVENT_TIMEOUT = 1, CC_EVENT_CE = 2 };
 enum { CC_SOLO = 0, CC_COMPETE = 1 };
 enum { CC_PROBE_IDLE = 0, CC_PROBE_DRAINING = 1, CC_PROBE_SAMPLING = 2 };
-enum { CC_LS_LATE_CALL = 1, CC_LS_WORK = 2 };
+enum { CC_LS_WORK = 1, CC_LS_LATE_CALL = 4 };   /* Rust LOCAL_SERVICE_* (bit 2 retired) */
 
 static inline uint64_t cc_sat_add(uint64_t a, uint64_t b) { return a + b < a ? UINT64_MAX : a + b; }
 static inline uint64_t cc_sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
@@ -84,6 +84,10 @@ typedef struct {
     /* the last cc_growth_samples' closed fresh window as one delivery-rate
      * sample (Rust acknowledged_samples' return); span 0: none */
     uint64_t sample_rate_upps, sample_span_ns;
+    /* the last closed fresh window was backlogged: not application-limited,
+     * data-active and outside an outage throughout (Rust
+     * DeliveryGrowth.backlogged; PROTOCOL.md, "Startup exit") */
+    bool backlogged;
 } cc_growth;
 
 typedef struct {
@@ -229,7 +233,7 @@ uint64_t cc_seq_sent_ns(void *owner, uint64_t seq);
 /* an accepted congestion event at the new anchor (Rust
  * push_accepted_cc_event's risk_event) */
 void cc_risk_event(void *owner, uint64_t anchor, uint64_t now);
-#define CC_WAIT_CAPACITY 8192ull
+#define CC_WAIT_CAPACITY 262144ull   /* Rust PACKETS_WAITING_ACK_CAPACITY = STP_SENT_RING */
 
 /* cc_curve.c */
 double cc_regrowth_uppsps(int cls, double anchor_upps);

@@ -156,7 +156,9 @@ uint64_t cc_pacing_charge(cc_pacing *p, uint64_t tu, uint64_t bytes, bool data)
 {
     if (data) {
         if (p->startup_packets != 0) { p->startup_packets--; return 0; }
-        uint64_t charge = cc_network_charge(tu > bytes ? tu : bytes) * 1000000;
+        /* a queue-TU datagram below the current TU is charged its own size */
+        (void)tu;
+        uint64_t charge = cc_network_charge(bytes) * 1000000;
         p->debt = cc_sat_add(p->debt, cc_sat_sub(charge, p->credit));
         p->credit = cc_sat_sub(p->credit, charge);
         return 0;
@@ -302,8 +304,10 @@ void cc_startup_tu(cc_state *s, uint64_t tu, uint64_t now)
     g->last_rate_upps = r ? r : 1;
     uint64_t fc = cc_mul_div(g->fresh.ceiling_upps, old, charge), sc = cc_mul_div(g->shadow.ceiling_upps, old, charge);
     uint64_t als = g->app_limited_since_ns;
+    bool backlogged = g->backlogged;
     cc_growth_init(g, now, 1);
     g->app_limited_since_ns = als;
+    g->backlogged = backlogged;
     g->fresh.ceiling_upps = fc ? fc : 1;
     g->shadow.ceiling_upps = sc ? sc : 1;
     g->last_rate_upps = r ? r : 1;

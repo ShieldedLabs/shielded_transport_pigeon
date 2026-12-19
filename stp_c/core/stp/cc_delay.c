@@ -296,10 +296,12 @@ static uint64_t delivered_rate(const cc_state *s)
     return cc_growth_ceiling(&s->growth) / (a ? a : 1);
 }
 
-/* end_startup_at_delivery */
+/* end_startup_at_delivery: only backlogged delivery evidence measures the
+ * path; without it the anchor is the startup rate reached */
 void cc_end_startup_at_delivery(cc_state *s, uint64_t now)
 {
-    uint64_t anchor = umin(cc_sat_mul(delivered_rate(s), STARTUP_EXIT_ANCHOR_PCT) / 100, cc_startup_rate(s, NULL));
+    uint64_t delivered = s->growth.backlogged ? delivered_rate(s) : UINT64_MAX;
+    uint64_t anchor = umin(cc_sat_mul(delivered, STARTUP_EXIT_ANCHOR_PCT) / 100, cc_startup_rate(s, NULL));
     s->event_rate_upps = umax(cc_local_rate_limit(anchor, s->startup.max_pps), 1);
     s->event_time_ns = now;
     cc_reset_local_guard(s, now);
@@ -418,11 +420,13 @@ uint64_t cc_allowed_flight(cc_state *s, uint64_t now, uint64_t rate_upps)
         probe_pass(d, now, rtt * 100000, ack_pace_ns, steady, outage, s->packets_in_flight, probe_cap);
         bool over = rtt > bound;
         if (over && !outage && d->regime != CC_COMPETE) d->binding_ns = now;
-        if (!over || outage || d->probe != CC_PROBE_IDLE) d->over_since_ns = 0;
+        /* only a backlogged sender builds a queue: the time over B counts
+         * while data waits to be sent */
+        if (!over || outage || d->probe != CC_PROBE_IDLE || s->is_app_limited) d->over_since_ns = 0;
         else if (d->over_since_ns == 0) d->over_since_ns = now;
         bool sustained = d->over_since_ns != 0 &&
                          cc_sat_sub(now, d->over_since_ns) >= umax(bound * 100000, STARTUP_EXIT_MIN_NS);
-        if (sustained && cc_startup_active(s) && !outage) cc_end_startup_at_delivery(s, now);
+        if (sustained && cc_startup_active(s) && !outage && s->growth.backlogged) cc_end_startup_at_delivery(s, now);
     }
     bool compete = s->delay.regime == CC_COMPETE;
     uint64_t flight_rtt = has_bound && !compete ? umin(rtt, bound) : rtt;

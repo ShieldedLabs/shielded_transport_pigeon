@@ -2308,10 +2308,24 @@ selects the regime (frozen parameters, `delay_response`):
   below. On the return to SOLO the rate curve resumes as if cut to the
   current rate (anchor = rate / 0.8), and the probe interval is 8 s.
 - **Startup exit.** Startup also ends, without a congestion event, once the
-  smoothed RTT has stayed above B for max(B, 100 ms) with no probe running
-  and no outage. The anchor is 1.25 × the measured delivery rate (the
-  delivery-backed ceiling divided by its allowance of 4), at most the startup
-  rate reached; delivery evidence restarts from that anchor.
+  smoothed RTT has stayed above B for max(B, 100 ms) while the sender was
+  **backlogged** (not application-limited: data waiting to be sent), with no
+  probe running and no outage, **and** the last closed fresh delivery window
+  was backlogged. A send pass that finds the sender application-limited
+  restarts the max(B, 100 ms) timer. A delivery window is backlogged when no
+  part of it was application-limited, not data-active, or in an outage (the
+  same marking as the PQ risk ratchet's limited windows); the flag is set or
+  cleared each time a fresh window closes and is cleared when delivery
+  evidence restarts (startup seed, startup end). Without a backlogged window
+  the exit waits: an RTT seen by an idle or application-limited sender
+  measures someone else's queue (the reverse direction's, on an echo), and
+  its delivery evidence measures what the application offered, not the path.
+  The anchor is 1.25 × the measured delivery rate (the delivery-backed
+  ceiling divided by its allowance of 4), at most the startup rate reached;
+  delivery evidence restarts from that anchor. Any startup exit without a
+  congestion event (this one, or COMPETE entry) with no backlogged window
+  anchors at the startup rate reached: an exit MUST NOT anchor on
+  non-backlogged evidence.
 - **Repair.** After startup, while a SOLO send pass found the smoothed RTT
   above B within the last 1 s + 2 RTT and the last accepted loss event is at
   least 32 RTT old, the bound and not the rate is what holds the sender: the
@@ -2635,11 +2649,14 @@ literals.
   to one usage window while one that never queues data speeds up.
 - Accepted loss/CE backs off one **active R0** before handing off to the
   existing normal controller and its actual-rate bound. **Only while startup is
-  active**, an accepted loss or CE event additionally bounds the discovered rate
-  anchor by `max(fresh_delivery_ceiling, shadow_delivery_ceiling)` before applying
-  the normal controller's beta. Test startup state before the event exits it:
-  the startup-exit cut MUST receive this bound. Retained last-delivery credit
-  cannot override it. Once startup has exited, loss/CE uses the unchanged normal
+  active** and the last closed fresh delivery window was backlogged (see
+  "Startup exit"), an accepted loss or CE event additionally bounds the
+  discovered rate anchor by `max(fresh_delivery_ceiling, shadow_delivery_ceiling)`
+  before applying the normal controller's beta. Test startup state before the
+  event exits it: the startup-exit cut MUST receive this bound when the window
+  was backlogged, and MUST NOT when it was not (a ceiling from idle windows
+  would anchor the exit at the idle traffic's rate). Retained last-delivery
+  credit cannot override it. Once startup has exited, loss/CE uses the unchanged normal
   cut (including its 0.8 beta), with no delivery-evidence clamp; low evidence from
   an idle or app-limited sender must not further reduce that ordinary-mode cut.
   The loss anchor cap above is the one exception: a sender that stayed

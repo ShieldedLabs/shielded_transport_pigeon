@@ -55,7 +55,7 @@ static void assoc_free(stp_assoc *a)
 {
     stp_tx_free(a, false);
     stp_rx_free(a);
-    free(a->sent);
+    stp_sent_free(a);
     if (a->udp) cx_udp_close(a->udp);
     cx_noise_hs_wipe(&a->hs);
     stp_pq_cli_free(a);
@@ -121,13 +121,13 @@ static cx_err assoc_start(stp_link *l, cx_ns now, bool cand)
     if (!a) return CX_E_NOMEM;
     a->link = l;
     a->s = s;
-    a->sent = calloc(STP_SENT_RING, sizeof *a->sent);
+    a->sent = calloc(STP_SENT_PAGES, sizeof *a->sent);
     if (!a->sent) { free(a); return CX_E_NOMEM; }
     stp_ack_init(a);
     if (!s->use_pipe && !br) {
         cx_err e = cx_udp_open(&l->ep.host, l->ep.port, &a->udp);
         if (e != CX_OK) {
-            free(a->sent);
+            stp_sent_free(a);
             free(a);
             return e;
         }
@@ -172,7 +172,7 @@ stp_assoc *stp_assoc_successor(stp_assoc *old)
     if (!a) return NULL;
     a->link = l;
     a->s = l->s;
-    a->sent = calloc(STP_SENT_RING, sizeof *a->sent);
+    a->sent = calloc(STP_SENT_PAGES, sizeof *a->sent);
     if (!a->sent) { free(a); return NULL; }
     stp_ack_init(a);
     if (stp_rx_init(a) != CX_OK || stp_tx_init(a) != CX_OK) {

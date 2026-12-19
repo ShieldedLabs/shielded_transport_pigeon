@@ -25,8 +25,8 @@ static const tx_pkt *seq_rec(void *owner, uint64_t seq)
 {
     stp_assoc *a = owner;
     if (!a->txs) return NULL;
-    const tx_pkt *p = &a->txs->ring[seq % STP_SENT_RING];
-    return p->nonce == seq && p->kind == TX_P_APP ? p : NULL;
+    const tx_pkt *p = tx_peek(a->txs, seq);
+    return p && p->nonce == seq && p->kind == TX_P_APP ? p : NULL;
 }
 
 bool cc_seq_waiting(void *owner, uint64_t seq)
@@ -37,6 +37,9 @@ bool cc_seq_waiting(void *owner, uint64_t seq)
 
 bool cc_seq_declared_lost(void *owner, uint64_t seq)
 {
+    /* a released record page (stp_sent_trim) no longer tells: count it
+     * lost, so a loss undo never rests on a forgotten packet */
+    if (seq < ((stp_assoc *)owner)->sent_trim) return true;
     const tx_pkt *p = seq_rec(owner, seq);
     return p && p->lost && !p->done;
 }
@@ -240,7 +243,7 @@ void tx_cc_sent(stp_assoc *a, const tx_pkt *p, cx_ns now)
     c->pw_sent_pkts++;
     c->pw_sent_bytes += p->size;
     if (c->gate && c->gate->has_budget) {
-        cc_gate_take(c->gate, true, cc_network_charge(c->s.current_tu), &c->took);
+        cc_gate_take(c->gate, true, cc_network_charge(p->size), &c->took);   /* its actual length */
         c->s.gate.probe_yielded |= c->s.gate.probe_deferred;
     }
     c->own_bytes += p->size;
@@ -389,6 +392,7 @@ void tx_cc_ack_done(stp_assoc *a, cx_ns rtt, bool ce, uint64_t sample, uint64_t 
     if (s->growth.sample_span_ns) { /* PQ risk anchor ratchet (PROTOCOL.md, "Design loss and risk") */
         bool limited = !t->risk.window_clean;
         t->risk.window_clean = true;
+        s->growth.backlogged = !limited;
         note_risk_limited(t, active);
         fec_risk_delivery(&t->risk, s->growth.sample_rate_upps, s->growth.sample_span_ns, limited, n);
     }
@@ -457,21 +461,42 @@ void tx_cc_outage(stp_assoc *a, bool outage, cx_ns now)
     c->outage = outage;
     s->in_outage = outage;
     if (outage) {
+        /* Rust enter_outage + OutageState::enter */
+        uint64_t r = s->cc_rate_upps ? s->cc_rate_upps : 1;
         c->outage_since = now;
+        s->startup.pacing.startup_packets = 0;
         c->pre_anchor = s->event_rate_upps;
-        c->resume_rate = c->rate ? c->rate : 1;
+        c->resume_rate = r < CC_SHIP.initial_rate_upps ? r : CC_SHIP.initial_rate_upps;
         c->pre_startup_done = !cc_startup_active(s);
-        s->cc_rate_upps = 0;     /* Rust enter-outage stp.rs ~11973 */
+        s->ecn_congestion_received = false;
+        s->loss_count_in_window = 0;
+        s->cc_rate_upps = 0;
         return;
     }
-    /* Rust leave-outage: resume at the pre-outage anchor */
-    uint64_t quiet = n - (uint64_t)c->outage_since;
-    s->event_rate_upps = c->pre_anchor ? c->pre_anchor : c->resume_rate;
+    /* Rust resume_outage: a short outage (at most 1 s, after startup)
+     * resumes at the pre-outage anchor, a longer one restarts from the
+     * retained resume rate. Startup never re-arms. Packets sent before the
+     * resumption are outage loss, not congestion. */
+    uint64_t paused = cc_sat_sub(n, (uint64_t)c->outage_since);
+    bool short_ = paused <= 1000000000ull && c->pre_startup_done;
+    uint64_t r = cc_local_rate_limit(short_ ? c->pre_anchor : c->resume_rate, c->max_pps);
+    s->event_rate_upps = r ? r : 1;
+    s->ignore_loss_before_seq = a->next_ctr[STP_DATA];
+    s->startup.ack_ns = n;
+    cc_pacing_reset(&s->startup.pacing, n);
     s->event_time_ns = n;
     cc_reset_local_guard(s, n);
-    cc_growth_resume_after_quiet(&s->growth, n, quiet, (uint64_t)s->rtt_mean * 100000ull);
+    memset(&s->growth, 0, sizeof s->growth);
+    cc_growth_init(&s->growth, n, s->event_rate_upps);
+    s->startup_done = true;
+    memset(s->rtt_arrival, 0, sizeof s->rtt_arrival);
+    s->ack_pace_estimate = 0;
+    a->last_data_send = now;
+    s->loss_count_in_window = 0;
+    s->loss_window_start_ns = n;
+    s->app_limit_time_offset = 0;
     cc_delay_resume_outage(&s->delay, n);
-    cc_pacing_reset(&s->startup.pacing, n);
+    a->txs->pm.fails = 0;
 }
 
 void tx_cc_tu_change(stp_assoc *a, uint16_t old_tu, uint16_t new_tu, cx_ns now)
