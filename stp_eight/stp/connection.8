@@ -9,6 +9,7 @@ using #import _ "connection_cc"
 using #import _ "cc_delay"
 using #import _ "cc_rate_cap"
 using #import _ "pool_window"
+using #import _ "fec/risk"
 using #import _ "receive/receiver"
 using #import _ "send/queue"
 using #import _ "send/framing"
@@ -548,6 +549,12 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             stp_target_risk_congestion(*(((c).primary).risk), *(((c).primary).cfg), now, (r).risk_anchor, (r).risk_rtt_ns, (((c).cc).scratch_policy).event_guard_rtts, (((c).cc).scratch_policy).recovery_rtts, (r).risk_queue)
             i += (1).(uint64)
         }
+    }
+    // Any accepted congestion event resets the risk anchor ratchet to the new anchor
+    // (Rust push_accepted_cc_event).
+    for var i uint64 = (0).(uint64); (i < (r).event_count) {
+        stp_target_risk_event(*(((c).primary).risk), *(((c).primary).cfg), now, ((c).cc).event_rate_upps)
+        i += (1).(uint64)
     }
     if ((((r).recovery_proof != 0) && (((c).cc).current_tu > STP_RECOVERY_SMALL)) && (stp_recovery_ready(*(((c).cc).recovery), observed, ((c).cc).current_tu) != 0)) {
         stp_connection_cc_downshift(*((c).cc), observed, ((c).primary).duplicate_pending, pending_data)
@@ -1222,7 +1229,16 @@ func stp_connection_input_plain(c *Stp_Connection, plain [*]uint8, len uint64, n
         var result *Stp_CC_Result = ((_local_7).data).(*Stp_CC_Result)
         var acked bool = stp_connection_cc_ack(*((c).cc), a, now, (ce).(uint64), result)
         // Ack capacity: the bucket clock stops once this ACK resolved the last data in flight.
-        stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, stp_connection_data_active(c))
+        var active bool = stp_connection_data_active(c)
+        stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, active)
+        stp_connection_risk_sync(c)
+        stp_connection_cc_note_risk_limited(*((c).cc), active)
+        if ((result).has_delivery != 0) {
+            // Risk anchor ratchet and app evidence (PROTOCOL.md "Design loss and risk").
+            var limited bool = (((c).cc).risk_window_limited != 0)
+            ((c).cc).risk_window_limited = (0).(uint64)
+            stp_target_risk_delivery(*(((c).primary).risk), *(((c).primary).cfg), now, (result).delivery_rate, (result).delivery_span_ns, limited)
+        }
         // Rust startup_sample (stp.rs:5498) resets the byte pacer at the ACK's
         // clock: startup_packets=0, credit=0, last=now (debt survives). The next
         // service, its local-service exclusion and any repeated service at this
@@ -1650,6 +1666,13 @@ func stp_connection_pool_data_active(c *Stp_Connection) bool {
 // Data-active for the ack-capacity bucket clock (Rust data_active; Brevis
 // stp_connection_data_active): data unsent, or a DATA packet (kind 3 or 5) not yet
 // resolved. ACK-only, keep-alive and probe packets alone do not count.
+// A TU change the controller made: rescale the target risk rates (Rust risk_rescale).
+func stp_connection_risk_sync(c *Stp_Connection) void {
+    if (((c).cc).risk_rescale_pending != 0) {
+        ((c).cc).risk_rescale_pending = (0).(uint64)
+        stp_target_risk_rescale(*(((c).primary).risk), ((c).cc).risk_rescale_old, ((c).cc).risk_rescale_new)
+    }
+}
 func stp_connection_data_active(c *Stp_Connection) bool {
     return (stp_connection_has_data(c) != 0) || (((c).cc).tail < (c).idle_probe_app_frontier)
 }
@@ -1845,7 +1868,9 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
         (c).stats_pacing_active = false
     }
     (c).service_now = now
-    stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, stp_connection_data_active(c))
+    var service_active bool = stp_connection_data_active(c)
+    stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, service_active)
+    stp_connection_cc_note_risk_limited(*((c).cc), service_active)
     (c).last_could_send_ns = now
     (c).pacing_granted = (0).(uint64)
     (c).pacing_remaining = (0).(uint64)
@@ -1980,11 +2005,27 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
         rtt = (((c).cc).rtt_mean * (100000).(uint64))
     }
     // A delay bound that holds the flight without loss events makes loss risk a non-issue.
-    var risk_rate uint64 = stp_connection_pool_plan(c, rate)
-    if stp_connection_cc_delay_quiets_risk(*((c).cc), now) {
-        risk_rate = (0).(uint64)
+    // Headroom the sender never uses is not probing; the risk ratio reads the rate it actually
+    // sends at. Backlogged: the measured send rate. Not backlogged: the recent send rate here,
+    // plus each new root's own packets at its admission (root_send_rate). Both handshakes.
+    var risk_rate uint64 = (0).(uint64)
+    var has_app bool = false
+    var app_allowed uint64 = (0).(uint64)
+    var app_tail [17]float64
+    if !stp_connection_cc_delay_quiets_risk(*((c).cc), now) {
+        var plan_rate uint64 = stp_connection_pool_plan(c, rate)
+        var has_sent bool = false
+        var sent_rate uint64 = stp_risk_send_rate(*(((c).cc).risk_send), now, *has_sent)
+        if has_sent {
+            risk_rate = stp_math_min(plan_rate, sent_rate)
+        } else {
+            risk_rate = stp_math_min(stp_risk_send_recent(*(((c).cc).risk_send), now), plan_rate)
+            has_app = true
+            app_allowed = plan_rate
+            stp_risk_send_tail(*(((c).cc).risk_send), now, app_tail.data)
+        }
     }
-    stp_target_risk_rate(*(((c).primary).risk), *(((c).primary).cfg), now, risk_rate, ((c).cc).event_rate_upps, mode, rtt)
+    stp_target_risk_rate(*(((c).primary).risk), *(((c).primary).cfg), now, risk_rate, ((c).cc).event_rate_upps, mode, rtt, has_app, risk_rate, app_allowed, app_tail.data)
     // Old larger packets count at their maximum cost on a downshift (inside allowed_flight).
     (c).allowed_flight = stp_connection_cc_allowed_flight(*((c).cc), now, rate)
     (c).pacing_granted = stp_cc_byte_pacing_grant(rate, ((c).cc).current_tu, now, *((c).network_pacing_ns), *((c).network_credit), *((c).network_debt), (((((c).cc).app_limited != 0) || ((hold).gated && (hold).refused))).(uint64), ((((c).network_seed == 0) && (((c).cc).startup_rtt_ns != 0))).(uint64))
@@ -2389,6 +2430,7 @@ func stp_connection_tx_commit(c *Stp_Connection, now uint64, status sint64) void
             stp_connection_close(c, now, (5).(uint64))
             return
         }
+        stp_connection_risk_sync(c)
         if (kind == 3) {
             stp_send_multi_committed(*((c).send), seq, now)
         } else {

@@ -7,7 +7,7 @@
     "version": "11.0.0",
     "note": "parity state in PARITY.md"
   },
-  "source_root": "/home/sam/dev/lingua_brevis/cōdex",
+  "source_root": "lingua_brevis cōdex (Brevis port; see ../stp_brevis)",
   "brevis_head": "0a0579d3bec6b8797e5c1b61268ad4b77e97d501",
   "rust_reference": "fc4d161c1123190860c39ca8a218e9a2d59f9d10",
   "rust_reference_v7": "87a502342a4a38e684c5928689b48d99ccf74f80",

@@ -1,5 +1,28 @@
 # stp_eight parity with stp_rust
 
+## Parity table
+
+Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
+
+| Rule | Rust | Eight | Test |
+|---|---|---|---|
+| Design loss: p = clamp(max(p_rate, p_queue), 1% floor, 15% cap) | fec.rs:3075-3110 (PHI_PQ, P_FLOOR_PQ, pq_p) | fec/target.8:153 stp_target_design_p, fec/risk.8:14-16 | risk_test |
+| Design admission (p_base floor, risk of p, p_eff) | fec.rs:3112 pq_admission | fec/target.8:164 | risk_test |
+| Duplication at design p >= 10% (stepped latch) | fec.rs:3079 PQ_DUP_P, :2494 step_hit | fec/target.8:222 | risk_test |
+| No background (RAND) estimator under design loss | fec.rs:2136 | fec/target.8 stp_target_rand_background | - |
+| Tail plans at current design p | fec.rs:2724 tail_from | fec/target.8:564 | - |
+| Root admission with root packets; not backlogged: root_send_rate + app slack | fec.rs:2560-2600, :2427 root_send_rate | fec/target.8 stp_target_risk_admission, fec/risk.8:190 | risk_test |
+| Per-segment risk re-check (IK, later segments) | stp.rs:5009 | send/planner.8:119 | interop |
+| Root packets: segmented ceil(len/payload), unsegmented ceil(k*total/len) | stp.rs:4966, :5399 | send/planner.8:94, :114 | - |
+| AppEvidence (W-window mean, per N_SUSTAIN SRTT period) | fec.rs:1776 | fec/risk.8:86 | risk_test |
+| RiskRatchet (clean run, N_QUIET, lowest sample) | fec.rs:1866 | fec/risk.8:148 | risk_test |
+| risk_delivery from the closed fresh delivery window | stp.rs:16535 acknowledged_samples, :13036 | connection_cc.8:1360, connection.8:1237 | interop |
+| note_risk_limited (app-limited, outage, not data-active) | stp.rs:8193, :13031, :14331 | connection_cc.8:721, connection.8:1237, service | - |
+| risk_event on every accepted congestion event | stp.rs:16420 | connection.8:553 | - |
+| risk_rescale on TU change | stp.rs:8339 | connection_cc.8 apply_tu, connection.8:1670 | - |
+| RiskSendRate meter (backlogged rate, recent, tail) | stp.rs:16333, :15918 | fec/risk.8:206-294, connection_cc.8:612 | risk_test |
+| Risk rate: backlogged min(rate, sent), else recent + AppSend | stp.rs:14725-14752 | connection.8:2008 | interop |
+
 ## Progress log
 
 - Import: the_browser origin/master 74e0abe `vendor/stp8` copied as `stp_eight/`
@@ -39,3 +62,50 @@
 - Eight sizes: wirehair/codec.8 7750, connection.8 2437, receive/receiver.8 2340,
   connection_cc.8 2149, endpoint.8 1804, send/queue.8 1160, send/policy.8 1063,
   fec/{adaptive,target,recovery,congestion}.8.
+- Parent: import merged to main a6ecd6b. Agent eight-wh3 (session 388, worktree
+  /root/dev/wt-stp-eight-wh3, branch eight-wh3) ports WHV3K001 to stp/wirehair3/*.8;
+  merge it when needed (disjoint files). New toolchain 2026.12.16.d: parent will send path.
+- ik-risk guide: C diff saved /tmp/c_ikrisk.diff (lb c8a4c819f, 820 lines). Eight
+  map: risk state fec/target.8 (Stp_Target_Risk_State, stp_target_risk_rate :166,
+  raw_risk :133, decision_risk :218, risk_admission :237, duplicate_now :250,
+  tail_plan :477); planner send/planner.8 (admit_target :73, target_refresh :122);
+  connection_cc.8 risk_note :695, delay_quiets_risk :2046.
+- ik-risk mapping notes: Rust stp.rs ensure_budget_root :4899 (root_packets), start_fec_group
+  :4946 (root_packets = ceil(k*total/len) :4966; per-segment re-admission :5010 when !pq &&
+  restart none && offset>0), segmenting start :5399 (root admit with ceil(len/payload)).
+  Rust risk model fec.rs: AppEvidence :1776, RiskRatchet :1866, risk_anchor :2034,
+  root_send_rate :2427, raw_risk :2445, update_latch :2475, step_hit :2494, P_FLOOR_PQ
+  :3077, PQ_DUP_P :3079, pq_p :3090, pq_admission :3112. C current: lb-stp-cap15
+  core/stp/fec_plan.c :789-1210 (evidence, ratchet, root_send_rate, admission).
+  Eight: admission at new root in send/planner.8 stp_send_admit_target :84-95.
+- C risk extract: /tmp/c_risk.c (fec_plan.c 780-1220), /tmp/c_risk.h (structs+consts)
+- Plan for ik-risk: new file stp/fec/risk.8 = translation of /tmp/c_risk.c (C structs in
+  lb-stp-cap15 core/stp/stp_fec.h :74-152: fec_risk_config, consts PHI 0.15, floor 0.01,
+  dup 0.10, N_SUSTAIN 20, N_QUIET 50, RATCHET_SAMPLES 32, SLOW 0.5, APP_ROOT_SLACK 48,
+  SEND_HIST 260; fec_app_evidence, fec_ratchet, fec_risk_send, fec_risk). Then wire into
+  Eight's Stp_Target_Risk_State users (connection.8 :548, :1246, :1987; planner.8).
+- C call sites for risk (lb-stp-cap15 core/stp): cc.c :53 risk_event on congestion,
+  :60 note_risk_limited (!data_active||app_limited||outage -> window_clean=false),
+  :196-213 risk rate: risk=min(rate,plan_upps); send_rate? min : app{allowed=risk,
+  recent=min(recent,risk), tail}; fec_risk_rate(risk, event_rate, mode, rtt, app);
+  :248 send meter sent(now, rtt, app_limited||outage) on every data packet;
+  :255 app-limited entry -> window_clean=false, send.limited=true;
+  :386-394 after growth samples: if sample_span: limited=!window_clean; window_clean=true;
+  note_risk_limited; fec_risk_delivery(sample_rate, span, limited); :482 rescale on TU.
+  cc_conn.c cc_growth_samples :186: span/rate of the closed fresh window
+  (rate = window_pkts*1e15/span, window = fresh.packets + fresh_n before ack).
+  Eight: fresh evidence closes at connection_cc.8 :1323-1326 (hook delivery there);
+  risk_rate call connection.8 :1987 (risk_rate = pool_plan(rate), 0 if delay quiets);
+  stp_connection_cc_sent connection_cc.8 :588.
+- ik-risk plan: (1) stp/fec/risk.8 translating /tmp/c_risk.c chunk by chunk;
+  (2) extend Stp_Target_Risk_State (fec/target.8) with design, evidence, ratchet, send
+  meter, app {allowed,recent,tail[17]}, window_clean, smoothed rtt; (3) admission takes
+  root_packets (design branch); (4) hooks: cc_sent -> send meter; fresh evidence close
+  connection_cc.8 :1326 -> delivery sample; risk_congestion -> risk_event; TU change ->
+  rescale; connection.8 :1987 -> app send/rate.
+- Eight syntax refs: fec/target.8 head (imports `#local using #import _ "math"`), struct
+  Stp_Target_Risk_State :34, Risk_Admission :39, shipped config :54. u128 helpers
+  pool_window.8 stp_pool_u128_mul/add/div (div truncates; saturate by hand: hi>=d).
+  C consts: CC_ACK_MAX_DELAY_NS 10 ms. risk.8 written from /tmp/c_risk.c 1-79 first.
+- ik-risk ported (commit below): risk.8 + target.8 design branch + CC/connection hooks.
+  Unit tests 17/17 (risk_test new), IK interop 100 B-10 MB both directions pass.

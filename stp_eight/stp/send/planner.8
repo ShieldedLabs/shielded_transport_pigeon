@@ -91,7 +91,9 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         (p).draw = stp_target_draw((p).ordinal)
         (p).source_symbols = (0).(uint64)
         (p).tail_applied = (0).(uint64)
-        stp_target_risk_admission(risk, cfg, (q).now, *((p).admission))
+        // A segmented root admits for all its packets (Rust: len.div_ceil(payload_len)); an
+        // unsegmented root re-admits below with its k.
+        stp_target_risk_admission(risk, cfg, (q).now, stp_math_div_ceil((s).len, payload), *((p).admission))
     }
     var width uint64 = stp_math_max((payload - (37).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64))
     var cap uint64 = (2097152).(uint64)
@@ -108,7 +110,17 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         width = stp_math_min((payload - (37).(uint64)), stp_math_max((len - (1).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64)))
     }
     var k uint64 = stp_math_div_ceil(len, width)
-    var status uint64 = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *((p).admission), (s).offset, len, (s).len, plan)
+    var admission Stp_Target_Risk_Admission = (p).admission
+    if (((s).offset == 0) && (len == (s).len) && ((p).source_symbols == 0)) {
+        // the unsegmented root: admitted with its k (Rust start_fec_group, ceil(k*total/len))
+        stp_target_risk_admission(risk, cfg, (q).now, k, *((p).admission))
+        admission = (p).admission
+    } else if (((s).offset > 0) && ((risk).design != 0)) {
+        // ik-risk: every later segment re-checks risk for its own unit (the root's admission
+        // stays); root packets ceil(k * total / len).
+        stp_target_risk_admission(risk, cfg, (q).now, stp_math_mul_div(k, (s).len, len, 1), *admission)
+    }
+    var status uint64 = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
     if (status != 0) {
         return ((10).(uint64) + status)
     }

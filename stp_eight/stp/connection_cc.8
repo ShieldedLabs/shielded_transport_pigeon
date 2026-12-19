@@ -5,6 +5,7 @@ using #import _ "fec/math"
 using #import _ "fec/recovery"
 using #import _ "cc_delay"
 using #import _ "cc_rate_cap"
+using #import _ "fec/risk"
 const STP_CC_CAPACITY = 262144
 const STP_LOCAL_SERVICE_WORK = 1
 const STP_LOCAL_SERVICE_DEADLINE = 2
@@ -48,6 +49,10 @@ type Stp_CC_Result struct {
     risk_anchor uint64
     risk_rtt_ns uint64
     risk_queue uint64
+    // The closed fresh delivery window as one delivery-rate sample (Rust acknowledged_samples).
+    has_delivery uint64
+    delivery_rate uint64
+    delivery_span_ns uint64
 }
 
 type Stp_CC_Evidence struct {
@@ -158,6 +163,12 @@ type Stp_Connection_CC struct {
     startup_ack_ns uint64
     flight_charge uint64
     app_limited uint64
+    // The current delivery window saw the sender limited (Rust risk_window_limited).
+    risk_window_limited uint64
+    // The data rate actually sent while backlogged (Rust risk_send).
+    risk_send Stp_Risk_Send
+    // A TU change the connection has yet to apply to the target risk state (risk_rescale).
+    risk_rescale_pending uint64; risk_rescale_old uint64; risk_rescale_new uint64
     app_limit_offset uint64
     app_limited_since_ns uint64
     max_pps uint64
@@ -222,6 +233,7 @@ type Stp_Connection_CC struct {
 
 func stp_connection_cc_result_init(r *Stp_CC_Result) void {
     (r).receipt_count = (0).(uint64)
+    (r).has_delivery = (0).(uint64)
     (r).finalized_count = (0).(uint64)
     (r).event_count = (0).(uint64)
     (r).valid = (0).(uint64)
@@ -336,6 +348,12 @@ func stp_connection_cc_init_ready(s *Stp_Connection_CC, now uint64, precleared b
     (s).flight_charge = (0).(uint64)
     (s).app_limited = (0).(uint64)
     (s).app_limit_offset = (0).(uint64)
+    (s).risk_window_limited = (0).(uint64)
+    (s).risk_rescale_pending = (0).(uint64)
+    if !precleared {
+        var risk_send Stp_Risk_Send
+        (s).risk_send = risk_send
+    }
     (s).max_pps = (0).(uint64)
     (s).have_max_pps = (0).(uint64)
     (s).loss_window_start_ns = (0).(uint64)
@@ -591,6 +609,12 @@ func stp_connection_cc_sent(s *Stp_Connection_CC, seq uint64, now uint64, bytes 
     }
     var bit uint64 = (seq % STP_CC_CAPACITY)
     ((s).pending)[(bit / (64).(uint64))] |= ((1).(uint64) << (bit % (64).(uint64)))
+    // Risk send meter (Rust commit_connected_send risk_send.sent).
+    var srtt uint64 = (0).(uint64)
+    if ((s).rtt_mean != 65535) {
+        srtt = ((s).rtt_mean * (100000).(uint64))
+    }
+    stp_risk_send_sent(*((s).risk_send), now, srtt, (((s).app_limited != 0) || ((s).in_outage != 0)))
     var head uint64 = (now / (0x400000).(uint64))
     if (head >= ((s).send_time_head + (1023).(uint64))) {
         for var i uint64 = (0).(uint64); (i < 1024) {
@@ -692,6 +716,13 @@ func stp_connection_cc_ack_valid(s *Stp_Connection_CC, a *Stp_Bitmap_Ack) bool {
     return stp_connection_cc_compete_event_Result{v0: rate, v1: true}
 }
 
+// note_risk_limited: the current delivery window is limited (application-limited, in an
+// outage, or not data-active): its sample does not count for the risk anchor ratchet.
+func stp_connection_cc_note_risk_limited(s *Stp_Connection_CC, data_active bool) void {
+    if (!data_active || ((s).app_limited != 0) || ((s).in_outage != 0)) {
+        (s).risk_window_limited = (1).(uint64)
+    }
+}
 #local func stp_connection_cc_risk_note(s *Stp_Connection_CC, r *Stp_CC_Result, queue uint64) void {
     var rtt uint64 = (0).(uint64)
     if ((s).rtt_mean != 65535) {
@@ -1321,10 +1352,18 @@ func stp_connection_cc_ack(s *Stp_Connection_CC, a *Stp_Bitmap_Ack, now uint64, 
     }
     stp_ack_capacity_acknowledged(*((s).ack_capacity), now, fresh_packets)
     var start uint64 = ((s).fresh).start_ns
+    var window uint64 = stp_math_add(((s).fresh).packets, fresh_packets)
     var floor uint64 = stp_connection_cc_rate_floor(s)
     var allowance uint64 = stp_connection_cc_evidence_allowance(s)
     if stp_connection_cc_evidence_ack(*((s).fresh), now, fresh_packets, fresh_latency, ((s).rtt_mean * (100000).(uint64)), floor, allowance) {
         (s).receipt_not_before_ns = start
+        // The closed fresh window as one delivery-rate sample: (rate, span).
+        var span uint64 = stp_math_sub(now, start)
+        if (span != 0) {
+            (r).has_delivery = (1).(uint64)
+            (r).delivery_rate = stp_cc_rate_mul_div(window, (1000000000000000).(uint64), span)
+            (r).delivery_span_ns = span
+        }
     }
     stp_connection_cc_evidence_ack(*((s).shadow), now, shadow_packets, shadow_latency, ((s).rtt_mean * (100000).(uint64)), floor, allowance)
     stp_connection_cc_startup_delivered(s, now, delivered_bytes)
@@ -1523,6 +1562,8 @@ func stp_connection_cc_app_limit(s *Stp_Connection_CC, now uint64, has_data uint
         (s).app_limit_offset = stp_math_sub(now, (s).event_time_ns)
         (s).app_limited_since_ns = now
         (s).app_limited = (1).(uint64)
+        (s).risk_window_limited = (1).(uint64)
+        ((s).risk_send).limited = (1).(uint64)
     } else if ((has_data != 0) && ((s).app_limited != 0)) {
         stp_connection_cc_resume_quiet(s, now, stp_math_sub(now, (s).app_limited_since_ns))
         (s).event_time_ns = stp_math_sub(now, (s).app_limit_offset)
@@ -1577,6 +1618,11 @@ func stp_connection_cc_apply_tu(s *Stp_Connection_CC, tu uint64, now uint64) voi
     }
     stp_delay_rescale(*((s).delay), old, charge)
     stp_ack_capacity_rescale(*((s).ack_capacity), old, charge)
+    if ((s).risk_rescale_pending == 0) {
+        (s).risk_rescale_pending = (1).(uint64)
+        (s).risk_rescale_old = old
+    }
+    (s).risk_rescale_new = charge
     (s).delivery_last_rate = stp_math_max(stp_cc_rate_mul_div((s).delivery_last_rate, old, charge), (1).(uint64))
     ((s).fresh).ceiling_upps = stp_math_max(stp_cc_rate_mul_div(((s).fresh).ceiling_upps, old, charge), (1).(uint64))
     ((s).shadow).ceiling_upps = stp_math_max(stp_cc_rate_mul_div(((s).shadow).ceiling_upps, old, charge), (1).(uint64))
