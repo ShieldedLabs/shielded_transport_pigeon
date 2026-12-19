@@ -73,7 +73,7 @@ func stp_context_config_default(c *Stp_Context_Config) void {
     (c).units = (1024).(uint64)
     (c).tags = (262144).(uint64) // = STP_CC_CAPACITY, Rust PACKETS_WAITING_ACK_CAPACITY; paged on demand
     (c).codec_bytes = (16777216).(uint64)
-    (c).ring_capacity = (64).(uint64)
+    (c).ring_capacity = (128).(uint64) // Rust RingConfig send 128 / receive 128 (lockfree.rs); control 32 there
     (c).message_slots = (16).(uint64)
     (c).codec_slots = (0).(uint64)
     (c).rx_slots = (1024).(uint64)
