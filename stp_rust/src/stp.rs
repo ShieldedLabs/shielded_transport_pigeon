@@ -1364,6 +1364,9 @@ pub struct UnreliableSendBuffer {
     fec_rtt_ns: u64,
     tu_unresolved: bool,
     startup_geometry_guard: bool,
+    /// The queue head waits for the startup trials (`pq_startup_geometry_hold`); while the guard is active it is
+    /// not unsent data, like a message held back by startup retention.
+    pq_geometry_held: bool,
     exposure: ExposureSnapshot,
     interleave_width: usize,
     interleave_parked: VecDeque<MessageSendContext>,
@@ -3270,6 +3273,7 @@ impl UnreliableSendBuffer {
             fec_rtt_ns: 0,
             tu_unresolved: false,
             startup_geometry_guard: false,
+            pq_geometry_held: false,
             exposure: ExposureSnapshot::default(),
             interleave_width: 1,
             interleave_parked: VecDeque::new(),
@@ -4425,6 +4429,7 @@ impl UnreliableSendBuffer {
         // until confirmations free room, so the connection counts as application-limited.
         if (!self.message_queue.is_empty() || self.segmented_send.is_some())
             && !self.startup_blocked()
+            && !(self.pq_geometry_held && self.startup_geometry_guard)
         {
             return true;
         }
@@ -5353,7 +5358,31 @@ impl UnreliableSendBuffer {
             topups: 0,
         })
     }
+    /// pqIK3 startup geometry hold (PROTOCOL.md "PQ FEC", "Startup geometry hold"): while the startup geometry
+    /// guard is active, a message whose first unit would have K > 8 at the current S does not start. A PQ unit
+    /// keeps its S for its whole life (up to 32 MiB), so one cut at the 448-byte startup TU would send the whole
+    /// message as two-piece S = 768 trains. The guard ends on the startup trials' own outcomes and deadlines
+    /// (`Recovery::upward_finished`, `refresh_startup`, `startup_cancel`), which bounds the wait; the message then
+    /// starts at the TU in force. Smaller messages, and IK, are never held.
+    fn pq_startup_geometry_hold(&self, len: usize, payload_len: usize) -> bool {
+        if !self.pq || !self.startup_geometry_guard || self.fec_adaptive.is_none() {
+            return false;
+        }
+        let unit = len.min(crate::fec_pq::UNIT_CAP);
+        let header = if len > crate::fec_pq::UNIT_CAP {
+            STP_PQ_SEGMENT_FEC_HEADER_SIZE
+        } else {
+            STP_PQ_FEC_HEADER_SIZE
+        };
+        pq_symbol_bytes(unit, payload_len, header).is_some_and(|s| unit.div_ceil(s) > 8)
+    }
     fn start_message(&mut self, msg: Vec<u8>, payload_len: usize) -> bool {
+        if self.pq_startup_geometry_hold(msg.len(), payload_len) {
+            self.pq_geometry_held = true;
+            self.message_queue.push_front((self.current_dscp, msg));
+            return false;
+        }
+        self.pq_geometry_held = false;
         self.package_lease = None;
         // Startup retention: a message sent as one whole frame or as one FEC unit is admitted
         // before it takes a message identity; a segmented one is admitted unit by unit.
@@ -6374,6 +6403,7 @@ impl SendQueues {
     fn set_startup_geometry_guard(&mut self, active: bool) {
         for q in &mut self.queues {
             q.startup_geometry_guard = active;
+            q.pq_geometry_held &= active;
         }
     }
     fn exposure_snapshot(&self, rate_upps: u64, rtt_mean: u16) -> ExposureSnapshot {
