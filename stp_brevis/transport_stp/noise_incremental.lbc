@@ -1,0 +1,210 @@
+// Fixed-profile incremental Noise IK. Single owner, no allocation/entropy/threads.
+// begin inputs MUST NOT overlap work; notably begin_finish(w,w.noise,...) is
+// INVALID: copy completed initiate.noise to separate persistent storage first.
+// All bytes are copied before return; no borrowed pointer is retained.
+// begin replaces/cancels old work. step(0) is inert.
+// status 0 idle,1 running,2 complete,3 failed. mode 1 initiate,2 respond,3 finish.
+// Copy noise/output/result before cancel. Initiate's completed noise retains the
+// private keys until finish or cancellation; all other terminal paths erase them.
+// Finish never modifies its source, INCLUDING failure: failure_kind=1 permits
+// retry; =2 is authenticated unsupported choice, so caller MUST call
+// stp_noise_abort(source) (legacy finish does so). Cancel does not erase source.
+// public32 MUST be X25519(secret32, 9); callers pass the cached identity key.
+// A quantum is one X25519 field op (<=100 limb products), one HMAC <=4 BLAKE2b
+// compressions, one hash <=3 compressions, AEAD <=257 bytes (5 data blocks,
+// one Poly key block, <=24 Poly blocks), or a fixed setup/finalization phase.
+// Child setup: full child clear, 32-byte scalar copy and 255-bit decode.
+// Child finalization: canonical encode, ~1.9 KiB field-scratch
+// wipe, 32-byte copy and full child clear. Rejection may additionally erase
+// Noise/result/output/KDF/plain scratch in that SAME quantum. Aggregate explicit
+// metadata copy/wipe is <=3*sizeof(work) bytes per quantum; no attacker length
+// enters these phases. begin/cancel have separate <=3*sizeof(work) byte bounds.
+#invocā "noise.lbc"
+#invocā "wire.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits;
+#invocā "../fulcra/x25519.lbc"
+#invocā "../fulcra/x25519_incremental.lbc"
+#invocā "../fulcra/blake2b.lbc"
+#invocā "../fulcra/chacha20_poly1305.lbc"
+#vulgā Stp_Noise; #vulgā Stp_Noise_Result; #vulgā Stp_X25519_Work;
+#vulgā plexus Stp_Noise_Work {
+ Stp_Noise noise; Stp_Noise_Result result; Stp_X25519_Work x;
+ [359]n8 input; [359]n8 output; [257]n8 plain;
+ [32]n8 dh; [64]n8 temp; [64]n8 first; [64]n8 second; [65]n8 buf;
+ n64 status; n64 mode; n64 phase; n64 output_len; n64 failure_kind;
+ n64 x_target; n64 hkdf; n64 split; n64 chosen;
+ n64 last_quanta; n64 max_quanta; n64 total_quanta;
+}
+#vulgā prōcēdūra stp_noise_work_cancel(@Stp_Noise_Work w;) { stp_noise_wipe((@n8)w,quot_octētī(Stp_Noise_Work),); }
+prōcēdūra stp_ni_erase(@Stp_Noise_Work w;) {
+ stp_noise_wipe((@n8)w.x,quot_octētī(Stp_X25519_Work),);
+ stp_noise_wipe((@n8)w.noise.secret,32,); stp_noise_wipe((@n8)w.noise.ephemeral,32,);
+ stp_noise_wipe((@n8)w.noise.key,32,); stp_noise_wipe((@n8)w.noise.ck,64,);
+ stp_noise_wipe((@n8)w.dh,32,); stp_noise_wipe((@n8)w.temp,64,); stp_noise_wipe((@n8)w.first,64,);
+ stp_noise_wipe((@n8)w.second,64,); stp_noise_wipe((@n8)w.buf,65,); stp_noise_wipe((@n8)w.plain,257,);
+ w.x_target% = 0; w.hkdf% = 0; w.split% = 0;
+}
+prōcēdūra stp_ni_fail(@Stp_Noise_Work w; n64 kind;) {
+ stp_ni_erase(w,); stp_noise_wipe((@n8)w.result,quot_octētī(Stp_Noise_Result),);
+ stp_noise_wipe((@n8)w.output,359,); w.output_len% = 0; w.noise.stage% = 0; w.failure_kind% = kind; w.status% = 3;
+}
+#vulgā prōcēdūra stp_noise_work_begin_initiate_applications(@Stp_Noise_Work w; @n8 secret32; @n8 public32; @n8 ephemeral32; @n8 responder32; @Stp_Applications applications;) {
+ stp_noise_work_cancel(w,);
+ sī stp_applications_valid(applications,)==0 || applications.count%>STP_OFFER_SLOTS { stp_ni_fail(w,1,); #refer; } stp_applications_copy(w.noise.applications,applications,); // IK offer: 32 slots, no truncation
+ stp_copy((@n8)w.noise.secret,secret32,32,); stp_copy((@n8)w.noise.public_key,public32,32,);
+ stp_copy((@n8)w.noise.ephemeral,ephemeral32,32,); stp_copy((@n8)w.noise.remote,responder32,32,);
+ w.mode% = 1; w.status% = 1;
+}
+#vulgā prōcēdūra stp_noise_work_begin_respond_applications(@Stp_Noise_Work w; @n8 secret32; @n8 public32; @n8 ephemeral32; @n8 input; n64 len; @Stp_Applications applications;) {
+ stp_noise_work_cancel(w,); w.mode% = 2;
+ sī stp_applications_valid(applications,)==0 { stp_ni_fail(w,1,); #refer; } stp_applications_copy(w.noise.applications,applications,);
+ sī len != 359 { stp_ni_fail(w,1,); #refer; }
+ sī stp_load_le(input,6,) != STP_MAGIC1_NOISE { stp_ni_fail(w,1,); #refer; }
+ stp_copy((@n8)w.input,input,359,); stp_copy((@n8)w.noise.secret,secret32,32,); stp_copy((@n8)w.noise.public_key,public32,32,);
+ stp_copy((@n8)w.noise.ephemeral,ephemeral32,32,); w.status% = 1;
+}
+#vulgā prōcēdūra stp_noise_work_begin_finish(@Stp_Noise_Work w; @Stp_Noise source; @n8 input; n64 len;) {
+ stp_noise_work_cancel(w,); w.mode% = 3;
+ sī source.stage% != 1 || len != 62 { stp_ni_fail(w,1,); #refer; }
+ sī stp_load_le(input,6,) != (0xffff_ffff_0000 | stp_prefix((@n8)source.remote,)) { stp_ni_fail(w,1,); #refer; }
+ memoriam_mōvē<Stp_Noise,>([]Stp_Noise.{.i=w.noise;.m=1;},[]Stp_Noise.{.i=source;.m=1;},); stp_copy((@n8)w.input,input,62,); w.status% = 1;
+}
+prōcēdūra stp_ni_hash(@Stp_Noise_Work w; @n8 input; n64 len;) {
+ []n8 joined = campō_adlocā<n8,>(337,);
+ stp_copy(joined.i,(@n8)w.noise.h,64,); stp_copy(joined.i+(@n8)64,input,len,);
+ stp_blake2b(joined.i,64+len,(@n8)w.noise.h,); stp_noise_wipe(joined.i,337,);
+}
+prōcēdūra stp_ni_init(@Stp_Noise_Work w;) {
+ []n8 name = u"Noise_IK_25519_ChaChaPoly_BLAKE2b";
+ stp_noise_wipe((@n8)w.noise.h,64,); stp_copy((@n8)w.noise.h,name.i,name.m,);
+ stp_copy((@n8)w.noise.ck,(@n8)w.noise.h,64,); w.noise.nonce% = 0; w.noise.stage% = 0;
+}
+prōcēdūra stp_ni_prologue(@Stp_Noise_Work w;) {
+ []n8 p = campō_adlocā<n8,>(6,); stp_store_le(p.i,6,STP_MAGIC1_NOISE,); stp_ni_hash(w,p.i,6,);
+}
+prōcēdūra stp_ni_dh(@Stp_Noise_Work w; @n8 secret; @n8 remote;) {
+ stp_x25519_work_begin(w.x,secret,remote,); w.x_target% = 3;
+}
+prōcēdūra stp_ni_hkdf(@Stp_Noise_Work w;) {
+ n64 op = w.hkdf%;
+ sī op == 1 {
+  n64 len = 32; sī w.split% { len = 0; }
+  stp_hmac_blake2b((@n8)w.noise.ck,64,(@n8)w.dh,len,(@n8)w.temp,);
+ } aliter sī op == 2 {
+  w.buf[0]% = 1; stp_hmac_blake2b((@n8)w.temp,64,(@n8)w.buf,1,(@n8)w.first,);
+ } aliter sī op == 3 {
+  stp_copy((@n8)w.buf,(@n8)w.first,64,); w.buf[64]% = 2;
+  stp_hmac_blake2b((@n8)w.temp,64,(@n8)w.buf,65,(@n8)w.second,);
+ } nisī {
+  sī w.split% == 0 { stp_copy((@n8)w.noise.ck,(@n8)w.first,64,); stp_copy((@n8)w.noise.key,(@n8)w.second,32,); w.noise.nonce% = 0; }
+  stp_noise_wipe((@n8)w.dh,32,); stp_noise_wipe((@n8)w.temp,64,); stp_noise_wipe((@n8)w.buf,65,);
+  sī w.split% == 0 { stp_noise_wipe((@n8)w.first,64,); stp_noise_wipe((@n8)w.second,64,); }
+  w.hkdf% = 0; #refer;
+ }
+ w.hkdf% += 1;
+}
+prōcēdūra stp_ni_encrypt(@Stp_Noise_Work w; @n8 input; n64 len; n64 offset;) {
+ []n8 nonce = campō_adlocā<n8,>(12,); stp_noise_nonce(w.noise.nonce%,nonce.i,);
+ chacha20_poly1305_encrypt((@n8)w.noise.key,nonce.i,(@n8)w.noise.h,64,input,len,(@n8)w.output+(@n8)offset,(@n8)w.output+(@n8)(offset+len),);
+ w.noise.nonce% += 1;
+}
+prōcēdūra stp_ni_decrypt(@Stp_Noise_Work w; n64 offset; n64 len; @n8 output; -> n1;) {
+ []n8 nonce = campō_adlocā<n8,>(12,); stp_noise_nonce(w.noise.nonce%,nonce.i,);
+ sī chacha20_poly1305_decrypt((@n8)w.noise.key,nonce.i,(@n8)w.noise.h,64,(@n8)w.input+(@n8)offset,len,output,(@n8)w.input+(@n8)(offset+len),) == 0 { stp_ni_fail(w,1,); #refer 0; }
+ w.noise.nonce% += 1; #refer 1;
+}
+prōcēdūra stp_ni_complete(@Stp_Noise_Work w;) {
+ stp_copy((@n8)w.result.handshake_hash,(@n8)w.noise.h,64,); stp_copy((@n8)w.result.remote,(@n8)w.noise.remote,32,);
+ w.result.magic2%=w.noise.magic2%; w.result.valid% = 1; w.noise.stage% = 3; stp_ni_erase(w,); w.status% = 2;
+}
+prōcēdūra stp_ni_initiate(@Stp_Noise_Work w;) {
+ n64 p = w.phase%;
+ sī p == 0 { stp_ni_init(w,); }
+ aliter sī p == 1 { stp_ni_prologue(w,); }
+ aliter sī p == 2 { stp_ni_hash(w,(@n8)w.noise.remote,32,); }
+ aliter sī p == 3 { } // static public key: supplied (cached) at begin
+ aliter sī p == 4 { stp_store_le((@n8)w.output,6,STP_MAGIC1_NOISE,); stp_x25519_work_public(w.x,(@n8)w.noise.ephemeral,); w.x_target% = 2; }
+ aliter sī p == 5 { stp_ni_hash(w,(@n8)w.output+(@n8)6,32,); }
+ aliter sī p == 6 { stp_ni_dh(w,(@n8)w.noise.ephemeral,(@n8)w.noise.remote,); }
+ aliter sī p == 7 { w.hkdf% = 1; }
+ aliter sī p == 8 { stp_ni_encrypt(w,(@n8)w.noise.public_key,32,38,); }
+ aliter sī p == 9 { stp_ni_hash(w,(@n8)w.output+(@n8)38,48,); }
+ aliter sī p == 10 { stp_ni_dh(w,(@n8)w.noise.secret,(@n8)w.noise.remote,); }
+ aliter sī p == 11 { w.hkdf% = 1; }
+ aliter sī p == 12 { stp_build_offer_applications((@n8)w.plain,w.noise.applications,); }
+ aliter sī p == 13 { stp_ni_encrypt(w,(@n8)w.plain,257,86,); stp_noise_wipe((@n8)w.plain,257,); }
+ aliter sī p == 14 { stp_ni_hash(w,(@n8)w.output+(@n8)86,273,); }
+ aliter sī p == 15 { w.noise.stage% = 1; w.output_len% = 359; w.status% = 2; }
+ w.phase% += 1;
+}
+prōcēdūra stp_ni_respond(@Stp_Noise_Work w;) {
+ n64 p = w.phase%;
+ sī p == 0 { } // static public key: supplied (cached) at begin
+ aliter sī p == 1 { stp_ni_init(w,); }
+ aliter sī p == 2 { stp_ni_prologue(w,); }
+ aliter sī p == 3 { stp_ni_hash(w,(@n8)w.noise.public_key,32,); }
+ aliter sī p == 4 { stp_copy((@n8)w.noise.remote_ephemeral,(@n8)w.input+(@n8)6,32,); stp_ni_hash(w,(@n8)w.noise.remote_ephemeral,32,); }
+ aliter sī p == 5 { stp_ni_dh(w,(@n8)w.noise.secret,(@n8)w.noise.remote_ephemeral,); }
+ aliter sī p == 6 { w.hkdf% = 1; }
+ aliter sī p == 7 { stp_ni_decrypt(w,38,32,(@n8)w.noise.remote,); }
+ aliter sī p == 8 { stp_ni_hash(w,(@n8)w.input+(@n8)38,48,); }
+ aliter sī p == 9 { stp_ni_dh(w,(@n8)w.noise.secret,(@n8)w.noise.remote,); }
+ aliter sī p == 10 { w.hkdf% = 1; }
+ aliter sī p == 11 { stp_ni_decrypt(w,86,257,(@n8)w.plain,); }
+ aliter sī p == 12 { stp_ni_hash(w,(@n8)w.input+(@n8)86,273,); }
+ aliter sī p == 13 { sī stp_negotiate_offer_applications((@n8)w.plain,257,w.noise.applications,w.chosen,) == 0 { stp_ni_fail(w,1,); #refer; } stp_noise_wipe((@n8)w.plain,257,); }
+ aliter sī p == 14 { stp_store_le((@n8)w.output,6,0xffff_ffff_0000 | stp_prefix((@n8)w.noise.public_key,),); stp_x25519_work_public(w.x,(@n8)w.noise.ephemeral,); w.x_target% = 2; }
+ aliter sī p == 15 { stp_ni_hash(w,(@n8)w.output+(@n8)6,32,); }
+ aliter sī p == 16 { stp_ni_dh(w,(@n8)w.noise.ephemeral,(@n8)w.noise.remote_ephemeral,); }
+ aliter sī p == 17 { w.hkdf% = 1; }
+ aliter sī p == 18 { stp_ni_dh(w,(@n8)w.noise.ephemeral,(@n8)w.noise.remote,); }
+ aliter sī p == 19 { w.hkdf% = 1; }
+ aliter sī p == 20 { w.noise.magic2%=w.chosen%; stp_store_le((@n8)w.plain,8,w.chosen%,); stp_ni_encrypt(w,(@n8)w.plain,8,38,); stp_noise_wipe((@n8)w.plain,8,); }
+ aliter sī p == 21 { stp_ni_hash(w,(@n8)w.output+(@n8)38,24,); }
+ aliter sī p == 22 { w.split% = 1; w.hkdf% = 1; }
+ aliter sī p == 23 { stp_noise_rekey((@n8)w.first,(@n8)w.result.incoming,); }
+ aliter sī p == 24 { stp_noise_rekey((@n8)w.second,(@n8)w.result.outgoing,); }
+ aliter sī p == 25 { w.output_len% = 62; stp_ni_complete(w,); }
+ w.phase% += 1;
+}
+prōcēdūra stp_ni_finish(@Stp_Noise_Work w;) {
+ n64 p = w.phase%;
+ sī p == 0 { stp_copy((@n8)w.noise.remote_ephemeral,(@n8)w.input+(@n8)6,32,); stp_ni_hash(w,(@n8)w.noise.remote_ephemeral,32,); }
+ aliter sī p == 1 { stp_ni_dh(w,(@n8)w.noise.ephemeral,(@n8)w.noise.remote_ephemeral,); }
+ aliter sī p == 2 { w.hkdf% = 1; }
+ aliter sī p == 3 { stp_ni_dh(w,(@n8)w.noise.secret,(@n8)w.noise.remote_ephemeral,); }
+ aliter sī p == 4 { w.hkdf% = 1; }
+ aliter sī p == 5 { stp_ni_decrypt(w,38,8,(@n8)w.plain,); }
+ aliter sī p == 6 { stp_ni_hash(w,(@n8)w.input+(@n8)38,24,); }
+ aliter sī p == 7 { n64 chosen=stp_load_le((@n8)w.plain,8,); sī stp_applications_contains(w.noise.applications,chosen,)==0 { stp_ni_fail(w,2,); #refer; } w.noise.magic2%=chosen; stp_noise_wipe((@n8)w.plain,8,); }
+ aliter sī p == 8 { w.split% = 1; w.hkdf% = 1; }
+ aliter sī p == 9 { stp_noise_rekey((@n8)w.first,(@n8)w.result.outgoing,); }
+ aliter sī p == 10 { stp_noise_rekey((@n8)w.second,(@n8)w.result.incoming,); }
+ aliter sī p == 11 { stp_ni_complete(w,); }
+ w.phase% += 1;
+}
+#vulgā prōcēdūra stp_noise_work_step(@Stp_Noise_Work w; n64 budget; -> n64;) {
+ n64 used = 0;
+ dum used < budget && w.status% == 1 {
+  sī w.x_target% {
+   // x25519 quanta count one each, as before; the loop's own +1 is the first.
+   n64 k = stp_x25519_work_step(w.x,budget - used,); sī k > 1 { used += k - 1; }
+   sī w.x.status% == 3 { stp_ni_fail(w,1,); }
+   aliter sī w.x.status% == 2 {
+    sī w.x_target% == 2 { stp_copy((@n8)w.output+(@n8)6,(@n8)w.x.output,32,); }
+    nisī { stp_copy((@n8)w.dh,(@n8)w.x.output,32,); }
+    stp_noise_wipe((@n8)w.x,quot_octētī(Stp_X25519_Work),); w.x_target% = 0;
+   }
+  } aliter sī w.hkdf% { stp_ni_hkdf(w,); }
+  aliter sī w.mode% == 1 { stp_ni_initiate(w,); }
+  aliter sī w.mode% == 2 { stp_ni_respond(w,); }
+  nisī { stp_ni_finish(w,); }
+  used += 1;
+ }
+ w.last_quanta% = used; sī used > w.max_quanta% { w.max_quanta% = used; } w.total_quanta% += used; #refer used;
+}
+
+#vulgā prōcēdūra stp_noise_work_begin_initiate(@Stp_Noise_Work w; @n8 secret32; @n8 ephemeral32; @n8 responder32;)
+{ @Stp_Applications a=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(a,); []n8 pub=campō_adlocā<n8,>(32,); stp_x25519_public(secret32,pub.i,); stp_noise_work_begin_initiate_applications(w,secret32,pub.i,ephemeral32,responder32,a,); }
+#vulgā prōcēdūra stp_noise_work_begin_respond(@Stp_Noise_Work w; @n8 secret32; @n8 ephemeral32; @n8 input; n64 len;)
+{ @Stp_Applications a=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(a,); []n8 pub=campō_adlocā<n8,>(32,); stp_x25519_public(secret32,pub.i,); stp_noise_work_begin_respond_applications(w,secret32,pub.i,ephemeral32,input,len,a,); }

@@ -1,0 +1,30 @@
+// Linux transport-specific endpoint orchestration. Protocol work is exclusively
+// connection.lbc; rings, syscalls, sockets and readiness use shared fulcra and local pump.
+#invocā "../endpoint.lbc"
+#invocā "../connection.lbc"
+#invocā "../association.lbc"
+#invocā "../wire.lbc"
+#invocā "../pump/ring.lbc"
+#invocā "../pump/port.lbc"
+#invocā "../pump/deadline.lbc"
+#invocā "../pump/linux_sockets.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
+#vulgā Stp_Endpoint; #vulgā Stp_Endpoint_Peer; #vulgā Stp_Endpoint_Key; #vulgā Stp_Endpoint_Address;
+#vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Listen; #vulgā Stp_Endpoint_Event; #vulgā Stp_Endpoint_Buffer; #vulgā Stp_Endpoint_Ledger; #vulgā Stp_Endpoint_Lane; #vulgā Stp_Send_Account;
+#vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake; #vulgā Stp_Deadline; #vulgā Stp_Udp_Packet;
+#invocā "../endpoint_owner.lbc"
+#vulgā stp_endpoint_restart_expire; #vulgā stp_endpoint_observe_sources; #vulgā stp_endpoint_restart_peer; #vulgā stp_endpoint_peer_event; #vulgā stp_endpoint_ready_update; #vulgā stp_endpoint_owner_start; #vulgā stp_endpoint_owner_stop; #vulgā stp_endpoint_owner_drain; #vulgā stp_endpoint_owner_waited;
+#vulgā stp_endpoint_replacement_service; #vulgā stp_endpoint_replacement_tx; #vulgā stp_endpoint_out_total_update;
+// Compatibility entrypoints retain Linux clock and kernel entropy policy.
+#vulgā prōcēdūra stp_linux_endpoint_entropy(@Stp_Endpoint e; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{ #refer stp_endpoint_owner_set_entropy(e,entropy,); }
+prōcēdūra endpoint_entropy(@Stp_Endpoint e; @n8 data; n64 len; -> n1;)
+{ #refer stp_endpoint_owner_entropy(e,data,len,stp_linux_random,); }
+prōcēdūra endpoint_connection(@Stp_Endpoint_Peer peer; -> @Stp_Connection;)
+{ #refer (@Stp_Connection)peer.connection%; }
+#vulgā prōcēdūra stp_endpoint_commands(@Stp_Endpoint e; @Stp_Deadline deadline; -> n64;)
+{ #refer stp_endpoint_owner_commands(e,deadline,stp_linux_now,stp_linux_random,); }
+#invocā "../endpoint_input.lbc"
+#vulgā prōcēdūra stp_endpoint_input(@Stp_Endpoint e; @Stp_Udp_Packet packet; -> n1;)
+{ #refer stp_endpoint_owner_input(e,packet,stp_linux_random,); }

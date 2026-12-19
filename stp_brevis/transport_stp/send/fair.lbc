@@ -1,0 +1,97 @@
+// Exact default SendQueues service-clock + (debt,tier,scheduled_bytes) selection.
+#invocā "queue.lbc"
+#invocā "../statistics.lbc"
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#invocā "framing.lbc"
+#invocā "../wire.lbc"
+#vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids; #vulgā Stp_Send_Frame;
+#vulgā plexus Stp_Send_Fair {
+   [64]n64 scheduled; [64]n64 active; n64 next; n64 service; n64 blocked;
+   n64 has_class; n64 class; n64 last_queue; n64 scratch_written;
+}
+#vulgā prōcēdūra stp_send_has_unsent(@Stp_Send_Queue q; -> n1;)
+{
+   sī q.head% < q.source_count% { #refer 1; }
+   sī q.active% < q.source_count% {
+      @Stp_Send_Source source = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
+      sī source.emitted% == 0 || source.offset% < source.len% { #refer 1; }
+   }
+   dum n64 i = q.unit_live%; i < q.unit_count% {
+      @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, i,); q.unit_visits% += 1;
+      sī (u.state% == 2 || u.state% == 4) && u.sent% < u.n% { #refer 1; } i = u.pool_next%;
+   } #refer 0;
+}
+#vulgā prōcēdūra stp_send_fair_init(@Stp_Send_Fair f;)
+{
+   dum n64 i = 0; i < 64 { f.scheduled[i]% = 0; f.active[i]% = 0; i += 1; }
+   f.next% = 0; f.service% = 0; f.blocked% = 0; f.has_class% = 0; f.class% = 0; f.last_queue% = 0; f.scratch_written% = 0;
+}
+prōcēdūra stp_send_fair_clock(@Stp_Send_Fair f; n64 count;)
+{
+   n64 clock = 0xffff_ffff_ffff_ffff; n1 found = 0;
+   dum n64 i = 0; i < count { sī f.active[i]% { sī f.scheduled[i]% < clock { clock = f.scheduled[i]%; } found = 1; } i += 1; }
+   sī found && clock > f.service% { f.service% = clock; }
+}
+#vulgā prōcēdūra stp_send_fair_begin(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; -> n1;)
+{
+   sī count == 0 || count > 64 { #refer 0; } f.blocked% = 0; f.has_class% = 0;
+   dum n64 i = 0; i < count {
+      @Stp_Send_Queue q = stp_send_at<Stp_Send_Queue,>(queues, i,); stp_send_reclaim(q,); stp_send_begin_packet(q,);
+      sī f.active[i]% == 0 && f.scheduled[i]% < f.service% { f.scheduled[i]% = f.service%; }
+      f.active[i]% = (n64)stp_send_has_unsent(q,); i += 1;
+   }
+   stp_send_fair_clock(f, count,);
+   sī f.service% > 0x1000_0000_0000_0000 {
+      dum n64 i = 0; i < count { sī f.scheduled[i]% >= f.service% { f.scheduled[i]% -= f.service%; } nisī { f.scheduled[i]% = 0; } i += 1; } f.service% = 0;
+   } #refer 1;
+}
+// Returns queue index+1 or zero. Block an unsuccessful candidate explicitly.
+#vulgā prōcēdūra stp_send_fair_pick(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; n64 payload; n64 space; -> n64;)
+{
+   sī count == 0 || count > 64 || space > payload { #refer 0; }
+   n64 candidate = count; n64 best_debt = 1; n64 best_tier = 255; n64 best_bytes = 0xffff_ffff_ffff_ffff;
+   dum n64 step = 0; step < count {
+      n64 i = (f.next% + step) ? count;
+      sī f.active[i]% != 0 && (f.blocked% & (1 << i)) == 0 {
+         @Stp_Send_Queue q = stp_send_at<Stp_Send_Queue,>(queues, i,);
+         q.packet_has_class% = f.has_class%; q.packet_class% = f.class%; n64 tier = 0; n1 valid = 1;
+         sī f.has_class% { tier = stp_send_fill_tier(q, payload, space,); valid = tier != 0; }
+         sī valid {
+            n64 debt = (n64)(f.has_class% != 0 && f.scheduled[i]% > f.service% + payload);
+            sī debt < best_debt || (debt == best_debt && (tier < best_tier || (tier == best_tier && f.scheduled[i]% < best_bytes))) {
+               candidate = i; best_debt = debt; best_tier = tier; best_bytes = f.scheduled[i]%;
+            }
+         }
+      } step += 1;
+   }
+   sī candidate == count { #refer 0; } #refer candidate + 1;
+}
+#vulgā prōcēdūra stp_send_fair_block(@Stp_Send_Fair f; n64 index;) { sī index < 64 { f.blocked% |= 1 << index; } }
+#vulgā prōcēdūra stp_send_fair_record(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; n64 index; n64 bytes;)
+{
+   sī index >= count || count > 64 { #refer; }
+   @Stp_Send_Queue q = stp_send_at<Stp_Send_Queue,>(queues, index,);
+   f.has_class% = q.packet_has_class%; f.class% = q.packet_class%; f.last_queue% = index; f.next% = (index + 1) ? count;
+   f.scheduled[index]% += bytes; f.active[index]% = (n64)stp_send_has_unsent(q,); stp_send_fair_clock(f, count,);
+}
+#vulgā prōcēdūra stp_send_fair_set_rate(@Stp_Send_Queue queues; n64 count; n64 total;)
+{
+   sī count > 64 { #refer; } n64 active = 0;
+   dum n64 i = 0; i < count { active += (n64)stp_send_has_unsent(stp_send_at<Stp_Send_Queue,>(queues, i,),); i += 1; }
+   sī active == 0 { active = 1; }
+   dum n64 i = 0; i < count { stp_send_at<Stp_Send_Queue,>(queues, i,).rate% = total / active; i += 1; }
+}
+#vulgā prōcēdūra stp_send_fair_pack_plain(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; @n8 out; n64 payload; @Stp_Send_Frame scratch; @n64 written; -> n1;)
+{
+   written% = 0; sī payload < 3 || payload > 65535 || stp_send_fair_begin(f, queues, count,) == 0 { #refer 0; } n64 used = 0;
+   dum used + 3 <= payload {
+      n64 pick = stp_send_fair_pick(f, queues, count, payload, payload - used,); sī pick == 0 { #dēsine; } n64 i = pick - 1;
+      @Stp_Send_Queue q = stp_send_at<Stp_Send_Queue,>(queues, i,);
+      sī stp_send_peek(q, payload, payload - used, scratch,) != 1 { stp_send_fair_block(f, i,); }
+      nisī {
+         sī stp_send_frame_write(scratch, out + (@n8)used, payload - used, f.scratch_written,) == 0 { stp_send_cancel(q,); #refer 0; }
+         stp_send_accept(q,); stp_send_fair_record(f, queues, count, i, f.scratch_written%,); used += f.scratch_written%;
+      }
+   }
+   sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,); written% = payload; #refer 1;
+}

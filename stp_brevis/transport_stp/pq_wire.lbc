@@ -1,0 +1,785 @@
+// pqIK3 on the wire (PROTOCOL.md "Post-quantum handshake"): 448-byte datagrams,
+// ClientHello/ServerHello flights, key fetch, the three-copy pacer, responder
+// reassembly and the client attempt. The pump owns all of it (single thread):
+// stp_pq_ingest takes datagrams at RX ingest (cheap copies only),
+// stp_pq_command consumes a PQ Connect control, stp_pq_service runs the KEM
+// work (bounded per call) and sends due fragments. pqIK3 crypto runs
+// synchronously (a few ms per handshake), not in Noise microquanta.
+//
+// Memory: the application attaches a fixed region before the pump starts
+// (stp_pq_attach); without it PQ listen/connect is refused.
+#invocā "pq3.lbc"
+#invocā "noise.lbc"
+#invocā "../fulcra/blake3.lbc"
+#invocā "endpoint_owner.lbc"
+#invocā "fec/math.lbc"
+#invocā "packet_crypto.lbc"
+#invocā "wire.lbc"
+#invocā "endpoint.lbc"
+#invocā "connection.lbc"
+#invocā "connection_setup.lbc"
+#invocā "association.lbc"
+#invocā "pump/ring.lbc"
+#invocā "../fulcra/stp_udp_packet.lbc"
+#invocā "../fulcra/chacha20_poly1305.lbc"
+
+#vulgā Stp_Udp_Packet;
+#vulgā prius STP_PQ_DGRAM = 448;
+prius PQ_HSID = 8;
+prius PQ_CH_FRAGS = 30;
+prius PQ_SH_FRAGS = 26;
+prius PQ_KF_FRAGS = 8;
+prius PQ_SLICE = 434;
+prius PQ_KF_SLICE = 442;
+prius PQ_KF_CODE = 0x40;
+prius PQ_ALL_CH = 0x3fff_ffff;
+prius PQ_ALL_SH = 0x3ff_ffff;
+prius PQ_ALL_KF = 0xff;
+prius PQ_COPY_GAP = 10000000;
+prius PQ_MAX_LATE = 10000000;
+prius PQ_CH_RETRY = 1000000000;
+prius PQ_KF_FAIL = 1000000000;
+prius PQ_REASM_LIFE = 5000000000;
+prius PQ_HS_PER_SEC = 256;
+prius PQ_KF_IP_RATE = 65536;
+prius PQ_KF_ALL_RATE = 4194304;
+prius PQ_KF_RESP_BYTES = 10752;
+prius PQ_IDENTS = 8;
+prius PQ_KEYS = 16;
+prius PQ_KF_OUT = 16;
+prius PQ_KF_IPS = 64;
+prius PQ_NEVER = 0xffff_ffff_ffff_ffff;
+/* pending CH work per service call (each costs a few ms of KEM work) */
+prius PQ_WORK_PER_SERVICE = 2;
+prius PQ_MIGRATE_INTERVAL = 3600000000000;
+prius PQ_MIGRATE_TIMEOUT = 30000000000;
+
+#vulgā plexus Stp_Pq_Pacer { n64 n; n64 index; n64 copy; n64 state; n64 base; n64 end; }
+#vulgā plexus Stp_Pq_Bucket { n64 tokens; n64 last; }
+plexus Stp_Pq_Ident_Slot { n64 used; [32]n8 secret; Stp_Pq_Identity id; }
+plexus Stp_Pq_Key_Slot { n64 used; n64 stamp; Stp_Pq_Peer peer; }
+/* Responder reassembly / reply entry. state 0 free, 1 collecting, 2 complete
+   (queued for KEM work), 3 replying (SH flight; fresh = CH fragments seen
+   again since the flight started), 4 closed (failed; absorbs copies until expiry). */
+plexus Stp_Pq_Rx {
+   n64 state; [16]n8 ip; n64 port; [16]n8 local_ip; n64 interface_index; n64 scope;
+   [8]n8 hs; n64 mask; n64 fresh; n64 expiry; n64 prefix; n64 serial; n64 peer; n64 generation;
+   Stp_Pq_Pacer pacer;
+   [13020]n8 body;
+   [11284]n8 reply;
+}
+/* Client attempt: state 0 free, 1 key fetch, 2 ClientHello flight. */
+plexus Stp_Pq_Tx {
+   n64 state; n64 peer; n64 generation; [16]n8 ip; n64 port; n64 ident; [32]n8 local_public;
+   [32]n8 remote_id; n64 remote_prefix;
+   n64 kf_mask; n64 kf_fail; n64 kf_sent; [3536]n8 kf;
+   [8]n8 hs; Stp_Pq_Pacer pacer; n64 sh_mask; [11284]n8 sh;
+   [16]n8 local_ip; n64 interface_index; n64 scope;
+   Stp_Pq_Initiator init;
+   /* Self-migration: parent peer slot + 1 (t.peer is its replacement candidate), 0 otherwise. */
+   n64 migrate; n64 migrate_generation; n64 migrate_magic2;
+   [13020]n8 ch;
+}
+/* Hourly self-migration schedule of the pqIK3 association we initiated in
+   peer slot i (valid while generation matches the peer's). */
+plexus Stp_Pq_Mig { n64 generation; n64 next; n64 ident; }
+/* Key fetch reply flight (the blob comes from the identity cache). */
+plexus Stp_Pq_Kf_Out {
+   n64 state; [16]n8 ip; n64 port; [16]n8 local_ip; n64 interface_index; n64 ident; [32]n8 id; Stp_Pq_Pacer pacer;
+}
+plexus Stp_Pq_Engine {
+   @n8 endpoint; @prōc(-> n64;) clock;
+   n64 rx_count; @Stp_Pq_Rx rx; n64 tx_count; @Stp_Pq_Tx tx;
+   [8]Stp_Pq_Ident_Slot idents; n64 ident_next;
+   [16]Stp_Pq_Key_Slot keys; n64 key_stamp;
+   [16]Stp_Pq_Kf_Out kf;
+   Stp_Pq_Bucket hs_bucket; Stp_Pq_Bucket kf_all; [64]Stp_Pq_Bucket kf_ip;
+   n64 serial; n64 next_due;
+   n64 mig_count; @Stp_Pq_Mig mig; n64 mig_interval; n64 mig_timeout; n64 mig_due; n64 mig_started; n64 mig_done;
+   [448]n8 dgram;
+   /* counters (diagnostics) */
+   n64 ch_complete; n64 hs_accepted; n64 hs_failed; n64 hs_connected; n64 dropped; n64 sent; n64 kf_answered; n64 kf_fetched;
+}
+
+/* ------------------------------------------------------------ helpers */
+
+prōcēdūra pq_zero(@n8 p; n64 len;) { memoriam_statue([]n8.{.i=p;.m=len;},0,); }
+prōcēdūra pq_all_zero(@n8 p; n64 len; -> n1;)
+{ n64 acc = 0; dum n64 i = 0; i < len { acc |= (n64)(p + (@n8)i)%; i += 1; } #refer acc == 0; }
+/* Bytes of a len-byte message carried by fragment i of slice bytes. */
+prōcēdūra pq_carried(n64 len; n64 slice; n64 i; -> n64;)
+{ n64 off = i * slice; sī off >= len { #refer 0; } sī len - off < slice { #refer len - off; } #refer slice; }
+prōcēdūra pq_put_slice(@n8 out; @n8 msg; n64 len; n64 slice; n64 i;)
+{ n64 c = pq_carried(len, slice, i,); stp_copy(out, msg + (@n8)(i * slice), c,); pq_zero(out + (@n8)c, slice - c,); }
+prōcēdūra pq_reply_header(@n8 out; n64 prefix; n64 code;)
+{ stp_store_le(out, 2, prefix,); (out + (@n8)2)% = 0xff; (out + (@n8)3)% = 0xff; (out + (@n8)4)% = 0xff; (out + (@n8)5)% = (n8)code; }
+
+#vulgā prōcēdūra stp_pq_pacer_start(@Stp_Pq_Pacer p; n64 n; n64 now;)
+{ p.n% = n; p.index% = 0; p.copy% = 0; p.state% = 1; p.base% = now; p.end% = 0; }
+prōcēdūra pq_spacing(n64 copy; -> n64;)
+{ sī copy == 0 { #refer 179200; } sī copy == 1 { #refer 4480000; } #refer 44800000; }
+#vulgā prōcēdūra stp_pq_pacer_due(@Stp_Pq_Pacer p; -> n64;)
+{ sī p.state% != 1 { #refer PQ_NEVER; } #refer p.base% + p.index% * pq_spacing(p.copy%,); }
+#vulgā prōcēdūra stp_pq_pacer_end(@Stp_Pq_Pacer p; -> n64;)
+{
+   sī p.state% == 2 { #refer p.end%; }
+   n64 t = p.base% + p.n% * pq_spacing(p.copy%,);
+   n64 c = p.copy% + 1; dum c < 3 { t += PQ_COPY_GAP + p.n% * pq_spacing(c,); c += 1; }
+   #refer t;
+}
+/* Next fragment index due at now, or PQ_NEVER. */
+#vulgā prōcēdūra stp_pq_pacer_next(@Stp_Pq_Pacer p; n64 now; -> n64;)
+{
+   sī p.state% != 1 { #refer PQ_NEVER; }
+   n64 sp = pq_spacing(p.copy%,); n64 due = p.base% + p.index% * sp;
+   sī due > now { #refer PQ_NEVER; }
+   sī now - due > PQ_MAX_LATE { p.base% = now - p.index% * sp; }
+   n64 i = p.index%; p.index% = i + 1;
+   sī p.index% == p.n% {
+      p.base% = p.base% + p.n% * sp; p.copy% = p.copy% + 1;
+      sī p.copy% < 3 { p.base% = p.base% + PQ_COPY_GAP; }
+      p.index% = 0;
+      sī p.copy% == 3 { p.state% = 2; p.end% = p.base%; }
+   }
+   #refer i;
+}
+#vulgā prōcēdūra stp_pq_bucket_take(@Stp_Pq_Bucket b; n64 rate; n64 burst; n64 need; n64 now; n1 commit; -> n1;)
+{
+   n64 sec = 1000000000; n64 cap = burst * sec;
+   sī now > b.last% {
+      n64 dt = now - b.last%;
+      sī dt > 16 * sec { b.tokens% = cap; }
+      nisī { n64 t = b.tokens% + dt * rate; sī t > cap { t = cap; } b.tokens% = t; }
+      b.last% = now;
+   }
+   sī b.tokens% / sec < need { #refer 0; }
+   sī commit { b.tokens% = b.tokens% - need * sec; }
+   #refer 1;
+}
+
+/* Rust IdentityKeyPair::new_keypair_from_connect_magic1_with_seed(PQ3, seed32):
+   ChaCha20Rng(seed32) fills the 128-byte pqIK3 seed (blocks 0 and 1, nonce 0). */
+#vulgā prōcēdūra stp_pq_seed_expand(@n8 seed32; @n8 out128;)
+{
+   []n8 nonce = campō_adlocā<n8,>(12,); pq_zero(nonce.i, 12,);
+   chacha20_block(seed32, nonce.i, 0, out128,); chacha20_block(seed32, nonce.i, 1, out128 + (@n8)64,);
+}
+/* The public id of a PQ endpoint identity's 32-byte secret. */
+#vulgā prōcēdūra stp_pq_identity_public(@n8 secret32; @n8 out32;)
+{
+   @Stp_Pq_Identity id = (@Stp_Pq_Identity)campō_adlocā<Stp_Pq_Identity,>(1,).i;
+   []n8 seed = campō_adlocā<n8,>(128,); stp_pq_seed_expand(secret32, seed.i,);
+   stp_pq_identity_from_seed(id, seed.i,); stp_copy(out32, (@n8)id.id, 32,);
+   stp_noise_wipe(seed.i, 128,); stp_pq_identity_wipe(id,);
+}
+
+/* ------------------------------------------------------------ engine */
+
+/* peers: the endpoint's peer table size (e.peers.m), one migration schedule each. */
+#vulgā prōcēdūra stp_pq_engine_bytes(n64 rx_entries; n64 tx_entries; n64 peers; -> n64;)
+{ #refer quot_octētī(Stp_Pq_Engine) + rx_entries * quot_octētī(Stp_Pq_Rx) + tx_entries * quot_octētī(Stp_Pq_Tx) + peers * quot_octētī(Stp_Pq_Mig) + 64; }
+
+/* Attach PQ state to an endpoint before its pump starts. memory: at least
+   stp_pq_engine_bytes(rx_entries, tx_entries, e.peers.m) bytes, owned by the endpoint
+   from now on. clock: the pump's monotonic clock. */
+#vulgā prōcēdūra stp_pq_attach(@n8 endpoint; @n8 memory; n64 bytes; n64 rx_entries; n64 tx_entries; @prōc(-> n64;) clock; -> n1;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint;
+   sī e == 0 || memory == 0 || rx_entries == 0 || tx_entries == 0 || clock == 0 || bytes < stp_pq_engine_bytes(rx_entries, tx_entries, e.peers.m%,) { #refer 0; }
+   n64 base = ((n64)memory + 63) & (0xffff_ffff_ffff_ffff ^ 63);
+   pq_zero((@n8)base, bytes - (base - (n64)memory),);
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)base;
+   q.endpoint% = (@n8)e; q.clock% = clock;
+   q.rx_count% = rx_entries; q.rx% = (@Stp_Pq_Rx)(base + quot_octētī(Stp_Pq_Engine));
+   q.tx_count% = tx_entries; q.tx% = (@Stp_Pq_Tx)(base + quot_octētī(Stp_Pq_Engine) + rx_entries * quot_octētī(Stp_Pq_Rx));
+   q.mig_count% = e.peers.m%; q.mig% = (@Stp_Pq_Mig)((n64)q.tx% + tx_entries * quot_octētī(Stp_Pq_Tx));
+   q.mig_interval% = PQ_MIGRATE_INTERVAL; q.mig_timeout% = PQ_MIGRATE_TIMEOUT; q.mig_due% = PQ_NEVER;
+   e.pq% = (@n8)q;
+   #refer 1;
+}
+/* Self-migration policy (PROTOCOL.md "Hourly self-migration"): interval from
+   establishment and from each attempt start, and the attempt timeout (the
+   15 s replacement-candidate lifetime also bounds it). interval 0: off.
+   Set before the pump starts. */
+#vulgā prōcēdūra stp_pq_set_migration(@n8 endpoint; n64 interval_ns; n64 timeout_ns; -> n1;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint; sī e.pq% == 0 { #refer 0; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%; q.mig_interval% = interval_ns; q.mig_timeout% = timeout_ns; q.mig_due% = 0; #refer 1;
+}
+/* Self-migration counters: out[0] attempts started, out[1] completed. */
+#vulgā prōcēdūra stp_pq_migrations(@n8 endpoint; @n64 out; -> n1;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint; sī e.pq% == 0 { #refer 0; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%; out% = q.mig_started%; (out + (@n64)8)% = q.mig_done%; #refer 1;
+}
+/* The pump's next PQ deadline (0: work is ready now). */
+#vulgā prōcēdūra stp_pq_wait_deadline(@n8 endpoint; -> n64;)
+{ @Stp_Endpoint e = (@Stp_Endpoint)endpoint; sī e.pq% == 0 { #refer PQ_NEVER; } #refer ((@Stp_Pq_Engine)e.pq%).next_due%; }
+/* Preload a peer's public-key blob (3457 bytes) into the key cache, as Rust's
+   KeyCache::preload: a later connect to its id skips the key fetch. 0: bad blob. */
+#vulgā prōcēdūra stp_pq_preload(@n8 endpoint; @n8 blob; -> n1;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint; sī e.pq% == 0 { #refer 0; }
+   @Stp_Pq_Peer peer = campō_adlocā<Stp_Pq_Peer,>(1,).i;
+   sī stp_pq_peer_from_blob(peer, blob,) == 0 { #refer 0; }
+   pq_key_store((@Stp_Pq_Engine)e.pq%, peer,); #refer 1;
+}
+/* The public-key blob of a PQ endpoint identity's 32-byte secret. */
+#vulgā prōcēdūra stp_pq_identity_blob(@n8 secret32; @n8 out_blob;)
+{
+   @Stp_Pq_Identity id = (@Stp_Pq_Identity)campō_adlocā<Stp_Pq_Identity,>(1,).i;
+   []n8 seed = campō_adlocā<n8,>(128,); stp_pq_seed_expand(secret32, seed.i,);
+   stp_pq_identity_from_seed(id, seed.i,); stp_copy(out_blob, (@n8)id.blob, STP_PQ_BLOB_BYTES,);
+   stp_noise_wipe(seed.i, 128,); stp_pq_identity_wipe(id,);
+}
+/* Diagnostics: ch_complete, hs_accepted, hs_failed, hs_connected, dropped,
+   sent, kf_answered, kf_fetched into out[0..8]. 0 without PQ. */
+#vulgā prōcēdūra stp_pq_counters(@n8 endpoint; @n64 out; -> n1;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint; sī e.pq% == 0 { #refer 0; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%;
+   (out + (@n64)0)% = q.ch_complete%; (out + (@n64)8)% = q.hs_accepted%; (out + (@n64)16)% = q.hs_failed%; (out + (@n64)24)% = q.hs_connected%;
+   (out + (@n64)32)% = q.dropped%; (out + (@n64)40)% = q.sent%; (out + (@n64)48)% = q.kf_answered%; (out + (@n64)56)% = q.kf_fetched%;
+   #refer 1;
+}
+prōcēdūra pq_rx(@Stp_Pq_Engine q; n64 i; -> @Stp_Pq_Rx;) { #refer (@Stp_Pq_Rx)((n64)q.rx% + i * quot_octētī(Stp_Pq_Rx)); }
+prōcēdūra pq_tx(@Stp_Pq_Engine q; n64 i; -> @Stp_Pq_Tx;) { #refer (@Stp_Pq_Tx)((n64)q.tx% + i * quot_octētī(Stp_Pq_Tx)); }
+prōcēdūra pq_mig(@Stp_Pq_Engine q; n64 i; -> @Stp_Pq_Mig;) { #refer (@Stp_Pq_Mig)((n64)q.mig% + i * quot_octētī(Stp_Pq_Mig)); }
+
+/* The derived identity of an endpoint identity (cached); 0 when its secret
+   does not derive its public id. */
+prōcēdūra pq_ident(@Stp_Pq_Engine q; @Stp_Endpoint_Identity local; @n64 slot; -> @Stp_Pq_Identity;)
+{
+   dum n64 i = 0; i < PQ_IDENTS {
+      @Stp_Pq_Ident_Slot s = q.idents[i];
+      sī s.used% && stp_equal((@n8)s.secret, (@n8)local.secret, 32,) && stp_equal((@n8)s.id.id, (@n8)local.public_key, 32,) { slot% = i; #refer s.id; }
+      i += 1;
+   }
+   n64 k = q.ident_next% ? PQ_IDENTS; q.ident_next% = q.ident_next% + 1;
+   @Stp_Pq_Ident_Slot s = q.idents[k];
+   []n8 seed = campō_adlocā<n8,>(128,); stp_pq_seed_expand((@n8)local.secret, seed.i,);
+   stp_pq_identity_from_seed(s.id, seed.i,); stp_noise_wipe(seed.i, 128,);
+   stp_copy((@n8)s.secret, (@n8)local.secret, 32,); s.used% = 1;
+   sī stp_equal((@n8)s.id.id, (@n8)local.public_key, 32,) == 0 { s.used% = 0; stp_pq_identity_wipe(s.id,); #refer 0; }
+   slot% = k; #refer s.id;
+}
+/* The listening PQ identity with public id `id` (endpoint index + 1), or 0. */
+prōcēdūra pq_listening(@Stp_Endpoint e; @n8 id; -> n64;)
+{
+   dum n64 i = 0; i < e.identities.m% {
+      @Stp_Endpoint_Identity s = (e.identities%)[i];
+      sī s.magic% == STP_MAGIC1_PQ && stp_endpoint_listening(e, i,) && (id == 0 || stp_equal((@n8)s.public_key, id, 32,)) { #refer i + 1; }
+      i += 1;
+   }
+   #refer 0;
+}
+prōcēdūra pq_key_find(@Stp_Pq_Engine q; @n8 id; -> @Stp_Pq_Peer;)
+{
+   dum n64 i = 0; i < PQ_KEYS {
+      @Stp_Pq_Key_Slot s = q.keys[i];
+      sī s.used% && stp_equal((@n8)s.peer.id, id, 32,) { q.key_stamp% = q.key_stamp% + 1; s.stamp% = q.key_stamp%; #refer s.peer; }
+      i += 1;
+   }
+   #refer 0;
+}
+prōcēdūra pq_key_store(@Stp_Pq_Engine q; @Stp_Pq_Peer p;)
+{
+   n64 best = 0; n64 stamp = PQ_NEVER;
+   dum n64 i = 0; i < PQ_KEYS {
+      @Stp_Pq_Key_Slot s = q.keys[i];
+      sī s.used% == 0 { stamp = 0; best = i; } aliter sī s.stamp% < stamp { stamp = s.stamp%; best = i; }
+      i += 1;
+   }
+   @Stp_Pq_Key_Slot s = q.keys[best];
+   memoriam_duplicā<Stp_Pq_Peer,>([]Stp_Pq_Peer.{.i=s.peer;.m=1;},[]Stp_Pq_Peer.{.i=p;.m=1;},);
+   q.key_stamp% = q.key_stamp% + 1; s.stamp% = q.key_stamp%; s.used% = 1;
+}
+
+/* ------------------------------------------------------------ ingest */
+
+prōcēdūra pq_ingest_ch(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Udp_Packet packet; n64 i; n64 now; -> n1;)
+{
+   @n8 p = packet.data%;
+   n64 c = pq_carried(STP_PQ_MSG1_BYTES, PQ_SLICE, i,);
+   sī pq_all_zero(p + (@n8)(14 + c), PQ_SLICE - c,) == 0 || pq_listening(e, 0,) == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
+   n64 free = q.rx_count%;
+   dum n64 k = 0; k < q.rx_count% {
+      @Stp_Pq_Rx r = pq_rx(q, k,);
+      sī r.state% != 0 && now >= r.expiry% { r.state% = 0; }
+      sī r.state% == 0 { sī free == q.rx_count% { free = k; } }
+      aliter sī r.port% == packet.port% && stp_equal((@n8)r.ip, (@n8)packet.ip, 16,) && stp_equal((@n8)r.hs, p + (@n8)6, 8,) {
+         n64 bit = (n64)1 << i;
+         sī r.state% == 1 && (r.mask% & bit) == 0 {
+            stp_copy((@n8)r.body + (@n8)(i * PQ_SLICE), p + (@n8)14, c,); r.mask% = r.mask% | bit;
+            sī r.mask% == PQ_ALL_CH { r.state% = 2; q.serial% = q.serial% + 1; r.serial% = q.serial%; q.ch_complete% = q.ch_complete% + 1; q.next_due% = 0; }
+         } aliter sī r.state% == 3 { r.fresh% = r.fresh% | bit; r.expiry% = now + PQ_REASM_LIFE; }
+         #refer 1;
+      }
+      k += 1;
+   }
+   sī free == q.rx_count% { q.dropped% = q.dropped% + 1; #refer 1; }
+   @Stp_Pq_Rx r = pq_rx(q, free,);
+   r.state% = 1; stp_copy((@n8)r.ip, (@n8)packet.ip, 16,); r.port% = packet.port%; stp_copy((@n8)r.hs, p + (@n8)6, 8,);
+   stp_copy((@n8)r.local_ip, (@n8)packet.local_ip, 16,); r.interface_index% = packet.interface_index%; r.scope% = packet.scope%;
+   r.mask% = (n64)1 << i; r.fresh% = 0; r.expiry% = now + PQ_REASM_LIFE;
+   stp_copy((@n8)r.body + (@n8)(i * PQ_SLICE), p + (@n8)14, c,);
+   #refer 1;
+}
+prōcēdūra pq_ingest_kf_request(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Udp_Packet packet; n64 now; -> n1;)
+{
+   @n8 p = packet.data%;
+   sī pq_all_zero(p + (@n8)38, STP_PQ_DGRAM - 38,) == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
+   n64 which = pq_listening(e, p + (@n8)6,);
+   sī which == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
+   n64 h = (stp_load_le((@n8)packet.ip + (@n8)8, 8,) ^ stp_load_le((@n8)packet.ip, 8,)); h = (h ^ (h >> 29) ^ (h >> 47)) & (PQ_KF_IPS - 1);
+   @Stp_Pq_Bucket ipb = q.kf_ip[h];
+   sī stp_pq_bucket_take(ipb, PQ_KF_IP_RATE, PQ_KF_IP_RATE, PQ_KF_RESP_BYTES, now, 0,) == 0 || stp_pq_bucket_take(q.kf_all, PQ_KF_ALL_RATE, PQ_KF_ALL_RATE, PQ_KF_RESP_BYTES, now, 0,) == 0 { q.dropped% = q.dropped% + 1; #refer 1; }
+   dum n64 k = 0; k < PQ_KF_OUT {
+      @Stp_Pq_Kf_Out o = q.kf[k];
+      sī o.state% == 0 {
+         stp_pq_bucket_take(ipb, PQ_KF_IP_RATE, PQ_KF_IP_RATE, PQ_KF_RESP_BYTES, now, 1,); stp_pq_bucket_take(q.kf_all, PQ_KF_ALL_RATE, PQ_KF_ALL_RATE, PQ_KF_RESP_BYTES, now, 1,);
+         o.state% = 1; stp_copy((@n8)o.ip, (@n8)packet.ip, 16,); o.port% = packet.port%; stp_copy((@n8)o.local_ip, (@n8)packet.local_ip, 16,); o.interface_index% = packet.interface_index%;
+         o.ident% = which - 1; stp_copy((@n8)o.id, p + (@n8)6, 32,); stp_pq_pacer_start(o.pacer, PQ_KF_FRAGS, now,); q.next_due% = 0;
+         #refer 1;
+      }
+      k += 1;
+   }
+   q.dropped% = q.dropped% + 1; #refer 1;
+}
+/* A reply datagram (ServerHello or key-fetch fragment) for a client attempt. 0: not ours. */
+prōcēdūra pq_ingest_reply(@Stp_Pq_Engine q; @Stp_Udp_Packet packet; -> n1;)
+{
+   @n8 p = packet.data%; n64 code = (n64)(p + (@n8)5)%; n64 prefix = stp_load_le(p, 2,);
+   dum n64 k = 0; k < q.tx_count% {
+      @Stp_Pq_Tx t = pq_tx(q, k,);
+      sī t.state% != 0 && t.port% == packet.port% && t.remote_prefix% == prefix && stp_equal((@n8)t.ip, (@n8)packet.ip, 16,) {
+         sī t.state% == 1 && code >= PQ_KF_CODE && code < PQ_KF_CODE + PQ_KF_FRAGS {
+            n64 i = code - PQ_KF_CODE; n64 c = pq_carried(STP_PQ_BLOB_BYTES, PQ_KF_SLICE, i,);
+            sī pq_all_zero(p + (@n8)(6 + c), PQ_KF_SLICE - c,) && (t.kf_mask% & ((n64)1 << i)) == 0 {
+               stp_copy((@n8)t.kf + (@n8)(i * PQ_KF_SLICE), p + (@n8)6, c,); t.kf_mask% = t.kf_mask% | ((n64)1 << i); sī t.kf_mask% == PQ_ALL_KF { q.next_due% = 0; }
+            }
+            #refer 1;
+         }
+         sī t.state% == 2 && code < PQ_SH_FRAGS && stp_equal((@n8)t.hs, p + (@n8)6, 8,) {
+            n64 c = pq_carried(STP_PQ_MSG2_BYTES, PQ_SLICE, code,);
+            sī pq_all_zero(p + (@n8)(14 + c), PQ_SLICE - c,) && (t.sh_mask% & ((n64)1 << code)) == 0 {
+               stp_copy((@n8)t.sh + (@n8)(code * PQ_SLICE), p + (@n8)14, c,); t.sh_mask% = t.sh_mask% | ((n64)1 << code); sī t.sh_mask% == PQ_ALL_SH { q.next_due% = 0; }
+               stp_copy((@n8)t.local_ip, (@n8)packet.local_ip, 16,); t.interface_index% = packet.interface_index%; t.scope% = packet.scope%;
+            }
+            #refer 1;
+         }
+         // A migration attempt shares its address with a live association:
+         // only its own fragments are taken, the rest go to the live path.
+         sī t.migrate% == 0 && (code < PQ_SH_FRAGS || (code >= PQ_KF_CODE && code < PQ_KF_CODE + PQ_KF_FRAGS)) { #refer 1; }
+      }
+      k += 1;
+   }
+   #refer 0;
+}
+/* RX ingest: 1 when the datagram was a PQ handshake datagram (consumed). */
+#vulgā prōcēdūra stp_pq_ingest(@n8 endpoint; @Stp_Udp_Packet packet; -> n1;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint;
+   sī e.pq% == 0 || packet.length% != STP_PQ_DGRAM { #refer 0; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%; @n8 p = packet.data%;
+   n64 sel = stp_load_le(p, 6,);
+   sī sel >= STP_MAGIC1_PQ && sel < STP_MAGIC1_PQ + 2 * PQ_CH_FRAGS && ((sel - STP_MAGIC1_PQ) & 1) == 0 {
+      #refer pq_ingest_ch(q, e, packet, (sel - STP_MAGIC1_PQ) >> 1, q.clock%(),);
+   }
+   sī sel == STP_MAGIC1_PQ + 60 { #refer pq_ingest_kf_request(q, e, packet, q.clock%(),); }
+   sī (p + (@n8)2)% == 0xff && (p + (@n8)3)% == 0xff && (p + (@n8)4)% == 0xff { #refer pq_ingest_reply(q, packet,); }
+   #refer 0;
+}
+
+/* ------------------------------------------------------------ client */
+
+prōcēdūra pq_bind_identities(@Stp_Association a; @n8 local; @n8 remote;)
+{
+   a.magic1% = STP_MAGIC1_NOISE; stp_copy(a.local_public[0], local, 32,); stp_copy(a.remote_public[0], remote, 32,);
+   a.local_prefix% = stp_prefix(local,); a.remote_prefix% = stp_prefix(remote,);
+}
+prōcēdūra pq_connect_failed(@Stp_Endpoint e; @Stp_Endpoint_Address address; n64 reason;)
+{
+   @Stp_Endpoint_Event event = campō_adlocā<Stp_Endpoint_Event,>(1,).i; memoriam_statue([]Stp_Endpoint_Event.{.i=event;.m=1;},0,);
+   event.kind% = 4; event.reason% = reason;
+   memoriam_duplicā<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=event.address;.m=1;},[]Stp_Endpoint_Address.{.i=address;.m=1;},);
+   stp_endpoint_key(event.peer, address,); stp_endpoint_pending(e, event,);
+}
+/* The attempt's peer, connection and association, or 0 once it is gone. */
+prōcēdūra pq_tx_connection(@Stp_Endpoint e; @Stp_Pq_Tx t; n64 now; -> @Stp_Connection;)
+{
+   sī t.migrate% {
+      // The candidate expires with its parent or after its lifetime.
+      stp_endpoint_replacement_service(e, t.peer%, now,);
+      @Stp_Endpoint_Peer r = (e.peers%)[t.peer%]; @Stp_Endpoint_Peer parent = (e.peers%)[t.migrate% - 1];
+      sī r.active% != 5 || r.generation% != t.generation% || parent.replacement% != t.peer% + 1 || parent.generation% != t.migrate_generation% { #refer 0; }
+      @Stp_Connection m = (@Stp_Connection)r.connection%; sī m.initialized% == 0 || m.association.state% != 1 { #refer 0; }
+      #refer m;
+   }
+   @Stp_Endpoint_Peer p = (e.peers%)[t.peer%]; sī p.active% != 1 || p.generation% != t.generation% { #refer 0; }
+   @Stp_Connection c = (@Stp_Connection)p.connection%; sī c.association.state% != 1 { #refer 0; }
+   #refer c;
+}
+/* An attempt failed: a connect closes its association; a migration silently
+   drops its candidate (the live association continues). */
+prōcēdūra pq_tx_fail(@Stp_Endpoint e; @Stp_Pq_Tx t; @Stp_Connection c; n64 now; n64 reason;)
+{
+   stp_pq_initiator_wipe(t.init,); t.state% = 0;
+   sī t.migrate% == 0 { stp_connection_close(c, now, reason,); #refer; }
+   @Stp_Endpoint_Peer r = (e.peers%)[t.peer%];
+   sī r.active% == 5 && r.generation% == t.generation% { stp_endpoint_restart_set(e, r, 0, 0,); stp_endpoint_replacement_service(e, t.peer%, stp_math_add(now, 1,),); }
+}
+/* Build message 1 and start the ClientHello flight. */
+prōcēdūra pq_start_flight(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Pq_Tx t; @Stp_Pq_Peer remote; @Stp_Applications apps; n64 now; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{
+   @Stp_Pq_Ident_Slot s = q.idents[t.ident%];
+   sī s.used% == 0 || stp_equal((@n8)s.id.id, (@n8)t.local_public, 32,) == 0 { #refer 0; }
+   []n8 offer = campō_adlocā<n8,>(STP_PQ_OFFER_BYTES,); sī stp_build_offer_slots(offer.i, apps, STP_PQ_OFFER_SLOTS,) == 0 { #refer 0; }
+   []n8 rnd = campō_adlocā<n8,>(STP_PQ_INITIATOR_RANDOM + 8,);
+   sī entropy(rnd.i, STP_PQ_INITIATOR_RANDOM + 8,) == 0 { #refer 0; }
+   pq_zero((@n8)t.ch, 13020,);
+   stp_pq_write_message_1(t.init, s.id, remote, offer.i, rnd.i, (@n8)t.ch,);
+   stp_copy((@n8)t.hs, rnd.i + (@n8)STP_PQ_INITIATOR_RANDOM, 8,);
+   stp_noise_wipe(rnd.i, STP_PQ_INITIATOR_RANDOM + 8,);
+   t.sh_mask% = 0; t.state% = 2; stp_pq_pacer_start(t.pacer, PQ_CH_FRAGS, now,);
+   #refer 1;
+}
+/* Self-migration attempt for the pqIK3 association we initiated in peer slot
+   i: reserve a replacement candidate on the same peer, then run an ordinary
+   pqIK3 handshake from it (same socket, same identity, peer keys from the
+   cache or a key fetch, offering only the live application). */
+prōcēdūra pq_migrate_start(@Stp_Pq_Engine q; @Stp_Endpoint e; n64 i; n64 now; @prōc(@n8; n64; -> n1;) entropy;)
+{
+   @Stp_Pq_Mig m = pq_mig(q, i,); @Stp_Endpoint_Peer p = (e.peers%)[i]; @Stp_Connection live = (@Stp_Connection)p.connection%;
+   m.next% = stp_math_add(now, q.mig_interval%,);  // the next attempt counts from this one's start
+   sī p.active% != 1 || p.replacement% || live.initialized% == 0 || live.association.state% != 3 { #refer; }
+   @Stp_Pq_Ident_Slot s = q.idents[m.ident%];
+   sī s.used% == 0 || stp_equal((@n8)s.id.id, p.local.public_key[0], 32,) == 0 { #refer; }
+   n64 slot = q.tx_count%;
+   dum n64 k = 0; k < q.tx_count% { @Stp_Pq_Tx o = pq_tx(q, k,); sī o.state% != 0 && o.migrate% == i + 1 { #refer; } sī slot == q.tx_count% && o.state% == 0 { slot = k; } k += 1; }
+   sī slot == q.tx_count% { #refer; }
+   @Stp_Association old = live.association; n64 magic2 = old.magic2%;
+   n64 reserved = stp_endpoint_replacement_reserve(e, i, p.local, old.remote_public[0], magic2, now,);
+   sī reserved == 0 { #refer; }
+   @Stp_Endpoint_Peer r = (e.peers%)[reserved - 1]; @Stp_Connection c = (@Stp_Connection)r.connection%;
+   n64 timeout = q.mig_timeout%; sī timeout > 15000000000 { timeout = 15000000000; }
+   stp_endpoint_restart_set(e, r, 0, stp_math_add(now, timeout,),);
+   @Stp_Connection_Setup setup = campō_adlocā<Stp_Connection_Setup,>(1,).i;
+   stp_connection_setup_begin(setup, (@n8)c, r.config%, now,);
+   n64 status = 0; dum status == 0 { status = stp_connection_setup_step(setup,); }
+   sī status != 1 { pq_unreserve(e, reserved - 1, 1,); #refer; }
+   @Stp_Association a = c.association;
+   pq_bind_identities(a, p.local.public_key[0], old.remote_public[0],);
+   a.applications.count% = 1; a.applications.ids[0]% = magic2;
+   a.hello_len% = 0; a.created_ns% = now; a.last_hello_sent_ns% = 0; a.state% = 1;
+   @Stp_Pq_Tx t = pq_tx(q, slot,); pq_zero((@n8)t, quot_octētī(Stp_Pq_Tx),);
+   t.peer% = reserved - 1; t.generation% = r.generation%; t.migrate% = i + 1; t.migrate_generation% = p.generation%; t.migrate_magic2% = magic2;
+   stp_copy((@n8)t.ip, p.address.ip[0], 16,); t.port% = p.address.port%;
+   stp_copy((@n8)t.local_ip, p.local_ip[0], 16,); t.interface_index% = p.interface_index%; t.scope% = p.scope%;
+   t.ident% = m.ident%; stp_copy((@n8)t.local_public, p.local.public_key[0], 32,); stp_copy((@n8)t.remote_id, old.remote_public[0], 32,);
+   t.remote_prefix% = stp_prefix(old.remote_public[0],);
+   q.mig_started% = q.mig_started% + 1; q.next_due% = 0;
+   @Stp_Pq_Peer known = pq_key_find(q, old.remote_public[0],);
+   sī known != 0 { sī pq_start_flight(q, e, t, known, a.applications, now, entropy,) == 0 { pq_tx_fail(e, t, c, now, 7,); } #refer; }
+   // The original handshake's keys left the cache: fetch them again (the id
+   // authenticates the blob).
+   t.state% = 1; t.kf_mask% = 0; t.kf_sent% = 0;
+   t.kf_fail% = now + 2 * PQ_COPY_GAP + PQ_KF_FRAGS * (179200 + 4480000 + 44800000) + PQ_KF_FAIL;
+}
+/* Pump: consume a Connect control naming a PQ address. Always consumes. */
+#vulgā prōcēdūra stp_pq_command(@n8 endpoint; @n8 control_record; n64 now; @prōc(@n8; n64; -> n1;) entropy;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint; @Stp_Endpoint_Control control = (@Stp_Endpoint_Control)control_record;
+   @Stp_Endpoint_Address address = control.address; @Stp_Endpoint_Identity local = control.from;
+   sī e.pq% == 0 || local.magic% != STP_MAGIC1_PQ { pq_connect_failed(e, address, 7,); #refer; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%;
+   @Stp_Endpoint_Key key = campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key, address,);
+   sī stp_endpoint_find(e, key,) { #refer; }  // already connecting or connected
+   n64 slot = q.tx_count%;
+   dum n64 k = 0; k < q.tx_count% { sī slot == q.tx_count% && pq_tx(q, k,).state% == 0 { slot = k; } k += 1; }
+   @n64 identp = campō_adlocā<n64,>(1,).i;
+   sī slot == q.tx_count% || pq_ident(q, local, identp,) == 0 { pq_connect_failed(e, address, 7,); #refer; }
+   n64 ident = identp%;
+   n64 found = stp_endpoint_insert(e, address, local,);
+   sī found == 0 { pq_connect_failed(e, address, 7,); #refer; }
+   @Stp_Endpoint_Peer p = (e.peers%)[found - 1]; stp_endpoint_ready_dirty(e, p,); @Stp_Connection c = (@Stp_Connection)p.connection%;
+   p.connecting% = 1; stp_endpoint_restart_set(e, p, 0, stp_math_add(now, 30000000000,),);
+   @Stp_Connection_Setup setup = campō_adlocā<Stp_Connection_Setup,>(1,).i;
+   stp_connection_setup_begin(setup, (@n8)c, p.config%, now,);
+   n64 status = 0; dum status == 0 { status = stp_connection_setup_step(setup,); }
+   sī status != 1 { stp_endpoint_remove(e, found - 1,); pq_connect_failed(e, address, 7,); #refer; }
+   @Stp_Association a = c.association;
+   pq_bind_identities(a, (@n8)local.public_key, (@n8)address.public_key,);
+   stp_applications_copy(a.applications,e.applications,); a.hello_len% = 0; a.created_ns% = now; a.last_hello_sent_ns% = 0; a.state% = 1;
+   @Stp_Pq_Tx t = pq_tx(q, slot,); pq_zero((@n8)t, quot_octētī(Stp_Pq_Tx),);
+   t.peer% = found - 1; t.generation% = p.generation%; stp_copy((@n8)t.ip, (@n8)address.ip, 16,); t.port% = address.port%;
+   t.ident% = ident; stp_copy((@n8)t.local_public, (@n8)local.public_key, 32,); stp_copy((@n8)t.remote_id, (@n8)address.public_key, 32,);
+   t.remote_prefix% = stp_prefix((@n8)address.public_key,);
+   @Stp_Pq_Peer known = pq_key_find(q, (@n8)address.public_key,);
+   q.next_due% = 0;
+   sī known != 0 { sī pq_start_flight(q, e, t, known, a.applications, now, entropy,) == 0 { t.state% = 0; stp_connection_close(c, now, 7,); } #refer; }
+   t.state% = 1; t.kf_mask% = 0; t.kf_sent% = 0;
+   t.kf_fail% = now + 2 * PQ_COPY_GAP + PQ_KF_FRAGS * (179200 + 4480000 + 44800000) + PQ_KF_FAIL;
+   q.next_due% = 0;
+}
+/* Finish an attempt whose ServerHello is complete. */
+prōcēdūra pq_client_finish(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Pq_Tx t; @Stp_Connection c; n64 now;)
+{
+   @Stp_Pq_Ident_Slot s = q.idents[t.ident%];
+   // A migration publishes two events at once: wait (keeping the complete
+   // ServerHello) until the lifecycle output can take them.
+   sī t.migrate% && (e.pending_count% || e.pending.m% < 2 || stp_ring_has_space(e.port%.events%,) == 0 || e.association_serial% == 0xffff_ffff_ffff_ffff) { #refer; }
+   @Stp_Noise_Result r = campō_adlocā<Stp_Noise_Result,>(1,).i; @n64 choice = campō_adlocā<n64,>(1,).i;
+   n1 ok = s.used% && stp_equal((@n8)s.id.id, (@n8)t.local_public, 32,);
+   sī ok { ok = stp_pq_read_message_2(t.init, s.id, (@n8)t.sh, choice, r,); }
+   sī ok == 0 {
+      // Undecryptable ServerHello: keep the attempt, rerun the flight later.
+      q.hs_failed% = q.hs_failed% + 1; t.sh_mask% = 0; #refer;
+   }
+   @Stp_Endpoint_Peer p = (e.peers%)[t.peer%]; @Stp_Association a = c.association;
+   sī stp_applications_contains(a.applications, choice%,) == 0 {
+      stp_noise_wipe((@n8)r, quot_octētī(Stp_Noise_Result),); stp_endpoint_ready_dirty(e, p,); pq_tx_fail(e, t, c, now, 2,); #refer;
+   }
+   stp_pq_initiator_wipe(t.init,); t.state% = 0;
+   a.magic2% = choice%; stp_packet_crypto_init_ready(a.crypto, r, 1,); stp_copy(a.handshake_hash[0], (@n8)r.handshake_hash, 64,);
+   stp_noise_wipe((@n8)r, quot_octētī(Stp_Noise_Result),);
+   a.state% = 3; a.connected_ns% = now; q.hs_connected% = q.hs_connected% + 1;
+   n64 slot = t.peer%;
+   sī t.migrate% {
+      // Fresh association in the candidate: promote it over the live one
+      // (Disconnected REPLACED, then Connected); its first packet confirms
+      // the responder's candidate.
+      slot = t.migrate% - 1; stp_endpoint_replacement_promote(e, slot, now,); q.mig_done% = q.mig_done% + 1;
+   } nisī {
+      stp_connection_handshake_ready(c, now,);
+      stp_copy(p.local_ip[0], (@n8)t.local_ip, 16,); p.interface_index% = t.interface_index%; p.scope% = t.scope%;
+      stp_endpoint_peer_event(e, t.peer%,);
+   }
+   // This end initiated the association: schedule its self-migration.
+   sī slot < q.mig_count% && q.mig_interval% {
+      @Stp_Pq_Mig m = pq_mig(q, slot,); m.generation% = (e.peers%)[slot].generation%; m.ident% = t.ident%; m.next% = stp_math_add(now, q.mig_interval%,);
+      sī m.next% < q.mig_due% { q.mig_due% = m.next%; }
+   }
+}
+
+/* ------------------------------------------------------------ responder */
+
+/* Undo a slot this hello took: a fresh peer is removed, a replacement
+   candidate is released and its live parent forgets it. */
+prōcēdūra pq_unreserve(@Stp_Endpoint e; n64 slot; n1 candidate;)
+{
+   sī candidate {
+      @Stp_Endpoint_Peer parent = (e.peers%)[(e.peers%)[slot].replacement_parent% - 1];
+      sī parent.replacement% == slot + 1 { parent.replacement% = 0; }
+   }
+   stp_endpoint_remove(e, slot,);
+}
+
+/* KEM work for one complete ClientHello. 0: wait (event backpressure). */
+prōcēdūra pq_respond(@Stp_Pq_Engine q; @Stp_Endpoint e; @Stp_Pq_Rx x; n64 now; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{
+   sī e.pending_count% || stp_ring_has_space(e.port%.events%,) == 0 { #refer 0; }
+   sī stp_pq_bucket_take(q.hs_bucket, PQ_HS_PER_SEC, PQ_HS_PER_SEC, 1, now, 1,) == 0 { #refer 0; }
+   // Closed until expiry: later copies of a failed ClientHello cost no KEM work.
+   x.state% = 4; x.expiry% = now + PQ_REASM_LIFE;
+   @Stp_Pq_Responder st = (@Stp_Pq_Responder)campō_adlocā<Stp_Pq_Responder,>(1,).i;
+   n64 which = 0; n64 slot = 0; @Stp_Pq_Identity ident = 0;
+   // BLAKE3(message 1): a ClientHello an association (or candidate) was
+   // established from is never processed again (PROTOCOL.md pqIK3 replacement).
+   @n8 digest = campō_adlocā<n8,>(32,).i; stp_blake3((@n8)x.body, STP_PQ_MSG1_BYTES, digest,);
+   dum n64 i = 0; i < e.identities.m% && which == 0 {
+      @Stp_Endpoint_Identity s = (e.identities%)[i];
+      // Replacement work gate before any KEM work: a live association from this
+      // source to this identity admits one fresh hello per 250 ms (64/s per pump).
+      sī s.magic% == STP_MAGIC1_PQ && stp_endpoint_listening(e, i,) && stp_endpoint_replacement_admit(e, (@n8)x.ip, x.port%, s, now, digest,) {
+         @n64 sp = campō_adlocā<n64,>(1,).i; ident = pq_ident(q, s, sp,);
+         sī ident != 0 && stp_pq_read_message_1(st, ident, (@n8)x.body,) { which = i + 1; slot = sp%; }
+      }
+      i += 1;
+   }
+   sī which == 0 { q.hs_failed% = q.hs_failed% + 1; stp_pq_responder_wipe(st,); #refer 1; }
+   @Stp_Endpoint_Identity local = (e.identities%)[which - 1];
+   @n64 chosen = campō_adlocā<n64,>(1,).i;
+   sī stp_negotiate_offer_applications((@n8)st.offer, STP_PQ_OFFER_BYTES, e.applications, chosen,) == 0 { q.hs_failed% = q.hs_failed% + 1; stp_pq_responder_wipe(st,); #refer 1; }
+   @n8 remote = (@n8)st.peer.id;
+   @Stp_Endpoint_Address address = campō_adlocā<Stp_Endpoint_Address,>(1,).i; memoriam_statue([]Stp_Endpoint_Address.{.i=address;.m=1;},0,);
+   stp_copy((@n8)address.ip, (@n8)x.ip, 16,); address.port% = x.port%; address.magic% = STP_MAGIC1_PQ; stp_copy((@n8)address.public_key, remote, 32,);
+   @Stp_Endpoint_Key key = campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key, address,);
+   n64 found = stp_endpoint_find(e, key,); n1 fresh = found == 0;
+   sī fresh { found = stp_endpoint_insert(e, address, local,); }
+   sī found == 0 { q.dropped% = q.dropped% + 1; stp_pq_responder_wipe(st,); #refer 1; }
+   @Stp_Endpoint_Peer p = (e.peers%)[found - 1]; stp_endpoint_ready_dirty(e, p,); @Stp_Connection c = (@Stp_Connection)p.connection%;
+   // Confirmed parallel replacement: a fresh authenticated hello for a live
+   // association (same id, local identity, source and application) prepares one
+   // candidate; the old association stays live until the candidate is confirmed.
+   n1 candidate = 0;
+   sī fresh == 0 && p.active% == 1 && c.initialized% && c.association.state% == 3 {
+      n64 reserved = stp_endpoint_replacement_reserve(e, found - 1, local, remote, chosen%, now,);
+      sī reserved == 0 { q.dropped% = q.dropped% + 1; stp_pq_responder_wipe(st,); #refer 1; }
+      candidate = 1; found = reserved; fresh = 1;
+      p = (e.peers%)[found - 1]; c = (@Stp_Connection)p.connection%;
+   }
+   sī fresh {
+      @Stp_Connection_Setup setup = campō_adlocā<Stp_Connection_Setup,>(1,).i;
+      stp_connection_setup_begin(setup, (@n8)c, p.config%, now,);
+      n64 status = 0; dum status == 0 { status = stp_connection_setup_step(setup,); }
+      sī status != 1 { pq_unreserve(e, found - 1, candidate,); q.dropped% = q.dropped% + 1; stp_pq_responder_wipe(st,); #refer 1; }
+   }
+   @Stp_Association a = c.association;
+   n1 okay = (p.active% == 1 || (candidate && p.active% == 5)) && c.initialized% && (a.state% == 0 || a.state% == 1);
+   sī okay && a.state% == 1 {
+      // Simultaneous connect: the larger id answers, the smaller keeps initiating.
+      n64 i = 0; dum i < 32 && (remote + (@n8)i)% == local.public_key[i]% { i += 1; }
+      sī i == 32 || (remote + (@n8)i)% >= local.public_key[i]% { okay = 0; }
+      sī okay {
+         dum n64 k = 0; k < q.tx_count% { @Stp_Pq_Tx t = pq_tx(q, k,); sī t.state% != 0 && t.peer% == found - 1 { stp_pq_initiator_wipe(t.init,); t.state% = 0; } k += 1; }
+      }
+   }
+   sī okay == 0 { q.dropped% = q.dropped% + 1; stp_pq_responder_wipe(st,); #refer 1; }
+   @Stp_Noise_Result r = campō_adlocā<Stp_Noise_Result,>(1,).i;
+   []n8 rnd = campō_adlocā<n8,>(STP_PQ_RESPONDER_RANDOM,);
+   sī entropy(rnd.i, STP_PQ_RESPONDER_RANDOM,) == 0 { sī fresh { pq_unreserve(e, found - 1, candidate,); } stp_pq_responder_wipe(st,); #refer 1; }
+   pq_zero((@n8)x.reply, 11284,);
+   stp_pq_write_message_2(st, chosen%, rnd.i, (@n8)x.reply, r,);
+   stp_noise_wipe(rnd.i, STP_PQ_RESPONDER_RANDOM,); stp_pq_responder_wipe(st,);
+   n64 created = now; sī a.state% == 1 { created = a.created_ns%; }
+   memoriam_duplicā<Stp_Applications,>([]Stp_Applications.{.i=c.config.applications;.m=1;},[]Stp_Applications.{.i=e.applications;.m=1;},); stp_applications_copy(a.applications,e.applications,); a.magic2% = chosen%;
+   stp_noise_wipe((@n8)a.noise, quot_octētī(Stp_Noise),); pq_bind_identities(a, (@n8)local.public_key, (@n8)address.public_key,);
+   stp_packet_crypto_init_ready(a.crypto, r, 1,); stp_copy(a.handshake_hash[0], (@n8)r.handshake_hash, 64,);
+   stp_noise_wipe((@n8)r, quot_octētī(Stp_Noise_Result),);
+   a.hello_len% = 0; a.created_ns% = created; a.last_hello_sent_ns% = 0; a.connected_ns% = 0; a.state% = 2; stp_connection_response_ready(c, now,);
+   stp_copy(p.local_ip[0], (@n8)x.local_ip, 16,); p.interface_index% = x.interface_index%;
+   stp_copy(p.peer_hello_digest[0], digest, 32,); p.peer_hello_valid% = 1;
+   x.peer% = found - 1; x.generation% = p.generation%;
+   x.prefix% = stp_prefix((@n8)local.public_key,); x.fresh% = 0; x.expiry% = now + PQ_REASM_LIFE; x.state% = 3;
+   stp_pq_pacer_start(x.pacer, PQ_SH_FRAGS, now,);
+   q.hs_accepted% = q.hs_accepted% + 1;
+   #refer 1;
+}
+
+/* ------------------------------------------------------------ service */
+
+/* send(ctx, datagram, len, remote ip16, remote port, local ip16 or 0) -> sent. */
+#vulgā prōcēdūra stp_pq_service(@n8 endpoint; n64 now; @prōc(@n8; n64; -> n1;) entropy; @n8 ctx; @prōc(@n8; @n8; n64; @n8; n64; @n8; -> n1;) send; -> n64;)
+{
+   @Stp_Endpoint e = (@Stp_Endpoint)endpoint;
+   sī e.pq% == 0 { #refer PQ_NEVER; }
+   @Stp_Pq_Engine q = (@Stp_Pq_Engine)e.pq%; @n8 d = (@n8)q.dgram; n64 next = PQ_NEVER;
+   // 1. complete ClientHellos, oldest first, bounded per call
+   n64 work = 0;
+   dum work < PQ_WORK_PER_SERVICE {
+      n64 best = q.rx_count%; n64 serial = PQ_NEVER;
+      dum n64 k = 0; k < q.rx_count% { @Stp_Pq_Rx x = pq_rx(q, k,); sī x.state% == 2 && x.serial% < serial { serial = x.serial%; best = k; } k += 1; }
+      sī best == q.rx_count% { work = PQ_WORK_PER_SERVICE; }
+      aliter sī pq_respond(q, e, pq_rx(q, best,), now, entropy,) == 0 { sī next > now + 1000000 { next = now + 1000000; } work = PQ_WORK_PER_SERVICE; }
+      nisī { work += 1; now = q.clock%(); }
+   }
+   // 2. responder entries: expiry, ServerHello flights
+   dum n64 k = 0; k < q.rx_count% {
+      @Stp_Pq_Rx x = pq_rx(q, k,);
+      sī x.state% == 3 && now >= x.expiry% {
+         // Keep the ServerHello while the association awaits its first packet
+         // (state 2, at most 15 s): a client that lost the flight resends its
+         // ClientHello and gets the same ServerHello again.
+         @Stp_Endpoint_Peer p = (e.peers%)[x.peer%];
+         sī p.active% == 1 && p.generation% == x.generation% && ((@Stp_Connection)p.connection%).association.state% == 2 { x.expiry% = now + PQ_REASM_LIFE; }
+      }
+      sī x.state% != 0 && now >= x.expiry% { x.state% = 0; }
+      sī x.state% == 1 && x.expiry% < next { next = x.expiry%; }
+      sī x.state% == 3 {
+         // Confirmed (the client's first packet arrived) or gone: the client
+         // holds the ServerHello, stop the remaining copies (Rust).
+         @Stp_Endpoint_Peer xp = (e.peers%)[x.peer%];
+         sī (xp.active% != 1 && xp.active% != 5) || xp.generation% != x.generation% || ((@Stp_Connection)xp.connection%).association.state% != 2 { x.pacer.state% = 2; x.fresh% = 0; }
+         sī x.pacer.state% == 2 && x.fresh% == PQ_ALL_CH { x.fresh% = 0; stp_pq_pacer_start(x.pacer, PQ_SH_FRAGS, now,); }
+         n64 i = stp_pq_pacer_next(x.pacer, now,);
+         dum i != PQ_NEVER {
+            pq_reply_header(d, x.prefix%, i,); stp_copy(d + (@n8)6, (@n8)x.hs, 8,);
+            pq_put_slice(d + (@n8)14, (@n8)x.reply, STP_PQ_MSG2_BYTES, PQ_SLICE, i,);
+            sī send(ctx, d, STP_PQ_DGRAM, (@n8)x.ip, x.port%, (@n8)x.local_ip,) { q.sent% = q.sent% + 1; }
+            i = stp_pq_pacer_next(x.pacer, now,);
+         }
+         n64 due = stp_pq_pacer_due(x.pacer,); sī due < next { next = due; }
+         sī x.expiry% < next { next = x.expiry%; }
+      }
+      k += 1;
+   }
+   // 3. key fetch replies
+   dum n64 k = 0; k < PQ_KF_OUT {
+      @Stp_Pq_Kf_Out o = q.kf[k];
+      sī o.state% == 1 {
+         n64 w = pq_listening(e, (@n8)o.id,); @Stp_Pq_Identity ident = 0;
+         sī w { ident = pq_ident(q, (e.identities%)[w - 1], (@n64)campō_adlocā<n64,>(1,).i,); }
+         sī ident == 0 { o.state% = 0; }
+         nisī {
+            n64 i = stp_pq_pacer_next(o.pacer, now,);
+            dum i != PQ_NEVER {
+               pq_reply_header(d, stp_prefix((@n8)o.id,), PQ_KF_CODE + i,);
+               pq_put_slice(d + (@n8)6, (@n8)ident.blob, STP_PQ_BLOB_BYTES, PQ_KF_SLICE, i,);
+               sī send(ctx, d, STP_PQ_DGRAM, (@n8)o.ip, o.port%, (@n8)o.local_ip,) { q.sent% = q.sent% + 1; }
+               i = stp_pq_pacer_next(o.pacer, now,);
+            }
+            sī o.pacer.state% == 2 { o.state% = 0; q.kf_answered% = q.kf_answered% + 1; }
+            nisī { n64 due = stp_pq_pacer_due(o.pacer,); sī due < next { next = due; } }
+         }
+      }
+      k += 1;
+   }
+   // 4. self-migrations due
+   sī q.mig_interval% && now >= q.mig_due% {
+      n64 due = PQ_NEVER;
+      dum n64 i = 0; i < q.mig_count% {
+         @Stp_Pq_Mig m = pq_mig(q, i,); @Stp_Endpoint_Peer p = (e.peers%)[i];
+         sī m.next% != 0 && p.active% == 1 && p.generation% == m.generation% {
+            sī now >= m.next% { pq_migrate_start(q, e, i, now, entropy,); }
+            sī m.next% < due { due = m.next%; }
+         } aliter sī m.next% != 0 && (p.active% != 1 || p.generation% != m.generation%) { m.next% = 0; }
+         i += 1;
+      }
+      q.mig_due% = due;
+   }
+   // 5. client attempts
+   dum n64 k = 0; k < q.tx_count% {
+      @Stp_Pq_Tx t = pq_tx(q, k,);
+      sī t.state% != 0 {
+         @Stp_Connection c = pq_tx_connection(e, t, now,);
+         sī c == 0 { stp_pq_initiator_wipe(t.init,); t.state% = 0; }
+      }
+      sī t.state% == 1 {
+         @Stp_Connection c = pq_tx_connection(e, t, now,);
+         sī t.kf_sent% == 0 {
+            pq_zero(d, STP_PQ_DGRAM,); stp_store_le(d, 6, STP_MAGIC1_PQ + 60,); stp_copy(d + (@n8)6, (@n8)t.remote_id, 32,);
+            sī send(ctx, d, STP_PQ_DGRAM, (@n8)t.ip, t.port%, (@n8)0,) { q.sent% = q.sent% + 1; }
+            t.kf_sent% = 1;
+         }
+         sī t.kf_mask% == PQ_ALL_KF {
+            @Stp_Pq_Peer peer = campō_adlocā<Stp_Pq_Peer,>(1,).i;
+            sī stp_pq_peer_from_blob(peer, (@n8)t.kf,) && stp_equal((@n8)peer.id, (@n8)t.remote_id, 32,) {
+               pq_key_store(q, peer,); q.kf_fetched% = q.kf_fetched% + 1;
+               sī pq_start_flight(q, e, t, peer, c.association.applications, now, entropy,) == 0 { pq_tx_fail(e, t, c, now, 7,); }
+            } nisī { pq_tx_fail(e, t, c, now, 7,); }
+         } aliter sī now >= t.kf_fail% { pq_tx_fail(e, t, c, now, 2,); }
+         nisī { sī t.kf_fail% < next { next = t.kf_fail%; } }
+      }
+      sī t.state% == 2 {
+         @Stp_Connection c = pq_tx_connection(e, t, now,);
+         sī t.sh_mask% == PQ_ALL_SH { pq_client_finish(q, e, t, c, now,); }
+      }
+      sī t.state% == 2 {
+         sī t.pacer.state% == 2 && now >= t.pacer.end% + PQ_CH_RETRY { t.sh_mask% = 0; stp_pq_pacer_start(t.pacer, PQ_CH_FRAGS, now,); }
+         n64 i = stp_pq_pacer_next(t.pacer, now,);
+         dum i != PQ_NEVER {
+            stp_store_le(d, 6, STP_MAGIC1_PQ + 2 * i,); stp_copy(d + (@n8)6, (@n8)t.hs, 8,);
+            pq_put_slice(d + (@n8)14, (@n8)t.ch, STP_PQ_MSG1_BYTES, PQ_SLICE, i,);
+            sī send(ctx, d, STP_PQ_DGRAM, (@n8)t.ip, t.port%, (@n8)0,) { q.sent% = q.sent% + 1; }
+            i = stp_pq_pacer_next(t.pacer, now,);
+         }
+         n64 due = stp_pq_pacer_due(t.pacer,); sī t.pacer.state% == 2 { due = t.pacer.end% + PQ_CH_RETRY; }
+         sī due < next { next = due; }
+      }
+      k += 1;
+   }
+   sī q.mig_interval% && q.mig_due% < next { next = q.mig_due%; }
+   q.next_due% = next;
+   #refer next;
+}

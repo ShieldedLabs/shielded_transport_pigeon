@@ -1,0 +1,76 @@
+// Pool window arithmetic against Rust src/pool_window.rs (Shielded Labs STP V7-6).
+// Replays the deterministic xorshift trace of the Rust reference test
+// (brevis_ref_trace, see pool_window_ref.txt) and prints one line per pass in the
+// same format; the expected output is pool_window_ref.txt beside this file:
+//   clb --ai ... pool_window_test.lbc -o /tmp/pwt && /tmp/pwt | cmp - bench/pool_window_ref.txt
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = pool_window_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../pool_window.lbc"
+#invocā "../fec/math.lbc"
+
+prius K = 5;
+variābilis [K]Stp_Pool_View views;
+variābilis [K]Stp_Pool_Conn conns;
+variābilis Stp_Pool_Window win;
+variābilis Stp_Pool_Gate gate;
+variābilis n64 xs_state;
+
+prōcēdūra xs(-> n64;) { n64 x = xs_state%; x ^= x << 13; x ^= x >> 7; x ^= x << 17; xs_state% = x; #refer x; }
+
+prōcēdūra pool_window_test_main() {
+    stp_pool_window_init(win, 1500,); stp_pool_gate_init(gate,);
+    xs_state% = 0x9e3779b97f4a7c15;
+    n64 now = 5000000000; n64 acked_total = 0; n64 refusals = 0;
+    n64 k = 0;
+    dum k < K {
+        @Stp_Pool_View c = views[k];
+        c.active% = 1; c.base_ns% = (20 + 10 * k) * 1000000; c.srtt_ns% = 0; c.acked_bytes% = 0; c.lost% = 0; c.last_ack_ns% = now;
+        c.sent_bytes% = 0; c.sent_pkts% = 0; c.inflight_pkts% = 0; c.acked_pkts% = 0;
+        stp_pool_conn_init(conns[k],);
+        k += 1;
+    }
+    n64 pass = 0;
+    dum pass < 1200 {
+        now += 1000000 + xs() ? 20000000;
+        n64 phase = pass / 100;
+        k = 0;
+        dum k < K {
+            @Stp_Pool_View c = views[k];
+            n64 r = xs();
+            c.active% = (phase == 9 || phase == 10) == 0 || k == 0;
+            sī phase == 11 { c.active% = k < 3; }
+            n64 sent = 0; sī c.active% { sent = r ? 6; }
+            c.sent_pkts% += sent; c.sent_bytes% += sent * (900 + (r >> 8) ? 600);
+            n1 silent = phase == 3 || (phase == 4 && pass ? 100 < 30);
+            n64 ack = 0; sī silent == 0 { ack = (r >> 16) ? 6; }
+            ack = stp_math_min(ack, c.inflight_pkts% + sent,);
+            c.inflight_pkts% = c.inflight_pkts% + sent - ack;
+            n64 lost = 0;
+            n1 lossy = phase == 3 || phase == 6 || phase == 7;
+            sī lossy && (r >> 24) ? 7 == 0 && c.inflight_pkts% > 0 { lost = 1 + (r >> 28) ? stp_math_min(c.inflight_pkts%, 3,); }
+            c.inflight_pkts% -= lost; c.lost% += lost;
+            c.acked_pkts% += ack; c.acked_bytes% = c.acked_pkts% * 1500; acked_total += ack * (1000 + (r >> 32) ? 500);
+            sī ack > 0 { c.last_ack_ns% = now; }
+            sī phase == 5 { c.srtt_ns% = c.base_ns% + 120000000 + (r >> 40) ? 30000000; }
+            aliter sī pass < 3 { c.srtt_ns% = 0; }
+            nisī { c.srtt_ns% = c.base_ns% + (r >> 40) ? 40000000; }
+            k += 1;
+        }
+        sī xs() ? 3 != 0 { refusals += xs() ? 3; }
+        n64 waiting = 0;
+        k = 0;
+        dum k < K { sī views[k].active% && views[k].inflight_pkts% ? 2 == 0 { waiting += 1; } k += 1; }
+        stp_pool_gate_pass_start(gate, waiting,);
+        stp_pool_pass_begin(win, now,);
+        k = 0;
+        dum k < K { stp_pool_pass_view(win, conns[k], views[k],); k += 1; }
+        s64 budget; n64 has; (budget, has,) = stp_pool_pass_end(win, acked_total, refusals,);
+        n64 notes = xs() ? 3;
+        dum notes { stp_pool_gate_note_waiting(gate,); notes -= 1; }
+        sī has { print("{} {} ", pass, budget,); } nisī { print("{} none ", pass,); }
+        print("w={} held={} e={} silent={} floor={} handoff={}", win.w%, win.held%, win.e_bps%, win.silent%, stp_pool_floor_pps(win,), stp_pool_handoff_pps(win,),);
+        print(" share={},{} slow={} probe_w={}\n", stp_pool_gate_share(gate, STP_POOL_PLAN_TOTAL, 1,), stp_pool_gate_share(gate, STP_POOL_PLAN_TOTAL, 0,), win.slow_start%, win.probe_w%,);
+        pass += 1;
+    }
+    cli_exit(0,);
+}

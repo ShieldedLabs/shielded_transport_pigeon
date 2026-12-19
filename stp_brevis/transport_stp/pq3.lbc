@@ -1,0 +1,284 @@
+// pqIK3: STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3, the post-quantum
+// hybrid handshake (PROTOCOL.md "pqIK3 post-quantum handshake"), bit-exact with
+// the Rust reference src/pq3.rs. Pure computation: identities from a 128-byte
+// seed, the four message operations and Split. The wire (fragments, pacing,
+// reassembly, KeyFetch) is pq_wire.lbc; the endpoint integration is pump/pq.lbc.
+//
+// Randomness is supplied by the caller in the reference's draw order:
+//   initiator 192 = e.x25519 32 | e.mlkem d||z 64 | e.hqc seed 32 | skem_L m 32 | skem_H m 16, salt 16
+//   responder 160 = re 32 | ekem_L m 32 | ekem_H m 16, salt 16 | skem_L m 32 | skem_H m 16, salt 16
+#invocā "wire.lbc"
+#invocā "noise.lbc"
+#vulgā Stp_Noise_Result;
+#invocā "../fulcra/blake3.lbc"
+#vulgā Blake3_Ctx;
+#invocā "../fulcra/ml_kem.lbc"
+#invocā "../fulcra/hqc.lbc"
+#invocā "../fulcra/x25519.lbc"
+#invocā "../fulcra/chacha20_poly1305.lbc"
+
+#vulgā prius STP_PQ_SEED_BYTES = 128;
+#vulgā prius STP_PQ_BLOB_BYTES = 3457;
+#vulgā prius STP_PQ_MSG1_BYTES = 12980; // 12451 + encrypted 513-byte offer (529)
+#vulgā prius STP_PQ_MSG2_BYTES = 11098;
+#vulgā prius STP_PQ_INITIATOR_RANDOM = 192;
+#vulgā prius STP_PQ_RESPONDER_RANDOM = 160;
+
+/* A local pqIK3 identity: the seed and everything derived from it. */
+#vulgā plexus Stp_Pq_Identity {
+   [128]n8 seed;            /* x25519 sk 32 | mlkem d||z 64 | hqc keygen seed 32 */
+   [3457]n8 blob;           /* x25519 pk 32 | mlkem ek 1184 | hqc pk 2241 */
+   [32]n8 id;
+   [2400]n8 mlkem_dk;
+}
+/* A peer's public keys (validated blob) and id. */
+#vulgā plexus Stp_Pq_Peer {
+   [3457]n8 blob;
+   [32]n8 id;
+}
+#vulgā plexus Stp_Pq_Sym {
+   [32]n8 h; [32]n8 ck; [32]n8 k; n64 n;
+}
+/* Initiator between message 1 and message 2. */
+#vulgā plexus Stp_Pq_Initiator {
+   Stp_Pq_Sym sym;
+   [32]n8 e_secret;
+   [2400]n8 e_mlkem_dk;
+   [32]n8 e_hqc_seed;
+   [2241]n8 e_hqc_pk;
+   [32]n8 remote_id;
+   [32]n8 remote_x;
+}
+/* Responder between reading message 1 and writing message 2. */
+#vulgā plexus Stp_Pq_Responder {
+   Stp_Pq_Sym sym;
+   [32]n8 e_x;
+   [1184]n8 e_mlkem_ek;
+   [2241]n8 e_hqc_pk;
+   Stp_Pq_Peer peer;
+   [513]n8 offer;           /* STP_PQ_OFFER_BYTES: count byte + 64 LE u64 slots */
+}
+
+
+prōcēdūra stp_pq_wipe(@n8 p; n64 len;) { stp_noise_wipe(p, len,); }
+
+/* id = BLAKE3.derive_key("STP PQ3 identity v1", magic1_le6 || blob) */
+#vulgā prōcēdūra stp_pq_identity_id(@n8 blob; @n8 out32;) {
+   @Blake3_Ctx c = campō_adlocā<Blake3_Ctx,>(1,).i;
+   []n8 m = campō_adlocā<n8,>(6,);
+   stp_store_le(m.i, 6, STP_MAGIC1_PQ,);
+   []n8 context = u"STP PQ3 identity v1";
+   blake3_init_derive_key(c, context.i, context.m,);
+   blake3_update(c, m.i, 6,); blake3_update(c, blob, STP_PQ_BLOB_BYTES,);
+   blake3_final(c, out32,);
+}
+
+#vulgā prōcēdūra stp_pq_identity_from_seed(@Stp_Pq_Identity id; @n8 seed128;) {
+   stp_copy((@n8)id.seed, seed128, 128,);
+   stp_x25519_public(seed128, (@n8)id.blob,);
+   mlkem768_keygen(seed128 + (@n8)32, (@n8)id.blob + (@n8)32, (@n8)id.mlkem_dk,);
+   hqc128_keygen(seed128 + (@n8)96, (@n8)id.blob + (@n8)1216,);
+   stp_pq_identity_id((@n8)id.blob, (@n8)id.id,);
+}
+#vulgā prōcēdūra stp_pq_identity_wipe(@Stp_Pq_Identity id;) {
+   stp_pq_wipe((@n8)id.seed, 128,); stp_pq_wipe((@n8)id.mlkem_dk, 2400,);
+}
+
+/* Validates a blob (the ML-KEM modulus check; X25519 and HQC take any bytes). */
+#vulgā prōcēdūra stp_pq_peer_from_blob(@Stp_Pq_Peer p; @n8 blob; -> n1;) {
+   sī mlkem768_ek_check(blob + (@n8)32,) == 0 { #refer 0; }
+   stp_copy((@n8)p.blob, blob, STP_PQ_BLOB_BYTES,);
+   stp_pq_identity_id(blob, (@n8)p.id,);
+   #refer 1;
+}
+
+/* ------------------------------------------------- symmetric state (BLAKE3) */
+
+prōcēdūra stp_pq_hmac(@n8 key32; @n8 a; n64 alen; @n8 b; n64 blen; @n8 out32;) {
+   []n8 pad = campō_adlocā<n8,>(64,);
+   []n8 inner = campō_adlocā<n8,>(32,);
+   @Blake3_Ctx c = campō_adlocā<Blake3_Ctx,>(1,).i;
+   dum n64 i = 0; i < 64 { n64 k = 0; sī i < 32 { k = (n64)(key32 + (@n8)i)%; } pad[i]% = (n8)(k ^ 0x36); i += 1; }
+   blake3_init(c,); blake3_update(c, pad.i, 64,); blake3_update(c, a, alen,); blake3_update(c, b, blen,); blake3_final(c, inner.i,);
+   dum n64 i = 0; i < 64 { pad[i]% = (n8)((n64)pad[i]% ^ 0x36 ^ 0x5c); i += 1; }
+   blake3_init(c,); blake3_update(c, pad.i, 64,); blake3_update(c, inner.i, 32,); blake3_final(c, out32,);
+   stp_pq_wipe(pad.i, 64,); stp_pq_wipe(inner.i, 32,);
+}
+/* Noise HKDF with two outputs */
+prōcēdūra stp_pq_hkdf(@n8 ck32; @n8 ikm; n64 len; @n8 out1; @n8 out2;) {
+   []n8 temp = campō_adlocā<n8,>(32,);
+   []n8 one = campō_adlocā<n8,>(33,);
+   stp_pq_hmac(ck32, ikm, len, ikm, 0, temp.i,);
+   one[0]% = 1;
+   stp_pq_hmac(temp.i, one.i, 1, one.i, 0, one.i,);
+   stp_copy(out1, one.i, 32,);
+   one[32]% = 2;
+   stp_pq_hmac(temp.i, one.i, 33, one.i, 0, out2,);
+   stp_pq_wipe(temp.i, 32,); stp_pq_wipe(one.i, 33,);
+}
+prōcēdūra stp_pq_mix_hash(@Stp_Pq_Sym s; @n8 data; n64 len;) {
+   @Blake3_Ctx c = campō_adlocā<Blake3_Ctx,>(1,).i;
+   blake3_init(c,); blake3_update(c, (@n8)s.h, 32,); blake3_update(c, data, len,); blake3_final(c, (@n8)s.h,);
+}
+prōcēdūra stp_pq_mix_key(@Stp_Pq_Sym s; @n8 ikm; n64 len;) {
+   stp_pq_hkdf((@n8)s.ck, ikm, len, (@n8)s.ck, (@n8)s.k,); s.n% = 0;
+}
+prōcēdūra stp_pq_mix_kem(@Stp_Pq_Sym s; @n8 ct; n64 ctlen; @n8 ss32;) {
+   stp_pq_mix_hash(s, ct, ctlen,); stp_pq_mix_key(s, ss32, 32,);
+}
+prōcēdūra stp_pq_mix_dh(@Stp_Pq_Sym s; @n8 secret32; @n8 public32;) {
+   []n8 dh = campō_adlocā<n8,>(32,);
+   stp_x25519(secret32, public32, dh.i,);   /* all-zero results are not rejected (as the reference) */
+   stp_pq_mix_key(s, dh.i, 32,); stp_pq_wipe(dh.i, 32,);
+}
+prōcēdūra stp_pq_encrypt_hash(@Stp_Pq_Sym s; @n8 input; n64 len; @n8 output;) {
+   []n8 nonce = campō_adlocā<n8,>(12,);
+   stp_noise_nonce(s.n%, nonce.i,);
+   chacha20_poly1305_encrypt((@n8)s.k, nonce.i, (@n8)s.h, 32, input, len, output, output + (@n8)len,);
+   s.n% = s.n% + 1;
+   stp_pq_mix_hash(s, output, len + 16,);
+}
+prōcēdūra stp_pq_decrypt_hash(@Stp_Pq_Sym s; @n8 input; n64 len; @n8 output; -> n1;) {
+   []n8 nonce = campō_adlocā<n8,>(12,);
+   stp_noise_nonce(s.n%, nonce.i,);
+   sī chacha20_poly1305_decrypt((@n8)s.k, nonce.i, (@n8)s.h, 32, input, len, output, input + (@n8)len,) == 0 { #refer 0; }
+   s.n% = s.n% + 1;
+   stp_pq_mix_hash(s, input, len + 16,);
+   #refer 1;
+}
+prōcēdūra stp_pq_sym_init(@Stp_Pq_Sym s; @n8 responder_id32;) {
+   []n8 name = u"STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3";
+   stp_blake3(name.i, name.m, (@n8)s.h,);
+   stp_copy((@n8)s.ck, (@n8)s.h, 32,);
+   s.n% = 0;
+   []n8 m = campō_adlocā<n8,>(6,);
+   stp_store_le(m.i, 6, STP_MAGIC1_PQ,);
+   stp_pq_mix_hash(s, m.i, 6,);
+   stp_pq_mix_hash(s, responder_id32, 32,);
+}
+/* k1 (initiator to responder), k2, then one Noise REKEY each; hash = h || 32 zero */
+prōcēdūra stp_pq_split(@Stp_Pq_Sym s; n1 initiator; @n8 remote_id; n64 magic2; @Stp_Noise_Result r;) {
+   []n8 k1 = campō_adlocā<n8,>(32,); []n8 k2 = campō_adlocā<n8,>(32,);
+   stp_pq_hkdf((@n8)s.ck, k1.i, 0, k1.i, k2.i,);
+   sī initiator { stp_noise_rekey(k1.i, (@n8)r.outgoing,); stp_noise_rekey(k2.i, (@n8)r.incoming,); }
+   nisī { stp_noise_rekey(k2.i, (@n8)r.outgoing,); stp_noise_rekey(k1.i, (@n8)r.incoming,); }
+   memoriam_statue([]n8.{.i=(@n8)r.handshake_hash;.m=64;},0,);
+   stp_copy((@n8)r.handshake_hash, (@n8)s.h, 32,);
+   stp_copy((@n8)r.remote, remote_id, 32,);
+   r.valid% = 1; r.magic2% = magic2;
+   stp_pq_wipe(k1.i, 32,); stp_pq_wipe(k2.i, 32,);
+   stp_pq_wipe((@n8)s.ck, 32,); stp_pq_wipe((@n8)s.k, 32,);
+}
+/* Split keys before REKEY (test vectors only) */
+#vulgā prōcēdūra stp_pq_split_raw(@Stp_Pq_Sym s; @n8 i2r; @n8 r2i;) {
+   stp_pq_hkdf((@n8)s.ck, i2r, 0, i2r, r2i,);
+}
+
+/* ------------------------------------------------------------- messages */
+
+/* -> e, es, skem_L, skem_H, s, ss, payload(offer 513). msg1 is 12980 bytes. */
+#vulgā prōcēdūra stp_pq_write_message_1(@Stp_Pq_Initiator st; @Stp_Pq_Identity local; @Stp_Pq_Peer remote; @n8 offer513; @n8 random192; @n8 msg1;) {
+   @Stp_Pq_Sym s = st.sym;
+   stp_pq_sym_init(s, (@n8)remote.id,);
+   stp_copy((@n8)st.remote_id, (@n8)remote.id, 32,);
+   stp_copy((@n8)st.remote_x, (@n8)remote.blob, 32,);
+   stp_copy((@n8)st.e_secret, random192, 32,);
+   stp_x25519_public((@n8)st.e_secret, msg1,);
+   mlkem768_keygen(random192 + (@n8)32, msg1 + (@n8)32, (@n8)st.e_mlkem_dk,);
+   stp_copy((@n8)st.e_hqc_seed, random192 + (@n8)96, 32,);
+   hqc128_keygen((@n8)st.e_hqc_seed, msg1 + (@n8)1216,);
+   stp_copy((@n8)st.e_hqc_pk, msg1 + (@n8)1216, 2241,);
+   stp_pq_mix_hash(s, msg1, 32,);
+   stp_pq_mix_hash(s, msg1 + (@n8)32, 1184,);
+   stp_pq_mix_hash(s, msg1 + (@n8)1216, 2241,);
+   stp_pq_mix_dh(s, (@n8)st.e_secret, (@n8)remote.blob,);
+   []n8 ss = campō_adlocā<n8,>(32,);
+   mlkem768_encaps((@n8)remote.blob + (@n8)32, random192 + (@n8)128, msg1 + (@n8)3457, ss.i,);
+   stp_pq_mix_kem(s, msg1 + (@n8)3457, 1088, ss.i,);
+   hqc128_encaps((@n8)remote.blob + (@n8)1216, random192 + (@n8)160, random192 + (@n8)176, msg1 + (@n8)4545, ss.i,);
+   stp_pq_mix_kem(s, msg1 + (@n8)4545, 4433, ss.i,);
+   stp_pq_encrypt_hash(s, (@n8)local.blob, STP_PQ_BLOB_BYTES, msg1 + (@n8)8978,);
+   stp_pq_mix_dh(s, (@n8)local.seed, (@n8)remote.blob,);
+   stp_pq_encrypt_hash(s, offer513, STP_PQ_OFFER_BYTES, msg1 + (@n8)12451,);
+   stp_pq_wipe(ss.i, 32,);
+}
+
+/* Responder: parse and authenticate message 1 under a local identity. */
+#vulgā prōcēdūra stp_pq_read_message_1(@Stp_Pq_Responder st; @Stp_Pq_Identity local; @n8 msg1; -> n1;) {
+   @Stp_Pq_Sym s = st.sym;
+   sī mlkem768_ek_check(msg1 + (@n8)32,) == 0 { #refer 0; }
+   stp_pq_sym_init(s, (@n8)local.id,);
+   stp_copy((@n8)st.e_x, msg1, 32,);
+   stp_copy((@n8)st.e_mlkem_ek, msg1 + (@n8)32, 1184,);
+   stp_copy((@n8)st.e_hqc_pk, msg1 + (@n8)1216, 2241,);
+   stp_pq_mix_hash(s, msg1, 32,);
+   stp_pq_mix_hash(s, msg1 + (@n8)32, 1184,);
+   stp_pq_mix_hash(s, msg1 + (@n8)1216, 2241,);
+   stp_pq_mix_dh(s, (@n8)local.seed, msg1,);
+   []n8 ss = campō_adlocā<n8,>(32,);
+   mlkem768_decaps((@n8)local.mlkem_dk, msg1 + (@n8)3457, ss.i,);
+   stp_pq_mix_kem(s, msg1 + (@n8)3457, 1088, ss.i,);
+   hqc128_decaps((@n8)local.seed + (@n8)96, (@n8)local.blob + (@n8)1216, msg1 + (@n8)4545, ss.i,);
+   stp_pq_mix_kem(s, msg1 + (@n8)4545, 4433, ss.i,);
+   stp_pq_wipe(ss.i, 32,);
+   []n8 blob = campō_adlocā<n8,>(3457,);
+   sī stp_pq_decrypt_hash(s, msg1 + (@n8)8978, STP_PQ_BLOB_BYTES, blob.i,) == 0 { #refer 0; }
+   sī stp_pq_peer_from_blob(st.peer, blob.i,) == 0 { #refer 0; }
+   stp_pq_mix_dh(s, (@n8)local.seed, (@n8)st.peer.blob,);
+   sī stp_pq_decrypt_hash(s, msg1 + (@n8)12451, STP_PQ_OFFER_BYTES, (@n8)st.offer,) == 0 { #refer 0; }
+   #refer 1;
+}
+
+/* <- e, ee, se, ekem_L, ekem_H, skem_L, skem_H, payload(choice 8). msg2 is 11098 bytes. */
+#vulgā prōcēdūra stp_pq_write_message_2(@Stp_Pq_Responder st; n64 choice; @n8 random160; @n8 msg2; @Stp_Noise_Result r;) {
+   @Stp_Pq_Sym s = st.sym;
+   []n8 re = campō_adlocā<n8,>(32,);
+   stp_copy(re.i, random160, 32,);
+   stp_x25519_public(re.i, msg2,);
+   stp_pq_mix_hash(s, msg2, 32,);
+   stp_pq_mix_dh(s, re.i, (@n8)st.e_x,);
+   stp_pq_mix_dh(s, re.i, (@n8)st.peer.blob,);
+   []n8 ss = campō_adlocā<n8,>(32,);
+   mlkem768_encaps((@n8)st.e_mlkem_ek, random160 + (@n8)32, msg2 + (@n8)32, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)32, 1088, ss.i,);
+   hqc128_encaps((@n8)st.e_hqc_pk, random160 + (@n8)64, random160 + (@n8)80, msg2 + (@n8)1120, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)1120, 4433, ss.i,);
+   mlkem768_encaps((@n8)st.peer.blob + (@n8)32, random160 + (@n8)96, msg2 + (@n8)5553, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)5553, 1088, ss.i,);
+   hqc128_encaps((@n8)st.peer.blob + (@n8)1216, random160 + (@n8)128, random160 + (@n8)144, msg2 + (@n8)6641, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)6641, 4433, ss.i,);
+   []n8 c = campō_adlocā<n8,>(8,);
+   stp_store_le(c.i, 8, choice,);
+   stp_pq_encrypt_hash(s, c.i, 8, msg2 + (@n8)11074,);
+   stp_pq_wipe(ss.i, 32,); stp_pq_wipe(re.i, 32,);
+   sī r != 0 { stp_pq_split(s, 0, (@n8)st.peer.id, choice, r,); }
+}
+
+/* Initiator: authenticate message 2; on success fills r and *choice. */
+#vulgā prōcēdūra stp_pq_read_message_2(@Stp_Pq_Initiator st; @Stp_Pq_Identity local; @n8 msg2; @n64 choice; @Stp_Noise_Result r; -> n1;) {
+   @Stp_Pq_Sym s = st.sym;
+   stp_pq_mix_hash(s, msg2, 32,);
+   stp_pq_mix_dh(s, (@n8)st.e_secret, msg2,);
+   stp_pq_mix_dh(s, (@n8)local.seed, msg2,);
+   []n8 ss = campō_adlocā<n8,>(32,);
+   mlkem768_decaps((@n8)st.e_mlkem_dk, msg2 + (@n8)32, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)32, 1088, ss.i,);
+   hqc128_decaps((@n8)st.e_hqc_seed, (@n8)st.e_hqc_pk, msg2 + (@n8)1120, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)1120, 4433, ss.i,);
+   mlkem768_decaps((@n8)local.mlkem_dk, msg2 + (@n8)5553, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)5553, 1088, ss.i,);
+   hqc128_decaps((@n8)local.seed + (@n8)96, (@n8)local.blob + (@n8)1216, msg2 + (@n8)6641, ss.i,);
+   stp_pq_mix_kem(s, msg2 + (@n8)6641, 4433, ss.i,);
+   stp_pq_wipe(ss.i, 32,);
+   []n8 c = campō_adlocā<n8,>(8,);
+   sī stp_pq_decrypt_hash(s, msg2 + (@n8)11074, 8, c.i,) == 0 { #refer 0; }
+   choice% = stp_load_le(c.i, 8,);
+   sī r != 0 { stp_pq_split(s, 1, (@n8)st.remote_id, choice%, r,); }
+   #refer 1;
+}
+#vulgā prōcēdūra stp_pq_initiator_wipe(@Stp_Pq_Initiator st;) {
+   stp_pq_wipe((@n8)st, quot_octētī(Stp_Pq_Initiator),);
+}
+#vulgā prōcēdūra stp_pq_responder_wipe(@Stp_Pq_Responder st;) {
+   stp_pq_wipe((@n8)st, quot_octētī(Stp_Pq_Responder),);
+}

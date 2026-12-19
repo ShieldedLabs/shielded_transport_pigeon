@@ -1,0 +1,251 @@
+// Serialized, bounded-descriptor virtual memory. Callbacks are transactional:
+// back returns zero-filled backing or leaves the range unchanged on failure;
+// drop returns the whole range or leaves it accessible/owned on failure.
+#invocā "wire.lbc"
+#vulgā prius STP_MEMORY_EXTENTS=4096;
+#vulgā plexus Stp_Memory_Extent {
+   n64 offset; n64 bytes; n64 backed; n64 next; n64 used; n64 generation; n64 state;
+   // Physical prefix; dirty is the possibly-stale prefix. Admission scrubs only
+   // its newly exposed overlap. Free/retire never zero an unbounded message.
+   n64 retained; n64 idle_since; n64 dirty;
+   // Public API (transport_stp.lbc): sends of this extent still in flight.
+   n64 refs;
+}
+#vulgā plexus Stp_Memory {
+   @n8 base; n64 bytes; n64 page; n64 limit; n64 used; n64 peak; n64 serial;
+   @prōc(@n8; n64; -> n1;) back; @prōc(@n8; n64; -> n1;) drop;
+   [STP_MEMORY_EXTENTS]Stp_Memory_Extent extents;
+   n64 allocations; n64 refusals; n64 released_bytes;
+   n64 minimum; n64 backed; n64 cached; n64 retain; n64 grace; n64 now; n64 cursor;
+   n64 refusal_budget; n64 refusal_os; n64 refusal_descriptors; n64 refusal_address;
+   n64 back_calls; n64 drop_calls; n64 scrubbed_bytes; n64 trim_dirty;
+   // Optional: return a page-aligned range to demand-zero IN PLACE. It stays
+   // accessible and owned; only its contents and resident pages are released.
+   // Zero means the platform has no such operation (callers clear explicitly).
+   @prōc(@n8; n64; -> n1;) discard; n64 discard_calls; n64 discarded_bytes;
+}
+prōcēdūra memory_back_os(@Stp_Memory m; @n8 data; n64 bytes; -> n1;)
+{ m.back_calls%+=1; #refer m.back%(data,bytes,); }
+prōcēdūra memory_drop_os(@Stp_Memory m; @n8 data; n64 bytes; -> n1;)
+{ m.drop_calls%+=1; #refer m.drop%(data,bytes,); }
+#vulgā prōcēdūra stp_memory_setup(@Stp_Memory m; @n8 base; n64 bytes; n64 page; n64 limit; @prōc(@n8; n64; -> n1;) back; @prōc(@n8; n64; -> n1;) drop; -> n1;)
+{
+   sī base==0 || page<4096 || (page & (page-1)) || ((n64)base & (page-1)) || bytes<page || (bytes & (page-1)) || (n64)base+bytes<(n64)base || back==0 || drop==0 { #refer 0; }
+   memoriam_statue([]Stp_Memory.{.i=m;.m=1;},0,); m.base%=base; m.bytes%=bytes; m.page%=page; m.limit%=limit & (0-page); m.back%=back; m.drop%=drop;
+   m.extents[0].bytes%=bytes; m.extents[0].next%=STP_MEMORY_EXTENTS; #refer 1;
+}
+#vulgā prōcēdūra stp_memory_set_discard(@Stp_Memory m; @prōc(@n8; n64; -> n1;) discard;)
+{ m.discard%=discard; }
+// Zero [data,data+bytes) inside one live allocation without writing its whole
+// pages: they go back to the OS and refault as zero pages. Partial edge pages
+// (shared with neighbours) are cleared explicitly, at most two pages of writes.
+// Returns 0, contents unspecified-but-unchanged-or-zeroed, when the platform has
+// no discard operation or it failed: the caller must then clear the range itself.
+#vulgā prōcēdūra stp_memory_discard(@Stp_Memory m; @n8 data; n64 bytes; -> n1;)
+{
+   n64 a=(n64)data; n64 page=m.page%;
+   sī bytes==0 { #refer 1; }
+   sī m.discard%==0 || a<(n64)m.base% || a+bytes<a || a+bytes>(n64)m.base%+m.bytes% { #refer 0; }
+   n64 lo=(a+page-1) & (0-page); n64 hi=(a+bytes) & (0-page);
+   sī hi>lo {
+      m.discard_calls%+=1;
+      sī m.discard%((@n8)lo,hi-lo,)==0 { #refer 0; }
+      m.discarded_bytes%+=hi-lo;
+      sī lo>a { memoriam_statue([]n8.{.i=data;.m=lo-a;},0,); }
+      sī a+bytes>hi { memoriam_statue([]n8.{.i=(@n8)hi;.m=a+bytes-hi;},0,); }
+   } nisī { memoriam_statue([]n8.{.i=data;.m=bytes;},0,); }
+   #refer 1;
+}
+// Explicit reusable policy; legacy init above continues immediate-drop behavior.
+// Floor rounds UP, ceiling DOWN. Startup provisioning is outside any pump budget.
+#vulgā prōcēdūra stp_memory_init_policy(@Stp_Memory m; @n8 base; n64 bytes; n64 page; n64 minimum; n64 maximum; n64 grace; @prōc(@n8; n64; -> n1;) back; @prōc(@n8; n64; -> n1;) drop; -> n1;)
+{
+   sī page<4096 || minimum>0xffff_ffff_ffff_ffff-(page-1) { #refer 0; }
+   sī stp_memory_setup(m,base,bytes,page,maximum,back,drop,)==0 { #refer 0; }
+   n64 floor=(minimum+page-1) & (0-page);
+   sī floor>m.limit% || floor>bytes { m.base%=0; #refer 0; }
+   sī floor && memory_back_os(m,base,floor,)==0 { m.refusals%=1; m.refusal_os%=1; m.base%=0; #refer 0; }
+   sī floor { memoriam_statue([]n8.{.i=base;.m=floor;},0,); }
+   m.minimum%=floor; m.retain%=1; m.grace%=grace; m.backed%=floor; m.cached%=floor; m.peak%=floor; m.extents[0].retained%=floor; #refer 1;
+}
+#vulgā prōcēdūra stp_memory_set_limit(@Stp_Memory m; n64 bytes; -> n1;)
+{ bytes &= 0-m.page%; sī bytes<m.backed% || bytes<m.minimum% { #refer 0; } m.limit%=bytes; #refer 1; }
+// Caller time uses arbitrary consistent units. Reject backwards time; subtraction
+// after this check makes grace comparisons safe even near the integer ceiling.
+#vulgā prōcēdūra stp_memory_set_time(@Stp_Memory m; n64 now; -> n1;)
+{ sī now<m.now% { #refer 0; } m.now%=now; #refer 1; }
+#vulgā prōcēdūra stp_memory_find(@Stp_Memory m; @n8 data; -> @Stp_Memory_Extent;)
+{
+   sī data==0 || (n64)data<(n64)m.base% || (n64)data-(n64)m.base%>=m.bytes% { #refer 0; }
+   n64 offset=(n64)data-(n64)m.base%; n64 i=0;
+   dum i<STP_MEMORY_EXTENTS { @Stp_Memory_Extent e=m.extents[i]; sī e.offset%==offset && e.used% { #refer e; } i=e.next%; } #refer 0;
+}
+// The live extent that contains data (any byte of it, not only the start).
+#vulgā prōcēdūra stp_memory_find_within(@Stp_Memory m; @n8 data; -> @Stp_Memory_Extent;)
+{
+   sī data==0 || (n64)data<(n64)m.base% || (n64)data-(n64)m.base%>=m.bytes% { #refer 0; }
+   n64 offset=(n64)data-(n64)m.base%; n64 i=0;
+   dum i<STP_MEMORY_EXTENTS { @Stp_Memory_Extent e=m.extents[i]; sī e.used% && offset>=e.offset% && offset-e.offset%<e.bytes% { #refer e; } i=e.next%; } #refer 0;
+}
+// Free extents merge only if their backing remains a contiguous prefix. No
+// relocation of live/root reservations, no hidden drop during allocation/free.
+prōcēdūra memory_merge(@Stp_Memory m; n64 i; -> n1;)
+{
+   @Stp_Memory_Extent a=m.extents[i]; n64 next=a.next%;
+   sī a.bytes% && a.used%==0 && next<STP_MEMORY_EXTENTS && m.extents[next].used%==0 && (a.retained%==a.bytes% || m.extents[next].retained%==0) {
+      @Stp_Memory_Extent b=m.extents[next]; sī b.dirty% { a.dirty%=a.bytes%+b.dirty%; } a.retained%+=b.retained%; a.bytes%+=b.bytes%; a.next%=b.next%; sī b.idle_since%>a.idle_since% { a.idle_since%=b.idle_since%; } b.bytes%=0; #refer 1;
+   } #refer 0;
+}
+prōcēdūra memory_coalesce(@Stp_Memory m;)
+{ n64 i=0; dum i<STP_MEMORY_EXTENTS { sī memory_merge(m,i,)==0 { i=m.extents[i].next%; } } }
+#vulgā prōcēdūra stp_memory_reserve(@Stp_Memory m; n64 bytes; -> @n8;)
+{
+   sī bytes==0 { bytes=1; } sī bytes>0xffff_ffff_ffff_ffff-(m.page%-1) { m.refusals%+=1; m.refusal_address%+=1; #refer 0; }
+   n64 need=(bytes+m.page%-1) & (0-m.page%); n64 choice=STP_MEMORY_EXTENTS; n64 reusable=0; n64 i=0;
+   // First fully reusable fit; otherwise maximize the reusable prefix (first wins ties).
+   dum i<STP_MEMORY_EXTENTS { @Stp_Memory_Extent e=m.extents[i];
+      sī e.used%==0 && e.bytes%>=need { sī e.retained%>=need { choice=i; #dēsine; } sī choice==STP_MEMORY_EXTENTS || e.retained%>reusable { choice=i; reusable=e.retained%; } } i=e.next%;
+   }
+   sī choice==STP_MEMORY_EXTENTS { m.refusals%+=1; m.refusal_address%+=1; #refer 0; }
+   @Stp_Memory_Extent e=m.extents[choice];
+   sī e.bytes%>need {
+      n64 spare=1; dum spare<STP_MEMORY_EXTENTS && m.extents[spare].bytes% { spare+=1; }
+      sī spare==STP_MEMORY_EXTENTS { m.refusals%+=1; m.refusal_descriptors%+=1; #refer 0; }
+      @Stp_Memory_Extent tail=m.extents[spare]; memoriam_statue([]Stp_Memory_Extent.{.i=tail;.m=1;},0,);
+      tail.offset%=e.offset%+need; tail.bytes%=e.bytes%-need; tail.next%=e.next%; tail.idle_since%=e.idle_since%;
+      sī e.retained%>need { tail.retained%=e.retained%-need; e.retained%=need; } sī e.dirty%>need { tail.dirty%=e.dirty%-need; e.dirty%=need; }
+      e.next%=spare; e.bytes%=need;
+   }
+   m.serial%+=1; sī m.serial%==0 { m.serial%+=1; } e.generation%=m.serial%; e.used%=1; e.state%=0; e.backed%=0; m.allocations%+=1; #refer m.base%+(@n8)e.offset%;
+}
+#vulgā prōcēdūra stp_memory_back(@Stp_Memory m; @n8 data; n64 bytes; -> n1;)
+{
+   @Stp_Memory_Extent e=stp_memory_find(m,data,); sī e==0 || bytes>e.bytes% { #refer 0; }
+   n64 need=(bytes+m.page%-1) & (0-m.page%); sī need<=e.backed% { #refer 1; }
+   sī need>e.retained% {
+      n64 extra=need-e.retained%;
+      sī m.backed%>m.limit% || extra>m.limit%-m.backed% { m.refusals%+=1; m.refusal_budget%+=1; #refer 0; }
+      sī memory_back_os(m,data+(@n8)e.retained%,extra,)==0 { m.refusals%+=1; m.refusal_os%+=1; #refer 0; }
+      e.retained%=need; m.backed%+=extra; m.cached%+=extra; sī m.backed%>m.peak% { m.peak%=m.backed%; }
+   }
+   n64 end=need; sī end>e.dirty% { end=e.dirty%; } sī end>e.backed% { memoriam_statue([]n8.{.i=data+(@n8)e.backed%;.m=end-e.backed%;},0,); m.scrubbed_bytes%+=end-e.backed%; }
+   n64 live=need-e.backed%; e.backed%=need; m.used%+=live; m.cached%-=live; #refer 1;
+}
+#vulgā prōcēdūra stp_memory_alloc(@Stp_Memory m; n64 bytes; -> @n8;)
+{
+   @n8 data=stp_memory_reserve(m,bytes,); sī data==0 { #refer 0; }
+   sī stp_memory_back(m,data,bytes,)==0 { stp_memory_free(m,data,); #refer 0; } #refer data;
+}
+#vulgā prōcēdūra stp_memory_free(@Stp_Memory m; @n8 data; -> n1;)
+{
+   @Stp_Memory_Extent e=stp_memory_find(m,data,); sī e==0 { #refer 0; }
+   sī m.retain% { sī e.backed%>e.dirty% { e.dirty%=e.backed%; } m.cached%+=e.backed%; }
+   nisī {
+      sī e.retained% && memory_drop_os(m,data,e.retained%,)==0 { m.refusals%+=1; m.refusal_os%+=1; #refer 0; }
+      m.backed%-=e.retained%; m.released_bytes%+=e.retained%; e.retained%=0; e.dirty%=0;
+   }
+   m.used%-=e.backed%; m.allocations%-=1; e.backed%=0; e.used%=0; e.state%=0; e.idle_since%=m.now%; memory_coalesce(m,); m.cursor%=0; m.trim_dirty%=0; #refer 1;
+}
+#vulgā prōcēdūra stp_memory_resize(@Stp_Memory m; @n8 old; n64 initialized; n64 bytes; -> @n8;)
+{
+   @Stp_Memory_Extent e=stp_memory_find(m,old,);
+   sī old!=0 && (e==0 || initialized>e.backed% || initialized>bytes) { #refer 0; }
+   sī e!=0 && bytes<=e.bytes% { sī stp_memory_back(m,old,bytes,) { #refer old; } #refer 0; }
+   @n8 fresh=stp_memory_alloc(m,bytes,); sī fresh==0 { #refer 0; }
+   sī old!=0 { sī initialized { stp_copy(fresh,old,initialized,); } sī stp_memory_free(m,old,)==0 { stp_memory_free(m,fresh,); #refer 0; } } #refer fresh;
+}
+// One grain retire/drop, then unlink on a later call. Never zero a whole message
+// inside a bounded pump continuation. Partially released allocations stay owned.
+#vulgā prōcēdūra stp_memory_release_step(@Stp_Memory m; @n8 data; -> n1;)
+{
+   @Stp_Memory_Extent e=stp_memory_find(m,data,); sī e==0 { #refer 1; }
+   sī e.backed% {
+      n64 n=m.page%; n64 at=e.backed%-n;
+      sī m.retain% { sī e.backed%>e.dirty% { e.dirty%=e.backed%; } m.cached%+=n; e.idle_since%=m.now%; }
+      nisī { sī memory_drop_os(m,data+(@n8)at,n,)==0 { m.refusals%+=1; m.refusal_os%+=1; #refer 0; } e.retained%-=n; m.backed%-=n; m.released_bytes%+=n; }
+      e.backed%-=n; m.used%-=n; #refer 0;
+   } #refer stp_memory_free(m,data,);
+}
+// A credit permits at most one descriptor visit/adjacent merge and one page
+// attempt. Contiguous tail drops batch up to remaining credits in ONE callback,
+// charged one credit per page (also on failure). No timer/thread or unbudgeted scan.
+// The linked-list cursor skips unused slots. Free/coalesce resets it to the head;
+// split preserves existing IDs. A completed sweep stops instead of spinning on
+// empty metadata; a drop schedules one bounded follow-up sweep to merge holes.
+prōcēdūra memory_trim(@Stp_Memory m; n64 steps; n1 age; -> n64;)
+{
+   sī m.cursor%>=STP_MEMORY_EXTENTS || m.extents[m.cursor%].bytes%==0 { m.cursor%=0; }
+   n64 released=0; dum n64 step=0; step<steps {
+      n64 i=m.cursor%; @Stp_Memory_Extent e=m.extents[i]; n64 credits=1; n1 dropped=0;
+      sī e.retained%>e.backed% && m.backed%>m.minimum% && (age==0 || (m.now%>=e.idle_since% && m.now%-e.idle_since%>=m.grace%)) {
+         n64 n=e.retained%-e.backed%; sī n>m.backed%-m.minimum% { n=m.backed%-m.minimum%; }
+         credits=n/m.page%; sī credits>steps-step { credits=steps-step; } n=credits*m.page%; n64 at=e.retained%-n;
+         sī memory_drop_os(m,m.base%+(@n8)(e.offset%+at),n,) {
+            e.retained%-=n; sī e.dirty%>e.retained% { e.dirty%=e.retained%; } m.backed%-=n; m.cached%-=n; m.released_bytes%+=n; released+=n; dropped=1; m.trim_dirty%=1;
+         } nisī { m.refusals%+=1; m.refusal_os%+=1; }
+      }
+      sī memory_merge(m,i,) || (dropped && e.retained%>e.backed% && m.backed%>m.minimum%) { m.cursor%=i; }
+      nisī {
+         m.cursor%=e.next%; sī m.cursor%==STP_MEMORY_EXTENTS {
+            m.cursor%=0; sī m.trim_dirty% { m.trim_dirty%=0; } nisī { #dēsine; }
+         }
+      }
+      step+=credits;
+   } #refer released;
+}
+#vulgā prōcēdūra stp_memory_trim_to_floor(@Stp_Memory m; n64 steps; -> n64;)
+{ #refer memory_trim(m,steps,0,); }
+#vulgā prōcēdūra stp_memory_maintain(@Stp_Memory m; n64 now; n64 steps; -> n64;)
+{ sī stp_memory_set_time(m,now,)==0 { #refer 0; } #refer memory_trim(m,steps,1,); }
+// OPTIONAL serialized owner-side service. All time/grace units here are ns.
+// No hidden work: step runs outside Pump epochs; wakeup only returns a deadline.
+#vulgā plexus Stp_Memory_Owner_Service { n64 due; n64 retry_delay; n64 scan_credits_left; }
+#vulgā prōcēdūra stp_memory_owner_service_init(@Stp_Memory_Owner_Service s;)
+{ s.due%=0xffff_ffff_ffff_ffff; s.retry_delay%=50000000; s.scan_credits_left%=STP_MEMORY_EXTENTS; }
+#vulgā prōcēdūra stp_memory_owner_service_wakeup(@Stp_Memory_Owner_Service s; -> n64;)
+{ #refer s.due%; }
+prōcēdūra memory_owner_schedule(@Stp_Memory_Owner_Service s; n64 now; n64 delay; -> n1;)
+{
+   // MAX is disarmed. Never return an expired saturated deadline as runnable.
+   n64 last=0xffff_ffff_ffff_fffe; s.due%=0xffff_ffff_ffff_ffff;
+   sī now>=last { #refer 0; }
+   s.due%=last; sī delay<last-now { s.due%=now+delay; } #refer 1;
+}
+// Call after ordinary maintenance and before waiting, even on otherwise quiet
+// turns. Preserve any earlier armed deadline; repeated hot calls do not slide it.
+// Fresh set_time BEFORE app allocation/free/retirement honors grace: this step
+// does NOT retroactively timestamp frees, which stamp the last supplied time.
+// credits bounds descriptor visits AND attempted bytes (credits*page), not time.
+// False: invalid credits/backwards clock (no mutation), or no future clock tick
+// remains (disarmed; a just-completed maintenance call may have reclaimed bytes).
+#vulgā prōcēdūra stp_memory_owner_service_step(@Stp_Memory_Owner_Service s; @Stp_Memory m; n64 now; n64 credits; -> n1;)
+{
+   sī credits==0 || credits>STP_MEMORY_EXTENTS || now<m.now% { #refer 0; }
+   stp_memory_set_time(m,now,);
+   sī m.retain%==0 || m.backed%<=m.minimum% || m.cached%==0 {
+      stp_memory_owner_service_init(s,); #refer 1;
+   }
+   n64 age_delay=m.grace%; sī age_delay<100000000 { age_delay=100000000; }
+   sī s.due%==0xffff_ffff_ffff_ffff { #refer memory_owner_schedule(s,now,age_delay,); }
+   sī now<s.due% { #refer 1; }
+   n64 errors=m.refusal_os%; n64 dropped=stp_memory_maintain(m,now,credits,);
+   sī m.backed%<=m.minimum% || m.cached%==0 { stp_memory_owner_service_init(s,); #refer 1; }
+   sī m.refusal_os%!=errors {
+      n64 delay=s.retry_delay%; s.retry_delay%*=2; sī s.retry_delay%>1000000000 { s.retry_delay%=1000000000; }
+      s.scan_credits_left%=STP_MEMORY_EXTENTS; #refer memory_owner_schedule(s,now,delay,);
+   }
+   sī dropped {
+      s.retry_delay%=50000000; s.scan_credits_left%=STP_MEMORY_EXTENTS;
+      #refer memory_owner_schedule(s,now,1000000,);
+   }
+   sī m.cursor%!=0 && s.scan_credits_left%>credits {
+      s.scan_credits_left%-=credits; #refer memory_owner_schedule(s,now,10000000,);
+   }
+   // Completed or bounded-out no-progress sweep: wait for age, not every grain.
+   s.scan_credits_left%=STP_MEMORY_EXTENTS; #refer memory_owner_schedule(s,now,age_delay,);
+}
+// Explicit shutdown of backing, including the floor, for caller-owned windows.
+// Refuses live reservations. Retry bounded calls until true, then the caller may
+// release its virtual window. This irreversibly disables the old floor policy.
+#vulgā prōcēdūra stp_memory_decommit_step(@Stp_Memory m; n64 steps; -> n1;)
+{ sī m.allocations% { #refer 0; } m.minimum%=0; memory_trim(m,steps,0,); #refer m.backed%==0; }

@@ -1,0 +1,2732 @@
+// Unkeyed BLAKE3, 32-byte output, full binary tree (not just a chunk).
+// RV64 uses an assembly leaf (ISA1: XTheadBb; ISA2: base RV64I).
+// BLAKE3_BASE_RV64 forces base-ISA rotates on ISA1; other targets use Brevis.
+// To force the reference core, invoke this particle optiōnibus { BLAKE3_BREVIS; }.
+// Independently implemented from the BLAKE3 specification. No FFI.
+// The Brevis reference keeps the 16 state words in locals with all 7 rounds and the
+// message schedule unrolled (generated; round r reads word sigma^r(i)). Words sit
+// in n64 locals whose bits above 31 may hold garbage: add and xor do not carry it
+// down, so it is cleared only before each rotate and on output. Message words are
+// read as little-endian n32 straight from 4-aligned input; unaligned input is
+// copied first. Recursion depth is bounded by the n64 input length (at most 55).
+commūnis [8]n64 stp_b3_iv = n64.[ 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19, ];
+// Exported for BLINCS (fulcra/blincs.lbc), which needs raw keyed compressions.
+#vulgā stp_b3_compress;
+#sī ((TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2) & ^BLAKE3_BREVIS)
+// RV64 compression, with the seven BLAKE3 rounds statically scheduled.
+// Brevis ABI, NOT the Unix RISC-V ABI: six arguments in x8..x13;
+// x14..x31 and x5..x7 are callee-saved. Only x14..x29 are used below.
+// sp is the FIRST FREE byte (stack grows upward); save only at sp+[0,144).
+// tp is the caller's sp. This leaf never bumps sp or calls another function.
+// v0..v15 = x14..x29; message = x9; output = x13; scratch = x8,x10.
+// add/xor may leave upper bits dirty; the W shifts implement true 32-bit rotates.
+// mini_as has no srliw/slliw mnemonics: .word is their RV64I encoding, with
+// each instruction spelled out in its comment. ISA1 selects th.srriw instead;
+// BLAKE3_BASE_RV64 disables that specialization. ISA2 never uses vendor ops.
+prōcēdūra compīlāta stp_b3_compress(@[8]n64 cv; @[16]n32 m; n64 counter; n64 len; n64 flags; @[8]n64 out;)
+***
+ sd tp 0(sp)
+ sd ra 8(sp)
+ sd x14 16(sp)
+ sd x15 24(sp)
+ sd x16 32(sp)
+ sd x17 40(sp)
+ sd x18 48(sp)
+ sd x19 56(sp)
+ sd x20 64(sp)
+ sd x21 72(sp)
+ sd x22 80(sp)
+ sd x23 88(sp)
+ sd x24 96(sp)
+ sd x25 104(sp)
+ sd x26 112(sp)
+ sd x27 120(sp)
+ sd x28 128(sp)
+ sd x29 136(sp)
+ ld x14 0(x8)
+ ld x15 8(x8)
+ ld x16 16(x8)
+ ld x17 24(x8)
+ ld x18 32(x8)
+ ld x19 40(x8)
+ ld x20 48(x8)
+ ld x21 56(x8)
+ li x22 0x6a09e667
+ li x23 0xbb67ae85
+ li x24 0x3c6ef372
+ li x25 0xa54ff53a
+ mv x26 x10
+ srli x27 x10 32
+ mv x28 x11
+ mv x29 x12
+ // Round 0; message order: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+ lwu x8 0(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 4(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ lwu x8 8(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 12(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 16(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 20(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 24(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 28(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 32(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 36(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 40(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 44(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 48(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 52(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 56(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 60(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ // Round 1; message order: 2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8
+ lwu x8 8(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 24(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ lwu x8 12(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 40(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 28(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 0(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 16(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 52(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 4(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 44(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 48(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 20(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 36(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 56(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 60(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 32(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ // Round 2; message order: 3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1
+ lwu x8 12(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 16(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ lwu x8 40(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 48(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 52(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 8(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 28(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 56(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 24(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 20(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 36(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 0(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 44(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 60(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 32(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 4(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ // Round 3; message order: 10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6
+ lwu x8 40(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 28(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ lwu x8 48(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 36(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 56(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 12(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 52(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 60(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 16(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 0(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 44(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 8(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 20(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 32(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 4(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 24(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ // Round 4; message order: 12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4
+ lwu x8 48(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 52(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ lwu x8 36(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 44(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 60(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 40(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 56(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 32(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 28(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 8(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 20(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 12(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 0(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 4(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 24(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 16(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ // Round 5; message order: 9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7
+ lwu x8 36(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 56(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ lwu x8 44(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 20(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 32(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 48(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 60(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 4(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 52(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 12(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 0(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 40(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 8(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 24(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 16(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 28(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ // Round 6; message order: 11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13
+ lwu x8 44(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 60(x9)
+ add x14 x14 x18
+ add x14 x14 x8
+ xor x26 x26 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x22 x22 x26
+ xor x18 x18 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ lwu x8 20(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 0(x9)
+ add x15 x15 x19
+ add x15 x15 x8
+ xor x27 x27 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x23 x23 x27
+ xor x19 x19 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 4(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 36(x9)
+ add x16 x16 x20
+ add x16 x16 x8
+ xor x28 x28 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x24 x24 x28
+ xor x20 x20 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 32(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 24(x9)
+ add x17 x17 x21
+ add x17 x17 x8
+ xor x29 x29 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x25 x25 x29
+ xor x21 x21 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 56(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e9e8b // th.srriw x29 x29 16
+#nisī
+ .word 0x010ed51b // srliw x10 x29 16
+ .word 0x010e9e9b // slliw x29 x29 16
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9998b // th.srriw x19 x19 12
+#nisī
+ .word 0x00c9d51b // srliw x10 x19 12
+ .word 0x0149999b // slliw x19 x19 20
+ or x19 x19 x10
+#fīnis
+ lwu x8 40(x9)
+ add x14 x14 x19
+ add x14 x14 x8
+ xor x29 x29 x14
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e9e8b // th.srriw x29 x29 8
+#nisī
+ .word 0x008ed51b // srliw x10 x29 8
+ .word 0x018e9e9b // slliw x29 x29 24
+ or x29 x29 x10
+#fīnis
+ add x24 x24 x29
+ xor x19 x19 x24
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479998b // th.srriw x19 x19 7
+#nisī
+ .word 0x0079d51b // srliw x10 x19 7
+ .word 0x0199999b // slliw x19 x19 25
+ or x19 x19 x10
+#fīnis
+ lwu x8 8(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d1d0b // th.srriw x26 x26 16
+#nisī
+ .word 0x010d551b // srliw x10 x26 16
+ .word 0x010d1d1b // slliw x26 x26 16
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca1a0b // th.srriw x20 x20 12
+#nisī
+ .word 0x00ca551b // srliw x10 x20 12
+ .word 0x014a1a1b // slliw x20 x20 20
+ or x20 x20 x10
+#fīnis
+ lwu x8 48(x9)
+ add x15 x15 x20
+ add x15 x15 x8
+ xor x26 x26 x15
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d1d0b // th.srriw x26 x26 8
+#nisī
+ .word 0x008d551b // srliw x10 x26 8
+ .word 0x018d1d1b // slliw x26 x26 24
+ or x26 x26 x10
+#fīnis
+ add x25 x25 x26
+ xor x20 x20 x25
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a1a0b // th.srriw x20 x20 7
+#nisī
+ .word 0x007a551b // srliw x10 x20 7
+ .word 0x019a1a1b // slliw x20 x20 25
+ or x20 x20 x10
+#fīnis
+ lwu x8 12(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150d9d8b // th.srriw x27 x27 16
+#nisī
+ .word 0x010dd51b // srliw x10 x27 16
+ .word 0x010d9d9b // slliw x27 x27 16
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14ca9a8b // th.srriw x21 x21 12
+#nisī
+ .word 0x00cad51b // srliw x10 x21 12
+ .word 0x014a9a9b // slliw x21 x21 20
+ or x21 x21 x10
+#fīnis
+ lwu x8 16(x9)
+ add x16 x16 x21
+ add x16 x16 x8
+ xor x27 x27 x16
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148d9d8b // th.srriw x27 x27 8
+#nisī
+ .word 0x008dd51b // srliw x10 x27 8
+ .word 0x018d9d9b // slliw x27 x27 24
+ or x27 x27 x10
+#fīnis
+ add x22 x22 x27
+ xor x21 x21 x22
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x147a9a8b // th.srriw x21 x21 7
+#nisī
+ .word 0x007ad51b // srliw x10 x21 7
+ .word 0x019a9a9b // slliw x21 x21 25
+ or x21 x21 x10
+#fīnis
+ lwu x8 28(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x150e1e0b // th.srriw x28 x28 16
+#nisī
+ .word 0x010e551b // srliw x10 x28 16
+ .word 0x010e1e1b // slliw x28 x28 16
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x14c9190b // th.srriw x18 x18 12
+#nisī
+ .word 0x00c9551b // srliw x10 x18 12
+ .word 0x0149191b // slliw x18 x18 20
+ or x18 x18 x10
+#fīnis
+ lwu x8 52(x9)
+ add x17 x17 x18
+ add x17 x17 x8
+ xor x28 x28 x17
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x148e1e0b // th.srriw x28 x28 8
+#nisī
+ .word 0x008e551b // srliw x10 x28 8
+ .word 0x018e1e1b // slliw x28 x28 24
+ or x28 x28 x10
+#fīnis
+ add x23 x23 x28
+ xor x18 x18 x23
+#sī (TARGET_CPU_RV_SRISA1 & ^BLAKE3_BASE_RV64)
+ .word 0x1479190b // th.srriw x18 x18 7
+#nisī
+ .word 0x0079551b // srliw x10 x18 7
+ .word 0x0199191b // slliw x18 x18 25
+ or x18 x18 x10
+#fīnis
+ xor x8 x14 x22
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 0(x13)
+ xor x8 x15 x23
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 8(x13)
+ xor x8 x16 x24
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 16(x13)
+ xor x8 x17 x25
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 24(x13)
+ xor x8 x18 x26
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 32(x13)
+ xor x8 x19 x27
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 40(x13)
+ xor x8 x20 x28
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 48(x13)
+ xor x8 x21 x29
+ slli x8 x8 32
+ srli x8 x8 32
+ sd x8 56(x13)
+ ld x14 16(sp)
+ ld x15 24(sp)
+ ld x16 32(sp)
+ ld x17 40(sp)
+ ld x18 48(sp)
+ ld x19 56(sp)
+ ld x20 64(sp)
+ ld x21 72(sp)
+ ld x22 80(sp)
+ ld x23 88(sp)
+ ld x24 96(sp)
+ ld x25 104(sp)
+ ld x26 112(sp)
+ ld x27 120(sp)
+ ld x28 128(sp)
+ ld x29 136(sp)
+ ld ra 8(sp)
+ ld sp 0(sp)
+ c.ret
+***
+#nisī
+prōcēdūra stp_b3_compress(@[8]n64 cv; @[16]n32 m; n64 counter; n64 len; n64 flags; @[8]n64 out;) {
+ n64 v0 = cv[0]%; n64 v1 = cv[1]%; n64 v2 = cv[2]%; n64 v3 = cv[3]%;
+ n64 v4 = cv[4]%; n64 v5 = cv[5]%; n64 v6 = cv[6]%; n64 v7 = cv[7]%;
+ n64 v8 = 0x6a09e667; n64 v9 = 0xbb67ae85; n64 v10 = 0x3c6ef372; n64 v11 = 0xa54ff53a;
+ n64 v12 = counter & 0xffffffff; n64 v13 = counter >> 32; n64 v14 = len; n64 v15 = flags;
+ // round 0
+ v0 = v0 + v4 + (n64)m[0]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v0 = v0 + v4 + (n64)m[1]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ v1 = v1 + v5 + (n64)m[2]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v1 = v1 + v5 + (n64)m[3]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v2 = v2 + v6 + (n64)m[4]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v2 = v2 + v6 + (n64)m[5]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v3 = v3 + v7 + (n64)m[6]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v3 = v3 + v7 + (n64)m[7]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v0 = v0 + v5 + (n64)m[8]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v0 = v0 + v5 + (n64)m[9]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v1 = v1 + v6 + (n64)m[10]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v1 = v1 + v6 + (n64)m[11]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v2 = v2 + v7 + (n64)m[12]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v2 = v2 + v7 + (n64)m[13]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v3 = v3 + v4 + (n64)m[14]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v3 = v3 + v4 + (n64)m[15]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ // round 1
+ v0 = v0 + v4 + (n64)m[2]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v0 = v0 + v4 + (n64)m[6]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ v1 = v1 + v5 + (n64)m[3]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v1 = v1 + v5 + (n64)m[10]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v2 = v2 + v6 + (n64)m[7]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v2 = v2 + v6 + (n64)m[0]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v3 = v3 + v7 + (n64)m[4]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v3 = v3 + v7 + (n64)m[13]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v0 = v0 + v5 + (n64)m[1]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v0 = v0 + v5 + (n64)m[11]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v1 = v1 + v6 + (n64)m[12]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v1 = v1 + v6 + (n64)m[5]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v2 = v2 + v7 + (n64)m[9]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v2 = v2 + v7 + (n64)m[14]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v3 = v3 + v4 + (n64)m[15]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v3 = v3 + v4 + (n64)m[8]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ // round 2
+ v0 = v0 + v4 + (n64)m[3]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v0 = v0 + v4 + (n64)m[4]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ v1 = v1 + v5 + (n64)m[10]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v1 = v1 + v5 + (n64)m[12]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v2 = v2 + v6 + (n64)m[13]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v2 = v2 + v6 + (n64)m[2]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v3 = v3 + v7 + (n64)m[7]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v3 = v3 + v7 + (n64)m[14]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v0 = v0 + v5 + (n64)m[6]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v0 = v0 + v5 + (n64)m[5]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v1 = v1 + v6 + (n64)m[9]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v1 = v1 + v6 + (n64)m[0]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v2 = v2 + v7 + (n64)m[11]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v2 = v2 + v7 + (n64)m[15]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v3 = v3 + v4 + (n64)m[8]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v3 = v3 + v4 + (n64)m[1]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ // round 3
+ v0 = v0 + v4 + (n64)m[10]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v0 = v0 + v4 + (n64)m[7]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ v1 = v1 + v5 + (n64)m[12]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v1 = v1 + v5 + (n64)m[9]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v2 = v2 + v6 + (n64)m[14]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v2 = v2 + v6 + (n64)m[3]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v3 = v3 + v7 + (n64)m[13]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v3 = v3 + v7 + (n64)m[15]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v0 = v0 + v5 + (n64)m[4]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v0 = v0 + v5 + (n64)m[0]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v1 = v1 + v6 + (n64)m[11]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v1 = v1 + v6 + (n64)m[2]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v2 = v2 + v7 + (n64)m[5]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v2 = v2 + v7 + (n64)m[8]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v3 = v3 + v4 + (n64)m[1]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v3 = v3 + v4 + (n64)m[6]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ // round 4
+ v0 = v0 + v4 + (n64)m[12]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v0 = v0 + v4 + (n64)m[13]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ v1 = v1 + v5 + (n64)m[9]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v1 = v1 + v5 + (n64)m[11]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v2 = v2 + v6 + (n64)m[15]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v2 = v2 + v6 + (n64)m[10]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v3 = v3 + v7 + (n64)m[14]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v3 = v3 + v7 + (n64)m[8]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v0 = v0 + v5 + (n64)m[7]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v0 = v0 + v5 + (n64)m[2]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v1 = v1 + v6 + (n64)m[5]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v1 = v1 + v6 + (n64)m[3]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v2 = v2 + v7 + (n64)m[0]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v2 = v2 + v7 + (n64)m[1]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v3 = v3 + v4 + (n64)m[6]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v3 = v3 + v4 + (n64)m[4]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ // round 5
+ v0 = v0 + v4 + (n64)m[9]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v0 = v0 + v4 + (n64)m[14]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ v1 = v1 + v5 + (n64)m[11]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v1 = v1 + v5 + (n64)m[5]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v2 = v2 + v6 + (n64)m[8]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v2 = v2 + v6 + (n64)m[12]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v3 = v3 + v7 + (n64)m[15]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v3 = v3 + v7 + (n64)m[1]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v0 = v0 + v5 + (n64)m[13]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v0 = v0 + v5 + (n64)m[3]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v1 = v1 + v6 + (n64)m[0]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v1 = v1 + v6 + (n64)m[10]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v2 = v2 + v7 + (n64)m[2]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v2 = v2 + v7 + (n64)m[6]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v3 = v3 + v4 + (n64)m[4]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v3 = v3 + v4 + (n64)m[7]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ // round 6
+ v0 = v0 + v4 + (n64)m[11]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v0 = v0 + v4 + (n64)m[15]%; v12 = (v12 ^ v0) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v8 = v8 + v12; v4 = (v4 ^ v8) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ v1 = v1 + v5 + (n64)m[5]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v1 = v1 + v5 + (n64)m[0]%; v13 = (v13 ^ v1) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v9 = v9 + v13; v5 = (v5 ^ v9) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v2 = v2 + v6 + (n64)m[1]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v2 = v2 + v6 + (n64)m[9]%; v14 = (v14 ^ v2) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v10 = v10 + v14; v6 = (v6 ^ v10) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v3 = v3 + v7 + (n64)m[8]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v3 = v3 + v7 + (n64)m[6]%; v15 = (v15 ^ v3) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v11 = v11 + v15; v7 = (v7 ^ v11) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v0 = v0 + v5 + (n64)m[14]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 16);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 12);
+ v0 = v0 + v5 + (n64)m[10]%; v15 = (v15 ^ v0) & 0xffffffff; v15 = (n64)ictus_roriw((n32)v15, 8);
+ v10 = v10 + v15; v5 = (v5 ^ v10) & 0xffffffff; v5 = (n64)ictus_roriw((n32)v5, 7);
+ v1 = v1 + v6 + (n64)m[2]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 16);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 12);
+ v1 = v1 + v6 + (n64)m[12]%; v12 = (v12 ^ v1) & 0xffffffff; v12 = (n64)ictus_roriw((n32)v12, 8);
+ v11 = v11 + v12; v6 = (v6 ^ v11) & 0xffffffff; v6 = (n64)ictus_roriw((n32)v6, 7);
+ v2 = v2 + v7 + (n64)m[3]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 16);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 12);
+ v2 = v2 + v7 + (n64)m[4]%; v13 = (v13 ^ v2) & 0xffffffff; v13 = (n64)ictus_roriw((n32)v13, 8);
+ v8 = v8 + v13; v7 = (v7 ^ v8) & 0xffffffff; v7 = (n64)ictus_roriw((n32)v7, 7);
+ v3 = v3 + v4 + (n64)m[7]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 16);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 12);
+ v3 = v3 + v4 + (n64)m[13]%; v14 = (v14 ^ v3) & 0xffffffff; v14 = (n64)ictus_roriw((n32)v14, 8);
+ v9 = v9 + v14; v4 = (v4 ^ v9) & 0xffffffff; v4 = (n64)ictus_roriw((n32)v4, 7);
+ out[0]% = (v0 ^ v8) & 0xffffffff; out[1]% = (v1 ^ v9) & 0xffffffff;
+ out[2]% = (v2 ^ v10) & 0xffffffff; out[3]% = (v3 ^ v11) & 0xffffffff;
+ out[4]% = (v4 ^ v12) & 0xffffffff; out[5]% = (v5 ^ v13) & 0xffffffff;
+ out[6]% = (v6 ^ v14) & 0xffffffff; out[7]% = (v7 ^ v15) & 0xffffffff;
+}
+#fīnis
+// Up to 64 bytes as zero-padded little-endian words.
+prōcēdūra stp_b3_load(@n8 p; n64 take; @[16]n32 block;) {
+ dum n64 i = 0; i < 16 { block[i]% = 0; i += 1; }
+ dum n64 i = 0; i < take { ((@n8)block+(@n8)i)% = (p+(@n8)i)%; i += 1; }
+}
+prōcēdūra stp_b3_parent(@[8]n64 left; @[8]n64 right; n64 flags; @[8]n64 out;) {
+ @[16]n32 block = campō_adlocā<[16]n32,>(1,).i;
+ dum n64 i = 0; i < 8 { block[i]% = (n32)left[i]%; block[i+8]% = (n32)right[i]%; i += 1; }
+ stp_b3_compress((@[8]n64)stp_b3_iv,block,0,64,4 | flags,out,);
+}
+prōcēdūra stp_b3_parent_keyed(@[8]n64 key; @[8]n64 left; @[8]n64 right; n64 flags; @[8]n64 out;) {
+ @[16]n32 block = campō_adlocā<[16]n32,>(1,).i;
+ dum n64 i = 0; i < 8 { block[i]% = (n32)left[i]%; block[i+8]% = (n32)right[i]%; i += 1; }
+ stp_b3_compress(key,block,0,64,4 | flags,out,);
+}
+prōcēdūra stp_b3_tree(@n8 input; n64 len; n64 counter; n64 root; @[8]n64 out;) {
+ sī len > 1024 {
+  n64 split = 1024;
+  dum split <= (len-1)/2 { split *= 2; }
+  @[8]n64 left = campō_adlocā<[8]n64,>(1,).i;
+  @[8]n64 right = campō_adlocā<[8]n64,>(1,).i;
+  stp_b3_tree(input,split,counter,0,left,);
+  stp_b3_tree(input+(@n8)split,len-split,counter+split/1024,0,right,);
+  stp_b3_parent(left,right,root*8,out,);
+ } nisī {
+  @[8]n64 cv = campō_adlocā<[8]n64,>(1,).i;
+  @[16]n32 block = campō_adlocā<[16]n32,>(1,).i;
+  dum n64 i = 0; i < 8 { cv[i]% = stp_b3_iv[i]%; i += 1; }
+  n64 aligned = ((n64)input & 3) == 0;
+  n64 at = 0; n64 more = 1;
+  dum more {
+   n64 take = len-at; sī take > 64 { take = 64; }
+   @[16]n32 m = (@[16]n32)(input+(@n8)at);
+   sī take < 64 || aligned == 0 { stp_b3_load(input+(@n8)at,take,block,); m = block; }
+   n64 flags = 0; sī at == 0 { flags = 1; }
+   sī at+take == len { flags = flags | 2 | (root*8); more = 0; }
+   stp_b3_compress(cv,m,counter,take,flags,out,);
+   dum n64 i = 0; i < 8 { cv[i]% = out[i]%; i += 1; }
+   at += take;
+  }
+ }
+}
+#vulgā prōcēdūra stp_blake3(@n8 input; n64 len; @n8 out32;) {
+ @[8]n64 out = campō_adlocā<[8]n64,>(1,).i;
+ stp_b3_tree(input,len,0,1,out,);
+ dum n64 i = 0; i < 32 { (out32+(@n8)i)% = (n8)((out[i/4]% >> ((i&3)*8)) & 255); i += 1; }
+}
+
+// Streaming BLAKE3-256 (allocation-free, keeps no input): a chunk state plus a
+// stack of chaining values, one per completed subtree (at most 54 for 2^64 bytes).
+//   blake3_init(c)  blake3_update(c, data, len)  blake3_final(c, out32)
+// Any split of the input gives the same digest as stp_blake3 on the whole.
+#vulgā plexus Blake3_Ctx {
+ [8]n64 cv;               // chaining value of the current chunk
+ [16]n32 buf;             // pending bytes of the current block (4-aligned)
+ n64 buf_len;
+ n64 blocks;              // blocks compressed in the current chunk
+ n64 chunk;               // current chunk counter
+ n64 depth;               // entries on stack
+ [54][8]n64 stack;
+ [8]n64 key;              // IV, or the derived context key (derive_key mode)
+ n64 mode;                // 0 hash, 64 DERIVE_KEY_MATERIAL
+}
+// Compresses one full 64-byte block that is known not to be the input's last.
+prōcēdūra stp_b3_block(@Blake3_Ctx c; @[16]n32 m;) {
+ @[8]n64 out = campō_adlocā<[8]n64,>(1,).i;
+ sī c.blocks% == 15 {
+  // Last block of a full chunk: finish the chunk and merge completed subtrees.
+  stp_b3_compress(c.cv,m,c.chunk%,64,2 | c.mode%,out,);
+  n64 total = c.chunk% + 1;
+  dum (total & 1) == 0 {
+   c.depth% = c.depth% - 1;
+   stp_b3_parent_keyed(c.key,c.stack[c.depth%],out,c.mode%,out,);
+   total = total >> 1;
+  }
+  dum n64 i = 0; i < 8 { c.stack[c.depth%][i]% = out[i]%; c.cv[i]% = c.key[i]%; i += 1; }
+  c.depth% = c.depth% + 1;
+  c.chunk% = c.chunk% + 1; c.blocks% = 0;
+ } nisī {
+  n64 flags = c.mode%; sī c.blocks% == 0 { flags = flags | 1; }
+  stp_b3_compress(c.cv,m,c.chunk%,64,flags,c.cv,);
+  c.blocks% = c.blocks% + 1;
+ }
+}
+#vulgā prōcēdūra blake3_init(@Blake3_Ctx c;) {
+ dum n64 i = 0; i < 8 { c.cv[i]% = stp_b3_iv[i]%; c.key[i]% = stp_b3_iv[i]%; i += 1; }
+ c.buf_len% = 0; c.blocks% = 0; c.chunk% = 0; c.depth% = 0; c.mode% = 0;
+}
+// BLAKE3 derive_key: hashes the context string in DERIVE_KEY_CONTEXT mode, then
+// key material fed by blake3_update is hashed under that key (DERIVE_KEY_MATERIAL).
+#vulgā prōcēdūra blake3_init_derive_key(@Blake3_Ctx c; @n8 context; n64 len;) {
+ blake3_init(c,); c.mode% = 32;
+ blake3_update(c, context, len,);
+ @[32]n8 ck = campō_adlocā<[32]n8,>(1,).i;
+ blake3_final(c, (@n8)ck,);
+ blake3_init(c,);
+ dum n64 i = 0; i < 8 { n64 w = lege_n32_sine_gradū((@n8)ck + (@n8)(4 * i),); c.cv[i]% = w; c.key[i]% = w; i += 1; }
+ c.mode% = 64;
+}
+#vulgā prōcēdūra blake3_update(@Blake3_Ctx c; @n8 data; n64 len;) {
+ @n8 buf = (@n8)c.buf;
+ n64 at = 0;
+ dum at < len {
+  // A full pending block with more input to come is not the chunk's last block.
+  sī c.buf_len% == 64 { stp_b3_block(c,c.buf,); c.buf_len% = 0; }
+  // Whole blocks straight from aligned input, keeping the final one buffered.
+  sī c.buf_len% == 0 && ((n64)(data+(@n8)at) & 3) == 0 {
+   dum len - at > 64 { stp_b3_block(c,(@[16]n32)(data+(@n8)at),); at += 64; }
+  }
+  n64 take = 64 - c.buf_len%; sī take > len - at { take = len - at; }
+  dum n64 i = 0; i < take { (buf+(@n8)(c.buf_len% + i))% = (data+(@n8)(at+i))%; i += 1; }
+  c.buf_len% = c.buf_len% + take; at += take;
+ }
+}
+#vulgā prōcēdūra blake3_final(@Blake3_Ctx c; @n8 out32;) {
+ @[8]n64 out = campō_adlocā<[8]n64,>(1,).i;
+ @n8 buf = (@n8)c.buf;
+ dum n64 i = c.buf_len%; i < 64 { (buf+(@n8)i)% = 0; i += 1; }
+ n64 flags = 2 | c.mode%; sī c.blocks% == 0 { flags = flags | 1; }
+ n64 d = c.depth%;
+ sī d == 0 { flags = flags | 8; }
+ stp_b3_compress(c.cv,c.buf,c.chunk%,c.buf_len%,flags,out,);
+ dum d > 0 {
+  d -= 1;
+  n64 root = 0; sī d == 0 { root = 8; }
+  stp_b3_parent_keyed(c.key,c.stack[d],out,root | c.mode%,out,);
+ }
+ dum n64 i = 0; i < 32 { (out32+(@n8)i)% = (n8)((out[i/4]% >> ((i&3)*8)) & 255); i += 1; }
+}

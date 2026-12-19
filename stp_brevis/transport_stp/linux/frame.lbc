@@ -1,0 +1,264 @@
+// Linux frame adapter: nonblocking receive dispatcher -> common ingest -> Pump.
+// TX uses the SAME V2 raw IPv6 record layout as Serenum/intermediate rings, then
+// flushes complete datagrams with sendmsg. No syscall or lock per ring publication.
+#invocā "../memory.lbc"
+#invocā "../pump/frame.lbc"
+#invocā "../pump/raw_ring.lbc"
+#invocā "../rx_path.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../endpoint_owner.lbc"
+#invocā "../pump/linux_sockets.lbc"
+#invocā "../pump/linux_addresses.lbc"
+#invocā "../pump/linux_netwatch.lbc"
+#invocā "../fec/math.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#invocā "../wire.lbc"
+#vulgā Stp_Udp_Socket;
+#vulgā plexus Stp_Linux_Frame { @n8 memory; @n8 state; s64 socket; s64 error; n64 deadline; n64 acquired; n64 released; n64 receives; n64 sends; n64 dropped; n64 send_dropped; s64 last_send_error; n64 source_failures; }
+plexus Linux_Frame_State {
+   Stp_Frame_Pump pump; Stp_Rx_Path rx; Stp_Raw_Ring tx; n64 write; n64 read;
+   Stp_Udp_Packet packet; [9216]n8 receive; [65536]n8 tx_data;
+   n64 scope; [16]n8 local_ip; Stp_Udp_Socket source; Stp_Netwatch watch;
+}
+// Nonblocking, ONE entropy attempt. Readiness/failure is explicit; no EINTR loop
+// and no blocking getrandom on the application's frame thread.
+prōcēdūra frame_entropy(@n8 data; n64 len; -> n1;)
+{
+   s64 got=stp_linux_call(318,(n64)data,len,1,0,0,0,);
+   sī got<0 || (n64)got!=len { memoriam_statue([]n8.{.i=data;.m=len;},0,); #refer 0; } #refer 1;
+}
+// Scope is per adapter, not inferred from the remote address. Legacy scope zero
+// forwards original packet metadata without requiring destination pktinfo.
+prōcēdūra frame_scope_send(@Linux_Frame_State state; s64 socket; @Stp_Udp_Packet packet; -> s64;)
+{
+   sī state.scope% {
+      dum n64 i=0; i<16 { sī packet.local_ip[i]%!=state.local_ip[i]% { #refer -22; } i+=1; }
+      packet.scope%=state.scope%; packet.interface_index%=state.scope%; packet.source_override%=1;
+   }
+   // A pinned association source (V7-8) wins over the endpoint's IPv6 source.
+   aliter sī packet.source_override%==0 && state.source.has_known_good% && stp_udp_is_v4(packet.ip[0],)==0 {
+      stp_copy(packet.local_ip[0],state.source.known_good_ip[0],16,); packet.source_override%=1; packet.interface_index%=0;
+   }
+   #refer stp_udp_send(socket,packet,);
+}
+prōcēdūra frame_scope_recv(@Linux_Frame_State state; s64 socket; @Stp_Udp_Packet packet; -> s64;)
+{
+   s64 got=stp_udp_recv(socket,packet,);
+   sī got>=0 && state.scope% {
+      sī packet.interface_index%!=state.scope% { #refer -22; }
+      dum n64 i=0; i<16 { sī packet.local_ip[i]%!=state.local_ip[i]% { #refer -22; } i+=1; }
+   }
+   #refer got;
+}
+#vulgā prōcēdūra stp_linux_frame_flush(@Stp_Linux_Frame loop; n64 packets; n64 until; -> n64;)
+{
+   sī loop.state%==0 || loop.error% { #refer 0; } @Linux_Frame_State state=(@Linux_Frame_State)loop.state%;
+   @Stp_Raw_Record record=campō_adlocā<Stp_Raw_Record,>(1,).i; @Stp_Udp_Packet packet=campō_adlocā<Stp_Udp_Packet,>(1,).i; n64 count=0;
+   // One clock read per datagram: stp_udp_send stamps the packet just before
+   // sendmsg, and that stamp serves as the next deadline check.
+   n64 now=stp_linux_now();
+   dum count<packets && now<until {
+      s64 peek=stp_raw_ring_peek(state.tx,record,); sī peek<=0 { sī peek<0 { loop.error%=-22; } #refer count; }
+      sī record.len%<49 || record.len%>9264 { loop.error%=-22; #refer count; }
+      memoriam_statue([]Stp_Udp_Packet.{.i=packet;.m=1;},0,); packet.data%=record.data%+(@n8)48; packet.length%=record.len%-48; packet.capacity%=packet.length%;
+      stp_copy(packet.ip[0],record.data%+(@n8)24,16,); stp_copy(packet.local_ip[0],record.data%+(@n8)8,16,);
+      packet.port%=((n64)(record.data%+(@n8)42)%<<8) | (n64)(record.data%+(@n8)43)%;
+      n64 tc=((n64)(record.data%% & 15)<<4) | ((n64)(record.data%+(@n8)1)%>>4); packet.dscp%=tc>>2; packet.ecn_signal%=(tc & 3)==3;
+      n64 any=0; dum n64 i=0; i<16 { any|=(n64)packet.local_ip[i]%; i+=1; } packet.source_override%=any!=0;
+      // Rust 5 consume-on-attempt: an OS send error drops the datagram (its nonce is
+      // already consumed at ring publish); it never blocks later ACKs or probes.
+      s64 status=frame_scope_send(state,loop.socket%,packet,); sī status==0 { #refer count; } sī status<0 { loop.error%=status; #refer count; }
+      sī packet.error%!=0 { loop.send_dropped%+=1; loop.last_send_error%=packet.error%; }
+      // A pinned source the kernel refuses (gone or not assignable): check paths now (V7-7).
+      sī packet.source_override% && packet.error%==-99 { loop.source_failures%+=1; }
+      stp_raw_ring_commit(state.tx,record,); loop.sends%+=1; count+=1;
+      now=packet.timestamp_ns%; sī now==0 { now=stp_linux_now(); }
+   } #refer count;
+}
+prōcēdūra acquire(@n8 context; -> @Stp_Raw_Ring;)
+{
+   @Stp_Linux_Frame loop=(@Stp_Linux_Frame)context; loop.acquired%+=1;
+   stp_linux_frame_flush(loop,8,loop.deadline%,); @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; #refer state.tx;
+}
+prōcēdūra release(@n8 context; @Stp_Raw_Ring ring;)
+{ @Stp_Linux_Frame loop=(@Stp_Linux_Frame)context; loop.released%+=1; stp_linux_frame_flush(loop,64,loop.deadline%,); }
+#vulgā prōcēdūra stp_linux_frame_init(@Stp_Linux_Frame loop; @n8 memory; @n8 endpoint; s64 socket; n64 rx_packets; n64 exceptional; -> n1;)
+{ #refer stp_linux_frame_init_scoped(loop,memory,endpoint,socket,rx_packets,exceptional,0,); }
+// Explicit interface zone for a concrete IPv6 unicast local bind. Scope zero
+// preserves the legacy wildcard/metadata contract. On failure the fd stays owned
+// by the caller. Scope and bound local address are copied into this adapter.
+#vulgā prōcēdūra stp_linux_frame_init_scoped(@Stp_Linux_Frame loop; @n8 memory; @n8 endpoint; s64 socket; n64 rx_packets; n64 exceptional; n64 scope; -> n1;)
+{
+   sī memory==0 || endpoint==0 || socket<0 || scope>0xFFFF_FFFF { #refer 0; }
+   @Stp_Memory m=(@Stp_Memory)memory; @Linux_Frame_State state=(@Linux_Frame_State)stp_memory_alloc(m,quot_octētī(Linux_Frame_State),); sī state==0 { #refer 0; }
+   memoriam_statue([]Linux_Frame_State.{.i=state;.m=1;},0,); state.packet.data%=state.receive[0]; state.packet.capacity%=9216;
+   @Stp_Udp_Packet local=campō_adlocā<Stp_Udp_Packet,>(1,).i; memoriam_statue([]Stp_Udp_Packet.{.i=local;.m=1;},0,);
+   sī stp_udp_local(socket,local,)!=0 { stp_memory_free(m,(@n8)state,); #refer 0; }
+   sī scope {
+      n64 any=0; dum n64 i=0; i<16 { any|=(n64)local.ip[i]%; i+=1; }
+      sī any==0 || local.ip[0]%==0xFF || stp_udp_is_v4(local.ip[0],) { stp_memory_free(m,(@n8)state,); #refer 0; }
+   }
+   state.scope%=scope; stp_copy(state.local_ip[0],local.ip[0],16,);
+   state.source.fd%=socket; n64 any=0; dum n64 i=0; i<16 { any|=(n64)local.ip[i]%; i+=1; }
+   state.source.auto_source%=any==0;
+   sī stp_rx_path_init(state.rx,endpoint,memory,rx_packets,exceptional,local.port%,)==0 { stp_memory_free(m,(@n8)state,); #refer 0; }
+   stp_netwatch_init(state.watch,); stp_raw_ring_init(state.tx,state.tx_data[0],65536,state.write,state.read,);
+   @Stp_Frame_IO io=campō_adlocā<Stp_Frame_IO,>(1,).i; memoriam_statue([]Stp_Frame_IO.{.i=io;.m=1;},0,); io.context%=(@n8)loop; io.clock%=stp_linux_now; io.entropy%=frame_entropy; io.acquire_tx%=acquire; io.release_tx%=release; io.local_port%=local.port%; io.raw_ceiling%=9264; io.pin_source%=1; io.kernel_udp%=1; stp_copy(io.local_ip[0],local.ip[0],16,);
+   sī stp_frame_pump_init(state.pump,endpoint,(@n8)state.rx,io,)==0 { stp_rx_path_destroy(state.rx,); stp_memory_free(m,(@n8)state,); #refer 0; }
+   memoriam_statue([]Stp_Linux_Frame.{.i=loop;.m=1;},0,); loop.memory%=memory; loop.state%=(@n8)state; loop.socket%=socket; #refer 1;
+}
+// I/O phase, before Pump; recv owns a transient syscall buffer but ingest leaves
+// no borrow into it. Stop before recv when owned authenticated storage is full,
+// leaving datagrams in the kernel for Pump to make room. Exceptional FIFO fullness
+// must not gate authenticated DATA. Overload can still cause socket-buffer loss.
+#vulgā prōcēdūra stp_linux_frame_ingest(@Stp_Linux_Frame loop; n64 packets; n64 until; -> n64;)
+{
+   sī loop.state%==0 || loop.error% { #refer 0; } @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; n64 count=0;
+   // One clock read per datagram: the receive timestamp stp_udp_recv takes
+   // serves as the next deadline check.
+   n64 now=stp_linux_now();
+   dum count<packets && now<until {
+      sī state.rx.count%>=state.rx.capacity% { #refer count; }
+      s64 got=frame_scope_recv(state,loop.socket%,state.packet,); sī got<0 {
+         sī got==-11 || got==-4 { #refer count; } sī got!=-90 { loop.error%=got; #refer count; } loop.dropped%+=1; now=stp_linux_now();
+      } nisī { now=state.packet.timestamp_ns%; sī stp_rx_path_ingest(state.rx,state.packet,)==0 { loop.dropped%+=1; } loop.receives%+=1; }
+      count+=1;
+   } #refer count;
+}
+#vulgā prōcēdūra stp_linux_frame_epoch(@Stp_Linux_Frame loop; n64 until; n64 max_work; -> n64;)
+{
+   sī loop.state%==0 || loop.error% { #refer 0; } loop.deadline%=until; @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; frame_observe_sources(loop,state,);
+   #refer stp_frame_pump_epoch(state.pump,until,max_work,);
+}
+// Owner-only advisory RAW-clock deadline. Raw TX is immediately actionable;
+// wait() below composes its actual socket writability instead of sleeping blindly.
+#vulgā prōcēdūra stp_linux_frame_next_wakeup(@Stp_Linux_Frame loop; -> n64;)
+{
+   sī loop.state%==0 || loop.error% { #refer stp_linux_now(); }
+   @Linux_Frame_State state=(@Linux_Frame_State)loop.state%;
+   sī stp_atomic_load(state.write,)!=stp_atomic_load(state.read,) { #refer stp_linux_now(); }
+   #refer stp_frame_pump_next_wakeup(state.pump,);
+}
+// Owner-only multi-fd poll composition: CPU/timer deadline separately from raw
+// output readiness. Queued output alone must not turn an unwritable socket into
+// a zero-timeout loop. The caller must ingest/epoch again after any wake.
+#vulgā prōcēdūra stp_linux_frame_poll_state(@Stp_Linux_Frame loop; -> n64; n64;)
+{
+   sī loop.state%==0 || loop.error% { #refer (0xFFFFFFFFFFFFFFFF,0,); }
+   @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; n64 events=1;
+   sī stp_atomic_load(state.write,)!=stp_atomic_load(state.read,) { events|=4; }
+   #refer (stp_math_min(stp_frame_pump_poll_wakeup(state.pump,),stp_netwatch_due(state.watch,),),events,);
+}
+// Optional explicit wait AFTER ingest+epoch, never inside either bounded phase.
+// until is the application's absolute RAW-clock deadline (including its next
+// admission/other ready work); no default polling quantum or background thread.
+// Returns raw ppoll status, 0 when work/deadline prohibits waiting, -1 if closed.
+// EINTR/spurious wake returns to the owner: recheck application/input/stop and
+// ingest+epoch before another wait. Port admission racing eventfd reset is then
+// observed by next_wakeup even if its coalesced notification was suppressed.
+#vulgā prōcēdūra stp_linux_frame_wait(@Stp_Linux_Frame loop; n64 until; -> s64;)
+{
+   sī loop.state%==0 || loop.error% { #refer -1; }
+   @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; @Stp_Endpoint e=(@Stp_Endpoint)state.pump.endpoint%;
+   n64 due; n64 events; (due,events,)=stp_linux_frame_poll_state(loop,); n64 now=stp_linux_now();
+   n64 wake=due; sī until<wake { wake=until; } sī wake<=now { #refer 0; }
+   // Linux pollfd {i32 fd,i16 events,i16 revents}; conditional POLLOUT comes
+   // from the same advisory state used by multi-fd UI owners.
+   []n64 fds=campō_adlocā<n64,>(2,); fds[0]%=((n64)loop.socket% & 0xffff_ffff) | (events<<32);
+   fds[1]%=((n64)e.port%.wake.fd% & 0xffff_ffff) | ((n64)1<<32);
+   []n64 ts=campō_adlocā<n64,>(2,); n64 timeout=wake-now; ts[0]%=timeout/1000000000; ts[1]%=timeout-ts[0]%*1000000000;
+   s64 result=stp_linux_call(271,(n64)fds.i,2,(n64)ts.i,0,0,0,);
+   sī (fds[1]%>>48) & 1 { @n64 count=campō_adlocā<n64,>(1,).i; stp_linux_call(0,(n64)e.port%.wake.fd%,(n64)count,8,0,0,0,); }
+   stp_atomic_swap(e.port%.wake.pending,0,);
+   sī result>=0 { stp_endpoint_owner_waited(e,now,due,stp_linux_now(),); }
+   #refer result;
+}
+// Pair this opt-in epoch with network_poll_state/network_wait. Known blocked
+// RX/Noise publication stages do not repeatedly spend the whole small budget;
+// their peer/timer survey still completes. Legacy epoch semantics are unchanged.
+#vulgā prōcēdūra stp_linux_frame_network_epoch(@Stp_Linux_Frame loop; n64 until; n64 max_work; -> n64;)
+{
+   sī loop.state%==0 || loop.error% { #refer 0; } loop.deadline%=until; @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; frame_observe_sources(loop,state,);
+   #refer stp_frame_pump_network_epoch(state.pump,until,max_work,);
+}
+// Opt-in network-owner composition. Unread app events alone do not request
+// CPU. Keep POLLIN while owned ingress has room: ACK/control or another peer
+// can advance despite a full app ring. Once owned ingress is full, its ordered
+// head/capacity wake controls progress; level-triggered socket readability must
+// not spin. Raw output and every real protocol deadline remain independent.
+#vulgā prōcēdūra stp_linux_frame_network_poll_state(@Stp_Linux_Frame loop; -> n64; n64;)
+{
+   sī loop.state%==0 || loop.error% { #refer (0xFFFFFFFFFFFFFFFF,0,); }
+   @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; n64 events=0;
+   sī state.rx.count%<state.rx.capacity% { events|=1; }
+   sī stp_atomic_load(state.write,)!=stp_atomic_load(state.read,) { events|=4; }
+   #refer (stp_math_min(stp_frame_pump_network_poll_wakeup(state.pump,),stp_netwatch_due(state.watch,),),events,);
+}
+// Drain/reset BEFORE the final readiness query. A coalesced notification means
+// return once to the owner, which may have its own return/control ring. Thus a
+// publication between eventfd read and pending reset cannot be lost, including
+// a lease return whose effects are only applied by that next owner epoch.
+#vulgā prōcēdūra stp_linux_frame_network_wait(@Stp_Linux_Frame loop; n64 until; -> s64;)
+{
+   sī loop.state%==0 || loop.error% { #refer -1; }
+   @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; @Stp_Endpoint e=(@Stp_Endpoint)state.pump.endpoint%;
+   @n64 count=campō_adlocā<n64,>(1,).i;
+   s64 drained=stp_linux_call(0,(n64)e.port%.wake.fd%,(n64)count,8,0,0,0,); sī drained==-4 { #refer 0; }
+   sī stp_atomic_swap(e.port%.wake.pending,0,) { #refer 0; }
+   n64 due; n64 events; (due,events,)=stp_linux_frame_network_poll_state(loop,); n64 now=stp_linux_now();
+   n64 wake=due; sī until<wake { wake=until; } sī wake<=now { #refer 0; }
+   []n64 fds=campō_adlocā<n64,>(2,); fds[0]%=((n64)loop.socket% & 0xFFFFFFFF) | (events<<32);
+   fds[1]%=((n64)e.port%.wake.fd% & 0xFFFFFFFF) | ((n64)1<<32);
+   []n64 ts=campō_adlocā<n64,>(2,); n64 timeout=wake-now; ts[0]%=timeout/1000000000; ts[1]%=timeout-ts[0]%*1000000000;
+   s64 result=stp_linux_call(271,(n64)fds.i,2,(n64)ts.i,0,0,0,);
+   sī result>=0 { stp_endpoint_owner_waited(e,now,due,stp_linux_now(),); } #refer result;
+}
+#vulgā prōcēdūra stp_linux_frame_close(@Stp_Linux_Frame loop; -> n1;)
+{
+   sī loop.state%==0 { #refer 0; } @Linux_Frame_State state=(@Linux_Frame_State)loop.state%;
+   // 0 with state still set = RETRY: an admission guard is held; RX, adapter
+   // state and socket are all retained. 0 with state zero = already closed.
+   sī stp_frame_pump_close(state.pump,)==0 || stp_rx_path_destroy(state.rx,)==0 { #refer 0; }
+   stp_netwatch_close(state.watch,); stp_linux_close(loop.socket%,); loop.socket%=-1;
+   sī stp_memory_free((@Stp_Memory)loop.memory%,loop.state%,)==0 { #refer 0; } loop.state%=0; #refer 1;
+}
+
+// Called by BOTH public epoch variants before common budget checks. No payload
+// is sent by probing. Old raw records cannot cross the new association boundary.
+// v7 V7-7: sources are refreshed only when the network watcher makes a check due
+// (not every epoch), and a change tears down only the associations whose own path
+// broke (Rust LocalAddressRefresh::check); the rest keep running untouched.
+prōcēdūra frame_observe_sources(@Stp_Linux_Frame loop; @Linux_Frame_State state;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)state.pump.endpoint%; n64 events=state.watch.events%;
+   n64 now=stp_linux_now(); n64 due=stp_netwatch_poll(state.watch,now,loop.source_failures%,);
+   // Rust Stats network_events/checks/teardowns.
+   sī state.watch.events%!=events { stp_atomic_add(e.port%.network_events,state.watch.events%-events,); }
+   sī due==0 { #refer; }
+   @Stp_Udp_Packet v4=campō_adlocā<Stp_Udp_Packet,>(1,).i; @Stp_Udp_Packet v6=campō_adlocā<Stp_Udp_Packet,>(1,).i;
+   n64 found=stp_udp_refresh_sources(state.source,v4,v6,); @n8 a=0; @n8 b=0;
+   sī found & 1 { a=v4.ip[0]; } sī found & 2 { b=v6.ip[0]; }
+   // First observation: the baseline (no association exists to break yet).
+   sī due==2 { sī stp_frame_pump_observe_sources(state.pump,a,b,) { stp_atomic_store(state.read,stp_atomic_load(state.write,),); } #refer; }
+   stp_endpoint_note_sources(e,a,b,);
+   sī stp_netwatch_begin(state.watch,)==0 || e.stopped% { #refer; }
+   n64 broken=0; stp_atomic_add(e.port%.network_checks,1,);
+   dum n64 i=0; i<e.peers.m% {
+      @Stp_Endpoint_Peer p=e.peers%[i];
+      // An association without a local address has not heard from its peer yet; the
+      // kernel picks its source per send, so it follows the new route by itself.
+      sī p.active%==1 && stp_nw_unspecified(p.local_ip[0],)==0 {
+         sī stp_netwatch_verdict(state.watch,p.local_ip[0],p.interface_index%,p.key.ip[0],)!=STP_PATH_INTACT {
+            stp_atomic_add(e.network_epoch,1,); stp_endpoint_network_fail_peer(e,p,now,); broken+=1;
+         }
+      }
+      i+=1;
+   }
+   sī broken { stp_atomic_add(e.port%.network_teardowns,broken,); state.watch.broken%+=broken; stp_frame_pump_peers_failed(state.pump,now,); }
+}
+// SockHandle-aware variant preserves explicit :: versus automatic wildcard.
+#vulgā prōcēdūra stp_linux_frame_init_socket(@Stp_Linux_Frame loop; @n8 memory; @n8 endpoint; @Stp_Udp_Socket socket; n64 rx_packets; n64 exceptional; -> n1;)
+{
+   sī stp_linux_frame_init(loop,memory,endpoint,socket.fd%,rx_packets,exceptional,)==0 { #refer 0; }
+   @Linux_Frame_State state=(@Linux_Frame_State)loop.state%; state.source%=socket%; socket.fd%=-1; socket.has_known_good%=0; #refer 1;
+}

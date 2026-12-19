@@ -1,0 +1,626 @@
+// Nonwaiting frame Pump, shared by Linux and Serenum. A TX ring is acquired and
+// released exactly ONCE per call that starts an epoch, including idle/full epochs.
+#invocā "raw_ring.lbc"
+#invocā "handshake.lbc"
+#invocā "../memory.lbc"
+#invocā "deadline.lbc"
+#invocā "../pool_window.lbc"
+#invocā "../fec/congestion.lbc"
+#invocā "../cc_delay.lbc"
+#invocā "ring.lbc"
+#invocā "port.lbc"
+#invocā "../rx_path.lbc"
+#invocā "../pq_wire.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../endpoint_owner.lbc"
+#invocā "../connection.lbc"
+#invocā "../connection_cc.lbc"
+#invocā "../receive/receiver.lbc"
+#invocā "../send/queue.lbc"
+#invocā "../send/multi.lbc"
+#invocā "../../fulcra/stp_atomic.lbc"
+#invocā "../../fulcra/serenum_udp_frame.lbc"
+#invocā "../wire.lbc"
+#invocā "../fec/math.lbc"
+#vulgā Stp_Raw_Ring; #vulgā Stp_Raw_Record;
+#vulgā plexus Stp_Frame_IO {
+   @n8 context; @prōc(-> n64;) clock; @prōc(@n8; n64; -> n1;) entropy;
+   @prōc(@n8; -> @Stp_Raw_Ring;) acquire_tx;
+   @prōc(@n8; @Stp_Raw_Ring;) release_tx;
+   [16]n8 local_ip; n64 local_port; n64 raw_ceiling;
+   // 1: the TX consumer sends through a kernel UDP socket that writes its own
+   // headers and checksum, so the raw record's UDP checksum is not computed.
+   n1 kernel_udp;
+   // v7 V7-8 (Rust 3893df1): send each association's datagrams from the local address
+   // its peer reached it on (p.local_ip), not the kernel's per-send choice. Linux only.
+   n64 pin_source;
+}
+// Slow lane: idle peers (frame_peer_idle) are visited only by a full pass this
+// often. A peer must also be quiet this long (nothing sent or heard) to idle.
+#vulgā prius STP_FRAME_SLOW_LANE_NS = 1000000000;
+#vulgā prius STP_FRAME_IDLE_HOLD_NS = 1000000;
+#vulgā plexus Stp_Frame_Pump {
+   @n8 endpoint; @n8 rx_path; @n8 handshake; Stp_Frame_IO io; n64 epochs; n64 work;
+   n64 cursor; n64 peer_started; n64 peer_now; n64 wakeup_ns; n64 runnable; n64 quiet_peers; n64 output_blocked; s64 error;
+   // Independent survey for the opt-in network-owner wait contract. A blocked
+   // application publication is surveyed, not runnable; old fields stay intact.
+   n64 network_visited; n64 network_complete; n64 network_mode;
+   // Idle-peer scheduling. Slow lane: every slow_ns a full pass visits every
+   // slot (full_next/full_left/full_cursor). ACTIVE sweep cursor and whether a
+   // visit in it made CPU progress. hold_ns: quiet time before a peer may idle.
+   n64 slow_ns; n64 hold_ns; n64 full_next; n64 full_left; n64 full_cursor;
+   @n8 sweep; n64 sweep_open; n64 sweep_progress; n64 turn; n64 visit_wake;
+   [9264]n8 raw;
+}
+prōcēdūra owned_source(n64 token; @n8 data; n64 len;) { }
+// Receive codec quanta per frame per visit (64 x wh_work_step(64) or page backs).
+#vulgā prius STP_FRAME_RX_QUANTA = 64;
+#vulgā prōcēdūra stp_frame_pump_init(@Stp_Frame_Pump pump; @n8 endpoint; @n8 rx_path; @Stp_Frame_IO io; -> n1;)
+{
+   sī endpoint==0 || rx_path==0 || io.clock%==0 || io.entropy%==0 || io.acquire_tx%==0 || io.release_tx%==0 || io.local_port%==0 || io.local_port%>65535 || io.raw_ceiling%<1280 || io.raw_ceiling%>9264 { #refer 0; }
+   @Stp_Endpoint e=(@Stp_Endpoint)endpoint; sī e.memory%==0 { #refer 0; }
+   dum n64 i=0; i<e.peers.m% { @Stp_Connection_Config cfg=(@Stp_Connection_Config)(e.peers%)[i].config%; cfg.incremental%=1; cfg.rx_quanta%=STP_FRAME_RX_QUANTA; i+=1; }
+   @n8 handshake=stp_frame_handshake_alloc(endpoint,); sī handshake==0 { #refer 0; }
+   sī stp_endpoint_owner_start(e,io.clock%,owned_source,)==0 { stp_frame_handshake_free(handshake,); #refer 0; }
+   memoriam_statue([]Stp_Frame_Pump.{.i=pump;.m=1;},0,); pump.endpoint%=endpoint; pump.rx_path%=rx_path; pump.handshake%=handshake; ((@Stp_Rx_Path)rx_path).handshake%=handshake; pump.io%=io%; pump.wakeup_ns%=io.clock%(); pump.slow_ns%=STP_FRAME_SLOW_LANE_NS; pump.hold_ns%=STP_FRAME_IDLE_HOLD_NS; #refer 1;
+}
+// A failed tx() may mean bounded encoder/receive/reclamation progress, not idle.
+// Only next_wakeup inspects source release state, OUTSIDE the bounded epoch
+// and packet hot path. This read-only advisory scan is bounded by configured
+// peer * queue * source capacity, not max_work; callers size these bounds.
+// Lifecycle backpressure remains conservatively runnable.
+prōcēdūra frame_cpu_pending(@Stp_Frame_Pump pump; -> n1;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%; @Stp_Rx_Path rx=(@Stp_Rx_Path)pump.rx_path%;
+   sī rx.count% || rx.exception_count% || e.pending_count% || stp_frame_handshake_busy(pump.handshake%,) { #refer 1; }
+   sī e.pump_head%!=0 { #refer 1; }
+   // Idle peers have no CPU work by definition (frame_peer_idle); scan ACTIVE only.
+   n64 now=pump.io.clock%(); @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.pump_active_head%;
+   dum p!=0 { sī p.active% && p.pump_hint% && frame_peer_cpu(e,p,now,0,) { #refer 1; } p=(@Stp_Endpoint_Peer)p.pump_next_active%; }
+   #refer 0;
+}
+// RAW-clock absolute protocol deadline. An incomplete sweep or any queued owner
+// input is immediately runnable. The caller must also account for its raw TX
+// backlog/platform readiness and its own application work before waiting.
+prōcēdūra frame_next_wakeup(@Stp_Frame_Pump pump; n1 polling; -> n64;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%;
+   sī pump.error% || e.stopped% || stp_atomic_load(e.port%.stop,) || stp_atomic_load(e.port%.stats_requested,) || stp_ring_has_value(e.port%.events%,) || (pump.runnable% && (polling==0 || pump.output_blocked%==0)) || stp_ring_has_value(e.port%.control%,) || stp_ring_has_value(e.port%.send%,) || frame_cpu_pending(pump,) { #refer pump.io.clock%(); }
+   n64 due=stp_math_min(pump.wakeup_ns%,stp_math_min(stp_frame_handshake_wait_deadline(pump.handshake%,),stp_pq_wait_deadline((@n8)e,),),);
+   dum n64 i=0; e.restart_count% && i<e.peers.m% { @Stp_Endpoint_Peer p=e.peers%[i]; sī p.active% && p.restart% { due=stp_math_min(due,p.restart_deadline%,); sī p.active%==3 && ((@Stp_Connection)p.connection%).initialized%==0 { due=stp_math_min(due,p.restart_retry%,); } } i+=1; }
+   #refer due;
+}
+#vulgā prōcēdūra stp_frame_pump_next_wakeup(@Stp_Frame_Pump pump; -> n64;)
+{ #refer frame_next_wakeup(pump,0,); }
+// A full raw ring leaves an incomplete sweep, not necessarily CPU work. Poll
+// its platform writability and retain the finite retry timer in that case only.
+#vulgā prōcēdūra stp_frame_pump_poll_wakeup(@Stp_Frame_Pump pump; -> n64;)
+{ #refer frame_next_wakeup(pump,1,); }
+// Whether the next connection event can advance, not whether the app has an
+// unread event. Source extraction itself is useful even behind a full FIFO.
+prōcēdūra network_event_ready(@Stp_Endpoint e; @Stp_Endpoint_Peer p; @Stp_Connection c; n64 now; -> n1;)
+{
+   n64 kind=c.event_kind%; sī kind==0 {
+      sī c.connected_event% { kind=1; }
+      aliter sī c.message.flags% & STP_RX_COMPLETE { kind=2; }
+      aliter sī c.closed_event% { kind=3; }
+   }
+   sī p.network_notice% || p.restart_failure% { #refer e.pending_count%<e.pending.m%; }
+   sī kind==1 { #refer e.pending_count%==0 && stp_ring_has_space(e.port%.events%,); }
+   sī kind==2 {
+      sī c.association.state%!=3 || e.memory%==0 { #refer 1; }
+      sī p.registered%==0 || stp_ring_has_space(e.port%.events%,)==0 { #refer 0; }
+      dum n64 i=0; i<e.buffers.m% { sī stp_atomic_load(e.buffers%[i].occupied,)==0 { #refer 1; } i+=1; } #refer 0;
+   }
+   sī kind==3 { #refer e.pending.m%-e.pending_count%>=p.registered%+p.connecting%; }
+   sī kind==4 { #refer e.pending_count%<e.pending.m%; }
+   dum n64 qi=0; c.initialized% && qi<c.send.count% {
+      @Stp_Send_Queue q=stp_connection_queue(c,qi,);
+      dum n64 si=0; si<q.source_count% { @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(q.sources%,si,);
+         sī source.state%==4 && stp_send_source_release_ready(q,source,) { #refer 1; } si+=1;
+      } qi+=1;
+   }
+   #refer p.active%==2 || (p.active%==3 && (c.initialized% || p.restart%==0 || p.restart_retry%<=now));
+}
+prōcēdūra network_rx_ready(@Stp_Frame_Pump pump; -> n1;)
+{
+   @Stp_Rx_Path rx=(@Stp_Rx_Path)pump.rx_path%; @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%; @Stp_Rx_Record slot=0; n1 exceptional=0;
+   sī rx.count% { slot=(@Stp_Rx_Record)((@n8)rx.packets%+(@n8)(rx.head%*quot_octētī(Stp_Rx_Record))); }
+   sī rx.exception_count% { @Stp_Rx_Record other=(@Stp_Rx_Record)((@n8)rx.exceptions%+(@n8)(rx.exception_head%*quot_octētī(Stp_Rx_Record))); sī slot==0 { slot=other; exceptional=1; } aliter sī other.serial%<slot.serial% { slot=other; exceptional=1; } }
+   sī slot==0 { #refer 0; }
+   sī exceptional {
+      sī stp_frame_handshake_input_runnable(pump.handshake%,slot.packet,slot.serial%,) { #refer 1; }
+      // A publication-blocked handshake still permits the same unrelated
+      // authenticated FIFO-head work as the RX step. Never skip within DATA.
+      slot=stp_rx_path_bypass_packet(rx,); sī slot==0 { #refer 0; }
+   }
+   @Stp_Endpoint_Peer p=e.peers%[slot.peer%]; @Stp_Connection c=(@Stp_Connection)p.connection%;
+   sī p.active%!=1 || p.generation%!=slot.generation% || c.association.state%!=3 { #refer 1; }
+   // COMPLETE blocks this ordered packet, including an ACK. A receive
+   // continuation without COMPLETE can still consume its bounded next quantum.
+   sī c.message.flags% & STP_RX_COMPLETE { #refer network_event_ready(e,p,c,pump.io.clock%(),); }
+   #refer 1;
+}
+prōcēdūra network_commands_ready(@Stp_Frame_Pump pump; -> n1;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%;
+   @Stp_Endpoint_Control control=(@Stp_Endpoint_Control)stp_ring_peek(e.port%.control%,);
+   sī control!=0 && stp_frame_handshake_control_runnable(pump.handshake%,(@n8)control,) { #refer 1; }
+   // Mirrors stp_endpoint_owner_commands: drop-ring returns, lane close/drain/
+   // free maintenance, then any open lane head the core would admit now.
+   sī stp_ring_has_value(e.port%.send%,) && e.pending_count%<e.pending.m% { #refer 1; }
+   // Only lanes flagged as possibly needing work (Stp_Endpoint.lane_dirty).
+   n64 groups=stp_endpoint_lane_groups(e,);
+   dum n64 g=0; g<groups { sī stp_atomic_load(e.lane_group[g],) { dum n64 f=g<<6; f<(g<<6)+64 && f<e.lanes.m% { sī stp_atomic_load(e.lane_dirty[f],) { dum n64 i=f; i<e.lanes.m% {
+      @Stp_Endpoint_Lane lane=(e.lanes%)[i]; n64 state=stp_atomic_load(lane.state,);
+      sī state!=0 {
+         n64 live=0; sī lane.slot%<e.peers.m% { live=stp_endpoint_send_live(e.peers%[lane.slot%],); }
+         @Stp_Endpoint_Send send=(@Stp_Endpoint_Send)stp_ring_peek(lane.ring,);
+         sī state==2 || live!=lane.association% {
+            sī send!=0 { sī e.pending_count%<e.pending.m% { #refer 1; } }
+            aliter sī state==1 || (stp_atomic_load(lane.account.messages,)==0 && stp_atomic_load(lane.account.bytes,)==0) { #refer 1; }
+         } aliter sī send!=0 && network_send_fits(e,lane,send,) { #refer 1; }
+      } i+=4096;
+   } } f+=1; } } g+=1; }
+   #refer 0;
+}
+// An open lane head is admissible now: the association is connected and the
+// core queue has byte credit and a free source (endpoint_send_step), or the
+// LB-only non-FEC unit bound will drop it (needs a pending slot).
+prōcēdūra network_send_fits(@Stp_Endpoint e; @Stp_Endpoint_Lane lane; @Stp_Endpoint_Send send; -> n1;)
+{
+   @Stp_Connection c=(@Stp_Connection)e.peers%[lane.slot%].connection%;
+   sī c.association.state%!=3 { #refer 0; }
+   @Stp_Send_Queue q=stp_connection_queue(c,send.queue%,); sī q==0 { #refer 0; }
+   sī q.fec%==0 && send.len%>STP_MAX_UNIT_BYTES { #refer e.pending_count%<e.pending.m%; }
+   sī send.len%>STP_MAX_MESSAGE_BYTES { #refer 0; }
+   n64 capacity=stp_send_capacity(q,); sī q.filled% && (q.filled%>capacity || send.len%>capacity-q.filled%) { #refer 0; }
+   dum n64 i=0; i<q.source_count% { sī stp_send_at<Stp_Send_Source,>(q.sources%,i,).state%==0 { #refer 1; } i+=1; } #refer 0;
+}
+// Read current timers, not the pump's accumulated pre-TX minimum. A raw
+// output refusal is externally blocked on platform writability, not an ACK
+// timer retry. Sender/receiver maintenance remains independently actionable.
+prōcēdūra network_connection_deadline(@Stp_Connection c; n1 output_blocked; n64 now; -> n64;)
+{
+   n64 never=0xFFFFFFFFFFFFFFFF; sī c.initialized%==0 || c.association.state%==4 { #refer never; }
+   sī c.association.state%==1 || c.association.state%==2 {
+      n64 lifetime=30000000000; sī c.association.state%==2 { lifetime=15000000000; }
+      n64 due=stp_math_add(c.association.created_ns%,lifetime+1,);
+      sī output_blocked==0 { due=stp_math_min(due,stp_math_add(c.association.last_hello_sent_ns%,2500000001,),); } #refer due;
+   }
+   sī c.association.state%!=3 { #refer never; }
+   n64 due=stp_connection_maintenance_deadline(c,now,);
+   n64 activity=stp_math_max(c.cc.last_ack_ns%,c.cc.last_peer_ns%,);
+   due=stp_math_min(due,stp_math_add(activity,120000000000,),);
+   sī c.association.magic1%==STP_MAGIC1_NOISE && c.association.crypto.has_previous% { due=stp_math_min(due,stp_math_add(c.association.crypto.previous_deadline%,1,),); }
+   sī output_blocked && c.locally_blocked% { #refer due; }
+   due=stp_math_min(due,c.ack_timer%,);
+   sī c.cc.in_outage% { #refer stp_math_min(due,c.cc.outage_next_probe_ns%,); }
+   due=stp_math_min(due,stp_connection_cc_deadline(c.cc,now,),);
+   due=stp_math_min(due,stp_connection_cc_parked_send_deadline(c.cc,now,),);
+   due=stp_math_min(due,stp_math_add(c.last_sent_data_ns%,5000000001,),);
+   due=stp_math_min(due,stp_connection_probe_time(c,stp_connection_upward_deadline(c,now,),now,),);
+   due=stp_math_min(due,stp_connection_probe_time(c,c.cc.recovery.next_probe%,now,),);
+   sī output_blocked==0 && (c.local_service_has_data% || c.transmit_len% || c.active_ack_feedback%) { due=stp_math_min(due,c.service_deadline%,); }
+   sī c.association.magic1%==STP_MAGIC1_NOISE && c.association.crypto.has_previous% { due=stp_math_min(due,stp_math_add(c.association.crypto.previous_deadline%,1,),); }
+   #refer due;
+}
+// OPT-IN network-owner contract, owner-serialized and read-only. Call AFTER
+// ingest+epoch. Unread app output is not network work; blocked publications
+// wake via Port consumption / endpoint lease return. ACK, RTO, pacing, P4 caps,
+// close, encoder and receiver continuations remain serviceable. Stats requests
+// remain an immediate caller obligation (frame owners provide their stats hook).
+// A separate completed survey ignores blocked flags without using the legacy
+// wakeup_ns minimum, which may retain a past deadline indefinitely behind them.
+#vulgā prōcēdūra stp_frame_pump_network_poll_wakeup(@Stp_Frame_Pump pump; -> n64;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%; n64 now=pump.io.clock%(); n64 due=stp_math_min(stp_frame_handshake_wait_deadline(pump.handshake%,),stp_pq_wait_deadline((@n8)e,),);
+   sī pump.error% || e.stopped% || stp_atomic_load(e.port%.stop,) || stp_atomic_load(e.port%.stats_requested,) { #refer now; }
+   sī (pump.network_complete%==0 && pump.output_blocked%==0) || (pump.peer_started% && pump.output_blocked%==0) { #refer now; }
+   sī (e.pending_count% && stp_ring_has_space(e.port%.events%,)) || network_commands_ready(pump,) || stp_frame_handshake_network_runnable(pump.handshake%,) || network_rx_ready(pump,) { #refer now; }
+   // WORK peers are immediately serviceable; IDLE peers have no deadline before
+   // the next slow-lane pass. Survey only the ACTIVE set.
+   sī e.pump_head%!=0 { #refer now; }
+   sī e.pump_idle_count% { due=stp_math_min(due,pump.full_next%,); }
+   @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.pump_active_head%;
+   dum p!=0 {
+      sī p.active% {
+         @Stp_Connection c=(@Stp_Connection)p.connection%;
+         sī p.pump_hint% && frame_peer_cpu(e,p,now,1,) { #refer now; }
+         // pump_due already holds restart deadlines and the unblocked current
+         // timers as of the peer's last visit (anything since touched it).
+         // Blocked output drops TX deadlines: recompute those live.
+         sī pump.output_blocked% {
+            sī p.restart% { due=stp_math_min(due,p.restart_deadline%,); sī p.active%==3 && c.initialized%==0 { due=stp_math_min(due,p.restart_retry%,); } }
+            due=stp_math_min(due,network_connection_deadline(c,1,now,),);
+         } aliter sī 1 { due=stp_math_min(due,p.pump_due%,); }
+      } p=(@Stp_Endpoint_Peer)p.pump_next_active%;
+   }
+   #refer due;
+}
+// Constant-time exit observation: the selected peer only, cached ordinary
+// eligibility, no all-peer walk or allocation. RX/control runnable is irrelevant.
+prōcēdūra frame_yield(@Stp_Frame_Pump pump; n64 slot; n64 generation; n64 now; n64 reason;) {
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%; @Stp_Endpoint_Peer p=(e.peers%)[slot];
+   sī p.active%==1 && p.generation%==generation { stp_connection_local_yield((@Stp_Connection)p.connection%,now,reason,); }
+}
+// A known absent output view cancels only visited diagnostic obligations.
+// Retained packet grants, the pacing clock and scheduler cursor are untouched.
+prōcēdūra frame_output_unavailable(@Stp_Connection c; n64 now;) {
+   stp_connection_output_unavailable(c,now,);
+   stp_connection_sender_maintenance(c,now,);
+}
+// Per-peer CPU work now: exactly the predicates the old all-peer scans used.
+// network=1: the network-owner survey (a blocked publication is not work);
+// network=0: the legacy wait, where any lifecycle backpressure stays runnable.
+prōcēdūra frame_peer_cpu(@Stp_Endpoint e; @Stp_Endpoint_Peer p; n64 now; n1 network; -> n1;)
+{
+   @Stp_Connection c=(@Stp_Connection)p.connection%;
+   sī network {
+      n1 live=c.initialized% && c.association.state%==3;
+      #refer c.close_phase% || (live && (c.service_resume% || stp_send_multi_encode_runnable(c.send,) || (c.receive_pending% && (c.message.flags% & STP_RX_COMPLETE)==0) || (stp_receive_work_ready(c.rx,now,) && c.receive_pending%==0 && (c.message.flags% & STP_RX_COMPLETE)==0))) || network_event_ready(e,p,c,now,);
+   }
+   sī p.active%==6 || p.active%==2 || (p.active%==3 && (c.initialized% || p.restart%==0 || p.restart_retry%<=now)) || c.close_phase% || c.receive_pending% || c.service_resume% || stp_send_multi_encode_runnable(c.send,) || (c.receive_pending%==0 && (c.message.flags% & STP_RX_COMPLETE)==0 && stp_receive_work_ready(c.rx,now,)) || c.event_kind% || c.connected_event% || c.closed_event% || (c.message.flags% & STP_RX_COMPLETE) { #refer 1; }
+   dum n64 qi=0; c.initialized% && qi<c.send.count% {
+      @Stp_Send_Queue q=stp_connection_queue(c,qi,);
+      // A NORMAL source awaiting its final TX commit is output work, not
+      // runnable release work; failed/stopped releases need no TX commit.
+      dum n64 si=0; si<q.source_count% {
+         @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(q.sources%,si,);
+         sī source.state%==4 && stp_send_source_release_ready(q,source,) { #refer 1; } si+=1;
+      } qi+=1;
+   }
+   #refer 0;
+}
+// ACTIVE set: intrusive, unordered. A peer is a member while it may have work
+// or a timer before the next slow-lane pass. Removal keeps the sweep cursor valid.
+prōcēdūra frame_active_insert(@Stp_Endpoint e; @Stp_Endpoint_Peer p;)
+{
+   sī p.pump_active% { #refer; }
+   p.pump_active%=1; p.pump_prev_active%=0; p.pump_next_active%=e.pump_active_head%;
+   sī e.pump_active_head%!=0 { ((@Stp_Endpoint_Peer)e.pump_active_head%).pump_prev_active%=(@n8)p; }
+   e.pump_active_head%=(@n8)p; e.pump_active_count%+=1;
+}
+prōcēdūra frame_active_remove(@Stp_Frame_Pump pump; @Stp_Endpoint e; @Stp_Endpoint_Peer p;)
+{
+   sī p.pump_active%==0 { #refer; }
+   sī pump.sweep%==(@n8)p { pump.sweep%=p.pump_next_active%; }
+   sī p.pump_prev_active%!=0 { ((@Stp_Endpoint_Peer)p.pump_prev_active%).pump_next_active%=p.pump_next_active%; } aliter sī 1 { e.pump_active_head%=p.pump_next_active%; }
+   sī p.pump_next_active%!=0 { ((@Stp_Endpoint_Peer)p.pump_next_active%).pump_prev_active%=p.pump_prev_active%; }
+   p.pump_active%=0; p.pump_prev_active%=0; p.pump_next_active%=0; e.pump_active_count%-=1;
+}
+prōcēdūra frame_idle_set(@Stp_Endpoint e; @Stp_Endpoint_Peer p; n64 idle;)
+{
+   sī p.pump_idle%==idle { #refer; }
+   p.pump_idle%=idle; sī idle { e.pump_idle_count%+=1; } aliter sī 1 { e.pump_idle_count%-=1; }
+}
+// IDLE: nothing queued, in flight, owed or pending, an established and quiet
+// association, nothing exchanged for hold_ns, and no own deadline before the
+// next slow-lane pass (so keepalive, expiry and caps still fire on time).
+prōcēdūra frame_peer_idle(@Stp_Frame_Pump pump; @Stp_Endpoint_Peer p; n64 due; n64 now; -> n1;)
+{
+   @Stp_Connection c=(@Stp_Connection)p.connection%;
+   sī p.active%!=1 || p.restart% || p.replacement% || p.network_notice% || p.restart_failure% { #refer 0; }
+   sī c.initialized%==0 || c.association.state%!=3 || c.close_phase% || c.locally_blocked% || c.service_resume% { #refer 0; }
+   sī c.receive_pending% || c.event_kind% || c.connected_event% || c.closed_event% || (c.message.flags% & STP_RX_COMPLETE) { #refer 0; }
+   sī stp_connection_has_data(c,) || c.transmit_len% || c.active_ack_feedback% || c.ack_timer%!=0xffff_ffff_ffff_ffff { #refer 0; }
+   sī c.cc.packets_in_flight% || c.cc.tail%<c.cc.next_sequence% || c.cc.in_outage% { #refer 0; }
+   sī c.association.crypto.has_previous% || stp_send_multi_encode_runnable(c.send,) || stp_receive_quiet(c.rx,)==0 { #refer 0; }
+   dum n64 qi=0; qi<c.send.count% {
+      @Stp_Send_Queue q=stp_connection_queue(c,qi,);
+      dum n64 si=0; si<q.source_count% { sī stp_send_at<Stp_Send_Source,>(q.sources%,si,).state%!=0 { #refer 0; } si+=1; } qi+=1;
+   }
+   sī stp_math_sub(now,stp_math_max(c.last_sent_data_ns%,c.cc.last_peer_ns%,),)<pump.hold_ns% { #refer 0; }
+   #refer due>=pump.full_next%;
+}
+// Whether frame_peer_cpu could become true without the peer being touched
+// (WORK) or its own deadline passing: CPU continuations, and lifecycle,
+// message or source-release publication gated by the application consuming
+// events or returning leases. Only such members are re-surveyed live.
+prōcēdūra frame_peer_waits(@Stp_Endpoint_Peer p; @Stp_Connection c; -> n1;)
+{
+   sī p.active%!=1 || p.network_notice% || p.restart_failure% || c.close_phase% || c.receive_pending% || c.service_resume% || stp_send_multi_encode_runnable(c.send,) { #refer 1; }
+   sī c.event_kind% || c.connected_event% || c.closed_event% || (c.message.flags% & STP_RX_COMPLETE) { #refer 1; }
+   dum n64 qi=0; c.initialized% && qi<c.send.count% {
+      @Stp_Send_Queue q=stp_connection_queue(c,qi,);
+      dum n64 si=0; si<q.source_count% { sī stp_send_at<Stp_Send_Source,>(q.sources%,si,).state%==4 { #refer 1; } si+=1; } qi+=1;
+   }
+   #refer 0;
+}
+// After a visit: the peer's own earliest deadline decides ACTIVE or IDLE.
+prōcēdūra frame_classify(@Stp_Frame_Pump pump; @Stp_Endpoint e; @Stp_Endpoint_Peer p; n64 now;)
+{
+   sī p.active%==0 { frame_active_remove(pump,e,p,); frame_idle_set(e,p,0,); #refer; }
+   @Stp_Connection c=(@Stp_Connection)p.connection%;
+   n64 due=stp_math_min(pump.visit_wake%,network_connection_deadline(c,0,now,),);
+   sī p.restart% { due=stp_math_min(due,p.restart_deadline%,); sī p.active%==3 && c.initialized%==0 { due=stp_math_min(due,p.restart_retry%,); } }
+   p.pump_due%=due; p.pump_hint%=(n64)frame_peer_waits(p,c,);
+   sī frame_peer_idle(pump,p,due,now,) { frame_active_remove(pump,e,p,); frame_idle_set(e,p,1,); #refer; }
+   frame_idle_set(e,p,0,); frame_active_insert(e,p,);
+}
+// Next peer to visit, slot+1, or 0 when nothing is due this pass. Sources
+// rotate for fairness: WORK FIFO (touched peers), the ACTIVE sweep (own
+// deadline due, or CPU work), and the slow-lane full pass over every slot.
+prōcēdūra frame_pick(@Stp_Frame_Pump pump; @Stp_Endpoint e; n64 now; -> n64;)
+{
+   dum n64 tries=0; tries<3 {
+      n64 lane=pump.turn%; pump.turn%=(pump.turn%+1) ? 3; tries+=1;
+      sī lane==0 {
+         dum e.pump_head%!=0 { @Stp_Endpoint_Peer p=stp_endpoint_pump_pop(e,); sī p.active% { #refer p.pump_slot%+1; } frame_idle_set(e,p,0,); }
+      } aliter sī lane==1 {
+         dum pump.sweep_open% {
+            sī pump.sweep%==0 {
+               // One more sweep only after a visit made CPU progress.
+               sī pump.sweep_progress%==0 { pump.sweep_open%=0; } aliter sī 1 { pump.sweep_progress%=0; pump.sweep%=e.pump_active_head%; sī pump.sweep%==0 { pump.sweep_open%=0; } }
+            } aliter sī 1 {
+               @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)pump.sweep%; pump.sweep%=p.pump_next_active%;
+               sī p.active%==0 { frame_active_remove(pump,e,p,); }
+               aliter sī p.pump_due%<=now || (p.pump_hint% && frame_peer_cpu(e,p,now,(n1)pump.network_mode%,)) { #refer p.pump_slot%+1; }
+            }
+         }
+      } aliter sī 1 {
+         // The slow lane exists for IDLE peers; without any, nothing waits on it.
+         sī pump.full_left%==0 && now>=pump.full_next% && e.pump_idle_count% {
+            pump.full_left%=e.peers.m%; pump.full_next%=stp_math_add(now,pump.slow_ns%,); stp_endpoint_send_refresh_all(e,);
+         }
+         dum pump.full_left% {
+            n64 slot=pump.full_cursor%; pump.full_cursor%=(slot+1) ? e.peers.m%; pump.full_left%-=1;
+            // An IDLE peer whose own deadline lies beyond the next pass has nothing
+         // due: anything that touches it goes through the WORK FIFO instead.
+         @Stp_Endpoint_Peer q=e.peers%[slot];
+         sī q.active% && q.pump_idle% && q.pump_due%>=pump.full_next% { #prōcēde; }
+         sī q.active% { #refer slot+1; } frame_idle_set(e,q,0,);
+         }
+      }
+   }
+   #refer 0;
+}
+// Pool window (V7-6, pool_window.lbc): one pass over the pump's sending
+// connections. A pass runs when a connection is visited that was already
+// served in the current pass, which reproduces Rust's pass rounds (each
+// connection served once per pass). Only the ACTIVE lane is walked: a
+// data-active connection always has data or data in flight and is never IDLE,
+// so idle peers cost nothing here.
+prōcēdūra frame_pool_pass(@Stp_Endpoint e; n64 now;)
+{
+   @Stp_Pool pool=e.rate_share.pool; pool.enabled%=1;
+   @Stp_Pool_View v=campō_adlocā<Stp_Pool_View,>(1,).i;
+   n64 active=0; n64 waiting=0; @Stp_Connection last=0;
+   // The pooled predicate first (>= 2 data-active), with the dissolve hand-off at the pool's rate E.
+   @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.pump_active_head%;
+   dum p!=0 {
+      @Stp_Connection c=(@Stp_Connection)p.connection%;
+      sī p.active% && c!=0 && c.initialized% && c.association.state%==3 {
+         n64 has=stp_connection_has_data(c,); c.pool.data_active%=(n64)(has || c.cc.tail%<c.idle_probe_app_frontier%);
+         sī c.pool.data_active% { active+=1; last=c; }
+         sī has { waiting+=1; }
+      }
+      p=(@Stp_Endpoint_Peer)p.pump_next_active%;
+   }
+   n64 pooled=(n64)(active>=2);
+   sī pool.pooled% && pooled==0 && last!=0 { n64 e_pps=stp_pool_handoff_pps(pool.win,); sī e_pps { stp_connection_pool_handoff(last,now,e_pps,); } }
+   pool.pooled%=pooled;
+   stp_pool_pass_begin(pool.win,now,);
+   p=(@Stp_Endpoint_Peer)e.pump_active_head%;
+   dum p!=0 {
+      @Stp_Connection c=(@Stp_Connection)p.connection%;
+      sī p.active% && c!=0 && c.initialized% && c.association.state%==3 {
+         pool.acked_total%+=stp_math_sub(c.cc.pool_acked_bytes%,c.pool.acked_seen%,); c.pool.acked_seen%=c.cc.pool_acked_bytes%;
+         n64 charge=stp_cc_network_charge(c.cc.current_tu%,);
+         v.active%=c.pool.data_active%; v.inflight_pkts%=c.cc.packets_in_flight%; v.acked_pkts%=c.cc.packets_acked%;
+         v.sent_pkts%=c.cc.packets_sent%;
+         v.base_ns%=stp_delay_floor_or(c.cc.delay,c.cc.delay.min_rtt_ns%,);
+         v.srtt_ns%=0; sī c.cc.rtt_mean%!=65535 { v.srtt_ns%=c.cc.rtt_mean%*100000; }
+         v.acked_bytes%=c.cc.packets_acked%*charge; v.lost%=c.cc.packets_lost%; v.last_ack_ns%=c.cc.last_ack_ns%; v.sent_bytes%=c.cc.bytes_sent%;
+         stp_pool_pass_view(pool.win,c.pool,v,);
+      }
+      p=(@Stp_Endpoint_Peer)p.pump_next_active%;
+   }
+   s64 budget; n64 has; (budget,has,)=stp_pool_pass_end(pool.win,pool.acked_total%,pool.gate.refusals%,);
+   pool.gate.has_budget%=has; pool.gate.budget%=budget; sī has==0 { waiting=0; }
+   stp_pool_gate_pass_start(pool.gate,waiting,);
+   pool.pass%+=1;
+}
+// Before a connection's service: a new pass when it was already served in this
+// one. Rust runs one pass per pump wake; here a visit may repeat within one
+// service call (WORK FIFO), so a pass needs a new service call or 1 ms. Unpooled
+// (no budget), passes only keep the estimates current: at most one per 10 ms.
+prōcēdūra frame_pool_visit(@Stp_Endpoint e; @Stp_Connection c; n64 now;)
+{
+   @Stp_Pool pool=e.rate_share.pool;
+   n64 run=(n64)(pool.pass%==0);
+   sī run==0 && c.pool.served%==pool.pass% {
+      n64 gap=0; sī pool.pooled%==0 && pool.gate.has_budget%==0 { gap=10000000; }
+      n64 age=stp_math_sub(now,pool.pass_ns%,);
+      run=(n64)((pool.pass_call%!=e.rate_share.call% && age>=gap) || age>=stp_math_max(gap,1000000,));
+   }
+   sī run { frame_pool_pass(e,now,); pool.pass_ns%=now; pool.pass_call%=e.rate_share.call%; }
+   c.pool.served%=pool.pass%;
+}
+// Nothing due: certify idle and keep the exact next deadline, the minimum of
+// the ACTIVE members' own deadlines and the next slow-lane pass.
+prōcēdūra frame_certify(@Stp_Frame_Pump pump; @Stp_Endpoint e;)
+{
+   n64 due=0xffff_ffff_ffff_ffff; sī e.pump_idle_count% { due=pump.full_next%; } @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.pump_active_head%;
+   dum p!=0 { @Stp_Endpoint_Peer next=(@Stp_Endpoint_Peer)p.pump_next_active%; sī p.active%==0 { frame_active_remove(pump,e,p,); } aliter sī 1 { due=stp_math_min(due,p.pump_due%,); } p=next; }
+   sī due<pump.wakeup_ns% { pump.wakeup_ns%=due; }
+   pump.runnable%=0; pump.network_complete%=1;
+}
+// One owner clock read per pass; re-read only after work that takes time: a
+// Noise/RX step, a TX commit, a CPU-progress visit, or every 16 quiet visits.
+// Idle peers are not visited at all between slow-lane passes: their only
+// deadlines are at or after the next pass (frame_peer_idle).
+// pqIK3 datagram sender for stp_pq_service.
+plexus Frame_Pq_Send { @Stp_Frame_Pump pump; @Stp_Raw_Ring ring; }
+prōcēdūra frame_pq_send(@n8 context; @n8 data; n64 len; @n8 ip; n64 port; @n8 local; -> n1;)
+{
+   @Frame_Pq_Send f=(@Frame_Pq_Send)context; @Stp_Frame_Pump pump=f.pump%;
+   sī len+48>pump.io.raw_ceiling% { #refer 0; }
+   @n8 source=pump.io.local_ip[0]; sī local!=0 && pump.io.pin_source% { source=local; }
+   n64 bytes=stp_ipv6_udp_build(pump.raw[0:9264],source,ip,pump.io.local_port%,port,[]n8.{data,len,},0,0,);
+   sī bytes==0 { #refer 0; }
+   #refer stp_raw_ring_push(f.ring%,pump.raw[0],bytes,pump.io.clock%(),)!=0;
+}
+prōcēdūra frame_pq_service(@Stp_Frame_Pump pump; @Stp_Raw_Ring tx_ring; n64 now;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%;
+   sī e.pq%==0 || tx_ring==0 || stp_pq_wait_deadline((@n8)e,)>now { #refer; }
+   @Frame_Pq_Send f=campō_adlocā<Frame_Pq_Send,>(1,).i; f.pump%=pump; f.ring%=tx_ring;
+   stp_pq_service((@n8)e,now,pump.io.entropy%,(@n8)f,frame_pq_send,);
+}
+prōcēdūra frame_service(@Stp_Frame_Pump pump; @Stp_Raw_Ring tx_ring; n64 until; n64 max_work;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%; @Stp_Rx_Path rx=(@Stp_Rx_Path)pump.rx_path%;
+   @Stp_Deadline deadline=campō_adlocā<Stp_Deadline,>(1,).i; n64 now=pump.io.clock%(); stp_deadline_begin(deadline,until,now,);
+   sī pump.runnable%==0 { pump.wakeup_ns%=0xffff_ffff_ffff_ffff; }
+   sī pump.sweep_open%==0 { pump.sweep_open%=1; pump.sweep%=e.pump_active_head%; pump.sweep_progress%=0; }
+   e.rate_share.call%+=1; e.rate_share.entered_ns%=now;
+   // Keep the selected peer's retained grant/cursor; an epoch never discards
+   // earned pacing credit. Its local-service gap is assessed when it is serviced.
+   sī pump.peer_started% {
+      @Stp_Endpoint_Peer selected=(e.peers%)[pump.cursor%];
+      sī selected.active%==1 {
+         stp_endpoint_ready_mark(e,selected,); stp_endpoint_send_mark(e,selected,);
+         @Stp_Connection c=(@Stp_Connection)selected.connection%;
+         sī tx_ring==0 { frame_output_unavailable(c,now,); }
+      } aliter sī selected.active%==0 { pump.peer_started%=0; }
+   }
+   stp_endpoint_restart_expire(e,now,);
+   n64 commands=0;
+   @Stp_Endpoint_Control pq_control=(@Stp_Endpoint_Control)stp_ring_peek(e.port%.control%,);
+   sī pq_control!=0 && pq_control.kind%==1 && pq_control.address.magic%==STP_MAGIC1_PQ && stp_endpoint_control_blocked(e,)==0 {
+      // A pqIK3 Connect: the PQ engine owns the attempt (key fetch, flights).
+      stp_pq_command((@n8)e,(@n8)pq_control,now,pump.io.entropy%,); stp_ring_commit(e.port%.control%,); stp_port_input_drained(e.port%,1,); commands=1;
+   } aliter sī stp_frame_handshake_command(pump.handshake%,now,pump.io.entropy%,)==0 {
+      @Stp_Endpoint_Control control=(@Stp_Endpoint_Control)stp_ring_peek(e.port%.control%,);
+      sī control==0 || control.kind%!=1 || control.address.magic%!=STP_MAGIC1_NOISE { deadline.max_commands%=1; commands=stp_endpoint_owner_commands(e,deadline,pump.io.clock%,pump.io.entropy%,); }
+   } nisī { commands=1; }
+   sī commands { now=pump.io.clock%(); }
+   stp_endpoint_restart_expire(e,now,);
+   stp_frame_handshake_restart(pump.handshake%,now,pump.io.entropy%,);
+   frame_pq_service(pump,tx_ring,now,);
+   pump.work%+=commands;
+   sī commands { pump.network_visited%=0; pump.network_complete%=0; }
+   @Stp_Connection_Tx tx=campō_adlocā<Stp_Connection_Tx,>(1,).i;
+   n64 observed_peer=pump.cursor%; n64 observed_generation=e.peers%[observed_peer].generation%; n64 used=commands; pump.runnable%=1;
+   #prōlātā {
+      e.pump_current%=0;
+      sī pump.output_blocked%==0 && tx_ring!=0 && (used>=max_work || now>=until) {
+         n64 finished=pump.io.clock%();
+         n64 reason=STP_LOCAL_SERVICE_MAX_WORK; sī finished>=until { reason=STP_LOCAL_SERVICE_DEADLINE; }
+         frame_yield(pump,observed_peer,observed_generation,finished,reason,);
+      }
+   }
+   n64 quiet=0;
+   dum used<max_work {
+      e.pump_current%=0;
+      sī quiet>=16 { now=pump.io.clock%(); quiet=0; }
+      sī now>=until { #refer; }
+      sī e.stopped% { #refer; } stp_endpoint_restart_expire(e,now,); n1 progressed=0;
+      sī (pump.network_mode%==0 || stp_frame_handshake_network_runnable(pump.handshake%,)) && stp_frame_handshake_step(pump.handshake%,) {
+         progressed=1; used+=1; pump.work%+=1;
+         pump.network_visited%=0; pump.network_complete%=0;
+         now=pump.io.clock%(); quiet=0;
+         sī used>=max_work { #refer; }
+         sī now>=until { #refer; }
+      }
+      stp_endpoint_restart_expire(e,now,);
+      sī (rx.count% || rx.exception_count%) && (pump.network_mode%==0 || network_rx_ready(pump,)) {
+         progressed=1; n64 batch=1; dum stp_rx_path_step_output(rx,pump.io.entropy%,(n1)(tx_ring!=0),) && batch<16 && used+batch<max_work && (rx.count% || rx.exception_count%) { batch+=1; } used+=batch; pump.work%+=batch;
+         pump.network_visited%=0; pump.network_complete%=0;
+         now=pump.io.clock%(); quiet=0; sī now>=until || used==max_work { #refer; }
+      }
+      sī pump.peer_started%==0 {
+         n64 pick=frame_pick(pump,e,now,);
+         sī pick==0 {
+            sī progressed { #prōcēde; }
+            frame_certify(pump,e,); #refer;
+         }
+         pump.cursor%=pick-1; pump.visit_wake%=0xffff_ffff_ffff_ffff;
+      }
+      observed_peer=pump.cursor%; @Stp_Endpoint_Peer p=(e.peers%)[observed_peer]; observed_generation=p.generation%;
+      e.pump_current%=(@n8)p; n1 visited=0;
+      sī p.active% {
+         stp_endpoint_ready_mark(e,p,); stp_endpoint_send_mark(e,p,); visited=1;
+         stp_endpoint_replacement_service(e,observed_peer,now,);
+         @Stp_Connection c=(@Stp_Connection)p.connection%;
+         sī tx_ring==0 { frame_output_unavailable(c,now,); }
+         sī p.active%==6 || p.active%==2 || (p.active%==3 && (c.initialized% || p.restart%==0 || p.restart_retry%<=now)) || c.close_phase% || c.receive_pending% || c.service_resume% || stp_send_multi_encode_runnable(c.send,) || (c.receive_pending%==0 && (c.message.flags% & STP_RX_COMPLETE)==0 && stp_receive_work_ready(c.rx,now,)) { progressed=1; }
+         sī pump.peer_started%==0 {
+            stp_connection_application_full(c,stp_ring_has_space(e.port%.events%,)==0,); stp_endpoint_out_total_update(e,now,); frame_pool_visit(e,c,now,);
+            n64 wake=stp_connection_step(c,now,); sī p.restart% { wake=stp_math_min(wake,p.restart_deadline%,); sī p.active%==3 && c.initialized%==0 { wake=stp_math_min(wake,p.restart_retry%,); } } sī wake<pump.wakeup_ns% { pump.wakeup_ns%=wake; }
+            pump.visit_wake%=wake; pump.peer_now%=now; pump.peer_started%=1;
+         }
+         sī stp_endpoint_peer_event(e,pump.cursor%,) { progressed=1; }
+         sī tx_ring!=0 && stp_endpoint_replacement_tx(e,pump.cursor%,pump.peer_now%,) && stp_connection_tx(c,pump.peer_now%,tx,) {
+            progressed=1; s64 status=1; n64 bytes=0; n64 stamped=0;
+            sī tx.len%+48<=pump.io.raw_ceiling% {
+               @n8 source=pump.io.local_ip[0]; sī pump.io.pin_source% && stp_endpoint_peer_pinned(p,) { source=p.local_ip[0]; }
+               bytes=stp_ipv6_udp_build_checksum(pump.raw[0:9264],source,p.key.ip[0],pump.io.local_port%,p.key.port%,[]n8.{tx.data%,tx.len%,},tx.dscp%,tx.ecn%,pump.io.kernel_udp%==0,);
+               sī bytes==0 { status=-1; } nisī { stamped=pump.io.clock%(); status=(s64)stp_raw_ring_push(tx_ring,pump.raw[0],bytes,stamped,); }
+            }
+            // The ring stamp is this packet boundary's clock: one read per datagram.
+            now=stamped; sī now==0 { now=pump.io.clock%(); } quiet=0; stp_connection_tx_commit(c,now,status,); used+=1; pump.work%+=1;
+            sī status<0 { pump.error%=status; #refer; }
+            sī status==0 { pump.output_blocked%=1; pump.wakeup_ns%=now+500000; pump.peer_started%=0; e.pump_current%=0; frame_classify(pump,e,p,now,); stp_endpoint_flush(e,); #refer; }
+            sī used>=max_work || now>=until { #refer; }
+            sī tx.kind%!=1 { #prōcēde; }
+         }
+      }
+      pump.peer_started%=0; used+=1; pump.work%+=1; e.pump_current%=0;
+      sī progressed { pump.sweep_progress%=1; now=pump.io.clock%(); quiet=0; } aliter sī 1 { quiet+=1; }
+      sī visited { frame_classify(pump,e,p,now,); } aliter sī 1 { frame_active_remove(pump,e,p,); frame_idle_set(e,p,0,); }
+      stp_endpoint_flush(e,);
+   }
+}
+// Owner-only tuning of the idle slow lane; zero keeps the current value.
+#vulgā prōcēdūra stp_frame_pump_set_idle_lane(@Stp_Frame_Pump pump; n64 slow_ns; n64 hold_ns;)
+{ sī slow_ns { pump.slow_ns%=slow_ns; pump.full_next%=0; } sī hold_ns { pump.hold_ns%=hold_ns; } }
+#vulgā prōcēdūra stp_frame_pump_epoch(@Stp_Frame_Pump pump; n64 until; n64 max_work; -> n64;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%;
+   sī e.stopped% || max_work==0 || pump.io.clock%()>=until { #refer 0; }
+   pump.output_blocked%=0; pump.network_complete%=0;
+   @Stp_Raw_Ring ring=pump.io.acquire_tx%(pump.io.context%,); pump.epochs%+=1; n64 before=pump.work%;
+   frame_service(pump,ring,until,max_work,); e.pump_current%=0; stp_endpoint_ready_flush(e,);
+   pump.io.release_tx%(pump.io.context%,ring,); #refer pump.work%-before;
+}
+// Opt-in bounded work epoch; returns work performed. Pair ONLY with the
+// network-owner poll query, which composes real platform TX writability. Known
+// blocked publication stages do not starve a small-budget peer/timer survey.
+#vulgā prōcēdūra stp_frame_pump_network_epoch(@Stp_Frame_Pump pump; n64 until; n64 max_work; -> n64;)
+{
+   pump.network_mode%=1;
+   n64 result=stp_frame_pump_epoch(pump,until,max_work,);
+   pump.network_mode%=0; #refer result;
+}
+// Owner-serialized, nonblocking: publishes stop, then 0 = RETRY while an endpoint
+// or port producer admission guard is held (nothing released: RX, handshake and
+// accepted tokens stay; call again after the producer returns), 1 = finalized.
+// Drain and exit happen exactly once; a finalized Pump returns 1 again inertly.
+#vulgā prōcēdūra stp_frame_pump_close(@Stp_Frame_Pump pump; -> n1;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%; sī stp_port_finished(e.port%,) { #refer 1; }
+   sī stp_endpoint_owner_stop(e,)==0 { #refer 0; }
+   stp_frame_handshake_free(pump.handshake%,); pump.handshake%=0;
+   stp_endpoint_owner_drain(e,pump.io.clock%,owned_source,);
+   @Stp_Rx_Path rx=(@Stp_Rx_Path)pump.rx_path%; rx.count%=0; rx.exception_count%=0; rx.backlog_count%=0; stp_port_exit(e.port%,); #refer 1;
+}
+
+// Optional platform observation, before budget checks. Serenum has no source
+// probe API and does not call this; the common state machine is platform-neutral.
+// Some associations were torn down by the per-peer path check (V7-7): run the pump.
+#vulgā prōcēdūra stp_frame_pump_peers_failed(@Stp_Frame_Pump pump; n64 now;)
+{
+   pump.peer_started%=0; pump.runnable%=1; pump.quiet_peers%=0; pump.network_complete%=0; pump.wakeup_ns%=now; pump.full_next%=0; pump.full_left%=0;
+   stp_endpoint_ready_update((@Stp_Endpoint)pump.endpoint%,);
+}
+#vulgā prōcēdūra stp_frame_pump_observe_sources(@Stp_Frame_Pump pump; @n8 v4; @n8 v6; -> n1;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)pump.endpoint%; n64 now=pump.io.clock%();
+   sī stp_endpoint_observe_sources(e,v4,v6,now,)==0 { #refer 0; }
+   stp_frame_handshake_changed(pump.handshake%,now,);
+   @Stp_Rx_Path rx=(@Stp_Rx_Path)pump.rx_path%; rx.stale%+=rx.count%+rx.exception_count%+rx.backlog_count%; rx.count%=0; rx.exception_count%=0; rx.backlog_count%=0;
+   pump.peer_started%=0; pump.runnable%=1; pump.quiet_peers%=0; pump.network_complete%=0; pump.wakeup_ns%=now; pump.full_next%=0; pump.full_left%=0;
+   stp_endpoint_ready_update(e,); #refer 1;
+}

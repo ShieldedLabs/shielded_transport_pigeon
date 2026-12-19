@@ -1,0 +1,109 @@
+// lazy_zero_test: a connection set up lazily (fresh zero arena, or one released
+// to the OS with stp_connection_setup_release) must be byte-identical to one set
+// up eagerly over garbage (every range cleared by setup, then initialised). It
+// also checks fresh Context arenas are all zero, that release zeroes exactly the
+// arena's ranges (a neighbouring arena's bytes survive, edge pages included),
+// and that a release under a running setup makes that setup fail.
+//
+// Build and run (from the repo root; every compile passes --ai):
+//   clb "$PWD/" "$PWD/transport_stp/bench/lazy_zero_test.lbc" /tmp/lazy_zero_test -r --ai --target_linux_nolibc
+//   /tmp/lazy_zero_test        prints "ok lazy_zero_test", exit 0
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = lazy_zero_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/x25519.lbc"
+#invocā "../context.lbc"
+#invocā "../linux/memory.lbc"
+#invocā "../wire.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../memory.lbc"
+#invocā "../connection.lbc"
+#invocā "../connection_setup.lbc"
+#invocā "../receive/receiver.lbc"
+#invocā "../send/queue.lbc"
+#invocā "../send/policy.lbc"
+#invocā "../wirehair/codec.lbc"
+variābilis Stp_Memory memory;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { print("FAIL lazy_zero_test {}\n",why,); cli_exit(1,); } }
+// Every range setup clears (and release discards), in a fixed order.
+prōcēdūra range(@n8 connection; @Stp_Connection_Config cfg; n64 k; -> @n8; n64;)
+{
+   n64 q=cfg.queue_count%;
+   sī k==0 { #refer (connection,quot_octētī(Stp_Connection),); }
+   sī k==1 { #refer (cfg.prepared_slots%,stp_connection_rx_slots(cfg,)*quot_octētī(Stp_Rx_Slot),); }
+   sī k==2 { #refer (cfg.rx_work%,quot_octētī(Stp_Wh_Work),); }
+   sī k==3 { #refer ((@n8)cfg.policies%,q*quot_octētī(Stp_Send_Policy),); }
+   sī k==4 { #refer ((@n8)cfg.queues%,q*quot_octētī(Stp_Send_Queue),); }
+   sī k==5 { #refer (cfg.codec_work%,q*quot_octētī(Stp_Wh_Work),); }
+   n64 i=(k-6)/3; n64 kind=(k-6)?3; sī i>=q { #refer (0,0,); }
+   @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,i,);
+   sī kind==0 { #refer ((@n8)a.sources%,a.source_count%*quot_octētī(Stp_Send_Source),); }
+   sī kind==1 { #refer ((@n8)a.units%,a.unit_count%*quot_octētī(Stp_Send_Unit),); }
+   #refer ((@n8)a.tags%,a.tag_count%*quot_octētī(Stp_Send_Tag),);
+}
+prōcēdūra ranges(@Stp_Connection_Config cfg; -> n64;) { #refer 6+3*cfg.queue_count%; }
+prōcēdūra total(@n8 connection; @Stp_Connection_Config cfg; -> n64;)
+{ n64 t=0; dum n64 k=0; k<ranges(cfg,) { @n8 d; n64 b; (d,b,)=range(connection,cfg,k,); t+=b; k+=1; } #refer t; }
+prōcēdūra snap(@n8 connection; @Stp_Connection_Config cfg; @n8 out;)
+{ n64 at=0; dum n64 k=0; k<ranges(cfg,) { @n8 d; n64 b; (d,b,)=range(connection,cfg,k,); stp_copy(out+(@n8)at,d,b,); at+=b; k+=1; } }
+prōcēdūra fill(@n8 connection; @Stp_Connection_Config cfg; n8 v;)
+{ dum n64 k=0; k<ranges(cfg,) { @n8 d; n64 b; (d,b,)=range(connection,cfg,k,); memoriam_statue([]n8.{.i=d;.m=b;},v,); k+=1; } }
+prōcēdūra all(@n8 data; n64 bytes; n8 v; -> n1;)
+{ dum n64 i=0; i<bytes { sī (data+(@n8)i)%!=v { #refer 0; } i+=1; } #refer 1; }
+prōcēdūra all_ranges(@n8 connection; @Stp_Connection_Config cfg; n8 v; -> n1;)
+{ dum n64 k=0; k<ranges(cfg,) { @n8 d; n64 b; (d,b,)=range(connection,cfg,k,); sī all(d,b,v,)==0 { print("range {} not {}\n",k,(n64)v,); #refer 0; } k+=1; } #refer 1; }
+prōcēdūra setup(@n8 connection; @n8 config; n64 now; -> n64;)
+{
+   @Stp_Connection_Setup w=campō_adlocā<Stp_Connection_Setup,>(1,).i; stp_connection_setup_begin(w,connection,config,now,);
+   n64 s=0; dum s==0 { s=stp_connection_setup_step(w,); } #refer s;
+}
+prōcēdūra diff(@n8 a; @n8 b; n64 bytes; -> n64;)
+{ n64 d=0; dum n64 i=0; i<bytes { sī (a+(@n8)i)%!=(b+(@n8)i)% { sī d<8 { print("  differs at {}: {} vs {}\n",i,(n64)(a+(@n8)i)%,(n64)(b+(@n8)i)%,); } d+=1; } i+=1; } #refer d; }
+prōcēdūra lazy_zero_test_main()
+{
+   check(stp_linux_memory_setup(memory,4294967296,1073741824,),"memory",);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i; memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=2; c.queues%=2;
+   @Stp_Endpoint_Identity id=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; memoriam_statue([]n8.{(@n8)id,quot_octētī(Stp_Endpoint_Identity),},0,);
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(i+1); i+=1; } stp_x25519_public(id.secret[0],id.public_key[0],);
+   @Stp_Context context=campō_adlocā<Stp_Context,>(1,).i; memoriam_statue([]n8.{(@n8)context,quot_octētī(Stp_Context),},0,);
+   check(stp_context_setup(context,(@n8)memory,c,(@n8)id,1,),"stp_context_setup",);
+   @Stp_Endpoint e=(@Stp_Endpoint)context.endpoint%; check(e.peers.m%>=2,"two arenas",);
+   @n8 conn0=e.peers%[0].connection%; @Stp_Connection_Config cfg0=(@Stp_Connection_Config)e.peers%[0].config%;
+   @n8 conn1=e.peers%[1].connection%; @Stp_Connection_Config cfg1=(@Stp_Connection_Config)e.peers%[1].config%;
+   // Fresh path: Context storage is zero and flagged so.
+   check(cfg0.arena_zero%==1 && cfg1.arena_zero%==1,"fresh arenas flagged zero",);
+   check(all_ranges(conn0,cfg0,0,) && all_ranges(conn1,cfg1,0,),"fresh arenas all zero",);
+   n64 bytes=total(conn0,cfg0,); @n8 lazy=stp_memory_alloc(memory,bytes,); @n8 eager=stp_memory_alloc(memory,bytes,); @n8 again=stp_memory_alloc(memory,bytes,); check(lazy!=0 && eager!=0 && again!=0,"snapshot buffers",);
+   n64 now=123456789000;
+   // 1. Lazy setup on the fresh arena.
+   check(setup(conn0,(@n8)cfg0,now,)==1,"lazy setup",); check(cfg0.arena_zero%==0,"setup clears arena_zero",);
+   snap(conn0,cfg0,lazy,);
+   // 2. Eager setup over garbage: tear down, poison, clear the flag.
+   ((@Stp_Connection)conn0).initialized%=0; fill(conn0,cfg0,0xa5,); cfg0.arena_zero%=0;
+   fill(conn1,cfg1,0x5a,);
+   check(setup(conn0,(@n8)cfg0,now,)==1,"eager setup",); snap(conn0,cfg0,eager,);
+   n64 d=diff(lazy,eager,bytes,); sī d { print("lazy vs eager: {} bytes differ of {}\n",d,bytes,); } check(d==0,"lazy == eager",);
+   // 3. Release refuses a live connection, then returns a dead one to zero.
+   fill(conn0,cfg0,0xa5,); ((@Stp_Connection)conn0).initialized%=1;
+   check(stp_connection_setup_release(conn0,(@n8)cfg0,)==0 && cfg0.arena_zero%==0,"release refuses initialized",);
+   ((@Stp_Connection)conn0).initialized%=0; n64 epoch=cfg0.arena_epoch%;
+   check(stp_connection_setup_release(conn0,(@n8)cfg0,)==1,"release",);
+   check(cfg0.arena_zero%==1 && cfg0.arena_epoch%==epoch+1,"release flags zero",);
+   check(all_ranges(conn0,cfg0,0,),"released arena all zero",);
+   check(all_ranges(conn1,cfg1,0x5a,),"neighbour arena untouched by release",);
+   check(memory.discarded_bytes%>0,"release discarded whole pages",);
+   // 4. Lazy setup on the released arena matches too (c.config copies the
+   // epoch, the one expected difference: reset it for the comparison).
+   cfg0.arena_epoch%=0;
+   check(setup(conn0,(@n8)cfg0,now,)==1,"setup after release",); snap(conn0,cfg0,again,);
+   d=diff(lazy,again,bytes,); sī d { print("lazy vs released: {} bytes differ\n",d,); } check(d==0,"released == eager",);
+   // 5. A release under a running setup fails that setup.
+   ((@Stp_Connection)conn1).initialized%=0; cfg1.arena_zero%=0;
+   @Stp_Connection_Setup w=campō_adlocā<Stp_Connection_Setup,>(1,).i; stp_connection_setup_begin(w,conn1,(@n8)cfg1,now,);
+   check(stp_connection_setup_step(w,)==0,"setup step",);
+   check(stp_connection_setup_release(conn1,(@n8)cfg1,)==1,"release mid-setup",);
+   check(stp_connection_setup_step(w,)==2,"setup fails after release",);
+   // 6. Without a discard operation (Serenum) release refuses; setup clears eagerly.
+   stp_memory_set_discard(memory,0,); ((@Stp_Connection)conn0).initialized%=0; cfg0.arena_zero%=0;
+   check(stp_connection_setup_release(conn0,(@n8)cfg0,)==0 && cfg0.arena_zero%==0,"no discard: release refuses",);
+   print("ok lazy_zero_test ({} arena bytes compared, {} discarded)\n",bytes,memory.discarded_bytes%,); cli_exit(0,);
+}

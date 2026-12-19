@@ -1,0 +1,51 @@
+// Caller-driven budget. Same owed admission/unit and eight-bookkeeping checkpoint
+// rules as pump/mod.rs. No thread creation and no protocol work inside this module.
+#sī (TARGET_CPU_AMD64)
+#invocā "../../fulcra/stp_linux_native.lbc"
+#fīnis
+#vulgā plexus Stp_Deadline {
+   n64 raw_ns; n64 now_ns; n64 unsampled; n64 max_commands; n1 command_owed; n1 unit_owed;
+}
+// Absolute CLOCK_MONOTONIC_RAW deadline. False means caller entered too late:
+// core MUST return without admitting commands or doing protocol work.
+#vulgā prōcēdūra stp_deadline_begin(@Stp_Deadline d; n64 deadline_ns; n64 now_ns; -> n1;)
+{
+   d.raw_ns% = deadline_ns; d.now_ns% = now_ns; d.unsampled% = 0; d.max_commands%=32;
+   d.command_owed% = 1; d.unit_owed% = 1; #refer now_ns < deadline_ns;
+}
+#vulgā prōcēdūra stp_deadline_expired(@Stp_Deadline d; -> n1;)
+{ #refer d.unit_owed% == 0 && d.now_ns% >= d.raw_ns%; }
+#vulgā prōcēdūra stp_deadline_sampled(@Stp_Deadline d; n64 now_ns; -> n1;)
+{
+   sī now_ns > d.now_ns% { d.now_ns% = now_ns; }
+   d.unsampled% = 0; #refer stp_deadline_expired(d,);
+}
+#vulgā prōcēdūra stp_deadline_checkpoint_at(@Stp_Deadline d; n64 now_ns; -> n1;)
+{
+   d.unsampled% += 1;
+   sī d.unsampled% == 8 {
+      stp_deadline_sampled(d, now_ns,); d.unit_owed% = 0;
+   }
+   #refer stp_deadline_expired(d,);
+}
+// Common owner supplies its clock explicitly. The _at entrypoint remains usable
+// when the caller has already sampled the appropriate platform clock domain.
+#vulgā prōcēdūra stp_deadline_checkpoint_clock(@Stp_Deadline d; @prōc(-> n64;) clock; -> n1;)
+{
+   n64 now=d.now_ns%; sī d.unsampled%==7 { now=clock(); }
+   #refer stp_deadline_checkpoint_at(d,now,);
+}
+#sī (TARGET_CPU_AMD64)
+#vulgā prōcēdūra stp_deadline_checkpoint(@Stp_Deadline d; -> n1;)
+{ #refer stp_deadline_checkpoint_clock(d,stp_linux_now,); }
+#fīnis
+#vulgā prōcēdūra stp_deadline_progressed(@Stp_Deadline d;) { d.unit_owed% = 0; }
+#vulgā prōcēdūra stp_deadline_admitted(@Stp_Deadline d;) { d.command_owed% = 0; }
+// Native commands form bursts of at most 32 per pass. The first eligible command
+// remains owed even after calibration/preemption consumes the time budget.
+#vulgā prōcēdūra stp_deadline_can_admit(@Stp_Deadline d; n64 burst; -> n1;)
+{ #refer burst < d.max_commands% && (d.command_owed% || d.now_ns% < d.raw_ns%); }
+// Do not shorten an active 500us retry quantum to fit caller deadline. Core may
+// admit its owed command during it, but must postpone its owed protocol unit.
+#vulgā prōcēdūra stp_deadline_retry_active(n64 now_ns; n64 retry_until_ns; -> n1;)
+{ #refer now_ns < retry_until_ns; }

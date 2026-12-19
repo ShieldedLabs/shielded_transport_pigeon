@@ -1,0 +1,189 @@
+// Single wire-profile-6 unit repair scheduler. Units <=2MiB at width>=445
+// always have one Wirehair group. Multi-group layout arithmetic is in framing.
+#invocā "queue.lbc"
+#invocā "../statistics.lbc"
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#invocā "framing.lbc"
+#vulgā Stp_Send_Queue; #vulgā Stp_Send_Account;
+#vulgā Stp_Send_Source;
+#vulgā Stp_Send_Unit;
+#vulgā Stp_Send_Ids;
+#vulgā Stp_Send_Frame;
+#vulgā plexus Stp_Send_Rescue { n64 unit; n64 ordinal; n64 id; n64 len; n64 valid; }
+// Refresh exact caller-computed plan (fec/adaptive handles streaming/message-bound demand).
+#vulgā prōcēdūra stp_send_schedule(@Stp_Send_Queue q; n64 package; n64 total; -> n1;)
+{
+   sī total > 0xffff_ffff { #refer 0; }
+   dum n64 i = q.unit_live%; i < q.unit_count% {
+      @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, i,); q.unit_visits% += 1;
+      sī u.state% != 0 && u.id% == package {
+         sī u.sealed% { #refer 0; }
+         sī total > u.n% { u.n% = total; stp_send_budget_refresh(q, u,); }
+         sī u.state% == 3 && u.sent% < u.n% { u.state% = 4; q.ready_clock% += 1; u.ready_order% = q.ready_clock%; }
+         #refer 1;
+      } i = u.pool_next%;
+   } #refer 0;
+}
+// Caller supplies exactly-once authenticated packet-finalization tags. Never count
+// duplicate ACKs as new finalized symbols. Invalid/future ranges leave state untouched.
+#vulgā prōcēdūra stp_send_finalize(@Stp_Send_Queue q; n64 package; n64 first; n64 count; n1 lost; -> n1;)
+{
+   stp_send_reclaim(q,);
+   sī count == 0 || count > 0xffff_ffff || first > 0xffff_ffff { #refer 0; }
+   dum n64 i = q.unit_live%; i < q.unit_count% {
+      @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, i,); q.unit_visits% += 1;
+      sī u.state% != 0 && u.id% == package {
+         sī first > u.sent% || count > u.sent% - first || count > u.sent% - u.finalized% { #refer 0; }
+         u.finalized% += count; sī lost {
+            u.lost% += count;
+            sī u.policy% == 4 { n64 demand = u.k% + u.base% + u.lost% + u.tail%; sī demand <= 0xffff_ffff && demand > u.n% { u.n% = demand; stp_send_budget_refresh(q, u,); } }
+         }
+         sī stp_send_delay_done(q, i,) { #refer 1; }
+         sī u.state% == 3 || u.state% == 4 {
+            stp_send_rescue_plan_unit(u,);
+            sī u.sent% < u.n% {
+               // A unit becoming ready again joins the back of the ready order (Rust pushes a
+               // retained unit to the back of rescue_ready, stp.rs:2833). A loss of a unit already
+               // in rescue re-queues it too: a unit whose symbols the receiver keeps refusing for
+               // room (lost, n grows by one per loss) must not keep the oldest order forever and
+               // starve ready units of the same queue whose completion would free that room.
+               sī u.state% == 3 || (lost && u.rescue_inflight% != 0) { q.ready_clock% += 1; u.ready_order% = q.ready_clock%; } u.state% = 4;
+            } nisī { sī (u.policy% != 4 || u.sealed% == 0) && u.finalized% >= u.sent% { stp_send_drop_unit(q, i,); } }
+         }
+         #refer 1;
+      } i = u.pool_next%;
+   } #refer 0;
+}
+// Call before normal next-fragment. Plain partials have priority over rescue;
+// coded work may be suspended implicitly because its unit remains in q.unit.
+// Returns 0 no fit, 1 source, 2 repair needing caller Wirehair encoder.
+#vulgā prōcēdūra stp_send_rescue_peek(@Stp_Send_Queue q; n64 payload; n64 space; @Stp_Send_Frame f; @Stp_Send_Rescue e; -> n64;)
+{
+   e.valid% = 0; sī q.pending% != 0 || space > payload || payload > 65535 { #refer 0; }
+   stp_send_reclaim(q,);
+   sī q.active% < q.source_count% && q.unit% >= q.unit_count% {
+      @Stp_Send_Source active = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
+      sī active.offset% < active.len% && q.fec% == 0 { #refer 0; }
+   }
+   n64 best = q.unit_count%; n64 order = 0xffff_ffff_ffff_ffff;
+   dum n64 i = q.unit_live%; i < q.unit_count% {
+      @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, i,); q.unit_visits% += 1;
+      sī u.state% == 4 && u.sent% < u.n% && (u.ready_order% < order || (u.ready_order% == order && i < best)) { best = i; order = u.ready_order%; } i = u.pool_next%;
+   }
+   sī best == q.unit_count% { #refer 0; }
+   @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, best,);
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,);
+   sī q.packet_has_class% != 0 && q.packet_class% != s.class% { #refer 0; }
+   n64 header = 21; f.kind% = 4; sī u.len% < s.len% { header = 37; f.kind% = 6; }
+   sī space < header + u.width% { #refer 0; }
+   f.id% = u.id%; f.block_id% = u.sent%; f.unit_len% = u.len%; f.block_bytes% = u.width%;
+   f.root% = s.root%; f.total% = s.len%; f.unit_offset% = u.offset%; f.len% = u.width%; f.data% = 0;
+   sī u.sent% < u.k% {
+      n64 start = u.sent% * u.width%; f.len% = u.len% - start; sī f.len% > u.width% { f.len% = u.width%; }
+      f.data% = s.data% + (@n8)(u.offset% + start);
+   }
+   e.unit% = best; e.ordinal% = u.sent%; e.id% = u.id%; e.len% = f.len%; e.valid% = 1;
+   sī f.data% == 0 { #refer 2; } #refer 1;
+}
+#vulgā prōcēdūra stp_send_rescue_accept(@Stp_Send_Queue q; @Stp_Send_Rescue e; -> n1;)
+{
+   sī e.valid% == 0 || q.pending% != 0 || e.unit% >= q.unit_count% { #refer 0; }
+   @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, e.unit%,);
+   sī u.state% != 4 || u.id% != e.id% || u.sent% != e.ordinal% || u.sent% >= u.n% { #refer 0; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,);
+   sī u.rescue_inflight% == 0 { u.rounds% += 1; u.rescue_inflight% = 1; }
+   q.packet_class% = s.class%; q.packet_has_class% = 1; u.sent% += 1; e.valid% = 0;
+   n64 header = 21; sī u.len% < s.len% { header = 37; } q.packet_bytes% += header + e.len%;
+   sī u.sent% >= u.n% {
+      u.state% = 3; u.rescue_inflight% = 0;
+      sī u.policy% == 0 {
+         n64 hold = 0xffff_ffff_ffff_ffff; sī q.rtt_ns% <= 0x1fff_ffff_ffff_ffff { hold = q.rtt_ns% * 8; }
+         sī hold < 2000000000 { hold = 2000000000; }
+         u.expires% = stp_send_sat_add(q.now%, stp_send_sat_add(hold, u.original_duration%,),);
+      }
+   } #refer 1;
+}
+// P4 seals at the original boundary; forgetting is a separate bounded phase.
+// Caller invokes after final tail refresh, all source/repair work exhausted and no rescue ready.
+#vulgā prōcēdūra stp_send_close_root(@Stp_Send_Queue q; n64 root; -> n1;)
+{
+   sī q.pending% != 0 { #refer 0; }
+   dum n64 i = 0; i < q.source_count% {
+      @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, i,);
+      sī s.state% != 0 && s.root% == root {
+         sī s.state% == 2 && s.offset% < s.len% { #refer 0; }
+         dum n64 j = q.unit_live%; j < q.unit_count% {
+            @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, j,); q.unit_visits% += 1;
+            sī u.source% == i && u.policy% == 4 && u.sent% < u.n% { #refer 0; } j = u.pool_next%;
+         }
+         dum n64 j = q.unit_live%; j < q.unit_count% {
+            @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, j,); n64 next = u.pool_next%; q.unit_visits% += 1;
+            sī (u.state% == 3 || u.state% == 4) && u.source% == i && u.policy% == 4 && u.sealed% == 0 {
+               u.sealed% = 1; stp_send_delay_deadline(q, u,);
+               stp_send_delay_done(q, j,);
+            } j = next;
+         } #refer 1;
+      } i += 1;
+   } #refer 0;
+}
+#vulgā plexus Stp_Send_Tag { n64 valid; n64 seq; n64 package; n64 first; n64 count; n64 duplicate; n64 outcomes; n64 loss_bits; }
+// One coded-unit owner per datagram in the shipped (non-interleave) scheduler.
+// Retain exactly 262144 packet slots for upstream's history horizon. Smaller caller
+// arrays are valid bounded-resource operation but evict feedback earlier.
+#vulgā prōcēdūra stp_send_tags_init(@Stp_Send_Tag tags; n64 slots;)
+{ dum n64 i = 0; i < slots { stp_send_at<Stp_Send_Tag,>(tags, i,).valid% = 0; i += 1; } }
+// width: source bytes per packet of the unit, kept in outcomes bits 32..63 (no
+// extra slot memory) for the app-visible confirmed-bytes counter.
+#vulgā prōcēdūra stp_send_tag_commit(@Stp_Send_Tag tags; n64 slots; n64 seq; n64 package; n64 ordinal; n64 width; -> n1;)
+{
+   sī slots == 0 || ordinal > 0xffff_ffff { #refer 0; } sī width > 0xffff_ffff { width = 0; }
+   @Stp_Send_Tag t = stp_send_at<Stp_Send_Tag,>(tags, seq ? slots,);
+   sī t.valid% != 0 && t.seq% == seq {
+      sī t.package% != package || t.first% + t.count% != ordinal { #refer 0; } t.count% += 1; #refer 1;
+   }
+   t.valid% = 1; t.seq% = seq; t.package% = package; t.first% = ordinal; t.count% = 1; t.duplicate% = 0; t.outcomes% = width << 32; t.loss_bits% = 0; #refer 1;
+}
+#vulgā prōcēdūra stp_send_tag_duplicate(@Stp_Send_Tag tags; n64 slots; n64 seq;)
+{
+   sī slots == 0 { #refer; } @Stp_Send_Tag t = stp_send_at<Stp_Send_Tag,>(tags, seq ? slots,);
+   sī t.valid% != 0 && t.seq% == seq { t.duplicate% = 1; }
+}
+// Ownership mapping is identical for commit, positive receipt and finalization.
+#vulgā prōcēdūra stp_send_tag_owner(@Stp_Send_Tag tags; n64 slots; n64 seq; -> @Stp_Send_Tag;)
+{
+   sī slots==0 { #refer 0; }
+   @Stp_Send_Tag t=stp_send_at<Stp_Send_Tag,>(tags,seq ? slots,);
+   sī t.valid% && t.seq%==seq { #refer t; }
+   sī seq==0 { #refer 0; }
+   t=stp_send_at<Stp_Send_Tag,>(tags,(seq-1) ? slots,);
+   sī t.valid% && t.seq%==seq-1 && t.duplicate% { #refer t; }
+   #refer 0;
+}
+// outcomes bits0..1: duplicate finalizations; bit2: finalization done;
+// bit3: positive receipt already counted; bit4: counted for the app ledger
+// (even when the unit is gone); bits 32..63: packet width (stp_send_tag_commit).
+// Keep tags for late positive receipts.
+#vulgā prōcēdūra stp_send_tag_received(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; -> n1;)
+{
+   stp_send_reclaim(q,); sī slots==0 || seq>latest || latest-seq>=slots { #refer 0; }
+   @Stp_Send_Tag t=stp_send_tag_owner(tags,slots,seq,); sī t==0 { #refer 0; }
+   sī (t.outcomes% & 16)==0 { t.outcomes%|=16; stp_send_delivery_count(q,t.count%,t.count%*(t.outcomes%>>32),); }
+   sī t.outcomes% & 8 { #refer 0; }
+   dum n64 i=q.unit_live%; i<q.unit_count% { @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
+      sī u.id%==t.package% { sī t.count%>u.sent%-u.delivered% { #refer 0; } t.outcomes%|=8;
+         u.delivered%+=t.count%; stp_send_delay_done(q,i,); #refer 1; } i=u.pool_next%;
+   } #refer 0;
+}
+#vulgā prōcēdūra stp_send_tag_finalize(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; n1 lost; -> n1;)
+{
+   sī slots == 0 || seq > latest || latest - seq >= slots { #refer 0; }
+   @Stp_Send_Tag t=stp_send_tag_owner(tags,slots,seq,); sī t==0 { #refer 0; }
+   n64 which=1; sī t.seq%!=seq { which=2; }
+   sī t.outcomes% & 4 { #refer 0; }
+   sī t.duplicate% {
+      sī t.outcomes% & which { #refer 0; } t.outcomes% |= which; sī lost { t.loss_bits% |= which; }
+      sī (t.outcomes% & 3) != 3 { #refer 1; } lost = t.loss_bits% == 3;
+   }
+   t.outcomes% |= 4; n1 received=0; sī lost==0 { received=stp_send_tag_received(q,tags,slots,latest,seq,); }
+   n1 finalized=stp_send_finalize(q,t.package%,t.first%,t.count%,lost,); #refer received || finalized;
+}

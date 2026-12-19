@@ -1,0 +1,163 @@
+// Managed Endpoint construction. Every persistent pool/workspace is suballocated
+// from STP's virtual window; no caller arena is retained. The small Context and
+// Stp_Memory control objects themselves have stable caller storage.
+#invocā "memory.lbc"
+#invocā "wirehair/codec.lbc"
+#invocā "endpoint.lbc"
+#invocā "connection.lbc"
+#invocā "fec/congestion.lbc"
+#invocā "receive/receiver.lbc"
+#invocā "send/queue.lbc"
+#invocā "send/policy.lbc"
+#invocā "pump/ring.lbc"
+#invocā "pump/port.lbc"
+#invocā "wire.lbc"
+#invocā "../fulcra/x25519.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits;
+#vulgā plexus Stp_Context_Config {
+   Stp_Applications applications;
+   // Public API, Linux only: the UDP port the context binds (0: the system
+   // picks one, see stp_local_port) and the bind address (all zero: :: dual-stack).
+   n64 linux_port; [16]n8 linux_ip;
+   n64 maximum; n64 peers; n64 queues; n64 sources; n64 units; n64 tags;
+   n64 codec_bytes; n64 ring_capacity; n64 message_slots;
+   n64 codec_slots; // 0 = min(peers + replacement arenas,16); endpoint-wide TX pool
+   n64 rx_slots; // 0 = legacy1024; otherwise1..1024 identities retained per peer
+   n64 expected_send_bytes_per_second; // advisory network-byte rate; default125MiB/s,0 absent
+   n64 max_udp_payload; // local TX ceiling:0 legacy9216, else512..9216; copied at creation
+   // Initial RX-only admission maximum for every fresh/restart/replacement core:
+   // 0 = maximum (legacy); else 1..maximum. maximum remains the absolute RX
+   // resource ceiling and the unchanged TX limit.
+   n64 receive_maximum;
+   // Packet-rate caps (Rust 5 RateLimits); zero = unlimited. Runtime: stp_endpoint_try_rate_limits.
+   Stp_Rate_Limits rate_limits;
+   // Send lanes (Rust 5 SendQueueConfig), see stp_endpoint_attach_lanes. Each
+   // lane is a ring of ring_capacity records (Rust: lane ring = config.send).
+   // send_lanes: active (association, queue) lane budget; 0 = (peers +
+   // replacement arenas) * queues, enough for every association that can hold
+   // a core, else 1..65536 (Rust max_active_queues, default 1024).
+   // send_queue_bytes: per-queue byte limit, 0 = max(4MiB, maximum);
+   // send_queue_limits[q] nonzero overrides it for queue q.
+   // send_total_bytes: all-lane byte limit, 0 = max(64MiB, 4*largest limit).
+   // send_messages: queued message limit, 0 = 65536 (1..16777216).
+   // Byte limits count a message from try_send until the core retires it.
+   n64 send_lanes; n64 send_queue_bytes; [64]n64 send_queue_limits; n64 send_total_bytes; n64 send_messages;
+}
+#vulgā plexus Stp_Context { @n8 memory; @n8 storage; n64 bytes; @n8 endpoint; @n8 codec_pool; }
+// codec_bytes: per-slot Wirehair ENCODER workspace (receive decoders never use the pool;
+// they allocate from the endpoint memory under the receive limit). 0 = follow the sender
+// floor, see stp_context_codec_bytes.
+// Zero is initialization (ZII): fills only the members that are still zero, so
+// a member set before the call survives. campō_adlocā memory is NOT zeroed:
+// zero the config first (memoriam_statue), set what you need, then call this.
+// max_message is the largest message; 0 = 2097152. Members whose default is 0
+// stay 0; expected_send_bytes_per_second cannot select "absent" (0) this way.
+#vulgā prōcēdūra stp_context_config_default(@Stp_Context_Config c; n64 max_message;)
+{
+   n1 applications=0; @n8 bytes=(@n8)c.applications;
+   dum n64 i=0; i<quot_octētī(Stp_Applications) { sī (bytes+(@n8)i)% { applications=1; } i+=1; }
+   sī applications==0 { stp_applications_default(c.applications,); }
+   sī c.expected_send_bytes_per_second%==0 { c.expected_send_bytes_per_second%=STP_DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND; }
+   sī c.maximum%==0 { c.maximum%=max_message; sī max_message==0 { c.maximum%=2097152; } }
+   sī c.peers%==0 { c.peers%=4; } sī c.queues%==0 { c.queues%=1; } sī c.sources%==0 { c.sources%=8; } sī c.units%==0 { c.units%=32; }
+   sī c.tags%==0 { c.tags%=2048; } sī c.ring_capacity%==0 { c.ring_capacity%=64; } sī c.message_slots%==0 { c.message_slots%=16; } sī c.rx_slots%==0 { c.rx_slots%=1024; }
+}
+prōcēdūra stp_context_send_lanes(@Stp_Context_Config c; n64 pq; -> n64;)
+{ sī c.send_lanes% { #refer c.send_lanes%; } sī pq>65536 { #refer 65536; } #refer pq; }
+prōcēdūra stp_context_candidates(n64 peers; -> n64;) { sī peers<STP_REPLACEMENT_CAPACITY { #refer peers; } #refer STP_REPLACEMENT_CAPACITY; }
+// Slot size when codec_bytes is 0. The sender encodes down to width 116 (TU 175): a
+// 2 MiB unit has K = 18079 and the encoder peaks at 9.40 MB (measured): 16 MiB, which
+// also covers 2*len + 512*K + 1 MiB.
+#vulgā prōcēdūra stp_context_codec_bytes(@Stp_Context_Config c; -> n64;)
+{ sī c.codec_bytes% { #refer c.codec_bytes%; } #refer 16777216; }
+prōcēdūra stp_context_codec_slots(@Stp_Context_Config c; -> n64;)
+{ sī c.codec_slots% { #refer c.codec_slots%; } n64 arenas=c.peers%+stp_context_candidates(c.peers%,); sī arenas<16 { #refer arenas; } #refer 16; }
+prōcēdūra stp_context_rx_slots(@Stp_Context_Config c; -> n64;)
+{ sī c.rx_slots% { #refer c.rx_slots%; } #refer 1024; }
+prōcēdūra size<T,>(n64 count; -> n64;) { #refer count*quid_genus_mūtābile(T).magnitūdō%; }
+prōcēdūra take<T,>(@n8 storage; @n64 height; n64 count; -> []T;)
+{ []T result=[]T.{(@T)(storage+(@n8)height%),count,}; height%+=(size<T,>(count,)+7) & 0xffff_ffff_ffff_fff8; #refer result; }
+// Checked aligned summation, matching take exactly. The signed pointer-sized
+// bound also rejects allocations that no supported address space can represent.
+prōcēdūra budget<T,>(@n64 total; n64 count; n64 per; -> n1;)
+{
+   n64 limit=0x7fff_ffff_ffff_fff8; n64 stride=size<T,>(1,);
+   sī per>limit/stride { #refer 0; } stride*=per;
+   sī stride && count>(limit-7)/stride { #refer 0; }
+   n64 bytes=(count*stride+7) & 0xffff_ffff_ffff_fff8;
+   sī total%>limit-bytes { #refer 0; } total%+=bytes; #refer 1;
+}
+// Pure, no allocation/touch. Zero means invalid configuration or arithmetic
+// overflow. identity_count is the same local key count passed to context_init.
+// This is persistent protocol storage, not application payload/RX decoder bytes.
+#vulgā prōcēdūra stp_context_required_bytes(@Stp_Context_Config c; n64 identity_count; -> n64;)
+{
+   sī stp_applications_valid(c.applications,)==0 || stp_connection_max_udp_payload_valid(c.max_udp_payload%,)==0 || identity_count>STP_LISTEN_SLOTS || c.maximum%==0 || c.maximum%>STP_MAX_MESSAGE_BYTES || c.peers%==0 || c.peers%>0x3fff_ffff_ffff_fffc || c.queues%==0 || c.queues%>64 || c.sources%==0 || c.sources%>4096 || c.units%==0 || c.units%>4096 || c.tags%<2 || c.tags%>65536 || c.codec_bytes%>1073741824 || (c.codec_bytes% & 7) || c.ring_capacity%==0 || c.ring_capacity%>65536 || (c.ring_capacity% & (c.ring_capacity%-1)) || c.message_slots%==0 || c.message_slots%>65536 || c.rx_slots%>1024 || c.receive_maximum%>c.maximum% || c.send_lanes%>65536 || c.send_messages%>16777216 || c.send_queue_bytes%>0x3fff_ffff_ffff_ffff || c.send_total_bytes%>0x3fff_ffff_ffff_ffff { #refer 0; }
+   dum n64 q=0; q<64 { sī c.send_queue_limits[q]%>0x3fff_ffff_ffff_ffff { #refer 0; } q+=1; }
+   n64 arenas=c.peers%+stp_context_candidates(c.peers%,); n64 index=2;
+   dum index<arenas*2 { sī index>0x3fff_ffff_ffff_ffff { #refer 0; } index*=2; }
+   sī arenas>0x7fff_ffff_ffff_fff8/c.queues% { #refer 0; } n64 pq=arenas*c.queues%; n64 cap=c.ring_capacity%;
+   @n64 bytes=campō_adlocā<n64,>(1,).i; bytes%=0;
+   sī budget<Stp_Endpoint,>(bytes,1,1,)==0 || budget<Stp_Port,>(bytes,1,1,)==0 || budget<Stp_Ring,>(bytes,3,1,)==0 || budget<Stp_Endpoint_Peer,>(bytes,arenas,1,)==0 || budget<n64,>(bytes,index,1,)==0 || budget<Stp_Endpoint_Identity,>(bytes,STP_LISTEN_SLOTS,1,)==0 || budget<Stp_Endpoint_Listen,>(bytes,STP_LISTEN_SLOTS,1,)==0 || budget<Stp_Endpoint_Event,>(bytes,arenas*2+1,1,)==0 || budget<Stp_Endpoint_Buffer,>(bytes,c.message_slots%,1,)==0 || budget<Stp_Endpoint_Ledger,>(bytes,pq,1,)==0 || budget<Stp_Endpoint_Send,>(bytes,cap,1,)==0 || budget<Stp_Endpoint_Lane,>(bytes,stp_context_send_lanes(c,pq,),1,)==0 || budget<Stp_Endpoint_Send,>(bytes,stp_context_send_lanes(c,pq,),cap,)==0 || budget<Stp_Endpoint_Control,>(bytes,cap,1,)==0 || budget<Stp_Endpoint_Event,>(bytes,cap,1,)==0 || budget<Stp_Connection,>(bytes,arenas,1,)==0 || budget<Stp_Connection_Config,>(bytes,arenas,1,)==0 || budget<Stp_Connection_Queue_Config,>(bytes,pq,1,)==0 || budget<Stp_Send_Queue,>(bytes,pq,1,)==0 || budget<Stp_Send_Policy,>(bytes,pq,1,)==0 || budget<Stp_Send_Source,>(bytes,pq,c.sources%,)==0 || budget<Stp_Send_Unit,>(bytes,pq,c.units%,)==0 || budget<Stp_Send_Tag,>(bytes,pq,c.tags%,)==0 || budget<Stp_Rx_Slot,>(bytes,arenas,stp_context_rx_slots(c,),)==0 || budget<Stp_Wh_Work,>(bytes,pq+arenas,1,)==0 || budget<Stp_Codec_Pool,>(bytes,1,1,)==0 || budget<n64,>(bytes,stp_context_codec_slots(c,),3,)==0 || budget<n8,>(bytes,stp_context_codec_slots(c,),stp_context_codec_bytes(c,),)==0 { #refer 0; }
+   #refer bytes%;
+}
+#vulgā prōcēdūra stp_context_setup(@Stp_Context context; @n8 memory; @Stp_Context_Config c; @n8 identity_data; n64 identity_count; -> n1;)
+{
+   n64 bytes=stp_context_required_bytes(c,identity_count,); sī bytes==0 || memory==0 || (identity_data==0 && identity_count) { #refer 0; }
+   // Handshakes use each Noise identity's cached public_key instead of
+   // recomputing X25519(secret, 9); verify it once here, at key load.
+   []Stp_Endpoint_Identity given=[]Stp_Endpoint_Identity.{.i=(@Stp_Endpoint_Identity)identity_data;.m=identity_count;}; []n8 pub=campō_adlocā<n8,>(32,);
+   dum n64 i=0; i<identity_count {
+      @Stp_Endpoint_Identity id=given[i];
+      sī id.magic%==STP_MAGIC1_NOISE { stp_x25519_public(id.secret[0],pub.i,); sī stp_equal(pub.i,id.public_key[0],32,)==0 { #refer 0; } }
+      i+=1;
+   }
+   n64 arenas=c.peers%+stp_context_candidates(c.peers%,); n64 index=2; dum index<arenas*2 { index*=2; } n64 pq=arenas*c.queues%; n64 cap=c.ring_capacity%; n64 rx_slots=stp_context_rx_slots(c,); n64 codec_slots=stp_context_codec_slots(c,);
+   @Stp_Memory m=(@Stp_Memory)memory; @n8 storage=stp_memory_alloc(m,bytes,); sī storage==0 { #refer 0; }
+   @n64 height=campō_adlocā<n64,>(1,).i; height%=0;
+   @Stp_Endpoint e=take<Stp_Endpoint,>(storage,height,1,).i; @Stp_Port port=take<Stp_Port,>(storage,height,1,).i;
+   []Stp_Ring rings=take<Stp_Ring,>(storage,height,3,); []Stp_Endpoint_Peer peers=take<Stp_Endpoint_Peer,>(storage,height,arenas,);
+   []n64 indices=take<n64,>(storage,height,index,); []Stp_Endpoint_Identity identities=take<Stp_Endpoint_Identity,>(storage,height,STP_LISTEN_SLOTS,);
+   []Stp_Endpoint_Listen listens=take<Stp_Endpoint_Listen,>(storage,height,STP_LISTEN_SLOTS,);
+   memoriam_statue([]n8.{.i=(@n8)identities.i;.m=size<Stp_Endpoint_Identity,>(STP_LISTEN_SLOTS,);},0,); memoriam_statue([]n8.{.i=(@n8)listens.i;.m=size<Stp_Endpoint_Listen,>(STP_LISTEN_SLOTS,);},0,);
+   // Initial identities listen from the start (stamp 0, never stopped).
+   sī identity_count { stp_copy((@n8)identities.i,identity_data,size<Stp_Endpoint_Identity,>(identity_count,),); }
+   dum n64 i=0; i<identity_count { stp_copy(listens[i].public_key[0],identities[i].public_key[0],32,); listens[i].magic%=identities[i].magic%; listens[i].claimed%=1; i+=1; }
+   []Stp_Endpoint_Event pending=take<Stp_Endpoint_Event,>(storage,height,arenas*2+1,); []Stp_Endpoint_Buffer buffers=take<Stp_Endpoint_Buffer,>(storage,height,c.message_slots%,);
+   memoriam_statue([]n8.{.i=(@n8)buffers.i;.m=size<Stp_Endpoint_Buffer,>(c.message_slots%,);},0,);
+   []Stp_Endpoint_Ledger ledger=take<Stp_Endpoint_Ledger,>(storage,height,pq,);
+   []Stp_Endpoint_Send sends=take<Stp_Endpoint_Send,>(storage,height,cap,);
+   n64 lane_count=stp_context_send_lanes(c,pq,); []Stp_Endpoint_Lane lanes=take<Stp_Endpoint_Lane,>(storage,height,lane_count,); []Stp_Endpoint_Send lane_records=take<Stp_Endpoint_Send,>(storage,height,lane_count*cap,); []Stp_Endpoint_Control controls=take<Stp_Endpoint_Control,>(storage,height,cap,); []Stp_Endpoint_Event events=take<Stp_Endpoint_Event,>(storage,height,cap,);
+   stp_ring_init(rings[0],(@n8)sends.i,cap,quot_octētī(Stp_Endpoint_Send),); stp_ring_init(rings[1],(@n8)controls.i,cap,quot_octētī(Stp_Endpoint_Control),); stp_ring_init(rings[2],(@n8)events.i,cap,quot_octētī(Stp_Endpoint_Event),);
+   sī stp_port_init(port,rings[0],rings[1],rings[2],)==0 { stp_memory_free(m,storage,); #refer 0; }
+   []Stp_Connection connections=take<Stp_Connection,>(storage,height,arenas,); []Stp_Connection_Config configs=take<Stp_Connection_Config,>(storage,height,arenas,);
+   []Stp_Connection_Queue_Config queue_configs=take<Stp_Connection_Queue_Config,>(storage,height,pq,); []Stp_Send_Queue queues=take<Stp_Send_Queue,>(storage,height,pq,); []Stp_Send_Policy policies=take<Stp_Send_Policy,>(storage,height,pq,);
+   []Stp_Send_Source sources=take<Stp_Send_Source,>(storage,height,pq*c.sources%,); []Stp_Send_Unit units=take<Stp_Send_Unit,>(storage,height,pq*c.units%,); []Stp_Send_Tag tags=take<Stp_Send_Tag,>(storage,height,pq*c.tags%,);
+   []Stp_Rx_Slot slots=take<Stp_Rx_Slot,>(storage,height,arenas*rx_slots,);
+   []Stp_Wh_Work works=take<Stp_Wh_Work,>(storage,height,pq+arenas,);
+   @Stp_Codec_Pool pool=take<Stp_Codec_Pool,>(storage,height,1,).i; pool.free%=take<n64,>(storage,height,codec_slots,); pool.positions%=take<n64,>(storage,height,codec_slots,); pool.owners%=take<n64,>(storage,height,codec_slots,); pool.data%=take<n8,>(storage,height,codec_slots*stp_context_codec_bytes(c,),).i; pool.bytes%=stp_context_codec_bytes(c,); pool.available%=codec_slots; pool.waits%=0; pool.peak%=0; pool.wait_head%=0; pool.wait_tail%=0; pool.waiting%=0;
+   dum n64 i=0; i<codec_slots { pool.free%[i]%=i; pool.positions%[i]%=i; pool.owners%[i]%=0; i+=1; }
+   dum n64 i=0; i<arenas {
+      // stp_memory_alloc returns zero storage and nothing above writes an arena:
+      // setup may rely on the OS zero pages instead of clearing them (touching).
+      @Stp_Connection_Config cfg=configs[i]; stp_connection_config_default(cfg,); cfg.arena_zero%=1; cfg.maximum%=c.maximum%; cfg.memory%=memory; cfg.codec_work%=(@n8)works[i*c.queues%]; cfg.prepared_slots%=(@n8)slots[i*rx_slots]; cfg.rx_slots%=rx_slots; cfg.rx_work%=(@n8)works[pq+i]; cfg.codec_bytes%=0; cfg.codec_workspace%=0; cfg.codec_pool%=(@n8)pool;
+      stp_applications_copy(cfg.applications,c.applications,); cfg.expected_send_bytes_per_second%=c.expected_send_bytes_per_second%; cfg.max_udp_payload%=c.max_udp_payload%; cfg.receive_maximum%=c.receive_maximum%;
+      memoriam_mōvē<Stp_Rate_Limits,>([]Stp_Rate_Limits.{.i=cfg.rate_limits;.m=1;},[]Stp_Rate_Limits.{.i=c.rate_limits;.m=1;},); cfg.rate_share%=(@n8)e.rate_share;
+      cfg.queue_count%=c.queues%; cfg.queue_configs%=queue_configs[i*c.queues%]; cfg.queues%=queues[i*c.queues%]; cfg.policies%=policies[i*c.queues%];
+      dum n64 q=0; q<c.queues% {
+         n64 at=i*c.queues%+q; @Stp_Connection_Queue_Config qc=queue_configs[at]; stp_connection_queue_config_default(qc,);
+         qc.sources%=sources[at*c.sources%]; qc.source_count%=c.sources%; qc.units%=units[at*c.units%]; qc.unit_count%=c.units%; qc.tags%=tags[at*c.tags%]; qc.tag_count%=c.tags%; q+=1;
+      }
+      peers[i].connection%=(@n8)connections[i]; peers[i].config%=(@n8)cfg; i+=1;
+   }
+   sī height%!=bytes || stp_endpoint_init(e,port,peers,indices,identities,listens,pending,buffers,c.maximum%,c.queues%,)==0 || stp_endpoint_attach_ledger(e,ledger,)==0
+      || stp_endpoint_attach_lanes(e,lanes,lane_records,c.send_queue_bytes%,[]n64.{.i=c.send_queue_limits[0];.m=c.queues%;},c.send_total_bytes%,c.send_messages%,)==0 { stp_network_wake_close(port.wake,); stp_memory_free(m,storage,); #refer 0; }
+   e.peer_limit%=c.peers%; stp_applications_copy(e.applications,c.applications,); memoriam_mōvē<Stp_Rate_Limits,>([]Stp_Rate_Limits.{.i=e.rate_limits;.m=1;},[]Stp_Rate_Limits.{.i=c.rate_limits;.m=1;},); e.memory%=memory; context.memory%=memory; context.storage%=storage; context.bytes%=bytes; context.endpoint%=(@n8)e; context.codec_pool%=(@n8)pool; #refer 1;
+}
+#vulgā prōcēdūra stp_context_destroy(@Stp_Context context; -> n1;)
+{
+   sī context.storage%==0 { #refer 0; } @Stp_Endpoint e=(@Stp_Endpoint)context.endpoint%;
+   sī stp_endpoint_can_destroy(e,)==0 { #refer 0; } stp_network_wake_close(e.port%.wake,);
+   sī stp_memory_free((@Stp_Memory)context.memory%,context.storage%,)==0 { #refer 0; }
+   memoriam_statue([]Stp_Context.{.i=context;.m=1;},0,); #refer 1;
+}

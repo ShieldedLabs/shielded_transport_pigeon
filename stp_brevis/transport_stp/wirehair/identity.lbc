@@ -1,0 +1,40 @@
+// Exact pinned Rust duplicate-packet fingerprint (two SipHash-2-4 evaluations).
+// Copyright (c) 2012-2018 Christopher A. Taylor. BSD-3-Clause; see license.
+#invocā "tools.lbc"
+prōcēdūra wh_sip_round([]n64 v;)
+{
+ v[0]% += v[1]%; v[1]% = stp_wh_rotl(v[1]%, 13,) ^ v[0]%; v[0]% = stp_wh_rotl(v[0]%, 32,);
+ v[2]% += v[3]%; v[3]% = stp_wh_rotl(v[3]%, 16,) ^ v[2]%;
+ v[0]% += v[3]%; v[3]% = stp_wh_rotl(v[3]%, 21,) ^ v[0]%;
+ v[2]% += v[1]%; v[1]% = stp_wh_rotl(v[1]%, 17,) ^ v[2]%; v[2]% = stp_wh_rotl(v[2]%, 32,);
+}
+#sī (TARGET_CPU_AMD64)
+#invocā "../../fulcra/stp_siphash24_amd64.lbc"
+#fīnis
+prōcēdūra wh_sip(@n8 data; n64 len; n64 key0; n64 key1; -> n64;)
+{
+ #sī (TARGET_CPU_AMD64)
+ #refer stp_siphash24_amd64(data, len, key0, key1,);
+ #nisī
+ #refer stp_wh_sip_portable(data, len, key0, key1,);
+ #fīnis
+}
+#vulgā prōcēdūra stp_wh_sip_portable(@n8 data; n64 len; n64 key0; n64 key1; -> n64;)
+{
+ []n64 v = scālā_adlocā<n64,>(4,);
+ v[0]% = 0x736f6d6570736575 ^ key0; v[1]% = 0x646f72616e646f6d ^ key1;
+ v[2]% = 0x6c7967656e657261 ^ key0; v[3]% = 0x7465646279746573 ^ key1;
+ n64 i = 0; dum i + 8 <= len {
+  n64 word = stp_wh_read_le(data + (@n8)i, 8,);
+  v[3]% ^= word; wh_sip_round(v,); wh_sip_round(v,); v[0]% ^= word; i += 8;
+ }
+ n64 tail = len << 56; tail |= stp_wh_read_le(data + (@n8)i, len - i,);
+ v[3]% ^= tail; wh_sip_round(v,); wh_sip_round(v,); v[0]% ^= tail; v[2]% ^= 0xff;
+ dum n64 j = 0; j < 4 { wh_sip_round(v,); j += 1; }
+ #refer v[0]% ^ v[1]% ^ v[2]% ^ v[3]%;
+}
+#vulgā prōcēdūra stp_wh_fingerprint(@n8 data; n64 len; @n64 hash0; @n64 hash1;)
+{
+ hash0% = wh_sip(data, len, 0x8f3f73b5cf1c9ade, 0x2d4b6a9817e5c043,);
+ hash1% = wh_sip(data, len, 0xc6a4a7935bd1e995, 0x9e3779b97f4a7c15,);
+}

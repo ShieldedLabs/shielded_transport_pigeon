@@ -1,0 +1,185 @@
+// AMD64 bulk Poly1305 in radix 2^64 (h0,h1,h2 / r0,r1, s1 = r1 + r1/4), the
+// 64-bit scheme of stp_poly1305_rv64_blocks with mul for the 64x64->128 products.
+// Exactly poly1305_block(c, m, 1) repeated `blocks` times. limbs points to
+// Poly1305_Ctx.r: r at 0, s at 40, h at 80 (five radix-2^26 n64 each); h and r
+// are converted from and back to those limbs on entry and exit, leaving
+// h0..h3 < 2^26 and h4 < 2^27 (h2 <= 4), within the limits poly1305_block and
+// poly1305_final assume. blocks >= 1 is public; m has no alignment requirement.
+// Every load is an aligned 8-byte word, so EFLAGS.AC stays armed (toggling it
+// costs about 60 ns a call): a misaligned m merges three aligned words with
+// shrd; those words share pages with m's bytes, as in the RV64 routine.
+// Brevis ABI: arguments rbx/rsi/rdi; rax/rcx/rdx scratch, all
+// other GPRs preserved, no SIMD registers touched. Derived key/accumulator
+// scratch stays in registers and is cleared before return. No branch or
+// memory address depends on secret data.
+#sī (TARGET_CPU_AMD64)
+#vulgā prōcēdūra compīlāta stp_poly1305_amd64_blocks(@n64 limbs; @n8 m; n64 blocks;)
+***
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    # h (radix 2^26) -> r8 + r9*2^64 + r10*2^128.
+    mov r8, [rbx + 80]
+    mov rax, [rbx + 88]
+    shl rax, 26
+    add r8, rax
+    mov rax, [rbx + 96]
+    mov rcx, rax
+    shl rax, 52
+    add r8, rax
+    setc dl
+    movzx edx, dl
+    mov r9, rcx
+    shr r9, 12
+    mov rax, [rbx + 104]
+    shl rax, 14
+    or r9, rax
+    mov rax, [rbx + 112]
+    mov rcx, rax
+    shl rax, 40
+    or r9, rax
+    add r9, rdx
+    setc dl
+    movzx edx, dl
+    mov r10, rcx
+    shr r10, 24
+    add r10, rdx
+    # r (radix 2^26) -> r11 + r12*2^64; r13 = r12 + r12/4.
+    mov r11, [rbx]
+    mov rax, [rbx + 8]
+    shl rax, 26
+    or r11, rax
+    mov rax, [rbx + 16]
+    mov rcx, rax
+    shl rax, 52
+    or r11, rax
+    mov r12, rcx
+    shr r12, 12
+    mov rax, [rbx + 24]
+    shl rax, 14
+    or r12, rax
+    mov rax, [rbx + 32]
+    shl rax, 40
+    or r12, rax
+    mov r13, r12
+    shr r13, 2
+    add r13, r12
+    push rbx
+    # rcx = 8 * (m & 7); rsi = m rounded down to 8.
+    mov rcx, rsi
+    and rcx, 7
+    sub rsi, rcx
+    shl rcx, 3
+    jnz .Lstp_poly1305_amd64_shifted
+.Lstp_poly1305_amd64_loop:
+    add r8, [rsi]
+    adc r9, [rsi + 8]
+    adc r10, 1
+.Lstp_poly1305_amd64_mul:
+    # d0 = h0*r0 + h1*s1 -> r15:r14
+    mov rax, r11
+    mul r8
+    mov r14, rax
+    mov r15, rdx
+    mov rax, r13
+    mul r9
+    add r14, rax
+    adc r15, rdx
+    # d1 = h0*r1 + h1*r0 + h2*s1 -> rbp:rbx
+    mov rax, r12
+    mul r8
+    mov rbx, rax
+    mov rbp, rdx
+    mov rax, r11
+    mul r9
+    add rbx, rax
+    adc rbp, rdx
+    mov rax, r13
+    imul rax, r10
+    add rbx, rax
+    adc rbp, 0
+    # d2 = h2*r0 (h2 <= 7, so this and the carries fit 64 bits)
+    imul r10, r11
+    mov r8, r14
+    add rbx, r15
+    adc rbp, 0
+    mov r9, rbx
+    add r10, rbp
+    # Fold 2^130 = 5: h += (h2 >> 2) * 5, h2 &= 3.
+    mov rax, r10
+    and rax, -4
+    mov rdx, r10
+    shr rdx, 2
+    add rax, rdx
+    and r10, 3
+    add r8, rax
+    adc r9, 0
+    adc r10, 0
+    add rsi, 16
+    dec rdi
+    jz .Lstp_poly1305_amd64_end
+    test rcx, rcx
+    jz .Lstp_poly1305_amd64_loop
+.Lstp_poly1305_amd64_shifted:
+    mov r14, [rsi]
+    mov r15, [rsi + 8]
+    mov rax, [rsi + 16]
+    shrd r14, r15, cl
+    shrd r15, rax, cl
+    add r8, r14
+    adc r9, r15
+    adc r10, 1
+    jmp .Lstp_poly1305_amd64_mul
+.Lstp_poly1305_amd64_end:
+    pop rbx
+    # h -> radix 2^26.
+    mov rcx, 0x3ffffff
+    mov rax, r8
+    and rax, rcx
+    mov [rbx + 80], rax
+    mov rax, r8
+    shr rax, 26
+    and rax, rcx
+    mov [rbx + 88], rax
+    mov rax, r8
+    shr rax, 52
+    mov rdx, r9
+    shl rdx, 12
+    or rax, rdx
+    and rax, rcx
+    mov [rbx + 96], rax
+    mov rax, r9
+    shr rax, 14
+    and rax, rcx
+    mov [rbx + 104], rax
+    mov rax, r9
+    shr rax, 40
+    mov rdx, r10
+    shl rdx, 24
+    or rax, rdx
+    mov [rbx + 112], rax
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    ret
+***
+#fīnis

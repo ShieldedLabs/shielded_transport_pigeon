@@ -1,0 +1,219 @@
+// Wire profile 6, package 2.0.0 selectors; unsigned little endian STP integers.
+// Shielded Labs fc4d161c1123190860c39ca8a218e9a2d59f9d10 (MIT), PROTOCOL.md.
+#vulgā prius STP_MAGIC1_NOISE = 0xa91aaca6f0f9;
+// The former developer plaintext selector 0x1f34a6ae39ab (text "qzmupjQf") is reserved:
+// no Brevis STP identity, address or hello uses it, and a hello carrying it is
+// dropped silently like any unknown selector.
+#vulgā prius STP_MAGIC1_RESERVED_PLAIN = 0x1f34a6ae39ab;
+#vulgā prius STP_MAGIC1_PQ = 0x50c19a1dbb89; // pqIK3 ClientHello selector base (PROTOCOL.md)
+#vulgā prius STP_MAGIC2_CROSSLINK = 0x89444182b302528e;
+// Encrypted application offer: one count byte, then little-endian u64 ID slots.
+// Noise IK keeps 32 slots (257 bytes); pqIK3 carries 64 slots (513 bytes).
+#vulgā prius STP_OFFER_BYTES = 257;
+#vulgā prius STP_OFFER_SLOTS = 32;
+#vulgā prius STP_PQ_OFFER_BYTES = 513;
+#vulgā prius STP_PQ_OFFER_SLOTS = 64;
+#vulgā prius STP_MAX_APPLICATIONS = 64;
+#vulgā prius STP_HEADER_BYTES = 6;
+#vulgā prius STP_MAX_UNIT_BYTES = 2097152;
+#vulgā prius STP_MAX_MESSAGE_BYTES = 1073741824;
+// Receive minimums for the 175-byte minimum transport unit (175 - 6 header - 16 tag):
+// data plaintext >= 153, FEC width >= 116 (= 153 - 37 segment header), kind-6
+// unit extent >= 117, and at most ceil(2 MiB / 116) source blocks per unit.
+#vulgā prius STP_MIN_TU_BYTES = 175;
+#vulgā prius STP_MIN_SYMBOL_BYTES = 116;
+#vulgā prius STP_MIN_DATA_BYTES = 153;
+#vulgā prius STP_MIN_UNIT_BYTES = 117;
+#vulgā prius STP_MAX_SOURCE_BLOCKS = 18079;
+#vulgā prius STP_MAX_UDP_BYTES = 9216;
+
+#vulgā prōcēdūra stp_load_le(@n8 p; n64 width; -> n64;)
+{
+   n64 value = 0;
+   dum n64 i = 0; i < width { value |= (n64)(p + (@n8)i)% << (i * 8); i += 1; }
+   #refer value;
+}
+#vulgā prōcēdūra stp_store_le(@n8 p; n64 width; n64 value;)
+{ dum n64 i = 0; i < width { (p + (@n8)i)% = (n8)(value >> (i * 8)); i += 1; } }
+#vulgā prōcēdūra stp_copy(@n8 dst; @n8 src; n64 len;)
+{
+   // Preserve the original forward-byte behavior for EVERY overlap, including
+   // alias and a destination following its source. No end-address overflow.
+   n64 d=(n64)dst; n64 s=(n64)src;
+   sī len>=32 && ((d>=s && d-s>=len) || (s>d && s-d>=len)) {
+      memoriam_duplicā([]n8.{dst,len,},[]n8.{src,len,},); #refer;
+   }
+   dum n64 i = 0; i < len { (dst + (@n8)i)% = (src + (@n8)i)%; i += 1; }
+}
+#vulgā prōcēdūra stp_equal(@n8 a; @n8 b; n64 len; -> n1;)
+{
+   // Accumulate ALL bytes, never branch on contents. Only use aligned words
+   // wholly inside BOTH extents: safe on D1, with no neighboring-byte reads.
+   n64 diff = 0; n64 i=0;
+   sī (((n64)a ^ (n64)b) & 7)==0 {
+      dum i<len && (((n64)a+i) & 7) { diff |= (n64)((a+(@n8)i)% ^ (b+(@n8)i)%); i+=1; }
+      dum len-i>=8 { diff |= ((@n64)(a+(@n8)i))% ^ ((@n64)(b+(@n8)i))%; i+=8; }
+   }
+   dum i < len { diff |= (n64)((a + (@n8)i)% ^ (b + (@n8)i)%); i += 1; }
+   #refer diff == 0;
+}
+#vulgā prōcēdūra stp_prefix(@n8 public32; -> n64;)
+{ #refer (stp_load_le(public32, 2,) << 1) & 0xffff; }
+#vulgā prōcēdūra stp_write_header(@n8 out6; n64 prefix; n64 nonce; n64 epoch;)
+{
+   stp_store_le(out6, 2, prefix & 0xfffe,);
+   stp_store_le(out6 + (@n8)2, 4, (nonce & 0x7fff_ffff) | ((epoch & 1) << 31),);
+}
+// Owned application preference list. Zero is reserved by the implementation's
+// unnegotiated/Connected invariant (the wire spec only specifies zero padding).
+// Up to STP_MAX_APPLICATIONS (64) IDs; a Noise IK initiator offers at most 32
+// and its connect fails (no truncation) when more are configured.
+#vulgā plexus Stp_Applications { n64 count; [64]n64 ids; }
+// Local packet-rate caps (Rust 5 RateLimits), packets/s, never on the wire. Each
+// cap applies only when its have_ flag is nonzero; all-zero is unlimited in both
+// directions. Only DATA is counted: control traffic is never capped or marked.
+//  out_per_connection: each connection's send rate, combined with any
+//    constructor max_pps by taking the lower one.
+//  out_total: sum of all connections' send rates, shared equally among
+//    connections with data waiting.
+//  in_per_connection / in_total: advisory receive caps; excess DATA is still
+//    delivered but reported to the peer as CE.
+// Set at construction (Stp_Context_Config.rate_limits) and at runtime with
+// stp_endpoint_try_rate_limits, which replaces all four caps at once.
+#vulgā plexus Stp_Rate_Limits {
+   n64 out_per_connection; n64 have_out_per_connection; n64 out_total; n64 have_out_total;
+   n64 in_per_connection; n64 have_in_per_connection; n64 in_total; n64 have_in_total;
+}
+#vulgā prōcēdūra stp_applications_valid(@Stp_Applications a; -> n1;)
+{
+   sī a==0 || a.count%==0 || a.count%>STP_MAX_APPLICATIONS { #refer 0; }
+   dum n64 i=0; i<STP_MAX_APPLICATIONS {
+      n64 id=a.ids[i]%;
+      sī i>=a.count% { sī id!=0 { #refer 0; } }
+      nisī {
+         sī id==0 { #refer 0; }
+         dum n64 j=0; j<i { sī a.ids[j]%==id { #refer 0; } j+=1; }
+      } i+=1;
+   } #refer 1;
+}
+// Failure leaves the destination unchanged; input may alias the destination.
+// Whole-list copy through memory (65 words: too large to move as a value).
+#vulgā prōcēdūra stp_applications_copy(@Stp_Applications dst; @Stp_Applications src;)
+{ memoriam_duplicā<Stp_Applications,>([]Stp_Applications.{.i=dst;.m=1;},[]Stp_Applications.{.i=src;.m=1;},); }
+#vulgā prōcēdūra stp_applications_set(@Stp_Applications a; []n64 ids; -> n1;)
+{
+   sī a==0 || ids.i==0 || ids.m==0 || ids.m>STP_MAX_APPLICATIONS { #refer 0; }
+   @Stp_Applications copy=campō_adlocā<Stp_Applications,>(1,).i; memoriam_statue([]Stp_Applications.{.i=copy;.m=1;},0,); copy.count%=ids.m;
+   dum n64 i=0; i<ids.m { copy.ids[i]%=ids[i]%; i+=1; }
+   sī stp_applications_valid(copy,)==0 { #refer 0; } stp_applications_copy(a,copy,); #refer 1;
+}
+#vulgā prōcēdūra stp_applications_default(@Stp_Applications a;)
+{ memoriam_statue([]Stp_Applications.{.i=a;.m=1;},0,); a.count%=1; a.ids[0]%=STP_MAGIC2_CROSSLINK; }
+#vulgā prōcēdūra stp_applications_contains(@Stp_Applications a; n64 id; -> n1;)
+{
+   sī id==0 || a.count%>STP_MAX_APPLICATIONS { #refer 0; }
+   dum n64 i=0; i<a.count% { sī a.ids[i]%==id { #refer 1; } i+=1; } #refer 0;
+}
+// Build an offer of `slots` ID slots (32: Noise IK, 257 bytes; 64: pqIK3, 513
+// bytes). Fails, leaving out untouched, on an invalid list or one longer than slots.
+#vulgā prōcēdūra stp_build_offer_slots(@n8 out; @Stp_Applications a; n64 slots; -> n1;)
+{
+   sī (slots!=STP_OFFER_SLOTS && slots!=STP_PQ_OFFER_SLOTS) || stp_applications_valid(a,)==0 || a.count%>slots { #refer 0; }
+   memoriam_statue([]n8.{.i=out;.m=1+slots*8;},0,); out%=(n8)a.count%;
+   dum n64 i=0; i<a.count% { stp_store_le(out+(@n8)(1+i*8),8,a.ids[i]%,); i+=1; } #refer 1;
+}
+// Noise IK 257-byte offer (at most 32 IDs).
+#vulgā prōcēdūra stp_build_offer_applications(@n8 out257; @Stp_Applications a; -> n1;)
+{ #refer stp_build_offer_slots(out257,a,STP_OFFER_SLOTS,); }
+// First CLIENT preference supported by the responder wins. Validate the entire
+// offer, including duplicates/active zero and padding, before publishing choice.
+// len selects the layout: 257 (Noise IK, 32 slots) or 513 (pqIK3, 64 slots).
+#vulgā prōcēdūra stp_negotiate_offer_applications(@n8 input; n64 len; @Stp_Applications a; @n64 chosen; -> n1;)
+{
+   sī (len!=STP_OFFER_BYTES && len!=STP_PQ_OFFER_BYTES) || stp_applications_valid(a,)==0 { #refer 0; }
+   n64 slots=(len-1)/8;
+   n64 count=(n64)input%; sī count==0 || count>slots { #refer 0; } n64 selected=0;
+   dum n64 i=0; i<slots {
+      n64 id=stp_load_le(input+(@n8)(1+i*8),8,);
+      sī i>=count { sī id!=0 { #refer 0; } }
+      nisī {
+         sī id==0 { #refer 0; }
+         dum n64 j=0; j<i { sī stp_load_le(input+(@n8)(1+j*8),8,)==id { #refer 0; } j+=1; }
+         sī selected==0 && stp_applications_contains(a,id,) { selected=id; }
+      } i+=1;
+   }
+   sī selected==0 { #refer 0; } chosen%=selected; #refer 1;
+}
+// Compatibility entry points keep the original Crosslink-only default.
+#vulgā prōcēdūra stp_build_offer(@n8 out257;)
+{ @Stp_Applications a=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(a,); stp_build_offer_applications(out257,a,); }
+#vulgā prōcēdūra stp_negotiate_offer(@n8 input; n64 len; @n64 chosen; -> n1;)
+{ @Stp_Applications a=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(a,); #refer stp_negotiate_offer_applications(input,len,a,chosen,); }
+#vulgā prōcēdūra stp_frame_kind(n64 byte; -> n64;)
+{
+   n64 flag = byte & 0xf0; n64 base = byte & 15;
+   sī (flag == 0x10 || flag == 0x20) && base >= 1 && base <= 6 { #refer base; }
+   #refer byte;
+}
+#vulgā plexus Stp_Frame {
+   n64 kind; n64 raw_kind; n64 body_len; n64 data_len; @n8 data;
+   n64 id; n64 offset; n64 block_id; n64 unit_len; n64 block_bytes;
+   n64 root_id; n64 total; n64 unit_offset;
+}
+// Returns 1 frame; 0 end/padding; 2 malformed/truncated. Advances cursor only for complete frames.
+// All pointer extents are proved before metadata loads; unknown kinds remain length delimited.
+#vulgā prōcēdūra stp_frame_next(@n8 input; n64 len; @n64 cursor; @Stp_Frame f; -> n64;)
+{
+   n64 start = cursor%; sī start >= len { #refer 0; }
+   n64 raw = (n64)(input + (@n8)start)%;
+   sī raw == 255 { cursor% = len; #refer 0; }
+   sī len - start < 3 { #refer 2; }
+   n64 body = stp_load_le(input + (@n8)(start + 1), 2,);
+   sī body > len - start - 3 { #refer 2; }
+   n64 kind = stp_frame_kind(raw,); n64 metadata = 0;
+   sī kind == 2 || kind == 3 { metadata = 12; }
+   sī kind == 4 || kind == 5 { metadata = 18; }
+   sī kind == 6 { metadata = 34; }
+   sī body < metadata { #refer 2; }
+   f.kind% = kind; f.raw_kind% = raw; f.body_len% = body;
+   f.id% = 0; f.offset% = 0; f.block_id% = 0; f.unit_len% = 0; f.block_bytes% = 0;
+   f.root_id% = 0; f.total% = 0; f.unit_offset% = 0;
+   @n8 p = input + (@n8)(start + 3);
+   sī metadata >= 12 { f.id% = stp_load_le(p, 8,); }
+   sī kind == 2 || kind == 3 { f.offset% = stp_load_le(p + (@n8)8, 4,); }
+   sī kind >= 4 && kind <= 6 {
+      f.block_id% = stp_load_le(p + (@n8)8, 4,);
+      f.unit_len% = stp_load_le(p + (@n8)12, 4,);
+      f.block_bytes% = stp_load_le(p + (@n8)16, 2,);
+   }
+   sī kind == 6 {
+      f.root_id% = stp_load_le(p + (@n8)18, 8,);
+      f.total% = stp_load_le(p + (@n8)26, 4,);
+      f.unit_offset% = stp_load_le(p + (@n8)30, 4,);
+   }
+   f.data% = p + (@n8)metadata; f.data_len% = body - metadata;
+   cursor% = start + 3 + body; #refer 1;
+}
+#vulgā prōcēdūra stp_symbol_valid(@Stp_Frame f; -> n1;)
+{
+   sī f.kind% != 4 && f.kind% != 6 { #refer 0; }
+   n64 len = f.unit_len%; n64 width = f.block_bytes%;
+   sī len > STP_MAX_UNIT_BYTES || width < STP_MIN_SYMBOL_BYTES || width > 65535 || len <= width { #refer 0; }
+   n64 k = (len + width - 1) / width;
+   sī k < 2 || k > STP_MAX_SOURCE_BLOCKS { #refer 0; }
+   n64 want = width;
+   sī f.block_id% < k && f.block_id% == k - 1 { want = len - (k - 1) * width; }
+   sī f.data_len% != want { #refer 0; }
+   sī f.kind% == 6 {
+      sī len < STP_MIN_UNIT_BYTES || len >= f.total% || f.total% > STP_MAX_MESSAGE_BYTES { #refer 0; }
+      sī f.unit_offset% > f.total% || len > f.total% - f.unit_offset% { #refer 0; }
+   }
+   #refer 1;
+}
+// Appends a whole message only if all lengths fit; zero-length messages are valid.
+#vulgā prōcēdūra stp_frame_whole(@n8 packet; n64 capacity; @n64 used; @n8 data; n64 len; -> n1;)
+{
+   sī used% > capacity || capacity - used% < 3 || len > 65535 || len > capacity - used% - 3 { #refer 0; }
+   @n8 p = packet + (@n8)used%; p% = 1; stp_store_le(p + (@n8)1, 2, len,);
+   stp_copy(p + (@n8)3, data, len,); used% += 3 + len; #refer 1;
+}

@@ -1,0 +1,1170 @@
+// Exact profile-6 receive identities and reassembly, pinned Rust fc4d161c.
+// This layer starts AFTER authenticated packet replay admission. Packet duplication
+// and atomic pre-reservation of flagged whole frames belong to the packet layer.
+#invocā "../wire.lbc"
+#invocā "arena.lbc"
+#invocā "../memory.lbc"
+#invocā "../wirehair/codec.lbc"
+#vulgā Stp_Wh_Codec;
+#vulgā Stp_Rx_Arena;
+#vulgā Stp_Frame;
+#vulgā prius STP_RX_PENDING = 64;
+#vulgā prius STP_RX_COMPLETE = 1;
+#vulgā prius STP_RX_WITHHOLD = 2;
+#vulgā prius STP_RX_CLOSE = 4;
+#vulgā prius STP_RX_STOP = 8;
+#vulgā prius STP_RX_STALE = 16;
+#vulgā prius STP_RX_IGNORED = 32;
+#vulgā plexus Stp_Receive_Result { n64 flags; @n8 data; n64 len; n64 id; }
+// Producer counters, retained through clear/close and reset by receiver init.
+// The legacy partial/stale-fragment branches are unreachable with the full-ID
+// index (Rust resets slots before rebinding); do not invent retirement counters.
+#vulgā plexus Stp_Receive_Telemetry {
+   n64 rx_messages_completed; n64 rx_partial_evicted; n64 rx_partial_evicted_bytes;
+   n64 rx_insert_failures; n64 rx_stale_fragments; n64 rx_stale_identity_frames;
+   n64 fec_decode_last_tail_ns; n64 fec_decode_max_tail_ns;
+   n64 fec_ingress_dropped_blocks; n64 fec_decode_admission_refusals;
+   n64 fec_decode_timeouts; n64 fec_decode_preemptions; n64 fec_worker_limit_events;
+   n64 rx_plain_admission_refusals;
+}
+#vulgā plexus Stp_Rx_Whole { @Stp_Rx_Whole next; @n8 data; n64 len; }
+#vulgā plexus Stp_Rx_Range { n32 start; n32 end; }
+#vulgā plexus Stp_Rx_Extent { n64 offset; n64 len; @n8 data; n64 capacity; }
+#vulgā plexus Stp_Rx_Slot {
+   n64 id; n64 role; n64 done; n64 last_ns; n64 charge; n64 admitted_maximum; // 0 until actual transport admission
+   @n8 buf; n64 capacity; n64 initialized; n64 total; n64 has_total;
+   @Stp_Rx_Range ranges; n64 range_count; n64 range_capacity;
+   @Stp_Rx_Extent extents; n64 extent_count; n64 extent_capacity;
+   n64 part_bytes; n64 unit_len; n64 width; n64 root; n64 segment_total; n64 offset;
+   n64 fec_state; n64 remaining; [4]n64 seen; @Stp_Wh_Codec codec; @n8 codec_mem;
+   n64 native_failed; n64 worker; n64 generation;
+   n64 recovery_resume_ns; n64 has_recovery_resume;
+   n64 admission_refused; n64 worker_limit_refused; n64 plain_zero; n64 root_copy; n64 root_retiring; n64 root_retry_ns; // root_retiring is reserved, always zero
+}
+// Shared by receivers driven on one caller thread. External synchronization is
+// required if different threads access the same process budget.
+#vulgā plexus Stp_Receive_Budget { n64 limit; n64 used; n64 peak; n64 workers; n64 worker_limit; n64 worker_peak; }
+#vulgā plexus Stp_Receiver {
+   Stp_Rx_Arena arena; @Stp_Rx_Slot slots; n64 count; n64 floor; [1024]n64 order;
+   n64 max_message; n64 receive_maximum; n64 queue_count; n64 limit; n64 used; n64 peak; n64 workers; n64 worker_limit;
+   @n8 completed; n64 completed_charge; n64 maintenance_cursor; n64 generation;
+   @Stp_Rx_Whole whole_head; @Stp_Rx_Whole whole_tail; @Stp_Receive_Budget process;
+   n64 cleanup_cursor; @n8 codec_work; @Stp_Rx_Slot job_slot; Stp_Frame job_frame; n64 job_phase; n64 job_upgrade; n64 job_old_charge; n64 job_extra; n64 job_cursor; n64 job_now; n64 job_bytes; n64 job_result; n64 codec_quanta;
+   n64 incremental; n64 shared_table; @Stp_Rx_Slot copy_pending; n64 slot_capacity; // 0 = legacy 1024
+   n64 root_work_ns; // 0 = no cached root continuation; recomputed each fair sweep
+   Stp_Receive_Telemetry telemetry; n64 worker_peak; @prōc(-> n64;) clock;
+   // Large originals assemble automatically in a bounded bitmap until repair is needed.
+   // Legacy prefix counter names remain diagnostic; full FEC/worker admission is unchanged.
+   n64 prefix_started; n64 prefix_blocks; n64 prefix_bytes;
+   n64 prefix_completed; n64 prefix_fallbacks; n64 prefix_replayed; n64 large_admissions;
+}
+#vulgā prōcēdūra stp_rx_min(n64 a; n64 b; -> n64;) { sī a < b { #refer a; } #refer b; }
+#vulgā prōcēdūra stp_rx_max(n64 a; n64 b; -> n64;) { sī a > b { #refer a; } #refer b; }
+#vulgā prōcēdūra stp_rx_age(n64 now; n64 then; -> n64;) { sī now < then { #refer 0; } #refer now - then; }
+#vulgā prōcēdūra stp_rx_last_active(@Stp_Rx_Slot s; -> n64;)
+{ n64 resumed = 0; sī s.has_recovery_resume% { resumed = s.recovery_resume_ns%; } #refer stp_rx_max(s.last_ns%, resumed,); }
+#vulgā prōcēdūra stp_rx_fec_ingress(@Stp_Rx_Slot s; n64 now;)
+{ s.last_ns% = now; sī s.worker% { s.has_recovery_resume% = 0; } }
+// Optional clock uses the same nanosecond epoch as frame/maintenance timestamps.
+// Without it, injected caller time is the entire observable clock (tail may be 0).
+#vulgā prōcēdūra stp_receiver_set_clock(@Stp_Receiver r; @prōc(-> n64;) clock;)
+{ r.clock% = clock; }
+#vulgā prōcēdūra stp_rx_clock(@Stp_Receiver r; n64 fallback; -> n64;)
+{ sī r.clock% != 0 { #refer r.clock%(); } #refer fallback; }
+// Incremental roots retain accepted bytes until completion, association close,
+// or V7-4 retirement: like Rust 87a5023 (admit_at stp.rs:627-680, the 120 s
+// backstop stp.rs:10604-10635) idle roots and segmented units are retired.
+// Progress also distinguishes a released grain from a refused memory callback.
+prōcēdūra stp_rx_root_progress(@Stp_Receiver r; @Stp_Rx_Slot s; n64 now;)
+{ s.recovery_resume_ns%=stp_rx_max(stp_rx_last_active(s,),stp_rx_clock(r,now,),); s.has_recovery_resume%=1; s.root_retry_ns%=0; }
+prōcēdūra stp_rx_root_release_step(@Stp_Receiver r; @Stp_Rx_Slot s; @n8 data; n64 now; -> n1;)
+{
+   @Stp_Memory m=(@Stp_Memory)r.arena.memory%; n64 used=m.used%;
+   n1 done=stp_memory_release_step(m,data,);
+   // false can mean either a released grain or an OS refusal: distinguish them.
+   sī data!=0 && (done || m.used%<used) { stp_rx_root_progress(r,s,now,); } #refer done;
+}
+#vulgā prōcēdūra stp_receive_worker_peak(@Stp_Receiver r; -> n64;)
+{ sī r.process% != 0 { #refer r.process%.worker_peak%; } #refer r.worker_peak%; }
+#vulgā prōcēdūra stp_rx_fec_refused(@Stp_Receiver r; @Stp_Rx_Slot s; n1 worker;)
+{
+   r.telemetry.fec_ingress_dropped_blocks% += 1;
+   sī s.admission_refused% == 0 { s.admission_refused% = 1; r.telemetry.fec_decode_admission_refusals% += 1; }
+   sī worker && s.worker_limit_refused% == 0 { s.worker_limit_refused% = 1; r.telemetry.fec_worker_limit_events% += 1; }
+}
+#vulgā prōcēdūra stp_rx_grace(n64 rtt_us; -> n64;)
+{ sī rtt_us == 6553500 || rtt_us == 0xffff_ffff_ffff_ffff { rtt_us = 0; } #refer stp_rx_max(2000000000, stp_rx_min(rtt_us, 0x3fff_ffff_ffff,) * 4000,); }
+// Wirehair decoder workspace per source block beyond 2*len + 1 MiB. Measured peak over
+// widths 116..1400, units up to 2 MiB (K <= 18079), 0-50% loss: at most 358 bytes per
+// block (width 116-132); the old 256 ran out of memory for K >= ~7600 at narrow widths.
+#vulgā prius STP_RX_DECODER_BLOCK_BYTES = 512;
+#vulgā prōcēdūra stp_rx_decoder_charge(n64 len; n64 width; n1 worker; n64 ingress; -> n64;)
+{
+   n64 k = (len + width - 1) / width;
+   n64 bytes = len * 3 + k * STP_RX_DECODER_BLOCK_BYTES + 1048576 + 4096;
+   sī worker { bytes += ingress * 2 + 262144; } #refer bytes;
+}
+// Rust receive_connection_memory_limit(max_message, queues), 64-bit ABI accounting.
+#vulgā prōcēdūra stp_receive_memory_limit(n64 maximum; n64 queues; -> n64;)
+{
+   sī queues == 0 || queues > 64 { #refer 0; }
+   // The Rust query clamps arbitrary usize input, including zero and MAX;
+   // receiver initialization remains stricter (1..=1 GiB).
+   maximum = stp_rx_min(maximum, STP_MAX_MESSAGE_BYTES,);
+   n64 unit = stp_rx_min(maximum, STP_MAX_UNIT_BYTES,); n64 dimension = 0;
+   sī (unit + STP_MIN_SYMBOL_BYTES - 1) / STP_MIN_SYMBOL_BYTES > 256 { dimension = stp_rx_min(8, queues * stp_rx_min(8, (maximum + unit - 1) / unit,),); }
+   n64 decoder = 0;
+   sī unit > STP_MIN_SYMBOL_BYTES {
+      n64 k = (unit + STP_MIN_SYMBOL_BYTES - 1) / STP_MIN_SYMBOL_BYTES;
+      n64 ingress = stp_rx_min(33554432, unit + 65535 + k * 160,);
+      decoder = stp_rx_decoder_charge(unit, STP_MIN_SYMBOL_BYTES, dimension != 0, ingress,);
+   }
+   n64 codecs = queues; sī dimension { codecs = dimension; }
+   n64 units = (maximum + STP_MAX_UNIT_BYTES - 1) / STP_MAX_UNIT_BYTES;
+   n64 peak = maximum + (maximum + 1) / 2 + unit + 256 + units * 64;
+   #refer queues * peak + codecs * decoder + 1024 * (256 + units * 64);
+}
+#vulgā prōcēdūra stp_receive_budget_init(@Stp_Receive_Budget b; n64 bytes;)
+{ memoriam_statue([]n8.{.i=(@n8)b;.m=quot_octētī(Stp_Receive_Budget);},0,); b.limit% = bytes; b.worker_limit% = 8; }
+#vulgā prōcēdūra stp_receiver_attach_budget(@Stp_Receiver r; @Stp_Receive_Budget b; -> n1;)
+{
+   sī r.used% || r.workers% || (b != 0 && r.limit% > b.limit%) { #refer 0; }
+   r.process% = b; #refer 1;
+}
+#vulgā prōcēdūra stp_rx_acquire(@Stp_Receiver r; n64 bytes; -> n1;)
+{
+   sī bytes > r.limit% - r.used% { #refer 0; }
+   @Stp_Receive_Budget p = r.process%;
+   sī p != 0 {
+      sī bytes > p.limit% - p.used% { #refer 0; }
+      p.used% += bytes; p.peak% = stp_rx_max(p.peak%, p.used%,);
+   }
+   r.used% += bytes; r.peak% = stp_rx_max(r.peak%, r.used%,); #refer 1;
+}
+#vulgā prōcēdūra stp_rx_release_charge(@Stp_Receiver r; n64 bytes;)
+{ r.used% -= bytes; sī r.process% != 0 { r.process%.used% -= bytes; } }
+#vulgā prōcēdūra stp_rx_worker_full(@Stp_Receiver r; -> n1;)
+{ #refer r.workers% >= r.worker_limit% || (r.process% != 0 && r.process%.workers% >= r.process%.worker_limit%); }
+#vulgā prōcēdūra stp_rx_charge(@Stp_Receiver r; @Stp_Rx_Slot s; n64 bytes; -> n1;)
+{
+   sī bytes <= s.charge% { #refer 1; }
+   sī stp_rx_acquire(r, bytes - s.charge%,) == 0 { #refer 0; }
+   s.charge% = bytes; #refer 1;
+}
+#vulgā prōcēdūra stp_rx_shrink(@Stp_Receiver r; @Stp_Rx_Slot s; n64 bytes;)
+{ stp_rx_release_charge(r, s.charge% - bytes,); s.charge% = bytes; }
+#vulgā prōcēdūra stp_rx_clear_payload(@Stp_Receiver r; @Stp_Rx_Slot s;)
+{
+   sī r.copy_pending%==s { r.copy_pending%=0; }
+   sī r.job_slot%==s { stp_wh_work_cancel((@Stp_Wh_Work)r.codec_work%,); r.job_slot%=0; r.job_phase%=0; }
+   stp_rx_free(r.arena, s.buf%,); stp_rx_free(r.arena, (@n8)s.ranges%,);
+   dum n64 i = 0; i < s.extent_count% {
+      @Stp_Rx_Extent e = (@Stp_Rx_Extent)((@n8)s.extents% + (@n8)(i * quot_octētī(Stp_Rx_Extent)));
+      stp_rx_free(r.arena, e.data%,); i += 1;
+   }
+   stp_rx_free(r.arena, (@n8)s.extents%,);
+   sī s.codec% != 0 { stp_wh_clear(s.codec%,); }
+   stp_rx_free(r.arena, s.codec_mem%,); stp_rx_free(r.arena, (@n8)s.codec%,);
+   sī s.worker% { r.workers% -= 1; sī r.process% != 0 { r.process%.workers% -= 1; } }
+   stp_rx_shrink(r, s, 0,);
+   sī s.role%==2 { s.has_recovery_resume%=0; s.recovery_resume_ns%=0; }
+   s.plain_zero%=0; s.root_copy%=0; s.root_retiring%=0; s.root_retry_ns%=0; s.buf% = 0; s.capacity% = 0; s.initialized% = 0; s.has_total% = 0; s.total% = 0;
+   s.ranges% = 0; s.range_count% = 0; s.range_capacity% = 0;
+   s.extents% = 0; s.extent_count% = 0; s.extent_capacity% = 0; s.part_bytes% = 0;
+   s.codec% = 0; s.codec_mem% = 0; s.fec_state% = 0; s.worker% = 0; s.native_failed% = 0;
+   dum n64 i = 0; i < 4 { s.seen[i]% = 0; i += 1; }
+}
+#vulgā prōcēdūra stp_receive_release(@Stp_Receiver r;)
+{
+   stp_rx_free(r.arena, r.completed%,); r.completed% = 0;
+   stp_rx_release_charge(r, r.completed_charge%,); r.completed_charge% = 0;
+}
+#vulgā prōcēdūra stp_receive_release_wholes(@Stp_Receiver r;)
+{
+   dum r.whole_head% != 0 {
+      @Stp_Rx_Whole w = r.whole_head%; r.whole_head% = w.next%;
+      stp_rx_release_charge(r, w.len% + 256,); stp_rx_free(r.arena, w.data%,); stp_rx_free(r.arena, (@n8)w,);
+   }
+   r.whole_tail% = 0;
+}
+#vulgā prōcēdūra stp_receive_reserve_wholes(@Stp_Receiver r; @n8 plaintext; n64 len; -> n1;)
+{
+   stp_receive_release(r,); stp_receive_release_wholes(r,);
+   @Stp_Frame f = campō_adlocā<Stp_Frame,>(1,).i; @n64 cursor = campō_adlocā<n64,>(1,).i; cursor% = 0;
+   dum stp_frame_next(plaintext, len, cursor, f,) == 1 {
+      sī f.kind% == 1 {
+         sī f.data_len%>r.receive_maximum% { stp_receive_release_wholes(r,); #refer 0; }
+         n64 charge = f.data_len% + 256;
+         sī stp_rx_acquire(r, charge,) == 0 { stp_receive_release_wholes(r,); #refer 0; }
+         @Stp_Rx_Whole w = (@Stp_Rx_Whole)stp_rx_alloc(r.arena, quot_octētī(Stp_Rx_Whole),);
+         sī w == 0 { stp_rx_release_charge(r, charge,); stp_receive_release_wholes(r,); #refer 0; }
+         w.data% = stp_rx_alloc(r.arena, f.data_len%,);
+         sī w.data% == 0 { stp_rx_release_charge(r, charge,); stp_rx_free(r.arena, (@n8)w,); stp_receive_release_wholes(r,); #refer 0; }
+         w.next% = 0; w.len% = f.data_len%;
+         sī r.whole_tail% != 0 { r.whole_tail%.next% = w; } aliter sī 1 { r.whole_head% = w; }
+         r.whole_tail% = w;
+      }
+   }
+   #refer 1;
+}
+// Suggested arena provision includes the fixed table, budget and one temporary
+// relocation allowance. Actual admission also checks physical free extents;
+// fragmentation can refuse an allocation even below the charged-byte limit.
+#vulgā prōcēdūra stp_receiver_workspace_bound_queues(n64 maximum; n64 queues; -> n64;)
+{
+   sī maximum == 0 || maximum > STP_MAX_MESSAGE_BYTES { #refer 0; }
+   n64 limit = stp_receive_memory_limit(maximum, queues,); sī limit == 0 { #refer 0; }
+   // Validated profile bounds keep this below 208 GiB even for 64 queues.
+   #refer quot_octētī(Stp_Rx_Slot) * 1024 + limit * 2 + 64;
+}
+#vulgā prōcēdūra stp_receiver_workspace_bound(n64 maximum; -> n64;)
+{ #refer stp_receiver_workspace_bound_queues(maximum, 1,); }
+#vulgā prōcēdūra stp_receiver_workspace_minimum(-> n64;)
+{ #refer quot_octētī(Stp_Rx_Slot) * 1024 + 24; }
+#vulgā prōcēdūra stp_receiver_init_queues(@Stp_Receiver r; n64 maximum; n64 queues; @n8 workspace; n64 bytes; -> n1;)
+{
+   n64 fixed = quot_octētī(Stp_Rx_Slot) * 1024;
+   sī maximum == 0 || maximum > STP_MAX_MESSAGE_BYTES || queues == 0 || queues > 64 || workspace == 0 || bytes < fixed + 24 || ((n64)workspace & 7) { #refer 0; }
+   memoriam_statue([]n8.{.i=(@n8)r;.m=quot_octētī(Stp_Receiver);},0,); memoriam_statue([]n8.{.i=workspace;.m=fixed;},0,);
+   r.slots% = (@Stp_Rx_Slot)workspace; r.max_message% = maximum; r.receive_maximum% = maximum; r.queue_count% = queues; r.limit% = stp_receive_memory_limit(maximum, queues,);
+   r.worker_limit% = 0; sī (stp_rx_min(maximum, STP_MAX_UNIT_BYTES,) + STP_MIN_SYMBOL_BYTES - 1) / STP_MIN_SYMBOL_BYTES > 256 { r.worker_limit% = 8; }
+   r.generation% = 1; #refer stp_rx_arena_init(r.arena, workspace + (@n8)fixed, bytes - fixed,);
+}
+#vulgā prōcēdūra stp_receiver_init(@Stp_Receiver r; n64 maximum; @n8 workspace; n64 bytes; -> n1;)
+{ #refer stp_receiver_init_queues(r, maximum, 1, workspace, bytes,); }
+// Managed setup retains no caller arena. The fixed identity table is STP-owned.
+#vulgā prōcēdūra stp_receiver_init_memory(@Stp_Receiver r; n64 maximum; n64 queues; @n8 memory; -> n1;)
+{
+   sī memory==0 || maximum==0 || maximum>STP_MAX_MESSAGE_BYTES || queues==0 || queues>64 { #refer 0; }
+   memoriam_statue([]Stp_Receiver.{.i=r;.m=1;},0,); @Stp_Memory m=(@Stp_Memory)memory;
+   r.slots%=(@Stp_Rx_Slot)stp_memory_alloc(m,quot_octētī(Stp_Rx_Slot)*1024,); sī r.slots%==0 { #refer 0; }
+   memoriam_statue([]n8.{.i=(@n8)r.slots%;.m=quot_octētī(Stp_Rx_Slot)*1024;},0,);
+   r.arena.memory%=memory; r.max_message%=maximum; r.receive_maximum%=maximum; r.queue_count%=queues; r.limit%=stp_receive_memory_limit(maximum,queues,); r.generation%=1;
+   sī (stp_rx_min(maximum,STP_MAX_UNIT_BYTES,)+STP_MIN_SYMBOL_BYTES-1)/STP_MIN_SYMBOL_BYTES>256 { r.worker_limit%=8; } #refer 1;
+}
+// STP Context-owned fixed table, zeroed in bounded setup quanta before binding.
+#vulgā prōcēdūra stp_receiver_bind_memory(@Stp_Receiver r; n64 maximum; n64 queues; @n8 memory; @n8 table; -> n1;)
+{
+   sī table==0 || memory==0 || maximum==0 || maximum>STP_MAX_MESSAGE_BYTES || queues==0 || queues>64 { #refer 0; }
+   memoriam_statue([]Stp_Receiver.{.i=r;.m=1;},0,); r.shared_table%=1; r.slots%=(@Stp_Rx_Slot)table; r.arena.memory%=memory;
+   r.max_message%=maximum; r.receive_maximum%=maximum; r.queue_count%=queues; r.limit%=stp_receive_memory_limit(maximum,queues,); r.generation%=1;
+   sī (stp_rx_min(maximum,STP_MAX_UNIT_BYTES,)+STP_MIN_SYMBOL_BYTES-1)/STP_MIN_SYMBOL_BYTES>256 { r.worker_limit%=8; } #refer 1;
+}
+// Transfer a completed allocation without freeing it. Logical receive charges
+// leave the protocol exactly at the old event_commit boundary; the memory owner
+// continues to charge its backed pages until the application frees the message.
+#vulgā prōcēdūra stp_receive_detach(@Stp_Receiver r; -> @n8;)
+{
+   sī r.arena.memory%==0 { #refer 0; } @n8 data=r.completed%; r.completed%=0;
+   stp_rx_release_charge(r,r.completed_charge%,); r.completed_charge%=0; #refer data;
+}
+// Owner-serialized admission policy only. Resource/worker ceilings remain based
+// on immutable max_message, so a later raise never needs a larger hard profile.
+#vulgā prōcēdūra stp_receiver_set_receive_maximum(@Stp_Receiver r; n64 bytes; -> n1;)
+{ sī bytes==0 || bytes>r.max_message% { #refer 0; } r.receive_maximum%=bytes; #refer 1; }
+// May lower the default derived cap; values above the profile-derived cap are refused.
+#vulgā prōcēdūra stp_receiver_set_limit(@Stp_Receiver r; n64 bytes; -> n1;)
+{ sī bytes < r.used% || bytes > stp_receive_memory_limit(r.max_message%, r.queue_count%,) || (r.process% != 0 && bytes > r.process%.limit%) { #refer 0; } r.limit% = bytes; #refer 1; }
+#vulgā prōcēdūra stp_rx_slot(@Stp_Receiver r; n64 index; -> @Stp_Rx_Slot;)
+{ #refer (@Stp_Rx_Slot)((@n8)r.slots% + (@n8)(index * quot_octētī(Stp_Rx_Slot))); }
+// Called once on an actual outage-to-resumed transition. Worker recovery gets
+// one grace anchor until another symbol is admitted; repeated outages do not
+// refresh it. Inline/source-only decoders and plain/root ledgers are unchanged.
+#vulgā prōcēdūra stp_receive_resume_outage(@Stp_Receiver r; n64 now_ns;)
+{
+   dum n64 i = 0; i < r.count% {
+      @Stp_Rx_Slot s = stp_rx_slot(r, i,);
+      sī s.worker% && s.has_recovery_resume% == 0 { s.recovery_resume_ns% = now_ns; s.has_recovery_resume% = 1; }
+      i += 1;
+   }
+}
+#vulgā prōcēdūra stp_rx_find(@Stp_Receiver r; n64 id; -> @Stp_Rx_Slot;)
+{
+   n64 low = 0; n64 high = r.count%;
+   dum low < high {
+      n64 mid = low + (high - low) / 2; @Stp_Rx_Slot s = stp_rx_slot(r, r.order[mid]%,);
+      sī s.id% == id { #refer s; } sī s.id% < id { low = mid + 1; } aliter sī 1 { high = mid; }
+   }
+   #refer 0;
+}
+// Identity shells, ledger extents and pending constructors are NOT admission.
+// Keep the snapshot through payload cleanup/done replay; slot reuse zeroes it.
+prōcēdūra stp_rx_admission_maximum(@Stp_Receiver r; @Stp_Rx_Slot s; -> n64;)
+{ sī s!=0 && s.admitted_maximum%!=0 { #refer s.admitted_maximum%; } #refer r.receive_maximum%; }
+prōcēdūra stp_rx_accept(@Stp_Receiver r; @Stp_Rx_Slot s;)
+{
+   sī s.admitted_maximum%!=0 { #refer; }
+   @Stp_Rx_Slot root=0; sī s.role%==3 && s.segment_total%!=0 { root=stp_rx_find(r,s.root%,); }
+   s.admitted_maximum%=stp_rx_admission_maximum(r,root,);
+   sī root!=0 && root.admitted_maximum%==0 { root.admitted_maximum%=s.admitted_maximum%; }
+}
+#vulgā prōcēdūra stp_rx_stale(@Stp_Receiver r; n64 id; -> n1;)
+{ #refer id < r.floor% && stp_rx_find(r, id,) == 0; }
+#vulgā prōcēdūra stp_rx_admit(@Stp_Receiver r; n64 id; n64 now; n64 grace; -> @Stp_Rx_Slot;)
+{
+   sī id == 0xffff_ffff_ffff_ffff { #refer 0; }
+   @Stp_Rx_Slot old = stp_rx_find(r, id,); sī old != 0 { #refer old; }
+   sī id < r.floor% { #refer 0; }
+   n64 capacity=r.slot_capacity%; sī capacity==0 { capacity=1024; }
+   @Stp_Rx_Slot chosen = 0; n1 replacing = r.count% == capacity;
+   sī r.count% < capacity { chosen = stp_rx_slot(r, r.count%,); r.count% += 1; }
+   aliter sī 1 {
+      dum n64 i = 0; i < r.count% {
+         @Stp_Rx_Slot s = stp_rx_slot(r, i,);
+         sī s.id% < id && (s.done% || s.charge% == 0) {
+            sī chosen == 0 { chosen = s; }
+            aliter sī s.id% < chosen.id% { chosen = s; }
+         }
+         i += 1;
+      }
+      sī chosen == 0 {
+         dum n64 i = 0; i < r.count% {
+            @Stp_Rx_Slot s = stp_rx_slot(r, i,);
+            // v7 (Rust 87a5023 stp.rs:627-680 admit_at): any slot idle for more than
+            // grace, segmented roots and units included; the sender re-sends nothing.
+            sī s.id% < id && stp_rx_age(now, stp_rx_last_active(s,),) > grace {
+               sī chosen == 0 { chosen = s; }
+               aliter sī stp_rx_last_active(s,) < stp_rx_last_active(chosen,) || (stp_rx_last_active(s,) == stp_rx_last_active(chosen,) && s.id% < chosen.id%) { chosen = s; }
+            }
+            i += 1;
+         }
+      }
+      sī chosen == 0 { #refer 0; }
+      r.floor% = stp_rx_max(r.floor%, chosen.id% + 1,); stp_rx_clear_payload(r, chosen,);
+   }
+   memoriam_statue([]n8.{.i=(@n8)chosen;.m=quot_octētī(Stp_Rx_Slot);},0,); chosen.id% = id; chosen.generation% = r.generation%;
+   r.generation% += 1;
+   n64 index = (n64)((@n8)chosen - (@n8)r.slots%) / quot_octētī(Stp_Rx_Slot);
+   sī replacing {
+      n64 at = 0; dum at < r.count% && r.order[at]% != index { at += 1; }
+      dum at + 1 < r.count% { r.order[at]% = r.order[at + 1]%; at += 1; }
+   }
+   n64 at = r.count% - 1;
+   dum at > 0 && stp_rx_slot(r, r.order[at - 1]%,).id% > id { r.order[at]% = r.order[at - 1]%; at -= 1; }
+   r.order[at]% = index; #refer chosen;
+}
+#vulgā prōcēdūra stp_rx_emit(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Receive_Result out; n64 len;)
+{
+   r.telemetry.rx_messages_completed% += 1;
+   r.completed% = s.buf%; r.completed_charge% = s.charge%; s.buf% = 0; s.charge% = 0;
+   out.data% = r.completed%; out.len% = len; out.id% = s.id%; out.flags% = STP_RX_COMPLETE;
+   stp_rx_clear_payload(r, s,); s.done% = 1;
+}
+// The non-incremental plain path keeps a sorted range array; every insert scans and
+// shifts it. Memory is charged per range, but a hostile peer sending tiny disjoint
+// fragments of one 2 MiB message could grow it to ~1M ranges and make each later
+// fragment cost megabytes of work. Legitimate fragments are hundreds of bytes, so a
+// fragment that would open a range past this cap is withheld like a memory refusal
+// (Rust stp.rs MAX_PLAIN_RANGES, C core rx.h RX_IV_MAX).
+#vulgā prius STP_RX_PLAIN_RANGES_MAX = 8192;
+#vulgā prōcēdūra stp_rx_plain_room(@Stp_Rx_Slot s; n64 offset; n64 end; -> n1;)
+{
+   sī s.done% || end == offset || s.range_count% < STP_RX_PLAIN_RANGES_MAX { #refer 1; }
+   n64 low = 0; n64 high = s.range_count%;
+   dum low < high { n64 mid = low + (high - low) / 2; sī (n64)stp_rx_range(s, mid,).end% < offset { low = mid + 1; } aliter sī 1 { high = mid; } }
+   #refer low < s.range_count% && (n64)stp_rx_range(s, low,).start% <= end;
+}
+#vulgā prōcēdūra stp_rx_plain_admit(@Stp_Receiver r; @Stp_Rx_Slot s; n64 end; -> n1;)
+{
+   sī s.done% { #refer 1; } sī end > STP_MAX_UNIT_BYTES { #refer 0; }
+   n64 cap = stp_rx_max(end, s.capacity%,); n64 ranges = s.range_capacity%;
+   sī s.range_count% == ranges { ranges = stp_rx_max(4, ranges * 2,); }
+   n64 old_charge = s.charge%; sī stp_rx_charge(r, s, cap + ranges * 8 + 256,) == 0 { #refer 0; }
+   sī cap > s.capacity% {
+      @n8 buf = stp_rx_resize(r.arena, s.buf%, s.initialized%, cap,);
+      sī buf == 0 { stp_rx_shrink(r, s, old_charge,); #refer 0; } s.buf% = buf; s.capacity% = cap;
+   }
+   sī ranges > s.range_capacity% {
+      @n8 p = stp_rx_resize(r.arena, (@n8)s.ranges%, s.range_count% * 8, ranges * 8,);
+      sī p == 0 { #refer 0; } s.ranges% = (@Stp_Rx_Range)p; s.range_capacity% = ranges;
+   }
+   #refer 1;
+}
+// Incremental plain messages use a presence bitmap, NOT a growing sorted-range
+// array: one immutable virtual extent, page backing, and <=packet-length compare/
+// mark work. Sparse out-of-order FIN never zeroes an entire multi-MiB gap.
+prōcēdūra plain_async(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; -> n64;)
+{
+   n64 end=f.offset%+f.data_len%; sī s.done% { #refer 1; }
+   sī end>STP_MAX_UNIT_BYTES { #refer 4; }
+   sī s.has_total% && (end>s.total% || (f.kind%==3 && end!=s.total%)) { #refer 0; }
+   sī f.kind%==3 && s.has_total%==0 && end<s.initialized% { #refer 0; }
+   @Stp_Memory m=(@Stp_Memory)r.arena.memory%; n64 cap=stp_rx_max(end,s.initialized%,); n64 bits=(cap+7)/8;
+   sī stp_rx_charge(r,s,cap+bits+256,)==0 { #refer 4; }
+   sī s.buf%==0 { s.buf%=stp_memory_reserve(m,STP_MAX_UNIT_BYTES,); }
+   sī s.ranges%==0 { s.ranges%=(@Stp_Rx_Range)stp_memory_reserve(m,STP_MAX_UNIT_BYTES/8,); }
+   sī s.buf%==0 || s.ranges%==0 { #refer 4; }
+   sī cap>s.capacity% {
+      n64 next=stp_rx_min(s.capacity%+m.page%,(cap+m.page%-1) & (0-m.page%),);
+      sī stp_memory_back(m,s.buf%,next,)==0 { #refer 4; } s.capacity%=next; #refer 3;
+   }
+   sī bits>s.range_capacity% {
+      n64 next=stp_rx_min(s.range_capacity%+m.page%,(bits+m.page%-1) & (0-m.page%),);
+      sī stp_memory_back(m,(@n8)s.ranges%,next,)==0 { #refer 4; } s.range_capacity%=next; #refer 3;
+   }
+   sī s.plain_zero%<s.range_capacity% {
+      n64 n=stp_rx_min(4096,s.range_capacity%-s.plain_zero%,); memoriam_statue([]n8.{.i=(@n8)s.ranges%+(@n8)s.plain_zero%;.m=n;},0,); s.plain_zero%+=n; #refer 3;
+   }
+   @n8 present=(@n8)s.ranges%;
+   dum n64 i=0; i<f.data_len% {
+      n64 at=f.offset%+i; n8 mask=(n8)((n64)1<<(at & 7));
+      sī ((present+(@n8)(at/8))% & mask) && (s.buf%+(@n8)at)%!=(f.data%+(@n8)i)% { #refer 0; } i+=1;
+   }
+   dum n64 i=0; i<f.data_len% {
+      n64 at=f.offset%+i; n8 mask=(n8)((n64)1<<(at & 7)); @n8 mark=present+(@n8)(at/8);
+      sī (mark% & mask)==0 { mark%|=mask; s.range_count%+=1; } i+=1;
+   }
+   stp_copy(s.buf%+(@n8)f.offset%,f.data%,f.data_len%,); s.initialized%=cap; stp_rx_accept(r,s,);
+   sī f.kind%==3 { s.has_total%=1; s.total%=end; }
+   sī s.has_total% && s.range_count%==s.total% { #refer 2; } #refer 1;
+}
+#vulgā prōcēdūra stp_rx_range(@Stp_Rx_Slot s; n64 i; -> @Stp_Rx_Range;)
+{ #refer (@Stp_Rx_Range)((@n8)s.ranges% + (@n8)(i * 8)); }
+// 0 conflict; 1 inserted; 2 completed. Equal overlapping bytes are accepted.
+#vulgā prōcēdūra stp_rx_plain_insert(@Stp_Rx_Slot s; n64 offset; @n8 data; n64 len; n1 fin; -> n64;)
+{
+   sī s.done% { #refer 1; } n64 end = offset + len;
+   sī fin {
+      sī s.has_total% && s.total% != end { #refer 0; }
+      sī s.has_total% == 0 {
+         sī s.range_count% && (n64)stp_rx_range(s, s.range_count% - 1,).end% > end { #refer 0; }
+         s.total% = end; s.has_total% = 1;
+         sī end > s.initialized% { memoriam_statue([]n8.{.i=s.buf% + (@n8)s.initialized%;.m=end - s.initialized%;},0,); s.initialized% = end; }
+      }
+   }
+   sī len == 0 {
+      sī s.has_total% && offset > s.total% { #refer 0; }
+      sī s.has_total% && (s.total% == 0 || (s.range_count% == 1 && stp_rx_range(s, 0,).start% == 0 && (n64)stp_rx_range(s, 0,).end% == s.total%)) { #refer 2; }
+      #refer 1;
+   }
+   sī s.has_total% && (offset >= s.total% || end > s.total%) { #refer 0; }
+   sī end > s.initialized% { memoriam_statue([]n8.{.i=s.buf% + (@n8)s.initialized%;.m=end - s.initialized%;},0,); s.initialized% = end; }
+   n64 first = 0; dum first < s.range_count% && (n64)stp_rx_range(s, first,).end% < offset { first += 1; }
+   n64 last = first; dum last < s.range_count% && (n64)stp_rx_range(s, last,).start% <= end { last += 1; }
+   dum n64 i = first; i < last {
+      @Stp_Rx_Range v = stp_rx_range(s, i,); n64 a = stp_rx_max(offset, v.start%,); n64 b = stp_rx_min(end, v.end%,);
+      sī a < b && stp_equal(s.buf% + (@n8)a, data + (@n8)(a - offset), b - a,) == 0 { #refer 0; } i += 1;
+   }
+   stp_copy(s.buf% + (@n8)offset, data, len,);
+   n64 a = offset; n64 b = end;
+   sī first < last { a = stp_rx_min(a, stp_rx_range(s, first,).start%,); b = stp_rx_max(b, stp_rx_range(s, last - 1,).end%,); }
+   sī first == last {
+      dum n64 i = s.range_count%; i > first { stp_rx_range(s, i,)% = stp_rx_range(s, i - 1, )%; i -= 1; }
+   }
+   aliter sī 1 {
+      dum n64 i = last; i < s.range_count% { stp_rx_range(s, first + 1 + i - last,)% = stp_rx_range(s, i, )%; i += 1; }
+   }
+   stp_rx_range(s, first,).start% = (n32)a; stp_rx_range(s, first,).end% = (n32)b;
+   s.range_count% = s.range_count% - (last - first) + 1;
+   sī s.has_total% && s.range_count% == 1 && a == 0 && b == s.total% { #refer 2; } #refer 1;
+}
+#vulgā prōcēdūra stp_rx_extent(@Stp_Rx_Slot s; n64 i; -> @Stp_Rx_Extent;)
+{ #refer (@Stp_Rx_Extent)((@n8)s.extents% + (@n8)(i * quot_octētī(Stp_Rx_Extent))); }
+#vulgā prōcēdūra stp_rx_extent_lower(@Stp_Rx_Slot s; n64 offset; -> n64;)
+{
+   n64 low = 0; n64 high = s.extent_count%;
+   dum low < high { n64 mid = low + (high - low) / 2; sī stp_rx_extent(s, mid,).offset% < offset { low = mid + 1; } aliter sī 1 { high = mid; } }
+   #refer low;
+}
+#vulgā prōcēdūra stp_rx_root_charge(@Stp_Rx_Slot s; n64 cap; n64 extra; -> n64;)
+{ #refer 256 + cap * 40 + s.capacity% + s.part_bytes% + extra; }
+// Charges before binding; an equal extent permits a restart with a fresh unit ID.
+#vulgā prōcēdūra stp_rx_root_admit(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -> n1;)
+{
+   sī s.root_retiring% { #refer 0; }
+   sī s.done% || (s.has_total% && s.initialized%==s.total%) { #refer 1; }
+   sī f.total% > r.limit% { #refer 0; }
+   n64 i = stp_rx_extent_lower(s, f.unit_offset%,);
+   sī i < s.extent_count% && stp_rx_extent(s, i,).offset% == f.unit_offset% && stp_rx_extent(s, i,).len% == f.unit_len% { s.last_ns% = now; #refer 1; }
+   sī i < s.extent_count% && stp_rx_extent(s, i,).offset% < f.unit_offset% + f.unit_len% { #refer 0; }
+   sī i > 0 && stp_rx_extent(s, i - 1,).offset% + stp_rx_extent(s, i - 1,).len% > f.unit_offset% { #refer 0; }
+   n64 cap = s.extent_capacity%; sī cap == s.extent_count% { cap = stp_rx_max(4, cap * 2,); }
+   n64 old_charge = s.charge%; sī stp_rx_charge(r, s, stp_rx_root_charge(s, cap, 0,),) == 0 { #refer 0; }
+   sī cap > s.extent_capacity% {
+      @n8 p = stp_rx_resize(r.arena, (@n8)s.extents%, s.extent_count% * quot_octētī(Stp_Rx_Extent), cap * quot_octētī(Stp_Rx_Extent),);
+      sī p == 0 { stp_rx_shrink(r, s, old_charge,); #refer 0; }
+      s.extents% = (@Stp_Rx_Extent)p; s.extent_capacity% = cap;
+   }
+   dum n64 j = s.extent_count%; j > i { stp_rx_extent(s, j,)% = stp_rx_extent(s, j - 1, )%; j -= 1; }
+   @Stp_Rx_Extent e = stp_rx_extent(s, i,); e.offset% = f.unit_offset%; e.len% = f.unit_len%; e.data% = 0; e.capacity% = 0;
+   s.extent_count% += 1; s.has_total% = 1; s.total% = f.total%; s.last_ns% = now; #refer 1;
+}
+// Parts remain owned if growing the prefix is refused. Maintenance visits roots
+// fairly via its cursor; refusal defers only that root, not other slots.
+// One4KiB copy/backing quantum. Logical geometric charge stays oracle-compatible;
+// physical backing follows only received bytes, never the entire geometric cap.
+prōcēdūra stp_rx_root_flush_quantum(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Receive_Result out; n64 now; -> n1;)
+{
+   sī s.done% || s.has_total%==0 { #refer 0; }
+   n64 i=stp_rx_extent_lower(s,s.initialized%,);
+   sī i<s.extent_count% {
+      @Stp_Rx_Extent e=stp_rx_extent(s,i,);
+      sī e.offset%==s.initialized% && e.data%!=0 {
+         r.copy_pending%=s;
+         @Stp_Memory m=(@Stp_Memory)r.arena.memory%;
+         sī s.buf%==0 { s.buf%=stp_memory_reserve(m,s.total%,); } sī s.buf%==0 { #refer 0; }
+         n64 end=s.initialized%+e.len%;
+         sī end>s.capacity% {
+            n64 old=s.charge%; n64 cap=stp_rx_min(stp_rx_max(s.capacity%*2,end,),s.total%,);
+            n64 metadata=256+s.extent_capacity%*40+s.part_bytes%;
+            sī s.initialized%==0 { cap=e.capacity%; metadata-=e.capacity%; }
+            sī stp_rx_charge(r,s,metadata+cap,)==0 { cap=end; sī stp_rx_charge(r,s,metadata+cap,)==0 { #refer 0; } }
+            s.capacity%=cap;
+         }
+         r.copy_pending%=s;
+         sī s.root_copy%<e.len% {
+            n64 bytes=stp_rx_min(4096,e.len%-s.root_copy%,);
+            sī stp_memory_back(m,s.buf%,s.initialized%+s.root_copy%+bytes,)==0 { #refer 0; }
+            stp_copy(s.buf%+(@n8)(s.initialized%+s.root_copy%),e.data%+(@n8)s.root_copy%,bytes,); s.root_copy%+=bytes; stp_rx_root_progress(r,s,now,); #refer 0;
+         }
+         // The full source can be large: give it back one grain per quantum,
+         // only after every source byte has been copied. Retain its charge.
+         sī stp_rx_root_release_step(r,s,e.data%,now,)==0 { #refer 0; }
+         s.root_copy%=0; s.initialized%=end; s.part_bytes%-=e.capacity%; e.data%=0; e.capacity%=0;
+         stp_rx_shrink(r,s,stp_rx_root_charge(s,s.extent_capacity%,0,),); #refer 0;
+      } nisī { r.copy_pending%=0; #refer 0; }
+   }
+   sī s.initialized%!=s.total% { r.copy_pending%=0; #refer 0; }
+   // No later retry may inspect the ledger after its first page is gone.
+   s.extent_count%=0;
+   sī stp_rx_root_release_step(r,s,(@n8)s.extents%,now,)==0 { r.copy_pending%=s; #refer 0; }
+   r.copy_pending%=0; s.extents%=0; s.extent_count%=0; s.extent_capacity%=0;
+   stp_rx_shrink(r,s,s.capacity%+256,); stp_rx_emit(r,s,out,s.total%,); #refer 1;
+}
+// A cached deadline survives cursor wrap and the single copy_pending hint being
+// replaced by another root. It is rebuilt during each fair sweep; stale hints
+// cause at most one extra sweep, never an unbounded scan in the deadline path.
+// MAX is disarmed: never turn clock saturation into a runnable retry loop.
+prōcēdūra stp_rx_retry_deadline(n64 now; -> n64;)
+{ sī now>=0xffff_ffff_ffff_fffe { #refer 0xffff_ffff_ffff_ffff; } #refer now+stp_rx_min(1000000,0xffff_ffff_ffff_fffe-now,); }
+prōcēdūra stp_rx_root_schedule(@Stp_Receiver r; @Stp_Rx_Slot s; n64 now;)
+{
+   n64 due=s.root_retry_ns%; sī due==0 { due=stp_rx_max(1,now,); }
+   sī r.root_work_ns%==0 || due<r.root_work_ns% { r.root_work_ns%=due; }
+}
+// The receiver holds nothing a maintenance sweep could act on: no charged
+// bytes (so no slot with payload, root flush or idle retirement), no completed
+// lease, whole, codec job, copy retry or sweep in progress.
+#vulgā prōcēdūra stp_receive_quiet(@Stp_Receiver r; -> n1;)
+{ #refer r.used%==0 && r.completed%==0 && r.completed_charge%==0 && r.whole_head%==0 && r.maintenance_cursor%==0 && r.root_work_ns%==0 && r.copy_pending%==0 && r.job_slot%==0; }
+#vulgā prōcēdūra stp_receive_work_deadline(@Stp_Receiver r; n64 now; -> n64;)
+{
+   sī now>=0xffff_ffff_ffff_fffe { #refer 0xffff_ffff_ffff_ffff; }
+   sī r.maintenance_cursor% { #refer now; }
+   n64 due=0xffff_ffff_ffff_ffff; sī r.root_work_ns% { due=r.root_work_ns%; }
+   sī r.copy_pending%!=0 {
+      n64 copy=r.copy_pending%.root_retry_ns%; sī copy==0 { copy=now; } due=stp_rx_min(due,copy,);
+   } #refer due;
+}
+#vulgā prōcēdūra stp_receive_work_ready(@Stp_Receiver r; n64 now; -> n1;)
+{ #refer now<0xffff_ffff_ffff_fffe && stp_receive_work_deadline(r,now,)<=now; }
+prōcēdūra stp_rx_root_flush_step(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Receive_Result out; n64 now; -> n1;)
+{
+   sī s.root_retry_ns%>now || now>=0xffff_ffff_ffff_fffe { stp_rx_root_schedule(r,s,now,); #refer 0; }
+   // Progress resets this delay. Backing/charge/drop refusal retains ownership
+   // and retries no sooner than 1ms, including after a complete sweep wraps.
+   s.root_retry_ns%=stp_rx_retry_deadline(now,);
+   n1 done=stp_rx_root_flush_quantum(r,s,out,now,);
+   sī r.copy_pending%==s { stp_rx_root_schedule(r,s,now,); }
+   nisī { s.root_retry_ns%=0; } #refer done;
+}
+#vulgā prōcēdūra stp_rx_root_flush(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Receive_Result out; -> n1;)
+{
+   sī r.incremental% && r.arena.memory%!=0 { #refer stp_rx_root_flush_step(r,s,out,stp_rx_last_active(s,),); }
+   sī s.done% || s.has_total% == 0 { #refer 0; }
+   n64 i = stp_rx_extent_lower(s, s.initialized%,);
+   dum i < s.extent_count% && stp_rx_extent(s, i,).offset% == s.initialized% && stp_rx_extent(s, i,).data% != 0 {
+      @Stp_Rx_Extent e = stp_rx_extent(s, i,);
+      sī s.initialized% == 0 {
+         sī r.arena.memory%!=0 {
+            // Reserve once, back only the logical prefix; every later resize
+            // grows this same address. No doubling relocation remains.
+            @Stp_Memory memory=(@Stp_Memory)r.arena.memory%;
+            sī s.buf%==0 { s.buf%=stp_memory_reserve(memory,s.total%,); }
+            sī s.buf%==0 || stp_memory_back(memory,s.buf%,e.capacity%,)==0 { #refer 0; }
+            stp_copy(s.buf%,e.data%,e.len%,); stp_rx_free(r.arena,e.data%,);
+         } nisī { s.buf% = e.data%; }
+         s.capacity% = e.capacity%; s.initialized% = e.len%;
+         s.part_bytes% -= e.capacity%; e.data% = 0; e.capacity% = 0;
+      }
+      aliter sī 1 {
+         n64 end = s.initialized% + e.len%;
+         sī end > s.capacity% {
+            n64 geometric = stp_rx_min(stp_rx_max(s.capacity% * 2, end,), s.total%,);
+            n64 metadata = 256 + s.extent_capacity% * 40 + s.part_bytes%; n64 old_charge = s.charge%;
+            n64 cap = geometric;
+            sī stp_rx_charge(r, s, metadata + cap,) == 0 { cap = end; sī stp_rx_charge(r, s, metadata + cap,) == 0 { #refer 0; } }
+            @n8 p = stp_rx_resize(r.arena, s.buf%, s.initialized%, cap,);
+            sī p == 0 { stp_rx_shrink(r, s, old_charge,); #refer 0; }
+            s.buf% = p; s.capacity% = cap;
+         }
+         stp_copy(s.buf% + (@n8)s.initialized%, e.data%, e.len%,); s.initialized% = end;
+         stp_rx_free(r.arena, e.data%,); s.part_bytes% -= e.capacity%; e.data% = 0; e.capacity% = 0;
+      }
+      stp_rx_shrink(r, s, stp_rx_root_charge(s, s.extent_capacity%, 0,),); i += 1;
+   }
+   sī s.initialized% != s.total% { #refer 0; }
+   n64 len = s.total%;
+   stp_rx_free(r.arena, (@n8)s.extents%,); s.extents% = 0; s.extent_count% = 0; s.extent_capacity% = 0;
+   stp_rx_shrink(r, s, s.capacity% + 256,); stp_rx_emit(r, s, out, len,); #refer 1;
+}
+#vulgā prōcēdūra stp_rx_root_finish(@Stp_Receiver r; @Stp_Rx_Slot root; @Stp_Rx_Slot unit; @Stp_Receive_Result out; -> n1;)
+{
+   n64 i = stp_rx_extent_lower(root, unit.offset%,);
+   sī root.done% || i >= root.extent_count% || unit.offset% < root.initialized% { stp_rx_clear_payload(r, unit,); unit.done% = 1; #refer 0; }
+   @Stp_Rx_Extent e = stp_rx_extent(root, i,);
+   sī e.offset% != unit.offset% || e.len% != unit.unit_len% || e.data% != 0 { stp_rx_clear_payload(r, unit,); unit.done% = 1; #refer 0; }
+   // Transfer the unit allocation and its charge without a second unit copy.
+   e.data% = unit.buf%; e.capacity% = unit.capacity%; root.part_bytes% += unit.capacity%;
+   unit.buf% = 0; root.charge% += unit.capacity%; unit.charge% -= unit.capacity%;
+   sī r.incremental% && r.arena.memory%!=0 { stp_rx_root_progress(r,root,stp_rx_last_active(unit,),); }
+   stp_rx_clear_payload(r, unit,); unit.done% = 1;
+   #refer stp_rx_root_flush(r, root, out,);
+}
+// Codec storage has the same hard per-codec limit as fec.rs. A pessimistic
+// workspace_bound is not a license to exceed that cap. OOM erases decoding.
+#vulgā prōcēdūra stp_rx_native_init(@Stp_Receiver r; @Stp_Rx_Slot s; -> n1;)
+{
+   n64 k = (s.unit_len% + s.width% - 1) / s.width%;
+   n64 bytes = s.unit_len% * 2 + k * STP_RX_DECODER_BLOCK_BYTES + 1048576;
+   // Original assembly already owns the structure plus its bitmap tail.
+   sī s.codec%==0 { s.codec% = (@Stp_Wh_Codec)stp_rx_alloc(r.arena, quot_octētī(Stp_Wh_Codec),); }
+   sī s.codec_mem%==0 { s.codec_mem% = stp_rx_alloc(r.arena, bytes,); }
+   sī s.codec% == 0 || s.codec_mem% == 0 { #refer 0; }
+   #refer stp_wh_create(s.codec%, 2, s.unit_len%, s.width%, s.codec_mem%, bytes,) == STP_WH_SUCCESS;
+}
+// The validated wire dimension is at most STP_MAX_SOURCE_BLOCKS (18079): exactly ceil(k/8) bitmap
+// bytes fit beside the codec structure in the existing 4096-byte charge allowance.
+// No separate bitmap extent, payload capacity increase, or workspace borrowing.
+prōcēdūra fec_original_storage(@Stp_Rx_Slot s; -> n64;)
+{
+   n64 k=(s.unit_len%+s.width%-1)/s.width%; n64 bytes=quot_octētī(Stp_Wh_Codec)+(k+7)/8;
+   sī k<=256 || k>STP_MAX_SOURCE_BLOCKS || bytes>4096 { #refer 0; } #refer bytes;
+}
+prōcēdūra fec_original_zero(@Stp_Rx_Slot s;)
+{
+   n64 k=(s.unit_len%+s.width%-1)/s.width%;
+   memoriam_statue([]n8.{.i=(@n8)s.codec%+(@n8)quot_octētī(Stp_Wh_Codec);.m=(k+7)/8;},0,);
+}
+#vulgā prōcēdūra stp_rx_source_has(@Stp_Rx_Slot s; n64 id; -> n1;)
+{
+   n64 k=(s.unit_len%+s.width%-1)/s.width%; sī id>=k { #refer 0; }
+   sī s.fec_state%==4 {
+      sī s.codec%==0 { #refer 0; } // Pending phase9 has no backed bitmap yet.
+      @n8 bitmap=(@n8)s.codec%+(@n8)quot_octētī(Stp_Wh_Codec);
+      #refer ((bitmap+(@n8)(id/8))% & ((n8)1 << (id & 7)))!=0;
+   }
+   sī id>=256 { #refer 0; }
+   #refer (s.seen[id / 64]% & ((n64)1 << (id & 63))) != 0;
+}
+// State4 holds the full original worker lease and an arbitrary original bitmap.
+// Return3 ONLY for repair: no bytes from that packet have been consumed.
+prōcēdūra fec_prefix(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -> n64;)
+{
+   n64 k=(s.unit_len%+s.width%-1)/s.width%;
+   sī f.block_id%>=k { r.prefix_fallbacks%+=1; #refer 3; }
+   stp_rx_fec_ingress(s,stp_rx_clock(r,now,),);
+   sī stp_rx_source_has(s,f.block_id%,) { #refer 0; }
+   stp_copy(s.buf%+(@n8)(f.block_id%*s.width%),f.data%,f.data_len%,); stp_rx_accept(r,s,);
+   @n8 bit=(@n8)s.codec%+(@n8)quot_octētī(Stp_Wh_Codec)+(@n8)(f.block_id%/8);
+   bit% |= (n8)1 << (f.block_id% & 7);
+   s.remaining%-=1; r.prefix_blocks%+=1; r.prefix_bytes%+=f.data_len%;
+   sī s.remaining%==0 { r.prefix_completed%+=1; #refer 1; } #refer 0;
+}
+// 0 waiting/ignored, 1 complete, 2 resource refused, 4 terminal segmented failure.
+// Decoder jobs are
+// driven synchronously by the caller, never by hidden OS threads or callbacks.
+// One decoder operation at a time per receiver. The physical packet remains
+// leased in the bounded RX path until terminal; saved originals are replayed ONCE.
+prōcēdūra fec_async_done(@Stp_Receiver r; n64 result; -> n64;)
+{ r.job_slot%=0; r.job_phase%=0; #refer result; }
+prōcēdūra fec_async_fail(@Stp_Receiver r; @Stp_Rx_Slot s; -> n64;)
+{
+   sī s.segment_total%!=0 {
+      // A failed native decode/recovery may already own ACKed equations. Only
+      // retiring the association makes losing those equations terminal.
+      sī r.job_phase%>=5 && r.job_phase%<=8 { #refer fec_async_done(r,4,); }
+      sī r.job_upgrade% {
+         // Preserve source bytes/bitmap, partially backed codec storage AND its
+         // charge. No callback/free is needed to roll back a refused upgrade.
+         s.fec_state%=1; sī r.job_upgrade%==2 { s.fec_state%=4; }
+         s.root_retry_ns%=stp_rx_retry_deadline(stp_rx_clock(r,r.job_now%,),);
+         r.telemetry.fec_ingress_dropped_blocks%+=1; #refer fec_async_done(r,2,);
+      }
+      // Initial construction has not accepted any symbol yet.
+      stp_rx_clear_payload(r,s,); s.root_retry_ns%=stp_rx_retry_deadline(stp_rx_clock(r,r.job_now%,),);
+      r.telemetry.fec_ingress_dropped_blocks%+=1; #refer fec_async_done(r,2,);
+   }
+   sī r.job_upgrade%==1 {
+      stp_rx_free(r.arena,(@n8)s.codec%,); stp_rx_free(r.arena,s.codec_mem%,); s.codec%=0; s.codec_mem%=0;
+      s.native_failed%=1; s.fec_state%=1; stp_rx_shrink(r,s,r.job_old_charge%,); r.telemetry.fec_ingress_dropped_blocks%+=1; #refer fec_async_done(r,2,);
+   }
+   n1 worker=(n1)s.worker%; stp_rx_clear_payload(r,s,);
+   sī worker { r.telemetry.fec_ingress_dropped_blocks%+=1; #refer fec_async_done(r,2,); }
+   s.done%=1; #refer fec_async_done(r,0,);
+}
+prōcēdūra fec_async_decode(@Stp_Receiver r; @Stp_Rx_Slot s;)
+{
+   @Stp_Frame f=r.job_frame;
+   r.job_phase%=6; stp_rx_fec_ingress(s,stp_rx_clock(r,r.job_now%,),);
+   stp_wh_decode_begin((@Stp_Wh_Work)r.codec_work%,s.codec%,f.block_id%,f.data%,f.data_len%,);
+}
+prōcēdūra fec_async_replay(@Stp_Receiver r; @Stp_Rx_Slot s;)
+{
+   n64 k=(s.unit_len%+s.width%-1)/s.width%;
+   // One bitmap inspection per quantum, including absent/noncontiguous originals.
+   sī r.job_cursor%==k { fec_async_decode(r,s,); #refer; }
+   n64 id=r.job_cursor%; r.job_cursor%+=1;
+   sī stp_rx_source_has(s,id,) {
+      n64 len=stp_rx_min(s.width%,s.unit_len%-id*s.width%,);
+      sī r.job_upgrade%==2 { r.prefix_replayed%+=1; }
+      r.job_phase%=5; stp_wh_decode_begin((@Stp_Wh_Work)r.codec_work%,s.codec%,id,s.buf%+(@n8)(id*s.width%),len,);
+   }
+}
+prōcēdūra fec_async_step(@Stp_Receiver r; @Stp_Rx_Slot s; -> n64;)
+{
+   @Stp_Memory m=(@Stp_Memory)r.arena.memory%; @Stp_Wh_Work work=(@Stp_Wh_Work)r.codec_work%;
+   sī r.job_phase%==9 {
+      // The codec structure and bitmap share one grain (at most 4096 bytes).
+      // Publish the pointer only AFTER backing, so refusal cleanup cannot clear
+      // an unbacked structure. No output grain is backed in this visit.
+      n64 bytes=fec_original_storage(s,); sī bytes==0 || bytes>m.page% { #refer fec_async_fail(r,s,); }
+      @n8 storage=stp_memory_reserve(m,bytes,); sī storage==0 { #refer fec_async_fail(r,s,); }
+      sī stp_memory_back(m,storage,bytes,)==0 { stp_memory_free(m,storage,); #refer fec_async_fail(r,s,); }
+      s.codec%=(@Stp_Wh_Codec)storage; fec_original_zero(s,); r.job_phase%=1; #refer 3;
+   }
+   sī r.job_phase%==1 {
+      @Stp_Memory_Extent e=stp_memory_find(m,s.buf%,); n64 target=stp_rx_min(e.backed%+m.page%,s.unit_len%,);
+      sī stp_memory_back(m,s.buf%,target,)==0 { #refer fec_async_fail(r,s,); }
+      sī target<s.unit_len% { #refer 3; }
+      sī s.fec_state%==4 { #refer fec_async_done(r,fec_prefix(r,s,r.job_frame,r.job_now%,),); }
+      sī s.fec_state%==1 {
+         @Stp_Frame f=r.job_frame; n64 start=f.block_id%*s.width%;
+         stp_copy(s.buf%+(@n8)start,f.data%,f.data_len%,); stp_rx_accept(r,s,); s.seen[f.block_id%/64]%|=(n64)1<<(f.block_id% & 63); s.remaining%-=1; s.last_ns%=stp_rx_clock(r,r.job_now%,);
+         n64 result=0; sī s.remaining%==0 { result=1; } #refer fec_async_done(r,result,);
+      }
+      r.job_phase%=2; #refer 3;
+   }
+   sī r.job_phase%==2 {
+      sī s.codec%==0 {
+         @n8 storage=stp_memory_reserve(m,quot_octētī(Stp_Wh_Codec),);
+         sī storage==0 { #refer fec_async_fail(r,s,); }
+         sī stp_memory_back(m,storage,quot_octētī(Stp_Wh_Codec),)==0 { stp_memory_free(m,storage,); #refer fec_async_fail(r,s,); }
+         s.codec%=(@Stp_Wh_Codec)storage;
+      }
+      sī s.codec_mem%==0 { s.codec_mem%=stp_memory_reserve(m,r.job_bytes%,); }
+      sī s.codec_mem%==0 { #refer fec_async_fail(r,s,); }
+      r.job_phase%=3; #refer 3;
+   }
+   sī r.job_phase%==3 {
+      @Stp_Memory_Extent e=stp_memory_find(m,s.codec_mem%,); n64 target=stp_rx_min(e.backed%+m.page%,r.job_bytes%,);
+      sī stp_memory_back(m,s.codec_mem%,target,)==0 { #refer fec_async_fail(r,s,); }
+      sī target<r.job_bytes% { #refer 3; }
+      r.job_phase%=4; stp_wh_create_begin(work,s.codec%,2,s.unit_len%,s.width%,s.codec_mem%,r.job_bytes%,); #refer 3;
+   }
+   sī r.job_phase%==7 { fec_async_replay(r,s,); #refer 3; }
+   n64 status=stp_wh_work_step(work,64,); r.codec_quanta%+=1; sī status==STP_WH_BUSY { #refer 3; }
+   sī r.job_phase%==4 {
+      sī status!=STP_WH_SUCCESS { #refer fec_async_fail(r,s,); }
+      sī r.job_upgrade% { r.job_phase%=7; r.job_cursor%=0; } nisī { s.fec_state%=2; fec_async_decode(r,s,); } #refer 3;
+   }
+   sī r.job_phase%==8 {
+      sī status==STP_WH_SUCCESS { #refer fec_async_done(r,1,); }
+      sī s.segment_total%!=0 { #refer fec_async_done(r,4,); }
+      stp_rx_clear_payload(r,s,); s.done%=1; #refer fec_async_done(r,0,);
+   }
+   sī r.job_phase%==6 && status==STP_WH_INVALID_INPUT {
+      // A rejected triggering symbol must not leave a constructed decoder in
+      // prefix state and allocate it again on the next gap. The saved rows live.
+      sī r.job_upgrade% {
+         sī r.job_upgrade%==1 { stp_rx_shrink(r,s,r.job_extra%,); }
+         s.fec_state%=2;
+      } #refer fec_async_done(r,0,);
+   }
+   sī status!=STP_WH_SUCCESS && status!=STP_WH_NEED_MORE { #refer fec_async_fail(r,s,); }
+   sī r.job_phase%==6 { stp_rx_accept(r,s,); }
+   sī r.job_phase%==5 && status==STP_WH_NEED_MORE { r.job_phase%=7; #refer 3; }
+   sī r.job_upgrade% { sī r.job_upgrade%==1 { stp_rx_shrink(r,s,r.job_extra%,); } s.fec_state%=2; s.last_ns%=stp_rx_clock(r,r.job_now%,); }
+   sī status==STP_WH_SUCCESS { r.job_phase%=8; stp_wh_recover_begin(work,s.codec%,s.buf%,s.unit_len%,); #refer 3; }
+   #refer fec_async_done(r,0,);
+}
+prōcēdūra fec_async(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -> n64;)
+{
+   sī r.job_slot%!=0 { sī r.job_slot%!=s { #refer 3; } #refer fec_async_step(r,s,); }
+   sī s.done% { #refer 0; }
+   n64 k=(s.unit_len%+s.width%-1)/s.width%;
+   // The clock is read only when the cheap state test can return (a source block of a collecting slot skips the read).
+   sī ((s.fec_state%!=1 && s.fec_state%!=4) || f.block_id%>=k) && (s.root_retry_ns%==0xffff_ffff_ffff_ffff || s.root_retry_ns%>stp_rx_clock(r,now,)) { #refer 2; }
+   sī s.fec_state%==1 && f.block_id%<k {
+      sī stp_rx_source_has(s,f.block_id%,) { #refer 0; }
+      stp_copy(s.buf%+(@n8)(f.block_id%*s.width%),f.data%,f.data_len%,); s.seen[f.block_id%/64]%|=(n64)1<<(f.block_id% & 63); s.remaining%-=1; s.last_ns%=stp_rx_clock(r,now,); sī s.remaining%==0 { #refer 1; } #refer 0;
+   }
+   sī s.fec_state%==4 { n64 result=fec_prefix(r,s,f,now,); sī result!=3 { #refer result; } }
+   r.job_upgrade%=0; r.job_now%=now; r.job_frame%=f%; r.job_bytes%=s.unit_len%*2+k*STP_RX_DECODER_BLOCK_BYTES+1048576;
+   sī s.fec_state%==0 {
+      n1 worker=k>256; n1 source=worker==0 && f.block_id%<k;
+      n64 ingress=stp_rx_min(33554432,k*(s.width%+160),); n64 charge=stp_rx_decoder_charge(s.unit_len%,s.width%,worker,ingress,); sī source { charge=s.unit_len%+4096; }
+      sī worker && stp_rx_worker_full(r,) { stp_rx_fec_refused(r,s,1,); #refer 2; }
+      sī stp_rx_charge(r,s,charge,)==0 { stp_rx_fec_refused(r,s,0,); #refer 2; }
+      s.buf%=stp_memory_reserve((@Stp_Memory)r.arena.memory%,s.unit_len%,); sī s.buf%==0 { stp_rx_shrink(r,s,0,); stp_rx_fec_refused(r,s,0,); #refer 2; }
+      s.capacity%=s.unit_len%; s.remaining%=k; s.fec_state%=3;
+      sī source { s.fec_state%=1; }
+      nisī { s.worker%=worker; sī worker { r.workers%+=1; r.worker_peak%=stp_rx_max(r.worker_peak%,r.workers%,); sī r.process%!=0 { r.process%.workers%+=1; r.process%.worker_peak%=stp_rx_max(r.process%.worker_peak%,r.process%.workers%,); } } }
+      sī worker { r.large_admissions%+=1; }
+      r.job_slot%=s; r.job_phase%=1;
+      sī worker && f.block_id%<k { s.fec_state%=4; r.prefix_started%+=1; r.job_phase%=9; }
+      #refer 3;
+   }
+   sī s.fec_state%==4 { r.job_upgrade%=2; r.job_slot%=s; r.job_phase%=2; #refer 3; }
+   sī s.fec_state%==1 {
+      sī s.native_failed% { r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2; }
+      r.job_old_charge%=s.charge%; sī s.segment_total%!=0 { r.job_old_charge%=s.unit_len%+4096; }
+      r.job_extra%=stp_rx_decoder_charge(s.unit_len%,s.width%,0,0,);
+      sī stp_rx_charge(r,s,r.job_old_charge%+r.job_extra%,)==0 { stp_rx_fec_refused(r,s,0,); #refer 2; }
+      r.job_upgrade%=1; r.job_slot%=s; r.job_phase%=2; #refer 3;
+   }
+   r.job_slot%=s; fec_async_decode(r,s,); #refer 3;
+}
+#vulgā prōcēdūra stp_rx_fec_add(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -> n64;)
+{
+   sī r.incremental% && r.arena.memory%!=0 { #refer fec_async(r,s,f,now,); }
+   sī s.done% { #refer 0; }
+   n64 k = (s.unit_len% + s.width% - 1) / s.width%;
+   // The clock is read only when the cheap state test can return (a source block of a collecting slot skips the read).
+   sī ((s.fec_state%!=1 && s.fec_state%!=4) || f.block_id%>=k) && (s.root_retry_ns%==0xffff_ffff_ffff_ffff || s.root_retry_ns%>stp_rx_clock(r,now,)) { #refer 2; }
+   sī s.fec_state% == 0 {
+      n1 worker = k > 256; n1 source = worker == 0 && f.block_id% < k;
+      n64 ingress = stp_rx_min(33554432, k * (s.width% + 160),);
+      n64 charge = stp_rx_decoder_charge(s.unit_len%, s.width%, worker, ingress,);
+      sī source { charge = s.unit_len% + 4096; }
+      sī worker && stp_rx_worker_full(r,) { stp_rx_fec_refused(r, s, 1,); #refer 2; }
+      sī stp_rx_charge(r, s, charge,) == 0 { stp_rx_fec_refused(r, s, 0,); #refer 2; }
+      s.buf% = stp_rx_alloc(r.arena, s.unit_len%,);
+      sī s.buf% == 0 { stp_rx_shrink(r, s, 0,); stp_rx_fec_refused(r, s, 0,); #refer 2; }
+      s.capacity% = s.unit_len%; s.remaining% = k;
+      sī source { s.fec_state% = 1; }
+      nisī {
+         // Upstream acquires the worker guard before codec construction. Even a
+         // failed constructor contributes to the peak, then releases the guard.
+         s.worker% = worker; sī worker { r.workers% += 1; r.worker_peak% = stp_rx_max(r.worker_peak%, r.workers%,); sī r.process% != 0 { r.process%.workers% += 1; r.process%.worker_peak% = stp_rx_max(r.process%.worker_peak%, r.process%.workers%,); } }
+         sī worker { r.large_admissions%+=1; }
+         sī worker && f.block_id%<k {
+            s.fec_state%=4; r.prefix_started%+=1; n64 storage=fec_original_storage(s,);
+            sī storage { s.codec%=(@Stp_Wh_Codec)stp_rx_alloc(r.arena,storage,); }
+            sī s.codec%==0 { stp_rx_clear_payload(r,s,); r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2; }
+            fec_original_zero(s,);
+         }
+         nisī {
+         sī stp_rx_native_init(r, s,) == 0 {
+            stp_rx_clear_payload(r, s,);
+            sī s.segment_total%!=0 { s.root_retry_ns%=stp_rx_retry_deadline(stp_rx_clock(r,now,),); r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2; }
+            sī worker { r.telemetry.fec_ingress_dropped_blocks% += 1; #refer 2; }
+            s.done% = 1; #refer 0;
+         }
+         s.fec_state% = 2;
+         }
+      }
+   }
+   sī s.fec_state%==4 {
+      n64 result=fec_prefix(r,s,f,now,); sī result!=3 { #refer result; }
+      // Already holds the original worker and full pessimistic decoder charge.
+      sī stp_rx_native_init(r,s,)==0 {
+         sī s.segment_total%!=0 { s.root_retry_ns%=stp_rx_retry_deadline(stp_rx_clock(r,now,),); }
+         nisī { stp_rx_clear_payload(r,s,); }
+         r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2;
+      }
+      result=STP_WH_NEED_MORE;
+      dum n64 id=0; id<k {
+         sī stp_rx_source_has(s,id,) {
+            n64 len=stp_rx_min(s.width%,s.unit_len%-id*s.width%,);
+            result=stp_wh_decode(s.codec%,id,s.buf%+(@n8)(id*s.width%),len,); r.prefix_replayed%+=1;
+            sī result!=STP_WH_NEED_MORE { #dēsine; }
+         } id+=1;
+      }
+      sī result!=STP_WH_NEED_MORE {
+         sī s.segment_total%!=0 { #refer 4; }
+         stp_rx_clear_payload(r,s,); r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2;
+      }
+      s.fec_state%=2;
+   }
+   sī s.fec_state% == 1 && f.block_id% < k {
+      n64 start = f.block_id% * s.width%;
+      sī stp_rx_source_has(s, f.block_id%,) {
+         // Inconsistent duplicate sources do not mutate or refresh the assembly.
+         #refer 0;
+      }
+      stp_copy(s.buf% + (@n8)start, f.data%, f.data_len%,); stp_rx_accept(r,s,);
+      s.seen[f.block_id% / 64]% |= (n64)1 << (f.block_id% & 63);
+      s.remaining% -= 1; s.last_ns% = stp_rx_clock(r, now,); sī s.remaining% == 0 { #refer 1; } #refer 0;
+   }
+   sī s.fec_state% == 1 {
+      sī s.native_failed% { r.telemetry.fec_ingress_dropped_blocks% += 1; #refer 2; }
+      n64 old_charge = s.charge%; sī s.segment_total%!=0 { old_charge=s.unit_len%+4096; }
+      n64 extra = stp_rx_decoder_charge(s.unit_len%, s.width%, 0, 0,);
+      // The upgrade reserves the full native charge while the source-only lease
+      // is still live, not merely the difference between the two leases.
+      sī stp_rx_charge(r, s, old_charge + extra,) == 0 { stp_rx_fec_refused(r, s, 0,); #refer 2; }
+      sī stp_rx_native_init(r, s,) == 0 {
+         sī s.segment_total%!=0 { s.root_retry_ns%=stp_rx_retry_deadline(stp_rx_clock(r,now,),); r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2; }
+         stp_rx_free(r.arena, (@n8)s.codec%,); stp_rx_free(r.arena, s.codec_mem%,); s.codec% = 0; s.codec_mem% = 0;
+         s.native_failed% = 1; stp_rx_shrink(r, s, old_charge,); r.telemetry.fec_ingress_dropped_blocks% += 1; #refer 2;
+      }
+      n64 result = STP_WH_NEED_MORE;
+      dum n64 id = 0; id < k {
+         sī stp_rx_source_has(s, id,) {
+            n64 len = stp_rx_min(s.width%, s.unit_len% - id * s.width%,);
+            result = stp_wh_decode(s.codec%, id, s.buf% + (@n8)(id * s.width%), len,);
+            sī result != STP_WH_SUCCESS && result != STP_WH_NEED_MORE { #dēsine; }
+         }
+         id += 1;
+      }
+      sī result == STP_WH_NEED_MORE { result = stp_wh_decode(s.codec%, f.block_id%, f.data%, f.data_len%,); }
+      sī result != STP_WH_SUCCESS && result != STP_WH_NEED_MORE {
+         sī s.segment_total%!=0 {
+            sī result==STP_WH_INVALID_INPUT { stp_rx_shrink(r,s,extra,); s.fec_state%=2; #refer 0; }
+            #refer 4;
+         }
+         stp_wh_clear(s.codec%,); stp_rx_free(r.arena, (@n8)s.codec%,); stp_rx_free(r.arena, s.codec_mem%,);
+         s.codec% = 0; s.codec_mem% = 0; s.native_failed% = 1; stp_rx_shrink(r, s, old_charge,); r.telemetry.fec_ingress_dropped_blocks% += 1; #refer 2;
+      }
+      stp_rx_shrink(r, s, extra,); s.fec_state% = 2; s.last_ns% = stp_rx_clock(r, now,);
+      sī result == STP_WH_SUCCESS {
+         sī stp_wh_recover(s.codec%, s.buf%, s.unit_len%,) == STP_WH_SUCCESS { #refer 1; }
+         sī s.segment_total%!=0 { #refer 4; } stp_rx_clear_payload(r, s,); s.done% = 1;
+      }
+      #refer 0;
+   }
+   stp_rx_fec_ingress(s, stp_rx_clock(r, now,),);
+   n64 result = stp_wh_decode(s.codec%, f.block_id%, f.data%, f.data_len%,);
+   sī result==STP_WH_SUCCESS || result==STP_WH_NEED_MORE { stp_rx_accept(r,s,); }
+   sī result == STP_WH_SUCCESS {
+      sī stp_wh_recover(s.codec%, s.buf%, s.unit_len%,) == STP_WH_SUCCESS { #refer 1; }
+      sī s.segment_total%!=0 { #refer 4; } stp_rx_clear_payload(r, s,); s.done% = 1;
+   }
+   aliter sī result != STP_WH_NEED_MORE && result != STP_WH_INVALID_INPUT {
+      sī s.segment_total%!=0 { #refer 4; } stp_rx_clear_payload(r, s,); s.done% = 1;
+   }
+   #refer 0;
+}
+#vulgā prius STP_RX_IDLE_BACKSTOP_NS = 120000000000;
+// v7 (Rust 87a5023 stp.rs:7337-7378 retire_idle_for_room): this connection's receive
+// budget refused a new unit or a root's growth. Retire ONE least recently active
+// incomplete item idle for more than grace, so a later block of the new message fits
+// (the refused block is dropped). A process-wide budget refusal also retires only in
+// this receiver. Like Rust, any incomplete decoder unit (plain kind 4 or a segmented
+// unit) and any incomplete reassembly (plain fragments or a segmented root) is
+// eligible; the oldest unit and the oldest reassembly are found separately and the
+// unit wins a tie (stp.rs:7367). A unit is finished (done: later symbols are ignored
+// and acknowledged); a root or plain message is reset to empty under its identity,
+// as Rust's ReassemblySlot::new() (stp.rs:7373): its parts and charge go, its other
+// units keep decoding, and a later segment frame binds a fresh root.
+#vulgā prōcēdūra stp_rx_retire_idle_for_room(@Stp_Receiver r; @Stp_Rx_Slot keep; n64 now; n64 grace; -> n1;)
+{
+   @Stp_Rx_Slot unit = 0; @Stp_Rx_Slot whole = 0;
+   dum n64 i = 0; i < r.count% {
+      @Stp_Rx_Slot q = stp_rx_slot(r, i,);
+      sī q != keep && q.done%==0 && q.charge% && stp_rx_age(now, stp_rx_last_active(q,),) > grace {
+         sī q.role% == 3 { sī unit == 0 || stp_rx_last_active(q,) < stp_rx_last_active(unit,) { unit = q; } }
+         aliter sī q.role% == 1 || q.role% == 2 { sī whole == 0 || stp_rx_last_active(q,) < stp_rx_last_active(whole,) { whole = q; } }
+      }
+      i += 1;
+   }
+   @Stp_Rx_Slot oldest = whole;
+   sī unit != 0 && (whole == 0 || stp_rx_last_active(unit,) <= stp_rx_last_active(whole,)) { oldest = unit; }
+   sī oldest == 0 { #refer 0; }
+   stp_rx_clear_payload(r, oldest,); sī oldest.role% == 3 { oldest.done% = 1; } aliter sī 1 { oldest.last_ns% = 0; }
+   #refer 1;
+}
+#vulgā prōcēdūra stp_receive_frame(@Stp_Receiver r; @Stp_Frame f; n64 now_ns; n64 rtt_us; @Stp_Receive_Result out; -> n64;)
+{
+   stp_receive_release(r,); memoriam_statue([]n8.{.i=(@n8)out;.m=quot_octētī(Stp_Receive_Result);},0,);
+   n64 kind = f.kind%; n64 grace = stp_rx_grace(rtt_us,);
+   sī kind == 1 {
+      sī f.data_len% > r.receive_maximum% { out.flags% = STP_RX_WITHHOLD | STP_RX_STOP; #refer out.flags%; }
+      n64 charge = f.data_len% + 256;
+      @n8 p = 0;
+      sī r.whole_head% != 0 {
+         @Stp_Rx_Whole w = r.whole_head%;
+         sī w.len% != f.data_len% { out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+         p = w.data%; r.whole_head% = w.next%; sī r.whole_head% == 0 { r.whole_tail% = 0; }
+         stp_rx_free(r.arena, (@n8)w,);
+      }
+      aliter sī 1 {
+         sī stp_rx_acquire(r, charge,) == 0 { out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+         p = stp_rx_alloc(r.arena, f.data_len%,);
+         sī p == 0 { stp_rx_release_charge(r, charge,); out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+      }
+      stp_copy(p, f.data%, f.data_len%,); r.completed% = p; r.completed_charge% = charge;
+      out.data% = p; out.len% = f.data_len%; out.flags% = STP_RX_COMPLETE; r.telemetry.rx_messages_completed% += 1; #refer out.flags%;
+   }
+   sī kind < 2 || kind > 6 { out.flags% = STP_RX_IGNORED; #refer out.flags%; }
+   sī stp_rx_stale(r, f.id%,) || (kind == 6 && stp_rx_stale(r, f.root_id%,)) {
+      // A unit of a root retired for table room can never deliver: free it, and
+      // any decoder job it holds, so the job cannot block other units.
+      sī kind == 6 { @Stp_Rx_Slot u = stp_rx_find(r, f.id%,); sī u != 0 && u.role% == 3 && u.done% == 0 { stp_rx_clear_payload(r, u,); u.done% = 1; } }
+      r.telemetry.rx_stale_identity_frames% += 1; out.flags% = STP_RX_STALE; #refer out.flags%;
+   }
+   sī kind == 2 || kind == 3 {
+      @Stp_Rx_Slot prior=stp_rx_find(r,f.id%,);
+      sī f.offset% > 0xffff_ffff || f.data_len% > 0xffff_ffff - f.offset% || f.offset% + f.data_len% > stp_rx_admission_maximum(r,prior,) { out.flags% = STP_RX_CLOSE | STP_RX_STOP; #refer out.flags%; }
+      @Stp_Rx_Slot s = stp_rx_admit(r, f.id%, now_ns, grace,);
+      sī s == 0 { out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+      sī s.role% != 0 && s.role% != 1 { out.flags% = STP_RX_IGNORED; #refer out.flags%; } s.role% = 1;
+      sī r.incremental% && r.arena.memory%!=0 {
+         n64 result=plain_async(r,s,f,);
+         sī result==3 { out.flags%=STP_RX_PENDING; #refer out.flags%; }
+         sī result==4 { out.flags%=STP_RX_WITHHOLD; #refer out.flags%; }
+         sī result==0 { stp_rx_clear_payload(r,s,); out.flags%=STP_RX_WITHHOLD; #refer out.flags%; }
+         s.last_ns%=now_ns; sī result==2 { stp_rx_emit(r,s,out,s.total%,); } #refer out.flags%;
+      }
+      sī stp_rx_plain_room(s, f.offset%, f.offset% + f.data_len%,) == 0 || stp_rx_plain_admit(r, s, f.offset% + f.data_len%,) == 0 { r.telemetry.rx_plain_admission_refusals% += 1; out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+      n64 result = stp_rx_plain_insert(s, f.offset%, f.data%, f.data_len%, kind == 3,);
+      sī result == 0 {
+         r.telemetry.rx_insert_failures% += 1;
+         stp_rx_clear_payload(r, s,);
+         sī stp_rx_plain_admit(r, s, f.offset% + f.data_len%,) == 0 { r.telemetry.rx_plain_admission_refusals% += 1; out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+         result = stp_rx_plain_insert(s, f.offset%, f.data%, f.data_len%, kind == 3,);
+      }
+      sī result!=0 { stp_rx_accept(r,s,); } s.last_ns% = now_ns;
+      sī result == 2 { stp_rx_emit(r, s, out, s.total%,); } #refer out.flags%;
+   }
+   // A segmented root, not its fresh sibling-unit shell, owns the permission.
+   @Stp_Rx_Slot prior=stp_rx_find(r,f.id%,); sī kind==6 { prior=stp_rx_find(r,f.root_id%,); }
+   n64 maximum=stp_rx_admission_maximum(r,prior,);
+   sī f.unit_len% > maximum || (kind == 6 && f.total% > maximum) { out.flags% = STP_RX_CLOSE | STP_RX_STOP; #refer out.flags%; }
+   sī stp_symbol_valid(f,) == 0 || (kind == 6 && f.root_id% == f.id%) { out.flags% = STP_RX_IGNORED; #refer out.flags%; }
+   @Stp_Rx_Slot s = stp_rx_admit(r, f.id%, now_ns, grace,);
+   sī s == 0 { out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+   n64 root_id = 0; n64 total = 0; n64 offset = 0; sī kind == 6 { root_id = f.root_id%; total = f.total%; offset = f.unit_offset%; }
+   sī s.role% != 0 && (s.role% != 3 || s.unit_len% != f.unit_len% || s.width% != f.block_bytes% || s.root% != root_id || s.segment_total% != total || s.offset% != offset) { out.flags% = STP_RX_IGNORED; #refer out.flags%; }
+   s.role% = 3; s.unit_len% = f.unit_len%; s.width% = f.block_bytes%; s.root% = root_id; s.segment_total% = total; s.offset% = offset;
+   @Stp_Rx_Slot root = 0;
+   sī kind == 6 {
+      root = stp_rx_admit(r, f.root_id%, now_ns, grace,);
+      sī root == 0 { out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+      sī root.role% != 0 && (root.role% != 2 || root.segment_total% != f.total%) { out.flags% = STP_RX_IGNORED; #refer out.flags%; }
+      root.role% = 2; root.segment_total% = f.total%;
+      sī stp_rx_find(r, f.id%,) != s { out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+      sī stp_rx_root_admit(r, root, f, now_ns,) == 0 { stp_rx_retire_idle_for_room(r, 0, now_ns, grace,); out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
+      sī root.done% || f.unit_offset% + f.unit_len% <= root.initialized% { #refer 0; }
+   }
+   sī s.fec_state% == 0 && s.done% == 0 && (s.unit_len% + s.width% - 1) / s.width% > 256 && stp_rx_worker_full(r,) {
+      @Stp_Rx_Slot oldest = 0;
+      dum n64 i = 0; i < r.count% {
+         @Stp_Rx_Slot q = stp_rx_slot(r, i,);
+         // Rust stp.rs:7437-7474 (oldest_only): any idle worker unit, segmented too.
+         sī q.worker% && stp_rx_age(now_ns, stp_rx_last_active(q,),) > grace {
+            sī oldest == 0 { oldest = q; } aliter sī stp_rx_last_active(q,) < stp_rx_last_active(oldest,) { oldest = q; }
+         }
+         i += 1;
+      }
+      sī oldest != 0 { stp_rx_clear_payload(r, oldest,); oldest.done% = 1; r.telemetry.fec_decode_preemptions% += 1; r.telemetry.fec_worker_limit_events% += 1; }
+   }
+   n1 fresh = s.fec_state% == 0 && s.done% == 0 && s.charge% == 0;
+   n64 result = stp_rx_fec_add(r, s, f, now_ns,);
+   sī result == 3 { out.flags%=STP_RX_PENDING; #refer out.flags%; }
+   sī result == 2 {
+      out.flags% = STP_RX_WITHHOLD;
+      // The receive budget refused a new unit: free the oldest idle one for it.
+      sī fresh && s.fec_state% == 0 && s.charge% == 0 && s.admission_refused% && s.worker_limit_refused% == 0 { stp_rx_retire_idle_for_room(r, s, now_ns, grace,); }
+   }
+   sī result == 4 { out.flags%=STP_RX_CLOSE | STP_RX_STOP; #refer out.flags%; }
+   sī result == 1 {
+      sī s.worker% {
+         n64 tail = stp_rx_age(stp_rx_clock(r, now_ns,), s.last_ns%,);
+         r.telemetry.fec_decode_last_tail_ns% = tail;
+         r.telemetry.fec_decode_max_tail_ns% = stp_rx_max(r.telemetry.fec_decode_max_tail_ns%, tail,);
+      }
+      sī kind == 6 { stp_rx_root_finish(r, root, s, out,); }
+      aliter sī 1 { stp_rx_emit(r, s, out, s.unit_len%,); }
+   }
+   #refer out.flags%;
+}
+// Bounded by visited slots and at most ONE incremental root copy/release quantum.
+// work_slots=0 still visits one slot. Advance the cursor even on backing refusal;
+// copy_pending is only a wakeup hint, never priority over other slots.
+#vulgā prōcēdūra stp_receive_maintenance_bounded(@Stp_Receiver r; n64 now_ns; n64 rtt_us; n1 outage; n64 work_slots; @Stp_Receive_Result out; -> n64;)
+{
+   stp_receive_release(r,); memoriam_statue([]n8.{.i=(@n8)out;.m=quot_octētī(Stp_Receive_Result);},0,);
+   // v7 (Rust 1e6989a): an idle incomplete unit is kept while there is room; a stalled
+   // path often delivers its blocks seconds later. Only the 120 s backstop retires it
+   // here. Earlier retirement is on demand: table pressure (stp_rx_admit), the worker
+   // limit, and a receive-budget refusal (stp_rx_retire_idle_for_room).
+   n64 grace = STP_RX_IDLE_BACKSTOP_NS; // the same in and out of outage
+   n64 work = 0; sī r.maintenance_cursor%==0 { r.root_work_ns%=0; }
+   dum r.maintenance_cursor% < r.count% && (work == 0 || work < work_slots) {
+      @Stp_Rx_Slot s = stp_rx_slot(r, r.maintenance_cursor%,); r.maintenance_cursor% += 1; work += 1;
+      // Rust stp.rs:10604-10635: units (segmented too) and roots alike. A root whose
+      // prefix copy is in progress is still being delivered, not silent.
+      sī s.done% == 0 && s.charge% && r.copy_pending% != s && stp_rx_age(now_ns, stp_rx_last_active(s,),) > grace {
+         sī s.role% == 3 { r.telemetry.fec_decode_timeouts% += 1; }
+         stp_rx_clear_payload(r, s,); sī s.role% == 3 { s.done% = 1; } aliter sī 1 { s.last_ns% = 0; }
+      }
+      aliter sī s.role%==2 && r.incremental% && r.arena.memory%!=0 && s.done%==0 && s.charge% {
+         stp_rx_root_flush_step(r,s,out,now_ns,);
+         // A failed copy is still one quantum. Give the next slot its turn.
+         sī r.maintenance_cursor%>=r.count% { r.maintenance_cursor%=0; } #refer out.flags%;
+      }
+      aliter sī s.role% == 2 && stp_rx_root_flush(r, s, out,) { #refer out.flags%; }
+   }
+   sī r.maintenance_cursor% >= r.count% { r.maintenance_cursor% = 0; } #refer out.flags%;
+}
+#vulgā prōcēdūra stp_receive_maintenance(@Stp_Receiver r; n64 now_ns; n64 rtt_us; n1 outage; @Stp_Receive_Result out; -> n64;)
+{ #refer stp_receive_maintenance_bounded(r, now_ns, rtt_us, outage, 1024, out,); }
+// A connection close destroys all leases; retained identities are not reused in
+// a replacement association. Reinitialize with a fresh caller-owned workspace.
+#vulgā prōcēdūra stp_receiver_clear(@Stp_Receiver r;)
+{
+   stp_receive_release(r,); stp_receive_release_wholes(r,); dum n64 i = 0; i < r.count% { stp_rx_clear_payload(r, stp_rx_slot(r, i,),); i += 1; }
+   r.count% = 0; r.floor% = 0; r.maintenance_cursor% = 0; r.root_work_ns%=0;
+   sī r.arena.memory%!=0 && r.slots%!=0 && r.shared_table%==0 { stp_memory_free((@Stp_Memory)r.arena.memory%,(@n8)r.slots%,); r.slots%=0; }
+}
+
+// Incremental final close, after owned message events have been consumed. No
+// full arena sweep, all-slot memset, or multi-grain decommit in one Pump quantum.
+#vulgā prōcēdūra stp_receiver_clear_step(@Stp_Receiver r; -> n1;)
+{
+   @Stp_Memory m=(@Stp_Memory)r.arena.memory%;
+   sī r.completed%!=0 { #refer 0; }
+   sī r.cleanup_cursor%<r.count% {
+      @Stp_Rx_Slot s=stp_rx_slot(r,r.cleanup_cursor%,);
+      sī r.job_slot%==s { stp_wh_work_cancel((@Stp_Wh_Work)r.codec_work%,); r.job_slot%=0; r.job_phase%=0; }
+      sī s.extent_count% {
+         @Stp_Rx_Extent e=(@Stp_Rx_Extent)((@n8)s.extents%+(@n8)((s.extent_count%-1)*quot_octētī(Stp_Rx_Extent)));
+         sī stp_memory_release_step(m,e.data%,) { e.data%=0; s.extent_count%-=1; } #refer 0;
+      }
+      sī s.buf%!=0 { sī stp_memory_release_step(m,s.buf%,) { s.buf%=0; } #refer 0; }
+      sī s.ranges%!=0 { sī stp_memory_release_step(m,(@n8)s.ranges%,) { s.ranges%=0; } #refer 0; }
+      sī s.codec_mem%!=0 { sī stp_memory_release_step(m,s.codec_mem%,) { s.codec_mem%=0; } #refer 0; }
+      sī s.codec%!=0 { sī stp_memory_release_step(m,(@n8)s.codec%,) { s.codec%=0; } #refer 0; }
+      sī s.extents%!=0 { sī stp_memory_release_step(m,(@n8)s.extents%,) { s.extents%=0; } #refer 0; }
+      stp_rx_clear_payload(r,s,); r.cleanup_cursor%+=1; #refer 0;
+   }
+   sī r.whole_head%!=0 {
+      @Stp_Rx_Whole w=r.whole_head%;
+      sī w.data%!=0 { sī stp_memory_release_step(m,w.data%,) { w.data%=0; } #refer 0; }
+      @Stp_Rx_Whole next=w.next%; n64 charge=w.len%+256; sī stp_memory_free(m,(@n8)w,) { r.whole_head%=next; stp_rx_release_charge(r,charge,); } #refer 0;
+   } r.whole_tail%=0; #refer 1;
+}
+
+// Duplicate-whole admission preflight: inspect/reserve ONE frame per quantum.
+// 0 pending,1 terminalsuccess,2 failure (caller boundedly drains partial list).
+#vulgā prōcēdūra stp_receive_reserve_wholes_step(@Stp_Receiver r; @n8 data; n64 len; @n64 cursor; -> n64;)
+{
+   @Stp_Frame f=campō_adlocā<Stp_Frame,>(1,).i;
+   sī stp_frame_next(data,len,cursor,f,)!=1 { #refer 1; }
+   sī f.kind%!=1 { #refer 0; }
+   sī f.data_len%>r.receive_maximum% { #refer 2; }
+   n64 charge=f.data_len%+256; sī stp_rx_acquire(r,charge,)==0 { #refer 2; }
+   @Stp_Rx_Whole w=(@Stp_Rx_Whole)stp_rx_alloc(r.arena,quot_octētī(Stp_Rx_Whole),);
+   sī w==0 { stp_rx_release_charge(r,charge,); #refer 2; }
+   w.data%=stp_rx_alloc(r.arena,f.data_len%,);
+   sī w.data%==0 { stp_rx_release_charge(r,charge,); stp_rx_free(r.arena,(@n8)w,); #refer 2; }
+   w.len%=f.data_len%; w.next%=0; sī r.whole_tail%!=0 { r.whole_tail%.next%=w; } nisī { r.whole_head%=w; } r.whole_tail%=w; #refer 0;
+}
+#vulgā prōcēdūra stp_receive_release_whole_step(@Stp_Receiver r; -> n1;)
+{
+   sī r.whole_head%==0 { r.whole_tail%=0; #refer 1; }
+   @Stp_Rx_Whole w=r.whole_head%; r.whole_head%=w.next%;
+   stp_rx_release_charge(r,w.len%+256,); stp_rx_free(r.arena,w.data%,); stp_rx_free(r.arena,(@n8)w,); #refer 0;
+}

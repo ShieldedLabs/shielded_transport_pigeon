@@ -1,0 +1,306 @@
+// Pure target_validation.rs port, Shielded Labs fc4d161c1123190860c39ca8a218e9a2d59f9d10 (MIT).
+// Caller-owned config/state/clock replace OnceLock/env/Arc/Instant. Profile 1=g4,2=b20r20.
+// Status: 0 OK, 1 config, 2 K/selector, 3 profile, 4 loss, 5 epsilon,
+// 6 unbounded reserve, 7 extent, 8 unit policy, 9 unit epsilon, 10 tail needs risk,
+// 11 tail exposure/root base. On error output is unspecified. No heap allocation or I/O.
+// Use shipped_config for shipping, config_init for pure fallback, or validate after custom
+// field changes. Calls on one shared state require caller serialization, as the Rust mutex did.
+// Frozen e=1/half=4000 are bit-exact. Optional arbitrary research e/half use pure
+// ln/exp/expm1, not platform libm; tests quantify their numerical (not bitwise) agreement.
+// Research-only audit ownership/telemetry and ZERO_MIN_K/MAX_K overrides are not included.
+#invocā "math.lbc"
+#vulgā prius STP_TARGET_MIX_SEED = 0x5354505f544d0001;
+#vulgā prius STP_TARGET_MAX_K = 32000;
+#vulgā prius STP_TARGET_MAX_TAIL_K = 18354560; // K_up(1 GiB) at width 116 / extent 117
+#vulgā plexus Stp_Target_Risk_Config {
+ n64 enabled; n64 src; f64 lo; f64 hi; f64 lo2; f64 hi2; f64 phi;
+ n64 has_eps; f64 eps; n64 step; n64 has_hold; f64 hold_rtts; f64 hold_max_rtts;
+}
+#vulgā plexus Stp_Target_Rand_Config { n64 enabled; f64 mult; f64 alpha; f64 max; }
+#vulgā plexus Stp_Target_Config {
+ n64 active; n64 selector; n64 profile; n64 cost; n64 cap; n64 empirical;
+ n64 has_override; f64 p; f64 h; f64 e; Stp_Target_Risk_Config risk; Stp_Target_Rand_Config random;
+ n64 duplicate; n64 has_tail; f64 tail_rtts;
+ n64 min_block; // sender minimum FEC width: 116 (STP_MIN_SYMBOL_BYTES)
+}
+#vulgā plexus Stp_Target_Rand_State { f64 p; n64 bg_packets; n64 bg_lost; f64 p_base; }
+#vulgā plexus Stp_Target_Risk_State {
+ n64 rate; n64 anchor; n64 latest_rtt_ns; n64 min_rtt_ns; n64 qd_ref_ns; n64 mode;
+ n64 smoothed_rtt_ns; n64 has_latch; n64 latch_ns; n64 has_event; n64 event_ns;
+ Stp_Target_Rand_State random; n64 rand_guard_until_ns;
+}
+#vulgā plexus Stp_Target_Risk_Admission {
+ f64 risk; f64 p_eff; f64 rate_over_anchor; f64 queue_delay_us; f64 qd_ref_us; n64 mode; f64 p_base;
+}
+#vulgā plexus Stp_Target_Plan { n64 k; n64 proactive; n64 lower; n64 upper; f64 upper_probability; n64 mix_threshold; n64 mix_draw; }
+#vulgā plexus Stp_Target_Tail_Plan { f64 risk; n64 k; n64 added; }
+// Pointer-output forms avoid the pinned old RV compiler's stack-overflow-return
+// bug for this 30-field aggregate. Value-return wrappers retain the existing API.
+#vulgā prōcēdūra stp_target_default_config_init(@Stp_Target_Config c;) {
+ c.active% = 0; c.selector% = 2; c.profile% = 1; c.cost% = 1; c.cap% = 0; c.empirical% = 1;
+ c.has_override% = 0; c.p% = 0.0; c.h% = 0.0; c.e% = 0.0;
+ c.risk.enabled% = 0; c.risk.src% = 0; c.risk.lo% = 0.0; c.risk.hi% = 0.0; c.risk.lo2% = 0.0; c.risk.hi2% = 0.0; c.risk.phi% = 0.0;
+ c.risk.has_eps% = 0; c.risk.eps% = 0.0; c.risk.step% = 0; c.risk.has_hold% = 0; c.risk.hold_rtts% = 0.0; c.risk.hold_max_rtts% = 0.0;
+ c.random.enabled% = 0; c.random.mult% = 0.0; c.random.alpha% = 0.0; c.random.max% = 0.0;
+ c.duplicate% = 0; c.has_tail% = 0; c.tail_rtts% = 0.0; c.min_block% = 116;
+}
+// ship.rs FROZEN_POLICY, not the uninitialized target-validation fallback above.
+// Alpha is the exact binary64 result of -expm1(-LN_2/4000) in the pinned Rust oracle.
+#vulgā prōcēdūra stp_target_shipped_config_init(@Stp_Target_Config c;) {
+ stp_target_default_config_init(c,);
+ c.active% = 1; c.profile% = 2; c.has_override% = 1; c.p% = 0.001; c.h% = 33.333333333333336; c.e% = 1.0;
+ c.risk.enabled% = 1; c.risk.src% = 4; c.risk.lo% = 0.98; c.risk.hi% = 1.02; c.risk.lo2% = 0.5; c.risk.hi2% = 0.7; c.risk.phi% = 0.1;
+ c.risk.has_eps% = 1; c.risk.eps% = 0.002; c.risk.step% = 2; c.risk.has_hold% = 1; c.risk.hold_rtts% = 1.0; c.risk.hold_max_rtts% = 10.0;
+ c.random.enabled% = 1; c.random.mult% = 2.0; c.random.alpha% = trānsmūtā<f64,>(0x3f26b60945d1f9b7,); c.random.max% = 0.05;
+ c.duplicate% = 1; c.has_tail% = 1; c.tail_rtts% = 3.0;
+}
+// Compatibility value-return API; internal portable callers use pointer output.
+#vulgā prōcēdūra stp_target_default_config(-> Stp_Target_Config;) {
+ @Stp_Target_Config c = campō_adlocā<Stp_Target_Config,>(1,).i; stp_target_default_config_init(c,); #refer c%;
+}
+#vulgā prōcēdūra stp_target_shipped_config(-> Stp_Target_Config;) {
+ @Stp_Target_Config c = campō_adlocā<Stp_Target_Config,>(1,).i; stp_target_shipped_config_init(c,); #refer c%;
+}
+#vulgā prōcēdūra stp_target_config_validate(@Stp_Target_Config c; -> n64;) {
+ sī c.selector% > 2 || c.empirical% != 1 { #refer 1; }
+ sī c.selector% == 0 { sī c.cost% != 0 || c.cap% != 25 { #refer 1; } } nisī { sī c.cost% != 1 || c.cap% != 0 { #refer 1; } }
+ sī c.profile% != 1 && c.profile% != 2 { #refer 1; }
+ sī c.has_override% && (c.p% > 0.0 && c.p% < 0.5 && c.h% > 0.0 && c.e% > 0.0) == 0 { #refer 1; }
+ sī c.risk.enabled% {
+  sī c.has_override% == 0 || c.risk.src% < 1 || c.risk.src% > 4 || c.risk.step% > 2 { #refer 1; }
+  sī stp_math_finite(c.risk.lo%,) == 0 || stp_math_finite(c.risk.hi%,) == 0 || (c.risk.lo% < c.risk.hi%) == 0 { #refer 1; }
+  sī stp_math_finite(c.risk.lo2%,) == 0 || stp_math_finite(c.risk.hi2%,) == 0 || (c.risk.lo2% < c.risk.hi2%) == 0 { #refer 1; }
+  sī (c.risk.phi% > 0.0 && c.risk.phi% < 1.0) == 0 { #refer 1; }
+  sī c.risk.has_eps% && (c.risk.eps% > 0.0 && c.risk.eps% < 1.0) == 0 { #refer 1; }
+  sī c.risk.has_hold% && (c.risk.step% == 0 || stp_math_finite(c.risk.hold_rtts%,) == 0 || stp_math_finite(c.risk.hold_max_rtts%,) == 0 || (c.risk.hold_rtts% >= 0.0 && c.risk.hold_max_rtts% > 0.0) == 0) { #refer 1; }
+ } nisī { sī c.has_tail% || c.duplicate% || c.risk.step% || c.risk.has_hold% { #refer 1; } }
+ sī c.has_tail% && (stp_math_finite(c.tail_rtts%,) == 0 || (c.tail_rtts% > 0.0) == 0) { #refer 1; }
+ sī c.random.enabled% && (c.has_override% == 0 || stp_math_finite(c.random.mult%,) == 0 || (c.random.mult% >= 1.0) == 0 || (c.random.max% > 0.0 && c.random.max% < 1.0 && c.random.max% >= c.p%) == 0 || stp_math_finite(c.random.alpha%,) == 0 || (c.random.alpha% >= 0.0 && c.random.alpha% <= 1.0) == 0) { #refer 1; }
+ #refer 0;
+}
+#vulgā prōcēdūra stp_target_config_init(@Stp_Target_Config c; n64 selector; n64 profile; n64 cost; n64 cap; n64 empirical; -> n64;) {
+ stp_target_default_config_init(c,); c.selector% = selector; c.profile% = profile; c.cost% = cost; c.cap% = cap; c.empirical% = empirical;
+ n64 status = stp_target_config_validate(c,); sī status == 0 { c.active% = 1; } #refer status;
+}
+prōcēdūra stp_target_expm1(f64 x; -> f64;) {
+ sī x < -1.0 || x > 1.0 { #refer stp_math_exp(x,) - 1.0; }
+ f64 term = x; f64 sum = x; f64 correction = 0.0;
+ dum n64 i = 2; i <= 32 {
+  term *= x / (f64)(s64)i; f64 y = term - correction; f64 t = sum + y;
+  correction = (t - sum) - y; sum = t; i += 1;
+ } #refer sum;
+}
+#vulgā prōcēdūra stp_target_rand_config(@Stp_Target_Config c; f64 mult; f64 half_packets; f64 maximum; -> n64;) {
+ sī stp_math_finite(half_packets,) == 0 || (half_packets > 0.0) == 0 { #refer 1; }
+ c.random.enabled% = 1; c.random.mult% = mult; c.random.alpha% = -stp_target_expm1(-0.6931471805599453 / half_packets,); c.random.max% = maximum;
+ #refer stp_target_config_validate(c,);
+}
+#vulgā prōcēdūra stp_target_configuration(@Stp_Target_Config c; -> n64; f64; f64; n64;) {
+ sī c.active% == 0 { #refer (0, 0.0, 0.0, STP_TARGET_MIX_SEED,); }
+ sī c.profile% == 1 { #refer (1, 0.04354000000000002, 333.33333333333337, STP_TARGET_MIX_SEED,); }
+ #refer (2, 0.005739999999999967, 33.333333333333336, STP_TARGET_MIX_SEED,);
+}
+#vulgā prōcēdūra stp_target_risk_init(@Stp_Target_Risk_State s;) {
+ s.rate% = 0; s.anchor% = 0; s.latest_rtt_ns% = 0; s.min_rtt_ns% = 0; s.qd_ref_ns% = 0; s.mode% = 0;
+ s.smoothed_rtt_ns% = 0; s.has_latch% = 0; s.latch_ns% = 0; s.has_event% = 0; s.event_ns% = 0;
+ s.random.p% = 0.0; s.random.bg_packets% = 0; s.random.bg_lost% = 0; s.random.p_base% = 0.0; s.rand_guard_until_ns% = 0;
+}
+#vulgā prōcēdūra stp_target_same_connection(@Stp_Target_Risk_State a; @Stp_Target_Risk_State b; -> n64;) { #refer a == b; }
+prōcēdūra stp_target_ramp(f64 x; f64 lo; f64 hi; -> f64;) { #refer stp_math_clamp((x - lo) / (hi - lo), 0.0, 1.0,); }
+#vulgā prōcēdūra stp_target_raw_risk(@Stp_Target_Risk_State s; @Stp_Target_Risk_Config c; -> f64;) {
+ f64 cc = 1.0; sī s.anchor% != 0 { cc = stp_target_ramp((f64)s.rate% / (f64)s.anchor%, c.lo%, c.hi%,); }
+ f64 queue = cc; sī s.qd_ref_ns% != 0 { queue = stp_target_ramp((f64)stp_math_sub(s.latest_rtt_ns%, s.min_rtt_ns%,) / (f64)s.qd_ref_ns%, c.lo2%, c.hi2%,); }
+ sī c.src% == 1 { #refer cc; } sī c.src% == 2 { #refer queue; } sī c.src% == 3 { #refer stp_math_fmax(cc, queue,); } #refer stp_math_fmin(cc, queue,);
+}
+#vulgā prōcēdūra stp_target_background_risk(@Stp_Target_Risk_State s; @Stp_Target_Risk_Config c; -> f64;) {
+ f64 cc = 0.0; f64 queue = 0.0;
+ sī s.anchor% != 0 { cc = stp_target_ramp((f64)s.rate% / (f64)s.anchor%, c.lo%, c.hi%,); }
+ sī s.qd_ref_ns% != 0 { queue = stp_target_ramp((f64)stp_math_sub(s.latest_rtt_ns%, s.min_rtt_ns%,) / (f64)s.qd_ref_ns%, c.lo2%, c.hi2%,); }
+ sī c.src% == 1 { #refer cc; } sī c.src% == 2 { #refer queue; } sī c.src% == 3 { #refer stp_math_fmax(cc, queue,); }
+ sī s.anchor% == 0 { #refer queue; } sī s.qd_ref_ns% == 0 { #refer cc; } #refer stp_math_fmin(cc, queue,);
+}
+#vulgā prōcēdūra stp_target_update_latch(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now;) {
+ sī c.risk.enabled% == 0 || c.risk.has_hold% == 0 { #refer; }
+ sī s.has_latch% {
+  n64 event = s.has_event% && s.event_ns% > s.latch_ns%; f64 elapsed = (f64)stp_math_sub(now, s.latch_ns%,); f64 duration = c.risk.hold_max_rtts% * (f64)s.smoothed_rtt_ns%;
+  sī event { elapsed = (f64)stp_math_sub(now, s.event_ns%,); duration = c.risk.hold_rtts% * (f64)s.smoothed_rtt_ns%; }
+  sī s.smoothed_rtt_ns% != 0 && elapsed >= duration { s.has_latch% = 0; }
+ }
+ sī s.has_latch% == 0 && stp_target_raw_risk(s, c.risk,) >= 1.0 { s.has_latch% = 1; s.latch_ns% = now; }
+}
+#vulgā prōcēdūra stp_target_risk_rate(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; n64 rate; n64 anchor; n64 mode; n64 smoothed_rtt_ns;) {
+ s.rate% = rate; s.anchor% = anchor; s.mode% = mode; s.smoothed_rtt_ns% = smoothed_rtt_ns; stp_target_update_latch(s, c, now,);
+}
+#vulgā prōcēdūra stp_target_risk_rtt(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; n64 sample_ns; n64 min_rtt_ns;) {
+ s.latest_rtt_ns% = sample_ns; s.min_rtt_ns% = min_rtt_ns; stp_target_update_latch(s, c, now,);
+}
+#vulgā prōcēdūra stp_target_rand_queue_guard(@Stp_Target_Risk_State s; n64 queue_signal; n64 now; n64 rtt_ns; f64 guard_rtts; n64 recovery_rtts;) {
+ sī queue_signal == 0 { #refer; } n64 duration = 0xffffffffffffffff;
+ sī rtt_ns != 0 { duration = stp_math_u64((f64)rtt_ns * stp_math_fmax(guard_rtts, (f64)recovery_rtts,),); }
+ s.rand_guard_until_ns% = stp_math_max(s.rand_guard_until_ns%, stp_math_add(now, duration,),);
+}
+#vulgā prōcēdūra stp_target_risk_congestion(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; n64 anchor; n64 rtt_ns; f64 guard_rtts; n64 recovery_rtts; n64 queue_signal;) {
+ stp_target_update_latch(s, c, now,); s.anchor% = anchor; s.has_event% = 1; s.event_ns% = now;
+ sī c.random.enabled% { stp_target_rand_queue_guard(s, queue_signal, now, rtt_ns, guard_rtts, recovery_rtts,); }
+ n64 qd = stp_math_sub(s.latest_rtt_ns%, s.min_rtt_ns%,); sī qd != 0 { s.qd_ref_ns% = qd; } stp_target_update_latch(s, c, now,);
+}
+#vulgā prōcēdūra stp_target_rand_background(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; n64 outage; -> n64;) {
+ sī c.random.enabled% == 0 { #refer 0; } stp_target_update_latch(s, c, now,);
+ sī outage != 0 || now <= s.rand_guard_until_ns% { #refer 0; }
+ sī c.risk.enabled% == 0 { #refer 1; } #refer stp_target_background_risk(s, c.risk,) == 0.0;
+}
+#vulgā prōcēdūra stp_target_rand_resolved(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 background; n64 lost;) {
+ sī background == 0 || c.random.enabled% == 0 { #refer; }
+ s.random.bg_packets% = stp_math_add(s.random.bg_packets%, 1,); s.random.bg_lost% = stp_math_add(s.random.bg_lost%, lost != 0,);
+ f64 loss = 0.0; sī lost { loss = 1.0; } s.random.p% += c.random.alpha% * (loss - s.random.p%);
+}
+// Round ties away from zero BEFORE saturating the Rust float-to-u64 cast.
+// Adding .5 first would round next_down(.5) to 1 and is not Rust round().
+prōcēdūra stp_target_round_u64(f64 x; -> n64;) {
+ n64 n = stp_math_u64(x,); sī x - (f64)n >= 0.5 && n != 0xffffffffffffffff { n += 1; } #refer n;
+}
+#vulgā prōcēdūra stp_target_rand_counters(@Stp_Target_Risk_State s; @Stp_Target_Config c; -> n64; n64; n64; n64;) {
+ sī c.random.enabled% == 0 { #refer (0, 0, 0, 0,); }
+ #refer (s.random.bg_packets%, s.random.bg_lost%, stp_target_round_u64(s.random.p% * 1000000.0,), stp_target_round_u64(s.random.p_base% * 1000000.0,),);
+}
+prōcēdūra stp_target_decision_risk(@Stp_Target_Risk_State s; @Stp_Target_Risk_Config c; n64 step; -> f64;) {
+ f64 raw = stp_target_raw_risk(s, c,); sī step { sī raw >= 1.0 || (c.has_hold% && s.has_latch%) { #refer 1.0; } #refer 0.0; } #refer raw;
+}
+#vulgā prōcēdūra stp_target_admission_from(@Stp_Target_Risk_State s; @Stp_Target_Risk_Config c; f64 base; @Stp_Target_Risk_Admission a;) {
+ a.risk% = 0.0; a.p_eff% = 0.0; a.rate_over_anchor% = 0.0; a.p_base% = 0.0;
+ sī s.anchor% { a.rate_over_anchor% = (f64)s.rate% / (f64)s.anchor%; }
+ a.queue_delay_us% = (f64)stp_math_sub(s.latest_rtt_ns%, s.min_rtt_ns%,) / 1000.0; a.qd_ref_us% = (f64)s.qd_ref_ns% / 1000.0; a.mode% = s.mode%;
+ sī c.enabled% { a.risk% = stp_target_decision_risk(s, c, c.step% == 1,); a.p_eff% = base + (c.phi% - base) * a.risk%; }
+}
+#vulgā prōcēdūra stp_target_risk_admission(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; @Stp_Target_Risk_Admission a;) {
+ stp_target_update_latch(s, c, now,); f64 base = 0.0; sī c.risk.enabled% || c.random.enabled% { base = c.p%; }
+ sī c.random.enabled% == 0 { stp_target_admission_from(s, c.risk, base, a,); #refer; }
+ f64 p_base = stp_math_fmin(stp_math_fmax(c.random.mult% * s.random.p%, base,), c.random.max%,);
+ @Stp_Target_Risk_Config risk = campō_adlocā<Stp_Target_Risk_Config,>(1,).i; risk% = c.risk%; risk.phi% = stp_math_fmax(risk.phi%, p_base,);
+ stp_target_admission_from(s, risk, p_base, a,); sī c.risk.enabled% == 0 { a.p_eff% = p_base; } a.p_base% = p_base; s.random.p_base% = p_base;
+}
+#vulgā prōcēdūra stp_target_duplicate_at_risk(n64 enabled; f64 risk; -> n64;) { #refer enabled != 0 && risk >= 1.0; }
+#vulgā prōcēdūra stp_target_duplicate_now(@Stp_Target_Risk_State s; @Stp_Target_Config c; n64 now; -> n64;) {
+ sī c.duplicate% == 0 { #refer 0; } stp_target_update_latch(s, c, now,);
+ sī c.risk.enabled% == 0 { #refer 0; }
+ #refer stp_target_duplicate_at_risk(1, stp_target_decision_risk(s, c.risk, c.risk.step% != 0,),);
+}
+#vulgā prōcēdūra stp_target_draw(n64 sequence; -> n64;) {
+ n64 z = STP_TARGET_MIX_SEED + sequence * 0x9e3779b97f4a7c15;
+ z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9; z = (z ^ (z >> 27)) * 0x94d049bb133111eb; #refer z ^ (z >> 31);
+}
+// Exact upstream grouping/order. K/R are Rust u32 values, so their loop
+// indices fit signed64. Explicit signed casts avoid costly full-u64 conversion.
+prōcēdūra stp_target_tail_delivery(n64 k; n64 r; f64 p; -> f64; n64;) {
+ n64 n = k + r; n64 mode = stp_math_min(stp_math_u64((f64)(s64)(n + 1) * p,), n,);
+ f64 total = 1.0; f64 good = 0.0; sī mode <= r { good = 1.0; } n64 terms = 1; f64 mass = 1.0; n64 i = mode;
+ dum i > 0 {
+  f64 q = (f64)(s64)i / (f64)(s64)(n - i + 1) * (1.0 - p) / p;
+  sī q < 1.0 { sī mass * q / (1.0 - q) <= trānsmūtā<f64,>(0x3c90000000000000,) * total { #dēsine; } }
+  mass *= q; i -= 1; terms += 1; total += mass; sī i <= r { good += mass; }
+ }
+ mass = 1.0; i = mode;
+ dum i < n {
+  f64 q = (f64)(s64)(n - i) / (f64)(s64)(i + 1) * p / (1.0 - p);
+  sī q < 1.0 { sī mass * q / (1.0 - q) <= trānsmūtā<f64,>(0x3c90000000000000,) * total { #dēsine; } }
+  mass *= q; i += 1; terms += 1; total += mass; sī i <= r { good += mass; }
+ } #refer (stp_math_clamp(good / total, 0.0, 1.0,), terms,);
+}
+#vulgā prōcēdūra stp_target_delivery(n64 k; n64 r; f64 p; n64 tail; -> f64; n64;) {
+ sī tail { f64 d; n64 terms; (d, terms,) = stp_target_tail_delivery(k, r, p,); #refer (d, terms,); }
+ n64 n = k + r; n64 mode = stp_math_min(stp_math_u64((f64)(s64)(n + 1) * p,), n,);
+ f64 total = 1.0; f64 good = 0.0; sī mode <= r { good = 1.0; } f64 mass = 1.0; n64 i = mode;
+ dum i > 0 {
+  mass *= (f64)(s64)i / (f64)(s64)(n - i + 1) * (1.0 - p) / p;
+  // For valid binomial p, all subsequent ratios are finite: zero stays zero.
+  sī mass == 0.0 { #dēsine; } i -= 1; total += mass; sī i <= r { good += mass; }
+ }
+ mass = 1.0; i = mode;
+ dum i < n {
+  mass *= (f64)(s64)(n - i) / (f64)(s64)(i + 1) * p / (1.0 - p);
+  sī mass == 0.0 { #dēsine; } i += 1; total += mass; sī i <= r { good += mass; }
+ } #refer (stp_math_clamp(good / total, 0.0, 1.0,), n + 1,);
+}
+#vulgā prōcēdūra stp_target_root_source_upper(n64 total; n64 min_block; -> n64;) {
+ sī total == 0 { #refer 0; } n64 units = stp_math_max(total / (min_block + 1), 1,); #refer units + (total - units) / min_block;
+}
+prōcēdūra stp_target_powf(f64 x; f64 e; -> f64;) {
+ // e=1 is the frozen policy; the identity avoids libm approximation entirely.
+ sī e == 1.0 { #refer x; } sī e == 0.0 || x == 1.0 { #refer 1.0; }
+ sī x == 0.0 { sī e > 0.0 { #refer 0.0; } #refer trānsmūtā<f64,>(0x7ff0000000000000,); }
+ sī x < 0.0 || x != x || e != e { #refer trānsmūtā<f64,>(0x7ff8000000000000,); }
+ sī stp_math_finite(e,) == 0 { sī (x > 1.0) == (e > 0.0) { #refer trānsmūtā<f64,>(0x7ff0000000000000,); } #refer 0.0; }
+ sī stp_math_finite(x,) == 0 { sī e > 0.0 { #refer x; } #refer 0.0; }
+ #refer stp_math_exp(e * stp_math_ln(x,),);
+}
+prōcēdūra stp_target_parameters(@Stp_Target_Config c; n64 profile; -> n64; f64; f64; f64;) {
+ sī c.has_override% { #refer (0, c.p%, c.h%, c.e%,); }
+ sī profile == 1 { #refer (0, 0.04354000000000002, 333.33333333333337, 1.0,); }
+ sī profile == 2 { #refer (0, 0.005739999999999967, 33.333333333333336, 1.0,); } #refer (3, 0.0, 0.0, 0.0,);
+}
+#vulgā prōcēdūra stp_target_reserve_upper(n64 k; f64 p; f64 target; n64 max_k; -> n64; n64;) {
+ n64 tail = k > STP_TARGET_MAX_K; f64 d; n64 terms; (d, terms,) = stp_target_delivery(k, 0, p, tail,);
+ n64 hi = 0; sī (1.0 - d <= target) == 0 {
+  hi = 1; (d, terms,) = stp_target_delivery(k, hi, p, tail,);
+  dum (1.0 - d <= target) == 0 { sī hi > max_k / 2 { #refer (6, 0,); } hi *= 2; (d, terms,) = stp_target_delivery(k, hi, p, tail,); }
+  n64 lo = 0; dum lo + 1 < hi { n64 mid = (lo + hi) / 2; (d, terms,) = stp_target_delivery(k, mid, p, tail,); sī 1.0 - d <= target { hi = mid; } nisī { lo = mid; } }
+ } #refer (0, hi,);
+}
+// has_loss / has_epsilon encode Option<(p,Option<epsilon>)>.
+#vulgā prōcēdūra stp_target_plan_with_policy_max(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; n64 has_loss; f64 loss; n64 has_epsilon; f64 epsilon; n64 max_k; @Stp_Target_Plan out; -> n64;) {
+ sī max_k > STP_TARGET_MAX_TAIL_K || k == 0 || k > max_k || selector < 1 || selector > 2 { #refer 2; }
+ n64 status; f64 p; f64 h; f64 e; (status, p, h, e,) = stp_target_parameters(c, profile,); sī status { #refer status; }
+ sī has_loss { p = loss; } sī stp_math_finite(p,) == 0 || (p > 0.0 && p < 1.0) == 0 { #refer 4; }
+ f64 target = p / (1.0 + stp_target_powf((f64)k / h, e,)); sī has_loss && has_epsilon { target = epsilon; }
+ sī stp_math_finite(target,) == 0 || (target > 0.0 && target <= 1.0) == 0 || (max_k > STP_TARGET_MAX_K && target == 1.0) { #refer 5; }
+ n64 hi; (status, hi,) = stp_target_reserve_upper(k, p, target, max_k,); sī status { #refer status; }
+ n64 lo = stp_math_sub(hi, 1,); f64 dlo; f64 dhi; n64 terms;
+ (dlo, terms,) = stp_target_delivery(k, lo, p, k > STP_TARGET_MAX_K,); (dhi, terms,) = stp_target_delivery(k, hi, p, k > STP_TARGET_MAX_K,);
+ f64 w = 0.0; sī dhi > dlo { w = stp_math_clamp((1.0 - target - dlo) / (dhi - dlo), 0.0, 1.0,); }
+ n64 threshold = stp_math_u64(w * trānsmūtā<f64,>(0x43f0000000000000,),); n64 proactive = lo; sī selector == 1 || w == 1.0 || mix_draw < threshold { proactive = hi; }
+ out.k% = k; out.proactive% = proactive; out.lower% = lo; out.upper% = hi; out.upper_probability% = w; out.mix_threshold% = threshold; out.mix_draw% = mix_draw; #refer 0;
+}
+#vulgā prōcēdūra stp_target_frozen_plan(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Plan out; -> n64;) {
+ #refer stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, 0, 0.0, 0, 0.0, STP_TARGET_MAX_K, out,);
+}
+#vulgā prōcēdūra stp_target_plan_at_admission(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Risk_Admission a; @Stp_Target_Plan out; -> n64;) {
+ #refer stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, c.risk.enabled% || c.random.enabled%, a.p_eff%, c.risk.enabled% && c.risk.has_eps%, c.risk.eps%, STP_TARGET_MAX_K, out,);
+}
+#vulgā prōcēdūra stp_target_validate_unit_extent(n64 offset; n64 len; n64 total; -> n64;) {
+ sī offset > 0xffffffff || len == 0 || len > 0xffffffff || total == 0 || total > 0xffffffff || offset + len > total { #refer 7; } #refer 0;
+}
+#vulgā prōcēdūra stp_target_unit_loss(@Stp_Target_Config c; n64 profile; n64 has_loss; f64 loss; n64 has_epsilon; f64 epsilon; n64 offset; n64 len; n64 total; -> n64; f64; f64;) {
+ n64 status = stp_target_validate_unit_extent(offset, len, total,); sī status { #refer (status, 0.0, 0.0,); }
+ f64 p; f64 h; f64 e; (status, p, h, e,) = stp_target_parameters(c, profile,); sī status { #refer (status, 0.0, 0.0,); } sī has_loss { p = loss; }
+ sī stp_math_finite(p,) == 0 || (p > 0.0 && p < 1.0) == 0 || stp_math_finite(h,) == 0 || (h > 0.0) == 0 || stp_math_finite(e,) == 0 || (e > 0.0) == 0 { #refer (8, 0.0, 0.0,); }
+ f64 root_eps = p / (1.0 + stp_target_powf((f64)stp_target_root_source_upper(total, c.min_block%,) / h, e,)); sī has_loss && has_epsilon { root_eps = epsilon; }
+ f64 unit_eps = root_eps * ((f64)len / (f64)total);
+ sī stp_math_finite(root_eps,) == 0 || (root_eps > 0.0 && root_eps <= 1.0) == 0 || stp_math_finite(unit_eps,) == 0 || (unit_eps > 0.0 && unit_eps <= 1.0) == 0 { #refer (9, 0.0, 0.0,); } #refer (0, p, unit_eps,);
+}
+#vulgā prōcēdūra stp_target_plan_at_unit_admission(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 root_draw; @Stp_Target_Risk_Admission a; n64 unit_offset; n64 unit_len; n64 root_total; @Stp_Target_Plan out; -> n64;) {
+ n64 status = stp_target_validate_unit_extent(unit_offset, unit_len, root_total,); sī status { #refer status; }
+ sī unit_len == root_total { #refer stp_target_plan_at_admission(c, k, selector, profile, root_draw, a, out,); }
+ f64 p; f64 epsilon; (status, p, epsilon,) = stp_target_unit_loss(c, profile, c.risk.enabled% || c.random.enabled%, a.p_eff%, c.risk.enabled% && c.risk.has_eps%, c.risk.eps%, unit_offset, unit_len, root_total,);
+ sī status { #refer status; } n64 mix_draw = stp_target_draw(root_draw ^ (0x554e495400000000 | unit_offset),);
+ #refer stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, 1, p, 1, epsilon, STP_TARGET_MAX_K, out,);
+}
+#vulgā prōcēdūra stp_target_adaptive_unit_packet_upper(@Stp_Target_Config c; n64 k; n64 profile; @Stp_Target_Risk_Admission a; n64 root_total; -> n64; n64;) {
+ sī k == 0 || k > STP_TARGET_MAX_K { #refer (2, 0,); }
+ n64 status; f64 p; f64 epsilon; (status, p, epsilon,) = stp_target_unit_loss(c, profile, c.risk.enabled% || c.random.enabled%, a.p_eff%, c.risk.enabled% && c.risk.has_eps%, c.risk.eps%, 0, c.min_block% + 1, root_total,);
+ sī status { #refer (status, 0,); } n64 upper; (status, upper,) = stp_target_reserve_upper(k, p, epsilon, STP_TARGET_MAX_K,); sī status { #refer (status, 0,); } #refer (0, k + upper,);
+}
+#vulgā prōcēdūra stp_target_tail_from(@Stp_Target_Config c; n64 k; n64 remaining; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Risk_State s; n64 rtt_ns; f64 root_base; @Stp_Target_Tail_Plan out; -> n64;) {
+ out.risk% = 0.0; out.k% = 0; out.added% = 0; sī c.has_tail% == 0 { #refer 0; } sī c.risk.enabled% == 0 { #refer 10; }
+ sī k > STP_TARGET_MAX_TAIL_K || stp_math_finite(c.tail_rtts%,) == 0 || (c.tail_rtts% > 0.0) == 0 || stp_math_finite(root_base,) == 0 || (root_base >= 0.0 && root_base < 1.0) == 0 { #refer 11; }
+ @Stp_Target_Risk_Admission a = campō_adlocā<Stp_Target_Risk_Admission,>(1,).i; @Stp_Target_Risk_Config risk = campō_adlocā<Stp_Target_Risk_Config,>(1,).i; risk% = c.risk%; f64 base = 0.005; sī c.has_override% { base = c.p%; }
+ sī root_base > 0.0 { base = root_base; risk.phi% = stp_math_fmax(risk.phi%, root_base,); } stp_target_admission_from(s, risk, base, a,);
+ n64 kt = stp_math_u64(stp_math_fmin((f64)stp_math_ceil(((f64)s.rate% / 1000000.0) * ((f64)rtt_ns / 1000000000.0) * c.tail_rtts%,), (f64)k,),);
+ n64 reserve = 0; sī kt != 0 {
+  @Stp_Target_Plan plan = campō_adlocā<Stp_Target_Plan,>(1,).i; n64 max_k = STP_TARGET_MAX_K; sī kt > STP_TARGET_MAX_K { max_k = STP_TARGET_MAX_TAIL_K; }
+  n64 status = stp_target_plan_with_policy_max(c, kt, selector, profile, stp_target_draw(mix_draw ^ 0x5441494c5f525356,), 1, a.p_eff%, c.risk.has_eps%, c.risk.eps%, max_k, plan,);
+  sī status { #refer status; } reserve = plan.proactive%;
+ } out.risk% = a.risk%; out.k% = kt; out.added% = stp_math_sub(reserve, remaining,); #refer 0;
+}
+#vulgā prōcēdūra stp_target_tail_plan(@Stp_Target_Config c; @Stp_Target_Risk_State s; n64 now; n64 k; n64 remaining; n64 selector; n64 mix_draw; f64 root_base; @Stp_Target_Tail_Plan out; -> n64;) {
+ sī c.has_tail% { stp_target_update_latch(s, c, now,); } #refer stp_target_tail_from(c, k, remaining, selector, c.profile%, mix_draw, s, s.smoothed_rtt_ns%, root_base, out,);
+}

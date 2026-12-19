@@ -1,0 +1,52 @@
+// Pure arithmetic used by the STP policy port. No libc/libm or foreign runtime.
+// Policy algorithms derived from Shielded Labs STP fc4d161 (MIT; see license).
+#vulgā prōcēdūra stp_math_min(n64 a; n64 b; -> n64;) { sī a < b { #refer a; } #refer b; }
+#vulgā prōcēdūra stp_math_max(n64 a; n64 b; -> n64;) { sī a > b { #refer a; } #refer b; }
+#vulgā prōcēdūra stp_math_sub(n64 a; n64 b; -> n64;) { sī a < b { #refer 0; } #refer a - b; }
+#vulgā prōcēdūra stp_math_add(n64 a; n64 b; -> n64;) { sī a > 0xffffffffffffffff - b { #refer 0xffffffffffffffff; } #refer a + b; }
+#vulgā prōcēdūra stp_math_mul(n64 a; n64 b; -> n64;) { sī b && a > 0xffffffffffffffff / b { #refer 0xffffffffffffffff; } #refer a * b; }
+#vulgā prōcēdūra stp_math_div_ceil(n64 a; n64 b; -> n64;) { #refer a / b + (a ? b != 0); }
+#vulgā prōcēdūra stp_math_fmin(f64 a; f64 b; -> f64;) { sī a != a { #refer b; } sī b < a { #refer b; } #refer a; }
+#vulgā prōcēdūra stp_math_fmax(f64 a; f64 b; -> f64;) { sī a != a { #refer b; } sī b > a { #refer b; } #refer a; }
+#vulgā prōcēdūra stp_math_clamp(f64 a; f64 lo; f64 hi; -> f64;) { sī a < lo { #refer lo; } sī a > hi { #refer hi; } #refer a; }
+#vulgā prōcēdūra stp_math_finite(f64 a; -> n64;) { #refer (trānsmūtā<n64,>(a,) & 0x7ff0000000000000) != 0x7ff0000000000000; }
+// Rust float-to-unsigned conversion saturates, unlike the machine instruction.
+#vulgā prōcēdūra stp_math_u64(f64 a; -> n64;) { sī (a > 0.0) == 0 { #refer 0; } sī a >= trānsmūtā<f64,>(0x43f0000000000000,) { #refer 0xffffffffffffffff; } #refer (n64)a; }
+#vulgā prōcēdūra stp_math_ceil(f64 a; -> n64;) { n64 n = stp_math_u64(a,); sī (f64)n < a && n != 0xffffffffffffffff { n += 1; } #refer n; }
+#vulgā prōcēdūra stp_math_powi(f64 a; n64 n; -> f64;) { f64 r = 1.0; dum n { sī n & 1 { r *= a; } n = n >> 1; sī n { a *= a; } } #refer r; }
+// Range-reduced natural logarithm: atanh series, |z| <= .171573.
+#vulgā prōcēdūra stp_math_ln(f64 x; -> f64;) {
+    n64 bits = trānsmūtā<n64,>(x,); s64 e = (s64)((bits >> 52) & 2047) - 1023;
+    sī e == -1023 { x *= 18014398509481984.0; bits = trānsmūtā<n64,>(x,); e = (s64)((bits >> 52) & 2047) - 1023 - 54; }
+    f64 m = trānsmūtā<f64,>((bits & 0xfffffffffffff) | 0x3ff0000000000000,);
+    sī m > 1.4142135623730951 { m *= 0.5; e += 1; }
+    f64 z = (m - 1.0) / (m + 1.0); f64 zz = z * z; f64 term = z; f64 sum = z;
+    dum n64 i = 3; i <= 49 { term *= zz; sum += term / (f64)i; i += 2; }
+    #refer (f64)e * 0.6931471803691238 + (2.0 * sum + (f64)e * trānsmūtā<f64,>(0x3dea39ef35793c76,));
+}
+#vulgā prōcēdūra stp_math_exp(f64 x; -> f64;) {
+    sī x > 709.782712893384 { #refer trānsmūtā<f64,>(0x7ff0000000000000,); }
+    sī x < -745.1332191019411 { #refer 0.0; }
+    f64 nf = x * 1.4426950408889634; s64 n = (s64)nf;
+    sī nf >= 0.0 { sī nf - (f64)n >= 0.5 { n += 1; } } nisī { sī (f64)n - nf >= 0.5 { n -= 1; } }
+    f64 r = (x - (f64)n * 0.6931471803691238) - (f64)n * trānsmūtā<f64,>(0x3dea39ef35793c76,);
+    f64 term = 1.0; f64 sum = 1.0;
+    dum n64 i = 1; i <= 20 { term *= r / (f64)i; sum += term; i += 1; }
+    sī n > 1023 { #refer sum * 2.0 * trānsmūtā<f64,>(0x7fe0000000000000,); }
+    sī n < -1022 { #refer sum * trānsmūtā<f64,>((n64)(n + 1077) << 52,) * (1.0 / 18014398509481984.0); }
+    #refer sum * trānsmūtā<f64,>((n64)(n + 1023) << 52,);
+}
+#vulgā prōcēdūra stp_math_pow(f64 x; n64 n; -> f64;) { sī n == 0 { #refer 1.0; } #refer stp_math_exp((f64)n * stp_math_ln(x,),); }
+// Full 64x64 product, divided without truncating the 128-bit intermediate.
+// Saturated quotient; round_up selects ceiling instead of floor.
+#vulgā prōcēdūra stp_math_mul_div(n64 a; n64 b; n64 d; n64 round_up; -> n64;) {
+    adfirmā(d != 0,); n64 a0 = a & 0xffffffff; n64 a1 = a >> 32; n64 b0 = b & 0xffffffff; n64 b1 = b >> 32;
+    n64 p0 = a0 * b0; n64 p1 = a0 * b1; n64 p2 = a1 * b0;
+    n64 mid = (p0 >> 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff);
+    n64 hi = a1 * b1 + (p1 >> 32) + (p2 >> 32) + (mid >> 32); n64 lo = (mid << 32) | (p0 & 0xffffffff);
+    sī hi >= d { #refer 0xffffffffffffffff; }
+    sī hi == 0 { n64 q = lo / d; sī round_up && (lo ? d) { q = stp_math_add(q, 1,); } #refer q; }
+    n64 rem = hi; n64 q = 0; n64 i = 64;
+    dum i { i -= 1; n64 carry = rem >> 63; rem = (rem << 1) | ((lo >> i) & 1); sī carry || rem >= d { rem -= d; q |= 1 << i; } }
+    sī round_up && rem { q = stp_math_add(q, 1,); } #refer q;
+}

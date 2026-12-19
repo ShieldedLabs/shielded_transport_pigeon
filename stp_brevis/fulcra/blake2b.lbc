@@ -1,0 +1,100 @@
+// Pure Brevis BLAKE2b-512 (RFC 7693) and HMAC-BLAKE2b-512 (RFC 2104).
+// Independent implementation from the specifications; no runtime/FFI imports.
+// n64 additions intentionally wrap. Byte input may be empty. Output is 64 bytes.
+// Streaming contexts are single-use: final wipes them; init before reuse.
+commūnis [8]n64 stp_b2_iv = n64.[
+ 0x6a09e667f3bcc908,0xbb67ae8584caa73b,0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,
+ 0x510e527fade682d1,0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179, ];
+commūnis [192]n8 stp_b2_sigma = n8.[
+ 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+ 14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+ 11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,
+ 7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+ 9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,
+ 2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+ 12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,
+ 13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+ 6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,
+ 10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0,
+ 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+ 14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3, ];
+#vulgā plexus Stp_Blake2b { [8]n64 h; [128]n8 buf; n64 used; n64 low; n64 high; }
+prōcēdūra stp_b2_load(@n8 p; -> n64;) {
+ n64 v = 0;
+ dum n64 i = 0; i < 8 { v = v | ((n64)(p + (@n8)i)% << (8 * i)); i += 1; }
+ #refer v;
+}
+prōcēdūra stp_b2_store(@n8 p; n64 v;) {
+ dum n64 i = 0; i < 8 { (p + (@n8)i)% = (n8)((v >> (8 * i)) & 255); i += 1; }
+}
+prōcēdūra stp_b2_rotr(n64 v; n64 r; -> n64;) { #refer (v >> r) | (v << (64 - r)); }
+prōcēdūra stp_b2_g(@[16]n64 v; n64 a; n64 b; n64 c; n64 d; n64 x; n64 y;) {
+ v[a]% = v[a]% + v[b]% + x; v[d]% = stp_b2_rotr(v[d]% ^ v[a]%,32,);
+ v[c]% += v[d]%; v[b]% = stp_b2_rotr(v[b]% ^ v[c]%,24,);
+ v[a]% = v[a]% + v[b]% + y; v[d]% = stp_b2_rotr(v[d]% ^ v[a]%,16,);
+ v[c]% += v[d]%; v[b]% = stp_b2_rotr(v[b]% ^ v[c]%,63,);
+}
+prōcēdūra stp_b2_compress(@Stp_Blake2b c; n64 last;) {
+ @[16]n64 m = campō_adlocā<[16]n64,>(1,).i;
+ @[16]n64 v = campō_adlocā<[16]n64,>(1,).i;
+ dum n64 i = 0; i < 16 { m[i]% = stp_b2_load((@n8)c.buf + (@n8)(8*i),); i += 1; }
+ dum n64 i = 0; i < 8 { v[i]% = c.h[i]%; v[i+8]% = stp_b2_iv[i]%; i += 1; }
+ v[12]% = v[12]% ^ c.low%; v[13]% = v[13]% ^ c.high%; v[14]% = v[14]% ^ (0 - last);
+ dum n64 r = 0; r < 12 {
+  n64 s = 16*r;
+  stp_b2_g(v,0,4,8,12,m[stp_b2_sigma[s]%]%,m[stp_b2_sigma[s+1]%]%,);
+  stp_b2_g(v,1,5,9,13,m[stp_b2_sigma[s+2]%]%,m[stp_b2_sigma[s+3]%]%,);
+  stp_b2_g(v,2,6,10,14,m[stp_b2_sigma[s+4]%]%,m[stp_b2_sigma[s+5]%]%,);
+  stp_b2_g(v,3,7,11,15,m[stp_b2_sigma[s+6]%]%,m[stp_b2_sigma[s+7]%]%,);
+  stp_b2_g(v,0,5,10,15,m[stp_b2_sigma[s+8]%]%,m[stp_b2_sigma[s+9]%]%,);
+  stp_b2_g(v,1,6,11,12,m[stp_b2_sigma[s+10]%]%,m[stp_b2_sigma[s+11]%]%,);
+  stp_b2_g(v,2,7,8,13,m[stp_b2_sigma[s+12]%]%,m[stp_b2_sigma[s+13]%]%,);
+  stp_b2_g(v,3,4,9,14,m[stp_b2_sigma[s+14]%]%,m[stp_b2_sigma[s+15]%]%,);
+  r += 1;
+ }
+ dum n64 i = 0; i < 8 { c.h[i]% = c.h[i]% ^ v[i]% ^ v[i+8]%; i += 1; }
+ dum n64 i = 0; i < 16 { m[i]% = 0; v[i]% = 0; i += 1; }
+}
+prōcēdūra stp_b2_count(@Stp_Blake2b c; n64 count;) {
+ n64 old = c.low%; c.low% += count; sī c.low% < old { c.high% += 1; }
+}
+#vulgā prōcēdūra stp_blake2b_init(@Stp_Blake2b c;) {
+ dum n64 i = 0; i < 8 { c.h[i]% = stp_b2_iv[i]%; i += 1; }
+ c.h[0]% = c.h[0]% ^ 0x01010040; c.used% = 0; c.low% = 0; c.high% = 0;
+ dum n64 i = 0; i < 128 { c.buf[i]% = 0; i += 1; }
+}
+#vulgā prōcēdūra stp_blake2b_update(@Stp_Blake2b c; @n8 input; n64 len;) {
+ n64 at = 0;
+ dum at < len {
+  sī c.used% == 128 { stp_b2_count(c,128,); stp_b2_compress(c,0,); c.used% = 0; }
+  n64 take = 128 - c.used%; sī take > len-at { take = len-at; }
+  dum n64 i = 0; i < take { c.buf[c.used%+i]% = (input + (@n8)(at+i))%; i += 1; }
+  c.used% += take; at += take;
+ }
+}
+#vulgā prōcēdūra stp_blake2b_final(@Stp_Blake2b c; @n8 out64;) {
+ stp_b2_count(c,c.used%,);
+ dum n64 i = c.used%; i < 128 { c.buf[i]% = 0; i += 1; }
+ stp_b2_compress(c,1,);
+ dum n64 i = 0; i < 8 { stp_b2_store(out64+(@n8)(i*8),c.h[i]%,); c.h[i]% = 0; i += 1; }
+ dum n64 i = 0; i < 128 { c.buf[i]% = 0; i += 1; }
+ c.used% = 0; c.low% = 0; c.high% = 0;
+}
+#vulgā prōcēdūra stp_blake2b(@n8 input; n64 len; @n8 out64;) {
+ @Stp_Blake2b c = campō_adlocā<Stp_Blake2b,>(1,).i;
+ stp_blake2b_init(c,); stp_blake2b_update(c,input,len,); stp_blake2b_final(c,out64,);
+}
+#vulgā prōcēdūra stp_hmac_blake2b(@n8 key; n64 key_len; @n8 input; n64 len; @n8 out64;) {
+ @[128]n8 pad = campō_adlocā<[128]n8,>(1,).i;
+ @[64]n8 inner = campō_adlocā<[64]n8,>(1,).i;
+ @Stp_Blake2b c = campō_adlocā<Stp_Blake2b,>(1,).i;
+ dum n64 i = 0; i < 128 { pad[i]% = 0; i += 1; }
+ sī key_len > 128 { stp_blake2b(key,key_len,(@n8)pad,); }
+ nisī { dum n64 i = 0; i < key_len { pad[i]% = (key+(@n8)i)%; i += 1; } }
+ dum n64 i = 0; i < 128 { pad[i]% = pad[i]% ^ 0x36; i += 1; }
+ stp_blake2b_init(c,); stp_blake2b_update(c,(@n8)pad,128,); stp_blake2b_update(c,input,len,); stp_blake2b_final(c,(@n8)inner,);
+ dum n64 i = 0; i < 128 { pad[i]% = pad[i]% ^ 0x36 ^ 0x5c; i += 1; }
+ stp_blake2b_init(c,); stp_blake2b_update(c,(@n8)pad,128,); stp_blake2b_update(c,(@n8)inner,64,); stp_blake2b_final(c,out64,);
+ dum n64 i = 0; i < 128 { pad[i]% = 0; i += 1; }
+ dum n64 i = 0; i < 64 { inner[i]% = 0; i += 1; }
+}

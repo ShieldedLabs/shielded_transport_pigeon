@@ -1,0 +1,445 @@
+// ML-KEM-768 (FIPS 203): key generation from the 64-byte seed d||z,
+// encapsulation with caller-supplied 32-byte randomness m, decapsulation with
+// implicit rejection, and the section 7.2 encapsulation-key modulus check.
+// Used by the STP pqIK3 handshake (transport_stp/pq3.lbc).
+//
+// Pure computation over fulcra/keccak.lbc; no platform imports outside the DEMO
+// block, so it builds for Linux and Serenum (no libc). Coefficients are held in
+// [0, q) as n16 and reduced with a multiply-shift (no division, no
+// data-dependent branch); decapsulation compares and selects in constant time.
+//
+// Public API (sizes in bytes):
+//   mlkem768_keygen(dz 64, ek_out 1184, dk_out 2400)
+//   mlkem768_encaps(ek 1184, m 32, ct_out 1088, ss_out 32)
+//   mlkem768_decaps(dk 2400, ct 1088, ss_out 32)
+//   mlkem768_ek_check(ek 1184) -> n1   1 when every 12-bit coefficient is < q
+//
+// Self-test: clb ./ ./fulcra/ml_kem.lbc /tmp/ml_kem_test --target_linux_nolibc -r --ai -oDEMO
+
+#invocā "keccak.lbc"
+
+#vulgā prius MLKEM768_EK_BYTES = 1184;
+#vulgā prius MLKEM768_DK_BYTES = 2400;
+#vulgā prius MLKEM768_CT_BYTES = 1088;
+prius MLKEM_Q = 3329;
+
+commūnis [128]n16 mlkem_zetas = n16.[
+   1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+   296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+   289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+   2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+   17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+   1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+   1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+   2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+];
+commūnis [128]n16 mlkem_gammas = n16.[
+   17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+   1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+   1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+   939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+   1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+   1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+   2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+   1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+];
+
+/* x < 2^32 -> x mod q. 1290167 = floor(2^32 / q): the quotient estimate is
+ * floor(x/q) or one less, so one conditional subtract finishes. */
+prōcēdūra intexenda mlkem_csub(n64 r; -> n64;) {
+   n64 s = r - MLKEM_Q;
+   #refer s + (MLKEM_Q & (0 - (s >> 63)));
+}
+prōcēdūra intexenda mlkem_red(n64 x; -> n64;) {
+   n64 t = (x * 1290167) >> 32;
+   #refer mlkem_csub(x - t * MLKEM_Q,);
+}
+/* floor(v / q) for v < 2^32, without a divide instruction */
+prōcēdūra intexenda mlkem_divq(n64 v; -> n64;) {
+   n64 t = (v * 1290167) >> 32;
+   n64 r = v - t * MLKEM_Q;
+   #refer t + (((r - MLKEM_Q) >> 63) ^ 1);
+}
+
+prōcēdūra mlkem_ntt(@[256]n16 f;) {
+   n64 k = 1;
+   n64 len = 128;
+   dum len >= 2 {
+      n64 start = 0;
+      dum start < 256 {
+         n64 zeta = mlkem_zetas[k]%; k += 1;
+         n64 j = start;
+         dum j < start + len {
+            n64 t = mlkem_red(zeta * f[j + len]%,);
+            n64 a = f[j]%;
+            f[j + len]% = (n16)mlkem_csub(a + MLKEM_Q - t,);
+            f[j]% = (n16)mlkem_csub(a + t,);
+            j += 1;
+         }
+         start += 2 * len;
+      }
+      len = len >> 1;
+   }
+}
+
+prōcēdūra mlkem_invntt(@[256]n16 f;) {
+   n64 k = 127;
+   n64 len = 2;
+   dum len <= 128 {
+      n64 start = 0;
+      dum start < 256 {
+         n64 zeta = mlkem_zetas[k]%; k -= 1;
+         n64 j = start;
+         dum j < start + len {
+            n64 t = f[j]%;
+            n64 b = f[j + len]%;
+            f[j]% = (n16)mlkem_csub(t + b,);
+            f[j + len]% = (n16)mlkem_red(zeta * (b + MLKEM_Q - t),);
+            j += 1;
+         }
+         start += 2 * len;
+      }
+      len = len << 1;
+   }
+   dum n64 j = 0; j < 256 { f[j]% = (n16)mlkem_red(3303 * (n64)f[j]%,); j += 1; }
+}
+
+/* r += a o b in the NTT domain (FIPS 203 MultiplyNTTs, accumulated) */
+prōcēdūra mlkem_basemul_acc(@[256]n16 r; @[256]n16 a; @[256]n16 b;) {
+   dum n64 i = 0; i < 128 {
+      n64 a0 = a[2 * i]%; n64 a1 = a[2 * i + 1]%;
+      n64 b0 = b[2 * i]%; n64 b1 = b[2 * i + 1]%;
+      n64 c0 = mlkem_red(a0 * b0 + mlkem_red(a1 * b1,) * mlkem_gammas[i]%,);
+      n64 c1 = mlkem_red(a0 * b1 + a1 * b0,);
+      r[2 * i]% = (n16)mlkem_csub(r[2 * i]% + c0,);
+      r[2 * i + 1]% = (n16)mlkem_csub(r[2 * i + 1]% + c1,);
+      i += 1;
+   }
+}
+
+prōcēdūra mlkem_poly_zero(@[256]n16 r;) { dum n64 i = 0; i < 256 { r[i]% = 0; i += 1; } }
+prōcēdūra mlkem_poly_add(@[256]n16 r; @[256]n16 a;) { dum n64 i = 0; i < 256 { r[i]% = (n16)mlkem_csub(r[i]% + a[i]%,); i += 1; } }
+
+/* vector entry i of a [768]n16 */
+prōcēdūra intexenda mlkem_vp(@[768]n16 v; n64 i; -> @[256]n16;) { #refer (@[256]n16)((@n8)v + (@n8)(512 * i)); }
+
+/* SampleNTT(rho || j || i): rejection sampling from SHAKE128 */
+prōcēdūra mlkem_sample_ntt(@[256]n16 a; @n8 rho; n64 j; n64 i;) {
+   @[34]n8 seed = campō_adlocā<[34]n8,>(1,).i;
+   dum n64 t = 0; t < 32 { seed[t]% = (rho + (@n8)t)%; t += 1; }
+   seed[32]% = (n8)j; seed[33]% = (n8)i;
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   shake128_init(x,); keccak_absorb(x, (@n8)seed, 34,);
+   @[168]n8 buf = campō_adlocā<[168]n8,>(1,).i;
+   n64 n = 0;
+   dum n < 256 {
+      keccak_squeeze(x, (@n8)buf, 168,);
+      n64 p = 0;
+      dum p < 168 && n < 256 {
+         n64 b0 = buf[p]%; n64 b1 = buf[p + 1]%; n64 b2 = buf[p + 2]%;
+         n64 d1 = b0 | ((b1 & 15) << 8);
+         n64 d2 = (b1 >> 4) | (b2 << 4);
+         sī d1 < MLKEM_Q { a[n]% = (n16)d1; n += 1; }
+         sī d2 < MLKEM_Q && n < 256 { a[n]% = (n16)d2; n += 1; }
+         p += 3;
+      }
+   }
+}
+
+/* SamplePolyCBD_2(PRF_2(s, b)): 128 bytes of SHAKE256(s || b) */
+prōcēdūra mlkem_sample_cbd2(@[256]n16 f; @n8 s; n64 b;) {
+   @[33]n8 in = campō_adlocā<[33]n8,>(1,).i;
+   dum n64 t = 0; t < 32 { in[t]% = (s + (@n8)t)%; t += 1; }
+   in[32]% = (n8)b;
+   @[128]n8 buf = campō_adlocā<[128]n8,>(1,).i;
+   shake256((@n8)in, 33, (@n8)buf, 128,);
+   dum n64 i = 0; i < 256 {
+      n64 nib = (n64)buf[i >> 1]% >> (4 * (i & 1));
+      n64 x = (nib & 1) + ((nib >> 1) & 1);
+      n64 y = ((nib >> 2) & 1) + ((nib >> 3) & 1);
+      f[i]% = (n16)mlkem_csub(x + MLKEM_Q - y,);
+      i += 1;
+   }
+}
+
+prōcēdūra mlkem_encode12(@n8 out; @[256]n16 a;) {
+   dum n64 i = 0; i < 128 {
+      n64 x = a[2 * i]%; n64 y = a[2 * i + 1]%;
+      (out + (@n8)(3 * i))% = (n8)x;
+      (out + (@n8)(3 * i + 1))% = (n8)((x >> 8) | (y << 4));
+      (out + (@n8)(3 * i + 2))% = (n8)(y >> 4);
+      i += 1;
+   }
+}
+/* returns 1 when every coefficient is < q (the values are stored either way) */
+prōcēdūra mlkem_decode12(@[256]n16 a; @n8 in; -> n1;) {
+   n64 bad = 0;
+   dum n64 i = 0; i < 128 {
+      n64 b0 = (in + (@n8)(3 * i))%; n64 b1 = (in + (@n8)(3 * i + 1))%; n64 b2 = (in + (@n8)(3 * i + 2))%;
+      n64 x = b0 | ((b1 & 15) << 8);
+      n64 y = (b1 >> 4) | (b2 << 4);
+      bad = bad | (((MLKEM_Q - 1) - x) >> 63) | (((MLKEM_Q - 1) - y) >> 63);
+      a[2 * i]% = (n16)x; a[2 * i + 1]% = (n16)y;
+      i += 1;
+   }
+   #refer bad == 0;
+}
+
+/* ByteEncode_d(Compress_d(a)) for d = 1, 4, 10 */
+prōcēdūra mlkem_compress_encode(@n8 out; @[256]n16 a; n64 d;) {
+   n64 mask = ((n64)1 << d) - 1;
+   n64 acc = 0; n64 bits = 0; n64 o = 0;
+   dum n64 i = 0; i < 256 {
+      n64 c = mlkem_divq(((n64)a[i]% << d) + 1664,) & mask;
+      acc = acc | (c << bits); bits += d;
+      dum bits >= 8 { (out + (@n8)o)% = (n8)acc; o += 1; acc = acc >> 8; bits -= 8; }
+      i += 1;
+   }
+}
+/* Decompress_d(ByteDecode_d(in)) */
+prōcēdūra mlkem_decode_decompress(@[256]n16 a; @n8 in; n64 d;) {
+   n64 mask = ((n64)1 << d) - 1;
+   n64 acc = 0; n64 bits = 0; n64 o = 0;
+   dum n64 i = 0; i < 256 {
+      dum bits < d { acc = acc | ((n64)(in + (@n8)o)% << bits); o += 1; bits += 8; }
+      n64 y = acc & mask; acc = acc >> d; bits -= d;
+      a[i]% = (n16)((y * MLKEM_Q + ((n64)1 << (d - 1))) >> d);
+      i += 1;
+   }
+}
+
+#vulgā prōcēdūra mlkem768_ek_check(@n8 ek; -> n1;) {
+   @[256]n16 a = campō_adlocā<[256]n16,>(1,).i;
+   n1 ok = 1;
+   dum n64 i = 0; i < 3 { sī mlkem_decode12(a, ek + (@n8)(384 * i),) == 0 { ok = 0; } i += 1; }
+   #refer ok;
+}
+
+/* K-PKE.KeyGen(d): ek = t_hat || rho, dk_pke = s_hat */
+prōcēdūra mlkem_pke_keygen(@n8 d; @n8 ek; @n8 dkp;) {
+   @[33]n8 gin = campō_adlocā<[33]n8,>(1,).i;
+   dum n64 t = 0; t < 32 { gin[t]% = (d + (@n8)t)%; t += 1; }
+   gin[32]% = 3;
+   @[64]n8 g = campō_adlocā<[64]n8,>(1,).i;
+   sha3_512((@n8)gin, 33, (@n8)g,);
+   @n8 rho = (@n8)g; @n8 sigma = (@n8)g + (@n8)32;
+   @[768]n16 s = campō_adlocā<[768]n16,>(1,).i;
+   @[768]n16 e = campō_adlocā<[768]n16,>(1,).i;
+   @[256]n16 a = campō_adlocā<[256]n16,>(1,).i;
+   @[256]n16 t = campō_adlocā<[256]n16,>(1,).i;
+   dum n64 i = 0; i < 3 { mlkem_sample_cbd2(mlkem_vp(s, i,), sigma, i,); i += 1; }
+   dum n64 i = 0; i < 3 { mlkem_sample_cbd2(mlkem_vp(e, i,), sigma, 3 + i,); i += 1; }
+   dum n64 i = 0; i < 3 { mlkem_ntt(mlkem_vp(s, i,),); mlkem_ntt(mlkem_vp(e, i,),); i += 1; }
+   dum n64 i = 0; i < 3 {
+      mlkem_poly_zero(t,);
+      dum n64 j = 0; j < 3 { mlkem_sample_ntt(a, rho, j, i,); mlkem_basemul_acc(t, a, mlkem_vp(s, j,),); j += 1; }
+      mlkem_poly_add(t, mlkem_vp(e, i,),);
+      mlkem_encode12(ek + (@n8)(384 * i), t,);
+      mlkem_encode12(dkp + (@n8)(384 * i), mlkem_vp(s, i,),);
+      i += 1;
+   }
+   dum n64 i = 0; i < 32 { (ek + (@n8)(1152 + i))% = (rho + (@n8)i)%; i += 1; }
+   memoriam_statue([]n16.{(@n16)s, 768,}, 0,);
+   memoriam_statue([]n16.{(@n16)e, 768,}, 0,);
+   memoriam_statue([]n8.{(@n8)g, 64,}, 0,);
+}
+
+/* K-PKE.Encrypt(ek, m, r) -> c (1088 bytes) */
+prōcēdūra mlkem_pke_encrypt(@n8 ek; @n8 m; @n8 r; @n8 c;) {
+   @[768]n16 y = campō_adlocā<[768]n16,>(1,).i;
+   @[256]n16 a = campō_adlocā<[256]n16,>(1,).i;
+   @[256]n16 u = campō_adlocā<[256]n16,>(1,).i;
+   @[256]n16 e = campō_adlocā<[256]n16,>(1,).i;
+   @[256]n16 t = campō_adlocā<[256]n16,>(1,).i;
+   @n8 rho = ek + (@n8)1152;
+   dum n64 i = 0; i < 3 { mlkem_sample_cbd2(mlkem_vp(y, i,), r, i,); mlkem_ntt(mlkem_vp(y, i,),); i += 1; }
+   dum n64 i = 0; i < 3 {
+      mlkem_poly_zero(u,);
+      dum n64 j = 0; j < 3 { mlkem_sample_ntt(a, rho, i, j,); mlkem_basemul_acc(u, a, mlkem_vp(y, j,),); j += 1; }
+      mlkem_invntt(u,);
+      mlkem_sample_cbd2(e, r, 3 + i,);
+      mlkem_poly_add(u, e,);
+      mlkem_compress_encode(c + (@n8)(320 * i), u, 10,);
+      i += 1;
+   }
+   /* v = InvNTT(t_hat . y_hat) + e2 + Decompress_1(m) */
+   mlkem_poly_zero(u,);
+   dum n64 i = 0; i < 3 { mlkem_decode12(t, ek + (@n8)(384 * i),); mlkem_basemul_acc(u, t, mlkem_vp(y, i,),); i += 1; }
+   mlkem_invntt(u,);
+   mlkem_sample_cbd2(e, r, 6,);
+   mlkem_poly_add(u, e,);
+   dum n64 i = 0; i < 256 {
+      n64 bit = ((n64)(m + (@n8)(i >> 3))% >> (i & 7)) & 1;
+      u[i]% = (n16)mlkem_csub(u[i]% + (1665 & (0 - bit)),);
+      i += 1;
+   }
+   mlkem_compress_encode(c + (@n8)960, u, 4,);
+   memoriam_statue([]n16.{(@n16)y, 768,}, 0,);
+}
+
+/* K-PKE.Decrypt(dk_pke, c) -> m (32 bytes) */
+prōcēdūra mlkem_pke_decrypt(@n8 dkp; @n8 c; @n8 m;) {
+   @[256]n16 u = campō_adlocā<[256]n16,>(1,).i;
+   @[256]n16 s = campō_adlocā<[256]n16,>(1,).i;
+   @[256]n16 w = campō_adlocā<[256]n16,>(1,).i;
+   mlkem_poly_zero(w,);
+   dum n64 i = 0; i < 3 {
+      mlkem_decode_decompress(u, c + (@n8)(320 * i), 10,);
+      mlkem_ntt(u,);
+      mlkem_decode12(s, dkp + (@n8)(384 * i),);
+      mlkem_basemul_acc(w, s, u,);
+      i += 1;
+   }
+   mlkem_invntt(w,);
+   mlkem_decode_decompress(u, c + (@n8)960, 4,);
+   dum n64 i = 0; i < 256 { u[i]% = (n16)mlkem_csub(u[i]% + MLKEM_Q - w[i]%,); i += 1; }
+   mlkem_compress_encode(m, u, 1,);
+   memoriam_statue([]n16.{(@n16)s, 256,}, 0,);
+}
+
+#vulgā prōcēdūra mlkem768_keygen(@n8 dz; @n8 ek; @n8 dk;) {
+   mlkem_pke_keygen(dz, ek, dk,);
+   dum n64 i = 0; i < 1184 { (dk + (@n8)(1152 + i))% = (ek + (@n8)i)%; i += 1; }
+   sha3_256(ek, 1184, dk + (@n8)2336,);
+   dum n64 i = 0; i < 32 { (dk + (@n8)(2368 + i))% = (dz + (@n8)(32 + i))%; i += 1; }
+}
+
+#vulgā prōcēdūra mlkem768_encaps(@n8 ek; @n8 m; @n8 ct; @n8 ss;) {
+   @[64]n8 gin = campō_adlocā<[64]n8,>(1,).i;
+   @[64]n8 g = campō_adlocā<[64]n8,>(1,).i;
+   dum n64 i = 0; i < 32 { gin[i]% = (m + (@n8)i)%; i += 1; }
+   sha3_256(ek, 1184, (@n8)gin + (@n8)32,);
+   sha3_512((@n8)gin, 64, (@n8)g,);
+   mlkem_pke_encrypt(ek, m, (@n8)g + (@n8)32, ct,);
+   dum n64 i = 0; i < 32 { (ss + (@n8)i)% = g[i]%; i += 1; }
+   memoriam_statue([]n8.{(@n8)g, 64,}, 0,);
+   memoriam_statue([]n8.{(@n8)gin, 64,}, 0,);
+}
+
+#vulgā prōcēdūra mlkem768_decaps(@n8 dk; @n8 ct; @n8 ss;) {
+   @[64]n8 gin = campō_adlocā<[64]n8,>(1,).i;
+   @[64]n8 g = campō_adlocā<[64]n8,>(1,).i;
+   @[32]n8 kbar = campō_adlocā<[32]n8,>(1,).i;
+   @[1088]n8 c2 = campō_adlocā<[1088]n8,>(1,).i;
+   mlkem_pke_decrypt(dk, ct, (@n8)gin,);
+   dum n64 i = 0; i < 32 { gin[32 + i]% = (dk + (@n8)(2336 + i))%; i += 1; }
+   sha3_512((@n8)gin, 64, (@n8)g,);
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   shake256_init(x,); keccak_absorb(x, dk + (@n8)2368, 32,); keccak_absorb(x, ct, 1088,); keccak_squeeze(x, (@n8)kbar, 32,);
+   mlkem_pke_encrypt(dk + (@n8)1152, (@n8)gin, (@n8)g + (@n8)32, (@n8)c2,);
+   n64 diff = 0;
+   dum n64 i = 0; i < 1088 { diff = diff | ((n64)c2[i]% ^ (n64)(ct + (@n8)i)%); i += 1; }
+   n64 keep = ((0 - diff) >> 63) - 1;   /* all ones when equal */
+   dum n64 i = 0; i < 32 { (ss + (@n8)i)% = (n8)((g[i]% & keep) | (kbar[i]% & (keep ^ 0xFF))); i += 1; }
+   memoriam_statue([]n8.{(@n8)g, 64,}, 0,);
+   memoriam_statue([]n8.{(@n8)gin, 64,}, 0,);
+}
+
+/* ------------------------------------------------------------------- DEMO */
+/* Known-answer test: 32 vectors from the RustCrypto ml-kem 0.3.8 crate (the one
+ * the Rust STP uses), generated by a deterministic stream: rnd = SHAKE256(i_lo,
+ * i_hi, 0x4D) 96 bytes; d||z = rnd[0:64], m = rnd[64:96]. Each line checks
+ * SHA3-256(ek), SHA3-256(ct), the shared secret, and the implicit-rejection
+ * secret after flipping bit (i mod 8) of ct[i mod 1088]. */
+
+#sī (DEMO)
+   #invocā "print.lbc"
+   #invocā "strings.lbc"
+   #sī (TARGET_CPU_AMD64)
+     #sī (TARGET_OS_LINUX_NOLIBC)
+       #invocā "unix_platform.lbc" optiōnibus { TARGET_OS_LINUX_NOLIBC; } nexibus { program_start = mlkem_demo_start; }
+     #nisī
+       #invocā "unix_platform.lbc" nexibus { program_start = mlkem_demo_start; }
+     #fīnis
+   #nisī
+     #invocā "../fulcra/serenum_platform.lbc" nexibus { program_start = mlkem_demo_start; }
+     #vulgā prīncipium_jussuum;
+   #fīnis
+
+   variābilis n64 mlkem_demo_failures;
+   prōcēdūra mlkem_hex_eq(@n8 bytes; []n8 hex; -> n1;) {
+      n1 ok = hex.m == 64;
+      dum n64 i = 0; ok && i < 32 {
+         n64 b = (n64)((bytes + (@n8)i)%);
+         n64 hi = b >> 4; n64 lo = b & 15;
+         n64 ch = hex[2 * i]%; n64 cl = hex[2 * i + 1]%;
+         n64 eh = 48 + hi; sī hi >= 10 { eh = 87 + hi; }
+         n64 el = 48 + lo; sī lo >= 10 { el = 87 + lo; }
+         sī ch != eh || cl != el { ok = 0; }
+         i += 1;
+      }
+      #refer ok;
+   }
+   prōcēdūra mlkem_kat_one(n64 idx; []n8 ek_h; []n8 ct_h; []n8 ss_h; []n8 rej_h;) {
+      @[96]n8 rnd = campō_adlocā<[96]n8,>(1,).i;
+      @[3]n8 in = campō_adlocā<[3]n8,>(1,).i;
+      in[0]% = (n8)idx; in[1]% = (n8)(idx >> 8); in[2]% = 0x4D;
+      shake256((@n8)in, 3, (@n8)rnd, 96,);
+      @[1184]n8 ek = campō_adlocā<[1184]n8,>(1,).i;
+      @[2400]n8 dk = campō_adlocā<[2400]n8,>(1,).i;
+      @[1088]n8 ct = campō_adlocā<[1088]n8,>(1,).i;
+      @[32]n8 ss = campō_adlocā<[32]n8,>(1,).i;
+      @[32]n8 ss2 = campō_adlocā<[32]n8,>(1,).i;
+      @[32]n8 h = campō_adlocā<[32]n8,>(1,).i;
+      mlkem768_keygen((@n8)rnd, (@n8)ek, (@n8)dk,);
+      n1 ok = mlkem768_ek_check((@n8)ek,);
+      sha3_256((@n8)ek, 1184, (@n8)h,);
+      sī mlkem_hex_eq((@n8)h, ek_h,) == 0 { ok = 0; print("  ek mismatch\n",); }
+      mlkem768_encaps((@n8)ek, (@n8)rnd + (@n8)64, (@n8)ct, (@n8)ss,);
+      sha3_256((@n8)ct, 1088, (@n8)h,);
+      sī mlkem_hex_eq((@n8)h, ct_h,) == 0 { ok = 0; print("  ct mismatch\n",); }
+      sī mlkem_hex_eq((@n8)ss, ss_h,) == 0 { ok = 0; print("  ss mismatch\n",); }
+      mlkem768_decaps((@n8)dk, (@n8)ct, (@n8)ss2,);
+      sī mlkem_hex_eq((@n8)ss2, ss_h,) == 0 { ok = 0; print("  decaps mismatch\n",); }
+      n64 pos = idx ? 1088;
+      ct[pos]% = ct[pos]% ^ (n8)((n64)1 << (idx ? 8));
+      mlkem768_decaps((@n8)dk, (@n8)ct, (@n8)ss2,);
+      sī mlkem_hex_eq((@n8)ss2, rej_h,) == 0 { ok = 0; print("  implicit rejection mismatch\n",); }
+      sī ok == 0 { mlkem_demo_failures% += 1; print("FAIL ml-kem-768 kat {}\n", idx,); }
+   }
+
+   prōcēdūra mlkem_demo_start() {
+      mlkem_demo_failures% = 0;
+      mlkem_kat_one(0, u"b47ce0510bb6088c1f2dac6b2726713932f17f81313653edbb594915fb7dbcee", u"3010cd6aa043f9bf1c237a71a6c1145fe65731145b105da034f2da0fad3c7dfe", u"ab7cb3a542e257e0d16013bfefa0e506e194f082f822cc8eea7365a1bf746601", u"7b31998c8b077b6c6ab8617b5a980b9f58c36723486f55c63edf3adfede6c646",);
+      mlkem_kat_one(1, u"2fcb09925dfbc5b075545d089f547c24a425afb3e39e2ce9eab5cc5e9da693a6", u"56681282847749fd2ea34f074871e2a8f64b63e059f88f5c685fd4248bfd4a11", u"035d4dba49ec72103b9b67d4c930338198031bf01eaaa4391595effa014a481b", u"70ca2520d45589ee8423568d7d432810fa676f6702ec94a9ba0c7a1ff9e3f888",);
+      mlkem_kat_one(2, u"aa6745ef068405346532c4a6d33356aa286a262ea96d5240cfc28cc82e43d3a0", u"f0562c548ea13b6dfb26466c373c64739d5a995c845ee893a60b4ceeb21b478d", u"c3c7b6cf50ecda23b236663b2682c68119a5066bcfb92fa13527d800e1f8b5e1", u"4d90641e40302abe94c8961b4198e2b943c25716031d329d06daa7b5ace6a261",);
+      mlkem_kat_one(3, u"b1fba9d2eb88d319282ef0906067bb0876bcef42509cd20531d98dbd0a92b7f8", u"54c34c349891734a20fe672f78d25f303eb9386630d3ddd532d09a2e9c562abc", u"bddbcc3bb455212809205a551dbbbcd8f0942f1012ac2b58c84ba2c07c66ce94", u"d280df5138ba964dae9cc600e508f9b3ee51e03078a9ff0fdb55cc839619c9f4",);
+      mlkem_kat_one(4, u"02c159505003e09bd426e799900351a47ce746653a4fc1fc97878b08b0032f24", u"7c747c506437cd90a1f263f7b5dabd788fc4a9de6c5daab8801ee9454c09dffd", u"4615ecbe1f75f2efec3322c90a4f82518a0fe66a7b10c975bd36b2919e7b0150", u"95e1e4792344b353b131fae1b2eb0385c4f729707911ac8bad056f1e75a195b5",);
+      mlkem_kat_one(5, u"248153314194d1b5585ef5e19ac1b3206cf8ee665ae363e8c5022a197b6d3eed", u"64c45b65c1a0216981796c582218cdb19b93ce43a9ad4bafb1d7f2188bfd9760", u"d25688847b6cacffc52fff36dbb502689268c538296c4df4ad87fd02fd0dc526", u"a9db16d5d7a48e902ecb272d874387eda1b1e57cd146f37414cd268d8233714a",);
+      mlkem_kat_one(6, u"111202412f4f3d063bb4f39d7a1335f5dc1d7a52342e5437270d0eec0478f1ba", u"d5ee0c7d99e45402a35efb0378fdbeb7ca3fbdfd3a9749b170c7c3bb22de1fdd", u"ff132b9841efb035697b0932b4424e27bd396ab82852222ed90944a75b5a93bf", u"d3012d9164b7c68bf8bb9571e078f21fec419a92571a7cd8828a08569a697c37",);
+      mlkem_kat_one(7, u"907702793e7b5ef0d9d1870e7c5ffa68a5e0af55d2f7a1dab71ecde332a9ff71", u"7c57921a2a363e566dbe76384a5509ff42954b6a34f8e853a2a10016fef4a06b", u"550fa7781474e836739ae45c85c2523f1d7a34b685cd172e3eba97d8c07f5c60", u"244c38e13decabf37d1a86f99f82bcf53fc006d7b3151b7edf55bebdb82aa739",);
+      mlkem_kat_one(8, u"daff90efa826737f61d8864921857cf9bbd9351ee9d2942aa51440e4704cac0a", u"1b8ba31791526b98255a16c55be3cf40803fecfd29521569060833f116285c86", u"534193459022bfc065b38bdd3d094785270c675803dc2bd93d3bcca4668f4b84", u"a0ce7c4b3096d42a86065cc20468bf0996f11341cae66227883f93ec9c4849ce",);
+      mlkem_kat_one(9, u"bbc48a54c05ebe627744864002b3ed833fa577aa8873497be4a51b9858627b94", u"1da3a20d473a05568d71bb7af42915873e4a0667e3568a68f3a61bf524692165", u"9e850700b5a76cf76145543c710c5ac76a7537ccb4ba31b0e82751283e76d789", u"56fef6191cd9d7aad4c8ca7b4962aa1d6dc99e901d36f3a4691fad68665fccda",);
+      mlkem_kat_one(10, u"9880120d6d90e39f649b4a1f0c31727d9b3df66f032c94ce9c6e6f856d091f50", u"004dfb207f5bbdc67f019c4fbf7165993bd26a378bb772d415eb6b61240c5def", u"9c0849edb7238806fb0913acb0eb350aa73f3b5d480894d0c606eecaf7eaa412", u"6787dd735ccb20ad7b6a895604e6af4fe88c5049e1694efd794ed0600cc28c0a",);
+      mlkem_kat_one(11, u"5d934b870adb52df001ad68017729c453fb11eedff71db897cd7aaf324b7da2b", u"94eb36377225fef0da275ad2ae2fe54ee70b41ea63caf5614503743dcd85d963", u"16bc4c9a8faf59a97dd16b0047ad35830a7cb0582ffd410711ad6c9540fd5a22", u"22f9ca437e5d85c68f572d837a0273e8ef836919b90436a1a93e5d1f7044dbc9",);
+      mlkem_kat_one(12, u"f686dccb4d48e8dc11f36d89298f5a46717cda2ad252b633b27b7fe11352bb77", u"1b3f52f000fab9d5a97e047c48ef7c972b2fbc725e0ca7c0074e8dc88ffc67e8", u"448dc97c3a62c9808eb322650064d58cbf6fad7c2b40a52fa8faad9f2ecf6922", u"051ea3094479794d8852055288bb6c61d5f5f1afddb6359285ee19afdbf5fd0c",);
+      mlkem_kat_one(13, u"3f0d282ed7fb5f65e7678756cee83829da45e8c9736364c2518c2b13ef498bd7", u"159e6555cf3f9594c2b2efb3796562a46f1ec601aa81c628099c373cf107b781", u"f83c376cc273f2d3e22be071708ce2704b350a09a3b23cf5258ed84f07c3a228", u"c9fad168e916c996951ce7e46683481cab84ab0ea6d39b54d7c548169179f9fc",);
+      mlkem_kat_one(14, u"36bd7b38a18788393623c2797c7652ac022911f6bef9c09886405394b1893ee5", u"c02d606cb9f5ba6c2ddf151cc0cf286dcb57ec37b3c3d55c8e59193eae523405", u"b6421ce6b7880e380be33d379de89782c674c9a9c4da710c3f8e052a52005e1e", u"4d8976d6b3752641b5bf8976bfb780cbadd6ff3a70459d49b2fc9f20ec1adabd",);
+      mlkem_kat_one(15, u"5f6010fa70abb80412c33ed3f25f65f7c2cd4a25db517d64dc1b3dda5d68245f", u"dfba14eba63273f65b4e29665c4f971e0d638bf92481fda8f7191fb366d6b835", u"b049e2db3f11882ef954740e490e72a35e4f3b39ca2c1f04db7bb461b24c8100", u"ae18fa89a28052d491877bab9b3cc35b35e94a9efe1e9fd550898eb4a41624aa",);
+      mlkem_kat_one(16, u"8ae5364d2e0da50c8d315a9bc177d26e00171e64a29b5d2d55b8c62bcba5209d", u"692bd0be5542c6f8677c174f5180ecd867dc1620b9380dae3dd3da15a32d090b", u"9dc3602e4bb50da59c0269a7dd4c74afbe82aaf520a608577874c29e4d2e84a1", u"df07c86a30eecd704dc4a10d6661b40435bbe94dd1af42798732b1f1ef7c8cfe",);
+      mlkem_kat_one(17, u"fc3a7900be598141a50b0fef8c14ccf28298e3d00ae5775a0011a2f5145a771f", u"e745e32823a7aaaea84a507028ab5a2e769e87b015030867fbb4a86e52e5b0de", u"1011db81707ccc7d6f59977d3b6dd09ab8db3482e0d86896c420248e226b410c", u"4dfa54797bea90370eec0d6e2383a6844b3404c26a574a3123154908911507a8",);
+      mlkem_kat_one(18, u"d38a31c495b51afe60880cc8c5d37d109d9ed645ab1fd4cb899b82fc8769feee", u"0e5a9faff12c2c40c1cbb6cadeef47290105fabba84cd100f3988c6320389dd8", u"cc620603b311f8e5cb8bdd61a50c8ac7d78310c825f8266d8f54b04a38a66382", u"b895c18336d38d46649adaafff997a5cb511c3a16b0292ed2feb71b33dc47c38",);
+      mlkem_kat_one(19, u"a5b0a877e4ec0169b1179965ce094e66c3ec813de471edae8aa7301199a7afb6", u"1286bb24c0840bd94629baf6b4f46655f5b10a4c3399c3d676baff541d985086", u"c0f2cdf9cb5509c9a500f9157b76fa40b9ae7eacf36dba2b6e3535c1a890e7ff", u"0a4c13f6ed43ab25a04d98b9bbdef2af4780efffe22f4bf7842e7dc1306b2a44",);
+      mlkem_kat_one(20, u"5de85b7c7d594135b63045e7360266f5d4fcc44bf29b1c6e74c44e0d19906c70", u"4fccab5b3dc65e71c4523ba8253fec11c61e9d1afc1b0a5cc19b12b85ee2b26c", u"02edede1d755008db5784b0c8aa98992880a7b589c0c8a934676cc4882cf2ce8", u"db5871ac5986c1eb82570a44dd0d6450e1ae38177fbacf22320fbe4b9eb5fd94",);
+      mlkem_kat_one(21, u"c62847e89128f503f3ba3b4fe730e9a82c35c03808781234ea5253b46e57f062", u"c5c01d0f37e49b61acb515f5a3990ff132e95bc19fa4b25bf2c0e2ce4b344e8f", u"e38291a31f695b18d7b00da069f25136d1376f11e5ead03b50acc222fdc8a901", u"772b1cbacf464573f592c2c50d6e2fa263a4e11273727bdfebf709effff295f1",);
+      mlkem_kat_one(22, u"7162e79a7d61bc869648571ef2767336ac02ea31d44d4bdee28e37f2bff0197b", u"65c0fbcb600b2eac948d4d72f5f0f51c435522b8cf003a16e4a36a579851be3a", u"8fab3a4300d4f995efec3fb7344d3ff615883014e6822c4c473fc62d2d136e6e", u"a79248bacd5afb70e37b2758caea5f95d8be75ea4b44d79c7ee1d5461b0e9f94",);
+      mlkem_kat_one(23, u"ca2f446756b1a1d87867ab8e2a9fadb8b73d114c931892a22a8c3f5cca7555b8", u"5ce784939a0ff2e7646f454376c69af5927bfe13d1ba5b618f26ff4b012ca90d", u"7ad09549c32c976f5f977ef70dfd01d48fa98e51a1b1f72d9d7d0aa3a1d871b5", u"08d41bdd0baf7741e196335b33d954f3677dd81010f360bf2154914d025dd02f",);
+      mlkem_kat_one(24, u"bc9c4fa0c50e3b74eb50ac77058cbc9440c1afaae1f049d0de4dbd97933f502e", u"70d914e569e17208ce38f06d98d42ac78fb93502a81d114f5c7a0eee9b6ec485", u"219ad7134f6118085004ef2974a6dc882afa9359415b975d3d1c87a49875c04a", u"932c1a125438847bf0dc803fb9581d2129274c5bcdc29aa91bd0275f26be2fc2",);
+      mlkem_kat_one(25, u"d42a721ca7c442fa00be63b3bc219706083c66e11b530f0b5b9a2fcdea50e540", u"bc8b730882ac8cedae4d1e1200ce53ba38e7b8f6c321df9307b06f7ec096ea5e", u"cd7d6c4ffae19a04edb8c595543a58444384f29aaa1be340a6e719f2d08f2686", u"38de0c3bb8c3dafdd01e65bdf6171cba880eb05d583a08323fb50f95e9d6f272",);
+      mlkem_kat_one(26, u"2d6c772e269c5d2983b7acf4910096d0d06199d8988cdf34b00130e2b1d17c93", u"901cd0d09848273c38aa4c83685e3aa9fd3c4cfeba4404d18936d1edc7ddb84f", u"8939d51737948c678a3c208682c5acb07c4179bbf45db8ab14e2df337a57f04d", u"5900c521c8f71b4860268eeac0e26cdc0d74c5a9839a1723bb06f7e2f8d7a2af",);
+      mlkem_kat_one(27, u"bff1cd776daca3d227536a201a7882a05bf3233c21959ef2fda82b6b1ec45556", u"5ce542560eb8de5c90d27315c71cf4db8b971882ea8288f1cd7d63b243f8e1dc", u"e568f93ab5f70ce7b7aec0621d83fc15c289aefa2f382ea9cdbe02451f728641", u"8957f3d3745ef19bd6bd92bd0d57ae97e5be8dc8754fd0f52b3d6497e8129f4f",);
+      mlkem_kat_one(28, u"7b5eb8664043a187a088fb9b43a00c99a68c40a50920138b49ec5f6afc399707", u"f95d889413447b32384c641132469b1dca20706cd3828096b9b4e62c7b53241c", u"6dffda9e75c92e2df3307f49dc4767260e14dd57661da24c704800eb4946ca14", u"84888ac4ba63ea0c7656c5721d9e7aad68abd1b57729e5ffd2be3819b795766e",);
+      mlkem_kat_one(29, u"43a052be55a5745b51114267cf50f9e469e0bc6ddd9c22243fbe60129051caa5", u"779d89b577b8c7a1b690fdc219459f2077957f9a28ea63223b91cf71145fd909", u"c21be21fcdf76784605cbee0b6c73902b521cb7099b97bb3c7d59e3aa0300305", u"42b24754ec28ae6d1b02111341928f0b004febf853ff740b9075bcc75d88c48f",);
+      mlkem_kat_one(30, u"3817dabb88166ef7c491c3fb8d10eec612bc3706e07d6acd0bda5a8d300e8417", u"61e8a3d3558fa8f4d53d946d8949f4eeaaf634c171c4f7e339e557da3882fa23", u"97be7f9918c4a06c005c7424df47ded500328fe52afa2685f94449ebd32d8a71", u"71bb88d4b0030f66ffa029433749e3e23b5cc08f83ec5598dc6a7cb5dcbc4560",);
+      mlkem_kat_one(31, u"f5d84e6125b5ccbf622122677fd747b58a17371f32630e2bef402365fabceff0", u"b833430cbf4082bbcdc8e77c9dbf44fe5538d15cd55321f43c0628190c096e87", u"b4c7597503b34ea0fdd133863456c04a3fe30ca6595d9e8d210f5f57275a7537", u"ee5cd142d1941f5e4664879e6e053306ac44c33c3c9ebea1f12a1ee54cd34e90",);
+      /* modulus check rejects a coefficient >= q */
+      @[1184]n8 bad = campō_adlocā<[1184]n8,>(1,).i;
+      memoriam_statue([]n8.{(@n8)bad, 1184,}, 0,);
+      bad[0]% = 0x01; bad[1]% = 0x0D;   /* coefficient 0 = 0xD01 = 3329 */
+      sī mlkem768_ek_check((@n8)bad,) { mlkem_demo_failures% += 1; print("FAIL ek_check accepted q\n",); }
+      bad[0]% = 0x00;                    /* 0xD00 = 3328 is fine */
+      sī mlkem768_ek_check((@n8)bad,) == 0 { mlkem_demo_failures% += 1; print("FAIL ek_check rejected q-1\n",); }
+      sī mlkem_demo_failures% { print("ML-KEM-768 KAT FAILURES: {}\n", mlkem_demo_failures%,); }
+      nisī { print("ML-KEM-768 KAT: 32 vectors + modulus check ALL OK\n",); }
+   }
+#fīnis

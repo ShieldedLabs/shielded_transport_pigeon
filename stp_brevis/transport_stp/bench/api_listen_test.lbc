@@ -1,0 +1,199 @@
+// api_listen_test: the public STP API (transport_stp.lbc) between five Linux
+// contexts on 127.0.0.1, written in the style of the API's sample call site.
+//   1. A listens; B connects from an identity that does not listen; one message
+//      each way, addressed by the Connected event's handshake hash.
+//   2. Refusals, all at once: C connects to idA2 before A listens on it; the race
+//      try_listen(idX), try_listen(idX), stop_listen(idX) with no pump between,
+//      then D connects to idX; A stops idA, then E connects to idA. Each must end
+//      in "connect failed" and never "connected". B's association made before
+//      the stop must still carry a message each way.
+//   3. A listens on idA2 after start: C connects. A stops then listens on idX:
+//      D connects.
+//   4. Strict responder rule: A restarts on its port with idA and connects to B,
+//      which never listened. B refuses the hello although it comes from the
+//      exact address and key of its live association with A.
+// Ports 42101-42104; A binds port 0 (system-chosen). Build and run (from the repository root; --ai always):
+//   clb "$PWD/" "$PWD/transport_stp/bench/api_listen_test.lbc" /tmp/api_listen_test -r --ai --target_linux_nolibc
+//   systemd-run --user --scope -q -p MemoryMax=2G timeout 300 /tmp/api_listen_test   prints "ok api_listen_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_listen_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+prius SIDES = 5;
+plexus Side {
+   @n8 mem; @STPCtx sctx; [64]n8 hash; n64 connected; n64 failed; n64 disconnected;
+   [64]n8 received; n64 received_len; n64 messages;
+}
+variābilis [5]Side sides;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL api_listen_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra clock(-> n64;) { #refer stp_now(); }
+prōcēdūra same(@n8 a; @n8 b; n64 n; -> n1;) { dum n64 i=0; i<n { sī (a+(@n8)i)%!=(b+(@n8)i)% { #refer 0; } i+=1; } #refer 1; }
+prōcēdūra identity(@Stp_Endpoint_Identity id; n64 seed;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,);
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(seed*37+i+1); i+=1; }
+   stp_x25519_public(id.secret[0],id.public_key[0],);
+}
+prōcēdūra cursus_form([]n8 host; []n8 tail; -> n1;)
+{
+   []n8 t=campō_adlocā<n8,>(200,); []n8 pre=u"cursus:";
+   memoriam_duplicā(t[0:7],pre,); memoriam_duplicā(t[7:host.m],host,); memoriam_duplicā(t[7+host.m:tail.m],tail,);
+   n64 n=7+host.m+tail.m; t[n]%=47;
+   @Stp_Endpoint_Address b=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
+   #refer stp_parse_endpoint_address(b,t[0:n+1],);
+}
+prōcēdūra address_of(@Stp_Endpoint_Address a; @Stp_Endpoint_Identity id; n64 port;)
+{
+   // Through the text form: exercises stp_parse_endpoint_address/format.
+   memoriam_statue([]Stp_Endpoint_Address.{.i=a;.m=1;},0,);
+   a.ip[10]%=255; a.ip[11]%=255; a.ip[12]%=127; a.ip[15]%=1; a.port%=port; a.magic%=STP_MAGIC1_NOISE;
+   memoriam_duplicā(a.public_key[0:32],id.public_key[0:32],);
+   []n8 text=campō_adlocā<n8,>(160,); n64 n=stp_format_endpoint_address(a,text,); check(n>0,"format",);
+   @Stp_Endpoint_Address b=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
+   check(stp_parse_endpoint_address(b,text[0:n],),"parse",);
+   check(same((@n8)a,(@n8)b,quot_octētī(Stp_Endpoint_Address),),"parse round trip",);
+   // The cursus: form is a Cursus address: IPv6 hosts only (Cursus spec 2.3).
+   n64 split=n; n64 colons=0; dum split>0 && colons<3 { split-=1; sī text[split]%==58 { colons+=1; } }
+   check(cursus_form(u"::1",text[split:n-split],)==1,"cursus ::1 accepted",);
+   check(cursus_form(u"127.0.0.1",text[split:n-split],)==0,"cursus 127.0.0.1 rejected",);
+   check(cursus_form(u"::ffff:127.0.0.1",text[split:n-split],)==0,"cursus ::ffff:127.0.0.1 rejected",);
+   check(cursus_form(u"::ffff:7f00:1",text[split:n-split],)==0,"cursus ::ffff:7f00:1 rejected",);
+   check(cursus_form(u"[::1]",text[split:n-split],)==0,"cursus [::1] rejected",);
+   // STP has no plaintext mode (Cursus spec 3.2.2 bans it too): the reserved plaintext
+   // selector "qzmupjQf" makes both the cursus: form and STP endpoint text invalid.
+   []n8 plain=campō_adlocā<n8,>(160,); memoriam_duplicā(plain[0:n],text[0:n],); []n8 ptext=u"qzmupjQf";
+   n64 m1=split+1; dum m1<n && plain[m1]%!=58 { m1+=1; } m1+=1; check(m1+8<n,"magic offset",);
+   memoriam_duplicā(plain[m1:8],ptext,);
+   check(cursus_form(u"::1",plain[split:n-split],)==0,"cursus plaintext selector rejected",);
+   @Stp_Endpoint_Address c=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
+   check(stp_parse_endpoint_address(c,plain[0:n],)==0,"stp text rejects plaintext selector",);
+   memoriam_duplicā([]Stp_Endpoint_Address.{.i=a;.m=1;},[]Stp_Endpoint_Address.{.i=b;.m=1;},);
+}
+prōcēdūra start(@Side s; n64 port;)
+{
+   // 1. Memory window: 1 GiB virtual, 256 MiB cap (the default config with a
+   // 2 MB message maximum needs about 136 MiB, mostly codec workspace; pages
+   // are only touched when used)
+   s.mem%=stp_linux_memory_init(1073741824,268435456,);
+   adfirmā(s.mem%,);
+   // 2. Context. campō_adlocā is not zeroed: zero, set, then fill the defaults.
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   c.linux_port%=port;
+   stp_context_config_default(c,/* max message */ 2_000_000,);
+   check(c.linux_port%==port && c.maximum%==2_000_000 && c.peers%==4,"config default keeps set members",);
+   s.sctx%=stp_context_init_linux(s.mem%,c,);
+   check(stp_local_port(s.sctx%,)!=0 && (port==0 || stp_local_port(s.sctx%,)==(n16)port),"local port",);
+}
+prōcēdūra pump_one(@Side s;)
+{
+   @STPCtx sctx=s.sctx%;
+   stp_linux_pump_ingest(sctx,64,clock()+1000000,);
+   stp_linux_pump_epoch(sctx,clock()+1000000,64,);
+   // Receive: every event
+   @Stp_Endpoint_Event ev=stp_next_event(sctx,);
+   dum n64 i=0; i<10 && ev {
+      i+=1;
+      #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
+      sī ev.kind%==1 { s.connected%+=1; memoriam_duplicā(s.hash[0:64],ev.handshake_hash[0:64],); }
+      aliter sī ev.kind%==2 {
+         check(ev.data.m%<=64,"message size",); memoriam_duplicā(s.received[0:ev.data.m%],ev.data%,);
+         s.received_len%=ev.data.m%; s.messages%+=1;
+      }
+      aliter sī ev.kind%==3 { s.disconnected%+=1; }
+      aliter sī ev.kind%==4 { s.failed%+=1; }
+   }
+}
+// Pump every side until done() or the deadline.
+prōcēdūra pump_until(@prōc(-> n1;) done; n64 seconds; []n8 why;)
+{
+   n64 until=clock()+seconds*1000000000;
+   dum done()==0 {
+      check(clock()<until,why,);
+      dum n64 i=0; i<SIDES { pump_one(sides[i],); i+=1; }
+      stp_linux_pump_wait(sides[0].sctx%,clock()+1000000,);
+   }
+}
+prōcēdūra send(@Side from; []n8 text;)
+{
+   // Send: allocate inside the STP window, fill, hand over
+   []n8 message_buf=stp_alloc(from.sctx%,64,);
+   memoriam_duplicā(message_buf[0:text.m],text,);
+   check(stp_send_message(from.sctx%,from.hash[0],message_buf[0:text.m],),"send admitted",);
+   stp_free(from.sctx%,message_buf.i,);
+}
+prōcēdūra got(@Side s; []n8 text; -> n1;) { #refer s.received_len%==text.m && same(s.received[0],text.i,text.m,); }
+variābilis n64 expect_a; variābilis n64 expect_b;
+prōcēdūra p1_connected(-> n1;) { #refer sides[0].connected%==1 && sides[1].connected%==1; }
+prōcēdūra exchanged(-> n1;) { #refer sides[0].messages%==expect_a% && sides[1].messages%==expect_b%; }
+prōcēdūra p2_failed(-> n1;) { #refer sides[2].failed%==1 && sides[3].failed%==1 && sides[4].failed%==1; }
+prōcēdūra p3_connected(-> n1;) { #refer sides[2].connected%==1 && sides[3].connected%==1 && sides[0].connected%>=3; }
+prōcēdūra p4_failed(-> n1;) { #refer sides[0].failed%==1 || sides[0].connected%; }
+#vulgā prōcēdūra api_listen_test_main()
+{
+   @Stp_Endpoint_Identity id_a=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_a,1,);
+   @Stp_Endpoint_Identity id_a2=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_a2,2,);
+   @Stp_Endpoint_Identity id_x=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_x,3,);
+   []Stp_Endpoint_Identity peers=campō_adlocā<Stp_Endpoint_Identity,>(SIDES,);
+   dum n64 i=1; i<SIDES { identity(peers[i],10+i,); i+=1; }
+   // A asks for port 0: the system picks one, stp_local_port publishes it.
+   dum n64 i=0; i<SIDES { memoriam_statue([]Side.{.i=sides[i];.m=1;},0,); n64 port=0; sī i { port=42100+i; } start(sides[i],port,); i+=1; }
+   n64 port_a=(n64)stp_local_port(sides[0].sctx%,); print("A bound to system-chosen port {}\n",port_a,);
+   @Stp_Endpoint_Address to_a=campō_adlocā<Stp_Endpoint_Address,>(1,).i; address_of(to_a,id_a,port_a,);
+   @Stp_Endpoint_Address to_a2=campō_adlocā<Stp_Endpoint_Address,>(1,).i; address_of(to_a2,id_a2,port_a,);
+   @Stp_Endpoint_Address to_x=campō_adlocā<Stp_Endpoint_Address,>(1,).i; address_of(to_x,id_x,port_a,);
+   @STPCtx a=sides[0].sctx%;
+
+   // 1. listen, connect from a non-listening identity, one message each way
+   adfirmā(stp_try_listen(a,id_a,),);
+   adfirmā(stp_try_connect(sides[1].sctx%,peers[1],to_a,),);
+   pump_until(p1_connected,20,"phase 1 connect",);
+   send(sides[1],"Hello",); send(sides[0],"World",); expect_a%=1; expect_b%=1;
+   pump_until(exchanged,20,"phase 1 exchange",);
+   check(got(sides[0],"Hello",) && got(sides[1],"World",),"phase 1 payloads",);
+   cli_print("phase 1 ok: listen, connect from non-listening id, message each way\n",);
+   @Stp_Endpoint_Stats stats=campō_adlocā<Stp_Endpoint_Stats,>(1,).i; stp_stats(a,stats,);
+   print("A stats: hello_queued {} duplicates {} backlog_full {} network events {} checks {} teardowns {}\n",stats.hello_queued%,stats.hello_duplicates%,stats.hello_backlog_full%,stats.network_events%,stats.network_checks%,stats.network_teardowns%,);
+   check(stats.hello_queued%>=1 && stats.hello_backlog_full%==0 && stats.network_teardowns%==0,"phase 1 stats hello_queued",);
+
+   // 2. refusals, all in flight together
+   adfirmā(stp_try_connect(sides[2].sctx%,peers[2],to_a2,),);
+   adfirmā(stp_try_listen(a,id_x,),); adfirmā(stp_try_listen(a,id_x,),); stp_stop_listen(a,id_x,);
+   adfirmā(stp_try_connect(sides[3].sctx%,peers[3],to_x,),);
+   stp_stop_listen(a,id_a,);
+   adfirmā(stp_try_connect(sides[4].sctx%,peers[4],to_a,),);
+   send(sides[1],"after stop B",); send(sides[0],"after stop A",); expect_a%=2; expect_b%=2;
+   pump_until(exchanged,20,"phase 2 exchange after stop",);
+   check(got(sides[0],"after stop B",) && got(sides[1],"after stop A",),"phase 2 payloads",);
+   cli_print("phase 2: association made before stop_listen still carries messages\n",);
+   pump_until(p2_failed,90,"phase 2 refusals",);
+   check(sides[2].connected%==0 && sides[3].connected%==0 && sides[4].connected%==0 && sides[0].connected%==1,"phase 2 nothing accepted",);
+   cli_print("phase 2 ok: connect before listen, listen-listen-stop race, connect after stop all refused\n",);
+
+   // 3. listen after start; stop then listen re-enables
+   adfirmā(stp_try_listen(a,id_a2,),);
+   stp_stop_listen(a,id_x,); adfirmā(stp_try_listen(a,id_x,),);
+   adfirmā(stp_try_connect(sides[2].sctx%,peers[2],to_a2,),);
+   adfirmā(stp_try_connect(sides[3].sctx%,peers[3],to_x,),);
+   pump_until(p3_connected,20,"phase 3 connect",);
+   print("A connected events: {}\n",sides[0].connected%,); check(sides[0].connected%==3,"phase 3 A saw both",);
+   cli_print("phase 3 ok: listen after start accepted, stop then listen accepted\n",);
+
+   // 4. Only listening identities answer hellos. A restarts on the same port
+   // with the same identity and connects to B, which never listened: the hello
+   // comes from the exact address (and key) of B's live association with A,
+   // yet B refuses it (before 2026-12-16 B answered as that association's own
+   // identity and replaced it).
+   n64 b_connected=sides[1].connected%;
+   stp_destroy(a,); stp_memory_cleanup(sides[0].mem%,);
+   memoriam_statue([]Side.{.i=sides[0];.m=1;},0,); start(sides[0],port_a,);
+   @Stp_Endpoint_Address to_b=campō_adlocā<Stp_Endpoint_Address,>(1,).i; address_of(to_b,peers[1],42101,);
+   adfirmā(stp_try_connect(sides[0].sctx%,id_a,to_b,),);
+   pump_until(p4_failed,90,"phase 4 refusal",);
+   print("phase 4: restarted A connected {} failed {}; B connected {} (was {}) disconnected {}\n",sides[0].connected%,sides[0].failed%,sides[1].connected%,b_connected,sides[1].disconnected%,);
+   check(sides[0].connected%==0 && sides[0].failed%==1 && sides[1].connected%==b_connected,"phase 4 a non-listening identity answered a hello",);
+   cli_print("phase 4 ok: non-listening B refused a hello from its association's exact address\n",);
+
+   // Teardown: order matters
+   dum n64 i=0; i<SIDES { stp_destroy(sides[i].sctx%,); stp_memory_cleanup(sides[i].mem%,); i+=1; }
+   cli_print("ok api_listen_test\n",); cli_exit(0,);
+}

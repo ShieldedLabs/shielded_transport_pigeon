@@ -1,0 +1,141 @@
+// Association handshakes and packet-protection dispatch, independent of sockets/threads.
+// States: 0 absent, 1 ClientHello-sending, 2 ServerHello-sending, 3 Connected, 4 Closed.
+// The caller owns source-IP/port/prefix lookup and reserves lifecycle-event capacity BEFORE admission.
+#invocā "wire.lbc"
+#invocā "sequence.lbc"
+#invocā "noise.lbc"
+#invocā "packet_crypto.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits;
+#vulgā Stp_Replay_Space; #vulgā Stp_Receive_Sequences; #vulgā Stp_Noise;
+#vulgā Stp_Noise_Result; #vulgā Stp_Epoch_Bounds; #vulgā Stp_Packet_Crypto;
+#vulgā plexus Stp_Association {
+   n64 state; n64 magic1; [32]n8 local_public; [32]n8 remote_public; [64]n8 handshake_hash;
+   n64 local_prefix; n64 remote_prefix; Stp_Applications applications; n64 magic2;
+   Stp_Noise noise; Stp_Packet_Crypto crypto;
+   [359]n8 hello; n64 hello_len; n64 created_ns; n64 last_hello_sent_ns;
+   n64 connected_ns;
+}
+#vulgā prōcēdūra stp_association_init(@Stp_Association a;)
+{
+   stp_noise_abort(a.noise,);
+   // The four adjacent 32-byte packet-key arrays may hold responder keys
+   // while awaiting confirmation, including on timeout or explicit close.
+   stp_noise_wipe((@n8)a.crypto.outgoing,128,);
+   memoriam_statue([]Stp_Association.{.i=a;.m=1;},0,);
+}
+#vulgā prōcēdūra stp_association_close(@Stp_Association a;)
+{ stp_association_init(a,); a.state% = 4; }
+prōcēdūra stp_public_less(@n8 left32; @n8 right32; -> n1;)
+{
+   dum n64 i = 0; i < 32 {
+      n64 l = (n64)(left32 + (@n8)i)%; n64 r = (n64)(right32 + (@n8)i)%;
+      sī l != r { #refer l < r; } i += 1;
+   }
+   #refer 0;
+}
+prōcēdūra stp_association_identities(@Stp_Association a; n64 magic; @n8 local32; @n8 remote32;)
+{
+   a.magic1% = magic; stp_copy((@n8)a.local_public, local32, 32,); stp_copy((@n8)a.remote_public, remote32, 32,);
+   a.local_prefix% = stp_prefix(local32,); a.remote_prefix% = stp_prefix(remote32,);
+}
+// Adopt an already authenticated trial without repeating Noise DH. Existing
+// simultaneous initiations obey the same identity ordering as client_hello.
+// Every nested record is scalars/fixed arrays, without relative members or
+// overlays. Raw moves avoid scalarizing both 4096-word replay histories.
+#vulgā prōcēdūra stp_association_accept_trial(@Stp_Association a; @Stp_Association trial; -> n1;)
+{
+   sī trial.state%!=2 || stp_applications_contains(trial.applications,trial.magic2%,)==0 || a.state%==2 || a.state%==3 { #refer 0; }
+   n1 pending=a.state%==1;
+   sī pending {
+      sī stp_applications_contains(a.applications,trial.magic2%,)==0 || stp_equal((@n8)a.local_public,(@n8)trial.local_public,32,)==0 || a.magic1%!=trial.magic1% || stp_equal((@n8)a.remote_public,(@n8)trial.remote_public,32,)==0 || stp_public_less((@n8)trial.remote_public,(@n8)trial.local_public,)==0 { #refer 0; }
+   }
+   n64 created=a.created_ns%; @Stp_Applications saved=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_copy(saved,a.applications,);
+   stp_noise_abort(a.noise,); stp_noise_wipe((@n8)a.crypto.outgoing,128,);
+   memoriam_mōvē<Stp_Association,>(a,trial,); sī pending { stp_applications_copy(a.applications,saved,); a.created_ns%=created; } #refer 1;
+}
+#vulgā prōcēdūra stp_association_connect_applications(@Stp_Association a; n64 magic; @n8 secret32; @n8 local32; @n8 remote32; @n8 ephemeral32; n64 now; @Stp_Applications applications; -> n1;)
+{
+   sī stp_applications_valid(applications,)==0 { #refer 0; } @Stp_Applications saved=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_copy(saved,applications,);
+   sī a.state% != 0 && a.state% != 4 { #refer 0; }
+   sī stp_equal(local32, remote32, 32,) { #refer 0; }
+   sī magic != STP_MAGIC1_NOISE { #refer 0; }
+   stp_association_init(a,); stp_applications_copy(a.applications,saved,); stp_association_identities(a, magic, local32, remote32,);
+   sī stp_noise_initiate_applications(a.noise, secret32, local32, ephemeral32, remote32, (@n8)a.hello, a.applications,) == 0 { stp_association_close(a,); #refer 0; }
+   a.hello_len% = 359;
+   a.state% = 1; a.created_ns% = now; #refer 1;
+}
+// For a pending simultaneous initiation only the lexicographically smaller identity stays initiator.
+// A connected or already responding association never resets on another ClientHello.
+#vulgā prōcēdūra stp_association_client_hello_applications(@Stp_Association a; n64 magic; @n8 secret32; @n8 local32; @n8 ephemeral32; @n8 input; n64 len; n64 now; @Stp_Applications applications; -> n1;)
+{
+   sī a.state% == 2 || a.state% == 3 { #refer 0; }
+   sī a.state%==1 { applications=a.applications; }
+   sī stp_applications_valid(applications,)==0 { #refer 0; } @Stp_Applications saved=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_copy(saved,applications,);
+   sī len < 6 || stp_load_le(input, 6,) != magic { #refer 0; }
+   []n8 hello = campō_adlocā<n8,>(62,); []n8 remote = campō_adlocā<n8,>(32,);
+   @Stp_Noise_Result result = campō_adlocā<Stp_Noise_Result,>(1,).i;
+   #prōlātā { stp_noise_wipe((@n8)result,quot_octētī(Stp_Noise_Result),); }
+   @Stp_Noise response = campō_adlocā<Stp_Noise,>(1,).i;
+   n64 hello_len = 0; n64 selected=0;
+   // Noise IK only: any other selector (the former developer plaintext one
+   // included) is unknown and dropped without a reply.
+   sī magic != STP_MAGIC1_NOISE { #refer 0; }
+   sī stp_noise_respond_applications(response, secret32, local32, ephemeral32, input, len, hello.i, result, applications,) == 0 { #refer 0; }
+   stp_copy(remote.i, (@n8)result.remote, 32,); hello_len = 62; selected=result.magic2%;
+   sī a.state% == 1 {
+      sī stp_equal((@n8)a.local_public,local32,32,)==0 || a.magic1% != magic || stp_equal((@n8)a.remote_public, remote.i, 32,) == 0 || stp_public_less(remote.i, local32,) == 0 { #refer 0; }
+   }
+   n64 created = now; sī a.state% == 1 { created = a.created_ns%; }
+   stp_association_init(a,); stp_applications_copy(a.applications,saved,); a.magic2%=selected; stp_association_identities(a, magic, local32, remote.i,);
+   stp_copy((@n8)a.hello, hello.i, hello_len,); a.hello_len% = hello_len; a.created_ns% = created;
+   stp_packet_crypto_init(a.crypto, result,); stp_copy((@n8)a.handshake_hash, (@n8)result.handshake_hash, 64,);
+   a.state% = 2; #refer 1;
+}
+#vulgā prōcēdūra stp_association_server_hello(@Stp_Association a; @n8 input; n64 len; n64 now; -> n1;)
+{
+   sī a.state% != 1 || len < 6 { #refer 0; }
+   sī stp_load_le(input, 6,) != (0xffff_ffff_0000 | a.remote_prefix%) { #refer 0; }
+   sī a.magic1% != STP_MAGIC1_NOISE { #refer 0; }
+   @Stp_Noise_Result result = campō_adlocā<Stp_Noise_Result,>(1,).i;
+   #prōlātā { stp_noise_wipe((@n8)result,quot_octētī(Stp_Noise_Result),); }
+   sī stp_noise_finish(a.noise, input, len, result,) == 0 { #refer 0; } a.magic2%=result.magic2%;
+   stp_packet_crypto_init(a.crypto, result,); stp_copy((@n8)a.handshake_hash, (@n8)result.handshake_hash, 64,);
+   a.state% = 3; a.connected_ns% = now; #refer 1;
+}
+// Exactly the frozen retry schedule: strict expiry and strict retry inequality.
+// 0 not due, 1 immutable hello due, 2 handshake expired/closed. Local refusal does not advance.
+#vulgā prōcēdūra stp_association_handshake_due(@Stp_Association a; n64 now; -> n64;)
+{
+   sī a.state% != 1 && a.state% != 2 { #refer 0; }
+   n64 lifetime = 30000000000; sī a.state% == 2 { lifetime = 15000000000; }
+   sī now >= a.created_ns% && now - a.created_ns% > lifetime { stp_association_close(a,); #refer 2; }
+   n64 due = a.last_hello_sent_ns% + 2500000000;
+   sī due < a.last_hello_sent_ns% { due = 0xffff_ffff_ffff_ffff; }
+   sī due < now { #refer 1; } #refer 0;
+}
+#vulgā prōcēdūra stp_association_handshake_sent(@Stp_Association a; n64 now;)
+{
+   sī a.last_hello_sent_ns% == 0 { a.last_hello_sent_ns% = now - 2500000000 + 10000000; }
+   nisī { a.last_hello_sent_ns% = now; }
+}
+// Return packet_crypto admission status; bit 4 additionally signals responder Connected transition.
+#vulgā prōcēdūra stp_association_open(@Stp_Association a; n64 now; @n8 packet; n64 len; @n8 output; @n64 nonce; -> n64;)
+{
+   a.crypto.last_data_fresh% = 0;
+   sī a.state% != 2 && a.state% != 3 { #refer 0; }
+   sī a.magic1% != STP_MAGIC1_NOISE { #refer 0; }
+   n64 status = stp_packet_open(a.crypto, a.remote_prefix%, now, packet, len, output, nonce,);
+   sī status && a.state% == 2 { a.state% = 3; a.connected_ns% = now; status |= 16; }
+   #refer status;
+}
+#vulgā prōcēdūra stp_association_seal(@Stp_Association a; n64 nonce; n64 now; @n8 input; n64 len; @n8 output; -> n64;)
+{
+   sī a.state% != 3 { #refer 0; }
+   sī a.magic1% != STP_MAGIC1_NOISE || stp_packet_seal(a.crypto, a.local_prefix%, nonce, now, input, len, output,) == 0 { #refer 0; }
+   #refer len + 22;
+}
+
+#vulgā prōcēdūra stp_association_connect(@Stp_Association a; n64 magic; @n8 secret32; @n8 local32; @n8 remote32; @n8 ephemeral32; n64 now; -> n1;)
+{ @Stp_Applications apps=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(apps,); #refer stp_association_connect_applications(a,magic,secret32,local32,remote32,ephemeral32,now,apps,); }
+#vulgā prōcēdūra stp_association_client_hello(@Stp_Association a; n64 magic; @n8 secret32; @n8 local32; @n8 ephemeral32; @n8 input; n64 len; n64 now; -> n1;)
+{ @Stp_Applications apps=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(apps,); #refer stp_association_client_hello_applications(a,magic,secret32,local32,ephemeral32,input,len,now,apps,); }

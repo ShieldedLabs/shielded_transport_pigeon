@@ -1,0 +1,157 @@
+// FEC loss/repair policy port; Shielded Labs 2026, MIT (license).
+// Exact shipped P4 frozen configuration, not research environment overrides.
+#invocā "repair.lbc"
+#invocā "math.lbc"
+#vulgā plexus StpFecConfig { f64 eps; f64 min_loss; f64 initial_loss; f64 max_redundancy; n64 extra_blocks; n64 bucket_ns; n64 min_packets; n64 slot_ns; n64 slots; n64 window_ns; }
+#vulgā plexus StpLossSlot { n64 index; n64 finalized; n64 lost; }
+#vulgā plexus StpLossTracker { StpFecConfig cfg; n64 start_ns; n64 finalized; n64 lost; [16]StpLossSlot ring; n64 have_sample; f64 last_sample; f64 cached; f64 mean; n64 last_refresh_ns; }
+#vulgā plexus StpSpanLoss { [4096]n64 data_sent; [1024]n64 history; [16]n32 counts; [9216]n32 hist; [2]n64 epochs; n64 seen; n64 lost_total; n64 sent_total; n64 pending_peak; }
+#vulgā plexus StpFecState { StpLossTracker tracker; n64 last_finalized; n64 last_lost; f64 p; StpSpanLoss span; n64 data_generation; n64 base_now_ns; n64 base_horizon; }
+#vulgā prōcēdūra stp_fec_default_config(-> StpFecConfig;) {
+    StpFecConfig c; c.eps = 0.5; c.min_loss = 0.005; c.initial_loss = 0.01; c.max_redundancy = 1.0; c.extra_blocks = 1;
+    c.bucket_ns = 1000000000; c.min_packets = 500; c.slot_ns = 60000000000; c.slots = 10; c.window_ns = 600000000000; #refer c;
+}
+#vulgā prōcēdūra stp_loss_init(@StpLossTracker t; StpFecConfig cfg; n64 now;) {
+    t.cfg% = cfg; t.start_ns% = now; t.finalized% = 0; t.lost% = 0; t.have_sample% = 0; t.last_sample% = 0.0; t.cached% = cfg.initial_loss; t.mean% = cfg.initial_loss; t.last_refresh_ns% = now;
+    dum n64 i = 0; i < 16 { t.ring[i].index% = 0xffffffffffffffff; t.ring[i].finalized% = 0; t.ring[i].lost% = 0; i += 1; }
+}
+prōcēdūra stp_loss_refresh(@StpLossTracker t; n64 now;) {
+    t.last_refresh_ns% = now; sī t.have_sample% == 0 { #refer; }
+    n64 n = stp_math_min(stp_math_max(t.cfg.slots%, 1,), 16,); n64 idx = now / stp_math_max(t.cfg.slot_ns%, 1,); n64 f = 0; n64 l = 0;
+    dum n64 i = 0; i < 16 { sī t.ring[i].index% != 0xffffffffffffffff && t.ring[i].index% + n > idx { f += t.ring[i].finalized%; l += t.ring[i].lost%; } i += 1; }
+    t.cached% = (f64)l / (f64)stp_math_max(f, 1,);
+}
+#vulgā prōcēdūra stp_loss_on_tick(@StpLossTracker t; n64 now; n64 finalized; n64 lost;) {
+    adfirmā(lost <= finalized,); t.finalized% += finalized; t.lost% += lost;
+    n64 minp = stp_math_max(t.cfg.min_packets%, 1,); n64 minl = stp_math_div_ceil(stp_math_max(t.cfg.min_packets%, 4,), 4,);
+    sī stp_math_sub(now, t.start_ns%,) >= t.cfg.bucket_ns% && (t.finalized% >= minp || t.lost% >= minl) {
+        f64 sample = (f64)t.lost% / (f64)t.finalized%; sī t.have_sample% { t.mean% = t.mean% * 0.875 + sample * 0.125; } nisī { t.mean% = sample; }
+        t.have_sample% = 1; t.last_sample% = sample;
+        n64 n = stp_math_min(stp_math_max(t.cfg.slots%, 1,), 16,); n64 idx = now / stp_math_max(t.cfg.slot_ns%, 1,); n64 i = idx ? n;
+        sī t.ring[i].index% != idx { t.ring[i].index% = idx; t.ring[i].finalized% = 0; t.ring[i].lost% = 0; }
+        t.ring[i].finalized% += t.finalized%; t.ring[i].lost% += t.lost%; t.start_ns% = now; t.finalized% = 0; t.lost% = 0; stp_loss_refresh(t, now,);
+    } aliter sī stp_math_sub(now, t.last_refresh_ns%,) >= t.cfg.bucket_ns% { stp_loss_refresh(t, now,); }
+}
+#vulgā prōcēdūra stp_span_init(@StpSpanLoss s;) {
+    dum n64 i = 0; i < 4096 { s.data_sent[i]% = 0; i += 1; }
+    dum n64 i = 0; i < 1024 { s.history[i]% = 0; i += 1; }
+    dum n64 i = 0; i < 16 { s.counts[i]% = 0; i += 1; }
+    dum n64 i = 0; i < 9216 { s.hist[i]% = 0; i += 1; }
+    s.epochs[0]% = 0xffffffffffffffff; s.epochs[1]% = 0xffffffffffffffff; s.seen% = 0; s.lost_total% = 0; s.sent_total% = 0; s.pending_peak% = 0;
+}
+#vulgā prōcēdūra stp_span_bin(n64 losses; -> n64;) { sī losses < 128 { #refer losses; } n64 log = 0; n64 v = losses; dum v > 1 { log += 1; v = v >> 1; } n64 base = 1 << log; #refer 128 + (log - 7) * 16 + stp_math_div_ceil(losses - base, base / 16,); }
+#vulgā prōcēdūra stp_span_upper(n64 bin; -> n64;) { sī bin < 128 { #refer bin; } n64 base = 128 << ((bin - 128) / 16); #refer base + ((bin - 128) ? 16) * (base / 16); }
+#vulgā prōcēdūra stp_span_unresolved(@StpSpanLoss s; -> n64;) { #refer stp_math_sub(s.sent_total%, s.seen%,); }
+#vulgā prōcēdūra stp_span_on_data_sent(@StpSpanLoss s; n64 seq;) {
+    n64 bit = seq ? 262144; s.data_sent[bit / 64]% |= 1 << (bit ? 64); s.sent_total% += 1; s.pending_peak% = stp_math_max(s.pending_peak%, stp_span_unresolved(s,),);
+}
+#vulgā prōcēdūra stp_span_on_outcome(@StpSpanLoss s; n64 lost; n64 now; n64 window;) {
+    n64 epoch = now / stp_math_max(window / 2, 1,); n64 h = epoch ? 2;
+    sī s.epochs[h]% != epoch { dum n64 i = 0; i < 4608 { s.hist[h * 4608 + i]% = 0; i += 1; } s.epochs[h]% = epoch; }
+    n64 pos = s.seen% & 65535;
+    dum n64 scale = 0; scale < 16 {
+        n64 n = 2 << scale; n64 old = (pos + 65536 - n) & 65535; n64 expired = (s.history[old / 64]% >> (old ? 64)) & 1;
+        s.counts[scale]% = s.counts[scale]% + (n32)lost - (n32)expired; n64 stride = stp_math_max(n / 16, 1,);
+        sī s.seen% + 1 >= n && (s.seen% + 1) ? stride == 0 { n64 b = h * 4608 + scale * 288 + stp_span_bin((n64)s.counts[scale]%,); sī s.hist[b]% != 0xffffffff { s.hist[b]% += 1; } }
+        scale += 1;
+    }
+    sī lost { s.history[pos / 64]% |= 1 << (pos ? 64); } nisī { s.history[pos / 64]% &= (1 << (pos ? 64)) ^ 0xffffffffffffffff; }
+    s.seen% += 1; s.lost_total% += lost;
+}
+#vulgā prōcēdūra stp_span_on_sequence_finalized(@StpSpanLoss s; n64 seq; n64 lost; n64 now; n64 window;) {
+    n64 bit = seq ? 262144; n64 mask = 1 << (bit ? 64); sī (s.data_sent[bit / 64]% & mask) == 0 { #refer; }
+    s.data_sent[bit / 64]% &= mask ^ 0xffffffffffffffff; stp_span_on_outcome(s, lost, now, window,);
+}
+// Result: (loss quantile, present, selected scale, histogram sample count).
+#vulgā prōcēdūra stp_span_tail(@StpSpanLoss s; n64 n; f64 eps; n64 now; n64 window; n64 use_now; -> n64; n64; n64; n64;) {
+    n64 latest = 0; n64 have = 0;
+    dum n64 i = 0; i < 2 { sī s.epochs[i]% != 0xffffffffffffffff { latest = stp_math_max(latest, s.epochs[i]%,); have = 1; } i += 1; }
+    sī have == 0 { #refer (0, 0, 0, 0,); }
+    sī use_now { latest = stp_math_max(latest, now / stp_math_max(window / 2, 1,),); }
+    n64 pieces = stp_math_max(stp_math_div_ceil(n, 65536,), 1,); n = stp_math_max(stp_math_div_ceil(n, pieces,), 2,);
+    n64 scale = 0; n64 v = n - 1; dum v > 1 { scale += 1; v = v >> 1; } scale = stp_math_min(scale, 15,);
+    []n64 bins = scālā_adlocā<n64,>(288,); dum n64 b = 0; b < 288 { bins[b]% = 0; b += 1; }
+    dum n64 h = 0; h < 2 { sī s.epochs[h]% != 0xffffffffffffffff && s.epochs[h]% + 1 >= latest { dum n64 b = 0; b < 288 { bins[b]% += (n64)s.hist[h * 4608 + scale * 288 + b]%; b += 1; } } h += 1; }
+    n64 total = 0; dum n64 b = 0; b < 288 { total += bins[b]%; b += 1; } sī total == 0 { #refer (0, 0, scale, 0,); }
+    n64 tail = stp_math_u64((f64)total * stp_math_clamp(eps / (f64)pieces, 0.0, 0.5,),); n64 rank = total - tail; n64 acc = 0;
+    dum n64 b = 0; b < 288 { acc += bins[b]%; sī acc >= rank { #refer (stp_span_upper(b,) * pieces, 1, scale, total,); } b += 1; }
+    #refer (0, 0, scale, total,);
+}
+#vulgā prōcēdūra stp_fec_init(@StpFecState a; StpFecConfig cfg; n64 now; n64 generation;) { stp_fec_init_ready(a,cfg,now,generation,0,); }
+#vulgā prōcēdūra stp_fec_init_ready(@StpFecState a; StpFecConfig cfg; n64 now; n64 generation; n1 precleared;) {
+    stp_loss_init(a.tracker, cfg, now,); sī precleared==0 { stp_span_init(a.span,); } nisī { a.span.epochs[0]%=0xffffffffffffffff; a.span.epochs[1]%=0xffffffffffffffff; a.span.seen%=0; a.span.lost_total%=0; a.span.sent_total%=0; a.span.pending_peak%=0; } a.last_finalized% = 0; a.last_lost% = 0; a.p% = stp_math_fmax(cfg.initial_loss, cfg.min_loss,);
+    a.data_generation% = generation; a.base_now_ns% = now; a.base_horizon% = 0;
+}
+#vulgā prōcēdūra stp_fec_on_tick(@StpFecState a; n64 now;) {
+    a.base_now_ns% = stp_math_max(a.base_now_ns%, now,);
+    stp_loss_on_tick(a.tracker, now, a.span.seen% - a.last_finalized%, a.span.lost_total% - a.last_lost%,);
+    a.last_finalized% = a.span.seen%; a.last_lost% = a.span.lost_total%;
+    a.p% = a.tracker.mean%;
+}
+#vulgā prōcēdūra stp_fec_on_data_sent(@StpFecState a; n64 seq;) { stp_span_on_data_sent(a.span, seq,); }
+#vulgā prōcēdūra stp_fec_on_sequence_finalized(@StpFecState a; n64 seq; n64 lost; n64 now;) { a.base_now_ns% = stp_math_max(a.base_now_ns%, now,); stp_span_on_sequence_finalized(a.span, seq, lost, now, a.tracker.cfg.window_ns%,); }
+// Rust FecAdaptiveState::repair_blocks (MessageBound/P4 is the only policy).
+#vulgā prōcēdūra stp_fec_repair_blocks(@StpFecState a; n64 k; -> n64;) { #refer stp_math_min(2, k,); }
+#vulgā prōcēdūra stp_fec_data_anchor(@StpFecState a; -> n64; n64;) { #refer (a.data_generation%, a.span.sent_total%,); }
+#vulgā prōcēdūra stp_fec_budget_unresolved_span(@StpFecState a; n64 generation; n64 anchor; n64 own; n64 have; -> n64; n64;) {
+    sī have && generation == a.data_generation% && anchor <= a.span.sent_total% { #refer (stp_math_add(stp_math_max(stp_math_sub(a.span.sent_total%, stp_math_max(a.span.seen%, anchor,),), own,), 1,), 0,); }
+    #refer (stp_math_add(stp_math_max(stp_span_unresolved(a.span,), own,), 1,), 1,);
+}
+prōcēdūra stp_fec_count(@StpFecState a; n64 n; f64 eps_e; f64 eps_i; -> n64;) {
+    sī n == 0 { #refer 0; } f64 prior = a.tracker.cfg.initial_loss%; sī a.span.seen% >= 4096 { prior = a.tracker.cfg.min_loss%; }
+    n64 q; n64 have; n64 scale; n64 samples; (q, have, scale, samples,) = stp_span_tail(a.span, n, eps_e, a.base_now_ns%, a.tracker.cfg.window_ns%, 1,);
+    #refer stp_math_min(stp_math_max(q, stp_fec_iid_count_quantile(n, prior, eps_i,),), n,);
+}
+#vulgā prōcēdūra stp_fec_base_count_quantile(@StpFecState a; n64 n; f64 eps; -> n64;) { #refer stp_fec_count(a, n, eps, eps,); }
+#vulgā prōcēdūra stp_fec_base_initial_repairs(@StpFecState a; n64 kg; f64 eps; -> n64; n64;) {
+    n64 h = kg; sī a.base_horizon% { h = stp_math_min(h, a.base_horizon%,); } n64 b = stp_math_min(2, kg,);
+    dum n64 i = 0; i < 64 { n64 want = stp_math_max(b, stp_math_add(2, stp_fec_count(a, stp_math_add(h, b,), eps, eps,),),); n64 next = stp_math_min(want, kg,); sī next == b { #refer (b, want > kg,); } b = next; i += 1; } #refer (kg, 1,);
+}
+prōcēdūra stp_fec_budget_tail_impl(@StpFecState a; n64 kg; n64 start; n64 d; n64 rs; n64 ug; f64 eps_e; f64 eps_i; n64 uc; -> n64; n64;) {
+    n64 r = stp_math_min(start, kg,);
+    dum n64 i = 0; i < 64 { n64 e = stp_math_sub(r, rs,); n64 n = stp_math_add(uc, e,); n64 selected = stp_fec_count(a, n, eps_e, eps_i,); n64 future = stp_math_min(stp_math_add(ug, e,), selected,);
+        n64 want = stp_math_max(r, stp_math_add(stp_math_add(d, 2,), future,),); n64 next = stp_math_min(want, kg,); sī next == r { #refer (r, want > kg,); } r = next; i += 1;
+    } #refer (kg, 1,);
+}
+#vulgā prōcēdūra stp_fec_base_tail_repairs(@StpFecState a; n64 kg; n64 start; n64 d; n64 rs; n64 ug; f64 eps; -> n64; n64;) { n64 r; n64 failed; (r, failed,) = stp_fec_budget_tail_impl(a, kg, start, d, rs, ug, eps, eps, stp_span_unresolved(a.span,),); #refer (r, failed,); }
+#vulgā prōcēdūra stp_fec_budget_tail_repairs(@StpFecState a; n64 kg; n64 start; n64 d; n64 rs; n64 ug; f64 eps; n64 uc; -> n64; n64;) { n64 r; n64 failed; (r, failed,) = stp_fec_budget_tail_impl(a, kg, start, d, rs, ug, eps * 10.0, eps, uc,); #refer (r, failed,); }
+prōcēdūra stp_fec_cost_target(@StpFecState a; n64 whole; n64 codecs; n64 known_multi; -> f64; f64; n64; n64;) {
+    f64 p = a.p%; f64 minp = a.tracker.cfg.min_loss%;
+    sī stp_math_finite(p,) == 0 || p < 0.0 || p >= 1.0 || stp_math_finite(minp,) == 0 || minp < 0.0 || minp >= 1.0 { #refer (0.0, 0.0, 0, 0,); }
+    p = stp_math_fmax(p, minp,); sī p == 0.0 || whole == 0 || whole > 0xffffffff { #refer (0.0, 0.0, 0, 0,); }
+    n64 horizon = a.base_horizon%; sī horizon == 0 { horizon = whole; }
+    f64 eps = stp_math_clamp(p / (1.0 + (f64)whole / (f64)stp_math_max(horizon, 1,)) / (f64)stp_math_max(codecs, 1,), 0.000000000001, 0.5,);
+    f64 zero = stp_math_pow(1.0 - p, whole,); f64 one = (f64)whole * p * stp_math_pow(1.0 - p, stp_math_sub(whole, 1,),); f64 multi = stp_math_clamp(1.0 - zero - one, 0.0, 1.0,);
+    n64 q; n64 have; n64 scale; n64 samples; (q, have, scale, samples,) = stp_span_tail(a.span, whole, eps * 0.5, a.base_now_ns%, a.tracker.cfg.window_ns%, 1,);
+    f64 risk = 0.02 * multi; sī known_multi || (have && q >= 2) { risk = 0.02; } n64 rank = 0;
+    dum risk > eps * 0.5 && rank < 16 { risk *= 0.02; rank += 1; } #refer (eps, p, rank, 1,);
+}
+// Frozen shipped cost-smooth demand. Second result true = invalid/nonconvergent;
+// retained demand is never silently weakened on malformed arithmetic inputs.
+#vulgā prōcēdūra stp_fec_budget_tail_for_codecs(@StpFecState a; n64 kg; n64 start; n64 d; n64 rs; n64 ug; n64 codecs; n64 uc; n64 whole; -> n64; n64;) {
+    n64 fail = start; n64 known = stp_math_max(start, d,); sī kg <= 0xffffffff && known <= 0xffffffff - kg { fail = known; }
+    sī kg == 0 { sī start == 0 && d == 0 { #refer (0, 0,); } #refer (fail, 1,); }
+    f64 eps; f64 p; n64 rank; n64 valid; (eps, p, rank, valid,) = stp_fec_cost_target(a, whole, codecs, d >= 2,);
+    sī valid == 0 || kg > 0xffffffff { #refer (fail, 1,); } n64 limit = 0xffffffff - kg; sī start > limit { #refer (fail, 1,); }
+    n64 r = start;
+    dum n64 i = 0; i < 64 {
+        n64 e = stp_math_sub(r, rs,); sī uc > 0xffffffffffffffff - e { #refer (fail, 1,); } n64 n = uc + e; sī n > 0xffffffff { #refer (fail, 1,); }
+        n64 empirical; n64 have; n64 scale; n64 samples; (empirical, have, scale, samples,) = stp_span_tail(a.span, n, eps * 0.5, a.base_now_ns%, a.tracker.cfg.window_ns%, 1,);
+        n64 iid = 0;
+        sī p <= 0.9 { iid = stp_fec_iid_count_quantile(n, p, eps * 0.5,); }
+        aliter sī n <= 128 { n64 lo = 0; n64 hi = n; dum lo < hi { n64 mid = (lo + hi) / 2; sī 1.0 - stp_fec_binomial_tail(n, 1.0 - p, n - mid,) <= eps * 0.5 { hi = mid; } nisī { lo = mid + 1; } } iid = lo; }
+        nisī { f64 z = stp_fec_z_for_eps(eps * 0.5,); iid = stp_math_min(stp_math_ceil((f64)n * p + z * ictus_sqrt((f64)n * p * (1.0 - p)) + stp_math_fmax((z * z - 1.0) * (1.0 - 2.0 * p) / 6.0, 0.0,),), n,); }
+        n64 selected = stp_math_min(stp_math_max(empirical, iid,), n,); sī ug > 0xffffffffffffffff - e { #refer (fail, 1,); }
+        n64 speculative = stp_math_add(stp_math_min(ug + e, selected,), rank,); sī d > 0xffffffffffffffff - speculative { #refer (fail, 1,); }
+        n64 next = stp_math_max(r, d + speculative,); sī next > limit { #refer (fail, 1,); } sī next == r { #refer (r, 0,); } r = next; i += 1;
+    } #refer (fail, 1,);
+}
+#vulgā prōcēdūra stp_fec_base_parity_active(@StpFecState a; -> n64;) { #refer 0; }
+#vulgā prōcēdūra stp_fec_budget_base_active(@StpFecState a; -> n64;) { #refer 1; }
+#vulgā prōcēdūra stp_fec_cost_smooth_active(@StpFecState a; -> n64;) { #refer 1; }
+#vulgā prōcēdūra stp_fec_repair_cap_percent(@StpFecState a; -> n64;) { #refer 0; }
+#vulgā prōcēdūra stp_fec_target_selector(@StpFecState a; -> n64;) { #refer 2; }
+#vulgā prōcēdūra stp_fec_unresolved_data_packets(@StpFecState a; -> n64;) { #refer stp_span_unresolved(a.span,); }
+#vulgā prōcēdūra stp_fec_representative_ppm(@StpFecState a; -> n64;) { #refer stp_math_min(stp_math_max(stp_fec_repair_blocks(a, 1000,) * 1000, 1,), 1000000,); }
+#vulgā prōcēdūra stp_fec_set_base_context(@StpFecState a; n64 now; n64 rate; n64 timeout; n64 have_timeout;) { a.base_now_ns% = stp_math_max(a.base_now_ns%, now,); a.base_horizon% = 0; sī have_timeout { a.base_horizon% = stp_math_mul_div(rate, timeout, 1000000000000000, 1,); } }
+#vulgā prōcēdūra stp_fec_base_horizon(@StpFecState a; -> n64; n64;) { #refer (a.base_horizon%, a.base_horizon% != 0,); }

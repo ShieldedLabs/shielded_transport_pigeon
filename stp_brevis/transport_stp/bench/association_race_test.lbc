@@ -1,0 +1,175 @@
+// association_race_test: app->pump commands meant for one STP association must
+// never reach a later association of the same connection key. The test runs a
+// server and a client endpoint over loopback UDP (ports 42411/42412) in one
+// thread, and makes the client reconnect from the same port and identity so the
+// server REPLACES association A by B between the app's decision about A and the
+// pump applying it:
+//   T1 disconnect: the server app has seen Connected(A) only; the pump has already
+//      replaced A by B (Connected(B) queued, unread). Disconnect naming A.
+//      Right: B survives (stale). Old key-only API: B is closed.
+//   T2 send: the server app holds a Message from A, then reads Disconnected(A)
+//      and Connected(B), then replies to that message. Right: the reply is
+//      dropped (it was for A). Old key-only API: B receives A's reply.
+//   T3 receive maximum naming A after the replacement: completion STALE (the old
+//      generation check was already exact; this shows the hash check is too).
+// Each test ends with a positive control naming the current association.
+//
+// Build and run (from stp_brevis/; every compile passes --ai):
+//   clb ./ ./transport_stp/bench/association_race_test.lbc /tmp/association_race_test --target_linux_nolibc --ai -r
+//   /tmp/association_race_test     prints "ok association_race_test", exit 0
+// association_race_run.sh builds it against this tree AND origin/master (with
+// association_race_api_old.lbc) and shows the old API losing both races.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = race_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/x25519.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#invocā "../context.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../connection.lbc"
+#invocā "../message.lbc"
+#invocā "../wire.lbc"
+#invocā "../linux/memory.lbc"
+#invocā "../linux/frame.lbc"
+#invocā "../pump/linux_sockets.lbc"
+#invocā "association_race_api.lbc"
+
+#vulgā prius RACE_SERVER_PORT=42411;
+#vulgā prius RACE_CLIENT_PORT=42412;
+
+plexus Race_Side {
+   Stp_Memory memory; Stp_Context context; Stp_Linux_Frame frame; n64 open;
+   Stp_Endpoint_Key key;            // the other side's key (from its Connected)
+   [64]n8 hash; n64 generation;     // last Connected
+   [64]n8 message_hash;             // last Message
+   n64 connected; n64 disconnected; n64 disconnected_after; n64 messages; n64 completions; n64 completion_reason;
+}
+
+prōcēdūra race_fail([]n8 why;) { cli_print("FAIL association_race_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); }
+prōcēdūra race_word(n1 yes; []n8 a; []n8 b; -> []n8;) { sī yes { #refer a; } #refer b; }
+prōcēdūra race_ms(-> n64;) { #refer stp_linux_now()/1000000; }
+prōcēdūra race_loopback(@n8 ip;) { memoriam_statue([]n8.{ip,16,},0,); (ip+(@n8)15)%=1; }
+prōcēdūra race_secret(@n8 out; n64 tag;) { dum n64 i=0; i<32 { (out+(@n8)i)%=(n8)(tag*37+i+1); i+=1; } }
+prōcēdūra race_open(@Race_Side s; n64 port; n64 tag;)
+{
+   memoriam_statue([]n8.{(@n8)s,quot_octētī(Race_Side),},0,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i; race_config_default((@n8)c,); c.peers%=4;
+   n64 limit=stp_context_required_bytes(c,1,)+64*1024*1024; n64 reserve=(limit+4095)/4096*4096;
+   sī race_memory_init((@n8)s.memory,reserve,limit,)==0 { race_fail("memory",); }
+   @Stp_Endpoint_Identity id=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; memoriam_statue<Stp_Endpoint_Identity,>(id,0,);
+   id.magic%=STP_MAGIC1_NOISE; race_secret(id.secret[0],tag,); stp_x25519_public(id.secret[0],id.public_key[0],);
+   sī race_context_init((@n8)s.context,(@n8)s.memory,(@n8)c,(@n8)id,)==0 { race_fail("context",); }
+   []n8 ip=campō_adlocā<n8,>(16,); race_loopback(ip.i,);
+   s64 fd=stp_udp_open(ip.i,port,); sī fd<0 { race_fail("udp bind",); }
+   sī stp_linux_frame_init(s.frame,(@n8)s.memory,s.context.endpoint%,fd,64,8,)==0 { race_fail("frame",); }
+   s.open%=1;
+}
+prōcēdūra race_endpoint(@Race_Side s; -> @Stp_Endpoint;) { #refer (@Stp_Endpoint)s.context.endpoint%; }
+prōcēdūra race_pump(@Race_Side s;)
+{
+   sī s.open%==0 { #refer; } n64 now=stp_linux_now();
+   stp_linux_frame_ingest(s.frame,64,now+1000000,); stp_linux_frame_epoch(s.frame,stp_linux_now()+1000000,64,);
+}
+prōcēdūra race_drain(@Race_Side s;)
+{
+   sī s.open%==0 { #refer; }
+   @Stp_Endpoint_Event e=campō_adlocā<Stp_Endpoint_Event,>(1,).i; @Stp_Message m=campō_adlocā<Stp_Message,>(1,).i;
+   dum stp_message_receive(race_endpoint(s,),e,m,) {
+      sī e.kind%==1 { s.connected%+=1; s.disconnected_after%=0; s.key%=e.peer%; s.generation%=e.generation%; stp_copy(s.hash[0],e.handshake_hash[0],64,); }
+      aliter sī e.kind%==2 { s.messages%+=1; stp_copy(s.message_hash[0],e.handshake_hash[0],64,); stp_message_free(m,); }
+      aliter sī e.kind%==3 || e.kind%==4 { s.disconnected%+=1; s.disconnected_after%+=1; }
+      aliter sī e.kind%==5 { stp_message_free(m,); }
+      aliter sī e.kind%==6 { s.completions%+=1; s.completion_reason%=e.reason%; }
+   }
+}
+// Pump both for ms, draining the server only when drain_server.
+prōcēdūra race_run(@Race_Side s; @Race_Side c; n64 ms; n1 drain_server;)
+{ n64 end=race_ms()+ms; dum race_ms()<end { race_pump(s,); race_pump(c,); sī drain_server { race_drain(s,); } race_drain(c,); } }
+// The server pump's current association for the client key is not old_hash.
+prōcēdūra race_replaced(@Race_Side s; @n8 old_hash; -> n1;)
+{
+   @Stp_Endpoint e=race_endpoint(s,); n64 found=stp_endpoint_find(e,s.key,); sī found==0 { #refer 0; }
+   @Stp_Endpoint_Peer p=e.peers%[found-1]; #refer p.registered% && stp_equal(p.handshake_hash[0],old_hash,64,)==0;
+}
+// A fresh client from the same port and identity (the old one vanishes without
+// a word, like a restarted process): the server replaces the live association.
+prōcēdūra race_reconnect(@Race_Side old; @Race_Side c; @Stp_Endpoint_Address remote;)
+{
+   sī old.open% { sī stp_linux_frame_close(old.frame,)==0 { race_fail("client close",); } old.open%=0; }
+   race_open(c,RACE_CLIENT_PORT,2,);
+   sī race_connect((@n8)race_endpoint(c,),(@n8)remote,)==0 { race_fail("connect",); }
+}
+prōcēdūra race_send_one(@Race_Side from; @n8 hash; n64 token; -> n1;)
+{
+   @Stp_Message m=campō_adlocā<Stp_Message,>(1,).i; sī stp_message_alloc(from.memory,16,m,)==0 { race_fail("alloc",); }
+   memoriam_statue([]n8.{m.data%,16,},0x5a,);
+   sī race_send((@n8)race_endpoint(from,),(@n8)m,(@n8)from.key,hash,token,) { #refer 1; } stp_message_free(m,); #refer 0;
+}
+prōcēdūra race_main()
+{
+   n1 named=race_named(); n64 wrong=0;
+   []Race_Side sides=campō_adlocā<Race_Side,>(5,); @Race_Side s=sides[0];
+   race_open(s,RACE_SERVER_PORT,1,);
+   @Stp_Endpoint_Address remote=campō_adlocā<Stp_Endpoint_Address,>(1,).i; memoriam_statue<Stp_Endpoint_Address,>(remote,0,);
+   race_loopback(remote.ip[0],); remote.port%=RACE_SERVER_PORT; remote.magic%=STP_MAGIC1_NOISE;
+   []n8 secret=campō_adlocā<n8,>(32,); race_secret(secret.i,1,); stp_x25519_public(secret.i,remote.public_key[0],);
+   []n8 old=campō_adlocā<n8,>(64,); []n8 held=campō_adlocā<n8,>(64,);
+
+   // A: first association.
+   @Race_Side c=sides[1]; memoriam_statue([]n8.{(@n8)c,quot_octētī(Race_Side),},0,); race_reconnect(c,c,remote,);
+   n64 deadline=race_ms()+5000; dum s.connected%==0 || c.connected%==0 { sī race_ms()>deadline { race_fail("first connect",); } race_run(s,c,1,1,); }
+
+   // T1: disconnect naming A, applied after the pump replaced A by B.
+   stp_copy(old.i,s.hash[0],64,); @Race_Side c2=sides[2]; race_reconnect(c,c2,remote,);
+   deadline=race_ms()+5000; dum race_replaced(s,old.i,)==0 { sī race_ms()>deadline { race_fail("T1 replacement",); } race_run(s,c2,1,0,); }
+   sī race_disconnect((@n8)race_endpoint(s,),(@n8)s.key,old.i,)==0 { race_fail("T1 admission",); }
+   race_run(s,c2,600,1,);
+   n1 t1=s.connected%==2 && s.disconnected_after%==0 && c2.disconnected%==0 && stp_equal(s.hash[0],old.i,64,)==0;
+   cli_print("T1 disconnect named A after replacement by B: B ",); cli_print(race_word(t1,"survives","CLOSED",),);
+   print(" (server disconnects after Connected(B): {}; client B disconnects: {}; stale_disconnects: {}) -> ",s.disconnected_after%,c2.disconnected%,race_stale_disconnects((@n8)race_endpoint(s,),),);
+   cli_print(race_word(t1,"right\n","WRONG\n",),);
+   sī t1==0 { wrong+=1; }
+
+   // T2: reply to a Message of one association after the app has seen the next.
+   @Race_Side c3=sides[3];
+   sī t1==0 { // old API closed B: bring up a live association first
+      race_reconnect(c2,c3,remote,); n64 before=s.connected%;
+      deadline=race_ms()+5000; dum s.connected%==before || c3.connected%==0 { sī race_ms()>deadline { race_fail("T2 reconnect",); } race_run(s,c3,1,1,); }
+      c2=c3; c3=sides[4];
+   }
+   n64 got=s.messages%;
+   sī race_send_one(c2,c2.hash[0],1,)==0 { race_fail("T2 client send",); }
+   deadline=race_ms()+5000; dum s.messages%==got { sī race_ms()>deadline { race_fail("T2 request",); } race_run(s,c2,1,1,); }
+   stp_copy(held.i,s.message_hash[0],64,); n64 before=s.connected%;
+   race_reconnect(c2,c3,remote,);
+   deadline=race_ms()+5000; dum s.connected%==before || c3.connected%==0 { sī race_ms()>deadline { race_fail("T2 replacement",); } race_run(s,c3,1,1,); }
+   race_send_one(s,held.i,2,); race_run(s,c3,600,1,);
+   n1 t2=c3.messages%==0;
+   print("T2 reply to A's message after Connected(B): B received {} -> ",c3.messages%,); cli_print(race_word(t2,"right\n","WRONG\n",),);
+   sī t2==0 { wrong+=1; }
+   sī race_send_one(s,s.hash[0],3,)==0 { race_fail("T2 control send",); }
+   deadline=race_ms()+5000; n64 want=c3.messages%+1; dum c3.messages%<want { sī race_ms()>deadline { race_fail("T2 control: send naming B not delivered",); } race_run(s,c3,1,1,); }
+
+   // T3: receive maximum naming the replaced association.
+   stp_copy(old.i,s.hash[0],64,); n64 generation=s.generation%; @Race_Side c4=sides[4]; sī c3==sides[4] { c4=sides[1]; }
+   race_reconnect(c3,c4,remote,);
+   deadline=race_ms()+5000; dum race_replaced(s,old.i,)==0 { sī race_ms()>deadline { race_fail("T3 replacement",); } race_run(s,c4,1,0,); }
+   sī race_receive_maximum((@n8)race_endpoint(s,),(@n8)s.key,old.i,generation,1048576,7,)==0 { race_fail("T3 admission",); }
+   deadline=race_ms()+5000; dum s.completions%==0 { sī race_ms()>deadline { race_fail("T3 completion",); } race_run(s,c4,1,1,); }
+   n1 t3=s.completion_reason%==STP_RECEIVE_MAXIMUM_STALE_GENERATION;
+   print("T3 receive maximum named A after replacement: reason {} -> ",s.completion_reason%,); cli_print(race_word(t3,"right (stale)\n","WRONG\n",),);
+   sī t3==0 { wrong+=1; }
+   deadline=race_ms()+5000; dum c4.connected%==0 || stp_equal(s.hash[0],old.i,64,) { sī race_ms()>deadline { race_fail("T3 connect",); } race_run(s,c4,1,1,); }
+   sī race_receive_maximum((@n8)race_endpoint(s,),(@n8)s.key,s.hash[0],s.generation%,1048576,8,)==0 { race_fail("T3 control admission",); }
+   deadline=race_ms()+5000; dum s.completions%<2 { sī race_ms()>deadline { race_fail("T3 control completion",); } race_run(s,c4,1,1,); }
+   sī s.completion_reason%!=STP_RECEIVE_MAXIMUM_APPLIED { race_fail("T3 control: naming the current association not applied",); }
+
+   // Control: a disconnect naming the current association closes it.
+   sī race_disconnect((@n8)race_endpoint(s,),(@n8)s.key,s.hash[0],)==0 { race_fail("control disconnect admission",); }
+   deadline=race_ms()+5000; dum s.disconnected_after%==0 { sī race_ms()>deadline { race_fail("control: disconnect naming the current association ignored",); } race_run(s,c4,1,1,); }
+
+   sī named {
+      sī wrong { print("FAIL association_race_test: {} race(s) lost\n",wrong,); cli_exit(1,); }
+      print("ok association_race_test\n",); cli_exit(0,);
+   }
+   print("old key/generation API: {} race(s) lost (expected 2: T1, T2)\n",wrong,); cli_exit(0,);
+}

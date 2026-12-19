@@ -1,0 +1,59 @@
+// Linux anonymous virtual reservation: no physical backing until page admission.
+#invocā "../memory.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#vulgā Stp_Memory; #vulgā Stp_Memory_Extent;
+prōcēdūra linux_memory_back(@n8 data; n64 bytes; -> n1;)
+{ #refer stp_linux_call(10,(n64)data,bytes,3,0,0,0,)==0; }
+prōcēdūra linux_memory_drop(@n8 data; n64 bytes; -> n1;)
+{
+   // One operation on a valid, exclusively reserved anonymous range. DONTNEED
+   // discards contents/RSS and restores demand-zero semantics without punching
+   // holes in the reservation. No second syscall can fail after data was lost.
+   // Freed raw pointers are invalid, not protection-guarded; handles guard reuse.
+   // The same call is the in-place discard: the range stays PROT_READ|WRITE.
+   #refer stp_linux_call(28,(n64)data,bytes,4,0,0,0,)==0;
+}
+#vulgā prōcēdūra stp_linux_memory_setup(@Stp_Memory m; n64 reservation; n64 limit; -> n1;)
+{
+   sī reservation==0 || reservation>0x1000_0000_0000 || (reservation & 4095) { #refer 0; }
+   s64 base=stp_linux_call(9,0,reservation,0,0x4022,0xffff_ffff_ffff_ffff,0,);
+   sī base<0 { #refer 0; }
+   sī stp_memory_setup(m,(@n8)base,reservation,4096,limit,linux_memory_back,linux_memory_drop,) { stp_memory_set_discard(m,linux_memory_drop,); #refer 1; }
+   stp_linux_call(11,(n64)base,reservation,0,0,0,0,); #refer 0;
+}
+// The floor is eagerly faulted by common initialization, without mlock. It is
+// managed backing, NOT a hard RSS/latency guarantee: the OS can swap/reclaim it.
+#vulgā prōcēdūra stp_linux_memory_init_policy(@Stp_Memory m; n64 reservation; n64 minimum; n64 maximum; n64 grace; -> n1;)
+{
+   sī reservation==0 || reservation>0x1000_0000_0000 || (reservation & 4095) { #refer 0; }
+   s64 base=stp_linux_call(9,0,reservation,0,0x4022,0xffff_ffff_ffff_ffff,0,);
+   sī base<0 { #refer 0; }
+   sī stp_memory_init_policy(m,(@n8)base,reservation,4096,minimum,maximum,grace,linux_memory_back,linux_memory_drop,) { stp_memory_set_discard(m,linux_memory_drop,); #refer 1; }
+   stp_linux_call(11,(n64)base,reservation,0,0,0,0,); #refer 0;
+}
+// Fully backed fixed virtual arena. Capacity must be nonzero and page-aligned.
+// Full reservation sizes consume arena space immediately, even before admission.
+#vulgā prōcēdūra stp_linux_memory_init_fixed(@Stp_Memory m; n64 capacity; -> n1;)
+{ #refer stp_linux_memory_init_policy(m,capacity,capacity,capacity,0,); }
+// The public form (transport_stp.lbc): the Stp_Memory control object lives in
+// its own small anonymous mapping, so the caller keeps only the pointer.
+#vulgā prōcēdūra stp_linux_memory_new(n64 reservation; n64 limit; -> @n8;)
+{
+   n64 header=(quot_octētī(Stp_Memory)+4095) & 0xffff_ffff_ffff_f000;
+   s64 base=stp_linux_call(9,0,header,3,0x22,0xffff_ffff_ffff_ffff,0,); sī base<0 { #refer 0; }
+   sī stp_linux_memory_setup((@Stp_Memory)base,reservation,limit,)==0 { stp_linux_call(11,(n64)base,header,0,0,0,0,); #refer 0; }
+   #refer (@n8)base;
+}
+// 0: allocations are still live (nothing is released then).
+#vulgā prōcēdūra stp_linux_memory_delete(@n8 memory; -> n1;)
+{
+   sī memory==0 || stp_linux_memory_destroy((@Stp_Memory)memory,)==0 { #refer 0; }
+   n64 header=(quot_octētī(Stp_Memory)+4095) & 0xffff_ffff_ffff_f000;
+   #refer stp_linux_call(11,(n64)memory,header,0,0,0,0,)==0;
+}
+#vulgā prōcēdūra stp_linux_memory_destroy(@Stp_Memory m; -> n1;)
+{
+   sī m.base%==0 || m.allocations% { #refer 0; }
+   sī stp_linux_call(11,(n64)m.base%,m.bytes%,0,0,0,0,)!=0 { #refer 0; }
+   m.released_bytes%+=m.backed%; m.backed%=0; m.cached%=0; m.minimum%=0; m.base%=0; m.bytes%=0; #refer 1;
+}

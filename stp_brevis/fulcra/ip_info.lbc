@@ -1,0 +1,189 @@
+/// ip_info — the reader for the instruction-pointer information trie (instruction_pointer_info.md).
+/*  One shared decoder for every platform's stack printer. Nothing here names a magic global: the
+    caller supplies the execution address IP, the loaded artifact base B and the root table, so
+    the reader is the same code whether the root is _ip_info_root of this artifact or a test blob.
+
+        key = (IP - B) >> shift        (no mapping when IP < B; shift 1 RISC-V, 0 x86-64)
+        digit[level] = (key >> (8*(7-level))) & 255,  level 0..7, most significant first
+
+    Each table is an eight-word presence bitmap followed by the packed signed relative pointers of
+    the present slots, in four-byte units from the pointer word itself. Lookup is a true
+    predecessor search (greatest stored key <= key), backtracking up the levels when an equal
+    prefix holds nothing small enough. A present zero word at level seven is the no-mapping
+    marker: selecting it fails, with no fallback to an earlier location.
+
+    A location is one word (bits 0-8 column, 9-31 line, both zero-based); its group runs to an
+    0xFFFFFFFF terminator followed by one relative pointer to ProcedureInfo {name, file,
+    inline_location}. Strings end at byte 0xFF; zero bytes are content. A nonzero
+    inline_location is the caller's call-site location and the chain repeats from it; zero
+    marks the physical, non-inlined frame.
+
+    The metadata is trusted (the compiler wrote it into this image). The loops are still
+    bounded so a damaged image cannot hang a crash report.
+*/
+
+// printer bound by the platform, like trap_report
+prōcēdūra supera ip_info_print_natural(n64 number; @prōc([]n8;) callback;);
+
+prius IP_INFO_TERMINATOR = 0xFFFF_FFFF;
+prius IP_INFO_MAX_GROUP_WORDS = 0x10_0000;
+prius IP_INFO_MAX_STRING_BYTES = 0x1_0000;
+#vulgā prius IP_INFO_MAX_INLINE_DEPTH = 4096;
+
+// field + 4*sign_extend(word). No zero special-casing: the caller decides what zero means.
+#vulgā prōcēdūra ip_info_resolve(@n32 field; -> @n32;)
+{
+    s64 units = (s64)(s32)field%;
+    #refer (@n32)((n64)((s64)(n64)field + units * 4));
+}
+
+prōcēdūra ip_info_slot_present(@n32 table; n64 slot; -> n1;)
+{
+    n32 w = ((@n32)((n64)table + (slot >> 5) * 4))%;
+    #refer (n1)(((n64)w >> (slot & 31)) & 1);
+}
+
+// Address of the packed pointer word of a present slot: number of set bits strictly below it.
+prōcēdūra ip_info_slot_field(@n32 table; n64 slot; -> @n32;)
+{
+    n64 below = 0;
+    n64 word_index = slot >> 5;
+    dum n64 i = 0; i < word_index
+    {
+        below += ictus_cpop((n64)((@n32)((n64)table + i * 4))%);
+        i += 1;
+    }
+    n64 w = (n64)((@n32)((n64)table + word_index * 4))%;
+    below += ictus_cpop(w & (((n64)1 << (slot & 31)) - 1));
+    #refer (@n32)((n64)table + 32 + below * 4);
+}
+
+// Greatest present slot strictly below limit (limit 256 = any slot), or -1.
+prōcēdūra ip_info_greatest_below(@n32 table; n64 limit; -> s64;)
+{
+    s64 slot = (s64)limit - 1;
+    dum slot >= 0
+    {
+        n64 w = (n64)((@n32)((n64)table + ((n64)slot >> 5) * 4))%;
+        sī w == 0 { slot = ((slot >> 5) << 5) - 1; }
+        aliter sī (w >> ((n64)slot & 31)) & 1 { #refer slot; }
+        nisī { slot -= 1; }
+    }
+    #refer -1;
+}
+
+// Lookup: the address of the selected location word, or 0 for no mapping.
+#vulgā prōcēdūra ip_info_lookup(@n8 ip; @n8 base; @n32 root; n64 shift; -> @n32;)
+{
+    sī root == 0 { #refer 0; }
+    sī (n64)ip < (n64)base { #refer 0; }
+    n64 key = ((n64)ip - (n64)base) >> shift;
+
+    []n64 path = campō_adlocā<n64,>(8,); // table address per level, kept for backtracking
+    @n32 t = root;
+    n64 level = 0;
+    // exact descent while the equal digit is present
+    dum level < 8
+    {
+        path[level]% = (n64)t;
+        n64 digit = (key >> (8 * (7 - level))) & 255;
+        sī ip_info_slot_present(t, digit,) == 0 { #dēsine; }
+        @n32 field = ip_info_slot_field(t, digit,);
+        sī level == 7
+        {
+            sī field% == 0 { #refer 0; }
+            #refer ip_info_resolve(field,);
+        }
+        t = ip_info_resolve(field,);
+        level += 1;
+    }
+    // backtrack: at the failing level and every level above, try the greatest smaller digit
+    dum 1
+    {
+        n64 digit = (key >> (8 * (7 - level))) & 255;
+        s64 slot = ip_info_greatest_below((@n32)path[level]%, digit,);
+        sī slot >= 0
+        {
+            // then the greatest complete key in that subtree: every bound is now 255
+            @n32 field = ip_info_slot_field((@n32)path[level]%, (n64)slot,);
+            dum level < 7
+            {
+                t = ip_info_resolve(field,);
+                level += 1;
+                s64 top = ip_info_greatest_below(t, 256,);
+                sī top < 0 { #refer 0; } // empty populated child: malformed, no mapping
+                field = ip_info_slot_field(t, (n64)top,);
+            }
+            sī field% == 0 { #refer 0; }
+            #refer ip_info_resolve(field,);
+        }
+        sī level == 0 { #dēsine; }
+        level -= 1;
+    }
+    #refer 0;
+}
+
+#vulgā prōcēdūra ip_info_location_line(@n32 loc; -> n32;) { #refer loc% >> 9; }
+#vulgā prōcēdūra ip_info_location_column(@n32 loc; -> n32;) { #refer loc% & 0x1FF; }
+
+// ProcedureInfo of a location's group, or 0 if no terminator within the bound.
+#vulgā prōcēdūra ip_info_location_procedure(@n32 loc; -> @n32;)
+{
+    @n32 w = loc;
+    dum n64 i = 0; i < IP_INFO_MAX_GROUP_WORDS
+    {
+        sī w% == IP_INFO_TERMINATOR { #refer ip_info_resolve((@n32)((n64)w + 4),); }
+        w = (@n32)((n64)w + 4);
+        i += 1;
+    }
+    #refer 0;
+}
+
+prōcēdūra ip_info_string(@n32 field; -> []n8;)
+{
+    []n8 s;
+    s.i = (@n8)ip_info_resolve(field,);
+    s.m = 0;
+    dum s.m < IP_INFO_MAX_STRING_BYTES && ((@n8)((n64)s.i + s.m))% != 0xFF { s.m += 1; }
+    #refer s;
+}
+
+#vulgā prōcēdūra ip_info_procedure_name(@n32 proc; -> []n8;) { #refer ip_info_string(proc,); }
+#vulgā prōcēdūra ip_info_procedure_file(@n32 proc; -> []n8;) { #refer ip_info_string((@n32)((n64)proc + 4),); }
+#vulgā prōcēdūra ip_info_procedure_inline_location(@n32 proc; -> @n32;)
+{
+    @n32 field = (@n32)((n64)proc + 8);
+    sī field% == 0 { #refer 0; }
+    #refer ip_info_resolve(field,);
+}
+
+/*  Prints the logical frames of one execution address, innermost first, and returns 0 (printing
+    nothing) when there is no mapping. Coordinates are printed one-based for humans
+    (stored line 0 column 0 prints as 1:1):
+        file:LINE:COL name
+            inlined into file:LINE:COL name      one per enclosing inline caller
+*/
+#vulgā prōcēdūra ip_info_print_frames(@n8 ip; @n8 base; @n32 root; n64 shift; @prōc([]n8;) callback; -> n1;)
+{
+    @n32 loc = ip_info_lookup(ip, base, root, shift,);
+    sī loc == 0 { #refer 0; }
+    n64 depth = 0;
+    dum loc
+    {
+        @n32 proc = ip_info_location_procedure(loc,);
+        sī depth { callback("    inlined into ",); }
+        sī proc == 0 { callback("(malformed location group)\n",); #dēsine; }
+        callback(ip_info_procedure_file(proc,),);
+        callback(":",);
+        ip_info_print_natural((n64)ip_info_location_line(loc,) + 1, callback,);
+        callback(":",);
+        ip_info_print_natural((n64)ip_info_location_column(loc,) + 1, callback,);
+        callback(" ",);
+        callback(ip_info_procedure_name(proc,),);
+        callback("\n",);
+        loc = ip_info_procedure_inline_location(proc,);
+        depth += 1;
+        sī loc && depth >= IP_INFO_MAX_INLINE_DEPTH { callback("    (inline chain truncated)\n",); #dēsine; }
+    }
+    #refer 1;
+}

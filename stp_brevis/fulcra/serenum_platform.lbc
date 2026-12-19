@@ -1,0 +1,3850 @@
+#vulgā Block_Status;
+#vulgā Fs_Status;
+#vulgā Power_Status;
+#vulgā Profile_Status;
+#vulgā Usb_Status;
+#vulgā Wifi_Status;
+#vulgā Bt_Status;
+#vulgā Ethernet_Status;
+#vulgā STATUS_BITS;
+#vulgā STATUS_MASK;
+#vulgā completion_encode;
+#vulgā completion_tag;
+#vulgā completion_status;
+#vulgā completion_tag_valid;
+#vulgā completion_encode_checked;
+#vulgā UQ_SUB_BLOCK;
+#vulgā UQ_SUB_FS;
+#vulgā UQ_SUB_POWER;
+#vulgā UQ_SUB_PROFILE;
+#vulgā UQ_SUB_USB;
+#vulgā UQ_SUB_WIFI;
+#vulgā UQ_SUB_BT;
+#vulgā UQ_SUB_ETHERNET;
+#vulgā UQ_KIND_BLOCK_IO;
+#vulgā UQ_KIND_BLOCK_INFO;
+#vulgā UQ_KIND_FS_MOUNT;
+#vulgā UQ_KIND_FS_UNMOUNT;
+#vulgā UQ_KIND_FS_RESOLVE;
+#vulgā UQ_KIND_FS_READ;
+#vulgā UQ_KIND_FS_DRAFT;
+#vulgā UQ_KIND_FS_WRITE;
+#vulgā UQ_KIND_FS_INSERT;
+#vulgā UQ_KIND_FS_REMOVE;
+#vulgā UQ_KIND_FS_SET_LENGTH;
+#vulgā UQ_KIND_FS_PUBLISH;
+#vulgā UQ_KIND_FS_LIST;
+#vulgā UQ_KIND_FS_DELETE;
+#vulgā UQ_KIND_FS_STATFS;
+#vulgā UQ_KIND_FS_MKDIR;
+#vulgā UQ_KIND_FS_MKFILE;
+#vulgā UQ_KIND_FS_RENAME;
+#vulgā UQ_KIND_FS_ABANDON;
+#vulgā UQ_KIND_POWER;
+#vulgā UQ_KIND_PROFILE;
+#vulgā UQ_KIND_STATS;
+#vulgā UQ_KIND_USB_CONTROL;
+#vulgā UQ_KIND_USB_BULK;
+#vulgā UQ_KIND_USB_RESERVE;
+#vulgā UQ_KIND_USB_INTERRUPT;
+#vulgā UQ_KIND_USB_UNRESERVE;
+#vulgā UQ_KIND_USB_ISO_IN;
+#vulgā UQ_KIND_WIFI;
+#vulgā UQ_KIND_BT;
+#vulgā UQ_KIND_ETHERNET;
+#vulgā UQ_KIND_ETHERNET_TRY;
+/// serenum_platform — the Serenum user-mode platform: the syscall ABI, memory, the console,
+/// the clock, and the SPMD fleet a hosted program runs on.
+/*
+    This replaces the 2024-era serenum_platform.lbc wholesale. That one talked to a kernel
+    that handed programs typed FILE AND DIRECTORY HANDLES as parameters, and it navigated a
+    source tree by walking directory handles one name at a time. None of that exists now: a
+    program is launched with permissions and plain string paths, opens what it is allowed to
+    open by whole path through the filesystem ring, and the four directory-walk syscalls it
+    used to need are gone. Nothing of the old surface survives here, deliberately — a name
+    that still resolved would be a name someone could still call.
+
+    A program invokes this particle and binds its entry:
+
+        #invocā "../fulcra/serenum_platform.lbc" nexibus { program_start = my_program_start; }
+
+    and gets, before its first line runs: a stack with real bounds (so the per-procedure
+    overflow guard is armed), two growing arenas, a console, and a one-lane fleet that
+    spmd_go_wide / dennis_for can open an episode on.
+*/
+
+// The one particle this platform needs: Tempus, the 128-bit femtosecond count the clock
+// answers in. It is pure arithmetic with no dependencies of its own, and having it here means
+// an interval is tempus_sub rather than a 128-bit subtract open-coded at every call site.
+#invocā "time.lbc"
+// The raw kernel ABI: every syscall stub, and every layout and constant they share with the
+// kernel. It is its own particle so a DLL, which has none of the setup below, can
+// invoke it; everything in it is re-exported below, so a program sees no change.
+#invocā "serenum_syscalls.lbc"
+// Re-export the authoritative syscall numbers for raw ABI callers.
+#vulgā SERENUM_SYS_EXIT;
+#vulgā SERENUM_SYS_SELF_PID;
+#vulgā SERENUM_SYS_PROCESS_LAUNCH;
+#vulgā SERENUM_SYS_PROCESS_KILL;
+#vulgā SERENUM_SYS_PROCESS_CHILDREN;
+#vulgā SERENUM_SYS_PROCESS_LIVENESS;
+#vulgā SERENUM_SYS_PROCESS_LAUNCH_PATH;
+#vulgā SERENUM_SYS_PROCESS_GRANT_PATHS;
+#vulgā SERENUM_SYS_SPAWN_THREAD;
+#vulgā SERENUM_SYS_THREAD_RUNNING;
+#vulgā SERENUM_SYS_THREAD_CANCEL;
+#vulgā SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES;
+#vulgā SERENUM_SYS_THREAD_RETIRED;
+#vulgā SERENUM_SYS_THREAD_CONFINE;
+#vulgā SERENUM_SYS_TRAP_RETURN;
+#vulgā SERENUM_SYS_SET_WATCHDOG;
+#vulgā SERENUM_SYS_THREAD_NAME_SELF;
+#vulgā SERENUM_SYS_SPMD_LANE_COUNT;
+#vulgā SERENUM_SYS_SPMD_LANE_SET;
+#vulgā SERENUM_SYS_SPMD_GO_WIDE;
+#vulgā SERENUM_SYS_SPMD_LANE_PARK;
+#vulgā SERENUM_SYS_SPMD_SET_SPIN_MODE;
+#vulgā SERENUM_SYS_RC_ALLOCATE;
+#vulgā SERENUM_SYS_RC_RELEASE;
+#vulgā SERENUM_SYS_RC_MAP;
+#vulgā SERENUM_SYS_RC_UNMAP;
+#vulgā SERENUM_SYS_RC_HANDLE_AT;
+#vulgā SERENUM_SYS_RC_SIZE;
+#vulgā SERENUM_SYS_RC_MAKE_EXECUTABLE;
+#vulgā SERENUM_SYS_CACHE_MAINTAIN;
+#vulgā SERENUM_SYS_ENV_MAP;
+#vulgā SERENUM_SYS_ENV_GRANT_RC;
+#vulgā SERENUM_SYS_CHILD_SHARED_BUFFER_CLEANUP;
+#vulgā SERENUM_SYS_YIELD;
+#vulgā SERENUM_SYS_SLEEP_UNTIL_ANY;
+#vulgā SERENUM_SYS_PARENT_CALL;
+#vulgā SERENUM_SYS_ENV_REGISTER;
+#vulgā SERENUM_SYS_ENV_CALL_FRAME;
+#vulgā SERENUM_SYS_ENV_MEMORY;
+#vulgā SERENUM_SYS_ENV_RELEASE;
+#vulgā SERENUM_SYS_DEBUG_THAW;
+#vulgā SERENUM_SYS_QUERY_DEVICES;
+#vulgā SERENUM_SYS_DEVICE_KERNEL_MANAGED;
+#vulgā SERENUM_SYS_BIND_UHI_AND_BUFFER_REGISTRATION;
+#vulgā SERENUM_SYS_UHI_INJECT;
+#vulgā SERENUM_SYS_UHI_FOCUS_GIVE;
+#vulgā SERENUM_SYS_UHI_FOCUS_TAKE;
+#vulgā SERENUM_SYS_QUEUE_REGISTER_KICK_WAIT;
+#vulgā SERENUM_SYS_QUEUE_POLL;
+#vulgā SERENUM_SYS_QUEUE_UNREGISTER;
+#vulgā SERENUM_SYS_VFS_CONTROL;
+#vulgā SERENUM_SYS_WATCH_ADD;
+#vulgā SERENUM_SYS_WATCH_ATTACH;
+#vulgā SERENUM_SYS_WATCH_REMOVE;
+#vulgā SERENUM_SYS_STDOUT_WRITE;
+#vulgā SERENUM_SYS_STDIN_READ;
+#vulgā SERENUM_SYS_TIMER_TICK_RATE;
+#vulgā SERENUM_SYS_TRNG_NEXT;
+#vulgā SERENUM_SYS_PROFILE_CONTROL;
+#vulgā SERENUM_SYSCALL_COUNT;
+
+#invocā "print.lbc"
+#invocā "trap_report.lbc" nexibus {
+   trap_print_natural = print_natural_number_to_callback;
+   trap_print_hex = print_natural_hex_number_to_callback;
+}
+// Re-exported because the clock's public signature names it, and a caller cannot see a type
+// this particle only imported. A caller that wants the arithmetic as well — tempus_sub,
+// tempus_cmp — invokes time.lbc itself; it is content-addressed, so that costs nothing twice.
+#vulgā Tempus;
+// Every public name of serenum_syscalls.lbc, re-exported: imports are not transitive.
+#vulgā SERENUM_PAGE_BYTES; #vulgā SERENUM_PAGES_PER_REGION; #vulgā SERENUM_PAGES_PER_GIB; #vulgā SERENUM_MAX_ALLOC_PAGES; #vulgā rdtime;
+#vulgā UQ_KIND_FS_MOUNT; #vulgā UQ_KIND_FS_UNMOUNT; #vulgā UQ_KIND_FS_RESOLVE;
+#vulgā UQ_KIND_FS_READ; #vulgā UQ_KIND_FS_DRAFT; #vulgā UQ_KIND_FS_WRITE;
+#vulgā UQ_KIND_FS_INSERT; #vulgā UQ_KIND_FS_REMOVE; #vulgā UQ_KIND_FS_SET_LENGTH;
+#vulgā UQ_KIND_FS_PUBLISH; #vulgā UQ_KIND_FS_LIST; #vulgā UQ_KIND_FS_DELETE;
+#vulgā UQ_KIND_FS_STATFS; #vulgā UQ_KIND_FS_MKDIR; #vulgā UQ_KIND_FS_MKFILE;
+#vulgā UQ_KIND_FS_RENAME; #vulgā UQ_KIND_FS_ABANDON; #vulgā FS_KIND_FAT32;
+#vulgā User_Fs_Request; #vulgā FS_PATH_MAX; #vulgā FS_LFN_MAX; #vulgā FS_LIST_MAX;
+#vulgā FS_PATH_RELAXED_READ; #vulgā FS_RELAXED_READ_PROBE; #vulgā syscall_fs_relaxed_read_supported;
+#vulgā FS_DELETE_ENTRY_ONLY;
+#vulgā Fs_Statfs_Answer; #vulgā Fs_List_Entry; #vulgā Fs_Resolve_Answer; #vulgā ExitCode;
+#vulgā syscall_terminate_the_program; #vulgā syscall_terminate_the_thread;
+#vulgā syscall_push_bytes_to_stdout; #vulgā syscall_pull_bytes_from_stdin;
+#vulgā syscall_get_trng_next_n64; #vulgā syscall_allocate_new_rc_pages;
+#vulgā syscall_release_rc_pages; #vulgā syscall_map_rc_pages;
+#vulgā syscall_rc_pages_make_executable; #vulgā serenum_make_owned_code_executable;
+#vulgā syscall_unmap_rc_pages; #vulgā syscall_get_mapped_rc_pages; #vulgā UHI_DECLARATION_SLOTS;
+#vulgā syscall_bind_uhi; #vulgā Uhi_Injected_Event; #vulgā UHI_INJECT_SELF;
+#vulgā UHI_INJECT_KEY; #vulgā UHI_INJECT_AXES; #vulgā syscall_uhi_inject;
+#vulgā syscall_uhi_focus_give; #vulgā syscall_uhi_focus_take; #vulgā CACHE_FLUSH;
+#vulgā CACHE_CLEAN; #vulgā CACHE_INVALIDATE; #vulgā syscall_cache_maintain;
+#vulgā syscall_flush_memory; #vulgā UHI_MISC_MAGIC; #vulgā UHI_MISC_BYTES;
+#vulgā UHI_MISC_LARGE_BYTES;
+#vulgā PRESENT_SLOT_SIZE; #vulgā UHI_LED_NUM; #vulgā UHI_LED_CAPS; #vulgā UHI_LED_SCROLL;
+#vulgā UHI_LED_COMPOSE; #vulgā UHI_LED_KANA; #vulgā Uhi_Misc_Header; #vulgā INPUT_NONE;
+#vulgā INPUT_DISCRETE; #vulgā INPUT_CONTINUOUS; #vulgā D_BUTTON; #vulgā CONT_AXES;
+#vulgā CONT_FINGERS; #vulgā AXIS_MOUSE_X; #vulgā AXIS_MOUSE_Y; #vulgā AXIS_SCROLL_V;
+#vulgā AXIS_SCROLL_H; #vulgā AXIS_GP_LX; #vulgā AXIS_GP_LY; #vulgā AXIS_GP_RX;
+#vulgā AXIS_GP_RY; #vulgā AXIS_GP_LT; #vulgā AXIS_GP_RT; #vulgā Axis_Diff; #vulgā Present_Slot;
+#vulgā syscall_uhi_blit_register; #vulgā syscall_uhi_blit_unregister;
+#vulgā syscall_uhi_replace_display;
+#vulgā Uhi_Blit_Token; #vulgā Uhi_Blit_Command; #vulgā UHI_BLIT_SLOTS;
+#vulgā UHI_BLIT_REGISTRATIONS; #vulgā UHI_BLIT_UNREGISTERED; #vulgā UHI_BLIT_BUSY;
+#vulgā UHI_BLIT_SLOT_BYTES; #vulgā UHI_BLIT_BARRIER; #vulgā AUDIO_RING_FRAMES;
+#vulgā HDMI_STRIDE_ALIGN; #vulgā Display_Mode; #vulgā Display_Publish_Bundle;
+#vulgā Display_Control_Block; #vulgā syscall_spmd_lane_set; #vulgā syscall_spmd_go_wide;
+#vulgā syscall_spmd_lane_park; #vulgā syscall_spmd_set_spin_mode;
+#vulgā syscall_spmd_lane_count; #vulgā syscall_self_pid; #vulgā DeviceQueryFilter;
+#vulgā syscall_query_devices; #vulgā Request_Ring_To_Kernel;
+#vulgā Request_Ring_To_Kernel_Element; #vulgā Completion_Ring_From_Kernel;
+#vulgā syscall_queue_poll; #vulgā syscall_queue_register; #vulgā syscall_queue_unregister;
+#vulgā Child_Status; #vulgā CHILD_LAUNCHING; #vulgā CHILD_RUNNING; #vulgā CHILD_EXITED;
+#vulgā CHILD_KILLED; #vulgā CHILD_LAUNCH_FAILED; #vulgā CHILD_FROZEN; #vulgā Launch_Description;
+#vulgā ARG_PATH; #vulgā ARG_MPATH; #vulgā ARG_DEVICE; #vulgā ARG_STRING; #vulgā ARG_PROCESS;
+#vulgā Env_Entry; #vulgā User_Trap_Frame; #vulgā Serenum_Thread_Report; #vulgā syscall_launch;
+#vulgā syscall_spawn_thread; #vulgā syscall_thread_running; #vulgā syscall_thread_cancel;
+#vulgā syscall_thread_query; #vulgā syscall_thread_retired; #vulgā syscall_thread_confine; #vulgā syscall_thread_name_self;
+#vulgā syscall_trap_resume; #vulgā syscall_yield; #vulgā syscall_kill;
+#vulgā syscall_env_register; #vulgā syscall_env_call_frame; #vulgā syscall_env_memory;
+#vulgā syscall_env_release; #vulgā syscall_env_map; #vulgā syscall_parent_call;
+#vulgā syscall_debug_thaw; #vulgā syscall_get_timer_tick_rate;
+#vulgā syscall_process_launch_path; #vulgā process_grant_one_path;
+#vulgā syscall_process_grant_paths;
+#vulgā Uhi_Focus_Give_Status; #vulgā Uhi_Focus_Take_Status;
+#vulgā UHI_FOCUS_UNKNOWN; #vulgā UHI_FOCUS_UNFOCUSED; #vulgā UHI_FOCUS_FOCUSED;
+#vulgā UHI_DEVICE_INJECTED; #vulgā uhi_device_physical;
+#vulgā syscall_device_kernel_managed_supported; #vulgā syscall_device_kernel_managed;
+#vulgā syscall_set_watchdog;
+#vulgā syscall_watch_add; #vulgā syscall_watch_attach; #vulgā syscall_watch_remove;
+#vulgā syscall_sleep_until_any; #vulgā SERENUM_ALLOC_LOW_TAG; #vulgā syscall_allocate_new_rc_pages_low;
+#vulgā syscall_env_grant_rc_pages; #vulgā syscall_env_release_rc_pages;
+#vulgā syscall_rc_size; #vulgā syscall_rc_share_probe;
+#vulgā syscall_board_variant_probe; #vulgā syscall_board_variant; #vulgā SERENUM_VARIANT_UNKNOWN;
+#vulgā CHILD_ENTRY_BYTES; #vulgā Child_Entry;
+#vulgā syscall_process_children; #vulgā syscall_process_liveness;
+
+prōcēdūra supera program_start();
+
+/*  Where this platform starts handing out address space. The loader has already placed the
+    image at 0x20_0000, the globals right after it and the argument page after those, all
+    inside the first GiB; the boot shell's own `selftest` command maps probes in the second GiB.
+    Starting at 4 GiB clears both by a margin no growth will eat, and being 1 GiB aligned is
+    what lets the arena reason about region boundaries by chunk size alone.
+*/
+prius ADDRESS_SPACE_BASE = 0x1_0000_0000;
+
+/*  THE SUPER ACTOR'S STACK IS A GLOBAL, and it has to be: the entry stub sets sp before any
+    syscall can be made, and a syscall to map a stack would need a stack to make it from.
+    Globals are mapped and zeroed by the loader, so this costs the process's PA region and
+    nothing in the executable file (pa_pages is a header field, not stored content). The sub
+    actor's stack, made once there IS a stack, is mapped instead.
+
+    2 MiB rather than the boot shell's old 32 KiB because this platform is meant to carry the
+    compiler, whose parser and SSA passes recurse.
+
+    THE BYTES DID NOT MOVE WHEN THE GRAIN DID. Every size below was written as a count of
+    pages back when a page was 2 MiB; leaving the counts alone while the grain went to 64 KiB
+    would have shrunk every stack and every arena chunk thirty-two-fold, silently, and the
+    first thing to notice would have been a lane overflowing its stack inside a dennis_for
+    body. They are counts of the new grain now and every byte figure is what it was.
+*/
+prius GRAINS_PER_MEGA = 0x20_0000 / SERENUM_PAGE_BYTES;
+#vulgā prius PLATFORM_STACK_BYTES = GRAINS_PER_MEGA * SERENUM_PAGE_BYTES;
+
+// The lane's stack. It runs whole kernels (dennis_for bodies, compiler particle work), so
+// this is a working stack, not a signal stack.
+prius SUB_ACTOR_STACK_PAGES = GRAINS_PER_MEGA;
+
+// Scratch arenas: chunk granularity, and the ceiling each one may grow to. One chunk is
+// 2 MiB, so an arena costs that the moment it exists and climbs a chunk at a time; the
+// ceiling is address space only, reserved up front and mapped on demand.
+prius ARENA_PAGES_PER_CHUNK = GRAINS_PER_MEGA;
+prius ARENA_MAX_CHUNKS = 512;
+
+variābilis gradū 4096 [PLATFORM_STACK_BYTES]n8 platform_stack;
+
+/*  The entry the loader jumps to, and the only code that runs before there is a context.
+    gp = 0 says "no circum yet", which is what the stack-overflow guard at the top of every
+    procedure tests before it dereferences it; tp = 0 is the caller's sp, which for the first
+    frame is nobody. The kernel left the argument block in x8 and its length in x9, which is
+    where a Brevis call already expects its first two arguments, so they need no shuffling.
+*/
+#vulgā prōcēdūra compīlāta prīncipium_jussuum()
+***
+   mv gp x0
+   mv tp x0
+   la sp platform_stack
+   la ra platform_entrypoint
+   jalr x0 (ra)
+***
+
+variābilis @n8 program_args_base;
+variābilis n64 program_args_bytes;
+
+prōcēdūra platform_entrypoint(n64 args_va; n64 args_len;)
+{
+   program_args_base% = (@n8)args_va;
+   program_args_bytes% = args_len;
+   // The clock first: it needs nothing but a syscall, and everything after it may want to
+   // time itself, including the arena construction below.
+   timer_calibrate();
+   initialize_context_struct();
+   program_start();
+   exit_no_error();
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Address space and memory.
+
+variābilis @n8 free_address_space_pointer;
+// Program staging, compile lanes, network ports and arenas may reserve from several harts
+// at once, so the bump is an atomic compare-and-swap: no lock is held, so a thread cancelled
+// mid-reserve can at worst leak its window. A plain bump is the suspected, not proven, cause of
+// staging map failures (stage_cause 7, dest_probe != 0). Atomic only within this particle's
+// image: a separately staged DLL embeds its own pointer.
+// Refused spawns undo only reservations still at the tail, with one CAS each.
+// Interleaved reservations can strand VA, never mapped pages or caller-arena
+// records. With the ordinary 2 MiB stack and two 256 MiB arena windows that is
+// 514 MiB per late refusal, plus alignment padding (516 MiB with a 4 MiB guarded
+// stack window). The 4 GiB base to Sv39's 256 GiB limit is only 252 GiB: at most
+// 502 such unrolled ordinary refusals (500 guarded), less with other users or
+// fixed VA banks. Alternate-map probes separately retain at most eight claims/image,
+// each costing up to two windows plus an unrewindable spawn prefix (below); at the
+// cap only the original window is attempted. Concurrent retries still need a VA allocator.
+
+/*  Reserve virtual address space — no pages, no syscall, just a bump of the pointer. The step
+    is honoured because everything that maps into a reservation has an alignment the kernel
+    will check, and the caller is the only one who knows which.
+*/
+#vulgā prōcēdūra global_address_space_reserve_aligned(n64 numerus_octētōrum; n64 magnitūdō_gradūs; -> []n8;)
+{
+   []n8 space; n64 previous;
+   (space, previous,) = address_space_reserve_with_previous(numerus_octētōrum, magnitūdō_gradūs,);
+   #refer space;
+}
+
+// The previous bump includes alignment padding; only its matching tail may undo it.
+prōcēdūra address_space_reserve_with_previous(n64 numerus_octētōrum; n64 magnitūdō_gradūs; -> []n8; n64;)
+{
+   @n64 pointer = (@n64)free_address_space_pointer;
+   magnitūdō_gradūs += magnitūdō_gradūs == 0;
+   dum 1
+   {
+      n64 expected = ictus_amoadd_d_aq(pointer, 0);
+      n64 base = expected;
+      sī base == 0 { base = ADDRESS_SPACE_BASE; }
+      n64 remainder = magnitūdō_gradūs - (base ? magnitūdō_gradūs);
+      n64 aligned = base + (remainder ? magnitūdō_gradūs);
+      n64 next = aligned + numerus_octētōrum;
+      sī ictus_amocas_d_aqrl(pointer, expected, next) == expected
+      {
+         #refer ([]n8.{ .i = (@n8)aligned; .m = numerus_octētōrum; }, expected,);
+      }
+   }
+   #refer ([]n8.{}, 0,);
+}
+
+/*  Allocate `pages` grains, map them at `at`, and answer the handle. Two syscalls kept
+    together because a handle nobody mapped is a leak and no caller wants one without the other.
+
+    IT IS THE HANDLE, NOT THE MAPPING, THAT KEEPS THE RUN ALIVE. The handle holds the run's
+    reference count; the page-table entry holds nothing. So a caller that keeps its handle can
+    hand the pages back later (syscall_release_rc_pages unmaps and drops the count, and the
+    machine takes the pages back when it reaches zero), and a caller that drops its handle has
+    made the run immortal for the life of the process rather than losing it — the handle is
+    recoverable from any address inside the run with syscall_get_mapped_rc_pages.
+
+    The arena below keeps its handles, so it can free. The sub actor's stack drops its one,
+    which is the right answer for a region that dies with the process.
+*/
+prōcēdūra map_fresh_pages(@n8 at; n64 pages; -> n64;)
+{
+   adfirmā(pages != 0 && pages <= SERENUM_MAX_ALLOC_PAGES,);
+   adfirmā(((n64)at & (SERENUM_PAGE_BYTES - 1)) == 0,);
+   n64 handle = syscall_allocate_new_rc_pages(pages,);
+   adfirmā(handle,);
+   adfirmā(syscall_map_rc_pages(handle, at,),);
+   #refer handle;
+}
+
+/*  The fallible twin, for growth that a caller can survive: answers 0 when the kernel refuses
+    pages (no free buddy block of the rounded-up order) or refuses the map, and owns nothing afterwards.
+    A handle that was allocated but could not be mapped is released here, so a refusal leaks
+    neither pages nor a handle. Argument checks stay assertions: they are invariants.
+*/
+prōcēdūra try_map_fresh_pages(@n8 at; n64 pages; -> n64;)
+{
+   adfirmā(pages != 0 && pages <= SERENUM_MAX_ALLOC_PAGES,);
+   adfirmā(((n64)at & (SERENUM_PAGE_BYTES - 1)) == 0,);
+   n64 handle = syscall_allocate_new_rc_pages(pages,);
+   sī handle == 0 { #refer 0; }
+   sī syscall_map_rc_pages(handle, at,) == 0
+   {
+      syscall_release_rc_pages(handle,);
+      #refer 0;
+   }
+   #refer handle;
+}
+
+// No lock or wait: undo only our exact tail, including its alignment padding.
+prōcēdūra address_space_release_tail([]n8 space; n64 previous; -> n1;)
+{
+   n64 end = (n64)space.i + space.m;
+   #refer ictus_amocas_d_aqrl((@n64)free_address_space_pointer, end, previous) == end;
+}
+
+/*  A failed map has no reason code: it may be an occupied address or page-table OOM.
+    For ALL growing arenas and fresh thread stacks, probe ONE alternate window with the
+    SAME handle. Success retires A; two refusals return both windows by tail CAS. Adjacent
+    occupied windows therefore still refuse, rather than skipping without bound.
+    A transient OOM can look address-specific. At most eight probe claims per IMAGE may
+    remain held: success, either rewind lost to interleaving, or cancellation keeps a claim.
+    Each claim can strand up to TWO windows plus an earlier unrewindable spawn prefix;
+    it is returned only when BOTH rewinds succeed. The count includes in-flight probes.
+    Separately staged DLLs have their own counter, like their own bump. At the cap use
+    the ordinary one-map/rewind path. The probe needs no new RC handle; the kernel may
+    still need page-table blocks (and may refuse those without mapping).
+*/
+#vulgā prius THREAD_MAP_RETIRE_LIMIT = 8;
+variābilis n64 thread_map_retirements;
+
+#vulgā prōcēdūra thread_map_retired_count(-> n64;)
+{ #refer ictus_amoadd_d_aq(thread_map_retirements, 0); }
+
+prōcēdūra thread_map_retirement_claim(-> n1;)
+{
+   n64 count = thread_map_retired_count();
+   dum count < THREAD_MAP_RETIRE_LIMIT {
+      sī ictus_amocas_d_aqrl(thread_map_retirements, count, count + 1) == count { #refer 1; }
+      count = thread_map_retired_count();
+   }
+   #refer 0;
+}
+
+/*  Reserve a window and map fresh pages at its start, or answer an empty run and 0.
+    Pages are asked for first; allocation refusal reserves nothing. Below the cap try
+    one alternate on map refusal; otherwise rewind A alone. If both maps fail rewind
+    both windows, retaining the claim unless BOTH succeed. Interleaving can strand VA,
+    never pages.
+*/
+prōcēdūra try_reserve_fresh_run(n64 window_bytes; n64 step; n64 pages; -> []n8; n64;)
+{
+   []n8 space; n64 handle; n64 previous;
+   (space, handle, previous,) = try_reserve_fresh_run_with_previous(window_bytes, step, pages,);
+   #refer (space, handle,);
+}
+prōcēdūra try_reserve_fresh_run_with_previous(n64 window_bytes; n64 step; n64 pages; -> []n8; n64; n64;)
+{
+   adfirmā(pages != 0 && pages <= SERENUM_MAX_ALLOC_PAGES,);
+   adfirmā(pages * SERENUM_PAGE_BYTES <= window_bytes,);
+   n64 handle = syscall_allocate_new_rc_pages(pages,);
+   sī handle == 0 { []n8 none; #refer (none, 0, 0,); }
+   []n8 space; n64 previous;
+   (space, previous,) = address_space_reserve_with_previous(window_bytes, step,);
+   sī syscall_map_rc_pages(handle, space.i,) == 0
+   {
+      sī thread_map_retirement_claim() {
+         []n8 alternate; n64 alternate_previous;
+         (alternate, alternate_previous,) = address_space_reserve_with_previous(window_bytes, step,);
+         sī syscall_map_rc_pages(handle, alternate.i,) {
+            // Its rollback may return B, but must never rewind past retired A.
+            #refer (alternate, handle, alternate_previous,);
+         }
+         n1 alternate_returned = address_space_release_tail(alternate, alternate_previous,);
+         n1 first_returned = address_space_release_tail(space, previous,);
+         sī alternate_returned && first_returned { ictus_amoadd_d_aqrl(thread_map_retirements, -1); }
+         syscall_release_rc_pages(handle,);
+         []n8 none; #refer (none, 0, 0,);
+      }
+      syscall_release_rc_pages(handle,);
+      address_space_release_tail(space, previous,);
+      []n8 none; #refer (none, 0, 0,);
+   }
+   #refer (space, handle, previous,);
+}
+
+#vulgā SitulaMemoriae;
+#vulgā plexus SitulaMemoriaeAucta
+{
+   SitulaMemoriae basis;
+   @n8 space_begin;
+   n64 space_previous; // exact bump before this window, for an unlaunched spawn's tail rollback
+   n64 pages_per_chunk;
+   n64 max_chunk_count;
+   n64 chunks_mapped;
+   n64 altitūdō;
+
+   /*  One allocation handle per mapped chunk, so a chunk can be given back. It sits right
+       after this struct at the bottom of chunk 0 rather than in a global, because an arena
+       has to be able to exist before there is anywhere else to put anything, and because a
+       fixed global table would have to be sized for the largest arena any program might
+       ever make. n32 is enough: a handle is an index into the process's handle table.
+   */
+   []n32 chunk_handles;
+
+   // Bytes of bookkeeping at the bottom of chunk 0 — this struct and the table above. The
+   // height never goes below it, and chunk 0 is therefore never freed.
+   n64 fundus;
+}
+
+/*  An arena that reserves its whole window up front and maps a chunk at a time as the height
+    climbs. On this kernel a mapped page is a page really taken from the machine — there is no
+    lazy commit behind it the way an mmap gives the unix platform — so mapping the ceiling
+    would hand every program its own high-water mark at startup.
+
+    CHUNK SIZE MUST BE A POWER OF TWO of pages, and the window is reserved aligned to it.
+    This avoids wasting the tail of each kernel buddy allocation. Chunks can span
+    multiple Sv39 level-1 tables: the map syscall builds every table they need.
+
+    @note Memory handed to the kernel must lie wholly inside ONE mapped run, and each chunk
+    here is a run of its own. An allocation of any size can land across a chunk edge, not
+    only one larger than a chunk. See kernel_span_step below before passing arena memory
+    to a request.
+*/
+#vulgā prōcēdūra create_growing_arena(n64 pages_per_chunk; n64 chunk_count; -> @SitulaMemoriae;)
+{
+   @SitulaMemoriae arena = create_growing_arena_try(pages_per_chunk, chunk_count,);
+   adfirmā(arena,);
+   #refer arena;
+}
+
+/*  The fallible twin (bugfarm B007): answers 0, owning nothing, when the kernel refuses the
+    first chunk - for a thread, actor or session a service can decline instead of dying.
+    Release a created arena's chunk_handles[0] (after any grown ones) to give its memory back.
+*/
+#vulgā prōcēdūra create_growing_arena_try(n64 pages_per_chunk; n64 chunk_count; -> @SitulaMemoriae;)
+{
+   adfirmā(pages_per_chunk,);
+   adfirmā(chunk_count,);
+   adfirmā(pages_per_chunk <= SERENUM_MAX_ALLOC_PAGES,);
+   adfirmā((pages_per_chunk & (pages_per_chunk - 1)) == 0,);
+
+   n64 chunk_bytes = pages_per_chunk * SERENUM_PAGE_BYTES;
+   []n8 space; n64 first_handle; n64 previous;
+   (space, first_handle, previous,) = try_reserve_fresh_run_with_previous(chunk_bytes * chunk_count, chunk_bytes, pages_per_chunk,);
+   sī first_handle == 0 { #refer 0; }
+
+   /*  The arena's own bookkeeping lives in the first bytes of the arena, so an arena costs no
+       separate allocation — and there is nowhere else it could have come from, this being the
+       first memory the program has beyond its globals. The handle table follows the struct,
+       and the height starts above both.
+   */
+   @SitulaMemoriaeAucta arena = (@SitulaMemoriaeAucta) space.i;
+   arena.space_begin% = space.i;
+   arena.space_previous% = previous;
+   arena.pages_per_chunk% = pages_per_chunk;
+   arena.max_chunk_count% = chunk_count;
+   arena.chunks_mapped% = 1;
+
+   []n32 handles;
+   handles.i = (@n32)(space.i + (@n8)quot_octētī(SitulaMemoriaeAucta));
+   handles.m = chunk_count;
+   arena.chunk_handles% = handles;
+   arena.fundus% = quot_octētī(SitulaMemoriaeAucta) + chunk_count * quot_octētī(n32);
+   arena.altitūdō% = arena.fundus%;
+   adfirmā(arena.fundus% <= chunk_bytes,);   // the bookkeeping has to fit in chunk 0
+
+   dum n64 i = 0; i < chunk_count { handles[i]% = 0; i += 1; }
+   handles[0]% = (n32)first_handle;
+
+   arena.basis.try_alloc%               = growing_arena_try_alloc;
+   arena.basis.save_height%             = growing_arena_save_height;
+   arena.basis.restore_height%          = growing_arena_restore_height;
+   arena.basis.restore_height_and_free% = growing_arena_restore_height_and_free;
+
+   #refer arena.basis;
+}
+
+/*  A plain bump: the height climbs straight across chunk edges, and an allocation is never
+    moved to keep it inside one chunk. That is relied on. arena_print, string_split_single
+    and the compiler build a result out of consecutive allocations and take everything
+    between two heights as one span; an allocation skipped ahead to the next chunk would
+    leave a hole of unwritten bytes in the middle of it. So the one-run rule for kernel
+    memory is the caller's to keep (kernel_span_step), not this procedure's.
+*/
+prōcēdūra growing_arena_try_alloc(@SitulaMemoriae situla; n64 num_bytes; n64 step; -> @n8;)
+{
+   @SitulaMemoriaeAucta arena = (@SitulaMemoriaeAucta) situla;
+   n64 align_left = (step - arena.altitūdō% ? step) ? step;
+
+   n64 chunk_bytes = arena.pages_per_chunk% * SERENUM_PAGE_BYTES;
+   n64 chunks_required = (num_bytes + align_left + arena.altitūdō% + chunk_bytes - 1) / chunk_bytes;
+
+   sī chunks_required > arena.max_chunk_count%
+   { #refer 0; }
+   dum arena.chunks_mapped% < chunks_required
+   {
+      // Fallible: a refused chunk fails this request with the height unchanged. Chunks
+      // already mapped by this loop stay recorded and are reused or freed as usual.
+      n64 handle = try_map_fresh_pages(
+         arena.space_begin% + (@n8)(arena.chunks_mapped% * chunk_bytes), arena.pages_per_chunk%,);
+      sī handle == 0 { #refer 0; }
+      arena.chunk_handles%[arena.chunks_mapped%]% = (n32)handle;
+      arena.chunks_mapped% += 1;
+   }
+
+   @n8 index = arena.space_begin% + (@n8)(align_left + arena.altitūdō%);
+   arena.altitūdō% += num_bytes + align_left;
+   #refer index;
+}
+
+/*  MEMORY HANDED TO THE KERNEL
+
+    A request, an answer, a listing array, a data buffer, a ring: the kernel takes each as
+    one span, and only when the whole span lies in ONE mapped run - the pages of one map
+    call, which are physically consecutive. It never splits a span. One that runs from a
+    run into the next is refused: the request completes Bad_Request, which callers report
+    as "missing" or "denied", and nothing in the answer says the memory was the reason.
+    The kernel counts every such refusal: KERNEL_STATS_REFUSED1, and the shell's mem verb
+    prints the count when it is not zero.
+
+    A stack is one run and so are a program's globals. An arena is not: every chunk is a
+    run of its own and an allocation lands wherever the height happens to be. Arena memory
+    is safe to hand over only when it cannot cross a page edge:
+
+      - up to a page (64 KiB): allocate it on the step this procedure answers, a power of
+        two at least its size. A span aligned to its own size cannot cross a multiple of
+        that size, and every page and chunk edge is one.
+           situlā_adlocā_gradū<Fs_List_Entry,>(arena, 64, kernel_span_step(64 * quot_octētī(Fs_List_Entry),),)
+      - larger: align it to a page and hand it over a page at a time, the way file_read_poll
+        and write_entire_file_impl split their transfers.
+      - larger and whole, because its request has no offset to go on from (the kernel
+        profile's COPY): start it on a chunk of its arena, where it lies in that one chunk.
+        kernel_span_step_in_chunk answers the step. Nothing helps a span longer than a chunk.
+*/
+#vulgā prōcēdūra kernel_span_step(n64 bytes; -> n64;)
+{
+   n64 step = 8;
+   dum step < bytes && step < SERENUM_PAGE_BYTES { step += step; }
+   #refer step;
+}
+
+/*  The step that starts a span on a chunk of this growing arena: for a span longer than a
+    page that the kernel must take whole. The allocator rounds its height up to the step and
+    chunk edges are the multiples of the chunk size, so the span begins a chunk and, being no
+    longer than one, ends inside it. The rest of the chunk before it is skipped: this is for
+    one large buffer, not for a loop. 0 when the span is longer than a chunk, which no step
+    puts in one run.
+*/
+#vulgā prōcēdūra kernel_span_step_in_chunk(@SitulaMemoriae situla; n64 bytes; -> n64;)
+{
+   sī bytes <= SERENUM_PAGE_BYTES { #refer kernel_span_step(bytes,); }
+   adfirmā(situla.try_alloc% == growing_arena_try_alloc,);
+   n64 chunk_bytes = ((@SitulaMemoriaeAucta)situla).pages_per_chunk% * SERENUM_PAGE_BYTES;
+   sī bytes > chunk_bytes { #refer 0; }
+   #refer chunk_bytes;
+}
+
+prōcēdūra growing_arena_save_height(@SitulaMemoriae situla; -> n64;)
+{ #refer ((@SitulaMemoriaeAucta)situla).altitūdō%; }
+
+prōcēdūra growing_arena_restore_height(@SitulaMemoriae situla; n64 to_height;)
+{
+   @SitulaMemoriaeAucta arena = (@SitulaMemoriaeAucta) situla;
+   adfirmā(arena.altitūdō% >= to_height,);
+   adfirmā(to_height >= arena.fundus%,);
+   arena.altitūdō% = to_height;
+}
+
+/*  The same rewind, but the chunks the new height no longer covers are handed back to the
+    machine. Releasing a handle unmaps the run and drops its reference count; the pages return
+    to the page allocator when that count reaches zero, so a chunk still pinned by an in-flight
+    filesystem request survives until the request lets go of it. Address space is NOT returned:
+    the window stays reserved and re-growing maps into the same addresses.
+
+    THIS IS DELIBERATELY NOT WHAT A PLAIN RESTORE DOES. A compile rewinds per procedure through
+    the scratch-arena flip, and freeing on that path would unmap and remap megabyte runs
+    thousands of times a build, paying two syscalls and a page-table walk to give back memory it
+    is about to ask for again. The two vtable slots exist to keep those cases apart: this one is
+    for a caller who is done with a phase and means it.
+
+    An in-chunk descriptor's fundus floor retains chunk 0. A lazy lane descriptor
+    lives outside its chunks and may return chunk 0 when its reserved floor is zero.
+*/
+prōcēdūra growing_arena_restore_height_and_free(@SitulaMemoriae situla; n64 to_height;)
+{
+   @SitulaMemoriaeAucta arena = (@SitulaMemoriaeAucta) situla;
+   growing_arena_restore_height(situla, to_height,);
+
+   n64 chunk_bytes = arena.pages_per_chunk% * SERENUM_PAGE_BYTES;
+   n64 keep = (arena.altitūdō% + chunk_bytes - 1) / chunk_bytes;   // matches try_alloc's ceiling
+   dum arena.chunks_mapped% > keep
+   {
+      arena.chunks_mapped% -= 1;
+      syscall_release_rc_pages((n64)arena.chunk_handles%[arena.chunks_mapped%]%,);
+      arena.chunk_handles%[arena.chunks_mapped%]% = 0;
+   }
+}
+
+
+// ---------------------------------------------------------------------------------------
+// The fleet: actor 0 is the super, followed by its lanes. Their contexts stay adjacent
+// for the preamble's pointer arithmetic, but a context does not require a backed stack
+// or arena. Untouched lane arenas and a fleet that never runs need no backing.
+
+/*  THE FLEET, CONTIGUOUS AND SUPER-FIRST, because that is what the preamble's
+    circumstantia_actōris_superiōris() assumes: a lane finds its super by
+    subtracting (local_actor_index + 1) Circumstantiae from its own address. So
+    slot 0 is the L2 and slots 1..lanes are the L1s, in order, and nothing may
+    sit between them.
+
+    Sized by a compile-time maximum and used to the runtime width the kernel
+    reports, because the initium is a separate build with no HART_COUNT in it.
+*/
+#vulgā prius SERENUM_MAX_LANES = 8;
+variābilis [SERENUM_MAX_LANES + 1]Circumstantia fleet_context_structs;
+// Descriptors snapshot stable startup bindings; only their stack backing is lazy.
+variābilis [SERENUM_MAX_LANES]Circumstantia fleet_default_traps;
+// Optional portable ABI extension, paired with fulcra/dennis_for.lbc:
+// BrevisPlatformSPMDBlock._reserved[0] = @prōc(-> n1;) prepare_fleet.
+// Null means ready; 0 means no episode was opened. Only the super may mutate it.
+prius SPMD_PREPARE_FLEET_SLOT = 0;
+
+// The width every fleet in this process has: the kernel's, clamped to the arrays above.
+prōcēdūra serenum_fleet_width(-> n64;)
+{
+   n64 lanes = syscall_spmd_lane_count();
+   sī lanes < 1 { lanes = 1; }
+   sī lanes > SERENUM_MAX_LANES { lanes = SERENUM_MAX_LANES; }
+   #refer lanes;
+}
+
+/*  A fleet's block, fresh: every portable slot, the prepare hook armed, no barrier in
+    flight, spinning off. The main thread's block and every thread's block start here, and
+    a reused thread's block starts here again on each spawn, because the kernel thread its
+    lanes were armed on is gone.
+*/
+prōcēdūra serenum_spmd_block_init(@SerenumSPMDBlock b; @Circumstantia contexts; n64 lanes;)
+{
+   b.portable.go_wide% = serenum_spmd_first_wide;
+   b.portable._reserved[SPMD_PREPARE_FLEET_SLOT]% = (@n8)serenum_spmd_prepare_lanes;
+   b.portable.barrier_arrive% = serenum_spmd_barrier_arrive;
+   b.portable.barrier_wait% = serenum_spmd_barrier_wait;
+   b.portable.set_spin_mode% = serenum_spmd_set_spin_mode;
+   b.portable.timeslice_now% = rdtime;
+   b.portable.get_femtoseconds_with_timeslice_scale% = serenum_get_femtoseconds_with_timeslice_scale;
+   b.portable.mutex_lock_with_optional_try% = serenum_mutex_lock_with_optional_try;
+   b.spin_mode% = 0;
+   b.barrier_count% = 0;
+   b.contexts% = contexts;
+   b.lane_count% = lanes;
+   b.lanes_ready% = 0;
+}
+
+prōcēdūra initialize_context_struct()
+{
+   n64 lanes = serenum_fleet_width();
+   @SerenumSPMDBlock b = serenum_spmd_block;
+   @Circumstantia super_actor = fleet_context_structs[0];
+   serenum_spmd_block_init(b, super_actor, lanes,);
+   serenum_spmd_block_init(serenum_serial_block, 0, 0,);
+
+   dum n64 i = 0; i <= lanes {
+      @Circumstantia a = fleet_context_structs[i];
+      a.prōcēdūra_ad_notās_clārās_rescrībendās% = blocking_write_to_console;
+      @SitulaMemoriae arena0; @SitulaMemoriae arena1;
+      sī i == 0 {
+         arena0 = create_growing_arena(ARENA_PAGES_PER_CHUNK, ARENA_MAX_CHUNKS,);
+         arena1 = create_growing_arena(ARENA_PAGES_PER_CHUNK, ARENA_MAX_CHUNKS,);
+      } nisī {
+         arena0 = create_lane_arena(super_actor.situla_data%, TRAP_STACK_BYTES,);
+         arena1 = create_lane_arena(super_actor.situla_data%, 0,);
+         b.lane_arena0[i - 1]% = (@SitulaMemoriaeAucta)arena0;
+         b.lane_arena1[i - 1]% = (@SitulaMemoriaeAucta)arena1;
+         b.default_traps[i - 1]% = fleet_default_traps[i - 1];
+         a.prōcēdūra_defectuī% = serenum_abort_entry;
+      }
+      a.situla_campō_0% = arena0;
+      a.situla_campō_1% = arena1;
+      a.situla_data% = arena0;
+      a.global_actor_index% = (n32)i;
+      a.local_actor_index% = (n32)i - 1;
+      a.hart_count% = (n32)lanes;
+      a._platform_spmd_block_pointer% = b.portable;
+      sī i {
+         @Circumstantia trap = fleet_default_traps[i - 1];
+         trap% = Circumstantia.{};
+         []n8 stack = []n8.{ .i = b.lane_arena0[i - 1]%.space_begin%; .m = TRAP_STACK_BYTES; };
+         configure_default_trap_handler(a, trap, stack,);
+      }
+      i += 1;
+   }
+   super_actor.sub_actor_count% = (n32)lanes;
+   super_actor.actōris_memoria% = []n8.{ .i = (@n8)platform_stack; .m = PLATFORM_STACK_BYTES; };
+   install_default_trap_handler(super_actor,);
+   circum = super_actor;
+}
+
+/*  The descriptor and handles live in the owner's arena; the VA window is a separate step
+    (lane_arena_reserve) so a thread's fleet costs no address space until it first goes
+    wide. The first physical chunk is never mapped here. The ordinary growing allocator
+    already checks chunks_mapped; no hot-path test is added. Arena access before the first
+    episode remains valid once the window exists (compiler binding, for example). Unlike an
+    in-chunk descriptor this arena may return chunk zero. Answers 0 when the owner is full.
+*/
+prōcēdūra create_lane_arena_try(@SitulaMemoriae owner; n64 reserved_bytes; n64 max_chunks; -> @SitulaMemoriaeAucta;)
+{
+   []SitulaMemoriaeAucta room; n64 got;
+   (room, got,) = situlā_adlocāre_tentā<SitulaMemoriaeAucta,>(owner, 1,);
+   sī got == 0 { #refer 0; }
+   []n32 handles;
+   (handles, got,) = situlā_adlocāre_tentā<n32,>(owner, max_chunks,);
+   sī got == 0 { #refer 0; }
+   @SitulaMemoriaeAucta arena = room.i;
+   arena% = SitulaMemoriaeAucta.{};
+   arena.chunk_handles% = handles;
+   arena.fundus% = reserved_bytes;
+   arena.altitūdō% = reserved_bytes;
+   arena.pages_per_chunk% = ARENA_PAGES_PER_CHUNK;
+   arena.max_chunk_count% = max_chunks;
+   arena.basis.try_alloc% = growing_arena_try_alloc;
+   arena.basis.save_height% = growing_arena_save_height;
+   arena.basis.restore_height% = growing_arena_restore_height;
+   arena.basis.restore_height_and_free% = growing_arena_restore_height_and_free;
+   #refer arena;
+}
+
+// Address space only: a pointer bump, no pages, no syscall, cannot fail.
+prōcēdūra lane_arena_reserve(@SitulaMemoriaeAucta arena;)
+{
+   sī arena.space_begin% { #refer; }
+   arena.space_begin% = global_address_space_reserve_aligned(
+      ARENA_PAGES_PER_CHUNK * SERENUM_PAGE_BYTES * arena.max_chunk_count%,
+      ARENA_PAGES_PER_CHUNK * SERENUM_PAGE_BYTES,).i;
+}
+
+// The main fleet's, at startup: the super's first chunk is backed, so this cannot fail.
+prōcēdūra create_lane_arena(@SitulaMemoriae owner; n64 reserved_bytes; -> @SitulaMemoriae;)
+{
+   @SitulaMemoriaeAucta arena = create_lane_arena_try(owner, reserved_bytes, ARENA_MAX_CHUNKS,);
+   adfirmā(arena != 0,);
+   lane_arena_reserve(arena,);
+   #refer arena.basis;
+}
+
+
+// ---------------------------------------------------------------------------------------
+// THREADS. A second flow of control inside this same program: the same address space, the
+// same handles, rings and globals - and its own stack, its own Circumstantia, and its own
+// kernel task, which is a leaf of this process's fork exactly as the first thread is.
+// Syscall 25 is the entire kernel surface; everything here is the arrangement a Brevis
+// program has to make before that call means anything.
+//
+// THREADS ARE NOT LANES, BUT EVERY THREAD HAS LANES. An episode is a call that returns; a
+// thread is a separate schedulable flow the kernel runs on its own, preempted at slice
+// boundaries inside user code. The kernel gives every thread, not just the first, its own
+// HART_COUNT pinned lanes, and the runtime gives every spawned thread its own fleet to match
+// (SerenumThreadFleet below): the thread's Circumstantia is that fleet's super, with its own
+// lane contexts, lane arenas, trap handlers and SPMD block, so dennis_for and spmd_go_wide go
+// wide from any thread, concurrently with the main thread and with each other. A thread whose
+// fleet could not be built (a full arena) has sub_actor_count 0 and runs dennis_for serially.
+//
+// Ordinary thread_spawn is for long-lived threads: it does not reclaim its stack or
+// arena windows. Short-lived users must supply persistent Thread_Storage to
+// thread_spawn_reusing, which checks the kernel's final thread state before rewinding
+// either arena or touching the stack. A user-mode done flag is not final thread exit.
+
+// The stack a thread runs on: 2 MiB, as it was when that was one page. A working stack, not
+// a signal stack - a thread runs ordinary Brevis and the per-procedure overflow guard is
+// armed against exactly this region.
+#vulgā prius THREAD_STACK_PAGES = GRAINS_PER_MEGA;
+// A thread arena's default chunk, for a sized spawn that shrinks only its stack.
+#vulgā prius THREAD_ARENA_CHUNK_PAGES = ARENA_PAGES_PER_CHUNK;
+
+/*  How far a thread's two arenas may grow, in chunks. Smaller than the main thread's
+    ceiling on purpose: the ceiling is address space and nothing else - a chunk is mapped
+    only when the height crosses into it. Ordinary thread_spawn keeps its entire window;
+    thread_spawn_reusing bounds the reserved windows by the caller's storage slots and
+    frees mapped chunks above the first at each reuse. 128 chunks is 256 MiB per arena;
+    the main thread keeps the full ceiling because it is the one that carries a compile.
+*/
+prius THREAD_ARENA_MAX_CHUNKS = 128;
+
+/*  What a thread writes when it is done, if whoever started it wants to know. This kernel
+    has no wait primitive and this platform does not invent one: a joiner reads `done` with
+    thread_yield between looks, which costs scheduling rounds rather than slices. Pass one
+    of these - or anything else - through the thread's argument; nothing here reads it.
+*/
+#vulgā plexus Thread_Status { n64 done; n64 value; }
+
+/*  A lock over state two threads of this program share. Serenum preempts a program at slice
+    boundaries INSIDE user code, so a global one thread is halfway through writing is a
+    global another thread can read torn.
+
+    THE YIELD IS MANDATORY, AND IT IS THE WHOLE DIFFERENCE FROM LINUX. There is one hart. A
+    thread that spins on a held lock spins until its slice expires, and the holder cannot
+    make progress until it does - so every failed attempt costs 500 us of nothing at all.
+    Handing the slice back turns the wait into a scheduling round. On a multi-core Linux the
+    bare spin is usually the right answer for the opposite reason: the holder is running on
+    another core while you spin, and yielding would cost more than the wait.
+*/
+#vulgā plexus Spin_Lock { n64 word; }
+
+#vulgā prōcēdūra spin_lock(@Spin_Lock l;)
+{ dum ictus_amoswap_d_aq(l.word, 1) { sī wait_hook% { wait_hook%(); } syscall_yield(); } }
+
+#vulgā prōcēdūra spin_unlock(@Spin_Lock l;)
+{ ictus_amoswap_d_rl(l.word, 0); }
+
+// One look and no waiting, for a caller with something better to do than queue - the boot
+// shell's network keepalive, which must not pile up behind a command that owns the radio
+// for a minute. Answers 1 when the lock is now held by this thread.
+#vulgā prōcēdūra spin_lock_try(@Spin_Lock l; -> n64;)
+{
+   sī ictus_amoswap_d_aq(l.word, 1) { #refer 0; }
+   #refer 1;
+}
+
+// Give the slice back. Named for the loops it is the body of - a join, a lock, a poll -
+// rather than for the syscall it is, which is the same one the fleet's waits use.
+/*  wait_hook: run before every wait in these primitives (a yield, a sleep, a
+    contended spin_lock). A program may set it to let go of something it must
+    not hold across a wait - the WM's UART shell lets go of its console reply
+    hold (WM-SHELL-VERB-NO-CONSOLE-LOCK). 0 = none. It runs on every thread
+    that waits, so it must check which thread it is on.
+*/
+#vulgā variābilis @prōc() wait_hook;
+#vulgā prōcēdūra thread_yield() { sī wait_hook% { wait_hook%(); } syscall_yield(); }
+
+/*  The machine clock and the Sera backing of the portable platform block (see the
+    preamble's BrevisPlatformSPMDBlock). The clock is rdtime: femtoseconds =
+    (ticks * timer_fs_multiply) >> timer_fs_shift.
+*/
+prōcēdūra serenum_get_femtoseconds_with_timeslice_scale(-> Tempus; n64; n64;)
+{
+   timer_ready();
+   n64 multiplier = timer_fs_multiply%;
+   n64 shift = timer_fs_shift%;
+   #refer (tempus_ex_ictibus(rdtime(), multiplier, shift,), multiplier, shift,);
+}
+
+/*  The Sera sleep: the kernel's atomic wait (ra = 34) on the one predicate "the n32
+    at address no longer reads seen", so the kernel re-checks it between slices and the
+    wait costs no user time. One 32-byte predicate: op SLEEP_NE (1), width 4, flags
+    SLEEP_IMMEDIATE (1) in the first word, then a = address, b = seen. A word the
+    kernel cannot watch (outside the process's own pages) or a kernel without ra = 34
+    answers an error with nothing slept, and one yield stands in for the sleep.
+*/
+prōcēdūra serenum_sera_sleep(@n32 address; n32 seen;)
+{
+   [4]n64 predicate = n64.[ 0x01_04_01, (n64)address, (n64)seen, 0, ];
+   sī syscall_sleep_until_any((n64)indice(predicate), 1, 0,) == 0xFFFF_FFFF_FFFF_FFFF { syscall_yield(); }
+}
+
+#sī (TARGET_CPU_RV_SRISA1)
+/*  The Sera ticket lock on the D1: one hart, so nothing is ever gained by spinning - the
+    holder cannot run while a waiter polls. sera_lock takes its ticket and goes straight to
+    the kernel wait whatever its spin budget, (n64)-1 included. sera_try_lock never spins
+    either: a nonzero budget (other than 1) retries once per scheduling round, handing the
+    hart to the holder between looks; the default (0) is a single look.
+
+    One hart also means every thread of the program sees every access in program order, so
+    the atomics here need no acquire/release ordering and no fences; they only need to be
+    atomic against a preemption between the read and the write. sera_unlock keeps the
+    preamble's release store.
+*/
+prōcēdūra serenum_mutex_lock_with_optional_try(@Sera m; n64 spin_femtoseconds; n1 try; -> n1;)
+{
+   sī try {
+      n1 retry = spin_femtoseconds != 0 && spin_femtoseconds != 1;
+      n1 forever = spin_femtoseconds == (n64)-1;
+      n64 start = 0;
+      n1 started = 0;
+      dum 1 {
+         n32 vocāta = m.tessera_vocāta%;
+         sī ictus_amocas_w(m.tessera_proxima, vocāta, vocāta + 1) == vocāta { #refer 1; }
+         sī retry == 0 { #refer 0; }
+         sī forever == 0 {
+            sī started == 0 { timer_ready(); start = rdtime(); started = 1; }
+            nisī {
+               Tempus spent = tempus_ex_ictibus(rdtime() - start, timer_fs_multiply%, timer_fs_shift%,);
+               sī spent.hi != 0 || spent.lo >= spin_femtoseconds { #refer 0; }
+            }
+         }
+         thread_yield();
+      }
+   }
+   n32 tessera = ictus_amoadd_w(m.tessera_proxima, 1);
+   dum 1 {
+      n32 vocāta = m.tessera_vocāta%;
+      sī vocāta == tessera { #refer 1; }
+      serenum_sera_sleep(m.tessera_vocāta, vocāta,);
+   }
+   #refer 1;
+}
+#nisī
+/*  The Sera ticket lock on the VisionFive 2 Lite: several U74 harts, so a waiter polls for
+    its spin budget while the holder runs on another hart, then sleeps in the kernel wait.
+    Brevis loads are volatile, so the polls are plain loads; the one fence r,rw that makes
+    the acquire comes after the poll that sees the ticket called, not on every look.
+    rdtime is a user-mode counter read here (scounteren, see timer_ready), not a trap; a spin
+    still reads it only every SERENUM_SERA_POLLS_PER_CLOCK polls, and never before the first
+    SERENUM_SERA_POLLS_PER_CLOCK, so a short hand-off is never held up by the clock and the
+    128-bit conversion. Provisional: unmeasured against reading it on every poll.
+*/
+
+// What a Sera spin budget of 0 means here, per ticket queued ahead. Provisional until profiled.
+prius SERENUM_SERA_DEFAULT_SPIN_FEMTOSECONDS = 100_000_000_000;   // 100 us
+prius SERENUM_SERA_POLLS_PER_CLOCK = 256;
+
+prōcēdūra serenum_mutex_lock_with_optional_try(@Sera m; n64 spin_femtoseconds; n1 try; -> n1;)
+{
+   // The default is per lane queued ahead: a ticket waiter expects to wait out every
+   // holder before it, so its budget grows with its place in the queue.
+   n64 spin = spin_femtoseconds;
+   n1 scaled = spin == 0;
+   sī scaled { spin = SERENUM_SERA_DEFAULT_SPIN_FEMTOSECONDS; }
+   n1 forever = spin == (n64)-1;
+   n64 start = 0;
+   n64 polls = 0;
+   sī try {
+      // Never take a ticket that cannot be used at once.
+      dum 1 {
+         n32 vocāta = m.tessera_vocāta%;
+         // Only a Sera that looks free is worth the lr/sc: a reservation takes the line from
+         // the holder, who is writing it (and usually the data beside it). Measured on the
+         // VF2L with a 20-pause hold: 15% faster than an acquire-load before the CAS, and
+         // nearly twice as fast as a CAS on every poll.
+         sī m.tessera_proxima% == vocāta && ictus_amocas_w_aqrl(m.tessera_proxima, vocāta, vocāta + 1) == vocāta { ictus_fence_r_rw(); #refer 1; }
+         sī forever == 0 && (polls ? SERENUM_SERA_POLLS_PER_CLOCK) == 0 {
+            sī polls == 0 { timer_ready(); start = rdtime(); }
+            nisī {
+               Tempus spent = tempus_ex_ictibus(rdtime() - start, timer_fs_multiply%, timer_fs_shift%,);
+               sī spent.hi != 0 || spent.lo >= spin { #refer 0; }
+            }
+         }
+         polls += 1;
+         ictus_pause();
+      }
+   }
+   n32 tessera = ictus_amoadd_w_aqrl(m.tessera_proxima, 1);
+   n32 ahead = tessera - m.tessera_vocāta%;
+   sī ahead == 0 { ictus_fence_r_rw(); #refer 1; }
+   sī scaled { spin = spin * (n64)ahead; }
+   sī forever {
+      dum m.tessera_vocāta% != tessera { ictus_pause(); }
+      ictus_fence_r_rw();
+      #refer 1;
+   }
+   dum 1 {
+      ictus_pause();
+      sī m.tessera_vocāta% == tessera { ictus_fence_r_rw(); #refer 1; }
+      polls += 1;
+      sī (polls ? SERENUM_SERA_POLLS_PER_CLOCK) == 0 {
+         sī polls == SERENUM_SERA_POLLS_PER_CLOCK { timer_ready(); start = rdtime(); }
+         nisī {
+            Tempus spent = tempus_ex_ictibus(rdtime() - start, timer_fs_multiply%, timer_fs_shift%,);
+            sī spent.hi != 0 || spent.lo >= spin { #dēsine; }
+         }
+      }
+   }
+   dum 1 {
+      n32 vocāta = m.tessera_vocāta%;
+      sī vocāta == tessera { ictus_fence_r_rw(); #refer 1; }
+      serenum_sera_sleep(m.tessera_vocāta, vocāta,);
+   }
+   #refer 1;
+}
+#fīnis
+
+/*  Sleep about micros microseconds without spinning in user mode: a timed
+    kernel sleep (ra = 34, no predicates). For idle loops that only need to
+    poll again soon. Falls back to one yield when the kernel answers an error,
+    so an older kernel still works, only at the old cost.
+*/
+#vulgā prōcēdūra thread_sleep_micros(n64 micros;)
+{
+   n64 per = timer_ticks_per_micro%;
+   sī per == 0 { per = 1; }
+   n64 deadline = rdtime() + micros * per;
+   sī wait_hook% { wait_hook%(); }
+   sī syscall_sleep_until_any(0, 0, deadline,) == 0xFFFF_FFFF_FFFF_FFFF { syscall_yield(); }
+}
+
+/*  Where a spawned thread starts. The kernel enters it exactly the way a Brevis call
+    arrives - sp at the base of its own stack, tp the caller's sp (there is no caller, so
+    its own base), gp the Circumstantia, x8 and x9 the two arguments - so this is plain
+    Brevis and needs no assembly. A procedure that simply RETURNS therefore ends its thread,
+    which is what a program expects and the reason the terminate call is here rather than at
+    every call site.
+*/
+prōcēdūra thread_trampoline(@prōc(@n8;) p; @n8 arg;)
+{
+   p(arg,);
+   syscall_terminate_the_thread(ExitCode.Success,);
+}
+
+/*  Start p(arg) on a thread of its own. Answers the tid - a name and nothing more - or 0 if
+    the kernel refused: no thread record, no task context, no room in this process's list of
+    eight, or a stack count this program cannot have.
+
+    THE STACK IS THIS PROGRAM'S TO MAKE, which is why the syscall takes a whole register file
+    and not a procedure: allocate it, map it, and hand the kernel the sp you want. Brevis
+    stacks on RISC-V grow UP, so the thread starts at the LOW end of the region and climbs,
+    and actōris_memoria is the whole of it so the overflow guard has the right floor.
+
+    Its two arenas are its own, for the same reason the sub actor's are: a thread allocating
+    out of the super's arena is not a thread, it is a costume over one.
+
+    Out of memory answers 0, so the caller can decline the work without stopping the process.
+*/
+/*  A THREAD'S FLEET. The kernel builds every thread HART_COUNT pinned lanes when it creates
+    the thread (programs.lbc, "Created with the thread, always"), so a spawned thread can go
+    wide exactly like the main thread; this is the user-space half. The thread's own
+    Circumstantia is contexts[0] and its lanes' are contexts[1..], contiguous, so the
+    preamble's super/sub accessors work unchanged. The block (barrier state, spin mode,
+    prepare hook) is the thread's own, so two threads of one process can be wide on the same
+    harts at once: each episode is its own kernel thread's lanes, scheduled by the kernel.
+
+    Everything here is bookkeeping carved from the arena the record is allocated in (the
+    thread's own first chunk for thread_spawn, the caller's for a Thread_Storage). What
+    costs real memory - each lane's stack, its arena windows and the trap stack's chunk -
+    waits for serenum_spmd_prepare_lanes on the thread's first wide call, and declines
+    there (dennis_for runs serially) on a full machine.
+*/
+plexus SerenumThreadFleet
+{
+   @SerenumSPMDBlock block;   // 64-aligned within its own allocation
+   [SERENUM_MAX_LANES + 1]Circumstantia contexts;
+   [SERENUM_MAX_LANES]Circumstantia default_traps;
+}
+
+/*  A thread that could not get a fleet is one actor with no lanes: sub_actor_count 0, so
+    dennis_for runs serially, and this block's contexts is 0, so a direct spmd_go_wide asserts
+    in serenum_spmd_first_wide rather than publishing work no lane is watching.
+*/
+variābilis gradū 64 SerenumSPMDBlock serenum_serial_block;
+
+// 0 when the owner arena is full; the caller then runs the thread serially.
+prōcēdūra thread_fleet_create(@SitulaMemoriae owner; -> @SerenumThreadFleet;)
+{
+   n64 mark = situlae_altitūdinem_servā(owner,);
+   n1 ok = 0;
+   #prōlātā { sī ok == 0 { situla_ad_altitūdinem_revertere(owner, mark,); } }
+   []SerenumThreadFleet room; n64 got;
+   (room, got,) = situlā_adlocāre_tentā<SerenumThreadFleet,>(owner, 1,);
+   sī got == 0 { #refer 0; }
+   []n8 block_room;
+   (block_room, got,) = situlā_adlocāre_tentā<n8,>(owner, quot_octētī(SerenumSPMDBlock) + 64,);
+   sī got == 0 { #refer 0; }
+   @SerenumThreadFleet f = room.i;
+   n64 at = (n64)block_room.i + 63;
+   at -= at & (n64)63;
+   f.block% = (@SerenumSPMDBlock)at;
+   n64 lanes = serenum_fleet_width();
+   dum n64 k = 0; k < lanes {
+      @SitulaMemoriaeAucta a0 = create_lane_arena_try(owner, TRAP_STACK_BYTES, THREAD_ARENA_MAX_CHUNKS,);
+      sī a0 == 0 { #refer 0; }
+      @SitulaMemoriaeAucta a1 = create_lane_arena_try(owner, 0, THREAD_ARENA_MAX_CHUNKS,);
+      sī a1 == 0 { #refer 0; }
+      f.block%.lane_arena0[k]% = a0;
+      f.block%.lane_arena1[k]% = a1;
+      f.block%.default_traps[k]% = f.default_traps[k];
+      k += 1;
+   }
+   f.block%.lane_count% = lanes;
+   ok = 1;
+   #refer f;
+}
+
+/*  Each spawn: the block starts over (the lanes it armed died with the previous kernel
+    thread), every lane context is rebuilt around the stack and arena windows an earlier
+    spawn of the same storage left, and each lane arena is rewound to its floor.
+*/
+prōcēdūra thread_fleet_reset(@SerenumThreadFleet f;)
+{
+   @SerenumSPMDBlock b = f.block%;
+   n64 lanes = b.lane_count%;
+   serenum_spmd_block_init(b, f.contexts[0], lanes,);
+   dum n64 i = 1; i <= lanes {
+      @Circumstantia a = f.contexts[i];
+      []n8 stack = a.actōris_memoria%;
+      @SitulaMemoriaeAucta la0 = b.lane_arena0[i - 1]%;
+      @SitulaMemoriaeAucta la1 = b.lane_arena1[i - 1]%;
+      sī la0.space_begin% { growing_arena_restore_height_and_free(la0.basis, la0.fundus%,); }
+      sī la1.space_begin% { growing_arena_restore_height_and_free(la1.basis, la1.fundus%,); }
+      a% = Circumstantia.{};
+      a.prōcēdūra_ad_notās_clārās_rescrībendās% = blocking_write_to_console;
+      a.situla_campō_0% = la0.basis;
+      a.situla_campō_1% = la1.basis;
+      a.situla_data% = la0.basis;
+      a.actōris_memoria% = stack;
+      a.global_actor_index% = (n32)i;
+      a.local_actor_index% = (n32)i - 1;
+      a.hart_count% = (n32)lanes;
+      a._platform_spmd_block_pointer% = b.portable;
+      a.prōcēdūra_defectuī% = serenum_abort_entry;
+      // The default trap needs the window, which the first wide call reserves.
+      sī la0.space_begin% {
+         @Circumstantia trap = b.default_traps[i - 1]%;
+         trap% = Circumstantia.{};
+         []n8 trap_stack = []n8.{ .i = la0.space_begin%; .m = TRAP_STACK_BYTES; };
+         configure_default_trap_handler(a, trap, trap_stack,);
+      }
+      i += 1;
+   }
+}
+
+prōcēdūra thread_prepare_context(@Circumstantia ctx; []n8 stack;
+   @SitulaMemoriae arena0; @SitulaMemoriae arena1; @SerenumThreadFleet fleet;)
+{
+   []n8 zc; zc.i = (@n8)ctx; zc.m = quot_octētī(Circumstantia);
+   memoriam_statue(zc, 0,);
+   ctx.prōcēdūra_ad_notās_clārās_rescrībendās% = blocking_write_to_console;
+   ctx.situla_campō_0% = arena0;
+   ctx.situla_campō_1% = arena1;
+   ctx.situla_data% = arena0;
+   ctx.actōris_memoria% = stack;
+   ctx.global_actor_index% = 0;
+   ctx.local_actor_index% = -1;
+   ctx.sub_actor_count% = 0;
+   ctx.hart_count% = 1;
+   ctx._platform_spmd_block_pointer% = serenum_serial_block.portable;
+   sī fleet {
+      adfirmā(ctx == fleet.contexts[0],);
+      thread_fleet_reset(fleet,);
+      ctx.sub_actor_count% = (n32)fleet.block%.lane_count%;
+      ctx.hart_count% = (n32)fleet.block%.lane_count%;
+      ctx._platform_spmd_block_pointer% = fleet.block%.portable;
+   }
+   install_default_trap_handler(ctx,);
+}
+
+prōcēdūra thread_launch(@Circumstantia ctx; []n8 stack;
+   @prōc(@n8;) p; @n8 arg; @User_Trap_Frame f; -> n64;)
+{
+   []n8 zf; zf.i = (@n8)f; zf.m = quot_octētī(User_Trap_Frame);
+   memoriam_statue(zf, 0,);
+   f.pc% = (n64)thread_trampoline;
+   f.int_regs[1]% = (n64)stack.i;
+   f.int_regs[2]% = (n64)ctx;
+   f.int_regs[3]% = (n64)stack.i;
+   f.int_regs[7]% = (n64)p;
+   f.int_regs[8]% = (n64)arg;
+   #refer syscall_spawn_thread(f,);
+}
+
+#vulgā plexus Thread_Storage {
+   @n8 ctx;   // private Circumstantia is not part of the exported platform type
+   @n8 fleet; // private SerenumThreadFleet whose contexts[0] is ctx; 0 runs the thread serially
+   []n8 stack;
+   @SitulaMemoriae arena0;
+   @SitulaMemoriae arena1;
+   User_Trap_Frame frame;
+   n64 tid;
+}
+
+/*  A caller-owned slot for short-lived threads. Only a fully stopped tid may be reused:
+    a finished flag in user memory is not a join, since the trampoline must still exit.
+    Keep the stack and each arena's first chunk at the same VA; return grown chunks on
+    each restart. The caller must serialize calls on one storage and keep it alive.
+    A FULL MACHINE ANSWERS 0 (bugfarm B007), never an assertion: each piece is built only if
+    the storage lacks it and kept once built, so a later call retries just what is missing
+    and repeated refusals never strand more than one window per piece.
+*/
+/*  Builds whatever the storage lacks - stack, both arenas' first chunks, the
+    Circumstantia - without launching. 1 when it is complete. B007(b): the WM
+    prewarms one telnet slot's storage at boot with this, so an admin shell
+    still starts at zero free pages.
+*/
+/*  Every thread stack carries the guard page described at thread_storage_build_sized: a
+    default 2 MiB stack reserves a 4 MiB window (address space only) so that a stack
+    overflow is a reported freeze (a board reset for the window manager) even in a release
+    build, instead of silent corruption of the next mapping.
+*/
+#vulgā prōcēdūra thread_storage_build(@Thread_Storage storage; n64 stack_pages; -> n1;)
+{
+   #refer thread_storage_build_with(storage, stack_pages, ARENA_PAGES_PER_CHUNK, ARENA_PAGES_PER_CHUNK, 1,);
+}
+
+/*  The same, for a thread that asks for less than the defaults: its stack, and the first
+    (and every grown) chunk of each arena, in pages. 0 for a size outside thread_sizes_valid.
+    A sized stack keeps at least one unmapped page above it, since stacks grow up: release
+    builds carry no stack-ceiling check, so running past the end is a store fault, not a
+    silent write into whatever was mapped next. That fault is a reported freeze, not a
+    recovery: the default handler prints it from the trap stack, then the kernel freezes
+    the whole process (a board reset for the window manager), or retires the thread alone
+    if it is confined. The guard is one page, so a single frame larger than a page could
+    step over it; a sized stack suits code with small frames.
+*/
+#vulgā prōcēdūra thread_storage_build_sized(@Thread_Storage storage; n64 stack_pages;
+   n64 arena0_chunk_pages; n64 arena1_chunk_pages; -> n1;)
+{
+   sī thread_sizes_valid(stack_pages, arena0_chunk_pages, arena1_chunk_pages,) == 0 { #refer 0; }
+   #refer thread_storage_build_with(storage, stack_pages, arena0_chunk_pages, arena1_chunk_pages, 1,);
+}
+
+/*  What a sized thread may ask for. Each chunk is a power of two of pages no larger than the
+    default chunk (create_growing_arena_try's rule). arena0's first chunk must hold the
+    trap stack install_default_trap_handler takes from it with an asserting allocation,
+    plus a page for the arena's bookkeeping and the context, so that taking never grows it.
+*/
+#vulgā prōcēdūra thread_sizes_valid(n64 stack_pages; n64 arena0_chunk_pages; n64 arena1_chunk_pages; -> n1;)
+{
+   sī stack_pages == 0 || stack_pages >= SERENUM_PAGES_PER_GIB { #refer 0; }
+   dum n64 k = 0; k < 2 {
+      n64 c = arena0_chunk_pages; sī k == 1 { c = arena1_chunk_pages; }
+      sī c == 0 || c > ARENA_PAGES_PER_CHUNK || (c & (c - 1)) != 0 { #refer 0; }
+      k += 1;
+   }
+   #refer arena0_chunk_pages * SERENUM_PAGE_BYTES >= TRAP_STACK_BYTES + SERENUM_PAGE_BYTES;
+}
+
+/*  A thread arena whose chunks are `pages` each (a power of two, at most the default chunk),
+    with the default thread arena's capacity: thread_style_arena_create at another grain.
+    0 for a refused size or a full machine. An allocation larger than one chunk still
+    succeeds: growth maps as many chunks as it needs, contiguous in the arena's window.
+*/
+#vulgā prōcēdūra thread_arena_create_sized(n64 pages; -> @SitulaMemoriae;)
+{
+   sī pages == 0 || pages > ARENA_PAGES_PER_CHUNK || (pages & (pages - 1)) != 0 { #refer 0; }
+   #refer create_growing_arena_try(pages, THREAD_ARENA_MAX_CHUNKS * (ARENA_PAGES_PER_CHUNK / pages),);
+}
+
+// The stack's reservation: its buddy order, one page larger when it carries a guard.
+prōcēdūra thread_stack_window(n64 stack_pages; n1 guard; -> n64;)
+{
+   n64 want = stack_pages * SERENUM_PAGE_BYTES;
+   sī guard { want += SERENUM_PAGE_BYTES; }
+   n64 step = SERENUM_PAGE_BYTES;
+   dum step < want { step += step; }
+   #refer step;
+}
+
+// The stack and both arenas of a storage without a context: whichever are missing. 1 when all stand.
+prōcēdūra thread_storage_memory_with(@Thread_Storage storage; n64 stack_pages;
+   n64 arena0_chunk_pages; n64 arena1_chunk_pages; n1 guard; -> n1;)
+{
+   sī storage.stack%.m == 0 {
+      n64 stack_bytes = stack_pages * SERENUM_PAGE_BYTES;
+      n64 step = thread_stack_window(stack_pages, guard,);
+      []n8 stack; n64 stack_handle;
+      // Keep the stack reservation aligned to its buddy order; only stack_pages are mapped.
+      (stack, stack_handle,) = try_reserve_fresh_run(step, step, stack_pages,);
+      sī stack_handle == 0 { #refer 0; }
+      stack = stack[0:stack_bytes];
+      storage.stack% = stack;
+   }
+   sī storage.arena0% == 0 {
+      storage.arena0% = thread_arena_create_sized(arena0_chunk_pages,);
+      sī storage.arena0% == 0 { #refer 0; }
+   }
+   sī storage.arena1% == 0 {
+      storage.arena1% = thread_arena_create_sized(arena1_chunk_pages,);
+      sī storage.arena1% == 0 { #refer 0; }
+   }
+   #refer 1;
+}
+
+/*  The memory of a default-sized storage - its stack and both arenas, each a kernel allocation
+    the kernel clears before it answers - and NOT its context, which a build takes from the
+    data arena of whoever calls it. So a thread other than the one that will spawn into the
+    storage can make the slow pieces: the spawner's thread_spawn_reusing then finds them
+    standing and takes only the context. Nothing else may touch the storage until this
+    returns. 1 when all three stand; what was made stays and a later call makes the rest.
+*/
+#vulgā prōcēdūra thread_storage_build_memory(@Thread_Storage storage; n64 stack_pages; -> n1;)
+{
+   sī stack_pages == 0 || stack_pages > SERENUM_PAGES_PER_GIB { #refer 0; }
+   sī storage.ctx% { #refer 1; }
+   #refer thread_storage_memory_with(storage, stack_pages, ARENA_PAGES_PER_CHUNK, ARENA_PAGES_PER_CHUNK, 1,);
+}
+
+prōcēdūra thread_storage_build_with(@Thread_Storage storage; n64 stack_pages;
+   n64 arena0_chunk_pages; n64 arena1_chunk_pages; n1 guard; -> n1;)
+{
+   sī stack_pages == 0 || stack_pages > SERENUM_PAGES_PER_GIB { #refer 0; }
+   sī storage.ctx% == 0 {
+      sī thread_storage_memory_with(storage, stack_pages, arena0_chunk_pages, arena1_chunk_pages, guard,) == 0 { #refer 0; }
+      // The thread's lanes, if the caller's arena has room; serial otherwise.
+      @SerenumThreadFleet fleet = thread_fleet_create(circum.situla_data%,);
+      sī fleet {
+         storage.fleet% = (@n8)fleet;
+         storage.ctx% = (@n8)fleet.contexts[0];
+      } nisī {
+         []Circumstantia room; n64 got;
+         (room, got,) = situlā_adlocāre_tentā<Circumstantia,>(circum.situla_data%, 1,);
+         sī got == 0 { #refer 0; }
+         storage.fleet% = 0;
+         storage.ctx% = (@n8)room.i;
+      }
+   }
+   #refer storage.stack%.m == stack_pages * SERENUM_PAGE_BYTES;
+}
+
+// What a complete storage holds: the stack and both arenas' first chunks.
+#vulgā prōcēdūra thread_storage_bytes(n64 stack_pages; -> n64;)
+{ #refer (stack_pages + 2 * ARENA_PAGES_PER_CHUNK) * SERENUM_PAGE_BYTES; }
+
+#vulgā prōcēdūra thread_spawn_reusing(@Thread_Storage storage;
+   @prōc(@n8;) p; @n8 arg; n64 stack_pages; -> n64;)
+{
+   #refer thread_spawn_reusing_with(storage, p, arg, stack_pages, ARENA_PAGES_PER_CHUNK, ARENA_PAGES_PER_CHUNK, 1,);
+}
+
+// thread_spawn_reusing for a storage sized by thread_storage_build_sized (same sizes each call).
+#vulgā prōcēdūra thread_spawn_reusing_sized(@Thread_Storage storage;
+   @prōc(@n8;) p; @n8 arg; n64 stack_pages; n64 arena0_chunk_pages; n64 arena1_chunk_pages; -> n64;)
+{
+   sī thread_sizes_valid(stack_pages, arena0_chunk_pages, arena1_chunk_pages,) == 0 { #refer 0; }
+   #refer thread_spawn_reusing_with(storage, p, arg, stack_pages, arena0_chunk_pages, arena1_chunk_pages, 1,);
+}
+
+prōcēdūra thread_spawn_reusing_with(@Thread_Storage storage; @prōc(@n8;) p; @n8 arg;
+   n64 stack_pages; n64 arena0_chunk_pages; n64 arena1_chunk_pages; n1 guard; -> n64;)
+{
+   sī stack_pages == 0 || stack_pages > SERENUM_PAGES_PER_GIB { #refer 0; }
+   sī storage.tid% && syscall_thread_running(storage.tid%,) { #refer 0; }
+   sī thread_storage_build_with(storage, stack_pages, arena0_chunk_pages, arena1_chunk_pages, guard,) == 0 { #refer 0; }
+   sī storage.stack%.m != stack_pages * SERENUM_PAGE_BYTES { #refer 0; }
+   @SitulaMemoriaeAucta a0 = (@SitulaMemoriaeAucta)storage.arena0%;
+   @SitulaMemoriaeAucta a1 = (@SitulaMemoriaeAucta)storage.arena1%;
+   growing_arena_restore_height_and_free(storage.arena0%, a0.fundus%,);
+   growing_arena_restore_height_and_free(storage.arena1%, a1.fundus%,);
+   thread_prepare_context((@Circumstantia)storage.ctx%, storage.stack%, storage.arena0%, storage.arena1%,
+      (@SerenumThreadFleet)storage.fleet%,);
+   storage.tid% = thread_launch((@Circumstantia)storage.ctx%, storage.stack%, p, arg, storage.frame,);
+   #refer storage.tid%;
+}
+
+// An arena sized like a reusable thread's own, for work run on another thread; 0 on a full machine.
+#vulgā prōcēdūra thread_style_arena_create(-> @SitulaMemoriae;)
+{
+   #refer create_growing_arena_try(ARENA_PAGES_PER_CHUNK, THREAD_ARENA_MAX_CHUNKS,);
+}
+
+// Rewind such an arena to empty, giving back its grown chunks.
+#vulgā prōcēdūra thread_style_arena_reset(@SitulaMemoriae arena;)
+{
+   @SitulaMemoriaeAucta g = (@SitulaMemoriaeAucta)arena;
+   growing_arena_restore_height_and_free(arena, g.fundus%,);
+}
+
+/*  Gives back the grown arena chunks of a stopped reusable thread, keeping the stack and
+    each arena's first chunk for the next spawn. 0 when the thread may still run.
+*/
+#vulgā prōcēdūra thread_storage_trim(@Thread_Storage storage; -> n64;)
+{
+   sī storage.ctx% == 0 { #refer 1; }
+   sī storage.tid% && syscall_thread_running(storage.tid%,) { #refer 0; }
+   @SitulaMemoriaeAucta a0 = (@SitulaMemoriaeAucta)storage.arena0%;
+   @SitulaMemoriaeAucta a1 = (@SitulaMemoriaeAucta)storage.arena1%;
+   growing_arena_restore_height_and_free(storage.arena0%, a0.fundus%,);
+   growing_arena_restore_height_and_free(storage.arena1%, a1.fundus%,);
+   @SerenumThreadFleet fleet = (@SerenumThreadFleet)storage.fleet%;
+   sī fleet {
+      dum n64 k = 0; k < fleet.block%.lane_count% {
+         @SitulaMemoriaeAucta la0 = fleet.block%.lane_arena0[k]%;
+         @SitulaMemoriaeAucta la1 = fleet.block%.lane_arena1[k]%;
+         sī la0.space_begin% { growing_arena_restore_height_and_free(la0.basis, la0.fundus%,); }
+         sī la1.space_begin% { growing_arena_restore_height_and_free(la1.basis, la1.fundus%,); }
+         k += 1;
+      }
+   }
+   #refer 1;
+}
+
+// Only for a never-launched arena: no producer or kernel request can own it.
+prōcēdūra thread_spawn_discard_arena(@SitulaMemoriae arena;)
+{
+   @SitulaMemoriaeAucta g = (@SitulaMemoriaeAucta)arena;
+   []n8 space; space.i = g.space_begin%;
+   space.m = g.pages_per_chunk% * SERENUM_PAGE_BYTES * g.max_chunk_count%;
+   n64 previous = g.space_previous%; n64 first = (n64)g.chunk_handles%[0]%;
+   syscall_release_rc_pages(first,);
+   address_space_release_tail(space, previous,);
+}
+
+#vulgā prōcēdūra thread_spawn(@prōc(@n8;) p; @n8 arg; n64 stack_pages; -> n64;)
+{
+   #refer thread_spawn_with(p, arg, stack_pages, ARENA_PAGES_PER_CHUNK, ARENA_PAGES_PER_CHUNK, 1,);
+}
+
+/*  thread_spawn for a thread that asks for less: stack pages and each arena's chunk pages,
+    checked by thread_sizes_valid, with a guard page above the stack (see
+    thread_storage_build_sized). 0 when refused or the machine is full, like thread_spawn.
+*/
+#vulgā prōcēdūra thread_spawn_sized(@prōc(@n8;) p; @n8 arg; n64 stack_pages;
+   n64 arena0_chunk_pages; n64 arena1_chunk_pages; -> n64;)
+{
+   sī thread_sizes_valid(stack_pages, arena0_chunk_pages, arena1_chunk_pages,) == 0 { #refer 0; }
+   #refer thread_spawn_with(p, arg, stack_pages, arena0_chunk_pages, arena1_chunk_pages, 1,);
+}
+
+prōcēdūra thread_spawn_with(@prōc(@n8;) p; @n8 arg; n64 stack_pages;
+   n64 arena0_chunk_pages; n64 arena1_chunk_pages; n1 guard; -> n64;)
+{
+   sī stack_pages == 0 || stack_pages > SERENUM_PAGES_PER_GIB { #refer 0; }
+
+   /*  Aligned to a power of two at least its own size, which is what keeps the run inside
+       ONE 1 GiB region: the map syscall builds at most one level-1 table and refuses a run
+       that straddles two. The growing arena's chunks obey the same rule for the same reason.
+   */
+   n64 stack_bytes = stack_pages * SERENUM_PAGE_BYTES;
+   n64 step = thread_stack_window(stack_pages, guard,);
+   /*  A FULL MACHINE ANSWERS 0 (bugfarm B007): every caller already treats tid 0 as "not
+       started", so a refusal gives back what this call took and lets the service decline.
+   */
+   []n8 stack; n64 stack_handle; n64 stack_previous; n64 tid = 0;
+   // Last in reverse-order rollback, after any owned arena has been returned.
+   #prōlātā {
+      sī stack_handle && tid == 0 {
+         address_space_release_tail([]n8.{ .i = stack.i; .m = step; }, stack_previous,);
+      }
+   }
+   // Keep the stack reservation aligned to its buddy order; only stack_pages are mapped.
+   (stack, stack_handle, stack_previous,) = try_reserve_fresh_run_with_previous(step, step, stack_pages,);
+   sī stack_handle == 0 { #refer 0; }
+   stack = stack[0:stack_bytes];
+   @SitulaMemoriae arena0 = thread_arena_create_sized(arena0_chunk_pages,);
+   sī arena0 == 0 { syscall_release_rc_pages(stack_handle,); #refer 0; }
+   @SitulaMemoriae arena1 = thread_arena_create_sized(arena1_chunk_pages,);
+   sī arena1 == 0 {
+      thread_spawn_discard_arena(arena0,);
+      syscall_release_rc_pages(stack_handle,);
+      #refer 0;
+   }
+   // The context belongs to the new thread's arena, not its caller's arena.
+   // Refusal returns that first chunk too, including the context record. So does the
+   // fleet's bookkeeping (a few KiB, inside the page of headroom thread_sizes_valid
+   // leaves above the trap stack); without room for it the thread runs serially.
+   // Only from chunk 0's headroom, so the trap stack below still never grows the arena.
+   @SerenumThreadFleet fleet = 0;
+   @SitulaMemoriaeAucta g0 = (@SitulaMemoriaeAucta)arena0;
+   sī g0.pages_per_chunk% * SERENUM_PAGE_BYTES >= g0.altitūdō% + TRAP_STACK_BYTES + SERENUM_PAGE_BYTES / 2 {
+      fleet = thread_fleet_create(arena0,);
+   }
+   @Circumstantia ctx = 0;
+   sī fleet { ctx = fleet.contexts[0]; }
+   nisī {
+      []Circumstantia room; n64 got;
+      (room, got,) = situlā_adlocāre_tentā<Circumstantia,>(arena0, 1,);
+      sī got { ctx = room.i; }
+   }
+   sī ctx {
+      thread_prepare_context(ctx, stack, arena0, arena1, fleet,);
+      // The kernel copies this local frame before thread_launch returns.
+      @User_Trap_Frame f = scālā_adlocā<User_Trap_Frame,>(1,).i;
+      tid = thread_launch(ctx, stack, p, arg, f,);
+   }
+   /*  The kernel refuses a spawn by answering 0 and takes nothing from us (programs
+       SERENUM_SYS_SPAWN_THREAD), so the stack and both first arena chunks are still this
+       call's: give them back like the earlier refusals. Each first handle is read out of its
+       arena BEFORE it is released, since chunk 0 holds the arena struct itself.
+   */
+   sī tid == 0 {
+      thread_spawn_discard_arena(arena1,);
+      thread_spawn_discard_arena(arena0,);
+      syscall_release_rc_pages(stack_handle,);
+   }
+   #refer tid;
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Console.
+
+/*  A PARTIAL WRITE IS THE NORMAL CASE. The syscall answers with how many bytes it took, which
+    can be fewer than asked and can be zero — the kernel's ring is 4 KiB against a wire that
+    moves one character every 86.8 us, and another kernel task may own the printer. Zero is
+    not an error and re-asking is exactly right — but the kernel does NOT give this task's
+    slice away on a push that took nothing, whatever this comment used to claim. Console out
+    never yields, deliberately: the kernel holds that how a program spends its own slice is
+    the program's business. So a print bigger than the 4 KiB ring spun here at full tilt
+    until the preemption timer took the CPU away, for the whole ~710 ms it takes 115200 baud
+    to drain a full ring — and since a slice is 500 us, that is more than a thousand slices
+    of pure spinning, during which nothing else on the board ran to schedule. Yield on the
+    zero and the drain costs a scheduling round instead.
+
+    This is the procedure every Circumstantia's clear-text sink points at.
+*/
+#vulgā prōcēdūra write_to_console_directly([]n8 clear_text;)
+{
+   dum clear_text.m {
+      n64 pushed = syscall_push_bytes_to_stdout(clear_text,);
+      sī pushed == 0 { syscall_yield(); }
+      clear_text = clear_text[pushed:];
+   }
+}
+
+/*  THE CONSOLE IS AN INDIRECTION because the shell lends it to a telnet session:
+    while a remote session is up every print the shell makes - and every print a
+    child of it makes, since the shell relays the child's ring through here too -
+    has to leave over TCP instead of down the wire. One hook is the whole of that
+    mechanism; nothing else in the tree sets it, and zero is the console, so the
+    ordinary program never learns this field exists.
+
+    The redirect receives CLEAR TEXT, exactly what the console would have taken,
+    and owns whatever translation its wire wants. It must not call back into here:
+    a sink that prints is a sink that recurses, so a redirect with something local
+    to say says it through write_to_console_directly.
+*/
+#vulgā variābilis @prōc([]n8;) console_redirect;
+
+#vulgā prōcēdūra blocking_write_to_console([]n8 clear_text;)
+{
+   sī console_redirect% { console_redirect%(clear_text,); #refer; }
+   write_to_console_directly(clear_text,);
+}
+
+/* Profiling is opt-in twice: --pgo at build time and --pgo_output=PATH at launch.
+   The private argument is removed before the application sees its arguments. The
+   caller must grant write permission to PATH. No hook or writer exists otherwise.
+   A normal window close returns through platform_entrypoint; forced termination
+   cannot run user code and deliberately does not promise a final snapshot. */
+plexus Platform_Pgo_Entry { n64 id; n64 count; }
+variābilis []n8 platform_pgo_path;
+variābilis n1 platform_pgo_writing;
+
+prōcēdūra platform_pgo_argument([]n8 value; -> n1;)
+{
+   []n8 prefix = "--pgo_output=";
+   sī value.m > prefix.m && memoriane_eadem<n8,>(value[0:prefix.m], prefix,) {
+      platform_pgo_path% = value[prefix.m:]; #refer 1;
+   }
+   #refer 0;
+}
+
+prōcēdūra platform_pgo_sort([]Platform_Pgo_Entry a;)
+{
+   dum a.m > 1 {
+      n64 pivot = a[a.m >> 1].id%; s64 i = 0; s64 j = (s64)a.m - 1;
+      dum i <= j {
+         dum a[(n64)i].id% < pivot { i += 1; }
+         dum a[(n64)j].id% > pivot { j -= 1; }
+         sī i <= j {
+            Platform_Pgo_Entry t = a[(n64)i]%;
+            a[(n64)i]% = a[(n64)j]%; a[(n64)j]% = t;
+            i += 1; j -= 1;
+         }
+      }
+      n64 left = (n64)(j + 1); n64 right = a.m - (n64)i;
+      sī left < right {
+         sī left > 1 { platform_pgo_sort(a[0:left],); }
+         a = a[(n64)i:right];
+      } nisī {
+         sī right > 1 { platform_pgo_sort(a[(n64)i:right],); }
+         a = a[0:left];
+      }
+   }
+}
+
+#vulgā prōcēdūra platform_pgo_flush()
+{
+   sī platform_pgo_writing% { #refer; }
+   platform_pgo_writing% = 1;
+   // Also handles programs that return without ever reading their arguments.
+   @n64 offset = campō_adlocā<n64,>(1,).i; offset% = 0;
+   @ProgramArgument argument = campō_adlocā<ProgramArgument,>(1,).i;
+   dum next_program_argument(offset, argument,) {}
+   sī platform_pgo_path.m% == 0 { #refer; }
+   []n64 ids = _pgo_ids_table%; []n64 counts = _pgo_counters_table%;
+   sī ids.m == 0 || ids.m != counts.m || ids.m > 1_000_000 { #refer; }
+   @SitulaMemoriae arena = circum.situla_data%;
+   n64 height = situlae_altitūdinem_servā(arena,);
+   #prōlātā { situla_ad_altitūdinem_revertere(arena, height,); }
+   []Platform_Pgo_Entry entries; n64 got;
+   (entries, got,) = situlā_adlocāre_tentā_gradū_nōn_statūtam<Platform_Pgo_Entry,>(arena, ids.m, 8,);
+   sī got == 0 { write_to_console_directly("PGO: no room for counters\n",); #refer; }
+   dum n64 i = 0; i < ids.m {
+      entries[i].id% = ids[i]%; entries[i].count% = counts[i]%; i += 1;
+   }
+   platform_pgo_sort(entries,);
+   n64 n = 0;
+   dum n64 i = 0; i < entries.m {
+      sī n && entries[n - 1].id% == entries[i].id% {
+         n64 before = entries[n - 1].count%; n64 sum = before + entries[i].count%;
+         sī sum < before { sum = 0xFFFF_FFFF_FFFF_FFFF; }
+         entries[n - 1].count% = sum;
+      } nisī { entries[n]% = entries[i]%; n += 1; }
+      i += 1;
+   }
+   []n8 blob;
+   (blob, got,) = situlā_adlocāre_tentā_gradū_nōn_statūtam<n8,>(arena, 16 + n * 16, 8,);
+   sī got == 0 { write_to_console_directly("PGO: no room for guide\n",); #refer; }
+   memoriam_duplicā(blob[0:8], u"LBPG0001",);
+   ((@n64)blob[8:8].i)% = n;
+   []n8 bytes; bytes.i = (@n8)entries.i; bytes.m = n * 16;
+   memoriam_duplicā(blob[16:], bytes,);
+   sī write_entire_file(platform_pgo_path%, blob,) { write_to_console_directly("PGO: guide written\n",); }
+   nisī { write_to_console_directly("PGO: cannot write guide\n",); }
+}
+
+#vulgā prōcēdūra exit_no_error() {
+   sī __is_pgo_build { platform_pgo_flush(); }
+   syscall_terminate_the_program(ExitCode.Success,);
+}
+#vulgā prōcēdūra exit_error() {
+   sī __is_pgo_build { platform_pgo_flush(); }
+   syscall_terminate_the_program(ExitCode.Error,);
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Program arguments.
+
+/*  What the launcher packed for us: n8 type, n16 length, then the bytes, one record after
+    another, in a page the kernel mapped read-only right after our globals. The value slices
+    point INTO that page rather than copying it — it lives as long as the process does, and an
+    argument is read far more often than it is stored.
+
+    This is the whole of the replacement for the old ProgramParameter, which carried a typed
+    union because a file argument arrived as an open handle. Arguments are bytes now; a path
+    is a path, and what may be done with it is a permission, not a type.
+*/
+#vulgā plexus ProgramArgument
+{
+   n64 type;     // one of the ARG_* constants below
+   []n8 value;
+}
+
+/*  Walk arguments without allocating. Start offset at zero; each success advances it
+    and borrows the value from the immutable argument page. A malformed tail ends the walk.
+*/
+#vulgā prōcēdūra next_program_argument(@n64 offset; @ProgramArgument argument; -> n1;)
+{
+   @n8 base = program_args_base%;
+   n64 len = program_args_bytes%;
+   dum 1 {
+      n64 at = offset%;
+      sī base == 0 || at > len { #refer 0; }
+      sī len - at < 3 { #refer 0; }
+      n64 length = (n64)(base + (@n8)(at + 1))% | ((n64)(base + (@n8)(at + 2))% << 8);
+      sī length > len - at - 3 { #refer 0; }
+      argument.type% = (n64)(base + (@n8)at)%;
+      argument.value% = []n8.{ .i = base + (@n8)(at + 3); .m = length; };
+      offset% = at + 3 + length;
+      sī __is_pgo_build {
+         sī argument.type% == ARG_STRING && platform_pgo_argument(argument.value%,) { #prōcēde; }
+      }
+      #refer 1;
+   }
+   #refer 0;
+}
+
+#vulgā prōcēdūra get_program_arguments(-> []ProgramArgument;)
+{
+   @n8 base = program_args_base%;
+   n64 len = program_args_bytes%;
+   sī base == 0 || len < 3 { []ProgramArgument none; #refer none; }
+
+   // Counted first and filled second so the answer is one exact allocation. A record whose
+   // length runs off the end of the block ends the walk: the block is the kernel's, and we do
+   // not get to decide it was meant to be longer than it is.
+   n64 count = 0;
+   n64 at = 0;
+   dum at + 3 <= len {
+      n64 length = (n64)(base + (@n8)(at + 1))% | ((n64)(base + (@n8)(at + 2))% << 8);
+      sī at + 3 + length > len { #dēsine; }
+      count += 1;
+      at += 3 + length;
+   }
+
+   []ProgramArgument out = situlā_adlocā<ProgramArgument,>(circum.situla_data%, count,);
+   n64 i = 0;
+   at = 0;
+   dum i < count {
+      n64 length = (n64)(base + (@n8)(at + 1))% | ((n64)(base + (@n8)(at + 2))% << 8);
+      out[i].type% = (n64)(base + (@n8)at)%;
+      out[i].value% = []n8.{ .i = base + (@n8)(at + 3); .m = length; };
+      at += 3 + length;
+      i += 1;
+   }
+   sī __is_pgo_build {
+      n64 kept = 0;
+      dum n64 j = 0; j < out.m {
+         sī out[j].type% != ARG_STRING || platform_pgo_argument(out[j].value%,) == 0 {
+            out[kept]% = out[j]%; kept += 1;
+         }
+         j += 1;
+      }
+      out = out[0:kept];
+   }
+   #refer out;
+}
+
+
+// ---------------------------------------------------------------------------------------
+// The clock.
+
+/*  ONE NUMBER FROM THE KERNEL, EVERYTHING ELSE FROM HERE. A program can read the counter
+    itself — scounteren opens rdtime to user mode — but a raw tick means nothing without the
+    rate, and the rate is the one fact about the clock it cannot discover. So it is asked for
+    ONCE, at startup, and turned into a multiply and a shift. Every reading afterwards is a
+    64x64 multiply and a shift: no division, no trap, and nothing about the board baked in.
+
+    This replaces two hand-written conversions, one per board, each with its frequency spelt
+    out in the instruction stream. A third timebase now needs no edit here at all.
+*/
+prius FEMTOSECONDS_PER_SECOND = 1_000_000_000_000_000;
+
+// Exported so a program can report or check what its clock was built from — a wrong reading
+// is otherwise indistinguishable from a wrong rate. Written once by timer_calibrate and never
+// again; treat them as read-only.
+#vulgā variābilis n64 timer_hz;
+#vulgā variābilis n64 timer_fs_multiply;   // femtoseconds per tick, scaled by 1 << timer_fs_shift
+#vulgā variābilis n64 timer_fs_shift;
+#vulgā variābilis n64 timer_ticks_per_micro;
+
+prōcēdūra timer_calibrate()
+{
+   n64 rate = syscall_get_timer_tick_rate();
+   // Below a megahertz the microsecond divisor would round to zero, and above a petahertz
+   // the multiply below degenerates. Neither is a machine; the assert says so rather than
+   // letting a divide by zero find out.
+   adfirmā(rate >= 1_000_000 && rate < FEMTOSECONDS_PER_SECOND,);
+   timer_hz% = rate;
+   timer_ticks_per_micro% = rate / 1_000_000;
+
+   /*  M = round(10^15 * 2^S / rate), with S as large as M's 64 bits allow. It is built by
+       binary long division because 10^15 << S is never a number that fits: q carries the
+       quotient and rem the running remainder, one doubling at a time, exactly as a paper
+       division carries a digit down.
+
+       IT IS NOT EXACT AND CANNOT BE. For the D1, 10^15/24e6 is 125000000/3, and no power of
+       two divides that 3 out; the old hand-written version got exactness by doing a real
+       division on every reading, which is what this is trading away. What the shift buys is
+       a bound instead: each doubling halves the relative error, and stopping only once M
+       fills its 64 bits leaves it under one part in 2^38 on the D1. That is a picosecond
+       after a year of uptime, against a counter that takes 24,000 years to wrap.
+   */
+   n64 q = FEMTOSECONDS_PER_SECOND / rate;
+   n64 rem = FEMTOSECONDS_PER_SECOND ? rate;
+   n64 shift = 0;
+   dum shift < 63 && q < 0x8000_0000_0000_0000
+   {
+      q = q * 2;
+      rem = rem * 2;
+      sī rem >= rate { q += 1; rem -= rate; }
+      shift += 1;
+   }
+   // Round to nearest instead of truncating: it halves the bound above for one compare.
+   sī rem * 2 >= rate && q != (n64)-1 { q += 1; }
+
+   timer_fs_multiply% = q;
+   timer_fs_shift% = shift;
+}
+
+/*  CALIBRATION ON DEMAND, because platform_entrypoint is not the only way into
+    this code any more. A DLL image loaded into a live process is entered at one
+    of its own exports, so its copy of the timer globals is never written and
+    stays zero -- and zero does not announce itself. get_micros divides by a zero
+    divisor, and syscall_machine_time_femtoseconds multiplies by a zero
+    multiplier and returns a perfectly well-formed zero: every measurement
+    reads 0 and nothing says the clock was never started.
+
+    The rate is a property of the machine, not of who asked, so calibrating late
+    produces exactly the values platform_entrypoint would have written. This is
+    idempotent and costs one compare on a path that already does a multiply.
+*/
+prōcēdūra timer_ready()
+{
+   sī timer_fs_multiply% == 0 || timer_ticks_per_micro% == 0 { timer_calibrate(); }
+}
+
+#vulgā prōcēdūra get_micros(-> n64;)
+{
+   timer_ready();
+   #refer rdtime() / timer_ticks_per_micro%;
+}
+
+/*  A PRETEND SYSCALL: named and grouped with the real ones, but it never traps. It does not
+    have to — the kernel opens the counters down to user mode (scounteren, set at both boot
+    paths in kernel_start.lbc), so rdtime is legal here and an ecall would be a mode switch
+    bought for nothing. Keeping the syscall spelling is the point: if the clock ever has to
+    become a real call — a virtualised timer, a per-process epoch — no caller moves.
+
+    The answer is Apollo Time (fulcra/time.lbc): a signed 128-bit femtosecond count, zeroed at
+    the machine's boot because that is what rdtime counts from. It is a Tempus rather than a
+    pair of words so that the arithmetic in that file applies to it directly — an interval is
+    tempus_sub, an ordering is tempus_cmp — instead of every caller open-coding a 128-bit
+    subtract and getting the borrow wrong once.
+
+    The multiply and shift come from timer_calibrate, which ran at startup. Reading the clock
+    is therefore one rdtime, one 64x64 multiply and a 128-bit shift, with no division anywhere
+    and no knowledge of which board this is.
+*/
+#vulgā prōcēdūra syscall_machine_time_femtoseconds(-> Tempus;)
+{
+   timer_ready();
+   n64 ticks = rdtime();
+   n64 lo = ticks * timer_fs_multiply%;
+   n64 hi = ictus_mulhu(ticks, timer_fs_multiply%);
+   n64 s = timer_fs_shift%;
+
+   Tempus t;
+   // A shift of 64 is not zero, it is undefined, so a zero shift takes its own way out. It
+   // only happens for a timebase at or above 10^15 Hz, which timer_calibrate has refused.
+   sī s == 0 { t.lo = lo; t.hi = (s64)hi; #refer t; }
+   t.lo = (lo >> s) | (hi << (64 - s));
+   t.hi = (s64)(hi >> s);
+   #refer t;
+}
+
+
+
+// ---------------------------------------------------------------------------------------
+// Files.
+//
+// THE FILESYSTEM ABI, moved here from the boot shell, which used to be the only program that
+// spoke it. It is the same kind of thing as the syscall stubs below — a layout owned jointly
+// with the kernel's programs.lbc and file_systems.lbc — and the compiler needs it too, so a
+// second copy in a second program was the arrangement that would have rotted.
+//
+// Requests travel on a submission ring and answers come back on a completion ring, both
+// registered with the kernel. read_entire_file and write_entire_file at the bottom of this
+// section each stand a pair up for the duration of one call and take it down again, so a
+// caller needs to know none of this.
+
+
+/*  ONE FILE, MANY REQUESTS IN THE AIR, AND THE RINGS LIVE ON THE STACK. A call stands its own
+    pair up, uses it, and takes it down before it returns, which is what lets read_entire_file
+    have the signature it has: no init, no teardown, no state a caller has to remember to own.
+
+    THE DATA MOVES BY DMA STRAIGHT BETWEEN THE DEVICE AND THE CALLER'S MEMORY, as much of it
+    per request as the filesystem allows. max_read_blocks and max_write_blocks bound request
+    size, not allocation-unit size: the filesystem verifies contiguous extents and internally
+    splits at fragmentation or copy-on-write boundaries, returning one completion. The kernel
+    pins a buffer only if it is physically contiguous inside ONE run the process owns. Every
+    run boundary on this platform is 2 MiB aligned. A piece therefore runs to the advertised
+    request limit, the end of the file, or the next 2 MiB boundary in memory, whichever comes
+    first. Every cut lands on a block boundary because the buffer itself starts on one; no
+    knowledge of which arena the buffer came from is needed.
+
+    ENTIRE_FILE_BLOCKING_FS_RING_SLOTS pieces can be in the air at once. The ring is filled as far as it will go,
+    the kernel is kicked, the completions that have landed are reaped, and round again. The
+    kick IS syscall_queue_register with no arguments: the kernel consumes what is queued,
+    forwards it, delivers what the driver has finished, and gives the slice back, so the wait
+    costs scheduling rounds rather than spin. The kernel holds at most UQ_FLIGHT_MAX of one
+    process's requests at a time and the letter's own queue is shallower still; what does not
+    fit waits in the ring for the next kick. Pieces occupy disjoint file blocks and buffers,
+    so this blocking call needs only completion statuses, not their order. On the
+    first failure nothing more is submitted and everything in the air is waited for, because a
+    device may still be moving bytes through memory this call is about to give back.
+
+    EACH SLOT HAS ITS OWN User_Fs_Request. The kernel reads the request through the slot's
+    pointer at the moment it consumes the slot, which is some kick after the submit. A slot is
+    refilled only after its completion has been reaped, and the kernel consumes before it
+    completes, so a request indexed by slot is never overwritten while the kernel may still
+    read it.
+
+    The rings and the requests are LOCALS, which is legal because both actor stacks are memory
+    the kernel can translate and pin: the super's is in the globals region, which needs no pin
+    at all, and the sub's is one mapped run. Keeping them off the globals is what makes a
+    lane's call and the super's call independent - they are not concurrent today, the fleet
+    being one lane switched into synchronously, but nothing here would have to change if they
+    were. Some 30 KiB of frame, against stacks measured in mega pages.
+
+    Each ring is a header of four n32 - write, read, mask, pad - followed by its slots: 32-byte
+    request slots, n64 completion words. The mask the kernel latches must be a power of two
+    minus one and no more than 1023. The low four bits of a completion word are the
+    filesystem's status, 0 being success. The kernel reserves one CQ slot for every
+    admitted request, counting unread replies plus work in flight. A full CQ stops SQ
+    consumption rather than overwriting replies: callers must drain CQ while submitting.
+    No layout or client algorithm change is needed; the helpers below already reap before
+    reusing request slots. Release-publish CQ read only after consuming its words.
+
+    The path is handed to the kernel where the caller has it: the adapter copies it with a page
+    walk and judges the letter, the colon and the length itself, so a slice that is not a path
+    comes back as a refused request rather than needing a check here.
+*/
+/*
+    NO WAIT HERE IS BOUNDED, AND NONE IS ABANDONED. Every request handed to the kernel is waited
+    for until its completion lands, exactly as before: callers rewind their arenas after a nihil
+    answer, and a READ (or a resolve/draft answer written straight into the caller's stack) that
+    lands after the call has returned would write into memory already handed out again.
+
+    The one behavior change is a genuine infinite loop: when a piece of a read longer than the
+    ring failed, submission stopped but the loop still waited on `next < total`, which nothing
+    could advance any more. Now a failure stops submission, what is in flight is drained (still
+    unbounded), and the call answers nihil.
+
+    THE WATCH. A caller may pass an Entire_File_Watch it owns, in memory that outlives the
+    calling thread. Only the calling
+    thread writes it, with plain stores; another thread may read it at any time for a
+    diagnostic, so a field is at worst stale. `phase` is non-idle from before the ring is first
+    registered until after it is unregistered: a thread killed mid-call leaves it non-idle, which
+    is how an owner knows the kernel may still hold a ring or a request aimed at that thread's
+    memory, and must not reset or reuse that memory.
+*/
+
+prius ENTIRE_FILE_BLOCKING_FS_RING_SLOTS = 128;
+// Entire_File_Watch.phase: where the watched call is right now.
+#vulgā prius ENTIRE_FILE_PHASE_IDLE = 0;
+#vulgā prius ENTIRE_FILE_PHASE_REGISTER = 1;
+#vulgā prius ENTIRE_FILE_PHASE_RESOLVE = 2;
+#vulgā prius ENTIRE_FILE_PHASE_READ = 3;
+#vulgā prius ENTIRE_FILE_WATCH_PATH_BYTES = 120;
+
+/*  Optional company for read_entire_file_watched; all zero is ready. Clocks are the kernel's
+    (rdtime) ticks. `skip` is set by the owner, not the reader: that many leading path bytes
+    (a root the note's reader already knows) are left out of `path`.
+*/
+#vulgā plexus Entire_File_Watch {
+   n64 phase;            // ENTIRE_FILE_PHASE_*
+   n64 phase_at;         // tick the current phase began
+   n64 completed_at;     // tick the last completion was reaped (0: none yet)
+   n64 in_flight;        // requests the kernel holds for the current call
+   n64 calls;            // calls begun
+   n64 skip;             // owner-set: leading path bytes not recorded
+   n64 path_bytes;       // the current or last path's recorded length, before truncation
+   [ENTIRE_FILE_WATCH_PATH_BYTES]n8 path;   // its first ENTIRE_FILE_WATCH_PATH_BYTES bytes
+}
+
+// Whether memory the watched thread's reads could target may be reset or reused.
+#vulgā prōcēdūra entire_file_watch_idle(@Entire_File_Watch w; -> n64;)
+{ #refer w == 0 || w.phase% == ENTIRE_FILE_PHASE_IDLE; }
+
+prōcēdūra entire_file_watch_phase(@Entire_File_Watch w; n64 phase;)
+{
+   sī w == 0 { #refer; }
+   w.phase_at% = rdtime();
+   w.phase% = phase;
+}
+
+prōcēdūra entire_file_watch_begin(@Entire_File_Watch w; []n8 path;)
+{
+   sī w == 0 { #refer; }
+   n64 skip = w.skip%;
+   sī skip > path.m { skip = 0; }
+   n64 bytes = path.m - skip;
+   n64 shown = bytes;
+   sī shown > ENTIRE_FILE_WATCH_PATH_BYTES { shown = ENTIRE_FILE_WATCH_PATH_BYTES; }
+   w.path_bytes% = 0;
+   memoriam_duplicā<n8,>(w.path[0:shown], path[skip:shown],);
+   w.path_bytes% = bytes;
+   w.in_flight% = 0;
+   w.calls% += 1;
+   entire_file_watch_phase(w, ENTIRE_FILE_PHASE_REGISTER,);
+}
+
+prōcēdūra entire_file_watch_reaped(@Entire_File_Watch w; n64 in_flight;)
+{
+   sī w == 0 { #refer; }
+   w.completed_at% = rdtime();
+   w.in_flight% = in_flight;
+}
+
+/*  Each ring is a header of four n32 - write, read, mask, pad - followed by its slots: 32-byte
+    request slots, n64 completion words. The low four bits of a completion word are the
+    filesystem's status, 0 being success. (See serenum_platform.lbc above read_entire_file.)
+*/
+// Grant reclamation may return No_Space while the kernel FS lock is busy.
+// Resolve and draft acquisition are retryable only after an explicit failure;
+// never replay writes or publish. A successful acquisition is returned once.
+prōcēdūra entire_file_prepare([]n64 sq_mem; []n64 cq_mem; @User_Fs_Request request; n64 kind; -> n64;)
+{
+   adfirmā(kind == UQ_KIND_FS_RESOLVE || kind == UQ_KIND_FS_DRAFT || kind == UQ_KIND_FS_MKFILE,);
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)sq_mem.i;
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)cq_mem.i;
+   adfirmā(sq.read_index% == sq.write_index% && cq.read_index% == cq.write_index%,);
+   n64 deadline = rdtime() + syscall_get_timer_tick_rate() / 3;
+   dum n64 attempt = 0; attempt < 1024 {
+      n64 slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+      @Request_Ring_To_Kernel_Element e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+      e.sub_protocol% = UQ_SUB_FS; e.operation% = (n32)kind; e.request_ptr% = (@n8)request; e.return_tag% = 0; e.completion_ring% = cq;
+      ictus_fence_rw_w(); // RELEASE: prior completion reads, request and slot before publishing the cursor
+      sq.write_index% += 1;
+      serenum_queue_await(cq,);
+      ictus_fence_r_rw(); // ACQUIRE: the new CQ cursor before its completion word and answer
+      n64 status = cq_mem[2 + (n64)(cq.read_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1))]% & STATUS_MASK;
+      cq.read_index% += 1;
+      attempt += 1;
+      sī status != 13 || attempt == 1024 || rdtime() >= deadline { #refer status; }
+      // Let the FS lock holder progress without imposing a 20 ms latency floor.
+      thread_yield();
+   }
+   #refer 13;
+}
+
+prōcēdūra entire_file_register(@Request_Ring_To_Kernel sq; @Completion_Ring_From_Kernel cq; -> n64;)
+{
+   // A detached ring can retain a kernel slot until other FS work drains.
+   // Refused registration is atomic and also kicks that work; retry before
+   // submitting anything. Never mistake this transient pressure for ENOENT.
+   n64 deadline = rdtime() + syscall_get_timer_tick_rate() / 3;
+   dum n64 attempt = 0; attempt < 1024 {
+      sī syscall_queue_register(sq, cq,) { #refer 1; }
+      attempt += 1;
+      sī attempt == 1024 || rdtime() >= deadline { #refer 0; }
+      thread_yield();
+   }
+   #refer 0;
+}
+
+/*  Read a whole file: read_entire_file's contract (serenum_platform.lbc), with an optional
+    watch. w == 0 is read_entire_file exactly.
+*/
+#vulgā prōcēdūra read_entire_file_watched([]n8 path; @Entire_File_Watch w; -> []n8;)
+{
+   []n8 nihil;
+   []n64 sq_mem = scālā_adlocā<n64,>(2 + ENTIRE_FILE_BLOCKING_FS_RING_SLOTS * 4,);
+   []n64 cq_mem = scālā_adlocā<n64,>(2 + ENTIRE_FILE_BLOCKING_FS_RING_SLOTS,);
+   []User_Fs_Request reqs = scālā_adlocā<User_Fs_Request,>(ENTIRE_FILE_BLOCKING_FS_RING_SLOTS,);
+   @Fs_Resolve_Answer answer = scālā_adlocā<Fs_Resolve_Answer,>(1,).i;
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)sq_mem.i;
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)cq_mem.i;
+
+   // Non-idle before the first ring call: from here until the unregister below has returned,
+   // the kernel may hold this stack's ring.
+   entire_file_watch_begin(w, path,);
+   // Unregister first: these are stack addresses, and a previous call at the same depth may
+   // have left a registration behind if it died between standing up and taking down. Naming a
+   // vaddr the kernel has no record of is a no-op, so this costs one trap and forgives that.
+   syscall_queue_unregister(sq, cq,);
+   sq.write_index% = 0; sq.read_index% = 0; sq.mask% = ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1; sq._pad% = 0;
+   cq.write_index% = 0; cq.read_index% = 0; cq.mask% = ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1; cq._pad% = 0;
+   sī entire_file_register(sq, cq,) == 0 {
+      entire_file_watch_phase(w, ENTIRE_FILE_PHASE_IDLE,);
+      #refer nihil;
+   }
+   #prōlātā {
+      syscall_queue_unregister(sq, cq,);
+      entire_file_watch_phase(w, ENTIRE_FILE_PHASE_IDLE,);
+   }
+
+   entire_file_watch_phase(w, ENTIRE_FILE_PHASE_RESOLVE,);
+   reqs[0].resolve_path% = (n64)path.i;
+   reqs[0].resolve_path_len% = (n32)path.m;
+   reqs[0].resolve_memory% = (n64)(@n8)answer;
+   sī w { w.in_flight% = 1; }
+   n64 resolved = entire_file_prepare(sq_mem, cq_mem, reqs[0], UQ_KIND_FS_RESOLVE,);
+   entire_file_watch_reaped(w, 0,);
+   sī resolved { #refer nihil; }
+
+   n8 letter = path[0]%;
+   n64 token = answer.token%;
+   n64 size = answer.size_bytes%;
+   n64 block_bytes = (n64)answer.fs_block_bytes%;
+   n64 spc = (n64)answer.max_read_blocks%;   // a cluster, in blocks: no read may cross one
+   sī block_bytes == 0 || spc == 0 { #refer nihil; }
+
+   n64 total = (size + block_bytes - 1) / block_bytes;
+   n64 altitūdō = situlae_altitūdinem_servā(circum.situla_data%,);
+   []n8 out; n64 ok;
+   (out, ok,) = situlā_adlocāre_tentā_gradū_nōn_statūtam<n8,>(circum.situla_data%, total * block_bytes, SERENUM_PAGE_BYTES,);
+   sī ok == 0 { #refer nihil; }
+   out.m = size;
+
+   entire_file_watch_phase(w, ENTIRE_FILE_PHASE_READ,);
+   n64 next = 0;        // the file block the next piece starts at
+   n64 in_flight = 0;
+   n64 failed = 0;
+   // After a failure nothing more is submitted, so only what is still in flight keeps the loop
+   // going (and is waited for, however long); `next < total` alone would spin for ever.
+   dum (failed == 0 && next < total) || in_flight
+   {
+      dum failed == 0 && next < total && in_flight < ENTIRE_FILE_BLOCKING_FS_RING_SLOTS
+      {
+         @n8 at = out.i + (@n8)(next * block_bytes);
+         n64 want = spc - (next ? spc);
+         sī want > total - next { want = total - next; }
+         n64 to_edge = (SERENUM_PAGE_BYTES - (((n64)at) & (SERENUM_PAGE_BYTES - 1))) / block_bytes;
+         sī want > to_edge { want = to_edge; }
+
+         n64 slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+         @User_Fs_Request r = reqs[slot];
+         r.read_letter% = letter;
+         r.read_token% = token;
+         r.read_memory% = (n64)at;
+         r.read_file_block_index% = next;
+         r.read_block_count% = (n32)want;
+         @Request_Ring_To_Kernel_Element se = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+         se.sub_protocol% = UQ_SUB_FS; se.operation% = UQ_KIND_FS_READ; se.request_ptr% = (@n8)r; se.return_tag% = 0; se.completion_ring% = cq;
+         ictus_fence_rw_w(); // RELEASE: prior completion reads, request and slot before publishing the cursor
+         sq.write_index% += 1;
+         next += want;
+         in_flight += 1;
+      }
+      sī w { w.in_flight% = in_flight; }
+      serenum_queue_await(cq,);
+      n64 landed = 0;
+      dum cq.read_index% != cq.write_index%
+      {
+         ictus_fence_r_rw(); // ACQUIRE: the new CQ cursor before its completion word and read data
+         sī cq_mem[2 + (n64)(cq.read_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1))]% & STATUS_MASK { failed = 1; }
+         cq.read_index% += 1;
+         in_flight -= 1;
+         landed = 1;
+      }
+      sī landed { entire_file_watch_reaped(w, in_flight,); }
+   }
+   sī failed
+   {
+      situla_ad_altitūdinem_revertere(circum.situla_data%, altitūdō,);
+      #refer nihil;
+   }
+   #refer out;
+}
+
+prōcēdūra entire_file_watch_phase_name(n64 phase; -> []n8;)
+{
+   sī phase == ENTIRE_FILE_PHASE_IDLE { #refer "idle"; }
+   sī phase == ENTIRE_FILE_PHASE_REGISTER { #refer "register"; }
+   sī phase == ENTIRE_FILE_PHASE_RESOLVE { #refer "resolve"; }
+   sī phase == ENTIRE_FILE_PHASE_READ { #refer "read"; }
+   #refer "unknown";
+}
+
+// The recorded path for a diagnostic line, in CLEAR text like the path itself: '"' and '\' as
+// \" and \\, a newline as \n, a code with no character (past newline, 0x69) as \xHH, and
+// "..." if the path was longer than was recorded.
+#vulgā prōcēdūra entire_file_watch_path_text(@Entire_File_Watch w; -> []n8;)
+{
+   n64 bytes = w.path_bytes%;
+   n64 shown = bytes;
+   n64 cut = 0;
+   sī shown > ENTIRE_FILE_WATCH_PATH_BYTES { shown = ENTIRE_FILE_WATCH_PATH_BYTES; cut = 1; }
+   []n8 out = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, shown * 4 + 3,);
+   n64 at = 0;
+   []n8 hex = "0123456789abcdef";
+   n8 slash = '\\';
+   n8 quote = "\""[0]%;
+   n8 newline = '\n';
+   dum n64 i = 0; i < shown {
+      n8 c = w.path[i]%;
+      sī c == quote || c == slash { out[at]% = slash; out[at + 1]% = c; at += 2; }
+      aliter sī c == newline { out[at]% = slash; out[at + 1]% = 'n'; at += 2; }
+      aliter sī c > newline {
+         out[at]% = slash; out[at + 1]% = 'x'; out[at + 2]% = hex[(n64)(c >> 4)]%; out[at + 3]% = hex[(n64)(c & 15)]%;
+         at += 4;
+      } nisī { out[at]% = c; at += 1; }
+      i += 1;
+   }
+   sī cut { out[at]% = '.'; out[at + 1]% = '.'; out[at + 2]% = '.'; at += 3; }
+   out.m = at;
+   #refer out;
+}
+
+prōcēdūra entire_file_ms(n64 from; n64 now; n64 rate; -> n64;)
+{
+   sī rate == 0 || from == 0 || now <= from { #refer 0; }
+   #refer (now - from) * 1000 / rate;
+}
+
+/*  One diagnostic line on a thread whose file reads are watched: the kernel's answer about the
+    thread (tid, syscall_thread_query's result and report) and where its reads are, so a stuck
+    thread reads as "in FS wait for X since T" or "not in FS at all". The kernel's report has
+    the FAULT pc only; there is no live pc or hart in it.
+*/
+#vulgā prōcēdūra entire_file_watch_note(n64 tid; n64 queried; @Serenum_Thread_Report report;
+   @Entire_File_Watch w; n64 now; n64 rate; -> []n8;)
+{
+   []n8 thread = arena_print(
+      "compile thread tid {} (syscall_thread_query {}: known {} running {} stopped {} exit {} faulted {} cause {} fault pc 0x{})",
+      tid, queried, report.known%, report.running%, report.stopped%, report.exit_code%,
+      report.faulted%, report.cause%, format_int_hex(report.pc%,),);
+   sī w == 0 { #refer arena_print("{}: file reads not watched\n", format_clear(thread,),); }
+   []n8 last = "no completion yet";
+   sī w.completed_at% {
+      last = arena_print("last completion at tick {} ({} ms ago)", w.completed_at%,
+         entire_file_ms(w.completed_at%, now, rate,),);
+   }
+   sī w.phase% != ENTIRE_FILE_PHASE_IDLE {
+      #refer arena_print("{}: IN FS WAIT ({}) for {} ms since tick {}, path '{}', {} requests in flight, {}, {} reads begun\n",
+         format_clear(thread,), format_clear(entire_file_watch_phase_name(w.phase%,),),
+         entire_file_ms(w.phase_at%, now, rate,), w.phase_at%,
+         format_clear(entire_file_watch_path_text(w,),), w.in_flight%, format_clear(last,), w.calls%,);
+   }
+   sī w.calls% == 0 { #refer arena_print("{}: not in an FS wait, no file read begun\n", format_clear(thread,),); }
+   #refer arena_print("{}: not in an FS wait (idle since tick {}), last path '{}', {}, {} reads begun\n",
+      format_clear(thread,), w.phase_at%, format_clear(entire_file_watch_path_text(w,),),
+      format_clear(last,), w.calls%,);
+}
+
+/*  Read a whole file. Answers its bytes on the calling actor's data arena, or a null slice if
+    the path is not one, the file is not there, or a read fails.
+
+    A ZERO-LENGTH ANSWER IS NOT THE SAME AS A FAILURE: an empty file answers a slice with a
+    real pointer and no bytes, a failure answers one with a null pointer. Callers that only
+    care whether they got the file should test .i, not .m.
+
+    The destination starts on a block boundary and is a whole number of blocks long, since the
+    wire moves blocks and the last one lands whole: the bytes past the file's length are arena
+    slack the caller never sees. The arena height is taken before the destination is allocated
+    and put back on any failure, so a half-read file leaves nothing behind.
+*/
+/*  WAIT FOR A COMPLETION WITHOUT SPINNING. Answers once cq holds an unread word. The requests
+    must already be published in the SQ: a kernel that answers the SLP2 probe (syscall_thread_query)
+    runs a full queue-adapter pass when a CQ sleep starts, then retries backpressure and delivers
+    completions as needed. For entries published by THE SLEEPING THREAD before it enters this
+    call, the sleep IS the submission and no kick is needed. A different thread publishing to a
+    ring another thread already sleeps on must kick, or enter a CQ sleep itself; an existing sleep
+    is not its submission notification. The predicate is "write_index != the read index", re-read
+    by the kernel on every visit, so a completion posted before the sleep cannot be lost.
+
+    Kinds the sleep pass defers (BT, USB interrupt/reserve, stats, VF2L bulk) need a kick;
+    file kinds are not among them. Each sleep is bounded at 50 ms and a timeout kicks once, so
+    a kind it cannot drive still moves at a slow pace. A kernel without SLP2, or a refused
+    sleep, keeps the old kick loop.
+*/
+prius SERENUM_SLEEP_IO_PROBE = 0x534C_5032;
+variābilis n64 serenum_queue_sleep_mode;   // 0 not asked, 1 the CQ sleep drives the adapter, 2 kick
+#vulgā prōcēdūra serenum_queue_await(@Completion_Ring_From_Kernel cq;)
+{
+   sī serenum_queue_sleep_mode% == 0 {
+      serenum_queue_sleep_mode% = 2;
+      sī syscall_thread_query(0, (@Serenum_Thread_Report)SERENUM_SLEEP_IO_PROBE,) == SERENUM_SLEEP_IO_PROBE { serenum_queue_sleep_mode% = 1; }
+   }
+   n64 bound = syscall_get_timer_tick_rate() / 20;
+   dum cq.write_index% == cq.read_index% {
+      sī serenum_queue_sleep_mode% != 1 { syscall_queue_register(0, 0,); #prōcēde; }
+      [4]n64 predicate = n64.[ 0x01_04_01, (n64)(@n8)cq, (n64)cq.read_index%, 0, ];
+      n64 woke = syscall_sleep_until_any((n64)indice(predicate), 1, rdtime() + bound,);
+      sī woke == 0 || woke == 0xFFFF_FFFF_FFFF_FFFF { syscall_queue_register(0, 0,); }
+   }
+}
+
+#vulgā prōcēdūra read_entire_file([]n8 path; -> []n8;)
+{ #refer read_entire_file_watched(path, 0,); }
+
+/*  Serenum-only ring reader; no threads. Zero-initialize a caller-owned slot:
+       file_read_begin(slot, path,);       // copy path and submit resolve
+       ... independent work ...
+       file_read_poll(slot,);              // reap CQ, allocate, submit read batch
+       ... independent work ...
+       bytes = file_read_finish(slot,);   // block only here
+    Poll at useful work boundaries: the device progresses independently, but
+    resolve -> reads and successive batches are advanced by the caller. Begin
+    and poll never wait for IO; normal scheduler preemption still applies.
+
+    The slot and its first begin's data arena must live through finish. Buffers
+    grow on that arena and are reused; bytes are borrowed until the next begin.
+    Serialize calls on one slot. Even on failure finish drains every submitted
+    request before unregistering: an outstanding DMA must never outlive storage.
+*/
+prius FILE_READ_RING_SLOTS = 128;
+#vulgā plexus File_Read {
+   [2 + FILE_READ_RING_SLOTS * 4]n64 sq_memory;
+   [2 + FILE_READ_RING_SLOTS]n64 cq_memory;
+   [FILE_READ_RING_SLOTS]User_Fs_Request requests;
+   [FILE_READ_RING_SLOTS]n8 busy;
+   Fs_Resolve_Answer answer;
+   [1024]n8 path;
+   n64 path_length;
+   @SitulaMemoriae arena;
+   []n8 buffer;
+   []n8 bytes;
+   n64 started;
+   n64 finished;
+   n64 failed; n64 status; // first failing completion; zero for local allocation/geometry errors
+   n64 phase;                 // 1 register, 2 resolve, 3 read
+   n64 registered;
+   n64 in_flight;
+   n64 next_block;
+   n64 total_blocks;
+   n64 attempts;
+   n64 deadline;
+}
+
+prōcēdūra file_read_submit(@File_Read r; n64 slot; n64 kind;)
+{
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)r.sq_memory[0];
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)r.cq_memory[0];
+   n64 index = (n64)(sq.write_index% & (FILE_READ_RING_SLOTS - 1));
+   @Request_Ring_To_Kernel_Element e = (@Request_Ring_To_Kernel_Element)r.sq_memory[2 + index * 4];
+   e.sub_protocol% = UQ_SUB_FS; e.operation% = (n32)kind; e.request_ptr% = (@n8)r.requests[slot];
+   e.return_tag% = slot; e.completion_ring% = cq;
+   r.busy[slot]% = 1; r.in_flight% += 1;
+   ictus_fence_rw_w(); sq.write_index% += 1;
+}
+
+#vulgā prōcēdūra file_read_poll(@File_Read r; -> n64;)
+{
+   sī r.started% == 0 || r.finished% { #refer 1; }
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)r.sq_memory[0];
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)r.cq_memory[0];
+   sī r.phase% == 1 {
+      r.attempts% += 1;
+      sī syscall_queue_poll(sq, cq,) {
+         r.registered% = 1; r.phase% = 2; r.attempts% = 0;
+      } nisī {
+         sī r.attempts% < 1024 && rdtime() < r.deadline% { #refer 0; }
+         r.failed% = 1;
+      }
+   } aliter sī r.registered% { syscall_queue_poll(0, 0,); }
+   n32 submitted = sq.write_index%;
+   n32 end = cq.write_index%; ictus_fence_r_rw();
+   dum cq.read_index% != end {
+      n64 word = r.cq_memory[2 + (n64)(cq.read_index% & (FILE_READ_RING_SLOTS - 1))]%;
+      n64 slot = completion_tag(word,); n64 status = completion_status(word,);
+      adfirmā(slot < FILE_READ_RING_SLOTS && r.busy[slot]% && r.in_flight%,);
+      r.busy[slot]% = 0; r.in_flight% -= 1;
+      ictus_fence_rw_w(); cq.read_index% += 1;
+      sī r.phase% == 2 {
+         sī status == 13 && r.attempts% < 1024 && rdtime() < r.deadline% { #prōcēde; }
+         sī status { r.failed% = 1; r.status% = status; #prōcēde; }
+         n64 block = (n64)r.answer.fs_block_bytes%; n64 size = r.answer.size_bytes%;
+         sī block == 0 || block > SERENUM_PAGE_BYTES || (block & (block - 1))
+            || r.answer.max_read_blocks% == 0 || size > 0xFFFF_FFFF_FFFF_FFFF - block {
+            r.failed% = 1; #prōcēde;
+         }
+         r.total_blocks% = (size + block - 1) / block;
+         n64 capacity = r.total_blocks% * block; sī capacity == 0 { capacity = block; }
+         // A page-aligned slot lets each full DMA request use a whole physical
+         // page. Block-only alignment can split every 64 KiB into two requests.
+         sī r.buffer%.m < capacity || ((n64)r.buffer%.i & (SERENUM_PAGE_BYTES - 1)) {
+            n64 grown = r.buffer%.m * 2; sī grown > capacity && grown <= 0x7FFF_FFFF_FFFF_FFFF { capacity = grown; }
+            []n8 allocation; n64 ok;
+            (allocation, ok,) = situlā_adlocāre_tentā_gradū_nōn_statūtam<n8,>(r.arena%, capacity, SERENUM_PAGE_BYTES,);
+            sī ok == 0 { r.failed% = 1; #prōcēde; }
+            r.buffer% = allocation;
+         }
+         r.bytes% = r.buffer%; r.bytes.m% = size; r.phase% = 3;
+      } nisī { sī status && r.failed% == 0 { r.failed% = 1; r.status% = status; } }
+   }
+   sī r.failed% == 0 {
+      sī r.phase% == 2 && r.in_flight% == 0 {
+         r.requests[0].resolve_path% = (n64)r.path[0];
+         r.requests[0].resolve_path_len% = (n32)r.path_length%;
+         r.requests[0].resolve_memory% = (n64)r.answer;
+         r.attempts% += 1;
+         file_read_submit(r, 0, UQ_KIND_FS_RESOLVE,);
+      }
+      sī r.phase% == 3 {
+         n64 block = (n64)r.answer.fs_block_bytes%; n64 cluster = (n64)r.answer.max_read_blocks%;
+         dum n64 slot = 0; slot < FILE_READ_RING_SLOTS && r.next_block% < r.total_blocks% {
+            // Completion order need not match submission order. A request record
+            // is reusable only when its OWN tag has completed, not after any CQE.
+            sī r.busy[slot]% == 0 {
+               @n8 at = r.buffer%.i + (@n8)(r.next_block% * block);
+               n64 want = cluster - (r.next_block% ? cluster);
+               sī want > r.total_blocks% - r.next_block% { want = r.total_blocks% - r.next_block%; }
+               n64 edge = (SERENUM_PAGE_BYTES - ((n64)at & (SERENUM_PAGE_BYTES - 1))) / block;
+               sī want > edge { want = edge; }
+               @User_Fs_Request q = r.requests[slot];
+               q.read_letter% = r.path[0]%; q.read_token% = r.answer.token%; q.read_memory% = (n64)at;
+               q.read_file_block_index% = r.next_block%; q.read_block_count% = (n32)want;
+               file_read_submit(r, slot, UQ_KIND_FS_READ,); r.next_block% += want;
+            }
+            slot += 1;
+         }
+      }
+   }
+   sī r.in_flight% == 0 && (r.failed% || (r.phase% == 3 && r.next_block% == r.total_blocks%)) {
+      sī r.registered% { syscall_queue_unregister(sq, cq,); r.registered% = 0; }
+      sī r.failed% { r.bytes% = []n8.{}; }
+      r.finished% = 1; #refer 1;
+   }
+   // The first kick already advances older work. Kick again only for requests
+   // published while reaping this batch; otherwise this is a duplicate syscall.
+   sī sq.write_index% != submitted { syscall_queue_poll(0, 0,); }
+   #refer 0;
+}
+
+#vulgā prōcēdūra file_read_begin(@File_Read r; []n8 path; -> n64;)
+{
+   sī path.m == 0 || path.m > 1024 || (r.started% && r.finished% == 0) { #refer 0; }
+   memoriam_duplicā(r.path[0:path.m], path,); r.path_length% = path.m;
+   sī r.arena% == 0 { r.arena% = circum.situla_data%; }
+   r.bytes% = []n8.{}; r.started% = 1; r.finished% = 0; r.failed% = 0; r.status% = 0;
+   r.phase% = 1; r.registered% = 0; r.in_flight% = 0; r.next_block% = 0; r.total_blocks% = 0; r.attempts% = 0;
+   r.deadline% = rdtime() + syscall_get_timer_tick_rate() / 3;
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)r.sq_memory[0];
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)r.cq_memory[0];
+   sq.write_index% = 0; sq.read_index% = 0; sq.mask% = FILE_READ_RING_SLOTS - 1; sq._pad% = 0;
+   cq.write_index% = 0; cq.read_index% = 0; cq.mask% = FILE_READ_RING_SLOTS - 1; cq._pad% = 0;
+   file_read_poll(r,);
+   #refer r.failed% == 0;
+}
+
+#vulgā prōcēdūra file_read_finish(@File_Read r; -> []n8;)
+{
+   dum file_read_poll(r,) == 0 {
+      // In flight: sleep until a completion lands. Registration retries have nothing to watch.
+      sī r.registered% && r.in_flight% { serenum_queue_await((@Completion_Ring_From_Kernel)r.cq_memory[0],); }
+      nisī { thread_yield(); }
+   }
+   #refer r.bytes%;
+}
+
+/*  A group owns one SQ/CQ pair for its whole lifetime. Individual file records
+    and their returned bytes stay on the supplied arena until the group is closed.
+    Notify at discovery, poll at CPU work boundaries, await only at consumption.
+    Close stops submission and drains DMA before the caller may reset the arena.
+    This is a userspace operation lifetime, not a kernel file cache. */
+#vulgā plexus File_Read_Item {
+   @File_Read_Item next;
+   @File_Read_Item active_next;
+   []n8 path;
+   []n8 bytes;
+   Fs_Resolve_Answer answer;
+   n64 phase; // 0 needs resolve, 1 resolving, 2 reading, 3 complete
+   n64 failed; n64 status;
+   n64 attempts; n64 deadline;
+   n64 next_block; n64 total_blocks; n64 in_flight;
+}
+#vulgā plexus File_Read_Group {
+   [2 + FILE_READ_RING_SLOTS * 4]n64 sq_memory;
+   [2 + FILE_READ_RING_SLOTS]n64 cq_memory;
+   [FILE_READ_RING_SLOTS]User_Fs_Request requests;
+   [FILE_READ_RING_SLOTS]@File_Read_Item owners;
+   @File_Read_Item files;
+   @File_Read_Item active;
+   @SitulaMemoriae arena;
+   n64 started; n64 registered; n64 failed; n64 closing;
+   n64 attempts; n64 deadline; n64 in_flight;
+}
+
+prōcēdūra file_group_submit(@File_Read_Group g; @File_Read_Item f; n64 slot; n64 kind;)
+{
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)g.sq_memory[0];
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)g.cq_memory[0];
+   n64 at = (n64)(sq.write_index% & (FILE_READ_RING_SLOTS - 1));
+   @Request_Ring_To_Kernel_Element e = (@Request_Ring_To_Kernel_Element)g.sq_memory[2 + at * 4];
+   e.sub_protocol% = UQ_SUB_FS; e.operation% = (n32)kind; e.request_ptr% = (@n8)g.requests[slot];
+   e.return_tag% = slot; e.completion_ring% = cq;
+   g.owners[slot]% = f; f.in_flight% += 1; g.in_flight% += 1;
+   ictus_fence_rw_w(); sq.write_index% += 1;
+}
+
+#vulgā prōcēdūra file_group_poll(@File_Read_Group g;)
+{
+   sī g.started% == 0 || g.active% == 0 { #refer; }
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)g.sq_memory[0];
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)g.cq_memory[0];
+   sī g.registered% == 0 && g.failed% == 0 && g.closing% == 0 {
+      g.attempts% += 1;
+      sī syscall_queue_poll(sq, cq,) { g.registered% = 1; }
+      nisī {
+         sī g.attempts% < 1024 && rdtime() < g.deadline% { #refer; }
+         g.failed% = 1;
+      }
+   } aliter sī g.in_flight% { syscall_queue_poll(0, 0,); }
+   n32 submitted = sq.write_index%;
+   n32 end = cq.write_index%; ictus_fence_r_rw();
+   dum cq.read_index% != end {
+      n64 word = g.cq_memory[2 + (n64)(cq.read_index% & (FILE_READ_RING_SLOTS - 1))]%;
+      n64 slot = completion_tag(word,); n64 status = completion_status(word,);
+      adfirmā(slot < FILE_READ_RING_SLOTS && g.owners[slot]% != 0,);
+      @File_Read_Item f = g.owners[slot]%;
+      g.owners[slot]% = 0; g.in_flight% -= 1; f.in_flight% -= 1;
+      ictus_fence_rw_w(); cq.read_index% += 1;
+      sī f.phase% == 1 {
+         sī status == 13 && f.attempts% < 1024 && rdtime() < f.deadline% {
+            f.phase% = 0; #prōcēde;
+         }
+         sī status { f.failed% = 1; f.status% = status; #prōcēde; }
+         n64 block = (n64)f.answer.fs_block_bytes%; n64 size = f.answer.size_bytes%;
+         sī block == 0 || block > SERENUM_PAGE_BYTES || (block & (block - 1))
+            || f.answer.max_read_blocks% == 0 || size > 0xFFFF_FFFF_FFFF_FFFF - block {
+            f.failed% = 1; #prōcēde;
+         }
+         f.total_blocks% = (size + block - 1) / block;
+         sī g.closing% { f.failed% = 1; #prōcēde; }
+         n64 capacity = f.total_blocks% * block; sī capacity == 0 { capacity = block; }
+         n64 ok; []n8 bytes;
+         (bytes, ok,) = situlā_adlocāre_tentā_gradū_nōn_statūtam<n8,>(g.arena%, capacity, SERENUM_PAGE_BYTES,);
+         sī ok == 0 { f.failed% = 1; #prōcēde; }
+         f.bytes% = bytes; f.bytes.m% = size; f.phase% = 2;
+      } aliter sī status && f.failed% == 0 { f.failed% = 1; f.status% = status; }
+   }
+
+   // Each live file gets one request per pass. Request storage is recycled only
+   // by its own completion tag, even when the kernel completes out of order.
+   n64 slot = 0; n64 progress = 1;
+   dum progress && slot < FILE_READ_RING_SLOTS {
+      progress = 0;
+      @@File_Read_Item link = g.active;
+      dum link% != 0 {
+         @File_Read_Item f = link%;
+         sī g.failed% || g.closing% { f.failed% = 1; }
+         sī f.in_flight% == 0 && (f.failed% || (f.phase% == 2 && f.next_block% == f.total_blocks%)) {
+            sī f.failed% { f.bytes% = []n8.{}; }
+            f.phase% = 3; link% = f.active_next%; f.active_next% = 0; #prōcēde;
+         }
+         sī f.failed% == 0 && (f.phase% == 0 || (f.phase% == 2 && f.next_block% < f.total_blocks%)) {
+            dum slot < FILE_READ_RING_SLOTS && g.owners[slot]% != 0 { slot += 1; }
+            sī slot < FILE_READ_RING_SLOTS {
+               @User_Fs_Request q = g.requests[slot];
+               sī f.phase% == 0 {
+                  q.resolve_path% = (n64)f.path.i%; q.resolve_path_len% = (n32)f.path.m%;
+                  q.resolve_memory% = (n64)f.answer;
+                  sī f.attempts% == 0 { f.deadline% = rdtime() + syscall_get_timer_tick_rate() / 3; }
+                  f.attempts% += 1; f.phase% = 1;
+                  file_group_submit(g, f, slot, UQ_KIND_FS_RESOLVE,);
+               } nisī {
+                  n64 block = (n64)f.answer.fs_block_bytes%; n64 cluster = (n64)f.answer.max_read_blocks%;
+                  @n8 at = f.bytes.i% + (@n8)(f.next_block% * block);
+                  n64 want = cluster - (f.next_block% ? cluster);
+                  sī want > f.total_blocks% - f.next_block% { want = f.total_blocks% - f.next_block%; }
+                  n64 edge = (SERENUM_PAGE_BYTES - ((n64)at & (SERENUM_PAGE_BYTES - 1))) / block;
+                  sī want > edge { want = edge; }
+                  q.read_letter% = f.path%[0]%; q.read_token% = f.answer.token%; q.read_memory% = (n64)at;
+                  q.read_file_block_index% = f.next_block%; q.read_block_count% = (n32)want;
+                  file_group_submit(g, f, slot, UQ_KIND_FS_READ,); f.next_block% += want;
+               }
+               slot += 1; progress = 1;
+            }
+         }
+         link = f.active_next;
+      }
+   }
+   sī sq.write_index% != submitted { syscall_queue_poll(0, 0,); }
+}
+
+#vulgā prōcēdūra file_group_need(@File_Read_Group g; []n8 path; -> @File_Read_Item;)
+{
+   sī g.closing% || path.m == 0 || path.m > 1024 { #refer 0; }
+   @File_Read_Item f = g.files%;
+   dum f != 0 {
+      sī memoriane_eadem(f.path%, path,) { file_group_poll(g,); #refer f; }
+      f = f.next%;
+   }
+   adfirmā(g.arena% != 0,);
+   /* The kernel writes the resolve answer into this item, so the item must lie in one
+      mapped run: kernel_span_step. On the plain 8-byte step about one source tree in 300
+      to 600 put an item's answer across a chunk edge; the kernel then refused that file's
+      resolve on every build until some file changed size. */
+   f = situlā_adlocā_gradū<File_Read_Item,>(g.arena%, 1, kernel_span_step(quot_octētī(File_Read_Item),),).i;
+   f.path% = situlā_adlocā<n8,>(g.arena%, path.m,); memoriam_duplicā(f.path%, path,);
+   f.next% = g.files%; g.files% = f;
+   f.active_next% = g.active%; g.active% = f;
+   sī g.started% == 0 {
+      @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)g.sq_memory[0];
+      @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)g.cq_memory[0];
+      sq.mask% = FILE_READ_RING_SLOTS - 1; cq.mask% = FILE_READ_RING_SLOTS - 1;
+      g.started% = 1; g.deadline% = rdtime() + syscall_get_timer_tick_rate() / 3;
+   }
+   file_group_poll(g,);
+   #refer f;
+}
+
+// Sleep until one of the group's completions lands; with nothing in flight there is nothing
+// to watch (registration retries, resolve retries queued for the next poll), so yield.
+prōcēdūra file_group_wait(@File_Read_Group g;)
+{
+   sī g.registered% && g.in_flight% { serenum_queue_await((@Completion_Ring_From_Kernel)g.cq_memory[0],); }
+   nisī { thread_yield(); }
+}
+
+#vulgā prōcēdūra file_group_get(@File_Read_Group g; []n8 path; -> []n8;)
+{
+   @File_Read_Item f = file_group_need(g, path,);
+   sī f == 0 { #refer []n8.{}; }
+   dum f.phase% != 3 {
+      file_group_poll(g,);
+      sī f.phase% != 3 { file_group_wait(g,); }
+   }
+   #refer f.bytes%;
+}
+
+#vulgā prōcēdūra file_group_close(@File_Read_Group g;)
+{
+   g.closing% = 1;
+   dum g.active% != 0 {
+      file_group_poll(g,);
+      sī g.active% != 0 { file_group_wait(g,); }
+   }
+   sī g.registered% {
+      syscall_queue_unregister((@Request_Ring_To_Kernel)g.sq_memory[0], (@Completion_Ring_From_Kernel)g.cq_memory[0],);
+      g.registered% = 0;
+   }
+}
+
+/*  Write a whole file, creating it if it is not there. Answers whether it landed.
+
+    The draft protocol, which is the filesystem's and not this file's: resolve the path and
+    take a draft of what is there, or mkfile a phantom if it is not; set the length; write the
+    blocks; publish. Nothing is visible under the name until the publish, so a failure anywhere
+    before it leaves the old contents - or no file at all - rather than a truncated one.
+
+    THE SOURCE IS READ IN PLACE when it starts on a block boundary, which is the shape anything
+    built for a device already has. One that does not is copied once to an aligned run of the
+    arena, because that alignment is what the containment argument in the header needs and
+    there is no other way to get it. The tail is the one piece that always goes through a copy:
+    the wire moves whole blocks and the caller's slice ends mid-block, so its last bytes are
+    laid in a block of their own with zeros after them - the length is already set, so the
+    zeros are never read back, but they are zeros rather than whatever the arena held. The
+    kernel translates a DMA source with the same rights as a destination, so the source must be
+    writable memory: the arena or the globals, not the program's image.
+
+    Whatever this call borrows from the arena goes back when it returns; the file is on the
+    card, not in memory. The copies ask for their room and a refusal answers STAGE_MEMORY
+    with the draft given back: a file as large as free memory must not stop the desktop.
+*/
+#vulgā prius FILE_WRITE_STAGE_NONE = 0;
+#vulgā prius FILE_WRITE_STAGE_REGISTER = 1;
+#vulgā prius FILE_WRITE_STAGE_RESOLVE = 2;
+#vulgā prius FILE_WRITE_STAGE_GUARD = 3;
+#vulgā prius FILE_WRITE_STAGE_DRAFT = 4;
+#vulgā prius FILE_WRITE_STAGE_GEOMETRY = 5;
+#vulgā prius FILE_WRITE_STAGE_SET_LENGTH = 6;
+#vulgā prius FILE_WRITE_STAGE_WRITE = 7;
+#vulgā prius FILE_WRITE_STAGE_PUBLISH = 8;
+#vulgā prius FILE_WRITE_STAGE_MEMORY = 9;
+
+prōcēdūra write_entire_file_impl([]n8 path; []n8 contents; n1 guarded; n64 expected_token; -> n1; n64; n64;)
+{
+   []n64 sq_mem = scālā_adlocā<n64,>(2 + ENTIRE_FILE_BLOCKING_FS_RING_SLOTS * 4,);
+   []n64 cq_mem = scālā_adlocā<n64,>(2 + ENTIRE_FILE_BLOCKING_FS_RING_SLOTS,);
+   []User_Fs_Request reqs = scālā_adlocā<User_Fs_Request,>(ENTIRE_FILE_BLOCKING_FS_RING_SLOTS,);
+   @Fs_Resolve_Answer answer = scālā_adlocā<Fs_Resolve_Answer,>(1,).i;
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)sq_mem.i;
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)cq_mem.i;
+
+   syscall_queue_unregister(sq, cq,);
+   sq.write_index% = 0; sq.read_index% = 0; sq.mask% = ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1; sq._pad% = 0;
+   cq.write_index% = 0; cq.read_index% = 0; cq.mask% = ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1; cq._pad% = 0;
+   sī entire_file_register(sq, cq,) == 0 { #refer (0, FILE_WRITE_STAGE_REGISTER, 0,); }
+   #prōlātā { syscall_queue_unregister(sq, cq,); }
+   n64 altitūdō = situlae_altitūdinem_servā(circum.situla_data%,);
+   #prōlātā { situla_ad_altitūdinem_revertere(circum.situla_data%, altitūdō,); }
+
+   /*  The four requests that stand alone - resolve, draft or mkfile, set_length, publish -
+       each go into the next slot with nothing else in the air, so the slot is the write index
+       and the answer is at the read index, and each is the same five lines.
+
+       A restricted process may lose the kernel's filesystem identity lock on a busy multicore
+       machine. That retryable admission refusal is currently reported as No_Space (13). Bound
+       retries here so transient contention cannot turn an atomic write into a false failure,
+       while real allocation exhaustion still returns.
+   */
+   n64 slot = 0;
+   @Request_Ring_To_Kernel_Element e = (@Request_Ring_To_Kernel_Element)sq_mem[2];
+   @User_Fs_Request r = reqs[0];
+   r.resolve_path% = (n64)path.i;
+   r.resolve_path_len% = (n32)path.m;
+   r.resolve_memory% = (n64)(@n8)answer;
+   n64 status = entire_file_prepare(sq_mem, cq_mem, r, UQ_KIND_FS_RESOLVE,);
+   sī guarded {
+      sī expected_token == 0 {
+         sī status != 8 {
+            sī status { #refer (0, FILE_WRITE_STAGE_RESOLVE, status,); }
+            #refer (0, FILE_WRITE_STAGE_GUARD, 0,);
+         }
+      } nisī {
+         sī status { #refer (0, FILE_WRITE_STAGE_RESOLVE, status,); }
+         sī answer.token% != expected_token { #refer (0, FILE_WRITE_STAGE_GUARD, 0,); }
+      }
+   }
+
+   n8 letter = path[0]%;
+   slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+   e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+   r = reqs[slot];
+   sī status == 0
+   {
+      r.draft_letter% = letter;
+      r.draft_token% = answer.token%;
+      r.draft_memory% = (n64)(@n8)answer;
+      e.sub_protocol% = UQ_SUB_FS; e.operation% = UQ_KIND_FS_DRAFT;
+   }
+   aliter sī status == 8   // Not_Found: a phantom, which the publish makes real
+   {
+      r.mkfile_path% = (n64)path.i;
+      r.mkfile_path_len% = (n32)path.m;
+      r.mkfile_memory% = (n64)(@n8)answer;
+      e.sub_protocol% = UQ_SUB_FS; e.operation% = UQ_KIND_FS_MKFILE;
+   }
+   nisī { #refer (0, FILE_WRITE_STAGE_RESOLVE, status,); }
+   n64 draft_status = entire_file_prepare(sq_mem, cq_mem, r, (n64)e.operation%,);
+   sī draft_status { #refer (0, FILE_WRITE_STAGE_DRAFT, draft_status,); }
+
+   n64 token = answer.token%;
+   n64 block_bytes = (n64)answer.fs_block_bytes%;
+   n64 spc = (n64)answer.max_write_blocks%;
+   sī block_bytes == 0 || spc == 0 { #refer (0, FILE_WRITE_STAGE_GEOMETRY, 0,); }
+
+   // Drop shared cluster references before a whole overwrite: growing from zero
+   // allocates private clusters instead of copying old data on the first write.
+   // This RAM-only shrink retains the draft's source revision guard at publish.
+   n64 length_pass = 1;
+   sī status == 0 { length_pass = 0; } // New phantoms already have an empty table.
+   dum length_pass < 2 {
+      slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+      e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+      r = reqs[slot];
+      r.set_length_letter% = letter;
+      r.set_length_token% = token;
+      r.set_length_size_bytes% = contents.m;
+      sī length_pass == 0 { r.set_length_size_bytes% = 0; }
+      e.sub_protocol% = UQ_SUB_FS; e.operation% = UQ_KIND_FS_SET_LENGTH; e.request_ptr% = (@n8)r; e.return_tag% = 0; e.completion_ring% = cq;
+      ictus_fence_rw_w(); // RELEASE: request and slot visible before any hart can see the cursor
+      sq.write_index% += 1;
+      serenum_queue_await(cq,);
+      ictus_fence_r_rw(); // ACQUIRE: the new CQ cursor before its completion word
+      n64 length_status = cq_mem[2 + slot]% & STATUS_MASK;
+      cq.read_index% += 1;
+      /*  GIVE THE DRAFT BACK BEFORE LEAVING. A draft otherwise lives until this
+          program's ring dies, and a volume has four slots: a program that fails
+          four whole-file writes and keeps running has taken every one of them,
+          and nothing on the machine can draft again. Both bail-outs below do
+          this; it is eleven lines twice rather than a procedure, which is the
+          house rule for a block with two call sites.
+      */
+      sī length_status {
+         slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+         e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+         r = reqs[slot];
+         r.abandon_letter% = letter;
+         r.abandon_token% = token;
+         e.sub_protocol% = UQ_SUB_FS; e.operation% = UQ_KIND_FS_ABANDON; e.request_ptr% = (@n8)r; e.return_tag% = 0; e.completion_ring% = cq;
+         ictus_fence_rw_w(); // RELEASE: request and slot visible before any hart can see the cursor
+         sq.write_index% += 1;
+         serenum_queue_await(cq,);
+         ictus_fence_r_rw(); // ACQUIRE: the completion before the request and its buffers are reused
+         cq.read_index% += 1;
+         #refer (0, FILE_WRITE_STAGE_SET_LENGTH, length_status,);
+      }
+      length_pass += 1;
+   }
+
+   n64 whole = contents.m / block_bytes;        // the blocks that go from the source as it is
+   n64 tail = contents.m - whole * block_bytes;
+   // The copies ask; a refusal sends nothing and leaves through the abandon below.
+   n64 room = 1;
+   []n8 src = contents;
+   sī whole && (((n64)contents.i) ? block_bytes)
+   {
+      (src, room,) = situlā_adlocāre_tentā_gradū_nōn_statūtam<n8,>(circum.situla_data%, whole * block_bytes, block_bytes,);
+      sī room { memoriam_duplicā(src, contents[0:whole * block_bytes],); }
+   }
+   []n8 last;
+   sī tail && room
+   {
+      (last, room,) = situlā_adlocāre_tentā_gradū_nōn_statūtam<n8,>(circum.situla_data%, block_bytes, block_bytes,);
+      sī room
+      {
+         memoriam_duplicā(last[0:tail], contents[whole * block_bytes : tail],);
+         memoriam_statue(last[tail : block_bytes - tail], 0,);
+      }
+   }
+   n64 total = whole;
+   sī tail { total += 1; }
+
+   n64 next = 0;
+   n64 in_flight = 0;
+   n64 failed = 0;
+   n64 failed_stage = FILE_WRITE_STAGE_WRITE;
+   sī room == 0 { failed = 1; failed_stage = FILE_WRITE_STAGE_MEMORY; } // status 1 says no more than the stage
+   dum (failed == 0 && next < total) || in_flight
+   {
+      dum failed == 0 && next < total && in_flight < ENTIRE_FILE_BLOCKING_FS_RING_SLOTS
+      {
+         @n8 at = last.i;
+         n64 want = 1;
+         sī next < whole
+         {
+            at = src.i + (@n8)(next * block_bytes);
+            want = spc - (next ? spc);
+            sī want > whole - next { want = whole - next; }
+            n64 to_edge = (SERENUM_PAGE_BYTES - (((n64)at) & (SERENUM_PAGE_BYTES - 1))) / block_bytes;
+            sī want > to_edge { want = to_edge; }
+         }
+
+         slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+         r = reqs[slot];
+         r.write_letter% = letter;
+         r.write_token% = token;
+         r.write_memory% = (n64)at;
+         r.write_file_block_index% = next;
+         r.write_block_count% = (n32)want;
+         e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+         e.sub_protocol% = UQ_SUB_FS; e.operation% = UQ_KIND_FS_WRITE; e.request_ptr% = (@n8)r; e.return_tag% = 0; e.completion_ring% = cq;
+         ictus_fence_rw_w(); // RELEASE: request and slot visible before any hart can see the cursor
+         sq.write_index% += 1;
+         next += want;
+         in_flight += 1;
+      }
+      serenum_queue_await(cq,);
+      dum cq.read_index% != cq.write_index%
+      {
+         ictus_fence_r_rw(); // ACQUIRE: each newly observed CQ cursor before its completion word
+         n64 write_status = cq_mem[2 + (n64)(cq.read_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1))]% & STATUS_MASK;
+         sī write_status && failed == 0 { failed = write_status; }
+         cq.read_index% += 1;
+         in_flight -= 1;
+      }
+   }
+   sī failed {
+      slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+      e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+      r = reqs[slot];
+      r.abandon_letter% = letter;
+      r.abandon_token% = token;
+      e.sub_protocol% = UQ_SUB_FS; e.operation% = UQ_KIND_FS_ABANDON; e.request_ptr% = (@n8)r; e.return_tag% = 0; e.completion_ring% = cq;
+      ictus_fence_rw_w(); // RELEASE: request and slot visible before any hart can see the cursor
+      sq.write_index% += 1;
+      serenum_queue_await(cq,);
+      ictus_fence_r_rw(); // ACQUIRE: the completion before the request and its buffers are reused
+      cq.read_index% += 1;
+      #refer (0, failed_stage, failed,);
+   }
+
+   slot = (n64)(sq.write_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1));
+   e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+   r = reqs[slot];
+   r.publish_letter% = letter;
+   r.publish_token% = token;
+   e.sub_protocol% = UQ_SUB_FS; e.operation% = UQ_KIND_FS_PUBLISH; e.request_ptr% = (@n8)r; e.return_tag% = 0; e.completion_ring% = cq;
+   ictus_fence_rw_w(); // RELEASE: request and slot visible before any hart can see the cursor
+   sq.write_index% += 1;
+   serenum_queue_await(cq,);
+   ictus_fence_r_rw(); // ACQUIRE: the new CQ cursor before its completion word
+   n64 done = cq_mem[2 + (n64)(cq.read_index% & (ENTIRE_FILE_BLOCKING_FS_RING_SLOTS - 1))]% & STATUS_MASK;
+   cq.read_index% += 1;
+   sī done { #refer (0, FILE_WRITE_STAGE_PUBLISH, done,); }
+   #refer (1, FILE_WRITE_STAGE_NONE, 0,);
+}
+
+#vulgā prōcēdūra write_entire_file([]n8 path; []n8 contents; -> n1;)
+{
+   n1 ok; n64 stage; n64 status;
+   (ok, stage, status,) = write_entire_file_impl(path, contents, 0, 0,);
+   #refer ok;
+}
+
+/*  A zero expected token requires absence; a nonzero one must match this exact
+    published version. For kernel-mediated writes, publish checks the draft's
+    original revision or rejects a competing create. This is not protection
+    against out-of-band changes to the volume's metadata.
+*/
+#vulgā prōcēdūra write_entire_file_guarded_diagnostic([]n8 path; []n8 contents; n64 expected_token; -> n1; n64; n64;)
+{
+   n1 ok; n64 stage; n64 status;
+   (ok, stage, status,) = write_entire_file_impl(path, contents, 1, expected_token,);
+   #refer (ok, stage, status,);
+}
+
+#vulgā prōcēdūra write_entire_file_guarded([]n8 path; []n8 contents; n64 expected_token; -> n1;)
+{
+   n1 ok; n64 stage; n64 status;
+   (ok, stage, status,) = write_entire_file_guarded_diagnostic(path, contents, expected_token,);
+   #refer ok;
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Traps: what a fault does to a program that asked to hear about it.
+
+/*  THE CONTRACT IS THE ONE EVERY PLATFORM KEEPS. A Circumstantia may name a handler
+    (prōcēdūra_defectuī) and a trap Circumstantia (defectū_circumstantia) with a stack of its
+    own; a fault in an actor that has both runs the handler on that stack, under that
+    Circumstantia, with (frame, cause, epc, tval, tval2). On unix the platform's signal
+    entry does the switch; here the kernel does it (thread_trap_dispatch): it copies the
+    faulting registers to the base of the trap stack as a diagnostic User_Trap_Frame and
+    enters the registered five-argument handler directly, with ra=0. A Serenum handler
+    must finish through syscall 14, not an ordinary procedure return. syscall_trap_resume
+    restores the TRUSTED kernel original, not edits to the diagnostic user frame and not a
+    verdict. syscall_trap_unhandled (14 in its unhandled mode) ends the fault instead: the
+    kernel takes its own saved original cause and frame to containment, freeze or the
+    process-0 reset, whether or not the original instruction would fault again.
+
+    Causes are the shared vocabulary in fulcra/trap_report.lbc: RISC-V mcause numbers for
+    hardware, negative numbers for the compiler's checks, which the kernel reads off the
+    check site. A breakpoint that is not a check never arrives here; it is the kernel's.
+
+    The frame's pointer is the User_Trap_Frame on the trap stack, and stays valid only until
+    syscall 14. The handler runs in ordinary user mode: it may print, allocate from the trap
+    Circumstantia's arenas, call syscalls, even end the program. What it must not do is
+    fault, since the trap Circumstantia names no handler of its own: a second fault goes
+    straight to containment or freeze, reported as the ORIGINAL fault. A CUSTOM handler
+    that does not finish through syscall 14 is its author's responsibility: an ordinary
+    return jumps to ra=0 and faults in user mode, and a handler abandoned some other way
+    (a longjmp of its own, a debugger redirecting its frame) leaves the kernel's saved
+    original behind for whatever faults next on that actor. That is not supported recovery.
+*/
+prius TRAP_STACK_BYTES = 256 * 1024;
+
+// The kernel enters the registered FIVE-argument handler directly, with ra=0.
+// The reporter may return; this terminal entry must hand the fault back through
+// syscall 14, never return through that ra. It ends with the fault UNHANDLED: the
+// kernel takes its saved original to containment/freeze/reset itself, so a first
+// watchdog (whose instruction is fine) ends too. The ORIGINAL actor's handler slot
+// is cleared first - not the trap actor's already-empty one - so that a kernel
+// without the unhandled mode, which resumes the original instead, sees it fault
+// once more into containment/freeze rather than be delivered to us again; and so
+// that a thawed frozen child that refaults is not reported twice.
+prōcēdūra serenum_abort_entry(@n8 frame; n64 cause; n64 epc; n64 tval; n64 tval2; -> n1;)
+{
+   serenum_abort_proc(frame, cause, epc, tval, tval2,);
+   @User_Trap_Frame saved = (@User_Trap_Frame)frame;
+   @Circumstantia original = (@Circumstantia)saved.int_regs[2]%;
+   original.prōcēdūra_defectuī% = 0;
+   syscall_trap_unhandled();
+   #refer 0; // the active-handler return syscall never comes back
+}
+
+/*  The default reporter: the diagnostic and a stack trace to the console. It only reports
+    and returns; serenum_abort_entry above is what is registered, and it ends the fault. The
+    trace is rooted at the fault: sp in the saved frame is the faulting procedure's frame
+    base, and every prologue puts the CallstackNode there, so a synthetic top node at epc
+    chains straight into it. A program wanting to recover from something writes its own two
+    words over these, as spmd_experiment.lbc does on unix.
+*/
+#vulgā prōcēdūra serenum_abort_proc(@n8 trap_frame; n64 cause; n64 epc; n64 tval; n64 tval2; -> n1;)
+{
+   sī trap_frame == 0
+   {
+      // Called directly, not from a trap: report from the current frame and die.
+      blocking_write_to_console("Dīruō. / I am aborting.\n",);
+      print_stacktrace_to_callback(get_stack_frame_pointer(), blocking_write_to_console,);
+      exit_error();
+   }
+   trap_report(cause, tval, tval2, blocking_write_to_console,);
+   @User_Trap_Frame f = (@User_Trap_Frame)trap_frame;
+   @CallstackNode top = campō_adlocā<CallstackNode,>(1,).i;
+   top.next% = (@CallstackNode)f.int_regs[1]%;
+   top.return_address% = (@n8)epc;
+   print_stacktrace_to_callback_kind(top, 0, blocking_write_to_console,);
+   #refer 0;
+}
+
+/*  A trap Circumstantia for `a`: its own stack, since the fault may be that the actor's
+    stack is exhausted, and otherwise the actor's arenas and identity, since the default
+    handler is terminal and only formats a report. Its own two words stay zero, which is
+    what makes a fault inside the handler freeze rather than recurse.
+*/
+prōcēdūra install_default_trap_handler(@Circumstantia a;)
+{
+   @Circumstantia d = situlā_adlocā<Circumstantia,>(a.situla_data%, 1,).i;
+   []n8 stack = situlā_adlocā_nōn_statūtam<n8,>(a.situla_data%, TRAP_STACK_BYTES,);
+   configure_default_trap_handler(a, d, stack,);
+}
+
+// Snapshot before user code: caller-owned temporary lane arena/sink bindings must
+// never escape into the platform's process-lifetime default trap descriptor.
+prōcēdūra configure_default_trap_handler(@Circumstantia a; @Circumstantia d; []n8 stack;)
+{
+   d.actōris_memoria% = stack;
+   d.situla_data% = a.situla_data%;
+   d.situla_campō_0% = a.situla_campō_0%;
+   d.situla_campō_1% = a.situla_campō_1%;
+   d.prōcēdūra_ad_notās_clārās_rescrībendās% = a.prōcēdūra_ad_notās_clārās_rescrībendās%;
+   d.global_actor_index% = a.global_actor_index%;
+   d.local_actor_index% = a.local_actor_index%;
+   d.hart_count% = a.hart_count%;
+   // A trap has no adjacent subactors, so its sub_actor_count stays zero.
+   d._platform_spmd_block_pointer% = a._platform_spmd_block_pointer%;
+   a.defectū_circumstantia% = d;
+   a.prōcēdūra_defectuī% = serenum_abort_entry;
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Stack traces.
+
+#vulgā plexus CallstackNode {
+   @CallstackNode next;
+   @n8 return_address;
+}
+
+// Source-location decoding of the instruction-pointer trie; bound to this platform's printer.
+#invocā "ip_info.lbc" nexibus { ip_info_print_natural = print_natural_number_to_callback; }
+
+// retexenda: get_stack_frame_pointer yields the CallstackNode of its caller's frame, whose
+// return address must be the site that called print_stacktrace; inlined, that frame is skipped.
+#vulgā prōcēdūra retexenda print_stacktrace()
+{ print_stacktrace_to_callback(get_stack_frame_pointer(), circum.prōcēdūra_ad_notās_clārās_rescrībendās%,); }
+
+// tp holds the caller's sp on entry, so this doubles as "where am I on the stack" — which is
+// how misc/spmd_serenum_test.lbc checks that going wide really did move onto the sub actor's
+// stack.
+#vulgā prōcēdūra compīlāta get_stack_frame_pointer(-> @CallstackNode;)
+***
+    c.mv x8 tp
+    c.mv sp tp
+    c.ret
+***
+
+// Ordinary chains hold saved returns; trap heads use the private entry with 0.
+prōcēdūra print_stacktrace_to_callback(@CallstackNode trace; @prōc([]n8;) callback;)
+{ print_stacktrace_to_callback_kind(trace, 1, callback,); }
+prōcēdūra print_stacktrace_to_callback_kind(@CallstackNode trace; n1 first_is_return; @prōc([]n8;) callback;)
+{
+   callback("--------------------------------------\nVestīgium Scālae: / Trace of Stack:\n",);
+   dum (n64)trace >= 0x1000 && (n64)trace <= -0x1000
+   {
+      // Lookup takes an execution address: a saved return names the call byte before it.
+      // Only the synthetic first trap node is exact; every subsequent node is a return.
+      @n8 instruction_address = trace.return_address%;
+      sī instruction_address {
+         callback("  (",);
+         print_natural_hex_number_to_callback((n64)instruction_address, callback,);
+         callback(") ",);
+         @n8 lookup_address = instruction_address;
+         sī first_is_return { lookup_address = (@n8)((n64)instruction_address - 1); }
+         sī ip_info_print_frames(lookup_address, _initium_programmatis, _ip_info_root, 1, callback,) == 0
+         { callback("Unknown source location.\n",); }
+         first_is_return = 1;
+         trace = trace.next%;
+      }
+      nisī { #dēsine; }
+   }
+   callback("--------------------------------------\n",);
+}
+
+prōcēdūra print_natural_number_to_callback(n64 number; @prōc([]n8;) callback;)
+{
+   []n8 buf = campō_adlocā<n8,>(20,);
+   n64 char_count = 0;
+   dum number || char_count == 0
+   {
+      buf[buf.m - 1 - char_count]% = (n8)(number ? 10);
+      char_count += 1;
+      number /= 10;
+   }
+   callback(buf[buf.m - char_count:],);
+}
+
+prōcēdūra print_natural_hex_number_to_callback(n64 number; @prōc([]n8;) callback;)
+{
+   []n8 chars = "0123456789ABCDEF";
+   []n8 buf = campō_adlocā<n8,>(20,);
+   n64 char_count = 20;
+   n64 comma_counter = 0;
+   dum number || char_count == 20 {
+      n64 r = number ? 16;
+      number /= 16;
+      char_count -= 1;
+      buf[char_count]% = chars[r]%;
+      comma_counter += 1;
+      sī number && comma_counter == 4
+      {
+         char_count -= 1;
+         buf[char_count]% = '_';
+         comma_counter = 0;
+      }
+   }
+   callback(buf[char_count:],);
+}
+
+
+// ---------------------------------------------------------------------------------------
+// THE SYSCALL ABI lives in serenum_syscalls.lbc, invoked and re-exported at the top of this
+// file. env_take stays here because it serialises on this platform's Spin_Lock.
+
+#vulgā prōcēdūra env_take(@Spin_Lock lock; []n8 ring; @Env_Entry out; -> n1;)
+{
+   spin_lock(lock,);
+   #prōlātā { spin_unlock(lock,); }
+   n64 write = ((@n64)ring.i)%;
+   @n64 read_cursor = (@n64)(ring.i + (@n8)8);
+   n64 read = read_cursor%;
+   sī read == write { #refer 0; }
+   n64 entries = (ring.m - 16) / quot_octētī(Env_Entry);
+   ictus_fence_r_rw();
+   out% = ((@Env_Entry)(ring.i + (@n8)(16 + (read ? entries) * quot_octētī(Env_Entry))))%;
+   read_cursor% = read + 1;
+   #refer 1;
+}
+// ---------------------------------------------------------------------------------------
+// SPMD: one super actor and a pinned sub-actor lane on each hart.
+//
+// Going wide suspends the super until every lane returns 0. Returning 1 gives
+// the lane's current slice back to the scheduler, then re-enters the dispatch
+// on a fresh visit without closing its share of the episode. This handoff is
+// unconditional: spin mode controls idle/barrier waits, not dispatch returns.
+//
+// A barrier called from the super deadlocks: barriers count lanes, and the
+// super is not one.
+
+
+/*  Platform-private tail of the SPMD block. Every word below is now written by
+    one hart and read by three others, so each gets its own 64-byte line: the
+    barrier count is AMO'd by every lane at once, and sharing a line with the
+    epoch they all spin on would serialise the two against each other.
+*/
+plexus SerenumSPMDBlock
+{
+    BrevisPlatformSPMDBlock portable;
+    n64 spin_mode;          // 1: park by spinning rather than yielding
+    [56]n8 _pad0;
+    n64 barrier_epoch;      // bumped by the last arriver; monotonic, spun on
+    [56]n8 _pad1;
+    n64 barrier_count;      // arrivals this episode; reset by the last arriver
+    [56]n8 _pad2;
+
+    /*  The fleet this block belongs to. EVERY thread has one: the main thread's is
+        fleet_context_structs, a spawned thread's is its SerenumThreadFleet. Written by
+        that fleet's super only, outside episodes; lanes never touch it. A thread that
+        could not get a fleet points at serenum_serial_block, whose contexts is 0.
+    */
+    @Circumstantia contexts;    // [0] the super, [1..lane_count] its lanes, contiguous
+    n64 lane_count;
+    n64 lanes_ready;            // armed with the kernel thread that owns `contexts[0]`
+    [SERENUM_MAX_LANES]@SitulaMemoriaeAucta lane_arena0;   // trap stack sits at its floor
+    [SERENUM_MAX_LANES]@SitulaMemoriaeAucta lane_arena1;
+    [SERENUM_MAX_LANES]@Circumstantia default_traps;
+}
+variābilis gradū 64 SerenumSPMDBlock serenum_spmd_block;
+
+prōcēdūra serenum_spmd_current_block(-> @SerenumSPMDBlock;)
+{
+    adfirmā(circum._platform_spmd_block_pointer%,);
+    #refer (@SerenumSPMDBlock)circum._platform_spmd_block_pointer%;
+}
+
+/*  A LANE'S WHOLE LIFE. It is entered once, by the kernel, on its own stack
+    with its own circum, and it never returns - syscall 20 is the bottom of the
+    loop and the next episode resumes at the instruction after it, so the lane's
+    register file is never rewound and re-entry costs nothing but the mret.
+
+    The kernel and its parameter live on the SUPER's context, reached by the
+    preamble's pointer arithmetic. That indirection is the same on every
+    platform, so the kernel side of the contract is identical everywhere.
+
+    A kernel returning 1 means "yield the lane and re-enter". syscall_yield
+    leaves lane_open set but gives this pinned task back to the scheduler. The
+    dart has already spent its entry in this visit, so it can only resume on a
+    fresh visit with a fresh slice, even in spin mode. Only returning 0 reaches
+    syscall_spmd_lane_park and ends this lane's part in the episode.
+*/
+prōcēdūra serenum_spmd_lane_body()
+{
+    @Circumstantia super_circum = circumstantia_actōris_superiōris();
+    adfirmā(super_circum,);
+    dum 1 {
+        dum super_circum.spmd_dispatch_kernel%(super_circum.spmd_dispatch_parameter%,) {
+            syscall_yield();
+        }
+        syscall_spmd_lane_park();
+    }
+}
+
+/*  Fallible admission, outside an episode and on the super only. A caller that
+    can run its job serially may ask first and take that path on 0. Direct SPMD
+    still promises the whole fleet: it must not silently drop fixed-index work
+    or change the participant count of barriers when memory is short.
+    A failed attempt returns the stack/trap backing it mapped itself, never
+    pre-existing arena contents or a stack an earlier spawn of the same Thread_Storage
+    left behind. Successful handles stay with the fleet: the main thread's and a plain
+    spawn's die at process exit, a Thread_Storage fleet's are reused by its next spawn.
+
+    The super may be the main thread or any spawned thread: the kernel builds every
+    thread its own pinned lanes, and this arms the calling thread's. A thread's lanes are
+    re-armed on each spawn (lanes_ready is cleared then) because they belong to the kernel
+    thread, not to the storage.
+*/
+// Actor i of a fleet whose contiguous contexts start at `contexts` (0 is the super).
+prōcēdūra intexenda fleet_actor(@Circumstantia contexts; n64 i; -> @Circumstantia;)
+{
+   #refer contexts + (@Circumstantia)(i * quot_octētī(Circumstantia));
+}
+
+#vulgā prōcēdūra serenum_spmd_prepare_lanes(-> n1;)
+{
+   @SerenumSPMDBlock block = serenum_spmd_current_block();
+   @Circumstantia contexts = block.contexts%;
+   sī contexts == 0 { #refer 0; }
+   sī (@Circumstantia)circum != contexts { #refer 0; }
+   sī block.lanes_ready% { #refer 1; }
+   n64 lanes = block.lane_count%;
+   // A thread's windows are reserved on its first wide call: address space only.
+   dum n64 k = 0; k < lanes {
+      @SitulaMemoriaeAucta arena0 = block.lane_arena0[k]%;
+      sī arena0.space_begin% == 0 {
+         lane_arena_reserve(arena0,);
+         lane_arena_reserve(block.lane_arena1[k]%,);
+         []n8 trap_stack = []n8.{ .i = arena0.space_begin%; .m = TRAP_STACK_BYTES; };
+         configure_default_trap_handler(fleet_actor(contexts, k + 1,), block.default_traps[k]%, trap_stack,);
+      }
+      k += 1;
+   }
+   []n64 stack_handles = campō_adlocā<n64,>(SERENUM_MAX_LANES,);
+   []n64 stack_previous = campō_adlocā<n64,>(SERENUM_MAX_LANES,);
+   []n64 chunks_before = campō_adlocā<n64,>(SERENUM_MAX_LANES,);
+   n64 count = 0;
+   n1 ready = 0;
+   #prōlātā {
+      sī ready == 0 {
+         dum count {
+            count -= 1;
+            @Circumstantia lane = fleet_actor(contexts, count + 1,);
+            @SitulaMemoriaeAucta arena = block.lane_arena0[count]%;
+            sī arena.chunks_mapped% != chunks_before[count]% {
+               syscall_release_rc_pages((n64)arena.chunk_handles%[0]%,);
+               arena.chunk_handles%[0]% = 0;
+               arena.chunks_mapped% = 0;
+            }
+            sī stack_handles[count]% {
+               syscall_release_rc_pages(stack_handles[count]%,);
+               address_space_release_tail(lane.actōris_memoria%, stack_previous[count]%,);
+               lane.actōris_memoria% = []n8.{};
+            }
+         }
+      }
+   }
+   dum count < lanes {
+      n64 k = count;
+      @Circumstantia lane = fleet_actor(contexts, k + 1,);
+      @SitulaMemoriaeAucta arena = block.lane_arena0[k]%;
+      chunks_before[k]% = arena.chunks_mapped%;
+      count += 1;
+      sī lane.actōris_memoria.m% == 0 {
+         []n8 stack; n64 stack_handle; n64 stack_prev;
+         (stack, stack_handle, stack_prev,) = try_reserve_fresh_run_with_previous(
+            SUB_ACTOR_STACK_PAGES * SERENUM_PAGE_BYTES,
+            SUB_ACTOR_STACK_PAGES * SERENUM_PAGE_BYTES, SUB_ACTOR_STACK_PAGES,);
+         stack_handles[k]% = stack_handle; stack_previous[k]% = stack_prev;
+         sī stack_handle == 0 { #refer 0; }
+         lane.actōris_memoria% = stack;
+      }
+      // A caller may temporarily replace the handler, then restore the original
+      // after this joined episode. Its reserved stack must be backed by then too.
+      sī arena.chunks_mapped% == 0 {
+         n64 handle = try_map_fresh_pages(arena.space_begin%, ARENA_PAGES_PER_CHUNK,);
+         sī handle == 0 { #refer 0; }
+         arena.chunk_handles%[0]% = (n32)handle;
+         arena.chunks_mapped% = 1;
+      }
+   }
+   // Nothing becomes runnable until every lane is complete and GO_WIDE is called.
+   dum n64 k = 0; k < lanes {
+      @Circumstantia lane = fleet_actor(contexts, k + 1,);
+      sī syscall_spmd_lane_set(k, (n64)serenum_spmd_lane_body,
+            (n64)lane.actōris_memoria.i%, (n64)lane,) == 0 { #refer 0; }
+      k += 1;
+   }
+   block.lanes_ready% = 1;
+   block.portable.go_wide% = serenum_spmd_go_wide;
+   block.portable._reserved[SPMD_PREPARE_FLEET_SLOT]% = 0;
+   ready = 1;
+   #refer 1;
+}
+
+prōcēdūra serenum_spmd_first_wide<T,>(@T a; @prōc(@T; -> n1;) p;)
+{
+   adfirmā(serenum_spmd_prepare_lanes(),);
+   serenum_spmd_go_wide(a, p,);
+}
+
+/*  Open an episode. The kernel and parameter go onto this actor's own
+    Circumstantia - which is what the lanes read - and the fence is what makes
+    them visible before the syscall makes the lanes runnable. The syscall does
+    not return until the last lane has parked out of the episode, so the join is
+    the call, and there is nothing here to wait on afterwards.
+*/
+prōcēdūra serenum_spmd_go_wide<T,>(@T a; @prōc(@T; -> n1;) p;)
+{
+    circum.spmd_dispatch_kernel% = (@prōc(@n8; -> n1;))p;
+    circum.spmd_dispatch_parameter% = (@n8)a;
+    @SerenumSPMDBlock block = serenum_spmd_current_block();
+    block.barrier_count% = 0;
+    block.barrier_epoch% = block.barrier_epoch% + 1;
+    ictus_fence_w_w();
+    adfirmā(syscall_spmd_go_wide(),);
+}
+
+/*  aqrl on the arrival: everything this lane wrote before the barrier is
+    visible before its arrival counts (release), and nothing after the arrive
+    may hoist above it (acquire).
+
+    The last arriver resets the count before bumping the epoch, which is safe
+    for the reason the linux twin gives: everyone else is already past its own
+    amoadd and is spinning on the epoch, not the count.
+*/
+prōcēdūra serenum_spmd_barrier_arrive(-> n64;)
+{
+    @SerenumSPMDBlock block = serenum_spmd_current_block();
+    n64 ticket = block.barrier_epoch%;
+    n64 arrived = ictus_amoadd_d_aqrl(block.barrier_count, 1) + 1;
+    sī arrived == (n64)circum.hart_count%
+    {
+        block.barrier_count% = 0;
+        ictus_fence_w_w();   // the reset lands before the release below
+        block.barrier_epoch% = ticket + 1;
+    }
+    #refer ticket;
+}
+
+/*  HOW A LANE WAITS, AND WHY IT IS NOT THE LINUX POLICY. There, lanes are
+    threads on an oversubscribed machine and the budget decides between pausing,
+    yielding and sleeping. Here a lane IS the pinned task on its hart, so a
+    pure spin does not starve another lane - it starves the OTHER TASKS on that
+    hart, the drivers and the managers among them. So the default is to yield,
+    which costs a scheduling round and keeps the hart useful, and spin_mode is
+    what a caller uses to say "I am about to do this a hundred times, keep the
+    fleet hot" (see fulcra/dennis_for.lbc, which brackets its work in it).
+
+    spin_femtoseconds is therefore taken as a hint and not a budget: the two
+    parking costs here are a pause and a yield, and there is no third one for a
+    budget to select. Documented rather than silently ignored.
+*/
+prōcēdūra serenum_spmd_barrier_wait(n64 ticket; n64 spin_femtoseconds;)
+{
+    @SerenumSPMDBlock block = serenum_spmd_current_block();
+    dum block.barrier_epoch% == ticket
+    {
+        sī block.spin_mode% { ictus_pause(); }
+        nisī { thread_yield(); }
+    }
+    ictus_fence_r_rw();   // the acquire the contract promises
+}
+
+/*  BOTH HALVES. The user-space flag is what a barrier wait consults; the
+    syscall is what decides whether an L1 with nothing to run keeps its hart.
+    They are the same policy and a caller sets it once.
+*/
+prōcēdūra serenum_spmd_set_spin_mode(n1 on;)
+{
+    serenum_spmd_current_block().spin_mode% = (n64)on;
+    syscall_spmd_set_spin_mode((n64)on,);
+}
+
+/* Kernel Statistics device: synchronous private-ring query on the calling
+   thread. Capacity/written count records, not bytes. The completion is Ok when
+   the query ran, independently of its own status. Each kind validates version
+   and its access rule. No device or ring registration: KERNEL_STATS_NO_DEVICE.
+   The device ID is discovered, never fixed. Layout: User_Stats_Request. */
+
+#vulgā prius KERNEL_STATS_MEM1 = 1;
+// Kind 7 is reserved: it was the retired private syscall benchmark.
+// Cached D1 temperatures, version 1, 32 n64 words. See kernel temperature.lbc.
+// No MMIO/power-on from a query. VF2 returns unsupported (status 6).
+#vulgā prius KERNEL_STATS_TEMPERATURE1 = 8;
+// Permanent internal kernel tasks, kind 6 version 1. Non-idle/idle remain
+// diagnostics even for RT tasks; kind 5 v3 puts their kernel execution in Kernel RT.
+// Capacity/written in rows; reserve 64 + max_rows*96 bytes, capacity >= max_rows.
+// max_rows = 144 on ISA1, 528 on ISA2 (use 528 for a portable caller).
+// Header n64: valid version, header bytes, row bytes, rows, timer Hz, begin, end,
+// max rows. Row n64: sequence, boot-local id, 8 CLEAR TEXT name bytes, last hart
+// index, total kernel ticks, non-idle ticks, idle ticks, completed cutoff,
+// lifetime longest slice, longest-at, over-budget count, ending callsite PC.
+// PC is raw only for all_access; UHI-only callers receive zero. Others denied.
+// Longest spans early dart resume to yield cutoff, totals start at late resume.
+// total=non-idle+idle mod 2^64; use unsigned deltas within one boot only.
+// Named-task sum excludes dynamic process manager/thread service; those retain
+// existing per-process accounting. It is NOT all of the kernel time in kind 5.
+// Snapshot rows are independently coherent. Discard ALL data on nonzero status;
+// status 4 means bounded seqlock retry exhausted. Header valid word commits last.
+#vulgā prius KERNEL_STATS_KERNEL_CPU1 = 6;
+// P0-only retained UART history, version 1; capacity/written are BYTES.
+// 64-byte header followed by exact raw CLĀRA bytes. Header n64 words:
+// valid version, start sequence, end sequence, overwritten bytes, contended
+// bytes, contended chunks, ring capacity, payload bytes. Version committed
+// last; status 4 = busy, written 0; discard ALL data on any nonzero status.
+#vulgā prius KERNEL_STATS_LOG1 = 4;
+// Request memory the kernel refused (see kernel_span_step), kind 11 version 1.
+// Capacity/written in n64 WORDS, always 64: 0 version, 1 words, 2 rows (16),
+// 3 reasons (3), 4 refusals since boot, 5..7 zero; 8..55 the cells, row * 3 +
+// reason; 56..63 the latest refusal: ordinal, pid, row, kind, reason, address,
+// bytes, rdtime - zeros unless process 0 asks. A row is a UQ_SUB_* number, 14
+// for any number past the table, 15 for memory that was no request's (a ring
+// slot, a ring handed over at launch). Reasons: 0 a page is not mapped read and
+// write, 1 the span lies across two runs, 2 across the edge of one. Reading
+// clears nothing. A kernel without the kind completes the query Bad_Request.
+#vulgā prius KERNEL_STATS_REFUSED1 = 11;
+#vulgā prius KERNEL_STATS_REFUSED1_WORDS = 64;
+// The D1 display's flip-address failures and display engine resets, kind 13
+// version 1, 42 n64 words (layout at hdmi_recover_snapshot in the kernel):
+// 0 version, 1 words, 2 timer Hz, 3 debug inject mode, 4 fast-path readback
+// mismatches, 5 driver LADDR0 write failures, 6 blank recoveries, 7 DE resets,
+// 8 resets refused by backoff, 9 current failure run, 10 injected, 11 backoff
+// periods, 12 backoff until (rdtime), 13 next backoff span, 14 rdtime now, 15
+// records valid, 16.. records of 6 words, newest first: rdtime, wanted, three
+// samples read, tries | scan_line << 8 | flags << 24 (1 injected, 2 driver);
+// 40 ticks from the last reset to its first frame shown, 41 reset in progress.
+// Version 2 (process 0, DEBUG): capacity = inject mode 0 off, 1 once, 2 always.
+// Status 6 without that display.
+#vulgā prius KERNEL_STATS_DISPLAY_RECOVER1 = 13;
+#vulgā prius KERNEL_STATS_DISPLAY_RECOVER1_WORDS = 42;
+#vulgā prius KERNEL_STATS_NO_DEVICE = 0xFFFF;
+#vulgā plexus Kernel_Stats_Request {
+   n64 kind;
+   n64 memory;
+   n64 capacity;
+   n64 version;
+   n64 status;
+   n64 written;
+   n16 physical_device_id;
+}
+variābilis n64 kernel_stats_device_cache;
+
+prōcēdūra kernel_stats_once(@Request_Ring_To_Kernel sq; @Completion_Ring_From_Kernel cq; []n64 sq_mem; []n64 cq_mem; @Kernel_Stats_Request r; -> n64;)
+{
+   n64 slot = (n64)(sq.write_index% & 1);
+   @Request_Ring_To_Kernel_Element e = (@Request_Ring_To_Kernel_Element)sq_mem[2 + slot * 4];
+   e.sub_protocol% = UQ_SUB_PROFILE; e.operation% = UQ_KIND_STATS; e.request_ptr% = (@n8)r; e.return_tag% = 0; e.completion_ring% = cq;
+   ictus_fence_rw_w(); // RELEASE: request and slot visible before the cursor
+   sq.write_index% += 1;
+   dum cq.write_index% == cq.read_index% { syscall_queue_register(0, 0,); }
+   ictus_fence_r_rw(); // ACQUIRE: the CQ cursor before its completion word and the answer
+   n64 status = cq_mem[2 + (n64)(cq.read_index% & 1)]% & STATUS_MASK;
+   cq.read_index% += 1;
+   #refer status;
+}
+
+#vulgā prōcēdūra kernel_stats_query(n64 kind; n64 buffer; n64 capacity; n64 version; -> n64; n64;)
+{
+   []n64 sq_mem = scālā_adlocā<n64,>(2 + 2 * 4,);
+   []n64 cq_mem = scālā_adlocā<n64,>(2 + 2,);
+   @Kernel_Stats_Request r = scālā_adlocā<Kernel_Stats_Request,>(1,).i;
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)sq_mem.i;
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)cq_mem.i;
+   sq.write_index% = 0; sq.read_index% = 0; sq.mask% = 1; sq._pad% = 0;
+   cq.write_index% = 0; cq.read_index% = 0; cq.mask% = 1; cq._pad% = 0;
+   sī syscall_queue_register(sq, cq,) == 0 { #refer (KERNEL_STATS_NO_DEVICE, 0,); }
+   #prōlātā { syscall_queue_unregister(sq, cq,); }
+
+   // The remembered id first, then every KERNEL_SPECIAL device but it.
+   []n16 ids = scālā_adlocā<n16,>(9,);
+   n64 cached = kernel_stats_device_cache%;
+   ids[0]% = (n16)cached;
+   n64 listed = syscall_query_devices(DeviceQueryFilter.KERNEL_SPECIAL, ids[1:8],);
+   sī listed > 8 { listed = 8; }
+   dum n64 k = 0; k <= listed {
+      n64 id = (n64)ids[k]%;
+      sī id == 0 || (k > 0 && id == cached) { k += 1; #prōcēde; }
+      r.kind% = kind; r.memory% = buffer; r.capacity% = capacity; r.version% = version;
+      r.status% = KERNEL_STATS_NO_DEVICE; r.written% = 0; r.physical_device_id% = (n16)id;
+      sī kernel_stats_once(sq, cq, sq_mem, cq_mem, r,) == 0 {
+         kernel_stats_device_cache% = id;
+         #refer (r.status%, r.written%,);
+      }
+      k += 1;
+   }
+   kernel_stats_device_cache% = 0;
+   #refer (KERNEL_STATS_NO_DEVICE, 0,);
+}
+
+#vulgā actor_address;
+#vulgā syscall_debug_freeze; #vulgā syscall_debug_frame; #vulgā syscall_debug_actors;
+#vulgā SERENUM_SYS_DEBUG_FREEZE; #vulgā SERENUM_SYS_DEBUG_FRAME; #vulgā SERENUM_SYS_DEBUG_ACTORS;
+#vulgā ACTOR_OK;
+#vulgā ACTOR_BAD_ARGUMENT;
+#vulgā ACTOR_NOT_FOUND;
+#vulgā ACTOR_DENIED;
+#vulgā ACTOR_NOT_HELD;
+#vulgā ACTOR_STALE_STOP;
+#vulgā ACTOR_COPY_FAULT;
+#vulgā ACTOR_BUSY;
+#vulgā ACTOR_SERIAL_EXHAUSTED;
+
+
+#vulgā SERENUM_PROFILE_VERSION; #vulgā SERENUM_PROFILE_HEADER_BYTES;
+#vulgā SERENUM_PROFILE_RECORD_WORDS; #vulgā Serenum_Profile_Record; #vulgā Serenum_Task_Record;
+
+/*  Directory watches use caller-owned shared rings only: 55 creates an inert
+    handle, 56 attaches (and posts an initial rescan), 57 removes. There is no copy-out mode. DWT2 is the sole delivery probe. Wait with predicate sleep.
+*/
+/*  SLEEP ANY: client side of the c6 multi-predicate sleep (agent 4,
+    lk/c6_sleep_abi.txt). Syscall 34 parks the thread until the lowest true
+    predicate or the deadline; the kernel re-checks, no user round trip.
+
+    SAFETY: a kernel without 34 must never see it. sleep_any_supported() is the
+    gate: the support probe (syscall 11, x8 = 0, x9 = SLP1) is cached here.
+    Milli and watch_ring keep independent caches; kernel support cannot change
+    during a process lifetime, so each copy safely gates its own syscall 34.
+*/
+
+prius SLEEP_EQ = 0;
+prius SLEEP_NE = 1;
+prius SLEEP_IMMEDIATE = 1;
+prius SLEEP_PREDICATE_MAX = 16;
+prius SLEEP_ERROR = 0xFFFF_FFFF_FFFF_FFFF;
+prius SLEEP_PROBE_MAGIC = 0x534C_5031;   // "SLP1"
+
+// 32 bytes: true when load(a) op b (b an address, or a value with SLEEP_IMMEDIATE).
+plexus Sleep_Predicate
+{
+   n8 op;
+   n8 width;
+   n8 flags;
+   [5]n8 pad;
+   n64 a;
+   n64 b;
+   n64 reserved;
+}
+
+variābilis n64 sleep_probe_state;   // 0 not asked, 1 supported, 2 not
+
+prōcēdūra compīlāta raw_sleep_probe(n64 zero; n64 magic; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+prōcēdūra compīlāta raw_sleep_until_any(@Sleep_Predicate predicates; n64 count; n64 deadline; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SLEEP_UNTIL_ANY
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// 1 when the running kernel has syscall 34. Probes once for this copy.
+prōcēdūra sleep_any_supported(-> n64;)
+{
+   sī sleep_probe_state% == 0 {
+      sleep_probe_state% = 2;
+      sī raw_sleep_probe(0, SLEEP_PROBE_MAGIC,) == SLEEP_PROBE_MAGIC { sleep_probe_state% = 1; }
+   }
+   #refer (n64)(sleep_probe_state% == 1);
+}
+
+// Fill one 8-byte predicate: load(a) op b, b an immediate when immediate is 1.
+prōcēdūra sleep_predicate_set(@Sleep_Predicate p; n64 op; n64 a; n64 b; n64 immediate;)
+{
+   memoriam_statue<Sleep_Predicate,>([]Sleep_Predicate.{ .i = p; .m = 1; }, 0,);
+   p.op% = (n8)op; p.width% = 8; p.flags% = (n8)immediate;
+   p.a% = a; p.b% = b;
+}
+
+// Park until predicate k (answer k, 1-based) or the absolute rdtime deadline
+// (answer 0; deadline 0 means none). SLEEP_ERROR: refused, nothing slept.
+prōcēdūra sleep_until_any([]Sleep_Predicate predicates; n64 deadline; -> n64;)
+{
+   sī sleep_any_supported() == 0 || predicates.m > SLEEP_PREDICATE_MAX { #refer SLEEP_ERROR; }
+   sī predicates.m == 0 && deadline == 0 { #refer SLEEP_ERROR; }
+   #refer raw_sleep_until_any(predicates.i, predicates.m, deadline,);
+}
+
+prius WATCH_RING_BYTES  = 4096;
+prius WATCH_RECORD      = 128;
+prius WATCH_NAME_MAX    = 112;
+prius WATCH_CREATED      = 1;
+prius WATCH_DELETED      = 2;
+prius WATCH_MODIFIED     = 3;
+prius WATCH_RENAMED_FROM = 4;
+prius WATCH_RENAMED_TO   = 5;
+prius WATCH_DIR_CREATED  = 6;
+prius WATCH_GONE         = 7;
+prius WATCH_OVERFLOW     = 8;
+prius WATCH_FLAG_TRUNCATED = 1;
+#vulgā WATCH_RING_BYTES; #vulgā WATCH_RECORD; #vulgā WATCH_NAME_MAX;
+#vulgā WATCH_CREATED; #vulgā WATCH_DELETED; #vulgā WATCH_MODIFIED;
+#vulgā WATCH_RENAMED_FROM; #vulgā WATCH_RENAMED_TO; #vulgā WATCH_DIR_CREATED;
+#vulgā WATCH_GONE; #vulgā WATCH_OVERFLOW; #vulgā WATCH_FLAG_TRUNCATED;
+
+// One decoded record. kind 0 means none; WATCH_OVERFLOW stands for a kernel
+// rescan record or anything the reader could not trust (the caller re-lists).
+#vulgā plexus Watch_Event
+{
+   n64 kind;
+   n64 flags;
+   n64 serial;
+   n64 name_len;
+   [WATCH_NAME_MAX]n8 name;
+}
+
+// Reader state kept by the program beside its buffer.
+#vulgā plexus Watch_Reader
+{
+   []n8 ring;        // caller allocated, n64 aligned, a multiple of WATCH_RECORD
+   n64 id;           // kernel handle; 0: not watching
+   n64 count;        // records buffered in ring
+   n64 next;         // next buffered record to hand on
+   n64 lost;         // the kernel refused the handle: report gone once
+   n64 gone;         // 1 once gone was reported; no more records will come
+   // Shared ring: a caller-owned mapped rc run the kernel posts into.
+   @n8 shared;       // run base, 0: no shared run offered
+   n64 shared_handle;// rc handle of that run (syscall 22)
+   n64 shared_bytes; // run size
+   n64 shared_on;    // 1 while attached: records come from the run, never a kernel queue
+   n64 shared_cap;   // records in the run
+}
+
+prius WATCH_V2_PROBE_MAGIC = 0x4457_5432;   // "DWT2"
+prius WATCH_V2_MAGIC = 0x4457_5232;         // "DWR2", run header
+prius WATCH_V2_TAIL_AT = 64;
+prius WATCH_V2_HEAD_AT = 128;
+prius WATCH_V2_RECORDS_AT = 256;
+#vulgā WATCH_V2_TAIL_AT; #vulgā WATCH_V2_HEAD_AT;
+
+// ---------------------------------------------------------------- the gate
+
+variābilis n64 watch_probe_state;   // 0 not asked, 1 supported, 2 not
+
+prōcēdūra compīlāta raw_watch_probe(n64 zero; n64 magic; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// DWT2 and general predicate sleep are required; no legacy fallback.
+#vulgā prōcēdūra watch_supported(-> n64;)
+{
+   sī watch_probe_state% == 0 {
+      n64 answer = 2;
+      sī raw_watch_probe(0, WATCH_V2_PROBE_MAGIC,) == WATCH_V2_PROBE_MAGIC && sleep_any_supported() { answer = 1; }
+      watch_probe_state% = answer;
+   }
+   #refer (n64)(watch_probe_state% == 1);
+}
+
+
+// Offer r a mapped rc run (handle from syscall 22) for ring v2; watch_open attaches it.
+#vulgā prōcēdūra watch_offer_shared(@Watch_Reader r; @n8 base; n64 rc_handle; n64 bytes;)
+{
+   r.shared% = base; r.shared_handle% = rc_handle; r.shared_bytes% = bytes; r.shared_on% = 0;
+}
+
+// Allocate/map one rc page at the caller's reserved page-aligned address.
+// Refusal leaves watching disabled; never falls back to a kernel queue.
+#vulgā prōcēdūra watch_map_shared(@Watch_Reader r; @n8 base; n64 page_bytes; -> n64;)
+{
+   sī base == 0 || watch_supported() == 0 { #refer 0; }
+   n64 h = syscall_allocate_new_rc_pages(1,);
+   sī h == 0 { #refer 0; }
+   sī syscall_map_rc_pages(h, base,) == 0 { syscall_release_rc_pages(h,); #refer 0; }
+   watch_offer_shared(r, base, h, page_bytes,);
+   #refer 1;
+}
+// End ownership, after closing the watch; the address reservation is caller-owned.
+#vulgā prōcēdūra watch_release_shared(@Watch_Reader r;)
+{
+   watch_close(r,);
+   sī r.shared_handle% {
+      syscall_unmap_rc_pages(r.shared%,);
+      syscall_release_rc_pages(r.shared_handle%,);
+   }
+   r.shared% = 0; r.shared_handle% = 0; r.shared_bytes% = 0;
+}
+
+// Address of the kernel-written tail and user-written head of r's run; 0 when not attached.
+#vulgā prōcēdūra watch_shared_words(@Watch_Reader r; -> n64; n64;)
+{
+   sī r.shared_on% == 0 { #refer (0, 0,); }
+   n64 base = (n64)r.shared%;
+   #refer (base + WATCH_V2_TAIL_AT, base + WATCH_V2_HEAD_AT,);
+}
+
+// Raw 55, 57 and 56 stubs live in serenum_syscalls.lbc.
+
+// ---------------------------------------------------------------- add / remove
+
+// 1 when ring can buffer records: n64 aligned, at least one whole record.
+#vulgā prōcēdūra watch_ring_shape_ok([]n8 ring; -> n64;)
+{
+   sī ring.i == 0 || (n64)ring.i & 7 || ring.m < WATCH_RECORD { #refer 0; }
+   #refer 1;
+}
+
+// Start watching the path (trailing slash: directory, otherwise file NAME), buffering into r.ring (allocated by the
+// caller). Answers 1 when watching, 0 when unsupported or refused.
+#vulgā prōcēdūra watch_open(@Watch_Reader r; []n8 path; n64 flags; -> n64;)
+{
+   r.id% = 0; r.count% = 0; r.next% = 0; r.lost% = 0; r.gone% = 0;
+   sī watch_supported() == 0 { #refer 0; }
+   sī r.shared% == 0 || r.shared_handle% == 0 || r.shared_bytes% < WATCH_V2_RECORDS_AT + 2 * WATCH_RECORD { #refer 0; }
+   sī watch_ring_shape_ok(r.ring%,) == 0 || path.m < 3 { #refer 0; }
+   n64 id = syscall_watch_add(path, flags,);
+   sī id == 0 { #refer 0; }
+   r.id% = id;
+   r.shared_on% = 0;
+   // Attachment is mandatory. Refusal closes the inert handle.
+   sī r.shared% && r.shared_handle% && r.shared_bytes% >= WATCH_V2_RECORDS_AT + 2 * WATCH_RECORD {
+      n64 cap = (r.shared_bytes% - WATCH_V2_RECORDS_AT) / WATCH_RECORD;
+      sī cap > 1024 { cap = 1024; }
+      sī syscall_watch_attach(id, r.shared_handle%, cap,) == 1 {
+         ictus_fence_r_rw();
+         sī ((@n64)r.shared%)% == WATCH_V2_MAGIC { r.shared_cap% = cap; r.shared_on% = 1; }
+         nisī { watch_close(r,); #refer 0; }
+      }
+   }
+   sī r.shared_on% == 0 { watch_close(r,); #refer 0; }
+   #refer 1;
+}
+// Stop watching. Safe to repeat.
+#vulgā prōcēdūra watch_close(@Watch_Reader r;)
+{
+   n64 id = r.id%;
+   r.id% = 0; r.count% = 0; r.next% = 0; r.lost% = 0; r.shared_on% = 0;
+   sī id == 0 || watch_supported() == 0 { #refer; }
+   // Remove also drops the kernel's reference on the shared run.
+   syscall_watch_remove(id,);
+}
+
+// ---------------------------------------------------------------- reading
+
+// Refill the local decode buffer from the attached shared ring. Never parks.
+prōcēdūra watch_fill(@Watch_Reader r; -> n64;)
+{
+   sī r.lost% { #refer 1; }
+   sī r.next% < r.count% { #refer 1; }
+   r.count% = 0; r.next% = 0;
+   []n8 ring = r.ring%;
+   n64 capacity = ring.m / WATCH_RECORD;
+   sī r.shared_on% {
+      // Ring v2 consume: load tail, acquire, copy, release, store head. Never parks.
+      @n64 tail_word = (@n64)(r.shared% + (@n8)WATCH_V2_TAIL_AT);
+      @n64 head_word = (@n64)(r.shared% + (@n8)WATCH_V2_HEAD_AT);
+      n64 t = tail_word%;
+      ictus_fence_r_rw();
+      n64 head = head_word%;
+      n64 cap = r.shared_cap%;
+      sī t - head > cap { head = t - cap; }
+      n64 got = 0;
+      dum head != t && got < capacity {
+         @n8 from = r.shared% + (@n8)(WATCH_V2_RECORDS_AT + (head ? cap) * WATCH_RECORD);
+         memoriam_duplicā<n8,>(ring[got * WATCH_RECORD:WATCH_RECORD], []n8.{ .i = from; .m = WATCH_RECORD; },);
+         head += 1; got += 1;
+      }
+      ictus_fence_rw_w();
+      head_word% = head;
+      r.count% = got;
+      #refer (n64)(got != 0);
+   }
+   #refer 0;
+}
+
+// Park until r has a record or timeout rdtime ticks pass (timeout must be
+// nonzero). Answers 1 when watch_ring_next has something.
+#vulgā prōcēdūra watch_wait(@Watch_Reader r; n64 timeout; -> n64;)
+{
+   sī r.id% == 0 || r.gone% || timeout == 0 { #refer 0; }
+   sī watch_fill(r,) { #refer 1; }
+   sī r.shared_on% == 0 { #refer 0; }
+   []Sleep_Predicate p = campō_adlocā<Sleep_Predicate,>(1,);
+   n64 tail; n64 head; (tail, head,) = watch_shared_words(r,);
+   sleep_predicate_set(p.i, SLEEP_NE, tail, head, 0,);
+   n64 now = rdtime(); n64 deadline = now + timeout;
+   sī deadline < now { deadline = n64_max; }
+   sleep_until_any(p, deadline,);
+   #refer watch_fill(r,);
+}
+
+// Next event of r into e, without parking. Answers 1 when e holds an event,
+// 0 when there is none. A kernel rescan record becomes WATCH_OVERFLOW, a
+// refused handle one WATCH_GONE. Never reads outside ring.
+#vulgā prōcēdūra watch_ring_next(@Watch_Reader r; @Watch_Event e; -> n64;)
+{
+   e.kind% = 0; e.flags% = 0; e.serial% = 0; e.name_len% = 0;
+   sī r.id% == 0 || r.gone% { #refer 0; }
+   sī watch_fill(r,) == 0 { #refer 0; }
+   sī r.lost% { r.lost% = 0; r.gone% = 1; e.kind% = WATCH_GONE; #refer 1; }
+   []n8 ring = r.ring%;
+   @n8 record = ring.i + (@n8)(r.next% * WATCH_RECORD);
+   r.next% += 1;
+   n64 raw = ((@n64)record)%;
+   n64 name_len = ((@n64)(record + (@n8)8))%;
+   n64 kind = WATCH_OVERFLOW;
+   sī raw == 1 { kind = WATCH_CREATED; }
+   aliter sī raw == 2 { kind = WATCH_DELETED; }
+   aliter sī raw == 3 { kind = WATCH_RENAMED_FROM; }
+   aliter sī raw == 4 { kind = WATCH_RENAMED_TO; }
+   aliter sī raw == 5 { kind = WATCH_MODIFIED; }
+   sī kind == WATCH_OVERFLOW || name_len > WATCH_NAME_MAX { e.kind% = WATCH_OVERFLOW; #refer 1; }
+   e.kind% = kind; e.name_len% = name_len;
+   dum n64 i = 0; i < name_len { e.name[i]% = (record + (@n8)(16 + i))%; i += 1; }
+   #refer 1;
+}
+
+// 1 when e names exactly the CLEAR name.
+#vulgā prōcēdūra watch_event_names(@Watch_Event e; []n8 name; -> n64;)
+{
+   sī e.flags% & WATCH_FLAG_TRUNCATED || e.name_len% != name.m { #refer 0; }
+   dum n64 i = 0; i < name.m {
+      sī e.name[i]% != name[i]% { #refer 0; }
+      i += 1;
+   }
+   #refer 1;
+}
