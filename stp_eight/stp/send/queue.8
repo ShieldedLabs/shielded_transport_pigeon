@@ -1,0 +1,1160 @@
+// Ported from send/queue.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "framing"
+using #import _ "../wire"
+using #import _ "../statistics"
+using #import _ "../platform/atomic"
+using #import _ "../platform/wait"
+func stp_send_at[T](base *T, index uint64) *T {
+    return (base.([*]uint8) + index * sizeof(T).(uint64)).(*T)
+}
+
+const STP_SOURCE_RELEASE_NORMAL = 0
+const STP_SOURCE_RELEASE_STOPPED = 4
+const STP_SOURCE_RELEASE_UNSENDABLE = 5
+type Stp_Send_Source struct {
+    data [*]uint8
+    len uint64
+    token uint64
+    class uint64
+    state uint64
+    next uint64
+    offset uint64
+    root uint64
+    root_live uint64
+    refs uint64
+    emitted uint64
+    charged uint64
+    segmented uint64
+    retained_refs uint64
+    newer uint64
+    release_reason uint64
+    release_has_frame uint64
+    release_seq uint64
+}
+
+type Stp_Send_Unit struct {
+    state uint64
+    source uint64
+    id uint64
+    offset uint64
+    len uint64
+    width uint64
+    k uint64
+    n uint64
+    planned uint64
+    sent uint64
+    policy uint64
+    started uint64
+    expires uint64
+    original_duration uint64
+    original_done uint64
+    finalized uint64
+    lost uint64
+    rounds uint64
+    ready_order uint64
+    rescue_inflight uint64
+    base uint64
+    tail uint64
+    failed uint64
+    pool_next uint64
+    pool_prev uint64
+    budget_active uint64
+    budget_reported uint64
+    codec_stamp uint64
+    sealed uint64
+    last_send uint64
+    delivered uint64
+}
+
+type Stp_Send_Queue struct {
+    sources *Stp_Send_Source
+    source_count uint64
+    units *Stp_Send_Unit
+    unit_count uint64
+    ids *Stp_Send_Ids
+    head uint64
+    tail uint64
+    active uint64
+    unit uint64
+    filled uint64
+    target_us uint64
+    min_bytes uint64
+    max_bytes uint64
+    rate uint64
+    overhead_ppm uint64
+    now uint64
+    rtt_ns uint64
+    forget_rtt_ns uint64
+    p4_gate uint64
+    p4_gate_resume_ns uint64
+    p4_gate_last_ns uint64
+    p4_outage uint64
+    retained_bytes uint64
+    retained_limit uint64
+    retained_slots uint64
+    fec uint64
+    unit_cap uint64
+    packet_class uint64
+    packet_has_class uint64
+    pending uint64
+    pending_len uint64
+    pending_kind uint64
+    packet_bytes uint64
+    scratch_written uint64
+    ready_clock uint64
+    no_chop uint64
+    unit_free uint64
+    unit_live uint64
+    live_units uint64
+    unit_visits uint64
+    release_cursor uint64
+    queued_account *Stp_Send_Account
+    received_cell *uint64
+    confirmed_cell *uint64
+    queued_owned uint64
+    queued_unretired uint64
+    queued_staged uint64
+    queued_staged_seq uint64
+    queued_owned_messages uint64
+    queued_unretired_messages uint64
+    queued_staged_messages uint64
+    queued_has_frame uint64
+    queued_frame uint64
+    queued_has_commit uint64
+    queued_committed uint64
+    slipstream_info Stp_Slipstream_Info
+    event_info Stp_Event_Repair_Info
+    budget_info Stp_Budget_Base_Info
+    category_bonus_messages uint64
+    category_bonus_repairs uint64
+    budget_enabled uint64
+    budget_have_root uint64
+    budget_root uint64
+    stats_pending uint64
+    stats_seq uint64
+    stats_sources uint64
+    stats_repairs uint64
+    stats_budget_sources uint64
+    stats_budget_repairs uint64
+}
+
+func stp_send_queue_init(q *Stp_Send_Queue, sources *Stp_Send_Source, count uint64, units *Stp_Send_Unit, unit_count uint64, ids *Stp_Send_Ids) void {
+    stp_send_queue_init_ready(q, sources, count, units, unit_count, ids, false)
+}
+
+func stp_send_queue_init_ready(q *Stp_Send_Queue, sources *Stp_Send_Source, count uint64, units *Stp_Send_Unit, unit_count uint64, ids *Stp_Send_Ids, precleared bool) void {
+    (q).filled = (0).(uint64)
+    (q).target_us = (0).(uint64)
+    (q).min_bytes = (0).(uint64)
+    (q).rate = (0).(uint64)
+    (q).overhead_ppm = (0).(uint64)
+    (q).now = (0).(uint64)
+    (q).rtt_ns = (0).(uint64)
+    (q).forget_rtt_ns = (0).(uint64)
+    (q).p4_gate = (0).(uint64)
+    (q).p4_gate_resume_ns = (0).(uint64)
+    (q).p4_gate_last_ns = (0).(uint64)
+    (q).p4_outage = (0).(uint64)
+    (q).retained_bytes = (0).(uint64)
+    (q).fec = (0).(uint64)
+    (q).packet_class = (0).(uint64)
+    (q).packet_has_class = (0).(uint64)
+    (q).pending = (0).(uint64)
+    (q).pending_len = (0).(uint64)
+    (q).pending_kind = (0).(uint64)
+    (q).packet_bytes = (0).(uint64)
+    (q).scratch_written = (0).(uint64)
+    (q).ready_clock = (0).(uint64)
+    (q).no_chop = (0).(uint64)
+    (q).sources = sources
+    (q).source_count = count
+    (q).units = units
+    (q).unit_count = unit_count
+    (q).ids = ids
+    (q).head = count
+    (q).tail = count
+    (q).active = count
+    (q).unit = unit_count
+    (q).max_bytes = (0xffff_ffff).(uint64)
+    (q).retained_limit = (67108864).(uint64)
+    (q).retained_slots = (4096).(uint64)
+    (q).unit_cap = (2097152).(uint64)
+    if (precleared == false) {
+        for var i uint64 = (0).(uint64); (i < count) {
+            (stp_send_at[Stp_Send_Source](sources, i)).state = (0).(uint64)
+            i += (1).(uint64)
+        }
+    }
+    (q).unit_free = (0).(uint64)
+    (q).unit_live = unit_count
+    (q).live_units = (0).(uint64)
+    (q).unit_visits = (0).(uint64)
+    (q).queued_account = null
+    (q).received_cell = null
+    (q).confirmed_cell = null
+    (q).queued_owned = (0).(uint64)
+    (q).queued_unretired = (0).(uint64)
+    (q).queued_staged = (0).(uint64)
+    (q).queued_owned_messages = (0).(uint64)
+    (q).queued_unretired_messages = (0).(uint64)
+    (q).queued_staged_messages = (0).(uint64)
+    (q).queued_staged_seq = (0).(uint64)
+    (q).queued_has_frame = (0).(uint64)
+    (q).queued_frame = (0).(uint64)
+    (q).queued_has_commit = (0).(uint64)
+    (q).queued_committed = (0).(uint64)
+    stp_zero[Stp_Slipstream_Info](*((q).slipstream_info))
+    stp_zero[Stp_Event_Repair_Info](*((q).event_info))
+    stp_zero[Stp_Budget_Base_Info](*((q).budget_info))
+    (q).category_bonus_messages = (0).(uint64)
+    (q).category_bonus_repairs = (0).(uint64)
+    (q).budget_enabled = (0).(uint64)
+    (q).budget_have_root = (0).(uint64)
+    (q).budget_root = (0).(uint64)
+    (q).stats_pending = (0).(uint64)
+    (q).stats_seq = (0).(uint64)
+    (q).stats_sources = (0).(uint64)
+    (q).stats_repairs = (0).(uint64)
+    (q).stats_budget_sources = (0).(uint64)
+    (q).stats_budget_repairs = (0).(uint64)
+    if (precleared == false) {
+        for var i uint64 = (0).(uint64); (i < unit_count) {
+            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit](units, i)
+            (u).state = (0).(uint64)
+            (u).codec_stamp = (0).(uint64)
+            (u).pool_next = (i + (1).(uint64))
+            (u).pool_prev = unit_count
+            i += (1).(uint64)
+        }
+    }
+}
+
+// Send account (Rust lockfree::Account + SendBudget release): one per endpoint
+// send lane (association x logical queue). The app owner is the only adder (it
+// charges bytes and one message permit before publishing a lane record); the
+// pump/core subtract. Every release advances *epoch and wakes the parked app
+// owner so a budget-refused try_send can retry (Rust SendBudget::released).
+type Stp_Send_Account struct { bytes uint64; messages uint64; epoch *uint64; ready *Stp_Ready }
+
+func stp_send_account_release(a *Stp_Send_Account, bytes uint64, messages uint64) void {
+    if ((a == null) || ((bytes == 0) && (messages == 0))) {
+        return
+    }
+    if (bytes != 0) {
+        stp_atomic_add(*((a).bytes), ((0).(uint64) - bytes))
+    }
+    if (messages != 0) {
+        stp_atomic_add(*((a).messages), ((0).(uint64) - messages))
+    }
+    if ((a).epoch != null) {
+        stp_atomic_add((a).epoch, (1).(uint64))
+    }
+    if ((a).ready != null) {
+        stp_ready_notify((a).ready)
+    }
+}
+
+// Exact QueuedLedger: endpoint charges before publishing a lane record; submit
+// adopts its charge (bytes and one message permit). Byte retirement follows the
+// units; the message permit retires only when the whole message has retired
+// (Rust retire(len, message_finished)). Both are held until the framing packet
+// is accepted by UDP, and until its target duplicate has committed. Account is
+// stable/aligned8 and outlives every queue that owns part of its charge.
+func stp_send_queued_release(q *Stp_Send_Queue, bytes uint64, messages uint64) void {
+    (q).queued_owned -= bytes
+    (q).queued_owned_messages -= messages
+    stp_send_account_release((q).queued_account, bytes, messages)
+    if (((q).queued_owned == 0) && ((q).queued_owned_messages == 0)) {
+        (q).queued_account = null
+    }
+}
+
+func stp_send_queued_retire(q *Stp_Send_Queue, bytes uint64, finished bool) void {
+    if (bytes > (q).queued_unretired) {
+        bytes = (q).queued_unretired
+    }
+    var messages uint64 = (0).(uint64)
+    if (finished && ((q).queued_unretired_messages != 0)) {
+        messages = (1).(uint64)
+    }
+    if ((bytes == 0) && (messages == 0)) {
+        return
+    }
+    (q).queued_unretired -= bytes
+    (q).queued_unretired_messages -= messages
+    if (((q).queued_has_frame != 0) && (((q).queued_has_commit == 0) || ((q).queued_committed < (q).queued_frame))) {
+        (q).queued_staged += bytes
+        (q).queued_staged_messages += messages
+        if ((q).queued_frame > (q).queued_staged_seq) {
+            (q).queued_staged_seq = (q).queued_frame
+        }
+    } else {
+        stp_send_queued_release(q, bytes, messages)
+    }
+}
+
+// Source cancelled before it retired (TU shrink): its unretired bytes and, if
+// the message had not finished retiring, its permit are released at once.
+func stp_send_queued_cancel(q *Stp_Send_Queue, bytes uint64, finished bool) void {
+    if ((q).queued_account == null) {
+        return
+    }
+    if (bytes > (q).queued_unretired) {
+        bytes = (q).queued_unretired
+    }
+    var messages uint64 = (0).(uint64)
+    if (!finished && ((q).queued_unretired_messages != 0)) {
+        messages = (1).(uint64)
+    }
+    (q).queued_unretired -= bytes
+    (q).queued_unretired_messages -= messages
+    stp_send_queued_release(q, bytes, messages)
+}
+
+func stp_send_queued_framed(q *Stp_Send_Queue, seq uint64) void {
+    (q).queued_has_frame = (1).(uint64)
+    (q).queued_frame = seq
+}
+
+func stp_send_queued_commit(q *Stp_Send_Queue, seq uint64) void {
+    (q).queued_has_commit = (1).(uint64)
+    (q).queued_committed = seq
+    if ((((q).queued_staged != 0) || ((q).queued_staged_messages != 0)) && (seq >= (q).queued_staged_seq)) {
+        var bytes uint64 = (q).queued_staged
+        var messages uint64 = (q).queued_staged_messages
+        (q).queued_staged = (0).(uint64)
+        (q).queued_staged_messages = (0).(uint64)
+        stp_send_queued_release(q, bytes, messages)
+    }
+}
+
+func stp_send_queued_drop(q *Stp_Send_Queue) void {
+    stp_send_queued_release(q, (q).queued_owned, (q).queued_owned_messages)
+    (q).queued_unretired = (0).(uint64)
+    (q).queued_staged = (0).(uint64)
+    (q).queued_unretired_messages = (0).(uint64)
+    (q).queued_staged_messages = (0).(uint64)
+    (q).queued_has_frame = (0).(uint64)
+    (q).queued_has_commit = (0).(uint64)
+    (q).queued_account = null
+    (q).received_cell = null
+    (q).confirmed_cell = null
+}
+
+func stp_send_event_accepted(q *Stp_Send_Queue, kind uint64) void {
+    if (kind == 0) {
+        ((q).event_info).accepted_early += (1).(uint64)
+    } else {
+        if (kind == 1) {
+            ((q).event_info).accepted_timeout += (1).(uint64)
+        } else {
+            ((q).event_info).accepted_ce += (1).(uint64)
+        }
+    }
+}
+
+#local func stp_send_budget_add(q *Stp_Send_Queue, counter *uint64, amount uint64) void {
+    if ((counter).* > ((0xffff_ffff_ffff_ffff).(uint64) - amount)) {
+        (counter).* = (0xffff_ffff_ffff_ffff).(uint64)
+        ((q).budget_info).counter_overflow = (1).(uint64)
+    } else {
+        (counter).* += amount
+    }
+}
+
+func stp_send_budget_refresh(q *Stp_Send_Queue, u *Stp_Send_Unit) void {
+    if (((u).budget_active == 0) || ((u).n <= ((u).k + (u).budget_reported))) {
+        return
+    }
+    var added uint64 = (((u).n - (u).k) - (u).budget_reported)
+    (u).budget_reported = ((u).n - (u).k)
+    stp_send_budget_add(q, *(((q).budget_info).planned_repairs), added)
+    stp_send_budget_add(q, *(((q).budget_info).demand_repairs), added)
+}
+
+func stp_send_stats_frame(q *Stp_Send_Queue, seq uint64, u *Stp_Send_Unit, ordinal uint64) void {
+    if (((q).stats_pending == 0) || ((q).stats_seq != seq)) {
+        (q).stats_pending = (1).(uint64)
+        (q).stats_seq = seq
+        (q).stats_sources = (0).(uint64)
+        (q).stats_repairs = (0).(uint64)
+        (q).stats_budget_sources = (0).(uint64)
+        (q).stats_budget_repairs = (0).(uint64)
+    }
+    if (ordinal < (u).k) {
+        (q).stats_sources += (1).(uint64)
+        if ((u).budget_active != 0) {
+            (q).stats_budget_sources += (1).(uint64)
+        }
+    } else {
+        (q).stats_repairs += (1).(uint64)
+        if ((u).budget_active != 0) {
+            (q).stats_budget_repairs += (1).(uint64)
+        }
+    }
+}
+
+func stp_send_stats_committed(q *Stp_Send_Queue, seq uint64) void {
+    if (((q).stats_pending == 0) || (seq < (q).stats_seq)) {
+        return
+    }
+    if (seq == (q).stats_seq) {
+        ((q).event_info).repairs_emitted += (q).stats_repairs
+        stp_send_budget_add(q, *(((q).budget_info).sources_emitted), (q).stats_budget_sources)
+        stp_send_budget_add(q, *(((q).budget_info).repairs_emitted), (q).stats_budget_repairs)
+    }
+    (q).stats_pending = (0).(uint64)
+}
+
+func stp_send_stats_abandon(q *Stp_Send_Queue, seq uint64) void {
+    if (((q).stats_pending != 0) && ((q).stats_seq == seq)) {
+        (q).stats_pending = (0).(uint64)
+    }
+}
+
+func stp_send_capacity(q *Stp_Send_Queue) uint64 {
+    var target uint64 = (((q).target_us * (q).rate) / (1000000).(uint64))
+    if ((q).overhead_ppm != 0) {
+        target = ((target * (1000000).(uint64)) / ((1000000).(uint64) + (q).overhead_ppm))
+    }
+    if (target < (q).min_bytes) {
+        target = (q).min_bytes
+    }
+    if (target > (q).max_bytes) {
+        target = (q).max_bytes
+    }
+    return target
+}
+
+func stp_send_source_unref(q *Stp_Send_Queue, index uint64) void {
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, index)
+    if ((s).refs > 0) {
+        (s).refs -= (1).(uint64)
+    }
+    if (((s).refs == 0) && ((s).state == 3)) {
+        if ((s).root_live != 0) {
+            stp_send_id_release((q).ids)
+            (s).root_live = (0).(uint64)
+        }
+        (s).state = (4).(uint64)
+    }
+}
+
+func stp_send_drop_unit(q *Stp_Send_Queue, index uint64) void {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    if ((u).state == 0) {
+        return
+    }
+    if (((u).state == 3) || ((u).state == 4)) {
+        var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+        (source).retained_refs -= (1).(uint64)
+        if ((source).retained_refs == 0) {
+            (q).retained_bytes -= (source).len
+        }
+    }
+    if ((u).pool_prev < (q).unit_count) {
+        (stp_send_at[Stp_Send_Unit]((q).units, (u).pool_prev)).pool_next = (u).pool_next
+    } else {
+        (q).unit_live = (u).pool_next
+    }
+    if ((u).pool_next < (q).unit_count) {
+        (stp_send_at[Stp_Send_Unit]((q).units, (u).pool_next)).pool_prev = (u).pool_prev
+    }
+    (q).live_units -= (1).(uint64)
+    (u).pool_next = (q).unit_free
+    (u).pool_prev = (q).unit_count
+    (q).unit_free = index
+    stp_send_id_release((q).ids)
+    var source uint64 = (u).source
+    (u).codec_stamp = (0).(uint64)
+    (u).state = (0).(uint64)
+    stp_send_source_unref(q, source)
+}
+
+func stp_send_sat_add(a uint64, b uint64) uint64 {
+    if (b > ((0xffff_ffff_ffff_ffff).(uint64) - a)) {
+        return (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    return (a + b)
+}
+
+const STP_FORGET_FLOOR_NS = 250000000
+const STP_FORGET_ACK_NS = 10000000
+// v7 sender hold (Rust 15f7217, Brevis cc3c4f0a2): the cap (c) does not fire while the
+// connection has had no positive receipt for this long, nor before one current hold
+// after receipts resume.
+const STP_P4_GATE_SILENCE_NS = 250000000
+
+// The forget hold with the queue's CURRENT rtt values.
+func stp_send_forget_hold(q *Stp_Send_Queue) uint64 {
+    var loss uint64 = stp_send_sat_add(stp_send_sat_add((q).rtt_ns, (q).rtt_ns), STP_FORGET_ACK_NS)
+    var hold uint64 = stp_send_sat_add(loss, stp_send_sat_add(stp_send_sat_add((q).forget_rtt_ns, (q).forget_rtt_ns), STP_FORGET_ACK_NS))
+    if (hold < STP_FORGET_FLOOR_NS) {
+        hold = STP_FORGET_FLOOR_NS
+    }
+    return hold
+}
+
+func stp_send_delay_deadline(q *Stp_Send_Queue, u *Stp_Send_Unit) void {
+    (u).expires = stp_send_sat_add((u).last_send, stp_send_forget_hold(q))
+}
+
+// Set at every send tick: when positive receipts resumed after >= the silence mark, the
+// latest positive receipt, and whether the connection is in outage.
+func stp_send_p4_service(q *Stp_Send_Queue, resume_ns uint64, last_receipt_ns uint64, outage bool) void {
+    (q).p4_gate = (1).(uint64)
+    (q).p4_gate_resume_ns = resume_ns
+    (q).p4_gate_last_ns = last_receipt_ns
+    (q).p4_outage = outage.(uint64)
+}
+
+// The cap (c) may forget a unit only when it is delivered enough, or every symbol sent
+// for it is resolved (Rust f4b05a5: a short unit's unresolved tail is declared lost by
+// the loss timer after the hold) AND no repair is due (Rust 7e8546b: sent < n is a
+// repair queued or owed by the plan), unless the connection is in outage.
+// "Delivered enough" is Rust's p4_delivered_enough (87a5023 src/stp.rs:1375, from
+// 4fae8bd): k_g + 2 receipts in EVERY coding group. A unit has more than one group only
+// when k > 64000 (src/fec.rs:217), and a wire unit has k <= ceil(2 MiB / 116) = 18079
+// (wire_fec_layout, src/stp.rs:2110; here unit_cap <= 2 MiB, width >= 116). Every unit
+// therefore has one group, and the total k + 2 below is exactly Rust's check.
+func stp_send_cap_may_forget(q *Stp_Send_Queue, u *Stp_Send_Unit) bool {
+    return ((u).delivered >= ((u).k + (2).(uint64))) || (((u).finalized >= (u).sent) && (((q).p4_outage != 0) || ((u).sent >= (u).n)))
+}
+
+// When the cap fires for a sealed unit, ignoring the silence gate. Once serviced, the
+// hold is also measured with the CURRENT hold (a stall inflates rtt_mean and with it
+// the loss timeout) from the last accepted send and from resumed receipts.
+func stp_send_cap_at(q *Stp_Send_Queue, u *Stp_Send_Unit) uint64 {
+    var at uint64 = (u).expires
+    if ((q).p4_gate == 0) {
+        return at
+    }
+    var hold uint64 = stp_send_forget_hold(q)
+    var current uint64 = stp_send_sat_add((u).last_send, hold)
+    if (current > at) {
+        at = current
+    }
+    var floor uint64 = stp_send_sat_add((q).p4_gate_resume_ns, hold)
+    if (floor > at) {
+        at = floor
+    }
+    return at
+}
+
+// The wake for the cap of a sealed unit: never while the cap may not forget it, and none
+// past the silence mark (a receipt wakes the pump anyway).
+func stp_send_cap_due(q *Stp_Send_Queue, u *Stp_Send_Unit) uint64 {
+    if (((u).sealed == 0) || ((u).policy != 4) || !stp_send_cap_may_forget(q, u)) {
+        return (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    var at uint64 = stp_send_cap_at(q, u)
+    if (((q).p4_gate != 0) && (at >= stp_send_sat_add((q).p4_gate_last_ns, STP_P4_GATE_SILENCE_NS))) {
+        return (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    return at
+}
+
+func stp_send_delay_done(q *Stp_Send_Queue, index uint64) bool {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    if (((u).policy != 4) || ((u).sealed == 0)) {
+        return false
+    }
+    if ((u).delivered >= ((u).k + (2).(uint64))) {
+        stp_send_drop_unit(q, index)
+        return true
+    }
+    if (((u).finalized >= (u).sent) && ((u).sent >= (u).n)) {
+        stp_send_drop_unit(q, index)
+        return true
+    }
+    if ((stp_send_at[Stp_Send_Source]((q).sources, (u).source)).newer != 0) {
+        stp_send_drop_unit(q, index)
+        return true
+    }
+    // No positive receipt for a while: the path may be stalled with our symbols in it.
+    if (((q).p4_gate != 0) && ((q).now >= stp_send_sat_add((q).p4_gate_last_ns, STP_P4_GATE_SILENCE_NS))) {
+        return false
+    }
+    if ((stp_send_cap_at(q, u) <= (q).now) && stp_send_cap_may_forget(q, u)) {
+        stp_send_drop_unit(q, index)
+        return true
+    }
+    return false
+}
+
+func stp_send_rescue_plan_unit(u *Stp_Send_Unit) void {
+    if ((((u).policy == 1) || ((u).policy == 4)) || ((u).finalized < (u).sent)) {
+        return
+    }
+    if (((u).policy != 0) && (((u).sent < (u).n) || ((u).rounds >= 3))) {
+        return
+    }
+    var delivered uint64 = (0).(uint64)
+    if ((u).sent > (u).lost) {
+        delivered = ((u).sent - (u).lost)
+    }
+    var deficit uint64 = (0).(uint64)
+    if (((u).k + (2).(uint64)) > delivered) {
+        deficit = (((u).k + (2).(uint64)) - delivered)
+    }
+    var n uint64 = ((u).sent + deficit)
+    if (n < (u).n) {
+        n = (u).n
+    }
+    if (((u).policy != 0) && (n > (((u).k * (2).(uint64)) + (2).(uint64)))) {
+        n = (((u).k * (2).(uint64)) + (2).(uint64))
+    }
+    if (n > 0xffff_ffff) {
+        n = (0xffff_ffff).(uint64)
+    }
+    (u).n = n
+}
+
+func stp_send_retain(q *Stp_Send_Queue, index uint64) void {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    if (((((u).failed != 0) || ((u).policy == 1)) || ((source).len > (q).retained_limit)) || ((q).retained_slots == 0)) {
+        stp_send_drop_unit(q, index)
+        return
+    }
+    for true {
+        var oldest uint64 = (q).unit_count
+        var expires uint64 = (0xffff_ffff_ffff_ffff).(uint64)
+        var count uint64 = (0).(uint64)
+        for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+            var r *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+            (q).unit_visits += (1).(uint64)
+            if (((r).state == 3) || ((r).state == 4)) {
+                count += (1).(uint64)
+                var age uint64 = (r).expires
+                if ((r).policy == 4) {
+                    age = (r).last_send
+                }
+                if ((((r).policy != 4) || ((r).sealed != 0)) && (((oldest == (q).unit_count) || (age < expires)) || ((age == expires) && (i < oldest)))) {
+                    oldest = i
+                    expires = age
+                }
+            }
+            i = (r).pool_next
+        }
+        var charge uint64 = (0).(uint64)
+        if ((source).retained_refs == 0) {
+            charge = (source).len
+        }
+        if (((q).retained_bytes <= ((q).retained_limit - charge)) && (count < (q).retained_slots)) {
+            break
+        }
+        if (oldest == (q).unit_count) {
+            stp_send_drop_unit(q, index)
+            return
+        }
+        stp_send_drop_unit(q, oldest)
+    }
+    (u).state = (3).(uint64)
+    if ((source).retained_refs == 0) {
+        (q).retained_bytes += (source).len
+    }
+    (source).retained_refs += (1).(uint64)
+    var hold uint64 = (0xffff_ffff_ffff_ffff).(uint64)
+    if ((q).rtt_ns <= 0x1fff_ffff_ffff_ffff) {
+        hold = ((q).rtt_ns * (8).(uint64))
+    }
+    if (hold < 2000000000) {
+        hold = (2000000000).(uint64)
+    }
+    if ((u).original_done == 0) {
+        (u).original_duration = (0).(uint64)
+        if ((q).now > (u).started) {
+            (u).original_duration = ((q).now - (u).started)
+        }
+        (u).original_done = (1).(uint64)
+        (u).expires = stp_send_sat_add((q).now, stp_send_sat_add(hold, (u).original_duration))
+    }
+    if ((u).policy == 0) {
+        (u).expires = stp_send_sat_add((q).now, stp_send_sat_add(hold, (u).original_duration))
+    }
+    if ((u).policy == 4) {
+        (u).expires = (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    if (((u).sent > 0) && ((u).sent < (u).n)) {
+        (u).state = (4).(uint64)
+        (q).ready_clock += (1).(uint64)
+        (u).ready_order = (q).ready_clock
+    }
+}
+
+func stp_send_reclaim(q *Stp_Send_Queue) void {
+    if (((q).pending == 0) && ((q).active < (q).source_count)) {
+        var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+        if ((q).unit < (q).unit_count) {
+            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+            if ((u).sent >= (u).n) {
+                var index uint64 = (q).unit
+                (q).unit = (q).unit_count
+                (q).filled -= (u).len
+                (s).charged -= (u).len
+                stp_send_queued_retire(q, (u).len, false)
+                stp_send_rescue_plan_unit(u)
+                stp_send_retain(q, index)
+            }
+        }
+        if ((((q).unit == (q).unit_count) && ((s).offset >= (s).len)) && ((s).emitted != 0)) {
+            (q).filled -= (s).charged
+            stp_send_queued_retire(q, (s).charged, true)
+            (s).charged = (0).(uint64)
+            (s).state = (3).(uint64)
+            (q).active = (q).source_count
+            if ((s).refs == 0) {
+                if ((s).root_live != 0) {
+                    stp_send_id_release((q).ids)
+                    (s).root_live = (0).(uint64)
+                }
+                (s).state = (4).(uint64)
+            }
+        }
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        var next uint64 = (u).pool_next
+        (q).unit_visits += (1).(uint64)
+        if ((u).policy == 4) {
+            stp_send_delay_done(q, i)
+        } else {
+            if ((((u).state == 3) || ((u).state == 4)) && ((u).expires <= (q).now)) {
+                stp_send_drop_unit(q, i)
+            }
+        }
+        i = next
+    }
+}
+
+func stp_send_submit(q *Stp_Send_Queue, data [*]uint8, len uint64, class uint64, token uint64) bool {
+    stp_send_reclaim(q)
+    if (len > STP_MAX_MESSAGE_BYTES) {
+        return false
+    }
+    var capacity uint64 = stp_send_capacity(q)
+    if (((q).filled != 0) && (((q).filled > capacity) || (len > (capacity - (q).filled)))) {
+        return false
+    }
+    var slot uint64 = (0).(uint64)
+    for ((slot < (q).source_count) && ((stp_send_at[Stp_Send_Source]((q).sources, slot)).state != 0)) {
+        slot += (1).(uint64)
+    }
+    if (slot == (q).source_count) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < (q).source_count) {
+        var prior *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+        if ((prior).state != 0) {
+            (prior).newer = (1).(uint64)
+        }
+        i += (1).(uint64)
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var prior *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        var next uint64 = (prior).pool_next
+        if (((prior).policy == 4) && ((prior).sealed != 0)) {
+            stp_send_drop_unit(q, i)
+        }
+        i = next
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, slot)
+    (s).newer = (0).(uint64)
+    (s).retained_refs = (0).(uint64)
+    (s).data = data
+    (s).len = len
+    (s).class = class
+    (s).token = token
+    (s).state = (1).(uint64)
+    (s).next = (q).source_count
+    (s).offset = (0).(uint64)
+    (s).refs = (0).(uint64)
+    (s).root_live = (0).(uint64)
+    (s).emitted = (0).(uint64)
+    (s).charged = len
+    (s).segmented = (0).(uint64)
+    (s).release_reason = STP_SOURCE_RELEASE_NORMAL
+    (s).release_has_frame = (0).(uint64)
+    (s).release_seq = (0).(uint64)
+    if ((q).tail < (q).source_count) {
+        (stp_send_at[Stp_Send_Source]((q).sources, (q).tail)).next = slot
+    } else {
+        (q).head = slot
+    }
+    (q).tail = slot
+    (q).filled += len
+    if ((q).queued_account != null) {
+        (q).queued_owned += len
+        (q).queued_unretired += len
+        (q).queued_owned_messages += (1).(uint64)
+        (q).queued_unretired_messages += (1).(uint64)
+    }
+    return true
+}
+
+func stp_send_free_bytes(q *Stp_Send_Queue) uint64 {
+    stp_send_reclaim(q)
+    if ((q).filled == 0) {
+        return (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    var cap uint64 = stp_send_capacity(q)
+    if (cap <= (q).filled) {
+        return (0).(uint64)
+    }
+    return (cap - (q).filled)
+}
+
+func stp_send_source_release_ready(q *Stp_Send_Queue, s *Stp_Send_Source) bool {
+    return ((((s).release_reason != STP_SOURCE_RELEASE_NORMAL) || ((s).release_has_frame == 0)) || (((q).queued_has_commit != 0) && ((q).queued_committed >= (s).release_seq)))
+}
+
+func stp_send_source_stop(q *Stp_Send_Queue, s *Stp_Send_Source) void {
+    if (((s).state != 0) && ((s).release_reason == STP_SOURCE_RELEASE_NORMAL)) {
+        if (((s).state != 4) || (stp_send_source_release_ready(q, s) == false)) {
+            (s).release_reason = STP_SOURCE_RELEASE_STOPPED
+        }
+    }
+    (s).release_has_frame = (0).(uint64)
+}
+
+func stp_send_take_released(q *Stp_Send_Queue) uint64 {
+    stp_send_reclaim(q)
+    for var i uint64 = (0).(uint64); (i < (q).source_count) {
+        var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+        if (((s).state == 4) && stp_send_source_release_ready(q, s)) {
+            (s).state = (0).(uint64)
+            return (i + (1).(uint64))
+        }
+        i += (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+func stp_send_begin_packet(q *Stp_Send_Queue) void {
+    (q).packet_has_class = (0).(uint64)
+    (q).packet_bytes = (0).(uint64)
+}
+
+func stp_send_start(q *Stp_Send_Queue) bool {
+    stp_send_reclaim(q)
+    if ((q).active < (q).source_count) {
+        return true
+    }
+    if ((q).head >= (q).source_count) {
+        return false
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).head)
+    if (stp_send_id_acquire((q).ids, *((s).root)) == false) {
+        return false
+    }
+    (s).root_live = (1).(uint64)
+    (q).active = (q).head
+    (q).head = (s).next
+    (s).state = (2).(uint64)
+    if ((q).head == (q).source_count) {
+        (q).tail = (q).source_count
+    }
+    return true
+}
+
+func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) bool {
+    if (((((q).pending != 0) || ((q).unit < (q).unit_count)) || (stp_send_start(q) == false)) || (payload < STP_MIN_DATA_BYTES)) {
+        return false
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+    if (((s).segmented == 0) && ((s).len <= (payload - (3).(uint64)))) {
+        return false
+    }
+    var cap uint64 = (q).unit_cap
+    if ((cap < STP_MIN_UNIT_BYTES) || (cap > 2097152)) {
+        return false
+    }
+    if ((s).len > cap) {
+        (s).segmented = (1).(uint64)
+    }
+    var len uint64 = stp_send_unit_len(((s).len - (s).offset), cap)
+    var width uint64 = (payload - (21).(uint64))
+    if ((s).segmented != 0) {
+        width = (payload - (37).(uint64))
+    }
+    if (width > 16383) {
+        width = (16383).(uint64)
+    }
+    if (width > (len - (1).(uint64))) {
+        width = (len - (1).(uint64))
+    }
+    if (width < STP_MIN_SYMBOL_BYTES) {
+        return false
+    }
+    var k uint64 = (((len + width) - (1).(uint64)) / width)
+    if ((n < k) || (n > 0xffff_ffff)) {
+        return false
+    }
+    var index uint64 = (q).unit_free
+    if (index == (q).unit_count) {
+        return false
+    }
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    if ((s).segmented != 0) {
+        if (stp_send_id_acquire((q).ids, *((u).id)) == false) {
+            return false
+        }
+    } else {
+        (u).id = (s).root
+        (s).root_live = (0).(uint64)
+    }
+    (q).unit_free = (u).pool_next
+    (u).pool_next = (q).unit_live
+    (u).pool_prev = (q).unit_count
+    if ((q).unit_live < (q).unit_count) {
+        (stp_send_at[Stp_Send_Unit]((q).units, (q).unit_live)).pool_prev = index
+    }
+    (q).unit_live = index
+    (q).live_units += (1).(uint64)
+    (u).codec_stamp = (0).(uint64)
+    (u).sealed = (0).(uint64)
+    (u).last_send = (0).(uint64)
+    (u).state = (2).(uint64)
+    (u).source = (q).active
+    (u).offset = (s).offset
+    (u).len = len
+    (u).width = width
+    (u).k = k
+    (u).n = n
+    (u).planned = n
+    (u).sent = (0).(uint64)
+    (u).policy = policy
+    (u).started = (q).now
+    (u).expires = (0xffff_ffff_ffff_ffff).(uint64)
+    (u).original_done = (0).(uint64)
+    (u).delivered = (0).(uint64)
+    (u).finalized = (0).(uint64)
+    (u).lost = (0).(uint64)
+    (u).rounds = (0).(uint64)
+    (u).ready_order = (0).(uint64)
+    (u).rescue_inflight = (0).(uint64)
+    (u).base = (n - k)
+    (u).tail = (0).(uint64)
+    (u).failed = (0).(uint64)
+    (u).budget_active = ((((q).budget_enabled != 0) && (policy == 4))).(uint64)
+    (u).budget_reported = (0).(uint64)
+    if ((u).budget_active != 0) {
+        if (((q).budget_have_root == 0) || ((q).budget_root != (s).root)) {
+            (q).budget_have_root = (1).(uint64)
+            (q).budget_root = (s).root
+            stp_send_budget_add(q, *(((q).budget_info).roots), (1).(uint64))
+        }
+        stp_send_budget_add(q, *(((q).budget_info).source_symbols), k)
+        stp_send_budget_add(q, *(((q).budget_info).repair_limit), ((0xffff_ffff).(uint64) - k))
+        stp_send_budget_refresh(q, u)
+    }
+    (s).refs += (1).(uint64)
+    (q).unit = index
+    return true
+}
+
+func stp_send_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_Frame) uint64 {
+    if ((((((q).pending != 0) || (space > payload)) || (payload > 65535)) || (space < 3)) || (stp_send_start(q) == false)) {
+        return (0).(uint64)
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+    if (((q).packet_has_class != 0) && ((q).packet_class != (s).class)) {
+        return (0).(uint64)
+    }
+    (f).id = (s).root
+    (f).offset = (s).offset
+    (f).root = (s).root
+    (f).total = (s).len
+    (f).data = ((s).data + (s).offset)
+    var remaining uint64 = ((s).len - (s).offset)
+    if ((((q).unit < (q).unit_count) || ((s).segmented != 0)) || (((q).fec != 0) && ((s).len > (payload - (3).(uint64))))) {
+        if ((q).unit >= (q).unit_count) {
+            return (3).(uint64)
+        }
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+        var header uint64 = (21).(uint64)
+        (f).kind = (4).(uint64)
+        if ((u).len < (s).len) {
+            header = (37).(uint64)
+            (f).kind = (6).(uint64)
+        }
+        if (space < (header + (u).width)) {
+            return (0).(uint64)
+        }
+        (f).id = (u).id
+        (f).block_id = (u).sent
+        (f).unit_len = (u).len
+        (f).block_bytes = (u).width
+        (f).unit_offset = (u).offset
+        (f).len = (u).width
+        (f).data = null
+        if ((u).sent < (u).k) {
+            var start uint64 = ((u).sent * (u).width)
+            (f).len = ((u).len - start)
+            if ((f).len > (u).width) {
+                (f).len = (u).width
+            }
+            (f).data = ((s).data + ((u).offset + start))
+        }
+        (q).pending = (1).(uint64)
+        (q).pending_len = (f).len
+        (q).pending_kind = (f).kind
+        if ((f).data == null) {
+            return (2).(uint64)
+        }
+        return (1).(uint64)
+    }
+    var header uint64 = (15).(uint64)
+    (f).kind = (2).(uint64)
+    if (((s).offset == 0) && ((remaining + (3).(uint64)) <= space)) {
+        header = (3).(uint64)
+        (f).kind = (1).(uint64)
+    }
+    if (((((f).kind != 1) && ((s).offset == 0)) && ((s).len <= (payload - (3).(uint64)))) && ((q).no_chop != 0)) {
+        return (0).(uint64)
+    }
+    if ((space < header) || ((space == header) && (remaining != 0))) {
+        return (0).(uint64)
+    }
+    (f).len = remaining
+    if ((f).len > (space - header)) {
+        (f).len = (space - header)
+    }
+    if (((f).kind != 1) && ((f).len == remaining)) {
+        (f).kind = (3).(uint64)
+    }
+    (q).pending = (1).(uint64)
+    (q).pending_len = (f).len
+    (q).pending_kind = (f).kind
+    return (1).(uint64)
+}
+
+func stp_send_cancel(q *Stp_Send_Queue) void {
+    (q).pending = (0).(uint64)
+}
+
+func stp_send_accept(q *Stp_Send_Queue) bool {
+    if (((q).pending == 0) || ((q).active >= (q).source_count)) {
+        return false
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+    (s).emitted = (1).(uint64)
+    (q).packet_class = (s).class
+    (q).packet_has_class = (1).(uint64)
+    var header uint64 = (15).(uint64)
+    if ((q).pending_kind == 1) {
+        header = (3).(uint64)
+    }
+    if ((q).pending_kind >= 4) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+        (u).sent += (1).(uint64)
+        header = (21).(uint64)
+        if ((q).pending_kind == 6) {
+            header = (37).(uint64)
+        }
+        if ((u).sent == (u).n) {
+            (s).offset += (u).len
+        }
+    } else {
+        (s).offset += (q).pending_len
+    }
+    (q).packet_bytes += (header + (q).pending_len)
+    (q).pending = (0).(uint64)
+    return true
+}
+
+func stp_send_fill_tier(q *Stp_Send_Queue, payload uint64, space uint64) uint64 {
+    stp_send_reclaim(q)
+    var index uint64 = (q).active
+    if (index >= (q).source_count) {
+        index = (q).head
+    }
+    if (((index >= (q).source_count) || ((q).unit < (q).unit_count)) || (payload < 3)) {
+        return (0).(uint64)
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, index)
+    if (((q).packet_has_class != 0) && ((q).packet_class != (s).class)) {
+        return (0).(uint64)
+    }
+    if (((s).segmented != 0) || ((s).len > (payload - (3).(uint64)))) {
+        return (0).(uint64)
+    }
+    if (((s).offset == 0) && (((s).len + (3).(uint64)) <= space)) {
+        return (1).(uint64)
+    }
+    if (space <= 15) {
+        return (0).(uint64)
+    }
+    var prefix uint64 = (space - (15).(uint64))
+    if ((s).offset != 0) {
+        if (((s).len - (s).offset) <= prefix) {
+            return (3).(uint64)
+        }
+        return (0).(uint64)
+    }
+    if (prefix > (s).len) {
+        prefix = (s).len
+    }
+    if ((payload >= 15) && (((s).len - prefix) <= (payload - (15).(uint64)))) {
+        return (3).(uint64)
+    }
+    return (0).(uint64)
+}
+
+func stp_send_pack_plain(q *Stp_Send_Queue, out [*]uint8, payload uint64, scratch *Stp_Send_Frame, written *uint64) bool {
+    if ((((q).fec != 0) || (payload < 3)) || (payload > 65535)) {
+        return false
+    }
+    stp_send_begin_packet(q)
+    var used uint64 = (0).(uint64)
+    for ((used + (3).(uint64)) <= payload) {
+        if ((used != 0) && (stp_send_fill_tier(q, payload, (payload - used)) == 0)) {
+            break
+        }
+        if (stp_send_peek(q, payload, (payload - used), scratch) != 1) {
+            break
+        }
+        if (stp_send_frame_write(scratch, (out + used), (payload - used), *((q).scratch_written)) == false) {
+            stp_send_cancel(q)
+            return false
+        }
+        stp_send_accept(q)
+        used += (q).scratch_written
+    }
+    if (used == 0) {
+        (written).* = (0).(uint64)
+        return false
+    }
+    stp_fill((out + used), ((payload - used) * sizeof(uint8).(uint64)), 255)
+    (written).* = payload
+    return true
+}
+
+func stp_send_take_released_step(q *Stp_Send_Queue) uint64 {
+    var seen uint64 = (0).(uint64)
+    for ((seen < 32) && (seen < (q).source_count)) {
+        var i uint64 = (q).release_cursor
+        (q).release_cursor = ((i + (1).(uint64)) % (q).source_count)
+        seen += (1).(uint64)
+        var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+        if (((s).state == 4) && stp_send_source_release_ready(q, s)) {
+            (s).state = (0).(uint64)
+            return (i + (1).(uint64))
+        }
+    }
+    return (0).(uint64)
+}
+
+// App-visible delivery counters (Stp_Endpoint_Ledger), once per positive tag
+// receipt, whether or not its unit is still retained: packets, and their source
+// bytes (packet width each; repair packets count too, so whole delivery is an
+// estimate that errs towards "delivered").
+func stp_send_delivery_count(q *Stp_Send_Queue, count uint64, bytes uint64) void {
+    if ((q).received_cell != null) {
+        stp_atomic_add((q).received_cell, count)
+    }
+    if ((q).confirmed_cell != null) {
+        stp_atomic_add((q).confirmed_cell, bytes)
+    }
+}

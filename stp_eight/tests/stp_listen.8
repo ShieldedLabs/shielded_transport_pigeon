@@ -1,0 +1,405 @@
+// Dynamic listen identities over the public API (stp_eight/stp/package.8),
+// one process, loopback, Noise:
+//   0. config port 0 binds an OS-chosen port, stp_local_port reports it, and
+//      address text round-trips;
+//   1. a connect before any listen is not accepted;
+//   2. after stp_try_listen a connect from a key that is not listening succeeds,
+//      with a message each way;
+//   3. stp_stop_listen refuses new handshakes at once and keeps the association;
+//   4. listen race: try_listen, try_listen, stop_listen with no pump between:
+//      not listening;
+//   5. stop_listen then try_listen: listening;
+//   6. a client that restarts on the same port and key is refused by a server
+//      that no longer listens (strict responder rule: only listening identities
+//      answer a hello); the server's other associations keep working;
+//   7. one buffer sent twice and freed while in flight arrives both times;
+//   8. the datagram tier: two socketless contexts, datagrams moved by hand
+//      (stp_datagram_pump_drain / _ingest), connect and a message each way;
+//   9. no plaintext profile: a hello with the former developer plaintext
+//      selector gets no reply from a listening endpoint, a plaintext identity
+//      cannot connect, and address text with that selector does not parse.
+// Prints one PASS/FAIL line per check; exits 0 when all pass.
+// Build: 8.exe stp_eight/tests/stp_listen.8 -out build/tests/stp_listen
+#import stp "../stp"
+#import fmt "format"
+#import os "os"
+
+type Node struct {
+    memory *stp.Stp_Memory
+    ctx *stp.Stp_Ctx
+    identity stp.Stp_Endpoint_Identity
+    port uint64
+    connected uint64
+    disconnected uint64
+    failed uint64
+    received uint64
+    sum uint64
+    hash [64]uint8 // last Connected association
+    reply [64]uint8 // association of the last Received message
+}
+
+#local var nodes [7]Node
+#local var failures uint64 = 0
+
+#local func secret(key uint8, out [*]uint8) void {
+    for i := 0.(uint64); i < 32 { out[i] = (key * 37 + i.(uint8) * 11 + 5).(uint8); i += 1 }
+}
+
+#local func fnv(p [*]uint8, len uint64) uint64 {
+    var h uint64 = 0xcbf29ce484222325
+    for i := 0.(uint64); i < len { h = (h ^ p[i].(uint64)) * 0x100000001b3; i += 1 }
+    return h
+}
+
+#local func start(n *Node, key uint8, port uint64) void {
+    n.memory = stp.stp_memory_init(1 << 30, 1 << 29)
+    assert(n.memory != null)
+    var c stp.Stp_Context_Config
+    stp.stp_context_config_default(*c, 16777344)
+    c.ip[15] = 1
+    c.port = port
+    n.ctx = stp.stp_context_init(n.memory, *c)
+    assert(n.ctx != null)
+    n.port = stp.stp_local_port(n.ctx)
+    n.identity.magic = stp.STP_MAGIC1_NOISE
+    secret(key, n.identity.secret.data)
+    stp.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
+}
+
+#local func stop(n *Node) void {
+    stp.stp_destroy(n.ctx)
+    stp.stp_memory_cleanup(n.memory)
+    n.ctx = null
+    n.memory = null
+    n.connected = 0
+}
+
+#local func step(n *Node) void {
+    if n.ctx == null { return }
+    var until = stp.stp_now() + 2000000
+    stp.stp_pump_ingest(n.ctx, 64, until)
+    stp.stp_pump_epoch(n.ctx, until, 256)
+    for var e = stp.stp_next_event(n.ctx); e != null {
+        if e.kind == stp.STP_EVENT_CONNECTED { n.connected += 1; n.hash = e.handshake_hash }
+        if e.kind == stp.STP_EVENT_RECEIVED {
+            n.received += 1
+            n.reply = e.handshake_hash
+            n.sum = fnv(e.data.data, e.data.count.(uint64))
+        }
+        if e.kind == stp.STP_EVENT_DISCONNECTED { n.disconnected += 1 }
+        if e.kind == stp.STP_EVENT_CONNECT_FAILED { n.failed += 1 }
+        stp.stp_free_event(e)
+        e = stp.stp_next_event(n.ctx)
+    }
+}
+
+// Run every node for ms milliseconds.
+#local func run(ms uint64) void {
+    var until = stp.stp_now() + ms * 1000000
+    for stp.stp_now() < until {
+        for i := 0.(uint64); i < 7 { step(*nodes[i]); i += 1 }
+        stp.stp_pump_wait(nodes[0].ctx, stp.stp_now() + 200000)
+    }
+}
+
+// Run until node n is connected, or ms milliseconds pass.
+#local func run_until_connected(n *Node, ms uint64) bool {
+    var until = stp.stp_now() + ms * 1000000
+    for stp.stp_now() < until {
+        if n.connected != 0 { return true }
+        run(5)
+    }
+    return n.connected != 0
+}
+
+#local func check(ok bool, name string) void {
+    if ok { fmt.Println("PASS {}", name) } else { fmt.Println("FAIL {}", name); failures += 1 }
+}
+
+#local func connect(from *Node, to *Node) void {
+    var address stp.Stp_Endpoint_Address
+    address.ip[15] = 1; address.port = to.port; address.magic = stp.STP_MAGIC1_NOISE
+    address.public_key = to.identity.public_key
+    assert(stp.stp_try_connect(from.ctx, *from.identity, *address))
+}
+
+// Send len bytes from a to b, run until b receives it. A client sends on its
+// one association; the server answers on the association it last heard from.
+#local func exchange(a *Node, b *Node, len uint64, ms uint64) bool {
+    var hash = a.hash
+    if a == *nodes[0] { hash = a.reply }
+    var m = stp.stp_alloc(a.ctx, len)
+    for i := 0.(uint64); i < len { m[i] = ((i * 131 + len) % 251).(uint8); i += 1 }
+    var sum = fnv(m.data, len)
+    var want = b.received + 1
+    var sent = stp.stp_send_message(a.ctx, hash.data, m)
+    stp.stp_free(a.ctx, m.data)
+    if !sent { return false }
+    var until = stp.stp_now() + ms * 1000000
+    for stp.stp_now() < until && b.received < want { run(5) }
+    return b.received >= want && b.sum == sum
+}
+
+#local func address_text() bool {
+    var a stp.Stp_Endpoint_Address
+    a.ip[10] = 255; a.ip[11] = 255; a.ip[12] = 127; a.ip[15] = 1
+    a.port = 31300; a.magic = stp.STP_MAGIC1_NOISE
+    for i := 0.(uint64); i < 32 { a.public_key[i] = (i * 7 + 3).(uint8); i += 1 }
+    var out [128]uint8
+    var n = stp.stp_format_endpoint_address(*a, out[:])
+    fmt.Println("address text {}", out[0:n].(string))
+    var b stp.Stp_Endpoint_Address
+    if n == 0 || !stp.stp_parse_endpoint_address(*b, out[0:n]) { return false }
+    if b.port != a.port || b.magic != a.magic || fnv(b.ip.data, 16) != fnv(a.ip.data, 16) || fnv(b.public_key.data, 32) != fnv(a.public_key.data, 32) { return false }
+    var v6 = "[2001:db8::1]:9:-fCmrBqp:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    if !stp.stp_parse_endpoint_address(*b, v6.([]uint8)) || b.ip[0] != 0x20 || b.ip[15] != 1 || b.port != 9 || b.magic != stp.STP_MAGIC1_NOISE { return false }
+    n = stp.stp_format_endpoint_address(*b, out[:])
+    if out[0:n].(string) != v6 { return false }
+    var bad = "[::1]:0:-fCmrBqp:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    return !stp.stp_parse_endpoint_address(*b, bad.([]uint8))
+}
+
+// ---- 8. datagram tier: no sockets, this test is the network ----
+#local var buffer [9216]uint8
+
+#local func shuttle(from *Node, to *Node) uint64 {
+    var moved uint64 = 0
+    var d stp.Stp_Datagram
+    for stp.stp_datagram_pump_drain(from.ctx, *d, buffer[:]) != 0 {
+        if d.port == to.port {
+            // Arrives from from's address: ::1 and its port.
+            var arrive stp.Stp_Datagram
+            arrive.ip[15] = 1
+            arrive.port = from.port
+            arrive.data = d.data
+            stp.stp_datagram_pump_ingest(to.ctx, *arrive)
+            moved += 1
+        }
+    }
+    return moved
+}
+
+#local func dstep(n *Node) void {
+    stp.stp_datagram_pump_epoch(n.ctx, stp.stp_now() + 2000000, 256)
+    for var e = stp.stp_next_event(n.ctx); e != null {
+        if e.kind == stp.STP_EVENT_CONNECTED { n.connected += 1; n.hash = e.handshake_hash }
+        if e.kind == stp.STP_EVENT_RECEIVED { n.received += 1; n.reply = e.handshake_hash; n.sum = fnv(e.data.data, e.data.count.(uint64)) }
+        if e.kind == stp.STP_EVENT_CONNECT_FAILED && e.reason == stp.STP_CONNECT_INVALID_ADDRESS { n.failed += 1 }
+        stp.stp_free_event(e)
+        e = stp.stp_next_event(n.ctx)
+    }
+}
+
+#local func drun(a *Node, b *Node, ms uint64, done func(p0 *Node, p1 *Node) bool) bool {
+    var until = stp.stp_now() + ms * 1000000
+    for stp.stp_now() < until {
+        dstep(a); dstep(b)
+        shuttle(a, b); shuttle(b, a)
+        if done(a, b) { return true }
+        var wake = stp.stp_datagram_pump_next_wakeup(a.ctx)
+        var other = stp.stp_datagram_pump_next_wakeup(b.ctx)
+        if other < wake { wake = other }
+        var now = stp.stp_now()
+        if wake > now + 1000000 { wake = now + 1000000 }
+        for stp.stp_now() < wake {}
+    }
+    return done(a, b)
+}
+
+#local func both_connected(p0 *Node, p1 *Node) bool { return p0.connected != 0 && p1.connected != 0 }
+#local var want_a uint64 = 0
+#local var want_b uint64 = 0
+#local func both_received(p0 *Node, p1 *Node) bool { return p0.received >= want_a && p1.received >= want_b }
+
+#local func datagram_tier() bool {
+    var a Node
+    var b Node
+    for var i uint64 = 0; i < 2 {
+        var n = *a
+        if i == 1 { n = *b }
+        n.memory = stp.stp_memory_init(1 << 30, 1 << 28)
+        assert(n.memory != null)
+        var c stp.Stp_Context_Config
+        stp.stp_context_config_default(*c, 0)
+        n.port = 40001 + i
+        n.ctx = stp.stp_context_init_datagrams(n.memory, *c, n.port)
+        assert(n.ctx != null && stp.stp_local_port(n.ctx) == n.port)
+        n.identity.magic = stp.STP_MAGIC1_NOISE
+        secret((90 + i).(uint8), n.identity.secret.data)
+        stp.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
+        i += 1
+    }
+    assert(stp.stp_try_listen(b.ctx, *b.identity))
+    connect(*a, *b)
+    var ok = drun(*a, *b, 5000, both_connected)
+    if ok {
+        var m = stp.stp_alloc(a.ctx, 30000)
+        for i := 0.(uint64); i < 30000 { m[i] = (i % 241).(uint8); i += 1 }
+        var sum = fnv(m.data, 30000)
+        want_b = 1; want_a = 0
+        ok = stp.stp_send_message(a.ctx, a.hash.data, m)
+        stp.stp_free(a.ctx, m.data)
+        ok = ok && drun(*a, *b, 5000, both_received) && b.sum == sum
+        var r = stp.stp_alloc(b.ctx, 500)
+        for i := 0.(uint64); i < 500 { r[i] = (i % 7).(uint8); i += 1 }
+        sum = fnv(r.data, 500)
+        want_a = 1
+        ok = ok && stp.stp_send_message(b.ctx, b.reply.data, r)
+        stp.stp_free(b.ctx, r.data)
+        ok = ok && drun(*a, *b, 5000, both_received) && a.sum == sum
+    }
+    stop(*a)
+    stop(*b)
+    return ok
+}
+
+// ---- 9. no plaintext profile ----
+#local const FORMER_PLAINTEXT_MAGIC1 = 0x1f34a6ae39ab // removed selector, now unknown
+
+#local func plaintext_refused() bool {
+    var n Node
+    n.memory = stp.stp_memory_init(1 << 30, 1 << 28)
+    assert(n.memory != null)
+    var c stp.Stp_Context_Config
+    stp.stp_context_config_default(*c, 0)
+    n.port = 40011
+    n.ctx = stp.stp_context_init_datagrams(n.memory, *c, n.port)
+    assert(n.ctx != null)
+    n.identity.magic = stp.STP_MAGIC1_NOISE
+    secret(95, n.identity.secret.data)
+    stp.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
+    assert(stp.stp_try_listen(n.ctx, *n.identity))
+    // A former plaintext ClientHello (selector[6], public key[32], offer[257] = 295
+    // bytes, offering the default Crosslink application) from ::1 port 40012:
+    // dropped, no reply.
+    var hello [295]uint8
+    var app uint64 = 0x89444182b302528e
+    for i := 0.(uint64); i < 6 { hello[i] = ((FORMER_PLAINTEXT_MAGIC1 >> (i * 8)) & 255).(uint8); i += 1 }
+    for i := 0.(uint64); i < 32 { hello[6 + i] = (i * 5 + 1).(uint8); i += 1 }
+    hello[38] = 1
+    for i := 0.(uint64); i < 8 { hello[39 + i] = ((app >> (i * 8)) & 255).(uint8); i += 1 }
+    var replies uint64 = 0
+    var until = stp.stp_now() + 500000000
+    for stp.stp_now() < until {
+        var arrive stp.Stp_Datagram
+        arrive.ip[15] = 1
+        arrive.port = 40012
+        arrive.data = hello[:]
+        stp.stp_datagram_pump_ingest(n.ctx, *arrive)
+        dstep(*n)
+        var d stp.Stp_Datagram
+        for stp.stp_datagram_pump_drain(n.ctx, *d, buffer[:]) != 0 { replies += 1 }
+    }
+    fmt.Println("former plaintext hellos: {} replies, {} connected", replies, n.connected)
+    var ok = replies == 0 && n.connected == 0
+    // A plaintext identity cannot connect; a plaintext address is invalid.
+    var plain stp.Stp_Endpoint_Identity = n.identity
+    plain.magic = FORMER_PLAINTEXT_MAGIC1
+    var address stp.Stp_Endpoint_Address
+    address.ip[15] = 1; address.port = 40012; address.magic = FORMER_PLAINTEXT_MAGIC1
+    address.public_key = n.identity.public_key
+    ok = ok && !stp.stp_try_connect(n.ctx, *plain, *address)
+    // A Noise identity connecting to an address with the reserved selector:
+    // ConnectFailed(InvalidAddress), like Rust 9.0.0.
+    ok = ok && stp.stp_try_connect(n.ctx, *n.identity, *address)
+    until = stp.stp_now() + 500000000
+    for n.failed == 0 && stp.stp_now() < until { dstep(*n) }
+    fmt.Println("noise to reserved-selector address: {} InvalidAddress", n.failed)
+    ok = ok && n.failed == 1
+    var text = "[::1]:9:qzmupjQf:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    var parsed stp.Stp_Endpoint_Address
+    ok = ok && !stp.stp_parse_endpoint_address(*parsed, text.([]uint8))
+    stop(*n)
+    return ok
+}
+
+func main(args []string) void {
+    // nodes[0] is the server S; the others are clients that never listen.
+    for i := 0.(uint64); i < 7 { start(*nodes[i], (2 + i * 7).(uint8), 0); i += 1 }
+    var s = *nodes[0]
+
+    // 0. Port 0: distinct OS-chosen ports; address text.
+    var distinct = true
+    for i := 0.(uint64); i < 7 {
+        if nodes[i].port == 0 { distinct = false }
+        for j := 0.(uint64); j < i { if nodes[j].port == nodes[i].port { distinct = false }; j += 1 }
+        i += 1
+    }
+    fmt.Println("server port {}", s.port)
+    check(distinct, "config port 0: OS-chosen port reported by stp_local_port")
+    check(address_text(), "address text format/parse round trip")
+
+    // 1. Nothing listens at startup.
+    connect(*nodes[1], s)
+    check(!run_until_connected(*nodes[1], 1500) && s.connected == 0, "connect before any listen is not accepted")
+
+    // 2. Listen, then a connect from a non-listening key works, a message each way.
+    assert(stp.stp_try_listen(s.ctx, *s.identity))
+    assert(stp.stp_try_listen(s.ctx, *s.identity)) // already listening: no-op true
+    var before = s.connected
+    connect(*nodes[2], s)
+    check(run_until_connected(*nodes[2], 5000), "listen after startup accepts; connect from a non-listening identity")
+    connect(*nodes[6], s)
+    check(run_until_connected(*nodes[6], 5000), "second client accepted")
+    run(300)
+    check(exchange(*nodes[2], s, 1000, 5000), "client -> server message")
+    check(exchange(s, *nodes[2], 2000, 5000), "server -> client message")
+
+    // 3. stop_listen: immediate, existing association survives.
+    stp.stp_stop_listen(s.ctx, *s.identity)
+    var accepted = s.connected
+    connect(*nodes[3], s)
+    check(!run_until_connected(*nodes[3], 1500), "stop_listen refuses new handshakes")
+    check(exchange(*nodes[2], s, 3000, 5000) && exchange(s, *nodes[2], 4000, 5000), "association survives stop_listen")
+
+    // 6. Restart on the same port and key while S does not listen.
+    var port6 = nodes[6].port
+    stop(*nodes[6])
+    start(*nodes[6], (2 + 6 * 7).(uint8), port6)
+    check(nodes[6].port == port6, "rebind the same fixed port")
+    var server_connected = s.connected
+    connect(*nodes[6], s)
+    check(!run_until_connected(*nodes[6], 1500) && s.connected == server_connected, "restarted client is refused by a server that stopped listening")
+    check(exchange(*nodes[2], s, 500, 5000) && exchange(s, *nodes[2], 600, 5000), "other association still carries messages after the refusal")
+
+    // 4. Listen race: try_listen, try_listen, stop_listen with no pump run between.
+    assert(stp.stp_try_listen(s.ctx, *s.identity))
+    assert(stp.stp_try_listen(s.ctx, *s.identity))
+    stp.stp_stop_listen(s.ctx, *s.identity)
+    connect(*nodes[4], s)
+    check(!run_until_connected(*nodes[4], 1500) && nodes[3].connected == 0, "listen race: try_listen, try_listen, stop_listen: not listening")
+
+    // 5. stop_listen (already done) then try_listen: listening again.
+    assert(stp.stp_try_listen(s.ctx, *s.identity))
+    connect(*nodes[5], s)
+    check(run_until_connected(*nodes[5], 5000), "stop_listen then try_listen: listening")
+
+    // 7. One buffer to two peers, freed while in flight.
+    var c2 = *nodes[2]
+    var c5 = *nodes[5]
+    run(200)
+    var ok = exchange(c5, s, 100, 5000)
+    var h5 = s.reply
+    ok = ok && exchange(c2, s, 200, 5000)
+    var h2 = s.reply
+    var m = stp.stp_alloc(s.ctx, 70000)
+    for i := 0.(uint64); i < 70000 { m[i] = (i * 13 % 253).(uint8); i += 1 }
+    var sum = fnv(m.data, 70000)
+    var want2 = c2.received + 1
+    var want5 = c5.received + 1
+    ok = ok && stp.stp_send_message(s.ctx, h5.data, m) && stp.stp_send_message(s.ctx, h2.data, m)
+    stp.stp_free(s.ctx, m.data)
+    var until = stp.stp_now() + 5000000000
+    for stp.stp_now() < until && (c2.received < want2 || c5.received < want5) { run(5) }
+    check(ok && c2.received >= want2 && c5.received >= want5 && c2.sum == sum && c5.sum == sum, "one buffer sent to two peers, freed in flight")
+
+    check(datagram_tier(), "datagram tier: socketless contexts, connect and a message each way")
+    check(plaintext_refused(), "former plaintext selector: hello dropped with no reply, identity and address refused")
+
+    fmt.Println("server connected events {} (before listen {}, at stop {})", s.connected, before, accepted)
+    for i := 0.(uint64); i < 7 { stop(*nodes[i]); i += 1 }
+    check(true, "destroy and memory cleanup")
+    if failures != 0 { fmt.Println("FAILED {}", failures); os.Exit(1) }
+    fmt.Println("ALL PASS")
+    os.Exit(0)
+}

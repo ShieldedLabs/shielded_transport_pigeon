@@ -1,0 +1,80 @@
+// Packet-rate caps (Shielded Labs STP 5.0.0 congestion.rs rate_cap, MIT).
+// Ported from cc_rate_cap.lbc.
+// RateLimits (wire.8 Stp_Rate_Limits) sets them; this file enforces the
+// pump-wide outgoing total and the receive meters. The per-connection outgoing
+// cap is folded into the connection's max_pps (stp_cc_local_rate_limit).
+using #import _ "fec/math"
+using #import _ "pool_window"
+
+// One packet, in packet-nanoseconds per second.
+const STP_RATE_CAP_TOKEN = 1000000000
+// Usage windows of the outgoing total close every 100 ms; the level is recomputed every 10 ms.
+const STP_OUT_WINDOW_NS = 100000000
+// Receive-side meter. Credit refills at pps up to max(pps / 10, 4) packets (100
+// ms of the cap, at least the sender's four-packet catch-up burst). Every packet
+// takes one credit, if necessary as debt up to max(pps / 10, 8) packets, and a
+// packet that arrives without a whole credit is over the cap: delivered, but
+// reported to the peer as CE. A zero cap earns nothing: every packet is over it.
+type Stp_Receive_Cap struct { level uint64; last_ns uint64; started uint64 }
+// Accounts one received packet; false when it is over pps.
+func stp_receive_cap_admit(r *Stp_Receive_Cap, pps uint64, now uint64) bool {
+    pps = stp_math_min(pps, 1000000000) // far above any reachable rate; no overflow below
+    var credit uint64 = 0
+    var debt uint64 = STP_RATE_CAP_TOKEN
+    if pps != 0 {
+        credit = stp_math_max(pps / 10, 4) * STP_RATE_CAP_TOKEN
+        debt = stp_math_max(pps / 10, 8) * STP_RATE_CAP_TOKEN
+    }
+    if r.started == 0 { r.started = 1; r.level = debt + credit; r.last_ns = now }
+    var earned uint64 = stp_math_mul(pps, stp_math_sub(now, r.last_ns))
+    r.last_ns = stp_math_max(r.last_ns, now)
+    r.level = stp_math_min(stp_math_add(r.level, earned), debt + credit)
+    var within bool = r.level >= debt + STP_RATE_CAP_TOKEN
+    r.level = stp_math_sub(r.level, STP_RATE_CAP_TOKEN)
+    return within
+}
+// Pump-wide outgoing cap: one level (micro-packets/s) that bounds every
+// connection's rate, chosen so the connections together stay within the total.
+// window_ns: start of the open usage window, zero while there is no cap;
+// measured: a usage window has closed since the cap appeared.
+type Stp_Out_Total struct { level_upps uint64; next_ns uint64; window_ns uint64; measured uint64 }
+// What one endpoint shares between its connections: the outgoing level and the
+// incoming total meter. call/entered_ns: the owner's public pump call counter
+// and its entry time (Rust service_call/service_entered_ns).
+// pool: the pump's pool window and send gate (pool_window.8).
+type Stp_Rate_Share struct { out Stp_Out_Total; in_total Stp_Receive_Cap; call uint64; entered_ns uint64; pool Stp_Pool }
+func stp_out_total_init(t *Stp_Out_Total) void { t.level_upps = 0xffffffffffffffff; t.next_ns = 0; t.window_ns = 0; t.measured = 0 }
+func stp_rate_share_init(s *Stp_Rate_Share) void {
+    stp_out_total_init(*(s.out))
+    s.in_total.level = 0; s.in_total.last_ns = 0; s.in_total.started = 0; s.call = 0; s.entered_ns = 0
+    stp_pool_init(*(s.pool), STP_POOL_FULL)
+}
+// First step of OutTotal::update. Returns (phase, elapsed): phase 0 leaves
+// everything as it is; otherwise the caller visits every connected connection
+// with stp_out_share_visit(phase) and then calls stp_out_total_finish. Phase 1:
+// the cap appeared (usage counted from now), 2: a usage window closed, 3: neither.
+type stp_out_total_begin_Result struct { v0 uint64; v1 uint64 }
+func stp_out_total_begin(t *Stp_Out_Total, have_total uint64, now uint64) stp_out_total_begin_Result {
+    if have_total == 0 {
+        if t.window_ns != 0 { stp_out_total_init(t) }
+        return stp_out_total_begin_Result{v0: 0, v1: 0}
+    }
+    if now < t.next_ns { return stp_out_total_begin_Result{v0: 0, v1: 0} }
+    t.next_ns = stp_math_add(now, STP_OUT_WINDOW_NS / 10)
+    var first bool = t.window_ns == 0
+    var elapsed uint64 = stp_math_sub(now, t.window_ns)
+    var roll bool = !first && elapsed >= STP_OUT_WINDOW_NS
+    if first || roll { t.window_ns = stp_math_max(now, 1); t.measured = (roll).(uint64) }
+    if first { return stp_out_total_begin_Result{v0: 1, v1: elapsed} }
+    if roll { return stp_out_total_begin_Result{v0: 2, v1: elapsed} }
+    return stp_out_total_begin_Result{v0: 3, v1: elapsed}
+}
+// Step of the max-min fair level over the demands in ascending order: with
+// claimants left and left_upps to share, a demand at least the equal share (or
+// the last one) sets the level. Returns (done, level, left).
+type stp_out_total_fair_step_Result struct { v0 bool; v1 uint64; v2 uint64 }
+func stp_out_total_fair_step(demand uint64, claimants uint64, left uint64) stp_out_total_fair_step_Result {
+    var fair uint64 = left / claimants
+    if demand >= fair || claimants == 1 { return stp_out_total_fair_step_Result{v0: true, v1: stp_math_max(fair, 1), v2: left} }
+    return stp_out_total_fair_step_Result{v0: false, v1: 0, v2: left - demand}
+}

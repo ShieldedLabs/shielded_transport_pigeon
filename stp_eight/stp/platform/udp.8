@@ -1,0 +1,305 @@
+// Linux UDP backend (nonblocking-capable sendmsg/recvmsg, dual-stack IPv6 socket
+// carrying IPv4 as v4-mapped addresses), port of pump/linux_sockets.lbc and
+// pump/linux_addresses.lbc. No libc, threads, heap or implicit bind. Empty on
+// other targets: there is deliberately no fake portable backend.
+#if #config.target_os == .linux {
+   using #import _ "linux"
+   using #import _ "udp_packet"
+   #local #import "mem"
+
+   #local func zero(p [*]uint8, length uint64) void {
+      var i uint64 = 0
+      for i < length { p[i] = 0; i += 1 }
+   }
+   #local func copy(dst [*]uint8, src [*]uint8, length uint64) void {
+      var i uint64 = 0
+      for i < length { dst[i] = src[i]; i += 1 }
+   }
+   #local func put32(p [*]uint8, value uint64) void { (p.(rawptr)).(*uint32).* = value.(uint32) }
+   #local func put64(p [*]uint8, value uint64) void { (p.(rawptr)).(*uint64).* = value }
+   #local func get32(p [*]uint8) uint64 { return (p.(rawptr)).(*uint32).*.(uint64) }
+   #local func get64(p [*]uint8) uint64 { return (p.(rawptr)).(*uint64).* }
+   #local func addr_of(p [*]uint8) uint64 { return p.(uintptr).(uint64) }
+   #local func ptr_of(a uint64) [*]uint8 { return a.(uintptr).([*]uint8) }
+
+   func stp_udp_is_v4(ip [*]uint8) bool {
+      var i uint64 = 0
+      for i < 10 { if ip[i] != 0 { return false }; i += 1 }
+      return ip[10] == 255 && ip[11] == 255
+   }
+   // sockaddr_in6 (28 bytes).
+   func stp_udp_sockaddr(out [*]uint8, ip [*]uint8, port uint64, scope uint64) void {
+      zero(out, 28)
+      out[0] = 10
+      out[2] = (port >> 8).(uint8); out[3] = port.(uint8)
+      copy(out + 8, ip, 16)
+      put32(out + 24, scope)
+   }
+   #local func option(fd sint64, level uint64, name uint64, value uint64) sint64 {
+      var v uint32 = value.(uint32)
+      return stp_linux_call(STP_SYS_SETSOCKOPT, fd.(uint64), level, name, stp_linux_addr(*v), 4, 0)
+   }
+   // Returns fd or -errno. Explicit :: wildcard is the caller's choice.
+   func stp_udp_open(ip [*]uint8, port uint64) sint64 { return stp_udp_open_scoped(ip, port, 0) }
+   func stp_udp_open_scoped(ip [*]uint8, port uint64, scope uint64) sint64 {
+      if ip == null || port > 65535 || scope > 0xFFFF_FFFF { return -22 }
+      // AF_INET6, SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC, UDP.
+      var fd = stp_linux_call(STP_SYS_SOCKET, 10, 0x802, 17, 0, 0, 0)
+      if fd < 0 { return fd }
+      // Ephemeral (port 0) binds stay exclusive: with SO_REUSEPORT the kernel may
+      // hand the same ephemeral port to two live sockets. Explicit nonzero ports
+      // keep the shared-bind contract (Rust ac4a68a, native_sockets.rs).
+      var result sint64 = 0
+      if port != 0 { result = option(fd, 1, 2, 1) }                     // SO_REUSEADDR
+      if result >= 0 && port != 0 { result = option(fd, 1, 15, 1) }    // SO_REUSEPORT
+      if result >= 0 { result = option(fd, 41, 26, 0) }      // IPV6_V6ONLY off
+      if result >= 0 { result = option(fd, 0, 10, 3) }       // IP_MTU_DISCOVER do
+      if result >= 0 { result = option(fd, 41, 23, 3) }      // IPV6_MTU_DISCOVER do
+      if result < 0 { stp_linux_close(fd); return result }
+      if option(fd, 1, 33, 16777216) < 0 { option(fd, 1, 8, 16777216) }   // SO_RCVBUFFORCE / SO_RCVBUF
+      if option(fd, 1, 32, 16777216) < 0 { option(fd, 1, 7, 16777216) }   // SO_SNDBUFFORCE / SO_SNDBUF
+      // Ancillary reception is best-effort, matching upstream setup.
+      option(fd, 0, 13, 1); option(fd, 41, 66, 1)
+      option(fd, 41, 49, 1); option(fd, 0, 8, 1)
+      var addr [28]uint8
+      stp_udp_sockaddr(addr.data, ip, port, scope)
+      result = stp_linux_call(STP_SYS_BIND, fd.(uint64), addr_of(addr.data), 28, 0, 0, 0)
+      if result < 0 { stp_linux_close(fd); return result }
+      return fd
+   }
+   // Fills p.port and p.ip with the socket's bound local address. 0 or -errno.
+   func stp_udp_local(fd sint64, p *Stp_Udp_Packet) sint64 {
+      var addr [128]uint8
+      var length uint32 = 128
+      var result = stp_linux_call(STP_SYS_GETSOCKNAME, fd.(uint64), addr_of(addr.data), stp_linux_addr(*length), 0, 0, 0)
+      if result < 0 { return result }
+      p.port = addr[2].(uint64) * 256 + addr[3].(uint64)
+      copy(p.ip.data, addr.data + 8, 16)
+      return 0
+   }
+
+   // Scratch layout: contiguous msghdr[64], then iovec[16], sockaddr[128],
+   // control[128] per packet. Reinitialise every call (kernel modifies lengths).
+   func stp_udp_workspace_bytes(count uint64) uint64 { return count * 336 }
+   #local func prepare(p *Stp_Udp_Packet, msg [*]uint8, iov [*]uint8, addr [*]uint8, control [*]uint8, sending bool) void {
+      zero(msg, 64); zero(addr, 128); zero(control, 128)
+      put64(iov, addr_of(p.data)); put64(iov + 8, p.capacity)
+      put64(msg, addr_of(addr)); put32(msg + 8, 128)
+      put64(msg + 16, addr_of(iov)); put64(msg + 24, 1)
+      put64(msg + 32, addr_of(control)); put64(msg + 40, 128)
+      p.error = 0; p.flags = 0
+      if sending {
+         stp_udp_sockaddr(addr, p.ip.data, p.port, p.scope)
+         put32(msg + 8, 28); put64(iov + 8, p.length)
+         // CMSG_LEN(int)=20, CMSG_SPACE(int)=24.
+         put64(control, 20)
+         var level uint64 = 41; var kind uint64 = 67
+         if stp_udp_is_v4(p.ip.data) { level = 0; kind = 1 }
+         put32(control + 8, level); put32(control + 12, kind)
+         var ecn uint64 = 2
+         if p.ecn_signal { ecn = 3 }
+         put32(control + 16, ((p.dscp & 63) << 2) | ecn)
+         var used uint64 = 24
+         if p.source_override && level == 41 {
+            // CMSG_LEN(in6_pktinfo)=36, SPACE=40. Explicit source override.
+            put64(control + 24, 36); put32(control + 32, 41); put32(control + 36, 50)
+            copy(control + 40, p.local_ip.data, 16)
+            put32(control + 56, p.interface_index); used = 64
+         }
+         if p.source_override && level == 0 {
+            // CMSG_LEN(in_pktinfo)=28, SPACE=32: IP_PKTINFO {ifindex, spec_dst, addr};
+            // a dual-stack socket honours it for a v4-mapped destination (V7-8).
+            put64(control + 24, 28); put32(control + 32, 0); put32(control + 36, 8)
+            put32(control + 40, p.interface_index); copy(control + 44, p.local_ip.data + 12, 4)
+            zero(control + 48, 4); used = 56
+         }
+         put64(msg + 40, used)
+      }
+   }
+   // Parses kernel-controlled lengths with bounds before reading any CMSG.
+   #local func finish(p *Stp_Udp_Packet, msg [*]uint8, addr [*]uint8, control [*]uint8, length uint64) sint64 {
+      p.timestamp_ns = stp_linux_now(); p.flags = get32(msg + 48)
+      p.length = length; p.congested = false; p.ecn_enabled = false; p.dscp = 0
+      p.interface_index = 0; p.scope = 0; p.source_override = false
+      zero(p.local_ip.data, 16)
+      if (p.flags & 32) != 0 || length > p.capacity { p.error = -90; return -90 }   // MSG_TRUNC
+      var family = addr[0].(uint64) | (addr[1].(uint64) << 8)
+      p.port = addr[2].(uint64) * 256 + addr[3].(uint64)
+      if family == 10 {
+         copy(p.ip.data, addr + 8, 16)
+         p.scope = get32(addr + 24)
+      } else if family == 2 {
+         zero(p.ip.data, 16); p.ip[10] = 255; p.ip[11] = 255
+         copy(p.ip.data + 12, addr + 4, 4)
+      } else { p.error = -97; return -97 }
+      var control_length = get64(msg + 40)
+      if control_length > 128 { control_length = 128 }
+      var offset uint64 = 0
+      var saw_tclass = false
+      for offset + 16 <= control_length {
+         var c = control + offset
+         var size = get64(c)
+         if size < 16 || size > control_length - offset { return 0 }
+         var level = get32(c + 8); var kind = get32(c + 12)
+         if !saw_tclass && ((level == 0 && kind == 1 && size >= 17) || (level == 41 && kind == 67 && size >= 20)) {
+            var tclass = c[16].(uint64)
+            p.congested = (tclass & 3) == 3
+            p.ecn_enabled = (tclass & 3) != 0
+            var dscp = tclass >> 2
+            // Pinned Dscp: BE=0, AF11=10, AF21=18, EF=46; unknown maps BE.
+            p.dscp = 0
+            if dscp == 10 || dscp == 18 || dscp == 46 { p.dscp = dscp }
+            saw_tclass = true
+         }
+         if level == 41 && kind == 50 && size >= 36 {
+            copy(p.local_ip.data, c + 16, 16)
+            p.interface_index = get32(c + 32)
+         }
+         if level == 0 && kind == 8 && size >= 28 {
+            zero(p.local_ip.data, 16); p.local_ip[10] = 255; p.local_ip[11] = 255
+            copy(p.local_ip.data + 12, c + 24, 4)
+            p.interface_index = get32(c + 16)
+         }
+         offset += (size + 7) & 0xffff_ffff_ffff_fff8
+      }
+      return 0
+   }
+   // Bytes received, or negative errno (-11 EAGAIN when nothing is queued).
+   func stp_udp_recv(fd sint64, p *Stp_Udp_Packet) sint64 {
+      if p.data == null && p.capacity != 0 { return -22 }
+      var work [42]uint64
+      var msg = ptr_of(addr_of(work.data.([*]uint8)))
+      prepare(p, msg, msg + 64, msg + 80, msg + 208, false)
+      var got = stp_linux_call(STP_SYS_RECVMSG, fd.(uint64), addr_of(msg), 64, 0, 0, 0)
+      if got < 0 { p.timestamp_ns = stp_linux_now(); p.error = got; return got }
+      var result = finish(p, msg, msg + 80, msg + 208, got.(uint64))
+      if result < 0 { return result }
+      return got
+   }
+   // Rust 5 consume-on-attempt (SendAttempt): every sendmsg result, including
+   // EAGAIN/ENOBUFS, route/MTU and unexpected errnos, is an attempt: 1. The OS error
+   // stays in packet.error (-5 for a short send); connected callers record it with
+   // stp_connection_tx_drop as a dropped packet. Only an invalid packet that never
+   // reached sendmsg (-22 precheck) is negative.
+   func stp_udp_send_classify(result sint64) sint64 {
+      return 1
+   }
+   func stp_udp_send(fd sint64, p *Stp_Udp_Packet) sint64 {
+      if p.length > p.capacity || p.port > 65535 || p.dscp > 63 { return -22 }
+      if p.data == null && p.length != 0 { return -22 }
+      var work [42]uint64
+      var msg = work.data.([*]uint8)
+      prepare(p, msg, msg + 64, msg + 80, msg + 208, true)
+      p.timestamp_ns = stp_linux_now()
+      var result = stp_linux_call(STP_SYS_SENDMSG, fd.(uint64), addr_of(msg), 0, 0, 0, 0)
+      p.error = 0
+      if result < 0 { p.error = result }
+      if result >= 0 && result.(uint64) != p.length { p.error = -5 }
+      return stp_udp_send_classify(result)
+   }
+   // Optional batches (count 1..32, workspace >= count*336, 8-aligned).
+   func stp_udp_batch_recv(fd sint64, packets []Stp_Udp_Packet, workspace [*]uint8) sint64 {
+      var count = packets.count.(uint64)
+      if count == 0 || count > 32 || workspace == null { return -22 }
+      var i uint64 = 0
+      for i < count {
+         prepare(*packets[i], workspace + i * 64, workspace + (count * 64 + i * 16), workspace + (count * 80 + i * 128), workspace + (count * 208 + i * 128), false)
+         i += 1
+      }
+      var got = stp_linux_call(STP_SYS_RECVMMSG, fd.(uint64), addr_of(workspace), count, 64, 0, 0)
+      if got < 0 { return got }
+      i = 0
+      for i < got.(uint64) {
+         var msg = workspace + i * 64
+         finish(*packets[i], msg, workspace + (count * 80 + i * 128), workspace + (count * 208 + i * 128), get32(msg + 56))
+         i += 1
+      }
+      return got
+   }
+   // Accepted prefix count or raw -errno; a short item gets error -5.
+   // Currently unused by core (the pump sends through scalar stp_udp_send). Under
+   // Rust 5 consume-on-attempt every item past the accepted prefix, and every item
+   // on a raw -errno, is an attempted send that was dropped: count it as a local
+   // send drop and advance as attempted. Nothing is retried or kept for resend.
+   func stp_udp_batch_send(fd sint64, packets []Stp_Udp_Packet, workspace [*]uint8) sint64 {
+      var count = packets.count.(uint64)
+      if count == 0 || count > 32 || workspace == null { return -22 }
+      var i uint64 = 0
+      for i < count {
+         if packets[i].length > packets[i].capacity || packets[i].port > 65535 || packets[i].dscp > 63 { return -22 }
+         prepare(*packets[i], workspace + i * 64, workspace + (count * 64 + i * 16), workspace + (count * 80 + i * 128), workspace + (count * 208 + i * 128), true)
+         packets[i].timestamp_ns = stp_linux_now()
+         i += 1
+      }
+      var sent = stp_linux_call(STP_SYS_SENDMMSG, fd.(uint64), addr_of(workspace), count, 0, 0, 0)
+      if sent < 0 { return sent }
+      i = 0
+      for i < sent.(uint64) {
+         if get32(workspace + (i * 64 + 56)) != packets[i].length { packets[i].error = -5 }
+         i += 1
+      }
+      return sent
+   }
+
+   // Kernel receive-queue drops: SO_MEMINFO, else streamed /proc/net/udp{6}.
+   func stp_udp_kernel_rx_drops(fd sint64, drops *uint64) bool {
+      var values [9]uint32
+      var length uint32 = 36
+      var result = stp_linux_call(STP_SYS_GETSOCKOPT, fd.(uint64), 1, 55, stp_linux_addr(*values), stp_linux_addr(*length), 0)
+      if result < 0 || length < 36 { return stp_udp_proc_rx_drops(fd, drops) }
+      drops.* = values[8].(uint64)
+      return true
+   }
+   func stp_udp_proc_rx_drops(fd sint64, drops *uint64) bool {
+      var stat [18]uint64
+      if stp_linux_call(STP_SYS_FSTAT, fd.(uint64), stp_linux_addr(*stat), 0, 0, 0, 0) < 0 { return false }
+      var inode = stat[1]
+      var buffer [4096]uint8
+      var family uint64 = 0
+      for family < 2 {
+         var path [15]uint8 = [15]uint8{47, 112, 114, 111, 99, 47, 110, 101, 116, 47, 117, 100, 112, 54, 0}   // /proc/net/udp6
+         if family == 1 { path[13] = 0 }
+         var file = stp_linux_call(STP_SYS_OPENAT, 0xffff_ffff_ffff_ff9c, stp_linux_addr(path.data), 0x80000, 0, 0, 0)
+         if file >= 0 {
+            var column uint64 = 0; var number uint64 = 0
+            var active = false; var numeric = true
+            var same_inode = false; var has_drops = false; var row_drops uint64 = 0
+            var got sint64 = 1
+            for got > 0 || got == -4 {
+               got = stp_linux_call(STP_SYS_READ, file.(uint64), stp_linux_addr(buffer.data), 4096, 0, 0, 0)
+               if got > 0 {
+                  var i uint64 = 0
+                  for i < got.(uint64) {
+                     var c = buffer[i]
+                     var white = c == 32 || c == 9 || c == 10 || c == 13
+                     if white {
+                        if active {
+                           if column == 9 { same_inode = numeric && number == inode }
+                           if column == 12 { has_drops = numeric; row_drops = number }
+                           column += 1; active = false; numeric = true; number = 0
+                        }
+                        if c == 10 {
+                           if same_inode && has_drops { stp_linux_close(file); drops.* = row_drops; return true }
+                           column = 0; same_inode = false; has_drops = false
+                        }
+                     } else {
+                        active = true
+                        if column == 9 || column == 12 {
+                           if c < 48 || c > 57 { numeric = false } else {
+                              var digit = (c - 48).(uint64)
+                              if number > 1844674407370955161 || (number == 1844674407370955161 && digit > 5) { numeric = false }
+                              number = number * 10 + digit
+                           }
+                        }
+                     }
+                     i += 1
+                  }
+               }
+            }
+            stp_linux_close(file)
+         }
+         family += 1
+      }
+      return false
+   }
+}

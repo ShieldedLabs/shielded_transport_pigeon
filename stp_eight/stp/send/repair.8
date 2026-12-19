@@ -1,0 +1,377 @@
+// Ported from send/repair.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "queue"
+using #import _ "../statistics"
+using #import _ "framing"
+type Stp_Send_Rescue struct {
+    unit uint64
+    ordinal uint64
+    id uint64
+    len uint64
+    valid uint64
+}
+
+func stp_send_schedule(q *Stp_Send_Queue, package uint64, total uint64) bool {
+    if (total > 0xffff_ffff) {
+        return false
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        (q).unit_visits += (1).(uint64)
+        if (((u).state != 0) && ((u).id == package)) {
+            if ((u).sealed != 0) {
+                return false
+            }
+            if (total > (u).n) {
+                (u).n = total
+                stp_send_budget_refresh(q, u)
+            }
+            if (((u).state == 3) && ((u).sent < (u).n)) {
+                (u).state = (4).(uint64)
+                (q).ready_clock += (1).(uint64)
+                (u).ready_order = (q).ready_clock
+            }
+            return true
+        }
+        i = (u).pool_next
+    }
+    return false
+}
+
+func stp_send_finalize(q *Stp_Send_Queue, package uint64, first uint64, count uint64, lost bool) bool {
+    stp_send_reclaim(q)
+    if (((count == 0) || (count > 0xffff_ffff)) || (first > 0xffff_ffff)) {
+        return false
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        (q).unit_visits += (1).(uint64)
+        if (((u).state != 0) && ((u).id == package)) {
+            if (((first > (u).sent) || (count > ((u).sent - first))) || (count > ((u).sent - (u).finalized))) {
+                return false
+            }
+            (u).finalized += count
+            if lost {
+                (u).lost += count
+                if ((u).policy == 4) {
+                    var demand uint64 = ((((u).k + (u).base) + (u).lost) + (u).tail)
+                    if ((demand <= 0xffff_ffff) && (demand > (u).n)) {
+                        (u).n = demand
+                        stp_send_budget_refresh(q, u)
+                    }
+                }
+            }
+            if stp_send_delay_done(q, i) {
+                return true
+            }
+            if (((u).state == 3) || ((u).state == 4)) {
+                stp_send_rescue_plan_unit(u)
+                if ((u).sent < (u).n) {
+                    // A unit becoming ready again joins the back of the ready order, as Rust
+                    // pushes a retained unit to the back of rescue_ready (stp.rs:2833). A loss of
+                    // a unit already being rescued re-queues it too, so a unit whose symbols the
+                    // receiver keeps refusing (lost, n grows with each loss) cannot keep the
+                    // oldest order forever and starve ready units that would free that room.
+                    if (((u).state == 3) || (lost && ((u).rescue_inflight != 0))) {
+                        (q).ready_clock += (1).(uint64)
+                        (u).ready_order = (q).ready_clock
+                    }
+                    (u).state = (4).(uint64)
+                } else {
+                    if ((((u).policy != 4) || ((u).sealed == 0)) && ((u).finalized >= (u).sent)) {
+                        stp_send_drop_unit(q, i)
+                    }
+                }
+            }
+            return true
+        }
+        i = (u).pool_next
+    }
+    return false
+}
+
+func stp_send_rescue_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_Frame, e *Stp_Send_Rescue) uint64 {
+    (e).valid = (0).(uint64)
+    if ((((q).pending != 0) || (space > payload)) || (payload > 65535)) {
+        return (0).(uint64)
+    }
+    stp_send_reclaim(q)
+    if (((q).active < (q).source_count) && ((q).unit >= (q).unit_count)) {
+        var active *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+        if (((active).offset < (active).len) && ((q).fec == 0)) {
+            return (0).(uint64)
+        }
+    }
+    var best uint64 = (q).unit_count
+    var order uint64 = (0xffff_ffff_ffff_ffff).(uint64)
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        (q).unit_visits += (1).(uint64)
+        if ((((u).state == 4) && ((u).sent < (u).n)) && (((u).ready_order < order) || (((u).ready_order == order) && (i < best)))) {
+            best = i
+            order = (u).ready_order
+        }
+        i = (u).pool_next
+    }
+    if (best == (q).unit_count) {
+        return (0).(uint64)
+    }
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, best)
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    if (((q).packet_has_class != 0) && ((q).packet_class != (s).class)) {
+        return (0).(uint64)
+    }
+    var header uint64 = (21).(uint64)
+    (f).kind = (4).(uint64)
+    if ((u).len < (s).len) {
+        header = (37).(uint64)
+        (f).kind = (6).(uint64)
+    }
+    if (space < (header + (u).width)) {
+        return (0).(uint64)
+    }
+    (f).id = (u).id
+    (f).block_id = (u).sent
+    (f).unit_len = (u).len
+    (f).block_bytes = (u).width
+    (f).root = (s).root
+    (f).total = (s).len
+    (f).unit_offset = (u).offset
+    (f).len = (u).width
+    (f).data = null
+    if ((u).sent < (u).k) {
+        var start uint64 = ((u).sent * (u).width)
+        (f).len = ((u).len - start)
+        if ((f).len > (u).width) {
+            (f).len = (u).width
+        }
+        (f).data = ((s).data + ((u).offset + start))
+    }
+    (e).unit = best
+    (e).ordinal = (u).sent
+    (e).id = (u).id
+    (e).len = (f).len
+    (e).valid = (1).(uint64)
+    if ((f).data == null) {
+        return (2).(uint64)
+    }
+    return (1).(uint64)
+}
+
+func stp_send_rescue_accept(q *Stp_Send_Queue, e *Stp_Send_Rescue) bool {
+    if ((((e).valid == 0) || ((q).pending != 0)) || ((e).unit >= (q).unit_count)) {
+        return false
+    }
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (e).unit)
+    if (((((u).state != 4) || ((u).id != (e).id)) || ((u).sent != (e).ordinal)) || ((u).sent >= (u).n)) {
+        return false
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    if ((u).rescue_inflight == 0) {
+        (u).rounds += (1).(uint64)
+        (u).rescue_inflight = (1).(uint64)
+    }
+    (q).packet_class = (s).class
+    (q).packet_has_class = (1).(uint64)
+    (u).sent += (1).(uint64)
+    (e).valid = (0).(uint64)
+    var header uint64 = (21).(uint64)
+    if ((u).len < (s).len) {
+        header = (37).(uint64)
+    }
+    (q).packet_bytes += (header + (e).len)
+    if ((u).sent >= (u).n) {
+        (u).state = (3).(uint64)
+        (u).rescue_inflight = (0).(uint64)
+        if ((u).policy == 0) {
+            var hold uint64 = (0xffff_ffff_ffff_ffff).(uint64)
+            if ((q).rtt_ns <= 0x1fff_ffff_ffff_ffff) {
+                hold = ((q).rtt_ns * (8).(uint64))
+            }
+            if (hold < 2000000000) {
+                hold = (2000000000).(uint64)
+            }
+            (u).expires = stp_send_sat_add((q).now, stp_send_sat_add(hold, (u).original_duration))
+        }
+    }
+    return true
+}
+
+func stp_send_close_root(q *Stp_Send_Queue, root uint64) bool {
+    if ((q).pending != 0) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < (q).source_count) {
+        var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+        if (((s).state != 0) && ((s).root == root)) {
+            if (((s).state == 2) && ((s).offset < (s).len)) {
+                return false
+            }
+            for var j uint64 = (q).unit_live; (j < (q).unit_count) {
+                var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, j)
+                (q).unit_visits += (1).(uint64)
+                if ((((u).source == i) && ((u).policy == 4)) && ((u).sent < (u).n)) {
+                    return false
+                }
+                j = (u).pool_next
+            }
+            for var j uint64 = (q).unit_live; (j < (q).unit_count) {
+                var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, j)
+                var next uint64 = (u).pool_next
+                (q).unit_visits += (1).(uint64)
+                if ((((((u).state == 3) || ((u).state == 4)) && ((u).source == i)) && ((u).policy == 4)) && ((u).sealed == 0)) {
+                    (u).sealed = (1).(uint64)
+                    stp_send_delay_deadline(q, u)
+                    stp_send_delay_done(q, j)
+                }
+                j = next
+            }
+            return true
+        }
+        i += (1).(uint64)
+    }
+    return false
+}
+
+type Stp_Send_Tag struct {
+    valid uint64
+    seq uint64
+    package uint64
+    first uint64
+    count uint64
+    duplicate uint64
+    outcomes uint64
+    loss_bits uint64
+}
+
+func stp_send_tags_init(tags *Stp_Send_Tag, slots uint64) void {
+    for var i uint64 = (0).(uint64); (i < slots) {
+        (stp_send_at[Stp_Send_Tag](tags, i)).valid = (0).(uint64)
+        i += (1).(uint64)
+    }
+}
+
+// width: source bytes per packet of the unit, kept in outcomes bits 32..63 (no
+// extra slot memory) for the app-visible confirmed-bytes counter.
+func stp_send_tag_commit(tags *Stp_Send_Tag, slots uint64, seq uint64, package uint64, ordinal uint64, width uint64) bool {
+    if ((slots == 0) || (ordinal > 0xffff_ffff)) {
+        return false
+    }
+    if (width > 0xffff_ffff) {
+        width = (0).(uint64)
+    }
+    var t *Stp_Send_Tag = stp_send_at[Stp_Send_Tag](tags, (seq % slots))
+    if (((t).valid != 0) && ((t).seq == seq)) {
+        if (((t).package != package) || (((t).first + (t).count) != ordinal)) {
+            return false
+        }
+        (t).count += (1).(uint64)
+        return true
+    }
+    (t).valid = (1).(uint64)
+    (t).seq = seq
+    (t).package = package
+    (t).first = ordinal
+    (t).count = (1).(uint64)
+    (t).duplicate = (0).(uint64)
+    (t).outcomes = (width << 32)
+    (t).loss_bits = (0).(uint64)
+    return true
+}
+
+func stp_send_tag_duplicate(tags *Stp_Send_Tag, slots uint64, seq uint64) void {
+    if (slots == 0) {
+        return
+    }
+    var t *Stp_Send_Tag = stp_send_at[Stp_Send_Tag](tags, (seq % slots))
+    if (((t).valid != 0) && ((t).seq == seq)) {
+        (t).duplicate = (1).(uint64)
+    }
+}
+
+func stp_send_tag_owner(tags *Stp_Send_Tag, slots uint64, seq uint64) *Stp_Send_Tag {
+    if (slots == 0) {
+        return null
+    }
+    var t *Stp_Send_Tag = stp_send_at[Stp_Send_Tag](tags, (seq % slots))
+    if (((t).valid != 0) && ((t).seq == seq)) {
+        return t
+    }
+    if (seq == 0) {
+        return null
+    }
+    t = stp_send_at[Stp_Send_Tag](tags, ((seq - (1).(uint64)) % slots))
+    if ((((t).valid != 0) && ((t).seq == (seq - (1).(uint64)))) && ((t).duplicate != 0)) {
+        return t
+    }
+    return null
+}
+
+func stp_send_tag_received(q *Stp_Send_Queue, tags *Stp_Send_Tag, slots uint64, latest uint64, seq uint64) bool {
+    stp_send_reclaim(q)
+    if (((slots == 0) || (seq > latest)) || ((latest - seq) >= slots)) {
+        return false
+    }
+    var t *Stp_Send_Tag = stp_send_tag_owner(tags, slots, seq)
+    if (t == null) {
+        return false
+    }
+    // outcomes bit4: counted for the app ledger (even when the unit is gone).
+    if (((t).outcomes & (16).(uint64)) == 0) {
+        (t).outcomes |= (16).(uint64)
+        stp_send_delivery_count(q, (t).count, ((t).count * ((t).outcomes >> 32)))
+    }
+    if (((t).outcomes & (8).(uint64)) != 0) {
+        return false
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        if ((u).id == (t).package) {
+            if ((t).count > ((u).sent - (u).delivered)) {
+                return false
+            }
+            (t).outcomes |= (8).(uint64)
+            (u).delivered += (t).count
+            stp_send_delay_done(q, i)
+            return true
+        }
+        i = (u).pool_next
+    }
+    return false
+}
+
+func stp_send_tag_finalize(q *Stp_Send_Queue, tags *Stp_Send_Tag, slots uint64, latest uint64, seq uint64, lost bool) bool {
+    if (((slots == 0) || (seq > latest)) || ((latest - seq) >= slots)) {
+        return false
+    }
+    var t *Stp_Send_Tag = stp_send_tag_owner(tags, slots, seq)
+    if (t == null) {
+        return false
+    }
+    var which uint64 = (1).(uint64)
+    if ((t).seq != seq) {
+        which = (2).(uint64)
+    }
+    if (((t).outcomes & (4).(uint64)) != 0) {
+        return false
+    }
+    if ((t).duplicate != 0) {
+        if (((t).outcomes & which) != 0) {
+            return false
+        }
+        (t).outcomes |= which
+        if lost {
+            (t).loss_bits |= which
+        }
+        if (((t).outcomes & (3).(uint64)) != 3) {
+            return true
+        }
+        lost = ((t).loss_bits == 3)
+    }
+    (t).outcomes |= (4).(uint64)
+    var received bool = false
+    if (lost == false) {
+        received = stp_send_tag_received(q, tags, slots, latest, seq)
+    }
+    var finalized bool = stp_send_finalize(q, (t).package, (t).first, (t).count, lost)
+    return (received || finalized)
+}

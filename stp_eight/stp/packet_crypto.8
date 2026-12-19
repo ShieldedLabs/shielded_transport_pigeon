@@ -1,0 +1,110 @@
+using #import _ "crypto/wipe"
+using #import _ "wire"
+using #import _ "sequence"
+using #import _ "noise"
+using #import _ "crypto/chacha20_poly1305"
+// Bounded key epochs and authenticated connected packet admission, STP profile 6.
+
+type Stp_Epoch_Bounds struct {
+   largest uint64; current_min uint64; older_max uint64; previous_older_max uint64;
+   has_largest bool; has_current_min bool; has_older_max bool; has_previous_older_max bool;
+}
+type Stp_Packet_Crypto struct {
+   outgoing [32]uint8; current [32]uint8; previous [32]uint8; next [32]uint8;
+   last_data_fresh bool; // transient authenticated replay-admitted data, including short payloads
+   outgoing_epoch uint64; incoming_epoch uint64; has_previous bool; previous_deadline uint64;
+   outgoing_confirmed bool; has_first_encryption bool; first_encryption uint64;
+   has_first_data bool; first_data uint64;
+   bounds [2]Stp_Epoch_Bounds;
+   sequences Stp_Receive_Sequences;
+}
+func stp_packet_crypto_init(c *Stp_Packet_Crypto, r *Stp_Noise_Result) void { stp_packet_crypto_init_ready(c,r,false); }
+func stp_packet_crypto_init_ready(c *Stp_Packet_Crypto, r *Stp_Noise_Result, precleared bool) void {
+   stp_copy(c.outgoing.data, r.outgoing.data, 32); stp_copy(c.current.data, r.incoming.data, 32);
+   stp_crypto_wipe(c.previous.data, 32); stp_noise_rekey(c.current.data, c.next.data);
+   c.outgoing_epoch = 0; c.incoming_epoch = 0; c.has_previous = false; c.previous_deadline = 0;
+   c.last_data_fresh = false;
+   c.outgoing_confirmed = true; c.has_first_encryption = false; c.first_encryption = 0;
+   c.has_first_data = false; c.first_data = 0;
+   for var i uint64 = 0; i < 2 {
+      c.bounds[i].largest = 0; c.bounds[i].current_min = 0; c.bounds[i].older_max = 0; c.bounds[i].previous_older_max = 0;
+      c.bounds[i].has_largest = false; c.bounds[i].has_current_min = false; c.bounds[i].has_older_max = false; c.bounds[i].has_previous_older_max = false; i += 1;
+   }
+   stp_sequences_init_ready(*c.sequences,precleared);
+}
+func stp_packet_retire_previous(c *Stp_Packet_Crypto, now uint64) void {
+   if c.has_previous && now > c.previous_deadline { stp_crypto_wipe(c.previous.data, 32); c.has_previous = false; }
+}
+// Returns 0 on nonce/epoch exhaustion or invalid record extent. Retries MUST reuse sealed bytes.
+func stp_packet_seal(c *Stp_Packet_Crypto, prefix uint64, nonce uint64, now uint64, plaintext [*]uint8, len uint64, output [*]uint8) bool {
+   var counter uint64 = nonce & 0x7fff_ffff_ffff_ffff;
+   if counter > STP_MAX_COUNTER || len > 65519 { return false; }
+   if c.has_first_encryption && now >= c.first_encryption && now - c.first_encryption >= 600000000000 && c.outgoing_confirmed {
+      if c.outgoing_epoch == 0xffff_ffff { return false; }
+      stp_noise_rekey(c.outgoing.data, c.outgoing.data); c.outgoing_epoch += 1;
+      c.outgoing_confirmed = false; c.has_first_data = false; c.has_first_encryption = false;
+   }
+   if c.has_first_encryption == false { c.has_first_encryption = true; c.first_encryption = now; }
+   if nonce < STP_ACK_SPACE && c.has_first_data == false { c.has_first_data = true; c.first_data = nonce; }
+   stp_write_header(output, prefix, nonce, c.outgoing_epoch);
+   var _iv [12]uint8; var iv = _iv.data; defer { stp_crypto_zero[[12]uint8](*_iv) } stp_noise_nonce(nonce, iv);
+   chacha20_poly1305_encrypt(c.outgoing.data, iv, output, 6, plaintext, len, output + 6, output + (6 + len));
+   return true;
+}
+func stp_packet_confirm_outgoing(c *Stp_Packet_Crypto, highest_receipt uint64, next_sent uint64) void {
+   if c.has_first_data && highest_receipt < next_sent && highest_receipt >= c.first_data { c.outgoing_confirmed = true; }
+}
+#local func stp_packet_try_key(key32 [*]uint8, nonce uint64, packet [*]uint8, ciphertext_len uint64, output [*]uint8) bool {
+   var _iv [12]uint8; var iv = _iv.data; defer { stp_crypto_zero[[12]uint8](*_iv) } stp_noise_nonce(nonce, iv);
+   return chacha20_poly1305_decrypt(key32, iv, packet, 6, packet + 6, ciphertext_len - 16, output, packet + (6 + ciphertext_len - 16));
+}
+#local func stp_packet_record_current(b *Stp_Epoch_Bounds, counter uint64) void {
+   if b.has_largest == false || counter > b.largest { b.largest = counter; } b.has_largest = true;
+   if b.has_current_min == false || counter < b.current_min { b.current_min = counter; } b.has_current_min = true;
+}
+// AEAD success precedes semantic admission, allowing a responder's confirmation gate.
+// Return 0 invalid authentication/order/header; 1 authenticated but class/replay/min-size rejected;
+// 2 fresh admitted ACK; 3 fresh admitted DATA. nonce_out is set on any AEAD success.
+func stp_packet_open(c *Stp_Packet_Crypto, remote_prefix uint64, now uint64, packet [*]uint8, len uint64, output [*]uint8, nonce_out *uint64) uint64 {
+   c.last_data_fresh = false; stp_packet_retire_previous(c, now);
+   if len < 22 || len > 65541 { return 0; }
+   if stp_load_le(packet, 2) != remote_prefix { return 0; }
+   var ack bool = len == 174; var space uint64 = (ack).(uint64);
+   var compact uint64 = stp_load_le(packet + 2, 4); var phase uint64 = compact >> 31;
+   var nonce uint64 = stp_compact_candidate(*c.sequences, compact, ack); var counter uint64 = nonce & 0x7fff_ffff_ffff_ffff;
+   var b *Stp_Epoch_Bounds = *c.bounds[space]; var authenticated bool = false;
+   if phase == (c.incoming_epoch & 1) {
+      if b.has_older_max == false || counter > b.older_max {
+         authenticated = stp_packet_try_key(c.current.data, nonce, packet, len - 6, output);
+         if authenticated { stp_packet_record_current(b, counter); }
+      }
+   } else {
+      if c.has_previous && (b.has_previous_older_max == false || counter > b.previous_older_max) && (b.has_current_min == false || counter < b.current_min) {
+         authenticated = stp_packet_try_key(c.previous.data, nonce, packet, len - 6, output);
+         if authenticated {
+            if b.has_largest == false || counter > b.largest { b.largest = counter; } b.has_largest = true;
+            if b.has_older_max == false || counter > b.older_max { b.older_max = counter; } b.has_older_max = true;
+         }
+      }
+      if authenticated == false && c.incoming_epoch < 0xffff_ffff && (b.has_largest == false || counter > b.largest) {
+         authenticated = stp_packet_try_key(c.next.data, nonce, packet, len - 6, output);
+         if authenticated {
+            stp_copy(c.previous.data, c.current.data, 32); stp_copy(c.current.data, c.next.data, 32);
+            stp_noise_rekey(c.current.data, c.next.data); c.incoming_epoch += 1; c.has_previous = true;
+            c.previous_deadline = now + 10000000000;
+            for var i uint64 = 0; i < 2 {
+               c.bounds[i].previous_older_max = c.bounds[i].older_max; c.bounds[i].has_previous_older_max = c.bounds[i].has_older_max;
+               c.bounds[i].older_max = c.bounds[i].largest; c.bounds[i].has_older_max = c.bounds[i].has_largest;
+               c.bounds[i].has_current_min = false; i += 1;
+            }
+            stp_packet_record_current(b, counter);
+         }
+      }
+   }
+   if authenticated == false { return 0; }
+   nonce_out.* = nonce; var plaintext_len uint64 = len - 22;
+   if (plaintext_len == 152) != ack { return 1; }
+   stp_sequence_authenticated(*c.sequences, nonce);
+   if !stp_sequence_commit(*c.sequences, nonce) { return 1; }
+   if ack { return 2; } c.last_data_fresh = true; if plaintext_len < STP_MIN_DATA_BYTES { return 1; } return 3;
+}

@@ -1,0 +1,136 @@
+// Single-app-owner, single-pump-owner three-ring boundary. No hidden threads.
+// Ring records are core-defined fixed-width ownership tokens, never packet bytes.
+// Core owns peer validation, payload bounds, allocation destruction, pending lifecycle
+// FIFO and the per-(association,queue) send lanes that carry accepted sends
+// (Rust lockfree send lanes). The port `send` ring carries ONLY sends that
+// try_send already dropped and counted, back to the pump for SourceReleased.
+// send_pending/send_epoch/send_blocked are the lane budget's pending count,
+// release epoch and the app owner's refused-at epoch (+1; 0 none). See contract.md.
+// Needs the Linux wait primitives (Stp_Ready/Stp_Network_Wake); other targets do
+// not compile this file until a real wait backend exists.
+using #import _ "ring"
+using #import _ "../platform/atomic"
+using #import _ "../platform/wait"
+
+type Stp_Port struct {
+   send *Stp_Ring; control *Stp_Ring; events *Stp_Ring
+   ready Stp_Ready; wake Stp_Network_Wake
+   stop uint64; exited uint64; send_full uint64; control_full uint64; admissions uint64
+   stats_requested uint64; stats_active uint64; stats_result uint64
+   sent uint64; received uint64; send_dropped_unknown uint64
+   send_dropped_oversized uint64; send_dropped_invalid_queue uint64
+   receive_dropped_full uint64; inbound_refused_full uint64; send_head_blocked uint64
+   hello_queued uint64; hello_duplicates uint64; hello_backlog_full uint64
+   network_events uint64; network_checks uint64; network_teardowns uint64
+   pq_migrations_started uint64; pq_migrations uint64; pq_migration_failures uint64
+   // Lane budget: records on lanes, release epoch, app owner's refused-at epoch (+1; 0 none).
+   send_pending uint64; send_epoch uint64; send_blocked uint64
+}
+func stp_port_init(p *Stp_Port, send *Stp_Ring, control *Stp_Ring, events *Stp_Ring) bool {
+   p.send = send; p.control = control; p.events = events
+   p.stop = 0; p.exited = 0; p.send_full = 0; p.control_full = 0; p.admissions = 0
+   p.stats_requested = 0; p.stats_active = 0; p.stats_result = 0
+   p.sent = 0; p.received = 0; p.send_dropped_unknown = 0
+   p.send_dropped_oversized = 0; p.send_dropped_invalid_queue = 0
+   p.receive_dropped_full = 0; p.inbound_refused_full = 0; p.send_head_blocked = 0
+   p.hello_queued = 0; p.hello_duplicates = 0; p.hello_backlog_full = 0
+   p.network_events = 0; p.network_checks = 0; p.network_teardowns = 0
+   p.pq_migrations_started = 0; p.pq_migrations = 0; p.pq_migration_failures = 0
+   p.send_pending = 0; p.send_epoch = 0; p.send_blocked = 0
+   stp_ready_init(*p.ready)
+   return stp_network_wake_init(*p.wake)
+}
+func stp_port_finished(p *Stp_Port) bool { return stp_atomic_load(*p.exited) != 0 }
+#local func stp_port_admit_guarded(p *Stp_Port, ring *Stp_Ring, full *uint64, record [*]uint8) bool {
+   if stp_atomic_load(*p.stop) != 0 || stp_port_finished(p) { return false }
+   if !stp_ring_has_space(ring) {
+      stp_atomic_swap(full, 1)
+      if !stp_ring_has_space(ring) { return false }
+   }
+   stp_atomic_swap(full, 0)
+   if !stp_ring_push(ring, record) { return false }
+   stp_network_wake_notify(*p.wake)
+   return true
+}
+// SeqCst guard pairs with close's SeqCst stop publication. A pump may reclaim
+// send/control tokens only after stop AND admissions_quiescent; shared Port and
+// event storage still outlive the application owner (which may drain events).
+func stp_port_admit(p *Stp_Port, ring *Stp_Ring, full *uint64, record [*]uint8) bool {
+   stp_atomic_add(*p.admissions, 1)
+   var accepted = stp_port_admit_guarded(p, ring, full, record)
+   stp_atomic_add(*p.admissions, 0xffff_ffff_ffff_ffff)
+   return accepted
+}
+func stp_port_admissions_quiescent(p *Stp_Port) bool { return stp_atomic_load(*p.admissions) == 0 }
+func stp_port_try_send(p *Stp_Port, record [*]uint8) bool { return stp_port_admit(p, p.send, *p.send_full, record) }
+func stp_port_try_control(p *Stp_Port, record [*]uint8) bool { return stp_port_admit(p, p.control, *p.control_full, record) }
+// Pump consumed admitted control (control=true) or drop-ring (control=false) input.
+func stp_port_input_drained(p *Stp_Port, control bool) void {
+   stp_atomic_fence()
+   var full = *p.send_full
+   if control { full = *p.control_full }
+   if stp_atomic_load(full) != 0 { stp_ready_notify(*p.ready) }
+}
+// Lifecycle failure returns ownership unchanged: core MUST retain and retry it,
+// in FIFO order before later events. Data failure may be dropped by the core.
+func stp_port_emit(p *Stp_Port, record [*]uint8, lifecycle bool) bool {
+   if !stp_ring_push(p.events, record) {
+      if !lifecycle { stp_atomic_add(*p.receive_dropped_full, 1) }
+      return false
+   }
+   stp_ready_notify(*p.ready)
+   return true
+}
+func stp_port_try_recv(p *Stp_Port, record [*]uint8) bool {
+   if !stp_ring_pop(p.events, record) { return false }
+   stp_network_wake_notify(*p.wake)
+   return true
+}
+// Rust park_until_ready blocked_epoch: a budget-refused try_send records the
+// epoch it saw; any later lane pop, charge release or lane retirement moves it.
+func stp_port_send_released(p *Stp_Port) bool {
+   var blocked = stp_atomic_load(*p.send_blocked)
+   return blocked != 0 && blocked != stp_atomic_load(*p.send_epoch) + 1
+}
+// Pump side of SendBudget::released: bump the epoch and wake the app owner.
+func stp_port_send_progress(p *Stp_Port) void {
+   stp_atomic_add(*p.send_epoch, 1)
+   stp_ready_notify(*p.ready)
+}
+func stp_port_is_ready(p *Stp_Port) bool {
+   return stp_ring_has_value(p.events) || stp_atomic_load(*p.stats_result) != 0 ||
+      (stp_atomic_load(*p.send_full) != 0 && stp_ring_has_space(p.send)) ||
+      stp_port_send_released(p) ||
+      (stp_atomic_load(*p.control_full) != 0 && stp_ring_has_space(p.control))
+}
+func stp_port_park_until_ready(p *Stp_Port) bool {
+   var observed = stp_ready_observe(*p.ready)
+   if stp_port_is_ready(p) { return true }
+   if stp_port_finished(p) || stp_atomic_load(*p.stop) != 0 { return false }
+   stp_ready_wait(*p.ready, observed)
+   return stp_ring_has_value(p.events) || (!stp_port_finished(p) && stp_atomic_load(*p.stop) == 0)
+}
+func stp_port_close(p *Stp_Port) void {
+   stp_atomic_swap(*p.stop, 1); stp_network_wake_notify(*p.wake); stp_ready_notify(*p.ready)
+}
+// Pump destructor: close its socket, destroy outstanding ownership tokens, publish
+// exited, wake waiters. Port memory/wake fd survives until BOTH owners finish.
+func stp_port_exit(p *Stp_Port) void { stp_atomic_store(*p.exited, 1); stp_ready_notify(*p.ready) }
+func stp_port_request_stats(p *Stp_Port) void { stp_atomic_store(*p.stats_requested, 1); stp_network_wake_notify(*p.wake) }
+func stp_port_begin_stats(p *Stp_Port) bool {
+   if stp_atomic_load(*p.stats_result) != 0 || stp_atomic_load(*p.stats_active) != 0 { return false }
+   if stp_atomic_load(*p.stats_requested) == 0 { return false }
+   stp_atomic_store(*p.stats_active, 1); stp_atomic_store(*p.stats_requested, 0)
+   return true
+}
+func stp_port_publish_stats(p *Stp_Port, result [*]uint8) bool {
+   if result == null || stp_atomic_load(*p.stats_result) != 0 { return false }
+   stp_atomic_store(*p.stats_result, result.(uintptr).(uint64)); stp_atomic_store(*p.stats_active, 0)
+   stp_ready_notify(*p.ready)
+   return true
+}
+func stp_port_take_stats(p *Stp_Port) [*]uint8 { return stp_atomic_swap(*p.stats_result, 0).(uintptr).([*]uint8) }
+// Charge cell lifetime is core-owned. Charge once on eligible accepted sends;
+// transfer the same cell to the core backlog, subtract on drop or actual removal.
+func stp_charge_add(cell *uint64, bytes uint64) void { stp_atomic_add(cell, bytes) }
+func stp_charge_release(cell *uint64, bytes uint64) void { stp_atomic_add(cell, 0 - bytes) }

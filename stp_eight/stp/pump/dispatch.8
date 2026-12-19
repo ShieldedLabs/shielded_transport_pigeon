@@ -1,0 +1,47 @@
+// Application-frame UDP port demultiplexer. Owns the shared RX-ring consumer.
+// Bounded packets AND fresh clock deadline; handlers must not retain ring data.
+using #import _ "raw_ring"
+using #import _ "../platform/udp_frame"
+using #import _ "../platform/udp_packet"
+using #import _ "../wire"
+
+type Stp_Udp_Route struct { port uint64; context [*]uint8; ingest func(context [*]uint8, packet *Stp_Udp_Packet) bool }
+type Stp_Udp_Dispatch_Stats struct { records uint64; malformed uint64; unknown_port uint64; accepted uint64; refused uint64; corrupt uint64 }
+
+func stp_udp_dispatch(ring *Stp_Raw_Ring, local_ip [*]uint8, routes []Stp_Udp_Route, packets uint64, until uint64, clock func() uint64, stamp_ns func(ticks uint64) uint64, stats *Stp_Udp_Dispatch_Stats) uint64 {
+   if routes.count > 64 || packets > 4096 || clock == null || stamp_ns == null { return 0 }
+   var record Stp_Raw_Record
+   var view Stp_Ipv6_Udp_From
+   var packet Stp_Udp_Packet
+   var consumed uint64 = 0
+   for consumed < packets && clock() < until {
+      var status = stp_raw_ring_peek(ring, *record)
+      if status == 0 { return consumed }
+      if status < 0 { stats.corrupt += 1; return consumed }
+      var valid = false
+      var port uint64 = 0
+      if record.len >= 48 {
+         port = (record.data[42].(uint64) << 8) | record.data[43].(uint64)
+         valid = stp_ipv6_udp_parse_from(record.data[0:record.len], local_ip, port, *view)
+      }
+      if valid {
+         var route uint64 = 0
+         for route < routes.count.(uint64) && routes[route].port != port { route += 1 }
+         if route == routes.count.(uint64) || routes[route].ingest == null {
+            stats.unknown_port += 1
+         } else {
+            stp_zero[Stp_Udp_Packet](*packet)
+            packet.data = view.payload.data; packet.capacity = view.payload.len; packet.length = view.payload.len
+            packet.port = view.source_port; packet.dscp = view.payload.dscp; packet.congested = view.payload.ce
+            packet.timestamp_ns = stamp_ns(record.stamp)
+            stp_copy(packet.ip.data, view.source.data, 16)
+            stp_copy(packet.local_ip.data, view.destination.data, 16)
+            if routes[route].ingest(routes[route].context, *packet) { stats.accepted += 1 } else { stats.refused += 1 }
+         }
+      } else { stats.malformed += 1 }
+      stp_raw_ring_commit(ring, *record)
+      stats.records += 1
+      consumed += 1
+   }
+   return consumed
+}

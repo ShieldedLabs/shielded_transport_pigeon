@@ -1,0 +1,307 @@
+// v7 V7-7 (Rust STP v7 netwatch.rs 3893df1/5c2cc16, Brevis 45205fd01
+// pump/linux_netwatch.lbc): Linux network change watcher and per-association path
+// check. A NETLINK_ROUTE socket subscribed to link, address and route changes is
+// drained (nonblocking) at the start of every network epoch: one recvfrom when nothing
+// happened. A hit only schedules the check, which runs once the events have been quiet
+// for STP_NETWATCH_QUIET_NS and at most STP_NETWATCH_SETTLE_CAP_NS after the first of
+// them; a send refused for its pinned source makes it due at once. Without a watcher
+// the check runs every STP_NETWATCH_FALLBACK_NS. The check judges each association
+// pinned to a local source on its own (stp_netwatch_verdict): only broken ones are torn
+// down; every other association keeps running untouched. A failed lookup is never
+// evidence of a change. Differences from Rust (as in Brevis): no RTM_GETLINK (an
+// interface going down is seen through its routes), and only address events are
+// deduplicated (route/link events always hit).
+#if #config.target_os == .linux {
+   using #import _ "../platform/linux"
+
+   const STP_NETWATCH_QUIET_NS uint64 = 1000000000
+   const STP_NETWATCH_SETTLE_CAP_NS uint64 = 3000000000
+   const STP_NETWATCH_FALLBACK_NS uint64 = 5000000000
+   const STP_NETWATCH_ADDRESSES uint64 = 64
+   // Verdicts (Rust PathVerdict).
+   const STP_PATH_INTACT uint64 = 0
+   const STP_PATH_ADDRESS_GONE uint64 = 1
+   const STP_PATH_ADDRESS_UNUSABLE uint64 = 2
+   const STP_PATH_INTERFACE_MOVED uint64 = 3
+   const STP_PATH_UNREACHABLE uint64 = 4
+   #local const NONE uint64 = 0xffff_ffff_ffff_ffff
+
+   type Stp_Netwatch struct {
+      fd sint64; opened uint64; first_event_ns uint64; last_event_ns uint64; next_fallback_ns uint64
+      source_failures uint64; events uint64; checks uint64; broken uint64
+      // Address table of the last check: v4 as v4-mapped; flags bit0 tentative, bit1 DAD failed.
+      count uint64; valid uint64; address [1024]uint8; interface [64]uint64; flags [64]uint64
+   }
+
+   #local func u16(p [*]uint8) uint64 { return p[0].(uint64) | (p[1].(uint64) << 8) }
+   #local func u32(p [*]uint8) uint64 { return u16(p) | (u16(p + 2) << 16) }
+   #local func put32(p [*]uint8, v uint64) void { p[0] = (v & 255).(uint8); p[1] = ((v >> 8) & 255).(uint8); p[2] = ((v >> 16) & 255).(uint8); p[3] = ((v >> 24) & 255).(uint8) }
+   #local func zero(p [*]uint8, n uint64) void { var i uint64 = 0; for i < n { p[i] = 0; i += 1 } }
+   #local func copy(d [*]uint8, s [*]uint8, n uint64) void { var i uint64 = 0; for i < n { d[i] = s[i]; i += 1 } }
+   #local func zero_range(ip [*]uint8, from uint64, to uint64) bool {
+      var i = from
+      for i < to { if ip[i] != 0 { return false }; i += 1 }
+      return true
+   }
+   #local func equal(a [*]uint8, b [*]uint8) bool {
+      var i uint64 = 0
+      for i < 16 { if a[i] != b[i] { return false }; i += 1 }
+      return true
+   }
+   #local func mapped4(ip [*]uint8) bool { return zero_range(ip, 0, 10) && ip[10] == 255 && ip[11] == 255 }
+   #local func mapped(out [*]uint8, v4 [*]uint8) void { zero(out, 16); out[10] = 255; out[11] = 255; copy(out + 12, v4, 4) }
+   #local func align4(n uint64) uint64 { return (n + 3) & 0xffff_ffff_ffff_fffc }
+
+   func stp_netwatch_loopback(ip [*]uint8) bool {
+      if zero_range(ip, 0, 15) && ip[15] == 1 { return true }
+      return mapped4(ip) && ip[12] == 127
+   }
+   func stp_netwatch_link_local(ip [*]uint8) bool {
+      if ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80 { return true }
+      return mapped4(ip) && ip[12] == 169 && ip[13] == 254
+   }
+   #local func unspecified(ip [*]uint8) bool { return zero_range(ip, 0, 16) }
+
+   func stp_netwatch_init(w *Stp_Netwatch) void {
+      zero(w.(rawptr).([*]uint8), sizeof(Stp_Netwatch).(uint64)); w.fd = -1
+   }
+   func stp_netwatch_close(w *Stp_Netwatch) void {
+      if w.fd >= 0 { stp_linux_close(w.fd) }
+      w.fd = -1
+   }
+   // socket(AF_NETLINK, SOCK_RAW|NONBLOCK|CLOEXEC, NETLINK_ROUTE), bound to
+   // RTMGRP_LINK|IPV4_IFADDR|IPV4_ROUTE|IPV6_IFADDR|IPV6_ROUTE.
+   #local func open(w *Stp_Netwatch) void {
+      var fd = stp_linux_call(STP_SYS_SOCKET, 16, 0x80803, 0, 0, 0, 0)
+      if fd < 0 { return }
+      var nl [3]uint32
+      nl[0] = 16; nl[1] = 0; nl[2] = 0x551
+      if stp_linux_call(STP_SYS_BIND, fd.(uint64), stp_linux_addr(*nl), 12, 0, 0, 0) < 0 { stp_linux_close(fd); return }
+      w.fd = fd
+   }
+   // Wait up to 1 s for fd to be readable (ppoll).
+   #local func readable(fd sint64) bool {
+      var pfd [1]uint64
+      pfd[0] = (fd.(uint64) & 0xffff_ffff) | (1 << 32)
+      var ts [2]uint64
+      ts[0] = 1; ts[1] = 0
+      return stp_linux_call(STP_SYS_PPOLL, stp_linux_addr(*pfd), 1, stp_linux_addr(*ts), 0, 8, 0) > 0
+   }
+   type stp_nw_address_Result struct { ok bool; interface uint64; flags uint64 }
+   // One RTM_NEWADDR/DELADDR payload (after nlmsghdr): (address, interface, flags).
+   #local func parse_address(msg [*]uint8, length uint64, out [*]uint8) stp_nw_address_Result {
+      var none = stp_nw_address_Result{ok: false, interface: 0, flags: 0}
+      if length < 24 { return none }
+      var family = msg[16].(uint64); var flags = msg[18].(uint64); var interface = u32(msg + 20)
+      var address [*]uint8 = null; var local [*]uint8 = null
+      var at uint64 = 24
+      for at + 4 <= length {
+         var attr = msg + at; var size = u16(attr); var kind = u16(attr + 2)
+         if size < 4 || size > length - at { return none }
+         if kind == 1 { address = attr }
+         if kind == 2 { local = attr }
+         if kind == 8 && size >= 8 { flags = u32(attr + 4) }
+         at += align4(size)
+      }
+      if local != null { address = local }
+      if address == null { return none }
+      var size = u16(address)
+      if family == 10 && size >= 20 { copy(out, address + 4, 16) }
+      else if family == 2 && size >= 8 { mapped(out, address + 4) }
+      else { return none }
+      // IFA_F_TENTATIVE 0x40, IFA_F_DADFAILED 0x08.
+      var bits uint64 = 0
+      if (flags & 0x40) != 0 { bits |= 1 }
+      if (flags & 0x08) != 0 { bits |= 2 }
+      return stp_nw_address_Result{ok: true, interface: interface, flags: bits}
+   }
+   #local func find(w *Stp_Netwatch, ip [*]uint8, interface uint64) uint64 {
+      var anyv = NONE
+      var i uint64 = 0
+      for i < w.count {
+         if equal(w.address.data + i * 16, ip) {
+            if interface == 0 || w.interface[i] == interface { return i }
+            if anyv == NONE { anyv = i }
+         }
+         i += 1
+      }
+      return anyv
+   }
+   // Dedupe (Rust observe): an address event matters only when it adds, removes, or
+   // changes the tentative/DAD state of an (address, interface) the last check saw.
+   #local func observe(w *Stp_Netwatch, msg [*]uint8, length uint64) bool {
+      var kind = u16(msg + 4)
+      if kind == 20 || kind == 21 {
+         if w.valid == 0 { return true }
+         var ip [16]uint8
+         var r = parse_address(msg, length, ip.data)
+         if !r.ok { return true }
+         var at = find(w, ip.data, r.interface)
+         if at == NONE || w.interface[at] != r.interface { return true }
+         if kind == 21 { return true }
+         return (w.flags[at] & 3) != (r.flags & 3)
+      }
+      // RTM_NEWROUTE/DELROUTE: a cloned (cache) route is not a change.
+      if (kind == 24 || kind == 25) && length >= 28 && (u32(msg + 24) & 0x200) != 0 { return false }
+      return true
+   }
+   // Drain the watcher. True on a hit (ENOBUFS: events were lost, so also a hit).
+   #local func drain(w *Stp_Netwatch) bool {
+      if w.fd < 0 { return false }
+      var words [1024]uint64
+      var bytes = (*words).(rawptr).([*]uint8)
+      var hit = false
+      for true {
+         var got = stp_linux_call(STP_SYS_RECVFROM, w.fd.(uint64), stp_linux_addr(bytes), 8192, 64, 0, 0)
+         if got == -105 { hit = true; continue }
+         if got <= 0 { return hit }
+         var pos uint64 = 0
+         var n = got.(uint64)
+         for pos + 16 <= n {
+            var msg = bytes + pos; var length = u32(msg)
+            if length < 16 || length > n - pos { pos = n }
+            else { if observe(w, msg, length) { hit = true }; pos += align4(length) }
+         }
+      }
+      return hit
+   }
+   // Read the address table (RTM_GETADDR dump, AF_UNSPEC). False when it could not be read.
+   #local func addresses(w *Stp_Netwatch) bool {
+      var fd = stp_linux_call(STP_SYS_SOCKET, 16, 0x80003, 0, 0, 0, 0)
+      if fd < 0 { return false }
+      var request [3]uint64
+      var dst [2]uint64
+      request[0] = 24 | (22 << 32) | (0x301 << 48); request[1] = 2; request[2] = 0
+      dst[0] = 16; dst[1] = 0
+      if stp_linux_call(STP_SYS_SENDTO, fd.(uint64), stp_linux_addr(*request), 24, 0, stp_linux_addr(*dst), 12) < 0 { stp_linux_close(fd); return false }
+      var words [4096]uint64
+      var bytes = (*words).(rawptr).([*]uint8)
+      w.count = 0
+      for true {
+         if !readable(fd) { stp_linux_close(fd); return false }
+         var got = stp_linux_call(STP_SYS_RECVFROM, fd.(uint64), stp_linux_addr(bytes), 32768, 0, 0, 0)
+         if got <= 0 { stp_linux_close(fd); return false }
+         var n = got.(uint64)
+         var pos uint64 = 0
+         for pos + 16 <= n {
+            var msg = bytes + pos; var length = u32(msg); var kind = u16(msg + 4)
+            if length < 16 || length > n - pos { stp_linux_close(fd); return false }
+            if kind == 3 { stp_linux_close(fd); w.valid = 1; return true }
+            if kind == 2 { stp_linux_close(fd); return false }
+            if kind == 20 && w.count < STP_NETWATCH_ADDRESSES {
+               var r = parse_address(msg, length, w.address.data + w.count * 16)
+               if r.ok { w.interface[w.count] = r.interface; w.flags[w.count] = r.flags; w.count += 1 }
+            }
+            pos += align4(length)
+         }
+      }
+      stp_linux_close(fd)
+      return false
+   }
+   // Route to the peer (RTM_GETROUTE). answer 0 unknown, 1 route (interface, local), 2 unreachable.
+   type stp_nw_route_Result struct { answer uint64; interface uint64; local bool }
+   #local func route(peer [*]uint8) stp_nw_route_Result {
+      var unknown = stp_nw_route_Result{answer: 0, interface: 0, local: false}
+      var fd = stp_linux_call(STP_SYS_SOCKET, 16, 0x80003, 0, 0, 0, 0)
+      if fd < 0 { return unknown }
+      var v4 = mapped4(peer)
+      var request [8]uint64
+      var dst [2]uint64
+      var r = (*request).(rawptr).([*]uint8)
+      zero(r, 64); dst[0] = 16; dst[1] = 0
+      var length uint64 = 48
+      if v4 { length = 36 }
+      put32(r, length); r[4] = 26; r[6] = 1; put32(r + 8, 3)
+      // rtmsg {family, dst_len, ...}; RTA_DST.
+      if v4 { r[16] = 2; r[17] = 32; r[28] = 8; r[30] = 1; copy(r + 32, peer + 12, 4) }
+      else { r[16] = 10; r[17] = 128; r[28] = 20; r[30] = 1; copy(r + 32, peer, 16) }
+      if stp_linux_call(STP_SYS_SENDTO, fd.(uint64), stp_linux_addr(r), length, 0, stp_linux_addr(*dst), 12) < 0 { stp_linux_close(fd); return unknown }
+      var words [1024]uint64
+      var bytes = (*words).(rawptr).([*]uint8)
+      if !readable(fd) { stp_linux_close(fd); return unknown }
+      var got = stp_linux_call(STP_SYS_RECVFROM, fd.(uint64), stp_linux_addr(bytes), 8192, 0, 0, 0)
+      stp_linux_close(fd)
+      if got < 16 { return unknown }
+      var size = u32(bytes); var kind = u16(bytes + 4)
+      if size < 16 || size > got.(uint64) { return unknown }
+      if kind == 2 && size >= 20 {
+         var error = u32(bytes + 16)
+         // -ENETUNREACH, -EHOSTUNREACH, -EPERM
+         if error == 0xffff_ff9b || error == 0xffff_ff8f || error == 0xffff_ffff { return stp_nw_route_Result{answer: 2, interface: 0, local: false} }
+         return unknown
+      }
+      if kind != 24 || size < 28 { return unknown }
+      var kind_route = bytes[23].(uint64)
+      // RTN_BLACKHOLE 6, RTN_UNREACHABLE 7, RTN_PROHIBIT 8, RTN_THROW 9.
+      if kind_route >= 6 && kind_route <= 9 { return stp_nw_route_Result{answer: 2, interface: 0, local: false} }
+      var interface uint64 = 0
+      var at uint64 = 28
+      for at + 4 <= size {
+         var attr = bytes + at; var asize = u16(attr); var akind = u16(attr + 2)
+         if asize < 4 || asize > size - at { return unknown }
+         if akind == 4 && asize >= 8 { interface = u32(attr + 4) }
+         at += align4(asize)
+      }
+      return stp_nw_route_Result{answer: 1, interface: interface, local: kind_route == 2}
+   }
+   // Rust check_path: is the association whose local address is local (interface)
+   // still usable to reach peer?
+   func stp_netwatch_verdict(w *Stp_Netwatch, local [*]uint8, interface uint64, peer [*]uint8) uint64 {
+      if stp_netwatch_loopback(peer) || stp_netwatch_loopback(local) || unspecified(local) { return STP_PATH_INTACT }
+      var held = find(w, local, interface)
+      if held == NONE { return STP_PATH_ADDRESS_GONE }
+      if (w.flags[held] & 3) != 0 { return STP_PATH_ADDRESS_UNUSABLE }
+      if stp_netwatch_link_local(peer) { return STP_PATH_INTACT }
+      var r = route(peer)
+      if r.answer == 0 { return STP_PATH_INTACT }
+      if r.answer == 2 { return STP_PATH_UNREACHABLE }
+      // A peer that is one of our own addresses is reached through loopback.
+      if r.local || find(w, peer, 0) != NONE { return STP_PATH_INTACT }
+      if r.interface == 0 || r.interface == w.interface[held] { return STP_PATH_INTACT }
+      // Weak host model: anyv copy of the address on the route's interface is fine.
+      var other = find(w, local, r.interface)
+      if other != NONE && w.interface[other] == r.interface { return STP_PATH_INTACT }
+      return STP_PATH_INTERFACE_MOVED
+   }
+   // The next time the check can become due without a new event (for the wait deadline).
+   func stp_netwatch_due(w *Stp_Netwatch) uint64 {
+      if w.opened == 0 { return 0 }
+      if w.first_event_ns != 0 {
+         var quiet = w.last_event_ns + STP_NETWATCH_QUIET_NS
+         var cap = w.first_event_ns + STP_NETWATCH_SETTLE_CAP_NS
+         if quiet < cap { return quiet }
+         return cap
+      }
+      if w.fd < 0 { return w.next_fallback_ns }
+      return NONE
+   }
+   // Poll at the start of a network epoch. Returns 1 when the check is due now; the
+   // caller then calls stp_netwatch_begin and judges its peers. The very first call
+   // opens the watcher and reads the baseline table (2) without a per-peer check.
+   func stp_netwatch_poll(w *Stp_Netwatch, now uint64, source_failures uint64) uint64 {
+      if w.opened == 0 {
+         w.opened = 1; open(w); w.source_failures = source_failures
+         w.next_fallback_ns = now + STP_NETWATCH_FALLBACK_NS; addresses(w)
+         return 2
+      }
+      if drain(w) {
+         w.events += 1
+         if w.first_event_ns == 0 { w.first_event_ns = now }
+         w.last_event_ns = now
+      }
+      if source_failures != w.source_failures {
+         w.source_failures = source_failures
+         if w.first_event_ns == 0 { w.first_event_ns = now }
+         return 1
+      }
+      if w.fd < 0 && now >= w.next_fallback_ns { w.next_fallback_ns = now + STP_NETWATCH_FALLBACK_NS; return 1 }
+      if w.first_event_ns != 0 && now >= stp_netwatch_due(w) { return 1 }
+      return 0
+   }
+   // Begin a due check: clear the pending event and read the address table. False when
+   // the table could not be read (then no association is judged).
+   func stp_netwatch_begin(w *Stp_Netwatch) bool {
+      w.first_event_ns = 0; w.checks += 1
+      return addresses(w)
+   }
+}

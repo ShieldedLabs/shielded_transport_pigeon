@@ -1,0 +1,19 @@
+// Linux transport-specific endpoint orchestration (Linux only: it binds the
+// kernel clock and kernel entropy). Protocol work is exclusively connection.8.
+#if #config.target_os == .linux {
+   using #import _ "../endpoint"
+   using #import _ "../connection"
+   using #import _ "../endpoint_owner"
+   using #import _ "../endpoint_input"
+   using #import _ "../pump/deadline"
+   using #import _ "../platform/linux"
+   using #import _ "../platform/udp_packet"
+
+   // The endpoint's entropy callback type fixes parameter names p0/p1.
+   func stp_linux_entropy(p0 [*]uint8, p1 uint64) bool { return stp_linux_random(p0, p1) }
+   func stp_linux_endpoint_entropy(e *Stp_Endpoint, entropy func(p0 [*]uint8, p1 uint64) bool) bool { return stp_endpoint_owner_set_entropy(e, entropy) }
+   #local func endpoint_entropy(e *Stp_Endpoint, data [*]uint8, len uint64) bool { return stp_endpoint_owner_entropy(e, data, len, stp_linux_entropy) }
+   #local func endpoint_connection(peer *Stp_Endpoint_Peer) *Stp_Connection { return peer.connection.(*Stp_Connection) }
+   func stp_endpoint_commands(e *Stp_Endpoint, deadline *Stp_Deadline) uint64 { return stp_endpoint_owner_commands(e, deadline, stp_linux_now, stp_linux_entropy) }
+   func stp_endpoint_input(e *Stp_Endpoint, packet *Stp_Udp_Packet) bool { return stp_endpoint_owner_input(e, packet, stp_linux_entropy) }
+}

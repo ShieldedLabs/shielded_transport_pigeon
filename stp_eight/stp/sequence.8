@@ -1,0 +1,133 @@
+// STP profile 6 compact counter reconstruction and independent replay spaces.
+// Port of Shielded Labs sequence.rs, revision fc4d161c1123190860c39ca8a218e9a2d59f9d10 (MIT).
+const STP_ACK_SPACE uint64 = 0x8000_0000_0000_0000
+const STP_COUNTER_MASK uint64 = 0x7fff_ffff
+const STP_MAX_COUNTER uint64 = 0x7fff_ffff_ffff_fffe
+const STP_REPLAY_BITS uint64 = 262144
+
+func stp_reconstruct(low uint64, has_largest bool, largest uint64, ack bool) uint64 {
+   var anchor uint64 = 0
+   if has_largest { anchor = largest & 0x7fff_ffff_ffff_ffff }
+   var base = (anchor & 0xffff_ffff_8000_0000) | (low & STP_COUNTER_MASK)
+   var best uint64 = 0
+   var best_distance uint64 = 0xffff_ffff_ffff_ffff
+   for i := 0.(uint64); i < 3 {
+      var candidate = base
+      var legal = true
+      if i == 0 {
+         if base < 0x8000_0000 { legal = false } else { candidate = base - 0x8000_0000 }
+      }
+      if i == 2 { candidate = base + 0x8000_0000 }
+      if legal && candidate <= STP_MAX_COUNTER {
+         var distance = anchor - candidate
+         if candidate > anchor { distance = candidate - anchor }
+         if distance < best_distance || (distance == best_distance && candidate < best) {
+            best = candidate
+            best_distance = distance
+         }
+      }
+      i += 1
+   }
+   if ack { best = best | STP_ACK_SPACE }
+   return best
+}
+
+type Stp_Replay_Space struct {
+   history [4096]uint64
+   highest uint64
+   has_highest bool
+}
+
+type Stp_Receive_Sequences struct {
+   data Stp_Replay_Space
+   ack Stp_Replay_Space
+   authenticated [2]uint64
+   has_authenticated [2]bool
+}
+
+func stp_replay_init(s *Stp_Replay_Space) void {
+   stp_replay_init_ready(s, false)
+}
+
+func stp_replay_init_ready(s *Stp_Replay_Space, precleared bool) void {
+   s.highest = 0
+   s.has_highest = false
+   if !precleared {
+      for i := 0.(uint64); i < 4096 {
+         s.history[i] = 0
+         i += 1
+      }
+   }
+}
+
+func stp_sequences_init(s *Stp_Receive_Sequences) void {
+   stp_sequences_init_ready(s, false)
+}
+
+func stp_sequences_init_ready(s *Stp_Receive_Sequences, precleared bool) void {
+   stp_replay_init_ready(*s.data, precleared)
+   stp_replay_init_ready(*s.ack, precleared)
+   for i := 0.(uint64); i < 2 {
+      s.authenticated[i] = 0
+      s.has_authenticated[i] = false
+      i += 1
+   }
+}
+
+func stp_replay_fresh(s *Stp_Replay_Space, seq uint64) bool {
+   if !s.has_highest || seq > s.highest { return true }
+   var floor uint64 = 0
+   if s.highest >= STP_REPLAY_BITS - 1 { floor = s.highest - (STP_REPLAY_BITS - 1) }
+   return seq >= floor && (s.history[(seq & (STP_REPLAY_BITS - 1)) / 64] & (1.(uint64) << (seq & 63))) == 0
+}
+
+func stp_replay_commit(s *Stp_Replay_Space, seq uint64) bool {
+   if s.has_highest {
+      var floor uint64 = 0
+      if s.highest >= STP_REPLAY_BITS - 1 { floor = s.highest - (STP_REPLAY_BITS - 1) }
+      if seq < floor { return false }
+      if seq > s.highest {
+         if seq - s.highest >= STP_REPLAY_BITS {
+            for i := 0.(uint64); i < 4096 {
+               s.history[i] = 0
+               i += 1
+            }
+         } else {
+            for k := s.highest + 1; k <= seq {
+               s.history[(k & (STP_REPLAY_BITS - 1)) / 64] &= 0xffff_ffff_ffff_ffff ^ (1.(uint64) << (k & 63))
+               k += 1
+            }
+         }
+      }
+   }
+   var slot = (seq & (STP_REPLAY_BITS - 1)) / 64
+   var bit = 1.(uint64) << (seq & 63)
+   if (s.history[slot] & bit) != 0 { return false }
+   s.history[slot] |= bit
+   if !s.has_highest || seq > s.highest { s.highest = seq }
+   s.has_highest = true
+   return true
+}
+
+func stp_compact_candidate(s *Stp_Receive_Sequences, wire uint64, ack bool) uint64 {
+   var space uint64 = 0
+   if ack { space = 1 }
+   return stp_reconstruct(wire, s.has_authenticated[space], s.authenticated[space], ack)
+}
+
+func stp_sequence_authenticated(s *Stp_Receive_Sequences, nonce uint64) void {
+   var space = nonce >> 63
+   var counter = nonce & 0x7fff_ffff_ffff_ffff
+   if !s.has_authenticated[space] || counter > s.authenticated[space] { s.authenticated[space] = counter }
+   s.has_authenticated[space] = true
+}
+
+func stp_sequence_fresh(s *Stp_Receive_Sequences, nonce uint64) bool {
+   if (nonce & STP_ACK_SPACE) != 0 { return stp_replay_fresh(*s.ack, nonce & 0x7fff_ffff_ffff_ffff) }
+   return stp_replay_fresh(*s.data, nonce)
+}
+
+func stp_sequence_commit(s *Stp_Receive_Sequences, nonce uint64) bool {
+   if (nonce & STP_ACK_SPACE) != 0 { return stp_replay_commit(*s.ack, nonce & 0x7fff_ffff_ffff_ffff) }
+   return stp_replay_commit(*s.data, nonce)
+}

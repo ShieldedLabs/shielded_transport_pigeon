@@ -1,0 +1,102 @@
+using #import _ "wipe"
+// Pure Eight BLAKE2b-512 (RFC 7693) and HMAC-BLAKE2b-512 (RFC 2104).
+// Independent implementation from the specifications; no runtime/FFI imports.
+// uint64 additions intentionally wrap. Byte input may be empty. Output is 64 bytes.
+// Streaming contexts are single-use: final wipes them; init before reuse.
+#local var stp_b2_iv = [8]uint64{
+ 0x6a09e667f3bcc908,0xbb67ae8584caa73b,0x3c6ef372fe94f82b,0xa54ff53a5f1d36f1,
+ 0x510e527fade682d1,0x9b05688c2b3e6c1f,0x1f83d9abfb41bd6b,0x5be0cd19137e2179, }
+#local var stp_b2_sigma = [192]uint8{
+ 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+ 14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+ 11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,
+ 7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+ 9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,
+ 2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+ 12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,
+ 13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+ 6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,
+ 10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0,
+ 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+ 14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3, }
+type Stp_Blake2b struct { h [8]uint64; buf [128]uint8; used uint64; low uint64; high uint64; }
+#local func stp_b2_load(p [*]uint8) uint64 {
+ var v uint64 = 0;
+ for var i uint64 = 0; i < 8 { v = v | (((p + i).*).(uint64) << (8 * i)); i += 1; }
+ return v;
+}
+#local func stp_b2_store(p [*]uint8, v uint64) void {
+ for var i uint64 = 0; i < 8 { (p + i).* = (((v >> (8 * i)) & 255)).(uint8); i += 1; }
+}
+#local func stp_b2_rotr(v uint64, r uint64) uint64 { return (v >> r) | (v << (64 - r)); }
+#local func stp_b2_g(v [*]uint64, a uint64, b uint64, c uint64, d uint64, x uint64, y uint64) void {
+ v[a] = v[a] + v[b] + x; v[d] = stp_b2_rotr(v[d] ^ v[a],32);
+ v[c] += v[d]; v[b] = stp_b2_rotr(v[b] ^ v[c],24);
+ v[a] = v[a] + v[b] + y; v[d] = stp_b2_rotr(v[d] ^ v[a],16);
+ v[c] += v[d]; v[b] = stp_b2_rotr(v[b] ^ v[c],63);
+}
+#local func stp_b2_compress(c *Stp_Blake2b, last uint64) void {
+ var _m [16]uint64; var m = _m.data; defer { stp_crypto_zero[[16]uint64](*_m) }
+ var _v [16]uint64; var v = _v.data; defer { stp_crypto_zero[[16]uint64](*_v) }
+ for var i uint64 = 0; i < 16 { m[i] = stp_b2_load(c.buf.data + (8*i)); i += 1; }
+ for var i uint64 = 0; i < 8 { v[i] = c.h[i]; v[i+8] = stp_b2_iv[i]; i += 1; }
+ v[12] = v[12] ^ c.low; v[13] = v[13] ^ c.high; v[14] = v[14] ^ (0 - last);
+ for var r uint64 = 0; r < 12 {
+  var s uint64 = 16*r;
+  stp_b2_g(v,0,4,8,12,m[stp_b2_sigma[s]],m[stp_b2_sigma[s+1]]);
+  stp_b2_g(v,1,5,9,13,m[stp_b2_sigma[s+2]],m[stp_b2_sigma[s+3]]);
+  stp_b2_g(v,2,6,10,14,m[stp_b2_sigma[s+4]],m[stp_b2_sigma[s+5]]);
+  stp_b2_g(v,3,7,11,15,m[stp_b2_sigma[s+6]],m[stp_b2_sigma[s+7]]);
+  stp_b2_g(v,0,5,10,15,m[stp_b2_sigma[s+8]],m[stp_b2_sigma[s+9]]);
+  stp_b2_g(v,1,6,11,12,m[stp_b2_sigma[s+10]],m[stp_b2_sigma[s+11]]);
+  stp_b2_g(v,2,7,8,13,m[stp_b2_sigma[s+12]],m[stp_b2_sigma[s+13]]);
+  stp_b2_g(v,3,4,9,14,m[stp_b2_sigma[s+14]],m[stp_b2_sigma[s+15]]);
+  r += 1;
+ }
+ for var i uint64 = 0; i < 8 { c.h[i] = c.h[i] ^ v[i] ^ v[i+8]; i += 1; }
+ for var i uint64 = 0; i < 16 { m[i] = 0; v[i] = 0; i += 1; }
+}
+#local func stp_b2_count(c *Stp_Blake2b, count uint64) void {
+ var old uint64 = c.low; c.low += count; if c.low < old { c.high += 1; }
+}
+func stp_blake2b_init(c *Stp_Blake2b) void {
+ for var i uint64 = 0; i < 8 { c.h[i] = stp_b2_iv[i]; i += 1; }
+ c.h[0] = c.h[0] ^ 0x01010040; c.used = 0; c.low = 0; c.high = 0;
+ for var i uint64 = 0; i < 128 { c.buf[i] = 0; i += 1; }
+}
+func stp_blake2b_update(c *Stp_Blake2b, input [*]uint8, len uint64) void {
+ var at uint64 = 0;
+ for at < len {
+  if c.used == 128 { stp_b2_count(c,128); stp_b2_compress(c,0); c.used = 0; }
+  var take uint64 = 128 - c.used; if take > len-at { take = len-at; }
+  for var i uint64 = 0; i < take { c.buf[c.used+i] = (input + (at+i)).*; i += 1; }
+  c.used += take; at += take;
+ }
+}
+func stp_blake2b_final(c *Stp_Blake2b, out64 [*]uint8) void {
+ defer { stp_crypto_zero[Stp_Blake2b](c) }
+ stp_b2_count(c,c.used);
+ for var i uint64 = c.used; i < 128 { c.buf[i] = 0; i += 1; }
+ stp_b2_compress(c,1);
+ for var i uint64 = 0; i < 8 { stp_b2_store(out64+(i*8),c.h[i]); c.h[i] = 0; i += 1; }
+ for var i uint64 = 0; i < 128 { c.buf[i] = 0; i += 1; }
+ c.used = 0; c.low = 0; c.high = 0;
+}
+func stp_blake2b(input [*]uint8, len uint64, out64 [*]uint8) void {
+ var _c Stp_Blake2b; var c = *_c; defer { stp_crypto_zero[Stp_Blake2b](*_c) }
+ stp_blake2b_init(c); stp_blake2b_update(c,input,len); stp_blake2b_final(c,out64);
+}
+func stp_hmac_blake2b(key [*]uint8, key_len uint64, input [*]uint8, len uint64, out64 [*]uint8) void {
+ var _pad [128]uint8; var pad = _pad.data; defer { stp_crypto_zero[[128]uint8](*_pad) }
+ var _inner [64]uint8; var inner = _inner.data; defer { stp_crypto_zero[[64]uint8](*_inner) }
+ var _c Stp_Blake2b; var c = *_c; defer { stp_crypto_zero[Stp_Blake2b](*_c) }
+ for var i uint64 = 0; i < 128 { pad[i] = 0; i += 1; }
+ if key_len > 128 { stp_blake2b(key,key_len,pad); }
+ else { for var i uint64 = 0; i < key_len { pad[i] = (key+i).*; i += 1; } }
+ for var i uint64 = 0; i < 128 { pad[i] = pad[i] ^ 0x36; i += 1; }
+ stp_blake2b_init(c); stp_blake2b_update(c,pad,128); stp_blake2b_update(c,input,len); stp_blake2b_final(c,inner);
+ for var i uint64 = 0; i < 128 { pad[i] = pad[i] ^ 0x36 ^ 0x5c; i += 1; }
+ stp_blake2b_init(c); stp_blake2b_update(c,pad,128); stp_blake2b_update(c,inner,64); stp_blake2b_final(c,out64);
+ for var i uint64 = 0; i < 128 { pad[i] = 0; i += 1; }
+ for var i uint64 = 0; i < 64 { inner[i] = 0; i += 1; }
+}

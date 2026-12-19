@@ -1,0 +1,214 @@
+// pqIK3 initiator handshake state for an STP association (PROTOCOL.md 3.1-3.4).
+// The association keeps a pointer to one slot of a static pool; the slot holds the
+// KeyFetch, the paced ClientHello flight, the ServerHello reassembly and the pq3
+// initiator state. Everything here runs on the endpoint owner thread.
+using #import _ "wire"
+using #import _ "noise"
+using #import _ "pq3"
+using #import _ "pq_wire"
+using #import _ "pq_cache"
+using #import _ "crypto/wipe"
+using #import _ "platform/atomic"
+
+const STP_PQ_HS_SLOTS = 16
+const STP_PQ_SH_BODY = 11284          // 26 * 434
+const STP_PQ_KF_BODY = 3536           // 8 * 442
+
+type Stp_Pq_Hs struct {
+    claimed uint64
+    phase uint64                      // 1 key fetch, 2 hello flight
+    cache *Stp_Pq_Cache               // the endpoint's key cache (may be null)
+    cached bool                       // blob came from the cache: skip KeyFetch
+    local *Stp_Pq3_Identity
+    remote_id [32]uint8
+    hs_id [8]uint8
+    rnd [192]uint8
+    offer [513]uint8
+    datagram [448]uint8               // KeyFetchRequest
+    kf_sent bool
+    kf_deadline uint64
+    kf_asm Stp_Pq_Assembly
+    blob [3536]uint8
+    flight [13440]uint8
+    pacer Stp_Pq_Pacer
+    sh_asm Stp_Pq_Assembly
+    sh_body [11284]uint8
+    init Stp_Pq3_Initiator
+    current [*]uint8
+}
+
+#local var stp_pq_hs_pool [16]Stp_Pq_Hs
+
+func stp_pq_hs_claim() *Stp_Pq_Hs {
+    for var i uint64 = 0; i < STP_PQ_HS_SLOTS {
+        var s *Stp_Pq_Hs = *(stp_pq_hs_pool[i])
+        if stp_atomic_load(*(s.claimed)) == 0 && stp_atomic_swap(*(s.claimed), 1) == 0 {
+            return s
+        }
+        i += 1
+    }
+    return null
+}
+
+func stp_pq_hs_release(s *Stp_Pq_Hs) void {
+    if s == null { return }
+    stp_pq3_initiator_wipe(*(s.init))
+    stp_crypto_wipe(s.rnd.data, 192)
+    s.phase = 0
+    s.local = null
+    s.kf_sent = false
+    s.current = null
+    stp_atomic_store(*(s.claimed), 0)
+}
+
+// entropy: hs_id 8 || initiator random 192.
+// A cached blob for remote_id (PROTOCOL.md 3.1 key cache) skips the KeyFetch.
+func stp_pq_hs_start(s *Stp_Pq_Hs, local *Stp_Pq3_Identity, remote_id [*]uint8, offer513 [*]uint8, entropy200 [*]uint8, cache *Stp_Pq_Cache) void {
+    s.phase = 1
+    s.cache = cache
+    s.cached = false
+    var cached = stp_pq_cache_get(cache, remote_id)
+    if cached != null && stp_pq3_blob_matches(cached, remote_id) && stp_pq3_blob_valid(cached) {
+        stp_copy(s.blob.data, cached, STP_PQ3_BLOB_LEN)
+        s.cached = true
+    }
+    s.local = local
+    stp_copy(s.remote_id.data, remote_id, 32)
+    stp_copy(s.hs_id.data, entropy200, 8)
+    stp_copy(s.rnd.data, entropy200 + 8, 192)
+    stp_copy(s.offer.data, offer513, STP_PQ3_OFFER_LEN)
+    stp_pq_encode_kf_request(s.datagram.data, remote_id)
+    s.kf_sent = false
+    s.kf_deadline = 0
+    stp_pq_assembly_reset(*(s.kf_asm), STP_PQ_KF_FRAGMENTS)
+    stp_pq_assembly_reset(*(s.sh_asm), STP_PQ_SH_FRAGMENTS)
+    s.pacer.state = 2
+    s.current = null
+}
+
+// Self-migration (PROTOCOL.md 3.6): the responder blob of the original
+// handshake is reused, so no KeyFetch and no cache lookup.
+func stp_pq_hs_start_blob(s *Stp_Pq_Hs, local *Stp_Pq3_Identity, remote_id [*]uint8, blob [*]uint8, offer513 [*]uint8, entropy200 [*]uint8) void {
+    stp_pq_hs_start(s, local, remote_id, offer513, entropy200, null)
+    stp_copy(s.blob.data, blob, STP_PQ3_BLOB_LEN)
+    s.cached = true
+}
+
+// Begins (or restarts) the ClientHello flight once the responder blob is known.
+#local func stp_pq_hs_hello(s *Stp_Pq_Hs, now uint64) void {
+    var _m1 [12980]uint8
+    defer { stp_crypto_zero[[12980]uint8](*_m1) }
+    stp_pq3_write_message_1(*(s.init), s.local, s.blob.data, s.offer.data, s.rnd.data, _m1.data)
+    stp_pq_encode_client_hello(s.flight.data, s.hs_id.data, _m1.data)
+    stp_pq_assembly_reset(*(s.sh_asm), STP_PQ_SH_FRAGMENTS)
+    stp_pq_pacer_start(*(s.pacer), STP_PQ_CH_FRAGMENTS, now)
+    s.phase = 2
+}
+
+// When the next datagram may go out; max u64 when none is scheduled.
+func stp_pq_hs_due_ns(s *Stp_Pq_Hs) uint64 {
+    if s.phase == 1 {
+        if s.cached || !s.kf_sent { return 0 }
+        return 0xffff_ffff_ffff_ffff
+    }
+    if s.phase == 2 {
+        if stp_pq_pacer_done(*(s.pacer)) {
+            return stp_pq_pacer_scheduled_end(*(s.pacer)) + STP_PQ_CH_RETRY_AFTER_NS
+        }
+        return stp_pq_pacer_next_due(*(s.pacer))
+    }
+    return 0xffff_ffff_ffff_ffff
+}
+
+// The earliest time the handshake needs attention (send or fail deadline).
+func stp_pq_hs_wake_ns(s *Stp_Pq_Hs) uint64 {
+    var due = stp_pq_hs_due_ns(s)
+    if s.phase == 1 && s.kf_sent && s.kf_deadline < due { due = s.kf_deadline }
+    return due
+}
+
+// 0 nothing due, 1 s.current holds a 448-byte datagram to send now, 2 failed.
+func stp_pq_hs_poll(s *Stp_Pq_Hs, now uint64) uint64 {
+    if s.phase == 1 && s.cached {
+        stp_pq_hs_hello(s, now)
+    }
+    if s.phase == 1 {
+        if !s.kf_sent {
+            s.current = s.datagram.data
+            return 1
+        }
+        if now > s.kf_deadline { return 2 }
+        return 0
+    }
+    if s.phase != 2 { return 0 }
+    if stp_pq_pacer_done(*(s.pacer)) {
+        if now < stp_pq_pacer_scheduled_end(*(s.pacer)) + STP_PQ_CH_RETRY_AFTER_NS { return 0 }
+        stp_pq_pacer_start(*(s.pacer), STP_PQ_CH_FRAGMENTS, now)
+    }
+    var i = stp_pq_pacer_take(*(s.pacer), now)
+    if i == 255 { return 0 }
+    s.current = s.flight.data + i * STP_PQ_DATAGRAM
+    return 1
+}
+
+func stp_pq_hs_sent(s *Stp_Pq_Hs, now uint64) void {
+    if s.phase == 1 && !s.kf_sent {
+        s.kf_sent = true
+        // fail 1 s after the responder's three-copy KeyFetch flight would end
+        var p Stp_Pq_Pacer
+        stp_pq_pacer_start(*p, STP_PQ_KF_FRAGMENTS, now)
+        p.copy = 0
+        s.kf_deadline = stp_pq_pacer_scheduled_end(*p) + STP_PQ_KF_FAIL_AFTER_NS
+    }
+}
+
+// A reply datagram from the responder (prefix already matched by the caller).
+// 0 ignored, 1 progress, 2 established (est/choice filled), 3 fatal.
+func stp_pq_hs_input(s *Stp_Pq_Hs, d [*]uint8, len uint64, now uint64, est *Stp_Pq3_Established, choice [*]uint8) uint64 {
+    var prefix uint64 = 0
+    if s.phase == 1 {
+        var i = stp_pq_decode_kf_response(d, len, *prefix)
+        if i == 255 { return 0 }
+        var r = stp_pq_assembly_add(*(s.kf_asm), i, s.blob.data, STP_PQ3_BLOB_LEN, STP_PQ_KF_SLICE, d + 6)
+        if r != 3 { return (r == 2).(uint64) }
+        if !stp_pq3_blob_matches(s.blob.data, s.remote_id.data) || !stp_pq3_blob_valid(s.blob.data) {
+            return 3
+        }
+        stp_pq_cache_put(s.cache, s.remote_id.data, s.blob.data)
+        stp_pq_hs_hello(s, now)
+        return 1
+    }
+    if s.phase != 2 { return 0 }
+    var i = stp_pq_decode_sh_fragment(d, len, *prefix)
+    if i == 255 || !stp_equal(d + 6, s.hs_id.data, 8) { return 0 }
+    var r = stp_pq_assembly_add(*(s.sh_asm), i, s.sh_body.data, STP_PQ3_MSG2_LEN, STP_PQ_HELLO_SLICE, d + STP_PQ_HELLO_HEADER)
+    if r != 3 { return (r == 2).(uint64) }
+    // read_message_2 consumes the symmetric state; keep a copy so a forged
+    // ServerHello only restarts the flight (PROTOCOL.md: discard and resend).
+    var _saved [1]Stp_Pq3_Initiator
+    defer { stp_crypto_zero[Stp_Pq3_Initiator](*(_saved[0])) }
+    stp_copy(_saved.data.([*]uint8), (*(s.init)).([*]uint8), sizeof(Stp_Pq3_Initiator).(uint64))
+    if stp_pq3_read_message_2(*(s.init), s.sh_body.data, est, choice) {
+        stp_pq_pacer_stop(*(s.pacer))
+        s.phase = 3
+        return 2
+    }
+    stp_copy((*(s.init)).([*]uint8), _saved.data.([*]uint8), sizeof(Stp_Pq3_Initiator).(uint64))
+    stp_pq_assembly_reset(*(s.sh_asm), STP_PQ_SH_FRAGMENTS)
+    stp_pq_pacer_start(*(s.pacer), STP_PQ_CH_FRAGMENTS, now)
+    return 1
+}
+
+// Noise-style transport keys from a finished pq3 handshake (initiator side).
+func stp_pq_hs_result(est *Stp_Pq3_Established, initiator bool, r *Stp_Noise_Result) void {
+    if initiator {
+        stp_noise_rekey(est.i2r.data, r.outgoing.data)
+        stp_noise_rekey(est.r2i.data, r.incoming.data)
+    } else {
+        stp_noise_rekey(est.r2i.data, r.outgoing.data)
+        stp_noise_rekey(est.i2r.data, r.incoming.data)
+    }
+    stp_fill(r.handshake_hash.data, 64, 0)
+    stp_copy(r.handshake_hash.data, est.handshake_hash.data, 32)
+    r.valid = true
+}

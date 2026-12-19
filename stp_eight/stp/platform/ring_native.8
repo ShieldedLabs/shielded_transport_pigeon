@@ -1,0 +1,37 @@
+// Fixed-record SPSC publication, not Serenum NETAPI byte rings.
+// Descriptor ABI: head@0, tail@64, storage@128, capacity@136, stride@144.
+// Acquire loads observe the opposite owner's publication; the release store
+// publishes only after the entire record has been copied. Byte accesses make
+// unaligned storage/records safe. Pure Eight over atomics: any target.
+using #import _ "atomic"
+
+#local func word_at(ring [*]uint8, offset uint64) *uint64 { return (ring + offset).(rawptr).(*uint64) }
+
+func stp_ring_native_push(ring [*]uint8, record [*]uint8) bool {
+   var head = word_at(ring, 0)
+   var tail = word_at(ring, 64)
+   var t = stp_atomic_load(tail)
+   var capacity = word_at(ring, 136).*
+   if t - stp_atomic_load(head) == capacity { return false }
+   var stride = word_at(ring, 144).*
+   var storage = word_at(ring, 128).*.(uintptr).([*]uint8)
+   var slot = storage + (t & (capacity - 1)) * stride
+   var i uint64 = 0
+   for i < stride { slot[i] = record[i]; i += 1 }
+   stp_atomic_store(tail, t + 1)
+   return true
+}
+func stp_ring_native_pop(ring [*]uint8, record [*]uint8) bool {
+   var head = word_at(ring, 0)
+   var tail = word_at(ring, 64)
+   var h = stp_atomic_load(head)
+   if h == stp_atomic_load(tail) { return false }
+   var capacity = word_at(ring, 136).*
+   var stride = word_at(ring, 144).*
+   var storage = word_at(ring, 128).*.(uintptr).([*]uint8)
+   var slot = storage + (h & (capacity - 1)) * stride
+   var i uint64 = 0
+   for i < stride { record[i] = slot[i]; i += 1 }
+   stp_atomic_store(head, h + 1)
+   return true
+}

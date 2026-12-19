@@ -1,0 +1,60 @@
+// Borrow/commit view of the NET port V2 byte ring. Identical record layout on
+// Linux, Serenum, and intermediate writer rings. No allocation or locks.
+using #import _ "../platform/port_ring_v2"
+using #import _ "../platform/atomic"
+
+type Stp_Raw_Ring struct { data [*]uint8; bytes uint64; write *uint64; read *uint64 }
+type Stp_Raw_Record struct { data [*]uint8; len uint64; stamp uint64; end uint64 }
+
+func stp_raw_ring_init(ring *Stp_Raw_Ring, data [*]uint8, bytes uint64, write *uint64, read *uint64) bool {
+   if !port_ring_shape_ok(data, bytes) || write == null || read == null || (write.(uintptr).(uint64) & 7) != 0 || (read.(uintptr).(uint64) & 7) != 0 { return false }
+   ring.data = data; ring.bytes = bytes; ring.write = write; ring.read = read
+   return true
+}
+func stp_raw_ring_push(ring *Stp_Raw_Ring, data [*]uint8, len uint64, stamp uint64) bool {
+   if data == null { return false }
+   return port_ring_push(ring.data, ring.bytes, ring.write, ring.read, data[0:len], stamp)
+}
+#local func len16(p [*]uint8) uint64 { return p.(rawptr).(*uint16).*.(uint64) }
+// 1 borrowed, 0 empty, -1 corrupt (discarded). At most one wrap marker checked.
+func stp_raw_ring_peek(ring *Stp_Raw_Ring, out *Stp_Raw_Record) sint64 {
+   out.data = null; out.len = 0; out.stamp = 0; out.end = 0
+   if !port_ring_shape_ok(ring.data, ring.bytes) { return -1 }
+   var w = stp_atomic_load(ring.write)
+   var r = stp_atomic_load(ring.read)
+   if w == r { return 0 }
+   var have = w - r
+   var at = r & (ring.bytes - 1)
+   if have > ring.bytes || (have & 7) != 0 || (r & 7) != 0 { stp_atomic_store(ring.read, w); return -1 }
+   var len = len16(ring.data + at)
+   if len == 0 {
+      var rest = ring.bytes - at
+      var next = len16(ring.data)
+      if rest >= have || rest >= port_ring_need(PORT_RING_MAX_PACKET) || next == 0 || next > PORT_RING_MAX_PACKET || port_ring_need(next) <= rest {
+         stp_atomic_store(ring.read, w); return -1
+      }
+      r += rest; at = 0; have = w - r; len = next
+   }
+   var need = port_ring_need(len)
+   if len > PORT_RING_MAX_PACKET || at + need > ring.bytes || need > have || len16(ring.data + (at + 2)) != 0 || (ring.data + (at + 4)).(rawptr).(*uint32).* != 0 {
+      stp_atomic_store(ring.read, w); return -1
+   }
+   out.data = ring.data + (at + 16); out.len = len
+   out.stamp = (ring.data + (at + 8)).(rawptr).(*uint64).*
+   out.end = r + need
+   return 1
+}
+func stp_raw_ring_commit(ring *Stp_Raw_Ring, record *Stp_Raw_Record) void { stp_atomic_store(ring.read, record.end) }
+// Zip without changing the format, timestamps or ownership on destination full.
+// Each producer acquires its own ring once per epoch; zipper is sole dst writer.
+func stp_raw_ring_zip(dst *Stp_Raw_Ring, src *Stp_Raw_Ring, packets uint64) uint64 {
+   if dst == src || dst.data == src.data { return 0 }
+   var record Stp_Raw_Record
+   var moved uint64 = 0
+   for moved < packets && stp_raw_ring_peek(src, *record) == 1 {
+      if !stp_raw_ring_push(dst, record.data, record.len, record.stamp) { return moved }
+      stp_raw_ring_commit(src, *record)
+      moved += 1
+   }
+   return moved
+}

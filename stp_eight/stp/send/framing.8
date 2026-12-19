@@ -1,0 +1,92 @@
+// STP wire6 sender: exact write_fragment and MessageLayout arithmetic.
+using #import _ "../wire"
+
+type Stp_Send_Frame struct {
+    kind uint64; id uint64; offset uint64; block_id uint64; unit_len uint64; block_bytes uint64
+    root uint64; total uint64; unit_offset uint64; data [*]uint8; len uint64
+}
+
+// Transactional: validate extents before writes. Buffers must not overlap.
+func stp_send_frame_write(f *Stp_Send_Frame, out [*]uint8, capacity uint64, written *uint64) bool {
+    var header uint64 = 3
+    var kind = f.kind
+    if kind == 2 || kind == 3 { header = 15 }
+    if kind == 4 || kind == 5 { header = 21 }
+    if kind == 6 { header = 37 }
+    if out == null || (f.len != 0 && f.data == null) || kind < 1 || kind > 6 || f.len > 65535 - header + 3 || header > capacity || f.len > capacity - header { return false }
+    if (kind == 2 || kind == 3) && f.offset > 0xffff_ffff { return false }
+    if kind >= 4 && (f.block_id > 0xffff_ffff || f.unit_len > 0xffff_ffff || f.block_bytes > 65535) { return false }
+    if kind == 6 && (f.total > 0xffff_ffff || f.unit_offset > 0xffff_ffff) { return false }
+    out[0] = kind.(uint8)
+    stp_store_le(out + 1, 2, header - 3 + f.len)
+    if header >= 15 { stp_store_le(out + 3, 8, f.id) }
+    if kind == 2 || kind == 3 { stp_store_le(out + 11, 4, f.offset) }
+    if kind >= 4 {
+        stp_store_le(out + 11, 4, f.block_id)
+        stp_store_le(out + 15, 4, f.unit_len)
+        stp_store_le(out + 19, 2, f.block_bytes)
+    }
+    if kind == 6 {
+        stp_store_le(out + 21, 8, f.root)
+        stp_store_le(out + 29, 4, f.total)
+        stp_store_le(out + 33, 4, f.unit_offset)
+    }
+    stp_copy(out + header, f.data, f.len)
+    written.* = header + f.len
+    return true
+}
+
+type Stp_Send_Layout struct { len uint64; width uint64; k uint64; groups uint64 }
+func stp_send_layout(l *Stp_Send_Layout, len uint64, width uint64) bool {
+    if width == 0 || width > 65535 || len > 0xffff_ffff { return false }
+    var k = (len + width - 1) / width
+    if k < 2 { return false }
+    l.len = len; l.width = width; l.k = k; l.groups = 1
+    if k > 64000 { l.groups = (k + 63999) / 64000 }
+    return true
+}
+func stp_send_group_start(l *Stp_Send_Layout, group uint64) uint64 {
+    var extra = l.k - (l.k / l.groups) * l.groups
+    var add = group
+    if add > extra { add = extra }
+    return group * (l.k / l.groups) + add
+}
+func stp_send_group_k(l *Stp_Send_Layout, group uint64) uint64 {
+    var k = l.k / l.groups
+    if group < l.k - (l.k / l.groups) * l.groups { k += 1 }
+    return k
+}
+func stp_send_wire_id(l *Stp_Send_Layout, sent uint64) uint64 {
+    if sent >= l.k || l.groups == 1 { return sent }
+    var base = l.k / l.groups
+    var rows = base * l.groups
+    var group = sent - (sent / l.groups) * l.groups
+    var row = sent / l.groups
+    if sent >= rows { group = sent - rows; row = base }
+    return stp_send_group_start(l, group) + row
+}
+func stp_send_round_plan(l *Stp_Send_Layout, n uint64) uint64 {
+    if n <= l.k { return l.k }
+    return l.k + ((n - l.k + l.groups - 1) / l.groups) * l.groups
+}
+func stp_send_unit_len(remaining uint64, cap uint64) uint64 {
+    if remaining == 0 { return 0 }
+    if cap == 0 { cap = 1 }
+    var count = (remaining + cap - 1) / cap
+    var limit = remaining / STP_MIN_UNIT_BYTES
+    if count > limit { count = limit }
+    if count == 0 { count = 1 }
+    return remaining / count + (remaining - (remaining / count) * count != 0).(uint64)
+}
+
+type Stp_Send_Ids struct { next uint64; live uint64 }
+func stp_send_id_acquire(ids *Stp_Send_Ids, id *uint64) bool {
+    if ids.live >= 1024 || ids.next == 0xffff_ffff_ffff_ffff { return false }
+    id.* = ids.next; ids.next += 1; ids.live += 1
+    return true
+}
+func stp_send_id_release(ids *Stp_Send_Ids) bool {
+    if ids.live == 0 { return false }
+    ids.live -= 1
+    return true
+}

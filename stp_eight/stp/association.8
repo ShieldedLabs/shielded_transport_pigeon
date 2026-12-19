@@ -1,0 +1,446 @@
+// Ported from association.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "wire"
+using #import _ "sequence"
+using #import _ "noise"
+using #import _ "packet_crypto"
+using #import _ "crypto/wipe"
+using #import _ "pq3"
+using #import _ "fec/math"
+using #import _ "pq_assoc"
+using #import _ "pq_cache"
+type Stp_Association struct {
+    state uint64
+    magic1 uint64
+    local_public [32]uint8
+    remote_public [32]uint8
+    handshake_hash [64]uint8
+    local_prefix uint64
+    remote_prefix uint64
+    applications Stp_Applications
+    magic2 uint64
+    noise Stp_Noise
+    crypto Stp_Packet_Crypto
+    hello [359]uint8
+    hello_len uint64
+    created_ns uint64
+    last_hello_sent_ns uint64
+    connected_ns uint64
+    pq *Stp_Pq_Hs
+    // pqIK3 initiator self-migration (PROTOCOL.md 3.6): the responder blob of the
+    // original handshake, the next attempt time (0 = not a migrator) and the
+    // attempt in flight. The endpoint schedules; the connection sends its flight.
+    pq_blob [3457]uint8
+    mig_due uint64
+    mig_scheduled bool
+    mig_deadline uint64
+    mig *Stp_Pq_Hs
+}
+
+func stp_association_init(a *Stp_Association) void {
+    stp_pq_hs_release((a).pq)
+    (a).pq = null
+    stp_pq_hs_release((a).mig)
+    (a).mig = null
+    // outgoing/current/previous/next (4 x 32 B) may hold responder keys on timeout or close.
+    stp_noise_abort(*((a).noise))
+    stp_crypto_wipe((*((a).crypto.outgoing)).([*]uint8), 128)
+    stp_zero[Stp_Association](a)
+}
+
+func stp_association_close(a *Stp_Association) void {
+    stp_association_init(a)
+    (a).state = (4).(uint64)
+}
+
+#local func stp_public_less(left32 [*]uint8, right32 [*]uint8) bool {
+    for var i uint64 = (0).(uint64); (i < 32) {
+        var l uint64 = (((left32 + i)).*).(uint64)
+        var r uint64 = (((right32 + i)).*).(uint64)
+        if (l != r) {
+            return (l < r)
+        }
+        i += (1).(uint64)
+    }
+    return false
+}
+
+#local func stp_association_identities(a *Stp_Association, magic uint64, local32 [*]uint8, remote32 [*]uint8) void {
+    (a).magic1 = magic
+    stp_copy((a).local_public.data, local32, (32).(uint64))
+    stp_copy((a).remote_public.data, remote32, (32).(uint64))
+    (a).local_prefix = stp_prefix(local32)
+    (a).remote_prefix = stp_prefix(remote32)
+}
+
+func stp_association_accept_trial(a *Stp_Association, trial *Stp_Association) bool {
+    if (((((trial).state != 2) || (stp_applications_contains(*((trial).applications), (trial).magic2) == false)) || ((a).state == 2)) || ((a).state == 3)) {
+        return false
+    }
+    if ((a).state == 1) {
+        if (((((stp_applications_contains(*((a).applications), (trial).magic2) == false) || (stp_equal((a).local_public.data, (trial).local_public.data, (32).(uint64)) == false)) || ((a).magic1 != (trial).magic1)) || (stp_equal((a).remote_public.data, (trial).remote_public.data, (32).(uint64)) == false)) || (stp_public_less((trial).remote_public.data, (trial).local_public.data) == false)) {
+            return false
+        }
+        var created uint64 = (a).created_ns
+        var saved Stp_Applications = (a).applications
+        stp_noise_abort(*((a).noise))
+        stp_crypto_wipe((*((a).crypto.outgoing)).([*]uint8), 128)
+        stp_pq_hs_release((a).pq)
+        stp_copy((a).([*]uint8), (trial).([*]uint8), sizeof(Stp_Association).(uint64))
+        (trial).pq = null
+        (a).applications = saved
+        (a).created_ns = created
+        return true
+    }
+    stp_noise_abort(*((a).noise))
+    stp_crypto_wipe((*((a).crypto.outgoing)).([*]uint8), 128)
+    stp_pq_hs_release((a).pq)
+    stp_copy((a).([*]uint8), (trial).([*]uint8), sizeof(Stp_Association).(uint64))
+    (trial).pq = null
+    return true
+}
+
+func stp_association_connect_applications(a *Stp_Association, magic uint64, secret32 [*]uint8, local32 [*]uint8, remote32 [*]uint8, ephemeral32 [*]uint8, now uint64, applications *Stp_Applications) bool {
+    if ((stp_applications_valid(applications) == false) || ((applications).count > STP_OFFER_SLOTS)) {
+        return false
+    }
+    var saved Stp_Applications = (applications).*
+    if (((a).state != 0) && ((a).state != 4)) {
+        return false
+    }
+    if stp_equal(local32, remote32, (32).(uint64)) {
+        return false
+    }
+    if (magic != STP_MAGIC1_NOISE) {
+        return false
+    }
+    stp_association_init(a)
+    (a).applications = saved
+    stp_association_identities(a, magic, local32, remote32)
+    if (stp_noise_initiate_applications(*((a).noise), secret32, local32, ephemeral32, remote32, (a).hello.data, *((a).applications)) == false) {
+        stp_association_close(a)
+        return false
+    }
+    (a).hello_len = (359).(uint64)
+    (a).state = (1).(uint64)
+    (a).created_ns = now
+    return true
+}
+
+// pqIK3 initiator: remote32 is the responder's 32-byte identity id; entropy200 is
+// hs_id 8 || initiator random 192. The responder blob comes from the endpoint key
+// cache or is fetched first (KeyFetch).
+func stp_association_connect_pq(a *Stp_Association, local *Stp_Pq3_Identity, remote32 [*]uint8, entropy200 [*]uint8, now uint64, applications *Stp_Applications, cache *Stp_Pq_Cache) bool {
+    if (local == null) || (stp_applications_valid(applications) == false) {
+        return false
+    }
+    var saved Stp_Applications = (applications).*
+    if (((a).state != 0) && ((a).state != 4)) || stp_equal(local.id.data, remote32, 32) {
+        return false
+    }
+    stp_association_init(a)
+    var s = stp_pq_hs_claim()
+    if s == null {
+        return false
+    }
+    (a).applications = saved
+    stp_association_identities(a, STP_PQ3_MAGIC1, local.id.data, remote32)
+    var _offer [513]uint8
+    if !stp_build_pq_offer_applications(_offer.data, *((a).applications)) {
+        stp_pq_hs_release(s)
+        return false
+    }
+    stp_pq_hs_start(s, local, remote32, _offer.data, entropy200, cache)
+    (a).pq = s
+    (a).hello_len = STP_PQ_DATAGRAM
+    (a).state = (1).(uint64)
+    (a).created_ns = now
+    return true
+}
+
+// The bytes of the handshake datagram handshake_due last scheduled.
+func stp_association_hello_data(a *Stp_Association) [*]uint8 {
+    if (a).state == 3 && (a).mig != null && ((a).mig).current != null {
+        return ((a).mig).current
+    }
+    if (a).pq != null && ((a).pq).current != null {
+        return ((a).pq).current
+    }
+    return (a).hello.data
+}
+
+// When the next handshake datagram is due (for wake scheduling).
+func stp_association_hello_due_ns(a *Stp_Association) uint64 {
+    if (a).pq != null {
+        return stp_pq_hs_wake_ns((a).pq)
+    }
+    return stp_math_add((a).last_hello_sent_ns, (2500000001).(uint64))
+}
+
+func stp_association_client_hello_applications(a *Stp_Association, magic uint64, secret32 [*]uint8, local32 [*]uint8, ephemeral32 [*]uint8, input [*]uint8, len uint64, now uint64, applications *Stp_Applications) bool {
+    if (((a).state == 2) || ((a).state == 3)) {
+        return false
+    }
+    if ((a).state == 1) {
+        applications = *((a).applications)
+    }
+    if (stp_applications_valid(applications) == false) {
+        return false
+    }
+    var saved Stp_Applications = (applications).*
+    if ((magic != STP_MAGIC1_NOISE) || (len < 6) || (stp_load_le(input, (6).(uint64)) != magic)) {
+        return false
+    }
+    var _local_1 [62]uint8
+    var hello []uint8 = _local_1[:]
+    var _local_2 [32]uint8
+    var remote []uint8 = _local_2[:]
+    var _local_3 [1]Stp_Noise_Result
+    var result *Stp_Noise_Result = ((_local_3).data).(*Stp_Noise_Result)
+    defer { stp_crypto_zero[Stp_Noise_Result](result) }
+    var _local_4 [1]Stp_Noise
+    var response *Stp_Noise = ((_local_4).data).(*Stp_Noise)
+    if (stp_noise_respond_applications(response, secret32, local32, ephemeral32, input, len, ((hello).data).([*]uint8), result, applications) == false) {
+        return false
+    }
+    stp_copy(((remote).data).([*]uint8), (result).remote.data, (32).(uint64))
+    var hello_len uint64 = (62).(uint64)
+    var selected uint64 = (result).magic2
+    if ((a).state == 1) {
+        if ((((stp_equal((a).local_public.data, local32, (32).(uint64)) == false) || ((a).magic1 != magic)) || (stp_equal((a).remote_public.data, ((remote).data).([*]uint8), (32).(uint64)) == false)) || (stp_public_less(((remote).data).([*]uint8), local32) == false)) {
+            return false
+        }
+    }
+    var created uint64 = now
+    if ((a).state == 1) {
+        created = (a).created_ns
+    }
+    stp_association_init(a)
+    (a).applications = saved
+    (a).magic2 = selected
+    stp_association_identities(a, magic, local32, ((remote).data).([*]uint8))
+    stp_copy((a).hello.data, ((hello).data).([*]uint8), hello_len)
+    (a).hello_len = hello_len
+    (a).created_ns = created
+    stp_packet_crypto_init(*((a).crypto), result)
+    stp_copy((a).handshake_hash.data, (result).handshake_hash.data, (64).(uint64))
+    (a).state = (2).(uint64)
+    return true
+}
+
+// pqIK3 responder (PROTOCOL.md 3.3): the ClientHello was read and answered by
+// endpoint_input.8; this installs the established keys as an unconfirmed
+// responder association (state 2). Its ServerHello flight is paced by the
+// endpoint's pq responder store (pq_server.8), not by the association.
+// `a` is a fresh trial: stp_connection_adopt applies the simultaneous-open rule.
+func stp_association_respond_pq(a *Stp_Association, local32 [*]uint8, remote32 [*]uint8, est *Stp_Pq3_Established, magic2 uint64, now uint64, applications *Stp_Applications) bool {
+    if ((a).state == 1) || ((a).state == 2) || ((a).state == 3) || (stp_applications_valid(applications) == false) {
+        return false
+    }
+    var saved Stp_Applications = (applications).*
+    if (stp_applications_contains(*(saved), magic2) == false) {
+        return false
+    }
+    var _r [1]Stp_Noise_Result
+    defer { stp_crypto_zero[Stp_Noise_Result](*(_r[0])) }
+    stp_pq_hs_result(est, false, *(_r[0]))
+    stp_association_init(a)
+    (a).applications = saved
+    (a).magic2 = magic2
+    stp_association_identities(a, STP_PQ3_MAGIC1, local32, remote32)
+    (a).hello_len = (0).(uint64)
+    (a).created_ns = now
+    stp_packet_crypto_init(*((a).crypto), *(_r[0]))
+    stp_copy((a).handshake_hash.data, (_r[0]).handshake_hash.data, (64).(uint64))
+    (a).state = (2).(uint64)
+    return true
+}
+
+func stp_association_server_hello(a *Stp_Association, input [*]uint8, len uint64, now uint64) bool {
+    if (((a).state != 1) || (len < 6)) {
+        return false
+    }
+    if ((a).pq != null) {
+        if (stp_load_le(input, (2).(uint64)) != (a).remote_prefix) {
+            return false
+        }
+        var _est [1]Stp_Pq3_Established
+        defer { stp_crypto_zero[Stp_Pq3_Established](*(_est[0])) }
+        var _choice [8]uint8
+        var step = stp_pq_hs_input((a).pq, input, len, now, *(_est[0]), _choice.data)
+        if step == 3 {
+            stp_association_close(a)
+            return false
+        }
+        if step != 2 {
+            return false
+        }
+        var selected uint64 = stp_load_le(_choice.data, (8).(uint64))
+        if (stp_applications_contains(*((a).applications), selected) == false) {
+            stp_association_close(a)
+            return false
+        }
+        var _r [1]Stp_Noise_Result
+        defer { stp_crypto_zero[Stp_Noise_Result](*(_r[0])) }
+        stp_pq_hs_result(*(_est[0]), true, *(_r[0]))
+        (a).magic2 = selected
+        stp_packet_crypto_init(*((a).crypto), *(_r[0]))
+        stp_copy((a).handshake_hash.data, (_r[0]).handshake_hash.data, (64).(uint64))
+        stp_copy((a).pq_blob.data, ((a).pq).blob.data, STP_PQ3_BLOB_LEN)
+        (a).mig_due = now // armed: wake now so the endpoint schedules the first attempt
+        stp_pq_hs_release((a).pq)
+        (a).pq = null
+        (a).state = (3).(uint64)
+        (a).connected_ns = now
+        return true
+    }
+    if (stp_load_le(input, (6).(uint64)) != ((0xffff_ffff_0000).(uint64) | (a).remote_prefix)) {
+        return false
+    }
+    if ((a).magic1 != STP_MAGIC1_NOISE) {
+        return false
+    }
+    var _local_6 [1]Stp_Noise_Result
+    var result *Stp_Noise_Result = ((_local_6).data).(*Stp_Noise_Result)
+    defer { stp_crypto_zero[Stp_Noise_Result](result) }
+    if (stp_noise_finish(*((a).noise), input, len, result) == false) {
+        return false
+    }
+    (a).magic2 = (result).magic2
+    stp_packet_crypto_init(*((a).crypto), result)
+    stp_copy((a).handshake_hash.data, (result).handshake_hash.data, (64).(uint64))
+    (a).state = (3).(uint64)
+    (a).connected_ns = now
+    return true
+}
+
+func stp_association_handshake_due(a *Stp_Association, now uint64) uint64 {
+    if (((a).state != 1) && ((a).state != 2)) {
+        return (0).(uint64)
+    }
+    var lifetime uint64 = (30000000000).(uint64)
+    if ((a).state == 2) {
+        lifetime = (15000000000).(uint64)
+    }
+    if ((now >= (a).created_ns) && ((now - (a).created_ns) > lifetime)) {
+        stp_association_close(a)
+        return (2).(uint64)
+    }
+    if (((a).state == 2) && ((a).magic1 == STP_PQ3_MAGIC1)) {
+        return (0).(uint64)
+    }
+    if ((a).pq != null) {
+        var r = stp_pq_hs_poll((a).pq, now)
+        if r == 2 {
+            stp_association_close(a)
+        }
+        return r
+    }
+    var due uint64 = ((a).last_hello_sent_ns + (2500000000).(uint64))
+    if (due < (a).last_hello_sent_ns) {
+        due = (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    if (due < now) {
+        return (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+func stp_association_handshake_sent(a *Stp_Association, now uint64) void {
+    if (a).state == 3 {
+        if (a).mig != null { stp_pq_hs_sent((a).mig, now) }
+        return
+    }
+    if ((a).pq != null) {
+        stp_pq_hs_sent((a).pq, now)
+        (a).last_hello_sent_ns = now
+        return
+    }
+    if ((a).last_hello_sent_ns == 0) {
+        (a).last_hello_sent_ns = ((now - (2500000000).(uint64)) + (10000000).(uint64))
+    } else {
+        (a).last_hello_sent_ns = now
+    }
+}
+
+func stp_association_open(a *Stp_Association, now uint64, packet [*]uint8, len uint64, output [*]uint8, nonce *uint64) uint64 {
+    ((a).crypto).last_data_fresh = false
+    if (((a).state != 2) && ((a).state != 3)) {
+        return (0).(uint64)
+    }
+    var status uint64 = stp_packet_open(*((a).crypto), (a).remote_prefix, now, packet, len, output, nonce)
+    if ((status != 0) && ((a).state == 2)) {
+        (a).state = (3).(uint64)
+        (a).connected_ns = now
+        status |= (16).(uint64)
+    }
+    return status
+}
+
+func stp_association_seal(a *Stp_Association, nonce uint64, now uint64, input [*]uint8, len uint64, output [*]uint8) uint64 {
+    if ((a).state != 3) {
+        return (0).(uint64)
+    }
+    if (stp_packet_seal(*((a).crypto), (a).local_prefix, nonce, now, input, len, output) == false) {
+        return (0).(uint64)
+    }
+    return (len + (22).(uint64))
+}
+
+func stp_association_connect(a *Stp_Association, magic uint64, secret32 [*]uint8, local32 [*]uint8, remote32 [*]uint8, ephemeral32 [*]uint8, now uint64) bool {
+    var _local_7 [1]Stp_Applications
+    var apps *Stp_Applications = ((_local_7).data).(*Stp_Applications)
+    stp_applications_default(apps)
+    return stp_association_connect_applications(a, magic, secret32, local32, remote32, ephemeral32, now, apps)
+}
+
+func stp_association_client_hello(a *Stp_Association, magic uint64, secret32 [*]uint8, local32 [*]uint8, ephemeral32 [*]uint8, input [*]uint8, len uint64, now uint64) bool {
+    var _local_8 [1]Stp_Applications
+    var apps *Stp_Applications = ((_local_8).data).(*Stp_Applications)
+    stp_applications_default(apps)
+    return stp_association_client_hello_applications(a, magic, secret32, local32, ephemeral32, input, len, now, apps)
+}
+
+// pqIK3 self-migration: 1 when the attempt has a ClientHello datagram due now
+// (stp_association_hello_data returns it), else 0.
+func stp_association_migration_poll(a *Stp_Association, now uint64) uint64 {
+    if (a).state != 3 || (a).mig == null { return 0 }
+    return (stp_pq_hs_poll((a).mig, now) == 1).(uint64)
+}
+
+// When the migration needs attention: the next flight datagram, the attempt
+// deadline, or the next attempt; max u64 for a non-migrator.
+func stp_association_migration_wake_ns(a *Stp_Association) uint64 {
+    if (a).state != 3 { return 0xffff_ffff_ffff_ffff }
+    if (a).mig != null {
+        var due = stp_pq_hs_wake_ns((a).mig)
+        if (a).mig_deadline < due { due = (a).mig_deadline }
+        return due
+    }
+    if (a).mig_due == 0 { return 0xffff_ffff_ffff_ffff }
+    return (a).mig_due
+}
+
+// A migration attempt finished: fresh initiator association `a` (zeroed, state 0)
+// from the established keys, connected now and itself scheduled to migrate at due.
+func stp_association_install_pq(a *Stp_Association, local32 [*]uint8, remote32 [*]uint8, est *Stp_Pq3_Established, magic2 uint64, blob [*]uint8, due uint64, now uint64, applications *Stp_Applications) bool {
+    if (a).state != 0 || stp_applications_contains(applications, magic2) == false {
+        return false
+    }
+    var saved Stp_Applications = (applications).*
+    var _r [1]Stp_Noise_Result
+    defer { stp_crypto_zero[Stp_Noise_Result](*(_r[0])) }
+    stp_pq_hs_result(est, true, *(_r[0]))
+    stp_association_init(a)
+    (a).applications = saved
+    stp_association_identities(a, STP_PQ3_MAGIC1, local32, remote32)
+    (a).magic2 = magic2
+    (a).created_ns = now
+    stp_packet_crypto_init(*((a).crypto), *(_r[0]))
+    stp_copy((a).handshake_hash.data, (_r[0]).handshake_hash.data, (64).(uint64))
+    stp_copy((a).pq_blob.data, blob, STP_PQ3_BLOB_LEN)
+    (a).mig_due = due
+    (a).mig_scheduled = true
+    (a).state = (3).(uint64)
+    (a).connected_ns = now
+    return true
+}

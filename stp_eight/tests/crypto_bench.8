@@ -1,0 +1,164 @@
+// STP crypto microbenchmarks: X25519, a one-shot Noise IK handshake (both sides)
+// and ChaCha20-Poly1305 seal/open throughput at several payload sizes; ML-KEM-768,
+// HQC-128 and a one-shot pqIK3 handshake (both sides, static identities pre-expanded).
+//   8.exe stp_eight/tests/crypto_bench.8 -out build/tests/crypto_bench -run
+using #import _ "../stp/crypto/x25519"
+using #import _ "../stp/crypto/chacha20_poly1305"
+using #import _ "../stp/noise"
+using #import _ "../stp/crypto/mlkem768"
+using #import _ "../stp/crypto/hqc128"
+using #import _ "../stp/pq3"
+#import fmt "format"
+#import lx "../stp/platform/linux"
+
+#local var buf [65536 + 64]uint8
+#local var out [65536 + 64]uint8
+
+#local func now_ns() uint64 { return lx.stp_linux_monotonic() }
+
+#local func bench_x25519() void {
+    var sec [32]uint8
+    var pub [32]uint8
+    var o [32]uint8
+    for var i uint64 = 0; i < 32 { sec[i] = (i * 7 + 3).(uint8); pub[i] = (i * 13 + 1).(uint8); i += 1 }
+    var n uint64 = 2000
+    var t0 = now_ns()
+    for var i uint64 = 0; i < n { stp_x25519(sec.data, pub.data, o.data); pub[0] = o[0]; i += 1 }
+    var t1 = now_ns()
+    fmt.Println("x25519_us {}", ((t1 - t0) / n).(float64) / 1000.0)
+}
+
+#local func bench_handshake() void {
+    var isec [32]uint8
+    var rsec [32]uint8
+    var ieph [32]uint8
+    var reph [32]uint8
+    var rpub [32]uint8
+    var hello [359]uint8
+    var reply [62]uint8
+    for var i uint64 = 0; i < 32 { isec[i] = (i + 1).(uint8); rsec[i] = (i * 3 + 5).(uint8); ieph[i] = (i * 5 + 7).(uint8); reph[i] = (i * 11 + 9).(uint8); i += 1 }
+    var ipub [32]uint8
+    stp_x25519_public(rsec.data, rpub.data)
+    stp_x25519_public(isec.data, ipub.data)
+    var apps Stp_Applications
+    stp_applications_default(*apps)
+    var n uint64 = 200
+    var t0 = now_ns()
+    for var i uint64 = 0; i < n {
+        var si Stp_Noise
+        var sr Stp_Noise
+        var rr Stp_Noise_Result
+        var ri Stp_Noise_Result
+        assert(stp_noise_initiate_applications(*si, isec.data, ipub.data, ieph.data, rpub.data, hello.data, *apps))
+        assert(stp_noise_respond_applications(*sr, rsec.data, rpub.data, reph.data, hello.data, 359, reply.data, *rr, *apps))
+        assert(stp_noise_finish(*si, reply.data, 62, *ri))
+        assert(ri.valid && rr.valid)
+        ieph[0] += 1
+        i += 1
+    }
+    var t1 = now_ns()
+    fmt.Println("handshake_both_sides_us {}", ((t1 - t0) / n).(float64) / 1000.0)
+}
+
+#local func bench_aead(len uint64, total uint64) void {
+    var key [32]uint8
+    var nonce [12]uint8
+    var aad [6]uint8
+    for var i uint64 = 0; i < 32 { key[i] = (i * 9).(uint8); i += 1 }
+    for var i uint64 = 0; i < len { buf[i] = (i * 31).(uint8); i += 1 }
+    var n uint64 = total / (len + 1) + 1
+    var t0 = now_ns()
+    for var i uint64 = 0; i < n {
+        nonce[0] = (i).(uint8); nonce[1] = (i >> 8).(uint8)
+        chacha20_poly1305_encrypt(key.data, nonce.data, aad.data, 6, buf.data, len, out.data, out.data + len)
+        i += 1
+    }
+    var t1 = now_ns()
+    var t2 = now_ns()
+    for var i uint64 = 0; i < n {
+        assert(chacha20_poly1305_decrypt(key.data, nonce.data, aad.data, 6, out.data, len, buf.data, out.data + len))
+        i += 1
+    }
+    var t3 = now_ns()
+    var mb = (n * len).(float64) / 1000000.0
+    fmt.Println("aead len {} seal_MBps {} open_MBps {}", len, mb / ((t1 - t0).(float64) / 1000000000.0), mb / ((t3 - t2).(float64) / 1000000000.0))
+}
+
+#local var pq_ek [2241]uint8
+#local var pq_dk [2400]uint8
+#local var pq_ct [4433]uint8
+#local var pq_m1 [12980]uint8
+#local var pq_m2 [11098]uint8
+#local var pq_ii Stp_Pq3_Identity
+#local var pq_ri Stp_Pq3_Identity
+#local var pq_si Stp_Pq3_Initiator
+#local var pq_sr Stp_Pq3_Responder
+
+#local func report(name string, t0 uint64, t1 uint64, n uint64) void {
+    fmt.Println("{}_us {}", name, ((t1 - t0) / n).(float64) / 1000.0)
+}
+
+#local func bench_pq() void {
+    var seed [128]uint8
+    var m [32]uint8
+    var ss [32]uint8
+    for var i uint64 = 0; i < 128 { seed[i] = (i * 5 + 1).(uint8); i += 1 }
+    for var i uint64 = 0; i < 32 { m[i] = (i * 3).(uint8); i += 1 }
+    var n uint64 = 2000
+    var t0 = now_ns()
+    for var i uint64 = 0; i < n { stp_mlkem768_keygen(seed.data, pq_ek.data, pq_dk.data); seed[0] += 1; i += 1 }
+    var t1 = now_ns(); report("mlkem768_keygen", t0, t1, n)
+    t0 = now_ns()
+    for var i uint64 = 0; i < n { stp_mlkem768_encaps(pq_ek.data, m.data, pq_ct.data, ss.data); m[0] += 1; i += 1 }
+    t1 = now_ns(); report("mlkem768_encaps", t0, t1, n)
+    t0 = now_ns()
+    for var i uint64 = 0; i < n { stp_mlkem768_decaps(pq_dk.data, pq_ct.data, ss.data); i += 1 }
+    t1 = now_ns(); report("mlkem768_decaps", t0, t1, n)
+    n = 300
+    t0 = now_ns()
+    for var i uint64 = 0; i < n { stp_hqc128_keygen(seed.data, pq_ek.data); seed[0] += 1; i += 1 }
+    t1 = now_ns(); report("hqc128_keygen", t0, t1, n)
+    t0 = now_ns()
+    for var i uint64 = 0; i < n { stp_hqc128_encaps(pq_ek.data, m.data, m.data + 16, pq_ct.data, ss.data); m[0] += 1; i += 1 }
+    t1 = now_ns(); report("hqc128_encaps", t0, t1, n)
+    t0 = now_ns()
+    for var i uint64 = 0; i < n { stp_hqc128_decaps(seed.data, pq_ek.data, pq_ct.data, ss.data); i += 1 }
+    t1 = now_ns(); report("hqc128_decaps", t0, t1, n)
+    // pqIK3: initiator writes 1, responder reads 1 and writes 2, initiator reads 2.
+    stp_pq3_identity_from_seed(*pq_ii, seed.data)
+    seed[1] += 1
+    stp_pq3_identity_from_seed(*pq_ri, seed.data)
+    var offer [513]uint8
+    var apps Stp_Applications
+    stp_applications_default(*apps)
+    stp_build_pq_offer_applications(offer.data, *apps)
+    var rnd [192]uint8
+    var choice [8]uint8
+    var rnd2 [160]uint8
+    for var i uint64 = 0; i < 160 { rnd2[i] = (i * 7).(uint8); i += 1 }
+    stp_store_le(choice.data, 8, STP_MAGIC2_CROSSLINK)
+    var ei Stp_Pq3_Established
+    var er Stp_Pq3_Established
+    n = 100
+    t0 = now_ns()
+    for var i uint64 = 0; i < n {
+        rnd[0] = (i).(uint8); rnd[1] = (i >> 8).(uint8)
+        stp_pq3_write_message_1(*pq_si, *pq_ii, pq_ri.blob.data, offer.data, rnd.data, pq_m1.data)
+        assert(stp_pq3_read_message_1(*pq_sr, *pq_ri, pq_m1.data))
+        stp_pq3_write_message_2(*pq_sr, choice.data, rnd2.data, pq_m2.data, *er)
+        var got [8]uint8
+        assert(stp_pq3_read_message_2(*pq_si, pq_m2.data, *ei, got.data))
+        i += 1
+    }
+    t1 = now_ns(); report("pq3_handshake_both_sides", t0, t1, n)
+}
+
+func main() void {
+    bench_x25519()
+    bench_handshake()
+    bench_pq()
+    bench_aead(64, 20000000)
+    bench_aead(1200, 100000000)
+    bench_aead(16384, 200000000)
+    bench_aead(65536, 200000000)
+}

@@ -1,0 +1,186 @@
+// V7-4 retire for room (Rust 87a5023 src/stp.rs:7339 retire_idle_for_room and its tests
+// room_is_made_from_the_least_recently_active_unit_or_root, ~13320-13375). When the
+// connection receive budget refuses a new unit, the receiver retires ONE incomplete
+// unit or segmented root idle for more than max(4*RTT, 2 s), least recently active
+// first, and drops the refused block (ACK withheld). Also table pressure, the 120 s
+// backstop and the worker limit retire idle roots and segment units. Receiver-level test.
+//   8.exe stp_eight/tests/retire_for_room.8 -out build/tests/retire_for_room -run
+using #import _ "../stp/receive/receiver"
+using #import _ "../stp/wirehair/codec"
+using #import _ "../stp/wire"
+#import fmt "format"
+
+#local var arena [3145728]uint64
+#local var enc_arena [1048576]uint64
+#local var data [1048576]uint8
+#local var r Stp_Receiver
+
+#local const SEC = (1000000000).(uint64)
+#local const W = (1000).(uint64)
+
+// Feed blocks [first, first+count) of a coded unit at time `now` (RTT 1 ms, so the
+// grace is the 2 s floor). Returns the OR of the result flags.
+#local func feed(id uint64, offset uint64, len uint64, root uint64, total uint64, first uint64, count uint64, now uint64) uint64 {
+    var e Stp_Wh_Codec
+    assert(stp_wh_create(*e, 1, len, W, enc_arena.data.([*]uint8), sizeof(enc_arena)) == STP_WH_SUCCESS)
+    assert(stp_wh_encoder_feed(*e, data.data + offset, len) == STP_WH_SUCCESS)
+    var symbol [2048]uint8
+    var written uint64
+    var f Stp_Frame
+    var out Stp_Receive_Result
+    f.kind = 4; f.id = id; f.unit_len = len; f.block_bytes = W
+    if total != 0 { f.kind = 6; f.root_id = root; f.total = total; f.unit_offset = offset }
+    var flags uint64 = 0
+    for block := first; block < first + count {
+        assert(stp_wh_encode(*e, block, symbol.data, W, *written) == STP_WH_SUCCESS)
+        f.block_id = block; f.data = symbol.data; f.data_len = written
+        var result = stp_receive_frame(*r, *f, now, 1000, *out)
+        for (result & STP_RX_PENDING) != 0 { result = stp_receive_frame(*r, *f, now, 1000, *out) }
+        flags |= result
+        if (result & STP_RX_COMPLETE) != 0 {
+            var n = len
+            if total != 0 { n = total }
+            assert(out.len == n)
+            stp_receive_release(*r)
+        }
+        block += 1
+    }
+    return flags
+}
+
+#local func charge(id uint64) uint64 {
+    var s = stp_rx_find(*r, id)
+    if s == null { return 0 }
+    return s.charge
+}
+
+// A segmented root 2 (total 60000): segment 3 (offset 0, 50000 B) complete and held
+// in the root, segment 4 (offset 50000, 10000 B) holding 3 of 10 blocks.
+#local func stalled_root(now3 uint64, now4 uint64) void {
+    assert(stp_receiver_init(*r, 2097152, arena.data.([*]uint8), sizeof(arena)))
+    feed_root(now3, now4)
+}
+
+#local func feed_root(now3 uint64, now4 uint64) void {
+    assert((feed(3, 0, 50000, 2, 60000, 0, 50, now3) & STP_RX_WITHHOLD) == 0)
+    assert(stp_rx_find(*r, 3).done != 0 && charge(2) > 50000)
+    assert((feed(4, 50000, 10000, 2, 60000, 0, 3, now4) & STP_RX_WITHHOLD) == 0)
+    assert(charge(4) != 0 && stp_rx_find(*r, 4).done == 0)
+}
+
+func main() void {
+    for i := 0; i < 1048576 { data[i] = ((i * 37 + (i >> 4)) % 251).(uint8); i += 1 }
+
+    // 1. A stalled segmented message fills the budget; a new 30000-byte message needs
+    // both the stalled segment's and the root's bytes.
+    stalled_root(1 * SEC, 1 * SEC)
+    var root_charge = charge(2)
+    var unit_charge = charge(4)
+    r.limit = r.used
+    fmt.Println("root charge {} segment unit charge {} used {}", root_charge, unit_charge, r.used)
+    // Not idle enough (1.5 s < 2 s): refused, nothing retired.
+    assert((feed(10, 100000, 30000, 0, 0, 0, 1, 2500000000) & STP_RX_WITHHOLD) != 0)
+    assert(charge(2) == root_charge && charge(4) == unit_charge)
+    var timeouts = r.telemetry.fec_decode_timeouts
+    // Past the threshold: each refused block retires one item, least recently
+    // active first; unit and root tie at 1 s and the unit goes first.
+    var refusals uint64 = 0
+    var block uint64 = 0
+    for block < 40 {
+        var flags = feed(10, 100000, 30000, 0, 0, block, 1, 3500000000)
+        if (flags & STP_RX_WITHHOLD) != 0 {
+            refusals += 1
+            if refusals == 1 { assert(stp_rx_find(*r, 4).done != 0 && charge(4) == 0 && charge(2) == root_charge) }
+        } else if true {
+            block += 1
+        }
+        if (flags & STP_RX_COMPLETE) != 0 { break }
+        assert(refusals < 10)
+    }
+    fmt.Println("new message after {} refused blocks, {} blocks accepted", refusals, block)
+    assert(block == 30 && refusals >= 2)
+    assert(charge(2) == 0 && stp_rx_find(*r, 2).done == 0)
+    // (e) Rust counts nothing for a retirement for room (src/stp.rs:7337-7378).
+    assert(r.telemetry.fec_decode_timeouts == timeouts)
+
+    // 2. A root not idle enough is never freed: segment 4 last active at 1 s, the root
+    // refreshed at 3.2 s by a repeated block of segment 3's extent. Only the idle
+    // segment unit goes; the new message stays refused.
+    stalled_root(1 * SEC, 1 * SEC)
+    root_charge = charge(2)
+    // A frame for the completed segment 3 refreshes the root's activity.
+    feed(3, 0, 50000, 2, 60000, 0, 1, 3200000000)
+    r.limit = r.used
+    refusals = 0
+    block = 0
+    for block < 40 && refusals < 10 {
+        var flags = feed(10, 100000, 30000, 0, 0, block, 1, 3500000000)
+        if (flags & STP_RX_WITHHOLD) != 0 { refusals += 1 } else if true { block += 1 }
+        if (flags & STP_RX_COMPLETE) != 0 { break }
+    }
+    fmt.Println("recent root: {} refused, {} accepted, root charge {}", refusals, block, charge(2))
+    assert(stp_rx_find(*r, 4).done != 0 && charge(2) == root_charge && block < 30)
+
+    // 3. The oldest goes first: root older than its segment unit.
+    stalled_root(1 * SEC, 1 * SEC)
+    root_charge = charge(2)
+    feed(4, 50000, 10000, 2, 60000, 3, 1, 1500000000) // segment 4 active at 1.5 s, root too
+    // Rewind the root's activity to 0.5 s to model a root idle longer than its unit.
+    stp_rx_find(*r, 2).last_ns = 500000000
+    r.limit = r.used
+    assert((feed(10, 100000, 30000, 0, 0, 0, 1, 3600000000) & STP_RX_WITHHOLD) != 0)
+    assert(charge(2) == 0 && charge(4) != 0)
+    // 4. A refused block of a root may retire that root itself (Rust excludes nothing): root 2
+    // (total 70000) older than its segment unit 4 is refused growth for segment 5.
+    assert(stp_receiver_init(*r, 2097152, arena.data.([*]uint8), sizeof(arena)))
+    assert((feed(3, 0, 50000, 2, 70000, 0, 50, 1 * SEC) & STP_RX_WITHHOLD) == 0)
+    assert((feed(4, 50000, 10000, 2, 70000, 0, 3, 1500000000) & STP_RX_WITHHOLD) == 0)
+    stp_rx_find(*r, 2).last_ns = 500000000
+    r.limit = r.used
+    assert((feed(5, 60000, 10000, 2, 70000, 0, 1, 3600000000) & STP_RX_WITHHOLD) != 0)
+    assert(charge(2) == 0 && charge(4) != 0 && stp_rx_find(*r, 2).done == 0)
+    fmt.Println("retire for room: passed")
+
+    // (b) Table pressure (Rust admit_at, src/stp.rs:628-680): with the table full and
+    // nothing complete, a new identity replaces the least recently active older one
+    // idle past grace, a segmented root included; ties go to the lowest identity.
+    assert(stp_receiver_init(*r, 2097152, arena.data.([*]uint8), sizeof(arena)))
+    r.slot_capacity = 3
+    assert((feed(3, 0, 50000, 2, 60000, 0, 10, 1 * SEC) & STP_RX_WITHHOLD) == 0)
+    assert((feed(4, 50000, 10000, 2, 60000, 0, 3, 1 * SEC) & STP_RX_WITHHOLD) == 0)
+    assert(r.count == 3 && stp_rx_find(*r, 3).done == 0)
+    // Not idle enough: the new identity finds no slot.
+    feed(10, 100000, 30000, 0, 0, 0, 1, 2500000000)
+    assert(stp_rx_find(*r, 10) == null && charge(2) != 0)
+    feed(10, 100000, 30000, 0, 0, 0, 1, 3500000000)
+    assert(stp_rx_find(*r, 10) != null && stp_rx_find(*r, 2) == null && charge(3) != 0 && charge(4) != 0)
+    fmt.Println("table pressure: passed")
+
+    // (c) The 120 s backstop (Rust src/stp.rs:10606-10630) retires idle segment units
+    // (counted in fec_decode_timeouts) and resets idle roots (not counted).
+    stalled_root(1 * SEC, 1 * SEC)
+    var mout Stp_Receive_Result
+    timeouts = r.telemetry.fec_decode_timeouts
+    stp_receive_maintenance(*r, 100 * SEC, 1000, false, *mout)
+    assert(charge(2) != 0 && charge(4) != 0)
+    stp_receive_maintenance(*r, 122 * SEC, 1000, false, *mout)
+    assert(charge(2) == 0 && stp_rx_find(*r, 2).done == 0)
+    assert(charge(4) == 0 && stp_rx_find(*r, 4).done != 0)
+    assert(r.telemetry.fec_decode_timeouts == timeouts + 1)
+    fmt.Println("backstop: passed")
+
+    // (d) Worker limit (Rust retire_inactive_fec_workers oldest_only, src/stp.rs:7437,
+    // 10147): a decoding worker idle past grace, a segment unit included, is retired
+    // for a new large unit; counted as a preemption and a worker-limit event.
+    assert(stp_receiver_init(*r, 16777216, arena.data.([*]uint8), sizeof(arena)))
+    r.worker_limit = 1
+    assert((feed(3, 0, 300000, 2, 600000, 300, 5, 1 * SEC) & STP_RX_WITHHOLD) == 0)
+    assert(stp_rx_find(*r, 3).worker != 0 && r.workers == 1)
+    assert((feed(10, 0, 300000, 0, 0, 0, 1, 2500000000) & STP_RX_WITHHOLD) != 0)
+    assert(stp_rx_find(*r, 3).done == 0)
+    var preempt = r.telemetry.fec_decode_preemptions
+    assert((feed(10, 0, 300000, 0, 0, 0, 1, 3500000000) & STP_RX_WITHHOLD) == 0)
+    assert(stp_rx_find(*r, 3).done != 0 && stp_rx_find(*r, 10).worker != 0)
+    assert(r.telemetry.fec_decode_preemptions == preempt + 1)
+    fmt.Println("worker limit: passed")
+}

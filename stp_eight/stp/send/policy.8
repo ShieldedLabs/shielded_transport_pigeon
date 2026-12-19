@@ -1,0 +1,1063 @@
+// Ported from send/policy.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "queue"
+using #import _ "../statistics"
+using #import _ "framing"
+using #import _ "repair"
+using #import _ "planner"
+using #import _ "../wire"
+using #import _ "../fec/adaptive"
+using #import _ "../fec/target"
+using #import _ "../wirehair/codec"
+using #import _ "../wirehair/cache"
+// Rust V7-2 (b24ee4b/ed13f65, stp.rs FEC_ENCODE_SLICE_NS; Brevis bcdfed3f9 uses the same
+// 400 us): CPU time a running encode may take from one tick (connection.8 tx_build).
+const STP_FEC_ENCODE_SLICE_NS = 400000
+// Rust V7-2 (19bd30c, stp.rs FEC_INLINE_MAX_BLOCKS): units of at most this many source
+// blocks build their encoder whole, synchronously, when it starts. Rust's block rule
+// wins over Brevis eeb9082b0's STP_ENCODE_SYNC_MAX_BYTES (64 KiB) rule.
+const STP_FEC_INLINE_MAX_BLOCKS = 256
+// Codec steps between clock reads in an encode drive loop (Brevis ac0eb9bc5): one
+// step is a small bounded quantum, so 8 stay far inside the 400 us slice.
+const STP_ENCODE_CLOCK_STRIDE uint64 = 8
+// Endpoint-owner-only bounded TX workspace pool. A lease spans one entire
+// incremental solve/symbol operation, never a tick. No locks or allocation.
+type Stp_Codec_Pool struct {
+    data [*]uint8
+    bytes uint64
+    free []uint64
+    positions []uint64
+    owners []uint64
+    available uint64
+    waits uint64
+    peak uint64
+    wait_head [*]uint8
+    wait_tail [*]uint8
+    waiting uint64
+}
+
+type Stp_Send_Policy struct {
+    q *Stp_Send_Queue
+    fec *StpFecState
+    planner Stp_Send_Planner
+    cfg Stp_Target_Config
+    risk Stp_Target_Risk_State
+    exposure Stp_Send_Exposure
+    codec Stp_Wh_Codec
+    frame Stp_Send_Frame
+    rescue Stp_Send_Rescue
+    scan Stp_Frame
+    plan Stp_Target_Plan
+    tail Stp_Target_Tail_Plan
+    workspace [*]uint8
+    workspace_bytes uint64
+    codec_pool [*]uint8
+    codec_lease uint64
+    codec_cached uint64
+    codec_wait_prev [*]uint8
+    codec_wait_next [*]uint8
+    codec_waiting uint64
+    symbol [*]uint8
+    symbol_capacity uint64
+    tags *Stp_Send_Tag
+    tag_slots uint64
+    duplicate [*]uint8
+    duplicate_capacity uint64
+    commit_tag Stp_Send_Tag
+    local_cache Stp_Wh_Cache
+    cache *Stp_Wh_Cache
+    codec_key Stp_Wh_Cache_Key
+    codec_stamp uint64
+    incremental uint64
+    work [*]uint8
+    encode_driven uint64
+    encode_rescue uint64
+    encode_ready uint64
+    encode_phase uint64
+    encode_status uint64
+    encode_id uint64
+    encode_retry uint64
+    encode_cache uint64
+    encode_source *Stp_Send_Source
+    encode_unit *Stp_Send_Unit
+    encode_key Stp_Wh_Cache_Key
+    have_codec uint64
+    codec_id uint64
+    scratch_written uint64
+    seq uint64
+    codec_touched uint64
+    duplicate_pending uint64
+    duplicate_seq uint64
+    duplicate_len uint64
+    duplicate_class uint64
+    coded uint64
+    last_class uint64
+    error uint64
+    outage uint64
+    background [4096]uint64
+    dup_fallbacks uint64
+    // v7 (Rust v7 send_message, Brevis ca10747f5): an encode started when the unit's
+    // first source symbol is framed, before any repair is owed (id 0: no symbol).
+    encode_prewarm uint64
+    // Set when this policy is the connection's only queue: the shared workspace is
+    // then not contended, so prewarm may use it (pooled codecs prewarm in their slot).
+    prewarm_solo uint64
+    // Rust V7-2 prefetch_next_segment (stp.rs ~3990): once the active unit's encoder is
+    // built and cached, the next segment of a segmented source is built ahead under this
+    // stand-in unit (unit id 0); stp_send_policy_prefetch_adopt hands its codec and cache
+    // entry to the real unit when the planner cuts that segment the same way.
+    prefetch Stp_Send_Unit
+    prefetch_live uint64
+}
+
+func stp_send_policy_init(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpFecState, workspace [*]uint8, workspace_bytes uint64, symbol [*]uint8, symbol_capacity uint64, tags *Stp_Send_Tag, tag_slots uint64, duplicate [*]uint8, duplicate_capacity uint64) void {
+    stp_send_policy_init_ready(s, q, fec, workspace, workspace_bytes, symbol, symbol_capacity, tags, tag_slots, duplicate, duplicate_capacity, false)
+}
+
+func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpFecState, workspace [*]uint8, workspace_bytes uint64, symbol [*]uint8, symbol_capacity uint64, tags *Stp_Send_Tag, tag_slots uint64, duplicate [*]uint8, duplicate_capacity uint64, precleared bool) void {
+    (s).incremental = (0).(uint64)
+    (s).encode_phase = (0).(uint64)
+    (s).encode_source = null
+    (s).work = null
+    (s).codec_pool = null
+    (s).codec_lease = (0).(uint64)
+    (s).codec_cached = (0).(uint64)
+    (s).codec_wait_prev = null
+    (s).codec_wait_next = null
+    (s).codec_waiting = (0).(uint64)
+    (s).q = q
+    (s).fec = fec
+    (s).workspace = workspace
+    (s).workspace_bytes = workspace_bytes
+    (s).symbol = symbol
+    (s).symbol_capacity = symbol_capacity
+    (s).tags = tags
+    (s).tag_slots = tag_slots
+    (s).duplicate = duplicate
+    (s).duplicate_capacity = duplicate_capacity
+    ((s).commit_tag).valid = (0).(uint64)
+    stp_send_planner_init(*((s).planner))
+    stp_target_shipped_config_init(*((s).cfg))
+    stp_target_risk_init(*((s).risk))
+    ((s).exposure).rate_upps = (0).(uint64)
+    ((s).exposure).rtt_ns = (0).(uint64)
+    ((s).exposure).have_rtt = (0).(uint64)
+    ((s).exposure).queues = (1).(uint64)
+    ((s).exposure).unresolved = (0).(uint64)
+    ((s).exposure).tu_unresolved = (0).(uint64)
+    ((s).exposure).geometry_guard = (0).(uint64)
+    stp_wh_clear(*((s).codec))
+    (s).have_codec = (0).(uint64)
+    (s).codec_id = (0).(uint64)
+    (s).scratch_written = (0).(uint64)
+    (s).seq = (0).(uint64)
+    (s).codec_touched = (0).(uint64)
+    stp_wh_cache_init(*((s).local_cache), workspace, workspace_bytes)
+    (s).cache = *((s).local_cache)
+    (s).codec_stamp = (0).(uint64)
+    (s).duplicate_pending = (0).(uint64)
+    (s).duplicate_seq = (0).(uint64)
+    (s).duplicate_len = (0).(uint64)
+    (s).duplicate_class = (0).(uint64)
+    (s).coded = (0).(uint64)
+    (s).last_class = (0).(uint64)
+    (s).error = (0).(uint64)
+    (s).outage = (0).(uint64)
+    (s).dup_fallbacks = (0).(uint64)
+    (s).encode_prewarm = (0).(uint64)
+    (s).prewarm_solo = (0).(uint64)
+    ((s).prefetch).state = (0).(uint64)
+    (s).prefetch_live = (0).(uint64)
+    if (precleared == false) {
+        for var i uint64 = (0).(uint64); (i < 4096) {
+            ((s).background)[i] = (0).(uint64)
+            i += (1).(uint64)
+        }
+        stp_send_tags_init(tags, tag_slots)
+    }
+    (q).fec = (1).(uint64)
+    (q).budget_enabled = (1).(uint64)
+}
+
+#local func codec_unwait(s *Stp_Send_Policy) void {
+    if ((s).codec_waiting == 0) {
+        return
+    }
+    var pool *Stp_Codec_Pool = ((s).codec_pool).(*Stp_Codec_Pool)
+    if ((s).codec_wait_prev != null) {
+        (((s).codec_wait_prev).(*Stp_Send_Policy)).codec_wait_next = (s).codec_wait_next
+    } else {
+        (pool).wait_head = (s).codec_wait_next
+    }
+    if ((s).codec_wait_next != null) {
+        (((s).codec_wait_next).(*Stp_Send_Policy)).codec_wait_prev = (s).codec_wait_prev
+    } else {
+        (pool).wait_tail = (s).codec_wait_prev
+    }
+    (pool).waiting -= (1).(uint64)
+    (s).codec_wait_prev = null
+    (s).codec_wait_next = null
+    (s).codec_waiting = (0).(uint64)
+}
+
+#local func codec_grant(s *Stp_Send_Policy, pool *Stp_Codec_Pool, slot uint64, reuse bool) void {
+    ((pool).owners)[slot] = (s).(uint64)
+    (s).codec_lease = (slot + (1).(uint64))
+    (s).codec_cached = (slot + (1).(uint64))
+    (s).workspace = ((pool).data + (slot * (pool).bytes))
+    (s).workspace_bytes = (pool).bytes
+    if (reuse == false) {
+        (s).have_codec = (0).(uint64)
+        (s).codec_stamp = (0).(uint64)
+        (s).cache = *((s).local_cache)
+        stp_wh_cache_init(*((s).local_cache), (s).workspace, (s).workspace_bytes)
+    }
+}
+
+// Endpoint-owner-only FIFO lease. Free slots exist only when no waiter exists,
+// so cached-slot affinity cannot jump the queue.
+#local func codec_acquire(s *Stp_Send_Policy) bool {
+    if (((s).codec_pool == null) || ((s).codec_lease != 0)) {
+        return true
+    }
+    var pool *Stp_Codec_Pool = ((s).codec_pool).(*Stp_Codec_Pool)
+    if ((s).codec_waiting != 0) {
+        (pool).waits += (1).(uint64)
+        return false
+    }
+    if ((pool).available == 0) {
+        (s).codec_wait_prev = (pool).wait_tail
+        (s).codec_wait_next = null
+        (s).codec_waiting = (1).(uint64)
+        if ((pool).wait_tail != null) {
+            (((pool).wait_tail).(*Stp_Send_Policy)).codec_wait_next = (s).([*]uint8)
+        } else {
+            (pool).wait_head = (s).([*]uint8)
+        }
+        (pool).wait_tail = (s).([*]uint8)
+        (pool).waiting += (1).(uint64)
+        (pool).waits += (1).(uint64)
+        return false
+    }
+    // Without affinity, take a never-owned free slot, else the oldest-released
+    // one (bottom of the LIFO free stack). Taking the top would hand out the
+    // slot another queue just released and wipe its encoder, so two queues
+    // alternating packets would rebuild the whole codec for every repair symbol.
+    var slot uint64 = ((pool).free)[(0).(uint64)]
+    for var f uint64 = (0).(uint64); (f < (pool).available) {
+        if (((pool).owners)[((pool).free)[f]] == 0) {
+            slot = ((pool).free)[f]
+            break
+        }
+        f += (1).(uint64)
+    }
+    var reuse bool = false
+    if (((s).codec_cached != 0) && (((pool).owners)[((s).codec_cached - (1).(uint64))] == (s).(uint64))) {
+        slot = ((s).codec_cached - (1).(uint64))
+        reuse = true
+    }
+    (pool).available -= (1).(uint64)
+    var at uint64 = ((pool).positions)[slot]
+    var moved uint64 = ((pool).free)[(pool).available]
+    ((pool).free)[at] = moved
+    ((pool).positions)[moved] = at
+    var live uint64 = (((pool).free).count).(uint64) - (pool).available
+    if (live > (pool).peak) {
+        (pool).peak = live
+    }
+    codec_grant(s, pool, slot, reuse)
+    return true
+}
+
+#local func codec_release(s *Stp_Send_Policy) void {
+    if (((s).codec_pool == null) || ((s).codec_lease == 0)) {
+        return
+    }
+    var pool *Stp_Codec_Pool = ((s).codec_pool).(*Stp_Codec_Pool)
+    var slot uint64 = ((s).codec_lease - (1).(uint64))
+    (s).codec_lease = (0).(uint64)
+    if ((pool).wait_head != null) {
+        var next *Stp_Send_Policy = ((pool).wait_head).(*Stp_Send_Policy)
+        codec_unwait(next)
+        codec_grant(next, pool, slot, false)
+    } else {
+        ((pool).positions)[slot] = (pool).available
+        ((pool).free)[(pool).available] = slot
+        (pool).available += (1).(uint64)
+    }
+    // Old cache metadata is trusted only after a subsequent admission verifies
+    // owners[slot]. No pointer into a released workspace is read while unleased.
+}
+
+#local func encode_unref(s *Stp_Send_Policy) void {
+    if ((s).encode_source != null) {
+        var index uint64 = (0).(uint64)
+        for ((index < ((s).q).source_count) && (stp_send_at[Stp_Send_Source](((s).q).sources, index) != (s).encode_source)) {
+            index += (1).(uint64)
+        }
+        if (index < ((s).q).source_count) {
+            stp_send_source_unref((s).q, index)
+        }
+        (s).encode_source = null
+    }
+}
+
+func stp_send_policy_encode_live(s *Stp_Send_Policy) bool {
+    if ((s).encode_unit == null) {
+        return false
+    }
+    var u *Stp_Send_Unit = (s).encode_unit
+    if ((((((u).state == 0) || ((u).id != ((s).encode_key).id)) || ((u).offset != ((s).encode_key).offset)) || ((u).len != ((s).encode_key).len)) || ((u).width != ((s).encode_key).width)) {
+        return false
+    }
+    var source *Stp_Send_Source = stp_send_at[Stp_Send_Source](((s).q).sources, (u).source)
+    return ((((source).(uint64) == ((s).encode_key).source) && (((source).data).(uint64) == ((s).encode_key).data)) && ((source).token == ((s).encode_key).token))
+}
+
+func stp_send_policy_encode_cancel(s *Stp_Send_Policy) void {
+    if ((s).encode_phase != 0) {
+        stp_wh_work_cancel(((s).work).(*Stp_Wh_Work))
+    }
+    codec_unwait(s)
+    encode_unref(s)
+    codec_release(s)
+    (s).encode_driven = (0).(uint64)
+    (s).encode_ready = (0).(uint64)
+    (s).encode_phase = (0).(uint64)
+    (s).encode_cache = (0).(uint64)
+    (s).encode_unit = null
+    (s).encode_rescue = (0).(uint64)
+    (s).encode_prewarm = (0).(uint64)
+    ((s).rescue).valid = (0).(uint64)
+}
+
+#local func encode_finish(s *Stp_Send_Policy, status uint64) uint64 {
+    (s).encode_status = status
+    (s).encode_phase = (0).(uint64)
+    encode_unref(s)
+    codec_release(s)
+    return status
+}
+
+// Builds a small unit's encoder whole (create, feed, recovery rows) in one call and,
+// unless this is a prewarm, encodes the requested symbol: the result is final, or
+// STP_WH_BUSY with no encode running after a successful prewarm. The symbols are the
+// ones the sliced work machine produces (tests/wh_identity.8).
+#local func encode_inline(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, key *Stp_Wh_Cache_Key, id uint64) uint64 {
+    (s).codec_touched = (1).(uint64)
+    (s).have_codec = (0).(uint64)
+    stp_wh_clear(*((s).codec))
+    var floor uint64 = stp_wh_cache_floor((s).cache)
+    var status uint64 = stp_wh_create(*((s).codec), (1).(uint64), (u).len, (u).width, (s).workspace, floor)
+    if (status == 0) {
+        status = stp_wh_encoder_feed(*((s).codec), ((source).data + (u).offset), (u).len)
+    }
+    if ((status == STP_WH_OOM) && (floor < (s).workspace_bytes)) {
+        stp_wh_cache_flush((s).cache)
+        stp_wh_clear(*((s).codec))
+        status = stp_wh_create(*((s).codec), (1).(uint64), (u).len, (u).width, (s).workspace, (s).workspace_bytes)
+        if (status == 0) {
+            status = stp_wh_encoder_feed(*((s).codec), ((source).data + (u).offset), (u).len)
+        }
+    }
+    if (status != 0) {
+        return encode_finish(s, status)
+    }
+    (s).have_codec = (1).(uint64)
+    (s).codec_id = (u).id
+    (s).codec_key = (key).*
+    (s).codec_stamp = stp_wh_cache_tick((s).cache)
+    (u).codec_stamp = (s).codec_stamp
+    (s).encode_cache = stp_wh_cache_prepare((s).cache, key, (u).codec_stamp, *((s).codec))
+    if ((s).encode_cache != 0) {
+        var entry *Stp_Wh_Cache_Entry = *((((s).cache).entries)[((s).encode_cache - (1).(uint64))])
+        if (stp_wh_recovery_save(*((s).codec), *((entry).recovery), ((s).workspace + (entry).start), (entry).bytes) == STP_WH_SUCCESS) {
+            (entry).stamp = (s).codec_stamp
+        }
+    }
+    if ((s).encode_prewarm != 0) {
+        (s).encode_prewarm = (0).(uint64)
+        encode_finish(s, STP_WH_SUCCESS)
+        return STP_WH_BUSY
+    }
+    return encode_finish(s, stp_wh_encode(*((s).codec), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written)))
+}
+
+#local func unit_cache_key(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, key *Stp_Wh_Cache_Key) void {
+    (key).queue = ((s).q).(uint64)
+    (key).unit = (u).(uint64)
+    (key).id = (u).id
+    (key).source = (source).(uint64)
+    (key).data = ((source).data).(uint64)
+    (key).token = (source).token
+    (key).offset = (u).offset
+    (key).len = (u).len
+    (key).width = (u).width
+}
+
+// The cache entry (index + 1) holding u's recovery rows, or 0; unlike
+// stp_wh_cache_find it does not touch the entry's age.
+#local func encode_cached(s *Stp_Send_Policy, key *Stp_Wh_Cache_Key, stamp uint64) uint64 {
+    if (stamp == 0) {
+        return (0).(uint64)
+    }
+    for var i uint64 = (0).(uint64); (i < 8) {
+        var entry *Stp_Wh_Cache_Entry = *((((s).cache).entries)[i])
+        if (((entry).stamp == stamp) && stp_wh_cache_key_equal(*((entry).key), key)) {
+            return (i + (1).(uint64))
+        }
+        i += (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+#local func encode_step(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, id uint64) uint64 {
+    var _local_1 [1]Stp_Wh_Cache_Key
+    var key *Stp_Wh_Cache_Key = ((_local_1).data).(*Stp_Wh_Cache_Key)
+    unit_cache_key(s, u, source, key)
+    // A repair of a unit whose recovery rows are cached is served at once, leaving a
+    // running prewarm or next-segment prefetch for another unit untouched (Rust keeps
+    // the prefetch encoder beside the active one).
+    if (((s).encode_prewarm != 0) && ((s).encode_phase != 0) && (stp_wh_cache_key_equal(*((s).encode_key), key) == false)) {
+        var cached uint64 = encode_cached(s, key, (u).codec_stamp)
+        if (cached != 0) {
+            return stp_wh_recovery_encode(*(((((s).cache).entries)[(cached - (1).(uint64))]).recovery), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written))
+        }
+    }
+    if ((((s).encode_phase != 0) || ((s).codec_waiting != 0)) || ((s).codec_lease != 0)) {
+        // A repair for the unit a prewarm is building adopts the running encode.
+        if (((s).encode_prewarm != 0) && (id != (s).encode_id) && ((s).encode_unit == u) && stp_wh_cache_key_equal(*((s).encode_key), key)) {
+            (s).encode_prewarm = (0).(uint64)
+            (s).encode_id = id
+        }
+        if (((s).encode_id != id) || (stp_wh_cache_key_equal(*((s).encode_key), key) == false)) {
+            stp_send_policy_encode_cancel(s)
+            (s).have_codec = (0).(uint64)
+        }
+    }
+    if ((s).encode_phase == 0) {
+        // A queued request owns no source reference, but keeps its exact identity
+        // so cleanup can revoke a stale waiter or a reserved-before-start grant.
+        (s).encode_key = (key).*
+        (s).encode_unit = u
+        (s).encode_id = id
+        if (codec_acquire(s) == false) {
+            return STP_WH_BUSY
+        }
+        (s).encode_source = source
+        (source).refs += (1).(uint64)
+        (s).encode_retry = (0).(uint64)
+        (s).encode_cache = (0).(uint64)
+        var hit uint64 = stp_wh_cache_find((s).cache, key, (u).codec_stamp)
+        if (hit != 0) {
+            (s).encode_cache = hit
+            (s).encode_phase = (5).(uint64)
+            stp_wh_recovery_encode_begin(((s).work).(*Stp_Wh_Work), *(((((s).cache).entries)[(hit - (1).(uint64))]).recovery), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written))
+        } else if (((((s).have_codec != 0) && ((s).codec_stamp != 0)) && ((s).codec_stamp == (u).codec_stamp)) && stp_wh_cache_key_equal(*((s).codec_key), key)) {
+            (s).encode_phase = (4).(uint64)
+            stp_wh_encode_begin(((s).work).(*Stp_Wh_Work), *((s).codec), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written))
+        } else if ((u).k <= STP_FEC_INLINE_MAX_BLOCKS) {
+            return encode_inline(s, u, source, key, id)
+        } else {
+            (s).codec_touched = (1).(uint64)
+            (s).have_codec = (0).(uint64)
+            stp_wh_clear(*((s).codec))
+            (s).encode_phase = (1).(uint64)
+            stp_wh_create_begin(((s).work).(*Stp_Wh_Work), *((s).codec), (1).(uint64), (u).len, (u).width, (s).workspace, stp_wh_cache_floor((s).cache))
+        }
+        return STP_WH_BUSY
+    }
+    if ((s).encode_driven != 0) {
+        (s).encode_driven = (0).(uint64)
+        return STP_WH_BUSY
+    }
+    var status uint64 = stp_wh_work_step(((s).work).(*Stp_Wh_Work), (64).(uint64))
+    if (status == STP_WH_BUSY) {
+        return status
+    }
+    if (status != STP_WH_SUCCESS) {
+        if ((((((s).encode_phase == 1) || ((s).encode_phase == 2)) && (status == STP_WH_OOM)) && ((s).encode_retry == 0)) && (stp_wh_cache_floor((s).cache) < (s).workspace_bytes)) {
+            stp_wh_cache_flush((s).cache)
+            stp_wh_clear(*((s).codec))
+            (s).encode_retry = (1).(uint64)
+            (s).encode_phase = (1).(uint64)
+            stp_wh_create_begin(((s).work).(*Stp_Wh_Work), *((s).codec), (1).(uint64), (u).len, (u).width, (s).workspace, (s).workspace_bytes)
+            return STP_WH_BUSY
+        }
+        if ((s).encode_phase != 3) {
+            return encode_finish(s, status)
+        }
+    }
+    if ((s).encode_phase == 1) {
+        (s).encode_phase = (2).(uint64)
+        stp_wh_encoder_feed_begin(((s).work).(*Stp_Wh_Work), *((s).codec), ((source).data + (u).offset), (u).len)
+    } else if ((s).encode_phase == 2) {
+        (s).have_codec = (1).(uint64)
+        (s).codec_id = (u).id
+        (s).codec_key = (key).*
+        (s).codec_stamp = stp_wh_cache_tick((s).cache)
+        (u).codec_stamp = (s).codec_stamp
+        (s).encode_cache = stp_wh_cache_prepare((s).cache, key, (u).codec_stamp, *((s).codec))
+        if ((s).encode_cache != 0) {
+            var entry *Stp_Wh_Cache_Entry = *((((s).cache).entries)[((s).encode_cache - (1).(uint64))])
+            (s).encode_phase = (3).(uint64)
+            stp_wh_recovery_save_begin(((s).work).(*Stp_Wh_Work), *((s).codec), *((entry).recovery), ((s).workspace + (entry).start), (entry).bytes)
+        } else if ((s).encode_prewarm != 0) {
+            // A prewarm stops once the codec is built: no symbol is owed yet.
+            (s).encode_prewarm = (0).(uint64)
+            encode_finish(s, STP_WH_SUCCESS)
+            return STP_WH_BUSY
+        } else {
+            (s).encode_phase = (4).(uint64)
+            stp_wh_encode_begin(((s).work).(*Stp_Wh_Work), *((s).codec), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written))
+        }
+    } else if ((s).encode_phase == 3) {
+        if (status == STP_WH_SUCCESS) {
+            ((((s).cache).entries)[((s).encode_cache - (1).(uint64))]).stamp = (s).codec_stamp
+        }
+        if ((s).encode_prewarm != 0) {
+            (s).encode_prewarm = (0).(uint64)
+            encode_finish(s, STP_WH_SUCCESS)
+            return STP_WH_BUSY
+        }
+        (s).encode_phase = (4).(uint64)
+        stp_wh_encode_begin(((s).work).(*Stp_Wh_Work), *((s).codec), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written))
+    } else {
+        return encode_finish(s, status)
+    }
+    return STP_WH_BUSY
+}
+
+// True when stp_send_policy_encode_drive has CPU work for this policy: a stale or
+// cancelled encode to clear, or a running encode step.
+func stp_send_policy_encode_runnable(s *Stp_Send_Policy) bool {
+    if ((stp_send_policy_encode_pending(s) == false) || (stp_send_policy_encode_live(s) == false)) {
+        return true
+    }
+    return (((s).encode_ready == 0) && (((s).encode_phase != 0) || ((s).codec_lease != 0)))
+}
+
+// v7-2 (Rust v7 send_message, Brevis ca10747f5): start building the FEC encoder for the
+// unit being framed as soon as its first source symbol goes out, so the first repair
+// finds the codec ready instead of stalling behind a whole encode. A shared connection
+// workspace is used only when this is the connection's only queue.
+// Rust V7-2 prefetch_next_segment: with u's encoder built and its recovery rows
+// cached, start building the next segment of u's source, cut the way the planner
+// (planner.8 stp_send_admit_target, queue.8 stp_send_plan) would cut it now. Units of
+// at most STP_FEC_INLINE_MAX_BLOCKS blocks are built whole when they start instead.
+#local func stp_send_policy_prefetch(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source) void {
+    var q *Stp_Send_Queue = (s).q
+    if (((source).segmented == 0) || stp_send_policy_encode_pending(s)) {
+        return
+    }
+    var _local_3 [1]Stp_Wh_Cache_Key
+    var key *Stp_Wh_Cache_Key = ((_local_3).data).(*Stp_Wh_Cache_Key)
+    unit_cache_key(s, u, source, key)
+    if (encode_cached(s, key, (u).codec_stamp) == 0) {
+        return
+    }
+    var offset uint64 = ((u).offset + (u).len)
+    if (offset >= (source).len) {
+        return
+    }
+    var len uint64 = stp_send_unit_len(((source).len - offset), (q).unit_cap)
+    if (len < (2).(uint64)) {
+        return
+    }
+    var width uint64 = stp_math_min((u).width, (len - (1).(uint64)))
+    if (width < STP_MIN_SYMBOL_BYTES) {
+        return
+    }
+    var k uint64 = stp_math_div_ceil(len, width)
+    if (k <= STP_FEC_INLINE_MAX_BLOCKS) {
+        return
+    }
+    var f *Stp_Send_Unit = *((s).prefetch)
+    // Already built, or still building (a cancelled prefetch starts over).
+    if (((s).prefetch_live != 0) && ((f).source == (u).source) && ((f).offset == offset) && ((f).len == len) && ((f).width == width) && (((f).codec_stamp != 0) || ((s).encode_unit == f))) {
+        return
+    }
+    (f).state = (1).(uint64)
+    (f).source = (u).source
+    (f).id = (0).(uint64)
+    (f).offset = offset
+    (f).len = len
+    (f).width = width
+    (f).k = k
+    (f).codec_stamp = (0).(uint64)
+    (s).prefetch_live = (1).(uint64)
+    (s).encode_prewarm = (1).(uint64)
+    if (encode_step(s, f, source, (0).(uint64)) != STP_WH_BUSY) {
+        stp_send_policy_encode_cancel(s)
+        (s).prefetch_live = (0).(uint64)
+        (f).state = (0).(uint64)
+    }
+}
+
+// The planner has just cut a new unit: when it is the prefetched segment, it takes over
+// the prefetch's running encode, or its built codec and cached recovery rows.
+#local func stp_send_policy_prefetch_adopt(s *Stp_Send_Policy) void {
+    var q *Stp_Send_Queue = (s).q
+    if (((s).prefetch_live == 0) || ((q).unit >= (q).unit_count)) {
+        return
+    }
+    var f *Stp_Send_Unit = *((s).prefetch)
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+    (s).prefetch_live = (0).(uint64)
+    var running bool = ((s).encode_unit == f) && ((s).encode_phase != 0)
+    if (((f).source != (u).source) || ((f).offset != (u).offset) || ((f).len != (u).len) || ((f).width != (u).width) || ((u).codec_stamp != 0)) {
+        if ((s).encode_unit == f) {
+            stp_send_policy_encode_cancel(s)
+        }
+        (f).state = (0).(uint64)
+        return
+    }
+    var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    var _local_4 [1]Stp_Wh_Cache_Key
+    var old *Stp_Wh_Cache_Key = ((_local_4).data).(*Stp_Wh_Cache_Key)
+    var _local_5 [1]Stp_Wh_Cache_Key
+    var key *Stp_Wh_Cache_Key = ((_local_5).data).(*Stp_Wh_Cache_Key)
+    unit_cache_key(s, f, source, old)
+    unit_cache_key(s, u, source, key)
+    if running {
+        (s).encode_unit = u
+        (s).encode_key = (key).*
+    } else if ((s).encode_unit == f) {
+        stp_send_policy_encode_cancel(s)
+    }
+    if ((f).codec_stamp != 0) {
+        (u).codec_stamp = (f).codec_stamp
+        for var i uint64 = (0).(uint64); (i < 8) {
+            var entry *Stp_Wh_Cache_Entry = *((((s).cache).entries)[i])
+            if (((entry).stamp == (f).codec_stamp) && stp_wh_cache_key_equal(*((entry).key), old)) {
+                (entry).key = (key).*
+            }
+            i += (1).(uint64)
+        }
+        if (((s).have_codec != 0) && stp_wh_cache_key_equal(*((s).codec_key), old)) {
+            (s).codec_key = (key).*
+            (s).codec_id = (u).id
+        }
+    }
+    (f).state = (0).(uint64)
+}
+
+#local func stp_send_policy_prewarm(s *Stp_Send_Policy) void {
+    var q *Stp_Send_Queue = (s).q
+    if (((s).incremental == 0) || ((q).active >= (q).source_count) || ((q).unit >= (q).unit_count)) {
+        return
+    }
+    if (stp_send_policy_encode_pending(s) || (((s).codec_pool == null) && ((s).prewarm_solo == 0))) {
+        return
+    }
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+    var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    if (((u).state == 0) || ((source).state == 0) || ((u).k < 2)) {
+        return
+    }
+    if (((s).have_codec != 0) && ((s).codec_stamp != 0) && ((s).codec_stamp == (u).codec_stamp) && ((s).codec_id == (u).id)) {
+        stp_send_policy_prefetch(s, u, source)
+        return
+    }
+    if (((s).prefetch_live != 0) && ((u).codec_stamp != 0)) {
+        // The codec now holds the prefetched next segment; u's rows are in the cache.
+        stp_send_policy_prefetch(s, u, source)
+        return
+    }
+    (s).encode_prewarm = (1).(uint64)
+    if (encode_step(s, u, source, (0).(uint64)) != STP_WH_BUSY) {
+        stp_send_policy_encode_cancel(s)
+    }
+}
+
+func stp_send_policy_encode_pending(s *Stp_Send_Policy) bool {
+    return (((((s).encode_phase != 0) || ((s).encode_ready != 0)) || ((s).codec_waiting != 0)) || ((s).codec_lease != 0))
+}
+
+// Runs one encode step; true when the encode is still running afterwards, so the
+// caller may grant another step within its time slice (Brevis bcdfed3f9).
+func stp_send_policy_encode_drive(s *Stp_Send_Policy) bool {
+    if (stp_send_policy_encode_pending(s) && (stp_send_policy_encode_live(s) == false)) {
+        stp_send_policy_encode_cancel(s)
+        return false
+    }
+    if (((s).encode_ready != 0) || (((s).encode_phase == 0) && ((s).codec_lease == 0))) {
+        return false
+    }
+    var source *Stp_Send_Source = (s).encode_source
+    if ((s).encode_phase == 0) {
+        source = stp_send_at[Stp_Send_Source](((s).q).sources, ((s).encode_unit).source)
+    }
+    (s).encode_driven = (0).(uint64)
+    var status uint64 = encode_step(s, (s).encode_unit, source, (s).encode_id)
+    (s).encode_driven = (1).(uint64)
+    if ((status != STP_WH_BUSY) && ((s).encode_prewarm != 0)) {
+        // A failed prewarm leaves nothing to deliver; the repair path retries.
+        stp_send_policy_encode_cancel(s)
+        return false
+    }
+    if (status != STP_WH_BUSY) {
+        (s).encode_ready = (1).(uint64)
+        (s).encode_status = status
+        return false
+    }
+    // A next-segment prefetch advances one step per tx() and takes no further share of
+    // the tick's slice: Eight's single-threaded pump spends a slice before the turn's
+    // packets, and slices spent on prefetch during congestion-control startup collapsed
+    // the loopback send rate (20 MB, no loss: TTFR 0.14 s -> 3.6 s in 4 of 6 runs).
+    return (((s).encode_phase != 0) && ((s).encode_unit != *((s).prefetch)))
+}
+
+func stp_send_policy_encode(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, id uint64) uint64 {
+    if (((u).state == 0) || ((source).state == 0)) {
+        return STP_WH_INVALID_INPUT
+    }
+    if ((s).incremental != 0) {
+        if ((s).encode_ready != 0) {
+            (s).encode_ready = (0).(uint64)
+            if ((((((s).encode_unit == u) && ((s).encode_id == id)) && (((s).encode_key).data == ((source).data).(uint64))) && (((s).encode_key).token == (source).token)) && (((s).encode_key).id == (u).id)) {
+                return (s).encode_status
+            }
+        }
+        return encode_step(s, u, source, id)
+    }
+    if (codec_acquire(s) == false) {
+        return STP_WH_BUSY
+    }
+    if ((((s).cache).workspace != (s).workspace) || (((s).cache).bytes != (s).workspace_bytes)) {
+        (s).cache = *((s).local_cache)
+        stp_wh_cache_init((s).cache, (s).workspace, (s).workspace_bytes)
+        (s).have_codec = (0).(uint64)
+    }
+    var _local_2 [1]Stp_Wh_Cache_Key
+    var key *Stp_Wh_Cache_Key = ((_local_2).data).(*Stp_Wh_Cache_Key)
+    (key).queue = ((s).q).(uint64)
+    (key).unit = (u).(uint64)
+    (key).id = (u).id
+    (key).source = (source).(uint64)
+    (key).data = ((source).data).(uint64)
+    (key).token = (source).token
+    (key).offset = (u).offset
+    (key).len = (u).len
+    (key).width = (u).width
+    var hit uint64 = stp_wh_cache_find((s).cache, key, (u).codec_stamp)
+    if (hit != 0) {
+        var result uint64 = stp_wh_recovery_encode(*(((((s).cache).entries)[(hit - (1).(uint64))]).recovery), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written))
+        codec_release(s)
+        return result
+    }
+    var status uint64 = (0).(uint64)
+    if (((((s).have_codec == 0) || ((s).codec_stamp == 0)) || ((s).codec_stamp != (u).codec_stamp)) || (stp_wh_cache_key_equal(*((s).codec_key), key) == false)) {
+        (s).codec_touched = (1).(uint64)
+        stp_wh_clear(*((s).codec))
+        (s).have_codec = (0).(uint64)
+        var scratch uint64 = stp_wh_cache_floor((s).cache)
+        status = stp_wh_create(*((s).codec), (1).(uint64), (u).len, (u).width, (s).workspace, scratch)
+        if (status == 0) {
+            status = stp_wh_encoder_feed(*((s).codec), ((source).data + (u).offset), (u).len)
+        }
+        if ((status == STP_WH_OOM) && (scratch < (s).workspace_bytes)) {
+            stp_wh_cache_flush((s).cache)
+            stp_wh_clear(*((s).codec))
+            status = stp_wh_create(*((s).codec), (1).(uint64), (u).len, (u).width, (s).workspace, (s).workspace_bytes)
+            if (status == 0) {
+                status = stp_wh_encoder_feed(*((s).codec), ((source).data + (u).offset), (u).len)
+            }
+        }
+        if (status == 0) {
+            (s).have_codec = (1).(uint64)
+            (s).codec_id = (u).id
+            (s).codec_key = (key).*
+            (s).codec_stamp = stp_wh_cache_tick((s).cache)
+            (u).codec_stamp = (s).codec_stamp
+            stp_wh_cache_save((s).cache, key, (u).codec_stamp, *((s).codec))
+        }
+    }
+    if (status == 0) {
+        status = stp_wh_encode(*((s).codec), id, (s).symbol, (s).symbol_capacity, *((s).scratch_written))
+    }
+    codec_release(s)
+    return status
+}
+
+#local func stp_send_policy_finish(s *Stp_Send_Policy) void {
+    var q *Stp_Send_Queue = (s).q
+    stp_send_reclaim(q)
+    if (((s).planner).have_root == 0) {
+        return
+    }
+    stp_send_close_root(q, ((s).planner).root)
+}
+
+func stp_send_policy_fragment(s *Stp_Send_Policy, out [*]uint8, payload uint64, space uint64, written *uint64) uint64 {
+    (s).codec_touched = (0).(uint64)
+    var q *Stp_Send_Queue = (s).q
+    (written).* = (0).(uint64)
+    if ((((payload < STP_MIN_DATA_BYTES) || (payload > 65535)) || (space > payload)) || (space < 3)) {
+        return (2).(uint64)
+    }
+    var tries uint64 = (0).(uint64)
+    for (tries < (((q).unit_count + (q).source_count) + (2).(uint64))) {
+        tries += (1).(uint64)
+        stp_send_policy_finish(s)
+        var result uint64 = (2).(uint64)
+        var rescue uint64 = (s).encode_rescue
+        // A stale prewarm is cancelled; a live one never blocks the next packet.
+        if (((s).encode_prewarm != 0) && (stp_send_policy_encode_live(s) == false)) {
+            stp_send_policy_encode_cancel(s)
+        }
+        var pending bool = stp_send_policy_encode_pending(s) && ((s).encode_prewarm == 0)
+        if (pending && (stp_send_policy_encode_live(s) == false)) {
+            stp_send_policy_encode_cancel(s)
+            continue
+        }
+        if (pending == false) {
+            result = stp_send_rescue_peek(q, payload, space, *((s).frame), *((s).rescue))
+            rescue = ((result != 0)).(uint64)
+        }
+        if (result == 0) {
+            var had_unit bool = ((q).unit < (q).unit_count)
+            var status uint64 = stp_send_admit_target(q, *((s).planner), *((s).cfg), *((s).risk), *((s).exposure), payload, *((s).plan))
+            if (status == 1) {
+                return (0).(uint64)
+            }
+            if (status != 0) {
+                (s).error = status
+                return (3).(uint64)
+            }
+            if ((had_unit == false) && ((q).unit < (q).unit_count)) {
+                stp_send_policy_prefetch_adopt(s)
+            }
+            status = stp_send_target_refresh(q, *((s).planner), *((s).cfg), *((s).risk), *((s).tail))
+            if (status != 0) {
+                (s).error = status
+                return (3).(uint64)
+            }
+            result = stp_send_peek(q, payload, space, *((s).frame))
+            if (result == 0) {
+                return (0).(uint64)
+            }
+            if (result == 3) {
+                return (0).(uint64)
+            }
+        }
+        if ((((((s).frame).kind >= 4) && (((s).commit_tag).valid != 0)) && (((s).commit_tag).seq == (s).seq)) && (((s).commit_tag).package != ((s).frame).id)) {
+            if (rescue == 0) {
+                stp_send_cancel(q)
+            }
+            return (0).(uint64)
+        }
+        if (result == 2) {
+            var index uint64 = (q).unit
+            if (rescue != 0) {
+                index = ((s).rescue).unit
+            }
+            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+            (s).encode_rescue = rescue
+            var status uint64 = stp_send_policy_encode(s, u, source, ((s).frame).block_id)
+            if (status == STP_WH_BUSY) {
+                return (4).(uint64)
+            }
+            if (status != 0) {
+                (s).error = status
+                (u).failed = (1).(uint64)
+                (u).sent = (u).n
+                if (rescue != 0) {
+                    (u).state = (3).(uint64)
+                } else {
+                    (source).offset += (u).len
+                    stp_send_cancel(q)
+                }
+            } else {
+                ((s).frame).data = (s).symbol
+                ((s).frame).len = (s).scratch_written
+                result = (1).(uint64)
+            }
+            if (status != 0) {
+                continue
+            }
+        }
+        if (stp_send_frame_write(*((s).frame), out, space, written) == false) {
+            if (rescue == 0) {
+                stp_send_cancel(q)
+            }
+            return (2).(uint64)
+        }
+        if (rescue != 0) {
+            if (stp_send_rescue_accept(q, *((s).rescue)) == false) {
+                (written).* = (0).(uint64)
+                stp_send_policy_encode_cancel(s)
+                continue
+            }
+        } else {
+            if (stp_send_accept(q) == false) {
+                (written).* = (0).(uint64)
+                return (0).(uint64)
+            }
+        }
+        (s).coded = ((((s).frame).kind >= 4)).(uint64)
+        if ((s).coded != 0) {
+            stp_send_tag_commit((s).tags, (s).tag_slots, (s).seq, ((s).frame).id, ((s).frame).block_id, ((s).frame).block_bytes)
+            stp_send_tag_commit(*((s).commit_tag), (1).(uint64), (s).seq, ((s).frame).id, ((s).frame).block_id, ((s).frame).block_bytes)
+            var index uint64 = (q).unit
+            if (rescue != 0) {
+                index = ((s).rescue).unit
+            }
+            stp_send_stats_frame(q, (s).seq, stp_send_at[Stp_Send_Unit]((q).units, index), ((s).frame).block_id)
+        }
+        var owner uint64 = (q).active
+        if (rescue != 0) {
+            owner = (stp_send_at[Stp_Send_Unit]((q).units, ((s).rescue).unit)).source
+        }
+        var framed *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, owner)
+        (framed).release_has_frame = (1).(uint64)
+        (framed).release_seq = (s).seq
+        stp_send_queued_framed(q, (s).seq)
+        (s).last_class = (q).packet_class
+        stp_send_policy_finish(s)
+        if (((s).coded != 0) && (rescue == 0)) {
+            stp_send_policy_prewarm(s)
+        }
+        return (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+func stp_send_policy_packet(s *Stp_Send_Policy, out [*]uint8, payload uint64, seq uint64, written *uint64) uint64 {
+    (written).* = (0).(uint64)
+    if ((payload < STP_MIN_DATA_BYTES) || (payload > 65535)) {
+        return (2).(uint64)
+    }
+    (s).seq = seq
+    if ((s).duplicate_pending != 0) {
+        if ((seq != ((s).duplicate_seq + (1).(uint64))) || (payload < (s).duplicate_len)) {
+            return (2).(uint64)
+        }
+        stp_copy(out, (s).duplicate, (s).duplicate_len)
+        (out).* = (((out).* & (15).(uint8)) | (0x20).(uint8))
+        stp_fill((out + (s).duplicate_len), ((payload - (s).duplicate_len) * sizeof(uint8).(uint64)), 255)
+        (s).last_class = (s).duplicate_class
+        (written).* = payload
+        (s).duplicate_pending = (0).(uint64)
+        return (1).(uint64)
+    }
+    var q *Stp_Send_Queue = (s).q
+    stp_send_begin_packet(q)
+    var duplicate uint64 = stp_target_duplicate_now(*((s).risk), *((s).cfg), (q).now)
+    (q).no_chop = duplicate
+    var used uint64 = (0).(uint64)
+    for ((used + (3).(uint64)) <= payload) {
+        if ((used != 0) && (stp_send_fill_tier(q, payload, (payload - used)) == 0)) {
+            break
+        }
+        var status uint64 = stp_send_policy_fragment(s, (out + used), payload, (payload - used), *((s).scratch_written))
+        if (status > 1) {
+            return status
+        }
+        if (status == 0) {
+            break
+        }
+        used += (s).scratch_written
+    }
+    if (used == 0) {
+        return (0).(uint64)
+    }
+    stp_fill((out + used), ((payload - used) * sizeof(uint8).(uint64)), 255)
+    (written).* = payload
+    (s).scratch_written = (0).(uint64)
+    var wholes uint64 = (0).(uint64)
+    var fec uint64 = (0).(uint64)
+    for (stp_frame_next(out, payload, *((s).scratch_written), *((s).scan)) == 1) {
+        if (((s).scan).kind == 1) {
+            wholes += (1).(uint64)
+        }
+        if ((((s).scan).kind >= 4) && (((s).scan).kind <= 6)) {
+            fec = (1).(uint64)
+        }
+    }
+    if (((duplicate != 0) && (wholes != 0)) && (seq >= 0x7fff_ffff_ffff_fffe)) {
+        (s).dup_fallbacks += (1).(uint64)
+    }
+    if ((((duplicate != 0) && (wholes != 0)) && (seq < 0x7fff_ffff_ffff_fffe)) && (payload <= (s).duplicate_capacity)) {
+        (out).* |= (0x10).(uint8)
+        stp_copy((s).duplicate, out, payload)
+        (s).duplicate_seq = seq
+        (s).duplicate_len = payload
+        (s).duplicate_class = (s).last_class
+        (s).duplicate_pending = (1).(uint64)
+        if (fec != 0) {
+            stp_send_tag_duplicate((s).tags, (s).tag_slots, seq)
+            stp_send_tag_duplicate(*((s).commit_tag), (1).(uint64), seq)
+        }
+    }
+    return (1).(uint64)
+}
+
+func stp_send_policy_owner_committed(s *Stp_Send_Policy, seq uint64, now uint64) void {
+    var q *Stp_Send_Queue = (s).q
+    (q).now = now
+    stp_send_reclaim(q)
+    var t *Stp_Send_Tag = stp_send_tag_owner(*((s).commit_tag), (1).(uint64), seq)
+    if (t == null) {
+        t = stp_send_tag_owner((s).tags, (s).tag_slots, seq)
+    }
+    if (t == null) {
+        return
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        if ((u).id == (t).package) {
+            (u).last_send = now
+            if ((u).sealed != 0) {
+                stp_send_delay_deadline(q, u)
+            }
+            return
+        }
+        i = (u).pool_next
+    }
+}
+
+func stp_send_policy_committed(s *Stp_Send_Policy, seq uint64, now uint64) void {
+    stp_send_policy_owner_committed(s, seq, now)
+    stp_send_stats_committed((s).q, seq)
+    if ((s).duplicate_pending == 0) {
+        stp_send_queued_commit((s).q, seq)
+    }
+    stp_fec_on_data_sent((s).fec, seq)
+    var bit uint64 = (seq & (262143).(uint64))
+    var mask uint64 = ((1).(uint64) << (bit & (63).(uint64)))
+    ((s).background)[(bit / (64).(uint64))] &= (mask ^ (0xffff_ffff_ffff_ffff).(uint64))
+    if (stp_target_rand_background(*((s).risk), *((s).cfg), ((s).q).now, (s).outage) != 0) {
+        ((s).background)[(bit / (64).(uint64))] |= mask
+    }
+}
+
+func stp_send_policy_control_committed(s *Stp_Send_Policy, seq uint64, now uint64) void {
+    stp_send_policy_owner_committed(s, seq, now)
+    stp_send_stats_abandon((s).q, seq)
+    if ((s).duplicate_pending == 0) {
+        stp_send_queued_commit((s).q, seq)
+    }
+    var bit uint64 = (seq & (262143).(uint64))
+    ((s).background)[(bit / (64).(uint64))] &= (((1).(uint64) << (bit & (63).(uint64))) ^ (0xffff_ffff_ffff_ffff).(uint64))
+}
+
+func stp_send_policy_outcome(s *Stp_Send_Policy, seq uint64, lost bool, now uint64) void {
+    stp_fec_on_sequence_finalized((s).fec, seq, (lost).(uint64), now)
+    var bit uint64 = (seq & (262143).(uint64))
+    var mask uint64 = ((1).(uint64) << (bit & (63).(uint64)))
+    var background uint64 = (((((s).background)[(bit / (64).(uint64))] & mask) != 0)).(uint64)
+    ((s).background)[(bit / (64).(uint64))] &= (mask ^ (0xffff_ffff_ffff_ffff).(uint64))
+    stp_target_rand_resolved(*((s).risk), *((s).cfg), background, (lost).(uint64))
+}
+
+func stp_send_policy_received(s *Stp_Send_Policy, latest uint64, seq uint64, now uint64) void {
+    ((s).q).now = now
+    stp_send_tag_received((s).q, (s).tags, (s).tag_slots, latest, seq)
+}
+
+func stp_send_policy_finalized(s *Stp_Send_Policy, latest uint64, seq uint64, lost bool, now uint64) void {
+    ((s).q).now = now
+    stp_send_tag_finalize((s).q, (s).tags, (s).tag_slots, latest, seq, lost)
+    stp_send_policy_outcome(s, seq, lost, now)
+}

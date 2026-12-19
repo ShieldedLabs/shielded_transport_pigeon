@@ -1,0 +1,587 @@
+using #import _ "wipe"
+using #import _ "keccak"
+// Pure Eight HQC-128 (HQC v5.1.0, the NIST-selected KEM), bit-identical to the
+// RustCrypto hqc-kem crate (kems f20b1b7) used by Rust STP pqIK3: deterministic KeyGen
+// from a 32-byte seed (dk = seed), Encaps with explicit m and salt (16 bytes each),
+// Decaps with implicit rejection. ek 2241, ct 4433, shared secret 32 bytes.
+// Constant-time like the reference: secret positions are written with masked scans,
+// GF(2^8) multiplies are bitwise, Reed-Solomon/Reed-Muller decoding is branch-free.
+// GF(2)[x] products use carry-less multiply: PCLMULQDQ on x64 (when CPUID reports
+// it), PMULL on arm64 macOS, and a masked shift-and-xor loop elsewhere.
+const STP_HQC128_EK_LEN = 2241
+const STP_HQC128_SEED_LEN = 32
+const STP_HQC128_CT_LEN = 4433
+const STP_HQC128_MSG_LEN = 16
+const STP_HQC128_SALT_LEN = 16
+#local const hqc_n = 17669
+#local const hqc_n1 = 46
+#local const hqc_k = 16
+#local const hqc_delta = 15
+#local const hqc_w = 67
+#local const hqc_wr = 76
+#local const hqc_we = 76
+#local const hqc_nbytes = 2209
+#local const hqc_n1n2bytes = 2208
+#local const hqc_words = 277      // ceil(n / 64)
+#local const hqc_n1n2words = 276  // n1 * n2 / 64
+#local const hqc_red_mask = 0x1f
+#local const hqc_cpke = 4417      // n_bytes + n1n2_bytes
+#local var hqc_rs_poly = [31]uint32{74,81,224,114,221,115,110,88,91,151,139,151,84,184,21,242,97,199,87,113,104,184,197,111,89,81,156,71,128,217,1}
+#local var hqc_gf_exp = [255]uint32{1,3,5,15,17,51,85,255,26,46,114,150,161,248,19,53,95,225,56,72,216,115,149,164,247,2,6,10,30,34,102,170,229,52,92,228,55,89,235,38,106,190,217,112,144,171,230,49,83,245,4,12,20,60,68,204,79,209,104,184,211,110,178,205,76,212,103,169,224,59,77,215,98,166,241,8,24,40,120,136,131,158,185,208,107,189,220,127,129,152,179,206,73,219,118,154,181,196,87,249,16,48,80,240,11,29,39,105,187,214,97,163,254,25,43,125,135,146,173,236,47,113,147,174,233,32,96,160,251,22,58,78,210,109,183,194,93,231,50,86,250,21,63,65,195,94,226,61,71,201,64,192,91,237,44,116,156,191,218,117,159,186,213,100,172,239,42,126,130,157,188,223,122,142,137,128,155,182,193,88,232,35,101,175,234,37,111,177,200,67,197,84,252,31,33,99,165,244,7,9,27,45,119,153,176,203,70,202,69,207,74,222,121,139,134,145,168,227,62,66,198,81,243,14,18,54,90,238,41,123,141,140,143,138,133,148,167,242,13,23,57,75,221,124,132,151,162,253,28,36,108,180,199,82,246}
+type Stp_Hqc_Vec struct { w [277]uint64 }
+
+// ------------------------------------------------------------ carry-less multiply
+// out[0 .. 2n) ^= a[0 .. n) * b[0 .. n) over GF(2)[x], words little-endian.
+#local func hqc_clmul_acc_soft(out [*]uint64, a [*]uint64, b [*]uint64, n uint64) void {
+    for var i uint64 = 0; i < n {
+        var x = a[i]
+        for var j uint64 = 0; j < n {
+            var y = b[j]
+            var lo = x & (0 - (y & 1))
+            var hi uint64 = 0
+            for var s uint64 = 1; s < 64 {
+                var m = 0 - ((y >> s) & 1)
+                lo ^= (x << s) & m
+                hi ^= (x >> (64 - s)) & m
+                s += 1
+            }
+            out[i + j] ^= lo
+            out[i + j + 1] ^= hi
+            j += 1
+        }
+        i += 1
+    }
+}
+#if #config.target_arch == .x64 {
+    #local func hqc_cpu_pclmul() uint64 #asm(.x64) {
+        pushq %rbx
+        movl $1, %eax
+        xorl %ecx, %ecx
+        cpuid
+        movl %ecx, %eax
+        shrl $1, %eax
+        andl $1, %eax
+        popq %rbx
+        ret
+    }
+}
+#if #config.target_arch == .x64 && #config.target_os != .windows {
+    // SysV: rdi out, rsi a, rdx b, rcx n (n >= 1)
+    #local func hqc_clmul_acc_hw(out [*]uint64, a [*]uint64, b [*]uint64, n uint64) void #asm(.x64) {
+        pushq %rbx
+        xorq %r8, %r8
+        outer:
+        movq (%rsi,%r8,8), %xmm1
+        leaq (%rdi,%r8,8), %r10
+        xorq %r9, %r9
+        xorq %r11, %r11
+        inner:
+        movq (%rdx,%r9,8), %xmm2
+        pclmulqdq $0x00, %xmm1, %xmm2
+        movq %xmm2, %rax
+        pextrq $1, %xmm2, %rbx
+        xorq %r11, %rax
+        xorq %rax, (%r10,%r9,8)
+        movq %rbx, %r11
+        incq %r9
+        cmpq %rcx, %r9
+        jb inner
+        xorq %r11, (%r10,%rcx,8)
+        incq %r8
+        cmpq %rcx, %r8
+        jb outer
+        pxor %xmm1, %xmm1
+        pxor %xmm2, %xmm2
+        popq %rbx
+        ret
+    }
+} else if #config.target_arch == .x64 {
+    // Windows x64: rcx out, rdx a, r8 b, r9 n; rdi, rsi and rbx are callee-saved.
+    #local func hqc_clmul_acc_hw(out [*]uint64, a [*]uint64, b [*]uint64, n uint64) void #asm(.x64) {
+        pushq %rdi
+        pushq %rsi
+        pushq %rbx
+        movq %rcx, %rdi
+        movq %rdx, %rsi
+        movq %r8, %rdx
+        movq %r9, %rcx
+        xorq %r8, %r8
+        outer:
+        movq (%rsi,%r8,8), %xmm1
+        leaq (%rdi,%r8,8), %r10
+        xorq %r9, %r9
+        xorq %r11, %r11
+        inner:
+        movq (%rdx,%r9,8), %xmm2
+        pclmulqdq $0x00, %xmm1, %xmm2
+        movq %xmm2, %rax
+        pextrq $1, %xmm2, %rbx
+        xorq %r11, %rax
+        xorq %rax, (%r10,%r9,8)
+        movq %rbx, %r11
+        incq %r9
+        cmpq %rcx, %r9
+        jb inner
+        xorq %r11, (%r10,%rcx,8)
+        incq %r8
+        cmpq %rcx, %r8
+        jb outer
+        pxor %xmm1, %xmm1
+        pxor %xmm2, %xmm2
+        popq %rbx
+        popq %rsi
+        popq %rdi
+        ret
+    }
+} else if #config.target_arch == .arm64 {
+    // AAPCS64: x0 out, x1 a, x2 b, x3 n (n >= 1). PMULL (FEAT_PMULL).
+    #local func hqc_clmul_acc_hw(out [*]uint64, a [*]uint64, b [*]uint64, n uint64) void #asm(.arm64) {
+        mov x4, #0
+        outer:
+        ldr d1, [x1, x4, lsl #3]
+        add x5, x0, x4, lsl #3
+        mov x6, #0
+        mov x9, #0
+        inner:
+        ldr d2, [x2, x6, lsl #3]
+        pmull v3.1q, v1.1d, v2.1d
+        fmov x7, d3
+        mov x8, v3.d[1]
+        eor x7, x7, x9
+        ldr x10, [x5, x6, lsl #3]
+        eor x10, x10, x7
+        str x10, [x5, x6, lsl #3]
+        mov x9, x8
+        add x6, x6, #1
+        cmp x6, x3
+        b.lo inner
+        ldr x10, [x5, x3, lsl #3]
+        eor x10, x10, x9
+        str x10, [x5, x3, lsl #3]
+        add x4, x4, #1
+        cmp x4, x3
+        b.lo outer
+        movi v1.16b, #0
+        movi v2.16b, #0
+        movi v3.16b, #0
+        ret
+    }
+}
+// 0 software, 1 hardware carry-less multiply. Depends only on the CPU.
+#local var hqc_clmul_level uint64 = 0xff
+#if #config.target_arch == .x64 {
+    #local func hqc_clmul_detect() uint64 { return hqc_cpu_pclmul() }
+} else if #config.target_arch == .arm64 && #config.target_os == .macos {
+    #local func hqc_clmul_detect() uint64 { return 1 }
+} else {
+    #local func hqc_clmul_detect() uint64 { return 0 }
+}
+// Testing hook: 0 forces the software path, 0xff re-detects.
+func stp_hqc128_set_clmul_level(level uint64) void { hqc_clmul_level = level }
+func stp_hqc128_clmul_level() uint64 {
+    if hqc_clmul_level == 0xff { hqc_clmul_level = hqc_clmul_detect() }
+    return hqc_clmul_level
+}
+#local func hqc_clmul_acc(out [*]uint64, a [*]uint64, b [*]uint64, n uint64) void {
+    #if #config.target_arch == .x64 || #config.target_arch == .arm64 {
+        if stp_hqc128_clmul_level() == 1 { hqc_clmul_acc_hw(out, a, b, n); return }
+    }
+    hqc_clmul_acc_soft(out, a, b, n)
+}
+// out[0 .. 2n) = a * b (n words each), recursive Karatsuba; scratch needs 4n + 64 words.
+#local func hqc_karatsuba(out [*]uint64, a [*]uint64, b [*]uint64, n uint64, scratch [*]uint64) void {
+    if n <= 16 {
+        for var i uint64 = 0; i < 2 * n { out[i] = 0; i += 1 }
+        hqc_clmul_acc(out, a, b, n)
+        return
+    }
+    var m = (n + 1) >> 1
+    var h = n - m
+    hqc_karatsuba(out, a, b, m, scratch)
+    hqc_karatsuba(out + 2 * m, a + m, b + m, h, scratch)
+    var sa = scratch; var sb = scratch + m; var z1 = scratch + 2 * m
+    for var i uint64 = 0; i < m {
+        sa[i] = a[i]; sb[i] = b[i]
+        if i < h { sa[i] ^= a[m + i]; sb[i] ^= b[m + i] }
+        i += 1
+    }
+    hqc_karatsuba(z1, sa, sb, m, scratch + 4 * m)
+    for var i uint64 = 0; i < 2 * m { z1[i] ^= out[i]; i += 1 }
+    for var i uint64 = 0; i < 2 * h { z1[i] ^= out[2 * m + i]; i += 1 }
+    for var i uint64 = 0; i < 2 * m && m + i < 2 * n { out[m + i] ^= z1[i]; i += 1 }
+}
+// o = a * b mod (x^n - 1)
+#local func hqc_vect_mul(o *Stp_Hqc_Vec, a *Stp_Hqc_Vec, b *Stp_Hqc_Vec) void {
+    var prod [554]uint64; var scratch [1280]uint64
+    hqc_karatsuba(prod.data, a.w.data, b.w.data, hqc_words, scratch.data)
+    for var i uint64 = 0; i < hqc_words {
+        var hi1 = prod[i + hqc_words - 1] >> (hqc_n & 63)
+        var hi2 uint64 = 0
+        if i + hqc_words < 554 { hi2 = prod[i + hqc_words] << (64 - (hqc_n & 63)) }
+        o.w[i] = prod[i] ^ hi1 ^ hi2
+        i += 1
+    }
+    o.w[hqc_words - 1] &= hqc_red_mask
+    stp_crypto_zero[[554]uint64](*prod); stp_crypto_zero[[1280]uint64](*scratch)
+}
+#local func hqc_vec_zero(v *Stp_Hqc_Vec) void { for var i uint64 = 0; i < hqc_words { v.w[i] = 0; i += 1 } }
+#local func hqc_load(v *Stp_Hqc_Vec, b [*]uint8, nbytes uint64) void {
+    hqc_vec_zero(v)
+    for var i uint64 = 0; i < nbytes { v.w[i >> 3] |= b[i].(uint64) << (8 * (i & 7)); i += 1 }
+}
+#local func hqc_store(v *Stp_Hqc_Vec, b [*]uint8, nbytes uint64) void {
+    for var i uint64 = 0; i < nbytes { b[i] = ((v.w[i >> 3] >> (8 * (i & 7))) & 255).(uint8); i += 1 }
+}
+
+// ------------------------------------------------------------ sampling
+#local func hqc_seedexp(k *Stp_Keccak, seed [*]uint8, len uint64) void {
+    stp_shake256_init(k); stp_keccak_absorb(k, seed, len); stp_shake_finish(k)
+}
+#local func hqc_sample_vect(k *Stp_Keccak, v *Stp_Hqc_Vec) void {
+    var b [2209]uint8
+    stp_keccak_squeeze(k, b.data, hqc_nbytes)
+    hqc_load(v, b.data, hqc_nbytes)
+    v.w[hqc_words - 1] &= hqc_red_mask
+}
+// Set bit pos of v with a masked scan over every word (pos is secret).
+#local func hqc_set_bit_ct(v *Stp_Hqc_Vec, pos uint32, enable uint64) uint64 {
+    var target = (pos >> 6).(uint64)
+    var bit = (1.(uint64) << (pos & 63).(uint64)) & enable
+    var inserted uint64 = 0
+    for var j uint64 = 0; j < hqc_words {
+        var d = j ^ target
+        var m = (((d | (0 - d)) >> 63) - 1) & bit
+        inserted |= ~v.w[j] & m
+        v.w[j] |= m
+        j += 1
+    }
+    return inserted
+}
+// Fixed weight by rejection (reference semantics, one 24-bit candidate at a time).
+#local func hqc_sample_rej(k *Stp_Keccak, v *Stp_Hqc_Vec, weight uint32) void {
+    hqc_vec_zero(v)
+    var n_rej = ((1.(uint32) << 24) / hqc_n) * hqc_n
+    var count uint32 = 0; var iters uint32 = 0
+    var c [3]uint8
+    for count < weight && iters < 16 * weight {
+        stp_keccak_squeeze(k, c.data, 3)
+        var val = c[0].(uint32) | (c[1].(uint32) << 8) | (c[2].(uint32) << 16)
+        iters += 1
+        var valid = ((val - n_rej) >> 31).(uint64) // 1 when val < n_rej
+        // val mod n without division: floor(val / n) = (val * 243079) >> 32 for val < 2^24
+        var q = ((val.(uint64) * 243079) >> 32).(uint32)
+        var pos = val - q * hqc_n
+        var t = pos - hqc_n
+        pos = t + (hqc_n & (0 - (t >> 31)))
+        var ins = hqc_set_bit_ct(v, pos, 0 - valid)
+        count += ((ins | (0 - ins)) >> 63).(uint32)
+    }
+    stp_crypto_zero[[3]uint8](*c)
+}
+#local func hqc_sample_mod(k *Stp_Keccak, v *Stp_Hqc_Vec, weight uint64) void {
+    var rb [304]uint8; var pos [76]uint32
+    stp_keccak_squeeze(k, rb.data, 4 * weight)
+    for var i uint64 = 0; i < weight {
+        var u = rb[4 * i].(uint64) | (rb[4 * i + 1].(uint64) << 8) | (rb[4 * i + 2].(uint64) << 16) | (rb[4 * i + 3].(uint64) << 24)
+        pos[i] = ((u * (hqc_n - i)) >> 32).(uint32) + i.(uint32)
+        i += 1
+    }
+    var i = weight - 1
+    for i > 0 {
+        i -= 1
+        var cur = pos[i]
+        var different uint32 = 0xffffffff
+        for var j = i + 1; j < weight { var d = pos[j] ^ cur; different &= d | (0 - d); j += 1 }
+        var keep = 0 - (different >> 31)
+        pos[i] = i.(uint32) ^ ((cur ^ i.(uint32)) & keep)
+    }
+    hqc_vec_zero(v)
+    for var p uint64 = 0; p < weight { hqc_set_bit_ct(v, pos[p], 0xffffffffffffffff); p += 1 }
+    stp_crypto_zero[[304]uint8](*rb); stp_crypto_zero[[76]uint32](*pos)
+}
+
+// ------------------------------------------------------------ GF(2^8), Reed-Solomon
+#local func gf_mul(a0 uint32, b uint32) uint32 {
+    var a = a0
+    var r = a & (0 - (b & 1))
+    for var i uint32 = 1; i < 8 {
+        a = ((a << 1) ^ ((0 - ((a >> 7) & 1)) & 0x11b)) & 0xffff
+        r ^= a & (0 - ((b >> i) & 1))
+        i += 1
+    }
+    return r & 0xffff
+}
+#local func gf_inverse(a uint32) uint32 {
+    var inv = gf_mul(a, a)
+    var t1 = gf_mul(inv, a)
+    inv = gf_mul(inv, inv)
+    var t2 = gf_mul(inv, t1)
+    t1 = gf_mul(inv, t2)
+    inv = gf_mul(t1, inv)
+    inv = gf_mul(inv, inv); inv = gf_mul(inv, inv); inv = gf_mul(inv, inv)
+    inv = gf_mul(inv, t2)
+    return gf_mul(inv, inv)
+}
+#local func nz_mask(x uint32) uint32 { return 0 - (((x | (0 - x)) & 0xffff) >> 15) } // all ones iff x != 0 (16-bit)
+#local func rs_encode(cdw [*]uint8, msg [*]uint8) void {
+    for var i uint64 = 0; i < hqc_n1 { cdw[i] = 0; i += 1 }
+    for var i uint64 = 0; i < hqc_k {
+        var gate = (msg[hqc_k - 1 - i] ^ cdw[hqc_n1 - hqc_k - 1]).(uint32)
+        var j uint64 = hqc_n1 - hqc_k - 1
+        for j >= 1 { cdw[j] = cdw[j - 1] ^ gf_mul(gate, hqc_rs_poly[j]).(uint8); j -= 1 }
+        cdw[0] = gf_mul(gate, hqc_rs_poly[0]).(uint8)
+        i += 1
+    }
+    for var i uint64 = 0; i < hqc_k { cdw[hqc_n1 - hqc_k + i] = msg[i]; i += 1 }
+}
+#local func eval_at_power(poly [*]uint32, e uint64) uint32 {
+    var out = poly[0]
+    for var j uint64 = 1; j <= hqc_delta { out ^= gf_mul(poly[j], hqc_gf_exp[(e * j) % 255]); j += 1 }
+    return out
+}
+#local func rs_decode(msg [*]uint8, cdw [*]uint8) void {
+    var syn [30]uint32; var sigma [16]uint32
+    for var i uint64 = 0; i < 2 * hqc_delta {
+        var s uint32 = 0
+        for var j uint64 = 1; j < hqc_n1 { s ^= gf_mul(cdw[j].(uint32), hqc_gf_exp[((i + 1) * j) % 255]); j += 1 }
+        syn[i] = s ^ cdw[0].(uint32)
+        i += 1
+    }
+    // Berlekamp error-locator polynomial, 16-bit wrapping arithmetic as the reference.
+    var sigma_copy [16]uint32; var xsp [16]uint32
+    for var i uint64 = 0; i < 16 { sigma[i] = 0; sigma_copy[i] = 0; xsp[i] = 0; i += 1 }
+    xsp[1] = 1
+    var deg_sigma uint32 = 0; var deg_sigma_p uint32 = 0
+    var pp uint32 = 0xffff; var d_p uint32 = 1; var d = syn[0]
+    sigma[0] = 1
+    for var mu uint64 = 0; mu < 2 * hqc_delta {
+        var deg_copy = deg_sigma
+        for var i uint64 = 0; i < hqc_delta { sigma_copy[i] = sigma[i]; i += 1 }
+        var dd = gf_mul(d, gf_inverse(d_p))
+        var top = mu + 1; if top > hqc_delta { top = hqc_delta }
+        for var i uint64 = 1; i <= top { sigma[i] ^= gf_mul(dd, xsp[i]); i += 1 }
+        var deg_x = (mu.(uint32) - pp) & 0xffff
+        var deg_xsp = (deg_x + deg_sigma_p) & 0xffff
+        var d_nonzero = ((0 - d) & 0xffff) >> 15
+        var deg_grows = ((deg_sigma - deg_xsp) & 0xffff) >> 15
+        var mask = (0 - (d_nonzero & deg_grows)) & 0xffff
+        deg_sigma ^= mask & (deg_xsp ^ deg_sigma)
+        if mu == 2 * hqc_delta - 1 { break }
+        pp ^= mask & ((mu.(uint32)) ^ pp)
+        d_p ^= mask & (d ^ d_p)
+        var i = hqc_delta
+        for i >= 1 { xsp[i] = (mask & sigma_copy[i - 1]) ^ (~mask & 0xffff & xsp[i - 1]); i -= 1 }
+        xsp[0] = 0
+        deg_sigma_p ^= mask & (deg_copy ^ deg_sigma_p)
+        d = syn[mu + 1]
+        for var i2 uint64 = 1; i2 <= top { d ^= gf_mul(sigma[i2], syn[mu + 1 - i2]); i2 += 1 }
+        mu += 1
+    }
+    var z [16]uint32
+    for var i uint64 = 0; i < 16 { z[i] = 0; i += 1 }
+    z[0] = 1
+    for var i uint64 = 0; i < hqc_delta {
+        z[i + 1] = syn[i]
+        for var j uint64 = 0; j < i { z[i + 1] ^= gf_mul(sigma[j + 1], syn[i - 1 - j]); j += 1 }
+        z[i + 1] ^= sigma[i + 1]
+        i += 1
+    }
+    var sodd [16]uint32
+    for var i uint64 = 0; i < 16 { sodd[i] = 0; if (i & 1) == 1 { sodd[i] = sigma[i] }; i += 1 }
+    var err [16]uint32; var num [16]uint32; var den [16]uint32; var prefix [16]uint32
+    for var i uint64 = 0; i < hqc_k {
+        var e = (255 - (hqc_n1 - hqc_k + i)) % 255
+        err[i] = ~nz_mask(eval_at_power(sigma.data, e) & 0xff) & 0xffff
+        num[i] = eval_at_power(z.data, e) & 0xff
+        den[i] = eval_at_power(sodd.data, e) & 0xff
+        i += 1
+    }
+    var acc uint32 = 1
+    for var i uint64 = 0; i < hqc_k {
+        var safe = den[i] | (~nz_mask(den[i]) & 1)
+        prefix[i] = acc
+        acc = gf_mul(acc, safe)
+        i += 1
+    }
+    var inv_all = gf_inverse(acc)
+    var suffix uint32 = 1
+    var i = hqc_k
+    for i > 0 {
+        i -= 1
+        var safe = den[i] | (~nz_mask(den[i]) & 1)
+        var inv = gf_mul(gf_mul(prefix[i], suffix), inv_all)
+        suffix = gf_mul(suffix, safe)
+        var valid = err[i] & nz_mask(den[i])
+        var corr = valid & gf_mul(num[i], inv)
+        msg[i] = cdw[hqc_n1 - hqc_k + i] ^ (corr & 0xff).(uint8)
+    }
+    stp_crypto_zero[[30]uint32](*syn); stp_crypto_zero[[16]uint32](*sigma); stp_crypto_zero[[16]uint32](*sigma_copy)
+    stp_crypto_zero[[16]uint32](*xsp); stp_crypto_zero[[16]uint32](*z); stp_crypto_zero[[16]uint32](*sodd)
+    stp_crypto_zero[[16]uint32](*err); stp_crypto_zero[[16]uint32](*num); stp_crypto_zero[[16]uint32](*den); stp_crypto_zero[[16]uint32](*prefix)
+}
+
+// ------------------------------------------------------------ Reed-Muller (duplicated x3)
+#local func bit0mask(x uint32) uint32 { return 0 - (x & 1) }
+#local func rm_encode(cdw *Stp_Hqc_Vec, msg [*]uint8) void {
+    for var i uint64 = 0; i < hqc_n1 {
+        var m = msg[i].(uint32)
+        var fw = bit0mask(m >> 7)
+        fw ^= bit0mask(m) & 0x55555555
+        fw ^= bit0mask(m >> 1) & 0x33333333
+        fw ^= bit0mask(m >> 2) & 0x0f0f0f0f
+        fw ^= bit0mask(m >> 3) & 0xff00ff00
+        fw ^= bit0mask(m >> 4) & 0xffff0000
+        var c0 = fw.(uint64)
+        fw ^= bit0mask(m >> 5)
+        c0 |= fw.(uint64) << 32
+        fw ^= bit0mask(m >> 6)
+        var c1 = fw.(uint64) << 32
+        fw ^= bit0mask(m >> 5)
+        c1 |= fw.(uint64)
+        for var c uint64 = 0; c < 3 { cdw.w[6 * i + 2 * c] = c0; cdw.w[6 * i + 2 * c + 1] = c1; c += 1 }
+        i += 1
+    }
+}
+#local func rm_decode(msg [*]uint8, cdw *Stp_Hqc_Vec) void {
+    var a [128]uint32; var b [128]uint32
+    for var i uint64 = 0; i < hqc_n1 {
+        for var x uint64 = 0; x < 128 {
+            var part = x >> 6; var bit = (x & 63) ^ 7
+            var s uint32 = 0
+            for var c uint64 = 0; c < 3 { s += ((cdw.w[6 * i + 2 * c + part] >> bit) & 1).(uint32); c += 1 }
+            a[x] = s
+            x += 1
+        }
+        for var pass uint64 = 0; pass < 7 {
+            for var j uint64 = 0; j < 64 { b[j] = a[2 * j] + a[2 * j + 1]; b[j + 64] = a[2 * j] - a[2 * j + 1]; j += 1 }
+            for var j uint64 = 0; j < 128 { a[j] = b[j]; j += 1 }
+            pass += 1
+        }
+        a[0] -= 64 * 3
+        // Largest |t| (first on ties), branch-free; values fit in 16 bits.
+        var peak_abs uint32 = 0; var peak uint32 = 0; var pos uint32 = 0
+        for var x uint32 = 0; x < 128 {
+            var t = a[x.(uint64)]
+            var neg = 0 - (t >> 31)
+            var abs = ((t ^ neg) - neg) & 0xffff
+            var mask = 0 - ((peak_abs - abs) >> 31) // peak_abs < abs
+            peak = (peak & ~mask) | (t & mask)
+            pos = (pos & ~mask) | (x & mask)
+            peak_abs = (peak_abs & ~mask) | (abs & mask)
+            x += 1
+        }
+        msg[i] = ((pos & 0x7f) | ((((peak >> 31) & 1) ^ 1) << 7)).(uint8)
+        i += 1
+    }
+    stp_crypto_zero[[128]uint32](*a); stp_crypto_zero[[128]uint32](*b)
+}
+
+// ------------------------------------------------------------ PKE and KEM
+#local func hqc_shake_dom(out [*]uint8, outlen uint64, seed [*]uint8, len uint64, dom uint8) void {
+    var k Stp_Keccak; var d = [1]uint8{dom}
+    stp_shake256_init(*k); stp_keccak_absorb(*k, seed, len); stp_keccak_absorb(*k, d.data, 1)
+    stp_shake_finish(*k); stp_keccak_squeeze(*k, out, outlen); stp_keccak_wipe(*k)
+}
+// SHA3-512(seed_pke || 0x02): dk seed then ek seed.
+#local func hqc_hash_i(seed_pke [*]uint8, out [*]uint8) void {
+    var k Stp_Keccak; var d = [1]uint8{2}
+    stp_sha3_512_init(*k); stp_keccak_absorb(*k, seed_pke, 32); stp_keccak_absorb(*k, d.data, 1); stp_sha3_final(*k, out, 64)
+}
+#local func hqc_hash_h(ek [*]uint8, out [*]uint8) void {
+    var k Stp_Keccak; var d = [1]uint8{1}
+    stp_sha3_256_init(*k); stp_keccak_absorb(*k, ek, STP_HQC128_EK_LEN); stp_keccak_absorb(*k, d.data, 1); stp_sha3_final(*k, out, 32)
+}
+#local func hqc_hash_g(h [*]uint8, m [*]uint8, salt [*]uint8, out [*]uint8) void {
+    var k Stp_Keccak; var d = [1]uint8{0}
+    stp_sha3_512_init(*k); stp_keccak_absorb(*k, h, 32); stp_keccak_absorb(*k, m, 16); stp_keccak_absorb(*k, salt, 16)
+    stp_keccak_absorb(*k, d.data, 1); stp_sha3_final(*k, out, 64)
+}
+#local func hqc_pke_encrypt(ek [*]uint8, m [*]uint8, theta [*]uint8, ct [*]uint8) void {
+    var h Stp_Hqc_Vec; var s Stp_Hqc_Vec; var r1 Stp_Hqc_Vec; var r2 Stp_Hqc_Vec; var e Stp_Hqc_Vec; var t Stp_Hqc_Vec
+    var rs [46]uint8
+    defer { stp_crypto_zero[Stp_Hqc_Vec](*r1); stp_crypto_zero[Stp_Hqc_Vec](*r2); stp_crypto_zero[Stp_Hqc_Vec](*e); stp_crypto_zero[Stp_Hqc_Vec](*t); stp_crypto_zero[[46]uint8](*rs) }
+    var k Stp_Keccak
+    hqc_seedexp(*k, ek, 32); hqc_sample_vect(*k, *h); stp_keccak_wipe(*k)
+    hqc_load(*s, ek + 32, hqc_nbytes)
+    hqc_seedexp(*k, theta, 32)
+    hqc_sample_mod(*k, *r2, hqc_wr); hqc_sample_mod(*k, *e, hqc_we); hqc_sample_mod(*k, *r1, hqc_wr)
+    stp_keccak_wipe(*k)
+    // u = r1 + h r2
+    hqc_vect_mul(*t, *r2, *h)
+    for var i uint64 = 0; i < hqc_words { t.w[i] ^= r1.w[i]; i += 1 }
+    hqc_store(*t, ct, hqc_nbytes)
+    // v = trunc(encode(m) + s r2 + e)
+    hqc_vect_mul(*t, *r2, *s)
+    rs_encode(rs.data, m)
+    rm_encode(*r1, rs.data)
+    for var i uint64 = 0; i < hqc_n1n2words { t.w[i] ^= e.w[i] ^ r1.w[i]; i += 1 }
+    t.w[hqc_n1n2words] = 0
+    hqc_store(*t, ct + hqc_nbytes, hqc_n1n2bytes)
+}
+#local func hqc_pke_decrypt(dk_seed [*]uint8, ct [*]uint8, m [*]uint8) void {
+    var y Stp_Hqc_Vec; var u Stp_Hqc_Vec; var v Stp_Hqc_Vec; var t Stp_Hqc_Vec
+    var rs [46]uint8
+    defer { stp_crypto_zero[Stp_Hqc_Vec](*y); stp_crypto_zero[Stp_Hqc_Vec](*t); stp_crypto_zero[Stp_Hqc_Vec](*v); stp_crypto_zero[[46]uint8](*rs) }
+    var k Stp_Keccak
+    hqc_seedexp(*k, dk_seed, 32); hqc_sample_rej(*k, *y, hqc_w); stp_keccak_wipe(*k)
+    hqc_load(*u, ct, hqc_nbytes)
+    hqc_load(*v, ct + hqc_nbytes, hqc_n1n2bytes)
+    hqc_vect_mul(*t, *y, *u)
+    for var i uint64 = 0; i < hqc_n1n2words { v.w[i] ^= t.w[i]; i += 1 }
+    rm_decode(rs.data, *v)
+    rs_decode(m, rs.data)
+}
+// seed_pke (32) and optionally sigma (16) from SHAKE256(seed || k).
+#local func hqc_expand_seed(seed [*]uint8, out48 [*]uint8) void { hqc_shake_dom(out48, 48, seed, 32, hqc_k) }
+// KeyGen from the 32-byte seed. The decapsulation key is the seed itself.
+func stp_hqc128_keygen(seed [*]uint8, ek [*]uint8) void {
+    var sp [48]uint8; var i [64]uint8
+    var y Stp_Hqc_Vec; var x Stp_Hqc_Vec; var h Stp_Hqc_Vec; var s Stp_Hqc_Vec
+    defer { stp_crypto_zero[[48]uint8](*sp); stp_crypto_zero[[64]uint8](*i); stp_crypto_zero[Stp_Hqc_Vec](*y); stp_crypto_zero[Stp_Hqc_Vec](*x) }
+    hqc_expand_seed(seed, sp.data)
+    hqc_hash_i(sp.data, i.data)
+    var k Stp_Keccak
+    hqc_seedexp(*k, i.data, 32)
+    hqc_sample_rej(*k, *y, hqc_w); hqc_sample_rej(*k, *x, hqc_w)
+    stp_keccak_wipe(*k)
+    hqc_seedexp(*k, i.data + 32, 32); hqc_sample_vect(*k, *h)
+    hqc_vect_mul(*s, *y, *h)
+    for var j uint64 = 0; j < hqc_words { s.w[j] ^= x.w[j]; j += 1 }
+    for var j uint64 = 0; j < 32 { ek[j] = i[32 + j]; j += 1 }
+    hqc_store(*s, ek + 32, hqc_nbytes)
+}
+// Encaps with explicit m (16) and salt (16): ct (4433) and ss (32).
+func stp_hqc128_encaps(ek [*]uint8, m [*]uint8, salt [*]uint8, ct [*]uint8, ss [*]uint8) void {
+    var h [32]uint8; var g [64]uint8
+    defer { stp_crypto_zero[[64]uint8](*g) }
+    hqc_hash_h(ek, h.data)
+    hqc_hash_g(h.data, m, salt, g.data)
+    hqc_pke_encrypt(ek, m, g.data + 32, ct)
+    for var i uint64 = 0; i < 16 { ct[hqc_cpke + i] = salt[i]; i += 1 }
+    for var i uint64 = 0; i < 32 { ss[i] = g[i]; i += 1 }
+}
+// Decaps from the 32-byte seed. ek may be the cached encapsulation key of this seed, or
+// null to recompute it.
+func stp_hqc128_decaps(seed [*]uint8, ek_cached [*]uint8, ct [*]uint8, ss [*]uint8) void {
+    var sp [48]uint8; var i [64]uint8; var ekbuf [2241]uint8; var h [32]uint8; var g [64]uint8
+    var m [16]uint8; var krej [32]uint8; var c2 [4417]uint8
+    defer {
+        stp_crypto_zero[[48]uint8](*sp); stp_crypto_zero[[64]uint8](*i); stp_crypto_zero[[64]uint8](*g)
+        stp_crypto_zero[[16]uint8](*m); stp_crypto_zero[[32]uint8](*krej); stp_crypto_zero[[4417]uint8](*c2)
+    }
+    var ek = ek_cached
+    if ek == null { stp_hqc128_keygen(seed, ekbuf.data); ek = ekbuf.data }
+    hqc_expand_seed(seed, sp.data)
+    hqc_hash_i(sp.data, i.data)
+    hqc_pke_decrypt(i.data, ct, m.data)
+    hqc_hash_h(ek, h.data)
+    hqc_hash_g(h.data, m.data, ct + hqc_cpke, g.data)
+    hqc_pke_encrypt(ek, m.data, g.data + 32, c2.data)
+    var k Stp_Keccak; var d = [1]uint8{3}
+    stp_sha3_256_init(*k); stp_keccak_absorb(*k, h.data, 32); stp_keccak_absorb(*k, sp.data + 32, 16)
+    stp_keccak_absorb(*k, ct, STP_HQC128_CT_LEN); stp_keccak_absorb(*k, d.data, 1); stp_sha3_final(*k, krej.data, 32)
+    var diff uint32 = 0
+    for var j uint64 = 0; j < hqc_cpke { diff |= (ct[j] ^ c2[j]).(uint32); j += 1 }
+    var mask = ((((diff | (0 - diff)) >> 31) & 1) - 1).(uint8)
+    for var j uint64 = 0; j < 32 { ss[j] = (g[j] & mask) | (krej[j] & ~mask); j += 1 }
+}

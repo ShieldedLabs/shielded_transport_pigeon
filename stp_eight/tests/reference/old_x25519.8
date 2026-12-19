@@ -1,0 +1,106 @@
+using #import _ "../../stp/crypto/wipe"
+// Pure Eight X25519, independently implemented from RFC 7748 section 5.
+// No secret-indexed tables or secret-dependent ladder branches. Radix 2^15,
+// 17 unsigned uint64 limbs, bounded products (<2^40 after folding). No wide integer
+// or signed-shift assumptions. Scalars clamped, peer high bit ignored, noncanonical
+// peer u reduced mod p as RFC 7748 requires. All-zero shared secret is rejected.
+// Caller supplies readable 32-byte secret/public and writable 32-byte output.
+// These fixed-size APIs cannot validate memory extents; transport checks length.
+// Aliasing output with either input is supported. All ladder scratch is wiped.
+#local func old_xf_norm(a [*]uint64) void {
+ for var pass uint64 = 0; pass < 3 {
+  var carry uint64 = 0;
+  for var i uint64 = 0; i < 17 { var v uint64 = a[i] + carry; a[i] = v & 32767; carry = v >> 15; i += 1; }
+  a[0] += carry * 19; pass += 1;
+ }
+ var _t [17]uint64; var t = _t.data; defer { stp_crypto_zero[[17]uint64](*_t) }
+ var borrow uint64 = 0;
+ for var i uint64 = 0; i < 17 {
+  var limb uint64 = 32767; if i == 0 { limb = 32749; }
+  var v uint64 = a[i] - limb - borrow; borrow = v >> 63; t[i] = v & 32767; i += 1;
+ }
+ var mask uint64 = borrow - 1;
+ for var i uint64 = 0; i < 17 { a[i] = (a[i] & (mask ^ 0xffffffffffffffff)) | (t[i] & mask); t[i] = 0; i += 1; }
+}
+#local func old_xf_add(out [*]uint64, a [*]uint64, b [*]uint64) void {
+ for var i uint64 = 0; i < 17 { out[i] = a[i] + b[i]; i += 1; } old_xf_norm(out);
+}
+#local func old_xf_sub(out [*]uint64, a [*]uint64, b [*]uint64) void {
+ for var i uint64 = 0; i < 17 {
+  var twice uint64 = 65534; if i == 0 { twice = 65498; }
+  out[i] = a[i] + twice - b[i]; i += 1;
+ } old_xf_norm(out);
+}
+#local func old_xf_mul(out [*]uint64, a [*]uint64, b [*]uint64) void {
+ var _t [33]uint64; var t = _t.data; defer { stp_crypto_zero[[33]uint64](*_t) }
+ for var i uint64 = 0; i < 33 { t[i] = 0; i += 1; }
+ for var i uint64 = 0; i < 17 {
+  for var j uint64 = 0; j < 17 { t[i+j] += a[i] * b[j]; j += 1; }
+  i += 1;
+ }
+ for var i uint64 = 17; i < 33 { t[i-17] += 19 * t[i]; i += 1; }
+ for var i uint64 = 0; i < 17 { out[i] = t[i]; i += 1; } old_xf_norm(out);
+ for var i uint64 = 0; i < 33 { t[i] = 0; i += 1; }
+}
+#local func old_xf_small(out [*]uint64, a [*]uint64) void {
+ for var i uint64 = 0; i < 17 { out[i] = a[i] * 121665; i += 1; } old_xf_norm(out);
+}
+#local func old_xf_swap(a [*]uint64, b [*]uint64, bit uint64) void {
+ var mask uint64 = 0-bit;
+ for var i uint64 = 0; i < 17 { var t uint64 = mask & (a[i] ^ b[i]); a[i] = a[i] ^ t; b[i] = b[i] ^ t; i += 1; }
+}
+#local type Old_XScratch struct {
+ x1 [17]uint64; x2 [17]uint64; z2 [17]uint64; x3 [17]uint64; z3 [17]uint64;
+ a [17]uint64; aa [17]uint64; b [17]uint64; bb [17]uint64; e [17]uint64;
+ c [17]uint64; d [17]uint64; da [17]uint64; cb [17]uint64; t [17]uint64; inv [17]uint64;
+ scalar [32]uint8;
+}
+func old_x25519(secret32 [*]uint8, public32 [*]uint8, out32 [*]uint8) bool {
+ var _s Old_XScratch; var s = *_s; defer { stp_crypto_zero[Old_XScratch](*_s) }
+ var limbs [*]uint64 = (s).([*]uint64);
+ for var i uint64 = 0; i < 272 { limbs[i] = 0; i += 1; }
+ for var i uint64 = 0; i < 32 { s.scalar[i] = (secret32+i).*; i += 1; }
+ s.scalar[0] = s.scalar[0] & 248; s.scalar[31] = (s.scalar[31] & 127) | 64;
+ for var i uint64 = 0; i < 255 {
+  var bit uint64 = (((public32+(i/8)).*).(uint64) >> (i & 7)) & 1;
+  s.x1[i/15] = s.x1[i/15] | (bit << (i-(i/15)*15)); i += 1;
+ }
+ old_xf_norm(s.x1.data);
+ for var i uint64 = 0; i < 17 { s.x3[i] = s.x1[i]; i += 1; }
+ s.x2[0] = 1; s.z3[0] = 1;
+ var swap uint64 = 0;
+ for var pos uint64 = 255; pos > 0 {
+  pos -= 1;
+  var bit uint64 = ((s.scalar[pos/8]).(uint64) >> (pos & 7)) & 1;
+  swap = swap ^ bit; old_xf_swap(s.x2.data,s.x3.data,swap); old_xf_swap(s.z2.data,s.z3.data,swap); swap = bit;
+  old_xf_add(s.a.data,s.x2.data,s.z2.data); old_xf_mul(s.aa.data,s.a.data,s.a.data);
+  old_xf_sub(s.b.data,s.x2.data,s.z2.data); old_xf_mul(s.bb.data,s.b.data,s.b.data); old_xf_sub(s.e.data,s.aa.data,s.bb.data);
+  old_xf_add(s.c.data,s.x3.data,s.z3.data); old_xf_sub(s.d.data,s.x3.data,s.z3.data);
+  old_xf_mul(s.da.data,s.d.data,s.a.data); old_xf_mul(s.cb.data,s.c.data,s.b.data);
+  old_xf_add(s.t.data,s.da.data,s.cb.data); old_xf_mul(s.x3.data,s.t.data,s.t.data);
+  old_xf_sub(s.t.data,s.da.data,s.cb.data); old_xf_mul(s.z3.data,s.t.data,s.t.data); old_xf_mul(s.z3.data,s.z3.data,s.x1.data);
+  old_xf_mul(s.x2.data,s.aa.data,s.bb.data); old_xf_small(s.t.data,s.e.data); old_xf_add(s.t.data,s.aa.data,s.t.data); old_xf_mul(s.z2.data,s.e.data,s.t.data);
+ }
+ old_xf_swap(s.x2.data,s.x3.data,swap); old_xf_swap(s.z2.data,s.z3.data,swap);
+ s.inv[0] = 1;
+ // Fermat inverse z^(p-2): exponent bits 254..0, except bits 4 and 2.
+ for var pos uint64 = 255; pos > 0 {
+  pos -= 1; old_xf_mul(s.inv.data,s.inv.data,s.inv.data);
+  if pos != 4 && pos != 2 { old_xf_mul(s.inv.data,s.inv.data,s.z2.data); }
+ }
+ old_xf_mul(s.x2.data,s.x2.data,s.inv.data);
+ for var i uint64 = 0; i < 32 { (out32+i).* = 0; i += 1; }
+ for var i uint64 = 0; i < 255 {
+  var bit uint64 = (s.x2[i/15] >> (i-(i/15)*15)) & 1;
+  (out32+(i/8)).* = (out32+(i/8)).* | ((bit << (i & 7))).(uint8); i += 1;
+ }
+ var nonzero uint64 = 0;
+ for var i uint64 = 0; i < 32 { nonzero = nonzero | ((out32+i).*).(uint64); s.scalar[i] = 0; i += 1; }
+ for var i uint64 = 0; i < 272 { limbs[i] = 0; i += 1; }
+ return nonzero != 0;
+}
+func old_x25519_public(secret32 [*]uint8, out32 [*]uint8) void {
+ var _base [32]uint8; var base = _base.data; defer { stp_crypto_zero[[32]uint8](*_base) }
+ for var i uint64 = 0; i < 32 { base[i] = 0; i += 1; } base[0] = 9;
+ old_x25519(secret32,base,out32);
+}

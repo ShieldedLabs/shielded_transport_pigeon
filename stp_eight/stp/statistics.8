@@ -1,0 +1,376 @@
+// Portable public telemetry, Shielded Labs STP fc4d161c (MIT).
+// Field names/types follow default-feature ConnectionStats, stp.rs 5582-5801.
+// Research-only feature fields are deliberately not part of this profile.
+// This is a snapshot schema, not a substitute for instrumenting its producers.
+using #import _ "wire"
+#local using #import _ "fec/math"
+
+type Stp_Slipstream_Info struct {
+   heads_evaluated uint64
+   heads_eligible uint64
+   ineligible_short uint64
+   ineligible_long uint64
+   ineligible_other uint64
+   follower_starts_tiny_whole_or_packed uint64
+   follower_starts_ordinary_fec uint64
+   follower_starts_segmented_giant uint64
+   head_packets_alternated uint64
+   follower_packets uint64
+   head_promotions uint64
+   max_concurrent_started_messages uint64
+   recursive_windows uint64
+   rtt_ns_min uint64
+   rtt_ns_max uint64
+   fair_share_pps_min float64
+   fair_share_pps_max float64
+}
+type Stp_Event_Repair_Info struct {
+   accepted_early uint64
+   accepted_timeout uint64
+   accepted_ce uint64
+   accepted_dropped uint64
+   skip_closed uint64
+   skip_latched uint64
+   skip_unexposed uint64
+   roots_granted uint64
+   slots_granted uint64
+   slots_unqualified uint64
+   grant_symbols uint64
+   planned uint64
+   emitted uint64
+   repairs_emitted uint64
+   missing_anchor uint64
+   marks_abandoned uint64
+   ids_overflow uint64
+   ready_added uint64
+   counter_overflow uint64
+}
+type Stp_Budget_Base_Info struct {
+   roots uint64
+   source_symbols uint64
+   repair_limit uint64
+   demand_repairs uint64
+   planned_repairs uint64
+   sources_emitted uint64
+   repairs_emitted uint64
+   cap_limited_roots uint64
+   cap_limited_slots uint64
+   cap_shortfall uint64
+   known_loss_shortfall uint64
+   invalid_anchor_fallbacks uint64
+   counter_overflow uint64
+}
+type Stp_Connection_Stats struct {
+   slipstream Stp_Slipstream_Info
+   category_bonus_messages uint64
+   category_bonus_repairs uint64
+   event_repair Stp_Event_Repair_Info
+   budget_base Stp_Budget_Base_Info
+   rand_bg_packets uint64
+   rand_bg_lost uint64
+   rand_p_ppm uint64
+   rand_p_base_ppm uint64
+   dup_datagrams uint64
+   dup_bytes uint64
+   dup_messages uint64
+   dup_fallbacks uint64
+   rtt_us uint64
+   cc_rate_upps uint64
+   cc_app_limited_entries uint64
+   // Finite owner samples; curve_paused is the union, never the sum.
+   cc_app_limited uint64
+   cc_local_service_limited uint64
+   cc_local_service_reason uint64
+   cc_app_limited_ns uint64
+   cc_local_service_excluded_ns uint64
+   cc_curve_paused_ns uint64
+   cc_local_service_entries uint64
+   cc_local_service_work uint64
+   cc_local_service_deadline uint64
+   cc_local_service_late uint64
+   cc_local_service_encoder uint64
+   cc_local_service_max_work uint64
+   cc_local_service_observed_ns uint64
+   cc_pause_observed_ns uint64
+   udp_payload_tu uint64
+   pacing_batches uint64
+   pacing_packets uint64
+   pacing_max_burst uint64
+   pacing_burst_hist [7]uint64
+   pacing_error_samples uint64
+   pacing_error_abs_sum_ns uint64
+   pacing_error_max_ns uint64
+   pacing_history_records uint64
+   network_cpu_user_us uint64
+   network_cpu_sys_us uint64
+   pacing_commanded_packets uint64
+   packets_sent uint64
+   bytes_sent uint64
+   ack_packets_sent uint64
+   ack_bytes_sent uint64
+   ack_app_overload_ce_sent uint64
+   // Rust 5: sent totals count attempts; local OS send errors are drops (packet and
+   // nonce consumed). last_local_send_error is the positive errno, 0 = short send.
+   local_send_drops uint64
+   local_send_drop_bytes uint64
+   last_local_send_error uint64
+   have_last_local_send_error uint64
+   ack_packets_received uint64
+   ack_delay_us_max uint32
+   rtt_samples uint64
+   packets_lost uint64
+   fec_loss_estimate float64
+   fec_last_loss_sample float64
+   spurious_losses uint64
+   tu_probes_lost uint64
+   seq_numbers_used uint64
+   rx_packets uint64
+   rx_seq_span uint64
+   rx_lost uint64
+   rx_reordered uint64
+   rx_late_beyond_window uint64
+   rx_duplicates uint64
+   rx_burst_hist [7]uint64
+   rx_bursts uint64
+   rx_messages_completed uint64
+   rx_app_overload_ce_marks uint64
+   rx_partial_evicted uint64
+   rx_partial_evicted_bytes uint64
+   rx_insert_failures uint64
+   rx_stale_fragments uint64
+   rx_stale_identity_frames uint64
+   fec_decode_last_tail_ns uint64
+   fec_decode_max_tail_ns uint64
+   fec_ingress_dropped_blocks uint64
+   fec_decode_admission_refusals uint64
+   fec_decode_timeouts uint64
+   fec_decode_preemptions uint64
+   fec_worker_limit_events uint64
+   fec_decode_peak_workers uint64
+   rx_plain_admission_refusals uint64
+   // STP 5.0.0 congestion control. cc_min_rtt_ns: recent minimum RTT the delay
+   // bound is taken from (0 before a sample); cc_compete: COMPETE (Cubic window)
+   // instead of SOLO (delay bound); cc_loss_events_undone: loss events undone
+   // because every packet judged lost was acknowledged after all.
+   cc_min_rtt_ns uint64
+   cc_compete uint64
+   cc_drain_probes uint64
+   cc_regime_switches uint64
+   cc_loss_events_undone uint64
+   // Data waiting and held by the pump-wide outgoing cap (out_total); time the
+   // curve was paused by it. Received packets reported as CE for a receive cap.
+   cc_out_total_limited uint64
+   cc_out_total_paused_ns uint64
+   rx_rate_cap_ce_marks uint64
+   // Rust v8 ConnectionStats: maintenance bytes exempted after the byte-debt cap;
+   // startup's first usable RTT and delivered-work clock (0 before the seed);
+   // packets acknowledged; cumulative OR of local-service reasons (WORK=1,
+   // LATE=4, as Rust; the detail bits stay in their own counters).
+   // Rust's cc_local_service_episodes/paused_ns/late_entries/work_entries are
+   // cc_local_service_entries/excluded_ns/late/work above.
+   network_maintenance_exempt_bytes uint64
+   startup_rtt_ns uint64
+   startup_active_time_ns uint64
+   packets_acked uint64
+   cc_local_service_reasons uint64
+}
+
+func stp_connection_stats_clear(s *Stp_Connection_Stats) void { stp_zero[Stp_Connection_Stats](s) }
+
+// Merge checked counters exactly: saturation sets the sticky overflow marker.
+#local func stp_stats_checked_add(a *uint64, b uint64, overflow *uint64) void {
+   if a.* > 0xffffffffffffffff - b {
+      a.* = 0xffffffffffffffff
+      overflow.* = 1
+   } else {
+      a.* += b
+   }
+}
+
+func stp_event_repair_info_merge(s *Stp_Event_Repair_Info, o *Stp_Event_Repair_Info) void {
+   s.counter_overflow = stp_math_max(s.counter_overflow, o.counter_overflow)
+   stp_stats_checked_add(*s.accepted_early, o.accepted_early, *s.counter_overflow)
+   stp_stats_checked_add(*s.accepted_timeout, o.accepted_timeout, *s.counter_overflow)
+   stp_stats_checked_add(*s.accepted_ce, o.accepted_ce, *s.counter_overflow)
+   stp_stats_checked_add(*s.accepted_dropped, o.accepted_dropped, *s.counter_overflow)
+   stp_stats_checked_add(*s.skip_closed, o.skip_closed, *s.counter_overflow)
+   stp_stats_checked_add(*s.skip_latched, o.skip_latched, *s.counter_overflow)
+   stp_stats_checked_add(*s.skip_unexposed, o.skip_unexposed, *s.counter_overflow)
+   stp_stats_checked_add(*s.roots_granted, o.roots_granted, *s.counter_overflow)
+   stp_stats_checked_add(*s.slots_granted, o.slots_granted, *s.counter_overflow)
+   stp_stats_checked_add(*s.slots_unqualified, o.slots_unqualified, *s.counter_overflow)
+   stp_stats_checked_add(*s.grant_symbols, o.grant_symbols, *s.counter_overflow)
+   stp_stats_checked_add(*s.planned, o.planned, *s.counter_overflow)
+   stp_stats_checked_add(*s.emitted, o.emitted, *s.counter_overflow)
+   stp_stats_checked_add(*s.marks_abandoned, o.marks_abandoned, *s.counter_overflow)
+   stp_stats_checked_add(*s.ids_overflow, o.ids_overflow, *s.counter_overflow)
+   stp_stats_checked_add(*s.ready_added, o.ready_added, *s.counter_overflow)
+   stp_stats_checked_add(*s.repairs_emitted, o.repairs_emitted, *s.counter_overflow)
+   stp_stats_checked_add(*s.missing_anchor, o.missing_anchor, *s.counter_overflow)
+}
+func stp_budget_base_info_merge(s *Stp_Budget_Base_Info, o *Stp_Budget_Base_Info) void {
+   s.counter_overflow = stp_math_max(s.counter_overflow, o.counter_overflow)
+   stp_stats_checked_add(*s.roots, o.roots, *s.counter_overflow)
+   stp_stats_checked_add(*s.source_symbols, o.source_symbols, *s.counter_overflow)
+   stp_stats_checked_add(*s.repair_limit, o.repair_limit, *s.counter_overflow)
+   stp_stats_checked_add(*s.demand_repairs, o.demand_repairs, *s.counter_overflow)
+   stp_stats_checked_add(*s.planned_repairs, o.planned_repairs, *s.counter_overflow)
+   stp_stats_checked_add(*s.sources_emitted, o.sources_emitted, *s.counter_overflow)
+   stp_stats_checked_add(*s.repairs_emitted, o.repairs_emitted, *s.counter_overflow)
+   stp_stats_checked_add(*s.cap_limited_roots, o.cap_limited_roots, *s.counter_overflow)
+   stp_stats_checked_add(*s.cap_limited_slots, o.cap_limited_slots, *s.counter_overflow)
+   stp_stats_checked_add(*s.cap_shortfall, o.cap_shortfall, *s.counter_overflow)
+   stp_stats_checked_add(*s.known_loss_shortfall, o.known_loss_shortfall, *s.counter_overflow)
+   stp_stats_checked_add(*s.invalid_anchor_fallbacks, o.invalid_anchor_fallbacks, *s.counter_overflow)
+}
+
+func stp_slipstream_info_merge(s *Stp_Slipstream_Info, o *Stp_Slipstream_Info) void {
+   s.heads_evaluated += o.heads_evaluated
+   s.heads_eligible += o.heads_eligible
+   s.ineligible_short += o.ineligible_short
+   s.ineligible_long += o.ineligible_long
+   s.ineligible_other += o.ineligible_other
+   s.follower_starts_tiny_whole_or_packed += o.follower_starts_tiny_whole_or_packed
+   s.follower_starts_ordinary_fec += o.follower_starts_ordinary_fec
+   s.follower_starts_segmented_giant += o.follower_starts_segmented_giant
+   s.head_packets_alternated += o.head_packets_alternated
+   s.follower_packets += o.follower_packets
+   s.head_promotions += o.head_promotions
+   s.recursive_windows += o.recursive_windows
+   s.max_concurrent_started_messages = stp_math_max(s.max_concurrent_started_messages, o.max_concurrent_started_messages)
+   if o.heads_evaluated > 0 {
+      if s.heads_evaluated == o.heads_evaluated {
+         s.rtt_ns_min = o.rtt_ns_min
+         s.fair_share_pps_min = o.fair_share_pps_min
+      } else {
+         s.rtt_ns_min = stp_math_min(s.rtt_ns_min, o.rtt_ns_min)
+         s.fair_share_pps_min = stp_math_fmin(s.fair_share_pps_min, o.fair_share_pps_min)
+      }
+      s.rtt_ns_max = stp_math_max(s.rtt_ns_max, o.rtt_ns_max)
+      s.fair_share_pps_max = stp_math_fmax(s.fair_share_pps_max, o.fair_share_pps_max)
+   }
+}
+
+const STP_RX_REORDER_WINDOW uint64 = 1024
+
+type Stp_Rx_Seq_Tracker struct {
+   base uint64
+   highest_plus1 uint64
+   bits [16]uint64
+   run uint64
+}
+
+func stp_rx_seq_tracker_init(t *Stp_Rx_Seq_Tracker) void { stp_zero[Stp_Rx_Seq_Tracker](t) }
+
+func stp_stats_burst_class(run uint64) uint64 {
+   if run <= 1 { return 0 }
+   if run <= 2 { return 1 }
+   if run <= 4 { return 2 }
+   if run <= 8 { return 3 }
+   if run <= 16 { return 4 }
+   if run <= 64 { return 5 }
+   return 6
+}
+
+#local func stp_rx_seq_close_run(t *Stp_Rx_Seq_Tracker, s *Stp_Connection_Stats) void {
+   if t.run != 0 {
+      s.rx_burst_hist[stp_stats_burst_class(t.run)] += 1
+      s.rx_bursts += 1
+      t.run = 0
+   }
+}
+
+#local func stp_rx_seq_finalize_to(t *Stp_Rx_Seq_Tracker, new_base uint64, s *Stp_Connection_Stats) void {
+   var end = stp_math_min(new_base, t.base + 1024)
+   for t.base < end {
+      var i = t.base & 1023
+      var mask = 1.(uint64) << (i & 63)
+      var got = t.bits[i / 64] & mask
+      t.bits[i / 64] &= 0xffffffffffffffff ^ mask
+      if got != 0 {
+         stp_rx_seq_close_run(t, s)
+      } else {
+         t.run += 1
+      }
+      t.base += 1
+   }
+   if new_base > t.base {
+      t.run += new_base - t.base
+      t.base = new_base
+   }
+}
+
+// Only call after authenticated replay admission, for data-space nonces, before
+// payload validation (Rust 8490). Old packets beyond 1024 count even if repeats.
+func stp_rx_seq_tracker_packet(t *Stp_Rx_Seq_Tracker, seq uint64, s *Stp_Connection_Stats) void {
+   if seq < t.base {
+      s.rx_packets += 1
+      s.rx_reordered += 1
+      s.rx_late_beyond_window += 1
+   } else {
+      if seq >= t.base + 1024 { stp_rx_seq_finalize_to(t, seq + 1 - 1024, s) }
+      var i = seq & 1023
+      var mask = 1.(uint64) << (i & 63)
+      if (t.bits[i / 64] & mask) != 0 {
+         s.rx_duplicates += 1
+         return
+      }
+      t.bits[i / 64] |= mask
+      s.rx_packets += 1
+      if seq < t.highest_plus1 { s.rx_reordered += 1 }
+   }
+   t.highest_plus1 = stp_math_max(t.highest_plus1, seq + 1)
+   s.rx_seq_span = t.highest_plus1
+   s.rx_lost = stp_math_sub(t.highest_plus1, s.rx_packets)
+}
+
+// Adds pending burst evidence to a snapshot COPY; never apply to live counters.
+func stp_rx_seq_tracker_provisional(t *Stp_Rx_Seq_Tracker, snapshot *Stp_Connection_Stats) void {
+   var cursor = t.base
+   var run = t.run
+   for cursor < t.highest_plus1 {
+      var i = cursor & 1023
+      var got = t.bits[i / 64] & (1.(uint64) << (i & 63))
+      if got != 0 {
+         if run != 0 {
+            snapshot.rx_burst_hist[stp_stats_burst_class(run)] += 1
+            snapshot.rx_bursts += 1
+            run = 0
+         }
+      } else {
+         run += 1
+      }
+      cursor += 1
+   }
+   if run != 0 {
+      snapshot.rx_burst_hist[stp_stats_burst_class(run)] += 1
+      snapshot.rx_bursts += 1
+   }
+}
+
+// Call once per scheduler grant, not per prepared/retried datagram. Burst is the
+// change in data-space send sequence (including MTU probes), Rust 10367.
+func stp_stats_pacing_command(s *Stp_Connection_Stats, grant uint64) void { s.pacing_commanded_packets += grant }
+
+func stp_stats_pacing_batch(s *Stp_Connection_Stats, burst uint64) void {
+   if burst != 0 {
+      s.pacing_batches += 1
+      s.pacing_packets += burst
+      s.pacing_max_burst = stp_math_max(s.pacing_max_burst, burst)
+      s.pacing_burst_hist[stp_stats_burst_class(burst)] += 1
+   }
+}
+
+// Accepted/tolerated native sends ONLY. MTU probes do not use data_sent:
+// Rust 11163 returns before packets_sent/bytes_sent, but after consuming sequence.
+func stp_stats_ack_sent(s *Stp_Connection_Stats, bytes uint64) void {
+   s.ack_packets_sent += 1
+   s.ack_bytes_sent += bytes
+}
+
+func stp_stats_data_sent(s *Stp_Connection_Stats, bytes uint64) void {
+   s.packets_sent += 1
+   s.bytes_sent += bytes
+}
+// Pinned pacing_error_{samples,abs_sum_ns,max_ns}/pacing_history_records have no
+// producer anywhere in stp.rs. Keeping them default-zero is exact, not estimated.

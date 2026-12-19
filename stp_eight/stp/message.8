@@ -1,0 +1,120 @@
+// Ported from message.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "endpoint"
+using #import _ "memory"
+using #import _ "wire"
+type Stp_Message struct {
+    data [*]uint8
+    len uint64
+    memory *Stp_Memory
+    generation uint64
+    endpoint *Stp_Endpoint
+    lease uint64
+    lease_generation uint64
+}
+
+func stp_message_alloc(memory *Stp_Memory, len uint64, out *Stp_Message) bool {
+    if (len > STP_MAX_MESSAGE_BYTES) {
+        return false
+    }
+    var data [*]uint8 = stp_memory_alloc(memory, len)
+    if (data == null) {
+        return false
+    }
+    var e *Stp_Memory_Extent = stp_memory_find(memory, data)
+    (e).state = (1).(uint64)
+    stp_zero[Stp_Message](out)
+    (out).data = data
+    (out).len = len
+    (out).memory = memory
+    (out).generation = (e).generation
+    return true
+}
+
+func stp_message_free(message *Stp_Message) bool {
+    if ((message).memory == null) {
+        return false
+    }
+    var e *Stp_Memory_Extent = stp_memory_find((message).memory, (message).data)
+    if ((e == null) || ((e).generation != (message).generation)) {
+        return false
+    }
+    if ((message).endpoint != null) {
+        if ((e).state != 3) {
+            return false
+        }
+        var _local_1 [1]Stp_Endpoint_Event
+        var event *Stp_Endpoint_Event = ((_local_1).data).(*Stp_Endpoint_Event)
+        stp_zero[Stp_Endpoint_Event](event)
+        (event).kind = (2).(uint64)
+        (event).data = (message).data
+        (event).lease = (message).lease
+        (event).generation = (message).lease_generation
+        if (stp_endpoint_release((message).endpoint, event) == false) {
+            return false
+        }
+    } else {
+        if (((e).state != 1) || (stp_memory_free((message).memory, (message).data) == false)) {
+            return false
+        }
+    }
+    stp_zero[Stp_Message](message)
+    return true
+}
+
+// handshake_hash: the 64-byte hash of the association the send is for (the
+// Connected/Message event's); see Stp_Endpoint_Send.
+func stp_message_send(endpoint *Stp_Endpoint, message *Stp_Message, peer *Stp_Endpoint_Key, handshake_hash [*]uint8, queue uint64, dscp uint64, token uint64) bool {
+    if ((((endpoint).memory != ((message).memory).([*]uint8)) || ((message).memory == null)) || ((message).endpoint != null)) {
+        return false
+    }
+    var e *Stp_Memory_Extent = stp_memory_find((message).memory, (message).data)
+    if ((((e == null) || ((e).generation != (message).generation)) || ((e).state != 1)) || ((message).len > (e).backed)) {
+        return false
+    }
+    var _local_2 [1]Stp_Endpoint_Send
+    var send *Stp_Endpoint_Send = ((_local_2).data).(*Stp_Endpoint_Send)
+    stp_zero[Stp_Endpoint_Send](send)
+    (send).peer = (peer).*
+    (send).handshake_hash = handshake_hash
+    (send).queue = queue
+    (send).dscp = dscp
+    (send).token = token
+    (send).data = (message).data
+    (send).len = (message).len
+    if (stp_endpoint_try_send(endpoint, send) == false) {
+        return false
+    }
+    // Dropped with the port drop ring full: released at once, as Rust drops the
+    // payload inside try_send. The allocation is freed and the handle emptied.
+    if ((send).drop != 0) {
+        stp_memory_free((message).memory, (message).data)
+        stp_zero[Stp_Message](message)
+        return true
+    }
+    (e).state = (2).(uint64)
+    return true
+}
+
+func stp_message_receive(endpoint *Stp_Endpoint, event *Stp_Endpoint_Event, out *Stp_Message) bool {
+    if (stp_endpoint_try_recv(endpoint, event) == false) {
+        return false
+    }
+    stp_zero[Stp_Message](out)
+    if ((((event).kind == 2) || ((event).kind == 5)) && ((endpoint).memory != null)) {
+        var memory *Stp_Memory = ((endpoint).memory).(*Stp_Memory)
+        var e *Stp_Memory_Extent = stp_memory_find(memory, (event).data)
+        if (e != null) {
+            (out).data = (event).data
+            (out).len = (event).len
+            (out).memory = memory
+            (out).generation = (e).generation
+            if ((event).kind == 2) {
+                (out).endpoint = endpoint
+                (out).lease = (event).lease
+                (out).lease_generation = (event).generation
+            }
+        }
+    }
+    return true
+}
+

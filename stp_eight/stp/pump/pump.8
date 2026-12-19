@@ -1,0 +1,50 @@
+// Caller-driven owner shell; all protocol/framing/crypto remains in core callback.
+// No threads: the caller invokes run_until/run_for on its own thread.
+using #import _ "port"
+using #import _ "deadline"
+using #import _ "../platform/linux"
+
+const STP_PUMP_NO_WAKEUP uint64 = 0xffff_ffff_ffff_ffff
+type Stp_Pump struct {
+   port *Stp_Port; socket sint64; context [*]uint8
+   run func(context [*]uint8, deadline *Stp_Deadline) uint64
+   release func(context [*]uint8) void
+   wakeup_ns uint64; closed bool
+}
+// run(context,deadline) returns next absolute monotonic-raw wakeup or
+// NO_WAKEUP. It must observe stop, service at most 32 admissions per pass,
+// retain send FIFO head on backpressure and apply Deadline's owed-work contract.
+// release(context) destroys pending/core tokens; it must not destroy Port or fd.
+func stp_pump_init(p *Stp_Pump, port *Stp_Port, socket sint64, context [*]uint8, run func(context [*]uint8, deadline *Stp_Deadline) uint64, release func(context [*]uint8) void) void {
+   p.port = port; p.socket = socket; p.context = context
+   p.run = run; p.release = release; p.wakeup_ns = STP_PUMP_NO_WAKEUP; p.closed = false
+}
+func stp_pump_run_until(p *Stp_Pump, deadline_ns uint64) void {
+   if p.closed { return }
+   var now = stp_linux_now()
+   if now >= deadline_ns { return }
+   var d Stp_Deadline
+   stp_deadline_begin(*d, deadline_ns, now)
+   p.wakeup_ns = p.run(p.context, *d)
+}
+func stp_pump_run_for(p *Stp_Pump, duration_ns uint64) void {
+   var now = stp_linux_now()
+   var deadline = now + duration_ns
+   if deadline < now { deadline = STP_PUMP_NO_WAKEUP }
+   stp_pump_run_until(p, deadline)
+}
+func stp_pump_next_wakeup(p *Stp_Pump) uint64 { return p.wakeup_ns }
+// Explicit nonblocking destructor. true: closed (idempotent), false: an admission
+// is still publishing, retry after it returns. Stop is published before the check.
+// Only after both owners end may caller destroy events/shared Port/wake storage.
+func stp_pump_close(p *Stp_Pump) bool {
+   if p.closed { return true }
+   stp_port_close(p.port)
+   if !stp_port_admissions_quiescent(p.port) { return false }
+   p.closed = true
+   if p.release != null { p.release(p.context) }
+   if p.socket >= 0 { stp_linux_close(p.socket); p.socket = -1 }
+   stp_port_exit(p.port)
+   p.wakeup_ns = STP_PUMP_NO_WAKEUP
+   return true
+}
