@@ -1,0 +1,582 @@
+// Pool window: packet conservation across the connections of one pump while several of them
+// send at once, so that they share an uplink queue like one connection instead of stacking.
+// Port of Shielded Labs STP pool_window.rs (V7-6, commit 60395f2, merged e8f9630) and the
+// PoolGate/GateHold send gate of congestion.rs (lines 1387-1521), MIT. Constants and
+// arithmetic match the reference; see PROTOCOL.md "Pool window".
+//
+// A connection is *active* while it has application data in flight or waiting (data_active). The
+// pump is *pooled* while two or more connections are active. With at most one active connection
+// the window does not exist (no budget, no gate): a lone connection sends exactly as without it.
+//
+// B = bytes in flight over the active connections beyond their own path pipes, plus held bytes:
+// connection i counts max(0, inflight_i - rate_i x base_i). A gated datagram may leave only while
+// B < W (gate budget = W - B, recomputed at every service pass, decremented as datagrams leave).
+// W = max(floor, w): w starts at INIT_PKTS full packets, grows while the window binds (slow start,
+// then about one packet per max(RTT, GROW_NS)), and a shared signal (queue q > Q, or loss share)
+// multiplies it by MD_PM/1000. Silence probes and held bytes as in pool_window.rs. ACK-only
+// datagrams are exempt from the window: never gated, delayed or thinned by it, and feedback
+// pages repeat as without it.
+//
+// Differences of representation only: the reference keeps per-connection state in maps keyed by
+// the connection id; here each connection owns its Stp_Pool_Conn and a view points at it. The
+// delivery estimate E keeps at most STP_POOL_EST_SLOTS slots (the reference's deque holds at most
+// about 21 in 10 s of 500 ms slots).
+using #import _ "fec/math"
+
+const STP_POOL_NONE uint64 = 0xffffffffffffffff
+const STP_POOL_MS = 1000000
+// Queue allowance Q: the queueing delay above which the pool cuts, and the floor's time span.
+const STP_POOL_Q_NS = 100000000
+// Floor of W: this many full packets per active connection.
+const STP_POOL_FLOOR_PKTS = 2
+// Multiplicative decrease of w on a shared signal, per mille.
+const STP_POOL_MD_PM = 700
+// First silence probe after this long without an ACK pump-wide (at least 2 x RTT).
+const STP_POOL_PROBE_NS = 1000000000
+// Hard age bound: a connection that heard no ACK for this long no longer counts in B.
+const STP_POOL_AGE_NS = 10000000000
+// Initial w, in full packets.
+const STP_POOL_INIT_PKTS = 32
+// Lower bound of the held-bytes decay time constant once ACKs flow.
+const STP_POOL_HELD_TAU_NS = 1000000000
+// Out of the pooled state this long: w returns to its initial value.
+const STP_POOL_RESET_NS = 1000000000
+// The loss signal needs at least this many lost per mille of the packets resolved.
+const STP_POOL_LOSS_PM = 10
+// Additive growth: about one full packet per max(RTT, this).
+const STP_POOL_GROW_NS = 100000000
+// The pool total from which a gated connection's FEC and risk planning hint is divided.
+const STP_POOL_PLAN_TOTAL = 10000000
+// A recovery probe of a gated connection is deferred at most this long past its due time.
+const STP_POOL_PROBE_DEFER_NS = 250000000
+const STP_POOL_EST_SLOTS = 64
+// One full packet on the wire: stp_cc_network_charge(1500).
+const STP_POOL_FULL = 1548
+
+// 128-bit intermediate (the reference's u128 arithmetic).
+type Stp_Pool_U128 struct { hi uint64; lo uint64 }
+
+func stp_pool_u128_mul(a uint64, b uint64) Stp_Pool_U128 {
+    var a0 uint64 = a & 0xffffffff
+    var a1 uint64 = a >> 32
+    var b0 uint64 = b & 0xffffffff
+    var b1 uint64 = b >> 32
+    var p0 uint64 = a0 * b0
+    var p1 uint64 = a0 * b1
+    var p2 uint64 = a1 * b0
+    var mid uint64 = (p0 >> 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff)
+    var r Stp_Pool_U128
+    r.hi = a1 * b1 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    r.lo = (mid << 32) | (p0 & 0xffffffff)
+    return r
+}
+
+func stp_pool_u128_add(acc *Stp_Pool_U128, v Stp_Pool_U128) void {
+    var lo uint64 = acc.lo + v.lo
+    var carry uint64 = 0
+    if lo < acc.lo { carry = 1 }
+    acc.lo = lo
+    acc.hi = acc.hi + v.hi + carry
+}
+
+// (128-bit value) x m, low 128 bits.
+func stp_pool_u128_mul64(v Stp_Pool_U128, m uint64) Stp_Pool_U128 {
+    var r Stp_Pool_U128 = stp_pool_u128_mul(v.lo, m)
+    r.hi = r.hi + v.hi * m
+    return r
+}
+
+// Quotient truncated to 64 bits as the reference's `as u64` (d != 0).
+func stp_pool_u128_div(v Stp_Pool_U128, d uint64) uint64 {
+    assert(d != 0)
+    if v.hi == 0 { return v.lo / d }
+    var rem uint64 = 0
+    var q uint64 = 0
+    var i uint64 = 128
+    for i != 0 {
+        i -= 1
+        var bit uint64
+        if i >= 64 { bit = (v.hi >> (i - 64)) & 1 } else { bit = (v.lo >> i) & 1 }
+        var carry uint64 = rem >> 63
+        rem = (rem << 1) | bit
+        if carry != 0 || rem >= d {
+            rem -= d
+            if i < 64 { q |= (1).(uint64) << i }
+        }
+    }
+    return q
+}
+
+func stp_pool_mul_div(a uint64, b uint64, d uint64) uint64 {
+    return stp_pool_u128_div(stp_pool_u128_mul(a, b), d)
+}
+
+// Per-connection state of the window (the reference's Conn entry).
+type Stp_Pool_Conn struct {
+    present uint64
+    acked uint64
+    t uint64
+    rate_bps uint64
+    seen uint64
+    lost uint64
+    sent_b uint64
+    sent_p uint64
+    avg uint64
+    acked_p uint64
+}
+
+// One connection, as seen at the start of a service pass.
+type Stp_Pool_View struct {
+    key uint64
+    active bool
+    base_ns uint64
+    srtt_ns uint64
+    acked_bytes uint64
+    lost uint64
+    last_ack_ns uint64
+    sent_bytes uint64
+    sent_pkts uint64
+    inflight_pkts uint64
+    acked_pkts uint64
+    conn *Stp_Pool_Conn
+    // The next view of this pass (views form a list; null ends it).
+    next *Stp_Pool_View
+}
+
+type Stp_Pool_Timers struct { hold uint64; silent uint64; silence_end uint64; near uint64; probe uint64 }
+
+func stp_pool_timers(r_min uint64, r_max uint64) Stp_Pool_Timers {
+    var t Stp_Pool_Timers
+    t.hold = stp_math_max(100 * STP_POOL_MS, r_min * 5 / 4)
+    t.silent = stp_math_max(200 * STP_POOL_MS, r_min * 3 / 2)
+    t.silence_end = stp_math_max(500 * STP_POOL_MS, r_min * 2)
+    t.near = stp_math_max(1000 * STP_POOL_MS, r_max * 2)
+    t.probe = stp_math_max(STP_POOL_PROBE_NS, r_min * 2)
+    return t
+}
+
+type Stp_Pool_Window struct {
+    full uint64
+    w uint64
+    slow_start bool
+    slot_t uint64
+    slot_bytes uint64
+    est_t [STP_POOL_EST_SLOTS]uint64
+    est_b [STP_POOL_EST_SLOTS]uint64
+    est_head uint64
+    est_len uint64
+    e_bps uint64
+    act_clock uint64
+    last_pass uint64
+    acked_prev uint64
+    last_ack uint64
+    silence_end uint64
+    silent bool
+    last_cut uint64
+    last_probe uint64
+    refusals_prev uint64
+    t0 uint64
+    held uint64
+    hold_start uint64
+    probe_k uint64
+    probe_w uint64
+    last_active uint64
+    was_pooled bool
+    unpooled_since uint64
+    lw_t uint64
+    lw_lost [2]uint64
+    lw_acked [2]uint64
+    r_min uint64
+    r_max uint64
+    // `now` of the previous pass: a connection's state survives only if it was seen then.
+    prev_pass uint64
+}
+
+// The pump-wide send gate (congestion.rs PoolGate).
+type Stp_Pool_Gate struct {
+    has_budget bool
+    budget sint64
+    refusals uint64
+    waiting_last uint64
+    waiting_now uint64
+}
+
+// Window, gate and the pump's pool bookkeeping (stp.rs pool_* pump variables).
+type Stp_Pool struct {
+    win Stp_Pool_Window
+    gate Stp_Pool_Gate
+    // Bytes acknowledged pump-wide (wire size), cumulative: the window's growth signal.
+    acked_bytes uint64
+    pooled bool
+    was_pooled bool
+    // Service-pass counter, and the slot/generation of the connection that took the gate's last packet.
+    pass uint64
+    has_gate_last bool
+    gate_last_slot uint64
+    gate_last_generation uint64
+    // Time and pump service call of the last pass (pass throttle).
+    pass_ns uint64
+    pass_call uint64
+}
+
+func stp_pool_window_init(w *Stp_Pool_Window, full uint64) void {
+    w.full = full
+    w.w = STP_POOL_INIT_PKTS * full
+    w.slow_start = true
+    w.slot_t = 0; w.slot_bytes = 0; w.est_head = 0; w.est_len = 0; w.e_bps = 0; w.act_clock = 0
+    w.last_pass = 0; w.acked_prev = 0; w.last_ack = 0; w.silence_end = 0
+    w.silent = false; w.last_cut = 0; w.last_probe = 0; w.refusals_prev = 0; w.t0 = 0
+    w.held = 0; w.hold_start = 0; w.probe_k = 0; w.probe_w = 0; w.last_active = 0
+    w.was_pooled = false; w.unpooled_since = 0; w.lw_t = 0
+    w.lw_lost[0] = 0; w.lw_lost[1] = 0; w.lw_acked[0] = 0; w.lw_acked[1] = 0
+    w.r_min = 0; w.r_max = 0; w.prev_pass = 0
+}
+
+func stp_pool_init(p *Stp_Pool, full uint64) void {
+    stp_pool_window_init(*p.win, full)
+    p.gate.has_budget = false; p.gate.budget = 0; p.gate.refusals = 0
+    p.gate.waiting_last = 0; p.gate.waiting_now = 0
+    p.acked_bytes = 0; p.pooled = false; p.was_pooled = false; p.pass = 1
+    p.has_gate_last = false; p.gate_last_slot = 0; p.gate_last_generation = 0
+    p.pass_ns = 0; p.pass_call = 0
+}
+
+func stp_pool_conn_init(c *Stp_Pool_Conn) void {
+    c.present = 0; c.acked = 0; c.t = 0; c.rate_bps = 0; c.seen = 0; c.lost = 0
+    c.sent_b = 0; c.sent_p = 0; c.avg = 0; c.acked_p = 0
+}
+
+#local func stp_pool_reset(w *Stp_Pool_Window) void {
+    w.w = STP_POOL_INIT_PKTS * w.full
+    w.slow_start = true
+    w.held = 0; w.hold_start = 0; w.silent = false
+    w.last_probe = 0; w.probe_k = 0; w.probe_w = 0; w.last_cut = 0
+}
+
+// While pooled and not silent: the floor (full packets/s) of every member's own rate; 0 = none.
+func stp_pool_floor_pps(w *Stp_Pool_Window) uint64 {
+    if !(w.last_active >= 2 && w.e_bps > 0 && !w.silent) { return 0 }
+    return stp_math_max(w.e_bps / w.last_active / stp_math_max(w.full, 1), 1)
+}
+
+// The pool's delivery rate E in full packets/s (0 = none): the survivor's rate at the dissolve.
+func stp_pool_handoff_pps(w *Stp_Pool_Window) uint64 {
+    if w.e_bps == 0 { return 0 }
+    return stp_math_max(w.e_bps / stp_math_max(w.full, 1), 1)
+}
+
+func stp_pool_loss_share_ok(lost uint64, acked uint64) bool {
+    return lost * 1000 >= STP_POOL_LOSS_PM * (lost + acked)
+}
+
+type stp_pool_pass_Result struct { some bool; budget sint64 }
+
+// A service pass starts at now. acked_total: bytes acknowledged pump-wide, cumulative; refusals:
+// the gate's cumulative refusals. Returns the budget W - B, or none (at most one active connection).
+func stp_pool_pass(w *Stp_Pool_Window, now uint64, views *Stp_Pool_View, acked_total uint64, refusals uint64) stp_pool_pass_Result {
+    if w.t0 == 0 {
+        w.t0 = now; w.last_pass = now; w.slot_t = now; w.last_ack = now; w.acked_prev = acked_total
+    }
+    var dt uint64 = stp_math_sub(now, w.last_pass)
+    w.last_pass = now
+    var acked uint64 = stp_math_sub(acked_total, w.acked_prev)
+    w.acked_prev = acked_total
+    // Packet counts are summed as per-connection deltas, so a connection that leaves
+    // the pass (the pump walks only its active lane) and returns does not replay its
+    // cumulative counters.
+    var acked_pkts_new uint64 = 0
+    var bound bool = refusals > w.refusals_prev
+    w.refusals_prev = refusals
+    var tm Stp_Pool_Timers = stp_pool_timers(w.r_min, w.r_max)
+    var r_min uint64 = STP_POOL_NONE
+    var r_max uint64 = 0
+    var active uint64 = 0
+    var rate_sum uint64 = 0
+    var inflight_any bool = false
+    var b uint64 = 0
+    var flight uint64 = 0
+    var dw uint64 = 0
+    var dsum Stp_Pool_U128
+    var qw uint64 = 0
+    var qsum Stp_Pool_U128
+    dsum.hi = 0; dsum.lo = 0; qsum.hi = 0; qsum.lo = 0
+    var new_lost uint64 = 0
+    var lost_bytes_new uint64 = 0
+    var acked_wire uint64 = 0
+    var any_rx uint64 = 0
+    var next_v *Stp_Pool_View = views
+    for next_v != null {
+        var v *Stp_Pool_View = next_v
+        next_v = v.next
+        any_rx = stp_math_max(any_rx, v.last_ack_ns)
+        var c *Stp_Pool_Conn = v.conn
+        // The reference keeps a connection's entry only while every pass sees it.
+        if c.present == 0 || c.seen != w.prev_pass {
+            stp_pool_conn_init(c)
+            c.present = 1; c.avg = w.full; c.lost = v.lost; c.sent_b = v.sent_bytes; c.sent_p = v.sent_pkts; c.acked_p = v.acked_pkts
+        }
+        c.seen = now
+        var dp uint64 = stp_math_sub(v.sent_pkts, c.sent_p)
+        if dp > 0 {
+            var mean uint64 = stp_math_sub(v.sent_bytes, c.sent_b) / dp
+            c.avg = (c.avg * 7 + mean) / 8
+        }
+        c.sent_p = v.sent_pkts
+        c.sent_b = v.sent_bytes
+        var unit uint64 = c.avg
+        var dack uint64 = stp_math_sub(v.acked_pkts, c.acked_p)
+        acked_wire += dack * unit
+        acked_pkts_new += dack
+        c.acked_p = v.acked_pkts
+        var dlost uint64 = stp_math_sub(v.lost, c.lost)
+        lost_bytes_new += dlost * unit
+        new_lost += dlost
+        c.lost = v.lost
+        var inflight uint64 = v.inflight_pkts * unit
+        if c.t == 0 {
+            c.t = now
+            c.acked = v.acked_bytes
+        } else if stp_math_sub(now, c.t) >= 10000000 {
+            var el uint64 = now - c.t
+            var d uint64 = stp_math_sub(v.acked_bytes, c.acked)
+            var inst uint64 = stp_pool_mul_div(d, 1000000000, el)
+            var a uint64 = stp_math_min(el, 1000000000)
+            var mix Stp_Pool_U128 = stp_pool_u128_mul(c.rate_bps, 1000000000 - a)
+            stp_pool_u128_add(*mix, stp_pool_u128_mul(inst, a))
+            c.rate_bps = stp_pool_u128_div(mix, 1000000000)
+            c.t = now
+            c.acked = v.acked_bytes
+        }
+        if v.inflight_pkts > 0 { inflight_any = true }
+        if !v.active { continue }
+        if v.inflight_pkts > 0 {
+            var r uint64 = v.base_ns
+            if v.srtt_ns > 0 { r = v.srtt_ns }
+            if r > 0 {
+                r_min = stp_math_min(r_min, r)
+                r_max = stp_math_max(r_max, r)
+            }
+        }
+        active += 1
+        rate_sum += c.rate_bps
+        var aged bool = inflight > 0 && stp_math_sub(now, v.last_ack_ns) > STP_POOL_AGE_NS
+        if !aged {
+            flight += inflight
+            var pipe uint64 = stp_pool_mul_div(c.rate_bps, v.base_ns, 1000000000)
+            b += stp_math_sub(inflight, pipe)
+        }
+        if v.base_ns > 0 {
+            var wgt uint64 = stp_math_max(c.rate_bps, 1)
+            dw += wgt
+            stp_pool_u128_add(*dsum, stp_pool_u128_mul(wgt, v.base_ns))
+            var fresh uint64 = stp_math_max(v.srtt_ns, 200000000)
+            if v.srtt_ns > 0 && stp_math_sub(now, v.last_ack_ns) < fresh {
+                qw += wgt
+                stp_pool_u128_add(*qsum, stp_pool_u128_mul(wgt, stp_math_sub(v.srtt_ns, v.base_ns)))
+            }
+        }
+    }
+    w.prev_pass = now
+    if r_max > 0 { w.r_min = r_min; w.r_max = r_max }
+    var d_ns uint64 = 0
+    if dw > 0 { d_ns = stp_pool_u128_div(dsum, dw) }
+    var q_mean uint64 = 0
+    if qw > 0 { q_mean = stp_pool_u128_div(qsum, qw) }
+
+    // Pooled-state edges.
+    if active >= 2 {
+        if !w.was_pooled { w.w = stp_math_max(w.w, b) }
+        w.was_pooled = true
+    } else {
+        if w.was_pooled {
+            w.was_pooled = false
+            w.unpooled_since = now
+        }
+        if w.unpooled_since != 0 && stp_math_sub(now, w.unpooled_since) >= STP_POOL_RESET_NS {
+            w.unpooled_since = 0
+            stp_pool_reset(w)
+        }
+    }
+
+    // Held bytes.
+    if acked == 0 && stp_math_sub(now, w.last_ack) >= tm.hold {
+        if w.held == 0 && lost_bytes_new > 0 { w.hold_start = now }
+        w.held += lost_bytes_new
+    } else if acked > 0 && w.held > 0 && w.last_probe > w.hold_start {
+        w.held = 0
+    } else if !w.silent || acked > 0 {
+        var tau uint64 = stp_math_max(d_ns + STP_POOL_Q_NS, STP_POOL_HELD_TAU_NS)
+        var decay uint64 = stp_pool_mul_div(w.held, stp_math_min(dt, tau), tau)
+        w.held = stp_math_sub(w.held, acked + stp_math_max(decay, 1))
+    }
+    if stp_math_sub(now, w.last_ack) > STP_POOL_AGE_NS { w.held = 0 }
+    if w.held > 0 && any_rx > w.hold_start { w.held = 0 }
+    // Silence: data in flight and no ACK pump-wide.
+    if acked > 0 {
+        if w.silent && stp_math_sub(now, w.last_ack) >= tm.silence_end { w.silence_end = now }
+        w.silent = false
+        w.last_ack = now
+    } else if !inflight_any && w.held == 0 {
+        w.last_ack = now
+    } else if stp_math_sub(now, w.last_ack) >= tm.silent {
+        w.silent = true
+    }
+
+    // E: delivery per 500 ms slot; slot timestamps live on a clock that stops during silence.
+    if !w.silent { w.act_clock += dt }
+    w.slot_bytes += acked_wire
+    if stp_math_sub(now, w.slot_t) >= 500000000 {
+        var el uint64 = now - w.slot_t
+        var bps uint64 = stp_pool_mul_div(w.slot_bytes, 1000000000, el)
+        if bps > 0 {
+            if w.est_len == STP_POOL_EST_SLOTS {
+                w.est_head = (w.est_head + 1) % STP_POOL_EST_SLOTS
+                w.est_len -= 1
+            }
+            var at uint64 = (w.est_head + w.est_len) % STP_POOL_EST_SLOTS
+            w.est_t[at] = w.act_clock
+            w.est_b[at] = bps
+            w.est_len += 1
+        }
+        w.slot_t = now
+        w.slot_bytes = 0
+        for w.est_len > 0 && stp_math_sub(w.act_clock, w.est_t[w.est_head]) > 10000000000 {
+            w.est_head = (w.est_head + 1) % STP_POOL_EST_SLOTS
+            w.est_len -= 1
+        }
+        var e_max uint64 = 0
+        for i := 0.(uint64); i < w.est_len {
+            e_max = stp_math_max(e_max, w.est_b[(w.est_head + i) % STP_POOL_EST_SLOTS])
+            i += 1
+        }
+        w.e_bps = e_max
+    }
+
+    // Shared signals.
+    var cut_gap uint64 = stp_math_max(d_ns + STP_POOL_Q_NS, 50000000)
+    var near_silence bool = w.silent || stp_math_sub(now, w.silence_end) < tm.near
+    var q_sig bool = active >= 2 && qw > 0 && q_mean > STP_POOL_Q_NS
+    if stp_math_sub(now, w.lw_t) >= cut_gap {
+        w.lw_t = now
+        w.lw_lost[1] = w.lw_lost[0]; w.lw_lost[0] = 0
+        w.lw_acked[1] = w.lw_acked[0]; w.lw_acked[0] = 0
+    }
+    w.lw_lost[0] += new_lost
+    w.lw_acked[0] += acked_pkts_new
+    var l_sig bool = active >= 2 && new_lost >= 2 && !near_silence && stp_pool_loss_share_ok(w.lw_lost[0] + w.lw_lost[1], w.lw_acked[0] + w.lw_acked[1])
+    if (q_sig || l_sig) && stp_math_sub(now, w.last_cut) >= cut_gap {
+        w.last_cut = now
+        w.slow_start = false
+        w.w = stp_math_max(w.w * STP_POOL_MD_PM / 1000, w.full * 4)
+    } else if bound && acked > 0 {
+        if w.slow_start {
+            w.w += acked
+        } else {
+            var mult uint64 = stp_math_max((d_ns + q_mean) / STP_POOL_GROW_NS, 1)
+            var per uint64 = stp_math_max(w.w, flight)
+            var grow Stp_Pool_U128 = stp_pool_u128_mul64(stp_pool_u128_mul(acked, w.full), mult)
+            w.w += stp_pool_u128_div(grow, stp_math_max(per, 1))
+        }
+    }
+
+    var q_b uint64 = stp_pool_mul_div(rate_sum, STP_POOL_Q_NS, 1000000000)
+    var floor uint64 = stp_math_min(STP_POOL_FLOOR_PKTS * active * w.full, stp_math_max(q_b, 4 * w.full))
+    b = b + w.held
+    var win uint64 = stp_math_max(w.w, floor)
+    if acked > 0 {
+        w.probe_k = 0
+        w.probe_w = 0
+    }
+    var probe_gap uint64 = tm.probe << stp_math_min(w.probe_k, 2)
+    if b >= win && stp_math_sub(now, w.last_ack) >= tm.probe && stp_math_sub(now, w.last_probe) >= probe_gap {
+        w.last_probe = now
+        w.probe_k += 1
+        win = b + 2 * w.full
+        w.probe_w = win
+    } else if w.probe_w > 0 {
+        win = stp_math_max(win, w.probe_w)
+    }
+    w.last_active = active
+    var result stp_pool_pass_Result
+    result.some = active >= 2
+    result.budget = win.(sint64) - b.(sint64)
+    return result
+}
+
+// --- The send gate (congestion.rs PoolGate, gate_ready, gate_take, GateHold).
+
+func stp_pool_gate_pass_start(g *Stp_Pool_Gate, waiting_at_start uint64) void {
+    g.waiting_last = stp_math_max(g.waiting_now, waiting_at_start)
+    g.waiting_now = 0
+}
+func stp_pool_gate_note_waiting(g *Stp_Pool_Gate) void { g.waiting_now = stp_math_add(g.waiting_now, 1) }
+func stp_pool_gate_waiting(g *Stp_Pool_Gate) uint64 { return stp_math_max(g.waiting_last, g.waiting_now) }
+// A gated connection's share of total for FEC and risk planning.
+func stp_pool_gate_share(g *Stp_Pool_Gate, total uint64, self_waiting bool) uint64 {
+    var n uint64 = stp_pool_gate_waiting(g)
+    if self_waiting { n = stp_math_max(n, 1) } else { n = n + 1 }
+    return stp_math_max(total / n, 1)
+}
+func stp_pool_gate_others_waiting(g *Stp_Pool_Gate, self_waiting bool) bool {
+    var own uint64 = 0
+    if self_waiting { own = 1 }
+    return stp_pool_gate_waiting(g) > own
+}
+func stp_pool_gate_ready(g *Stp_Pool_Gate) bool { return !g.has_budget || g.budget > 0 }
+func stp_pool_gate_admit(g *Stp_Pool_Gate, bytes uint64) bool {
+    if !stp_pool_gate_ready(g) { return false }
+    if g.has_budget { g.budget = g.budget - bytes.(sint64) }
+    return true
+}
+
+// Per-connection gate state of one service (GateHold plus the visit's gated/took/refused).
+type Stp_Pool_Hold struct {
+    refused bool
+    probe_yielded bool
+    probe_deferred bool
+    has_plan bool
+    plan_upps uint64
+    // This visit: gated, a gated datagram taken, a non-data refusal, a data refusal, data waiting.
+    gated bool
+    took bool
+    refused_now bool
+    data_refused bool
+    data_waiting bool
+}
+
+func stp_pool_hold_init(h *Stp_Pool_Hold) void {
+    h.refused = false; h.probe_yielded = false; h.probe_deferred = false; h.has_plan = false; h.plan_upps = 0
+    h.gated = false; h.took = false; h.refused_now = false; h.data_refused = false; h.data_waiting = false
+}
+
+// gate_ready: may a gated datagram leave (at most one per connection per pass)?
+func stp_pool_gate_try(g *Stp_Pool_Gate, gated bool, took bool, refused *bool) bool {
+    if !gated { return true }
+    if took { return false }
+    if stp_pool_gate_ready(g) { return true }
+    refused.* = true
+    return false
+}
+
+func stp_pool_gate_take(g *Stp_Pool_Gate, gated bool, bytes uint64, took *bool) void {
+    if !gated { return }
+    stp_pool_gate_admit(g, bytes)
+    took.* = true
+}
+
+func stp_pool_probe_defers(h *Stp_Pool_Hold, gated bool, data_waiting bool, others_waiting bool, now uint64, due uint64) bool {
+    if !gated { return false }
+    var own bool = data_waiting && !h.probe_yielded
+    h.probe_deferred = h.probe_deferred || own
+    return own || (others_waiting && now < stp_math_add(due, STP_POOL_PROBE_DEFER_NS))
+}
+
+func stp_pool_tu_probe_defers(has_due bool, due uint64, now uint64) bool {
+    return has_due && now < stp_math_add(due, STP_POOL_PROBE_DEFER_NS)
+}
+
+func stp_pool_hold_service(h *Stp_Pool_Hold, refused bool, refusals *uint64) void {
+    h.refused = refused
+    h.probe_deferred = false
+    if refused { refusals.* += 1 }
+}

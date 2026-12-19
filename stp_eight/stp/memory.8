@@ -1,0 +1,543 @@
+// Serialized, bounded-descriptor virtual memory. Callbacks are transactional:
+// back returns zero-filled backing or leaves the range unchanged on failure;
+// drop returns the whole range or leaves it accessible/owned on failure.
+// Port of Brevis transport_stp/memory.lbc. The amd64 assembly zero routine is
+// replaced by base mem.PtrZero.
+using #import _ "wire"
+#local #import mem "mem"
+
+const STP_MEMORY_EXTENTS uint64 = 4096
+
+type Stp_Memory_Extent struct {
+   offset uint64
+   bytes uint64
+   backed uint64
+   next uint64
+   used uint64
+   generation uint64
+   state uint64
+   // Physical prefix; dirty is the possibly-stale prefix. Admission scrubs only
+   // its newly exposed overlap. Free/retire never zero an unbounded message.
+   retained uint64
+   idle_since uint64
+   dirty uint64
+   // Public facade (../package.8): an app message buffer, and its sends not
+   // yet released.
+   app uint64
+   sends uint64
+}
+
+type Stp_Memory struct {
+   base [*]uint8
+   bytes uint64
+   page uint64
+   limit uint64
+   used uint64
+   peak uint64
+   serial uint64
+   back func(data [*]uint8, bytes uint64) bool
+   drop func(data [*]uint8, bytes uint64) bool
+   extents [4096]Stp_Memory_Extent
+   app_buffers uint64 // live extents with app != 0
+   allocations uint64
+   refusals uint64
+   released_bytes uint64
+   minimum uint64
+   backed uint64
+   cached uint64
+   retain uint64
+   grace uint64
+   now uint64
+   cursor uint64
+   refusal_budget uint64
+   refusal_os uint64
+   refusal_descriptors uint64
+   refusal_address uint64
+   back_calls uint64
+   drop_calls uint64
+   scrubbed_bytes uint64
+   trim_dirty uint64
+   // Optional: return a page-aligned range to demand-zero IN PLACE. It stays
+   // accessible and owned; only its contents and resident pages are released.
+   // Null means the platform has no such operation (callers clear explicitly).
+   discard func(data [*]uint8, bytes uint64) bool
+   discard_calls uint64
+   discarded_bytes uint64
+}
+
+func stp_memory_set_discard(m *Stp_Memory, discard func(data [*]uint8, bytes uint64) bool) void {
+   m.discard = discard
+}
+
+// Zero [data,data+bytes) inside one live allocation without writing its whole
+// pages: they go back to the OS and refault as zero pages. Partial edge pages
+// (shared with neighbours) are cleared explicitly, at most two pages of writes.
+// False, contents unchanged or zeroed, when the platform has no discard
+// operation or it failed: the caller must then clear the range itself
+// (Brevis 0ed05c7b8).
+func stp_memory_discard(m *Stp_Memory, data [*]uint8, bytes uint64) bool {
+   var a = data.(uint64)
+   var page = m.page
+   if bytes == 0 { return true }
+   if m.discard == null || a < m.base.(uint64) || a + bytes < a || a + bytes > m.base.(uint64) + m.bytes { return false }
+   var lo = (a + page - 1) & (0 - page)
+   var hi = (a + bytes) & (0 - page)
+   if hi > lo {
+      m.discard_calls += 1
+      if !m.discard(lo.(uintptr).([*]uint8), hi - lo) { return false }
+      m.discarded_bytes += hi - lo
+      if lo > a { memory_zero(data, lo - a) }
+      if a + bytes > hi { memory_zero(hi.(uintptr).([*]uint8), a + bytes - hi) }
+   } else {
+      memory_zero(data, bytes)
+   }
+   return true
+}
+
+#local func memory_back_os(m *Stp_Memory, data [*]uint8, bytes uint64) bool {
+   m.back_calls += 1
+   return m.back(data, bytes)
+}
+
+#local func memory_drop_os(m *Stp_Memory, data [*]uint8, bytes uint64) bool {
+   m.drop_calls += 1
+   return m.drop(data, bytes)
+}
+
+#local func memory_zero(p [*]uint8, bytes uint64) void {
+   if bytes == 0 { return }
+   mem.PtrZero(ptr: p.(rawptr), count: bytes.(ssize))
+}
+
+func stp_memory_init(m *Stp_Memory, base [*]uint8, bytes uint64, page uint64, limit uint64, back func(data [*]uint8, bytes uint64) bool, drop func(data [*]uint8, bytes uint64) bool) bool {
+   if base == null || page < 4096 || (page & (page - 1)) != 0 || (base.(uint64) & (page - 1)) != 0 || bytes < page || (bytes & (page - 1)) != 0 || base.(uint64) + bytes < base.(uint64) || back == null || drop == null { return false }
+   stp_zero[Stp_Memory](m)
+   m.base = base
+   m.bytes = bytes
+   m.page = page
+   m.limit = limit & (0 - page)
+   m.back = back
+   m.drop = drop
+   m.extents[0].bytes = bytes
+   m.extents[0].next = STP_MEMORY_EXTENTS
+   return true
+}
+
+// Explicit reusable policy; legacy init above continues immediate-drop behavior.
+// Floor rounds UP, ceiling DOWN. Startup provisioning is outside any pump budget.
+func stp_memory_init_policy(m *Stp_Memory, base [*]uint8, bytes uint64, page uint64, minimum uint64, maximum uint64, grace uint64, back func(data [*]uint8, bytes uint64) bool, drop func(data [*]uint8, bytes uint64) bool) bool {
+   if page < 4096 || minimum > 0xffff_ffff_ffff_ffff - (page - 1) { return false }
+   if !stp_memory_init(m, base, bytes, page, maximum, back, drop) { return false }
+   var floor = (minimum + page - 1) & (0 - page)
+   if floor > m.limit || floor > bytes {
+      m.base = null
+      return false
+   }
+   if floor != 0 && !memory_back_os(m, base, floor) {
+      m.refusals = 1
+      m.refusal_os = 1
+      m.base = null
+      return false
+   }
+   if floor != 0 { memory_zero(base, floor) }
+   m.minimum = floor
+   m.retain = 1
+   m.grace = grace
+   m.backed = floor
+   m.cached = floor
+   m.peak = floor
+   m.extents[0].retained = floor
+   return true
+}
+
+func stp_memory_set_limit(m *Stp_Memory, bytes uint64) bool {
+   var b = bytes & (0 - m.page)
+   if b < m.backed || b < m.minimum { return false }
+   m.limit = b
+   return true
+}
+
+// Caller time uses arbitrary consistent units. Reject backwards time; subtraction
+// after this check makes grace comparisons safe even near the integer ceiling.
+func stp_memory_set_time(m *Stp_Memory, now uint64) bool {
+   if now < m.now { return false }
+   m.now = now
+   return true
+}
+
+func stp_memory_find(m *Stp_Memory, data [*]uint8) *Stp_Memory_Extent {
+   if data == null || data.(uint64) < m.base.(uint64) || data.(uint64) - m.base.(uint64) >= m.bytes { return null }
+   var offset = data.(uint64) - m.base.(uint64)
+   var i uint64 = 0
+   for i < STP_MEMORY_EXTENTS {
+      var e = *m.extents[i]
+      if e.offset == offset && e.used != 0 { return e }
+      i = e.next
+   }
+   return null
+}
+
+// Free extents merge only if their backing remains a contiguous prefix. No
+// relocation of live/root reservations, no hidden drop during allocation/free.
+#local func memory_merge(m *Stp_Memory, i uint64) bool {
+   var a = *m.extents[i]
+   var next = a.next
+   if a.bytes != 0 && a.used == 0 && next < STP_MEMORY_EXTENTS && m.extents[next].used == 0 && (a.retained == a.bytes || m.extents[next].retained == 0) {
+      var b = *m.extents[next]
+      if b.dirty != 0 { a.dirty = a.bytes + b.dirty }
+      a.retained += b.retained
+      a.bytes += b.bytes
+      a.next = b.next
+      if b.idle_since > a.idle_since { a.idle_since = b.idle_since }
+      b.bytes = 0
+      return true
+   }
+   return false
+}
+
+#local func memory_coalesce(m *Stp_Memory) void {
+   var i uint64 = 0
+   for i < STP_MEMORY_EXTENTS {
+      if !memory_merge(m, i) { i = m.extents[i].next }
+   }
+}
+
+func stp_memory_reserve(m *Stp_Memory, size uint64) [*]uint8 {
+   var bytes = size
+   if bytes == 0 { bytes = 1 }
+   if bytes > 0xffff_ffff_ffff_ffff - (m.page - 1) {
+      m.refusals += 1
+      m.refusal_address += 1
+      return null
+   }
+   var need = (bytes + m.page - 1) & (0 - m.page)
+   var choice = STP_MEMORY_EXTENTS
+   var reusable uint64 = 0
+   var i uint64 = 0
+   // First fully reusable fit; otherwise maximize the reusable prefix (first wins ties).
+   for i < STP_MEMORY_EXTENTS {
+      var e = *m.extents[i]
+      if e.used == 0 && e.bytes >= need {
+         if e.retained >= need {
+            choice = i
+            break
+         }
+         if choice == STP_MEMORY_EXTENTS || e.retained > reusable {
+            choice = i
+            reusable = e.retained
+         }
+      }
+      i = e.next
+   }
+   if choice == STP_MEMORY_EXTENTS {
+      m.refusals += 1
+      m.refusal_address += 1
+      return null
+   }
+   var e = *m.extents[choice]
+   if e.bytes > need {
+      var spare uint64 = 1
+      for spare < STP_MEMORY_EXTENTS && m.extents[spare].bytes != 0 { spare += 1 }
+      if spare == STP_MEMORY_EXTENTS {
+         m.refusals += 1
+         m.refusal_descriptors += 1
+         return null
+      }
+      var tail = *m.extents[spare]
+      stp_zero[Stp_Memory_Extent](tail)
+      tail.offset = e.offset + need
+      tail.bytes = e.bytes - need
+      tail.next = e.next
+      tail.idle_since = e.idle_since
+      if e.retained > need {
+         tail.retained = e.retained - need
+         e.retained = need
+      }
+      if e.dirty > need {
+         tail.dirty = e.dirty - need
+         e.dirty = need
+      }
+      e.next = spare
+      e.bytes = need
+   }
+   m.serial += 1
+   if m.serial == 0 { m.serial += 1 }
+   e.generation = m.serial
+   e.used = 1
+   e.state = 0
+   e.app = 0
+   e.sends = 0
+   e.backed = 0
+   m.allocations += 1
+   return m.base + e.offset.(usize)
+}
+
+func stp_memory_back(m *Stp_Memory, data [*]uint8, bytes uint64) bool {
+   var e = stp_memory_find(m, data)
+   if e == null || bytes > e.bytes { return false }
+   var need = (bytes + m.page - 1) & (0 - m.page)
+   if need <= e.backed { return true }
+   if need > e.retained {
+      var extra = need - e.retained
+      if m.backed > m.limit || extra > m.limit - m.backed {
+         m.refusals += 1
+         m.refusal_budget += 1
+         return false
+      }
+      if !memory_back_os(m, data + e.retained.(usize), extra) {
+         m.refusals += 1
+         m.refusal_os += 1
+         return false
+      }
+      e.retained = need
+      m.backed += extra
+      m.cached += extra
+      if m.backed > m.peak { m.peak = m.backed }
+   }
+   var end = need
+   if end > e.dirty { end = e.dirty }
+   if end > e.backed {
+      memory_zero(data + e.backed.(usize), end - e.backed)
+      m.scrubbed_bytes += end - e.backed
+   }
+   var live = need - e.backed
+   e.backed = need
+   m.used += live
+   m.cached -= live
+   return true
+}
+
+func stp_memory_alloc(m *Stp_Memory, bytes uint64) [*]uint8 {
+   var data = stp_memory_reserve(m, bytes)
+   if data == null { return null }
+   if !stp_memory_back(m, data, bytes) {
+      stp_memory_free(m, data)
+      return null
+   }
+   return data
+}
+
+func stp_memory_free(m *Stp_Memory, data [*]uint8) bool {
+   var e = stp_memory_find(m, data)
+   if e == null { return false }
+   if m.retain != 0 {
+      if e.backed > e.dirty { e.dirty = e.backed }
+      m.cached += e.backed
+   } else {
+      if e.retained != 0 && !memory_drop_os(m, data, e.retained) {
+         m.refusals += 1
+         m.refusal_os += 1
+         return false
+      }
+      m.backed -= e.retained
+      m.released_bytes += e.retained
+      e.retained = 0
+      e.dirty = 0
+   }
+   m.used -= e.backed
+   m.allocations -= 1
+   e.backed = 0
+   if e.app != 0 { m.app_buffers -= 1; e.app = 0 }
+   e.sends = 0
+   e.used = 0
+   e.state = 0
+   e.idle_since = m.now
+   memory_coalesce(m)
+   m.cursor = 0
+   m.trim_dirty = 0
+   return true
+}
+
+func stp_memory_resize(m *Stp_Memory, old [*]uint8, initialized uint64, bytes uint64) [*]uint8 {
+   var e = stp_memory_find(m, old)
+   if old != null && (e == null || initialized > e.backed || initialized > bytes) { return null }
+   if e != null && bytes <= e.bytes {
+      if stp_memory_back(m, old, bytes) { return old }
+      return null
+   }
+   var fresh = stp_memory_alloc(m, bytes)
+   if fresh == null { return null }
+   if old != null {
+      if initialized != 0 { stp_copy(fresh, old, initialized) }
+      if !stp_memory_free(m, old) {
+         stp_memory_free(m, fresh)
+         return null
+      }
+   }
+   return fresh
+}
+
+// One grain retire/drop, then unlink on a later call. Never zero a whole message
+// inside a bounded pump continuation. Partially released allocations stay owned.
+func stp_memory_release_step(m *Stp_Memory, data [*]uint8) bool {
+   var e = stp_memory_find(m, data)
+   if e == null { return true }
+   if e.backed != 0 {
+      var n = m.page
+      var at = e.backed - n
+      if m.retain != 0 {
+         if e.backed > e.dirty { e.dirty = e.backed }
+         m.cached += n
+         e.idle_since = m.now
+      } else {
+         if !memory_drop_os(m, data + at.(usize), n) {
+            m.refusals += 1
+            m.refusal_os += 1
+            return false
+         }
+         e.retained -= n
+         m.backed -= n
+         m.released_bytes += n
+      }
+      e.backed -= n
+      m.used -= n
+      return false
+   }
+   return stp_memory_free(m, data)
+}
+
+// A credit permits at most one descriptor visit/adjacent merge and one page
+// attempt. Contiguous tail drops batch up to remaining credits in ONE callback,
+// charged one credit per page (also on failure). No timer/thread or unbudgeted scan.
+// The linked-list cursor skips unused slots. Free/coalesce resets it to the head;
+// split preserves existing IDs. A completed sweep stops instead of spinning on
+// empty metadata; a drop schedules one bounded follow-up sweep to merge holes.
+#local func memory_trim(m *Stp_Memory, steps uint64, age bool) uint64 {
+   if m.cursor >= STP_MEMORY_EXTENTS || m.extents[m.cursor].bytes == 0 { m.cursor = 0 }
+   var released uint64 = 0
+   var step uint64 = 0
+   for step < steps {
+      var i = m.cursor
+      var e = *m.extents[i]
+      var credits uint64 = 1
+      var dropped = false
+      if e.retained > e.backed && m.backed > m.minimum && (!age || (m.now >= e.idle_since && m.now - e.idle_since >= m.grace)) {
+         var n = e.retained - e.backed
+         if n > m.backed - m.minimum { n = m.backed - m.minimum }
+         credits = n / m.page
+         if credits > steps - step { credits = steps - step }
+         n = credits * m.page
+         var at = e.retained - n
+         if memory_drop_os(m, m.base + (e.offset + at).(usize), n) {
+            e.retained -= n
+            if e.dirty > e.retained { e.dirty = e.retained }
+            m.backed -= n
+            m.cached -= n
+            m.released_bytes += n
+            released += n
+            dropped = true
+            m.trim_dirty = 1
+         } else {
+            m.refusals += 1
+            m.refusal_os += 1
+         }
+      }
+      if memory_merge(m, i) || (dropped && e.retained > e.backed && m.backed > m.minimum) {
+         m.cursor = i
+      } else {
+         m.cursor = e.next
+         if m.cursor == STP_MEMORY_EXTENTS {
+            m.cursor = 0
+            if m.trim_dirty != 0 {
+               m.trim_dirty = 0
+            } else {
+               break
+            }
+         }
+      }
+      step += credits
+   }
+   return released
+}
+
+func stp_memory_trim_to_floor(m *Stp_Memory, steps uint64) uint64 {
+   return memory_trim(m, steps, false)
+}
+
+func stp_memory_maintain(m *Stp_Memory, now uint64, steps uint64) uint64 {
+   if !stp_memory_set_time(m, now) { return 0 }
+   return memory_trim(m, steps, true)
+}
+
+// OPTIONAL serialized owner-side service. All time/grace units here are ns.
+// No hidden work: step runs outside Pump epochs; wakeup only returns a deadline.
+type Stp_Memory_Owner_Service struct {
+   due uint64
+   retry_delay uint64
+   scan_credits_left uint64
+}
+
+func stp_memory_owner_service_init(s *Stp_Memory_Owner_Service) void {
+   s.due = 0xffff_ffff_ffff_ffff
+   s.retry_delay = 50000000
+   s.scan_credits_left = STP_MEMORY_EXTENTS
+}
+
+func stp_memory_owner_service_wakeup(s *Stp_Memory_Owner_Service) uint64 {
+   return s.due
+}
+
+#local func memory_owner_schedule(s *Stp_Memory_Owner_Service, now uint64, delay uint64) bool {
+   // MAX is disarmed. Never return an expired saturated deadline as runnable.
+   var last uint64 = 0xffff_ffff_ffff_fffe
+   s.due = 0xffff_ffff_ffff_ffff
+   if now >= last { return false }
+   s.due = last
+   if delay < last - now { s.due = now + delay }
+   return true
+}
+
+// Call after ordinary maintenance and before waiting, even on otherwise quiet
+// turns. Preserve any earlier armed deadline; repeated hot calls do not slide it.
+// Fresh set_time BEFORE app allocation/free/retirement honors grace: this step
+// does NOT retroactively timestamp frees, which stamp the last supplied time.
+// credits bounds descriptor visits AND attempted bytes (credits*page), not time.
+// False: invalid credits/backwards clock (no mutation), or no future clock tick
+// remains (disarmed; a just-completed maintenance call may have reclaimed bytes).
+func stp_memory_owner_service_step(s *Stp_Memory_Owner_Service, m *Stp_Memory, now uint64, credits uint64) bool {
+   if credits == 0 || credits > STP_MEMORY_EXTENTS || now < m.now { return false }
+   stp_memory_set_time(m, now)
+   if m.retain == 0 || m.backed <= m.minimum || m.cached == 0 {
+      stp_memory_owner_service_init(s)
+      return true
+   }
+   var age_delay = m.grace
+   if age_delay < 100000000 { age_delay = 100000000 }
+   if s.due == 0xffff_ffff_ffff_ffff { return memory_owner_schedule(s, now, age_delay) }
+   if now < s.due { return true }
+   var errors = m.refusal_os
+   var dropped = stp_memory_maintain(m, now, credits)
+   if m.backed <= m.minimum || m.cached == 0 {
+      stp_memory_owner_service_init(s)
+      return true
+   }
+   if m.refusal_os != errors {
+      var delay = s.retry_delay
+      s.retry_delay *= 2
+      if s.retry_delay > 1000000000 { s.retry_delay = 1000000000 }
+      s.scan_credits_left = STP_MEMORY_EXTENTS
+      return memory_owner_schedule(s, now, delay)
+   }
+   if dropped != 0 {
+      s.retry_delay = 50000000
+      s.scan_credits_left = STP_MEMORY_EXTENTS
+      return memory_owner_schedule(s, now, 1000000)
+   }
+   if m.cursor != 0 && s.scan_credits_left > credits {
+      s.scan_credits_left -= credits
+      return memory_owner_schedule(s, now, 10000000)
+   }
+   // Completed or bounded-out no-progress sweep: wait for age, not every grain.
+   s.scan_credits_left = STP_MEMORY_EXTENTS
+   return memory_owner_schedule(s, now, age_delay)
+}
+
+// Explicit shutdown of backing, including the floor, for caller-owned windows.
+// Refuses live reservations. Retry bounded calls until true, then the caller may
+// release its virtual window. This irreversibly disables the old floor policy.
+func stp_memory_decommit_step(m *Stp_Memory, steps uint64) bool {
+   if m.allocations != 0 { return false }
+   m.minimum = 0
+   memory_trim(m, steps, false)
+   return m.backed == 0
+}

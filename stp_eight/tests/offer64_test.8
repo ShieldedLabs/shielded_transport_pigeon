@@ -1,0 +1,84 @@
+// Unit test of the magic2 application offers (stp/wire.8, stp/noise.8): pqIK3 offers
+// carry 64 ID slots (513 bytes), Noise IK keeps 32 (257 bytes); an IK initiator with
+// more than 32 configured IDs fails rather than truncating.
+//   8.exe stp_eight/tests/offer64_test.8 -out build/tests/offer64_test -run
+using #import _ "../stp/wire"
+using #import _ "../stp/noise"
+using #import _ "../stp/crypto/x25519"
+#import fmt "format"
+#import os "os"
+
+var failures uint64 = 0
+
+func check(ok bool, what string) void {
+    if ok { fmt.Println("ok   {}", what) } else { fmt.Println("FAIL {}", what); failures += 1 }
+}
+
+func apps(a *Stp_Applications, n uint64) void {
+    stp_fill((a).([*]uint8), sizeof(Stp_Applications).(uint64), 0)
+    a.count = n
+    for var i uint64 = 0; i < n { a.ids[i] = 0x1000 + i * 3; i += 1 }
+}
+
+func zero_from(b [*]uint8, from uint64, to uint64) bool {
+    for var i uint64 = from; i < to { if b[i] != 0 { return false }; i += 1 }
+    return true
+}
+
+var noise_s Stp_Noise
+
+func main() void {
+    var a Stp_Applications
+    var srv Stp_Applications
+    var pq [513]uint8
+    var ik [257]uint8
+    var chosen uint64 = 0
+
+    check(STP_PQ_OFFER_BYTES == 513 && STP_OFFER_BYTES == 257 && STP_APPLICATIONS_MAX == 64, "offer constants")
+    apps(*a, 64)
+    check(stp_applications_valid(*a), "64 IDs valid")
+    a.count = 65
+    check(!stp_applications_valid(*a), "65 IDs invalid")
+
+    // pqIK3: 64 IDs build and round-trip; the server picks the client's first match.
+    apps(*a, 64)
+    stp_fill(pq.data, 513, 0xee)
+    check(stp_build_pq_offer_applications(pq.data, *a), "pq build 64")
+    check(pq[0] == 64 && stp_load_le(pq.data + 1 + 63 * 8, 8) == 0x1000 + 63 * 3, "pq offer layout 64")
+    srv.count = 2; srv.ids[0] = 0x1000 + 63 * 3; srv.ids[1] = 0x1000 + 40 * 3
+    check(stp_negotiate_pq_offer_applications(pq.data, 513, *srv, *chosen) && chosen == 0x1000 + 40 * 3, "pq negotiate 64 picks client order")
+    check(!stp_negotiate_offer_applications(pq.data, 513, *srv, *chosen), "IK negotiate rejects 513")
+    check(!stp_negotiate_pq_offer_applications(pq.data, 257, *srv, *chosen), "pq negotiate rejects 257")
+    apps(*a, 3)
+    stp_fill(pq.data, 513, 0xee)
+    check(stp_build_pq_offer_applications(pq.data, *a) && pq[0] == 3 && zero_from(pq.data, 25, 513), "pq build 3 zero-pads 64 slots")
+    pq[0] = 65
+    check(!stp_negotiate_pq_offer_applications(pq.data, 513, *a, *chosen), "pq count 65 rejected")
+    pq[0] = 3; pq[500] = 1
+    check(!stp_negotiate_pq_offer_applications(pq.data, 513, *a, *chosen), "pq nonzero unused slot rejected")
+
+    // Noise IK: 32 slots.
+    apps(*a, 32)
+    stp_fill(ik.data, 257, 0xee)
+    check(stp_build_offer_applications(ik.data, *a) && ik[0] == 32, "IK build 32")
+    check(stp_negotiate_offer_applications(ik.data, 257, *a, *chosen) && chosen == 0x1000, "IK negotiate 32")
+    ik[0] = 33
+    check(!stp_negotiate_offer_applications(ik.data, 257, *a, *chosen), "IK count 33 rejected")
+    apps(*a, 33)
+    stp_fill(ik.data, 257, 0xee)
+    check(!stp_build_offer_applications(ik.data, *a) && ik[0] == 0xee, "IK build 33 fails, writes nothing")
+
+    // Noise IK initiator: 32 IDs give a 359-byte ClientHello, 33 fail.
+    var sec [32]uint8; var pub [32]uint8; var eph [32]uint8; var rsec [32]uint8; var rpub [32]uint8
+    var out [359]uint8
+    for var i uint64 = 0; i < 32 { sec[i] = (i + 1).(uint8); eph[i] = (i + 77).(uint8); rsec[i] = (i + 150).(uint8); i += 1 }
+    stp_x25519_public(sec.data, pub.data)
+    stp_x25519_public(rsec.data, rpub.data)
+    apps(*a, 32)
+    check(stp_noise_initiate_applications(*noise_s, sec.data, pub.data, eph.data, rpub.data, out.data, *a), "IK initiate 32 IDs")
+    apps(*a, 33)
+    check(!stp_noise_initiate_applications(*noise_s, sec.data, pub.data, eph.data, rpub.data, out.data, *a), "IK initiate 33 IDs fails")
+
+    if failures != 0 { fmt.Println("FAILED {}", failures); os.Exit(1) }
+    fmt.Println("PASS")
+}

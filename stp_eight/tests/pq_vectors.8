@@ -1,0 +1,458 @@
+// Post-quantum KEM vectors: Keccak (FIPS 202), ML-KEM-768 (FIPS 203) and HQC-128 (v5.1.0).
+//   8.exe stp_eight/tests/pq_vectors.8 -out build/tests/pq_vectors -run
+// Keccak expectations come from Python hashlib; ML-KEM and HQC KATs from the RustCrypto
+// ml-kem 0.3.8 and hqc-kem (kems f20b1b7) KAT files the Rust STP pins.
+using #import _ "../stp/crypto/keccak"
+using #import _ "../stp/crypto/mlkem768"
+using #import _ "../stp/crypto/hqc128"
+using #import _ "../stp/pq3"
+using #import _ "../stp/pq_wire"
+#import files "files"
+#import fmt "format"
+#import os "os"
+#import hex "hex"
+
+#local var failures uint64 = 0
+
+#local func nib(c uint8) uint8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    assert(false, "bad hex")
+    return 0
+}
+#local func unhex(s string, out [*]uint8) uint64 {
+    var n = (s.count / 2).(uint64)
+    for var i uint64 = 0; i < n { out[i] = (nib(s[(2 * i).(ssize)]) << 4) | nib(s[(2 * i + 1).(ssize)]); i += 1 }
+    return n
+}
+#local func check_bytes(name string, got [*]uint8, want [*]uint8, n uint64) bool {
+    for var i uint64 = 0; i < n {
+        if got[i] != want[i] {
+            fmt.Println("FAIL {} (byte {} of {})", name, i, n)
+            failures += 1
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+#local var kat_msg [500]uint8
+#local func kat(name string, n uint64, outlen uint64, want string) void {
+    var w [256]uint8; var got [256]uint8; var got2 [256]uint8
+    assert(unhex(want, w.data) == outlen)
+    var k Stp_Keccak
+    if name == "sha3_256" { stp_sha3_256(kat_msg.data, n, got.data); stp_sha3_256_init(*k) }
+    if name == "sha3_512" { stp_sha3_512(kat_msg.data, n, got.data); stp_sha3_512_init(*k) }
+    if name == "shake128" { stp_shake128(kat_msg.data, n, got.data, outlen); stp_shake128_init(*k) }
+    if name == "shake256" { stp_shake256(kat_msg.data, n, got.data, outlen); stp_shake256_init(*k) }
+    // Incremental: odd-sized absorb and squeeze pieces.
+    var at uint64 = 0; var piece uint64 = 1
+    for at < n { var t = piece; if t > n - at { t = n - at }; stp_keccak_absorb(*k, kat_msg.data + at, t); at += t; piece = piece * 3 + 1 }
+    if name == "sha3_256" || name == "sha3_512" { stp_sha3_final(*k, got2.data, outlen) } else {
+        stp_shake_finish(*k)
+        at = 0; piece = 5
+        for at < outlen { var t = piece; if t > outlen - at { t = outlen - at }; stp_keccak_squeeze(*k, got2.data + at, t); at += t; piece = piece * 2 + 3 }
+    }
+    if check_bytes(name, got.data, w.data, outlen) && check_bytes(name, got2.data, w.data, outlen) {
+        fmt.Println("ok   {} len {}", name, n)
+    }
+}
+#local func keccak_vectors() void {
+    for var i uint64 = 0; i < 500 { kat_msg[i] = ((i * 7 + 3) & 255).(uint8); i += 1 }
+    kat("sha3_256", 0, 32, "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+    kat("sha3_512", 0, 64, "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26")
+    kat("shake128", 0, 200, "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2badfd6dfaac359a5efbb7bcc4b59d538df9a04302e10c8bc1cbf1a0b3a5120ea17cda7cfad765f5623474d368ccca8af0007cd9f5e4c849f167a580b14aabdefaee7eef47cb0fca9767be1fda69419dfb927e9df07348b196691abaeb580b32def58538b8d23f877")
+    kat("shake256", 0, 200, "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be141e96616fb13957692cc7edd0b45ae3dc07223c8e92937bef84bc0eab862853349ec75546f58fb7c2775c38462c5010d846c185c15111e595522a6bcd16cf86f3d122109e3b1fdd943b6aec468a2d621a7c06c6a957c62b54dafc3be87567d677231395f6147293b68ceab7a9e0c58d864e8efde4e1b9a46cbe854713672f5caaae314ed9083dab")
+    kat("sha3_256", 3, 32, "fffadd0ae913c0947143ac7c6bf1d512c1b265db8ac52100614bd022ae2412d4")
+    kat("sha3_512", 3, 64, "f43b92b1b4647bb487400472178d83c784a8e4cee5a4d95e6aa4931b21cc2f7c5653fc4ce0130914c57aa8cde0516eb8e2d0015cbda1e4d4261e007b1db11411")
+    kat("shake128", 3, 200, "cf0bd6b206ac4e35ebd4ccce5e014b95dfe78ae19e5cadcc89c725dea6998ae64b55fa061151576aae1f7a2bf6912a3ae98139c06437fa18258f30f6a4fee385665d50d1de3450d3d605fcb55a378f380d77fbd5881ff64f69627c5b63be87e349256d328de868f13f7f1cb2391c62e46849010117f31b40d4163dbf6a9c8a6f0d1b6ec42add675dffa2fad655b6c9555ae0e986c662c847b22d57b789fa35c6297340e9641dfc63e9e13b7df097b4fe1c27974c12105b0a2bc06a323e201c30d0035feb8e963ecd")
+    kat("shake256", 3, 200, "43a0b197b976835b9874524272a43a8ecbf2891579772b66e9c32f767014a6d00b03c51dfb29e7799dc45dcce3b7bbf5e0bb3e5a986eb99f4af45599894ba90fc271fede3529f462deb4ac2b429b5856069afac2c33f6c253b7dc0722685dfd59ba70b5910cb4fea5a7e20be61501fb898bf3cbdef2e5beeda8a4fcbd9a69a3a766f7eccea56c39c874d4ba105bdd3a6a15dfbcb3a3fad4e23590c095ad28d08dc9f665f578a78d386ba1a221c183d564a31792cfa04219dd303b41948adaa168e0dab00ff4f62ee")
+    kat("sha3_256", 135, 32, "d9dcf1f98e49a79b0643a9e68fef48079ff8777c5e7e7f93469ded65f192ac71")
+    kat("sha3_512", 135, 64, "9e9d81e346cf9a62dc4bda518e4096db553188368da1535eaa441982b98d399c0c8f0136f987886b94d1770387e07b276660317ccb66884cc7427550b7780cd4")
+    kat("shake128", 135, 200, "c46af4f9a43a25a3f21d90f6a131ff3ed6944306e8c29a7c03f7e237e42c7e0cb50cb0717fe22ddf27084123f4b2baade0ebf44ce3c889729bee7ecfa0dbd959e020966e62c56caf2185db5243f246cf1b816868f986f3a23dea37051d94bca7a4a7b0464e641e799f703b979de98815921eb5bedc13e10c49049123033d97c1ae2398a462b63aaf4b38d2de3f2a25dd5a122dc2142cba1f6c7529a53f3eff73c0cb56031964f76f933d49dbf28cc82040ec86278d71a3ef3e6b37092587bb9576847c1e30d4e780")
+    kat("shake256", 135, 200, "0213fc98352f009fafdf8ee1ea36391485a85aa6f6c07a5cd81266d21eb17f9af3e3a6aa4a5e03793be3a4da4ba01c438b689164fc6bebb290eb372bfecd569d2a69dc220bc2dae5d6cf9d3995091e4059d9e84618faa6b7de2d5e6f5d35313e6843196ea42cf421268e4d129cfec24bd4d421b1b40473134ade8603b8bc69db9d10b25e24c9de8adbc9e713237b937a4241e5f9ae17257febb0ee240d6977e80bbac531907b909928be689e8a7807e60a211d30c0c9526dcb7552f9a83f0f77a92467ac3421636a")
+    kat("sha3_256", 136, 32, "743bd32e775ac7387a57d4d574c89ddef5ebcb08bb5cc6b88c55a27b5035cc45")
+    kat("sha3_512", 136, 64, "62c81b78426786e5a5d431082d98857c7e6b1988fd721478386233be5c19731cea3944dc24e192fb976e422d8bd31524c35026e615ab54c31a58ab772abfe6d7")
+    kat("shake128", 136, 200, "c9b065cf999862c0c15d02ffa9450e5bf9b57d8457e3a366700de35043f450b4824f8f71f320454fb83ead19fd35ca85995f35c3ac30389bc89348b91a02b3e6ed61b955b8a3a4f5444cdbb8563b04c340b94766e67831415bbb944dc9c09e4066fdeb41249ff1edd0b11327b9099fb524c433e7eece752b4a2b61336992cdc0888e9540567c3a1029b994d5985fdb8bade8d88c91ead9f0f3ebf4257858404dc7c358f11a2b24e951e1c18775e035ecaa6fe1ae4b22070ec2623ec7dcbba8ec83a33979af730713")
+    kat("shake256", 136, 200, "c00f43811e5b4a38e14e3c06d8a5ce34115a19cd604ce5bac6c3823b76046d5c6b149f173bef3089dbfe66774f9723bc344ecbaa7e9674df4ceb8558811423c5913b6167176f8c2e18378ec5f62a4342aff67ea93d488ca27140a678ce2163ff449e2fad54a00e0e2ab9c0d8a15379cdde8c9de63b699ea9bb935d384f92a76e28b18d0b7dfea5e871497915347b2e44acb263e59b74dab7f5916be955ab1a91f270386e35f596ca60879a96dfe95a79c873069a03031ee6094eb2326c85362cbc553a257e1adb82")
+    kat("sha3_256", 137, 32, "01d47e8d6dce6e3dcbf1baa6f845b6ace4ef74bd17da8176ecc49bc35dbe5d21")
+    kat("sha3_512", 137, 64, "3fd9dc45a7cdc291153d7b714ad68d824184c4166d2c980d41d5eaf9266e03892f965346361f62cb34404cfea6ea165dcdd8c34be99abdc9c500a1fedc315402")
+    kat("shake128", 137, 200, "4bd0a672017e58746a1d4c98e2474ce03edf72679bb40f9613070cff215ae1b7705d52cedab54f9f9085f9b16e826f9cb9581214bedba2baad96ff19160e0b42fcbb859e975cd9ef0d1b6934748b1880f15d53405cf838c3769af896c7b5ccf086cf0c2b0fe3b3789062a1ee0622d5382bb5e986903cb543fd0a290d155416bbf5a05cfa864487b832c781ed065d12f769fcc8a22ac67ba7f9a3b3f9e918384fa3376d6a28030db29752849b30ed5ef1c250797b22bfefb8958517bb01031482527a5bcca57bd3c0")
+    kat("shake256", 137, 200, "3c983983487bcbe74feba53b35bb1e05812379cb4116d9761f78d2ce3177866edc88e750bfaf43bd31ccd052078d97406fbfca21145c09c8d9bd1e81cd443e31aa69827bf0f1d9fddf4b028252de8dbfae953870c3b10347251986b7b49b2406d3e625526d331a8ac1b4d02976893c1fd0837dbc3327f2ecb90ddf5b4990faba3d1c6fa76502b431aa5c71daf885783a279b9a1c88a753f15d06de7fd52e5c5412daa844cba2d130e036120781dd3a09860fbc326626bf99234241536491813d8ee261efbdb8773f")
+    kat("sha3_256", 168, 32, "a5a267be792383677005e1628c1c16a64e0c4e2c9ce096287d389c58706a86d1")
+    kat("sha3_512", 168, 64, "460d5cc545a8c466031bb9002635167603da38b2496544508b5af2f123c33feb690a5b4c442ed89191687f0f1b9dddc7ff343f148f306f85c68e1ce3c8a68b8c")
+    kat("shake128", 168, 200, "d4f73f3b6c4b72d05f45ed1f80b5774409f9cf336fc202bffa42ac38a6d3fbee3d8bdcebc4fbd562270c9d829abb2fd1e0900e3d5e634d4a00d90cb3479128f21f380a7702704e0b74259af6cb5aea9c58c191792f847c801e4a282d2d3f37fd2bd9d4167854d54ae5bdf88a79ea0d15271a4d5dccd1b1572631d1077184a97fef7589e2f8cf6b75b503429287ec4a009f4e2476140ec81b67a033366f10294be1e2a8ecef7a52c1b11bd950157da4015f798dd682d12dcf9a15429f59f8157a224225da82355b65")
+    kat("shake256", 168, 200, "8e824d0df5f99be40bd0c4ee530e2b409a7c7713aba1ee96c56fb7f35729504e05dc6f8adb84b7e89d9b7de9c8e87f491c4c35e7d16173e4a986d26992d9c196dd68eb08d05c2d0b2c16a87b0089c5651e7ff60c980687fdd5a47ec7a933a3f8aaf13d69adf551d72a5aacb1b8fb7a9343216666115a00aaa875cc5f1c9529e4ab0d56919c68e3023596e44be66de65f9b862d94f8ecda71e3d551e376c8fee6d7a79219f0aed287e56126f6591364c53e65b35d117f938d69d46a2d0aecebfbb18eb10341d69301")
+    kat("sha3_256", 500, 32, "00feda856f27ffba753868e7cf5aa894d13043e8db549eb94dff21cd61de7714")
+    kat("sha3_512", 500, 64, "ab952b62599d04cf807bac57350e73aa5b2cb02d7bfd824dee3eb3e7d1af1ede50ac978db3a23d7a7ddde808931431b749208d197a1b69180c8858a86d088da5")
+    kat("shake128", 500, 200, "bbc1fdc161528541eb49e76d887618b52c3abe36f7fe62a1ccbdc759905a4fc1275b0de36baab7c26ebc9ea0dcac5896b1c0b75fa5c5cd4405a75e14ab3cdfd8883ea68d9ce40d0c4c5b93389628b6ce3b4fff16974a8d33c27412b438fa67d93062d4a63d88b713e457d6f882f1565a28da1642e98cead895183f5cc6dcd9c6ac5ba5985d48cf526ee47f2ea89c0c3fb8bdd7c4bf17f89945e794c3a93cb48b9eda9375ba501a2c27dcb08bcacc22fb6c11ded78da3234e108906819581e7a398ac8068eccb7774")
+    kat("shake256", 500, 200, "14d563499d9deab236d01e126383860e3d50f05e713ce10c48143e24680084c6315c39b52cee3cb85a029c36b9bcda4a2d84e07243c4dcea922a5cea51abcb2856f604668df137cb8b23f55644b81f3cdf521a2985090cfba2e4d6520c25bb424b843132b1be1bbec426a7453df880a535d5244c4fa61803bb9b95ae5d689ae2997e80be2fe0a9591cc9995622369f538683f2a76a07a74ce098b45e7b8c5355741cc04810c5c462741ebc4dd4cedd52c2b0b7c35de06cd31d9fabe1240f18a6dc3ebe64a35baf65")
+}
+
+// C2SP CCTV accumulated procedure for final FIPS 203 (ml-kem 0.3.8 tests/accumulated.rs):
+// one SHAKE128("") stream supplies seed, m and a random ciphertext; a second SHAKE128 absorbs
+// ek, dk, ct, K and the implicit-rejection K of the random ciphertext.
+#local func mlkem_accumulated(count uint64, want string) void {
+    var rng Stp_Keccak; var acc Stp_Keccak
+    stp_shake128_init(*rng); stp_shake_finish(*rng); stp_shake128_init(*acc)
+    var seed [64]uint8; var m [32]uint8; var ek [1184]uint8; var dk [2400]uint8
+    var ct [1088]uint8; var rct [1088]uint8; var k1 [32]uint8; var k2 [32]uint8
+    for var n uint64 = 0; n < count {
+        stp_keccak_squeeze(*rng, seed.data, 64)
+        stp_mlkem768_keygen(seed.data, ek.data, dk.data)
+        if !stp_mlkem768_check_ek(ek.data) { fmt.Println("FAIL mlkem ek check {}", n); failures += 1; return }
+        stp_keccak_absorb(*acc, ek.data, 1184); stp_keccak_absorb(*acc, dk.data, 2400)
+        stp_keccak_squeeze(*rng, m.data, 32)
+        stp_mlkem768_encaps(ek.data, m.data, ct.data, k1.data)
+        stp_mlkem768_decaps(dk.data, ct.data, k2.data)
+        if !check_bytes("mlkem decaps == encaps", k1.data, k2.data, 32) { return }
+        stp_keccak_absorb(*acc, ct.data, 1088); stp_keccak_absorb(*acc, k1.data, 32)
+        stp_keccak_squeeze(*rng, rct.data, 1088)
+        stp_mlkem768_decaps(dk.data, rct.data, k2.data)
+        stp_keccak_absorb(*acc, k2.data, 32)
+        n += 1
+    }
+    var d [32]uint8; var w [32]uint8
+    stp_shake_finish(*acc); stp_keccak_squeeze(*acc, d.data, 32)
+    unhex(want, w.data)
+    if check_bytes("mlkem768 accumulated", d.data, w.data, 32) { fmt.Println("ok   mlkem768 accumulated {}", count) }
+}
+#local func mlkem_modulus_check() void {
+    var seed [64]uint8; var ek [1184]uint8; var dk [2400]uint8
+    stp_mlkem768_keygen(seed.data, ek.data, dk.data)
+    // coefficient 0 of t_0 = 0xfff >= q
+    ek[0] = 0xff; ek[1] = ek[1] | 0x0f
+    if stp_mlkem768_check_ek(ek.data) { fmt.Println("FAIL mlkem modulus check accepted t >= q"); failures += 1 } else { fmt.Println("ok   mlkem768 modulus check") }
+}
+
+// Whitespace-separated token reader over a vector file.
+type Tok struct { b []uint8; at ssize }
+#local func next_tok(t *Tok, out [*]uint8, cap uint64) uint64 {
+    for t.at < t.b.count && (t.b[t.at] == ' ' || t.b[t.at] == '\n' || t.b[t.at] == '\r') { t.at += 1 }
+    var n uint64 = 0
+    var hi uint8 = 0
+    var half = false
+    for t.at < t.b.count && t.b[t.at] != ' ' && t.b[t.at] != '\n' && t.b[t.at] != '\r' {
+        var c = nib(t.b[t.at])
+        if half { assert(n < cap); out[n] = (hi << 4) | c; n += 1; half = false } else { hi = c; half = true }
+        t.at += 1
+    }
+    return n
+}
+#local func read_vectors(path string) Tok {
+    var ok = false
+    var b = files.ReadAll(path, ok: *ok)
+    assert(ok, "vector file missing (run from the repository root)")
+    return Tok{b: b, at: 0}
+}
+// Official HQC v5.1.0 PQCkemKAT (hqc-kem kat/hqc-1.rsp, counts 0-2): KeyGen(sk) == pk and
+// Decaps(sk, ct) == ss. (Encaps randomness comes from the NIST DRBG; xcheck covers Encaps.)
+#local func hqc_official_kat() void {
+    var t = read_vectors("stp_eight/tests/vectors/hqc128_kat.txt")
+    var sk [32]uint8; var pk [2241]uint8; var ct [4433]uint8; var ss [32]uint8
+    var ek [2241]uint8; var got [32]uint8
+    var cases uint64 = 0
+    for {
+        // the count is decimal: skip it
+        for t.at < t.b.count && (t.b[t.at] == ' ' || t.b[t.at] == '\n') { t.at += 1 }
+        if t.at >= t.b.count { break }
+        for t.at < t.b.count && t.b[t.at] != ' ' { t.at += 1 }
+        assert(next_tok(*t, sk.data, 32) == 32 && next_tok(*t, pk.data, 2241) == 2241)
+        assert(next_tok(*t, ct.data, 4433) == 4433 && next_tok(*t, ss.data, 32) == 32)
+        stp_hqc128_keygen(sk.data, ek.data)
+        if !check_bytes("hqc128 KAT pk", ek.data, pk.data, 2241) { return }
+        stp_hqc128_decaps(sk.data, null, ct.data, got.data)
+        if !check_bytes("hqc128 KAT ss", got.data, ss.data, 32) { return }
+        cases += 1
+    }
+    if cases == 0 { fmt.Println("FAIL hqc128 official KAT: no cases"); failures += 1; return }
+    fmt.Println("ok   hqc128 official KAT ({} cases)", cases)
+}
+// hqc-kem kat/xcheck-hqc-1.txt (256 cases from the reference C): seed, m, salt from
+// SHAKE256("HQC-XCHECK" || 1 || le32(i)); lines hold SHAKE256(pk), SHAKE256(ct), ss and the
+// implicit-rejection key for ct with byte (97 i + 13) mod |ct| flipped.
+#local func hqc_xcheck(limit uint64) void {
+    var t = read_vectors("stp_eight/tests/vectors/hqc128_xcheck.txt")
+    hqc_xcheck_tok(*t, limit)
+}
+// The first two xcheck lines inline, for targets whose test runner has no file system
+// (the arm64 emulator).
+#local var hqc_xcheck_inline = "0 1796e32b9c82001c9a41d62a88bc4121e538f3b4430c037ae47b02aba1a4a9b7 13d612008e6e8a7230942b5881946ff8ea3161376bce94af240f4d7fcfc93d79 66dd6dd2ad3e233ba875dac81d586abe0202621af796ed25522afffddc94ae88 b0e80a71687913f6b00659275c428a248326b690582741c8a73bb1af02f4e7ea\n1 54bfd564a45b0f0d0852c1a53732c33e49d5a8a82b6ca94ba9c4802f8d2e5f5f 5431aeac2eed5ada4dacfe969f3207009897ac9ab78628e7264fa7b43edda04a 887e818204d22e4422d47afaebe20fb1a8c7e1138aafe0b551b6e446c5b42e1f 41206859cf2fb304d47733251545039a91054c0b705930b72fe285e4324018ac\n"
+#local func hqc_xcheck_tok(t *Tok, limit uint64) void {
+    var idx [8]uint8; var hpk [32]uint8; var hct [32]uint8; var wss [32]uint8; var wrej [32]uint8
+    var rnd [64]uint8; var ek [2241]uint8; var ct [4433]uint8; var ss [32]uint8; var ss2 [32]uint8; var h [32]uint8
+    var cases uint64 = 0
+    for cases < limit {
+        // the index is decimal, not hex: skip it as a token
+        for t.at < t.b.count && (t.b[t.at] == ' ' || t.b[t.at] == '\n') { t.at += 1 }
+        if t.at >= t.b.count { break }
+        for t.at < t.b.count && t.b[t.at] != ' ' { t.at += 1 }
+        assert(next_tok(t, hpk.data, 32) == 32 && next_tok(t, hct.data, 32) == 32)
+        assert(next_tok(t, wss.data, 32) == 32 && next_tok(t, wrej.data, 32) == 32)
+        var pre = [15]uint8{'H', 'Q', 'C', '-', 'X', 'C', 'H', 'E', 'C', 'K', 1, 0, 0, 0, 0}
+        pre[11] = (cases & 255).(uint8); pre[12] = ((cases >> 8) & 255).(uint8)
+        stp_shake256(pre.data, 15, rnd.data, 64)
+        stp_hqc128_keygen(rnd.data, ek.data)
+        stp_shake256(ek.data, 2241, h.data, 32)
+        if !check_bytes("hqc128 xcheck pk", h.data, hpk.data, 32) { fmt.Println("  case {}", cases); return }
+        stp_hqc128_encaps(ek.data, rnd.data + 32, rnd.data + 48, ct.data, ss.data)
+        stp_shake256(ct.data, 4433, h.data, 32)
+        if !check_bytes("hqc128 xcheck ct", h.data, hct.data, 32) { fmt.Println("  case {}", cases); return }
+        if !check_bytes("hqc128 xcheck ss", ss.data, wss.data, 32) { fmt.Println("  case {}", cases); return }
+        stp_hqc128_decaps(rnd.data, ek.data, ct.data, ss2.data)
+        if !check_bytes("hqc128 xcheck decaps", ss2.data, wss.data, 32) { fmt.Println("  case {}", cases); return }
+        ct[(97 * cases + 13) % 4433] ^= 1
+        stp_hqc128_decaps(rnd.data, null, ct.data, ss2.data)
+        if !check_bytes("hqc128 xcheck implicit rejection", ss2.data, wrej.data, 32) { fmt.Println("  case {}", cases); return }
+        cases += 1
+    }
+    if cases == 0 { fmt.Println("FAIL hqc128 xcheck: no cases"); failures += 1; return }
+    fmt.Println("ok   hqc128 xcheck ({} cases, clmul level {})", cases, stp_hqc128_clmul_level())
+}
+
+// "[section]" / "key = hex" vector files (pq-c pq_vectors_c.txt, Rust pq3_vectors.txt).
+// Returns the value's byte length (0 when absent); section "" matches a file without sections.
+#local func has_at(line []uint8, at ssize, s string) bool {
+    if line.count < at + s.count { return false }
+    for var i ssize = 0; i < s.count { if line[at + i] != s[i] { return false }; i += 1 }
+    return true
+}
+#local func kv_get(b []uint8, section string, key string, out [*]uint8, cap uint64) uint64 {
+    var at ssize = 0
+    var in_section = section.count == 0
+    for at < b.count {
+        var end = at
+        for end < b.count && b[end] != '\n' { end += 1 }
+        var line = b[at : end]
+        if line.count > 0 && line[0] == '[' {
+            in_section = line.count == section.count + 2 && has_at(line, 1, section) && line[line.count - 1] == ']'
+        } else if in_section && line.count > key.count + 3 && has_at(line, 0, key) && line[key.count] == ' ' && line[key.count + 1] == '=' {
+            var h0 = key.count + 3
+            var n = ((line.count - h0) / 2).(uint64)
+            assert(n <= cap, "vector value too long")
+            for var i uint64 = 0; i < n { out[i] = (nib(line[h0 + (2 * i).(ssize)]) << 4) | nib(line[h0 + (2 * i + 1).(ssize)]); i += 1 }
+            return n
+        }
+        at = end + 1
+    }
+    return 0
+}
+#local var vbuf [16384]uint8
+#local var vbuf2 [16384]uint8
+#local func kv_check(b []uint8, section string, key string, got [*]uint8, n uint64) bool {
+    var len = kv_get(b, section, key, vbuf2.data, 16384)
+    if len != n { fmt.Println("FAIL {} {}: vector length {} want {}", section, key, len, n); failures += 1; return false }
+    return check_bytes(fmt.Sprint("{} {}", section, key), got, vbuf2.data, n)
+}
+// pq-c cross-check vectors: ML-KEM-768 and HQC-128 keygen/encaps/decaps/reject.
+#local func c_kem_vectors() void {
+    var ok = false
+    var b = files.ReadAll("stp_eight/tests/vectors/pq_vectors_c.txt", ok: *ok)
+    assert(ok, "vector file missing (run from the repository root)")
+    var ek [2241]uint8; var dk [2400]uint8; var ct [4433]uint8; var ss [32]uint8; var m [32]uint8; var salt [16]uint8; var seed [64]uint8
+    var n uint64 = 0
+    for var i uint64 = 0; i < 16 {
+        var sec = fmt.Sprint("mlkem.{}", i)
+        if kv_get(b, sec, "seed_d_z", seed.data, 64) != 64 { break }
+        kv_get(b, sec, "m", m.data, 32)
+        stp_mlkem768_keygen(seed.data, ek.data, dk.data)
+        if !kv_check(b, sec, "ek", ek.data, 1184) || !kv_check(b, sec, "dk", dk.data, 2400) { return }
+        stp_mlkem768_encaps(ek.data, m.data, ct.data, ss.data)
+        if !kv_check(b, sec, "ct", ct.data, 1088) || !kv_check(b, sec, "ss", ss.data, 32) { return }
+        stp_mlkem768_decaps(dk.data, ct.data, ss.data)
+        if !kv_check(b, sec, "ss", ss.data, 32) { return }
+        ct[(97 * i + 13) % 1088] ^= 1
+        stp_mlkem768_decaps(dk.data, ct.data, ss.data)
+        if !kv_check(b, sec, "ss_reject", ss.data, 32) { return }
+        n += 1; i += 1
+    }
+    if n == 0 { fmt.Println("FAIL pq-c vectors: none read"); failures += 1; return }
+    fmt.Println("ok   pq-c mlkem768 vectors ({})", n)
+    n = 0
+    for var i uint64 = 0; i < 16 {
+        var sec = fmt.Sprint("hqc.{}", i)
+        if kv_get(b, sec, "seed", seed.data, 64) != 32 { break }
+        kv_get(b, sec, "m", m.data, 32); kv_get(b, sec, "salt", salt.data, 16)
+        stp_hqc128_keygen(seed.data, ek.data)
+        if !kv_check(b, sec, "ek", ek.data, 2241) { return }
+        stp_hqc128_encaps(ek.data, m.data, salt.data, ct.data, ss.data)
+        if !kv_check(b, sec, "ct", ct.data, 4433) || !kv_check(b, sec, "ss", ss.data, 32) { return }
+        stp_hqc128_decaps(seed.data, null, ct.data, ss.data)
+        if !kv_check(b, sec, "ss", ss.data, 32) { return }
+        ct[(97 * i + 13) % 4433] ^= 1
+        stp_hqc128_decaps(seed.data, ek.data, ct.data, ss.data)
+        if !kv_check(b, sec, "ss_reject", ss.data, 32) { return }
+        n += 1; i += 1
+    }
+    fmt.Println("ok   pq-c hqc128 vectors ({})", n)
+}
+
+// pqIK3 identities and full handshakes, against pq-c and Rust vectors. The random streams
+// are fed back in; both messages, the handshake hash and the Split() keys must match.
+#local var pq3_ini Stp_Pq3_Initiator
+#local var pq3_res Stp_Pq3_Responder
+#local var pq3_idi Stp_Pq3_Identity
+#local var pq3_idr Stp_Pq3_Identity
+#local var pq3_m1 [12980]uint8
+#local var pq3_m2 [11098]uint8
+#local func pq3_case(b []uint8, sec string, split_keys bool) bool {
+    var seed [128]uint8; var offer [513]uint8; var choice [8]uint8; var ri [192]uint8; var rr [160]uint8
+    var got_choice [8]uint8; var ei Stp_Pq3_Established; var er Stp_Pq3_Established
+    if kv_get(b, sec, "initiator_seed", seed.data, 128) != 128 { return false }
+    stp_pq3_identity_from_seed(*pq3_idi, seed.data)
+    assert(kv_get(b, sec, "responder_seed", seed.data, 128) == 128)
+    stp_pq3_identity_from_seed(*pq3_idr, seed.data)
+    if !kv_check(b, sec, "initiator_id", pq3_idi.id.data, 32) || !kv_check(b, sec, "responder_id", pq3_idr.id.data, 32) { return false }
+    if kv_get(b, sec, "initiator_blob", vbuf.data, 16384) == 3457 {
+        if !kv_check(b, sec, "initiator_blob", pq3_idi.blob.data, 3457) || !kv_check(b, sec, "responder_blob", pq3_idr.blob.data, 3457) { return false }
+    }
+    assert(kv_get(b, sec, "offer", offer.data, 513) == 513 && kv_get(b, sec, "choice", choice.data, 8) == 8)
+    assert(kv_get(b, sec, "initiator_random", ri.data, 192) == 192 && kv_get(b, sec, "responder_random", rr.data, 160) == 160)
+    if !stp_pq3_blob_valid(pq3_idr.blob.data) { fmt.Println("FAIL {} responder blob invalid", sec); failures += 1; return false }
+    stp_pq3_write_message_1(*pq3_ini, *pq3_idi, pq3_idr.blob.data, offer.data, ri.data, pq3_m1.data)
+    if !kv_check(b, sec, "message_1", pq3_m1.data, 12980) { return false }
+    if !stp_pq3_read_message_1(*pq3_res, *pq3_idr, pq3_m1.data) { fmt.Println("FAIL {} read_message_1", sec); failures += 1; return false }
+    if !check_bytes("pq3 offer", pq3_res.offer.data, offer.data, 513) || !check_bytes("pq3 peer id", pq3_res.peer_id.data, pq3_idi.id.data, 32) { return false }
+    stp_pq3_write_message_2(*pq3_res, choice.data, rr.data, pq3_m2.data, *er)
+    if !kv_check(b, sec, "message_2", pq3_m2.data, 11098) { return false }
+    // A corrupted message 2 fails and leaves the initiator able to read the real one.
+    pq3_m2[11080] ^= 1
+    if stp_pq3_read_message_2(*pq3_ini, pq3_m2.data, *ei, got_choice.data) { fmt.Println("FAIL {} corrupted message_2 accepted", sec); failures += 1; return false }
+    pq3_m2[11080] ^= 1
+    if !stp_pq3_read_message_2(*pq3_ini, pq3_m2.data, *ei, got_choice.data) { fmt.Println("FAIL {} read_message_2", sec); failures += 1; return false }
+    if !check_bytes("pq3 choice", got_choice.data, choice.data, 8) { return false }
+    if !kv_check(b, sec, "handshake_hash", ei.handshake_hash.data, 32) || !check_bytes("pq3 responder hash", er.handshake_hash.data, ei.handshake_hash.data, 32) { return false }
+    if !check_bytes("pq3 i2r", er.i2r.data, ei.i2r.data, 32) || !check_bytes("pq3 r2i", er.r2i.data, ei.r2i.data, 32) { return false }
+    if split_keys {
+        if !kv_check(b, sec, "split_i2r", ei.i2r.data, 32) || !kv_check(b, sec, "split_r2i", ei.r2i.data, 32) { return false }
+    } else {
+        // Rust: ChaCha20-Poly1305("pq3 test vector", nonce 0, AD "ad") under the Split() keys.
+        var pt = "pq3 test vector"; var ad = "ad"; var nonce [12]uint8; var ct [31]uint8
+        for var i uint64 = 0; i < 12 { nonce[i] = 0; i += 1 }
+        chacha20_poly1305_encrypt(ei.i2r.data, nonce.data, ad.data, 2, pt.data, 15, ct.data, ct.data + 15)
+        if !kv_check(b, sec, "transport_i2r_nonce0_ad_ad", ct.data, 31) { return false }
+        chacha20_poly1305_encrypt(ei.r2i.data, nonce.data, ad.data, 2, pt.data, 15, ct.data, ct.data + 15)
+        if !kv_check(b, sec, "transport_r2i_nonce0_ad_ad", ct.data, 31) { return false }
+    }
+    stp_pq3_initiator_wipe(*pq3_ini)
+    return true
+}
+#local func pq3_vectors() void {
+    var ok = false
+    var b = files.ReadAll("stp_eight/tests/vectors/pq_vectors_c.txt", ok: *ok)
+    assert(ok, "vector file missing (run from the repository root)")
+    var seed [128]uint8
+    var n uint64 = 0
+    for var i uint64 = 0; i < 8 {
+        var sec = fmt.Sprint("identity.{}", i)
+        if kv_get(b, sec, "seed", seed.data, 128) != 128 { break }
+        stp_pq3_identity_from_seed(*pq3_idi, seed.data)
+        if !kv_check(b, sec, "blob", pq3_idi.blob.data, 3457) || !kv_check(b, sec, "id", pq3_idi.id.data, 32) { return }
+        if !stp_pq3_blob_matches(pq3_idi.blob.data, pq3_idi.id.data) { fmt.Println("FAIL blob_matches"); failures += 1; return }
+        n += 1; i += 1
+    }
+    if n == 0 { fmt.Println("FAIL pq-c identity vectors: none"); failures += 1; return }
+    fmt.Println("ok   pq-c pq3 identities ({})", n)
+    n = 0
+    for var i uint64 = 0; i < 8 {
+        if !pq3_case(b, fmt.Sprint("pq3.{}", i), true) { break }
+        n += 1; i += 1
+    }
+    if n != 3 { fmt.Println("FAIL pq-c pq3 handshakes: {} of 3", n); failures += 1; return }
+    fmt.Println("ok   pq-c pq3 handshakes ({})", n)
+    var r = files.ReadAll("stp_eight/tests/vectors/pq3_vectors_rust.txt", ok: *ok)
+    assert(ok, "vector file missing (run from the repository root)")
+    if pq3_case(r, "", false) { fmt.Println("ok   rust pq3 vector") } else { fmt.Println("FAIL rust pq3 vector"); failures += 1 }
+}
+
+// Framing: encode -> strict decode -> reassemble for each pq message, plus the pacer schedule.
+#local var wire_flight [13440]uint8
+#local var wire_body [13020]uint8
+#local func pq_wire_checks() void {
+    var hs = [8]uint8{1, 2, 3, 4, 5, 6, 7, 8}
+    var prefix uint64 = 0
+    var asm Stp_Pq_Assembly
+    // ClientHello: message 1 from the last handshake case.
+    stp_pq_encode_client_hello(wire_flight.data, hs.data, pq3_m1.data)
+    stp_pq_assembly_reset(*asm, STP_PQ_CH_FRAGMENTS)
+    var last uint64 = 0
+    var i uint64 = STP_PQ_CH_FRAGMENTS
+    for i > 0 {
+        i -= 1
+        var d = wire_flight.data + i * STP_PQ_DATAGRAM
+        var idx = stp_pq_decode_ch_fragment(d, STP_PQ_DATAGRAM)
+        if idx != i || !stp_equal(d + 6, hs.data, 8) { fmt.Println("FAIL ch decode {}", i); failures += 1; return }
+        last = stp_pq_assembly_add(*asm, idx, wire_body.data, STP_PQ3_MSG1_LEN, STP_PQ_HELLO_SLICE, d + STP_PQ_HELLO_HEADER)
+    }
+    if last != 3 || !check_bytes("ch reassembly", wire_body.data, pq3_m1.data, STP_PQ3_MSG1_LEN) { failures += 1; return }
+    var d29 = wire_flight.data + 29 * STP_PQ_DATAGRAM
+    d29[447] = 1
+    if stp_pq_decode_ch_fragment(d29, 448) != 255 { fmt.Println("FAIL ch padding accepted"); failures += 1; return }
+    if stp_pq_decode_ch_fragment(wire_flight.data, 447) != 255 { fmt.Println("FAIL short ch accepted"); failures += 1; return }
+    // ServerHello
+    stp_pq_encode_server_hello(wire_flight.data, 0x1234, hs.data, pq3_m2.data)
+    stp_pq_assembly_reset(*asm, STP_PQ_SH_FRAGMENTS)
+    for var j uint64 = 0; j < STP_PQ_SH_FRAGMENTS {
+        var d = wire_flight.data + j * STP_PQ_DATAGRAM
+        var idx = stp_pq_decode_sh_fragment(d, STP_PQ_DATAGRAM, *prefix)
+        if idx != j || prefix != 0x1234 || stp_pq_classify_selector(d, 448) != 255 { fmt.Println("FAIL sh decode {}", j); failures += 1; return }
+        last = stp_pq_assembly_add(*asm, idx, wire_body.data, STP_PQ3_MSG2_LEN, STP_PQ_HELLO_SLICE, d + STP_PQ_HELLO_HEADER)
+        if j == 3 && stp_pq_assembly_add(*asm, idx, wire_body.data, STP_PQ3_MSG2_LEN, STP_PQ_HELLO_SLICE, d + STP_PQ_HELLO_HEADER) != 1 { fmt.Println("FAIL sh duplicate"); failures += 1; return }
+        j += 1
+    }
+    if last != 3 || !check_bytes("sh reassembly", wire_body.data, pq3_m2.data, STP_PQ3_MSG2_LEN) { failures += 1; return }
+    // KeyFetch
+    var id [32]uint8; var got [32]uint8
+    stp_pq_encode_kf_request(wire_flight.data, pq3_idr.id.data)
+    if stp_pq_classify_selector(wire_flight.data, 448) != STP_PQ_KF_REQUEST_INDEX || !stp_pq_decode_kf_request(wire_flight.data, 448, got.data) || !check_bytes("kf request id", got.data, pq3_idr.id.data, 32) { failures += 1; return }
+    stp_pq_encode_kf_response(wire_flight.data, stp_pq_sender_prefix(pq3_idr.id.data), pq3_idr.blob.data)
+    stp_pq_assembly_reset(*asm, STP_PQ_KF_FRAGMENTS)
+    for var j uint64 = 0; j < STP_PQ_KF_FRAGMENTS {
+        var d = wire_flight.data + j * STP_PQ_DATAGRAM
+        var idx = stp_pq_decode_kf_response(d, 448, *prefix)
+        if idx != j || prefix != stp_pq_sender_prefix(pq3_idr.id.data) || stp_pq_decode_sh_fragment(d, 448, *prefix) != 255 { fmt.Println("FAIL kf decode {}", j); failures += 1; return }
+        last = stp_pq_assembly_add(*asm, idx, wire_body.data, STP_PQ3_BLOB_LEN, STP_PQ_KF_SLICE, d + 6)
+        j += 1
+    }
+    if last != 3 || !stp_pq3_blob_matches(wire_body.data, pq3_idr.id.data) { fmt.Println("FAIL kf reassembly"); failures += 1; return }
+    // A Noise IK ServerHello prefix (code 0xff) is not a pq reply.
+    var ik = [6]uint8{0x34, 0x12, 0xff, 0xff, 0xff, 0xff}
+    if stp_pq_classify_reply(ik.data, 6, *prefix) != 255 { fmt.Println("FAIL ik reply classified as pq"); failures += 1; return }
+    // Pacer: 3 copies, spacing 0.1792/4.48/44.8 ms, 10 ms gaps.
+    var p Stp_Pq_Pacer
+    stp_pq_pacer_start(*p, 30, 1000)
+    var end = stp_pq_pacer_scheduled_end(*p)
+    var sent uint64 = 0; var now uint64 = 1000; var lastdue uint64 = 0
+    for !stp_pq_pacer_done(*p) {
+        now = stp_pq_pacer_next_due(*p)
+        lastdue = now
+        if stp_pq_pacer_take(*p, now) == 255 { fmt.Println("FAIL pacer"); failures += 1; return }
+        sent += 1
+    }
+    if sent != 90 || end != 1000 + stp_pq_three_copy_duration(30) || stp_pq_pacer_scheduled_end(*p) != end || lastdue != end - 44800000 {
+        fmt.Println("FAIL pacer schedule sent {} end {} lastdue {}", sent, end, lastdue); failures += 1; return
+    }
+    fmt.Println("ok   pq wire framing, reassembly and pacer")
+}
+
+func main(args []string) void {
+    var long = args.count >= 2 && args[1] == "long"
+    keccak_vectors()
+    mlkem_modulus_check()
+    mlkem_accumulated(100, "8d65b902f28edc683cebee2872962fd165a4d197c9e24ec74caa4470270df0b7")
+    if long { mlkem_accumulated(10000, "f959d18d3d1180121433bf0e05f11e7908cf9d03edc150b2b07cb90bef5bc1c1") }
+    hqc_official_kat()
+    c_kem_vectors()
+    pq3_vectors()
+    pq_wire_checks()
+    var inl = Tok{b: hqc_xcheck_inline.([]uint8), at: 0}
+    hqc_xcheck_tok(*inl, 2)
+    if long { hqc_xcheck(256) } else { hqc_xcheck(32) }
+    // The software carry-less multiply must agree with the hardware one.
+    stp_hqc128_set_clmul_level(0)
+    hqc_xcheck(4)
+    stp_hqc128_set_clmul_level(0xff)
+    if failures != 0 { fmt.Println("FAILED {}", failures); os.Exit(1) }
+    fmt.Println("PASS")
+}

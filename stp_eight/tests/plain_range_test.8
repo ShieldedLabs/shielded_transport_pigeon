@@ -1,0 +1,92 @@
+// plain_range_test: the non-incremental plain path (sorted range array) must not let
+// a hostile peer grow one message's range list without bound. Tiny disjoint
+// fragments of a 2 MiB message, sent high offset first (every insert at the front),
+// are withheld once STP_RX_PLAIN_RANGES_MAX ranges exist; fragments that touch an
+// existing range still land, and the message still completes byte-exact.
+// Without the cap the first phase is ~1M front inserts into a growing array.
+// Port of lingua_brevis cōdex/transport_stp/bench/plain_range_test.lbc.
+// Build and run: 8.exe stp_eight/tests/plain_range_test.8 -out build/tests/plain_range_test
+//                build/tests/plain_range_test     prints "ok plain_range_test ...", exit 0
+#import rx "../stp/receive/receiver"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
+#import wire "../stp/wire"
+#import fmt "format"
+#import os "os"
+
+func check(yes bool, why string) void {
+    if !yes {
+        fmt.Println("FAIL plain_range_test {}", why)
+        os.Exit((1).(sint32))
+    }
+}
+
+func feed(r *rx.Stp_Receiver, f *wire.Stp_Frame, out *rx.Stp_Receive_Result, offset uint64, byte [*]uint8, kind uint64) uint64 {
+    f.kind = kind
+    f.id = (1).(uint64)
+    f.offset = offset
+    f.data = byte
+    f.data_len = (1).(uint64)
+    return rx.stp_receive_frame(r, f, (1000000000).(uint64), (1000).(uint64), out)
+}
+
+var memory mem.Stp_Memory
+var receiver rx.Stp_Receiver
+var frame wire.Stp_Frame
+var result rx.Stp_Receive_Result
+var cell [8]uint8
+
+func main() void {
+    var total uint64 = wire.STP_MAX_UNIT_BYTES.(uint64)
+    var bytes uint64 = rx.stp_receiver_workspace_bound(total)
+    check(bytes != 0, "workspace bound")
+    check(lmem.stp_linux_memory_init(*memory, (1 << 32).(uint64), (1 << 30).(uint64)), "memory")
+    var work [*]uint8 = mem.stp_memory_alloc(*memory, bytes)
+    check(work != null, "workspace")
+    var r = *receiver
+    check(rx.stp_receiver_init(r, total, work, bytes), "receiver init")
+    check(r.incremental == 0, "non-incremental default")
+    var f = *frame
+    var out = *result
+    var byte [*]uint8 = (*cell[0]).([*]uint8)
+    var accepted uint64 = 0
+    var withheld uint64 = 0
+    var off uint64 = total
+    for off >= 2 {
+        off -= 2
+        byte[0] = (off & 255).(uint8)
+        var flags = feed(r, f, out, off, byte, (2).(uint64))
+        check((flags & (rx.STP_RX_CLOSE | rx.STP_RX_STOP).(uint64)) == 0, "close on a disjoint fragment")
+        if (flags & rx.STP_RX_WITHHOLD.(uint64)) != 0 {
+            withheld += 1
+        } else {
+            accepted += 1
+        }
+    }
+    fmt.Println("disjoint: accepted {} withheld {}", accepted, withheld)
+    check(accepted == rx.STP_RX_PLAIN_RANGES_MAX.(uint64), "accepted ranges != cap")
+    check(withheld == total / 2 - rx.STP_RX_PLAIN_RANGES_MAX.(uint64), "withheld count")
+    // Fill downward from the top: each fragment touches the range above it.
+    var complete uint64 = 0
+    off = total
+    for off > 0 {
+        off -= 1
+        byte[0] = (off & 255).(uint8)
+        var kind uint64 = 2
+        if off == total - 1 {
+            kind = 3
+        }
+        var flags = feed(r, f, out, off, byte, kind)
+        check((flags & (rx.STP_RX_WITHHOLD | rx.STP_RX_CLOSE | rx.STP_RX_STOP).(uint64)) == 0, "touching fragment refused")
+        if (flags & rx.STP_RX_COMPLETE.(uint64)) != 0 {
+            complete += 1
+            check(out.len == total, "completed length")
+            for i := (0).(uint64); i < total {
+                check(out.data[i] == (i & 255).(uint8), "completed bytes")
+                i += 1
+            }
+        }
+    }
+    check(complete == 1, "message did not complete")
+    fmt.Println("ok plain_range_test cap {}", rx.STP_RX_PLAIN_RANGES_MAX.(uint64))
+}

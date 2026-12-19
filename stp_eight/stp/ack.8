@@ -1,0 +1,298 @@
+// Port of Shielded Labs ack.rs at fc4d161c1123190860c39ca8a218e9a2d59f9d10, MIT.
+using #import _ "wire"
+using #import _ "sequence"
+
+const STP_ACK_BYTES uint64 = 152
+const STP_ACK_BITMAP_BITS uint64 = 960
+
+type Stp_Bitmap_Ack struct {
+   highest uint64
+   receipt_base uint64
+   sample_seq uint64
+   sample_udp_payload_bytes uint64
+   delay_us uint64
+   ce_count uint64
+   bitmap [15]uint64
+}
+
+func stp_ack_contains(a *Stp_Bitmap_Ack, seq uint64) bool {
+   if seq < a.receipt_base || seq - a.receipt_base >= STP_ACK_BITMAP_BITS { return false }
+   var bit = seq - a.receipt_base
+   return (a.bitmap[bit / 64] & (1.(uint64) << (bit & 63))) != 0
+}
+
+func stp_ack_encode(a *Stp_Bitmap_Ack, out152 [*]uint8) void {
+   stp_store_le(out152, 8, a.receipt_base)
+   stp_store_le(out152 + 8, 8, a.sample_seq)
+   stp_store_le(out152 + 16, 8, a.ce_count)
+   stp_store_le(out152 + 24, 4, a.delay_us)
+   out152[28] = 1
+   out152[29] = 0
+   stp_store_le(out152 + 30, 2, a.sample_udp_payload_bytes)
+   for i := 0.(uint64); i < 15 {
+      stp_store_le(out152 + (32 + i * 8).(usize), 8, a.bitmap[i])
+      i += 1
+   }
+}
+
+func stp_ack_decode(input [*]uint8, len uint64, a *Stp_Bitmap_Ack) bool {
+   if len != 152 { return false }
+   if input[28] != 1 || input[29] != 0 || stp_load_le(input + 30, 2) == 0 { return false }
+   var base = stp_load_le(input, 8)
+   var sample = stp_load_le(input + 8, 8)
+   if base >= STP_ACK_SPACE || sample >= STP_ACK_SPACE { return false }
+   a.receipt_base = base
+   a.sample_seq = sample
+   a.highest = sample
+   a.ce_count = stp_load_le(input + 16, 8)
+   a.delay_us = stp_load_le(input + 24, 4)
+   a.sample_udp_payload_bytes = stp_load_le(input + 30, 2)
+   for i := 0.(uint64); i < 15 {
+      var word = stp_load_le(input + (32 + i * 8).(usize), 8)
+      a.bitmap[i] = word
+      if word != 0 {
+         var bit uint64 = 63
+         for ((word >> bit) & 1) == 0 { bit -= 1 }
+         var seq = base + i * 64 + bit
+         if seq >= STP_ACK_SPACE { return false }
+         if seq > a.highest { a.highest = seq }
+      }
+      i += 1
+   }
+   return true
+}
+
+type Stp_Ack_Page struct {
+   base uint64
+   repeats uint64
+   // Receipts arrived since this page was last sent; see stp_ack_feedback_deadline.
+   fresh bool
+}
+
+type Stp_Ack_Receiver struct {
+   receipts Stp_Replay_Space
+   sample_seq uint64
+   sample_time_ns uint64
+   sample_udp_payload_bytes uint64
+   ce_count uint64
+   pending uint64
+   last_arrival_ns uint64
+   has_last_arrival bool
+   mean_gap_ns uint64
+   gap_seq uint64
+   has_gap bool
+   gap_since_ns uint64
+   last_ack_ns uint64
+   has_last_ack bool
+   pages [276]Stp_Ack_Page
+   page_count uint64
+}
+
+// Eight has one result: shared multi-return convention F_Result{v0,v1}
+// = (every, max_delay).
+type stp_ack_policy_Result struct {
+   v0 uint64
+   v1 uint64
+}
+
+func stp_ack_receiver_init(r *Stp_Ack_Receiver) void {
+   stp_ack_receiver_init_ready(r, false)
+}
+
+func stp_ack_receiver_init_ready(r *Stp_Ack_Receiver, precleared bool) void {
+   stp_replay_init_ready(*r.receipts, precleared)
+   r.sample_seq = 0
+   r.sample_time_ns = 0
+   r.sample_udp_payload_bytes = 0
+   r.ce_count = 0
+   r.pending = 0
+   r.last_arrival_ns = 0
+   r.has_last_arrival = false
+   r.mean_gap_ns = 1000000
+   r.gap_seq = 0
+   r.has_gap = false
+   r.gap_since_ns = 0
+   r.last_ack_ns = 0
+   r.has_last_ack = false
+   r.page_count = 0
+}
+
+#local func stp_ack_min(a uint64, b uint64) uint64 {
+   if a < b { return a }
+   return b
+}
+#local func stp_ack_max(a uint64, b uint64) uint64 {
+   if a > b { return a }
+   return b
+}
+#local func stp_ack_sat_add(a uint64, b uint64) uint64 {
+   if b > 0xffff_ffff_ffff_ffff - a { return 0xffff_ffff_ffff_ffff }
+   return a + b
+}
+#local func stp_ack_sat_sub(a uint64, b uint64) uint64 {
+   if b > a { return 0 }
+   return a - b
+}
+
+func stp_ack_policy(r *Stp_Ack_Receiver, rtt_us uint64, wire_bytes uint64) stp_ack_policy_Result {
+   return stp_ack_policy_gap(r.mean_gap_ns, rtt_us, wire_bytes)
+}
+
+func stp_ack_policy_gap(mean_gap_ns uint64, rtt_us uint64, wire_bytes uint64) stp_ack_policy_Result {
+   var pps = 1000000000 / stp_ack_max(mean_gap_ns, 1)
+   var width = stp_ack_max(wire_bytes, 1)
+   var budget_packets = (174 * 50 + width - 1) / width
+   var minimum = stp_ack_min(stp_ack_max(8, budget_packets), 64)
+   var n = stp_ack_min(stp_ack_max((pps + 999) / 1000, minimum), 64)
+   var budget_us = n * mean_gap_ns / 1000
+   var t = stp_ack_min(stp_ack_max(stp_ack_min(stp_ack_max(rtt_us / 8, 1000), 10000), budget_us), 10000)
+   return stp_ack_policy_Result{v0: n, v1: t}
+}
+
+func stp_ack_receive(r *Stp_Ack_Receiver, seq uint64, now uint64, ce bool, timer *uint64, rtt_us uint64, wire_bytes uint64) bool {
+   if wire_bytes == 0 || wire_bytes > 65535 || seq >= STP_ACK_SPACE { return false }
+   var had_highest = r.receipts.has_highest
+   var old_highest = r.receipts.highest
+   if had_highest && seq < stp_ack_sat_sub(old_highest, STP_REPLAY_BITS - 1) { return false }
+   if !stp_replay_commit(*r.receipts, seq) {
+      var deadline = now
+      if r.has_last_ack { deadline = stp_ack_sat_add(r.last_ack_ns, stp_ack_max(rtt_us * 1000 / 16, 1000000)) }
+      timer.* = stp_ack_min(timer.*, deadline)
+      return false
+   }
+   r.sample_seq = seq
+   r.sample_time_ns = now
+   r.sample_udp_payload_bytes = wire_bytes
+   if ce { r.ce_count = stp_ack_sat_add(r.ce_count, 1) }
+   var floor = stp_ack_sat_sub(r.receipts.highest, STP_REPLAY_BITS - 1)
+   var retained uint64 = 0
+   for i := 0.(uint64); i < r.page_count {
+      if stp_ack_sat_add(r.pages[i].base, 960) > floor {
+         r.pages[retained].base = r.pages[i].base
+         r.pages[retained].repeats = r.pages[i].repeats
+         r.pages[retained].fresh = r.pages[i].fresh
+         retained += 1
+      }
+      i += 1
+   }
+   r.page_count = retained
+   var page = seq / 960 * 960
+   var found = false
+   for i := 0.(uint64); i < r.page_count {
+      if r.pages[i].base == page {
+         r.pages[i].repeats = 3
+         r.pages[i].fresh = true
+         found = true
+      }
+      i += 1
+   }
+   if !found {
+      r.pages[r.page_count].base = page
+      r.pages[r.page_count].repeats = 3
+      r.pages[r.page_count].fresh = true
+      r.page_count += 1
+   }
+   if r.has_last_arrival {
+      var gap = stp_ack_min(stp_ack_max(stp_ack_sat_sub(now, r.last_arrival_ns), 1000), 100000000)
+      r.mean_gap_ns = (r.mean_gap_ns * 7 + gap) / 8
+   }
+   r.last_arrival_ns = now
+   r.has_last_arrival = true
+   var pol = stp_ack_policy(r, rtt_us, wire_bytes)
+   var every = pol.v0
+   var max_delay = pol.v1
+   r.pending = stp_ack_min(r.pending + 1, 65535)
+   var highest = r.receipts.highest
+   if had_highest && seq > old_highest + 1 && !r.has_gap {
+      r.gap_seq = old_highest + 1
+      r.has_gap = true
+      r.gap_since_ns = now
+   }
+   if r.has_gap {
+      var gap = stp_ack_max(r.gap_seq, stp_ack_sat_sub(highest, STP_REPLAY_BITS - 1))
+      for gap <= highest && !stp_replay_fresh(*r.receipts, gap) { gap += 1 }
+      r.gap_seq = gap
+      r.has_gap = gap <= highest
+   }
+   var due = now
+   if had_highest && r.pending < stp_ack_max(every, 1) { due = stp_ack_sat_add(now, max_delay * 1000) }
+   var reorder_ns = stp_ack_max(rtt_us * 1000 / 16, 1000000)
+   if ce || r.has_gap {
+      var matured = now
+      if !ce && stp_ack_sat_sub(highest, r.gap_seq) < 16 { matured = stp_ack_max(stp_ack_sat_add(r.gap_since_ns, reorder_ns), now) }
+      var guard_ns = stp_ack_max(reorder_ns, stp_ack_min(every * r.mean_gap_ns, max_delay * 1000))
+      var earliest = matured
+      if r.has_last_ack { earliest = stp_ack_max(matured, stp_ack_sat_add(r.last_ack_ns, guard_ns)) }
+      due = stp_ack_min(due, earliest)
+   }
+   timer.* = stp_ack_min(timer.*, due)
+   return true
+}
+
+func stp_ack_snapshot(r *Stp_Ack_Receiver, now uint64, a *Stp_Bitmap_Ack) void {
+   var highest = r.receipts.highest
+   var base = stp_ack_sat_sub(highest, 959)
+   if r.page_count != 0 { base = r.pages[0].base }
+   var floor = stp_ack_sat_sub(highest, STP_REPLAY_BITS - 1)
+   a.receipt_base = base
+   a.sample_seq = r.sample_seq
+   a.highest = r.sample_seq
+   a.ce_count = r.ce_count
+   a.sample_udp_payload_bytes = r.sample_udp_payload_bytes
+   a.delay_us = stp_ack_min(stp_ack_sat_sub(now, r.sample_time_ns) / 1000, 0xffff_ffff)
+   for i := 0.(uint64); i < 15 {
+      a.bitmap[i] = 0
+      i += 1
+   }
+   for bit := 0.(uint64); bit < 960 {
+      var seq = base + bit
+      if r.receipts.has_highest && seq >= floor && seq <= highest && !stp_replay_fresh(*r.receipts, seq) {
+         a.bitmap[bit / 64] |= 1.(uint64) << (bit & 63)
+         if seq > a.highest { a.highest = seq }
+      }
+      bit += 1
+   }
+}
+
+func stp_ack_sent(r *Stp_Ack_Receiver, now uint64) void {
+   r.pending = 0
+   r.last_ack_ns = now
+   r.has_last_ack = true
+   if r.page_count != 0 {
+      var base = r.pages[0].base
+      var repeats = r.pages[0].repeats
+      for i := 1.(uint64); i < r.page_count {
+         r.pages[i - 1].base = r.pages[i].base
+         r.pages[i - 1].repeats = r.pages[i].repeats
+         r.pages[i - 1].fresh = r.pages[i].fresh
+         i += 1
+      }
+      r.page_count -= 1
+      if repeats > 1 {
+         r.pages[r.page_count].base = base
+         r.pages[r.page_count].repeats = repeats - 1
+         r.pages[r.page_count].fresh = false
+         r.page_count += 1
+      }
+   }
+}
+
+func stp_ack_feedback_deadline(r *Stp_Ack_Receiver, now uint64) uint64 {
+   if r.page_count == 0 { return 0xffff_ffff_ffff_ffff }
+   // Round-robin repeats send one page per ACK. A page with receipts no ACK has
+   // carried yet goes in the next ACK at once: otherwise, while an old page still
+   // repeats, the newest page is reported only every other ACK and its packets
+   // wait two ACK intervals (20 ms with timer-driven ACKs at TU 175), past the
+   // sender's loss timeout (SRTT + 1 ms) - spurious losses that cut the rate.
+   for i := 0.(uint64); i < r.page_count {
+      if r.pages[i].fresh { return now }
+      i += 1
+   }
+   return stp_ack_sat_add(now, 10000000)
+}
+
+func stp_ack_update_ce(previous *uint64, incoming uint64, sent uint64) bool {
+   if incoming <= previous.* || incoming > sent { return false }
+   previous.* = incoming
+   return true
+}

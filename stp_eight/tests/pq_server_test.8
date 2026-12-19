@@ -1,0 +1,185 @@
+// Unit test of stp/pq_server.8 (pqIK3 responder store: ClientHello reassembly,
+// saved ServerHello flight with restart, confirmation, KeyFetch limits, budget).
+//   8.exe stp_eight/tests/pq_server_test.8 -out build/tests/pq_server_test -run
+using #import _ "../stp/wire"
+using #import _ "../stp/pq3"
+using #import _ "../stp/pq_wire"
+using #import _ "../stp/pq_server"
+#import fmt "format"
+#import os "os"
+
+var failures uint64 = 0
+var first_bytes [448]uint8
+
+func check(ok bool, what string) void {
+    if ok { fmt.Println("ok   {}", what) } else { fmt.Println("FAIL {}", what); failures += 1 }
+}
+
+// Sends every datagram due between t0 and t1 (1 us steps of simulated time
+// jumping to the next wake); returns the count.
+func drain(s *Stp_Pq_Server, t0 uint64, t1 uint64, first *Stp_Pq_Out) uint64 {
+    var n uint64 = 0
+    var now = t0
+    var out Stp_Pq_Out
+    for now <= t1 {
+        for stp_pq_server_take(s, now, *out) {
+            if n == 0 && first != null { first.* = out; stp_copy(first_bytes.data, out.data, 448) }
+            n += 1
+        }
+        var w = stp_pq_server_wake(s)
+        if w == 0xffff_ffff_ffff_ffff || w > t1 { break }
+        if w > now { now = w }
+    }
+    return n
+}
+
+func main(args []string) void {
+    var s = stp_pq_server_create(0x1234, 0x5678)
+    check(s != null, "create")
+    var ip [16]uint8
+    ip[15] = 1
+    var local [16]uint8
+    local[15] = 2
+    var msg1 [12980]uint8
+    for var i uint64 = 0; i < 12980 { msg1[i] = (i * 7 + 3).(uint8); i += 1 }
+    var hs [8]uint8
+    for var i uint64 = 0; i < 8 { hs[i] = (i + 1).(uint8); i += 1 }
+    var flight [13440]uint8
+    stp_pq_encode_client_hello(flight.data, hs.data, msg1.data)
+    var body [13020]uint8
+    var ent uint64 = 0
+    var now uint64 = 1000000000
+    var stored uint64 = 0
+    var complete = false
+    for var i uint64 = 0; i < 30 {
+        var ev = stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data + i * 448, 448, body.data, *ent)
+        if ev == STP_PQ_CH_STORED { stored += 1 }
+        if ev == STP_PQ_CH_COMPLETE { complete = true }
+        if i == 3 {
+            check(stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data, 448, body.data, *ent) == STP_PQ_CH_DUPLICATE, "duplicate fragment")
+        }
+        i += 1
+    }
+    check(stored == 29 && complete && ent != 0, "reassembly completes on the 30th fragment")
+    check(stp_equal(body.data, msg1.data, 12980), "body matches msg1")
+    check(stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data, 448, body.data, *ent) == STP_PQ_CH_DUPLICATE, "processing -> duplicate")
+    var sh [11648]uint8
+    for var i uint64 = 0; i < 11648 { sh[i] = (i % 251).(uint8); i += 1 }
+    var blob [3457]uint8
+    for var i uint64 = 0; i < 3457 { blob[i] = (i % 13).(uint8); i += 1 }
+    var digest [32]uint8
+    digest[0] = 9
+    var peer [32]uint8
+    peer[0] = 7
+    check(stp_pq_server_start_reply(s, ent, sh.data, digest.data, peer.data, blob.data, now), "start reply")
+    var first Stp_Pq_Out
+    var sent = drain(s, now, now + 3000000000, *first)
+    check(sent == 78, "ServerHello flight: 3 copies of 26")
+    check(stp_equal(first_bytes.data, sh.data, 448) && first.port == 4000 && stp_equal(first.local_ip.data, local.data, 16), "first datagram and addresses")
+    now += 3000000000
+    // a whole fresh ClientHello copy restarts a finished flight
+    var answered uint64 = 0
+    for var i uint64 = 0; i < 30 {
+        if stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data + i * 448, 448, body.data, *ent) == STP_PQ_CH_ANSWERED { answered += 1 }
+        i += 1
+    }
+    check(answered == 30, "answered fragments")
+    check(drain(s, now, now + 3000000000, null) == 78, "restarted flight")
+    // same body under a new hs_id: copy the saved flight
+    var hs2 [8]uint8
+    hs2[0] = 0xaa
+    stp_pq_encode_client_hello(flight.data, hs2.data, msg1.data)
+    var ent2 uint64 = 0
+    for var i uint64 = 0; i < 30 {
+        stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data + i * 448, 448, body.data, *ent2)
+        i += 1
+    }
+    check(ent2 != 0 && ent2 != ent, "second key completes")
+    var from = stp_pq_server_find_reply(s, digest.data)
+    check(from == ent, "find reply by digest")
+    check(stp_pq_server_copy_reply(s, from, ent2, now), "copy reply")
+    check(drain(s, now, now + 3000000000, *first) == 78, "copied flight runs")
+    check(stp_equal(first_bytes.data + 6, hs2.data, 8), "hs_id rewritten")
+    var b2 [3457]uint8
+    check(stp_pq_server_confirm(s, ip.data, 4000, peer.data, b2.data) && stp_equal(b2.data, blob.data, 3457), "confirm returns blob")
+    check(stp_pq_server_find_reply(s, digest.data) == 0, "confirmed entries closed")
+    // expiry: everything gone after the reply lifetime
+    now += 20000000000
+    var dummy Stp_Pq_Out
+    stp_pq_server_take(s, now, *dummy)
+    check(s.bytes == 0 && s.entries.count == 0 && s.blocks.count == 0, "expiry frees all")
+    // KeyFetch: per-IP bucket allows 6 whole flights (65536 / 10752)
+    var accepted uint64 = 0
+    for var k uint64 = 0; k < 10 {
+        if stp_pq_server_key_fetch(s, now, ip.data, 5000, local.data, blob.data, 0x1234) { accepted += 1 }
+        k += 1
+    }
+    check(accepted == 6, "per-IP KeyFetch limit")
+    check(drain(s, now, now + 2000000000, *first) == 6 * 24, "KeyFetch flights sent")
+    check(first.port == 5000 && first_bytes[0] == 0x34 && first_bytes[5] == 0x40, "KeyFetch response header")
+    check(s.flight_count == 0, "KeyFetch flights removed")
+    // global bucket: 4 MiB / 10752 = 390 flights from distinct IPs
+    now += 10000000000
+    accepted = 0
+    for var k uint64 = 0; k < 500 {
+        ip[0] = (k & 255).(uint8); ip[1] = (k >> 8).(uint8)
+        if stp_pq_server_key_fetch(s, now, ip.data, 5000, local.data, blob.data, 0x1234) { accepted += 1 }
+        k += 1
+    }
+    check(accepted == 390, "global KeyFetch limit")
+    drain(s, now, now + 2000000000, null)
+    // budget: single fragments of distinct handshakes fill 64 MiB at 690 bytes each
+    now += 10000000000
+    stp_pq_server_take(s, now, *dummy)
+    var n uint64 = 0
+    for var k uint64 = 0; k < 120000 {
+        stp_store_le(flight.data + 6, 8, k + 1000)
+        if stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data, 448, body.data, *ent) == STP_PQ_CH_STORED { n += 1 }
+        k += 1
+    }
+    check(n == 120000 && s.bytes <= 67108864 && s.entries.count == 67108864 / 690, "budget evicts oldest")
+    fmt.Println("entries {} bytes {}", s.entries.count, s.bytes)
+    // A saved ServerHello evicted by the budget before confirmation is retained
+    // (Rust keeps it in the connection): a repeated ClientHello is still answered.
+    now += 20000000000
+    stp_pq_server_take(s, now, *dummy)
+    check(s.entries.count == 0 && s.blocks.count == 0, "store empty again")
+    var hs3 [8]uint8
+    hs3[0] = 0x33
+    stp_pq_encode_client_hello(flight.data, hs3.data, msg1.data)
+    var ent3 uint64 = 0
+    for var i uint64 = 0; i < 30 {
+        stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data + i * 448, 448, body.data, *ent3)
+        i += 1
+    }
+    check(ent3 != 0 && stp_pq_server_start_reply(s, ent3, sh.data, digest.data, peer.data, blob.data, now), "reply before the flood")
+    drain(s, now, now + 3000000000, null)
+    // eviction takes the earliest expiry: past 10 s into the 15 s reply lifetime
+    // the reply goes before 5 s reassembly entries
+    now += 11000000000
+    var flood [448]uint8
+    stp_copy(flood.data, flight.data, 448)
+    for var k uint64 = 0; k < 120000 {
+        stp_store_le(flood.data + 6, 8, k + 500000)
+        stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flood.data, 448, body.data, *ent)
+        k += 1
+    }
+    check(s.bytes <= 67108864 && s.retained == 1, "flood retains the evicted reply outside the budget")
+    var from3 = stp_pq_server_find_reply(s, digest.data)
+    check(from3 == ent3, "retained reply found by digest")
+    // the initiator resends its whole ClientHello (same hs_id): a new entry
+    // completes, and the retained flight answers it
+    var ent4 uint64 = 0
+    var done4 = false
+    for var i uint64 = 0; i < 30 {
+        if stp_pq_server_client_hello(s, now, ip.data, 4000, local.data, flight.data + i * 448, 448, body.data, *ent4) == STP_PQ_CH_COMPLETE { done4 = true }
+        i += 1
+    }
+    check(done4 && ent4 != ent3, "repeated ClientHello reassembles near the budget")
+    check(stp_pq_server_copy_reply(s, from3, ent4, now), "copy the retained reply")
+    check(drain(s, now, now + 3000000000, *first) == 78 && stp_equal(first_bytes.data + 6, hs3.data, 8) && stp_equal(first_bytes.data + 14, sh.data + 14, 434), "retained flight answers")
+    check(stp_pq_server_confirm(s, ip.data, 4000, peer.data, b2.data) && stp_equal(b2.data, blob.data, 3457) && s.retained == 0, "confirm releases the retained reply")
+    stp_pq_server_destroy(s)
+    if failures != 0 { fmt.Println("{} FAILURES", failures); os.Exit(1) }
+    fmt.Println("all ok")
+}

@@ -1,0 +1,23 @@
+{
+  "cache.lbc": "ee1ce2a131a1ff2e900f4adcbfc173d6e51349fe290596669ad7c6ddecd8ee86",
+  "codec.lbc": "110a2fb8245e6950f57688e3196d5c5b14d8afe12fd439691778cff43bdf05c3",
+  "dense_points.table": "1047beb11e202641919d03cc52e569a44309ec0ff520cf7f5efba378389eb44b",
+  "dense_seed_fixups.table": "a19aa4a979402be4e2a32fb296b5ab5fa05c07d4ff9e90dd2e03cc2192746dfc",
+  "dense_seeds.table": "3138e5cc79dde93fc2d4f0ebf8031c4a9704c438d035e03d424aee872fb0d12c",
+  "gf256.lbc": "c510f60612560424e8d93e13f512a4b5ec29c547d6a9445c4fe2f3b6b6f7373e",
+  "gf256_inv.table": "9a9251f21d43285117a1ceb6ff7e694afc65ca4b461b75f40aa16619c2b50637",
+  "gf256_mul.table": "0f19477a9c0b7a78dcfb4a8d9dc2474671821fb4f3c0d62b0bfb2f8a8fa432b4",
+  "identity.lbc": "6df19c0576f4c86bb1910468303a3909fca9527505afc63cddc37b18c787659c",
+  "invertible_matrix_seeds.table": "18dcc82ee4926f9e35da0110f9fff9dc6189da91037bab609dfe7b33d802be41",
+  "license": "96ea4819272b2ab448add37d9fb028781af95945cffe8ed81de9c82c58417343",
+  "peel_count_distribution.table": "f436c39c7b6461607aa202d87e8f2d5015e4820df2468730cd99c0fda44624c1",
+  "peel_seed_fixups.table": "7bf72bac7a38b943ba582270998821cb225b2d4e267c2e8d9600cde414f4b68f",
+  "peel_seeds.table": "5d40285b7ea842faf79c5e827ac277bea32674232efb271093b3634094837f06",
+  "readme.md": "90764525c509834a398db6ca8909bcaaf2246fd0396ee31160ab6d0197866ff7",
+  "small_dense_seeds.table": "d98d1b0e177e00baf3fe7dc4522f86a9216c33b7f932c7d59dae2628db05f2a9",
+  "small_peel_seeds.table": "0d56d51ef97a2bc8c67c4c71d0eac1b55fd0b2bc0ee64aecfb4cfa63f30fdcb0",
+  "solver.lbc": "c2baaee0793183ef3dabf4bf243561baef0ccbfa5d83ffc54a10a4e2b77590ac",
+  "tiny_dense_counts.table": "4a8b4932ab6968aaf197a262e3ec8de71051c366f1dd9d8cddfca3d65132f86e",
+  "tiny_dense_seeds.table": "28392930f742ae8a7e4a9249aa259323ed08eb789c8b2a774b308d01dc343de7",
+  "tools.lbc": "5905b368dfe578f84645dda36801d43381fe4b86dbb513c548f004ab02a1c3fd"
+}

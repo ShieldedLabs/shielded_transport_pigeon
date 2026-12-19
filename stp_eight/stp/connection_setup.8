@@ -1,0 +1,200 @@
+// Ported from connection_setup.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "connection"
+using #import _ "receive/receiver"
+using #import _ "send/queue"
+using #import _ "send/policy"
+using #import _ "wirehair/codec"
+using #import _ "wire"
+using #import _ "fec/math"
+using #import _ "memory"
+type Stp_Connection_Setup struct {
+    connection [*]uint8
+    config [*]uint8
+    now uint64
+    phase uint64
+    queue uint64
+    span uint64
+    offset uint64
+    units uint64
+    status uint64
+    quanta uint64
+    zero uint64
+    epoch uint64
+}
+
+func stp_connection_setup_begin(w *Stp_Connection_Setup, connection [*]uint8, config [*]uint8, now uint64) void {
+    stp_zero[Stp_Connection_Setup](w)
+    (w).connection = connection
+    (w).config = config
+    (w).now = now
+    var cfg *Stp_Connection_Config = (config).(*Stp_Connection_Config)
+    // Capture, then drop, the zero state: from here on setup writes the arena.
+    // Reading initialized on a zero arena maps no page; write only if needed.
+    w.zero = cfg.arena_zero
+    w.epoch = cfg.arena_epoch
+    cfg.arena_zero = 0
+    if (connection).(*Stp_Connection).initialized != 0 { (connection).(*Stp_Connection).initialized = 0 }
+    if ((((((((stp_applications_valid(*((cfg).applications)) == false) || (stp_connection_max_udp_payload_valid((cfg).max_udp_payload) == false)) || ((cfg).memory == null)) || ((cfg).prepared_slots == null)) || ((cfg).codec_work == null)) || ((cfg).queue_count == 0)) || ((cfg).queue_count > 64)) || ((cfg).rx_slots > 1024)) {
+        (w).status = (2).(uint64)
+    }
+}
+
+#local func clear(w *Stp_Connection_Setup, data [*]uint8, bytes uint64) bool {
+    if w.zero != 0 {
+        w.offset = 0
+        return true
+    }
+    var len uint64 = stp_math_min((4096).(uint64), (bytes - (w).offset))
+    stp_fill((data + (w).offset), len, (0).(uint8))
+    (w).offset += len
+    if ((w).offset == bytes) {
+        (w).offset = (0).(uint64)
+        return true
+    }
+    return false
+}
+
+func stp_connection_setup_step(w *Stp_Connection_Setup) uint64 {
+    if ((w).status != 0) {
+        return (w).status
+    }
+    (w).quanta += (1).(uint64)
+    var c *Stp_Connection = ((w).connection).(*Stp_Connection)
+    var cfg *Stp_Connection_Config = ((w).config).(*Stp_Connection_Config)
+    // The arena was released (discarded) under this setup: fail, never finish on it.
+    if cfg.arena_epoch != w.epoch {
+        w.status = 2
+        return 2
+    }
+    if ((w).phase == 0) {
+        if clear(w, (c).([*]uint8), sizeof(Stp_Connection).(uint64)) {
+            (w).phase = (1).(uint64)
+        }
+        return (0).(uint64)
+    }
+    if ((w).phase == 1) {
+        if clear(w, (cfg).prepared_slots, (stp_connection_rx_slots(cfg) * sizeof(Stp_Rx_Slot).(uint64))) {
+            (w).phase = (2).(uint64)
+        }
+        return (0).(uint64)
+    }
+    if ((w).phase == 2) {
+        var q *Stp_Connection_Queue_Config = stp_send_at[Stp_Connection_Queue_Config]((cfg).queue_configs, (w).queue)
+        var done bool = false
+        if ((w).span == 0) {
+            done = clear(w, ((q).sources).([*]uint8), ((q).source_count * sizeof(Stp_Send_Source).(uint64)))
+        } else if ((w).span == 1) {
+            done = clear(w, ((q).units).([*]uint8), ((q).unit_count * sizeof(Stp_Send_Unit).(uint64)))
+        } else if ((w).span == 2) {
+            done = clear(w, ((q).tags).([*]uint8), ((q).tag_count * sizeof(Stp_Send_Tag).(uint64)))
+        } else if ((w).span == 3) {
+            done = clear(w, (stp_send_at[Stp_Send_Policy]((cfg).policies, (w).queue)).([*]uint8), sizeof(Stp_Send_Policy).(uint64))
+        } else if ((w).span == 4) {
+            done = clear(w, (stp_send_at[Stp_Send_Queue]((cfg).queues, (w).queue)).([*]uint8), sizeof(Stp_Send_Queue).(uint64))
+        } else if ((w).span == 5) {
+            done = clear(w, ((cfg).codec_work + ((w).queue * sizeof(Stp_Wh_Work).(uint64))), sizeof(Stp_Wh_Work).(uint64))
+        } else {
+            var end uint64 = stp_math_min(((w).units + (32).(uint64)), (q).unit_count)
+            for ((w).units < end) {
+                var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (w).units)
+                (u).pool_next = ((w).units + (1).(uint64))
+                (u).pool_prev = (q).unit_count
+                (w).units += (1).(uint64)
+            }
+            if ((w).units == (q).unit_count) {
+                (w).units = (0).(uint64)
+                (w).queue += (1).(uint64)
+                (w).span = (0).(uint64)
+                if ((w).queue == (cfg).queue_count) {
+                    (w).phase = (3).(uint64)
+                }
+            }
+            return (0).(uint64)
+        }
+        if done {
+            (w).span += (1).(uint64)
+        }
+        return (0).(uint64)
+    }
+    // Was: recovery sentinels; empty records are now all-zero (Brevis 577f5b64f).
+    if ((w).phase == 3) {
+        (w).phase = (4).(uint64)
+    }
+    if ((w).phase == 4) {
+        if clear(w, (cfg).rx_work, sizeof(Stp_Wh_Work).(uint64)) {
+            (w).phase = (5).(uint64)
+        }
+        return (0).(uint64)
+    }
+    (cfg).setup_precleared = (1).(uint64)
+    var okay bool = stp_connection_init(c, cfg, (w).now)
+    (cfg).setup_precleared = (0).(uint64)
+    ((c).config).setup_precleared = (0).(uint64)
+    (w).status = (1).(uint64)
+    if (okay == false) {
+        (w).status = (2).(uint64)
+    }
+    return (w).status
+}
+
+
+// A peer went away: return its arena (everything setup clears) to the OS as
+// zero pages and mark it arena_zero, so the next setup skips clearing it. Call
+// only when the connection is not initialized and nothing else uses the arena.
+// False, leaving the arena to setup's incremental clear, when the platform has
+// no in-place discard or a discard failed (Brevis 1952b2ed8).
+#local type Setup_Range struct {
+    m *Stp_Memory
+    lo uint64
+    hi uint64
+    okay bool
+}
+
+// [lo,hi) coalesces adjacent spans (Context lays queues out contiguously).
+#local func release_range(r *Setup_Range, data [*]uint8, bytes uint64) void {
+    if bytes == 0 { return }
+    if r.hi == data.(uint64) {
+        r.hi += bytes
+        return
+    }
+    if r.hi > r.lo && !stp_memory_discard(r.m, r.lo.(uintptr).([*]uint8), r.hi - r.lo) { r.okay = false }
+    r.lo = data.(uint64)
+    r.hi = data.(uint64) + bytes
+}
+
+func stp_connection_setup_release(connection [*]uint8, config [*]uint8) bool {
+    var cfg = (config).(*Stp_Connection_Config)
+    var m = (cfg.memory).(*Stp_Memory)
+    if cfg.arena_zero != 0 { return true }
+    if m == null || m.discard == null || (connection).(*Stp_Connection).initialized != 0 || cfg.prepared_slots == null || cfg.codec_work == null || cfg.rx_work == null || cfg.queue_count > 64 { return false }
+    cfg.arena_epoch += 1
+    var r Setup_Range
+    r.m = m
+    r.lo = 0
+    r.hi = 0
+    r.okay = true
+    release_range(*r, connection, sizeof(Stp_Connection).(uint64))
+    release_range(*r, cfg.prepared_slots, stp_connection_rx_slots(cfg) * sizeof(Stp_Rx_Slot).(uint64))
+    for var q uint64 = 0; q < cfg.queue_count {
+        var a = stp_send_at[Stp_Connection_Queue_Config](cfg.queue_configs, q)
+        release_range(*r, (a.sources).([*]uint8), a.source_count * sizeof(Stp_Send_Source).(uint64))
+        q += 1
+    }
+    for var q uint64 = 0; q < cfg.queue_count {
+        var a = stp_send_at[Stp_Connection_Queue_Config](cfg.queue_configs, q)
+        release_range(*r, (a.units).([*]uint8), a.unit_count * sizeof(Stp_Send_Unit).(uint64))
+        q += 1
+    }
+    for var q uint64 = 0; q < cfg.queue_count {
+        var a = stp_send_at[Stp_Connection_Queue_Config](cfg.queue_configs, q)
+        release_range(*r, (a.tags).([*]uint8), a.tag_count * sizeof(Stp_Send_Tag).(uint64))
+        q += 1
+    }
+    release_range(*r, (cfg.policies).([*]uint8), cfg.queue_count * sizeof(Stp_Send_Policy).(uint64))
+    release_range(*r, (cfg.queues).([*]uint8), cfg.queue_count * sizeof(Stp_Send_Queue).(uint64))
+    release_range(*r, cfg.codec_work, cfg.queue_count * sizeof(Stp_Wh_Work).(uint64))
+    release_range(*r, cfg.rx_work, sizeof(Stp_Wh_Work).(uint64))
+    if r.hi > r.lo && !stp_memory_discard(m, r.lo.(uintptr).([*]uint8), r.hi - r.lo) { r.okay = false }
+    if r.okay { cfg.arena_zero = 1 }
+    return r.okay
+}

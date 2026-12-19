@@ -1,0 +1,27 @@
+// association_race_api, base form (8b71403d, before key + handshake hash): the
+// hash arguments are ignored, exactly as the old API could not take them.
+#import ep "../stp/endpoint"
+#import msg "../stp/message"
+#import ctx "../stp/context"
+
+func race_named() bool { return false }
+func race_disconnect(e *ep.Stp_Endpoint, key *ep.Stp_Endpoint_Key, hash [*]uint8) bool {
+    return ep.stp_endpoint_try_disconnect(e, key)
+}
+func race_send(e *ep.Stp_Endpoint, m *msg.Stp_Message, key *ep.Stp_Endpoint_Key, hash [*]uint8, token uint64) bool {
+    return msg.stp_message_send(e, m, key, 0, 0, token)
+}
+func race_receive_maximum(e *ep.Stp_Endpoint, key *ep.Stp_Endpoint_Key, hash [*]uint8, generation uint64, bytes uint64, token uint64) bool {
+    return ep.stp_endpoint_try_receive_maximum(e, key, generation, bytes, token)
+}
+func race_stale_disconnects(e *ep.Stp_Endpoint) uint64 { return 0 }
+// Context identities and listening, base form: the identity table is fixed at
+// context init and every identity listens; connect uses identity 0.
+func race_required_bytes(c *ctx.Stp_Context_Config) uint64 { return ctx.stp_context_required_bytes(c, 1) }
+func race_context_init(context *ctx.Stp_Context, memory [*]uint8, c *ctx.Stp_Context_Config, id *ep.Stp_Endpoint_Identity) bool {
+    return ctx.stp_context_init(context, memory, c, id.([*]uint8), 1)
+}
+func race_listen(e *ep.Stp_Endpoint, id *ep.Stp_Endpoint_Identity) bool { return true }
+func race_connect(e *ep.Stp_Endpoint, id *ep.Stp_Endpoint_Identity, remote *ep.Stp_Endpoint_Address) bool {
+    return ep.stp_endpoint_try_connect(e, remote)
+}

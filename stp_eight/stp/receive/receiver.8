@@ -1,0 +1,2340 @@
+// Ported from receive/receiver.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "../wire"
+using #import _ "arena"
+using #import _ "../memory"
+using #import _ "../wirehair/codec"
+const STP_RX_PENDING = 64
+const STP_RX_COMPLETE = 1
+const STP_RX_WITHHOLD = 2
+const STP_RX_CLOSE = 4
+const STP_RX_STOP = 8
+const STP_RX_STALE = 16
+const STP_RX_IGNORED = 32
+type Stp_Receive_Result struct {
+    flags uint64
+    data [*]uint8
+    len uint64
+    id uint64
+}
+
+type Stp_Receive_Telemetry struct {
+    rx_messages_completed uint64
+    rx_partial_evicted uint64
+    rx_partial_evicted_bytes uint64
+    rx_insert_failures uint64
+    rx_stale_fragments uint64
+    rx_stale_identity_frames uint64
+    fec_decode_last_tail_ns uint64
+    fec_decode_max_tail_ns uint64
+    fec_ingress_dropped_blocks uint64
+    fec_decode_admission_refusals uint64
+    fec_decode_timeouts uint64
+    fec_decode_preemptions uint64
+    fec_worker_limit_events uint64
+    rx_plain_admission_refusals uint64
+}
+
+type Stp_Rx_Whole struct {
+    next *Stp_Rx_Whole
+    data [*]uint8
+    len uint64
+}
+
+type Stp_Rx_Range struct {
+    start uint32
+    end uint32
+}
+
+type Stp_Rx_Extent struct {
+    offset uint64
+    len uint64
+    data [*]uint8
+    capacity uint64
+}
+
+type Stp_Rx_Slot struct {
+    id uint64
+    role uint64
+    done uint64
+    last_ns uint64
+    charge uint64
+    admitted_maximum uint64 // 0 until actual transport admission
+    buf [*]uint8
+    capacity uint64
+    initialized uint64
+    total uint64
+    has_total uint64
+    ranges *Stp_Rx_Range
+    range_count uint64
+    range_capacity uint64
+    extents *Stp_Rx_Extent
+    extent_count uint64
+    extent_capacity uint64
+    part_bytes uint64
+    unit_len uint64
+    width uint64
+    root uint64
+    segment_total uint64
+    offset uint64
+    fec_state uint64
+    remaining uint64
+    seen [4]uint64
+    codec *Stp_Wh_Codec
+    codec_mem [*]uint8
+    native_failed uint64
+    worker uint64
+    generation uint64
+    recovery_resume_ns uint64
+    has_recovery_resume uint64
+    admission_refused uint64
+    worker_limit_refused uint64
+    plain_zero uint64
+    root_copy uint64
+    root_retiring uint64 // reserved, always zero
+    root_retry_ns uint64
+}
+
+type Stp_Receive_Budget struct {
+    limit uint64
+    used uint64
+    peak uint64
+    workers uint64
+    worker_limit uint64
+    worker_peak uint64
+}
+
+type Stp_Receiver struct {
+    arena Stp_Rx_Arena
+    slots *Stp_Rx_Slot
+    count uint64
+    floor uint64
+    order [1024]uint64
+    max_message uint64
+    receive_maximum uint64
+    queue_count uint64
+    limit uint64
+    used uint64
+    peak uint64
+    workers uint64
+    worker_limit uint64
+    completed [*]uint8
+    completed_charge uint64
+    maintenance_cursor uint64
+    generation uint64
+    whole_head *Stp_Rx_Whole
+    whole_tail *Stp_Rx_Whole
+    process *Stp_Receive_Budget
+    cleanup_cursor uint64
+    codec_work [*]uint8
+    job_slot *Stp_Rx_Slot
+    job_frame Stp_Frame
+    job_phase uint64
+    job_upgrade uint64
+    job_old_charge uint64
+    job_extra uint64
+    job_cursor uint64
+    job_now uint64
+    job_bytes uint64
+    job_result uint64
+    codec_quanta uint64
+    incremental uint64
+    shared_table uint64
+    copy_pending *Stp_Rx_Slot
+    slot_capacity uint64 // 0 = legacy 1024
+    root_work_ns uint64 // cached fair-sweep continuation deadline
+    telemetry Stp_Receive_Telemetry
+    worker_peak uint64
+    clock func() uint64
+    prefix_started uint64
+    prefix_blocks uint64
+    prefix_bytes uint64
+    prefix_completed uint64
+    prefix_fallbacks uint64
+    prefix_replayed uint64
+    large_admissions uint64
+}
+
+func stp_rx_min(a uint64, b uint64) uint64 {
+    if (a < b) {
+        return a
+    }
+    return b
+}
+
+func stp_rx_max(a uint64, b uint64) uint64 {
+    if (a > b) {
+        return a
+    }
+    return b
+}
+
+func stp_rx_age(now uint64, then uint64) uint64 {
+    if (now < then) {
+        return (0).(uint64)
+    }
+    return (now - then)
+}
+
+func stp_rx_last_active(s *Stp_Rx_Slot) uint64 {
+    var resumed uint64 = (0).(uint64)
+    if ((s).has_recovery_resume != 0) {
+        resumed = (s).recovery_resume_ns
+    }
+    return stp_rx_max((s).last_ns, resumed)
+}
+
+func stp_rx_fec_ingress(s *Stp_Rx_Slot, now uint64) void {
+    (s).last_ns = now
+    if ((s).worker != 0) {
+        (s).has_recovery_resume = (0).(uint64)
+    }
+}
+
+func stp_receiver_set_clock(r *Stp_Receiver, clock func() uint64) void {
+    (r).clock = clock
+}
+
+func stp_rx_clock(r *Stp_Receiver, fallback uint64) uint64 {
+    if ((r).clock != null) {
+        return (r).clock()
+    }
+    return fallback
+}
+
+#local func stp_rx_root_progress(r *Stp_Receiver, s *Stp_Rx_Slot, now uint64) void {
+    (s).recovery_resume_ns = stp_rx_max(stp_rx_last_active(s), stp_rx_clock(r, now))
+    (s).has_recovery_resume = (1).(uint64)
+    s.root_retry_ns = 0
+}
+
+#local func stp_rx_root_release_step(r *Stp_Receiver, s *Stp_Rx_Slot, data [*]uint8, now uint64) bool {
+    var m *Stp_Memory = (((r).arena).memory).(*Stp_Memory)
+    var used uint64 = (m).used
+    var done bool = stp_memory_release_step(m, data)
+    if ((data != null) && (done || ((m).used < used))) {
+        stp_rx_root_progress(r, s, now)
+    }
+    return done
+}
+
+func stp_receive_worker_peak(r *Stp_Receiver) uint64 {
+    if ((r).process != null) {
+        return ((r).process).worker_peak
+    }
+    return (r).worker_peak
+}
+
+func stp_rx_fec_refused(r *Stp_Receiver, s *Stp_Rx_Slot, worker bool) void {
+    ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+    if ((s).admission_refused == 0) {
+        (s).admission_refused = (1).(uint64)
+        ((r).telemetry).fec_decode_admission_refusals += (1).(uint64)
+    }
+    if (worker && ((s).worker_limit_refused == 0)) {
+        (s).worker_limit_refused = (1).(uint64)
+        ((r).telemetry).fec_worker_limit_events += (1).(uint64)
+    }
+}
+
+func stp_rx_grace(rtt_us uint64) uint64 {
+    if ((rtt_us == 6553500) || (rtt_us == 0xffff_ffff_ffff_ffff)) {
+        rtt_us = (0).(uint64)
+    }
+    return stp_rx_max((2000000000).(uint64), (stp_rx_min(rtt_us, (0x3fff_ffff_ffff).(uint64)) * (4000).(uint64)))
+}
+
+// Wirehair decoder workspace for a unit of `len` bytes in `k` blocks. Measured
+// need is about 2 * len + 420 * k at width 116..132 and K 7576..18079 (it was
+// below 2 * len + 256 * k + 1 MiB only while K stayed <= 4713 at width 445).
+func stp_rx_codec_bytes(len uint64, k uint64) uint64 {
+    return (((len * (2).(uint64)) + (k * (512).(uint64))) + (1048576).(uint64))
+}
+
+func stp_rx_decoder_charge(len uint64, width uint64, worker bool, ingress uint64) uint64 {
+    var k uint64 = (((len + width) - (1).(uint64)) / width)
+    var bytes uint64 = ((stp_rx_codec_bytes(len, k) + len) + (4096).(uint64))
+    if worker {
+        bytes += ((ingress * (2).(uint64)) + (262144).(uint64))
+    }
+    return bytes
+}
+
+func stp_receive_memory_limit(maximum uint64, queues uint64) uint64 {
+    if ((queues == 0) || (queues > 64)) {
+        return (0).(uint64)
+    }
+    maximum = stp_rx_min(maximum, STP_MAX_MESSAGE_BYTES)
+    var unit uint64 = stp_rx_min(maximum, STP_MAX_UNIT_BYTES)
+    var dimension uint64 = (0).(uint64)
+    if (((unit + (STP_MIN_SYMBOL_BYTES - 1).(uint64)) / (STP_MIN_SYMBOL_BYTES).(uint64)) > 256) {
+        dimension = stp_rx_min((8).(uint64), (queues * stp_rx_min((8).(uint64), (((maximum + unit) - (1).(uint64)) / unit))))
+    }
+    var decoder uint64 = (0).(uint64)
+    if (unit > STP_MIN_SYMBOL_BYTES) {
+        var k uint64 = ((unit + (STP_MIN_SYMBOL_BYTES - 1).(uint64)) / (STP_MIN_SYMBOL_BYTES).(uint64))
+        var ingress uint64 = stp_rx_min((33554432).(uint64), ((unit + (65535).(uint64)) + (k * (160).(uint64))))
+        decoder = stp_rx_decoder_charge(unit, (STP_MIN_SYMBOL_BYTES).(uint64), (dimension != 0), ingress)
+    }
+    var codecs uint64 = queues
+    if (dimension != 0) {
+        codecs = dimension
+    }
+    var units uint64 = (((maximum + STP_MAX_UNIT_BYTES) - (1).(uint64)) / STP_MAX_UNIT_BYTES)
+    var peak uint64 = ((((maximum + ((maximum + (1).(uint64)) / (2).(uint64))) + unit) + (256).(uint64)) + (units * (64).(uint64)))
+    return (((queues * peak) + (codecs * decoder)) + ((1024).(uint64) * ((256).(uint64) + (units * (64).(uint64)))))
+}
+
+func stp_receive_budget_init(b *Stp_Receive_Budget, bytes uint64) void {
+    stp_fill((b).([*]uint8), sizeof(Stp_Receive_Budget).(uint64), (0).(uint8))
+    (b).limit = bytes
+    (b).worker_limit = (8).(uint64)
+}
+
+func stp_receiver_attach_budget(r *Stp_Receiver, b *Stp_Receive_Budget) bool {
+    if ((((r).used != 0) || ((r).workers != 0)) || ((b != null) && ((r).limit > (b).limit))) {
+        return false
+    }
+    (r).process = b
+    return true
+}
+
+func stp_rx_acquire(r *Stp_Receiver, bytes uint64) bool {
+    if (bytes > ((r).limit - (r).used)) {
+        return false
+    }
+    var p *Stp_Receive_Budget = (r).process
+    if (p != null) {
+        if (bytes > ((p).limit - (p).used)) {
+            return false
+        }
+        (p).used += bytes
+        (p).peak = stp_rx_max((p).peak, (p).used)
+    }
+    (r).used += bytes
+    (r).peak = stp_rx_max((r).peak, (r).used)
+    return true
+}
+
+func stp_rx_release_charge(r *Stp_Receiver, bytes uint64) void {
+    (r).used -= bytes
+    if ((r).process != null) {
+        ((r).process).used -= bytes
+    }
+}
+
+func stp_rx_worker_full(r *Stp_Receiver) bool {
+    return (((r).workers >= (r).worker_limit) || (((r).process != null) && (((r).process).workers >= ((r).process).worker_limit)))
+}
+
+func stp_rx_charge(r *Stp_Receiver, s *Stp_Rx_Slot, bytes uint64) bool {
+    if (bytes <= (s).charge) {
+        return true
+    }
+    if (stp_rx_acquire(r, (bytes - (s).charge)) == false) {
+        return false
+    }
+    (s).charge = bytes
+    return true
+}
+
+func stp_rx_shrink(r *Stp_Receiver, s *Stp_Rx_Slot, bytes uint64) void {
+    stp_rx_release_charge(r, ((s).charge - bytes))
+    (s).charge = bytes
+}
+
+func stp_rx_clear_payload(r *Stp_Receiver, s *Stp_Rx_Slot) void {
+    if ((r).copy_pending == s) {
+        (r).copy_pending = null
+    }
+    if ((r).job_slot == s) {
+        stp_wh_work_cancel(((r).codec_work).(*Stp_Wh_Work))
+        (r).job_slot = null
+        (r).job_phase = (0).(uint64)
+    }
+    stp_rx_free(*((r).arena), (s).buf)
+    stp_rx_free(*((r).arena), ((s).ranges).([*]uint8))
+    for var i uint64 = (0).(uint64); (i < (s).extent_count) {
+        var e *Stp_Rx_Extent = ((((s).extents).([*]uint8) + (i * sizeof(Stp_Rx_Extent).(uint64)))).(*Stp_Rx_Extent)
+        stp_rx_free(*((r).arena), (e).data)
+        i += (1).(uint64)
+    }
+    stp_rx_free(*((r).arena), ((s).extents).([*]uint8))
+    if ((s).codec != null) {
+        stp_wh_clear((s).codec)
+    }
+    stp_rx_free(*((r).arena), (s).codec_mem)
+    stp_rx_free(*((r).arena), ((s).codec).([*]uint8))
+    if ((s).worker != 0) {
+        (r).workers -= (1).(uint64)
+        if ((r).process != null) {
+            ((r).process).workers -= (1).(uint64)
+        }
+    }
+    stp_rx_shrink(r, s, (0).(uint64))
+    if ((s).role == 2) {
+        (s).has_recovery_resume = (0).(uint64)
+        (s).recovery_resume_ns = (0).(uint64)
+    }
+    (s).plain_zero = (0).(uint64)
+    (s).root_copy = (0).(uint64)
+    (s).root_retiring = (0).(uint64)
+    s.root_retry_ns = 0
+    (s).buf = null
+    (s).capacity = (0).(uint64)
+    (s).initialized = (0).(uint64)
+    (s).has_total = (0).(uint64)
+    (s).total = (0).(uint64)
+    (s).ranges = null
+    (s).range_count = (0).(uint64)
+    (s).range_capacity = (0).(uint64)
+    (s).extents = null
+    (s).extent_count = (0).(uint64)
+    (s).extent_capacity = (0).(uint64)
+    (s).part_bytes = (0).(uint64)
+    (s).codec = null
+    (s).codec_mem = null
+    (s).fec_state = (0).(uint64)
+    (s).worker = (0).(uint64)
+    (s).native_failed = (0).(uint64)
+    for var i uint64 = (0).(uint64); (i < 4) {
+        ((s).seen)[i] = (0).(uint64)
+        i += (1).(uint64)
+    }
+}
+
+func stp_receive_release(r *Stp_Receiver) void {
+    stp_rx_free(*((r).arena), (r).completed)
+    (r).completed = null
+    stp_rx_release_charge(r, (r).completed_charge)
+    (r).completed_charge = (0).(uint64)
+}
+
+func stp_receive_release_wholes(r *Stp_Receiver) void {
+    for ((r).whole_head != null) {
+        var w *Stp_Rx_Whole = (r).whole_head
+        (r).whole_head = (w).next
+        stp_rx_release_charge(r, ((w).len + (256).(uint64)))
+        stp_rx_free(*((r).arena), (w).data)
+        stp_rx_free(*((r).arena), (w).([*]uint8))
+    }
+    (r).whole_tail = null
+}
+
+func stp_receive_reserve_wholes(r *Stp_Receiver, plaintext [*]uint8, len uint64) bool {
+    stp_receive_release(r)
+    stp_receive_release_wholes(r)
+    var _local_1 [1]Stp_Frame
+    var f *Stp_Frame = ((_local_1).data).(*Stp_Frame)
+    var _local_2 [1]uint64
+    var cursor *uint64 = ((_local_2).data).(*uint64)
+    (cursor).* = (0).(uint64)
+    for (stp_frame_next(plaintext, len, cursor, f) == 1) {
+        if ((f).kind == 1) {
+            if ((f).data_len > (r).receive_maximum) {
+                stp_receive_release_wholes(r)
+                return false
+            }
+            var charge uint64 = ((f).data_len + (256).(uint64))
+            if (stp_rx_acquire(r, charge) == false) {
+                stp_receive_release_wholes(r)
+                return false
+            }
+            var w *Stp_Rx_Whole = (stp_rx_alloc(*((r).arena), sizeof(Stp_Rx_Whole).(uint64))).(*Stp_Rx_Whole)
+            if (w == null) {
+                stp_rx_release_charge(r, charge)
+                stp_receive_release_wholes(r)
+                return false
+            }
+            (w).data = stp_rx_alloc(*((r).arena), (f).data_len)
+            if ((w).data == null) {
+                stp_rx_release_charge(r, charge)
+                stp_rx_free(*((r).arena), (w).([*]uint8))
+                stp_receive_release_wholes(r)
+                return false
+            }
+            (w).next = null
+            (w).len = (f).data_len
+            if ((r).whole_tail != null) {
+                ((r).whole_tail).next = w
+            } else if true {
+                (r).whole_head = w
+            }
+            (r).whole_tail = w
+        }
+    }
+    return true
+}
+
+func stp_receiver_workspace_bound_queues(maximum uint64, queues uint64) uint64 {
+    if ((maximum == 0) || (maximum > STP_MAX_MESSAGE_BYTES)) {
+        return (0).(uint64)
+    }
+    var limit uint64 = stp_receive_memory_limit(maximum, queues)
+    if (limit == 0) {
+        return (0).(uint64)
+    }
+    return (((sizeof(Stp_Rx_Slot).(uint64) * (1024).(uint64)) + (limit * (2).(uint64))) + (64).(uint64))
+}
+
+func stp_receiver_workspace_bound(maximum uint64) uint64 {
+    return stp_receiver_workspace_bound_queues(maximum, (1).(uint64))
+}
+
+func stp_receiver_workspace_minimum() uint64 {
+    return ((sizeof(Stp_Rx_Slot).(uint64) * (1024).(uint64)) + (24).(uint64))
+}
+
+func stp_receiver_init_queues(r *Stp_Receiver, maximum uint64, queues uint64, workspace [*]uint8, bytes uint64) bool {
+    var fixed uint64 = (sizeof(Stp_Rx_Slot).(uint64) * (1024).(uint64))
+    if (((((((maximum == 0) || (maximum > STP_MAX_MESSAGE_BYTES)) || (queues == 0)) || (queues > 64)) || (workspace == null)) || (bytes < (fixed + (24).(uint64)))) || (((workspace).(uint64) & (7).(uint64)) != 0)) {
+        return false
+    }
+    stp_fill((r).([*]uint8), sizeof(Stp_Receiver).(uint64), (0).(uint8))
+    stp_fill(workspace, fixed, (0).(uint8))
+    (r).slots = (workspace).(*Stp_Rx_Slot)
+    (r).max_message = maximum
+    (r).receive_maximum = maximum
+    (r).queue_count = queues
+    (r).limit = stp_receive_memory_limit(maximum, queues)
+    (r).worker_limit = (0).(uint64)
+    if (((stp_rx_min(maximum, STP_MAX_UNIT_BYTES) + (STP_MIN_SYMBOL_BYTES - 1).(uint64)) / (STP_MIN_SYMBOL_BYTES).(uint64)) > 256) {
+        (r).worker_limit = (8).(uint64)
+    }
+    (r).generation = (1).(uint64)
+    return stp_rx_arena_init(*((r).arena), (workspace + fixed), (bytes - fixed))
+}
+
+func stp_receiver_init(r *Stp_Receiver, maximum uint64, workspace [*]uint8, bytes uint64) bool {
+    return stp_receiver_init_queues(r, maximum, (1).(uint64), workspace, bytes)
+}
+
+func stp_receiver_init_memory(r *Stp_Receiver, maximum uint64, queues uint64, memory [*]uint8) bool {
+    if (((((memory == null) || (maximum == 0)) || (maximum > STP_MAX_MESSAGE_BYTES)) || (queues == 0)) || (queues > 64)) {
+        return false
+    }
+    stp_zero[Stp_Receiver](r)
+    var m *Stp_Memory = (memory).(*Stp_Memory)
+    (r).slots = (stp_memory_alloc(m, (sizeof(Stp_Rx_Slot).(uint64) * (1024).(uint64)))).(*Stp_Rx_Slot)
+    if ((r).slots == null) {
+        return false
+    }
+    stp_fill(((r).slots).([*]uint8), (sizeof(Stp_Rx_Slot).(uint64) * (1024).(uint64)), (0).(uint8))
+    ((r).arena).memory = memory
+    (r).max_message = maximum
+    (r).receive_maximum = maximum
+    (r).queue_count = queues
+    (r).limit = stp_receive_memory_limit(maximum, queues)
+    (r).generation = (1).(uint64)
+    if (((stp_rx_min(maximum, STP_MAX_UNIT_BYTES) + (STP_MIN_SYMBOL_BYTES - 1).(uint64)) / (STP_MIN_SYMBOL_BYTES).(uint64)) > 256) {
+        (r).worker_limit = (8).(uint64)
+    }
+    return true
+}
+
+func stp_receiver_bind_memory(r *Stp_Receiver, maximum uint64, queues uint64, memory [*]uint8, table [*]uint8) bool {
+    if ((((((table == null) || (memory == null)) || (maximum == 0)) || (maximum > STP_MAX_MESSAGE_BYTES)) || (queues == 0)) || (queues > 64)) {
+        return false
+    }
+    stp_zero[Stp_Receiver](r)
+    (r).shared_table = (1).(uint64)
+    (r).slots = (table).(*Stp_Rx_Slot)
+    ((r).arena).memory = memory
+    (r).max_message = maximum
+    (r).receive_maximum = maximum
+    (r).queue_count = queues
+    (r).limit = stp_receive_memory_limit(maximum, queues)
+    (r).generation = (1).(uint64)
+    if (((stp_rx_min(maximum, STP_MAX_UNIT_BYTES) + (STP_MIN_SYMBOL_BYTES - 1).(uint64)) / (STP_MIN_SYMBOL_BYTES).(uint64)) > 256) {
+        (r).worker_limit = (8).(uint64)
+    }
+    return true
+}
+
+func stp_receive_detach(r *Stp_Receiver) [*]uint8 {
+    if (((r).arena).memory == null) {
+        return null
+    }
+    var data [*]uint8 = (r).completed
+    (r).completed = null
+    stp_rx_release_charge(r, (r).completed_charge)
+    (r).completed_charge = (0).(uint64)
+    return data
+}
+
+// Owner-serialized admission policy only. Resource/worker ceilings remain based
+// on immutable max_message, so a later raise never needs a larger hard profile.
+func stp_receiver_set_receive_maximum(r *Stp_Receiver, bytes uint64) bool {
+    if ((bytes == 0) || (bytes > (r).max_message)) {
+        return false
+    }
+    (r).receive_maximum = bytes
+    return true
+}
+
+func stp_receiver_set_limit(r *Stp_Receiver, bytes uint64) bool {
+    if (((bytes < (r).used) || (bytes > stp_receive_memory_limit((r).max_message, (r).queue_count))) || (((r).process != null) && (bytes > ((r).process).limit))) {
+        return false
+    }
+    (r).limit = bytes
+    return true
+}
+
+func stp_rx_slot(r *Stp_Receiver, index uint64) *Stp_Rx_Slot {
+    return ((((r).slots).([*]uint8) + (index * sizeof(Stp_Rx_Slot).(uint64)))).(*Stp_Rx_Slot)
+}
+
+func stp_receive_resume_outage(r *Stp_Receiver, now_ns uint64) void {
+    for var i uint64 = (0).(uint64); (i < (r).count) {
+        var s *Stp_Rx_Slot = stp_rx_slot(r, i)
+        if (((s).worker != 0) && ((s).has_recovery_resume == 0)) {
+            (s).recovery_resume_ns = now_ns
+            (s).has_recovery_resume = (1).(uint64)
+        }
+        i += (1).(uint64)
+    }
+}
+
+func stp_rx_find(r *Stp_Receiver, id uint64) *Stp_Rx_Slot {
+    var low uint64 = (0).(uint64)
+    var high uint64 = (r).count
+    for (low < high) {
+        var mid uint64 = (low + ((high - low) / (2).(uint64)))
+        var s *Stp_Rx_Slot = stp_rx_slot(r, ((r).order)[mid])
+        if ((s).id == id) {
+            return s
+        }
+        if ((s).id < id) {
+            low = (mid + (1).(uint64))
+        } else if true {
+            high = mid
+        }
+    }
+    return null
+}
+
+// Identity shells, ledger extents and pending constructors are NOT admission.
+// Keep the snapshot through payload cleanup/done replay; slot reuse zeroes it.
+#local func stp_rx_admission_maximum(r *Stp_Receiver, s *Stp_Rx_Slot) uint64 {
+    if ((s != null) && ((s).admitted_maximum != 0)) {
+        return (s).admitted_maximum
+    }
+    return (r).receive_maximum
+}
+
+#local func stp_rx_accept(r *Stp_Receiver, s *Stp_Rx_Slot) void {
+    if ((s).admitted_maximum != 0) {
+        return
+    }
+    var root *Stp_Rx_Slot = null
+    if (((s).role == 3) && ((s).segment_total != 0)) {
+        root = stp_rx_find(r, (s).root)
+    }
+    (s).admitted_maximum = stp_rx_admission_maximum(r, root)
+    if ((root != null) && ((root).admitted_maximum == 0)) {
+        (root).admitted_maximum = (s).admitted_maximum
+    }
+}
+
+func stp_rx_stale(r *Stp_Receiver, id uint64) bool {
+    return ((id < (r).floor) && (stp_rx_find(r, id) == null))
+}
+
+func stp_rx_admit(r *Stp_Receiver, id uint64, now uint64, grace uint64) *Stp_Rx_Slot {
+    if (id == 0xffff_ffff_ffff_ffff) {
+        return null
+    }
+    var old *Stp_Rx_Slot = stp_rx_find(r, id)
+    if (old != null) {
+        return old
+    }
+    if (id < (r).floor) {
+        return null
+    }
+    var chosen *Stp_Rx_Slot = null
+    var capacity = r.slot_capacity
+    if capacity == 0 { capacity = 1024 }
+    var replacing bool = ((r).count == capacity)
+    if ((r).count < capacity) {
+        chosen = stp_rx_slot(r, (r).count)
+        (r).count += (1).(uint64)
+    } else if true {
+        for var i uint64 = (0).(uint64); (i < (r).count) {
+            var s *Stp_Rx_Slot = stp_rx_slot(r, i)
+            if (((s).id < id) && (((s).done != 0) || ((s).charge == 0))) {
+                if (chosen == null) {
+                    chosen = s
+                } else if ((s).id < (chosen).id) {
+                    chosen = s
+                }
+            }
+            i += (1).(uint64)
+        }
+        if (chosen == null) {
+            for var i uint64 = (0).(uint64); (i < (r).count) {
+                var s *Stp_Rx_Slot = stp_rx_slot(r, i)
+                // Rust admit_at (87a5023 src/stp.rs:657-665): any older identity idle
+                // past grace, a segmented root or a segment unit included.
+                if (((s).id < id) && (stp_rx_age(now, stp_rx_last_active(s)) > grace)) {
+                    if (chosen == null) {
+                        chosen = s
+                    } else if ((stp_rx_last_active(s) < stp_rx_last_active(chosen)) || ((stp_rx_last_active(s) == stp_rx_last_active(chosen)) && ((s).id < (chosen).id))) {
+                        chosen = s
+                    }
+                }
+                i += (1).(uint64)
+            }
+        }
+        if (chosen == null) {
+            return null
+        }
+        (r).floor = stp_rx_max((r).floor, ((chosen).id + (1).(uint64)))
+        stp_rx_clear_payload(r, chosen)
+    }
+    stp_fill((chosen).([*]uint8), sizeof(Stp_Rx_Slot).(uint64), (0).(uint8))
+    (chosen).id = id
+    (chosen).generation = (r).generation
+    (r).generation += (1).(uint64)
+    var index uint64 = ((chosen.(uintptr) - r.slots.(uintptr)).(uint64) / sizeof(Stp_Rx_Slot).(uint64))
+    if replacing {
+        var at uint64 = (0).(uint64)
+        for ((at < (r).count) && (((r).order)[at] != index)) {
+            at += (1).(uint64)
+        }
+        for ((at + (1).(uint64)) < (r).count) {
+            ((r).order)[at] = ((r).order)[(at + (1).(uint64))]
+            at += (1).(uint64)
+        }
+    }
+    var at uint64 = ((r).count - (1).(uint64))
+    for ((at > 0) && ((stp_rx_slot(r, ((r).order)[(at - (1).(uint64))])).id > id)) {
+        ((r).order)[at] = ((r).order)[(at - (1).(uint64))]
+        at -= (1).(uint64)
+    }
+    ((r).order)[at] = index
+    return chosen
+}
+
+func stp_rx_emit(r *Stp_Receiver, s *Stp_Rx_Slot, out *Stp_Receive_Result, len uint64) void {
+    ((r).telemetry).rx_messages_completed += (1).(uint64)
+    (r).completed = (s).buf
+    (r).completed_charge = (s).charge
+    (s).buf = null
+    (s).charge = (0).(uint64)
+    (out).data = (r).completed
+    (out).len = len
+    (out).id = (s).id
+    (out).flags = STP_RX_COMPLETE
+    stp_rx_clear_payload(r, s)
+    (s).done = (1).(uint64)
+}
+
+// The non-incremental plain path keeps a sorted range array; every insert scans and
+// shifts it. Memory is charged per range, but a hostile peer sending tiny disjoint
+// fragments of one 2 MiB message could grow it to ~1M ranges and make each later
+// fragment cost megabytes of work. Legitimate fragments are hundreds of bytes, so a
+// fragment that would open a range past this cap is withheld like a memory refusal
+// (Rust stp.rs MAX_PLAIN_RANGES, Brevis STP_RX_PLAIN_RANGES_MAX, C core RX_IV_MAX).
+const STP_RX_PLAIN_RANGES_MAX = 8192
+
+func stp_rx_plain_room(s *Stp_Rx_Slot, offset uint64, end uint64) bool {
+    if (((s).done != 0) || (end == offset) || ((s).range_count < STP_RX_PLAIN_RANGES_MAX.(uint64))) {
+        return true
+    }
+    var low uint64 = (0).(uint64)
+    var high uint64 = (s).range_count
+    for (low < high) {
+        var mid uint64 = (low + ((high - low) / (2).(uint64)))
+        if (((stp_rx_range(s, mid)).end).(uint64) < offset) {
+            low = (mid + (1).(uint64))
+        } else {
+            high = mid
+        }
+    }
+    return ((low < (s).range_count) && (((stp_rx_range(s, low)).start).(uint64) <= end))
+}
+
+func stp_rx_plain_admit(r *Stp_Receiver, s *Stp_Rx_Slot, end uint64) bool {
+    if ((s).done != 0) {
+        return true
+    }
+    if (end > STP_MAX_UNIT_BYTES) {
+        return false
+    }
+    var cap uint64 = stp_rx_max(end, (s).capacity)
+    var ranges uint64 = (s).range_capacity
+    if ((s).range_count == ranges) {
+        ranges = stp_rx_max((4).(uint64), (ranges * (2).(uint64)))
+    }
+    var old_charge uint64 = (s).charge
+    if (stp_rx_charge(r, s, ((cap + (ranges * (8).(uint64))) + (256).(uint64))) == false) {
+        return false
+    }
+    if (cap > (s).capacity) {
+        var buf [*]uint8 = stp_rx_resize(*((r).arena), (s).buf, (s).initialized, cap)
+        if (buf == null) {
+            stp_rx_shrink(r, s, old_charge)
+            return false
+        }
+        (s).buf = buf
+        (s).capacity = cap
+    }
+    if (ranges > (s).range_capacity) {
+        var p [*]uint8 = stp_rx_resize(*((r).arena), ((s).ranges).([*]uint8), ((s).range_count * (8).(uint64)), (ranges * (8).(uint64)))
+        if (p == null) {
+            return false
+        }
+        (s).ranges = (p).(*Stp_Rx_Range)
+        (s).range_capacity = ranges
+    }
+    return true
+}
+
+#local func plain_async(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame) uint64 {
+    var end uint64 = ((f).offset + (f).data_len)
+    if ((s).done != 0) {
+        return (1).(uint64)
+    }
+    if (end > STP_MAX_UNIT_BYTES) {
+        return (4).(uint64)
+    }
+    if (((s).has_total != 0) && ((end > (s).total) || (((f).kind == 3) && (end != (s).total)))) {
+        return (0).(uint64)
+    }
+    if ((((f).kind == 3) && ((s).has_total == 0)) && (end < (s).initialized)) {
+        return (0).(uint64)
+    }
+    var m *Stp_Memory = (((r).arena).memory).(*Stp_Memory)
+    var cap uint64 = stp_rx_max(end, (s).initialized)
+    var bits uint64 = ((cap + (7).(uint64)) / (8).(uint64))
+    if (stp_rx_charge(r, s, ((cap + bits) + (256).(uint64))) == false) {
+        return (4).(uint64)
+    }
+    if ((s).buf == null) {
+        (s).buf = stp_memory_reserve(m, STP_MAX_UNIT_BYTES)
+    }
+    if ((s).ranges == null) {
+        (s).ranges = (stp_memory_reserve(m, (STP_MAX_UNIT_BYTES / (8).(uint64)))).(*Stp_Rx_Range)
+    }
+    if (((s).buf == null) || ((s).ranges == null)) {
+        return (4).(uint64)
+    }
+    if (cap > (s).capacity) {
+        var next uint64 = stp_rx_min(((s).capacity + (m).page), (((cap + (m).page) - (1).(uint64)) & ((0).(uint64) - (m).page)))
+        if (stp_memory_back(m, (s).buf, next) == false) {
+            return (4).(uint64)
+        }
+        (s).capacity = next
+        return (3).(uint64)
+    }
+    if (bits > (s).range_capacity) {
+        var next uint64 = stp_rx_min(((s).range_capacity + (m).page), (((bits + (m).page) - (1).(uint64)) & ((0).(uint64) - (m).page)))
+        if (stp_memory_back(m, ((s).ranges).([*]uint8), next) == false) {
+            return (4).(uint64)
+        }
+        (s).range_capacity = next
+        return (3).(uint64)
+    }
+    if ((s).plain_zero < (s).range_capacity) {
+        var n uint64 = stp_rx_min((4096).(uint64), ((s).range_capacity - (s).plain_zero))
+        stp_fill((((s).ranges).([*]uint8) + (s).plain_zero), n, (0).(uint8))
+        (s).plain_zero += n
+        return (3).(uint64)
+    }
+    var present [*]uint8 = ((s).ranges).([*]uint8)
+    for var i uint64 = (0).(uint64); (i < (f).data_len) {
+        var at uint64 = ((f).offset + i)
+        var mask uint8 = (((1).(uint64) << (at & (7).(uint64)))).(uint8)
+        if (((((present + (at / (8).(uint64)))).* & mask) != 0) && ((((s).buf + at)).* != (((f).data + i)).*)) {
+            return (0).(uint64)
+        }
+        i += (1).(uint64)
+    }
+    for var i uint64 = (0).(uint64); (i < (f).data_len) {
+        var at uint64 = ((f).offset + i)
+        var mask uint8 = (((1).(uint64) << (at & (7).(uint64)))).(uint8)
+        var mark [*]uint8 = (present + (at / (8).(uint64)))
+        if (((mark).* & mask) == 0) {
+            (mark).* |= mask
+            (s).range_count += (1).(uint64)
+        }
+        i += (1).(uint64)
+    }
+    stp_copy(((s).buf + (f).offset), (f).data, (f).data_len)
+    (s).initialized = cap
+    stp_rx_accept(r, s)
+    if ((f).kind == 3) {
+        (s).has_total = (1).(uint64)
+        (s).total = end
+    }
+    if (((s).has_total != 0) && ((s).range_count == (s).total)) {
+        return (2).(uint64)
+    }
+    return (1).(uint64)
+}
+
+func stp_rx_range(s *Stp_Rx_Slot, i uint64) *Stp_Rx_Range {
+    return ((((s).ranges).([*]uint8) + (i * (8).(uint64)))).(*Stp_Rx_Range)
+}
+
+func stp_rx_plain_insert(s *Stp_Rx_Slot, offset uint64, data [*]uint8, len uint64, fin bool) uint64 {
+    if ((s).done != 0) {
+        return (1).(uint64)
+    }
+    var end uint64 = (offset + len)
+    if fin {
+        if (((s).has_total != 0) && ((s).total != end)) {
+            return (0).(uint64)
+        }
+        if ((s).has_total == 0) {
+            if (((s).range_count != 0) && (((stp_rx_range(s, ((s).range_count - (1).(uint64)))).end).(uint64) > end)) {
+                return (0).(uint64)
+            }
+            (s).total = end
+            (s).has_total = (1).(uint64)
+            if (end > (s).initialized) {
+                stp_fill(((s).buf + (s).initialized), (end - (s).initialized), (0).(uint8))
+                (s).initialized = end
+            }
+        }
+    }
+    if (len == 0) {
+        if (((s).has_total != 0) && (offset > (s).total)) {
+            return (0).(uint64)
+        }
+        if (((s).has_total != 0) && (((s).total == 0) || ((((s).range_count == 1) && ((stp_rx_range(s, (0).(uint64))).start == 0)) && (((stp_rx_range(s, (0).(uint64))).end).(uint64) == (s).total)))) {
+            return (2).(uint64)
+        }
+        return (1).(uint64)
+    }
+    if (((s).has_total != 0) && ((offset >= (s).total) || (end > (s).total))) {
+        return (0).(uint64)
+    }
+    if (end > (s).initialized) {
+        stp_fill(((s).buf + (s).initialized), (end - (s).initialized), (0).(uint8))
+        (s).initialized = end
+    }
+    var first uint64 = (0).(uint64)
+    for ((first < (s).range_count) && (((stp_rx_range(s, first)).end).(uint64) < offset)) {
+        first += (1).(uint64)
+    }
+    var last uint64 = first
+    for ((last < (s).range_count) && (((stp_rx_range(s, last)).start).(uint64) <= end)) {
+        last += (1).(uint64)
+    }
+    for var i uint64 = first; (i < last) {
+        var v *Stp_Rx_Range = stp_rx_range(s, i)
+        var a uint64 = stp_rx_max(offset, ((v).start).(uint64))
+        var b uint64 = stp_rx_min(end, ((v).end).(uint64))
+        if ((a < b) && (stp_equal(((s).buf + a), (data + (a - offset)), (b - a)) == false)) {
+            return (0).(uint64)
+        }
+        i += (1).(uint64)
+    }
+    stp_copy(((s).buf + offset), data, len)
+    var a uint64 = offset
+    var b uint64 = end
+    if (first < last) {
+        a = stp_rx_min(a, ((stp_rx_range(s, first)).start).(uint64))
+        b = stp_rx_max(b, ((stp_rx_range(s, (last - (1).(uint64)))).end).(uint64))
+    }
+    if (first == last) {
+        for var i uint64 = (s).range_count; (i > first) {
+            (stp_rx_range(s, i)).* = (stp_rx_range(s, (i - (1).(uint64)))).*
+            i -= (1).(uint64)
+        }
+    } else if true {
+        for var i uint64 = last; (i < (s).range_count) {
+            (stp_rx_range(s, (((first + (1).(uint64)) + i) - last))).* = (stp_rx_range(s, i)).*
+            i += (1).(uint64)
+        }
+    }
+    (stp_rx_range(s, first)).start = (a).(uint32)
+    (stp_rx_range(s, first)).end = (b).(uint32)
+    (s).range_count = (((s).range_count - (last - first)) + (1).(uint64))
+    if (((((s).has_total != 0) && ((s).range_count == 1)) && (a == 0)) && (b == (s).total)) {
+        return (2).(uint64)
+    }
+    return (1).(uint64)
+}
+
+func stp_rx_extent(s *Stp_Rx_Slot, i uint64) *Stp_Rx_Extent {
+    return ((((s).extents).([*]uint8) + (i * sizeof(Stp_Rx_Extent).(uint64)))).(*Stp_Rx_Extent)
+}
+
+func stp_rx_extent_lower(s *Stp_Rx_Slot, offset uint64) uint64 {
+    var low uint64 = (0).(uint64)
+    var high uint64 = (s).extent_count
+    for (low < high) {
+        var mid uint64 = (low + ((high - low) / (2).(uint64)))
+        if ((stp_rx_extent(s, mid)).offset < offset) {
+            low = (mid + (1).(uint64))
+        } else if true {
+            high = mid
+        }
+    }
+    return low
+}
+
+func stp_rx_root_charge(s *Stp_Rx_Slot, cap uint64, extra uint64) uint64 {
+    return (((((256).(uint64) + (cap * (40).(uint64))) + (s).capacity) + (s).part_bytes) + extra)
+}
+
+func stp_rx_root_admit(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) bool {
+    if ((s).root_retiring != 0) {
+        return false
+    }
+    if (((s).done != 0) || (((s).has_total != 0) && ((s).initialized == (s).total))) {
+        return true
+    }
+    if ((f).total > (r).limit) {
+        return false
+    }
+    var i uint64 = stp_rx_extent_lower(s, (f).unit_offset)
+    if (((i < (s).extent_count) && ((stp_rx_extent(s, i)).offset == (f).unit_offset)) && ((stp_rx_extent(s, i)).len == (f).unit_len)) {
+        (s).last_ns = now
+        return true
+    }
+    if ((i < (s).extent_count) && ((stp_rx_extent(s, i)).offset < ((f).unit_offset + (f).unit_len))) {
+        return false
+    }
+    if ((i > 0) && (((stp_rx_extent(s, (i - (1).(uint64)))).offset + (stp_rx_extent(s, (i - (1).(uint64)))).len) > (f).unit_offset)) {
+        return false
+    }
+    var cap uint64 = (s).extent_capacity
+    if (cap == (s).extent_count) {
+        cap = stp_rx_max((4).(uint64), (cap * (2).(uint64)))
+    }
+    var old_charge uint64 = (s).charge
+    if (stp_rx_charge(r, s, stp_rx_root_charge(s, cap, (0).(uint64))) == false) {
+        return false
+    }
+    if (cap > (s).extent_capacity) {
+        var p [*]uint8 = stp_rx_resize(*((r).arena), ((s).extents).([*]uint8), ((s).extent_count * sizeof(Stp_Rx_Extent).(uint64)), (cap * sizeof(Stp_Rx_Extent).(uint64)))
+        if (p == null) {
+            stp_rx_shrink(r, s, old_charge)
+            return false
+        }
+        (s).extents = (p).(*Stp_Rx_Extent)
+        (s).extent_capacity = cap
+    }
+    for var j uint64 = (s).extent_count; (j > i) {
+        (stp_rx_extent(s, j)).* = (stp_rx_extent(s, (j - (1).(uint64)))).*
+        j -= (1).(uint64)
+    }
+    var e *Stp_Rx_Extent = stp_rx_extent(s, i)
+    (e).offset = (f).unit_offset
+    (e).len = (f).unit_len
+    (e).data = null
+    (e).capacity = (0).(uint64)
+    (s).extent_count += (1).(uint64)
+    (s).has_total = (1).(uint64)
+    (s).total = (f).total
+    (s).last_ns = now
+    return true
+}
+
+#local func stp_rx_root_flush_quantum(r *Stp_Receiver, s *Stp_Rx_Slot, out *Stp_Receive_Result, now uint64) bool {
+    if (((s).done != 0) || ((s).has_total == 0)) {
+        return false
+    }
+    var i uint64 = stp_rx_extent_lower(s, (s).initialized)
+    if (i < (s).extent_count) {
+        var e *Stp_Rx_Extent = stp_rx_extent(s, i)
+        if (((e).offset == (s).initialized) && ((e).data != null)) {
+            r.copy_pending = s
+            var m *Stp_Memory = (((r).arena).memory).(*Stp_Memory)
+            if ((s).buf == null) {
+                (s).buf = stp_memory_reserve(m, (s).total)
+            }
+            if ((s).buf == null) {
+                return false
+            }
+            var end uint64 = ((s).initialized + (e).len)
+            if (end > (s).capacity) {
+                var old uint64 = (s).charge
+                var cap uint64 = stp_rx_min(stp_rx_max(((s).capacity * (2).(uint64)), end), (s).total)
+                var metadata uint64 = (((256).(uint64) + ((s).extent_capacity * (40).(uint64))) + (s).part_bytes)
+                if ((s).initialized == 0) {
+                    cap = (e).capacity
+                    metadata -= (e).capacity
+                }
+                if (stp_rx_charge(r, s, (metadata + cap)) == false) {
+                    cap = end
+                    if (stp_rx_charge(r, s, (metadata + cap)) == false) {
+                        return false
+                    }
+                }
+                (s).capacity = cap
+            }
+            (r).copy_pending = s
+            if ((s).root_copy < (e).len) {
+                var bytes uint64 = stp_rx_min((4096).(uint64), ((e).len - (s).root_copy))
+                if (stp_memory_back(m, (s).buf, (((s).initialized + (s).root_copy) + bytes)) == false) {
+                    return false
+                }
+                stp_copy(((s).buf + ((s).initialized + (s).root_copy)), ((e).data + (s).root_copy), bytes)
+                (s).root_copy += bytes
+                stp_rx_root_progress(r, s, now)
+                return false
+            }
+            if (stp_rx_root_release_step(r, s, (e).data, now) == false) {
+                return false
+            }
+            (s).root_copy = (0).(uint64)
+            (s).initialized = end
+            (s).part_bytes -= (e).capacity
+            (e).data = null
+            (e).capacity = (0).(uint64)
+            stp_rx_shrink(r, s, stp_rx_root_charge(s, (s).extent_capacity, (0).(uint64)))
+            return false
+        } else {
+            (r).copy_pending = null
+            return false
+        }
+    }
+    if ((s).initialized != (s).total) {
+        (r).copy_pending = null
+        return false
+    }
+    (s).extent_count = (0).(uint64)
+    if (stp_rx_root_release_step(r, s, ((s).extents).([*]uint8), now) == false) {
+        (r).copy_pending = s
+        return false
+    }
+    (r).copy_pending = null
+    (s).extents = null
+    (s).extent_count = (0).(uint64)
+    (s).extent_capacity = (0).(uint64)
+    stp_rx_shrink(r, s, ((s).capacity + (256).(uint64)))
+    stp_rx_emit(r, s, out, (s).total)
+    return true
+}
+
+// Refused backing/charge/release retries after 1ms; actual progress resets it.
+// A cached deadline survives cursor wrap and replacement of copy_pending.
+#local func stp_rx_retry_deadline(now uint64) uint64 {
+    if now >= 0xffff_ffff_ffff_fffe { return 0xffff_ffff_ffff_ffff }
+    return now + stp_rx_min(1000000, 0xffff_ffff_ffff_fffe - now)
+}
+#local func stp_rx_root_schedule(r *Stp_Receiver, s *Stp_Rx_Slot, now uint64) void {
+    var due = s.root_retry_ns
+    if due == 0 { due = stp_rx_max(1, now) }
+    if r.root_work_ns == 0 || due < r.root_work_ns { r.root_work_ns = due }
+}
+// The receiver holds nothing a maintenance sweep could act on: no charged
+// bytes (so no slot with payload, root flush or idle retirement), no completed
+// lease, whole, codec job, copy retry or sweep in progress (Brevis 9c4143305).
+func stp_receive_quiet(r *Stp_Receiver) bool {
+    return r.used == 0 && r.completed == null && r.completed_charge == 0 && r.whole_head == null && r.maintenance_cursor == 0 && r.root_work_ns == 0 && r.copy_pending == null && r.job_slot == null
+}
+func stp_receive_work_deadline(r *Stp_Receiver, now uint64) uint64 {
+    if now >= 0xffff_ffff_ffff_fffe { return 0xffff_ffff_ffff_ffff }
+    if r.maintenance_cursor != 0 { return now }
+    var due uint64 = 0xffff_ffff_ffff_ffff
+    if r.root_work_ns != 0 { due = r.root_work_ns }
+    if r.copy_pending != null {
+        var copy = r.copy_pending.root_retry_ns
+        if copy == 0 { copy = now }
+        due = stp_rx_min(due, copy)
+    }
+    return due
+}
+func stp_receive_work_ready(r *Stp_Receiver, now uint64) bool {
+    return now < 0xffff_ffff_ffff_fffe && stp_receive_work_deadline(r, now) <= now
+}
+#local func stp_rx_root_flush_step(r *Stp_Receiver, s *Stp_Rx_Slot, out *Stp_Receive_Result, now uint64) bool {
+    if s.root_retry_ns > now || now >= 0xffff_ffff_ffff_fffe {
+        stp_rx_root_schedule(r, s, now); return false
+    }
+    s.root_retry_ns = stp_rx_retry_deadline(now)
+    var done = stp_rx_root_flush_quantum(r, s, out, now)
+    if r.copy_pending == s { stp_rx_root_schedule(r, s, now) } else { s.root_retry_ns = 0 }
+    return done
+}
+
+func stp_rx_root_flush(r *Stp_Receiver, s *Stp_Rx_Slot, out *Stp_Receive_Result) bool {
+    if (((r).incremental != 0) && (((r).arena).memory != null)) {
+        return stp_rx_root_flush_step(r, s, out, stp_rx_last_active(s))
+    }
+    if (((s).done != 0) || ((s).has_total == 0)) {
+        return false
+    }
+    var i uint64 = stp_rx_extent_lower(s, (s).initialized)
+    for (((i < (s).extent_count) && ((stp_rx_extent(s, i)).offset == (s).initialized)) && ((stp_rx_extent(s, i)).data != null)) {
+        var e *Stp_Rx_Extent = stp_rx_extent(s, i)
+        if ((s).initialized == 0) {
+            if (((r).arena).memory != null) {
+                var memory *Stp_Memory = (((r).arena).memory).(*Stp_Memory)
+                if ((s).buf == null) {
+                    (s).buf = stp_memory_reserve(memory, (s).total)
+                }
+                if (((s).buf == null) || (stp_memory_back(memory, (s).buf, (e).capacity) == false)) {
+                    return false
+                }
+                stp_copy((s).buf, (e).data, (e).len)
+                stp_rx_free(*((r).arena), (e).data)
+            } else {
+                (s).buf = (e).data
+            }
+            (s).capacity = (e).capacity
+            (s).initialized = (e).len
+            (s).part_bytes -= (e).capacity
+            (e).data = null
+            (e).capacity = (0).(uint64)
+        } else if true {
+            var end uint64 = ((s).initialized + (e).len)
+            if (end > (s).capacity) {
+                var geometric uint64 = stp_rx_min(stp_rx_max(((s).capacity * (2).(uint64)), end), (s).total)
+                var metadata uint64 = (((256).(uint64) + ((s).extent_capacity * (40).(uint64))) + (s).part_bytes)
+                var old_charge uint64 = (s).charge
+                var cap uint64 = geometric
+                if (stp_rx_charge(r, s, (metadata + cap)) == false) {
+                    cap = end
+                    if (stp_rx_charge(r, s, (metadata + cap)) == false) {
+                        return false
+                    }
+                }
+                var p [*]uint8 = stp_rx_resize(*((r).arena), (s).buf, (s).initialized, cap)
+                if (p == null) {
+                    stp_rx_shrink(r, s, old_charge)
+                    return false
+                }
+                (s).buf = p
+                (s).capacity = cap
+            }
+            stp_copy(((s).buf + (s).initialized), (e).data, (e).len)
+            (s).initialized = end
+            stp_rx_free(*((r).arena), (e).data)
+            (s).part_bytes -= (e).capacity
+            (e).data = null
+            (e).capacity = (0).(uint64)
+        }
+        stp_rx_shrink(r, s, stp_rx_root_charge(s, (s).extent_capacity, (0).(uint64)))
+        i += (1).(uint64)
+    }
+    if ((s).initialized != (s).total) {
+        return false
+    }
+    var len uint64 = (s).total
+    stp_rx_free(*((r).arena), ((s).extents).([*]uint8))
+    (s).extents = null
+    (s).extent_count = (0).(uint64)
+    (s).extent_capacity = (0).(uint64)
+    stp_rx_shrink(r, s, ((s).capacity + (256).(uint64)))
+    stp_rx_emit(r, s, out, len)
+    return true
+}
+
+func stp_rx_root_finish(r *Stp_Receiver, root *Stp_Rx_Slot, unit *Stp_Rx_Slot, out *Stp_Receive_Result) bool {
+    var i uint64 = stp_rx_extent_lower(root, (unit).offset)
+    if ((((root).done != 0) || (i >= (root).extent_count)) || ((unit).offset < (root).initialized)) {
+        stp_rx_clear_payload(r, unit)
+        (unit).done = (1).(uint64)
+        return false
+    }
+    var e *Stp_Rx_Extent = stp_rx_extent(root, i)
+    if ((((e).offset != (unit).offset) || ((e).len != (unit).unit_len)) || ((e).data != null)) {
+        stp_rx_clear_payload(r, unit)
+        (unit).done = (1).(uint64)
+        return false
+    }
+    (e).data = (unit).buf
+    (e).capacity = (unit).capacity
+    (root).part_bytes += (unit).capacity
+    (unit).buf = null
+    (root).charge += (unit).capacity
+    (unit).charge -= (unit).capacity
+    if (((r).incremental != 0) && (((r).arena).memory != null)) {
+        stp_rx_root_progress(r, root, stp_rx_last_active(unit))
+    }
+    stp_rx_clear_payload(r, unit)
+    (unit).done = (1).(uint64)
+    return stp_rx_root_flush(r, root, out)
+}
+
+func stp_rx_native_init(r *Stp_Receiver, s *Stp_Rx_Slot) bool {
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    var bytes uint64 = stp_rx_codec_bytes((s).unit_len, k)
+    if ((s).codec == null) {
+        (s).codec = (stp_rx_alloc(*((r).arena), sizeof(Stp_Wh_Codec).(uint64))).(*Stp_Wh_Codec)
+    }
+    if ((s).codec_mem == null) {
+        (s).codec_mem = stp_rx_alloc(*((r).arena), bytes)
+    }
+    if (((s).codec == null) || ((s).codec_mem == null)) {
+        return false
+    }
+    return (stp_wh_create((s).codec, (2).(uint64), (s).unit_len, (s).width, (s).codec_mem, bytes) == STP_WH_SUCCESS)
+}
+
+#local func fec_original_storage(s *Stp_Rx_Slot) uint64 {
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    var bytes uint64 = (sizeof(Stp_Wh_Codec).(uint64) + ((k + (7).(uint64)) / (8).(uint64)))
+    if (((k <= 256) || (k > STP_MAX_SOURCE_BLOCKS)) || (bytes > 4096)) {
+        return (0).(uint64)
+    }
+    return bytes
+}
+
+#local func fec_original_zero(s *Stp_Rx_Slot) void {
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    stp_fill((((s).codec).([*]uint8) + sizeof(Stp_Wh_Codec).(uint64)), ((k + (7).(uint64)) / (8).(uint64)), (0).(uint8))
+}
+
+func stp_rx_source_has(s *Stp_Rx_Slot, id uint64) bool {
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    if (id >= k) {
+        return false
+    }
+    if ((s).fec_state == 4) {
+        if ((s).codec == null) {
+            return false
+        }
+        var bitmap [*]uint8 = (((s).codec).([*]uint8) + sizeof(Stp_Wh_Codec).(uint64))
+        return ((((bitmap + (id / (8).(uint64)))).* & ((1).(uint8) << (id & (7).(uint64)))) != 0)
+    }
+    if (id >= 256) {
+        return false
+    }
+    return ((((s).seen)[(id / (64).(uint64))] & ((1).(uint64) << (id & (63).(uint64)))) != 0)
+}
+
+#local func fec_prefix(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) uint64 {
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    if ((f).block_id >= k) {
+        (r).prefix_fallbacks += (1).(uint64)
+        return (3).(uint64)
+    }
+    stp_rx_fec_ingress(s, stp_rx_clock(r, now))
+    if stp_rx_source_has(s, (f).block_id) {
+        return (0).(uint64)
+    }
+    stp_copy(((s).buf + ((f).block_id * (s).width)), (f).data, (f).data_len)
+    stp_rx_accept(r, s)
+    var bit [*]uint8 = ((((s).codec).([*]uint8) + sizeof(Stp_Wh_Codec).(uint64)) + ((f).block_id / (8).(uint64)))
+    (bit).* |= ((1).(uint8) << ((f).block_id & (7).(uint64)))
+    (s).remaining -= (1).(uint64)
+    (r).prefix_blocks += (1).(uint64)
+    (r).prefix_bytes += (f).data_len
+    if ((s).remaining == 0) {
+        (r).prefix_completed += (1).(uint64)
+        return (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+#local func fec_async_done(r *Stp_Receiver, result uint64) uint64 {
+    (r).job_slot = null
+    (r).job_phase = (0).(uint64)
+    return result
+}
+
+#local func fec_async_fail(r *Stp_Receiver, s *Stp_Rx_Slot) uint64 {
+    if s.segment_total != 0 {
+        // Decode/recovery can already own ACKed equations. Only association
+        // retirement makes their loss terminal; a resource refusal is retryable.
+        if r.job_phase >= 5 && r.job_phase <= 8 { return fec_async_done(r, 4) }
+        if r.job_upgrade != 0 {
+            s.fec_state = 1
+            if r.job_upgrade == 2 { s.fec_state = 4 }
+            s.root_retry_ns = stp_rx_retry_deadline(stp_rx_clock(r, r.job_now))
+            r.telemetry.fec_ingress_dropped_blocks += 1
+            return fec_async_done(r, 2)
+        }
+        // Initial construction has not accepted a symbol yet.
+        stp_rx_clear_payload(r, s)
+        s.root_retry_ns = stp_rx_retry_deadline(stp_rx_clock(r, r.job_now))
+        r.telemetry.fec_ingress_dropped_blocks += 1
+        return fec_async_done(r, 2)
+    }
+    if ((r).job_upgrade == 1) {
+        stp_rx_free(*((r).arena), ((s).codec).([*]uint8))
+        stp_rx_free(*((r).arena), (s).codec_mem)
+        (s).codec = null
+        (s).codec_mem = null
+        (s).native_failed = (1).(uint64)
+        (s).fec_state = (1).(uint64)
+        stp_rx_shrink(r, s, (r).job_old_charge)
+        ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+        return fec_async_done(r, (2).(uint64))
+    }
+    var worker bool = ((s).worker != 0)
+    stp_rx_clear_payload(r, s)
+    if worker {
+        ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+        return fec_async_done(r, (2).(uint64))
+    }
+    (s).done = (1).(uint64)
+    return fec_async_done(r, (0).(uint64))
+}
+
+#local func fec_async_decode(r *Stp_Receiver, s *Stp_Rx_Slot) void {
+    var f *Stp_Frame = *((r).job_frame)
+    (r).job_phase = (6).(uint64)
+    stp_rx_fec_ingress(s, stp_rx_clock(r, (r).job_now))
+    stp_wh_decode_begin(((r).codec_work).(*Stp_Wh_Work), (s).codec, (f).block_id, (f).data, (f).data_len)
+}
+
+#local func fec_async_replay(r *Stp_Receiver, s *Stp_Rx_Slot) void {
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    if ((r).job_cursor == k) {
+        fec_async_decode(r, s)
+        return
+    }
+    var id uint64 = (r).job_cursor
+    (r).job_cursor += (1).(uint64)
+    if stp_rx_source_has(s, id) {
+        var len uint64 = stp_rx_min((s).width, ((s).unit_len - (id * (s).width)))
+        if ((r).job_upgrade == 2) {
+            (r).prefix_replayed += (1).(uint64)
+        }
+        (r).job_phase = (5).(uint64)
+        stp_wh_decode_begin(((r).codec_work).(*Stp_Wh_Work), (s).codec, id, ((s).buf + (id * (s).width)), len)
+    }
+}
+
+#local func fec_async_step(r *Stp_Receiver, s *Stp_Rx_Slot) uint64 {
+    var m *Stp_Memory = (((r).arena).memory).(*Stp_Memory)
+    var work *Stp_Wh_Work = ((r).codec_work).(*Stp_Wh_Work)
+    if ((r).job_phase == 9) {
+        var bytes uint64 = fec_original_storage(s)
+        if ((bytes == 0) || (bytes > (m).page)) {
+            return fec_async_fail(r, s)
+        }
+        var storage [*]uint8 = stp_memory_reserve(m, bytes)
+        if (storage == null) {
+            return fec_async_fail(r, s)
+        }
+        if (stp_memory_back(m, storage, bytes) == false) {
+            stp_memory_free(m, storage)
+            return fec_async_fail(r, s)
+        }
+        (s).codec = (storage).(*Stp_Wh_Codec)
+        fec_original_zero(s)
+        (r).job_phase = (1).(uint64)
+        return (3).(uint64)
+    }
+    if ((r).job_phase == 1) {
+        var e *Stp_Memory_Extent = stp_memory_find(m, (s).buf)
+        var target uint64 = stp_rx_min(((e).backed + (m).page), (s).unit_len)
+        if (stp_memory_back(m, (s).buf, target) == false) {
+            return fec_async_fail(r, s)
+        }
+        if (target < (s).unit_len) {
+            return (3).(uint64)
+        }
+        if ((s).fec_state == 4) {
+            return fec_async_done(r, fec_prefix(r, s, *((r).job_frame), (r).job_now))
+        }
+        if ((s).fec_state == 1) {
+            var f *Stp_Frame = *((r).job_frame)
+            var start uint64 = ((f).block_id * (s).width)
+            stp_copy(((s).buf + start), (f).data, (f).data_len)
+            stp_rx_accept(r, s)
+            ((s).seen)[((f).block_id / (64).(uint64))] |= ((1).(uint64) << ((f).block_id & (63).(uint64)))
+            (s).remaining -= (1).(uint64)
+            (s).last_ns = stp_rx_clock(r, (r).job_now)
+            var result uint64 = (0).(uint64)
+            if ((s).remaining == 0) {
+                result = (1).(uint64)
+            }
+            return fec_async_done(r, result)
+        }
+        (r).job_phase = (2).(uint64)
+        return (3).(uint64)
+    }
+    if ((r).job_phase == 2) {
+        if ((s).codec == null) {
+            var storage = stp_memory_reserve(m, sizeof(Stp_Wh_Codec).(uint64))
+            if storage == null { return fec_async_fail(r, s) }
+            if !stp_memory_back(m, storage, sizeof(Stp_Wh_Codec).(uint64)) {
+                stp_memory_free(m, storage); return fec_async_fail(r, s)
+            }
+            s.codec = storage.(*Stp_Wh_Codec)
+        }
+        if ((s).codec_mem == null) {
+            (s).codec_mem = stp_memory_reserve(m, (r).job_bytes)
+        }
+        if ((s).codec_mem == null) {
+            return fec_async_fail(r, s)
+        }
+        (r).job_phase = (3).(uint64)
+        return (3).(uint64)
+    }
+    if ((r).job_phase == 3) {
+        var e *Stp_Memory_Extent = stp_memory_find(m, (s).codec_mem)
+        var target uint64 = stp_rx_min(((e).backed + (m).page), (r).job_bytes)
+        if (stp_memory_back(m, (s).codec_mem, target) == false) {
+            return fec_async_fail(r, s)
+        }
+        if (target < (r).job_bytes) {
+            return (3).(uint64)
+        }
+        (r).job_phase = (4).(uint64)
+        stp_wh_create_begin(work, (s).codec, (2).(uint64), (s).unit_len, (s).width, (s).codec_mem, (r).job_bytes)
+        return (3).(uint64)
+    }
+    if ((r).job_phase == 7) {
+        fec_async_replay(r, s)
+        return (3).(uint64)
+    }
+    var status uint64 = stp_wh_work_step(work, (64).(uint64))
+    (r).codec_quanta += (1).(uint64)
+    if (status == STP_WH_BUSY) {
+        return (3).(uint64)
+    }
+    if ((r).job_phase == 4) {
+        if (status != STP_WH_SUCCESS) {
+            return fec_async_fail(r, s)
+        }
+        if ((r).job_upgrade != 0) {
+            (r).job_phase = (7).(uint64)
+            (r).job_cursor = (0).(uint64)
+        } else {
+            (s).fec_state = (2).(uint64)
+            fec_async_decode(r, s)
+        }
+        return (3).(uint64)
+    }
+    if ((r).job_phase == 8) {
+        if (status == STP_WH_SUCCESS) {
+            return fec_async_done(r, (1).(uint64))
+        }
+        if s.segment_total != 0 { return fec_async_done(r, 4) }
+        stp_rx_clear_payload(r, s)
+        (s).done = (1).(uint64)
+        return fec_async_done(r, (0).(uint64))
+    }
+    if (((r).job_phase == 6) && (status == STP_WH_INVALID_INPUT)) {
+        if r.job_upgrade != 0 {
+            if r.job_upgrade == 1 { stp_rx_shrink(r, s, r.job_extra) }
+            s.fec_state = 2
+        }
+        return fec_async_done(r, (0).(uint64))
+    }
+    if ((status != STP_WH_SUCCESS) && (status != STP_WH_NEED_MORE)) {
+        return fec_async_fail(r, s)
+    }
+    if ((r).job_phase == 6) {
+        stp_rx_accept(r, s)
+    }
+    if (((r).job_phase == 5) && (status == STP_WH_NEED_MORE)) {
+        (r).job_phase = (7).(uint64)
+        return (3).(uint64)
+    }
+    if ((r).job_upgrade != 0) {
+        if ((r).job_upgrade == 1) {
+            stp_rx_shrink(r, s, (r).job_extra)
+        }
+        (s).fec_state = (2).(uint64)
+        (s).last_ns = stp_rx_clock(r, (r).job_now)
+    }
+    if (status == STP_WH_SUCCESS) {
+        (r).job_phase = (8).(uint64)
+        stp_wh_recover_begin(work, (s).codec, (s).buf, (s).unit_len)
+        return (3).(uint64)
+    }
+    return fec_async_done(r, (0).(uint64))
+}
+
+#local func fec_async(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) uint64 {
+    if ((r).job_slot != null) {
+        if ((r).job_slot != s) {
+            return (3).(uint64)
+        }
+        return fec_async_step(r, s)
+    }
+    if ((s).done != 0) {
+        return (0).(uint64)
+    }
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    // The clock is read only when the cheap state test can return (a source
+    // block of a collecting slot skips the read).
+    if ((s.fec_state != 1 && s.fec_state != 4) || f.block_id >= k) && (s.root_retry_ns == 0xffff_ffff_ffff_ffff || s.root_retry_ns > stp_rx_clock(r, now)) { return 2 }
+    if (((s).fec_state == 1) && ((f).block_id < k)) {
+        if stp_rx_source_has(s, (f).block_id) {
+            return (0).(uint64)
+        }
+        stp_copy(((s).buf + ((f).block_id * (s).width)), (f).data, (f).data_len)
+        ((s).seen)[((f).block_id / (64).(uint64))] |= ((1).(uint64) << ((f).block_id & (63).(uint64)))
+        (s).remaining -= (1).(uint64)
+        (s).last_ns = stp_rx_clock(r, now)
+        if ((s).remaining == 0) {
+            return (1).(uint64)
+        }
+        return (0).(uint64)
+    }
+    if ((s).fec_state == 4) {
+        var result uint64 = fec_prefix(r, s, f, now)
+        if (result != 3) {
+            return result
+        }
+    }
+    (r).job_upgrade = (0).(uint64)
+    (r).job_now = now
+    (r).job_frame = (f).*
+    (r).job_bytes = stp_rx_codec_bytes((s).unit_len, k)
+    if ((s).fec_state == 0) {
+        var worker bool = (k > 256)
+        var source bool = ((worker == false) && ((f).block_id < k))
+        var ingress uint64 = stp_rx_min((33554432).(uint64), (k * ((s).width + (160).(uint64))))
+        var charge uint64 = stp_rx_decoder_charge((s).unit_len, (s).width, worker, ingress)
+        if source {
+            charge = ((s).unit_len + (4096).(uint64))
+        }
+        if (worker && stp_rx_worker_full(r)) {
+            stp_rx_fec_refused(r, s, true)
+            return (2).(uint64)
+        }
+        if (stp_rx_charge(r, s, charge) == false) {
+            stp_rx_fec_refused(r, s, false)
+            return (2).(uint64)
+        }
+        (s).buf = stp_memory_reserve((((r).arena).memory).(*Stp_Memory), (s).unit_len)
+        if ((s).buf == null) {
+            stp_rx_shrink(r, s, (0).(uint64))
+            stp_rx_fec_refused(r, s, false)
+            return (2).(uint64)
+        }
+        (s).capacity = (s).unit_len
+        (s).remaining = k
+        (s).fec_state = (3).(uint64)
+        if source {
+            (s).fec_state = (1).(uint64)
+        } else {
+            (s).worker = (worker).(uint64)
+            if worker {
+                (r).workers += (1).(uint64)
+                (r).worker_peak = stp_rx_max((r).worker_peak, (r).workers)
+                if ((r).process != null) {
+                    ((r).process).workers += (1).(uint64)
+                    ((r).process).worker_peak = stp_rx_max(((r).process).worker_peak, ((r).process).workers)
+                }
+            }
+        }
+        if worker {
+            (r).large_admissions += (1).(uint64)
+        }
+        (r).job_slot = s
+        (r).job_phase = (1).(uint64)
+        if (worker && ((f).block_id < k)) {
+            (s).fec_state = (4).(uint64)
+            (r).prefix_started += (1).(uint64)
+            (r).job_phase = (9).(uint64)
+        }
+        return (3).(uint64)
+    }
+    if ((s).fec_state == 4) {
+        (r).job_upgrade = (2).(uint64)
+        (r).job_slot = s
+        (r).job_phase = (2).(uint64)
+        return (3).(uint64)
+    }
+    if ((s).fec_state == 1) {
+        if ((s).native_failed != 0) {
+            ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+            return (2).(uint64)
+        }
+        (r).job_old_charge = (s).charge
+        if s.segment_total != 0 { r.job_old_charge = s.unit_len + 4096 }
+        (r).job_extra = stp_rx_decoder_charge((s).unit_len, (s).width, false, (0).(uint64))
+        if (stp_rx_charge(r, s, ((r).job_old_charge + (r).job_extra)) == false) {
+            stp_rx_fec_refused(r, s, false)
+            return (2).(uint64)
+        }
+        (r).job_upgrade = (1).(uint64)
+        (r).job_slot = s
+        (r).job_phase = (2).(uint64)
+        return (3).(uint64)
+    }
+    (r).job_slot = s
+    fec_async_decode(r, s)
+    return (3).(uint64)
+}
+
+func stp_rx_fec_add(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) uint64 {
+    if (((r).incremental != 0) && (((r).arena).memory != null)) {
+        return fec_async(r, s, f, now)
+    }
+    if ((s).done != 0) {
+        return (0).(uint64)
+    }
+    var k uint64 = ((((s).unit_len + (s).width) - (1).(uint64)) / (s).width)
+    // The clock is read only when the cheap state test can return (a source
+    // block of a collecting slot skips the read).
+    if ((s.fec_state != 1 && s.fec_state != 4) || f.block_id >= k) && (s.root_retry_ns == 0xffff_ffff_ffff_ffff || s.root_retry_ns > stp_rx_clock(r, now)) { return 2 }
+    if ((s).fec_state == 0) {
+        var worker bool = (k > 256)
+        var source bool = ((worker == false) && ((f).block_id < k))
+        var ingress uint64 = stp_rx_min((33554432).(uint64), (k * ((s).width + (160).(uint64))))
+        var charge uint64 = stp_rx_decoder_charge((s).unit_len, (s).width, worker, ingress)
+        if source {
+            charge = ((s).unit_len + (4096).(uint64))
+        }
+        if (worker && stp_rx_worker_full(r)) {
+            stp_rx_fec_refused(r, s, true)
+            return (2).(uint64)
+        }
+        if (stp_rx_charge(r, s, charge) == false) {
+            stp_rx_fec_refused(r, s, false)
+            return (2).(uint64)
+        }
+        (s).buf = stp_rx_alloc(*((r).arena), (s).unit_len)
+        if ((s).buf == null) {
+            stp_rx_shrink(r, s, (0).(uint64))
+            stp_rx_fec_refused(r, s, false)
+            return (2).(uint64)
+        }
+        (s).capacity = (s).unit_len
+        (s).remaining = k
+        if source {
+            (s).fec_state = (1).(uint64)
+        } else {
+            (s).worker = (worker).(uint64)
+            if worker {
+                (r).workers += (1).(uint64)
+                (r).worker_peak = stp_rx_max((r).worker_peak, (r).workers)
+                if ((r).process != null) {
+                    ((r).process).workers += (1).(uint64)
+                    ((r).process).worker_peak = stp_rx_max(((r).process).worker_peak, ((r).process).workers)
+                }
+            }
+            if worker {
+                (r).large_admissions += (1).(uint64)
+            }
+            if (worker && ((f).block_id < k)) {
+                (s).fec_state = (4).(uint64)
+                (r).prefix_started += (1).(uint64)
+                var storage uint64 = fec_original_storage(s)
+                if (storage != 0) {
+                    (s).codec = (stp_rx_alloc(*((r).arena), storage)).(*Stp_Wh_Codec)
+                }
+                if ((s).codec == null) {
+                    stp_rx_clear_payload(r, s)
+                    ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+                    return (2).(uint64)
+                }
+                fec_original_zero(s)
+            } else {
+                if (stp_rx_native_init(r, s) == false) {
+                    stp_rx_clear_payload(r, s)
+                    if s.segment_total != 0 {
+                        s.root_retry_ns = stp_rx_retry_deadline(stp_rx_clock(r, now))
+                        r.telemetry.fec_ingress_dropped_blocks += 1; return 2
+                    }
+                    if worker {
+                        ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+                        return (2).(uint64)
+                    }
+                    (s).done = (1).(uint64)
+                    return (0).(uint64)
+                }
+                (s).fec_state = (2).(uint64)
+            }
+        }
+    }
+    if ((s).fec_state == 4) {
+        var result uint64 = fec_prefix(r, s, f, now)
+        if (result != 3) {
+            return result
+        }
+        if (stp_rx_native_init(r, s) == false) {
+            if s.segment_total != 0 { s.root_retry_ns = stp_rx_retry_deadline(stp_rx_clock(r, now)) }
+            else { stp_rx_clear_payload(r, s) }
+            ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+            return (2).(uint64)
+        }
+        result = STP_WH_NEED_MORE
+        for var id uint64 = (0).(uint64); (id < k) {
+            if stp_rx_source_has(s, id) {
+                var len uint64 = stp_rx_min((s).width, ((s).unit_len - (id * (s).width)))
+                result = stp_wh_decode((s).codec, id, ((s).buf + (id * (s).width)), len)
+                (r).prefix_replayed += (1).(uint64)
+                if (result != STP_WH_NEED_MORE) {
+                    break
+                }
+            }
+            id += (1).(uint64)
+        }
+        if (result != STP_WH_NEED_MORE) {
+            if s.segment_total != 0 { return 4 }
+            stp_rx_clear_payload(r, s)
+            ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+            return (2).(uint64)
+        }
+        (s).fec_state = (2).(uint64)
+    }
+    if (((s).fec_state == 1) && ((f).block_id < k)) {
+        var start uint64 = ((f).block_id * (s).width)
+        if stp_rx_source_has(s, (f).block_id) {
+            return (0).(uint64)
+        }
+        stp_copy(((s).buf + start), (f).data, (f).data_len)
+        stp_rx_accept(r, s)
+        ((s).seen)[((f).block_id / (64).(uint64))] |= ((1).(uint64) << ((f).block_id & (63).(uint64)))
+        (s).remaining -= (1).(uint64)
+        (s).last_ns = stp_rx_clock(r, now)
+        if ((s).remaining == 0) {
+            return (1).(uint64)
+        }
+        return (0).(uint64)
+    }
+    if ((s).fec_state == 1) {
+        if ((s).native_failed != 0) {
+            ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+            return (2).(uint64)
+        }
+        var old_charge uint64 = (s).charge
+        if s.segment_total != 0 { old_charge = s.unit_len + 4096 }
+        var extra uint64 = stp_rx_decoder_charge((s).unit_len, (s).width, false, (0).(uint64))
+        if (stp_rx_charge(r, s, (old_charge + extra)) == false) {
+            stp_rx_fec_refused(r, s, false)
+            return (2).(uint64)
+        }
+        if (stp_rx_native_init(r, s) == false) {
+            if s.segment_total != 0 {
+                s.root_retry_ns = stp_rx_retry_deadline(stp_rx_clock(r, now))
+                r.telemetry.fec_ingress_dropped_blocks += 1; return 2
+            }
+            stp_rx_free(*((r).arena), ((s).codec).([*]uint8))
+            stp_rx_free(*((r).arena), (s).codec_mem)
+            (s).codec = null
+            (s).codec_mem = null
+            (s).native_failed = (1).(uint64)
+            stp_rx_shrink(r, s, old_charge)
+            ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+            return (2).(uint64)
+        }
+        var result uint64 = STP_WH_NEED_MORE
+        for var id uint64 = (0).(uint64); (id < k) {
+            if stp_rx_source_has(s, id) {
+                var len uint64 = stp_rx_min((s).width, ((s).unit_len - (id * (s).width)))
+                result = stp_wh_decode((s).codec, id, ((s).buf + (id * (s).width)), len)
+                if ((result != STP_WH_SUCCESS) && (result != STP_WH_NEED_MORE)) {
+                    break
+                }
+            }
+            id += (1).(uint64)
+        }
+        if (result == STP_WH_NEED_MORE) {
+            result = stp_wh_decode((s).codec, (f).block_id, (f).data, (f).data_len)
+        }
+        if ((result != STP_WH_SUCCESS) && (result != STP_WH_NEED_MORE)) {
+            if s.segment_total != 0 {
+                if result == STP_WH_INVALID_INPUT { stp_rx_shrink(r, s, extra); s.fec_state = 2; return 0 }
+                return 4
+            }
+            stp_wh_clear((s).codec)
+            stp_rx_free(*((r).arena), ((s).codec).([*]uint8))
+            stp_rx_free(*((r).arena), (s).codec_mem)
+            (s).codec = null
+            (s).codec_mem = null
+            (s).native_failed = (1).(uint64)
+            stp_rx_shrink(r, s, old_charge)
+            ((r).telemetry).fec_ingress_dropped_blocks += (1).(uint64)
+            return (2).(uint64)
+        }
+        stp_rx_shrink(r, s, extra)
+        (s).fec_state = (2).(uint64)
+        (s).last_ns = stp_rx_clock(r, now)
+        if (result == STP_WH_SUCCESS) {
+            if (stp_wh_recover((s).codec, (s).buf, (s).unit_len) == STP_WH_SUCCESS) {
+                return (1).(uint64)
+            }
+            if s.segment_total != 0 { return 4 }
+            stp_rx_clear_payload(r, s)
+            (s).done = (1).(uint64)
+        }
+        return (0).(uint64)
+    }
+    stp_rx_fec_ingress(s, stp_rx_clock(r, now))
+    var result uint64 = stp_wh_decode((s).codec, (f).block_id, (f).data, (f).data_len)
+    if ((result == STP_WH_SUCCESS) || (result == STP_WH_NEED_MORE)) {
+        stp_rx_accept(r, s)
+    }
+    if (result == STP_WH_SUCCESS) {
+        if (stp_wh_recover((s).codec, (s).buf, (s).unit_len) == STP_WH_SUCCESS) {
+            return (1).(uint64)
+        }
+        if s.segment_total != 0 { return 4 }
+        stp_rx_clear_payload(r, s)
+        (s).done = (1).(uint64)
+    } else if ((result != STP_WH_NEED_MORE) && (result != STP_WH_INVALID_INPUT)) {
+        if s.segment_total != 0 { return 4 }
+        stp_rx_clear_payload(r, s)
+        (s).done = (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+const STP_RX_IDLE_BACKSTOP_NS = (120000000000).(uint64)
+
+// v7 V7-4 (Rust 87a5023 src/stp.rs:7339 retire_idle_for_room, PROTOCOL.md "Receive
+// identities"): this connection's receive budget refused a new unit or a segmented
+// root. Retire ONE least recently active incomplete item idle for more than grace, so
+// a later block of the new message fits (the refused block is dropped, its ACK
+// withheld). A process-wide budget refusal also retires only in this receiver.
+// Eligible, as in Rust: any incomplete coded unit (role 3, plain or a segment of a
+// root; Rust's FecRecvSlot in SourceOnly/Inline/Worker) and any incomplete plain
+// assembly or segmented root holding a reservation (roles 1 and 2; Rust's
+// ReassemblySlot). Oldest first by last activity; within each class the lowest slot
+// index wins a tie and a unit wins a tie against a plain/root. A unit becomes done
+// (Rust FecRecvState::Done); a plain/root is reset to a fresh slot (Rust
+// ReassemblySlot::new()), dropping its accepted segments; its segment units stay and
+// are retired on their own. `keep` is the slot whose refusal asked for room; Rust
+// does not exclude it, and it is never eligible when it holds nothing.
+func stp_rx_retire_idle_for_room(r *Stp_Receiver, keep *Stp_Rx_Slot, now uint64, grace uint64) bool {
+    var unit *Stp_Rx_Slot = null
+    var plain *Stp_Rx_Slot = null
+    for var i uint64 = (0).(uint64); (i < (r).count) {
+        var q *Stp_Rx_Slot = stp_rx_slot(r, i)
+        if (((q).done == 0) && ((q).charge != 0) && ((q).role >= 1) && ((q).role <= 3) && (stp_rx_age(now, stp_rx_last_active(q)) > grace)) {
+            if ((q).role == 3) {
+                if ((unit == null) || (stp_rx_last_active(q) < stp_rx_last_active(unit))) {
+                    unit = q
+                }
+            } else if ((plain == null) || (stp_rx_last_active(q) < stp_rx_last_active(plain))) {
+                plain = q
+            }
+        }
+        i += (1).(uint64)
+    }
+    var oldest *Stp_Rx_Slot = unit
+    if ((plain != null) && ((unit == null) || (stp_rx_last_active(plain) < stp_rx_last_active(unit)))) {
+        oldest = plain
+    }
+    if (oldest == null) {
+        return false
+    }
+    // Rust counts no telemetry for a retirement for room.
+    stp_rx_clear_payload(r, oldest)
+    if ((oldest).role == 3) {
+        (oldest).done = (1).(uint64)
+    } else if true {
+        (oldest).last_ns = (0).(uint64)
+    }
+    return true
+}
+
+func stp_receive_frame(r *Stp_Receiver, f *Stp_Frame, now_ns uint64, rtt_us uint64, out *Stp_Receive_Result) uint64 {
+    stp_receive_release(r)
+    stp_fill((out).([*]uint8), sizeof(Stp_Receive_Result).(uint64), (0).(uint8))
+    var kind uint64 = (f).kind
+    var grace uint64 = stp_rx_grace(rtt_us)
+    if (kind == 1) {
+        if ((f).data_len > (r).receive_maximum) {
+            (out).flags = (STP_RX_WITHHOLD | STP_RX_STOP)
+            return (out).flags
+        }
+        var charge uint64 = ((f).data_len + (256).(uint64))
+        var p [*]uint8 = null
+        if ((r).whole_head != null) {
+            var w *Stp_Rx_Whole = (r).whole_head
+            if ((w).len != (f).data_len) {
+                (out).flags = STP_RX_WITHHOLD
+                return (out).flags
+            }
+            p = (w).data
+            (r).whole_head = (w).next
+            if ((r).whole_head == null) {
+                (r).whole_tail = null
+            }
+            stp_rx_free(*((r).arena), (w).([*]uint8))
+        } else if true {
+            if (stp_rx_acquire(r, charge) == false) {
+                (out).flags = STP_RX_WITHHOLD
+                return (out).flags
+            }
+            p = stp_rx_alloc(*((r).arena), (f).data_len)
+            if (p == null) {
+                stp_rx_release_charge(r, charge)
+                (out).flags = STP_RX_WITHHOLD
+                return (out).flags
+            }
+        }
+        stp_copy(p, (f).data, (f).data_len)
+        (r).completed = p
+        (r).completed_charge = charge
+        (out).data = p
+        (out).len = (f).data_len
+        (out).flags = STP_RX_COMPLETE
+        ((r).telemetry).rx_messages_completed += (1).(uint64)
+        return (out).flags
+    }
+    if ((kind < 2) || (kind > 6)) {
+        (out).flags = STP_RX_IGNORED
+        return (out).flags
+    }
+    if (stp_rx_stale(r, (f).id) || ((kind == 6) && stp_rx_stale(r, (f).root_id))) {
+        ((r).telemetry).rx_stale_identity_frames += (1).(uint64)
+        (out).flags = STP_RX_STALE
+        return (out).flags
+    }
+    if ((kind == 2) || (kind == 3)) {
+        var prior *Stp_Rx_Slot = stp_rx_find(r, (f).id)
+        if ((((f).offset > 0xffff_ffff) || ((f).data_len > ((0xffff_ffff).(uint64) - (f).offset))) || (((f).offset + (f).data_len) > stp_rx_admission_maximum(r, prior))) {
+            (out).flags = (STP_RX_CLOSE | STP_RX_STOP)
+            return (out).flags
+        }
+        var s *Stp_Rx_Slot = stp_rx_admit(r, (f).id, now_ns, grace)
+        if (s == null) {
+            (out).flags = STP_RX_WITHHOLD
+            return (out).flags
+        }
+        if (((s).role != 0) && ((s).role != 1)) {
+            (out).flags = STP_RX_IGNORED
+            return (out).flags
+        }
+        (s).role = (1).(uint64)
+        if (((r).incremental != 0) && (((r).arena).memory != null)) {
+            var result uint64 = plain_async(r, s, f)
+            if (result == 3) {
+                (out).flags = STP_RX_PENDING
+                return (out).flags
+            }
+            if (result == 4) {
+                (out).flags = STP_RX_WITHHOLD
+                return (out).flags
+            }
+            if (result == 0) {
+                stp_rx_clear_payload(r, s)
+                (out).flags = STP_RX_WITHHOLD
+                return (out).flags
+            }
+            (s).last_ns = now_ns
+            if (result == 2) {
+                stp_rx_emit(r, s, out, (s).total)
+            }
+            return (out).flags
+        }
+        if ((stp_rx_plain_room(s, (f).offset, ((f).offset + (f).data_len)) == false) || (stp_rx_plain_admit(r, s, ((f).offset + (f).data_len)) == false)) {
+            ((r).telemetry).rx_plain_admission_refusals += (1).(uint64)
+            (out).flags = STP_RX_WITHHOLD
+            return (out).flags
+        }
+        var result uint64 = stp_rx_plain_insert(s, (f).offset, (f).data, (f).data_len, (kind == 3))
+        if (result == 0) {
+            ((r).telemetry).rx_insert_failures += (1).(uint64)
+            stp_rx_clear_payload(r, s)
+            if (stp_rx_plain_admit(r, s, ((f).offset + (f).data_len)) == false) {
+                ((r).telemetry).rx_plain_admission_refusals += (1).(uint64)
+                (out).flags = STP_RX_WITHHOLD
+                return (out).flags
+            }
+            result = stp_rx_plain_insert(s, (f).offset, (f).data, (f).data_len, (kind == 3))
+        }
+        if (result != 0) {
+            stp_rx_accept(r, s)
+        }
+        (s).last_ns = now_ns
+        if (result == 2) {
+            stp_rx_emit(r, s, out, (s).total)
+        }
+        return (out).flags
+    }
+    // A segmented root, not its fresh sibling-unit shell, owns the permission.
+    var prior *Stp_Rx_Slot = stp_rx_find(r, (f).id)
+    if (kind == 6) {
+        prior = stp_rx_find(r, (f).root_id)
+    }
+    var maximum uint64 = stp_rx_admission_maximum(r, prior)
+    if (((f).unit_len > maximum) || ((kind == 6) && ((f).total > maximum))) {
+        (out).flags = (STP_RX_CLOSE | STP_RX_STOP)
+        return (out).flags
+    }
+    if ((stp_symbol_valid(f) == false) || ((kind == 6) && ((f).root_id == (f).id))) {
+        (out).flags = STP_RX_IGNORED
+        return (out).flags
+    }
+    var s *Stp_Rx_Slot = stp_rx_admit(r, (f).id, now_ns, grace)
+    if (s == null) {
+        (out).flags = STP_RX_WITHHOLD
+        return (out).flags
+    }
+    var root_id uint64 = (0).(uint64)
+    var total uint64 = (0).(uint64)
+    var offset uint64 = (0).(uint64)
+    if (kind == 6) {
+        root_id = (f).root_id
+        total = (f).total
+        offset = (f).unit_offset
+    }
+    if (((s).role != 0) && (((((((s).role != 3) || ((s).unit_len != (f).unit_len)) || ((s).width != (f).block_bytes)) || ((s).root != root_id)) || ((s).segment_total != total)) || ((s).offset != offset))) {
+        (out).flags = STP_RX_IGNORED
+        return (out).flags
+    }
+    (s).role = (3).(uint64)
+    (s).unit_len = (f).unit_len
+    (s).width = (f).block_bytes
+    (s).root = root_id
+    (s).segment_total = total
+    (s).offset = offset
+    var root *Stp_Rx_Slot = null
+    if (kind == 6) {
+        root = stp_rx_admit(r, (f).root_id, now_ns, grace)
+        if (root == null) {
+            (out).flags = STP_RX_WITHHOLD
+            return (out).flags
+        }
+        if (((root).role != 0) && (((root).role != 2) || ((root).segment_total != (f).total))) {
+            (out).flags = STP_RX_IGNORED
+            return (out).flags
+        }
+        (root).role = (2).(uint64)
+        (root).segment_total = (f).total
+        if (stp_rx_find(r, (f).id) != s) {
+            (out).flags = STP_RX_WITHHOLD
+            return (out).flags
+        }
+        if (stp_rx_root_admit(r, root, f, now_ns) == false) {
+            stp_rx_retire_idle_for_room(r, root, now_ns, grace)
+            (out).flags = STP_RX_WITHHOLD
+            return (out).flags
+        }
+        if (((root).done != 0) || (((f).unit_offset + (f).unit_len) <= (root).initialized)) {
+            return (0).(uint64)
+        }
+    }
+    if (((((s).fec_state == 0) && ((s).done == 0)) && (((((s).unit_len + (s).width) - (1).(uint64)) / (s).width) > 256)) && stp_rx_worker_full(r)) {
+        var oldest *Stp_Rx_Slot = null
+        for var i uint64 = (0).(uint64); (i < (r).count) {
+            var q *Stp_Rx_Slot = stp_rx_slot(r, i)
+            // Rust retire_inactive_fec_workers oldest_only (src/stp.rs:7437, 10147):
+            // any decoding worker, a segment unit included.
+            if (((q).worker != 0) && (stp_rx_age(now_ns, stp_rx_last_active(q)) > grace)) {
+                if (oldest == null) {
+                    oldest = q
+                } else if (stp_rx_last_active(q) < stp_rx_last_active(oldest)) {
+                    oldest = q
+                }
+            }
+            i += (1).(uint64)
+        }
+        if (oldest != null) {
+            stp_rx_clear_payload(r, oldest)
+            (oldest).done = (1).(uint64)
+            ((r).telemetry).fec_decode_preemptions += (1).(uint64)
+            ((r).telemetry).fec_worker_limit_events += (1).(uint64)
+        }
+    }
+    var fresh bool = ((s).fec_state == 0) && ((s).done == 0) && ((s).charge == 0)
+    var result uint64 = stp_rx_fec_add(r, s, f, now_ns)
+    if (result == 3) {
+        (out).flags = STP_RX_PENDING
+        return (out).flags
+    }
+    if (result == 2) {
+        (out).flags = STP_RX_WITHHOLD
+        // The receive budget refused a new unit: free the oldest idle one for it.
+        if (fresh && ((s).fec_state == 0) && ((s).charge == 0) && ((s).admission_refused != 0) && ((s).worker_limit_refused == 0)) {
+            stp_rx_retire_idle_for_room(r, s, now_ns, grace)
+        }
+    }
+    if result == 4 { out.flags = STP_RX_CLOSE | STP_RX_STOP; return out.flags }
+    if (result == 1) {
+        if ((s).worker != 0) {
+            var tail uint64 = stp_rx_age(stp_rx_clock(r, now_ns), (s).last_ns)
+            ((r).telemetry).fec_decode_last_tail_ns = tail
+            ((r).telemetry).fec_decode_max_tail_ns = stp_rx_max(((r).telemetry).fec_decode_max_tail_ns, tail)
+        }
+        if (kind == 6) {
+            stp_rx_root_finish(r, root, s, out)
+        } else if true {
+            stp_rx_emit(r, s, out, (s).unit_len)
+        }
+    }
+    return (out).flags
+}
+
+func stp_receive_maintenance_bounded(r *Stp_Receiver, now_ns uint64, rtt_us uint64, outage bool, work_slots uint64, out *Stp_Receive_Result) uint64 {
+    stp_receive_release(r)
+    stp_fill((out).([*]uint8), sizeof(Stp_Receive_Result).(uint64), (0).(uint8))
+    // v7 (Rust 1e6989a, Brevis e431e3959): an idle incomplete unit is kept while there
+    // is room; a stalled path often delivers its blocks seconds later. Only the 120 s
+    // backstop retires it here, the same in and out of outage. Earlier retirement is on
+    // demand: table pressure (stp_rx_admit), the worker limit, and a receive-budget
+    // refusal (stp_rx_retire_idle_for_room).
+    var grace uint64 = STP_RX_IDLE_BACKSTOP_NS
+    var work uint64 = (0).(uint64)
+    if r.maintenance_cursor == 0 { r.root_work_ns = 0 }
+    for (((r).maintenance_cursor < (r).count) && ((work == 0) || (work < work_slots))) {
+        var s *Stp_Rx_Slot = stp_rx_slot(r, (r).maintenance_cursor)
+        (r).maintenance_cursor += (1).(uint64)
+        work += (1).(uint64)
+        var idle bool = ((s).done == 0) && ((s).charge != 0) && (stp_rx_age(now_ns, stp_rx_last_active(s)) > grace)
+        if ((((((s).role == 2) && ((r).incremental != 0)) && (((r).arena).memory != null)) && ((s).done == 0)) && ((s).charge != 0) && !idle) {
+            stp_rx_root_flush_step(r, s, out, now_ns)
+            if ((r).maintenance_cursor >= (r).count) {
+                (r).maintenance_cursor = (0).(uint64)
+            }
+            return (out).flags
+        }
+        if (((s).role == 2) && stp_rx_root_flush(r, s, out)) {
+            return (out).flags
+        }
+        // Rust backstop (src/stp.rs:10606-10630): retire_inactive_fec_workers retires
+        // every unit idle past 120 s (counted), retire_inactive_segment_roots resets
+        // every idle plain assembly or segmented root (not counted).
+        if idle {
+            if ((s).role == 3) {
+                ((r).telemetry).fec_decode_timeouts += (1).(uint64)
+            }
+            stp_rx_clear_payload(r, s)
+            if ((s).role == 3) {
+                (s).done = (1).(uint64)
+            } else if true {
+                (s).last_ns = (0).(uint64)
+            }
+        }
+    }
+    if ((r).maintenance_cursor >= (r).count) {
+        (r).maintenance_cursor = (0).(uint64)
+    }
+    return (out).flags
+}
+
+func stp_receive_maintenance(r *Stp_Receiver, now_ns uint64, rtt_us uint64, outage bool, out *Stp_Receive_Result) uint64 {
+    return stp_receive_maintenance_bounded(r, now_ns, rtt_us, outage, (1024).(uint64), out)
+}
+
+func stp_receiver_clear(r *Stp_Receiver) void {
+    stp_receive_release(r)
+    stp_receive_release_wholes(r)
+    for var i uint64 = (0).(uint64); (i < (r).count) {
+        stp_rx_clear_payload(r, stp_rx_slot(r, i))
+        i += (1).(uint64)
+    }
+    (r).count = (0).(uint64)
+    (r).floor = (0).(uint64)
+    (r).maintenance_cursor = (0).(uint64)
+    r.root_work_ns = 0
+    if (((((r).arena).memory != null) && ((r).slots != null)) && ((r).shared_table == 0)) {
+        stp_memory_free((((r).arena).memory).(*Stp_Memory), ((r).slots).([*]uint8))
+        (r).slots = null
+    }
+}
+
+func stp_receiver_clear_step(r *Stp_Receiver) bool {
+    var m *Stp_Memory = (((r).arena).memory).(*Stp_Memory)
+    if ((r).completed != null) {
+        return false
+    }
+    if ((r).cleanup_cursor < (r).count) {
+        var s *Stp_Rx_Slot = stp_rx_slot(r, (r).cleanup_cursor)
+        if ((r).job_slot == s) {
+            stp_wh_work_cancel(((r).codec_work).(*Stp_Wh_Work))
+            (r).job_slot = null
+            (r).job_phase = (0).(uint64)
+        }
+        if ((s).extent_count != 0) {
+            var e *Stp_Rx_Extent = ((((s).extents).([*]uint8) + (((s).extent_count - (1).(uint64)) * sizeof(Stp_Rx_Extent).(uint64)))).(*Stp_Rx_Extent)
+            if stp_memory_release_step(m, (e).data) {
+                (e).data = null
+                (s).extent_count -= (1).(uint64)
+            }
+            return false
+        }
+        if ((s).buf != null) {
+            if stp_memory_release_step(m, (s).buf) {
+                (s).buf = null
+            }
+            return false
+        }
+        if ((s).ranges != null) {
+            if stp_memory_release_step(m, ((s).ranges).([*]uint8)) {
+                (s).ranges = null
+            }
+            return false
+        }
+        if ((s).codec_mem != null) {
+            if stp_memory_release_step(m, (s).codec_mem) {
+                (s).codec_mem = null
+            }
+            return false
+        }
+        if ((s).codec != null) {
+            if stp_memory_release_step(m, ((s).codec).([*]uint8)) {
+                (s).codec = null
+            }
+            return false
+        }
+        if ((s).extents != null) {
+            if stp_memory_release_step(m, ((s).extents).([*]uint8)) {
+                (s).extents = null
+            }
+            return false
+        }
+        stp_rx_clear_payload(r, s)
+        (r).cleanup_cursor += (1).(uint64)
+        return false
+    }
+    if ((r).whole_head != null) {
+        var w *Stp_Rx_Whole = (r).whole_head
+        if ((w).data != null) {
+            if stp_memory_release_step(m, (w).data) {
+                (w).data = null
+            }
+            return false
+        }
+        var next *Stp_Rx_Whole = (w).next
+        var charge uint64 = ((w).len + (256).(uint64))
+        if stp_memory_free(m, (w).([*]uint8)) {
+            (r).whole_head = next
+            stp_rx_release_charge(r, charge)
+        }
+        return false
+    }
+    (r).whole_tail = null
+    return true
+}
+
+func stp_receive_reserve_wholes_step(r *Stp_Receiver, data [*]uint8, len uint64, cursor *uint64) uint64 {
+    var _local_3 [1]Stp_Frame
+    var f *Stp_Frame = ((_local_3).data).(*Stp_Frame)
+    if (stp_frame_next(data, len, cursor, f) != 1) {
+        return (1).(uint64)
+    }
+    if ((f).kind != 1) {
+        return (0).(uint64)
+    }
+    if ((f).data_len > (r).receive_maximum) {
+        return (2).(uint64)
+    }
+    var charge uint64 = ((f).data_len + (256).(uint64))
+    if (stp_rx_acquire(r, charge) == false) {
+        return (2).(uint64)
+    }
+    var w *Stp_Rx_Whole = (stp_rx_alloc(*((r).arena), sizeof(Stp_Rx_Whole).(uint64))).(*Stp_Rx_Whole)
+    if (w == null) {
+        stp_rx_release_charge(r, charge)
+        return (2).(uint64)
+    }
+    (w).data = stp_rx_alloc(*((r).arena), (f).data_len)
+    if ((w).data == null) {
+        stp_rx_release_charge(r, charge)
+        stp_rx_free(*((r).arena), (w).([*]uint8))
+        return (2).(uint64)
+    }
+    (w).len = (f).data_len
+    (w).next = null
+    if ((r).whole_tail != null) {
+        ((r).whole_tail).next = w
+    } else {
+        (r).whole_head = w
+    }
+    (r).whole_tail = w
+    return (0).(uint64)
+}
+
+func stp_receive_release_whole_step(r *Stp_Receiver) bool {
+    if ((r).whole_head == null) {
+        (r).whole_tail = null
+        return true
+    }
+    var w *Stp_Rx_Whole = (r).whole_head
+    (r).whole_head = (w).next
+    stp_rx_release_charge(r, ((w).len + (256).(uint64)))
+    stp_rx_free(*((r).arena), (w).data)
+    stp_rx_free(*((r).arena), (w).([*]uint8))
+    return false
+}

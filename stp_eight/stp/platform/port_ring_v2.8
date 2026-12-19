@@ -1,0 +1,126 @@
+// NET PORT VERSION 2 RING: one byte ring, one producer, one consumer, no locks.
+// Portable atomic acquire/release cursor access preserves the V2 ABI.
+//
+// Record: uint16 len (1..PORT_RING_MAX_PACKET), uint16 flags 0, uint32 reserved 0,
+// uint64 enqueue_time, then len bytes, padded to a multiple of 8. A record that
+// does not fit before the ring end leaves a wrap marker (len 0) and starts at
+// offset 0; marker and record are published by one store of the write cursor.
+//
+// size must be a power of two, at least 64 KiB, and base 8-aligned; push and pop
+// refuse otherwise. Cursors are free-running and must stay multiples of 8. The
+// bounds a reader checks come from these constants and its own size argument,
+// never from anything the other side wrote.
+using #import _ "atomic"
+
+const PORT_RING_HDR uint64 = 16
+const PORT_RING_MAX_PACKET uint64 = 16384
+// pop status
+const PORT_RING_EMPTY uint64 = 0
+const PORT_RING_OK uint64 = 1
+const PORT_RING_CORRUPT uint64 = 2    // the reader set r = w, everything dropped
+const PORT_RING_SKIPPED uint64 = 3    // one valid record larger than dst dropped
+
+// Eight has no multiple returns: pop answers (len, enqueue_time, status) here.
+type port_ring_pop_Result struct { v0 uint64; v1 uint64; v2 uint64 }
+
+// Caller contract: a power-of-two ring that holds the largest record, 8-aligned.
+func port_ring_shape_ok(base [*]uint8, size uint64) bool {
+   if size < 0x1_0000 || (size & (size - 1)) != 0 { return false }
+   if base == null || (base.(uintptr).(uint64) & 7) != 0 { return false }
+   return true
+}
+// Bytes one record of len takes, header and padding included.
+func port_ring_need(len uint64) uint64 { return (PORT_RING_HDR + len + 7) & 0xffff_ffff_ffff_fff8 }
+
+#local func at16(p [*]uint8) *uint16 { return p.(rawptr).(*uint16) }
+#local func at32(p [*]uint8) *uint32 { return p.(rawptr).(*uint32) }
+#local func at64(p [*]uint8) *uint64 { return p.(rawptr).(*uint64) }
+
+// ONE RECORD IN. True when published, false when it does not fit now (full, never
+// spins) or len is 0 or over the limit. w_at is ours, r_at the reader's.
+func port_ring_push(base [*]uint8, size uint64, w_at *uint64, r_at *uint64, packet []uint8, enqueue_time uint64) bool {
+   if !port_ring_shape_ok(base, size) { return false }
+   var len = packet.count.(uint64)
+   if len == 0 || len > PORT_RING_MAX_PACKET { return false }
+   var need = port_ring_need(len)
+   if need > size { return false }
+   var w = stp_atomic_load(w_at)
+   var r = stp_atomic_load(r_at)
+   stp_atomic_fence()
+   // BOTH CURSORS ARE CHECKED BEFORE ANY TYPED STORE: a cursor we cannot believe
+   // means write nothing, report full.
+   if (w & 7) != 0 || (r & 7) != 0 { return false }
+   var used = w - r
+   if used > size { return false }
+   var free = size - used
+   var at = w & (size - 1)
+   var skip uint64 = 0
+   if at + need > size { skip = size - at }
+   if need + skip > free { return false }
+   if skip != 0 {
+      at16(base + at).* = 0
+      at = 0
+   }
+   var rec = base + at
+   at16(rec).* = len.(uint16)
+   at16(rec + 2).* = 0
+   at32(rec + 4).* = 0
+   at64(rec + 8).* = enqueue_time
+   var i uint64 = 0
+   for i < len { rec[PORT_RING_HDR + i] = packet.data[i]; i += 1 }
+   stp_atomic_fence()
+   stp_atomic_store(w_at, w + skip + need)
+   return true
+}
+
+// ONE RECORD OUT, COPIED into dst. A reader must survive a lying writer: any
+// inconsistency resets r to w and says PORT_RING_CORRUPT; it never faults and
+// never loops more than twice (one marker, one record).
+func port_ring_pop(base [*]uint8, size uint64, w_at *uint64, r_at *uint64, dst []uint8) port_ring_pop_Result {
+   var out port_ring_pop_Result
+   out.v0 = 0; out.v1 = 0; out.v2 = PORT_RING_CORRUPT
+   if !port_ring_shape_ok(base, size) { return out }
+   var turn uint64 = 0
+   for turn < 2 {
+      turn += 1
+      var w = stp_atomic_load(w_at)
+      var r = stp_atomic_load(r_at)
+      if r == w { out.v2 = PORT_RING_EMPTY; return out }
+      stp_atomic_fence()
+      var have = w - r
+      if have > size || (have & 7) != 0 || (r & 7) != 0 { stp_atomic_store(r_at, w); return out }
+      var at = r & (size - 1)
+      var len = at16(base + at).*.(uint64)
+      if len == 0 {
+         // A marker is legal only when the record after it could not have fitted
+         // here and the writer has published past the ring end.
+         var rest = size - at
+         if rest >= have || rest >= port_ring_need(PORT_RING_MAX_PACKET) { stp_atomic_store(r_at, w); return out }
+         var next_len = at16(base).*.(uint64)
+         if next_len == 0 || next_len > PORT_RING_MAX_PACKET || port_ring_need(next_len) <= rest {
+            stp_atomic_store(r_at, w); return out
+         }
+         stp_atomic_fence()
+         stp_atomic_store(r_at, r + rest)
+         continue
+      }
+      var need = port_ring_need(len)
+      if len > PORT_RING_MAX_PACKET || at + need > size || need > have { stp_atomic_store(r_at, w); return out }
+      var stamp = at64(base + (at + 8)).*
+      if len > dst.count.(uint64) {
+         stp_atomic_fence()
+         stp_atomic_store(r_at, r + need)
+         out.v0 = len; out.v1 = stamp; out.v2 = PORT_RING_SKIPPED
+         return out
+      }
+      var i uint64 = 0
+      for i < len { dst.data[i] = base[at + PORT_RING_HDR + i]; i += 1 }
+      stp_atomic_fence()
+      stp_atomic_store(r_at, r + need)
+      out.v0 = len; out.v1 = stamp; out.v2 = PORT_RING_OK
+      return out
+   }
+   stp_atomic_store(r_at, stp_atomic_load(w_at))
+   out.v0 = 0; out.v1 = 0; out.v2 = PORT_RING_CORRUPT
+   return out
+}

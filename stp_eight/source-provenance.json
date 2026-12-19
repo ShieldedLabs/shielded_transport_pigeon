@@ -1,0 +1,746 @@
+{
+  "canonical_home": "ShieldedLabs/shielded_transport_pigeon stp_eight/",
+  "imported_from": "the_browser 74e0abe vendor/stp8",
+  "rust_reference_current": {
+    "path": "stp_rust",
+    "commit": "7cdbde5",
+    "version": "11.0.0",
+    "note": "parity state in PARITY.md"
+  },
+  "source_root": "/home/sam/dev/lingua_brevis/cōdex",
+  "brevis_head": "0a0579d3bec6b8797e5c1b61268ad4b77e97d501",
+  "rust_reference": "fc4d161c1123190860c39ca8a218e9a2d59f9d10",
+  "rust_reference_v7": "87a502342a4a38e684c5928689b48d99ccf74f80",
+  "wire_profile": 6,
+  "files": [
+    {
+      "path": "transport_stp/ack.lbc",
+      "sha256": "0d431729f733be3c4c20881b1f03a21aa4444086c3c3af21404e08ae57f3477b",
+      "bytes": 8874,
+      "ported_commits": [
+        "60395f2b2139b1602a1858eb22324e5c3b2bf2af",
+        "e8f9630025b70b0666d0975c326eca263a761c04"
+      ]
+    },
+    {
+      "path": "transport_stp/association.lbc",
+      "sha256": "3307da3a6ffd199a47c1e5403e3d57af6f6c9e429e34fb8c552acb13abd575c5",
+      "bytes": 8681,
+      "ported_commits": [
+        "80f151aa1680fb0163c1c44ccb9a939805303fbd"
+      ]
+    },
+    {
+      "path": "transport_stp/connection.lbc",
+      "sha256": "0f6176057ca8cac0df6442abd503b77b0d302bd082f4bd9321b0b9d9fcd9b732",
+      "bytes": 48007,
+      "ported_commits": [
+        "34669e0bbead382fef256b83339205f1b1fe1798",
+        "cc2598470eded9dc76fcbe921769b6dabf48b136",
+        "0ce486c71d67d627a86661c694819df39d9596d7",
+        "c8cd61e47bdd5c18b982b79e1c167926d1d26617",
+        "d9362a5e55f34813efe46215f96b7b686de5eadc",
+        "ba9ca667790a56610da7e3579fe7b8fa653d7231",
+        "3bfa017becbf6b42c1fb62c080adf33c03db9506",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "543493537dec35951b992573f3f3b01d86ba0be7",
+        "973013ad5e5b4176c7a973a209db012d8037f15b",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768",
+        "62196f34246f66f83d3c918c37482b682b954ff2",
+        "5ee67dddb4d4724d2d7f56fc777bf4c1016e2512",
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8",
+        "8ddc0606530292ff669a0138135c8a3155604255",
+        "78c5a866f022ec9c3a2e730d4e5ef64211007252",
+        "fb80a2b0d0eb458b210fad58bbac74d9588f1df3",
+        "7a570434365996eea0139659c22530b5a4b4574d",
+        "2af48be518c3a160d9c1802392c0460d2b652753",
+        "cc3c4f0a25354663dfbff4a12aa2e3d086ff3f62",
+        "bcdfed3f995125efac12e267f83981c816356b33",
+        "60395f2b2139b1602a1858eb22324e5c3b2bf2af",
+        "e8f9630025b70b0666d0975c326eca263a761c04"
+      ]
+    },
+    {
+      "path": "transport_stp/connection_cc.lbc",
+      "sha256": "e903a3c80e76d14d84ed8ba9138c9249840729b5ca5cd2dc75f8576b47ce944c",
+      "bytes": 41849,
+      "ported_commits": [
+        "d9362a5e55f34813efe46215f96b7b686de5eadc",
+        "c72dca26c8344dc84274be782470bd3d746cddf1",
+        "830ac78fc6f75eb26283ba971eac80b71b621fe5",
+        "ba9ca667790a56610da7e3579fe7b8fa653d7231",
+        "3bfa017becbf6b42c1fb62c080adf33c03db9506",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "543493537dec35951b992573f3f3b01d86ba0be7",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768",
+        "a4f3078f0ec0d1e6095328303178f70a316c6807",
+        "53010e62724cd03668b859a703093e803948e8ca",
+        "8e2a9d110b6c0f7a8a0e2503be44b106327258be",
+        "5ee67dddb4d4724d2d7f56fc777bf4c1016e2512",
+        "8ddc0606530292ff669a0138135c8a3155604255",
+        "734a383870c9e8362a6bc0584f0126a134d54d42",
+        "78c5a866f022ec9c3a2e730d4e5ef64211007252",
+        "fb80a2b0d0eb458b210fad58bbac74d9588f1df3",
+        "34d0ee6108f21c3fe126f79f7ac66cd0484951a0",
+        "2af48be518c3a160d9c1802392c0460d2b652753",
+        "cc3c4f0a25354663dfbff4a12aa2e3d086ff3f62",
+        "bcdfed3f995125efac12e267f83981c816356b33",
+        "60395f2b2139b1602a1858eb22324e5c3b2bf2af",
+        "e8f9630025b70b0666d0975c326eca263a761c04"
+      ]
+    },
+    {
+      "path": "transport_stp/connection_setup.lbc",
+      "sha256": "ee9d4ba2ce9e39db34dc32fa2959eaa5b3367967cad30138ca4c896595396638",
+      "bytes": 3545
+    },
+    {
+      "path": "transport_stp/context.lbc",
+      "sha256": "79d6a2fed14fb17ddf5bcdf14aa798c8150e7205519e0e6edb4dc2e8eb12305d",
+      "bytes": 6841,
+      "ported_commits": [
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768",
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8",
+        "0b7affb1a0e942b475982ee9a527edbecf8d3b02",
+        "ebecbc1896941f767fbbc2c1d96996ab05aa1369",
+        "2af48be518c3a160d9c1802392c0460d2b652753",
+        "e50e3d9316fc28f0bf4e2ee8ad59a1b7e26cd423",
+        "80f151aa1680fb0163c1c44ccb9a939805303fbd"
+      ]
+    },
+    {
+      "path": "transport_stp/endpoint.lbc",
+      "sha256": "132244f6df4b19c2de60dac8894b7797d672e251048923a402b97815cc926183",
+      "bytes": 19954,
+      "ported_commits": [
+        "590217b85ac1cc4a6fee1cdd4624a0a9ca878fc8",
+        "818d19e9bb267b3f400e5ebf21898e2b12d03bc2",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768",
+        "bef3513c034aeb0d9a8c82addad436994ab216c3",
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8",
+        "9201f5d0c0e4f29ee564813e902a6ff116d6ed18",
+        "45205fd01adb38c7af70cf0cf18b77ad2c3bd572",
+        "dab9a009564a66f865c6d680f77f728281d5a796"
+      ]
+    },
+    {
+      "path": "transport_stp/endpoint_input.lbc",
+      "sha256": "f1cd1c5f6e98eae06e20257cf27e97b42b1b4716fb324f995c186ebdb63bf2a4",
+      "bytes": 6232,
+      "ported_commits": [
+        "818d19e9bb267b3f400e5ebf21898e2b12d03bc2"
+      ]
+    },
+    {
+      "path": "transport_stp/endpoint_owner.lbc",
+      "sha256": "38115e7491a86a38edc45dd629e631feebec0d2a6fc94919f1a84414dd3d729d",
+      "bytes": 15986,
+      "ported_commits": [
+        "590217b85ac1cc4a6fee1cdd4624a0a9ca878fc8",
+        "e6e81a6b4b54d2733081d901f6c43362a0e29ba3",
+        "f83d78f94a0b86f35c7e97411411396fba6c4685",
+        "818d19e9bb267b3f400e5ebf21898e2b12d03bc2",
+        "c5d9086a6f6abb9eee0af33058864ebe30032648",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "53e820b4b7d6b38ba01944fb57d3ce5ec75cec68",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768",
+        "2a5d9904787cd88035be3d8acb256d667a81da3c",
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8",
+        "45205fd01adb38c7af70cf0cf18b77ad2c3bd572",
+        "dab9a009564a66f865c6d680f77f728281d5a796"
+      ]
+    },
+    {
+      "path": "transport_stp/endpoint_statistics.lbc",
+      "sha256": "88a95a6beb355cd0ae5ab554c3eb3449dfcbc3a1fbe0e2df66c51431b6a45b96",
+      "bytes": 7624,
+      "ported_commits": [
+        "dd326baedde5387c01197b7b2b812c232c16a307"
+      ]
+    },
+    {
+      "path": "transport_stp/fec/adaptive.lbc",
+      "sha256": "138fe9484181c564ea8d0515b378f1c098d03e0dbc4512290443359fb1bf0c5f",
+      "bytes": 19091,
+      "ported_commits": [
+        "62196f34246f66f83d3c918c37482b682b954ff2"
+      ]
+    },
+    {
+      "path": "transport_stp/fec/congestion.lbc",
+      "sha256": "271d45dc06bf49d2ae96a58cc2f39e8393ff078a2731091136abebf2680c6a13",
+      "bytes": 8042,
+      "ported_commits": [
+        "ba9ca667790a56610da7e3579fe7b8fa653d7231",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "543493537dec35951b992573f3f3b01d86ba0be7"
+      ]
+    },
+    {
+      "path": "transport_stp/fec/math.lbc",
+      "sha256": "9697bd5eae8da54c8fa57d7bc2991dc1f341d697e875883b3b89994f4cbe1155",
+      "bytes": 4477
+    },
+    {
+      "path": "transport_stp/fec/recovery.lbc",
+      "sha256": "206a9d43c68c81f04a21eb09142cce62dcaf45c9c60552bcee1f9811f77cb4b5",
+      "bytes": 11417,
+      "ported_commits": [
+        "3bfa017becbf6b42c1fb62c080adf33c03db9506",
+        "2af48be518c3a160d9c1802392c0460d2b652753"
+      ]
+    },
+    {
+      "path": "transport_stp/fec/repair.lbc",
+      "sha256": "c7c05facb14c9d626020371839c27ea9c7bc55729b5ce517120770492e4403b9",
+      "bytes": 2977,
+      "ported_commits": [
+        "12b8f10b7248d5606c5c70321b219bb93e898b19"
+      ]
+    },
+    {
+      "path": "transport_stp/fec/target.lbc",
+      "sha256": "ca408db1b4268fe18e86e37d297080939e4b9aeb5eaacf0d9586c633d83edd05",
+      "bytes": 25719,
+      "ported_commits": [
+        "2af48be518c3a160d9c1802392c0460d2b652753",
+        "a05b993050a15ed37212559fe786f491b83a94a7"
+      ]
+    },
+    {
+      "path": "transport_stp/linux/endpoint.lbc",
+      "sha256": "005f88093b3ad6e5f6a29652ad6d87cd1d87a2982ee4f7aab08926f3eae0cd5e",
+      "bytes": 1907
+    },
+    {
+      "path": "transport_stp/linux/frame.lbc",
+      "sha256": "859f1066a57a14b8820c3fc5dd01accdc2d1f89b4fb488b66a32ff97d297ecea",
+      "bytes": 10233,
+      "ported_commits": [
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "45205fd01adb38c7af70cf0cf18b77ad2c3bd572"
+      ]
+    },
+    {
+      "path": "transport_stp/linux/loop.lbc",
+      "sha256": "0b9ff51b9c9282dce6212a8ef95b5257e5a8153fb6949af8343524c449c3976c",
+      "bytes": 15619,
+      "ported_commits": [
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "dd326baedde5387c01197b7b2b812c232c16a307",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768",
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8"
+      ]
+    },
+    {
+      "path": "transport_stp/linux/memory.lbc",
+      "sha256": "dfe69faa59820ded2df989c14f07480642a489e0543a3009678d165b063e4f13",
+      "bytes": 2546
+    },
+    {
+      "path": "transport_stp/linux/statistics.lbc",
+      "sha256": "6ad304d247b0d3c17dab1e8c852e01272d39b8d2636ea45f5ee9d0215fb3e196",
+      "bytes": 1063
+    },
+    {
+      "path": "transport_stp/memory.lbc",
+      "sha256": "4578593e5dc1ae3f71260bef4a58408266ef3339bdb9bab152791c66f95970ea",
+      "bytes": 14631
+    },
+    {
+      "path": "transport_stp/message.lbc",
+      "sha256": "0c25ea3bfbf01e58d15b103d90805871b8d21147949f0c18ad49de3d77142e2c",
+      "bytes": 3505,
+      "ported_commits": [
+        "9201f5d0c0e4f29ee564813e902a6ff116d6ed18",
+        "dab9a009564a66f865c6d680f77f728281d5a796"
+      ]
+    },
+    {
+      "path": "transport_stp/noise.lbc",
+      "sha256": "ce77f855213bd679a075d5d559b41c972dd8fadc3d352e82316bab7d1339fd5d",
+      "bytes": 8354,
+      "ported_commits": [
+        "80f151aa1680fb0163c1c44ccb9a939805303fbd"
+      ]
+    },
+    {
+      "path": "transport_stp/noise_incremental.lbc",
+      "sha256": "0c960e76e43bf6c3c300a7f459d00bd1008555c5de09d772b6620476f62f6a20",
+      "bytes": 11794,
+      "ported_commits": [
+        "80f151aa1680fb0163c1c44ccb9a939805303fbd"
+      ]
+    },
+    {
+      "path": "transport_stp/packet_crypto.lbc",
+      "sha256": "30b7afb9091ddf46426dc011c76a867fd2b273f63350de32da81f437bc18857c",
+      "bytes": 7167,
+      "ported_commits": [
+        "5c4468cd99dd57e94c12652fb67adb37bba99156"
+      ]
+    },
+    {
+      "path": "transport_stp/pump/deadline.lbc",
+      "sha256": "0884f32ba3e68781ef747c2be81757945239fc3987c3c8db3dca6a746a9ba9cc",
+      "bytes": 2623,
+      "ported_commits": [
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171"
+      ]
+    },
+    {
+      "path": "transport_stp/pump/dispatch.lbc",
+      "sha256": "99e738a7b13ea0a7968472165a56e24adf4f9ad12cbffe7dde3cc8d129714639",
+      "bytes": 2384
+    },
+    {
+      "path": "transport_stp/pump/frame.lbc",
+      "sha256": "70f9b5379f6e7689726bb764dc24008d6603dba1253463d4b36b7108d76198a2",
+      "bytes": 8951,
+      "ported_commits": [
+        "34669e0bbead382fef256b83339205f1b1fe1798",
+        "818d19e9bb267b3f400e5ebf21898e2b12d03bc2",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "973013ad5e5b4176c7a973a209db012d8037f15b",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768",
+        "5ee67dddb4d4724d2d7f56fc777bf4c1016e2512",
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8",
+        "45205fd01adb38c7af70cf0cf18b77ad2c3bd572",
+        "60395f2b2139b1602a1858eb22324e5c3b2bf2af",
+        "e8f9630025b70b0666d0975c326eca263a761c04"
+      ]
+    },
+    {
+      "path": "transport_stp/pump/handshake.lbc",
+      "sha256": "7db00409149514260739ddeb59a703635bb2d4a412a9c48259da9422d4ad8bbe",
+      "bytes": 15439,
+      "ported_commits": [
+        "590217b85ac1cc4a6fee1cdd4624a0a9ca878fc8",
+        "818d19e9bb267b3f400e5ebf21898e2b12d03bc2",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "45205fd01adb38c7af70cf0cf18b77ad2c3bd572",
+        "80f151aa1680fb0163c1c44ccb9a939805303fbd",
+        "dab9a009564a66f865c6d680f77f728281d5a796"
+      ]
+    },
+    {
+      "path": "transport_stp/pump/linux_addresses.lbc",
+      "sha256": "e8ff080850cd6abdb5f5329774dda185bd5092a865bdb52610c6270b1ebd2871",
+      "bytes": 10065
+    },
+    {
+      "path": "transport_stp/pump/linux_sockets.lbc",
+      "sha256": "63b42b3c4c61c1599787088d06b9c2f76b1db14e14a96da2cf1a043976343ea3",
+      "bytes": 14404,
+      "ported_commits": [
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "5ec67aa0853ca0c0f24d7435bccaa86a8189dc09"
+      ]
+    },
+    {
+      "path": "transport_stp/pump/port.lbc",
+      "sha256": "72b86a5dac63895551ba9178fe6f8054a6d91cd5e4fd7d60ebd688b6df117075",
+      "bytes": 6509,
+      "ported_commits": [
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8"
+      ]
+    },
+    {
+      "path": "transport_stp/pump/pump.lbc",
+      "sha256": "f77eb54a4a2ba1484a80ddeae216e6fe46e834e7b42d03f9eece15e1dcc19cad",
+      "bytes": 2408
+    },
+    {
+      "path": "transport_stp/pump/raw_ring.lbc",
+      "sha256": "bbd9986992a01cc14abb2650b9440c92d0f184c9d65c4a3c50a7395c28197067",
+      "bytes": 2901
+    },
+    {
+      "path": "transport_stp/pump/ring.lbc",
+      "sha256": "e1c9ff79ef8185719d8469cb8d6b61c1824f63623fe0e19b85a7b96203370e09",
+      "bytes": 1864,
+      "ported_commits": [
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8"
+      ]
+    },
+    {
+      "path": "transport_stp/receive/arena.lbc",
+      "sha256": "e23612e4dd79dcc4397834ef0d40182ae15d6c1378a2143e17e4b9c082e90eac",
+      "bytes": 3180
+    },
+    {
+      "path": "transport_stp/receive/receiver.lbc",
+      "sha256": "a11ee326927abd03e7b680a428d02bc9232ee483c02113d4dba0d6cb66128c67",
+      "bytes": 65871,
+      "brevis_commit": "34669e0bbead382fef256b83339205f1b1fe1798",
+      "ported_commits": [
+        "5c4468cd99dd57e94c12652fb67adb37bba99156",
+        "e431e3959d45eb86d5db890a0daa8c04fffd6c39",
+        "0f907763b6e5316b6f1554e6fd2edb1cf98d46d5",
+        "d634ebae4c4a4982298e944d39a2a16dc781df0b"
+      ]
+    },
+    {
+      "path": "transport_stp/rx_path.lbc",
+      "sha256": "4e4d2a7fb3847009aefa19a2a43a7daa2fa005a7b403a0a2e389a309a21f1ecd",
+      "bytes": 7552,
+      "ported_commits": [
+        "4211b4a3fafdca9dd2674eba58bc0098a4b29eae",
+        "818d19e9bb267b3f400e5ebf21898e2b12d03bc2",
+        "45205fd01adb38c7af70cf0cf18b77ad2c3bd572"
+      ]
+    },
+    {
+      "path": "transport_stp/send/fair.lbc",
+      "sha256": "68bb8030994d4e8233d91ebe8a9246473f28cc5e27b480ca8a92c7be0f0960c9",
+      "bytes": 5694
+    },
+    {
+      "path": "transport_stp/send/framing.lbc",
+      "sha256": "f66b5e7f1bbdb0fd7a3d0087fad9b8480ae79329ce1b62e5fa551ac1cb536609",
+      "bytes": 3832,
+      "ported_commits": [
+        "2af48be518c3a160d9c1802392c0460d2b652753"
+      ]
+    },
+    {
+      "path": "transport_stp/send/multi.lbc",
+      "sha256": "d3fe1fadbb60a6e5218362430979c2c2ae1debfa40307a9c0d5fa221eb8c0f34",
+      "bytes": 7629,
+      "ported_commits": [
+        "2af48be518c3a160d9c1802392c0460d2b652753",
+        "ca10747f53a2b65b4697d84083e025cc68a11cbb",
+        "bcdfed3f995125efac12e267f83981c816356b33"
+      ]
+    },
+    {
+      "path": "transport_stp/send/planner.lbc",
+      "sha256": "ba98820d856063ebb68693524395be9ed33bb00b586b61b478ab2a773a824fde",
+      "bytes": 5107,
+      "ported_commits": [
+        "2af48be518c3a160d9c1802392c0460d2b652753"
+      ]
+    },
+    {
+      "path": "transport_stp/send/policy.lbc",
+      "sha256": "bbc1f48965b9dd20f8f921c72c7535fd745048a4e28b8e88c67afc0b90f91d20",
+      "bytes": 18077,
+      "ported_commits": [
+        "2af48be518c3a160d9c1802392c0460d2b652753",
+        "ca10747f53a2b65b4697d84083e025cc68a11cbb",
+        "bcdfed3f995125efac12e267f83981c816356b33"
+      ]
+    },
+    {
+      "path": "transport_stp/send/queue.lbc",
+      "sha256": "5b098e91a9bf5d752f1c0d195744817b232e5260e4c2667903a11d33a48e8467",
+      "bytes": 24162,
+      "ported_commits": [
+        "f07ec2bb0dc5d90ac383a212a0cdad260416e2a8",
+        "2af48be518c3a160d9c1802392c0460d2b652753",
+        "cc3c4f0a25354663dfbff4a12aa2e3d086ff3f62",
+        "d634ebae4c4a4982298e944d39a2a16dc781df0b"
+      ]
+    },
+    {
+      "path": "transport_stp/send/repair.lbc",
+      "sha256": "5729052797a03e08f1803439c87ec89560b845994c7278d1bbd6c452da38b3a2",
+      "bytes": 8778
+    },
+    {
+      "path": "transport_stp/sequence.lbc",
+      "sha256": "32090e9192aad8176e6280f641eafe286435a354f54795d5c251b2c3f43a3576",
+      "bytes": 4413
+    },
+    {
+      "path": "transport_stp/serenum/endpoint.lbc",
+      "sha256": "f57f56c0d2301d087ae85069a5406ecb192b86ad0871fd7bc3bbac41bac9f47f",
+      "bytes": 18787
+    },
+    {
+      "path": "transport_stp/serenum/endpoint_interop_test.lbc",
+      "sha256": "698bca549491f23340ad2fe3fbae0899bba6901045a00a61dd68af5a47eede25",
+      "bytes": 30979
+    },
+    {
+      "path": "transport_stp/serenum/frame.lbc",
+      "sha256": "692443081b2c2505ead0d4bdceab2cd630c07fea5f91d10f7963b56a04540bb1",
+      "bytes": 4542
+    },
+    {
+      "path": "transport_stp/serenum/frame_perf.lbc",
+      "sha256": "96b8030dd8b65f67f7855c90021fceb0b180722a23b7c591ba7ef3045224bab4",
+      "bytes": 22598
+    },
+    {
+      "path": "transport_stp/serenum/interop_test.lbc",
+      "sha256": "76de1bcd79564ea39f2674c702012f5b44c4a5d544f731c43a4da1aee875a479",
+      "bytes": 22145
+    },
+    {
+      "path": "transport_stp/serenum/loop.lbc",
+      "sha256": "cf5725e43f5125078fde4a3937af6fde177ec2009da732eb3aa83633f1f8dc32",
+      "bytes": 7385
+    },
+    {
+      "path": "transport_stp/serenum/memory.lbc",
+      "sha256": "d2b9a6459186f436c1e2d5359e8ca60d55a9f9012cf8af67e4b2a0b24dadf6fb",
+      "bytes": 2979
+    },
+    {
+      "path": "transport_stp/serenum/text.lbc",
+      "sha256": "cca3a164f008064349376f81aab4ca23a6aa16a33b85a8fa76724f74dec5255a",
+      "bytes": 1069
+    },
+    {
+      "path": "transport_stp/statistics.lbc",
+      "sha256": "f409afc21c8264d5c5de4703c4a6f0abb1e6f3dc3fa8e5382510ee5b9176064a",
+      "bytes": 11864,
+      "ported_commits": [
+        "ba9ca667790a56610da7e3579fe7b8fa653d7231",
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "dd326baedde5387c01197b7b2b812c232c16a307",
+        "af4dd6f34708a2b025bfaba42b405129fb2b1768"
+      ]
+    },
+    {
+      "path": "transport_stp/tests/chacha_fast/portable_build.lbc",
+      "sha256": "78802a07ffdcb23b9bcd33a153a7719c336d3111dcea5eca497ce80a9067d93b",
+      "bytes": 1361
+    },
+    {
+      "path": "transport_stp/tests/chacha_fast/riscv_bench.lbc",
+      "sha256": "c6266fc2dc9f590f44b2bae372ec049450b3ec6325bb97f2ba90f3ac89cbdbcb",
+      "bytes": 4680
+    },
+    {
+      "path": "transport_stp/tests/memory_fixed_arena_test.lbc",
+      "sha256": "c5d5b61d843eced1b9026128a7a01784878f3cfae78f146ddc2c23943d0b0ae3",
+      "bytes": 5151
+    },
+    {
+      "path": "transport_stp/tests/performance/clock_convert.lbc",
+      "sha256": "e99115fbc81df671d604fe72c2adbc136b476d905691201876ce6515e40fb953",
+      "bytes": 2611
+    },
+    {
+      "path": "transport_stp/tests/performance/clock_convert_test.lbc",
+      "sha256": "b171cbb420a4cbb773f806357bdfeef5cd6ed29fb9ad5c2f37ae0cd7819df817",
+      "bytes": 472
+    },
+    {
+      "path": "transport_stp/tests/performance/clock_cost_serenum.lbc",
+      "sha256": "582e609306f2f7beffb1a42e964d6b268dd228cb884c39742f75b98648b5c086",
+      "bytes": 3134
+    },
+    {
+      "path": "transport_stp/tests/performance/lan_metrics_body.lbc",
+      "sha256": "9d272ca4f21d25dc5b83633e1edb3b36b0136eec83f2d63fc31ee8ca23a0b556",
+      "bytes": 18180
+    },
+    {
+      "path": "transport_stp/tests/performance/memory_policy_serenum.lbc",
+      "sha256": "a1fd893b3024593dae3144e00ad2e50a519df3ee22ceab84301c8d7746ebd0be",
+      "bytes": 4194
+    },
+    {
+      "path": "transport_stp/tests/performance/peer.lbc",
+      "sha256": "64498d4760dbde10dd8b88be57e9272d1809b85ab0537b3b33f1c762fbf2cf8b",
+      "bytes": 21176
+    },
+    {
+      "path": "transport_stp/tests/performance/raw_udp_body.lbc",
+      "sha256": "4b96ae49f7be2d87f8b3fe686f9b24acc888f92a123d14b9d9b4e629b4d360ce",
+      "bytes": 17215
+    },
+    {
+      "path": "transport_stp/tests/performance/raw_udp_linux.lbc",
+      "sha256": "f5af4bec2bc2a57e83b4a315aeaa21da3c0a69f6b1042fef77bc6cdbccd51d8f",
+      "bytes": 3874
+    },
+    {
+      "path": "transport_stp/tests/performance/raw_udp_serenum.lbc",
+      "sha256": "4787a05b26024148c1e9530cef7a43d0fe187036c8cd163b0fcb4dc077ea2418",
+      "bytes": 3892
+    },
+    {
+      "path": "transport_stp/tests/performance/spmd_aead_probe.lbc",
+      "sha256": "0bfd3d2901739d2550694fa7a5972b6cfac7061b09ec7240afcbce674ed82a6f",
+      "bytes": 11769
+    },
+    {
+      "path": "transport_stp/tests/performance/spmd_bulk_probe.lbc",
+      "sha256": "f706eff8ca4ade7cf0f7cb62c31054375e1eb7fa2dbcd75cbd071154b52d22a3",
+      "bytes": 7985
+    },
+    {
+      "path": "transport_stp/tests/performance/stage_serenum.lbc",
+      "sha256": "4136f7f44f8a43d355024cc256829c768311e99b55abf422debe7f2f71afe853",
+      "bytes": 3104
+    },
+    {
+      "path": "transport_stp/tests/performance/x25519_serenum.lbc",
+      "sha256": "cea84131ab2579ddb96044b2f5004eda176f4cd521b56a81787f18b8732f5569",
+      "bytes": 941
+    },
+    {
+      "path": "transport_stp/tests/receive/cpu_cost.lbc",
+      "sha256": "2fbc6792cd2acfa65679881373e4de4f4e3e652381eeab1a2ed29d50ec24cc6f",
+      "bytes": 8796
+    },
+    {
+      "path": "transport_stp/tests/receive/large_prefix_test.lbc",
+      "sha256": "1cd5c377c04e1facb9a69a5c81ec246ec65ac8d1048bb4bf0cf75adea9d45375",
+      "bytes": 16546
+    },
+    {
+      "path": "transport_stp/tests/serenum_clock_test.lbc",
+      "sha256": "0c7ca238617fbc8b2212383157e837e266cdf384d3ac02e9c1db3ca60c12ee71",
+      "bytes": 2803
+    },
+    {
+      "path": "transport_stp/tests/serenum_frame_compile.lbc",
+      "sha256": "89aa68c911268b670005c9dee170cb99d0f55cf59b238fd54d5d5a6667bb813f",
+      "bytes": 2661
+    },
+    {
+      "path": "transport_stp/wire.lbc",
+      "sha256": "355b2e51a4dfa285de59a981bc02e8505e6fdd886968b90fb45ff58f34d00928",
+      "bytes": 6483,
+      "ported_commits": [
+        "5b5e740cd4bcbab4c93463d56ca44fa488b27171",
+        "5c4468cd99dd57e94c12652fb67adb37bba99156",
+        "2af48be518c3a160d9c1802392c0460d2b652753"
+      ]
+    },
+    {
+      "path": "transport_stp/wirehair/cache.lbc",
+      "sha256": "ee1ce2a131a1ff2e900f4adcbfc173d6e51349fe290596669ad7c6ddecd8ee86",
+      "bytes": 5686
+    },
+    {
+      "path": "transport_stp/wirehair/codec.lbc",
+      "sha256": "c2327a3db7e09f8a8a7787aed819a173bc7806f28b208d7d8ce5db6ae64c8e11",
+      "bytes": 186211,
+      "ported_commits": [
+        "17dcc80029e51abae30933b8bcde03ac7686de4a",
+        "f69e674612eb5eb777c380ab01762c495c558325",
+        "272854336af014707c3c8f4305666fe9b1244004",
+        "cc16bd1e7e747a45b2dfa169bfa790e8b96cc733",
+        "40a638dc6c184383b8ef8f57f1b0abf4019f0908"
+      ]
+    },
+    {
+      "path": "transport_stp/wirehair/gf256.lbc",
+      "sha256": "fb3c264f2114edcc8b12e4bbf2dfad4c3959234edc5cbc7abd861dad84ebe0fc",
+      "bytes": 5674,
+      "ported_commits": [
+        "17dcc80029e51abae30933b8bcde03ac7686de4a",
+        "f69e674612eb5eb777c380ab01762c495c558325",
+        "272854336af014707c3c8f4305666fe9b1244004",
+        "cc16bd1e7e747a45b2dfa169bfa790e8b96cc733",
+        "40a638dc6c184383b8ef8f57f1b0abf4019f0908"
+      ]
+    },
+    {
+      "path": "transport_stp/wirehair/identity.lbc",
+      "sha256": "6df19c0576f4c86bb1910468303a3909fca9527505afc63cddc37b18c787659c",
+      "bytes": 1721
+    },
+    {
+      "path": "transport_stp/wirehair/solver.lbc",
+      "sha256": "25c5f83672c4dd4220f64ca42e811ad3bc089c213bd0cb59a862eb9a5e1f010f",
+      "bytes": 9428
+    },
+    {
+      "path": "transport_stp/wirehair/tools.lbc",
+      "sha256": "5905b368dfe578f84645dda36801d43381fe4b86dbb513c548f004ab02a1c3fd",
+      "bytes": 6348
+    },
+    {
+      "path": "fulcra/blake2b.lbc",
+      "sha256": "778f8883edefb387a85acebc207efe628c063f309b3e32eec3837efdf4e51a8b",
+      "bytes": 5164
+    },
+    {
+      "path": "fulcra/x25519.lbc",
+      "sha256": "fac8bb642e83532f88446fb3005ef8dbabec1ca387845a1fa86ad05a4fac55e6",
+      "bytes": 4833
+    },
+    {
+      "path": "fulcra/chacha20_poly1305.lbc",
+      "sha256": "4516ba4ae0503d05614a00c4084da191a0bbb2f7ef1b9b6990eda4bf49a5f65b",
+      "bytes": 25657
+    },
+    {
+      "path": "transport_stp/cc_delay.lbc",
+      "sha256": "1f96c8176798b58015aa67ddbe48418f2655c8dd1d73a24a5c623c8c7b327aae",
+      "bytes": 20450,
+      "brevis_commit": "6836ef572d4efc228e8dae64b500870144396ff7"
+    },
+    {
+      "path": "transport_stp/cc_rate_cap.lbc",
+      "sha256": "0c8446833a23054e6e0dcb19707a8174a3ac8576078ff3d8504fe4f3143d476c",
+      "bytes": 4372,
+      "brevis_commit": "111e680e39a52ddf3031f870436eff03988e2d98"
+    },
+    {
+      "path": "transport_stp/pump/linux_netwatch.lbc",
+      "sha256": "ffbe9f29b0cd95d50ee6ae5c6396e014fe382365f0369e977ed975f218041618",
+      "bytes": 14530,
+      "brevis_commit": "45205fd01adb38c7af70cf0cf18b77ad2c3bd572"
+    },
+    {
+      "path": "transport_stp/transport_stp.lbc",
+      "sha256": "76120a5e4d090a0aa3246b3b6e7b73defab001914eb1dd729a33b573bedab86c",
+      "bytes": 18537,
+      "brevis_commit": "2de318aa5ea5954a76b7bac262131da76f1d9097"
+    },
+    {
+      "path": "transport_stp/address_text.lbc",
+      "sha256": "f72a523eaa9da095970452e8703814cd2a9acb23a98dcea0f1ee14950c711d51",
+      "bytes": 7517,
+      "brevis_commit": "2de318aa5ea5954a76b7bac262131da76f1d9097"
+    }
+  ],
+  "pq_reference": {
+    "rust": "42132390fe1e40c9b357ac39f76e9fa3a54333d5",
+    "ml_kem": "0.3.8",
+    "hqc_kem": "ShieldedLabs/KEMs hqc-v5.1.0 f20b1b7106da94b4c7e7e7edb1e0fcd32ab90c5d",
+    "note": "Eight-native port; fingerprints are of the Eight files (no Brevis source)",
+    "eight_files": [
+      {
+        "path": "stp/crypto/keccak.8",
+        "sha256": "70b168ba6d1539dac4dc7ebcd4a58a10bc6e2e4eaf503d028287c9d05c1b1401",
+        "bytes": 7988
+      },
+      {
+        "path": "stp/crypto/mlkem768.8",
+        "sha256": "a060dbe75af227e4c48a429443dcc7c58569dba5a74afb4ae866fb5741332b6f",
+        "bytes": 14176
+      },
+      {
+        "path": "stp/crypto/hqc128.8",
+        "sha256": "367a67e16112b44ea17efbb36b2c925f6baf2ba8791fc485620de48523949f15",
+        "bytes": 25627
+      },
+      {
+        "path": "stp/pq3.8",
+        "sha256": "d7ce10947fb9bc109b38a2c2a207d13500b63466b57d45fdbcc5d35557f52e92",
+        "bytes": 15229
+      },
+      {
+        "path": "stp/pq_wire.8",
+        "sha256": "e2c248f187f8611f3bdbfe9ee805e39db07d75a091a2a35ff05aea61278ce891",
+        "bytes": 9261
+      },
+      {
+        "path": "stp/pq_assoc.8",
+        "sha256": "85adcc125dba81d78f00480a7b3eedb88838a6a92571731563cf0b3ca80251ce",
+        "bytes": 7078
+      }
+    ]
+  }
+}

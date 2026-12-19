@@ -1,0 +1,74 @@
+// pqIK3 peer key cache (PROTOCOL.md 3.1): id -> 3457-byte public blob, 1024
+// entries, least recently used evicted, never expired. A lookup touches the
+// entry. Filled from verified KeyFetch responses (initiator) and from confirmed
+// initiators (responder). One cache per endpoint, owner thread only; the memory
+// is mapped on first use and released with the endpoint.
+using #import _ "wire"
+using #import _ "pq3"
+using #import _ "pq_wire"
+using #import _ "crypto/wipe"
+using #import _ "platform/system"
+
+type Stp_Pq_Cache_Slot struct {
+    used uint64
+    stamp uint64
+    id [32]uint8
+    blob [3457]uint8
+}
+
+type Stp_Pq_Cache struct {
+    clock uint64
+    slots [1024]Stp_Pq_Cache_Slot
+}
+
+func stp_pq_cache_create() *Stp_Pq_Cache {
+    var n = sizeof(Stp_Pq_Cache).(uint64)
+    var p = stp_os_reserve(n)
+    if p == null { return null }
+    if !stp_os_back(p, n) {
+        stp_os_release(p, n)
+        return null
+    }
+    return p.(*Stp_Pq_Cache)
+}
+
+func stp_pq_cache_destroy(c *Stp_Pq_Cache) void {
+    if c == null { return }
+    stp_os_release(c.([*]uint8), sizeof(Stp_Pq_Cache).(uint64))
+}
+
+// The cached blob for id (touching it), or null.
+func stp_pq_cache_get(c *Stp_Pq_Cache, id [*]uint8) [*]uint8 {
+    if c == null { return null }
+    for var i uint64 = 0; i < STP_PQ_KEY_CACHE_SLOTS {
+        var s *Stp_Pq_Cache_Slot = *(c.slots[i])
+        if s.used != 0 && stp_equal(s.id.data, id, 32) {
+            c.clock += 1
+            s.stamp = c.clock
+            return s.blob.data
+        }
+        i += 1
+    }
+    return null
+}
+
+func stp_pq_cache_put(c *Stp_Pq_Cache, id [*]uint8, blob [*]uint8) void {
+    if c == null { return }
+    var victim *Stp_Pq_Cache_Slot = null
+    for var i uint64 = 0; i < STP_PQ_KEY_CACHE_SLOTS {
+        var s *Stp_Pq_Cache_Slot = *(c.slots[i])
+        if s.used != 0 && stp_equal(s.id.data, id, 32) {
+            victim = s
+            break
+        }
+        if victim == null || (victim.used != 0 && (s.used == 0 || s.stamp < victim.stamp)) {
+            victim = s
+        }
+        i += 1
+    }
+    c.clock += 1
+    victim.used = 1
+    victim.stamp = c.clock
+    stp_copy(victim.id.data, id, 32)
+    stp_copy(victim.blob.data, blob, STP_PQ3_BLOB_LEN)
+}

@@ -1,0 +1,299 @@
+// STP crypto vectors and randomized comparison against the previous scalar code
+// (tests/reference/: the radix-2^15 X25519 and scalar ChaCha20/radix-2^26 Poly1305
+// that shipped before the fast versions).
+//   8.exe stp_eight/tests/crypto_vectors.8 -out build/tests/crypto_vectors -run
+// Arguments: [x25519_random_count [aead_random_count [million]]]; "million" also runs
+// the RFC 7748 1,000,000-iteration test (minutes).
+using #import _ "../stp/crypto/x25519"
+using #import _ "../stp/crypto/x25519_incremental"
+using #import _ "../stp/crypto/chacha20_poly1305"
+using #import _ "reference/old_x25519"
+using #import _ "reference/old_chacha"
+#import fmt "format"
+#import os "os"
+#import hex "hex"
+
+#local var failures uint64 = 0
+
+#local func nib(c uint8) uint8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    assert(false, "bad hex")
+    return 0
+}
+
+#local func unhex(s string, out [*]uint8) uint64 {
+    var n = (s.count / 2).(uint64)
+    for var i uint64 = 0; i < n { out[i] = (nib(s[(2 * i).(ssize)]) << 4) | nib(s[(2 * i + 1).(ssize)]); i += 1 }
+    return n
+}
+
+#local func check(name string, got [*]uint8, want string) void {
+    var w [1024]uint8
+    var n = unhex(want, w.data)
+    for var i uint64 = 0; i < n {
+        if got[i] != w[i] {
+            var hx [2048]uint8
+            fmt.Println("FAIL {} (byte {}) got {}", name, i, hex.Encode(hx[:], got[0:n]))
+            failures += 1
+            return
+        }
+        i += 1
+    }
+    fmt.Println("ok   {}", name)
+}
+
+#local func same(name string, a [*]uint8, b [*]uint8, n uint64) bool {
+    for var i uint64 = 0; i < n {
+        if a[i] != b[i] { fmt.Println("FAIL {} (byte {} of {})", name, i, n); failures += 1; return false }
+        i += 1
+    }
+    return true
+}
+
+#local var rng_state uint64 = 0x9e3779b97f4a7c15
+#local func rnd() uint64 {
+    rng_state ^= rng_state << 13
+    rng_state ^= rng_state >> 7
+    rng_state ^= rng_state << 17
+    return rng_state
+}
+#local func fill(p [*]uint8, n uint64) void {
+    for var i uint64 = 0; i < n { p[i] = rnd().(uint8); i += 1 }
+}
+
+// ------------------------------------------------------------------ X25519 --
+
+#local func x25519_vectors(million bool) void {
+    var k [32]uint8
+    var u [32]uint8
+    var o [32]uint8
+    unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", k.data)
+    unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", u.data)
+    assert(stp_x25519(k.data, u.data, o.data))
+    check("rfc7748 5.2 vector 1", o.data, "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+    unhex("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", k.data)
+    unhex("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", u.data)
+    assert(stp_x25519(k.data, u.data, o.data))
+    check("rfc7748 5.2 vector 2", o.data, "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+
+    // 5.2 iteration test: k = u = 9; k, u = X25519(k, u), k.
+    for var i uint64 = 0; i < 32 { k[i] = 0; u[i] = 0; i += 1 }
+    k[0] = 9; u[0] = 9
+    var n uint64 = 1000
+    if million { n = 1000000 }
+    for var it uint64 = 1; it <= n {
+        stp_x25519(k.data, u.data, o.data)
+        for var i uint64 = 0; i < 32 { u[i] = k[i]; k[i] = o[i]; i += 1 }
+        if it == 1 { check("rfc7748 5.2 iterations 1", k.data, "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079") }
+        if it == 1000 { check("rfc7748 5.2 iterations 1000", k.data, "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51") }
+        if it == 1000000 { check("rfc7748 5.2 iterations 1000000", k.data, "7c3911e0ab2586fd864497297e575e6f3bc601c0883c30df5f4dd2d24f665424") }
+        it += 1
+    }
+
+    // 6.1 Diffie-Hellman.
+    var a [32]uint8
+    var b [32]uint8
+    var ap [32]uint8
+    var bp [32]uint8
+    var s1 [32]uint8
+    var s2 [32]uint8
+    unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", a.data)
+    unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", b.data)
+    stp_x25519_public(a.data, ap.data)
+    stp_x25519_public(b.data, bp.data)
+    check("rfc7748 6.1 alice public", ap.data, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    check("rfc7748 6.1 bob public", bp.data, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    assert(stp_x25519(a.data, bp.data, s1.data))
+    assert(stp_x25519(b.data, ap.data, s2.data))
+    check("rfc7748 6.1 shared (alice)", s1.data, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    check("rfc7748 6.1 shared (bob)", s2.data, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+    // Low-order point: all-zero output is rejected.
+    for var i uint64 = 0; i < 32 { u[i] = 0; i += 1 }
+    var r = stp_x25519(a.data, u.data, o.data)
+    if r { fmt.Println("FAIL zero point accepted"); failures += 1 } else { fmt.Println("ok   zero point rejected") }
+}
+
+#local func run_incremental(sec [*]uint8, pub [*]uint8, base bool, out [*]uint8) uint64 {
+    var w Stp_X25519_Work
+    if base { stp_x25519_work_public(*w, sec) } else { stp_x25519_work_begin(*w, sec, pub) }
+    var quanta uint64 = 0
+    // Small budgets step quantum by quantum; large ones take whole ladder bits.
+    var big = (rnd() % 2) == 0
+    for w.status == 1 {
+        var budget uint64 = 1 + (rnd() % 7)
+        if big { budget = 1 + (rnd() % 64) }
+        stp_x25519_work_step(*w, budget); quanta += 1
+    }
+    for var i uint64 = 0; i < 32 { out[i] = w.output[i]; i += 1 }
+    return w.status
+}
+
+#local func x25519_random(count uint64) void {
+    var sec [32]uint8
+    var pub [32]uint8
+    var o1 [32]uint8
+    var o2 [32]uint8
+    var o3 [32]uint8
+    var bad = failures
+    for var n uint64 = 0; n < count {
+        fill(sec.data, 32)
+        fill(pub.data, 32)
+        var kind = n % 8
+        if kind == 1 {
+            // Noncanonical u: p + small (2^255 - 19 + d), high bit clear or set.
+            for var i uint64 = 1; i < 31 { pub[i] = 0xff; i += 1 }
+            pub[0] = (0xed + (rnd() % 19)).(uint8)
+            pub[31] = 0x7f | (rnd() & 0x80).(uint8)
+        } else if kind == 2 {
+            for var i uint64 = 0; i < 32 { pub[i] = 0xff; i += 1 }
+        } else if kind == 3 {
+            for var i uint64 = 0; i < 32 { pub[i] = 0; i += 1 }
+            pub[0] = (rnd() % 4).(uint8)
+        } else if kind == 4 {
+            // Scalars with extreme bits.
+            for var i uint64 = 0; i < 32 { sec[i] = 0xff; i += 1 }
+        }
+        var r1 = stp_x25519(sec.data, pub.data, o1.data)
+        var r2 = old_x25519(sec.data, pub.data, o2.data)
+        if r1 != r2 { fmt.Println("FAIL x25519 result flag differs at {}", n); failures += 1 }
+        same("x25519 random vs old", o1.data, o2.data, 32)
+        if n % 16 == 0 {
+            var st = run_incremental(sec.data, pub.data, false, o3.data)
+            var want uint64 = 3
+            if r1 { want = 2 }
+            if st != want { fmt.Println("FAIL incremental status {} want {}", st, want); failures += 1 }
+            if st == 2 { same("x25519 incremental vs one-shot", o3.data, o1.data, 32) }
+        }
+        if n % 64 == 0 {
+            stp_x25519_public(sec.data, o1.data)
+            old_x25519_public(sec.data, o2.data)
+            same("x25519 public vs old", o1.data, o2.data, 32)
+            run_incremental(sec.data, pub.data, true, o3.data)
+            same("x25519 incremental public vs one-shot", o3.data, o1.data, 32)
+        }
+        if failures - bad > 5 { return }
+        n += 1
+    }
+    if failures == bad { fmt.Println("ok   x25519 random vs old scalar: {} cases", count) }
+}
+
+// ----------------------------------------------------------- ChaCha/Poly --
+
+#local var pt [8192]uint8
+#local var ct1 [8192]uint8
+#local var ct2 [8192]uint8
+#local var dec [8192]uint8
+#local var aadb [512]uint8
+
+#local func aead_vectors() void {
+    var key [32]uint8
+    var nonce [12]uint8
+    var blk [64]uint8
+    // RFC 8439 2.3.2 block function.
+    unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", key.data)
+    unhex("000000090000004a00000000", nonce.data)
+    chacha20_block(key.data, nonce.data, 1, blk.data)
+    check("rfc8439 2.3.2 block", blk.data, "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
+    // RFC 8439 2.4.2 encryption.
+    var sun = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    var n = sun.count.(uint64)
+    for var i uint64 = 0; i < n { pt[i] = sun[i.(ssize)]; i += 1 }
+    unhex("000000000000004a00000000", nonce.data)
+    chacha20_xor(key.data, nonce.data, 1, pt.data, n, ct1.data)
+    check("rfc8439 2.4.2 chacha20", ct1.data, "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d")
+    // RFC 8439 2.5.2 Poly1305.
+    var tag [16]uint8
+    unhex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b", key.data)
+    var msg = "Cryptographic Forum Research Group"
+    for var i uint64 = 0; i < msg.count.(uint64) { pt[i] = msg[i.(ssize)]; i += 1 }
+    poly1305(key.data, pt.data, msg.count.(uint64), tag.data)
+    check("rfc8439 2.5.2 poly1305", tag.data, "a8061dc1305136c6c22b8baf0c0127a9")
+    // RFC 8439 2.8.2 AEAD.
+    unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", key.data)
+    unhex("070000004041424344454647", nonce.data)
+    var aad [12]uint8
+    unhex("50515253c0c1c2c3c4c5c6c7", aad.data)
+    for var i uint64 = 0; i < n { pt[i] = sun[i.(ssize)]; i += 1 }
+    chacha20_poly1305_encrypt(key.data, nonce.data, aad.data, 12, pt.data, n, ct1.data, tag.data)
+    check("rfc8439 2.8.2 aead ciphertext", ct1.data, "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116")
+    check("rfc8439 2.8.2 aead tag", tag.data, "1ae10b594f09e26a7e902ecbd0600691")
+    var ok = chacha20_poly1305_decrypt(key.data, nonce.data, aad.data, 12, ct1.data, n, dec.data, tag.data)
+    if !ok { fmt.Println("FAIL aead open"); failures += 1 }
+    same("rfc8439 2.8.2 aead open", dec.data, pt.data, n)
+    tag[3] ^= 1
+    if chacha20_poly1305_decrypt(key.data, nonce.data, aad.data, 12, ct1.data, n, dec.data, tag.data) {
+        fmt.Println("FAIL aead forged tag accepted"); failures += 1
+    } else { fmt.Println("ok   aead forged tag rejected") }
+}
+
+#local func aead_random(count uint64) void {
+    var key [32]uint8
+    var nonce [12]uint8
+    var t1 [16]uint8
+    var t2 [16]uint8
+    var bad = failures
+    for var n uint64 = 0; n < count {
+        fill(key.data, 32)
+        fill(nonce.data, 12)
+        var len = rnd() % 4097
+        if n % 5 == 0 { len = rnd() % 300 }
+        var alen = rnd() % 70
+        if n % 7 == 0 { alen = 0 }
+        // Unaligned input/output offsets.
+        var off = rnd() % 16
+        var off2 = rnd() % 16
+        fill(pt.data + off, len)
+        fill(aadb.data, alen)
+        chacha20_poly1305_encrypt(key.data, nonce.data, aadb.data, alen, pt.data + off, len, ct1.data + off2, t1.data)
+        old_aead_encrypt(key.data, nonce.data, aadb.data, alen, pt.data + off, len, ct2.data, t2.data)
+        same("aead random ct vs old", ct1.data + off2, ct2.data, len)
+        same("aead random tag vs old", t1.data, t2.data, 16)
+        var ok = chacha20_poly1305_decrypt(key.data, nonce.data, aadb.data, alen, ct1.data + off2, len, dec.data + off, t1.data)
+        if !ok { fmt.Println("FAIL aead random open len {}", len); failures += 1 }
+        same("aead random roundtrip", dec.data + off, pt.data + off, len)
+        // Raw stream with a random counter (incl. 32-bit wrap region) vs old.
+        var ctr = rnd().(uint32)
+        if n % 3 == 0 { ctr = 0xffffffff - (rnd() % 8).(uint32) }
+        chacha20_xor(key.data, nonce.data, ctr, pt.data + off, len, ct1.data + off2)
+        old_chacha20_xor(key.data, nonce.data, ctr, pt.data + off, len, ct2.data)
+        same("chacha20 random vs old", ct1.data + off2, ct2.data, len)
+        poly1305(key.data, pt.data + off, len, t1.data)
+        old_poly1305(key.data, pt.data + off, len, t2.data)
+        same("poly1305 random vs old", t1.data, t2.data, 16)
+        if failures - bad > 5 { return }
+        n += 1
+    }
+    if failures == bad { fmt.Println("ok   aead/chacha20/poly1305 random vs old scalar: {} cases", count) }
+}
+
+#local func number(s string) uint64 {
+    var v uint64 = 0
+    for var i ssize = 0; i < s.count { v = v * 10 + (s[i] - '0').(uint64); i += 1 }
+    return v
+}
+
+func main(args []string) void {
+    var xr uint64 = 2000
+    var ar uint64 = 3000
+    var million = false
+    if args.count >= 2 { xr = number(args[1]) }
+    if args.count >= 3 { ar = number(args[2]) }
+    if args.count >= 4 && args[3] == "million" { million = true }
+    x25519_vectors(million)
+    x25519_random(xr)
+    var level = chacha20_simd_level()
+    fmt.Println("chacha20 SIMD level {} (0 scalar, 1 AVX2, 2 NEON)", level)
+    aead_vectors()
+    aead_random(ar)
+    if level != 0 {
+        fmt.Println("-- again with the scalar ChaCha20 fallback forced")
+        chacha20_set_simd_level(0)
+        aead_vectors()
+        aead_random(ar / 4)
+        chacha20_set_simd_level(0xff)
+    }
+    if failures != 0 { fmt.Println("FAILED {}", failures); os.Exit(1) }
+    fmt.Println("PASS")
+}

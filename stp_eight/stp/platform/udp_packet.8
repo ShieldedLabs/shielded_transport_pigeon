@@ -1,0 +1,21 @@
+// Physical UDP datagram metadata shared by portable Endpoint ingress and adapters.
+// No platform policy. ip/local_ip are 16-byte network-order IPv6 or v4-mapped
+// addresses; port/scope are host order. data is caller-owned storage.
+type Stp_Udp_Packet struct {
+   data [*]uint8
+   capacity uint64
+   length uint64
+   ip [16]uint8
+   port uint64
+   scope uint64
+   dscp uint64
+   congested bool
+   ecn_enabled bool
+   ecn_signal bool
+   timestamp_ns uint64
+   error sint64
+   flags uint64
+   local_ip [16]uint8
+   interface_index uint64
+   source_override bool
+}

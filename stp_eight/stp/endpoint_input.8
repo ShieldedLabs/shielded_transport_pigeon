@@ -1,0 +1,472 @@
+// Ported from endpoint_input.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "endpoint"
+using #import _ "endpoint_owner"
+using #import _ "connection"
+using #import _ "association"
+using #import _ "wire"
+using #import _ "crypto/wipe"
+using #import _ "receive/receiver"
+using #import _ "pump/ring"
+using #import _ "pump/port"
+using #import _ "platform/atomic"
+using #import _ "platform/udp_packet"
+using #import _ "pq3"
+using #import _ "pq_wire"
+using #import _ "pq_server"
+using #import _ "crypto/blake3"
+#local func endpoint_connection(peer *Stp_Endpoint_Peer) *Stp_Connection {
+    return ((peer).connection).(*Stp_Connection)
+}
+
+func stp_endpoint_owner_input(e *Stp_Endpoint, packet *Stp_Udp_Packet, default_entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    if ((e).stopped != 0) {
+        return false
+    }
+    if ((packet).length < 6) {
+        (e).malformed += (1).(uint64)
+        return false
+    }
+    var header uint64 = stp_load_le((packet).data, (6).(uint64))
+    var _local_1 [1]Stp_Endpoint_Key
+    var key *Stp_Endpoint_Key = ((_local_1).data).(*Stp_Endpoint_Key)
+    stp_copy((key).ip.data, (packet).ip.data, (16).(uint64))
+    (key).port = (packet).port
+    (key).prefix = (header & (65535).(uint64))
+    if (((header & (1).(uint64)) != 0) && (stp_pq_classify_selector((packet).data, (packet).length) != 255)) {
+        return stp_endpoint_pq_input(e, packet, default_entropy)
+    }
+    if ((header & (1).(uint64)) != 0) {
+        if (((e).pending_count != 0) || (stp_ring_has_space(((e).port).events) == false)) {
+            stp_atomic_add(*(((e).port).inbound_refused_full), (1).(uint64))
+            return false
+        }
+        var _local_2 [32]uint8
+        defer { stp_crypto_zero[[32]uint8](*_local_2) }
+        var ephemeral []uint8 = _local_2[:]
+        if (stp_endpoint_owner_entropy(e, ((ephemeral).data).([*]uint8), (32).(uint64), default_entropy) == false) {
+            return false
+        }
+        var _local_3 [1]Stp_Association
+        var trial *Stp_Association = ((_local_3).data).(*Stp_Association)
+        for var identity uint64 = (0).(uint64); (identity < STP_ENDPOINT_LISTEN_CAPACITY) {
+            var id *Stp_Endpoint_Identity = stp_endpoint_listening(e, identity)
+            if (id == null) {
+                identity += (1).(uint64)
+                continue
+            }
+            stp_association_init(trial)
+            if ((((header == STP_MAGIC1_NOISE) && ((id).magic == header)) && ((packet).length == 359)) && (stp_endpoint_replacement_gate(e, packet, id) == false)) {
+                stp_crypto_wipe(((ephemeral).data).([*]uint8), (32).(uint64))
+                return false
+            }
+            if (((id).magic == header) && stp_association_client_hello_applications(trial, header, (id).secret.data, (id).public_key.data, ((ephemeral).data).([*]uint8), (packet).data, (packet).length, (packet).timestamp_ns, *((e).applications))) {
+                stp_crypto_wipe(((ephemeral).data).([*]uint8), (32).(uint64))
+                (key).prefix = (trial).remote_prefix
+                var found uint64 = stp_endpoint_find(e, key)
+                var fresh bool = false
+                if (found == 0) {
+                    var _local_4 [1]Stp_Endpoint_Address
+                    var address *Stp_Endpoint_Address = ((_local_4).data).(*Stp_Endpoint_Address)
+                    stp_zero[Stp_Endpoint_Address](address)
+                    stp_copy((address).ip.data, (packet).ip.data, (16).(uint64))
+                    (address).port = (packet).port
+                    (address).magic = header
+                    stp_copy((address).public_key.data, (trial).remote_public.data, (32).(uint64))
+                    found = stp_endpoint_insert(e, address, id)
+                    fresh = true
+                }
+                if (found == 0) {
+                    stp_association_close(trial)
+                    return false
+                }
+                var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+                stp_endpoint_ready_dirty(e, p)
+                var c *Stp_Connection = endpoint_connection(p)
+                if (((fresh == false) && (((c).association).state == 3)) && (header == STP_MAGIC1_NOISE)) {
+                    var reserved uint64 = stp_endpoint_replacement_reserve(e, (found - (1).(uint64)), id, (*(((trial).remote_public)[0])).([*]uint8), (trial).magic2, (packet).timestamp_ns)
+                    if (reserved != 0) {
+                        var r *Stp_Endpoint_Peer = *(((e).peers)[(reserved - (1).(uint64))])
+                        var rc *Stp_Connection = ((r).connection).(*Stp_Connection)
+                        var okay bool = stp_connection_init(rc, ((r).config).(*Stp_Connection_Config), (packet).timestamp_ns)
+                        if okay {
+                            stp_copy((*(((rc).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), ((1).(uint64) * sizeof(Stp_Applications).(uint64)))
+                            okay = stp_connection_adopt(rc, trial, (packet).timestamp_ns)
+                        }
+                        if okay {
+                            stp_endpoint_hello_digest(r, (packet).data)
+                        } else {
+                            (p).replacement = (0).(uint64)
+                            (r).active = (6).(uint64)
+                            stp_connection_close(rc, (packet).timestamp_ns, (1).(uint64))
+                        }
+                        stp_association_close(trial)
+                        return okay
+                    }
+                    stp_association_close(trial)
+                    return false
+                }
+                if ((fresh == false) && (((p).active != 1) || (((c).association).state == 4))) {
+                    stp_association_close(trial)
+                    return false
+                }
+                var okay bool = true
+                if fresh {
+                    okay = stp_connection_init(c, ((p).config).(*Stp_Connection_Config), (packet).timestamp_ns)
+                }
+                if okay {
+                    if fresh {
+                        stp_copy((*(((c).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), ((1).(uint64) * sizeof(Stp_Applications).(uint64)))
+                    }
+                    okay = stp_connection_adopt(c, trial, (packet).timestamp_ns)
+                }
+                if ((header == STP_MAGIC1_NOISE) && ((packet).length == 359)) {
+                    stp_endpoint_hello_digest(p, (packet).data)
+                }
+                stp_association_close(trial)
+                if ((okay == false) && fresh) {
+                    stp_endpoint_remove(e, (found - (1).(uint64)))
+                }
+                return okay
+            }
+            identity += (1).(uint64)
+        }
+        stp_crypto_wipe(((ephemeral).data).([*]uint8), (32).(uint64))
+        stp_association_close(trial)
+        (e).malformed += (1).(uint64)
+        return false
+    }
+    var found uint64 = stp_endpoint_find(e, key)
+    if (found == 0) {
+        (e).unknown += (1).(uint64)
+        return false
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+    if ((p).active != 1) {
+        return false
+    }
+    stp_endpoint_ready_dirty(e, p)
+    var c *Stp_Connection = endpoint_connection(p)
+    var observed uint64 = (packet).timestamp_ns
+    if (((c).config).monotonic_clock != null) {
+        observed = ((c).config).monotonic_clock()
+    }
+    stp_endpoint_restart_expire(e, observed)
+    if ((p).active != 1) {
+        return false
+    }
+    if ((((c).association).state != 3) && (((e).pending_count != 0) || (stp_ring_has_space(((e).port).events) == false))) {
+        stp_atomic_add(*(((e).port).inbound_refused_full), (1).(uint64))
+        return false
+    }
+    stp_connection_application_full(c, (stp_ring_has_space(((e).port).events) == false))
+    var accepted bool = false
+    if ((((c).association).state == 3) && ((p).replacement != 0)) {
+        var _local_5 [1]uint64
+        var nonce *uint64 = ((_local_5).data).(*uint64)
+        var plain [*]uint8 = (*(((c).receive_payload)[0])).([*]uint8)
+        if (((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) {
+            return false
+        }
+        var status uint64 = stp_association_open(*((c).association), (packet).timestamp_ns, (packet).data, (packet).length, plain, nonce)
+        if (status == 0) {
+            plain = (*(((((((e).peers)[((p).replacement - (1).(uint64))]).connection).(*Stp_Connection)).receive_payload)[0])).([*]uint8)
+            status = stp_endpoint_replacement_open(e, (found - (1).(uint64)), packet, plain, nonce)
+            c = endpoint_connection(p)
+        }
+        if (status != 0) {
+            accepted = stp_connection_input_plain(c, plain, (packet).length, (nonce).*, status, (((c).association).crypto).last_data_fresh, (packet).timestamp_ns, (packet).congested)
+        }
+    } else if ((p).replacement_parent != 0) {
+        var _local_6 [1]uint64
+        var nonce *uint64 = ((_local_6).data).(*uint64)
+        var status uint64 = stp_association_open(*((c).association), (packet).timestamp_ns, (packet).data, (packet).length, (*(((c).receive_payload)[0])).([*]uint8), nonce)
+        accepted = (status != 0)
+        if accepted {
+            stp_atomic_add(*(((e).port).receive_dropped_full), (1).(uint64))
+        }
+    } else {
+        accepted = stp_connection_input(c, (packet).data, (packet).length, (packet).timestamp_ns, (packet).congested)
+        if !accepted && (((c).association).state == 3) && (((c).association).mig != null) {
+            // pqIK3 self-migration ServerHello fragment (old keys cannot open it)
+            if stp_endpoint_pq_migration_input(e, (found - (1).(uint64)), packet) {
+                return true
+            }
+        }
+    }
+    if accepted {
+        stp_copy((p).local_ip.data, (packet).local_ip.data, (16).(uint64))
+        (p).interface_index = (packet).interface_index
+        (p).scope = (packet).scope
+        if ((((c).association).state == 3) && ((p).registered == 0)) {
+            stp_endpoint_peer_event(e, (found - (1).(uint64)))
+        }
+    }
+    return accepted
+}
+
+func stp_endpoint_owner_receive_complete(e *Stp_Endpoint, packet *Stp_Udp_Packet) bool {
+    if ((packet).length < 6) {
+        return true
+    }
+    var header uint64 = stp_load_le((packet).data, (6).(uint64))
+    if ((header & (1).(uint64)) != 0) {
+        return true
+    }
+    var _local_7 [1]Stp_Endpoint_Key
+    var key *Stp_Endpoint_Key = ((_local_7).data).(*Stp_Endpoint_Key)
+    stp_copy((key).ip.data, (packet).ip.data, (16).(uint64))
+    (key).port = (packet).port
+    (key).prefix = (header & (65535).(uint64))
+    var found uint64 = stp_endpoint_find(e, key)
+    if (found == 0) {
+        return true
+    }
+    stp_endpoint_ready_dirty(e, *(((e).peers)[(found - (1).(uint64))]))
+    var c *Stp_Connection = ((((e).peers)[(found - (1).(uint64))]).connection).(*Stp_Connection)
+    for (((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) {
+        if ((((c).message).flags & STP_RX_COMPLETE) != 0) {
+            if (((c).connected_event != 0) || (((c).event_kind != 0) && ((c).event_kind != 2))) {
+                return false
+            }
+            stp_endpoint_peer_event(e, (found - (1).(uint64)))
+        }
+        stp_connection_application_full(c, (stp_ring_has_space(((e).port).events) == false))
+        stp_connection_receive_continue(c, (c).receive_now)
+    }
+    return true
+}
+
+// ---- pqIK3 responder (PROTOCOL.md 3.1-3.4; Rust pq_client_hello and the
+// KeyFetch server). Fragments are stored and paced by pq_server.8; the
+// completed ClientHello is decided here, in Rust's order: digest replay, the
+// per-source gate and the 256/s work budget, msg1 against each listening pq
+// identity, magic2, then the peer table (new, simultaneous open, replacement).
+
+#local func pq_listening(e *Stp_Endpoint, index uint64) *Stp_Endpoint_Identity {
+    var id *Stp_Endpoint_Identity = stp_endpoint_listening(e, index)
+    if (id == null) || ((id).magic != STP_PQ3_MAGIC1) || ((id).pq == null) {
+        return null
+    }
+    return id
+}
+
+#local func pq_server_of(e *Stp_Endpoint, default_entropy func(p0 [*]uint8, p1 uint64) bool) *Stp_Pq_Server {
+    if (e).pq_server == null {
+        var seed [16]uint8
+        if !stp_endpoint_owner_entropy(e, seed.data, 16, default_entropy) {
+            return null
+        }
+        (e).pq_server = stp_pq_server_create(stp_load_le(seed.data, 8), stp_load_le(seed.data + 8, 8))
+    }
+    return (e).pq_server
+}
+
+func stp_endpoint_pq_input(e *Stp_Endpoint, packet *Stp_Udp_Packet, default_entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    var listening = false
+    for var i uint64 = 0; i < STP_ENDPOINT_LISTEN_CAPACITY {
+        if pq_listening(e, i) != null { listening = true; break }
+        i += 1
+    }
+    if !listening {
+        (e).malformed += 1
+        return false
+    }
+    var s = pq_server_of(e, default_entropy)
+    if s == null { return false }
+    var now uint64 = (packet).timestamp_ns
+    if stp_pq_classify_selector((packet).data, (packet).length) == STP_PQ_KF_REQUEST_INDEX {
+        var want [32]uint8
+        if !stp_pq_decode_kf_request((packet).data, (packet).length, want.data) {
+            (e).malformed += 1
+            return false
+        }
+        for var i uint64 = 0; i < STP_ENDPOINT_LISTEN_CAPACITY {
+            var id = pq_listening(e, i)
+            if id != null && stp_equal((id).public_key.data, want.data, 32) {
+                return stp_pq_server_key_fetch(s, now, (packet).ip.data, (packet).port, (packet).local_ip.data, ((id).pq).blob.data, stp_prefix((id).public_key.data))
+            }
+            i += 1
+        }
+        return false
+    }
+    var body [13020]uint8
+    var entry uint64 = 0
+    var event = stp_pq_server_client_hello(s, now, (packet).ip.data, (packet).port, (packet).local_ip.data, (packet).data, (packet).length, body.data, *(entry))
+    if event == STP_PQ_CH_IGNORED {
+        (e).malformed += 1
+        return false
+    }
+    if event != STP_PQ_CH_COMPLETE {
+        return true
+    }
+    if stp_endpoint_pq_hello(e, s, entry, packet, body.data, default_entropy) {
+        return true
+    }
+    stp_pq_server_reject(s, entry)
+    return false
+}
+
+#local func stp_endpoint_pq_hello(e *Stp_Endpoint, s *Stp_Pq_Server, entry uint64, packet *Stp_Udp_Packet, body [*]uint8, default_entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    var now uint64 = (packet).timestamp_ns
+    var digest [32]uint8
+    stp_blake3(body, STP_PQ3_MSG1_LEN, digest.data)
+    (s).stats[0] += 1
+    // A ClientHello already processed (under any address or hs_id): answer it
+    // again from the saved flight while that association is unconfirmed.
+    for var i uint64 = 0; i < (((e).peers).count).(uint64) {
+        var q *Stp_Endpoint_Peer = *(((e).peers)[i])
+        if (((q).active == 1) || ((q).active == 5)) && (q).peer_hello_valid && stp_equal((q).peer_hello_digest.data, digest.data, 32) {
+            var qc *Stp_Connection = ((q).connection).(*Stp_Connection)
+            if ((qc).initialized != 0) && (((qc).association).state == 2) && (((qc).association).magic1 == STP_PQ3_MAGIC1) {
+                var from = stp_pq_server_find_reply(s, digest.data)
+                if from != 0 {
+                    (s).stats[1] += 1
+                    return stp_pq_server_copy_reply(s, from, entry, now)
+                }
+            }
+            (s).stats[2] += 1
+            return false
+        }
+        i += 1
+    }
+    if (((e).pending_count != 0) || (stp_ring_has_space(((e).port).events) == false)) {
+        stp_atomic_add(*(((e).port).inbound_refused_full), (1).(uint64))
+        (s).stats[3] += 1
+        return false
+    }
+    // Per-source gate (connected pq peers from this address), then the pump-wide
+    // budget; Rust judges every listening identity's peers.
+    for var i uint64 = 0; i < STP_ENDPOINT_LISTEN_CAPACITY {
+        var id = pq_listening(e, i)
+        if (id != null) && (stp_endpoint_replacement_gate_digest(e, packet, id, digest.data) == false) {
+            (s).stats[3] += 1
+            return false
+        }
+        i += 1
+    }
+    if !stp_pq_server_admit_work(s, now) {
+        (s).stats[3] += 1
+        return false
+    }
+    var _st [1]Stp_Pq3_Responder
+    var st *Stp_Pq3_Responder = *(_st[0])
+    defer { stp_pq3_responder_wipe(st) }
+    var id *Stp_Endpoint_Identity = null
+    for var i uint64 = 0; i < STP_ENDPOINT_LISTEN_CAPACITY {
+        var candidate = pq_listening(e, i)
+        if (candidate != null) && stp_pq3_read_message_1(st, (candidate).pq, body) {
+            id = candidate
+            break
+        }
+        i += 1
+    }
+    if id == null {
+        (e).malformed += 1
+        (s).stats[4] += 1
+        return false
+    }
+    var choice uint64 = 0
+    if !stp_negotiate_pq_offer_applications((st).offer.data, STP_PQ3_OFFER_LEN, *((e).applications), *(choice)) {
+        (s).stats[5] += 1
+        return false
+    }
+    var rnd [160]uint8
+    defer { stp_crypto_wipe(rnd.data, 160) }
+    if !stp_endpoint_owner_entropy(e, rnd.data, STP_PQ3_RESPONDER_RANDOM_LEN, default_entropy) {
+        return false
+    }
+    var choice8 [8]uint8
+    stp_store_le(choice8.data, 8, choice)
+    var msg2 [11098]uint8
+    var _est [1]Stp_Pq3_Established
+    defer { stp_crypto_zero[Stp_Pq3_Established](*(_est[0])) }
+    stp_pq3_write_message_2(st, choice8.data, rnd.data, msg2.data, *(_est[0]))
+    var _trial [1]Stp_Association
+    var trial *Stp_Association = *(_trial[0])
+    stp_association_init(trial)
+    defer { stp_association_close(trial) }
+    (s).stats[6] += 1
+    if !stp_association_respond_pq(trial, (id).public_key.data, (st).peer_id.data, *(_est[0]), choice, now, *((e).applications)) {
+        return false
+    }
+    var _key [1]Stp_Endpoint_Key
+    var key *Stp_Endpoint_Key = *(_key[0])
+    stp_copy((key).ip.data, (packet).ip.data, 16)
+    (key).port = (packet).port
+    (key).prefix = (trial).remote_prefix
+    var found uint64 = stp_endpoint_find(e, key)
+    var fresh bool = false
+    if found == 0 {
+        var _address [1]Stp_Endpoint_Address
+        var address *Stp_Endpoint_Address = *(_address[0])
+        stp_zero[Stp_Endpoint_Address](address)
+        stp_copy((address).ip.data, (packet).ip.data, 16)
+        (address).port = (packet).port
+        (address).magic = STP_PQ3_MAGIC1
+        stp_copy((address).public_key.data, (st).peer_id.data, 32)
+        found = stp_endpoint_insert(e, address, id)
+        fresh = true
+    }
+    if found == 0 {
+        return false
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[(found - 1)])
+    var target *Stp_Endpoint_Peer = p
+    var c *Stp_Connection = endpoint_connection(p)
+    var okay bool = false
+    if (fresh == false) && (((c).association).state == 3) {
+        // Rust prepare_pq_replacement: a connected peer restarted the handshake.
+        var reserved uint64 = stp_endpoint_replacement_reserve(e, (found - 1), id, (st).peer_id.data, choice, now)
+        if reserved == 0 {
+            return false
+        }
+        target = *(((e).peers)[(reserved - 1)])
+        var rc *Stp_Connection = ((target).connection).(*Stp_Connection)
+        okay = stp_connection_init(rc, ((target).config).(*Stp_Connection_Config), now)
+        if okay {
+            stp_copy((*(((rc).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), sizeof(Stp_Applications).(uint64))
+            okay = stp_connection_adopt(rc, trial, now)
+        }
+        if !okay {
+            (p).replacement = 0
+            (target).active = 6
+            stp_connection_close(rc, now, 1)
+            return false
+        }
+    } else {
+        if (fresh == false) && (((c).association).state == 1) && (((c).association).magic1 == STP_PQ3_MAGIC1) {
+            // simultaneous open: remember the hello even when this side stays initiator
+            stp_endpoint_hello_digest_set(p, digest.data)
+        }
+        if (fresh == false) && (((p).active != 1) || (((c).association).state == 4)) {
+            return false
+        }
+        stp_endpoint_ready_dirty(e, p)
+        okay = true
+        if fresh {
+            okay = stp_connection_init(c, ((p).config).(*Stp_Connection_Config), now)
+            if okay {
+                stp_copy((*(((c).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), sizeof(Stp_Applications).(uint64))
+            }
+        }
+        if okay {
+            okay = stp_connection_adopt(c, trial, now)
+        }
+        if !okay {
+            if fresh {
+                stp_endpoint_remove(e, (found - 1))
+            }
+            return false
+        }
+    }
+    var flight [11648]uint8
+    stp_pq_encode_server_hello(flight.data, stp_prefix((id).public_key.data), stp_pq_server_hs_id(s, entry), msg2.data)
+    stp_endpoint_hello_digest_set(target, digest.data)
+    stp_copy((target).local_ip.data, (packet).local_ip.data, 16)
+    // A full store leaves the association to time out unconfirmed, as Rust's
+    // failed start_reply does.
+    stp_pq_server_start_reply(s, entry, flight.data, digest.data, (st).peer_id.data, (st).peer_blob.data, now)
+    (s).stats[6] -= 1
+    (s).stats[7] += 1
+    return true
+}

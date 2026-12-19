@@ -1,0 +1,179 @@
+// Ported from endpoint_statistics.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "statistics"
+using #import _ "endpoint"
+using #import _ "pump/port"
+using #import _ "platform/atomic"
+using #import _ "connection"
+using #import _ "send/queue"
+type Stp_Network_Thread_Stats struct {
+    kernel_rx_drops uint64
+    have_kernel_rx_drops bool
+    loop_iterations uint64
+    max_loop_gap_ns uint64
+    loop_gaps_over_1ms uint64
+    loop_gaps_over_10ms uint64
+    loop_gaps_over_100ms uint64
+    recv_queue_dropped_messages uint64
+}
+
+func stp_endpoint_thread_iteration(stats *Stp_Network_Thread_Stats, last *uint64, now uint64) void {
+    if ((last).* != 0) {
+        var gap uint64 = (0).(uint64)
+        if (now > (last).*) {
+            gap = (now - (last).*)
+        }
+        if (gap > (stats).max_loop_gap_ns) {
+            (stats).max_loop_gap_ns = gap
+        }
+        if (gap > 1000000) {
+            (stats).loop_gaps_over_1ms += (1).(uint64)
+        }
+        if (gap > 10000000) {
+            (stats).loop_gaps_over_10ms += (1).(uint64)
+        }
+        if (gap > 100000000) {
+            (stats).loop_gaps_over_100ms += (1).(uint64)
+        }
+    }
+    (last).* = now
+    (stats).loop_iterations += (1).(uint64)
+}
+
+type Stp_Endpoint_Protocol_Peer struct {
+    peer Stp_Endpoint_Key
+    stats Stp_Connection_Stats
+}
+
+type Stp_Endpoint_Queue_Free struct {
+    peer Stp_Endpoint_Key
+    queue uint64
+    bytes uint64
+}
+
+type Stp_Endpoint_Protocol_Snapshot struct {
+    owner *Stp_Endpoint
+    busy uint64
+    generation uint64
+    connection_stats []Stp_Endpoint_Protocol_Peer
+    connection_stats_count uint64
+    unreliable_send_free_bytes []Stp_Endpoint_Queue_Free
+    unreliable_send_free_bytes_count uint64
+    exchange_processing_ns uint64
+    thread_stats Stp_Network_Thread_Stats
+    current_connections_count uint64
+    received_unreliable_messages_count uint64
+    send_unreliable_rejected_count uint64
+    send_unreliable_oversized_count uint64
+    send_unreliable_invalid_queue_count uint64
+}
+
+func stp_endpoint_attach_protocol_snapshots(e *Stp_Endpoint, pool []Stp_Endpoint_Protocol_Snapshot) bool {
+    if (((stp_atomic_load(*((e).running)) != 0) || (((pool).count).(uint64) == 0)) || ((e).protocol_count != 0)) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < ((pool).count).(uint64)) {
+        if ((((((pool)[i]).connection_stats).count).(uint64) < (((e).peers).count).(uint64)) || (((((pool)[i]).unreliable_send_free_bytes).count).(uint64) < ((((e).peers).count).(uint64) * (e).queue_count))) {
+            return false
+        }
+        i += (1).(uint64)
+    }
+    for var i uint64 = (0).(uint64); (i < ((pool).count).(uint64)) {
+        ((pool)[i]).owner = e
+        ((pool)[i]).busy = (0).(uint64)
+        ((pool)[i]).generation = (0).(uint64)
+        i += (1).(uint64)
+    }
+    (e).protocol_storage = ((pool).data).([*]uint8)
+    (e).protocol_count = ((pool).count).(uint64)
+    return true
+}
+
+func stp_endpoint_request_protocol_stats(e *Stp_Endpoint) bool {
+    if ((((e).protocol_count == 0) || (stp_atomic_load(*((e).running)) == 0)) || (stp_atomic_load(*(((e).port).stop)) != 0)) {
+        return false
+    }
+    stp_port_request_stats((e).port)
+    return true
+}
+
+func stp_endpoint_try_protocol_stats(e *Stp_Endpoint) *Stp_Endpoint_Protocol_Snapshot {
+    var result *Stp_Endpoint_Protocol_Snapshot = (stp_port_take_stats((e).port)).(*Stp_Endpoint_Protocol_Snapshot)
+    if (result != null) {
+        stp_atomic_store(*((result).busy), (2).(uint64))
+    }
+    return result
+}
+
+func stp_endpoint_release_protocol_stats(e *Stp_Endpoint, snapshot *Stp_Endpoint_Protocol_Snapshot, generation uint64) bool {
+    if ((((snapshot == null) || ((snapshot).owner != e)) || (stp_atomic_load(*((snapshot).busy)) != 2)) || (stp_atomic_load(*((snapshot).generation)) != generation)) {
+        return false
+    }
+    stp_atomic_store(*((snapshot).busy), (0).(uint64))
+    stp_atomic_add(*((e).protocol_leases), (0xffff_ffff_ffff_ffff).(uint64))
+    stp_network_wake_notify(*(((e).port).wake))
+    return true
+}
+
+func stp_endpoint_owner_protocol_stats_begin(e *Stp_Endpoint) *Stp_Endpoint_Protocol_Snapshot {
+    if ((((e).protocol_count == 0) || (stp_atomic_load(*(((e).port).stats_requested)) == 0)) || (stp_atomic_load(*(((e).port).stats_result)) != 0)) {
+        return null
+    }
+    var pool []Stp_Endpoint_Protocol_Snapshot = (((e).protocol_storage).(*Stp_Endpoint_Protocol_Snapshot)).([*]Stp_Endpoint_Protocol_Snapshot)[0:(e).protocol_count]
+    var slot uint64 = (0).(uint64)
+    for ((slot < ((pool).count).(uint64)) && (stp_atomic_load(*(((pool)[slot]).busy)) != 0)) {
+        slot += (1).(uint64)
+    }
+    if ((slot == ((pool).count).(uint64)) || (stp_port_begin_stats((e).port) == false)) {
+        return null
+    }
+    return *((pool)[slot])
+}
+
+func stp_endpoint_owner_protocol_stats_publish(e *Stp_Endpoint, snapshot *Stp_Endpoint_Protocol_Snapshot, thread_stats *Stp_Network_Thread_Stats, network_cpu_user_us uint64, network_cpu_sys_us uint64, started uint64, clock func() uint64) bool {
+    (snapshot).generation += (1).(uint64)
+    stp_atomic_store(*((snapshot).busy), (1).(uint64))
+    (snapshot).connection_stats_count = (0).(uint64)
+    (snapshot).unreliable_send_free_bytes_count = (0).(uint64)
+    (snapshot).current_connections_count = (0).(uint64)
+    (snapshot).received_unreliable_messages_count = (0).(uint64)
+    (snapshot).send_unreliable_rejected_count = (0).(uint64)
+    (snapshot).send_unreliable_oversized_count = (0).(uint64)
+    (snapshot).send_unreliable_invalid_queue_count = (0).(uint64)
+    for var pi uint64 = (0).(uint64); (pi < (((e).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[pi])
+        if ((p).active == 1) {
+            var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+            if (((c).association).state != 4) {
+                for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+                    var free *Stp_Endpoint_Queue_Free = *(((snapshot).unreliable_send_free_bytes)[(snapshot).unreliable_send_free_bytes_count])
+                    (free).peer = (p).key
+                    (free).queue = qi
+                    (free).bytes = stp_send_free_bytes(stp_connection_queue(c, qi))
+                    (snapshot).unreliable_send_free_bytes_count += (1).(uint64)
+                    qi += (1).(uint64)
+                }
+                if (((c).association).state == 3) {
+                    var row *Stp_Endpoint_Protocol_Peer = *(((snapshot).connection_stats)[(snapshot).connection_stats_count])
+                    (row).peer = (p).key
+                    stp_connection_stats(c, *((row).stats))
+                    ((row).stats).network_cpu_user_us = network_cpu_user_us
+                    ((row).stats).network_cpu_sys_us = network_cpu_sys_us
+                    (snapshot).connection_stats_count += (1).(uint64)
+                }
+            }
+        }
+        pi += (1).(uint64)
+    }
+    (snapshot).thread_stats = (thread_stats).*
+    (snapshot).exchange_processing_ns = (clock() - started)
+    stp_atomic_add(*((e).protocol_leases), (1).(uint64))
+    if (stp_port_publish_stats((e).port, (snapshot).([*]uint8)) == false) {
+        stp_atomic_store(*((snapshot).busy), (0).(uint64))
+        stp_atomic_add(*((e).protocol_leases), (0xffff_ffff_ffff_ffff).(uint64))
+        stp_atomic_store(*(((e).port).stats_active), (0).(uint64))
+        stp_atomic_store(*(((e).port).stats_requested), (1).(uint64))
+        return false
+    }
+    return true
+}
+

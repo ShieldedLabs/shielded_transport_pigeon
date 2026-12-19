@@ -1,0 +1,188 @@
+// Pure arithmetic used by the STP policy port. No libc/libm or foreign runtime.
+// Policy algorithms derived from Shielded Labs STP fc4d161 (MIT; see license).
+// Port of fec/math.lbc. Source n64 -> uint64, f64 -> float64. Flag-like n64 results
+// stay uint64 (0/1). stp_math_sqrt replaces the Brevis ictus_sqrt intrinsic with an
+// exact, correctly rounded integer implementation (IEEE binary64 sqrt).
+
+#local const U64Max uint64 = 0xffffffffffffffff
+
+#local func bu(b bool) uint64 {
+    if b { return 1 }
+    return 0
+}
+
+func stp_math_min(a uint64, b uint64) uint64 { if a < b { return a }; return b }
+func stp_math_max(a uint64, b uint64) uint64 { if a > b { return a }; return b }
+func stp_math_sub(a uint64, b uint64) uint64 { if a < b { return 0 }; return a - b }
+func stp_math_add(a uint64, b uint64) uint64 { if a > U64Max - b { return U64Max }; return a + b }
+func stp_math_mul(a uint64, b uint64) uint64 { if b != 0 && a > U64Max / b { return U64Max }; return a * b }
+func stp_math_div_ceil(a uint64, b uint64) uint64 {
+    var q uint64 = a / b
+    if a % b != 0 { q += 1 }
+    return q
+}
+func stp_math_fmin(a float64, b float64) float64 { if a != a { return b }; if b < a { return b }; return a }
+func stp_math_fmax(a float64, b float64) float64 { if a != a { return b }; if b > a { return b }; return a }
+func stp_math_clamp(a float64, lo float64, hi float64) float64 { if a < lo { return lo }; if a > hi { return hi }; return a }
+func stp_math_finite(a float64) uint64 { return bu((a.(uint64, bits) & 0x7ff0000000000000) != 0x7ff0000000000000) }
+
+// Rust float-to-unsigned conversion saturates (NaN and non-positive -> 0).
+func stp_math_u64(a float64) uint64 {
+    if !(a > 0.0) { return 0 }
+    var top uint64 = 0x43f0000000000000
+    if a >= top.(float64, bits) { return U64Max }
+    return a.(uint64)
+}
+func stp_math_ceil(a float64) uint64 {
+    var n uint64 = stp_math_u64(a)
+    if n.(float64) < a && n != U64Max { n += 1 }
+    return n
+}
+func stp_math_powi(a float64, n uint64) float64 {
+    var r float64 = 1.0
+    for n != 0 {
+        if n & 1 != 0 { r *= a }
+        n = n >> 1
+        if n != 0 { a *= a }
+    }
+    return r
+}
+
+#local func fbits(b uint64) float64 { return b.(float64, bits) }
+
+// Correctly rounded IEEE binary64 square root (round-to-nearest-even), integer only.
+func stp_math_sqrt(x float64) float64 {
+    var bits uint64 = x.(uint64, bits)
+    var exp sint64 = ((bits >> 52) & 2047).(sint64)
+    var frac uint64 = bits & 0xfffffffffffff
+    if exp == 2047 {
+        if frac != 0 { return x }                     // NaN
+        if bits >> 63 != 0 { return fbits(0x7ff8000000000000) }  // -inf
+        return x                                       // +inf
+    }
+    if exp == 0 && frac == 0 { return x }              // +-0
+    if bits >> 63 != 0 { return fbits(0x7ff8000000000000) }
+    var m uint64 = frac
+    var e sint64 = 0
+    if exp == 0 {
+        e = -1074
+        for m < 0x10000000000000 { m = m << 1; e -= 1 }
+    } else {
+        m = frac | 0x10000000000000
+        e = exp - 1075
+    }
+    // value = m * 2^e, m in [2^52, 2^53). Make e even.
+    if e & 1 != 0 { m = m << 1; e -= 1 }
+    // N = m << 56 (109..110 bits) as hi:lo; root has 55 bits.
+    var hi uint64 = m >> 8
+    var lo uint64 = m << 56
+    var root uint64 = 0
+    var rem uint64 = 0
+    var i sint64 = 54
+    for i >= 0 {
+        // bring in next two bits of N: bit positions 2i+1, 2i
+        var p uint64 = (i * 2).(uint64)
+        var pair uint64 = 0
+        if p >= 64 { pair = (hi >> (p - 64)) & 3 } else { pair = (lo >> p) & 3 }
+        rem = (rem << 2) | pair
+        var trial uint64 = (root << 2) | 1
+        if rem >= trial { rem -= trial; root = (root << 1) | 1 } else { root = root << 1 }
+        i -= 1
+    }
+    // root is 55 bits: [2^54, 2^55). Round to 53 bits.
+    var mant uint64 = root >> 2
+    var guard uint64 = (root >> 1) & 1
+    var sticky bool = (root & 1) != 0 || rem != 0
+    if guard != 0 && (sticky || (mant & 1) != 0) { mant += 1 }
+    var re sint64 = e / 2 - 26
+    if mant == 0x20000000000000 { mant = mant >> 1; re += 1 }
+    // result = mant * 2^re, mant in [2^52,2^53)
+    var be sint64 = re + 52 + 1023
+    var out uint64 = ((be.(uint64)) << 52) | (mant & 0xfffffffffffff)
+    return fbits(out)
+}
+
+// Range-reduced natural logarithm: atanh series, |z| <= .171573.
+func stp_math_ln(x float64) float64 {
+    var bits uint64 = x.(uint64, bits)
+    var e sint64 = ((bits >> 52) & 2047).(sint64) - 1023
+    if e == -1023 {
+        x *= 18014398509481984.0
+        bits = x.(uint64, bits)
+        e = ((bits >> 52) & 2047).(sint64) - 1023 - 54
+    }
+    var m float64 = fbits((bits & 0xfffffffffffff) | 0x3ff0000000000000)
+    if m > 1.4142135623730951 { m *= 0.5; e += 1 }
+    var z float64 = (m - 1.0) / (m + 1.0)
+    var zz float64 = z * z
+    var term float64 = z
+    var sum float64 = z
+    for i := 3; i <= 49 {
+        term *= zz
+        sum += term / i.(float64)
+        i += 2
+    }
+    return e.(float64) * 0.6931471803691238 + (2.0 * sum + e.(float64) * fbits(0x3dea39ef35793c76))
+}
+
+func stp_math_exp(x float64) float64 {
+    if x > 709.782712893384 { return fbits(0x7ff0000000000000) }
+    if x < -745.1332191019411 { return 0.0 }
+    var nf float64 = x * 1.4426950408889634
+    var n sint64 = nf.(sint64)
+    if nf >= 0.0 {
+        if nf - n.(float64) >= 0.5 { n += 1 }
+    } else {
+        if n.(float64) - nf >= 0.5 { n -= 1 }
+    }
+    var r float64 = (x - n.(float64) * 0.6931471803691238) - n.(float64) * fbits(0x3dea39ef35793c76)
+    var term float64 = 1.0
+    var sum float64 = 1.0
+    for i := 1; i <= 20 {
+        term *= r / i.(float64)
+        sum += term
+        i += 1
+    }
+    if n > 1023 { return sum * 2.0 * fbits(0x7fe0000000000000) }
+    if n < -1022 { return sum * fbits((n + 1077).(uint64) << 52) * (1.0 / 18014398509481984.0) }
+    return sum * fbits((n + 1023).(uint64) << 52)
+}
+
+func stp_math_pow(x float64, n uint64) float64 {
+    if n == 0 { return 1.0 }
+    return stp_math_exp(n.(float64) * stp_math_ln(x))
+}
+
+// Full 64x64 product, divided without truncating the 128-bit intermediate.
+// Saturated quotient; round_up (nonzero) selects ceiling instead of floor. d == 0 panics.
+func stp_math_mul_div(a uint64, b uint64, d uint64, round_up uint64) uint64 {
+    assert(d != 0)
+    var a0 uint64 = a & 0xffffffff
+    var a1 uint64 = a >> 32
+    var b0 uint64 = b & 0xffffffff
+    var b1 uint64 = b >> 32
+    var p0 uint64 = a0 * b0
+    var p1 uint64 = a0 * b1
+    var p2 uint64 = a1 * b0
+    var mid uint64 = (p0 >> 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff)
+    var hi uint64 = a1 * b1 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    var lo uint64 = (mid << 32) | (p0 & 0xffffffff)
+    if hi >= d { return U64Max }
+    if hi == 0 {
+        var q uint64 = lo / d
+        if round_up != 0 && lo % d != 0 { q = stp_math_add(q, 1) }
+        return q
+    }
+    var rem uint64 = hi
+    var q uint64 = 0
+    var one uint64 = 1
+    var i uint64 = 64
+    for i != 0 {
+        i -= 1
+        var carry uint64 = rem >> 63
+        rem = (rem << 1) | ((lo >> i) & 1)
+        if carry != 0 || rem >= d { rem -= d; q |= one << i }
+    }
+    if round_up != 0 && rem != 0 { q = stp_math_add(q, 1) }
+    return q
+}

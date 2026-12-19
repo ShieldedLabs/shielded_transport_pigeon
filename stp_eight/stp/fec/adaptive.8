@@ -1,0 +1,354 @@
+// FEC loss/repair policy port; Shielded Labs 2026, MIT (license).
+// Exact shipped P4 frozen configuration, not research environment overrides.
+// Port of fec/adaptive.lbc. Multi-result: F_Result{v0..}. Flags stay uint64.
+#local using #import _ "repair"
+#local using #import _ "math"
+
+type StpFecConfig struct { eps float64; min_loss float64; initial_loss float64; max_redundancy float64; extra_blocks uint64; bucket_ns uint64; min_packets uint64; slot_ns uint64; slots uint64; window_ns uint64 }
+type StpLossSlot struct { index uint64; finalized uint64; lost uint64 }
+type StpLossTracker struct { cfg StpFecConfig; start_ns uint64; finalized uint64; lost uint64; ring [16]StpLossSlot; have_sample uint64; last_sample float64; cached float64; mean float64; last_refresh_ns uint64 }
+type StpSpanLoss struct { data_sent [4096]uint64; history [1024]uint64; counts [16]uint32; hist [9216]uint32; epochs [2]uint64; seen uint64; lost_total uint64; sent_total uint64; pending_peak uint64 }
+type StpFecState struct { tracker StpLossTracker; last_finalized uint64; last_lost uint64; p float64; span StpSpanLoss; data_generation uint64; base_now_ns uint64; base_horizon uint64 }
+
+#local const U64Max uint64 = 0xffffffffffffffff
+
+func stp_fec_default_config() StpFecConfig {
+    var c StpFecConfig
+    c.eps = 0.5; c.min_loss = 0.005; c.initial_loss = 0.01; c.max_redundancy = 1.0; c.extra_blocks = 1
+    c.bucket_ns = 1000000000; c.min_packets = 500; c.slot_ns = 60000000000; c.slots = 10; c.window_ns = 600000000000
+    return c
+}
+func stp_loss_init(t *StpLossTracker, cfg StpFecConfig, now uint64) void {
+    t.cfg = cfg; t.start_ns = now; t.finalized = 0; t.lost = 0; t.have_sample = 0; t.last_sample = 0.0
+    t.cached = cfg.initial_loss; t.mean = cfg.initial_loss; t.last_refresh_ns = now
+    for i := 0.(uint64); i < 16 { t.ring[i].index = U64Max; t.ring[i].finalized = 0; t.ring[i].lost = 0; i += 1 }
+}
+#local func stp_loss_refresh(t *StpLossTracker, now uint64) void {
+    t.last_refresh_ns = now
+    if t.have_sample == 0 { return }
+    var n uint64 = stp_math_min(stp_math_max(t.cfg.slots, 1), 16)
+    var idx uint64 = now / stp_math_max(t.cfg.slot_ns, 1)
+    var f uint64 = 0
+    var l uint64 = 0
+    for i := 0.(uint64); i < 16 {
+        if t.ring[i].index != U64Max && t.ring[i].index + n > idx { f += t.ring[i].finalized; l += t.ring[i].lost }
+        i += 1
+    }
+    t.cached = l.(float64) / stp_math_max(f, 1).(float64)
+}
+func stp_loss_on_tick(t *StpLossTracker, now uint64, finalized uint64, lost uint64) void {
+    assert(lost <= finalized)
+    t.finalized += finalized; t.lost += lost
+    var minp uint64 = stp_math_max(t.cfg.min_packets, 1)
+    var minl uint64 = stp_math_div_ceil(stp_math_max(t.cfg.min_packets, 4), 4)
+    if stp_math_sub(now, t.start_ns) >= t.cfg.bucket_ns && (t.finalized >= minp || t.lost >= minl) {
+        var sample float64 = t.lost.(float64) / t.finalized.(float64)
+        if t.have_sample != 0 { t.mean = t.mean * 0.875 + sample * 0.125 } else { t.mean = sample }
+        t.have_sample = 1; t.last_sample = sample
+        var n uint64 = stp_math_min(stp_math_max(t.cfg.slots, 1), 16)
+        var idx uint64 = now / stp_math_max(t.cfg.slot_ns, 1)
+        var i uint64 = idx % n
+        if t.ring[i].index != idx { t.ring[i].index = idx; t.ring[i].finalized = 0; t.ring[i].lost = 0 }
+        t.ring[i].finalized += t.finalized; t.ring[i].lost += t.lost
+        t.start_ns = now; t.finalized = 0; t.lost = 0
+        stp_loss_refresh(t, now)
+    } else if stp_math_sub(now, t.last_refresh_ns) >= t.cfg.bucket_ns { stp_loss_refresh(t, now) }
+}
+func stp_span_init(s *StpSpanLoss) void {
+    for i := 0.(uint64); i < 4096 { s.data_sent[i] = 0; i += 1 }
+    for i := 0.(uint64); i < 1024 { s.history[i] = 0; i += 1 }
+    for i := 0.(uint64); i < 16 { s.counts[i] = 0; i += 1 }
+    for i := 0.(uint64); i < 9216 { s.hist[i] = 0; i += 1 }
+    s.epochs[0] = U64Max; s.epochs[1] = U64Max; s.seen = 0; s.lost_total = 0; s.sent_total = 0; s.pending_peak = 0
+}
+func stp_span_bin(losses uint64) uint64 {
+    if losses < 128 { return losses }
+    var log uint64 = 0
+    var v uint64 = losses
+    for v > 1 { log += 1; v = v >> 1 }
+    var one uint64 = 1
+    var base uint64 = one << log
+    return 128 + (log - 7) * 16 + stp_math_div_ceil(losses - base, base / 16)
+}
+func stp_span_upper(bin uint64) uint64 {
+    if bin < 128 { return bin }
+    var base uint64 = 128
+    base = base << ((bin - 128) / 16)
+    return base + ((bin - 128) % 16) * (base / 16)
+}
+func stp_span_unresolved(s *StpSpanLoss) uint64 { return stp_math_sub(s.sent_total, s.seen) }
+func stp_span_on_data_sent(s *StpSpanLoss, seq uint64) void {
+    var bit uint64 = seq % 262144
+    var one uint64 = 1
+    s.data_sent[bit / 64] |= one << (bit % 64)
+    s.sent_total += 1
+    s.pending_peak = stp_math_max(s.pending_peak, stp_span_unresolved(s))
+}
+func stp_span_on_outcome(s *StpSpanLoss, lost uint64, now uint64, window uint64) void {
+    var epoch uint64 = now / stp_math_max(window / 2, 1)
+    var h uint64 = epoch % 2
+    var one uint64 = 1
+    if s.epochs[h] != epoch {
+        for i := 0.(uint64); i < 4608 { s.hist[h * 4608 + i] = 0; i += 1 }
+        s.epochs[h] = epoch
+    }
+    var pos uint64 = s.seen & 65535
+    for scale := 0.(uint64); scale < 16 {
+        var n uint64 = 2
+        n = n << scale
+        var old uint64 = (pos + 65536 - n) & 65535
+        var expired uint64 = (s.history[old / 64] >> (old % 64)) & 1
+        s.counts[scale] = s.counts[scale] + lost.(uint32) - expired.(uint32)
+        var stride uint64 = stp_math_max(n / 16, 1)
+        if s.seen + 1 >= n && (s.seen + 1) % stride == 0 {
+            var b uint64 = h * 4608 + scale * 288 + stp_span_bin(s.counts[scale].(uint64))
+            if s.hist[b] != 0xffffffff { s.hist[b] += 1 }
+        }
+        scale += 1
+    }
+    if lost != 0 { s.history[pos / 64] |= one << (pos % 64) } else { s.history[pos / 64] &= (one << (pos % 64)) ^ U64Max }
+    s.seen += 1; s.lost_total += lost
+}
+func stp_span_on_sequence_finalized(s *StpSpanLoss, seq uint64, lost uint64, now uint64, window uint64) void {
+    var bit uint64 = seq % 262144
+    var one uint64 = 1
+    var mask uint64 = one << (bit % 64)
+    if (s.data_sent[bit / 64] & mask) == 0 { return }
+    s.data_sent[bit / 64] &= mask ^ U64Max
+    stp_span_on_outcome(s, lost, now, window)
+}
+// Result: (loss quantile, present, selected scale, histogram sample count).
+type stp_span_tail_Result struct { v0 uint64; v1 uint64; v2 uint64; v3 uint64 }
+func stp_span_tail(s *StpSpanLoss, n uint64, eps float64, now uint64, window uint64, use_now uint64) stp_span_tail_Result {
+    var out stp_span_tail_Result
+    var latest uint64 = 0
+    var have uint64 = 0
+    for i := 0.(uint64); i < 2 {
+        if s.epochs[i] != U64Max { latest = stp_math_max(latest, s.epochs[i]); have = 1 }
+        i += 1
+    }
+    if have == 0 { return out }
+    if use_now != 0 { latest = stp_math_max(latest, now / stp_math_max(window / 2, 1)) }
+    var pieces uint64 = stp_math_max(stp_math_div_ceil(n, 65536), 1)
+    n = stp_math_max(stp_math_div_ceil(n, pieces), 2)
+    var scale uint64 = 0
+    var v uint64 = n - 1
+    for v > 1 { scale += 1; v = v >> 1 }
+    scale = stp_math_min(scale, 15)
+    var bins [288]uint64
+    for b := 0.(uint64); b < 288 { bins[b] = 0; b += 1 }
+    for h := 0.(uint64); h < 2 {
+        if s.epochs[h] != U64Max && s.epochs[h] + 1 >= latest {
+            for b := 0.(uint64); b < 288 { bins[b] += s.hist[h * 4608 + scale * 288 + b].(uint64); b += 1 }
+        }
+        h += 1
+    }
+    var total uint64 = 0
+    for b := 0.(uint64); b < 288 { total += bins[b]; b += 1 }
+    if total == 0 { out.v2 = scale; return out }
+    var tail uint64 = stp_math_u64(total.(float64) * stp_math_clamp(eps / pieces.(float64), 0.0, 0.5))
+    var rank uint64 = total - tail
+    var acc uint64 = 0
+    for b := 0.(uint64); b < 288 {
+        acc += bins[b]
+        if acc >= rank { out.v0 = stp_span_upper(b) * pieces; out.v1 = 1; out.v2 = scale; out.v3 = total; return out }
+        b += 1
+    }
+    out.v2 = scale; out.v3 = total
+    return out
+}
+func stp_fec_init(a *StpFecState, cfg StpFecConfig, now uint64, generation uint64) void { stp_fec_init_ready(a, cfg, now, generation, false) }
+func stp_fec_init_ready(a *StpFecState, cfg StpFecConfig, now uint64, generation uint64, precleared bool) void {
+    stp_loss_init(*a.tracker, cfg, now)
+    if !precleared { stp_span_init(*a.span) }
+    else { a.span.epochs[0] = U64Max; a.span.epochs[1] = U64Max; a.span.seen = 0; a.span.lost_total = 0; a.span.sent_total = 0; a.span.pending_peak = 0 }
+    a.last_finalized = 0; a.last_lost = 0; a.p = stp_math_fmax(cfg.initial_loss, cfg.min_loss)
+    a.data_generation = generation; a.base_now_ns = now; a.base_horizon = 0
+}
+func stp_fec_on_tick(a *StpFecState, now uint64) void {
+    a.base_now_ns = stp_math_max(a.base_now_ns, now)
+    stp_loss_on_tick(*a.tracker, now, a.span.seen - a.last_finalized, a.span.lost_total - a.last_lost)
+    a.last_finalized = a.span.seen; a.last_lost = a.span.lost_total
+    a.p = a.tracker.mean
+}
+func stp_fec_on_data_sent(a *StpFecState, seq uint64) void { stp_span_on_data_sent(*a.span, seq) }
+func stp_fec_on_sequence_finalized(a *StpFecState, seq uint64, lost uint64, now uint64) void {
+    a.base_now_ns = stp_math_max(a.base_now_ns, now)
+    stp_span_on_sequence_finalized(*a.span, seq, lost, now, a.tracker.cfg.window_ns)
+}
+// Rust FecAdaptiveState::repair_blocks (MessageBound/P4 is the only policy).
+func stp_fec_repair_blocks(a *StpFecState, k uint64) uint64 { return stp_math_min(2, k) }
+type stp_fec_data_anchor_Result struct { v0 uint64; v1 uint64 }  // (generation, sent_total)
+func stp_fec_data_anchor(a *StpFecState) stp_fec_data_anchor_Result {
+    var r stp_fec_data_anchor_Result
+    r.v0 = a.data_generation; r.v1 = a.span.sent_total
+    return r
+}
+type stp_fec_budget_unresolved_span_Result struct { v0 uint64; v1 uint64 }  // (count, fallback)
+func stp_fec_budget_unresolved_span(a *StpFecState, generation uint64, anchor uint64, own uint64, have uint64) stp_fec_budget_unresolved_span_Result {
+    var r stp_fec_budget_unresolved_span_Result
+    if have != 0 && generation == a.data_generation && anchor <= a.span.sent_total {
+        r.v0 = stp_math_add(stp_math_max(stp_math_sub(a.span.sent_total, stp_math_max(a.span.seen, anchor)), own), 1); r.v1 = 0
+        return r
+    }
+    r.v0 = stp_math_add(stp_math_max(stp_span_unresolved(*a.span), own), 1); r.v1 = 1
+    return r
+}
+#local func stp_fec_count(a *StpFecState, n uint64, eps_e float64, eps_i float64) uint64 {
+    if n == 0 { return 0 }
+    var prior float64 = a.tracker.cfg.initial_loss
+    if a.span.seen >= 4096 { prior = a.tracker.cfg.min_loss }
+    var t stp_span_tail_Result = stp_span_tail(*a.span, n, eps_e, a.base_now_ns, a.tracker.cfg.window_ns, 1)
+    return stp_math_min(stp_math_max(t.v0, stp_fec_iid_count_quantile(n, prior, eps_i)), n)
+}
+func stp_fec_base_count_quantile(a *StpFecState, n uint64, eps float64) uint64 { return stp_fec_count(a, n, eps, eps) }
+
+#local func bu(b bool) uint64 {
+    if b { return 1 }
+    return 0
+}
+
+type stp_fec_base_initial_repairs_Result struct { v0 uint64; v1 uint64 }
+func stp_fec_base_initial_repairs(a *StpFecState, kg uint64, eps float64) stp_fec_base_initial_repairs_Result {
+    var out stp_fec_base_initial_repairs_Result
+    var h uint64 = kg
+    if a.base_horizon != 0 { h = stp_math_min(h, a.base_horizon) }
+    var b uint64 = stp_math_min(2, kg)
+    for i := 0.(uint64); i < 64 {
+        var want uint64 = stp_math_max(b, stp_math_add(2, stp_fec_count(a, stp_math_add(h, b), eps, eps)))
+        var next uint64 = stp_math_min(want, kg)
+        if next == b { out.v0 = b; out.v1 = bu(want > kg); return out }
+        b = next
+        i += 1
+    }
+    out.v0 = kg; out.v1 = 1
+    return out
+}
+type stp_fec_budget_tail_impl_Result struct { v0 uint64; v1 uint64 }
+#local func stp_fec_budget_tail_impl(a *StpFecState, kg uint64, start uint64, d uint64, rs uint64, ug uint64, eps_e float64, eps_i float64, uc uint64) stp_fec_budget_tail_impl_Result {
+    var out stp_fec_budget_tail_impl_Result
+    var r uint64 = stp_math_min(start, kg)
+    for i := 0.(uint64); i < 64 {
+        var e uint64 = stp_math_sub(r, rs)
+        var n uint64 = stp_math_add(uc, e)
+        var selected uint64 = stp_fec_count(a, n, eps_e, eps_i)
+        var future uint64 = stp_math_min(stp_math_add(ug, e), selected)
+        var want uint64 = stp_math_max(r, stp_math_add(stp_math_add(d, 2), future))
+        var next uint64 = stp_math_min(want, kg)
+        if next == r { out.v0 = r; out.v1 = bu(want > kg); return out }
+        r = next
+        i += 1
+    }
+    out.v0 = kg; out.v1 = 1
+    return out
+}
+type stp_fec_base_tail_repairs_Result struct { v0 uint64; v1 uint64 }
+func stp_fec_base_tail_repairs(a *StpFecState, kg uint64, start uint64, d uint64, rs uint64, ug uint64, eps float64) stp_fec_base_tail_repairs_Result {
+    var t stp_fec_budget_tail_impl_Result = stp_fec_budget_tail_impl(a, kg, start, d, rs, ug, eps, eps, stp_span_unresolved(*a.span))
+    var out stp_fec_base_tail_repairs_Result
+    out.v0 = t.v0; out.v1 = t.v1
+    return out
+}
+type stp_fec_budget_tail_repairs_Result struct { v0 uint64; v1 uint64 }
+func stp_fec_budget_tail_repairs(a *StpFecState, kg uint64, start uint64, d uint64, rs uint64, ug uint64, eps float64, uc uint64) stp_fec_budget_tail_repairs_Result {
+    var t stp_fec_budget_tail_impl_Result = stp_fec_budget_tail_impl(a, kg, start, d, rs, ug, eps * 10.0, eps, uc)
+    var out stp_fec_budget_tail_repairs_Result
+    out.v0 = t.v0; out.v1 = t.v1
+    return out
+}
+type stp_fec_cost_target_Result struct { v0 float64; v1 float64; v2 uint64; v3 uint64 }  // (eps, p, rank, valid)
+#local func stp_fec_cost_target(a *StpFecState, whole uint64, codecs uint64, known_multi uint64) stp_fec_cost_target_Result {
+    var out stp_fec_cost_target_Result
+    var p float64 = a.p
+    var minp float64 = a.tracker.cfg.min_loss
+    if stp_math_finite(p) == 0 || p < 0.0 || p >= 1.0 || stp_math_finite(minp) == 0 || minp < 0.0 || minp >= 1.0 { return out }
+    p = stp_math_fmax(p, minp)
+    if p == 0.0 || whole == 0 || whole > 0xffffffff { return out }
+    var horizon uint64 = a.base_horizon
+    if horizon == 0 { horizon = whole }
+    var eps float64 = stp_math_clamp(p / (1.0 + whole.(float64) / stp_math_max(horizon, 1).(float64)) / stp_math_max(codecs, 1).(float64), 0.000000000001, 0.5)
+    var zero float64 = stp_math_pow(1.0 - p, whole)
+    var one float64 = whole.(float64) * p * stp_math_pow(1.0 - p, stp_math_sub(whole, 1))
+    var multi float64 = stp_math_clamp(1.0 - zero - one, 0.0, 1.0)
+    var t stp_span_tail_Result = stp_span_tail(*a.span, whole, eps * 0.5, a.base_now_ns, a.tracker.cfg.window_ns, 1)
+    var risk float64 = 0.02 * multi
+    if known_multi != 0 || (t.v1 != 0 && t.v0 >= 2) { risk = 0.02 }
+    var rank uint64 = 0
+    for risk > eps * 0.5 && rank < 16 { risk *= 0.02; rank += 1 }
+    out.v0 = eps; out.v1 = p; out.v2 = rank; out.v3 = 1
+    return out
+}
+// Frozen shipped cost-smooth demand. v1 true = invalid/nonconvergent;
+// retained demand is never silently weakened on malformed arithmetic inputs.
+type stp_fec_budget_tail_for_codecs_Result struct { v0 uint64; v1 uint64 }
+func stp_fec_budget_tail_for_codecs(a *StpFecState, kg uint64, start uint64, d uint64, rs uint64, ug uint64, codecs uint64, uc uint64, whole uint64) stp_fec_budget_tail_for_codecs_Result {
+    var out stp_fec_budget_tail_for_codecs_Result
+    var fail uint64 = start
+    var known uint64 = stp_math_max(start, d)
+    if kg <= 0xffffffff && known <= 0xffffffff - kg { fail = known }
+    if kg == 0 {
+        if start == 0 && d == 0 { return out }
+        out.v0 = fail; out.v1 = 1
+        return out
+    }
+    var ct stp_fec_cost_target_Result = stp_fec_cost_target(a, whole, codecs, bu(d >= 2))
+    var eps float64 = ct.v0
+    var p float64 = ct.v1
+    var rank uint64 = ct.v2
+    if ct.v3 == 0 || kg > 0xffffffff { out.v0 = fail; out.v1 = 1; return out }
+    var limit uint64 = 0xffffffff - kg
+    if start > limit { out.v0 = fail; out.v1 = 1; return out }
+    var r uint64 = start
+    for i := 0.(uint64); i < 64 {
+        var e uint64 = stp_math_sub(r, rs)
+        if uc > U64Max - e { out.v0 = fail; out.v1 = 1; return out }
+        var n uint64 = uc + e
+        if n > 0xffffffff { out.v0 = fail; out.v1 = 1; return out }
+        var em stp_span_tail_Result = stp_span_tail(*a.span, n, eps * 0.5, a.base_now_ns, a.tracker.cfg.window_ns, 1)
+        var iid uint64 = 0
+        if p <= 0.9 { iid = stp_fec_iid_count_quantile(n, p, eps * 0.5) }
+        else if n <= 128 {
+            var lo uint64 = 0
+            var hi uint64 = n
+            for lo < hi {
+                var mid uint64 = (lo + hi) / 2
+                if 1.0 - stp_fec_binomial_tail(n, 1.0 - p, n - mid) <= eps * 0.5 { hi = mid } else { lo = mid + 1 }
+            }
+            iid = lo
+        } else {
+            var z float64 = stp_fec_z_for_eps(eps * 0.5)
+            iid = stp_math_min(stp_math_ceil(n.(float64) * p + z * stp_math_sqrt(n.(float64) * p * (1.0 - p)) + stp_math_fmax((z * z - 1.0) * (1.0 - 2.0 * p) / 6.0, 0.0)), n)
+        }
+        var selected uint64 = stp_math_min(stp_math_max(em.v0, iid), n)
+        if ug > U64Max - e { out.v0 = fail; out.v1 = 1; return out }
+        var speculative uint64 = stp_math_add(stp_math_min(ug + e, selected), rank)
+        if d > U64Max - speculative { out.v0 = fail; out.v1 = 1; return out }
+        var next uint64 = stp_math_max(r, d + speculative)
+        if next > limit { out.v0 = fail; out.v1 = 1; return out }
+        if next == r { out.v0 = r; out.v1 = 0; return out }
+        r = next
+        i += 1
+    }
+    out.v0 = fail; out.v1 = 1
+    return out
+}
+func stp_fec_base_parity_active(a *StpFecState) uint64 { return 0 }
+func stp_fec_budget_base_active(a *StpFecState) uint64 { return 1 }
+func stp_fec_cost_smooth_active(a *StpFecState) uint64 { return 1 }
+func stp_fec_repair_cap_percent(a *StpFecState) uint64 { return 0 }
+func stp_fec_target_selector(a *StpFecState) uint64 { return 2 }
+func stp_fec_unresolved_data_packets(a *StpFecState) uint64 { return stp_span_unresolved(*a.span) }
+func stp_fec_representative_ppm(a *StpFecState) uint64 {
+    return stp_math_min(stp_math_max(stp_fec_repair_blocks(a, 1000) * 1000, 1), 1000000)
+}
+func stp_fec_set_base_context(a *StpFecState, now uint64, rate uint64, timeout uint64, have_timeout uint64) void {
+    a.base_now_ns = stp_math_max(a.base_now_ns, now)
+    a.base_horizon = 0
+    if have_timeout != 0 { a.base_horizon = stp_math_mul_div(rate, timeout, 1000000000000000, 1) }
+}
+type stp_fec_base_horizon_Result struct { v0 uint64; v1 bool }
+func stp_fec_base_horizon(a *StpFecState) stp_fec_base_horizon_Result {
+    var r stp_fec_base_horizon_Result
+    r.v0 = a.base_horizon; r.v1 = a.base_horizon != 0
+    return r
+}

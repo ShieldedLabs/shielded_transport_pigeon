@@ -1,0 +1,207 @@
+// Pure Eight port of cache.lbc; BSD-3-Clause; see license.
+using #import _ "codec"
+type Stp_Wh_Cache_Key struct {
+queue uint64;
+unit uint64;
+id uint64;
+source uint64;
+data uint64;
+token uint64;
+offset uint64;
+len uint64;
+width uint64;
+}
+
+type Stp_Wh_Cache_Entry struct {
+key Stp_Wh_Cache_Key;
+recovery Stp_Wh_Recovery;
+stamp uint64;
+age uint64;
+start uint64;
+bytes uint64;
+}
+
+type Stp_Wh_Cache struct {
+workspace [*]uint8;
+bytes uint64;
+clock uint64;
+entries [8]Stp_Wh_Cache_Entry;
+}
+
+func stp_wh_cache_flush(c *Stp_Wh_Cache) void {
+for var i uint64 = 0; (i < 8) {
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* = 0;
+i += 1;
+}
+}
+
+func stp_wh_cache_init(c *Stp_Wh_Cache, workspace [*]uint8, bytes uint64) void {
+((*(c).*.workspace) .([*][*]uint8)).* = workspace;
+((*(c).*.bytes) .([*]uint64)).* = bytes;
+((*(c).*.clock) .([*]uint64)).* = 0;
+stp_wh_cache_flush(c);
+}
+
+func stp_wh_cache_tick(c *Stp_Wh_Cache) uint64 {
+if (((*(c).*.clock) .([*]uint64)).* == 0xffffffffffffffff) {
+stp_wh_cache_flush(c);
+((*(c).*.clock) .([*]uint64)).* = 0;
+}
+((*(c).*.clock) .([*]uint64)).* += 1;
+return ((*(c).*.clock) .([*]uint64)).*;
+}
+
+func stp_wh_cache_key_equal(a *Stp_Wh_Cache_Key, b *Stp_Wh_Cache_Key) bool {
+return (((((((((((*(a).*.queue) .([*]uint64)).* == ((*(b).*.queue) .([*]uint64)).*) && (((*(a).*.unit) .([*]uint64)).* == ((*(b).*.unit) .([*]uint64)).*)) && (((*(a).*.id) .([*]uint64)).* == ((*(b).*.id) .([*]uint64)).*)) && (((*(a).*.source) .([*]uint64)).* == ((*(b).*.source) .([*]uint64)).*)) && (((*(a).*.data) .([*]uint64)).* == ((*(b).*.data) .([*]uint64)).*)) && (((*(a).*.token) .([*]uint64)).* == ((*(b).*.token) .([*]uint64)).*)) && (((*(a).*.offset) .([*]uint64)).* == ((*(b).*.offset) .([*]uint64)).*)) && (((*(a).*.len) .([*]uint64)).* == ((*(b).*.len) .([*]uint64)).*)) && (((*(a).*.width) .([*]uint64)).* == ((*(b).*.width) .([*]uint64)).*));
+}
+
+func stp_wh_cache_find(c *Stp_Wh_Cache, key *Stp_Wh_Cache_Key, stamp uint64) uint64 {
+if (stamp == 0) {
+return 0;
+}
+for var i uint64 = 0; (i < 8) {
+if ((((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* == stamp) && stp_wh_cache_key_equal((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.key), key)) {
+var age uint64 = stp_wh_cache_tick(c);
+if (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* == 0) {
+return 0;
+}
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.age) .([*]uint64)).* = age;
+return (i + 1);
+}
+i += 1;
+}
+return 0;
+}
+
+func stp_wh_cache_floor(c *Stp_Wh_Cache) uint64 {
+var end uint64 = ((*(c).*.bytes) .([*]uint64)).*;
+for var i uint64 = 0; (i < 8) {
+if ((((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* != 0) && (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).* < end)) {
+end = ((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).*;
+}
+i += 1;
+}
+return end;
+}
+
+#local func wh_cache_evict(c *Stp_Wh_Cache) uint64 {
+var pick uint64 = 8;
+for var i uint64 = 0; (i < 8) {
+if ((((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* != 0) && ((pick == 8) || (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.age) .([*]uint64)).* < ((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + pick) .(*Stp_Wh_Cache_Entry)).*.age) .([*]uint64)).*))) {
+pick = i;
+}
+i += 1;
+}
+if (pick < 8) {
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + pick) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* = 0;
+}
+return pick;
+}
+
+func stp_wh_cache_save(c *Stp_Wh_Cache, key *Stp_Wh_Cache_Key, stamp uint64, codec *Stp_Wh_Codec) uint64 {
+var bytes uint64 = stp_wh_recovery_bytes(codec);
+if (((((((*(c).*.bytes) .([*]uint64)).* < 2097152) || (bytes == 0)) || (bytes > ((*(c).*.bytes) .([*]uint64)).*)) || (((*(codec).*.arena) .([*][*]uint8)).* != ((*(c).*.workspace) .([*][*]uint8)).*)) || (stamp == 0)) {
+return 0;
+}
+for var attempt uint64 = 0; (attempt < 9) {
+var slot uint64 = 8;
+for var i uint64 = 0; (i < 8) {
+if (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* == 0) {
+slot = i;
+break;
+}
+i += 1;
+}
+var end uint64 = ((*(c).*.bytes) .([*]uint64)).*;
+var start uint64 = 0;
+var fit uint64 = 0;
+for (end >= bytes) {
+start = ((end - bytes) & 0xfffffffffffffff8);
+if (start < ((*(codec).*.used) .([*]uint64)).*) {
+break;
+}
+var overlap uint64 = 0;
+for var i uint64 = 0; (i < 8) {
+if (((((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* != 0) && (start < (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).* + ((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.bytes) .([*]uint64)).*))) && (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).* < end)) {
+end = ((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).*;
+overlap = 1;
+break;
+}
+i += 1;
+}
+if (overlap == 0) {
+fit = 1;
+break;
+}
+}
+if ((fit != 0) && (slot < 8)) {
+var status uint64 = stp_wh_recovery_save(codec, (*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.recovery), (((*(c).*.workspace) .([*][*]uint8)).* + start), bytes);
+if (status != 0) {
+return 0;
+}
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.key)).* = (key).*;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).* = start;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.bytes) .([*]uint64)).* = bytes;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.age) .([*]uint64)).* = stamp;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* = stamp;
+return (slot + 1);
+}
+if (wh_cache_evict(c) == 8) {
+return 0;
+}
+attempt += 1;
+}
+return 0;
+}
+
+func stp_wh_cache_prepare(c *Stp_Wh_Cache, key *Stp_Wh_Cache_Key, stamp uint64, codec *Stp_Wh_Codec) uint64 {
+var bytes uint64 = stp_wh_recovery_bytes(codec);
+if (((((((*(c).*.bytes) .([*]uint64)).* < 2097152) || (bytes == 0)) || (bytes > ((*(c).*.bytes) .([*]uint64)).*)) || (((*(codec).*.arena) .([*][*]uint8)).* != ((*(c).*.workspace) .([*][*]uint8)).*)) || (stamp == 0)) {
+return 0;
+}
+for var attempt uint64 = 0; (attempt < 9) {
+var slot uint64 = 8;
+for var i uint64 = 0; (i < 8) {
+if (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* == 0) {
+slot = i;
+break;
+}
+i += 1;
+}
+var end uint64 = ((*(c).*.bytes) .([*]uint64)).*;
+var start uint64 = 0;
+var fit uint64 = 0;
+for (end >= bytes) {
+start = ((end - bytes) & 0xfffffffffffffff8);
+if (start < ((*(codec).*.used) .([*]uint64)).*) {
+break;
+}
+var overlap uint64 = 0;
+for var i uint64 = 0; (i < 8) {
+if (((((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* != 0) && (start < (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).* + ((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.bytes) .([*]uint64)).*))) && (((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).* < end)) {
+end = ((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + i) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).*;
+overlap = 1;
+break;
+}
+i += 1;
+}
+if (overlap == 0) {
+fit = 1;
+break;
+}
+}
+if ((fit != 0) && (slot < 8)) {
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.key)).* = (key).*;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.start) .([*]uint64)).* = start;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.bytes) .([*]uint64)).* = bytes;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.age) .([*]uint64)).* = stamp;
+((*(((((*(c).*.entries) .([*][8]Stp_Wh_Cache_Entry)).*).data + slot) .(*Stp_Wh_Cache_Entry)).*.stamp) .([*]uint64)).* = 0;
+return (slot + 1);
+}
+if (wh_cache_evict(c) == 8) {
+return 0;
+}
+attempt += 1;
+}
+return 0;
+}

@@ -1,0 +1,1057 @@
+// Public Eight STP API: `#import stp "stp_eight/stp"`. Mirrors the Brevis
+// facade cōdex/transport_stp/transport_stp.lbc (STPCtx, stp_try_listen, ...).
+// Everything outside this file is internal and may change.
+//
+//    var m = stp.stp_memory_init(1 << 30, 0)        // null: OS refused
+//    var c stp.Stp_Context_Config
+//    stp.stp_context_config_default(*c, 0)          // ZII; c.port 0 = OS picks
+//    var s = stp.stp_context_init(m, *c)            // null: cannot bind
+//    stp.stp_try_listen(s, *id)                     // any time; stp_stop_listen
+//    stp.stp_try_connect(s, *from, *remote)         // from need not listen
+//    for running {
+//        stp.stp_pump(s, stp.stp_now() + 10000000)  // or _ingest/_epoch/_wait
+//        for var e = stp.stp_next_event(s); e != null {
+//            // e.kind, e.handshake_hash, e.data (Received)
+//            stp.stp_free_event(e)
+//            e = stp.stp_next_event(s)
+//        }
+//    }
+//    var b = stp.stp_alloc(s, n)                    // or stp_try_alloc: null data
+//    stp.stp_send_message(s, hash.data, b)          // b may go to several peers
+//    stp.stp_free(s, b.data)                        // safe while still sending
+//    stp.stp_destroy(s); stp.stp_memory_cleanup(m)
+//
+// Two tiers over one context, both caller-driven, no hidden thread:
+//  - coarse: stp_context_init opens and owns a UDP socket (Windows, Linux,
+//    macOS; config.port 0 = the OS picks, stp_local_port tells which) and
+//    stp_pump / stp_pump_ingest / stp_pump_epoch / stp_pump_wait move it.
+//  - fine: stp_context_init_datagrams owns no socket; the caller hands in each
+//    received datagram (stp_datagram_pump_ingest), runs
+//    stp_datagram_pump_epoch, takes outgoing datagrams (stp_datagram_pump_drain,
+//    or zero-copy _peek/_pop) and sleeps until stp_datagram_pump_next_wakeup.
+//    Brevis's Serenum path has the same shape (stp_serenum_pump_*).
+// Everything else (listen, connect, buffers, send, events, destroy) is shared.
+// Contract violations and internal faults assert; refusals return false.
+#local #import (
+   "context"
+   "memory"
+   "pump/frame"
+   "crypto/x25519"
+   "wire"
+
+   ep     "endpoint"
+   rx     "rx_path"
+   ring   "pump/raw_ring"
+   wake   "platform/wait"
+   packet "platform/udp_packet"
+   sock   "platform/socket"
+   os     "platform/system"
+   text   "address_text"
+   pq3    "pq3"
+)
+
+const STP_MAGIC1_NOISE = wire.STP_MAGIC1_NOISE
+// pqIK3 (ML-KEM-768 + HQC-128 + X25519) identities: an initiator connects with
+// Stp_Endpoint_Identity{magic = STP_PQ3_MAGIC1, pq = *identity, public_key = identity.id}
+// to an address whose magic is STP_PQ3_MAGIC1 and whose key is the responder's id.
+const STP_PQ3_MAGIC1 = pq3.STP_PQ3_MAGIC1
+const STP_PQ3_SEED_LEN = pq3.STP_PQ3_SEED_LEN
+type Stp_Pq3_Identity pq3.Stp_Pq3_Identity
+// seed: 128 secret bytes (x25519 32 || ML-KEM d||z 64 || HQC 32).
+func stp_pq3_identity_from_seed(idn *Stp_Pq3_Identity, seed [*]uint8) void { pq3.stp_pq3_identity_from_seed(idn.(*pq3.Stp_Pq3_Identity), seed) }
+// Fills an endpoint identity that connects as idn (idn must outlive the context).
+func stp_pq3_endpoint_identity(out *Stp_Endpoint_Identity, idn *Stp_Pq3_Identity) void {
+   var p = idn.(*pq3.Stp_Pq3_Identity)
+   out.magic = STP_PQ3_MAGIC1
+   for i := 0.(uint64); i < 32 { out.secret[i] = 0; out.public_key[i] = p.id[i]; i += 1 }
+   out.pq = p
+}
+func stp_pq3_identity_wipe(idn *Stp_Pq3_Identity) void { pq3.stp_pq3_identity_wipe(idn.(*pq3.Stp_Pq3_Identity)) }
+const STP_MAX_MESSAGE_BYTES = wire.STP_MAX_MESSAGE_BYTES
+
+// Stp_Event.kind
+const (
+   STP_EVENT_CONNECTED      uint64 = 1
+   STP_EVENT_RECEIVED       uint64 = 2
+   STP_EVENT_DISCONNECTED   uint64 = 3
+   STP_EVENT_CONNECT_FAILED uint64 = 4
+)
+// Fine tier only (config.release_events): a sent buffer was released.
+const STP_EVENT_RELEASED uint64 = 5
+// Stp_Event.reason for STP_EVENT_CONNECT_FAILED
+const (
+   STP_CONNECT_TIMED_OUT         = ep.STP_CONNECT_TIMED_OUT
+   STP_CONNECT_ALREADY_CONNECTED = ep.STP_CONNECT_ALREADY_CONNECTED
+   STP_CONNECT_INVALID_ADDRESS   = ep.STP_CONNECT_INVALID_ADDRESS
+   STP_CONNECT_CANCELLED         = ep.STP_CONNECT_CANCELLED
+)
+
+type Stp_Memory memory.Stp_Memory
+type Stp_Endpoint_Address ep.Stp_Endpoint_Address
+type Stp_Endpoint_Identity ep.Stp_Endpoint_Identity
+type Stp_Endpoint_Key ep.Stp_Endpoint_Key
+type Stp_Transport_Config context.Stp_Context_Config
+
+// Zero-is-initialization: stp_context_config_default zeroes it and sets
+// max_message; every other zero member takes its default.
+type Stp_Context_Config struct {
+   max_message uint64    // largest message either way; 0 = 2 MiB
+   peers       uint64    // simultaneous associations; 0 = 4
+   ip          [16]uint8 // socket address, IPv6 or IPv4-mapped; zero = any (dual-stack)
+   port        uint64    // socket port; 0 = the OS picks one (stp_local_port)
+   // Fine tier. tuning.maximum != 0 means the caller filled every member
+   // (via stp_transport_config_default) and it is used as is, except peers.
+   tuning         Stp_Transport_Config
+   release_events bool                              // deliver STP_EVENT_RELEASED with the send token
+   clock          func() uint64                     // monotonic ns; null = stp_now
+   entropy        func(p0 [*]uint8, p1 uint64) bool // null = OS entropy
+   raw_ceiling    uint64                            // largest outgoing IPv6+UDP frame; 0 = 9264
+   pin_source     bool                              // outgoing datagrams carry the association's local address
+   pq_migration_interval_ns uint64                  // pqIK3 initiator self-migration period; 0 = 3600 s
+   pq_migration_timeout_ns  uint64                  // one self-migration attempt's deadline; 0 = 30 s
+}
+
+type Stp_Event struct {
+   kind           uint64
+   reason         uint64
+   address        Stp_Endpoint_Address  // the peer (Connected) or the connect target
+   handshake_hash [64]uint8             // the association the event belongs to
+   data           []uint8               // Received: message bytes, valid until stp_free_event
+   token          uint64                // Released: the send token; Received: 0
+   raw            ep.Stp_Endpoint_Event // fine tier: the full transport event
+}
+
+// A datagram crossing the caller-owned I/O boundary (fine tier).
+type Stp_Datagram struct {
+   ip              [16]uint8 // remote address (in: source, out: destination)
+   port            uint64
+   local_ip        [16]uint8 // in: local address it reached, zero = unknown; out: source to pin, zero = any
+   interface_index uint64
+   tclass          uint64    // IPv6 traffic class / IPv4 TOS byte: DSCP << 2 | ECN
+   congested       bool      // in: ECN CE seen
+   ecn_enabled     bool      // in: the path carries ECN
+   timestamp_ns    uint64    // in: receive time, 0 = now
+   data            []uint8
+}
+
+#local type Stp_Peer struct {
+   hash [64]uint8
+   key  Stp_Endpoint_Key
+   live bool
+}
+
+#local const (
+   RX_PACKET_BYTES uint64 = sock.MaxPacket.(uint64) + 1
+   TX_RING_BYTES   uint64 = 0x80000
+   PAGE            uint64 = 4096
+)
+
+// The event is the first member, so stp_free_event finds the context from it.
+type Stp_Ctx struct {
+   event             Stp_Event
+   held              bool
+   memory            *Stp_Memory
+   context           context.Stp_Context
+   endpoint          *ep.Stp_Endpoint
+   path              rx.Stp_Rx_Path
+   pump              frame.Stp_Frame_Pump
+   io                frame.Stp_Frame_IO
+   tx                ring.Stp_Raw_Ring
+   tx_write          uint64
+   tx_read           uint64
+   tx_data           [*]uint8
+   peers             [*]Stp_Peer
+   peer_capacity     uint64
+   // Associations refused because the peer table was full (hash in live
+   // slots, oldest overwritten): their later events are dropped, as the
+   // application never saw them connect. peers_refused counts refusals.
+   refused           [8]Stp_Peer
+   refused_next      uint64
+   peers_refused     uint64
+   release_events    bool
+   owns_socket       bool
+   socket            sock.Socket
+   packet            [*]uint8
+   local_port        uint64
+   send_blocked      bool
+   stopped           bool
+   last_send_dropped bool
+}
+
+// ---- memory ----
+
+#local func memory_back(data [*]uint8, bytes uint64) bool {
+   return os.stp_os_back(data, bytes)
+}
+
+#local func memory_drop(data [*]uint8, bytes uint64) bool {
+   return os.stp_os_drop(data, bytes)
+}
+
+#local func header_bytes() uint64 {
+   return (sizeof(Stp_Memory).(uint64) + PAGE - 1) & ~(PAGE - 1)
+}
+
+// Reserves `reserve` bytes of address space and commits at most `cap` of it
+// (0 = no cap) as STP needs it. Null if the OS refuses the reservation.
+func stp_memory_init(reserve uint64, cap uint64) *Stp_Memory {
+   var head = header_bytes()
+   reserve = (reserve + PAGE - 1) & ~(PAGE - 1)
+   if reserve <= head + PAGE {
+      return null
+   }
+
+   var base = os.stp_os_reserve(reserve)
+   if base == null {
+      return null
+   }
+
+   if !os.stp_os_back(base, head) {
+      os.stp_os_release(base, reserve)
+      return null
+   }
+
+   var m = base.(*Stp_Memory)
+   var limit = reserve - head
+   if cap != 0 && cap < limit {
+      limit = cap
+   }
+
+   if !memory.stp_memory_init(m, base + head, reserve - head, PAGE, limit, memory_back, memory_drop) {
+      os.stp_os_release(base, reserve)
+      return null
+   }
+
+   return m
+}
+
+// Fine tier: a memory over caller-owned storage with the full policy knobs.
+const stp_memory_init_policy = memory.stp_memory_init_policy
+
+// Returns the reservation of stp_memory_init to the OS. Every context made on
+// it must be destroyed first.
+func stp_memory_cleanup(m *Stp_Memory) void {
+   if m == null {
+      return
+   }
+
+   var head = header_bytes()
+   assert(m.base == m.(*uint8).([*]uint8) + head)
+   assert(os.stp_os_release(m.(*uint8).([*]uint8), head + m.bytes))
+}
+
+// ---- context ----
+
+func stp_now() uint64 {
+   return os.stp_os_now()
+}
+
+#local func clock() uint64 {
+   return os.stp_os_now()
+}
+
+#local func entropy(p0 [*]uint8, p1 uint64) bool {
+   return os.stp_os_entropy(p0, p1)
+}
+
+#local func acquire_tx(p0 [*]uint8) *ring.Stp_Raw_Ring {
+   return *p0.(*Stp_Ctx).tx
+}
+
+#local func release_tx(p0 [*]uint8, p1 *ring.Stp_Raw_Ring) void {
+}
+
+const stp_transport_config_default = context.stp_context_config_default
+const stp_x25519_public = x25519.stp_x25519_public
+
+func stp_context_config_default(c *Stp_Context_Config, max_message uint64) void {
+   wire.stp_zero[Stp_Context_Config](c)
+   c.max_message = max_message
+}
+
+#local func ctx_free(s *Stp_Ctx, stage uint64) void {
+   var m = s.memory
+   if stage >= 3 {
+      rx.stp_rx_path_destroy(*s.path)
+   }
+
+   if stage >= 2 {
+      ep.stp_endpoint_close(s.endpoint)
+      // The owner was never started: nothing can still be running on it.
+      s.endpoint.port.exited = 1
+      context.stp_context_destroy(*s.context)
+   }
+
+   if s.owns_socket {
+      sock.close(*s.socket)
+   }
+
+   if s.tx_data != null {
+      memory.stp_memory_free(m, s.tx_data)
+   }
+
+   if s.peers != null {
+      memory.stp_memory_free(m, s.peers.(*Stp_Peer).(*uint8).([*]uint8))
+   }
+
+   if s.packet != null {
+      memory.stp_memory_free(m, s.packet)
+   }
+
+   memory.stp_memory_free(m, s.(*uint8).([*]uint8))
+}
+
+#local func ctx_init(m *Stp_Memory, c *Stp_Context_Config, owns_socket bool, local_port uint64) *Stp_Ctx {
+   assert(m != null && c != null)
+   assert(c.max_message <= STP_MAX_MESSAGE_BYTES)
+   var s = memory.stp_memory_alloc(m, sizeof(Stp_Ctx).(uint64)).(*Stp_Ctx)
+   if s == null {
+      return null
+   }
+
+   wire.stp_zero[Stp_Ctx](s)
+   s.memory = m
+   s.release_events = c.release_events
+   s.owns_socket = owns_socket
+   if owns_socket {
+      var ip [*]uint8 = null
+      var set uint8 = 0
+      for i := 0; i < 16 {
+         set |= c.ip[i]
+         i += 1
+      }
+
+      if set != 0 {
+         ip = c.ip.data
+      }
+
+      if !sock.bind(*s.socket, ip, c.port) {
+         s.owns_socket = false
+         ctx_free(s, 0)
+         return null
+      }
+
+      local_port = s.socket.port
+   }
+
+   assert(local_port != 0 && local_port <= 65535)
+   s.local_port = local_port
+   var t Stp_Transport_Config
+   if c.tuning.maximum != 0 {
+      t = c.tuning
+   } else {
+      context.stp_context_config_default(*t)
+      if c.max_message != 0 {
+         t.maximum = c.max_message
+      }
+   }
+
+   if c.peers != 0 {
+      t.peers = c.peers
+   }
+
+   s.tx_data = memory.stp_memory_alloc(m, TX_RING_BYTES)
+   if owns_socket {
+      s.packet = memory.stp_memory_alloc(m, RX_PACKET_BYTES)
+   }
+
+   if s.tx_data == null || (owns_socket && s.packet == null) {
+      ctx_free(s, 0)
+      return null
+   }
+
+   if !context.stp_context_init(*s.context, m.(*uint8).([*]uint8), *t) {
+      ctx_free(s, 0)
+      return null
+   }
+
+   s.endpoint = s.context.endpoint.(*ep.Stp_Endpoint)
+   s.peer_capacity = s.endpoint.peers.count.(uint64) + 1
+   s.peers = memory.stp_memory_alloc(m, s.peer_capacity * sizeof(Stp_Peer).(uint64)).([*]Stp_Peer)
+   if s.peers == null {
+      ctx_free(s, 2)
+      return null
+   }
+
+   for var i uint64 = 0; i < s.peer_capacity {
+      wire.stp_zero[Stp_Peer](*s.peers[i])
+      i += 1
+   }
+
+   // 256 authenticated RX records: with 16, a burst of 200 visitors filled the FIFO while
+   // the pump ran handshakes, ingest stopped reading and the kernel socket buffer dropped
+   // their page requests (Udp6RcvbufErrors ~1700; pages waited for the app's 3 s retry).
+   if !rx.stp_rx_path_init(*s.path, s.context.endpoint, m.(*uint8).([*]uint8), 256, 8, local_port) {
+      ctx_free(s, 2)
+      return null
+   }
+
+   assert(ring.stp_raw_ring_init(*s.tx, s.tx_data, TX_RING_BYTES, *s.tx_write, *s.tx_read))
+   s.io.context = s.(*uint8).([*]uint8)
+   s.io.clock = c.clock
+   if s.io.clock == null {
+      s.io.clock = clock
+   }
+
+   s.io.entropy = c.entropy
+   if s.io.entropy == null {
+      s.io.entropy = entropy
+   }
+
+   s.io.acquire_tx = acquire_tx
+   s.io.release_tx = release_tx
+   s.io.local_port = local_port
+   s.io.raw_ceiling = c.raw_ceiling
+   if s.io.raw_ceiling == 0 {
+      s.io.raw_ceiling = 9264
+   }
+
+   if c.pin_source {
+      s.io.pin_source = 1
+   }
+   s.endpoint.pq_migration_interval_ns = c.pq_migration_interval_ns
+   s.endpoint.pq_migration_timeout_ns = c.pq_migration_timeout_ns
+
+   for i := 0; i < 16 {
+      s.io.local_ip[i] = c.ip[i]
+      i += 1
+   }
+
+   if !frame.stp_frame_pump_init(*s.pump, s.context.endpoint, (*s.path).(*uint8).([*]uint8), *s.io) {
+      ctx_free(s, 3)
+      return null
+   }
+
+   return s
+}
+
+// Opens the context and its UDP socket. Null when the socket cannot be bound
+// (address unavailable, port in use) or the memory cannot hold the context.
+func stp_context_init(m *Stp_Memory, c *Stp_Context_Config) *Stp_Ctx {
+   return ctx_init(m, c, true, 0)
+}
+
+// Fine tier: a context with no socket; local_port is the UDP port the caller's
+// socket is bound to (it is part of the handshake).
+func stp_context_init_datagrams(m *Stp_Memory, c *Stp_Context_Config, local_port uint64) *Stp_Ctx {
+   return ctx_init(m, c, false, local_port)
+}
+
+// The UDP port the context is bound to (the OS's pick when config.port was 0).
+func stp_local_port(s *Stp_Ctx) uint64 {
+   return s.local_port
+}
+
+// Fine tier: the transport endpoint, for statistics and knobs the facade does
+// not wrap (internal layout; may change).
+func stp_endpoint(s *Stp_Ctx) *ep.Stp_Endpoint {
+   return s.endpoint
+}
+
+// Relaxed native counters (Rust lockfree Stats); callable from the application
+// thread.
+type Stp_Endpoint_Stats ep.Stp_Endpoint_Stats
+func stp_stats(s *Stp_Ctx, out *Stp_Endpoint_Stats) void {
+   ep.stp_endpoint_stats(s.endpoint, out.(*ep.Stp_Endpoint_Stats))
+}
+
+// Fine tier: stops the transport at once and closes the socket; idempotent.
+// Pending sends are dropped. Events, leases and buffers stay usable.
+func stp_stop(s *Stp_Ctx) void {
+   if s.stopped {
+      return
+   }
+
+   s.stopped = true
+   ep.stp_endpoint_close(s.endpoint)
+   assert(frame.stp_frame_pump_close(*s.pump))
+   if s.owns_socket {
+      sock.close(*s.socket)
+   }
+}
+
+// Fine tier: true once stopped and nothing is left that stp_destroy would
+// pull from under the caller: no queued events, no held event or lease, and
+// no message buffer of the memory still allocated (by any context on it).
+func stp_can_destroy(s *Stp_Ctx) bool {
+   return s.stopped && !s.held && ep.stp_endpoint_can_destroy(s.endpoint) && s.memory.app_buffers == 0
+}
+
+// Stops the context, closes its socket and frees what it holds. The caller's
+// message buffers stay valid until stp_free or stp_memory_cleanup.
+func stp_destroy(s *Stp_Ctx) void {
+   assert(s != null && !s.held)
+   stp_stop(s)
+   assert(ep.stp_endpoint_can_destroy(s.endpoint))
+   assert(rx.stp_rx_path_destroy(*s.path))
+   assert(context.stp_context_destroy(*s.context))
+   s.owns_socket = false
+   ctx_free(s, 0)
+}
+
+// ---- identities ----
+
+// Starts answering hellos for id: magic STP_MAGIC1_NOISE (Noise IK) or
+// STP_PQ3_MAGIC1 with pq set (pqIK3 KeyFetch and ClientHello). There is no
+// plaintext profile. False when the table is full or the key
+// already listens.
+func stp_try_listen(s *Stp_Ctx, id *Stp_Endpoint_Identity) bool {
+   assert(id != null && (id.magic == STP_MAGIC1_NOISE || (id.magic == STP_PQ3_MAGIC1 && id.pq != null)))
+   return ep.stp_endpoint_try_listen(s.endpoint, id)
+}
+
+// Stops answering hellos for id; live associations on it keep running.
+func stp_stop_listen(s *Stp_Ctx, id *Stp_Endpoint_Identity) void {
+   assert(id != null)
+   ep.stp_endpoint_stop_listen(s.endpoint, id.public_key.data)
+}
+
+// Starts connecting from identity `from` (need not listen) to `remote`.
+// Only listening identities answer hellos, so a simultaneous connect toward a
+// non-listening `from` resolves only when the listening side holds the larger
+// key (the tie-break makes the larger key the responder; otherwise both attempts
+// fail at the connect timeout). Peer-to-peer applications where both sides may
+// dial should connect from an identity they are listening with.
+func stp_try_connect(s *Stp_Ctx, from *Stp_Endpoint_Identity, remote *Stp_Endpoint_Address) bool {
+   assert(from != null && remote != null)
+   return ep.stp_endpoint_try_connect(s.endpoint, from, remote)
+}
+
+// Fine tier: closes the association named by handshake_hash (the hash of its
+// Connected / Received event). False: no such live association, or the control
+// ring is full. A hash that is no longer the peer's current association (it was
+// replaced or restarted) changes nothing.
+func stp_try_disconnect(s *Stp_Ctx, handshake_hash [*]uint8) bool {
+   var p = peer_find(s, handshake_hash)
+   if p == null {
+      return false
+   }
+
+   return ep.stp_endpoint_try_disconnect(s.endpoint, *p.key, handshake_hash)
+}
+
+// Fine tier: per-association disconnect by key. A nonzero handshake_hash closes
+// exactly that association while it is still `peer`'s current one; null or all
+// zero cancels only a connect attempt (initial or restart) that has not
+// published Connected yet. True only means the command was admitted.
+func stp_try_disconnect_peer(s *Stp_Ctx, peer *Stp_Endpoint_Key, handshake_hash [*]uint8) bool {
+   return ep.stp_endpoint_try_disconnect(s.endpoint, peer, handshake_hash)
+}
+
+// Fine tier: the handshake hash of the live association with `peer`, or null.
+func stp_association_hash(s *Stp_Ctx, peer *Stp_Endpoint_Key) [*]uint8 {
+   var p = peer_by_key(s, peer)
+   if p == null {
+      return null
+   }
+
+   return p.hash.data
+}
+
+// ---- buffers and sending ----
+// A message buffer is app-owned from stp_alloc until stp_free; sending it
+// lends it to the transport, which may still read it after stp_free. Never
+// write a buffer that has been sent.
+
+// The buffer, or a null slice when memory is short or bytes is 0 or above
+// STP_MAX_MESSAGE_BYTES (a size taken from remote input fails, not traps).
+// stp_alloc asserts instead: an application that must not run out uses it.
+func stp_try_alloc(s *Stp_Ctx, bytes uint64) []uint8 {
+   var out []uint8
+   if bytes == 0 || bytes > STP_MAX_MESSAGE_BYTES {
+      return out
+   }
+
+   var data = memory.stp_memory_alloc(s.memory, bytes)
+   if data == null {
+      return out
+   }
+
+   var e = memory.stp_memory_find(s.memory, data)
+   assert(e != null)
+   e.state = 1
+   e.app = 1
+   s.memory.app_buffers += 1
+   return data[0 : bytes]
+}
+
+func stp_alloc(s *Stp_Ctx, bytes uint64) []uint8 {
+   var out = stp_try_alloc(s, bytes)
+   assert(out.data != null)
+   return out
+}
+
+func stp_free(s *Stp_Ctx, data [*]uint8) void {
+   var e = memory.stp_memory_find(s.memory, data)
+   assert(e != null && (e.state == 1 || e.state == 2))
+   if e.sends != 0 {
+      e.state = 4
+      return
+   }
+
+   assert(memory.stp_memory_free(s.memory, data))
+}
+
+// Fine tier: send on queue with dscp and a token returned by STP_EVENT_RELEASED.
+// bytes must start at an stp_alloc buffer. False: unknown association, or its
+// queue is full.
+func stp_send_message_queued(s *Stp_Ctx, handshake_hash [*]uint8, bytes []uint8, queue uint64, dscp uint64, token uint64) bool {
+   var e = memory.stp_memory_find(s.memory, bytes.data)
+   assert(e != null &&
+          (e.state == 1 || e.state == 2) &&
+          bytes.count.(uint64) != 0 &&
+          bytes.count.(uint64) <= e.backed)
+   var p = peer_find(s, handshake_hash)
+   if p == null {
+      return false
+   }
+
+   var send ep.Stp_Endpoint_Send
+   wire.stp_zero[ep.Stp_Endpoint_Send](*send)
+   send.peer = p.key
+   send.handshake_hash = p.hash.data
+   send.queue = queue
+   send.dscp = dscp
+   send.token = token
+   send.data = bytes.data
+   send.len = bytes.count.(uint64)
+   if !ep.stp_endpoint_try_send(s.endpoint, *send) {
+      return false
+   }
+
+   // Dropped with the drop ring full: released at once, never referenced, and
+   // no STP_EVENT_RELEASED follows (stp_last_send_dropped).
+   s.last_send_dropped = send.drop != 0
+   if send.drop == 0 {
+      e.sends += 1
+      e.state = 2
+   }
+
+   return true
+}
+
+// Fine tier: the last accepted send was dropped at once (no release event).
+func stp_last_send_dropped(s *Stp_Ctx) bool {
+   return s.last_send_dropped
+}
+
+func stp_send_message(s *Stp_Ctx, handshake_hash [*]uint8, bytes []uint8) bool {
+   return stp_send_message_queued(s, handshake_hash, bytes, 0, 0, 0)
+}
+
+// ---- events ----
+
+#local func peer_find(s *Stp_Ctx, hash [*]uint8) *Stp_Peer {
+   for var i uint64 = 0; i < s.peer_capacity {
+      var p = *s.peers[i]
+      if p.live && wire.stp_equal(p.hash.data, hash, 64) {
+         return p
+      }
+
+      i += 1
+   }
+
+   return null
+}
+
+#local func peer_by_key(s *Stp_Ctx, key *Stp_Endpoint_Key) *Stp_Peer {
+   for var i uint64 = 0; i < s.peer_capacity {
+      var p = *s.peers[i]
+      if p.live && ep.stp_endpoint_key_equal(*p.key, key) {
+         return p
+      }
+
+      i += 1
+   }
+
+   return null
+}
+
+#local func released(s *Stp_Ctx, data [*]uint8) void {
+   var e = memory.stp_memory_find(s.memory, data)
+   if e == null || e.sends == 0 {
+      return
+   }
+
+   // try_recv already moved a state-2 extent back to 1; the count decides.
+   e.sends -= 1
+   if e.state == 4 {
+      if e.sends == 0 {
+         assert(memory.stp_memory_free(s.memory, data))
+      }
+
+      return
+   }
+
+   if e.sends != 0 {
+      e.state = 2
+   } else {
+      e.state = 1
+   }
+}
+
+// Disconnects an association the full peer table cannot hold and remembers it,
+// so its Received and Disconnected events are dropped too.
+#local func refuse_peer(s *Stp_Ctx, raw *ep.Stp_Endpoint_Event) void {
+   ep.stp_endpoint_try_disconnect(s.endpoint, *raw.peer, raw.handshake_hash.data)
+   var r = *s.refused[s.refused_next % s.refused.count.(uint64)]
+   r.live = true
+   r.key = raw.peer
+   wire.stp_copy(r.hash.data, raw.handshake_hash.data, 64)
+   s.refused_next += 1
+   s.peers_refused += 1
+}
+
+#local func was_refused(s *Stp_Ctx, hash [*]uint8) bool {
+   for var i uint64 = 0; i < s.refused.count.(uint64) {
+      if s.refused[i].live && wire.stp_equal(s.refused[i].hash.data, hash, 64) {
+         return true
+      }
+
+      i += 1
+   }
+
+   return false
+}
+
+// The next event, or null. Free it with stp_free_event before the next call.
+func stp_next_event(s *Stp_Ctx) *Stp_Event {
+   assert(!s.held)
+   var v = *s.event
+   for ep.stp_endpoint_try_recv(s.endpoint, *v.raw) {
+      var raw = *v.raw
+      v.kind = raw.kind
+      v.reason = raw.reason
+      v.address = raw.address
+      v.token = 0
+      var empty []uint8
+      v.data = empty
+      wire.stp_fill(v.handshake_hash.data, 64, 0)
+      if raw.kind == STP_EVENT_RELEASED {
+         released(s, raw.data)
+         if !s.release_events {
+            continue
+         }
+
+         v.token = raw.token
+      } else {
+         var p = peer_by_key(s, *raw.peer)
+         if raw.kind == STP_EVENT_CONNECTED {
+            if p == null {
+               for var i uint64 = 0; i < s.peer_capacity {
+                  if !s.peers[i].live {
+                     p = *s.peers[i]
+                     break
+                  }
+
+                  i += 1
+               }
+            }
+
+            if p == null {
+               // The table is full (only an entry that outlived its association
+               // can fill it: it has one slot more than the endpoint admits live
+               // peers). Refuse this association instead of trapping: a server
+               // must not die from what a remote peer does.
+               refuse_peer(s, raw)
+               continue
+            }
+
+            p.live = true
+            p.key = raw.peer
+            wire.stp_copy(p.hash.data, raw.handshake_hash.data, 64)
+         }
+
+         if p == null && raw.kind != STP_EVENT_CONNECT_FAILED && was_refused(s, raw.handshake_hash.data) {
+            if raw.kind == STP_EVENT_RECEIVED {
+               ep.stp_endpoint_release(s.endpoint, raw)
+            }
+
+            continue
+         }
+
+         // Connected, Received and Disconnected name their association (the
+         // one that ended, for Disconnected); ConnectFailed names none.
+         wire.stp_copy(v.handshake_hash.data, raw.handshake_hash.data, 64)
+         if raw.kind == STP_EVENT_RECEIVED {
+            v.data = raw.data[0 : raw.len]
+         }
+
+         // Only the end of the association the peer entry holds retires it: a
+         // Disconnected of a replaced association leaves its successor live.
+         if raw.kind == STP_EVENT_DISCONNECTED && p != null && wire.stp_equal(p.hash.data, raw.handshake_hash.data, 64) {
+            p.live = false
+         }
+      }
+
+      s.held = true
+      return v
+   }
+
+   return null
+}
+
+func stp_free_event(v *Stp_Event) void {
+   var s = v.(*Stp_Ctx)
+   assert(s.held)
+   if v.raw.kind == STP_EVENT_RECEIVED {
+      assert(ep.stp_endpoint_release(s.endpoint, *v.raw))
+   }
+
+   s.held = false
+}
+
+// ---- driving: fine tier (caller-owned datagrams) ----
+
+// True when stp_datagram_pump_ingest can take another datagram before stp_datagram_pump_epoch.
+func stp_datagram_pump_can_ingest(s *Stp_Ctx) bool {
+   return s.path.count < s.path.capacity
+}
+
+// Hands one received UDP payload to the transport (copied). False: dropped
+// (malformed, not STP, or the ingest queue is full).
+func stp_datagram_pump_ingest(s *Stp_Ctx, d *Stp_Datagram) bool {
+   var p packet.Stp_Udp_Packet
+   wire.stp_zero[packet.Stp_Udp_Packet](*p)
+   p.data = d.data.data
+   p.capacity = d.data.count.(uint64)
+   p.length = d.data.count.(uint64)
+   for i := 0; i < 16 {
+      p.ip[i] = d.ip[i]
+      p.local_ip[i] = d.local_ip[i]
+      i += 1
+   }
+
+   var set uint8 = 0
+   for i := 0; i < 16 {
+      set |= p.local_ip[i]
+      i += 1
+   }
+
+   if set == 0 {
+      for i := 0; i < 16 {
+         p.local_ip[i] = s.io.local_ip[i]
+         i += 1
+      }
+   }
+
+   p.port = d.port
+   p.interface_index = d.interface_index
+   p.dscp = d.tclass >> 2
+   p.congested = d.congested
+   p.ecn_enabled = d.ecn_enabled
+   p.timestamp_ns = d.timestamp_ns
+   if p.timestamp_ns == 0 {
+      p.timestamp_ns = s.io.clock()
+   }
+
+   return rx.stp_rx_path_ingest(*s.path, *p)
+}
+
+// Runs the transport for at most max_work steps or until `until`; returns the
+// work done. Outgoing datagrams then wait in stp_datagram_pump_peek.
+func stp_datagram_pump_epoch(s *Stp_Ctx, until uint64, max_work uint64) uint64 {
+   var work = frame.stp_frame_pump_epoch(*s.pump, until, max_work)
+   assert(s.pump.error >= 0)
+   return work
+}
+
+// The next outgoing datagram, without removing it; false when none. d.data
+// points into the transport until stp_datagram_pump_pop.
+func stp_datagram_pump_peek(s *Stp_Ctx, d *Stp_Datagram) bool {
+   var r ring.Stp_Raw_Record
+   var got = ring.stp_raw_ring_peek(*s.tx, *r)
+   assert(got >= 0)
+   if got == 0 {
+      return false
+   }
+
+   // Record: an IPv6 + UDP frame; header fields at fixed offsets.
+   assert(r.len > 48)
+   var f = r.data
+   wire.stp_zero[Stp_Datagram](d)
+   for i := 0; i < 16 {
+      d.local_ip[i] = f[8 + i]
+      d.ip[i] = f[24 + i]
+      i += 1
+   }
+
+   d.port = (f[42].(uint64) << 8) | f[43].(uint64)
+   d.tclass = ((f[0].(uint64) & 15) << 4) | (f[1].(uint64) >> 4)
+   d.data = f[48 : r.len]
+   return true
+}
+
+func stp_datagram_pump_pop(s *Stp_Ctx) void {
+   var r ring.Stp_Raw_Record
+   assert(ring.stp_raw_ring_peek(*s.tx, *r) == 1)
+   ring.stp_raw_ring_commit(*s.tx, *r)
+}
+
+// The next outgoing datagram copied into buffer and removed: its length, or 0
+// when none waits. d receives the destination and metadata (d.data = the copy).
+// buffer must hold the largest datagram: config raw_ceiling - 48 (default 9216).
+func stp_datagram_pump_drain(s *Stp_Ctx, d *Stp_Datagram, buffer []uint8) uint64 {
+   if !stp_datagram_pump_peek(s, d) {
+      return 0
+   }
+
+   var n = d.data.count.(uint64)
+   assert(n <= buffer.count.(uint64))
+   wire.stp_copy(buffer.data, d.data.data, n)
+   d.data = buffer[0 : n]
+   stp_datagram_pump_pop(s)
+   return n
+}
+
+// Absolute stp_now() time of the next timer the transport needs served.
+func stp_datagram_pump_next_wakeup(s *Stp_Ctx) uint64 {
+   return frame.stp_frame_pump_next_wakeup(*s.pump)
+}
+
+// Fine tier: like stp_datagram_pump_next_wakeup, but for a caller that also waits for its
+// socket to become writable while stp_datagram_pump_peek still has output.
+func stp_datagram_pump_poll_wakeup(s *Stp_Ctx) uint64 {
+   return frame.stp_frame_pump_poll_wakeup(*s.pump)
+}
+
+// Fine tier: true while outgoing datagrams wait.
+func stp_has_datagrams(s *Stp_Ctx) bool {
+   return s.tx_write != s.tx_read
+}
+
+// Fine tier: drops every outgoing datagram not yet taken.
+func stp_discard_datagrams(s *Stp_Ctx) void {
+   s.tx_read = s.tx_write
+}
+
+// Fine tier: the local source address the transport puts in outgoing
+// datagrams when no association pins one (zero = the OS chooses).
+func stp_set_source_ip(s *Stp_Ctx, ip [*]uint8) void {
+   for i := 0; i < 16 {
+      s.io.local_ip[i] = ip[i]
+      i += 1
+   }
+}
+
+func stp_source_ip(s *Stp_Ctx) [*]uint8 {
+   return s.io.local_ip.data
+}
+
+// Fine tier: the host's source addresses (null = family unavailable) changed;
+// the first call latches a baseline. On a change every association restarts
+// on the same socket and identity and stale output is discarded. False: no change.
+func stp_observe_sources(s *Stp_Ctx, v4 [*]uint8, v6 [*]uint8) bool {
+   if !frame.stp_frame_pump_observe_sources(*s.pump, v4, v6) {
+      return false
+   }
+
+   stp_discard_datagrams(s)
+   return true
+}
+
+// Fine tier: after the caller failed broken pinned paths on stp_endpoint(s)
+// (endpoint_owner stp_endpoint_network_fail_peer), restart them now.
+func stp_paths_failed(s *Stp_Ctx, now uint64) void {
+   frame.stp_frame_pump_peers_failed(*s.pump, now)
+   stp_discard_datagrams(s)
+}
+
+// ---- driving: coarse tier (owned socket) ----
+
+// Reads up to `packets` datagrams from the socket into the transport; returns
+// how many it took. Stops early at `until` or when the ingest queue is full.
+func stp_pump_ingest(s *Stp_Ctx, packets uint64, until uint64) uint64 {
+   assert(s.owns_socket)
+   var taken uint64 = 0
+   var d Stp_Datagram
+   wire.stp_zero[Stp_Datagram](*d)
+   for taken < packets && stp_datagram_pump_can_ingest(s) {
+      var n = sock.recv(*s.socket, s.packet[0 : RX_PACKET_BYTES], *d.ip, *d.port)
+      if n == sock.Truncated {
+         continue
+      }
+
+      if n < 0 {
+         break
+      }
+
+      // One clock read per datagram serves as its receive timestamp and the
+      // `until` check (a read can cost over a microsecond without a vDSO clock).
+      d.data = s.packet[0 : n.(uint64)]
+      d.timestamp_ns = s.io.clock()
+      stp_datagram_pump_ingest(s, *d)
+      taken += 1
+      if d.timestamp_ns >= until {
+         break
+      }
+   }
+
+   return taken
+}
+
+#local func flush(s *Stp_Ctx) uint64 {
+   var sent uint64 = 0
+   var d Stp_Datagram
+   s.send_blocked = false
+   for stp_datagram_pump_peek(s, *d) {
+      var n = sock.send(*s.socket, d.ip.data, d.port, d.data)
+      if n == sock.Again {
+         s.send_blocked = true
+         break
+      }
+
+      // Other failures drop the datagram, as a lossy network would.
+      stp_datagram_pump_pop(s)
+      sent += 1
+   }
+
+   return sent
+}
+
+// One transport epoch, then writes its datagrams to the socket. Returns the
+// work done plus datagrams sent.
+func stp_pump_epoch(s *Stp_Ctx, until uint64, max_work uint64) uint64 {
+   assert(s.owns_socket)
+   var work = flush(s)
+   work += stp_datagram_pump_epoch(s, until, max_work)
+   return work + flush(s)
+}
+
+// Sleeps until a datagram arrives, the next transport timer, an app call
+// that needs the pump, or `until`, whichever is first.
+func stp_pump_wait(s *Stp_Ctx, until uint64) void {
+   assert(s.owns_socket)
+   var now = s.io.clock()
+   var wake_at = stp_datagram_pump_next_wakeup(s)
+   if s.send_blocked && wake_at > now + 1000000 {
+      wake_at = now + 1000000
+   }
+
+   if until < wake_at {
+      wake_at = until
+   }
+
+   if wake_at <= now {
+      return
+   }
+
+   wake.stp_network_wake_wait(*s.endpoint.port.wake, s.socket.handle.(sint64), wake_at - now)
+}
+
+// Coarse driver: ingest, one epoch, and sleep when there was nothing to do.
+// Call in a loop; returns the work done (0 means it slept).
+func stp_pump(s *Stp_Ctx, until uint64) uint64 {
+   var work = stp_pump_ingest(s, 64, until)
+   work += stp_pump_epoch(s, until, 256)
+   if work == 0 {
+      stp_pump_wait(s, until)
+   }
+
+   return work
+}
+
+// ---- address text ----
+
+const stp_parse_endpoint_address = text.stp_parse_endpoint_address
+const stp_format_endpoint_address = text.stp_format_endpoint_address

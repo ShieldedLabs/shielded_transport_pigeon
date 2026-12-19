@@ -1,0 +1,48 @@
+// Ordered SPSC ring, port of pump/ring.rs at fc4d161c (MIT).
+// Exactly one producer and one consumer; calls on either side may not overlap.
+// Caller owns storage and record destruction. Successful push copies a record
+// (ownership transfer); failed push does not touch it. Peek borrow ends at pop.
+using #import _ "../platform/atomic"
+using #import _ "../platform/ring_native"
+
+type Stp_Ring struct {
+   head uint64
+   head_padding [7]uint64
+   tail uint64
+   tail_padding [7]uint64
+   storage [*]uint8
+   capacity uint64
+   stride uint64
+}
+#local func ring_bytes(r *Stp_Ring) [*]uint8 { return r.(rawptr).([*]uint8) }
+
+func stp_ring_init(r *Stp_Ring, storage [*]uint8, capacity uint64, stride uint64) bool {
+   if capacity == 0 || capacity > 65536 || (capacity & (capacity - 1)) != 0 || stride == 0 || storage == null { return false }
+   r.head = 0; r.tail = 0; r.storage = storage; r.capacity = capacity; r.stride = stride
+   return true
+}
+func stp_ring_has_space(r *Stp_Ring) bool { return stp_atomic_load(*r.tail) - stp_atomic_load(*r.head) < r.capacity }
+func stp_ring_has_value(r *Stp_Ring) bool { return stp_atomic_load(*r.tail) != stp_atomic_load(*r.head) }
+func stp_ring_push(r *Stp_Ring, record [*]uint8) bool { return stp_ring_native_push(ring_bytes(r), record) }
+func stp_ring_peek(r *Stp_Ring) [*]uint8 {
+   var head = stp_atomic_load(*r.head)
+   if head == stp_atomic_load(*r.tail) { return null }
+   return r.storage + (head & (r.capacity - 1)) * r.stride
+}
+// The consumer can copy the peeked record itself and then commit without a copy.
+func stp_ring_commit(r *Stp_Ring) bool {
+   var head = stp_atomic_load(*r.head)
+   if head == stp_atomic_load(*r.tail) { return false }
+   stp_atomic_store(*r.head, head + 1)
+   return true
+}
+func stp_ring_pop(r *Stp_Ring, record [*]uint8) bool { return stp_ring_native_pop(ring_bytes(r), record) }
+// Consumer only: published records not yet popped, and a borrow of the i-th of
+// them (0 = head). The producer never rewrites a published record, so the
+// consumer may update one in place before it pops it.
+func stp_ring_count(r *Stp_Ring) uint64 { return stp_atomic_load(*r.tail) - stp_atomic_load(*r.head) }
+func stp_ring_at(r *Stp_Ring, i uint64) [*]uint8 {
+   var head = stp_atomic_load(*r.head)
+   if i >= stp_atomic_load(*r.tail) - head { return null }
+   return r.storage + ((head + i) & (r.capacity - 1)) * r.stride
+}

@@ -1,0 +1,82 @@
+// STP minimum TU 175, stage 2: the sender starts at, falls back to and probes
+// with the 175-byte minimum TU and plans FEC widths and units down to 116/117.
+// Every sender value derives from STP_MIN_TU_BYTES (wire.8). The sender codec
+// pool is 16 MiB (context.8) because a 2 MiB unit at width 116..132 does not fit
+// the old 8 MiB pool.
+//   8.exe stp_eight/tests/min_tu_175_stage2.8 -out build/tests/min_tu_175_stage2 -run
+using #import _ "../stp/wire"
+using #import _ "../stp/fec/recovery"
+using #import _ "../stp/fec/target"
+using #import _ "../stp/connection_cc"
+using #import _ "../stp/send/framing"
+using #import _ "../stp/context"
+using #import _ "../stp/wirehair/codec"
+#import fmt "format"
+
+#local var arena [2097152]uint64
+#local var data [2097152]uint8
+#local var cc Stp_Connection_CC
+#local var rec StpRecovery
+
+// Encode a 2 MiB unit at `width` in a pool of `bytes`: feed, then a source and
+// a repair symbol. Returns the peak pool use, or 0 when the pool is too small.
+#local func encode_2mib(width uint64, bytes uint64) uint64 {
+    var e Stp_Wh_Codec
+    if stp_wh_create(*e, 1, STP_MAX_UNIT_BYTES, width, arena.data.([*]uint8), bytes) != STP_WH_SUCCESS { return 0 }
+    if stp_wh_encoder_feed(*e, data.data, STP_MAX_UNIT_BYTES) != STP_WH_SUCCESS { return 0 }
+    var symbol [65535]uint8
+    var written uint64
+    var k = (STP_MAX_UNIT_BYTES + width - 1) / width
+    assert(stp_wh_encode(*e, 0, symbol.data, width, *written) == STP_WH_SUCCESS && written == width)
+    assert(stp_wh_encode(*e, k + 5, symbol.data, width, *written) == STP_WH_SUCCESS && written == width)
+    return e.peak_used
+}
+
+func main() void {
+    // One constant: the minimum TU is the encrypted ACK datagram + 1.
+    assert(STP_MIN_TU_BYTES == STP_ACK_DATAGRAM_BYTES + 1 && STP_MIN_TU_BYTES == 175)
+    assert(STP_MIN_DATA_BYTES == 153 && STP_MIN_SYMBOL_BYTES == 116 && STP_MIN_UNIT_BYTES == 117)
+    assert(STP_MAX_SOURCE_BLOCKS == 18079)
+    // Recovery floor and small probe.
+    assert(STP_RECOVERY_SMALL == STP_MIN_TU_BYTES)
+    // Tail-plan K bound: K_up(1 GiB) at 116/117.
+    assert(STP_TARGET_MAX_TAIL_K == 18354560)
+    // Planner exposure k0 / kmax seeds: 2 * 117 and 116 * 256 (were 892 and 113920).
+    assert(2 * STP_MIN_UNIT_BYTES == 234 && STP_MIN_SYMBOL_BYTES * 256 == 29696)
+
+    // A new connection starts at the minimum TU; the first probe is the minimum TU.
+    stp_connection_cc_init(*cc, 1000)
+    assert(cc.current_tu == 175)
+    stp_recovery_init(*rec, 1000, 1)
+    assert(stp_recovery_probe_size(*rec, 1200) == 175)
+    // A ceiling at the floor leaves no startup trial; one above it does.
+    stp_recovery_set_ceiling(*rec, 175)
+    assert(stp_recovery_startup_state(*rec) == 3)
+    stp_recovery_init(*rec, 1000, 1)
+    stp_recovery_set_ceiling(*rec, 176)
+    assert(stp_recovery_startup_state(*rec) == 0)
+
+    // Framing at TU 175: units split down to 117-byte extents, not 446.
+    assert(stp_send_unit_len(234, 1) == 117)
+    assert(stp_send_unit_len(233, 1) == 233)
+    assert(stp_send_unit_len(446, 1) == 149)
+    assert(stp_send_unit_len(3300, 117) == 118)
+
+    // Codec pool: the default is 16 MiB.
+    var c Stp_Context_Config
+    stp_context_config_default(*c)
+    assert(c.codec_bytes == 16777216)
+
+    // A 2 MiB encoder at width 116 (payload 153) and 132 fits the 16 MiB pool.
+    for i := 0; i < 2097152 { data[i] = ((i * 37 + (i >> 4)) % 251).(uint8); i += 1 }
+    var widths [3]uint64
+    widths[0] = 116; widths[1] = 132; widths[2] = 445
+    for w := 0.(uint64); w < 3 {
+        var peak16 = encode_2mib(widths[w], 16777216)
+        var peak8 = encode_2mib(widths[w], 8388608)
+        fmt.Println("2 MiB encoder at width {}: peak {} B in 16 MiB pool; 8 MiB pool {}", widths[w], peak16, peak8)
+        assert(peak16 != 0 && peak16 <= 16777216)
+        w += 1
+    }
+    fmt.Println("min TU 175 stage 2 sender: passed")
+}
