@@ -243,7 +243,7 @@ void tx_cc_sent(stp_assoc *a, const tx_pkt *p, cx_ns now)
     c->pw_sent_pkts++;
     c->pw_sent_bytes += p->size;
     if (c->gate && c->gate->has_budget) {
-        cc_gate_take(c->gate, true, cc_network_charge(c->s.current_tu), &c->took);
+        cc_gate_take(c->gate, true, cc_network_charge(p->size), &c->took);   /* its actual length */
         c->s.gate.probe_yielded |= c->s.gate.probe_deferred;
     }
     c->own_bytes += p->size;

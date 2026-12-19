@@ -383,6 +383,9 @@ typedef struct tx_sq {
     /* diagnostics (Rust StartupRetainInfo, per queue) */
     bool sr_stalled;
     uint64_t sr_fec_units, sr_plain, sr_topups, sr_resends, sr_released, sr_unretained;
+    /* Queue TU (PROTOCOL.md "Queue TU"; Rust SendQueue.queue_payload_len):
+     * the TU its application-data datagrams are padded to, 0 = not yet set */
+    uint16_t qtu;
 } tx_sq;
 
 struct stp_tx {
@@ -444,10 +447,12 @@ struct stp_tx {
         bool on;
         uint8_t n, next;
         uint16_t hdr, b, len0;
+        uint16_t tu;            /* every piece's datagram: the first's TU */
         uint64_t first, prev;
         uint8_t frame[PQF_SEG_HDR + PQF_MAX_PIECED_SYMBOL];
     } train;
     uint64_t st_piece_trains, st_piece_trains_abandoned;
+    uint64_t st_qtu_below;      /* data datagrams below the current TU (Rust queue_tu_below_current_datagrams) */
     uint64_t st_ttfr_n, st_ttfr_sum, st_ttfr_max;   /* unit start -> its first repair, ns */
 };
 

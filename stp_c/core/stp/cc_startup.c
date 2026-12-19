@@ -156,7 +156,9 @@ uint64_t cc_pacing_charge(cc_pacing *p, uint64_t tu, uint64_t bytes, bool data)
 {
     if (data) {
         if (p->startup_packets != 0) { p->startup_packets--; return 0; }
-        uint64_t charge = cc_network_charge(tu > bytes ? tu : bytes) * 1000000;
+        /* a queue-TU datagram below the current TU is charged its own size */
+        (void)tu;
+        uint64_t charge = cc_network_charge(bytes) * 1000000;
         p->debt = cc_sat_add(p->debt, cc_sat_sub(charge, p->credit));
         p->credit = cc_sat_sub(p->credit, charge);
         return 0;

@@ -1626,6 +1626,7 @@ typedef struct fill_ctx {
     bool no_chop;               /* duplication on: do not chop wholes */
     uint64_t fecq;              /* queues whose FEC frames went in */
     uint8_t train;              /* PQ: the first piece of a train of this many went in */
+    uint32_t dcap;              /* the datagram's payload: its first frame's queue TU */
 } fill_ctx;
 
 /* Queue q's oldest rescue-ready retained unit (Rust rescue_ready FIFO). */
@@ -1945,6 +1946,28 @@ static void sq_clock(struct stp_tx *t)
  * clock is in debt once the packet has a frame. A queue that was idle
  * catches up to the service clock instead of banking credit. Returns the
  * payload bytes used; with one queue this is the plain frame loop. */
+/* Rust holds_unit: an FEC unit of this queue still has symbols to send
+ * at the TU it was admitted at (an open send slot not sealing, a unit
+ * paused for a rescue, a retained unit ready for rescue). */
+static bool sq_holds_unit(const struct stp_tx *t, const tx_sq *s)
+{
+    if (s->rescue >= 0 && t->f[s->rescue].next_id < t->f[s->rescue].n) return true;
+    if (s->active >= 0 && t->f[s->active].next_id < t->f[s->active].n && !s->p4_closing) return true;
+    return s->suspended >= 0 || s->rescue_ready != 0;
+}
+
+/* Rust queue_payload (PROTOCOL.md "Queue TU"): the queue's TU at the
+ * current TU cur. It rises to cur only when no unit holds it, and drops
+ * to cur at once. */
+static uint16_t sq_tu(const struct stp_tx *t, tx_sq *s, uint16_t cur)
+{
+    if (s->qtu == 0 || s->qtu > cur || (s->qtu < cur && !sq_holds_unit(t, s))) s->qtu = cur;
+    return s->qtu;
+}
+
+/* cap is the current TU's payload; c->dcap returns the datagram's, the
+ * queue TU of its first frame: later frames come only from queues with
+ * an equal queue TU. */
 static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c, cx_ns now)
 {
     struct stp_tx *t = a->txs;
@@ -1964,7 +1987,9 @@ static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c,
     uint64_t blocked = 0;
     uint32_t used = 0;
     bool first = true;
-    while (used + FEC_WHOLE_HEADER <= cap) {
+    uint32_t dcap = cap;
+    c->dcap = cap;
+    while (used + FEC_WHOLE_HEADER <= dcap) {
         int best = -1;
         bool bidle = true;
         bool bdebt = true;
@@ -1974,7 +1999,9 @@ static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c,
             uint32_t i = (t->qnext + step) % nq;
             tx_sq *s = &t->sq[i];
             if (!s->on || (blocked >> i & 1)) continue;
-            int tier = fill_tier(a, s, cap, cap - used, first, c->no_chop);
+            uint32_t qcap = pt_cap(sq_tu(t, s, (uint16_t)(cap + STP_OVERHEAD)));
+            if (!first && qcap != dcap) continue;
+            int tier = fill_tier(a, s, qcap, qcap - used, first, c->no_chop);
             if (!stp_alive(a) || a->txs != t) return 0;
             if (tier < 0) continue;
             bool debt = !first && s->sched > t->qclock + cap;
@@ -1991,7 +2018,8 @@ static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c,
         }
         if (best < 0) break;
         tx_sq *s = &t->sq[best];
-        size_t w = next_fragment(a, s, p + used, cap - used, cap, c, now);
+        if (first) dcap = pt_cap(sq_tu(t, s, (uint16_t)(cap + STP_OVERHEAD)));   /* Rust: queue_payload again */
+        size_t w = next_fragment(a, s, p + used, dcap - used, dcap, c, now);
         if (!stp_alive(a) || a->txs != t) return 0;
         if (!w) {
             blocked |= 1ull << best;
@@ -1999,6 +2027,7 @@ static uint32_t fill_packet(stp_assoc *a, uint8_t *p, uint32_t cap, fill_ctx *c,
             if (!stp_alive(a) || a->txs != t) return 0;
         } else {
             first = false;
+            c->dcap = dcap;
             t->qnext = ((uint32_t)best + 1) % nq;
             s->sched += w;
             used += (uint32_t)w;
@@ -2086,13 +2115,16 @@ static void train_abandon(stp_assoc *a)
 
 /* Rust fill_piece: the next piece of the train in flight, the datagram's
  * only frame, padded. 1: sent; 0: abandoned, fill normally; -1: stop. */
-static int send_piece(stp_assoc *a, tx_pkt *rec, uint8_t *p, uint32_t cap, uint16_t tu, uint64_t nonce, cx_ns now)
+static int send_piece(stp_assoc *a, tx_pkt *rec, uint8_t *p, uint16_t cur, uint64_t nonce, cx_ns now)
 {
     struct stp_tx *t = a->txs;
     size_t st, len;
     pqf_piece_range(t->train.n, t->train.len0, t->train.b, t->train.next, &st, &len);
     int kind = pqf_continuation_kind(nonce - t->train.prev);
-    if (kind < 0 || 1 + len > cap) {
+    /* every piece goes at the first's TU; a TU below it ends the train */
+    uint16_t tu = t->train.tu;
+    uint32_t cap = pt_cap(tu);
+    if (kind < 0 || tu > cur || 1 + len > cap) {
         train_abandon(a);
         return stp_alive(a) && a->txs == t ? 0 : -1;
     }
@@ -2102,6 +2134,7 @@ static int send_piece(stp_assoc *a, tx_pkt *rec, uint8_t *p, uint32_t cap, uint1
     if (stp_send_data(a, p, cap, tu, STP_ROLE_APP, rec, 1, now) != CX_OK) return -1;
     if (!stp_alive(a) || a->txs != t) return -1;
     record(a, nonce, tu, now);
+    if (tu < cur) t->st_qtu_below++;
     rec->pc_cont = true;
     rec->pc_first = t->train.first;
     rec->bg = fec_rand_background(&t->risk, a->outage, now);
@@ -2111,6 +2144,25 @@ static int send_piece(stp_assoc *a, tx_pkt *rec, uint8_t *p, uint32_t cap, uint1
     t->st_pkts++;
     tx_cc_sent(a, rec, now);
     return 1;
+}
+
+/* Rust plan_target_copy: the whole-duplicate copy of a datagram of
+ * payload dcap, padded to it; the copy keeps that size (PROTOCOL.md
+ * "Queue TU"). */
+static void dup_plan(struct stp_tx *t, const uint8_t *p, uint32_t used, uint32_t dcap)
+{
+    memcpy(t->dup_buf, p, used);
+    memset(t->dup_buf + used, STP_K_PAD, dcap - used);
+    t->dup_len = dcap;
+}
+
+/* The pending copy's payload length when it can go as nonce at a current
+ * payload of cap, else 0 (dropped). */
+static uint32_t dup_take(struct stp_tx *t, uint32_t cap, uint64_t nonce)
+{
+    if (!t->dup_pending) return 0;
+    t->dup_pending = false;
+    return t->dup_len <= cap && t->dup_of + 1 == nonce ? t->dup_len : 0;
 }
 
 /* Build and send one packet. Returns false when nothing more can go. */
@@ -2129,13 +2181,15 @@ static bool send_one(stp_assoc *a, cx_ns now)
     if (!stp_alive(a) || a->txs != t) return false;
     pkt_clear(rec);
     if (t->dup_pending) {                                   /* the copy, next sequence */
-        t->dup_pending = false;
-        if (t->dup_len <= cap && t->dup_of + 1 == nonce) {
-            memcpy(p, t->dup_buf, t->dup_len);
+        uint32_t dl = dup_take(t, cap, nonce);
+        if (dl) {                                           /* at its original's size */
+            uint16_t dtu = (uint16_t)(dl + STP_OVERHEAD);
+            memcpy(p, t->dup_buf, dl);
             p[0] = (uint8_t)((p[0] & 0x0f) | 0x20);
-            if (stp_send_data(a, p, t->dup_len, tu, STP_ROLE_APP, rec, 1, now) != CX_OK) return false;
+            if (stp_send_data(a, p, dl, dtu, STP_ROLE_APP, rec, 1, now) != CX_OK) return false;
             if (!stp_alive(a) || a->txs != t) return false;
-            record(a, nonce, tu, now);
+            record(a, nonce, dtu, now);
+            if (dtu < tu) t->st_qtu_below++;
             rec->dup = true;
             rec->partner = t->dup_of;
             rec->bg = fec_rand_background(&t->risk, a->outage, now);
@@ -2149,7 +2203,7 @@ static bool send_one(stp_assoc *a, cx_ns now)
         }
     }
     if (t->train.on) {
-        int r = send_piece(a, rec, p, cap, tu, nonce, now);
+        int r = send_piece(a, rec, p, tu, nonce, now);
         if (r) return r > 0;
     }
     fill_ctx c = { .pkt = rec };
@@ -2159,12 +2213,9 @@ static bool send_one(stp_assoc *a, cx_ns now)
     if (used == 0) { pkt_clear(rec); return false; }
     if (c.no_chop && c.whole) p[0] |= 0x10;
     bool dup = c.no_chop && c.whole;
-    if (dup) {                                              /* plaintext copy, padded */
-        memcpy(t->dup_buf, p, used);
-        memset(t->dup_buf + used, STP_K_PAD, cap - used);
-        t->dup_len = cap;
-    }
-    if (stp_send_data(a, p, used, tu, STP_ROLE_APP, rec, 1, now) != CX_OK) {
+    uint16_t dtu = (uint16_t)(c.dcap + STP_OVERHEAD);      /* the queue TU of its first frame */
+    if (dup) dup_plan(t, p, used, c.dcap);                  /* plaintext copy, padded */
+    if (stp_send_data(a, p, used, dtu, STP_ROLE_APP, rec, 1, now) != CX_OK) {
         if (stp_alive(a) && a->txs == t) {
             rec->nonce = UINT64_MAX;
             items_abandon(a, rec);                      /* never sent: lost */
@@ -2173,7 +2224,8 @@ static bool send_one(stp_assoc *a, cx_ns now)
         return false;
     }
     if (!stp_alive(a) || a->txs != t) return false;
-    record(a, nonce, tu, now);
+    record(a, nonce, dtu, now);
+    if (dtu < tu) t->st_qtu_below++;
     rec->bg = fec_rand_background(&t->risk, a->outage, now);
     fec_adaptive_on_data_sent(&t->ad, nonce);
     t->p4_now = now > t->p4_now ? now : t->p4_now;
@@ -2181,6 +2233,7 @@ static bool send_one(stp_assoc *a, cx_ns now)
     if (c.train) {                                          /* a train starts */
         rec->pc_n = c.train;
         t->train.on = true;
+        t->train.tu = dtu;
         t->train.next = 1;
         t->train.first = t->train.prev = nonce;
         t->st_piece_trains++;
