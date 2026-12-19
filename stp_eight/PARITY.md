@@ -38,8 +38,8 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 
 ## Guides (notes)
 
-- C port: lingua_brevis branches stp-c-* (latest stp-c-cap15 0108d3c4b, worktrees
-  /root/dev/lb-stp-*). Its rows are in private_cōdex/cursus_android/PARITY.md on
+- C port: lingua_brevis branches stp-c-* (latest stp-c-cap15 0108d3c4b).
+  Its rows are in private_cōdex/cursus_android/PARITY.md on
   stp-c-cap15: ik-risk c8a4c819f/6c0577bd3, early ACK 304138218, loss-anchor cap
   4c4d7fc3a, pool-gate grant d2b2e83fd, batched pacing 77c3d77df, netwatch 1 ms
   bf79d18c3, rxmod 3cbad672c, ECN 67d5feee1/e64218150, PQ plan 443c97350, PQ wire
@@ -54,7 +54,7 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
   793532b ACK page, 7754530 loss anchor cap, pool-gate grant idle, batched pacing
   0554cbe/9361d65, ECN/CE, rxmod b85a745/4e1fed8, netwatch 2eda6c0, ff2a99b ACKs
   exempt from pool window, 47d3d9c idle peers, startup retention (e7d4f88, 7871f9f,
-  b77a8f3, 7abfb2d; Rust worktree /root/dev/stp-retain-impl).
+  b77a8f3, 7abfb2d).
   PQ to port: wirehair3 K001 (77129d7, 8704c3d; ~6.5k lines Rust; C port of the older
   PQ26 profile in lb-stp-cap15 core/stp/wh3*.c ~6k lines), fec_pq (954fac8...),
   PQ planning (C 443c97350 fec_plan.c), PQ wire/piece trains, TU 448 (8a40158),
@@ -62,8 +62,7 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 - Eight sizes: wirehair/codec.8 7750, connection.8 2437, receive/receiver.8 2340,
   connection_cc.8 2149, endpoint.8 1804, send/queue.8 1160, send/policy.8 1063,
   fec/{adaptive,target,recovery,congestion}.8.
-- Parent: import merged to main a6ecd6b. Agent eight-wh3 (session 388, worktree
-  /root/dev/wt-stp-eight-wh3, branch eight-wh3) ports WHV3K001 to stp/wirehair3/*.8;
+- Parent: import merged to main a6ecd6b. Agent eight-wh3 (branch eight-wh3) ports WHV3K001 to stp/wirehair3/*.8;
   merge it when needed (disjoint files). New toolchain 2026.12.16.d: parent will send path.
 - ik-risk guide: C diff saved /tmp/c_ikrisk.diff (lb c8a4c819f, 820 lines). Eight
   map: risk state fec/target.8 (Stp_Target_Risk_State, stp_target_risk_rate :166,
@@ -233,7 +232,7 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 - PQ integration map (stp.rs fn@line): read_frame_pq 312, valid_pq 2828, pq_symbol_bytes 2757, pq_piece_train 2767, pq_pieces_per_symbol 2775, connected_payload_admitted 2747, fec_layout 2779, pq_slice_advance/settle 2113/2144, FecEncoderState::start 2500, fec_block_bytes 4803, adaptive_unit_cap 4848, may_segment 4882, segmented_class 4892, start_fec_group 4939, segment_geometry 5492, next_fragment 5714, q.pq set 6223, piece_acked/resolved/abandon/fill_piece 6567-6608, fec_on_packet_finalized 6638, fill_packet_with_dup 6762, pq_frame_len 7019, write_fragment 7037, pq_pieces assembler 7191 + rx 13179, receive limits 9665-9707.
   fec.rs: receive_memory_charge 25, Encoder pq 292/EncodeJob 339, Decoder pq 548-675, LossTracker pieces set_pieces 1335 (p=symbol_loss(mean,pieces)), PQ risk 2389-3214 (risk_config, pq_app_window_ns, risk_admission, pq_slice_symbols, tail_from, plan_at_unit_*, pq_unit_plan, plan_with_loss, pq_p, pq_admission, pq_curve, pq_blend, pq_resolve, pq_reserve, plan_with_policy_max).
   Asked parent (after 52d8c6d) to fan out part A (pure fec_pq.rs module) to another agent; awaiting reply.
-- Parent: eight-fecpq (wt /root/dev/wt-stp-eight-fecpq, branch eight-fecpq from c630361) does part A in stp/fec_pq/, tests/fec_pq_test.8, FEC_PQ.md. I do B; stay out of stp/fec_pq/; merge when done.
+- Parent: eight-fecpq (branch eight-fecpq from c630361) does part A in stp/fec_pq/, tests/fec_pq_test.8, FEC_PQ.md. I do B; stay out of stp/fec_pq/; merge when done.
 - PQ rx map: wire.8 stp_frame_next (~line 300-357, kind meta 4/5=18, 6=34; f fields id block_id unit_len block_bytes root_id total unit_offset data data_len) + stp_symbol_valid wire.8:359. Callers: receiver.8:431 (reserve wholes), 2294, connection.8:1125 (main rx loop, c.receive_cursor; stp_receive_frame(*c.rx,f,...)), connection.8:2521, send/policy.8:994, multi.8:220 (own-frame scans).
   receiver.8 stp_receive_frame 1919; FEC validity at ~2045 (stp_symbol_valid, kind6 root==id); stp_rx_fec_add(r,s,f,now) results 1 done/2 withhold/3 pending/4 close; kind6 -> stp_rx_root_finish.
   Rust rx: pq_fec = magic1==PQ3; pieces: piece_kind(first byte) -> PieceAssembler.push(nonce,payload) (reservation PIECE_STATE_BYTES from receive budget, else memory_erased) -> Complete(frame) processed as datagram; read_frame_pq: kind 4/6 PQ layout (+dup kinds via target_dup_kind), kind 5/FEC from read_frame -> Unknown; layout=wire_fec_layout_pq(len,S,segment) = fec_pq::block_count(len,S) (valid S, 0<len<=32MiB, K<=60000) and K==1 only for last kind6 unit; valid_fec_symbol: id<K -> block_len exact else ==S; segment.valid_pq: total<=MAX_JUMBO, total>UNIT_CAP, off%CAP==0, off<total, len==min(CAP,total-off).
