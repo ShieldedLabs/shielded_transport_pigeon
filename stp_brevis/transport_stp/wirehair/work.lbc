@@ -296,21 +296,31 @@ prōcēdūra wh_w_build_alloc(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;
  c.pivots% = wh_take64r(c, c.matrix_rows%,); c.matrix_origins% = wh_take64r(c, c.matrix_rows%,);
  c.matrix_values% = wh_take64r(c, c.matrix_rows%,);
  sī c.alloc_failed% { wh_w_solved(w, STP_WH_OOM,); #refer left; }
- wh_w_zero_then(w, c, z, WH_PC_BUILD_VALUES,); #refer wh_spend(left, 64,);
+ w.i% = 0; w.k% = 0; wh_w_zero_then(w, c, z, WH_PC_BUILD_VALUES,); #refer wh_spend(left, 64,);
 }
 prōcēdūra wh_w_build_values(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
 {
- dum n64 r = 0; r < c.mix% { c.matrix_values%[r]% = (n64)c.recovery%[(c.n% + r) * c.block_pitch%]; r += 1; }
- n64 slot = c.mix%;
- dum n64 col = 0; col < c.n% {
-  sī c.state%[col]% == 2 { c.matrix_values%[slot]% = (n64)c.recovery%[col * c.block_pitch%]; slot += 1; } col += 1;
+ // Resumable by column in 1024-column chunks (one pass over K=64000 columns
+ // took about 70 us in a single step).
+ n64 col = w.i%; n64 slot = w.k%;
+ sī col == 0 {
+  dum n64 r = 0; r < c.mix% { c.matrix_values%[r]% = (n64)c.recovery%[(c.n% + r) * c.block_pitch%]; r += 1; }
+  slot = c.mix%;
  }
+ dum col < c.n% && left != 0 {
+  n64 end = col + 1024; sī end > c.n% { end = c.n%; }
+  dum col < end {
+   sī c.state%[col]% == 2 { c.matrix_values%[slot]% = (n64)c.recovery%[col * c.block_pitch%]; slot += 1; } col += 1;
+  }
+  left = wh_spend(left, 2048,);
+ }
+ w.i% = col; w.k% = slot; sī col < c.n% { #refer left; }
  n64 z = wh_aligned_used(c,);
  dum slot < c.matrix_rows% {
   []n8 value = wh_take_raw(c, c.block_pitch%,); c.matrix_values%[slot]% = (n64)value.i; slot += 1;
  }
  sī c.alloc_failed% { wh_w_solved(w, STP_WH_OOM,); #refer left; }
- w.i% = 0; wh_w_zero_then(w, c, z, WH_PC_BUILD_CLEAR,); #refer wh_spend(left, c.n% * 2 + 64,);
+ w.i% = 0; wh_w_zero_then(w, c, z, WH_PC_BUILD_CLEAR,); #refer wh_spend(left, 64,);
 }
 prōcēdūra wh_w_build_clear(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
 {

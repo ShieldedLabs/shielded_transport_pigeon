@@ -17,12 +17,14 @@
 #invocā "../memory.lbc"
 // Rust FEC_INLINE_MAX_BLOCKS (stp.rs, 19bd30c): a unit of at most this many source
 // blocks is built whole when it starts, with the synchronous solver (one bounded
-// call, about 5x cheaper than the resumable work machine, identical codec state).
+// call, a little cheaper than the resumable work machine, identical codec state).
 #vulgā prius STP_FEC_INLINE_MAX_BLOCKS = 256;
-// Codec steps between clock reads inside an encode drive loop. One step is a
-// small bounded quantum (64 statements, bulk ops <= STP_WH_WORK_BYTES), so 8
-// steps stay far inside the 400 us budget while cutting the clock reads 8x.
-#vulgā prius STP_ENCODE_CLOCK_STRIDE = 8;
+// Codec steps between clock reads inside an encode drive loop; 1 checks the
+// clock after every step, as Rust does. A step is a bounded quantum (64
+// statements, bulk ops <= STP_WH_WORK_BYTES): about 3 us on average and at most
+// about 70 us at K=64000, so the slice overruns by one step at most, where an
+// 8-step burst reached about 300-820 us. A vDSO clock read costs about 25 ns.
+#vulgā prius STP_ENCODE_CLOCK_STRIDE = 1;
 #vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
 #vulgā Stp_Send_Frame; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Tag_Pages; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure;
