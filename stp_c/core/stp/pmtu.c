@@ -86,7 +86,7 @@ static bool choose(const stp_assoc *a, cx_ns now, uint16_t *size, cx_ns *at)
 {
     const tx_pmtu *p = &a->txs->pm;
     uint16_t cur = stp_tx_tu(a), ceil = tx_pmtu_ceiling(a);
-    if (p->cand_out || !a->has_rtt || cur >= ceil) return false;
+    if (p->cand_out || cur >= ceil) return false;
     uint16_t c = 0;
     cx_ns t = p->last_up + CX_MS(500);
     if (!p->init_done) {
