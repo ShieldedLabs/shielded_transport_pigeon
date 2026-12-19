@@ -109,3 +109,21 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
   C consts: CC_ACK_MAX_DELAY_NS 10 ms. risk.8 written from /tmp/c_risk.c 1-79 first.
 - ik-risk ported (commit below): risk.8 + target.8 design branch + CC/connection hooks.
   Unit tests 17/17 (risk_test new), IK interop 100 B-10 MB both directions pass.
+- Done so far: ik-risk (2c2d3a0-ish), loss cap 7754530 + ACK rtt_us, pacing batches/pace wake
+  0554cbe, ACK-only no poll, netwatch 1 ms (2268f28). Already in Eight at import: early ACK on
+  CE/gaps (ack.8), pool ACK exempt ff2a99b, idle peers 47d3d9c, ACK page 793532b.
+- Not yet: rx moderation (b85a745 pump part), startup retention (Rust stp.rs :1725-1800 structs,
+  :4237-4330 retained FEC, :5281, :6196; Eight send/queue.8 + repair.8 rules a/b/c).
+- WH3 API from eight-wh3 b81a944: `#import _ "<rel>/stp/wirehair3/wirehair3"`; wh3_descriptor_new_pq,
+  wh3_encoder_with_pq_plan, emit_packet_into/emit_repair_into, Wh3Decoder push_packet/run_solve/
+  recover_into, WH3_NEED_MORE/WH3_DECODED, wh3_is_err.
+- retention refs: Rust diff /tmp/rust_retain.diff (e7d4f88+b77a8f3+7abfb2d); C WIP /tmp/c_retain_wip.diff (wt-stp-c uncommitted)
+- Retention notes (Rust e7d4f88+b77a8f3+7abfb2d, diff in /tmp/rust_retain.diff, C WIP /tmp/c_retain_wip.diff):
+  Eight send/queue.8 model: source state 0 free/1 queued/2 active/3 done(refs)/4 releasable; unit state 2 active,3 retained,4 retained+ready;
+  policy 4 = P4, u.sealed; source.newer=1 set in stp_send_submit (rule b) -> stp_send_delay_done drops; submit also drops sealed P4 units.
+  Plain (kind 1 whole / 2,3 fragments) messages have no retention in Eight yet. u.delivered = receipts count (need + sources count < k for 7abfb2d).
+  Rust consts: STALL_LIMIT 1s, ID_WINDOW 768, TOPUP_ROUNDS 8, PLAIN_RESENDS 8, PLAIN_TAG_WHOLE 0 (frag i -> i+1), SWEEP = P4_FORGET_FLOOR/8.
+  Retain on by default; env STP_STARTUP_RETAIN=0 turns off; ends at first accepted cc event (startup_active) or 1s cumulative stall (lifts id window).
+- Parent: new compiler /tmp/eight-tc-2026.12.16.d/8_compiler/8.exe (base/ beside); README must name 8_compiler 2026.12.16.d from code/8_compiler on Judah's wiki.
+- 8_compiler 2026.12.16.d: all 26 tests/peers build unchanged, 17 unit tests ok, IK smoke 100,1000000 loss 0 PASS both directions (Eight srv/Rust cli, Rust srv/Eight cli).
+- Open: job 2398 (34 MB @5% loss, both directions) FAILED, but binaries were rebuilt mid-run; rerun clean to see if real.

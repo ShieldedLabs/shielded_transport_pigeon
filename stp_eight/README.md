@@ -22,11 +22,12 @@ directory is now its canonical home. See `UPSTREAM` for what it was ported from,
 
 ## Toolchain
 
-The Eight compiler is not included here. Get it from the Eight compiler
-repository (8c) or a the_browser checkout that carries it (`toolchain/8.exe`
-and its `base/` standard library, see `toolchain/README.md` there). This tree
-was built and tested with 8c `4e4b5ca9` (the_browser `670d29d:toolchain`); the
-older 8c `0d0db49f` (`8.com`) does not compile it. The code imports only the
+The Eight compiler is not included here. The supported compiler is
+`8_compiler` release 2026.12.16.d, from the `code/8_compiler` page of Judah's
+wiki: `8_compiler/8.exe` with its `base/` standard library beside it. This
+tree is built and tested with that release. (It also builds with 8c
+`4e4b5ca9`, the_browser `670d29d:toolchain`; the older 8c `0d0db49f`, `8.com`,
+does not compile it.) The code imports only the
 standard library packages `format`, `os` and (tests) `process`.
 
 Build any test or peer from the repository root:
