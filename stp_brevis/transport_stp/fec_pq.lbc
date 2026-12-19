@@ -119,6 +119,15 @@
    #refer (1, (first + (count - 1) * cont) / STP_PQ_SYMBOL_ALIGN * STP_PQ_SYMBOL_ALIGN, count,);
 }
 
+// Rust pq_symbol_bytes: the S a unit of len bytes is coded with on payload-byte datagrams and
+// header-byte frame headers, or 0 when it is sent plain (len <= S, or no valid block count).
+#vulgā prōcēdūra stp_pq_symbol_bytes(n64 len; n64 payload; n64 header; -> n64;)
+{
+   n1 ok = 0; n64 s = 0; n64 n = 0; (ok, s, n,) = stp_pq_symbol_for_payload(payload, header,);
+   sī ok == 0 || len <= s || stp_pq_block_count(len, s,) == 0 { #refer 0; }
+   #refer s;
+}
+
 // Effective symbol loss when each symbol needs all n of its datagrams: 1 - (1 - p)^n.
 #vulgā prōcēdūra stp_pq_symbol_loss(f64 p; n64 n; -> f64;)
 {

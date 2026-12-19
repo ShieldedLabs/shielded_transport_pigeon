@@ -93,7 +93,7 @@
    Stp_Receiver rx; Stp_Send_Queue queue; Stp_Send_Ids ids; Stp_Ack_Receiver ack;
    Stp_Replay_Space canonical; StpFecState fec; Stp_Send_Policy policy;
    Stp_Send_Multi send; @Stp_Send_Policy primary; n64 tag_capacity;
-   [9216]n8 symbol; [9216]n8 duplicate; n64 quiet_since_ns; n1 locally_blocked;
+   [16384]n8 symbol; [9216]n8 duplicate; [1184]n8 pq_frame; n64 quiet_since_ns; n1 locally_blocked; // pq_frame: a reassembled PQ piece train
    n64 startup_packets; // One post-confirmation/pre-RTT four-DATA allowance.
    // Private idle-only generic cadence. App frontier excludes probes/keepalives;
    // ordered CC retirement may conservatively retain earlier generic flight.
@@ -390,7 +390,7 @@ prōcēdūra stp_connection_queue_config_valid(@Stp_Connection_Queue_Config q; -
       stp_send_queue_init_ready(q,a.sources%,a.source_count%,a.units%,a.unit_count%,c.ids,(n1)cfg.setup_precleared%,);
       q.target_us%=a.target_us%; q.min_bytes%=a.min_bytes%; q.max_bytes%=a.max_bytes%; q.fec%=(n64)a.fec%;
       c.tag_capacity%=stp_math_min(c.tag_capacity%,a.tag_count%,);
-      stp_send_policy_init_ready(policy,q,c.fec,cfg.codec_workspace%,cfg.codec_bytes%,c.symbol[0],9216,a.tags%,a.tag_count%,c.duplicate[0],9216,(n1)cfg.setup_precleared%,); q.fec%=(n64)a.fec%; q.min_block%=STP_MIN_SYMBOL_BYTES; policy.cfg.min_block%=q.min_block%; policy.codec_pool%=cfg.codec_pool%; policy.incremental%=cfg.incremental%; sī cfg.incremental% { policy.work%=cfg.codec_work%+(@n8)(i*quot_octētī(Stp_Wh_Work)); sī cfg.setup_precleared%==0 { memoriam_statue([]Stp_Wh_Work.{.i=(@Stp_Wh_Work)policy.work%;.m=1;},0,); } } i+=1;
+      stp_send_policy_init_ready(policy,q,c.fec,cfg.codec_workspace%,cfg.codec_bytes%,c.symbol[0],16384,a.tags%,a.tag_count%,c.duplicate[0],9216,(n1)cfg.setup_precleared%,); q.fec%=(n64)a.fec%; q.min_block%=STP_MIN_SYMBOL_BYTES; policy.cfg.min_block%=q.min_block%; policy.codec_pool%=cfg.codec_pool%; policy.incremental%=cfg.incremental%; sī cfg.incremental% { policy.work%=cfg.codec_work%+(@n8)(i*quot_octētī(Stp_Wh_Work)); sī cfg.setup_precleared%==0 { memoriam_statue([]Stp_Wh_Work.{.i=(@Stp_Wh_Work)policy.work%;.m=1;},0,); } } i+=1;
    }
    sī stp_send_multi_init(c.send,(@n8)policies,queues,count,)==0 { stp_receiver_clear(c.rx,); #refer 0; }
    c.network_pacing_ns%=now; c.quiet_since_ns%=now; c.ack_timer%=0xffff_ffff_ffff_ffff; c.ack_sequence%=STP_ACK_SPACE;
@@ -406,6 +406,8 @@ prōcēdūra stp_connection_protocol_ready(@Stp_Connection c; n64 now;)
    stp_fec_init_ready(c.fec,stp_fec_default_config(),now,1,(n1)c.config.incremental%,); c.protocol_ready%=1; c.startup_packets%=4;
    c.idle_probe_stage%=0; c.idle_probe_last_ns%=now; c.idle_probe_app_frontier%=0; stp_pool_conn_init(c.pool,);
    c.last_sent_data_ns%=now; c.last_could_send_ns%=now; c.last_maintenance_ns%=now;
+   // A PQ association codes with PQ geometry, the V3 codec and PQ frame headers.
+   dum n64 qi=0; qi<c.send.count% { stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,).pq%=c.association.pq%; qi+=1; }
 }
 #vulgā prōcēdūra stp_connection_response_ready(@Stp_Connection c; n64 now;) { stp_connection_protocol_ready(c,now,); }
 #vulgā prōcēdūra stp_connection_handshake_ready(@Stp_Connection c; n64 now;)
@@ -647,6 +649,16 @@ prōcēdūra stp_connection_receive_resume(@Stp_Connection c; n64 now;)
    c.cc.last_peer_ns%=now; c.receive_nonce%=nonce; c.receive_now%=now; c.receive_bytes%=len; c.receive_ce%=ce;
    c.receive_plain%=plain; c.receive_len%=len-overhead; c.receive_cursor%=0; c.receive_pending%=1; c.receive_withhold%=0; c.suppress_wholes%=0;
    sī plain%!=255 { c.active_ack_feedback%=1; }
+   // PQ pieces: a piece datagram is held; a completed train is processed as its symbol frame alone.
+   n64 pkind=0; n64 pbase=0; n64 pcount=0; n64 pgap=0;
+   sī c.association.pq% && c.receive_len%!=0 { (pkind,pbase,pcount,pgap,)=stp_pq_piece_kind((n64)plain%,); }
+   sī pkind!=0 {
+      n64 pstatus=0; n64 plen=0; (pstatus,plen,)=stp_rx_pq_piece(c.rx,nonce,plain,c.receive_len%,c.pq_frame[0],);
+      sī pstatus==STP_PQ_PIECE_COMPLETE { c.receive_plain%=c.pq_frame[0]; c.receive_len%=plen; } nisī { c.receive_len%=0; }
+      // A piece the assembler could not be reserved for is resource-erased: it must look lost.
+      sī pstatus==STP_PQ_PIECE_ERASED { c.receive_withhold%=1; }
+      stp_connection_receive_resume(c,now,); #refer 1;
+   }
    n64 raw=(n64)plain%; n64 base=raw & 15;
    sī (raw & 0xf0)==0x10 || (raw & 0xf0)==0x20 {
       sī base>=1 && base<=6 {

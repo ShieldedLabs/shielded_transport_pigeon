@@ -5,6 +5,7 @@
 #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
 #invocā "framing.lbc"
 #invocā "../wire.lbc"
+#invocā "../fec_pq.lbc"
 #invocā "repair.lbc"
 #invocā "../fec/target.lbc"
 #invocā "../fec/math.lbc"
@@ -43,13 +44,14 @@
    sī payload < STP_MIN_DATA_BYTES || payload > 65535 { #refer 2; }
    sī stp_send_start(q,) == 0 { #refer 1; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
-   sī q.unit% < q.unit_count% || (s.segmented% == 0 && (q.fec% == 0 || s.len% <= payload - 3)) { #refer 0; }
+   sī q.unit% < q.unit_count% || stp_send_coded(q, s, payload,) == 0 { #refer 0; }
    sī p.have_root% == 0 || p.root% != s.root% {
       sī p.ordinal% == 0xffff_ffff_ffff_ffff { #refer 1; }
       p.ordinal% += 1; p.have_root% = 1; p.root% = s.root%; p.draw% = stp_target_draw(p.ordinal%,);
       // A preliminary admission for the exposure cap, from the uncut root's packet count.
       p.source_symbols% = 0; p.tail_applied% = 0; stp_target_risk_admission(risk, cfg, q.now%, stp_math_div_ceil(s.len%, stp_math_max(payload - 37, cfg.min_block%,),), p.admission,);
    }
+   sī q.pq% { #refer stp_send_admit_pq(q, p, cfg, risk, payload, plan,); }
    n64 width = stp_math_max(payload - 37, cfg.min_block%,); n64 cap = 2097152;
    sī exposure.tu_unresolved% {
       cap = stp_send_exposure_cap(exposure, width, cfg, p.admission, s.len%,);
@@ -62,6 +64,21 @@
    // Rust ensure_budget_root / later IK segments: the admission at the root's packet
    // count ceil(k total / unit len), for a non-backlogged sender's root send rate.
    stp_target_risk_admission(risk, cfg, q.now%, stp_math_mul_div(k, s.len%, stp_math_max(len, 1,), 1,), p.admission,);
+   n64 status = stp_target_plan_at_unit_admission(cfg, k, cfg.selector%, cfg.profile%, p.draw%, p.admission, s.offset%, len, s.len%, plan,);
+   sī status { #refer 10 + status; }
+   sī stp_send_plan(q, payload, k + plan.proactive%, 4,) == 0 { #refer 1; }
+   p.source_symbols% += k; #refer 0;
+}
+// PQ unit admission (Rust start_fec / start_segment pq): the unit geometry of stp_send_plan_pq,
+// the root admission at ceil(len / payload) packets, then the unit plan.
+prōcēdūra stp_send_admit_pq(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Target_Config cfg; @Stp_Target_Risk_State risk; n64 payload; @Stp_Target_Plan plan; -> n64;)
+{
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
+   n64 width = 0; n64 len = stp_math_min(s.len% - s.offset%, STP_PQ_UNIT_CAP,);
+   sī s.segmented% || s.len% > STP_PQ_UNIT_CAP { width = stp_pq_symbol_bytes(STP_PQ_UNIT_CAP, payload, 29,); }
+   sī width == 0 { width = stp_pq_symbol_bytes(s.len%, payload, 20,); }
+   n64 k = stp_pq_block_count(len, width,); sī k == 0 { #refer 2; }
+   stp_target_risk_admission(risk, cfg, q.now%, stp_math_div_ceil(s.len%, payload,), p.admission,);
    n64 status = stp_target_plan_at_unit_admission(cfg, k, cfg.selector%, cfg.profile%, p.draw%, p.admission, s.offset%, len, s.len%, plan,);
    sī status { #refer 10 + status; }
    sī stp_send_plan(q, payload, k + plan.proactive%, 4,) == 0 { #refer 1; }

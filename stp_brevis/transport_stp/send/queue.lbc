@@ -1,6 +1,7 @@
 // Caller-owned STP best-effort message queue. No allocations or hidden clock.
 #invocā "framing.lbc"
 #invocā "../wire.lbc"
+#invocā "../fec_pq.lbc"
 #invocā "../statistics.lbc"
 #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
 #invocā "../../fulcra/stp_atomic.lbc"
@@ -44,6 +45,7 @@
    n64 filled; n64 target_us; n64 min_bytes; n64 max_bytes; n64 rate; n64 overhead_ppm;
    n64 now; n64 rtt_ns; n64 forget_rtt_ns; n64 p4_gate; n64 p4_gate_resume_ns; n64 p4_gate_last_ns; n64 p4_outage; n64 retained_bytes; n64 retained_limit; n64 retained_slots;
    n64 fec; n64 unit_cap; n64 packet_class; n64 packet_has_class;
+   n64 pq; // PQ association: PQ geometry (fec_pq.lbc), V3 codec, PQ frame headers
    n64 min_block; // sender minimum FEC width: STP_MIN_SYMBOL_BYTES (Rust FEC_MIN_BLOCK_BYTES)
    n64 pending; n64 pending_len; n64 pending_kind; n64 packet_bytes; n64 scratch_written; n64 ready_clock; n64 no_chop;
    n64 unit_free; n64 unit_live; n64 live_units; n64 unit_visits;
@@ -70,7 +72,7 @@
 #vulgā prōcēdūra stp_send_queue_init_ready(@Stp_Send_Queue q; @Stp_Send_Source sources; n64 count; @Stp_Send_Unit units; n64 unit_count; @Stp_Send_Ids ids; n1 precleared;)
 {
    q.filled% = 0; q.target_us% = 0; q.min_bytes% = 0; q.rate% = 0; q.overhead_ppm% = 0; q.min_block% = STP_MIN_SYMBOL_BYTES;
-   q.now% = 0; q.rtt_ns% = 0; q.forget_rtt_ns% = 0; q.p4_gate% = 0; q.p4_gate_resume_ns% = 0; q.p4_gate_last_ns% = 0; q.p4_outage% = 0; q.retained_bytes% = 0; q.fec% = 0;
+   q.now% = 0; q.rtt_ns% = 0; q.forget_rtt_ns% = 0; q.p4_gate% = 0; q.p4_gate_resume_ns% = 0; q.p4_gate_last_ns% = 0; q.p4_outage% = 0; q.retained_bytes% = 0; q.fec% = 0; q.pq% = 0;
    q.packet_class% = 0; q.packet_has_class% = 0; q.pending% = 0; q.pending_len% = 0;
    q.pending_kind% = 0; q.packet_bytes% = 0; q.scratch_written% = 0; q.ready_clock% = 0; q.no_chop% = 0;
    q.sources% = sources; q.source_count% = count; q.units% = units; q.unit_count% = unit_count; q.ids% = ids;
@@ -551,20 +553,20 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    s.root_live% = 1; q.active% = q.head%; q.head% = s.next%; s.state% = 2;
    sī q.head% == q.source_count% { q.tail% = q.source_count%; } #refer 1;
 }
-// Plan admission is explicit: caller obtains exact n from fec/adaptive + target policy.
-// FEC units are balanced exactly as adaptive_unit_len; root owns the application source.
-// Invoke only after start, before peek returns coded work. n is TOTAL source+repair symbols.
-#vulgā prōcēdūra stp_send_plan(@Stp_Send_Queue q; n64 payload; n64 n; n64 policy; -> n1;)
+// Whether the active source is sent as FEC units (Rust may_segment / fec_block_bytes): an
+// IK message longer than one whole frame; a PQ one segmented past the unit cap, or with a PQ
+// symbol size that codes it (else plain fragments).
+#vulgā prōcēdūra stp_send_coded(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload; -> n1;)
 {
-   sī q.pending% != 0 || q.unit% < q.unit_count% || stp_send_start(q,) == 0 || payload < STP_MIN_DATA_BYTES { #refer 0; }
-   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
-   sī s.segmented% == 0 && s.len% <= payload - 3 { #refer 0; }
-   n64 cap = q.unit_cap%; sī cap < q.min_block% + 1 || cap > 2097152 { #refer 0; }
-   sī s.len% > cap { s.segmented% = 1; }
-   n64 len = stp_send_unit_len(s.len% - s.offset%, cap, q.min_block% + 1,); n64 width = payload - 21;
-   sī s.segmented% { width = payload - 37; } sī width > 16383 { width = 16383; }
-   sī width > len - 1 { width = len - 1; } sī width < q.min_block% { #refer 0; }
-   n64 k = (len + width - 1) / width; sī n < k || n > 0xffff_ffff { #refer 0; }
+   sī s.segmented% { #refer 1; }
+   sī q.fec% == 0 || s.len% <= payload - 3 { #refer 0; }
+   sī q.pq% == 0 { #refer 1; }
+   sī s.len% > STP_PQ_UNIT_CAP && stp_pq_symbol_bytes(STP_PQ_UNIT_CAP, payload, 29,) != 0 { #refer 1; }
+   #refer stp_pq_symbol_bytes(s.len%, payload, 20,) != 0;
+}
+// Installs the planned unit (len bytes, width-byte symbols, k sources, n total) of the active source.
+prōcēdūra stp_send_plan_install(@Stp_Send_Queue q; @Stp_Send_Source s; n64 len; n64 width; n64 k; n64 n; n64 policy; -> n1;)
+{
    n64 index = q.unit_free%; sī index == q.unit_count% { #refer 0; }
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
    sī s.segmented% != 0 {
@@ -586,6 +588,39 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    }
    s.refs% += 1; q.unit% = index; #refer 1;
 }
+// PQ geometry (Rust segment_geometry / fec_block_bytes pq): a message over the unit cap is
+// segmented into exact STP_PQ_UNIT_CAP units coded at the cap's 29-byte-header S; a whole
+// message is one unit at its 20-byte-header S. K = ceil(len / S), K = 1 allowed.
+prōcēdūra stp_send_plan_pq(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload; n64 n; n64 policy; -> n1;)
+{
+   n64 width = 0;
+   sī s.segmented% || s.len% > STP_PQ_UNIT_CAP {
+      width = stp_pq_symbol_bytes(STP_PQ_UNIT_CAP, payload, 29,);
+      sī width != 0 { s.segmented% = 1; }
+   }
+   sī s.segmented% == 0 { width = stp_pq_symbol_bytes(s.len%, payload, 20,); }
+   sī width == 0 { #refer 0; }
+   n64 len = s.len% - s.offset%; sī len > STP_PQ_UNIT_CAP { len = STP_PQ_UNIT_CAP; }
+   n64 k = stp_pq_block_count(len, width,); sī k == 0 || n < k || n > 0xffff_ffff { #refer 0; }
+   #refer stp_send_plan_install(q, s, len, width, k, n, policy,);
+}
+// Plan admission is explicit: caller obtains exact n from fec/adaptive + target policy.
+// FEC units are balanced exactly as adaptive_unit_len; root owns the application source.
+// Invoke only after start, before peek returns coded work. n is TOTAL source+repair symbols.
+#vulgā prōcēdūra stp_send_plan(@Stp_Send_Queue q; n64 payload; n64 n; n64 policy; -> n1;)
+{
+   sī q.pending% != 0 || q.unit% < q.unit_count% || stp_send_start(q,) == 0 || payload < STP_MIN_DATA_BYTES { #refer 0; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
+   sī s.segmented% == 0 && s.len% <= payload - 3 { #refer 0; }
+   sī q.pq% { #refer stp_send_plan_pq(q, s, payload, n, policy,); }
+   n64 cap = q.unit_cap%; sī cap < q.min_block% + 1 || cap > 2097152 { #refer 0; }
+   sī s.len% > cap { s.segmented% = 1; }
+   n64 len = stp_send_unit_len(s.len% - s.offset%, cap, q.min_block% + 1,); n64 width = payload - 21;
+   sī s.segmented% { width = payload - 37; } sī width > 16383 { width = 16383; }
+   sī width > len - 1 { width = len - 1; } sī width < q.min_block% { #refer 0; }
+   n64 k = (len + width - 1) / width; sī n < k || n > 0xffff_ffff { #refer 0; }
+   #refer stp_send_plan_install(q, s, len, width, k, n, policy,);
+}
 // peek: 0 no fitting work, 1 ready source frame, 2 repair frame needs caller codec,
 // 3 coded unit needs admission plan. Repeated peek is stable until accept/cancel.
 #vulgā prōcēdūra stp_send_peek(@Stp_Send_Queue q; n64 payload; n64 space; @Stp_Send_Frame f; -> n64;)
@@ -596,12 +631,13 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    sī stp_send_start(q,) == 0 { #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
    sī q.packet_has_class% != 0 && q.packet_class% != s.class% { #refer 0; }
-   f.id% = s.root%; f.offset% = s.offset%; f.root% = s.root%; f.total% = s.len%;
+   f.id% = s.root%; f.offset% = s.offset%; f.root% = s.root%; f.total% = s.len%; f.pq% = q.pq%;
    f.data% = s.data% + (@n8)s.offset%; n64 remaining = s.len% - s.offset%;
-   sī q.unit% < q.unit_count% || s.segmented% || (q.fec% != 0 && s.len% > payload - 3) {
+   sī q.unit% < q.unit_count% || stp_send_coded(q, s, payload,) {
       sī q.unit% >= q.unit_count% { #refer 3; }
       @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, q.unit%,); n64 header = 21;
       f.kind% = 4; sī u.len% < s.len% { header = 37; f.kind% = 6; }
+      sī q.pq% { header = 20; sī f.kind% == 6 { header = 29; } }
       sī space < header + u.width% { #refer 0; }
       f.id% = u.id%; f.block_id% = u.sent%; f.unit_len% = u.len%; f.block_bytes% = u.width%; f.unit_offset% = u.offset%;
       f.len% = u.width%; f.data% = 0;

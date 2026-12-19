@@ -75,6 +75,7 @@
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,);
    sī q.packet_has_class% != 0 && q.packet_class% != s.class% { #refer 0; }
    n64 header = 21; f.kind% = 4; sī u.len% < s.len% { header = 37; f.kind% = 6; }
+   f.pq% = q.pq%; sī q.pq% { header = 20; sī f.kind% == 6 { header = 29; } }
    sī space < header + u.width% { #refer 0; }
    f.id% = u.id%; f.block_id% = u.sent%; f.unit_len% = u.len%; f.block_bytes% = u.width%;
    f.root% = s.root%; f.total% = s.len%; f.unit_offset% = u.offset%; f.len% = u.width%; f.data% = 0;

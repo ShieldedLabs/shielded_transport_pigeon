@@ -53,6 +53,7 @@
    @n8 completed; n64 completed_charge; n64 maintenance_cursor; n64 generation;
    @Stp_Rx_Whole whole_head; @Stp_Rx_Whole whole_tail; @Stp_Receive_Budget process;
    n64 cleanup_cursor; @n8 codec_work; @Stp_Rx_Slot job_slot; Stp_Frame job_frame; n64 job_phase; n64 job_upgrade; n64 job_old_charge; n64 job_extra; n64 job_cursor; n64 job_now; n64 job_bytes; n64 job_result; n64 codec_quanta;
+   @n8 pq_pieces_mem; // PQ piece assembler (Stp_Pq_Pieces), allocated and charged on the first piece
    n64 incremental; n64 shared_table; @Stp_Rx_Slot copy_pending; n64 slot_capacity; // 0 = legacy 1024
    n64 root_work_ns; // 0 = no cached root continuation; recomputed each fair sweep
    Stp_Receive_Telemetry telemetry; n64 worker_peak; @prōc(-> n64;) clock;
@@ -1212,12 +1213,29 @@ prōcēdūra stp_rx_fec_add_pq(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n6
 }
 #vulgā prōcēdūra stp_receive_maintenance(@Stp_Receiver r; n64 now_ns; n64 rtt_us; n1 outage; @Stp_Receive_Result out; -> n64;)
 { #refer stp_receive_maintenance_bounded(r, now_ns, rtt_us, outage, 1024, out,); }
+// PQ pieces (Rust pq_pieces, PROTOCOL.md "PQ symbol pieces"): feeds one authenticated
+// payload. The assembler is allocated on the first piece and charged STP_PQ_PIECE_STATE_BYTES
+// for the connection's life (Rust receive_budget.reserve); without it a piece is erased (4).
+// A completed train writes the reassembled symbol frame into out.
+#vulgā prius STP_PQ_PIECE_ERASED = 4;
+#vulgā prōcēdūra stp_rx_pq_piece(@Stp_Receiver r; n64 nonce; @n8 payload; n64 len; @n8 out; -> n64; n64;)
+{
+   sī r.pq_pieces_mem% == 0 {
+      sī stp_rx_acquire(r, STP_PQ_PIECE_STATE_BYTES,) == 0 { #refer (STP_PQ_PIECE_ERASED, 0,); }
+      @n8 mem = stp_rx_alloc(r.arena, quot_octētī(Stp_Pq_Pieces),);
+      sī mem == 0 { stp_rx_release_charge(r, STP_PQ_PIECE_STATE_BYTES,); #refer (STP_PQ_PIECE_ERASED, 0,); }
+      r.pq_pieces_mem% = mem; stp_pq_pieces_init((@Stp_Pq_Pieces)mem,);
+   }
+   n64 status = 0; n64 out_len = 0; (status, out_len,) = stp_pq_pieces_push((@Stp_Pq_Pieces)r.pq_pieces_mem%, nonce, payload, len, out,);
+   #refer (status, out_len,);
+}
 // A connection close destroys all leases; retained identities are not reused in
 // a replacement association. Reinitialize with a fresh caller-owned workspace.
 #vulgā prōcēdūra stp_receiver_clear(@Stp_Receiver r;)
 {
    stp_receive_release(r,); stp_receive_release_wholes(r,); dum n64 i = 0; i < r.count% { stp_rx_clear_payload(r, stp_rx_slot(r, i,),); i += 1; }
    r.count% = 0; r.floor% = 0; r.maintenance_cursor% = 0; r.root_work_ns%=0;
+   sī r.pq_pieces_mem% != 0 { stp_rx_free(r.arena, r.pq_pieces_mem%,); r.pq_pieces_mem% = 0; stp_rx_release_charge(r, STP_PQ_PIECE_STATE_BYTES,); }
    sī r.arena.memory%!=0 && r.slots%!=0 && r.shared_table%==0 { stp_memory_free((@Stp_Memory)r.arena.memory%,(@n8)r.slots%,); r.slots%=0; }
 }
 
@@ -1242,6 +1260,7 @@ prōcēdūra stp_rx_fec_add_pq(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n6
       sī s.extents%!=0 { sī stp_memory_release_step(m,(@n8)s.extents%,) { s.extents%=0; } #refer 0; }
       stp_rx_clear_payload(r,s,); r.cleanup_cursor%+=1; #refer 0;
    }
+   sī r.pq_pieces_mem%!=0 { sī stp_memory_release_step(m,r.pq_pieces_mem%,) { r.pq_pieces_mem%=0; stp_rx_release_charge(r,STP_PQ_PIECE_STATE_BYTES,); } #refer 0; }
    sī r.whole_head%!=0 {
       @Stp_Rx_Whole w=r.whole_head%;
       sī w.data%!=0 { sī stp_memory_release_step(m,w.data%,) { w.data%=0; } #refer 0; }
