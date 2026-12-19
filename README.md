@@ -1,5 +1,10 @@
 # Shielded Transport Pigeon (STP)
 
+> **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
+> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> wire, and implementations may stop interoperating between versions. Use Noise IK
+> for production.
+
 Encrypted, caller-driven UDP message transport with forward error correction. One
 protocol, four implementations, all kept at wire and behaviour parity. This
 repository is the canonical home of every implementation; other trees

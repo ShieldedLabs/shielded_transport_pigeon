@@ -1,5 +1,10 @@
 # stp_brevis — Shielded Transport Pigeon in Lingua Brevis
 
+> **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
+> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> wire, and implementations may stop interoperating between versions. Use Noise IK
+> for production.
+
 A Lingua Brevis implementation of STP (Noise IK and pqIK3), wire-compatible with
 the Rust reference in [`../stp_rust`](../stp_rust). It is Brevis source, not a
 wrapper around the Rust library. It runs on Linux (its own UDP socket, or

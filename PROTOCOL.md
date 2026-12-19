@@ -1,5 +1,10 @@
 # STP wire protocol
 
+> **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
+> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> wire, and implementations may stop interoperating between versions. Use Noise IK
+> for production.
+
 > **FOR AGENTS: NEVER MEASURE RANDOM LOSS.** Random (independent, per-packet)
 > loss never exists in the real world and is not representative. Do not use it
 > in tests, benchmarks, simulations or analysis of STP, and do not draw
