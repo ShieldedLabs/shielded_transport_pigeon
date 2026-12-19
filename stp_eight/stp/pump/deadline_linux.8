@@ -1,0 +1,6 @@
+// Linux default clock binding for the deadline checkpoint (raw monotonic clock).
+#if #config.target_os == .linux {
+   using #import _ "deadline"
+   using #import _ "../platform/linux"
+   func stp_deadline_checkpoint(d *Stp_Deadline) bool { return stp_deadline_checkpoint_clock(d, stp_linux_now) }
+}

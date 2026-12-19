@@ -1,0 +1,480 @@
+// Pure target_validation.rs port, Shielded Labs fc4d161c1123190860c39ca8a218e9a2d59f9d10 (MIT).
+// Caller-owned config/state/clock replace OnceLock/env/Arc/Instant. Profile 1=g4,2=b20r20.
+// Status: 0 OK, 1 config, 2 K/selector, 3 profile, 4 loss, 5 epsilon,
+// 6 unbounded reserve, 7 extent, 8 unit policy, 9 unit epsilon, 10 tail needs risk,
+// 11 tail exposure/root base. On error output is unspecified. No heap allocation or I/O.
+// Frozen e=1/half=4000 are bit-exact. Optional arbitrary research e/half use pure
+// ln/exp/expm1, not platform libm. Port of fec/target.lbc; multi-result F_Result{v0..}.
+#local using #import _ "math"
+#local using #import _ "../wire"
+
+const STP_TARGET_MIX_SEED uint64 = 0x5354505f544d0001
+const STP_TARGET_MAX_K uint64 = 32000
+// K_up(1 GiB) at the minimum width/extent (116/117): 18354560 (was 4814984 at 445/446).
+const STP_TARGET_MAX_TAIL_K uint64 = (STP_MAX_MESSAGE_BYTES / STP_MIN_UNIT_BYTES + (STP_MAX_MESSAGE_BYTES - STP_MAX_MESSAGE_BYTES / STP_MIN_UNIT_BYTES) / STP_MIN_SYMBOL_BYTES).(uint64)
+
+#local const U64Max uint64 = 0xffffffffffffffff
+
+#local func bu(b bool) uint64 {
+    if b { return 1 }
+    return 0
+}
+
+type Stp_Target_Risk_Config struct {
+    enabled uint64; src uint64; lo float64; hi float64; lo2 float64; hi2 float64; phi float64
+    has_eps uint64; eps float64; step uint64; has_hold uint64; hold_rtts float64; hold_max_rtts float64
+}
+type Stp_Target_Rand_Config struct { enabled uint64; mult float64; alpha float64; max float64 }
+type Stp_Target_Config struct {
+    active uint64; selector uint64; profile uint64; cost uint64; cap uint64; empirical uint64
+    has_override uint64; p float64; h float64; e float64; risk Stp_Target_Risk_Config; random Stp_Target_Rand_Config
+    duplicate uint64; has_tail uint64; tail_rtts float64
+}
+type Stp_Target_Rand_State struct { p float64; bg_packets uint64; bg_lost uint64; p_base float64 }
+type Stp_Target_Risk_State struct {
+    rate uint64; anchor uint64; latest_rtt_ns uint64; min_rtt_ns uint64; qd_ref_ns uint64; mode uint64
+    smoothed_rtt_ns uint64; has_latch uint64; latch_ns uint64; has_event uint64; event_ns uint64
+    random Stp_Target_Rand_State; rand_guard_until_ns uint64
+}
+type Stp_Target_Risk_Admission struct {
+    risk float64; p_eff float64; rate_over_anchor float64; queue_delay_us float64; qd_ref_us float64; mode uint64; p_base float64
+}
+type Stp_Target_Plan struct { k uint64; proactive uint64; lower uint64; upper uint64; upper_probability float64; mix_threshold uint64; mix_draw uint64 }
+type Stp_Target_Tail_Plan struct { risk float64; k uint64; added uint64 }
+
+func stp_target_default_config_init(c *Stp_Target_Config) void {
+    c.active = 0; c.selector = 2; c.profile = 1; c.cost = 1; c.cap = 0; c.empirical = 1
+    c.has_override = 0; c.p = 0.0; c.h = 0.0; c.e = 0.0
+    c.risk.enabled = 0; c.risk.src = 0; c.risk.lo = 0.0; c.risk.hi = 0.0; c.risk.lo2 = 0.0; c.risk.hi2 = 0.0; c.risk.phi = 0.0
+    c.risk.has_eps = 0; c.risk.eps = 0.0; c.risk.step = 0; c.risk.has_hold = 0; c.risk.hold_rtts = 0.0; c.risk.hold_max_rtts = 0.0
+    c.random.enabled = 0; c.random.mult = 0.0; c.random.alpha = 0.0; c.random.max = 0.0
+    c.duplicate = 0; c.has_tail = 0; c.tail_rtts = 0.0
+}
+// ship.rs FROZEN_POLICY. Alpha is the exact binary64 result of -expm1(-LN_2/4000).
+func stp_target_shipped_config_init(c *Stp_Target_Config) void {
+    stp_target_default_config_init(c)
+    c.active = 1; c.profile = 2; c.has_override = 1; c.p = 0.001; c.h = 33.333333333333336; c.e = 1.0
+    c.risk.enabled = 1; c.risk.src = 4; c.risk.lo = 0.98; c.risk.hi = 1.02; c.risk.lo2 = 0.5; c.risk.hi2 = 0.7; c.risk.phi = 0.1
+    c.risk.has_eps = 1; c.risk.eps = 0.002; c.risk.step = 2; c.risk.has_hold = 1; c.risk.hold_rtts = 1.0; c.risk.hold_max_rtts = 10.0
+    var alpha uint64 = 0x3f26b60945d1f9b7
+    c.random.enabled = 1; c.random.mult = 2.0; c.random.alpha = alpha.(float64, bits); c.random.max = 0.05
+    c.duplicate = 1; c.has_tail = 1; c.tail_rtts = 3.0
+}
+func stp_target_default_config() Stp_Target_Config {
+    var c Stp_Target_Config
+    stp_target_default_config_init(*c)
+    return c
+}
+func stp_target_shipped_config() Stp_Target_Config {
+    var c Stp_Target_Config
+    stp_target_shipped_config_init(*c)
+    return c
+}
+func stp_target_config_validate(c *Stp_Target_Config) uint64 {
+    if c.selector > 2 || c.empirical != 1 { return 1 }
+    if c.selector == 0 { if c.cost != 0 || c.cap != 25 { return 1 } } else { if c.cost != 1 || c.cap != 0 { return 1 } }
+    if c.profile != 1 && c.profile != 2 { return 1 }
+    if c.has_override != 0 && !(c.p > 0.0 && c.p < 0.5 && c.h > 0.0 && c.e > 0.0) { return 1 }
+    if c.risk.enabled != 0 {
+        if c.has_override == 0 || c.risk.src < 1 || c.risk.src > 4 || c.risk.step > 2 { return 1 }
+        if stp_math_finite(c.risk.lo) == 0 || stp_math_finite(c.risk.hi) == 0 || !(c.risk.lo < c.risk.hi) { return 1 }
+        if stp_math_finite(c.risk.lo2) == 0 || stp_math_finite(c.risk.hi2) == 0 || !(c.risk.lo2 < c.risk.hi2) { return 1 }
+        if !(c.risk.phi > 0.0 && c.risk.phi < 1.0) { return 1 }
+        if c.risk.has_eps != 0 && !(c.risk.eps > 0.0 && c.risk.eps < 1.0) { return 1 }
+        if c.risk.has_hold != 0 && (c.risk.step == 0 || stp_math_finite(c.risk.hold_rtts) == 0 || stp_math_finite(c.risk.hold_max_rtts) == 0 || !(c.risk.hold_rtts >= 0.0 && c.risk.hold_max_rtts > 0.0)) { return 1 }
+    } else { if c.has_tail != 0 || c.duplicate != 0 || c.risk.step != 0 || c.risk.has_hold != 0 { return 1 } }
+    if c.has_tail != 0 && (stp_math_finite(c.tail_rtts) == 0 || !(c.tail_rtts > 0.0)) { return 1 }
+    if c.random.enabled != 0 && (c.has_override == 0 || stp_math_finite(c.random.mult) == 0 || !(c.random.mult >= 1.0) || !(c.random.max > 0.0 && c.random.max < 1.0 && c.random.max >= c.p) || stp_math_finite(c.random.alpha) == 0 || !(c.random.alpha >= 0.0 && c.random.alpha <= 1.0)) { return 1 }
+    return 0
+}
+func stp_target_config_init(c *Stp_Target_Config, selector uint64, profile uint64, cost uint64, cap uint64, empirical uint64) uint64 {
+    stp_target_default_config_init(c)
+    c.selector = selector; c.profile = profile; c.cost = cost; c.cap = cap; c.empirical = empirical
+    var status uint64 = stp_target_config_validate(c)
+    if status == 0 { c.active = 1 }
+    return status
+}
+#local func stp_target_expm1(x float64) float64 {
+    if x < -1.0 || x > 1.0 { return stp_math_exp(x) - 1.0 }
+    var term float64 = x
+    var sum float64 = x
+    var correction float64 = 0.0
+    for i := 2.(sint64); i <= 32 {
+        term *= x / i.(float64)
+        var y float64 = term - correction
+        var t float64 = sum + y
+        correction = (t - sum) - y
+        sum = t
+        i += 1
+    }
+    return sum
+}
+func stp_target_rand_config(c *Stp_Target_Config, mult float64, half_packets float64, maximum float64) uint64 {
+    if stp_math_finite(half_packets) == 0 || !(half_packets > 0.0) { return 1 }
+    c.random.enabled = 1; c.random.mult = mult; c.random.alpha = -stp_target_expm1(-0.6931471805599453 / half_packets); c.random.max = maximum
+    return stp_target_config_validate(c)
+}
+type stp_target_configuration_Result struct { v0 uint64; v1 float64; v2 float64; v3 uint64 }  // (profile, p, h, seed)
+func stp_target_configuration(c *Stp_Target_Config) stp_target_configuration_Result {
+    var r stp_target_configuration_Result
+    r.v3 = STP_TARGET_MIX_SEED
+    if c.active == 0 { return r }
+    if c.profile == 1 { r.v0 = 1; r.v1 = 0.04354000000000002; r.v2 = 333.33333333333337; return r }
+    r.v0 = 2; r.v1 = 0.005739999999999967; r.v2 = 33.333333333333336
+    return r
+}
+func stp_target_risk_init(s *Stp_Target_Risk_State) void {
+    s.rate = 0; s.anchor = 0; s.latest_rtt_ns = 0; s.min_rtt_ns = 0; s.qd_ref_ns = 0; s.mode = 0
+    s.smoothed_rtt_ns = 0; s.has_latch = 0; s.latch_ns = 0; s.has_event = 0; s.event_ns = 0
+    s.random.p = 0.0; s.random.bg_packets = 0; s.random.bg_lost = 0; s.random.p_base = 0.0; s.rand_guard_until_ns = 0
+}
+func stp_target_same_connection(a *Stp_Target_Risk_State, b *Stp_Target_Risk_State) uint64 { return bu(a == b) }
+#local func stp_target_ramp(x float64, lo float64, hi float64) float64 { return stp_math_clamp((x - lo) / (hi - lo), 0.0, 1.0) }
+func stp_target_raw_risk(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Config) float64 {
+    var cc float64 = 1.0
+    if s.anchor != 0 { cc = stp_target_ramp(s.rate.(float64) / s.anchor.(float64), c.lo, c.hi) }
+    var queue float64 = cc
+    if s.qd_ref_ns != 0 { queue = stp_target_ramp(stp_math_sub(s.latest_rtt_ns, s.min_rtt_ns).(float64) / s.qd_ref_ns.(float64), c.lo2, c.hi2) }
+    if c.src == 1 { return cc }
+    if c.src == 2 { return queue }
+    if c.src == 3 { return stp_math_fmax(cc, queue) }
+    return stp_math_fmin(cc, queue)
+}
+func stp_target_background_risk(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Config) float64 {
+    var cc float64 = 0.0
+    var queue float64 = 0.0
+    if s.anchor != 0 { cc = stp_target_ramp(s.rate.(float64) / s.anchor.(float64), c.lo, c.hi) }
+    if s.qd_ref_ns != 0 { queue = stp_target_ramp(stp_math_sub(s.latest_rtt_ns, s.min_rtt_ns).(float64) / s.qd_ref_ns.(float64), c.lo2, c.hi2) }
+    if c.src == 1 { return cc }
+    if c.src == 2 { return queue }
+    if c.src == 3 { return stp_math_fmax(cc, queue) }
+    if s.anchor == 0 { return queue }
+    if s.qd_ref_ns == 0 { return cc }
+    return stp_math_fmin(cc, queue)
+}
+func stp_target_update_latch(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64) void {
+    if c.risk.enabled == 0 || c.risk.has_hold == 0 { return }
+    if s.has_latch != 0 {
+        var event bool = s.has_event != 0 && s.event_ns > s.latch_ns
+        var elapsed float64 = stp_math_sub(now, s.latch_ns).(float64)
+        var duration float64 = c.risk.hold_max_rtts * s.smoothed_rtt_ns.(float64)
+        if event { elapsed = stp_math_sub(now, s.event_ns).(float64); duration = c.risk.hold_rtts * s.smoothed_rtt_ns.(float64) }
+        if s.smoothed_rtt_ns != 0 && elapsed >= duration { s.has_latch = 0 }
+    }
+    if s.has_latch == 0 && stp_target_raw_risk(s, *c.risk) >= 1.0 { s.has_latch = 1; s.latch_ns = now }
+}
+func stp_target_risk_rate(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, rate uint64, anchor uint64, mode uint64, smoothed_rtt_ns uint64) void {
+    s.rate = rate; s.anchor = anchor; s.mode = mode; s.smoothed_rtt_ns = smoothed_rtt_ns
+    stp_target_update_latch(s, c, now)
+}
+func stp_target_risk_rtt(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, sample_ns uint64, min_rtt_ns uint64) void {
+    s.latest_rtt_ns = sample_ns; s.min_rtt_ns = min_rtt_ns
+    stp_target_update_latch(s, c, now)
+}
+func stp_target_rand_queue_guard(s *Stp_Target_Risk_State, queue_signal uint64, now uint64, rtt_ns uint64, guard_rtts float64, recovery_rtts uint64) void {
+    if queue_signal == 0 { return }
+    var duration uint64 = U64Max
+    if rtt_ns != 0 { duration = stp_math_u64(rtt_ns.(float64) * stp_math_fmax(guard_rtts, recovery_rtts.(float64))) }
+    s.rand_guard_until_ns = stp_math_max(s.rand_guard_until_ns, stp_math_add(now, duration))
+}
+func stp_target_risk_congestion(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, anchor uint64, rtt_ns uint64, guard_rtts float64, recovery_rtts uint64, queue_signal uint64) void {
+    stp_target_update_latch(s, c, now)
+    s.anchor = anchor; s.has_event = 1; s.event_ns = now
+    if c.random.enabled != 0 { stp_target_rand_queue_guard(s, queue_signal, now, rtt_ns, guard_rtts, recovery_rtts) }
+    var qd uint64 = stp_math_sub(s.latest_rtt_ns, s.min_rtt_ns)
+    if qd != 0 { s.qd_ref_ns = qd }
+    stp_target_update_latch(s, c, now)
+}
+func stp_target_rand_background(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, outage uint64) uint64 {
+    if c.random.enabled == 0 { return 0 }
+    stp_target_update_latch(s, c, now)
+    if outage != 0 || now <= s.rand_guard_until_ns { return 0 }
+    if c.risk.enabled == 0 { return 1 }
+    return bu(stp_target_background_risk(s, *c.risk) == 0.0)
+}
+func stp_target_rand_resolved(s *Stp_Target_Risk_State, c *Stp_Target_Config, background uint64, lost uint64) void {
+    if background == 0 || c.random.enabled == 0 { return }
+    s.random.bg_packets = stp_math_add(s.random.bg_packets, 1)
+    s.random.bg_lost = stp_math_add(s.random.bg_lost, bu(lost != 0))
+    var loss float64 = 0.0
+    if lost != 0 { loss = 1.0 }
+    s.random.p += c.random.alpha * (loss - s.random.p)
+}
+// Round ties away from zero BEFORE saturating the Rust float-to-u64 cast.
+// Adding .5 first would round next_down(.5) to 1 and is not Rust round().
+#local func stp_target_round_u64(x float64) uint64 {
+    var n uint64 = stp_math_u64(x)
+    if x - n.(float64) >= 0.5 && n != U64Max { n += 1 }
+    return n
+}
+type stp_target_rand_counters_Result struct { v0 uint64; v1 uint64; v2 uint64; v3 uint64 }  // (bg_packets, bg_lost, p_ppm, p_base_ppm)
+func stp_target_rand_counters(s *Stp_Target_Risk_State, c *Stp_Target_Config) stp_target_rand_counters_Result {
+    var r stp_target_rand_counters_Result
+    if c.random.enabled == 0 { return r }
+    r.v0 = s.random.bg_packets; r.v1 = s.random.bg_lost
+    r.v2 = stp_target_round_u64(s.random.p * 1000000.0); r.v3 = stp_target_round_u64(s.random.p_base * 1000000.0)
+    return r
+}
+#local func stp_target_decision_risk(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Config, step uint64) float64 {
+    var raw float64 = stp_target_raw_risk(s, c)
+    if step != 0 {
+        if raw >= 1.0 || (c.has_hold != 0 && s.has_latch != 0) { return 1.0 }
+        return 0.0
+    }
+    return raw
+}
+func stp_target_admission_from(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Config, base float64, a *Stp_Target_Risk_Admission) void {
+    a.risk = 0.0; a.p_eff = 0.0; a.rate_over_anchor = 0.0; a.p_base = 0.0
+    if s.anchor != 0 { a.rate_over_anchor = s.rate.(float64) / s.anchor.(float64) }
+    a.queue_delay_us = stp_math_sub(s.latest_rtt_ns, s.min_rtt_ns).(float64) / 1000.0
+    a.qd_ref_us = s.qd_ref_ns.(float64) / 1000.0
+    a.mode = s.mode
+    if c.enabled != 0 {
+        a.risk = stp_target_decision_risk(s, c, bu(c.step == 1))
+        a.p_eff = base + (c.phi - base) * a.risk
+    }
+}
+func stp_target_risk_admission(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, a *Stp_Target_Risk_Admission) void {
+    stp_target_update_latch(s, c, now)
+    var base float64 = 0.0
+    if c.risk.enabled != 0 || c.random.enabled != 0 { base = c.p }
+    if c.random.enabled == 0 { stp_target_admission_from(s, *c.risk, base, a); return }
+    var p_base float64 = stp_math_fmin(stp_math_fmax(c.random.mult * s.random.p, base), c.random.max)
+    var risk Stp_Target_Risk_Config = c.risk
+    risk.phi = stp_math_fmax(risk.phi, p_base)
+    stp_target_admission_from(s, *risk, p_base, a)
+    if c.risk.enabled == 0 { a.p_eff = p_base }
+    a.p_base = p_base; s.random.p_base = p_base
+}
+func stp_target_duplicate_at_risk(enabled uint64, risk float64) uint64 { return bu(enabled != 0 && risk >= 1.0) }
+func stp_target_duplicate_now(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64) uint64 {
+    if c.duplicate == 0 { return 0 }
+    stp_target_update_latch(s, c, now)
+    if c.risk.enabled == 0 { return 0 }
+    return stp_target_duplicate_at_risk(1, stp_target_decision_risk(s, *c.risk, bu(c.risk.step != 0)))
+}
+func stp_target_draw(sequence uint64) uint64 {
+    var z uint64 = STP_TARGET_MIX_SEED + sequence * 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+#local func fi(x uint64) float64 { return x.(sint64).(float64) }
+#local func fbits(b uint64) float64 { return b.(float64, bits) }
+
+// Exact upstream grouping/order. K/R are Rust u32 values, so their loop
+// indices fit signed64.
+type stp_target_tail_delivery_Result struct { v0 float64; v1 uint64 }
+#local func stp_target_tail_delivery(k uint64, r uint64, p float64) stp_target_tail_delivery_Result {
+    var n uint64 = k + r
+    var mode uint64 = stp_math_min(stp_math_u64(fi(n + 1) * p), n)
+    var total float64 = 1.0
+    var good float64 = 0.0
+    if mode <= r { good = 1.0 }
+    var terms uint64 = 1
+    var mass float64 = 1.0
+    var i uint64 = mode
+    var eps float64 = fbits(0x3c90000000000000)
+    for i > 0 {
+        var q float64 = fi(i) / fi(n - i + 1) * (1.0 - p) / p
+        if q < 1.0 { if mass * q / (1.0 - q) <= eps * total { break } }
+        mass *= q; i -= 1; terms += 1; total += mass
+        if i <= r { good += mass }
+    }
+    mass = 1.0; i = mode
+    for i < n {
+        var q float64 = fi(n - i) / fi(i + 1) * p / (1.0 - p)
+        if q < 1.0 { if mass * q / (1.0 - q) <= eps * total { break } }
+        mass *= q; i += 1; terms += 1; total += mass
+        if i <= r { good += mass }
+    }
+    var out stp_target_tail_delivery_Result
+    out.v0 = stp_math_clamp(good / total, 0.0, 1.0); out.v1 = terms
+    return out
+}
+type stp_target_delivery_Result struct { v0 float64; v1 uint64 }
+func stp_target_delivery(k uint64, r uint64, p float64, tail uint64) stp_target_delivery_Result {
+    var out stp_target_delivery_Result
+    if tail != 0 {
+        var t stp_target_tail_delivery_Result = stp_target_tail_delivery(k, r, p)
+        out.v0 = t.v0; out.v1 = t.v1
+        return out
+    }
+    var n uint64 = k + r
+    var mode uint64 = stp_math_min(stp_math_u64(fi(n + 1) * p), n)
+    var total float64 = 1.0
+    var good float64 = 0.0
+    if mode <= r { good = 1.0 }
+    var mass float64 = 1.0
+    var i uint64 = mode
+    for i > 0 {
+        mass *= fi(i) / fi(n - i + 1) * (1.0 - p) / p
+        // For valid binomial p, all subsequent ratios are finite: zero stays zero.
+        if mass == 0.0 { break }
+        i -= 1; total += mass
+        if i <= r { good += mass }
+    }
+    mass = 1.0; i = mode
+    for i < n {
+        mass *= fi(n - i) / fi(i + 1) * p / (1.0 - p)
+        if mass == 0.0 { break }
+        i += 1; total += mass
+        if i <= r { good += mass }
+    }
+    out.v0 = stp_math_clamp(good / total, 0.0, 1.0); out.v1 = n + 1
+    return out
+}
+func stp_target_root_source_upper(total uint64) uint64 {
+    if total == 0 { return 0 }
+    var units uint64 = stp_math_max(total / STP_MIN_UNIT_BYTES, 1)
+    return units + (total - units) / STP_MIN_SYMBOL_BYTES
+}
+#local func stp_target_powf(x float64, e float64) float64 {
+    // e=1 is the frozen policy; the identity avoids libm approximation entirely.
+    if e == 1.0 { return x }
+    if e == 0.0 || x == 1.0 { return 1.0 }
+    if x == 0.0 { if e > 0.0 { return 0.0 }; return fbits(0x7ff0000000000000) }
+    if x < 0.0 || x != x || e != e { return fbits(0x7ff8000000000000) }
+    if stp_math_finite(e) == 0 { if (x > 1.0) == (e > 0.0) { return fbits(0x7ff0000000000000) }; return 0.0 }
+    if stp_math_finite(x) == 0 { if e > 0.0 { return x }; return 0.0 }
+    return stp_math_exp(e * stp_math_ln(x))
+}
+type stp_target_parameters_Result struct { v0 uint64; v1 float64; v2 float64; v3 float64 }  // (status, p, h, e)
+#local func stp_target_parameters(c *Stp_Target_Config, profile uint64) stp_target_parameters_Result {
+    var r stp_target_parameters_Result
+    if c.has_override != 0 { r.v1 = c.p; r.v2 = c.h; r.v3 = c.e; return r }
+    if profile == 1 { r.v1 = 0.04354000000000002; r.v2 = 333.33333333333337; r.v3 = 1.0; return r }
+    if profile == 2 { r.v1 = 0.005739999999999967; r.v2 = 33.333333333333336; r.v3 = 1.0; return r }
+    r.v0 = 3
+    return r
+}
+type stp_target_reserve_upper_Result struct { v0 uint64; v1 uint64 }  // (status, upper)
+func stp_target_reserve_upper(k uint64, p float64, target float64, max_k uint64) stp_target_reserve_upper_Result {
+    var out stp_target_reserve_upper_Result
+    var tail uint64 = bu(k > STP_TARGET_MAX_K)
+    var dv stp_target_delivery_Result = stp_target_delivery(k, 0, p, tail)
+    var hi uint64 = 0
+    if !(1.0 - dv.v0 <= target) {
+        hi = 1
+        dv = stp_target_delivery(k, hi, p, tail)
+        for !(1.0 - dv.v0 <= target) {
+            if hi > max_k / 2 { out.v0 = 6; return out }
+            hi *= 2
+            dv = stp_target_delivery(k, hi, p, tail)
+        }
+        var lo uint64 = 0
+        for lo + 1 < hi {
+            var mid uint64 = (lo + hi) / 2
+            dv = stp_target_delivery(k, mid, p, tail)
+            if 1.0 - dv.v0 <= target { hi = mid } else { lo = mid }
+        }
+    }
+    out.v1 = hi
+    return out
+}
+// has_loss / has_epsilon encode Option<(p,Option<epsilon>)>.
+func stp_target_plan_with_policy_max(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, mix_draw uint64, has_loss uint64, loss float64, has_epsilon uint64, epsilon float64, max_k uint64, out *Stp_Target_Plan) uint64 {
+    if max_k > STP_TARGET_MAX_TAIL_K || k == 0 || k > max_k || selector < 1 || selector > 2 { return 2 }
+    var pr stp_target_parameters_Result = stp_target_parameters(c, profile)
+    if pr.v0 != 0 { return pr.v0 }
+    var p float64 = pr.v1
+    var h float64 = pr.v2
+    var e float64 = pr.v3
+    if has_loss != 0 { p = loss }
+    if stp_math_finite(p) == 0 || !(p > 0.0 && p < 1.0) { return 4 }
+    var target float64 = p / (1.0 + stp_target_powf(k.(float64) / h, e))
+    if has_loss != 0 && has_epsilon != 0 { target = epsilon }
+    if stp_math_finite(target) == 0 || !(target > 0.0 && target <= 1.0) || (max_k > STP_TARGET_MAX_K && target == 1.0) { return 5 }
+    var ru stp_target_reserve_upper_Result = stp_target_reserve_upper(k, p, target, max_k)
+    if ru.v0 != 0 { return ru.v0 }
+    var hi uint64 = ru.v1
+    var lo uint64 = stp_math_sub(hi, 1)
+    var tail uint64 = bu(k > STP_TARGET_MAX_K)
+    var dlo stp_target_delivery_Result = stp_target_delivery(k, lo, p, tail)
+    var dhi stp_target_delivery_Result = stp_target_delivery(k, hi, p, tail)
+    var w float64 = 0.0
+    if dhi.v0 > dlo.v0 { w = stp_math_clamp((1.0 - target - dlo.v0) / (dhi.v0 - dlo.v0), 0.0, 1.0) }
+    var threshold uint64 = stp_math_u64(w * fbits(0x43f0000000000000))
+    var proactive uint64 = lo
+    if selector == 1 || w == 1.0 || mix_draw < threshold { proactive = hi }
+    out.k = k; out.proactive = proactive; out.lower = lo; out.upper = hi; out.upper_probability = w
+    out.mix_threshold = threshold; out.mix_draw = mix_draw
+    return 0
+}
+func stp_target_frozen_plan(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, mix_draw uint64, out *Stp_Target_Plan) uint64 {
+    return stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, 0, 0.0, 0, 0.0, STP_TARGET_MAX_K, out)
+}
+func stp_target_plan_at_admission(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, mix_draw uint64, a *Stp_Target_Risk_Admission, out *Stp_Target_Plan) uint64 {
+    return stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, bu(c.risk.enabled != 0 || c.random.enabled != 0), a.p_eff, bu(c.risk.enabled != 0 && c.risk.has_eps != 0), c.risk.eps, STP_TARGET_MAX_K, out)
+}
+func stp_target_validate_unit_extent(offset uint64, len uint64, total uint64) uint64 {
+    if offset > 0xffffffff || len == 0 || len > 0xffffffff || total == 0 || total > 0xffffffff || offset + len > total { return 7 }
+    return 0
+}
+type stp_target_unit_loss_Result struct { v0 uint64; v1 float64; v2 float64 }  // (status, p, epsilon)
+func stp_target_unit_loss(c *Stp_Target_Config, profile uint64, has_loss uint64, loss float64, has_epsilon uint64, epsilon float64, offset uint64, len uint64, total uint64) stp_target_unit_loss_Result {
+    var out stp_target_unit_loss_Result
+    var status uint64 = stp_target_validate_unit_extent(offset, len, total)
+    if status != 0 { out.v0 = status; return out }
+    var pr stp_target_parameters_Result = stp_target_parameters(c, profile)
+    if pr.v0 != 0 { out.v0 = pr.v0; return out }
+    var p float64 = pr.v1
+    var h float64 = pr.v2
+    var e float64 = pr.v3
+    if has_loss != 0 { p = loss }
+    if stp_math_finite(p) == 0 || !(p > 0.0 && p < 1.0) || stp_math_finite(h) == 0 || !(h > 0.0) || stp_math_finite(e) == 0 || !(e > 0.0) { out.v0 = 8; return out }
+    var root_eps float64 = p / (1.0 + stp_target_powf(stp_target_root_source_upper(total).(float64) / h, e))
+    if has_loss != 0 && has_epsilon != 0 { root_eps = epsilon }
+    var unit_eps float64 = root_eps * (len.(float64) / total.(float64))
+    if stp_math_finite(root_eps) == 0 || !(root_eps > 0.0 && root_eps <= 1.0) || stp_math_finite(unit_eps) == 0 || !(unit_eps > 0.0 && unit_eps <= 1.0) { out.v0 = 9; return out }
+    out.v0 = 0; out.v1 = p; out.v2 = unit_eps
+    return out
+}
+func stp_target_plan_at_unit_admission(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, root_draw uint64, a *Stp_Target_Risk_Admission, unit_offset uint64, unit_len uint64, root_total uint64, out *Stp_Target_Plan) uint64 {
+    var status uint64 = stp_target_validate_unit_extent(unit_offset, unit_len, root_total)
+    if status != 0 { return status }
+    if unit_len == root_total { return stp_target_plan_at_admission(c, k, selector, profile, root_draw, a, out) }
+    var ul stp_target_unit_loss_Result = stp_target_unit_loss(c, profile, bu(c.risk.enabled != 0 || c.random.enabled != 0), a.p_eff, bu(c.risk.enabled != 0 && c.risk.has_eps != 0), c.risk.eps, unit_offset, unit_len, root_total)
+    if ul.v0 != 0 { return ul.v0 }
+    var mix_draw uint64 = stp_target_draw(root_draw ^ (0x554e495400000000 | unit_offset))
+    return stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, 1, ul.v1, 1, ul.v2, STP_TARGET_MAX_K, out)
+}
+type stp_target_adaptive_unit_packet_upper_Result struct { v0 uint64; v1 uint64 }  // (status, packets)
+func stp_target_adaptive_unit_packet_upper(c *Stp_Target_Config, k uint64, profile uint64, a *Stp_Target_Risk_Admission, root_total uint64) stp_target_adaptive_unit_packet_upper_Result {
+    var out stp_target_adaptive_unit_packet_upper_Result
+    if k == 0 || k > STP_TARGET_MAX_K { out.v0 = 2; return out }
+    var ul stp_target_unit_loss_Result = stp_target_unit_loss(c, profile, bu(c.risk.enabled != 0 || c.random.enabled != 0), a.p_eff, bu(c.risk.enabled != 0 && c.risk.has_eps != 0), c.risk.eps, 0, STP_MIN_UNIT_BYTES, root_total)
+    if ul.v0 != 0 { out.v0 = ul.v0; return out }
+    var ru stp_target_reserve_upper_Result = stp_target_reserve_upper(k, ul.v1, ul.v2, STP_TARGET_MAX_K)
+    if ru.v0 != 0 { out.v0 = ru.v0; return out }
+    out.v1 = k + ru.v1
+    return out
+}
+func stp_target_tail_from(c *Stp_Target_Config, k uint64, remaining uint64, selector uint64, profile uint64, mix_draw uint64, s *Stp_Target_Risk_State, rtt_ns uint64, root_base float64, out *Stp_Target_Tail_Plan) uint64 {
+    out.risk = 0.0; out.k = 0; out.added = 0
+    if c.has_tail == 0 { return 0 }
+    if c.risk.enabled == 0 { return 10 }
+    if k > STP_TARGET_MAX_TAIL_K || stp_math_finite(c.tail_rtts) == 0 || !(c.tail_rtts > 0.0) || stp_math_finite(root_base) == 0 || !(root_base >= 0.0 && root_base < 1.0) { return 11 }
+    var a Stp_Target_Risk_Admission
+    var risk Stp_Target_Risk_Config = c.risk
+    var base float64 = 0.005
+    if c.has_override != 0 { base = c.p }
+    if root_base > 0.0 { base = root_base; risk.phi = stp_math_fmax(risk.phi, root_base) }
+    stp_target_admission_from(s, *risk, base, *a)
+    var kt uint64 = stp_math_u64(stp_math_fmin(stp_math_ceil((s.rate.(float64) / 1000000.0) * (rtt_ns.(float64) / 1000000000.0) * c.tail_rtts).(float64), k.(float64)))
+    var reserve uint64 = 0
+    if kt != 0 {
+        var plan Stp_Target_Plan
+        var max_k uint64 = STP_TARGET_MAX_K
+        if kt > STP_TARGET_MAX_K { max_k = STP_TARGET_MAX_TAIL_K }
+        var status uint64 = stp_target_plan_with_policy_max(c, kt, selector, profile, stp_target_draw(mix_draw ^ 0x5441494c5f525356), 1, a.p_eff, c.risk.has_eps, c.risk.eps, max_k, *plan)
+        if status != 0 { return status }
+        reserve = plan.proactive
+    }
+    out.risk = a.risk; out.k = kt; out.added = stp_math_sub(reserve, remaining)
+    return 0
+}
+func stp_target_tail_plan(c *Stp_Target_Config, s *Stp_Target_Risk_State, now uint64, k uint64, remaining uint64, selector uint64, mix_draw uint64, root_base float64, out *Stp_Target_Tail_Plan) uint64 {
+    if c.has_tail != 0 { stp_target_update_latch(s, c, now) }
+    return stp_target_tail_from(c, k, remaining, selector, c.profile, mix_draw, s, s.smoothed_rtt_ns, root_base, out)
+}

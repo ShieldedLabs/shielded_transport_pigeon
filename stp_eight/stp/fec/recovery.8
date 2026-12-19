@@ -1,0 +1,444 @@
+// Ported from fec/recovery.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "math"
+using #import _ "../wire"
+// Small probe size and recovery floor: the minimum TU (stage 2; was 512).
+const STP_RECOVERY_SMALL = STP_MIN_TU_BYTES
+const STP_RECOVERY_PERIOD = 250000000
+const STP_RECOVERY_STARTUP_TU = 1204
+type StpRecoverySent struct {
+    sequence uint64 // packet sequence+1; 0 = empty, so a zero table is empty (Brevis 577f5b64f)
+    time uint64
+    bytes uint16
+    ordinary uint8
+    generic uint8
+    acknowledged uint8
+}
+
+type StpRecovery struct {
+    records [4096]StpRecoverySent
+    generic_cursor uint64
+    generic_count uint64
+    generic_srtt uint64
+    generic_rttvar uint64
+    next_probe uint64
+    probe_current uint64
+    upward_after uint64
+    recent_upper uint64
+    upper_until uint64
+    boundary_after uint64
+    boundary_failures uint64
+    last_large_progress uint64
+    startup uint64 // Candidate=0, Issued=1, Prompt=2, Done=3
+    geometry uint64 // FirstTrial=0, PromptSecond=2, SecondIssued=3, Done=4
+    ceiling uint64 // local UDP payload ceiling; upstream new_connection(now, ceiling)
+}
+
+#local func stp_recovery_clear(r *StpRecovery) void {
+    stp_fill(r.records.data.([*]uint8), 4096 * sizeof(StpRecoverySent).(uint64), 0)
+    (r).generic_cursor = (0).(uint64)
+    (r).generic_count = (0).(uint64)
+}
+
+func stp_recovery_init(r *StpRecovery, now uint64, new_connection uint64) void {
+    stp_recovery_init_ready(r, now, new_connection, false)
+}
+
+func stp_recovery_init_ready(r *StpRecovery, now uint64, new_connection uint64, precleared bool) void {
+    if (precleared == false) {
+        stp_recovery_clear(r)
+    }
+    (r).generic_cursor = (0).(uint64)
+    (r).generic_count = (0).(uint64)
+    (r).generic_srtt = (0).(uint64)
+    (r).generic_rttvar = (0).(uint64)
+    (r).next_probe = now
+    (r).probe_current = (0).(uint64)
+    (r).upward_after = (0).(uint64)
+    (r).recent_upper = (0).(uint64)
+    (r).upper_until = (0).(uint64)
+    (r).boundary_after = (0).(uint64)
+    (r).boundary_failures = (0).(uint64)
+    (r).last_large_progress = now
+    (r).startup = (3).(uint64)
+    (r).geometry = (4).(uint64)
+    (r).ceiling = (9216).(uint64)
+    if (new_connection != 0) {
+        (r).startup = (0).(uint64)
+        (r).geometry = (0).(uint64)
+    }
+}
+
+// A ceiling at the minimum-TU floor leaves no startup trial (upstream new_connection).
+func stp_recovery_set_ceiling(r *StpRecovery, ceiling uint64) void {
+    (r).ceiling = ceiling
+    if (ceiling <= STP_RECOVERY_SMALL) {
+        (r).startup = (3).(uint64)
+        (r).geometry = (4).(uint64)
+    }
+}
+
+func stp_recovery_upward_retry_delay(failures uint64) uint64 {
+    var f uint64 = stp_math_min(failures, (11).(uint64))
+    return stp_math_min(stp_math_max(((f * f) * (250000000).(uint64)), (500000000).(uint64)), (30000000000).(uint64))
+}
+
+#local func stp_recovery_boundary_delay(failures uint64, generic_budget uint64) uint64 {
+    return stp_math_min(stp_math_mul(stp_math_max(generic_budget, (5000000000).(uint64)), ((1).(uint64) << stp_math_min(failures, (3).(uint64)))), (30000000000).(uint64))
+}
+
+func stp_recovery_sent(r *StpRecovery, sequence uint64, bytes uint64, now uint64, ordinary uint64, generic uint64) void {
+    assert((bytes <= 65535))
+    var record StpRecoverySent
+    (record).sequence = sequence + 1
+    (record).time = now
+    (record).bytes = (bytes).(uint16)
+    (record).ordinary = (ordinary).(uint8)
+    (record).generic = (generic).(uint8)
+    (record).acknowledged = (0).(uint8)
+    ((r).records)[(sequence % (3840).(uint64))] = record
+    if (generic != 0) {
+        ((r).records)[((3840).(uint64) + (r).generic_cursor)] = record
+        (r).generic_cursor = (((r).generic_cursor + (1).(uint64)) % (256).(uint64))
+        (r).generic_count = stp_math_min(((r).generic_count + (1).(uint64)), (256).(uint64))
+    }
+}
+
+#local func stp_recovery_generic_index(r *StpRecovery, sequence uint64) uint64 {
+    var oldest uint64 = (0).(uint64)
+    if ((r).generic_count == 256) {
+        oldest = (r).generic_cursor
+    }
+    var lo uint64 = (0).(uint64)
+    var hi uint64 = (r).generic_count
+    for (lo < hi) {
+        var mid uint64 = (lo + ((hi - lo) / (2).(uint64)))
+        var index uint64 = ((3840).(uint64) + ((oldest + mid) % (256).(uint64)))
+        if ((((r).records)[index]).sequence < sequence + 1) {
+            lo = (mid + (1).(uint64))
+        } else if ((((r).records)[index]).sequence > sequence + 1) {
+            hi = mid
+        } else {
+            return index
+        }
+    }
+    return (4096).(uint64)
+}
+
+func stp_recovery_stall_budget(r *StpRecovery) uint64 {
+    var v uint64 = stp_math_add((r).generic_srtt, stp_math_mul((r).generic_rttvar, (4).(uint64)))
+    v = stp_math_max(v, stp_math_add(stp_math_mul((r).generic_srtt, (2).(uint64)), (10000000).(uint64)))
+    return stp_math_min(stp_math_max((1000000000).(uint64), v), (30000000000).(uint64))
+}
+
+#local func stp_recovery_observe_rtt(r *StpRecovery, raw uint64) void {
+    var sample uint64 = stp_math_max(raw, (100000).(uint64))
+    if ((r).generic_srtt == 0) {
+        (r).generic_srtt = sample
+        (r).generic_rttvar = (sample / (2).(uint64))
+    } else {
+        var diff uint64 = (stp_math_sub((r).generic_srtt, sample) | stp_math_sub(sample, (r).generic_srtt))
+        (r).generic_rttvar = (stp_math_add(stp_math_mul((r).generic_rttvar, (3).(uint64)), diff) / (4).(uint64))
+        (r).generic_srtt = (stp_math_add(stp_math_mul((r).generic_srtt, (7).(uint64)), sample) / (8).(uint64))
+    }
+}
+
+type stp_recovery_sent_time_Result struct { v0 uint64; v1 uint64 }
+func stp_recovery_sent_time(r *StpRecovery, sequence uint64) stp_recovery_sent_time_Result {
+    var i uint64 = (sequence % (3840).(uint64))
+    if ((((r).records)[i]).sequence == sequence + 1) {
+        return stp_recovery_sent_time_Result{v0: (((r).records)[i]).time, v1: (1).(uint64)}
+    }
+    i = stp_recovery_generic_index(r, sequence)
+    if (i < 4096) {
+        return stp_recovery_sent_time_Result{v0: (((r).records)[i]).time, v1: (1).(uint64)}
+    }
+    return stp_recovery_sent_time_Result{v0: (0).(uint64), v1: (0).(uint64)}
+}
+
+type stp_recovery_sent_bytes_Result struct { v0 uint64; v1 uint64 }
+func stp_recovery_sent_bytes(r *StpRecovery, sequence uint64) stp_recovery_sent_bytes_Result {
+    var i uint64 = (sequence % (3840).(uint64))
+    if ((((r).records)[i]).sequence == sequence + 1) {
+        return stp_recovery_sent_bytes_Result{v0: ((((r).records)[i]).bytes).(uint64), v1: (1).(uint64)}
+    }
+    i = stp_recovery_generic_index(r, sequence)
+    if (i < 4096) {
+        return stp_recovery_sent_bytes_Result{v0: ((((r).records)[i]).bytes).(uint64), v1: (1).(uint64)}
+    }
+    return stp_recovery_sent_bytes_Result{v0: (0).(uint64), v1: (0).(uint64)}
+}
+
+func stp_recovery_is_generic(r *StpRecovery, sequence uint64) uint64 {
+    var i uint64 = (sequence % (3840).(uint64))
+    if ((((r).records)[i]).sequence == sequence + 1) {
+        return ((((r).records)[i]).generic).(uint64)
+    }
+    return ((stp_recovery_generic_index(r, sequence) < 4096)).(uint64)
+}
+
+func stp_recovery_probe_size(r *StpRecovery, current uint64) uint64 {
+    if ((r).probe_current != 0) {
+        return current
+    }
+    return (STP_RECOVERY_SMALL).(uint64)
+}
+
+func stp_recovery_scheduled_probe_sent(r *StpRecovery, now uint64, bytes uint64) void {
+    (r).next_probe = stp_math_add(now, (250000000).(uint64))
+    (r).probe_current = ((bytes == STP_RECOVERY_SMALL)).(uint64)
+}
+
+func stp_recovery_large_stalled(r *StpRecovery, now uint64) uint64 {
+    return ((stp_math_sub(now, (r).last_large_progress) >= stp_recovery_stall_budget(r))).(uint64)
+}
+
+func stp_recovery_upward_fresh(r *StpRecovery, sent uint64, now uint64) uint64 {
+    return ((((sent != 0) && (sent != 0xffffffffffffffff)) && (stp_math_sub(now, sent) <= stp_math_add(stp_recovery_stall_budget(r), (1000000000).(uint64))))).(uint64)
+}
+
+func stp_recovery_can_promote(r *StpRecovery, bytes uint64, sent uint64, now uint64) uint64 {
+    return ((((now >= (r).upward_after) || ((now < (r).upper_until) && (bytes < (r).recent_upper))) && (stp_recovery_upward_fresh(r, sent, now) != 0))).(uint64)
+}
+
+type stp_recovery_upward_plan_Result struct { v0 uint64; v1 uint64; v2 uint64 }
+func stp_recovery_upward_plan(r *StpRecovery, current uint64, last uint64, failures uint64, now uint64) stp_recovery_upward_plan_Result {
+    if (current >= (r).ceiling) {
+        return stp_recovery_upward_plan_Result{v0: (0).(uint64), v1: (0).(uint64), v2: (0).(uint64)}
+    }
+    var size uint64 = (0).(uint64)
+    var due uint64 = (0).(uint64)
+    if (((r).recent_upper > current) && (((r).recent_upper - current) <= 8)) {
+        size = (r).recent_upper
+        due = stp_math_max(stp_math_max((r).boundary_after, (r).upward_after), stp_math_add(last, stp_recovery_upward_retry_delay((0).(uint64))))
+    } else {
+        var _local_1 [6]uint64
+        var coarse []uint64 = _local_1[:]
+        (coarse)[0] = (1452).(uint64)
+        (coarse)[1] = (1472).(uint64)
+        (coarse)[2] = (2048).(uint64)
+        (coarse)[3] = (4096).(uint64)
+        (coarse)[4] = (8192).(uint64)
+        (coarse)[5] = (9216).(uint64)
+        for var i uint64 = (0).(uint64); (i < 6) {
+            if ((coarse)[i] > current) {
+                size = (coarse)[i]
+                break
+            }
+            i += (1).(uint64)
+        }
+        if (size == 0) {
+            return stp_recovery_upward_plan_Result{v0: (0).(uint64), v1: (0).(uint64), v2: (0).(uint64)}
+        }
+        if ((now < (r).upper_until) && ((r).recent_upper > current)) {
+            if (((r).recent_upper - current) > 8) {
+                size = (current + (((r).recent_upper - current) / (2).(uint64)))
+                due = stp_math_add(last, stp_recovery_upward_retry_delay((0).(uint64)))
+            } else {
+                due = stp_math_max(stp_math_max((r).upper_until, (r).upward_after), stp_math_add(last, stp_recovery_upward_retry_delay(failures)))
+            }
+        } else {
+            due = stp_math_max((r).upward_after, stp_math_add(last, stp_recovery_upward_retry_delay(failures)))
+        }
+    }
+    if ((((r).startup == 0) && (current == STP_RECOVERY_SMALL)) && (last == 0)) {
+        size = (1204).(uint64)
+    } else if ((((r).startup == 2) && (current == 1204)) && (size == 1452)) {
+        due = stp_math_max((r).upward_after, last)
+    }
+    return stp_recovery_upward_plan_Result{v0: stp_math_min(size, (r).ceiling), v1: due, v2: (1).(uint64)}
+}
+
+func stp_recovery_startup_state(r *StpRecovery) uint64 {
+    return (r).startup
+}
+
+func stp_recovery_assessment_unresolved(r *StpRecovery) uint64 {
+    return (((r).startup <= 1)).(uint64)
+}
+
+func stp_recovery_geometry_guard(r *StpRecovery) uint64 {
+    return (((r).geometry != 4)).(uint64)
+}
+
+func stp_recovery_startup_cancel(r *StpRecovery) void {
+    (r).startup = (3).(uint64)
+    (r).geometry = (4).(uint64)
+}
+
+// Upstream refresh_startup: at the ceiling, or once the prompt second trial is
+// not exactly 1204 -> min(1452, ceiling) and due, the startup state is over.
+func stp_recovery_refresh_startup(r *StpRecovery, current uint64, last uint64, failures uint64, now uint64) void {
+    if (current >= (r).ceiling) {
+        stp_recovery_startup_cancel(r)
+        return
+    }
+    if ((r).geometry != 2) {
+        return
+    }
+    var plan = stp_recovery_upward_plan(r, current, last, failures, now)
+    if ((((plan.v2 == 0) || (current != 1204)) || (plan.v0 != stp_math_min((1452).(uint64), (r).ceiling))) || (plan.v1 > now)) {
+        stp_recovery_startup_cancel(r)
+    }
+}
+
+func stp_recovery_upward_issued(r *StpRecovery, size uint64) void {
+    if (((r).geometry == 0) && (size == stp_math_min((1204).(uint64), (r).ceiling))) {
+        (r).geometry = (0).(uint64)
+    } else if (((r).geometry == 2) && (size == stp_math_min((1452).(uint64), (r).ceiling))) {
+        (r).geometry = (3).(uint64)
+    } else {
+        (r).geometry = (4).(uint64)
+    }
+    if (((r).startup == 0) && (size == stp_math_min((1204).(uint64), (r).ceiling))) {
+        (r).startup = (1).(uint64)
+    } else {
+        (r).startup = (3).(uint64)
+    }
+}
+
+func stp_recovery_upward_finished(r *StpRecovery, size uint64, promoted uint64) void {
+    var prompt bool = (((promoted != 0) && (size == 1204)) && ((r).ceiling > 1204))
+    if (((r).geometry == 0) && prompt) {
+        (r).geometry = (2).(uint64)
+    } else {
+        (r).geometry = (4).(uint64)
+    }
+    if ((r).startup == 1) {
+        (r).startup = (3).(uint64)
+        if prompt {
+            (r).startup = (2).(uint64)
+        }
+    }
+}
+
+#local func stp_recovery_arm_boundary(r *StpRecovery, current uint64, now uint64) void {
+    if (((r).recent_upper > current) && (((r).recent_upper - current) <= 8)) {
+        if ((r).boundary_after == 0) {
+            (r).boundary_after = stp_math_add(now, stp_recovery_boundary_delay((r).boundary_failures, stp_recovery_stall_budget(r)))
+        }
+    } else {
+        (r).boundary_after = (0).(uint64)
+        (r).boundary_failures = (0).(uint64)
+    }
+}
+
+func stp_recovery_upward_failed(r *StpRecovery, current uint64, bytes uint64, now uint64) void {
+    if (bytes <= current) {
+        return
+    }
+    var boundary uint64 = ((((((r).boundary_after != 0) && (bytes == (r).recent_upper)) && ((r).recent_upper > current)) && (((r).recent_upper - current) <= 8))).(uint64)
+    if ((now < (r).upper_until) && ((r).recent_upper > current)) {
+        (r).recent_upper = stp_math_min((r).recent_upper, bytes)
+    } else {
+        (r).recent_upper = bytes
+    }
+    (r).upper_until = stp_math_add(now, (30000000000).(uint64))
+    if (boundary != 0) {
+        (r).boundary_failures = stp_math_add((r).boundary_failures, (1).(uint64))
+        (r).boundary_after = stp_math_add(now, stp_recovery_boundary_delay((r).boundary_failures, stp_recovery_stall_budget(r)))
+    } else {
+        stp_recovery_arm_boundary(r, current, now)
+    }
+}
+
+func stp_recovery_effective_tu(r *StpRecovery, old uint64, new uint64, now uint64) void {
+    if (new < old) {
+        (r).startup = (3).(uint64)
+        (r).geometry = (4).(uint64)
+        (r).recent_upper = old
+        (r).upper_until = stp_math_add(now, (30000000000).(uint64))
+        (r).boundary_after = (0).(uint64)
+        (r).boundary_failures = (0).(uint64)
+    } else if (new >= (r).recent_upper) {
+        (r).recent_upper = (0).(uint64)
+        (r).upper_until = (0).(uint64)
+        (r).boundary_after = (0).(uint64)
+        (r).boundary_failures = (0).(uint64)
+    }
+    stp_recovery_arm_boundary(r, new, now)
+}
+
+func stp_recovery_ready(r *StpRecovery, now uint64, current uint64) uint64 {
+    if ((current <= STP_RECOVERY_SMALL) || (stp_recovery_large_stalled(r, now) == 0)) {
+        return (0).(uint64)
+    }
+    var stall uint64 = stp_recovery_stall_budget(r)
+    var age_max uint64 = (stall + (1000000000).(uint64))
+    var failures uint64 = (0).(uint64)
+    var positives uint64 = (0).(uint64)
+    for var i uint64 = (3840).(uint64); (i < 4096) {
+        var s *StpRecoverySent = *(((r).records)[i])
+        var age uint64 = stp_math_sub(now, (s).time)
+        i += (1).(uint64)
+        if (((s).sequence == 0) || ((s).time <= (r).last_large_progress)) {
+            continue
+        }
+        if ((((s).acknowledged != 0) && ((s).bytes == STP_RECOVERY_SMALL)) && (age <= age_max)) {
+            positives += (1).(uint64)
+        } else if (((((s).acknowledged == 0) && (((s).bytes).(uint64) == current)) && (age >= stall)) && (age <= (stall + (2000000000).(uint64)))) {
+            failures += (1).(uint64)
+        }
+    }
+    return (((failures >= 2) && (positives >= 2))).(uint64)
+}
+
+func stp_recovery_acknowledged(r *StpRecovery, sequence uint64, now uint64, current uint64) uint64 {
+    var index uint64 = (sequence % (3840).(uint64))
+    var sent StpRecoverySent
+    (sent).sequence = 0
+    (sent).generic = (0).(uint8)
+    if ((((r).records)[index]).sequence == sequence + 1) {
+        sent = ((r).records)[index]
+        (((r).records)[index]).sequence = 0
+        (((r).records)[index]).time = (0).(uint64)
+        (((r).records)[index]).bytes = (0).(uint16)
+        (((r).records)[index]).ordinary = (0).(uint8)
+        (((r).records)[index]).generic = (0).(uint8)
+        (((r).records)[index]).acknowledged = (0).(uint8)
+    }
+    if (((sent).generic != 0) || ((sent).sequence == 0)) {
+        index = stp_recovery_generic_index(r, sequence)
+        if (index == 4096) {
+            (r).last_large_progress = now
+            return (0).(uint64)
+        }
+        if ((((r).records)[index]).acknowledged != 0) {
+            return (0).(uint64)
+        }
+        sent = ((r).records)[index]
+        (((r).records)[index]).acknowledged = (1).(uint8)
+        var raw uint64 = stp_math_sub(now, (sent).time)
+        if (raw > 31000000000) {
+            return (0).(uint64)
+        }
+        stp_recovery_observe_rtt(r, raw)
+    }
+    if (stp_math_sub(now, (sent).time) > (stp_recovery_stall_budget(r) + (1000000000).(uint64))) {
+        return (0).(uint64)
+    }
+    if (((sent).bytes > STP_RECOVERY_SMALL) && (((sent).ordinary != 0) || (((sent).generic != 0) && (((sent).bytes).(uint64) == current)))) {
+        (r).last_large_progress = now
+        return (0).(uint64)
+    }
+    if ((sent).bytes != STP_RECOVERY_SMALL) {
+        return (0).(uint64)
+    }
+    return stp_recovery_ready(r, now, current)
+}
+
+func stp_recovery_downshifted(r *StpRecovery, now uint64) void {
+    (r).upward_after = stp_math_add(now, (10000000000).(uint64))
+    stp_recovery_clear(r)
+    (r).last_large_progress = now
+    (r).startup = (3).(uint64)
+    (r).geometry = (4).(uint64)
+}
+
+// Outage resumption keeps the current TU (spec 3.16.3). Probes sent while the
+// peer was unreachable are ignored outage loss, not size-selective evidence:
+// a stalled peer can lose the current-TU outage probes and later receipt the
+// small ones, which would otherwise read as a blackhole and shrink to the minimum TU.
+// Only probes sent after resumption may count toward a downshift.
+func stp_recovery_outage_resumed(r *StpRecovery, now uint64) void {
+    (r).last_large_progress = now
+}

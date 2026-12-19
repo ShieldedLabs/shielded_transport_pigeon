@@ -1,0 +1,2437 @@
+// Ported from connection.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "association"
+using #import _ "wire"
+using #import _ "crypto/wipe"
+using #import _ "wirehair/codec"
+using #import _ "sequence"
+using #import _ "ack"
+using #import _ "connection_cc"
+using #import _ "cc_delay"
+using #import _ "cc_rate_cap"
+using #import _ "pool_window"
+using #import _ "receive/receiver"
+using #import _ "send/queue"
+using #import _ "send/framing"
+using #import _ "send/repair"
+using #import _ "send/policy"
+using #import _ "send/multi"
+using #import _ "send/fair"
+using #import _ "packet_crypto"
+using #import _ "fec/congestion"
+using #import _ "fec/adaptive"
+using #import _ "fec/target"
+using #import _ "fec/recovery"
+using #import _ "fec/math"
+using #import _ "statistics"
+type Stp_Connection_Queue_Config struct {
+    sources *Stp_Send_Source
+    source_count uint64
+    units *Stp_Send_Unit
+    unit_count uint64
+    tags *Stp_Send_Tag
+    tag_count uint64
+    target_us uint64
+    min_bytes uint64
+    max_bytes uint64
+    fec bool
+}
+
+type Stp_Connection_Config struct {
+    applications Stp_Applications
+    monotonic_clock func() uint64
+    incremental uint64
+    maximum uint64
+    // RX-only admission maximum applied before the core can see any packet:
+    // 0 = maximum (legacy); else 1..maximum. maximum stays the absolute RX
+    // resource ceiling and the TX limit. Never rewritten by runtime policy.
+    receive_maximum uint64
+    rx_workspace [*]uint8
+    rx_bytes uint64
+    process_budget *Stp_Receive_Budget
+    codec_pool [*]uint8
+    rx_slots uint64 // 0 preserves the 1024-entry legacy RX table
+    rx_work [*]uint8
+    prepared_slots [*]uint8
+    setup_precleared uint64
+    // Arena state kept on the caller's config by connection_setup: arena_zero=1
+    // means every byte setup would clear is known zero (fresh OS pages or a
+    // discard); any init writes the arena, so it resets the flag. arena_epoch
+    // counts discards so an in-flight setup can notice and fail (Brevis 1952b2ed8).
+    arena_zero uint64
+    arena_epoch uint64
+    codec_work [*]uint8
+    memory [*]uint8
+    sources *Stp_Send_Source
+    source_count uint64
+    units *Stp_Send_Unit
+    unit_count uint64
+    send_tags *Stp_Send_Tag
+    tag_count uint64
+    codec_workspace [*]uint8
+    codec_bytes uint64
+    target_us uint64
+    min_bytes uint64
+    max_bytes uint64
+    max_pps uint64 // fixed constructor bound
+    have_max_pps bool
+    // Runtime-replaceable caps; the connection sends at most
+    // min(max_pps, out_per_connection). lb-cc enforces out_total and in_*.
+    rate_limits Stp_Rate_Limits
+    // The endpoint's Stp_Rate_Share (pump-wide outgoing level, incoming total meter); null: none.
+    rate_share [*]uint8
+    expected_send_bytes_per_second uint64
+    max_udp_payload uint64
+    queue_count uint64
+    queue_configs *Stp_Connection_Queue_Config
+    queues *Stp_Send_Queue
+    policies *Stp_Send_Policy
+    // Incremental receive: codec/backing quanta one received frame may run per
+    // visit before it yields (0/1: one, the bounded-latency Serenum default).
+    // A yield costs the pump a full connection service, so a fast host batches.
+    rx_quanta uint64
+}
+
+type Stp_Connection_Tx struct {
+    data [*]uint8
+    len uint64
+    dscp uint64
+    ecn bool
+    kind uint64
+}
+
+type Stp_Connection_Event struct {
+    kind uint64
+    data [*]uint8
+    len uint64
+    token uint64
+    reason uint64
+    magic2 uint64
+}
+
+type Stp_Connection struct {
+    stats Stp_Connection_Stats
+    rx_tracker Stp_Rx_Seq_Tracker
+    stats_pacing_active bool
+    stats_pacing_first uint64
+    fec_active bool
+    fec_serviced bool
+    association Stp_Association
+    config Stp_Connection_Config
+    cc Stp_Connection_CC
+    rx Stp_Receiver
+    queue Stp_Send_Queue
+    ids Stp_Send_Ids
+    ack Stp_Ack_Receiver
+    canonical Stp_Replay_Space
+    fec StpFecState
+    policy Stp_Send_Policy
+    send Stp_Send_Multi
+    primary *Stp_Send_Policy
+    tag_capacity uint64
+    symbol [9216]uint8
+    duplicate [9216]uint8
+    quiet_since_ns uint64
+    locally_blocked bool
+    startup_packets uint64
+    idle_probe_stage uint64
+    idle_probe_last_ns uint64
+    idle_probe_app_frontier uint64
+    network_pacing_ns uint64
+    network_credit uint64
+    network_debt uint64
+    network_seed uint64
+    network_maintenance_exempt_bytes uint64
+    send_tu uint64
+    shrink_phase uint64
+    shrink_queue uint64
+    shrink_cursor uint64
+    shrink_source uint64
+    shrink_after uint64
+    shrink_payload uint64
+    shrink_repeat uint64
+    reserve_phase uint64
+    reserve_cursor uint64
+    reserve_canonical uint64
+    release_queue uint64
+    destroy_queue uint64
+    destroy_source uint64
+    close_phase uint64
+    close_queue uint64
+    close_cursor uint64
+    initialized uint64
+    protocol_ready uint64
+    connected_event uint64
+    closed_event uint64
+    close_reason uint64
+    event_kind uint64
+    event_source uint64
+    released Stp_Connection_Event
+    message Stp_Receive_Result
+    receive_payload [9216]uint8
+    receive_plain [*]uint8
+    receive_len uint64
+    receive_cursor uint64
+    receive_pending uint64
+    receive_nonce uint64
+    receive_now uint64
+    receive_bytes uint64
+    receive_ce bool
+    receive_withhold bool
+    suppress_wholes bool
+    application_full bool
+    ack_timer uint64
+    ack_sequence uint64
+    active_ack_feedback bool
+    transmit_payload [9216]uint8
+    transmit_packet [9216]uint8
+    transmit_len uint64
+    transmit_kind uint64
+    transmit_dscp uint64
+    transmit_ecn bool
+    transmit_nonce uint64
+    transmit_tag_id uint64
+    transmit_tag_ordinal uint64
+    transmit_has_tag bool
+    last_sent_data_ns uint64
+    last_could_send_ns uint64
+    last_maintenance_ns uint64
+    local_service_has_data uint64
+    pass_open uint64
+    pass_has_data uint64
+    local_service_fill_empty uint64
+    local_service_drops_before uint64
+    local_service_budget_reason uint64
+    // A mid-pass plan holds service_now until the pass end or the owner's
+    // visit end reads the clock once (stp_connection_local_settle).
+    local_plan_lazy uint64
+    local_plan_eligible uint64
+    local_plan_wait uint64
+    service_now uint64
+    // tx() time of the last full FEC encode slice (one STP_FEC_ENCODE_SLICE_NS per tick).
+    encode_slice_now uint64
+    service_deadline uint64
+    pacing_granted uint64
+    pacing_remaining uint64
+    rate_upps uint64
+    allowed_flight uint64
+    out_held uint64
+    out_want uint64
+    tu_settled bool
+    retry_only bool
+    retry_done bool
+    service_resume bool
+    // Pool window (pool_window.8): this connection's window state, its gate hold, the pump pass
+    // it was last served in, the acknowledged wire bytes already counted pump-wide, and whether
+    // the datagram being built drew on the gate.
+    pool_conn Stp_Pool_Conn
+    pool_view Stp_Pool_View
+    pool_hold Stp_Pool_Hold
+    pool_pass uint64
+    pool_acked_seen uint64
+    pool_tx_gated bool
+}
+
+func stp_connection_stats(c *Stp_Connection, out *Stp_Connection_Stats) void {
+    stp_copy((out).([*]uint8), (*((c).stats)).([*]uint8), ((1).(uint64) * sizeof(Stp_Connection_Stats).(uint64)))
+    stp_rx_seq_tracker_provisional(*((c).rx_tracker), out)
+    if (c).stats_pacing_active {
+        stp_stats_pacing_batch(out, (((c).cc).next_sequence - (c).stats_pacing_first))
+    }
+    (out).seq_numbers_used = ((c).cc).next_sequence
+    (out).udp_payload_tu = ((c).cc).current_tu
+    (out).cc_rate_upps = (c).rate_upps
+    (out).packets_sent = ((c).cc).packets_sent
+    (out).bytes_sent = ((c).cc).bytes_sent
+    (out).ack_packets_received = ((c).cc).ack_packets
+    (out).rtt_samples = ((c).cc).rtt_samples
+    (out).packets_lost = ((c).cc).packets_lost
+    (out).spurious_losses = ((c).cc).spurious_losses
+    (out).tu_probes_lost = ((c).cc).tu_probes_lost
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        stp_slipstream_info_merge(*((out).slipstream), *((q).slipstream_info))
+        stp_event_repair_info_merge(*((out).event_repair), *((q).event_info))
+        stp_budget_base_info_merge(*((out).budget_base), *((q).budget_info))
+        (out).category_bonus_messages += (q).category_bonus_messages
+        (out).category_bonus_repairs += (q).category_bonus_repairs
+        qi += (1).(uint64)
+    }
+    ((out).event_repair).accepted_dropped += ((c).cc).accepted_dropped
+    ((out).event_repair).missing_anchor += ((c).cc).accepted_missing_anchor
+    if ((c).primary != null) {
+        var _tuple_1 = stp_target_rand_counters(*(((c).primary).risk), *(((c).primary).cfg))
+        (out).rand_bg_packets = _tuple_1.v0
+        (out).rand_bg_lost = _tuple_1.v1
+        (out).rand_p_ppm = _tuple_1.v2
+        (out).rand_p_base_ppm = _tuple_1.v3
+    }
+    if (c).fec_active {
+        (out).fec_loss_estimate = ((c).fec).p
+        (out).fec_last_loss_sample = (((c).fec).tracker).last_sample
+    }
+    (out).rtt_us = (((c).cc).telemetry).rtt_us
+    (out).cc_app_limited_entries = (((c).cc).telemetry).cc_app_limited_entries
+    (out).cc_app_limited = ((c).cc).app_limited
+    (out).cc_local_service_limited = ((c).cc).local_service_limited
+    (out).cc_local_service_reason = ((c).cc).local_service_reason
+    (out).cc_app_limited_ns = (((c).cc).telemetry).cc_app_limited_ns
+    (out).cc_local_service_excluded_ns = (((c).cc).telemetry).cc_local_service_excluded_ns
+    (out).cc_curve_paused_ns = (((c).cc).telemetry).cc_curve_paused_ns
+    (out).cc_local_service_entries = (((c).cc).telemetry).cc_local_service_entries
+    (out).cc_local_service_work = (((c).cc).telemetry).cc_local_service_work
+    (out).cc_local_service_deadline = (((c).cc).telemetry).cc_local_service_deadline
+    (out).cc_local_service_late = (((c).cc).telemetry).cc_local_service_late
+    (out).cc_local_service_max_work = (((c).cc).telemetry).cc_local_service_max_work
+    (out).cc_local_service_encoder = (((c).cc).telemetry).cc_local_service_encoder
+    (out).cc_min_rtt_ns = (((c).cc).delay).min_rtt_ns
+    (out).cc_compete = (((((c).cc).delay).regime == STP_DELAY_COMPETE)).(uint64)
+    (out).cc_drain_probes = (((c).cc).delay).drain_probes
+    (out).cc_regime_switches = (((c).cc).delay).regime_switches
+    (out).cc_loss_events_undone = ((c).cc).loss_events_undone
+    (out).cc_out_total_limited = ((c).cc).out_held
+    (out).cc_out_total_paused_ns = ((c).cc).out_total_paused_ns
+    (out).cc_local_service_reasons = (((c).cc).telemetry).cc_local_service_reasons
+    (out).packets_acked = ((c).cc).packets_acked
+    (out).network_maintenance_exempt_bytes = (c).network_maintenance_exempt_bytes
+    (out).startup_rtt_ns = ((c).cc).startup_rtt_ns
+    (out).startup_active_time_ns = ((c).cc).startup_progress_ns
+    (out).cc_local_service_observed_ns = ((c).cc).local_service_observed_ns
+    (out).cc_pause_observed_ns = ((c).cc).pause_observed_ns
+    (out).rx_partial_evicted = (((c).rx).telemetry).rx_partial_evicted
+    (out).rx_partial_evicted_bytes = (((c).rx).telemetry).rx_partial_evicted_bytes
+    (out).rx_insert_failures = (((c).rx).telemetry).rx_insert_failures
+    (out).rx_stale_fragments = (((c).rx).telemetry).rx_stale_fragments
+    (out).rx_stale_identity_frames = (((c).rx).telemetry).rx_stale_identity_frames
+    (out).fec_decode_last_tail_ns = (((c).rx).telemetry).fec_decode_last_tail_ns
+    (out).fec_decode_max_tail_ns = (((c).rx).telemetry).fec_decode_max_tail_ns
+    (out).fec_ingress_dropped_blocks = (((c).rx).telemetry).fec_ingress_dropped_blocks
+    (out).fec_decode_admission_refusals = (((c).rx).telemetry).fec_decode_admission_refusals
+    (out).fec_decode_timeouts = (((c).rx).telemetry).fec_decode_timeouts
+    (out).fec_decode_preemptions = (((c).rx).telemetry).fec_decode_preemptions
+    (out).fec_worker_limit_events = (((c).rx).telemetry).fec_worker_limit_events
+    (out).rx_plain_admission_refusals = (((c).rx).telemetry).rx_plain_admission_refusals
+    (out).fec_decode_peak_workers = stp_receive_worker_peak(*((c).rx))
+}
+
+#local func stp_connection_ack_received_data(c *Stp_Connection) void {
+    // Local receive caps (Rust 5 RateLimits in_*): both meters account every
+    // frame-carrying packet (not padding-only keepalives and probes); one over
+    // either cap is delivered but reported as CE.
+    var over_cap uint64 = (0).(uint64)
+    if (((c).receive_len == 0) || ((stp_connection_plain(c))[0] != 0xff)) {
+        if ((((c).config).rate_limits).have_in_per_connection != 0) && !stp_receive_cap_admit(*(((c).cc).receive_cap), (((c).config).rate_limits).in_per_connection, (c).receive_now) {
+            over_cap = (1).(uint64)
+        }
+        if (((((c).config).rate_limits).have_in_total != 0) && (((c).config).rate_share != null)) {
+            var share *Stp_Rate_Share = (((c).config).rate_share).(*Stp_Rate_Share)
+            if !stp_receive_cap_admit(*((share).in_total), (((c).config).rate_limits).in_total, (c).receive_now) {
+                over_cap = (1).(uint64)
+            }
+        }
+    }
+    var unique bool = stp_ack_receive(*((c).ack), (c).receive_nonce, (c).receive_now, (((c).receive_ce || (c).application_full) || (over_cap != 0)), *((c).ack_timer), (((c).cc).rtt_mean * (100).(uint64)), (c).receive_bytes)
+    if (unique && ((c).receive_ce == false)) {
+        ((c).stats).rx_app_overload_ce_marks += (((c).application_full)).(uint64)
+        ((c).stats).rx_rate_cap_ce_marks += over_cap
+    }
+}
+
+func stp_connection_application_full(c *Stp_Connection, full bool) void {
+    (c).application_full = full
+}
+
+func stp_connection_queue(c *Stp_Connection, index uint64) *Stp_Send_Queue {
+    if (((c).initialized == 0) || (index >= ((c).send).count)) {
+        return null
+    }
+    return stp_send_at[Stp_Send_Queue](((c).send).queues, index)
+}
+
+func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
+    stp_connection_receive_resume(c, now)
+}
+
+#local func stp_connection_resume_outage(c *Stp_Connection, now uint64) void {
+    var paused uint64 = stp_connection_cc_resume_outage(*((c).cc), now)
+    stp_recovery_outage_resumed(*(((c).cc).recovery), now)
+    (c).idle_probe_stage = (0).(uint64)
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        for var i uint64 = (0).(uint64); (i < (q).unit_count) {
+            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+            if ((u).state != 0) {
+                if (((u).policy != 4) || ((u).sealed == 0)) {
+                    (u).expires = stp_math_add((u).expires, paused)
+                }
+                if (((u).state != 3) && ((u).state != 4)) {
+                    (u).started = stp_math_add((u).started, paused)
+                }
+            }
+            i += (1).(uint64)
+        }
+        qi += (1).(uint64)
+    }
+    if (c).fec_active {
+        var generation uint64 = (((c).fec).data_generation + (1).(uint64))
+        stp_fec_init(*((c).fec), stp_fec_default_config(), now, generation)
+    }
+    stp_receive_resume_outage(*((c).rx), now)
+    (c).network_credit = (0).(uint64)
+    (c).network_pacing_ns = now
+    (c).pacing_granted = (0).(uint64)
+    (c).pacing_remaining = (0).(uint64)
+    (c).rate_upps = (0).(uint64)
+}
+
+#local func stp_connection_tu_recover(c *Stp_Connection, budget uint64) bool {
+    var tu uint64 = ((c).cc).current_tu
+    if (tu < (c).send_tu) {
+        var overhead uint64 = (22).(uint64)
+        (c).shrink_payload = (tu - overhead)
+        if ((c).shrink_phase != 0) {
+            (c).shrink_repeat = (1).(uint64)
+        } else {
+            (c).shrink_phase = (1).(uint64)
+            (c).shrink_queue = (0).(uint64)
+            (c).shrink_cursor = (0).(uint64)
+        }
+    }
+    (c).send_tu = tu
+    if ((c).shrink_phase == 0) {
+        return true
+    }
+    if (((c).transmit_len != 0) || (((c).primary).duplicate_pending != 0)) {
+        return true
+    }
+    for var work uint64 = (0).(uint64); (work < budget) {
+        if ((c).shrink_queue == ((c).send).count) {
+            if ((c).shrink_repeat != 0) {
+                (c).shrink_repeat = (0).(uint64)
+                (c).shrink_queue = (0).(uint64)
+                (c).shrink_cursor = (0).(uint64)
+            } else {
+                (c).shrink_phase = (0).(uint64)
+                return true
+            }
+        }
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, (c).shrink_queue)
+        var p *Stp_Send_Policy = stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), (c).shrink_queue)
+        if ((c).shrink_phase == 2) {
+            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).shrink_source)
+            if ((c).shrink_cursor == (q).unit_count) {
+                (source).state = (3).(uint64)
+                if ((source).refs == 0) {
+                    stp_send_source_unref(q, (c).shrink_source)
+                }
+                (c).shrink_phase = (1).(uint64)
+                (c).shrink_cursor = (c).shrink_after
+                work += (1).(uint64)
+                continue
+            }
+            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (c).shrink_cursor)
+            if (((u).state != 0) && ((u).source == (c).shrink_source)) {
+                stp_send_drop_unit(q, (c).shrink_cursor)
+            }
+            (c).shrink_cursor += (1).(uint64)
+            work += (1).(uint64)
+            continue
+        }
+        if ((c).shrink_cursor == (q).unit_count) {
+            (c).shrink_queue += (1).(uint64)
+            (c).shrink_cursor = (0).(uint64)
+            work += (1).(uint64)
+            continue
+        }
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (c).shrink_cursor)
+        work += (1).(uint64)
+        if ((u).state == 0) {
+            (c).shrink_cursor += (1).(uint64)
+            continue
+        }
+        var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+        var header uint64 = (21).(uint64)
+        if ((u).len < (source).len) {
+            header = (37).(uint64)
+        }
+        if ((header + (u).width) <= (c).shrink_payload) {
+            (c).shrink_cursor += (1).(uint64)
+            continue
+        }
+        if ((q).queued_staged != 0) {
+            return false
+        }
+        var index uint64 = (u).source
+        if ((((p).encode_phase != 0) || ((p).encode_ready != 0)) && (((p).encode_key).source == (source).(uint64))) {
+            stp_send_policy_encode_cancel(p)
+            (p).encode_rescue = (0).(uint64)
+            (p).encode_unit = null
+            if (((c).send).codec_pending == ((c).shrink_queue + (1).(uint64))) {
+                ((c).send).codec_pending = (0).(uint64)
+            }
+        }
+        if (((p).have_codec != 0) && (((p).codec_key).source == (source).(uint64))) {
+            (p).have_codec = (0).(uint64)
+            (p).codec_stamp = (0).(uint64)
+            if (((c).send).codec_owner == (c).shrink_queue) {
+                ((c).send).codec_owner = ((c).send).count
+            }
+        }
+        (source).release_reason = STP_SOURCE_RELEASE_UNSENDABLE
+        var bytes uint64 = (source).charged
+        (q).filled -= bytes
+        (source).charged = (0).(uint64)
+        stp_send_queued_cancel(q, bytes, ((source).state >= 3))
+        if ((q).active == index) {
+            stp_send_cancel(q)
+            (q).active = (q).source_count
+        }
+        if (((q).unit < (q).unit_count) && ((stp_send_at[Stp_Send_Unit]((q).units, (q).unit)).source == index)) {
+            (q).unit = (q).unit_count
+        }
+        if ((((p).planner).have_root != 0) && (((p).planner).root == (source).root)) {
+            ((p).planner).have_root = (0).(uint64)
+        }
+        (source).state = (5).(uint64)
+        (c).shrink_source = index
+        (c).shrink_after = ((c).shrink_cursor + (1).(uint64))
+        (c).shrink_cursor = (0).(uint64)
+        (c).shrink_phase = (2).(uint64)
+    }
+    return false
+}
+
+#local func stp_connection_tu_boundary(c *Stp_Connection, now uint64) void {
+    stp_connection_cc_revalidate_upward(*((c).cc), now)
+    if (((c).cc).have_deferred_tu == 0) {
+        return
+    }
+    var old uint64 = ((c).cc).current_tu
+    var prepared bool = ((((c).transmit_len != 0) && ((c).transmit_kind >= 3)) && ((c).transmit_kind != 8))
+    if (prepared == false) {
+        stp_connection_cc_after_send(*((c).cc), now, ((c).primary).duplicate_pending)
+    }
+    if (((c).cc).current_tu != old) {
+        (c).service_resume = true
+    }
+}
+
+#local func stp_connection_feedback(c *Stp_Connection, r *Stp_CC_Result, now uint64, observed uint64) void {
+    var old uint64 = ((c).cc).current_tu
+    var pending_data uint64 = (((((c).transmit_len != 0) && ((c).transmit_kind >= 3)) && ((c).transmit_kind != 8))).(uint64)
+    for var i uint64 = (0).(uint64); (i < (r).receipt_count) {
+        stp_send_multi_received(*((c).send), ((c).cc).next_sequence, (((r).receipts)[i]).sequence, now)
+        if ((((r).receipts)[i]).kind == 2) {
+            stp_connection_cc_finish_upward(*((c).cc), (1).(uint64), ((c).cc).probe_sent_ns, observed, pending_data)
+        }
+        i += (1).(uint64)
+    }
+    for var i uint64 = (0).(uint64); (i < (r).finalized_count) {
+        if ((((c).idle_probe_stage != 0) && ((((r).finalized)[i]).lost != 0)) && (stp_recovery_is_generic(*(((c).cc).recovery), (((r).finalized)[i]).sequence) != 0)) {
+            stp_connection_idle_probe_reset(c)
+        }
+        if ((((r).finalized)[i]).probe != 0) {
+            stp_connection_cc_finish_upward(*((c).cc), (0).(uint64), ((c).cc).probe_sent_ns, observed, pending_data)
+        }
+        stp_send_multi_finalized(*((c).send), ((c).cc).next_sequence, (((r).finalized)[i]).sequence, ((((r).finalized)[i]).lost != 0), now)
+        i += (1).(uint64)
+    }
+    for var i uint64 = (0).(uint64); (i < (r).event_count) {
+        stp_send_multi_event_accepted(*((c).send), (((r).events)[i]).kind)
+        i += (1).(uint64)
+    }
+    // Rust calls risk_congestion inside each loss/CE cut, independent of the
+    // accepted-event queue (whose anchor/cap filters it does not share) and not
+    // for startup_first_congestion. RTT_mean==u16::MAX passes 0.
+    if ((r).risk_count != 0) {
+        ((c).cc).scratch_policy = stp_cc_default_policy()
+        for var i uint64 = (0).(uint64); (i < (r).risk_count) {
+            stp_target_risk_congestion(*(((c).primary).risk), *(((c).primary).cfg), now, (r).risk_anchor, (r).risk_rtt_ns, (((c).cc).scratch_policy).event_guard_rtts, (((c).cc).scratch_policy).recovery_rtts, (r).risk_queue)
+            i += (1).(uint64)
+        }
+    }
+    if ((((r).recovery_proof != 0) && (((c).cc).current_tu > STP_RECOVERY_SMALL)) && (stp_recovery_ready(*(((c).cc).recovery), observed, ((c).cc).current_tu) != 0)) {
+        stp_connection_cc_downshift(*((c).cc), observed, ((c).primary).duplicate_pending, pending_data)
+    }
+    stp_connection_tu_boundary(c, observed)
+    if (((c).cc).current_tu != old) {
+        (c).service_resume = true
+    }
+}
+
+func stp_connection_max_udp_payload_valid(bytes uint64) bool {
+    return ((bytes == 0) || ((bytes >= 512) && (bytes <= 9216))) // the 359-byte handshake needs more than the 175 minimum
+}
+
+#local func stp_connection_local_ceiling(c *Stp_Connection) void {
+    if (((c).config).max_udp_payload != 0) {
+        ((c).cc).max_udp_payload = ((c).config).max_udp_payload
+    }
+    // Recovery owns the ceiling as upstream: plans clamp to it and a minimum-TU
+    // ceiling leaves no startup trial to keep FEC assessment open.
+    stp_recovery_set_ceiling(*(((c).cc).recovery), ((c).cc).max_udp_payload)
+}
+
+// Rust 5 RateLimits::out_per_connection_with: the lower of the fixed
+// constructor max_pps and out_per_connection; either alone when only one is set.
+#local func stp_connection_rate_cap(c *Stp_Connection) void {
+    var cap uint64 = ((c).config).max_pps
+    var have uint64 = ((((c).config).have_max_pps)).(uint64)
+    if ((((c).config).rate_limits).have_out_per_connection != 0) {
+        if (have != 0) {
+            cap = stp_math_min(cap, (((c).config).rate_limits).out_per_connection)
+        } else {
+            cap = (((c).config).rate_limits).out_per_connection
+        }
+        have = (1).(uint64)
+    }
+    ((c).cc).max_pps = cap
+    ((c).cc).have_max_pps = have
+}
+
+// Runtime replacement of all four caps (Rust Control::SetRateLimits). Recorded in
+// the core's config so a later protocol_ready keeps it; a live core's send cap
+// changes immediately. Owner thread only.
+func stp_connection_set_rate_limits(c *Stp_Connection, limits *Stp_Rate_Limits) void {
+    stp_copy((*(((c).config).rate_limits)).([*]uint8), (limits).([*]uint8), ((1).(uint64) * sizeof(Stp_Rate_Limits).(uint64)))
+    if ((c).initialized != 0) {
+        stp_connection_rate_cap(c)
+    }
+}
+
+func stp_connection_rx_slots(cfg *Stp_Connection_Config) uint64 {
+    if ((cfg).rx_slots != 0) {
+        return (cfg).rx_slots
+    }
+    return (1024).(uint64)
+}
+
+func stp_connection_config_default(c *Stp_Connection_Config) void {
+    stp_zero[Stp_Connection_Config](c)
+    stp_applications_default(*((c).applications))
+    (c).maximum = (2097152).(uint64)
+    (c).expected_send_bytes_per_second = STP_DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND
+    (c).target_us = (1000000).(uint64)
+    (c).min_bytes = (33554432).(uint64)
+    (c).max_bytes = (33554432).(uint64)
+}
+
+func stp_connection_queue_config_default(q *Stp_Connection_Queue_Config) void {
+    stp_zero[Stp_Connection_Queue_Config](q)
+    (q).target_us = (1000000).(uint64)
+    (q).min_bytes = (33554432).(uint64)
+    (q).max_bytes = (33554432).(uint64)
+    (q).fec = true
+}
+
+#local func stp_connection_queue_config_valid(q *Stp_Connection_Queue_Config) bool {
+    return (((((((((q).sources != null) && ((q).source_count != 0)) && ((q).units != null)) && ((q).unit_count != 0)) && ((q).tags != null)) && ((q).tag_count >= 2)) && ((q).tag_count <= STP_CC_CAPACITY)) && ((q).min_bytes <= (q).max_bytes))
+}
+
+func stp_connection_init(c *Stp_Connection, cfg *Stp_Connection_Config, now uint64) bool {
+    if (((((((stp_applications_valid(*((cfg).applications)) == false) || (stp_connection_max_udp_payload_valid((cfg).max_udp_payload) == false)) || ((cfg).maximum == 0)) || ((cfg).maximum > STP_MAX_MESSAGE_BYTES)) || ((cfg).receive_maximum > (cfg).maximum)) || ((cfg).queue_count > 64)) || ((cfg).rx_slots > 1024)) {
+        return false
+    }
+    var _local_2 [1]Stp_Connection_Queue_Config
+    var legacy *Stp_Connection_Queue_Config = ((_local_2).data).(*Stp_Connection_Queue_Config)
+    (legacy).sources = (cfg).sources
+    (legacy).source_count = (cfg).source_count
+    (legacy).units = (cfg).units
+    (legacy).unit_count = (cfg).unit_count
+    (legacy).tags = (cfg).send_tags
+    (legacy).tag_count = (cfg).tag_count
+    (legacy).target_us = (cfg).target_us
+    (legacy).min_bytes = (cfg).min_bytes
+    (legacy).max_bytes = (cfg).max_bytes
+    (legacy).fec = true
+    var count uint64 = (cfg).queue_count
+    var settings *Stp_Connection_Queue_Config = (cfg).queue_configs
+    if (count == 0) {
+        count = (1).(uint64)
+        settings = legacy
+    } else {
+        if (((settings == null) || ((cfg).queues == null)) || ((cfg).policies == null)) {
+            return false
+        }
+    }
+    for var i uint64 = (0).(uint64); (i < count) {
+        if (stp_connection_queue_config_valid(stp_send_at[Stp_Connection_Queue_Config](settings, i)) == false) {
+            return false
+        }
+        i += (1).(uint64)
+    }
+    cfg.arena_zero = 0
+    if ((cfg).setup_precleared == 0) {
+        stp_zero[Stp_Connection](c)
+    }
+    stp_copy((*((c).config)).([*]uint8), (cfg).([*]uint8), ((1).(uint64) * sizeof(Stp_Connection_Config).(uint64)))
+    var rx_ok bool = false
+    if (((cfg).prepared_slots != null) && ((cfg).setup_precleared == 0)) {
+        stp_fill((cfg).prepared_slots, ((stp_connection_rx_slots(cfg) * sizeof(Stp_Rx_Slot).(uint64)) * sizeof(uint8).(uint64)), 0)
+    }
+    if ((cfg).prepared_slots != null) {
+        rx_ok = stp_receiver_bind_memory(*((c).rx), (cfg).maximum, count, (cfg).memory, (cfg).prepared_slots)
+    } else if ((cfg).memory != null) {
+        rx_ok = stp_receiver_init_memory(*((c).rx), (cfg).maximum, count, (cfg).memory)
+    } else {
+        rx_ok = stp_receiver_init_queues(*((c).rx), (cfg).maximum, count, (cfg).rx_workspace, (cfg).rx_bytes)
+    }
+    if (rx_ok == false) {
+        return false
+    }
+    ((c).rx).slot_capacity = stp_connection_rx_slots(cfg)
+    // Fresh, restart and replacement cores all reset to the configured initial
+    // policy here, before any datagram/HELLO can reach the receiver.
+    var receive_maximum uint64 = (cfg).receive_maximum
+    if (receive_maximum == 0) {
+        receive_maximum = (cfg).maximum
+    }
+    if (stp_receiver_set_receive_maximum(*((c).rx), receive_maximum) == false) {
+        stp_receiver_clear(*((c).rx))
+        return false
+    }
+    if (stp_receiver_attach_budget(*((c).rx), (cfg).process_budget) == false) {
+        stp_receiver_clear(*((c).rx))
+        return false
+    }
+    stp_receiver_set_clock(*((c).rx), (cfg).monotonic_clock)
+    ((c).rx).incremental = (cfg).incremental
+    ((c).rx).codec_work = (cfg).rx_work
+    if (((cfg).incremental != 0) && ((cfg).setup_precleared == 0)) {
+        stp_zero[Stp_Wh_Work](((cfg).rx_work).(*Stp_Wh_Work))
+    }
+    if ((cfg).setup_precleared == 0) {
+        stp_association_init(*((c).association))
+    }
+    stp_connection_cc_init_ready(*((c).cc), now, ((cfg).setup_precleared != 0))
+    stp_connection_rate_cap(c)
+    ((c).cc).expected_send_bytes_per_second = (cfg).expected_send_bytes_per_second
+    stp_connection_local_ceiling(c)
+    stp_ack_receiver_init_ready(*((c).ack), ((cfg).setup_precleared != 0))
+    stp_replay_init_ready(*((c).canonical), ((cfg).setup_precleared != 0))
+    stp_fec_init_ready(*((c).fec), stp_fec_default_config(), now, (1).(uint64), ((cfg).setup_precleared != 0))
+    var queues *Stp_Send_Queue = (cfg).queues
+    var policies *Stp_Send_Policy = (cfg).policies
+    if ((cfg).queue_count == 0) {
+        queues = *((c).queue)
+        policies = *((c).policy)
+    }
+    (c).primary = policies
+    (c).tag_capacity = STP_CC_CAPACITY
+    for var i uint64 = (0).(uint64); (i < count) {
+        var a *Stp_Connection_Queue_Config = stp_send_at[Stp_Connection_Queue_Config](settings, i)
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, i)
+        var policy *Stp_Send_Policy = stp_send_at[Stp_Send_Policy](policies, i)
+        stp_send_queue_init_ready(q, (a).sources, (a).source_count, (a).units, (a).unit_count, *((c).ids), ((cfg).setup_precleared != 0))
+        (q).target_us = (a).target_us
+        (q).min_bytes = (a).min_bytes
+        (q).max_bytes = (a).max_bytes
+        (q).fec = ((a).fec).(uint64)
+        (c).tag_capacity = stp_math_min((c).tag_capacity, (a).tag_count)
+        stp_send_policy_init_ready(policy, q, *((c).fec), (cfg).codec_workspace, (cfg).codec_bytes, (*(((c).symbol)[0])).([*]uint8), (9216).(uint64), (a).tags, (a).tag_count, (*(((c).duplicate)[0])).([*]uint8), (9216).(uint64), ((cfg).setup_precleared != 0))
+        (q).fec = ((a).fec).(uint64)
+        (policy).codec_pool = (cfg).codec_pool
+        (policy).incremental = (cfg).incremental
+        if ((cfg).incremental != 0) {
+            (policy).work = ((cfg).codec_work + (i * sizeof(Stp_Wh_Work).(uint64)))
+            if ((cfg).setup_precleared == 0) {
+                stp_zero[Stp_Wh_Work](((policy).work).(*Stp_Wh_Work))
+            }
+        }
+        i += (1).(uint64)
+    }
+    if (stp_send_multi_init(*((c).send), (policies).([*]uint8), queues, count) == false) {
+        stp_receiver_clear(*((c).rx))
+        return false
+    }
+    (c).network_pacing_ns = now
+    (c).quiet_since_ns = now
+    (c).ack_timer = (0xffff_ffff_ffff_ffff).(uint64)
+    (c).ack_sequence = STP_ACK_SPACE
+    (c).idle_probe_stage = (0).(uint64)
+    (c).idle_probe_last_ns = now
+    (c).idle_probe_app_frontier = (0).(uint64)
+    (c).last_sent_data_ns = now
+    (c).last_could_send_ns = now
+    (c).last_maintenance_ns = now
+    (c).send_tu = ((c).cc).current_tu
+    (c).shrink_phase = (0).(uint64)
+    (c).shrink_repeat = (0).(uint64)
+    stp_pool_conn_init(*((c).pool_conn))
+    stp_pool_hold_init(*((c).pool_hold))
+    (c).pool_pass = (0).(uint64)
+    (c).pool_acked_seen = (0).(uint64)
+    (c).pool_tx_gated = false
+    (c).initialized = (1).(uint64)
+    return true
+}
+
+#local func stp_connection_protocol_ready(c *Stp_Connection, now uint64) void {
+    if ((c).protocol_ready != 0) {
+        return
+    }
+    stp_connection_cc_init_ready(*((c).cc), now, (((c).config).incremental != 0))
+    stp_connection_rate_cap(c)
+    ((c).cc).expected_send_bytes_per_second = ((c).config).expected_send_bytes_per_second
+    (c).network_pacing_ns = now
+    stp_connection_local_ceiling(c)
+    stp_fec_init_ready(*((c).fec), stp_fec_default_config(), now, (1).(uint64), (((c).config).incremental != 0))
+    (c).protocol_ready = (1).(uint64)
+    (c).startup_packets = (4).(uint64)
+    (c).idle_probe_stage = (0).(uint64)
+    (c).idle_probe_last_ns = now
+    (c).idle_probe_app_frontier = (0).(uint64)
+    (c).last_sent_data_ns = now
+    (c).last_could_send_ns = now
+    (c).last_maintenance_ns = now
+}
+
+func stp_connection_response_ready(c *Stp_Connection, now uint64) void {
+    stp_connection_protocol_ready(c, now)
+}
+
+func stp_connection_handshake_ready(c *Stp_Connection, now uint64) void {
+    stp_connection_protocol_ready(c, now)
+    (c).connected_event = (1).(uint64)
+}
+
+func stp_connection_connect(c *Stp_Connection, magic uint64, secret32 [*]uint8, local32 [*]uint8, remote32 [*]uint8, ephemeral32 [*]uint8, now uint64) bool {
+    if (((c).initialized == 0) || ((c).closed_event != 0)) {
+        return false
+    }
+    return stp_association_connect_applications(*((c).association), magic, secret32, local32, remote32, ephemeral32, now, *(((c).config).applications))
+}
+
+func stp_connection_connect_pq(c *Stp_Connection, local *Stp_Pq3_Identity, remote32 [*]uint8, entropy200 [*]uint8, now uint64, cache *Stp_Pq_Cache) bool {
+    if (((c).initialized == 0) || ((c).closed_event != 0)) {
+        return false
+    }
+    return stp_association_connect_pq(*((c).association), local, remote32, entropy200, now, *(((c).config).applications), cache)
+}
+
+func stp_connection_client_hello(c *Stp_Connection, magic uint64, secret32 [*]uint8, local32 [*]uint8, ephemeral32 [*]uint8, input [*]uint8, len uint64, now uint64) bool {
+    if (((c).initialized == 0) || ((c).closed_event != 0)) {
+        return false
+    }
+    if (stp_association_client_hello_applications(*((c).association), magic, secret32, local32, ephemeral32, input, len, now, *(((c).config).applications)) == false) {
+        return false
+    }
+    stp_connection_protocol_ready(c, now)
+    return true
+}
+
+func stp_connection_adopt(c *Stp_Connection, trial *Stp_Association, now uint64) bool {
+    if (((((c).initialized == 0) || ((c).closed_event != 0)) || ((trial).state != 2)) || (stp_applications_contains(*(((c).config).applications), (trial).magic2) == false)) {
+        return false
+    }
+    if (stp_association_accept_trial(*((c).association), trial) == false) {
+        return false
+    }
+    stp_connection_protocol_ready(c, now)
+    return true
+}
+
+func stp_connection_close(c *Stp_Connection, now uint64, reason uint64) void {
+    if ((((c).initialized == 0) || ((c).closed_event != 0)) || (((c).association).state == 4)) {
+        return
+    }
+    (c).shrink_phase = (0).(uint64)
+    (c).shrink_repeat = (0).(uint64)
+    if (((c).config).incremental != 0) {
+        ((c).association).state = (4).(uint64)
+        (c).close_reason = reason
+        (c).closed_event = (1).(uint64)
+        (c).close_phase = (1).(uint64)
+        (c).close_queue = (0).(uint64)
+        (c).close_cursor = (0).(uint64)
+        stp_crypto_zero[Stp_Noise](*(((c).association).noise))
+        stp_crypto_wipe((*(((((c).association).crypto).outgoing)[0])).([*]uint8), (32).(uint64))
+        stp_crypto_wipe((*(((((c).association).crypto).current)[0])).([*]uint8), (32).(uint64))
+        stp_crypto_wipe((*(((((c).association).crypto).previous)[0])).([*]uint8), (32).(uint64))
+        stp_crypto_wipe((*(((((c).association).crypto).next)[0])).([*]uint8), (32).(uint64))
+        (c).transmit_len = (0).(uint64)
+        (c).receive_pending = (0).(uint64)
+        if ((((c).message).flags & STP_RX_COMPLETE) == 0) {
+            ((c).message).flags = (0).(uint64)
+        }
+        return
+    }
+    for var pi uint64 = (0).(uint64); (pi < ((c).send).count) {
+        stp_send_policy_encode_cancel(stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), pi))
+        pi += (1).(uint64)
+    }
+    ((c).send).codec_pending = (0).(uint64)
+    stp_association_close(*((c).association))
+    (c).close_reason = reason
+    (c).closed_event = (1).(uint64)
+    (c).transmit_len = (0).(uint64)
+    (c).receive_pending = (0).(uint64)
+    stp_receive_release_wholes(*((c).rx))
+    if ((((c).message).flags & STP_RX_COMPLETE) == 0) {
+        ((c).message).flags = (0).(uint64)
+    }
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        for var i uint64 = (0).(uint64); (i < (q).source_count) {
+            var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+            stp_send_source_stop(q, s)
+            i += (1).(uint64)
+        }
+        for var i uint64 = (0).(uint64); (i < (q).unit_count) {
+            stp_send_drop_unit(q, i)
+            i += (1).(uint64)
+        }
+        for var i uint64 = (0).(uint64); (i < (q).source_count) {
+            var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, i)
+            if ((s).state != 0) {
+                (s).state = (4).(uint64)
+            }
+            i += (1).(uint64)
+        }
+        stp_send_queued_drop(q)
+        (q).filled = (0).(uint64)
+        (q).pending = (0).(uint64)
+        qi += (1).(uint64)
+    }
+}
+
+#local func close_step(c *Stp_Connection) bool {
+    if ((c).close_phase == 0) {
+        return true
+    }
+    if ((c).close_queue == ((c).send).count) {
+        (c).close_phase = (0).(uint64)
+        ((c).send).codec_pending = (0).(uint64)
+        return true
+    }
+    var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, (c).close_queue)
+    if ((c).close_phase == 1) {
+        if ((c).close_cursor == 0) {
+            stp_send_policy_encode_cancel(stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), (c).close_queue))
+        }
+        var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), (q).source_count)
+        for ((c).close_cursor < end) {
+            var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).close_cursor)
+            stp_send_source_stop(q, s)
+            (c).close_cursor += (1).(uint64)
+        }
+        if ((c).close_cursor == (q).source_count) {
+            (c).close_phase = (2).(uint64)
+            (c).close_cursor = (0).(uint64)
+        }
+        return false
+    }
+    if ((c).close_phase == 2) {
+        var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), (q).unit_count)
+        for ((c).close_cursor < end) {
+            stp_send_drop_unit(q, (c).close_cursor)
+            (c).close_cursor += (1).(uint64)
+        }
+        if ((c).close_cursor == (q).unit_count) {
+            (c).close_phase = (3).(uint64)
+            (c).close_cursor = (0).(uint64)
+        }
+        return false
+    }
+    var end uint64 = stp_math_min(((c).close_cursor + (32).(uint64)), (q).source_count)
+    for ((c).close_cursor < end) {
+        var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).close_cursor)
+        if ((s).state != 0) {
+            (s).state = (4).(uint64)
+        }
+        (c).close_cursor += (1).(uint64)
+    }
+    if ((c).close_cursor == (q).source_count) {
+        stp_send_queued_drop(q)
+        (q).filled = (0).(uint64)
+        (q).pending = (0).(uint64)
+        (c).close_queue += (1).(uint64)
+        (c).close_cursor = (0).(uint64)
+        (c).close_phase = (1).(uint64)
+    }
+    return false
+}
+
+func stp_connection_destroy(c *Stp_Connection) bool {
+    if ((c).initialized == 0) {
+        return true
+    }
+    if (((((((c).association).state != 4) || ((c).event_kind != 0)) || (((c).message).flags != 0)) || ((c).connected_event != 0)) || ((c).closed_event != 0)) {
+        return false
+    }
+    if (((c).config).incremental != 0) {
+        var scanned uint64 = (0).(uint64)
+        for (((c).destroy_queue < ((c).send).count) && (scanned < 32)) {
+            var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, (c).destroy_queue)
+            if ((c).destroy_source == (q).source_count) {
+                (c).destroy_queue += (1).(uint64)
+                (c).destroy_source = (0).(uint64)
+                continue
+            }
+            if ((stp_send_at[Stp_Send_Source]((q).sources, (c).destroy_source)).state != 0) {
+                return false
+            }
+            (c).destroy_source += (1).(uint64)
+            scanned += (1).(uint64)
+        }
+        if ((c).destroy_queue < ((c).send).count) {
+            return false
+        }
+        if (stp_receiver_clear_step(*((c).rx)) == false) {
+            return false
+        }
+        (c).initialized = (0).(uint64)
+        return true
+    }
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        for var i uint64 = (0).(uint64); (i < (q).source_count) {
+            if ((stp_send_at[Stp_Send_Source]((q).sources, i)).state != 0) {
+                return false
+            }
+            i += (1).(uint64)
+        }
+        qi += (1).(uint64)
+    }
+    stp_receiver_clear(*((c).rx))
+    stp_zero[Stp_Connection](c)
+    return true
+}
+
+#local func stp_connection_idle_probe_reset(c *Stp_Connection) void {
+    if ((c).idle_probe_stage == 0) {
+        return
+    }
+    (c).idle_probe_stage = (0).(uint64)
+    (((c).cc).recovery).next_probe = stp_math_min((((c).cc).recovery).next_probe, stp_math_add((c).idle_probe_last_ns, STP_RECOVERY_PERIOD))
+    (c).service_deadline = stp_math_min((c).service_deadline, (((c).cc).recovery).next_probe)
+}
+
+#local func stp_connection_idle_probe_eligible(c *Stp_Connection) bool {
+    if ((((((((c).association).state != 3) || (((c).cc).in_outage != 0)) || ((c).shrink_phase != 0)) || (((c).send).codec_pending != 0)) || (((c).primary).duplicate_pending != 0))) {
+        return false
+    }
+    if (((c).transmit_len != 0) && (((c).transmit_kind == 3) || ((c).transmit_kind == 5))) {
+        return false
+    }
+    if (((c).receive_pending != 0) && ((((c).message).flags & STP_RX_COMPLETE) == 0)) {
+        return false
+    }
+    if ((((c).idle_probe_app_frontier > ((c).cc).tail) || (((c).cc).have_deferred_tu != 0)) || (((c).cc).probe_sequence != 0xffff_ffff_ffff_ffff)) {
+        return false
+    }
+    if ((stp_recovery_assessment_unresolved(*(((c).cc).recovery)) != 0) || (stp_recovery_geometry_guard(*(((c).cc).recovery)) != 0)) {
+        return false
+    }
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        if ((((q).live_units != 0) || ((q).pending != 0)) || stp_send_has_unsent(q)) {
+            return false
+        }
+        qi += (1).(uint64)
+    }
+    return true
+}
+
+func stp_connection_submit_queue(c *Stp_Connection, queue uint64, data [*]uint8, len uint64, dscp uint64, token uint64) bool {
+    if ((((((((c).initialized == 0) || (((c).association).state == 4)) || ((c).closed_event != 0)) || (len > ((c).config).maximum)) || (dscp > 63)) || ((len != 0) && (data == null))) || (queue >= ((c).send).count)) {
+        return false
+    }
+    var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, queue)
+    if (((q).fec == 0) && (len > STP_MAX_UNIT_BYTES)) {
+        return false
+    }
+    if (stp_send_submit(q, data, len, dscp, token) == false) {
+        return false
+    }
+    if ((c).idle_probe_stage != 0) {
+        stp_connection_idle_probe_reset(c)
+        (c).service_resume = true
+    }
+    return true
+}
+
+func stp_connection_submit(c *Stp_Connection, data [*]uint8, len uint64, dscp uint64, token uint64) bool {
+    return stp_connection_submit_queue(c, (0).(uint64), data, len, dscp, token)
+}
+
+#local func stp_connection_plain(c *Stp_Connection) [*]uint8 {
+    if ((c).receive_plain != null) {
+        return (c).receive_plain
+    }
+    return (*(((c).receive_payload)[0])).([*]uint8)
+}
+
+#local func stp_connection_receive_resume(c *Stp_Connection, now uint64) void {
+    if (((c).receive_pending == 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) {
+        return
+    }
+    if ((c).reserve_phase != 0) {
+        if ((c).reserve_phase == 1) {
+            var result uint64 = stp_receive_reserve_wholes_step(*((c).rx), stp_connection_plain(c), (c).receive_len, *((c).reserve_cursor))
+            if (result == 0) {
+                return
+            }
+            if (result == 1) {
+                stp_replay_commit(*((c).canonical), (c).reserve_canonical)
+                (c).reserve_phase = (0).(uint64)
+            } else {
+                (c).suppress_wholes = true
+                (c).receive_withhold = true
+                (c).reserve_phase = (2).(uint64)
+                return
+            }
+        } else {
+            if (stp_receive_release_whole_step(*((c).rx)) == false) {
+                return
+            }
+            (c).reserve_phase = (0).(uint64)
+        }
+    }
+    var _local_3 [1]Stp_Frame
+    var f *Stp_Frame = ((_local_3).data).(*Stp_Frame)
+    for (((c).receive_pending != 0) && ((((c).message).flags & STP_RX_COMPLETE) == 0)) {
+        var before uint64 = (c).receive_cursor
+        var status uint64 = stp_frame_next(stp_connection_plain(c), (c).receive_len, *((c).receive_cursor), f)
+        if (status != 1) {
+            (c).receive_pending = (0).(uint64)
+            stp_receive_release_wholes(*((c).rx))
+            if ((c).receive_withhold == false) {
+                stp_connection_ack_received_data(c)
+            }
+            return
+        }
+        if (((f).kind >= 1) && ((f).kind <= 6)) {
+            stp_connection_idle_probe_reset(c)
+        }
+        if (((f).kind == 1) && (c).suppress_wholes) {
+            continue
+        }
+        var flags uint64 = stp_receive_frame(*((c).rx), f, now, (((c).cc).rtt_mean * (100).(uint64)), *((c).message))
+        // Retrying in place is the same frame at the same arrival clock the next visit would offer.
+        for var quanta uint64 = (1).(uint64); (((flags & STP_RX_PENDING) != 0) && (quanta < ((c).config).rx_quanta)) {
+            ((c).message).flags = (0).(uint64)
+            flags = stp_receive_frame(*((c).rx), f, now, (((c).cc).rtt_mean * (100).(uint64)), *((c).message))
+            quanta += (1).(uint64)
+        }
+        if ((flags & STP_RX_PENDING) != 0) {
+            (c).receive_cursor = before
+            ((c).message).flags = (0).(uint64)
+            return
+        }
+        if ((flags & STP_RX_COMPLETE) != 0) {
+            ((c).stats).rx_messages_completed += (1).(uint64)
+        }
+        if ((flags & STP_RX_WITHHOLD) != 0) {
+            (c).receive_withhold = true
+        }
+        if ((flags & STP_RX_CLOSE) != 0) {
+            stp_connection_close(c, now, (4).(uint64))
+            return
+        }
+        if ((flags & STP_RX_STOP) != 0) {
+            (c).receive_pending = (0).(uint64)
+            stp_receive_release_wholes(*((c).rx))
+            if ((c).receive_withhold == false) {
+                stp_connection_ack_received_data(c)
+            }
+        }
+        if ((flags & STP_RX_COMPLETE) == 0) {
+            ((c).message).flags = (0).(uint64)
+        }
+    }
+}
+
+func stp_connection_input(c *Stp_Connection, input [*]uint8, len uint64, now uint64, ce bool) bool {
+    if (((((c).initialized == 0) || (len > 9216)) || (len < 6)) || (((c).association).state == 4)) {
+        return false
+    }
+    if (((c).association).state == 1) {
+        if (stp_association_server_hello(*((c).association), input, len, now) == false) {
+            // Noise authenticated but magic2 is unoffered (finish aborted the
+            // state): terminal, retired now as ConnectFailed(TimedOut) (Rust 5).
+            // Unauthenticated failures restore stage 1 and stay retryable.
+            if ((((c).association).magic1 == STP_MAGIC1_NOISE) && ((((c).association).noise).stage == 0)) {
+                stp_connection_close(c, now, (2).(uint64))
+            }
+            return false
+        }
+        stp_connection_protocol_ready(c, now)
+        (c).connected_event = (1).(uint64)
+        return true
+    }
+    var overhead uint64 = (22).(uint64)
+    var ack_size uint64 = ((152).(uint64) + overhead)
+    if ((((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) && (len != ack_size)) {
+        return false
+    }
+    var _local_4 [152]uint8
+    var ack_plain []uint8 = _local_4[:]
+    var plain [*]uint8 = (*(((c).receive_payload)[0])).([*]uint8)
+    if (len == ack_size) {
+        plain = ((ack_plain).data).([*]uint8)
+    }
+    var _local_5 [1]uint64
+    var nonce *uint64 = ((_local_5).data).(*uint64)
+    var status uint64 = stp_association_open(*((c).association), now, input, len, plain, nonce)
+    if (status == 0) {
+        return false
+    }
+    return stp_connection_input_plain(c, plain, len, (nonce).*, status, (((c).association).crypto).last_data_fresh, now, ce)
+}
+
+func stp_connection_input_plain(c *Stp_Connection, plain [*]uint8, len uint64, nonce uint64, status uint64, fresh bool, now uint64, ce bool) bool {
+    if (((c).initialized == 0) || (((c).association).state == 4)) {
+        return false
+    }
+    var overhead uint64 = (22).(uint64)
+    if (((status & (15).(uint64)) == 3) && (((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0))) {
+        return false
+    }
+    if ((status & (16).(uint64)) != 0) {
+        (c).connected_event = (1).(uint64)
+    }
+    if fresh {
+        stp_rx_seq_tracker_packet(*((c).rx_tracker), nonce, *((c).stats))
+    }
+    var admission uint64 = (status & (15).(uint64))
+    // Rust service_connection at monotonic now for every admitted connected
+    // packet, before the ACK is decoded.
+    var observed uint64 = now
+    if (((c).config).monotonic_clock != null) {
+        observed = ((c).config).monotonic_clock()
+    }
+    if ((admission == 2) || (admission == 3)) {
+        stp_connection_local_observe(c, observed)
+    }
+    if (admission == 2) {
+        var _local_6 [1]Stp_Bitmap_Ack
+        var a *Stp_Bitmap_Ack = ((_local_6).data).(*Stp_Bitmap_Ack)
+        if ((stp_ack_decode(plain, (152).(uint64), a) == false) || (stp_connection_cc_ack_valid(*((c).cc), a) == false)) {
+            return false
+        }
+        ((c).cc).last_peer_ns = now
+        ((c).cc).peer_ack_delay_us = (a).delay_us
+        stp_packet_confirm_outgoing(*(((c).association).crypto), (a).highest, ((c).cc).next_sequence)
+        if (((c).cc).in_outage != 0) {
+            if (stp_connection_cc_recent_outage_probe_acked(*((c).cc), a, now) == false) {
+                return true
+            }
+            stp_connection_resume_outage(c, now)
+        }
+        var _local_7 [1]Stp_CC_Result = --- // ~56 KB; zeroing it per ACK cost ~30% CPU (cc_result_init resets the counts)
+        var result *Stp_CC_Result = ((_local_7).data).(*Stp_CC_Result)
+        var acked bool = stp_connection_cc_ack(*((c).cc), a, now, (ce).(uint64), result)
+        // Ack capacity: the bucket clock stops once this ACK resolved the last data in flight.
+        stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, stp_connection_data_active(c))
+        // Rust startup_sample (stp.rs:5498) resets the byte pacer at the ACK's
+        // clock: startup_packets=0, credit=0, last=now (debt survives). The next
+        // service, its local-service exclusion and any repeated service at this
+        // exact clock then see the reset pacer. Force that service to re-run.
+        if (((c).network_seed == 0) && (((c).cc).startup_rtt_ns != 0)) {
+            (c).startup_packets = (0).(uint64)
+            (c).network_credit = (0).(uint64)
+            (c).network_pacing_ns = now
+            (c).network_seed = ((c).cc).startup_rtt_ns
+            (c).service_resume = true
+        }
+        if !acked {
+            return false
+        }
+        for var i uint64 = (0).(uint64); (i < (result).receipt_count) {
+            var sent uint64 = (((result).receipts)[i]).sent_ns
+            if ((((((result).receipts)[i]).sequence == (a).sample_seq) && (sent != 0)) && (sent != 0xffff_ffff_ffff_ffff)) {
+                var raw uint64 = stp_math_sub(now, sent)
+                var delay uint64 = ((a).delay_us * (1000).(uint64))
+                if (delay < raw) {
+                    stp_target_risk_rtt(*(((c).primary).risk), *(((c).primary).cfg), now, stp_math_max((raw - delay), (100000).(uint64)), ((c).cc).min_rtt_ns)
+                }
+            }
+            i += (1).(uint64)
+        }
+        stp_connection_feedback(c, result, now, stp_math_max(now, observed))
+        return true
+    }
+    if (admission != 3) {
+        return true
+    }
+    ((c).cc).last_peer_ns = now
+    (c).receive_nonce = nonce
+    (c).receive_now = now
+    (c).receive_bytes = len
+    (c).receive_ce = ce
+    (c).receive_plain = plain
+    (c).receive_len = (len - overhead)
+    (c).receive_cursor = (0).(uint64)
+    (c).receive_pending = (1).(uint64)
+    (c).receive_withhold = false
+    (c).suppress_wholes = false
+    if ((plain).* != 255) {
+        (c).active_ack_feedback = true
+    }
+    var raw uint64 = ((plain).*).(uint64)
+    var base uint64 = (raw & (15).(uint64))
+    if (((raw & (0xf0).(uint64)) == 0x10) || ((raw & (0xf0).(uint64)) == 0x20)) {
+        if ((base >= 1) && (base <= 6)) {
+            var canonical uint64 = nonce
+            var valid bool = true
+            if ((raw & (0xf0).(uint64)) == 0x20) {
+                if (canonical == 0) {
+                    valid = false
+                } else {
+                    canonical -= (1).(uint64)
+                }
+            }
+            if ((valid == false) || (stp_replay_fresh(*((c).canonical), canonical) == false)) {
+                (c).suppress_wholes = true
+            } else if (((c).config).incremental != 0) {
+                (c).reserve_phase = (1).(uint64)
+                (c).reserve_cursor = (0).(uint64)
+                (c).reserve_canonical = canonical
+            } else if (stp_receive_reserve_wholes(*((c).rx), plain, (c).receive_len) == false) {
+                (c).suppress_wholes = true
+                (c).receive_withhold = true
+            } else {
+                stp_replay_commit(*((c).canonical), canonical)
+            }
+        }
+    }
+    stp_connection_receive_resume(c, now)
+    return true
+}
+
+func stp_connection_event(c *Stp_Connection, e *Stp_Connection_Event) bool {
+    stp_zero[Stp_Connection_Event](e)
+    if ((c).initialized == 0) {
+        return false
+    }
+    if (((c).close_phase != 0) && (close_step(c) == false)) {
+        return false
+    }
+    if ((c).event_kind == 0) {
+        if ((c).connected_event != 0) {
+            (c).event_kind = (1).(uint64)
+        } else if ((((c).message).flags & STP_RX_COMPLETE) != 0) {
+            (c).event_kind = (2).(uint64)
+        } else if ((c).closed_event != 0) {
+            (c).event_kind = (3).(uint64)
+        } else {
+            var qi uint64 = (0).(uint64)
+            var end uint64 = ((c).send).count
+            if (((c).config).incremental != 0) {
+                qi = (c).release_queue
+                end = (qi + (1).(uint64))
+                (c).release_queue = ((qi + (1).(uint64)) % ((c).send).count)
+            }
+            for ((qi < end) && ((c).event_kind == 0)) {
+                var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+                (q).now = (c).last_could_send_ns
+                var released uint64 = (0).(uint64)
+                if (((c).config).incremental != 0) {
+                    released = stp_send_take_released_step(q)
+                } else {
+                    released = stp_send_take_released(q)
+                }
+                if (released != 0) {
+                    (c).event_source = (released - (1).(uint64))
+                    (c).event_kind = (4).(uint64)
+                    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (c).event_source)
+                    ((c).released).data = (s).data
+                    ((c).released).len = (s).len
+                    ((c).released).token = (s).token
+                    ((c).released).reason = (s).release_reason
+                }
+                qi += (1).(uint64)
+            }
+        }
+    }
+    (e).kind = (c).event_kind
+    if ((e).kind == 0) {
+        return false
+    }
+    (e).magic2 = ((c).association).magic2
+    if ((e).kind == 2) {
+        (e).data = ((c).message).data
+        (e).len = ((c).message).len
+    }
+    if ((e).kind == 3) {
+        (e).reason = (c).close_reason
+    }
+    if ((e).kind == 4) {
+        (e).data = ((c).released).data
+        (e).len = ((c).released).len
+        (e).token = ((c).released).token
+        (e).reason = ((c).released).reason
+    }
+    return true
+}
+
+func stp_connection_event_commit(c *Stp_Connection) void {
+    if ((c).event_kind == 1) {
+        (c).connected_event = (0).(uint64)
+    }
+    if ((c).event_kind == 2) {
+        stp_receive_release(*((c).rx))
+        stp_zero[Stp_Receive_Result](*((c).message))
+    }
+    if ((c).event_kind == 3) {
+        (c).closed_event = (0).(uint64)
+    }
+    (c).event_kind = (0).(uint64)
+}
+
+func stp_connection_has_data(c *Stp_Connection) uint64 {
+    if ((((c).primary).duplicate_pending != 0) || ((c).shrink_phase != 0)) {
+        return (1).(uint64)
+    }
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        if stp_send_has_unsent(q) {
+            return (1).(uint64)
+        }
+        qi += (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+func stp_connection_needs_active_retry(c *Stp_Connection) bool {
+    if (((c).initialized == 0) || (((c).association).state == 4)) {
+        return false
+    }
+    // V7-3 (Rust 2e89295): in outage the send step only emits a due outage
+    // probe, so unsent, blocked or in-flight data cannot progress; its wakeups
+    // are the next probe and expiry (stp_connection_cc_parked_send_deadline),
+    // not the 500 us active retry, which spun the owner until the 120 s expiry.
+    var sending = c.cc.in_outage == 0 && (stp_connection_has_data(c) != 0 || c.transmit_len != 0 || c.locally_blocked || c.cc.tail < c.cc.active_frontier)
+    return sending || (c.ack_timer != 0xffff_ffff_ffff_ffff && c.active_ack_feedback)
+}
+
+func stp_connection_maintenance_deadline(c *Stp_Connection, now uint64) uint64 {
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    var due uint64 = stp_association_migration_wake_ns(*((c).association))
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+            due = stp_math_min(due, stp_send_cap_due(q, u))
+            i = (u).pool_next
+        }
+        qi += (1).(uint64)
+    }
+    if (((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) {
+        return due
+    }
+    due = stp_math_min(due, stp_receive_work_deadline(*c.rx, now))
+    // An empty receiver has nothing for the periodic sweep: no 100 ms wake.
+    if stp_receive_quiet(*c.rx) {
+        return due
+    }
+    return stp_math_min(due, stp_math_add((c).last_maintenance_ns, (100000000).(uint64)))
+}
+
+#local func stp_connection_local_demand(c *Stp_Connection) void {
+    (c).local_service_has_data = (((((c).primary).duplicate_pending != 0) || (((c).send).codec_pending != 0))).(uint64)
+    for var i uint64 = (0).(uint64); (i < ((c).send).count) {
+        (c).local_service_has_data |= ((((c).send).fair).active)[i]
+        i += (1).(uint64)
+    }
+}
+
+// Rust service_call/service_entered_ns: the owner's public call, shared pump-wide.
+#local type stp_connection_local_call_Result struct { v0 uint64; v1 uint64 }
+#local func stp_connection_local_call(c *Stp_Connection) stp_connection_local_call_Result {
+    if (((c).config).rate_share == null) {
+        return stp_connection_local_call_Result{v0: (0).(uint64), v1: (0).(uint64)}
+    }
+    var share *Stp_Rate_Share = (((c).config).rate_share).(*Stp_Rate_Share)
+    return stp_connection_local_call_Result{v0: (share).call, v1: (share).entered_ns}
+}
+
+// End of a send pass (Rust stp.rs:10727-10750). Rust runs this once, after
+// the send loop, only for a pass that reached the send setup: the outage pass
+// and the loss-loop budget checkpoint return before it and keep the old
+// obligation and app-limit state. A pass opens where the send setup completes
+// (service) and may be suspended between packets by the owner and resumed at
+// the same peer clock; every packet boundary of an open pass replans as if the
+// pass ended there, so the last one is the pass end. The app-limit update
+// happens once, when tx() finds nothing more to send or the next service
+// starts, at the pass clock and with post-send has_data.
+#local func stp_connection_pass_close(c *Stp_Connection) void {
+    if ((c).pass_open == 0) {
+        return
+    }
+    (c).pass_open = (0).(uint64)
+    // Ring backpressure (locally_blocked) has no Rust counterpart: a blocked
+    // owner ring is local, not application, emptiness.
+    stp_connection_cc_app_limit(*((c).cc), (c).service_now, ((c).pass_has_data * (((c).locally_blocked == false)).(uint64)))
+}
+
+// Rust local_service_has_work/local_service_obligation (congestion.rs:1134,1141).
+// Kept LB-only gates: locally_blocked (owner ring full, retained datagram; Rust
+// consumes on attempt) and shrink_phase (bounded TU sweep pauses packet
+// construction, Rust shrinks synchronously). Neither is owner-forfeited work.
+#local func stp_connection_local_plan(c *Stp_Connection, has_data uint64, end uint64) void {
+    stp_delay_pass_end(*(((c).cc).delay), ((((has_data != 0) && (((c).cc).packets_in_flight >= (c).allowed_flight)))).(uint64), has_data)
+    // Refused by the pool window's send gate: held like the shared level holds.
+    var gate_refused bool = stp_connection_pool_gate_refused(c, has_data)
+    stp_connection_cc_out_hold_set(*((c).cc), ((((has_data != 0) && (((c).out_held != 0) || gate_refused)))).(uint64), (has_data * (c).out_want), (c).service_now)
+    var eligible uint64 = ((((has_data != 0) && ((c).local_service_fill_empty == 0)) && (gate_refused == false))).(uint64)
+    if ((((((c).cc).in_outage != 0) || (stp_connection_cc_can_send(*((c).cc)) == false)) || ((((c).cc).next_sequence - ((c).cc).tail) >= ((c).tag_capacity - (1).(uint64)))) || (((c).cc).packets_in_flight >= (c).allowed_flight)) {
+        eligible = (0).(uint64)
+    }
+    if (((c).stats).local_send_drops != (c).local_service_drops_before) {
+        eligible = (0).(uint64)
+    }
+    if ((c).locally_blocked || ((c).shrink_phase != 0)) {
+        eligible = (0).(uint64)
+    }
+    var wait uint64 = stp_math_max(((1000000000000000).(uint64) / stp_math_max((c).rate_upps, (1).(uint64))), (1).(uint64))
+    if (((c).pacing_remaining != 0) && (((c).startup_packets != 0) || ((c).network_credit >= (stp_cc_network_charge(((c).cc).current_tu) * (1000000).(uint64))))) {
+        wait = (0).(uint64)
+    }
+    // Rust observed_ns: a fresh monotonic read at the pass end, not the pass clock.
+    // Packet boundaries inside a pass only overwrite the plan, so they defer
+    // the read to the pass end or the visit end (one read instead of two per packet).
+    var observed uint64 = (c).service_now
+    (c).local_plan_lazy = (0).(uint64)
+    if (((c).config).monotonic_clock != null) {
+        if (end != 0) {
+            observed = ((c).config).monotonic_clock()
+        } else {
+            (c).local_plan_lazy = (1).(uint64)
+        }
+    }
+    (c).local_plan_eligible = eligible
+    (c).local_plan_wait = wait
+    var call = stp_connection_local_call(c)
+    stp_connection_cc_local_obligation(*((c).cc), observed, call.v0, eligible, wait)
+    (c).local_service_budget_reason = (0).(uint64)
+}
+
+// The owner's visit ends (or the plan is about to be read): the deferred
+// pass-end observation reads the clock now.
+func stp_connection_local_settle(c *Stp_Connection) void {
+    if ((c).local_plan_lazy == 0) {
+        return
+    }
+    (c).local_plan_lazy = (0).(uint64)
+    stp_connection_cc_local_obligation(*((c).cc), ((c).config).monotonic_clock(), ((c).cc).local_plan_call, (c).local_plan_eligible, (c).local_plan_wait)
+}
+
+// A packet boundary of an open pass; end=1 when tx() has nothing more to send.
+#local func stp_connection_pass_point(c *Stp_Connection, end uint64) void {
+    if ((c).pass_open == 0) {
+        return
+    }
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        (c).pass_open = (0).(uint64)
+        return
+    }
+    var has_data uint64 = stp_connection_has_data(c)
+    (c).pass_has_data = has_data
+    (c).local_service_has_data = has_data
+    if (end != 0) {
+        stp_connection_pass_close(c)
+    }
+    stp_connection_local_plan(c, has_data, end)
+}
+
+// Telemetry only: an ACTUAL owner yield with a plan outstanding labels the
+// next exclusion with the owner's budget reason (and ENCODER if the codec is
+// pending). It neither assesses nor changes the plan.
+func stp_connection_local_yield(c *Stp_Connection, now uint64, reason uint64) void {
+    if (((c).cc).local_service_due_ns != 0xffffffffffffffff) {
+        (c).local_service_budget_reason = reason
+        if (((c).send).codec_pending != 0) {
+            (c).local_service_budget_reason |= STP_LOCAL_SERVICE_ENCODER
+        }
+    }
+}
+
+// Rust LocalService::excluded with clipped_ns over the LIVE byte pacer: the
+// pause since the plan's due (plus grace) and its observation, bounded by the
+// pacing credit the pause forfeited over the 4-packet cap. Returns (pause, reason).
+#local type stp_connection_local_excluded_Result struct { v0 uint64; v1 uint64 }
+#local func stp_connection_local_excluded(c *Stp_Connection, now uint64, call uint64, entered uint64) stp_connection_local_excluded_Result {
+    var due uint64 = ((c).cc).local_service_due_ns
+    if (due == 0xffffffffffffffff) {
+        return stp_connection_local_excluded_Result{v0: (0).(uint64), v1: (0).(uint64)}
+    }
+    var late uint64 = stp_math_add(due, STP_LOCAL_SERVICE_GRACE_NS)
+    if (now <= late) {
+        return stp_connection_local_excluded_Result{v0: (0).(uint64), v1: (0).(uint64)}
+    }
+    var clip uint64 = (0).(uint64)
+    if ((c).rate_upps != 0) {
+        var charge uint64 = stp_cc_network_charge(((c).cc).current_tu)
+        var rate uint64 = stp_math_mul((c).rate_upps, charge)
+        var earned uint64 = stp_cc_rate_mul_div(rate, stp_math_sub(now, (c).network_pacing_ns), (1000000000).(uint64))
+        var payment uint64 = stp_math_min((c).network_debt, (earned / (2).(uint64)))
+        var raw uint64 = stp_math_add((c).network_credit, (earned - payment))
+        clip = stp_cc_rate_mul_div(stp_math_sub(raw, stp_math_mul(charge, (4000000).(uint64))), (1000000000).(uint64), stp_math_max(rate, (1).(uint64)))
+    }
+    var pause uint64 = stp_math_min(stp_math_min(stp_math_sub(now, ((c).cc).local_plan_observed_ns), stp_math_sub(now, late)), clip)
+    var reason uint64 = (0).(uint64)
+    if (clip != 0) {
+        reason = STP_LOCAL_SERVICE_WORK
+        if ((call != ((c).cc).local_plan_call) && (entered > late)) {
+            reason = STP_LOCAL_SERVICE_LATE
+        }
+    }
+    return stp_connection_local_excluded_Result{v0: pause, v1: reason}
+}
+
+// Rust service_connection: on every admitted connected packet and at the start
+// of every connected service.
+func stp_connection_local_observe(c *Stp_Connection, now uint64) void {
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return
+    }
+    stp_connection_local_settle(c)
+    var call = stp_connection_local_call(c)
+    var ex = stp_connection_local_excluded(c, now, call.v0, call.v1)
+    var extra uint64 = (0).(uint64)
+    if (ex.v0 != 0) {
+        extra = (c).local_service_budget_reason
+    }
+    stp_connection_cc_local_service(*((c).cc), now, ex.v0, ex.v1, extra)
+}
+
+func stp_connection_sender_maintenance(c *Stp_Connection, now uint64) void {
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return
+    }
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        (q).now = now
+        (q).rtt_ns = (((c).cc).rtt_mean * (100000).(uint64))
+        (q).forget_rtt_ns = ((c).cc).srtt_ns
+        stp_send_p4_service(q, ((c).cc).p4_feedback_resume_ns, ((c).cc).last_ack_ns, ((c).cc).in_outage != 0)
+        stp_send_reclaim(q)
+        qi += (1).(uint64)
+    }
+    stp_send_multi_encode_cleanup(*((c).send))
+}
+
+func stp_connection_output_unavailable(c *Stp_Connection, now uint64) void {
+    stp_connection_cc_retire_local_plan(*((c).cc))
+    stp_connection_cc_local_clear(*((c).cc), now)
+}
+
+// Deadline of the upward TU probe, but only while tx() could issue it: not in
+// outage, room in the flight, no copy pending and no probe in flight. A
+// congestion-blocked sender (peer gone mid-transfer) cannot send the probe, so
+// its past due time kept the owner at zero timeout until outage entry (~2 s).
+// ACK input, loss timers and outage entry wake that sender instead. The plan
+// is still evaluated every time: it refreshes the recovery TU startup state.
+// --- Pool window (V7-6, reference stp.rs at 60395f2): the pump-wide send gate.
+
+// The pump's pool window and gate, or null when the connection has no shared rate state.
+func stp_connection_pool(c *Stp_Connection) *Stp_Pool {
+    if (((c).config).rate_share == null) {
+        return null
+    }
+    var share *Stp_Rate_Share = (((c).config).rate_share).(*Stp_Rate_Share)
+    return *((share).pool)
+}
+
+// Reference data_active (stp.rs 5797) for a connected connection: unsent data, or
+// a DATA packet (or its copy) still unresolved. Like Rust it ends at the last
+// DATA packet (application_send_frontier = idle_probe_app_frontier), not at
+// cc.active_frontier, which also moves with ACK-only and keep-alive packets.
+func stp_connection_pool_data_active(c *Stp_Connection) bool {
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return false
+    }
+    return stp_connection_data_active(c)
+}
+
+// Data-active for the ack-capacity bucket clock (Rust data_active; Brevis
+// stp_connection_data_active): data unsent, or a DATA packet (kind 3 or 5) not yet
+// resolved. ACK-only, keep-alive and probe packets alone do not count.
+func stp_connection_data_active(c *Stp_Connection) bool {
+    return (stp_connection_has_data(c) != 0) || (((c).cc).tail < (c).idle_probe_app_frontier)
+}
+
+func stp_connection_pool_unsent(c *Stp_Connection) bool {
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return false
+    }
+    return stp_connection_has_data(c) != 0
+}
+
+// The planning rate: rate, at most the gate's share while gated.
+#local func stp_connection_pool_plan(c *Stp_Connection, rate uint64) uint64 {
+    if ((c).pool_hold).has_plan {
+        return stp_math_min(rate, ((c).pool_hold).plan_upps)
+    }
+    return rate
+}
+
+// A gated datagram may be built now; marks it so tx_commit charges the gate.
+#local func stp_connection_pool_try(c *Stp_Connection, data bool) bool {
+    var h *Stp_Pool_Hold = *((c).pool_hold)
+    if ((h).gated == false) {
+        return true
+    }
+    var pool *Stp_Pool = stp_connection_pool(c)
+    var ok bool
+    if data {
+        ok = stp_pool_gate_try(*((pool).gate), true, (h).took, *((h).data_refused))
+    } else {
+        ok = stp_pool_gate_try(*((pool).gate), true, (h).took, *((h).refused_now))
+    }
+    (c).pool_tx_gated = ok
+    return ok
+}
+
+#local func stp_connection_pool_gate_refused(c *Stp_Connection, has_data uint64) bool {
+    var h *Stp_Pool_Hold = *((c).pool_hold)
+    return (h).gated && ((h).refused_now || ((h).data_refused && (has_data != 0)))
+}
+
+// Recovery probe of a gated connection deferred (GateHold::probe_defers).
+#local func stp_connection_pool_probe_defers(c *Stp_Connection, now uint64) bool {
+    var h *Stp_Pool_Hold = *((c).pool_hold)
+    if ((h).gated == false) {
+        return false
+    }
+    var pool *Stp_Pool = stp_connection_pool(c)
+    return stp_pool_probe_defers(h, true, (h).data_waiting, stp_pool_gate_others_waiting(*((pool).gate), (h).data_waiting), now, (((c).cc).recovery).next_probe)
+}
+
+// Upward TU probe of a gated connection deferred while data waits (GateHold::tu_probe_defers).
+#local func stp_connection_pool_tu_probe_defers(c *Stp_Connection, now uint64) bool {
+    var h *Stp_Pool_Hold = *((c).pool_hold)
+    if ((h).gated == false) {
+        return false
+    }
+    var pool *Stp_Pool = stp_connection_pool(c)
+    if (((h).data_waiting == false) && (stp_pool_gate_others_waiting(*((pool).gate), (h).data_waiting) == false)) {
+        return false
+    }
+    var due = stp_connection_cc_upward_due(*((c).cc), now)
+    return stp_pool_tu_probe_defers(due.has, due.due, now)
+}
+
+// A datagram was attempted: a gated one is charged to the gate (gate_take). ACK-only
+// datagrams are exempt from the pool window.
+#local func stp_connection_pool_sent(c *Stp_Connection, kind uint64, now uint64) void {
+    var pool *Stp_Pool = stp_connection_pool(c)
+    if (pool == null) {
+        return
+    }
+    if ((c).pool_tx_gated == false) {
+        return
+    }
+    (c).pool_tx_gated = false
+    var h *Stp_Pool_Hold = *((c).pool_hold)
+    stp_pool_gate_take(*((pool).gate), (h).gated, stp_cc_network_charge(((c).cc).current_tu), *((h).took))
+    if ((kind == 6) || (kind == 7)) {
+        (h).probe_yielded = false
+    } else if (kind == 3) {
+        (h).probe_yielded = (h).probe_yielded || (h).probe_deferred
+    }
+}
+
+// The pool's view of this connection at a pass start (reference stp.rs 10305-10321).
+func stp_connection_pool_view(c *Stp_Connection, v *Stp_Pool_View, key uint64) void {
+    var charge uint64 = stp_cc_network_charge(((c).cc).current_tu)
+    (v).key = key
+    (v).active = stp_connection_pool_data_active(c)
+    (v).inflight_pkts = ((c).cc).packets_in_flight
+    (v).acked_pkts = ((c).cc).packets_acked
+    (v).sent_pkts = ((c).cc).packets_sent
+    (v).base_ns = stp_delay_floor_or(*(((c).cc).delay), (((c).cc).delay).min_rtt_ns)
+    (v).srtt_ns = (0).(uint64)
+    if (((c).cc).rtt_mean != 65535) {
+        (v).srtt_ns = (((c).cc).rtt_mean * (100000).(uint64))
+    }
+    (v).acked_bytes = (((c).cc).packets_acked * charge)
+    (v).lost = ((c).cc).packets_lost
+    (v).last_ack_ns = ((c).cc).last_ack_ns
+    (v).sent_bytes = ((c).cc).bytes_sent
+    (v).conn = *((c).pool_conn)
+}
+
+// Acknowledged wire bytes since the last call (the pump-wide growth signal).
+func stp_connection_pool_acked_take(c *Stp_Connection) uint64 {
+    var d uint64 = stp_math_sub(((c).cc).pool_acked_bytes, (c).pool_acked_seen)
+    (c).pool_acked_seen = ((c).cc).pool_acked_bytes
+    return d
+}
+
+// The pool dissolved: a data-active survivor starts at the pool's rate.
+func stp_connection_pool_handoff(c *Stp_Connection, now uint64, e_pps uint64) void {
+    if (stp_connection_pool_data_active(c) == false) {
+        return
+    }
+    (c).rate_upps = stp_connection_cc_pool_handoff(*((c).cc), now, e_pps, (c).rate_upps)
+}
+
+// The pump starts serving this connection in pass `pass` (reference stp.rs 10669-10690).
+func stp_connection_pool_visit_begin(c *Stp_Connection, pass uint64) void {
+    (c).pool_pass = pass
+    var h *Stp_Pool_Hold = *((c).pool_hold)
+    (h).gated = false
+    (h).took = false
+    (h).refused_now = false
+    (h).data_refused = false
+    (h).data_waiting = false
+    (c).pool_tx_gated = false
+    var pool *Stp_Pool = stp_connection_pool(c)
+    if (((pool == null) || ((c).initialized == 0)) || (((c).association).state != 3)) {
+        return
+    }
+    var waiting bool = stp_connection_has_data(c) != 0
+    (h).data_waiting = waiting
+    (h).gated = ((pool).gate).has_budget && stp_connection_pool_data_active(c)
+    if ((h).gated && waiting) {
+        stp_pool_gate_note_waiting(*((pool).gate))
+    }
+}
+
+// The pump moves on from this connection (reference stp.rs 11246-11258, 11388-11398).
+type stp_connection_pool_visit_end_Result struct { took bool; held bool }
+func stp_connection_pool_visit_end(c *Stp_Connection) stp_connection_pool_visit_end_Result {
+    var r stp_connection_pool_visit_end_Result
+    r.took = false
+    r.held = false
+    var pool *Stp_Pool = stp_connection_pool(c)
+    if (((pool == null) || ((c).initialized == 0)) || (((c).association).state != 3)) {
+        return r
+    }
+    var h *Stp_Pool_Hold = *((c).pool_hold)
+    var has_data uint64 = stp_connection_has_data(c)
+    if (h).gated {
+        stp_pool_hold_service(h, stp_connection_pool_gate_refused(c, has_data), *(((pool).gate).refusals))
+        r.took = (h).took
+    }
+    // Held at the gate: its unsent data is served again at once (the budget is recomputed
+    // every pass), not at the active-retry poll.
+    r.held = (((pool).gate).has_budget && (h).refused) && (has_data != 0)
+    (h).gated = false
+    return r
+}
+
+func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
+    var due uint64 = stp_connection_cc_upward_deadline(*((c).cc), now)
+    if ((((c).cc).in_outage == 0) && stp_connection_cc_can_send(*((c).cc)) && ((((c).cc).next_sequence - ((c).cc).tail) < ((c).tag_capacity - (1).(uint64))) && (((c).primary).duplicate_pending == 0) && (((c).cc).current_tu < ((c).cc).max_udp_payload) && (((c).cc).probe_sequence == 0xffff_ffff_ffff_ffff)) {
+        return due
+    }
+    return 0xffff_ffff_ffff_ffff
+}
+
+#local func stp_connection_service(c *Stp_Connection, now uint64) uint64 {
+    var never uint64 = (0xffff_ffff_ffff_ffff).(uint64)
+    if (((c).initialized == 0) || (((c).association).state == 4)) {
+        return never
+    }
+    // A suspended pass ends when the next service begins (Rust: budget expiry ends it).
+    stp_connection_pass_close(c)
+    if (((c).association).state == 3) {
+        stp_connection_cc_revalidate_upward(*((c).cc), now)
+        stp_connection_tu_recover(c, (32).(uint64))
+    }
+    stp_packet_retire_previous(*(((c).association).crypto), now)
+    if (((c).association).state == 3) {
+        stp_connection_local_observe(c, now)
+    }
+    (c).local_service_fill_empty = (0).(uint64)
+    (c).local_service_drops_before = ((c).stats).local_send_drops
+    if (c).stats_pacing_active {
+        stp_stats_pacing_batch(*((c).stats), (((c).cc).next_sequence - (c).stats_pacing_first))
+        (c).stats_pacing_active = false
+    }
+    (c).service_now = now
+    stp_ack_capacity_data_active(*(((c).cc).ack_capacity), now, stp_connection_data_active(c))
+    (c).last_could_send_ns = now
+    (c).pacing_granted = (0).(uint64)
+    (c).pacing_remaining = (0).(uint64)
+    (c).retry_only = false
+    (c).retry_done = false
+    (c).service_resume = false
+    (c).fec_serviced = false
+    if ((((c).association).state == 1) || (((c).association).state == 2)) {
+        var lifetime uint64 = (30000000000).(uint64)
+        if (((c).association).state == 2) {
+            lifetime = (15000000000).(uint64)
+        }
+        if (now > stp_math_add(((c).association).created_ns, lifetime)) {
+            stp_connection_close(c, now, (2).(uint64))
+            return never
+        }
+        (c).service_deadline = stp_math_min(stp_association_hello_due_ns(*((c).association)), stp_math_add(((c).association).created_ns, (lifetime + (1).(uint64))))
+        return (c).service_deadline
+    }
+    if (((c).association).state != 3) {
+        return never
+    }
+    stp_connection_sender_maintenance(c, now)
+    if ((((((c).cc).next_sequence >= (STP_ACK_SPACE - (1).(uint64))) || ((c).ack_sequence == never)) || (((c).ids).next == never)) || stp_connection_cc_expired(*((c).cc), now, (1).(uint64))) {
+        stp_connection_close(c, now, (2).(uint64))
+        return never
+    }
+    if (c).locally_blocked {
+        stp_connection_cc_app_limit(*((c).cc), now, (0).(uint64))
+        ((c).cc).event_time_ns = stp_math_sub(now, ((c).cc).app_limit_offset)
+    }
+    var arrival uint64 = now
+    if ((((c).config).incremental != 0) && ((c).receive_pending != 0)) {
+        arrival = (c).receive_now
+    }
+    stp_connection_receive_resume(c, arrival)
+    if (((c).idle_probe_stage != 0) && (stp_connection_idle_probe_eligible(c) == false)) {
+        stp_connection_idle_probe_reset(c)
+    }
+    // Root copy/backing quanta continue in this visit up to rx_quanta, as a later visit would at this clock.
+    for var quanta uint64 = (0).(uint64); ((((c).receive_pending == 0) && ((((c).message).flags & STP_RX_COMPLETE) == 0)) && ((quanta == 0) || (quanta < ((c).config).rx_quanta))) && (stp_receive_work_ready(*c.rx, now) || (((quanta == 0) && (stp_receive_quiet(*c.rx) == false)) && (stp_math_sub(now, (c).last_maintenance_ns) >= 100000000))) {
+        quanta += (1).(uint64)
+        if (((c).rx).maintenance_cursor == 0) {
+            (c).last_maintenance_ns = now
+        }
+        stp_receive_maintenance_bounded(*((c).rx), now, (((c).cc).rtt_mean * (100).(uint64)), (((c).cc).in_outage != 0), (32).(uint64), *((c).message))
+        if (((c).rx).maintenance_cursor >= ((c).rx).count) {
+            ((c).rx).maintenance_cursor = (0).(uint64)
+        }
+        if ((((c).message).flags & STP_RX_COMPLETE) != 0) {
+            ((c).stats).rx_messages_completed += (1).(uint64)
+        }
+        if ((((c).message).flags & STP_RX_COMPLETE) == 0) {
+            ((c).message).flags = (0).(uint64)
+        }
+    }
+    if ((c).locally_blocked && ((c).transmit_len != 0)) {
+        (c).retry_only = true
+        (c).service_deadline = stp_math_min(stp_math_add(now, (500000).(uint64)), stp_connection_maintenance_deadline(c, now))
+        return (c).service_deadline
+    }
+    if ((((c).ack_timer < now) && (((c).ack).receipts).has_highest)) {
+        (c).service_deadline = now
+        return now
+    }
+    var _local_8 [1]Stp_CC_Result = --- // ~56 KB; zeroing it per service pass cost ~30% CPU
+    var result *Stp_CC_Result = ((_local_8).data).(*Stp_CC_Result)
+    if stp_connection_cc_should_enter_outage(*((c).cc), now) {
+        stp_connection_cc_enter_outage(*((c).cc), now, (961).(uint64), result)
+        stp_connection_feedback(c, result, now, now)
+    } else if (((c).cc).in_outage != 0) {
+        stp_connection_cc_drain_outage(*((c).cc), (961).(uint64), result)
+        stp_connection_feedback(c, result, now, now)
+    } else {
+        stp_connection_cc_service_anchor(*((c).cc), now)
+        stp_connection_cc_step(*((c).cc), now, (961).(uint64), result)
+        stp_connection_feedback(c, result, now, now)
+    }
+    if (((c).cc).in_outage != 0) {
+        (c).idle_probe_stage = (0).(uint64)
+        (c).startup_packets = (0).(uint64)
+        (c).rate_upps = (0).(uint64)
+        (c).service_deadline = stp_math_min(stp_math_min((c).ack_timer, ((c).cc).outage_next_probe_ns), stp_connection_maintenance_deadline(c, now))
+        return (c).service_deadline
+    }
+    // STP 5.0.0 send pass: delay response, curve or COMPETE window, standing-queue
+    // clamp, local cap, pump-wide outgoing cap, delivery limit, then the flight bound.
+    ((c).cc).event_rate_upps = stp_math_max(((c).cc).event_rate_upps, (1).(uint64))
+    stp_connection_cc_delay_pre_rate(*((c).cc), now)
+    var rate uint64
+    var mode uint64
+    var _tuple_9 = stp_connection_cc_rate(*((c).cc), now)
+    rate = _tuple_9.v0
+    mode = _tuple_9.v1
+    var compete = stp_connection_cc_compete_rate(*((c).cc), now, rate)
+    if compete.v1 {
+        rate = compete.v0
+        mode = (67).(uint64)
+    }
+    rate = stp_connection_cc_queue_clamp(*((c).cc), now, rate)
+    rate = stp_cc_local_rate_limit(stp_math_max(rate, stp_connection_cc_rate_floor(*((c).cc))), ((c).cc).max_pps, ((c).cc).have_max_pps)
+    // The shared outgoing level: what the delivery limit would allow without it is the demand.
+    var level uint64 = (0xffffffffffffffff).(uint64)
+    if (((c).config).rate_share != null) {
+        level = (((((c).config).rate_share).(*Stp_Rate_Share)).out).level_upps
+    }
+    var out_want uint64 = stp_connection_cc_delivery_bound(*((c).cc), rate)
+    (c).out_held = ((((rate > level) && (stp_connection_cc_delivery_bound(*((c).cc), level) == level)))).(uint64)
+    (c).out_want = out_want
+    rate = stp_connection_cc_delivery_limit(*((c).cc), stp_math_min(rate, level))
+    // While the pump is pooled the window bounds the total: a connection's own controller
+    // (collapsed to its gated delivery) is not the limit below the pool's delivery per active
+    // connection (reference stp.rs 11061-11072).
+    var pool *Stp_Pool = stp_connection_pool(c)
+    var hold *Stp_Pool_Hold = *((c).pool_hold)
+    if ((pool != null) && ((pool).gate).has_budget) {
+        var floor_pps uint64 = stp_pool_floor_pps(*((pool).win))
+        if (floor_pps != 0) {
+            rate = stp_math_max(rate, stp_cc_local_rate_limit(stp_math_mul(floor_pps, (1000000).(uint64)), ((c).cc).max_pps, ((c).cc).have_max_pps))
+        }
+    }
+    // Gated: the FEC and risk planning hint (PoolGate::share).
+    (hold).has_plan = (hold).gated && (pool != null)
+    if (hold).has_plan {
+        (hold).plan_upps = stp_pool_gate_share(*((pool).gate), STP_POOL_PLAN_TOTAL, (hold).data_waiting)
+    }
+    (c).rate_upps = rate
+    ((c).cc).actual_rate_upps = rate
+    var known uint64 = (((((c).cc).rtt_mean != 0) && (((c).cc).rtt_mean != 65535))).(uint64)
+    var rtt uint64 = (0).(uint64)
+    if (known != 0) {
+        rtt = (((c).cc).rtt_mean * (100000).(uint64))
+    }
+    // A delay bound that holds the flight without loss events makes loss risk a non-issue.
+    var risk_rate uint64 = stp_connection_pool_plan(c, rate)
+    if stp_connection_cc_delay_quiets_risk(*((c).cc), now) {
+        risk_rate = (0).(uint64)
+    }
+    stp_target_risk_rate(*(((c).primary).risk), *(((c).primary).cfg), now, risk_rate, ((c).cc).event_rate_upps, mode, rtt)
+    // Old larger packets count at their maximum cost on a downshift (inside allowed_flight).
+    (c).allowed_flight = stp_connection_cc_allowed_flight(*((c).cc), now, rate)
+    (c).pacing_granted = stp_cc_byte_pacing_grant(rate, ((c).cc).current_tu, now, *((c).network_pacing_ns), *((c).network_credit), *((c).network_debt), (((((c).cc).app_limited != 0) || ((hold).gated && (hold).refused))).(uint64), ((((c).network_seed == 0) && (((c).cc).startup_rtt_ns != 0))).(uint64))
+    if (((c).cc).startup_rtt_ns != 0) {
+        (c).startup_packets = (0).(uint64)
+    }
+    (c).pacing_granted += (c).startup_packets
+    (c).network_seed = ((c).cc).startup_rtt_ns
+    (c).pacing_remaining = (c).pacing_granted
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        (q).now = now
+        (q).rtt_ns = (((c).cc).rtt_mean * (100000).(uint64))
+        (q).forget_rtt_ns = ((c).cc).srtt_ns
+        stp_send_p4_service(q, ((c).cc).p4_feedback_resume_ns, ((c).cc).last_ack_ns, ((c).cc).in_outage != 0)
+        stp_send_reclaim(q)
+        (q).rate = stp_cc_rate_mul_div(rate, (((c).cc).current_tu - (22).(uint64)), (1000000).(uint64))
+        qi += (1).(uint64)
+    }
+    stp_send_fair_set_rate(((c).send).queues, ((c).send).count, stp_cc_rate_mul_div(rate, (((c).cc).current_tu - (22).(uint64)), (1000000).(uint64)))
+    if ((((c).tu_settled == false) && (stp_recovery_assessment_unresolved(*(((c).cc).recovery)) == 0)) && ((((c).cc).have_deferred_tu == 0) || (((c).cc).deferred_tu <= ((c).cc).current_tu))) {
+        (c).tu_settled = true
+    }
+    var active_queues uint64 = (0).(uint64)
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        active_queues += (stp_send_has_unsent(stp_send_at[Stp_Send_Queue](((c).send).queues, qi))).(uint64)
+        qi += (1).(uint64)
+    }
+    active_queues = stp_math_max(active_queues, (1).(uint64))
+    (((c).primary).exposure).rate_upps = rate
+    (((c).primary).exposure).rtt_ns = rtt
+    (((c).primary).exposure).have_rtt = known
+    (((c).primary).exposure).queues = active_queues
+    (((c).primary).exposure).unresolved = stp_fec_unresolved_data_packets(*((c).fec))
+    (((c).primary).exposure).tu_unresolved = (((c).tu_settled == false)).(uint64)
+    (((c).primary).exposure).geometry_guard = stp_recovery_geometry_guard(*(((c).cc).recovery))
+    (c).local_service_has_data = stp_connection_has_data(c)
+    (c).pass_open = (1).(uint64)
+    (c).pass_has_data = (c).local_service_has_data
+    (c).service_deadline = stp_math_min(stp_connection_cc_deadline(*((c).cc), now), (c).ack_timer)
+    (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_cc_parked_send_deadline(*((c).cc), now))
+    (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add((c).last_sent_data_ns, (5000000001).(uint64)))
+    (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_upward_deadline(c, now))
+    (c).service_deadline = stp_math_min((c).service_deadline, (((c).cc).recovery).next_probe)
+    // V7-3: unsent data cannot progress in outage; only ACK feedback retries.
+    if (c.cc.in_outage == 0 && (stp_connection_has_data(c) != 0 || c.transmit_len != 0)) || c.active_ack_feedback {
+        (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add(now, (500000).(uint64)))
+    }
+    if ((((c).association).crypto).has_previous) {
+        (c).service_deadline = stp_math_min((c).service_deadline, stp_math_add((((c).association).crypto).previous_deadline, (1).(uint64)))
+    }
+    (c).service_deadline = stp_math_min((c).service_deadline, stp_connection_maintenance_deadline(c, now))
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+            var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+            (c).service_deadline = stp_math_min((c).service_deadline, stp_send_cap_due(q, u))
+            i = (u).pool_next
+        }
+        qi += (1).(uint64)
+    }
+    return (c).service_deadline
+}
+
+func stp_connection_step(c *Stp_Connection, now uint64) uint64 {
+    return stp_connection_service(c, now)
+}
+
+func stp_connection_waited(c *Stp_Connection, start uint64, due uint64, resumed uint64) void {
+    return
+}
+
+#local func stp_connection_pacing_begin(c *Stp_Connection) void {
+    if ((c).stats_pacing_active == false) {
+        (c).stats_pacing_active = true
+        (c).stats_pacing_first = ((c).cc).next_sequence
+        stp_stats_pacing_command(*((c).stats), (c).pacing_granted)
+    }
+}
+
+#local func stp_connection_fec_ready(c *Stp_Connection, now uint64) void {
+    if (c).fec_serviced {
+        return
+    }
+    (c).fec_serviced = true
+    if ((c).fec_active == false) {
+        stp_fec_init(*((c).fec), stp_fec_default_config(), now, (1).(uint64))
+        (c).fec_active = true
+    }
+    stp_fec_on_tick(*((c).fec), now)
+    stp_fec_set_base_context(*((c).fec), now, stp_connection_pool_plan(c, (c).rate_upps), stp_connection_cc_timeout(*((c).cc), now), (((((c).cc).rtt_mean != 0) && (((c).cc).rtt_mean != 65535))).(uint64))
+    for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](((c).send).queues, qi)
+        (q).overhead_ppm = stp_fec_representative_ppm(*((c).fec))
+        qi += (1).(uint64)
+    }
+    (((c).primary).exposure).unresolved = stp_fec_unresolved_data_packets(*((c).fec))
+}
+
+#local func stp_connection_prepare_packet(c *Stp_Connection, kind uint64, bytes uint64, dscp uint64, now uint64) bool {
+    var overhead uint64 = (22).(uint64)
+    if ((bytes < overhead) || (bytes > ((c).cc).max_udp_payload)) {
+        stp_connection_close(c, now, (5).(uint64))
+        return false
+    }
+    var len uint64 = stp_association_seal(*((c).association), (c).transmit_nonce, now, (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), (*(((c).transmit_packet)[0])).([*]uint8))
+    if (len != bytes) {
+        stp_connection_close(c, now, (5).(uint64))
+        return false
+    }
+    (c).transmit_len = len
+    (c).transmit_kind = kind
+    (c).transmit_dscp = dscp
+    (c).transmit_ecn = false
+    return true
+}
+
+#local func stp_connection_tx_build(c *Stp_Connection, now uint64, out *Stp_Connection_Tx) bool {
+    stp_zero[Stp_Connection_Tx](out)
+    if (((c).initialized == 0) || (((c).association).state == 4)) {
+        return false
+    }
+    if ((c).service_resume && ((c).service_now == now)) {
+        stp_connection_service(c, now)
+    } else if ((c).service_resume || ((c).service_now != now)) {
+        stp_connection_step(c, now)
+    }
+    if ((((c).association).state == 3) && (stp_connection_tu_recover(c, (0).(uint64)) == false)) {
+        return false
+    }
+    if (((c).config).incremental != 0) {
+        // Rust V7-2 (b24ee4b, stp.rs FEC_ENCODE_SLICE_NS) / Brevis bcdfed3f9: a running
+        // encode gets one 400 us slice per tick, the first tx() of each pump turn (a turn
+        // shares one now); the following tx() calls of the turn run a single bounded step.
+        var more bool = stp_send_multi_encode_drive(*((c).send))
+        if (more && ((c).encode_slice_now != now) && (((c).config).monotonic_clock != null)) {
+            (c).encode_slice_now = now
+            var begin uint64 = ((c).config).monotonic_clock()
+            // Brevis ac0eb9bc5: the slice deadline is checked every STP_ENCODE_CLOCK_STRIDE
+            // bounded codec steps, not after each one (a few us of overshoot at most).
+            for more && ((((c).config).monotonic_clock() - begin) < STP_FEC_ENCODE_SLICE_NS) {
+                for var k uint64 = (0).(uint64); more && (k < STP_ENCODE_CLOCK_STRIDE) {
+                    more = stp_send_multi_encode_drive(*((c).send))
+                    k += (1).(uint64)
+                }
+            }
+        }
+    }
+    if ((c).retry_only && (c).retry_done) {
+        return false
+    }
+    if ((c).transmit_len == 0) {
+        (c).pool_tx_gated = false
+        if ((((c).association).state == 1) || (((c).association).state == 2)) {
+            var due uint64 = stp_association_handshake_due(*((c).association), now)
+            if (due == 2) {
+                // The handshake failed (a pqIK3 KeyFetch that got no answer, or the
+                // lifetime ran out) and closed the association itself (state 4, so
+                // stp_connection_close would return early): raise the close event,
+                // so the endpoint reports the connect failure instead of an attempt
+                // that never ends and is never woken again.
+                if ((c).closed_event == 0) {
+                    (c).close_reason = (2).(uint64)
+                    (c).closed_event = (1).(uint64)
+                    (c).transmit_len = (0).(uint64)
+                    (c).receive_pending = (0).(uint64)
+                }
+                return false
+            }
+            if (due != 1) {
+                return false
+            }
+            (c).transmit_kind = (1).(uint64)
+            (c).transmit_len = ((c).association).hello_len
+            (c).transmit_dscp = (18).(uint64)
+        } else if ((((c).association).state == 3) && (stp_association_migration_poll(*((c).association), now) == 1)) {
+            // pqIK3 self-migration ClientHello, sent on this association's path.
+            (c).transmit_kind = (1).(uint64)
+            (c).transmit_len = (448).(uint64)
+            (c).transmit_dscp = (18).(uint64)
+        } else if (((c).association).state == 3) {
+            var overhead uint64 = (22).(uint64)
+            if ((((c).ack_timer < now) && (((c).ack).receipts).has_highest)) {
+                var _local_10 [1]Stp_Bitmap_Ack
+                var a *Stp_Bitmap_Ack = ((_local_10).data).(*Stp_Bitmap_Ack)
+                stp_ack_snapshot(*((c).ack), now, a)
+                if ((a).delay_us > ((c).stats).ack_delay_us_max) {
+                    ((c).stats).ack_delay_us_max = ((a).delay_us).(uint32)
+                }
+                stp_ack_encode(a, (*(((c).transmit_payload)[0])).([*]uint8))
+                (c).transmit_nonce = (c).ack_sequence
+                (c).ack_sequence += (1).(uint64)
+                if (stp_connection_prepare_packet(c, (2).(uint64), ((152).(uint64) + overhead), (18).(uint64), now) == false) {
+                    return false
+                }
+            } else {
+                if (((c).cc).next_sequence >= (STP_ACK_SPACE - (1).(uint64))) {
+                    return false
+                }
+                var room bool = (stp_connection_cc_can_send(*((c).cc)) && ((((c).cc).in_outage != 0) || ((((c).cc).next_sequence - ((c).cc).tail) < ((c).tag_capacity - (1).(uint64)))))
+                (c).transmit_nonce = ((c).cc).next_sequence
+                var kind uint64 = (0).(uint64)
+                var bytes uint64 = ((c).cc).current_tu
+                var dscp uint64 = (0).(uint64)
+                if (((c).cc).in_outage != 0) {
+                    if ((room == false) || (stp_connection_cc_outage_probe_due(*((c).cc), now) == false)) {
+                        return false
+                    }
+                    bytes = stp_recovery_probe_size(*(((c).cc).recovery), ((c).cc).current_tu)
+                    kind = (6).(uint64)
+                    if (bytes != STP_RECOVERY_SMALL) {
+                        kind = (7).(uint64)
+                    }
+                    if (((c).primary).duplicate_pending != 0) {
+                        bytes = ((c).cc).current_tu
+                        kind = (5).(uint64)
+                        var _local_11 [1]uint64
+                        var written *uint64 = ((_local_11).data).(*uint64)
+                        if (stp_send_multi_packet(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written) != 1) {
+                            stp_connection_close(c, now, (5).(uint64))
+                            return false
+                        }
+                        bytes = ((written).* + overhead)
+                        dscp = ((c).primary).last_class
+                    } else {
+                        stp_fill((*(((c).transmit_payload)[0])).([*]uint8), ((bytes - overhead) * sizeof(uint8).(uint64)), 255)
+                    }
+                } else if ((((room && (((c).primary).duplicate_pending == 0)) && (now >= (((c).cc).recovery).next_probe)) && (stp_connection_pool_probe_defers(c, now) == false)) && stp_connection_pool_try(c, false)) {
+                    bytes = stp_recovery_probe_size(*(((c).cc).recovery), ((c).cc).current_tu)
+                    kind = (6).(uint64)
+                    if (bytes != STP_RECOVERY_SMALL) {
+                        kind = (7).(uint64)
+                    }
+                } else {
+                    stp_connection_pacing_begin(c)
+                    if ((((((room && (((c).primary).duplicate_pending == 0)) && (((c).cc).current_tu < ((c).cc).max_udp_payload)) && (((c).cc).probe_sequence == 0xffff_ffff_ffff_ffff)) && (stp_connection_pool_tu_probe_defers(c, now) == false)) && stp_connection_pool_try(c, false)) && stp_connection_cc_prepare_upward(*((c).cc), now)) {
+                        kind = (8).(uint64)
+                        bytes = ((c).cc).probe_size
+                    } else if (((room && (((c).primary).duplicate_pending == 0)) && (stp_math_add((c).last_sent_data_ns, (5000000000).(uint64)) < now)) && stp_connection_pool_try(c, false)) {
+                        kind = (4).(uint64)
+                        dscp = (18).(uint64)
+                    } else {
+                        stp_connection_fec_ready(c, now)
+                        if (((room == false) || ((c).pacing_remaining == 0)) || (((c).cc).packets_in_flight >= (c).allowed_flight)) {
+                            return false
+                        }
+                        if (((c).startup_packets == 0) && ((c).network_credit < (stp_cc_network_charge(((c).cc).current_tu) * (1000000).(uint64)))) {
+                            return false
+                        }
+                        if (stp_connection_pool_try(c, true) == false) {
+                            return false
+                        }
+                        var _local_12 [1]uint64
+                        var written *uint64 = ((_local_12).data).(*uint64)
+                        var status uint64 = stp_send_multi_packet(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written)
+                        stp_connection_local_demand(c)
+                        (c).local_service_fill_empty = (((status != 1))).(uint64)
+                        if (status == 4) {
+                            return false
+                        }
+                        if (status == 0) {
+                            stp_connection_tu_boundary(c, now)
+                            return false
+                        }
+                        if (status != 1) {
+                            stp_connection_close(c, now, (5).(uint64))
+                            return false
+                        }
+                        bytes = ((written).* + overhead)
+                        kind = (3).(uint64)
+                        dscp = ((c).primary).last_class
+                    }
+                }
+                if ((kind != 3) && (kind != 5)) {
+                    stp_fill((*(((c).transmit_payload)[0])).([*]uint8), ((bytes - overhead) * sizeof(uint8).(uint64)), 255)
+                }
+                if (stp_connection_prepare_packet(c, kind, bytes, dscp, now) == false) {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    if ((c).transmit_len > ((c).cc).max_udp_payload) {
+        stp_connection_close(c, now, (5).(uint64))
+        return false
+    }
+    (out).data = (*(((c).transmit_packet)[0])).([*]uint8)
+    if ((c).transmit_kind == 1) {
+        (out).data = stp_association_hello_data(*((c).association))
+    }
+    (out).len = (c).transmit_len
+    (out).dscp = (c).transmit_dscp
+    (out).ecn = (c).transmit_ecn
+    if ((c).transmit_kind == 2) {
+        (out).ecn = (c).application_full
+    }
+    (out).kind = (c).transmit_kind
+    return true
+}
+
+func stp_connection_tx(c *Stp_Connection, now uint64, out *Stp_Connection_Tx) bool {
+    var built bool = stp_connection_tx_build(c, now, out)
+    stp_connection_pass_point(c, (((built == false))).(uint64))
+    return built
+}
+
+// Rust 5 consume-on-attempt: an OS send error (raw -errno, or -5 for a short
+// send) is a dropped packet, not backpressure. Call before tx_commit(status=1)
+// for the same datagram, which then consumes it and its nonce as attempted.
+func stp_connection_tx_drop(c *Stp_Connection, error sint64) void {
+    if (((c).transmit_len == 0) || ((c).transmit_kind == 1)) {
+        return // hellos: no connected stats
+    }
+    ((c).stats).local_send_drops += (1).(uint64)
+    ((c).stats).local_send_drop_bytes += (c).transmit_len
+    ((c).stats).last_local_send_error = (0).(uint64)
+    if (error != -5) {
+        ((c).stats).last_local_send_error = ((0 - error)).(uint64)
+    }
+    ((c).stats).have_last_local_send_error = (1).(uint64)
+}
+
+// status 1: attempted (accepted, or an OS error already recorded by
+// stp_connection_tx_drop); 0: transmit ring full, retry locally; negative:
+// unexpected local failure. Data-space datagrams are retained byte-for-byte
+// on 0; ACKs burn their nonce and are freshly resnapshotted.
+func stp_connection_tx_commit(c *Stp_Connection, now uint64, status sint64) void {
+    if ((c).transmit_len == 0) {
+        return
+    }
+    defer {
+        stp_connection_pass_point(c, (0).(uint64))
+    }
+    if (status < 0) {
+        (c).stats_pacing_active = false
+        stp_connection_close(c, now, (5).(uint64))
+        return
+    }
+    var kind uint64 = (c).transmit_kind
+    if (c).retry_only {
+        (c).retry_done = true
+    }
+    if (status == 0) {
+        stp_connection_cc_local_clear(*((c).cc), now)
+        stp_connection_cc_retire_local_plan(*((c).cc))
+        (c).stats_pacing_active = false
+        (c).network_credit = (0).(uint64)
+        (c).network_pacing_ns = now
+        if (kind == 2) {
+            (c).transmit_len = (0).(uint64)
+        }
+        (c).locally_blocked = true
+        (c).pass_open = (0).(uint64)
+        stp_connection_cc_app_limit(*((c).cc), now, (0).(uint64))
+        ((c).cc).event_time_ns = stp_math_sub(now, ((c).cc).app_limit_offset)
+        (c).pacing_granted = (0).(uint64)
+        (c).pacing_remaining = (0).(uint64)
+        return
+    }
+    (c).locally_blocked = false
+    stp_connection_pool_sent(c, kind, now)
+    if ((kind == 3) && ((c).startup_packets != 0)) {
+        (c).startup_packets -= (1).(uint64)
+    } else if (kind != 1) {
+        (c).network_maintenance_exempt_bytes = stp_math_add((c).network_maintenance_exempt_bytes, stp_cc_byte_pacing_charge(*((c).network_credit), *((c).network_debt), ((c).cc).current_tu, (c).transmit_len, ((kind == 3)).(uint64)))
+    }
+    if (kind == 1) {
+        stp_association_handshake_sent(*((c).association), now)
+    } else if (kind == 2) {
+        stp_stats_ack_sent(*((c).stats), (c).transmit_len)
+        if (c).application_full {
+            ((c).stats).ack_app_overload_ce_sent += (1).(uint64)
+        }
+        (c).service_resume = true
+        stp_ack_sent(*((c).ack), now)
+        (c).ack_timer = stp_ack_feedback_deadline(*((c).ack), now)
+        if ((c).ack_timer == 0xffff_ffff_ffff_ffff) {
+            (c).active_ack_feedback = false
+        }
+    } else {
+        ((c).stats).dup_fallbacks = ((c).primary).dup_fallbacks
+        if ((((c).transmit_payload)[0] & (0xf0).(uint8)) == 0x20) {
+            ((c).stats).dup_datagrams += (1).(uint64)
+            ((c).stats).dup_bytes += (c).transmit_len
+            var _local_13 [1]Stp_Frame
+            var f *Stp_Frame = ((_local_13).data).(*Stp_Frame)
+            var _local_14 [1]uint64
+            var cursor *uint64 = ((_local_14).data).(*uint64)
+            (cursor).* = (0).(uint64)
+            var overhead uint64 = (22).(uint64)
+            for (stp_frame_next((*(((c).transmit_payload)[0])).([*]uint8), ((c).transmit_len - overhead), cursor, f) == 1) {
+                if ((f).kind == 1) {
+                    ((c).stats).dup_messages += (1).(uint64)
+                }
+            }
+        }
+        var seq uint64 = ((c).cc).next_sequence
+        var generic uint64 = (((kind == 6) || (kind == 7))).(uint64)
+        if (stp_connection_cc_sent(*((c).cc), seq, now, (c).transmit_len, ((kind == 3)).(uint64), generic, ((kind == 8)).(uint64)) == false) {
+            stp_connection_close(c, now, (5).(uint64))
+            return
+        }
+        if (kind == 3) {
+            stp_send_multi_committed(*((c).send), seq, now)
+        } else {
+            stp_send_multi_control_committed(*((c).send), seq, now)
+        }
+        if ((kind == 3) || (kind == 5)) {
+            (c).idle_probe_app_frontier = (seq + (1).(uint64))
+            stp_connection_idle_probe_reset(c)
+        }
+        if (generic != 0) {
+            (c).idle_probe_last_ns = now
+            if stp_connection_idle_probe_eligible(c) {
+                var delay uint64 = stp_math_min(((STP_RECOVERY_PERIOD).(uint64) << (c).idle_probe_stage), (5000000000).(uint64))
+                (((c).cc).recovery).next_probe = stp_math_add(now, delay)
+                (c).idle_probe_stage = stp_math_min(((c).idle_probe_stage + (1).(uint64)), (5).(uint64))
+            } else {
+                stp_connection_idle_probe_reset(c)
+            }
+        }
+        if (kind == 5) {
+            stp_recovery_scheduled_probe_sent(*(((c).cc).recovery), now, (c).transmit_len)
+            stp_connection_cc_outage_probe_sent(*((c).cc), seq, now)
+        }
+        if (kind != 8) {
+            (c).last_sent_data_ns = now
+        }
+        if ((kind == 3) || (kind == 4)) {
+            if ((c).pacing_remaining != 0) {
+                (c).pacing_remaining -= (1).(uint64)
+            }
+        }
+    }
+    if ((kind == 2) || (c).retry_only) {
+        stp_connection_cc_app_limit(*((c).cc), now, stp_connection_has_data(c))
+    }
+    (c).transmit_len = (0).(uint64)
+    (c).transmit_kind = (0).(uint64)
+    stp_connection_tu_boundary(c, now)
+}
+
+func stp_connection_magic2(c *Stp_Connection) uint64 {
+    if (((c).initialized != 0) && (((c).association).state == 3)) {
+        return ((c).association).magic2
+    }
+    return (0).(uint64)
+}

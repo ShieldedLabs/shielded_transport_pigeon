@@ -1,0 +1,129 @@
+// stp_rust_interop: the public STP facade against the Rust reference peer
+// (lingua_brevis cōdex/transport_stp/bench/rust_peer/brevis_peer.rs, built as an
+// example in a scratch copy of shielded_transport_pigeon). Same keys, sizes and
+// byte pattern as Brevis bench/api_rust_interop.lbc, so one Rust peer serves both.
+//   stp_rust_interop s MYPORT COUNT       listen (key base 101), echo COUNT messages, print PASS
+//   stp_rust_interop c MYPORT PEERPORT N  connect (key base 1) to [::1]:PEERPORT,
+//                                         send N messages of growing size, check the echoes
+// Noise IK identities only: STP has no plaintext profile.
+// Build: 8.exe stp_eight/tests/stp_rust_interop.8 -out build/tests/stp_rust_interop
+#import stp "../stp"
+#import fmt "format"
+#import os "os"
+
+#local func fail(why string) void {
+    fmt.Println("FAIL stp_rust_interop {}", why)
+    os.Exit(1)
+}
+
+#local func number(s string) uint64 {
+    var v uint64 = 0
+    for i := 0; i < s.count {
+        if s[i] < '0' || s[i] > '9' { fail("number") }
+        v = v * 10 + (s[i] - '0').(uint64); i += 1
+    }
+    return v
+}
+
+#local func key(id *stp.Stp_Endpoint_Identity, base uint64, magic uint64) void {
+    id.magic = magic
+    for i := 0.(uint64); i < 32 { id.secret[i] = (i + base).(uint8); i += 1 }
+    stp.stp_x25519_public(id.secret.data, id.public_key.data)
+}
+
+#local func pattern(i uint64, out [*]uint8, n uint64) void {
+    for j := 0.(uint64); j < n { out[j] = ((j * 31 + i * 7 + (j >> 11)) & 255).(uint8); j += 1 }
+}
+
+#local func size_of(i uint64) uint64 {
+    var k = i % 5
+    if k == 0 { return 5 }
+    if k == 1 { return 1200 }
+    if k == 2 { return 3000 }
+    if k == 3 { return 70000 }
+    return 1000000
+}
+
+func main(args []string) void {
+    if args.count < 4 { fmt.Println("usage: stp_rust_interop s MYPORT COUNT | c MYPORT PEERPORT N"); os.Exit(2) }
+    var server = args[1][0] == 's'
+    var magic uint64 = stp.STP_MAGIC1_NOISE
+    var memory = stp.stp_memory_init(1 << 30, 1 << 28)
+    assert(memory != null)
+    var c stp.Stp_Context_Config
+    stp.stp_context_config_default(*c, 2000000)
+    c.ip[15] = 1
+    c.port = number(args[2])
+    var ctx = stp.stp_context_init(memory, *c)
+    if ctx == null { fail("context init") }
+    var me stp.Stp_Endpoint_Identity
+    var deadline = stp.stp_now() + 40000000000
+    var want = stp.stp_alloc(ctx, 1000000)
+    var hash [64]uint8
+    var connected = false
+    var count = number(args[3])
+    var done uint64 = 0
+    if server {
+        key(*me, 101, magic)
+        assert(stp.stp_try_listen(ctx, *me))
+    } else {
+        key(*me, 1, magic)
+        count = number(args[4])
+        var them stp.Stp_Endpoint_Identity
+        key(*them, 101, magic)
+        var to stp.Stp_Endpoint_Address
+        to.ip[15] = 1; to.port = number(args[3]); to.magic = magic
+        for i := 0.(uint64); i < 32 { to.public_key[i] = them.public_key[i]; i += 1 }
+        assert(stp.stp_try_connect(ctx, *me, *to))
+    }
+    var sent = false
+    for done < count {
+        if stp.stp_now() > deadline { fail("timeout") }
+        stp.stp_pump(ctx, stp.stp_now() + 1000000)
+        if !server && connected && !sent {
+            var n = size_of(done)
+            pattern(done, want.data, n)
+            var b = stp.stp_alloc(ctx, n)
+            for j := 0.(uint64); j < n { b[j] = want[j]; j += 1 }
+            if stp.stp_send_message(ctx, hash.data, b[:n]) { sent = true }
+            stp.stp_free(ctx, b.data)
+        }
+        for var e = stp.stp_next_event(ctx); e != null {
+            if e.kind == stp.STP_EVENT_CONNECTED { connected = true; hash = e.handshake_hash; fmt.Println("connected from port {}", e.address.port) }
+            else if e.kind == stp.STP_EVENT_CONNECT_FAILED { fail("connect failed") }
+            else if e.kind == stp.STP_EVENT_RECEIVED && server {
+                // Echo on the sender's association.
+                var n = e.data.count.(uint64)
+                var b = stp.stp_alloc(ctx, n)
+                for j := 0.(uint64); j < n { b[j] = e.data[j]; j += 1 }
+                for !stp.stp_send_message(ctx, e.handshake_hash.data, b[:n]) {
+                    if stp.stp_now() > deadline { fail("echo send") }
+                    stp.stp_pump(ctx, stp.stp_now() + 1000000)
+                }
+                stp.stp_free(ctx, b.data)
+                done += 1
+                fmt.Println("echo {} bytes", n)
+            } else if e.kind == stp.STP_EVENT_RECEIVED {
+                var n = size_of(done)
+                if e.data.count.(uint64) != n { fail("echo size") }
+                for j := 0.(uint64); j < n { if e.data[j] != want[j] { fail("echo bytes") } j += 1 }
+                fmt.Println("echo {} ok {} bytes", done, n)
+                done += 1; sent = false
+            }
+            stp.stp_free_event(e)
+            e = stp.stp_next_event(ctx)
+        }
+    }
+    var st stp.Stp_Endpoint_Stats
+    stp.stp_stats(ctx, *st)
+    fmt.Println("stats: hello_queued {} duplicates {} backlog_full {} network events {} checks {} teardowns {}", st.hello_queued, st.hello_duplicates, st.hello_backlog_full, st.network_events, st.network_checks, st.network_teardowns)
+    // Noise ClientHellos pass the hello backlog (Rust Stats.hello_queued).
+    if server && st.hello_queued == 0 { fail("stats hello_queued") }
+    if server {
+        // Let the last echo reach the peer before closing.
+        var linger = stp.stp_now() + 3000000000
+        for stp.stp_now() < linger { stp.stp_pump(ctx, stp.stp_now() + 1000000) }
+    }
+    fmt.Println("PASS {} messages", count)
+    os.Exit(0)
+}

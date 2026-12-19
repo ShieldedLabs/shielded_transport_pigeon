@@ -1,0 +1,153 @@
+// Ported from send/planner.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "queue"
+using #import _ "../statistics"
+using #import _ "framing"
+using #import _ "repair"
+using #import _ "../fec/target"
+using #import _ "../fec/math"
+type Stp_Send_Exposure struct {
+    rate_upps uint64
+    rtt_ns uint64
+    have_rtt uint64
+    queues uint64
+    unresolved uint64
+    tu_unresolved uint64
+    geometry_guard uint64
+}
+
+type Stp_Send_Planner struct {
+    have_root uint64
+    root uint64
+    ordinal uint64
+    draw uint64
+    source_symbols uint64
+    tail_applied uint64
+    admission Stp_Target_Risk_Admission
+}
+
+func stp_send_planner_init(p *Stp_Send_Planner) void {
+    (p).have_root = (0).(uint64)
+    (p).root = (0).(uint64)
+    (p).ordinal = (0).(uint64)
+    (p).draw = (0).(uint64)
+    (p).source_symbols = (0).(uint64)
+    (p).tail_applied = (0).(uint64)
+}
+
+func stp_send_exposure_cap(e *Stp_Send_Exposure, width uint64, cfg *Stp_Target_Config, a *Stp_Target_Risk_Admission, total uint64) uint64 {
+    if (width == 0) {
+        width = (1).(uint64)
+    }
+    var k0 uint64 = stp_math_max(stp_math_div_ceil((2 * STP_MIN_UNIT_BYTES).(uint64), width), (2).(uint64))
+    var kmax uint64 = stp_math_max(((STP_MIN_SYMBOL_BYTES * 256).(uint64) / width), k0)
+    var queues uint64 = stp_math_max((e).queues, (1).(uint64))
+    var budget uint64 = stp_math_div_ceil((e).unresolved, queues)
+    if ((e).have_rtt != 0) {
+        budget = stp_math_mul_div((e).rate_upps, (e).rtt_ns, ((1000000000000000).(uint64) * queues), (1).(uint64))
+    }
+    var status uint64
+    var upper uint64
+    var _tuple_1 = stp_target_adaptive_unit_packet_upper(cfg, k0, (cfg).profile, a, total)
+    status = _tuple_1.v0
+    upper = _tuple_1.v1
+    if (status != 0) {
+        return (k0 * width)
+    }
+    budget = stp_math_max(budget, upper)
+    var lo uint64 = k0
+    var hi uint64 = kmax
+    for (lo < hi) {
+        var mid uint64 = (lo + (((hi - lo) + (1).(uint64)) / (2).(uint64)))
+        var _tuple_2 = stp_target_adaptive_unit_packet_upper(cfg, mid, (cfg).profile, a, total)
+        status = _tuple_2.v0
+        upper = _tuple_2.v1
+        if ((status == 0) && (upper <= budget)) {
+            lo = mid
+        } else {
+            hi = (mid - (1).(uint64))
+        }
+    }
+    return (lo * width)
+}
+
+func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Target_Config, risk *Stp_Target_Risk_State, exposure *Stp_Send_Exposure, payload uint64, plan *Stp_Target_Plan) uint64 {
+    if ((payload < STP_MIN_DATA_BYTES) || (payload > 65535)) {
+        return (2).(uint64)
+    }
+    if (stp_send_start(q) == false) {
+        return (1).(uint64)
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+    if (((q).unit < (q).unit_count) || (((s).segmented == 0) && (((q).fec == 0) || ((s).len <= (payload - (3).(uint64)))))) {
+        return (0).(uint64)
+    }
+    if (((p).have_root == 0) || ((p).root != (s).root)) {
+        if ((p).ordinal == 0xffff_ffff_ffff_ffff) {
+            return (1).(uint64)
+        }
+        (p).ordinal += (1).(uint64)
+        (p).have_root = (1).(uint64)
+        (p).root = (s).root
+        (p).draw = stp_target_draw((p).ordinal)
+        (p).source_symbols = (0).(uint64)
+        (p).tail_applied = (0).(uint64)
+        stp_target_risk_admission(risk, cfg, (q).now, *((p).admission))
+    }
+    var width uint64 = stp_math_max((payload - (37).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64))
+    var cap uint64 = (2097152).(uint64)
+    if ((exposure).tu_unresolved != 0) {
+        cap = stp_send_exposure_cap(exposure, width, cfg, *((p).admission), (s).len)
+    }
+    if ((exposure).geometry_guard != 0) {
+        cap = stp_math_min(cap, ((8).(uint64) * width))
+    }
+    (q).unit_cap = cap
+    var len uint64 = stp_send_unit_len(((s).len - (s).offset), cap)
+    width = stp_math_min((payload - (21).(uint64)), (16383).(uint64))
+    if (((s).segmented != 0) || ((s).len > cap)) {
+        width = stp_math_min((payload - (37).(uint64)), stp_math_max((len - (1).(uint64)), (STP_MIN_SYMBOL_BYTES).(uint64)))
+    }
+    var k uint64 = stp_math_div_ceil(len, width)
+    var status uint64 = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *((p).admission), (s).offset, len, (s).len, plan)
+    if (status != 0) {
+        return ((10).(uint64) + status)
+    }
+    if (stp_send_plan(q, payload, (k + (plan).proactive), (4).(uint64)) == false) {
+        return (1).(uint64)
+    }
+    (p).source_symbols += k
+    return (0).(uint64)
+}
+
+func stp_send_target_refresh(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Target_Config, risk *Stp_Target_Risk_State, tail *Stp_Target_Tail_Plan) uint64 {
+    if ((q).unit >= (q).unit_count) {
+        return (0).(uint64)
+    }
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    var demand uint64 = ((((u).k + (u).base) + (u).lost) + (u).tail)
+    if (demand > 0xffff_ffff) {
+        return (1).(uint64)
+    }
+    if (demand > (u).n) {
+        (u).n = demand
+        stp_send_budget_refresh(q, u)
+    }
+    if ((((p).tail_applied != 0) || (((u).offset + (u).len) != (s).len)) || (((u).sent < (u).k) && ((((u).sent + (1).(uint64)) != (u).k) || ((u).n != (u).k)))) {
+        return (0).(uint64)
+    }
+    var pending_repair uint64 = ((u).n - stp_math_max((u).sent, (u).k))
+    var status uint64 = stp_target_tail_plan(cfg, risk, (q).now, (p).source_symbols, pending_repair, (cfg).selector, (p).draw, ((p).admission).p_base, tail)
+    if (status != 0) {
+        return ((10).(uint64) + status)
+    }
+    demand = ((u).n + (tail).added)
+    if (demand > 0xffff_ffff) {
+        return (1).(uint64)
+    }
+    (p).tail_applied = (1).(uint64)
+    (u).tail += (tail).added
+    (u).n = demand
+    stp_send_budget_refresh(q, u)
+    return (0).(uint64)
+}

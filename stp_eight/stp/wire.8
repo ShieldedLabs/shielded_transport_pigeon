@@ -1,0 +1,417 @@
+using #import mem "mem"
+using #import intrinsics "intrinsics"
+// Ported from wire.lbc; Shielded Labs STP wire6 (MIT).
+const STP_MAGIC1_NOISE = 0xa91aaca6f0f9
+const STP_MAGIC1_PQ = 0x50c19a1dbb89 // pqIK3 (pq3.8, pq_wire.8)
+const STP_MAGIC2_CROSSLINK = 0x89444182b302528e
+// Noise IK magic2 offer: count byte + 32 LE u64 slots.
+const STP_OFFER_SLOTS = 32
+const STP_OFFER_BYTES = 257
+// pqIK3 magic2 offer: count byte + 64 LE u64 slots (Rust PQ_MAGIC2_BLOCK_SIZE).
+const STP_PQ_OFFER_SLOTS = 64
+const STP_PQ_OFFER_BYTES = 513
+// Most IDs a configured application list holds (the pqIK3 slot count). A Noise IK
+// initiator needs at most STP_OFFER_SLOTS: a longer list fails its connect.
+const STP_APPLICATIONS_MAX = 64
+const STP_HEADER_BYTES = 6
+const STP_MAX_UNIT_BYTES = 2097152
+const STP_MAX_MESSAGE_BYTES = 1073741824
+// STP minimum transport unit (UDP payload bytes) = encrypted ACK datagram + 1
+// = 6 header + 152 ACK plaintext + 16 tag + 1. Every minimum below follows from it:
+// data plaintext >= 153 (TU - 22), FEC width >= 116 (= 153 - 37 segment header),
+// kind-6 unit extent >= 117, and at most ceil(2 MiB / 116) source blocks per unit.
+// Receivers accept these (stage 1); senders start at, fall back to and probe with
+// STP_MIN_TU_BYTES and plan FEC widths/units from it (stage 2).
+const STP_ACK_DATAGRAM_BYTES = 174
+const STP_MIN_TU_BYTES = STP_ACK_DATAGRAM_BYTES + 1
+const STP_MIN_DATA_BYTES = STP_MIN_TU_BYTES - 22
+const STP_MIN_SYMBOL_BYTES = STP_MIN_DATA_BYTES - 37
+const STP_MIN_UNIT_BYTES = STP_MIN_SYMBOL_BYTES + 1
+const STP_MAX_SOURCE_BLOCKS = (2097152 + STP_MIN_SYMBOL_BYTES - 1) / STP_MIN_SYMBOL_BYTES
+const STP_MAX_UDP_BYTES = 9216
+func stp_load_le(p [*]uint8, width uint64) uint64 {
+    var value uint64 = (0).(uint64)
+    for var i uint64 = (0).(uint64); (i < width) {
+        value |= ((((p + i)).*).(uint64) << (i * (8).(uint64)))
+        i += (1).(uint64)
+    }
+    return value
+}
+
+func stp_store_le(p [*]uint8, width uint64, value uint64) void {
+    for var i uint64 = (0).(uint64); (i < width) {
+        ((p + i)).* = ((value >> (i * (8).(uint64)))).(uint8)
+        i += (1).(uint64)
+    }
+}
+
+func stp_copy(dst [*]uint8, src [*]uint8, len uint64) void {
+   var d = dst.(uint64)
+   var s = src.(uint64)
+   if len >= 32 && ((d >= s && d - s >= len) || (s > d && s - d >= len)) {
+      mem.PtrCopy(dst: dst.(rawptr), src: src.(rawptr), count: len.(ssize))
+      return
+   }
+   for i := 0.(uint64); i < len {
+      dst[i] = src[i]
+      i += 1
+   }
+}
+
+func stp_equal(a [*]uint8, b [*]uint8, len uint64) bool {
+    var diff uint64 = (0).(uint64)
+    var i uint64 = (0).(uint64)
+    if ((((a).(uint64) ^ (b).(uint64)) & (7).(uint64)) == 0) {
+        for ((i < len) && ((((a).(uint64) + i) & (7).(uint64)) != 0)) {
+            diff |= ((((a + i)).* ^ ((b + i)).*)).(uint64)
+            i += (1).(uint64)
+        }
+        for ((len - i) >= 8) {
+            diff |= ((((a + i)).(*uint64)).* ^ (((b + i)).(*uint64)).*)
+            i += (8).(uint64)
+        }
+    }
+    for (i < len) {
+        diff |= ((((a + i)).* ^ ((b + i)).*)).(uint64)
+        i += (1).(uint64)
+    }
+    return (diff == 0)
+}
+
+func stp_prefix(public32 [*]uint8) uint64 {
+    return ((stp_load_le(public32, (2).(uint64)) << 1) & (0xffff).(uint64))
+}
+
+func stp_write_header(out6 [*]uint8, prefix uint64, nonce uint64, epoch uint64) void {
+    stp_store_le(out6, (2).(uint64), (prefix & (0xfffe).(uint64)))
+    stp_store_le((out6 + 2), (4).(uint64), ((nonce & (0x7fff_ffff).(uint64)) | ((epoch & (1).(uint64)) << 31)))
+}
+
+type Stp_Applications struct {
+    count uint64
+    ids [64]uint64
+}
+
+// Local packet-rate caps (Rust 5 RateLimits), packets/s, never on the wire. Each
+// cap applies only when its have_ flag is nonzero; all-zero is unlimited in both
+// directions. Only DATA is counted: control traffic is never capped or marked.
+//  out_per_connection: each connection's send rate, combined with any
+//    constructor max_pps by taking the lower one.
+//  out_total: sum of all connections' send rates, shared equally among
+//    connections with data waiting.
+//  in_per_connection / in_total: advisory receive caps; excess DATA is still
+//    delivered but reported to the peer as CE.
+// Set at construction (Stp_Context_Config.rate_limits) and at runtime with
+// stp_endpoint_try_rate_limits, which replaces all four caps at once.
+type Stp_Rate_Limits struct {
+    out_per_connection uint64
+    have_out_per_connection uint64
+    out_total uint64
+    have_out_total uint64
+    in_per_connection uint64
+    have_in_per_connection uint64
+    in_total uint64
+    have_in_total uint64
+}
+
+func stp_applications_valid(a *Stp_Applications) bool {
+    if (((a == null) || ((a).count == 0)) || ((a).count > STP_APPLICATIONS_MAX)) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < STP_APPLICATIONS_MAX) {
+        var id uint64 = ((a).ids)[i]
+        if (i >= (a).count) {
+            if (id != 0) {
+                return false
+            }
+        } else {
+            if (id == 0) {
+                return false
+            }
+            for var j uint64 = (0).(uint64); (j < i) {
+                if (((a).ids)[j] == id) {
+                    return false
+                }
+                j += (1).(uint64)
+            }
+        }
+        i += (1).(uint64)
+    }
+    return true
+}
+
+func stp_applications_set(a *Stp_Applications, ids []uint64) bool {
+    if ((((a == null) || ((ids).data == null)) || (((ids).count).(uint64) == 0)) || (((ids).count).(uint64) > STP_APPLICATIONS_MAX)) {
+        return false
+    }
+    var _local_1 [1]Stp_Applications
+    var copy *Stp_Applications = ((_local_1).data).(*Stp_Applications)
+    stp_zero[Stp_Applications](copy)
+    (copy).count = ((ids).count).(uint64)
+    for var i uint64 = (0).(uint64); (i < ((ids).count).(uint64)) {
+        ((copy).ids)[i] = (ids)[i]
+        i += (1).(uint64)
+    }
+    if (stp_applications_valid(copy) == false) {
+        return false
+    }
+    (a).* = (copy).*
+    return true
+}
+
+func stp_applications_default(a *Stp_Applications) void {
+    stp_zero[Stp_Applications](a)
+    (a).count = (1).(uint64)
+    ((a).ids)[0] = STP_MAGIC2_CROSSLINK
+}
+
+func stp_applications_contains(a *Stp_Applications, id uint64) bool {
+    if ((id == 0) || ((a).count > STP_APPLICATIONS_MAX)) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < (a).count) {
+        if (((a).ids)[i] == id) {
+            return true
+        }
+        i += (1).(uint64)
+    }
+    return false
+}
+
+// Writes the 1 + 8*slots byte offer (slots = STP_OFFER_SLOTS for Noise IK,
+// STP_PQ_OFFER_SLOTS for pqIK3). False, writing nothing, for an invalid list or one
+// longer than slots: a list is never truncated.
+func stp_build_offer_slots(out [*]uint8, slots uint64, a *Stp_Applications) bool {
+    if ((stp_applications_valid(a) == false) || ((a).count > slots) || (slots > STP_APPLICATIONS_MAX)) {
+        return false
+    }
+    stp_fill(out, ((1).(uint64) + (slots * (8).(uint64))), 0)
+    (out).* = ((a).count).(uint8)
+    for var i uint64 = (0).(uint64); (i < (a).count) {
+        stp_store_le((out + ((1).(uint64) + (i * (8).(uint64)))), (8).(uint64), ((a).ids)[i])
+        i += (1).(uint64)
+    }
+    return true
+}
+
+// Noise IK 257-byte offer; false for more than 32 IDs.
+func stp_build_offer_applications(out257 [*]uint8, a *Stp_Applications) bool {
+    return stp_build_offer_slots(out257, STP_OFFER_SLOTS, a)
+}
+
+// pqIK3 513-byte offer.
+func stp_build_pq_offer_applications(out513 [*]uint8, a *Stp_Applications) bool {
+    return stp_build_offer_slots(out513, STP_PQ_OFFER_SLOTS, a)
+}
+
+// Picks the first offered ID in `a`, in client order. The offer must be exactly
+// 1 + 8*slots bytes: count 1..slots, slots 1..count nonzero and distinct, the rest zero.
+func stp_negotiate_offer_slots(input [*]uint8, len uint64, slots uint64, a *Stp_Applications, chosen *uint64) bool {
+    if (((slots > STP_APPLICATIONS_MAX) || (len != ((1).(uint64) + (slots * (8).(uint64))))) || (stp_applications_valid(a) == false)) {
+        return false
+    }
+    var count uint64 = ((input).*).(uint64)
+    if ((count == 0) || (count > slots)) {
+        return false
+    }
+    var selected uint64 = (0).(uint64)
+    for var i uint64 = (0).(uint64); (i < slots) {
+        var id uint64 = stp_load_le((input + ((1).(uint64) + (i * (8).(uint64)))), (8).(uint64))
+        if (i >= count) {
+            if (id != 0) {
+                return false
+            }
+        } else {
+            if (id == 0) {
+                return false
+            }
+            for var j uint64 = (0).(uint64); (j < i) {
+                if (stp_load_le((input + ((1).(uint64) + (j * (8).(uint64)))), (8).(uint64)) == id) {
+                    return false
+                }
+                j += (1).(uint64)
+            }
+            if ((selected == 0) && stp_applications_contains(a, id)) {
+                selected = id
+            }
+        }
+        i += (1).(uint64)
+    }
+    if (selected == 0) {
+        return false
+    }
+    (chosen).* = selected
+    return true
+}
+
+func stp_negotiate_offer_applications(input [*]uint8, len uint64, a *Stp_Applications, chosen *uint64) bool {
+    return stp_negotiate_offer_slots(input, len, STP_OFFER_SLOTS, a, chosen)
+}
+
+func stp_negotiate_pq_offer_applications(input [*]uint8, len uint64, a *Stp_Applications, chosen *uint64) bool {
+    return stp_negotiate_offer_slots(input, len, STP_PQ_OFFER_SLOTS, a, chosen)
+}
+
+func stp_build_offer(out257 [*]uint8) void {
+    var _local_2 [1]Stp_Applications
+    var a *Stp_Applications = ((_local_2).data).(*Stp_Applications)
+    stp_applications_default(a)
+    stp_build_offer_applications(out257, a)
+}
+
+func stp_negotiate_offer(input [*]uint8, len uint64, chosen *uint64) bool {
+    var _local_3 [1]Stp_Applications
+    var a *Stp_Applications = ((_local_3).data).(*Stp_Applications)
+    stp_applications_default(a)
+    return stp_negotiate_offer_applications(input, len, a, chosen)
+}
+
+func stp_frame_kind(byte uint64) uint64 {
+    var flag uint64 = (byte & (0xf0).(uint64))
+    var base uint64 = (byte & (15).(uint64))
+    if ((((flag == 0x10) || (flag == 0x20)) && (base >= 1)) && (base <= 6)) {
+        return base
+    }
+    return byte
+}
+
+type Stp_Frame struct {
+    kind uint64
+    raw_kind uint64
+    body_len uint64
+    data_len uint64
+    data [*]uint8
+    id uint64
+    offset uint64
+    block_id uint64
+    unit_len uint64
+    block_bytes uint64
+    root_id uint64
+    total uint64
+    unit_offset uint64
+}
+
+func stp_frame_next(input [*]uint8, len uint64, cursor *uint64, f *Stp_Frame) uint64 {
+    var start uint64 = (cursor).*
+    if (start >= len) {
+        return (0).(uint64)
+    }
+    var raw uint64 = (((input + start)).*).(uint64)
+    if (raw == 255) {
+        (cursor).* = len
+        return (0).(uint64)
+    }
+    if ((len - start) < 3) {
+        return (2).(uint64)
+    }
+    var body uint64 = stp_load_le((input + (start + (1).(uint64))), (2).(uint64))
+    if (body > ((len - start) - (3).(uint64))) {
+        return (2).(uint64)
+    }
+    var kind uint64 = stp_frame_kind(raw)
+    var metadata uint64 = (0).(uint64)
+    if ((kind == 2) || (kind == 3)) {
+        metadata = (12).(uint64)
+    }
+    if ((kind == 4) || (kind == 5)) {
+        metadata = (18).(uint64)
+    }
+    if (kind == 6) {
+        metadata = (34).(uint64)
+    }
+    if (body < metadata) {
+        return (2).(uint64)
+    }
+    (f).kind = kind
+    (f).raw_kind = raw
+    (f).body_len = body
+    (f).id = (0).(uint64)
+    (f).offset = (0).(uint64)
+    (f).block_id = (0).(uint64)
+    (f).unit_len = (0).(uint64)
+    (f).block_bytes = (0).(uint64)
+    (f).root_id = (0).(uint64)
+    (f).total = (0).(uint64)
+    (f).unit_offset = (0).(uint64)
+    var p [*]uint8 = (input + (start + (3).(uint64)))
+    if (metadata >= 12) {
+        (f).id = stp_load_le(p, (8).(uint64))
+    }
+    if ((kind == 2) || (kind == 3)) {
+        (f).offset = stp_load_le((p + 8), (4).(uint64))
+    }
+    if ((kind >= 4) && (kind <= 6)) {
+        (f).block_id = stp_load_le((p + 8), (4).(uint64))
+        (f).unit_len = stp_load_le((p + 12), (4).(uint64))
+        (f).block_bytes = stp_load_le((p + 16), (2).(uint64))
+    }
+    if (kind == 6) {
+        (f).root_id = stp_load_le((p + 18), (8).(uint64))
+        (f).total = stp_load_le((p + 26), (4).(uint64))
+        (f).unit_offset = stp_load_le((p + 30), (4).(uint64))
+    }
+    (f).data = (p + metadata)
+    (f).data_len = (body - metadata)
+    (cursor).* = ((start + (3).(uint64)) + body)
+    return (1).(uint64)
+}
+
+func stp_symbol_valid(f *Stp_Frame) bool {
+    if (((f).kind != 4) && ((f).kind != 6)) {
+        return false
+    }
+    var len uint64 = (f).unit_len
+    var width uint64 = (f).block_bytes
+    if ((((len > STP_MAX_UNIT_BYTES) || (width < STP_MIN_SYMBOL_BYTES)) || (width > 65535)) || (len <= width)) {
+        return false
+    }
+    var k uint64 = (((len + width) - (1).(uint64)) / width)
+    if ((k < 2) || (k > STP_MAX_SOURCE_BLOCKS)) {
+        return false
+    }
+    var want uint64 = width
+    if (((f).block_id < k) && ((f).block_id == (k - (1).(uint64)))) {
+        want = (len - ((k - (1).(uint64)) * width))
+    }
+    if ((f).data_len != want) {
+        return false
+    }
+    if ((f).kind == 6) {
+        if (((len < STP_MIN_UNIT_BYTES) || (len >= (f).total)) || ((f).total > STP_MAX_MESSAGE_BYTES)) {
+            return false
+        }
+        if (((f).unit_offset > (f).total) || (len > ((f).total - (f).unit_offset))) {
+            return false
+        }
+    }
+    return true
+}
+
+func stp_frame_whole(packet [*]uint8, capacity uint64, used *uint64, data [*]uint8, len uint64) bool {
+    if (((((used).* > capacity) || ((capacity - (used).*) < 3)) || (len > 65535)) || (len > ((capacity - (used).*) - (3).(uint64)))) {
+        return false
+    }
+    var p [*]uint8 = (packet + (used).*)
+    (p).* = (1).(uint8)
+    stp_store_le((p + 1), (2).(uint64), len)
+    stp_copy((p + 3), data, len)
+    (used).* += ((3).(uint64) + len)
+    return true
+}
+
+
+func stp_fill(dst [*]uint8, len uint64, byte uint8) void {
+   // Bulk lowering handles arbitrary alignment and exact tails. This is ordinary
+   // buffer initialization, NOT opaque secret erasure (see crypto/wipe.8).
+   if len >= 128 {
+      intrinsics.MemSet(dst: dst.(rawptr), value: byte, count: len.(ssize))
+      return
+   }
+   for i := 0.(uint64); i < len {
+      dst[i] = byte
+      i += 1
+   }
+}
+func stp_zero[T](value *T) void {
+   stp_fill(value.([*]uint8), sizeof(T).(uint64), 0)
+}

@@ -1,0 +1,216 @@
+// Many-peer scheduling test tool for the frame pump (idle CPU, connect bursts).
+//   stp_many server PEERS SECONDS [echo|- [SLOTS]]   (echo: Cursus app, replies 8-byte LE length)
+//     Accepts up to PEERS associations, counts connects and messages, and sleeps
+//     until the pump's own next deadline between packets. Prints STP_ADDRESS,
+//     then ALL n MS (all PEERS connected and delivered, ms since the first
+//     connect began) and DONE at the end.
+//   stp_many idle PORT SECONDS INDEX [kSERVERKEYHEX [plain]] [sBYTES] [close]
+//     Connects with its own identity, sends one 1000-byte message, then stays
+//     connected and idle until SECONDS elapse.
+#import ctx "../stp/context"
+#import ep "../stp/endpoint"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
+#import fr "../stp/linux/frame"
+#import lx "../stp/platform/linux"
+#import udp "../stp/platform/udp"
+#import pk "../stp/platform/udp_packet"
+#import wire "../stp/wire"
+#import msg "../stp/message"
+#import x "../stp/crypto/x25519"
+#import fmt "format"
+#import os "os"
+
+type Node struct {
+    memory mem.Stp_Memory
+    context ctx.Stp_Context
+    loop fr.Stp_Linux_Frame
+    endpoint *ep.Stp_Endpoint
+    port uint64
+    connected uint64
+    disconnected uint64
+    received uint64
+    hash [64]uint8
+    returned uint64
+    echo bool
+    identity ep.Stp_Endpoint_Identity
+}
+
+#local var node Node
+
+#local func number(s string) uint64 {
+    var v uint64 = 0
+    for i := 0; i < s.count { v = v * 10 + (s[i] - '0').(uint64); i += 1 }
+    return v
+}
+
+#local func hex(c uint8) uint64 {
+    if c >= 'a' { return (c - 'a' + 10).(uint64) }
+    return (c - '0').(uint64)
+}
+
+#local func secret(key uint64, out [*]uint8) void {
+    // stp_peer's formula (server key 2 matches stp_peer.8); clients (key>=256)
+    // carry their whole key so no two share a static identity.
+    for i := 0.(uint64); i < 32 { out[i] = ((key * 37 + i * 11 + 5) & 0xff).(uint8); i += 1 }
+    if key >= 256 { for i := 0.(uint64); i < 4 { out[i] = ((key >> (8 * i)) & 0xff).(uint8); i += 1 } }
+}
+
+#local func start(n *Node, key uint64, peers uint64, cursus bool, big bool) void {
+    var size uint64 = 1 << 28
+    if peers > 4 { size = 1 << 31 }
+    assert(lmem.stp_linux_memory_init(*n.memory, size, size >> 1))
+    var c ctx.Stp_Context_Config
+    ctx.stp_context_config_default(*c)
+    c.maximum = 65536
+    // Cursus application (Rust/Brevis Cursus peers); large messages for transfers
+    if cursus { c.applications.count = 1; c.applications.ids[0] = 0xd6647f915c394a7c }
+    if cursus || big { c.maximum = 16777344 }
+    c.peers = peers; c.queues = 1; c.sources = 4; c.units = 16; c.tags = 512; c.ring_capacity = 32; c.message_slots = 32
+    if peers > 4 { c.ring_capacity = 1024; c.message_slots = 1024 }
+    n.identity.magic = wire.STP_MAGIC1_NOISE
+    secret(key, n.identity.secret.data)
+    x.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
+    assert(ctx.stp_context_init(*n.context, (*n.memory).([*]uint8), *c))
+    n.endpoint = n.context.endpoint.(*ep.Stp_Endpoint)
+    var ip [16]uint8
+    ip[15] = 1
+    var fd = udp.stp_udp_open(ip.data, 0)
+    assert(fd >= 0)
+    var local pk.Stp_Udp_Packet
+    assert(udp.stp_udp_local(fd, *local) == 0)
+    n.port = local.port
+    // A many-peer server gets a server-sized RX FIFO (exceptional 64 -> backlog 1024).
+    var rx_packets uint64 = 16
+    var rx_exceptional uint64 = 8
+    if peers > 4 { rx_packets = 256; rx_exceptional = 64 }
+    assert(fr.stp_linux_frame_init(*n.loop, (*n.memory).([*]uint8), n.context.endpoint, fd, rx_packets, rx_exceptional))
+}
+
+// One owner turn; then sleep until the pump's own deadline, a packet, or limit.
+#local func step(n *Node, limit uint64) void {
+    var until = lx.stp_linux_now() + 20000000
+    fr.stp_linux_frame_ingest(*n.loop, 256, until)
+    fr.stp_linux_frame_epoch(*n.loop, until, 1024)
+    var event ep.Stp_Endpoint_Event
+    var m msg.Stp_Message
+    for msg.stp_message_receive(n.endpoint, *event, *m) {
+        if event.kind == 1 { n.connected += 1; wire.stp_copy(n.hash.data, event.handshake_hash.data, 64) }
+        if event.kind == 2 {
+            n.received += 1
+            var length = m.len
+            if n.echo {
+                var h uint64 = 0xcbf29ce484222325
+                for i := 0.(uint64); i < m.len { h = (h ^ m.data[i].(uint64)) * 0x100000001b3; i += 1 }
+                fmt.Println("RECV {} {}", m.len, h)
+            }
+            assert(msg.stp_message_free(*m))
+            // echo mode: answer every message with its length, 8 bytes LE (the Rust
+            // test peer waits for that; Brevis stpload clients for any reply)
+            if n.echo {
+                var reply msg.Stp_Message
+                if msg.stp_message_alloc(*n.memory, 8, *reply) {
+                    for b := 0.(uint64); b < 8 { reply.data[b] = (length >> (8 * b)).(uint8); b += 1 }
+                    if !msg.stp_message_send(n.endpoint, *reply, *event.peer, event.handshake_hash.data, 0, 0, 1) { msg.stp_message_free(*reply) }
+                }
+            }
+        }
+        if event.kind == 5 { n.returned += 1; assert(msg.stp_message_free(*m)) }
+        if event.kind == 3 { n.disconnected += 1 }
+    }
+    fr.stp_linux_frame_wait(*n.loop, limit)
+}
+
+func main(args []string) void {
+    if args.count >= 4 && args[1] == "server" {
+        var peers = number(args[2])
+        node.echo = args.count >= 5 && args[4] == "echo"
+        // optional 5th argument: slot capacity beyond PEERS (any 4th word, e.g. "-")
+        var capacity = peers
+        if args.count >= 6 { capacity = number(args[5]) }
+        start(*node, 2, capacity, node.echo, node.echo)
+        // Endpoints listen on nothing until asked (the control lands on the first pump turn).
+        assert(ep.stp_endpoint_try_listen(node.endpoint, *node.identity))
+        fmt.Println("STP_ADDRESS {}", node.port)
+        var t0 = lx.stp_linux_now()
+        var end = t0 + number(args[3]) * 1000000000
+        var first uint64 = 0
+        var all = false
+        var report = t0 + 5000000000
+        for lx.stp_linux_now() < end {
+            step(*node, end)
+            if first == 0 && node.connected != 0 { first = lx.stp_linux_now() }
+            if !all && node.connected >= peers && node.received >= peers {
+                all = true
+                fmt.Println("ALL {} {}", peers, (lx.stp_linux_now() - t0) / 1000000)
+            }
+            if lx.stp_linux_now() >= report {
+                report += 5000000000
+                fmt.Println("STAT t {} conn {} recv {} active {} idle {} discards {} used {} limit {} refusals {}", (lx.stp_linux_now() - t0) / 1000000000, node.connected, node.received, node.endpoint.pump_active_count, node.endpoint.pump_idle_count, node.memory.discard_calls, node.memory.used, node.memory.limit, node.memory.refusals)
+                var rx = *(node.loop.state.(*fr.Linux_Frame_State)).rx
+                fmt.Println("RX accepted {} full {} exfull {} rejected {} replay {} consumed {} stale {} exceptional {} backlogged {} bfull {} dup {} count {} ex {} bl {} sockdrop {}", rx.accepted, rx.dropped_full, rx.dropped_exception_full, rx.rejected, rx.replay, rx.consumed, rx.stale, rx.exceptional, rx.backlogged, rx.backlog_full, rx.duplicate_hello, rx.count, rx.exception_count, rx.backlog_count, node.loop.dropped)
+            }
+        }
+        fmt.Println("DONE connected {} received {} disconnected {} malformed {} discards {} discarded {}", node.connected, node.received, node.disconnected, node.endpoint.malformed, node.memory.discard_calls, node.memory.discarded_bytes)
+        os.Exit(0)
+    }
+    if args.count >= 5 && args[1] == "idle" {
+        var index = number(args[4])
+        // options after INDEX: kHEX (foreign server key, Cursus app), sBYTES
+        // (message size, default 1000), plain (foreign server without the Cursus app), close (disconnect at the end)
+        var key_arg uint64 = 0
+        var size uint64 = 1000
+        var close = false
+        var plain = false
+        for a := 5.(uint64); a < args.count.(uint64) {
+            if args[a].count == 65 && args[a][0] == 'k' { key_arg = a }
+            if args[a].count > 1 && args[a][0] == 's' { size = number(args[a][1:]) }
+            if args[a] == "close" { close = true }
+            if args[a] == "plain" { plain = true }
+            a += 1
+        }
+        start(*node, 1000 + index, 1, key_arg != 0 && !plain, size > 65000)
+        var address ep.Stp_Endpoint_Address
+        address.ip[15] = 1; address.port = number(args[2]); address.magic = wire.STP_MAGIC1_NOISE
+        var server_secret [32]uint8
+        secret(2, server_secret.data)
+        x.stp_x25519_public(server_secret.data, address.public_key.data)
+        // A foreign server: 6th argument k + 64 hex digits of its public key.
+        if key_arg != 0 {
+            for i := 0.(uint64); i < 32 {
+                address.public_key[i] = ((hex(args[key_arg][1 + 2 * i]) << 4) | hex(args[key_arg][2 + 2 * i])).(uint8)
+                i += 1
+            }
+        }
+        var t0 = lx.stp_linux_now()
+        var end = t0 + number(args[3]) * 1000000000
+        assert(ep.stp_endpoint_try_connect(node.endpoint, *node.identity, *address))
+        for node.connected == 0 {
+            if lx.stp_linux_now() > end { fmt.Println("TIMEOUT connect {}", index); os.Exit(1) }
+            step(*node, end)
+            // A failed attempt ends in Disconnected: report it and try again.
+            if node.connected == 0 && node.disconnected != 0 {
+                fmt.Println("CONNECT_FAILED {} {}", index, (lx.stp_linux_now() - t0) / 1000000)
+                node.disconnected = 0
+                ep.stp_endpoint_try_connect(node.endpoint, *node.identity, *address)
+            }
+        }
+        fmt.Println("CONNECTED {} {}", index, (lx.stp_linux_now() - t0) / 1000000)
+        var key ep.Stp_Endpoint_Key
+        ep.stp_endpoint_key(*key, *address)
+        var message msg.Stp_Message
+        assert(msg.stp_message_alloc(*node.memory, size, *message))
+        for i := 0.(uint64); i < size { message.data[i] = (i & 0xff).(uint8); i += 1 }
+        assert(msg.stp_message_send(node.endpoint, *message, *key, node.hash.data, 0, 0, 77))
+        for lx.stp_linux_now() < end { step(*node, end) }
+        if close {
+            assert(ep.stp_endpoint_try_disconnect(node.endpoint, *key, node.hash.data))
+            var stop = lx.stp_linux_now() + 1000000000
+            for lx.stp_linux_now() < stop { step(*node, stop) }
+        }
+        fmt.Println("IDLE_DONE {} disconnected {} returned {}", index, node.disconnected, node.returned)
+        os.Exit(0)
+    }
+    fmt.Println("usage: stp_many server PEERS SECONDS | idle PORT SECONDS INDEX")
+    os.Exit(2)
+}

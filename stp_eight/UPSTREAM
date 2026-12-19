@@ -1,0 +1,100 @@
+Canonical home: ShieldedLabs/shielded_transport_pigeon, directory stp_eight/ (MIT), imported
+  from the_browser origin/master 74e0abe vendor/stp8 (history before the move is there).
+  Reference implementation: ../stp_rust in this repository (Rust 11.0.0 at import, main 7cdbde5);
+  wire protocol text: ../PROTOCOL.md (spec/STP.md below meant the_browser's copy of it). Rust
+  commit hashes below are in this repository's history (paths src/... before the stp_rust/ move).
+  Parity work against stp_rust after the import: PARITY.md.
+
+History in the_browser:
+Protocol reference: Rust shielded_transport_pigeon v9.0.0, commit aa8e2abc4168f9460719293ce2337a49f73194dc
+  (spec/STP.md: v9 PROTOCOL.md without the pqIK3 text; v9 removes developer plaintext, otherwise v8 42132390fe1e
+  plus 7a9fe19 ack capacity; was v7.0.0 87a502342a4a38e684c5928689b48d99ccf74f80)
+Implementation reference: Lingua Brevis cōdex/transport_stp, master 31fab280b with the v7 ports
+  e431e3959 (V7-4), cc3c4f0a2 (V7-5), a05b99305 (whole messages twice), ca10747f5 (V7-2),
+  45205fd01 (V7-7/8 Linux); V7-1 (min TU 175) earlier.
+Later ports (the_browser par-merge1):
+  bf31cf64: lingua_brevis 0f907763b, bound the non-incremental plain range list
+    (STP_RX_PLAIN_RANGES_MAX = 8192).
+  6486747f b6c8b05f fd0d4278: radix-2^51 X25519 with 64x64->128 assembly, AVX2/NEON ChaCha20 and
+    radix-2^64 Poly1305 assembly (Eight-native; no wire change); cached static public key
+    from lingua_brevis 80f151aa1.
+  321511fd: Wirehair codec.8 regenerated from lingua_brevis 40a638dc6 (was 684a31560) with
+    the solver speedups 17dcc8002 f69e67461 272854336 cc16bd1e7 40a638dc6 (word muladd not
+    applicable); repair symbols bit-identical to Rust 87a5023 fec::encode.
+  80a8f417: Rust V7-2 early FEC encode (inline units <= 256 blocks, 400 us slice as Rust
+    FEC_ENCODE_SLICE_NS / lingua_brevis bcdfed3f9, next-segment prefetch).
+  ceee9f0b 2540e227: V7-6 pool window, Rust 60395f2 / e8f9630 (pool_window.rs, congestion.rs).
+  050de204 ee77b2fa d4c7b1f8: V7-4 idle-retire parity with Rust 87a5023 (retire-for-room src/stp.rs:7337-7378,
+    table pressure :628-680, 120 s backstop :10606-10630, worker limit :7437/:10147);
+    Brevis counterpart lingua_brevis d634ebae4. V7-5 per-group forget cap (:1375, 4fae8bd)
+    is equivalent to the total k+2 check for all wire units (k <= 18079 < 64000).
+  c2cbc41e: lingua_brevis dab9a0095, per-association commands named by connection key +
+    64-byte handshake hash (disconnect, receive maximum, send, queued_send_bytes);
+    Connected/Message/Disconnected carry handshake_hash; STP_RECEIVE_MAXIMUM_STALE = 2.
+    No wire change. Eight addition: src/net/stp.8 re-issues a pending disconnect to a
+    successor association.
+Local changes (the_browser listen-eight, 3c8da427..f6b47728, merged with par-merge1):
+  3c8da427 faaebbe3: dynamic listen identities per the listen spec (no identities at context
+    init; stp_endpoint_try_listen / stop_listen, up to STP_ENDPOINT_LISTEN_CAPACITY keys;
+    stp_endpoint_try_connect takes the local `from` identity). faaebbe3 answered a hello from
+    an existing association's peer address with that association's local identity (Rust
+    07e470c3ffc2a95c2c1a0474937dfa620e6f06fa handshake_identities); strict-eight removes it
+    again per the strict responder rule (Sam, 2026-12-16): an incoming hello is answered only
+    by an identity that is currently listening. No wire change. The cached-public-key check of Brevis 80f151aa1 moves from context init to
+    try_connect / try_listen.
+  7f472e70 a1f13060 8096ce4d: public facade stp/package.8 shaped like Brevis
+    cōdex/transport_stp/transport_stp.lbc at lingua_brevis 2de318aa5 (stp_try_listen,
+    stp_try_connect, stp_next_event, stp_send_message by handshake hash, stp_pump /
+    stp_datagram_pump_*); association-named commands of dab9a0095 are routed through it.
+    stp/address_text.8 from Brevis address_text.lbc (2de318aa5). stp/platform/socket.8 from
+    the_browser src/net/os/udp.8 (f8ff55d1); stp/platform/system.8 is new (clock, memory).
+  ee28dd84 31979792 f6b47728: tests/stp_echo_peer.8, tests/stp_peer.8, src/net/stp.8 and
+    tools/stp_glue_echo.8 use the public facade; tests/stp_listen.8 is new.
+Post-quantum (the_browser pq-eight, 902f7dc9..25d26923):
+  pqIK3 (ML-KEM-768 + HQC-128 + X25519) from Rust shielded_transport_pigeon
+  42132390fe1e40c9b357ac39f76e9fa3a54333d5 (PROTOCOL.md pqIK3 sections, src/pq3.rs, src/pq_wire.rs,
+  src/stp.rs pq initiator), ml-kem 0.3.8 (RustCrypto, FIPS 203) and hqc-kem ShieldedLabs/KEMs
+  hqc-v5.1.0 f20b1b7106da94b4c7e7e7edb1e0fcd32ab90c5d; Eight-native, no Brevis source.
+    stp/crypto/keccak.8 (Keccak-f[1600], SHA3-256/512, SHAKE128/256), stp/crypto/mlkem768.8,
+    stp/crypto/hqc128.8 (PCLMULQDQ/PMULL carry-less multiply like the ChaCha/Poly asm),
+    stp/crypto/blake3.8 derive_key, stp/pq3.8 (identities, handshake), stp/pq_wire.8 (selectors,
+    ClientHello/ServerHello/KeyFetch framing, pacer, reassembly), stp/pq_assoc.8 (initiator
+    handshake state). Endpoint: initiator only (KeyFetch, paced CH flight, SH reassembly);
+    stp_try_listen accepts Noise identities (pqIK3 responder: 117d2d01). tests/pq_vectors.8:
+    FIPS 202 / ML-KEM accumulated / HQC official KAT, pq-c cross-check vectors and the Rust
+    tests/pq3_vectors.txt. Live interop: tests/stp_peer.8 `pq` and tools/stp_glue_echo.8 `pqKEY`
+    against the Rust responder.
+  b9fda8c3: ack-capacity bucket clock only while data-active, Rust shielded_transport_pigeon
+    7a9fe19 (congestion.rs AckCapacity, PROTOCOL.md acknowledged capacity) / lingua_brevis
+    6836ef572; stp/cc_delay.8 Stp_Ack_Capacity, stp/connection.8, tests/ack_capacity_test.8.
+  f79aaaae: pool data-active gate = Rust data_active (unsent data or DATA below
+    application_send_frontier); stp/connection.8, tests/pool_data_active_test.8. 5388a4b5: Eight-only
+    receive-path CPU (no per-call zeroing of Stp_CC_Result, fewer clock reads); no behaviour change.
+Per-file pins: source-provenance.json. Wire protocol text: spec/STP.md.
+Rust parity (the_browser par-misc), against Rust 42132390fe1e:
+  plaintext identities (removed again, see below): stp_try_listen accepted STP_MAGIC1_PLAIN; the
+  pool connect needs id.magic == address magic. Stats gain hello_queued,
+  hello_duplicates, hello_backlog_full (Noise ClientHellos into the exceptional FIFO/backlog) and
+  network_events/checks/teardowns (Linux netwatch), Rust Stats order; stp_stats() on the facade.
+  tests/stp_rust_interop.8 runs against lingua_brevis bench/rust_peer/brevis_peer.rs (Noise,
+  both directions). No wire change.
+Plaintext removal (the_browser noplain8; Sam: "plain text mode should be removed from all STP
+implementations"): the developer plaintext profile (selector 0x1f34a6ae39ab) is gone. No plaintext
+identities (stp_endpoint_identity_valid accepts only Noise IK and pqIK3, so stp_try_listen and
+stp_try_connect refuse it), no plaintext initiator/responder in stp/association.8 and
+stp/pump/handshake.8, no plaintext packet open/seal or 6-byte overhead paths in stp/connection.8 and
+stp/pump/frame.8, STP_MAGIC1_PLAIN removed. A ClientHello with the former selector is dropped
+silently like any unknown selector (tests/stp_listen.8); connecting to an address with it fails with
+ConnectFailed(InvalidAddress). Matches Rust aa8e2ab (9.0.0). Noise IK and pqIK3 wire unchanged.
+pqIK3 64-slot offer (the_browser pq-offer64-eight), against Rust shielded_transport_pigeon 10.0.0
+  846237681a12cafea88c07c3edaccc27cf20afb3 (implementation 536c25f): the pqIK3 magic2 application
+  offer grows to count 1..64 + 64 LE u64 = 513 bytes (529 encrypted); pqIK3 ClientHello body
+  12724 -> 12980 bytes, still 30 fragments of 434 (padding 296 -> 40). Same selector (flag day:
+  pre-change pqIK3 peers no longer interoperate). Noise IK keeps its 257-byte, 32-slot offer and
+  359-byte ClientHello. stp/wire.8: STP_PQ_OFFER_BYTES/SLOTS, STP_APPLICATIONS_MAX = 64,
+  stp_build_offer_slots / stp_negotiate_offer_slots (+ pq wrappers); stp/pq3.8 STP_PQ3_OFFER_LEN 513,
+  STP_PQ3_MSG1_LEN 12980. A Noise IK initiator with more than 32 configured IDs fails its connect
+  with ConnectFailed(InvalidAddress) (stp/pump/handshake.8, stp/endpoint_owner.8 pool connect,
+  noise.8/noise_incremental.8/association.8 initiators), never truncating. tests/offer64_test.8;
+  tests/vectors/pq3_vectors_rust.txt regenerated by Rust; pq-c pq3 handshake vectors (257-byte offer)
+  are skipped until pq-c is regenerated. tests/stp_peer.8 `aN` configures N application IDs.

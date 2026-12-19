@@ -1,0 +1,75 @@
+// Live probe of the network watcher on the build target (stp/linux/netwatch.8 on Linux,
+// stp/platform/netwatch.8 on macOS and Windows): opens the watcher, polls it every
+// 100 ms for SECONDS, and on every due check prints the address table with the path
+// verdict of each address towards two public peers (2001:4860:4860::8888 and
+// ::ffff:8.8.8.8). Change a local address meanwhile (add/remove an alias, toggle a link)
+// and an EVENT line, then a CHECK with the new table, must follow within ~1-3 s.
+//   netwatch_probe SECONDS
+// Build: 8.exe stp_eight/tests/netwatch_probe.8 -target OS:ARCH -out build/netwatch_probe
+#import fmt "format"
+#import os "os"
+#import time "time"
+#import stp "../stp"
+#if #config.target_os == .linux { #import nw "../stp/linux/netwatch" }
+else { #import nw "../stp/platform/netwatch" }
+
+#local func number(s string) uint64 {
+    var n uint64 = 0
+    for i := 0.(sint64); i < s.count { n = n * 10 + (s[i] - '0').(uint64); i += 1 }
+    return n
+}
+#local func hex(b uint8) uint8 { if b < 10 { return '0' + b }; return 'a' + b - 10 }
+#local func show(ip [*]uint8, out *[48]uint8) string {
+    var n sint64 = 0
+    for i := 0.(uint64); i < 16 {
+        if i > 0 && (i & 1) == 0 { out[n] = ':'; n += 1 }
+        out[n] = hex(ip[i] >> 4); out[n + 1] = hex(ip[i] & 15); n += 2
+        i += 1
+    }
+    return out[:n].(string)
+}
+
+#local func watching(w *nw.Stp_Netwatch) bool {
+    #if #config.target_os == .linux { return w.fd >= 0 } else { return w.watching }
+}
+
+func main(args []string) void {
+    if args.count < 2 { fmt.Println("usage: netwatch_probe SECONDS"); os.Exit(2) }
+    var w nw.Stp_Netwatch
+    nw.stp_netwatch_init(*w)
+    var peer6 [16]uint8
+    var p6 = [16]uint8{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88}
+    for i := 0.(uint64); i < 16 { peer6[i] = p6[i]; i += 1 }
+    var peer4 [16]uint8
+    peer4[10] = 255; peer4[11] = 255; peer4[12] = 8; peer4[13] = 8; peer4[14] = 8; peer4[15] = 8
+    var start = stp.stp_now()
+    var deadline = start + number(args[1]) * 1000000000
+    var events uint64 = 0
+    var checks uint64 = 0
+    for stp.stp_now() < deadline {
+        var now = stp.stp_now()
+        var r = nw.stp_netwatch_poll(*w, now, 0)
+        if w.events != events { events = w.events; fmt.Println("EVENT t={}ms events={}", (now - start) / 1000000, events) }
+        if r == 2 { fmt.Println("OPENED watching={}", watching(*w)) }
+        if r == 1 && !nw.stp_netwatch_begin(*w) { fmt.Println("CHECK table read failed"); r = 0 }
+        if r != 0 {
+            checks += 1
+            fmt.Println("CHECK {} t={}ms addresses={}", checks, (now - start) / 1000000, w.count)
+            for i := 0.(uint64); i < w.count {
+                var text [48]uint8
+                var ip = w.address.data + i * 16
+                var v6 = nw.stp_netwatch_verdict(*w, ip, w.interface[i], peer6.data)
+                var v4 = nw.stp_netwatch_verdict(*w, ip, w.interface[i], peer4.data)
+                fmt.Println("  {} if={} flags={} v6peer={} v4peer={}", show(ip, *text), w.interface[i], w.flags[i], v6, v4)
+                i += 1
+            }
+            // A pinned address that no longer exists must be judged gone.
+            var gone [16]uint8
+            gone[0] = 0xfd; gone[1] = 0x57; gone[15] = 0x99
+            fmt.Println("  absent-address verdict={}", nw.stp_netwatch_verdict(*w, gone.data, 1, peer6.data))
+        }
+        time.Sleep(time.Scale(time.Millisecond, 100))
+    }
+    fmt.Println("DONE events={} checks={} watching={}", w.events, checks, watching(*w))
+    nw.stp_netwatch_close(*w)
+}

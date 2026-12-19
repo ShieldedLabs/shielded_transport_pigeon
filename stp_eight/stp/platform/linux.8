@@ -1,0 +1,128 @@
+// Linux kernel substrate: raw syscalls only, no libc, no heap, no threads.
+// Every call returns its raw result or a negative errno. The whole file is empty
+// on other targets, so nothing here can be mistaken for a portable backend.
+#if #config.target_os == .linux {
+   #local #import "intrinsics"
+
+   #if #config.target_arch == {
+      case .x64:
+         const STP_SYS_READ uint64 = 0
+         const STP_SYS_WRITE uint64 = 1
+         const STP_SYS_CLOSE uint64 = 3
+         const STP_SYS_FSTAT uint64 = 5
+         const STP_SYS_GETRUSAGE uint64 = 98
+         const STP_SYS_CLOCK_GETTIME uint64 = 228
+         const STP_SYS_NANOSLEEP uint64 = 35
+         const STP_SYS_GETRANDOM uint64 = 318
+         const STP_SYS_OPENAT uint64 = 257
+         const STP_SYS_SOCKET uint64 = 41
+         const STP_SYS_CONNECT uint64 = 42
+         const STP_SYS_SENDMSG uint64 = 46
+         const STP_SYS_RECVMSG uint64 = 47
+         const STP_SYS_BIND uint64 = 49
+         const STP_SYS_GETSOCKNAME uint64 = 51
+         const STP_SYS_SETSOCKOPT uint64 = 54
+         const STP_SYS_GETSOCKOPT uint64 = 55
+         const STP_SYS_RECVMMSG uint64 = 299
+         const STP_SYS_SENDMMSG uint64 = 307
+         const STP_SYS_SENDTO uint64 = 44
+         const STP_SYS_RECVFROM uint64 = 45
+         const STP_SYS_PPOLL uint64 = 271
+         const STP_SYS_FUTEX uint64 = 202
+         const STP_SYS_EVENTFD2 uint64 = 290
+         const STP_SYS_MMAP uint64 = 9
+         const STP_SYS_MPROTECT uint64 = 10
+         const STP_SYS_MUNMAP uint64 = 11
+         const STP_SYS_MADVISE uint64 = 28
+      case .arm64:
+         const STP_SYS_READ uint64 = 63
+         const STP_SYS_WRITE uint64 = 64
+         const STP_SYS_CLOSE uint64 = 57
+         const STP_SYS_FSTAT uint64 = 80
+         const STP_SYS_GETRUSAGE uint64 = 165
+         const STP_SYS_CLOCK_GETTIME uint64 = 113
+         const STP_SYS_NANOSLEEP uint64 = 101
+         const STP_SYS_GETRANDOM uint64 = 278
+         const STP_SYS_OPENAT uint64 = 56
+         const STP_SYS_SOCKET uint64 = 198
+         const STP_SYS_CONNECT uint64 = 203
+         const STP_SYS_SENDMSG uint64 = 211
+         const STP_SYS_RECVMSG uint64 = 212
+         const STP_SYS_BIND uint64 = 200
+         const STP_SYS_GETSOCKNAME uint64 = 204
+         const STP_SYS_SETSOCKOPT uint64 = 208
+         const STP_SYS_GETSOCKOPT uint64 = 209
+         const STP_SYS_RECVMMSG uint64 = 243
+         const STP_SYS_SENDMMSG uint64 = 269
+         const STP_SYS_SENDTO uint64 = 206
+         const STP_SYS_RECVFROM uint64 = 207
+         const STP_SYS_PPOLL uint64 = 73
+         const STP_SYS_FUTEX uint64 = 98
+         const STP_SYS_EVENTFD2 uint64 = 19
+         const STP_SYS_MMAP uint64 = 222
+         const STP_SYS_MPROTECT uint64 = 226
+         const STP_SYS_MUNMAP uint64 = 215
+         const STP_SYS_MADVISE uint64 = 233
+   }
+
+   func stp_linux_call(number uint64, a uint64, b uint64, c uint64, d uint64, e uint64, f uint64) sint64 {
+      return intrinsics.Syscall(number.(sintptr), a.(uintptr), b.(uintptr), c.(uintptr), d.(uintptr), e.(uintptr), f.(uintptr)).(sint64)
+   }
+   // Address of a caller-owned object/buffer as a syscall argument.
+   func stp_linux_addr(p rawptr) uint64 { return p.(uintptr).(uint64) }
+
+   // Raw (4) is the pinned upstream protocol clock. Monotonic (1) is for absolute
+   // application deadlines; never mix the two clock domains in one deadline.
+   func stp_linux_clock(clock uint64) uint64 {
+      var ts [2]uint64
+      var result = stp_linux_call(STP_SYS_CLOCK_GETTIME, clock, stp_linux_addr(*ts), 0, 0, 0, 0)
+      if result < 0 { return 0 }
+      return ts[0] * 1000000000 + ts[1]
+   }
+   func stp_linux_now() uint64 { return stp_linux_clock(4) }
+   func stp_linux_monotonic() uint64 { return stp_linux_clock(1) }
+   func stp_linux_close(fd sint64) sint64 { return stp_linux_call(STP_SYS_CLOSE, fd.(uint64), 0, 0, 0, 0, 0) }
+
+   // Blocking kernel CSPRNG. No fallback; on any permanent failure every output
+   // byte is zeroed and false is returned. Callers must reject false.
+   func stp_linux_random(bytes [*]uint8, length uint64) bool {
+      if length > 0 && bytes == null { return false }
+      var done uint64 = 0
+      for done < length {
+         var got = stp_linux_call(STP_SYS_GETRANDOM, (bytes + done).(uintptr).(uint64), length - done, 0, 0, 0, 0)
+         if got != -4 {
+            if got <= 0 || got.(uint64) > length - done {
+               var i uint64 = 0
+               for i < length { bytes[i] = 0; i += 1 }
+               return false
+            }
+            done += got.(uint64)
+         }
+      }
+      return true
+   }
+
+   // Explicit caller sleep. Resumes the kernel remainder on EINTR.
+   func stp_linux_sleep_for(duration_ns uint64) sint64 {
+      var ts [4]uint64
+      ts[0] = duration_ns / 1000000000
+      ts[1] = duration_ns - ts[0] * 1000000000
+      var result sint64 = -4
+      for result == -4 {
+         result = stp_linux_call(STP_SYS_NANOSLEEP, stp_linux_addr(*ts), stp_linux_addr(*ts) + 16, 0, 0, 0, 0)
+         if result == -4 { ts[0] = ts[2]; ts[1] = ts[3] }
+      }
+      return result
+   }
+
+   // Calling thread's cumulative user/system CPU microseconds (RUSAGE_THREAD).
+   // Outputs are untouched on failure.
+   func stp_linux_thread_cpu_us(user *uint64, system *uint64) bool {
+      if user == null || system == null { return false }
+      var usage [18]uint64
+      if stp_linux_call(STP_SYS_GETRUSAGE, 1, stp_linux_addr(*usage), 0, 0, 0, 0) < 0 { return false }
+      user.* = usage[0] * 1000000 + usage[1]
+      system.* = usage[2] * 1000000 + usage[3]
+      return true
+   }
+}

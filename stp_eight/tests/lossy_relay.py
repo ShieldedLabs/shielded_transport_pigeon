@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""lossy_relay.py FRONT CLIENT BACK SERVER [opts]: UDP relay on ::1 for STP interop (learns the client address from what it sends).
+Client talks to [::1]:FRONT (relay forwards to SERVER from BACK); the server talks to
+[::1]:BACK (relay forwards to CLIENT from FRONT).
+--loss P        drop fraction P of non-handshake datagrams (seeded)
+--delay MS      one-way delay
+--rate BPS      bytes/s bottleneck per direction (queue up to --queue bytes, tail drop)
+--stall A:D[:hold|drop]  from A s after the first data datagram, for D s: hold (queue and
+                release at the end, like a stalled uplink) or drop everything. Repeatable.
+--dir both|c2s|s2c   which direction loss/stall apply to (default both)
+Prints a summary on SIGTERM or after --seconds."""
+import argparse, heapq, random, select, signal, socket, sys, time
+ap = argparse.ArgumentParser()
+for n in ("front", "client", "back", "server"): ap.add_argument(n, type=int)
+ap.add_argument("--loss", type=float, default=0.0)
+ap.add_argument("--delay", type=float, default=0.0)
+ap.add_argument("--rate", type=float, default=0.0)
+ap.add_argument("--queue", type=int, default=262144)
+ap.add_argument("--stall", action="append", default=[])
+ap.add_argument("--dir", default="both")
+ap.add_argument("--seed", type=int, default=7)
+ap.add_argument("--seconds", type=float, default=300)
+a = ap.parse_args()
+rng = random.Random(a.seed)
+caddr = ("::1", a.client)
+front = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); front.bind(("::1", a.front))
+back = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); back.bind(("::1", a.back))
+stalls = []
+for s in a.stall:
+    p = s.split(":"); stalls.append((float(p[0]), float(p[1]), p[2] if len(p) > 2 else "hold"))
+HANDSHAKE = (257, 359)
+stat = {"c2s": [0, 0, 0], "s2c": [0, 0, 0]}  # passed, dropped, held
+t0 = None; heap = []; seq = 0; busy = {"c2s": 0.0, "s2c": 0.0}; qbytes = {"c2s": 0, "s2c": 0}
+def report(*_):
+    print("RELAY", stat, flush=True); sys.exit(0)
+signal.signal(signal.SIGTERM, report); signal.signal(signal.SIGINT, report)
+end = time.time() + a.seconds
+while time.time() < end:
+    now = time.time()
+    while heap and heap[0][0] <= now:
+        _, _, d, data = heapq.heappop(heap); qbytes[d] -= len(data)
+        try:
+            if d == "c2s": back.sendto(data, ("::1", a.server))
+            else: front.sendto(data, caddr)
+        except OSError: pass        # EPERM/ECONNREFUSED on loopback: a lost datagram
+    to = 0.2 if not heap else max(0.0, min(0.2, heap[0][0] - now))
+    r, _, _ = select.select([front, back], [], [], to)
+    now = time.time()
+    for s in r:
+        try: data, src = s.recvfrom(65535)
+        except OSError: continue
+        if s is front: caddr = src[:2]
+        d = "c2s" if s is front else "s2c"
+        n = len(data); hs = n in HANDSHAKE
+        applies = a.dir in ("both", d)
+        if not hs and t0 is None: t0 = now
+        at = now + a.delay / 1000.0
+        if not hs and applies:
+            if a.loss > 0 and rng.random() < a.loss: stat[d][1] += 1; continue
+            el = now - t0; drop = False
+            for (sa, sd, mode) in stalls:
+                if sa <= el < sa + sd:
+                    if mode == "drop": drop = True
+                    else: at = max(at, t0 + sa + sd); stat[d][2] += 1
+            if drop: stat[d][1] += 1; continue
+        if a.rate > 0 and not hs:
+            if qbytes[d] + n > a.queue: stat[d][1] += 1; continue
+            busy[d] = max(busy[d], at) + n / a.rate; at = busy[d]
+        stat[d][0] += 1; seq += 1; qbytes[d] += n
+        heapq.heappush(heap, (at, seq, d, data))
+report()

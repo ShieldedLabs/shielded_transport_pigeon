@@ -1,0 +1,36 @@
+// Pool data-active (stp/connection.8 stp_connection_pool_data_active; Rust stp.rs
+// data_active and test data_active_ignores_probes): unsent data, or a DATA packet
+// still unresolved. ACK-only, keep-alive and probe packets in flight do not count.
+// Build: 8c stp_eight/tests/pool_data_active_test.8 -out build/tests/pool_data_active_test
+#import conn "../stp/connection"
+#import policy "../stp/send/policy"
+#import fmt "format"
+
+var c conn.Stp_Connection
+var primary policy.Stp_Send_Policy
+
+func main() void {
+    c.primary = *primary
+    // Not connected: never data-active.
+    assert(conn.stp_connection_pool_data_active(*c) == false)
+    c.initialized = 1
+    c.association.state = 3
+    assert(conn.stp_connection_pool_data_active(*c) == false)
+    // Non-DATA packets 3 and 4 in flight (they move cc.active_frontier), no DATA ever sent.
+    c.cc.tail = 3
+    c.cc.next_sequence = 5
+    c.cc.active_frontier = 5
+    assert(conn.stp_connection_pool_data_active(*c) == false)
+    // DATA packet 3 sent (frontier 4) and still unresolved.
+    c.idle_probe_app_frontier = 4
+    assert(conn.stp_connection_pool_data_active(*c))
+    assert(conn.stp_connection_data_active(*c))
+    // It was acknowledged; packet 4 (not DATA) remains in flight.
+    c.cc.tail = 4
+    assert(conn.stp_connection_pool_data_active(*c) == false)
+    // Closing association: not data-active even with DATA unresolved.
+    c.cc.tail = 3
+    c.association.state = 4
+    assert(conn.stp_connection_pool_data_active(*c) == false)
+    fmt.Println("ok pool_data_active_test")
+}

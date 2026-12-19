@@ -1,0 +1,66 @@
+// rescue_fairness: a rescued unit whose every symbol is lost must not starve the
+// other ready units of the same queue. Three sealed P4 units of one segmented
+// message (334/333/333 bytes, k 3) are all READY; every symbol of the first is
+// reported lost (a receiver refusing it for room: unacknowledged), the others'
+// symbols arrive. Each loss raises the first unit's demand (k+base+lost+tail), so
+// it never reaches sent >= n; before the fix it kept the oldest ready order and won
+// every stp_send_rescue_peek, and the units whose decoders held the receiver's room
+// were never served (400-client stp_many lost-message bug). With the fix a loss of
+// a unit in rescue re-queues it behind the other ready units, like Rust pushing a
+// unit that became ready again to the back of rescue_ready (stp.rs:2833).
+// Build and run: 8.exe stp_eight/tests/rescue_fairness.8 -out build/tests/rescue_fairness
+//                build/tests/rescue_fairness     prints "ok rescue_fairness ...", exit 0
+#import sq "../stp/send/queue"
+#import rp "../stp/send/repair"
+#import fm "../stp/send/framing"
+#import fmt "format"
+#import os "os"
+
+func check(yes bool, why string) void {
+    if !yes {
+        fmt.Println("FAIL rescue_fairness {}", why)
+        os.Exit((1).(sint32))
+    }
+}
+
+func main() void {
+    var data [1000]uint8
+    var sources [1]sq.Stp_Send_Source
+    var units [3]sq.Stp_Send_Unit
+    var q sq.Stp_Send_Queue
+    var s = sources.data.(*sq.Stp_Send_Source)
+    var ids fm.Stp_Send_Ids
+    ids.next = 13; ids.live = 4
+    sq.stp_send_queue_init(*q, s, 1, units.data.(*sq.Stp_Send_Unit), 3, *ids)
+    var lens [3]uint64
+    lens[0] = 334; lens[1] = 333; lens[2] = 333
+    var offset uint64 = 0
+    for var i uint64 = 0; i < 3 {
+        var u = (units.data.([*]uint8) + i * sizeof(sq.Stp_Send_Unit).(uint64)).(*sq.Stp_Send_Unit)
+        u.state = 4; u.source = 0; u.id = 10 + i; u.offset = offset; u.len = lens[i]; u.width = 120
+        u.k = 3; u.n = 6; u.sent = 3; u.finalized = 3; u.base = 3; u.policy = 4; u.sealed = 1
+        u.expires = 0xffff_ffff_ffff_ffff; u.ready_order = i + 1; u.pool_next = i + 1; u.pool_prev = i - 1
+        if i == 0 { u.pool_prev = 3 }
+        offset += lens[i]
+        i += 1
+    }
+    s.data = data.data; s.len = 1000; s.root = 9; s.segmented = 1; s.state = 3; s.root_live = 1
+    s.refs = 3; s.retained_refs = 3; s.emitted = 1; s.offset = 1000
+    q.retained_bytes = 1000; q.unit_live = 0; q.live_units = 3; q.unit_free = 3; q.ready_clock = 3
+    var picks [3]uint64
+    for var round uint64 = 0; round < 40 {
+        q.packet_has_class = 0; q.packet_bytes = 0
+        var f fm.Stp_Send_Frame
+        var e rp.Stp_Send_Rescue
+        var kind = rp.stp_send_rescue_peek(*q, 1200, 1200, *f, *e)
+        if kind == 0 { break }
+        check(rp.stp_send_rescue_accept(*q, *e), "accept")
+        picks[e.unit] += 1
+        // Unit 0 is refused by the receiver (lost); the others are received.
+        check(rp.stp_send_finalize(*q, e.id, e.ordinal, 1, e.unit == 0), "finalize")
+        round += 1
+    }
+    fmt.Println("picks {} {} {} live {}", picks[0], picks[1], picks[2], q.live_units)
+    check(picks[1] != 0 && picks[2] != 0, "ready units starved behind a unit that is always lost")
+    fmt.Println("ok rescue_fairness")
+}

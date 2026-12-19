@@ -1,0 +1,1029 @@
+// Ported from pump/frame.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "raw_ring"
+using #import _ "handshake"
+using #import _ "../memory"
+using #import _ "deadline"
+using #import _ "ring"
+using #import _ "port"
+using #import _ "../rx_path"
+using #import _ "../endpoint"
+using #import _ "../endpoint_owner"
+using #import _ "../connection"
+using #import _ "../connection_cc"
+using #import _ "pool"
+using #import _ "../receive/receiver"
+using #import _ "../send/queue"
+using #import _ "../platform/atomic"
+using #import _ "../platform/udp_frame"
+using #import _ "../wire"
+using #import _ "../fec/math"
+using #import _ "../pq_server"
+type Stp_Frame_IO struct {
+    context [*]uint8
+    clock func() uint64
+    entropy func(p0 [*]uint8, p1 uint64) bool
+    acquire_tx func(p0 [*]uint8) *Stp_Raw_Ring
+    release_tx func(p0 [*]uint8, p1 *Stp_Raw_Ring) void
+    local_ip [16]uint8
+    local_port uint64
+    raw_ceiling uint64
+    // 1: the TX consumer sends through a kernel UDP socket that writes its own
+    // headers and checksum, so the raw record's UDP checksum is not computed (Brevis 007db31ab).
+    kernel_udp uint64
+    // v7 V7-8 (Rust 3893df1, Brevis 45205fd01): send each association's datagrams from
+    // the local address its peer reached it on (p.local_ip), not the kernel's per-send
+    // choice. Linux only.
+    pin_source uint64
+}
+
+// Slow lane: idle peers (frame_peer_idle) are visited only by a full pass this
+// often. A peer must also be quiet this long (nothing sent or heard) to idle.
+const STP_FRAME_SLOW_LANE_NS uint64 = 1000000000
+const STP_FRAME_IDLE_HOLD_NS uint64 = 200000000
+// Receive codec quanta per frame per visit (64 x wh_work_step(64) or page backs).
+const STP_FRAME_RX_QUANTA uint64 = 64
+
+type Stp_Frame_Pump struct {
+    endpoint [*]uint8
+    rx_path [*]uint8
+    handshake [*]uint8
+    io Stp_Frame_IO
+    epochs uint64
+    work uint64
+    cursor uint64
+    peer_started uint64
+    peer_now uint64
+    wakeup_ns uint64
+    runnable uint64
+    quiet_peers uint64
+    output_blocked uint64
+    error sint64
+    network_visited uint64
+    network_complete uint64
+    network_mode uint64
+    // Idle-peer scheduling (Brevis e94123577). Slow lane: every slow_ns a full
+    // pass visits every slot (full_next/full_left/full_cursor). ACTIVE sweep
+    // cursor and whether a visit in it made CPU progress. hold_ns: quiet time
+    // before a peer may idle.
+    slow_ns uint64
+    hold_ns uint64
+    full_next uint64
+    full_left uint64
+    full_cursor uint64
+    sweep [*]uint8
+    sweep_open uint64
+    sweep_progress uint64
+    turn uint64
+    visit_wake uint64
+    raw [9264]uint8
+}
+
+#local func owned_source(p0 uint64, p1 [*]uint8, p2 uint64) void {
+}
+
+func stp_frame_pump_init(pump *Stp_Frame_Pump, endpoint [*]uint8, rx_path [*]uint8, io *Stp_Frame_IO) bool {
+    if ((((((((((endpoint == null) || (rx_path == null)) || ((io).clock == null)) || ((io).entropy == null)) || ((io).acquire_tx == null)) || ((io).release_tx == null)) || ((io).local_port == 0)) || ((io).local_port > 65535)) || ((io).raw_ceiling < 1280)) || ((io).raw_ceiling > 9264)) {
+        return false
+    }
+    var e *Stp_Endpoint = (endpoint).(*Stp_Endpoint)
+    if ((e).memory == null) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        var cfg *Stp_Connection_Config = ((((e).peers)[i]).config).(*Stp_Connection_Config)
+        (cfg).incremental = (1).(uint64)
+        (cfg).rx_quanta = STP_FRAME_RX_QUANTA
+        i += (1).(uint64)
+    }
+    var handshake [*]uint8 = stp_frame_handshake_alloc(endpoint)
+    if (handshake == null) {
+        return false
+    }
+    if (stp_endpoint_owner_start(e, (io).clock, owned_source) == false) {
+        stp_frame_handshake_free(handshake)
+        return false
+    }
+    stp_zero[Stp_Frame_Pump](pump)
+    (pump).endpoint = endpoint
+    (pump).rx_path = rx_path
+    (pump).handshake = handshake
+    ((rx_path).(*Stp_Rx_Path)).handshake = handshake
+    (pump).io = (io).*
+    (pump).wakeup_ns = (io).clock()
+    pump.slow_ns = STP_FRAME_SLOW_LANE_NS
+    pump.hold_ns = STP_FRAME_IDLE_HOLD_NS
+    return true
+}
+
+#local func frame_cpu_pending(pump *Stp_Frame_Pump) bool {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var rx *Stp_Rx_Path = ((pump).rx_path).(*Stp_Rx_Path)
+    if (((((rx).count != 0) || ((rx).exception_count != 0)) || ((e).pending_count != 0)) || stp_frame_handshake_busy((pump).handshake)) {
+        return true
+    }
+    if e.pump_head != null { return true }
+    // Idle peers have no CPU work by definition (frame_peer_idle); scan ACTIVE only.
+    var now = pump.io.clock()
+    var p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+    for p != null {
+        if p.active != 0 && p.pump_hint != 0 && frame_peer_cpu(e, p, now, false) { return true }
+        p = (p.pump_next_active).(*Stp_Endpoint_Peer)
+    }
+    return false
+}
+
+#local func frame_next_wakeup(pump *Stp_Frame_Pump, polling bool) uint64 {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    if ((((((((((pump).error != 0) || ((e).stopped != 0)) || (stp_atomic_load(*(((e).port).stop)) != 0)) || (stp_atomic_load(*(((e).port).stats_requested)) != 0)) || stp_ring_has_value(((e).port).events)) || (((pump).runnable != 0) && ((polling == false) || ((pump).output_blocked == 0)))) || stp_ring_has_value(((e).port).control)) || stp_ring_has_value(((e).port).send)) || frame_cpu_pending(pump)) {
+        return ((pump).io).clock()
+    }
+    // An open lane head the core would admit now is work too: frame_service
+    // admits one command per epoch, and a lane that was head-blocked (its core
+    // queue out of sources until acks came) wakes nobody when it becomes
+    // admissible, so its sends would trickle out one per inbound datagram or
+    // send_blocked tick while the application's lane fills and refuses.
+    if stp_atomic_load(*(((e).port).send_pending)) != 0 && network_commands_ready(pump) {
+        return ((pump).io).clock()
+    }
+    var due uint64 = stp_math_min((pump).wakeup_ns, stp_frame_handshake_wait_deadline((pump).handshake))
+    for var i uint64 = (0).(uint64); (((e).restart_count != 0) && (i < (((e).peers).count).(uint64))) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[i])
+        if (((p).active != 0) && ((p).restart != 0)) {
+            due = stp_math_min(due, (p).restart_deadline)
+            if (((p).active == 3) && ((((p).connection).(*Stp_Connection)).initialized == 0)) {
+                due = stp_math_min(due, (p).restart_retry)
+            }
+        }
+        i += (1).(uint64)
+    }
+    if ((e).pq_server != null) {
+        due = stp_math_min(due, stp_pq_server_wake((e).pq_server))
+    }
+    return due
+}
+
+func stp_frame_pump_next_wakeup(pump *Stp_Frame_Pump) uint64 {
+    return frame_next_wakeup(pump, false)
+}
+
+func stp_frame_pump_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
+    return frame_next_wakeup(pump, true)
+}
+
+#local func network_event_ready(e *Stp_Endpoint, p *Stp_Endpoint_Peer, c *Stp_Connection, now uint64) bool {
+    var kind uint64 = (c).event_kind
+    if (kind == 0) {
+        if ((c).connected_event != 0) {
+            kind = (1).(uint64)
+        } else if ((((c).message).flags & STP_RX_COMPLETE) != 0) {
+            kind = (2).(uint64)
+        } else if ((c).closed_event != 0) {
+            kind = (3).(uint64)
+        }
+    }
+    if (((p).network_notice != 0) || ((p).restart_failure != 0)) {
+        return ((e).pending_count < (((e).pending).count).(uint64))
+    }
+    if (kind == 1) {
+        return (((e).pending_count == 0) && stp_ring_has_space(((e).port).events))
+    }
+    if (kind == 2) {
+        if ((((c).association).state != 3) || ((e).memory == null)) {
+            return true
+        }
+        if (((p).registered == 0) || (stp_ring_has_space(((e).port).events) == false)) {
+            return false
+        }
+        for var i uint64 = (0).(uint64); (i < (((e).buffers).count).(uint64)) {
+            if (stp_atomic_load(*((((e).buffers)[i]).occupied)) == 0) {
+                return true
+            }
+            i += (1).(uint64)
+        }
+        return false
+    }
+    if (kind == 3) {
+        return (((((e).pending).count).(uint64) - (e).pending_count) >= ((p).registered + (p).connecting))
+    }
+    if (kind == 4) {
+        return ((e).pending_count < (((e).pending).count).(uint64))
+    }
+    for var qi uint64 = (0).(uint64); (((c).initialized != 0) && (qi < ((c).send).count)) {
+        var q *Stp_Send_Queue = stp_connection_queue(c, qi)
+        for var si uint64 = (0).(uint64); (si < (q).source_count) {
+            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, si)
+            if (((source).state == 4) && stp_send_source_release_ready(q, source)) {
+                return true
+            }
+            si += (1).(uint64)
+        }
+        qi += (1).(uint64)
+    }
+    return (((p).active == 2) || (((p).active == 3) && ((((c).initialized != 0) || ((p).restart == 0)) || ((p).restart_retry <= now))))
+}
+
+#local func network_rx_ready(pump *Stp_Frame_Pump) bool {
+    var rx *Stp_Rx_Path = ((pump).rx_path).(*Stp_Rx_Path)
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var slot *Stp_Rx_Record = null
+    var exceptional bool = false
+    if ((rx).count != 0) {
+        slot = ((((rx).packets).([*]uint8) + ((rx).head * sizeof(Stp_Rx_Record).(uint64)))).(*Stp_Rx_Record)
+    }
+    if ((rx).exception_count != 0) {
+        var other *Stp_Rx_Record = ((((rx).exceptions).([*]uint8) + ((rx).exception_head * sizeof(Stp_Rx_Record).(uint64)))).(*Stp_Rx_Record)
+        if (slot == null) {
+            slot = other
+            exceptional = true
+        } else if ((other).serial < (slot).serial) {
+            slot = other
+            exceptional = true
+        }
+    }
+    if (slot == null) {
+        return false
+    }
+    if exceptional {
+        if stp_frame_handshake_input_runnable((pump).handshake, *((slot).packet), (slot).serial) {
+            return true
+        }
+        // A publication-blocked handshake still permits the same unrelated
+        // authenticated FIFO-head work as the RX step. Never skip within DATA.
+        slot = stp_rx_path_bypass_packet(rx)
+        if (slot == null) {
+            return false
+        }
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[(slot).peer])
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if ((((p).active != 1) || ((p).generation != (slot).generation)) || (((c).association).state != 3)) {
+        return true
+    }
+    if ((((c).message).flags & STP_RX_COMPLETE) != 0) {
+        return network_event_ready(e, p, c, ((pump).io).clock())
+    }
+    return true
+}
+
+#local func network_commands_ready(pump *Stp_Frame_Pump) bool {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var control *Stp_Endpoint_Control = (stp_ring_peek(((e).port).control)).(*Stp_Endpoint_Control)
+    if ((control != null) && stp_frame_handshake_control_runnable((pump).handshake, (control).([*]uint8))) {
+        return true
+    }
+    // Mirrors stp_endpoint_owner_commands: drop-ring returns, lane close/drain/
+    // free maintenance, then any open lane head the core would admit now.
+    if (stp_ring_has_value(((e).port).send) && ((e).pending_count < (((e).pending).count).(uint64))) {
+        return true
+    }
+    // Only lanes flagged as possibly needing work (Stp_Endpoint.lane_dirty).
+    var groups uint64 = stp_endpoint_lane_groups(e)
+    var n uint64 = (((e).lanes).count).(uint64)
+    for var g uint64 = 0; g < groups {
+        if stp_atomic_load(*((e).lane_group[g])) != 0 {
+            for var f uint64 = g << 6; f < (g << 6) + 64 && f < n {
+                if stp_atomic_load(*((e).lane_dirty[f])) != 0 {
+                    for var i uint64 = f; i < n {
+                        var lane *Stp_Endpoint_Lane = *(((e).lanes)[i])
+                        var state uint64 = stp_atomic_load(*((lane).state))
+                        if (state != 0) {
+                            var live uint64 = (0).(uint64)
+                            if ((lane).slot < (((e).peers).count).(uint64)) {
+                                live = stp_endpoint_send_live(*(((e).peers)[(lane).slot]))
+                            }
+                            var send *Stp_Endpoint_Send = (stp_ring_peek(*((lane).ring))).(*Stp_Endpoint_Send)
+                            if ((state == 2) || (live != (lane).association)) {
+                                if (send != null) {
+                                    if ((e).pending_count < (((e).pending).count).(uint64)) {
+                                        return true
+                                    }
+                                } else if ((state == 1) || ((stp_atomic_load(*(((lane).account).messages)) == 0) && (stp_atomic_load(*(((lane).account).bytes)) == 0))) {
+                                    return true
+                                }
+                            } else if ((send != null) && network_send_fits(e, lane, send)) {
+                                return true
+                            }
+                        }
+                        i += 4096
+                    }
+                }
+                f += 1
+            }
+        }
+        g += 1
+    }
+    return false
+}
+
+// An open lane head is admissible now: the association is connected and the
+// core queue has byte credit and a free source (endpoint_send_step), or the
+// LB-only non-FEC unit bound will drop it (needs a pending slot).
+#local func network_send_fits(e *Stp_Endpoint, lane *Stp_Endpoint_Lane, send *Stp_Endpoint_Send) bool {
+    var c *Stp_Connection = ((((e).peers)[(lane).slot]).connection).(*Stp_Connection)
+    if (((c).association).state != 3) {
+        return false
+    }
+    var q *Stp_Send_Queue = stp_connection_queue(c, (send).queue)
+    if (q == null) {
+        return false
+    }
+    if (((q).fec == 0) && ((send).len > STP_MAX_UNIT_BYTES)) {
+        return ((e).pending_count < (((e).pending).count).(uint64))
+    }
+    if ((send).len > STP_MAX_MESSAGE_BYTES) {
+        return false
+    }
+    var capacity uint64 = stp_send_capacity(q)
+    if (((q).filled != 0) && (((q).filled > capacity) || ((send).len > (capacity - (q).filled)))) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < (q).source_count) {
+        if ((stp_send_at[Stp_Send_Source]((q).sources, i)).state == 0) {
+            return true
+        }
+        i += (1).(uint64)
+    }
+    return false
+}
+
+#local func network_connection_deadline(c *Stp_Connection, output_blocked bool, now uint64) uint64 {
+    var never uint64 = (0xFFFFFFFFFFFFFFFF).(uint64)
+    if (((c).initialized == 0) || (((c).association).state == 4)) {
+        return never
+    }
+    if ((((c).association).state == 1) || (((c).association).state == 2)) {
+        var lifetime uint64 = (30000000000).(uint64)
+        if (((c).association).state == 2) {
+            lifetime = (15000000000).(uint64)
+        }
+        var due uint64 = stp_math_add(((c).association).created_ns, (lifetime + (1).(uint64)))
+        if (output_blocked == false) {
+            due = stp_math_min(due, stp_association_hello_due_ns(*((c).association)))
+        }
+        return due
+    }
+    if (((c).association).state != 3) {
+        return never
+    }
+    var due uint64 = stp_connection_maintenance_deadline(c, now)
+    var activity uint64 = stp_math_max(((c).cc).last_ack_ns, ((c).cc).last_peer_ns)
+    due = stp_math_min(due, stp_math_add(activity, (120000000000).(uint64)))
+    if ((((c).association).crypto).has_previous) {
+        due = stp_math_min(due, stp_math_add((((c).association).crypto).previous_deadline, (1).(uint64)))
+    }
+    if (output_blocked && (c).locally_blocked) {
+        return due
+    }
+    due = stp_math_min(due, (c).ack_timer)
+    if (((c).cc).in_outage != 0) {
+        return stp_math_min(due, ((c).cc).outage_next_probe_ns)
+    }
+    due = stp_math_min(due, stp_connection_cc_deadline(*((c).cc), now))
+    due = stp_math_min(due, stp_connection_cc_parked_send_deadline(*((c).cc), now))
+    due = stp_math_min(due, stp_math_add((c).last_sent_data_ns, (5000000001).(uint64)))
+    due = stp_math_min(due, stp_connection_upward_deadline(c, now))
+    due = stp_math_min(due, (((c).cc).recovery).next_probe)
+    if ((output_blocked == false) && ((((c).local_service_has_data != 0) || ((c).transmit_len != 0)) || (c).active_ack_feedback)) {
+        due = stp_math_min(due, (c).service_deadline)
+    }
+    if ((((c).association).crypto).has_previous) {
+        due = stp_math_min(due, stp_math_add((((c).association).crypto).previous_deadline, (1).(uint64)))
+    }
+    return due
+}
+
+func stp_frame_pump_network_poll_wakeup(pump *Stp_Frame_Pump) uint64 {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var now uint64 = ((pump).io).clock()
+    var due uint64 = stp_frame_handshake_wait_deadline((pump).handshake)
+    if (((((pump).error != 0) || ((e).stopped != 0)) || (stp_atomic_load(*(((e).port).stop)) != 0)) || (stp_atomic_load(*(((e).port).stats_requested)) != 0)) {
+        return now
+    }
+    if ((((pump).network_complete == 0) && ((pump).output_blocked == 0)) || (((pump).peer_started != 0) && ((pump).output_blocked == 0))) {
+        return now
+    }
+    if ((((((e).pending_count != 0) && stp_ring_has_space(((e).port).events)) || network_commands_ready(pump)) || stp_frame_handshake_network_runnable((pump).handshake)) || network_rx_ready(pump)) {
+        return now
+    }
+    // WORK peers are immediately serviceable; IDLE peers have no deadline before
+    // the next slow-lane pass. Survey only the ACTIVE set.
+    if e.pump_head != null { return now }
+    if e.pump_idle_count != 0 { due = stp_math_min(due, pump.full_next) }
+    var p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+    for p != null {
+        if p.active != 0 {
+            var c = (p.connection).(*Stp_Connection)
+            if p.pump_hint != 0 && frame_peer_cpu(e, p, now, true) { return now }
+            // pump_due already holds restart deadlines and the unblocked current
+            // timers as of the peer's last visit (anything since touched it).
+            // Blocked output drops TX deadlines: recompute those live.
+            if pump.output_blocked != 0 {
+                if p.restart != 0 {
+                    due = stp_math_min(due, p.restart_deadline)
+                    if p.active == 3 && c.initialized == 0 { due = stp_math_min(due, p.restart_retry) }
+                }
+                due = stp_math_min(due, network_connection_deadline(c, true, now))
+            } else {
+                due = stp_math_min(due, p.pump_due)
+            }
+        }
+        p = (p.pump_next_active).(*Stp_Endpoint_Peer)
+    }
+    return due
+}
+
+#local func frame_yield(pump *Stp_Frame_Pump, slot uint64, generation uint64, now uint64, reason uint64) void {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    if (((p).active == 1) && ((p).generation == generation)) {
+        stp_connection_local_yield(((p).connection).(*Stp_Connection), now, reason)
+    }
+}
+
+#local func frame_output_unavailable(c *Stp_Connection, now uint64) void {
+    stp_connection_output_unavailable(c, now)
+    stp_connection_sender_maintenance(c, now)
+}
+
+// Per-peer CPU work now: exactly the predicates the old all-peer scans used.
+// network=true: the network-owner survey (a blocked publication is not work);
+// network=false: the legacy wait, where any lifecycle backpressure stays runnable.
+#local func frame_peer_cpu(e *Stp_Endpoint, p *Stp_Endpoint_Peer, now uint64, network bool) bool {
+    var c = (p.connection).(*Stp_Connection)
+    if network {
+        var live bool = c.initialized != 0 && c.association.state == 3
+        return c.close_phase != 0 || (live && (c.service_resume || stp_send_multi_encode_runnable(*c.send) || (c.receive_pending != 0 && (c.message.flags & STP_RX_COMPLETE) == 0) || (stp_receive_work_ready(*c.rx, now) && c.receive_pending == 0 && (c.message.flags & STP_RX_COMPLETE) == 0))) || network_event_ready(e, p, c, now)
+    }
+    if p.active == 6 || p.active == 2 || (p.active == 3 && (c.initialized != 0 || p.restart == 0 || p.restart_retry <= now)) || c.close_phase != 0 || c.receive_pending != 0 || c.service_resume || stp_send_multi_encode_runnable(*c.send) || (c.receive_pending == 0 && (c.message.flags & STP_RX_COMPLETE) == 0 && stp_receive_work_ready(*c.rx, now)) || c.event_kind != 0 || c.connected_event != 0 || c.closed_event != 0 || (c.message.flags & STP_RX_COMPLETE) != 0 {
+        return true
+    }
+    for var qi uint64 = 0; c.initialized != 0 && qi < c.send.count {
+        var q *Stp_Send_Queue = stp_connection_queue(c, qi)
+        // A NORMAL source awaiting its final TX commit is output work, not
+        // runnable release work; failed/stopped releases need no TX commit.
+        for var si uint64 = 0; si < q.source_count {
+            var source *Stp_Send_Source = stp_send_at[Stp_Send_Source](q.sources, si)
+            if source.state == 4 && stp_send_source_release_ready(q, source) { return true }
+            si += 1
+        }
+        qi += 1
+    }
+    return false
+}
+
+// ACTIVE set: intrusive, unordered. A peer is a member while it may have work
+// or a timer before the next slow-lane pass. Removal keeps the sweep cursor valid.
+#local func frame_active_insert(e *Stp_Endpoint, p *Stp_Endpoint_Peer) void {
+    if p.pump_active != 0 { return }
+    p.pump_active = 1
+    p.pump_prev_active = null
+    p.pump_next_active = e.pump_active_head
+    if e.pump_active_head != null { (e.pump_active_head).(*Stp_Endpoint_Peer).pump_prev_active = p.([*]uint8) }
+    e.pump_active_head = p.([*]uint8)
+    e.pump_active_count += 1
+}
+
+#local func frame_active_remove(pump *Stp_Frame_Pump, e *Stp_Endpoint, p *Stp_Endpoint_Peer) void {
+    if p.pump_active == 0 { return }
+    if pump.sweep == p.([*]uint8) { pump.sweep = p.pump_next_active }
+    if p.pump_prev_active != null { (p.pump_prev_active).(*Stp_Endpoint_Peer).pump_next_active = p.pump_next_active } else { e.pump_active_head = p.pump_next_active }
+    if p.pump_next_active != null { (p.pump_next_active).(*Stp_Endpoint_Peer).pump_prev_active = p.pump_prev_active }
+    p.pump_active = 0
+    p.pump_prev_active = null
+    p.pump_next_active = null
+    e.pump_active_count -= 1
+}
+
+#local func frame_idle_set(e *Stp_Endpoint, p *Stp_Endpoint_Peer, idle uint64) void {
+    if p.pump_idle == idle { return }
+    p.pump_idle = idle
+    if idle != 0 { e.pump_idle_count += 1 } else { e.pump_idle_count -= 1 }
+}
+
+// IDLE: nothing queued, in flight, owed or pending, an established and quiet
+// association, nothing exchanged for hold_ns, and no own deadline before the
+// next slow-lane pass (so keepalive, expiry and caps still fire on time).
+#local func frame_peer_idle(pump *Stp_Frame_Pump, p *Stp_Endpoint_Peer, due uint64, now uint64) bool {
+    var c = (p.connection).(*Stp_Connection)
+    if p.active != 1 || p.restart != 0 || p.replacement != 0 || p.network_notice != 0 || p.restart_failure != 0 { return false }
+    if c.initialized == 0 || c.association.state != 3 || c.close_phase != 0 || c.locally_blocked || c.service_resume { return false }
+    if c.receive_pending != 0 || c.event_kind != 0 || c.connected_event != 0 || c.closed_event != 0 || (c.message.flags & STP_RX_COMPLETE) != 0 { return false }
+    if stp_connection_has_data(c) != 0 || c.transmit_len != 0 || c.active_ack_feedback || c.ack_timer != 0xffff_ffff_ffff_ffff { return false }
+    if c.cc.packets_in_flight != 0 || c.cc.tail < c.cc.next_sequence || c.cc.in_outage != 0 { return false }
+    if c.association.crypto.has_previous || stp_send_multi_encode_runnable(*c.send) || !stp_receive_quiet(*c.rx) { return false }
+    for var qi uint64 = 0; qi < c.send.count {
+        var q *Stp_Send_Queue = stp_connection_queue(c, qi)
+        for var si uint64 = 0; si < q.source_count {
+            if stp_send_at[Stp_Send_Source](q.sources, si).state != 0 { return false }
+            si += 1
+        }
+        qi += 1
+    }
+    if stp_math_sub(now, stp_math_max(c.last_sent_data_ns, c.cc.last_peer_ns)) < pump.hold_ns { return false }
+    return due >= pump.full_next
+}
+
+// Whether frame_peer_cpu could become true without the peer being touched
+// (WORK) or its own deadline passing: CPU continuations, and lifecycle,
+// message or source-release publication gated by the application consuming
+// events or returning leases. Only such members are re-surveyed live.
+#local func frame_peer_waits(p *Stp_Endpoint_Peer, c *Stp_Connection) bool {
+    if p.active != 1 || p.network_notice != 0 || p.restart_failure != 0 || c.close_phase != 0 || c.receive_pending != 0 || c.service_resume || stp_send_multi_encode_runnable(*c.send) { return true }
+    if c.event_kind != 0 || c.connected_event != 0 || c.closed_event != 0 || (c.message.flags & STP_RX_COMPLETE) != 0 { return true }
+    for var qi uint64 = 0; c.initialized != 0 && qi < c.send.count {
+        var q *Stp_Send_Queue = stp_connection_queue(c, qi)
+        for var si uint64 = 0; si < q.source_count {
+            if stp_send_at[Stp_Send_Source](q.sources, si).state == 4 { return true }
+            si += 1
+        }
+        qi += 1
+    }
+    return false
+}
+
+// After a visit: the peer's own earliest deadline decides ACTIVE or IDLE.
+#local func frame_classify(pump *Stp_Frame_Pump, e *Stp_Endpoint, p *Stp_Endpoint_Peer, now uint64) void {
+    if p.active == 0 {
+        frame_active_remove(pump, e, p)
+        frame_idle_set(e, p, 0)
+        return
+    }
+    var c = (p.connection).(*Stp_Connection)
+    var due = stp_math_min(pump.visit_wake, network_connection_deadline(c, false, now))
+    if p.restart != 0 {
+        due = stp_math_min(due, p.restart_deadline)
+        if p.active == 3 && c.initialized == 0 { due = stp_math_min(due, p.restart_retry) }
+    }
+    p.pump_due = due
+    p.pump_hint = 0
+    if frame_peer_waits(p, c) { p.pump_hint = 1 }
+    if frame_peer_idle(pump, p, due, now) {
+        frame_active_remove(pump, e, p)
+        frame_idle_set(e, p, 1)
+        return
+    }
+    frame_idle_set(e, p, 0)
+    frame_active_insert(e, p)
+}
+
+// Next peer to visit, slot+1, or 0 when nothing is due this pass. Sources
+// rotate for fairness: WORK FIFO (touched peers), the ACTIVE sweep (own
+// deadline due, or CPU work), and the slow-lane full pass over every slot.
+// Empty slots must not dilute CPU continuations; cap each skip at 32.
+#local func frame_service_peer(e *Stp_Endpoint, slot uint64) uint64 {
+    var skipped uint64 = 0
+    for ((skipped < 32) && (skipped < (((e).peers).count).(uint64)) && ((((e).peers)[slot]).active == 0)) {
+        slot = ((slot + (1).(uint64)) % (((e).peers).count).(uint64))
+        skipped += 1
+    }
+    return slot
+}
+
+#local func frame_pick(pump *Stp_Frame_Pump, e *Stp_Endpoint, now uint64) uint64 {
+    for var tries uint64 = 0; tries < 3 {
+        var lane = pump.turn
+        pump.turn = (pump.turn + 1) % 3
+        tries += 1
+        if lane == 0 {
+            for e.pump_head != null {
+                var p = stp_endpoint_pump_pop(e)
+                if p.active != 0 { return p.pump_slot + 1 }
+                frame_idle_set(e, p, 0)
+            }
+        } else if lane == 1 {
+            for pump.sweep_open != 0 {
+                if pump.sweep == null {
+                    // One more sweep only after a visit made CPU progress.
+                    if pump.sweep_progress == 0 {
+                        pump.sweep_open = 0
+                    } else {
+                        pump.sweep_progress = 0
+                        pump.sweep = e.pump_active_head
+                        if pump.sweep == null { pump.sweep_open = 0 }
+                    }
+                } else {
+                    var p = (pump.sweep).(*Stp_Endpoint_Peer)
+                    pump.sweep = p.pump_next_active
+                    if p.active == 0 {
+                        frame_active_remove(pump, e, p)
+                    } else if p.pump_due <= now || (p.pump_hint != 0 && frame_peer_cpu(e, p, now, pump.network_mode != 0)) {
+                        return p.pump_slot + 1
+                    }
+                }
+            }
+        } else {
+            // The slow lane exists for IDLE peers; without any, nothing waits on it.
+            if pump.full_left == 0 && now >= pump.full_next && e.pump_idle_count != 0 {
+                pump.full_left = e.peers.count.(uint64)
+                pump.full_next = stp_math_add(now, pump.slow_ns)
+                stp_endpoint_send_refresh_all(e)
+            }
+            for pump.full_left != 0 {
+                var slot = pump.full_cursor
+                pump.full_cursor = (slot + 1) % e.peers.count.(uint64)
+                pump.full_left -= 1
+                if e.peers[slot].active != 0 { return slot + 1 }
+                frame_idle_set(e, *e.peers[slot], 0)
+            }
+        }
+    }
+    return 0
+}
+
+// Nothing due: certify idle and keep the exact next deadline, the minimum of
+// the ACTIVE members' own deadlines and the next slow-lane pass.
+#local func frame_certify(pump *Stp_Frame_Pump, e *Stp_Endpoint) void {
+    var due uint64 = 0xffff_ffff_ffff_ffff
+    if e.pump_idle_count != 0 { due = pump.full_next }
+    var p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+    for p != null {
+        var next = (p.pump_next_active).(*Stp_Endpoint_Peer)
+        if p.active == 0 { frame_active_remove(pump, e, p) } else { due = stp_math_min(due, p.pump_due) }
+        p = next
+    }
+    if due < pump.wakeup_ns { pump.wakeup_ns = due }
+    pump.runnable = 0
+    pump.network_complete = 1
+}
+
+// One owner clock read per pass; re-read only after work that takes time: a
+// Noise/RX step, a TX commit, a CPU-progress visit, or every 16 quiet visits.
+// Idle peers are not visited at all between slow-lane passes: their only
+// deadlines are at or after the next pass (frame_peer_idle).
+// pqIK3 responder datagrams (ServerHello and KeyFetchResponse flights) due now,
+// sent from the address the request arrived on, DSCP AF21 like Rust. A blocked
+// ring ends the burst; the paced copies cover the lost datagram.
+#local func frame_pq_send(pump *Stp_Frame_Pump, e *Stp_Endpoint, tx_ring *Stp_Raw_Ring, now uint64) bool {
+    var sent bool = false
+    var out Stp_Pq_Out
+    for var n uint64 = 0; n < 64 {
+        if !stp_pq_server_take((e).pq_server, now, *(out)) {
+            break
+        }
+        sent = true
+        var source [*]uint8 = pump.io.local_ip.data
+        if (pump.io.pin_source != 0) && (stp_load_le(out.local_ip.data, 8) != 0 || stp_load_le(out.local_ip.data + 8, 8) != 0) {
+            source = out.local_ip.data
+        }
+        var bytes = stp_ipv6_udp_build(pump.raw[:], source, out.ip.data, pump.io.local_port, out.port, out.data[0:448], 18, false)
+        if bytes == 0 || stp_raw_ring_push(tx_ring, (*(((pump).raw)[0])).([*]uint8), bytes, ((pump).io).clock()) == false {
+            break
+        }
+        n += 1
+    }
+    return sent
+}
+
+#local func frame_service(pump *Stp_Frame_Pump, tx_ring *Stp_Raw_Ring, until uint64, max_work uint64) void {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var rx *Stp_Rx_Path = ((pump).rx_path).(*Stp_Rx_Path)
+    var _local_1 [1]Stp_Deadline
+    var deadline *Stp_Deadline = ((_local_1).data).(*Stp_Deadline)
+    var now uint64 = ((pump).io).clock()
+    stp_deadline_begin(deadline, until, now)
+    if ((pump).runnable == 0) {
+        (pump).wakeup_ns = (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    if pump.sweep_open == 0 {
+        pump.sweep_open = 1
+        pump.sweep = e.pump_active_head
+        pump.sweep_progress = 0
+    }
+    (e).rate_share.call += (1).(uint64)
+    (e).rate_share.entered_ns = now
+    // Keep the selected peer's retained grant/cursor; an epoch never discards
+    // earned pacing credit. Its local-service gap is assessed when it is serviced.
+    if pump.peer_started != 0 {
+        var selected *Stp_Endpoint_Peer = *(((e).peers)[(pump).cursor])
+        if ((selected).active == 1) {
+            stp_endpoint_ready_mark(e, selected)
+            stp_endpoint_send_mark(e, selected)
+            var c *Stp_Connection = ((selected).connection).(*Stp_Connection)
+            if (tx_ring == null) {
+                frame_output_unavailable(c, now)
+            }
+        } else if selected.active == 0 {
+            pump.peer_started = 0
+        }
+    }
+    stp_endpoint_restart_expire(e, now)
+    var commands uint64 = (0).(uint64)
+    if (stp_frame_handshake_command((pump).handshake, now, ((pump).io).entropy) == false) {
+        var control *Stp_Endpoint_Control = (stp_ring_peek(((e).port).control)).(*Stp_Endpoint_Control)
+        if (((control == null) || ((control).kind != 1)) || (((control).address).magic != STP_MAGIC1_NOISE)) {
+            // Up to 16 commands an epoch: the RX side ingests a batch per epoch
+            // while a pq responder's handshake work can make each epoch take
+            // milliseconds; one send an epoch then starved the reply lanes of
+            // live associations (clients kept sending, lanes filled and refused).
+            (deadline).max_commands = (16).(uint64)
+            commands = stp_endpoint_owner_commands(e, deadline, ((pump).io).clock, ((pump).io).entropy)
+        }
+    } else {
+        commands = (1).(uint64)
+    }
+    if commands != 0 { now = pump.io.clock() }
+    stp_endpoint_restart_expire(e, now)
+    stp_frame_handshake_restart((pump).handshake, now, ((pump).io).entropy)
+    (pump).work += commands
+    if (commands != 0) {
+        (pump).network_visited = (0).(uint64)
+        (pump).network_complete = (0).(uint64)
+    }
+    var _local_2 [1]Stp_Connection_Tx
+    var tx *Stp_Connection_Tx = ((_local_2).data).(*Stp_Connection_Tx)
+    var observed_peer uint64 = (pump).cursor
+    var observed_generation uint64 = (((e).peers)[observed_peer]).generation
+    var used uint64 = commands
+    (pump).runnable = (1).(uint64)
+    defer {
+        e.pump_current = null
+        if ((((pump).output_blocked == 0) && (tx_ring != null)) && ((used >= max_work) || (now >= until))) {
+            var finished uint64 = ((pump).io).clock()
+            var reason uint64 = STP_LOCAL_SERVICE_MAX_WORK
+            if (finished >= until) {
+                reason = STP_LOCAL_SERVICE_DEADLINE
+            }
+            frame_yield(pump, observed_peer, observed_generation, finished, reason)
+        }
+    }
+    var quiet uint64 = 0
+    for (used < max_work) {
+        e.pump_current = null
+        if quiet >= 16 {
+            now = pump.io.clock()
+            quiet = 0
+        }
+        if (now >= until) {
+            return
+        }
+        if ((e).stopped != 0) {
+            return
+        }
+        stp_endpoint_restart_expire(e, now)
+        var progressed bool = false
+        if ((((pump).network_mode == 0) || stp_frame_handshake_network_runnable((pump).handshake)) && stp_frame_handshake_step((pump).handshake)) {
+            progressed = true
+            used += (1).(uint64)
+            (pump).work += (1).(uint64)
+            (pump).network_visited = (0).(uint64)
+            (pump).network_complete = (0).(uint64)
+            now = pump.io.clock()
+            quiet = 0
+            if (used >= max_work) {
+                return
+            }
+            if (now >= until) {
+                return
+            }
+        }
+        stp_endpoint_restart_expire(e, now)
+        if ((((rx).count != 0) || ((rx).exception_count != 0)) && (((pump).network_mode == 0) || network_rx_ready(pump))) {
+            progressed = true
+            // Like Rust: drain up to 16 received packets before visiting peers.
+            // A pending or complete receive stops the drain at that packet.
+            var batch uint64 = (1).(uint64)
+            for ((stp_rx_path_step_output(rx, ((pump).io).entropy, (tx_ring != null)) && (batch < 16)) && ((used + batch) < max_work)) && (((rx).count != 0) || ((rx).exception_count != 0)) {
+                batch += (1).(uint64)
+            }
+            used += batch
+            (pump).work += batch
+            (pump).network_visited = (0).(uint64)
+            (pump).network_complete = (0).(uint64)
+            now = ((pump).io).clock()
+            quiet = 0
+            if ((now >= until) || (used == max_work)) {
+                return
+            }
+        }
+        if ((tx_ring != null) && ((e).pq_server != null) && frame_pq_send(pump, e, tx_ring, now)) {
+            progressed = true
+            used += (1).(uint64)
+            (pump).work += (1).(uint64)
+            now = ((pump).io).clock()
+            quiet = 0
+            if ((now >= until) || (used >= max_work)) {
+                return
+            }
+        }
+        if pump.peer_started == 0 {
+            var pick = frame_pick(pump, e, now)
+            if pick == 0 {
+                if progressed { continue }
+                frame_certify(pump, e)
+                return
+            }
+            pump.cursor = pick - 1
+            pump.visit_wake = 0xffff_ffff_ffff_ffff
+        }
+        if ((pump).peer_started == 0) {
+            // Pool window: a new service pass may start here, after the gate's last taker.
+            // The pump picked this peer from its work lanes; when the pool moves the pass start,
+            // the picked peer goes back on the WORK queue so its pending work is not lost.
+            var picked uint64 = (pump).cursor
+            var slot uint64 = stp_pump_pool_slot(e, picked, now)
+            if slot != picked {
+                slot = frame_service_peer(e, slot)
+                if slot != picked { stp_endpoint_pump_touch(e, *e.peers[picked]) }
+            }
+            (pump).cursor = slot
+        }
+        observed_peer = (pump).cursor
+        var p *Stp_Endpoint_Peer = *(((e).peers)[observed_peer])
+        observed_generation = (p).generation
+        e.pump_current = p.([*]uint8)
+        var visited bool = false
+        if ((p).active != 0) {
+            stp_endpoint_ready_mark(e, p)
+            stp_endpoint_send_mark(e, p)
+            visited = true
+            stp_endpoint_replacement_service(e, observed_peer, now)
+            stp_endpoint_pq_migration_service(e, observed_peer, now, ((pump).io).entropy)
+            var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+            if (tx_ring == null) {
+                frame_output_unavailable(c, now)
+            }
+            if p.active == 6 || p.active == 2 || (p.active == 3 && (c.initialized != 0 || p.restart == 0 || p.restart_retry <= now)) || c.close_phase != 0 || c.receive_pending != 0 || c.service_resume || stp_send_multi_encode_runnable(*c.send) || (c.receive_pending == 0 && (c.message.flags & STP_RX_COMPLETE) == 0 && stp_receive_work_ready(*c.rx, now)) {
+                progressed = true
+            }
+            if ((pump).peer_started == 0) {
+                stp_connection_application_full(c, (stp_ring_has_space(((e).port).events) == false))
+                stp_endpoint_out_total_update(e, now)
+                stp_pump_pool_visit_begin(e, c)
+                var wake uint64 = stp_connection_step(c, now)
+                if ((p).restart != 0) {
+                    wake = stp_math_min(wake, (p).restart_deadline)
+                    if (((p).active == 3) && ((c).initialized == 0)) {
+                        wake = stp_math_min(wake, (p).restart_retry)
+                    }
+                }
+                if (wake < (pump).wakeup_ns) {
+                    (pump).wakeup_ns = wake
+                }
+                pump.visit_wake = wake
+                (pump).peer_now = now
+                (pump).peer_started = (1).(uint64)
+            }
+            if stp_endpoint_peer_event(e, (pump).cursor) {
+                progressed = true
+            }
+            if (((tx_ring != null) && stp_endpoint_replacement_tx(e, (pump).cursor, (pump).peer_now)) && stp_connection_tx(c, (pump).peer_now, tx)) {
+                progressed = true
+                var status sint64 = (1).(sint64)
+                var bytes uint64 = (0).(uint64)
+                if (((tx).len + (48).(uint64)) <= ((pump).io).raw_ceiling) {
+                    var source [*]uint8 = pump.io.local_ip.data
+                    if (pump.io.pin_source != 0) && stp_endpoint_peer_pinned(p) { source = p.local_ip.data }
+                    bytes = stp_ipv6_udp_build_checksum(pump.raw[:], source, p.key.ip.data, pump.io.local_port, p.key.port, tx.data[0:tx.len], tx.dscp, tx.ecn, pump.io.kernel_udp == 0)
+                    if (bytes == 0) {
+                        status = (-(1)).(sint64)
+                    } else {
+                        // One clock read per datagram: its ring stamp is the commit time.
+                        now = ((pump).io).clock()
+                        status = (stp_raw_ring_push(tx_ring, (*(((pump).raw)[0])).([*]uint8), bytes, now)).(sint64)
+                    }
+                }
+                if (bytes == 0) { now = ((pump).io).clock() }
+                quiet = 0
+                stp_connection_tx_commit(c, now, status)
+                used += (1).(uint64)
+                (pump).work += (1).(uint64)
+                if (status < 0) {
+                    (pump).error = status
+                    return
+                }
+                if (status == 0) {
+                    (pump).output_blocked = (1).(uint64)
+                    (pump).wakeup_ns = (now + (500000).(uint64))
+                    stp_connection_local_settle(c)
+                    stp_pump_pool_visit_end(e, observed_peer, observed_generation)
+                    (pump).peer_started = (0).(uint64)
+                    e.pump_current = null
+                    frame_classify(pump, e, p, now)
+                    stp_endpoint_flush(e)
+                    return
+                }
+                if ((used >= max_work) || (now >= until)) {
+                    stp_connection_local_settle(c)
+                    return
+                }
+                if ((tx).kind != 1) {
+                    continue
+                }
+            }
+            stp_connection_local_settle(c)
+        }
+        if stp_pump_pool_visit_end(e, observed_peer, observed_generation) {
+            (pump).wakeup_ns = stp_math_min((pump).wakeup_ns, now)
+        }
+        (pump).peer_started = (0).(uint64)
+        used += (1).(uint64)
+        (pump).work += (1).(uint64)
+        e.pump_current = null
+        if progressed {
+            pump.sweep_progress = 1
+            now = pump.io.clock()
+            quiet = 0
+        } else {
+            quiet += 1
+        }
+        if visited {
+            frame_classify(pump, e, p, now)
+        } else {
+            frame_active_remove(pump, e, p)
+            frame_idle_set(e, p, 0)
+        }
+        stp_endpoint_flush(e)
+    }
+}
+
+// Owner-only tuning of the idle slow lane; zero keeps the current value.
+func stp_frame_pump_set_idle_lane(pump *Stp_Frame_Pump, slow_ns uint64, hold_ns uint64) void {
+    if slow_ns != 0 {
+        pump.slow_ns = slow_ns
+        pump.full_next = 0
+    }
+    if hold_ns != 0 { pump.hold_ns = hold_ns }
+}
+
+func stp_frame_pump_epoch(pump *Stp_Frame_Pump, until uint64, max_work uint64) uint64 {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    if ((((e).stopped != 0) || (max_work == 0)) || (((pump).io).clock() >= until)) {
+        return (0).(uint64)
+    }
+    (pump).output_blocked = (0).(uint64)
+    (pump).network_complete = (0).(uint64)
+    var ring *Stp_Raw_Ring = ((pump).io).acquire_tx(((pump).io).context)
+    (pump).epochs += (1).(uint64)
+    var before uint64 = (pump).work
+    frame_service(pump, ring, until, max_work)
+    if pump.peer_started != 0 {
+        // A visit continues next epoch: its deferred pass observation is read now.
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(pump).cursor])
+        if ((p).active != 0) && ((p).connection != null) { stp_connection_local_settle(((p).connection).(*Stp_Connection)) }
+    }
+    e.pump_current = null
+    stp_endpoint_ready_flush(e)
+    ((pump).io).release_tx(((pump).io).context, ring)
+    return ((pump).work - before)
+}
+
+func stp_frame_pump_network_epoch(pump *Stp_Frame_Pump, until uint64, max_work uint64) uint64 {
+    (pump).network_mode = (1).(uint64)
+    var result uint64 = stp_frame_pump_epoch(pump, until, max_work)
+    (pump).network_mode = (0).(uint64)
+    return result
+}
+
+func stp_frame_pump_close(pump *Stp_Frame_Pump) bool {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    if stp_port_finished((e).port) {
+        return true
+    }
+    if (stp_endpoint_owner_stop(e) == false) {
+        return false
+    }
+    stp_frame_handshake_free((pump).handshake)
+    (pump).handshake = null
+    stp_endpoint_owner_drain(e, ((pump).io).clock, owned_source)
+    var rx *Stp_Rx_Path = ((pump).rx_path).(*Stp_Rx_Path)
+    (rx).count = (0).(uint64)
+    (rx).exception_count = (0).(uint64)
+    rx.backlog_count = 0
+    stp_port_exit((e).port)
+    return true
+}
+
+// Some associations were torn down by the per-peer path check (V7-7): run the pump.
+func stp_frame_pump_peers_failed(pump *Stp_Frame_Pump, now uint64) void {
+    (pump).peer_started = (0).(uint64)
+    (pump).runnable = (1).(uint64)
+    (pump).quiet_peers = (0).(uint64)
+    (pump).network_complete = (0).(uint64)
+    (pump).wakeup_ns = now
+    pump.full_next = 0
+    pump.full_left = 0
+    stp_endpoint_ready_update(((pump).endpoint).(*Stp_Endpoint))
+}
+
+func stp_frame_pump_observe_sources(pump *Stp_Frame_Pump, v4 [*]uint8, v6 [*]uint8) bool {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var now uint64 = ((pump).io).clock()
+    if (stp_endpoint_observe_sources(e, v4, v6, now) == false) {
+        return false
+    }
+    stp_frame_handshake_changed((pump).handshake, now)
+    var rx *Stp_Rx_Path = ((pump).rx_path).(*Stp_Rx_Path)
+    (rx).stale += ((rx).count + (rx).exception_count) + rx.backlog_count
+    (rx).count = (0).(uint64)
+    (rx).exception_count = (0).(uint64)
+    rx.backlog_count = 0
+    (pump).peer_started = (0).(uint64)
+    (pump).runnable = (1).(uint64)
+    (pump).quiet_peers = (0).(uint64)
+    (pump).network_complete = (0).(uint64)
+    (pump).wakeup_ns = now
+    pump.full_next = 0
+    pump.full_left = 0
+    stp_endpoint_ready_update(e)
+    return true
+}

@@ -1,0 +1,34 @@
+// The acknowledged-capacity bucket clock (stp/cc_delay.8; Rust stp.rs test
+// ack_capacity_clock_runs_only_while_data_active): the clock runs only while the
+// sender is data-active, a bucket closes at the first ACK after 1 s of
+// data-active time, and there is no cap before the first close.
+// Build: 8c stp_eight/tests/ack_capacity_test.8 -out build/tests/ack_capacity_test
+#import cc "../stp/cc_delay"
+#import fmt "format"
+
+func main() void {
+    const S = 1000000000
+    var c cc.Stp_Ack_Capacity
+    cc.stp_ack_capacity_init(*c)
+    // The handshake ACK while idle starts the clock; 5 s idle run no bucket time.
+    cc.stp_ack_capacity_acknowledged(*c, S, 3)
+    cc.stp_ack_capacity_data_active(*c, S, false)
+    cc.stp_ack_capacity_acknowledged(*c, 6 * S, 1)
+    assert(cc.stp_ack_capacity_upps(*c) == 0)
+    // 0.9 s data-active: no bucket closed, no cap.
+    cc.stp_ack_capacity_data_active(*c, 10 * S, true)
+    cc.stp_ack_capacity_acknowledged(*c, 10 * S + 900000000, 9000)
+    assert(cc.stp_ack_capacity_upps(*c) == 0)
+    // Idle 20 s: ACKs meanwhile do not close it.
+    cc.stp_ack_capacity_data_active(*c, 10 * S + 900000000, false)
+    cc.stp_ack_capacity_acknowledged(*c, 30 * S, 0)
+    assert(cc.stp_ack_capacity_upps(*c) == 0)
+    // 0.1 s more active time closes it at 1 s: 10004 packets per second.
+    cc.stp_ack_capacity_data_active(*c, 31 * S, true)
+    cc.stp_ack_capacity_acknowledged(*c, 31 * S + 100000000, 1000)
+    assert(cc.stp_ack_capacity_upps(*c) == 10004000000)
+    // A slower bucket does not lower the maximum.
+    cc.stp_ack_capacity_acknowledged(*c, 32 * S + 100000000, 5000)
+    assert(cc.stp_ack_capacity_upps(*c) == 10004000000)
+    fmt.Println("ok ack_capacity_test")
+}

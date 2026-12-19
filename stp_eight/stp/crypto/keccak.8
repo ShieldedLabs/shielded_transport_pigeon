@@ -1,0 +1,160 @@
+using #import _ "wipe"
+// Pure Eight Keccak-f[1600] with SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (FIPS 202).
+// Used by ML-KEM-768 (FIPS 203) and HQC-128 (v5.1.0). No allocation or foreign code;
+// no secret-dependent branch or index. Lanes are little-endian 64-bit words.
+#local var stp_keccak_rc = [24]uint64{
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+}
+const STP_SHA3_256_RATE = 136
+const STP_SHA3_512_RATE = 72
+const STP_SHAKE128_RATE = 168
+const STP_SHAKE256_RATE = 136
+// Sponge state. rate is in bytes; pos is the byte offset inside the current block,
+// for absorbing before stp_keccak_finish and for squeezing after it.
+type Stp_Keccak struct {
+    s [25]uint64
+    pos uint64
+    rate uint64
+    squeezing bool
+}
+#local func stp_rol64(x uint64, n uint64) uint64 { return (x << n) | (x >> (64 - n)) }
+// Keccak-f[1600], 24 rounds, theta/rho/pi/chi/iota unrolled over lanes in registers.
+func stp_keccak_f1600(st [*]uint64) void {
+    var a00 = st[0]; var a01 = st[1]; var a02 = st[2]; var a03 = st[3]; var a04 = st[4]
+    var a05 = st[5]; var a06 = st[6]; var a07 = st[7]; var a08 = st[8]; var a09 = st[9]
+    var a10 = st[10]; var a11 = st[11]; var a12 = st[12]; var a13 = st[13]; var a14 = st[14]
+    var a15 = st[15]; var a16 = st[16]; var a17 = st[17]; var a18 = st[18]; var a19 = st[19]
+    var a20 = st[20]; var a21 = st[21]; var a22 = st[22]; var a23 = st[23]; var a24 = st[24]
+    for var round uint64 = 0; round < 24 {
+        // theta
+        var c0 = a00 ^ a05 ^ a10 ^ a15 ^ a20
+        var c1 = a01 ^ a06 ^ a11 ^ a16 ^ a21
+        var c2 = a02 ^ a07 ^ a12 ^ a17 ^ a22
+        var c3 = a03 ^ a08 ^ a13 ^ a18 ^ a23
+        var c4 = a04 ^ a09 ^ a14 ^ a19 ^ a24
+        var d0 = c4 ^ stp_rol64(c1, 1)
+        var d1 = c0 ^ stp_rol64(c2, 1)
+        var d2 = c1 ^ stp_rol64(c3, 1)
+        var d3 = c2 ^ stp_rol64(c4, 1)
+        var d4 = c3 ^ stp_rol64(c0, 1)
+        // rho and pi: b[y][2x+3y] = rot(a[x][y] ^ d[x], r[x][y]); lane index = x + 5y
+        var b00 = a00 ^ d0
+        var b10 = stp_rol64(a01 ^ d1, 1)
+        var b20 = stp_rol64(a02 ^ d2, 62)
+        var b05 = stp_rol64(a03 ^ d3, 28)
+        var b15 = stp_rol64(a04 ^ d4, 27)
+        var b16 = stp_rol64(a05 ^ d0, 36)
+        var b01 = stp_rol64(a06 ^ d1, 44)
+        var b11 = stp_rol64(a07 ^ d2, 6)
+        var b21 = stp_rol64(a08 ^ d3, 55)
+        var b06 = stp_rol64(a09 ^ d4, 20)
+        var b07 = stp_rol64(a10 ^ d0, 3)
+        var b17 = stp_rol64(a11 ^ d1, 10)
+        var b02 = stp_rol64(a12 ^ d2, 43)
+        var b12 = stp_rol64(a13 ^ d3, 25)
+        var b22 = stp_rol64(a14 ^ d4, 39)
+        var b23 = stp_rol64(a15 ^ d0, 41)
+        var b08 = stp_rol64(a16 ^ d1, 45)
+        var b18 = stp_rol64(a17 ^ d2, 15)
+        var b03 = stp_rol64(a18 ^ d3, 21)
+        var b13 = stp_rol64(a19 ^ d4, 8)
+        var b14 = stp_rol64(a20 ^ d0, 18)
+        var b24 = stp_rol64(a21 ^ d1, 2)
+        var b09 = stp_rol64(a22 ^ d2, 61)
+        var b19 = stp_rol64(a23 ^ d3, 56)
+        var b04 = stp_rol64(a24 ^ d4, 14)
+        // chi and iota
+        a00 = b00 ^ (~b01 & b02); a01 = b01 ^ (~b02 & b03); a02 = b02 ^ (~b03 & b04)
+        a03 = b03 ^ (~b04 & b00); a04 = b04 ^ (~b00 & b01)
+        a05 = b05 ^ (~b06 & b07); a06 = b06 ^ (~b07 & b08); a07 = b07 ^ (~b08 & b09)
+        a08 = b08 ^ (~b09 & b05); a09 = b09 ^ (~b05 & b06)
+        a10 = b10 ^ (~b11 & b12); a11 = b11 ^ (~b12 & b13); a12 = b12 ^ (~b13 & b14)
+        a13 = b13 ^ (~b14 & b10); a14 = b14 ^ (~b10 & b11)
+        a15 = b15 ^ (~b16 & b17); a16 = b16 ^ (~b17 & b18); a17 = b17 ^ (~b18 & b19)
+        a18 = b18 ^ (~b19 & b15); a19 = b19 ^ (~b15 & b16)
+        a20 = b20 ^ (~b21 & b22); a21 = b21 ^ (~b22 & b23); a22 = b22 ^ (~b23 & b24)
+        a23 = b23 ^ (~b24 & b20); a24 = b24 ^ (~b20 & b21)
+        a00 ^= stp_keccak_rc[round]
+        round += 1
+    }
+    st[0] = a00; st[1] = a01; st[2] = a02; st[3] = a03; st[4] = a04
+    st[5] = a05; st[6] = a06; st[7] = a07; st[8] = a08; st[9] = a09
+    st[10] = a10; st[11] = a11; st[12] = a12; st[13] = a13; st[14] = a14
+    st[15] = a15; st[16] = a16; st[17] = a17; st[18] = a18; st[19] = a19
+    st[20] = a20; st[21] = a21; st[22] = a22; st[23] = a23; st[24] = a24
+}
+func stp_keccak_init(k *Stp_Keccak, rate uint64) void {
+    assert(rate > 0 && rate < 200 && rate % 8 == 0)
+    for var i uint64 = 0; i < 25 { k.s[i] = 0; i += 1 }
+    k.pos = 0; k.rate = rate; k.squeezing = false
+}
+// data may be null iff len = 0.
+func stp_keccak_absorb(k *Stp_Keccak, data [*]uint8, len uint64) void {
+    assert(!k.squeezing)
+    var i uint64 = 0
+    // Whole aligned lanes when possible.
+    for i < len {
+        if (k.pos & 7) == 0 && len - i >= 8 && k.rate - k.pos >= 8 {
+            var w uint64 = 0
+            for var j uint64 = 0; j < 8 { w |= data[i + j].(uint64) << (8 * j); j += 1 }
+            k.s[k.pos >> 3] ^= w
+            k.pos += 8; i += 8
+        } else {
+            k.s[k.pos >> 3] ^= data[i].(uint64) << (8 * (k.pos & 7))
+            k.pos += 1; i += 1
+        }
+        if k.pos == k.rate { stp_keccak_f1600(k.s.data); k.pos = 0 }
+    }
+}
+// Domain/padding byte: 0x06 for SHA3, 0x1f for SHAKE (pad10*1 included).
+func stp_keccak_finish(k *Stp_Keccak, domain uint8) void {
+    assert(!k.squeezing)
+    k.s[k.pos >> 3] ^= domain.(uint64) << (8 * (k.pos & 7))
+    k.s[(k.rate - 1) >> 3] ^= 0x80.(uint64) << (8 * ((k.rate - 1) & 7))
+    stp_keccak_f1600(k.s.data)
+    k.pos = 0; k.squeezing = true
+}
+func stp_keccak_squeeze(k *Stp_Keccak, out [*]uint8, len uint64) void {
+    assert(k.squeezing)
+    var i uint64 = 0
+    for i < len {
+        if k.pos == k.rate { stp_keccak_f1600(k.s.data); k.pos = 0 }
+        if (k.pos & 7) == 0 && len - i >= 8 && k.rate - k.pos >= 8 {
+            var w = k.s[k.pos >> 3]
+            for var j uint64 = 0; j < 8 { out[i + j] = ((w >> (8 * j)) & 255).(uint8); j += 1 }
+            k.pos += 8; i += 8
+        } else {
+            out[i] = ((k.s[k.pos >> 3] >> (8 * (k.pos & 7))) & 255).(uint8)
+            k.pos += 1; i += 1
+        }
+    }
+}
+func stp_keccak_wipe(k *Stp_Keccak) void { stp_crypto_zero[Stp_Keccak](k) }
+func stp_shake128_init(k *Stp_Keccak) void { stp_keccak_init(k, STP_SHAKE128_RATE) }
+func stp_shake256_init(k *Stp_Keccak) void { stp_keccak_init(k, STP_SHAKE256_RATE) }
+func stp_shake_finish(k *Stp_Keccak) void { stp_keccak_finish(k, 0x1f) }
+func stp_sha3_256_init(k *Stp_Keccak) void { stp_keccak_init(k, STP_SHA3_256_RATE) }
+func stp_sha3_512_init(k *Stp_Keccak) void { stp_keccak_init(k, STP_SHA3_512_RATE) }
+// Finish a SHA3 hash and write its outlen-byte digest (32 or 64).
+func stp_sha3_final(k *Stp_Keccak, out [*]uint8, outlen uint64) void {
+    stp_keccak_finish(k, 0x06); stp_keccak_squeeze(k, out, outlen); stp_keccak_wipe(k)
+}
+func stp_sha3_256(data [*]uint8, len uint64, out [*]uint8) void {
+    var k Stp_Keccak; stp_sha3_256_init(*k); stp_keccak_absorb(*k, data, len); stp_sha3_final(*k, out, 32)
+}
+func stp_sha3_512(data [*]uint8, len uint64, out [*]uint8) void {
+    var k Stp_Keccak; stp_sha3_512_init(*k); stp_keccak_absorb(*k, data, len); stp_sha3_final(*k, out, 64)
+}
+func stp_shake128(data [*]uint8, len uint64, out [*]uint8, outlen uint64) void {
+    var k Stp_Keccak; stp_shake128_init(*k); stp_keccak_absorb(*k, data, len)
+    stp_shake_finish(*k); stp_keccak_squeeze(*k, out, outlen); stp_keccak_wipe(*k)
+}
+func stp_shake256(data [*]uint8, len uint64, out [*]uint8, outlen uint64) void {
+    var k Stp_Keccak; stp_shake256_init(*k); stp_keccak_absorb(*k, data, len)
+    stp_shake_finish(*k); stp_keccak_squeeze(*k, out, outlen); stp_keccak_wipe(*k)
+}

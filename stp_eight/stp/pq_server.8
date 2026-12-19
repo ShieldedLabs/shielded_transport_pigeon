@@ -1,0 +1,750 @@
+// pqIK3 responder state of one endpoint (PROTOCOL.md 3.1-3.4, Rust pq_wire.rs
+// Responder and KeyFetchServer): ClientHello reassembly keyed by (source ip,
+// port, hs_id) holding the saved ServerHello flight, and the KeyFetch responder
+// with its token buckets. The handshake decisions (identities, digest replay,
+// peers) stay in endpoint_input.8; this file only stores, paces and limits.
+// Everything runs on the endpoint owner thread.
+//
+// Memory: one reservation per endpoint, made when the first pq hello or
+// KeyFetch arrives for a listening pq identity. Entry headers and 448-byte
+// blocks (ClientHello slices, ServerHello datagrams, KeyFetch datagrams, the
+// initiator blob kept for the key cache) are backed on demand and dropped when
+// every entry is gone. The byte budget follows Rust: 64 MiB counting 256 bytes
+// per entry plus stored slices (434) or the saved ServerHello flight (11648).
+using #import _ "wire"
+using #import _ "pq3"
+using #import _ "pq_wire"
+using #import _ "platform/system"
+
+// A saved ServerHello the budget evicts while its association is unconfirmed is
+// retained outside the budget (Rust keeps it in the connection, not in pq_wire),
+// so a repeated ClientHello is still answered. Bound: the handshake work rate
+// times the reply lifetime.
+const STP_PQ_SRV_RETAINED = 3840          // 256/s * 15 s
+const STP_PQ_SRV_ENTRIES = 265984         // 64 MiB / 256-byte entry overhead, plus retained
+const STP_PQ_SRV_HASH = 262144
+const STP_PQ_SRV_BLOCKS = 359936          // budget/448 plus blob and KeyFetch blocks, plus 34 per retained
+const STP_PQ_SRV_BLOB_BLOCKS = 8          // 3457-byte initiator blob
+const STP_PQ_SRV_REPLY_BYTES = 11648      // 26 * 448, Rust SERVER_HELLO_FLIGHT_BYTES
+// A saved ServerHello flight stays as long as Eight keeps the unconfirmed
+// responder association (association.8 state 2 lifetime), so a ClientHello
+// repeated late is still answered from it (Rust keeps it in the connection).
+const STP_PQ_SRV_REPLY_LIFETIME_NS = 15000000000
+const STP_PQ_KF_IPS = 65536
+const STP_PQ_KF_IP_HASH = 65536
+const STP_PQ_KF_FLIGHTS = 4096
+const STP_PQ_KF_IP_RATE = 65536           // bytes/s, burst the same
+const STP_PQ_KF_GLOBAL_RATE = 4194304     // bytes/s, burst the same
+const STP_PQ_KF_COST_BYTES = 10752       // 3 copies * 8 * 448
+const STP_PQ_HANDSHAKES_PER_SECOND = 256
+const STP_PQ_CH_ALL = 0x3fffffff
+
+// ClientHello event codes.
+const STP_PQ_CH_IGNORED = 0
+const STP_PQ_CH_STORED = 1
+const STP_PQ_CH_DUPLICATE = 2
+const STP_PQ_CH_ANSWERED = 3
+const STP_PQ_CH_COMPLETE = 4
+
+type Stp_Pq_Pool struct {
+    base [*]uint8
+    size uint64
+    cap uint64
+    hw uint64
+    backed uint64
+    free uint64
+    count uint64
+}
+
+type Stp_Pq_Entry struct {
+    stage uint64              // 0 free, 1 collecting, 2 processing, 3 replying, 4 closed, 5 retained
+    expiry uint64
+    cost uint64
+    list uint64               // 1 short (5 s) order list, 2 reply order list, 3 retained
+    prev uint64
+    next uint64
+    hnext uint64
+    rprev uint64
+    rnext uint64
+    mask uint64
+    fresh uint64
+    port uint64
+    ip [16]uint8
+    hs_id [8]uint8
+    local_ip [16]uint8
+    digest [32]uint8
+    peer_id [32]uint8
+    pacer Stp_Pq_Pacer
+    nblocks uint64
+    blocks [34]uint32
+}
+
+type Stp_Pq_Bucket struct {
+    scaled uint64
+    last uint64
+}
+
+type Stp_Pq_Ip struct {
+    next uint64               // free-list link or hash chain
+    used uint64
+    ip [16]uint8
+    bucket Stp_Pq_Bucket
+}
+
+type Stp_Pq_Kf_Flight struct {
+    port uint64
+    ip [16]uint8
+    local_ip [16]uint8
+    pacer Stp_Pq_Pacer
+    blocks [8]uint32
+}
+
+// One datagram due now: 448 bytes at data, to (ip, port), from local_ip.
+type Stp_Pq_Out struct {
+    ip [16]uint8
+    local_ip [16]uint8
+    port uint64
+    data [*]uint8
+}
+
+type Stp_Pq_Server struct {
+    region [*]uint8
+    region_size uint64
+    key0 uint64
+    key1 uint64
+    entries Stp_Pq_Pool
+    blocks Stp_Pq_Pool
+    hash [*]uint64            // STP_PQ_SRV_HASH heads (entry index + 1)
+    bytes uint64              // Rust-accounted reassembly bytes
+    short_head uint64
+    short_tail uint64
+    reply_head uint64
+    reply_tail uint64
+    retained_head uint64      // stage 5, not in the hash nor the budget, expiry order
+    retained_tail uint64
+    retained uint64
+    active uint64             // replying entries: doubly linked through rprev/rnext
+    work_start uint64
+    work_used uint64
+    ips Stp_Pq_Pool
+    ip_hash [*]uint64
+    ip_count uint64
+    global Stp_Pq_Bucket
+    flight_count uint64
+    key_fetches uint64        // KeyFetch flights started (statistics)
+    // ClientHello statistics: 0 complete, 1 replay answered, 2 replay dropped,
+    // 3 refused (events full, gate, work budget), 4 msg1 unreadable, 5 no
+    // common application, 6 peer table refused, 7 answered
+    stats [8]uint64
+    flights [4096]Stp_Pq_Kf_Flight
+}
+
+#local func round_page(n uint64) uint64 { return (n + 4095) & ~(4095).(uint64) }
+
+#local func pool_init(p *Stp_Pq_Pool, base [*]uint8, size uint64, cap uint64) void {
+    p.base = base; p.size = size; p.cap = cap; p.hw = 0; p.backed = 0; p.free = 0; p.count = 0
+}
+
+#local func pool_at(p *Stp_Pq_Pool, i uint64) [*]uint8 { return p.base + (i - 1) * p.size }
+
+// index + 1, or 0 when the pool is exhausted or the OS refuses memory.
+#local func pool_alloc(p *Stp_Pq_Pool) uint64 {
+    if p.free != 0 {
+        var i = p.free
+        p.free = stp_load_le(pool_at(p, i), 8)
+        p.count += 1
+        return i
+    }
+    if p.hw >= p.cap { return 0 }
+    var need = (p.hw + 1) * p.size
+    if need > p.backed {
+        var limit = round_page(p.cap * p.size)
+        var grow uint64 = 1048576
+        if p.backed + grow > limit { grow = limit - p.backed }
+        if !stp_os_back(p.base + p.backed, grow) { return 0 }
+        p.backed += grow
+    }
+    p.hw += 1
+    p.count += 1
+    return p.hw
+}
+
+#local func pool_free(p *Stp_Pq_Pool, i uint64) void {
+    stp_store_le(pool_at(p, i), 8, p.free)
+    p.free = i
+    p.count -= 1
+    if p.count == 0 {
+        stp_os_drop(p.base, p.backed)
+        p.backed = 0; p.hw = 0; p.free = 0
+    }
+}
+
+#local func pool_room(p *Stp_Pq_Pool) uint64 { return p.cap - p.count }
+
+func stp_pq_server_create(key0 uint64, key1 uint64) *Stp_Pq_Server {
+    var head = round_page(sizeof(Stp_Pq_Server).(uint64))
+    var hash_bytes = round_page(STP_PQ_SRV_HASH * 8)
+    var ip_hash_bytes = round_page(STP_PQ_KF_IP_HASH * 8)
+    var entry_bytes = round_page(STP_PQ_SRV_ENTRIES * sizeof(Stp_Pq_Entry).(uint64))
+    var block_bytes = round_page(STP_PQ_SRV_BLOCKS * STP_PQ_DATAGRAM)
+    var ip_bytes = round_page(STP_PQ_KF_IPS * sizeof(Stp_Pq_Ip).(uint64))
+    var total = head + hash_bytes + ip_hash_bytes + entry_bytes + block_bytes + ip_bytes
+    var r = stp_os_reserve(total)
+    if r == null { return null }
+    if !stp_os_back(r, head + hash_bytes + ip_hash_bytes) {
+        stp_os_release(r, total)
+        return null
+    }
+    var s = r.(*Stp_Pq_Server)
+    s.region = r
+    s.region_size = total
+    s.key0 = key0
+    s.key1 = key1 | 1
+    s.hash = (r + head).([*]uint64)
+    s.ip_hash = (r + head + hash_bytes).([*]uint64)
+    var at = head + hash_bytes + ip_hash_bytes
+    pool_init(*(s.entries), r + at, sizeof(Stp_Pq_Entry).(uint64), STP_PQ_SRV_ENTRIES)
+    at += entry_bytes
+    pool_init(*(s.blocks), r + at, STP_PQ_DATAGRAM, STP_PQ_SRV_BLOCKS)
+    at += block_bytes
+    pool_init(*(s.ips), r + at, sizeof(Stp_Pq_Ip).(uint64), STP_PQ_KF_IPS)
+    s.global.scaled = STP_PQ_KF_GLOBAL_RATE * STP_PQ_SEC
+    s.global.last = 0
+    return s
+}
+
+func stp_pq_server_destroy(s *Stp_Pq_Server) void {
+    if s == null { return }
+    stp_os_release(s.region, s.region_size)
+}
+
+#local func entry(s *Stp_Pq_Server, i uint64) *Stp_Pq_Entry { return pool_at(*(s.entries), i).(*Stp_Pq_Entry) }
+#local func block(s *Stp_Pq_Server, b uint32) [*]uint8 { return pool_at(*(s.blocks), b.(uint64)) }
+
+#local func mix(h uint64, v uint64) uint64 {
+    var x = (h ^ v) * 0x9e3779b97f4a7c15
+    return x ^ (x >> 29)
+}
+
+#local func key_hash(s *Stp_Pq_Server, ip [*]uint8, port uint64, hs_id [*]uint8) uint64 {
+    var h = s.key0
+    h = mix(h, stp_load_le(ip, 8))
+    h = mix(h, stp_load_le(ip + 8, 8))
+    h = mix(h, port)
+    h = mix(h, stp_load_le(hs_id, 8))
+    return (mix(h, s.key1) >> 7) & (STP_PQ_SRV_HASH - 1)
+}
+
+#local func lookup(s *Stp_Pq_Server, ip [*]uint8, port uint64, hs_id [*]uint8) uint64 {
+    var i = s.hash[key_hash(s, ip, port, hs_id)]
+    for i != 0 {
+        var e = entry(s, i)
+        if e.port == port && stp_equal(e.ip.data, ip, 16) && stp_equal(e.hs_id.data, hs_id, 8) { return i }
+        i = e.hnext
+    }
+    return 0
+}
+
+#local func free_blocks(s *Stp_Pq_Server, e *Stp_Pq_Entry) void {
+    for var k uint64 = 0; k < 34 {
+        if e.blocks[k] != 0 { pool_free(*(s.blocks), e.blocks[k].(uint64)); e.blocks[k] = 0 }
+        k += 1
+    }
+    e.nblocks = 0
+}
+
+#local func order_unlink(s *Stp_Pq_Server, i uint64) void {
+    var e = entry(s, i)
+    if e.list == 0 { return }
+    if e.prev != 0 { entry(s, e.prev).next = e.next }
+    else if e.list == 1 { s.short_head = e.next }
+    else if e.list == 3 { s.retained_head = e.next }
+    else { s.reply_head = e.next }
+    if e.next != 0 { entry(s, e.next).prev = e.prev }
+    else if e.list == 1 { s.short_tail = e.prev }
+    else if e.list == 3 { s.retained_tail = e.prev }
+    else { s.reply_tail = e.prev }
+    e.prev = 0; e.next = 0; e.list = 0
+}
+
+// Sets the expiry and appends to that lifetime's list, which stays ordered.
+#local func order_set(s *Stp_Pq_Server, i uint64, list uint64, now uint64) void {
+    order_unlink(s, i)
+    var e = entry(s, i)
+    e.list = list
+    if list == 1 { e.expiry = now + STP_PQ_REASSEMBLY_LIFETIME_NS }
+    else { e.expiry = now + STP_PQ_SRV_REPLY_LIFETIME_NS }
+    if list == 1 {
+        e.prev = s.short_tail
+        if s.short_tail != 0 { entry(s, s.short_tail).next = i } else { s.short_head = i }
+        s.short_tail = i
+    } else {
+        e.prev = s.reply_tail
+        if s.reply_tail != 0 { entry(s, s.reply_tail).next = i } else { s.reply_head = i }
+        s.reply_tail = i
+    }
+}
+
+#local func active_unlink(s *Stp_Pq_Server, i uint64) void {
+    var e = entry(s, i)
+    if e.rprev == 0 && s.active != i { return }
+    if e.rprev != 0 { entry(s, e.rprev).rnext = e.rnext } else { s.active = e.rnext }
+    if e.rnext != 0 { entry(s, e.rnext).rprev = e.rprev }
+    e.rprev = 0; e.rnext = 0
+}
+
+#local func active_link(s *Stp_Pq_Server, i uint64) void {
+    active_unlink(s, i)
+    var e = entry(s, i)
+    e.rnext = s.active
+    if s.active != 0 { entry(s, s.active).rprev = i }
+    s.active = i
+}
+
+#local func remove(s *Stp_Pq_Server, i uint64) void {
+    var e = entry(s, i)
+    var h = key_hash(s, e.ip.data, e.port, e.hs_id.data)
+    if s.hash[h] == i { s.hash[h] = e.hnext }
+    else {
+        var j = s.hash[h]
+        for j != 0 {
+            var f = entry(s, j)
+            if f.hnext == i { f.hnext = e.hnext; break }
+            j = f.hnext
+        }
+    }
+    order_unlink(s, i)
+    active_unlink(s, i)
+    free_blocks(s, e)
+    s.bytes -= e.cost
+    if e.stage == 5 { s.retained -= 1 }
+    e.stage = 0
+    pool_free(*(s.entries), i)
+}
+
+#local func expire(s *Stp_Pq_Server, now uint64) void {
+    for s.short_head != 0 && entry(s, s.short_head).expiry <= now { remove(s, s.short_head) }
+    for s.reply_head != 0 && entry(s, s.reply_head).expiry <= now { remove(s, s.reply_head) }
+    for s.retained_head != 0 && entry(s, s.retained_head).expiry <= now { remove(s, s.retained_head) }
+}
+
+// A replying entry leaves the budget but keeps its flight and blob (stage 5):
+// no pacing, no (ip, port, hs_id) key; found by digest until its expiry or the
+// confirmation. False when the retained store is full.
+#local func retain(s *Stp_Pq_Server, i uint64) bool {
+    var e = entry(s, i)
+    if e.stage != 3 || s.retained >= STP_PQ_SRV_RETAINED { return false }
+    var h = key_hash(s, e.ip.data, e.port, e.hs_id.data)
+    if s.hash[h] == i { s.hash[h] = e.hnext }
+    else {
+        var j = s.hash[h]
+        for j != 0 {
+            var f = entry(s, j)
+            if f.hnext == i { f.hnext = e.hnext; break }
+            j = f.hnext
+        }
+    }
+    e.hnext = 0
+    order_unlink(s, i)
+    active_unlink(s, i)
+    s.bytes -= e.cost
+    e.cost = 0
+    e.stage = 5
+    e.list = 3
+    e.prev = s.retained_tail
+    if s.retained_tail != 0 { entry(s, s.retained_tail).next = i } else { s.retained_head = i }
+    s.retained_tail = i
+    s.retained += 1
+    return true
+}
+
+// Evicts earliest-expiring entries (never `protect`) until `bytes` more fit the
+// budget and `nblocks` blocks are free.
+#local func make_room(s *Stp_Pq_Server, bytes uint64, nblocks uint64, protect uint64) bool {
+    for s.bytes + bytes > STP_PQ_REASSEMBLY_LIMIT_BYTES || pool_room(*(s.blocks)) < nblocks {
+        var a = s.short_head
+        if a == protect && a != 0 { a = entry(s, a).next }
+        var b = s.reply_head
+        if b == protect && b != 0 { b = entry(s, b).next }
+        var v = a
+        if v == 0 || (b != 0 && entry(s, b).expiry < entry(s, v).expiry) { v = b }
+        if v == 0 { return false }
+        if !retain(s, v) { remove(s, v) }
+    }
+    return true
+}
+
+#local func take_blocks(s *Stp_Pq_Server, e *Stp_Pq_Entry, first uint64, n uint64) bool {
+    for var k uint64 = 0; k < n {
+        var b = pool_alloc(*(s.blocks))
+        if b == 0 { return false }
+        e.blocks[first + k] = b.(uint32)
+        k += 1
+    }
+    return true
+}
+
+// One ClientHello fragment from (ip, port) received at local_ip. On
+// STP_PQ_CH_COMPLETE *out_entry names the entry (now processing) and body holds
+// the 13020-byte padded reassembly.
+func stp_pq_server_client_hello(s *Stp_Pq_Server, now uint64, ip [*]uint8, port uint64, local_ip [*]uint8, d [*]uint8, len uint64, body [*]uint8, out_entry *uint64) uint64 {
+    expire(s, now)
+    var idx = stp_pq_decode_ch_fragment(d, len)
+    if idx == 255 { return STP_PQ_CH_IGNORED }
+    var hs_id = d + 6
+    var bit = (1).(uint64) << idx
+    var i = lookup(s, ip, port, hs_id)
+    if i == 0 {
+        if !make_room(s, STP_PQ_REASSEMBLY_ENTRY_OVERHEAD + STP_PQ_HELLO_SLICE, 1, 0) { return STP_PQ_CH_IGNORED }
+        i = pool_alloc(*(s.entries))
+        if i == 0 { return STP_PQ_CH_IGNORED }
+        var e = entry(s, i)
+        stp_fill(e.([*]uint8), sizeof(Stp_Pq_Entry).(uint64), 0)
+        e.stage = 1
+        e.port = port
+        stp_copy(e.ip.data, ip, 16)
+        stp_copy(e.hs_id.data, hs_id, 8)
+        stp_copy(e.local_ip.data, local_ip, 16)
+        e.cost = STP_PQ_REASSEMBLY_ENTRY_OVERHEAD
+        s.bytes += e.cost
+        var h = key_hash(s, ip, port, hs_id)
+        e.hnext = s.hash[h]
+        s.hash[h] = i
+        order_set(s, i, 1, now)
+    }
+    var e = entry(s, i)
+    stp_copy(e.local_ip.data, local_ip, 16)
+    if e.stage == 4 { return STP_PQ_CH_IGNORED }
+    if e.stage == 2 { return STP_PQ_CH_DUPLICATE }
+    if e.stage == 3 {
+        e.fresh |= bit
+        if stp_pq_pacer_done(*(e.pacer)) && e.fresh == STP_PQ_CH_ALL {
+            stp_pq_pacer_start(*(e.pacer), STP_PQ_SH_FRAGMENTS, now)
+            e.fresh = 0
+            active_link(s, i)
+        }
+        return STP_PQ_CH_ANSWERED
+    }
+    if (e.mask & bit) != 0 { return STP_PQ_CH_DUPLICATE }
+    if !make_room(s, STP_PQ_HELLO_SLICE, 1, i) { return STP_PQ_CH_IGNORED }
+    if !take_blocks(s, e, idx, 1) { return STP_PQ_CH_IGNORED }
+    stp_copy(block(s, e.blocks[idx]), d + STP_PQ_HELLO_HEADER, STP_PQ_HELLO_SLICE)
+    e.mask |= bit
+    e.cost += STP_PQ_HELLO_SLICE
+    s.bytes += STP_PQ_HELLO_SLICE
+    if e.mask != STP_PQ_CH_ALL { return STP_PQ_CH_STORED }
+    for var k uint64 = 0; k < STP_PQ_CH_FRAGMENTS {
+        stp_copy(body + k * STP_PQ_HELLO_SLICE, block(s, e.blocks[k]), STP_PQ_HELLO_SLICE)
+        k += 1
+    }
+    free_blocks(s, e)
+    s.bytes -= e.cost - STP_PQ_REASSEMBLY_ENTRY_OVERHEAD
+    e.cost = STP_PQ_REASSEMBLY_ENTRY_OVERHEAD
+    e.stage = 2
+    order_set(s, i, 1, now)
+    out_entry.* = i
+    return STP_PQ_CH_COMPLETE
+}
+
+func stp_pq_server_hs_id(s *Stp_Pq_Server, i uint64) [*]uint8 { return entry(s, i).hs_id.data }
+
+// Answers a processing entry with its ServerHello flight (26 * 448 bytes);
+// keeps digest, initiator id and blob for replay checks and the key cache.
+func stp_pq_server_start_reply(s *Stp_Pq_Server, i uint64, flight [*]uint8, digest [*]uint8, peer_id [*]uint8, blob [*]uint8, now uint64) bool {
+    var e = entry(s, i)
+    if e.stage != 2 { return false }
+    if !make_room(s, STP_PQ_SRV_REPLY_BYTES, STP_PQ_SH_FRAGMENTS + STP_PQ_SRV_BLOB_BLOCKS, i) { return false }
+    if !take_blocks(s, e, 0, STP_PQ_SH_FRAGMENTS + STP_PQ_SRV_BLOB_BLOCKS) {
+        free_blocks(s, e)
+        return false
+    }
+    for var k uint64 = 0; k < STP_PQ_SH_FRAGMENTS {
+        stp_copy(block(s, e.blocks[k]), flight + k * STP_PQ_DATAGRAM, STP_PQ_DATAGRAM)
+        k += 1
+    }
+    for var k uint64 = 0; k < STP_PQ_SRV_BLOB_BLOCKS {
+        var n = STP_PQ3_BLOB_LEN - k * STP_PQ_DATAGRAM
+        if n > STP_PQ_DATAGRAM { n = STP_PQ_DATAGRAM }
+        stp_copy(block(s, e.blocks[STP_PQ_SH_FRAGMENTS + k]), blob + k * STP_PQ_DATAGRAM, n)
+        k += 1
+    }
+    stp_copy(e.digest.data, digest, 32)
+    stp_copy(e.peer_id.data, peer_id, 32)
+    e.cost = STP_PQ_REASSEMBLY_ENTRY_OVERHEAD + STP_PQ_SRV_REPLY_BYTES
+    s.bytes += STP_PQ_SRV_REPLY_BYTES
+    e.stage = 3
+    e.fresh = 0
+    stp_pq_pacer_start(*(e.pacer), STP_PQ_SH_FRAGMENTS, now)
+    order_set(s, i, 2, now)
+    active_link(s, i)
+    return true
+}
+
+// A replying entry whose ClientHello body digest matches, or 0.
+func stp_pq_server_find_reply(s *Stp_Pq_Server, digest [*]uint8) uint64 {
+    var i = s.reply_head
+    for i != 0 {
+        var e = entry(s, i)
+        if e.stage == 3 && stp_equal(e.digest.data, digest, 32) { return i }
+        i = e.next
+    }
+    i = s.retained_head
+    for i != 0 {
+        var e = entry(s, i)
+        if stp_equal(e.digest.data, digest, 32) { return i }
+        i = e.next
+    }
+    return 0
+}
+
+// Starts a processing entry with a copy of another entry's saved flight (the
+// same ClientHello arrived under a new (ip, port, hs_id)).
+func stp_pq_server_copy_reply(s *Stp_Pq_Server, from uint64, to uint64, now uint64) bool {
+    var f = entry(s, from)
+    if (f.stage != 3 && f.stage != 5) || from == to { return false }
+    var flight [11648]uint8
+    var blob [3584]uint8
+    for var k uint64 = 0; k < STP_PQ_SH_FRAGMENTS {
+        stp_copy(flight.data + k * STP_PQ_DATAGRAM, block(s, f.blocks[k]), STP_PQ_DATAGRAM)
+        k += 1
+    }
+    for var k uint64 = 0; k < STP_PQ_SRV_BLOB_BLOCKS {
+        stp_copy(blob.data + k * STP_PQ_DATAGRAM, block(s, f.blocks[STP_PQ_SH_FRAGMENTS + k]), STP_PQ_DATAGRAM)
+        k += 1
+    }
+    var digest [32]uint8
+    var peer [32]uint8
+    stp_copy(digest.data, f.digest.data, 32)
+    stp_copy(peer.data, f.peer_id.data, 32)
+    // the flight's hs_id is the old one: ServerHello fragments carry the
+    // initiator's hs_id, so rewrite it for the new key
+    var t = entry(s, to)
+    for var k uint64 = 0; k < STP_PQ_SH_FRAGMENTS {
+        stp_copy(flight.data + k * STP_PQ_DATAGRAM + 6, t.hs_id.data, 8)
+        k += 1
+    }
+    return stp_pq_server_start_reply(s, to, flight.data, digest.data, peer.data, blob.data, now)
+}
+
+func stp_pq_server_reject(s *Stp_Pq_Server, i uint64) void {
+    var e = entry(s, i)
+    if e.stage == 0 || e.stage == 4 { return }
+    free_blocks(s, e)
+    active_unlink(s, i)
+    s.bytes -= e.cost - STP_PQ_REASSEMBLY_ENTRY_OVERHEAD
+    e.cost = STP_PQ_REASSEMBLY_ENTRY_OVERHEAD
+    e.stage = 4
+}
+
+// The initiator (ip, port, peer_id) confirmed: stop every flight answering it.
+// Copies its blob to blob_out (3457 bytes) and returns true when one existed.
+func stp_pq_server_confirm(s *Stp_Pq_Server, ip [*]uint8, port uint64, peer_id [*]uint8, blob_out [*]uint8) bool {
+    var found = false
+    var i = s.reply_head
+    var retained_list = false
+    for i != 0 || !retained_list {
+        if i == 0 { retained_list = true; i = s.retained_head; continue }
+        var e = entry(s, i)
+        var next = e.next
+        if (e.stage == 3 || e.stage == 5) && e.port == port && stp_equal(e.ip.data, ip, 16) && stp_equal(e.peer_id.data, peer_id, 32) {
+            if !found {
+                for var k uint64 = 0; k < STP_PQ_SRV_BLOB_BLOCKS {
+                    var n = STP_PQ3_BLOB_LEN - k * STP_PQ_DATAGRAM
+                    if n > STP_PQ_DATAGRAM { n = STP_PQ_DATAGRAM }
+                    stp_copy(blob_out + k * STP_PQ_DATAGRAM, block(s, e.blocks[STP_PQ_SH_FRAGMENTS + k]), n)
+                    k += 1
+                }
+                found = true
+            }
+            if e.stage == 5 { remove(s, i) } else { stp_pq_server_reject(s, i) }
+        }
+        i = next
+    }
+    return found
+}
+
+// Rust admit_work: at most STP_PQ_HANDSHAKES_PER_SECOND ClientHellos are
+// processed per one-second window.
+func stp_pq_server_admit_work(s *Stp_Pq_Server, now uint64) bool {
+    if now - s.work_start >= STP_PQ_SEC || now < s.work_start {
+        s.work_start = now
+        s.work_used = 0
+    }
+    if s.work_used >= STP_PQ_HANDSHAKES_PER_SECOND { return false }
+    s.work_used += 1
+    return true
+}
+
+#local func bucket_refill(b *Stp_Pq_Bucket, rate uint64, now uint64) void {
+    if now > b.last {
+        var cap = rate * STP_PQ_SEC
+        var dt = now - b.last
+        // dt * rate saturates at the cap long before it overflows: cap the time first
+        if dt > 2 * STP_PQ_SEC { dt = 2 * STP_PQ_SEC }
+        b.scaled += dt * rate
+        if b.scaled > cap { b.scaled = cap }
+        b.last = now
+    }
+}
+
+#local func bucket_available(b *Stp_Pq_Bucket, rate uint64, now uint64) uint64 {
+    bucket_refill(b, rate, now)
+    return b.scaled / STP_PQ_SEC
+}
+
+#local func ip_slot(s *Stp_Pq_Server, ip [*]uint8) uint64 {
+    var h = mix(mix(s.key1, stp_load_le(ip, 8)), stp_load_le(ip + 8, 8))
+    return (mix(h, s.key0) >> 9) & (STP_PQ_KF_IP_HASH - 1)
+}
+
+#local func ip_at(s *Stp_Pq_Server, i uint64) *Stp_Pq_Ip { return pool_at(*(s.ips), i).(*Stp_Pq_Ip) }
+
+#local func ip_find(s *Stp_Pq_Server, ip [*]uint8) uint64 {
+    var i = s.ip_hash[ip_slot(s, ip)]
+    for i != 0 {
+        var r = ip_at(s, i)
+        if stp_equal(r.ip.data, ip, 16) { return i }
+        i = r.next
+    }
+    return 0
+}
+
+// Rust retain(|b| !b.is_full(now)): forget per-IP buckets that refilled.
+#local func ip_prune(s *Stp_Pq_Server, now uint64) void {
+    for var h uint64 = 0; h < STP_PQ_KF_IP_HASH {
+        var link *uint64 = *(s.ip_hash[h])
+        for link.* != 0 {
+            var i = link.*
+            var r = ip_at(s, i)
+            if bucket_available(*(r.bucket), STP_PQ_KF_IP_RATE, now) >= STP_PQ_KF_IP_RATE {
+                link.* = r.next
+                r.used = 0
+                pool_free(*(s.ips), i)
+                s.ip_count -= 1
+            } else {
+                link = *(r.next)
+            }
+        }
+        h += 1
+    }
+}
+
+// A well-formed KeyFetchRequest from (ip, port) for a listening identity whose
+// public blob is `blob` and reply prefix `prefix`. False when over a limit.
+func stp_pq_server_key_fetch(s *Stp_Pq_Server, now uint64, ip [*]uint8, port uint64, local_ip [*]uint8, blob [*]uint8, prefix uint64) bool {
+    if s.flight_count >= STP_PQ_KF_FLIGHTS { return false }
+    var i = ip_find(s, ip)
+    if i == 0 && s.ip_count >= STP_PQ_KF_IPS {
+        ip_prune(s, now)
+        if s.ip_count >= STP_PQ_KF_IPS { return false }
+    }
+    if i == 0 {
+        i = pool_alloc(*(s.ips))
+        if i == 0 { return false }
+        var r = ip_at(s, i)
+        r.used = 1
+        stp_copy(r.ip.data, ip, 16)
+        r.bucket.scaled = STP_PQ_KF_IP_RATE * STP_PQ_SEC
+        r.bucket.last = now
+        var h = ip_slot(s, ip)
+        r.next = s.ip_hash[h]
+        s.ip_hash[h] = i
+        s.ip_count += 1
+    }
+    var r = ip_at(s, i)
+    if bucket_available(*(r.bucket), STP_PQ_KF_IP_RATE, now) < STP_PQ_KF_COST_BYTES { return false }
+    if bucket_available(*(s.global), STP_PQ_KF_GLOBAL_RATE, now) < STP_PQ_KF_COST_BYTES { return false }
+    if pool_room(*(s.blocks)) < STP_PQ_KF_FRAGMENTS { return false }
+    var f *Stp_Pq_Kf_Flight = *(s.flights[s.flight_count])
+    for var k uint64 = 0; k < STP_PQ_KF_FRAGMENTS {
+        var b = pool_alloc(*(s.blocks))
+        if b == 0 {
+            for var j uint64 = 0; j < k { pool_free(*(s.blocks), f.blocks[j].(uint64)); j += 1 }
+            return false
+        }
+        f.blocks[k] = b.(uint32)
+        k += 1
+    }
+    r.bucket.scaled -= STP_PQ_KF_COST_BYTES * STP_PQ_SEC
+    s.global.scaled -= STP_PQ_KF_COST_BYTES * STP_PQ_SEC
+    var out [3584]uint8
+    stp_pq_encode_kf_response(out.data, prefix, blob)
+    for var k uint64 = 0; k < STP_PQ_KF_FRAGMENTS {
+        stp_copy(block(s, f.blocks[k]), out.data + k * STP_PQ_DATAGRAM, STP_PQ_DATAGRAM)
+        k += 1
+    }
+    f.port = port
+    stp_copy(f.ip.data, ip, 16)
+    stp_copy(f.local_ip.data, local_ip, 16)
+    stp_pq_pacer_start(*(f.pacer), STP_PQ_KF_FRAGMENTS, now)
+    s.flight_count += 1
+    s.key_fetches += 1
+    return true
+}
+
+#local func flight_remove(s *Stp_Pq_Server, k uint64) void {
+    var f *Stp_Pq_Kf_Flight = *(s.flights[k])
+    for var j uint64 = 0; j < STP_PQ_KF_FRAGMENTS { pool_free(*(s.blocks), f.blocks[j].(uint64)); j += 1 }
+    s.flight_count -= 1
+    if k != s.flight_count {
+        stp_copy(f.([*]uint8), (*(s.flights[s.flight_count])).([*]uint8), sizeof(Stp_Pq_Kf_Flight).(uint64))
+    }
+}
+
+// The next datagram due at `now` (ServerHello or KeyFetchResponse), or false.
+func stp_pq_server_take(s *Stp_Pq_Server, now uint64, out *Stp_Pq_Out) bool {
+    expire(s, now)
+    var i = s.active
+    for i != 0 {
+        var e = entry(s, i)
+        var next = e.rnext
+        var k = stp_pq_pacer_take(*(e.pacer), now)
+        if k != 255 {
+            stp_copy(out.ip.data, e.ip.data, 16)
+            stp_copy(out.local_ip.data, e.local_ip.data, 16)
+            out.port = e.port
+            out.data = block(s, e.blocks[k])
+            return true
+        }
+        if stp_pq_pacer_done(*(e.pacer)) { active_unlink(s, i) }
+        i = next
+    }
+    var f uint64 = 0
+    for f < s.flight_count {
+        var fl *Stp_Pq_Kf_Flight = *(s.flights[f])
+        var k = stp_pq_pacer_take(*(fl.pacer), now)
+        if k != 255 {
+            stp_copy(out.ip.data, fl.ip.data, 16)
+            stp_copy(out.local_ip.data, fl.local_ip.data, 16)
+            out.port = fl.port
+            out.data = block(s, fl.blocks[k])
+            return true
+        }
+        if stp_pq_pacer_done(*(fl.pacer)) { flight_remove(s, f) } else { f += 1 }
+    }
+    return false
+}
+
+// Earliest time stp_pq_server_take or expiry needs to run; max u64 when idle.
+func stp_pq_server_wake(s *Stp_Pq_Server) uint64 {
+    var w uint64 = 0xffff_ffff_ffff_ffff
+    var i = s.active
+    for i != 0 {
+        var e = entry(s, i)
+        var d = stp_pq_pacer_next_due(*(e.pacer))
+        if d < w { w = d }
+        i = e.rnext
+    }
+    for var f uint64 = 0; f < s.flight_count {
+        var fl *Stp_Pq_Kf_Flight = *(s.flights[f])
+        var d = stp_pq_pacer_next_due(*(fl.pacer))
+        // a finished flight is removed by the next take
+        if stp_pq_pacer_done(*(fl.pacer)) { d = 0 }
+        if d < w { w = d }
+        f += 1
+    }
+    if s.short_head != 0 && entry(s, s.short_head).expiry < w { w = entry(s, s.short_head).expiry }
+    if s.reply_head != 0 && entry(s, s.reply_head).expiry < w { w = entry(s, s.reply_head).expiry }
+    if s.retained_head != 0 && entry(s, s.retained_head).expiry < w { w = entry(s, s.retained_head).expiry }
+    return w
+}

@@ -1,0 +1,328 @@
+using #import _ "wipe"
+using #import _ "chacha_asm"
+// RFC 8439 ChaCha20 and Poly1305. ChaCha20 runs 8 blocks at a time with AVX2 on
+// x64 (runtime CPUID check; scalar fallback without AVX2) and 4 at a time with
+// NEON on arm64; Poly1305 is radix 2^64 with 64x64->128 products. Both are
+// generated assembly (gen_chacha_asm.py -> chacha_asm.8); the scalar ChaCha20
+// block below is the fallback and other targets get a portable Poly1305.
+// No secret-dependent branch or index; asm wipes its stack and vector registers.
+// Fixed-size pointers require readable key32/nonce12/tag16 and caller-proven
+// input/output extents. Input/output may alias exactly. AEAD payload length must
+// not exceed (2^32-1)*64 bytes; STP seal/open enforce their tighter packet bounds.
+// A key/nonce pair must never repeat. Decrypt writes no plaintext on bad tags.
+#local const CHACHA_C0 = 0x61707865;   // "expa"
+#local const CHACHA_C1 = 0x3320646e;   // "nd 3"
+#local const CHACHA_C2 = 0x79622d32;   // "2-by"
+#local const CHACHA_C3 = 0x6b206574;   // "te k"
+
+#local func le32(p [*]uint8, off uint64) uint64 {
+   return ((p + off).*).(uint64) | (((p + (off + 1)).*).(uint64) << 8) | (((p + (off + 2)).*).(uint64) << 16) | (((p + (off + 3)).*).(uint64) << 24);
+}
+
+#local func put_le32(p [*]uint8, off uint64, v uint64) void {
+   (p + off).* = ((v & 0xFF)).(uint8);
+   (p + (off + 1)).* = (((v >> 8) & 0xFF)).(uint8);
+   (p + (off + 2)).* = (((v >> 16) & 0xFF)).(uint8);
+   (p + (off + 3)).* = (((v >> 24) & 0xFF)).(uint8);
+}
+
+#local func rotl32(v uint32, n uint32) uint32 { return (v << n) | (v >> (32 - n)); }
+
+// The RFC words wrap modulo 2^32 directly, including the final feed-forward.
+// Indices and rotation counts are public constants, never secret-derived.
+#local func chacha_qr(s [*]uint32, a uint64, b uint64, c uint64, d uint64) void {
+   s[a] += s[b];  s[d] = rotl32(s[d] ^ s[a], 16);
+   s[c] += s[d];  s[b] = rotl32(s[b] ^ s[c], 12);
+   s[a] += s[b];  s[d] = rotl32(s[d] ^ s[a], 8);
+   s[c] += s[d];  s[b] = rotl32(s[b] ^ s[c], 7);
+}
+
+// Scalar RFC 8439 block with explicit stack scratch.
+func chacha20_block(key32 [*]uint8, nonce12 [*]uint8, counter uint64, out64 [*]uint8) void {
+   var _st [16]uint32; var st = _st.data; defer { stp_crypto_zero[[16]uint32](*_st) }
+   var _wk [16]uint32; var wk = _wk.data; defer { stp_crypto_zero[[16]uint32](*_wk) }
+
+   st[0] = CHACHA_C0; st[1] = CHACHA_C1; st[2] = CHACHA_C2; st[3] = CHACHA_C3;
+   for var i uint64 = 0; i < 8 { st[4 + i] = le32(key32, i * 4).(uint32); i += 1; }
+   st[12] = counter.(uint32);
+   for var i uint64 = 0; i < 3 { st[13 + i] = le32(nonce12, i * 4).(uint32); i += 1; }
+
+      for var i uint64 = 0; i < 16 { wk[i] = st[i]; i += 1; }
+      for var round uint64 = 0; round < 10 {
+         chacha_qr(wk, 0, 4,  8, 12);
+         chacha_qr(wk, 1, 5,  9, 13);
+         chacha_qr(wk, 2, 6, 10, 14);
+         chacha_qr(wk, 3, 7, 11, 15);
+         chacha_qr(wk, 0, 5, 10, 15);
+         chacha_qr(wk, 1, 6, 11, 12);
+         chacha_qr(wk, 2, 7,  8, 13);
+         chacha_qr(wk, 3, 4,  9, 14);
+         round += 1;
+      }
+      for var i uint64 = 0; i < 16 {
+         put_le32(out64, i * 4, (wk[i] + st[i]).(uint64));
+         i += 1;
+      }
+   // The initial state contains the raw key; do not leave it or the working
+   // state in a returned stack frame after an epoch key has been retired.
+   for var i uint64 = 0; i < 16 { st[i] = 0; wk[i] = 0; i += 1; }
+}
+
+/*  in XOR keystream -> out, starting at the given block counter. in and out
+    may be the same buffer; nothing here reads a byte of out it has written.
+*/
+func chacha20_xor(key32 [*]uint8, nonce12 [*]uint8, counter uint64, in [*]uint8, len uint64, out [*]uint8) void {
+   var level = chacha_simd()
+   if level != 0 {
+      var _st [16]uint32; defer { stp_crypto_zero[[16]uint32](*_st) }
+      chacha_state(_st.data, key32, nonce12, counter)
+      chacha_simd_stream(level, _st.data, in, len, out)
+      return
+   }
+   chacha20_xor_scalar(key32, nonce12, counter, in, len, out)
+}
+
+#local func chacha20_xor_scalar(key32 [*]uint8, nonce12 [*]uint8, counter uint64, in [*]uint8, len uint64, out [*]uint8) void {
+   var _ks [64]uint8; var ks = _ks.data; defer { stp_crypto_zero[[64]uint8](*_ks) }
+   var done uint64 = 0;
+   for done < len {
+      chacha20_block(key32, nonce12, counter + done / 64, ks);
+      var take uint64 = len - done;
+      if take > 64 { take = 64; }
+         for var i uint64 = 0; i < take {
+            (out + (done + i)).* = (in + (done + i)).* ^ ks[i];
+            i += 1;
+         }
+      done += take;
+   }
+   for var i uint64 = 0; i < 64 { ks[i] = 0; i += 1; }
+}
+
+// ------------------------------------------------------------ SIMD ChaCha20
+
+// 0 scalar, 1 x64 AVX2 (512-byte chunks), 2 arm64 NEON (256-byte chunks).
+// Detected once; the answer depends only on the CPU, never on data.
+#local var chacha_level uint64 = 0xff
+#local var chacha_zero [512]uint8
+
+#if #config.target_arch == .x64 {
+   #local func chacha_detect() uint64 { if stp_cpu_avx2() == 1 { return 1 } return 0 }
+   #local func chacha_chunks(level uint64, st [*]uint32, in [*]uint8, out [*]uint8, chunks uint64) void {
+      stp_chacha20_avx2_xor(st, in, out, chunks)
+   }
+} else if #config.target_arch == .arm64 {
+   #local func chacha_detect() uint64 { return 2 }
+   #local func chacha_chunks(level uint64, st [*]uint32, in [*]uint8, out [*]uint8, chunks uint64) void {
+      stp_chacha20_neon_xor(st, in, out, chunks)
+   }
+} else {
+   #local func chacha_detect() uint64 { return 0 }
+   #local func chacha_chunks(level uint64, st [*]uint32, in [*]uint8, out [*]uint8, chunks uint64) void {
+      assert(false, "no SIMD ChaCha20 on this target")
+   }
+}
+
+// Testing hook: 0 forces the scalar path, 0xff re-detects.
+func chacha20_set_simd_level(level uint64) void { chacha_level = level }
+func chacha20_simd_level() uint64 { return chacha_simd() }
+
+#local func chacha_simd() uint64 {
+   if chacha_level == 0xff { chacha_level = chacha_detect() }
+   return chacha_level
+}
+
+#local func chacha_chunk_bytes(level uint64) uint64 { if level == 1 { return 512 } return 256 }
+
+#local func chacha_state(st [*]uint32, key32 [*]uint8, nonce12 [*]uint8, counter uint64) void {
+   st[0] = CHACHA_C0; st[1] = CHACHA_C1; st[2] = CHACHA_C2; st[3] = CHACHA_C3;
+   for var i uint64 = 0; i < 8 { st[4 + i] = le32(key32, i * 4).(uint32); i += 1; }
+   st[12] = counter.(uint32);
+   for var i uint64 = 0; i < 3 { st[13 + i] = le32(nonce12, i * 4).(uint32); i += 1; }
+}
+
+// in XOR keystream -> out from the state's counter on; whole chunks go straight
+// through the SIMD loop, a partial last chunk through a wiped keystream buffer.
+#local func chacha_simd_stream(level uint64, st [*]uint32, in [*]uint8, len uint64, out [*]uint8) void {
+   var chunk = chacha_chunk_bytes(level)
+   var full = len / chunk
+   if full != 0 { chacha_chunks(level, st, in, out, full) }
+   var done = full * chunk
+   if done < len {
+      var _ks [512]uint8; var ks = _ks.data; defer { stp_crypto_zero[[512]uint8](*_ks) }
+      chacha_chunks(level, st, chacha_zero.data, ks, 1)
+      for var i uint64 = 0; done + i < len { (out + (done + i)).* = (in + (done + i)).* ^ ks[i]; i += 1; }
+   }
+}
+
+// --------------------------------------------------------------- Poly1305
+
+type Poly1305_Ctx struct {
+   st [5]uint64;      // h0, h1, h2 (the accumulator, radix 2^64) and r0, r1 (clamped key)
+   pad [2]uint64;     // the second half of the key, added at the end
+   buf [16]uint8;     // a partial block between updates
+   buf_len uint64;
+}
+
+#local func le64(p [*]uint8, off uint64) uint64 { return le32(p, off) | (le32(p, off + 4) << 32); }
+
+func poly1305_init(c *Poly1305_Ctx, key32 [*]uint8) void {
+   c.st[0] = 0; c.st[1] = 0; c.st[2] = 0;
+   c.st[3] = le64(key32, 0) & 0x0FFF_FFFC_0FFF_FFFF;
+   c.st[4] = le64(key32, 8) & 0x0FFF_FFFC_0FFF_FFFC;
+   c.pad[0] = le64(key32, 16); c.pad[1] = le64(key32, 24);
+   c.buf_len = 0;
+}
+
+func poly1305_update(c *Poly1305_Ctx, m [*]uint8, len uint64) void {
+   var at uint64 = 0;
+   if c.buf_len != 0 {
+      for c.buf_len < 16 && at < len {
+         c.buf[c.buf_len] = (m + at).*;
+         c.buf_len += 1; at += 1;
+      }
+      if c.buf_len == 16 {
+         stp_poly1305_blocks(c.st.data, c.buf.data, 1, 1);
+         c.buf_len = 0;
+      }
+   }
+   var blocks = (len - at) / 16;
+   if blocks != 0 { stp_poly1305_blocks(c.st.data, m + at, blocks, 1); at += blocks * 16; }
+   for at < len {
+      c.buf[c.buf_len] = (m + at).*;
+      c.buf_len += 1; at += 1;
+   }
+}
+
+#local func carry64(a uint64, b uint64, s uint64) uint64 { return ((a & b) | ((a | b) & ~s)) >> 63; }
+
+func poly1305_final(c *Poly1305_Ctx, tag16 [*]uint8) void {
+ defer { stp_crypto_zero[Poly1305_Ctx](c) }
+   if c.buf_len != 0 {
+      var i uint64 = c.buf_len;
+      c.buf[i] = 1;
+      i += 1;
+      for i < 16 { c.buf[i] = 0; i += 1; }
+      stp_poly1305_blocks(c.st.data, c.buf.data, 1, 0);
+   }
+   var h0 uint64 = c.st[0]; var h1 uint64 = c.st[1]; var h2 uint64 = c.st[2];
+
+   /*  h < 2p here, so one conditional subtraction reduces it: g = h + 5 - 2^130
+       is the answer exactly when h + 5 reaches 2^130 (bit 2 of g2). Selected
+       by mask, without a branch.
+   */
+   var g0 uint64 = h0 + 5; var carry uint64 = carry64(h0, 5, g0);
+   var g1 uint64 = h1 + carry; carry = carry64(h1, carry, g1);
+   var g2 uint64 = h2 + carry;
+   var mask uint64 = 0 - (g2 >> 2);          // all ones when h >= p
+   var nmask uint64 = mask ^ 0xFFFF_FFFF_FFFF_FFFF;
+   h0 = (h0 & nmask) | (g0 & mask); h1 = (h1 & nmask) | (g1 & mask);
+
+   var t0 uint64 = h0 + c.pad[0]; carry = carry64(h0, c.pad[0], t0);
+   var t1 uint64 = h1 + c.pad[1] + carry;
+   for var i uint64 = 0; i < 8 {
+      (tag16 + i).* = (t0 >> (8 * i)).(uint8);
+      (tag16 + (8 + i)).* = (t1 >> (8 * i)).(uint8);
+      i += 1;
+   }
+   h0 = 0; h1 = 0; h2 = 0; g0 = 0; g1 = 0; g2 = 0; t0 = 0; t1 = 0;
+}
+
+func poly1305(key32 [*]uint8, m [*]uint8, len uint64, tag16 [*]uint8) void {
+   var _c Poly1305_Ctx; var c = *_c; defer { stp_crypto_zero[Poly1305_Ctx](*_c) }
+   poly1305_init(c, key32);
+   poly1305_update(c, m, len);
+   poly1305_final(c, tag16);
+}
+// ------------------------------------------------------------------- AEAD
+
+// The authenticated input of RFC 8439 2.8: aad || pad16 || ct || pad16 ||
+// len(aad) || len(ct), both lengths little-endian 64-bit.
+#local func aead_mac(poly_key [*]uint8, aad [*]uint8, aad_len uint64, ct [*]uint8, ct_len uint64, tag16 [*]uint8) void {
+   var _c Poly1305_Ctx; var c = *_c; defer { stp_crypto_zero[Poly1305_Ctx](*_c) }
+   var _zero [16]uint8; var zero = _zero.data; defer { stp_crypto_zero[[16]uint8](*_zero) }
+   var _lens [16]uint8; var lens = _lens.data; defer { stp_crypto_zero[[16]uint8](*_lens) }
+   for var i uint64 = 0; i < 16 { zero[i] = 0; i += 1; }
+
+   poly1305_init(c, poly_key);
+   if aad_len != 0 {
+      poly1305_update(c, aad, aad_len);
+      if (aad_len & 15) != 0 { poly1305_update(c, zero, 16 - (aad_len & 15)); }
+   }
+   if ct_len != 0 {
+      poly1305_update(c, ct, ct_len);
+      if (ct_len & 15) != 0 { poly1305_update(c, zero, 16 - (ct_len & 15)); }
+   }
+   put_le32(lens, 0, aad_len & 0xFFFF_FFFF);
+   put_le32(lens, 4, (aad_len >> 32) & 0xFFFF_FFFF);
+   put_le32(lens, 8, ct_len & 0xFFFF_FFFF);
+   put_le32(lens, 12, (ct_len >> 32) & 0xFFFF_FFFF);
+   poly1305_update(c, lens, 16);
+   poly1305_final(c, tag16);
+}
+
+// The one-time Poly1305 key is the first 32 bytes of the keystream block at
+// counter 0; the payload starts at counter 1. Never reuse a (key, nonce).
+#local func aead_poly_key(key32 [*]uint8, nonce12 [*]uint8, out32 [*]uint8) void {
+   var _blk [64]uint8; var blk = _blk.data; defer { stp_crypto_zero[[64]uint8](*_blk) }
+   chacha20_block(key32, nonce12, 0, blk);
+   for var i uint64 = 0; i < 32 { (out32 + i).* = blk[i]; i += 1; }
+   for var i uint64 = 0; i < 64 { blk[i] = 0; i += 1; }
+}
+
+/*  SIMD AEAD: one chunk of keystream from counter 0 supplies the Poly1305
+    key (block 0) and the first chunk-64 payload bytes (blocks 1..); the rest
+    streams from the next counter. Same bytes as the scalar order.
+*/
+#local func aead_simd(level uint64, key32 [*]uint8, nonce12 [*]uint8, aad [*]uint8, aad_len uint64, in [*]uint8, len uint64, out [*]uint8, tag16 [*]uint8, open bool) bool {
+   var _st [16]uint32; var st = _st.data; defer { stp_crypto_zero[[16]uint32](*_st) }
+   var _ks [512]uint8; var ks = _ks.data; defer { stp_crypto_zero[[512]uint8](*_ks) }
+   var _want [16]uint8; var want = _want.data; defer { stp_crypto_zero[[16]uint8](*_want) }
+   chacha_state(st, key32, nonce12, 0)
+   chacha_chunks(level, st, chacha_zero.data, ks, 1)
+   var first = chacha_chunk_bytes(level) - 64
+   if first > len { first = len }
+   if open {
+      aead_mac(ks, aad, aad_len, in, len, want);
+      var diff uint64 = 0;
+      for var i uint64 = 0; i < 16 { diff = diff | ((want[i] ^ (tag16 + i).*)).(uint64); i += 1; }
+      if diff != 0 { return false; }
+   }
+   for var i uint64 = 0; i < first { (out + i).* = (in + i).* ^ ks[64 + i]; i += 1; }
+   if len > first { chacha_simd_stream(level, st, in + first, len - first, out + first) }
+   if !open { aead_mac(ks, aad, aad_len, out, len, tag16); }
+   return true
+}
+
+func chacha20_poly1305_encrypt(key32 [*]uint8, nonce12 [*]uint8, aad [*]uint8, aad_len uint64, pt [*]uint8, len uint64, ct [*]uint8, tag16 [*]uint8) void {
+   var level = chacha_simd()
+   if level != 0 { aead_simd(level, key32, nonce12, aad, aad_len, pt, len, ct, tag16, false); return; }
+   var _pk [32]uint8; var pk = _pk.data; defer { stp_crypto_zero[[32]uint8](*_pk) }
+   aead_poly_key(key32, nonce12, pk);
+   chacha20_xor(key32, nonce12, 1, pt, len, ct);
+   aead_mac(pk, aad, aad_len, ct, len, tag16);
+   for var i uint64 = 0; i < 32 { pk[i] = 0; i += 1; }
+}
+
+/*  Answers 0 and writes NOTHING to pt when the tag is wrong. That ordering is
+    the whole security property of a decrypt: a caller must never be handed
+    bytes it might act on before they are known to be authentic, and a caller
+    that is handed nothing cannot forget to check the return value.
+*/
+func chacha20_poly1305_decrypt(key32 [*]uint8, nonce12 [*]uint8, aad [*]uint8, aad_len uint64, ct [*]uint8, len uint64, pt [*]uint8, tag16 [*]uint8) bool {
+   var level = chacha_simd()
+   if level != 0 { return aead_simd(level, key32, nonce12, aad, aad_len, ct, len, pt, tag16, true); }
+   var _pk [32]uint8; var pk = _pk.data; defer { stp_crypto_zero[[32]uint8](*_pk) }
+   var _want [16]uint8; var want = _want.data; defer { stp_crypto_zero[[16]uint8](*_want) }
+   aead_poly_key(key32, nonce12, pk);
+   aead_mac(pk, aad, aad_len, ct, len, want);
+
+   // Compare every tag byte before releasing plaintext; not a compiler CT guarantee.
+   var diff uint64 = 0;
+   for var i uint64 = 0; i < 16 { diff = diff | ((want[i] ^ (tag16 + i).*)).(uint64); i += 1; }
+   for var i uint64 = 0; i < 16 { want[i] = 0; i += 1; }
+   if diff != 0 { for var i uint64 = 0; i < 32 { pk[i] = 0; i += 1; } return false; }
+
+   chacha20_xor(key32, nonce12, 1, ct, len, pt);
+   for var i uint64 = 0; i < 32 { pk[i] = 0; i += 1; }
+   return true;
+}

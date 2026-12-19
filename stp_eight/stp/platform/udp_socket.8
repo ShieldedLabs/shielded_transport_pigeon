@@ -1,0 +1,216 @@
+// Linux public socket handle and local-address helpers (port of
+// pump/linux_addresses.lbc). Direct rtnetlink enumeration replaces getifaddrs;
+// RTM_GETADDR order is the order Linux getifaddrs uses for IPv6. No external
+// packets are sent: route probes use UDP connect+getsockname only.
+#if #config.target_os == .linux {
+   using #import _ "linux"
+   using #import _ "udp_packet"
+   using #import _ "udp"
+
+   #local func zero(p [*]uint8, length uint64) void {
+      var i uint64 = 0
+      for i < length { p[i] = 0; i += 1 }
+   }
+   #local func copy(dst [*]uint8, src [*]uint8, length uint64) void {
+      var i uint64 = 0
+      for i < length { dst[i] = src[i]; i += 1 }
+   }
+   #local func addr_of(p [*]uint8) uint64 { return p.(uintptr).(uint64) }
+   func stp_addr_read32(p [*]uint8) uint64 { return (p.(rawptr)).(*uint32).*.(uint64) }
+   func stp_addr_write32(p [*]uint8, x uint64) void { (p.(rawptr)).(*uint32).* = x.(uint32) }
+   func stp_addr_zero(p [*]uint8, length uint64) void { zero(p, length) }
+   func stp_addr_zero_range(ip [*]uint8, start uint64, length uint64) bool {
+      var i = start
+      for i < start + length { if ip[i] != 0 { return false }; i += 1 }
+      return true
+   }
+   func stp_addr_loopback(ip [*]uint8) bool { return stp_addr_zero_range(ip, 0, 15) && ip[15] == 1 }
+   func stp_addr_linklocal(ip [*]uint8) bool { return ip[0] == 254 && (ip[1] & 192) == 128 }
+
+   // Same first-usable heuristic as native_sockets.rs: count every IPv6 address;
+   // skip loopback/multicast/link-local/suffix-zero; a first usable address
+   // directly after the sole leading loopback means correctly configured => no
+   // override. 0 no override, 1 override found (written to out), <0 -errno.
+   #local func dump_first(out [*]uint8) sint64 {
+      var fd = stp_linux_call(STP_SYS_SOCKET, 16, 0x80003, 0, 0, 0, 0)
+      if fd < 0 { return fd }
+      var request [3]uint64
+      var dst [2]uint64
+      request[0] = 24 | (22 << 32) | (0x301 << 48)   // nlmsghdr RTM_GETADDR REQUEST|DUMP
+      request[1] = 1; request[2] = 10
+      dst[0] = 16
+      var sent = stp_linux_call(STP_SYS_SENDTO, fd.(uint64), stp_linux_addr(*request), 24, 0, stp_linux_addr(*dst), 12)
+      if sent < 0 { stp_linux_close(fd); return sent }
+      var words [8192]uint64
+      var bytes = words.data.([*]uint8)
+      var pollfd [2]uint64
+      var timeout [2]uint64
+      var peer_length uint32 = 0
+      var index uint64 = 0
+      var first_loopback = false
+      var selected sint64 = 2
+      var interrupted = false
+      for true {
+         pollfd[0] = (fd.(uint64) & 0xffff_ffff) | (1 << 32); pollfd[1] = 0
+         timeout[0] = 1; timeout[1] = 0
+         var ready = stp_linux_call(STP_SYS_PPOLL, stp_linux_addr(*pollfd), 1, stp_linux_addr(*timeout), 0, 8, 0)
+         if ready != -4 {
+            if ready <= 0 { stp_linux_close(fd); if ready == 0 { return -110 }; return ready }
+            peer_length = 12
+            var received = stp_linux_call(STP_SYS_RECVFROM, fd.(uint64), addr_of(bytes), 65536, 32, stp_linux_addr(*dst), stp_linux_addr(*peer_length))
+            if received != -4 {
+               if received <= 0 || received > 65536 { stp_linux_close(fd); if received >= 0 { return -90 }; return received }
+               // Only kernel-origin replies, never user-injected netlink datagrams.
+               if peer_length < 12 || stp_addr_read32(dst.data.([*]uint8) + 4) != 0 { stp_linux_close(fd); return -71 }
+               var pos uint64 = 0
+               for pos + 16 <= received.(uint64) {
+                  var msg = bytes + pos
+                  var length = stp_addr_read32(msg)
+                  if length < 16 || length > received.(uint64) - pos { stp_linux_close(fd); return -71 }
+                  var kind = msg[4].(uint64) | (msg[5].(uint64) << 8)
+                  var flags = msg[6].(uint64) | (msg[7].(uint64) << 8)
+                  if stp_addr_read32(msg + 8) == 1 {
+                     if (flags & 16) != 0 { interrupted = true }
+                     if kind == 3 {
+                        stp_linux_close(fd)
+                        if interrupted { return -4 }
+                        if length >= 20 {
+                           var error = stp_addr_read32(msg + 16).(uint32).(sint32).(sint64)
+                           if error < 0 { return error }
+                        }
+                        if selected == 2 { return 0 }
+                        return selected
+                     }
+                     if kind == 2 && length >= 20 {
+                        var error = stp_addr_read32(msg + 16).(uint32).(sint32).(sint64)
+                        if error < 0 { stp_linux_close(fd); return error }
+                     }
+                     if kind == 4 { stp_linux_close(fd); return -105 }
+                     if kind == 20 && length >= 24 && msg[16] == 10 && selected == 2 {
+                        var address [*]uint8 = null
+                        var local [*]uint8 = null
+                        var at uint64 = 24
+                        for at + 4 <= length {
+                           var attr = msg + at
+                           var size = attr[0].(uint64) | (attr[1].(uint64) << 8)
+                           var attr_kind = attr[2].(uint64) | (attr[3].(uint64) << 8)
+                           if size < 4 || size > length - at { stp_linux_close(fd); return -71 }
+                           if size >= 20 && attr_kind == 1 { address = attr + 4 }
+                           if size >= 20 && attr_kind == 2 { local = attr + 4 }
+                           at += (size + 3) & 0xffff_ffff_ffff_fffc
+                        }
+                        if local != null { address = local }
+                        if address != null {
+                           index += 1
+                           if stp_addr_loopback(address) {
+                              if index == 1 { first_loopback = true }
+                           } else if address[0] != 255 && !stp_addr_linklocal(address) && !stp_addr_zero_range(address, 8, 8) {
+                              selected = 1
+                              if index == 2 && first_loopback { selected = 0 }
+                              copy(out, address, 16)
+                           }
+                        }
+                     }
+                  }
+                  pos += (length + 3) & 0xffff_ffff_ffff_fffc
+               }
+            }
+         }
+      }
+      stp_linux_close(fd)
+      return -5
+   }
+   func stp_udp_first_usable_ipv6(out [*]uint8) sint64 {
+      // A changed address dump is retried, never used as a partial snapshot.
+      var result sint64 = -4
+      for result == -4 { result = dump_first(out) }
+      return result
+   }
+
+   type Stp_Udp_Socket struct {
+      fd sint64
+      known_good_ip [16]uint8
+      has_known_good bool
+   }
+   // Null bind_ip explicitly requests the upstream wildcard+auto-interface
+   // behaviour. A non-null bind_ip always suppresses that heuristic.
+   func stp_udp_socket_open(s *Stp_Udp_Socket, bind_ip [*]uint8, port uint64) sint64 {
+      s.fd = -1; s.has_known_good = false; zero(s.known_good_ip.data, 16)
+      var wildcard [16]uint8
+      var ip = bind_ip
+      if ip == null {
+         var found = stp_udp_first_usable_ipv6(s.known_good_ip.data)
+         if found < 0 { return found }
+         s.has_known_good = found == 1
+         ip = wildcard.data
+      }
+      s.fd = stp_udp_open(ip, port)
+      return s.fd
+   }
+   func stp_udp_socket_send(s *Stp_Udp_Socket, p *Stp_Udp_Packet) sint64 {
+      p.source_override = s.has_known_good
+      if s.has_known_good { copy(p.local_ip.data, s.known_good_ip.data, 16); p.interface_index = 0 }
+      return stp_udp_send(s.fd, p)
+   }
+   func stp_udp_socket_recv(s *Stp_Udp_Socket, p *Stp_Udp_Packet) sint64 { return stp_udp_recv(s.fd, p) }
+   func stp_udp_socket_close(s *Stp_Udp_Socket) void {
+      if s.fd >= 0 { stp_linux_close(s.fd); s.fd = -1 }
+   }
+
+   // Probe a caller-selected destination without sending a datagram. IPv4 uses
+   // AF_INET as upstream; the result is normalised to mapped IPv6.
+   func stp_udp_probe_source(target [*]uint8, port uint64, result *Stp_Udp_Packet) sint64 {
+      var v4 = stp_udp_is_v4(target)
+      var family uint64 = 10
+      var addr_length uint64 = 28
+      if v4 { family = 2; addr_length = 16 }
+      var fd = stp_linux_call(STP_SYS_SOCKET, family, 2, 17, 0, 0, 0)
+      if fd < 0 { return fd }
+      var words [16]uint64
+      var addr = words.data.([*]uint8)
+      stp_udp_sockaddr(addr, target, port, 0)
+      if v4 {
+         zero(addr, 16); addr[0] = 2
+         addr[2] = (port >> 8).(uint8); addr[3] = port.(uint8)
+         copy(addr + 4, target + 12, 4)
+      }
+      var status = stp_linux_call(STP_SYS_CONNECT, fd.(uint64), addr_of(addr), addr_length, 0, 0, 0)
+      var local_length uint32 = 128
+      if status >= 0 { status = stp_linux_call(STP_SYS_GETSOCKNAME, fd.(uint64), addr_of(addr), stp_linux_addr(*local_length), 0, 0, 0) }
+      stp_linux_close(fd)
+      if status < 0 { return status }
+      result.port = addr[2].(uint64) * 256 + addr[3].(uint64)
+      if v4 {
+         zero(result.ip.data, 16); result.ip[10] = 255; result.ip[11] = 255
+         copy(result.ip.data + 12, addr + 4, 4)
+      } else { copy(result.ip.data, addr + 8, 16) }
+      return 0
+   }
+   func stp_udp_usable_probed(ip [*]uint8, v4 bool) bool {
+      if stp_addr_zero_range(ip, 0, 16) || stp_addr_loopback(ip) || stp_addr_linklocal(ip) { return false }
+      if !v4 && (ip[0] == 255 || stp_addr_zero_range(ip, 8, 8)) { return false }
+      return true
+   }
+   // Return bits: 1 usable IPv4, 2 usable IPv6. Expected no-route errors omit an
+   // address; unexpected negative errno must be handled as fatal by the caller.
+   func stp_udp_probe_source_addresses(s *Stp_Udp_Socket, v4 *Stp_Udp_Packet, v6 *Stp_Udp_Packet) sint64 {
+      var target [16]uint8
+      target[10] = 255; target[11] = 255
+      var i uint64 = 12
+      for i < 16 { target[i] = 1; i += 1 }
+      var found uint64 = 0
+      var status = stp_udp_probe_source(target.data, 53, v4)
+      if status < 0 && status != -101 && status != -113 && status != -99 { return status }
+      if status == 0 && stp_udp_usable_probed(v4.ip.data, true) { found |= 1 }
+      if s.has_known_good {
+         copy(v6.ip.data, s.known_good_ip.data, 16); found |= 2
+      } else {
+         zero(target.data, 16)
+         target[0] = 0x26; target[1] = 6; target[2] = 0x47; target[4] = 0x47; target[14] = 0x11; target[15] = 0x11
+         status = stp_udp_probe_source(target.data, 53, v6)
+         if status < 0 && status != -101 && status != -113 && status != -99 { return status }
+         if status == 0 && stp_udp_usable_probed(v6.ip.data, false) { found |= 2 }
+      }
+      return found.(sint64)
+   }
+}

@@ -1,0 +1,77 @@
+// Caller-owned, aligned eight-byte first-fit arena. No process allocator or OS calls.
+// Physical arena occupancy is separate from the reference's charged byte budget.
+using #import _ "../wire"
+using #import _ "../memory"
+
+type Stp_Rx_Arena struct { data [*]uint8; bytes uint64; memory [*]uint8 }
+type Stp_Rx_Block struct { bytes uint64; used uint64 }
+func stp_rx_arena_init(a *Stp_Rx_Arena, data [*]uint8, bytes uint64) bool {
+    if data == null || (data.(uintptr) & 7) != 0 || bytes < 24 { return false }
+    a.data = data; a.bytes = bytes & 0xffff_ffff_ffff_fff8; a.memory = null
+    var b = data.(*Stp_Rx_Block)
+    b.bytes = a.bytes; b.used = 0
+    return true
+}
+func stp_rx_alloc(a *Stp_Rx_Arena, bytes uint64) [*]uint8 {
+    if a.memory != null { return stp_memory_alloc(a.memory.(*Stp_Memory), bytes) }
+    if bytes > 0xffff_ffff_ffff_ffe0 { return null }
+    var need = ((bytes + 7) & 0xffff_ffff_ffff_fff8) + 16
+    if need < 24 { need = 24 }
+    for pos := 0.(uint64); pos < a.bytes {
+        var b = (a.data + pos).(*Stp_Rx_Block)
+        if b.used == 0 && b.bytes >= need {
+            var old = b.bytes
+            if old - need >= 24 {
+                var next = (b.([*]uint8) + need).(*Stp_Rx_Block)
+                next.bytes = old - need; next.used = 0; b.bytes = need
+            }
+            b.used = 1
+            return b.([*]uint8) + 16
+        }
+        pos += b.bytes
+    }
+    return null
+}
+func stp_rx_free(a *Stp_Rx_Arena, data [*]uint8) void {
+    if data == null { return }
+    if a.memory != null { stp_memory_free(a.memory.(*Stp_Memory), data); return }
+    var target = (data - 16).(*Stp_Rx_Block)
+    target.used = 0
+    for pos := 0.(uint64); pos < a.bytes {
+        var b = (a.data + pos).(*Stp_Rx_Block)
+        var after = pos + b.bytes
+        if b.used == 0 && after < a.bytes {
+            var next = (a.data + after).(*Stp_Rx_Block)
+            if next.used == 0 { b.bytes += next.bytes } else { pos += b.bytes }
+        } else { pos += b.bytes }
+    }
+}
+// Preserve the old allocation on failure. Caller supplies its initialized byte count.
+func stp_rx_resize(a *Stp_Rx_Arena, old [*]uint8, initialized uint64, bytes uint64) [*]uint8 {
+    if a.memory != null { return stp_memory_resize(a.memory.(*Stp_Memory), old, initialized, bytes) }
+    // Check before rounding, including the in-place path.
+    if bytes > 0xffff_ffff_ffff_ffe0 || initialized > bytes { return null }
+    if old != null {
+        var b = (old - 16).(*Stp_Rx_Block)
+        var need = ((bytes + 7) & 0xffff_ffff_ffff_fff8) + 16
+        if b.bytes >= need { return old }
+        var after = (b.(uintptr) - a.data.(uintptr)).(uint64) + b.bytes
+        if after < a.bytes {
+            var next = (a.data + after).(*Stp_Rx_Block)
+            if next.used == 0 && b.bytes + next.bytes >= need {
+                b.bytes += next.bytes
+                var remain = b.bytes - need
+                if remain >= 24 {
+                    var rest = (b.([*]uint8) + need).(*Stp_Rx_Block)
+                    rest.bytes = remain; rest.used = 0; b.bytes = need
+                }
+                return old
+            }
+        }
+    }
+    var fresh = stp_rx_alloc(a, bytes)
+    if fresh == null { return null }
+    if initialized != 0 { stp_copy(fresh, old, initialized) }
+    stp_rx_free(a, old)
+    return fresh
+}

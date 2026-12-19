@@ -1,0 +1,137 @@
+// STP minimum TU 175, stage 1: the receiver accepts what a 175-byte TU carries.
+// Mirrors the Rust reference checks min_tu_derived_values,
+// receiver_accepts_the_minimum_plaintext_and_acks and
+// message_at_the_minimum_tu_decodes_with_repairs (receiver side only).
+//   8.exe stp_eight/tests/min_tu_175.8 -out build/tests/min_tu_175 -run
+using #import _ "../stp/noise"
+using #import _ "../stp/noise_incremental"
+using #import _ "../stp/packet_crypto"
+using #import _ "../stp/association"
+using #import _ "../stp/receive/receiver"
+using #import _ "../stp/wirehair/codec"
+using #import _ "../stp/wire"
+#import fmt "format"
+
+#local var arena [3145728]uint64
+#local var enc_arena [3145728]uint64
+#local var data [2097152]uint8
+#local var r Stp_Receiver
+
+#local func finish(w *Stp_Noise_Work, budget uint64) void {
+    var calls uint64 = 0
+    for w.status == 1 { stp_noise_work_step(w, budget); calls += 1; assert(calls < 5000000) }
+}
+
+// Encode a unit at width `width`, drop the first `drop` sources, send the rest and
+// then repairs. Returns the number of repairs that were needed to complete.
+#local func coded_unit(id uint64, offset uint64, len uint64, width uint64, root uint64, total uint64, drop uint64) uint64 {
+    var e Stp_Wh_Codec
+    assert(stp_wh_create(*e, 1, len, width, enc_arena.data.([*]uint8), sizeof(enc_arena)) == STP_WH_SUCCESS)
+    assert(stp_wh_encoder_feed(*e, data.data + offset, len) == STP_WH_SUCCESS)
+    var symbol [65535]uint8
+    var written uint64
+    var f Stp_Frame
+    var out Stp_Receive_Result
+    f.kind = 4; f.id = id; f.unit_len = len; f.block_bytes = width
+    if total != 0 { f.kind = 6; f.root_id = root; f.total = total; f.unit_offset = offset }
+    var k = (len + width - 1) / width
+    var block uint64 = drop
+    for count := 0.(uint64); count < k + 64 {
+        assert(stp_wh_encode(*e, block, symbol.data, width, *written) == STP_WH_SUCCESS)
+        f.block_id = block; f.data = symbol.data; f.data_len = written
+        assert(stp_symbol_valid(*f))
+        var result = stp_receive_frame(*r, *f, 100 + count, 1000, *out)
+        assert((result & (STP_RX_CLOSE | STP_RX_WITHHOLD)) == 0)
+        if result == STP_RX_COMPLETE {
+            var expected_len = len
+            if total != 0 { expected_len = total }
+            assert(out.len == expected_len && stp_equal(out.data, data.data, expected_len))
+            stp_receive_release(*r)
+            if block < k { return 0 }
+            return block - k + 1
+        }
+        if stp_rx_find(*r, id).done != 0 { return 1000 }
+        block += 1; count += 1
+    }
+    assert(false)
+    return 0
+}
+
+#local func symbol(kind uint64, len uint64, width uint64, total uint64) bool {
+    var f Stp_Frame
+    f.kind = kind; f.id = 1; f.unit_len = len; f.block_bytes = width; f.block_id = 0
+    f.data = data.data; f.data_len = width
+    if len < width { f.data_len = len }
+    if kind == 6 { f.root_id = 2; f.total = total; f.unit_offset = 0 }
+    return stp_symbol_valid(*f)
+}
+
+func main() void {
+    // Derived values (spec table): 175 = ACK 174 + 1; 153; 116; 117; 18079.
+    assert(STP_MIN_TU_BYTES == 6 + 152 + 16 + 1)
+    assert(STP_MIN_DATA_BYTES == STP_MIN_TU_BYTES - 6 - 16 && STP_MIN_DATA_BYTES == 153)
+    assert(STP_MIN_SYMBOL_BYTES == STP_MIN_DATA_BYTES - 37 && STP_MIN_SYMBOL_BYTES == 116)
+    assert(STP_MIN_UNIT_BYTES == STP_MIN_SYMBOL_BYTES + 1 && STP_MIN_UNIT_BYTES == 117)
+    assert(STP_MAX_SOURCE_BLOCKS == (STP_MAX_UNIT_BYTES + 115) / 116 && STP_MAX_SOURCE_BLOCKS == 18079)
+    assert(2 * STP_MIN_UNIT_BYTES == 234 && STP_MIN_SYMBOL_BYTES * 256 == 29696)
+    // K_up(1 GiB) at 116/117 fits u32.
+    var n uint64 = STP_MAX_MESSAGE_BYTES / 117
+    assert(n + (STP_MAX_MESSAGE_BYTES - n) / 116 == 18354560)
+    // The bitmap of the largest unit fits the 4096-byte original-storage page.
+    assert(sizeof(Stp_Wh_Codec).(uint64) + (18079 + 7) / 8 <= 4096)
+
+    // Packet class by size: 152 is an ACK (174 B), 153 is data (175 B), 151 is rejected.
+    var a [32]uint8; var b [32]uint8; var ae [32]uint8; var be [32]uint8; var bp [32]uint8
+    for i := 0; i < 32 { a[i] = (i + 1).(uint8); b[i] = (i + 33).(uint8); ae[i] = (i + 65).(uint8); be[i] = (i + 97).(uint8); i += 1 }
+    stp_x25519_public(b.data, bp.data)
+    var wi Stp_Noise_Work; var wr Stp_Noise_Work; var wf Stp_Noise_Work
+    stp_noise_work_begin_initiate(*wi, a.data, ae.data, bp.data); finish(*wi, 100000)
+    assert(wi.status == 2 && wi.output_len == 359)
+    stp_noise_work_begin_respond(*wr, b.data, be.data, wi.output.data, 359); finish(*wr, 100000)
+    assert(wr.status == 2 && wr.result.valid)
+    stp_noise_work_begin_finish(*wf, *wi.noise, wr.output.data, 62); finish(*wf, 100000)
+    assert(wf.status == 2 && wf.result.valid)
+    var tx Stp_Packet_Crypto; var rx Stp_Packet_Crypto
+    stp_packet_crypto_init(*tx, *wf.result); stp_packet_crypto_init(*rx, *wr.result)
+    var plain [490]uint8; var packet [512]uint8; var decoded [490]uint8; var nonce uint64 = 0
+    for i := 0; i < 490 { plain[i] = i.(uint8); i += 1 }
+    assert(stp_packet_seal(*tx, 0x1234, STP_ACK_SPACE, 10, plain.data, 152, packet.data))
+    assert(stp_packet_open(*rx, 0x1234, 10, packet.data, 174, decoded.data, *nonce) == 2 && nonce == STP_ACK_SPACE)
+    assert(stp_packet_seal(*tx, 0x1234, 0, 11, plain.data, 153, packet.data))
+    assert(stp_packet_open(*rx, 0x1234, 11, packet.data, 175, decoded.data, *nonce) == 3 && nonce == 0)
+    assert(stp_equal(plain.data, decoded.data, 153))
+    assert(stp_packet_seal(*tx, 0x1234, 1, 12, plain.data, 151, packet.data))
+    assert(stp_packet_open(*rx, 0x1234, 12, packet.data, 173, decoded.data, *nonce) == 1)
+    assert(stp_packet_seal(*tx, 0x1234, 2, 13, plain.data, 490, packet.data))
+    assert(stp_packet_open(*rx, 0x1234, 13, packet.data, 512, decoded.data, *nonce) == 3)
+
+    // Symbol geometry: width >= 116, kind-6 extent >= 117, K <= 18079.
+    assert(symbol(4, 3300, 116, 0) && !symbol(4, 3300, 115, 0))
+    assert(symbol(6, 117, 116, 300) && !symbol(6, 116, 115, 300) && !symbol(6, 3300, 115, 9000))
+    assert(symbol(4, STP_MAX_UNIT_BYTES, 116, 0))
+    assert(!symbol(4, STP_MAX_UNIT_BYTES + 1, 116, 0))
+    assert(symbol(4, 445 * 3, 445, 0) && symbol(6, 446, 445, 9000))
+
+    // A message at payload 153 (width 116) decodes after losing sources to repairs.
+    for i := 0; i < 2097152 { data[i] = ((i * 37 + (i >> 4)) % 251).(uint8); i += 1 }
+    assert(stp_receiver_init(*r, 2097152, arena.data.([*]uint8), sizeof(arena)))
+    var repairs = coded_unit(1, 0, 3300, 116, 0, 0, 3)
+    fmt.Println("3300 B at width 116, 3 sources lost: repairs {}", repairs)
+    assert(repairs >= 3)
+    repairs = coded_unit(2, 0, 65536, 116, 0, 0, 10)
+    fmt.Println("64 KiB at width 116, 10 sources lost: repairs {}", repairs)
+    assert(repairs >= 10)
+    // Kind 6: a 300-byte root as extents of 117 and 183 bytes at width 116.
+    assert(coded_unit(7, 0, 117, 116, 9, 300, 0) == 1000)
+    assert(coded_unit(8, 117, 183, 116, 9, 300, 0) == 0)
+    fmt.Println("kind 6 root from a 117-byte extent: complete")
+    // Whole 2 MiB unit at width 116: K = 18079, all originals (prefix path).
+    assert(coded_unit(4, 0, STP_MAX_UNIT_BYTES, 116, 0, 0, 0) == 0)
+    fmt.Println("2 MiB at width 116 (K 18079) originals: complete")
+    repairs = coded_unit(5, 0, STP_MAX_UNIT_BYTES, 116, 0, 0, 40)
+    fmt.Println("2 MiB at width 116, 40 sources lost: repairs {}", repairs)
+    assert(repairs >= 40 && repairs < 1000)
+    // The old geometry still decodes.
+    assert(coded_unit(6, 0, 65536, 445, 0, 0, 5) >= 5)
+    fmt.Println("min TU 175 stage 1 receiver: passed")
+}

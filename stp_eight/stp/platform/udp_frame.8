@@ -1,0 +1,145 @@
+// Pure, bounded IPv6/UDP framing. No kernel, allocation, or retained packet borrow.
+// This adapter deliberately accepts only fixed-header unfragmented UDP: extension
+// headers (including fragments) are rejected rather than parsed at a false offset.
+#import mem "mem"
+type Stp_Ipv6_Udp struct { data [*]uint8; len uint64; dscp uint64; ce bool }
+
+#local func word(p [*]uint8, at uint64) uint64 { return (p[at].(uint64) << 8) | p[at + 1].(uint64) }
+#local func put(p [*]uint8, at uint64, value uint64) void { p[at] = (value >> 8).(uint8); p[at + 1] = value.(uint8) }
+#local func equal16(a [*]uint8, b [*]uint8) bool {
+   var different uint64 = 0
+   var i uint64 = 0
+   for i < 16 { different |= (a[i] ^ b[i]).(uint64); i += 1 }
+   return different == 0
+}
+#local func fold(sum uint64) uint64 {
+   for (sum >> 16) != 0 { sum = (sum & 65535) + (sum >> 16) }
+   return sum
+}
+// Includes pseudoheader, UDP checksum word, and a zero-padded odd tail.
+func stp_ipv6_udp_sum(packet [*]uint8, udp_len uint64) uint64 {
+   var sum = 17 + udp_len
+   var i uint64 = 8
+   for i < 40 { sum += word(packet, i); i += 2 }
+   i = 40
+   for i + 1 < 40 + udp_len { sum += word(packet, i); i += 2 }
+   if (udp_len & 1) != 0 { sum += packet[39 + udp_len].(uint64) << 8 }
+   return fold(sum)
+}
+// Returns total packet bytes, or 0 for any invalid input.
+func stp_ipv6_udp_build(dst []uint8, local [*]uint8, remote [*]uint8, local_port uint64, remote_port uint64, payload []uint8, dscp uint64, ecn bool) uint64 {
+   return stp_ipv6_udp_build_checksum(dst, local, remote, local_port, remote_port, payload, dscp, ecn, true)
+}
+// checksum=false leaves the UDP checksum field zero: only for a consumer that
+// rebuilds the headers itself (a kernel UDP socket), never for raw IPv6 output.
+func stp_ipv6_udp_build_checksum(dst []uint8, local [*]uint8, remote [*]uint8, local_port uint64, remote_port uint64, payload []uint8, dscp uint64, ecn bool, checksum bool) uint64 {
+   var m = payload.count.(uint64)
+   if local == null || remote == null || dst.data == null || payload.data == null || m > 9216 || m == 0 || dst.count.(uint64) < 48 + m || local_port == 0 || local_port > 65535 || remote_port == 0 || remote_port > 65535 || dscp > 63 { return 0 }
+   var length = m + 8
+   var tc = (dscp << 2) | 2
+   if ecn { tc |= 3 }
+   var out = dst.data
+   var i uint64 = 0
+   for i < 48 { out[i] = 0; i += 1 }
+   out[0] = (0x60 | (tc >> 4)).(uint8); out[1] = (tc << 4).(uint8)
+   put(out, 4, length); out[6] = 17; out[7] = 64
+   i = 0
+   for i < 16 { out[8 + i] = local[i]; out[24 + i] = remote[i]; i += 1 }
+   put(out, 40, local_port); put(out, 42, remote_port); put(out, 44, length)
+   mem.PtrCopy(dst: (out + 48).(rawptr), src: payload.data.(rawptr), count: m.(ssize))
+   if checksum {
+      var sum = stp_ipv6_udp_sum(out, length) ^ 65535
+      if sum == 0 { sum = 65535 }
+      put(out, 46, sum)
+   }
+   return m + 48
+}
+
+// Neutral IPv6-only receive view. Payload borrows the caller's copied record;
+// endpoint bytes are copied. enqueue_ticks is producer ticks, NOT nanoseconds.
+// Pure parsing leaves it zero; the owned ring adapter fills it on accepted RX.
+type Stp_Ipv6_Udp_From struct {
+   payload Stp_Ipv6_Udp
+   source [16]uint8
+   destination [16]uint8
+   source_port uint64
+   destination_port uint64
+   enqueue_ticks uint64
+}
+func stp_ipv6_udp_from_clear(out *Stp_Ipv6_Udp_From) void {
+   out.payload.data = null; out.payload.len = 0; out.payload.dscp = 0; out.payload.ce = false
+   out.source_port = 0; out.destination_port = 0; out.enqueue_ticks = 0
+   var i uint64 = 0
+   for i < 16 { out.source[i] = 0; out.destination[i] = 0; i += 1 }
+}
+// General API is IPv6 unicast only: no unspecified, multicast, or v4-mapped
+// tuples. This does not retroactively change the historical strict API policy.
+func stp_ipv6_udp_unicast(address [*]uint8) bool {
+   if address == null || address[0] == 255 { return false }
+   var nonzero uint64 = 0
+   var prefix uint64 = 0
+   var i uint64 = 0
+   for i < 16 {
+      nonzero |= address[i].(uint64)
+      if i < 10 { prefix |= address[i].(uint64) }
+      i += 1
+   }
+   if nonzero == 0 || (prefix == 0 && address[10] == 255 && address[11] == 255) { return false }
+   return true
+}
+// Shared fixed-header validation, including exact local endpoint and checksum.
+#local func parse_local(packet []uint8, local [*]uint8, local_port uint64, out *Stp_Ipv6_Udp) bool {
+   out.data = null; out.len = 0; out.dscp = 0; out.ce = false
+   var m = packet.count.(uint64)
+   if packet.data == null || local == null || m < 49 || m > 9264 || (packet.data[0] >> 4) != 6 || packet.data[6] != 17 { return false }
+   var p = packet.data
+   var length = word(p, 4)
+   if length < 9 || length != m - 40 || word(p, 44) != length || word(p, 46) == 0 { return false }
+   if word(p, 42) != local_port || !equal16(p + 24, local) { return false }
+   if stp_ipv6_udp_sum(p, length) != 65535 { return false }
+   var tc = ((p[0] & 15).(uint64) << 4) | (p[1] >> 4).(uint64)
+   out.data = p + 48; out.len = length - 8; out.dscp = tc >> 2; out.ce = (tc & 3) == 3
+   return true
+}
+// Existing strict signature and byte policy: remote is NEVER a wildcard.
+func stp_ipv6_udp_parse(packet []uint8, local [*]uint8, remote [*]uint8, local_port uint64, remote_port uint64, out *Stp_Ipv6_Udp) bool {
+   out.data = null; out.len = 0; out.dscp = 0; out.ce = false
+   var m = packet.count.(uint64)
+   if remote == null || packet.data == null || m < 49 || m > 9264 { return false }
+   if word(packet.data, 40) != remote_port || !equal16(packet.data + 8, remote) { return false }
+   return parse_local(packet, local, local_port, out)
+}
+func stp_ipv6_udp_parse_from(packet []uint8, local [*]uint8, local_port uint64, out *Stp_Ipv6_Udp_From) bool {
+   stp_ipv6_udp_from_clear(out)
+   var m = packet.count.(uint64)
+   if local_port == 0 || local_port > 65535 || !stp_ipv6_udp_unicast(local) || packet.data == null || m < 49 || m > 9264 { return false }
+   if word(packet.data, 40) == 0 || !stp_ipv6_udp_unicast(packet.data + 8) { return false }
+   if !parse_local(packet, local, local_port, *out.payload) { return false }
+   var i uint64 = 0
+   for i < 16 { out.source[i] = packet.data[8 + i]; out.destination[i] = packet.data[24 + i]; i += 1 }
+   out.source_port = word(packet.data, 40); out.destination_port = local_port
+   return true
+}
+// Structural relevance only, NOT authentication or authority to change connection,
+// route, MTU, or keys. No extension walking, quoted payload copy, or retained borrow.
+// A truncated quote need only include the original IPv6/UDP headers; its original
+// UDP checksum cannot be verified without the missing payload. The enclosing ICMP
+// checksum, including the IPv6 pseudoheader and an odd final byte, is always checked.
+func stp_ipv6_icmp_port_unreachable_matches(packet []uint8, local [*]uint8, remote [*]uint8, local_port uint64, remote_port uint64) bool {
+   var m = packet.count.(uint64)
+   if packet.data == null || local == null || remote == null || local_port == 0 || local_port > 65535 || remote_port == 0 || remote_port > 65535 || m < 96 || m > 9264 { return false }
+   var p = packet.data
+   if (p[0] >> 4) != 6 || p[6] != 58 || word(p, 4) != m - 40 { return false }
+   if !equal16(p + 8, remote) || !equal16(p + 24, local) || p[40] != 1 || p[41] != 4 { return false }
+   if (p[48] >> 4) != 6 || p[54] != 17 || !equal16(p + 56, local) || !equal16(p + 72, remote) { return false }
+   var length = word(p, 52)
+   if length < 9 || length > 9224 || word(p, 92) != length || m - 88 > length || word(p, 94) == 0 { return false }
+   if word(p, 88) != local_port || word(p, 90) != remote_port { return false }
+   var sum = 58 + m - 40
+   var i uint64 = 8
+   for i < 40 { sum += word(p, i); i += 2 }
+   i = 40
+   for i + 1 < m { sum += word(p, i); i += 2 }
+   if (m & 1) != 0 { sum += p[m - 1].(uint64) << 8 }
+   return fold(sum) == 65535
+}

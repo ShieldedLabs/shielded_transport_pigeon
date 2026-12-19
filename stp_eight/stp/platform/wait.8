@@ -1,0 +1,242 @@
+// Platform wakes for the fixed-record application boundary (port of
+// fulcra/stp_wait.lbc, Linux branch). Waiting happens only on the calling
+// thread, under caller-chosen timeouts; the library owns no thread.
+using #import _ "atomic"
+
+// Pure checked ns -> absolute tick conversion. hz must be nonzero and <= 1GHz;
+// otherwise the contract is violated (panic), units never change silently.
+func stp_wait_deadline_at(now uint64, timeout_ns uint64, hz uint64) uint64 {
+   if hz == 0 || hz > 1000000000 { panic("stp_wait_deadline_at: unsupported tick rate") }
+   var seconds = timeout_ns / 1000000000
+   var fraction = ((timeout_ns - seconds * 1000000000) * hz + 999999999) / 1000000000
+   var limit = 0xffff_ffff_ffff_ffff - now
+   if seconds > limit / hz { return 0xffff_ffff_ffff_ffff }
+   var whole = seconds * hz
+   if fraction > limit - whole { return 0xffff_ffff_ffff_ffff }
+   return now + whole + fraction
+}
+
+#if #config.target_os == .linux {
+   using #import _ "linux"
+
+   type Stp_Ready struct { generation uint32; waiters uint32 }
+   func stp_ready_init(r *Stp_Ready) void { r.generation = 1; r.waiters = 0 }
+   func stp_ready_notify(r *Stp_Ready) void {
+      stp_atomic_add32(*r.generation, 1)
+      if stp_atomic_load32(*r.waiters) != 0 {
+         // FUTEX_WAKE_PRIVATE, all waiters.
+         stp_linux_call(STP_SYS_FUTEX, stp_linux_addr(*r.generation), 129, 2147483647, 0, 0, 0)
+      }
+   }
+   // Begin/recheck/wait is exposed separately so external event loops compose
+   // readiness without a lost wake. Wait handles EINTR/EAGAIN/spurious wakes.
+   func stp_ready_observe(r *Stp_Ready) uint32 { return stp_atomic_load32(*r.generation) }
+   func stp_ready_wait(r *Stp_Ready, observed uint32) uint32 {
+      stp_atomic_add32(*r.waiters, 1)
+      var current = stp_ready_observe(r)
+      for current == observed {
+         // FUTEX_WAIT_PRIVATE
+         stp_linux_call(STP_SYS_FUTEX, stp_linux_addr(*r.generation), 128, observed.(uint64), 0, 0, 0)
+         current = stp_ready_observe(r)
+      }
+      stp_atomic_add32(*r.waiters, 0xffff_ffff)
+      return current
+   }
+
+   type Stp_Network_Wake struct { fd sint64; pending uint64 }
+   func stp_network_wake_init(w *Stp_Network_Wake) bool {
+      w.pending = 0
+      w.fd = stp_linux_call(STP_SYS_EVENTFD2, 0, 0x80800, 0, 0, 0, 0)   // EFD_NONBLOCK|EFD_CLOEXEC
+      return w.fd >= 0
+   }
+   func stp_network_wake_notify(w *Stp_Network_Wake) void {
+      if stp_atomic_swap(*w.pending, 1) != 0 { return }
+      var one uint64 = 1
+      var result sint64 = -4
+      for result == -4 { result = stp_linux_call(STP_SYS_WRITE, w.fd.(uint64), stp_linux_addr(*one), 8, 0, 0, 0) }
+   }
+   // Waits for socket readability, a wake, or timeout. Raw ppoll result.
+   func stp_network_wake_wait(w *Stp_Network_Wake, socket sint64, timeout_ns uint64) sint64 {
+      var fds [2]uint64
+      fds[0] = (socket.(uint64) & 0xffff_ffff) | (1 << 32)
+      fds[1] = (w.fd.(uint64) & 0xffff_ffff) | (1 << 32)
+      var ts [2]uint64
+      ts[0] = timeout_ns / 1000000000
+      ts[1] = timeout_ns - ts[0] * 1000000000
+      var result = stp_linux_call(STP_SYS_PPOLL, stp_linux_addr(*fds), 2, stp_linux_addr(*ts), 0, 8, 0)
+      if ((fds[1] >> 48) & 1) != 0 {
+         var count uint64 = 0
+         stp_linux_call(STP_SYS_READ, w.fd.(uint64), stp_linux_addr(*count), 8, 0, 0, 0)
+      }
+      // Matches upstream: owner rechecks commands after return, before another wait.
+      stp_atomic_swap(*w.pending, 0)
+      return result
+   }
+   func stp_network_wake_close(w *Stp_Network_Wake) void {
+      if w.fd >= 0 { stp_linux_close(w.fd); w.fd = -1 }
+   }
+} else {
+   #if #config.target_os == .windows {
+      #local const kernel = #library("kernel32.dll", system: true)
+      // WaitOnAddress/WakeByAddressAll are not kernel32 exports; Windows 8+ provides them in the synch API set
+      // (the DLL synchronization.lib imports), resolved by the OS loader.
+      #local const synch = #library("api-ms-win-core-synch-l1-2-0.dll", system: true)
+      #local const winsock = #library("ws2_32.dll", system: true)
+      #local func wait_address(address rawptr, compare rawptr, bytes usize, milliseconds uint32) sint32 #extern(synch, "WaitOnAddress")
+      #local func wake_address(address rawptr) void #extern(synch, "WakeByAddressAll")
+      #local func create_event(security rawptr, manual sint32, initial sint32, name rawptr) rawptr #extern(kernel, "CreateEventW")
+      #local func set_event(event rawptr) sint32 #extern(kernel, "SetEvent")
+      #local func reset_event(event rawptr) sint32 #extern(kernel, "ResetEvent")
+      #local func close_handle(event rawptr) sint32 #extern(kernel, "CloseHandle")
+      #local func wait_handles(count uint32, handles [*]rawptr, all sint32, milliseconds uint32) uint32 #extern(kernel, "WaitForMultipleObjects")
+      #local func event_select(socket uint64, event rawptr, mask sint32) sint32 #extern(winsock, "WSAEventSelect")
+      #local func network_events(socket uint64, event rawptr, events rawptr) sint32 #extern(winsock, "WSAEnumNetworkEvents")
+
+      type Stp_Ready struct { generation uint32; waiters uint32 }
+      func stp_ready_init(r *Stp_Ready) void { r.generation = 1; r.waiters = 0 }
+      func stp_ready_observe(r *Stp_Ready) uint32 { return stp_atomic_load32(*r.generation) }
+      func stp_ready_notify(r *Stp_Ready) void {
+         stp_atomic_add32(*r.generation, 1)
+         if stp_atomic_load32(*r.waiters) != 0 { wake_address((*r.generation).(rawptr)) }
+      }
+      func stp_ready_wait(r *Stp_Ready, observed uint32) uint32 {
+         stp_atomic_add32(*r.waiters, 1)
+         var current = stp_ready_observe(r)
+         for current == observed {
+            // OS parking, no polling/spinning; publication is always rechecked.
+            if wait_address((*r.generation).(rawptr), (*observed).(rawptr), 4, 0xffffffff) == 0 {
+               panic("STP WaitOnAddress failed")
+            }
+            current = stp_ready_observe(r)
+         }
+         stp_atomic_add32(*r.waiters, 0xffff_ffff)
+         return current
+      }
+      type Stp_Network_Wake struct { fd sint64; pending uint64; socket_event rawptr }
+      func stp_network_wake_init(w *Stp_Network_Wake) bool {
+         w.fd = -1; w.pending = 0; w.socket_event = null
+         var event = create_event(null, 1, 0, null)
+         if event == null { return false }
+         var socket_event = create_event(null, 1, 0, null)
+         if socket_event == null { close_handle(event); return false }
+         w.fd = event.(uint64).(sint64); w.socket_event = socket_event
+         return true
+      }
+      func stp_network_wake_notify(w *Stp_Network_Wake) void {
+         if stp_atomic_swap(*w.pending, 1) == 0 {
+            if set_event(w.fd.(uint64).(rawptr)) == 0 { panic("STP SetEvent failed") }
+         }
+      }
+      func stp_network_wake_wait(w *Stp_Network_Wake, socket sint64, timeout_ns uint64) sint64 {
+         if w.fd == -1 || w.socket_event == null { return -22 }
+         if event_select(socket.(uint64), w.socket_event, 33) != 0 { return -5 }
+         var handles = [2]rawptr{w.fd.(uint64).(rawptr), w.socket_event}
+         var milliseconds = timeout_ns / 1000000
+         if timeout_ns % 1000000 != 0 { milliseconds += 1 }
+         if milliseconds > 0xffff_fffe { milliseconds = 0xffff_fffe }
+         var result = wait_handles(2, handles.data, 0, milliseconds.(uint32))
+         var events [6]uint64
+         var status = network_events(socket.(uint64), w.socket_event, (*events).(rawptr))
+         var release = event_select(socket.(uint64), null, 0)
+         // Reset before clearing pending: the caller rechecks its queues on return.
+         if reset_event(w.fd.(uint64).(rawptr)) == 0 { return -5 }
+         stp_atomic_swap(*w.pending, 0)
+         if status != 0 || release != 0 { return -5 }
+         if result == 258 { return 0 }
+         if result <= 1 { return 1 }
+         return -5
+      }
+      func stp_network_wake_close(w *Stp_Network_Wake) void {
+         if w.fd != -1 { close_handle(w.fd.(uint64).(rawptr)); w.fd = -1 }
+         if w.socket_event != null { close_handle(w.socket_event); w.socket_event = null }
+      }
+   } else {
+      #if #config.target_os == .macos {
+         #local const system = #library("/usr/lib/libSystem.B.dylib", system: true)
+         #local func ulock_wait(operation uint32, address rawptr, value uint64, microseconds uint32) sint32 #extern(system, "__ulock_wait")
+         #local func ulock_wake(operation uint32, address rawptr, value uint64) sint32 #extern(system, "__ulock_wake")
+         #local func make_pipe(fds *[2]sint32) sint32 #extern(system, "pipe")
+         #local func control(fd sint32, command sint32, value sint32) sint32 #extern(system, "fcntl")
+         #local func close_fd(fd sint32) sint32 #extern(system, "close")
+         #local func write_fd(fd sint32, data rawptr, bytes uint64) sint64 #extern(system, "write")
+         #local func read_fd(fd sint32, data rawptr, bytes uint64) sint64 #extern(system, "read")
+         #local func poll_fds(fds rawptr, count uint32, milliseconds sint32) sint32 #extern(system, "poll")
+         #local func last_error() *sint32 #extern(system, "__error")
+
+         type Stp_Ready struct { generation uint32; waiters uint32 }
+         func stp_ready_init(r *Stp_Ready) void { r.generation = 1; r.waiters = 0 }
+         func stp_ready_observe(r *Stp_Ready) uint32 { return stp_atomic_load32(*r.generation) }
+         func stp_ready_notify(r *Stp_Ready) void {
+            stp_atomic_add32(*r.generation, 1)
+            if stp_atomic_load32(*r.waiters) != 0 {
+               // UL_COMPARE_AND_WAIT | ULF_WAKE_ALL. No address-bound OS allocation.
+               var result = ulock_wake(0x101, (*r.generation).(rawptr), 0)
+               // ENOENT means the last waiter has already resumed.
+               if result < 0 && last_error().* != 2 { panic("STP ulock wake failed") }
+            }
+         }
+         func stp_ready_wait(r *Stp_Ready, observed uint32) uint32 {
+            stp_atomic_add32(*r.waiters, 1)
+            var current = stp_ready_observe(r)
+            for current == observed {
+               var result = ulock_wait(1, (*r.generation).(rawptr), observed.(uint64), 0)
+               if result < 0 {
+                  var error = last_error().*
+                  // EINTR is retried. XNU returns success when the value changed;
+                  // EFAULT is an invalid address, not a spurious wake.
+                  if error != 4 { panic("STP ulock wait failed") }
+               }
+               current = stp_ready_observe(r)
+            }
+            stp_atomic_add32(*r.waiters, 0xffff_ffff)
+            return current
+         }
+         type Stp_Network_Wake struct { fd sint64; pending uint64; write_end sint64 }
+         func stp_network_wake_init(w *Stp_Network_Wake) bool {
+            w.fd = -1; w.write_end = -1; w.pending = 0
+            var fds [2]sint32
+            if make_pipe(*fds) != 0 { return false }
+            // Darwin O_NONBLOCK=4 and FD_CLOEXEC=1, on both pipe ends.
+            for fd in fds {
+               var flags = control(fd, 3, 0)
+               if flags < 0 || control(fd, 4, flags | 4) != 0 || control(fd, 2, 1) != 0 {
+                  close_fd(fds[0]); close_fd(fds[1]); return false
+               }
+            }
+            w.fd = fds[0].(sint64); w.write_end = fds[1].(sint64)
+            return true
+         }
+         func stp_network_wake_notify(w *Stp_Network_Wake) void {
+            if stp_atomic_swap(*w.pending, 1) != 0 { return }
+            var one uint8 = 1
+            var result sint64 = -1
+            for {
+               result = write_fd(w.write_end.(sint32), (*one).(rawptr), 1)
+               if result >= 0 || last_error().* != 4 { break }
+            }
+            if result < 0 && last_error().* != 35 { panic("STP pipe wake failed") }
+         }
+         func stp_network_wake_wait(w *Stp_Network_Wake, socket sint64, timeout_ns uint64) sint64 {
+            var fds [2]uint64
+            fds[0] = socket.(uint64) & 0xffff_ffff | (1 << 32)
+            fds[1] = w.fd.(uint64) & 0xffff_ffff | (1 << 32)
+            var milliseconds = timeout_ns / 1000000
+            if timeout_ns % 1000000 != 0 { milliseconds += 1 }
+            if milliseconds > 0x7fff_ffff { milliseconds = 0x7fff_ffff }
+            var result = poll_fds((*fds).(rawptr), 2, milliseconds.(sint32))
+            if (fds[1] >> 48 & 1) != 0 {
+               var bytes [128]uint8
+               read_fd(w.fd.(sint32), (*bytes).(rawptr), 128)
+            }
+            stp_atomic_swap(*w.pending, 0)
+            return result.(sint64)
+         }
+         func stp_network_wake_close(w *Stp_Network_Wake) void {
+            if w.fd >= 0 { close_fd(w.fd.(sint32)); w.fd = -1 }
+            if w.write_end >= 0 { close_fd(w.write_end.(sint32)); w.write_end = -1 }
+         }
+      } else {
+         #error("STP wait backend supports Linux, macOS and Windows")
+      }
+   }
+}

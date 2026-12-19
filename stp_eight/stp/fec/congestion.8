@@ -1,0 +1,286 @@
+// Ported from fec/congestion.lbc; Shielded Labs STP wire6 (MIT); STP 5.0.0 curve.
+using #import _ "math"
+const STP_CC_MAX_RATE_UPPS = 1000000000000
+const STP_DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND = 131072000
+// The least rate a congestion event or clamp leaves (100 packets/s).
+const STP_RATE_FLOOR_UPPS = 100000000
+// How long a pump with active transfer work sleeps before it checks again
+// (STP 5.0.0 ACTIVE_RETRY_NS: shorter sleeps trigger hypervisor stalls).
+const STP_ACTIVE_RETRY_NS = 500000
+// STP 5.0.0 ship::CC. The least regrowth slope is the event class's
+// (stp_cc_regrowth_uppsps); there is no policy minimum growth.
+type StpCongestionPolicy struct {
+    beta float64
+    recovery_rtts uint64
+    rate_rp float64
+    rate_pg float64
+    rate_gs float64
+    time_pg float64
+    time_gs float64
+    loss_threshold uint64
+    loss_timeout_rtts float64
+    event_guard_rtts float64
+    initial_rate_upps uint64
+    max_growth_uppsps float64
+    relative_growth_per_rtt float64
+}
+
+func stp_cc_default_policy() StpCongestionPolicy {
+    var c StpCongestionPolicy
+    (c).beta = (0.8).(float64)
+    (c).recovery_rtts = (9).(uint64)
+    (c).rate_rp = (0.92).(float64)
+    (c).rate_pg = (1.02).(float64)
+    (c).rate_gs = (2.0).(float64)
+    (c).time_pg = (6.0).(float64)
+    (c).time_gs = (10.0).(float64)
+    (c).loss_threshold = (2).(uint64)
+    (c).loss_timeout_rtts = (2.0).(float64)
+    (c).event_guard_rtts = (0.5).(float64)
+    (c).initial_rate_upps = (100000000).(uint64)
+    (c).max_growth_uppsps = (1000000000.0).(float64)
+    (c).relative_growth_per_rtt = (0.015).(float64)
+    return c
+}
+
+func stp_cc_next_service_deadline(now uint64, due uint64) uint64 {
+    if (due <= now) {
+        return stp_math_add(now, (500000).(uint64))
+    }
+    return due
+}
+
+func stp_cc_rate_mul_div(rate uint64, multiplier uint64, divisor uint64) uint64 {
+    return stp_math_mul_div(rate, multiplier, divisor, (0).(uint64))
+}
+
+// Least slope of the rate curve after an event of class at anchor_upps (STP 5.0.0
+// regrowth): 7% of the anchor per second up to 2000 packets/s/s, plus 200
+// packets/s/s after CE marks. class: 0 loss, 1 CE marks.
+func stp_cc_regrowth_uppsps(class uint64, anchor_upps float64) float64 {
+    // f64::min: a NaN operand yields the other.
+    var congestive float64 = stp_math_fmin(((anchor_upps * (70.0).(float64)) / (1000.0).(float64)), (2000000000.0).(float64))
+    if (class == 1) {
+        return (congestive + (200000000.0).(float64))
+    }
+    return congestive
+}
+
+// The RTT that times the rate curve: the smoothed RTT up to 100 ms, then each
+// further 100 ms counts for less (200 -> 150, 300 -> 180, 400 -> 210, 600 ->
+// 240 ms, then 15%). Integer interpolation as upstream curve_rtt_ns.
+func stp_cc_curve_rtt_ns(rtt_ns uint64) uint64 {
+    var ms uint64 = (1000000).(uint64)
+    if (rtt_ns <= (100 * ms)) {
+        return rtt_ns
+    }
+    if (rtt_ns <= (200 * ms)) {
+        return ((100 * ms) + (((rtt_ns - (100 * ms)) * (50 * ms)) / (100 * ms)))
+    }
+    if (rtt_ns <= (300 * ms)) {
+        return ((150 * ms) + (((rtt_ns - (200 * ms)) * (30 * ms)) / (100 * ms)))
+    }
+    if (rtt_ns <= (400 * ms)) {
+        return ((180 * ms) + (((rtt_ns - (300 * ms)) * (30 * ms)) / (100 * ms)))
+    }
+    if (rtt_ns <= (600 * ms)) {
+        return ((210 * ms) + (((rtt_ns - (400 * ms)) * (30 * ms)) / (200 * ms)))
+    }
+    return ((240 * ms) + (((rtt_ns - (600 * ms)) * (15).(uint64)) / (100).(uint64)))
+}
+
+// The time unit K of the rate curve for a smoothed RTT in 100 us units.
+func stp_cc_curve_k_ns(c *StpCongestionPolicy, rtt_mean uint64) uint64 {
+    return ((c).recovery_rtts * stp_cc_curve_rtt_ns((rtt_mean * (100000).(uint64))))
+}
+
+#local type stp_cc_finish_Result struct { v0 uint64; v1 uint64 }
+#local func stp_cc_finish(rate uint64, mode uint64, r float64, t float64, k float64, floor float64, c *StpCongestionPolicy) stp_cc_finish_Result {
+    var ceiling float64 = (c).max_growth_uppsps
+    var min_growth float64 = ((floor / (1000000000.0).(float64)) * t)
+    var absolute float64 = ((r * (c).beta) + (((floor + ceiling) / (1000000000.0).(float64)) * t))
+    var rtt float64 = (k / (((c).recovery_rtts).(float64) * (1000000000.0).(float64)))
+    var relative float64 = (((r * (c).beta) * stp_math_exp((((c).relative_growth_per_rtt * t) / (rtt * (1000000000.0).(float64))))) + min_growth)
+    return stp_cc_finish_Result{v0: stp_math_min(stp_math_min(rate, stp_math_u64(stp_math_fmin(relative, absolute))), (1000000000000).(uint64)), v1: mode}
+}
+
+// Returns (micro-packets/sec, mode ASCII code). R/P/G/S/L exactly upstream
+// cubic_rate_with_options; class is the regrowth class of the last event.
+type stp_cc_cubic_rate_Result struct { v0 uint64; v1 uint64 }
+func stp_cc_cubic_rate(time uint64, anchor uint64, k_ns uint64, c *StpCongestionPolicy, class uint64) stp_cc_cubic_rate_Result {
+    if (k_ns == 0) {
+        return stp_cc_cubic_rate_Result{v0: stp_math_min(anchor, (1000000000000).(uint64)), v1: (82).(uint64)}
+    }
+    var t float64 = (time).(float64)
+    var r float64 = (anchor).(float64)
+    var k float64 = (k_ns).(float64)
+    var floor float64 = stp_cc_regrowth_uppsps(class, r)
+    var drop float64 = (r * ((1.0).(float64) - (c).beta))
+    var min_growth float64 = ((floor / (1000000000.0).(float64)) * t)
+    var linear float64 = ((c).max_growth_uppsps / (1000000000.0).(float64))
+    var rp float64 = (r * (c).rate_rp)
+    var rd float64 = (rp - (r * (c).beta))
+    var rate float64 = (0.0).(float64)
+    var mode uint64 = (82).(uint64)
+    if (t <= k) {
+        var p float64 = ((1.0).(float64) - (t / k))
+        rate = stp_math_fmax(((rp - ((rd * p) * p)) + min_growth), (r * (c).beta))
+    } else {
+        var dt float64 = (t - k)
+        var tp float64 = (((c).time_pg - (1.0).(float64)) * k)
+        var tg float64 = (((c).time_gs - (1.0).(float64)) * k)
+        var rpg float64 = (r * (c).rate_pg)
+        var rgs float64 = (r * (c).rate_gs)
+        var pslope float64 = ((rpg - rp) / tp)
+        if (dt <= tp) {
+            rate = stp_math_fmin(((rp + (pslope * dt)) + min_growth), ((rp + (linear * dt)) + min_growth))
+            mode = (80).(uint64)
+        } else {
+            var gdt float64 = (tg - tp)
+            var a float64 = (((rgs - rpg) - (pslope * gdt)) / (gdt * gdt))
+            if (dt <= tg) {
+                var u float64 = (dt - tp)
+                rate = stp_math_fmin((((rpg + (pslope * u)) + ((a * u) * u)) + min_growth), ((r + (linear * dt)) + min_growth))
+                mode = (71).(uint64)
+            } else {
+                var slope float64 = (pslope + (((2.0).(float64) * a) * gdt))
+                var ks float64 = (k * (3.0).(float64))
+                var amplitude float64 = (drop * (10.0).(float64))
+                var u float64 = (dt - tg)
+                var p float64 = (u / ks)
+                var p2 float64 = (p * p)
+                var p5 float64 = ((p2 * p2) * p)
+                rate = (((rgs + (slope * u)) + ((amplitude * p5) * p5)) + min_growth)
+                var capped float64 = ((r + (linear * dt)) + min_growth)
+                mode = (83).(uint64)
+                if (rate > capped) {
+                    mode = (76).(uint64)
+                }
+                rate = stp_math_fmin(rate, capped)
+            }
+        }
+        if (stp_math_finite(rate) == 0) {
+            rate = r
+        }
+    }
+    var result uint64
+    var outmode uint64
+    var _tuple_1 = stp_cc_finish(stp_math_u64(rate), mode, r, t, k, floor, c)
+    result = _tuple_1.v0
+    outmode = _tuple_1.v1
+    return stp_cc_cubic_rate_Result{v0: result, v1: outmode}
+}
+
+// Age on the new-K curve that first reaches the old-K rate at current. The
+// original upper bound only seeds a doubling search. Returns (age, 1), or (0, 0)
+// when no uint64 age reaches it.
+type stp_cc_rtt_reanchor_age_Result struct { v0 uint64; v1 uint64 }
+func stp_cc_rtt_reanchor_age(current uint64, anchor uint64, old_k uint64, new_k uint64, c *StpCongestionPolicy, class uint64) stp_cc_rtt_reanchor_age_Result {
+    var old_rate uint64
+    var mode uint64
+    var _tuple_2 = stp_cc_cubic_rate(current, anchor, old_k, c, class)
+    old_rate = _tuple_2.v0
+    mode = _tuple_2.v1
+    var lo uint64 = (0).(uint64)
+    var hi uint64 = current
+    if (new_k >= old_k) {
+        lo = current
+        hi = stp_math_add(stp_math_mul(current, (2).(uint64)), new_k)
+    }
+    for true {
+        var rate uint64
+        var _tuple_3 = stp_cc_cubic_rate(hi, anchor, new_k, c, class)
+        rate = _tuple_3.v0
+        mode = _tuple_3.v1
+        if (rate >= old_rate) {
+            break
+        }
+        if (hi == 0xffffffffffffffff) {
+            return stp_cc_rtt_reanchor_age_Result{v0: (0).(uint64), v1: (0).(uint64)}
+        }
+        lo = (hi + (1).(uint64))
+        hi = stp_math_add(hi, stp_math_max(hi, (1).(uint64)))
+    }
+    for (lo < hi) {
+        var mid uint64 = (lo + ((hi - lo) / (2).(uint64)))
+        var rate uint64
+        var _tuple_4 = stp_cc_cubic_rate(mid, anchor, new_k, c, class)
+        rate = _tuple_4.v0
+        mode = _tuple_4.v1
+        if (rate >= old_rate) {
+            hi = mid
+        } else {
+            lo = (mid + (1).(uint64))
+        }
+    }
+    return stp_cc_rtt_reanchor_age_Result{v0: hi, v1: (1).(uint64)}
+}
+
+func stp_cc_local_rate_limit(rate uint64, max_pps uint64, have uint64) uint64 {
+    if (have != 0) {
+        rate = stp_math_min(rate, stp_math_max(stp_math_mul(max_pps, (1000000).(uint64)), (1).(uint64)))
+    }
+    return stp_math_min(rate, (1000000000000).(uint64))
+}
+
+func stp_cc_quantized_rtt_mean(sum uint64, count uint64) uint64 {
+    return stp_math_min(stp_math_max((sum / stp_math_max(count, (1).(uint64))), (1).(uint64)), (65535).(uint64))
+}
+
+func stp_cc_network_charge(tu uint64) uint64 {
+    return stp_math_add(tu, (48).(uint64))
+}
+
+func stp_cc_startup_seed(rtt uint64) uint64 {
+    if ((rtt == 0) || (rtt >= 6553500000)) {
+        return (0).(uint64)
+    }
+    return stp_math_mul_div((46720).(uint64), (1000000000000000).(uint64), stp_math_max(rtt, (10000000).(uint64)), (0).(uint64))
+}
+
+func stp_cc_startup_byte_rate(seed uint64, rtt uint64, progress uint64, hint uint64) uint64 {
+    if ((seed == 0) || (rtt == 0)) {
+        return seed
+    }
+    var x float64 = ((progress).(float64) / (stp_math_max(rtt, (10000000).(uint64))).(float64))
+    var age float64 = x
+    var growth float64 = (1.3862943611198906).(float64)
+    if ((hint != 0) && ((hint).(float64) > ((seed).(float64) / (1000000.0).(float64)))) {
+        var start float64 = stp_math_fmax(((stp_math_ln((((hint).(float64) * (1000000.0).(float64)) / (seed).(float64))) / growth) - (0.58496250072115619).(float64)), (0.0).(float64))
+        var u float64 = stp_math_clamp(((x - start) / (2.3398500028846247).(float64)), (0.0).(float64), (1.0).(float64))
+        age -= ((((1.1699250014423124).(float64) * u) * u) * ((3.0).(float64) - ((2.0).(float64) * u)))
+    }
+    return stp_math_u64(((seed).(float64) * stp_math_exp(stp_math_fmin((growth * age), (40.0).(float64)))))
+}
+
+func stp_cc_byte_pacing_grant(rate uint64, tu uint64, now uint64, last *uint64, credit *uint64, debt *uint64, idle uint64, reset uint64) uint64 {
+    var charge uint64 = (stp_cc_network_charge(tu) * (1000000).(uint64))
+    if (reset != 0) {
+        (credit).* = (0).(uint64)
+        (last).* = now
+    }
+    var elapsed uint64 = stp_math_sub(now, (last).*)
+    (last).* = now
+    var earned uint64 = stp_math_mul_div((rate * stp_cc_network_charge(tu)), elapsed, (1000000000).(uint64), (0).(uint64))
+    var payment uint64 = stp_math_min((debt).*, (earned / (2).(uint64)))
+    (debt).* -= payment
+    var slots uint64 = (4).(uint64)
+    if (idle != 0) {
+        slots = (1).(uint64)
+    }
+    (credit).* = stp_math_min(stp_math_add((credit).*, (earned - payment)), (slots * charge))
+    return ((credit).* / charge)
+}
+
+func stp_cc_byte_pacing_charge(credit *uint64, debt *uint64, tu uint64, bytes uint64, data uint64) uint64 {
+    var charge uint64 = (stp_cc_network_charge(stp_math_max(tu, bytes)) * (1000000).(uint64))
+    if (data != 0) {
+        (debt).* = stp_math_add((debt).*, stp_math_sub(charge, (credit).*))
+        (credit).* = stp_math_sub((credit).*, charge)
+        return (0).(uint64)
+    }
+    var cost uint64 = (stp_cc_network_charge(bytes) * (1000000).(uint64))
+    var admitted uint64 = stp_math_min(cost, stp_math_sub((((4 * 9264) * 1000000)).(uint64), (debt).*))
+    (debt).* += admitted
+    return stp_math_div_ceil((cost - admitted), (1000000).(uint64))
+}

@@ -1,0 +1,209 @@
+// Ported from send/fair.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "queue"
+using #import _ "../statistics"
+using #import _ "framing"
+using #import _ "../wire"
+type Stp_Send_Fair struct {
+    scheduled [64]uint64
+    active [64]uint64
+    next uint64
+    service uint64
+    blocked uint64
+    has_class uint64
+    class uint64
+    last_queue uint64
+    scratch_written uint64
+}
+
+func stp_send_has_unsent(q *Stp_Send_Queue) bool {
+    if ((q).head < (q).source_count) {
+        return true
+    }
+    if ((q).active < (q).source_count) {
+        var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+        if (((source).emitted == 0) || ((source).offset < (source).len)) {
+            return true
+        }
+    }
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        (q).unit_visits += 1
+        if ((((u).state == 2) || ((u).state == 4)) && ((u).sent < (u).n)) {
+            return true
+        }
+        i = (u).pool_next
+    }
+    return false
+}
+
+func stp_send_fair_init(f *Stp_Send_Fair) void {
+    for var i uint64 = 0; (i < 64) {
+        ((f).scheduled)[i] = 0
+        ((f).active)[i] = 0
+        i += 1
+    }
+    (f).next = 0
+    (f).service = 0
+    (f).blocked = 0
+    (f).has_class = 0
+    (f).class = 0
+    (f).last_queue = 0
+    (f).scratch_written = 0
+}
+
+#local func stp_send_fair_clock(f *Stp_Send_Fair, count uint64) void {
+    var clock uint64 = 0xffff_ffff_ffff_ffff
+    var found bool = false
+    for var i uint64 = 0; (i < count) {
+        if (((f).active)[i] != 0) {
+            if (((f).scheduled)[i] < clock) {
+                clock = ((f).scheduled)[i]
+            }
+            found = true
+        }
+        i += 1
+    }
+    if (found && (clock > (f).service)) {
+        (f).service = clock
+    }
+}
+
+func stp_send_fair_begin(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64) bool {
+    if ((count == 0) || (count > 64)) {
+        return false
+    }
+    (f).blocked = 0
+    (f).has_class = 0
+    for var i uint64 = 0; (i < count) {
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, i)
+        stp_send_reclaim(q)
+        stp_send_begin_packet(q)
+        if ((((f).active)[i] == 0) && (((f).scheduled)[i] < (f).service)) {
+            ((f).scheduled)[i] = (f).service
+        }
+        ((f).active)[i] = (stp_send_has_unsent(q)).(uint64)
+        i += 1
+    }
+    stp_send_fair_clock(f, count)
+    if ((f).service > 0x1000_0000_0000_0000) {
+        for var i uint64 = 0; (i < count) {
+            if (((f).scheduled)[i] >= (f).service) {
+                ((f).scheduled)[i] -= (f).service
+            } else {
+                ((f).scheduled)[i] = 0
+            }
+            i += 1
+        }
+        (f).service = 0
+    }
+    return true
+}
+
+func stp_send_fair_pick(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64, payload uint64, space uint64) uint64 {
+    if (((count == 0) || (count > 64)) || (space > payload)) {
+        return 0
+    }
+    var candidate uint64 = count
+    var best_debt uint64 = 1
+    var best_tier uint64 = 255
+    var best_bytes uint64 = 0xffff_ffff_ffff_ffff
+    for var step uint64 = 0; (step < count) {
+        var i uint64 = (((f).next + step) % count)
+        if ((((f).active)[i] != 0) && (((f).blocked & (1.(uint64) << i)) == 0)) {
+            var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, i)
+            (q).packet_has_class = (f).has_class
+            (q).packet_class = (f).class
+            var tier uint64 = 0
+            var valid bool = true
+            if ((f).has_class != 0) {
+                tier = stp_send_fill_tier(q, payload, space)
+                valid = (tier != 0)
+            }
+            if valid {
+                var debt uint64 = ((((f).has_class != 0) && (((f).scheduled)[i] > ((f).service + payload)))).(uint64)
+                if ((debt < best_debt) || ((debt == best_debt) && ((tier < best_tier) || ((tier == best_tier) && (((f).scheduled)[i] < best_bytes))))) {
+                    candidate = i
+                    best_debt = debt
+                    best_tier = tier
+                    best_bytes = ((f).scheduled)[i]
+                }
+            }
+        }
+        step += 1
+    }
+    if (candidate == count) {
+        return 0
+    }
+    return (candidate + 1)
+}
+
+func stp_send_fair_block(f *Stp_Send_Fair, index uint64) void {
+    if (index < 64) {
+        (f).blocked |= (1.(uint64) << index)
+    }
+}
+
+func stp_send_fair_record(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64, index uint64, bytes uint64) void {
+    if ((index >= count) || (count > 64)) {
+        return
+    }
+    var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, index)
+    (f).has_class = (q).packet_has_class
+    (f).class = (q).packet_class
+    (f).last_queue = index
+    (f).next = ((index + 1) % count)
+    ((f).scheduled)[index] += bytes
+    ((f).active)[index] = (stp_send_has_unsent(q)).(uint64)
+    stp_send_fair_clock(f, count)
+}
+
+func stp_send_fair_set_rate(queues *Stp_Send_Queue, count uint64, total uint64) void {
+    if (count > 64) {
+        return
+    }
+    var active uint64 = 0
+    for var i uint64 = 0; (i < count) {
+        active += (stp_send_has_unsent(stp_send_at[Stp_Send_Queue](queues, i))).(uint64)
+        i += 1
+    }
+    if (active == 0) {
+        active = 1
+    }
+    for var i uint64 = 0; (i < count) {
+        (stp_send_at[Stp_Send_Queue](queues, i)).rate = (total / active)
+        i += 1
+    }
+}
+
+func stp_send_fair_pack_plain(f *Stp_Send_Fair, queues *Stp_Send_Queue, count uint64, out [*]uint8, payload uint64, scratch *Stp_Send_Frame, written *uint64) bool {
+    (written).* = 0
+    if (((payload < 3) || (payload > 65535)) || (stp_send_fair_begin(f, queues, count) == false)) {
+        return false
+    }
+    var used uint64 = 0
+    for ((used + 3) <= payload) {
+        var pick uint64 = stp_send_fair_pick(f, queues, count, payload, (payload - used))
+        if (pick == 0) {
+            break
+        }
+        var i uint64 = (pick - 1)
+        var q *Stp_Send_Queue = stp_send_at[Stp_Send_Queue](queues, i)
+        if (stp_send_peek(q, payload, (payload - used), scratch) != 1) {
+            stp_send_fair_block(f, i)
+        } else {
+            if (stp_send_frame_write(scratch, (out + used), (payload - used), *((f).scratch_written)) == false) {
+                stp_send_cancel(q)
+                return false
+            }
+            stp_send_accept(q)
+            stp_send_fair_record(f, queues, count, i, (f).scratch_written)
+            used += (f).scratch_written
+        }
+    }
+    if (used == 0) {
+        return false
+    }
+    stp_fill((out + used), (payload - used), 255)
+    (written).* = payload
+    return true
+}

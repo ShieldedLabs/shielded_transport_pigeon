@@ -1,0 +1,43 @@
+// Caller-driven budget. Same owed admission/unit and bookkeeping checkpoint
+// rules as pump/mod.rs. No thread creation and no protocol work inside this module.
+type Stp_Deadline struct {
+   raw_ns uint64; now_ns uint64; unsampled uint64; max_commands uint64
+   command_owed bool; unit_owed bool
+}
+// Absolute monotonic-raw deadline. False means caller entered too late: core MUST
+// return without admitting commands or doing protocol work.
+func stp_deadline_begin(d *Stp_Deadline, deadline_ns uint64, now_ns uint64) bool {
+   d.raw_ns = deadline_ns; d.now_ns = now_ns; d.unsampled = 0; d.max_commands = 32
+   d.command_owed = true; d.unit_owed = true
+   return now_ns < deadline_ns
+}
+func stp_deadline_expired(d *Stp_Deadline) bool { return !d.unit_owed && d.now_ns >= d.raw_ns }
+func stp_deadline_sampled(d *Stp_Deadline, now_ns uint64) bool {
+   if now_ns > d.now_ns { d.now_ns = now_ns }
+   d.unsampled = 0
+   return stp_deadline_expired(d)
+}
+func stp_deadline_checkpoint_at(d *Stp_Deadline, now_ns uint64) bool {
+   d.unsampled += 1
+   if d.unsampled == 8 {
+      stp_deadline_sampled(d, now_ns); d.unit_owed = false
+   }
+   return stp_deadline_expired(d)
+}
+// Common owner supplies its clock explicitly. The _at entrypoint remains usable
+// when the caller has already sampled the appropriate platform clock domain.
+func stp_deadline_checkpoint_clock(d *Stp_Deadline, clock func() uint64) bool {
+   var now = d.now_ns
+   if d.unsampled == 7 { now = clock() }
+   return stp_deadline_checkpoint_at(d, now)
+}
+func stp_deadline_progressed(d *Stp_Deadline) void { d.unit_owed = false }
+func stp_deadline_admitted(d *Stp_Deadline) void { d.command_owed = false }
+// Native commands form bursts of at most 32 per pass. The first eligible command
+// remains owed even after calibration/preemption consumes the time budget.
+func stp_deadline_can_admit(d *Stp_Deadline, burst uint64) bool {
+   return burst < d.max_commands && (d.command_owed || d.now_ns < d.raw_ns)
+}
+// Do not shorten an active 500us retry quantum to fit caller deadline. Core may
+// admit its owed command during it, but must postpone its owed protocol unit.
+func stp_deadline_retry_active(now_ns uint64, retry_until_ns uint64) bool { return now_ns < retry_until_ns }
