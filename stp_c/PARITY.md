@@ -68,8 +68,9 @@ Rust lines are stp_rust/src at 1f3e2be, C lines core/stp unless named.
 | 41 | Public API | stp.rs NetworkThread | cx_stp.h links/events/listen | diff (own API; feature subset tracked in the rows below) |
 | 42 | cx_stp.h header comment | — | cx_stp.h:20-24 | **fixed** 6665377 (described the pre-port AIMD sender) |
 | 43 | Congestion accounting of non-data data-space packets (keepalive, outage and generic padding probes): in flight, ACK-hole and loss-timeout signals, only the upward TU probe exempt | stp.rs:15848-15960 (commit_connected_send), 14580-14615, 16190-16225; PROTOCOL.md:1871-1874 | send.c:2036-2047 tracks app data (TX_P_APP) and upward probes only; live.c:172 padding untracked; cc.c:29, 436 | **diff: decision**: a 1.5 s two-way blackout (interop matrix `blackout`) makes a startup, app-limited Rust server count its lost probes as a loss event anchored at 1.7k-6k pps (34 MB echo 7.5-40 s); C takes no event (about 3 s). Rust matches the spec text; the Rust behaviour is reported |
+| 44 | Packets in flight / sent-record window: 262144 records, committed on demand | stp.rs:9015-9016 PACKETS_WAITING_ACK_CAPACITY (lazily paged, gate stp.rs:14947 `< CAPACITY - 1`), congestion.rs:938 | stp_internal.h:45-52 STP_SENT_RING, ack.c stp_sent_make/stp_sent_service (pages released 8192 behind the lowest pending nonce), send.c tx_make/tx_ring_trim, send.c flight_open, stp_cc.h:232 CC_WAIT_CAPACITY | **fixed**: C had a fixed 8192 ring preallocated per association (records are not overwritten in flight; flight_open gated app data at 8192-64 instead). At 200 ms RTT a C sender peaked at 8008 in flight; 200 MB IK echo 13.6 s, now 8.6 s with a 18-34k peak (Rust↔Rust 14.7 s, its own peak about 8.0-8.4k from congestion control, not a cap). |
 
-Counts: 43 rows; same 29 (incl. row 19 in effect), fixed 4, diff 10 (5 need a
+Counts: 44 rows; same 29 (incl. row 19 in effect), fixed 5, diff 10 (5 need a
 decision: rows 6, 12, 16, 27, 43; 5 deliberate: 20, 26, 39, 40, 41), missing 0.
 No Rust defect found. One Rust weakness is reported (row 43): a sender still in
 startup and app-limited exits startup at its app-limited ceiling when only its

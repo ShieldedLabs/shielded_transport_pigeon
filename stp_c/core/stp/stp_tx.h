@@ -332,6 +332,11 @@ void     tx_tu_changed(stp_assoc *a, uint16_t old_tu, cx_ns now);
 /* send.c: per-nonce record of an upward probe (fill after sending) */
 void     tx_note_upward(stp_assoc *a, uint64_t nonce, uint16_t size, cx_ns now);
 void    *tx_ring_slot(stp_assoc *a, uint64_t nonce);
+/* tx records share the sent records' paging (stp_internal.h STP_SENT_*):
+ * tx_peek is NULL for an uncommitted page, tx_make commits it (NULL when
+ * out of memory), tx_ring_trim releases the pages wholly below lo. */
+tx_pkt  *tx_make(stp_assoc *a, uint64_t n);
+void     tx_ring_trim(stp_assoc *a, uint64_t from, uint64_t lo);
 /* network bytes of one full packet (3.13.5) */
 static inline double tx_slot(const stp_assoc *a) { return (double)stp_tx_tu(a) + TX_NET_EXTRA; }
 
@@ -427,7 +432,7 @@ struct stp_tx {
      * start_segment when its geometry matches. */
     cx_ns enc_deadline;
     uint64_t st_pf_hits;
-    tx_pkt *ring;                       /* STP_SENT_RING, by nonce */
+    tx_pkt **ring;                      /* STP_SENT_PAGES pages, by nonce */
     tx_cc cc;
     tx_pace pc;
     tx_pmtu pm;
@@ -445,5 +450,11 @@ struct stp_tx {
     uint64_t st_piece_trains, st_piece_trains_abandoned;
     uint64_t st_ttfr_n, st_ttfr_sum, st_ttfr_max;   /* unit start -> its first repair, ns */
 };
+
+static inline tx_pkt *tx_peek(const struct stp_tx *t, uint64_t n)
+{
+    tx_pkt *pg = t->ring[(n % STP_SENT_RING) / STP_SENT_PG];
+    return pg ? &pg[n % STP_SENT_PG] : NULL;
+}
 
 #endif /* STP_TX_H */

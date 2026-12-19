@@ -673,7 +673,7 @@ static bool assoc_new(stp_link *l, cx_noise_hs *hs, const srv_hello *h, uint64_t
     if (!a) return false;
     a->link = l;
     a->s = s;
-    a->sent = calloc(STP_SENT_RING, sizeof *a->sent);
+    a->sent = calloc(STP_SENT_PAGES, sizeof *a->sent);
     if (!a->sent) { free(a); return false; }
     stp_ack_init(a);
     if (stp_rx_init(a) != CX_OK || stp_tx_init(a) != CX_OK) { stp_assoc_free(a); return false; }
@@ -1159,7 +1159,7 @@ static bool assoc_new_pq(stp_link *l, cx_pq_responder *rs, const struct pq_ent *
     if (!a) return false;
     a->link = l;
     a->s = s;
-    a->sent = calloc(STP_SENT_RING, sizeof *a->sent);
+    a->sent = calloc(STP_SENT_PAGES, sizeof *a->sent);
     if (!a->sent) { free(a); return false; }
     stp_ack_init(a);
     if (stp_rx_init(a) != CX_OK || stp_tx_init(a) != CX_OK || !(a->pqs = calloc(1, sizeof *a->pqs))) {

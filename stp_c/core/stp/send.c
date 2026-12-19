@@ -17,7 +17,8 @@
  *    rescue repairs when late losses raise its plan.
  *
  * Per-packet bookkeeping lives in a ring indexed like ack.c's sent ring
- * (nonce % STP_SENT_RING); tx_first points at that record.
+ * (nonce % STP_SENT_RING, pages committed on use, tx_peek / tx_make);
+ * tx_first points at that record.
  *
  * A message's SENT event: delivered=true when every unit gathered enough
  * acknowledged symbols (k + 2, or all k sources) and every whole/plain
@@ -2038,7 +2039,7 @@ static void p4_committed(struct stp_tx *t, const tx_pkt *p, uint64_t fecq, cx_ns
 
 static tx_pkt *record(stp_assoc *a, uint64_t nonce, uint16_t tu, cx_ns now)
 {
-    tx_pkt *rec = &a->txs->ring[nonce % STP_SENT_RING];
+    tx_pkt *rec = tx_peek(a->txs, nonce);
     rec->nonce = nonce;
     rec->t = now;
     rec->size = tu;
@@ -2057,8 +2058,8 @@ static void items_settle(stp_assoc *a, tx_pkt *p, bool acked);
 static tx_pkt *piece_first(struct stp_tx *t, tx_pkt *p)
 {
     if (p->pc_n) return p;
-    tx_pkt *f = &t->ring[p->pc_first % STP_SENT_RING];
-    return f->nonce == p->pc_first && f->pc_n ? f : NULL;
+    tx_pkt *f = tx_peek(t, p->pc_first);
+    return f && f->nonce == p->pc_first && f->pc_n ? f : NULL;
 }
 
 /* Rust piece_resolved: count pieces resolved (lost when lost); when all
@@ -2079,8 +2080,8 @@ static void train_abandon(stp_assoc *a)
     struct stp_tx *t = a->txs;
     t->train.on = false;
     t->st_piece_trains_abandoned++;
-    tx_pkt *f = &t->ring[t->train.first % STP_SENT_RING];
-    if (f->nonce == t->train.first && f->pc_n) piece_resolved(a, f, (uint32_t)(t->train.n - t->train.next), true);
+    tx_pkt *f = tx_peek(t, t->train.first);
+    if (f && f->nonce == t->train.first && f->pc_n) piece_resolved(a, f, (uint32_t)(t->train.n - t->train.next), true);
 }
 
 /* Rust fill_piece: the next piece of the train in flight, the datagram's
@@ -2120,7 +2121,10 @@ static bool send_one(stp_assoc *a, cx_ns now)
     uint32_t cap = pt_cap(tu);
     uint8_t *p = a->s->tbuf;
     uint64_t nonce = a->next_ctr[STP_DATA];
-    tx_pkt *rec = &t->ring[nonce % STP_SENT_RING];
+    /* commit the record pages of this nonce first (Rust lazily paged
+     * packets_waiting_ack): no memory, no send */
+    tx_pkt *rec = tx_make(a, nonce);
+    if (!rec || !stp_sent_make(a, nonce)) return false;
     items_abandon(a, rec);
     if (!stp_alive(a) || a->txs != t) return false;
     pkt_clear(rec);
@@ -2135,8 +2139,8 @@ static bool send_one(stp_assoc *a, cx_ns now)
             rec->dup = true;
             rec->partner = t->dup_of;
             rec->bg = fec_rand_background(&t->risk, a->outage, now);
-            tx_pkt *o = &t->ring[t->dup_of % STP_SENT_RING];
-            if (o->nonce == t->dup_of) o->partner = nonce;
+            tx_pkt *o = tx_peek(t, t->dup_of);
+            if (o && o->nonce == t->dup_of) o->partner = nonce;
             fec_adaptive_on_data_sent(&t->ad, nonce);
             t->st_pkts++;
             t->st_dups++;
@@ -2337,17 +2341,17 @@ static void pkt_items(stp_assoc *a, tx_pkt *p, bool acked)
         return;
     }
     if (p->dup) {                                           /* a copy: settle its original */
-        tx_pkt *o = &t->ring[p->partner % STP_SENT_RING];
-        if (o->nonce != p->partner || o->partner != p->nonce) return;
+        tx_pkt *o = tx_peek(t, p->partner);
+        if (!o || o->nonce != p->partner || o->partner != p->nonce) return;
         if (acked) items_settle(a, o, true);
         else if (o->lost) items_settle(a, o, false);
         return;
     }
     if (acked) { items_settle(a, p, true); return; }
     if (p->partner) {
-        tx_pkt *c = &t->ring[p->partner % STP_SENT_RING];
-        if (c->nonce == p->partner && !c->done && !c->lost) return;   /* the copy may still arrive */
-        if (c->nonce == p->partner && c->done) { items_settle(a, p, true); return; }
+        tx_pkt *c = tx_peek(t, p->partner);
+        if (c && c->nonce == p->partner && !c->done && !c->lost) return;   /* the copy may still arrive */
+        if (c && c->nonce == p->partner && c->done) { items_settle(a, p, true); return; }
     } else if (t->dup_pending && t->dup_of == p->nonce) {
         return;                                             /* its copy is not sent yet */
     }
@@ -2458,7 +2462,7 @@ cx_err stp_tx_init(stp_assoc *a)
 {
     struct stp_tx *t = calloc(1, sizeof *t);
     if (!t) return CX_E_NOMEM;
-    t->ring = calloc(STP_SENT_RING, sizeof *t->ring);
+    t->ring = calloc(STP_SENT_PAGES, sizeof *t->ring);
     if (!t->ring) { free(t); return CX_E_NOMEM; }
     t->nq = a->s->nq ? a->s->nq : 1;
     t->sq = calloc(t->nq, sizeof *t->sq);
@@ -2522,7 +2526,8 @@ void stp_tx_free(stp_assoc *a, bool notify)
         if (f->m) { f->m->refs--; if (!f->m->finished) f->m->finished = true; }
     }
     for (uint32_t i = 0; i < STP_SENT_RING; i++) {
-        tx_pkt *p = &t->ring[i];
+        if (!t->ring[i / STP_SENT_PG]) { i += STP_SENT_PG - 1; continue; }
+        tx_pkt *p = &t->ring[i / STP_SENT_PG][i % STP_SENT_PG];
         if (p->items_settled) continue;
         for (int j = 0; j < p->n; j++)
             if (p->it[j].type == TX_I_MSG && p->it[j].m) p->it[j].m->refs--;
@@ -2535,19 +2540,27 @@ void stp_tx_free(stp_assoc *a, bool notify)
             msg_free(m);
         }
     for (uint32_t i = 0; i < STP_SENT_RING; i++) {
-        tx_pkt *p = &t->ring[i];
+        if (!t->ring[i / STP_SENT_PG]) { i += STP_SENT_PG - 1; continue; }
+        tx_pkt *p = &t->ring[i / STP_SENT_PG][i % STP_SENT_PG];
         if (p->items_settled) continue;
         for (int j = 0; j < p->n; j++) {
             tx_msg *m = p->it[j].type == TX_I_MSG ? p->it[j].m : NULL;
             if (!m || m->refs) continue;
-            for (uint32_t q = i; q < STP_SENT_RING; q++)
-                for (int r = 0; r < t->ring[q].n; r++)
-                    if (t->ring[q].it[r].type == TX_I_MSG && t->ring[q].it[r].m == m) t->ring[q].it[r].type = 0;
+            for (uint32_t q = i; q < STP_SENT_RING; q++) {
+                if (!t->ring[q / STP_SENT_PG]) { q += STP_SENT_PG - 1; continue; }
+                tx_pkt *o = &t->ring[q / STP_SENT_PG][q % STP_SENT_PG];
+                for (int r = 0; r < o->n; r++)
+                    if (o->it[r].type == TX_I_MSG && o->it[r].m == m) o->it[r].type = 0;
+            }
             msg_free(m);
         }
     }
-    for (uint32_t i = 0; i < STP_SENT_RING; i++)
-        if (t->ring[i].cap && t->ring[i].it != t->ring[i].in) free(t->ring[i].it);
+    for (uint32_t g = 0; g < STP_SENT_PAGES; g++) {
+        if (!t->ring[g]) continue;
+        for (uint32_t i = 0; i < STP_SENT_PG; i++)
+            if (t->ring[g][i].cap && t->ring[g][i].it != t->ring[g][i].in) free(t->ring[g][i].it);
+        free(t->ring[g]);
+    }
     free(t->f);
     free(t->ring);
     free(t->sq);
@@ -2703,7 +2716,7 @@ uint32_t stp_tx_msg_packets(const stp_assoc *a, size_t n)
 static bool flight_open(const stp_assoc *a)
 {
     uint64_t next = a->next_ctr[STP_DATA];
-    return next - a->sent_lo < STP_SENT_RING - TX_RING_MARGIN;
+    return next - a->sent_lo < STP_SENT_RING - TX_RING_MARGIN;   /* Rust: < CAPACITY - 1 */
 }
 
 bool stp_tx_has_work(const stp_assoc *a)
@@ -2806,7 +2819,8 @@ void stp_tx_ack_done(stp_assoc *a, cx_ns rtt, bool ce, uint64_t sample, uint64_t
 void tx_note_upward(stp_assoc *a, uint64_t nonce, uint16_t size, cx_ns now)
 {
     struct stp_tx *t = a->txs;
-    tx_pkt *rec = &t->ring[nonce % STP_SENT_RING];
+    tx_pkt *rec = tx_make(a, nonce);
+    if (!rec) return;
     items_abandon(a, rec);
     if (a->txs != t) return;
     pkt_clear(rec);
@@ -2819,7 +2833,33 @@ void tx_note_upward(stp_assoc *a, uint64_t nonce, uint16_t size, cx_ns now)
 
 void *tx_ring_slot(stp_assoc *a, uint64_t nonce)
 {
-    return &a->txs->ring[nonce % STP_SENT_RING];
+    return tx_make(a, nonce);
+}
+
+tx_pkt *tx_make(stp_assoc *a, uint64_t n)
+{
+    tx_pkt **pg = &a->txs->ring[(n % STP_SENT_RING) / STP_SENT_PG];
+    if (!*pg) *pg = calloc(STP_SENT_PG, sizeof **pg);
+    return *pg ? &(*pg)[n % STP_SENT_PG] : NULL;
+}
+
+/* Release the record pages covering nonces [from, lo) (page aligned): what
+ * their records still hold goes as on a ring overwrite. */
+void tx_ring_trim(stp_assoc *a, uint64_t from, uint64_t lo)
+{
+    struct stp_tx *t = a->txs;
+    for (uint64_t b = from; b < lo; b += STP_SENT_PG) {
+        tx_pkt **pg = &t->ring[(b % STP_SENT_RING) / STP_SENT_PG];
+        if (!*pg) continue;
+        for (uint32_t i = 0; i < STP_SENT_PG; i++) {
+            tx_pkt *p = &(*pg)[i];
+            items_abandon(a, p);
+            if (a->txs != t) return;
+            if (p->cap && p->it != p->in) free(p->it);
+        }
+        free(*pg);
+        *pg = NULL;
+    }
 }
 
 /* The TU changed. A shrink restarts the active unit when its symbols no
@@ -2890,8 +2930,8 @@ void stp_tx_debug_dump(const stp_assoc *a, cx_ns now)
     }
     uint64_t pend = 0;
     for (uint64_t n = a->sent_lo; n < a->sent_lo + STP_SENT_RING; n++) {
-        const tx_pkt *p = &t->ring[n % STP_SENT_RING];
-        if (p->nonce == n && !p->lost && !p->done && pend++ < 8)
+        const tx_pkt *p = tx_peek(t, n);
+        if (p && p->nonce == n && !p->lost && !p->done && pend++ < 8)
             fprintf(stderr, "txdump: unresolved nonce=%llu age=%lld kind=%u n=%u\n", (unsigned long long)n,
                     (long long)(now - p->t), p->kind, p->n);
     }

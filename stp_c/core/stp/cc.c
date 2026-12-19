@@ -25,8 +25,8 @@ static const tx_pkt *seq_rec(void *owner, uint64_t seq)
 {
     stp_assoc *a = owner;
     if (!a->txs) return NULL;
-    const tx_pkt *p = &a->txs->ring[seq % STP_SENT_RING];
-    return p->nonce == seq && p->kind == TX_P_APP ? p : NULL;
+    const tx_pkt *p = tx_peek(a->txs, seq);
+    return p && p->nonce == seq && p->kind == TX_P_APP ? p : NULL;
 }
 
 bool cc_seq_waiting(void *owner, uint64_t seq)
@@ -37,6 +37,9 @@ bool cc_seq_waiting(void *owner, uint64_t seq)
 
 bool cc_seq_declared_lost(void *owner, uint64_t seq)
 {
+    /* a released record page (stp_sent_trim) no longer tells: count it
+     * lost, so a loss undo never rests on a forgotten packet */
+    if (seq < ((stp_assoc *)owner)->sent_trim) return true;
     const tx_pkt *p = seq_rec(owner, seq);
     return p && p->lost && !p->done;
 }

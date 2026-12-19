@@ -211,8 +211,8 @@ static void ledger_scan(stp_assoc *a)
     if (!a->sent) return;
     if (next - p->scan > STP_SENT_RING) p->scan = next - STP_SENT_RING;
     for (; p->scan < next; p->scan++) {
-        const stp_sent *se = &a->sent[p->scan % STP_SENT_RING];
-        if (se->nonce != p->scan || se->state == STP_S_FREE || se->role != STP_ROLE_PROBE)
+        const stp_sent *se = stp_sent_peek(a, p->scan);
+        if (!se || se->nonce != p->scan || se->state == STP_S_FREE || se->role != STP_ROLE_PROBE)
             continue;
         if (p->gl_n == TX_GEN_LEDGER) { p->gl_head = (p->gl_head + 1) % TX_GEN_LEDGER; p->gl_n--; }
         tx_gen *g = &p->gl[(p->gl_head + p->gl_n) % TX_GEN_LEDGER];
@@ -268,8 +268,8 @@ void tx_pmtu_ack_done(stp_assoc *a, cx_ns now)
     for (uint32_t i = 0; i < p->gl_n; i++) {
         tx_gen *g = &p->gl[(p->gl_head + i) % TX_GEN_LEDGER];
         if (g->st == 1 || g->st == 3) continue;
-        const stp_sent *se = &a->sent[g->nonce % STP_SENT_RING];
-        if (se->nonce != g->nonce) { g->st = 3; continue; }
+        const stp_sent *se = stp_sent_peek(a, g->nonce);
+        if (!se || se->nonce != g->nonce) { g->st = 3; continue; }
         if (se->state == STP_S_ACKED) {
             g->st = 1;
             if (now >= g->t) g_train(p, now - g->t);

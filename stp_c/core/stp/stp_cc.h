@@ -229,7 +229,7 @@ uint64_t cc_seq_sent_ns(void *owner, uint64_t seq);
 /* an accepted congestion event at the new anchor (Rust
  * push_accepted_cc_event's risk_event) */
 void cc_risk_event(void *owner, uint64_t anchor, uint64_t now);
-#define CC_WAIT_CAPACITY 8192ull
+#define CC_WAIT_CAPACITY 262144ull   /* Rust PACKETS_WAITING_ACK_CAPACITY = STP_SENT_RING */
 
 /* cc_curve.c */
 double cc_regrowth_uppsps(int cls, double anchor_upps);
