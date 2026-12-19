@@ -1,9 +1,9 @@
 //! Pure Rust Wirehair V3 fountain code, wire-compatible with the C++ reference (catid/wirehair `codec/v3`, encoding
-//! version 1, profile `STANDARD_2026_12`): same descriptor, same packet supports, same precode and heavy pencil, hence
+//! version 1, profile `WHV3K001` = `STANDARD_2026_12`): same descriptor, same packet supports, same precode and heavy pencil, hence
 //! the same repair bytes and the same decode outcome for any set of received packets.
 //!
 //! Wirehair FEC was created by Christopher A. Taylor: <https://wirehairfec.com>. Copyright (c) 2018, Christopher A.
-//! Taylor. All rights reserved. BSD 3-clause license; this port is derived from upstream catid/wirehair (fab0d13)
+//! Taylor. All rights reserved. BSD 3-clause license; this port is derived from upstream catid/wirehair (431f9c4)
 //! under it; see the full notice in `wirehair3/LICENSE`.
 //!
 //! Layout: [`prf`] (parameter schedule, SipHash-2-4 key derivation, packet supports, LDPC precode and heavy tags, a
@@ -19,7 +19,7 @@
 //! after the first push that gives the system full column rank.
 //!
 //! Scope, by design for STP: `block_bytes` must be a multiple of 64 (so no sub-word tail field), `K <= 60000`
-//! (regime Pc16 only), single thread, no C ABI, no borrowed-output decoder, no batch emission.
+//! (regime Pc16, plus regime E for 58369..=60000), single thread, no C ABI, no borrowed-output decoder, no batch emission.
 #![allow(clippy::needless_range_loop)]
 
 pub mod kernels;
@@ -47,18 +47,22 @@ pub use solver::ParallelFor;
 pub const DESCRIPTOR_BYTES: usize = 32;
 /// Wire encoding version.
 pub const ENCODING_VERSION: u32 = 1;
-/// The standard profile id (`"WHV32026"`).
-pub const PROFILE_STANDARD_2026_12: u64 = 0x5748_5633_3230_3236;
-/// The PQ profile id (`"WHV3PQ26"`): like the standard profile, but the PRF
-/// keys use `m1 = 0` (no message length, no block size) and the seed is
-/// fixed per K ([`pq_seed`]), so the code depends on K alone and one
-/// [`EncoderPlan`] per K serves every message length and block size.
-pub const PROFILE_PQ_2026_12: u64 = 0x5748_5633_5051_3236;
+/// The only profile upstream accepts since 1f4e601 (`"WHV3K001"`): PRF keys
+/// from `m0 = profile`, `m1 = seed | K << 32`, so the code depends on (K, seed)
+/// alone and one [`EncoderPlan`] per (K, seed) serves every message length and
+/// block size.
+pub const PROFILE_K001: u64 = 0x5748_5633_4B30_3031;
+/// Upstream's `WIREHAIR_V3_PROFILE_STANDARD_2026_12`, now an alias of
+/// [`PROFILE_K001`] (the old `"WHV32026"` id is rejected upstream).
+pub const PROFILE_STANDARD_2026_12: u64 = PROFILE_K001;
+/// STP's PQ profile: [`PROFILE_K001`] with the seed fixed per K ([`pq_seed`]).
+/// (Before the K001 update this was STP's own `"WHV3PQ26"`.)
+pub const PROFILE_PQ_2026_12: u64 = PROFILE_K001;
 /// The fixed PQ seed.
 pub const PQ_SEED: u32 = 0;
 /// K values whose PQ code fails with [`PQ_SEED`] (precode/tag build or
 /// the systematic encoder solve), with their replacement seeds. Found by
-/// the offline sweep `pq_sweep` over K = 2..=60000.
+/// the offline sweep `pq_sweep` over K = 2..=60000 (re-run for WHV3K001).
 pub const PQ_SEED_EXCEPTIONS: &[(u32, u32)] = &[];
 
 /// The PQ profile seed for `k` blocks.
@@ -68,8 +72,8 @@ pub fn pq_seed(k: u32) -> u32 {
 
 /// Smallest supported block count.
 pub const MIN_BLOCKS: u32 = 2;
-/// Largest supported block count (upstream regime Pc16).
-pub const MAX_BLOCKS: u32 = 60_000;
+/// Largest supported block count (STP's ceiling; K > 58368 is upstream regime E, Pc32).
+pub const MAX_BLOCKS: u32 = prf::MAX_K;
 /// `block_bytes` must be a positive multiple of this (one 64-byte strip).
 pub const BLOCK_ALIGN: u32 = 64;
 /// Upstream maximum block size.
@@ -127,7 +131,6 @@ impl Descriptor {
     /// the seed is [`pq_seed`] of K).
     pub fn new_pq(message_bytes: u64, block_bytes: u32) -> Result<Self> {
         let mut d = Self::new(message_bytes, block_bytes, 0)?;
-        d.profile = PROFILE_PQ_2026_12;
         d.seed = pq_seed(d.block_count);
         Ok(d)
     }
@@ -137,7 +140,7 @@ impl Descriptor {
         self.profile
     }
 
-    /// Validates and builds a standard-profile descriptor.
+    /// Validates and builds a ([`PROFILE_K001`]) descriptor.
     pub fn new(message_bytes: u64, block_bytes: u32, seed: u32) -> Result<Self> {
         if block_bytes == 0 || !block_bytes.is_multiple_of(BLOCK_ALIGN) || block_bytes > MAX_BLOCK_BYTES || message_bytes == 0 {
             return Err(Error::InvalidSize);
@@ -183,14 +186,7 @@ impl Descriptor {
             return Err(Error::UnsupportedVersion);
         }
         match le64(8) {
-            PROFILE_STANDARD_2026_12 => Self::new(le64(16), le32(24), le32(28)),
-            PROFILE_PQ_2026_12 => {
-                let d = Self::new_pq(le64(16), le32(24))?;
-                if le32(28) != d.seed {
-                    return Err(Error::InvalidInput);
-                }
-                Ok(d)
-            }
+            PROFILE_K001 => Self::new(le64(16), le32(24), le32(28)),
             _ => Err(Error::UnsupportedProfile),
         }
     }
@@ -232,12 +228,7 @@ pub struct Requirements {
 }
 
 fn graph_keys(desc: &Descriptor) -> prf::PrfKeys {
-    let k = desc.block_count;
-    if desc.profile == PROFILE_PQ_2026_12 {
-        prf::derive_prf_keys_m1(PROFILE_PQ_2026_12, 0, desc.seed, k)
-    } else {
-        prf::derive_prf_keys(PROFILE_STANDARD_2026_12, desc.message_bytes, desc.block_bytes, desc.seed, k)
-    }
+    prf::derive_prf_keys_konly(desc.profile, desc.seed, desc.block_count)
 }
 
 fn build_graph(desc: &Descriptor) -> Result<Graph> {
@@ -272,7 +263,7 @@ fn requirements(desc: &Descriptor, extra_rows: u64, include_rx: bool) -> Require
 
 /// XOR of the strip-major intermediate blocks over packet `id`'s support.
 fn emit_from_strips(g: &Graph, d: &tape::Strips, id: u32, out: &mut [u8]) -> Result<()> {
-    let mut cols = [0u16; 6];
+    let mut cols = [0 as prf::Col; 6];
     let deg = prf::sample_support(&g.pm, &g.keys, id, &mut cols, 0).ok_or(Error::BadSeed)? as usize;
     d.xor_cols(&cols[..deg], out);
     Ok(())
@@ -280,7 +271,7 @@ fn emit_from_strips(g: &Graph, d: &tape::Strips, id: u32, out: &mut [u8]) -> Res
 
 /// XOR of the intermediate blocks over packet `id`'s support.
 fn emit_from_d(g: &Graph, k: &KernelTable, d: &[u8], sb: usize, id: u32, out: &mut [u8]) -> Result<()> {
-    let mut cols = [0u16; 6];
+    let mut cols = [0 as prf::Col; 6];
     let deg = prf::sample_support(&g.pm, &g.keys, id, &mut cols, 0).ok_or(Error::BadSeed)? as usize;
     let c0 = cols[0] as usize;
     out.copy_from_slice(&d[c0 * sb..(c0 + 1) * sb]);
@@ -452,11 +443,7 @@ impl EncoderPlanJob {
     pub fn new(desc: Descriptor) -> Result<Self> {
         let k = desc.block_count;
         let pm = prf::get_pc_params(k).ok_or(Error::InvalidSize)?;
-        let keys = if desc.profile == PROFILE_PQ_2026_12 {
-            prf::derive_prf_keys_m1(PROFILE_PQ_2026_12, 0, desc.seed, k)
-        } else {
-            prf::derive_prf_keys(PROFILE_STANDARD_2026_12, desc.message_bytes, desc.block_bytes, desc.seed, k)
-        };
+        let keys = graph_keys(&desc);
         Ok(EncoderPlanJob {
             desc,
             kern: kernels::select(),
@@ -582,10 +569,10 @@ impl<'a> Encoder<'a> {
         Self::from_plan_par(std::borrow::Cow::Borrowed(plan), message, Some(par))
     }
 
-    /// PQ profile: one plan per K serves every message length and block
-    /// size. `plan` must come from a PQ descriptor with the same K as `desc`.
+    /// K-only profile: one plan per (K, seed) serves every message length and
+    /// block size. `plan` must come from a descriptor with the same K and seed.
     pub fn with_pq_plan(plan: &'a EncoderPlan, desc: Descriptor, message: &'a [u8]) -> Result<Self> {
-        if plan.desc.profile != PROFILE_PQ_2026_12 || desc.profile != PROFILE_PQ_2026_12 || plan.desc.block_count != desc.block_count {
+        if plan.desc.profile != desc.profile || plan.desc.block_count != desc.block_count || plan.desc.seed != desc.seed {
             return Err(Error::InvalidInput);
         }
         Self::from_plan_desc(std::borrow::Cow::Borrowed(plan), desc, message, None)
@@ -1382,7 +1369,7 @@ impl Decoder {
     /// `p` is of this code, few blocks are missing and there is a repair row for each.
     fn start_planned(&mut self, p: &EncoderPlan, rows: usize) -> bool {
         let k = self.desc.block_count;
-        let pq = p.desc.profile == PROFILE_PQ_2026_12 && self.desc.profile == PROFILE_PQ_2026_12 && p.desc.block_count == k && p.desc.seed == self.desc.seed;
+        let pq = p.desc.profile == self.desc.profile && p.desc.block_count == k && p.desc.seed == self.desc.seed;
         if self.plan_off || !(pq || p.desc == self.desc) || p.direct.is_none() || p.tape.is_none() {
             return false;
         }
@@ -1466,7 +1453,7 @@ impl Decoder {
                 t.row_order.extend_from_slice(&job.reps);
                 t.nrows = t.row_order.len();
                 let ids: Vec<u32> = job.reps.iter().map(|&r| self.ids[r as usize]).collect();
-                let mut cols = vec![0u16; l * sd];
+                let mut cols = vec![0 as prf::Col; l * sd];
                 if !prf::sample_support_batch(&p.graph.pm, &p.graph.keys, Some(&ids), 0, l, &mut cols) {
                     return false;
                 }
@@ -1770,7 +1757,7 @@ impl Decoder {
                     // Its sources are spread over the whole chunk: fetch the ones of a later block.
                     if let Some(cs) = self.ws.out_cols.get((i + EMIT_SRC_AHEAD) * sd..(i + EMIT_SRC_AHEAD + 1) * sd) {
                         for &c in cs {
-                            if c != prf::SENTINEL16 {
+                            if c != prf::SENTINEL {
                                 let at = d.as_ptr().wrapping_add(c as usize * gs) as *const u8;
                                 kernels::prefetch(at);
                                 if gs > 2 {

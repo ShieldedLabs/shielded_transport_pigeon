@@ -427,12 +427,12 @@ const _: () = assert!(GROUP >= 1 && GROUP <= GROUP_MAX && GROUP_WIDE >= 1 && GRO
 
 /// XOR of columns `cols` (`SENTINEL16` entries skipped) of group chunk `d`
 /// (`gs` blocks per column) into the first `gs` blocks of `out`.
-pub fn sum_cols(d: &[Blk], gs: usize, cols: &[u16], out: &mut [Blk; GROUP_MAX]) {
+pub fn sum_cols(d: &[Blk], gs: usize, cols: &[super::prf::Col], out: &mut [Blk; GROUP_MAX]) {
     #[inline(always)]
-    fn go<const G: usize>(d: &[Blk], cols: &[u16], out: &mut [Blk; GROUP_MAX]) {
+    fn go<const G: usize>(d: &[Blk], cols: &[super::prf::Col], out: &mut [Blk; GROUP_MAX]) {
         let mut a = [[0u64; 8]; G];
         for &c in cols {
-            if c != super::prf::SENTINEL16 {
+            if c != super::prf::SENTINEL {
                 let b: &[Blk; G] = d[c as usize * G..][..G].try_into().expect("group");
                 for j in 0..G {
                     for l in 0..8 {
@@ -594,7 +594,7 @@ impl Strips {
     }
 
     /// `out` (whole strips) = XOR of blocks `cols`.
-    pub fn xor_cols(&self, cols: &[u16], out: &mut [u8]) {
+    pub fn xor_cols(&self, cols: &[super::prf::Col], out: &mut [u8]) {
         let lay = self.lay.expect("sized");
         for st in 0..lay.strips {
             let mut a = self.blocks[lay.at(cols[0] as usize, st)];

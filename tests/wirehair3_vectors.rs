@@ -1,4 +1,4 @@
-//! Wirehair V3 golden vectors from the C++ reference (catid/wirehair fab0d13), plus randomized round trips.
+//! Wirehair V3 golden vectors from the C++ reference (catid/wirehair 431f9c4, WHV3K001), plus randomized round trips.
 //!
 //! The committed subset lives in tests/data/wirehair3. Set `WH3_VECTORS=<dir>` to run another directory of vectors
 //! in the same format (files `k{K}_s{S}_seed{seed}_len{len}.txt`); cases whose S is not a multiple of 64 or whose
@@ -253,5 +253,77 @@ fn random_round_trips() {
         let mut out = vec![0u8; len as usize];
         dec.recover_into(&mut out).unwrap();
         assert!(out == msg, "case {case}: K={k} S={s} mismatch");
+    }
+}
+
+// Upstream catid/wirehair 431f9c4 test/vectors/wirehair_v3_reference_vectors.json: golden_boundaries_s64 (K <= 60000)
+// and the byte_exact_packet_vectors whose S is a multiple of 64 (this port rejects the others by design).
+const UPSTREAM_BOUNDARIES: &[(u32, u32, u64)] = &[(2, 0x20261214, 0xef0c904df61eb60b), (16, 0x20261206, 0x1793c8e47f48b224), (48, 0x20261226, 0xaea3af7768c0bd07), (49, 0x20261227, 0xec488ba365ac2170), (63, 0x20261229, 0xc488855e5ce98fe1), (64, 0x20261256, 0xf1a3933dd69c62b7), (128, 0x20261296, 0x7c7affec9ceabee7), (129, 0x20261297, 0x1ff18b36589de2ee), (256, 0x20261316, 0x8641366496b2d007), (512, 0x20261016, 0x0bffd354a4a6d79f), (513, 0x20261017, 0x9e34af3d40b58fce), (1024, 0x20261616, 0x8f325eadf7124536), (1025, 0x20261617, 0xdc10678288561f40), (2048, 0x20261a16, 0x5483125f4c705477), (4096, 0x20260216, 0x7a9c3796791298c2), (4097, 0x20260217, 0xf232470651d981ab), (16384, 0x20265216, 0x9eb753bafb7e0967), (16385, 0x20265217, 0x77a1b9238cb9e36a), (58368, 0x2026f616, 0x852715defbfbcb14), (58369, 0x2026f617, 0x14b845f7c1839200), (60000, 0x2026f876, 0x8ad75523c508c00e)];
+
+#[allow(clippy::type_complexity)]
+const UPSTREAM_BYTE_EXACT: &[(u32, u32, u64, &str, &[(u32, &str)])] = &[
+    (63, 64, 4032, "57485633010000003130304b33564857c00f0000000000004000000000000000", &[(63, "0b28779fd8e4d6f283f35e30ac697cf8145dc3b9790f4c0600f450891909a3a23dc580ba8bedcae2c0c5da3259f5d8ebbc74e040c2821f90540c7aaf244f9a09"), (64, "eab9d5c25ce21dd7318da6b1077731a95d9f5c6a47b1e6792ab45d844c08ba9fe3e93efb09526da6fe34f376224c2a8d80e563605c8e32f74a0f4610055dd6d1"), (162, "3fc85e0e1d672b9e7813423bef6aace112d74ca849d3932c1832f5405fbbe99258b8483969c739b72262ea71e575954e07d5ff234ae1cd02d90c81e09f1c6e82")]),
+    (64, 64, 4093, "57485633010000003130304b33564857fd0f0000000000004000000000000000", &[(64, "29c483394d9f59915b199393113e9d3cdfbeb834809bd164c96d2de1337902a9386f395ab3b80c8d25b0dcb49722a75275a1a80ed55f210701f18f2312724ccb"), (65, "06388065f84bad4ea7d45c02993c2e834e9db11cd6b9da2cb1460edbc642ec0774bccdb9b6cbbda3525d812ccc59f78f6e9f953053cdb23d714f6ab23e8715c3"), (163, "ef53fec65aec5399946d5570ea33091606cd1010f9f44f3ebe1bf3be51037103e9f869c0e79acf2807d1cbdda074b59ce7b76e117bb0df7069a03a926592464c")]),
+];
+
+fn splitmix(s: &mut u64) -> u64 {
+    *s = s.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = *s;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+fn upstream_fill_pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed ^ 0x9E3779B97F4A7C15;
+    let mut m = vec![0u8; len];
+    let mut i = 0;
+    while i + 8 <= len {
+        m[i..i + 8].copy_from_slice(&splitmix(&mut s).to_le_bytes());
+        i += 8;
+    }
+    while i < len {
+        m[i] = ((i as u64 * 73 + seed) & 0xFF) as u8;
+        i += 1;
+    }
+    m
+}
+
+fn upstream_digest64(d: &[u8]) -> u64 {
+    let mut h = 0x243F6A8885A308D3u64 ^ d.len() as u64;
+    for &b in d {
+        h ^= b as u64;
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    }
+    h ^ (h >> 31)
+}
+
+#[test]
+fn upstream_golden_boundaries() {
+    for &(k, seed, want) in UPSTREAM_BOUNDARIES {
+        let msg = upstream_fill_pattern(k as usize * 64, 0xF00D0000 ^ k as u64);
+        let desc = Descriptor::new(msg.len() as u64, 64, seed).unwrap();
+        let enc = Encoder::new(desc, &msg).unwrap();
+        let mut reps = vec![0u8; 256];
+        for (r, id) in [k, k + 1, k + 17, u32::MAX].into_iter().enumerate() {
+            enc.emit_repair_into(id, &mut reps[r * 64..(r + 1) * 64]).unwrap();
+        }
+        assert_eq!(upstream_digest64(&reps), want, "K={k}");
+    }
+}
+
+#[test]
+fn upstream_byte_exact_packets() {
+    let hex = |s: &str| (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<u8>>();
+    for &(k, s, mb, dhex, reps) in UPSTREAM_BYTE_EXACT {
+        let msg: Vec<u8> = (0..mb as usize).map(|j| ((j as u64 * 131 + k as u64 * 17 + s as u64) & 0xFF) as u8).collect();
+        let desc = Descriptor::new(mb, s, 0).unwrap();
+        assert_eq!(desc.serialize().to_vec(), hex(dhex), "K={k} descriptor");
+        let enc = Encoder::new(desc, &msg).unwrap();
+        let mut buf = vec![0u8; s as usize];
+        for &(id, h) in reps {
+            let n = enc.emit_repair_into(id, &mut buf).unwrap();
+            assert_eq!(buf[..n].to_vec(), hex(h), "K={k} repair {id}");
+        }
     }
 }

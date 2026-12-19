@@ -29,8 +29,8 @@ fn adv_explore() {
         let g = build_graph(&desc).unwrap();
         let pm = g.pm;
         let mut ws = Workspace::default();
-        let mut cols = [0u16; 6];
-        let sup = |id: u32, cols: &mut [u16; 6]| prf::sample_support(&pm, &g.keys, id, cols, 0).unwrap() as usize;
+        let mut cols = [0 as prf::Col; 6];
+        let sup = |id: u32, cols: &mut [prf::Col; 6]| prf::sample_support(&pm, &g.keys, id, cols, 0).unwrap() as usize;
         let extra = 16u32;
         // repairs only
         let ids: Vec<u32> = (k..2 * k + extra).collect();
@@ -88,7 +88,7 @@ pub(crate) fn scenarios(desc: &Descriptor, extra: u32) -> Vec<(String, Vec<u32>)
     let pm = g.pm;
     let k = pm.k;
     let hub0 = pm.n - pm.p;
-    let mut cols = [0u16; 6];
+    let mut cols = [0 as prf::Col; 6];
     let mut nohub_next = k + 1_000_000;
     let mut next_nohub = || loop {
         let id = nohub_next;

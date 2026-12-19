@@ -55,7 +55,7 @@ pub struct Workspace {
     row_cols: Vec<u32>,
     col_off: Vec<u32>,
     col_rows: Vec<u32>,
-    row_hot: Vec<u32>,
+    row_hot: Vec<u64>,
     /// Column CSR fill cursors.
     col_fill: Vec<u32>,
     row_used: Vec<bool>,
@@ -78,7 +78,7 @@ pub struct Workspace {
     heavy_b: Vec<u64>,
     gj: gj::GjWs,
     bucket_bits: Vec<u64>,
-    tmp_cols: Vec<u16>,
+    tmp_cols: Vec<super::prf::Col>,
     /// Slot of each input row (rows are loaded in the order they are used).
     row_pos: Vec<u32>,
     /// Tag bucket member lists (CSR over the 3m buckets).
@@ -93,8 +93,8 @@ pub struct Workspace {
     /// Inactive-column count of the last solve (for tests and tuning).
     pub last_inactive: usize,
     /// Supports of the requested output blocks ([`PlanJob::with_outputs`]):
-    /// `max_supp_deg` columns each, `SENTINEL16` padded.
-    pub out_cols: Vec<u16>,
+    /// `max_supp_deg` columns each, `SENTINEL` padded.
+    pub out_cols: Vec<super::prf::Col>,
     /// Their inactive-dependence masks (`uw` words each) while the plan weighs skipping pass 2.
     out_mask: Vec<u64>,
 }
@@ -117,12 +117,12 @@ pub struct DirectForm {
 
 impl DirectForm {
     /// Pushes, on the op open on `tape`, the sources whose XOR is the XOR of the
-    /// final `D` over `cols` (`SENTINEL16` entries skipped). `mask` is scratch.
-    pub fn push_sum(&self, tape: &mut Tape, cols: &[u16], mask: &mut Vec<u64>) {
+    /// final `D` over `cols` (`SENTINEL` entries skipped). `mask` is scratch.
+    pub fn push_sum(&self, tape: &mut Tape, cols: &[super::prf::Col], mask: &mut Vec<u64>) {
         mask.clear();
         mask.resize(self.uw, 0);
         for &c in cols {
-            if c != super::prf::SENTINEL16 {
+            if c != super::prf::SENTINEL {
                 xor_frow(mask, &self.fbits, self.n, self.uw, c as usize);
                 if self.col_state[c as usize] != INACTIVE {
                     tape.push_src(c as u32);
@@ -536,7 +536,7 @@ impl PlanJob {
                     for i in 0..hi - lo {
                         let (mut deg, mut x) = (0u32, 0u32);
                         for (t, &c) in ws.tmp_cols[i * sd..(i + 1) * sd].iter().enumerate() {
-                            let ok = (c != super::prf::SENTINEL16) as u32;
+                            let ok = (c != super::prf::SENTINEL) as u32;
                             let c = (c as usize).min(n);
                             rc[len + t] = c as u32;
                             co[c + 1] += 1;
@@ -544,7 +544,7 @@ impl PlanJob {
                             x ^= c as u32 & ok.wrapping_neg();
                         }
                         len += deg as usize;
-                        ws.row_hot.push(deg << 16 | x);
+                        ws.row_hot.push((deg as u64) << 32 | x as u64);
                         ws.row_off.push(len as u32);
                     }
                     ws.row_cols.truncate(len);
@@ -570,7 +570,7 @@ impl PlanJob {
                             x ^= c as u32;
                         }
                         debug_assert!(e - b < DEAD as usize);
-                        ws.row_hot.push(((e - b) as u32) << 16 | x);
+                        ws.row_hot.push(((e - b) as u64) << 32 | x as u64);
                         ws.row_off.push(ws.row_cols.len() as u32);
                     }
                     self.i = hi;
@@ -648,7 +648,7 @@ impl PlanJob {
                     let lo = self.i;
                     let hi = chunk_end(lo, m_rows, budget, 1);
                     for r in lo..hi {
-                        if ws.row_hot[r] >> 16 == 1 {
+                        if ws.row_hot[r] >> 32 == 1 {
                             if r < mrx {
                                 st.deg1[st.pkt_tail] = r as u32;
                                 st.pkt_tail += 1;
@@ -1321,7 +1321,7 @@ impl PlanJob {
                             let mask = &mut ws.out_mask[i * uw..(i + 1) * uw];
                             let mut cnt = 0usize;
                             for &c in &ws.out_cols[i * sd..(i + 1) * sd] {
-                                if c != super::prf::SENTINEL16 {
+                                if c != super::prf::SENTINEL {
                                     xor_frow(mask, &ws.fbits, n, uw, c as usize);
                                     cnt += (ws.col_state[c as usize] != INACTIVE) as usize;
                                 }
@@ -1353,7 +1353,7 @@ impl PlanJob {
                     for i in lo..hi {
                         let at = tape.begin(false, tape.out0 + i as u32);
                         for &c in &ws.out_cols[i * sd..(i + 1) * sd] {
-                            if c != super::prf::SENTINEL16 && ws.col_state[c as usize] != INACTIVE {
+                            if c != super::prf::SENTINEL && ws.col_state[c as usize] != INACTIVE {
                                 tape.push_src(c as u32);
                             }
                         }
@@ -1397,9 +1397,10 @@ impl PlanJob {
     }
 }
 
-/// Peel row state: degree in the high 16 bits, XOR of the active columns
-/// in the low 16 (upstream `rs_hot`; N < 65536). Dead rows have degree DEAD.
-const DEAD: u32 = 0xFFFF;
+/// Peel row state: degree in the high 32 bits, XOR of the active columns
+/// in the low 32 (upstream `rs_hot`, widened so Pc32 N > 65535 fits).
+/// Dead rows have degree DEAD.
+const DEAD: u64 = 0xFFFF;
 
 /// Kills column `v` (peeled or inactivated): updates the degree and xor of
 /// its live rows, queues rows that reach degree 1 (packet rows FIFO,
@@ -1410,12 +1411,12 @@ fn peel_kill(st: &mut PeelState, ws: &mut Workspace, v: usize) -> u32 {
     for idx in ws.col_off[v]..ws.col_off[v + 1] {
         let r = ws.col_rows[idx as usize] as usize;
         let hot = ws.row_hot[r];
-        let d = hot >> 16;
+        let d = hot >> 32;
         if d == 0 || d == DEAD {
             continue;
         }
         let nd = d - 1;
-        let hot = (hot - (1 << 16)) ^ v as u32;
+        let hot = (hot - (1u64 << 32)) ^ v as u64;
         ws.row_hot[r] = hot;
         if nd == 1 {
             if r < st.mrx {
@@ -1435,7 +1436,7 @@ fn peel_kill(st: &mut PeelState, ws: &mut Workspace, v: usize) -> u32 {
                     break;
                 }
             }
-            let b = (hot & 0xFFFF) ^ a;
+            let b = ((hot & 0xFFFF_FFFF) as u32) ^ a;
             let mut ra = st.find(a as usize);
             let mut rb = st.find(b as usize);
             if ra != rb {
@@ -1507,7 +1508,7 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
         while st.pkt_head < st.pkt_tail {
             let r = st.deg1[st.pkt_head] as usize;
             st.pkt_head += 1;
-            if ws.row_hot[r] >> 16 == 1 {
+            if ws.row_hot[r] >> 32 == 1 {
                 deg1_row = r;
                 break;
             }
@@ -1516,15 +1517,15 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
             while st.pre_top > 0 {
                 st.pre_top -= 1;
                 let r = st.deg1[m_rows - 1 - st.pre_top] as usize;
-                if ws.row_hot[r] >> 16 == 1 {
+                if ws.row_hot[r] >> 32 == 1 {
                     deg1_row = r;
                     break;
                 }
             }
         }
         if deg1_row != usize::MAX {
-            let piv = (ws.row_hot[deg1_row] & 0xFFFF) as usize;
-            ws.row_hot[deg1_row] = DEAD << 16;
+            let piv = (ws.row_hot[deg1_row] & 0xFFFF_FFFF) as usize;
+            ws.row_hot[deg1_row] = DEAD << 32;
             *budget -= C_PEEL_TOUCH * peel_kill(st, ws, piv) as i64;
             ws.col_state[piv] = PEELED;
             ws.row_used[deg1_row] = true;
@@ -1558,7 +1559,7 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
         if !*live_ready {
             live.clear();
             for r in 0..m_rows {
-                let d = ws.row_hot[r] >> 16;
+                let d = ws.row_hot[r] >> 32;
                 if d >= 2 && d != DEAD {
                     live.push(r as u32);
                     if d < best_deg {
@@ -1574,7 +1575,7 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
             let mut w = 0;
             for i in 0..live.len() {
                 let r = live[i] as usize;
-                let d = ws.row_hot[r] >> 16;
+                let d = ws.row_hot[r] >> 32;
                 if d >= 2 && d != DEAD {
                     live[w] = r as u32;
                     w += 1;
@@ -1611,7 +1612,7 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
             }
             u_buf[b] = key;
         }
-        ws.row_hot[best_row] = DEAD << 16;
+        ws.row_hot[best_row] = DEAD << 32;
         for t in 1..u_buf.len() {
             *budget -= C_PEEL_TOUCH * peel_kill(st, ws, u_buf[t] as usize) as i64;
         }

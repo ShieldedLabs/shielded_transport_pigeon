@@ -3,11 +3,17 @@
 //! (serial, Pc16 paths only). Formulas are kept in upstream form.
 #![allow(clippy::manual_div_ceil)]
 
-/// Pc16 limit: upstream regime Pc16 covers K <= 60000.
-pub const MAX_PC16_K: u32 = 60000;
+/// Pc16 limit: upstream (WHV3K001) regime Pc16 covers K <= 58368; above it
+/// is regime E (Pc32, 32-bit column ids).
+pub const MAX_PC16_K: u32 = 58368;
+/// Largest K this port supports (STP's ceiling); upstream goes to 262144.
+pub const MAX_K: u32 = 60000;
 pub const MIN_BLOCKS: u32 = 2;
 
-pub const SENTINEL16: u16 = 0xFFFF;
+/// Column id: 32-bit so Pc32 (N > 65535, K > 58368) fits; upstream uses
+/// u16 for Pc16 and u32 for Pc32, with the same values.
+pub type Col = u32;
+pub const SENTINEL: Col = Col::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SupportRule {
@@ -62,50 +68,51 @@ fn align_up(x: u32, a: u32) -> u32 {
     (x + a - 1) & !(a - 1)
 }
 
-/// `wh3_get_pc_params`, restricted to K in 2..=60000 (Pc16).
+/// `wh3_get_pc_params`, restricted to K in 2..=MAX_K (60000).
 pub fn get_pc_params(k: u32) -> Option<PcParams> {
-    if !(MIN_BLOCKS..=MAX_PC16_K).contains(&k) {
+    if !(MIN_BLOCKS..=MAX_K).contains(&k) {
         return None;
     }
     let mut p = PcParams { k, h: 48, tag_dim: 3, ..Default::default() };
     let r = &mut p.rule;
     if k <= 16 {
-        p.s = if 8 + (k + 1) / 2 <= 12 { 12 } else { align_up(8 + (k + 1) / 2, 4) };
-        p.p = if 16 + (k + 1) / 2 <= 20 { 20 } else { align_up(16 + (k + 1) / 2, 4) };
-        p.tag_m = 47;
-        p.c0 = 5;
+        p.h = 32;
+        p.s = if k <= 8 { 26 + 2 * (k - 2) } else { 38 };
+        p.p = if k <= 8 { 20 } else { 24 };
+        p.tag_m = 21;
+        p.c0 = 9;
         p.c1 = 1;
-        p.default_ucap = align_up(p.p + 56, 16);
+        p.default_ucap = if k <= 3 { 64 } else { 80 };
         r.draw_w = 20;
         r.max_supp_deg = 6;
-        r.sel_t0 = 10; r.d0_a = 3; r.d0_p = 3;
-        r.sel_t1 = 21; r.d1_a = 4; r.d1_p = 2;
+        r.sel_t0 = if k <= 8 { 16 } else { 13 }; r.d0_a = 4; r.d0_p = 2;
+        r.sel_t1 = if k <= 8 { 29 } else { 27 }; r.d1_a = 5; r.d1_p = 1;
         r.d2_a = 6;
     } else if k <= 63 {
-        p.h = 48;
-        p.s = if k <= 40 { 20 } else if k <= 44 { 60 - k } else { 16 };
-        p.p = align_up(28 + ((k - 16) * 8) / 46, 4);
-        p.tag_m = 47;
-        p.c0 = 5;
+        p.h = 32;
+        p.s = if k <= 57 { 38 } else { 95 - k };
+        p.p = 24;
+        p.tag_m = 21;
+        p.c0 = if k <= 32 { 9 } else if k <= 48 { 7 } else { 6 };
         p.c1 = 1;
-        p.default_ucap = align_up(p.p + 64, 16);
+        p.default_ucap = 80;
         r.draw_w = 20;
         r.max_supp_deg = 6;
-        r.sel_t0 = 10; r.d0_a = 3; r.d0_p = 3;
-        r.sel_t1 = 25; r.d1_a = 4; r.d1_p = 2;
+        r.sel_t0 = 10; r.d0_a = 4; r.d0_p = 2;
+        r.sel_t1 = 24; r.d1_a = 5; r.d1_p = 1;
         r.d2_a = 6;
     } else if k <= 128 {
-        p.h = 24;
-        p.s = 40;
+        p.h = 32;
+        p.s = 32;
         p.p = if k <= 68 { 24 } else if k <= 96 { 28 } else { 32 };
-        p.tag_m = 17;
+        p.tag_m = 21;
         p.c0 = 5;
         p.c1 = 1;
         p.default_ucap = 96;
         r.draw_w = 20;
         r.max_supp_deg = 6;
-        r.sel_t0 = 8; r.d0_a = 3; r.d0_p = 3;
-        r.sel_t1 = 22; r.d1_a = 4; r.d1_p = 2;
+        r.sel_t0 = 9; r.d0_a = 4; r.d0_p = 2;
+        r.sel_t1 = 23; r.d1_a = 5; r.d1_p = 1;
         r.d2_a = 6;
     } else if k <= 256 {
         p.h = 32;
@@ -191,27 +198,35 @@ pub fn get_pc_params(k: u32) -> Option<PcParams> {
         r.sel_t0 = 17; r.d0_a = 2; r.d0_p = 3;
         r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 2;
         r.d2_a = 5;
-    } else {
+    } else if k <= MAX_PC16_K {
+        // Regime D-hi (unclamped since 1f4e601; the old clamp never bit at K <= 58368).
         p.h = 48;
-        let s_base = ((k as u64 * 104 + 1023) / 1024) as u32;
-        let s_ideal = align_up(s_base, 32);
-        let s_pc16_cap = 65488 - p.h - k;
-        p.s = s_ideal.min(s_pc16_cap);
+        p.s = align_up(((k as u64 * 104 + 1023) / 1024) as u32, 32);
         p.p = 256;
         p.tag_m = if k <= 32768 { 80 } else { 87 };
         p.c0 = 2;
         p.c1 = 1;
-        let clamped = (p.s as u64) * 1024 < (k as u64) * 104;
         r.draw_w = 24;
         r.max_supp_deg = 5;
         r.sel_t0 = 17; r.d0_a = 2; r.d0_p = 3;
-        r.sel_t1 = if clamped { 21 } else { 22 };
-        r.d1_a = 3; r.d1_p = 2;
+        r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 2;
         r.d2_a = 5;
-        p.default_ucap = align_up(
-            (if clamped { 384 } else { 320 }) + ((k as u64 * 15) / 1024) as u32,
-            64,
-        );
+        p.default_ucap = align_up(320 + ((k as u64 * 15) / 1024) as u32, 64);
+    } else {
+        // Regime E (Pc32, 32-bit column ids), K in 58369..=MAX_K here.
+        p.s = align_up(((k as u64 * 104 + 1023) / 1024) as u32, 64);
+        p.p = if k <= 131072 { 256 } else { 320 };
+        p.tag_m = 87;
+        p.c0 = 2;
+        p.c1 = 1;
+        let ucap_base = if k <= 131072 { 384 } else { 640 };
+        let ucap_e = align_up(ucap_base + ((k as u64 * 88) / 8192) as u32, 32);
+        p.default_ucap = ucap_e.max(1280);
+        r.draw_w = 24;
+        r.max_supp_deg = 5;
+        r.sel_t0 = 17; r.d0_a = 2; r.d0_p = 3;
+        r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 2;
+        r.d2_a = 5;
     }
     p.n = p.k + p.s + p.h;
     p.a = p.n - p.p;
@@ -258,14 +273,12 @@ pub fn siphash24_u64(k0: u64, k1: u64, m: u64) -> u64 {
     v0 ^ v1 ^ v2 ^ v3
 }
 
-/// `wh3_derive_prf_keys`.
-pub fn derive_prf_keys(profile_id: u64, message_bytes: u64, block_bytes: u32, seed: u32, k: u32) -> PrfKeys {
-    derive_prf_keys_m1(profile_id, message_bytes ^ (block_bytes as u64).wrapping_mul(0x9E3779B97F4A7C15), seed, k)
+/// `wh3_derive_prf_keys_konly` (WHV3K001): `m0 = profile`, `m1 = seed | K << 32`.
+pub fn derive_prf_keys_konly(profile_id: u64, seed: u32, k: u32) -> PrfKeys {
+    derive_prf_keys_m(profile_id, seed as u64 | ((k as u64) << 32))
 }
 
-/// [`derive_prf_keys`] with the length word `m1` given (the PQ profile passes 0).
-pub fn derive_prf_keys_m1(profile_id: u64, m1: u64, seed: u32, k: u32) -> PrfKeys {
-    let m0 = profile_id ^ (seed as u64 | ((k as u64) << 32));
+fn derive_prf_keys_m(m0: u64, m1: u64) -> PrfKeys {
     const MASTER: [u64; 2] = [0x5748334D53545230, 0x5748334D53545231];
     const SUB: [u64; 6] = [
         0x5748335355504B30,
@@ -432,8 +445,8 @@ impl SupportClasses {
 }
 
 /// `sample_pc_support_impl<uint16_t>`: the support columns of packet `pkt_id`.
-/// Unused slots of `out` are set to `SENTINEL16`; returns the degree.
-pub fn sample_support(pm: &PcParams, keys: &PrfKeys, pkt_id: u32, out: &mut [u16; 6], start_retry: u32) -> Option<u32> {
+/// Unused slots of `out` are set to `SENTINEL`; returns the degree.
+pub fn sample_support(pm: &PcParams, keys: &PrfKeys, pkt_id: u32, out: &mut [Col; 6], start_retry: u32) -> Option<u32> {
     let cl = SupportClasses::new(pm)?;
     let lo_0 = siphash24_u64(keys.sup_k0, keys.sup_k1, pkt_id as u64);
     sample_support_with(pm, keys, &cl, pkt_id, out, start_retry, lo_0, None)
@@ -442,7 +455,7 @@ pub fn sample_support(pm: &PcParams, keys: &PrfKeys, pkt_id: u32, out: &mut [u16
 /// The sampler given the retry-0 hashes (`lo_0` always; `hi_0` if known).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn sample_support_with(pm: &PcParams, keys: &PrfKeys, cl: &SupportClasses, pkt_id: u32, out: &mut [u16; 6], start_retry: u32, lo_0: u64, hi_0: Option<u64>) -> Option<u32> {
+fn sample_support_with(pm: &PcParams, keys: &PrfKeys, cl: &SupportClasses, pkt_id: u32, out: &mut [Col; 6], start_retry: u32, lo_0: u64, hi_0: Option<u64>) -> Option<u32> {
     let rule = &pm.rule;
     let w_mask: u64 = (1u64 << rule.draw_w) - 1;
     let bases = [0u32, pm.a];
@@ -488,15 +501,15 @@ fn sample_support_with(pm: &PcParams, keys: &PrfKeys, cl: &SupportClasses, pkt_i
                     ok = false;
                     break 'segs;
                 }
-                let pos = (base + (prod >> rule.draw_w) as u32) as u16;
+                let pos = (base + (prod >> rule.draw_w) as u32) as Col;
                 let exists = out[seg_start..cnt].contains(&pos);
-                out[cnt] = if exists { (base + j) as u16 } else { pos };
+                out[cnt] = if exists { (base + j) as Col } else { pos };
                 cnt += 1;
             }
         }
         if ok {
             for slot in out.iter_mut().skip(cnt) {
-                *slot = SENTINEL16;
+                *slot = SENTINEL;
             }
             return Some(cnt as u32);
         }
@@ -507,7 +520,7 @@ fn sample_support_with(pm: &PcParams, keys: &PrfKeys, cl: &SupportClasses, pkt_i
 /// Batched support sampler (`wh3_sample_pc_support_batch_u16`), serial.
 /// `out` is `count * max_supp_deg` columns, rows for ids `ids[i]` or
 /// `id_base + i` when `ids` is `None`.
-pub fn sample_support_batch(pm: &PcParams, keys: &PrfKeys, ids: Option<&[u32]>, id_base: u32, count: usize, out: &mut [u16]) -> bool {
+pub fn sample_support_batch(pm: &PcParams, keys: &PrfKeys, ids: Option<&[u32]>, id_base: u32, count: usize, out: &mut [Col]) -> bool {
     let Some(cl) = SupportClasses::new(pm) else { return false };
     let stride = pm.rule.max_supp_deg as usize;
     let id_of = |i: usize| match ids {
@@ -526,7 +539,7 @@ pub fn sample_support_batch(pm: &PcParams, keys: &PrfKeys, ids: Option<&[u32]>, 
         }
         let hs = siphash24_xl::<{ 2 * L }>(keys.sup_k0, keys.sup_k1, m);
         for l in 0..nl {
-            let mut cols = [0u16; 6];
+            let mut cols = [0 as Col; 6];
             if sample_support_with(pm, keys, &cl, id_of(i + l), &mut cols, 0, hs[l], Some(hs[L + l])).is_none() {
                 return false;
             }
@@ -543,7 +556,7 @@ pub struct Precode {
     /// CSR row offsets, length s+1.
     pub offsets: Vec<u32>,
     /// CSR columns, length nnz.
-    pub cols: Vec<u16>,
+    pub cols: Vec<Col>,
     /// 3 tag coordinates per column, length 3n.
     pub tag_coords_3: Vec<u8>,
     /// 3*tag_m heavy tags.
@@ -553,7 +566,7 @@ pub struct Precode {
 /// Tag-coordinate generator state carried between `PrecodeJob` steps.
 enum TagState {
     Start,
-    Pool(Vec<u16>),
+    Pool(Vec<Col>),
     Lattice { sb: [[u8; 128]; 3], u: u32, v: u32, w: u32, dx: u32, dy: u32, dz: u32 },
 }
 
@@ -564,7 +577,7 @@ pub struct PrecodeJob {
     phase: u8,
     i: usize,
     rng: SipStream,
-    col_rows: Vec<u16>,
+    col_rows: Vec<Col>,
     row_deg: Vec<u32>,
     tag: TagState,
 }
@@ -606,7 +619,7 @@ impl PrecodeJob {
         loop {
             match self.phase {
                 0 => {
-                    self.col_rows = vec![0u16; n * max_d];
+                    self.col_rows = vec![0 as Col; n * max_d];
                     self.row_deg = vec![0u32; s];
                     self.phase = 1;
                     self.i = 0;
@@ -645,11 +658,11 @@ impl PrecodeJob {
                     for i in lo..hi {
                         let cr = &col_rows[i * max_d..(i + 1) * max_d];
                         for &r in cr {
-                            if r == SENTINEL16 {
+                            if r == SENTINEL {
                                 break;
                             }
                             let cur = &mut row_deg[r as usize];
-                            out.cols[*cur as usize] = i as u16;
+                            out.cols[*cur as usize] = i as Col;
                             *cur += 1;
                         }
                     }
@@ -709,9 +722,9 @@ impl PrecodeJob {
             r2 += (r2 >= lo01) as u32;
             r2 += (r2 >= hi01) as u32;
             let cr = &mut col_rows[i * 3..i * 3 + 3];
-            cr[0] = r0 as u16;
-            cr[1] = r1 as u16;
-            cr[2] = if has3 != 0 { r2 as u16 } else { SENTINEL16 };
+            cr[0] = r0 as Col;
+            cr[1] = r1 as Col;
+            cr[2] = if has3 != 0 { r2 as Col } else { SENTINEL };
             row_deg[r0 as usize] += 1;
             row_deg[r1 as usize] += 1;
             if has3 != 0 {
@@ -748,17 +761,17 @@ impl PrecodeJob {
             r3 += (r3 >= b1) as u32;
             r3 += (r3 >= b2) as u32;
             let cr = &mut col_rows[i * max_d..(i + 1) * max_d];
-            cr[0] = r0 as u16;
-            cr[1] = r1 as u16;
-            cr[2] = r2 as u16;
+            cr[0] = r0 as Col;
+            cr[1] = r1 as Col;
+            cr[2] = r2 as Col;
             row_deg[r0 as usize] += 1;
             row_deg[r1 as usize] += 1;
             row_deg[r2 as usize] += 1;
             if draws >= 4 {
-                cr[3] = r3 as u16;
+                cr[3] = r3 as Col;
                 row_deg[r3 as usize] += 1;
             } else {
-                cr[3] = SENTINEL16;
+                cr[3] = SENTINEL;
             }
             if max_d >= 5 {
                 if draws >= 5 {
@@ -777,10 +790,10 @@ impl PrecodeJob {
                     r4 += (r4 >= c1s) as u32;
                     r4 += (r4 >= c2s) as u32;
                     r4 += (r4 >= c3s) as u32;
-                    cr[4] = r4 as u16;
+                    cr[4] = r4 as Col;
                     row_deg[r4 as usize] += 1;
                 } else {
-                    cr[4] = SENTINEL16;
+                    cr[4] = SENTINEL;
                 }
             }
         }
@@ -830,11 +843,11 @@ impl PrecodeJob {
             r4 += (r4 >= c2s) as u32;
             r4 += (r4 >= c3s) as u32;
             let cr = &mut col_rows[i * max_d..(i + 1) * max_d];
-            cr[0] = r0 as u16;
-            cr[1] = r1 as u16;
-            cr[2] = r2 as u16;
-            cr[3] = r3 as u16;
-            cr[4] = r4 as u16;
+            cr[0] = r0 as Col;
+            cr[1] = r1 as Col;
+            cr[2] = r2 as Col;
+            cr[3] = r3 as Col;
+            cr[4] = r4 as Col;
             for r in [r0, r1, r2, r3, r4] {
                 row_deg[r as usize] += 1;
             }
@@ -859,11 +872,39 @@ impl PrecodeJob {
                     r5 += (r5 >= d2s) as u32;
                     r5 += (r5 >= d3s) as u32;
                     r5 += (r5 >= d4s) as u32;
-                    cr[5] = r5 as u16;
+                    cr[5] = r5 as Col;
                     row_deg[r5 as usize] += 1;
                 } else {
-                    cr[5] = SENTINEL16;
+                    cr[5] = SENTINEL;
                 }
+            }
+        }
+    } else if (6..=11).contains(&pm.c0) && pm.c1 == 1 && (16..=64).contains(&pm.s) {
+        // 2-word branchless Lehmer unranking (10-bit chunks), K <= 63 (WHV3K001).
+        for i in lo..hi {
+            let w0 = rng.next_u64();
+            let w1 = rng.next_u64();
+            let extra = (w1 >> 63) as u32;
+            let draws = pm.c0 + extra;
+            let cr = &mut col_rows[i * max_d..(i + 1) * max_d];
+            let mut sorted = [0u32; 12];
+            for d in 0..draws {
+                let chunk10 = if d < 6 { ((w0 >> (d * 10)) & 0x3FF) as u32 } else { ((w1 >> ((d - 6) * 10)) & 0x3FF) as u32 };
+                let mut r = ((chunk10 as u64 * (pm.s - d) as u64) >> 10) as u32;
+                for &sp in &sorted[..d as usize] {
+                    r += (r >= sp) as u32;
+                }
+                cr[d as usize] = r as Col;
+                row_deg[r as usize] += 1;
+                let mut pos = d as usize;
+                while pos > 0 && sorted[pos - 1] > r {
+                    sorted[pos] = sorted[pos - 1];
+                    pos -= 1;
+                }
+                sorted[pos] = r;
+            }
+            if extra == 0 {
+                cr[pm.c0 as usize] = SENTINEL;
             }
         }
     } else {
@@ -875,15 +916,15 @@ impl PrecodeJob {
             let cr = &mut col_rows[i * max_d..(i + 1) * max_d];
             let mut cnt = 0usize;
             for j in pm.s - draws..pm.s {
-                let pos = rng.next_uniform(j + 1) as u16;
+                let pos = rng.next_uniform(j + 1) as Col;
                 let dup = cr[..cnt].contains(&pos);
-                let r = if dup { j as u16 } else { pos };
+                let r = if dup { j as Col } else { pos };
                 cr[cnt] = r;
                 cnt += 1;
                 row_deg[r as usize] += 1;
             }
             for slot in cr.iter_mut().skip(cnt) {
-                *slot = SENTINEL16;
+                *slot = SENTINEL;
             }
         }
     }
@@ -921,7 +962,7 @@ impl PrecodeJob {
         let tc = &mut out.tag_coords_3;
         if pm.tag_dim == 2 {
             let pop = m * m;
-            self.tag = TagState::Pool((0..pop).map(|i| i as u16).collect());
+            self.tag = TagState::Pool((0..pop).map(|i| i as Col).collect());
         } else {
             let m2 = m * m;
             let pop = m2 * m;
