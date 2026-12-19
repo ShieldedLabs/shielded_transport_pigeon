@@ -8,10 +8,58 @@ prius wh_gf_inv ā scāpō "gf256_inv.table";
 { #refer wh_gf_inv[a]%; }
 #sī (TARGET_CPU_AMD64)
 #invocā "../../fulcra/stp_gf256_amd64.lbc"
+// 0 = not probed yet, 1 = SSE2/SSSE3 baseline, 2 = AVX2. Probed once: CPUID is
+// slow and traps under some hypervisors. Racing probes store the same value.
+#vulgā variābilis n64 stp_wh_amd64_path;
+#vulgā prōcēdūra stp_wh_avx2(-> n64;)
+{
+ n64 p = stp_wh_amd64_path%;
+ sī p == 0 { p = 1 + stp_gf256_amd64_avx2(1,); stp_wh_amd64_path% = p; }
+ sī p == 2 { #refer 1; } #refer 0;
+}
+// AVX2 multi-source XOR set; returns 0 (nothing done) when it does not apply.
+// All-32-byte-aligned extents (the codec's 64-byte block layout) take the kernel
+// that never toggles EFLAGS.AC; others need len >= 32 and pay the AC toggle.
+prōcēdūra intexenda wh_avx2_set(@n8 out; @n64 srcs; n64 count; n64 len; -> n64;)
+{
+ sī count == 0 || stp_wh_avx2() == 0 { #refer 0; }
+ n64 any = (n64)out; n64 skew = 0;
+ dum n64 k = 0; k < count { n64 p = (srcs + (@n64)(k * 8))%; any |= p; skew |= p ^ (n64)out; k += 1; }
+ sī (any & 31) == 0 { stp_gf256_amd64_xor_set_avx2a(out, srcs, count, len,); #refer 1; }
+ // Every extent at the same offset mod 32 (matrix rows from a column on): a
+ // byte head up to the boundary, then the aligned kernel; no AC toggle.
+ sī (skew & 31) == 0 && count <= 8 {
+  n64 h = (32 - ((n64)out & 31)) & 31; sī h > len { h = len; }
+  dum n64 i = 0; i < h {
+   n8 v = ((@n8)(srcs%) + (@n8)i)%;
+   dum n64 k = 1; k < count { v ^= ((@n8)((srcs + (@n64)(k * 8))%) + (@n8)i)%; k += 1; }
+   (out + (@n8)i)% = v; i += 1;
+  }
+  sī h == len { #refer 1; }
+  @[8]n64 moved = campō_adlocā<[8]n64,>(1,).i;
+  dum n64 k = 0; k < count { ((@n64)moved + (@n64)(k * 8))% = (srcs + (@n64)(k * 8))% + h; k += 1; }
+  stp_gf256_amd64_xor_set_avx2a(out + (@n8)h, (@n64)moved, count, len - h,); #refer 1;
+ }
+ sī len >= 32 { stp_gf256_amd64_xor_set_avx2(out, srcs, count, len,); #refer 1; }
+ #refer 0;
+}
 #fīnis
+// out ^= src over words 64-bit words (expression and dense bit rows); inlined,
+// as these rows are a few words and a call per row cost more than the XOR.
+#vulgā prōcēdūra intexenda stp_wh_xor_words(@n64 out; @n64 src; n64 words;)
+{
+ dum n64 w = 0; w < words { (out + (@n64)(w * 8))% ^= (src + (@n64)(w * 8))%; w += 1; }
+}
 #vulgā prōcēdūra stp_wh_xor(@n8 out; @n8 src; n64 len;)
 {
+ // Short aligned extents (expression bit rows) skip the SIMD call's fixed cost.
+ sī len <= 64 && (((n64)out | (n64)src | len) & 7) == 0 {
+  dum n64 w = 0; w < len { ((@n64)(out + (@n8)w))% ^= ((@n64)(src + (@n8)w))%; w += 8; }
+  #refer;
+ }
  #sī (TARGET_CPU_AMD64)
+ { @[2]n64 s = campō_adlocā<[2]n64,>(1,).i; s[0]% = (n64)out; s[1]% = (n64)src;
+  sī wh_avx2_set(out, (@n64)s, 2, len,) { #refer; } }
  stp_gf256_amd64_xor(out, src, len,);
  #nisī
  stp_wh_xor_portable(out, src, len,);
@@ -55,16 +103,31 @@ prius wh_gf_inv ā scāpō "gf256_inv.table";
 #vulgā prōcēdūra stp_wh_copy(@n8 out; @n8 src; n64 len;)
 {
  #sī (TARGET_CPU_AMD64)
+ { @[1]n64 s = campō_adlocā<[1]n64,>(1,).i; s[0]% = (n64)src;
+  sī wh_avx2_set(out, (@n64)s, 1, len,) { #refer; } }
  stp_gf256_amd64_copy_unaligned(out, src, len,);
  #nisī
  memoriam_duplicā([]n8.{.i=out;.m=len;},[]n8.{.i=src;.m=len;},);
  #fīnis
+}
+// rows copies of len bytes, row i from src + i*src_pitch to out + i*out_pitch.
+// On AVX2 one kernel call covers every row (one AC toggle, not one per row).
+#vulgā prōcēdūra stp_wh_copy_rows(@n8 out; n64 out_pitch; @n8 src; n64 src_pitch; n64 len; n64 rows;)
+{
+ #sī (TARGET_CPU_AMD64)
+ sī rows && len >= 32 && stp_wh_avx2() {
+  @[3]n64 g = campō_adlocā<[3]n64,>(1,).i; g[0]% = out_pitch; g[1]% = src_pitch; g[2]% = len;
+  stp_gf256_amd64_copy_rows_avx2(out, src, (@n64)g, rows,); #refer;
+ }
+ #fīnis
+ dum n64 i = 0; i < rows { stp_wh_copy(out + (@n8)(i * out_pitch), src + (@n8)(i * src_pitch), len,); i += 1; }
 }
 #vulgā prōcēdūra stp_wh_xor_gather(@n8 out; []n64 srcs; n64 count; n64 len;)
 {
  #sī (TARGET_CPU_AMD64)
  // One pass over out for any alignment and length: block lengths are rarely a
  // multiple of 8, which sent the word path below to memcpy plus a pass per source.
+ sī wh_avx2_set(out, srcs.i, count, len,) { #refer; }
  stp_gf256_amd64_xor_set(out, srcs.i, count, len,);
  #nisī
  n64 any = (n64)out | len; dum n64 k = 0; k < count { any |= srcs[k]%; k += 1; }
@@ -100,6 +163,15 @@ prius wh_gf_inv ā scāpō "gf256_inv.table";
 {
  sī na == 0 { stp_wh_xor(rhs, value, len,); #refer; }
  sī na == 1 { b = a; }
+ #sī (TARGET_CPU_AMD64)
+ // AVX2: value = value ^ a (^ b) in one gathered pass, then rhs ^= value.
+ {
+  @[3]n64 s = campō_adlocā<[3]n64,>(1,).i; s[0]% = (n64)value; s[1]% = (n64)a; s[2]% = (n64)b;
+  sī wh_avx2_set(value, (@n64)s, 1 + na, len,) {
+   stp_wh_xor(rhs, value, len,); #refer;
+  }
+ }
+ #fīnis
  sī ((n64)value | (n64)rhs | (n64)a | (n64)b | len) & 7 {
   stp_wh_xor(value, a, len,); sī na == 2 { stp_wh_xor(value, b, len,); } stp_wh_xor(rhs, value, len,); #refer;
  }

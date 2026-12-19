@@ -47,7 +47,10 @@ commūnis [108]n8 wh_heavy = n8.[
 // Raw allocation is private: identical layout/accounting, no content guarantee.
 prōcēdūra wh_take_raw(@Stp_Wh_Codec c; n64 bytes; -> []n8;)
 {
+ // Block-sized extents start on a 64-byte address (block_pitch is a multiple of
+ // 64), so the AVX2 XOR kernel needs no unaligned access and no AC toggle.
  []n8 out; n64 start = (c.used% + 7) & 0xfffffffffffffff8;
+ sī bytes >= c.bb% && bytes >= 64 { start = (((n64)c.arena% + start + 63) & 0xffffffffffffffc0) - (n64)c.arena%; }
  sī c.alloc_failed% || start > c.arena_len% || bytes > c.arena_len% - start { c.alloc_failed% = 1; #refer out; }
  out.i = c.arena% + (@n8)start; out.m = bytes; c.used% = start + bytes;
  sī c.used% > c.peak_used% { c.peak_used% = c.used%; }
@@ -82,7 +85,9 @@ prōcēdūra wh_take16(@Stp_Wh_Codec c; n64 count; -> []n16;)
  #refer 4096 + r * (160 + block_bytes) + (n + d + 6) * block_bytes + slots * 32
   + (n * 14 + r * 8 + 128 * r) * 8 + n * ((k + 63) / 64) * 8
   + (k + 32) * ((k + block_bytes + 7) & 0xfffffffffffffff8)
-  + d * (((k + 63) / 64) * 8 + block_bytes) + (k + 1000) * 32;
+  + d * (((k + 63) / 64) * 8 + block_bytes) + (k + 1000) * 32
+  // 64-byte block pitch and block alignment: under 128 bytes more per block.
+  + (4 * k + 256) * 128;
 }
 // mode 1 encoder, mode 2 decoder. Workspace and codec must be disjoint and remain
 // live until clear. Workspace must be 8-byte aligned; undersized space returns OOM.
@@ -104,7 +109,7 @@ prōcēdūra wh_create_layout(@Stp_Wh_Codec c; n64 mode; n64 message_bytes; n64 
  memoriam_statue([]n8.{.i=(@n8)c;.m=quot_octētī(Stp_Wh_Codec);},0,);
  n64 result = stp_wh_parameters(message_bytes, block_bytes,); sī result { #refer result; }
  sī (mode != 1 && mode != 2) || workspace == 0 || ((n64)workspace & 7) || workspace_bytes > 0x7fffffffffffffff { #refer STP_WH_INVALID_INPUT; }
- c.arena% = workspace; c.arena_len% = workspace_bytes; c.message_bytes% = message_bytes; c.bb% = block_bytes; c.block_pitch% = (block_bytes + 7) & 0xfffffffffffffff8;
+ c.arena% = workspace; c.arena_len% = workspace_bytes; c.message_bytes% = message_bytes; c.bb% = block_bytes; c.block_pitch% = (block_bytes + 63) & 0xffffffffffffffc0;
  c.n% = message_bytes / block_bytes + (message_bytes ? block_bytes != 0);
  c.final_bytes% = message_bytes - (c.n% - 1) * block_bytes;
  c.dense% = stp_wh_dense_count(c.n%,); c.mix% = c.dense% + 6;
@@ -115,7 +120,9 @@ prōcēdūra wh_create_layout(@Stp_Wh_Codec c; n64 mode; n64 message_bytes; n64 
  c.ids% = wh_take64_opt(c, c.row_capacity%, zero,); c.lengths% = wh_take64_opt(c, c.row_capacity%, zero,);
  []n8 term_headers = wh_take_opt(c, c.row_capacity% * 16, zero,);
  c.terms.i% = (@[]n16)term_headers.i; c.terms.m% = c.row_capacity%;
- c.input% = wh_take_opt(c, c.n% * c.block_pitch%, zero,);
+ // Encoder input is written whole by feed (bytes, then the zero tail of the last
+ // block), so it is not zeroed here first.
+ c.input% = wh_take_opt(c, c.n% * c.block_pitch%, zero && mode != 1,);
  sī mode == 1 { c.recovery% = wh_take_raw(c, (c.n% + c.mix%) * c.block_pitch%,); }
  nisī { c.recovery% = wh_take_opt(c, (c.n% + c.mix%) * c.block_pitch%, zero,); }
  sī mode == 2 {
@@ -165,21 +172,25 @@ prōcēdūra wh_plan_row(@Stp_Wh_Codec c; n64 r; n64 id; -> n64;)
 // is visited once. Highest weight-2 reference count guides inactive-column choice.
 prōcēdūra wh_remove_column(@Stp_Wh_Codec c; n64 col;)
 {
+ // Slices in locals: the loop no longer reloads them through c on every access.
+ []n64 edge_row = c.edge_row%; []n64 edge_next = c.edge_next%; []n64 degree = c.degree%;
+ []n64 active = c.active_xor%; []n64 state = c.state%; []n64 w2 = c.w2%;
  n64 edge = c.head%[col]%;
  dum edge {
-  n64 r = c.edge_row%[edge - 1]%; n64 old = c.degree%[r]%;
+  n64 r = edge_row[edge - 1]%; n64 old = degree[r]%;
   sī old {
-   c.degree%[r]% = old - 1; c.active_xor%[r]% ^= col;
+   degree[r]% = old - 1; active[r]% ^= col;
    sī old == 2 || old == 3 {
-    dum n64 j = 0; j < c.lengths%[r]% {
-     n64 x = c.terms%[r]%[j]%;
-     sī c.state%[x]% == 0 { sī old == 2 { c.w2%[x]% -= 1; } nisī { c.w2%[x]% += 1; } }
+    []n16 terms = c.terms%[r]%; n64 len = c.lengths%[r]%;
+    dum n64 j = 0; j < len {
+     n64 x = terms[j]%;
+     sī state[x]% == 0 { sī old == 2 { w2[x]% -= 1; } nisī { w2[x]% += 1; } }
      j += 1;
     }
    }
    sī old == 2 { c.queue%[c.queue_write%]% = r; c.queue_write% += 1; }
   }
-  edge = c.edge_next%[edge - 1]%;
+  edge = edge_next[edge - 1]%;
  }
 }
 prōcēdūra wh_peel(@Stp_Wh_Codec c; -> n64;)
@@ -212,12 +223,13 @@ prōcēdūra wh_peel(@Stp_Wh_Codec c; -> n64;)
    }
   }
   sī c.peeled% + c.deferred% == n { #dēsine; }
-  n64 best = n; n64 best_w2 = 0; n64 best_refs = 0;
+  // Highest (w2, refs), the last column on ties: one key compare per column.
+  // key = (w2 << 32 | refs) + 1 >= bk, with bk = 0 until a column is taken.
+  n64 best = n; n64 bk = 0;
   []n64 state = c.state%; []n64 w2 = c.w2%; []n64 refs = c.refs%;
   dum n64 col = 0; col < n {
-   sī state[col]% == 0 && (best == n || w2[col]% > best_w2 || (w2[col]% == best_w2 && refs[col]% >= best_refs)) {
-    best = col; best_w2 = w2[col]%; best_refs = refs[col]%;
-   } col += 1;
+   sī state[col]% == 0 { n64 key = ((w2[col]% << 32) | refs[col]%) + 1; sī key >= bk { bk = key; best = col; } }
+   col += 1;
   }
   sī best == n { #refer STP_WH_ERROR; }
   c.state%[best]% = 2; c.cmap%[best]% = c.deferred%; c.deferred% += 1; wh_remove_column(c, best,);
@@ -231,10 +243,11 @@ prōcēdūra wh_peel(@Stp_Wh_Codec c; -> n64;)
 #vulgā prōcēdūra stp_wh_encoder_feed(@Stp_Wh_Codec c; @n8 message; n64 len; -> n64;)
 {
  sī c == 0 || c.mode% != 1 || c.row_count% || message == 0 || len != c.message_bytes% { #refer STP_WH_INVALID_INPUT; }
- dum n64 id = 0; id < c.n% {
-  n64 bytes = c.bb%; sī id + 1 == c.n% { bytes = c.final_bytes%; }
-  { @n8 bulk_dst=c.input%[id * c.block_pitch%]; @n8 bulk_src=message + (@n8)(id * c.bb%); n64 bulk_bytes=bytes; stp_wh_copy(bulk_dst, bulk_src, bulk_bytes,); } id += 1;
+ { n64 last = c.n% - 1;
+  stp_wh_copy_rows(c.input%[0], c.block_pitch%, message, c.bb%, c.bb%, last,);
+  stp_wh_copy(c.input%[last * c.block_pitch%], message + (@n8)(last * c.bb%), c.final_bytes%,);
  }
+ { n64 pad = c.block_pitch% - c.final_bytes%; memoriam_statue([]n8.{.i=c.input%[(c.n% - 1) * c.block_pitch% + c.final_bytes%];.m=pad;},0,); }
  dum n64 id = 0; id < c.n% { n64 planned = wh_plan_row(c, id, id,); sī planned { c.mode% = 0; #refer planned; } id += 1; }
  c.row_count% = c.n%; #refer wh_feed_settle(c, wh_solve(c,),);
 }
@@ -259,7 +272,7 @@ prōcēdūra wh_symbol(@Stp_Wh_Codec c; n64 id; @n8 out; n64 bytes;)
 }
 // A repair-only snapshot has no input/solver pointers and does not borrow source
 // bytes. Rows must be disjoint from all live codec allocations [arena, arena+used)
-// and its struct, but may occupy the unused workspace tail. Eight-byte pitch
+// and its struct, but may occupy the unused workspace tail. The 64-byte pitch
 // preserves the original XOR alignment without retaining any solve bookkeeping.
 #vulgā plexus Stp_Wh_Recovery {
  n64 n; n64 bb; n64 pitch; n64 mix; n64 p_seed; n64 prime; n64 mix_prime; @n8 rows;

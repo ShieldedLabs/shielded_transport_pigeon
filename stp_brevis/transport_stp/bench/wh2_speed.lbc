@@ -40,7 +40,7 @@ prōcēdūra median([]n64 v; n64 n; -> n64;)
 prōcēdūra wh2s_main()
 {
     [][]n8 a = cli_args();
-    base_bytes% = 0x40000000;
+    base_bytes% = 0x140000000;
     @n8 raw = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, base_bytes% + 64,).i;
     base% = raw + (@n8)((64 - ((n64)raw & 63)) & 63);
     []n64 ks = campō_adlocā<n64,>(16,); n64 nk = 3; ks[0]% = 256; ks[1]% = 1444; ks[2]% = 4000;

@@ -171,10 +171,16 @@ prōcēdūra wh_w_feed_check(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
 prōcēdūra wh_w_feed_copy(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
 {
  n64 id = w.i%; n64 n = c.n%; n64 bb = c.bb%; n64 pitch = c.block_pitch%; @n8 message = w.ptr%;
- dum id < n && left != 0 {
-  n64 bytes = bb; sī id + 1 == n { bytes = c.final_bytes%; }
-  stp_wh_copy(c.input%[id * pitch], message + (@n8)(id * bb), bytes,); id += 1;
-  left = wh_spend(left, (bytes >> 1) + 16,);
+ // Full rows within the budget in one call: the rows the per-row loop ran, as
+ // each costs (bb >> 1) + 16 until left reaches 0; then the short last row.
+ sī id + 1 < n && left != 0 {
+  n64 cost = (bb >> 1) + 16; n64 rows = (left + cost - 1) / cost; sī rows > n - 1 - id { rows = n - 1 - id; }
+  stp_wh_copy_rows(c.input%[id * pitch], pitch, message + (@n8)(id * bb), bb, bb, rows,);
+  id += rows; left = wh_spend(left, rows * cost,);
+ }
+ sī id + 1 == n && left != 0 {
+  stp_wh_copy(c.input%[id * pitch], message + (@n8)(id * bb), c.final_bytes%,); id += 1;
+  left = wh_spend(left, (c.final_bytes% >> 1) + 16,);
  }
  w.i% = id; sī id == n { w.i% = 0; w.pc% = WH_PC_FEED_PLAN; }
  #refer left;
@@ -261,11 +267,13 @@ prōcēdūra wh_w_peel(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
   n64 col = w.col%; n64 best = w.best%; n64 best_w2 = w.best_w2%; n64 best_refs = w.best_refs%;
   n64 end = left >> 3; sī end < 1024 { end = 1024; } end += col; sī end > n { end = n; }
   []n64 state = c.state%; []n64 w2 = c.w2%; []n64 refs = c.refs%;
+  // As wh_peel: key = (w2 << 32 | refs) + 1 >= bk, bk = 0 until a column is taken.
+  n64 bk = 0; sī best != n { bk = ((best_w2 << 32) | best_refs) + 1; }
   dum col < end {
-   sī state[col]% == 0 && (best == n || w2[col]% > best_w2 || (w2[col]% == best_w2 && refs[col]% >= best_refs)) {
-    best = col; best_w2 = w2[col]%; best_refs = refs[col]%;
-   } col += 1;
+   sī state[col]% == 0 { n64 key = ((w2[col]% << 32) | refs[col]%) + 1; sī key >= bk { bk = key; best = col; } }
+   col += 1;
   }
+  sī best != n { best_w2 = (bk - 1) >> 32; best_refs = (bk - 1) & 0xffffffff; }
   left = wh_spend(left, (end - w.col%) * 8,);
   w.col% = col; w.best% = best; w.best_w2% = best_w2; w.best_refs% = best_refs;
   sī col < n { #prōcēde; }
@@ -348,7 +356,7 @@ prōcēdūra wh_w_expr_rows(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
    sī term != col {
     sī term >= c.n% { wh_bit(bits, c.deferred% + term - c.n%,); }
     nisī {
-     stp_wh_xor((@n8)bits.i, (@n8)c.expression%[term * pitch], pitch * 8,);
+     stp_wh_xor_words((@n64)bits.i, (@n64)c.expression%[term * pitch], pitch,);
      sī c.state%[term]% == 1 { sī count == 80 { stp_wh_xor_gather(value, srcs, count, bb,); srcs[0]% = (n64)value; count = 1; } srcs[count]% = (n64)c.recovery%[term * c.block_pitch%]; count += 1; blocks += 1; }
     }
    } j += 1;
@@ -408,7 +416,7 @@ prōcēdūra wh_w_dense(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
    w.i% = i;
    sī i == set_count {
     n64 row = rows[0]%; w.ri% = 1;
-    stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+    stp_wh_xor_words((@n64)dense_bits[row * pitch], (@n64)temp.i, pitch,);
     stp_wh_xor(wh_rhs(c, row,), value, bb,);
     w.pass% = 0; w.s% = 2; left = wh_spend(left, pitch * 8 + bb,);
    }
@@ -424,7 +432,7 @@ prōcēdūra wh_w_dense(@Stp_Wh_Work w; @Stp_Wh_Codec c; n64 left; -> n64;)
     sī col0 < n { a = wh_term_bits(c, temp, col0,); sī a != (@n8)0 { na = 1; } }
     sī col1 < n { @n8 v = wh_term_bits(c, temp, col1,); sī v != (@n8)0 { sī na { b = v; na = 2; } nisī { a = v; na = 1; } } }
     n64 row = rows[ri]%; ri += 1;
-    stp_wh_xor((@n8)dense_bits[row * pitch], (@n8)temp.i, pitch * 8,);
+    stp_wh_xor_words((@n64)dense_bits[row * pitch], (@n64)temp.i, pitch,);
     stp_wh_xor_step(value, wh_rhs(c, row,), a, b, na, bb,); i += 1;
     left = wh_spend(left, pitch * 24 + (na + 2) * bb,);
    }
