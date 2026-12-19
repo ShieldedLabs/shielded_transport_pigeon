@@ -329,11 +329,15 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 {
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
    @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(q.sources%,u.source%,);
-   sī u.failed% != 0 || u.policy% == 1 || (u.charge% == 0 && (u.len% > q.retained_limit% || q.retained_slots% == 0)) { stp_send_drop_unit(q, index,); #refer; }
-   // All retained P4 units share the existing connection-partitioned quota, one lease of
-   // the unit's own bytes each (Rust p4_seal_retained). A startup-retained unit's lease was
-   // taken at its start: nothing is evicted for it.
-   sī u.charge% == 0 {
+   // A P4 unit of an unsealed root is kept without a quota charge (Rust retain_fec): its
+   // root's repair and loss top-up still need it. Its lease of its own bytes is taken when
+   // the root seals (stp_send_close_root, Rust p4_seal_retained).
+   n1 unsealed = u.policy% == 4 && u.sealed% == 0 && u.charge% == 0;
+   sī u.failed% != 0 || u.policy% == 1 || (u.charge% == 0 && unsealed == 0 && (u.len% > q.retained_limit% || q.retained_slots% == 0)) { stp_send_drop_unit(q, index,); #refer; }
+   // Every other retained unit shares the existing connection-partitioned quota, one lease
+   // of the unit's own bytes each. A startup-retained unit's lease was taken at its start:
+   // nothing is evicted for it.
+   sī u.charge% == 0 && unsealed == 0 {
       dum 1 {
          n64 oldest = q.unit_count%; n64 expires = 0xffff_ffff_ffff_ffff;
          dum n64 i = q.unit_live%; i < q.unit_count% {
@@ -349,7 +353,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
          stp_send_drop_unit(q, oldest,);
       }
    }
-   sī u.charge% == 0 { stp_send_lease_take(q, u, u.len%,); }
+   sī u.charge% == 0 && unsealed == 0 { stp_send_lease_take(q, u, u.len%,); }
    u.state% = 3;
    n64 hold = 0xffff_ffff_ffff_ffff;
    sī q.rtt_ns% <= 0x1fff_ffff_ffff_ffff { hold = q.rtt_ns% * 8; }
@@ -510,7 +514,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 { #refer len <= q.retained_limit% && q.retained_slots% != 0; }
 #vulgā prōcēdūra stp_send_lease_room(@Stp_Send_Queue q; n64 len; -> n1;)
 { #refer len <= q.retained_limit% && q.retained_bytes% <= q.retained_limit% - len && q.retained_leases% < q.retained_slots%; }
-prōcēdūra stp_send_lease_take(@Stp_Send_Queue q; @Stp_Send_Unit u; n64 len;)
+#vulgā prōcēdūra stp_send_lease_take(@Stp_Send_Queue q; @Stp_Send_Unit u; n64 len;)
 { u.charge% = len; q.retained_bytes% += len; q.retained_leases% += 1; }
 prōcēdūra stp_send_lease_end(@Stp_Send_Queue q; @Stp_Send_Unit u;)
 { sī u.charge% { q.retained_bytes% -= u.charge%; q.retained_leases% -= 1; u.charge% = 0; } }
