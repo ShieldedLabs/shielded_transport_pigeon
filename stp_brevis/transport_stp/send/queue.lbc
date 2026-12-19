@@ -29,7 +29,7 @@
    n64 pool_next; n64 pool_prev; n64 budget_active; n64 budget_reported;
    // Nonzero only while a particular encoder incarnation is retained. Clearing
    // before source release/reuse makes queue_init safe without a global epoch.
-   n64 codec_stamp; n64 sealed; n64 last_send; n64 delivered;
+   n64 codec_stamp; n64 sealed; n64 last_send; n64 delivered; n64 sources;
 }
 #vulgā plexus Stp_Send_Queue {
    @Stp_Send_Source sources; n64 source_count; @Stp_Send_Unit units; n64 unit_count;
@@ -229,7 +229,11 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 // the loss timer after the hold) AND no repair is due (Rust 7e8546b: sent < n is a
 // repair queued or owed by the plan), unless the connection is in outage.
 #vulgā prōcēdūra stp_send_cap_may_forget(@Stp_Send_Queue q; @Stp_Send_Unit u; -> n1;)
-{ #refer u.delivered% >= u.k% + 2 || (u.finalized% >= u.sent% && (q.p4_outage% || u.sent% >= u.n%)); }
+{ #refer stp_send_unit_delivered(u,) || (u.finalized% >= u.sent% && (q.p4_outage% || u.sent% >= u.n%)); }
+// Forget condition (a) (Rust p4_delivered): k + 2 symbols positively acknowledged,
+// or all k source symbols (ids 0..k-1): the code is systematic, so the receiver
+// completes the unit with no decode.
+#vulgā prōcēdūra stp_send_unit_delivered(@Stp_Send_Unit u; -> n1;) { #refer u.sources% >= u.k% || u.delivered% >= u.k% + 2; }
 // When the cap fires for a sealed unit, ignoring the silence gate. Once serviced, the
 // hold is also measured with the CURRENT hold (a stall inflates rtt_mean and with it
 // the loss timeout) from the last accepted send and from resumed receipts.
@@ -256,7 +260,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    sī u.policy% != 4 || u.sealed% == 0 { #refer 0; }
    // Positive receipts arrive before the ordered finalization frontier. Count
    // them once per tag, including a late ACK for a formerly declared loss.
-   sī u.delivered% >= u.k% + 2 { stp_send_drop_unit(q, index,); #refer 1; }
+   sī stp_send_unit_delivered(u,) { stp_send_drop_unit(q, index,); #refer 1; }
    sī u.finalized% >= u.sent% && u.sent% >= u.n% { stp_send_drop_unit(q, index,); #refer 1; }
    sī stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,).newer% { stp_send_drop_unit(q, index,); #refer 1; }
    // No positive receipt for a while: the path may be stalled with our symbols in it.
@@ -406,7 +410,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    q.unit_live% = index; q.live_units% += 1;
    u.codec_stamp% = 0; u.sealed% = 0; u.last_send% = 0; u.state% = 2; u.source% = q.active%; u.offset% = s.offset%; u.len% = len; u.width% = width;
    u.k% = k; u.n% = n; u.planned% = n; u.sent% = 0; u.policy% = policy; u.started% = q.now%;
-   u.expires% = 0xffff_ffff_ffff_ffff; u.original_done% = 0; u.delivered% = 0; u.finalized% = 0; u.lost% = 0; u.rounds% = 0; u.ready_order% = 0; u.rescue_inflight% = 0; u.base% = n - k; u.tail% = 0; u.failed% = 0;
+   u.expires% = 0xffff_ffff_ffff_ffff; u.original_done% = 0; u.delivered% = 0; u.sources% = 0; u.finalized% = 0; u.lost% = 0; u.rounds% = 0; u.ready_order% = 0; u.rescue_inflight% = 0; u.base% = n - k; u.tail% = 0; u.failed% = 0;
    u.budget_active% = q.budget_enabled% && policy == 4; u.budget_reported% = 0;
    sī u.budget_active% {
       sī q.budget_have_root% == 0 || q.budget_root% != s.root% {

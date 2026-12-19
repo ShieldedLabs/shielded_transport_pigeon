@@ -171,7 +171,9 @@
    sī t.outcomes% & 8 { #refer 0; }
    dum n64 i=q.unit_live%; i<q.unit_count% { @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
       sī u.id%==t.package% { sī t.count%>u.sent%-u.delivered% { #refer 0; } t.outcomes%|=8;
-         u.delivered%+=t.count%; stp_send_delay_done(q,i,); #refer 1; } i=u.pool_next%;
+         u.delivered%+=t.count%;
+         sī t.first%<u.k% { n64 m=u.k%-t.first%; sī t.count%<m { m=t.count%; } u.sources%+=m; }
+         stp_send_delay_done(q,i,); #refer 1; } i=u.pool_next%;
    } #refer 0;
 }
 #vulgā prōcēdūra stp_send_tag_finalize(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; n1 lost; -> n1;)
