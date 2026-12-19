@@ -7379,7 +7379,7 @@ enum PqPhase {
     Start,
     FetchingKey {
         client: crate::pq_wire::KeyFetchClient,
-        /// The single KeyFetchRequest datagram until it has been sent.
+        /// The first KeyFetchRequest datagram until it has been sent; resends come from `client`.
         request: Option<Box<crate::pq_wire::Datagram>>,
     },
     Hello {
@@ -9760,6 +9760,8 @@ fn service_pq_initiator(
             },
             PqPhase::FetchingKey { client, request } => {
                 if let Some(request) = request.take() {
+                    send(&request[..]);
+                } else if let Some(request) = client.resend_due(now) {
                     send(&request[..]);
                 }
                 match client.poll(now) {

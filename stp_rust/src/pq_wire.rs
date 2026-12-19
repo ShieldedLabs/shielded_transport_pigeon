@@ -101,6 +101,8 @@ pub const fn three_copy_duration_ns(n: usize) -> u64 {
 pub const CLIENT_HELLO_RETRY_AFTER_NS: u64 = SEC;
 /// KeyFetch fails this long after copy 3 of the response should have ended.
 pub const KEY_FETCH_FAIL_AFTER_NS: u64 = SEC;
+/// The KeyFetchRequest is resent this often while no response fragment has arrived.
+pub const KEY_FETCH_RESEND_NS: u64 = 200 * MS;
 /// Reassembly / ServerHello lifetime on the responder.
 pub const REASSEMBLY_LIFETIME_NS: u64 = 5 * SEC;
 pub const DEFAULT_REASSEMBLY_LIMIT_BYTES: usize = 64 << 20;
@@ -989,25 +991,46 @@ pub enum KeyFetchStatus {
 /// Client half of one fetch. The deadline assumes the response schedule starts when the request is sent
 /// (`request time + three_copy_duration_ns(8) + 1 s` ≈ 1.42 s): RTT is unknown before a connection, and the 1 s
 /// margin covers it.
+///
+/// The request is resent unchanged every [`KEY_FETCH_RESEND_NS`] while no response fragment has arrived (a lost
+/// request, or one the server dropped by its per-IP rate limit, would otherwise fail the fetch); the first fragment
+/// stops the resends. The deadline stays measured from the first request.
 pub struct KeyFetchClient {
     id: PeerId,
     prefix: u16,
     assembly: SliceAssembly,
     fail_at: u64,
     failed: bool,
+    request: Datagram,
+    /// When the request is due again; None once a response fragment has arrived.
+    resend_at: Option<u64>,
 }
 
 impl KeyFetchClient {
-    /// Returns the client and the single request datagram, to be sent once at `now`.
+    /// Returns the client and the request datagram, to be sent at `now`; `resend_due` yields it again later.
     pub fn start(id: &PeerId, now: u64) -> (Self, Datagram) {
+        let request = encode_key_fetch_request(id);
         let c = KeyFetchClient {
             id: *id,
             prefix: sender_prefix_for(id),
             assembly: SliceAssembly::new(BLOB_LEN, KEY_FETCH_SLICE_LEN, KEY_FETCH_FRAGMENTS),
             fail_at: now + three_copy_duration_ns(KEY_FETCH_FRAGMENTS) + KEY_FETCH_FAIL_AFTER_NS,
             failed: false,
+            request,
+            resend_at: Some(now + KEY_FETCH_RESEND_NS),
         };
-        (c, encode_key_fetch_request(id))
+        (c, request)
+    }
+    /// The identical request datagram if a resend is due at `now` (no fragment yet, not failed); the next resend
+    /// is then `now + KEY_FETCH_RESEND_NS`.
+    pub fn resend_due(&mut self, now: u64) -> Option<&Datagram> {
+        match self.resend_at {
+            Some(at) if now >= at && !self.failed && now < self.fail_at => {
+                self.resend_at = Some(now + KEY_FETCH_RESEND_NS);
+                Some(&self.request)
+            }
+            _ => None,
+        }
     }
     pub fn id(&self) -> &PeerId {
         &self.id
@@ -1023,6 +1046,7 @@ impl KeyFetchClient {
         if f.sender_prefix != self.prefix || self.failed {
             return FragmentOutcome::Ignored;
         }
+        self.resend_at = None;
         if self.assembly.is_complete() {
             return FragmentOutcome::Duplicate;
         }
@@ -1036,7 +1060,11 @@ impl KeyFetchClient {
             self.failed = true;
             return KeyFetchStatus::Failed;
         }
-        KeyFetchStatus::Pending { wake: self.fail_at }
+        let wake = match self.resend_at {
+            Some(at) => at.min(self.fail_at),
+            None => self.fail_at,
+        };
+        KeyFetchStatus::Pending { wake }
     }
     pub fn blob(&self) -> Option<&[u8; BLOB_LEN]> {
         self.assembly
