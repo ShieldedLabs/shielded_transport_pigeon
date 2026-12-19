@@ -17,9 +17,13 @@
 #vulgā plexus Stp_Send_Planner {
    n64 have_root; n64 root; n64 ordinal; n64 draw; n64 source_symbols; n64 tail_applied;
    Stp_Target_Risk_Admission admission;
+   // Rust PqSlice: a PQ unit longer than one planning slice plans its repairs slice by slice,
+   // each slice at the p of its start (slice_a), settled at its last source.
+   n64 slice_on; n64 slice_root_packets; n64 slice_start; n64 slice_end; f64 slice_e; f64 slice_p_sources;
+   Stp_Target_Risk_Admission slice_a;
 }
 #vulgā prōcēdūra stp_send_planner_init(@Stp_Send_Planner p;)
-{ p.have_root% = 0; p.root% = 0; p.ordinal% = 0; p.draw% = 0; p.source_symbols% = 0; p.tail_applied% = 0; }
+{ p.have_root% = 0; p.root% = 0; p.ordinal% = 0; p.draw% = 0; p.source_symbols% = 0; p.tail_applied% = 0; p.slice_on% = 0; }
 #vulgā prōcēdūra stp_send_exposure_cap(@Stp_Send_Exposure e; n64 width; @Stp_Target_Config cfg; @Stp_Target_Risk_Admission a; n64 total; -> n64;)
 {
    sī width == 0 { width = 1; }
@@ -69,8 +73,9 @@
    sī stp_send_plan(q, payload, k + plan.proactive%, 4,) == 0 { #refer 1; }
    p.source_symbols% += k; #refer 0;
 }
-// PQ unit admission (Rust start_fec / start_segment pq): the unit geometry of stp_send_plan_pq,
-// the root admission at ceil(len / payload) packets, then the unit plan.
+// PQ unit admission (Rust start_fec_group pq): the unit geometry of stp_send_plan_pq, the root
+// admission (ensure_budget_root, once per root) at ceil(k total / unit len) packets, then either
+// a slice-planned unit (no repairs until its last source, pq_slice) or the PQ unit plan.
 prōcēdūra stp_send_admit_pq(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Target_Config cfg; @Stp_Target_Risk_State risk; n64 payload; @Stp_Target_Plan plan; -> n64;)
 {
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
@@ -78,11 +83,48 @@ prōcēdūra stp_send_admit_pq(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Targ
    sī s.segmented% || s.len% > STP_PQ_UNIT_CAP { width = stp_pq_symbol_bytes(STP_PQ_UNIT_CAP, payload, 29,); }
    sī width == 0 { width = stp_pq_symbol_bytes(s.len%, payload, 20,); }
    n64 k = stp_pq_block_count(len, width,); sī k == 0 { #refer 2; }
-   stp_target_risk_admission(risk, cfg, q.now%, stp_math_div_ceil(s.len%, payload,), p.admission,);
-   n64 status = stp_target_plan_at_unit_admission(cfg, k, cfg.selector%, cfg.profile%, p.draw%, p.admission, s.offset%, len, s.len%, plan,);
-   sī status { #refer 10 + status; }
-   sī stp_send_plan(q, payload, k + plan.proactive%, 4,) == 0 { #refer 1; }
+   n64 root_packets = stp_math_mul_div(k, s.len%, stp_math_max(len, 1,), 1,);
+   sī s.offset% == 0 { stp_target_risk_admission(risk, cfg, q.now%, root_packets, p.admission,); }
+   p.slice_on% = 0; n64 repairs = 0;
+   n64 slice = 0; sī cfg.selector% != 0 { slice = stp_target_pq_slice_symbols(risk, stp_math_div_ceil(len, k,),); }
+   sī cfg.selector% != 0 && slice < k {
+      p.slice_on% = 1; p.slice_root_packets% = root_packets; p.slice_start% = 0; p.slice_end% = slice;
+      p.slice_e% = 0.0; p.slice_p_sources% = 0.0; stp_target_risk_admission(risk, cfg, q.now%, root_packets, p.slice_a,);
+   } nisī {
+      n64 status = stp_target_plan_at_unit_admission_pq(cfg, k, cfg.selector%, cfg.profile%, p.draw%, p.admission, s.offset%, len, s.len%, plan,);
+      sī status { #refer 10 + status; } repairs = plan.proactive%;
+   }
+   sī stp_send_plan(q, payload, k + repairs, 4,) == 0 { #refer 1; }
    p.source_symbols% += k; #refer 0;
+}
+// Rust f64::round (half away from zero) of a non-negative value.
+prōcēdūra stp_send_round(f64 x; -> n64;) { n64 n = stp_math_u64(x,); sī x - (f64)n >= 0.5 { n += 1; } #refer n; }
+// Rust pq_slice_advance / pq_slice_settle, run before each coded peek: closes the open slice once
+// the unit's sent sources reach its end (adding its curve at the p of its start, opening the next
+// at the p of now); at the unit's last source resolves the repairs from the summed curve into base.
+prōcēdūra stp_send_pq_slices(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Target_Config cfg; @Stp_Target_Risk_State risk; @Stp_Send_Unit u; @Stp_Send_Source s; -> n64;)
+{
+   n64 sent = stp_math_min(u.sent%, u.k%,);
+   dum p.slice_on% && (sent >= p.slice_end% || sent == u.k%) && p.slice_start% < sent {
+      n64 to_id = stp_math_min(p.slice_end%, sent,);
+      f64 len = (f64)u.len%; f64 k = (f64)u.k%;
+      n64 from = stp_send_round((f64)p.slice_start% * len / k,); n64 to = stp_send_round((f64)to_id * len / k,);
+      n64 sources = to_id - p.slice_start%;
+      p.slice_e% += stp_target_pq_curve(sources, p.slice_a.p_eff%, u.offset% + from, to - from,);
+      p.slice_p_sources% += p.slice_a.p_eff% * (f64)sources;
+      sī to_id < u.k% {
+         p.slice_start% = to_id; p.slice_end% = stp_math_min(to_id + stp_target_pq_slice_symbols(risk, stp_math_div_ceil(u.len%, u.k%,),), u.k%,);
+         stp_target_risk_admission(risk, cfg, q.now%, p.slice_root_packets%, p.slice_a,);
+      } nisī { p.slice_start% = u.k%; }
+   }
+   sī p.slice_on% == 0 || sent < u.k% { #refer 0; }
+   p.slice_on% = 0;
+   @Stp_Target_Risk_Admission a = campō_adlocā<Stp_Target_Risk_Admission,>(1,).i; a% = p.slice_a%;
+   a.p_eff% = p.slice_p_sources% / (f64)stp_math_max(u.k%, 1,);
+   @Stp_Target_Plan plan = campō_adlocā<Stp_Target_Plan,>(1,).i;
+   n64 status = stp_target_plan_at_unit_slices(cfg, u.k%, cfg.selector%, cfg.profile%, p.draw%, a, p.slice_e%, u.offset%, u.len%, s.len%, plan,);
+   sī status { plan.proactive% = 0; }
+   u.base% = stp_math_max(u.base%, plan.proactive%,); #refer 0;
 }
 // Call before every coded peek. A final root tail is applied ONCE, just after the
 // last source (or just before a last source when N==K), matching target_tail_complete.
@@ -91,12 +133,14 @@ prōcēdūra stp_send_admit_pq(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Targ
    sī q.unit% >= q.unit_count% { #refer 0; }
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, q.unit%,);
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,);
+   sī p.slice_on% { stp_send_pq_slices(q, p, cfg, risk, u, s,); }
    n64 demand = u.k% + u.base% + u.lost% + u.tail%; sī demand > 0xffff_ffff { #refer 1; }
    sī demand > u.n% { u.n% = demand; stp_send_budget_refresh(q, u,); }
-   sī p.tail_applied% || u.offset% + u.len% != s.len% || (u.sent% < u.k% && (u.sent% + 1 != u.k% || u.n% != u.k%)) { #refer 0; }
+   // A slice-planned unit takes its tail after the settle at its last source (Rust order).
+   sī p.tail_applied% || p.slice_on% || u.offset% + u.len% != s.len% || (u.sent% < u.k% && (u.sent% + 1 != u.k% || u.n% != u.k%)) { #refer 0; }
    // An unsent source (N==K before the last source) is not planned repair.
    n64 pending_repair = u.n% - stp_math_max(u.sent%, u.k%,);
-   n64 status = stp_target_tail_plan(cfg, risk, q.now%, p.source_symbols%, pending_repair, cfg.selector%, p.draw%, p.admission.p_base%, tail,);
+   n64 status = stp_target_tail_plan_pq(cfg, risk, q.now%, p.source_symbols%, pending_repair, cfg.selector%, p.draw%, p.admission.p_base%, q.pq%, stp_math_div_ceil(u.len%, stp_math_max(u.k%, 1,),), tail,);
    sī status { #refer 10 + status; }
    demand = u.n% + tail.added%; sī demand > 0xffff_ffff { #refer 1; }
    p.tail_applied% = 1; u.tail% += tail.added%; u.n% = demand; stp_send_budget_refresh(q, u,); #refer 0;

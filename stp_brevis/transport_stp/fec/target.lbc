@@ -431,23 +431,126 @@ prōcēdūra stp_target_parameters(@Stp_Target_Config c; n64 profile; -> n64; f6
 }
 // has_loss / has_epsilon encode Option<(p,Option<epsilon>)>.
 #vulgā prōcēdūra stp_target_plan_with_policy_max(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; n64 has_loss; f64 loss; n64 has_epsilon; f64 epsilon; n64 max_k; @Stp_Target_Plan out; -> n64;) {
+ #refer stp_target_plan_with_policy_max_pq(c, k, selector, profile, mix_draw, has_loss, loss, has_epsilon, epsilon, max_k, 0, out,);
+}
+// pq: PQ plans with K above STP_TARGET_PQ_FULL_SUM_K use the PQ reserve search (Rust pq_reserve).
+#vulgā prōcēdūra stp_target_plan_with_policy_max_pq(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; n64 has_loss; f64 loss; n64 has_epsilon; f64 epsilon; n64 max_k; n64 pq; @Stp_Target_Plan out; -> n64;) {
  sī max_k > STP_TARGET_MAX_TAIL_K || k == 0 || k > max_k || selector < 1 || selector > 2 { #refer 2; }
  n64 status; f64 p; f64 h; f64 e; (status, p, h, e,) = stp_target_parameters(c, profile,); sī status { #refer status; }
  sī has_loss { p = loss; } sī stp_math_finite(p,) == 0 || (p > 0.0 && p < 1.0) == 0 { #refer 4; }
  f64 target = p / (1.0 + stp_target_powf((f64)k / h, e,)); sī has_loss && has_epsilon { target = epsilon; }
  sī stp_math_finite(target,) == 0 || (target > 0.0 && target <= 1.0) == 0 || (max_k > STP_TARGET_MAX_K && target == 1.0) { #refer 5; }
- n64 hi; (status, hi,) = stp_target_reserve_upper(k, p, target, max_k,); sī status { #refer status; }
- n64 lo = stp_math_sub(hi, 1,); f64 dlo; f64 dhi; n64 terms;
- (dlo, terms,) = stp_target_delivery(k, lo, p, k > STP_TARGET_MAX_K,); (dhi, terms,) = stp_target_delivery(k, hi, p, k > STP_TARGET_MAX_K,);
+ n64 hi; f64 dlo; f64 dhi; n64 terms; n64 lo;
+ sī pq && k > STP_TARGET_PQ_FULL_SUM_K {
+  (status, hi, dlo, dhi,) = stp_target_pq_reserve(k, p, target, max_k,); sī status { #refer status; } lo = stp_math_sub(hi, 1,);
+ } nisī {
+  (status, hi,) = stp_target_reserve_upper(k, p, target, max_k,); sī status { #refer status; }
+  lo = stp_math_sub(hi, 1,);
+  (dlo, terms,) = stp_target_delivery(k, lo, p, k > STP_TARGET_MAX_K,); (dhi, terms,) = stp_target_delivery(k, hi, p, k > STP_TARGET_MAX_K,);
+ }
  f64 w = 0.0; sī dhi > dlo { w = stp_math_clamp((1.0 - target - dlo) / (dhi - dlo), 0.0, 1.0,); }
  n64 threshold = stp_math_u64(w * trānsmūtā<f64,>(0x43f0000000000000,),); n64 proactive = lo; sī selector == 1 || w == 1.0 || mix_draw < threshold { proactive = hi; }
  out.k% = k; out.proactive% = proactive; out.lower% = lo; out.upper% = hi; out.upper_probability% = w; out.mix_threshold% = threshold; out.mix_draw% = mix_draw; #refer 0;
 }
+// ---- PQ planning (Rust target_validation PQ part, PROTOCOL.md "PQ repair curve") ----
+#vulgā prius STP_TARGET_PQ_MAX_PLAN_K = 60000; // fec_pq::MAX_K
+#vulgā prius STP_TARGET_PQ_FULL_SUM_K = 12;
+#vulgā prius STP_TARGET_PQ_BLEND_LO = 200;
+#vulgā prius STP_TARGET_PQ_BLEND_HI = 1000;
+#vulgā prōcēdūra stp_target_pq_free_bytes_p(-> f64;) { #refer 512.0; }
+// Rust ln_det: a platform-independent ln from IEEE basic operations only.
+#vulgā prōcēdūra stp_target_ln_det(f64 x; -> f64;) {
+ f64 v = x; s64 e = 0;
+ sī v < trānsmūtā<f64,>(0x0010000000000000,) { v *= 18014398509481984.0; e -= 54; }
+ n64 bits = trānsmūtā<n64,>(v,); e += (s64)((bits >> 52) & 0x7ff) - 1023;
+ f64 m = trānsmūtā<f64,>((bits & 0x000fffffffffffff) | 0x3ff0000000000000,);
+ sī m > 1.4142135623730951 { m *= 0.5; e += 1; }
+ f64 sv = (m - 1.0) / (m + 1.0); f64 s2 = sv * sv; f64 sum = 0.0;
+ sum = (sum + 1.0 / 19.0) * s2; sum = (sum + 1.0 / 17.0) * s2; sum = (sum + 1.0 / 15.0) * s2;
+ sum = (sum + 1.0 / 13.0) * s2; sum = (sum + 1.0 / 11.0) * s2; sum = (sum + 1.0 / 9.0) * s2;
+ sum = (sum + 1.0 / 7.0) * s2; sum = (sum + 1.0 / 5.0) * s2; sum = (sum + 1.0 / 3.0) * s2;
+ #refer 2.0 * sv * (1.0 + sum) + (f64)e * 0.6931471805599453;
+}
+// Rust pq_reserve: the smallest r with 1 - tail_delivery(k, r, p) <= target (r at most the
+// largest power of two <= max_k) by a normal guess and safeguarded secant steps on ln(miss),
+// with the truncated CDF at r - 1 and r. -> (status, r, d(r - 1), d(r)).
+prōcēdūra stp_target_pq_cdf(n64 k; n64 r; f64 p; -> f64;) { f64 d; n64 terms; (d, terms,) = stp_target_delivery(k, r, p, 1,); #refer d; }
+#vulgā prōcēdūra stp_target_pq_reserve(n64 k; f64 p; f64 target; n64 max_k; -> n64; n64; f64; f64;) {
+ n64 cap = 1; n64 mk = stp_math_max(max_k, 1,); dum cap <= mk / 2 { cap *= 2; }
+ f64 d0 = stp_target_pq_cdf(k, 0, p,);
+ sī 1.0 - d0 <= target { #refer (0, 0, d0, d0,); }
+ f64 lt = stp_target_ln_det(target,);
+ f64 z = ictus_sqrt(-2.0 * lt);
+ dum n64 it = 0; it < 2 { f64 v = 2.0 * (0.0 - lt - stp_target_ln_det(stp_math_fmax(z, 1.0,),) - 0.9189385332046727); z = 0.0; sī v > 0.0 { z = ictus_sqrt(v); } it += 1; }
+ f64 kf = (f64)k; f64 rg = kf * p / (1.0 - p);
+ dum n64 it = 0; it < 2 { rg = (kf * p + z * ictus_sqrt((kf + rg) * p * (1.0 - p))) / (1.0 - p); it += 1; }
+ n64 cand = cap; sī stp_math_finite(rg,) && rg < (f64)cap { cand = stp_math_max(stp_math_ceil(rg,), 1,); }
+ n64 lo = 0; f64 dlo = d0; n1 have_hi = 0; n64 hi = 0; f64 dhi = 0.0;
+ n1 have1 = 0; n64 r1 = 0; f64 l1 = 0.0; n1 have2 = 0; n64 r2 = 0; f64 l2 = 0.0; n64 steps = 0;
+ dum 1 {
+  f64 d = stp_target_pq_cdf(k, cand, p,); f64 t = 1.0 - d;
+  sī t <= target { have_hi = 1; hi = cand; dhi = d; }
+  nisī { sī cand == cap { #refer (6, 0, 0.0, 0.0,); } lo = cand; dlo = d; }
+  sī t > 0.0 { have1 = have2; r1 = r2; l1 = l2; have2 = 1; r2 = cand; l2 = stp_target_ln_det(t,); }
+  sī have_hi && hi == lo + 1 { #refer (0, hi, dlo, dhi,); }
+  steps += 1;
+  n64 top = cap; sī have_hi { top = hi - 1; }
+  n1 have_secant = 0; n64 x = 0;
+  sī have1 && have2 && steps <= 8 && l2 < l1 && r1 != r2 {
+   f64 slope = (l2 - l1) / ((f64)r2 - (f64)r1); f64 xf = (f64)r2 + (lt - l2) / slope;
+   sī stp_math_finite(xf,) { have_secant = 1; x = stp_math_min(stp_math_ceil(xf,), 0xffffffff,); }
+  }
+  sī have_secant { cand = stp_math_min(stp_math_max(x, lo + 1,), top,); }
+  aliter sī have_hi { cand = lo + (hi - lo) / 2; }
+  nisī { cand = stp_math_min(stp_math_max(stp_math_mul(lo, 2,), lo + 1,), cap,); }
+ }
+ #refer (6, 0, 0.0, 0.0,);
+}
+// Rust pq_curve: expected losses p over the unit's bytes past the free prefix 512/p of the
+// root, in symbols of a k-symbol unit [offset, offset + len).
+#vulgā prōcēdūra stp_target_pq_curve(n64 k; f64 p; n64 offset; n64 len; -> f64;) {
+ sī len == 0 { #refer 0.0; }
+ f64 free = stp_target_pq_free_bytes_p() / p;
+ f64 excess = stp_math_fmax((f64)(offset + len) - stp_math_fmax((f64)offset, free,), 0.0,);
+ #refer p * excess * (f64)k / (f64)len;
+}
+// Rust pq_blend: above K 200 the curve rises toward the epsilon rule's mean m, fully at K 1000.
+#vulgā prōcēdūra stp_target_pq_blend(n64 k; f64 e; f64 m; -> f64;) {
+ sī k <= STP_TARGET_PQ_BLEND_LO { #refer e; }
+ f64 w = stp_math_clamp(stp_target_ln_det((f64)k / 200.0,) / stp_target_ln_det(1000.0 / 200.0,), 0.0, 1.0,); // PQ_BLEND_K (200, 1000)
+ #refer e + w * stp_math_fmax(m - e, 0.0,);
+}
+#vulgā prōcēdūra stp_target_plan_mean(@Stp_Target_Plan plan; -> f64;) { #refer (f64)plan.lower% + plan.upper_probability% * (f64)(plan.upper% - plan.lower%); }
+// Rust pq_resolve: the fractional repair count e resolved by draw d.
+#vulgā prōcēdūra stp_target_pq_resolve(n64 k; f64 e; n64 d; @Stp_Target_Plan out;) {
+ f64 v = stp_math_fmax(e, 0.0,); n64 lower = stp_math_u64(v,); sī lower > 0xffffffff { lower = 0xffffffff; }
+ f64 frac = v - (f64)lower;
+ n64 threshold = stp_math_u64(frac * trānsmūtā<f64,>(0x43f0000000000000,),);
+ n64 upper = lower; sī threshold != 0 { upper = lower + 1; }
+ out.k% = k; out.lower% = lower; out.upper% = upper; out.mix_draw% = d; out.proactive% = lower; sī d < threshold { out.proactive% = upper; }
+ sī upper == lower { out.upper_probability% = 1.0; out.mix_threshold% = 0xffffffffffffffff; }
+ nisī { out.upper_probability% = frac; out.mix_threshold% = threshold; }
+}
+// Rust pq_slice_symbols: source symbols of the next PQ planning slice, one smoothed RTT at the
+// current rate within [64 KiB, 1 MiB] (1 MiB while rate or RTT is unknown), at least one symbol.
+#vulgā prōcēdūra stp_target_pq_slice_symbols(@Stp_Target_Risk_State s; n64 symbol_bytes; -> n64;) {
+ n64 bytes = 1048576;
+ sī s.rate% != 0 && s.smoothed_rtt_ns% != 0 {
+  bytes = stp_math_u64((f64)s.rate% * (f64)s.smoothed_rtt_ns% / 1000000000000000.0 * (f64)symbol_bytes,);
+  bytes = stp_math_min(stp_math_max(bytes, 65536,), 1048576,);
+ }
+ #refer stp_math_min(stp_math_max(stp_math_div_ceil(bytes, stp_math_max(symbol_bytes, 1,),), 1,), 0xffffffff,);
+}
+#vulgā prōcēdūra stp_target_unit_draw(n64 root_draw; n64 unit_offset; -> n64;) { #refer stp_target_draw(root_draw ^ 0x464c4f4f525f5251 ^ unit_offset,); }
 #vulgā prōcēdūra stp_target_frozen_plan(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Plan out; -> n64;) {
  #refer stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, 0, 0.0, 0, 0.0, STP_TARGET_MAX_K, out,);
 }
 #vulgā prōcēdūra stp_target_plan_at_admission(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Risk_Admission a; @Stp_Target_Plan out; -> n64;) {
- #refer stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, c.risk.enabled% || c.random.enabled%, a.p_eff%, c.risk.enabled% && c.risk.has_eps%, c.risk.eps%, STP_TARGET_MAX_K, out,);
+ #refer stp_target_plan_at_admission_pq(c, k, selector, profile, mix_draw, a, 0, out,);
+}
+#vulgā prōcēdūra stp_target_plan_at_admission_pq(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Risk_Admission a; n64 pq; @Stp_Target_Plan out; -> n64;) {
+ n64 max_k = STP_TARGET_MAX_K; sī pq { max_k = STP_TARGET_PQ_MAX_PLAN_K; }
+ #refer stp_target_plan_with_policy_max_pq(c, k, selector, profile, mix_draw, c.risk.enabled% || c.random.enabled%, a.p_eff%, c.risk.enabled% && c.risk.has_eps%, c.risk.eps%, max_k, pq, out,);
 }
 #vulgā prōcēdūra stp_target_validate_unit_extent(n64 offset; n64 len; n64 total; -> n64;) {
  sī offset > 0xffffffff || len == 0 || len > 0xffffffff || total == 0 || total > 0xffffffff || offset + len > total { #refer 7; } #refer 0;
@@ -462,10 +565,36 @@ prōcēdūra stp_target_parameters(@Stp_Target_Config c; n64 profile; -> n64; f6
 }
 #vulgā prōcēdūra stp_target_plan_at_unit_admission(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 root_draw; @Stp_Target_Risk_Admission a; n64 unit_offset; n64 unit_len; n64 root_total; @Stp_Target_Plan out; -> n64;) {
  n64 status = stp_target_validate_unit_extent(unit_offset, unit_len, root_total,); sī status { #refer status; }
- sī unit_len == root_total { #refer stp_target_plan_at_admission(c, k, selector, profile, root_draw, a, out,); }
+ #refer stp_target_plan_at_unit_body(c, k, selector, profile, root_draw, a, unit_offset, unit_len, root_total, 0, out,);
+}
+// PQ unit plan (Rust plan_at_unit_admission pq): the repair curve at p, blended into the
+// epsilon rule at large K, resolved by the unit draw.
+#vulgā prōcēdūra stp_target_plan_at_unit_admission_pq(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 root_draw; @Stp_Target_Risk_Admission a; n64 unit_offset; n64 unit_len; n64 root_total; @Stp_Target_Plan out; -> n64;) {
+ n64 status = stp_target_validate_unit_extent(unit_offset, unit_len, root_total,); sī status { #refer status; }
+ sī k == 0 || k > STP_TARGET_PQ_MAX_PLAN_K { #refer 2; }
+ #refer stp_target_pq_unit_plan(c, k, selector, profile, root_draw, a, stp_target_pq_curve(k, a.p_eff%, unit_offset, unit_len,), unit_offset, unit_len, root_total, out,);
+}
+// Rust plan_at_unit_slices: e is the curve summed over the unit's slices.
+#vulgā prōcēdūra stp_target_plan_at_unit_slices(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 root_draw; @Stp_Target_Risk_Admission a; f64 e; n64 unit_offset; n64 unit_len; n64 root_total; @Stp_Target_Plan out; -> n64;) {
+ n64 status = stp_target_validate_unit_extent(unit_offset, unit_len, root_total,); sī status { #refer status; }
+ sī k == 0 || k > STP_TARGET_PQ_MAX_PLAN_K { #refer 2; }
+ #refer stp_target_pq_unit_plan(c, k, selector, profile, root_draw, a, e, unit_offset, unit_len, root_total, out,);
+}
+prōcēdūra stp_target_pq_unit_plan(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 root_draw; @Stp_Target_Risk_Admission a; f64 e; n64 unit_offset; n64 unit_len; n64 root_total; @Stp_Target_Plan out; -> n64;) {
+ f64 curve = e;
+ sī k > STP_TARGET_PQ_BLEND_LO {
+  n64 status = stp_target_plan_at_unit_body(c, k, selector, profile, root_draw, a, unit_offset, unit_len, root_total, 1, out,); sī status { #refer status; }
+  curve = stp_target_pq_blend(k, curve, stp_target_plan_mean(out,),);
+ }
+ stp_target_pq_resolve(k, curve, stp_target_unit_draw(root_draw, unit_offset,), out,); #refer 0;
+}
+prōcēdūra stp_target_plan_at_unit_body(@Stp_Target_Config c; n64 k; n64 selector; n64 profile; n64 root_draw; @Stp_Target_Risk_Admission a; n64 unit_offset; n64 unit_len; n64 root_total; n64 pq; @Stp_Target_Plan out; -> n64;) {
+ n64 status = 0;
+ sī unit_len == root_total { #refer stp_target_plan_at_admission_pq(c, k, selector, profile, root_draw, a, pq, out,); }
  f64 p; f64 epsilon; (status, p, epsilon,) = stp_target_unit_loss(c, profile, c.risk.enabled% || c.random.enabled%, a.p_eff%, c.risk.enabled% && c.risk.has_eps%, c.risk.eps%, unit_offset, unit_len, root_total,);
  sī status { #refer status; } n64 mix_draw = stp_target_draw(root_draw ^ (0x554e495400000000 | unit_offset),);
- #refer stp_target_plan_with_policy_max(c, k, selector, profile, mix_draw, 1, p, 1, epsilon, STP_TARGET_MAX_K, out,);
+ n64 max_k = STP_TARGET_MAX_K; sī pq { max_k = STP_TARGET_PQ_MAX_PLAN_K; }
+ #refer stp_target_plan_with_policy_max_pq(c, k, selector, profile, mix_draw, 1, p, 1, epsilon, max_k, pq, out,);
 }
 #vulgā prōcēdūra stp_target_adaptive_unit_packet_upper(@Stp_Target_Config c; n64 k; n64 profile; @Stp_Target_Risk_Admission a; n64 root_total; -> n64; n64;) {
  sī k == 0 || k > STP_TARGET_MAX_K { #refer (2, 0,); }
@@ -473,7 +602,28 @@ prōcēdūra stp_target_parameters(@Stp_Target_Config c; n64 profile; -> n64; f6
  sī status { #refer (status, 0,); } n64 upper; (status, upper,) = stp_target_reserve_upper(k, p, epsilon, STP_TARGET_MAX_K,); sī status { #refer (status, 0,); } #refer (0, k + upper,);
 }
 #vulgā prōcēdūra stp_target_tail_from(@Stp_Target_Config c; n64 k; n64 remaining; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Risk_State s; n64 rtt_ns; f64 root_base; @Stp_Target_Tail_Plan out; -> n64;) {
+ #refer stp_target_tail_from_pq(c, k, remaining, selector, profile, mix_draw, s, rtt_ns, root_base, 0, 0, out,);
+}
+// pq / sym_bytes (Rust tail_from pq): the PQ repair curve over the tail's kt symbols at their
+// root offset (sym_bytes each); the root's still unsent repairs count against it.
+#vulgā prōcēdūra stp_target_tail_from_pq(@Stp_Target_Config c; n64 k; n64 remaining; n64 selector; n64 profile; n64 mix_draw; @Stp_Target_Risk_State s; n64 rtt_ns; f64 root_base; n64 pq; n64 sym_bytes; @Stp_Target_Tail_Plan out; -> n64;) {
  out.risk% = 0.0; out.k% = 0; out.added% = 0; sī c.has_tail% == 0 { #refer 0; } sī c.risk.enabled% == 0 { #refer 10; }
+ sī pq {
+  sī k > STP_TARGET_MAX_TAIL_K || stp_math_finite(c.tail_rtts%,) == 0 || (c.tail_rtts% > 0.0) == 0 { #refer 11; }
+  @Stp_Target_Risk_Admission pa = campō_adlocā<Stp_Target_Risk_Admission,>(1,).i; stp_target_pq_admission_at(s, s.rate%, stp_target_risk_anchor(s,), pa,);
+  n64 pkt = stp_math_u64(stp_math_fmin((f64)stp_math_ceil(((f64)s.rate% / 1000000.0) * ((f64)rtt_ns / 1000000000.0) * c.tail_rtts%,), (f64)k,),);
+  n64 tail_draw = stp_target_draw(mix_draw ^ 0x5441494c5f525356,); n64 preserve = 0;
+  sī pkt != 0 {
+   n64 sym = stp_math_max(sym_bytes, 1,); f64 e = stp_target_pq_curve(pkt, pa.p_eff%, (k - pkt) * sym, pkt * sym,);
+   @Stp_Target_Plan pplan = campō_adlocā<Stp_Target_Plan,>(1,).i;
+   sī pkt > STP_TARGET_PQ_BLEND_LO {
+    n64 status = stp_target_plan_with_policy_max_pq(c, pkt, selector, profile, tail_draw, 1, pa.p_eff%, c.risk.has_eps%, c.risk.eps%, STP_TARGET_MAX_TAIL_K, 1, pplan,);
+    sī status { #refer status; } e = stp_target_pq_blend(pkt, e, stp_target_plan_mean(pplan,),);
+   }
+   stp_target_pq_resolve(pkt, e, tail_draw, pplan,); preserve = pplan.proactive%;
+  }
+  out.risk% = pa.risk%; out.k% = pkt; out.added% = stp_math_sub(preserve, remaining,); #refer 0;
+ }
  sī k > STP_TARGET_MAX_TAIL_K || stp_math_finite(c.tail_rtts%,) == 0 || (c.tail_rtts% > 0.0) == 0 || stp_math_finite(root_base,) == 0 || (root_base >= 0.0 && root_base < 1.0) == 0 { #refer 11; }
  @Stp_Target_Risk_Admission a = campō_adlocā<Stp_Target_Risk_Admission,>(1,).i; @Stp_Target_Risk_Config risk = campō_adlocā<Stp_Target_Risk_Config,>(1,).i; risk% = c.risk%; f64 base = 0.005; sī c.has_override% { base = c.p%; }
  sī s.design% { stp_target_pq_admission_at(s, s.rate%, stp_target_risk_anchor(s,), a,); }
@@ -486,5 +636,8 @@ prōcēdūra stp_target_parameters(@Stp_Target_Config c; n64 profile; -> n64; f6
  } out.risk% = a.risk%; out.k% = kt; out.added% = stp_math_sub(reserve, remaining,); #refer 0;
 }
 #vulgā prōcēdūra stp_target_tail_plan(@Stp_Target_Config c; @Stp_Target_Risk_State s; n64 now; n64 k; n64 remaining; n64 selector; n64 mix_draw; f64 root_base; @Stp_Target_Tail_Plan out; -> n64;) {
- sī c.has_tail% { stp_target_update_latch(s, c, now,); } #refer stp_target_tail_from(c, k, remaining, selector, c.profile%, mix_draw, s, s.smoothed_rtt_ns%, root_base, out,);
+ #refer stp_target_tail_plan_pq(c, s, now, k, remaining, selector, mix_draw, root_base, 0, 0, out,);
+}
+#vulgā prōcēdūra stp_target_tail_plan_pq(@Stp_Target_Config c; @Stp_Target_Risk_State s; n64 now; n64 k; n64 remaining; n64 selector; n64 mix_draw; f64 root_base; n64 pq; n64 sym_bytes; @Stp_Target_Tail_Plan out; -> n64;) {
+ sī c.has_tail% { stp_target_update_latch(s, c, now,); } #refer stp_target_tail_from_pq(c, k, remaining, selector, c.profile%, mix_draw, s, s.smoothed_rtt_ns%, root_base, pq, sym_bytes, out,);
 }
