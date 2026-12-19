@@ -1,0 +1,130 @@
+// Startup trial retry (PROTOCOL.md "Startup trial and initial unit assessment"; Rust 0ce7ee7):
+// a lost first 1204-byte startup trial is resent once, at once, with no failed-size bound and no
+// upward failure; only the first 1204 is retried. Ports the Rust stp.rs tests
+// lost_startup_trial_is_resent_and_succeeds, lost_startup_trial_and_resend_end_startup,
+// lost_prompt_trial_is_not_resent, startup_cancel_drops_pending_resend and the retry part of
+// pq_starts_at_handshake_tu_ik_at_minimum, against Stp_Connection_CC (connection_cc.lbc) and
+// StpRecovery (fec/recovery.lbc). Startup states: Candidate 0, Issued 1, Prompt 2, Done 3,
+// Retry 4, RetryIssued 5.
+// Build/run (from stp_brevis/, --ai always):
+//   ./build.sh transport_stp/bench/tu_retry_test.lbc /tmp/tr && /tmp/tr   prints "ok tu_retry_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = tu_retry_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../connection_cc.lbc"
+#invocā "../fec/recovery.lbc"
+
+variābilis Stp_Connection_CC cc;
+prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL tu_retry_test point={}\n", point,); cli_exit(1,); } }
+// Rust ik_trial_issued: a new connection at the minimum TU with its startup trial issued at now.
+prōcēdūra trial_issued(n64 now; n64 point;) {
+   stp_connection_cc_init(cc, now,);
+   check(stp_connection_cc_prepare_upward(cc, now,) && cc.probe_size% == 1204, point,);
+   cc.probe_sent_ns% = now;
+}
+prōcēdūra resent_and_succeeds() {
+   n64 now = 5000000000; n64 ms = 1000000;
+   trial_issued(now, 100,);
+   stp_connection_cc_finish_upward(cc, 0, now, now + 60 * ms, 0,);
+   check(cc.current_tu% == 175, 101,);
+   check(cc.probe_failed_count% == 0, 102,); // the first loss is no upward failure
+   check(stp_recovery_startup_state(cc.recovery,) == 4, 103,);
+   check(stp_recovery_assessment_unresolved(cc.recovery,) != 0, 104,);
+   check(stp_recovery_geometry_guard(cc.recovery,) != 0, 105,);
+   check(stp_connection_cc_upward_deadline(cc, now + 60 * ms,) == now, 106,); // no send-attempt floor
+   check(stp_connection_cc_prepare_upward(cc, now + 60 * ms,), 107,);
+   check(cc.probe_size% == 1204, 108,); // the same size, no bisection
+   check(stp_recovery_startup_state(cc.recovery,) == 5, 109,);
+   cc.probe_sent_ns% = now + 60 * ms;
+   stp_connection_cc_finish_upward(cc, 1, now + 60 * ms, now + 100 * ms, 0,);
+   check(cc.current_tu% == 1204, 110,);
+   check(stp_recovery_startup_state(cc.recovery,) == 2, 111,);
+   check(stp_recovery_assessment_unresolved(cc.recovery,) == 0, 112,);
+   check(stp_recovery_geometry_guard(cc.recovery,) != 0, 113,);
+   check(stp_connection_cc_prepare_upward(cc, now + 100 * ms,), 114,); // prompt second trial at once
+   check(cc.probe_size% == 1452, 115,);
+   check(stp_recovery_geometry_guard(cc.recovery,) != 0, 116,);
+   stp_connection_cc_finish_upward(cc, 1, now + 100 * ms, now + 140 * ms, 0,);
+   check(cc.current_tu% == 1452, 117,);
+   check(stp_recovery_geometry_guard(cc.recovery,) == 0, 118,);
+}
+prōcēdūra resend_lost_ends_startup() {
+   n64 now = 5000000000; n64 ms = 1000000;
+   trial_issued(now, 200,);
+   stp_connection_cc_finish_upward(cc, 0, now, now + 60 * ms, 0,);
+   check(stp_connection_cc_prepare_upward(cc, now + 60 * ms,), 201,);
+   cc.probe_sent_ns% = now + 60 * ms;
+   stp_connection_cc_finish_upward(cc, 0, now + 60 * ms, now + 120 * ms, 0,);
+   check(cc.current_tu% == 175, 202,);
+   check(stp_recovery_startup_state(cc.recovery,) == 3, 203,);
+   check(stp_recovery_assessment_unresolved(cc.recovery,) == 0, 204,);
+   check(stp_recovery_geometry_guard(cc.recovery,) == 0, 205,);
+   check(cc.probe_failed_count% == 1, 206,);
+   n64 size; n64 due; n64 have; (size, due, have,) = stp_recovery_upward_plan(cc.recovery, 175, now + 60 * ms, 1, now + 120 * ms,);
+   check(have != 0 && size == (175 + 1204) / 2 && due == now + 560 * ms, 207,);
+   check(stp_connection_cc_prepare_upward(cc, now + 120 * ms,) == 0, 208,); // no third prompt attempt
+}
+prōcēdūra prompt_trial_not_resent() {
+   n64 now = 5000000000; n64 ms = 1000000;
+   trial_issued(now, 300,);
+   stp_connection_cc_finish_upward(cc, 0, now, now + 60 * ms, 0,);
+   check(stp_connection_cc_prepare_upward(cc, now + 60 * ms,), 301,);
+   cc.probe_sent_ns% = now + 60 * ms;
+   stp_connection_cc_finish_upward(cc, 1, now + 60 * ms, now + 100 * ms, 0,);
+   check(stp_connection_cc_prepare_upward(cc, now + 100 * ms,), 302,);
+   check(cc.probe_size% == 1452, 303,);
+   cc.probe_sent_ns% = now + 100 * ms;
+   stp_connection_cc_finish_upward(cc, 0, now + 100 * ms, now + 160 * ms, 0,);
+   check(cc.current_tu% == 1204, 304,);
+   check(stp_recovery_startup_state(cc.recovery,) == 3, 305,);
+   check(stp_recovery_geometry_guard(cc.recovery,) == 0, 306,);
+   check(cc.probe_failed_count% == 1, 307,);
+   check(stp_connection_cc_prepare_upward(cc, now + 160 * ms,) == 0, 308,); // ordinary floor applies
+   n64 due = stp_connection_cc_upward_deadline(cc, now + 160 * ms,);
+   check(due != 0xffffffffffffffff && due >= now + 600 * ms, 309,);
+}
+prōcēdūra cancel_drops_pending_resend() {
+   n64 now = 5000000000;
+   trial_issued(now, 400,);
+   stp_connection_cc_finish_upward(cc, 0, now, now + 60000000, 0,);
+   check(stp_recovery_startup_state(cc.recovery,) == 4, 401,);
+   stp_recovery_startup_cancel(cc.recovery,);
+   check(stp_recovery_assessment_unresolved(cc.recovery,) == 0, 402,);
+   check(stp_recovery_geometry_guard(cc.recovery,) == 0, 403,);
+   n64 size; n64 due; n64 have; (size, due, have,) = stp_recovery_upward_plan(cc.recovery, 175, now, 0, now + 60000000,);
+   check(have != 0 && size == 1452, 404,); // ordinary coarse search, no bound recorded
+}
+// pqIK3 starts at the 448-byte handshake TU (connection.lbc protocol_ready); its startup trial
+// is resent once, and both losses keep the handshake TU (Rust pq_starts_at_handshake_tu_ik_at_minimum).
+prōcēdūra pq_handshake_tu_retry() {
+   n64 now = 5000000000; n64 ms = 1000000;
+   stp_connection_cc_init(cc, now,);
+   n64 size; n64 due; n64 have; (size, due, have,) = stp_recovery_upward_plan(cc.recovery, 175, 0, 0, now,);
+   check(have != 0 && size == 1204, 500,); // IK at the minimum TU
+   cc.current_tu% = 448;
+   check(stp_connection_cc_prepare_upward(cc, now,) && cc.probe_size% == 1204, 501,); // due at once
+   check(stp_recovery_assessment_unresolved(cc.recovery,) != 0, 502,);
+   cc.probe_sent_ns% = now;
+   stp_connection_cc_finish_upward(cc, 0, now, now + 50 * ms, 0,);
+   check(stp_recovery_assessment_unresolved(cc.recovery,) != 0, 503,); // one lost trial is resent
+   check(stp_connection_cc_prepare_upward(cc, now + 50 * ms,) && cc.probe_size% == 1204, 504,); // at once
+   cc.probe_sent_ns% = now + 50 * ms;
+   stp_connection_cc_finish_upward(cc, 0, now + 50 * ms, now + 100 * ms, 0,);
+   check(cc.current_tu% == 448, 505,); // a failed probe keeps the handshake TU
+   check(stp_recovery_assessment_unresolved(cc.recovery,) == 0, 506,);
+   stp_connection_cc_downshift(cc, now + 100 * ms, 0, 0,);
+   check(cc.current_tu% == 175, 507,); // recovery drops to the minimum TU
+}
+// Only the first 1204 is retried: a probe at or below the current TU, or an obsolete one, is not.
+prōcēdūra obsolete_trial_not_resent() {
+   n64 now = 5000000000; n64 ms = 1000000;
+   trial_issued(now, 600,);
+   cc.probe_obsolete% = 1;
+   stp_connection_cc_finish_upward(cc, 0, now, now + 60 * ms, 0,);
+   check(stp_recovery_startup_state(cc.recovery,) == 3, 601,);
+   check(stp_recovery_geometry_guard(cc.recovery,) == 0, 602,);
+}
+prōcēdūra tu_retry_main() {
+   resent_and_succeeds(); resend_lost_ends_startup(); prompt_trial_not_resent();
+   cancel_drops_pending_resend(); pq_handshake_tu_retry(); obsolete_trial_not_resent();
+   print("ok tu_retry_test\n",);
+}

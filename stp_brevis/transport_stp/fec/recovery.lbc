@@ -13,7 +13,7 @@
     n64 generic_cursor; n64 generic_count; n64 generic_srtt; n64 generic_rttvar;
     n64 next_probe; n64 probe_current; n64 upward_after; n64 recent_upper;
     n64 upper_until; n64 boundary_after; n64 boundary_failures; n64 last_large_progress;
-    n64 startup; // Candidate=0, Issued=1, Prompt=2, Done=3
+    n64 startup; // Candidate=0, Issued=1, Prompt=2, Done=3, Retry=4, RetryIssued=5 (Rust 0ce7ee7)
     n64 geometry; // FirstTrial=0, PromptSecond=2, SecondIssued=3, Done=4
     n64 ceiling; // local UDP payload ceiling; upstream new_connection(now, ceiling)
     n64 small; // sender minimum TU: small probe size and floor (175, or 512 pinned); kept across init
@@ -102,11 +102,14 @@ prōcēdūra stp_recovery_observe_rtt(@StpRecovery r; n64 raw;) {
     }
     // The initial TU is the minimum, or the 448-byte handshake size for pqIK3 (Rust 8a40158).
     sī r.startup% == 0 && current < 1204 && last == 0 { size = 1204; }
+    // One lost datagram is weak evidence: resend the trial at once, without the send-attempt
+    // floor. Its first loss recorded no failed-size bound (Rust Startup::Retry, 0ce7ee7).
+    aliter sī r.startup% == 4 && current < 1204 { size = 1204; due = stp_math_max(r.upward_after%, last,); }
     aliter sī r.startup% == 2 && current == 1204 && size == 1452 { due = stp_math_max(r.upward_after%, last,); }
     #refer (stp_math_min(size, r.ceiling%,), due, 1,);
 }
 #vulgā prōcēdūra stp_recovery_startup_state(@StpRecovery r; -> n64;) { #refer r.startup%; }
-#vulgā prōcēdūra stp_recovery_assessment_unresolved(@StpRecovery r; -> n64;) { #refer r.startup% <= 1; }
+#vulgā prōcēdūra stp_recovery_assessment_unresolved(@StpRecovery r; -> n64;) { #refer r.startup% <= 1 || r.startup% == 4 || r.startup% == 5; }
 #vulgā prōcēdūra stp_recovery_geometry_guard(@StpRecovery r; -> n64;) { #refer r.geometry% != 4; }
 #vulgā prōcēdūra stp_recovery_startup_cancel(@StpRecovery r;) { r.startup% = 3; r.geometry% = 4; }
 // Upstream refresh_startup: at the ceiling, or once the prompt second trial is
@@ -121,12 +124,20 @@ prōcēdūra stp_recovery_observe_rtt(@StpRecovery r; n64 raw;) {
     sī r.geometry% == 0 && size == stp_math_min(1204, r.ceiling%,) { r.geometry% = 0; }
     aliter sī r.geometry% == 2 && size == stp_math_min(1452, r.ceiling%,) { r.geometry% = 3; }
     nisī { r.geometry% = 4; }
-    sī r.startup% == 0 && size == stp_math_min(1204, r.ceiling%,) { r.startup% = 1; } nisī { r.startup% = 3; }
+    n64 trial = size == stp_math_min(1204, r.ceiling%,);
+    sī r.startup% == 0 && trial { r.startup% = 1; } aliter sī r.startup% == 4 && trial { r.startup% = 5; } nisī { r.startup% = 3; }
 }
 #vulgā prōcēdūra stp_recovery_upward_finished(@StpRecovery r; n64 size; n64 promoted;) {
     n64 prompt = promoted && size == 1204 && r.ceiling% > 1204;
     sī r.geometry% == 0 && prompt { r.geometry% = 2; } nisī { r.geometry% = 4; }
-    sī r.startup% == 1 { r.startup% = 3; sī prompt { r.startup% = 2; } }
+    sī r.startup% == 1 || r.startup% == 5 { r.startup% = 3; sī prompt { r.startup% = 2; } }
+}
+// Rust upward_lost: the upward probe of size was declared lost. The first startup trial's loss
+// arms its one prompt retry and returns 1: the caller records no failed-size bound and no
+// upward failure for it. Any other loss finishes the attempt and returns 0.
+#vulgā prōcēdūra stp_recovery_upward_lost(@StpRecovery r; n64 size; -> n64;) {
+    sī r.startup% == 1 && size == stp_math_min(1204, r.ceiling%,) { r.startup% = 4; #refer 1; }
+    stp_recovery_upward_finished(r, size, 0,); #refer 0;
 }
 prōcēdūra stp_recovery_arm_boundary(@StpRecovery r; n64 current; n64 now;) {
     sī r.recent_upper% > current && r.recent_upper% - current <= 8 {
