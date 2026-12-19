@@ -408,6 +408,7 @@ prōcēdūra stp_connection_protocol_ready(@Stp_Connection c; n64 now;)
    c.last_sent_data_ns%=now; c.last_could_send_ns%=now; c.last_maintenance_ns%=now;
    // A PQ association codes with PQ geometry, the V3 codec and PQ frame headers.
    dum n64 qi=0; qi<c.send.count% { stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,).pq%=c.association.pq%; qi+=1; }
+   sī c.association.pq% { stp_receiver_use_pq(c.rx,); }
 }
 #vulgā prōcēdūra stp_connection_response_ready(@Stp_Connection c; n64 now;) { stp_connection_protocol_ready(c,now,); }
 #vulgā prōcēdūra stp_connection_handshake_ready(@Stp_Connection c; n64 now;)

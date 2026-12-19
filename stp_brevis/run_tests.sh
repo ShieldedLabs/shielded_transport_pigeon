@@ -10,7 +10,7 @@ TESTS=${*:-"ack_capacity_test ack_feedback_test api_datagram_test api_listen_tes
  association_race_test context_default_test lazy_zero_test
  pacing_batch_test risk_design_test p4_sources_test sr_queue_test offer_slots_test plain_range_test pool_window_test pq3_vectors_test pq_api_test
  rescue_fairness_test retire_room_test tail_stall_test udp_share_sort_test vdso_clock_test
- wh3_vectors_test wh3_unit_test wh3_sweep_test fec_pq_test fec_pq_codec_test probe_jitter_test pq_plan_vectors"}
+ wh3_vectors_test wh3_unit_test wh3_sweep_test fec_pq_test fec_pq_codec_test probe_jitter_test pq_plan_vectors rx_limit_pq_test"}
 pass=0; fail=0
 for t in $TESTS; do
    if [ "$t" = pq_plan_vectors ]; then

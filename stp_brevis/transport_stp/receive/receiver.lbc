@@ -129,6 +129,40 @@ prōcēdūra stp_rx_root_release_step(@Stp_Receiver r; @Stp_Rx_Slot s; @n8 data;
    n64 peak = maximum + (maximum + 1) / 2 + unit + 256 + units * 64;
    #refer queues * peak + codecs * decoder + 1024 * (256 + units * 64);
 }
+// Rust receive_worker_capacity_dimension_pq: 2 decode workers per queue (active unit plus one
+// prefetched), at most 8, none when a whole 32 MiB unit fits the inline decoder.
+#vulgā prōcēdūra stp_receive_worker_dimension_pq(n64 maximum; n64 queues; -> n64;)
+{
+   n64 unit = stp_rx_min(maximum, STP_PQ_UNIT_CAP,); sī unit == 0 || (unit + STP_PQ_MIN_SYMBOL - 1) / STP_PQ_MIN_SYMBOL <= 256 { #refer 0; }
+   #refer stp_rx_min(queues * stp_rx_min((maximum + unit - 1) / unit, 2,), 8,);
+}
+// Rust receive_connection_memory_limit_pq: 32 MiB units, the largest decoder charge over every
+// symbol size the wire allows, plus the piece state. The V3 decoder term is wh3's workspace bound.
+#vulgā prōcēdūra stp_receive_memory_limit_pq(n64 maximum; n64 queues; -> n64;)
+{
+   sī queues == 0 || queues > 64 { #refer 0; }
+   maximum = stp_rx_min(maximum, STP_MAX_MESSAGE_BYTES,); n64 cap = STP_PQ_UNIT_CAP;
+   n64 unit = stp_rx_min(maximum, cap,); n64 workers = stp_receive_worker_dimension_pq(maximum, queues,);
+   n64 decoder = 0;
+   dum n64 code = 0; code < 256 {
+      n64 sym = stp_pq_symbol_from_code(code,); n64 k = 0; sī sym { k = stp_pq_block_count(unit, sym,); }
+      sī k {
+         n64 ingress = stp_rx_min(unit + 65535 + k * 160, 33554432,);
+         n64 charge = stp_rx_pq_charge(unit, sym, workers != 0, ingress,); sī charge > decoder { decoder = charge; }
+      }
+      code += 1;
+   }
+   n64 codecs = queues; sī workers { codecs = workers; }
+   n64 units = (maximum + cap - 1) / cap;
+   n64 peak = maximum + (maximum + 1) / 2 + unit + 256 + units * 64;
+   #refer queues * peak + codecs * decoder + 1024 * (256 + units * 64) + STP_PQ_PIECE_STATE_BYTES;
+}
+// A PQ association takes the PQ cap and worker dimension (Rust ReceiveLimit::for_magic).
+#vulgā prōcēdūra stp_receiver_use_pq(@Stp_Receiver r;)
+{
+   r.limit% = stp_receive_memory_limit_pq(r.max_message%, r.queue_count%,);
+   r.worker_limit% = 0; sī stp_receive_worker_dimension_pq(r.max_message%, r.queue_count%,) { r.worker_limit% = 8; }
+}
 #vulgā prōcēdūra stp_receive_budget_init(@Stp_Receive_Budget b; n64 bytes;)
 { memoriam_statue([]n8.{.i=(@n8)b;.m=quot_octētī(Stp_Receive_Budget);},0,); b.limit% = bytes; b.worker_limit% = 8; }
 #vulgā prōcēdūra stp_receiver_attach_budget(@Stp_Receiver r; @Stp_Receive_Budget b; -> n1;)
