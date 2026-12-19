@@ -10,6 +10,7 @@
 // - when a datagram cannot carry one S-byte symbol, the symbol travels as n pieces.
 #invocā "wire.lbc"
 #invocā "fec/math.lbc"
+#vulgā Stp_Frame;
 
 #vulgā prius STP_PQ_UNIT_CAP = 33554432;
 #vulgā prius STP_PQ_MIN_SYMBOL = 576;
@@ -352,4 +353,57 @@ prōcēdūra stp_pq_try_complete(@Stp_Pq_Pieces m; n64 nonce; @n8 out; -> n64; n
    h.hdr% = hdr; h.b% = b; h.len0% = len0; h.len% = keep;
    sī kind == 1 { stp_copy(h.bytes[0], payload, keep,); } nisī { stp_copy(h.bytes[0], payload + (@n8)1, keep,); }
    n64 r = 0; n64 out_len = 0; (r, out_len,) = stp_pq_try_complete(m, nonce, out,); #refer (r, out_len,);
+}
+
+// stp_frame_next for a PQ connection: kinds 1-3 as on IK; kinds 4 and 6 use the PQ symbol
+// layout (kind 4: id 8, block 4, unit_len 4, S code 1; kind 6: id 8, block 4, S code 1,
+// root 8, total 4, unit index 1); kind 5 and an invalid S code or unit index are unknown
+// (f.kind 0). block_bytes is S; a kind 6 frame's unit offset and length come from its index.
+#vulgā prōcēdūra stp_frame_next_pq(@n8 input; n64 len; @n64 cursor; @Stp_Frame f; -> n64;)
+{
+   n64 start = cursor%; sī start >= len { #refer 0; }
+   n64 kind = stp_frame_kind((n64)(input + (@n8)start)%,);
+   sī kind != 4 && kind != 6 {
+      n64 r = stp_frame_next(input, len, cursor, f,);
+      sī r == 1 && f.kind% == 5 { f.kind% = 0; }
+      #refer r;
+   }
+   sī len - start < 3 { #refer 2; }
+   n64 body = stp_load_le(input + (@n8)(start + 1), 2,);
+   sī body > len - start - 3 { #refer 2; }
+   n64 metadata = 17; sī kind == 6 { metadata = 26; }
+   sī body < metadata { #refer 2; }
+   @n8 p = input + (@n8)(start + 3);
+   f.kind% = kind; f.raw_kind% = (n64)(input + (@n8)start)%; f.body_len% = body;
+   f.offset% = 0; f.root_id% = 0; f.total% = 0; f.unit_offset% = 0;
+   f.id% = stp_load_le(p, 8,); f.block_id% = stp_load_le(p + (@n8)8, 4,);
+   sī kind == 4 {
+      f.unit_len% = stp_load_le(p + (@n8)12, 4,); f.block_bytes% = stp_pq_symbol_from_code((n64)(p + (@n8)16)%,);
+   } nisī {
+      f.block_bytes% = stp_pq_symbol_from_code((n64)(p + (@n8)12)%,);
+      f.root_id% = stp_load_le(p + (@n8)13, 8,); f.total% = stp_load_le(p + (@n8)21, 4,);
+      n1 ok = 0; n64 off = 0; n64 unit = 0;
+      (ok, off, unit,) = stp_pq_unit_extent(f.total%, (n64)(p + (@n8)25)%,);
+      sī ok == 0 { f.block_bytes% = 0; } f.unit_offset% = off; f.unit_len% = unit;
+   }
+   sī f.block_bytes% == 0 { f.kind% = 0; }
+   f.data% = p + (@n8)metadata; f.data_len% = body - metadata;
+   cursor% = start + 3 + body; #refer 1;
+}
+// stp_symbol_valid for a PQ symbol frame: a valid unit (K = 1 included), the block length
+// of a source id or S for a repair id, and the PQ segment rule for kind 6 (several units,
+// each at a multiple of the 32 MiB cap, every non-last one exactly the cap).
+#vulgā prōcēdūra stp_symbol_valid_pq(@Stp_Frame f; -> n1;)
+{
+   sī f.kind% != 4 && f.kind% != 6 { #refer 0; }
+   n64 s = f.block_bytes%; n64 len = f.unit_len%;
+   n64 k = stp_pq_block_count(len, s,); sī k == 0 { #refer 0; }
+   n64 want = s; sī f.block_id% < k { want = stp_pq_block_len(len, s, f.block_id%,); }
+   sī f.data_len% != want { #refer 0; }
+   sī f.kind% == 6 {
+      n64 total = f.total%; n64 off = f.unit_offset%;
+      sī total > STP_MAX_MESSAGE_BYTES || total <= STP_PQ_UNIT_CAP || off ? STP_PQ_UNIT_CAP != 0 || off >= total { #refer 0; }
+      sī len != stp_math_min(total - off, STP_PQ_UNIT_CAP,) { #refer 0; }
+   }
+   #refer 1;
 }
