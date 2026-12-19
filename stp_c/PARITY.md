@@ -9,6 +9,76 @@ shielded_transport_pigeon commits for Rust; "spec L…" line numbers refer to
 the Cursus web protocol spec, chapter 3 (STP) and appendix W (Wirehair).
 Where a row names an out-of-tree test rig of that time, it is described rather than linked.
 
+## Audit vs Rust 1f3e2be
+
+Audit of `core/` against `../stp_rust` v11.0.0 (shielded_transport_pigeon
+1f3e2be) and PROTOCOL.md, 2026-12-19, branch c-audit. Method: every numeric
+constant of the Rust sources (stp.rs, wire.rs, congestion.rs, fec.rs,
+fec_pq.rs, pq_wire.rs, hello_backlog.rs, pool_window.rs, netwatch.rs,
+native_sockets.rs, lockfree.rs; 342) looked up in the C sources; every Rust or
+PROTOCOL.md commit since v7.0.0 (87a5023) traced to a C row below or to code;
+the subsystems below read side by side (Rust function / C function), the
+glue around them (outage, server buckets, limits) line by line; then the
+timing matrix at the end. Status: **same**, **fixed** (diverged, fixed on
+c-audit), **diff** (deliberate or needs a decision, unchanged), **missing**.
+Rust lines are stp_rust/src at 1f3e2be, C lines core/stp unless named.
+
+| # | behaviour | Rust | C | status |
+|---|---|---|---|---|
+| 1 | Packet header, nonce/epoch, AEAD, replay window 2^18 | stp.rs packet path, wire.rs | packet.c, epoch.c, stp_internal.h:35-51 | same |
+| 2 | Noise IK handshake, 257-B offer (1..32), 8-B ServerHello, plaintext selector refused | stp.rs:44-90 | handshake.c, cx_stp.h:18-21 | same |
+| 3 | pqIK3: KeyFetch, 448-B fragments, 30-fragment ClientHello, 513-B offer (1..64), key cache, migration | pq3.rs, pq_wire.rs, stp.rs | cx_pq3.c, pq_wire.c, pq_client.c, server.c | same (vectors, interop) |
+| 4 | pqIK3 copy pacing 20 / 0.8 / 0.08 Mbit/s, 10 ms gaps (63f642e) | pq_wire.rs | pq_wire.c:8 | same |
+| 5 | Handshake resend: first at +10 ms, then every 2.5 s; 30 s expiry | stp.rs retry_handshake | handshake.c:65-97, server.c:696-698, stp_internal.h:54 | same |
+| 6 | Default application id | stp.rs:51-54: Crosslink 0x89444182b302528e; Cursus = 0xeb4cb1b1136a9855 (PROTOCOL.md:100-102) | cx_stp.h:38 `CX_STP_MAGIC2_CURSUS` 0xD6647F915C394A7C, default list assoc.c:541-552 | **diff: decision** (the deployed apps use 0xD664…) |
+| 7 | Responder: listen identities, strict responder, duplicate ClientHello drop, hello backlog 1024 + slicing | stp.rs, hello_backlog.rs | server.c | same |
+| 8 | Replacement limits: 32 live, 15 s lifetime, 64/s admission | stp.rs:7245-7265 | server.c:56-65 | same |
+| 9 | Replacement ServerHello resends: own 64/s bucket (`replacement_responses`), refusal = dropped flight | stp.rs:7553-7590, 11511-11514 | server.c:591-626 | **fixed** 57174d1 (C shared one bucket with admission) |
+| 10 | ACK format, ACK receiver scheduling/delays, ACK-of-ACK | wire.rs:100-330 | ack.c | same |
+| 11 | ACK IP-ECN CE while the application receive ring is full | stp.rs:14394 | ack.c:200-214 | same |
+| 12 | DSCP: AF21 on handshake/ACK/padding/keepalive, per-message DSCP for data, Apple SO_NET_SERVICE_TYPE | stp.rs:1457, 14146-14841; native_sockets.rs:253, 1664 | none: DSCP 0 everywhere (ECT(0) / CE only); no per-message DSCP in the API | **diff: decision** (QoS marking on the apps' networks, new API) |
+| 13 | RTT sampling and smoothing, reanchor | stp.rs:16035-16122 | cc.c:327-358, cc_conn.c:49-100 | same |
+| 14 | Congestion controller: RTT-seeded startup + startup trial retry (0ce7ee7), curve, delay rule, loss/ECN events, growth, local guard, app-limit | stp.rs:15738-16775, congestion.rs | cc*.c | same (read; cc_update_app_limit cc_conn.c:464 = update_app_limit) |
+| 15 | Local-service reason bits WORK=1, LATE_CALL=4 | congestion.rs:1140 | stp_cc.h:66 | **fixed** b8ef2e3 (internal values were swapped/2; not exported) |
+| 16 | Outage entry: 2 s ACK silence since first unacked send | stp.rs:14415-14430 | live.c:44-62, 201: max(2 s, 2·SRTT, SRTT+4·var), at most 10 s | **diff: decision** (PROTOCOL.md:351/411 lets implementations choose; C waits longer on long-RTT paths) |
+| 17 | Outage probes: 250 ms first, ladder to 3.9 s, 32-entry ledger, proof age max(4 s, 2·RTT), 120 s expiry, BE DSCP | stp.rs:15405-15470 | live.c, stp_internal.h:50,56 | same |
+| 18 | Outage enter/resume congestion state: resume rate = min(rate, initial); ≤1 s after startup resumes at the anchor; growth restart; startup stays done; losses before resume ignored; ACK pace, loss window, app-limit offset, TU probe failures cleared | stp.rs:15475-15483, 15604-15716 | cc.c:451-497 | **fixed** 358e6bd (C always took the anchor, uncapped resume rate, resumed growth instead of restarting it, never set `ignore_loss_before_seq`, kept the rest); test tests/stp_outage_cc |
+| 19 | Outage resume: retained expiries shifted by the pause | stp.rs resume_outage | send.c:1131, 2448 (P4 floor at resume + hold) | same in effect (expiry + pause ≤ resume + hold) |
+| 20 | Outage redial after 10 s silence | none (application) | stp_internal.h:57, live.c:208 | diff (C link API: links redial themselves) |
+| 21 | Keepalive 5 s after last data send | stp.rs:15184 | live.c KEEPALIVE_GAP | same |
+| 22 | TU discovery: rungs, 500 ms floor, 8-byte gap, 30 s bound, recheck, coarse retry, startup trial retry | wire.rs, stp.rs; PROTOCOL.md:1712-2047 | pmtu.c:16-404 | same |
+| 23 | TU black-hole downshift: stall budget 1..30 s, 2 failures, 2 small acks, 10 s upward hold, outage resume restarts evidence | wire.rs:733-1230 | pmtu.c:16-26, 251; live.c:118-135 | same |
+| 24 | Key epochs: rekey at 600 s, previous key kept 10 s | stp.rs | stp_internal.h:52-53, epoch.c | same |
+| 25 | Frames, segmentation, identities, 1024-entry receive table, retire-for-room, 120 s backstop | stp.rs | reasm.c, coded.c | same |
+| 26 | Receive-table gap rule max(4·RTT, 2 s) | stp.rs | reasm.c:255-275 bounded approximation (only lengthens waits) | diff (deliberate: no per-slot RTT history) |
+| 27 | Receive memory: process-wide 4 GiB budget, connection cap formula, 8 decode workers | wire.rs:495-610, stp.rs:9759 | reasm.c:41 per association receive_max + 64 MiB; inline decode | **diff: decision** (no process-wide budget in C) |
+| 28 | Receive maximum (runtime), app ring, RECEIVE_MAX events | stp.rs | cx_stp.h, reasm.c | same (C API shape) |
+| 29 | Implicit protocol bounds (2 MiB unit, 32000 group, 116-B repair minimum, 10 ms ACK delay) | PROTOCOL.md:415-470 | stp_internal.h, fec headers | same |
+| 30 | IK FEC: ε rule, design-loss risk (1 % floor, 15 % cap, ratchet, dup at 10 %), no RAND (3492cf2, dd47e6c) | fec.rs, stp.rs | fec_plan.c:532-1300, send.c | same (stp_fec_risk) |
+| 31 | PQ FEC: Wirehair V3 WHV3K001, repair curve, slices (c223ea1), split symbols filling datagrams (683c8fd), backlogged rate time scale (6ff9e1f), app-limited slack (7a1d3b2) | fec_pq.rs, wirehair3.rs | wh3*.c, pqfec.c, fec_plan.c:938-1604 | same (stp_pq_plan grid bit-identical) |
+| 32 | Rescue yield (a762f7f), P4 retain/forget, startup retention on by default | stp.rs | send.c:713, 841, 1131 | same |
+| 33 | Send queues, fill_packet_with_dup, duplication flags | lockfree.rs, stp.rs | send.c:1797-1940, dup.c | same |
+| 34 | Pool window (server multi-association pump) | pool_window.rs | pool_window.c | same (bit-identical) |
+| 35 | Local caller-service limitation | PROTOCOL.md:2418-2472, congestion.rs | cc_ctl.c, stp_cc.h:66 | same after row 15 |
+| 36 | Receive moderation, pacing wake (1b772c4) | stp.rs | rxmod.c, send.c | same |
+| 37 | Network watcher, source probe, 30 s restart deadline | netwatch.rs, PROTOCOL.md:281-337 | net/netwatch.c, roam.c, stp_internal.h:55 | same |
+| 38 | Sockets: buffers (FORCE first), DONTFRAG, ECN | native_sockets.rs:599-620 | platform/posix.c:300-344 | same; Windows keeps the system default (decided) |
+| 39 | Socket batching | none | posix.c:348-367 UDP_GRO + recvmmsg | diff (receive-path performance only) |
+| 40 | Threading: pump thread, FEC decode workers, prefetch copy chunking | stp.rs pump | single poll loop, inline decode | diff (deliberate, C API) |
+| 41 | Public API | stp.rs NetworkThread | cx_stp.h links/events/listen | diff (own API; feature subset tracked in the rows below) |
+| 42 | cx_stp.h header comment | — | cx_stp.h:20-24 | **fixed** 6665377 (described the pre-port AIMD sender) |
+| 43 | Congestion accounting of non-data data-space packets (keepalive, outage and generic padding probes): in flight, ACK-hole and loss-timeout signals, only the upward TU probe exempt | stp.rs:15848-15960 (commit_connected_send), 14580-14615, 16190-16225; PROTOCOL.md:1871-1874 | send.c:2036-2047 tracks app data (TX_P_APP) and upward probes only; live.c:172 padding untracked; cc.c:29, 436 | **diff: decision**: a 1.5 s two-way blackout (interop matrix `blackout`) makes a startup, app-limited Rust server count its lost probes as a loss event anchored at 1.7k-6k pps (34 MB echo 7.5-40 s); C takes no event (about 3 s). Rust matches the spec text; the Rust behaviour is reported |
+
+Counts: 43 rows; same 29 (incl. row 19 in effect), fixed 4, diff 10 (5 need a
+decision: rows 6, 12, 16, 27, 43; 5 deliberate: 20, 26, 39, 40, 41), missing 0.
+No Rust defect found. One Rust weakness is reported (row 43): a sender still in
+startup and app-limited exits startup at its app-limited ceiling when only its
+probes are lost in a sub-outage blackout. Evidence: with the matrix blackout
+(20 ms RTT, 1.5 s both ways) a Rust server logs `congestion event PACKET
+DROPPED ... rate discovered: 1675..5958 pps now:I@0.9x`; with the same blackout
+on c2s only (server probes survive) it takes no event and echoes 34 MB in
+2.7 s, as C does both ways. Kept as a divergence pending Sam's decision.
+
 ## Rust parity history
 
 | id | feature | status | evidence / note |
