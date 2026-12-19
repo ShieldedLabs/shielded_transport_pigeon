@@ -135,6 +135,8 @@ func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpF
     (s).codec_wait_next = null
     (s).codec_waiting = (0).(uint64)
     (s).q = q
+    (q).slice_cfg = *(s).cfg
+    (q).slice_risk = *(s).risk
     (s).fec = fec
     (s).workspace = workspace
     (s).workspace_bytes = workspace_bytes

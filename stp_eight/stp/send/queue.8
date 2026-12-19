@@ -5,6 +5,7 @@ using #import _ "../statistics"
 using #import _ "../platform/atomic"
 using #import _ "../platform/wait"
 using #import _ "../fec_pq/fec_pq"
+using #import _ "../fec/target"
 func stp_send_at[T](base *T, index uint64) *T {
     return (base.([*]uint8) + index * sizeof(T).(uint64)).(*T)
 }
@@ -73,6 +74,17 @@ type Stp_Send_Unit struct {
     topups uint64
     unseen uint64      // id window ordinal + 1 while no receipt of the unit has arrived
     sources uint64     // receipts of source symbols (block id < k)
+    // PQ slice planning (Rust c223ea1 PqSlice): a PQ unit longer than one planning slice plans
+    // no repairs at admission; each slice adds the curve at the p of its start, and the plan is
+    // settled at the unit's last source.
+    slice_live uint64
+    slice_root_packets uint64
+    slice_start uint64
+    slice_end uint64
+    slice_draw uint64
+    slice_a Stp_Target_Risk_Admission
+    slice_e float64
+    slice_p_sources float64
     // Policy 5: a startup-retained plain message (Rust RetainedPlain, stp.rs:1762). It is
     // only ever in state 3. Outstanding datagrams are the two slots: wire seq + 1 (0 free),
     // the tag (0 the whole message, i + 1 fragment i), whether the datagram was duplicated
@@ -89,6 +101,9 @@ type Stp_Send_Unit struct {
 }
 
 type Stp_Send_Queue struct {
+    // The policy's target config and risk state, for PQ slice planning (null without a policy).
+    slice_cfg *Stp_Target_Config
+    slice_risk *Stp_Target_Risk_State
     sources *Stp_Send_Source
     source_count uint64
     units *Stp_Send_Unit
@@ -174,6 +189,8 @@ func stp_send_queue_init(q *Stp_Send_Queue, sources *Stp_Send_Source, count uint
 }
 
 func stp_send_queue_init_ready(q *Stp_Send_Queue, sources *Stp_Send_Source, count uint64, units *Stp_Send_Unit, unit_count uint64, ids *Stp_Send_Ids, precleared bool) void {
+    (q).slice_cfg = null
+    (q).slice_risk = null
     (q).filled = (0).(uint64)
     (q).target_us = (0).(uint64)
     (q).min_bytes = (0).(uint64)
@@ -1159,6 +1176,7 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
     (u).ready_order = (0).(uint64)
     (u).rescue_inflight = (0).(uint64)
     (u).base = (n - k)
+    (u).slice_live = 0
     (u).tail = (0).(uint64)
     (u).failed = (0).(uint64)
     (u).budget_active = ((((q).budget_enabled != 0) && (policy == 4))).(uint64)
@@ -1266,6 +1284,58 @@ func stp_send_cancel(q *Stp_Send_Queue) void {
     (q).pending = (0).(uint64)
 }
 
+#local func slice_byte(id uint64, len uint64, k uint64) uint64 {
+    return (id.(float64) * len.(float64) / k.(float64) + 0.5).(uint64)
+}
+
+// Rust pq_slice_advance: closes the open planning slice once the next source id reaches its end
+// (or k), adding its curve at the p of its start, then opens the next at the p of now.
+func stp_send_pq_slice_advance(q *Stp_Send_Queue, u *Stp_Send_Unit) void {
+    if (u).slice_live == 0 || (q).slice_risk == null { return }
+    var next uint64 = (u).sent
+    if next != (u).slice_end && next != (u).k { return }
+    var from uint64 = slice_byte((u).slice_start, (u).len, (u).k)
+    var to uint64 = slice_byte(next, (u).len, (u).k)
+    var sources uint64 = next - (u).slice_start
+    (u).slice_e += stp_target_pq_curve(sources, (u).slice_a.p_eff, (u).offset + from, to - from)
+    (u).slice_p_sources += (u).slice_a.p_eff * sources.(float64)
+    if next < (u).k {
+        var symbol uint64 = ((u).len + (u).k - 1) / (u).k
+        (u).slice_start = next
+        var end uint64 = next + stp_target_pq_slice_symbols((q).slice_risk, symbol)
+        if end > (u).k { end = (u).k }
+        (u).slice_end = end
+        stp_target_risk_admission((q).slice_risk, (q).slice_cfg, (q).now, (u).slice_root_packets, *(u).slice_a)
+    }
+}
+
+// Rust pq_slice_settle: at the unit's last source, resolves its repairs from the summed curve
+// (eps mean at the source-weighted p above K 200) into base, then reserves them.
+func stp_send_pq_slice_settle(q *Stp_Send_Queue, u *Stp_Send_Unit, s *Stp_Send_Source) void {
+    (u).slice_live = 0
+    var a Stp_Target_Risk_Admission = (u).slice_a
+    var kk uint64 = (u).k
+    if kk == 0 { kk = 1 }
+    a.p_eff = (u).slice_p_sources / kk.(float64)
+    var cfg *Stp_Target_Config = (q).slice_cfg
+    var plan Stp_Target_Plan
+    stp_zero[Stp_Target_Plan](*plan)
+    if stp_target_pq_plan_at_unit_slices(cfg, (u).k, (cfg).selector, (cfg).profile, (u).slice_draw, *a, (u).slice_e, (u).offset, (u).len, (s).len, *plan) != 0 {
+        ((q).budget_info).counter_overflow = (1).(uint64)
+        plan.proactive = 0
+    }
+    (u).base = plan.proactive
+    var planned uint64 = (u).k + plan.proactive
+    if planned > 0xffff_ffff { planned = 0xffff_ffff }
+    if planned > (u).planned { (u).planned = planned }
+    var demand uint64 = (u).k + (u).base + (u).lost + (u).tail
+    if demand > 0xffff_ffff { demand = 0xffff_ffff }
+    if demand > (u).n {
+        (u).n = demand
+        stp_send_budget_refresh(q, u)
+    }
+}
+
 func stp_send_accept(q *Stp_Send_Queue) bool {
     if (((q).pending == 0) || ((q).active >= (q).source_count)) {
         return false
@@ -1281,6 +1351,8 @@ func stp_send_accept(q *Stp_Send_Queue) bool {
     if ((q).pending_kind >= 4) {
         var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
         (u).sent += (1).(uint64)
+        stp_send_pq_slice_advance(q, u)
+        if (u).slice_live != 0 && (u).sent == (u).k { stp_send_pq_slice_settle(q, u, s) }
         header = (21).(uint64)
         if ((q).pending_kind == 6) {
             header = (37).(uint64)
@@ -1495,6 +1567,7 @@ func stp_send_plain_sent(q *Stp_Send_Queue, seq uint64, kind uint64, offset uint
     (u).ready_order = (0).(uint64)
     (u).rescue_inflight = (0).(uint64)
     (u).base = (0).(uint64)
+    (u).slice_live = 0
     (u).tail = (0).(uint64)
     (u).failed = (0).(uint64)
     (u).budget_active = (0).(uint64)

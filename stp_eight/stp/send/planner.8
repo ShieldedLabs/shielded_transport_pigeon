@@ -128,7 +128,16 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         stp_target_risk_admission(risk, cfg, (q).now, stp_math_mul_div(k, (s).len, len, 1), *admission)
     }
     var status uint64 = (0).(uint64)
-    if (q).pq != 0 {
+    // PQ slice planning (Rust c223ea1): a unit longer than one planning slice plans none now.
+    var sliced bool = false
+    var root_packets uint64 = stp_math_mul_div(k, (s).len, len, 1)
+    if (q).pq != 0 && (cfg).selector != 0 && k > 0 {
+        sliced = stp_target_pq_slice_symbols(risk, stp_math_div_ceil(len, k)) < k
+    }
+    if sliced {
+        stp_zero[Stp_Target_Plan](plan)
+        (plan).k = k
+    } else if (q).pq != 0 {
         status = stp_target_pq_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
     } else {
         status = stp_target_plan_at_unit_admission(cfg, k, (cfg).selector, (cfg).profile, (p).draw, *admission, (s).offset, len, (s).len, plan)
@@ -138,6 +147,17 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
     }
     if (stp_send_plan(q, payload, (k + (plan).proactive), (4).(uint64)) == false) {
         return (1).(uint64)
+    }
+    if sliced {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
+        (u).slice_live = 1
+        (u).slice_root_packets = root_packets
+        (u).slice_start = 0
+        (u).slice_end = stp_target_pq_slice_symbols(risk, stp_math_div_ceil(len, k))
+        (u).slice_draw = (p).draw
+        (u).slice_e = 0.0
+        (u).slice_p_sources = 0.0
+        stp_target_risk_admission(risk, cfg, (q).now, root_packets, *(u).slice_a)
     }
     (p).source_symbols += k
     return (0).(uint64)
@@ -157,7 +177,7 @@ func stp_send_target_refresh(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Ta
         (u).n = demand
         stp_send_budget_refresh(q, u)
     }
-    if ((((p).tail_applied != 0) || (((u).offset + (u).len) != (s).len)) || (((u).sent < (u).k) && ((((u).sent + (1).(uint64)) != (u).k) || ((u).n != (u).k)))) {
+    if ((u).slice_live != 0 || (((p).tail_applied != 0) || (((u).offset + (u).len) != (s).len)) || (((u).sent < (u).k) && ((((u).sent + (1).(uint64)) != (u).k) || ((u).n != (u).k)))) {
         return (0).(uint64)
     }
     var pending_repair uint64 = ((u).n - stp_math_max((u).sent, (u).k))
