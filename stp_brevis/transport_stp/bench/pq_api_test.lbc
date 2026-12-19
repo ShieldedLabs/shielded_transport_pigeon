@@ -1,0 +1,189 @@
+// pq_api_test: pqIK3 through the public STP API (transport_stp.lbc) between
+// Linux contexts on 127.0.0.1.
+//   1. A enables PQ and listens on a PQ identity; B (PQ, not listening)
+//      connects: key fetch, ClientHello flight, ServerHello flight. One
+//      message each way, addressed by the Connected handshake hash. A stops
+//      the ServerHello copies once B's first packet confirms the association.
+//   2. C connects to A as well while B's association stays up; message each way.
+//   3. D connects to a PQ id A does not listen on: key fetch fails, "connect
+//      failed", never "connected".
+//   4. B restarts (same identity and port) and connects again: A replaces the
+//      live association (Disconnected REPLACED, Connected new hash); message each way.
+//   5. B self-migrates (interval 2 s): both ends see REPLACED + Connected with a
+//      new hash; message each way.
+// Ports 42201-42203; A binds port 0. Build and run (from the repository root; --ai always):
+//   clb "$PWD/" "$PWD/transport_stp/bench/pq_api_test.lbc" /tmp/pq_api_test -r --ai --target_linux_nolibc
+//   systemd-run --user --scope -q -p MemoryMax=2G timeout 300 /tmp/pq_api_test   prints "ok pq_api_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = pq_api_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+#invocā "../endpoint.lbc"
+
+prius SIDES = 4;
+plexus Side {
+   @n8 mem; @STPCtx sctx; [64]n8 hash; n64 connected; n64 failed; n64 disconnected;
+   [64]n8 received; n64 received_len; n64 messages; n64 connected_at; n64 reason;
+}
+variābilis [4]Side sides;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL pq_api_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra clock(-> n64;) { #refer stp_now(); }
+prōcēdūra same(@n8 a; @n8 b; n64 n; -> n1;) { dum n64 i=0; i<n { sī (a+(@n8)i)%!=(b+(@n8)i)% { #refer 0; } i+=1; } #refer 1; }
+prōcēdūra identity(@Stp_Endpoint_Identity id; n64 seed;)
+{
+   []n8 s=campō_adlocā<n8,>(32,); dum n64 i=0; i<32 { s[i]%=(n8)(seed*37+i+1); i+=1; }
+   stp_pq_identity_init(id,s.i,);
+}
+prōcēdūra address_of(@Stp_Endpoint_Address a; @Stp_Endpoint_Identity id; n64 port;)
+{
+   memoriam_statue([]Stp_Endpoint_Address.{.i=a;.m=1;},0,);
+   a.ip[10]%=255; a.ip[11]%=255; a.ip[12]%=127; a.ip[15]%=1; a.port%=port; a.magic%=STP_MAGIC1_PQ;
+   memoriam_duplicā(a.public_key[0:32],id.public_key[0:32],);
+}
+prōcēdūra start(@Side s; n64 port;)
+{
+   s.mem%=stp_linux_memory_init(1073741824,268435456,); adfirmā(s.mem%,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   c.linux_port%=port; stp_context_config_default(c,2_000_000,);
+   s.sctx%=stp_context_init_linux(s.mem%,c,);
+   check(stp_enable_pq(s.sctx%,4,),"enable pq",);
+}
+variābilis n64 t0;
+prōcēdūra pump_one(@Side s;)
+{
+   @STPCtx sctx=s.sctx%;
+   stp_linux_pump_ingest(sctx,64,clock()+1000000,);
+   stp_linux_pump_epoch(sctx,clock()+1000000,64,);
+   @Stp_Endpoint_Event ev=stp_next_event(sctx,);
+   dum n64 i=0; i<10 && ev {
+      i+=1;
+      #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
+      sī ev.kind%==1 { s.connected%+=1; s.connected_at%=clock()-t0%; memoriam_duplicā(s.hash[0:64],ev.handshake_hash[0:64],); }
+      aliter sī ev.kind%==2 {
+         check(ev.data.m%<=64,"message size",); memoriam_duplicā(s.received[0:ev.data.m%],ev.data%,);
+         s.received_len%=ev.data.m%; s.messages%+=1;
+      }
+      aliter sī ev.kind%==3 { s.disconnected%+=1; s.reason%=ev.reason%; }
+      aliter sī ev.kind%==4 { s.failed%+=1; }
+   }
+}
+prōcēdūra pump_until(@prōc(-> n1;) done; n64 seconds; []n8 why;)
+{
+   n64 until=clock()+seconds*1000000000;
+   dum done()==0 {
+      sī clock()>=until {
+         dum n64 i=0; i<SIDES {
+            []n64 k=campō_adlocā<n64,>(8,); memoriam_statue(k,0,); stp_pq_stats(sides[i].sctx%,k.i,);
+            print("side {}: ch_complete {} accepted {} failed {} connected {} dropped {} sent {} kf_answered {} kf_fetched {} / events connected {} failed {} msgs {}\n",i,k[0]%,k[1]%,k[2]%,k[3]%,k[4]%,k[5]%,k[6]%,k[7]%,sides[i].connected%,sides[i].failed%,sides[i].messages%,);
+            i+=1;
+         }
+      }
+      check(clock()<until,why,);
+      dum n64 i=0; i<SIDES { pump_one(sides[i],); i+=1; }
+      stp_linux_pump_wait(sides[0].sctx%,clock()+200000,);
+   }
+}
+prōcēdūra send(@Side from; []n8 text;)
+{
+   []n8 message_buf=stp_alloc(from.sctx%,64,);
+   memoriam_duplicā(message_buf[0:text.m],text,);
+   check(stp_send_message(from.sctx%,from.hash[0],message_buf[0:text.m],),"send admitted",);
+   stp_free(from.sctx%,message_buf.i,);
+}
+prōcēdūra got(@Side s; []n8 text; -> n1;) { #refer s.received_len%==text.m && same(s.received[0],text.i,text.m,); }
+variābilis n64 expect_a; variābilis n64 expect_x;
+prōcēdūra p1_connected(-> n1;) { #refer sides[0].connected%==1 && sides[1].connected%==1; }
+prōcēdūra p1_exchanged(-> n1;) { #refer sides[0].messages%==expect_a% && sides[1].messages%==expect_x%; }
+prōcēdūra settled(-> n1;) { #refer clock()-t0%>=1_500_000_000; }
+prōcēdūra p2_connected(-> n1;) { #refer sides[0].connected%==2 && sides[2].connected%==1; }
+prōcēdūra p2_exchanged(-> n1;) { #refer sides[0].messages%==expect_a% && sides[2].messages%==expect_x%; }
+prōcēdūra p4_connected(-> n1;) { #refer sides[0].connected%==3 && sides[0].disconnected%==1 && sides[1].connected%==1; }
+prōcēdūra p4_exchanged(-> n1;) { #refer sides[0].messages%==expect_a% && sides[1].messages%==expect_x%; }
+prōcēdūra p5_migrated(-> n1;)
+{
+   []n64 k=campō_adlocā<n64,>(2,); sī stp_pq_migration_stats(sides[1].sctx%,k.i,)==0 || k[1]%<1 { #refer 0; }
+   #refer sides[0].connected%==4 && sides[0].disconnected%==2 && sides[1].connected%==2 && sides[1].disconnected%==1;
+}
+prōcēdūra p5_exchanged(-> n1;) { #refer sides[0].messages%==expect_a% && sides[1].messages%==expect_x%; }
+prōcēdūra p3_failed(-> n1;) { #refer sides[3].failed%==1 || sides[3].connected%; }
+#vulgā prōcēdūra pq_api_test_main()
+{
+   @Stp_Endpoint_Identity id_a=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_a,1,);
+   @Stp_Endpoint_Identity id_x=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_x,3,);
+   []Stp_Endpoint_Identity peers=campō_adlocā<Stp_Endpoint_Identity,>(SIDES,);
+   dum n64 i=1; i<SIDES { identity(peers[i],10+i,); i+=1; }
+   dum n64 i=0; i<SIDES { memoriam_statue([]Side.{.i=sides[i];.m=1;},0,); n64 port=0; sī i { port=42200+i; } start(sides[i],port,); i+=1; }
+   n64 port_a=(n64)stp_local_port(sides[0].sctx%,);
+   @Stp_Endpoint_Address to_a=campō_adlocā<Stp_Endpoint_Address,>(1,).i; address_of(to_a,id_a,port_a,);
+   @Stp_Endpoint_Address to_x=campō_adlocā<Stp_Endpoint_Address,>(1,).i; address_of(to_x,id_x,port_a,);
+   @STPCtx a=sides[0].sctx%;
+
+   adfirmā(stp_try_listen(a,id_a,),);
+   t0%=clock();
+   adfirmā(stp_try_connect(sides[1].sctx%,peers[1],to_a,),);
+   pump_until(p1_connected,20,"phase 1 connect",);
+   check(same(sides[0].hash[0],sides[1].hash[0],64,),"phase 1 handshake hash agrees",);
+   print("phase 1 connected after {} us\n",sides[1].connected_at%/1000,);
+   send(sides[1],"Hello",); send(sides[0],"World",); expect_a%=1; expect_x%=1;
+   pump_until(p1_exchanged,20,"phase 1 exchange",);
+   check(got(sides[0],"Hello",) && got(sides[1],"World",),"phase 1 payloads",);
+   cli_print("phase 1 ok: PQ listen, key fetch, connect, message each way\n",);
+
+   // B's first packet confirmed the association: A stops the remaining
+   // ServerHello copies (copy 3 alone would last 26 x 44.8 ms). Pump past the
+   // whole unstopped flight and check A sent at most ~one copy plus the
+   // KeyFetch answer, not all three copies (Rust stops at confirmation).
+   t0%=clock(); pump_until(settled,5,"phase 1 settle",);
+   []n64 k=campō_adlocā<n64,>(8,); memoriam_statue(k,0,); stp_pq_stats(a,k.i,);
+   print("phase 1 server pq datagrams sent {}\n",k[5]%,);
+   // 8 KeyFetch-answer and 26 ServerHello fragments (pq_wire.lbc PQ_KF_FRAGS, PQ_SH_FRAGS).
+   check(k[5]%<3*8+2*26,"phase 1 ServerHello copies stop at confirmation",);
+
+   t0%=clock();
+   adfirmā(stp_try_connect(sides[2].sctx%,peers[2],to_a,),);
+   pump_until(p2_connected,20,"phase 2 connect",);
+   print("phase 2 connected after {} us\n",sides[2].connected_at%/1000,);
+   send(sides[2],"Second",); send(sides[0],"Reply",); expect_a%=2; expect_x%=1;
+   pump_until(p2_exchanged,20,"phase 2 exchange",);
+   check(got(sides[0],"Second",) && got(sides[2],"Reply",),"phase 2 payloads",);
+   cli_print("phase 2 ok: second PQ client while the first stays up\n",);
+
+   adfirmā(stp_try_connect(sides[3].sctx%,peers[3],to_x,),);
+   pump_until(p3_failed,40,"phase 3 outcome",);
+   check(sides[3].failed%==1 && sides[3].connected%==0,"phase 3 connect to unknown PQ id fails",);
+   cli_print("phase 3 ok: unknown PQ id -> connect failed\n",);
+
+   // 4. B restarts without telling A (same identity, same source port) and
+   //    connects again: A replaces the live association (confirmed parallel
+   //    replacement): Disconnected(REPLACED), then Connected with the new hash.
+   stp_destroy(sides[1].sctx%,); memoriam_statue([]Side.{.i=sides[1];.m=1;},0,); start(sides[1],42201,);
+   // B migrates every 2 s from establishment (phase 5); A keeps the default.
+   check(stp_set_pq_migration(sides[1].sctx%,2000,5000,),"set migration",);
+   t0%=clock();
+   adfirmā(stp_try_connect(sides[1].sctx%,peers[1],to_a,),);
+   pump_until(p4_connected,20,"phase 4 reconnect",);
+   check(sides[0].reason%==STP_DISCONNECT_REPLACED,"phase 4 old association replaced",);
+   check(same(sides[0].hash[0],sides[1].hash[0],64,),"phase 4 handshake hash agrees",);
+   print("phase 4 reconnected after {} us\n",sides[1].connected_at%/1000,);
+   send(sides[1],"Again",); send(sides[0],"Welcome",); expect_a%=3; expect_x%=1;
+   pump_until(p4_exchanged,20,"phase 4 exchange",);
+   check(got(sides[0],"Again",) && got(sides[1],"Welcome",),"phase 4 payloads",);
+   cli_print("phase 4 ok: restarted PQ client replaces its live association\n",);
+
+   // 5. Self-migration: 2 s after establishment B starts a pqIK3 handshake
+   //    from a replacement candidate on the same socket; on the ServerHello it
+   //    promotes the candidate (Disconnected REPLACED, Connected new hash) and
+   //    its first packet confirms A's candidate. Both ends replace; message
+   //    each way on the new association.
+   []n8 old_hash=campō_adlocā<n8,>(64,); memoriam_duplicā(old_hash,sides[1].hash[0:64],);
+   pump_until(p5_migrated,20,"phase 5 migration",);
+   check(sides[1].reason%==STP_DISCONNECT_REPLACED && sides[0].reason%==STP_DISCONNECT_REPLACED,"phase 5 both replaced",);
+   check(same(sides[0].hash[0],sides[1].hash[0],64,),"phase 5 handshake hash agrees",);
+   check(same(old_hash.i,sides[1].hash[0],64,)==0,"phase 5 new handshake hash",);
+   send(sides[1],"Moved",); send(sides[0],"Noted",); expect_a%=4; expect_x%=2;
+   pump_until(p5_exchanged,20,"phase 5 exchange",);
+   check(got(sides[0],"Moved",) && got(sides[1],"Noted",),"phase 5 payloads",);
+   cli_print("phase 5 ok: hourly self-migration (interval 2 s) replaces both ends\n",);
+   cli_print("ok pq_api_test\n",);
+   cli_exit(0,);
+}

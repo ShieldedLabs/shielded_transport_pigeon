@@ -1,0 +1,68 @@
+// Pure fixture allocation plan: at most512grains per owned RC run.
+// Kernel bit_allocator_find_range_top rounds requests to a POWER OF TWO;
+// syscall5 maps that entire actual run, not merely the requested grain count.
+// Reserve/request this rounded extent so a second buffer cannot overlap it.
+// This bounds physical allocation, not application RX or the portable adapter.
+#vulgā prōcēdūra stp_serenum_memory_pages(n64 bytes; n64 grain_bytes; n64 grains_per_region; -> n64;)
+{
+   sī bytes == 0 || bytes > 67108864 || grain_bytes < 4096 || grain_bytes > 65536 || (grain_bytes & (grain_bytes - 1)) || grains_per_region == 0 || grains_per_region > 512 { #refer 0; }
+   n64 pages = (bytes + grain_bytes - 1) / grain_bytes;
+   sī pages > grains_per_region { #refer 0; }
+   n64 actual = 1; dum actual < pages { actual *= 2; }
+   sī actual > grains_per_region { #refer 0; } #refer actual;
+}
+
+// Page backing for an exclusively reserved STP virtual window. A mapping is one
+// grain, avoiding the kernel's power-of-two rounding of multi-grain RC runs.
+#invocā "../memory.lbc"
+#vulgā Stp_Memory; #vulgā Stp_Memory_Extent;
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#invocā "../../fulcra/serenum_syscalls.lbc"
+prōcēdūra serenum_memory_drop(@n8 data; n64 bytes; -> n1;)
+{
+   dum n64 at=0; at<bytes {
+      n64 h=syscall_get_mapped_rc_pages(data+(@n8)at,); sī h==0 { #refer 0; }
+      syscall_release_rc_pages(h,); at+=SERENUM_PAGE_BYTES;
+   } #refer 1;
+}
+prōcēdūra serenum_memory_back(@n8 data; n64 bytes; -> n1;)
+{
+   n64 at=0; dum at<bytes {
+      n64 h=syscall_allocate_new_rc_pages(1,); n1 okay=0;
+      sī h { okay=syscall_map_rc_pages(h,data+(@n8)at,); sī okay==0 { syscall_release_rc_pages(h,); } }
+      sī okay==0 { sī at { serenum_memory_drop(data,at,); } #refer 0; }
+      at+=SERENUM_PAGE_BYTES;
+   } #refer 1;
+}
+// The caller reserves an exclusive unmapped window before init, e.g. using
+// global_address_space_reserve_aligned. No application arena is retained.
+#vulgā prōcēdūra stp_serenum_memory_init(@Stp_Memory m; @n8 base; n64 bytes; n64 limit; -> n1;)
+{ #refer stp_memory_setup(m,base,bytes,SERENUM_PAGE_BYTES,limit,serenum_memory_back,serenum_memory_drop,); }
+// The public form (transport_stp.lbc): the Stp_Memory control object takes the
+// first pages of the window; the rest is the managed reservation.
+#vulgā prōcēdūra stp_serenum_memory_new([]n8 space; n64 limit; -> @n8;)
+{
+   n64 header=(quot_octētī(Stp_Memory)+SERENUM_PAGE_BYTES-1)/SERENUM_PAGE_BYTES*SERENUM_PAGE_BYTES;
+   sī space.i==0 || ((n64)space.i)?SERENUM_PAGE_BYTES || space.m<=header*2 || serenum_memory_back(space.i,header,)==0 { #refer 0; }
+   @Stp_Memory m=(@Stp_Memory)space.i; n64 bytes=(space.m-header)/SERENUM_PAGE_BYTES*SERENUM_PAGE_BYTES;
+   sī stp_serenum_memory_init(m,space.i+(@n8)header,bytes,limit,)==0 { serenum_memory_drop(space.i,header,); #refer 0; }
+   #refer space.i;
+}
+// 0: allocations are still live. The address-space window stays reserved.
+#vulgā prōcēdūra stp_serenum_memory_delete(@n8 memory; -> n1;)
+{
+   @Stp_Memory m=(@Stp_Memory)memory; sī memory==0 || m.allocations% { #refer 0; }
+   n64 header=(quot_octētī(Stp_Memory)+SERENUM_PAGE_BYTES-1)/SERENUM_PAGE_BYTES*SERENUM_PAGE_BYTES;
+   n1 empty=0; dum n64 tries=0; tries<64 && empty==0 { empty=stp_memory_decommit_step(m,1<<20,); tries+=1; }
+   sī empty==0 { #refer 0; }
+   #refer serenum_memory_drop(memory,header,);
+}
+// Retained-memory policy over the same per-grain callbacks. Grains stay one RC
+// handle each: common drop/trim requests are arbitrary page-aligned subranges,
+// and syscall4/6 cannot split a multi-grain run, so batching would be unsafe.
+#vulgā prōcēdūra stp_serenum_memory_init_policy(@Stp_Memory m; @n8 base; n64 bytes; n64 minimum; n64 maximum; n64 grace; -> n1;)
+{ #refer stp_memory_init_policy(m,base,bytes,SERENUM_PAGE_BYTES,minimum,maximum,grace,serenum_memory_back,serenum_memory_drop,); }
+// Fully backed fixed virtual arena over the caller's exclusive unmapped window.
+#vulgā prōcēdūra stp_serenum_memory_init_fixed(@Stp_Memory m; @n8 base; n64 capacity; -> n1;)
+{ #refer stp_serenum_memory_init_policy(m,base,capacity,capacity,capacity,0,); }
+#fīnis

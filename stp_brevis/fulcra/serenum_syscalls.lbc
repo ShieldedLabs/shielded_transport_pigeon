@@ -1,0 +1,2119 @@
+/// Shared queue sub-protocols and operations. Zero is invalid in both fields.
+
+#vulgā prius UQ_SUB_BLOCK = 1;
+#vulgā prius UQ_KIND_BLOCK_IO = 1;
+#vulgā prius UQ_KIND_BLOCK_INFO = 2;
+
+#vulgā ēnumerātiō Block_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+   Out_Of_Range = 3;
+   No_Medium = 4;
+   Device_Changed = 5;
+   Io_Error = 6;
+   Timed_Out = 15;
+}
+
+#vulgā prius UQ_SUB_FS = 2;
+#vulgā prius UQ_KIND_FS_MOUNT = 1;
+#vulgā prius UQ_KIND_FS_UNMOUNT = 2;
+#vulgā prius UQ_KIND_FS_RESOLVE = 3;
+#vulgā prius UQ_KIND_FS_READ = 4;
+#vulgā prius UQ_KIND_FS_DRAFT = 5;
+#vulgā prius UQ_KIND_FS_WRITE = 6;
+#vulgā prius UQ_KIND_FS_INSERT = 7;
+#vulgā prius UQ_KIND_FS_REMOVE = 8;
+#vulgā prius UQ_KIND_FS_SET_LENGTH = 9;
+#vulgā prius UQ_KIND_FS_PUBLISH = 10;
+#vulgā prius UQ_KIND_FS_LIST = 11;
+#vulgā prius UQ_KIND_FS_DELETE = 12;
+#vulgā prius UQ_KIND_FS_STATFS = 13;
+#vulgā prius UQ_KIND_FS_MKDIR = 14;
+#vulgā prius UQ_KIND_FS_MKFILE = 15;
+#vulgā prius UQ_KIND_FS_RENAME = 16;
+#vulgā prius UQ_KIND_FS_ABANDON = 17;
+
+#vulgā ēnumerātiō Fs_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+   Out_Of_Range = 3;
+   No_Medium = 4;
+   Device_Changed = 5;
+   Io_Error = 6;
+   Not_Mounted = 7;
+   Not_Found = 8;
+   Stale_Token = 9;
+   Already_Mounted = 10;
+   Bad_Path = 11;
+   Conflict = 12;
+   No_Space = 13;
+   Timed_Out = 15;
+   Folder_In_Way = 16; // a folder occupies a name-only grant; no folder access granted
+   File_In_Way = 17; // a file cannot be accessed/created at a folder-only grant's root
+}
+
+#vulgā prius UQ_SUB_POWER = 3;
+#vulgā prius UQ_KIND_POWER = 1;
+
+#vulgā ēnumerātiō Power_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+}
+
+#vulgā prius UQ_SUB_PROFILE = 4;
+#vulgā prius UQ_KIND_PROFILE = 1;
+#vulgā prius UQ_KIND_STATS = 2;
+
+#vulgā ēnumerātiō Profile_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+}
+
+#vulgā prius UQ_SUB_USB = 5;
+#vulgā prius UQ_KIND_USB_CONTROL = 1;
+#vulgā prius UQ_KIND_USB_BULK = 2;
+#vulgā prius UQ_KIND_USB_RESERVE = 3;
+#vulgā prius UQ_KIND_USB_INTERRUPT = 4;
+#vulgā prius UQ_KIND_USB_UNRESERVE = 5;
+#vulgā prius UQ_KIND_USB_ISO_IN = 6;
+
+#vulgā ēnumerātiō Usb_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+   Io_Error = 6;
+   Timed_Out = 15;
+}
+
+#vulgā prius UQ_SUB_WIFI = 6;
+#vulgā prius UQ_KIND_WIFI = 1;
+
+#vulgā ēnumerātiō Wifi_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+   No_Medium = 4;
+   Io_Error = 6;
+}
+
+#vulgā prius UQ_SUB_BT = 7;
+#vulgā prius UQ_KIND_BT = 1;
+
+#vulgā ēnumerātiō Bt_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+   No_Medium = 4;
+   Io_Error = 6;
+}
+
+#vulgā prius UQ_SUB_ETHERNET = 8;
+#vulgā prius UQ_KIND_ETHERNET = 1;
+// One CPU-copy attempt, never a wait: arg0/arg1 zero, 1..2048 bytes.
+// Busy/unsupported answers Not_Dispatched on the original tag; no pointer is retained.
+// Operation 1 keeps its timed-RECV ABI. Old kernels refuse operation 2 normally.
+#vulgā prius UQ_KIND_ETHERNET_TRY = 2;
+
+
+#vulgā ēnumerātiō Ethernet_Status ex n64 {
+   Ok = 0;
+   Not_Dispatched = 1;
+   Bad_Request = 14;
+   No_Such_Device = 2;
+   No_Medium = 4;
+   Io_Error = 6;
+}
+// Tags need not be aligned: only the signed 58-bit shift round trip matters.
+#vulgā prius STATUS_BITS = 6;
+#vulgā prius STATUS_MASK = (1 << STATUS_BITS) - 1;
+#vulgā prōcēdūra intexenda completion_encode(n64 tag; n64 status; -> n64;)
+{
+   #cautēlae { adfirmā(status <= STATUS_MASK,); }
+   #refer (tag << STATUS_BITS) | (status & STATUS_MASK);
+}
+#vulgā prōcēdūra intexenda completion_tag(n64 word; -> n64;)
+{ #refer (n64)((s64)word >> STATUS_BITS); }
+#vulgā prōcēdūra intexenda completion_status(n64 word; -> n64;)
+{ #refer word & STATUS_MASK; }
+#vulgā prōcēdūra intexenda completion_tag_valid(n64 tag; -> n64;)
+{ #refer completion_tag(completion_encode(tag, 0,),) == tag; }
+#vulgā prōcēdūra intexenda completion_encode_checked(n64 tag; n64 status; -> n64;)
+{
+   sī completion_tag_valid(tag,) == 0 { status = 1; } // universal Not_Dispatched
+   #refer completion_encode(tag, status,);
+}
+
+/// serenum_syscalls — the raw Serenum kernel ABI: every syscall stub and the layouts they take.
+/*
+    THE SYSCALLS AND NOTHING ELSE, split out of serenum_platform.lbc so that code which is not
+    a program can reach the kernel: a DLL (--dll) has no prīncipium_jussuum and no
+    program_start, and runs inside a process somebody else already set up. The platform
+    invokes this particle and re-exports every name in it, so a program sees the same names;
+    this file is the one copy.
+
+    It is the raw kernel ABI: a number in ra, an ecall, arguments from x8 onward, and the
+    structures and constants whose layouts are shared with bootloader/programs.lbc,
+    file_systems.lbc and physical_devices.lbc. No globals, no setup, no arena, no fleet.
+    What needs any of those stayed in the platform: the calibrated clock (get_micros,
+    syscall_machine_time_femtoseconds), read_entire_file and write_entire_file, env_take,
+    exit_no_error and exit_error.
+
+        #invocā "fulcra/serenum_syscalls.lbc"      // from a DLL
+
+    WARNING. FROM A DLL THESE ACT ON THE HOST PROCESS THE DLL RUNS INSIDE:
+      syscall_terminate_the_program     ends the WHOLE host process.
+      syscall_terminate_the_thread      ends the lane or thread the DLL code runs on.
+      syscall_kill, syscall_launch      act on real processes with the host's rights.
+      syscall_bind_uhi, syscall_uhi_*   take or redirect the screen and the input.
+      syscall_trap_resume   restores this actor's trusted kernel-saved fault frame.
+      syscall_spmd_* other than lane_count, outside the platform fleet: corrupt the fleet.
+      syscall_*_rc_pages, syscall_rc_pages_make_executable, syscall_unmap_rc_pages on memory
+                                        you did not allocate yourself pull it from the host.
+      syscall_env_*, syscall_parent_call, syscall_process_grant_*: act for the host on its
+                                        children or its parent.
+      syscall_queue_register/unregister, syscall_thread_cancel/confine: only on rings and
+                                        threads the DLL made itself.
+    Harmless: self_pid, get_trng_next_n64, spmd_lane_count, rdtime, get_timer_tick_rate,
+    push_bytes_to_stdout, yield, thread_running/query, query_devices, launch_path, and
+    flush_memory / cache_maintain over the DLL's own buffers.
+*/
+
+// The compact pre-release ABI. Kernel dispatch and every raw wrapper share these
+// symbols. Old binaries are incompatible: rebuild kernel, initium and all apps.
+// F1 focus uses only give/take. Actor addressing/report layouts are unchanged.
+#vulgā prius SERENUM_SYS_EXIT = 0; // old 0
+#vulgā prius SERENUM_SYS_SELF_PID = 1; // old 37
+#vulgā prius SERENUM_SYS_PROCESS_LAUNCH = 2; // old 12
+#vulgā prius SERENUM_SYS_PROCESS_KILL = 3; // old 14
+#vulgā prius SERENUM_SYS_PROCESS_CHILDREN = 4; // old 50
+#vulgā prius SERENUM_SYS_PROCESS_LIVENESS = 5; // old 55
+#vulgā prius SERENUM_SYS_PROCESS_LAUNCH_PATH = 6; // old 39
+#vulgā prius SERENUM_SYS_PROCESS_GRANT_PATHS = 7; // old 42
+#vulgā prius SERENUM_SYS_SPAWN_THREAD = 8; // old 25
+#vulgā prius SERENUM_SYS_THREAD_RUNNING = 9; // old 41
+#vulgā prius SERENUM_SYS_THREAD_CANCEL = 10; // old 44
+#vulgā prius SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES = 11; // old 45
+#vulgā prius SERENUM_SYS_THREAD_RETIRED = 12; // old 58
+#vulgā prius SERENUM_SYS_THREAD_CONFINE = 13; // old 46
+#vulgā prius SERENUM_SYS_TRAP_RETURN = 14; // old 27
+#vulgā prius SERENUM_SYS_SET_WATCHDOG = 15; // old 53
+#vulgā prius SERENUM_SYS_THREAD_NAME_SELF = 16; // old 71
+#vulgā prius SERENUM_SYS_SPMD_LANE_COUNT = 17; // old 33
+#vulgā prius SERENUM_SYS_SPMD_LANE_SET = 18; // old 30
+#vulgā prius SERENUM_SYS_SPMD_GO_WIDE = 19; // old 31
+#vulgā prius SERENUM_SYS_SPMD_LANE_PARK = 20; // old 32
+#vulgā prius SERENUM_SYS_SPMD_SET_SPIN_MODE = 21; // old 34
+#vulgā prius SERENUM_SYS_RC_ALLOCATE = 22; // old 3
+#vulgā prius SERENUM_SYS_RC_RELEASE = 23; // old 4
+#vulgā prius SERENUM_SYS_RC_MAP = 24; // old 5
+#vulgā prius SERENUM_SYS_RC_UNMAP = 25; // old 6
+#vulgā prius SERENUM_SYS_RC_HANDLE_AT = 26; // old 7
+#vulgā prius SERENUM_SYS_RC_SIZE = 27; // old 64
+#vulgā prius SERENUM_SYS_RC_MAKE_EXECUTABLE = 28; // old 47
+#vulgā prius SERENUM_SYS_CACHE_MAINTAIN = 29; // old 35
+#vulgā prius SERENUM_SYS_ENV_MAP = 30; // old 29
+#vulgā prius SERENUM_SYS_ENV_GRANT_RC = 31; // old 62
+#vulgā prius SERENUM_SYS_CHILD_SHARED_BUFFER_CLEANUP = 32; // old 63
+#vulgā prius SERENUM_SYS_YIELD = 33; // old 13
+#vulgā prius SERENUM_SYS_SLEEP_UNTIL_ANY = 34; // old 65
+#vulgā prius SERENUM_SYS_PARENT_CALL = 35; // old 36
+#vulgā prius SERENUM_SYS_ENV_REGISTER = 36; // old 15
+#vulgā prius SERENUM_SYS_ENV_CALL_FRAME = 37; // old 16
+#vulgā prius SERENUM_SYS_ENV_MEMORY = 38; // old 17
+#vulgā prius SERENUM_SYS_ENV_RELEASE = 39; // old 18
+#vulgā prius SERENUM_SYS_DEBUG_THAW = 40; // old 28
+#vulgā prius SERENUM_SYS_QUERY_DEVICES = 41; // old 9
+#vulgā prius SERENUM_SYS_DEVICE_KERNEL_MANAGED = 42; // old 56
+#vulgā prius SERENUM_SYS_BIND_UHI_AND_BUFFER_REGISTRATION = 43; // old 8
+#vulgā prius SERENUM_SYS_UHI_INJECT = 44; // old 19
+#vulgā prius SERENUM_SYS_UHI_FOCUS_GIVE = 45; // old 20
+#vulgā prius SERENUM_SYS_UHI_FOCUS_TAKE = 46; // old 21
+#vulgā prius SERENUM_SYS_QUEUE_REGISTER_KICK_WAIT = 47; // old 10
+#vulgā prius SERENUM_SYS_QUEUE_POLL = 48; // old 48
+#vulgā prius SERENUM_SYS_QUEUE_UNREGISTER = 49; // old 11
+#vulgā prius SERENUM_SYS_VFS_CONTROL = 50; // old 43
+#vulgā prius SERENUM_SYS_WATCH_ADD = 51; // old 59
+#vulgā prius SERENUM_SYS_WATCH_ATTACH = 52; // old 68
+#vulgā prius SERENUM_SYS_WATCH_REMOVE = 53; // old 61
+#vulgā prius SERENUM_SYS_STDOUT_WRITE = 54; // old 1
+#vulgā prius SERENUM_SYS_STDIN_READ = 55; // old 2
+#vulgā prius SERENUM_SYS_TIMER_TICK_RATE = 56; // old 24
+#vulgā prius SERENUM_SYS_TRNG_NEXT = 57; // old 38
+#vulgā prius SERENUM_SYS_PROFILE_CONTROL = 58; // old 66
+#vulgā prius SERENUM_SYS_DEBUG_FREEZE = 59;
+#vulgā prius SERENUM_SYS_DEBUG_FRAME = 60;
+#vulgā prius SERENUM_SYS_DEBUG_ACTORS = 61;
+#vulgā prius SERENUM_SYSCALL_COUNT = 62;
+
+/*  THE KERNEL'S GRAIN. Every allocation and every mapping is a whole number of these and
+    every virtual address handed to the kernel is aligned to one. It is not an Sv39 size —
+    the kernel writes sixteen 4 KiB leaves per grain and never one alone — so 64 KiB is a
+    policy the kernel enforces rather than something the hardware knows. It was 2 MiB, the
+    Sv39 level-1 leaf, and a program that wanted one page of anything paid all of it.
+    Matches PAGE_SIZE in bootloader/page_alloc.lbc; change both together.
+*/
+#vulgā prius SERENUM_PAGE_BYTES = 0x1_0000;
+
+/*  The kernel's managed-memory ceiling, NOT a GiB mapping
+    boundary or a promise of success. Syscall 22 requests N physically contiguous
+    64 KiB grains: the buddy allocator rounds N UP to a power of two and owns
+    that ONE block with ONE reference count. The unused tail is deliberately
+    wasted and stays unmapped: syscall 24 maps only the requested N grains.
+    The actual limit is the largest currently free buddy block (also below the
+    device limit for LOW). Zero or an unavailable order returns handle 0 cleanly.
+    In practice the kernel image occupies part of the top order: an 8 GiB VF2L
+    can have at most a 4 GiB free block, or 2 GiB with LOW / on a 4 GiB board.
+    4 GiB + one grain rounds to 8 GiB and therefore cannot fit on an 8 GiB board.
+    Efficient clients ask for power-of-two sizes; clients avoiding fragmentation
+    can stitch smaller blocks together using the mapping call. Mappings may cross
+    GiB boundaries. Matches MAX_SUPPORTED_PAGES in page_alloc.lbc.
+*/
+#vulgā prius SERENUM_MAX_ALLOC_PAGES = 131072;
+// Layout/stack policy, independent of the physical allocation ceiling.
+#vulgā prius SERENUM_PAGES_PER_GIB = 16384;
+#vulgā prius SERENUM_PAGES_PER_REGION = SERENUM_PAGES_PER_GIB; // compatibility
+
+/*  THE RAW COUNTER, exported because a tick is the only stamp two programs can BOTH
+    read: the network thread writes rdtime beside a process's packet ring and the
+    process subtracts its own reading from it. Femtoseconds would not do - they wrap a
+    64-bit word in five hours - and micros are already this counter divided. Everything
+    that wants a duration should still be asking syscall_machine_time_femtoseconds.
+*/
+#vulgā prōcēdūra compīlāta rdtime(-> n64;)
+***
+    rdtime x8
+    c.mv sp tp
+    c.ret
+***
+
+// The filesystem kinds and their one request struct - layout owned jointly
+// with programs.lbc / file_systems.lbc, change all.
+
+#vulgā prius FS_KIND_FAT32 = 1;
+
+/*  One request struct for every filesystem kind, one VARIANT per kind: the
+    #lāminae arms overlay, and every member wears its kind as a prefix so a
+    request reads as what it is. Letters are clear characters 'a'..'z'; a
+    path is spelt "x:/dir/file.txt" and carries its own letter. Tokens are
+    64-bit values the filesystem mints; a program only ever hands them back.
+    Layout owned jointly with programs.lbc - change both.
+
+    MEMORY. The struct, and every span it names for the kernel to fill or read
+    (resolve_memory, read_memory, list_files, list_dirs, the two totals, ...),
+    must each lie in ONE mapped run of the caller. The kernel refuses the
+    request with Bad_Request rather than split a span. Paths are the exception:
+    they are copied. A stack or a global always qualifies; arena memory only
+    when it was allocated for this: kernel_span_step in serenum_platform.lbc.
+*/
+#vulgā plexus User_Fs_Request {
+   #lāminae {
+      { n64 mount_device_id; n64 mount_start_lba; n64 mount_partition_blocks; n64 mount_fs_kind; n8 mount_letter; }
+      { n8 unmount_letter; }
+      { n64 statfs_memory; n8 statfs_letter; }
+      { n64 resolve_path; n64 resolve_memory; n32 resolve_path_len; }
+      { n64 read_token; n64 read_memory; n64 read_file_block_index; n32 read_block_count; n8 read_letter; }
+      { n64 write_token; n64 write_memory; n64 write_file_block_index; n32 write_block_count; n8 write_letter; }
+      { n64 draft_token; n64 draft_memory; n8 draft_letter; }
+      { n64 insert_token; n64 insert_file_block_index; n32 insert_block_count; n8 insert_letter; }
+      { n64 remove_token; n64 remove_file_block_index; n32 remove_block_count; n8 remove_letter; }
+      { n64 set_length_token; n64 set_length_size_bytes; n8 set_length_letter; }
+      { n64 publish_token; n8 publish_letter; }
+      { n64 abandon_token; n8 abandon_letter; }
+      { n64 list_path; n64 list_files; n64 list_dirs; n64 list_files_total; n64 list_dirs_total;
+        n64 list_files_start; n64 list_dirs_start; n32 list_path_len; n32 list_files_capacity; n32 list_dirs_capacity; }
+      { n64 delete_path; n32 delete_path_len; }
+      { n64 mkdir_path; n32 mkdir_path_len; }
+      { n64 mkfile_path; n64 mkfile_memory; n32 mkfile_path_len; }
+      { n64 rename_path; n64 rename_name; n32 rename_path_len; n32 rename_name_len; }
+   }
+}
+#vulgā prius FS_PATH_MAX = 1024;  // after the "x:"; the kernel's inline slot is this wide
+/*  Deliberate FAT repair: bit 31 of delete_path_len unlinks ONLY the named
+    directory entry and its long-name slots. It never enters a folder or frees
+    clusters, even if they look valid; allocated clusters may be leaked. The
+    usual file/folder mutation permissions still apply. User filesystem mounts
+    refuse this flag. Older kernels refuse the impossible length, never falling
+    back to a recursive delete. Ordinary DELETE (bit clear) is unchanged.
+*/
+#vulgā prius FS_DELETE_ENTRY_ONLY = 0x8000_0000;
+/*  INDEPENDENT READ. Bit 31 of the raw resolve_path_len / list_path_len, and of no
+    other field: the submitter states that it has already joined every earlier
+    request this lookup or listing depends on, so the filesystem may answer it
+    without holding it behind unrelated work queued before it. The length is the
+    low 31 bits, bounded as before. Mount changes still order it. Set it only
+    when syscall_fs_relaxed_read_supported() answers FS_RELAXED_READ_PROBE: a
+    kernel that does not takes the bit as part of an impossible length.
+*/
+#vulgā prius FS_PATH_RELAXED_READ = 0x8000_0000;
+#vulgā prius FS_RELAXED_READ_PROBE = 0x46524431;   // "FRD1"
+#vulgā prius FS_LFN_MAX  = 104;
+#vulgā prius FS_LIST_MAX = 1024;  // entries one list may ask for, per kind
+// What statfs answers; layout owned by file_systems.lbc - change both.
+#vulgā plexus Fs_Statfs_Answer {
+   n64 total_clusters;
+   n64 free_clusters;
+   n64 cluster_bytes;
+   n64 block_bytes;
+   n64 capabilities; // bit 0: virtual provider's foreign-writer CAS is best effort
+   // Above it, draft occupancy: slots in use (bits 8-15) of how many the volume has
+   // (16-23; 0 from a kernel that does not report it), and the kernel's release
+   // snapshots in use (24-31) of how many exist (32-39).
+}
+// One entry of a listing, 128 bytes; layout owned by file_systems.lbc. A
+// file's token is what resolve would have minted for it; a directory's is 0.
+#vulgā plexus Fs_List_Entry {
+   n64 token;
+   n64 size_bytes;
+   n64 name_len;
+   [FS_LFN_MAX]n8 name; // clear text
+}
+// What resolve, mkfile and draft write into their landing zone.
+#vulgā plexus Fs_Resolve_Answer {
+   n64 token;
+   n64 size_bytes;
+   n32 fs_block_bytes;
+   n32 max_read_blocks;
+   n32 write_gran_blocks;
+   n32 insert_gran_blocks;
+   n32 max_write_blocks;
+   n32 _pad;
+}
+
+// ---------------------------------------------------------------------------------------
+// THE SYSCALL ABI. x1/ra carries the syscall number; x4/tp carries the environment call
+// where that is appropriate. Arguments and the answer ride in x8 onward, which is where a
+// Brevis call already puts them, so every stub below is a number and an ecall.
+// Moved here verbatim from the boot shell, which used to own them; the layouts marked
+// "shared with programs.lbc" are still shared with it and still have to change together.
+
+// x4/tp indicates the environment call where that is appropriate
+
+#vulgā ēnumerātiō ExitCode ex n64 {
+   Success = 0;
+   Error = 1;
+   Crashed = 2;
+}
+
+/*  END THE PROGRAM, from whichever thread asks. x9 is how much dies and it is zeroed HERE
+    rather than left alone: syscall 0 used to take one argument, so every caller that ever
+    existed has whatever it happened to be carrying in x9, and the thread-only variant below
+    is spelt as x9 = 1. Zeroing costs an instruction on a path that never returns and makes
+    the old spelling mean what it always meant.
+*/
+#vulgā prōcēdūra compīlāta syscall_terminate_the_program(ExitCode code;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_EXIT
+   mv x9 x0
+   ecall
+***
+
+// The same call, ending only the calling thread. The process runs on with whatever threads
+// are left; the last one out of them takes the program with it.
+#vulgā prōcēdūra compīlāta syscall_terminate_the_thread(ExitCode code;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_EXIT
+   li x9 1
+   ecall
+***
+
+#vulgā prōcēdūra compīlāta syscall_push_bytes_to_stdout([]n8 clear_text_bytes; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_STDOUT_WRITE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_pull_bytes_from_stdin([]n8 clear_text_bytes; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_STDIN_READ
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  One hardware-random n64, and a separate success flag: zero is a valid
+    random number. No arguments. Syscall 61 returns the value in x8 and 0/1
+    success in x9. Failure returns (0, 0), never a substitute PRNG value.
+
+    Blocks this caller on the kernel TRNG queue; other threads can run.
+    The per-hart service tasks serialize access to the hardware and hand out
+    SHA-512-conditioned 256-bit blocks (the raw D1 TRNG is heavily biased),
+    returning each word once and wiping it as it is consumed.
+*/
+#vulgā prōcēdūra compīlāta syscall_get_trng_next_n64(-> n64; n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_TRNG_NEXT
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Same syscall 22; a1 = SERENUM_ALLOC_LOW_TAG asks for memory below 4 GiB
+// (devices read only that). Older kernels never read a1 and allocate as before.
+#vulgā prius SERENUM_ALLOC_LOW_TAG = 0x4C4F_5700_0000_0001;
+#vulgā prōcēdūra compīlāta syscall_allocate_new_rc_pages_low(n64 page_count; n64 tag; -> n64;) // zero is fail
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_RC_ALLOCATE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_allocate_new_rc_pages(n64 page_count; -> n64;) // zero is reserved for fail
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_RC_ALLOCATE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_release_rc_pages(n64 user_rc_pages_handle;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_RC_RELEASE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_map_rc_pages(n64 user_rc_pages_handle; @n8 virtual_address; -> n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_RC_MAP
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_rc_pages_make_executable(n64 handle; @n8 base; n64 pages; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_RC_MAKE_EXECUTABLE
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  One-way W^X transition for an exclusively owned, mapped RW/NX code prefix.
+    Live threads are allowed: the kernel bounds its wait for their user harts
+    to quiesce at the syscall gate and refuses on timeout. It flushes the written
+    bytes, changes only the requested whole grains to RO/RX, and invalidates
+    instruction state per hart.
+*/
+#vulgā prōcēdūra serenum_make_owned_code_executable(n64 handle; @n8 base;
+   n64 code_bytes; -> n64;)
+{
+   sī code_bytes == 0 || (code_bytes & (SERENUM_PAGE_BYTES - 1))
+   || ((n64)base & (SERENUM_PAGE_BYTES - 1)) { #refer 0; }
+   #refer syscall_rc_pages_make_executable(handle, base, code_bytes / SERENUM_PAGE_BYTES,);
+}
+
+#vulgā prōcēdūra compīlāta syscall_unmap_rc_pages(@n8 virtual_address; -> n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_RC_UNMAP
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_get_mapped_rc_pages(@n8 virtual_address; -> n64;) // returns handle or zero
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_RC_HANDLE_AT
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  ---------------------------- THE UHI ----------------------------
+
+    WHAT A PROGRAM DECLARES TO GET THE SCREEN. One misc bucket and up to 15
+    display blocks, as rc_pages handles in one array: [0] is the misc bucket,
+    [1 + i] the i-th display controller's block. A zero slot is "not declared";
+    declaring zero everywhere gives the whole thing back.
+
+    THE CONTRACT, and it is the kernel's, spelled here because a program cannot
+    see the kernel's copy:
+      - ZERO THE PAGES BEFORE DECLARING THEM. The kernel never scrubs client
+        memory, and both ring index words start at zero by that promise alone.
+      - HOLD THE HANDLE for as long as the declaration stands. Releasing pages
+        that are still declared is releasing pages a display controller may be
+        scanning out of.
+      - The misc bucket must be at least UHI_MISC_BYTES; a smaller one is
+        adopted-but-dead and nothing is published into it.
+
+    exposed_lengths COMES BACK FILLED: slot i is the exposed/mappable byte
+    length behind handle i, or zero. The kernel never returns physical bases.
+    Display framebuffer publication uses offsets within the declared run;
+    copy commands use registered buffer tokens plus checked byte offsets.
+*/
+#vulgā prius UHI_DECLARATION_SLOTS = 16;
+#vulgā prōcēdūra compīlāta syscall_bind_uhi(@[16]n64 user_rc_pages_handles; @[16]n64 exposed_lengths; -> n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   // Brevis frames grow upward. Negative offsets would corrupt the caller.
+   c.sdsp a0 16(sp)
+
+   li a0 0 // x10: declare/release suboperation
+   li ra SERENUM_SYS_BIND_UHI_AND_BUFFER_REGISTRATION
+   ecall
+   c.ldsp a0 16(sp)
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  ---------------------- UHI FOCUS AND INJECTION ----------------------
+
+    THE SCREEN AS A TREE RATHER THAN A FIRST-COME SLOT. A program that holds
+    UHI can start a child that also holds it (Launch_Description.uhi), hand it
+    the screen, and take it back; a child that exits gives the screen to its
+    parent rather than dropping it. ctrl+alt+delete snaps it to process 0
+    unconditionally, in the kernel's own pump, and no program can intercept or
+    synthesize that - the chord reads the REAL key bitmap, never an injected
+    one.
+
+    One synthetic input event into the ring of the slot `pid` holds; -1 is
+    "my own". THE PID FORM IS THE POINT: a parent drives a UHI child from
+    outside, which is the only way a compositor can be tested without a human
+    at the keyboard. The kernel refuses anything that is not the caller's own
+    slot or a descendant's, so this cannot be used to type into a stranger.
+
+    The event is four words - {kind, a, b, c} - and two kinds exist:
+       0  a key:      a = evdev code, b = 1 down / 0 up
+       1  the mouse:  a = dx, b = dy, c = wheel | (pan << 32), both s32
+    Answers 1 when the event was queued. A 0 is a refusal or a full ring; the
+    ring arms its own resync, so a dropped event costs a snapshot, not state.
+*/
+#vulgā plexus Uhi_Injected_Event { n64 kind; n64 a; n64 b; n64 c; }
+#vulgā prius UHI_INJECT_SELF = 0xFFFF_FFFF_FFFF_FFFF;
+#vulgā prius UHI_INJECT_KEY  = 0;
+#vulgā prius UHI_INJECT_AXES = 1;
+
+#vulgā prōcēdūra compīlāta syscall_uhi_inject(n64 pid; @Uhi_Injected_Event event; -> n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_UHI_INJECT
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Only the current holder may give to a live process reachable by the
+    same predicate as kill (all_access, ancestor, or explicit process grant).
+    Target must have UHI permission and a declared slot. Failure moves nothing.
+*/
+#vulgā ēnumerātiō Uhi_Focus_Give_Status ex n64 {
+   Ok = 0;
+   Not_Focused = 1;
+   Unreachable = 2;
+   No_Uhi_Slot = 3;
+   Not_Live = 4;
+}
+#vulgā ēnumerātiō Uhi_Focus_Take_Status ex n64 {
+   Ok = 0;
+   No_Uhi_Slot = 1;
+   Holder_Not_Descendant = 2;
+}
+#vulgā prōcēdūra compīlāta syscall_uhi_focus_give(n64 pid; -> Uhi_Focus_Give_Status;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_UHI_FOCUS_GIVE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Reclaim the screen from a descendant. Refused when focus is held by
+// anything that is not below this process, so it ends a delegation and is
+// never a way to take the screen from a peer.
+#vulgā prōcēdūra compīlāta syscall_uhi_focus_take(-> Uhi_Focus_Take_Status;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_UHI_FOCUS_TAKE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  MAKE THESE BYTES VISIBLE TO AN ENGINE THAT DOES NOT SNOOP. The one call a
+    UHI client owes before it names a range in a blit command or hands a
+    framebuffer to a display controller - and after it writes pixels with the
+    CPU into a buffer an engine also writes.
+
+    It is a syscall and not an instruction because the depth differs per board
+    and neither board's answer is available in user mode: the VF2L drives a
+    range of Flush64 registers in the L2 controller (MMIO, physical addresses),
+    the D1 a writeback out of L1. The kernel translates the region and calls its
+    own cache_maintain, which is the same procedure its drivers use.
+
+    A RECTANGLE, NOT A RANGE, and that is the point of the shape. What a client
+    dirties is rows of a framebuffer, and a flat (address, length) can only name
+    those rows by naming everything BETWEEN them too: a 44 px cursor (176 bytes)
+    on a 1080p screen is 176 useful bytes out of every 7680-byte row, so its
+    bounding range was 40x the maintenance it needed, every frame, in a call
+    that walks cache lines. row_bytes x row_count says the rectangle.
+
+    A flat buffer is still a flat call: row_count = 1, or any row_count with
+    row_stride == row_bytes, which the kernel coalesces back into one walk.
+
+    THE MODE IS A REQUEST, NOT A GUARANTEE - read this before relying on one:
+
+      CACHE_FLUSH       write back and invalidate. What a framebuffer, a blit
+                        source and a DMA buffer all want, and the only mode
+                        that means the same thing on both boards. Also what an
+                        unrecognised mode does.
+      CACHE_CLEAN       write back, keep the lines. On the VF2L this ALSO
+                        invalidates: the L2's Flush64 port does both in one
+                        write and has no half. Costs a refill, never wrong.
+      CACHE_INVALIDATE  discard without writing back. Real on the D1
+                        (th.dcache.iva); on the VF2L it WRITES THE DIRTY LINES
+                        BACK, which can put stale CPU stores on top of data a
+                        device just wrote. Do not use it as "throw this buffer
+                        away cheaply" in code that must run on both boards.
+
+    The three constants are duplicated in bootloader/allwinner_d1/nuggets.lbc
+    and bootloader/vf2l/nuggets.lbc, because a program is a separate build with
+    no particle in common with the kernel. Change all three together.
+
+    NOT CHEAP, BUT NOW YIELDED. A 1080p frame is 8.3 MB, ~130k cache lines,
+    roughly 1.7 ms - a slice and a half of kernel time, which the kernel breaks
+    up on a time budget rather than running to the end. Ask for the bytes that
+    were actually written, never for the whole buffer out of caution: the rows
+    are what this call exists to let you say.
+*/
+#vulgā prius CACHE_FLUSH      = 0;   // write back AND invalidate
+#vulgā prius CACHE_CLEAN      = 1;   // write back, leave the lines valid
+#vulgā prius CACHE_INVALIDATE = 2;   // discard, do not write back
+
+#vulgā prōcēdūra compīlāta syscall_cache_maintain(n64 mode; @n8 start;
+   n64 row_bytes; n64 row_stride; n64 row_count; -> n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_CACHE_MAINTAIN
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// The flat case, named: one row of byte_count bytes, written back and
+// invalidated. Every caller that owns a packed buffer rather than a rectangle.
+#vulgā prōcēdūra syscall_flush_memory(@n8 virtual_address; n64 byte_count; -> n1;)
+{ #refer syscall_cache_maintain(CACHE_FLUSH, virtual_address, byte_count, byte_count, 1,); }
+
+/*  ---- the misc bucket, as the kernel carves it ----
+
+    A SECOND COPY of physical_devices.lbc's UHI_* constants and header type, and
+    it has to be: a program is a separate build with no particle in common with
+    the kernel. Only the MAGIC and the byte count are used as constants below -
+    everything else a client reads out of the published header, which is the
+    contract that lets the kernel move the layout without moving its clients.
+*/
+#vulgā prius UHI_MISC_MAGIC   = 0x5548_494D_4953_4331; // "UHIMISC1"
+#vulgā prius UHI_MISC_BYTES   = 0x60080 + 4096 * 64;   // header, rings, audio, blit queue
+// A bucket at least this large gets the kernel's LARGE audio pool: the same
+// 32 + 16 rings, 8192 frames each (170 ms at 48 kHz) instead of 2048, placed
+// above UHI_MISC_BYTES. The header still publishes the layout either way.
+#vulgā prius UHI_MISC_LARGE_BYTES = UHI_MISC_BYTES + (32 + 16) * (64 + 8192 * 2);
+#vulgā prius PRESENT_SLOT_SIZE = 128;
+
+/*  The keyboard lamp semantics, which ARE constants rather than published
+    offsets: they are the HID LED page's usages 1..5 shifted down by one, and
+    a device that grows a sixth lamp gets a sixth usage, not a new table.
+*/
+#vulgā prius UHI_LED_NUM     = 1;
+#vulgā prius UHI_LED_CAPS    = 2;
+#vulgā prius UHI_LED_SCROLL  = 4;
+#vulgā prius UHI_LED_COMPOSE = 8;
+#vulgā prius UHI_LED_KANA    = 16;
+
+#vulgā plexus Uhi_Misc_Header
+{
+   n64 publication;      // UHI_MISC_MAGIC once everything below is live
+   n64 in_head_offset;   // kernel-owned producer cursor (n64)
+   n64 in_tail_offset;   // client-owned consumer cursor (n64)
+   n64 in_ring_offset;
+   n64 in_ring_slots;
+   n64 in_slot_bytes;
+   n64 rumble_offset;
+   n64 rumble_slots;
+   n64 audio_offset;     // blocks [0, out) are outputs, [out, out+in) inputs
+   n64 audio_out_count;
+   n64 audio_in_count;
+   n64 audio_ring_frames;
+   n64 audio_block_bytes;
+   n64 blit_push_offset; // client-owned n32 producer index, own cacheline
+   n64 blit_done_offset; // kernel-owned n32 completion index, own cacheline
+   n64 blit_ring_offset;
+   n64 blit_ring_slots;
+   n64 blit_slot_bytes;
+   /*  KEYBOARD LAMPS, appended. A client built before these existed reads the
+       same offsets for everything above; one built after must still check
+       that keyboard_led_slots is nonzero before writing, because a kernel
+       that predates the table publishes zero there.
+
+       Each word in either table is one device: bits 0-15 the physical device
+       id (0 = unused), bits 16-23 the semantic mask, bits 24-31 reserved
+       zero. Writing identity and state as one word is what stops an id and
+       its lamps from tearing apart under the kernel's read. The request
+       table is level-triggered, and only the FOCUSED client's is obeyed.
+   */
+   n64 keyboard_led_offset;       // client-owned n32 request words
+   n64 keyboard_led_slots;
+   n64 keyboard_led_caps_offset;  // kernel-owned n32 capability words
+   n64 keyboard_led_caps_slots;
+   /*  FOCUS, appended at 0xB0. Kernel-owned and republished every UHI pump
+       pass from the kernel's LOGICAL focus index: UHI_FOCUS_FOCUSED while
+       this client holds focus ownership, UHI_FOCUS_UNFOCUSED while another
+       client does. It is ownership, not latched scanout: the display driver
+       adopts the new owner's block a flip later. A kernel that predates the
+       field leaves the zeroed bucket's 0, UHI_FOCUS_UNKNOWN: no focus
+       knowledge at all. Some such kernels service every client's blits,
+       others (VF2L) already serve only the focused client's, so an UNKNOWN
+       client must not assume either - it may draw against a display that
+       acknowledges it, but must not busy-retry when its blits stall. Do not
+       infer focus from the display block's display_id: it keeps its last
+       value after a loss.
+   */
+   n64 focus_state;
+
+}
+#vulgā prius UHI_FOCUS_UNKNOWN   = 0;
+#vulgā prius UHI_FOCUS_UNFOCUSED = 1;
+#vulgā prius UHI_FOCUS_FOCUSED   = 2;
+
+/*  ---- the input ring's wire format ----
+
+    physical_devices.lbc's Present_Slot, which is itself a reduced clone of
+    fulcra/unix_future_gui.lbc's. The alignment rules are load-bearing and
+    inherited verbatim: no n64 member inside the discrete arm (modes_w is
+    [2]n32 so `bits` stays at byte 48), and _button_gap keeps the bitmap off
+    byte 44.
+*/
+#vulgā prius INPUT_NONE       = 0;
+#vulgā prius INPUT_DISCRETE   = 1;
+#vulgā prius INPUT_CONTINUOUS = 2;
+#vulgā prius D_BUTTON         = 0;
+#vulgā prius CONT_AXES        = 0;
+#vulgā prius CONT_FINGERS     = 1;
+#vulgā prius AXIS_MOUSE_X     = 0;
+#vulgā prius AXIS_MOUSE_Y     = 1;
+#vulgā prius AXIS_SCROLL_V    = 2;
+#vulgā prius AXIS_SCROLL_H    = 3;
+#vulgā prius AXIS_GP_LX       = 6;
+#vulgā prius AXIS_GP_LY       = 7;
+#vulgā prius AXIS_GP_RX       = 8;
+#vulgā prius AXIS_GP_RY       = 9;
+#vulgā prius AXIS_GP_LT       = 10;
+#vulgā prius AXIS_GP_RT       = 11;
+
+#vulgā plexus Axis_Diff { n32 axis; s32 delta; }
+
+#vulgā plexus Present_Slot
+{
+   n32 kind;                   // 0    INPUT_DISCRETE / INPUT_CONTINUOUS
+   n32 size;                   // 4    self-describing slot size
+   n32 device;                 // 8    the registry device id
+   n32 window;                 // 12   no windows kernel-side; always 0
+   n64 t_hi;                   // 16   an event serial: strictly increasing, it
+   n64 t_lo;                   // 24   alone totally orders events
+   #lāminae
+   {
+      {   // INPUT_DISCRETE / D_BUTTON - the absolute unified 512-bit bitmap
+         n32 dsub;             // 32
+         [2]n32 modes_w;       // 36
+         n32 _button_gap;      // 44   keeps `bits` at 48
+         [64]n8 bits;          // 48 .. 112
+      }
+      {   // INPUT_CONTINUOUS - a CONT_AXES bundle of deltas
+         n32 cont;             // 32
+         n32 count;            // 36
+         [11]Axis_Diff axes;   // 40 .. 128
+      }
+      {   // INPUT_CONTINUOUS / CONT_FINGERS - a touchpad's absolute contacts
+         n32 fsub;             // 32
+         n32 fpad;             // 36   count:4 | cap:4 | pad_width:12 | pad_height:12
+         [8]n64 fingers;       // 40 .. 104  x:18 | y:18 | id:4 | width:12 | height:12
+      }
+   }
+}
+
+/*  Who produced a slot (focus-owner R023). s.device is the registry id of the
+    real device (1..0xFFFF); 0 is a kernel-made event (a resync); the
+    UHI_DEVICE_INJECTED bit marks an injected key or axis (the kernel stamps
+    UHI_DEVICE_INJECTED | the injecting slot) (the shell key/mouse verbs, ra=44 injection). Only
+    a real device is TRUSTED for a gesture that needs a person at the
+    keyboard (clipboard, dictation, start menu, Help's F1). Ask
+    uhi_device_physical, never "device != 0": that read an injected key as a
+    real one once injection stopped stamping 0.
+*/
+#vulgā prius UHI_DEVICE_INJECTED = 0x8000_0000;
+#vulgā prōcēdūra uhi_device_physical(n64 device; -> n64;)
+{
+   #refer device != 0 && (device & UHI_DEVICE_INJECTED) == 0;
+}
+
+/*  WHAT A SNAPSHOT CARRIES (the injected-snapshot contract; K-UHI-FILL-DROPS-INJECTED,
+    resolved as specification, not changed in the kernel): physical and resync
+    snapshots carry REAL bits only. A D_BUTTON stamped with a real device id, or
+    with 0 (a resync), holds the kernel's merged physical bitmap, never a slot's
+    injected keys. Only an injected snapshot
+    (UHI_DEVICE_INJECTED | slot) carries the union of the physical bits and that
+    slot's injected keys. So a slot's held injected key reads as RELEASED at the
+    next physical event, and as pressed again only at the injector's next
+    snapshot: injected keys are tap-oriented, and a consumer that needs one held
+    across real input must keep the injector's bits itself.
+    Why not the union everywhere: the stamp is the only provenance a slot has,
+    and every trust decision reads it. A physical-stamped snapshot carrying
+    injected bits would (1) latch an injected Win as the physical Win, so the
+    Caps/Win swap turns it into Caps Lock - the INJECTED-WIN-CAPS-STUCK bug
+    (3c428f4f) again; (2) put an injected C/V into the clipboard's TRUSTED
+    baseline (desk_cp_cv_down) - the R023 fail-closed latch still refuses the
+    trusted edge, but the next real press of that key is swallowed; (3) hand the
+    same physical stamp to the dictation, Help F1 and start-input trust tests;
+    (4) feed the P4 terminal tag, which reads the stamp, injected keys as typed.
+    A client with no bucket (uhi_ring_slot, base 0) receives no snapshot and
+    arms no debt; declaring its bucket re-arms the resync, which carries the
+    real bits at that moment.
+    Pinned by window_manager_swm/tests/uhi_injected_snapshot_contract_regression.py
+    (kernel fills + the WM's swap and clipboard blocks) and the kernel's
+    uhi_unplug_held_bits_regression T6.
+*/
+
+/*  ---- the blit queue's wire format ----
+
+    4096 commands, 64 bytes each. Tokens are opaque n64 values returned by
+    syscall_uhi_blit_register, never addresses. Register pins an owned run;
+    repeated registration of the same run returns the same token. Unregister
+    returns 1 (removed), 2 (busy: retry after done), or 0 (invalid). Register
+    returns 0 on failure. Tokens are local to a declaration and expire on
+    release/rebind. No raw-address fallback exists.
+
+    Publish with a release fence then the push index. A barrier has src_token
+    UHI_BLIT_BARRIER, all other fields zero; all-zero is a no-op. Keep commands
+    unchanged until done. The kernel snapshots once, checks both rectangular
+    spans against exposed lengths and pins them through hardware completion.
+    Invalid commands retire without copying. flags must be zero. Source stride
+    zero repeats one row (fills); all spans must fit without integer wrapping.
+    Offsets, strides and row_bytes must be 4-byte aligned; rows <= 8192,
+    row_bytes < 32 MiB, and row_bytes * rows <= 64 MiB. Oversized commands
+    retire without copying. Each kernel acquire also caps total copy work at
+    64 MiB; a fitting command beyond the remaining budget waits for the next
+    acquire, in queue order. This bounds repeated stride-zero work as well.
+*/
+#vulgā ēnumerātiō Uhi_Blit_Token ex n64 { Invalid = 0; }
+#vulgā plexus Uhi_Blit_Command {
+   n64 src_token; n64 dst_token;
+   n64 src_offset; n64 dst_offset;
+   n64 src_stride; n64 dst_stride;
+   n32 row_bytes; n32 rows;
+   n64 flags;
+}
+#vulgā prius UHI_BLIT_SLOT_BYTES = 64;
+#vulgā prius UHI_BLIT_SLOTS      = 4096;
+#vulgā prius UHI_BLIT_REGISTRATIONS = 64;
+#vulgā prius UHI_BLIT_BARRIER    = 1;
+#vulgā prius UHI_BLIT_UNREGISTERED = 1;
+#vulgā prius UHI_BLIT_BUSY       = 2;
+
+#vulgā prōcēdūra compīlāta syscall_uhi_blit_register(n64 own_handle; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   c.sdsp a0 24(sp)
+   li s1 0
+   li a0 1
+   li ra SERENUM_SYS_BIND_UHI_AND_BUFFER_REGISTRATION
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp a0 24(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+#vulgā prōcēdūra compīlāta syscall_uhi_blit_unregister(n64 token; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   c.sdsp a0 24(sp)
+   li s1 0
+   li a0 2
+   li ra SERENUM_SYS_BIND_UHI_AND_BUFFER_REGISTRATION
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp a0 24(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/* Replace display zero without disturbing input or registered blit surfaces.
+   Zero and flush the new control prefix first. A success owns a declaration
+   reference; old scanout keeps a separate pin until hardware has stopped. */
+#vulgā prōcēdūra compīlāta syscall_uhi_replace_display(n64 own_handle; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   c.sdsp a0 24(sp)
+   li s1 0
+   li a0 3
+   li ra SERENUM_SYS_BIND_UHI_AND_BUFFER_REGISTRATION
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp a0 24(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  ---- the display control block ----
+
+    What a display block IS, and a third copy of a contract - vf2l/hdmi.lbc and
+    allwinner_d1/hdmi_and_uhi_blit.lbc declare it identically, which is what
+    makes one userspace copy legitimate. The pages a client declares as display
+    i ARE this structure, followed by the framebuffers it names by offset.
+
+    The handshake in both directions:
+      display_id      zero in both words = no panel. Watch it: a change means
+                      the panel went away or a different one arrived, and every
+                      mode index a client is holding is stale.
+      display_modes   mode_count + 1 entries, published by the driver, sorted
+                      biggest drawn area first from index 1 (0 is the blank).
+      queue_next      the client writes {offset, pitch, mode} as ONE word; the
+                      driver moves it into `current` only after the vblank that
+                      latched it, so "current == what I queued" is the whole
+                      frame-pacing handshake.
+      atomic_audio_state  {advance << 16 | cursor}, in 48 kHz frames. The client
+                      writes the window [cursor + advance, cursor + 2*advance)
+                      and never the danger zone [cursor, cursor + advance) that
+                      the driver is about to read. A zero advance means nobody
+                      is serving audio yet.
+*/
+#vulgā prius AUDIO_RING_FRAMES  = 16384;
+#vulgā prius HDMI_STRIDE_ALIGN  = 32;
+
+#vulgā plexus Display_Mode {
+   n16 display_width;
+   n16 display_height;
+   n16 cable_width;
+   n16 cable_height;
+   n32 frame_time_fs_shifted_16_bits;
+}
+
+#vulgā plexus Display_Publish_Bundle {
+   #lāminae {
+      n64 atomic_state;
+      {
+         n32 framebuffer_data_byte_offset;
+         n16 framebuffer_pitch_bytes;
+         n16 mode;
+      }
+   }
+}
+
+#vulgā plexus Display_Control_Block {
+   n64 last_vsync_mtime;
+   Display_Publish_Bundle current;
+   Display_Publish_Bundle queue_next;
+   #lāminae {
+      n32 atomic_audio_state;
+      {
+         n16 audio_cursor_position;
+         n16 audio_cursor_advance;
+      }
+   }
+   [AUDIO_RING_FRAMES]s16 audio_ring_l;
+   [AUDIO_RING_FRAMES]s16 audio_ring_r;
+   [2]n64 display_id;
+   n16 mode_count;
+   n16 physical_device_id;
+   [0]Display_Mode display_modes;
+}
+
+/*  ---------------------------- THE FLEET ----------------------------
+    An actor is HART_COUNT + 1 execution contexts: this one, the L2, plus one
+    L1 lane pinned to each hart. The kernel creates the lanes with the thread
+    and holds nothing but their register files - every byte of memory they use
+    is allocated here and handed over by address, which is why arming a lane is
+    a call with a pc, an sp and a gp in it and nothing else.
+*/
+
+// (lane, pc, sp, gp) -> 1 if the lane took it. Only outside an episode: a lane's
+// register file is live while it is wide.
+#vulgā prōcēdūra compīlāta syscall_spmd_lane_set(n64 lane; n64 pc; n64 sp; n64 gp; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SPMD_LANE_SET
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Open an episode on every lane and return when the last one has parked out of it.
+#vulgā prōcēdūra compīlāta syscall_spmd_go_wide(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SPMD_GO_WIDE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// This lane is out of the episode. Returns when the NEXT one opens, at the
+// instruction after this call - a lane's register file is never rewound.
+#vulgā prōcēdūra compīlāta syscall_spmd_lane_park()
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SPMD_LANE_PARK
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// The fleet's park policy, told to the kernel because the kernel is what parks:
+// on, an L1 with nothing to run holds its hart and spins for the rest of its
+// slice instead of yielding.
+#vulgā prōcēdūra compīlāta syscall_spmd_set_spin_mode(n64 on;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SPMD_SET_SPIN_MODE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// How wide this machine is. Asked rather than compiled in: the initium is a
+// separate build and shares no constant with the kernel.
+#vulgā prōcēdūra compīlāta syscall_spmd_lane_count(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SPMD_LANE_COUNT
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// The generation-tagged process handle. Slot zero is PID 0; callers must
+// mask off the generation when testing whether they own boot-only services.
+#vulgā prōcēdūra compīlāta syscall_self_pid(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_SELF_PID
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Exported because syscall_query_devices below is, and a #vulgā signature
+// cannot name a type the importer cannot see.
+/*  The bits are DEVICE kinds, in the order physical_devices.lbc declares them
+    - PHYS_KIND_USB is 1 and so is the first bit here. Change both together.
+*/
+#vulgā ēnumerātiō bitōrum DeviceQueryFilter ex n64 {
+   USB;
+   BLOCK_DEVICE;
+   DISPLAY;
+   KERNEL_SPECIAL; // the misc bucket's tenants: power state now, batteries later
+   RADIO;          // the combined WiFi + Bluetooth radio: one device, both halves
+   BT_PEER;        // one per paired Bluetooth peer, addressable on its own
+   ETHERNET;       // a wired MAC
+   /*  NOT A KIND - a restriction on the kinds above, and it must stay LAST so
+       it cannot collide with one. BLOCK_DEVICE | BOOT_DRIVE answers the single
+       drive this machine came up from, or nothing if it has gone away.
+
+       Every block device is the same kind, so which of them the system booted
+       from is a question the kind bits cannot ask; the shell used to answer it
+       by walking the enumeration and taking the first device with a FAT32
+       partition on it, which is how the board's own NOR flash came to be
+       inspected and reported on every single boot.
+
+       A NEW KIND GOES ABOVE THIS LINE. The kernel duplicates this bit as
+       PHYS_QUERY_BOOT_DRIVE in bootloader/physical_devices.lbc and asserts it
+       sits clear of every kind's bit.
+   */
+   BOOT_DRIVE;
+}
+
+/*  Kernel-managed (KM) ownership is a property of a device, whatever its bus.
+    Currently implemented for USB storage devices on VF2L; every other device
+    or platform is refused (status 1).
+    Probe through existing syscall 11 before using 42. Older ABI binaries are incompatible; RTR1,
+    not DKM1; x9 is compared by the kernel and never dereferenced.
+   The zero-argument probes must save x9/s1: it is outside their one-result
+   call window, so a live caller value may remain there across the call.
+*/
+#vulgā prōcēdūra compīlāta syscall_device_kernel_managed_supported(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   li x8 0
+   li x9 0x444B4D31
+   li ra SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Device kernel-managed query/transition on an already granted device id.
+    State 0 clears KM, 1 sets it, 2 queries and ignores expected_word.
+    Status 0 commits KM only, not block readiness. 1 denied/absent, 2 malformed,
+    3 stale expected word, 4 bounded busy/refusal. Denied callers get word 0.
+    Call only when the probe above returns 0x444B4D31.
+*/
+#vulgā prōcēdūra compīlāta syscall_device_kernel_managed(n64 id; n64 expected_word; n64 state; -> n64; n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_DEVICE_KERNEL_MANAGED
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_query_devices(DeviceQueryFilter filter; []n16 user_buffer_for_device_handle; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_QUERY_DEVICES
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  SQ/CQ wire layout (unchanged): +0 n32 write, +4 n32 read, +8 n32 mask,
+    +12 reserved; slots at +16, SQ 32 bytes and CQ 8 bytes. 8-aligned base,
+    power-of-two capacity 1..1024; free-running n32 cursors, slot=index&mask.
+    User owns SQ write and CQ read; kernel shadows SQ read and CQ write.
+    Publish payload before release-store of write; acquire write before reading
+    slots, then release CQ read only after consuming those completion words.
+    Admission reserves capacity for unread CQ words AND in-flight replies.
+    A full CQ stalls the targeting SQ head, including immediate errors; drain
+    CQ while submitting or the submitter correctly blocks. CQ read may advance
+    only through published words; future/backward values grant no free space.
+    Registration rejects initial CQ write-read > capacity. Unregister/unmap
+    abandons replies; retaining request storage until completion is mandatory.
+    Exported because a public syscall signature needs public types.
+*/
+#vulgā plexus Request_Ring_To_Kernel {
+   n32 write_index;
+   n32 read_index;
+   n32 mask;
+   n32 _pad;
+   [0]Request_Ring_To_Kernel_Element ring;
+}
+#vulgā plexus Request_Ring_To_Kernel_Element {
+   n32 sub_protocol;
+   n32 operation;
+   @n8 request_ptr;
+   n64 return_tag;
+   @Completion_Ring_From_Kernel completion_ring;
+}
+#vulgā plexus Completion_Ring_From_Kernel {
+   n32 write_index;
+   n32 read_index;
+   n32 mask;
+   n32 _pad;
+   [0]n64 ring;
+}
+
+// Same rings and verdict as register; submit/reap without waiting for a CQE.
+// KICK WITH (0, 0). Naming rings is a registration request: for rings already
+// registered it answers 0 and kicks that SQ alone, but the kernels from
+// 6e91c97be up to that repair did nothing at all on the refusal.
+#vulgā prōcēdūra compīlāta syscall_queue_poll(@Request_Ring_To_Kernel sq_vaddr; @Completion_Ring_From_Kernel cq_vaddr; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_QUEUE_POLL
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_queue_register(@Request_Ring_To_Kernel sq_vaddr; @Completion_Ring_From_Kernel cq_vaddr; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_QUEUE_REGISTER_KICK_WAIT
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_queue_unregister(@Request_Ring_To_Kernel sq_vaddr; @Completion_Ring_From_Kernel cq_vaddr;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_QUEUE_UNREGISTER
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  ------------------------------- processes -------------------------------
+    Layouts shared with the kernel's programs.lbc - change both. Every slice is this
+    program's own memory; the kernel walks each one.
+*/
+// actor: packed address of the faulting actor for CHILD_FROZEN; 0 otherwise.
+#vulgā plexus Child_Status { n64 serial; n64 state; n64 value; n64 detail; n64 actor; }
+#vulgā prius CHILD_LAUNCHING = 0;
+#vulgā prius CHILD_RUNNING   = 1;
+#vulgā prius CHILD_EXITED    = 2;
+#vulgā prius CHILD_KILLED    = 3;
+#vulgā prius CHILD_LAUNCH_FAILED = 4;
+#vulgā prius CHILD_FROZEN    = 5;
+#vulgā plexus Launch_Description {
+   []n8 image_path;          // "x:/prog"; this program needs read access to it
+   []n8 args;                // the packed typed arguments: n8 type, n16 length, bytes
+   [][]n8 ro_paths;          // each an "x:/..." slice
+   [][]n8 mut_paths;
+   []n16 devices;            // registry ids
+   []n64 procs;              // pids the child may reach as if it were their parent
+   []n8 stdout_ring;         // n64 written (kernel) + n64 consumed (this program) + power-of-two bytes; .m = 0 for none
+   []n8 stdin_ring;          // n64 consumed (kernel) + n64 written (this program) + power-of-two bytes
+   @Child_Status status;     // stamped on every transition; 0 for none
+   n64 as_if_memory;         // 1 = file launch behaves as a memory launch (empty EXE)
+   /*  1 = this child may bind a UHI slot of its own. GRANTED ONLY BY A PARENT
+       THAT ALREADY HOLDS ONE: the kernel refuses the launch outright
+       otherwise, rather than handing back a child that cannot bind. Focus is
+       not required to launch one, and launching one does not hand over the
+       screen - that is syscall_uhi_focus_give.
+   */
+   n64 uhi;
+}
+#vulgā prius ARG_PATH    = 0;
+#vulgā prius ARG_MPATH   = 1;
+#vulgā prius ARG_DEVICE  = 2;
+#vulgā prius ARG_STRING  = 3;
+#vulgā prius ARG_PROCESS = 4;
+/* Environment calls park only the calling actor, not sibling lanes. Entries
+   are 32 bytes: pid, packed actor address, API number, nonzero stop serial.
+   Ring: [u64 write][u64 read][entries], capacity=floor((bytes-16)/32).
+   Only that receiving ring owner may use env_call_frame/env_release, quoting
+   the entry's serial. Registration changes never cancel already-published
+   calls: they remain blocked until answered or the caller is terminated.
+   Freeze is independent: debug_* requires proc_may_reach and a frozen actor;
+   debugger reads see pending calls, but writes cannot alter a pending call.
+   A ring owner can answer/release a frozen actor; it resumes only after thaw. */
+#vulgā plexus Env_Entry { n64 pid; n64 actor; n64 number; n64 stop_serial; }
+
+// The kernel's TrapFrame, 632 bytes: pc, x1..x31, the three counters, eleven
+// performance counters, f0..f31, satp. What env_call_frame/debug_frame copies.
+#vulgā plexus User_Trap_Frame { n64 pc; [31]n64 int_regs; n64 time; n64 cycle; n64 instret; [11]n64 perf; [32]n64 floats; n64 satp; }
+// Kernel-confirmed thread/fleet state. `stopped` means no context can re-enter user code.
+#vulgā plexus Serenum_Thread_Report {
+   n64 known; n64 running; n64 stopped; n64 exit_code; n64 faulted;
+   n64 cause; n64 pc; n64 tval; n64 tval2; n64 fault_actor;
+}
+
+#vulgā prōcēdūra compīlāta syscall_launch(@Launch_Description description; -> n64;) // the pid, or 0
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_PROCESS_LAUNCH
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Another thread of this process, starting in the register state at x8. The caller has
+    already allocated and mapped the stack that frame's sp points into - see thread_spawn,
+    which is the whole of the arrangement this call needs. Answers the tid, or 0.
+*/
+#vulgā prōcēdūra compīlāta syscall_spawn_thread(@User_Trap_Frame frame; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SPAWN_THREAD
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// 1 only while this process's full-id-matching bundle can still execute.
+#vulgā prōcēdūra compīlāta syscall_thread_running(n64 tid; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_THREAD_RUNNING
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Feature probe for FS_PATH_RELAXED_READ, through existing syscall 11: x9 is
+    compared by the kernel and never dereferenced. The feature is there only
+    when the answer is exactly FS_RELAXED_READ_PROBE; a kernel without it
+    answers its ordinary 0x52545231, which is not it. x9/s1 is saved: it is
+    outside this zero-argument, one-result call window.
+*/
+#vulgā prōcēdūra compīlāta syscall_fs_relaxed_read_supported(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   li x8 0
+   li x9 0x46524431
+   li ra SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_thread_cancel(n64 tid; n64 exit_code; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_THREAD_CANCEL
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_thread_query(n64 tid; @Serenum_Thread_Report report; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Feature probe: syscall_thread_query(0, 0,) must answer 0x52545231 before
+    calling thread_retired (12). Only 3 certifies that all kernel contexts of an owned tid are
+    retired. 0 is unknown; 1 LIVE and 2 RETIRING are diagnostic only. No timeout
+    or bundle-id mismatch certifies retirement. Ask only about spawned tids;
+    reuse evidence is not a capability. DMA, FS rings and holder pins need their
+    own quiescence. An unsupported kernel must retain or quarantine resources.
+*/
+#vulgā prōcēdūra compīlāta syscall_thread_retired(n64 tid; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_THREAD_RETIRED
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// One-way: untrusted code cannot turn confinement back off after the trampoline enables it.
+#vulgā prōcēdūra compīlāta syscall_thread_confine(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_THREAD_CONFINE
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Retired thread-name diagnostic compatibility call: answers denied.
+#vulgā prōcēdūra compīlāta syscall_thread_name_self(@n8 name; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_THREAD_NAME_SELF
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  The calling thread's own watchdog. on = 0 or femtoseconds = 0 turns it off;
+    otherwise, when the kernel next goes to run this thread more than
+    `femtoseconds` from now, the thread takes a watchdog exception (mcause 24, or
+    25 "on the OTHER mode" if it moved between L1 and the L2, either way, while
+    armed) through the ordinary fault path. Calling again re-arms it. Answers
+    1 armed, 0 off.
+*/
+#vulgā prōcēdūra compīlāta syscall_set_watchdog(n1 on; n64 femtoseconds; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_SET_WATCHDOG
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Name watch (55): path in x8/x9, flags in x10 (0 direct, 1 recursive).
+// A trailing slash selects a directory; otherwise exactly one file NAME.
+// Recursive files and unknown flags refuse (0). Read grant on that path required.
+// File records have empty names and follow replacement, not the renamed object.
+// Coalesced drive RESCAN hints may signal unattributable sibling activity only.
+// Inert until attach (56); remove (57). Shared-ring delivery only.
+#vulgā prōcēdūra compīlāta syscall_watch_add([]n8 path; n64 flags; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_WATCH_ADD
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+#vulgā prōcēdūra compīlāta syscall_watch_remove(n64 handle; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_WATCH_REMOVE
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+// Nonzero own rc handle, capacity 2..1024; success initializes DWR2 + RESCAN.
+#vulgā prōcēdūra compīlāta syscall_watch_attach(n64 handle; n64 rc_handle; n64 capacity; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_WATCH_ATTACH
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Return from this actor's handler: restore the kernel-saved frame. No arguments.
+// The diagnostic user frame cannot supply a verdict or change privileged state.
+#vulgā prōcēdūra compīlāta syscall_trap_resume()
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li x8 0
+   li ra SERENUM_SYS_TRAP_RETURN
+   ecall
+***
+
+/*  End this actor's handler with the fault UNHANDLED: syscall 14 with x8 =
+    TRAP_RETURN_UNHANDLED. The kernel's own saved original cause, tval and frame
+    take the terminal path - confined exit, freeze, process-0 reset - so the end
+    does not depend on the original instruction faulting again (a first watchdog
+    would not). Never returns into the handler. A kernel older than this mode
+    ignores x8 and resumes the original frame instead.
+*/
+#vulgā prius TRAP_RETURN_UNHANDLED = 0x554E_4841; // "UNHA"
+#vulgā prōcēdūra compīlāta syscall_trap_unhandled()
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li x8 TRAP_RETURN_UNHANDLED
+   li ra SERENUM_SYS_TRAP_RETURN
+   ecall
+***
+
+#vulgā prōcēdūra compīlāta syscall_yield()
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_YIELD
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Sleep until a predicate holds or the deadline passes (kernel ra = 34). array points
+    at count 32-byte predicates; deadline is absolute rdtime ticks, 0 for none. count 0 with a deadline is a
+    plain timed sleep. Answers 0 for time, k for predicate k, all ones for an
+    error with nothing slept. The kernel re-checks between slices, so the wait
+    costs no user time.
+*/
+#vulgā prōcēdūra compīlāta syscall_sleep_until_any(n64 array; n64 count; n64 deadline; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_SLEEP_UNTIL_ANY
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_kill(n64 pid; -> n1;) // ancestor, process-grant holder or all_access; never self or process 0
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_PROCESS_KILL
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// numbers.m of all ones registers for every call; a ring of zero bytes unregisters
+#vulgā prōcēdūra compīlāta syscall_env_register([]n8 ring; []n64 numbers; -> n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_ENV_REGISTER
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Frame of exactly one parked env call: direction 0 reads, 1 writes.
+// Receiving ring owner only. Returns ACTOR_* status (0 success).
+#vulgā prōcēdūra compīlāta syscall_env_call_frame(n64 actor; n64 stop_serial; @User_Trap_Frame frame; n64 direction; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_ENV_CALL_FRAME
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// A memcpy across address spaces: direction 0 reads the child's memory at target_vaddr into
+// ours at own_vaddr, 1 writes ours into the child's. Answers the bytes moved. By pid, since
+// an address space is a process's; nothing has to be held.
+#vulgā prōcēdūra compīlāta syscall_env_memory(n64 pid; n64 target_vaddr; n64 own_vaddr; n64 length; n64 direction; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_ENV_MEMORY
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Release one thread from the environment call it is parked on.
+#vulgā prōcēdūra compīlāta syscall_env_release(n64 actor; n64 stop_serial; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_ENV_RELEASE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  ONE RUN OF PAGES, SHARED WITH A REACHABLE PROCESS (ra = 30). `own` is this program's own
+    address of the run - its first page - and `target_vaddr` is where it is to appear in the
+    other one; the answer is the bytes mapped, or 0. Both sides then touch the same memory
+    with plain loads and stores, which is the one thing 16, 17 and the console rings cannot
+    do: they all move bytes THROUGH the kernel, and a status word one side polls while the
+    other stores into it has to be one word, not two copies of one.
+
+    The target ends up holding it as a handle of its own, so the run outlives whichever side
+    lets go first and neither can pull it out from under the other. The target can find that
+    handle again with syscall_get_mapped_rc_pages and hand it back with
+    syscall_release_rc_pages; a target that simply exits drops it with everything else.
+*/
+#vulgā prōcēdūra compīlāta syscall_env_map(n64 pid; @n8 own; n64 target_vaddr; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_ENV_MAP
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  THE CHILD'S SIDE OF A PARENT CALL, and the only one there is. Everything above is the
+    HOLDER's half of the arrangement; this is what a program that wants something from its
+    environment calls. THREE NUMBERS: index 36 in ra is the one fixed syscall that means
+    "parent call"; the API NUMBER in x8 is data the kernel routes by - the first ancestor
+    whose registration filters hold it takes the call; the PROCEDURE INDEX in x9 says which
+    verb of that api is meant and the kernel never reads it. The arguments follow in
+    x10..x12. This program has no business knowing which ancestor serves the api, and the
+    holder has no business sharing its namespace with the kernel's syscall table - which is
+    why the number of arguments may differ per api: the caller's whole frame is what the
+    holder reads (int_regs[7..12] in its copy), and all the caller's memory can be
+    inspected and modified through syscall_env_memory while the thread is parked.
+
+    The thread parks inside the ecall - the rest of the process runs on - until the holder
+    releases it, and comes back with whatever the holder left in x8.
+
+    The body is one immediate and one ecall: ra carries the fixed index, so every argument
+    is already in the register the holder will read it from.
+*/
+#vulgā prōcēdūra compīlāta syscall_parent_call(n64 api_number; n64 procedure_index; n64 a; n64 b; n64 c; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_PARENT_CALL
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  RC RUN SHARING. Call only when the probe answers
+    0x5243_5331. grant (62): a handle of the child's own on one of our runs, answered
+    as the child's key, 0 refused. release (63): (child pid, caller's own handle)
+    removes ALL child's mappings/handles to that block: 1 done, 2 busy (quiescence,
+    a pin, or a blit still holds it; nothing changed), 0 refused. Other holders/pins
+    are unaffected; this does not promise physical free or global revocation.
+    Abandon the old block and allocate fresh to exclude old clients. size (64): the
+    exposed/mappable byte length of an owned run, 0 for a bad handle. No physical
+    address or hidden buddy tail is disclosed.
+*/
+#vulgā prōcēdūra compīlāta syscall_rc_share_probe(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   li x8 0
+   li x9 0x52435331
+   li ra SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Board variant probe 'VAR1' (OTA wire 4, serenum_ota): 0 Serenum 1 (D1),
+    1 Serenum 2 (every VF2L, SD or eMMC). A kernel that
+    knows answers 0x5641_5200 | variant ('VAR\0' + variant); an older kernel
+    answers RTR1 (0x5254_5231). Use syscall_board_variant() below.
+*/
+#vulgā prius SERENUM_VARIANT_UNKNOWN = 0xFFFF_FFFF_FFFF_FFFF;
+#vulgā prōcēdūra compīlāta syscall_board_variant_probe(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   li x8 0
+   li x9 0x56415231
+   li ra SERENUM_SYS_THREAD_QUERY_AND_EXISTING_PROBES
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// The running kernel's board variant, or SERENUM_VARIANT_UNKNOWN from a kernel
+// that predates the probe.
+#vulgā prōcēdūra syscall_board_variant(-> n64;)
+{
+   n64 r = syscall_board_variant_probe();
+   // Brevis has no unary not: compare the upper bits by shifting them down.
+   sī (r >> 8) == 0x56_4152 && (r & 0xFF) <= 15 { #refer r & 0xFF; }
+   #refer SERENUM_VARIANT_UNKNOWN;
+}
+
+#vulgā prōcēdūra compīlāta syscall_env_grant_rc_pages(n64 pid; n64 own_handle; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_ENV_GRANT_RC
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_env_release_rc_pages(n64 child_pid; n64 own_handle; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_CHILD_SHARED_BUFFER_CLEANUP
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+#vulgā prōcēdūra compīlāta syscall_rc_size(n64 own_handle; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   c.sdsp s1 16(sp)
+   li ra SERENUM_SYS_RC_SIZE
+   ecall
+   c.ldsp s1 16(sp)
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Debug thaw: actor=0 clears all process/actor freeze holds, otherwise only
+// that packed actor. Does not release any pending env call. ACTOR_* status.
+#vulgā prōcēdūra compīlāta syscall_debug_thaw(n64 pid; n64 actor; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_DEBUG_THAW
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  HOW FAST rdtime RUNS, IN HERTZ. This is the only thing about the clock a program cannot
+    find out for itself: it can read the counter, since scounteren opens it to user mode, but a
+    tick means nothing without the rate, and the two boards differ by six. Asked once, by
+    timer_calibrate at startup, and turned into a multiply and a shift; nothing reads it again.
+
+    This is the whole of the kernel's clock now. There used to be a syscall_time_ms beside it —
+    index 23, one rdtime and one divide, done kernel-side — and it is gone: it read the same
+    counter this program can read itself, so it bought a mode switch and returned a coarser
+    answer for it. syscall_machine_time_femtoseconds is what replaced it, and tempus_from_ms
+    in fulcra/time.lbc is how a caller that thinks in milliseconds still gets to.
+*/
+#vulgā prōcēdūra compīlāta syscall_get_timer_tick_rate(-> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_TIMER_TICK_RATE
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  EXE: the exact uppercase path string, recognised before normal paths.
+    (a) Launched from memory: EXE is an existing, empty file.
+    (b) Launched from a file: EXE resolves/reads that file, without exposing its
+        path or name or granting its real path. Ordinary path checks do not change.
+    (c) Launched from a file with Launch_Description.as_if_memory = 1: EXE is
+        an existing, empty file, just like (a); the private loader origin is kept.
+    Only resolve/stat and read are allowed. Use uppercase E as the read_letter
+    with EXE's opaque resolve token (the whole-file readers already do this).
+    Write/draft/create/delete/rename/list, traversal/subpaths, and EXE as a
+    child path grant are refused, even for the all-access process. No reply
+    contains the launch filename. There is no self-path syscall; use EXE.
+    syscall_launch with image_path = EXE starts a file-backed clone in (b),
+    unless its description explicitly requests (c). It fails for callers in
+    (a)/(c). No own-file grant appears in the ordinary grant lists.
+    Identity option B: every EXE open resolves the private origin again; an
+    in-place edit or replacement is seen at the next open, deletion fails.
+    Already-issued tokens have the normal stale-on-mutation semantics. There
+    is no stable FAT object identity: COW writes may change the first cluster.
+    The current launch ABI has no memory-image input, so (a) is reserved for
+    processes with no private file origin, not a new memory-launch facility.
+*/
+
+/*  Trusted launch origin of a descendant, not a path supplied in its arguments.
+    Strictly ancestor-only (not self), and the ancestor must hold ordinary read
+    authority on the origin (EXE alone does not qualify). Zero means refused or
+    as-if-memory origin. Returns the full
+    length and copies at most buffer.m bytes; check the length
+    before using a possibly truncated result. Shared with programs.lbc, syscall 6:
+    x8 = pid, x9 = buffer pointer, x10 = capacity; x8 returns the byte length.
+    There is no self-path query: use EXE for own launch-file access.
+*/
+#vulgā prōcēdūra compīlāta syscall_process_launch_path(n64 pid; []n8 buffer; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_PROCESS_LAUNCH_PATH
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Syscall 4: the caller's DIRECT children. x8 buffer, x9 capacity in entries;
+    x8 returns total children, x9 the entry size (40). Copies min(total, capacity).
+    A changing view, not an atomic snapshot. Capacity 0 is count-only.
+    A failed user copy returns 0 total; discard all possibly partially written bytes.
+    State: 1 live, 2 dying, 3 frozen, 4 dead. Exit code is valid only in state 4.
+    start_tick is rdtime at launch; path_hash is XXH3-64 (0 hidden or from memory).
+*/
+#vulgā prius CHILD_ENTRY_BYTES = 40;
+#vulgā plexus Child_Entry { n64 pid; n64 state; n64 start_tick; n64 path_hash; n64 exit_code; }
+#vulgā prōcēdūra compīlāta syscall_process_children(@Child_Entry buffer; n64 capacity; -> n64; n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_PROCESS_CHILDREN
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Syscall 5: issued pid x8 -> state x8, exit code x9 when dead.
+    0 gone, 1 live, 2 dying, 3 frozen, 4 dead, 5 refused, 6 pending.
+    Pending may persist forever: never reap on pending or relabel it after timeout.
+    Gone assumes the existing 32-bit pid generation has not wrapped; pinned
+    generation mismatch exposes pid invalidity, not unauthorized state/exit code.
+    This is process state, NOT syscall 12's proof of complete thread retirement.
+*/
+#vulgā prōcēdūra compīlāta syscall_process_liveness(n64 pid; -> n64; n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_PROCESS_LIVENESS
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+/*  Atomically grant 1..16 canonical paths to a descendant. packed is successive
+    little-endian n16 byte lengths followed by exactly that many path bytes;
+    no count or terminator. write = 0 for read, 1 for mutable. The entire
+    request succeeds (1) or changes no rights (0); same-tier covered paths
+    consume no extra slots. Additive only. Shared with programs.lbc, syscall 7:
+    x8 = pid, x9 = packed pointer, x10 = byte length, x11 = write; x8 = success.
+*/
+#vulgā prōcēdūra compīlāta syscall_process_grant_paths(n64 pid; []n8 packed; n64 write; -> n1;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+
+   li ra SERENUM_SYS_PROCESS_GRANT_PATHS
+   ecall
+
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Grant one path by packing a one-element batch; there is no one-path syscall.
+
+/*  One path through syscall 7: packs path into scratch (needs path.m + 2 bytes;
+    the caller owns it, nothing is allocated) and grants it. 0 on refusal or a
+    path too long for scratch or the n16 length.
+*/
+#vulgā prōcēdūra process_grant_one_path(n64 pid; []n8 path; n64 write; []n8 scratch; -> n1;)
+{
+   sī path.m > 0xFFFF || scratch.m < path.m + 2 { #refer 0; }
+   scratch[0]% = (n8)(path.m & 255); scratch[1]% = (n8)(path.m >> 8);
+   dum n64 i = 0; i < path.m { scratch[2 + i]% = path[i]%; i += 1; }
+   #refer syscall_process_grant_paths(pid, scratch[0:path.m + 2], write,);
+}
+
+
+// Bundle is a nonzero u32. sub=-1 is the main actor; 0..lane_count-1 are lanes.
+#vulgā prōcēdūra intexenda actor_address(n64 bundle; n64 sub; -> n64;)
+{ #refer (bundle << 32) | (sub & 0xFFFF_FFFF); }
+#vulgā prius ACTOR_OK = 0;
+#vulgā prius ACTOR_BAD_ARGUMENT = 1;
+#vulgā prius ACTOR_NOT_FOUND = 2;
+#vulgā prius ACTOR_DENIED = 3;
+#vulgā prius ACTOR_NOT_HELD = 4;
+#vulgā prius ACTOR_STALE_STOP = 5;
+#vulgā prius ACTOR_COPY_FAULT = 6;
+#vulgā prius ACTOR_BUSY = 7;
+#vulgā prius ACTOR_SERIAL_EXHAUSTED = 8;
+
+// Debug authority is proc_may_reach. actor=0 means all for freeze/thaw only.
+// Freeze arms the hold even on ACTOR_BUSY: an in-flight user/syscall frame is
+// still stopping. Retry freeze/frame until stable; thaw cancels the armed hold.
+#vulgā prōcēdūra compīlāta syscall_debug_freeze(n64 pid; n64 actor; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_DEBUG_FREEZE
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Frozen actors only; proc_may_reach required. direction0 reads,1 writes.
+// A pending env call may be read, never written, by this debugger path.
+#vulgā prōcēdūra compīlāta syscall_debug_frame(n64 pid; n64 actor; @User_Trap_Frame frame; n64 direction; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_DEBUG_FRAME
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Returns total actors (even if truncated); writes first capacity addresses.
+// capacity=0 is count-only, failure returns 0. proc_may_reach required.
+#vulgā prōcēdūra compīlāta syscall_debug_actors(n64 pid; @n64 addresses; n64 capacity; -> n64;)
+***
+   c.sdsp ra 8(sp)
+   c.sdsp tp 0(sp)
+   li ra SERENUM_SYS_DEBUG_ACTORS
+   ecall
+   c.ldsp ra 8(sp)
+   c.ldsp sp 0(sp)
+   c.ret
+***
+
+// Profiler ring v5: 64-byte header, followed by 256-byte seqlocked records.
+// seq is odd during writing, 2*n+2 for complete record n; count publishes last.
+#vulgā prius SERENUM_PROFILE_VERSION = 5;
+#vulgā prius SERENUM_PROFILE_HEADER_BYTES = 64;
+#vulgā prius SERENUM_PROFILE_RECORD_WORDS = 32;
+#vulgā plexus Serenum_Profile_Record {
+   n64 pc; n64 ra; n64 depth; n64 actor; n64 hart;
+   [26]n64 returns; n64 seq;
+}
+#vulgā plexus Serenum_Task_Record {
+   n64 name; n64 total; n64 longest; n64 over_budget;
+   n64 kind; n64 ordinal; n64 actor; n64 hart;
+}

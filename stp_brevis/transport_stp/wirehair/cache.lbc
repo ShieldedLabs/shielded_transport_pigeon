@@ -1,0 +1,116 @@
+// Optional bounded repair cache. Metadata is embedded; flat rows share the
+// caller's solve workspace, allocated downward. No source lease or heap storage.
+#invocā "codec.lbc"
+#vulgā Stp_Wh_Recovery; #vulgā Stp_Wh_Codec;
+#vulgā plexus Stp_Wh_Cache_Key {
+ n64 queue; n64 unit; n64 id; n64 source; n64 data; n64 token; n64 offset; n64 len; n64 width;
+}
+#vulgā plexus Stp_Wh_Cache_Entry {
+ Stp_Wh_Cache_Key key; Stp_Wh_Recovery recovery;
+ n64 stamp; n64 age; n64 start; n64 bytes;
+}
+#vulgā plexus Stp_Wh_Cache {
+ @n8 workspace; n64 bytes; n64 clock; [8]Stp_Wh_Cache_Entry entries;
+}
+#vulgā prōcēdūra stp_wh_cache_flush(@Stp_Wh_Cache c;)
+{ dum n64 i = 0; i < 8 { c.entries[i].stamp% = 0; i += 1; } }
+#vulgā prōcēdūra stp_wh_cache_init(@Stp_Wh_Cache c; @n8 workspace; n64 bytes;)
+{ c.workspace% = workspace; c.bytes% = bytes; c.clock% = 0; stp_wh_cache_flush(c,); }
+// Zero is always invalid. Flushing before counter wrap makes restarting at one
+// safe: no entry from the previous counter incarnation can participate in lookup.
+#vulgā prōcēdūra stp_wh_cache_tick(@Stp_Wh_Cache c; -> n64;)
+{
+ sī c.clock% == 0xffffffffffffffff { stp_wh_cache_flush(c,); c.clock% = 0; }
+ c.clock% += 1; #refer c.clock%;
+}
+#vulgā prōcēdūra stp_wh_cache_key_equal(@Stp_Wh_Cache_Key a; @Stp_Wh_Cache_Key b; -> n1;)
+{
+ #refer a.queue% == b.queue% && a.unit% == b.unit% && a.id% == b.id% && a.source% == b.source% && a.data% == b.data% && a.token% == b.token% && a.offset% == b.offset% && a.len% == b.len% && a.width% == b.width%;
+}
+#vulgā prōcēdūra stp_wh_cache_find(@Stp_Wh_Cache c; @Stp_Wh_Cache_Key key; n64 stamp; -> n64;)
+{
+ sī stamp == 0 { #refer 0; }
+ dum n64 i = 0; i < 8 {
+  sī c.entries[i].stamp% == stamp && stp_wh_cache_key_equal(c.entries[i].key, key,) {
+   // Tick may flush on wrap, so check that this entry survived it.
+   n64 age = stp_wh_cache_tick(c,); sī c.entries[i].stamp% == 0 { #refer 0; }
+   c.entries[i].age% = age; #refer i + 1;
+  } i += 1;
+ } #refer 0;
+}
+#vulgā prōcēdūra stp_wh_cache_floor(@Stp_Wh_Cache c; -> n64;)
+{
+ n64 end = c.bytes%; dum n64 i = 0; i < 8 {
+  sī c.entries[i].stamp% != 0 && c.entries[i].start% < end { end = c.entries[i].start%; } i += 1;
+ } #refer end;
+}
+prōcēdūra wh_cache_evict(@Stp_Wh_Cache c; -> n64;)
+{
+ n64 pick = 8; dum n64 i = 0; i < 8 {
+  sī c.entries[i].stamp% != 0 && (pick == 8 || c.entries[i].age% < c.entries[pick].age%) { pick = i; } i += 1;
+ }
+ sī pick < 8 { c.entries[pick].stamp% = 0; } #refer pick;
+}
+// Find the highest nonoverlapping gap. Entries never move: saved row pointers
+// stay valid. Holes are reusable; if fragmented/full, bounded LRU eviction retries.
+#vulgā prōcēdūra stp_wh_cache_save(@Stp_Wh_Cache c; @Stp_Wh_Cache_Key key; n64 stamp; @Stp_Wh_Codec codec; -> n64;)
+{
+ n64 bytes = stp_wh_recovery_bytes(codec,);
+ // Small arenas retain the original single live-codec behavior.
+ sī c.bytes% < 2097152 || bytes == 0 || bytes > c.bytes% || codec.arena% != c.workspace% || stamp == 0 { #refer 0; }
+ dum n64 attempt = 0; attempt < 9 {
+  n64 slot = 8; dum n64 i = 0; i < 8 { sī c.entries[i].stamp% == 0 { slot = i; #dēsine; } i += 1; }
+  n64 end = c.bytes%; n64 start = 0; n64 fit = 0;
+  dum end >= bytes {
+   start = (end - bytes) & 0xfffffffffffffff8;
+   sī start < codec.used% { #dēsine; }
+   n64 overlap = 0;
+   dum n64 i = 0; i < 8 {
+    sī c.entries[i].stamp% != 0 && start < c.entries[i].start% + c.entries[i].bytes% && c.entries[i].start% < end {
+     end = c.entries[i].start%; overlap = 1; #dēsine;
+    } i += 1;
+   }
+   sī overlap == 0 { fit = 1; #dēsine; }
+  }
+  sī fit && slot < 8 {
+   // Saving is never allowed to overwrite live solver state, even following a
+   // full-workspace fallback. An uncacheable solve simply stays a live codec.
+   n64 status = stp_wh_recovery_save(codec, c.entries[slot].recovery, c.workspace% + (@n8)start, bytes,);
+   sī status != 0 { #refer 0; }
+   c.entries[slot].key% = key%; c.entries[slot].start% = start; c.entries[slot].bytes% = bytes;
+   c.entries[slot].age% = stamp; c.entries[slot].stamp% = stamp; #refer slot + 1;
+  }
+  sī wh_cache_evict(c,) == 8 { #refer 0; } attempt += 1;
+ } #refer 0;
+}
+
+// Reserve unpublished cache rows. The caller must finish save successfully before
+// publishing entry.stamp; cancellation/failure keeps the partial rows invalid.
+#vulgā prōcēdūra stp_wh_cache_prepare(@Stp_Wh_Cache c; @Stp_Wh_Cache_Key key; n64 stamp; @Stp_Wh_Codec codec; -> n64;)
+{
+ n64 bytes = stp_wh_recovery_bytes(codec,);
+ // Small arenas retain the original single live-codec behavior.
+ sī c.bytes% < 2097152 || bytes == 0 || bytes > c.bytes% || codec.arena% != c.workspace% || stamp == 0 { #refer 0; }
+ dum n64 attempt = 0; attempt < 9 {
+  n64 slot = 8; dum n64 i = 0; i < 8 { sī c.entries[i].stamp% == 0 { slot = i; #dēsine; } i += 1; }
+  n64 end = c.bytes%; n64 start = 0; n64 fit = 0;
+  dum end >= bytes {
+   start = (end - bytes) & 0xfffffffffffffff8;
+   sī start < codec.used% { #dēsine; }
+   n64 overlap = 0;
+   dum n64 i = 0; i < 8 {
+    sī c.entries[i].stamp% != 0 && start < c.entries[i].start% + c.entries[i].bytes% && c.entries[i].start% < end {
+     end = c.entries[i].start%; overlap = 1; #dēsine;
+    } i += 1;
+   }
+   sī overlap == 0 { fit = 1; #dēsine; }
+  }
+  sī fit && slot < 8 {
+   // Saving is never allowed to overwrite live solver state, even following a
+   // full-workspace fallback. An uncacheable solve simply stays a live codec.
+   c.entries[slot].key% = key%; c.entries[slot].start% = start; c.entries[slot].bytes% = bytes;
+   c.entries[slot].age% = stamp; c.entries[slot].stamp% = 0; #refer slot + 1;
+  }
+  sī wh_cache_evict(c,) == 8 { #refer 0; } attempt += 1;
+ } #refer 0;
+}

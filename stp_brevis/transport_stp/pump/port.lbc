@@ -1,0 +1,138 @@
+// Single-app-owner, single-pump-owner three-ring boundary. No hidden threads.
+// Ring records are core-defined fixed-width ownership tokens, never packet bytes.
+// Core owns peer validation, payload bounds, allocation destruction, pending lifecycle
+// FIFO and the per-(association,queue) send lanes that carry accepted sends
+// (Rust lockfree send lanes). The port `send` ring carries ONLY sends that
+// try_send already dropped and counted, back to the pump for SourceReleased.
+// send_pending/send_epoch/send_blocked are the lane budget's pending count,
+// release epoch and the app owner's refused-at epoch (+1; 0 none). See contract.md.
+#invocā "ring.lbc"
+#vulgā Stp_Ring;
+#invocā "../../fulcra/stp_atomic.lbc"
+#invocā "../../fulcra/stp_wait.lbc"
+#vulgā Stp_Ready; #vulgā Stp_Network_Wake;
+#vulgā stp_ready_init; #vulgā stp_ready_notify; #vulgā stp_ready_observe; #vulgā stp_ready_wait; #vulgā stp_wait_deadline_at;
+#vulgā stp_network_wake_init; #vulgā stp_network_wake_notify;
+#vulgā stp_network_wake_wait; #vulgā stp_network_wake_close; #vulgā stp_wait_deadline_at;
+#vulgā plexus Stp_Port {
+   @Stp_Ring send; @Stp_Ring control; @Stp_Ring events;
+   Stp_Ready ready; Stp_Network_Wake wake;
+   n64 stop; n64 exited; n64 send_full; n64 control_full; n64 admissions;
+   n64 stats_requested; n64 stats_active; n64 stats_result;
+   n64 sent; n64 received; n64 send_dropped_unknown;
+   n64 send_dropped_oversized; n64 send_dropped_invalid_queue;
+   n64 receive_dropped_full; n64 inbound_refused_full; n64 send_head_blocked;
+   n64 hello_queued; n64 hello_duplicates; n64 hello_backlog_full;
+   n64 network_events; n64 network_checks; n64 network_teardowns;
+   n64 send_pending; n64 send_epoch; n64 send_blocked;
+}
+#vulgā prōcēdūra stp_port_init(@Stp_Port p; @Stp_Ring send; @Stp_Ring control; @Stp_Ring events; -> n1;)
+{
+   p.send% = send; p.control% = control; p.events% = events;
+   p.stop% = 0; p.exited% = 0; p.send_full% = 0; p.control_full% = 0; p.admissions% = 0;
+   p.stats_requested% = 0; p.stats_active% = 0; p.stats_result% = 0;
+   p.sent% = 0; p.received% = 0; p.send_dropped_unknown% = 0;
+   p.send_dropped_oversized% = 0; p.send_dropped_invalid_queue% = 0;
+   p.receive_dropped_full% = 0; p.inbound_refused_full% = 0; p.send_head_blocked% = 0;
+   p.hello_queued% = 0; p.hello_duplicates% = 0; p.hello_backlog_full% = 0;
+   p.network_events% = 0; p.network_checks% = 0; p.network_teardowns% = 0;
+   p.send_pending% = 0; p.send_epoch% = 0; p.send_blocked% = 0;
+   stp_ready_init(p.ready,); #refer stp_network_wake_init(p.wake,);
+}
+#vulgā prōcēdūra stp_port_finished(@Stp_Port p; -> n1;)
+{ #refer stp_atomic_load(p.exited,) != 0; }
+prōcēdūra stp_port_admit_guarded(@Stp_Port p; @Stp_Ring ring; @n64 full; @n8 record; -> n1;)
+{
+   sī stp_atomic_load(p.stop,) || stp_port_finished(p,) { #refer 0; }
+   sī stp_ring_has_space(ring,) == 0 {
+      stp_atomic_swap(full, 1,);
+      sī stp_ring_has_space(ring,) == 0 { #refer 0; }
+   }
+   stp_atomic_swap(full, 0,);
+   sī stp_ring_push(ring, record,) == 0 { #refer 0; }
+   stp_network_wake_notify(p.wake,); #refer 1;
+}
+// SeqCst guard pairs with close's SeqCst stop publication. A pump may reclaim
+// send/control tokens only after stop AND admissions_quiescent; shared Port and
+// event storage still outlive the application owner (which may drain events).
+#vulgā prōcēdūra stp_port_admit(@Stp_Port p; @Stp_Ring ring; @n64 full; @n8 record; -> n1;)
+{
+   stp_atomic_add(p.admissions, 1,);
+   n1 accepted = stp_port_admit_guarded(p, ring, full, record,);
+   stp_atomic_add(p.admissions, 0xffff_ffff_ffff_ffff,); #refer accepted;
+}
+#vulgā prōcēdūra stp_port_admissions_quiescent(@Stp_Port p; -> n1;)
+{ #refer stp_atomic_load(p.admissions,) == 0; }
+#vulgā prōcēdūra stp_port_try_send(@Stp_Port p; @n8 record; -> n1;)
+{ #refer stp_port_admit(p, p.send%, p.send_full, record,); }
+#vulgā prōcēdūra stp_port_try_control(@Stp_Port p; @n8 record; -> n1;)
+{ #refer stp_port_admit(p, p.control%, p.control_full, record,); }
+// Pump consumed admitted control (control=1) or drop-ring (control=0) input.
+#vulgā prōcēdūra stp_port_input_drained(@Stp_Port p; n1 control;)
+{
+   stp_atomic_fence(); @n64 full = p.send_full; sī control { full = p.control_full; }
+   sī stp_atomic_load(full,) { stp_ready_notify(p.ready,); }
+}
+// Lifecycle failure returns ownership unchanged: core MUST retain and retry it,
+// in FIFO order before later events. Data failure may be dropped by the core.
+#vulgā prōcēdūra stp_port_emit(@Stp_Port p; @n8 record; n1 lifecycle; -> n1;)
+{
+   sī stp_ring_push(p.events%, record,) == 0 {
+      sī lifecycle == 0 { stp_atomic_add(p.receive_dropped_full, 1,); }
+      #refer 0;
+   }
+   stp_ready_notify(p.ready,); #refer 1;
+}
+#vulgā prōcēdūra stp_port_try_recv(@Stp_Port p; @n8 record; -> n1;)
+{
+   sī stp_ring_pop(p.events%, record,) == 0 { #refer 0; }
+   stp_network_wake_notify(p.wake,); #refer 1;
+}
+// Rust park_until_ready blocked_epoch: a budget-refused try_send records the
+// epoch it saw; any later lane pop, charge release or lane retirement moves it.
+#vulgā prōcēdūra stp_port_send_released(@Stp_Port p; -> n1;)
+{ n64 blocked = stp_atomic_load(p.send_blocked,); #refer blocked != 0 && blocked != stp_atomic_load(p.send_epoch,) + 1; }
+// Pump side of SendBudget::released: bump the epoch and wake the app owner.
+#vulgā prōcēdūra stp_port_send_progress(@Stp_Port p;)
+{ stp_atomic_add(p.send_epoch, 1,); stp_ready_notify(p.ready,); }
+#vulgā prōcēdūra stp_port_is_ready(@Stp_Port p; -> n1;)
+{
+   #refer stp_ring_has_value(p.events%,) || stp_atomic_load(p.stats_result,) != 0
+      || (stp_atomic_load(p.send_full,) && stp_ring_has_space(p.send%,))
+      || stp_port_send_released(p,)
+      || (stp_atomic_load(p.control_full,) && stp_ring_has_space(p.control%,));
+}
+#vulgā prōcēdūra stp_port_park_until_ready(@Stp_Port p; -> n1;)
+{
+   n32 observed = stp_ready_observe(p.ready,);
+   sī stp_port_is_ready(p,) { #refer 1; }
+   sī stp_port_finished(p,) || stp_atomic_load(p.stop,) { #refer 0; }
+   stp_ready_wait(p.ready, observed,);
+   #refer stp_ring_has_value(p.events%,) || (stp_port_finished(p,) == 0 && stp_atomic_load(p.stop,) == 0);
+}
+#vulgā prōcēdūra stp_port_close(@Stp_Port p;)
+{ stp_atomic_swap(p.stop, 1,); stp_network_wake_notify(p.wake,); stp_ready_notify(p.ready,); }
+// Pump destructor: close its socket, destroy outstanding ownership tokens, publish
+// exited, wake waiters. Port memory/wake fd survives until BOTH owners finish.
+#vulgā prōcēdūra stp_port_exit(@Stp_Port p;)
+{ stp_atomic_store(p.exited, 1,); stp_ready_notify(p.ready,); }
+#vulgā prōcēdūra stp_port_request_stats(@Stp_Port p;)
+{ stp_atomic_store(p.stats_requested, 1,); stp_network_wake_notify(p.wake,); }
+#vulgā prōcēdūra stp_port_begin_stats(@Stp_Port p; -> n1;)
+{
+   sī stp_atomic_load(p.stats_result,) || stp_atomic_load(p.stats_active,) { #refer 0; }
+   sī stp_atomic_load(p.stats_requested,) == 0 { #refer 0; }
+   stp_atomic_store(p.stats_active, 1,); stp_atomic_store(p.stats_requested, 0,); #refer 1;
+}
+#vulgā prōcēdūra stp_port_publish_stats(@Stp_Port p; @n8 result; -> n1;)
+{
+   sī result == 0 || stp_atomic_load(p.stats_result,) { #refer 0; }
+   stp_atomic_store(p.stats_result, (n64)result,); stp_atomic_store(p.stats_active, 0,);
+   stp_ready_notify(p.ready,); #refer 1;
+}
+#vulgā prōcēdūra stp_port_take_stats(@Stp_Port p; -> @n8;)
+{ #refer (@n8)stp_atomic_swap(p.stats_result, 0,); }
+// Charge cell lifetime is core-owned. Charge once on eligible accepted sends;
+// transfer the same cell to the core backlog, subtract on drop or actual removal.
+#vulgā prōcēdūra stp_charge_add(@n64 cell; n64 bytes;) { stp_atomic_add(cell, bytes,); }
+#vulgā prōcēdūra stp_charge_release(@n64 cell; n64 bytes;) { stp_atomic_add(cell, 0 - bytes,); }

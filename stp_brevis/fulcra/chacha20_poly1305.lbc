@@ -1,0 +1,1757 @@
+// ChaCha20-Poly1305 (RFC 8439): the AEAD, its two halves, and the RFC's own
+// test vectors. Pure computation, no platform imports outside the DEMO block,
+// so this builds for the kernel exactly as p256.lbc does.
+//
+// Public API:
+//   chacha20_block(@n8 key32; @n8 nonce12; n64 counter; @n8 out64;)
+//   chacha20_xor(@n8 key32; @n8 nonce12; n64 counter; @n8 in; n64 len; @n8 out;)
+//   poly1305_init/update/final   (streaming, for callers who build their own
+//                                 authenticated input)
+//   chacha20_poly1305_encrypt(key32, nonce12, aad, aad_len, pt, len, ct, tag16)
+//   chacha20_poly1305_decrypt(key32, nonce12, aad, aad_len, ct, len, pt, tag16, -> n1)
+//
+// WHY THIS CIPHER AND NOT AES-GCM. The board has no usable AES: the only
+// implementation in the tree is wl_aes_* inside allwinner_wireless.lbc, it is
+// the DECRYPT direction only (it exists to unwrap a GTK during the WPA2
+// handshake), and GCM would additionally need a carry-less 128-bit multiply
+// the C906 has no instruction for - a table-driven GHASH is both more code and
+// a cache-timing problem. ChaCha20-Poly1305 is adds, xors and rotates on
+// 32-bit words plus a 130-bit multiply-accumulate that fits in 64-bit
+// registers, so it is constant-time by construction with no tables at all.
+// Every TLS 1.3 stack worth talking to offers it, Cloudflare's included.
+//
+// PORTABLE ARITHMETIC IS IN n64, deliberately. The current codegen does not
+// truncate n32 locals to 32 bits (p256.lbc carries the same warning), so the
+// scalar values here are n64 and are masked explicitly where the algorithm
+// says 32 bits, and every rotate spells out both halves. Poly1305 uses the
+// classic five-limb radix-2^26 representation: limbs stay under 2^27, products
+// under 2^53, and the five-term sums under 2^56, so nothing needs a 128-bit
+// product and nothing overflows.
+
+// SSE2 is part of the AMD64 baseline (including Serenum AMD64), not an optional
+// host feature; AMD64 ChaCha20 runs four blocks per SSE2 iteration, or eight with
+// AVX2 when CPUID and XGETBV report it (probed once, stp_chacha20_amd64_path).
+// Other CPUs and forced-portable test builds keep the same scalar rounds. No
+// operating-system dependency enters this portable AEAD module.
+#sī (TARGET_CPU_AMD64)
+   #invocā "stp_chacha20_amd64.lbc"
+   #invocā "stp_poly1305_amd64.lbc"
+#fīnis
+
+prius CHACHA_C0 = 0x61707865;   // "expa"
+prius CHACHA_C1 = 0x3320646e;   // "nd 3"
+prius CHACHA_C2 = 0x79622d32;   // "2-by"
+prius CHACHA_C3 = 0x6b206574;   // "te k"
+
+prōcēdūra le32(@n8 p; n64 off; -> n64;)
+{
+   #refer (n64)(p + (@n8)off)%
+        | ((n64)(p + (@n8)(off + 1))% << 8)
+        | ((n64)(p + (@n8)(off + 2))% << 16)
+        | ((n64)(p + (@n8)(off + 3))% << 24);
+}
+
+prōcēdūra intexenda put_le32(@n8 p; n64 off; n64 v;)
+{
+   (p + (@n8)off)% = (n8)(v & 0xFF);
+   (p + (@n8)(off + 1))% = (n8)((v >> 8) & 0xFF);
+   (p + (@n8)(off + 2))% = (n8)((v >> 16) & 0xFF);
+   (p + (@n8)(off + 3))% = (n8)((v >> 24) & 0xFF);
+}
+
+prōcēdūra rotl32(n64 v; n64 n; -> n64;)
+{ #refer ((v << n) | ((v & 0xFFFF_FFFF) >> (32 - n))) & 0xFFFF_FFFF; }
+
+// The quarter round, RFC 8439 2.1, on four indices of the working state.
+prōcēdūra chacha_qr(@[16]n64 s; n64 a; n64 b; n64 c; n64 d;)
+{
+   s[a]% = (s[a]% + s[b]%) & 0xFFFF_FFFF;  s[d]% = rotl32(s[d]% ^ s[a]%, 16,);
+   s[c]% = (s[c]% + s[d]%) & 0xFFFF_FFFF;  s[b]% = rotl32(s[b]% ^ s[c]%, 12,);
+   s[a]% = (s[a]% + s[b]%) & 0xFFFF_FFFF;  s[d]% = rotl32(s[d]% ^ s[a]%, 8,);
+   s[c]% = (s[c]% + s[d]%) & 0xFFFF_FFFF;  s[b]% = rotl32(s[b]% ^ s[c]%, 7,);
+}
+
+// Baseline RV64 scalar rounds, common to D1/C906 and VF2L/U74. No RVV,
+// Zbb, unaligned accesses, or platform imports. The two arrays are private,
+// naturally aligned stack allocations made by chacha20_block, never user
+// pointers. Public byte loads/stores and their checks remain in Brevis.
+// Brevis reserves x8..x28 via the two pointers and nineteen scratch arguments;
+// all secret-bearing scratch is cleared before returning, and the caller wipes
+// both arrays. The mask before each rotate discards high bits of the preceding
+// adds/XORs; the low 32 bits are exactly RFC8439's modulo-2^32 arithmetic.
+#sī ((TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2) & ^STP_CHACHA_PORTABLE)
+prōcēdūra compīlāta chacha20_rv64_rounds(@[16]n64 initial; @[16]n64 working;
+   n64 z0; n64 z1; n64 z2; n64 z3; n64 z4; n64 z5;
+   n64 z6; n64 z7; n64 z8; n64 z9; n64 z10; n64 z11;
+   n64 z12; n64 z13; n64 z14; n64 z15; n64 z16; n64 z17; n64 z18;)
+***
+   ld x10 0(x8)
+   ld x11 8(x8)
+   ld x12 16(x8)
+   ld x13 24(x8)
+   ld x14 32(x8)
+   ld x15 40(x8)
+   ld x16 48(x8)
+   ld x17 56(x8)
+   ld x18 64(x8)
+   ld x19 72(x8)
+   ld x20 80(x8)
+   ld x21 88(x8)
+   ld x22 96(x8)
+   ld x23 104(x8)
+   ld x24 112(x8)
+   ld x25 120(x8)
+   li x28 0xffff_ffff
+   li x26 10
+chacha20_rv64_double_round:
+   add x10 x10 x14
+   xor x22 x22 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b1b0b // th.srriw x22 x22 16
+#nisī
+   and x22 x22 x28
+   slli x27 x22 16
+   srli x22 x22 16
+   or x22 x22 x27
+#fīnis
+   add x18 x18 x22
+   xor x14 x14 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547170b // th.srriw x14 x14 20
+#nisī
+   and x14 x14 x28
+   slli x27 x14 12
+   srli x14 x14 20
+   or x14 x14 x27
+#fīnis
+   add x10 x10 x14
+   xor x22 x22 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b1b0b // th.srriw x22 x22 24
+#nisī
+   and x22 x22 x28
+   slli x27 x22 8
+   srli x22 x22 24
+   or x22 x22 x27
+#fīnis
+   add x18 x18 x22
+   xor x14 x14 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597170b // th.srriw x14 x14 25
+#nisī
+   and x14 x14 x28
+   slli x27 x14 7
+   srli x14 x14 25
+   or x14 x14 x27
+#fīnis
+   add x11 x11 x15
+   xor x23 x23 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b9b8b // th.srriw x23 x23 16
+#nisī
+   and x23 x23 x28
+   slli x27 x23 16
+   srli x23 x23 16
+   or x23 x23 x27
+#fīnis
+   add x19 x19 x23
+   xor x15 x15 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547978b // th.srriw x15 x15 20
+#nisī
+   and x15 x15 x28
+   slli x27 x15 12
+   srli x15 x15 20
+   or x15 x15 x27
+#fīnis
+   add x11 x11 x15
+   xor x23 x23 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b9b8b // th.srriw x23 x23 24
+#nisī
+   and x23 x23 x28
+   slli x27 x23 8
+   srli x23 x23 24
+   or x23 x23 x27
+#fīnis
+   add x19 x19 x23
+   xor x15 x15 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597978b // th.srriw x15 x15 25
+#nisī
+   and x15 x15 x28
+   slli x27 x15 7
+   srli x15 x15 25
+   or x15 x15 x27
+#fīnis
+   add x12 x12 x16
+   xor x24 x24 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c1c0b // th.srriw x24 x24 16
+#nisī
+   and x24 x24 x28
+   slli x27 x24 16
+   srli x24 x24 16
+   or x24 x24 x27
+#fīnis
+   add x20 x20 x24
+   xor x16 x16 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548180b // th.srriw x16 x16 20
+#nisī
+   and x16 x16 x28
+   slli x27 x16 12
+   srli x16 x16 20
+   or x16 x16 x27
+#fīnis
+   add x12 x12 x16
+   xor x24 x24 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c1c0b // th.srriw x24 x24 24
+#nisī
+   and x24 x24 x28
+   slli x27 x24 8
+   srli x24 x24 24
+   or x24 x24 x27
+#fīnis
+   add x20 x20 x24
+   xor x16 x16 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598180b // th.srriw x16 x16 25
+#nisī
+   and x16 x16 x28
+   slli x27 x16 7
+   srli x16 x16 25
+   or x16 x16 x27
+#fīnis
+   add x13 x13 x17
+   xor x25 x25 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c9c8b // th.srriw x25 x25 16
+#nisī
+   and x25 x25 x28
+   slli x27 x25 16
+   srli x25 x25 16
+   or x25 x25 x27
+#fīnis
+   add x21 x21 x25
+   xor x17 x17 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548988b // th.srriw x17 x17 20
+#nisī
+   and x17 x17 x28
+   slli x27 x17 12
+   srli x17 x17 20
+   or x17 x17 x27
+#fīnis
+   add x13 x13 x17
+   xor x25 x25 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c9c8b // th.srriw x25 x25 24
+#nisī
+   and x25 x25 x28
+   slli x27 x25 8
+   srli x25 x25 24
+   or x25 x25 x27
+#fīnis
+   add x21 x21 x25
+   xor x17 x17 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598988b // th.srriw x17 x17 25
+#nisī
+   and x17 x17 x28
+   slli x27 x17 7
+   srli x17 x17 25
+   or x17 x17 x27
+#fīnis
+   add x10 x10 x15
+   xor x25 x25 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c9c8b // th.srriw x25 x25 16
+#nisī
+   and x25 x25 x28
+   slli x27 x25 16
+   srli x25 x25 16
+   or x25 x25 x27
+#fīnis
+   add x20 x20 x25
+   xor x15 x15 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547978b // th.srriw x15 x15 20
+#nisī
+   and x15 x15 x28
+   slli x27 x15 12
+   srli x15 x15 20
+   or x15 x15 x27
+#fīnis
+   add x10 x10 x15
+   xor x25 x25 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c9c8b // th.srriw x25 x25 24
+#nisī
+   and x25 x25 x28
+   slli x27 x25 8
+   srli x25 x25 24
+   or x25 x25 x27
+#fīnis
+   add x20 x20 x25
+   xor x15 x15 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597978b // th.srriw x15 x15 25
+#nisī
+   and x15 x15 x28
+   slli x27 x15 7
+   srli x15 x15 25
+   or x15 x15 x27
+#fīnis
+   add x11 x11 x16
+   xor x22 x22 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b1b0b // th.srriw x22 x22 16
+#nisī
+   and x22 x22 x28
+   slli x27 x22 16
+   srli x22 x22 16
+   or x22 x22 x27
+#fīnis
+   add x21 x21 x22
+   xor x16 x16 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548180b // th.srriw x16 x16 20
+#nisī
+   and x16 x16 x28
+   slli x27 x16 12
+   srli x16 x16 20
+   or x16 x16 x27
+#fīnis
+   add x11 x11 x16
+   xor x22 x22 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b1b0b // th.srriw x22 x22 24
+#nisī
+   and x22 x22 x28
+   slli x27 x22 8
+   srli x22 x22 24
+   or x22 x22 x27
+#fīnis
+   add x21 x21 x22
+   xor x16 x16 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598180b // th.srriw x16 x16 25
+#nisī
+   and x16 x16 x28
+   slli x27 x16 7
+   srli x16 x16 25
+   or x16 x16 x27
+#fīnis
+   add x12 x12 x17
+   xor x23 x23 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b9b8b // th.srriw x23 x23 16
+#nisī
+   and x23 x23 x28
+   slli x27 x23 16
+   srli x23 x23 16
+   or x23 x23 x27
+#fīnis
+   add x18 x18 x23
+   xor x17 x17 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548988b // th.srriw x17 x17 20
+#nisī
+   and x17 x17 x28
+   slli x27 x17 12
+   srli x17 x17 20
+   or x17 x17 x27
+#fīnis
+   add x12 x12 x17
+   xor x23 x23 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b9b8b // th.srriw x23 x23 24
+#nisī
+   and x23 x23 x28
+   slli x27 x23 8
+   srli x23 x23 24
+   or x23 x23 x27
+#fīnis
+   add x18 x18 x23
+   xor x17 x17 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598988b // th.srriw x17 x17 25
+#nisī
+   and x17 x17 x28
+   slli x27 x17 7
+   srli x17 x17 25
+   or x17 x17 x27
+#fīnis
+   add x13 x13 x14
+   xor x24 x24 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c1c0b // th.srriw x24 x24 16
+#nisī
+   and x24 x24 x28
+   slli x27 x24 16
+   srli x24 x24 16
+   or x24 x24 x27
+#fīnis
+   add x19 x19 x24
+   xor x14 x14 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547170b // th.srriw x14 x14 20
+#nisī
+   and x14 x14 x28
+   slli x27 x14 12
+   srli x14 x14 20
+   or x14 x14 x27
+#fīnis
+   add x13 x13 x14
+   xor x24 x24 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c1c0b // th.srriw x24 x24 24
+#nisī
+   and x24 x24 x28
+   slli x27 x24 8
+   srli x24 x24 24
+   or x24 x24 x27
+#fīnis
+   add x19 x19 x24
+   xor x14 x14 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597170b // th.srriw x14 x14 25
+#nisī
+   and x14 x14 x28
+   slli x27 x14 7
+   srli x14 x14 25
+   or x14 x14 x27
+#fīnis
+   addi x26 x26 -1
+   bnez x26 chacha20_rv64_double_round
+   sd x10 0(x9)
+   sd x11 8(x9)
+   sd x12 16(x9)
+   sd x13 24(x9)
+   sd x14 32(x9)
+   sd x15 40(x9)
+   sd x16 48(x9)
+   sd x17 56(x9)
+   sd x18 64(x9)
+   sd x19 72(x9)
+   sd x20 80(x9)
+   sd x21 88(x9)
+   sd x22 96(x9)
+   sd x23 104(x9)
+   sd x24 112(x9)
+   sd x25 120(x9)
+   li x10 0
+   li x11 0
+   li x12 0
+   li x13 0
+   li x14 0
+   li x15 0
+   li x16 0
+   li x17 0
+   li x18 0
+   li x19 0
+   li x20 0
+   li x21 0
+   li x22 0
+   li x23 0
+   li x24 0
+   li x25 0
+   li x26 0
+   li x27 0
+   li x28 0
+   c.mv sp tp
+   c.ret
+***
+
+// Fused full-block XOR: the same baseline rounds, then the RFC feed-forward
+// add, the 64 keystream bytes stored little-endian into working[0..7] (sw), and
+// in^ks -> out one byte at a time in increasing order (no alignment
+// assumption; same forward-overlap semantics as the Brevis loop). working[16]
+// and working[17] hold the in and out pointers. The caller wipes both arrays.
+prōcēdūra compīlāta chacha20_rv64_xor64(@[16]n64 initial; @[18]n64 working;
+   n64 z0; n64 z1; n64 z2; n64 z3; n64 z4; n64 z5;
+   n64 z6; n64 z7; n64 z8; n64 z9; n64 z10; n64 z11;
+   n64 z12; n64 z13; n64 z14; n64 z15; n64 z16; n64 z17; n64 z18;)
+***
+   ld x10 0(x8)
+   ld x11 8(x8)
+   ld x12 16(x8)
+   ld x13 24(x8)
+   ld x14 32(x8)
+   ld x15 40(x8)
+   ld x16 48(x8)
+   ld x17 56(x8)
+   ld x18 64(x8)
+   ld x19 72(x8)
+   ld x20 80(x8)
+   ld x21 88(x8)
+   ld x22 96(x8)
+   ld x23 104(x8)
+   ld x24 112(x8)
+   ld x25 120(x8)
+   li x28 0xffff_ffff
+   li x26 10
+chacha20_rv64_xor_double_round:
+   add x10 x10 x14
+   xor x22 x22 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b1b0b // th.srriw x22 x22 16
+#nisī
+   and x22 x22 x28
+   slli x27 x22 16
+   srli x22 x22 16
+   or x22 x22 x27
+#fīnis
+   add x18 x18 x22
+   xor x14 x14 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547170b // th.srriw x14 x14 20
+#nisī
+   and x14 x14 x28
+   slli x27 x14 12
+   srli x14 x14 20
+   or x14 x14 x27
+#fīnis
+   add x10 x10 x14
+   xor x22 x22 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b1b0b // th.srriw x22 x22 24
+#nisī
+   and x22 x22 x28
+   slli x27 x22 8
+   srli x22 x22 24
+   or x22 x22 x27
+#fīnis
+   add x18 x18 x22
+   xor x14 x14 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597170b // th.srriw x14 x14 25
+#nisī
+   and x14 x14 x28
+   slli x27 x14 7
+   srli x14 x14 25
+   or x14 x14 x27
+#fīnis
+   add x11 x11 x15
+   xor x23 x23 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b9b8b // th.srriw x23 x23 16
+#nisī
+   and x23 x23 x28
+   slli x27 x23 16
+   srli x23 x23 16
+   or x23 x23 x27
+#fīnis
+   add x19 x19 x23
+   xor x15 x15 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547978b // th.srriw x15 x15 20
+#nisī
+   and x15 x15 x28
+   slli x27 x15 12
+   srli x15 x15 20
+   or x15 x15 x27
+#fīnis
+   add x11 x11 x15
+   xor x23 x23 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b9b8b // th.srriw x23 x23 24
+#nisī
+   and x23 x23 x28
+   slli x27 x23 8
+   srli x23 x23 24
+   or x23 x23 x27
+#fīnis
+   add x19 x19 x23
+   xor x15 x15 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597978b // th.srriw x15 x15 25
+#nisī
+   and x15 x15 x28
+   slli x27 x15 7
+   srli x15 x15 25
+   or x15 x15 x27
+#fīnis
+   add x12 x12 x16
+   xor x24 x24 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c1c0b // th.srriw x24 x24 16
+#nisī
+   and x24 x24 x28
+   slli x27 x24 16
+   srli x24 x24 16
+   or x24 x24 x27
+#fīnis
+   add x20 x20 x24
+   xor x16 x16 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548180b // th.srriw x16 x16 20
+#nisī
+   and x16 x16 x28
+   slli x27 x16 12
+   srli x16 x16 20
+   or x16 x16 x27
+#fīnis
+   add x12 x12 x16
+   xor x24 x24 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c1c0b // th.srriw x24 x24 24
+#nisī
+   and x24 x24 x28
+   slli x27 x24 8
+   srli x24 x24 24
+   or x24 x24 x27
+#fīnis
+   add x20 x20 x24
+   xor x16 x16 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598180b // th.srriw x16 x16 25
+#nisī
+   and x16 x16 x28
+   slli x27 x16 7
+   srli x16 x16 25
+   or x16 x16 x27
+#fīnis
+   add x13 x13 x17
+   xor x25 x25 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c9c8b // th.srriw x25 x25 16
+#nisī
+   and x25 x25 x28
+   slli x27 x25 16
+   srli x25 x25 16
+   or x25 x25 x27
+#fīnis
+   add x21 x21 x25
+   xor x17 x17 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548988b // th.srriw x17 x17 20
+#nisī
+   and x17 x17 x28
+   slli x27 x17 12
+   srli x17 x17 20
+   or x17 x17 x27
+#fīnis
+   add x13 x13 x17
+   xor x25 x25 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c9c8b // th.srriw x25 x25 24
+#nisī
+   and x25 x25 x28
+   slli x27 x25 8
+   srli x25 x25 24
+   or x25 x25 x27
+#fīnis
+   add x21 x21 x25
+   xor x17 x17 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598988b // th.srriw x17 x17 25
+#nisī
+   and x17 x17 x28
+   slli x27 x17 7
+   srli x17 x17 25
+   or x17 x17 x27
+#fīnis
+   add x10 x10 x15
+   xor x25 x25 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c9c8b // th.srriw x25 x25 16
+#nisī
+   and x25 x25 x28
+   slli x27 x25 16
+   srli x25 x25 16
+   or x25 x25 x27
+#fīnis
+   add x20 x20 x25
+   xor x15 x15 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547978b // th.srriw x15 x15 20
+#nisī
+   and x15 x15 x28
+   slli x27 x15 12
+   srli x15 x15 20
+   or x15 x15 x27
+#fīnis
+   add x10 x10 x15
+   xor x25 x25 x10
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c9c8b // th.srriw x25 x25 24
+#nisī
+   and x25 x25 x28
+   slli x27 x25 8
+   srli x25 x25 24
+   or x25 x25 x27
+#fīnis
+   add x20 x20 x25
+   xor x15 x15 x20
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597978b // th.srriw x15 x15 25
+#nisī
+   and x15 x15 x28
+   slli x27 x15 7
+   srli x15 x15 25
+   or x15 x15 x27
+#fīnis
+   add x11 x11 x16
+   xor x22 x22 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b1b0b // th.srriw x22 x22 16
+#nisī
+   and x22 x22 x28
+   slli x27 x22 16
+   srli x22 x22 16
+   or x22 x22 x27
+#fīnis
+   add x21 x21 x22
+   xor x16 x16 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548180b // th.srriw x16 x16 20
+#nisī
+   and x16 x16 x28
+   slli x27 x16 12
+   srli x16 x16 20
+   or x16 x16 x27
+#fīnis
+   add x11 x11 x16
+   xor x22 x22 x11
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b1b0b // th.srriw x22 x22 24
+#nisī
+   and x22 x22 x28
+   slli x27 x22 8
+   srli x22 x22 24
+   or x22 x22 x27
+#fīnis
+   add x21 x21 x22
+   xor x16 x16 x21
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598180b // th.srriw x16 x16 25
+#nisī
+   and x16 x16 x28
+   slli x27 x16 7
+   srli x16 x16 25
+   or x16 x16 x27
+#fīnis
+   add x12 x12 x17
+   xor x23 x23 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150b9b8b // th.srriw x23 x23 16
+#nisī
+   and x23 x23 x28
+   slli x27 x23 16
+   srli x23 x23 16
+   or x23 x23 x27
+#fīnis
+   add x18 x18 x23
+   xor x17 x17 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1548988b // th.srriw x17 x17 20
+#nisī
+   and x17 x17 x28
+   slli x27 x17 12
+   srli x17 x17 20
+   or x17 x17 x27
+#fīnis
+   add x12 x12 x17
+   xor x23 x23 x12
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158b9b8b // th.srriw x23 x23 24
+#nisī
+   and x23 x23 x28
+   slli x27 x23 8
+   srli x23 x23 24
+   or x23 x23 x27
+#fīnis
+   add x18 x18 x23
+   xor x17 x17 x18
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1598988b // th.srriw x17 x17 25
+#nisī
+   and x17 x17 x28
+   slli x27 x17 7
+   srli x17 x17 25
+   or x17 x17 x27
+#fīnis
+   add x13 x13 x14
+   xor x24 x24 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x150c1c0b // th.srriw x24 x24 16
+#nisī
+   and x24 x24 x28
+   slli x27 x24 16
+   srli x24 x24 16
+   or x24 x24 x27
+#fīnis
+   add x19 x19 x24
+   xor x14 x14 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1547170b // th.srriw x14 x14 20
+#nisī
+   and x14 x14 x28
+   slli x27 x14 12
+   srli x14 x14 20
+   or x14 x14 x27
+#fīnis
+   add x13 x13 x14
+   xor x24 x24 x13
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x158c1c0b // th.srriw x24 x24 24
+#nisī
+   and x24 x24 x28
+   slli x27 x24 8
+   srli x24 x24 24
+   or x24 x24 x27
+#fīnis
+   add x19 x19 x24
+   xor x14 x14 x19
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_CHACHA_BASE_RV64)
+   .word 0x1597170b // th.srriw x14 x14 25
+#nisī
+   and x14 x14 x28
+   slli x27 x14 7
+   srli x14 x14 25
+   or x14 x14 x27
+#fīnis
+   addi x26 x26 -1
+   bnez x26 chacha20_rv64_xor_double_round
+   ld x26 0(x8)
+   add x10 x10 x26
+   sw x10 0(x9)
+   ld x26 8(x8)
+   add x11 x11 x26
+   sw x11 4(x9)
+   ld x26 16(x8)
+   add x12 x12 x26
+   sw x12 8(x9)
+   ld x26 24(x8)
+   add x13 x13 x26
+   sw x13 12(x9)
+   ld x26 32(x8)
+   add x14 x14 x26
+   sw x14 16(x9)
+   ld x26 40(x8)
+   add x15 x15 x26
+   sw x15 20(x9)
+   ld x26 48(x8)
+   add x16 x16 x26
+   sw x16 24(x9)
+   ld x26 56(x8)
+   add x17 x17 x26
+   sw x17 28(x9)
+   ld x26 64(x8)
+   add x18 x18 x26
+   sw x18 32(x9)
+   ld x26 72(x8)
+   add x19 x19 x26
+   sw x19 36(x9)
+   ld x26 80(x8)
+   add x20 x20 x26
+   sw x20 40(x9)
+   ld x26 88(x8)
+   add x21 x21 x26
+   sw x21 44(x9)
+   ld x26 96(x8)
+   add x22 x22 x26
+   sw x22 48(x9)
+   ld x26 104(x8)
+   add x23 x23 x26
+   sw x23 52(x9)
+   ld x26 112(x8)
+   add x24 x24 x26
+   sw x24 56(x9)
+   ld x26 120(x8)
+   add x25 x25 x26
+   sw x25 60(x9)
+   ld x10 128(x9)
+   ld x11 136(x9)
+   lbu x12 0(x10)
+   lbu x13 1(x10)
+   lbu x14 2(x10)
+   lbu x15 3(x10)
+   lbu x16 0(x9)
+   lbu x17 1(x9)
+   lbu x18 2(x9)
+   lbu x19 3(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 0(x11)
+   sb x13 1(x11)
+   sb x14 2(x11)
+   sb x15 3(x11)
+   lbu x12 4(x10)
+   lbu x13 5(x10)
+   lbu x14 6(x10)
+   lbu x15 7(x10)
+   lbu x16 4(x9)
+   lbu x17 5(x9)
+   lbu x18 6(x9)
+   lbu x19 7(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 4(x11)
+   sb x13 5(x11)
+   sb x14 6(x11)
+   sb x15 7(x11)
+   lbu x12 8(x10)
+   lbu x13 9(x10)
+   lbu x14 10(x10)
+   lbu x15 11(x10)
+   lbu x16 8(x9)
+   lbu x17 9(x9)
+   lbu x18 10(x9)
+   lbu x19 11(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 8(x11)
+   sb x13 9(x11)
+   sb x14 10(x11)
+   sb x15 11(x11)
+   lbu x12 12(x10)
+   lbu x13 13(x10)
+   lbu x14 14(x10)
+   lbu x15 15(x10)
+   lbu x16 12(x9)
+   lbu x17 13(x9)
+   lbu x18 14(x9)
+   lbu x19 15(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 12(x11)
+   sb x13 13(x11)
+   sb x14 14(x11)
+   sb x15 15(x11)
+   lbu x12 16(x10)
+   lbu x13 17(x10)
+   lbu x14 18(x10)
+   lbu x15 19(x10)
+   lbu x16 16(x9)
+   lbu x17 17(x9)
+   lbu x18 18(x9)
+   lbu x19 19(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 16(x11)
+   sb x13 17(x11)
+   sb x14 18(x11)
+   sb x15 19(x11)
+   lbu x12 20(x10)
+   lbu x13 21(x10)
+   lbu x14 22(x10)
+   lbu x15 23(x10)
+   lbu x16 20(x9)
+   lbu x17 21(x9)
+   lbu x18 22(x9)
+   lbu x19 23(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 20(x11)
+   sb x13 21(x11)
+   sb x14 22(x11)
+   sb x15 23(x11)
+   lbu x12 24(x10)
+   lbu x13 25(x10)
+   lbu x14 26(x10)
+   lbu x15 27(x10)
+   lbu x16 24(x9)
+   lbu x17 25(x9)
+   lbu x18 26(x9)
+   lbu x19 27(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 24(x11)
+   sb x13 25(x11)
+   sb x14 26(x11)
+   sb x15 27(x11)
+   lbu x12 28(x10)
+   lbu x13 29(x10)
+   lbu x14 30(x10)
+   lbu x15 31(x10)
+   lbu x16 28(x9)
+   lbu x17 29(x9)
+   lbu x18 30(x9)
+   lbu x19 31(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 28(x11)
+   sb x13 29(x11)
+   sb x14 30(x11)
+   sb x15 31(x11)
+   lbu x12 32(x10)
+   lbu x13 33(x10)
+   lbu x14 34(x10)
+   lbu x15 35(x10)
+   lbu x16 32(x9)
+   lbu x17 33(x9)
+   lbu x18 34(x9)
+   lbu x19 35(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 32(x11)
+   sb x13 33(x11)
+   sb x14 34(x11)
+   sb x15 35(x11)
+   lbu x12 36(x10)
+   lbu x13 37(x10)
+   lbu x14 38(x10)
+   lbu x15 39(x10)
+   lbu x16 36(x9)
+   lbu x17 37(x9)
+   lbu x18 38(x9)
+   lbu x19 39(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 36(x11)
+   sb x13 37(x11)
+   sb x14 38(x11)
+   sb x15 39(x11)
+   lbu x12 40(x10)
+   lbu x13 41(x10)
+   lbu x14 42(x10)
+   lbu x15 43(x10)
+   lbu x16 40(x9)
+   lbu x17 41(x9)
+   lbu x18 42(x9)
+   lbu x19 43(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 40(x11)
+   sb x13 41(x11)
+   sb x14 42(x11)
+   sb x15 43(x11)
+   lbu x12 44(x10)
+   lbu x13 45(x10)
+   lbu x14 46(x10)
+   lbu x15 47(x10)
+   lbu x16 44(x9)
+   lbu x17 45(x9)
+   lbu x18 46(x9)
+   lbu x19 47(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 44(x11)
+   sb x13 45(x11)
+   sb x14 46(x11)
+   sb x15 47(x11)
+   lbu x12 48(x10)
+   lbu x13 49(x10)
+   lbu x14 50(x10)
+   lbu x15 51(x10)
+   lbu x16 48(x9)
+   lbu x17 49(x9)
+   lbu x18 50(x9)
+   lbu x19 51(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 48(x11)
+   sb x13 49(x11)
+   sb x14 50(x11)
+   sb x15 51(x11)
+   lbu x12 52(x10)
+   lbu x13 53(x10)
+   lbu x14 54(x10)
+   lbu x15 55(x10)
+   lbu x16 52(x9)
+   lbu x17 53(x9)
+   lbu x18 54(x9)
+   lbu x19 55(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 52(x11)
+   sb x13 53(x11)
+   sb x14 54(x11)
+   sb x15 55(x11)
+   lbu x12 56(x10)
+   lbu x13 57(x10)
+   lbu x14 58(x10)
+   lbu x15 59(x10)
+   lbu x16 56(x9)
+   lbu x17 57(x9)
+   lbu x18 58(x9)
+   lbu x19 59(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 56(x11)
+   sb x13 57(x11)
+   sb x14 58(x11)
+   sb x15 59(x11)
+   lbu x12 60(x10)
+   lbu x13 61(x10)
+   lbu x14 62(x10)
+   lbu x15 63(x10)
+   lbu x16 60(x9)
+   lbu x17 61(x9)
+   lbu x18 62(x9)
+   lbu x19 63(x9)
+   xor x12 x12 x16
+   xor x13 x13 x17
+   xor x14 x14 x18
+   xor x15 x15 x19
+   sb x12 60(x11)
+   sb x13 61(x11)
+   sb x14 62(x11)
+   sb x15 63(x11)
+   li x10 0
+   li x11 0
+   li x12 0
+   li x13 0
+   li x14 0
+   li x15 0
+   li x16 0
+   li x17 0
+   li x18 0
+   li x19 0
+   li x20 0
+   li x21 0
+   li x22 0
+   li x23 0
+   li x24 0
+   li x25 0
+   li x26 0
+   li x27 0
+   li x28 0
+   c.mv sp tp
+   c.ret
+***
+
+// Poly1305 full blocks, exactly poly1305_block(c, m, 1) repeated, computed in
+// radix 2^64 (h0,h1,h2 / r0,r1, s1 = r1 + r1/4; OpenSSL's 64-bit scheme with
+// mul/mulhu). h and r are converted from and back to the radix-2^26 limbs on
+// entry and exit; on exit h4 < 2^27 (h2 <= 4), within the limits that
+// poly1305_block and poly1305_final assume. 8-aligned blocks use two ld;
+// misaligned ones merge three aligned words with srl/sll (an aligned load
+// never crosses a page). ctx is (@n64)c.r: r[0..4] at 0, s[0..4] at 40,
+// h[0..4] at 80. blocks >= 1; m has no alignment requirement.
+// x8 and x9 are preserved (the caller keeps them); x22 walks m, x10 is its end.
+prōcēdūra compīlāta stp_poly1305_rv64_blocks(@n64 ctx; @n8 m; n64 blocks;
+   n64 z0; n64 z1; n64 z2; n64 z3; n64 z4; n64 z5;
+   n64 z6; n64 z7; n64 z8; n64 z9; n64 z10; n64 z11;
+   n64 z12; n64 z13; n64 z14; n64 z15; n64 z16; n64 z17;)
+***
+   ld x17 80(x8)
+   ld x18 88(x8)
+   ld x19 96(x8)
+   ld x20 104(x8)
+   ld x21 112(x8)
+   slli x23 x18 26
+   add x11 x17 x23
+   slli x23 x19 52
+   add x11 x11 x23
+   sltu x24 x11 x23
+   srli x12 x19 12
+   slli x23 x20 14
+   or x12 x12 x23
+   slli x23 x21 40
+   or x12 x12 x23
+   add x12 x12 x24
+   sltu x25 x12 x24
+   srli x13 x21 24
+   add x13 x13 x25
+   ld x17 0(x8)
+   ld x18 8(x8)
+   ld x19 16(x8)
+   ld x20 24(x8)
+   ld x21 32(x8)
+   slli x23 x18 26
+   or x14 x17 x23
+   slli x23 x19 52
+   or x14 x14 x23
+   srli x15 x19 12
+   slli x23 x20 14
+   or x15 x15 x23
+   slli x23 x21 40
+   or x15 x15 x23
+   srli x16 x15 2
+   add x16 x16 x15
+   mv x22 x9
+   slli x10 x10 4
+   add x10 x10 x9
+stp_poly1305_rv64_loop:
+   andi x23 x22 7
+   bnez x23 stp_poly1305_rv64_bytes
+   ld x17 0(x22)
+   ld x18 8(x22)
+   j stp_poly1305_rv64_loaded
+stp_poly1305_rv64_bytes:
+   sub x26 x22 x23
+   slli x24 x23 3
+   sub x25 x0 x24
+   ld x17 0(x26)
+   ld x18 8(x26)
+   ld x27 16(x26)
+   srl x17 x17 x24
+   sll x28 x18 x25
+   or x17 x17 x28
+   srl x18 x18 x24
+   sll x28 x27 x25
+   or x18 x18 x28
+stp_poly1305_rv64_loaded:
+   add x11 x11 x17
+   sltu x23 x11 x17
+   add x12 x12 x23
+   sltu x24 x12 x23
+   add x12 x12 x18
+   sltu x25 x12 x18
+   add x13 x13 x24
+   add x13 x13 x25
+   addi x13 x13 1
+   mul x17 x11 x14
+   mulhu x18 x11 x14
+   mul x19 x12 x16
+   mulhu x20 x12 x16
+   add x17 x17 x19
+   sltu x19 x17 x19
+   add x18 x18 x20
+   add x18 x18 x19
+   mul x19 x11 x15
+   mulhu x20 x11 x15
+   mul x21 x12 x14
+   mulhu x23 x12 x14
+   add x19 x19 x21
+   sltu x21 x19 x21
+   add x20 x20 x23
+   add x20 x20 x21
+   mul x21 x13 x16
+   add x19 x19 x21
+   sltu x21 x19 x21
+   add x20 x20 x21
+   mul x13 x13 x14
+   mv x11 x17
+   add x19 x19 x18
+   sltu x21 x19 x18
+   add x20 x20 x21
+   mv x12 x19
+   add x13 x13 x20
+   andi x21 x13 -4
+   srli x23 x13 2
+   add x21 x21 x23
+   andi x13 x13 3
+   add x11 x11 x21
+   sltu x21 x11 x21
+   add x12 x12 x21
+   sltu x21 x12 x21
+   add x13 x13 x21
+   addi x22 x22 16
+   bne x22 x10 stp_poly1305_rv64_loop
+   li x21 0x3ff_ffff
+   and x17 x11 x21
+   sd x17 80(x8)
+   srli x17 x11 26
+   and x17 x17 x21
+   sd x17 88(x8)
+   srli x17 x11 52
+   slli x18 x12 12
+   or x17 x17 x18
+   and x17 x17 x21
+   sd x17 96(x8)
+   srli x17 x12 14
+   and x17 x17 x21
+   sd x17 104(x8)
+   srli x17 x12 40
+   slli x18 x13 24
+   or x17 x17 x18
+   sd x17 112(x8)
+   li x10 0
+   li x11 0
+   li x12 0
+   li x13 0
+   li x14 0
+   li x15 0
+   li x16 0
+   li x17 0
+   li x18 0
+   li x19 0
+   li x20 0
+   li x21 0
+   li x22 0
+   li x23 0
+   li x24 0
+   li x25 0
+   li x26 0
+   li x27 0
+   li x28 0
+   c.mv sp tp
+   c.ret
+
+***
+#fīnis
+
+/*  One 64-byte keystream block. The counter is the RFC's 32-bit block counter
+    and the nonce its 96-bit nonce, which is the shape TLS 1.3 uses.
+*/
+#vulgā prōcēdūra chacha20_block(@n8 key32; @n8 nonce12; n64 counter; @n8 out64;)
+{
+   @[16]n64 st = campō_adlocā<[16]n64,>(1,).i;
+   @[16]n64 wk = campō_adlocā<[16]n64,>(1,).i;
+
+   st[0]% = CHACHA_C0; st[1]% = CHACHA_C1; st[2]% = CHACHA_C2; st[3]% = CHACHA_C3;
+   dum n64 i = 0; i < 8 { st[4 + i]% = le32(key32, i * 4,); i += 1; }
+   st[12]% = counter & 0xFFFF_FFFF;
+   dum n64 i = 0; i < 3 { st[13 + i]% = le32(nonce12, i * 4,); i += 1; }
+
+   #sī (TARGET_CPU_AMD64 & ^STP_CHACHA_PORTABLE)
+      stp_chacha20_amd64_block(st, out64,);
+   #nisī
+      #sī ((TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2) & ^STP_CHACHA_PORTABLE)
+         chacha20_rv64_rounds(st, wk, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,);
+      #nisī
+      dum n64 i = 0; i < 16 { wk[i]% = st[i]%; i += 1; }
+      dum n64 round = 0; round < 10 {
+         chacha_qr(wk, 0, 4,  8, 12,);
+         chacha_qr(wk, 1, 5,  9, 13,);
+         chacha_qr(wk, 2, 6, 10, 14,);
+         chacha_qr(wk, 3, 7, 11, 15,);
+         chacha_qr(wk, 0, 5, 10, 15,);
+         chacha_qr(wk, 1, 6, 11, 12,);
+         chacha_qr(wk, 2, 7,  8, 13,);
+         chacha_qr(wk, 3, 4,  9, 14,);
+         round += 1;
+      }
+      #fīnis
+      dum n64 i = 0; i < 16 {
+         put_le32(out64, i * 4, (wk[i]% + st[i]%) & 0xFFFF_FFFF,);
+         i += 1;
+      }
+   #fīnis
+   // The initial state contains the raw key; do not leave it or the working
+   // state in a returned stack frame after an epoch key has been retired.
+   dum n64 i = 0; i < 16 { st[i]% = 0; wk[i]% = 0; i += 1; }
+}
+
+/*  in XOR keystream -> out, starting at the given block counter. in and out
+    may be the same buffer; nothing here reads a byte of out it has written.
+*/
+#sī (TARGET_CPU_AMD64 & ^STP_CHACHA_PORTABLE)
+// 0 = not probed yet, 1 = SSE2, 2 = AVX2. Tests may store 1 to force the SSE2 path.
+#vulgā variābilis n64 stp_chacha20_amd64_path;
+
+// Multi-block SIMD over the packed 32-bit state. Both paths read each 256-byte
+// (SSE2) or 512-byte (AVX2) span before writing it, so in == out still works.
+// With pk32 nonzero the block at `counter` becomes the 32-byte Poly1305 key and
+// the payload starts at counter + 1, all in one call.
+prōcēdūra chacha20_amd64_xor(@n8 key32; @n8 nonce12; n64 counter; @n8 in; n64 len; @n8 out; @n8 pk32;)
+{
+   @[18]n32 st = campō_adlocā<[18]n32,>(1,).i;
+   st[0]% = (n32)CHACHA_C0; st[1]% = (n32)CHACHA_C1; st[2]% = (n32)CHACHA_C2; st[3]% = (n32)CHACHA_C3;
+   dum n64 i = 0; i < 8 { st[4 + i]% = (n32)le32(key32, i * 4,); i += 1; }
+   st[12]% = (n32)(counter & 0xFFFF_FFFF);
+   dum n64 i = 0; i < 3 { st[13 + i]% = (n32)le32(nonce12, i * 4,); i += 1; }
+   n64 pk = (n64)pk32;
+   st[16]% = (n32)(pk & 0xFFFF_FFFF); st[17]% = (n32)(pk >> 32);
+   n64 path = stp_chacha20_amd64_path%;
+   sī path == 0 { path = 1 + stp_chacha20_amd64_avx2(1,); stp_chacha20_amd64_path% = path; }
+   // One AVX2 call for everything, tail included: a second SSE2 call for a short
+   // remainder measured slower than computing eight blocks for it.
+   sī path == 2 { stp_chacha20_amd64_xor8_avx2((@n32)st, in, out, len,); }
+   nisī { stp_chacha20_amd64_xor4((@n32)st, in, out, len,); }
+   dum n64 i = 0; i < 16 { st[i]% = 0; i += 1; }
+}
+#fīnis
+#vulgā prōcēdūra chacha20_xor(@n8 key32; @n8 nonce12; n64 counter; @n8 in; n64 len; @n8 out;)
+{
+   #sī (TARGET_CPU_AMD64 & ^STP_CHACHA_PORTABLE)
+   // A single block is cheaper through chacha20_block: the SIMD call's fixed
+   // cost (AC toggle, frame, eight-block minimum) exceeds one block's work.
+   sī len > 64 { chacha20_amd64_xor(key32, nonce12, counter, in, len, out, (@n8)0,); #refer; }
+   #fīnis
+   @[64]n8 ks = campō_adlocā<[64]n8,>(1,).i;
+   n64 done = 0;
+   #sī ((TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2) & ^STP_CHACHA_PORTABLE)
+   sī len >= 64 {
+      @[16]n64 st = campō_adlocā<[16]n64,>(1,).i;
+      @[18]n64 wk = campō_adlocā<[18]n64,>(1,).i;
+      st[0]% = CHACHA_C0; st[1]% = CHACHA_C1; st[2]% = CHACHA_C2; st[3]% = CHACHA_C3;
+      dum n64 i = 0; i < 8 { st[4 + i]% = le32(key32, i * 4,); i += 1; }
+      dum n64 i = 0; i < 3 { st[13 + i]% = le32(nonce12, i * 4,); i += 1; }
+      dum len - done >= 64 {
+         st[12]% = (counter + done / 64) & 0xFFFF_FFFF;
+         wk[16]% = (n64)(in + (@n8)done); wk[17]% = (n64)(out + (@n8)done);
+         chacha20_rv64_xor64(st, wk, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,);
+         done += 64;
+      }
+      dum n64 i = 0; i < 16 { st[i]% = 0; wk[i]% = 0; i += 1; }
+   }
+   #fīnis
+   dum done < len {
+      chacha20_block(key32, nonce12, counter + done / 64, (@n8)ks,);
+      n64 take = len - done;
+      sī take > 64 { take = 64; }
+      dum n64 i = 0; i < take {
+         (out + (@n8)(done + i))% = (in + (@n8)(done + i))% ^ ks[i]%;
+         i += 1;
+      }
+      done += take;
+   }
+   dum n64 i = 0; i < 64 { ks[i]% = 0; i += 1; }
+}
+
+// --------------------------------------------------------------- Poly1305
+
+#vulgā plexus Poly1305_Ctx {
+   [5]n64 r;       // the clamped key, radix 2^26
+   [5]n64 s;       // r[1..4] * 5, precomputed
+   [5]n64 h;       // the accumulator
+   [4]n64 pad;     // the second half of the key, added at the end
+   [16]n8 buf;     // a partial block between updates
+   n64 buf_len;
+}
+
+prius POLY_MASK = 0x3FF_FFFF;   // 26 bits
+
+#vulgā prōcēdūra poly1305_init(@Poly1305_Ctx c; @n8 key32;)
+{
+   n64 t0 = le32(key32, 0,); n64 t1 = le32(key32, 4,);
+   n64 t2 = le32(key32, 8,); n64 t3 = le32(key32, 12,);
+
+   // The clamp of RFC 8439 2.5, folded into the limb split.
+   c.r[0]% = t0 & 0x3FF_FFFF;
+   c.r[1]% = ((t0 >> 26) | (t1 << 6)) & 0x3FF_FF03;
+   c.r[2]% = ((t1 >> 20) | (t2 << 12)) & 0x3FF_C0FF;
+   c.r[3]% = ((t2 >> 14) | (t3 << 18)) & 0x3F0_3FFF;
+   c.r[4]% = ((t3 >> 8) & 0xF_FFFF);          // 20 bits, not 24
+
+   dum n64 i = 1; i < 5 { c.s[i]% = c.r[i]% * 5; i += 1; }
+   c.s[0]% = 0;
+
+   dum n64 i = 0; i < 5 { c.h[i]% = 0; i += 1; }
+   dum n64 i = 0; i < 4 { c.pad[i]% = le32(key32, 16 + i * 4,); i += 1; }
+   c.buf_len% = 0;
+}
+
+// One whole 16-byte block into the accumulator. hibit is 1 for a full block
+// and 0 for the final short one, which carries its own padding instead.
+prōcēdūra poly1305_block(@Poly1305_Ctx c; @n8 m; n64 hibit;)
+{
+   n64 t0 = le32(m, 0,); n64 t1 = le32(m, 4,);
+   n64 t2 = le32(m, 8,); n64 t3 = le32(m, 12,);
+
+   n64 h0 = c.h[0]% + (t0 & POLY_MASK);
+   n64 h1 = c.h[1]% + (((t0 >> 26) | (t1 << 6)) & POLY_MASK);
+   n64 h2 = c.h[2]% + (((t1 >> 20) | (t2 << 12)) & POLY_MASK);
+   n64 h3 = c.h[3]% + (((t2 >> 14) | (t3 << 18)) & POLY_MASK);
+   n64 h4 = c.h[4]% + ((t3 >> 8) | (hibit << 24));
+
+   n64 r0 = c.r[0]%; n64 r1 = c.r[1]%; n64 r2 = c.r[2]%;
+   n64 r3 = c.r[3]%; n64 r4 = c.r[4]%;
+   n64 s1 = c.s[1]%; n64 s2 = c.s[2]%; n64 s3 = c.s[3]%; n64 s4 = c.s[4]%;
+
+   n64 d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+   n64 d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+   n64 d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+   n64 d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+   n64 d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+   n64 carry = d0 >> 26; h0 = d0 & POLY_MASK;
+   d1 += carry; carry = d1 >> 26; h1 = d1 & POLY_MASK;
+   d2 += carry; carry = d2 >> 26; h2 = d2 & POLY_MASK;
+   d3 += carry; carry = d3 >> 26; h3 = d3 & POLY_MASK;
+   d4 += carry; carry = d4 >> 26; h4 = d4 & POLY_MASK;
+   h0 += carry * 5; carry = h0 >> 26; h0 = h0 & POLY_MASK;
+   h1 += carry;
+
+   c.h[0]% = h0; c.h[1]% = h1; c.h[2]% = h2; c.h[3]% = h3; c.h[4]% = h4;
+}
+
+#vulgā prōcēdūra poly1305_update(@Poly1305_Ctx c; @n8 m; n64 len;)
+{
+   n64 at = 0;
+   sī c.buf_len% {
+      dum c.buf_len% < 16 && at < len {
+         c.buf[c.buf_len%]% = (m + (@n8)at)%;
+         c.buf_len% += 1; at += 1;
+      }
+      sī c.buf_len% == 16 {
+         poly1305_block(c, (@n8)c.buf, 1,);
+         c.buf_len% = 0;
+      }
+   }
+   #sī (TARGET_CPU_AMD64 & ^STP_POLY1305_PORTABLE)
+      // Keep h in registers across full blocks; partial/final blocks and the
+      // context layout, canonical reduction and clearing remain portable.
+      n64 blocks = (len - at) >> 4;
+      sī blocks { stp_poly1305_amd64_blocks((@n64)c.r, m + (@n8)at, blocks,); }
+      at += blocks << 4;
+   #nisī
+      #sī ((TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2) & ^STP_POLY1305_PORTABLE & ^STP_CHACHA_PORTABLE)
+         n64 blocks = (len - at) >> 4;
+         sī blocks { stp_poly1305_rv64_blocks((@n64)c.r, m + (@n8)at, blocks, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,); }
+         at += blocks << 4;
+      #fīnis
+      dum len - at >= 16 {
+         poly1305_block(c, m + (@n8)at, 1,);
+         at += 16;
+      }
+   #fīnis
+   dum at < len {
+      c.buf[c.buf_len%]% = (m + (@n8)at)%;
+      c.buf_len% += 1; at += 1;
+   }
+}
+
+#vulgā prōcēdūra poly1305_final(@Poly1305_Ctx c; @n8 tag16;)
+{
+   sī c.buf_len% {
+      n64 i = c.buf_len%;
+      c.buf[i]% = 1;
+      i += 1;
+      dum i < 16 { c.buf[i]% = 0; i += 1; }
+      poly1305_block(c, (@n8)c.buf, 0,);
+   }
+
+   n64 h0 = c.h[0]%; n64 h1 = c.h[1]%; n64 h2 = c.h[2]%;
+   n64 h3 = c.h[3]%; n64 h4 = c.h[4]%;
+
+   n64 carry = h1 >> 26; h1 = h1 & POLY_MASK;
+   h2 += carry; carry = h2 >> 26; h2 = h2 & POLY_MASK;
+   h3 += carry; carry = h3 >> 26; h3 = h3 & POLY_MASK;
+   h4 += carry; carry = h4 >> 26; h4 = h4 & POLY_MASK;
+   h0 += carry * 5; carry = h0 >> 26; h0 = h0 & POLY_MASK;
+   h1 += carry;
+
+   /*  h + 5 tells us whether h >= p = 2^130 - 5, and the answer must be used
+       without a branch: g4 borrows below zero exactly when it does not, and
+       the sign bit of the n64 wrap-around is the mask that selects between
+       them. No comparison, no branch, nothing a timing observer can read.
+   */
+   n64 g0 = h0 + 5; carry = g0 >> 26; g0 = g0 & POLY_MASK;
+   n64 g1 = h1 + carry; carry = g1 >> 26; g1 = g1 & POLY_MASK;
+   n64 g2 = h2 + carry; carry = g2 >> 26; g2 = g2 & POLY_MASK;
+   n64 g3 = h3 + carry; carry = g3 >> 26; g3 = g3 & POLY_MASK;
+   n64 g4 = h4 + carry - (1 << 26);
+
+   n64 mask = (g4 >> 63) - 1;          // all ones when g4 did not borrow
+   g0 = g0 & mask; g1 = g1 & mask; g2 = g2 & mask;
+   g3 = g3 & mask; g4 = g4 & mask;
+   n64 nmask = mask ^ 0xFFFF_FFFF_FFFF_FFFF;
+   h0 = (h0 & nmask) | g0; h1 = (h1 & nmask) | g1; h2 = (h2 & nmask) | g2;
+   h3 = (h3 & nmask) | g3; h4 = (h4 & nmask) | g4;
+
+   // Back to four 32-bit words, then add the key's second half.
+   h0 = (h0 | (h1 << 26)) & 0xFFFF_FFFF;
+   h1 = ((h1 >> 6) | (h2 << 20)) & 0xFFFF_FFFF;
+   h2 = ((h2 >> 12) | (h3 << 14)) & 0xFFFF_FFFF;
+   h3 = ((h3 >> 18) | (h4 << 8)) & 0xFFFF_FFFF;
+
+   n64 f = h0 + c.pad[0]%; h0 = f & 0xFFFF_FFFF;
+   f = h1 + c.pad[1]% + (f >> 32); h1 = f & 0xFFFF_FFFF;
+   f = h2 + c.pad[2]% + (f >> 32); h2 = f & 0xFFFF_FFFF;
+   f = h3 + c.pad[3]% + (f >> 32); h3 = f & 0xFFFF_FFFF;
+
+   put_le32(tag16, 0, h0,); put_le32(tag16, 4, h1,);
+   put_le32(tag16, 8, h2,); put_le32(tag16, 12, h3,);
+
+   dum n64 i = 0; i < 5 { c.h[i]% = 0; c.r[i]% = 0; c.s[i]% = 0; i += 1; }
+   dum n64 i = 0; i < 4 { c.pad[i]% = 0; i += 1; }
+   dum n64 i = 0; i < 16 { c.buf[i]% = 0; i += 1; }
+   c.buf_len% = 0;
+}
+
+#vulgā prōcēdūra poly1305(@n8 key32; @n8 m; n64 len; @n8 tag16;)
+{
+   @Poly1305_Ctx c = campō_adlocā<Poly1305_Ctx,>(1,).i;
+   poly1305_init(c, key32,);
+   poly1305_update(c, m, len,);
+   poly1305_final(c, tag16,);
+}
+
+// ------------------------------------------------------------------- AEAD
+
+// The authenticated input of RFC 8439 2.8: aad || pad16 || ct || pad16 ||
+// len(aad) || len(ct), both lengths little-endian 64-bit.
+prōcēdūra aead_mac(@n8 poly_key; @n8 aad; n64 aad_len; @n8 ct; n64 ct_len; @n8 tag16;)
+{
+   @Poly1305_Ctx c = campō_adlocā<Poly1305_Ctx,>(1,).i;
+   // Every segment is padded to whole blocks, so each update is a multiple of 16
+   // and goes straight to the bulk block routine: the aad tail, the ct tail and
+   // the lengths are assembled here instead of in the context's partial buffer.
+   @[48]n8 tail = campō_adlocā<[48]n8,>(1,).i;
+   dum n64 i = 0; i < 48 { tail[i]% = 0; i += 1; }
+
+   poly1305_init(c, poly_key,);
+   n64 full = aad_len - (aad_len & 15);
+   sī full { poly1305_update(c, aad, full,); }
+   sī aad_len & 15 {
+      dum n64 i = 0; i < (aad_len & 15) { tail[32 + i]% = (aad + (@n8)(full + i))%; i += 1; }
+      poly1305_update(c, (@n8)tail + (@n8)32, 16,);
+   }
+   full = ct_len - (ct_len & 15);
+   sī full { poly1305_update(c, ct, full,); }
+   n64 at = 16;
+   sī ct_len & 15 {
+      at = 0;
+      dum n64 i = 0; i < (ct_len & 15) { tail[i]% = (ct + (@n8)(full + i))%; i += 1; }
+   }
+   put_le32((@n8)tail, 16, aad_len & 0xFFFF_FFFF,);
+   put_le32((@n8)tail, 20, (aad_len >> 32) & 0xFFFF_FFFF,);
+   put_le32((@n8)tail, 24, ct_len & 0xFFFF_FFFF,);
+   put_le32((@n8)tail, 28, (ct_len >> 32) & 0xFFFF_FFFF,);
+   poly1305_update(c, (@n8)tail + (@n8)at, 32 - at,);
+   poly1305_final(c, tag16,);
+}
+
+// The one-time Poly1305 key is the first 32 bytes of the keystream block at
+// counter 0; the payload starts at counter 1. Never reuse a (key, nonce).
+prōcēdūra aead_poly_key(@n8 key32; @n8 nonce12; @n8 out32;)
+{
+   @[64]n8 blk = campō_adlocā<[64]n8,>(1,).i;
+   chacha20_block(key32, nonce12, 0, (@n8)blk,);
+   dum n64 i = 0; i < 32 { (out32 + (@n8)i)% = blk[i]%; i += 1; }
+   dum n64 i = 0; i < 64 { blk[i]% = 0; i += 1; }
+}
+
+#vulgā prōcēdūra chacha20_poly1305_encrypt(@n8 key32; @n8 nonce12;
+   @n8 aad; n64 aad_len; @n8 pt; n64 len; @n8 ct; @n8 tag16;)
+{
+   @[32]n8 pk = campō_adlocā<[32]n8,>(1,).i;
+   #sī (TARGET_CPU_AMD64 & ^STP_CHACHA_PORTABLE)
+   // Poly1305 key (counter 0) and payload (counter 1..) in one SIMD pass.
+   chacha20_amd64_xor(key32, nonce12, 0, pt, len, ct, (@n8)pk,);
+   #nisī
+   aead_poly_key(key32, nonce12, (@n8)pk,);
+   chacha20_xor(key32, nonce12, 1, pt, len, ct,);
+   #fīnis
+   aead_mac((@n8)pk, aad, aad_len, ct, len, tag16,);
+   dum n64 i = 0; i < 32 { pk[i]% = 0; i += 1; }
+}
+
+/*  Answers 0 and writes NOTHING to pt when the tag is wrong. That ordering is
+    the whole security property of a decrypt: a caller must never be handed
+    bytes it might act on before they are known to be authentic, and a caller
+    that is handed nothing cannot forget to check the return value.
+*/
+#vulgā prōcēdūra chacha20_poly1305_decrypt(@n8 key32; @n8 nonce12;
+   @n8 aad; n64 aad_len; @n8 ct; n64 len; @n8 pt; @n8 tag16; -> n1;)
+{
+   @[32]n8 pk = campō_adlocā<[32]n8,>(1,).i;
+   @[16]n8 want = campō_adlocā<[16]n8,>(1,).i;
+   aead_poly_key(key32, nonce12, (@n8)pk,);
+   aead_mac((@n8)pk, aad, aad_len, ct, len, (@n8)want,);
+
+   // Constant time: every byte is compared, and the answer is one test.
+   n64 diff = 0;
+   dum n64 i = 0; i < 16 { diff = diff | (n64)(want[i]% ^ (tag16 + (@n8)i)%); i += 1; }
+   dum n64 i = 0; i < 16 { want[i]% = 0; i += 1; }
+   sī diff { dum n64 i = 0; i < 32 { pk[i]% = 0; i += 1; } #refer 0; }
+
+   chacha20_xor(key32, nonce12, 1, ct, len, pt,);
+   dum n64 i = 0; i < 32 { pk[i]% = 0; i += 1; }
+   #refer 1;
+}
+
+// ------------------------------------------------------------------- DEMO
+
+#sī (DEMO)
+   #invocā "print.lbc"
+   #invocā "strings.lbc"
+
+   #sī (TARGET_CPU_AMD64)
+     #invocā "unix_platform.lbc" nexibus { program_start = my_program_start; }
+   #nisī
+     #invocā "serenum_platform.lbc" nexibus { program_start = my_program_start; }
+     #vulgā prīncipium_jussuum;
+   #fīnis
+
+   // RFC 8439 2.8.2: the AEAD example, key/nonce/aad/plaintext and its answer.
+   commūnis [?]n8 v_key = n8.[ 0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f, ];
+   commūnis [?]n8 v_nonce = n8.[ 0x07,0x00,0x00,0x00,0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47, ];
+   commūnis [?]n8 v_aad = n8.[ 0x50,0x51,0x52,0x53,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7, ];
+   commūnis [?]n8 v_pt = n8.[
+      0x4c,0x61,0x64,0x69,0x65,0x73,0x20,0x61,0x6e,0x64,0x20,0x47,0x65,0x6e,0x74,0x6c,
+      0x65,0x6d,0x65,0x6e,0x20,0x6f,0x66,0x20,0x74,0x68,0x65,0x20,0x63,0x6c,0x61,0x73,
+      0x73,0x20,0x6f,0x66,0x20,0x27,0x39,0x39,0x3a,0x20,0x49,0x66,0x20,0x49,0x20,0x63,
+      0x6f,0x75,0x6c,0x64,0x20,0x6f,0x66,0x66,0x65,0x72,0x20,0x79,0x6f,0x75,0x20,0x6f,
+      0x6e,0x6c,0x79,0x20,0x6f,0x6e,0x65,0x20,0x74,0x69,0x70,0x20,0x66,0x6f,0x72,0x20,
+      0x74,0x68,0x65,0x20,0x66,0x75,0x74,0x75,0x72,0x65,0x2c,0x20,0x73,0x75,0x6e,0x73,
+      0x63,0x72,0x65,0x65,0x6e,0x20,0x77,0x6f,0x75,0x6c,0x64,0x20,0x62,0x65,0x20,0x69,
+      0x74,0x2e, ];
+
+   // RFC 8439 2.5.2: the Poly1305 example, key and message.
+   commūnis [?]n8 p_key = n8.[ 0x85,0xd6,0xbe,0x78,0x57,0x55,0x6d,0x33,0x7f,0x44,0x52,0xfe,0x42,0xd5,0x06,0xa8,0x01,0x03,0x80,0x8a,0xfb,0x0d,0xb2,0xfd,0x4a,0xbf,0xf6,0xaf,0x41,0x49,0xf5,0x1b, ];
+   commūnis [?]n8 p_msg = n8.[ 0x43,0x72,0x79,0x70,0x74,0x6f,0x67,0x72,0x61,0x70,0x68,0x69,0x63,0x20,0x46,0x6f,0x72,0x75,0x6d,0x20,0x52,0x65,0x73,0x65,0x61,0x72,0x63,0x68,0x20,0x47,0x72,0x6f,0x75,0x70, ];
+
+   // RFC 8439 2.4.2: ChaCha20 encryption, same plaintext as the AEAD example.
+   commūnis [?]n8 c_key = n8.[ 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f, ];
+   commūnis [?]n8 c_nonce = n8.[ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x4a,0x00,0x00,0x00,0x00, ];
+
+   prōcēdūra print_hex(@n8 bytes; n64 n;) {
+      []n8 hexbuf = campō_adlocā<n8,>(1024,);
+      dum n64 i = 0; i < n {
+         n64 b = (n64)((bytes + (@n8)i)%);
+         n64 hi = b >> 4; n64 lo = b & 15;
+         sī hi < 10 { hexbuf[2 * i]% = (n8)(48 + hi); } nisī { hexbuf[2 * i]% = (n8)(87 + hi); }
+         sī lo < 10 { hexbuf[2 * i + 1]% = (n8)(48 + lo); } nisī { hexbuf[2 * i + 1]% = (n8)(87 + lo); }
+         i += 1;
+      }
+      print("{}\n", format_unicode(hexbuf[0:2 * n],),);
+   }
+
+   prōcēdūra my_program_start() {
+      // --- Poly1305, RFC 8439 2.5.2
+      @[16]n8 tag = campō_adlocā<[16]n8,>(1,).i;
+      poly1305((@n8)p_key, (@n8)p_msg, p_msg.m, (@n8)tag,);
+      print("poly1305 ",); print_hex((@n8)tag, 16,);
+      print("expected a8061dc1305136c6c22b8baf0c0127a9\n",);
+
+      // --- ChaCha20 keystream, RFC 8439 2.4.2
+      @[128]n8 ks = campō_adlocā<[128]n8,>(1,).i;
+      @[128]n8 zero = campō_adlocā<[128]n8,>(1,).i;
+      dum n64 i = 0; i < 128 { zero[i]% = 0; i += 1; }
+      chacha20_xor((@n8)c_key, (@n8)c_nonce, 1, (@n8)zero, 64, (@n8)ks,);
+      print("chacha20 ",); print_hex((@n8)ks, 32,);
+      print("expected 224f51f3401bd9e12fde276fb8631ded8c131f823d2c06e27e4fcaec9ef3cf78\n",);
+
+      // --- AEAD encrypt, RFC 8439 2.8.2
+      @[128]n8 ct = campō_adlocā<[128]n8,>(1,).i;
+      @[128]n8 back = campō_adlocā<[128]n8,>(1,).i;
+      chacha20_poly1305_encrypt((@n8)v_key, (@n8)v_nonce, (@n8)v_aad, v_aad.m,
+                                (@n8)v_pt, v_pt.m, (@n8)ct, (@n8)tag,);
+      print("aead ct  ",); print_hex((@n8)ct, 32,);
+      print("expected d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\n",);
+      print("aead tag ",); print_hex((@n8)tag, 16,);
+      print("expected 1ae10b594f09e26a7e902ecbd0600691\n",);
+
+      // --- decrypt round trip, and a forgery that must be refused
+      n1 ok = chacha20_poly1305_decrypt((@n8)v_key, (@n8)v_nonce, (@n8)v_aad, v_aad.m,
+                                        (@n8)ct, v_pt.m, (@n8)back, (@n8)tag,);
+      n64 same = 1;
+      dum n64 i = 0; i < v_pt.m { sī back[i]% != v_pt[i]% { same = 0; } i += 1; }
+      print("decrypt ok={} plaintext_matches={} (expected 1 and 1)\n", (n64)ok, same,);
+
+      tag[0]% = tag[0]% ^ 1;
+      n1 forged = chacha20_poly1305_decrypt((@n8)v_key, (@n8)v_nonce, (@n8)v_aad, v_aad.m,
+                                            (@n8)ct, v_pt.m, (@n8)back, (@n8)tag,);
+      print("forged tag ok={} (expected 0)\n", (n64)forged,);
+   }
+
+#fīnis

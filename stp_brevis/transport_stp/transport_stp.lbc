@@ -1,0 +1,359 @@
+// The public STP API. One context per UDP port (Linux: the library owns the socket;
+// Serenum: the application moves the datagrams), driven by one thread:
+//
+//    #invocā "../transport_stp/transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+//    @n8 mem=stp_linux_memory_init(1073741824,67108864,);    // Serenum: stp_memory_init(space,limit,)
+//    @Stp_Context_Config c=...; zero it, set c.linux_port%, stp_context_config_default(c,max_message,);
+//    @STPCtx s=stp_context_init_linux(mem,c,);               // Serenum: stp_context_init(mem,c,)
+//    stp_try_listen(s,id,); stp_try_connect(s,id,remote,);
+//    loop: stp_linux_pump_ingest / _epoch / _wait, stp_next_event + stp_free_event,
+//          (Serenum, no socket: stp_serenum_pump_ingest(s,source,datagram,) per
+//          received datagram, _epoch, stp_serenum_pump_drain until 0 and send
+//          each, wait for input or stp_serenum_pump_next_wakeup)
+//          stp_alloc + stp_send_message + stp_free
+//    stp_destroy(s,); stp_memory_cleanup(mem,);
+//
+// Only stp_linux_memory_init/stp_memory_init and the try_ procedures report
+// ordinary failure; misuse and unrecoverable I/O assert (adfirmā).
+#invocā "context.lbc"
+#invocā "endpoint.lbc"
+#invocā "memory.lbc"
+#invocā "wire.lbc"
+#invocā "address_text.lbc"
+#invocā "pq_wire.lbc"
+#invocā "noise.lbc"
+#invocā "../fulcra/x25519.lbc"
+#vulgā Stp_Context_Config; #vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā stp_context_config_default;
+#vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Address; #vulgā Stp_Endpoint_Event; #vulgā Stp_Endpoint_Key; #vulgā Stp_Endpoint_Stats;
+#vulgā STP_MAGIC1_NOISE; #vulgā STP_MAGIC1_PQ; #vulgā stp_x25519_public;
+#vulgā stp_parse_endpoint_address; #vulgā stp_format_endpoint_address;
+// The event handed out by stp_next_event lives first in the context, so
+// stp_free_event needs only the event. Everything else is private state.
+#vulgā plexus STPCtx { Stp_Endpoint_Event event; n64 held; @n8 state; }
+// Connected peers by the association's 64-byte handshake hash.
+plexus Ctx_Peer { [64]n8 hash; Stp_Endpoint_Key key; n64 live; }
+
+#sī (TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT)
+#invocā "linux/memory.lbc"
+#invocā "linux/frame.lbc"
+#invocā "pump/linux_sockets.lbc"
+#invocā "../fulcra/stp_linux_native.lbc"
+plexus Ctx_State { Stp_Context context; @Stp_Memory memory; []Ctx_Peer peers; n64 port; Stp_Linux_Frame frame; @n8 pq_memory; n64 pq_bytes; }
+// RAW monotonic nanoseconds, the clock every `until` below is measured on.
+#vulgā prōcēdūra stp_now(-> n64;) { #refer stp_linux_now(); }
+// Reserve `reservation` bytes of address space, back at most `limit`. 0 on failure.
+#vulgā prōcēdūra stp_linux_memory_init(n64 reservation; n64 limit; -> @n8;) { #refer stp_linux_memory_new(reservation,limit,); }
+#vulgā prōcēdūra stp_memory_cleanup(@n8 memory;) { adfirmā(stp_linux_memory_delete(memory,),); }
+#nisī
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#invocā "../fulcra/serenum_udp.lbc"
+#invocā "serenum/memory.lbc"
+#fīnis
+#invocā "serenum/frame.lbc"
+#invocā "pump/frame.lbc"
+#invocā "pump/raw_ring.lbc"
+#invocā "pump/dispatch.lbc"
+#invocā "../fulcra/stp_udp_packet.lbc"
+// A UDP peer address: IPv6 (IPv4 as ::ffff:a.b.c.d) and port.
+#vulgā plexus Stp_Udp_Address { [16]n8 ip; n64 port; }
+// No socket on Serenum: the caller moves datagrams. The pump writes raw
+// IPv6/UDP packets into a private TX ring; stp_serenum_pump_drain unwraps them.
+prius CTX_TX_BYTES = 0x80000;
+plexus Ctx_State {
+   Stp_Context context; @Stp_Memory memory; []Ctx_Peer peers; n64 port;
+   Stp_Serenum_Frame frame; Stp_Raw_Ring tx; @n8 tx_data; Stp_Udp_Route route; Stp_Udp_Packet packet;
+   @n8 pq_memory; n64 pq_bytes;
+}
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#vulgā prōcēdūra stp_now(-> n64;) { #refer stp_serenum_now(); }
+prōcēdūra ctx_entropy(@n8 data; n64 len; -> n1;) { #refer stp_serenum_frame_entropy(data,len,); }
+// space: an address-space window (e.g. global_address_space_reserve_aligned),
+// limit: the most bytes ever backed. 0 on failure.
+#vulgā prōcēdūra stp_memory_init([]n8 space; n64 limit; -> @n8;) { #refer stp_serenum_memory_new(space,limit,); }
+#vulgā prōcēdūra stp_memory_cleanup(@n8 memory;) { adfirmā(stp_serenum_memory_delete(memory,),); }
+#nisī
+// The socketless API built for a host CPU (tests): Linux clock and entropy;
+// stp_memory_init reserves space.m bytes itself (space.i must be 0).
+#invocā "linux/memory.lbc"
+#invocā "../fulcra/stp_linux_native.lbc"
+#vulgā prōcēdūra stp_now(-> n64;) { #refer stp_linux_now(); }
+prōcēdūra ctx_entropy(@n8 data; n64 len; -> n1;) { #refer stp_linux_random(data,len,); }
+#vulgā prōcēdūra stp_memory_init([]n8 space; n64 limit; -> @n8;) { adfirmā(space.i==0,); #refer stp_linux_memory_new(space.m,limit,); }
+#vulgā prōcēdūra stp_memory_cleanup(@n8 memory;) { adfirmā(stp_linux_memory_delete(memory,),); }
+#fīnis
+#fīnis
+
+// A Noise identity's cached public key must be X25519(secret) and a pqIK3
+// identity's the id derived from its 32-byte seed: handshakes use it as is.
+// There is no plaintext identity.
+prōcēdūra ctx_valid_identity(@Stp_Endpoint_Identity id; -> n1;)
+{
+   sī id==0 { #refer 0; } sī id.magic%!=STP_MAGIC1_NOISE && id.magic%!=STP_MAGIC1_PQ { #refer 0; }
+   []n8 pub=campō_adlocā<n8,>(32,);
+   sī id.magic%==STP_MAGIC1_PQ { stp_pq_identity_public(id.secret[0],pub.i,); } nisī { stp_x25519_public(id.secret[0],pub.i,); }
+   #refer stp_equal(pub.i,id.public_key[0],32,);
+}
+// A pqIK3 identity from a 32-byte seed (Rust new_keypair_from_connect_magic1_with_seed).
+#vulgā prōcēdūra stp_pq_identity_init(@Stp_Endpoint_Identity id; @n8 seed32;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,); id.magic%=STP_MAGIC1_PQ;
+   stp_copy(id.secret[0],seed32,32,); stp_pq_identity_public(seed32,id.public_key[0],);
+}
+prōcēdūra ctx_state(@STPCtx s; -> @Ctx_State;) { adfirmā(s!=0 && s.state%!=0,); #refer (@Ctx_State)s.state%; }
+prōcēdūra ctx_endpoint(@STPCtx s; -> @Stp_Endpoint;) { #refer (@Stp_Endpoint)ctx_state(s,).context.endpoint%; }
+// The context's Stp_Endpoint as an address, for tests and diagnostics that read
+// connection internals (cast it after #invocā "endpoint.lbc").
+#vulgā prōcēdūra stp_ctx_endpoint_address(@STPCtx s; -> n64;) { #refer (n64)ctx_endpoint(s,); }
+// The context object and its peer table, from STP memory. Before the platform.
+prōcēdūra ctx_create(@n8 memory; @Stp_Context_Config c; -> @STPCtx;)
+{
+   adfirmā(memory!=0 && c!=0 && c.peers%!=0,);
+   @Stp_Memory m=(@Stp_Memory)memory;
+   @STPCtx s=(@STPCtx)stp_memory_alloc(m,quot_octētī(STPCtx),); adfirmā(s,);
+   memoriam_statue([]STPCtx.{.i=s;.m=1;},0,);
+   @Ctx_State st=(@Ctx_State)stp_memory_alloc(m,quot_octētī(Ctx_State),); adfirmā(st,);
+   memoriam_statue([]Ctx_State.{.i=st;.m=1;},0,); s.state%=(@n8)st; st.memory%=m;
+   @Ctx_Peer peers=(@Ctx_Peer)stp_memory_alloc(m,quot_octētī(Ctx_Peer)*c.peers%,); adfirmā(peers,);
+   st.peers%=[]Ctx_Peer.{.i=peers;.m=c.peers%;}; memoriam_statue(st.peers%,0,);
+   adfirmā(stp_context_setup(st.context,memory,c,0,0,),);
+   #refer s;
+}
+
+#sī (TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT)
+// Opens and owns the UDP socket: c.linux_ip (zero: :: dual-stack), c.linux_port (0: ephemeral).
+#vulgā prōcēdūra stp_context_init_linux(@n8 memory; @Stp_Context_Config c; -> @STPCtx;)
+{
+   @STPCtx s=ctx_create(memory,c,); @Ctx_State st=ctx_state(s,);
+   s64 fd=stp_udp_open(c.linux_ip[0],c.linux_port%,); adfirmā(fd>=0,);
+   @Stp_Udp_Packet local=campō_adlocā<Stp_Udp_Packet,>(1,).i; memoriam_statue([]Stp_Udp_Packet.{.i=local;.m=1;},0,);
+   adfirmā(stp_udp_local(fd,local,)==0,); st.port%=local.port%;
+   adfirmā(stp_linux_frame_init(st.frame,memory,st.context.endpoint%,fd,64,4,),);
+   #refer s;
+}
+// Read at most `packets` datagrams, stopping at `until` (stp_now clock).
+#vulgā prōcēdūra stp_linux_pump_ingest(@STPCtx s; n64 packets; n64 until;)
+{ @Ctx_State st=ctx_state(s,); stp_linux_frame_ingest(st.frame,packets,until,); adfirmā(st.frame.error%==0,); }
+// Protocol work: timers, handshakes, sends, at most max_work units before `until`.
+#vulgā prōcēdūra stp_linux_pump_epoch(@STPCtx s; n64 until; n64 max_work;)
+{ @Ctx_State st=ctx_state(s,); stp_linux_frame_epoch(st.frame,until,max_work,); adfirmā(st.frame.error%==0,); }
+// Sleep until input, the context's next deadline, or `until`, whichever is first.
+#vulgā prōcēdūra stp_linux_pump_wait(@STPCtx s; n64 until;)
+{ @Ctx_State st=ctx_state(s,); adfirmā(stp_linux_frame_wait(st.frame,until,)>=0,); }
+prōcēdūra ctx_close(@Ctx_State st; -> n1;) { #refer stp_linux_frame_close(st.frame,); }
+prōcēdūra ctx_closed(@Ctx_State st; -> n1;) { #refer st.frame.state%==0; }
+prōcēdūra ctx_free_platform(@Ctx_State st;) {}
+// The UDP port the context is bound to: the configured port, or the one the
+// system chose when it was 0. Publish it in the listener's address.
+#vulgā prōcēdūra stp_local_port(@STPCtx s; -> n16;) { #refer (n16)ctx_state(s,).port%; }
+#nisī
+prōcēdūra ctx_acquire(@n8 context; -> @Stp_Raw_Ring;) { #refer ((@Ctx_State)context).tx; }
+prōcēdūra ctx_release(@n8 context; @Stp_Raw_Ring ring;) {}
+// The largest datagram stp_serenum_pump_drain hands out (an IPv6 minimum-MTU
+// path: 1500 - 40 IPv6 - 8 UDP).
+#vulgā prius STP_SERENUM_DATAGRAM_MAX = 1452;
+// A context without a socket: the caller hands received datagrams in with
+// stp_serenum_pump_ingest and sends what stp_serenum_pump_drain gives out.
+#vulgā prōcēdūra stp_context_init(@n8 memory; @Stp_Context_Config c; -> @STPCtx;)
+{
+   @STPCtx s=ctx_create(memory,c,); @Ctx_State st=ctx_state(s,);
+   // The pump wants a local port for its (discarded) IPv6/UDP headers.
+   st.port%=1;
+   st.tx_data%=stp_memory_alloc(st.memory%,CTX_TX_BYTES+16,); adfirmā(st.tx_data%,);
+   memoriam_statue([]n8.{st.tx_data%,CTX_TX_BYTES+16,},0,);
+   adfirmā(stp_raw_ring_init(st.tx,st.tx_data%,CTX_TX_BYTES,(@n64)(st.tx_data%+(@n8)CTX_TX_BYTES),(@n64)(st.tx_data%+(@n8)(CTX_TX_BYTES+8)),),);
+   @Stp_Frame_IO io=campō_adlocā<Stp_Frame_IO,>(1,).i; memoriam_statue([]Stp_Frame_IO.{.i=io;.m=1;},0,);
+   io.context%=(@n8)st; io.clock%=stp_now; io.entropy%=ctx_entropy; io.acquire_tx%=ctx_acquire; io.release_tx%=ctx_release;
+   io.local_port%=st.port%; io.raw_ceiling%=STP_SERENUM_DATAGRAM_MAX+48;
+   adfirmā(stp_serenum_frame_init(st.frame,memory,st.context.endpoint%,io,64,4,st.route,),);
+   #refer s;
+}
+// One received datagram (copied in). 0: the receive path is full now; hand it
+// in again after an epoch, or drop it (UDP).
+#vulgā prōcēdūra stp_serenum_pump_ingest(@STPCtx s; @Stp_Udp_Address source; []n8 datagram; -> n1;)
+{
+   @Ctx_State st=ctx_state(s,); adfirmā(source!=0 && datagram.m<=9216,);
+   @Stp_Udp_Packet packet=st.packet; memoriam_statue([]Stp_Udp_Packet.{.i=packet;.m=1;},0,);
+   packet.data%=datagram.i; packet.capacity%=datagram.m; packet.length%=datagram.m; packet.port%=source.port%; packet.timestamp_ns%=stp_now();
+   stp_copy(packet.ip[0],source.ip[0],16,);
+   #refer st.route.ingest%(st.route.context%,packet,);
+}
+// Protocol work: timers, handshakes, sends, at most max_work units before `until`.
+#vulgā prōcēdūra stp_serenum_pump_epoch(@STPCtx s; n64 until; n64 max_work;)
+{ @Ctx_State st=ctx_state(s,); stp_serenum_frame_epoch(st.frame,until,max_work,); adfirmā(stp_serenum_frame_error(st.frame,)==0,); }
+// The next datagram to send: copies it into buffer (at least
+// STP_SERENUM_DATAGRAM_MAX bytes), fills destination, returns its length; 0
+// when there is nothing to send.
+#vulgā prōcēdūra stp_serenum_pump_drain(@STPCtx s; @Stp_Udp_Address destination; []n8 buffer; -> n64;)
+{
+   @Ctx_State st=ctx_state(s,); adfirmā(destination!=0 && buffer.m>=STP_SERENUM_DATAGRAM_MAX,);
+   @Stp_Raw_Record record=campō_adlocā<Stp_Raw_Record,>(1,).i;
+   dum 1 {
+      s64 status=stp_raw_ring_peek(st.tx,record,); sī status==0 { #refer 0; } adfirmā(status==1,);
+      @n8 raw=record.data%; n64 len=record.len%; n64 payload=0;
+      sī len>=48 { payload=(((n64)(raw+(@n8)44)%<<8) | (n64)(raw+(@n8)45)%); }
+      sī payload>=8 && payload-8<=len-48 && payload-8<=buffer.m {
+         payload-=8; stp_copy(destination.ip[0],raw+(@n8)24,16,);
+         destination.port%=((n64)(raw+(@n8)42)%<<8) | (n64)(raw+(@n8)43)%;
+         stp_copy(buffer.i,raw+(@n8)48,payload,); stp_raw_ring_commit(st.tx,record,); #refer payload;
+      }
+      stp_raw_ring_commit(st.tx,record,);
+   }
+   #refer 0;
+}
+// When the context next needs an epoch (stp_now clock): wait for that or for a
+// datagram, whichever comes first. Drain first: queued datagrams do not count.
+#vulgā prōcēdūra stp_serenum_pump_next_wakeup(@STPCtx s; -> n64;)
+{ #refer stp_serenum_frame_poll_wakeup(ctx_state(s,).frame,); }
+prōcēdūra ctx_close(@Ctx_State st; -> n1;) { #refer stp_serenum_frame_close(st.frame,); }
+prōcēdūra ctx_closed(@Ctx_State st; -> n1;) { #refer st.frame.state%==0; }
+prōcēdūra ctx_free_platform(@Ctx_State st;) { adfirmā(stp_memory_free(st.memory%,st.tx_data%,),); }
+#fīnis
+
+// Accept handshakes addressed to id from now on (id is copied). 0: the listen
+// table (64) or the control ring is full.
+// Enable pqIK3 (STP_MAGIC1_PQ identities and addresses) with room for
+// `handshakes` concurrent responder and client handshakes (about 60 KB each),
+// taken from the context's memory. Call before the first pump call. 0: no memory.
+#vulgā prōcēdūra stp_enable_pq(@STPCtx s; n64 handshakes; -> n1;)
+{
+   @Ctx_State st=ctx_state(s,); @Stp_Endpoint e=ctx_endpoint(s,);
+   sī e.pq%!=0 { #refer 1; } sī handshakes==0 { #refer 0; }
+   n64 bytes=stp_pq_engine_bytes(handshakes,handshakes,e.peers.m%,);
+   @n8 memory=stp_memory_alloc(st.memory%,bytes,); sī memory==0 { #refer 0; }
+   sī stp_pq_attach((@n8)e,memory,bytes,handshakes,handshakes,stp_now,)==0 { adfirmā(stp_memory_free(st.memory%,memory,),); #refer 0; }
+   st.pq_memory%=memory; st.pq_bytes%=bytes; #refer 1;
+}
+// pqIK3 self-migration policy (PROTOCOL.md "Hourly self-migration"): this end
+// replaces each association it initiated every interval_ms (default 3600 s;
+// 0 off), an attempt giving up after timeout_ms (default 30 s, at most 15 s
+// effective). Call after stp_enable_pq, before connecting. 0: PQ not enabled.
+#vulgā prōcēdūra stp_set_pq_migration(@STPCtx s; n64 interval_ms; n64 timeout_ms; -> n1;)
+{ #refer stp_pq_set_migration((@n8)ctx_endpoint(s,),interval_ms*1000000,timeout_ms*1000000,); }
+// Self-migration counters: out2[0] attempts started, out2[1] completed.
+#vulgā prōcēdūra stp_pq_migration_stats(@STPCtx s; @n64 out2; -> n1;) { #refer stp_pq_migrations((@n8)ctx_endpoint(s,),out2,); }
+// PQ diagnostics (8 counters, see stp_pq_counters in pq_wire.lbc). 0 without PQ.
+#vulgā prōcēdūra stp_pq_stats(@STPCtx s; @n64 out8; -> n1;) { #refer stp_pq_counters((@n8)ctx_endpoint(s,),out8,); }
+#vulgā prōcēdūra stp_try_listen(@STPCtx s; @Stp_Endpoint_Identity id; -> n1;)
+{ adfirmā(ctx_valid_identity(id,),); #refer stp_endpoint_try_listen(ctx_endpoint(s,),id,); }
+// No new handshakes to id from this call on; associations already made stay.
+// A try_listen pushed earlier and not yet applied by the pump stays dead.
+#vulgā prōcēdūra stp_stop_listen(@STPCtx s; @Stp_Endpoint_Identity id;)
+{ adfirmā(id!=0,); stp_endpoint_stop_listen(ctx_endpoint(s,),id,); }
+// Connect as `from` (need not be listening) to remote. 0: control ring full.
+// The outcome arrives as event kind 1 (connected) or 4 (connect failed).
+#vulgā prōcēdūra stp_try_connect(@STPCtx s; @Stp_Endpoint_Identity from; @Stp_Endpoint_Address remote; -> n1;)
+{ adfirmā(remote!=0 && ctx_valid_identity(from,),); #refer stp_endpoint_try_connect(ctx_endpoint(s,),from,remote,); }
+
+// A buffer in STP memory for stp_send_message, released with stp_free.
+#vulgā prōcēdūra stp_try_alloc(@STPCtx s; n64 bytes; -> []n8; n1;)
+{
+   @Ctx_State st=ctx_state(s,); sī bytes==0 { #refer ([]n8.{0,0,},0,); }
+   @n8 data=stp_memory_alloc(st.memory%,bytes,); sī data==0 { #refer ([]n8.{0,0,},0,); }
+   @Stp_Memory_Extent e=stp_memory_find(st.memory%,data,); e.state%=1; e.refs%=0;
+   #refer ([]n8.{data,bytes,},1,);
+}
+#vulgā prōcēdūra stp_alloc(@STPCtx s; n64 bytes; -> []n8;)
+{ []n8 data; n1 ok; (data,ok,)=stp_try_alloc(s,bytes,); adfirmā(ok,); #refer data; }
+// Drop the caller's reference; the buffer lives on until its sends are done.
+#vulgā prōcēdūra stp_free(@STPCtx s; @n8 data;)
+{
+   @Ctx_State st=ctx_state(s,); @Stp_Memory_Extent e=stp_memory_find(st.memory%,data,);
+   adfirmā(e!=0 && (e.state%==1 || e.state%==2),);
+   sī e.state%==1 { adfirmā(stp_memory_free(st.memory%,data,),); } nisī { e.state%=4; }
+}
+// A send's reference is done (the internal source-release event).
+prōcēdūra ctx_released(@Ctx_State st; @n8 data;)
+{
+   @Stp_Memory_Extent e=stp_memory_find_within(st.memory%,data,); adfirmā(e!=0 && e.refs%>0,);
+   e.refs%-=1; sī e.refs% { #refer; }
+   sī e.state%==4 { adfirmā(stp_memory_free(st.memory%,(@n8)st.memory%.base%+(@n8)e.offset%,),); } nisī { e.state%=1; }
+}
+prōcēdūra ctx_find(@Ctx_State st; @n8 hash; -> @Ctx_Peer;)
+{
+   dum n64 i=0; i<st.peers.m% { @Ctx_Peer p=st.peers%[i]; sī p.live% && stp_equal(p.hash[0],hash,64,) { #refer p; } i+=1; }
+   #refer 0;
+}
+// Queue data (inside a buffer from stp_alloc) to the association whose
+// handshake hash is `hash`. Takes a reference on the buffer until the send is
+// done. 0: unknown hash or no send budget now (retry later).
+#vulgā prōcēdūra stp_send_message(@STPCtx s; @n8 hash; []n8 data; -> n1;)
+{
+   @Ctx_State st=ctx_state(s,); adfirmā(hash!=0 && data.m!=0,);
+   @Stp_Memory_Extent e=stp_memory_find_within(st.memory%,data.i,);
+   adfirmā(e!=0 && (e.state%==1 || e.state%==2) && (n64)data.i+data.m<=(n64)st.memory%.base%+e.offset%+e.backed%,);
+   @Ctx_Peer p=ctx_find(st,hash,); sī p==0 { #refer 0; }
+   @Stp_Endpoint_Send send=campō_adlocā<Stp_Endpoint_Send,>(1,).i; memoriam_statue([]Stp_Endpoint_Send.{.i=send;.m=1;},0,);
+   send.peer%=p.key%; send.handshake_hash%=p.hash[0]; send.data%=data.i; send.len%=data.m;
+   sī stp_endpoint_try_send(ctx_endpoint(s,),send,)==0 { #refer 0; }
+   sī send.drop%==0 { e.refs%+=1; e.state%=2; }
+   #refer 1;
+}
+prōcēdūra ctx_track(@Ctx_State st; @Stp_Endpoint_Event ev;)
+{
+   dum n64 i=0; i<st.peers.m% {
+      @Ctx_Peer p=st.peers%[i];
+      // Connected replaces the key's previous association; Disconnected names its own by hash.
+      sī p.live% && stp_equal(p.key.ip[0],ev.peer.ip[0],16,) && p.key.port%==ev.peer.port% && p.key.prefix%==ev.peer.prefix% && (ev.kind%==1 || stp_equal(p.hash[0],ev.handshake_hash[0],64,)) { p.live%=0; }
+      i+=1;
+   }
+   sī ev.kind%!=1 { #refer; }
+   dum n64 i=0; i<st.peers.m% {
+      @Ctx_Peer p=st.peers%[i];
+      sī p.live%==0 { stp_copy(p.hash[0],ev.handshake_hash[0],64,); p.key%=ev.peer%; p.live%=1; #refer; }
+      i+=1;
+   }
+   adfirmā(0,);
+}
+// The next event, 0 when there is none. Kinds: 1 connected (handshake_hash,
+// address, peer), 2 message (handshake_hash of the sender's association; data: the received bytes, valid until
+// stp_free_event), 3 disconnected, 4 connect failed. Free each event before
+// asking for the next one.
+// Relaxed native counters (Rust lockfree Stats); callable from the application thread.
+#vulgā prōcēdūra stp_stats(@STPCtx s; @Stp_Endpoint_Stats out;) { stp_endpoint_stats(ctx_endpoint(s,),out,); }
+#vulgā prōcēdūra stp_next_event(@STPCtx s; -> @Stp_Endpoint_Event;)
+{
+   @Ctx_State st=ctx_state(s,); adfirmā(s.held%==0,); @Stp_Endpoint e=ctx_endpoint(s,);
+   dum stp_endpoint_try_recv(e,s.event,) {
+      n64 kind=s.event.kind%;
+      sī kind==5 { ctx_released(st,s.event.data.i%,); }
+      aliter sī kind>=1 && kind<=4 {
+         sī kind!=2 { ctx_track(st,s.event,); }
+         s.held%=1; #refer s.event;
+      }
+   }
+   #refer 0;
+}
+// Return the event's resources (a message's receive lease).
+#vulgā prōcēdūra stp_free_event(@Stp_Endpoint_Event ev;)
+{
+   sī ev==0 { #refer; }
+   @STPCtx s=(@STPCtx)ev; adfirmā(s.held%,); s.held%=0;
+   sī ev.kind%==2 { adfirmā(stp_endpoint_release(ctx_endpoint(s,),ev,),); }
+}
+// Close the socket and every association, return all memory to the window.
+#vulgā prōcēdūra stp_destroy(@STPCtx s;)
+{
+   @Ctx_State st=ctx_state(s,);
+   sī s.held% { stp_free_event(s.event,); }
+   n64 tries=0; dum ctx_closed(st,)==0 { sī ctx_close(st,)==0 { tries+=1; adfirmā(tries<1000000,); } }
+   @Stp_Endpoint e=ctx_endpoint(s,);
+   dum stp_endpoint_try_recv(e,s.event,) {
+      sī s.event.kind%==5 { ctx_released(st,s.event.data.i%,); }
+      aliter sī s.event.kind%==2 { adfirmā(stp_endpoint_release(e,s.event,),); }
+   }
+   adfirmā(stp_context_destroy(st.context,),); ctx_free_platform(st,);
+   @Stp_Memory m=st.memory%;
+   // The PQ engine holds identity secrets and handshake state: wipe, then free.
+   sī st.pq_memory%!=0 { stp_noise_wipe(st.pq_memory%,st.pq_bytes%,); adfirmā(stp_memory_free(m,st.pq_memory%,),); st.pq_memory%=0; }
+   // Sends that were still queued are gone: buffers the application already
+   // freed (state 4) lose their last references now; ones it still holds
+   // (state 2) become plain allocations it frees itself.
+   n64 i=0;
+   dum i<STP_MEMORY_EXTENTS {
+      @Stp_Memory_Extent x=m.extents[i]; n64 next=x.next%;
+      sī x.used% && x.state%==4 { x.refs%=0; adfirmā(stp_memory_free(m,(@n8)m.base%+(@n8)x.offset%,),); }
+      aliter sī x.used% && x.state%==2 { x.refs%=0; x.state%=1; }
+      i=next;
+   }
+   adfirmā(stp_memory_free(m,(@n8)st.peers.i%,),); adfirmā(stp_memory_free(m,(@n8)st,),); adfirmā(stp_memory_free(m,(@n8)s,),);
+}

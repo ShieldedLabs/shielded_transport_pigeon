@@ -1,0 +1,239 @@
+// Single-owner caller-driven Stp_Connection over an owned Serenum V2 UDP port.
+// This is NOT the public Linux Endpoint/Pump API. All objects/storage are supplied
+// by the caller and remain stable through source/event drain and destroy.
+#invocā "../connection.lbc"
+#invocā "../association.lbc"
+#invocā "../wire.lbc"
+#invocā "../receive/receiver.lbc"
+#invocā "../../fulcra/serenum_udp.lbc"
+#invocā "../../fulcra/serenum_port_v2.lbc"
+#invocā "../../fulcra/serenum_udp_frame.lbc"
+// BEGIN local network sleep set
+// The network thread's sleep set. Kept local to this particle.
+//
+// THE CONTRACT. One owner thread serves every network queue. A pass that made
+// progress goes straight into the next pass. A pass that made none sleeps in the
+// kernel (syscall 34, sleep_until_any) until ONE of:
+//   - a watched word moves away from the value it held when the pass STARTED
+//     (so an event that lands mid-pass wakes the sleep at once - no lost wake);
+//   - a lock the pass found busy reads free (SLEEP_EQ against 0);
+//   - the earliest service deadline (timers, legacy polls, waiter deadlines).
+// Every watched predicate is false when written, so a blocked queue (output
+// behind a full window, an unavailable lock) can never turn the sleep into a
+// spin: the snapshot is the blocked state, and only a NEW event differs from it.
+//
+// Kernel operand rules (kernel_serenum_kernel/bootloader/sleep_wait.lbc): width
+// 1/2/4/8 and aligned, words in handles/image/globals; GT/GE need immediate b;
+// the array is copied at entry, so the scratch only has to live for the call.
+
+plexus Sleep_Predicate { n8 op; n8 width; n8 flags; [5]n8 pad; n64 a; n64 b; n64 reserved; }
+prius SLEEP_EQ = 0;
+prius SLEEP_NE = 1;
+prius SLEEP_IMMEDIATE = 1;
+
+// The new kernel takes 128; a kernel that predates it refuses more than 16.
+prius NET_SLEEP_CAP = 128;
+prius NET_SLEEP_OLD_CAP = 16;
+
+plexus Net_Sleep {
+   @Sleep_Predicate preds;  // NET_SLEEP_CAP entries, caller's storage
+   n64 cap;      // entries the running kernel accepts
+   n64 count;    // predicates written
+   n64 dropped;  // predicates that did not fit (each one bounds the deadline)
+   n64 floor;    // rdtime at the pass start: dues at or before it were serviced
+   n64 now;      // rdtime when the deadlines were gathered
+   n64 due;      // earliest absolute rdtime deadline, 0 none
+   n64 ready;    // work is due now: do not sleep at all
+}
+
+prōcēdūra ns_begin(@Net_Sleep s; @Sleep_Predicate preds; n64 cap; n64 floor;)
+{
+   s.preds% = preds;
+   s.cap% = cap;
+   sī s.cap% > NET_SLEEP_CAP { s.cap% = NET_SLEEP_CAP; }
+   s.count% = 0; s.dropped% = 0;
+   s.floor% = floor; s.now% = floor; s.due% = 0; s.ready% = 0;
+}
+
+prōcēdūra ns_put(@Net_Sleep s; n64 op; n64 width; n64 flags; n64 a; n64 b;)
+{
+   sī s.count% >= s.cap% { s.dropped% += 1; #refer; }
+   n64 at = (n64)s.preds% + s.count% * quot_octētī(Sleep_Predicate);
+   @Sleep_Predicate q = (@Sleep_Predicate)at;
+   dum n64 i = 0; i < 8 { ((@n8)(at + i))% = 0; i += 1; }
+   q.op% = (n8)op; q.width% = (n8)width; q.flags% = (n8)flags;
+   q.a% = a; q.b% = b; q.reserved% = 0;
+   s.count% += 1;
+}
+
+// The word at `addr` (width 1/2/4/8 bytes) as it reads NOW; zero-extended.
+prōcēdūra ns_read(n64 addr; n64 width; -> n64;)
+{
+   sī width == 1 { #refer (n64)((@n8)addr)%; }
+   sī width == 2 { #refer (n64)((@n16)addr)%; }
+   sī width == 4 { #refer (n64)((@n32)addr)%; }
+   #refer ((@n64)addr)%;
+}
+
+// Wake when the word leaves the value it holds now (the pass-start snapshot).
+prōcēdūra ns_watch(@Net_Sleep s; n64 addr; n64 width;)
+{
+   ns_put(s, SLEEP_NE, width, SLEEP_IMMEDIATE, addr, ns_read(addr, width,),);
+}
+
+// Wake when the word leaves `seen`, a value the caller already holds. Already
+// different means the event is in: the sleep is cancelled rather than spun.
+prōcēdūra ns_watch_from(@Net_Sleep s; n64 addr; n64 width; n64 seen;)
+{
+   sī ns_read(addr, width,) != seen { s.ready% = 1; #refer; }
+   ns_put(s, SLEEP_NE, width, SLEEP_IMMEDIATE, addr, seen,);
+}
+
+// Wake when a busy lock word reads 0. A lock already free is not watched: the
+// pass that missed it simply runs again.
+prōcēdūra ns_lock_free(@Net_Sleep s; n64 addr;)
+{
+   sī ((@n64)addr)% == 0 { s.ready% = 1; #refer; }
+   ns_put(s, SLEEP_EQ, 8, SLEEP_IMMEDIATE, addr, 0,);
+}
+
+// Called once the pass is over, before deadlines are gathered.
+prōcēdūra ns_at(@Net_Sleep s; n64 now;) { s.now% = now; }
+
+/*  An absolute rdtime deadline. 0 is "none". One at or before the pass start
+    was already in force when every step ran, so it was serviced (and re-armed
+    into the future) or it is a stale field of a disarmed timer: either way it
+    is not a reason to wake, and treating it as one is a spin. One between the
+    pass start and now came due DURING the pass: it is kept, and being in the
+    past it ends the sleep at once - exactly one more pass.
+*/
+prōcēdūra ns_due(@Net_Sleep s; n64 at;)
+{
+   sī at == 0 || at <= s.floor% { #refer; }
+   sī s.due% == 0 || at < s.due% { s.due% = at; }
+}
+
+// A deadline relative to now (ticks); 0 means due now.
+prōcēdūra ns_due_in(@Net_Sleep s; n64 ticks;)
+{
+   sī ticks == 0 { s.ready% = 1; #refer; }
+   n64 at = s.now% + ticks;
+   sī s.due% == 0 || at < s.due% { s.due% = at; }
+}
+
+/*  The deadline the sleep actually uses. `bound` is the longest the thread may
+    sleep when it is NOT watching everything it should (predicates dropped for
+    want of room, or an old kernel that took only the first 16): a bounded poll,
+    said out loud, rather than a missed event. `ceiling` caps every sleep so a
+    timer field this set does not know about can never be missed for ever.
+*/
+prōcēdūra ns_deadline(@Net_Sleep s; n64 bound; n64 ceiling; -> n64;)
+{
+   n64 d = s.due%;
+   sī ceiling && (d == 0 || d > s.now% + ceiling) { d = s.now% + ceiling; }
+   sī s.dropped% && bound && (d == 0 || d > s.now% + bound) { d = s.now% + bound; }
+   #refer d;
+}
+
+// Shrink a set built for a big kernel to an old kernel's cap: the first `cap`
+// entries are kept (callers add the most urgent first) and the rest are dropped.
+prōcēdūra ns_shrink(@Net_Sleep s; n64 cap;)
+{
+   s.cap% = cap;
+   sī s.count% > cap { s.dropped% += s.count% - cap; s.count% = cap; }
+}
+// END local network sleep set
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits;
+#vulgā Stp_Connection_Event; #vulgā Stp_Connection; #vulgā Stp_Serenum_Udp; #vulgā Stp_Association;
+#vulgā Stp_Connection_Tx; #vulgā Stp_Ipv6_Udp; #vulgā Sleep_Predicate; #vulgā Net_Sleep;
+#vulgā Stp_Connection_Stats; #vulgā Stp_Rx_Seq_Tracker; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#vulgā Stp_Association; #vulgā Stp_Connection_CC; #vulgā Stp_CC_Result; #vulgā Stp_CC_Telemetry;
+#vulgā Stp_Noise; #vulgā Stp_Noise_Result; #vulgā Stp_Epoch_Bounds; #vulgā Stp_Packet_Crypto; #vulgā Stp_Receive_Sequences;
+#vulgā StpRecovery; #vulgā StpRecoverySent; #vulgā StpCongestionPolicy;
+#vulgā Stp_Delay_Response; #vulgā Stp_Delay_Loss_State; #vulgā Stp_Ack_Capacity; #vulgā Stp_Receive_Cap;
+#vulgā Stp_CC_Receipt; #vulgā Stp_CC_Finalized; #vulgā Stp_CC_Event; #vulgā Stp_CC_Evidence;
+#vulgā Stp_Rx_Arena; #vulgā Stp_Rx_Slot; #vulgā Stp_Rx_Whole; #vulgā Stp_Rx_Range; #vulgā Stp_Rx_Extent; #vulgā Stp_Frame; #vulgā Stp_Wh_Codec;
+#vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
+#vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
+#vulgā Stp_Send_Policy; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure; #vulgā Stp_Send_Frame;
+#vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config; #vulgā Stp_Target_Risk_State; #vulgā Stp_Target_Rand_State;
+#vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
+#vulgā Stp_Receive_Telemetry; #vulgā Stp_Receiver; #vulgā Stp_Receive_Budget; #vulgā Stp_Receive_Result;
+#vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Ids;
+#vulgā Stp_Ack_Page; #vulgā Stp_Ack_Receiver; #vulgā Stp_Bitmap_Ack; #vulgā Stp_Replay_Space;
+#vulgā Stp_Connection_Config; #vulgā Stp_Connection_Queue_Config; #vulgā Stp_Send_Multi; #vulgā Stp_Send_Fair;
+#vulgā Stp_Serenum_Port;
+#vulgā plexus Stp_Serenum_Loop {
+   @Stp_Connection connection; @Stp_Serenum_Udp udp;
+   [32]n8 secret; [32]n8 local; [32]n8 remote; [32]n8 ephemeral;
+   Stp_Association trial; Stp_Connection_Tx outgoing; Stp_Ipv6_Udp incoming;
+   [4]Sleep_Predicate predicates; Net_Sleep sleep;
+   n64 wake_ns; n64 protocol_due_ns; n64 retry_until_ns; n64 invalid_handshakes; n64 pin_refusals;
+}
+#vulgā prōcēdūra stp_serenum_loop_bind(@Stp_Serenum_Loop loop; @Stp_Connection c; @Stp_Serenum_Udp udp; @n8 secret; @n8 local; @n8 remote;)
+{
+   memoriam_statue([]Stp_Serenum_Loop.{.i=loop;.m=1;},0,); loop.connection% = c; loop.udp% = udp;
+   stp_copy(loop.secret[0], secret, 32,); stp_copy(loop.local[0], local, 32,); stp_copy(loop.remote[0], remote, 32,);
+}
+// Pure pinned responder admission, separately host-testable. Only an authenticated
+// matching identity can be adopted, and no response is exposed before pin checking.
+#vulgā prōcēdūra stp_serenum_loop_hello(@Stp_Serenum_Loop loop; @n8 bytes; n64 len; n64 now; -> n1;)
+{
+   stp_association_init(loop.trial,);
+   sī stp_association_client_hello_applications(loop.trial, STP_MAGIC1_NOISE, loop.secret[0], loop.local[0], loop.ephemeral[0], bytes, len, now,loop.connection%.config.applications,) == 0 { loop.invalid_handshakes% += 1; memoriam_statue([]Stp_Association.{.i=loop.trial;.m=1;},0,); #refer 0; }
+   sī stp_equal(loop.trial.remote_public[0], loop.remote[0], 32,) == 0 { loop.pin_refusals% += 1; memoriam_statue([]Stp_Association.{.i=loop.trial;.m=1;},0,); #refer 0; }
+   n1 accepted = stp_connection_adopt(loop.connection%, loop.trial, now,); memoriam_statue([]Stp_Association.{.i=loop.trial;.m=1;},0,); #refer accepted;
+}
+// Releasing an application lease resumes the same authenticated datagram. Its
+// remaining coalesced frames retain arrival age, not the next service clock.
+#vulgā prōcēdūra stp_serenum_loop_continue(@Stp_Serenum_Loop loop;)
+{ @Stp_Connection c = loop.connection%; stp_connection_receive_continue(c, c.receive_now%,); }
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+// ONE bounded service pass. Caller drains/commits events and submits application
+// sources after this returns, then calls wait. A received message is a lease;
+// stop consuming raw records while that lease blocks receiver continuation.
+#vulgā prōcēdūra stp_serenum_loop_service(@Stp_Serenum_Loop loop; -> n1;)
+{
+   @Stp_Connection c = loop.connection%; @Stp_Serenum_Udp udp = loop.udp%;
+   stp_serenum_udp_watch(udp, loop.sleep, loop.predicates[0],);
+   n64 now = stp_serenum_now();
+   sī stp_serenum_port_live(udp.port,) == 0 { stp_connection_close(c, now, 6,); #refer 0; }
+   stp_serenum_loop_continue(loop,);
+   dum n64 reads = 0; reads < 64 && (c.message.flags% & STP_RX_COMPLETE) == 0 {
+      s64 status = stp_serenum_udp_recv(udp, loop.incoming,);
+      sī status < 0 { stp_connection_close(c, now, 6,); #refer 0; }
+      sī status == 0 { #dēsine; }
+      reads += 1; sī status == 2 { #prōcēde; }
+      now = stp_serenum_now();
+      sī c.association.state% == 0 {
+         sī stp_serenum_random(loop.ephemeral[0:32],) == 0 { stp_connection_close(c, now, 7,); #refer 0; }
+         stp_serenum_loop_hello(loop, loop.incoming.data%, loop.incoming.len%, now,);
+         memoriam_statue([]n8.{.i=loop.ephemeral[0];.m=32;},0,);
+      } nisī { stp_connection_input(c, loop.incoming.data%, loop.incoming.len%, now, loop.incoming.ce%,); }
+   }
+   now = stp_serenum_now(); loop.wake_ns% = stp_connection_step(c, now,); loop.protocol_due_ns%=loop.wake_ns%;
+   dum n64 sent = 0; sent < 68 && stp_connection_tx(c, now, loop.outgoing,) {
+      s64 status = stp_serenum_udp_send(udp, loop.outgoing.data%, loop.outgoing.len%, loop.outgoing.dscp%, loop.outgoing.ecn%,);
+      stp_connection_tx_commit(c, stp_serenum_now(), status,);
+      sī status < 0 { #refer 0; } sī status == 0 { #dēsine; } sent += 1;
+   }
+   n64 maintenance=stp_connection_maintenance_deadline(c,now,);
+   sī maintenance<loop.protocol_due_ns% { loop.protocol_due_ns%=maintenance; }
+   sī maintenance<loop.wake_ns% { loop.wake_ns%=maintenance; }
+   loop.retry_until_ns% = 0;
+   sī stp_connection_needs_active_retry(c,) { loop.retry_until_ns% = stp_serenum_now() + 500000; }
+   // Application submits between service and wait are bounded by a 1ms ceiling.
+   n64 ceiling = stp_serenum_now() + 1000000; sī loop.wake_ns% > ceiling { loop.wake_ns% = ceiling; }
+   #refer c.association.state% != 4;
+}
+#vulgā prōcēdūra stp_serenum_loop_wait(@Stp_Serenum_Loop loop;)
+{
+   n64 start=stp_serenum_now(); n64 maintenance=stp_connection_maintenance_deadline(loop.connection%,start,);
+   // The caller may have committed a receive lease since service returned.
+   sī maintenance<loop.protocol_due_ns% { loop.protocol_due_ns%=maintenance; }
+   sī maintenance<loop.wake_ns% { loop.wake_ns%=maintenance; }
+   n64 due=loop.protocol_due_ns%; n1 retry=loop.retry_until_ns%>start;
+   n1 waited=stp_serenum_udp_wait(loop.sleep,loop.wake_ns%,loop.retry_until_ns%,);
+   sī waited && retry==0 { stp_connection_waited(loop.connection%,start,due,stp_serenum_now(),); }
+}
+#fīnis

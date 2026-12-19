@@ -1,0 +1,66 @@
+// Rust side of the Brevis listen interop (stp_brevis/transport_stp/bench/api_rust_interop.lbc).
+// Build: cargo build --release in this directory (Cargo path dependency on ../../../../stp_rust).
+//   brevis_peer s MYPORT COUNT        echo COUNT messages back, print PASS
+//   brevis_peer c MYPORT PEERPORT SIZES   connect to [::1]:PEERPORT, send, check echoes
+// Noise IK identities only (STP has no plaintext mode).
+use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
+use std::net::Ipv6Addr;
+use std::time::{Duration, Instant};
+
+fn key(base: u8) -> IdentityKeyPair {
+    let mut private = [0u8; 32];
+    for i in 0..32 { private[i] = (i as u8).wrapping_add(base); }
+    let public = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(private).to_bytes();
+    let magic1 = CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b;
+    IdentityKeyPair { magic1, private: private.to_vec(), public: public.to_vec(), pq: None }
+}
+fn pattern(i: usize, n: usize) -> Vec<u8> { (0..n).map(|j| ((j * 31 + i * 7 + (j >> 11)) & 255) as u8).collect() }
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let server = a[1] == "s";
+    let me = key(if server { 101 } else { 1 });
+    let opts = NetworkThreadOptions::default();
+    let (mut pump, mut ep) = new_pump_with_options(a[2].parse().unwrap(), None, (1_000_000, 128 << 20, 128 << 20), 40 << 20, opts);
+    if server { assert!(ep.try_listen(&me)); }
+    std::thread::spawn(move || loop { pump.run_for(Duration::from_millis(20)); });
+    let deadline = Instant::now() + Duration::from_secs(120);
+    if server {
+        let count: usize = a[3].parse().unwrap();
+        let mut n = 0;
+        while n < count {
+            assert!(Instant::now() < deadline, "FAIL timeout after {n}");
+            while let Some(ev) = ep.try_recv() {
+                match ev {
+                    Event::Connected { address, .. } => println!("connected from port {}", address.port),
+                    Event::Message { peer, mut data } => { n += 1; println!("echo {} bytes", data.len()); while !ep.try_send(peer, 0, Dscp::BestEffort, &mut data) { std::thread::sleep(Duration::from_millis(1)); } }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        println!("PASS {count} messages");
+        return;
+    }
+    let address = STPAddress::from(Ipv6Addr::LOCALHOST, a[3].parse().unwrap(), &key(101));
+    let peer = address.connection_key();
+    assert!(ep.try_connect(&me, address));
+    let sizes: Vec<usize> = a[4].split(',').map(|s| s.parse().unwrap()).collect();
+    let mut connected = false;
+    while !connected {
+        assert!(Instant::now() < deadline, "FAIL connect timeout");
+        while let Some(ev) = ep.try_recv() { match ev { Event::Connected { .. } => connected = true, Event::ConnectFailed { reason, .. } => panic!("FAIL connect failed {reason:?}"), _ => {} } }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    println!("connected");
+    for (i, &n) in sizes.iter().enumerate() {
+        let want = pattern(i, n);
+        let mut m = want.clone();
+        while !ep.try_send(peer, 0, Dscp::BestEffort, &mut m) { std::thread::sleep(Duration::from_millis(1)); }
+        loop {
+            assert!(Instant::now() < deadline, "FAIL echo timeout");
+            if let Some(ev) = ep.try_recv() { if let Event::Message { data, .. } = ev { assert!(data == want, "FAIL echo mismatch {i}"); println!("echo {i} ok {n} bytes"); break; } } else { std::thread::sleep(Duration::from_micros(200)); }
+        }
+    }
+    println!("PASS {} messages", sizes.len());
+}

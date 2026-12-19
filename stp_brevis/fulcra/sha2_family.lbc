@@ -1,0 +1,691 @@
+
+// The SHA-2 family (FIPS 180-4) and the constructions on top of it that the
+// kernel and the signature code need:
+//
+//   SHA-256, SHA-384, SHA-512      streaming ctx + one-shot
+//   HMAC-SHA-256, HMAC-SHA-512     RFC 2104, streaming ctx + one-shot
+//   P_SHA256                       the TLS-1.2 PRF (RFC 5246 §5); the GIP headset auth uses it
+//   MGF1-SHA-512                   RFC 8017 §B.2.1; SLH-DSA's H_msg uses it
+//
+// Pure computation: no platform imports outside the DEMO block, so it also
+// compiles for the bare-metal RISC-V kernel. Every ctx is a plain plexus of
+// fixed arrays, so a caller can copy one by value to snapshot a running
+// transcript, finalize the copy for an interim digest and keep feeding the
+// original - or prime a ctx with a fixed prefix once and hash thousands of
+// short messages from copies of it, which is the hot path of SLH-DSA.
+//
+// Public API (every _final consumes the ctx: it pads in place):
+//   Sha256_Ctx       sha256_init(c)  sha256_update(c, data, len)  sha256_final(c, out32)  sha256(data, len, out32)
+//   Sha512_Ctx       sha512_init(c)  sha512_update(c, data, len)  sha512_final(c, out64)  sha512(data, len, out64)
+//   Sha512_Ctx       sha384_init(c)  sha512_update(c, data, len)  sha384_final(c, out48)  sha384(data, len, out48)
+//   Hmac_Sha256_Ctx  hmac_sha256_init(c, key, keylen)  hmac_sha256_update(c, data, len)  hmac_sha256_final(c, out32)
+//                    hmac_sha256(key, keylen, data, len, out32)
+//   Hmac_Sha512_Ctx  hmac_sha512_init(c, key, keylen)  hmac_sha512_update(c, data, len)  hmac_sha512_final(c, out64)
+//                    hmac_sha512(key, keylen, data, len, out64)
+//   prf_sha256(secret, secretlen, label, labellen, seed, seedlen, out, outlen)
+//   mgf1_sha512(seed, seedlen, out, outlen)
+//   mgf1_sha512_seeded(@Sha512_Ctx seeded, out, outlen)   - the seed is already absorbed into seeded
+//
+// Big-endian throughout, per the spec.
+
+/* ---------------------------------------------------------------- SHA-256 */
+
+commūnis [8]n32 sha256_h0 = n32.[
+   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+commūnis [64]n32 sha256_k = n32.[
+   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+   0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+   0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+   0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+   0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+   0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+#vulgā plexus Sha256_Ctx {
+   [8]n32 h;
+   [64]n8 buf;
+   n64 total_len;   /* total bytes fed via update */
+   n64 buf_len;     /* bytes currently buffered (0..63) */
+}
+
+/* NOTE: n32 arithmetic in Brevis locals is computed at 64 bits and is NOT
+ * truncated to 32 bits (only memory stores canonicalise). SHA-256 depends on
+ * mod-2^32 wraparound, so every value kept in a local across a use must be
+ * masked with & 0xFFFFFFFF explicitly. SHA-512 below has no such problem: n64
+ * is the machine word and wraps natively. */
+prōcēdūra intexenda sha256_rotr(n32 x; n32 r; -> n32;) { #refer ((x >> r) | (x << (32 - r))) & 0xFFFFFFFF; }
+
+/* Big-endian 32-bit load and store through the phase-safe unaligned word access
+ * plus a byte reverse: rev8 of the word sitting in the low half of a 64-bit
+ * register puts it, reversed, in the high half. The n32 load is masked before
+ * the reverse because n32 values in locals are not truncated to 32 bits. */
+prōcēdūra intexenda sha256_read32be(@n8 p; -> n32;) {
+   #refer (n32)(ictus_rev8(((n64)lege_n32_sine_gradū(p,)) & 0xFFFFFFFF) >> 32);
+}
+
+prōcēdūra intexenda sha256_write32be(@n8 p; n32 v;) {
+   scrībe_n32_sine_gradū(p, (n32)(ictus_rev8(((n64)v) & 0xFFFFFFFF) >> 32),);
+}
+
+/* One round. Returns the two words a round changes - the new e = d + T1 and the
+ * new a = T1 + T2 - and the caller stores them into the variables that held d
+ * and h. */
+prōcēdūra intexenda sha256_round(n32 a; n32 b; n32 c; n32 d; n32 e; n32 f; n32 g; n32 h; n32 wi; n32 ki; -> n32; n32;) {
+   n32 big_s1 = sha256_rotr(e, 6,) ^ sha256_rotr(e, 11,) ^ sha256_rotr(e, 25,);
+   n32 ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g);
+   n32 t1 = (h + big_s1 + ch + ki + wi) & 0xFFFFFFFF;
+   n32 big_s0 = sha256_rotr(a, 2,) ^ sha256_rotr(a, 13,) ^ sha256_rotr(a, 22,);
+   n32 maj = (a & b) ^ (a & c) ^ (b & c);
+   n32 t2 = (big_s0 + maj) & 0xFFFFFFFF;
+   #refer ((d + t1) & 0xFFFFFFFF, (t1 + t2) & 0xFFFFFFFF,);
+}
+
+/* The working state a..h stays in eight registers for the whole block, but the
+ * round loop is unrolled by eight with the roles rotated statically: round r
+ * reads a from v[7r mod 8], b from v[7r+1 mod 8], ... and writes only the two
+ * words the round changes. After eight rounds every variable is back in its
+ * starting role, so the loop carries eight plain identities. Written as one
+ * round per iteration, the "shift a..h down by one" is a permutation of the
+ * loop-carried values, and that back-edge parallel copy has miscompiled here
+ * (eight phis collapsing to one value); the old memory-array-with-rotating-
+ * offset workaround avoided it too but cost a load and store per word per
+ * round, ~1.4x the time of a signature. */
+prōcēdūra sha256_compress(@Sha256_Ctx c; @n8 block;) {
+   @[64]n32 w = campō_adlocā<[64]n32,>(1,).i;
+   dum n64 i = 0; i < 16 {
+      w[i]% = sha256_read32be(block + (@n8)(4 * i),);
+      i += 1;
+   }
+   dum n64 i = 16; i < 64 {
+      n32 x15 = w[i - 15]%;
+      n32 x2 = w[i - 2]%;
+      n32 s0 = sha256_rotr(x15, 7,) ^ sha256_rotr(x15, 18,) ^ (x15 >> 3);
+      n32 s1 = sha256_rotr(x2, 17,) ^ sha256_rotr(x2, 19,) ^ (x2 >> 10);
+      w[i]% = w[i - 16]% + s0 + w[i - 7]% + s1;
+      i += 1;
+   }
+
+   n32 v0 = c.h[0]%; n32 v1 = c.h[1]%; n32 v2 = c.h[2]%; n32 v3 = c.h[3]%;
+   n32 v4 = c.h[4]%; n32 v5 = c.h[5]%; n32 v6 = c.h[6]%; n32 v7 = c.h[7]%;
+   dum n64 i = 0; i < 64 {
+      (v3, v7,) = sha256_round(v0, v1, v2, v3, v4, v5, v6, v7, w[i + 0]%, sha256_k[i + 0]%,);
+      (v2, v6,) = sha256_round(v7, v0, v1, v2, v3, v4, v5, v6, w[i + 1]%, sha256_k[i + 1]%,);
+      (v1, v5,) = sha256_round(v6, v7, v0, v1, v2, v3, v4, v5, w[i + 2]%, sha256_k[i + 2]%,);
+      (v0, v4,) = sha256_round(v5, v6, v7, v0, v1, v2, v3, v4, w[i + 3]%, sha256_k[i + 3]%,);
+      (v7, v3,) = sha256_round(v4, v5, v6, v7, v0, v1, v2, v3, w[i + 4]%, sha256_k[i + 4]%,);
+      (v6, v2,) = sha256_round(v3, v4, v5, v6, v7, v0, v1, v2, w[i + 5]%, sha256_k[i + 5]%,);
+      (v5, v1,) = sha256_round(v2, v3, v4, v5, v6, v7, v0, v1, w[i + 6]%, sha256_k[i + 6]%,);
+      (v4, v0,) = sha256_round(v1, v2, v3, v4, v5, v6, v7, v0, w[i + 7]%, sha256_k[i + 7]%,);
+      i += 8;
+   }
+   c.h[0]% += v0;
+   c.h[1]% += v1;
+   c.h[2]% += v2;
+   c.h[3]% += v3;
+   c.h[4]% += v4;
+   c.h[5]% += v5;
+   c.h[6]% += v6;
+   c.h[7]% += v7;
+}
+
+#vulgā prōcēdūra sha256_init(@Sha256_Ctx c;) {
+   dum n64 i = 0; i < 8 { c.h[i]% = sha256_h0[i]%; i += 1; }
+   c.total_len% = 0;
+   c.buf_len% = 0;
+}
+
+/* Tops up a partial block first, then compresses whole blocks straight from the
+ * caller's memory without copying, and leaves the tail in buf. */
+#vulgā prōcēdūra sha256_update(@Sha256_Ctx c; @n8 data; n64 len;) {
+   c.total_len% += len;
+   n64 n = c.buf_len%;
+   n64 pos = 0;
+   sī n {
+      n64 take = 64 - n;
+      sī take > len { take = len; }
+      dum n64 i = 0; i < take { c.buf[n + i]% = (data + (@n8)i)%; i += 1; }
+      n += take;
+      pos = take;
+      sī n < 64 { c.buf_len% = n; #refer; }
+      sha256_compress(c, (@n8)c.buf,);
+      n = 0;
+   }
+   dum pos + 64 <= len {
+      sha256_compress(c, data + (@n8)pos,);
+      pos += 64;
+   }
+   dum pos < len { c.buf[n]% = (data + (@n8)pos)%; n += 1; pos += 1; }
+   c.buf_len% = n;
+}
+
+/* Consumes the ctx: appends the 0x80/zero pad and the 64-bit big-endian bit
+ * length, compresses, then serializes h[] big-endian. Callers that need to keep
+ * updating pass a by-value copy. */
+#vulgā prōcēdūra sha256_final(@Sha256_Ctx c; @n8 out32;) {
+   n64 bits = c.total_len% * 8;
+   n64 n = c.buf_len%;
+   c.buf[n]% = 0x80;
+   n += 1;
+   sī n > 56 {
+      dum n < 64 { c.buf[n]% = 0; n += 1; }
+      sha256_compress(c, (@n8)c.buf,);
+      n = 0;
+   }
+   dum n < 56 { c.buf[n]% = 0; n += 1; }
+   scrībe_n64_sine_gradū(((@n8)c.buf) + (@n8)56, ictus_rev8(bits),);
+   sha256_compress(c, (@n8)c.buf,);
+
+   dum n64 i = 0; i < 8 {
+      sha256_write32be(out32 + (@n8)(4 * i), c.h[i]%,);
+      i += 1;
+   }
+}
+
+#vulgā prōcēdūra sha256(@n8 data; n64 len; @n8 out32;) {
+   @Sha256_Ctx c = campō_adlocā<Sha256_Ctx,>(1,).i;
+   sha256_init(c,);
+   sha256_update(c, data, len,);
+   sha256_final(c, out32,);
+}
+
+/* ---------------------------------------------------------------- SHA-512 */
+
+commūnis [8]n64 sha512_h0 = n64.[
+   0x6A09E667F3BCC908, 0xBB67AE8584CAA73B, 0x3C6EF372FE94F82B, 0xA54FF53A5F1D36F1,
+   0x510E527FADE682D1, 0x9B05688C2B3E6C1F, 0x1F83D9ABFB41BD6B, 0x5BE0CD19137E2179,
+];
+
+commūnis [80]n64 sha512_k = n64.[
+   0x428A2F98D728AE22, 0x7137449123EF65CD, 0xB5C0FBCFEC4D3B2F, 0xE9B5DBA58189DBBC,
+   0x3956C25BF348B538, 0x59F111F1B605D019, 0x923F82A4AF194F9B, 0xAB1C5ED5DA6D8118,
+   0xD807AA98A3030242, 0x12835B0145706FBE, 0x243185BE4EE4B28C, 0x550C7DC3D5FFB4E2,
+   0x72BE5D74F27B896F, 0x80DEB1FE3B1696B1, 0x9BDC06A725C71235, 0xC19BF174CF692694,
+   0xE49B69C19EF14AD2, 0xEFBE4786384F25E3, 0x0FC19DC68B8CD5B5, 0x240CA1CC77AC9C65,
+   0x2DE92C6F592B0275, 0x4A7484AA6EA6E483, 0x5CB0A9DCBD41FBD4, 0x76F988DA831153B5,
+   0x983E5152EE66DFAB, 0xA831C66D2DB43210, 0xB00327C898FB213F, 0xBF597FC7BEEF0EE4,
+   0xC6E00BF33DA88FC2, 0xD5A79147930AA725, 0x06CA6351E003826F, 0x142929670A0E6E70,
+   0x27B70A8546D22FFC, 0x2E1B21385C26C926, 0x4D2C6DFC5AC42AED, 0x53380D139D95B3DF,
+   0x650A73548BAF63DE, 0x766A0ABB3C77B2A8, 0x81C2C92E47EDAEE6, 0x92722C851482353B,
+   0xA2BFE8A14CF10364, 0xA81A664BBC423001, 0xC24B8B70D0F89791, 0xC76C51A30654BE30,
+   0xD192E819D6EF5218, 0xD69906245565A910, 0xF40E35855771202A, 0x106AA07032BBD1B8,
+   0x19A4C116B8D2D0C8, 0x1E376C085141AB53, 0x2748774CDF8EEB99, 0x34B0BCB5E19B48A8,
+   0x391C0CB3C5C95A63, 0x4ED8AA4AE3418ACB, 0x5B9CCA4F7763E373, 0x682E6FF3D6B2B8A3,
+   0x748F82EE5DEFB2FC, 0x78A5636F43172F60, 0x84C87814A1F0AB72, 0x8CC702081A6439EC,
+   0x90BEFFFA23631E28, 0xA4506CEBDE82BDE9, 0xBEF9A3F7B2C67915, 0xC67178F2E372532B,
+   0xCA273ECEEA26619C, 0xD186B8C721C0C207, 0xEADA7DD6CDE0EB1E, 0xF57D4F7FEE6ED178,
+   0x06F067AA72176FBA, 0x0A637DC5A2C898A6, 0x113F9804BEF90DAE, 0x1B710B35131C471B,
+   0x28DB77F523047D84, 0x32CAAB7B40C72493, 0x3C9EBE0A15C9BEBC, 0x431D67C49C100D4C,
+   0x4CC5D4BECB3E42B6, 0x597F299CFC657E2A, 0x5FCB6FAB3AD6FAEC, 0x6C44198C4A475817,
+];
+
+#vulgā plexus Sha512_Ctx {
+   [8]n64 h;
+   [128]n8 buf;
+   n64 total_len;   /* total bytes fed via update; the 128-bit length field's high word stays 0 */
+   n64 buf_len;     /* bytes currently buffered (0..127) */
+}
+
+prōcēdūra intexenda sha512_rotr(n64 x; n64 r; -> n64;) { #refer (x >> r) | (x << (64 - r)); }
+
+prōcēdūra intexenda sha512_round(n64 a; n64 b; n64 c; n64 d; n64 e; n64 f; n64 g; n64 h; n64 wi; n64 ki; -> n64; n64;) {
+   n64 big_s1 = sha512_rotr(e, 14,) ^ sha512_rotr(e, 18,) ^ sha512_rotr(e, 41,);
+   n64 ch = (e & f) ^ ((e ^ 0xFFFFFFFFFFFFFFFF) & g);
+   n64 t1 = h + big_s1 + ch + ki + wi;
+   n64 big_s0 = sha512_rotr(a, 28,) ^ sha512_rotr(a, 34,) ^ sha512_rotr(a, 39,);
+   n64 maj = (a & b) ^ (a & c) ^ (b & c);
+   n64 t2 = big_s0 + maj;
+   #refer (d + t1, t1 + t2,);
+}
+
+/* The block words and the digest go through the phase-safe unaligned load/store
+ * plus a byte reverse: one load and one bswap per word instead of eight byte
+ * loads and shifts. The caller's buffer is only promised to be as long as the
+ * block, which is exactly what lege_n64_sine_gradū requires. The round loop is
+ * unrolled by eight with static roles exactly as in sha256_compress. */
+prōcēdūra sha512_compress(@Sha512_Ctx c; @n8 block;) {
+   @[80]n64 w = campō_adlocā<[80]n64,>(1,).i;
+   dum n64 i = 0; i < 16 {
+      w[i]% = ictus_rev8(lege_n64_sine_gradū(block + (@n8)(8 * i),));
+      i += 1;
+   }
+   dum n64 i = 16; i < 80 {
+      n64 x15 = w[i - 15]%;
+      n64 x2 = w[i - 2]%;
+      n64 s0 = sha512_rotr(x15, 1,) ^ sha512_rotr(x15, 8,) ^ (x15 >> 7);
+      n64 s1 = sha512_rotr(x2, 19,) ^ sha512_rotr(x2, 61,) ^ (x2 >> 6);
+      w[i]% = w[i - 16]% + s0 + w[i - 7]% + s1;
+      i += 1;
+   }
+
+   n64 v0 = c.h[0]%; n64 v1 = c.h[1]%; n64 v2 = c.h[2]%; n64 v3 = c.h[3]%;
+   n64 v4 = c.h[4]%; n64 v5 = c.h[5]%; n64 v6 = c.h[6]%; n64 v7 = c.h[7]%;
+   dum n64 i = 0; i < 80 {
+      (v3, v7,) = sha512_round(v0, v1, v2, v3, v4, v5, v6, v7, w[i + 0]%, sha512_k[i + 0]%,);
+      (v2, v6,) = sha512_round(v7, v0, v1, v2, v3, v4, v5, v6, w[i + 1]%, sha512_k[i + 1]%,);
+      (v1, v5,) = sha512_round(v6, v7, v0, v1, v2, v3, v4, v5, w[i + 2]%, sha512_k[i + 2]%,);
+      (v0, v4,) = sha512_round(v5, v6, v7, v0, v1, v2, v3, v4, w[i + 3]%, sha512_k[i + 3]%,);
+      (v7, v3,) = sha512_round(v4, v5, v6, v7, v0, v1, v2, v3, w[i + 4]%, sha512_k[i + 4]%,);
+      (v6, v2,) = sha512_round(v3, v4, v5, v6, v7, v0, v1, v2, w[i + 5]%, sha512_k[i + 5]%,);
+      (v5, v1,) = sha512_round(v2, v3, v4, v5, v6, v7, v0, v1, w[i + 6]%, sha512_k[i + 6]%,);
+      (v4, v0,) = sha512_round(v1, v2, v3, v4, v5, v6, v7, v0, w[i + 7]%, sha512_k[i + 7]%,);
+      i += 8;
+   }
+   c.h[0]% += v0;
+   c.h[1]% += v1;
+   c.h[2]% += v2;
+   c.h[3]% += v3;
+   c.h[4]% += v4;
+   c.h[5]% += v5;
+   c.h[6]% += v6;
+   c.h[7]% += v7;
+}
+
+#vulgā prōcēdūra sha512_init(@Sha512_Ctx c;) {
+   dum n64 i = 0; i < 8 { c.h[i]% = sha512_h0[i]%; i += 1; }
+   c.total_len% = 0;
+   c.buf_len% = 0;
+}
+
+#vulgā prōcēdūra sha512_update(@Sha512_Ctx c; @n8 data; n64 len;) {
+   c.total_len% += len;
+   n64 n = c.buf_len%;
+   n64 pos = 0;
+   sī n {
+      n64 take = 128 - n;
+      sī take > len { take = len; }
+      dum n64 i = 0; i < take { c.buf[n + i]% = (data + (@n8)i)%; i += 1; }
+      n += take;
+      pos = take;
+      sī n < 128 { c.buf_len% = n; #refer; }
+      sha512_compress(c, (@n8)c.buf,);
+      n = 0;
+   }
+   dum pos + 128 <= len {
+      sha512_compress(c, data + (@n8)pos,);
+      pos += 128;
+   }
+   dum pos < len { c.buf[n]% = (data + (@n8)pos)%; n += 1; pos += 1; }
+   c.buf_len% = n;
+}
+
+/* Consumes the ctx: 0x80/zero pad, then the 128-bit big-endian bit length whose
+ * high 64 bits are always zero here (no message reaches 2^64 bits). */
+#vulgā prōcēdūra sha512_final(@Sha512_Ctx c; @n8 out64;) {
+   n64 bits = c.total_len% * 8;
+   n64 n = c.buf_len%;
+   c.buf[n]% = 0x80;
+   n += 1;
+   sī n > 112 {
+      dum n < 128 { c.buf[n]% = 0; n += 1; }
+      sha512_compress(c, (@n8)c.buf,);
+      n = 0;
+   }
+   dum n < 120 { c.buf[n]% = 0; n += 1; }
+   scrībe_n64_sine_gradū(((@n8)c.buf) + (@n8)120, ictus_rev8(bits),);
+   sha512_compress(c, (@n8)c.buf,);
+
+   dum n64 i = 0; i < 8 {
+      scrībe_n64_sine_gradū(out64 + (@n8)(8 * i), ictus_rev8(c.h[i]%),);
+      i += 1;
+   }
+}
+
+#vulgā prōcēdūra sha512(@n8 data; n64 len; @n8 out64;) {
+   @Sha512_Ctx c = campō_adlocā<Sha512_Ctx,>(1,).i;
+   sha512_init(c,);
+   sha512_update(c, data, len,);
+   sha512_final(c, out64,);
+}
+
+/* ---------------------------------------------------------------- SHA-384 */
+
+/* SHA-384 is SHA-512 with its own initial hash value, truncated to the first
+ * six output words (FIPS 180-4 §5.3.4, §6.5). It shares Sha512_Ctx and
+ * sha512_update; only init and final differ. */
+commūnis [8]n64 sha384_h0 = n64.[
+   0xCBBB9D5DC1059ED8, 0x629A292A367CD507, 0x9159015A3070DD17, 0x152FECD8F70E5939,
+   0x67332667FFC00B31, 0x8EB44A8768581511, 0xDB0C2E0D64F98FA7, 0x47B5481DBEFA4FA4,
+];
+
+#vulgā prōcēdūra sha384_init(@Sha512_Ctx c;) {
+   dum n64 i = 0; i < 8 { c.h[i]% = sha384_h0[i]%; i += 1; }
+   c.total_len% = 0;
+   c.buf_len% = 0;
+}
+
+/* Consumes the ctx like sha512_final. The full 64-byte digest goes to a
+ * scratch block so out48 is never written past its 48 bytes. */
+#vulgā prōcēdūra sha384_final(@Sha512_Ctx c; @n8 out48;) {
+   @[64]n8 full = campō_adlocā<[64]n8,>(1,).i;
+   sha512_final(c, (@n8)full,);
+   dum n64 i = 0; i < 48 { (out48 + (@n8)i)% = full[i]%; i += 1; }
+}
+
+#vulgā prōcēdūra sha384(@n8 data; n64 len; @n8 out48;) {
+   @Sha512_Ctx c = campō_adlocā<Sha512_Ctx,>(1,).i;
+   sha384_init(c,);
+   sha512_update(c, data, len,);
+   sha384_final(c, out48,);
+}
+
+/* ------------------------------------------------------------------- HMAC */
+
+/* Streaming HMAC so callers can feed a || b || c as separate segments without
+ * concatenation buffers. opad is kept so the outer hash can be formed at
+ * finalize; inner is a live hash ctx already primed with ipad. */
+#vulgā plexus Hmac_Sha256_Ctx {
+   [64]n8 opad;
+   Sha256_Ctx inner;
+}
+
+#vulgā plexus Hmac_Sha512_Ctx {
+   [128]n8 opad;
+   Sha512_Ctx inner;
+}
+
+#vulgā prōcēdūra hmac_sha256_init(@Hmac_Sha256_Ctx c; @n8 key; n64 keylen;) {
+   @[64]n8 k0 = campō_adlocā<[64]n8,>(1,).i;
+   dum n64 j = 0; j < 64 { k0[j]% = 0; j += 1; }
+   sī keylen > 64 {
+      /* Keys longer than the block are replaced by their hash (32 bytes); the
+       * remaining 32 bytes of k0 stay zero. */
+      sha256(key, keylen, (@n8)k0,);
+   } nisī {
+      dum n64 j = 0; j < keylen { k0[j]% = (key + (@n8)j)%; j += 1; }
+   }
+   @[64]n8 ipad = campō_adlocā<[64]n8,>(1,).i;
+   dum n64 j = 0; j < 64 {
+      n8 kv = k0[j]%;
+      ipad[j]% = kv ^ 0x36;
+      c.opad[j]% = kv ^ 0x5C;
+      j += 1;
+   }
+   sha256_init(c.inner,);
+   sha256_update(c.inner, (@n8)ipad, 64,);
+}
+
+#vulgā prōcēdūra hmac_sha256_update(@Hmac_Sha256_Ctx c; @n8 data; n64 len;) {
+   sha256_update(c.inner, data, len,);
+}
+
+#vulgā prōcēdūra hmac_sha256_final(@Hmac_Sha256_Ctx c; @n8 out32;) {
+   @[32]n8 inner_hash = campō_adlocā<[32]n8,>(1,).i;
+   sha256_final(c.inner, (@n8)inner_hash,);
+   @Sha256_Ctx outer = campō_adlocā<Sha256_Ctx,>(1,).i;
+   sha256_init(outer,);
+   sha256_update(outer, (@n8)c.opad, 64,);
+   sha256_update(outer, (@n8)inner_hash, 32,);
+   sha256_final(outer, out32,);
+}
+
+#vulgā prōcēdūra hmac_sha256(@n8 key; n64 keylen; @n8 data; n64 len; @n8 out32;) {
+   @Hmac_Sha256_Ctx c = campō_adlocā<Hmac_Sha256_Ctx,>(1,).i;
+   hmac_sha256_init(c, key, keylen,);
+   hmac_sha256_update(c, data, len,);
+   hmac_sha256_final(c, out32,);
+}
+
+#vulgā prōcēdūra hmac_sha512_init(@Hmac_Sha512_Ctx c; @n8 key; n64 keylen;) {
+   @[128]n8 k0 = campō_adlocā<[128]n8,>(1,).i;
+   dum n64 j = 0; j < 128 { k0[j]% = 0; j += 1; }
+   sī keylen > 128 {
+      sha512(key, keylen, (@n8)k0,);
+   } nisī {
+      dum n64 j = 0; j < keylen { k0[j]% = (key + (@n8)j)%; j += 1; }
+   }
+   @[128]n8 ipad = campō_adlocā<[128]n8,>(1,).i;
+   dum n64 j = 0; j < 128 {
+      n8 kv = k0[j]%;
+      ipad[j]% = kv ^ 0x36;
+      c.opad[j]% = kv ^ 0x5C;
+      j += 1;
+   }
+   sha512_init(c.inner,);
+   sha512_update(c.inner, (@n8)ipad, 128,);
+}
+
+#vulgā prōcēdūra hmac_sha512_update(@Hmac_Sha512_Ctx c; @n8 data; n64 len;) {
+   sha512_update(c.inner, data, len,);
+}
+
+#vulgā prōcēdūra hmac_sha512_final(@Hmac_Sha512_Ctx c; @n8 out64;) {
+   @[64]n8 inner_hash = campō_adlocā<[64]n8,>(1,).i;
+   sha512_final(c.inner, (@n8)inner_hash,);
+   @Sha512_Ctx outer = campō_adlocā<Sha512_Ctx,>(1,).i;
+   sha512_init(outer,);
+   sha512_update(outer, (@n8)c.opad, 128,);
+   sha512_update(outer, (@n8)inner_hash, 64,);
+   sha512_final(outer, out64,);
+}
+
+#vulgā prōcēdūra hmac_sha512(@n8 key; n64 keylen; @n8 data; n64 len; @n8 out64;) {
+   @Hmac_Sha512_Ctx c = campō_adlocā<Hmac_Sha512_Ctx,>(1,).i;
+   hmac_sha512_init(c, key, keylen,);
+   hmac_sha512_update(c, data, len,);
+   hmac_sha512_final(c, out64,);
+}
+
+/* ------------------------------------------------------- TLS-1.2 P_SHA256 */
+
+/* Standard P_hash with hash = HMAC-SHA256 and the P_hash seed being label||seed:
+ *   A(1) = HMAC(secret, label || seed)
+ *   block_i = HMAC(secret, A(i) || label || seed); emit up to 32 bytes
+ *   A(i+1) = HMAC(secret, A(i)) */
+#vulgā prōcēdūra prf_sha256(@n8 secret; n64 secretlen; @n8 label; n64 labellen; @n8 seed; n64 seedlen; @n8 out; n64 outlen;) {
+   @Hmac_Sha256_Ctx c = campō_adlocā<Hmac_Sha256_Ctx,>(1,).i;
+   @[32]n8 a = campō_adlocā<[32]n8,>(1,).i;
+   @[32]n8 blk = campō_adlocā<[32]n8,>(1,).i;
+
+   hmac_sha256_init(c, secret, secretlen,);
+   hmac_sha256_update(c, label, labellen,);
+   hmac_sha256_update(c, seed, seedlen,);
+   hmac_sha256_final(c, (@n8)a,);
+
+   n64 pos = 0;
+   dum pos < outlen {
+      hmac_sha256_init(c, secret, secretlen,);
+      hmac_sha256_update(c, (@n8)a, 32,);
+      hmac_sha256_update(c, label, labellen,);
+      hmac_sha256_update(c, seed, seedlen,);
+      hmac_sha256_final(c, (@n8)blk,);
+
+      n64 take = 32;
+      sī take > outlen - pos { take = outlen - pos; }
+      dum n64 k = 0; k < take { (out + (@n8)(pos + k))% = blk[k]%; k += 1; }
+      pos += take;
+
+      /* A = HMAC(secret, A): A is already absorbed above, safe to overwrite. */
+      hmac_sha256_init(c, secret, secretlen,);
+      hmac_sha256_update(c, (@n8)a, 32,);
+      hmac_sha256_final(c, (@n8)a,);
+   }
+}
+
+/* ------------------------------------------------------------ MGF1-SHA-512 */
+
+/* out = T[0:outlen] where T = SHA-512(seed || 0) || SHA-512(seed || 1) || ...
+ * and the counter is a 4-byte big-endian integer. The seeded form takes a ctx
+ * that has already absorbed the seed, so a caller whose seed is several
+ * segments (SLH-DSA: R || PK.seed || digest) feeds them straight in and never
+ * builds the concatenation. Full blocks are finalized straight into out. */
+#vulgā prōcēdūra mgf1_sha512_seeded(@Sha512_Ctx seeded; @n8 out; n64 outlen;) {
+   @Sha512_Ctx c = campō_adlocā<Sha512_Ctx,>(1,).i;
+   @[64]n8 blk = campō_adlocā<[64]n8,>(1,).i;
+   @[4]n8 ctr = campō_adlocā<[4]n8,>(1,).i;
+   n64 counter = 0;
+   n64 pos = 0;
+   dum pos < outlen {
+      memoriam_duplicā<n8,>([]n8.{ .i = (@n8)c; .m = quot_octētī(Sha512_Ctx); }, []n8.{ .i = (@n8)seeded; .m = quot_octētī(Sha512_Ctx); },);
+      ctr[0]% = (n8)(counter >> 24);
+      ctr[1]% = (n8)(counter >> 16);
+      ctr[2]% = (n8)(counter >> 8);
+      ctr[3]% = (n8)counter;
+      sha512_update(c, (@n8)ctr, 4,);
+      n64 take = 64;
+      sī take > outlen - pos { take = outlen - pos; }
+      sī take == 64 {
+         sha512_final(c, out + (@n8)pos,);
+      } nisī {
+         sha512_final(c, (@n8)blk,);
+         dum n64 k = 0; k < take { (out + (@n8)(pos + k))% = blk[k]%; k += 1; }
+      }
+      pos += take;
+      counter += 1;
+   }
+}
+
+#vulgā prōcēdūra mgf1_sha512(@n8 seed; n64 seedlen; @n8 out; n64 outlen;) {
+   @Sha512_Ctx c = campō_adlocā<Sha512_Ctx,>(1,).i;
+   sha512_init(c,);
+   sha512_update(c, seed, seedlen,);
+   mgf1_sha512_seeded(c, out, outlen,);
+}
+
+/* ------------------------------------------------------------------- DEMO */
+
+#sī (DEMO)
+   #invocā "print.lbc"
+   #invocā "strings.lbc"
+
+   #sī (TARGET_CPU_AMD64)
+     #sī (TARGET_OS_LINUX_NOLIBC)
+       #invocā "unix_platform.lbc" optiōnibus { TARGET_OS_LINUX_NOLIBC; } nexibus { program_start = my_program_start; }
+     #nisī
+       #invocā "unix_platform.lbc" nexibus { program_start = my_program_start; }
+     #fīnis
+   #nisī
+     #invocā "../fulcra/serenum_platform.lbc" nexibus { program_start = my_program_start; }
+     #vulgā prīncipium_jussuum;
+   #fīnis
+
+   variābilis n64 demo_failures;
+
+   /* Hex-encodes n bytes (lowercase ASCII) and compares with the expected UTF-8
+    * literal; prints PASS/FAIL with the name, or the got/expected pair on FAIL. */
+   prōcēdūra check([]n8 name; @n8 bytes; n64 n; []n8 expected_hex;) {
+      []n8 hexbuf = campō_adlocā<n8,>(512,);
+      dum n64 i = 0; i < n {
+         n64 b = (n64)((bytes + (@n8)i)%);
+         n64 hi = b >> 4;
+         n64 lo = b & 15;
+         sī hi < 10 { hexbuf[2 * i]% = (n8)(48 + hi); } nisī { hexbuf[2 * i]% = (n8)(87 + hi); }
+         sī lo < 10 { hexbuf[2 * i + 1]% = (n8)(48 + lo); } nisī { hexbuf[2 * i + 1]% = (n8)(87 + lo); }
+         i += 1;
+      }
+      []n8 got = hexbuf[0:2 * n];
+      n1 ok = got.m == expected_hex.m;
+      dum n64 i = 0; ok && i < got.m { sī got[i]% != expected_hex[i]% { ok = 0; } i += 1; }
+      sī ok {
+         print("PASS {}\n", format_unicode(name,),);
+      } nisī {
+         demo_failures% += 1;
+         print("FAIL {}\n     got      {}\n     expected {}\n", format_unicode(name,), format_unicode(got,), format_unicode(expected_hex,),);
+      }
+   }
+
+   prōcēdūra my_program_start() {
+      @[256]n8 out = campō_adlocā<[256]n8,>(1,).i;
+      demo_failures% = 0;
+
+      /* --- SHA-256 (FIPS 180-4 examples) --- */
+      []n8 v_abc = u"abc";
+      []n8 v_empty = u"";
+      []n8 v_two = u"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+      sha256(v_abc.i, v_abc.m, (@n8)out,);
+      check(u"sha256 abc", (@n8)out, 32, u"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",);
+      sha256(v_empty.i, v_empty.m, (@n8)out,);
+      check(u"sha256 empty", (@n8)out, 32, u"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",);
+      sha256(v_two.i, v_two.m, (@n8)out,);
+      check(u"sha256 two blocks", (@n8)out, 32, u"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",);
+
+      /* Snapshot-and-finalize: copy the ctx by value, finalize the copy, keep
+       * updating the original. This is the transcript pattern the kernel needs. */
+      @Sha256_Ctx live = campō_adlocā<Sha256_Ctx,>(1,).i;
+      @Sha256_Ctx snap = campō_adlocā<Sha256_Ctx,>(1,).i;
+      sha256_init(live,);
+      sha256_update(live, v_abc.i, v_abc.m,);
+      memoriam_duplicā<Sha256_Ctx,>([]Sha256_Ctx.{snap,1,}, []Sha256_Ctx.{live,1,},);
+      sha256_final(snap, (@n8)out,);
+      check(u"sha256 snapshot abc", (@n8)out, 32, u"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",);
+
+      /* --- SHA-512 (FIPS 180-4 examples) --- */
+      []n8 v_two512 = u"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+      sha512(v_abc.i, v_abc.m, (@n8)out,);
+      check(u"sha512 abc", (@n8)out, 64, u"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",);
+      sha512(v_empty.i, v_empty.m, (@n8)out,);
+      check(u"sha512 empty", (@n8)out, 64, u"cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",);
+      sha512(v_two512.i, v_two512.m, (@n8)out,);
+      check(u"sha512 two blocks", (@n8)out, 64, u"8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",);
+
+      /* --- streaming across block boundaries: 1000 bytes (i & 0xff) fed in
+       * uneven chunks, compared against the one-shot digest of the same data --- */
+      @[1000]n8 long = campō_adlocā<[1000]n8,>(1,).i;
+      dum n64 i = 0; i < 1000 { long[i]% = (n8)i; i += 1; }
+      commūnis [?]n64 chunk_sizes = n64.[1, 7, 63, 64, 65, 127, 128, 129, 200, 3,];
+      @Sha256_Ctx c256 = campō_adlocā<Sha256_Ctx,>(1,).i;
+      @Sha512_Ctx c512 = campō_adlocā<Sha512_Ctx,>(1,).i;
+      sha256_init(c256,);
+      sha512_init(c512,);
+      n64 fed = 0;
+      n64 ci = 0;
+      dum fed < 1000 {
+         n64 take = chunk_sizes[ci ? chunk_sizes.m]%;
+         sī take > 1000 - fed { take = 1000 - fed; }
+         sha256_update(c256, ((@n8)long) + (@n8)fed, take,);
+         sha512_update(c512, ((@n8)long) + (@n8)fed, take,);
+         fed += take;
+         ci += 1;
+      }
+      sha256_final(c256, (@n8)out,);
+      check(u"sha256 1000B chunked", (@n8)out, 32, u"a8af099bf2e878609558dbf69d8f88f4a31040a8cf84b549a0cfa912f12ffc3f",);
+      sha512_final(c512, (@n8)out,);
+      check(u"sha512 1000B chunked", (@n8)out, 64, u"6cd2eda9bf9c0597129029b0054b81e433f6b8b7b499a75eb705efd74bac194149835b1d1a14c48be696e4d588456d512a22eae7aa1b57be2b56eae7d35e08cb",);
+      sha512((@n8)long, 1000, (@n8)out,);
+      check(u"sha512 1000B one-shot", (@n8)out, 64, u"6cd2eda9bf9c0597129029b0054b81e433f6b8b7b499a75eb705efd74bac194149835b1d1a14c48be696e4d588456d512a22eae7aa1b57be2b56eae7d35e08cb",);
+
+      /* --- HMAC (RFC 4231 test cases 2 and 6) --- */
+      []n8 key = u"Jefe";
+      []n8 data = u"what do ya want for nothing?";
+      hmac_sha256(key.i, key.m, data.i, data.m, (@n8)out,);
+      check(u"hmac-sha256 rfc4231 tc2", (@n8)out, 32, u"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",);
+      hmac_sha512(key.i, key.m, data.i, data.m, (@n8)out,);
+      check(u"hmac-sha512 rfc4231 tc2", (@n8)out, 64, u"164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",);
+      @[131]n8 bigkey = campō_adlocā<[131]n8,>(1,).i;
+      dum n64 i = 0; i < 131 { bigkey[i]% = 0xaa; i += 1; }
+      []n8 data6 = u"Test Using Larger Than Block-Size Key - Hash Key First";
+      hmac_sha512((@n8)bigkey, 131, data6.i, data6.m, (@n8)out,);
+      check(u"hmac-sha512 rfc4231 tc6 (key > block)", (@n8)out, 64, u"80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",);
+
+      /* --- TLS-1.2 P_SHA256 PRF, mbedTLS test vector, 100 bytes --- */
+      @[16]n8 secret = campō_adlocā<[16]n8,>(1,).i;
+      commūnis [?]n8 secret_bytes = n8.[0x9b,0xbe,0x43,0x6b,0xa9,0x40,0xf0,0x17,0xb1,0x76,0x52,0x84,0x9a,0x71,0xdb,0x35,];
+      dum n64 i = 0; i < 16 { secret[i]% = secret_bytes[i]%; i += 1; }
+      @[16]n8 sd = campō_adlocā<[16]n8,>(1,).i;
+      commūnis [?]n8 seed_bytes = n8.[0xa0,0xba,0x9f,0x93,0x6c,0xda,0x31,0x18,0x27,0xa6,0xf7,0x96,0xff,0xd5,0x19,0x8c,];
+      dum n64 i = 0; i < 16 { sd[i]% = seed_bytes[i]%; i += 1; }
+      []n8 label = u"test label";
+      prf_sha256((@n8)secret, 16, label.i, label.m, (@n8)sd, 16, (@n8)out, 100,);
+      check(u"prf-sha256 100B", (@n8)out, 100, u"e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66",);
+
+      /* --- MGF1-SHA-512: partial last block, and a multi-block mask (python hashlib) --- */
+      mgf1_sha512(v_abc.i, v_abc.m, (@n8)out, 47,);
+      check(u"mgf1-sha512 abc 47B", (@n8)out, 47, u"7231a01ead7829a9af72bc1022b1021d69302e97d7888bf7e06e00dee9826108b5a092e9eca7623bde11f0486e3d47",);
+      mgf1_sha512(v_abc.i, v_abc.m, (@n8)out, 200,);
+      check(u"mgf1-sha512 abc 200B", (@n8)out, 200, u"7231a01ead7829a9af72bc1022b1021d69302e97d7888bf7e06e00dee9826108b5a092e9eca7623bde11f0486e3d47c64e78754d9277e6d689557a75b6be7a8bf79e6e2ad34ad32a3c37e3dfba8c50bd4605c5bbaf6e1fd9fe1dc6172d9121e0280bf1c5f6cd4d3c6aba9966d3f68d4d725ff6f5ae9fbafad15c8127ea3f79ca81c1a997b0776e6c65de8ee2127980e1c49b418f72d161b3fe9ad6bdc8806e114b0a7e3a553ea84b0f43e29b00b7c555bb01f954038ee7c5de32592f168602bf82cf173f26a2cde0",);
+      /* the seeded form with the seed fed as two segments must agree */
+      @Sha512_Ctx seeded = campō_adlocā<Sha512_Ctx,>(1,).i;
+      sha512_init(seeded,);
+      sha512_update(seeded, v_abc.i, 1,);
+      sha512_update(seeded, v_abc.i + (@n8)1, 2,);
+      mgf1_sha512_seeded(seeded, (@n8)out, 47,);
+      check(u"mgf1-sha512 seeded 2 segments", (@n8)out, 47, u"7231a01ead7829a9af72bc1022b1021d69302e97d7888bf7e06e00dee9826108b5a092e9eca7623bde11f0486e3d47",);
+
+      sī demo_failures% { print("FAILURES: {}\n", demo_failures%,); }
+      nisī { print("ALL OK\n",); }
+   }
+
+#fīnis

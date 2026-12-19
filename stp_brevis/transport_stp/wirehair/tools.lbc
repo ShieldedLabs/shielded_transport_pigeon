@@ -1,0 +1,124 @@
+// Wirehair current legacy wire profile, ported from ShieldedLabs/shielded_transport_pigeon
+// fc4d161c1123190860c39ca8a218e9a2d59f9d10 src/wirehair/tools.rs.
+// Copyright (c) 2012-2018 Christopher A. Taylor. BSD-3-Clause; see license.
+// All tables are exact little-endian copies of the pinned reference tables.
+prius wh_invertible_matrix_seeds ā scāpō "invertible_matrix_seeds.table";
+prius wh_peel_count_distribution ā scāpō "peel_count_distribution.table";
+prius wh_tiny_dense_counts ā scāpō "tiny_dense_counts.table";
+prius wh_tiny_dense_seeds ā scāpō "tiny_dense_seeds.table";
+prius wh_small_dense_seeds ā scāpō "small_dense_seeds.table";
+prius wh_small_peel_seeds ā scāpō "small_peel_seeds.table";
+prius wh_dense_seeds ā scāpō "dense_seeds.table";
+prius wh_peel_seeds ā scāpō "peel_seeds.table";
+prius wh_dense_points ā scāpō "dense_points.table";
+prius wh_dense_seed_fixups ā scāpō "dense_seed_fixups.table";
+prius wh_peel_seed_fixups ā scāpō "peel_seed_fixups.table";
+
+#vulgā plexus Stp_Wh_Pcg { n64 state; n64 inc; }
+#vulgā plexus Stp_Wh_Row { n64 count; n64 first; n64 add; n64 mix_first; n64 mix_add; }
+#vulgā prōcēdūra intexenda stp_wh_read_le(@n8 p; n64 bytes; -> n64;)
+{ sī bytes == 0 || bytes > 8 { #refer 0; } sī bytes == 8 { #refer lege_n64_sine_gradū(p,); } #refer lege_n64_partim_sine_gradū(p, bytes,) & ((1 << (bytes * 8)) - 1); }
+#vulgā prōcēdūra intexenda stp_wh_rotl(n64 x; n64 r; -> n64;)
+{ #refer (x << r) | (x >> ((64 - r) & 63)); }
+#vulgā prōcēdūra stp_wh_pcg_next(@Stp_Wh_Pcg p; -> n64;)
+{
+ n64 old = p.state%; p.state% = old * 6364136223846793005 + p.inc%;
+ n64 x = (((old >> 18) ^ old) >> 27) & 0xffffffff;
+ n64 r = old >> 59;
+ #refer ((x >> r) | (x << ((32 - r) & 31))) & 0xffffffff;
+}
+#vulgā prōcēdūra stp_wh_pcg_seed(@Stp_Wh_Pcg p; n64 y; n64 x;)
+{ p.state% = 0; p.inc% = (y << 1) | 1; stp_wh_pcg_next(p,); p.state% += x; stp_wh_pcg_next(p,); }
+#vulgā prōcēdūra stp_wh_random64(@Stp_Wh_Pcg p; -> n64;)
+{ n64 lo = stp_wh_pcg_next(p,); n64 hi = stp_wh_pcg_next(p,); #refer lo | (hi << 32); }
+#vulgā prōcēdūra stp_wh_prime(n64 n; -> n64;)
+{
+ sī n <= 2 { #refer 2; }
+ n |= 1;
+ dum n <= 65535 {
+  n64 good = 1; dum n64 d = 3; d * d <= n { sī n ? d == 0 { good = 0; #dēsine; } d += 2; }
+  sī good { #refer n; } n += 2;
+ }
+ #refer 0;
+}
+prōcēdūra wh_u16([]n8 t; n64 i; -> n64;) { #refer stp_wh_read_le(t[i * 2], 2,); }
+prōcēdūra wh_fixup([]n8 t; n64 n; -> n64;)
+{
+ n64 lo = 0; n64 hi = t.m / 4;
+ dum lo < hi { n64 mid = (lo + hi) >> 1; sī wh_u16(t, mid * 2,) < n { lo = mid + 1; } nisī { hi = mid; } }
+ sī lo < t.m / 4 && wh_u16(t, lo * 2,) == n { #refer wh_u16(t, lo * 2 + 1,) + 1; }
+ #refer 0;
+}
+#vulgā prōcēdūra stp_wh_dense_count(n64 n; -> n64;)
+{
+ sī n < 65 { #refer wh_tiny_dense_counts[n]%; }
+ n64 low_n; n64 low_c; n64 high_n; n64 high_c;
+ sī n < 2048 {
+  sī n <= 500 { low_n = 64; low_c = 26; high_n = 500; high_c = 35; }
+  aliter sī n <= 1000 { low_n = 500; low_c = 35; high_n = 1000; high_c = 48; }
+  nisī { low_n = 1000; low_c = 48; high_n = 2048; high_c = 62; }
+ } nisī {
+  n64 lo = 0; n64 hi = wh_dense_points.m / 4 - 1;
+  dum hi - lo > 1 { n64 mid = (lo + hi) / 2; sī n > wh_u16(wh_dense_points, mid * 2,) { lo = mid; } nisī { hi = mid; } }
+  low_n = wh_u16(wh_dense_points, lo * 2,); low_c = wh_u16(wh_dense_points, lo * 2 + 1,);
+  high_n = wh_u16(wh_dense_points, (lo + 1) * 2,); high_c = wh_u16(wh_dense_points, (lo + 1) * 2 + 1,);
+ }
+ // Rust truncates signed division toward zero; Brevis signed division floors.
+ // Interpolate the magnitude unsigned so decreasing points retain exact semantics.
+ n64 count = low_c;
+ sī high_c >= low_c { count += (n - low_n) * (high_c - low_c) / (high_n - low_n); }
+ nisī { count -= (n - low_n) * (low_c - high_c) / (high_n - low_n); }
+ sī count ? 4 == 0 { count += 2; } aliter sī count ? 4 == 1 { count += 1; } aliter sī count ? 4 == 3 { count += 3; }
+ #refer count;
+}
+#vulgā prōcēdūra stp_wh_dense_seed(n64 n; n64 d; -> n64;)
+{
+ n64 f = wh_fixup(wh_dense_seed_fixups, n,); sī f && d == stp_wh_dense_count(n,) { #refer f - 1; }
+ sī n < 65 { #refer wh_u16(wh_tiny_dense_seeds, n,); }
+ sī n < 2048 { #refer wh_small_dense_seeds[n - 65]%; }
+ #refer wh_dense_seeds[d / 4]%;
+}
+#vulgā prōcēdūra stp_wh_peel_seed(n64 n; -> n64;)
+{
+ n64 f = wh_fixup(wh_peel_seed_fixups, n,); sī f { #refer f - 1; }
+ sī n < 2048 { #refer wh_small_peel_seeds[n]%; } #refer wh_peel_seeds[n ? 2048]%;
+}
+#vulgā prōcēdūra stp_wh_next_column(n64 x; n64 b; n64 p; n64 a; -> n64;)
+{
+ x += a; sī x >= p { x -= p; }
+ sī x >= b { n64 distance = p - x; sī a >= distance { x = a - distance; } nisī { x = ((a << 16) - distance) ? a; } }
+ #refer x;
+}
+#vulgā prōcēdūra stp_wh_row(@Stp_Wh_Row row; n64 id; n64 seed; n64 n; n64 mix;)
+{
+ @Stp_Wh_Pcg p = scālā_adlocā<Stp_Wh_Pcg,>(1,).i; stp_wh_pcg_seed(p, id, seed,);
+ n64 rv = stp_wh_pcg_next(p,); n64 weight = 0;
+ sī n <= 2048 { sī rv < 33554431 { weight = 1; } nisī { rv -= 33554431; } }
+ sī weight == 0 {
+  weight = 2;
+  dum weight < 64 && rv > stp_wh_read_le(wh_peel_count_distribution[(weight - 1) * 4], 4,) { weight += 1; }
+ }
+ sī weight > n / 2 { weight = n / 2; } row.count% = weight;
+ rv = stp_wh_pcg_next(p,); row.add% = (rv & 65535) ? (n - 1) + 1; row.first% = (rv >> 16) ? n;
+ rv = stp_wh_pcg_next(p,); row.mix_add% = (rv & 65535) ? (mix - 1) + 1; row.mix_first% = (rv >> 16) ? mix;
+}
+#vulgā prōcēdūra stp_wh_shuffle(@Stp_Wh_Pcg p; []n64 deck; n64 count;)
+{
+ sī count == 0 { #refer; } deck[0]% = 0;
+ n64 i = 1;
+ dum i < count {
+  n64 rv = stp_wh_pcg_next(p,); n64 take = 2; n64 width = 16;
+  sī count <= 256 { take = 4; width = 8; }
+  n64 remaining = count - i; n64 shift = 0;
+  // The <=256 tail intentionally uses bytes 1,2 for two entries and byte 2 for one.
+  sī count <= 256 && remaining < 4 { take = remaining; shift = (3 - remaining) * 8; }
+  sī take > remaining { take = remaining; }
+  dum n64 k = 0; k < take {
+   n64 j = ((rv >> shift) & ((1 << width) - 1)) ? i;
+   deck[i]% = deck[j]%; deck[j]% = i; i += 1; k += 1; shift += width;
+  }
+ }
+ // The reference draws before checking the zero-length tail too.
+ sī (count <= 256 && (count & 3) == 1) || (count > 256 && (count & 1)) { stp_wh_pcg_next(p,); }
+}
+#vulgā prōcēdūra stp_wh_matrix_seed(n64 n; -> n64;) { #refer wh_invertible_matrix_seeds[n]%; }

@@ -1,0 +1,973 @@
+/// Bounded, CLEAR-path filesystem operations shared by native command-line programs.
+
+#vulgā plexus Cli_Entry { []n8 name; n64 kind; n64 size; }
+#vulgā prius CLI_FILE_MAX = 128 * 1024 * 1024;
+#vulgā prius CLI_LIST_MAX = 4096;
+#vulgā prius CLI_PATH_MAX = 1026;
+
+#vulgā prōcēdūra cli_print([]n8 text;) { blocking_write_to_console(text,); }
+#vulgā prōcēdūra cli_exit(n64 status;)
+{
+   #sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+   // A --pgo build writes its guide on every normal exit, not only on return from program_start.
+   sī __is_pgo_build { platform_pgo_flush(); }
+   syscall_terminate_the_program((ExitCode)status,);
+   #aliter sī (TARGET_CPU_ARM64)
+   unix_exit((s64)status,);
+   #nisī
+   unix_syscall_exit_group(status,);
+   #fīnis
+}
+
+#vulgā prōcēdūra cli_join([]n8 parent; []n8 name; -> []n8;)
+{
+   sī parent.m == 0 || name.m == 0 || parent.m > CLI_PATH_MAX || name.m > CLI_PATH_MAX { #refer ""; }
+   n64 separator = parent[parent.m - 1]% != '/';
+   sī parent.m + separator + name.m > CLI_PATH_MAX { #refer ""; }
+   []n8 result = situlā_adlocā<n8,>(circum.situla_data%, parent.m + separator + name.m,);
+   memoriam_duplicā(result[0:parent.m], parent,);
+   sī separator { result[parent.m]% = '/'; }
+   memoriam_duplicā(result[parent.m + separator:name.m], name,);
+   #refer result;
+}
+
+prōcēdūra cli_dir_path([]n8 path; -> []n8;)
+{
+   sī path.m == 0 || path.m >= CLI_PATH_MAX { #refer ""; }
+   sī path[path.m - 1]% == '/' { #refer path; }
+   []n8 result = situlā_adlocā<n8,>(circum.situla_data%, path.m + 1,);
+   memoriam_duplicā(result[0:path.m], path,);
+   result[path.m]% = '/';
+   #refer result;
+}
+
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+
+#invocā "serenum_platform.lbc" nexibus { program_start = cli_main; }
+
+#vulgā prōcēdūra cli_args(-> [][]n8;)
+{
+   []ProgramArgument raw = get_program_arguments();
+   [][]n8 out = situlā_adlocā<[]n8,>(circum.situla_data%, raw.m,);
+   dum n64 i = 0; i < raw.m { out[i]% = raw[i].value%; i += 1; }
+   #refer out;
+}
+
+// Each request owns a ring for its call duration; a stack ring must never outlive its frame.
+prōcēdūra cli_fs_request_once(@User_Fs_Request req; n64 kind; -> n64;)
+{
+   []n64 sq_mem = scālā_adlocā<n64,>(6,);
+   []n64 cq_mem = scālā_adlocā<n64,>(3,);
+   @Request_Ring_To_Kernel sq = (@Request_Ring_To_Kernel)sq_mem.i;
+   @Completion_Ring_From_Kernel cq = (@Completion_Ring_From_Kernel)cq_mem.i;
+   syscall_queue_unregister(sq, cq,);
+   sq.write_index% = 0; sq.read_index% = 0; sq.mask% = 0; sq._pad% = 0;
+   cq.write_index% = 0; cq.read_index% = 0; cq.mask% = 0; cq._pad% = 0;
+   sī syscall_queue_register(sq, cq,) == 0 { #refer 1; }
+   #prōlātā { syscall_queue_unregister(sq, cq,); }
+   @Request_Ring_To_Kernel_Element element = (@Request_Ring_To_Kernel_Element)sq_mem[2];
+   element.sub_protocol% = UQ_SUB_FS; element.operation% = (n32)kind;
+   element.request_ptr% = (@n8)req;
+   element.return_tag% = 0;
+   element.completion_ring% = cq;
+   sq.write_index% = 1;
+   serenum_queue_await(cq,);
+   #refer cq_mem[2]% & STATUS_MASK;
+}
+
+// Only read-only lookups may be replayed: an uncertain create must not be repeated.
+prōcēdūra cli_fs_request(@User_Fs_Request req; n64 kind; -> n64;)
+{
+   dum n64 attempt = 0; attempt < 16 {
+      n64 status = cli_fs_request_once(req, kind,);
+      sī status != 13 || (kind != UQ_KIND_FS_RESOLVE && kind != UQ_KIND_FS_LIST) { #refer status; }
+      n64 start = rdtime();
+      dum rdtime() - start < syscall_get_timer_tick_rate() / 50 { thread_yield(); }
+      attempt += 1;
+   }
+   #refer 13;
+}
+
+prōcēdūra cli_resolve([]n8 path; @Fs_Resolve_Answer answer; -> n64;)
+{
+   sī path.m < 4 || path.m > CLI_PATH_MAX || path[1]% != ':' { #refer 1; }
+   @User_Fs_Request req = campō_adlocā<User_Fs_Request,>(1,).i;
+   req.resolve_path% = (n64)path.i;
+   req.resolve_path_len% = (n32)path.m;
+   req.resolve_memory% = (n64)(@n8)answer;
+   #refer cli_fs_request(req, UQ_KIND_FS_RESOLVE,);
+}
+
+#vulgā prōcēdūra cli_list([]n8 dir; -> []Cli_Entry; n64;)
+{
+   []Cli_Entry none;
+   []n8 path = cli_dir_path(dir,);
+   sī path.m < 3 || path[1]% != ':' { #refer (none, 1,); }
+   []Cli_Entry entries = situlā_adlocā<Cli_Entry,>(circum.situla_data%, CLI_LIST_MAX,);
+   n64 count = 0; n64 files_start = 0; n64 dirs_start = 0;
+   []Fs_List_Entry files = campō_adlocā<Fs_List_Entry,>(64,);
+   []Fs_List_Entry dirs = campō_adlocā<Fs_List_Entry,>(64,);
+   dum 1 {
+      []n64 totals = campō_adlocā<n64,>(2,);
+      totals[0]% = 0; totals[1]% = 0;
+      @User_Fs_Request req = campō_adlocā<User_Fs_Request,>(1,).i;
+      req.list_path% = (n64)path.i; req.list_path_len% = (n32)path.m;
+      req.list_files% = (n64)files.i; req.list_dirs% = (n64)dirs.i;
+      req.list_files_start% = files_start; req.list_dirs_start% = dirs_start;
+      req.list_files_capacity% = 64; req.list_dirs_capacity% = 64;
+      req.list_files_total% = (n64)totals.i;
+      req.list_dirs_total% = (n64)(@n8)totals[1];
+      n64 status = cli_fs_request(req, UQ_KIND_FS_LIST,);
+      n64 files_total = totals[0]%; n64 dirs_total = totals[1]%;
+      sī status { #refer (none, status,); }
+      sī files_total < files_start || dirs_total < dirs_start || files_total > CLI_LIST_MAX || dirs_total > CLI_LIST_MAX || files_total + dirs_total > CLI_LIST_MAX { #refer (none, 1,); }
+      n64 nf = files_total - files_start; sī nf > 64 { nf = 64; }
+      n64 nd = dirs_total - dirs_start; sī nd > 64 { nd = 64; }
+      dum n64 i = 0; i < nd {
+         n64 n = dirs[i].name_len%;
+         sī n == 0 || n > FS_LFN_MAX { #refer (none, 1,); }
+         entries[count].name% = situlā_adlocā<n8,>(circum.situla_data%, n,);
+         memoriam_duplicā(entries[count].name%, dirs[i].name[0:n],);
+         entries[count].kind% = 2; entries[count].size% = 0;
+         count += 1; i += 1;
+      }
+      dum n64 i = 0; i < nf {
+         n64 n = files[i].name_len%;
+         sī n == 0 || n > FS_LFN_MAX { #refer (none, 1,); }
+         entries[count].name% = situlā_adlocā<n8,>(circum.situla_data%, n,);
+         memoriam_duplicā(entries[count].name%, files[i].name[0:n],);
+         entries[count].kind% = 1; entries[count].size% = files[i].size_bytes%;
+         count += 1; i += 1;
+      }
+      files_start += nf; dirs_start += nd;
+      sī files_start == files_total && dirs_start == dirs_total { #dēsine; }
+      sī nf == 0 && nd == 0 { #refer (none, 1,); }
+   }
+   #refer (entries[0:count], 0,);
+}
+
+#vulgā prōcēdūra cli_stat([]n8 path; -> n64; n64; n64;)
+{
+   sī path.m < 3 || path.m > CLI_PATH_MAX || path[1]% != ':' { #refer (0, 0, 1,); }
+   n64 file_status = (n64)Fs_Status.Bad_Request;
+   sī path[path.m - 1]% != '/' {
+      @Fs_Resolve_Answer answer = campō_adlocā<Fs_Resolve_Answer,>(1,).i;
+      file_status = cli_resolve(path, answer,);
+      sī file_status == 0 { #refer (1, answer.size_bytes%, 0,); }
+      // A directory grant includes its trailing '/', not the file-shaped name.
+      // Bad_Request can mean the other shape is outside the caller's grant.
+      sī file_status != (n64)Fs_Status.Bad_Request && file_status != 8 && file_status != 11 { #refer (0, 0, file_status,); }
+   }
+   []n8 dir = cli_dir_path(path,);
+   sī dir.m == 0 { #refer (0, 0, 1,); }
+   []Fs_List_Entry files = campō_adlocā<Fs_List_Entry,>(1,);
+   []Fs_List_Entry dirs = campō_adlocā<Fs_List_Entry,>(1,);
+   []n64 totals = campō_adlocā<n64,>(2,);
+   @User_Fs_Request req = campō_adlocā<User_Fs_Request,>(1,).i;
+   req.list_path% = (n64)dir.i; req.list_path_len% = (n32)dir.m;
+   req.list_files% = (n64)files.i; req.list_dirs% = (n64)dirs.i;
+   req.list_files_capacity% = 1; req.list_dirs_capacity% = 1;
+   req.list_files_start% = 0; req.list_dirs_start% = 0;
+   req.list_files_total% = (n64)totals.i;
+   req.list_dirs_total% = (n64)(@n8)totals[1];
+   n64 status = cli_fs_request(req, UQ_KIND_FS_LIST,);
+   sī status == 0 { #refer (2, 0, 0,); }
+   sī status == 8 || (status == (n64)Fs_Status.Bad_Request && file_status == 8) { #refer (0, 0, 0,); }
+   #refer (0, 0, status,);
+}
+
+#vulgā prōcēdūra cli_read([]n8 file; -> []n8; n64;)
+{
+   []n8 none;
+   @Fs_Resolve_Answer answer = campō_adlocā<Fs_Resolve_Answer,>(1,).i;
+   n64 status = cli_resolve(file, answer,);
+   sī status { #refer (none, status,); }
+   sī answer.size_bytes% > CLI_FILE_MAX { #refer (none, 1,); }
+   // The platform does bounded multi-block DMA, preserving transient read failures.
+   []n8 data = read_entire_file(file,);
+   sī data.i == 0 || data.m != answer.size_bytes% { #refer (none, 1,); }
+   #refer (data, 0,);
+}
+
+#vulgā prōcēdūra cli_write_new([]n8 file; []n8 bytes; -> n64;)
+{
+   sī bytes.m > CLI_FILE_MAX { #refer 1; }
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(file,);
+   sī kind || status { #refer 1; }
+   // Guarded publish compares against absence, never drafts an existing file.
+   sī write_entire_file_guarded(file, bytes, 0,) { #refer 0; }
+   #refer 1;
+}
+
+#vulgā prōcēdūra cli_mkdir_new([]n8 dir; -> n64;)
+{
+   []n8 path = cli_dir_path(dir,);
+   sī path.m < 4 || path[1]% != ':' { #refer 1; }
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(path,);
+   sī kind || status { #refer 1; }
+   @User_Fs_Request req = campō_adlocā<User_Fs_Request,>(1,).i;
+   req.mkdir_path% = (n64)path.i; req.mkdir_path_len% = (n32)path.m;
+   #refer cli_fs_request(req, UQ_KIND_FS_MKDIR,);
+}
+
+// Remove one path this program created: a file, or a directory spelled with
+// its trailing '/'. Serenum deletes a directory with its contents, so callers
+// remove their own files first and their own directories last.
+#vulgā prōcēdūra cli_remove([]n8 path; -> n64;)
+{
+   sī path.m < 4 || path.m > CLI_PATH_MAX || path[1]% != ':' { #refer 1; }
+   // DELETE names a directory ENTRY: the kernel refuses its spelling with the
+   // final slash (Bad_Path). Never strip down to a drive root.
+   sī path[path.m - 1]% == '/' { path = path[0:path.m - 1]; }
+   sī path.m < 4 { #refer 1; }
+   @User_Fs_Request req = campō_adlocā<User_Fs_Request,>(1,).i;
+   req.delete_path% = (n64)path.i; req.delete_path_len% = (n32)path.m;
+   #refer cli_fs_request(req, UQ_KIND_FS_DELETE,);
+}
+#nisī
+
+#sī (TARGET_CPU_ARM64)
+
+// macOS arm64. The Linux half below is raw x86-64 and Linux open-flag/stat-layout values; this
+// half is the same API on Darwin. The helpers return the result or -errno (Darwin signals an
+// error with the carry flag and a positive errno), the contract the shared code below expects.
+#invocā "unix_platform.lbc" nexibus { program_start = cli_main; }
+#vulgā unix_get_utf8_program_args;
+// Use this already-bound runtime for worker threads and Cocoa: importing another
+// unix_platform instance would emit a second program entry and collide on argv.
+#vulgā unix_install_default_trap_handler;
+#vulgā blocking_write_to_console;
+#vulgā unix_syscall_spawn_thread;
+#vulgā unix_syscall_sleep_femtoseconds;
+#vulgā mac_pthread_create_8mb;
+#vulgā mac_gui_force_link;
+#vulgā mac_objc_class;
+#vulgā mac_sel;
+#vulgā mac_msg;
+#vulgā mac_msg_double;
+#vulgā mac_msg_ff;
+#vulgā mac_msg_point;
+#vulgā mac_msg_size;
+#vulgā mac_cfrelease;
+#vulgā mac_ca_filter_nearest;
+#vulgā mac_double_bits_to_32_32;
+#vulgā mac_double_mul_bits;
+#vulgā mac_double_ratio_bits;
+#vulgā mac_objc_allocate_class_pair;
+#vulgā mac_objc_register_class_pair;
+#vulgā mac_class_add_method;
+#vulgā mac_yes_imp_addr;
+#invocā "clear_convert.lbc"
+
+// Darwin <sys/fcntl.h>: O_NOFOLLOW 0x100, O_CREAT 0x200, O_EXCL 0x800. <sys/stat.h> (arm64,
+// 64-bit inodes): st_mode u16 at 4, st_size s64 at 96. RENAME_EXCL is 4, passed to renameatx_np (488) with AT_FDCWD (-2) for both directories.
+#vulgā prius CLI_MAC_O_NOFOLLOW = 0x100;
+#vulgā prius CLI_MAC_O_CREATE_EXCL_WRONLY = 0x801 | 0x200;
+#vulgā prius CLI_MAC_ST_MODE = 4;
+#vulgā prius CLI_MAC_ST_SIZE = 96;
+
+// Unused argument registers are callee-saved in the Brevis ABI.
+prōcēdūra compīlāta cli_sys_open(@n8 path; s64 flags; s64 mode; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #5
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_sys_read(s64 fd; @n8 buf; n64 count; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #3
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_sys_write(s64 fd; @n8 buf; n64 count; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #4
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_sys_close(s64 fd; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #6
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_sys_unlink(@n8 path; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #10
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_sys_rmdir(@n8 path; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #137
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_lstat(@n8 path; @n8 statbuf; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #340
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_mkdir(@n8 path; n64 mode; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #136
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_rename_new(@n8 oldpath; @n8 newpath; -> s64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   mov x3, x1
+   mov x1, x0
+   movn x0, #1
+   movn x2, #1
+   movz x4, #4
+   movz x16, #488
+   svc #0x80
+   cneg x0, x0, cs
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+prōcēdūra compīlāta cli_pid(-> n64;)
+***
+   sub sp, sp, #128
+   stp x1, x2, [sp]
+   stp x3, x4, [sp, #16]
+   stp x5, x6, [sp, #32]
+   stp x7, x8, [sp, #48]
+   stp x9, x10, [sp, #64]
+   stp x11, x12, [sp, #80]
+   stp x13, x14, [sp, #96]
+   str x15, [sp, #112]
+   movz x16, #20
+   svc #0x80
+   ldp x1, x2, [sp]
+   ldp x3, x4, [sp, #16]
+   ldp x5, x6, [sp, #32]
+   ldp x7, x8, [sp, #48]
+   ldp x9, x10, [sp, #64]
+   ldp x11, x12, [sp, #80]
+   ldp x13, x14, [sp, #96]
+   ldr x15, [sp, #112]
+   add sp, sp, #128
+   ret
+***
+
+#vulgā prōcēdūra cli_args(-> [][]n8;)
+{
+   [][]n8 argv = unix_get_clear_text_program_args();
+   sī argv.m < 2 { [][]n8 none; #refer none; }
+   #refer argv[1:];
+}
+
+prōcēdūra cli_host_path([]n8 path; -> @n8;)
+{
+   sī path.m == 0 || path.m > CLI_PATH_MAX { #refer (@n8)0; }
+   []n8 output = situlā_adlocā<n8,>(circum.situla_data%, path.m * 4 + 1,);
+   n64 at = 0;
+   dum n64 i = 0; i < path.m {
+      []n8 encoded = utf8_ā_clārā(path[i]%, output[at:],);
+      sī encoded.m == 0 { #refer (@n8)0; }
+      at += encoded.m; i += 1;
+   }
+   output[at]% = 0;
+   // lstat each existing ancestor: a final-component O_NOFOLLOW is not enough
+   // to stop a symlinked parent from escaping the requested output tree.
+   []n8 statbuf = campō_adlocā<n8,>(256,);
+   dum n64 i = 1; i < at {
+      sī output[i]% == u'/' {
+         output[i]% = 0;
+         s64 result = cli_lstat(output.i, statbuf.i,);
+         output[i]% = u'/';
+         sī result == -2 { #dēsine; }
+         sī result { #refer (@n8)0; }
+         n64 mode = (n64)((@n32)(statbuf.i + (@n8)CLI_MAC_ST_MODE))% & 0xF000;
+         sī mode != 0x4000 { #refer (@n8)0; }
+      }
+      i += 1;
+   }
+   #refer output.i;
+}
+
+#vulgā prōcēdūra cli_stat([]n8 path; -> n64; n64; n64;)
+{
+   @n8 cpath = cli_host_path(path,);
+   sī cpath == 0 { #refer (0, 0, 1,); }
+   []n8 statbuf = campō_adlocā<n8,>(256,);
+   s64 result = cli_lstat(cpath, statbuf.i,);
+   sī result == -2 { #refer (0, 0, 0,); }
+   sī result { #refer (0, 0, 1,); }
+   n64 mode = (n64)((@n32)(statbuf.i + (@n8)CLI_MAC_ST_MODE))% & 0xF000;
+   sī mode == 0x8000 {
+      n64 size = ((@n64)(statbuf.i + (@n8)CLI_MAC_ST_SIZE))%;
+      #refer (1, size, 0,);
+   }
+   sī mode == 0x4000 { #refer (2, 0, 0,); }
+   #refer (0, 0, 1,);
+}
+
+// The prototype never lists directories; the Linux getdents64 walk has no Darwin counterpart yet.
+#vulgā prōcēdūra cli_list([]n8 dir; -> []Cli_Entry; n64;)
+{
+   []Cli_Entry none;
+   #refer (none, 1,);
+}
+
+#vulgā prōcēdūra cli_read([]n8 file; -> []n8; n64;)
+{
+   []n8 none;
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(file,);
+   sī status || kind != 1 || size > CLI_FILE_MAX { #refer (none, 1,); }
+   @n8 path = cli_host_path(file,);
+   sī path == 0 { #refer (none, 1,); }
+   s64 fd = cli_sys_open(path, CLI_MAC_O_NOFOLLOW, 0,); // O_NOFOLLOW
+   sī fd < 0 { #refer (none, 1,); }
+   #prōlātā { cli_sys_close(fd,); }
+   []n8 data = situlā_adlocā<n8,>(circum.situla_data%, size,);
+   n64 offset = 0;
+   dum offset < size {
+      s64 n = cli_sys_read(fd, data[offset:].i, size - offset,);
+      sī n == -4 { #prōcēde; } // EINTR
+      sī n <= 0 { #refer (none, 1,); }
+      offset += (n64)n;
+   }
+   // A concurrent grow is a changed input, not a valid snapshot.
+   []n8 extra = campō_adlocā<n8,>(1,); s64 tail = cli_sys_read(fd, extra.i, 1,);
+   sī tail != 0 { #refer (none, 1,); }
+   #refer (data, 0,);
+}
+
+variābilis n64 cli_temp_counter;
+#vulgā prōcēdūra cli_write_new([]n8 file; []n8 bytes; -> n64;)
+{
+   sī bytes.m > CLI_FILE_MAX { #refer 1; }
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(file,);
+   sī status || kind { #refer 1; }
+   @n8 dest = cli_host_path(file,);
+   sī dest == 0 { #refer 1; }
+   // Same-directory temp, then renamex_np(RENAME_EXCL): an incomplete file
+   // is never visible under the requested name, even across racing creators.
+   []n8 temp = situlā_adlocā<n8,>(circum.situla_data%, file.m * 4 + 64,);
+   n64 length = 0;
+   dum (dest + (@n8)length)% != 0 { temp[length]% = (dest + (@n8)length)%; length += 1; }
+   []n8 suffix = u".cli-tmp-";
+   dum n64 i = 0; i < suffix.m { temp[length]% = suffix[i]%; length += 1; i += 1; }
+   n64 ident = cli_pid() * 1048576 + cli_temp_counter%; cli_temp_counter% += 1;
+   dum n64 i = 0; i < 16 { n64 digit = (ident >> (i * 4)) & 15; sī digit < 10 { temp[length]% = (n8)(digit + 48); } nisī { temp[length]% = (n8)(digit + 87); } length += 1; i += 1; }
+   temp[length]% = 0;
+   s64 fd = cli_sys_open(temp.i, CLI_MAC_O_CREATE_EXCL_WRONLY | CLI_MAC_O_NOFOLLOW, 0x1A4,); // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+   sī fd < 0 { #refer 1; }
+   n64 at = 0; n64 failed = 0;
+   dum at < bytes.m {
+      s64 n = cli_sys_write(fd, bytes[at:].i, bytes.m - at,);
+      sī n == -4 { #prōcēde; }
+      sī n <= 0 { failed = 1; #dēsine; }
+      at += (n64)n;
+   }
+   sī cli_sys_close(fd,) { failed = 1; }
+   sī failed == 0 && cli_rename_new(temp.i, dest,) == 0 { #refer 0; }
+   cli_sys_unlink(temp.i,);
+   #refer 1;
+}
+
+#vulgā prōcēdūra cli_mkdir_new([]n8 dir; -> n64;)
+{
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(dir,);
+   sī status || kind { #refer 1; }
+   @n8 path = cli_host_path(dir,);
+   sī path == 0 { #refer 1; }
+   sī cli_mkdir(path, 0x1ED,) { #refer 1; }
+   #refer 0;
+}
+// Remove one path this program created: unlink a file, rmdir a directory
+// spelled with its trailing '/'. Never recursive.
+#vulgā prōcēdūra cli_remove([]n8 path; -> n64;)
+{
+   sī path.m == 0 { #refer 1; }
+   @n8 host = cli_host_path(path,);
+   sī host == 0 { #refer 1; }
+   sī path[path.m - 1]% == '/' { #refer cli_sys_rmdir(host,) != 0; }
+   #refer cli_sys_unlink(host,) != 0;
+}
+
+#nisī
+
+
+#invocā "unix_platform.lbc" optiōnibus { TARGET_OS_LINUX_NOLIBC; } nexibus { program_start = cli_main; }
+// Use this already-bound runtime for CLI worker threads. Importing another
+// unix_platform instance would also emit a second native program entry point.
+#vulgā unix_install_default_trap_handler;
+#vulgā blocking_write_to_console;
+#vulgā unix_syscall_spawn_thread;
+#vulgā unix_syscall_sleep_femtoseconds;
+#vulgā unix_syscall_sched_setaffinity;
+#vulgā unix_get_utf8_program_args;
+#invocā "clear_convert.lbc"
+
+// Unused argument registers are callee-saved in the Brevis ABI.
+prōcēdūra compīlāta cli_lstat(@n8 path; @n8 statbuf; -> s64;)
+***
+   push rdi
+   push r11
+   mov rdi, rbx
+   mov rax, 6
+   syscall
+   mov rbx, rax
+   pop r11
+   pop rdi
+   ret
+***
+prōcēdūra compīlāta cli_mkdir(@n8 path; n64 mode; -> s64;)
+***
+   push rdi
+   push r11
+   mov rdi, rbx
+   mov rax, 83
+   syscall
+   mov rbx, rax
+   pop r11
+   pop rdi
+   ret
+***
+
+// Linux x86_64: getdents64(217), renameat2(316, RENAME_NOREPLACE).
+prōcēdūra compīlāta cli_getdents(n64 fd; @n8 buf; n64 size; -> s64;)
+***
+   push rdx
+   push rsi
+   push rdi
+   push rbp
+   push r8
+   push r9
+   push r10
+   push r11
+   push r12
+   push r13
+   push r14
+   push r15
+   mov rdx, rdi
+   mov rdi, rbx
+   mov rax, 217
+   syscall
+   mov rbx, rax
+   pop r15
+   pop r14
+   pop r13
+   pop r12
+   pop r11
+   pop r10
+   pop r9
+   pop r8
+   pop rbp
+   pop rdi
+   pop rsi
+   pop rdx
+   ret
+***
+prōcēdūra compīlāta cli_rename_new(@n8 oldpath; @n8 newpath; -> s64;)
+***
+   push rdx
+   push rsi
+   push rdi
+   push rbp
+   push r8
+   push r9
+   push r10
+   push r11
+   push r12
+   push r13
+   push r14
+   push r15
+   mov r10, rsi
+   mov r8, 1
+   mov rdx, -100
+   mov rdi, -100
+   mov rax, 316
+   mov rsi, rbx
+   syscall
+   mov rbx, rax
+   pop r15
+   pop r14
+   pop r13
+   pop r12
+   pop r11
+   pop r10
+   pop r9
+   pop r8
+   pop rbp
+   pop rdi
+   pop rsi
+   pop rdx
+   ret
+***
+prōcēdūra compīlāta cli_pid(-> n64;)
+***
+   push r11
+   push r10
+   mov rax, 39
+   syscall
+   mov rbx, rax
+   pop r10
+   pop r11
+   ret
+***
+
+#vulgā prōcēdūra cli_args(-> [][]n8;)
+{
+   [][]n8 argv = unix_get_clear_text_program_args();
+   sī argv.m < 2 { [][]n8 none; #refer none; }
+   #refer argv[1:];
+}
+
+prōcēdūra cli_host_path([]n8 path; -> @n8;)
+{
+   sī path.m == 0 || path.m > CLI_PATH_MAX { #refer (@n8)0; }
+   []n8 output = situlā_adlocā<n8,>(circum.situla_data%, path.m * 4 + 1,);
+   n64 at = 0;
+   dum n64 i = 0; i < path.m {
+      []n8 encoded = utf8_ā_clārā(path[i]%, output[at:],);
+      sī encoded.m == 0 { #refer (@n8)0; }
+      at += encoded.m; i += 1;
+   }
+   output[at]% = 0;
+   // lstat each existing ancestor: a final-component O_NOFOLLOW is not enough
+   // to stop a symlinked parent from escaping the requested output tree.
+   []n8 statbuf = campō_adlocā<n8,>(256,);
+   dum n64 i = 1; i < at {
+      sī output[i]% == u'/' {
+         output[i]% = 0;
+         s64 result = cli_lstat(output.i, statbuf.i,);
+         output[i]% = u'/';
+         sī result == -2 { #dēsine; }
+         sī result { #refer (@n8)0; }
+         n64 mode = (n64)((@n32)(statbuf.i + (@n8)24))% & 0xF000;
+         sī mode != 0x4000 { #refer (@n8)0; }
+      }
+      i += 1;
+   }
+   #refer output.i;
+}
+
+#vulgā prōcēdūra cli_stat([]n8 path; -> n64; n64; n64;)
+{
+   @n8 cpath = cli_host_path(path,);
+   sī cpath == 0 { #refer (0, 0, 1,); }
+   []n8 statbuf = campō_adlocā<n8,>(256,);
+   s64 result = cli_lstat(cpath, statbuf.i,);
+   sī result == -2 { #refer (0, 0, 0,); }
+   sī result { #refer (0, 0, 1,); }
+   n64 mode = (n64)((@n32)(statbuf.i + (@n8)24))% & 0xF000;
+   sī mode == 0x8000 {
+      n64 size = ((@n64)(statbuf.i + (@n8)48))%;
+      #refer (1, size, 0,);
+   }
+   sī mode == 0x4000 { #refer (2, 0, 0,); }
+   #refer (0, 0, 1,);
+}
+
+#vulgā prōcēdūra cli_list([]n8 dir; -> []Cli_Entry; n64;)
+{
+   []Cli_Entry none;
+   @n8 path = cli_host_path(dir,);
+   sī path == 0 { #refer (none, 1,); }
+   s64 fd = unix_syscall_open(path, 0x10000 | 0x20000, 0,); // O_DIRECTORY | O_NOFOLLOW
+   sī fd < 0 { #refer (none, 1,); }
+   #prōlātā { unix_syscall_close(fd,); }
+   []Cli_Entry entries = situlā_adlocā<Cli_Entry,>(circum.situla_data%, CLI_LIST_MAX,);
+   []n8 page = campō_adlocā<n8,>(32768,);
+   n64 count = 0;
+   dum 1 {
+      s64 got = cli_getdents((n64)fd, page.i, page.m,);
+      sī got < 0 { #refer (none, 1,); }
+      sī got == 0 { #dēsine; }
+      n64 pos = 0;
+      dum pos < (n64)got {
+         sī (n64)got - pos < 20 { #refer (none, 1,); }
+         n64 record = (n64)((@n16)(page.i + (@n8)(pos + 16)))%;
+         sī record < 20 || record > (n64)got - pos { #refer (none, 1,); }
+         n64 length = 0;
+         dum 19 + length < record && page[pos + 19 + length]% != 0 { length += 1; }
+         sī 19 + length == record { #refer (none, 1,); }
+         []n8 raw = page[pos + 19:length];
+         sī (length != 1 || raw[0]% != u'.') && (length != 2 || raw[0]% != u'.' || raw[1]% != u'.') {
+            sī count == CLI_LIST_MAX || length > CLI_PATH_MAX { #refer (none, 1,); }
+            []n8 name = situlā_adlocā<n8,>(circum.situla_data%, length,);
+            n64 at = 0; n64 index = 0;
+            dum index < raw.m {
+               n8 c; n64 used;
+               (c, used,) = clāra_ā_utf8(raw[index:],);
+               sī used == 0 || used > raw.m - index { #refer (none, 1,); }
+               name[at]% = c; at += 1; index += used;
+            }
+            []n8 full = cli_join(dir, name[0:at],);
+            sī full.m == 0 { #refer (none, 1,); }
+            n64 kind; n64 size; n64 status;
+            (kind, size, status,) = cli_stat(full,);
+            sī status || kind == 0 { #refer (none, 1,); }
+            entries[count].name% = name[0:at];
+            entries[count].kind% = kind; entries[count].size% = size;
+            count += 1;
+         }
+         pos += record;
+      }
+   }
+   #refer (entries[0:count], 0,);
+}
+
+#vulgā prōcēdūra cli_read([]n8 file; -> []n8; n64;)
+{
+   []n8 none;
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(file,);
+   sī status || kind != 1 || size > CLI_FILE_MAX { #refer (none, 1,); }
+   @n8 path = cli_host_path(file,);
+   sī path == 0 { #refer (none, 1,); }
+   s64 fd = unix_syscall_open(path, 0x20000, 0,); // O_NOFOLLOW
+   sī fd < 0 { #refer (none, 1,); }
+   #prōlātā { unix_syscall_close(fd,); }
+   []n8 data = situlā_adlocā<n8,>(circum.situla_data%, size,);
+   n64 offset = 0;
+   dum offset < size {
+      s64 n = unix_syscall_read(fd, data[offset:].i, size - offset,);
+      sī n == -4 { #prōcēde; } // EINTR
+      sī n <= 0 { #refer (none, 1,); }
+      offset += (n64)n;
+   }
+   // A concurrent grow is a changed input, not a valid snapshot.
+   []n8 extra = campō_adlocā<n8,>(1,); s64 tail = unix_syscall_read(fd, extra.i, 1,);
+   sī tail != 0 { #refer (none, 1,); }
+   #refer (data, 0,);
+}
+
+variābilis n64 cli_temp_counter;
+#vulgā prōcēdūra cli_write_new([]n8 file; []n8 bytes; -> n64;)
+{
+   sī bytes.m > CLI_FILE_MAX { #refer 1; }
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(file,);
+   sī status || kind { #refer 1; }
+   @n8 dest = cli_host_path(file,);
+   sī dest == 0 { #refer 1; }
+   // Same-directory temp, then renameat2(RENAME_NOREPLACE): an incomplete file
+   // is never visible under the requested name, even across racing creators.
+   []n8 temp = situlā_adlocā<n8,>(circum.situla_data%, file.m * 4 + 64,);
+   n64 length = 0;
+   dum (dest + (@n8)length)% != 0 { temp[length]% = (dest + (@n8)length)%; length += 1; }
+   []n8 suffix = u".cli-tmp-";
+   dum n64 i = 0; i < suffix.m { temp[length]% = suffix[i]%; length += 1; i += 1; }
+   n64 ident = cli_pid() * 1048576 + cli_temp_counter%; cli_temp_counter% += 1;
+   dum n64 i = 0; i < 16 { n64 digit = (ident >> (i * 4)) & 15; sī digit < 10 { temp[length]% = (n8)(digit + 48); } nisī { temp[length]% = (n8)(digit + 87); } length += 1; i += 1; }
+   temp[length]% = 0;
+   s64 fd = unix_syscall_open(temp.i, 0xC1 | 0x20000, 0x1A4,); // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+   sī fd < 0 { #refer 1; }
+   n64 at = 0; n64 failed = 0;
+   dum at < bytes.m {
+      s64 n = unix_syscall_write(fd, bytes[at:].i, bytes.m - at,);
+      sī n == -4 { #prōcēde; }
+      sī n <= 0 { failed = 1; #dēsine; }
+      at += (n64)n;
+   }
+   sī unix_syscall_close(fd,) { failed = 1; }
+   sī failed == 0 && cli_rename_new(temp.i, dest,) == 0 { #refer 0; }
+   unix_syscall_unlink(temp.i,);
+   #refer 1;
+}
+
+#vulgā prōcēdūra cli_mkdir_new([]n8 dir; -> n64;)
+{
+   n64 kind; n64 size; n64 status;
+   (kind, size, status,) = cli_stat(dir,);
+   sī status || kind { #refer 1; }
+   @n8 path = cli_host_path(dir,);
+   sī path == 0 { #refer 1; }
+   sī cli_mkdir(path, 0x1ED,) { #refer 1; }
+   #refer 0;
+}
+// Remove one path this program created: unlink a file, rmdir a directory
+// spelled with its trailing '/'. Never recursive.
+#vulgā prōcēdūra cli_remove([]n8 path; -> n64;)
+{
+   sī path.m == 0 { #refer 1; }
+   @n8 host = cli_host_path(path,);
+   sī host == 0 { #refer 1; }
+   sī path[path.m - 1]% == '/' { #refer unix_syscall_rmdir(host,) != 0; }
+   #refer unix_syscall_unlink(host,) != 0;
+}
+#fīnis
+#fīnis
+
+prōcēdūra supera cli_main();

@@ -1,0 +1,64 @@
+// rescue_fairness: a rescued unit whose every symbol is lost must not starve the
+// other ready units of the same queue (no network). Three sealed P4 units of one
+// segmented message (334/333/333 bytes, k 3) are all READY; every symbol of the
+// first is reported lost (a receiver refusing it for room: unacknowledged), the
+// others' symbols arrive. Each loss raises the first unit's demand
+// (k+base+lost+tail), so it never reaches sent >= n; before the fix it kept the
+// oldest ready_order and won every stp_send_rescue_peek, and the units whose
+// decoders held the receiver's room were never served (400-client burst deadlock,
+// Eight the_browser 649ca133 tests/rescue_fairness.8). With the fix a loss of a
+// unit in rescue re-queues it behind the other ready units, like Rust pushing a
+// unit that became ready again to the back of rescue_ready (stp.rs:2833).
+// Old code picks 40 0 0; fixed 34 3 3.
+//   clb "$PWD/" "$PWD/transport_stp/bench/rescue_fairness_test.lbc" /tmp/rft -r --ai --target_linux_nolibc && /tmp/rft
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = rescue_fairness_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../send/queue.lbc"
+#invocā "../send/framing.lbc"
+#invocā "../send/repair.lbc"
+
+variābilis [1000]n8 data;
+variābilis [1]Stp_Send_Source sources;
+variābilis [3]Stp_Send_Unit units;
+variābilis Stp_Send_Queue q;
+variābilis Stp_Send_Ids ids;
+variābilis Stp_Send_Frame f;
+variābilis Stp_Send_Rescue e;
+variābilis [3]n64 picks;
+
+prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL rescue_fairness point={} picks {} {} {}\n", point, picks[0]%, picks[1]%, picks[2]%,); cli_exit(1,); } }
+
+prōcēdūra rescue_fairness_main() {
+    ids.next% = 13; ids.live% = 4;
+    @Stp_Send_Source s = sources[0];
+    stp_send_queue_init(q, s, 1, units[0], 3, ids,);
+    n64 offset = 0; n64 i = 0;
+    dum i < 3 {
+        @Stp_Send_Unit u = units[i];
+        n64 len = 333; sī i == 0 { len = 334; }
+        u.state% = 4; u.source% = 0; u.id% = 10 + i; u.offset% = offset; u.len% = len; u.width% = 120;
+        u.k% = 3; u.n% = 6; u.sent% = 3; u.finalized% = 3; u.base% = 3; u.policy% = 4; u.sealed% = 1;
+        u.expires% = 0xffff_ffff_ffff_ffff; u.ready_order% = i + 1; u.pool_next% = i + 1; u.pool_prev% = i - 1;
+        sī i == 0 { u.pool_prev% = 3; }
+        offset += len; i += 1;
+    }
+    s.data% = data[0]; s.len% = 1000; s.root% = 9; s.segmented% = 1; s.state% = 3; s.root_live% = 1;
+    s.refs% = 3; s.retained_refs% = 3; s.emitted% = 1; s.offset% = 1000;
+    q.retained_bytes% = 1000; q.unit_live% = 0; q.live_units% = 3; q.unit_free% = 3; q.ready_clock% = 3;
+    picks[0]% = 0; picks[1]% = 0; picks[2]% = 0;
+    n64 round = 0;
+    dum round < 40 {
+        q.packet_has_class% = 0; q.packet_bytes% = 0;
+        n64 kind = stp_send_rescue_peek(q, 1200, 1200, f, e,);
+        sī kind == 0 { round = 40; } nisī {
+            check(stp_send_rescue_accept(q, e,), 1,);
+            picks[e.unit%]% += 1;
+            // Unit 0 is refused by the receiver (lost); the others are received.
+            check(stp_send_finalize(q, e.id%, e.ordinal%, 1, e.unit% == 0,), 2,);
+            round += 1;
+        }
+    }
+    print("picks {} {} {} live {}\n", picks[0]%, picks[1]%, picks[2]%, q.live_units%,);
+    check(picks[1]% != 0 && picks[2]% != 0, 3,);
+    print("ok rescue_fairness\n",);
+}

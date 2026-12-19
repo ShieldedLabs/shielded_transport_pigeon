@@ -1,0 +1,123 @@
+// udp_share_sort_test: the userspace half of "one IPv6 address per process" on
+// Serenum (fulcra/serenum_udp.lbc, Stp_Serenum_Share). The WM routes frames to a
+// process by destination address only; the process sorts them by UDP port. This
+// drives the pure sorter on host memory: records for bound ports land, in order
+// and with their enqueue stamps, in that socket's private ring; ICMPv6 errors go
+// by the quoted UDP source port; unbound ports and non-UDP drop; a full private
+// ring drops instead of blocking the window; and TX record counting (the window's
+// admission count for raw frame pumps) matches what was published, across a wrap.
+//
+// Build and run (from the repo root; every compile passes --ai):
+//   clb "$PWD/" "$PWD/transport_stp/bench/udp_share_sort_test.lbc" /tmp/udp_share_sort_test -r --ai --target_linux_nolibc
+//   /tmp/udp_share_sort_test        prints "ok udp_share_sort_test", exit 0
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = udp_share_sort_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/serenum_port_v2.lbc"
+#invocā "../../fulcra/serenum_udp.lbc"
+prius WINDOW_RX = 0x100000;
+variābilis Stp_Serenum_Share share;
+variābilis [0x100000]n64 window_words;   // 8-aligned window RX ring
+variābilis [0x30000]n64 bind_words;      // three private rings of STP_SERENUM_BIND_RX_BYTES
+variābilis n64 window_w; variābilis n64 window_r;
+variābilis [20000]n8 packet;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL udp_share_sort_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra window(-> @n8;) { #refer (@n8)window_words[0]; }
+// An IPv6/UDP datagram to dst_port carrying marker in its first payload byte.
+prōcēdūra udp(n64 dst_port; n8 marker; n64 payload; -> []n8;)
+{
+   n64 len=48+payload; memoriam_statue([]n8.{.i=packet[0];.m=len;},0,);
+   packet[0]%=0x60; packet[4]%=(n8)((8+payload)>>8); packet[5]%=(n8)(8+payload); packet[6]%=17; packet[7]%=64;
+   packet[40]%=0x9c; packet[41]%=0x40;   // source port 40000
+   packet[42]%=(n8)(dst_port>>8); packet[43]%=(n8)dst_port;
+   packet[44]%=(n8)((8+payload)>>8); packet[45]%=(n8)(8+payload);
+   sī payload { packet[48]%=marker; }
+   #refer []n8.{.i=packet[0];.m=len;};
+}
+// ICMPv6 destination unreachable quoting a UDP datagram we sent from src_port.
+prōcēdūra icmp(n64 src_port; n8 marker; -> []n8;)
+{
+   n64 len=40+8+48+1; memoriam_statue([]n8.{.i=packet[0];.m=len;},0,);
+   packet[0]%=0x60; packet[5]%=(n8)(len-40); packet[6]%=58; packet[7]%=255;
+   packet[40]%=1; packet[41]%=4;                       // type 1 code 4: port unreachable
+   packet[48]%=0x60; packet[54]%=17; packet[55]%=64;   // quoted IPv6 header, UDP
+   packet[88]%=(n8)(src_port>>8); packet[89]%=(n8)src_port; packet[90]%=0x1f; packet[91]%=0x90;
+   packet[96]%=marker;
+   #refer []n8.{.i=packet[0];.m=len;};
+}
+prōcēdūra put([]n8 p; n64 stamp;) { check(port_ring_push(window(),WINDOW_RX,window_w,window_r,p,stamp,),"window push",); }
+prōcēdūra bind(n64 slot; n64 port;)
+{
+   @Stp_Serenum_Bind b=share.binds[slot]; b.port%=port; b.data%=(@n8)bind_words[slot*(STP_SERENUM_BIND_RX_BYTES/8)];
+   b.write%=0; b.read%=0; b.delivered%=0; b.dropped%=0;
+}
+// Next record of a private ring: (marker byte at offset, stamp), or (~0, 0) when empty.
+prōcēdūra take(n64 slot; n64 at; -> n64; n64;)
+{
+   @Stp_Serenum_Bind b=share.binds[slot]; n64 len; n64 stamp; n64 status;
+   (len,stamp,status,)=port_ring_pop(b.data%,STP_SERENUM_BIND_RX_BYTES,b.write,b.read,packet[0:16384],);
+   sī status==PORT_RING_EMPTY { #refer (0xffff_ffff_ffff_ffff,0,); }
+   check(status==PORT_RING_OK && len>at,"private pop",);
+   #refer ((n64)packet[at]%,stamp,);
+}
+prōcēdūra expect(n64 slot; n64 at; n64 marker; n64 stamp;)
+{ n64 m; n64 s; (m,s,)=take(slot,at,); check(m==marker && s==stamp,"private record",); }
+prōcēdūra sort(n64 limit; -> n64;) { #refer stp_serenum_share_sort(share,window(),WINDOW_RX,window_w,window_r,limit,); }
+prōcēdūra udp_share_sort_test_main()
+{
+   // Port of a record.
+   check(stp_serenum_share_port_of(udp(5001,1,4,),)==5001,"port_of udp",);
+   check(stp_serenum_share_port_of(icmp(5002,1,),)==5002,"port_of icmp",);
+   check(stp_serenum_share_port_of(udp(5001,1,4,)[0:47],)==0,"port_of short",);
+   []n8 tcp=udp(5001,1,4,); tcp[6]%=6; check(stp_serenum_share_port_of(tcp,)==0,"port_of tcp",);
+   check(stp_serenum_share_find(share,5000,)==0,"find empty",);
+
+   // Three sockets on one address: 5000, 5001, 5002.
+   bind(0,5000,); bind(1,5001,); bind(2,5002,);
+   check(stp_serenum_share_find(share,5001,)==share.binds[1],"find bound",);
+   check(stp_serenum_share_find(share,0,)==0,"find port 0",);
+   put(udp(5001,11,4,),101,); put(udp(5000,10,4,),100,); put(udp(7000,99,4,),102,);
+   put(udp(5001,12,4,),103,); put(icmp(5002,13,),104,);
+   tcp=udp(5000,98,4,); tcp[6]%=6; put(tcp,105,);
+   put(udp(5002,14,4,),106,);
+   check(sort(3,)==3,"sort limit",);
+   check(sort(100,)==4,"sort rest",);
+   check(sort(100,)==0,"sort empty",);
+   check(window_w%==window_r%,"window drained",);
+   expect(0,48,10,100,); expect(1,48,11,101,); expect(1,48,12,103,);
+   expect(2,96,13,104,); expect(2,48,14,106,);
+   n64 m; n64 s; dum n64 k=0; k<3 { (m,s,)=take(k,48,); check(m==0xffff_ffff_ffff_ffff,"no extra record",); k+=1; }
+   check(share.unbound%==2 && share.sorted%==5 && share.full%==0,"counters",);
+   check(share.binds[1].delivered%==2,"delivered",);
+
+   // Close 5001: its traffic now drops; the others keep theirs.
+   share.binds[1].data%=0;
+   put(udp(5001,21,4,),200,); put(udp(5000,20,4,),201,);
+   check(sort(100,)==2,"sort after close",); expect(0,48,20,201,);
+   check(share.unbound%==3,"closed port drops",);
+
+   // A full private ring drops, the window still drains, the next socket is fine.
+   n64 fit=STP_SERENUM_BIND_RX_BYTES/port_ring_need(48+8000,); n64 sent=0;
+   dum sent<fit+5 {
+      put(udp(5000,(n8)sent,8000,),300+sent,); put(udp(5002,(n8)sent,4,),900+sent,);
+      check(sort(1000,)==2,"sort while full",); sent+=1;
+   }
+   check(window_w%==window_r%,"full ring never blocks the window",);
+   // fit is an upper bound: a wrap marker can cost one record. The earliest
+   // records stay, the latest drop (nobody popped meanwhile).
+   n64 dropped=share.binds[0].dropped%;
+   check(dropped>=5 && dropped<=6 && share.full%==dropped,"full drops",);
+   dum n64 i=0; i<fit+5-dropped { expect(0,48,i?256,300+i,); i+=1; }
+   (m,s,)=take(0,48,); check(m==0xffff_ffff_ffff_ffff,"no record past full",);
+   dum n64 j=0; j<fit+5 { expect(2,48,j?256,900+j,); j+=1; }
+
+   // TX admission count: records published between two cursors, across a wrap.
+   n64 mark=window_w%; n64 pushed=0;
+   dum pushed<300 { put(udp(9,(n8)pushed,3000+pushed,),1,); pushed+=1; }
+   check((mark&(WINDOW_RX-1))+(window_w%-mark)>WINDOW_RX,"wrapped",);
+   check(stp_serenum_share_count(window(),WINDOW_RX,mark,window_w%,)==300,"count",);
+   window_r%=window_w%; pushed=0;
+   dum pushed<400 { sī pushed==397 { mark=window_w%; } put(udp(9,(n8)pushed,4000,),1,); window_r%=window_w%; pushed+=1; }
+   check(stp_serenum_share_count(window(),WINDOW_RX,mark,window_w%,)==3,"count tail",);
+   check(stp_serenum_share_count(window(),WINDOW_RX,window_w%,window_w%,)==0,"count none",);
+   print("ok udp_share_sort_test\n",);
+}

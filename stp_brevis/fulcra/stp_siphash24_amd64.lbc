@@ -1,0 +1,146 @@
+// Reusable SipHash-2-4 with caller-supplied 64-bit keys. AMD64 baseline integer ISA.
+// No runtime, allocation, global state, FFI or optional ISA. Reads exact extents.
+// This is an unkeyed fingerprint when callers use public fixed keys, not a MAC.
+#sī (TARGET_CPU_AMD64)
+#vulgā prōcēdūra compīlāta stp_siphash24_amd64(@n8 data; n64 len; n64 key0; n64 key1; -> n64;)
+***
+    pushfq
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    mov r12, rbx
+    mov r8, 0x736f6d6570736575
+    xor r8, rdi
+    mov r9, 0x646f72616e646f6d
+    xor r9, rbp
+    mov r10, 0x6c7967656e657261
+    xor r10, rdi
+    mov r11, 0x7465646279746573
+    xor r11, rbp
+    mov rdi, rsi
+.Lstp_sip_word:
+    cmp rsi, 8
+    jb .Lstp_sip_tail
+    mov rax, [r12]
+    xor r11, rax
+    add r8, r9
+    rol r9, 13
+    xor r9, r8
+    rol r8, 32
+    add r10, r11
+    rol r11, 16
+    xor r11, r10
+    add r8, r11
+    rol r11, 21
+    xor r11, r8
+    add r10, r9
+    rol r9, 17
+    xor r9, r10
+    rol r10, 32
+    add r8, r9
+    rol r9, 13
+    xor r9, r8
+    rol r8, 32
+    add r10, r11
+    rol r11, 16
+    xor r11, r10
+    add r8, r11
+    rol r11, 21
+    xor r11, r8
+    add r10, r9
+    rol r9, 17
+    xor r9, r10
+    rol r10, 32
+    xor r8, rax
+    add r12, 8
+    sub rsi, 8
+    jmp .Lstp_sip_word
+.Lstp_sip_tail:
+    xor rax, rax
+    xor rcx, rcx
+.Lstp_sip_tail_byte:
+    test rsi, rsi
+    jz .Lstp_sip_last
+    movzx edx, byte ptr [r12]
+    shl rdx, cl
+    or rax, rdx
+    add rcx, 8
+    inc r12
+    dec rsi
+    jmp .Lstp_sip_tail_byte
+.Lstp_sip_last:
+    shl rdi, 56
+    or rax, rdi
+    xor r11, rax
+    add r8, r9
+    rol r9, 13
+    xor r9, r8
+    rol r8, 32
+    add r10, r11
+    rol r11, 16
+    xor r11, r10
+    add r8, r11
+    rol r11, 21
+    xor r11, r8
+    add r10, r9
+    rol r9, 17
+    xor r9, r10
+    rol r10, 32
+    add r8, r9
+    rol r9, 13
+    xor r9, r8
+    rol r8, 32
+    add r10, r11
+    rol r11, 16
+    xor r11, r10
+    add r8, r11
+    rol r11, 21
+    xor r11, r8
+    add r10, r9
+    rol r9, 17
+    xor r9, r10
+    rol r10, 32
+    xor r8, rax
+    xor r10, 255
+    mov edx, 4
+.Lstp_sip_final:
+    add r8, r9
+    rol r9, 13
+    xor r9, r8
+    rol r8, 32
+    add r10, r11
+    rol r11, 16
+    xor r11, r10
+    add r8, r11
+    rol r11, 21
+    xor r11, r8
+    add r10, r9
+    rol r9, 17
+    xor r9, r10
+    rol r10, 32
+    dec edx
+    jnz .Lstp_sip_final
+    mov rbx, r8
+    xor rbx, r9
+    xor rbx, r10
+    xor rbx, r11
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    popfq
+    ret
+***
+#fīnis

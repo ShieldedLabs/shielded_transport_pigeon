@@ -1,0 +1,273 @@
+
+/*  128-bit femtosecond time, after Jonathan Blow's Apollo Time (misc/manuals_and_docs/jons_apollo_time.txt).
+    A Tempus is a signed 128-bit count of femtoseconds (10^-15 s): high precision and ~5 quadrillion
+    years of range in one type, so the same value works for wall-clock stamps and sub-frame durations.
+    Two's complement across both words: negative values are legitimate (a backwards interval, a
+    pre-epoch stamp) and fall out of the same add/subtract code for free. Only ordering, arithmetic
+    right shift, and multiply/divide ever look at the sign. What the zero point means (Jon uses the
+    Apollo 11 landing) is the clock source's business, not this file's - here a Tempus is just a number.
+    The type itself is declared by the preamble (plexus Tempus { n64 lo; s64 hi; }): lo is the
+    low word, always unsigned bits; hi the high word, whose sign is the sign of the whole value.
+    This file supplies only the operations.
+*/
+
+// Re-exported because the procedures below name it in their signatures (2.2 [D25]).
+#vulgā Tempus;
+
+// The most negative value, reserved as "unset" (it has no positive counterpart to negate to).
+// Note this is NOT the zero value: Tempus.{} is a real time (the epoch) / a zero-length interval.
+// @todo(claude) Make this a commūnis once whole-struct commūnis reads work (see below): declaring
+// 'commūnis Tempus' compiles today, but any 'tempus_invalid%' deref dies in the compiler's pointer
+// lowering (peepholes.lbc:3067, struct lookup on the pointee type returns 0).
+#vulgā prōcēdūra intexenda tempus_invalid(-> Tempus;)
+{
+    #refer Tempus.{ 0, (s64)0x8000_0000_0000_0000, };
+}
+
+#vulgā prōcēdūra intexenda tempus_add(Tempus a; Tempus b; -> Tempus;)
+{
+    Tempus c;
+    c.lo = a.lo + b.lo;
+    c.hi = a.hi + b.hi;
+    sī c.lo < a.lo { c.hi += 1; }
+    #refer c;
+}
+
+#vulgā prōcēdūra intexenda tempus_sub(Tempus a; Tempus b; -> Tempus;)
+{
+    Tempus c;
+    c.lo = a.lo - b.lo;
+    c.hi = a.hi - b.hi;
+    sī a.lo < b.lo { c.hi -= 1; }
+    #refer c;
+}
+
+#vulgā prōcēdūra intexenda tempus_neg(Tempus a; -> Tempus;)
+{
+    Tempus c;
+    c.lo = 0 - a.lo;
+    c.hi = 0 - a.hi;
+    sī a.lo != 0 { c.hi -= 1; }
+    #refer c;
+}
+
+#vulgā prōcēdūra intexenda tempus_mul(Tempus a; Tempus b; -> Tempus;)
+{
+    Tempus c;
+    c.lo = a.lo * b.lo;
+    c.hi = (s64)(ictus_mulhu(a.lo, b.lo) + ((n64)a.hi * b.lo) + (a.lo * (n64)b.hi));
+    #refer c;
+}
+
+/*  The low 128 bits of a two's-complement product do not depend on signedness, so no sign
+    stripping here: the one correction is m's sign-extension word, which contributes -a.lo
+    to the high word when m < 0. The high 128 bits of the full product are discarded.
+*/
+#vulgā prōcēdūra intexenda tempus_mul_s64(Tempus a; s64 m; -> Tempus;)
+{
+    Tempus c;
+    c.lo = a.lo * (n64)m;
+    n64 h = ictus_mulhu(a.lo, (n64)m) + ((n64)a.hi * (n64)m);
+    sī m < 0 { h -= a.lo; }
+    c.hi = (s64)h;
+    #refer c;
+}
+
+/*  Truncating division (toward zero), so unlike multiply the signs must come off first:
+    peel them, divide magnitudes, restore. Dividing the most negative value stays wrong-signed
+    (it has no positive form) - same as every two's-complement machine divide.
+*/
+#vulgā prōcēdūra intexenda tempus_div(Tempus a; Tempus b; -> Tempus;)
+{
+    n64 negate = 0;
+    sī a.hi < 0 { a = tempus_neg(a,); negate = 1; }
+    sī b.hi < 0 { b = tempus_neg(b,); negate = negate ^ 1; }
+    Tempus c = unsigned_div_128(a, b,);
+    sī negate { c = tempus_neg(c,); }
+    #refer c;
+}
+
+#vulgā prōcēdūra intexenda tempus_div_s64(Tempus a; s64 d; -> Tempus;)
+{
+    adfirmā(d != 0,);
+    n64 negate = 0;
+    sī a.hi < 0 { a = tempus_neg(a,); negate = 1; }
+    sī d < 0 { d = 0 - d; negate = negate ^ 1; }
+    n64 dd = (n64)d;
+
+    Tempus c;
+    c.hi = (s64)((n64)a.hi / dd);
+    c.lo = div_128_by_64((n64)a.hi ? dd, a.lo, dd,);
+    sī negate { c = tempus_neg(c,); }
+    #refer c;
+}
+
+#vulgā prōcēdūra intexenda tempus_sll(Tempus a; n64 x; -> Tempus;)
+{
+    adfirmā(x < 128,);
+    sī x == 0 { #refer a; }
+    Tempus c;
+    sī x >= 64 {
+        c.lo = 0;
+        c.hi = (s64)(a.lo << (x - 64));
+    } nisī {
+        c.lo = a.lo << x;
+        c.hi = (s64)(((n64)a.hi << x) | (a.lo >> (64 - x)));
+    }
+    #refer c;
+}
+
+// Arithmetic right shift: the sign fills in from the top.
+#vulgā prōcēdūra intexenda tempus_sra(Tempus a; n64 x; -> Tempus;)
+{
+    adfirmā(x < 128,);
+    sī x == 0 { #refer a; }
+    Tempus c;
+    sī x >= 64 {
+        c.lo = (n64)(a.hi >> (x - 64));
+        c.hi = a.hi >> 63;
+    } nisī {
+        c.lo = (a.lo >> x) | ((n64)a.hi << (64 - x));
+        c.hi = a.hi >> x;
+    }
+    #refer c;
+}
+
+// Logical right shift: zeros fill in from the top. The divide below needs this; nothing else should.
+#vulgā prōcēdūra intexenda tempus_srl(Tempus a; n64 x; -> Tempus;)
+{
+    adfirmā(x < 128,);
+    sī x == 0 { #refer a; }
+    Tempus c;
+    sī x >= 64 {
+        c.lo = (n64)a.hi >> (x - 64);
+        c.hi = 0;
+    } nisī {
+        c.lo = (a.lo >> x) | ((n64)a.hi << (64 - x));
+        c.hi = (s64)((n64)a.hi >> x);
+    }
+    #refer c;
+}
+
+// -1 / 0 / 1, signed. The high words order the values except on a tie, where the low
+// words compare unsigned - that is the whole of signed 128-bit comparison.
+#vulgā prōcēdūra intexenda tempus_cmp(Tempus a; Tempus b; -> s64;)
+{
+    sī a.hi < b.hi { #refer -1; }
+    sī b.hi < a.hi { #refer 1; }
+    sī a.lo < b.lo { #refer -1; }
+    sī b.lo < a.lo { #refer 1; }
+    #refer 0;
+}
+
+
+/*  Milliseconds in and out. Every timeout written against this clock is a millisecond count -
+    a retry backoff, a five-minute lease - and without these the 10^12 gets spelt out at each
+    of those call sites, which is exactly where a wrong number of zeros goes unnoticed. The
+    way out is lossy by definition: a caller asking for milliseconds is asking to lose the
+    rest, and only the low word comes back because a millisecond count that overflows 64 bits
+    is 584 million years.
+*/
+#vulgā prōcēdūra intexenda tempus_from_ms(s64 ms; -> Tempus;)
+{
+    #refer tempus_mul_s64(Tempus.{ (n64)ms, ms >> 63, }, 1_000_000_000_000,);
+}
+
+#vulgā prōcēdūra intexenda tempus_to_ms(Tempus t; -> s64;)
+{
+    #refer (s64)tempus_div_s64(t, 1_000_000_000_000,).lo;
+}
+
+
+// ------------------------------------------------------------------------------------------------
+// Internals. All unsigned from here down; the public surface has already dealt with signs.
+
+prius BASE32 = 0x1_0000_0000;
+
+/*  128/64 -> 64 unsigned divide of (u1:u0) by d, requiring u1 < d so the quotient fits.
+    Long division with 32-bit digits, from Hacker's Delight (Warren), 2nd ed., section 9-4.
+    After normalization the digit estimates overshoot by at most 2, so each correction loop
+    runs at most twice; intermediates that look like they overflow (un21) wrap mod 2^64
+    onto values that provably fit - that is part of the published algorithm, not luck.
+*/
+prōcēdūra intexenda div_128_by_64(n64 u1; n64 u0; n64 d; -> n64;)
+{
+    adfirmā(u1 < d,);
+
+    n64 s = ictus_clz(d);
+    d = d << s;
+    n64 vn1 = d >> 32;
+    n64 vn0 = d & 0xFFFF_FFFF;
+
+    n64 un32;
+    sī s == 0 { un32 = u1; }
+    nisī { un32 = (u1 << s) | (u0 >> (64 - s)); }
+    n64 un10 = u0 << s;
+    n64 un1 = un10 >> 32;
+    n64 un0 = un10 & 0xFFFF_FFFF;
+
+    n64 q1 = un32 / vn1;
+    n64 rhat = un32 - (q1 * vn1);
+    dum q1 >= BASE32 || (q1 * vn0) > ((rhat << 32) + un1) {
+        q1 -= 1;
+        rhat += vn1;
+        sī rhat >= BASE32 { #dēsine; }
+    }
+
+    n64 un21 = (un32 << 32) + un1 - (q1 * d);
+
+    n64 q0 = un21 / vn1;
+    rhat = un21 - (q0 * vn1);
+    dum q0 >= BASE32 || (q0 * vn0) > ((rhat << 32) + un0) {
+        q0 -= 1;
+        rhat += vn1;
+        sī rhat >= BASE32 { #dēsine; }
+    }
+
+    #refer (q1 << 32) | q0;
+}
+
+prōcēdūra intexenda unsigned_less_than(Tempus a; Tempus b; -> n64;)
+{
+    sī (n64)a.hi < (n64)b.hi { #refer 1; }
+    sī (n64)b.hi < (n64)a.hi { #refer 0; }
+    sī a.lo < b.lo { #refer 1; }
+    #refer 0;
+}
+
+/*  Unsigned 128/128. When the divisor fits a word this is two hardware divides plus
+    div_128_by_64. Otherwise the divisor is at least 2^64, the quotient fits one word, and we
+    use Hacker's Delight 2nd ed. section 9-5: normalize the divisor's top word, estimate
+    from a 128/64 divide of u/2, then the estimate is off by at most 1 and one multiply-back
+    fixes it. (Jon's port of this branch truncates the normalized divisor to 32 bits, which
+    looks like a transcription slip; we keep the full word.)
+*/
+prōcēdūra intexenda unsigned_div_128(Tempus u; Tempus v; -> Tempus;)
+{
+    sī (n64)v.hi == 0 {
+        adfirmā(v.lo != 0,);
+        Tempus c;
+        c.hi = (s64)((n64)u.hi / v.lo);
+        c.lo = div_128_by_64((n64)u.hi ? v.lo, u.lo, v.lo,);
+        #refer c;
+    }
+
+    n64 n = ictus_clz((n64)v.hi);              // 0..63
+    Tempus v_norm = tempus_sll(v, n,);         // top bit of v_norm.hi set
+    Tempus u_half = tempus_srl(u, 1,);         // u_half.hi < 2^63 <= v_norm.hi
+    n64 q1 = div_128_by_64((n64)u_half.hi, u_half.lo, (n64)v_norm.hi,);
+
+    // Undo the normalization and the halving: q0 = (q1 * 2^n) / 2^63, done as one scalar
+    // shift since the dropped low bits are exactly what the 128-bit form would drop too.
+    n64 q0 = q1 >> (63 - n);
+    sī q0 != 0 { q0 -= 1; }                    // now correct or 1 too small
+
+    Tempus prod;                               // q0 * v, unsigned low 128
+    prod.lo = v.lo * q0;
+    prod.hi = (s64)(ictus_mulhu(v.lo, q0) + ((n64)v.hi * q0));
+
+    Tempus c;
+    c.lo = q0;
+    sī unsigned_less_than(tempus_sub(u, prod,), v,) == 0 { c.lo += 1; }
+    #refer c;
+}

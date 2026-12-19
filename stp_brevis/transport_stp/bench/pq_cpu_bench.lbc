@@ -1,0 +1,50 @@
+// pq_cpu_bench: pqIK3 handshake CPU per message, the same measurement as Rust's
+// `cargo test --release pq3_timing -- --ignored --nocapture` (src/pq3_tests.rs):
+// write1 / read1 / write2 / read2 per handshake and identity keygen, averaged
+// over ROUNDS (default 50), plus the KEM primitives. Linux or Serenum console
+// (cli_main). Build (--ai always):
+//   clb "$PWD/" "$PWD/transport_stp/bench/pq_cpu_bench.lbc" /tmp/pq_cpu_bench -r --ai --target_linux_nolibc
+//   /tmp/pq_cpu_bench [ROUNDS]
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=pq_cpu_bench_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/ml_kem.lbc"
+#invocā "../../fulcra/hqc.lbc"
+#invocā "../pq3.lbc"
+#invocā "../wire.lbc"
+#invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+
+prōcēdūra fill(@n8 p; n64 n; n64 seed;) { n64 x=seed*0x9e37_79b9_7f4a_7c15+1; dum n64 i=0; i<n { x^=x<<13; x^=x>>7; x^=x<<17; (p+(@n8)i)%=(n8)x; i+=1; } }
+prōcēdūra number([]n8 s; -> n64;) { n64 x=0; dum n64 i=0; i<s.m { x=x*10+(n64)(s[i]%-'0'); i+=1; } #refer x; }
+prōcēdūra us(n64 ns; n64 rounds; -> n64;) { #refer ns/(rounds*1000); }
+#vulgā prōcēdūra pq_cpu_bench_main()
+{
+   [][]n8 args=cli_args(); n64 rounds=50; sī args.m>=1 { rounds=number(args[0]%,); } sī rounds==0 { rounds=1; }
+   @Stp_Pq_Identity ii=(@Stp_Pq_Identity)campō_adlocā<Stp_Pq_Identity,>(1,).i;
+   @Stp_Pq_Identity ri=(@Stp_Pq_Identity)campō_adlocā<Stp_Pq_Identity,>(1,).i;
+   @Stp_Pq_Peer rp=(@Stp_Pq_Peer)campō_adlocā<Stp_Pq_Peer,>(1,).i;
+   @Stp_Pq_Initiator ist=(@Stp_Pq_Initiator)campō_adlocā<Stp_Pq_Initiator,>(1,).i;
+   @Stp_Pq_Responder rst=(@Stp_Pq_Responder)campō_adlocā<Stp_Pq_Responder,>(1,).i;
+   @Stp_Noise_Result r1=campō_adlocā<Stp_Noise_Result,>(1,).i; @Stp_Noise_Result r2=campō_adlocā<Stp_Noise_Result,>(1,).i;
+   []n8 seed=campō_adlocā<n8,>(128,); []n8 offer=campō_adlocā<n8,>(STP_PQ_OFFER_BYTES,); []n8 rnd=campō_adlocā<n8,>(256,);
+   []n8 msg1=campō_adlocā<n8,>(STP_PQ_MSG1_BYTES,); []n8 msg2=campō_adlocā<n8,>(STP_PQ_MSG2_BYTES,);
+   @n64 choice=campō_adlocā<n64,>(1,).i;
+   fill(seed.i,128,1,); stp_pq_identity_from_seed(ii,seed.i,);
+   fill(seed.i,128,2,); stp_pq_identity_from_seed(ri,seed.i,);
+   adfirmā(stp_pq_peer_from_blob(rp,(@n8)ri.blob,),);
+   memoriam_statue(offer,0,); offer[0]%=1; offer[1]%=0x7c; offer[2]%=0x4a;
+   n64 w1=0; n64 rr1=0; n64 w2=0; n64 rr2=0;
+   dum n64 k=0; k<rounds {
+      fill(rnd.i,256,10+k,);
+      n64 t=stp_now(); stp_pq_write_message_1(ist,ii,rp,offer.i,rnd.i,msg1.i,); w1+=stp_now()-t;
+      t=stp_now(); adfirmā(stp_pq_read_message_1(rst,ri,msg1.i,),); rr1+=stp_now()-t;
+      t=stp_now(); stp_pq_write_message_2(rst,0x7c4a,rnd.i+(@n8)STP_PQ_INITIATOR_RANDOM,msg2.i,r1,); w2+=stp_now()-t;
+      t=stp_now(); adfirmā(stp_pq_read_message_2(ist,ii,msg2.i,choice,r2,),); rr2+=stp_now()-t;
+      adfirmā(stp_equal((@n8)r1.handshake_hash,(@n8)r2.handshake_hash,64,),);
+      k+=1;
+   }
+   n64 t=stp_now();
+   dum n64 k=0; k<rounds { fill(seed.i,128,100+k,); stp_pq_identity_from_seed(ii,seed.i,); k+=1; }
+   n64 kg=stp_now()-t;
+   print("pq3 per handshake (us): write1 {} read1 {} write2 {} read2 {} total {}; identity keygen {} ({} rounds)\n",us(w1,rounds,),us(rr1,rounds,),us(w2,rounds,),us(rr2,rounds,),us(w1+rr1+w2+rr2,rounds,),us(kg,rounds,),rounds,);
+   cli_exit(0,);
+}

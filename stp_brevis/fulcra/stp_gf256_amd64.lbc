@@ -1,0 +1,518 @@
+// Reusable AMD64 XOR. Exact extents, unaligned buffers, no overlapping regions.
+// SSE2 uses 16-byte-aligned destinations and 16-byte or 8-byte-aligned source
+// loads; other loads are aligned words or bytes. Preserves EFLAGS.AC without toggling.
+// No allocator, runtime, global state, FFI or optional instruction-set extension.
+#sī (TARGET_CPU_AMD64)
+// Exact extents, disjoint regions, no optional ISA or unaligned wide loads.
+// Preserve every nonvolatile Brevis register and all flags including AC/DF.
+// Matching modulo-8 phases use aligned word copies after a byte lead. Other
+// phases stay byte-safe here; the public dispatcher keeps the generic helper
+// for those calls. No rounding or loads before/after the supplied source.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_copy(@n8 out; @n8 src; n64 len;)
+***
+    pushfq
+    push rbx
+    push rsi
+    push rdi
+.Lstp_copy_align:
+    test rdi, rdi
+    jz .Lstp_copy_done
+    test bl, 7
+    jz .Lstp_copy_phase
+    mov dl, [rsi]
+    mov [rbx], dl
+    inc rbx
+    inc rsi
+    dec rdi
+    jmp .Lstp_copy_align
+.Lstp_copy_phase:
+    mov rcx, rsi
+    and rcx, 7
+    jnz .Lstp_copy_tail
+.Lstp_copy_words:
+    cmp rdi, 32
+    jb .Lstp_copy_word
+    mov rax, [rsi]
+    mov [rbx], rax
+    mov rax, [rsi + 8]
+    mov [rbx + 8], rax
+    mov rax, [rsi + 16]
+    mov [rbx + 16], rax
+    mov rax, [rsi + 24]
+    mov [rbx + 24], rax
+    add rbx, 32
+    add rsi, 32
+    sub rdi, 32
+    jmp .Lstp_copy_words
+.Lstp_copy_word:
+    cmp rdi, 8
+    jb .Lstp_copy_tail
+    mov rax, [rsi]
+    mov [rbx], rax
+    add rbx, 8
+    add rsi, 8
+    sub rdi, 8
+    jmp .Lstp_copy_word
+.Lstp_copy_tail:
+    test rdi, rdi
+    jz .Lstp_copy_done
+    mov dl, [rsi]
+    mov [rbx], dl
+    inc rbx
+    inc rsi
+    dec rdi
+    jmp .Lstp_copy_tail
+.Lstp_copy_done:
+    pop rdi
+    pop rsi
+    pop rbx
+    popfq
+    ret
+***
+// Baseline byte STOSB is AC-safe and touches nothing for len=0, even with null.
+// Clear DF only locally; restore incoming flags exactly, without toggling AC.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_zero(@n8 out; n64 len;)
+***
+    pushfq
+    push rdi
+    mov rcx, rsi
+    mov rdi, rbx
+    xor eax, eax
+    cld
+    rep stosb
+    pop rdi
+    popfq
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_xor(@n8 out; @n8 src; n64 len;)
+***
+    push rbx
+    push rsi
+    push rdi
+    push r8
+.Lstp_xor_align:
+    test rdi, rdi
+    jz .Lstp_xor_done
+    test bl, 7
+    jz .Lstp_xor_phase
+    mov dl, [rsi]
+    xor [rbx], dl
+    inc rbx
+    inc rsi
+    dec rdi
+    jmp .Lstp_xor_align
+.Lstp_xor_phase:
+    mov rcx, rsi
+    and rcx, 7
+    jnz .Lstp_xor_shift
+    mov rax, rbx
+    or rax, rsi
+    test al, 15
+    jnz .Lstp_xor_mismatch
+.Lstp_xor_sse:
+    cmp rdi, 32
+    jb .Lstp_xor_words
+    movdqa xmm0, [rsi]
+    movdqa xmm1, [rsi + 16]
+    pxor xmm0, [rbx]
+    pxor xmm1, [rbx + 16]
+    movdqa [rbx], xmm0
+    movdqa [rbx + 16], xmm1
+    add rbx, 32
+    add rsi, 32
+    sub rdi, 32
+    jmp .Lstp_xor_sse
+.Lstp_xor_words:
+    cmp rdi, 32
+    jb .Lstp_xor_word
+    mov rax, [rsi]
+    xor [rbx], rax
+    mov rax, [rsi + 8]
+    xor [rbx + 8], rax
+    mov rax, [rsi + 16]
+    xor [rbx + 16], rax
+    mov rax, [rsi + 24]
+    xor [rbx + 24], rax
+    add rbx, 32
+    add rsi, 32
+    sub rdi, 32
+    jmp .Lstp_xor_words
+.Lstp_xor_word:
+    cmp rdi, 8
+    jb .Lstp_xor_tail
+    mov rax, [rsi]
+    xor [rbx], rax
+    add rbx, 8
+    add rsi, 8
+    sub rdi, 8
+    jmp .Lstp_xor_word
+.Lstp_xor_shift:
+    cmp rdi, 24
+    jb .Lstp_xor_tail
+    # First consume eight bytes, so the subsequent aligned word never reaches
+    # before the supplied source. The destination remains word aligned.
+    mov r8d, 8
+.Lstp_xor_lead:
+    mov dl, [rsi]
+    xor [rbx], dl
+    inc rbx
+    inc rsi
+    dec rdi
+    dec r8
+    jnz .Lstp_xor_lead
+    shl rcx, 3
+    mov r8, rsi
+    and r8, -8
+    mov rax, [r8]
+.Lstp_xor_funnel:
+    cmp rdi, 16
+    jb .Lstp_xor_tail
+    mov rdx, [r8 + 8]
+    shrd rax, rdx, cl
+    xor [rbx], rax
+    mov rax, rdx
+    add r8, 8
+    add rbx, 8
+    add rsi, 8
+    sub rdi, 8
+    jmp .Lstp_xor_funnel
+.Lstp_xor_tail:
+    test rdi, rdi
+    jz .Lstp_xor_done
+    mov dl, [rsi]
+    xor [rbx], dl
+    inc rbx
+    inc rsi
+    dec rdi
+    jmp .Lstp_xor_tail
+.Lstp_xor_done:
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+.Lstp_xor_mismatch:
+    test bl, 8
+    jz .Lstp_xor_split_check
+    cmp rdi, 40
+    jb .Lstp_xor_words
+    mov rax, [rsi]
+    xor [rbx], rax
+    add rbx, 8
+    add rsi, 8
+    sub rdi, 8
+    test sil, 8
+    jz .Lstp_xor_sse
+    jmp .Lstp_xor_split
+.Lstp_xor_split_check:
+    cmp rdi, 32
+    jb .Lstp_xor_words
+.Lstp_xor_split:
+    movq xmm0, [rsi]
+    movhps xmm0, [rsi + 8]
+    movq xmm1, [rsi + 16]
+    movhps xmm1, [rsi + 24]
+    pxor xmm0, [rbx]
+    pxor xmm1, [rbx + 16]
+    movdqa [rbx], xmm0
+    movdqa [rbx + 16], xmm1
+    add rbx, 32
+    add rsi, 32
+    sub rdi, 32
+    cmp rdi, 32
+    jae .Lstp_xor_split
+    jmp .Lstp_xor_words
+***
+// Forward copy for any alignment: rbx=out, rsi=src, rdi=len. 64-byte movdqu
+// chunks, then 16-byte, then bytes; reads/writes only the supplied extents.
+// Non-overlapping buffers (or out <= src). Saves flags first, clears AC for the
+// unaligned SIMD, restores all flags. XMM0..3 and rax/rcx/rdx are volatile.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_copy_unaligned(@n8 out; @n8 src; n64 len;)
+***
+    pushfq
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+    xor ecx, ecx
+.Lstp_cu_64:
+    mov rax, rdi
+    sub rax, rcx
+    cmp rax, 64
+    jb .Lstp_cu_16
+    movdqu xmm0, [rsi + rcx]
+    movdqu xmm1, [rsi + rcx + 16]
+    movdqu xmm2, [rsi + rcx + 32]
+    movdqu xmm3, [rsi + rcx + 48]
+    movdqu [rbx + rcx], xmm0
+    movdqu [rbx + rcx + 16], xmm1
+    movdqu [rbx + rcx + 32], xmm2
+    movdqu [rbx + rcx + 48], xmm3
+    add rcx, 64
+    jmp .Lstp_cu_64
+.Lstp_cu_16:
+    mov rax, rdi
+    sub rax, rcx
+    cmp rax, 16
+    jb .Lstp_cu_byte
+    movdqu xmm0, [rsi + rcx]
+    movdqu [rbx + rcx], xmm0
+    add rcx, 16
+    jmp .Lstp_cu_16
+.Lstp_cu_byte:
+    cmp rcx, rdi
+    jae .Lstp_cu_done
+    mov dl, [rsi + rcx]
+    mov [rbx + rcx], dl
+    inc rcx
+    jmp .Lstp_cu_byte
+.Lstp_cu_done:
+    popfq
+    ret
+***
+// Multi-source XOR set: out = srcs[0] ^ srcs[1] ^ ... ^ srcs[count-1] over len
+// bytes. rbx=out, rsi=srcs (count source addresses), rdi=count, rbp=len.
+// count=0 leaves out untouched. out may equal any source (each chunk is read
+// from every source before it is written); no other overlap. Baseline SSE2,
+// arbitrary alignment (movdqu), 64-byte chunks so out is written once per chunk
+// instead of once per source; reads/writes only the supplied extents. Saves
+// original flags BEFORE any arithmetic, temporarily clears AC for unaligned
+// SIMD and restores all flags. XMM0..4 and rax/rcx/rdx are volatile.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_xor_set(@n8 out; @n64 srcs; n64 count; n64 len;)
+***
+    pushfq
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+    push r8
+    test rdi, rdi
+    jz .Lstp_xs_done
+    xor r8d, r8d
+.Lstp_xs_64:
+    mov rax, rbp
+    sub rax, r8
+    cmp rax, 64
+    jb .Lstp_xs_16
+    mov rdx, [rsi]
+    movdqu xmm0, [rdx + r8]
+    movdqu xmm1, [rdx + r8 + 16]
+    movdqu xmm2, [rdx + r8 + 32]
+    movdqu xmm3, [rdx + r8 + 48]
+    mov ecx, 1
+.Lstp_xs_64_src:
+    cmp rcx, rdi
+    jae .Lstp_xs_64_store
+    mov rdx, [rsi + rcx * 8]
+    movdqu xmm4, [rdx + r8]
+    pxor xmm0, xmm4
+    movdqu xmm4, [rdx + r8 + 16]
+    pxor xmm1, xmm4
+    movdqu xmm4, [rdx + r8 + 32]
+    pxor xmm2, xmm4
+    movdqu xmm4, [rdx + r8 + 48]
+    pxor xmm3, xmm4
+    inc rcx
+    jmp .Lstp_xs_64_src
+.Lstp_xs_64_store:
+    movdqu [rbx + r8], xmm0
+    movdqu [rbx + r8 + 16], xmm1
+    movdqu [rbx + r8 + 32], xmm2
+    movdqu [rbx + r8 + 48], xmm3
+    add r8, 64
+    jmp .Lstp_xs_64
+.Lstp_xs_16:
+    mov rax, rbp
+    sub rax, r8
+    cmp rax, 16
+    jb .Lstp_xs_byte
+    mov rdx, [rsi]
+    movdqu xmm0, [rdx + r8]
+    mov ecx, 1
+.Lstp_xs_16_src:
+    cmp rcx, rdi
+    jae .Lstp_xs_16_store
+    mov rdx, [rsi + rcx * 8]
+    movdqu xmm4, [rdx + r8]
+    pxor xmm0, xmm4
+    inc rcx
+    jmp .Lstp_xs_16_src
+.Lstp_xs_16_store:
+    movdqu [rbx + r8], xmm0
+    add r8, 16
+    jmp .Lstp_xs_16
+.Lstp_xs_byte:
+    cmp r8, rbp
+    jae .Lstp_xs_done
+    mov rdx, [rsi]
+    mov al, [rdx + r8]
+    mov ecx, 1
+.Lstp_xs_byte_src:
+    cmp rcx, rdi
+    jae .Lstp_xs_byte_store
+    mov rdx, [rsi + rcx * 8]
+    xor al, [rdx + r8]
+    inc rcx
+    jmp .Lstp_xs_byte_src
+.Lstp_xs_byte_store:
+    mov [rbx + r8], al
+    inc r8
+    jmp .Lstp_xs_byte
+.Lstp_xs_done:
+    pop r8
+    popfq
+    ret
+***
+// CPUID is baseline AMD64. No mutable feature cache; allow=0 masks the feature
+// off for tests without ever executing optional instructions on unsupported CPUs.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_ssse3(n64 allow; -> n64;)
+***
+    pushfq
+    push rsi
+    mov rsi, rbx
+    mov eax, 1
+    cpuid
+    shr ecx, 9
+    and ecx, 1
+    and rsi, rcx
+    mov rbx, rsi
+    pop rsi
+    popfq
+    ret
+***
+// Caller MUST check stp_gf256_amd64_ssse3 first. Arguments: rbx=out,
+// rsi=src, rdi=the existing 256-byte multiplication row, rbp=len.
+// Disjoint buffers; arbitrary alignment; reads/writes only the supplied extent.
+// High-nibble table is local (16 bytes), low-nibble table is row[0..16].
+// Saves all nonvolatile integer registers used and original flags BEFORE any
+// arithmetic. Temporarily clears AC for unaligned SIMD; restores all flags,
+// including AC and DF, even for len=0. XMM0..5 and rax/rcx/rdx are volatile.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_muladd_ssse3(@n8 out; @n8 src; @n8 table; n64 len;)
+***
+    pushfq
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+    push rbx
+    push rsi
+    push rdi
+    push rbp
+    sub rsp, 16
+    xor ecx, ecx
+.Lstp_muladd_table:
+    mov rax, rcx
+    shl rax, 4
+    mov dl, [rdi + rax]
+    mov [rsp + rcx], dl
+    inc ecx
+    cmp ecx, 16
+    jb .Lstp_muladd_table
+    movdqu xmm3, [rdi]
+    movdqu xmm4, [rsp]
+    mov eax, 0x0f0f0f0f
+    movd xmm5, eax
+    pshufd xmm5, xmm5, 0
+.Lstp_muladd_vector:
+    cmp rbp, 16
+    jb .Lstp_muladd_tail
+    movdqu xmm0, [rsi]
+    movdqa xmm1, xmm0
+    pand xmm0, xmm5
+    psrlq xmm1, 4
+    pand xmm1, xmm5
+    movdqa xmm2, xmm3
+    pshufb xmm2, xmm0
+    movdqa xmm0, xmm4
+    pshufb xmm0, xmm1
+    pxor xmm0, xmm2
+    movdqu xmm1, [rbx]
+    pxor xmm0, xmm1
+    movdqu [rbx], xmm0
+    add rsi, 16
+    add rbx, 16
+    sub rbp, 16
+    jmp .Lstp_muladd_vector
+.Lstp_muladd_tail:
+    test rbp, rbp
+    jz .Lstp_muladd_done
+    movzx eax, byte ptr [rsi]
+    mov dl, [rdi + rax]
+    xor [rbx], dl
+    inc rsi
+    inc rbx
+    dec rbp
+    jmp .Lstp_muladd_tail
+.Lstp_muladd_done:
+    add rsp, 16
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rbx
+    popfq
+    ret
+***
+// In-place scale. Caller MUST check stp_gf256_amd64_ssse3 first. Arguments:
+// rbx=out, rsi=the existing 256-byte multiplication row, rdi=len. Arbitrary
+// alignment; each 16-byte vector or tail byte is read then written at the SAME
+// address, never outside the supplied extent. Tables are derived exactly as in
+// muladd (stack-local high nibbles, row[0..16] low nibbles); no shared state.
+// Saves original flags BEFORE any arithmetic and every nonvolatile register it
+// uses; temporarily clears AC; restores all flags, including AC and DF, on its
+// sole exit, even for len=0. XMM0..5 and rax/rcx/rdx are volatile.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_scale_ssse3(@n8 out; @n8 table; n64 len;)
+***
+    pushfq
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+    push rbx
+    push rsi
+    push rdi
+    sub rsp, 16
+    xor ecx, ecx
+.Lstp_scale_table:
+    mov rax, rcx
+    shl rax, 4
+    mov dl, [rsi + rax]
+    mov [rsp + rcx], dl
+    inc ecx
+    cmp ecx, 16
+    jb .Lstp_scale_table
+    movdqu xmm3, [rsi]
+    movdqu xmm4, [rsp]
+    mov eax, 0x0f0f0f0f
+    movd xmm5, eax
+    pshufd xmm5, xmm5, 0
+.Lstp_scale_vector:
+    cmp rdi, 16
+    jb .Lstp_scale_tail
+    movdqu xmm0, [rbx]
+    movdqa xmm1, xmm0
+    pand xmm0, xmm5
+    psrlq xmm1, 4
+    pand xmm1, xmm5
+    movdqa xmm2, xmm3
+    pshufb xmm2, xmm0
+    movdqa xmm0, xmm4
+    pshufb xmm0, xmm1
+    pxor xmm0, xmm2
+    movdqu [rbx], xmm0
+    add rbx, 16
+    sub rdi, 16
+    jmp .Lstp_scale_vector
+.Lstp_scale_tail:
+    test rdi, rdi
+    jz .Lstp_scale_done
+    movzx eax, byte ptr [rbx]
+    mov dl, [rsi + rax]
+    mov [rbx], dl
+    inc rbx
+    dec rdi
+    jmp .Lstp_scale_tail
+.Lstp_scale_done:
+    add rsp, 16
+    pop rdi
+    pop rsi
+    pop rbx
+    popfq
+    ret
+***
+#fīnis

@@ -1,0 +1,122 @@
+// api_datagram_test: the socketless (Serenum default) public STP API. Two
+// contexts in one program; the test is the network: it drains each context's
+// outgoing datagrams and hands them to the other with the right source address.
+// A listens, B connects from an identity that does not listen, one message each
+// way, then A stops listening and C (a third context) is refused while B's
+// association still carries a message. Runs on a host CPU (Linux clock and
+// memory) and builds unchanged for Serenum. Build/run (--ai always):
+//   clb "$PWD/" "$PWD/transport_stp/bench/api_datagram_test.lbc" /tmp/api_datagram_test -r --ai --target_linux_nolibc
+//   systemd-run --user --scope -q -p MemoryMax=2G timeout 120 /tmp/api_datagram_test   prints "ok api_datagram_test"
+//   clb "$PWD/" "$PWD/transport_stp/bench/api_datagram_test.lbc" /tmp/api_datagram_test.serenum -r --ai --target_serenum_isa2
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_datagram_test_main; }
+#invocā "../transport_stp.lbc"
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#invocā "../../fulcra/serenum_platform.lbc"
+prōcēdūra window(-> []n8;) { #refer global_address_space_reserve_aligned(1073741824,2097152,); }
+#nisī
+prōcēdūra window(-> []n8;) { #refer []n8.{0,1073741824,}; }
+#fīnis
+prius SIDES = 3;
+plexus Side {
+   @n8 mem; @STPCtx sctx; Stp_Udp_Address address; [64]n8 hash; n64 connected; n64 failed;
+   [64]n8 received; n64 received_len; n64 messages; n64 datagrams;
+}
+variābilis [3]Side sides;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL api_datagram_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra same(@n8 a; @n8 b; n64 n; -> n1;) { dum n64 i=0; i<n { sī (a+(@n8)i)%!=(b+(@n8)i)% { #refer 0; } i+=1; } #refer 1; }
+prōcēdūra identity(@Stp_Endpoint_Identity id; n64 seed;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,);
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(seed*37+i+1); i+=1; }
+   stp_x25519_public(id.secret[0],id.public_key[0],);
+}
+prōcēdūra start(@Side s; n64 index;)
+{
+   s.mem%=stp_memory_init(window(),268435456,); adfirmā(s.mem%,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   stp_context_config_default(c,2_000_000,);
+   s.sctx%=stp_context_init(s.mem%,c,);
+   // Each side's address on the simulated link: fd00::N, port 4000+N.
+   memoriam_statue([]Stp_Udp_Address.{.i=s.address;.m=1;},0,); s.address.ip[0]%=0xfd; s.address.ip[15]%=(n8)(index+1); s.address.port%=4000+index;
+}
+prōcēdūra side_at(@Stp_Udp_Address a; -> n64;)
+{
+   dum n64 i=0; i<SIDES { sī same(a.ip[0],sides[i].address.ip[0],16,) && a.port%==sides[i].address.port% { #refer i; } i+=1; }
+   #refer SIDES;
+}
+// One round: every side runs an epoch, its datagrams go to their destination.
+prōcēdūra round()
+{
+   []n8 buffer=campō_adlocā<n8,>(STP_SERENUM_DATAGRAM_MAX,);
+   @Stp_Udp_Address to=campō_adlocā<Stp_Udp_Address,>(1,).i;
+   dum n64 i=0; i<SIDES {
+      @Side s=sides[i];
+      stp_serenum_pump_epoch(s.sctx%,stp_now()+1000000,64,);
+      n64 n=stp_serenum_pump_drain(s.sctx%,to,buffer,);
+      dum n {
+         n64 j=side_at(to,);
+         sī j<SIDES { s.datagrams%+=1; stp_serenum_pump_ingest(sides[j].sctx%,s.address,buffer[0:n],); }
+         n=stp_serenum_pump_drain(s.sctx%,to,buffer,);
+      }
+      @Stp_Endpoint_Event ev=stp_next_event(s.sctx%,);
+      dum ev {
+         #prōlātā { stp_free_event(ev,); ev=stp_next_event(s.sctx%,); }
+         sī ev.kind%==1 { s.connected%+=1; memoriam_duplicā(s.hash[0:64],ev.handshake_hash[0:64],); }
+         aliter sī ev.kind%==2 { check(ev.data.m%<=64,"size",); memoriam_duplicā(s.received[0:ev.data.m%],ev.data%,); s.received_len%=ev.data.m%; s.messages%+=1; }
+         aliter sī ev.kind%==4 { s.failed%+=1; }
+      }
+      i+=1;
+   }
+}
+prōcēdūra run_until(@prōc(-> n1;) done; n64 seconds; []n8 why;)
+{
+   n64 until=stp_now()+seconds*1000000000;
+   dum done()==0 {
+      check(stp_now()<until,why,); round();
+      // Nothing in flight: sleep-free spin is fine for a test; cap the rate.
+      n64 wake=stp_serenum_pump_next_wakeup(sides[0].sctx%,); n64 now=stp_now();
+      sī wake>now+1000000 { wake=now+1000000; }
+      dum stp_now()<wake {}
+   }
+}
+prōcēdūra send(@Side from; []n8 text;)
+{
+   []n8 b=stp_alloc(from.sctx%,64,); memoriam_duplicā(b[0:text.m],text,);
+   check(stp_send_message(from.sctx%,from.hash[0],b[0:text.m],),"send admitted",);
+   stp_free(from.sctx%,b.i,);
+}
+prōcēdūra got(@Side s; []n8 text; -> n1;) { #refer s.received_len%==text.m && same(s.received[0],text.i,text.m,); }
+variābilis n64 expect;
+prōcēdūra connected(-> n1;) { #refer sides[0].connected%==1 && sides[1].connected%==1; }
+prōcēdūra exchanged(-> n1;) { #refer sides[0].messages%==expect% && sides[1].messages%==expect%; }
+prōcēdūra refused(-> n1;) { #refer sides[2].failed%==1; }
+prōcēdūra address_of(@Stp_Endpoint_Address a; @Side s; @Stp_Endpoint_Identity id;)
+{
+   memoriam_statue([]Stp_Endpoint_Address.{.i=a;.m=1;},0,);
+   memoriam_duplicā(a.ip[0:16],s.address.ip[0:16],); a.port%=s.address.port%; a.magic%=STP_MAGIC1_NOISE;
+   memoriam_duplicā(a.public_key[0:32],id.public_key[0:32],);
+}
+#vulgā prōcēdūra api_datagram_test_main()
+{
+   []Stp_Endpoint_Identity ids=campō_adlocā<Stp_Endpoint_Identity,>(SIDES,);
+   dum n64 i=0; i<SIDES { identity(ids[i],i+1,); memoriam_statue([]Side.{.i=sides[i];.m=1;},0,); start(sides[i],i,); i+=1; }
+   @Stp_Endpoint_Address to_a=campō_adlocā<Stp_Endpoint_Address,>(1,).i; address_of(to_a,sides[0],ids[0],);
+   adfirmā(stp_try_listen(sides[0].sctx%,ids[0],),);
+   adfirmā(stp_try_connect(sides[1].sctx%,ids[1],to_a,),);
+   run_until(connected,20,"connect",);
+   send(sides[1],"Hello",); send(sides[0],"World",); expect%=1;
+   run_until(exchanged,20,"exchange",);
+   check(got(sides[0],"Hello",) && got(sides[1],"World",),"payloads",);
+   cli_print("datagram: listen, connect, message each way ok\n",);
+   stp_stop_listen(sides[0].sctx%,ids[0],);
+   adfirmā(stp_try_connect(sides[2].sctx%,ids[2],to_a,),);
+   send(sides[1],"again B",); send(sides[0],"again A",); expect%=2;
+   run_until(exchanged,20,"exchange after stop",);
+   check(got(sides[0],"again B",) && got(sides[1],"again A",),"payloads after stop",);
+   run_until(refused,90,"refusal after stop",);
+   check(sides[2].connected%==0 && sides[0].connected%==1,"nothing accepted after stop",);
+   cli_print("datagram: stop_listen refuses new, keeps existing ok\n",);
+   dum n64 i=0; i<SIDES { stp_destroy(sides[i].sctx%,); stp_memory_cleanup(sides[i].mem%,); i+=1; }
+   cli_print("ok api_datagram_test\n",); cli_exit(0,);
+}

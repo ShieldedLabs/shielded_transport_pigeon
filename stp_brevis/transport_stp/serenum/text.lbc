@@ -1,0 +1,28 @@
+// Pure bounded fixture hex conversion, shared by the D1 entrypoints.
+// CLI/literal text is CLEAR, not ASCII: a..f have nonconsecutive codes.
+#vulgā prōcēdūra stp_serenum_hex_value(n8 b; -> n64;)
+{
+   []n8 digits = "0123456789abcdef";
+   dum n64 i = 0; i < 16 { sī b == digits[i]% { #refer i; } i += 1; }
+   #refer 256;
+}
+#vulgā prōcēdūra stp_serenum_unhex([]n8 text; []n8 out; -> n1;)
+{
+   sī out.m > 0x7fff_ffff_ffff_ffff || text.m != out.m * 2 { #refer 0; }
+   dum n64 i = 0; i < out.m {
+      n64 high = stp_serenum_hex_value(text[i * 2]%,);
+      n64 low = stp_serenum_hex_value(text[i * 2 + 1]%,);
+      sī high > 15 || low > 15 { #refer 0; }
+      out[i]% = (n8)((high << 4) | low); i += 1;
+   }
+   #refer 1;
+}
+#vulgā prōcēdūra stp_serenum_hex([]n8 bytes; []n8 out; -> n1;)
+{
+   sī bytes.m > 0x7fff_ffff_ffff_ffff || out.m != bytes.m * 2 { #refer 0; }
+   []n8 digits = "0123456789abcdef";
+   dum n64 i = 0; i < bytes.m {
+      n64 b = (n64)bytes[i]%; out[i * 2]% = digits[b >> 4]%; out[i * 2 + 1]% = digits[b & 15]%; i += 1;
+   }
+   #refer 1;
+}

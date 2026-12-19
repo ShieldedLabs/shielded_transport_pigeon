@@ -1,0 +1,192 @@
+// Pure NET_API OPEN2 layout and one-owner ring operations. The caller owns the
+// mapped 2MiB window. Address/generation invalidation is sticky until recapture.
+/*  NET PORT VERSION 2 RING: one byte ring, one producer, one consumer, no locks.
+    ABI text: net/port_v2_abi.txt sections 3 to 5. Portable counterpart of the WM boot_shell ring.
+    Portable atomic acquire/release cursor access preserves the V2 ABI.
+
+    Record: n16 len (1..PORT_RING_MAX_PACKET), n16 flags 0, n32 reserved 0,
+    n64 enqueue_time, then len bytes, padded to a multiple of 8. A record that does
+    not fit before the ring end leaves a wrap marker (len 0) and starts at offset 0;
+    marker and record are published by one store of the write cursor.
+
+    size must be a power of two, at least 64 KiB, and base 8-aligned; push and pop
+    refuse otherwise. Cursors are free-running and must stay multiples of 8; a
+    push with either cursor unaligned writes nothing and answers 0. The bounds
+    a reader checks come from these constants and its own size argument, never from
+    anything the other side wrote.
+*/
+
+#invocā "stp_atomic.lbc"
+
+#vulgā prius PORT_RING_HDR = 16;
+#vulgā prius PORT_RING_MAX_PACKET = 16384;
+
+// pop status
+#vulgā prius PORT_RING_EMPTY = 0;
+#vulgā prius PORT_RING_OK = 1;
+#vulgā prius PORT_RING_CORRUPT = 2;     // the reader set r = w, everything dropped
+#vulgā prius PORT_RING_SKIPPED = 3;     // one valid record larger than dst dropped
+
+// Caller contract: a power-of-two ring that holds the largest record, 8-aligned.
+#vulgā prōcēdūra port_ring_shape_ok(@n8 base; n64 size; -> n1;)
+{
+    sī size < 0x1_0000 || size & (size - 1) != 0 { #refer 0; }
+    sī base == 0 || (n64)base & 7 != 0 { #refer 0; }
+    #refer 1;
+}
+
+// Bytes one record of len takes, header and padding included.
+#vulgā prōcēdūra port_ring_need(n64 len; -> n64;)
+{
+    #refer (PORT_RING_HDR + len + 7) & (n64)-8;
+}
+
+/*  ONE RECORD IN. Answers 1 when published, 0 when it does not fit now (full, never
+    spins) or len is 0 or over the limit. w_at is ours, r_at the reader's.
+*/
+#vulgā prōcēdūra port_ring_push(@n8 base; n64 size; @n64 w_at; @n64 r_at; []n8 packet; n64 enqueue_time; -> n1;)
+{
+    sī port_ring_shape_ok(base, size,) == 0 { #refer 0; }
+    n64 len = packet.m;
+    sī len == 0 || len > PORT_RING_MAX_PACKET { #refer 0; }
+    n64 need = port_ring_need(len,);
+    sī need > size { #refer 0; }
+    n64 w = stp_atomic_load(w_at,);
+    n64 r = stp_atomic_load(r_at,);
+    stp_atomic_fence();
+    /*  BOTH CURSORS ARE CHECKED BEFORE ANY TYPED STORE. The window is writable by
+        the process even where the WM owns a field, so w may have been forged too:
+        an unaligned w would put the n64 stamp at a misaligned address and trap the
+        writer. A cursor we cannot believe means: write nothing, report full.
+    */
+    sī w & 7 != 0 || r & 7 != 0 { #refer 0; }
+    n64 used = w - r;
+    sī used > size { #refer 0; }
+    n64 free = size - used;
+    n64 at = w & (size - 1);
+    n64 skip = 0;
+    sī at + need > size { skip = size - at; }
+    sī need + skip > free { #refer 0; }
+    sī skip
+    {
+        ((@n16)(base + (@n8)at))% = 0;
+        at = 0;
+    }
+    @n8 rec = base + (@n8)at;
+    ((@n16)rec)% = (n16)len;
+    ((@n16)(rec + (@n8)2))% = 0;
+    ((@n32)(rec + (@n8)4))% = 0;
+    ((@n64)(rec + (@n8)8))% = enqueue_time;
+    memoriam_duplicā<n8,>([]n8.{ .i = rec + (@n8)PORT_RING_HDR; .m = len; }, packet,);
+    stp_atomic_fence();
+    stp_atomic_store(w_at, w + skip + need,);
+    #refer 1;
+}
+
+/*  ONE RECORD OUT, COPIED into dst. Answers (len, enqueue_time, status).
+    A reader must survive a lying writer: any inconsistency resets r to w and says
+    PORT_RING_CORRUPT; it never faults and never loops more than twice (one marker,
+    one record).
+*/
+#vulgā prōcēdūra port_ring_pop(@n8 base; n64 size; @n64 w_at; @n64 r_at; []n8 dst; -> n64; n64; n64;)
+{
+    sī port_ring_shape_ok(base, size,) == 0 { #refer (0, 0, PORT_RING_CORRUPT,); }
+    dum n64 turn = 0; turn < 2
+    {
+        turn += 1;
+        n64 w = stp_atomic_load(w_at,);
+        n64 r = stp_atomic_load(r_at,);
+        sī r == w { #refer (0, 0, PORT_RING_EMPTY,); }
+        stp_atomic_fence();
+        n64 have = w - r;
+        sī have > size || have & 7 != 0 || r & 7 != 0 { stp_atomic_store(r_at, w,); #refer (0, 0, PORT_RING_CORRUPT,); }
+        n64 at = r & (size - 1);
+        n64 len = (n64)((@n16)(base + (@n8)at))%;
+        sī len == 0
+        {
+            // A marker is legal only when the record after it could not have fitted
+            // here and the writer has published past the ring end.
+            n64 rest = size - at;
+            sī rest >= have || rest >= port_ring_need(PORT_RING_MAX_PACKET,) { stp_atomic_store(r_at, w,); #refer (0, 0, PORT_RING_CORRUPT,); }
+            n64 next_len = (n64)((@n16)base)%;
+            sī next_len == 0 || next_len > PORT_RING_MAX_PACKET || port_ring_need(next_len,) <= rest
+            {
+                stp_atomic_store(r_at, w,); #refer (0, 0, PORT_RING_CORRUPT,);
+            }
+            stp_atomic_fence();
+            stp_atomic_store(r_at, r + rest,);
+            #prōcēde;
+        }
+        n64 need = port_ring_need(len,);
+        sī len > PORT_RING_MAX_PACKET || at + need > size || need > have { stp_atomic_store(r_at, w,); #refer (0, 0, PORT_RING_CORRUPT,); }
+        n64 stamp = ((@n64)(base + (@n8)(at + 8)))%;
+        sī len > dst.m
+        {
+            stp_atomic_fence();
+            stp_atomic_store(r_at, r + need,);
+            #refer (len, stamp, PORT_RING_SKIPPED,);
+        }
+        memoriam_duplicā<n8,>(dst[0:len], []n8.{ .i = base + (@n8)(at + PORT_RING_HDR); .m = len; },);
+        stp_atomic_fence();
+        stp_atomic_store(r_at, r + need,);
+        #refer (len, stamp, PORT_RING_OK,);
+    }
+    stp_atomic_store(r_at, stp_atomic_load(w_at,),);
+    #refer (0, 0, PORT_RING_CORRUPT,);
+}
+#vulgā plexus Stp_Serenum_Port { @n8 window; [16]n8 address; n64 generation; n64 pushes; n1 live; }
+#vulgā prōcēdūra stp_serenum_word(@Stp_Serenum_Port p; n64 offset; -> @n64;)
+{ #refer (@n64)(p.window% + (@n8)offset); }
+#vulgā prōcēdūra stp_serenum_port_live(@Stp_Serenum_Port p; -> n1;)
+{
+   sī p.live% == 0 || p.window% == 0 { #refer 0; }
+   n64 generation = stp_atomic_load(stp_serenum_word(p, 0x20,),);
+   n1 valid = stp_atomic_load(stp_serenum_word(p, 0,),) == 0x4E4554504F525436 && stp_atomic_load(stp_serenum_word(p, 8,),) == 2 && generation == p.generation%;
+   dum n64 i = 0; i < 16 { sī (p.window% + (@n8)(16 + i))% != p.address[i]% { valid = 0; } i += 1; }
+   stp_atomic_fence(); sī stp_atomic_load(stp_serenum_word(p, 0x20,),) != generation { valid = 0; }
+   sī valid == 0 { p.live% = 0; } #refer valid;
+}
+#vulgā prōcēdūra stp_serenum_port_capture(@Stp_Serenum_Port p; @n8 window; -> n1;)
+{
+   p.live% = 0; p.window% = window; p.pushes% = 0;
+   sī window == 0 || ((n64)window & 0x1fffff) { #refer 0; }
+   p.generation% = stp_atomic_load(stp_serenum_word(p, 0x20,),);
+   n64 any = 0; dum n64 i = 0; i < 16 { p.address[i]% = (window + (@n8)(16 + i))%; any |= (n64)p.address[i]%; i += 1; }
+   // Geometry is checked, never trusted for pointer arithmetic.
+   sī any == 0 || stp_atomic_load(stp_serenum_word(p, 0x38,),) != 0x10000 || stp_atomic_load(stp_serenum_word(p, 0x40,),) != 0x80000 || stp_atomic_load(stp_serenum_word(p, 0x48,),) != 0x100000 || stp_atomic_load(stp_serenum_word(p, 0x50,),) != 0x100000 { #refer 0; }
+   sī stp_atomic_load(stp_serenum_word(p, 0x100,),) || stp_atomic_load(stp_serenum_word(p, 0x140,),) || stp_atomic_load(stp_serenum_word(p, 0x180,),) || stp_atomic_load(stp_serenum_word(p, 0x1c0,),) || stp_atomic_load(stp_serenum_word(p, 0x208,),) { #refer 0; }
+   p.live% = 1; #refer stp_serenum_port_live(p,);
+}
+// Returns accepted=1, local refusal=0, expired/corrupt=-1. Never waits.
+#vulgā prōcēdūra stp_serenum_port_push(@Stp_Serenum_Port p; []n8 packet; n64 ticks; -> s64;)
+{
+   sī stp_serenum_port_live(p,) == 0 { #refer -1; }
+   n64 threshold = stp_atomic_load(stp_serenum_word(p, 0x200,),);
+   n64 popped = stp_atomic_load(stp_serenum_word(p, 0x208,),);
+   sī popped > p.pushes% || threshold > 65536 { p.live% = 0; #refer -1; }
+   sī p.pushes% - popped >= threshold * 2 { stp_atomic_add(stp_serenum_word(p, 0x210,), 1,); #refer 0; }
+   sī port_ring_push(p.window% + (@n8)0x10000, 0x80000, stp_serenum_word(p, 0x100,), stp_serenum_word(p, 0x140,), packet, ticks,) == 0 { stp_atomic_add(stp_serenum_word(p, 0x210,), 1,); #refer 0; }
+   p.pushes% += 1; #refer 1;
+}
+// Producer boot_shell.lbc net_port2_rx uses rdtime() at enqueue. Raw hardware
+// timer ticks, at syscall_get_timer_tick_rate() Hz on the same Serenum boot;
+// never host wall time or nanoseconds. Zero can be a valid recorded tick value.
+// stamp is zero on empty/skipped/corrupt/expired, valid only with status 1.
+// An output parameter preserves the existing two-scalar return ABI on RV.
+#vulgā prōcēdūra stp_serenum_port_pop_at(@Stp_Serenum_Port p; []n8 packet; @n64 enqueue_ticks; -> n64; s64;)
+{
+   enqueue_ticks% = 0;
+   sī stp_serenum_port_live(p,) == 0 { #refer (0, -1,); }
+   n64 len; n64 stamp; n64 status;
+   (len, stamp, status,) = port_ring_pop(p.window% + (@n8)0x100000, 0x100000, stp_serenum_word(p, 0x180,), stp_serenum_word(p, 0x1c0,), packet,);
+   sī status == PORT_RING_CORRUPT { p.live% = 0; #refer (0, -1,); }
+   sī status != PORT_RING_OK { #refer (0, 0,); }
+   sī stp_serenum_port_live(p,) == 0 { #refer (0, -1,); }
+   enqueue_ticks% = stamp; #refer (len, 1,);
+}
+#vulgā prōcēdūra stp_serenum_port_pop(@Stp_Serenum_Port p; []n8 packet; -> n64; s64;)
+{
+   @n64 ignored = campō_adlocā<n64,>(1,).i;
+   n64 len; s64 status; (len, status,) = stp_serenum_port_pop_at(p, packet, ignored,);
+   #refer (len, status,);
+}
