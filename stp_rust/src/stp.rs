@@ -15436,6 +15436,12 @@ fn recent_outage_probe_acked(
             && now - sent <= state.outage.max_probe_age_ns.max(OUTAGE_MIN_PROOF_AGE_NS)
     })
 }
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 impl OutageState {
     fn enter(&mut self, now: u64, rate: u64) {
         self.since_ns = Some(now);
@@ -15453,7 +15459,13 @@ impl OutageState {
         self.since_ns.is_some() && now >= self.next_probe_ns
     }
     fn probe_sent(&mut self, now: u64) {
-        self.next_probe_ns = now.saturating_add(self.probe_interval_ns);
+        // Jitter each gap to [3/4, 5/4) of the ladder step. The exact 250 ms * 2^k / 3.9 s ladder
+        // is commensurate with periodic loss (a 50 ms burst schedule): once one probe hit a burst,
+        // every later probe did too and the outage never ended. The hash of the send time is enough
+        // to break the phase lock, and is deterministic for a given clock.
+        let interval = self.probe_interval_ns;
+        let jitter = splitmix64(now) % (interval / 2).max(1);
+        self.next_probe_ns = now.saturating_add(interval - interval / 4 + jitter);
         self.probe_interval_ns = self
             .probe_interval_ns
             .saturating_mul(2)
