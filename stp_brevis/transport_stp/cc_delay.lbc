@@ -259,24 +259,41 @@ prōcēdūra stp_delay_finish_probe(@Stp_Delay_Response d; n64 now; n64 sampled;
 // no bucket, so idle time does not lower the capacity.
 #vulgā prius STP_ACK_CAPACITY_BUCKET_NS = 1000000000;
 #vulgā prius STP_ACK_CAPACITY_BUCKETS = 8;
+#vulgā prius STP_ACK_CAPACITY_RECENT_WINDOWS = 4;
+// The peer's maximum ACK delay (Rust ship::ACK.max_delay_us), part of a feedback interval.
+#vulgā prius STP_ACK_MAX_DELAY_NS = 10000000;
 // bucket_active_ns: data-active time the open bucket has run; clock_ns: last
 // clock reading, 0 before the first ACK; running: data-active at that reading.
-#vulgā plexus Stp_Ack_Capacity { [8]n64 rates_upps; n64 closed; n64 bucket_active_ns; n64 bucket_packets; n64 clock_ns; n64 running; }
+// active_ns: data-active time run in total, the clock of the recent window.
+// The recent window (Rust 7754530): open since data-active time recent_start_ns
+// (at least one feedback interval long) with the packets acknowledged in it;
+// recent_rate/end/len: the last closed windows, newest first.
+#vulgā plexus Stp_Ack_Capacity { [8]n64 rates_upps; n64 closed; n64 bucket_active_ns; n64 bucket_packets; n64 clock_ns; n64 running;
+    n64 active_ns; n64 recent_open; n64 recent_start_ns; n64 recent_packets; [4]n64 recent_rate; [4]n64 recent_end; [4]n64 recent_len; }
 #vulgā prōcēdūra stp_ack_capacity_init(@Stp_Ack_Capacity a;) {
     dum n64 i = 0; i < STP_ACK_CAPACITY_BUCKETS { a.rates_upps[i]% = 0; i += 1; }
     a.closed% = 0; a.bucket_active_ns% = 0; a.bucket_packets% = 0; a.clock_ns% = 0; a.running% = 0;
+    a.active_ns% = 0; a.recent_open% = 0; a.recent_start_ns% = 0; a.recent_packets% = 0;
+    dum n64 j = 0; j < STP_ACK_CAPACITY_RECENT_WINDOWS { a.recent_rate[j]% = 0; a.recent_end[j]% = 0; a.recent_len[j]% = 0; j += 1; }
 }
 prōcēdūra stp_ack_capacity_advance(@Stp_Ack_Capacity a; n64 now;) {
     sī a.clock_ns% == 0 { #refer; }
-    sī a.running% { a.bucket_active_ns% = stp_math_add(a.bucket_active_ns%, stp_math_sub(now, a.clock_ns%,),); }
+    sī a.running% { n64 dt = stp_math_sub(now, a.clock_ns%,); a.bucket_active_ns% = stp_math_add(a.bucket_active_ns%, dt,); a.active_ns% = stp_math_add(a.active_ns%, dt,); }
     a.clock_ns% = stp_math_max(a.clock_ns%, now,);
 }
-// The sender is (active != 0) or is not data-active from now on.
+// The sender is (active != 0) or is not data-active from now on. On resuming,
+// the next recent window opens at the next ACK: a window spanning the first RTT
+// after a pause, when no ACK can arrive, would understate the rate.
 #vulgā prōcēdūra stp_ack_capacity_data_active(@Stp_Ack_Capacity a; n64 now; n64 active;) {
-    stp_ack_capacity_advance(a, now,); a.running% = (n64)(active != 0);
+    stp_ack_capacity_advance(a, now,);
+    sī active != 0 && a.running% == 0 { a.recent_open% = 0; }
+    a.running% = (n64)(active != 0);
 }
-// An ACK newly acknowledged packets data packets. A bucket closes at the first
-// ACK by which it has run a bucket of data-active time, with the rate over it.
+// Data-active time run in total at now.
+prōcēdūra stp_ack_capacity_active_at(@Stp_Ack_Capacity a; n64 now; -> n64;) {
+    sī a.running% && a.clock_ns% != 0 { #refer stp_math_add(a.active_ns%, stp_math_sub(now, a.clock_ns%,),); }
+    #refer a.active_ns%;
+}
 #vulgā prōcēdūra stp_ack_capacity_acknowledged(@Stp_Ack_Capacity a; n64 now; n64 packets;) {
     sī a.clock_ns% == 0 { a.clock_ns% = stp_math_max(now, 1,); }
     stp_ack_capacity_advance(a, now,);
@@ -287,6 +304,37 @@ prōcēdūra stp_ack_capacity_advance(@Stp_Ack_Capacity a; n64 now;) {
         a.closed% += 1; a.bucket_packets% = 0; a.bucket_active_ns% = 0;
     }
 }
+// The same ACK as seen by the recent window: the rate packets were acknowledged
+// at over the last feedback interval (SRTT + the peer's maximum ACK delay) of
+// data-active time. A window starts at an ACK and counts the packets of the ACKs
+// after it. Call after stp_ack_capacity_acknowledged for the same ACK.
+#vulgā prōcēdūra stp_ack_capacity_recent_acknowledged(@Stp_Ack_Capacity a; n64 now_wall; n64 packets; n64 rtt_ns;) {
+    n64 now = stp_ack_capacity_active_at(a, now_wall,);
+    sī a.recent_open% == 0 { a.recent_open% = 1; a.recent_start_ns% = now; a.recent_packets% = 0; #refer; }
+    a.recent_packets% = stp_math_add(a.recent_packets%, packets,);
+    n64 span = stp_math_sub(now, a.recent_start_ns%,);
+    n64 window = stp_math_max(stp_math_add(rtt_ns, STP_ACK_MAX_DELAY_NS,), 1,);
+    sī span >= window {
+        n64 i = STP_ACK_CAPACITY_RECENT_WINDOWS - 1;
+        dum i > 0 { a.recent_rate[i]% = a.recent_rate[i-1]%; a.recent_end[i]% = a.recent_end[i-1]%; a.recent_len[i]% = a.recent_len[i-1]%; i -= 1; }
+        a.recent_rate[0]% = stp_cc_rate_mul_div(a.recent_packets%, 1000000000000000, span,); a.recent_end[0]% = now; a.recent_len[0]% = span;
+        a.recent_start_ns% = now; a.recent_packets% = 0;
+    }
+}
+// The cap on a loss event's anchor at now (Rust loss_cap_upps): the highest
+// closed bucket, or the highest rate of the last recent windows that closed
+// within RECENT_WINDOWS + 2 of their lengths of data-active time, if higher.
+// 0: none measured.
+#vulgā prōcēdūra stp_ack_capacity_loss_cap_upps(@Stp_Ack_Capacity a; n64 now_wall; -> n64;) {
+    n64 now = stp_ack_capacity_active_at(a, now_wall,);
+    n64 best = stp_ack_capacity_upps(a,);
+    dum n64 i = 0; i < STP_ACK_CAPACITY_RECENT_WINDOWS {
+        n64 rate = a.recent_rate[i]%;
+        sī rate != 0 && stp_math_sub(now, a.recent_end[i]%,) <= stp_math_mul(a.recent_len[i]%, STP_ACK_CAPACITY_RECENT_WINDOWS + 2,) { best = stp_math_max(best, rate,); }
+        i += 1;
+    }
+    #refer best;
+}
 // The highest rate of the last buckets; 0 before any was measured.
 #vulgā prōcēdūra stp_ack_capacity_upps(@Stp_Ack_Capacity a; -> n64;) {
     n64 best = 0; dum n64 i = 0; i < STP_ACK_CAPACITY_BUCKETS { best = stp_math_max(best, a.rates_upps[i]%,); i += 1; }
@@ -296,4 +344,6 @@ prōcēdūra stp_ack_capacity_advance(@Stp_Ack_Capacity a; n64 now;) {
 #vulgā prōcēdūra stp_ack_capacity_rescale(@Stp_Ack_Capacity a; n64 old_charge; n64 charge;) {
     dum n64 i = 0; i < STP_ACK_CAPACITY_BUCKETS { a.rates_upps[i]% = stp_cc_rate_mul_div(a.rates_upps[i]%, old_charge, charge,); i += 1; }
     a.bucket_packets% = stp_cc_rate_mul_div(a.bucket_packets%, old_charge, charge,);
+    dum n64 j = 0; j < STP_ACK_CAPACITY_RECENT_WINDOWS { a.recent_rate[j]% = stp_cc_rate_mul_div(a.recent_rate[j]%, old_charge, charge,); j += 1; }
+    a.recent_packets% = stp_cc_rate_mul_div(a.recent_packets%, old_charge, charge,);
 }

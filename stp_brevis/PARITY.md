@@ -1,5 +1,14 @@
 # stp_brevis parity with stp_rust
 
+Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
+`transport_stp/`, tests under `transport_stp/bench/`.
+
+## Parity table
+
+| Rule | Rust | Brevis | Test |
+|---|---|---|---|
+| Loss anchor cap: max(closed 1 s buckets, recent feedback-interval windows (SRTT + 10 ms max ACK delay) closed within 6 of their lengths of data-active time); a pause does not age windows, the first window after a pause opens at its first ACK (7754530) | congestion.rs:1076 `recent_acknowledged`, :1101 `loss_cap_upps`; stp.rs:13014, :16621 | cc_delay.lbc:311, :328; connection_cc.lbc:558, :309 | ack_capacity_test (Rust ack_capacity_recent_window_lifts_stale_bucket_cap) |
+
 ## Progress log
 
 - Import source: lingua_brevis origin/master 931d10165, `cōdex/transport_stp` and the 31
@@ -23,5 +32,14 @@
   (HS_MAGIC1=pq HS_APP=brevis-cursus; address built as [::1]:port:b64url(magic1):b64url(key)).
   api_rust_interop: 40 MB max message both sides, optional SIZES list (arg 6), per-echo ms.
 - api_two_identities_test fails by design (header: records behaviour); not in run_tests.
-- Earlier V7 Brevis work notes: /root/night/overnight/stp7/NOTES.md (relay tests/relay.py
-  --loss --delay --rate --stall; V7-6 pool window was deferred there, later ported).
+- Phase 1 committed 875b612. run_tests 17/17 PASS. IK interop (ik_rust_interop.sh,
+  ports 42640+) PASS both ways 100 B..34 MB loopback. pqIK3 vs Rust 11 (pq_rust_interop.sh):
+  handshake + 5 B echo OK, 1000 B echo times out both ways (Rust: WH3 PQ FEC, TU 448).
+- Brevis gotchas met: campō_adlocā is a stack alloc (use mmap via stp_linux_call(9,..));
+  globals are pointers (x%); `x[a:b]` slice did not mean [a,b) in a hand parser — index bytes.
+- Tools: build.sh ENTRY OUT [linux|serenum|serenum_isa1]; run_tests.sh [OUT] [TESTS];
+  bench/ik_rust_interop.sh RUSTPEER BREVIS PORTBASE SIZES [relay opts];
+  bench/pq_rust_interop.sh HS_INTEROP BREVIS [trials] [scenarios].
+  Rust peer: bench/rust_peer/target/release/brevis_peer; hs_interop:
+  stp_rust/target/release/examples/hs_interop. Guide: the C library's port of the same
+  Rust changes (Lingua Brevis tree, Cursus mobile core, "Rust parity" commits).

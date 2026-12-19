@@ -306,7 +306,7 @@ prōcēdūra stp_connection_cc_cut(@Stp_Connection_CC s; n64 sent; n64 now; n64 
     sī ce == 0 {
         // The send rate can stand above what the path delivered: a loss event
         // anchors at most at the acknowledged rate.
-        n64 capacity = stp_ack_capacity_upps(s.ack_capacity,); sī capacity != 0 { discovered = stp_math_min(discovered, capacity,); }
+        n64 capacity = stp_ack_capacity_loss_cap_upps(s.ack_capacity, now,); sī capacity != 0 { discovered = stp_math_min(discovered, capacity,); }
         undo = stp_connection_cc_undo_event(s, now, c,);
         stp_delay_loss_event(s.delay, now,);
     }
@@ -555,6 +555,7 @@ prōcēdūra stp_connection_cc_ack_next(@Stp_Connection_CC s; @Stp_Bitmap_Ack a;
     }
     sī latency { stp_connection_cc_loss_observe(s, latency,); }
     stp_ack_capacity_acknowledged(s.ack_capacity, now, fresh_packets,);
+    stp_ack_capacity_recent_acknowledged(s.ack_capacity, now, fresh_packets, s.rtt_mean% * 100000,);
     n64 start = s.fresh.start_ns%; n64 floor=stp_connection_cc_rate_floor(s,); n64 allowance=stp_connection_cc_evidence_allowance(s,);
     sī stp_connection_cc_evidence_ack(s.fresh, now, fresh_packets, fresh_latency, s.rtt_mean% * 100000, floor, allowance,) { s.receipt_not_before_ns% = start; }
     stp_connection_cc_evidence_ack(s.shadow, now, shadow_packets, shadow_latency, s.rtt_mean% * 100000, floor, allowance,);
