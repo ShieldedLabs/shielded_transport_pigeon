@@ -1,7 +1,7 @@
 # Post-quantum STP: KEM triplet, handshake and key discovery
 
-Status: design rationale. Implemented as selector pqIK3 in `src/pq3.rs`,
-`src/pq_wire.rs` and `src/stp.rs`; the normative wire specification is the
+Status: design rationale. Implemented as selector pqIK3 in `stp_rust/src/pq3.rs`,
+`stp_rust/src/pq_wire.rs` and `stp_rust/src/stp.rs`; the normative wire specification is the
 "pqIK3 post-quantum handshake" section of `PROTOCOL.md`, which wins where the
 two differ. Sizes assume the parameter sets in §1. All design decisions are
 taken (§1, §3.4).
@@ -240,7 +240,7 @@ rates: **copy 1 at 20 Mbit/s, copy 2 at 0.8 Mbit/s, copy 3 at 0.08 Mbit/s** (one
 before copy 2 and before copy 3. Copy 2 plus 28 B of IP/UDP header per datagram
 (0.85 Mbit/s on the wire) fits under a 1 Mbit/s bottleneck; the gap lets a
 shallow bottleneck queue drain what copy 1 left and spreads the copies of one
-index in time against short outages (measured with `examples/pq_links`). Measurements show only
+index in time against short outages (measured with `stp_rust/examples/pq_links`). Measurements show only
 independent random loss, so a fragment is lost only if all three copies are,
 with probability p³. The fast copy makes the common case quick; the slow copies
 get through paths whose bottleneck or buffers cannot take the fast one, where
@@ -339,7 +339,7 @@ These sizes were compared with the original 32-slot (257-byte) offer. Since
    carries its own test vectors.
 5. **Pre-connection pacing** (§3.3, decided): three whole copies at 20, 0.8 and
    0.08 Mbit/s with 10 ms gaps before copies 2 and 3 (measured with
-   `examples/pq_links`), stopped early by the reply.
+   `stp_rust/examples/pq_links`), stopped early by the reply.
 6. **No anti-amplification budget for ServerHello** (§3.3, decided): the
    responder paces its flight like the initiator's; the bound is 2.6× per
    complete ClientHello (34944 / 13440 B).
@@ -403,7 +403,7 @@ replacement, unchanged; only the trigger is new:
 - Cost: one handshake per hour per connection, ~25 KB each way (up to ~75 KB if
   all three copies run).
 
-**Implementation rules (src/stp.rs).**
+**Implementation rules (stp_rust/src/stp.rs).**
 
 - *No flag, no in-place swap.* A self-migration ClientHello is indistinguishable
   from a restart's: offer byte 0 is the magic2 count only, and the responder
