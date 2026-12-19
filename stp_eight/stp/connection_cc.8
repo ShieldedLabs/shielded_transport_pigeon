@@ -1809,9 +1809,20 @@ func stp_connection_cc_should_enter_outage(s *Stp_Connection_CC, now uint64) boo
     (s).outage_probe_cursor = ((i + (1).(uint64)) % (32).(uint64))
 }
 
+func stp_connection_cc_splitmix64(x uint64) uint64 {
+    var z uint64 = x + 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    return z ^ (z >> 31)
+}
+
 func stp_connection_cc_outage_probe_sent(s *Stp_Connection_CC, seq uint64, now uint64) void {
     stp_connection_cc_record_outage_probe(s, seq, now)
-    (s).outage_next_probe_ns = stp_math_add(now, (s).outage_probe_interval_ns)
+    // Rust a3d8208: jitter each gap to [3/4, 5/4) of the ladder step by a hash of the send
+    // time, so periodic burst loss cannot phase-lock every probe into a burst.
+    var interval uint64 = (s).outage_probe_interval_ns
+    var jitter uint64 = stp_connection_cc_splitmix64(now) % stp_math_max(interval / 2, 1)
+    (s).outage_next_probe_ns = stp_math_add(now, interval - interval / 4 + jitter)
     (s).outage_probe_interval_ns = stp_math_min(stp_math_mul((s).outage_probe_interval_ns, (2).(uint64)), (3900000000).(uint64))
 }
 
