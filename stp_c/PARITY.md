@@ -72,13 +72,36 @@ Rust lines are stp_rust/src at 1f3e2be, C lines core/stp unless named.
 
 Counts: 44 rows; same 29 (incl. row 19 in effect), fixed 5, diff 10 (5 need a
 decision: rows 6, 12, 16, 27, 43; 5 deliberate: 20, 26, 39, 40, 41), missing 0.
-No Rust defect found. One Rust weakness is reported (row 43): a sender still in
+No Rust defect found. Two Rust weaknesses are reported (row 43, and the startup history below): a sender still in
 startup and app-limited exits startup at its app-limited ceiling when only its
 probes are lost in a sub-outage blackout. Evidence: with the matrix blackout
 (20 ms RTT, 1.5 s both ways) a Rust server logs `congestion event PACKET
 DROPPED ... rate discovered: 1675..5958 pps now:I@0.9x`; with the same blackout
 on c2s only (server probes survive) it takes no event and echoes 34 MB in
 2.7 s, as C does both ways. Kept as a divergence pending Sam's decision.
+
+Second Rust weakness (reported, Rust unchanged): Rust's startup growth only
+counts delivered work from packets still in the MTU-recovery history,
+`RECORDS = 4096` (3840 per-packet slots, stp_rust/src/wire.rs:737-740). It reads
+them via `startup_receipt` (wire.rs:924; stp.rs:12938, 12993). When the
+sequence span between send and ACK outgrows those 3840 slots, every receipt
+reports 0 bytes. Startup progress then freezes (traced: progress stuck at
+797 ms, rate fixed at 38.5k pps, about 8k in flight, not app-limited, no
+`out_share` hold), although the delivery ceiling stands at 104k pps.
+PROTOCOL.md:2522-2527 counts every unique positive ordinary DATA receipt at
+its recorded UDP length, with no history window. C counts every receipt from
+its tx record (cc.c:326, 262144 records since row 44), so C follows the spec.
+Evidence, 200 MB IK echo at 200 ms RTT through a delay relay, harness resends off:
+- Stock Rust↔Rust: 13.9 s (twice).
+- Rust with RECORDS = 262144+256 (scratch build): 9.0-9.2 s, relay queue 11.7k.
+- C↔C: 8.6-8.9 s.
+
+Harness note: the Rust echo client (tests/stp_pq/rust_pq_peer.rs) resent
+the whole message every 2 s without an echo, ignoring RESEND_SECS, and did
+not report it. Any Rust-client echo longer than 2 s carried extra copies:
+34 MB at 200 ms RTT made 3 resends, 131k datagrams against 33k. It now
+honours RESEND_SECS like cpeer and prints `(N resends, ...)`. Rust-client
+cells measured before this were inflated.
 
 ## Rust parity history
 

@@ -164,6 +164,13 @@ fn main() {
     let t1 = Instant::now();
     let mut ok = 0;
     let mut migrations = 0;
+    let mut resends = 0u64;
+    // the app resend timer: no echo this long after a send, send the message
+    // again. RESEND_SECS (default 2) as for cpeer: a long transfer at a high
+    // RTT outlasts 2 s, so benchmarks raise it.
+    let resend_after = Duration::from_secs_f64(
+        std::env::var("RESEND_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0),
+    );
     for i in 0..n {
         let len = if size == 0 { 1 + (i * 7919) % 60000 } else { size };
         let data = message(len, i as u64 + 1);
@@ -173,7 +180,7 @@ fn main() {
             assert!(Instant::now() < until, "send admission timeout");
             std::thread::sleep(Duration::from_micros(100));
         }
-        let mut again = Instant::now() + Duration::from_secs(2);
+        let mut again = Instant::now() + resend_after;
         loop {
             match ep.try_recv() {
                 Some(Event::Message { data: got, .. }) => {
@@ -209,7 +216,8 @@ fn main() {
                     if Instant::now() > again {
                         let mut m = data.clone();
                         if ep.try_send(pk, 0, Dscp::BestEffort, &mut m) {
-                            again = Instant::now() + Duration::from_secs(2);
+                            resends += 1;
+                            again = Instant::now() + resend_after;
                         }
                     }
                     std::thread::sleep(Duration::from_micros(50));
@@ -217,7 +225,10 @@ fn main() {
             }
         }
     }
-    println!("CLIENT DONE echoes {ok}/{n} in {:.3} s ({migrations} migrations)", t1.elapsed().as_secs_f64());
+    println!(
+        "CLIENT DONE echoes {ok}/{n} in {:.3} s ({resends} resends, {migrations} migrations)",
+        t1.elapsed().as_secs_f64()
+    );
     stop.store(true, Ordering::Release);
     let _ = join.join();
     std::process::exit(if ok == n { 0 } else { 1 });
