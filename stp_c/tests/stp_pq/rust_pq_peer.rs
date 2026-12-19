@@ -161,12 +161,16 @@ fn main() {
             }
         }
     };
+    // Generated before the clock starts, as cpeer.c does, so a bulk run
+    // times the transport and not this byte-at-a-time generator.
+    let all: Vec<Vec<u8>> = (0..n)
+        .map(|i| message(if size == 0 { 1 + (i * 7919) % 60000 } else { size }, i as u64 + 1))
+        .collect();
     let t1 = Instant::now();
     let mut ok = 0;
     let mut migrations = 0;
-    for i in 0..n {
-        let len = if size == 0 { 1 + (i * 7919) % 60000 } else { size };
-        let data = message(len, i as u64 + 1);
+    for (i, data) in all.iter().enumerate() {
+        let len = data.len();
         let mut m = data.clone();
         let until = Instant::now() + Duration::from_secs(std::env::var("ECHO_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
         while !ep.try_send(pk, 0, Dscp::BestEffort, &mut m) {
@@ -178,7 +182,7 @@ fn main() {
             match ep.try_recv() {
                 Some(Event::Message { data: got, .. }) => {
                     // an echo of an earlier copy of a previous message is stale
-                    if got == data {
+                    if got == *data {
                         ok += 1;
                         break;
                     }
