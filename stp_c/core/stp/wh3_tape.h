@@ -157,7 +157,7 @@ void wh3_tape_stage_rows(const wh3_tape *t, const wh3_rows *rows, const wh3_layo
                          wh3_blk *stage, size_t from, size_t to);
 void wh3_tape_exec_group(const wh3_tape *t, const wh3_kernel_table *k, const wh3_layout *lay, size_t g,
                          const wh3_blk *stage, wh3_blk *d, wh3_blk *x, size_t from, size_t to);
-void wh3_tape_sum_cols(const wh3_blk *d, size_t gs, const uint16_t *cols, size_t ncols, wh3_blk out[WH3_GROUP_MAX]);
+void wh3_tape_sum_cols(const wh3_blk *d, size_t gs, const uint32_t *cols, size_t ncols, wh3_blk out[WH3_GROUP_MAX]);
 void wh3_tape_put_blocks(uint8_t *out, size_t len, const wh3_blk *blks);
 
 /* Intermediate blocks D in strip-major groups (layout nslots = N). */
@@ -170,7 +170,7 @@ void wh3_strips_reset(wh3_strips *s, size_t n, size_t strips);
 void wh3_strips_free(wh3_strips *s);
 /* First block of group g's chunk (chunks are disjoint, group 0 first). */
 static inline wh3_blk *wh3_strips_chunk(wh3_strips *s, size_t g) { return s->blocks.p + wh3_lay_group_start(&s->lay, g); }
-void wh3_strips_xor_cols(const wh3_strips *s, const uint16_t *cols, size_t ncols, uint8_t *out);
+void wh3_strips_xor_cols(const wh3_strips *s, const uint32_t *cols, size_t ncols, uint8_t *out);
 
 void wh3_tape_run_group(const wh3_tape *t, const wh3_kernel_table *k, const wh3_rows *rows, size_t strips,
                         size_t g, wh3_blkv *scratch, wh3_blk *out);

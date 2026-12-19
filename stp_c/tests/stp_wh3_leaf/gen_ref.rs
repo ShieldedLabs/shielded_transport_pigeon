@@ -2,8 +2,7 @@
 mod wirehair3;
 use wirehair3::{fr, kernels, prf};
 
-const PQ: u64 = 0x5748_5633_5051_3236;
-const STD: u64 = 0x5748_5633_3230_3236;
+const K001: u64 = 0x5748_5633_4B30_3031;
 
 fn xs(x: &mut u64) -> u64 {
     *x ^= *x << 13;
@@ -35,7 +34,7 @@ fn params_line(k: u32) -> String {
 
 fn hash_precode(h: &mut H, pc: &prf::Precode) {
     for &v in &pc.offsets { h.u32(v); }
-    for &v in &pc.cols { h.u16(v); }
+    for &v in &pc.cols { h.u32(v); }
     h.b(&pc.tag_coords_3);
     for t in &pc.tag_r { h.u64(t.a); h.u64(t.b); }
 }
@@ -48,7 +47,7 @@ fn ks() -> Vec<u32> {
     let mut v: Vec<u32> = (2..=300).collect();
     let mut k = 301;
     while k <= 60000 { v.push(k); k += 97; }
-    for b in [16u32, 63, 128, 256, 512, 1024, 2048, 3840, 4096, 4352, 6144, 8192, 16384, 32768] {
+    for b in [16u32, 63, 128, 256, 512, 1024, 2048, 3840, 4096, 4352, 6144, 8192, 16384, 32768, 58368] {
         v.push(b); v.push(b + 1);
     }
     v.extend([59999u32, 60000]);
@@ -67,12 +66,9 @@ fn main() {
     for i in 0..60 {
         let seed = xs(&mut x) as u32;
         let k = 2 + (xs(&mut x) % 59999) as u32;
-        let kk = if i % 2 == 0 { prf::derive_prf_keys_m1(PQ, 0, seed, k) } else {
-            let mb = xs(&mut x) >> 20; let bb = (xs(&mut x) % 70000) as u32;
-            let q = prf::derive_prf_keys(STD, mb, bb, seed, k); println!("keysstd {mb} {bb} {seed} {k} {} {} {} {} {} {}", q.sup_k0, q.sup_k1, q.chk_k0, q.chk_k1, q.tag_k0, q.tag_k1);
-            prf::derive_prf_keys_m1(STD, mb, seed, k)
-        };
-        println!("keys {} {seed} {k} {} {} {} {} {} {}", if i % 2 == 0 { 0 } else { 1 }, kk.sup_k0, kk.sup_k1, kk.chk_k0, kk.chk_k1, kk.tag_k0, kk.tag_k1);
+        let prof = if i % 2 == 0 { K001 } else { xs(&mut x) };
+        let kk = prf::derive_prf_keys_konly(prof, seed, k);
+        println!("keys {prof} {seed} {k} {} {} {} {} {} {}", kk.sup_k0, kk.sup_k1, kk.chk_k0, kk.chk_k1, kk.tag_k0, kk.tag_k1);
     }
     // all-K params hash
     let mut h = H::new();
@@ -85,7 +81,7 @@ fn main() {
     for (ki, &k) in ksv.iter().enumerate() {
         let pm = prf::get_pc_params(k).unwrap();
         let seed = xs(&mut x) as u32;
-        let keys = if ki % 3 == 2 { prf::derive_prf_keys(STD, xs(&mut x) >> 24, 1024, seed, k) } else { prf::derive_prf_keys_m1(PQ, 0, seed, k) };
+        let keys = prf::derive_prf_keys_konly(if ki % 3 == 2 { xs(&mut x) >> 24 } else { K001 }, seed, k);
         let kline = format!("{} {} {} {} {} {}", keys.sup_k0, keys.sup_k1, keys.chk_k0, keys.chk_k1, keys.tag_k0, keys.tag_k1);
         let mut h = H::new();
         let mut ids: Vec<u32> = (0..pm.n + 300).collect();
@@ -93,21 +89,21 @@ fn main() {
         let mut nnone = 0;
         for &id in &ids {
             for retry in [0u32, 3, 15] {
-                let mut out = [0u16; 6];
+                let mut out = [0 as prf::Col; 6];
                 match prf::sample_support(&pm, &keys, id, &mut out, retry) {
                     None => { h.u32(0xFFFF_FFFF); nnone += 1; }
-                    Some(d) => { h.u32(d); for c in out { h.u16(c); } }
+                    Some(d) => { h.u32(d); for c in out { h.u32(c); } }
                 }
             }
         }
         let md = pm.rule.max_supp_deg as usize;
         let mut hb = H::new();
         let base = 0xFFFF_FF00u32;
-        let mut out = vec![0u16; 600 * md];
-        if prf::sample_support_batch(&pm, &keys, None, base, 600, &mut out) { for c in &out { hb.u16(*c); } } else { hb.u32(0xFFFF_FFFF); }
+        let mut out = vec![0 as prf::Col; 600 * md];
+        if prf::sample_support_batch(&pm, &keys, None, base, 600, &mut out) { for c in &out { hb.u32(*c); } } else { hb.u32(0xFFFF_FFFF); }
         let rid: Vec<u32> = (0..300).map(|_| xs(&mut x) as u32).collect();
-        let mut out = vec![0u16; 300 * md];
-        if prf::sample_support_batch(&pm, &keys, Some(&rid), 0, 300, &mut out) { for c in &out { hb.u16(*c); } } else { hb.u32(0xFFFF_FFFF); }
+        let mut out = vec![0 as prf::Col; 300 * md];
+        if prf::sample_support_batch(&pm, &keys, Some(&rid), 0, 300, &mut out) { for c in &out { hb.u32(*c); } } else { hb.u32(0xFFFF_FFFF); }
         let mut pc = new_precode();
         let ok = prf::build_precode_and_tags(&pm, &keys, &mut pc);
         let mut hp = H::new();

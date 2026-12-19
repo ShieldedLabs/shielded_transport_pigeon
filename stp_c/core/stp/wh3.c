@@ -117,24 +117,13 @@ wh3c_err wh3c_desc_validate(const uint8_t *b, size_t len, wh3c_desc *out)
     if (memcmp(b, "WHV3", 4) != 0) return WH3C_E_INVALID_INPUT;
     if (le32(b + 4) != WH3C_ENCODING_VERSION) return WH3C_E_UNSUPPORTED_VERSION;
     uint64_t prof = wh3_ld64(b + 8);
-    if (prof == WH3C_PROFILE_STANDARD_2026_12) return wh3c_desc_new(wh3_ld64(b + 16), le32(b + 24), le32(b + 28), out);
-    if (prof == WH3C_PROFILE_PQ_2026_12) {
-        wh3c_desc d;
-        wh3c_err e = wh3c_desc_new_pq(wh3_ld64(b + 16), le32(b + 24), &d);
-        if (e) return e;
-        if (le32(b + 28) != d.seed) return WH3C_E_INVALID_INPUT;
-        *out = d;
-        return WH3C_OK;
-    }
+    if (prof == WH3C_PROFILE_K001) return wh3c_desc_new(wh3_ld64(b + 16), le32(b + 24), le32(b + 28), out);
     return WH3C_E_UNSUPPORTED_PROFILE;
 }
 
 static wh3_prf_keys graph_keys(const wh3c_desc *d)
 {
-    if (d->profile == WH3C_PROFILE_PQ_2026_12)
-        return wh3_prf_derive_prf_keys_m1(WH3C_PROFILE_PQ_2026_12, 0, d->seed, d->block_count);
-    return wh3_prf_derive_prf_keys(WH3C_PROFILE_STANDARD_2026_12, d->message_bytes, d->block_bytes, d->seed,
-                                   d->block_count);
+    return wh3_prf_derive_prf_keys_konly(d->profile, d->seed, d->block_count);
 }
 
 static wh3c_err build_graph(const wh3c_desc *d, wh3_graph *g)
@@ -165,7 +154,7 @@ static wh3c_requirements requirements(const wh3c_desc *d, uint64_t extra_rows, b
 /* XOR of the strip-major intermediate blocks over packet id's support. */
 static wh3c_err emit_from_strips(const wh3_graph *g, const wh3_strips *d, uint32_t id, uint8_t *out)
 {
-    uint16_t cols[WH3_PRF_MAX_SUPP_DEG];
+    wh3_col cols[WH3_PRF_MAX_SUPP_DEG];
     int deg = wh3_prf_sample_support(&g->pm, &g->keys, id, cols, 0);
     if (deg < 0) return WH3C_E_BAD_SEED;
     wh3_strips_xor_cols(d, cols, (size_t)deg, out);
@@ -175,7 +164,7 @@ static wh3c_err emit_from_strips(const wh3_graph *g, const wh3_strips *d, uint32
 static wh3c_err emit_from_d(const wh3_graph *g, const wh3_kernel_table *k, const uint8_t *d, size_t sb, uint32_t id,
                             uint8_t *out)
 {
-    uint16_t cols[WH3_PRF_MAX_SUPP_DEG];
+    wh3_col cols[WH3_PRF_MAX_SUPP_DEG];
     int deg = wh3_prf_sample_support(&g->pm, &g->keys, id, cols, 0);
     if (deg < 0) return WH3C_E_BAD_SEED;
     memcpy(out, d + (size_t)cols[0] * sb, sb);
@@ -468,8 +457,8 @@ wh3c_err wh3c_encoder_with_plan(wh3c_plan *plan, const uint8_t *msg, size_t len,
 wh3c_err wh3c_encoder_with_pq_plan(wh3c_plan *plan, const wh3c_desc *desc, const uint8_t *msg, size_t len,
                                    wh3c_encoder **out)
 {
-    if (plan->desc.profile != WH3C_PROFILE_PQ_2026_12 || desc->profile != WH3C_PROFILE_PQ_2026_12 ||
-        plan->desc.block_count != desc->block_count)
+    if (plan->desc.profile != desc->profile || plan->desc.block_count != desc->block_count ||
+        plan->desc.seed != desc->seed)
         return WH3C_E_INVALID_INPUT;
     return encoder_from_plan(wh3c_plan_ref(plan), desc, msg, len, NULL, out);
 }
@@ -1089,8 +1078,7 @@ static bool desc_eq(const wh3c_desc *a, const wh3c_desc *b)
 static bool start_planned(wh3c_decoder *d, const wh3c_plan *p, size_t rows)
 {
     uint32_t k = d->desc.block_count;
-    bool pq = p->desc.profile == WH3C_PROFILE_PQ_2026_12 && d->desc.profile == WH3C_PROFILE_PQ_2026_12 &&
-              p->desc.block_count == k && p->desc.seed == d->desc.seed;
+    bool pq = p->desc.profile == d->desc.profile && p->desc.block_count == k && p->desc.seed == d->desc.seed;
     if (d->plan_off || !(pq || desc_eq(&p->desc, &d->desc)) || !p->direct || !p->tape) return false;
     size_t l = 0;
     for (size_t i = 0; i < k && l < WH3C_PLAN_SOLVE_MAX_MISSING + 1; i++) l += d->sys_row[i] == 0;
@@ -1182,7 +1170,7 @@ static bool planned_step(wh3c_decoder *d, const wh3c_plan *p, const uint8_t *msg
         t->nrows = t->row_order.len;
         uint32_t *ids = xcalloc(l, sizeof(uint32_t));
         for (size_t r = 0; r < l; r++) ids[r] = d->ids.p[job->reps.p[r]];
-        uint16_t *cols = xcalloc(l * sd, sizeof(uint16_t));
+        wh3_col *cols = xcalloc(l * sd, sizeof(wh3_col));
         bool ok = wh3_prf_sample_support_batch(&p->graph.pm, &p->graph.keys, ids, 0, l, cols);
         free(ids);
         if (!ok) {
@@ -1443,9 +1431,9 @@ static wh3c_err solve_step(wh3c_decoder *d, uint8_t *msg, size_t msg_len, const 
             } else {
                 wh3_blk acc[WH3_GROUP_MAX];
                 if ((i + EMIT_SRC_AHEAD + 1) * sd <= d->ws.out_cols.len) {
-                    const uint16_t *cs = d->ws.out_cols.p + (i + EMIT_SRC_AHEAD) * sd;
+                    const wh3_col *cs = d->ws.out_cols.p + (i + EMIT_SRC_AHEAD) * sd;
                     for (size_t c = 0; c < sd; c++) {
-                        if (cs[c] != WH3_PRF_SENTINEL16) {
+                        if (cs[c] != WH3_PRF_SENTINEL) {
                             const uint8_t *at = (const uint8_t *)(dd + (size_t)cs[c] * gs);
                             wh3_kernels_prefetch(at);
                             if (gs > 2) wh3_kernels_prefetch(at + 2 * WH3_STRIP);

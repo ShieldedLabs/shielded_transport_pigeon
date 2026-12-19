@@ -1,8 +1,8 @@
 /*
  * wh3_codec.h -- Wirehair V3 codec, C port of the Rust STP top level
  * src/wirehair3.rs (descriptor, EncoderPlan/EncoderPlanJob, Encoder,
- * EncoderJob, Decoder with in-place / deferred / plan-solve paths, PQ
- * profile). Bit-exact with the Rust codec. wh3.h (the STP interface) is
+ * EncoderJob, Decoder with in-place / deferred / plan-solve paths,
+ * profile WHV3K001). Bit-exact with the Rust codec. wh3.h (the STP interface) is
  * implemented on top of this in wh3.c.
  *
  * Naming: Rust X::y -> wh3c_x_y. Functions returning wh3c_err give
@@ -15,11 +15,17 @@
 
 #define WH3C_DESCRIPTOR_BYTES 32u
 #define WH3C_ENCODING_VERSION 1u
-#define WH3C_PROFILE_STANDARD_2026_12 0x5748563332303236ull
-#define WH3C_PROFILE_PQ_2026_12 0x5748563350513236ull
+/* "WHV3K001", the only profile upstream accepts since 1f4e601: PRF keys from
+ * m0 = profile, m1 = seed | K << 32, so the code depends on (K, seed) alone
+ * and one plan per (K, seed) serves every message length and block size.
+ * STANDARD_2026_12 and PQ_2026_12 are aliases of it (PQ = K001 with the
+ * seed fixed per K; before the K001 update it was STP's own "WHV3PQ26"). */
+#define WH3C_PROFILE_K001 0x574856334B303031ull
+#define WH3C_PROFILE_STANDARD_2026_12 WH3C_PROFILE_K001
+#define WH3C_PROFILE_PQ_2026_12 WH3C_PROFILE_K001
 #define WH3C_PQ_SEED 0u
 #define WH3C_MIN_BLOCKS 2u
-#define WH3C_MAX_BLOCKS 60000u
+#define WH3C_MAX_BLOCKS WH3_PRF_MAX_K
 #define WH3C_BLOCK_ALIGN 64u
 #define WH3C_MAX_BLOCK_BYTES (64u * 1024u * 1024u)
 #define WH3C_DEFAULT_MAX_EXTRA_REPAIRS 16u

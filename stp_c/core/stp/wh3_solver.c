@@ -54,7 +54,7 @@
 #define C_PEEL_TOUCH 10
 #define C_RECORD 25
 
-#define DEAD 0xFFFFu
+#define DEAD UINT64_C(0xFFFF)
 
 #define chunk_end wh3_prf_chunk_end
 
@@ -173,14 +173,14 @@ static size_t peel_find(wh3_peel_state *st, size_t x)
 static uint32_t peel_kill(wh3_peel_state *st, wh3_workspace *ws, size_t v)
 {
     ws->col_state.p[v] = INACTIVE;
-    uint32_t *row_hot = ws->row_hot.p;
+    uint64_t *row_hot = ws->row_hot.p;
     for (uint32_t idx = ws->col_off.p[v]; idx < ws->col_off.p[v + 1]; idx++) {
         size_t r = ws->col_rows.p[idx];
-        uint32_t hot = row_hot[r];
-        uint32_t d = hot >> 16;
+        uint64_t hot = row_hot[r];
+        uint64_t d = hot >> 32;
         if (d == 0 || d == DEAD) continue;
-        uint32_t nd = d - 1;
-        hot = (hot - (1u << 16)) ^ (uint32_t)v;
+        uint64_t nd = d - 1;
+        hot = (hot - (UINT64_C(1) << 32)) ^ (uint64_t)v;
         row_hot[r] = hot;
         if (nd == 1) {
             if (r < st->mrx) {
@@ -199,7 +199,7 @@ static uint32_t peel_kill(wh3_peel_state *st, wh3_workspace *ws, size_t v)
                     break;
                 }
             }
-            uint32_t b = (hot & 0xFFFF) ^ a;
+            uint32_t b = (uint32_t)(hot & 0xFFFFFFFFu) ^ a;
             size_t ra = peel_find(st, a), rb = peel_find(st, b);
             if (ra != rb) {
                 if (st->parent.p[ra] > st->parent.p[rb]) {
@@ -233,7 +233,7 @@ static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t n, size_t m_rows
         size_t deg1_row = SIZE_MAX;
         while (st->pkt_head < st->pkt_tail) {
             size_t r = st->deg1.p[st->pkt_head++];
-            if (ws->row_hot.p[r] >> 16 == 1) {
+            if (ws->row_hot.p[r] >> 32 == 1) {
                 deg1_row = r;
                 break;
             }
@@ -242,15 +242,15 @@ static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t n, size_t m_rows
             while (st->pre_top > 0) {
                 st->pre_top--;
                 size_t r = st->deg1.p[m_rows - 1 - st->pre_top];
-                if (ws->row_hot.p[r] >> 16 == 1) {
+                if (ws->row_hot.p[r] >> 32 == 1) {
                     deg1_row = r;
                     break;
                 }
             }
         }
         if (deg1_row != SIZE_MAX) {
-            size_t piv = ws->row_hot.p[deg1_row] & 0xFFFF;
-            ws->row_hot.p[deg1_row] = DEAD << 16;
+            size_t piv = (size_t)(ws->row_hot.p[deg1_row] & 0xFFFFFFFFu);
+            ws->row_hot.p[deg1_row] = DEAD << 32;
             *budget -= C_PEEL_TOUCH * (int64_t)peel_kill(st, ws, piv);
             ws->col_state.p[piv] = PEELED;
             ws->row_used.p[deg1_row] = 1;
@@ -276,11 +276,11 @@ static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t n, size_t m_rows
         if (did_dsu) continue;
 
         size_t best_row = SIZE_MAX;
-        uint32_t best_deg = DEAD;
+        uint64_t best_deg = DEAD;
         if (!pr->live_ready) {
             pr->live.len = 0;
             for (size_t r = 0; r < m_rows; r++) {
-                uint32_t d = ws->row_hot.p[r] >> 16;
+                uint64_t d = ws->row_hot.p[r] >> 32;
                 if (d >= 2 && d != DEAD) {
                     wh3_u32v_push(&pr->live, (uint32_t)r);
                     if (d < best_deg) {
@@ -296,7 +296,7 @@ static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t n, size_t m_rows
             size_t w = 0;
             for (size_t i = 0; i < pr->live.len; i++) {
                 size_t r = pr->live.p[i];
-                uint32_t d = ws->row_hot.p[r] >> 16;
+                uint64_t d = ws->row_hot.p[r] >> 32;
                 if (d >= 2 && d != DEAD) {
                     pr->live.p[w++] = (uint32_t)r;
                     if (d < best_deg) {
@@ -327,7 +327,7 @@ static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t n, size_t m_rows
             ub->p[b] = key;
         }
 #undef DEG
-        ws->row_hot.p[best_row] = DEAD << 16;
+        ws->row_hot.p[best_row] = DEAD << 32;
         for (size_t t = 1; t < ub->len; t++) *budget -= C_PEEL_TOUCH * (int64_t)peel_kill(st, ws, ub->p[t]);
         size_t piv = ub->p[0];
         *budget -= C_PEEL_TOUCH * (int64_t)peel_kill(st, ws, piv);
@@ -427,7 +427,7 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
             wh3_u32v_reserve(&ws->row_off, m_rows + 1);
             wh3_u32v_reserve(&ws->row_cols, mrx * sd + g->pre.cols_len);
             ws->row_hot.len = 0;
-            wh3_u32v_reserve(&ws->row_hot, m_rows);
+            wh3_u64v_reserve(&ws->row_hot, m_rows);
             wh3_u32v_assign0(&ws->col_off, n + 2);
             enter(job, PH_ROWS);
             break;
@@ -435,7 +435,7 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
         case PH_ROWS: {
             size_t lo = job->i;
             size_t hi = chunk_end(lo, mrx, budget, C_ROW);
-            wh3_u16v_assign0(&ws->tmp_cols, (hi - lo) * sd);
+            wh3_u32v_assign0(&ws->tmp_cols, (hi - lo) * sd);
             if (!wh3_prf_sample_support_batch(pm, &g->keys, ids + lo, 0, hi - lo, ws->tmp_cols.p))
                 return WH3_SOLVE_BAD_SEED;
             size_t len = ws->row_cols.len;
@@ -443,9 +443,9 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
             uint32_t *rc = ws->row_cols.p, *co = ws->col_off.p;
             for (size_t i = 0; i < hi - lo; i++) {
                 uint32_t deg = 0, x = 0;
-                const uint16_t *tc = ws->tmp_cols.p + i * sd;
+                const wh3_col *tc = ws->tmp_cols.p + i * sd;
                 for (size_t t = 0; t < sd; t++) {
-                    uint32_t ok = tc[t] != WH3_PRF_SENTINEL16;
+                    uint32_t ok = tc[t] != WH3_PRF_SENTINEL;
                     size_t c = min_sz(tc[t], n);
                     rc[len + t] = (uint32_t)c;
                     co[c + 1]++;
@@ -453,7 +453,7 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
                     x ^= (uint32_t)c & (0u - ok);
                 }
                 len += deg;
-                wh3_u32v_push(&ws->row_hot, deg << 16 | x);
+                wh3_u64v_push(&ws->row_hot, (uint64_t)deg << 32 | x);
                 wh3_u32v_push(&ws->row_off, (uint32_t)len);
             }
             ws->row_cols.len = len;
@@ -481,12 +481,12 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
                 size_t bb = off[r], e = off[r + 1];
                 uint32_t x = 0;
                 for (size_t i = bb; i < e; i++) {
-                    uint16_t c = g->pre.cols[i];
+                    wh3_col c = g->pre.cols[i];
                     wh3_u32v_push(&ws->row_cols, c);
                     ws->col_off.p[c + 1]++;
                     x ^= c;
                 }
-                wh3_u32v_push(&ws->row_hot, (uint32_t)(e - bb) << 16 | x);
+                wh3_u64v_push(&ws->row_hot, (uint64_t)(e - bb) << 32 | x);
                 wh3_u32v_push(&ws->row_off, (uint32_t)ws->row_cols.len);
             }
             job->i = hi;
@@ -549,7 +549,7 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
             size_t lo = job->i;
             size_t hi = chunk_end(lo, m_rows, budget, 1);
             for (size_t r = lo; r < hi; r++) {
-                if (ws->row_hot.p[r] >> 16 == 1) {
+                if (ws->row_hot.p[r] >> 32 == 1) {
                     if (r < mrx) {
                         st->deg1.p[st->pkt_tail++] = (uint32_t)r;
                     } else {
@@ -1090,7 +1090,7 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
             size_t l = job->outs.len, uw = job->uw;
             size_t p2 = ws->pass2_ops.len > 2 * ws->order.len ? ws->pass2_ops.len - 2 * ws->order.len : 0;
             if (job->i == 0) {
-                wh3_u16v_assign0(&ws->out_cols, l * sd);
+                wh3_u32v_assign0(&ws->out_cols, l * sd);
                 job->out_direct = job->out_forced || l * (job->u / 4 + 2) < p2;
                 job->out_srcs = 0;
                 ws->out_mask.len = 0;
@@ -1105,10 +1105,10 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
                 for (size_t i = lo; i < hi; i++) {
                     uint64_t *mask = ws->out_mask.p + i * uw;
                     size_t cnt = 0;
-                    const uint16_t *oc = ws->out_cols.p + i * sd;
+                    const wh3_col *oc = ws->out_cols.p + i * sd;
                     for (size_t t = 0; t < sd; t++) {
-                        uint16_t c = oc[t];
-                        if (c != WH3_PRF_SENTINEL16) {
+                        wh3_col c = oc[t];
+                        if (c != WH3_PRF_SENTINEL) {
                             xor_frow(mask, ws->fbits.p, n, uw, c);
                             cnt += ws->col_state.p[c] != INACTIVE;
                         }
@@ -1136,10 +1136,10 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
             size_t hi = chunk_end(lo, l, budget, C_RECORD + 2 * (int64_t)job->u);
             for (size_t i = lo; i < hi; i++) {
                 size_t at = wh3_tape_begin(tape, false, tape->out0 + (uint32_t)i);
-                const uint16_t *oc = ws->out_cols.p + i * sd;
+                const wh3_col *oc = ws->out_cols.p + i * sd;
                 for (size_t t = 0; t < sd; t++) {
-                    uint16_t c = oc[t];
-                    if (c != WH3_PRF_SENTINEL16 && ws->col_state.p[c] != INACTIVE) wh3_tape_push_src(tape, c);
+                    wh3_col c = oc[t];
+                    if (c != WH3_PRF_SENTINEL && ws->col_state.p[c] != INACTIVE) wh3_tape_push_src(tape, c);
                 }
                 const uint64_t *mw = ws->out_mask.p + i * uw;
                 for (size_t w = 0; w < uw; w++) {
@@ -1237,13 +1237,13 @@ int wh3_plan(const wh3_graph *g, const uint32_t *ids, size_t nids, wh3_workspace
 
 /* ---- DirectForm. */
 
-void wh3_direct_form_push_sum(const wh3_direct_form *df, wh3_tape *tape, const uint16_t *cols, size_t ncols,
+void wh3_direct_form_push_sum(const wh3_direct_form *df, wh3_tape *tape, const wh3_col *cols, size_t ncols,
                               wh3_u64v *mask)
 {
     wh3_u64v_assign0(mask, df->uw);
     for (size_t i = 0; i < ncols; i++) {
-        uint16_t c = cols[i];
-        if (c != WH3_PRF_SENTINEL16) {
+        wh3_col c = cols[i];
+        if (c != WH3_PRF_SENTINEL) {
             xor_frow(mask->p, df->fbits.p, df->n, df->uw, c);
             if (df->col_state.p[c] != INACTIVE) wh3_tape_push_src(tape, c);
         }
@@ -1278,7 +1278,7 @@ void wh3_workspace_free(wh3_workspace *ws)
     wh3_u32v_free(&ws->row_cols);
     wh3_u32v_free(&ws->col_off);
     wh3_u32v_free(&ws->col_rows);
-    wh3_u32v_free(&ws->row_hot);
+    wh3_u64v_free(&ws->row_hot);
     wh3_u32v_free(&ws->col_fill);
     wh3_u8v_free(&ws->row_used);
     wh3_u8v_free(&ws->col_state);
@@ -1297,14 +1297,14 @@ void wh3_workspace_free(wh3_workspace *ws)
     wh3_u64v_free(&ws->heavy_b);
     wh3_gj_ws_free(&ws->gj);
     wh3_u64v_free(&ws->bucket_bits);
-    wh3_u16v_free(&ws->tmp_cols);
+    wh3_u32v_free(&ws->tmp_cols);
     wh3_u32v_free(&ws->row_pos);
     wh3_u32v_free(&ws->bkt_off);
     wh3_u32v_free(&ws->bkt_cur);
     wh3_u32v_free(&ws->bkt_cols);
     wh3_blkv_free(&ws->scratch);
     wh3_tape_free(&ws->tape);
-    wh3_u16v_free(&ws->out_cols);
+    wh3_u32v_free(&ws->out_cols);
     wh3_u64v_free(&ws->out_mask);
 }
 

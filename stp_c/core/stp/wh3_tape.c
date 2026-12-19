@@ -235,12 +235,12 @@ void wh3_tape_exec_group(const wh3_tape *t, const wh3_kernel_table *k, const wh3
     }
 }
 
-void wh3_tape_sum_cols(const wh3_blk *d, size_t gs, const uint16_t *cols, size_t ncols, wh3_blk out[WH3_GROUP_MAX])
+void wh3_tape_sum_cols(const wh3_blk *d, size_t gs, const uint32_t *cols, size_t ncols, wh3_blk out[WH3_GROUP_MAX])
 {
     memset(out, 0, gs * sizeof(wh3_blk));
     for (size_t i = 0; i < ncols; i++) {
-        uint16_t c = cols[i];
-        if (c == 0xFFFF) continue;
+        uint32_t c = cols[i];
+        if (c == 0xFFFFFFFFu) continue; /* WH3_PRF_SENTINEL */
         const wh3_blk *b = d + (size_t)c * gs;
         for (size_t j = 0; j < gs; j++)
             for (int l = 0; l < 8; l++) out[j][l] ^= b[j][l];
@@ -318,7 +318,7 @@ void wh3_strips_free(wh3_strips *s)
     s->sized = false;
 }
 
-void wh3_strips_xor_cols(const wh3_strips *s, const uint16_t *cols, size_t ncols, uint8_t *out)
+void wh3_strips_xor_cols(const wh3_strips *s, const uint32_t *cols, size_t ncols, uint8_t *out)
 {
     const wh3_layout *lay = &s->lay;
     for (size_t st = 0; st < lay->strips; st++) {
