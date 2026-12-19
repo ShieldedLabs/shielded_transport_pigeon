@@ -1890,7 +1890,12 @@ func stp_connection_pool_unsent(c *Stp_Connection) bool {
     }
     (c).pool_tx_gated = false
     var h *Stp_Pool_Hold = *((c).pool_hold)
-    stp_pool_gate_take(*((pool).gate), (h).gated, stp_cc_network_charge(((c).cc).current_tu), *((h).took))
+    // A data datagram is charged its actual size (PROTOCOL.md "Queue TU"); the rest the TU.
+    var gate_bytes uint64 = ((c).cc).current_tu
+    if (kind == 3) {
+        gate_bytes = (c).transmit_len
+    }
+    stp_pool_gate_take(*((pool).gate), (h).gated, stp_cc_network_charge(gate_bytes), *((h).took))
     if ((kind == 6) || (kind == 7)) {
         (h).probe_yielded = false
     } else if (kind == 3) {
@@ -2442,11 +2447,10 @@ func stp_connection_waited(c *Stp_Connection, start uint64, due uint64, resumed 
                         var _local_11 [1]uint64
                         var written *uint64 = ((_local_11).data).(*uint64)
                         stp_send_multi_set_pq(*((c).send), (c.association.magic1 == STP_PQ3_MAGIC1).(uint64))
-                        if (stp_send_multi_packet(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written) != 1) {
+                        if (stp_send_multi_probe_copy(*((c).send), (*(((c).transmit_payload)[0])).([*]uint8), (bytes - overhead), ((c).cc).next_sequence, written) != 1) {
                             stp_connection_close(c, now, (5).(uint64))
                             return false
                         }
-                        bytes = ((written).* + overhead)
                         dscp = ((c).primary).last_class
                     } else {
                         stp_fill((*(((c).transmit_payload)[0])).([*]uint8), ((bytes - overhead) * sizeof(uint8).(uint64)), 255)
