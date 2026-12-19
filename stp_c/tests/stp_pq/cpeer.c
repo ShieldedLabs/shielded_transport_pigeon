@@ -265,8 +265,9 @@ int main(int argc, char **argv)
     memcpy(ep.key, peer.pub.id, 32);
     cx_ns t0 = cx_now();
     if ((ik ? cx_stp_connect(s, &ep, seed, &link_id) : cx_stp_connect_pq(s, &ep, seed, &link_id)) != CX_OK) return 1;
-    /* the KeyFetchRequest is sent once (PROTOCOL.md KeyFetch); under loss
-     * the application retries */
+    /* the KeyFetchRequest is resent every 200 ms until a response fragment
+     * arrives (PROTOCOL.md KeyFetch); if the fetch still fails, the
+     * application retries */
     for (;;) {
         while (!connected && !failed && cx_now() < t0 + CX_SEC(40)) step(CX_MS(100));
         if (connected || !failed || fetch_failed == 0 || fetch_failed > 3) break;

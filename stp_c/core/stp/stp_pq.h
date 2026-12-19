@@ -32,6 +32,7 @@
 #define STP_PQ_MAX_LATE      CX_MS(10)
 #define STP_PQ_CH_RETRY      CX_SEC(1)   /* after copy 3's scheduled end */
 #define STP_PQ_KF_FAIL       CX_SEC(1)   /* after the response's copy 3 end */
+#define STP_PQ_KF_RESEND     CX_MS(200)  /* KeyFetchRequest again while no fragment came */
 #define STP_PQ_REASM_LIFE    CX_SEC(5)
 #define STP_PQ_REASM_BYTES   (64u << 20)
 #define STP_PQ_ENTRY_OVERHEAD 256u
