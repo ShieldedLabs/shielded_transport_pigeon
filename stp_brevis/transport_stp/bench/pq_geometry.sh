@@ -6,8 +6,9 @@
 # after the 1204/1452 startup trials it is S 1408 (K 1421, ~1700 datagrams).
 #   delay     20 ms each way (40 ms RTT): the message waits for the trials; fewer than 2200
 #             client->server datagrams, over 90% of them >= 1204 bytes
-#   lost      no delay, the first 1204-byte client datagram (the first trial) dropped: the hold
-#             ends when the trial is given up; the 2 MB echo completes within 10 s
+#   lost      no delay, the first 1204-byte client datagram (the first trial) dropped: the trial
+#             is resent once at once (startup Retry) and the hold lasts through the resend; the
+#             2 MB echo completes within 10 s
 #   pq_geometry.sh BREVIS_PQ_RUST_INTEROP [SCENARIOS]
 # Ports 52600-52619 on ::1 (PQ_GEOMETRY_PORT=BASE moves them). Exit status 0 when all passed.
 # Build (from stp_brevis/; build.sh always passes --ai):
