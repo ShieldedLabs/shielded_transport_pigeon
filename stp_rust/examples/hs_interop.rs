@@ -135,6 +135,7 @@ fn main() {
             }
             let deadline = start + Duration::from_secs(30);
             let mut connect_ms = vec![None; clients];
+            let mut retries = vec![0u32; clients];
             while connect_ms.iter().any(Option::is_none) {
                 assert!(Instant::now() < deadline, "connect timed out");
                 for (i, ep) in eps.iter_mut().enumerate() {
@@ -144,7 +145,13 @@ fn main() {
                                 connect_ms[i] = Some(start.elapsed().as_secs_f64() * 1e3);
                                 println!("magic2 {magic2:#018x}");
                             }
-                            Event::ConnectFailed { reason, .. } => panic!("connect failed: {reason:?}"),
+                            // A lost KeyFetch is the application's to retry (as the Brevis client does).
+                            Event::ConnectFailed { reason, .. } => {
+                                retries[i] += 1;
+                                assert!(retries[i] <= 5, "connect failed: {reason:?}");
+                                println!("connect failed: {reason:?}, retry {}", retries[i]);
+                                assert!(ep.try_connect(&keys[i], target.clone()));
+                            }
                             _ => {}
                         }
                     }
