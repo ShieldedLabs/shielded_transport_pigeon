@@ -9,7 +9,9 @@
 # RUN_SECS (client run limit, 90; server and relay live 10-30 s longer),
 # ECHO_SECS (per-message echo limit, 20), RESEND_SECS (C client: resend after this long without an echo, 2), SIZE (message bytes, 0 = 1 + (i*7919)%60000), LOSSES (default "0 $LOSS"),
 # NO_MIG=1 skips the self-migration runs, MAXLEN (relay drops datagrams
-# longer than this: a path MTU pinning the TU; uses the relay at loss 0 too).
+# longer than this: a path MTU pinning the TU; uses the relay at loss 0 too),
+# DELAY_MS (relay holds every datagram this long each way; uses the relay at
+# loss 0 too), STP_IK=1 (both peers use Noise IK instead of pqIK3).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -33,6 +35,7 @@ SIZE=${SIZE:-0}
 if [ "$SIZE" -gt 524288 ]; then export PQ_PEER_MAX=${PQ_PEER_MAX:-$((SIZE * 2))}; fi
 LOSSES=${LOSSES:-"0 $LOSS"}
 MAXLEN=${MAXLEN:-}
+DELAY_MS=${DELAY_MS:-}
 seed() { head -c 128 /dev/urandom | od -An -tx1 -v | tr -d ' \n'; }
 # a 2 GiB memory cap where a user systemd is reachable, else none
 SCOPE=
@@ -60,9 +63,9 @@ for p in ($PORT, $PORT + 1):
 	fi
 	spid=$!
 	rpid=
-	if [ "$loss" != 0 ] || [ -n "$MAXLEN" ]; then
+	if [ "$loss" != 0 ] || [ -n "$MAXLEN" ] || [ -n "$DELAY_MS" ]; then
 		cp_=$((sp + 1))
-		timeout $((RUN_SECS + 30)) python3 "$here/loss_relay.py" $cp_ $sp "$loss" $((RUN_SECS + 10)) $MAXLEN > "$out/relay" 2>&1 &
+		timeout $((RUN_SECS + 30)) python3 "$here/loss_relay.py" $cp_ $sp "$loss" $((RUN_SECS + 10)) ${MAXLEN:-0} ${DELAY_MS:-0} > "$out/relay" 2>&1 &
 		rpid=$!
 	fi
 	sleep 1
