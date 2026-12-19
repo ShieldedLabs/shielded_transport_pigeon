@@ -1,0 +1,16 @@
+// Aligned atomic words shared by protocol accounting and platform adapters.
+// Sequentially consistent (the intrinsics lower to lock-prefixed / acquire-release
+// forms). No OS dependency and no unsynchronized fallback on unsupported targets.
+#local #import "intrinsics"
+
+func stp_atomic_load(p *uint64) uint64 { return intrinsics.AtomicLoad64(p) }
+func stp_atomic_store(p *uint64, value uint64) void { intrinsics.AtomicStore64(p, value) }
+func stp_atomic_swap(p *uint64, value uint64) uint64 { return intrinsics.AtomicSwap64(p, value) }
+// Returns the previous value, like the Brevis helper.
+func stp_atomic_add(p *uint64, value uint64) uint64 { return intrinsics.AtomicAdd64(p, value) }
+func stp_atomic_add32(p *uint32, value uint32) uint32 { return intrinsics.AtomicAdd32(p, value) }
+func stp_atomic_load32(p *uint32) uint32 { return intrinsics.AtomicLoad32(p) }
+
+#local var fence_word uint64
+// Full barrier: a sequentially consistent read-modify-write on a private word.
+func stp_atomic_fence() void { intrinsics.AtomicAdd64(*fence_word, 0) }

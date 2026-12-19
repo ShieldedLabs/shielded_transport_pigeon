@@ -1,0 +1,82 @@
+// Exact shipped P4 target admission/exposure/tail adapter. Research-only policy
+// switches stay outside this adapter; raw queue plans remain available for them.
+#invocā "queue.lbc"
+#invocā "../statistics.lbc"
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#invocā "framing.lbc"
+#invocā "../wire.lbc"
+#invocā "repair.lbc"
+#invocā "../fec/target.lbc"
+#invocā "../fec/math.lbc"
+#vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
+#vulgā Stp_Target_Tail_Plan;
+#vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config;
+#vulgā Stp_Target_Risk_State; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan;
+#vulgā plexus Stp_Send_Exposure { n64 rate_upps; n64 rtt_ns; n64 have_rtt; n64 queues; n64 unresolved; n64 tu_unresolved; n64 geometry_guard; }
+#vulgā plexus Stp_Send_Planner {
+   n64 have_root; n64 root; n64 ordinal; n64 draw; n64 source_symbols; n64 tail_applied;
+   Stp_Target_Risk_Admission admission;
+}
+#vulgā prōcēdūra stp_send_planner_init(@Stp_Send_Planner p;)
+{ p.have_root% = 0; p.root% = 0; p.ordinal% = 0; p.draw% = 0; p.source_symbols% = 0; p.tail_applied% = 0; }
+#vulgā prōcēdūra stp_send_exposure_cap(@Stp_Send_Exposure e; n64 width; @Stp_Target_Config cfg; @Stp_Target_Risk_Admission a; n64 total; -> n64;)
+{
+   sī width == 0 { width = 1; }
+   n64 k0 = stp_math_max(stp_math_div_ceil(2 * (cfg.min_block% + 1), width,), 2,);
+   n64 kmax = stp_math_max(cfg.min_block% * 256 / width, k0,); n64 queues = stp_math_max(e.queues%, 1,);
+   n64 budget = stp_math_div_ceil(e.unresolved%, queues,);
+   sī e.have_rtt% { budget = stp_math_mul_div(e.rate_upps%, e.rtt_ns%, 1000000000000000 * queues, 1,); }
+   n64 status; n64 upper;
+   (status, upper,) = stp_target_adaptive_unit_packet_upper(cfg, k0, cfg.profile%, a, total,);
+   sī status { #refer k0 * width; } budget = stp_math_max(budget, upper,);
+   n64 lo = k0; n64 hi = kmax;
+   dum lo < hi {
+      n64 mid = lo + (hi - lo + 1) / 2;
+      (status, upper,) = stp_target_adaptive_unit_packet_upper(cfg, mid, cfg.profile%, a, total,);
+      sī status == 0 && upper <= budget { lo = mid; } nisī { hi = mid - 1; }
+   } #refer lo * width;
+}
+// 0 admission succeeded/already active/plain, 1 no source or caller pool pressure,
+// 2 payload geometry invalid; 10+target status for an explicit policy error.
+#vulgā prōcēdūra stp_send_admit_target(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Target_Config cfg; @Stp_Target_Risk_State risk; @Stp_Send_Exposure exposure; n64 payload; @Stp_Target_Plan plan; -> n64;)
+{
+   sī payload < STP_MIN_DATA_BYTES || payload > 65535 { #refer 2; }
+   sī stp_send_start(q,) == 0 { #refer 1; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
+   sī q.unit% < q.unit_count% || (s.segmented% == 0 && (q.fec% == 0 || s.len% <= payload - 3)) { #refer 0; }
+   sī p.have_root% == 0 || p.root% != s.root% {
+      sī p.ordinal% == 0xffff_ffff_ffff_ffff { #refer 1; }
+      p.ordinal% += 1; p.have_root% = 1; p.root% = s.root%; p.draw% = stp_target_draw(p.ordinal%,);
+      p.source_symbols% = 0; p.tail_applied% = 0; stp_target_risk_admission(risk, cfg, q.now%, p.admission,);
+   }
+   n64 width = stp_math_max(payload - 37, cfg.min_block%,); n64 cap = 2097152;
+   sī exposure.tu_unresolved% {
+      cap = stp_send_exposure_cap(exposure, width, cfg, p.admission, s.len%,);
+   }
+   sī exposure.geometry_guard% { cap = stp_math_min(cap, 8 * width,); }
+   q.unit_cap% = cap; n64 len = stp_send_unit_len(s.len% - s.offset%, cap, cfg.min_block% + 1,);
+   width = stp_math_min(payload - 21, 16383,);
+   sī s.segmented% || s.len% > cap { width = stp_math_min(payload - 37, stp_math_max(len - 1, cfg.min_block%,),); }
+   n64 k = stp_math_div_ceil(len, width,);
+   n64 status = stp_target_plan_at_unit_admission(cfg, k, cfg.selector%, cfg.profile%, p.draw%, p.admission, s.offset%, len, s.len%, plan,);
+   sī status { #refer 10 + status; }
+   sī stp_send_plan(q, payload, k + plan.proactive%, 4,) == 0 { #refer 1; }
+   p.source_symbols% += k; #refer 0;
+}
+// Call before every coded peek. A final root tail is applied ONCE, just after the
+// last source (or just before a last source when N==K), matching target_tail_complete.
+#vulgā prōcēdūra stp_send_target_refresh(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Target_Config cfg; @Stp_Target_Risk_State risk; @Stp_Target_Tail_Plan tail; -> n64;)
+{
+   sī q.unit% >= q.unit_count% { #refer 0; }
+   @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, q.unit%,);
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,);
+   n64 demand = u.k% + u.base% + u.lost% + u.tail%; sī demand > 0xffff_ffff { #refer 1; }
+   sī demand > u.n% { u.n% = demand; stp_send_budget_refresh(q, u,); }
+   sī p.tail_applied% || u.offset% + u.len% != s.len% || (u.sent% < u.k% && (u.sent% + 1 != u.k% || u.n% != u.k%)) { #refer 0; }
+   // An unsent source (N==K before the last source) is not planned repair.
+   n64 pending_repair = u.n% - stp_math_max(u.sent%, u.k%,);
+   n64 status = stp_target_tail_plan(cfg, risk, q.now%, p.source_symbols%, pending_repair, cfg.selector%, p.draw%, p.admission.p_base%, tail,);
+   sī status { #refer 10 + status; }
+   demand = u.n% + tail.added%; sī demand > 0xffff_ffff { #refer 1; }
+   p.tail_applied% = 1; u.tail% += tail.added%; u.n% = demand; stp_send_budget_refresh(q, u,); #refer 0;
+}

@@ -1,0 +1,445 @@
+// Ported from linux/loop.lbc; Shielded Labs STP wire6 (MIT). Linux only (kernel clock/sockets); no portable-backend claim.
+#if #config.target_os == .linux {
+using #import _ "endpoint"
+using #import _ "../endpoint_statistics"
+using #import _ "../endpoint_owner"
+using #import _ "../endpoint_input"
+using #import _ "../send/queue"
+using #import _ "../endpoint"
+using #import _ "../connection"
+using #import _ "../receive/receiver"
+using #import _ "../wire"
+using #import _ "../pump/ring"
+using #import _ "../pump/port"
+using #import _ "../pump/deadline"
+using #import _ "../pump/deadline_linux"
+using #import _ "../platform/udp"
+using #import _ "../platform/udp_socket"
+using #import _ "../platform/udp_packet"
+using #import _ "../platform/atomic"
+using #import _ "../platform/wait"
+using #import _ "../platform/linux"
+type Stp_Linux_Endpoint struct {
+    endpoint *Stp_Endpoint
+    socket sint64
+    known_good_ip [16]uint8
+    has_known_good uint64
+    should_sleep uint64
+    destroy_source func(p0 uint64, p1 [*]uint8, p2 uint64) void
+    receive Stp_Udp_Packet
+    receive_data [9216]uint8
+    pending_receive uint64
+    peer_remaining uint64
+    receiving uint64
+    receive_round uint64
+    active_retry_until uint64
+    wakeup_ns uint64
+    calls uint64
+    receives uint64
+    sends uint64
+    waits uint64
+    local_retries uint64
+    fatal_error sint64
+    closed uint64
+    thread_stats Stp_Network_Thread_Stats
+    last_loop_start_ns uint64
+    cpu_read_ns uint64
+    network_cpu_user_us uint64
+    network_cpu_sys_us uint64
+    kernel_drops_read_ns uint64
+}
+
+func stp_linux_endpoint_init(loop *Stp_Linux_Endpoint, endpoint *Stp_Endpoint, fd sint64, destroy_source func(p0 uint64, p1 [*]uint8, p2 uint64) void) bool {
+    if ((fd < 0) || (stp_endpoint_owner_start(endpoint, stp_linux_now, destroy_source) == false)) {
+        return false
+    }
+    stp_zero[Stp_Linux_Endpoint](loop)
+    (loop).endpoint = endpoint
+    (loop).socket = fd
+    (loop).destroy_source = destroy_source
+    ((loop).receive).data = loop.receive_data.data
+    ((loop).receive).capacity = (9216).(uint64)
+    (loop).receiving = (1).(uint64)
+    (loop).should_sleep = (1).(uint64)
+    (loop).wakeup_ns = stp_linux_now()
+    return true
+}
+
+func stp_linux_endpoint_init_socket(loop *Stp_Linux_Endpoint, endpoint *Stp_Endpoint, socket *Stp_Udp_Socket, destroy_source func(p0 uint64, p1 [*]uint8, p2 uint64) void) bool {
+    if (stp_linux_endpoint_init(loop, endpoint, (socket).fd, destroy_source) == false) {
+        return false
+    }
+    (loop).has_known_good = ((socket).has_known_good).(uint64)
+    stp_copy((*((loop).known_good_ip)).([*]uint8), (socket).known_good_ip.data, (16).(uint64))
+    (socket).fd = (-(1)).(sint64)
+    (socket).has_known_good = false
+    return true
+}
+
+func stp_linux_endpoint_close(loop *Stp_Linux_Endpoint) void {
+    if ((loop).closed == 1) {
+        return
+    }
+    (loop).closed = (2).(uint64)
+    var e *Stp_Endpoint = ((loop).endpoint).(*Stp_Endpoint)
+    if (stp_endpoint_owner_stop(e) == false) {
+        return
+    }
+    (loop).closed = (1).(uint64)
+    stp_endpoint_owner_drain(e, stp_linux_now, (loop).destroy_source)
+    if ((loop).socket >= 0) {
+        stp_linux_close((loop).socket)
+        (loop).socket = -1
+    }
+    (loop).wakeup_ns = (0xffff_ffff_ffff_ffff).(uint64)
+    stp_port_exit((e).port)
+}
+
+func stp_linux_endpoint_next_wakeup(loop *Stp_Linux_Endpoint) uint64 {
+    return (loop).wakeup_ns
+}
+
+#local func linux_peer_service(loop *Stp_Linux_Endpoint, slot uint64, now uint64, deadline *Stp_Deadline) uint64 {
+    var e *Stp_Endpoint = ((loop).endpoint).(*Stp_Endpoint)
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    if ((p).active == 0) {
+        return (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    (c).last_idle_resume_ns = (e).last_idle_resume_ns
+    stp_connection_application_full(c, (stp_ring_has_space(((e).port).events) == false))
+    stp_endpoint_out_total_update(e, now)
+    var wake uint64 = stp_connection_step(c, now)
+    stp_endpoint_peer_event(e, slot)
+    var maintenance uint64 = stp_connection_maintenance_deadline(c, now)
+    if (maintenance < wake) {
+        wake = maintenance
+    }
+    if (((p).active == 0) || ((p).active == 2)) {
+        return wake
+    }
+    var _local_1 [1]Stp_Connection_Tx
+    var tx *Stp_Connection_Tx = ((_local_1).data).(*Stp_Connection_Tx)
+    for var burst uint64 = (0).(uint64); ((burst < 64) && stp_connection_tx(c, now, tx)) {
+        var _local_2 [1]Stp_Udp_Packet
+        var packet *Stp_Udp_Packet = ((_local_2).data).(*Stp_Udp_Packet)
+        stp_zero[Stp_Udp_Packet](packet)
+        (packet).data = (tx).data
+        (packet).capacity = (tx).len
+        (packet).length = (tx).len
+        (packet).port = ((p).key).port
+        (packet).scope = (p).scope
+        (packet).dscp = (tx).dscp
+        (packet).ecn_signal = (tx).ecn
+        if (((tx).kind == 2) && (stp_ring_has_space(((e).port).events) == false)) {
+            (packet).ecn_signal = true
+        }
+        stp_copy((packet).ip.data, ((p).key).ip.data, (16).(uint64))
+        (packet).source_override = ((loop).has_known_good != 0)
+        if ((loop).has_known_good != 0) {
+            stp_copy((packet).local_ip.data, (*((loop).known_good_ip)).([*]uint8), (16).(uint64))
+        }
+        if ((tx).kind == 3) {
+            (loop).should_sleep = (0).(uint64)
+        }
+        var status sint64 = stp_udp_send(((loop).socket).(sint64), packet)
+        (loop).sends += (1).(uint64)
+        if ((status == 1) && ((packet).error != 0)) {
+            stp_connection_tx_drop(c, (packet).error)
+        }
+        stp_connection_tx_commit(c, (packet).timestamp_ns, status)
+        burst += (1).(uint64)
+        if (status == 0) {
+            (loop).local_retries += (1).(uint64)
+            (loop).active_retry_until = ((packet).timestamp_ns + (500000).(uint64))
+            return (loop).active_retry_until
+        }
+        if (status < 0) {
+            (loop).fatal_error = status
+            return (0xffff_ffff_ffff_ffff).(uint64)
+        }
+        stp_deadline_progressed(deadline)
+        if stp_deadline_sampled(deadline, (packet).timestamp_ns) {
+            return (packet).timestamp_ns
+        }
+        if ((tx).kind == 1) {
+            return stp_association_hello_due_ns(*((c).association))
+        }
+    }
+    maintenance = stp_connection_maintenance_deadline(c, now)
+    if (maintenance < wake) {
+        wake = maintenance
+    }
+    return wake
+}
+
+func stp_linux_endpoint_sample_stats(loop *Stp_Linux_Endpoint, now uint64) void {
+    if ((now >= (loop).cpu_read_ns) && ((now - (loop).cpu_read_ns) >= 100000000)) {
+        (loop).cpu_read_ns = now
+        stp_linux_thread_cpu_us(*((loop).network_cpu_user_us), *((loop).network_cpu_sys_us))
+    }
+    if ((now >= (loop).kernel_drops_read_ns) && ((now - (loop).kernel_drops_read_ns) >= 100000000)) {
+        (loop).kernel_drops_read_ns = now
+        ((loop).thread_stats).have_kernel_rx_drops = stp_udp_kernel_rx_drops(loop.socket, *loop.thread_stats.kernel_rx_drops)
+    }
+}
+
+func stp_linux_endpoint_protocol_stats(loop *Stp_Linux_Endpoint) bool {
+    var e *Stp_Endpoint = ((loop).endpoint).(*Stp_Endpoint)
+    if ((((e).protocol_count == 0) || (stp_atomic_load(*(((e).port).stats_requested)) == 0)) || (stp_atomic_load(*(((e).port).stats_result)) != 0)) {
+        return false
+    }
+    var pool []Stp_Endpoint_Protocol_Snapshot = (((e).protocol_storage).(*Stp_Endpoint_Protocol_Snapshot)).([*]Stp_Endpoint_Protocol_Snapshot)[0:(e).protocol_count]
+    var slot uint64 = (0).(uint64)
+    for ((slot < ((pool).count).(uint64)) && (stp_atomic_load(*(((pool)[slot]).busy)) != 0)) {
+        slot += (1).(uint64)
+    }
+    if ((slot == ((pool).count).(uint64)) || (stp_port_begin_stats((e).port) == false)) {
+        return false
+    }
+    var started uint64 = stp_linux_now()
+    stp_linux_endpoint_sample_stats(loop, started)
+    var snapshot *Stp_Endpoint_Protocol_Snapshot = *((pool)[slot])
+    (snapshot).generation += (1).(uint64)
+    stp_atomic_store(*((snapshot).busy), (1).(uint64))
+    (snapshot).connection_stats_count = (0).(uint64)
+    (snapshot).unreliable_send_free_bytes_count = (0).(uint64)
+    (snapshot).current_connections_count = (0).(uint64)
+    (snapshot).received_unreliable_messages_count = (0).(uint64)
+    (snapshot).send_unreliable_rejected_count = (0).(uint64)
+    (snapshot).send_unreliable_oversized_count = (0).(uint64)
+    (snapshot).send_unreliable_invalid_queue_count = (0).(uint64)
+    for var pi uint64 = (0).(uint64); (pi < (((e).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[pi])
+        if ((p).active == 1) {
+            var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+            if (((c).association).state != 4) {
+                for var qi uint64 = (0).(uint64); (qi < ((c).send).count) {
+                    var free *Stp_Endpoint_Queue_Free = *(((snapshot).unreliable_send_free_bytes)[(snapshot).unreliable_send_free_bytes_count])
+                    (free).peer = (p).key
+                    (free).queue = qi
+                    (free).bytes = stp_send_free_bytes(stp_connection_queue(c, qi))
+                    (snapshot).unreliable_send_free_bytes_count += (1).(uint64)
+                    qi += (1).(uint64)
+                }
+                if (((c).association).state == 3) {
+                    var row *Stp_Endpoint_Protocol_Peer = *(((snapshot).connection_stats)[(snapshot).connection_stats_count])
+                    (row).peer = (p).key
+                    stp_connection_stats(c, *((row).stats))
+                    ((row).stats).network_cpu_user_us = (loop).network_cpu_user_us
+                    ((row).stats).network_cpu_sys_us = (loop).network_cpu_sys_us
+                    (snapshot).connection_stats_count += (1).(uint64)
+                }
+            }
+        }
+        pi += (1).(uint64)
+    }
+    (snapshot).thread_stats = (loop).thread_stats
+    (snapshot).exchange_processing_ns = (stp_linux_now() - started)
+    stp_atomic_add(*((e).protocol_leases), (1).(uint64))
+    if (stp_port_publish_stats((e).port, (snapshot).([*]uint8)) == false) {
+        stp_atomic_store(*((snapshot).busy), (0).(uint64))
+        stp_atomic_add(*((e).protocol_leases), (0xffff_ffff_ffff_ffff).(uint64))
+        stp_atomic_store(*(((e).port).stats_active), (0).(uint64))
+        stp_atomic_store(*(((e).port).stats_requested), (1).(uint64))
+        return false
+    }
+    return true
+}
+
+#local func linux_endpoint_commands(loop *Stp_Linux_Endpoint, deadline *Stp_Deadline) uint64 {
+    var admitted uint64 = stp_endpoint_commands((loop).endpoint, deadline)
+    if (((deadline).command_owed) || (stp_deadline_expired(deadline) == false)) {
+        if (stp_linux_endpoint_protocol_stats(loop)) {
+            admitted += (1).(uint64)
+            stp_deadline_admitted(deadline)
+            stp_deadline_sampled(deadline, stp_linux_now())
+        }
+    }
+    return admitted
+}
+
+using #import _ "../endpoint_input"
+#local func linux_receive_complete(loop *Stp_Linux_Endpoint) bool {
+    return stp_endpoint_owner_receive_complete(((loop).endpoint).(*Stp_Endpoint), (*((loop).receive)).(*Stp_Udp_Packet))
+}
+
+func stp_linux_endpoint_run_until(loop *Stp_Linux_Endpoint, until uint64) void {
+    if ((loop).closed != 0) {
+        stp_linux_endpoint_close(loop)
+        return
+    }
+    var now uint64 = stp_linux_now()
+    if (now >= until) {
+        return
+    }
+    var e *Stp_Endpoint = ((loop).endpoint).(*Stp_Endpoint)
+    var _local_3 [1]Stp_Deadline
+    var d *Stp_Deadline = ((_local_3).data).(*Stp_Deadline)
+    stp_deadline_begin(d, until, now)
+    (loop).calls += (1).(uint64)
+    for (stp_deadline_expired(d) == false) {
+        if (stp_atomic_load(*(((e).port).stop)) != 0) {
+            (e).stopped = (1).(uint64)
+            (loop).wakeup_ns = (0xffff_ffff_ffff_ffff).(uint64)
+            return
+        }
+        now = stp_linux_now()
+        stp_deadline_sampled(d, now)
+        if stp_deadline_expired(d) {
+            return
+        }
+        stp_endpoint_thread_iteration((*((loop).thread_stats)).(*Stp_Network_Thread_Stats), *((loop).last_loop_start_ns), now)
+        if ((loop).active_retry_until > now) {
+            var wait uint64 = (loop).active_retry_until
+            if (until < wait) {
+                wait = until
+            }
+            stp_linux_sleep_for((wait - now))
+            (loop).waits += (1).(uint64)
+            now = stp_linux_now()
+            stp_deadline_sampled(d, now)
+            if (now >= until) {
+                if ((d).command_owed) {
+                    linux_endpoint_commands(loop, d)
+                }
+                (loop).wakeup_ns = (loop).active_retry_until
+                return
+            }
+        }
+        var admitted uint64 = linux_endpoint_commands(loop, d)
+        if stp_deadline_expired(d) {
+            (loop).wakeup_ns = stp_linux_now()
+            return
+        }
+        if ((loop).receiving != 0) {
+            for ((loop).receive_round < 64) {
+                var got sint64 = (0).(sint64)
+                if ((loop).pending_receive == 0) {
+                    got = stp_udp_recv(((loop).socket).(sint64), (*((loop).receive)).(*Stp_Udp_Packet))
+                    if (got < 0) {
+                        if (((got != -(11)) && (got != -(4))) && (got != -(90))) {
+                            (loop).fatal_error = got
+                            stp_linux_endpoint_close(loop)
+                            return
+                        }
+                        if (got == -(90)) {
+                            (loop).receive_round += (1).(uint64)
+                        } else {
+                            (loop).receive_round = (64).(uint64)
+                        }
+                    } else {
+                        (loop).pending_receive = (1).(uint64)
+                        (loop).receives += (1).(uint64)
+                    }
+                    if stp_deadline_sampled(d, ((loop).receive).timestamp_ns) {
+                        (loop).wakeup_ns = stp_linux_now()
+                        return
+                    }
+                }
+                if ((loop).pending_receive == 1) {
+                    if (!linux_receive_complete(loop)) {
+                        (loop).receive_round = (64).(uint64)
+                        break
+                    }
+                    if (((loop).receive).length >= 6) {
+                        (loop).should_sleep = (0).(uint64)
+                    }
+                    stp_endpoint_input(e, *((loop).receive))
+                    (loop).pending_receive = (2).(uint64)
+                    stp_deadline_progressed(d)
+                }
+                if ((loop).pending_receive == 2) {
+                    if (!linux_receive_complete(loop)) {
+                        (loop).receive_round = (64).(uint64)
+                        break
+                    }
+                    (loop).pending_receive = (0).(uint64)
+                    (loop).receive_round += (1).(uint64)
+                }
+                if (stp_deadline_checkpoint(d)) {
+                    (loop).wakeup_ns = stp_linux_now()
+                    return
+                }
+            }
+            (loop).receiving = (0).(uint64)
+            (loop).peer_remaining = (((e).peers).count).(uint64)
+            (e).next_wakeup = (0xffff_ffff_ffff_ffff).(uint64)
+        }
+        for ((loop).peer_remaining != 0) {
+            if (stp_deadline_checkpoint(d)) {
+                (loop).wakeup_ns = stp_linux_now()
+                return
+            }
+            var slot uint64 = (e).send_cursor
+            (e).send_cursor = ((slot + (1).(uint64)) % (((e).peers).count).(uint64))
+            (loop).peer_remaining -= (1).(uint64)
+            var wake uint64 = linux_peer_service(loop, slot, stp_linux_now(), d)
+            if ((loop).fatal_error != 0) {
+                stp_linux_endpoint_close(loop)
+                return
+            }
+            if (wake < (e).next_wakeup) {
+                (e).next_wakeup = wake
+            }
+            stp_deadline_progressed(d)
+        }
+        (loop).receiving = (1).(uint64)
+        (loop).receive_round = (0).(uint64)
+        stp_endpoint_flush(e)
+        stp_endpoint_ready_update(e)
+        now = stp_linux_now()
+        stp_deadline_sampled(d, now)
+        var wake uint64 = (e).next_wakeup
+        if (wake <= now) {
+            wake = (now + (500000).(uint64))
+        }
+        if ((loop).should_sleep != 0) {
+            var retry bool = false
+            for var slot uint64 = (0).(uint64); (slot < (((e).peers).count).(uint64)) {
+                var peer *Stp_Endpoint_Peer = *(((e).peers)[slot])
+                if (((peer).active != 0) && stp_connection_needs_active_retry(((peer).connection).(*Stp_Connection))) {
+                    retry = true
+                }
+                slot += (1).(uint64)
+            }
+            if retry {
+                (loop).active_retry_until = (now + (500000).(uint64))
+                wake = (loop).active_retry_until
+            }
+        }
+        (loop).wakeup_ns = wake
+        if stp_deadline_expired(d) {
+            (loop).should_sleep = (1).(uint64)
+            return
+        }
+        if ((((loop).should_sleep != 0) && ((loop).active_retry_until <= now)) && ((admitted == 0) || (((stp_ring_has_value(((e).port).control) == false) && (stp_ring_has_value(((e).port).send) == false)) && (stp_atomic_load(*(((e).port).send_pending)) == 0)))) {
+            var protocol_due uint64 = wake
+            if (until < wake) {
+                wake = until
+            }
+            var wait_socket sint64 = ((loop).socket).(sint64)
+            if ((loop).pending_receive != 0) {
+                wait_socket = (-(1)).(sint64)
+            }
+            if (wake > now) {
+                var waited sint64 = stp_network_wake_wait(*(((e).port).wake), wait_socket, (wake - now))
+                (loop).waits += (1).(uint64)
+                if (waited >= 0) {
+                    stp_endpoint_owner_waited(e, now, protocol_due, stp_linux_now())
+                }
+            }
+        }
+        (loop).should_sleep = (1).(uint64)
+    }
+}
+
+func stp_linux_endpoint_run_for(loop *Stp_Linux_Endpoint, duration uint64) void {
+    var now uint64 = stp_linux_now()
+    var until uint64 = (now + duration)
+    if (until < now) {
+        until = (0xffff_ffff_ffff_ffff).(uint64)
+    }
+    stp_linux_endpoint_run_until(loop, until)
+}
+}

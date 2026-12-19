@@ -1,0 +1,1538 @@
+// Ported from endpoint_owner.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "endpoint"
+using #import _ "connection"
+using #import _ "connection_cc"
+using #import _ "cc_rate_cap"
+using #import _ "fec/congestion"
+using #import _ "fec/math"
+using #import _ "association"
+using #import _ "wire"
+using #import _ "crypto/wipe"
+using #import _ "memory"
+using #import _ "receive/receiver"
+using #import _ "pump/ring"
+using #import _ "pump/port"
+using #import _ "pump/deadline"
+using #import _ "send/queue"
+using #import _ "platform/atomic"
+using #import _ "crypto/blake3"
+using #import _ "platform/udp_packet"
+using #import _ "pq_server"
+using #import _ "pq_cache"
+using #import _ "pq_assoc"
+using #import _ "pq3"
+func stp_endpoint_owner_waited(e *Stp_Endpoint, start uint64, due uint64, resumed uint64) void {
+    return
+}
+
+func stp_endpoint_owner_set_entropy(e *Stp_Endpoint, entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    if ((stp_atomic_load(*((e).running)) != 0) || ((e).stopped != 0)) {
+        return false
+    }
+    (e).entropy = entropy
+    return true
+}
+
+func stp_endpoint_owner_entropy(e *Stp_Endpoint, data [*]uint8, len uint64, default_entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    var okay bool = false
+    if ((e).entropy != null) {
+        okay = (e).entropy(data, len)
+    } else {
+        okay = default_entropy(data, len)
+    }
+    if (okay == false) {
+        stp_crypto_wipe(data, len)
+        (e).entropy_failures += (1).(uint64)
+    }
+    return okay
+}
+
+#local func endpoint_submit(c *Stp_Connection, send *Stp_Endpoint_Send) bool {
+    var queue *Stp_Send_Queue = stp_connection_queue(c, (send).queue)
+    if (queue == null) {
+        return false
+    }
+    // Rust QueuedLedger::admit: the core queue adopts the lane charge.
+    if ((send).account != null) {
+        (queue).queued_account = (send).account
+        (queue).received_cell = (send).received_cell
+        (queue).confirmed_cell = (send).confirmed_cell
+    }
+    return stp_connection_submit_queue(c, (send).queue, (send).data, (send).len, (send).dscp, (send).token)
+}
+
+#local func stp_endpoint_owner_connection(peer *Stp_Endpoint_Peer) *Stp_Connection {
+    return ((peer).connection).(*Stp_Connection)
+}
+
+#local func endpoint_event(e *Stp_Endpoint, kind uint64, reason uint64, address *Stp_Endpoint_Address, token uint64) bool {
+    var _local_1 [1]Stp_Endpoint_Event
+    var event *Stp_Endpoint_Event = ((_local_1).data).(*Stp_Endpoint_Event)
+    stp_zero[Stp_Endpoint_Event](event)
+    (event).kind = kind
+    (event).reason = reason
+    stp_copy((*((event).address)).([*]uint8), (address).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+    stp_endpoint_key(*((event).peer), address)
+    (event).token = token
+    var found uint64 = stp_endpoint_find(e, *((event).peer))
+    if (found != 0) {
+        (event).magic2 = (((e).peers)[(found - (1).(uint64))]).magic2
+        // Disconnected names the association that ended (its hash is kept until replaced).
+        if kind == 3 { stp_copy((event).handshake_hash.data, (((e).peers)[(found - (1).(uint64))]).handshake_hash.data, 64) }
+    }
+    return stp_endpoint_pending(e, event)
+}
+
+// Owner-only synchronous RX receive maximum for the live association named by
+// key + its Connected handshake_hash (hash64). Returns
+// STP_RECEIVE_MAXIMUM_APPLIED (0) only after the live receiver changed; any
+// nonzero reason changed nothing. Policy lives only in the live receiver: the
+// immutable connection config is never rewritten, so restart/replacement cores
+// start from the configured initial maximum under a new association id.
+func stp_endpoint_owner_receive_maximum_reason(e *Stp_Endpoint, key *Stp_Endpoint_Key, hash64 [*]uint8, bytes uint64) uint64 {
+    // Close request (running0 + port.stop) or exit already ends the policy API.
+    if (((((e).stopped != 0) || (stp_atomic_load(*((e).running)) == 0)) || (stp_atomic_load(*(((e).port).stop)) != 0)) || stp_port_finished((e).port)) {
+        return STP_RECEIVE_MAXIMUM_STOPPED
+    }
+    var found uint64 = stp_endpoint_find(e, key)
+    if (found == 0) {
+        return STP_RECEIVE_MAXIMUM_UNKNOWN_PEER
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if ((((((p).active != 1) || ((p).registered == 0)) || ((p).connecting != 0)) || ((p).restart != 0)) || ((p).association == 0)) || (c == null) {
+        return STP_RECEIVE_MAXIMUM_UNKNOWN_PEER
+    }
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return STP_RECEIVE_MAXIMUM_UNKNOWN_PEER
+    }
+    if !stp_endpoint_association_is(p, hash64) {
+        return STP_RECEIVE_MAXIMUM_STALE
+    }
+    if (stp_receiver_set_receive_maximum(*((c).rx), bytes) == false) {
+        return STP_RECEIVE_MAXIMUM_INVALID
+    }
+    return STP_RECEIVE_MAXIMUM_APPLIED
+}
+
+func stp_endpoint_owner_receive_maximum(e *Stp_Endpoint, key *Stp_Endpoint_Key, hash64 [*]uint8, bytes uint64) bool {
+    return (stp_endpoint_owner_receive_maximum_reason(e, key, hash64, bytes) == STP_RECEIVE_MAXIMUM_APPLIED)
+}
+
+// Disconnect kind2 names one association: a nonzero hash applies only to the
+// key's current association with exactly that handshake; a zero hash only to
+// an attempt that has not published Connected (connecting, restarting, retired
+// awaiting restart). Never to a later association the app has not yet seen.
+func stp_endpoint_disconnect_applies(p *Stp_Endpoint_Peer, hash64 [*]uint8) bool {
+    if stp_endpoint_hash_zero(hash64) { return p.registered == 0 }
+    return stp_endpoint_association_is(p, hash64)
+}
+
+// Control kind3: apply, then queue exactly one kind6 completion. Callers run it
+// only when control_blocked is false, so pending is empty and has room; the
+// receiver is never changed without its completion slot existing.
+// A connection that takes part in the pump-wide outgoing cap: Connected.
+#local func endpoint_out_total_peer(e *Stp_Endpoint, i uint64) *Stp_Connection {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[i])
+    if ((p).connection == null) {
+        return null
+    }
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return null
+    }
+    return c
+}
+
+// STP 5.0.0 OutTotal::update: recomputes the shared outgoing level at most
+// every 10 ms from each Connected connection's use and demand. The pumps call it
+// before they service a connection; between recomputations it returns at once.
+func stp_endpoint_out_total_update(e *Stp_Endpoint, now uint64) void {
+    var t *Stp_Out_Total = *(((e).rate_share).out)
+    var begin = stp_out_total_begin(t, ((e).rate_limits).have_out_total, now)
+    var phase uint64 = begin.v0
+    var elapsed uint64 = begin.v1
+    if (phase == 0) {
+        return
+    }
+    var n uint64 = (0).(uint64)
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        var c *Stp_Connection = endpoint_out_total_peer(e, i)
+        if ((c != null) && stp_out_share_visit(*((c).cc), phase, ((c).cc).next_sequence, elapsed)) {
+            n += (1).(uint64)
+        }
+        i += (1).(uint64)
+    }
+    var total uint64 = stp_math_mul(((e).rate_limits).out_total, (1000000).(uint64))
+    // No usage is known in the first window: an equal split is the only level that cannot exceed the total.
+    if ((t).measured == 0) {
+        (t).level_upps = stp_math_max((total / stp_math_max(n, (1).(uint64))), (1).(uint64))
+        return
+    }
+    // Max-min fair level over the demands in ascending order (fair_level);
+    // equal demands are taken one by one, as a sort would place them.
+    var left uint64 = total
+    var done_count uint64 = (0).(uint64)
+    var last uint64 = (0).(uint64)
+    var started uint64 = (0).(uint64)
+    for (done_count < n) {
+        var m uint64 = (0xffffffffffffffff).(uint64)
+        var k uint64 = (0).(uint64)
+        for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+            var c *Stp_Connection = endpoint_out_total_peer(e, i)
+            if ((c != null) && (((c).cc).in_outage == 0)) {
+                var d uint64 = stp_out_share_demand(*((c).cc))
+                if ((started == 0) || (d > last)) {
+                    if (d < m) {
+                        m = d
+                        k = (1).(uint64)
+                    } else if (d == m) {
+                        k += (1).(uint64)
+                    }
+                }
+            }
+            i += (1).(uint64)
+        }
+        if (k == 0) {
+            break
+        }
+        for (k > 0) {
+            var step = stp_out_total_fair_step(m, (n - done_count), left)
+            left = step.v2
+            if step.v0 {
+                (t).level_upps = step.v1
+                return
+            }
+            done_count += (1).(uint64)
+            k -= (1).(uint64)
+        }
+        last = m
+        started = (1).(uint64)
+    }
+    (t).level_upps = stp_math_max(left, (1).(uint64))
+}
+
+// Rust 5 Control::SetRateLimits: every arena config (later fresh, restart and
+// replacement cores) and every initialized live core take the new caps now.
+#local func endpoint_rate_limits_command(e *Stp_Endpoint, control *Stp_Endpoint_Control) void {
+    stp_copy((*((e).rate_limits)).([*]uint8), (*((control).rate_limits)).([*]uint8), sizeof(Stp_Rate_Limits).(uint64))
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[i])
+        if ((p).config != null) {
+            var cfg *Stp_Connection_Config = ((p).config).(*Stp_Connection_Config)
+            stp_copy((*((cfg).rate_limits)).([*]uint8), (*((control).rate_limits)).([*]uint8), sizeof(Stp_Rate_Limits).(uint64))
+        }
+        if ((p).connection != null) {
+            stp_connection_set_rate_limits(((p).connection).(*Stp_Connection), *((control).rate_limits))
+        }
+        i += (1).(uint64)
+    }
+}
+
+#local func endpoint_receive_maximum_command(e *Stp_Endpoint, control *Stp_Endpoint_Control) void {
+    var _local_0 [1]Stp_Endpoint_Event
+    var event *Stp_Endpoint_Event = ((_local_0).data).(*Stp_Endpoint_Event)
+    stp_zero[Stp_Endpoint_Event](event)
+    (event).kind = (6).(uint64)
+    (event).peer = (control).peer
+    stp_copy((event).handshake_hash.data, (control).handshake_hash.data, 64)
+    (event).len = (control).maximum
+    (event).token = (control).token
+    var found uint64 = stp_endpoint_find(e, *((control).peer))
+    if (found != 0) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+        (event).magic2 = (p).magic2
+        stp_copy((*((event).address)).([*]uint8), (*((p).address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+    }
+    (event).reason = stp_endpoint_owner_receive_maximum_reason(e, *((control).peer), (control).handshake_hash.data, (control).maximum)
+    stp_endpoint_pending(e, event)
+}
+
+#local func endpoint_source_event(e *Stp_Endpoint, address *Stp_Endpoint_Address, token uint64, data [*]uint8, len uint64, reason uint64) bool {
+    var _local_2 [1]Stp_Endpoint_Event
+    var event *Stp_Endpoint_Event = ((_local_2).data).(*Stp_Endpoint_Event)
+    stp_zero[Stp_Endpoint_Event](event)
+    (event).kind = (5).(uint64)
+    (event).reason = reason
+    stp_copy((*((event).address)).([*]uint8), (address).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+    stp_endpoint_key(*((event).peer), address)
+    (event).token = token
+    (event).data = data
+    (event).len = len
+    return stp_endpoint_pending(e, event)
+}
+
+// Pump: return one send's ownership as SourceReleased(reason). False, nothing
+// changed, while the pending lifecycle FIFO is full.
+#local func endpoint_send_release(e *Stp_Endpoint, send *Stp_Endpoint_Send, reason uint64) bool {
+    if ((e).pending_count == (((e).pending).count).(uint64)) {
+        return false
+    }
+    var _local_4 [1]Stp_Endpoint_Address
+    var address *Stp_Endpoint_Address = ((_local_4).data).(*Stp_Endpoint_Address)
+    stp_zero[Stp_Endpoint_Address](address)
+    stp_copy((address).ip.data, ((send).peer).ip.data, (16).(uint64))
+    (address).port = ((send).peer).port
+    stp_store_le((address).public_key.data, (2).(uint64), (((send).peer).prefix >> 1))
+    return endpoint_source_event(e, address, (send).token, (send).data, (send).len, reason)
+}
+
+// Pump: pop a lane head (Rust: ring.pop, pending -= 1, released()).
+#local func endpoint_lane_pop(e *Stp_Endpoint, lane *Stp_Endpoint_Lane) void {
+    stp_ring_commit(*((lane).ring))
+    stp_atomic_add(*(((e).port).send_pending), (0xffff_ffff_ffff_ffff).(uint64))
+    stp_port_send_progress((e).port)
+}
+
+// Pump: Rust PeerSend::close. The lane stops accepting (state 2) and every
+// queued record's charge is released now; the records themselves only return
+// ownership, uncounted, as the pending FIFO admits them.
+#local func endpoint_lane_close(e *Stp_Endpoint, lane *Stp_Endpoint_Lane) void {
+    stp_atomic_store(*((lane).state), (2).(uint64))
+    var count uint64 = stp_ring_count(*((lane).ring))
+    for var i uint64 = (0).(uint64); (i < count) {
+        var send *Stp_Endpoint_Send = (stp_ring_at(*((lane).ring), i)).(*Stp_Endpoint_Send)
+        if ((send != null) && ((send).account != null)) {
+            stp_send_account_release((send).account, (send).len, (1).(uint64))
+            (send).account = null
+        }
+        i += (1).(uint64)
+    }
+}
+
+// Pump: every lane covered by lane_dirty[f] has no work: free, or open with an empty ring
+// on its slot's open association.
+#local func endpoint_lanes_clean(e *Stp_Endpoint, f uint64) bool {
+    for var i uint64 = f; i < (((e).lanes).count).(uint64) {
+        var lane *Stp_Endpoint_Lane = *(((e).lanes)[i])
+        var state uint64 = stp_atomic_load(*((lane).state))
+        if state != 0 {
+            if state != 1 || stp_ring_peek(*((lane).ring)) != null { return false }
+            var live uint64 = 0
+            if (lane).slot < (((e).peers).count).(uint64) { live = stp_endpoint_send_live(*(((e).peers)[(lane).slot])) }
+            if live != (lane).association { return false }
+        }
+        i += 4096
+    }
+    return true
+}
+
+// Pump: one lane of endpoint_lanes_maintain. 0: a release is backpressured without
+// progress, 3: the same after progress, 1: done, 2: done with progress.
+#local func endpoint_lane_maintain(e *Stp_Endpoint, lane *Stp_Endpoint_Lane) uint64 {
+    var progress uint64 = 1
+    var state uint64 = stp_atomic_load(*((lane).state))
+    if (state == 1) {
+        var live uint64 = (0).(uint64)
+        if ((lane).slot < (((e).peers).count).(uint64)) {
+            live = stp_endpoint_send_live(*(((e).peers)[(lane).slot]))
+        }
+        if (live != (lane).association) {
+            endpoint_lane_close(e, lane)
+            state = (2).(uint64)
+        }
+    }
+    if (state == 2) {
+        var send *Stp_Endpoint_Send = (stp_ring_peek(*((lane).ring))).(*Stp_Endpoint_Send)
+        for (send != null) {
+            if (endpoint_send_release(e, send, STP_SOURCE_RELEASE_UNKNOWN) == false) {
+                if progress == 2 { return 3 }
+                return 0
+            }
+            // A record published after the close walk still carries its charge.
+            if ((send).account != null) {
+                stp_send_account_release((send).account, (send).len, (1).(uint64))
+            }
+            endpoint_lane_pop(e, lane)
+            progress = 2
+            send = (stp_ring_peek(*((lane).ring))).(*Stp_Endpoint_Send)
+        }
+        if (((stp_atomic_load(*(((lane).account).messages)) == 0) && (stp_atomic_load(*(((lane).account).bytes)) == 0)) && (stp_ring_peek(*((lane).ring)) == null)) {
+            (lane).ledger = null
+            stp_atomic_store(*((lane).state), (0).(uint64))
+            stp_port_send_progress((e).port)
+            progress = 2
+        }
+    }
+    return progress
+}
+
+// Pump: close lanes whose association is no longer open, drain closed lanes,
+// free drained ones whose charge the core has fully retired (Rust Account
+// drop), and return already-counted try_send drops. true when anything moved.
+#local func endpoint_lanes_maintain(e *Stp_Endpoint) bool {
+    var progress bool = false
+    var dropped *Stp_Endpoint_Send = (stp_ring_peek(((e).port).send)).(*Stp_Endpoint_Send)
+    for (dropped != null) {
+        if (endpoint_send_release(e, dropped, (dropped).drop) == false) {
+            return progress
+        }
+        stp_ring_commit(((e).port).send)
+        stp_port_input_drained((e).port, false)
+        progress = true
+        dropped = (stp_ring_peek(((e).port).send)).(*Stp_Endpoint_Send)
+    }
+    // Only lanes flagged as possibly needing work (Stp_Endpoint.lane_dirty).
+    var groups uint64 = stp_endpoint_lane_groups(e)
+    var n uint64 = (((e).lanes).count).(uint64)
+    for var g uint64 = 0; g < groups {
+        if stp_atomic_load(*((e).lane_group[g])) != 0 {
+            stp_atomic_swap(*((e).lane_group[g]), 0)
+            var again bool = false
+            for var f uint64 = g << 6; f < (g << 6) + 64 && f < n {
+                if stp_atomic_load(*((e).lane_dirty[f])) != 0 {
+                    for var i uint64 = f; i < n {
+                        var r uint64 = endpoint_lane_maintain(e, *(((e).lanes)[i]))
+                        if r >= 2 { progress = true }
+                        if r == 0 || r == 3 {
+                            stp_atomic_store(*((e).lane_group[g]), 1)
+                            return progress
+                        }
+                        i += 4096
+                    }
+                    // Clear, then recheck: a push after the recheck sets the flag anew.
+                    if endpoint_lanes_clean(e, f) {
+                        stp_atomic_swap(*((e).lane_dirty[f]), 0)
+                        if !endpoint_lanes_clean(e, f) {
+                            stp_atomic_swap(*((e).lane_dirty[f]), 1)
+                            again = true
+                        }
+                    } else {
+                        again = true
+                    }
+                }
+                f += 1
+            }
+            if again { stp_atomic_store(*((e).lane_group[g]), 1) }
+        }
+        g += 1
+    }
+    return progress
+}
+
+// Pump: Rust RingState::next_send. One (association, queue) candidate per
+// call: open associations in turn (slot order), and within each its logical
+// queues in turn. Returns the open lane of that pair (null: none was created,
+// an empty candidate) and the peer slot + 1 (0: no association is open).
+#local type endpoint_send_candidate_Result struct { v0 *Stp_Endpoint_Lane; v1 uint64 }
+#local func endpoint_send_candidate(e *Stp_Endpoint) endpoint_send_candidate_Result {
+    for var probe uint64 = (0).(uint64); (probe < (((e).peers).count).(uint64)) {
+        var slot uint64 = (e).lane_cursor
+        (e).lane_cursor = ((slot + (1).(uint64)) % (((e).peers).count).(uint64))
+        probe += (1).(uint64)
+        var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+        var live uint64 = stp_endpoint_send_live(p)
+        if (live != 0) {
+            var queue uint64 = ((p).send_queue % (e).queue_count)
+            (p).send_queue = ((queue + (1).(uint64)) % (e).queue_count)
+            // Only lanes that may hold records: a clean match has an empty ring, which
+            // endpoint_send_step treats exactly like no lane.
+            var groups uint64 = stp_endpoint_lane_groups(e)
+            var n uint64 = (((e).lanes).count).(uint64)
+            for var g uint64 = 0; g < groups {
+                if stp_atomic_load(*((e).lane_group[g])) != 0 {
+                    for var f uint64 = g << 6; f < (g << 6) + 64 && f < n {
+                        if stp_atomic_load(*((e).lane_dirty[f])) != 0 {
+                            for var i uint64 = f; i < n {
+                                var lane *Stp_Endpoint_Lane = *(((e).lanes)[i])
+                                if (((stp_atomic_load(*((lane).state)) == 1) && ((lane).association == live)) && ((lane).queue == queue)) {
+                                    return endpoint_send_candidate_Result{v0: lane, v1: (slot + (1).(uint64))}
+                                }
+                                i += 4096
+                            }
+                        }
+                        f += 1
+                    }
+                }
+                g += 1
+            }
+            return endpoint_send_candidate_Result{v0: null, v1: (slot + (1).(uint64))}
+        }
+    }
+    return endpoint_send_candidate_Result{v0: null, v1: (0).(uint64)}
+}
+
+// Pump: try one send candidate. 1 submitted or dropped (progress), 0 empty or
+// head blocked (Rust: the candidate still consumed this scan), 2 waiting on the
+// pending FIFO.
+#local func endpoint_send_step(e *Stp_Endpoint) uint64 {
+    var candidate = endpoint_send_candidate(e)
+    var lane *Stp_Endpoint_Lane = candidate.v0
+    var found uint64 = candidate.v1
+    if (lane == null) {
+        return (0).(uint64)
+    }
+    var send *Stp_Endpoint_Send = (stp_ring_peek(*((lane).ring))).(*Stp_Endpoint_Send)
+    if (send == null) {
+        return (0).(uint64)
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+    stp_endpoint_ready_dirty(e, p)
+    var c *Stp_Connection = stp_endpoint_owner_connection(p)
+    if (((c).association).state == 3) {
+        // LB-only core bound, unchanged: a non-FEC queue carries one unit.
+        var q *Stp_Send_Queue = stp_connection_queue(c, (send).queue)
+        if (((q != null) && ((q).fec == 0)) && ((send).len > STP_MAX_UNIT_BYTES)) {
+            if (endpoint_send_release(e, send, STP_SOURCE_RELEASE_OVERSIZED) == false) {
+                return (2).(uint64)
+            }
+            if ((send).account != null) {
+                stp_send_account_release((send).account, (send).len, (1).(uint64))
+            }
+            stp_atomic_add(*(((e).port).send_dropped_oversized), (1).(uint64))
+            endpoint_lane_pop(e, lane)
+            return (1).(uint64)
+        }
+        if endpoint_submit(c, send) {
+            endpoint_lane_pop(e, lane)
+            stp_atomic_add(*(((e).port).sent), (1).(uint64))
+            return (1).(uint64)
+        }
+    }
+    stp_atomic_add(*(((e).port).send_head_blocked), (1).(uint64))
+    return (0).(uint64)
+}
+
+// Return 0 when no command admitted, else the number admitted. Exactly Rust's
+// ring turn: up to 32 scans, alternating a control turn with one send
+// candidate (control only while no lifecycle event is pending, sends always
+// when control is not preferred or absent); an empty or blocked candidate
+// consumes its scan, so one blocked peer or queue never stalls the others.
+func stp_endpoint_owner_commands(e *Stp_Endpoint, deadline *Stp_Deadline, clock func() uint64, default_entropy func(p0 [*]uint8, p1 uint64) bool) uint64 {
+    return stp_endpoint_owner_commands_filtered(e, deadline, clock, default_entropy, null)
+}
+
+func stp_endpoint_owner_commands_filtered(e *Stp_Endpoint, deadline *Stp_Deadline, clock func() uint64, default_entropy func(p0 [*]uint8, p1 uint64) bool, validator func(p0 *Stp_Endpoint_Address) bool) uint64 {
+    var admitted uint64 = (0).(uint64)
+    if ((e).stopped != 0) {
+        return (0).(uint64)
+    }
+    stp_endpoint_flush(e)
+    if endpoint_lanes_maintain(e) {
+        admitted += (1).(uint64)
+    }
+    var scans uint64 = (0).(uint64)
+    for ((scans < 32) && stp_deadline_can_admit(deadline, admitted)) {
+        var progress bool = false
+        scans += (1).(uint64)
+        var turn bool = ((e).control_turn != 0)
+        var prefer_control bool = (turn || (stp_atomic_load(*(((e).port).send_pending)) == 0))
+        (e).control_turn = (((turn == false))).(uint64)
+        if (prefer_control && (stp_endpoint_control_blocked(e) == false)) {
+            var control *Stp_Endpoint_Control = (stp_ring_peek(((e).port).control)).(*Stp_Endpoint_Control)
+            if (control != null) {
+                var _local_3 [1]Stp_Endpoint_Key
+                var key *Stp_Endpoint_Key = ((_local_3).data).(*Stp_Endpoint_Key)
+                stp_endpoint_key(key, *((control).address))
+                if ((control).kind >= 2) {
+                    (key).* = (control).peer
+                }
+                var found uint64 = stp_endpoint_find(e, key)
+                if ((control).kind == 1) {
+                    if (found != 0) {
+                        if ((((e).peers)[(found - (1).(uint64))]).restart == 0) {
+                            endpoint_event(e, (4).(uint64), STP_CONNECT_ALREADY_CONNECTED, *((control).address), (0).(uint64))
+                        }
+                    } else {
+                        var id *Stp_Endpoint_Identity = *((control).identity)
+                        // A Noise IK connect needs <= 32 application IDs (32-slot offer).
+                        var ik_fits bool = (((id).magic != STP_MAGIC1_NOISE) || (((e).applications).count <= STP_OFFER_SLOTS))
+                        if ((((id).magic == ((control).address).magic) && ik_fits) && (stp_equal((id).public_key.data, ((control).address).public_key.data, (32).(uint64)) == false)) {
+                            stp_deadline_admitted(deadline)
+                            return endpoint_connect_command(e, control, (deadline).now_ns, admitted, default_entropy, validator)
+                        }
+                        endpoint_event(e, (4).(uint64), STP_CONNECT_INVALID_ADDRESS, *((control).address), (0).(uint64))
+                    }
+                } else if (((control).kind == 2) && (found != 0)) {
+                    var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+                    if stp_endpoint_disconnect_applies(p, (control).handshake_hash.data) {
+                        stp_endpoint_ready_dirty(e, p)
+                        stp_endpoint_restart_set(e, p, (0).(uint64), (p).restart_deadline)
+                        if ((p).active == 3) {
+                            (p).connecting = (0).(uint64)
+                        }
+                        stp_connection_close(stp_endpoint_owner_connection(p), (deadline).now_ns, (1).(uint64))
+                    } else {
+                        (e).stale_disconnects += 1
+                    }
+                } else if ((control).kind == 2) {
+                    if !stp_endpoint_hash_zero((control).handshake_hash.data) { (e).stale_disconnects += 1 }
+                } else if ((control).kind == 3) {
+                    endpoint_receive_maximum_command(e, control)
+                } else if ((control).kind == 4) {
+                    endpoint_rate_limits_command(e, control)
+                } else if ((control).kind == 5) {
+                    stp_endpoint_listen_command(e, control)
+                }
+                stp_crypto_wipe((*((control).identity)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+                stp_ring_commit(((e).port).control)
+                stp_port_input_drained((e).port, true)
+                progress = true
+            }
+        }
+        if ((progress == false) && (stp_atomic_load(*(((e).port).send_pending)) != 0)) {
+            var step uint64 = endpoint_send_step(e)
+            if (step == 2) {
+                return admitted
+            }
+            if (step == 1) {
+                progress = true
+            }
+        }
+        if progress {
+            admitted += (1).(uint64)
+            stp_deadline_admitted(deadline)
+            stp_deadline_sampled(deadline, clock())
+        } else if (stp_atomic_load(*(((e).port).send_pending)) == 0) {
+            return admitted
+        }
+    }
+    return admitted
+}
+
+#local func endpoint_connect_command(e *Stp_Endpoint, control *Stp_Endpoint_Control, now uint64, admitted uint64, default_entropy func(p0 [*]uint8, p1 uint64) bool, validator func(p0 *Stp_Endpoint_Address) bool) uint64 {
+    var valid bool = true
+    if (validator != null) {
+        valid = validator(*((control).address))
+    }
+    var slot uint64 = (0).(uint64)
+    if (valid && (((control).address).port <= 65535)) {
+        slot = stp_endpoint_insert(e, *((control).address), *((control).identity))
+    }
+    if (slot != 0) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(slot - (1).(uint64))])
+        var c *Stp_Connection = stp_endpoint_owner_connection(p)
+        var id *Stp_Endpoint_Identity = *((p).identity)
+        var _local_5 [200]uint8
+        var ephemeral []uint8 = _local_5[:]
+        var pq bool = (((control).address).magic == STP_PQ3_MAGIC1)
+        var entropy_len uint64 = (32).(uint64)
+        if pq {
+            entropy_len = (200).(uint64)
+        }
+        var okay bool = stp_endpoint_owner_entropy(e, ((ephemeral).data).([*]uint8), entropy_len, default_entropy)
+        if okay {
+            okay = stp_connection_init(c, ((p).config).(*Stp_Connection_Config), now)
+        }
+        if okay {
+            stp_copy((*(((c).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), ((1).(uint64) * sizeof(Stp_Applications).(uint64)))
+            if pq {
+                okay = ((id).magic == STP_PQ3_MAGIC1) && stp_connection_connect_pq(c, (id).pq, ((control).address).public_key.data, ((ephemeral).data).([*]uint8), now, stp_endpoint_pq_cache(e))
+            } else {
+                okay = stp_connection_connect(c, ((control).address).magic, (id).secret.data, (id).public_key.data, ((control).address).public_key.data, ((ephemeral).data).([*]uint8), now)
+            }
+        }
+        stp_crypto_wipe(((ephemeral).data).([*]uint8), (200).(uint64))
+        if okay {
+            (p).connecting = (1).(uint64)
+            stp_endpoint_restart_set(e, p, (0).(uint64), stp_math_add(now, (30000000000).(uint64)))
+        } else {
+            stp_endpoint_remove(e, (slot - (1).(uint64)))
+            endpoint_event(e, (4).(uint64), STP_CONNECT_INVALID_ADDRESS, *((control).address), (0).(uint64))
+        }
+    } else {
+        endpoint_event(e, (4).(uint64), STP_CONNECT_INVALID_ADDRESS, *((control).address), (0).(uint64))
+    }
+    stp_crypto_wipe((*((control).identity)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+    stp_ring_commit(((e).port).control)
+    stp_port_input_drained((e).port, true)
+    return (admitted + (1).(uint64))
+}
+
+func stp_endpoint_peer_event(e *Stp_Endpoint, slot uint64) bool {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    stp_endpoint_ready_dirty(e, p)
+    var c *Stp_Connection = stp_endpoint_owner_connection(p)
+    var _local_6 [1]Stp_Connection_Event
+    var event *Stp_Connection_Event = ((_local_6).data).(*Stp_Connection_Event)
+    if ((p).active >= 5) {
+        if (((p).active == 5) && ((c).initialized == 0)) {
+            return false
+        }
+        if stp_connection_event(c, event) {
+            if ((event).kind == 4) {
+                if (endpoint_source_event(e, *((p).address), (event).token, (event).data, (event).len, (event).reason) == false) {
+                    return false
+                }
+            }
+            stp_connection_event_commit(c)
+            return true
+        }
+        if ((((c).initialized == 0) || (((c).association).state == 4)) && stp_connection_destroy(c)) {
+            if ((p).active == 5) {
+                var parent *Stp_Endpoint_Peer = *(((e).peers)[((p).replacement_parent - (1).(uint64))])
+                if ((parent).replacement == (slot + (1).(uint64))) {
+                    (parent).replacement = (0).(uint64)
+                }
+            }
+            stp_endpoint_remove(e, slot)
+            return true
+        }
+        return false
+    }
+    if ((p).network_notice != 0) {
+        if (endpoint_event(e, (3).(uint64), STP_DISCONNECT_NETWORK_CHANGED, *((p).address), (0).(uint64)) == false) {
+            return false
+        }
+        (p).network_notice = (0).(uint64)
+        return true
+    }
+    if ((p).restart_failure != 0) {
+        if (endpoint_event(e, (4).(uint64), STP_CONNECT_TIMED_OUT, *((p).address), (0).(uint64)) == false) {
+            return false
+        }
+        (p).restart_failure = (0).(uint64)
+        return true
+    }
+    if (stp_connection_event(c, event) == false) {
+        if ((((p).active == 2) || ((p).active == 3)) && stp_connection_destroy(c)) {
+            if ((p).restart == 0) {
+                stp_endpoint_remove(e, slot)
+                return true
+            }
+            return false
+        }
+        return false
+    }
+    if (((p).active == 3) && ((event).kind != 4)) {
+        stp_connection_event_commit(c)
+        return true
+    }
+    if ((event).kind == 1) {
+        if (stp_endpoint_connected_application(e, slot, ((c).association).handshake_hash.data, (event).magic2) == false) {
+            return false
+        }
+        (p).replacement_parent = (0).(uint64)
+        if (((c).association).magic1 == STP_PQ3_MAGIC1) {
+            stp_endpoint_pq_confirmed(e, p, c)
+        }
+    } else if ((event).kind == 2) {
+        if (((c).association).state == 3) {
+            var published bool = stp_endpoint_message(e, slot, (event).data, (event).len)
+            if ((e).memory != null) {
+                if (published == false) {
+                    return false
+                }
+                stp_receive_detach(*((c).rx))
+            }
+        }
+    } else if ((event).kind == 3) {
+        var needed uint64 = ((p).registered + (p).connecting)
+        if (((((e).pending).count).(uint64) - (e).pending_count) < needed) {
+            return false
+        }
+        if ((p).registered != 0) {
+            endpoint_event(e, (3).(uint64), (((event).reason != 1)).(uint64), *((p).address), (0).(uint64))
+        }
+        if (((p).connecting != 0) && ((event).reason != 1)) {
+            endpoint_event(e, (4).(uint64), STP_CONNECT_TIMED_OUT, *((p).address), (0).(uint64))
+        }
+        stp_endpoint_restart_set(e, p, (0).(uint64), (p).restart_deadline)
+        (p).registered = (0).(uint64)
+        (p).connecting = (0).(uint64)
+        (p).active = (2).(uint64)
+    } else if ((event).kind == 4) {
+        if (endpoint_source_event(e, *((p).address), (event).token, (event).data, (event).len, (event).reason) == false) {
+            return false
+        }
+    }
+    stp_connection_event_commit(c)
+    return true
+}
+
+// Aggregate readiness is a separate registration from lifecycle event emission.
+// A new handshake on the same source key, removal, or replacement by another key
+// must notify once even if the app event ring is currently backpressured.
+func stp_endpoint_ready_flush(e *Stp_Endpoint) bool {
+    if (stp_atomic_load(*((e).ready_enabled)) == 0) {
+        return false
+    }
+    var changed bool = false
+    var before uint64 = (e).ready_total
+    var before_high uint64 = (e).ready_total_high
+    for ((e).ready_head != null) {
+        var p *Stp_Endpoint_Peer = ((e).ready_head).(*Stp_Endpoint_Peer)
+        (e).ready_head = (p).ready_next
+        (p).ready_next = null
+        (p).ready_dirty = (0).(uint64)
+        var connected bool = false
+        var used uint64 = (0).(uint64)
+        var high uint64 = (0).(uint64)
+        if ((p).active == 1) {
+            var c *Stp_Connection = stp_endpoint_owner_connection(p)
+            connected = (((c).initialized != 0) && (((c).association).state == 3))
+            for var qi uint64 = (0).(uint64); (((c).initialized != 0) && (qi < ((c).send).count)) {
+                var q *Stp_Send_Queue = stp_connection_queue(c, qi)
+                var total uint64 = (used + (q).filled)
+                if (total < used) {
+                    high += (1).(uint64)
+                }
+                used = total
+                qi += (1).(uint64)
+            }
+            if (connected && (((((p).ready_connected == 0) || ((p).ready_magic2 != ((c).association).magic2)) || (stp_endpoint_key_equal(*((p).ready_key), *((p).key)) == false)) || (stp_equal((p).ready_hash.data, ((c).association).handshake_hash.data, (64).(uint64)) == false))) {
+                changed = true
+                (p).ready_magic2 = ((c).association).magic2
+                (p).ready_key = (p).key
+                stp_copy((p).ready_hash.data, ((c).association).handshake_hash.data, (64).(uint64))
+            }
+        }
+        if (((p).ready_connected != 0) && (connected == false)) {
+            changed = true
+        }
+        (p).ready_connected = (connected).(uint64)
+        // Two-word arithmetic retains exact reductions even above u64 saturation.
+        // Remove this slot's OLD contribution, then add its final contribution.
+        var borrow uint64 = (((e).ready_total < (p).ready_bytes)).(uint64)
+        (e).ready_total -= (p).ready_bytes
+        (e).ready_total_high -= ((p).ready_bytes_high + borrow)
+        var total uint64 = ((e).ready_total + used)
+        (e).ready_total_high += (high + ((total < (e).ready_total)).(uint64))
+        (e).ready_total = total
+        (p).ready_bytes = used
+        (p).ready_bytes_high = high
+    }
+    var reduced bool = (((e).ready_total_high < before_high) || (((e).ready_total_high == before_high) && ((e).ready_total < before)))
+    if (reduced && (stp_atomic_swap(*((e).ready_send_space), (0).(uint64)) != 0)) {
+        changed = true
+    }
+    (e).ready_used = (e).ready_total
+    if ((e).ready_total_high != 0) {
+        (e).ready_used = (0xffffffffffffffff).(uint64)
+    }
+    if changed {
+        stp_ready_notify(*(((e).port).ready))
+    }
+    return changed
+}
+
+// Raw compatibility owners may mutate Connection/queue records directly. Their
+// existing public update remains a full reconciliation; frame uses dirty flush.
+func stp_endpoint_ready_update(e *Stp_Endpoint) bool {
+    if (stp_atomic_load(*((e).ready_enabled)) == 0) {
+        return false
+    }
+    var changed bool = false
+    var used uint64 = (0).(uint64)
+    var high uint64 = (0).(uint64)
+    for var slot uint64 = (0).(uint64); (slot < (((e).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+        var connected bool = false
+        var bytes uint64 = (0).(uint64)
+        var bytes_high uint64 = (0).(uint64)
+        if ((p).active == 1) {
+            var c *Stp_Connection = stp_endpoint_owner_connection(p)
+            connected = (((c).initialized != 0) && (((c).association).state == 3))
+            for var qi uint64 = (0).(uint64); (((c).initialized != 0) && (qi < ((c).send).count)) {
+                var q *Stp_Send_Queue = stp_connection_queue(c, qi)
+                var total uint64 = (bytes + (q).filled)
+                if (total < bytes) {
+                    bytes_high += (1).(uint64)
+                }
+                bytes = total
+                qi += (1).(uint64)
+            }
+            if (connected && (((((p).ready_connected == 0) || ((p).ready_magic2 != ((c).association).magic2)) || (stp_endpoint_key_equal(*((p).ready_key), *((p).key)) == false)) || (stp_equal((p).ready_hash.data, ((c).association).handshake_hash.data, (64).(uint64)) == false))) {
+                changed = true
+                (p).ready_magic2 = ((c).association).magic2
+                (p).ready_key = (p).key
+                stp_copy((p).ready_hash.data, ((c).association).handshake_hash.data, (64).(uint64))
+            }
+        }
+        if (((p).ready_connected != 0) && (connected == false)) {
+            changed = true
+        }
+        (p).ready_connected = (connected).(uint64)
+        (p).ready_bytes = bytes
+        (p).ready_bytes_high = bytes_high
+        var total uint64 = (used + bytes)
+        high += (bytes_high + ((total < used)).(uint64))
+        used = total
+        // A full reconciliation consumes every old mark, including inactive slots.
+        // Do not traverse or rebuild the intrusive list on this compatibility path.
+        if ((p).ready_dirty != 0) {
+            (p).ready_dirty = (0).(uint64)
+            (p).ready_next = null
+        }
+        slot += (1).(uint64)
+    }
+    var reduced bool = ((high < (e).ready_total_high) || ((high == (e).ready_total_high) && (used < (e).ready_total)))
+    (e).ready_head = null
+    (e).ready_total = used
+    (e).ready_total_high = high
+    if (reduced && (stp_atomic_swap(*((e).ready_send_space), (0).(uint64)) != 0)) {
+        changed = true
+    }
+    (e).ready_used = used
+    if (high != 0) {
+        (e).ready_used = (0xffffffffffffffff).(uint64)
+    }
+    if changed {
+        stp_ready_notify(*(((e).port).ready))
+    }
+    return changed
+}
+
+func stp_endpoint_owner_start(endpoint *Stp_Endpoint, clock func() uint64, destroy_source func(p0 uint64, p1 [*]uint8, p2 uint64) void) bool {
+    if (clock == null) {
+        return false
+    }
+    if (((((destroy_source == null) || ((((endpoint).ledger).count).(uint64) == 0)) || ((((endpoint).lanes).count).(uint64) == 0)) || (stp_atomic_load(*((endpoint).running)) != 0)) || ((endpoint).stopped != 0)) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < (((endpoint).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((endpoint).peers)[i])
+        if (((p).connection == null) || ((p).config == null)) {
+            return false
+        }
+        var cfg *Stp_Connection_Config = ((p).config).(*Stp_Connection_Config)
+        var count uint64 = (cfg).queue_count
+        if (count == 0) {
+            count = (1).(uint64)
+        }
+        if ((stp_applications_valid(*((cfg).applications)) == false) || (stp_connection_max_udp_payload_valid((cfg).max_udp_payload) == false)) {
+            return false
+        }
+        if (i == 0) {
+            (endpoint).applications = (cfg).applications
+        } else if (stp_equal((*((endpoint).applications)).([*]uint8), (*((cfg).applications)).([*]uint8), sizeof(Stp_Applications).(uint64)) == false) {
+            return false
+        }
+        if ((count != (endpoint).queue_count) || ((cfg).maximum != (endpoint).maximum)) {
+            return false
+        }
+        (cfg).monotonic_clock = clock
+        i += (1).(uint64)
+    }
+    stp_atomic_store(*((endpoint).running), (1).(uint64))
+    return true
+}
+
+func stp_endpoint_owner_stop(e *Stp_Endpoint) bool {
+    (e).stopped = (1).(uint64)
+    stp_atomic_store(*((e).running), (0).(uint64))
+    stp_port_close((e).port)
+    return ((stp_atomic_load(*((e).admissions)) == 0) && stp_port_admissions_quiescent((e).port))
+}
+
+#local func endpoint_destroy_source(e *Stp_Endpoint, token uint64, data [*]uint8, len uint64, destroy func(p0 uint64, p1 [*]uint8, p2 uint64) void) void {
+    if ((e).memory != null) {
+        var allocation *Stp_Memory_Extent = stp_memory_find(((e).memory).(*Stp_Memory), data)
+        // Public facade buffers (../package.8) count their sends: drop this one,
+        // free when the app has freed it (state 4), else give it back (state 1).
+        if ((allocation != null) && ((allocation).sends != 0)) {
+            (allocation).sends -= (1).(uint64)
+            if ((allocation).sends == 0) {
+                if ((allocation).state == 4) {
+                    stp_memory_free(((e).memory).(*Stp_Memory), data)
+                } else {
+                    (allocation).state = (1).(uint64)
+                }
+            }
+            return
+        }
+        if ((allocation != null) && ((allocation).state == 2)) {
+            stp_memory_free(((e).memory).(*Stp_Memory), data)
+            return
+        }
+    }
+    destroy(token, data, len)
+}
+
+func stp_endpoint_owner_drain(e *Stp_Endpoint, clock func() uint64, destroy_source func(p0 uint64, p1 [*]uint8, p2 uint64) void) void {
+    var _local_7 [1]Stp_Endpoint_Event
+    var event *Stp_Endpoint_Event = ((_local_7).data).(*Stp_Endpoint_Event)
+    for ((e).pending_count != 0) {
+        stp_copy((event).([*]uint8), (*(((e).pending)[(e).pending_head])).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Event).(uint64)))
+        (e).pending_head = (((e).pending_head + (1).(uint64)) % (((e).pending).count).(uint64))
+        (e).pending_count -= (1).(uint64)
+        if ((event).kind == 5) {
+            endpoint_destroy_source(e, (event).token, (event).data, (event).len, destroy_source)
+        }
+    }
+    for var slot uint64 = (0).(uint64); (slot < (((e).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+        if ((p).active != 0) {
+            var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+            stp_connection_close(c, clock(), (1).(uint64))
+            var _local_8 [1]Stp_Connection_Event
+            var connection_event *Stp_Connection_Event = ((_local_8).data).(*Stp_Connection_Event)
+            var incremental uint64 = ((c).config).incremental
+            ((c).config).incremental = (0).(uint64)
+            var draining bool = true
+            for draining {
+                var got bool = stp_connection_event(c, connection_event)
+                if (got == false) {
+                    if ((c).close_phase != 0) {
+                        continue
+                    }
+                    draining = false
+                    continue
+                }
+                var kind uint64 = connection_event.kind
+                var token uint64 = connection_event.token
+                var data [*]uint8 = connection_event.data
+                var len uint64 = connection_event.len
+                stp_connection_event_commit(c)
+                if (kind == 4) {
+                    endpoint_destroy_source(e, token, data, len, destroy_source)
+                }
+            }
+            ((c).config).incremental = incremental
+            if (((c).config).incremental != 0) {
+                for (((c).initialized != 0) && (stp_connection_destroy(c) == false)) {
+                }
+            } else {
+                stp_connection_destroy(c)
+            }
+            stp_endpoint_remove(e, slot)
+        }
+        slot += (1).(uint64)
+    }
+    var _local_9 [1]Stp_Endpoint_Send
+    var send *Stp_Endpoint_Send = ((_local_9).data).(*Stp_Endpoint_Send)
+    for stp_ring_pop(((e).port).send, (send).([*]uint8)) {
+        endpoint_destroy_source(e, (send).token, (send).data, (send).len, destroy_source)
+        stp_port_input_drained((e).port, false)
+    }
+    for var i uint64 = (0).(uint64); (i < (((e).lanes).count).(uint64)) {
+        var lane *Stp_Endpoint_Lane = *(((e).lanes)[i])
+        for stp_ring_pop(*((lane).ring), (send).([*]uint8)) {
+            if ((send).account != null) {
+                stp_send_account_release((send).account, (send).len, (1).(uint64))
+            }
+            stp_atomic_add(*(((e).port).send_pending), (0xffff_ffff_ffff_ffff).(uint64))
+            endpoint_destroy_source(e, (send).token, (send).data, (send).len, destroy_source)
+        }
+        (lane).ledger = null
+        stp_atomic_store(*((lane).state), (0).(uint64))
+        i += (1).(uint64)
+    }
+    var _local_10 [1]Stp_Endpoint_Control
+    var control *Stp_Endpoint_Control = ((_local_10).data).(*Stp_Endpoint_Control)
+    for stp_ring_pop(((e).port).control, (control).([*]uint8)) {
+        stp_port_input_drained((e).port, true)
+    }
+}
+
+// One association torn down for a network change and remembered for a restart (Rust
+// LocalAddressRefresh::fail, Brevis 45205fd01). Used for every peer on a source change,
+// and since v7 (V7-7) for just the broken ones the per-peer path check finds.
+func stp_endpoint_network_fail_peer(e *Stp_Endpoint, p *Stp_Endpoint_Peer, now uint64) void {
+    if ((p).active != 0) {
+        stp_endpoint_ready_dirty(e, p)
+    }
+    if ((p).active >= 5) {
+        stp_connection_close(((p).connection).(*Stp_Connection), now, (1).(uint64))
+        (p).active = (6).(uint64)
+    } else if ((p).active != 0) {
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        (p).replacement = (0).(uint64)
+        (p).replacement_parent = (0).(uint64)
+        (p).send_epoch = (e).network_epoch
+        var completed bool = (((c).initialized != 0) && (((c).association).state == 3))
+        var remembered bool = (((completed || ((p).registered != 0)) || ((p).connecting != 0)) || ((p).restart != 0))
+        var expires uint64 = (p).restart_deadline
+        if (remembered && (((p).restart == 0) || completed)) {
+            if (completed || ((p).registered != 0)) {
+                expires = stp_math_add(now, (30000000000).(uint64))
+            }
+        }
+        if ((p).registered != 0) {
+            (p).network_notice = (1).(uint64)
+            (e).notice_hint = (1).(uint64)
+        }
+        stp_endpoint_restart_set(e, p, (remembered).(uint64), expires)
+        (p).restart_retry = now
+        (p).registered = (0).(uint64)
+        (p).connecting = (0).(uint64)
+        (p).generation += (1).(uint64)
+        (p).association = (0).(uint64)
+        (p).active = (3).(uint64)
+        stp_fill((*(((p).local_ip)[0])).([*]uint8), ((16).(uint64) * sizeof(uint8).(uint64)), 0)
+        (p).interface_index = (0).(uint64)
+        (p).scope = (0).(uint64)
+        stp_connection_close(c, now, (1).(uint64))
+    }
+}
+
+func stp_endpoint_observe_sources(e *Stp_Endpoint, v4 [*]uint8, v6 [*]uint8, now uint64) bool {
+    var changed bool = false
+    if (v4 != null) {
+        if ((((e).source_seen & (1).(uint64)) != 0) && (stp_equal((*(((e).source_v4)[0])).([*]uint8), v4, (16).(uint64)) == false)) {
+            changed = true
+        }
+        stp_copy((*(((e).source_v4)[0])).([*]uint8), v4, (16).(uint64))
+        (e).source_seen |= (1).(uint64)
+    }
+    if (v6 != null) {
+        if ((((e).source_seen & (2).(uint64)) != 0) && (stp_equal((*(((e).source_v6)[0])).([*]uint8), v6, (16).(uint64)) == false)) {
+            changed = true
+        }
+        stp_copy((*(((e).source_v6)[0])).([*]uint8), v6, (16).(uint64))
+        (e).source_seen |= (2).(uint64)
+    }
+    if ((changed == false) || ((e).stopped != 0)) {
+        return false
+    }
+    stp_atomic_add(*((e).network_epoch), (1).(uint64))
+    (e).admission_epoch += (1).(uint64)
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        stp_endpoint_network_fail_peer(e, *(((e).peers)[i]), now)
+        i += (1).(uint64)
+    }
+    return true
+}
+
+func stp_endpoint_restart_expire(e *Stp_Endpoint, now uint64) void {
+    // All eligibility/deadline writers use restart_set, so this exact minimum
+    // cannot skip a due peer. Ordinary packet ingress remains O(1).
+    if (now < (e).next_restart_deadline) {
+        return
+    }
+    // Clear the cache during this serialized expiry batch: individual clears
+    // must not rescan all peers. No observer runs until the final recomputation.
+    (e).next_restart_deadline = (0xffff_ffff_ffff_ffff).(uint64)
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[i])
+        if ((((p).active != 0) && ((p).restart != 0)) && (now >= (p).restart_deadline)) {
+            stp_endpoint_ready_dirty(e, p)
+            stp_endpoint_restart_set(e, p, (0).(uint64), (p).restart_deadline)
+            var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+            if (((c).initialized == 0) || (((c).association).state != 3)) {
+                (p).restart_failure = (1).(uint64)
+                (e).notice_hint = (1).(uint64)
+                (p).connecting = (0).(uint64)
+                (p).active = (3).(uint64)
+                (p).generation += (1).(uint64)
+                (p).association = (0).(uint64)
+                stp_connection_close(c, now, (1).(uint64))
+            }
+        }
+        i += (1).(uint64)
+    }
+    stp_endpoint_restart_recompute(e)
+}
+
+func stp_endpoint_restart_peer(e *Stp_Endpoint, slot uint64, now uint64, entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if ((((((p).active != 3) || ((p).restart != 1)) || ((c).initialized != 0)) || (now < (p).restart_retry)) || (now >= (p).restart_deadline)) {
+        return false
+    }
+    stp_endpoint_ready_dirty(e, p)
+    (p).restart_retry = stp_math_add(now, (1000000).(uint64))
+    var _local_11 [32]uint8
+    var ephemeral []uint8 = _local_11[:]
+    if (stp_endpoint_owner_entropy(e, ((ephemeral).data).([*]uint8), (32).(uint64), entropy) == false) {
+        return false
+    }
+    var id *Stp_Endpoint_Identity = *((p).identity)
+    var okay bool = stp_connection_init(c, ((p).config).(*Stp_Connection_Config), now)
+    if okay {
+        stp_copy((*(((c).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), ((1).(uint64) * sizeof(Stp_Applications).(uint64)))
+        okay = stp_connection_connect(c, ((p).address).magic, (*(((id).secret)[0])).([*]uint8), (*(((id).public_key)[0])).([*]uint8), (*((((p).address).public_key)[0])).([*]uint8), ((ephemeral).data).([*]uint8), ((p).restart_deadline - (30000000000).(uint64)))
+    }
+    stp_crypto_wipe(((ephemeral).data).([*]uint8), (32).(uint64))
+    if okay {
+        (p).active = (1).(uint64)
+        stp_endpoint_restart_set(e, p, (2).(uint64), (p).restart_deadline)
+        (p).connecting = (1).(uint64)
+    } else if ((c).initialized != 0) {
+        stp_connection_close(c, now, (1).(uint64))
+    }
+    return okay
+}
+
+// The endpoint's pqIK3 key cache, mapped on first use (null if the OS refuses).
+func stp_endpoint_pq_cache(e *Stp_Endpoint) *Stp_Pq_Cache {
+    if ((e).pq_cache == null) {
+        (e).pq_cache = stp_pq_cache_create()
+    }
+    return (e).pq_cache
+}
+
+// pqIK3 confirmation (Rust: responder.confirm + key_cache.put): stop the
+// ServerHello flight answering this initiator and cache its public blob.
+func stp_endpoint_pq_confirmed(e *Stp_Endpoint, p *Stp_Endpoint_Peer, c *Stp_Connection) void {
+    if ((e).pq_server == null) {
+        return
+    }
+    var blob [3457]uint8
+    if stp_pq_server_confirm((e).pq_server, (p).key.ip.data, (p).key.port, ((c).association).remote_public.data, blob.data) {
+        stp_pq_cache_put(stp_endpoint_pq_cache(e), ((c).association).remote_public.data, blob.data)
+    }
+}
+
+func stp_endpoint_hello_digest(p *Stp_Endpoint_Peer, hello [*]uint8) void {
+    stp_blake3(hello, 359, p.peer_hello_digest.data)
+    (p).peer_hello_valid = true
+}
+
+func stp_endpoint_hello_digest_set(p *Stp_Endpoint_Peer, digest [*]uint8) void {
+    stp_copy(p.peer_hello_digest.data, digest, 32)
+    (p).peer_hello_valid = true
+}
+
+func stp_endpoint_replacement_gate(e *Stp_Endpoint, packet *Stp_Udp_Packet, identity *Stp_Endpoint_Identity) bool {
+    var _local_12 [32]uint8
+    var digest [*]uint8 = ((_local_12).data).([*]uint8)
+    stp_blake3((packet).data, 359, digest)
+    return stp_endpoint_replacement_gate_digest(e, packet, identity, digest)
+}
+
+// The per-source gate for a hello whose digest is `digest` (Noise: the 359-byte
+// packet; pqIK3: the reassembled ClientHello body), judged against connected
+// peers of the identity's magic from the packet's address.
+func stp_endpoint_replacement_gate_digest(e *Stp_Endpoint, packet *Stp_Udp_Packet, identity *Stp_Endpoint_Identity, digest [*]uint8) bool {
+    var candidates uint64 = (0).(uint64)
+    var available bool = false
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        if ((((e).peers)[i]).active == 5) {
+            candidates += (1).(uint64)
+        }
+        if ((((e).peers)[i]).active == 0) {
+            available = true
+        }
+        i += (1).(uint64)
+    }
+    // Rust 5 admit_replacement_work: EVERY matching connected core is judged (each
+    // stamps its own 250 ms gate and may consume the pump-wide 64/s budget); any
+    // refusal blocks. Elapsed times saturate: an older stamp counts as 0 ns.
+    var blocked bool = false
+    for var i uint64 = (0).(uint64); (i < (e).peer_limit) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[i])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        if ((((((((p).active == 1) && stp_endpoint_identity_equal(*((p).identity), identity)) && (((p).key).port == (packet).port)) && stp_equal((*((((p).key).ip)[0])).([*]uint8), (*(((packet).ip)[0])).([*]uint8), (16).(uint64))) && ((c).initialized != 0)) && (((c).association).state == 3)) && (((c).association).magic1 == (identity).magic)) {
+            if ((p).replacement != 0) {
+                var r *Stp_Endpoint_Peer = *(((e).peers)[((p).replacement - (1).(uint64))])
+                var rc *Stp_Connection = ((r).connection).(*Stp_Connection)
+                if ((packet).timestamp_ns > (r).restart_deadline) {
+                    stp_endpoint_ready_dirty(e, r)
+                    stp_connection_close(rc, (packet).timestamp_ns, (1).(uint64))
+                    (r).active = (6).(uint64)
+                    (p).replacement = (0).(uint64)
+                }
+            }
+            if ((((((p).peer_hello_valid && stp_equal(digest, (*(((p).peer_hello_digest)[0])).([*]uint8), (32).(uint64))) || ((p).replacement != 0)) || (candidates >= STP_REPLACEMENT_CAPACITY)) || (available == false)) || (stp_math_sub((packet).timestamp_ns, (p).last_hello_work) < 250000000)) {
+                blocked = true
+            } else {
+                (p).last_hello_work = (packet).timestamp_ns
+                if (stp_math_sub((packet).timestamp_ns, (e).replacement_work_start) >= 1000000000) {
+                    (e).replacement_work_start = (packet).timestamp_ns
+                    (e).replacement_work_used = (0).(uint64)
+                }
+                if ((e).replacement_work_used >= 64) {
+                    blocked = true
+                } else {
+                    (e).replacement_work_used += (1).(uint64)
+                }
+            }
+        }
+        i += (1).(uint64)
+    }
+    return (blocked == false)
+}
+
+func stp_endpoint_replacement_reserve(e *Stp_Endpoint, slot uint64, id *Stp_Endpoint_Identity, remote [*]uint8, magic2 uint64, now uint64) uint64 {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if (((((((((p).active != 1) || (((c).association).state != 3)) || (((c).association).magic1 != (id).magic)) || (stp_endpoint_identity_equal(*((p).identity), id) == false)) || (((c).association).magic2 != magic2)) || (stp_equal((*((((c).association).local_public)[0])).([*]uint8), (*(((id).public_key)[0])).([*]uint8), (32).(uint64)) == false)) || (stp_equal((*((((c).association).remote_public)[0])).([*]uint8), remote, (32).(uint64)) == false)) || ((p).replacement != 0)) {
+        return (0).(uint64)
+    }
+    var count uint64 = (0).(uint64)
+    var spare uint64 = (((e).peers).count).(uint64)
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        if ((((e).peers)[i]).active == 5) {
+            count += (1).(uint64)
+        }
+        if (((((e).peers)[i]).active == 0) && (spare == (((e).peers).count).(uint64))) {
+            spare = i
+        }
+        i += (1).(uint64)
+    }
+    for var i uint64 = (e).peer_limit; (i < (((e).peers).count).(uint64)) {
+        if ((((e).peers)[i]).active == 0) {
+            spare = i
+            break
+        }
+        i += (1).(uint64)
+    }
+    if ((count >= STP_REPLACEMENT_CAPACITY) || (spare == (((e).peers).count).(uint64))) {
+        return (0).(uint64)
+    }
+    var r *Stp_Endpoint_Peer = *(((e).peers)[spare])
+    stp_endpoint_ready_dirty(e, r)
+    (r).active = (5).(uint64)
+    (r).generation += (1).(uint64)
+    (r).registered = (0).(uint64)
+    (r).connecting = (0).(uint64)
+    stp_endpoint_restart_set(e, r, (0).(uint64), stp_math_add(now, (15000000000).(uint64)))
+    (r).network_notice = (0).(uint64)
+    (r).restart_failure = (0).(uint64)
+    (r).replacement = (0).(uint64)
+    (r).replacement_parent = (slot + (1).(uint64))
+    (r).replacement_generation = (p).generation
+    stp_copy((*((r).address)).([*]uint8), (*((p).address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+    (r).key = (p).key
+    (r).identity = (id).*
+    (((r).connection).(*Stp_Connection)).initialized = (0).(uint64)
+    (p).replacement = (spare + (1).(uint64))
+    return (spare + (1).(uint64))
+}
+
+func stp_endpoint_replacement_service(e *Stp_Endpoint, slot uint64, now uint64) void {
+    var r *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    if ((r).active != 5) {
+        return
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[((r).replacement_parent - (1).(uint64))])
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if ((((now > (r).restart_deadline) || ((p).active != 1)) || ((p).generation != (r).replacement_generation)) || (((c).association).state != 3)) {
+        stp_endpoint_ready_dirty(e, r)
+        if ((p).replacement == (slot + (1).(uint64))) {
+            (p).replacement = (0).(uint64)
+        }
+        (r).active = (6).(uint64)
+        stp_connection_close(((r).connection).(*Stp_Connection), now, (1).(uint64))
+        if ((((r).connection).(*Stp_Connection)).initialized == 0) {
+            (r).active = (0).(uint64)
+        }
+    }
+}
+
+func stp_endpoint_replacement_tx(e *Stp_Endpoint, slot uint64, now uint64) bool {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    if ((p).active == 1) {
+        return true
+    }
+    if ((p).active != 5) {
+        return false
+    }
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if (((c).initialized == 0) || (((c).association).state != 2)) {
+        return false
+    }
+    if (stp_association_handshake_due(*((c).association), now) == 1) {
+        if (stp_math_sub(now, (e).replacement_response_start) >= 1000000000) {
+            (e).replacement_response_start = now
+            (e).replacement_response_used = (0).(uint64)
+        }
+        if ((e).replacement_response_used >= 64) {
+            (c).transmit_len = (0).(uint64)
+            (c).locally_blocked = false
+            stp_association_handshake_sent(*((c).association), now)
+            return false
+        }
+        (e).replacement_response_used += (1).(uint64)
+        return true
+    }
+    return false
+}
+
+// Retires peer slot's live association for its replacement candidate (whose
+// connection is ready): Disconnected(Replaced), then Connected, and the swap.
+// The caller checked two free pending events and event-ring space.
+func stp_endpoint_replacement_promote(e *Stp_Endpoint, slot uint64, now uint64) void {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    var spare uint64 = ((p).replacement - (1).(uint64))
+    var r *Stp_Endpoint_Peer = *(((e).peers)[spare])
+    var fresh *Stp_Connection = ((r).connection).(*Stp_Connection)
+    var _local_13 [1]Stp_Endpoint_Event
+    var event *Stp_Endpoint_Event = ((_local_13).data).(*Stp_Endpoint_Event)
+    stp_zero[Stp_Endpoint_Event](event)
+    (event).kind = (3).(uint64)
+    (event).reason = STP_DISCONNECT_REPLACED
+    stp_copy((*((event).address)).([*]uint8), (*((p).address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+    (event).peer = (p).key
+    (event).magic2 = (p).magic2
+    stp_copy((event).handshake_hash.data, (p).handshake_hash.data, 64)
+    stp_endpoint_pending(e, event)
+    var association uint64 = ((e).association_serial + (1).(uint64))
+    (event).kind = (1).(uint64)
+    (event).reason = (0).(uint64)
+    (event).generation = association
+    (event).magic2 = ((fresh).association).magic2
+    (event).network_epoch = ((e).network_epoch + (1).(uint64))
+    stp_copy((*(((event).handshake_hash)[0])).([*]uint8), (*((((fresh).association).handshake_hash)[0])).([*]uint8), (64).(uint64))
+    stp_endpoint_pending(e, event)
+    stp_endpoint_ready_dirty(e, p)
+    stp_endpoint_ready_dirty(e, r)
+    var old [*]uint8 = (p).connection
+    var config [*]uint8 = (p).config
+    (p).connection = (r).connection
+    (p).config = (r).config
+    (r).connection = old
+    (r).config = config
+    (p).generation += (1).(uint64)
+    (e).association_serial = association
+    (p).association = association
+    (e).network_epoch += (1).(uint64)
+    (p).send_epoch = (e).network_epoch
+    (p).registered = (1).(uint64)
+    (p).connecting = (0).(uint64)
+    (p).replacement = (0).(uint64)
+    (p).replacement_parent = (1).(uint64)
+    (p).peer_hello_valid = (r).peer_hello_valid
+    stp_copy((*(((p).peer_hello_digest)[0])).([*]uint8), (*(((r).peer_hello_digest)[0])).([*]uint8), (32).(uint64))
+    (p).magic2 = ((fresh).association).magic2
+    stp_copy((*(((p).handshake_hash)[0])).([*]uint8), (*((((fresh).association).handshake_hash)[0])).([*]uint8), (64).(uint64))
+    (r).active = (6).(uint64)
+    (r).registered = (0).(uint64)
+    (r).connecting = (0).(uint64)
+    stp_connection_close((old).(*Stp_Connection), now, (1).(uint64))
+    stp_connection_handshake_ready(fresh, now)
+    (fresh).connected_event = (0).(uint64)
+    stp_endpoint_flush(e)
+}
+
+func stp_endpoint_replacement_open(e *Stp_Endpoint, slot uint64, packet *Stp_Udp_Packet, output [*]uint8, nonce *uint64) uint64 {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    if ((p).replacement == 0) {
+        return (0).(uint64)
+    }
+    var spare uint64 = ((p).replacement - (1).(uint64))
+    var live *Stp_Connection = ((p).connection).(*Stp_Connection)
+    var observed uint64 = (packet).timestamp_ns
+    if (((live).config).monotonic_clock != null) {
+        observed = ((live).config).monotonic_clock()
+    }
+    stp_endpoint_replacement_service(e, spare, observed)
+    if ((((((p).replacement == 0) || ((e).pending_count != 0)) || ((((e).pending).count).(uint64) < 2)) || (stp_ring_has_space(((e).port).events) == false)) || ((e).association_serial == (0xffff_ffff_ffff_ffff).(uint64))) {
+        return (0).(uint64)
+    }
+    var r *Stp_Endpoint_Peer = *(((e).peers)[spare])
+    var fresh *Stp_Connection = ((r).connection).(*Stp_Connection)
+    if (((fresh).initialized == 0) || (((fresh).association).state != 2)) {
+        return (0).(uint64)
+    }
+    var status uint64 = stp_association_open(*((fresh).association), (packet).timestamp_ns, (packet).data, (packet).length, output, nonce)
+    if (status == 0) {
+        return (0).(uint64)
+    }
+    stp_endpoint_replacement_promote(e, slot, (packet).timestamp_ns)
+    if ((p).replacement_parent != 0) {
+        stp_atomic_add(*(((e).port).receive_dropped_full), (1).(uint64))
+        return (1).(uint64)
+    }
+    return (status & (15).(uint64))
+}
+
+// pqIK3 initiator self-migration (PROTOCOL.md 3.6, Rust service_pq_migration):
+// every interval the initiator of a connected pq association redials the same
+// responder from this association's path, with the blob of the original
+// handshake and only the current magic2 offered. The old association runs on
+// untouched until a fresh one replaces it; a failed attempt only counts.
+#local func pq_migration_interval(e *Stp_Endpoint) uint64 {
+    if (e).pq_migration_interval_ns == 0 { return 3600000000000 }
+    return (e).pq_migration_interval_ns
+}
+
+func stp_endpoint_pq_migration_service(e *Stp_Endpoint, slot uint64, now uint64, default_entropy func(p0 [*]uint8, p1 uint64) bool) void {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    if (p).active != 1 { return }
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    var a *Stp_Association = *((c).association)
+    if (c).initialized == 0 || (a).state != 3 || (a).mig_due == 0 || (a).magic1 != STP_PQ3_MAGIC1 { return }
+    if !(a).mig_scheduled {
+        (a).mig_scheduled = true
+        (a).mig_due = stp_math_add((a).connected_ns, pq_migration_interval(e))
+    }
+    if (a).mig != null {
+        if now > (a).mig_deadline {
+            stp_pq_hs_release((a).mig)
+            (a).mig = null
+            stp_atomic_add(*(((e).port).pq_migration_failures), 1)
+        }
+        return
+    }
+    if now < (a).mig_due { return }
+    (a).mig_due = stp_math_add(now, pq_migration_interval(e))
+    var id *Stp_Endpoint_Identity = *((p).identity)
+    if (id).magic != STP_PQ3_MAGIC1 || (id).pq == null || (p).replacement != 0 { return }
+    var s = stp_pq_hs_claim()
+    if s == null {
+        (a).mig_due = stp_math_add(now, 1000000000) // every handshake slot busy: retry soon
+        return
+    }
+    var entropy [200]uint8
+    defer { stp_crypto_wipe(entropy.data, 200) }
+    if !stp_endpoint_owner_entropy(e, entropy.data, 200, default_entropy) {
+        stp_pq_hs_release(s)
+        stp_atomic_add(*(((e).port).pq_migration_failures), 1)
+        return
+    }
+    var only Stp_Applications
+    stp_zero[Stp_Applications](*only)
+    only.count = 1
+    only.ids[0] = (a).magic2
+    var offer [513]uint8
+    stp_build_pq_offer_applications(offer.data, *only)
+    stp_pq_hs_start_blob(s, (id).pq, (a).remote_public.data, (a).pq_blob.data, offer.data, entropy.data)
+    (a).mig = s
+    var timeout = (e).pq_migration_timeout_ns
+    if timeout == 0 { timeout = 30000000000 }
+    (a).mig_deadline = stp_math_add(now, timeout)
+    stp_atomic_add(*(((e).port).pq_migrations_started), 1)
+}
+
+// A datagram the live association could not open: a ServerHello fragment of
+// its migration attempt? Completion replaces the association. True when the
+// datagram was a fragment of the attempt.
+func stp_endpoint_pq_migration_input(e *Stp_Endpoint, slot uint64, packet *Stp_Udp_Packet) bool {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    var a *Stp_Association = *((c).association)
+    if (a).state != 3 || (a).mig == null || (p).replacement != 0 || (packet).length < 6 {
+        return false
+    }
+    if stp_load_le((packet).data, 2) != (a).remote_prefix { return false }
+    // Completion needs room for Disconnected(Replaced) + Connected; without it the
+    // fragment is left unconsumed and the responder's next copy completes.
+    if (e).pending_count != 0 || ((e).pending).count.(uint64) < 2 || !stp_ring_has_space(((e).port).events) || (e).association_serial == 0xffff_ffff_ffff_ffff {
+        return false
+    }
+    var now uint64 = (packet).timestamp_ns
+    var _est [1]Stp_Pq3_Established
+    defer { stp_crypto_zero[Stp_Pq3_Established](*(_est[0])) }
+    var choice [8]uint8
+    var step = stp_pq_hs_input((a).mig, (packet).data, (packet).length, now, *(_est[0]), choice.data)
+    if step != 2 {
+        if step == 3 {
+            stp_pq_hs_release((a).mig)
+            (a).mig = null
+            stp_atomic_add(*(((e).port).pq_migration_failures), 1)
+        }
+        return step != 0
+    }
+    stp_pq_hs_release((a).mig)
+    (a).mig = null
+    var selected uint64 = stp_load_le(choice.data, 8)
+    var id *Stp_Endpoint_Identity = *((p).identity)
+    var reserved uint64 = 0
+    if selected == (a).magic2 {
+        reserved = stp_endpoint_replacement_reserve(e, slot, id, (a).remote_public.data, selected, now)
+    }
+    if reserved == 0 {
+        stp_atomic_add(*(((e).port).pq_migration_failures), 1)
+        return true
+    }
+    var r *Stp_Endpoint_Peer = *(((e).peers)[(reserved - 1)])
+    var rc *Stp_Connection = ((r).connection).(*Stp_Connection)
+    var okay = stp_connection_init(rc, ((r).config).(*Stp_Connection_Config), now)
+    if okay {
+        stp_copy((*(((rc).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), sizeof(Stp_Applications).(uint64))
+        okay = stp_association_install_pq(*((rc).association), (a).local_public.data, (a).remote_public.data, *(_est[0]), selected, (a).pq_blob.data, stp_math_add(now, pq_migration_interval(e)), now, *(((rc).config).applications))
+    }
+    if !okay {
+        (p).replacement = 0
+        (r).active = 6
+        stp_connection_close(rc, now, 1)
+        stp_atomic_add(*(((e).port).pq_migration_failures), 1)
+        return true
+    }
+    stp_copy((r).local_ip.data, (packet).local_ip.data, 16)
+    stp_endpoint_replacement_promote(e, slot, now)
+    stp_atomic_add(*(((e).port).pq_migrations), 1)
+    return true
+}

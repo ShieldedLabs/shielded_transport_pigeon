@@ -1,0 +1,15 @@
+# Rust interop peer for the Eight STP tests, built against ../../../stp_rust.
+#   CARGO_TARGET_DIR=stp_eight/build/rust_peer cargo build --release \
+#     --manifest-path stp_eight/tests/rust_peer/Cargo.toml
+[package]
+name = "stp_eight_rust_peer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+shielded_transport_pigeon = { path = "../../../stp_rust" }
+curve25519-dalek = "4.1.3"
+
+[workspace]

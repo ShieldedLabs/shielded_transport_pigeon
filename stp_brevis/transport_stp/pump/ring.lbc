@@ -1,0 +1,49 @@
+// Ordered SPSC ring, port of pump/ring.rs at fc4d161c (MIT).
+// Exactly one producer and one consumer; calls on either side may not overlap.
+// Caller owns storage and record destruction. Successful push copies a record
+// (ownership transfer); failed push does not touch it. Peek borrow ends at pop.
+#invocā "../../fulcra/stp_atomic.lbc"
+#invocā "../../fulcra/stp_ring_native.lbc"
+#vulgā plexus Stp_Ring {
+   n64 head; [7]n64 head_padding;
+   n64 tail; [7]n64 tail_padding;
+   @n8 storage; n64 capacity; n64 stride;
+}
+#vulgā prōcēdūra stp_ring_init(@Stp_Ring r; @n8 storage; n64 capacity; n64 stride; -> n1;)
+{
+   sī capacity == 0 || capacity > 65536 || (capacity & (capacity - 1)) != 0 || stride == 0 || storage == 0 { #refer 0; }
+   r.head% = 0; r.tail% = 0; r.storage% = storage; r.capacity% = capacity; r.stride% = stride;
+   #refer 1;
+}
+#vulgā prōcēdūra stp_ring_has_space(@Stp_Ring r; -> n1;)
+{ #refer stp_atomic_load(r.tail,) - stp_atomic_load(r.head,) < r.capacity%; }
+#vulgā prōcēdūra stp_ring_has_value(@Stp_Ring r; -> n1;)
+{ #refer stp_atomic_load(r.tail,) != stp_atomic_load(r.head,); }
+#vulgā prōcēdūra stp_ring_push(@Stp_Ring r; @n8 record; -> n1;)
+{ #refer stp_ring_native_push((@n8)r, record,); }
+#vulgā prōcēdūra stp_ring_peek(@Stp_Ring r; -> @n8;)
+{
+   n64 head = stp_atomic_load(r.head,);
+   sī head == stp_atomic_load(r.tail,) { #refer 0; }
+   #refer r.storage% + (@n8)((head & (r.capacity% - 1)) * r.stride%);
+}
+// The consumer can copy the peeked record itself and then commit without a copy.
+#vulgā prōcēdūra stp_ring_commit(@Stp_Ring r; -> n1;)
+{
+   n64 head = stp_atomic_load(r.head,);
+   sī head == stp_atomic_load(r.tail,) { #refer 0; }
+   stp_atomic_store(r.head, head + 1,); #refer 1;
+}
+#vulgā prōcēdūra stp_ring_pop(@Stp_Ring r; @n8 record; -> n1;)
+{ #refer stp_ring_native_pop((@n8)r, record,); }
+// Consumer only: published records not yet popped, and a borrow of the i-th of
+// them (0 = head). The producer never rewrites a published record, so the
+// consumer may update one in place before it pops it.
+#vulgā prōcēdūra stp_ring_count(@Stp_Ring r; -> n64;)
+{ #refer stp_atomic_load(r.tail,) - stp_atomic_load(r.head,); }
+#vulgā prōcēdūra stp_ring_at(@Stp_Ring r; n64 i; -> @n8;)
+{
+   n64 head = stp_atomic_load(r.head,);
+   sī i >= stp_atomic_load(r.tail,) - head { #refer 0; }
+   #refer r.storage% + (@n8)(((head + i) & (r.capacity% - 1)) * r.stride%);
+}

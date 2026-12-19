@@ -1,0 +1,347 @@
+// Ported from noise.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "wire"
+using #import _ "crypto/wipe"
+using #import _ "crypto/blake2b"
+using #import _ "crypto/x25519"
+using #import _ "crypto/chacha20_poly1305"
+type Stp_Noise struct {
+    h [64]uint8
+    ck [64]uint8
+    key [32]uint8
+    nonce uint64
+    secret [32]uint8
+    public_key [32]uint8
+    ephemeral [32]uint8
+    remote [32]uint8
+    remote_ephemeral [32]uint8
+    stage uint64
+    applications Stp_Applications
+    magic2 uint64
+}
+
+type Stp_Noise_Result struct {
+    outgoing [32]uint8
+    incoming [32]uint8
+    handshake_hash [64]uint8
+    remote [32]uint8
+    valid bool
+    magic2 uint64
+}
+
+// LB stp_noise_erase_keys: private keys and chain state wiped, nonce reset.
+#local func stp_noise_erase(s *Stp_Noise) void {
+    stp_crypto_wipe(s.secret.data, 32); stp_crypto_wipe(s.ephemeral.data, 32)
+    stp_crypto_wipe(s.key.data, 32); stp_crypto_wipe(s.ck.data, 64)
+    (s).nonce = (0).(uint64)
+}
+
+// Failed/abandoned handshake: erase private keys and chain state, stage 0 (retry-impossible).
+func stp_noise_abort(s *Stp_Noise) void {
+    stp_noise_erase(s)
+    (s).stage = (0).(uint64)
+    (s).magic2 = (0).(uint64)
+}
+
+#local func stp_noise_mix_hash(s *Stp_Noise, input [*]uint8, len uint64) void {
+    var _local_1 [1024]uint8
+    defer { stp_crypto_zero[[1024]uint8](*_local_1) }
+    var joined []uint8 = _local_1[:]
+    stp_copy(((joined).data).([*]uint8), (s).h.data, (64).(uint64))
+    stp_copy((((joined).data + 64)).([*]uint8), input, len)
+    stp_blake2b((joined).data, ((64).(uint64) + len), (s).h.data)
+}
+
+#local func stp_noise_hkdf(ck64 [*]uint8, input [*]uint8, len uint64, out1 [*]uint8, out2 [*]uint8) void {
+    var _local_2 [64]uint8
+    defer { stp_crypto_zero[[64]uint8](*_local_2) }
+    var temp []uint8 = _local_2[:]
+    var _local_3 [65]uint8
+    defer { stp_crypto_zero[[65]uint8](*_local_3) }
+    var buf []uint8 = _local_3[:]
+    stp_hmac_blake2b(ck64, 64, input, len, (temp).data)
+    (buf)[0] = (1).(uint8)
+    stp_hmac_blake2b((temp).data, 64, (buf).data, 1, out1)
+    stp_copy(((buf).data).([*]uint8), out1, (64).(uint64))
+    (buf)[64] = (2).(uint8)
+    stp_hmac_blake2b((temp).data, 64, (buf).data, 65, out2)
+    stp_crypto_wipe(((temp).data).([*]uint8), ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe(((buf).data).([*]uint8), ((65).(uint64) * sizeof(uint8).(uint64)))
+}
+
+#local func stp_noise_mix_key(s *Stp_Noise, dh32 [*]uint8) void {
+    var _local_4 [64]uint8
+    defer { stp_crypto_zero[[64]uint8](*_local_4) }
+    var first []uint8 = _local_4[:]
+    var _local_5 [64]uint8
+    defer { stp_crypto_zero[[64]uint8](*_local_5) }
+    var second []uint8 = _local_5[:]
+    stp_noise_hkdf((s).ck.data, dh32, (32).(uint64), ((first).data).([*]uint8), ((second).data).([*]uint8))
+    stp_copy((s).ck.data, ((first).data).([*]uint8), (64).(uint64))
+    stp_copy((s).key.data, ((second).data).([*]uint8), (32).(uint64))
+    (s).nonce = (0).(uint64)
+    stp_crypto_wipe(((first).data).([*]uint8), ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe(((second).data).([*]uint8), ((64).(uint64) * sizeof(uint8).(uint64)))
+}
+
+func stp_noise_nonce(n uint64, out12 [*]uint8) void {
+    stp_crypto_wipe(out12, ((4).(uint64) * sizeof(uint8).(uint64)))
+    stp_store_le((out12 + 4), (8).(uint64), n)
+}
+
+func stp_noise_rekey(key32 [*]uint8, out32 [*]uint8) void {
+    var _local_6 [12]uint8
+    defer { stp_crypto_zero[[12]uint8](*_local_6) }
+    var nonce []uint8 = _local_6[:]
+    var _local_7 [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*_local_7) }
+    var zero []uint8 = _local_7[:]
+    var _local_8 [16]uint8
+    defer { stp_crypto_zero[[16]uint8](*_local_8) }
+    var tag []uint8 = _local_8[:]
+    stp_noise_nonce((0xffff_ffff_ffff_ffff).(uint64), ((nonce).data).([*]uint8))
+    stp_crypto_wipe(((zero).data).([*]uint8), ((32).(uint64) * sizeof(uint8).(uint64)))
+    chacha20_poly1305_encrypt(key32, (nonce).data, null, 0, (zero).data, 32, out32, (tag).data)
+    stp_crypto_wipe(((zero).data).([*]uint8), ((32).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe(((tag).data).([*]uint8), ((16).(uint64) * sizeof(uint8).(uint64)))
+}
+
+#local func stp_noise_encrypt_hash(s *Stp_Noise, input [*]uint8, len uint64, output [*]uint8) void {
+    var _local_9 [12]uint8
+    defer { stp_crypto_zero[[12]uint8](*_local_9) }
+    var nonce []uint8 = _local_9[:]
+    stp_noise_nonce((s).nonce, ((nonce).data).([*]uint8))
+    chacha20_poly1305_encrypt((s).key.data, (nonce).data, (s).h.data, 64, input, len, output, (output + len))
+    (s).nonce += (1).(uint64)
+    stp_noise_mix_hash(s, output, (len + (16).(uint64)))
+}
+
+#local func stp_noise_decrypt_hash(s *Stp_Noise, input [*]uint8, len uint64, output [*]uint8) bool {
+    var _local_10 [12]uint8
+    defer { stp_crypto_zero[[12]uint8](*_local_10) }
+    var nonce []uint8 = _local_10[:]
+    stp_noise_nonce((s).nonce, ((nonce).data).([*]uint8))
+    if (chacha20_poly1305_decrypt((s).key.data, (nonce).data, (s).h.data, 64, input, len, output, (input + len)) == false) {
+        (s).stage = (0).(uint64)
+        return false
+    }
+    (s).nonce += (1).(uint64)
+    stp_noise_mix_hash(s, input, (len + (16).(uint64)))
+    return true
+}
+
+#local func stp_noise_init(s *Stp_Noise, secret32 [*]uint8, public32 [*]uint8, ephemeral32 [*]uint8, responder32 [*]uint8) void {
+    var name string = "Noise_IK_25519_ChaChaPoly_BLAKE2b"
+    stp_crypto_wipe((s).h.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_copy((s).h.data, ((name).data).([*]uint8), ((name).count).(uint64))
+    stp_copy((s).ck.data, (s).h.data, (64).(uint64))
+    var _local_11 [6]uint8
+    defer { stp_crypto_zero[[6]uint8](*_local_11) }
+    var prologue []uint8 = _local_11[:]
+    stp_store_le(((prologue).data).([*]uint8), (6).(uint64), STP_MAGIC1_NOISE)
+    stp_noise_mix_hash(s, ((prologue).data).([*]uint8), (6).(uint64))
+    stp_noise_mix_hash(s, responder32, (32).(uint64))
+    stp_copy((s).secret.data, secret32, (32).(uint64))
+    stp_copy((s).ephemeral.data, ephemeral32, (32).(uint64))
+    stp_copy((s).public_key.data, public32, (32).(uint64))
+    (s).nonce = (0).(uint64)
+    (s).stage = (0).(uint64)
+    (s).magic2 = (0).(uint64)
+}
+
+#local func stp_noise_dh(s *Stp_Noise, secret32 [*]uint8, remote32 [*]uint8) bool {
+    var _local_12 [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*_local_12) }
+    var dh []uint8 = _local_12[:]
+    if (stp_x25519(secret32, remote32, (dh).data) == false) {
+        (s).stage = (0).(uint64)
+        return false
+    }
+    stp_noise_mix_key(s, ((dh).data).([*]uint8))
+    stp_crypto_wipe(((dh).data).([*]uint8), ((32).(uint64) * sizeof(uint8).(uint64)))
+    return true
+}
+
+#local func stp_noise_split(s *Stp_Noise, initiator bool, r *Stp_Noise_Result) void {
+    var _local_13 [64]uint8
+    defer { stp_crypto_zero[[64]uint8](*_local_13) }
+    var first []uint8 = _local_13[:]
+    var _local_14 [64]uint8
+    defer { stp_crypto_zero[[64]uint8](*_local_14) }
+    var second []uint8 = _local_14[:]
+    stp_noise_hkdf((s).ck.data, null, (0).(uint64), ((first).data).([*]uint8), ((second).data).([*]uint8))
+    if initiator {
+        stp_noise_rekey(((first).data).([*]uint8), (r).outgoing.data)
+        stp_noise_rekey(((second).data).([*]uint8), (r).incoming.data)
+    } else {
+        stp_noise_rekey(((second).data).([*]uint8), (r).outgoing.data)
+        stp_noise_rekey(((first).data).([*]uint8), (r).incoming.data)
+    }
+    stp_copy((r).handshake_hash.data, (s).h.data, (64).(uint64))
+    stp_copy((r).remote.data, (s).remote.data, (32).(uint64))
+    (r).valid = true
+    (r).magic2 = (s).magic2
+    stp_crypto_wipe(((first).data).([*]uint8), ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe(((second).data).([*]uint8), ((64).(uint64) * sizeof(uint8).(uint64)))
+    (s).stage = (3).(uint64)
+    stp_noise_erase(s)
+}
+
+// public32 MUST be X25519(secret32, 9) (the cached identity key).
+func stp_noise_initiate_applications(s *Stp_Noise, secret32 [*]uint8, public32 [*]uint8, ephemeral32 [*]uint8, responder32 [*]uint8, out359 [*]uint8, applications *Stp_Applications) bool {
+    (s).stage = (0).(uint64)
+    defer { if s.stage != 1 { stp_noise_abort(s); stp_crypto_wipe(out359, 359) } }
+    if ((stp_applications_valid(applications) == false) || ((applications).count > STP_OFFER_SLOTS)) {
+        return false
+    }
+    (s).applications = (applications).*
+    stp_noise_init(s, secret32, public32, ephemeral32, responder32)
+    stp_copy((s).remote.data, responder32, (32).(uint64))
+    stp_store_le(out359, (6).(uint64), STP_MAGIC1_NOISE)
+    stp_x25519_public(ephemeral32, (out359 + 6))
+    stp_noise_mix_hash(s, (out359 + 6), (32).(uint64))
+    if (stp_noise_dh(s, ephemeral32, responder32) == false) {
+        return false
+    }
+    stp_noise_encrypt_hash(s, (s).public_key.data, (32).(uint64), (out359 + 38))
+    if (stp_noise_dh(s, secret32, responder32) == false) {
+        return false
+    }
+    var _local_15 [257]uint8
+    defer { stp_crypto_zero[[257]uint8](*_local_15) }
+    var offer []uint8 = _local_15[:]
+    stp_build_offer_applications(((offer).data).([*]uint8), *((s).applications))
+    stp_noise_encrypt_hash(s, ((offer).data).([*]uint8), (257).(uint64), (out359 + 86))
+    (s).stage = (1).(uint64)
+    return true
+}
+
+// public32 MUST be X25519(secret32, 9) (the cached identity key).
+func stp_noise_respond_applications(s *Stp_Noise, secret32 [*]uint8, public32 [*]uint8, ephemeral32 [*]uint8, input [*]uint8, len uint64, out62 [*]uint8, r *Stp_Noise_Result, applications *Stp_Applications) bool {
+    stp_crypto_zero[Stp_Noise_Result](r)
+    (s).stage = (0).(uint64)
+    // Responder scratch is never retryable: every exit erases the copied private
+    // keys and symmetric key material (LB stp_noise_erase_keys).
+    defer { stp_noise_erase(s) }
+    if (stp_applications_valid(applications) == false) {
+        return false
+    }
+    (s).applications = (applications).*
+    if (len != 359) {
+        return false
+    }
+    if (stp_load_le(input, (6).(uint64)) != STP_MAGIC1_NOISE) {
+        return false
+    }
+    stp_noise_init(s, secret32, public32, ephemeral32, public32)
+    stp_copy((s).remote_ephemeral.data, (input + 6), (32).(uint64))
+    stp_noise_mix_hash(s, (s).remote_ephemeral.data, (32).(uint64))
+    if (stp_noise_dh(s, secret32, (s).remote_ephemeral.data) == false) {
+        return false
+    }
+    if (stp_noise_decrypt_hash(s, (input + 38), (32).(uint64), (s).remote.data) == false) {
+        return false
+    }
+    if (stp_noise_dh(s, secret32, (s).remote.data) == false) {
+        return false
+    }
+    var _local_17 [257]uint8
+    defer { stp_crypto_zero[[257]uint8](*_local_17) }
+    var offer []uint8 = _local_17[:]
+    if (stp_noise_decrypt_hash(s, (input + 86), (257).(uint64), ((offer).data).([*]uint8)) == false) {
+        return false
+    }
+    var _local_18 [1]uint64
+    var chosen *uint64 = ((_local_18).data).(*uint64)
+    if (stp_negotiate_offer_applications(((offer).data).([*]uint8), (257).(uint64), *((s).applications), chosen) == false) {
+        (s).stage = (0).(uint64)
+        return false
+    }
+    (s).magic2 = (chosen).*
+    stp_store_le(out62, (6).(uint64), ((0xffff_ffff_0000).(uint64) | stp_prefix(public32)))
+    stp_x25519_public(ephemeral32, (out62 + 6))
+    stp_noise_mix_hash(s, (out62 + 6), (32).(uint64))
+    if (stp_noise_dh(s, ephemeral32, (s).remote_ephemeral.data) == false) {
+        return false
+    }
+    if (stp_noise_dh(s, ephemeral32, (s).remote.data) == false) {
+        return false
+    }
+    var _local_19 [8]uint8
+    defer { stp_crypto_zero[[8]uint8](*_local_19) }
+    var choice []uint8 = _local_19[:]
+    stp_store_le(((choice).data).([*]uint8), (8).(uint64), (chosen).*)
+    stp_noise_encrypt_hash(s, ((choice).data).([*]uint8), (8).(uint64), (out62 + 38))
+    stp_noise_split(s, false, r)
+    return true
+}
+
+func stp_noise_finish(s *Stp_Noise, input [*]uint8, len uint64, r *Stp_Noise_Result) bool {
+    stp_crypto_zero[Stp_Noise_Result](r)
+    if (((s).stage != 1) || (len != 62)) {
+        return false
+    }
+    if (stp_load_le(input, (6).(uint64)) != ((0xffff_ffff_0000).(uint64) | stp_prefix((s).remote.data))) {
+        return false
+    }
+    var _local_20 [160]uint8
+    defer { stp_crypto_zero[[160]uint8](*_local_20) }
+    var saved []uint8 = _local_20[:]
+    stp_copy(((saved).data).([*]uint8), (s).h.data, (64).(uint64))
+    stp_copy((((saved).data + 64)).([*]uint8), (s).ck.data, (64).(uint64))
+    stp_copy((((saved).data + 128)).([*]uint8), (s).key.data, (32).(uint64))
+    var saved_nonce uint64 = (s).nonce
+    var restore bool = true
+    defer {
+        if restore {
+            stp_copy((s).h.data, ((saved).data).([*]uint8), (64).(uint64))
+            stp_copy((s).ck.data, (((saved).data + 64)).([*]uint8), (64).(uint64))
+            stp_copy((s).key.data, (((saved).data + 128)).([*]uint8), (32).(uint64))
+            (s).nonce = saved_nonce
+            (s).stage = (1).(uint64)
+        }
+        stp_crypto_wipe(((saved).data).([*]uint8), ((160).(uint64) * sizeof(uint8).(uint64)))
+    }
+    stp_copy((s).remote_ephemeral.data, (input + 6), (32).(uint64))
+    stp_noise_mix_hash(s, (s).remote_ephemeral.data, (32).(uint64))
+    if (stp_noise_dh(s, (s).ephemeral.data, (s).remote_ephemeral.data) == false) {
+        return false
+    }
+    if (stp_noise_dh(s, (s).secret.data, (s).remote_ephemeral.data) == false) {
+        return false
+    }
+    var _local_21 [8]uint8
+    defer { stp_crypto_zero[[8]uint8](*_local_21) }
+    var choice []uint8 = _local_21[:]
+    if (stp_noise_decrypt_hash(s, (input + 38), (8).(uint64), ((choice).data).([*]uint8)) == false) {
+        return false
+    }
+    restore = false
+    var chosen uint64 = stp_load_le(((choice).data).([*]uint8), (8).(uint64))
+    if (stp_applications_contains(*((s).applications), chosen) == false) {
+        stp_noise_abort(s)
+        return false
+    }
+    (s).magic2 = chosen
+    stp_noise_split(s, true, r)
+    return true
+}
+
+func stp_noise_initiate(s *Stp_Noise, secret32 [*]uint8, ephemeral32 [*]uint8, responder32 [*]uint8, out359 [*]uint8) bool {
+    var _local_22 [1]Stp_Applications
+    var a *Stp_Applications = ((_local_22).data).(*Stp_Applications)
+    stp_applications_default(a)
+    var _pub [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*_pub) }
+    stp_x25519_public(secret32, _pub.data)
+    return stp_noise_initiate_applications(s, secret32, _pub.data, ephemeral32, responder32, out359, a)
+}
+
+func stp_noise_respond(s *Stp_Noise, secret32 [*]uint8, ephemeral32 [*]uint8, input [*]uint8, len uint64, out62 [*]uint8, r *Stp_Noise_Result) bool {
+    var _local_23 [1]Stp_Applications
+    var a *Stp_Applications = ((_local_23).data).(*Stp_Applications)
+    stp_applications_default(a)
+    var _pub [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*_pub) }
+    stp_x25519_public(secret32, _pub.data)
+    return stp_noise_respond_applications(s, secret32, _pub.data, ephemeral32, input, len, out62, r, a)
+}

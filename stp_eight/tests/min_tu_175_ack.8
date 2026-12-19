@@ -1,0 +1,65 @@
+// STP minimum TU 175, ACK feedback: at TU 175 a receiver ACKs every 50 packets
+// or 10 ms, so below about 5000 packets/s its ACKs are timer-driven. Its feedback
+// pages go round-robin, one page per ACK. Crossing a 960-packet page while the old
+// page still repeated reported the new page only every other ACK: those packets
+// waited about 20 ms, past the sender's loss timeout (SRTT + 1 ms, SRTT being about
+// the 10 ms ACK delay). Every one was judged lost and then acknowledged, the loss
+// events cut the rate, the slower rate kept the ACKs timer-driven, and a 3 MB
+// message at 175 bytes took 15-20 s instead of 3-7 s. This drives the receiver
+// with a 3 MB message's worth of 175-byte packets at 1600 packets/s, sends an
+// ACK whenever one is due, and checks that every packet is in the first ACK
+// that is due after its arrival: none waits past the 10 ms ACK delay.
+//   8.exe stp_eight/tests/min_tu_175_ack.8 -out build/tests/min_tu_175_ack -run
+using #import _ "../stp/ack"
+using #import _ "../stp/wire"
+#import fmt "format"
+
+#local var r Stp_Ack_Receiver
+#local var arrived [32768]uint64
+#local var reported [32768]bool
+
+func main() void {
+    stp_ack_receiver_init(*r)
+    var packets uint64 = 3000000 / STP_MIN_SYMBOL_BYTES + 1000
+    assert(packets < 32768)
+    var gap_ns uint64 = 625000
+    var now uint64 = 1000000000
+    var timer uint64 = 0xffff_ffff_ffff_ffff
+    var next uint64 = 0
+    var low uint64 = 0
+    var acks uint64 = 0
+    var worst uint64 = 0
+    var a Stp_Bitmap_Ack
+    for low < packets {
+        var arrival = now + 1000000000
+        if next < packets { arrival = 1000000000 + next * gap_ns }
+        if next < packets && arrival <= timer {
+            now = arrival
+            arrived[next] = now
+            assert(stp_ack_receive(*r, next, now, false, *timer, 100, STP_MIN_TU_BYTES))
+            next += 1
+            continue
+        }
+        // The connection sends once now > ack_timer.
+        assert(timer != 0xffff_ffff_ffff_ffff)
+        now = timer + 1
+        stp_ack_snapshot(*r, now, *a)
+        for seq := low; seq < next {
+            if !reported[seq] && (seq == a.sample_seq || stp_ack_contains(*a, seq)) {
+                reported[seq] = true
+                var wait = now - arrived[seq]
+                if wait > worst { worst = wait }
+            }
+            seq += 1
+        }
+        for low < next && reported[low] { low += 1 }
+        stp_ack_sent(*r, now)
+        timer = stp_ack_feedback_deadline(*r, now)
+        acks += 1
+        assert(acks < 100000)
+    }
+    fmt.Println("{} packets at 175 B, {} ACKs, worst receipt wait {} us", packets, acks, worst / 1000)
+    // The 10 ms ACK delay plus one arrival gap and the strict-later send.
+    assert(worst <= 10000000 + gap_ns + 2)
+    fmt.Println("min TU 175 ACK feedback: passed")
+}

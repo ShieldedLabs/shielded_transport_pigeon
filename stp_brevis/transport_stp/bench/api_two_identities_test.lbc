@@ -1,0 +1,120 @@
+// api_two_identities_test: one client endpoint (one UDP port) dials the SAME server
+// twice at the same time, from two client identities, and checks both associations
+// carry a message each way, each arriving on its own association.
+//   clb "$PWD/" "$PWD/transport_stp/bench/api_two_identities_test.lbc" /tmp/api_two_identities_test -r --ai --target_linux_nolibc
+//   timeout 120 /tmp/api_two_identities_test      prints "ok api_two_identities_test"
+// A record of STP behaviour, not a request to change it: the concurrent check FAILS
+// by design. An endpoint keys an association by the remote alone (stp_endpoint_key,
+// endpoint.lbc), so the second identity's connect ends STP_CONNECT_ALREADY_CONNECTED.
+// The sequential phase (disconnect, then a new identity to the same server) passes
+// after a retry. Two identities to one server need two endpoints: the Cursus browser
+// runs one endpoint (one UDP port) per tab, all on the process's one Serenum address.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_two_identities_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+plexus Side {
+   @n8 mem; @STPCtx sctx; [4][64]n8 hash; [4][32]n8 got; [4]n64 got_len; n64 connected; n64 failed; n64 messages;
+}
+variābilis [2]Side sides;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL api_two_identities_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra clock(-> n64;) { #refer stp_now(); }
+prōcēdūra same(@n8 a; @n8 b; n64 n; -> n1;) { dum n64 i=0; i<n { sī (a+(@n8)i)%!=(b+(@n8)i)% { #refer 0; } i+=1; } #refer 1; }
+prōcēdūra identity(@Stp_Endpoint_Identity id; n64 seed;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,);
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(seed*37+i+1); i+=1; }
+   stp_x25519_public(id.secret[0],id.public_key[0],);
+}
+prōcēdūra start(@Side s; n64 port;)
+{
+   s.mem%=stp_linux_memory_init(1073741824,268435456,); adfirmā(s.mem%,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   c.linux_port%=port; stp_context_config_default(c,2_000_000,);
+   s.sctx%=stp_context_init_linux(s.mem%,c,); check(s.sctx%!=0 && stp_local_port(s.sctx%,)!=0,"context",);
+}
+prōcēdūra pump_one(@Side s;)
+{
+   @STPCtx sctx=s.sctx%;
+   stp_linux_pump_ingest(sctx,64,clock()+1000000,);
+   stp_linux_pump_epoch(sctx,clock()+1000000,64,);
+   @Stp_Endpoint_Event ev=stp_next_event(sctx,);
+   dum n64 i=0; i<10 && ev {
+      i+=1;
+      #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
+      sī ev.kind%==1 { check(s.connected%<4,"too many connected",); memoriam_duplicā(s.hash[s.connected%][0:64],ev.handshake_hash[0:64],); s.connected%+=1; }
+      aliter sī ev.kind%==2 {
+         n64 k=4; dum n64 j=0; j<s.connected% { sī same(s.hash[j][0],ev.handshake_hash[0],64,) { k=j; } j+=1; }
+         check(k<4,"message on an unknown association",); check(ev.data.m%<=32,"message size",);
+         memoriam_duplicā(s.got[k][0:ev.data.m%],ev.data%,); s.got_len[k]%=ev.data.m%; s.messages%+=1;
+      }
+      aliter sī ev.kind%==4 { s.failed%+=1; print("connect failed: reason {}\n",ev.reason%,); }
+   }
+}
+prōcēdūra pump_until(@prōc(-> n1;) done; n64 seconds; []n8 why;)
+{
+   n64 until=clock()+seconds*1000000000;
+   dum done()==0 {
+      check(clock()<until,why,);
+      pump_one(sides[0],); pump_one(sides[1],);
+      stp_linux_pump_wait(sides[0].sctx%,clock()+1000000,);
+   }
+}
+prōcēdūra send(@Side from; n64 k; []n8 text;)
+{
+   []n8 b=stp_alloc(from.sctx%,32,); memoriam_duplicā(b[0:text.m],text,);
+   check(stp_send_message(from.sctx%,from.hash[k][0],b[0:text.m],),"send admitted",);
+   stp_free(from.sctx%,b.i,);
+}
+prōcēdūra both_connected(-> n1;) { #refer sides[0].connected%+sides[1].failed%>=2 && sides[1].connected%+sides[1].failed%>=2; }
+prōcēdūra both_sent(-> n1;) { #refer sides[0].messages%==2 && sides[1].messages%==2; }
+prōcēdūra got(@Side s; n64 k; []n8 text; -> n1;) { #refer s.got_len[k]%==text.m && same(s.got[k][0],text.i,text.m,); }
+prōcēdūra api_two_identities_test_main()
+{
+   @Stp_Endpoint_Identity server=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(server,1,);
+   @Stp_Endpoint_Identity tab1=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(tab1,2,);
+   @Stp_Endpoint_Identity tab2=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(tab2,3,);
+   start(sides[0],42301,); start(sides[1],0,);
+   adfirmā(stp_try_listen(sides[0].sctx%,server,),);
+   @Stp_Endpoint_Address to=campō_adlocā<Stp_Endpoint_Address,>(1,).i; memoriam_statue([]Stp_Endpoint_Address.{.i=to;.m=1;},0,);
+   to.ip[10]%=255; to.ip[11]%=255; to.ip[12]%=127; to.ip[15]%=1; to.port%=42301; to.magic%=STP_MAGIC1_NOISE;
+   memoriam_duplicā(to.public_key[0:32],server.public_key[0:32],);
+   n1 first=stp_try_connect(sides[1].sctx%,tab1,to,);
+   n1 second=stp_try_connect(sides[1].sctx%,tab2,to,);
+   print("try_connect tab1 {} tab2 {}\n",(n64)first,(n64)second,);
+   check(first && second,"try_connect admitted",);
+   pump_until(both_connected,20,"connect",);
+   print("client connected {} failed {}; server connected {} failed {}\n",sides[1].connected%,sides[1].failed%,sides[0].connected%,sides[0].failed%,);
+   sī sides[1].connected%==1 && sides[1].failed%==1 {
+      // Sequential, as a tab navigating within one site: drop the association, then connect again to the same server from a
+      // fresh identity (a tab navigating within one site). How long until it is admitted?
+      @Stp_Endpoint e=(@Stp_Endpoint)stp_ctx_endpoint_address(sides[1].sctx%,);
+      @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key,to,);
+      adfirmā(stp_endpoint_try_disconnect(e,key,sides[1].hash[0][0],),);
+      @Stp_Endpoint_Identity tab3=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(tab3,4,);
+      n64 began=clock(); n64 tries=0; sides[1].connected%=0; sides[1].failed%=0;
+      dum sides[1].connected%==0 {
+         check(clock()<began+30000000000,"sequential reconnect",);
+         sī sides[1].failed%==tries { adfirmā(stp_try_connect(sides[1].sctx%,tab3,to,),); tries+=1; }
+         pump_one(sides[0],); pump_one(sides[1],); stp_linux_pump_wait(sides[0].sctx%,clock()+1000000,);
+      }
+      print("sequential: connected after {} attempts, {} ms\n",tries,(clock()-began)/1000000,);
+   }
+   check(sides[1].connected%==2 && sides[1].failed%==0,"client got two associations",);
+   check(same(sides[1].hash[0][0],sides[1].hash[1][0],64,)==0,"two distinct associations",);
+   // The server orders its associations by its own Connected events; match them to the
+   // client's by handshake hash, then send one message each way on each association.
+   send(sides[1],0,"from tab one",); send(sides[1],1,"from tab two",);
+   send(sides[0],0,"to server assoc 0",); send(sides[0],1,"to server assoc 1",);
+   pump_until(both_sent,20,"exchange",);
+   n64 s0=2; dum n64 j=0; j<2 { sī same(sides[0].hash[j][0],sides[1].hash[0][0],64,) { s0=j; } j+=1; }
+   check(s0<2,"server knows tab one's association",); n64 s1=1-s0;
+   check(got(sides[0],s0,"from tab one",) && got(sides[0],s1,"from tab two",),"server got each tab's message on its association",);
+   check(got(sides[1],0,cond_text(s0==0,),) && got(sides[1],1,cond_text(s1==0,),),"each tab got its own reply",);
+   cli_print("both associations to one server over one client port carried a message each way\n",);
+   stp_destroy(sides[0].sctx%,); stp_memory_cleanup(sides[0].mem%,);
+   stp_destroy(sides[1].sctx%,); stp_memory_cleanup(sides[1].mem%,);
+   cli_print("ok api_two_identities_test\n",); cli_exit(0,);
+}
+prōcēdūra cond_text(n1 zero; -> []n8;) { sī zero { #refer "to server assoc 0"; } #refer "to server assoc 1"; }

@@ -1,0 +1,579 @@
+// Handshake pool of the serialized frame owner. One permanent LOCAL record runs
+// local Connects, restarts and the slotless waiting connect (modes 1). Up to
+// `limit` INBOUND records (default STP_HANDSHAKE_CONCURRENCY) run responder
+// handshakes and initiator finishes (modes 2/3) concurrently; each is allocated
+// from the endpoint arena when it starts and wiped/freed when it ends, so an idle
+// endpoint holds only the local record. Every step runs ONE record for at most
+// STP_HANDSHAKE_STEP_QUANTA Noise microquanta, round-robin, so no handshake can
+// stall the pump. Exceptional packet slots remain queued in the RX path until
+// their handshake completes (the RX FIFO is the bounded initiation queue); no
+// input is re-fed. Completions of packets that are not yet the RX head are kept
+// as receipts (bounded by STP_HANDSHAKE_RECEIPTS >= the RX exceptional capacity).
+#invocā "../noise_incremental.lbc"
+#invocā "../noise.lbc"
+#invocā "../association.lbc"
+#invocā "../packet_crypto.lbc"
+#invocā "../connection.lbc"
+#invocā "../fec/math.lbc"
+#invocā "../connection_setup.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../endpoint_owner.lbc"
+#invocā "../endpoint_input.lbc"
+#invocā "../pump/ring.lbc"
+#invocā "../pump/port.lbc"
+#invocā "../memory.lbc"
+#invocā "../../fulcra/stp_udp_packet.lbc"
+#invocā "../wire.lbc"
+#invocā "../../fulcra/stp_atomic.lbc"
+#invocā "../../fulcra/blake3.lbc"
+#vulgā Stp_Udp_Packet;
+#vulgā prius STP_HANDSHAKE_CONCURRENCY = 16; // default inbound handshakes in progress
+#vulgā prius STP_HANDSHAKE_CONCURRENCY_MAX = 64;
+#vulgā prius STP_HANDSHAKE_RECEIPTS = 64; // == stp_rx_path_init's exceptional maximum
+// ~10 us of field arithmetic per owner stage (one microquantum is one X25519
+// field operation, an HMAC compression or a ChaCha/Poly block).
+#vulgā prius STP_HANDSHAKE_STEP_QUANTA = 256;
+plexus Frame_Handshake {
+   Stp_Noise_Work work; Stp_Connection_Setup setup; @n8 endpoint; n64 mode; n64 phase; n64 replacement; n64 identity; n64 restart;
+   n64 waiting; n64 waiting_failed; n64 waiting_since; n64 waiting_retry; Stp_Endpoint_Address waiting_address; Stp_Endpoint_Identity waiting_from;
+   // The local identity of this handshake, copied in: the connect's `from`, the
+   // trialled listen slot's key (identity: the slot index). Only listening
+   // identities answer hellos.
+   Stp_Endpoint_Identity local;
+   n64 admission_epoch; n64 owns_slot; n64 failure_reason; n64 peer; n64 generation; n64 now; n64 serial; n64 done; n64 quanta;
+   Stp_Udp_Packet packet; [359]n8 input; [32]n8 ephemeral; Stp_Endpoint_Address address;
+   // One public ciphertext cache, published only AFTER authenticated adoption.
+   // It only rejects retransmissions that a full Noise trial would also reject.
+   [359]n8 accepted_hello; [16]n8 accepted_ip; [16]n8 accepted_local_ip;
+   n64 accepted_port; n64 accepted_scope; n64 accepted_interface; n1 accepted_override;
+   n64 accepted_peer; n64 accepted_generation; n64 accepted_epoch; n1 accepted_valid;
+   // The cache above is used only in the pool's local record; every record
+   // points here at that one cache (concurrent records share it).
+   @Frame_Handshake cache;
+}
+prōcēdūra slot_alloc(@n8 endpoint; -> @n8;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)endpoint; @n8 p=stp_memory_alloc((@Stp_Memory)e.memory%,quot_octētī(Frame_Handshake),);
+   sī p!=0 { @Frame_Handshake h=(@Frame_Handshake)p; memoriam_statue([]Frame_Handshake.{.i=h;.m=1;},0,); h.endpoint%=endpoint; h.cache%=h; } #refer p;
+}
+prōcēdūra slot_free(@n8 pointer;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   stp_noise_work_cancel(h.work,); stp_noise_wipe(h.ephemeral[0],32,); stp_memory_free((@Stp_Memory)e.memory%,pointer,);
+}
+prōcēdūra complete(@Frame_Handshake h;)
+{ stp_noise_work_cancel(h.work,); stp_noise_wipe(h.ephemeral[0],32,); memoriam_statue([]n8.{.i=h.input[0];.m=359;},0,); h.mode%=0; h.phase%=0; h.restart%=0; h.replacement%=0; }
+prōcēdūra identities(@Stp_Association a; @n8 local; @n8 remote;)
+{
+   a.magic1%=STP_MAGIC1_NOISE; stp_copy(a.local_public[0],local,32,); stp_copy(a.remote_public[0],remote,32,);
+   a.local_prefix%=stp_prefix(local,); a.remote_prefix%=stp_prefix(remote,);
+}
+// Read-only network-owner advisory: cryptographic/setup work is runnable;
+// publication waits need a capacity notification, not another CPU quantum.
+prōcēdūra slot_network_runnable(@n8 pointer; -> n1;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   sī h.mode%==0 { #refer 0; }
+   sī h.mode%==1 && h.phase%==99 { #refer e.pending_count%<e.pending.m%; }
+   sī h.mode%==2 && h.admission_epoch%!=e.admission_epoch% { #refer 1; }
+   sī (h.mode%==1 && h.phase%==1) || h.mode%==3 {
+      @Stp_Endpoint_Peer p=(e.peers%)[h.peer%]; @Stp_Connection c=(@Stp_Connection)p.connection%;
+      sī p.active%!=1 || p.generation%!=h.generation% || c.association.state%==4 { #refer 1; }
+   }
+   sī (h.mode%==2 || h.mode%==3) && h.phase%==3 && h.work.status%==2 { #refer e.pending_count%==0 && stp_ring_has_space(e.port%.events%,); }
+   #refer 1;
+}
+prōcēdūra slot_input_runnable(@n8 pointer; @Stp_Udp_Packet packet; n64 serial; -> n1;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; sī h.done% && h.serial%==serial { #refer 1; }
+   n64 header=stp_load_le(packet.data%,6,); @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_copy(key.ip[0],packet.ip[0],16,); key.port%=packet.port%; key.prefix%=header & 65535;
+   n64 found=0; sī (header & 1)==0 { found=stp_endpoint_find(e,key,); }
+   n1 finish=0; sī found { @Stp_Endpoint_Peer p=(e.peers%)[found-1]; @Stp_Connection c=(@Stp_Connection)p.connection%; finish=p.active%==1 && c.initialized% && c.association.state%==1 && c.association.magic1%==STP_MAGIC1_NOISE && header==(0xffff_ffff_0000 | c.association.remote_prefix%); }
+   sī header!=STP_MAGIC1_NOISE && finish==0 { #refer 1; }
+   #refer h.mode%==0 || slot_network_runnable(pointer,);
+}
+prōcēdūra slot_control_runnable(@n8 pointer; @n8 record; -> n1;)
+{
+   @Stp_Endpoint_Control control=(@Stp_Endpoint_Control)record;
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   sī stp_endpoint_control_blocked(e,) { #refer 0; }
+   // A pre-Connected attempt is cancelled only by a disconnect naming no
+   // association (zero hash); a named one goes to owner_commands.
+   sī control.kind%==2 && h.mode%==1 && h.phase%!=99 && stp_endpoint_hash_zero(control.handshake_hash[0],) {
+      @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key,h.address,);
+      sī stp_endpoint_key_equal(key,control.peer,) { #refer 1; }
+   }
+   sī control.kind%==1 && control.address.magic%==STP_MAGIC1_NOISE {
+      sī h.waiting% { @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; @Stp_Endpoint_Key incoming=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key,h.waiting_address,); stp_endpoint_key(incoming,control.address,); #refer stp_endpoint_key_equal(key,incoming,); }
+      #refer h.mode%==0;
+   }
+   #refer 1;
+}
+prōcēdūra connect_failed(@Frame_Handshake h;)
+{
+   // Event backpressure may retain this record at phase 99, but never its keys.
+   stp_noise_work_cancel(h.work,); stp_noise_wipe(h.ephemeral[0],32,);
+   @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   sī h.restart% { @Stp_Endpoint_Peer p=e.peers%[h.peer%]; stp_endpoint_ready_dirty(e,p,); p.active%=3; p.connecting%=0; stp_endpoint_restart_set(e,p,1,p.restart_deadline%,); p.restart_retry%=stp_math_add(((@Stp_Connection_Config)p.config%).monotonic_clock%(),1000000,); complete(h,); #refer; }
+   @Stp_Endpoint_Event event=campō_adlocā<Stp_Endpoint_Event,>(1,).i; memoriam_statue([]Stp_Endpoint_Event.{.i=event;.m=1;},0,);
+   event.kind%=4; event.reason%=h.failure_reason%; memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=event.address;.m=1;},[]Stp_Endpoint_Address.{.i=h.address;.m=1;},); stp_endpoint_key(event.peer,h.address,); sī stp_endpoint_pending(e,event,) { complete(h,); } nisī { h.phase%=99; }
+}
+// Consumes ONLY a Noise Connect; other control/send records use compatibility
+// admission with a one-command quantum. Its entropy callback must never wait.
+prōcēdūra slot_command(@n8 pointer; n64 now; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   @Stp_Endpoint_Control control=(@Stp_Endpoint_Control)stp_ring_peek(e.port%.control%,);
+   sī stp_endpoint_control_blocked(e,) { #refer 0; }
+   sī control!=0 && h.waiting% {
+      sī now>=stp_math_add(h.waiting_since%,30000000000,) { h.waiting_failed%=1; #refer 0; }
+      @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key,h.waiting_address,);
+      @Stp_Endpoint_Key incoming=campō_adlocā<Stp_Endpoint_Key,>(1,).i; incoming%=control.peer%; sī control.kind%==1 { stp_endpoint_key(incoming,control.address,); }
+      // Only lifecycle controls coalesce with the waiting connect; an RX policy
+      // control (kind3) must reach owner_commands for its exactly-one completion.
+      // A named disconnect (nonzero hash) is for a connected association,
+      // never the waiting attempt: it must not cancel it.
+      sī (control.kind%==1 || (control.kind%==2 && stp_endpoint_hash_zero(control.handshake_hash[0],))) && stp_endpoint_key_equal(key,incoming,) {
+         sī control.kind%==2 { h.waiting%=0; }
+         stp_ring_commit(e.port%.control%,); stp_port_input_drained(e.port%,1,); #refer 1;
+      }
+   }
+   sī control!=0 && control.kind%==2 {
+      e.admission_epoch%+=1;
+      sī h.mode%==1 && h.phase%!=99 && stp_endpoint_hash_zero(control.handshake_hash[0],) {
+         @Stp_Endpoint_Key pending=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(pending,h.address,);
+         sī stp_endpoint_key_equal(pending,control.peer,) {
+            stp_ring_commit(e.port%.control%,); stp_port_input_drained(e.port%,1,);
+            sī h.phase%!=0 { @Stp_Endpoint_Peer p=(e.peers%)[h.peer%]; sī p.active%==1 && p.generation%==h.generation% { stp_endpoint_ready_dirty(e,p,); @Stp_Connection c=(@Stp_Connection)p.connection%; stp_endpoint_restart_set(e,p,0,p.restart_deadline%,); p.connecting%=0; p.active%=3; stp_connection_close(c,now,1,); } }
+            complete(h,); #refer 1;
+         }
+      } #refer 0;
+   }
+   sī h.mode% || h.waiting% || e.pending_count% { #refer 0; }
+   sī control==0 || control.kind%!=1 || control.address.magic%!=STP_MAGIC1_NOISE { #refer 0; }
+   h.failure_reason%=STP_CONNECT_INVALID_ADDRESS; memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=h.address;.m=1;},[]Stp_Endpoint_Address.{.i=control.address;.m=1;},); h.now%=now; h.identity%=0; h.restart%=0; h.mode%=1; h.phase%=0;
+   memoriam_duplicā<Stp_Endpoint_Identity,>([]Stp_Endpoint_Identity.{.i=h.local;.m=1;},[]Stp_Endpoint_Identity.{.i=control.from;.m=1;},);
+   @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key,h.address,);
+   n64 found=stp_endpoint_find(e,key,);
+   stp_ring_commit(e.port%.control%,); stp_port_input_drained(e.port%,1,);
+   sī found {
+      sī e.peers%[found-1].restart% { complete(h,); #refer 1; }
+      h.failure_reason%=STP_CONNECT_ALREADY_CONNECTED; connect_failed(h,); #refer 1;
+   }
+   sī h.address.port%==0 || h.address.port%>65535 || stp_endpoint_owner_entropy(e,h.ephemeral[0],32,entropy,)==0 { connect_failed(h,); }
+   #refer 1;
+}
+// Concurrent handshakes complete out of order, so the one-entry cache below
+// can miss a retransmitted ClientHello whose answer is no longer the newest.
+// Fall back to the per-peer digest every accepted inbound peer records: the
+// same hello from the same source for an accepted (state 2/3) Noise peer is a
+// duplicate; re-running it would replace a session the initiator already uses.
+#vulgā prōcēdūra stp_frame_handshake_accepted_peer(@n8 endpoint; @Stp_Udp_Packet packet; -> n1;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)endpoint;
+   n1 have=0; @n8 digest=campō_adlocā<n8,>(32,).i;
+   dum n64 i=0; i<e.peer_limit% {
+      @Stp_Endpoint_Peer p=e.peers%[i];
+      sī p.active%==1 && p.peer_hello_valid% && p.key.port%==packet.port% && stp_equal(p.key.ip[0],packet.ip[0],16,) {
+         @Stp_Connection c=(@Stp_Connection)p.connection%;
+         sī c.initialized% && c.association.magic1%==STP_MAGIC1_NOISE && (c.association.state%==2 || c.association.state%==3) {
+            sī have==0 { stp_blake3(packet.data%,359,digest,); have=1; }
+            sī stp_equal(digest,p.peer_hello_digest[0],32,) { #refer 1; }
+         }
+      }
+      i+=1;
+   }
+   #refer 0;
+}
+prōcēdūra accepted_duplicate(@Frame_Handshake record; @Stp_Udp_Packet packet; -> n1;)
+{
+   sī accepted_duplicate_cached(record,packet,) { #refer 1; }
+   #refer packet.length%==359 && stp_frame_handshake_accepted_peer(record.endpoint%,packet,);
+}
+prōcēdūra accepted_duplicate_cached(@Frame_Handshake record; @Stp_Udp_Packet packet; -> n1;)
+{
+   @Frame_Handshake h=record.cache%;
+   sī h.accepted_valid%==0 || packet.length%!=359 { #refer 0; }
+   @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   sī e.stopped% || h.accepted_epoch%!=e.admission_epoch% || h.accepted_peer%>=e.peers.m% { h.accepted_valid%=0; #refer 0; }
+   @Stp_Endpoint_Peer p=(e.peers%)[h.accepted_peer%];
+   sī p.active%!=1 || p.generation%!=h.accepted_generation% { h.accepted_valid%=0; #refer 0; }
+   @Stp_Connection c=(@Stp_Connection)p.connection%;
+   sī c.initialized%==0 || c.association.magic1%!=STP_MAGIC1_NOISE || (c.association.state%!=2 && c.association.state%!=3) { h.accepted_valid%=0; #refer 0; }
+   sī packet.port%!=h.accepted_port% || packet.scope%!=h.accepted_scope% || packet.interface_index%!=h.accepted_interface% || packet.source_override%!=h.accepted_override% { #refer 0; }
+   sī stp_equal(packet.ip[0],h.accepted_ip[0],16,)==0 || stp_equal(packet.local_ip[0],h.accepted_local_ip[0],16,)==0 { #refer 0; }
+   #refer stp_equal(packet.data%,h.accepted_hello[0],359,);
+}
+prōcēdūra remember_accepted(@Frame_Handshake r; @Stp_Endpoint_Peer peer; n64 slot;)
+{
+   @Frame_Handshake h=r.cache%;
+   h.accepted_valid%=0; stp_copy(h.accepted_hello[0],r.input[0],359,);
+   stp_copy(h.accepted_ip[0],r.packet.ip[0],16,); stp_copy(h.accepted_local_ip[0],r.packet.local_ip[0],16,);
+   h.accepted_port%=r.packet.port%; h.accepted_scope%=r.packet.scope%; h.accepted_interface%=r.packet.interface_index%; h.accepted_override%=r.packet.source_override%;
+   h.accepted_peer%=slot; h.accepted_generation%=peer.generation%; h.accepted_epoch%=r.admission_epoch%; h.accepted_valid%=1;
+}
+// -1 not a Noise handshake; 0 retained/busy; 1 consumed (accepted or rejected).
+prōcēdūra slot_input(@n8 pointer; @Stp_Udp_Packet packet; n64 serial; @prōc(@n8; n64; -> n1;) entropy; -> s64;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   sī h.done% && h.serial%==serial { h.done%=0; #refer 1; }
+   n64 header=stp_load_le(packet.data%,6,);
+   @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_copy(key.ip[0],packet.ip[0],16,); key.port%=packet.port%; key.prefix%=header & 65535;
+   n64 found=0; sī (header & 1)==0 { found=stp_endpoint_find(e,key,); }
+   n1 finish=0; sī found { @Stp_Endpoint_Peer p=(e.peers%)[found-1]; @Stp_Connection c=(@Stp_Connection)p.connection%; finish=p.active%==1 && c.initialized% && c.association.state%==1 && c.association.magic1%==STP_MAGIC1_NOISE && header==(0xffff_ffff_0000 | c.association.remote_prefix%); }
+   sī header!=STP_MAGIC1_NOISE && finish==0 { #refer -1; }
+   sī h.mode% { #refer 0; }
+   sī e.pending_count% || stp_ring_has_space(e.port%.events%,)==0 { stp_atomic_add(e.port%.inbound_refused_full,1,); #refer 1; }
+   sī header==STP_MAGIC1_NOISE && accepted_duplicate(h,packet,) { #refer 1; }
+   h.replacement%=0; h.owns_slot%=0; h.admission_epoch%=e.admission_epoch%; memoriam_mōvē<Stp_Udp_Packet,>([]Stp_Udp_Packet.{.i=h.packet;.m=1;},[]Stp_Udp_Packet.{.i=packet;.m=1;},); h.packet.data%=0; h.serial%=serial; h.now%=packet.timestamp_ns%; h.done%=0; h.phase%=0; h.identity%=0;
+   sī finish {
+      @Stp_Endpoint_Peer p=(e.peers%)[found-1]; @Stp_Connection c=(@Stp_Connection)p.connection%; h.peer%=found-1; h.generation%=p.generation%; h.mode%=3;
+      stp_noise_work_begin_finish(h.work,c.association.noise,packet.data%,packet.length%,);
+   } nisī {
+      sī packet.length%!=359 || stp_endpoint_owner_entropy(e,h.ephemeral[0],32,entropy,)==0 { #refer 1; }
+      h.mode%=2; stp_copy(h.input[0],packet.data%,359,);
+   }
+   #refer 0;
+}
+prōcēdūra slot_step(@n8 pointer; -> n1;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%; sī h.mode%==0 { #refer 0; }
+   // Only modes/phases owning an actual arena can mutate a peer here.
+   sī h.mode%==3 || (h.mode%==1 && h.phase%!=0 && h.phase%!=99) || (h.mode%==2 && h.owns_slot%) { stp_endpoint_ready_dirty(e,e.peers%[h.peer%],); }
+   sī h.mode%==1 && h.phase%==99 { connect_failed(h,); #refer 1; }
+   sī h.mode%==2 && h.admission_epoch%!=e.admission_epoch% { sī h.owns_slot% { @Stp_Endpoint_Peer p=(e.peers%)[h.peer%]; sī (p.active%==1 || p.active%==5) && p.generation%==h.generation% { sī h.replacement% { e.peers%[h.replacement%-1].replacement%=0; } ((@Stp_Connection)p.connection%).initialized%=0; stp_endpoint_remove(e,h.peer%,); } } h.done%=1; complete(h,); #refer 1; }
+   sī (h.mode%==1 && h.phase%==1) || h.mode%==3 {
+      @Stp_Endpoint_Peer p=(e.peers%)[h.peer%]; @Stp_Connection c=(@Stp_Connection)p.connection%;
+      sī p.active%!=1 || p.generation%!=h.generation% || c.association.state%==4 { sī h.mode%==3 { h.done%=1; } complete(h,); #refer 1; }
+   }
+   sī h.mode%==1 && h.phase%==0 {
+      @Stp_Endpoint_Identity id=h.local;
+      sī id.magic%!=h.address.magic% || stp_equal(id.public_key[0],h.address.public_key[0],32,) { connect_failed(h,); #refer 1; }
+      n64 found=stp_endpoint_insert(e,h.address,id,); sī found==0 { connect_failed(h,); #refer 1; }
+      h.peer%=found-1; @Stp_Endpoint_Peer p=(e.peers%)[h.peer%]; h.generation%=p.generation%; @Stp_Connection c=(@Stp_Connection)p.connection%;
+      p.connecting%=1; stp_endpoint_restart_set(e,p,0,stp_math_add(h.now%,30000000000,),); stp_connection_setup_begin(h.setup,(@n8)c,p.config%,h.now%,); h.phase%=2; #refer 1;
+   }
+   sī h.mode%==1 && h.phase%==2 {
+      @Stp_Endpoint_Peer p=(e.peers%)[h.peer%];
+      sī p.active%!=1 || p.generation%!=h.generation% { complete(h,); #refer 1; }
+      n64 status=stp_connection_setup_step(h.setup,); sī status==0 { #refer 1; }
+      sī status!=1 { sī h.restart%==0 { stp_endpoint_remove(e,h.peer%,); } connect_failed(h,); #refer 1; }
+      @Stp_Endpoint_Identity id=h.local; @Stp_Connection c=(@Stp_Connection)p.connection%; memoriam_duplicā<Stp_Applications,>([]Stp_Applications.{.i=c.config.applications;.m=1;},[]Stp_Applications.{.i=e.applications;.m=1;},);
+      sī h.address.magic%!=STP_MAGIC1_NOISE {
+         sī stp_connection_connect(c,h.address.magic%,id.secret[0],id.public_key[0],h.address.public_key[0],h.ephemeral[0],h.now%,)==0 { stp_connection_close(c,h.now%,7,); }
+         complete(h,); #refer 1;
+      }
+      stp_noise_work_begin_initiate_applications(h.work,id.secret[0],id.public_key[0],h.ephemeral[0],h.address.public_key[0],e.applications,); h.phase%=1; #refer 1;
+   }
+   sī h.mode%==2 && h.replacement% {
+      @Stp_Endpoint_Peer r=e.peers%[h.peer%]; stp_endpoint_replacement_service(e,h.peer%,((@Stp_Connection_Config)r.config%).monotonic_clock%(),);
+      sī r.active%!=5 || r.generation%!=h.generation% { h.done%=1; complete(h,); #refer 1; }
+   }
+   sī h.mode%==2 && h.phase%==2 {
+      n64 status=stp_connection_setup_step(h.setup,); sī status==0 { #refer 1; }
+      sī status!=1 { sī h.replacement% { e.peers%[h.replacement%-1].replacement%=0; } stp_endpoint_remove(e,h.peer%,); h.done%=1; complete(h,); #refer 1; }
+      h.phase%=3;
+   }
+   sī h.mode%==2 && h.phase%==0 {
+      sī h.identity%>=e.identities.m% { e.malformed%+=1; h.done%=1; complete(h,); #refer 1; }
+      @Stp_Endpoint_Identity trial=stp_endpoint_trial_identity(e,h.identity%,); sī trial==0 || trial.magic%!=STP_MAGIC1_NOISE { h.identity%+=1; #refer 1; }
+      @Stp_Endpoint_Identity id=h.local; memoriam_duplicā<Stp_Endpoint_Identity,>([]Stp_Endpoint_Identity.{.i=id;.m=1;},[]Stp_Endpoint_Identity.{.i=trial;.m=1;},);
+      // Match the source/local identity only as a cheap work gate.
+      h.packet.data%=h.input[0];
+      sī stp_endpoint_replacement_gate(e,h.packet,id,)==0 { h.done%=1; complete(h,); #refer 1; }
+      // Input is disjoint from Work, survives retry/cancel and identity trials.
+      stp_noise_work_begin_respond_applications(h.work,id.secret[0],id.public_key[0],h.ephemeral[0],h.input[0],359,e.applications,); h.phase%=1; #refer 1;
+   }
+   // One bounded owner stage: at most STP_HANDSHAKE_STEP_QUANTA Noise microquanta;
+   // child X25519 stays at 1 field operation per microquantum.
+   // The frame owner checks its deadline before the next RX/peer/Noise stage.
+   sī h.phase%!=3 { h.quanta%+=stp_noise_work_step(h.work,STP_HANDSHAKE_STEP_QUANTA,); sī h.work.status%==1 { #refer 1; } }
+   sī h.mode%==2 && h.work.status%!=2 {
+      // Work failure wipes input, retain the admitted packet from the exceptional
+      // slot via its own separate persistent input copy for the next identity.
+      h.identity%+=1; h.phase%=0; #refer 1;
+   }
+   sī (h.mode%==2 || h.mode%==3) && h.work.status%==2 && (e.pending_count% || stp_ring_has_space(e.port%.events%,)==0) { h.phase%=3; #refer 1; }
+   sī h.mode%==1 {
+      @Stp_Endpoint_Peer p=(e.peers%)[h.peer%]; @Stp_Connection c=(@Stp_Connection)p.connection%;
+      sī p.active%==1 && p.generation%==h.generation% && c.association.state%==0 {
+         sī h.work.status%==2 {
+            @Stp_Endpoint_Identity id=h.local; @Stp_Association a=c.association;
+            identities(a,id.public_key[0],h.address.public_key[0],); stp_applications_copy(a.applications,h.work.noise.applications,); memoriam_duplicā<Stp_Noise,>([]Stp_Noise.{.i=a.noise;.m=1;},[]Stp_Noise.{.i=h.work.noise;.m=1;},); stp_copy(a.hello[0],h.work.output[0],359,); a.hello_len%=359; a.created_ns%=h.now%; a.state%=1;
+         } nisī { stp_connection_close(c,h.now%,7,); }
+      }
+   } aliter sī h.mode%==2 {
+      @Stp_Endpoint_Identity id=h.local; @Stp_Endpoint_Address address=h.address;
+      memoriam_statue([]Stp_Endpoint_Address.{.i=address;.m=1;},0,); stp_copy(address.ip[0],h.packet.ip[0],16,); address.port%=h.packet.port%; address.magic%=STP_MAGIC1_NOISE; stp_copy(address.public_key[0],h.work.result.remote[0],32,);
+      @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key,address,); n64 found=stp_endpoint_find(e,key,); n1 fresh=found==0;
+      sī h.replacement% { found=h.peer%+1; fresh=0; }
+      // A stop_listen during the trial refuses the hello: a new association, a
+      // replacement and a simultaneous connect alike (established associations
+      // are kept). Checked once, before this handshake owns a slot.
+      sī h.owns_slot%==0 && (h.identity%>=e.identities.m% || stp_endpoint_listening(e,h.identity%,)==0 || stp_equal((e.identities%)[h.identity%].public_key[0],id.public_key[0],32,)==0) { e.malformed%+=1; h.done%=1; complete(h,); #refer 1; }
+      sī fresh { found=stp_endpoint_insert(e,address,id,); }
+      sī found {
+         @Stp_Endpoint_Peer p=(e.peers%)[found-1]; stp_endpoint_ready_dirty(e,p,); @Stp_Connection c=(@Stp_Connection)p.connection%;
+         sī fresh { h.owns_slot%=1; h.peer%=found-1; h.generation%=p.generation%; stp_connection_setup_begin(h.setup,(@n8)c,p.config%,h.now%,); h.phase%=2; #refer 1; }
+         sī h.replacement%==0 && p.active%==1 && c.association.state%==3 {
+            n64 reserved=stp_endpoint_replacement_reserve(e,found-1,id,h.work.result.remote[0],h.work.result.magic2%,h.now%,);
+            sī reserved { h.replacement%=found; h.peer%=reserved-1; @Stp_Endpoint_Peer candidate=e.peers%[h.peer%]; h.generation%=candidate.generation%; h.owns_slot%=1; stp_connection_setup_begin(h.setup,candidate.connection%,candidate.config%,h.now%,); h.phase%=2; #refer 1; }
+         }
+         @Stp_Association a=c.association; n1 okay=(p.active%==1 || (h.replacement% && p.active%==5)) && c.initialized% && (a.state%==0 || a.state%==1);
+         sī okay && a.state%==1 {
+            okay=stp_applications_contains(a.applications,h.work.result.magic2%,) && stp_equal(a.local_public[0],id.public_key[0],32,) && a.magic1%==STP_MAGIC1_NOISE && stp_equal(a.remote_public[0],h.work.result.remote[0],32,);
+            n64 i=0; dum i<32 && h.work.result.remote[i]%==id.public_key[i]% { i+=1; }
+            sī i==32 { okay=0; } aliter sī h.work.result.remote[i]%>=id.public_key[i]% { sī okay { stp_endpoint_hello_digest(p,h.input[0],); } okay=0; }
+         }
+         sī okay {
+            n64 created=h.now%; sī a.state%==1 { created=a.created_ns%; }
+            // Replay/CC/FEC arrays were cleared by setup and never used in state0/1.
+            // Bind scalars/keys IN PLACE instead of clearing/copying a66KiB trial.
+            memoriam_duplicā<Stp_Applications,>([]Stp_Applications.{.i=c.config.applications;.m=1;},[]Stp_Applications.{.i=e.applications;.m=1;},); stp_applications_copy(a.applications,e.applications,); a.magic2%=h.work.result.magic2%;
+            stp_noise_wipe((@n8)a.noise,quot_octētī(Stp_Noise),); identities(a,id.public_key[0],h.work.result.remote[0],);
+            stp_packet_crypto_init_ready(a.crypto,h.work.result,1,); stp_copy(a.handshake_hash[0],h.work.result.handshake_hash[0],64,);
+            stp_copy(a.hello[0],h.work.output[0],62,); a.hello_len%=62; a.created_ns%=created; a.last_hello_sent_ns%=0; a.connected_ns%=0; a.state%=2; stp_connection_response_ready(c,h.now%,);
+            stp_endpoint_hello_digest(p,h.input[0],);
+            // v7 V7-8: the responder answers (ServerHello included) from the local address
+            // the ClientHello reached; a client drops a reply from another address.
+            stp_copy(p.local_ip[0],h.packet.local_ip[0],16,); p.interface_index%=h.packet.interface_index%;
+            sī h.replacement%==0 { remember_accepted(h,p,found-1,); }
+         }
+      } h.done%=1;
+   } nisī {
+      @Stp_Endpoint_Peer p=(e.peers%)[h.peer%]; @Stp_Connection c=(@Stp_Connection)p.connection%;
+      stp_endpoint_restart_expire(e,((@Stp_Connection_Config)p.config%).monotonic_clock%(),);
+      sī p.active%==1 && p.generation%==h.generation% && c.association.state%==1 {
+         sī h.work.status%==2 {
+            c.association.magic2%=h.work.result.magic2%; stp_noise_abort(c.association.noise,); memoriam_duplicā<Stp_Noise,>([]Stp_Noise.{.i=c.association.noise;.m=1;},[]Stp_Noise.{.i=h.work.noise;.m=1;},); stp_packet_crypto_init_ready(c.association.crypto,h.work.result,1,); stp_copy(c.association.handshake_hash[0],h.work.result.handshake_hash[0],64,); c.association.state%=3; c.association.connected_ns%=h.now%; stp_connection_handshake_ready(c,h.now%,);
+            stp_copy(p.local_ip[0],h.packet.local_ip[0],16,); p.interface_index%=h.packet.interface_index%; p.scope%=h.packet.scope%; stp_endpoint_peer_event(e,h.peer%,);
+         } aliter sī h.work.failure_kind%==2 {
+            // Authenticated ServerHello with an unoffered application: Rust 5
+            // retires the attempt now with ConnectFailed(TimedOut), not at expiry.
+            stp_noise_abort(c.association.noise,); stp_endpoint_ready_dirty(e,p,); stp_connection_close(c,h.now%,2,);
+         }
+      } h.done%=1;
+   }
+   complete(h,); #refer 1;
+}
+prōcēdūra slot_busy(@n8 pointer; -> n1;) { @Frame_Handshake h=(@Frame_Handshake)pointer; #refer h.mode%!=0; }
+// Read-only owner diagnostics: current mode, phase and executed work quanta.
+prōcēdūra slot_diagnostic(@n8 pointer; @n64 mode; @n64 phase; @n64 quanta;)
+{ @Frame_Handshake h=(@Frame_Handshake)pointer; mode%=h.mode%; phase%=h.phase%; quanta%=h.quanta%; }
+
+// Called once after a successful source change. Preserve a local request still
+// waiting for its first setup slot, but cancel every old cryptographic continuation.
+prōcēdūra slot_changed(@n8 pointer; n64 now;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   h.cache%.accepted_valid%=0;
+   sī h.mode%==1 && h.phase%==99 { #refer; } // genuine failure already committed
+   sī h.mode%==1 && h.phase%==0 {
+      // Keep slotless admission independently of the one crypto continuation:
+      // it must not prevent remembered peers restarting in their reserved slots.
+      h.waiting%=1; memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=h.waiting_address;.m=1;},[]Stp_Endpoint_Address.{.i=h.address;.m=1;},);
+      memoriam_mōvē<Stp_Endpoint_Identity,>([]Stp_Endpoint_Identity.{.i=h.waiting_from;.m=1;},[]Stp_Endpoint_Identity.{.i=h.local;.m=1;},); h.waiting_since%=h.now%; h.waiting_retry%=now;
+   }
+   complete(h,); h.done%=0;
+}
+// Start at most one remembered peer, in its reserved original slot. Fresh setup
+// clears ALL connection/queue/receive state. Same identity/config, fresh entropy.
+prōcēdūra slot_restart(@n8 pointer; n64 now; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer; @Stp_Endpoint e=(@Stp_Endpoint)h.endpoint%;
+   sī h.waiting% {
+      sī h.waiting_failed% || now>=stp_math_add(h.waiting_since%,30000000000,) {
+         h.waiting_failed%=1;
+         @Stp_Endpoint_Event event=campō_adlocā<Stp_Endpoint_Event,>(1,).i; memoriam_statue([]Stp_Endpoint_Event.{.i=event;.m=1;},0,);
+         event.kind%=4; event.reason%=STP_CONNECT_TIMED_OUT; memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=event.address;.m=1;},[]Stp_Endpoint_Address.{.i=h.waiting_address;.m=1;},); stp_endpoint_key(event.peer,h.waiting_address,);
+         sī stp_endpoint_pending(e,event,) { h.waiting%=0; h.waiting_failed%=0; }
+      } aliter sī now>=h.waiting_retry% {
+         h.waiting_retry%=stp_math_add(now,1000000,);
+         n64 found=stp_endpoint_insert(e,h.waiting_address,h.waiting_from,);
+         sī found { @Stp_Endpoint_Peer p=e.peers%[found-1]; p.active%=3; stp_endpoint_restart_set(e,p,1,stp_math_add(h.waiting_since%,30000000000,),); p.restart_retry%=now; h.waiting%=0; }
+      }
+   }
+   // Slotless waiting above is independent of remembered logical restarts.
+   sī h.mode% || e.restart_count%==0 { #refer 0; }
+   dum n64 i=0; i<e.peers.m% {
+      @Stp_Endpoint_Peer p=e.peers%[i]; @Stp_Connection c=(@Stp_Connection)p.connection%;
+      sī p.active%==3 && p.restart%==1 && c.initialized%==0 && now<p.restart_deadline% && now>=p.restart_retry% {
+         stp_endpoint_ready_dirty(e,p,);
+         sī stp_endpoint_owner_entropy(e,h.ephemeral[0],32,entropy,)==0 { p.restart_retry%=stp_math_add(now,1000000,); #refer 0; }
+         h.restart%=1; h.mode%=1; h.phase%=2; h.peer%=i; h.generation%=p.generation%; memoriam_duplicā<Stp_Endpoint_Identity,>([]Stp_Endpoint_Identity.{.i=h.local;.m=1;},[]Stp_Endpoint_Identity.{.i=p.local;.m=1;},); memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=h.address;.m=1;},[]Stp_Endpoint_Address.{.i=p.address;.m=1;},);
+         h.now%=p.restart_deadline%-30000000000; p.active%=1; stp_endpoint_restart_set(e,p,2,p.restart_deadline%,); p.connecting%=1;
+         stp_connection_setup_begin(h.setup,(@n8)c,p.config%,now,); #refer 1;
+      } i+=1;
+   } #refer 0;
+}
+
+prōcēdūra slot_wait_deadline(@n8 pointer; -> n64;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)pointer;
+   sī h.waiting% { #refer stp_math_min(h.waiting_retry%,stp_math_add(h.waiting_since%,30000000000,),); }
+   #refer 0xffffffffffffffff;
+}
+
+// ---------------------------------------------------------------- pool
+plexus Frame_Handshake_Pool {
+   @n8 endpoint; @Frame_Handshake local; n64 limit; n64 cursor; n64 quanta;
+   [64]n64 inbound; // @Frame_Handshake or 0, first `limit` used
+   [64]n64 receipt; n64 receipts; // serials of finished, not yet collected packets
+}
+prōcēdūra pool_record(@Frame_Handshake_Pool q; n64 i; -> @Frame_Handshake;) { sī i==0 { #refer q.local%; } #refer (@Frame_Handshake)q.inbound[i-1]%; }
+prōcēdūra pool_busy_inbound(@Frame_Handshake_Pool q; -> n64;)
+{ n64 n=0; dum n64 i=0; i<q.limit% { sī q.inbound[i]%!=0 { n+=1; } i+=1; } #refer n; }
+// A new inbound handshake may start: a record is free and its eventual receipt fits.
+prōcēdūra pool_capacity(@Frame_Handshake_Pool q; -> n1;)
+{ n64 busy=pool_busy_inbound(q,); #refer busy<q.limit% && busy+q.receipts%<STP_HANDSHAKE_RECEIPTS; }
+prōcēdūra pool_release(@Frame_Handshake_Pool q; n64 i;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)q.inbound[i]%; sī h==0 { #refer; }
+   q.quanta%+=h.quanta%; slot_free((@n8)h,); q.inbound[i]%=0;
+}
+// Retire a finished inbound record: keep its completion as a receipt, free it.
+prōcēdūra pool_retire(@Frame_Handshake_Pool q; n64 i;)
+{
+   @Frame_Handshake h=(@Frame_Handshake)q.inbound[i]%; sī h==0 || h.mode%!=0 { #refer; }
+   sī h.done% { sī q.receipts%==STP_HANDSHAKE_RECEIPTS { #refer; } q.receipt[q.receipts%]%=h.serial%; q.receipts%+=1; h.done%=0; }
+   pool_release(q,i,);
+}
+prōcēdūra pool_collect(@Frame_Handshake_Pool q; n64 serial; -> n1;)
+{
+   dum n64 i=0; i<q.receipts% {
+      sī q.receipt[i]%==serial { q.receipts%-=1; q.receipt[i]%=q.receipt[q.receipts%]%; #refer 1; }
+      i+=1;
+   } #refer 0;
+}
+// Record already running this packet, or 0.
+prōcēdūra pool_running(@Frame_Handshake_Pool q; n64 serial; -> @Frame_Handshake;)
+{
+   dum n64 i=0; i<q.limit% { @Frame_Handshake h=(@Frame_Handshake)q.inbound[i]%; sī h!=0 { sī h.mode%!=0 && h.serial%==serial { #refer h; } } i+=1; }
+   #refer 0;
+}
+prōcēdūra pool_classify(@Stp_Endpoint e; @Stp_Udp_Packet packet; -> n1;)
+{
+   n64 header=stp_load_le(packet.data%,6,);
+   @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_copy(key.ip[0],packet.ip[0],16,); key.port%=packet.port%; key.prefix%=header & 65535;
+   n64 found=0; sī (header & 1)==0 { found=stp_endpoint_find(e,key,); }
+   n1 finish=0; sī found { @Stp_Endpoint_Peer p=(e.peers%)[found-1]; @Stp_Connection c=(@Stp_Connection)p.connection%; finish=p.active%==1 && c.initialized% && c.association.state%==1 && c.association.magic1%==STP_MAGIC1_NOISE && header==(0xffff_ffff_0000 | c.association.remote_prefix%); }
+   #refer header==STP_MAGIC1_NOISE || finish;
+}
+#vulgā prōcēdūra stp_frame_handshake_alloc_concurrent(@n8 endpoint; n64 limit; -> @n8;)
+{
+   sī limit==0 || limit>STP_HANDSHAKE_CONCURRENCY_MAX { #refer 0; }
+   @Stp_Endpoint e=(@Stp_Endpoint)endpoint; @n8 p=stp_memory_alloc((@Stp_Memory)e.memory%,quot_octētī(Frame_Handshake_Pool),); sī p==0 { #refer 0; }
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)p; memoriam_statue([]Frame_Handshake_Pool.{.i=q;.m=1;},0,);
+   q.local%=(@Frame_Handshake)slot_alloc(endpoint,); sī q.local%==0 { stp_memory_free((@Stp_Memory)e.memory%,p,); #refer 0; }
+   q.endpoint%=endpoint; q.limit%=limit; #refer p;
+}
+#vulgā prōcēdūra stp_frame_handshake_alloc(@n8 endpoint; -> @n8;) { #refer stp_frame_handshake_alloc_concurrent(endpoint,STP_HANDSHAKE_CONCURRENCY,); }
+#vulgā prōcēdūra stp_frame_handshake_free(@n8 pointer;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer; @Stp_Endpoint e=(@Stp_Endpoint)q.endpoint%;
+   dum n64 i=0; i<q.limit% { pool_release(q,i,); i+=1; }
+   slot_free((@n8)q.local%,); stp_memory_free((@Stp_Memory)e.memory%,pointer,);
+}
+#vulgā prōcēdūra stp_frame_handshake_network_runnable(@n8 pointer; -> n1;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer;
+   dum n64 i=0; i<=q.limit% { @Frame_Handshake h=pool_record(q,i,); sī h!=0 { sī slot_network_runnable((@n8)h,) { #refer 1; } } i+=1; }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_frame_handshake_busy(@n8 pointer; -> n1;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer;
+   dum n64 i=0; i<=q.limit% { @Frame_Handshake h=pool_record(q,i,); sī h!=0 { sī h.mode%!=0 { #refer 1; } } i+=1; }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_frame_handshake_input_runnable(@n8 pointer; @Stp_Udp_Packet packet; n64 serial; -> n1;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer; @Stp_Endpoint e=(@Stp_Endpoint)q.endpoint%;
+   dum n64 i=0; i<q.receipts% { sī q.receipt[i]%==serial { #refer 1; } i+=1; }
+   @Frame_Handshake h=pool_running(q,serial,); sī h!=0 { #refer slot_network_runnable((@n8)h,); }
+   sī pool_classify(e,packet,)==0 { #refer 1; }
+   #refer pool_capacity(q,) || stp_frame_handshake_network_runnable(pointer,);
+}
+#vulgā prōcēdūra stp_frame_handshake_control_runnable(@n8 pointer; @n8 record; -> n1;)
+{ #refer slot_control_runnable((@n8)((@Frame_Handshake_Pool)pointer).local%,record,); }
+#vulgā prōcēdūra stp_frame_handshake_command(@n8 pointer; n64 now; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{ #refer slot_command((@n8)((@Frame_Handshake_Pool)pointer).local%,now,entropy,); }
+#vulgā prōcēdūra stp_frame_handshake_restart(@n8 pointer; n64 now; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{ #refer slot_restart((@n8)((@Frame_Handshake_Pool)pointer).local%,now,entropy,); }
+#vulgā prōcēdūra stp_frame_handshake_wait_deadline(@n8 pointer; -> n64;)
+{ #refer slot_wait_deadline((@n8)((@Frame_Handshake_Pool)pointer).local%,); }
+// Start (or report) an inbound packet. head: -1 not a Noise handshake; 0 retained;
+// 1 consumed. Not head (offer): -1 not a handshake, leave it queued; 0 otherwise,
+// an immediate outcome becomes a receipt collected when the packet is the head.
+prōcēdūra pool_input(@Frame_Handshake_Pool q; @Stp_Udp_Packet packet; n64 serial; @prōc(@n8; n64; -> n1;) entropy; n1 head; -> s64;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)q.endpoint%;
+   sī head { sī pool_collect(q,serial,) { #refer 1; } } nisī { dum n64 i=0; i<q.receipts% { sī q.receipt[i]%==serial { #refer 0; } i+=1; } }
+   sī pool_running(q,serial,)!=0 { #refer 0; }
+   sī pool_classify(e,packet,)==0 { #refer -1; }
+   sī pool_capacity(q,)==0 { #refer 0; }
+   n64 free=0; dum free<q.limit% && q.inbound[free]%!=0 { free+=1; }
+   @Frame_Handshake h=(@Frame_Handshake)slot_alloc(q.endpoint%,); sī h==0 { #refer 0; }
+   h.cache%=q.local%; q.inbound[free]%=(n64)h;
+   s64 r=slot_input((@n8)h,packet,serial,entropy,);
+   sī h.mode%!=0 { #refer 0; }
+   pool_release(q,free,);
+   sī r<0 || head { #refer r; }
+   q.receipt[q.receipts%]%=serial; q.receipts%+=1; #refer 0;
+}
+#vulgā prōcēdūra stp_frame_handshake_input(@n8 pointer; @Stp_Udp_Packet packet; n64 serial; @prōc(@n8; n64; -> n1;) entropy; -> s64;)
+{ #refer pool_input((@Frame_Handshake_Pool)pointer,packet,serial,entropy,1,); }
+// RX offers a queued exceptional packet that is not the FIFO head (and has no
+// older queued packet from its source). Never consumes it: see pool_input.
+#vulgā prōcēdūra stp_frame_handshake_offer(@n8 pointer; @Stp_Udp_Packet packet; n64 serial; @prōc(@n8; n64; -> n1;) entropy; -> s64;)
+{ #refer pool_input((@Frame_Handshake_Pool)pointer,packet,serial,entropy,0,); }
+// Cheap gate before RX scans its exceptional FIFO for offers.
+#vulgā prōcēdūra stp_frame_handshake_offer_ready(@n8 pointer; -> n1;) { #refer pool_capacity((@Frame_Handshake_Pool)pointer,); }
+// 1 when an offered packet's handshake already ran to completion and only its
+// receipt waits to be collected at the exceptional head: its effects (peer,
+// response) are applied, so later packets from its source need not wait for it.
+#vulgā prōcēdūra stp_frame_handshake_settled(@n8 pointer; n64 serial; -> n1;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer;
+   dum n64 i=0; i<q.receipts% { sī q.receipt[i]%==serial { #refer 1; } i+=1; }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_frame_handshake_step(@n8 pointer; -> n1;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer; n64 n=q.limit%+1;
+   // Round-robin over records with runnable work, else any busy record.
+   n64 pick=n; n64 fallback=n;
+   dum n64 j=0; j<n {
+      n64 i=q.cursor%+j; sī i>=n { i-=n; }
+      @Frame_Handshake h=pool_record(q,i,);
+      sī h!=0 { sī h.mode%!=0 { sī fallback==n { fallback=i; } sī slot_network_runnable((@n8)h,) { pick=i; #dēsine; } } }
+      j+=1;
+   }
+   sī pick==n { pick=fallback; } sī pick==n { #refer 0; }
+   q.cursor%=pick+1; sī q.cursor%>=n { q.cursor%=0; }
+   n1 r=slot_step((@n8)pool_record(q,pick,),);
+   sī pick>0 { pool_retire(q,pick-1,); }
+   #refer r;
+}
+// Read-only owner diagnostics: mode/phase of the local record, else of the first
+// busy inbound record, and the executed work quanta of all records.
+#vulgā prōcēdūra stp_frame_handshake_diagnostic(@n8 pointer; @n64 mode; @n64 phase; @n64 quanta;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer; n64 total=q.quanta%; n1 shown=0; mode%=0; phase%=0;
+   dum n64 i=0; i<=q.limit% {
+      @Frame_Handshake h=pool_record(q,i,);
+      sī h!=0 { total+=h.quanta%; sī shown==0 && h.mode%!=0 { mode%=h.mode%; phase%=h.phase%; shown=1; } }
+      i+=1;
+   }
+   quanta%=total;
+}
+// Source change: the local record keeps its slotless waiting connect; every
+// inbound continuation and receipt is cancelled, so RX re-runs its packets.
+#vulgā prōcēdūra stp_frame_handshake_changed(@n8 pointer; n64 now;)
+{
+   @Frame_Handshake_Pool q=(@Frame_Handshake_Pool)pointer;
+   slot_changed((@n8)q.local%,now,);
+   dum n64 i=0; i<q.limit% { @Frame_Handshake h=(@Frame_Handshake)q.inbound[i]%; sī h!=0 { slot_changed((@n8)h,now,); pool_release(q,i,); } i+=1; }
+   q.receipts%=0;
+}

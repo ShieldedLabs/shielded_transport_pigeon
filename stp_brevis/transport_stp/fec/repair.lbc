@@ -1,0 +1,37 @@
+// Exact branch structure/constants from upstream fec_adapt.rs (MIT; license).
+#invocā "math.lbc"
+#vulgā prōcēdūra stp_fec_z_for_eps(f64 eps; -> f64;) {
+    eps = stp_math_clamp(eps, trānsmūtā<f64,>(0x01a56e1fc2f8f359,), 0.5,);
+    f64 t = ictus_sqrt(-2.0 * stp_math_ln(eps,));
+    #refer t - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t);
+}
+#vulgā prōcēdūra stp_fec_formula_repair_blocks(n64 k; f64 p; f64 z; -> n64;) {
+    p = stp_math_clamp(p, 0.000000001, 0.9,); f64 s = ictus_sqrt(p * (1.0 - p));
+    f64 c = stp_math_fmax((z * z - 1.0) * (1.0 - 2.0 * p) / 6.0, 0.0,);
+    f64 kk = (f64)k + c;
+    f64 x = (z * s + ictus_sqrt(z * z * s * s + 4.0 * (1.0 - p) * kk)) / (2.0 * (1.0 - p));
+    #refer stp_math_sub(stp_math_ceil(x * x,), k,);
+}
+#vulgā prōcēdūra stp_fec_binomial_tail(n64 n; f64 p; n64 m; -> f64;) {
+    sī m == 0 { #refer 1.0; } sī m > n { #refer 0.0; }
+    f64 pmf = stp_math_powi(1.0 - p, n,); f64 r = p / (1.0 - p); f64 tail = 0.0;
+    dum n64 j = 0; j <= n { sī j >= m { tail += pmf; } pmf *= (f64)(n - j) / (f64)(j + 1) * r; j += 1; }
+    #refer tail;
+}
+#vulgā prōcēdūra stp_fec_min_repair_blocks(n64 k; f64 p; f64 z; f64 eps; -> n64;) {
+    sī k > 128 { #refer stp_fec_formula_repair_blocks(k, p, z,); }
+    p = stp_math_clamp(p, 0.000000001, 0.9,); n64 n = k; n64 limit = k + stp_fec_formula_repair_blocks(k, p, z,);
+    dum n < limit && stp_fec_binomial_tail(n, p, n - k + 1,) > eps { n += 1; } #refer n - k;
+}
+#vulgā prōcēdūra stp_fec_iid_count_quantile(n64 n; f64 p; f64 eps; -> n64;) {
+    sī n == 0 { #refer 0; } p = stp_math_clamp(p, 0.000000001, 0.9,); eps = stp_math_clamp(eps, trānsmūtā<f64,>(0x01a56e1fc2f8f359,), 0.5,);
+    sī n <= 128 {
+        n64 lo = 0; n64 hi = n;
+        dum lo < hi { n64 mid = (lo + hi) / 2; sī stp_fec_binomial_tail(n, p, mid + 1,) <= eps { hi = mid; } nisī { lo = mid + 1; } } #refer lo;
+    }
+    f64 z = stp_fec_z_for_eps(eps,); f64 np = (f64)n * p;
+    f64 q = np + z * ictus_sqrt(np * (1.0 - p)) + (z * z - 1.0) * (1.0 - 2.0 * p) / 6.0;
+    sī (q > 0.0) == 0 { #refer 0; } #refer stp_math_min(stp_math_ceil(q,), n,);
+}
+#vulgā prōcēdūra stp_fec_base_group_eps(n64 codecs; -> f64;) { #refer 0.001 / (f64)stp_math_max(codecs, 1,); }
+#vulgā prōcēdūra stp_fec_budget_repair_limit(n64 k; n64 percent; -> n64;) { adfirmā(percent == 15 || percent == 25,); #refer k / 100 * percent + k ? 100 * percent / 100; }

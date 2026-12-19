@@ -1,0 +1,2149 @@
+// Ported from connection_cc.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "ack"
+using #import _ "fec/congestion"
+using #import _ "fec/math"
+using #import _ "fec/recovery"
+using #import _ "cc_delay"
+using #import _ "cc_rate_cap"
+const STP_CC_CAPACITY = 262144
+const STP_LOCAL_SERVICE_WORK = 1
+const STP_LOCAL_SERVICE_DEADLINE = 2
+const STP_LOCAL_SERVICE_LATE = 4
+const STP_LOCAL_SERVICE_MAX_WORK = 8
+const STP_LOCAL_SERVICE_ENCODER = 16
+const STP_LOCAL_SERVICE_GRACE_NS = 500000
+type Stp_CC_Receipt struct {
+    sequence uint64
+    sent_ns uint64
+    kind uint64
+}
+
+type Stp_CC_Finalized struct {
+    sequence uint64
+    sent_ns uint64
+    lost uint64
+    probe uint64
+}
+
+type Stp_CC_Event struct {
+    kind uint64
+    sequence uint64
+    sent_ns uint64
+    feedback_ns uint64
+}
+
+type Stp_CC_Result struct {
+    receipts [961]Stp_CC_Receipt
+    finalized [961]Stp_CC_Finalized
+    events [64]Stp_CC_Event
+    receipt_count uint64
+    finalized_count uint64
+    event_count uint64
+    valid uint64
+    data_progress uint64
+    recovery_proof uint64
+    highest uint64
+    more uint64
+    risk_count uint64
+    risk_anchor uint64
+    risk_rtt_ns uint64
+    risk_queue uint64
+}
+
+type Stp_CC_Evidence struct {
+    start_ns uint64
+    packets uint64
+    latency_ns uint64
+    oldest_send_ns uint64
+    previous_packets uint64
+    previous_coverage_ns uint64
+    ceiling_upps uint64
+}
+
+type Stp_CC_Telemetry struct {
+    rtt_us uint64
+    cc_app_limited_entries uint64
+    cc_app_limited_ns uint64
+    cc_local_service_excluded_ns uint64
+    cc_curve_paused_ns uint64
+    cc_local_service_entries uint64
+    cc_local_service_work uint64
+    cc_local_service_deadline uint64
+    cc_local_service_late uint64
+    cc_local_service_encoder uint64
+    cc_local_service_max_work uint64
+    cc_local_service_reasons uint64
+}
+
+type Stp_Connection_CC struct {
+    telemetry Stp_CC_Telemetry
+    pending [4096]uint64
+    lost [4096]uint64
+    send_time_band [1024]uint64
+    send_time_head uint64
+    next_sequence uint64
+    tail uint64
+    packets_in_flight uint64
+    active_frontier uint64
+    probe_sequence uint64
+    probe_sent_ns uint64
+    probe_size uint64
+    probe_failed_count uint64
+    probe_obsolete uint64
+    deferred_tu uint64
+    have_deferred_tu uint64
+    probe_identity uint64
+    probe_fresh_until uint64
+    deferred_sequence uint64
+    deferred_sent uint64
+    deferred_fresh_until uint64
+    recovery StpRecovery
+    current_tu uint64
+    max_udp_payload uint64
+    highest_peer_acked uint64
+    has_highest_peer_acked uint64
+    peer_ack_delay_us uint64
+    peer_ce_count uint64
+    last_ack_ns uint64
+    last_pacing_ack_ns uint64
+    last_peer_ns uint64
+    srtt_ns uint64
+    rttvar_ns uint64
+    rtt_sums [16]uint64
+    rtt_counts [16]uint64
+    ack_arrivals [16]uint64
+    rtt_cursor uint64
+    rtt_mean_cursor uint64
+    rtt_mean uint64
+    ack_pace_estimate uint64
+    min_rtt_ns uint64
+    hole_newest [3]uint64
+    hole_newest_count uint64
+    hole_cursor uint64
+    confirmed_before uint64
+    hole_end [16]uint64
+    hole_since [16]uint64
+    hole_count uint64
+    ignore_loss_before uint64
+    in_outage uint64
+    p4_feedback_resume_ns uint64 // when positive receipts last resumed after >= 250 ms without one
+    outage_since_ns uint64
+    outage_pending_ns uint64
+    outage_has_pending uint64
+    outage_next_probe_ns uint64
+    outage_probe_interval_ns uint64
+    outage_resume_rate uint64
+    outage_probe_seq [32]uint64
+    outage_probe_sent [32]uint64
+    outage_probe_cursor uint64
+    outage_max_probe_age_ns uint64
+    outage_drain_until uint64
+    outage_pre_anchor uint64
+    outage_pre_startup_done uint64
+    outage_ignored_losses uint64
+    outage_ignored_spurious uint64
+    packets_sent uint64
+    bytes_sent uint64
+    max_in_flight uint64
+    tu_probes_lost uint64
+    loss_guard_ns uint64
+    event_time_ns uint64
+    event_rate_upps uint64
+    startup_done uint64
+    actual_rate_upps uint64
+    expected_send_bytes_per_second uint64
+    startup_rtt_ns uint64
+    startup_seed_ubps uint64
+    startup_progress_ns uint64
+    startup_ack_ns uint64
+    flight_charge uint64
+    app_limited uint64
+    app_limit_offset uint64
+    app_limited_since_ns uint64
+    max_pps uint64
+    have_max_pps uint64
+    local_service_limited uint64
+    local_service_reason uint64
+    local_service_observed_ns uint64
+    local_service_due_ns uint64
+    pause_observed_ns uint64
+    local_shift_ns uint64
+    loss_window_start_ns uint64
+    loss_count uint64
+    ecn_pending uint64
+    ecn_seq uint64
+    ecn_sent_ns uint64
+    scratch_policy StpCongestionPolicy
+    fresh Stp_CC_Evidence
+    shadow Stp_CC_Evidence
+    delivery_last_rate uint64
+    receipt_not_before_ns uint64
+    delivery_epoch_ns uint64
+    packets_lost uint64
+    // Packets first acknowledged, and their wire bytes (pool window inputs, V7-6).
+    packets_acked uint64
+    pool_acked_bytes uint64
+    spurious_losses uint64
+    rtt_samples uint64
+    ack_packets uint64
+    accepted_missing_anchor uint64
+    accepted_dropped uint64
+    delay Stp_Delay_Response
+    regrowth_class uint64
+    ack_capacity Stp_Ack_Capacity
+    undo_first_seq uint64
+    undo_last_seq uint64
+    undo_valid uint64
+    undo_next_seq uint64
+    undo_trigger_seq uint64
+    undo_event_ns uint64
+    undo_deadline_ns uint64
+    undo_tu uint64
+    undo_anchor_upps uint64
+    undo_age_ns uint64
+    undo_k_ns uint64
+    undo_class uint64
+    undo_guard_ns uint64
+    undo_delay Stp_Delay_Loss_State
+    loss_events_undone uint64
+    out_held uint64
+    out_held_ns uint64
+    out_local_shift_ns uint64
+    out_want_upps uint64
+    out_total_paused_ns uint64
+    local_plan_observed_ns uint64
+    local_plan_call uint64
+    local_accounted_ns uint64
+    out_mark uint64
+    out_used0_upps uint64
+    out_used1_upps uint64
+    receive_cap Stp_Receive_Cap
+}
+
+func stp_connection_cc_result_init(r *Stp_CC_Result) void {
+    (r).receipt_count = (0).(uint64)
+    (r).finalized_count = (0).(uint64)
+    (r).event_count = (0).(uint64)
+    (r).valid = (0).(uint64)
+    (r).data_progress = (0).(uint64)
+    (r).recovery_proof = (0).(uint64)
+    (r).highest = (0).(uint64)
+    (r).more = (0).(uint64)
+    (r).risk_count = (0).(uint64)
+    (r).risk_anchor = (0).(uint64)
+    (r).risk_rtt_ns = (0).(uint64)
+    (r).risk_queue = (0).(uint64)
+}
+
+#local func stp_connection_cc_evidence_init(e *Stp_CC_Evidence, now uint64, ceiling uint64) void {
+    (e).start_ns = now
+    (e).packets = (0).(uint64)
+    (e).latency_ns = (0).(uint64)
+    (e).oldest_send_ns = (0xffffffffffffffff).(uint64)
+    (e).previous_packets = (0).(uint64)
+    (e).previous_coverage_ns = (0).(uint64)
+    (e).ceiling_upps = ceiling
+}
+
+func stp_connection_cc_init(s *Stp_Connection_CC, now uint64) void {
+    stp_connection_cc_init_ready(s, now, false)
+}
+
+func stp_connection_cc_init_ready(s *Stp_Connection_CC, now uint64, precleared bool) void {
+    ((s).telemetry).rtt_us = (0).(uint64)
+    ((s).telemetry).cc_app_limited_entries = (0).(uint64)
+    ((s).telemetry).cc_app_limited_ns = (0).(uint64)
+    ((s).telemetry).cc_local_service_excluded_ns = (0).(uint64)
+    ((s).telemetry).cc_curve_paused_ns = (0).(uint64)
+    ((s).telemetry).cc_local_service_entries = (0).(uint64)
+    ((s).telemetry).cc_local_service_work = (0).(uint64)
+    ((s).telemetry).cc_local_service_deadline = (0).(uint64)
+    ((s).telemetry).cc_local_service_late = (0).(uint64)
+    ((s).telemetry).cc_local_service_encoder = (0).(uint64)
+    ((s).telemetry).cc_local_service_max_work = (0).(uint64)
+    ((s).telemetry).cc_local_service_reasons = (0).(uint64)
+    (s).local_service_limited = (0).(uint64)
+    (s).local_service_reason = (0).(uint64)
+    (s).local_service_observed_ns = now
+    (s).local_service_due_ns = (0xffffffffffffffff).(uint64)
+    (s).pause_observed_ns = now
+    (s).local_shift_ns = (0).(uint64)
+    if (precleared == false) {
+        for var i uint64 = (0).(uint64); (i < 4096) {
+            ((s).pending)[i] = (0).(uint64)
+            ((s).lost)[i] = (0).(uint64)
+            i += (1).(uint64)
+        }
+        for var i uint64 = (0).(uint64); (i < 1024) {
+            ((s).send_time_band)[i] = (0).(uint64)
+            i += (1).(uint64)
+        }
+    }
+    for var i uint64 = (0).(uint64); (i < 16) {
+        ((s).rtt_sums)[i] = (0).(uint64)
+        ((s).rtt_counts)[i] = (0).(uint64)
+        ((s).ack_arrivals)[i] = (0).(uint64)
+        ((s).hole_end)[i] = (0).(uint64)
+        ((s).hole_since)[i] = (0).(uint64)
+        i += (1).(uint64)
+    }
+    for var i uint64 = (0).(uint64); (i < 3) {
+        ((s).hole_newest)[i] = (0).(uint64)
+        i += (1).(uint64)
+    }
+    (s).send_time_head = (0).(uint64)
+    (s).next_sequence = (0).(uint64)
+    (s).tail = (0).(uint64)
+    (s).packets_in_flight = (0).(uint64)
+    (s).active_frontier = (0).(uint64)
+    (s).probe_sequence = (0xffffffffffffffff).(uint64)
+    (s).probe_sent_ns = (0).(uint64)
+    (s).probe_size = (0).(uint64)
+    (s).current_tu = (STP_RECOVERY_SMALL).(uint64)
+    (s).max_udp_payload = (9216).(uint64)
+    stp_recovery_init_ready(*((s).recovery), now, (1).(uint64), precleared)
+    (s).highest_peer_acked = (0).(uint64)
+    (s).has_highest_peer_acked = (0).(uint64)
+    (s).peer_ack_delay_us = (0).(uint64)
+    (s).peer_ce_count = (0).(uint64)
+    (s).last_ack_ns = now
+    (s).last_pacing_ack_ns = now
+    (s).last_peer_ns = now
+    (s).srtt_ns = (0).(uint64)
+    (s).rttvar_ns = (0).(uint64)
+    (s).rtt_cursor = (0).(uint64)
+    (s).rtt_mean_cursor = (0).(uint64)
+    (s).rtt_mean = (65535).(uint64)
+    (s).ack_pace_estimate = (0).(uint64)
+    (s).min_rtt_ns = (0xffffffffffffffff).(uint64)
+    (s).hole_newest_count = (0).(uint64)
+    (s).hole_cursor = (0).(uint64)
+    (s).confirmed_before = (0).(uint64)
+    (s).hole_count = (0).(uint64)
+    (s).ignore_loss_before = (0).(uint64)
+    (s).in_outage = (0).(uint64)
+    (s).p4_feedback_resume_ns = (0).(uint64)
+    (s).loss_guard_ns = now
+    (s).event_time_ns = (0).(uint64)
+    (s).event_rate_upps = (100000000).(uint64)
+    (s).startup_done = (0).(uint64)
+    (s).actual_rate_upps = (0).(uint64)
+    (s).expected_send_bytes_per_second = STP_DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND
+    (s).startup_rtt_ns = (0).(uint64)
+    (s).startup_seed_ubps = (0).(uint64)
+    (s).startup_progress_ns = (0).(uint64)
+    (s).startup_ack_ns = now
+    (s).flight_charge = (0).(uint64)
+    (s).app_limited = (0).(uint64)
+    (s).app_limit_offset = (0).(uint64)
+    (s).max_pps = (0).(uint64)
+    (s).have_max_pps = (0).(uint64)
+    (s).loss_window_start_ns = (0).(uint64)
+    (s).loss_count = (0).(uint64)
+    (s).ecn_pending = (0).(uint64)
+    (s).ecn_seq = (0).(uint64)
+    (s).ecn_sent_ns = (0).(uint64)
+    stp_connection_cc_evidence_init(*((s).fresh), now, (100000000).(uint64))
+    stp_connection_cc_evidence_init(*((s).shadow), now, (100000000).(uint64))
+    (s).delivery_last_rate = (100000000).(uint64)
+    (s).receipt_not_before_ns = now
+    (s).delivery_epoch_ns = now
+    (s).packets_lost = (0).(uint64)
+    (s).packets_acked = (0).(uint64)
+    (s).pool_acked_bytes = (0).(uint64)
+    (s).spurious_losses = (0).(uint64)
+    (s).rtt_samples = (0).(uint64)
+    (s).ack_packets = (0).(uint64)
+    (s).accepted_missing_anchor = (0).(uint64)
+    (s).accepted_dropped = (0).(uint64)
+    (s).app_limited_since_ns = now
+    (s).probe_failed_count = (0).(uint64)
+    (s).probe_obsolete = (0).(uint64)
+    (s).deferred_tu = (0).(uint64)
+    (s).have_deferred_tu = (0).(uint64)
+    (s).probe_identity = (0xffffffffffffffff).(uint64)
+    (s).probe_fresh_until = (0).(uint64)
+    (s).deferred_sequence = (0xffffffffffffffff).(uint64)
+    (s).deferred_sent = (0).(uint64)
+    (s).deferred_fresh_until = (0).(uint64)
+    (s).outage_since_ns = (0).(uint64)
+    (s).outage_pending_ns = (0).(uint64)
+    (s).outage_has_pending = (0).(uint64)
+    (s).outage_next_probe_ns = (0).(uint64)
+    (s).outage_probe_interval_ns = (0).(uint64)
+    (s).outage_resume_rate = (0).(uint64)
+    for var i uint64 = (0).(uint64); (i < 32) {
+        ((s).outage_probe_seq)[i] = (0).(uint64)
+        ((s).outage_probe_sent)[i] = (0).(uint64)
+        i += (1).(uint64)
+    }
+    (s).outage_probe_cursor = (0).(uint64)
+    (s).outage_max_probe_age_ns = (0).(uint64)
+    (s).outage_drain_until = (0).(uint64)
+    (s).outage_pre_anchor = (0).(uint64)
+    (s).outage_pre_startup_done = (0).(uint64)
+    (s).outage_ignored_losses = (0).(uint64)
+    (s).outage_ignored_spurious = (0).(uint64)
+    (s).packets_sent = (0).(uint64)
+    (s).bytes_sent = (0).(uint64)
+    (s).max_in_flight = (0).(uint64)
+    (s).tu_probes_lost = (0).(uint64)
+    (s).scratch_policy = stp_cc_default_policy()
+    stp_delay_init(*((s).delay))
+    (s).regrowth_class = STP_REGROWTH_LOSS
+    stp_ack_capacity_init(*((s).ack_capacity))
+    (s).undo_first_seq = (0).(uint64)
+    (s).undo_last_seq = (0).(uint64)
+    (s).undo_valid = (0).(uint64)
+    (s).undo_next_seq = (0).(uint64)
+    (s).undo_trigger_seq = (0).(uint64)
+    (s).undo_event_ns = (0).(uint64)
+    (s).undo_deadline_ns = (0).(uint64)
+    (s).undo_tu = (0).(uint64)
+    (s).undo_anchor_upps = (0).(uint64)
+    (s).undo_age_ns = (0).(uint64)
+    (s).undo_k_ns = (0).(uint64)
+    (s).undo_class = (0).(uint64)
+    (s).undo_guard_ns = (0).(uint64)
+    stp_delay_loss_state(*((s).delay), *((s).undo_delay))
+    (s).loss_events_undone = (0).(uint64)
+    (s).out_held = (0).(uint64)
+    (s).out_held_ns = (0).(uint64)
+    (s).out_local_shift_ns = (0).(uint64)
+    (s).out_want_upps = (0).(uint64)
+    (s).out_total_paused_ns = (0).(uint64)
+    (s).local_plan_observed_ns = (0).(uint64)
+    (s).local_plan_call = (0).(uint64)
+    (s).local_accounted_ns = (0).(uint64)
+    (s).out_mark = (0).(uint64)
+    ((s).receive_cap).level = (0).(uint64)
+    ((s).receive_cap).last_ns = (0).(uint64)
+    ((s).receive_cap).started = (0).(uint64)
+    (s).out_used0_upps = (0).(uint64)
+    (s).out_used1_upps = (0).(uint64)
+}
+
+#local func stp_connection_cc_pause_account(s *Stp_Connection_CC, now uint64) void {
+    var elapsed uint64 = stp_math_sub(now, (s).pause_observed_ns)
+    (s).pause_observed_ns = stp_math_max(now, (s).pause_observed_ns)
+    if ((s).app_limited != 0) {
+        ((s).telemetry).cc_app_limited_ns = stp_math_add(((s).telemetry).cc_app_limited_ns, elapsed)
+        ((s).telemetry).cc_curve_paused_ns = stp_math_add(((s).telemetry).cc_curve_paused_ns, elapsed)
+    }
+}
+
+// Rust LocalService::service_connection after excluded(): account only the
+// part of this plan's exclusion not yet accounted. While app-limited, the part
+// of the pause before the app-limit began shortens the offset; otherwise the
+// curve anchor slides, never past now. The whole pause advances startup ACK
+// credit. extra carries LB-only telemetry bits (DEADLINE, MAX_WORK, ENCODER).
+func stp_connection_cc_local_service(s *Stp_Connection_CC, now uint64, total uint64, reason uint64, extra uint64) void {
+    stp_connection_cc_pause_account(s, now)
+    var new_episode uint64 = (((s).local_accounted_ns == 0)).(uint64)
+    var pause uint64 = stp_math_sub(total, (s).local_accounted_ns)
+    if (pause != 0) {
+        var start uint64 = stp_math_sub(now, pause)
+        var local_only uint64 = pause
+        if ((s).app_limited != 0) {
+            local_only = stp_math_min(stp_math_sub((s).app_limited_since_ns, start), pause)
+            var before uint64 = (s).app_limit_offset
+            (s).app_limit_offset = stp_math_sub(before, local_only)
+            local_only = (before - (s).app_limit_offset)
+            (s).event_time_ns = stp_math_sub(now, (s).app_limit_offset)
+        } else {
+            var before uint64 = (s).event_time_ns
+            (s).event_time_ns = stp_math_min(stp_math_add(before, local_only), now)
+            local_only = stp_math_sub((s).event_time_ns, before)
+            ((s).telemetry).cc_curve_paused_ns = stp_math_add(((s).telemetry).cc_curve_paused_ns, local_only)
+        }
+        (s).local_shift_ns = stp_math_add((s).local_shift_ns, local_only)
+        (s).startup_ack_ns = stp_math_min(stp_math_add((s).startup_ack_ns, pause), now)
+        ((s).telemetry).cc_local_service_excluded_ns = stp_math_add(((s).telemetry).cc_local_service_excluded_ns, pause)
+        ((s).telemetry).cc_local_service_reasons = ((s).telemetry).cc_local_service_reasons | reason
+        if (new_episode != 0) {
+            ((s).telemetry).cc_local_service_entries = stp_math_add(((s).telemetry).cc_local_service_entries, (1).(uint64))
+            if (reason == STP_LOCAL_SERVICE_WORK) {
+                ((s).telemetry).cc_local_service_work = stp_math_add(((s).telemetry).cc_local_service_work, (1).(uint64))
+            }
+            if (reason == STP_LOCAL_SERVICE_LATE) {
+                ((s).telemetry).cc_local_service_late = stp_math_add(((s).telemetry).cc_local_service_late, (1).(uint64))
+            }
+            if ((extra & STP_LOCAL_SERVICE_DEADLINE) != 0) {
+                ((s).telemetry).cc_local_service_deadline = stp_math_add(((s).telemetry).cc_local_service_deadline, (1).(uint64))
+            }
+            if ((extra & STP_LOCAL_SERVICE_MAX_WORK) != 0) {
+                ((s).telemetry).cc_local_service_max_work = stp_math_add(((s).telemetry).cc_local_service_max_work, (1).(uint64))
+            }
+            if ((extra & STP_LOCAL_SERVICE_ENCODER) != 0) {
+                ((s).telemetry).cc_local_service_encoder = stp_math_add(((s).telemetry).cc_local_service_encoder, (1).(uint64))
+            }
+        }
+    }
+    (s).local_accounted_ns = stp_math_max((s).local_accounted_ns, total)
+    (s).local_service_limited = (((total != 0))).(uint64)
+    (s).local_service_reason = (0).(uint64)
+    if (total != 0) {
+        (s).local_service_reason = (reason | extra)
+    }
+    (s).local_service_observed_ns = now
+}
+
+// Rust local_service_obligation: a new plan at the end of a send pass.
+func stp_connection_cc_local_obligation(s *Stp_Connection_CC, now uint64, call uint64, eligible uint64, wait uint64) void {
+    (s).local_plan_call = call
+    (s).local_plan_observed_ns = now
+    (s).local_accounted_ns = (0).(uint64)
+    (s).local_service_due_ns = (0xffffffffffffffff).(uint64)
+    if (eligible != 0) {
+        (s).local_service_due_ns = stp_math_add(now, wait)
+    }
+}
+
+func stp_connection_cc_local_clear(s *Stp_Connection_CC, now uint64) void {
+    stp_connection_cc_pause_account(s, now)
+    (s).local_service_limited = (0).(uint64)
+    (s).local_service_reason = (0).(uint64)
+    (s).local_service_observed_ns = stp_math_max(now, (s).local_service_observed_ns)
+}
+
+#local func stp_connection_cc_guard(s *Stp_Connection_CC) uint64 {
+    return (s).loss_guard_ns
+}
+
+func stp_connection_cc_rate_floor(s *Stp_Connection_CC) uint64 {
+    return (1).(uint64)
+}
+
+func stp_connection_cc_startup_rate(s *Stp_Connection_CC, progress uint64) uint64 {
+    if ((s).startup_seed_ubps == 0) {
+        return stp_cc_local_rate_limit((s).event_rate_upps, (s).max_pps, (s).have_max_pps)
+    }
+    var bytes uint64 = stp_cc_startup_byte_rate((s).startup_seed_ubps, (s).startup_rtt_ns, progress, (s).expected_send_bytes_per_second)
+    return stp_cc_local_rate_limit((bytes / stp_cc_network_charge((s).current_tu)), (s).max_pps, (s).have_max_pps)
+}
+
+#local func stp_connection_cc_startup_sample(s *Stp_Connection_CC, rtt uint64, now uint64) void {
+    if ((((s).startup_done != 0) || ((s).startup_rtt_ns != 0)) || ((s).in_outage != 0)) {
+        return
+    }
+    var seed uint64 = stp_cc_startup_seed(rtt)
+    if (seed == 0) {
+        return
+    }
+    var charge uint64 = stp_cc_network_charge((s).current_tu)
+    var rate uint64 = stp_cc_local_rate_limit((seed / charge), (s).max_pps, (s).have_max_pps)
+    (s).startup_rtt_ns = rtt
+    (s).startup_seed_ubps = (rate * charge)
+    (s).startup_progress_ns = (0).(uint64)
+    (s).startup_ack_ns = now
+    (s).event_rate_upps = rate
+    (s).event_time_ns = now
+    stp_connection_cc_reset_local_guard(s, now)
+    (s).app_limit_offset = (0).(uint64)
+    stp_connection_cc_evidence_init(*((s).fresh), now, rate)
+    stp_connection_cc_evidence_init(*((s).shadow), now, rate)
+    (s).delivery_last_rate = rate
+    (s).receipt_not_before_ns = now
+    (s).delivery_epoch_ns = now
+    (s).app_limited_since_ns = now
+}
+
+#local func stp_connection_cc_startup_delivered(s *Stp_Connection_CC, now uint64, bytes uint64) void {
+    if (((s).startup_done != 0) || ((s).startup_rtt_ns == 0)) {
+        return
+    }
+    if ((s).local_shift_ns != 0) {
+        now = stp_math_max(now, (s).startup_ack_ns)
+    }
+    var elapsed uint64 = stp_math_sub(now, (s).startup_ack_ns)
+    (s).startup_ack_ns = now
+    if (((((s).app_limited != 0) || ((s).out_held != 0)) || ((s).in_outage != 0)) || (bytes == 0)) {
+        return
+    }
+    var rate uint64 = stp_connection_cc_startup_rate(s, (s).startup_progress_ns)
+    var volume uint64 = stp_math_mul_div(bytes, (1000000000000000).(uint64), stp_math_max((rate * stp_cc_network_charge((s).current_tu)), (1).(uint64)), (0).(uint64))
+    var credit uint64 = stp_math_min(stp_math_min(elapsed, (s).startup_rtt_ns), volume)
+    (s).startup_progress_ns = stp_math_add((s).startup_progress_ns, credit)
+}
+
+func stp_connection_cc_send_time(s *Stp_Connection_CC, seq uint64) uint64 {
+    if (seq >= ((s).send_time_band)[((s).send_time_head % (1024).(uint64))]) {
+        return (0xffffffffffffffff).(uint64)
+    }
+    var cursor uint64 = (s).send_time_head
+    var floor uint64 = stp_math_sub(cursor, (1023).(uint64))
+    for (cursor > floor) {
+        if ((((s).send_time_band)[((cursor - (1).(uint64)) % (1024).(uint64))] <= seq) && (seq < ((s).send_time_band)[(cursor % (1024).(uint64))])) {
+            return (cursor * (0x400000).(uint64))
+        }
+        cursor -= (1).(uint64)
+    }
+    return (0).(uint64)
+}
+
+func stp_connection_cc_can_send(s *Stp_Connection_CC) bool {
+    return ((((s).next_sequence < 0x7fffffffffffffff) && ((s).next_sequence >= (s).tail)) && (((s).next_sequence - (s).tail) < (STP_CC_CAPACITY - (1).(uint64))))
+}
+
+func stp_connection_cc_sent(s *Stp_Connection_CC, seq uint64, now uint64, bytes uint64, ordinary uint64, generic uint64, probe uint64) bool {
+    if (((seq != (s).next_sequence) || (stp_connection_cc_can_send(s) == false)) || (bytes > 65535)) {
+        return false
+    }
+    var bit uint64 = (seq % STP_CC_CAPACITY)
+    ((s).pending)[(bit / (64).(uint64))] |= ((1).(uint64) << (bit % (64).(uint64)))
+    var head uint64 = (now / (0x400000).(uint64))
+    if (head >= ((s).send_time_head + (1023).(uint64))) {
+        for var i uint64 = (0).(uint64); (i < 1024) {
+            ((s).send_time_band)[i] = seq
+            i += (1).(uint64)
+        }
+        ((s).send_time_band)[(head % (1024).(uint64))] = (seq + (1).(uint64))
+        (s).send_time_head = head
+    } else if (head > (s).send_time_head) {
+        for var i uint64 = ((s).send_time_head + (1).(uint64)); (i < head) {
+            ((s).send_time_band)[(i % (1024).(uint64))] = seq
+            i += (1).(uint64)
+        }
+        ((s).send_time_band)[(head % (1024).(uint64))] = (seq + (1).(uint64))
+        (s).send_time_head = head
+    } else {
+        ((s).send_time_band)[(head % (1024).(uint64))] = (seq + (1).(uint64))
+    }
+    (s).next_sequence += (1).(uint64)
+    if (generic == 0) {
+        (s).active_frontier = (s).next_sequence
+    }
+    if ((s).outage_has_pending == 0) {
+        (s).outage_has_pending = (1).(uint64)
+        (s).outage_pending_ns = now
+    }
+    stp_recovery_sent(*((s).recovery), seq, bytes, now, ordinary, generic)
+    if (generic != 0) {
+        stp_recovery_scheduled_probe_sent(*((s).recovery), now, bytes)
+        if ((s).in_outage != 0) {
+            stp_connection_cc_outage_probe_sent(s, seq, now)
+        }
+    }
+    if ((s).packets_in_flight == 0) {
+        (s).flight_charge = (0).(uint64)
+    }
+    (s).flight_charge = stp_math_max((s).flight_charge, stp_cc_network_charge(bytes))
+    if (probe != 0) {
+        (s).probe_sequence = seq
+        (s).probe_identity = seq
+        (s).probe_sent_ns = now
+        (s).probe_size = bytes
+        (s).probe_fresh_until = stp_math_add(now, stp_math_add(stp_recovery_stall_budget(*((s).recovery)), (1000000000).(uint64)))
+    } else {
+        (s).packets_in_flight += (1).(uint64)
+        (s).packets_sent += (1).(uint64)
+        (s).bytes_sent += bytes
+        (s).max_in_flight = stp_math_max((s).max_in_flight, (s).packets_in_flight)
+    }
+    return true
+}
+
+func stp_connection_cc_ack_valid(s *Stp_Connection_CC, a *Stp_Bitmap_Ack) bool {
+    if ((a).highest >= (s).next_sequence) {
+        return false
+    }
+    var bytes uint64
+    var have uint64
+    var _tuple_1 = stp_recovery_sent_bytes(*((s).recovery), (a).sample_seq)
+    bytes = _tuple_1.v0
+    have = _tuple_1.v1
+    if (((have == 0) && ((a).sample_seq == (s).probe_sequence)) && ((a).sample_seq < (s).next_sequence)) {
+        bytes = (s).probe_size
+        have = (1).(uint64)
+    }
+    return ((have == 0) || (bytes == (a).sample_udp_payload_bytes))
+}
+
+#local type stp_connection_cc_state_rate_Result struct { v0 uint64; v1 uint64 }
+#local func stp_connection_cc_state_rate(s *Stp_Connection_CC, t uint64, c *StpCongestionPolicy) stp_connection_cc_state_rate_Result {
+    if ((s).startup_done == 0) {
+        return stp_connection_cc_state_rate_Result{v0: stp_connection_cc_startup_rate(s, (s).startup_progress_ns), v1: (73).(uint64)}
+    }
+    var rate uint64
+    var mode uint64
+    var _tuple_2 = stp_cc_cubic_rate(t, (s).event_rate_upps, stp_cc_curve_k_ns(c, (s).rtt_mean), c, (s).regrowth_class)
+    rate = _tuple_2.v0
+    mode = _tuple_2.v1
+    return stp_connection_cc_state_rate_Result{v0: rate, v1: mode}
+}
+
+// In COMPETE a congestion event cuts the Cubic window: Wmax is the rate at the
+// event over the smoothed RTT. Returns (that rate, true), or (0, false) outside COMPETE.
+#local type stp_connection_cc_compete_event_Result struct { v0 uint64; v1 bool }
+#local func stp_connection_cc_compete_event(s *Stp_Connection_CC, now uint64) stp_connection_cc_compete_event_Result {
+    if ((((s).delay).regime != STP_DELAY_COMPETE) || ((s).startup_done == 0)) {
+        return stp_connection_cc_compete_event_Result{v0: (0).(uint64), v1: false}
+    }
+    var rtt_s float64 = ((stp_math_max((s).rtt_mean, (1).(uint64))).(float64) * (0.0001).(float64))
+    var rate uint64 = (s).actual_rate_upps
+    if (rate == 0) {
+        ((s).delay).cubic_epoch_ns = (0).(uint64)
+        return stp_connection_cc_compete_event_Result{v0: (0).(uint64), v1: false}
+    }
+    ((s).delay).cubic_wmax = (((rate).(float64) * (0.000001).(float64)) * rtt_s)
+    ((s).delay).cubic_k_s = stp_delay_cubic_k(((s).delay).cubic_wmax)
+    ((s).delay).cubic_epoch_ns = stp_math_max(now, (1).(uint64))
+    ((s).delay).cubic_pass_ns = now
+    return stp_connection_cc_compete_event_Result{v0: rate, v1: true}
+}
+
+#local func stp_connection_cc_risk_note(s *Stp_Connection_CC, r *Stp_CC_Result, queue uint64) void {
+    var rtt uint64 = (0).(uint64)
+    if ((s).rtt_mean != 65535) {
+        rtt = ((s).rtt_mean * (100000).(uint64))
+    }
+    (r).risk_count += (1).(uint64)
+    (r).risk_anchor = (s).event_rate_upps
+    (r).risk_rtt_ns = rtt
+    (r).risk_queue = queue
+}
+
+#local func stp_connection_cc_event(s *Stp_Connection_CC, r *Stp_CC_Result, kind uint64, seq uint64, sent uint64, now uint64) void {
+    if ((sent == 0) || (sent == 0xffffffffffffffff)) {
+        (s).accepted_missing_anchor += (1).(uint64)
+        return
+    }
+    if ((r).event_count == 64) {
+        (s).accepted_dropped += (1).(uint64)
+        return
+    }
+    var i uint64 = (r).event_count
+    (((r).events)[i]).kind = kind
+    (((r).events)[i]).sequence = seq
+    (((r).events)[i]).sent_ns = sent
+    (((r).events)[i]).feedback_ns = now
+    (r).event_count += (1).(uint64)
+}
+
+#local func stp_connection_cc_cut(s *Stp_Connection_CC, sent uint64, now uint64, ce uint64) bool {
+    (s).scratch_policy = stp_cc_default_policy()
+    var c *StpCongestionPolicy = *((s).scratch_policy)
+    var rtt uint64 = ((s).rtt_mean * (100000).(uint64))
+    var guard uint64 = stp_math_add(stp_connection_cc_guard(s), stp_math_u64(((rtt).(float64) * (c).event_guard_rtts)))
+    if (sent <= guard) {
+        return false
+    }
+    var dt uint64 = stp_math_sub(sent, (s).event_time_ns)
+    var k uint64 = stp_cc_curve_k_ns(c, (s).rtt_mean)
+    var discovered uint64
+    var mode uint64
+    var _tuple_3 = stp_connection_cc_state_rate(s, dt, c)
+    discovered = _tuple_3.v0
+    mode = _tuple_3.v1
+    if ((ce != 0) && (mode == 80)) {
+        var _tuple_4 = stp_connection_cc_state_rate(s, ((k + dt) / (2).(uint64)), c)
+        discovered = _tuple_4.v0
+        mode = _tuple_4.v1
+        mode = (80).(uint64)
+    }
+    if (mode == 73) {
+        discovered = stp_connection_cc_startup_rate(s, stp_math_sub((s).startup_progress_ns, (s).startup_rtt_ns))
+    } else if ((ce != 0) && ((mode == 71) || (mode == 83))) {
+        var pg uint64 = stp_math_u64((((s).event_rate_upps).(float64) * (c).rate_pg))
+        discovered = (pg + stp_math_u64(((stp_math_sub(discovered, pg)).(float64) * (0.5).(float64))))
+    } else if ((ce == 0) && (mode != 82)) {
+        discovered = ((discovered + stp_math_u64((((s).event_rate_upps).(float64) * (c).rate_rp))) / (2).(uint64))
+    }
+    if ((s).startup_done == 0) {
+        discovered = stp_math_min(discovered, stp_math_max(((s).fresh).ceiling_upps, ((s).shadow).ceiling_upps))
+    }
+    var undo uint64 = (0).(uint64)
+    if (ce == 0) {
+        var capacity uint64 = stp_ack_capacity_upps(*((s).ack_capacity))
+        if (capacity != 0) {
+            discovered = stp_math_min(discovered, capacity)
+        }
+        undo = ((stp_connection_cc_undo_event(s, now, c))).(uint64)
+        stp_delay_loss_event(*((s).delay), now)
+    }
+    var compete_r = stp_connection_cc_compete_event(s, now)
+    if compete_r.v1 {
+        discovered = compete_r.v0
+    }
+    if (ce != 0) {
+        (s).regrowth_class = STP_REGROWTH_MARKED
+    } else {
+        (s).regrowth_class = STP_REGROWTH_LOSS
+    }
+    if ((s).actual_rate_upps != 0) {
+        discovered = stp_math_min(discovered, (s).actual_rate_upps)
+    }
+    (s).event_rate_upps = stp_cc_local_rate_limit(discovered, (s).max_pps, (s).have_max_pps)
+    (s).event_time_ns = now
+    stp_connection_cc_reset_local_guard(s, now)
+    (s).undo_valid = undo
+    (s).app_limit_offset = (0).(uint64)
+    (s).loss_count = (0).(uint64)
+    (s).startup_done = (1).(uint64)
+    return true
+}
+
+// The rate state restarts at now: the guard moves, a loss event before it can
+// no longer be undone, and the local service plan and shift are dropped.
+#local func stp_connection_cc_reset_local_guard(s *Stp_Connection_CC, now uint64) void {
+    (s).loss_guard_ns = now
+    (s).undo_valid = (0).(uint64)
+    (s).local_shift_ns = (0).(uint64)
+    stp_connection_cc_retire_local_plan(s)
+}
+
+// Rust retire_local_plan: the cached plan (due, accounted) is dropped; the shift stays.
+func stp_connection_cc_retire_local_plan(s *Stp_Connection_CC) void {
+    (s).local_service_due_ns = (0xffffffffffffffff).(uint64)
+    (s).local_accounted_ns = (0).(uint64)
+}
+
+// Before a loss event changes the rate state, records what undoing it puts
+// back (STP 5.0.0 loss_undo_event). false for the event that ends startup.
+#local func stp_connection_cc_undo_event(s *Stp_Connection_CC, now uint64, c *StpCongestionPolicy) bool {
+    if (((s).startup_done == 0) || ((s).rtt_mean == 65535)) {
+        return false
+    }
+    var rtt_ns uint64 = ((s).rtt_mean * (100000).(uint64))
+    (s).undo_next_seq = (s).undo_first_seq
+    (s).undo_trigger_seq = (s).undo_last_seq
+    (s).undo_event_ns = now
+    (s).undo_deadline_ns = stp_math_add(now, ((4).(uint64) * rtt_ns))
+    (s).undo_tu = (s).current_tu
+    (s).undo_anchor_upps = (s).event_rate_upps
+    (s).undo_age_ns = stp_math_sub(now, (s).event_time_ns)
+    (s).undo_k_ns = stp_cc_curve_k_ns(c, (s).rtt_mean)
+    (s).undo_class = (s).regrowth_class
+    (s).undo_guard_ns = stp_connection_cc_guard(s)
+    stp_delay_loss_state(*((s).delay), *((s).undo_delay))
+    return true
+}
+
+// After the acknowledgements of an ACK are taken: undoes the last loss event if
+// every packet it judged lost was acknowledged (STP 5.0.0 loss_undo_check).
+func stp_connection_cc_undo_check(s *Stp_Connection_CC, now uint64) bool {
+    var tail uint64 = (s).tail
+    var judged uint64 = stp_math_min(stp_math_max(tail, (s).hole_cursor), (s).next_sequence)
+    if ((s).undo_valid == 0) {
+        return false
+    }
+    if (((((now > (s).undo_deadline_ns) || ((s).in_outage != 0)) || ((s).current_tu != (s).undo_tu)) || ((s).rtt_mean == 65535)) || (stp_math_sub(judged, (s).undo_next_seq) > STP_CC_CAPACITY)) {
+        (s).undo_valid = (0).(uint64)
+        return false
+    }
+    for ((s).undo_next_seq < judged) {
+        var bit uint64 = ((s).undo_next_seq % STP_CC_CAPACITY)
+        var word uint64
+        if ((s).undo_next_seq < tail) {
+            word = ((s).lost)[(bit / (64).(uint64))]
+        } else {
+            word = ((s).pending)[(bit / (64).(uint64))]
+        }
+        if (((word >> (bit % (64).(uint64))) & (1).(uint64)) != 0) {
+            return false
+        }
+        (s).undo_next_seq += (1).(uint64)
+    }
+    if ((s).undo_next_seq <= (s).undo_trigger_seq) {
+        return false
+    }
+    (s).undo_valid = (0).(uint64)
+    if !stp_delay_undo_loss_event(*((s).delay), *((s).undo_delay), (s).undo_event_ns, now) {
+        return false
+    }
+    (s).scratch_policy = stp_cc_default_policy()
+    var k uint64 = stp_cc_curve_k_ns(*((s).scratch_policy), (s).rtt_mean)
+    var age uint64 = (s).undo_age_ns
+    if (((k != (s).undo_k_ns) && (k != 0)) && ((s).undo_k_ns != 0)) {
+        var _tuple_r = stp_cc_rtt_reanchor_age((s).undo_age_ns, (s).undo_anchor_upps, (s).undo_k_ns, k, *((s).scratch_policy), (s).undo_class)
+        if (_tuple_r.v1 != 0) {
+            age = _tuple_r.v0
+        }
+    }
+    (s).event_rate_upps = (s).undo_anchor_upps
+    (s).event_time_ns = stp_math_sub(now, age)
+    if ((s).app_limited != 0) {
+        (s).app_limit_offset = age
+    }
+    (s).regrowth_class = (s).undo_class
+    (s).loss_guard_ns = (s).undo_guard_ns
+    stp_connection_cc_retire_local_plan(s)
+    (s).loss_count = (0).(uint64)
+    (s).loss_events_undone += (1).(uint64)
+    return true
+}
+
+#local func stp_connection_cc_count_loss(s *Stp_Connection_CC, seq uint64, sent uint64, now uint64) bool {
+    if (seq < (s).confirmed_before) {
+        return false
+    }
+    var rtt uint64 = ((s).rtt_mean * (100000).(uint64))
+    if (stp_math_sub(now, (s).loss_window_start_ns) > rtt) {
+        (s).loss_window_start_ns = now
+        (s).loss_count = (0).(uint64)
+    }
+    var c StpCongestionPolicy = stp_cc_default_policy()
+    if ((seq < (s).ignore_loss_before) || (sent <= stp_math_add(stp_connection_cc_guard(s), stp_math_u64(((rtt).(float64) * (c).event_guard_rtts))))) {
+        return false
+    }
+    (s).loss_count = stp_math_add((s).loss_count, (1).(uint64))
+    if ((s).loss_count <= 1) {
+        (s).undo_first_seq = seq
+    }
+    (s).undo_last_seq = seq
+    return ((s).loss_count >= (c).loss_threshold)
+}
+
+#local func stp_connection_cc_newest(s *Stp_Connection_CC, seq uint64) void {
+    for var i uint64 = (0).(uint64); (i < (s).hole_newest_count) {
+        if (((s).hole_newest)[i] == seq) {
+            return
+        }
+        i += (1).(uint64)
+    }
+    var incoming uint64 = seq
+    var valid uint64 = (1).(uint64)
+    for var i uint64 = (0).(uint64); (i < 3) {
+        if ((valid != 0) && ((i >= (s).hole_newest_count) || (incoming > ((s).hole_newest)[i]))) {
+            var old uint64 = ((s).hole_newest)[i]
+            ((s).hole_newest)[i] = incoming
+            incoming = old
+            if (i >= (s).hole_newest_count) {
+                valid = (0).(uint64)
+            }
+        }
+        i += (1).(uint64)
+    }
+    (s).hole_newest_count = stp_math_min(((s).hole_newest_count + (1).(uint64)), (3).(uint64))
+}
+
+#local func stp_connection_cc_holes(s *Stp_Connection_CC, now uint64, r *Stp_CC_Result) void {
+    if ((((s).in_outage != 0) || ((s).rtt_mean == 65535)) || ((s).hole_newest_count < 3)) {
+        return
+    }
+    var grace uint64 = stp_math_max((((s).rtt_mean * (100000).(uint64)) / (16).(uint64)), (1000000).(uint64))
+    var seq uint64 = stp_math_max(stp_math_max((s).hole_cursor, (s).tail), (s).ignore_loss_before)
+    var covered uint64 = seq
+    if ((s).hole_count != 0) {
+        covered = stp_math_max(covered, ((s).hole_end)[((s).hole_count - (1).(uint64))])
+    }
+    if (((s).hole_newest)[2] > covered) {
+        var i uint64 = stp_math_min((s).hole_count, (15).(uint64))
+        ((s).hole_end)[i] = ((s).hole_newest)[2]
+        ((s).hole_since)[i] = now
+        (s).hole_count = stp_math_min(((s).hole_count + (1).(uint64)), (16).(uint64))
+    }
+    var c StpCongestionPolicy = stp_cc_default_policy()
+    var guard uint64 = stp_math_add(stp_connection_cc_guard(s), stp_math_u64(((((s).rtt_mean * (100000).(uint64))).(float64) * (c).event_guard_rtts)))
+    for ((s).hole_count != 0) {
+        var end uint64 = ((s).hole_end)[0]
+        if ((end > seq) && (stp_math_sub(now, ((s).hole_since)[0]) < grace)) {
+            break
+        }
+        for var i uint64 = (1).(uint64); (i < (s).hole_count) {
+            ((s).hole_end)[(i - (1).(uint64))] = ((s).hole_end)[i]
+            ((s).hole_since)[(i - (1).(uint64))] = ((s).hole_since)[i]
+            i += (1).(uint64)
+        }
+        (s).hole_count -= (1).(uint64)
+        for (seq < end) {
+            var bit uint64 = (seq % STP_CC_CAPACITY)
+            var mask uint64 = ((1).(uint64) << (bit % (64).(uint64)))
+            if ((((s).pending)[(bit / (64).(uint64))] & mask) != 0) {
+                var sent uint64 = stp_connection_cc_send_time(s, seq)
+                if ((((seq != (s).probe_sequence) && (sent != 0)) && (sent != 0xffffffffffffffff)) && (sent > guard)) {
+                    var trigger bool = stp_connection_cc_count_loss(s, seq, sent, now)
+                    (s).confirmed_before = (seq + (1).(uint64))
+                    if (trigger && stp_connection_cc_cut(s, sent, now, (0).(uint64))) {
+                        stp_connection_cc_risk_note(s, r, (0).(uint64))
+                        stp_connection_cc_event(s, r, (0).(uint64), seq, sent, now)
+                    }
+                }
+            }
+            seq += (1).(uint64)
+        }
+    }
+    (s).hole_cursor = seq
+}
+
+func stp_connection_cc_loss_observe(s *Stp_Connection_CC, latency uint64) void {
+    var sample uint64 = stp_math_max(latency, (100000).(uint64))
+    if ((s).srtt_ns == 0) {
+        (s).srtt_ns = sample
+        (s).rttvar_ns = (sample / (2).(uint64))
+    } else {
+        var diff uint64 = (stp_math_sub((s).srtt_ns, sample) | stp_math_sub(sample, (s).srtt_ns))
+        (s).rttvar_ns = ((((3).(uint64) * (s).rttvar_ns) + diff) / (4).(uint64))
+        (s).srtt_ns = ((((7).(uint64) * (s).srtt_ns) + sample) / (8).(uint64))
+    }
+}
+
+func stp_connection_cc_timeout(s *Stp_Connection_CC, now uint64) uint64 {
+    var c StpCongestionPolicy = stp_cc_default_policy()
+    var minimum uint64 = (stp_math_u64(((((s).rtt_mean * (100000).(uint64))).(float64) * (c).loss_timeout_rtts)) + (10000000).(uint64))
+    return stp_math_max(stp_math_max(minimum, stp_math_add((s).srtt_ns, stp_math_max(((4).(uint64) * (s).rttvar_ns), (1000000).(uint64)))), stp_math_min(stp_math_mul(stp_math_sub(now, (s).last_ack_ns), (2).(uint64)), (1000000000).(uint64)))
+}
+
+#local func stp_connection_cc_evidence_allowance(s *Stp_Connection_CC) uint64 {
+    if ((s).startup_done == 0) {
+        return (4).(uint64)
+    }
+    return (2).(uint64)
+}
+
+#local func stp_connection_cc_evidence_ack(e *Stp_CC_Evidence, now uint64, packets uint64, latency uint64, rtt uint64, floor uint64, allowance uint64) bool {
+    if (packets == 0) {
+        return false
+    }
+    (e).ceiling_upps = stp_math_max((e).ceiling_upps, stp_math_mul(floor, allowance))
+    (e).packets = stp_math_add((e).packets, packets)
+    (e).latency_ns = stp_math_max((e).latency_ns, latency)
+    (e).oldest_send_ns = stp_math_min((e).oldest_send_ns, stp_math_sub(now, latency))
+    var span uint64 = stp_math_sub(now, (e).start_ns)
+    var feedback uint64 = stp_math_max(stp_math_max(stp_math_add(rtt, (10000000).(uint64)), (e).latency_ns), (1).(uint64))
+    var coverage uint64 = stp_math_max(span, stp_math_sub(now, (e).oldest_send_ns))
+    var elapsed uint64 = stp_math_max(stp_math_add(span, (e).previous_coverage_ns), coverage)
+    if ((elapsed >= feedback) && (((e).previous_packets != 0) || (span >= feedback))) {
+        var rate uint64 = stp_cc_rate_mul_div(stp_math_add((e).packets, (e).previous_packets), (1000000000000000).(uint64), elapsed)
+        var ceiling uint64 = stp_math_min(stp_math_mul(stp_math_max(rate, floor), allowance), STP_CC_MAX_RATE_UPPS)
+        if (span < feedback) {
+            (e).ceiling_upps = stp_math_max((e).ceiling_upps, ceiling)
+        } else {
+            (e).ceiling_upps = ceiling
+        }
+    }
+    if (span < feedback) {
+        return false
+    }
+    (e).previous_packets = (e).packets
+    (e).previous_coverage_ns = coverage
+    (e).start_ns = now
+    (e).packets = (0).(uint64)
+    (e).latency_ns = (0).(uint64)
+    (e).oldest_send_ns = (0xffffffffffffffff).(uint64)
+    return true
+}
+
+func stp_connection_cc_resume_quiet(s *Stp_Connection_CC, now uint64, quiet uint64) void {
+    if (quiet < stp_math_add(((s).rtt_mean * (100000).(uint64)), (10000000).(uint64))) {
+        return
+    }
+    stp_connection_cc_evidence_init(*((s).fresh), now, ((s).fresh).ceiling_upps)
+    stp_connection_cc_evidence_init(*((s).shadow), now, ((s).shadow).ceiling_upps)
+    (s).receipt_not_before_ns = now
+    (s).delivery_epoch_ns = now
+}
+
+func stp_connection_cc_delivery_limit(s *Stp_Connection_CC, proposed uint64) uint64 {
+    var ceiling uint64 = stp_math_max(((s).fresh).ceiling_upps, ((s).shadow).ceiling_upps)
+    var rate uint64 = stp_math_min(proposed, stp_math_max(ceiling, (s).delivery_last_rate))
+    (s).delivery_last_rate = rate
+    return rate
+}
+
+func stp_connection_cc_update_rtt(s *Stp_Connection_CC, now uint64) void {
+    if ((s).rtt_cursor == (s).rtt_mean_cursor) {
+        return
+    }
+    (s).rtt_mean_cursor = (s).rtt_cursor
+    var previous uint64 = (s).rtt_mean
+    var sum uint64 = (0).(uint64)
+    var count uint64 = (0).(uint64)
+    for var i uint64 = (0).(uint64); (i < stp_math_min((s).rtt_cursor, (16).(uint64))) {
+        sum += ((s).rtt_sums)[i]
+        count += ((s).rtt_counts)[i]
+        i += (1).(uint64)
+    }
+    (s).rtt_mean = stp_cc_quantized_rtt_mean(sum, count)
+    if ((s).rtt_cursor != 0) {
+        ((s).telemetry).rtt_us = ((s).rtt_mean * (100).(uint64))
+    }
+    if ((s).rtt_mean == previous) {
+        return
+    }
+    if ((s).startup_done == 0) {
+        return
+    }
+    (s).scratch_policy = stp_cc_default_policy()
+    var oldk uint64 = stp_cc_curve_k_ns(*((s).scratch_policy), previous)
+    var newk uint64 = stp_cc_curve_k_ns(*((s).scratch_policy), (s).rtt_mean)
+    var current uint64 = stp_math_sub(now, (s).event_time_ns)
+    var hi uint64 = (0).(uint64)
+    var have uint64 = (0).(uint64)
+    if (previous == 65535) {
+        hi = newk
+        have = (1).(uint64)
+    } else if ((oldk > 0) && (newk > 0)) {
+        var _tuple_5 = stp_cc_rtt_reanchor_age(current, (s).event_rate_upps, oldk, newk, *((s).scratch_policy), (s).regrowth_class)
+        hi = _tuple_5.v0
+        have = _tuple_5.v1
+    }
+    if (have != 0) {
+        (s).event_time_ns = stp_math_sub(now, hi)
+        if ((s).app_limited != 0) {
+            (s).app_limit_offset = hi
+        }
+    }
+}
+
+func stp_connection_cc_ack_pace(s *Stp_Connection_CC, now uint64, ticks uint64) void {
+    var slot uint64 = ((s).rtt_cursor % (16).(uint64))
+    ((s).rtt_sums)[slot] = ((ticks).(uint32)).(uint64)
+    ((s).rtt_counts)[slot] = (1).(uint64)
+    ((s).ack_arrivals)[slot] = now
+    (s).rtt_cursor += (1).(uint64)
+    (s).rtt_samples += (1).(uint64)
+    var n uint64 = stp_math_min((s).rtt_cursor, (16).(uint64))
+    if (n < 2) {
+        return
+    }
+    // A gap up to the peer's ACK delay is its ACK pacing whatever the RTT
+    // (STP 5.0.0: max(2 RTT, ACK.max_delay = 10 ms)).
+    var clamp uint64 = stp_math_max(((s).rtt_mean * (200000).(uint64)), (10000000).(uint64))
+    var sum uint64 = (0).(uint64)
+    var count uint64 = (0).(uint64)
+    for var i uint64 = (1).(uint64); (i < n) {
+        var cur uint64 = ((s).ack_arrivals)[(((s).rtt_cursor - i) % (16).(uint64))]
+        var prev uint64 = ((s).ack_arrivals)[((((s).rtt_cursor - (1).(uint64)) - i) % (16).(uint64))]
+        if ((prev != 0) && (cur > prev)) {
+            sum += stp_math_min((cur - prev), clamp)
+            count += (1).(uint64)
+        }
+        i += (1).(uint64)
+    }
+    if (count == 0) {
+        return
+    }
+    var mean uint64 = (sum / count)
+    var maximum uint64 = mean
+    for var i uint64 = (1).(uint64); (i < n) {
+        var cur uint64 = ((s).ack_arrivals)[(((s).rtt_cursor - i) % (16).(uint64))]
+        var prev uint64 = ((s).ack_arrivals)[((((s).rtt_cursor - (1).(uint64)) - i) % (16).(uint64))]
+        if (((prev != 0) && (cur > prev)) && ((cur - prev) <= (mean * (2).(uint64)))) {
+            maximum = stp_math_max(maximum, (cur - prev))
+        }
+        i += (1).(uint64)
+    }
+    (s).ack_pace_estimate = (((maximum / (100000).(uint64))).(uint16)).(uint64)
+}
+
+// Next bitmap position >= bit whose packet is present in the ACK and still
+// pending or lost (960 when none): the bit-by-bit scan a word at a time
+// (Brevis 045402fc8). Exact: processing a receipt clears only its own ring bit,
+// and the 960-wide window cannot alias in the 262144-bit ring.
+#local func stp_connection_cc_ack_next(s *Stp_Connection_CC, a *Stp_Bitmap_Ack, start uint64) uint64 {
+    var bit uint64 = start
+    for bit < 960 {
+        var wi uint64 = bit / 64
+        var word uint64 = ((a).bitmap)[wi] >> (bit % 64)
+        if word != 0 {
+            var ring uint64 = ((a).receipt_base + bit) % STP_CC_CAPACITY
+            var rw uint64 = ring / 64
+            var ro uint64 = ring % 64
+            var live uint64 = (((s).pending)[rw] | ((s).lost)[rw]) >> ro
+            if ro != 0 {
+                var rw2 uint64 = (rw + 1) % (STP_CC_CAPACITY / 64)
+                live |= (((s).pending)[rw2] | ((s).lost)[rw2]) << (64 - ro)
+            }
+            var h uint64 = word & live
+            if h != 0 {
+                var j uint64 = 0
+                if (h & 0xffffffff) == 0 { j += 32; h >>= 32 }
+                if (h & 0xffff) == 0 { j += 16; h >>= 16 }
+                if (h & 0xff) == 0 { j += 8; h >>= 8 }
+                if (h & 0xf) == 0 { j += 4; h >>= 4 }
+                if (h & 0x3) == 0 { j += 2; h >>= 2 }
+                if (h & 0x1) == 0 { j += 1 }
+                return bit + j
+            }
+        }
+        bit = (wi + 1) * 64
+    }
+    return 960
+}
+
+func stp_connection_cc_ack(s *Stp_Connection_CC, a *Stp_Bitmap_Ack, now uint64, ecn_marked uint64, r *Stp_CC_Result) bool {
+    stp_connection_cc_result_init(r)
+    if (stp_connection_cc_ack_valid(s, a) == false) {
+        return false
+    }
+    stp_connection_cc_pause_account(s, now)
+    (r).valid = (1).(uint64)
+    (r).highest = (a).highest
+    (s).last_peer_ns = now
+    (s).peer_ack_delay_us = (a).delay_us
+    (s).ack_packets += (1).(uint64)
+    var before_seed uint64 = (s).startup_rtt_ns
+    var bootstrap uint64 = stp_cc_local_rate_limit((s).event_rate_upps, (s).max_pps, (s).have_max_pps)
+    if ((s).actual_rate_upps != 0) {
+        bootstrap = stp_math_min(bootstrap, (s).actual_rate_upps)
+    }
+    // Rust bootstrap_ubps: congestion_discovery_rate in network bytes at the pre-ACK TU.
+    var bootstrap_ubps uint64 = stp_math_mul(bootstrap, stp_cc_network_charge((s).current_tu))
+    var ce bool = stp_ack_update_ce(*((s).peer_ce_count), (a).ce_count, (s).next_sequence)
+    var delivered_bytes uint64 = (0).(uint64)
+    var latency uint64 = (0).(uint64)
+    var fresh_packets uint64 = (0).(uint64)
+    var fresh_latency uint64 = (0).(uint64)
+    var shadow_packets uint64 = (0).(uint64)
+    var shadow_latency uint64 = (0).(uint64)
+    var oldest uint64 = (0xffffffffffffffff).(uint64)
+    var oldest_seq uint64 = (0).(uint64)
+    var ticks uint64 = (0).(uint64)
+    var have_ticks uint64 = (0).(uint64)
+    var bit uint64 = (0).(uint64)
+    var sample_done uint64 = (0).(uint64)
+    var sample_ring uint64 = ((a).sample_seq % STP_CC_CAPACITY)
+    var sample_in_bitmap uint64 = ((((stp_ack_contains(a, (a).sample_seq)).(uint64) != 0) && (((((s).pending)[(sample_ring / (64).(uint64))] | ((s).lost)[(sample_ring / (64).(uint64))]) & ((1).(uint64) << (sample_ring % (64).(uint64)))) != 0))).(uint64)
+    for ((bit < 960) || (sample_done == 0)) {
+        var seq uint64 = (a).sample_seq
+        var from_bitmap uint64 = (0).(uint64)
+        var hit uint64 = stp_connection_cc_ack_next(s, a, bit)
+        if (hit < 960) {
+            seq = ((a).receipt_base + hit)
+            from_bitmap = (1).(uint64)
+            bit = hit + (1).(uint64)
+        } else {
+            bit = (960).(uint64)
+        }
+        if (from_bitmap == 0) {
+            if ((sample_done != 0) || (sample_in_bitmap != 0)) {
+                break
+            }
+            sample_done = (1).(uint64)
+        }
+        if ((seq < (s).next_sequence) && (((s).has_highest_peer_acked == 0) || (seq > (s).highest_peer_acked))) {
+            (s).highest_peer_acked = seq
+            (s).has_highest_peer_acked = (1).(uint64)
+        }
+        var ring uint64 = (seq % STP_CC_CAPACITY)
+        var mask uint64 = ((1).(uint64) << (ring % (64).(uint64)))
+        var kind uint64 = (0).(uint64)
+        if (((seq >= (s).tail) && (seq < (s).next_sequence)) && ((((s).pending)[(ring / (64).(uint64))] & mask) != 0)) {
+            ((s).pending)[(ring / (64).(uint64))] &= ((0xffffffffffffffff).(uint64) ^ mask)
+            kind = (1).(uint64)
+            if (seq == (s).probe_sequence) {
+                kind = (2).(uint64)
+            }
+        } else if (((seq < (s).tail) && (((s).tail - seq) <= STP_CC_CAPACITY)) && ((((s).lost)[(ring / (64).(uint64))] & mask) != 0)) {
+            ((s).lost)[(ring / (64).(uint64))] &= ((0xffffffffffffffff).(uint64) ^ mask)
+            kind = (3).(uint64)
+            if (seq < (s).ignore_loss_before) {
+                kind = (4).(uint64)
+            }
+        }
+        if (kind == 0) {
+            continue
+        }
+        var sent uint64 = stp_connection_cc_send_time(s, seq)
+        var exact uint64
+        var have uint64
+        var _tuple_6 = stp_recovery_sent_time(*((s).recovery), seq)
+        exact = _tuple_6.v0
+        have = _tuple_6.v1
+        if (have != 0) {
+            sent = exact
+        }
+        var ordinary_bytes uint64 = (0).(uint64)
+        var record *StpRecoverySent = *((((s).recovery).records)[(seq % (3840).(uint64))])
+        if (((record).sequence == seq + 1) && ((record).ordinary != 0)) {
+            ordinary_bytes = stp_cc_network_charge(((record).bytes).(uint64))
+        }
+        // Pool window: first acknowledgement, at the bytes actually sent (reference stp.rs ~9683).
+        if ((kind == 1) || (kind == 2)) {
+            (s).packets_acked += (1).(uint64)
+            var pool_sent = stp_recovery_sent_bytes(*((s).recovery), seq)
+            var pool_bytes uint64 = (s).current_tu
+            if ((pool_sent.v1 != 0) && (pool_sent.v0 > 0)) { pool_bytes = pool_sent.v0 }
+            (s).pool_acked_bytes += stp_cc_network_charge(pool_bytes)
+        }
+        var out uint64 = (r).receipt_count
+        (((r).receipts)[out]).sequence = seq
+        (((r).receipts)[out]).sent_ns = sent
+        (((r).receipts)[out]).kind = kind
+        (r).receipt_count += (1).(uint64)
+        if (stp_recovery_is_generic(*((s).recovery), seq) == 0) {
+            (s).last_pacing_ack_ns = now
+        }
+        if (stp_math_sub(now, (s).last_ack_ns) >= (250000000).(uint64)) { // 250 ms = STP_P4_GATE_SILENCE_NS
+            (s).p4_feedback_resume_ns = now
+        }
+        (s).last_ack_ns = now
+        (s).outage_has_pending = (0).(uint64)
+        (r).recovery_proof |= stp_recovery_acknowledged(*((s).recovery), seq, now, (s).current_tu)
+        if (kind <= 2) {
+            if ((sent != 0) && (sent != 0xffffffffffffffff)) {
+                if (sent < oldest) {
+                    oldest_seq = seq
+                }
+                oldest = stp_math_min(oldest, sent)
+            }
+            if (kind == 2) {
+                (s).probe_sequence = (0xffffffffffffffff).(uint64)
+            } else {
+                stp_connection_cc_newest(s, seq)
+                (r).data_progress = (1).(uint64)
+                assert(((s).packets_in_flight > 0))
+                (s).packets_in_flight -= (1).(uint64)
+            }
+        } else {
+            (s).spurious_losses += (1).(uint64)
+            if (kind == 4) {
+                (s).outage_ignored_spurious += (1).(uint64)
+            }
+        }
+        if ((sent != 0) && (sent != 0xffffffffffffffff)) {
+            var raw uint64 = stp_math_sub(now, sent)
+            latency = stp_math_max(latency, raw)
+            if (((kind == 1) || (kind == 3)) && (sent >= (s).delivery_epoch_ns)) {
+                shadow_packets += (1).(uint64)
+                shadow_latency = stp_math_max(shadow_latency, raw)
+                if (sent >= (s).receipt_not_before_ns) {
+                    fresh_packets += (1).(uint64)
+                    fresh_latency = stp_math_max(fresh_latency, raw)
+                }
+            }
+            if (((kind == 1) || (kind == 3)) && (sent >= (s).delivery_epoch_ns)) {
+                delivered_bytes = stp_math_add(delivered_bytes, ordinary_bytes)
+            }
+            if ((seq == (a).sample_seq) && (((a).delay_us * (1000).(uint64)) < raw)) {
+                var sample uint64 = stp_math_max((raw - ((a).delay_us * (1000).(uint64))), (100000).(uint64))
+                (s).min_rtt_ns = stp_math_min((s).min_rtt_ns, sample)
+                ticks = (sample / (100000).(uint64))
+                have_ticks = (1).(uint64)
+                stp_delay_sample(*((s).delay), sample, now, ((((s).startup_done == 0))).(uint64))
+                stp_connection_cc_startup_sample(s, sample, now)
+            }
+        }
+    }
+    if (latency != 0) {
+        stp_connection_cc_loss_observe(s, latency)
+    }
+    stp_ack_capacity_acknowledged(*((s).ack_capacity), now, fresh_packets)
+    var start uint64 = ((s).fresh).start_ns
+    var floor uint64 = stp_connection_cc_rate_floor(s)
+    var allowance uint64 = stp_connection_cc_evidence_allowance(s)
+    if stp_connection_cc_evidence_ack(*((s).fresh), now, fresh_packets, fresh_latency, ((s).rtt_mean * (100000).(uint64)), floor, allowance) {
+        (s).receipt_not_before_ns = start
+    }
+    stp_connection_cc_evidence_ack(*((s).shadow), now, shadow_packets, shadow_latency, ((s).rtt_mean * (100000).(uint64)), floor, allowance)
+    stp_connection_cc_startup_delivered(s, now, delivered_bytes)
+    stp_connection_cc_undo_check(s, now)
+    if ((r).data_progress != 0) {
+        stp_connection_cc_holes(s, now, r)
+    }
+    if (have_ticks != 0) {
+        stp_connection_cc_ack_pace(s, now, ticks)
+    }
+    if ((ecn_marked != 0) || ce) {
+        var anchor uint64 = oldest
+        var seq uint64 = oldest_seq
+        if (oldest == 0xffffffffffffffff) {
+            anchor = stp_connection_cc_send_time(s, (a).sample_seq)
+            seq = (a).sample_seq
+        }
+        if ((anchor != 0) && (anchor != 0xffffffffffffffff)) {
+            (s).ecn_pending = (1).(uint64)
+            (s).ecn_sent_ns = anchor
+            (s).ecn_seq = seq
+        }
+    }
+    // Rust: CE feedback records the oldest newly acked send as pending CE
+    // evidence, then a first-sample CE ends startup at the end of the ACK
+    // (startup_first_congestion) with that stored evidence.
+    if ((((before_seed == 0) && ((ecn_marked != 0) || ce)) && ((s).startup_done == 0)) && ((s).startup_rtt_ns != 0)) {
+        stp_connection_cc_update_rtt(s, now)
+        // One ACK can promote TU before delivering the first RTT/CE: compare network-byte rates.
+        bootstrap = stp_math_max((bootstrap_ubps / stp_cc_network_charge((s).current_tu)), (1).(uint64))
+        var capped uint64 = stp_math_min((s).event_rate_upps, bootstrap)
+        (s).event_rate_upps = capped
+        (s).startup_done = (1).(uint64)
+        (s).event_time_ns = now
+        stp_connection_cc_reset_local_guard(s, now)
+        (s).app_limit_offset = (0).(uint64)
+        (s).loss_count = (0).(uint64)
+        stp_connection_cc_evidence_init(*((s).fresh), now, capped)
+        stp_connection_cc_evidence_init(*((s).shadow), now, capped)
+        (s).delivery_last_rate = capped
+        (s).receipt_not_before_ns = now
+        (s).delivery_epoch_ns = now
+        (s).app_limited_since_ns = now
+        (s).ecn_pending = (0).(uint64)
+        // A CE that ends startup regrows like any CE event (marked).
+        (s).regrowth_class = STP_REGROWTH_MARKED
+        stp_connection_cc_event(s, r, (2).(uint64), (s).ecn_seq, (s).ecn_sent_ns, now)
+    }
+    return true
+}
+
+func stp_connection_cc_step(s *Stp_Connection_CC, now uint64, budget uint64, r *Stp_CC_Result) void {
+    stp_connection_cc_pause_account(s, now)
+    stp_connection_cc_result_init(r)
+    stp_connection_cc_update_rtt(s, now)
+    if ((s).ecn_pending != 0) {
+        (s).ecn_pending = (0).(uint64)
+        if stp_connection_cc_cut(s, (s).ecn_sent_ns, now, (1).(uint64)) {
+            stp_connection_cc_risk_note(s, r, (1).(uint64))
+            stp_connection_cc_event(s, r, (2).(uint64), (s).ecn_seq, (s).ecn_sent_ns, now)
+        }
+    }
+    var timeout uint64 = stp_connection_cc_timeout(s, now)
+    var remaining uint64 = stp_math_min(budget, (961).(uint64))
+    for (((s).tail < (s).next_sequence) && (remaining != 0)) {
+        var seq uint64 = (s).tail
+        var bit uint64 = (seq % STP_CC_CAPACITY)
+        var mask uint64 = ((1).(uint64) << (bit % (64).(uint64)))
+        ((s).lost)[(bit / (64).(uint64))] &= ((0xffffffffffffffff).(uint64) ^ mask)
+        var lost uint64 = (0).(uint64)
+        var probe uint64 = (0).(uint64)
+        var sent uint64 = stp_connection_cc_send_time(s, seq)
+        if ((((s).pending)[(bit / (64).(uint64))] & mask) != 0) {
+            // Rust: expiry ages the history-band send time (stp.rs send_time).
+            if ((sent != 0) && (((s).rtt_mean == 0) || (stp_math_sub(now, sent) < timeout))) {
+                break
+            }
+            var evidence uint64 = sent
+            if (evidence == 0) {
+                evidence = stp_math_sub(now, (4295000000).(uint64))
+            }
+            if (seq == (s).probe_sequence) {
+                probe = (1).(uint64)
+                (s).probe_sequence = (0xffffffffffffffff).(uint64)
+                (s).tu_probes_lost += (1).(uint64)
+            } else {
+                if (stp_connection_cc_count_loss(s, seq, evidence, now) && stp_connection_cc_cut(s, evidence, now, (0).(uint64))) {
+                    stp_connection_cc_risk_note(s, r, (0).(uint64))
+                    stp_connection_cc_event(s, r, (1).(uint64), seq, sent, now)
+                }
+                assert(((s).packets_in_flight > 0))
+                (s).packets_in_flight -= (1).(uint64)
+                (s).packets_lost += (1).(uint64)
+                if (seq < (s).ignore_loss_before) {
+                    (s).outage_ignored_losses += (1).(uint64)
+                }
+                ((s).lost)[(bit / (64).(uint64))] |= mask
+                lost = (1).(uint64)
+            }
+        }
+        ((s).pending)[(bit / (64).(uint64))] &= ((0xffffffffffffffff).(uint64) ^ mask)
+        var out uint64 = (r).finalized_count
+        (((r).finalized)[out]).sequence = seq
+        (((r).finalized)[out]).sent_ns = sent
+        (((r).finalized)[out]).lost = lost
+        (((r).finalized)[out]).probe = probe
+        (r).finalized_count += (1).(uint64)
+        (s).tail += (1).(uint64)
+        remaining -= (1).(uint64)
+    }
+    (s).event_rate_upps = stp_math_max((s).event_rate_upps, stp_connection_cc_rate_floor(s))
+    (r).more = ((((s).tail < (s).next_sequence) && (remaining == 0))).(uint64)
+}
+
+func stp_connection_cc_deadline(s *Stp_Connection_CC, now uint64) uint64 {
+    var due uint64 = (0xffffffffffffffff).(uint64)
+    if (((s).ecn_pending != 0) || ((s).rtt_cursor != (s).rtt_mean_cursor)) {
+        due = now
+    }
+    if ((s).tail < (s).next_sequence) {
+        var seq uint64 = (s).tail
+        var bit uint64 = (seq % STP_CC_CAPACITY)
+        if ((((s).pending)[(bit / (64).(uint64))] & ((1).(uint64) << (bit % (64).(uint64)))) == 0) {
+            return now
+        }
+        var sent uint64 = stp_connection_cc_send_time(s, seq)
+        if (sent == 0) {
+            return now
+        }
+        due = stp_math_min(due, stp_math_add(sent, stp_connection_cc_timeout(s, now)))
+    }
+    return due
+}
+
+type stp_connection_cc_rate_Result struct { v0 uint64; v1 uint64 }
+func stp_connection_cc_rate(s *Stp_Connection_CC, now uint64) stp_connection_cc_rate_Result {
+    var t uint64 = stp_math_sub(now, (s).event_time_ns)
+    if ((s).app_limited != 0) {
+        t = (s).app_limit_offset
+    }
+    (s).scratch_policy = stp_cc_default_policy()
+    var rate uint64
+    var mode uint64
+    var _tuple_7 = stp_connection_cc_state_rate(s, t, *((s).scratch_policy))
+    rate = _tuple_7.v0
+    mode = _tuple_7.v1
+    return stp_connection_cc_rate_Result{v0: rate, v1: mode}
+}
+
+func stp_connection_cc_service_anchor(s *Stp_Connection_CC, now uint64) void {
+    if ((s).event_time_ns == 0) {
+        (s).event_rate_upps = (100000000).(uint64)
+        (s).event_time_ns = now
+        stp_connection_cc_reset_local_guard(s, now)
+    }
+    if ((s).app_limited != 0) {
+        (s).event_time_ns = stp_math_sub(now, (s).app_limit_offset)
+    }
+    stp_connection_cc_out_hold_pause(s, now)
+}
+
+// Time held by the pump-wide outgoing cap is not curve time. A hold covers the
+// whole interval since out_held_ns, so what local service already slid inside
+// it is not excluded a second time.
+func stp_connection_cc_out_hold_pause(s *Stp_Connection_CC, now uint64) void {
+    if ((s).out_held == 0) {
+        return
+    }
+    var local uint64 = stp_math_sub((s).local_shift_ns, (s).out_local_shift_ns)
+    var pause uint64 = stp_math_sub(stp_math_sub(now, (s).out_held_ns), local)
+    var before uint64 = (s).event_time_ns
+    (s).event_time_ns = stp_math_max(stp_math_min(stp_math_add(before, pause), now), before)
+    (s).out_total_paused_ns = stp_math_add((s).out_total_paused_ns, ((s).event_time_ns - before))
+    (s).out_held_ns = stp_math_max(now, (s).out_held_ns)
+    (s).out_local_shift_ns = (s).local_shift_ns
+}
+
+// Records, after a service, whether the shared level held this connection and
+// what it would send at without it. A hold starts at now.
+func stp_connection_cc_out_hold_set(s *Stp_Connection_CC, held uint64, want_upps uint64, now uint64) void {
+    if ((held != 0) && ((s).out_held == 0)) {
+        (s).out_held_ns = now
+        (s).out_local_shift_ns = (s).local_shift_ns
+    }
+    (s).out_held = held
+    (s).out_want_upps = want_upps
+}
+
+func stp_connection_cc_app_limit(s *Stp_Connection_CC, now uint64, has_data uint64) void {
+    stp_connection_cc_pause_account(s, now)
+    if ((has_data == 0) || ((s).app_limited != 0)) {
+        (s).startup_ack_ns = now
+    }
+    if ((has_data == 0) && ((s).app_limited == 0)) {
+        ((s).telemetry).cc_app_limited_entries += (1).(uint64)
+        (s).app_limit_offset = stp_math_sub(now, (s).event_time_ns)
+        (s).app_limited_since_ns = now
+        (s).app_limited = (1).(uint64)
+    } else if ((has_data != 0) && ((s).app_limited != 0)) {
+        stp_connection_cc_resume_quiet(s, now, stp_math_sub(now, (s).app_limited_since_ns))
+        (s).event_time_ns = stp_math_sub(now, (s).app_limit_offset)
+        (s).app_limited = (0).(uint64)
+    }
+}
+
+func stp_connection_cc_apply_tu(s *Stp_Connection_CC, tu uint64, now uint64) void {
+    if (tu > (s).max_udp_payload) {
+        return
+    }
+    if (tu < (s).current_tu) {
+        (s).probe_failed_count = (0).(uint64)
+        (s).probe_obsolete = (1).(uint64)
+    }
+    var old uint64 = stp_cc_network_charge((s).current_tu)
+    var charge uint64 = stp_cc_network_charge(tu)
+    if ((((s).startup_done == 0) && ((s).startup_seed_ubps != 0)) && ((s).startup_rtt_ns != 0)) {
+        var raw uint64 = (stp_cc_startup_byte_rate((s).startup_seed_ubps, (s).startup_rtt_ns, (s).startup_progress_ns, (s).expected_send_bytes_per_second) / old)
+        var limited uint64 = stp_cc_local_rate_limit(raw, (s).max_pps, (s).have_max_pps)
+        if (limited < raw) {
+            var ceiling uint64 = stp_math_max(stp_math_max(((s).fresh).ceiling_upps, ((s).shadow).ceiling_upps), (s).delivery_last_rate)
+            var target uint64 = (stp_math_min(limited, stp_math_max(ceiling, (1).(uint64))) * old)
+            if (target < (s).startup_seed_ubps) {
+                (s).startup_seed_ubps = target
+                (s).startup_progress_ns = (0).(uint64)
+            } else {
+                var lo uint64 = (0).(uint64)
+                var hi uint64 = (s).startup_progress_ns
+                for (lo < hi) {
+                    var mid uint64 = (lo + ((hi - lo) / (2).(uint64)))
+                    if (mid < hi) {
+                        mid += (1).(uint64)
+                    }
+                    var bytes uint64 = stp_cc_startup_byte_rate((s).startup_seed_ubps, (s).startup_rtt_ns, mid, (s).expected_send_bytes_per_second)
+                    if (bytes <= target) {
+                        lo = mid
+                    } else {
+                        hi = (mid - (1).(uint64))
+                    }
+                }
+                (s).startup_progress_ns = lo
+            }
+            (s).startup_ack_ns = now
+        }
+    }
+    // Integer conversion must not erase the one-micropps floor (notably max_pps=0).
+    // Zero actual rate still means no service sample.
+    (s).event_rate_upps = stp_math_max(stp_cc_rate_mul_div((s).event_rate_upps, old, charge), (1).(uint64))
+    if ((s).actual_rate_upps != 0) {
+        (s).actual_rate_upps = stp_math_max(stp_cc_rate_mul_div((s).actual_rate_upps, old, charge), (1).(uint64))
+    }
+    stp_delay_rescale(*((s).delay), old, charge)
+    stp_ack_capacity_rescale(*((s).ack_capacity), old, charge)
+    (s).delivery_last_rate = stp_math_max(stp_cc_rate_mul_div((s).delivery_last_rate, old, charge), (1).(uint64))
+    ((s).fresh).ceiling_upps = stp_math_max(stp_cc_rate_mul_div(((s).fresh).ceiling_upps, old, charge), (1).(uint64))
+    ((s).shadow).ceiling_upps = stp_math_max(stp_cc_rate_mul_div(((s).shadow).ceiling_upps, old, charge), (1).(uint64))
+    stp_connection_cc_evidence_init(*((s).fresh), now, ((s).fresh).ceiling_upps)
+    stp_connection_cc_evidence_init(*((s).shadow), now, ((s).shadow).ceiling_upps)
+    (s).receipt_not_before_ns = now
+    (s).delivery_epoch_ns = now
+    stp_recovery_effective_tu(*((s).recovery), (s).current_tu, tu, now)
+    (s).current_tu = tu
+}
+
+func stp_connection_cc_promote_tu(s *Stp_Connection_CC, tu uint64, now uint64, pending_data_space_send uint64) void {
+    if (tu > (s).max_udp_payload) {
+        return
+    }
+    if ((tu >= (s).max_udp_payload) && (pending_data_space_send == 0)) {
+        stp_recovery_startup_cancel(*((s).recovery))
+    }
+    if (pending_data_space_send != 0) {
+        (s).deferred_tu = tu
+        (s).have_deferred_tu = (1).(uint64)
+    } else {
+        (s).have_deferred_tu = (0).(uint64)
+        stp_connection_cc_apply_tu(s, tu, now)
+    }
+}
+
+func stp_connection_cc_revalidate_upward(s *Stp_Connection_CC, now uint64) void {
+    if (((s).have_deferred_tu == 0) || ((s).deferred_tu <= (s).current_tu)) {
+        return
+    }
+    var tu uint64 = (s).deferred_tu
+    var valid uint64 = (((((((((s).in_outage == 0) && ((s).probe_obsolete == 0)) && (tu <= (s).max_udp_payload)) && ((s).deferred_sequence == (s).probe_identity)) && ((s).deferred_sent == (s).probe_sent_ns)) && (now <= (s).deferred_fresh_until)) && (stp_recovery_can_promote(*((s).recovery), tu, (s).deferred_sent, now) != 0))).(uint64)
+    if (valid == 0) {
+        (s).have_deferred_tu = (0).(uint64)
+        stp_recovery_upward_finished(*((s).recovery), tu, (0).(uint64))
+    }
+}
+
+func stp_connection_cc_after_send(s *Stp_Connection_CC, now uint64, copy_pending uint64) void {
+    stp_connection_cc_revalidate_upward(s, now)
+    if (((s).have_deferred_tu == 0) || ((copy_pending != 0) && ((s).deferred_tu < (s).current_tu))) {
+        return
+    }
+    var tu uint64 = (s).deferred_tu
+    (s).have_deferred_tu = (0).(uint64)
+    if (tu > (s).current_tu) {
+        stp_recovery_upward_finished(*((s).recovery), tu, (1).(uint64))
+    }
+    stp_connection_cc_apply_tu(s, tu, now)
+    if (tu >= (s).max_udp_payload) {
+        stp_recovery_startup_cancel(*((s).recovery))
+    }
+}
+
+#local type stp_connection_cc_upward_plan_Result struct { v0 uint64; v1 uint64; v2 uint64 }
+#local func stp_connection_cc_upward_plan(s *Stp_Connection_CC, now uint64) stp_connection_cc_upward_plan_Result {
+    // Upstream refresh_tu_startup precedes every plan (service, prepare, finish).
+    stp_recovery_refresh_startup(*((s).recovery), (s).current_tu, (s).probe_sent_ns, (s).probe_failed_count, now)
+    if ((s).have_deferred_tu != 0) {
+        return stp_connection_cc_upward_plan_Result{v0: (0).(uint64), v1: (0).(uint64), v2: (0).(uint64)}
+    }
+    var size uint64
+    var due uint64
+    var have uint64
+    var _tuple_8 = stp_recovery_upward_plan(*((s).recovery), (s).current_tu, (s).probe_sent_ns, (s).probe_failed_count, now)
+    size = _tuple_8.v0
+    due = _tuple_8.v1
+    have = _tuple_8.v2
+    if ((have == 0) || (size <= (s).current_tu)) {
+        return stp_connection_cc_upward_plan_Result{v0: (0).(uint64), v1: (0).(uint64), v2: (0).(uint64)}
+    }
+    return stp_connection_cc_upward_plan_Result{v0: size, v1: due, v2: (1).(uint64)}
+}
+
+func stp_connection_cc_upward_deadline(s *Stp_Connection_CC, now uint64) uint64 {
+    var size uint64
+    var due uint64
+    var have uint64
+    var _tuple_9 = stp_connection_cc_upward_plan(s, now)
+    size = _tuple_9.v0
+    due = _tuple_9.v1
+    have = _tuple_9.v2
+    if (have != 0) {
+        return due
+    }
+    return (0xffffffffffffffff).(uint64)
+}
+
+func stp_connection_cc_prepare_upward(s *Stp_Connection_CC, now uint64) bool {
+    var size uint64
+    var due uint64
+    var have uint64
+    var _tuple_10 = stp_connection_cc_upward_plan(s, now)
+    size = _tuple_10.v0
+    due = _tuple_10.v1
+    have = _tuple_10.v2
+    if ((have == 0) || (now < due)) {
+        return false
+    }
+    stp_recovery_upward_issued(*((s).recovery), size)
+    (s).probe_size = size
+    (s).probe_obsolete = (0).(uint64)
+    (s).probe_fresh_until = (0).(uint64)
+    return true
+}
+
+func stp_connection_cc_finish_upward(s *Stp_Connection_CC, success uint64, sent uint64, now uint64, pending_data_space_send uint64) void {
+    (s).probe_sequence = (0xffffffffffffffff).(uint64)
+    if ((((s).probe_obsolete != 0) || ((s).probe_size <= (s).current_tu)) || ((s).probe_size > (s).max_udp_payload)) {
+        stp_recovery_upward_finished(*((s).recovery), (s).probe_size, (0).(uint64))
+        return
+    }
+    if (success != 0) {
+        if ((((s).in_outage != 0) || (((s).probe_fresh_until != 0) && (now > (s).probe_fresh_until))) || (stp_recovery_can_promote(*((s).recovery), (s).probe_size, sent, now) == 0)) {
+            stp_recovery_upward_finished(*((s).recovery), (s).probe_size, (0).(uint64))
+            return
+        }
+        (s).deferred_sequence = (s).probe_identity
+        (s).deferred_sent = sent
+        (s).deferred_fresh_until = (s).probe_fresh_until
+        if ((s).deferred_fresh_until == 0) {
+            (s).deferred_fresh_until = stp_math_add(sent, stp_math_add(stp_recovery_stall_budget(*((s).recovery)), (1000000000).(uint64)))
+        }
+        stp_connection_cc_promote_tu(s, (s).probe_size, now, pending_data_space_send)
+        (s).probe_failed_count = (0).(uint64)
+        if ((s).have_deferred_tu == 0) {
+            stp_recovery_upward_finished(*((s).recovery), (s).probe_size, (1).(uint64))
+        }
+        var size uint64
+        var due uint64
+        var have uint64
+        var _tuple_11 = stp_connection_cc_upward_plan(s, now)
+        size = _tuple_11.v0
+        due = _tuple_11.v1
+        have = _tuple_11.v2
+    } else {
+        stp_recovery_upward_finished(*((s).recovery), (s).probe_size, (0).(uint64))
+        stp_recovery_upward_failed(*((s).recovery), (s).current_tu, (s).probe_size, now)
+        (s).probe_failed_count = stp_math_add((s).probe_failed_count, (1).(uint64))
+    }
+}
+
+func stp_connection_cc_downshift(s *Stp_Connection_CC, now uint64, copy_pending uint64, pending_data_space_send uint64) void {
+    (s).probe_obsolete = (1).(uint64)
+    stp_recovery_downshifted(*((s).recovery), now)
+    if (copy_pending != 0) {
+        (s).deferred_tu = (STP_RECOVERY_SMALL).(uint64)
+        (s).have_deferred_tu = (1).(uint64)
+    } else {
+        stp_connection_cc_promote_tu(s, (STP_RECOVERY_SMALL).(uint64), now, pending_data_space_send)
+    }
+}
+
+func stp_connection_cc_expired(s *Stp_Connection_CC, now uint64, authenticated_peer_liveness uint64) bool {
+    var activity uint64 = (s).last_ack_ns
+    if (authenticated_peer_liveness != 0) {
+        activity = stp_math_max(activity, (s).last_peer_ns)
+    }
+    return (stp_math_sub(now, activity) >= 120000000000)
+}
+
+func stp_connection_cc_should_enter_outage(s *Stp_Connection_CC, now uint64) bool {
+    return (((((s).in_outage == 0) && ((s).next_sequence > (s).tail)) && ((s).outage_has_pending != 0)) && (stp_math_sub(now, stp_math_max((s).outage_pending_ns, (s).last_ack_ns)) >= 2000000000))
+}
+
+#local func stp_connection_cc_record_outage_probe(s *Stp_Connection_CC, seq uint64, now uint64) void {
+    for var i uint64 = (0).(uint64); (i < 32) {
+        var sent uint64 = ((s).outage_probe_sent)[i]
+        if ((sent != 0) && (stp_math_sub(now, sent) > stp_math_max((s).outage_max_probe_age_ns, (4000000000).(uint64)))) {
+            (s).outage_drain_until = stp_math_max((s).outage_drain_until, (((s).outage_probe_seq)[i] + (1).(uint64)))
+        }
+        i += (1).(uint64)
+    }
+    var i uint64 = (s).outage_probe_cursor
+    if (((s).outage_probe_sent)[i] != 0) {
+        (s).outage_drain_until = stp_math_max((s).outage_drain_until, (((s).outage_probe_seq)[i] + (1).(uint64)))
+    }
+    ((s).outage_probe_seq)[i] = seq
+    ((s).outage_probe_sent)[i] = now
+    (s).outage_probe_cursor = ((i + (1).(uint64)) % (32).(uint64))
+}
+
+func stp_connection_cc_outage_probe_sent(s *Stp_Connection_CC, seq uint64, now uint64) void {
+    stp_connection_cc_record_outage_probe(s, seq, now)
+    (s).outage_next_probe_ns = stp_math_add(now, (s).outage_probe_interval_ns)
+    (s).outage_probe_interval_ns = stp_math_min(stp_math_mul((s).outage_probe_interval_ns, (2).(uint64)), (3900000000).(uint64))
+}
+
+func stp_connection_cc_outage_probe_due(s *Stp_Connection_CC, now uint64) bool {
+    return ((((s).in_outage != 0) && ((s).tail >= (s).outage_drain_until)) && (now >= (s).outage_next_probe_ns))
+}
+
+func stp_connection_cc_recent_outage_probe_acked(s *Stp_Connection_CC, a *Stp_Bitmap_Ack, now uint64) bool {
+    if ((s).in_outage == 0) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < 32) {
+        var seq uint64 = ((s).outage_probe_seq)[i]
+        var sent uint64 = ((s).outage_probe_sent)[i]
+        var bit uint64 = (seq % STP_CC_CAPACITY)
+        if ((((((((sent != 0) && (sent >= (s).outage_since_ns)) && (sent <= now)) && (((a).sample_seq == seq) || stp_ack_contains(a, seq))) && (seq >= (s).tail)) && (seq < (s).next_sequence)) && ((((s).pending)[(bit / (64).(uint64))] & ((1).(uint64) << (bit % (64).(uint64)))) != 0)) && ((now - sent) <= stp_math_max((s).outage_max_probe_age_ns, (4000000000).(uint64)))) {
+            return true
+        }
+        i += (1).(uint64)
+    }
+    return false
+}
+
+func stp_connection_cc_drain_outage(s *Stp_Connection_CC, budget uint64, r *Stp_CC_Result) void {
+    stp_connection_cc_result_init(r)
+    var remaining uint64 = stp_math_min(budget, (961).(uint64))
+    for (((s).tail < (s).outage_drain_until) && (remaining != 0)) {
+        var seq uint64 = (s).tail
+        var bit uint64 = (seq % STP_CC_CAPACITY)
+        var mask uint64 = ((1).(uint64) << (bit % (64).(uint64)))
+        var pending uint64 = (((((s).pending)[(bit / (64).(uint64))] & mask) != 0)).(uint64)
+        var lost uint64 = (((pending != 0) && (seq != (s).probe_sequence))).(uint64)
+        if (pending != 0) {
+            if (lost != 0) {
+                assert(((s).packets_in_flight > 0))
+                (s).packets_in_flight -= (1).(uint64)
+                (s).packets_lost += (1).(uint64)
+                (s).outage_ignored_losses += (1).(uint64)
+                ((s).lost)[(bit / (64).(uint64))] |= mask
+            } else {
+                (s).tu_probes_lost += (1).(uint64)
+            }
+        }
+        ((s).pending)[(bit / (64).(uint64))] &= ((0xffffffffffffffff).(uint64) ^ mask)
+        var i uint64 = (r).finalized_count
+        (((r).finalized)[i]).sequence = seq
+        (((r).finalized)[i]).sent_ns = stp_connection_cc_send_time(s, seq)
+        (((r).finalized)[i]).lost = lost
+        (((r).finalized)[i]).probe = (((pending != 0) && (seq == (s).probe_sequence))).(uint64)
+        (r).finalized_count += (1).(uint64)
+        (s).tail += (1).(uint64)
+        remaining -= (1).(uint64)
+    }
+    (r).more = (((s).tail < (s).outage_drain_until)).(uint64)
+    if ((r).more == 0) {
+        (s).probe_sequence = (0xffffffffffffffff).(uint64)
+        stp_recovery_startup_cancel(*((s).recovery))
+        (s).ecn_pending = (0).(uint64)
+        (s).loss_count = (0).(uint64)
+        (s).actual_rate_upps = (0).(uint64)
+    }
+}
+
+func stp_connection_cc_enter_outage(s *Stp_Connection_CC, now uint64, budget uint64, r *Stp_CC_Result) void {
+    stp_connection_cc_local_clear(s, now)
+    stp_connection_cc_retire_local_plan(s)
+    if (((s).have_deferred_tu != 0) && ((s).deferred_tu > (s).current_tu)) {
+        (s).have_deferred_tu = (0).(uint64)
+    }
+    (s).probe_obsolete = (1).(uint64)
+    stp_recovery_startup_cancel(*((s).recovery))
+    // No DATA is paced in an outage: nothing is held by, or claimed from, the pump-wide outgoing cap.
+    stp_connection_cc_out_hold_set(s, (0).(uint64), (0).(uint64), now)
+    (s).outage_pre_anchor = (s).event_rate_upps
+    (s).outage_pre_startup_done = (s).startup_done
+    (s).in_outage = (1).(uint64)
+    (s).outage_since_ns = now
+    (s).outage_probe_cursor = (0).(uint64)
+    for var i uint64 = (0).(uint64); (i < 32) {
+        ((s).outage_probe_seq)[i] = (0).(uint64)
+        ((s).outage_probe_sent)[i] = (0).(uint64)
+        i += (1).(uint64)
+    }
+    (s).outage_next_probe_ns = now
+    (s).outage_probe_interval_ns = (250000000).(uint64)
+    (s).outage_resume_rate = stp_math_min(stp_math_max((s).actual_rate_upps, (1).(uint64)), (100000000).(uint64))
+    (s).actual_rate_upps = (0).(uint64)
+    (s).outage_max_probe_age_ns = stp_math_max((4000000000).(uint64), (((2).(uint64) * (s).rtt_mean) * (100000).(uint64)))
+    (s).outage_drain_until = (s).next_sequence
+    stp_connection_cc_drain_outage(s, budget, r)
+}
+
+func stp_connection_cc_resume_outage(s *Stp_Connection_CC, now uint64) uint64 {
+    if ((s).in_outage == 0) {
+        return (0).(uint64)
+    }
+    (s).in_outage = (0).(uint64)
+    var paused uint64 = stp_math_sub(now, (s).outage_since_ns)
+    (s).ignore_loss_before = (s).next_sequence
+    var short_resume uint64 = (((paused <= 1000000000) && ((s).outage_pre_startup_done != 0))).(uint64)
+    var anchor uint64 = (s).outage_resume_rate
+    if (short_resume != 0) {
+        anchor = (s).outage_pre_anchor
+    }
+    anchor = stp_math_max(stp_cc_local_rate_limit(anchor, (s).max_pps, (s).have_max_pps), (1).(uint64))
+    (s).startup_ack_ns = now
+    ((s).recovery).next_probe = stp_math_add(now, STP_RECOVERY_PERIOD)
+    (s).event_rate_upps = anchor
+    (s).event_time_ns = now
+    stp_connection_cc_reset_local_guard(s, now)
+    stp_connection_cc_evidence_init(*((s).fresh), now, anchor)
+    stp_connection_cc_evidence_init(*((s).shadow), now, anchor)
+    (s).delivery_last_rate = anchor
+    (s).receipt_not_before_ns = now
+    (s).delivery_epoch_ns = now
+    (s).app_limited_since_ns = now
+    (s).startup_done = (1).(uint64)
+    for var i uint64 = (0).(uint64); (i < 16) {
+        ((s).ack_arrivals)[i] = (0).(uint64)
+        i += (1).(uint64)
+    }
+    (s).ack_pace_estimate = (0).(uint64)
+    (s).loss_count = (0).(uint64)
+    (s).loss_window_start_ns = now
+    (s).app_limit_offset = (0).(uint64)
+    stp_delay_resume_outage(*((s).delay), now)
+    (s).probe_failed_count = (0).(uint64)
+    return paused
+}
+
+func stp_connection_cc_parked_send_deadline(s *Stp_Connection_CC, now uint64) uint64 {
+    // V7-3 (Rust 2e89295): loss detection and outage entry are suspended in
+    // outage and their timers go stale in the past; the next outage probe is
+    // the only send-side deadline. Expiry is scheduled by the caller.
+    if s.in_outage != 0 { return s.outage_next_probe_ns }
+    var due uint64 = (0xffffffffffffffff).(uint64)
+    if ((s).tail < (s).next_sequence) {
+        var sent uint64 = stp_connection_cc_send_time(s, (s).tail)
+        if ((s).rtt_mean != 0) {
+            if (sent == 0) {
+                due = now
+            } else {
+                due = stp_math_add(sent, stp_connection_cc_timeout(s, now))
+            }
+        }
+        if ((s).outage_has_pending != 0) {
+            due = stp_math_min(due, stp_math_add(stp_math_max((s).outage_pending_ns, (s).last_ack_ns), (2000000000).(uint64)))
+        }
+    }
+    if ((s).in_outage != 0) {
+        due = stp_math_min(due, (s).outage_next_probe_ns)
+    }
+    return due
+}
+
+// ---- STP 5.0.0 delay response at connection level (congestion.rs delay_response) ----
+// What the path delivered: the delivery ceiling over its startup/steady allowance.
+#local func stp_connection_cc_delivered_upps(s *Stp_Connection_CC) uint64 {
+    return (stp_math_max(((s).fresh).ceiling_upps, ((s).shadow).ceiling_upps) / stp_math_max(stp_connection_cc_evidence_allowance(s), (1).(uint64)))
+}
+
+// Pool window dissolve (reference stp.rs pool_handoff, 5833): a data-active survivor's
+// controller starts at the pool's delivery rate E (full packets/s) when that is above its own
+// rate (before, the connection's last cc rate).
+func stp_connection_cc_pool_handoff(s *Stp_Connection_CC, now uint64, e_pps uint64, before uint64) uint64 {
+    if (((s).startup_done == 0) || ((s).in_outage != 0)) {
+        return before
+    }
+    var rate uint64 = stp_cc_local_rate_limit(stp_math_mul(e_pps, (1000000).(uint64)), (s).max_pps, (s).have_max_pps)
+    if (before >= rate) {
+        return before
+    }
+    (s).event_rate_upps = rate
+    (s).event_time_ns = now
+    stp_connection_cc_reset_local_guard(s, now)
+    (s).app_limit_offset = (0).(uint64)
+    stp_connection_cc_delivery_restart(s, now, rate)
+    return rate
+}
+
+// The upward TU probe's due time without side effects (reference upward_probe_due, stp.rs 6406).
+type stp_connection_cc_upward_due_Result struct { has bool; due uint64 }
+func stp_connection_cc_upward_due(s *Stp_Connection_CC, now uint64) stp_connection_cc_upward_due_Result {
+    var plan = stp_recovery_upward_plan(*((s).recovery), (s).current_tu, (s).probe_sent_ns, (s).probe_failed_count, now)
+    return stp_connection_cc_upward_due_Result{has: (plan.v2 != 0), due: plan.v1}
+}
+
+// The delivery evidence starts over at rate (DeliveryGrowth::new).
+#local func stp_connection_cc_delivery_restart(s *Stp_Connection_CC, now uint64, rate uint64) void {
+    stp_connection_cc_evidence_init(*((s).fresh), now, rate)
+    stp_connection_cc_evidence_init(*((s).shadow), now, rate)
+    (s).delivery_last_rate = rate
+    (s).receipt_not_before_ns = now
+    (s).delivery_epoch_ns = now
+    (s).app_limited_since_ns = now
+}
+
+// Startup ends with the queue above B: the anchor is the delivered rate plus a
+// quarter, at most the startup rate.
+#local func stp_connection_cc_end_startup_at_delivery(s *Stp_Connection_CC, now uint64) void {
+    var delivered uint64 = stp_connection_cc_delivered_upps(s)
+    var anchor uint64 = stp_math_min((stp_math_mul(delivered, STP_DELAY_STARTUP_EXIT_ANCHOR_PCT) / (100).(uint64)), stp_connection_cc_startup_rate(s, (s).startup_progress_ns))
+    (s).event_rate_upps = stp_math_max(stp_cc_local_rate_limit(anchor, (s).max_pps, (s).have_max_pps), (1).(uint64))
+    (s).event_time_ns = now
+    stp_connection_cc_reset_local_guard(s, now)
+    (s).app_limit_offset = (0).(uint64)
+    (s).loss_count = (0).(uint64)
+    (s).startup_done = (1).(uint64)
+    stp_connection_cc_delivery_restart(s, now, (s).event_rate_upps)
+}
+
+// Before the rate of a send pass: a COMPETE -> SOLO change re-anchors the curve
+// at the rate the Cubic window reached; COMPETE ends startup.
+func stp_connection_cc_delay_pre_rate(s *Stp_Connection_CC, now uint64) void {
+    if (((s).delay).resync != 0) {
+        ((s).delay).resync = (0).(uint64)
+        var rate uint64 = (s).actual_rate_upps
+        if (rate != 0) {
+            var pol StpCongestionPolicy = stp_cc_default_policy()
+            (s).event_rate_upps = stp_math_max(stp_cc_local_rate_limit(stp_math_u64(((rate).(float64) / pol.beta)), (s).max_pps, (s).have_max_pps), (1).(uint64))
+            (s).event_time_ns = now
+            (s).app_limit_offset = (0).(uint64)
+        }
+    }
+    if ((((s).delay).regime == STP_DELAY_COMPETE) && ((s).startup_done == 0)) {
+        stp_connection_cc_end_startup_at_delivery(s, now)
+    }
+}
+
+// SOLO: a standing queue above max(B, M + 75 ms) (the lower of the last two
+// window minimums) clamps the rate to what was delivered and re-anchors the curve there.
+func stp_connection_cc_queue_clamp(s *Stp_Connection_CC, now uint64, rate uint64) uint64 {
+    var d *Stp_Delay_Response = *((s).delay)
+    var standing uint64 = stp_math_min((d).qwin_prev_min_ns, (d).qwin_min_ns)
+    var active bool = ((((((((d).regime == STP_DELAY_SOLO) && ((d).probe == STP_DELAY_PROBE_IDLE)) && ((s).startup_done != 0)) && ((s).app_limited == 0)) && ((s).in_outage == 0)) && ((d).min_rtt_ns != 0)) && ((d).qwin_prev_min_ns != 0)) && (standing > stp_delay_clamp_threshold_ns((d).min_rtt_ns))
+    var delivered uint64 = stp_connection_cc_delivered_upps(s)
+    (d).queue_clamped = ((active)).(uint64)
+    if (!active || (delivered == 0)) {
+        return rate
+    }
+    var r uint64 = stp_math_max(stp_math_min(rate, delivered), STP_RATE_FLOOR_UPPS)
+    var pol StpCongestionPolicy = stp_cc_default_policy()
+    (s).event_rate_upps = stp_math_max(stp_cc_local_rate_limit(stp_math_u64(((r).(float64) / pol.beta)), (s).max_pps, (s).have_max_pps), (1).(uint64))
+    (s).event_time_ns = now
+    (s).app_limit_offset = (0).(uint64)
+    return r
+}
+
+// COMPETE: the rate is the RFC 9438 window over the smoothed RTT. Returns (rate, true), or (0, false) in SOLO.
+type stp_connection_cc_compete_rate_Result struct { v0 uint64; v1 bool }
+func stp_connection_cc_compete_rate(s *Stp_Connection_CC, now uint64, curve uint64) stp_connection_cc_compete_rate_Result {
+    var d *Stp_Delay_Response = *((s).delay)
+    if (((d).regime != STP_DELAY_COMPETE) || ((s).rtt_mean == 65535)) {
+        return stp_connection_cc_compete_rate_Result{v0: (0).(uint64), v1: false}
+    }
+    var rtt_s float64 = ((stp_math_max((s).rtt_mean, (1).(uint64))).(float64) * (0.0001).(float64))
+    if ((d).cubic_epoch_ns == 0) {
+        var start uint64 = stp_math_max(stp_connection_cc_delivery_bound(s, stp_cc_local_rate_limit(stp_math_max(curve, (1).(uint64)), (s).max_pps, (s).have_max_pps)), STP_RATE_FLOOR_UPPS)
+        (d).cubic_wmax = (((start).(float64) * (0.000001).(float64)) * rtt_s)
+        (d).cubic_k_s = (0.0).(float64)
+        (d).cubic_epoch_ns = stp_math_max(now, (1).(uint64))
+        (d).cubic_pass_ns = now
+    }
+    // Time without demand does not grow the window.
+    if (((s).app_limited != 0) || ((s).out_held != 0)) {
+        (d).cubic_epoch_ns = stp_math_max(stp_math_min(stp_math_add((d).cubic_epoch_ns, stp_math_sub(now, (d).cubic_pass_ns)), now), (1).(uint64))
+    }
+    (d).cubic_pass_ns = now
+    var t float64 = ((stp_math_sub(now, (d).cubic_epoch_ns)).(float64) * (0.000000001).(float64))
+    var w float64 = stp_delay_cubic_window(t, (d).cubic_k_s, (d).cubic_wmax, rtt_s)
+    return stp_connection_cc_compete_rate_Result{v0: stp_math_max(stp_math_u64(((w / rtt_s) * (1000000.0).(float64))), STP_RATE_FLOOR_UPPS), v1: true}
+}
+
+// Delivery bound without recording it (DeliveryGrowth::bound).
+func stp_connection_cc_delivery_bound(s *Stp_Connection_CC, proposed uint64) uint64 {
+    return stp_math_min(proposed, stp_math_max(stp_math_max(((s).fresh).ceiling_upps, ((s).shadow).ceiling_upps), (s).delivery_last_rate))
+}
+
+// Whether the delay bound has held the flight lately with no loss event: the
+// loss-risk estimate then counts no rate.
+func stp_connection_cc_delay_quiets_risk(s *Stp_Connection_CC, now uint64) bool {
+    if (((s).startup_done == 0) || ((s).rtt_mean == 65535)) {
+        return false
+    }
+    var rtt uint64 = ((s).rtt_mean * (100000).(uint64))
+    var d *Stp_Delay_Response = *((s).delay)
+    return ((((d).binding_ns != 0) && (stp_math_sub(now, (d).binding_ns) <= (STP_DELAY_RISK_QUIET_HOLD_NS + ((2).(uint64) * rtt)))) && (stp_math_sub(now, (d).last_loss_event_ns) >= stp_math_mul(STP_DELAY_RISK_QUIET_RTTS, rtt)))
+}
+
+// The flight limit of a send pass in packets (congestion.rs allowed_flight).
+func stp_connection_cc_allowed_flight(s *Stp_Connection_CC, now uint64, rate uint64) uint64 {
+    var d *Stp_Delay_Response = *((s).delay)
+    var rtt uint64 = (s).rtt_mean
+    var ack_pace_ns uint64 = ((s).ack_pace_estimate * (100000).(uint64))
+    var have_bound bool = ((d).min_rtt_ns != 0)
+    var bound uint64 = (0).(uint64)
+    if have_bound {
+        bound = (stp_delay_bound_ns((d).min_rtt_ns) / (100000).(uint64))
+    }
+    var delivered uint64 = stp_connection_cc_delivered_upps(s)
+    if (delivered == 0) {
+        delivered = rate
+    } else {
+        delivered = stp_math_min(delivered, rate)
+    }
+    (d).qwin_len_ns = (rtt * (100000).(uint64))
+    var floor100 uint64 = (stp_delay_floor_or(d, (d).min_rtt_ns) / (100000).(uint64))
+    var probe_cap uint64 = stp_math_max((((stp_cc_rate_mul_div(delivered, floor100, (10000).(uint64)) / (1000000).(uint64)) * STP_DELAY_DRAIN_SHARE_PCT) / (100).(uint64)), STP_DELAY_DRAIN_FLIGHT)
+    if ((d).gate_pass_ns != 0) {
+        var dt float64 = (stp_math_sub(now, (d).gate_pass_ns)).(float64)
+        var b float64 = (0.0).(float64)
+        if ((d).busy != 0) {
+            b = (1.0).(float64)
+        }
+        (d).busy_frac = ((d).busy_frac + ((b - (d).busy_frac) * stp_math_fmin((dt / (2000000000.0).(float64)), (1.0).(float64))))
+    }
+    if have_bound {
+        var outage uint64 = (s).in_outage
+        var steady bool = ((((s).startup_done != 0) && (outage == 0)) && (rtt != 65535)) && (stp_math_sub(now, (s).last_ack_ns) <= stp_math_max(stp_math_mul((4).(uint64), ack_pace_ns), STP_DELAY_ACK_STALL_MIN_NS))
+        stp_delay_probe_pass(d, now, (rtt * (100000).(uint64)), ack_pace_ns, ((steady)).(uint64), outage, (s).packets_in_flight, probe_cap)
+        var over bool = (rtt > bound)
+        if ((over && (outage == 0)) && ((d).regime != STP_DELAY_COMPETE)) {
+            (d).binding_ns = now
+        }
+        if ((!over || (outage != 0)) || ((d).probe != STP_DELAY_PROBE_IDLE)) {
+            (d).over_since_ns = (0).(uint64)
+        } else if ((d).over_since_ns == 0) {
+            (d).over_since_ns = now
+        }
+        var sustained bool = ((d).over_since_ns != 0) && (stp_math_sub(now, (d).over_since_ns) >= stp_math_max((bound * (100000).(uint64)), STP_DELAY_STARTUP_EXIT_MIN_NS))
+        if ((sustained && ((s).startup_done == 0)) && (outage == 0)) {
+            stp_connection_cc_end_startup_at_delivery(s, now)
+        }
+    }
+    var compete bool = ((d).regime == STP_DELAY_COMPETE)
+    var flight_rtt uint64 = rtt
+    if (have_bound && !compete) {
+        flight_rtt = stp_math_min(rtt, bound)
+    }
+    var bdp uint64 = stp_cc_rate_mul_div(rate, flight_rtt, (10000).(uint64))
+    var saw uint64 = stp_cc_rate_mul_div(rate, (s).ack_pace_estimate, (10000).(uint64))
+    var allowed uint64 = stp_math_max((stp_math_add(bdp, saw) / (1000000).(uint64)), (1).(uint64))
+    if (have_bound && ((d).probe != STP_DELAY_PROBE_IDLE)) {
+        allowed = stp_math_min(allowed, stp_math_max((d).probe_cap, STP_DELAY_DRAIN_FLIGHT))
+    }
+    if (!have_bound || compete) {
+        var charge uint64 = stp_cc_network_charge((s).current_tu)
+        allowed = stp_math_max(stp_cc_rate_mul_div(allowed, charge, stp_math_max(charge, (s).flight_charge)), (1).(uint64))
+    }
+    (d).ack_pace_ns = ack_pace_ns
+    if (((d).gate_pass_ns != 0) && ((d).flight_gated != 0)) {
+        (d).flight_gated_ns = stp_math_add((d).flight_gated_ns, stp_math_sub(now, (d).gate_pass_ns))
+    }
+    (d).gate_pass_ns = now
+    return allowed
+}
+
+// ---- STP 5.0.0 OutShare: this connection's part in the pump-wide outgoing cap ----
+// OutShare demand: what the connection may send without the level, if it has
+// data waiting, and at least what it recently sent (the larger of the last two windows).
+func stp_out_share_demand(s *Stp_Connection_CC) uint64 {
+    return stp_math_max(stp_math_max((s).out_want_upps, (s).out_used0_upps), (s).out_used1_upps)
+}
+
+// One connection in OutTotal::update. sequence counts its sent packets. Returns
+// true when it claims a share (not in an outage: an outage sends no DATA).
+func stp_out_share_visit(s *Stp_Connection_CC, phase uint64, sequence uint64, elapsed uint64) bool {
+    if (phase == 1) {
+        (s).out_mark = sequence
+        (s).out_used0_upps = (0).(uint64)
+        (s).out_used1_upps = (0).(uint64)
+    } else if (phase == 2) {
+        var sent uint64 = stp_math_sub(sequence, (s).out_mark)
+        (s).out_mark = sequence
+        (s).out_used1_upps = (s).out_used0_upps
+        (s).out_used0_upps = stp_math_mul_div(sent, (1000000000000000).(uint64), stp_math_max(elapsed, (1).(uint64)), (0).(uint64))
+    }
+    if ((s).in_outage != 0) {
+        (s).out_held = (0).(uint64)
+        (s).out_want_upps = (0).(uint64)
+        return false
+    }
+    return true
+}

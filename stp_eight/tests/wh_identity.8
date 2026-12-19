@@ -1,0 +1,126 @@
+// Wirehair encoder identity check: encodes fixed messages through the synchronous
+// solver, the resumable work machine (several step quotas) and the saved recovery
+// rows, and prints one FNV-1a hash per (case, path) over a fixed set of block ids.
+// Every path must print the same hash, before and after a solver change, and the
+// Rust reference (fec::encode, same message bytes and ids) must print it too.
+//   8.exe stp_eight/tests/wh_identity.8 -out build/wh_identity && build/wh_identity
+using #import _ "../stp/wirehair/codec"
+#import fmt "format"
+#import os "os"
+
+#local var workspace [40000000]uint8
+#local var rows [40000000]uint8
+#local var message [2097152]uint8
+#local var symbol [16384]uint8
+#local var codec Stp_Wh_Codec
+#local var work Stp_Wh_Work
+#local var recovery Stp_Wh_Recovery
+
+#local func fill(len uint64) void {
+    var x = 0x9e37_79b9_7f4a_7c15.(uint64) ^ len
+    for i := 0.(uint64); i < len {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        message[i] = (x >> 24).(uint8)
+        i += 1
+    }
+}
+
+#local func fnv(h uint64, p [*]uint8, n uint64) uint64 {
+    var v = h
+    for i := 0.(uint64); i < n { v = (v ^ p[i].(uint64)) * 0x100_0000_01b3; i += 1 }
+    return v
+}
+
+// The block ids every path encodes: sources at both ends, a run of repairs, far ids.
+#local func id_at(k uint64, i uint64) uint64 {
+    if i == 0 { return 0 }
+    if i == 1 { return 1 }
+    if i == 2 { return k - 1 }
+    if i < 43 { return k + i - 3 }
+    if i == 43 { return k + 1000 }
+    return 70000 + k
+}
+#local const IDS = 45
+
+// path: 0 sync encode, 1 recovery rows (repair ids only; source ids from the codec), 2+ work machine with quota (path - 1) * 37.
+#local func run(len uint64, width uint64, path uint64) uint64 {
+    var k = (len + width - 1) / width
+    var bytes = stp_wh_workspace_bound(len, width)
+    if bytes > 40000000 { fmt.Println("workspace {} too large", bytes); os.Exit(2) }
+    stp_wh_clear(*codec)
+    var status uint64 = 0
+    if path < 2 {
+        status = stp_wh_create(*codec, 1, len, width, (workspace).data.([*]uint8), bytes)
+        if status == 0 { status = stp_wh_encoder_feed(*codec, (message).data.([*]uint8), len) }
+    } else {
+        var quota = (path - 1) * 37
+        status = stp_wh_create_begin(*work, *codec, 1, len, width, (workspace).data.([*]uint8), bytes)
+        for status == STP_WH_BUSY { status = stp_wh_work_step(*work, quota) }
+        if status == 0 {
+            status = stp_wh_encoder_feed_begin(*work, *codec, (message).data.([*]uint8), len)
+            for status == STP_WH_BUSY { status = stp_wh_work_step(*work, quota) }
+        }
+    }
+    if status != 0 { fmt.Println("build failed {} len {} width {} path {}", status, len, width, path); os.Exit(1) }
+    if path == 1 {
+        var need = stp_wh_recovery_bytes(*codec)
+        if need > 40000000 { fmt.Println("recovery {} too large", need); os.Exit(2) }
+        status = stp_wh_recovery_save(*codec, *recovery, (rows).data.([*]uint8), need)
+        if status != 0 { fmt.Println("recovery save failed {}", status); os.Exit(1) }
+    }
+    var h = 0xcbf2_9ce4_8422_2325.(uint64)
+    for i := 0.(uint64); i < IDS {
+        var id = id_at(k, i)
+        var written uint64 = 0
+        if path == 0 || (path == 1 && id < k) {
+            status = stp_wh_encode(*codec, id, (symbol).data.([*]uint8), 16384, *written)
+        } else if path == 1 {
+            status = stp_wh_recovery_encode(*recovery, id, (symbol).data.([*]uint8), 16384, *written)
+        } else {
+            status = stp_wh_encode_begin(*work, *codec, id, (symbol).data.([*]uint8), 16384, *written)
+            for status == STP_WH_BUSY { status = stp_wh_work_step(*work, (path - 1) * 37) }
+        }
+        if status != 0 { fmt.Println("encode failed {} id {}", status, id); os.Exit(1) }
+        h = fnv(h, (symbol).data.([*]uint8), written)
+        h = fnv(h, (*written).([*]uint8), 8)
+        i += 1
+    }
+    return h
+}
+
+func main(args []string) void {
+    var lens = [10]uint64{1000, 5000, 65536, 65537, 140000, 300000, 777777, 1048576, 1500000, 2097152}
+    var widths = [10]uint64{100, 173, 1163, 1163, 1147, 1147, 999, 1347, 1171, 1400}
+    var bad = false
+    for c := 0; c < 10 {
+        var len = lens[c]
+        var width = widths[c]
+        fill(len)
+        var ref = run(len, width, 0)
+        fmt.Println("CASE {} {} {}", len, width, ref)
+        for path := 1.(uint64); path < 4 {
+            var h = run(len, width, path)
+            if h != ref { fmt.Println("MISMATCH {} {} path {} {}", len, width, path, h); bad = true }
+            path += 1
+        }
+        c += 1
+    }
+    // The work machine's fingerprint SipHash (stp_wh_sip_fast) equals the portable one.
+    fill(4096)
+    for n := 0.(uint64); n < 1300 {
+        var keys = [2]uint64{0x8f3f73b5cf1c9ade, 0xc6a4a7935bd1e995}
+        var keys1 = [2]uint64{0x2d4b6a9817e5c043, 0x9e3779b97f4a7c15}
+        for k := 0; k < 2 {
+            var off = (n * 7) % 1000
+            if stp_wh_sip_fast(message.data + off, n, keys[k], keys1[k]) != stp_wh_sip_portable(message.data + off, n, keys[k], keys1[k]) {
+                fmt.Println("SIP MISMATCH {} {}", n, k); bad = true
+            }
+            k += 1
+        }
+        n += 1
+    }
+    if !bad { fmt.Println("SIP ok") }
+    if bad { os.Exit(1) }
+}

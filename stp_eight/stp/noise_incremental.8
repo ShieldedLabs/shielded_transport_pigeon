@@ -1,0 +1,423 @@
+// Ported from noise_incremental.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "noise"
+using #import _ "wire"
+using #import _ "crypto/wipe"
+using #import _ "crypto/x25519_incremental"
+using #import _ "crypto/x25519"
+using #import _ "crypto/blake2b"
+using #import _ "crypto/chacha20_poly1305"
+type Stp_Noise_Work struct {
+    noise Stp_Noise
+    result Stp_Noise_Result
+    x Stp_X25519_Work
+    input [359]uint8
+    output [359]uint8
+    plain [257]uint8
+    dh [32]uint8
+    temp [64]uint8
+    first [64]uint8
+    second [64]uint8
+    buf [65]uint8
+    status uint64
+    mode uint64
+    phase uint64
+    output_len uint64
+    failure_kind uint64
+    x_target uint64
+    hkdf uint64
+    split uint64
+    chosen uint64
+    last_quanta uint64
+    max_quanta uint64
+    total_quanta uint64
+}
+
+func stp_noise_work_cancel(w *Stp_Noise_Work) void {
+    stp_crypto_zero[Stp_Noise_Work](w)
+}
+
+#local func stp_ni_erase(w *Stp_Noise_Work) void {
+    stp_x25519_work_cancel(*((w).x))
+    stp_crypto_wipe(((w).noise).secret.data, ((32).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe(((w).noise).ephemeral.data, ((32).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe(((w).noise).key.data, ((32).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe(((w).noise).ck.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe((w).dh.data, ((32).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe((w).temp.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe((w).first.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe((w).second.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe((w).buf.data, ((65).(uint64) * sizeof(uint8).(uint64)))
+    stp_crypto_wipe((w).plain.data, ((257).(uint64) * sizeof(uint8).(uint64)))
+    (w).x_target = (0).(uint64)
+    (w).hkdf = (0).(uint64)
+    (w).split = (0).(uint64)
+}
+
+#local func stp_ni_fail(w *Stp_Noise_Work, kind uint64) void {
+    stp_ni_erase(w)
+    stp_crypto_zero[Stp_Noise_Result](*((w).result))
+    stp_crypto_wipe((w).output.data, ((359).(uint64) * sizeof(uint8).(uint64)))
+    (w).output_len = (0).(uint64)
+    ((w).noise).stage = (0).(uint64)
+    (w).failure_kind = kind
+    (w).status = (3).(uint64)
+}
+
+// public32 MUST be X25519(secret32, 9): callers pass the cached identity key
+// (stp_context_init verifies identities once), so no handshake recomputes it.
+func stp_noise_work_begin_initiate_applications(w *Stp_Noise_Work, secret32 [*]uint8, public32 [*]uint8, ephemeral32 [*]uint8, responder32 [*]uint8, applications *Stp_Applications) void {
+    stp_noise_work_cancel(w)
+    if ((stp_applications_valid(applications) == false) || ((applications).count > STP_OFFER_SLOTS)) {
+        stp_ni_fail(w, (1).(uint64))
+        return
+    }
+    ((w).noise).applications = (applications).*
+    stp_copy(((w).noise).secret.data, secret32, (32).(uint64))
+    stp_copy(((w).noise).public_key.data, public32, (32).(uint64))
+    stp_copy(((w).noise).ephemeral.data, ephemeral32, (32).(uint64))
+    stp_copy(((w).noise).remote.data, responder32, (32).(uint64))
+    (w).mode = (1).(uint64)
+    (w).status = (1).(uint64)
+}
+
+func stp_noise_work_begin_respond_applications(w *Stp_Noise_Work, secret32 [*]uint8, public32 [*]uint8, ephemeral32 [*]uint8, input [*]uint8, len uint64, applications *Stp_Applications) void {
+    stp_noise_work_cancel(w)
+    (w).mode = (2).(uint64)
+    if (stp_applications_valid(applications) == false) {
+        stp_ni_fail(w, (1).(uint64))
+        return
+    }
+    ((w).noise).applications = (applications).*
+    if (len != 359) {
+        stp_ni_fail(w, (1).(uint64))
+        return
+    }
+    if (stp_load_le(input, (6).(uint64)) != STP_MAGIC1_NOISE) {
+        stp_ni_fail(w, (1).(uint64))
+        return
+    }
+    stp_copy((w).input.data, input, (359).(uint64))
+    stp_copy(((w).noise).secret.data, secret32, (32).(uint64))
+    stp_copy(((w).noise).public_key.data, public32, (32).(uint64))
+    stp_copy(((w).noise).ephemeral.data, ephemeral32, (32).(uint64))
+    (w).status = (1).(uint64)
+}
+
+func stp_noise_work_begin_finish(w *Stp_Noise_Work, source *Stp_Noise, input [*]uint8, len uint64) void {
+    stp_noise_work_cancel(w)
+    (w).mode = (3).(uint64)
+    if (((source).stage != 1) || (len != 62)) {
+        stp_ni_fail(w, (1).(uint64))
+        return
+    }
+    if (stp_load_le(input, (6).(uint64)) != ((0xffff_ffff_0000).(uint64) | stp_prefix((source).remote.data))) {
+        stp_ni_fail(w, (1).(uint64))
+        return
+    }
+    stp_copy((*((w).noise)).([*]uint8), (source).([*]uint8), ((1).(uint64) * sizeof(Stp_Noise).(uint64)))
+    stp_copy((w).input.data, input, (62).(uint64))
+    (w).status = (1).(uint64)
+}
+
+#local func stp_ni_hash(w *Stp_Noise_Work, input [*]uint8, len uint64) void {
+    var _local_1 [337]uint8
+    var joined []uint8 = _local_1[:]
+    stp_copy(((joined).data).([*]uint8), ((w).noise).h.data, (64).(uint64))
+    stp_copy((((joined).data + 64)).([*]uint8), input, len)
+    stp_blake2b((joined).data, ((64).(uint64) + len), ((w).noise).h.data)
+    stp_crypto_wipe(((joined).data).([*]uint8), ((337).(uint64) * sizeof(uint8).(uint64)))
+}
+
+#local func stp_ni_init(w *Stp_Noise_Work) void {
+    var name string = "Noise_IK_25519_ChaChaPoly_BLAKE2b"
+    stp_crypto_wipe(((w).noise).h.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+    stp_copy(((w).noise).h.data, ((name).data).([*]uint8), ((name).count).(uint64))
+    stp_copy(((w).noise).ck.data, ((w).noise).h.data, (64).(uint64))
+    ((w).noise).nonce = (0).(uint64)
+    ((w).noise).stage = (0).(uint64)
+}
+
+#local func stp_ni_prologue(w *Stp_Noise_Work) void {
+    var _local_2 [6]uint8
+    var p []uint8 = _local_2[:]
+    stp_store_le(((p).data).([*]uint8), (6).(uint64), STP_MAGIC1_NOISE)
+    stp_ni_hash(w, ((p).data).([*]uint8), (6).(uint64))
+}
+
+#local func stp_ni_dh(w *Stp_Noise_Work, secret [*]uint8, remote [*]uint8) void {
+    stp_x25519_work_begin(*((w).x), secret, remote)
+    (w).x_target = (3).(uint64)
+}
+
+#local func stp_ni_hkdf(w *Stp_Noise_Work) void {
+    var op uint64 = (w).hkdf
+    if (op == 1) {
+        var len uint64 = (32).(uint64)
+        if ((w).split != 0) {
+            len = (0).(uint64)
+        }
+        stp_hmac_blake2b(((w).noise).ck.data, 64, (w).dh.data, len, (w).temp.data)
+    } else if (op == 2) {
+        ((w).buf)[0] = (1).(uint8)
+        stp_hmac_blake2b((w).temp.data, 64, (w).buf.data, 1, (w).first.data)
+    } else if (op == 3) {
+        stp_copy((w).buf.data, (w).first.data, (64).(uint64))
+        ((w).buf)[64] = (2).(uint8)
+        stp_hmac_blake2b((w).temp.data, 64, (w).buf.data, 65, (w).second.data)
+    } else {
+        if ((w).split == 0) {
+            stp_copy(((w).noise).ck.data, (w).first.data, (64).(uint64))
+            stp_copy(((w).noise).key.data, (w).second.data, (32).(uint64))
+            ((w).noise).nonce = (0).(uint64)
+        }
+        stp_crypto_wipe((w).dh.data, ((32).(uint64) * sizeof(uint8).(uint64)))
+        stp_crypto_wipe((w).temp.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+        stp_crypto_wipe((w).buf.data, ((65).(uint64) * sizeof(uint8).(uint64)))
+        if ((w).split == 0) {
+            stp_crypto_wipe((w).first.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+            stp_crypto_wipe((w).second.data, ((64).(uint64) * sizeof(uint8).(uint64)))
+        }
+        (w).hkdf = (0).(uint64)
+        return
+    }
+    (w).hkdf += (1).(uint64)
+}
+
+#local func stp_ni_encrypt(w *Stp_Noise_Work, input [*]uint8, len uint64, offset uint64) void {
+    var _local_3 [12]uint8
+    var nonce []uint8 = _local_3[:]
+    stp_noise_nonce(((w).noise).nonce, ((nonce).data).([*]uint8))
+    chacha20_poly1305_encrypt(((w).noise).key.data, (nonce).data, ((w).noise).h.data, 64, input, len, ((w).output.data + offset), ((w).output.data + (offset + len)))
+    ((w).noise).nonce += (1).(uint64)
+}
+
+#local func stp_ni_decrypt(w *Stp_Noise_Work, offset uint64, len uint64, output [*]uint8) bool {
+    var _local_4 [12]uint8
+    var nonce []uint8 = _local_4[:]
+    stp_noise_nonce(((w).noise).nonce, ((nonce).data).([*]uint8))
+    if (chacha20_poly1305_decrypt(((w).noise).key.data, (nonce).data, ((w).noise).h.data, 64, ((w).input.data + offset), len, output, ((w).input.data + (offset + len))) == false) {
+        stp_ni_fail(w, (1).(uint64))
+        return false
+    }
+    ((w).noise).nonce += (1).(uint64)
+    return true
+}
+
+#local func stp_ni_complete(w *Stp_Noise_Work) void {
+    stp_copy(((w).result).handshake_hash.data, ((w).noise).h.data, (64).(uint64))
+    stp_copy(((w).result).remote.data, ((w).noise).remote.data, (32).(uint64))
+    ((w).result).magic2 = ((w).noise).magic2
+    ((w).result).valid = true
+    ((w).noise).stage = (3).(uint64)
+    stp_ni_erase(w)
+    (w).status = (2).(uint64)
+}
+
+#local func stp_ni_initiate(w *Stp_Noise_Work) void {
+    var p uint64 = (w).phase
+    if (p == 0) {
+        stp_ni_init(w)
+    } else if (p == 1) {
+        stp_ni_prologue(w)
+    } else if (p == 2) {
+        stp_ni_hash(w, ((w).noise).remote.data, (32).(uint64))
+    } else if (p == 3) {
+        // Static public key: supplied (cached) at begin.
+    } else if (p == 4) {
+        stp_store_le((w).output.data, (6).(uint64), STP_MAGIC1_NOISE)
+        stp_x25519_work_public(*((w).x), ((w).noise).ephemeral.data)
+        (w).x_target = (2).(uint64)
+    } else if (p == 5) {
+        stp_ni_hash(w, ((w).output.data + 6), (32).(uint64))
+    } else if (p == 6) {
+        stp_ni_dh(w, ((w).noise).ephemeral.data, ((w).noise).remote.data)
+    } else if (p == 7) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 8) {
+        stp_ni_encrypt(w, ((w).noise).public_key.data, (32).(uint64), (38).(uint64))
+    } else if (p == 9) {
+        stp_ni_hash(w, ((w).output.data + 38), (48).(uint64))
+    } else if (p == 10) {
+        stp_ni_dh(w, ((w).noise).secret.data, ((w).noise).remote.data)
+    } else if (p == 11) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 12) {
+        stp_build_offer_applications((w).plain.data, *(((w).noise).applications))
+    } else if (p == 13) {
+        stp_ni_encrypt(w, (w).plain.data, (257).(uint64), (86).(uint64))
+        stp_crypto_wipe((w).plain.data, ((257).(uint64) * sizeof(uint8).(uint64)))
+    } else if (p == 14) {
+        stp_ni_hash(w, ((w).output.data + 86), (273).(uint64))
+    } else if (p == 15) {
+        ((w).noise).stage = (1).(uint64)
+        (w).output_len = (359).(uint64)
+        (w).status = (2).(uint64)
+    }
+    (w).phase += (1).(uint64)
+}
+
+#local func stp_ni_respond(w *Stp_Noise_Work) void {
+    var p uint64 = (w).phase
+    if (p == 0) {
+        // Static public key: supplied (cached) at begin.
+    } else if (p == 1) {
+        stp_ni_init(w)
+    } else if (p == 2) {
+        stp_ni_prologue(w)
+    } else if (p == 3) {
+        stp_ni_hash(w, ((w).noise).public_key.data, (32).(uint64))
+    } else if (p == 4) {
+        stp_copy(((w).noise).remote_ephemeral.data, ((w).input.data + 6), (32).(uint64))
+        stp_ni_hash(w, ((w).noise).remote_ephemeral.data, (32).(uint64))
+    } else if (p == 5) {
+        stp_ni_dh(w, ((w).noise).secret.data, ((w).noise).remote_ephemeral.data)
+    } else if (p == 6) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 7) {
+        stp_ni_decrypt(w, (38).(uint64), (32).(uint64), ((w).noise).remote.data)
+    } else if (p == 8) {
+        stp_ni_hash(w, ((w).input.data + 38), (48).(uint64))
+    } else if (p == 9) {
+        stp_ni_dh(w, ((w).noise).secret.data, ((w).noise).remote.data)
+    } else if (p == 10) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 11) {
+        stp_ni_decrypt(w, (86).(uint64), (257).(uint64), (w).plain.data)
+    } else if (p == 12) {
+        stp_ni_hash(w, ((w).input.data + 86), (273).(uint64))
+    } else if (p == 13) {
+        if (stp_negotiate_offer_applications((w).plain.data, (257).(uint64), *(((w).noise).applications), *((w).chosen)) == false) {
+            stp_ni_fail(w, (1).(uint64))
+            return
+        }
+        stp_crypto_wipe((w).plain.data, ((257).(uint64) * sizeof(uint8).(uint64)))
+    } else if (p == 14) {
+        stp_store_le((w).output.data, (6).(uint64), ((0xffff_ffff_0000).(uint64) | stp_prefix(((w).noise).public_key.data)))
+        stp_x25519_work_public(*((w).x), ((w).noise).ephemeral.data)
+        (w).x_target = (2).(uint64)
+    } else if (p == 15) {
+        stp_ni_hash(w, ((w).output.data + 6), (32).(uint64))
+    } else if (p == 16) {
+        stp_ni_dh(w, ((w).noise).ephemeral.data, ((w).noise).remote_ephemeral.data)
+    } else if (p == 17) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 18) {
+        stp_ni_dh(w, ((w).noise).ephemeral.data, ((w).noise).remote.data)
+    } else if (p == 19) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 20) {
+        ((w).noise).magic2 = (w).chosen
+        stp_store_le((w).plain.data, (8).(uint64), (w).chosen)
+        stp_ni_encrypt(w, (w).plain.data, (8).(uint64), (38).(uint64))
+        stp_crypto_wipe((w).plain.data, ((8).(uint64) * sizeof(uint8).(uint64)))
+    } else if (p == 21) {
+        stp_ni_hash(w, ((w).output.data + 38), (24).(uint64))
+    } else if (p == 22) {
+        (w).split = (1).(uint64)
+        (w).hkdf = (1).(uint64)
+    } else if (p == 23) {
+        stp_noise_rekey((w).first.data, ((w).result).incoming.data)
+    } else if (p == 24) {
+        stp_noise_rekey((w).second.data, ((w).result).outgoing.data)
+    } else if (p == 25) {
+        (w).output_len = (62).(uint64)
+        stp_ni_complete(w)
+    }
+    (w).phase += (1).(uint64)
+}
+
+#local func stp_ni_finish(w *Stp_Noise_Work) void {
+    var p uint64 = (w).phase
+    if (p == 0) {
+        stp_copy(((w).noise).remote_ephemeral.data, ((w).input.data + 6), (32).(uint64))
+        stp_ni_hash(w, ((w).noise).remote_ephemeral.data, (32).(uint64))
+    } else if (p == 1) {
+        stp_ni_dh(w, ((w).noise).ephemeral.data, ((w).noise).remote_ephemeral.data)
+    } else if (p == 2) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 3) {
+        stp_ni_dh(w, ((w).noise).secret.data, ((w).noise).remote_ephemeral.data)
+    } else if (p == 4) {
+        (w).hkdf = (1).(uint64)
+    } else if (p == 5) {
+        stp_ni_decrypt(w, (38).(uint64), (8).(uint64), (w).plain.data)
+    } else if (p == 6) {
+        stp_ni_hash(w, ((w).input.data + 38), (24).(uint64))
+    } else if (p == 7) {
+        var chosen uint64 = stp_load_le((w).plain.data, (8).(uint64))
+        if (stp_applications_contains(*(((w).noise).applications), chosen) == false) {
+            stp_ni_fail(w, (2).(uint64))
+            return
+        }
+        ((w).noise).magic2 = chosen
+        stp_crypto_wipe((w).plain.data, ((8).(uint64) * sizeof(uint8).(uint64)))
+    } else if (p == 8) {
+        (w).split = (1).(uint64)
+        (w).hkdf = (1).(uint64)
+    } else if (p == 9) {
+        stp_noise_rekey((w).first.data, ((w).result).outgoing.data)
+    } else if (p == 10) {
+        stp_noise_rekey((w).second.data, ((w).result).incoming.data)
+    } else if (p == 11) {
+        stp_ni_complete(w)
+    }
+    (w).phase += (1).(uint64)
+}
+
+func stp_noise_work_step(w *Stp_Noise_Work, budget uint64) uint64 {
+    var used uint64 = (0).(uint64)
+    for ((used < budget) && ((w).status == 1)) {
+        if ((w).x_target != 0) {
+            // The rest of the budget goes to the multiplication in one call (Brevis): the
+            // quanta it used count exactly as one loop iteration each did.
+            var k uint64 = stp_x25519_work_step(*((w).x), budget - used)
+            if (k > (1).(uint64)) { used += k - (1).(uint64) }
+            if (((w).x).status == 3) {
+                stp_ni_fail(w, (1).(uint64))
+            } else if (((w).x).status == 2) {
+                if ((w).x_target == 2) {
+                    stp_copy(((w).output.data + 6), (*(((w).x).output)).([*]uint8), (32).(uint64))
+                } else {
+                    stp_copy((w).dh.data, (*(((w).x).output)).([*]uint8), (32).(uint64))
+                }
+                stp_x25519_work_cancel(*((w).x))
+                (w).x_target = (0).(uint64)
+            }
+        } else if ((w).hkdf != 0) {
+            stp_ni_hkdf(w)
+        } else if ((w).mode == 1) {
+            stp_ni_initiate(w)
+        } else if ((w).mode == 2) {
+            stp_ni_respond(w)
+        } else {
+            stp_ni_finish(w)
+        }
+        used += (1).(uint64)
+    }
+    (w).last_quanta = used
+    if (used > (w).max_quanta) {
+        (w).max_quanta = used
+    }
+    (w).total_quanta += used
+    return used
+}
+
+func stp_noise_work_begin_initiate(w *Stp_Noise_Work, secret32 [*]uint8, ephemeral32 [*]uint8, responder32 [*]uint8) void {
+    var _local_5 [1]Stp_Applications
+    var a *Stp_Applications = ((_local_5).data).(*Stp_Applications)
+    stp_applications_default(a)
+    var _pub [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*_pub) }
+    stp_x25519_public(secret32, _pub.data)
+    stp_noise_work_begin_initiate_applications(w, secret32, _pub.data, ephemeral32, responder32, a)
+}
+
+func stp_noise_work_begin_respond(w *Stp_Noise_Work, secret32 [*]uint8, ephemeral32 [*]uint8, input [*]uint8, len uint64) void {
+    var _local_6 [1]Stp_Applications
+    var a *Stp_Applications = ((_local_6).data).(*Stp_Applications)
+    stp_applications_default(a)
+    var _pub [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*_pub) }
+    stp_x25519_public(secret32, _pub.data)
+    stp_noise_work_begin_respond_applications(w, secret32, _pub.data, ephemeral32, input, len, a)
+}

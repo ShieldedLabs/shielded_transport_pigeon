@@ -1,0 +1,196 @@
+// pqIK3 framing (Rust STP src/pq_wire.rs, PROTOCOL.md "Post-quantum handshake"):
+// 448-byte datagrams, selectors and reply prefixes, strict decoders, the three-copy
+// pacer and fixed-slice reassembly. No allocation; flights are caller-owned arrays.
+using #import _ "wire"
+using #import _ "pq3"
+
+const STP_PQ_DATAGRAM = 448
+const STP_PQ_HELLO_HEADER = 14        // selector 6 || hs_id 8
+const STP_PQ_HELLO_SLICE = 434
+const STP_PQ_CH_FRAGMENTS = 30
+const STP_PQ_SH_FRAGMENTS = 26
+const STP_PQ_KF_FRAGMENTS = 8
+const STP_PQ_KF_SLICE = 442
+const STP_PQ_KF_REQUEST_INDEX = 30
+const STP_PQ_SH_CODE_BASE = 0x00
+const STP_PQ_KF_CODE_BASE = 0x40
+const STP_PQ_CH_FLIGHT_BYTES = 13440  // 30 * 448
+const STP_PQ_SH_FLIGHT_BYTES = 11648  // 26 * 448
+const STP_PQ_KF_FLIGHT_BYTES = 3584   // 8 * 448
+const STP_PQ_MS uint64 = 1000000
+const STP_PQ_SEC uint64 = 1000000000
+const STP_PQ_COPY_GAP_NS uint64 = 10000000
+const STP_PQ_PACER_MAX_LATENESS_NS uint64 = 10000000
+const STP_PQ_CH_RETRY_AFTER_NS uint64 = 1000000000
+const STP_PQ_KF_FAIL_AFTER_NS uint64 = 1000000000
+const STP_PQ_REASSEMBLY_LIFETIME_NS uint64 = 5000000000
+const STP_PQ_REASSEMBLY_LIMIT_BYTES uint64 = 64 << 20
+const STP_PQ_REASSEMBLY_ENTRY_OVERHEAD uint64 = 256
+const STP_PQ_SELF_MIGRATION_INTERVAL_NS uint64 = 3600000000000
+const STP_PQ_SELF_MIGRATION_TIMEOUT_NS uint64 = 30000000000
+const STP_PQ_KEY_CACHE_SLOTS uint64 = 1024
+// Datagram spacing of copies 1-3: 448 * 8 bits at 20, 0.8 and 0.08 Mbit/s.
+#local var stp_pq_spacing = [3]uint64{179200, 4480000, 44800000}
+func stp_pq_copy_spacing(copy uint64) uint64 { return stp_pq_spacing[copy] }
+func stp_pq_three_copy_duration(n uint64) uint64 { return n * (179200 + 4480000 + 44800000) + 2 * STP_PQ_COPY_GAP_NS }
+
+// sender_prefix = low_u16(id) << 1 (as for the Noise selector).
+func stp_pq_sender_prefix(id [*]uint8) uint64 { return ((id[0].(uint64) | (id[1].(uint64) << 8)) << 1) & 0xffff }
+func stp_pq_selector(n uint64) uint64 { return STP_PQ3_MAGIC1 + 2 * n }
+// 0..29 ClientHello index, 30 KeyFetchRequest, 255 not a pq selector.
+func stp_pq_classify_selector(d [*]uint8, len uint64) uint64 {
+    if len < 6 { return 255 }
+    var off = stp_load_le(d, 6) - STP_PQ3_MAGIC1
+    if (off & 1) != 0 || off > 2 * STP_PQ_KF_REQUEST_INDEX { return 255 }
+    return off / 2
+}
+// Reply code (0..25 ServerHello, 0x40..0x47 KeyFetchResponse) or 255; *prefix gets the sender prefix.
+func stp_pq_classify_reply(d [*]uint8, len uint64, prefix *uint64) uint64 {
+    if len < 6 || (d[0] & 1) != 0 || d[2] != 0xff || d[3] != 0xff || d[4] != 0xff { return 255 }
+    var code = d[5].(uint64)
+    if code >= STP_PQ_SH_FRAGMENTS && (code < STP_PQ_KF_CODE_BASE || code >= STP_PQ_KF_CODE_BASE + STP_PQ_KF_FRAGMENTS) { return 255 }
+    prefix.* = d[0].(uint64) | (d[1].(uint64) << 8)
+    return code
+}
+#local func stp_pq_zero_from(d [*]uint8, from uint64, to uint64) bool {
+    var acc uint8 = 0
+    for var i = from; i < to { acc |= d[i]; i += 1 }
+    return acc == 0
+}
+#local func stp_pq_content(index uint64, slice uint64, body uint64) uint64 {
+    if index * slice >= body { return 0 }
+    var c = body - index * slice
+    if c > slice { return slice }
+    return c
+}
+// Strict decoders: exactly 448 bytes, the right selector/prefix and zero padding past the body.
+// They return the fragment index or 255.
+func stp_pq_decode_ch_fragment(d [*]uint8, len uint64) uint64 {
+    if len != STP_PQ_DATAGRAM { return 255 }
+    var i = stp_pq_classify_selector(d, len)
+    if i >= STP_PQ_CH_FRAGMENTS { return 255 }
+    if !stp_pq_zero_from(d, STP_PQ_HELLO_HEADER + stp_pq_content(i, STP_PQ_HELLO_SLICE, STP_PQ3_MSG1_LEN), STP_PQ_DATAGRAM) { return 255 }
+    return i
+}
+func stp_pq_decode_sh_fragment(d [*]uint8, len uint64, prefix *uint64) uint64 {
+    if len != STP_PQ_DATAGRAM { return 255 }
+    var i = stp_pq_classify_reply(d, len, prefix)
+    if i >= STP_PQ_SH_FRAGMENTS { return 255 }
+    if !stp_pq_zero_from(d, STP_PQ_HELLO_HEADER + stp_pq_content(i, STP_PQ_HELLO_SLICE, STP_PQ3_MSG2_LEN), STP_PQ_DATAGRAM) { return 255 }
+    return i
+}
+func stp_pq_decode_kf_response(d [*]uint8, len uint64, prefix *uint64) uint64 {
+    if len != STP_PQ_DATAGRAM { return 255 }
+    var code = stp_pq_classify_reply(d, len, prefix)
+    if code < STP_PQ_KF_CODE_BASE || code == 255 { return 255 }
+    var i = code - STP_PQ_KF_CODE_BASE
+    if !stp_pq_zero_from(d, 6 + stp_pq_content(i, STP_PQ_KF_SLICE, STP_PQ3_BLOB_LEN), STP_PQ_DATAGRAM) { return 255 }
+    return i
+}
+// Returns true and the requested id for a strict KeyFetchRequest.
+func stp_pq_decode_kf_request(d [*]uint8, len uint64, id [*]uint8) bool {
+    if len != STP_PQ_DATAGRAM || stp_pq_classify_selector(d, len) != STP_PQ_KF_REQUEST_INDEX { return false }
+    if !stp_pq_zero_from(d, 38, STP_PQ_DATAGRAM) { return false }
+    stp_copy(id, d + 6, 32)
+    return true
+}
+// Encoders write whole flights of 448-byte datagrams.
+#local func stp_pq_hello_fragments(out [*]uint8, count uint64, hs_id [*]uint8, body [*]uint8, body_len uint64) void {
+    for var i uint64 = 0; i < count {
+        var d = out + i * STP_PQ_DATAGRAM
+        stp_fill(d + 6, STP_PQ_DATAGRAM - 6, 0)
+        stp_copy(d + 6, hs_id, 8)
+        var n = stp_pq_content(i, STP_PQ_HELLO_SLICE, body_len)
+        stp_copy(d + STP_PQ_HELLO_HEADER, body + i * STP_PQ_HELLO_SLICE, n)
+        i += 1
+    }
+}
+#local func stp_pq_reply_prefix(d [*]uint8, prefix uint64, code uint64) void {
+    d[0] = (prefix & 255).(uint8); d[1] = ((prefix >> 8) & 255).(uint8)
+    d[2] = 0xff; d[3] = 0xff; d[4] = 0xff; d[5] = code.(uint8)
+}
+func stp_pq_encode_client_hello(out [*]uint8, hs_id [*]uint8, msg1 [*]uint8) void {
+    stp_pq_hello_fragments(out, STP_PQ_CH_FRAGMENTS, hs_id, msg1, STP_PQ3_MSG1_LEN)
+    for var i uint64 = 0; i < STP_PQ_CH_FRAGMENTS { stp_store_le(out + i * STP_PQ_DATAGRAM, 6, stp_pq_selector(i)); i += 1 }
+}
+func stp_pq_encode_server_hello(out [*]uint8, prefix uint64, hs_id [*]uint8, msg2 [*]uint8) void {
+    stp_pq_hello_fragments(out, STP_PQ_SH_FRAGMENTS, hs_id, msg2, STP_PQ3_MSG2_LEN)
+    for var i uint64 = 0; i < STP_PQ_SH_FRAGMENTS { stp_pq_reply_prefix(out + i * STP_PQ_DATAGRAM, prefix, STP_PQ_SH_CODE_BASE + i); i += 1 }
+}
+func stp_pq_encode_kf_request(out [*]uint8, id [*]uint8) void {
+    stp_fill(out, STP_PQ_DATAGRAM, 0)
+    stp_store_le(out, 6, stp_pq_selector(STP_PQ_KF_REQUEST_INDEX))
+    stp_copy(out + 6, id, 32)
+}
+func stp_pq_encode_kf_response(out [*]uint8, prefix uint64, blob [*]uint8) void {
+    for var i uint64 = 0; i < STP_PQ_KF_FRAGMENTS {
+        var d = out + i * STP_PQ_DATAGRAM
+        stp_fill(d, STP_PQ_DATAGRAM, 0)
+        stp_pq_reply_prefix(d, prefix, STP_PQ_KF_CODE_BASE + i)
+        stp_copy(d + 6, blob + i * STP_PQ_KF_SLICE, stp_pq_content(i, STP_PQ_KF_SLICE, STP_PQ3_BLOB_LEN))
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- three-copy pacer
+// state: 0 running, 1 finished, 2 stopped. Datagram i of copy k is due at base + i * spacing[k].
+type Stp_Pq_Pacer struct {
+    n uint64
+    copy uint64
+    index uint64
+    base uint64
+    state uint64
+    end uint64
+}
+func stp_pq_pacer_start(p *Stp_Pq_Pacer, n uint64, now uint64) void {
+    p.n = n; p.copy = 0; p.index = 0; p.base = now; p.state = 0; p.end = 0
+}
+func stp_pq_pacer_stop(p *Stp_Pq_Pacer) void { p.state = 2 }
+func stp_pq_pacer_done(p *Stp_Pq_Pacer) bool { return p.state != 0 }
+// Next due time; max u64 when done.
+func stp_pq_pacer_next_due(p *Stp_Pq_Pacer) uint64 {
+    if p.state != 0 { return 0xffff_ffff_ffff_ffff }
+    return p.base + p.index * stp_pq_spacing[p.copy]
+}
+func stp_pq_pacer_scheduled_end(p *Stp_Pq_Pacer) uint64 {
+    if p.state == 1 { return p.end }
+    var t = p.base + p.n * stp_pq_spacing[p.copy]
+    for var k = p.copy + 1; k < 3 { t += STP_PQ_COPY_GAP_NS + p.n * stp_pq_spacing[k]; k += 1 }
+    return t
+}
+// The index of a datagram due at now (and advances), or 255 when none is due.
+func stp_pq_pacer_take(p *Stp_Pq_Pacer, now uint64) uint64 {
+    if p.state != 0 { return 255 }
+    var sp = stp_pq_spacing[p.copy]
+    var due = p.base + p.index * sp
+    if due > now { return 255 }
+    if now - due > STP_PQ_PACER_MAX_LATENESS_NS { p.base = now - p.index * sp }
+    var i = p.index
+    p.index += 1
+    if p.index == p.n {
+        p.base += p.n * sp
+        p.copy += 1
+        if p.copy < 3 { p.base += STP_PQ_COPY_GAP_NS }
+        p.index = 0
+        if p.copy == 3 { p.state = 1; p.end = p.base }
+    }
+    return i
+}
+
+// ---------------------------------------------------------------- reassembly
+// Keeps the first copy of each index; returns 0 ignored, 1 duplicate, 2 stored, 3 complete.
+type Stp_Pq_Assembly struct {
+    mask uint64
+    count uint64
+}
+func stp_pq_assembly_reset(a *Stp_Pq_Assembly, count uint64) void { a.mask = 0; a.count = count }
+func stp_pq_assembly_complete(a *Stp_Pq_Assembly) bool { return a.mask == (1.(uint64) << a.count) - 1 }
+func stp_pq_assembly_add(a *Stp_Pq_Assembly, index uint64, buf [*]uint8, body_len uint64, slice_len uint64, src [*]uint8) uint64 {
+    if index >= a.count { return 0 }
+    var bit = 1.(uint64) << index
+    if (a.mask & bit) != 0 { return 1 }
+    stp_copy(buf + index * slice_len, src, stp_pq_content(index, slice_len, body_len))
+    a.mask |= bit
+    if stp_pq_assembly_complete(a) { return 3 }
+    return 2
+}

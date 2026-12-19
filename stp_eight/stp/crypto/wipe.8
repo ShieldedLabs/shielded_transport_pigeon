@@ -1,0 +1,71 @@
+// Opaque leaf stores for explicit secret erasure. Algorithms remain scalar Eight.
+// This prevents removal of these stores, not compiler-created register/stack copies;
+// it is not a constant-time or complete memory-erasure audit. Word stores, then a byte tail.
+#if #config.target_arch == .x64 {
+ #if #config.target_os == .windows {
+  func stp_crypto_wipe(p [*]uint8, len uint64) void #asm(.x64) {
+   cmpq $8, %rdx
+   jb bytes
+  words:
+   movq $0, (%rcx)
+   addq $8, %rcx
+   subq $8, %rdx
+   cmpq $8, %rdx
+   jae words
+  bytes:
+   testq %rdx, %rdx
+   jz done
+  loop:
+   movb $0, (%rcx)
+   incq %rcx
+   decq %rdx
+   jnz loop
+  done:
+   ret
+  }
+ } else {
+  func stp_crypto_wipe(p [*]uint8, len uint64) void #asm(.x64) {
+   cmpq $8, %rsi
+   jb bytes
+  words:
+   movq $0, (%rdi)
+   addq $8, %rdi
+   subq $8, %rsi
+   cmpq $8, %rsi
+   jae words
+  bytes:
+   testq %rsi, %rsi
+   jz done
+  loop:
+   movb $0, (%rdi)
+   incq %rdi
+   decq %rsi
+   jnz loop
+  done:
+   ret
+  }
+ }
+} else {
+ func stp_crypto_wipe(p [*]uint8, len uint64) void #asm(.arm64) {
+  cmp x1, #8
+  b.lo bytes
+ words:
+  str xzr, [x0]
+  add x0, x0, #8
+  sub x1, x1, #8
+  cmp x1, #8
+  b.hs words
+ bytes:
+  cbz x1, done
+ loop:
+  strb wzr, [x0]
+  add x0, x0, #1
+  subs x1, x1, #1
+  b.ne loop
+ done:
+  ret
+ }
+}
+func stp_crypto_zero[T](p *T) void {
+ stp_crypto_wipe(p.([*]uint8),sizeof(T).(uint64))
+}

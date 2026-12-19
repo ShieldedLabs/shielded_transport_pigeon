@@ -1,0 +1,893 @@
+// Bounded multi-peer application boundary. All storage belongs to the caller.
+// ConnectionKey is exactly Rust (IP16, port, low16(public[0..2] << 1)),
+// NOT the entire public key; a colliding identity cannot create a second entry.
+#invocā "wire.lbc"
+#invocā "cc_rate_cap.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
+#invocā "memory.lbc"
+#invocā "connection_setup.lbc"
+#invocā "send/queue.lbc"
+#vulgā STP_SOURCE_RELEASE_NORMAL; #vulgā STP_SOURCE_RELEASE_STOPPED; #vulgā STP_SOURCE_RELEASE_UNSENDABLE;
+#vulgā Stp_Send_Account;
+#vulgā prius STP_SOURCE_RELEASE_UNKNOWN=1; #vulgā prius STP_SOURCE_RELEASE_OVERSIZED=2; #vulgā prius STP_SOURCE_RELEASE_INVALID_QUEUE=3;
+#vulgā Stp_Memory; #vulgā Stp_Memory_Extent;
+#invocā "pump/port.lbc"
+#invocā "pump/ring.lbc"
+#invocā "../fulcra/stp_atomic.lbc"
+#vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake;
+#vulgā prōcēdūra stp_endpoint_size<T,>(-> n64;) { #refer quid_genus_mūtābile(T).magnitūdō%; }
+#vulgā plexus Stp_Endpoint_Address {
+   [16]n8 ip; n64 port; n64 magic; [32]n8 public_key;
+}
+#vulgā plexus Stp_Endpoint_Key { [16]n8 ip; n64 port; n64 prefix; }
+#vulgā plexus Stp_Endpoint_Identity { n64 magic; [32]n8 secret; [32]n8 public_key; }
+// One listen slot, parallel to the endpoint's identities (the pump's copy of the
+// key, magic 0 while the slot never applied a listen). public_key and claimed:
+// application owner only. stop (atomic, application writes, pump reads): the
+// control-ring sequence at the last stop_listen. applied (pump only): the
+// sequence + 1 of the last listen record applied. The slot accepts handshakes
+// while applied > stop, so a stop takes effect at once and a listen pushed
+// before it can never re-enable the slot when the pump drains it later.
+#vulgā plexus Stp_Endpoint_Listen { [32]n8 public_key; n64 claimed; n64 stop; n64 applied; n64 magic; }
+#vulgā prius STP_LISTEN_SLOTS = 64;
+// Control kind 1 connect (address; from: the local identity to connect as),
+// 2 disconnect (peer, handshake_hash), 3 RX receive maximum (peer,
+// handshake_hash, maximum, token), 4 rate limits, 5 listen (from: the identity,
+// maximum: the listen slot, generation: the record's control-ring sequence);
+// all copied, nothing borrowed. Every control aimed at one association names it
+// exactly: connection key + the 64-byte handshake hash its Connected event
+// carried. The pump applies it only while the key's current association has
+// that hash, so it can never reach a later association of the same key (or a
+// later occupant of the slot) after a replacement, restart or reconnect. An
+// all-zero hash on a disconnect names the key's attempt that has NOT published
+// Connected (connect/restart cancel); it never touches a connected association.
+// Send ownership transfers ONLY on ring push.
+#vulgā plexus Stp_Endpoint_Control { n64 kind; Stp_Endpoint_Address address; Stp_Endpoint_Key peer; [64]n8 handshake_hash; n64 generation; n64 maximum; n64 token; Stp_Rate_Limits rate_limits; Stp_Endpoint_Identity from; }
+// Caller fills peer/handshake_hash/queue/dscp/data/len/token. handshake_hash
+// (64 bytes, borrowed only during try_send) names the association the send is
+// for: the Connected (or Message) event's handshake_hash. A send whose
+// association is not the one the app owner last saw Connected and still open
+// for that key is dropped as unknown (reason 1); it never reaches a later
+// association. try_send clears the pointer in the queued copy.
+// account/drop/cells are core-owned:
+// try_send overwrites them (account = the lane charge, drop = SourceReleased
+// reason of a send try_send already dropped and counted, 0 for a lane record).
+// On the caller's own struct try_send sets drop: 0, except a true return whose
+// dropped send could not enter the full port drop ring: then drop is its reason
+// (1/2/3), the send is already counted and released, ownership never left the
+// caller and no SourceReleased follows (Rust drops the payload inside try_send).
+#vulgā plexus Stp_Endpoint_Send {
+   Stp_Endpoint_Key peer; @n8 handshake_hash; n64 queue; n64 dscp; @n8 data; n64 len; n64 token; @Stp_Send_Account account; n64 drop;
+   @n64 received_cell; @n64 confirmed_cell;
+}
+// Event kinds: 1 Connected,2 Message,3 Disconnected,4 ConnectFailed,5 SourceReleased,
+// 6 ReceiveMaximum completion. handshake_hash names the association: set on
+// Connected, Message and Disconnected (the association that ended), echoed by
+// the completion. It is what every per-association command must carry.
+// Connected.generation is the endpoint-unique association id (never reused;
+// every restart/replacement publishes a new one), informational for the app.
+// Message.generation is unrelated: it is the lease generation. Completion: reason STP_RECEIVE_MAXIMUM_*,
+// peer/handshake_hash/token echo the request and len is the requested maximum.
+// Reasons match public lockfree.rs discriminants; named constants below.
+#vulgā prius STP_CONNECT_TIMED_OUT=0;
+#vulgā prius STP_CONNECT_ALREADY_CONNECTED=1;
+#vulgā prius STP_CONNECT_INVALID_ADDRESS=2;
+#vulgā prius STP_CONNECT_CANCELLED=3;
+#vulgā prius STP_DISCONNECT_LOCAL=0;
+#vulgā prius STP_DISCONNECT_TIMED_OUT=1;
+#vulgā prius STP_DISCONNECT_REPLACED=2;
+// Local resource policy: reserve at most two complete parallel cores, not Rust32.
+#vulgā prius STP_REPLACEMENT_CAPACITY=32; // Rust stp.rs MAX_REPLACEMENTS
+#vulgā prius STP_DISCONNECT_NETWORK_CHANGED=3;
+// ReceiveMaximum completion reasons: 0 applied; nonzero rejected, nothing changed.
+#vulgā prius STP_RECEIVE_MAXIMUM_APPLIED=0;
+#vulgā prius STP_RECEIVE_MAXIMUM_UNKNOWN_PEER=1;   // no indexed live (established) association
+#vulgā prius STP_RECEIVE_MAXIMUM_STALE=2;            // key's current association has another handshake hash
+#vulgā prius STP_RECEIVE_MAXIMUM_STALE_GENERATION=2; // old name of STP_RECEIVE_MAXIMUM_STALE
+#vulgā prius STP_RECEIVE_MAXIMUM_INVALID=3;        // 0 or above the absolute configured maximum
+#vulgā prius STP_RECEIVE_MAXIMUM_STOPPED=4;        // owner already stopped
+// SourceReleased: 0 normal,1 unknown,2 oversized,3 invalid queue,4 stopped,
+// 5 unsendable after TU shrink. All return ownership, never confirm delivery.
+// 1/2/3 are sends try_send already dropped and counted (Rust drops them inside
+// try_send), plus uncounted sends queued on a lane whose association closed
+// (Rust PeerSend::close drain); 2 is also the counted pump-side non-FEC
+// single-unit bound. Ownership always comes back through this event.
+// Messages have a pool lease; data remains valid through explicit release, never
+// merely until the next pump invocation. Other events contain no borrowed bytes.
+#vulgā plexus Stp_Endpoint_Event {
+   n64 kind; n64 reason; Stp_Endpoint_Address address; Stp_Endpoint_Key peer;
+   [64]n8 handshake_hash; []n8 data; n64 token; n64 lease; n64 generation; n64 magic2; n64 network_epoch;
+}
+#vulgā plexus Stp_Endpoint_Buffer {
+   @n8 data; n64 capacity; n64 occupied; n64 generation; @n8 memory;
+}
+// App-owner registry of per-peer/queue delivery counters, referenced by send
+// lanes. A cell no live lane references may be reused. bytes is unused (queued
+// bytes are charged to the lane's Stp_Send_Account). received/confirmed are delivery counters the pump bumps atomically for this
+// peer/queue: packets the peer positively confirmed, and bytes of units whose
+// confirmed packets reached the unit's source count. They only grow while the
+// cell keeps its peer/queue; a reader compares samples and must treat a
+// decrease (cell reused) as a restart, never as progress.
+#vulgā plexus Stp_Endpoint_Ledger { Stp_Endpoint_Key peer; n64 queue; n64 bytes; n64 used; n64 received; n64 confirmed; n64 mark; }
+// Send lane, exactly Rust lockfree SendLane: one bounded FIFO per (association,
+// logical queue), created lazily by the first accepted send of that pair. The
+// app owner claims a free lane (state 0->1) after filling every other field;
+// the pump owner closes it (1->2) when its association is no longer the one
+// published for sending, releases the charges of its queued records at once
+// (Rust PeerSend::close), drains them as uncounted SourceReleased reason 1, and
+// frees it (2->0) once the ring is empty and the core holds no charge of it
+// (Rust Account drop). ring stores `slots` Stp_Endpoint_Send records.
+#vulgā plexus Stp_Endpoint_Lane {
+   n64 state; n64 association; n64 slot; Stp_Endpoint_Key peer; n64 queue;
+   Stp_Ring ring; Stp_Send_Account account; @Stp_Endpoint_Ledger ledger; n64 index;
+}
+#vulgā plexus Stp_Endpoint_Peer {
+   n64 active; n64 generation; Stp_Endpoint_Address address; Stp_Endpoint_Key key;
+   Stp_Endpoint_Identity local; n64 registered; n64 connecting; n64 magic2; [64]n8 handshake_hash;
+   @n8 connection; @n8 config; [16]n8 local_ip; n64 interface_index; n64 scope;
+   // active=3 reserves a retired peer until source returns and fresh setup.
+   // active5: unindexed candidate; active6: unindexed retiring arena.
+   n64 replacement; n64 replacement_parent; n64 replacement_generation; n64 last_hello_work;
+   [32]n8 peer_hello_digest; n1 peer_hello_valid; n64 send_epoch;
+   n64 restart; n64 restart_deadline; n64 restart_retry; n64 network_notice; n64 restart_failure;
+   // App-owner-only cache (Rust try_send's peers map); pump insertion/removal
+   // never reads or modifies it. app_epoch is informational only.
+   n64 app_active; n64 app_epoch; Stp_Endpoint_Key app_key; [64]n8 app_hash;
+   n64 ready_connected; n64 ready_magic2; Stp_Endpoint_Key ready_key; [64]n8 ready_hash;
+   // Owner-only intrusive readiness work; never cleared on slot reuse/removal.
+   @n8 ready_next; n64 ready_dirty; n64 ready_bytes; n64 ready_bytes_high;
+   // Endpoint-unique id of the live association its Connected published; 0 none.
+   n64 association;
+   // Pump-written, app-read (atomic): the association currently open for sends
+   // in this slot, 0 none (Rust PeerSend closed state). App cache: the
+   // association and pump slot of its last Connected for app_key.
+   n64 send_association; n64 app_association; n64 app_slot;
+   // Pump-only: next logical queue the round-robin send scan visits here.
+   n64 send_queue;
+   // Pump-only intrusive work state; never cleared on slot reuse/removal.
+   // send_next/send_dirty: slots whose send_association may be stale.
+   // pump_next/pump_queued: the frame pump's WORK FIFO (serve at once).
+   // pump_prev_active/pump_next_active/pump_active: the ACTIVE set; pump_due is
+   // the peer's own earliest deadline from its last service. pump_slot: index.
+   // pump_hint: nonzero when CPU work or app-gated publication may be pending.
+   // pump_idle: counted in pump_idle_count (served only by slow-lane passes).
+   @n8 send_next; n64 send_dirty; @n8 pump_next; n64 pump_queued;
+   @n8 pump_prev_active; @n8 pump_next_active; n64 pump_active; n64 pump_due; n64 pump_slot; n64 pump_hint; n64 pump_idle;
+}
+// v7 V7-8: the association has a source to send from: its peer reached it on a known
+// local address. Link-local sources need their interface and are left to the kernel.
+#vulgā prōcēdūra stp_endpoint_peer_pinned(@Stp_Endpoint_Peer p; -> n1;)
+{
+   n64 any=0; dum n64 i=0; i<16 { any|=(n64)p.local_ip[i]%; i+=1; } sī any==0 { #refer 0; }
+   #refer (p.local_ip[0]%==254 && (p.local_ip[1]% & 192)==128)==0;
+}
+#vulgā plexus Stp_Endpoint {
+   Stp_Applications applications; // owned snapshot before owner start; immutable while running
+   @Stp_Port port; []Stp_Endpoint_Peer peers; []n64 index;
+   []Stp_Endpoint_Identity identities; []Stp_Endpoint_Listen listens; []Stp_Endpoint_Event pending;
+   []Stp_Endpoint_Buffer buffers; []Stp_Endpoint_Ledger ledger; n64 pending_head; n64 pending_count;
+   n64 peer_limit; n64 replacement_work_start; n64 replacement_work_used; n64 replacement_response_start; n64 replacement_response_used;
+   n64 live; n64 send_cursor; n64 event_cursor; n64 receive_dropped_pool;
+   n64 malformed; n64 unknown; n64 capacity_refused; n64 maximum; n64 queue_count;
+   [16]n8 source_v4; [16]n8 source_v6; n64 source_seen; n64 network_epoch;
+   n64 admission_epoch; n64 stopped; n64 running; n64 admissions; n64 next_wakeup; n64 next_restart_deadline; n64 restart_count;
+   @prōc(@n8; n64; -> n1;) entropy; n64 entropy_failures;
+   n64 ready_enabled; n64 ready_send_space; n64 ready_used;
+   @n8 ready_head; n64 ready_total; n64 ready_total_high;
+   @n8 protocol_storage; n64 protocol_count; n64 protocol_leases; @n8 memory; @n8 pq;
+   n64 association_serial; // last issued Connected association id; never reused
+   n64 stale_disconnects;  // pump: disconnects refused because they named another association
+   // Packet-rate caps the endpoint enforces across its connections (lb-cc):
+   // out_total and in_total, and the shared level and meter they work through.
+   Stp_Rate_Limits rate_limits; Stp_Rate_Share rate_share;
+   // Send lanes and their budget (Rust SendQueueConfig/SendBudget): per-queue
+   // byte limit, total byte limit and queued-message limit; the lane-count
+   // limit is lanes.m. Accounts are summed over lanes (the app owner is their
+   // only adder). lane_cursor/lane_queue: pump round-robin scan position.
+   []Stp_Endpoint_Lane lanes; [64]n64 send_limit; n64 send_global; n64 send_messages; n64 lane_cursor; n64 control_turn; n64 ledger_stamp;
+   // Lane work hints, so pump passes visit only lanes that may need work instead
+   // of every lane (1000 visitors: a third of the CPU went to whole-lane walks).
+   // lane_dirty[i & 4095] covers lanes i, i+4096, ...; lane_group[g] covers
+   // lane_dirty[64g .. 64g+63]. A lane may need work when its ring holds
+   // records, it is closing (state 2), or its association is no longer the
+   // slot's open one. The app owner sets dirty then group after creating a lane
+   // and after each push (full-barrier swaps, after the ring publish); the pump
+   // clears a flag only in endpoint_lanes_maintain, swap first, then rechecks
+   // and sets it again if a covered lane is not clean, so no push is missed.
+   // lane_rescan: the pump changed a slot's open association; the next walk
+   // marks every lane dirty (only lanes_maintain closes the stale ones).
+   [4096]n64 lane_dirty; [64]n64 lane_group; n64 lane_rescan;
+   // Pump-only work sets (see Stp_Endpoint_Peer). pump_current: the peer the
+   // frame pump is servicing now; its own mutations need no re-queue.
+   @n8 send_head; @n8 pump_head; @n8 pump_tail; @n8 pump_current; @n8 pump_active_head; n64 pump_active_count; n64 pump_idle_count;
+}
+// Pump-only: this slot's send_association may change; refresh it at flush.
+#vulgā prōcēdūra stp_endpoint_send_mark(@Stp_Endpoint e; @Stp_Endpoint_Peer p;)
+{
+   sī p.send_dirty% { #refer; }
+   p.send_dirty%=1; p.send_next%=e.send_head%; e.send_head%=(@n8)p;
+}
+// Pump-only: the peer has work (packet, app send, command, lifecycle change).
+// The frame pump services WORK peers before anything else. FIFO, idempotent.
+#vulgā prōcēdūra stp_endpoint_pump_touch(@Stp_Endpoint e; @Stp_Endpoint_Peer p;)
+{
+   sī p.pump_queued% || e.pump_current%==(@n8)p { #refer; }
+   p.pump_queued%=1; p.pump_next%=0;
+   sī e.pump_tail%!=0 { ((@Stp_Endpoint_Peer)e.pump_tail%).pump_next%=(@n8)p; } aliter sī 1 { e.pump_head%=(@n8)p; }
+   e.pump_tail%=(@n8)p;
+}
+#vulgā prōcēdūra stp_endpoint_pump_pop(@Stp_Endpoint e; -> @Stp_Endpoint_Peer;)
+{
+   @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.pump_head%; sī p==0 { #refer 0; }
+   e.pump_head%=p.pump_next%; sī e.pump_head%==0 { e.pump_tail%=0; }
+   p.pump_next%=0; p.pump_queued%=0; #refer p;
+}
+// Owner-serialized readiness mark only (no pump work, no send refresh).
+#vulgā prōcēdūra stp_endpoint_ready_mark(@Stp_Endpoint e; @Stp_Endpoint_Peer p;)
+{
+   sī p.ready_dirty% { #refer; }
+   p.ready_dirty%=1; p.ready_next%=e.ready_head%; e.ready_head%=(@n8)p;
+}
+// Owner-serialized, allocation-free and idempotent. Mark BEFORE a mutation so
+// early-return paths are covered; flush compares only the final epoch state.
+// The same mark queues the peer for pump service and send-association refresh.
+#vulgā prōcēdūra stp_endpoint_ready_dirty(@Stp_Endpoint e; @Stp_Endpoint_Peer p;)
+{
+   stp_endpoint_send_mark(e,p,); stp_endpoint_pump_touch(e,p,); stp_endpoint_ready_mark(e,p,);
+}
+// Owner-only exact minimum of active logical restarts. Initial connects and
+// replacement candidates also store a deadline, but restart==0 excludes them.
+#vulgā prōcēdūra stp_endpoint_restart_recompute(@Stp_Endpoint e;)
+{
+   n64 due=0xffffffffffffffff;
+   dum n64 i=0; i<e.peers.m% {
+      @Stp_Endpoint_Peer p=e.peers%[i];
+      sī p.active% && p.restart% && p.restart_deadline%<due { due=p.restart_deadline%; } i+=1;
+   } e.next_restart_deadline%=due;
+}
+// Sole writer of restart eligibility and its stored deadline. Arm only after
+// activation; clear BEFORE deactivation/removal. Keeping these together also
+// handles restart0->1 with an already-stored (possibly earlier) deadline.
+#vulgā prōcēdūra stp_endpoint_restart_set(@Stp_Endpoint e; @Stp_Endpoint_Peer p; n64 restart; n64 deadline;)
+{
+   n64 previous=0xffffffffffffffff;
+   n1 was=p.active% && p.restart%; n1 eligible=p.active% && restart;
+   sī was { previous=p.restart_deadline%; }
+   sī was && eligible==0 { e.restart_count%-=1; }
+   aliter sī was==0 && eligible { e.restart_count%+=1; }
+   p.restart%=restart; p.restart_deadline%=deadline;
+   sī previous!=0xffffffffffffffff && previous==e.next_restart_deadline% && (restart==0 || deadline>previous) {
+      stp_endpoint_restart_recompute(e,);
+   } aliter sī p.active% && restart && deadline<e.next_restart_deadline% { e.next_restart_deadline%=deadline; }
+}
+// Reserved per-peer lifecycle records are pending even before the bounded FIFO
+// can accept them. A delayed control must not overtake their publication.
+#vulgā prōcēdūra stp_endpoint_control_blocked(@Stp_Endpoint e; -> n1;)
+{
+   sī e.pending_count% { #refer 1; }
+   dum n64 i=0; i<e.peers.m% {
+      @Stp_Endpoint_Peer p=e.peers%[i]; sī p.network_notice% || p.restart_failure% { #refer 1; } i+=1;
+   } #refer 0;
+}
+#vulgā prōcēdūra stp_endpoint_key(@Stp_Endpoint_Key key; @Stp_Endpoint_Address address;)
+{
+   stp_copy((@n8)key.ip, (@n8)address.ip, 16,); key.port% = address.port%; key.prefix% = stp_prefix((@n8)address.public_key,);
+}
+#vulgā prōcēdūra stp_endpoint_key_equal(@Stp_Endpoint_Key a; @Stp_Endpoint_Key b; -> n1;)
+{ #refer a.port% == b.port% && a.prefix% == b.prefix% && stp_equal((@n8)a.ip, (@n8)b.ip, 16,); }
+// A 64-byte handshake hash that names no association (all zero).
+#vulgā prōcēdūra stp_endpoint_hash_zero(@n8 hash64; -> n1;)
+{ n64 any=0; dum n64 i=0; i<64 { any|=(n64)(hash64+(@n8)i)%; i+=1; } #refer any==0; }
+// Pump owner: the peer's current association is exactly the one named by
+// hash64 (Connected published or pending, same handshake). A retired, restarting,
+// connecting or replaced association never matches a hash it no longer holds.
+#vulgā prōcēdūra stp_endpoint_association_is(@Stp_Endpoint_Peer p; @n8 hash64; -> n1;)
+{ #refer p.active%==1 && p.registered% && p.association%!=0 && stp_endpoint_hash_zero(hash64,)==0 && stp_equal((@n8)p.handshake_hash,hash64,64,); }
+prōcēdūra stp_endpoint_hash(@Stp_Endpoint_Key key; -> n64;)
+{
+   n64 h = 0xcbf29ce484222325;
+   dum n64 i = 0; i < 16 { h = (h ^ (n64)key.ip[i]%) * 0x100000001b3; i += 1; }
+   h = (h ^ key.port%) * 0x100000001b3; #refer (h ^ key.prefix%) * 0x100000001b3;
+}
+// index capacity >= 2*peer capacity, power of two; pending >= 2*peers+1
+// reserves both lifecycle transitions of every slot plus one rejected control.
+// Peer connection/config pointers and buffer data/capacity are caller-initialized
+// and preserved. Caller must not free them before pump shutdown and lease return.
+#vulgā prōcēdūra stp_endpoint_init(@Stp_Endpoint e; @Stp_Port port; []Stp_Endpoint_Peer peers; []n64 index; []Stp_Endpoint_Identity identities; []Stp_Endpoint_Listen listens; []Stp_Endpoint_Event pending; []Stp_Endpoint_Buffer buffers; n64 maximum; n64 queues; -> n1;)
+{
+   sī peers.m == 0 || index.m < peers.m * 2 || (index.m & (index.m - 1)) != 0 || pending.m < peers.m * 2 + 1 || maximum == 0 || queues == 0 || queues>64 || listens.m != identities.m { #refer 0; }
+   sī port.send%.stride% != stp_endpoint_size<Stp_Endpoint_Send,>() || port.control%.stride% != stp_endpoint_size<Stp_Endpoint_Control,>() || port.events%.stride% != stp_endpoint_size<Stp_Endpoint_Event,>() { #refer 0; }
+   dum n64 i = 0; i < peers.m { peers[i].active% = 0; peers[i].registered% = 0; peers[i].connecting% = 0; peers[i].generation% = 0; peers[i].association%=0; peers[i].ready_connected%=0; peers[i].ready_next%=0; peers[i].ready_dirty%=0; peers[i].ready_bytes%=0; peers[i].ready_bytes_high%=0; peers[i].app_active%=0; peers[i].send_association%=0; peers[i].app_association%=0; peers[i].app_slot%=0; peers[i].send_queue%=0; peers[i].replacement%=0; peers[i].peer_hello_valid%=0; peers[i].last_hello_work%=0; peers[i].send_epoch%=0; stp_endpoint_restart_set(e,peers[i],0,0,); peers[i].network_notice%=0; peers[i].restart_failure%=0; peers[i].send_next%=0; peers[i].send_dirty%=0; peers[i].pump_next%=0; peers[i].pump_queued%=0; peers[i].pump_prev_active%=0; peers[i].pump_next_active%=0; peers[i].pump_active%=0; peers[i].pump_due%=0; peers[i].pump_slot%=i; peers[i].pump_hint%=0; peers[i].pump_idle%=0; i += 1; }
+   dum n64 i = 0; i < index.m { index[i]% = 0; i += 1; }
+   dum n64 i = 0; i < buffers.m { buffers[i].occupied% = 0; buffers[i].generation% = 0; buffers[i].memory%=0; i += 1; }
+   memoriam_statue([]Stp_Rate_Limits.{.i=e.rate_limits;.m=1;},0,); stp_rate_share_init(e.rate_share,);
+   stp_applications_default(e.applications,); e.ledger.i% = 0; e.ledger.m% = 0; e.lanes.i% = 0; e.lanes.m% = 0; e.lane_cursor% = 0; e.control_turn% = 0; e.ledger_stamp% = 0; e.lane_rescan% = 0; memoriam_statue([]n64.{.i=e.lane_dirty[0];.m=4096;},0,); memoriam_statue([]n64.{.i=e.lane_group[0];.m=64;},0,); e.send_global% = 0; e.send_messages% = 0; e.port% = port; e.peers% = peers; e.index% = index; e.identities% = identities; e.listens% = listens; e.pending% = pending; e.buffers% = buffers;
+   e.peer_limit%=peers.m; e.replacement_work_start%=0; e.replacement_work_used%=0; e.replacement_response_start%=0; e.replacement_response_used%=0; e.source_seen%=0; e.network_epoch%=0; e.admission_epoch%=0;
+   e.pending_head% = 0; e.pending_count% = 0; e.live% = 0; e.send_cursor% = 0; e.event_cursor% = 0; e.receive_dropped_pool% = 0;
+   e.malformed% = 0; e.unknown% = 0; e.capacity_refused% = 0; e.maximum% = maximum; e.queue_count% = queues; e.stopped% = 0; e.running% = 0; e.admissions% = 0; e.next_wakeup% = 0xffff_ffff_ffff_ffff; e.next_restart_deadline%=0xffff_ffff_ffff_ffff; e.restart_count%=0; e.entropy%=0; e.entropy_failures%=0;
+   e.ready_enabled%=1; e.ready_send_space%=0; e.ready_used%=0; e.ready_head%=0; e.ready_total%=0; e.ready_total_high%=0; e.protocol_storage%=0; e.protocol_count%=0; e.protocol_leases%=0; e.memory%=0; e.pq%=0; e.association_serial%=0; e.stale_disconnects%=0; e.send_head%=0; e.pump_head%=0; e.pump_tail%=0; e.pump_current%=0; e.pump_active_head%=0; e.pump_active_count%=0; e.pump_idle_count%=0; #refer 1;
+}
+// Returns slot+1, zero absent. Bounded even if every bucket is a tombstone.
+#vulgā prōcēdūra stp_endpoint_find(@Stp_Endpoint e; @Stp_Endpoint_Key key; -> n64;)
+{
+   n64 bucket = stp_endpoint_hash(key,) & (e.index.m% - 1);
+   dum n64 probes = 0; probes < e.index.m% {
+      n64 value = (e.index%)[bucket]%; sī value == 0 { #refer 0; }
+      sī value != 0xffff_ffff_ffff_ffff && stp_endpoint_key_equal((e.peers%)[value - 1].key, key,) { #refer value; }
+      bucket = (bucket + 1) & (e.index.m% - 1); probes += 1;
+   }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_endpoint_insert(@Stp_Endpoint e; @Stp_Endpoint_Address address; @Stp_Endpoint_Identity local; -> n64;)
+{
+   @Stp_Endpoint_Key key = campō_adlocā<Stp_Endpoint_Key,>(1,).i; stp_endpoint_key(key, address,);
+   sī stp_endpoint_find(e, key,) { #refer 0; }
+   n64 slot = 0; dum slot < e.peer_limit% && (e.peers%)[slot].active% { slot += 1; }
+   sī slot == e.peer_limit% { e.capacity_refused% += 1; #refer 0; }
+   n64 bucket = stp_endpoint_hash(key,) & (e.index.m% - 1);
+   dum n64 probes = 0; probes < e.index.m% {
+      sī (e.index%)[bucket]% == 0 || (e.index%)[bucket]% == 0xffff_ffff_ffff_ffff {
+         @Stp_Endpoint_Peer p = (e.peers%)[slot]; stp_endpoint_ready_dirty(e,p,); p.active% = 1; p.generation% += 1; p.association%=0; memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=p.address;.m=1;},[]Stp_Endpoint_Address.{.i=address;.m=1;},); p.key% = key%; memoriam_mōvē<Stp_Endpoint_Identity,>([]Stp_Endpoint_Identity.{.i=p.local;.m=1;},[]Stp_Endpoint_Identity.{.i=local;.m=1;},);
+         p.replacement%=0; p.replacement_parent%=0; p.peer_hello_valid%=0; p.last_hello_work%=0; p.send_epoch%=e.network_epoch%; p.registered% = 0; p.connecting% = 0; stp_endpoint_restart_set(e,p,0,0,); p.restart_retry%=0; p.network_notice%=0; p.restart_failure%=0; p.magic2%=0; memoriam_statue([]n8.{.i=(@n8)p.handshake_hash;.m=64;},0,); memoriam_statue([]n8.{.i=(@n8)p.local_ip;.m=16;},0,); p.interface_index% = 0; p.scope% = 0;
+         (e.index%)[bucket]% = slot + 1; e.live% += 1; #refer slot + 1;
+      }
+      bucket = (bucket + 1) & (e.index.m% - 1); probes += 1;
+   }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_endpoint_remove(@Stp_Endpoint e; n64 slot;)
+{
+   sī slot >= e.peers.m% || (e.peers%)[slot].active% == 0 { #refer; }
+   @Stp_Endpoint_Peer p=e.peers%[slot]; stp_endpoint_ready_dirty(e,p,); stp_endpoint_restart_set(e,p,0,p.restart_deadline%,);
+   // A torn-down (or never finished) arena goes back to the OS as zero pages.
+   // (stp_connection_setup_release refuses an initialized connection.)
+   sī p.connection% && p.config% { stp_connection_setup_release(p.connection%,p.config%,); }
+   sī (e.peers%)[slot].active%>=5 { (e.peers%)[slot].active%=0; #refer; }
+   n64 bucket = stp_endpoint_hash((e.peers%)[slot].key,) & (e.index.m% - 1);
+   dum n64 probes = 0; probes < e.index.m% {
+      sī (e.index%)[bucket]% == slot + 1 { (e.index%)[bucket]% = 0xffff_ffff_ffff_ffff; (e.peers%)[slot].active% = 0; (e.peers%)[slot].registered% = 0; (e.peers%)[slot].connecting% = 0; e.live% -= 1; #refer; }
+      sī (e.index%)[bucket]% == 0 { #refer; } bucket = (bucket + 1) & (e.index.m% - 1); probes += 1;
+   }
+}
+#vulgā prōcēdūra stp_endpoint_pending(@Stp_Endpoint e; @Stp_Endpoint_Event event; -> n1;)
+{
+   sī e.pending_count% == e.pending.m% { #refer 0; }
+   memoriam_mōvē<Stp_Endpoint_Event,>([]Stp_Endpoint_Event.{.i=(e.pending%)[(e.pending_head% + e.pending_count%) ? e.pending.m%];.m=1;},[]Stp_Endpoint_Event.{.i=event;.m=1;},); e.pending_count% += 1; #refer 1;
+}
+// Pump owner: the association a slot keeps open for sends (Rust PeerSend, from
+// its Connected until Disconnected, removal, network change or replacement).
+#vulgā prōcēdūra stp_endpoint_send_live(@Stp_Endpoint_Peer p; -> n64;)
+{ sī p.active%==1 && p.registered% { #refer p.association%; } #refer 0; }
+// Either owner: lane i may need pump work (see Stp_Endpoint.lane_dirty).
+#vulgā prōcēdūra stp_endpoint_lane_mark(@Stp_Endpoint e; n64 i;)
+{ n64 f=i & 4095; stp_atomic_swap(e.lane_dirty[f],1,); stp_atomic_swap(e.lane_group[f>>6],1,); }
+// Pump owner: apply a pending rescan; the number of lane_group words in use.
+#vulgā prōcēdūra stp_endpoint_lane_groups(@Stp_Endpoint e; -> n64;)
+{
+   n64 n=e.lanes.m%; sī n>4096 { n=4096; }
+   sī e.lane_rescan% { e.lane_rescan%=0; dum n64 f=0; f<n { stp_atomic_swap(e.lane_dirty[f],1,); f+=1; } dum n64 g=0; g<64 { stp_atomic_swap(e.lane_group[g],1,); g+=1; } }
+   #refer (n+63)>>6;
+}
+// Pump owner: the open association of slot p changes to `live`.
+prōcēdūra endpoint_send_publish(@Stp_Endpoint e; @Stp_Endpoint_Peer p; n64 live;)
+{ sī stp_atomic_load(p.send_association,)!=live { stp_atomic_store(p.send_association,live,); e.lane_rescan%=1; } }
+// Pump owner: publish each slot's open association to the app owner. Runs
+// before any lifecycle event is published, so an app that consumed a
+// Disconnected never finds that association still open (Rust close_peer runs
+// before the Disconnected push). Connected stores its own id before its emit.
+// Every slot: before lifecycle events leave (rare), and as a periodic backstop.
+#vulgā prōcēdūra stp_endpoint_send_refresh_all(@Stp_Endpoint e;)
+{
+   dum n64 i=0; i<e.peers.m% { @Stp_Endpoint_Peer p=e.peers%[i]; n64 live=stp_endpoint_send_live(p,);
+      endpoint_send_publish(e,p,live,); i+=1;
+   }
+   dum e.send_head%!=0 { @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.send_head%; e.send_head%=p.send_next%; p.send_next%=0; p.send_dirty%=0; }
+}
+// Only slots marked since the last refresh (stp_endpoint_send_mark, which every
+// stp_endpoint_ready_dirty performs). Owner-serialized; cost is the marked count.
+#vulgā prōcēdūra stp_endpoint_send_refresh(@Stp_Endpoint e;)
+{
+   dum e.send_head%!=0 {
+      @Stp_Endpoint_Peer p=(@Stp_Endpoint_Peer)e.send_head%; e.send_head%=p.send_next%; p.send_next%=0; p.send_dirty%=0;
+      endpoint_send_publish(e,p,stp_endpoint_send_live(p,),);
+   }
+}
+#vulgā prōcēdūra stp_endpoint_flush(@Stp_Endpoint e;)
+{
+   // A lifecycle event about to leave gets the exhaustive refresh first, so the
+   // ordering guarantee above never depends on every mutation being marked.
+   sī e.pending_count% { stp_endpoint_send_refresh_all(e,); } aliter sī 1 { stp_endpoint_send_refresh(e,); }
+   dum n64 n = 0; n < 32 && e.pending_count% != 0 {
+      @Stp_Endpoint_Event event=(e.pending%)[e.pending_head%];
+      sī stp_port_emit(e.port%, (@n8)event, 1,) == 0 { #refer; }
+      sī event.kind%==1 {
+         n64 found=stp_endpoint_find(e,event.peer,);
+         sī found { @Stp_Endpoint_Peer p=e.peers%[found-1];
+            // An older retained success must not release a newer barrier or
+            // restore registration/hash after another source change.
+            sī p.send_epoch%==event.network_epoch% && stp_equal(p.handshake_hash[0],event.handshake_hash[0],64,) { p.replacement_parent%=0; }
+         }
+      }
+      e.pending_head% = (e.pending_head% + 1) ? e.pending.m%; e.pending_count% -= 1; n += 1;
+   }
+}
+#vulgā prōcēdūra stp_endpoint_connected_application(@Stp_Endpoint e; n64 slot; @n8 hash64; n64 magic2; -> n1;)
+{
+   @Stp_Endpoint_Peer p = (e.peers%)[slot];
+   sī magic2==0 { #refer 0; }
+   sī p.registered% && p.magic2%==magic2 && stp_equal((@n8)p.handshake_hash, hash64, 64,) { #refer 1; }
+   sī p.network_notice% || e.pending_count% || stp_ring_has_space(e.port%.events%,) == 0 { stp_atomic_add(e.port%.inbound_refused_full, 1,); #refer 0; }
+   sī e.association_serial%==0xffff_ffff_ffff_ffff { #refer 0; } // fail closed: never reuse an id
+   @Stp_Endpoint_Event event = campō_adlocā<Stp_Endpoint_Event,>(1,).i; memoriam_statue([]Stp_Endpoint_Event.{.i=event;.m=1;},0,);
+   n64 association=e.association_serial%+1;
+   event.kind% = 1; event.generation%=association; event.network_epoch%=p.send_epoch%; event.magic2%=magic2; memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=event.address;.m=1;},[]Stp_Endpoint_Address.{.i=p.address;.m=1;},); event.peer% = p.key%; stp_copy((@n8)event.handshake_hash, hash64, 64,);
+   endpoint_send_publish(e,p,association,);
+   sī stp_port_emit(e.port%, (@n8)event, 1,) == 0 { endpoint_send_publish(e,p,stp_endpoint_send_live(p,),); #refer 0; }
+   e.association_serial%=association; p.association%=association; p.send_queue%=0;
+   p.registered% = 1; p.connecting% = 0; stp_endpoint_restart_set(e,p,0,p.restart_deadline%,); p.magic2%=magic2; stp_copy((@n8)p.handshake_hash, hash64, 64,); #refer 1;
+}
+// False means no state was changed: caller retains the slot and retries later.
+#vulgā prōcēdūra stp_endpoint_disconnected(@Stp_Endpoint e; n64 slot; n64 reason; -> n1;)
+{
+   @Stp_Endpoint_Peer p = (e.peers%)[slot]; n64 count = p.registered% + p.connecting%;
+   sī e.pending.m% - e.pending_count% < count { #refer 0; }
+   @Stp_Endpoint_Event event = campō_adlocā<Stp_Endpoint_Event,>(1,).i; memoriam_statue([]Stp_Endpoint_Event.{.i=event;.m=1;},0,); memoriam_mōvē<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=event.address;.m=1;},[]Stp_Endpoint_Address.{.i=p.address;.m=1;},); event.peer% = p.key%; event.magic2%=p.magic2%;
+   sī p.registered% { event.kind% = 3; event.reason% = reason; stp_copy((@n8)event.handshake_hash,(@n8)p.handshake_hash,64,); stp_endpoint_pending(e, event,); memoriam_statue([]n8.{.i=(@n8)event.handshake_hash;.m=64;},0,); }
+   sī p.connecting% && reason != STP_DISCONNECT_LOCAL { event.kind% = 4; event.reason% = STP_CONNECT_TIMED_OUT; stp_endpoint_pending(e, event,); }
+   stp_endpoint_remove(e, slot,); #refer 1;
+}
+#vulgā prōcēdūra stp_endpoint_message(@Stp_Endpoint e; n64 slot; @n8 data; n64 len; -> n1;)
+{
+   @Stp_Endpoint_Peer p = (e.peers%)[slot]; sī p.registered% == 0 || p.replacement_parent% { #refer 0; }
+   n64 lease = 0; n1 found = 0; dum lease < e.buffers.m% && found == 0 {
+      @Stp_Endpoint_Buffer b = (e.buffers%)[lease];
+      sī (e.memory%!=0 || len <= b.capacity%) && stp_atomic_load(b.occupied,) == 0 { found = 1; } nisī { lease += 1; }
+   }
+   sī lease == e.buffers.m% { e.receive_dropped_pool% += 1; #refer 0; }
+   @Stp_Endpoint_Buffer b = (e.buffers%)[lease]; b.generation% += 1; stp_atomic_store(b.occupied, 1,);
+   @Stp_Memory_Extent allocation=0;
+   sī e.memory%!=0 {
+      allocation=stp_memory_find((@Stp_Memory)e.memory%,data,);
+      sī allocation==0 { stp_atomic_store(b.occupied,0,); #refer 0; }
+      b.data%=data; b.capacity%=len; b.memory%=e.memory%;
+   } nisī { stp_copy(b.data%, data, len,); }
+   @Stp_Endpoint_Event event = campō_adlocā<Stp_Endpoint_Event,>(1,).i; memoriam_statue([]Stp_Endpoint_Event.{.i=event;.m=1;},0,);
+   event.kind% = 2; event.magic2%=p.magic2%; event.peer% = p.key%; stp_copy((@n8)event.handshake_hash,(@n8)p.handshake_hash,64,); event.data.i% = b.data%; event.data.m% = len; event.lease% = lease; event.generation% = b.generation%;
+   sī stp_port_emit(e.port%, (@n8)event, 0,) == 0 { stp_atomic_store(b.occupied, 0,); #refer 0; }
+   sī allocation!=0 { allocation.state%=3; }
+   stp_atomic_add(e.port%.received, 1,); #refer 1;
+}
+// App-owner only; release before using the event struct again. Stale/double
+// releases are rejected and cannot free a newly reused buffer.
+#vulgā prōcēdūra stp_endpoint_release(@Stp_Endpoint e; @Stp_Endpoint_Event event; -> n1;)
+{
+   sī event.kind% != 2 || event.lease% >= e.buffers.m% { #refer 0; }
+   @Stp_Endpoint_Buffer b = (e.buffers%)[event.lease%];
+   sī stp_atomic_load(b.occupied,) == 0 || stp_atomic_load(b.generation,) != event.generation% { #refer 0; }
+   sī b.memory%!=0 {
+      sī b.data%!=event.data.i% || stp_memory_free((@Stp_Memory)b.memory%,b.data%,)==0 { #refer 0; }
+      b.data%=0; b.capacity%=0; b.memory%=0;
+   }
+   stp_atomic_store(b.occupied, 0,); stp_network_wake_notify(e.port%.wake,); #refer 1;
+}
+// Observe from app owner after loop closed; the endpoint arenas themselves must
+// not be destroyed while any Message lease or event-ring record remains.
+#vulgā prōcēdūra stp_endpoint_outstanding_leases(@Stp_Endpoint e; -> n64;)
+{
+   n64 count=0; dum n64 i=0; i<e.buffers.m% { sī stp_atomic_load((e.buffers%)[i].occupied,) { count+=1; } i+=1; } #refer count;
+}
+#vulgā prōcēdūra stp_endpoint_can_destroy(@Stp_Endpoint e; -> n1;)
+{ #refer stp_port_finished(e.port%,) && stp_endpoint_outstanding_leases(e,)==0 && stp_ring_has_value(e.port%.events%,)==0 && stp_atomic_load(e.protocol_leases,)==0 && stp_atomic_load(e.port%.stats_result,)==0; }
+// A final close first disables admissions, then waits for this counter to reach
+// zero before draining ownership. This covers a producer preempted after the
+// stop check but before ring push. Exactly one app owner; no concurrent reentry.
+prōcēdūra stp_endpoint_admit(@Stp_Endpoint e; @n8 record; n1 control; -> n1;)
+{
+   stp_atomic_add(e.admissions,1,); n1 accepted=0;
+   sī stp_atomic_load(e.running,) {
+      sī control { accepted=stp_port_try_control(e.port%,record,); } nisī { accepted=stp_port_try_send(e.port%,record,); }
+   }
+   stp_atomic_add(e.admissions,0xffff_ffff_ffff_ffff,); stp_network_wake_notify(e.port%.wake,); #refer accepted;
+}
+// Attach before loop initialization. Cells stay alive through all accepted
+// sends, retained sources and final teardown. A cell is the peer/queue's
+// delivery-counter record; lanes reference it. Exhaustion only leaves a new
+// lane without delivery counters, it never refuses a send.
+#vulgā prōcēdūra stp_endpoint_attach_ledger(@Stp_Endpoint e; []Stp_Endpoint_Ledger ledger; -> n1;)
+{
+   sī stp_atomic_load(e.running,) || ledger.m==0 { #refer 0; }
+   dum n64 i=0; i<ledger.m { ledger[i].used%=0; ledger[i].bytes%=0; ledger[i].received%=0; ledger[i].confirmed%=0; ledger[i].mark%=0; i+=1; } e.ledger%=ledger; #refer 1;
+}
+// Attach before loop initialization, like the ledger (Rust SendQueueConfig).
+// lanes.m is the active-lane budget (max_active_queues, 1..65536); records
+// holds lanes.m*slots records, slots a power of two: each lane is one bounded
+// ring of `slots` (Rust: one lane ring of config.send slots). Zero selects
+// Rust's defaults: per_queue max(4MiB, maximum); queue_bytes[q] nonzero
+// overrides it for queue q (queue_bytes.m is 0 or the queue count); global
+// max(64MiB, 4 * largest per-queue limit); messages 65536 (1..16777216). Every
+// byte limit is at most 2^64/4. Lanes, records and limits are fixed for the
+// endpoint's life; nothing is allocated later.
+#vulgā prōcēdūra stp_endpoint_attach_lanes(@Stp_Endpoint e; []Stp_Endpoint_Lane lanes; []Stp_Endpoint_Send records; n64 per_queue; []n64 queue_bytes; n64 global; n64 messages; -> n1;)
+{
+   sī stp_atomic_load(e.running,) || lanes.m==0 || lanes.m>65536 || records.m<lanes.m || (records.m ? lanes.m)!=0 { #refer 0; }
+   n64 slots=records.m/lanes.m; n64 cap=0x3fff_ffff_ffff_ffff;
+   sī (slots & (slots-1))!=0 || (queue_bytes.m!=0 && queue_bytes.m!=e.queue_count%) { #refer 0; }
+   sī per_queue==0 { per_queue=4194304; sī e.maximum%>per_queue { per_queue=e.maximum%; } }
+   sī messages==0 { messages=65536; }
+   sī per_queue>cap || global>cap || messages>16777216 { #refer 0; }
+   n64 largest=0;
+   dum n64 q=0; q<64 {
+      n64 limit=0; sī q<e.queue_count% { limit=per_queue; sī queue_bytes.m!=0 && queue_bytes[q]%!=0 { limit=queue_bytes[q]%; } }
+      sī limit>cap { #refer 0; } e.send_limit[q]%=limit; sī limit>largest { largest=limit; } q+=1;
+   }
+   sī global==0 { global=67108864; sī largest*4>global { global=largest*4; } }
+   dum n64 i=0; i<lanes.m {
+      @Stp_Endpoint_Lane lane=lanes[i]; lane.state%=0; lane.association%=0; lane.slot%=0; lane.queue%=0; lane.ledger%=0; lane.index%=i;
+      sī stp_ring_init(lane.ring,(@n8)records[i*slots],slots,quot_octētī(Stp_Endpoint_Send),)==0 { #refer 0; }
+      lane.account.bytes%=0; lane.account.messages%=0; lane.account.epoch%=e.port%.send_epoch; lane.account.ready%=(@n8)e.port%.ready; i+=1;
+   }
+   e.lanes%=lanes; e.send_global%=global; e.send_messages%=messages; e.lane_cursor%=0; #refer 1;
+}
+// App owner: the ledger cell of key/queue, or a cell no live lane references.
+// One pass marks the cells live lanes reference (mark = a fresh stamp), so the
+// lookup is O(cells + lanes), not O(cells * lanes) (1000 visitors: 23% of CPU).
+// Lanes only leave the live set concurrently (pump 1->2->0), so a stale mark can
+// only keep a cell busy one lookup longer, exactly like the earlier scan order.
+prōcēdūra endpoint_ledger_cell(@Stp_Endpoint e; @Stp_Endpoint_Key key; n64 queue; -> @Stp_Endpoint_Ledger;)
+{
+   dum n64 i=0; i<e.ledger.m% {
+      @Stp_Endpoint_Ledger cell=(e.ledger%)[i];
+      sī cell.used% && cell.queue%==queue && stp_endpoint_key_equal(cell.peer,key,) { #refer cell; } i+=1;
+   }
+   e.ledger_stamp%+=1; n64 stamp=e.ledger_stamp%;
+   dum n64 j=0; j<e.lanes.m% { @Stp_Endpoint_Lane lane=(e.lanes%)[j]; @Stp_Endpoint_Ledger held=lane.ledger%; sī stp_atomic_load(lane.state,)!=0 && held!=0 { held.mark%=stamp; } j+=1; }
+   dum n64 k=0; k<e.ledger.m% {
+      @Stp_Endpoint_Ledger cell=(e.ledger%)[k];
+      sī cell.used%==0 || cell.mark%!=stamp { cell.used%=1; cell.peer%=key%; cell.queue%=queue; cell.received%=0; cell.confirmed%=0; #refer cell; } k+=1;
+   }
+   #refer 0;
+}
+// App owner: the cached association of key that is still open for sends (Rust
+// try_send's peers map + PeerSend::is_closed), only when it is the association
+// named by hash64. 0 when unknown, closed, or another association (null hash too).
+prōcēdūra endpoint_send_association(@Stp_Endpoint e; @Stp_Endpoint_Key key; @n8 hash64; -> n64; n64;)
+{
+   sī hash64==0 { #refer (0,0,); }
+   dum n64 i=0; i<e.peers.m% { @Stp_Endpoint_Peer p=e.peers%[i];
+      sī p.app_active% && stp_endpoint_key_equal(p.app_key,key,) {
+         sī stp_equal((@n8)p.app_hash,hash64,64,)==0 { #refer (0,0,); }
+         sī p.app_slot%<e.peers.m% && p.app_association%!=0 && stp_atomic_load(e.peers%[p.app_slot%].send_association,)==p.app_association% { #refer (p.app_association%,p.app_slot%,); }
+         #refer (0,0,);
+      } i+=1;
+   } #refer (0,0,);
+}
+// App owner: the open lane of association/queue, 0 none. Fields of a lane in
+// state 1 are immutable until the pump frees it, which needs state 2 first.
+prōcēdūra endpoint_lane_find(@Stp_Endpoint e; n64 association; n64 queue; -> @Stp_Endpoint_Lane;)
+{
+   dum n64 i=0; i<e.lanes.m% { @Stp_Endpoint_Lane lane=(e.lanes%)[i];
+      sī stp_atomic_load(lane.state,)==1 && lane.association%==association && lane.queue%==queue { #refer lane; } i+=1;
+   } #refer 0;
+}
+// Rust SendBudget totals. The app owner is the only adder, so these sums are an
+// upper bound of the live values and reserving against them never overshoots.
+prōcēdūra endpoint_send_totals(@Stp_Endpoint e; -> n64; n64; n64;)
+{
+   n64 bytes=0; n64 messages=0; n64 lanes=0;
+   dum n64 i=0; i<e.lanes.m% { @Stp_Endpoint_Lane lane=(e.lanes%)[i];
+      sī stp_atomic_load(lane.state,)!=0 { lanes+=1; bytes+=stp_atomic_load(lane.account.bytes,); messages+=stp_atomic_load(lane.account.messages,); } i+=1;
+   } #refer (bytes,messages,lanes,);
+}
+// Rust queued_send_bytes: bytes charged to the open lane of the association
+// key+hash64 names (in the lane or still owned by the core); 0 if that is not
+// the key's cached open association.
+#vulgā prōcēdūra stp_endpoint_queued_send_bytes(@Stp_Endpoint e; @Stp_Endpoint_Key key; @n8 hash64; n64 queue; -> n64;)
+{
+   sī stp_atomic_load(e.port%.stop,) || stp_port_finished(e.port%,) { #refer 0; }
+   n64 association; n64 slot; (association,slot,)=endpoint_send_association(e,key,hash64,); sī association==0 { #refer 0; }
+   @Stp_Endpoint_Lane lane=endpoint_lane_find(e,association,queue,); sī lane==0 { #refer 0; }
+   #refer stp_atomic_load(lane.account.bytes,);
+}
+// App-owner API: the delivery counters of one peer/queue (see Stp_Endpoint_Ledger):
+// packets positively confirmed by the peer, and bytes of units confirmed whole.
+// 0,0 when no cell exists. Progress is any change between two samples.
+#vulgā prōcēdūra stp_endpoint_delivery(@Stp_Endpoint e; @Stp_Endpoint_Key key; n64 queue; -> n64; n64;)
+{
+   dum n64 i=0; i<e.ledger.m% { @Stp_Endpoint_Ledger cell=(e.ledger%)[i];
+      sī cell.used% && cell.queue%==queue && stp_endpoint_key_equal(cell.peer,key,) { #refer (stp_atomic_load(cell.received,),stp_atomic_load(cell.confirmed,),); } i+=1;
+   } #refer (0,0,);
+}
+// Publish one record on an app-owned lane under the same admission guard as
+// the port rings, so a final close never misses a preempted producer.
+prōcēdūra endpoint_lane_push(@Stp_Endpoint e; @Stp_Endpoint_Lane lane; @Stp_Endpoint_Send record; -> n1;)
+{
+   stp_atomic_add(e.admissions,1,); n1 accepted=0;
+   sī stp_atomic_load(e.running,) && stp_atomic_load(e.port%.stop,)==0 {
+      stp_atomic_add(e.port%.send_pending,1,);
+      accepted=stp_ring_push(lane.ring,(@n8)record,);
+      sī accepted==0 { stp_atomic_add(e.port%.send_pending,0xffff_ffff_ffff_ffff,); } nisī { stp_endpoint_lane_mark(e,lane.index%,); }
+   }
+   stp_atomic_add(e.admissions,0xffff_ffff_ffff_ffff,); sī accepted { stp_network_wake_notify(e.port%.wake,); } #refer accepted;
+}
+// App owner: a send try_send drops (Rust lockfree.rs:360-374 counts it and
+// drops the payload inside try_send, returning true). It is counted now and its
+// ownership returns through the port drop ring as SourceReleased(record.drop),
+// or, when that ring is full, synchronously: send.drop = the reason, the caller
+// keeps data/token (released now) and no event follows. False only when the
+// endpoint stopped meanwhile (Rust's stop check: nothing taken or counted).
+prōcēdūra endpoint_send_drop(@Stp_Endpoint e; @Stp_Endpoint_Send send; @Stp_Endpoint_Send record; -> n1;)
+{
+   @Stp_Port port=e.port%; stp_atomic_store(port.send_blocked,0,);
+   sī stp_endpoint_admit(e,(@n8)record,0,)==0 {
+      sī stp_atomic_load(e.running,)==0 { #refer 0; }
+      send.drop%=record.drop%;
+   }
+   sī record.drop%==2 { stp_atomic_add(port.send_dropped_oversized,1,); }
+   aliter sī record.drop%==3 { stp_atomic_add(port.send_dropped_invalid_queue,1,); }
+   nisī { stp_atomic_add(port.send_dropped_unknown,1,); }
+   #refer 1;
+}
+// App-owner API, exactly Rust LockfreeEndpoint::try_send. False: not taken,
+// data/token stay with the caller unchanged (stopped, invalid argument, budget
+// or lane full); a refusal arms readiness for the next budget release. True:
+// ownership transferred until SourceReleased or the final destructor callback.
+// A true send is either queued on its (association, queue) lane, or already
+// dropped and counted here, in this order: oversized (len > maximum), invalid
+// queue, unknown/closed peer; a dropped send comes back as SourceReleased with
+// reason 2/3/1 through the port drop ring, or with that ring full is released
+// at once (send.drop = reason, no event). Budget order: per-queue limit, total bytes, queued
+// messages, lane count (new lane only), lane ring slot, lane bytes.
+// App-owner pre-check, side-effect free: 0 when stp_endpoint_try_send would
+// refuse a `bytes` send to key/queue for budget or lane space right now, so a
+// caller can skip building the message (allocate, scrub, copy) only to free it.
+// 1 is not a promise; try_send re-checks. Unknown/dropped sends answer 1: those
+// are try_send's to judge (it drops them rather than refusing).
+#vulgā prōcēdūra stp_endpoint_send_fits(@Stp_Endpoint e; @Stp_Endpoint_Key key; @n8 hash64; n64 queue; n64 bytes; -> n1;)
+{
+   sī stp_atomic_load(e.running,)==0 { #refer 0; }
+   sī bytes>e.maximum% || queue>=e.queue_count% { #refer 1; }
+   n64 association; n64 slot; (association,slot,)=endpoint_send_association(e,key,hash64,); sī association==0 { #refer 1; }
+   n64 limit=e.send_limit[queue]%;
+   n64 total; n64 messages; n64 lanes; (total,messages,lanes,)=endpoint_send_totals(e,);
+   sī bytes>limit || total>e.send_global% || bytes>e.send_global%-total || messages>=e.send_messages% { #refer 0; }
+   @Stp_Endpoint_Lane lane=endpoint_lane_find(e,association,queue,);
+   sī lane==0 { #refer lanes<e.lanes.m%; }
+   #refer stp_ring_has_space(lane.ring,) && bytes<=limit-stp_atomic_load(lane.account.bytes,);
+}
+#vulgā prōcēdūra stp_endpoint_try_send(@Stp_Endpoint e; @Stp_Endpoint_Send send; -> n1;)
+{
+   send.drop%=0;
+   sī stp_atomic_load(e.running,)==0 || send.handshake_hash%==0 || (send.len% && send.data%==0) || (send.dscp%!=0 && send.dscp%!=10 && send.dscp%!=18 && send.dscp%!=46) { #refer 0; }
+   @Stp_Port port=e.port%; stp_atomic_store(port.send_blocked,stp_atomic_load(port.send_epoch,)+1,);
+   @Stp_Endpoint_Send record=campō_adlocā<Stp_Endpoint_Send,>(1,).i; record%=send%; record.handshake_hash%=0; record.account%=0; record.drop%=0;
+   record.received_cell%=0; record.confirmed_cell%=0;
+   n64 association=0; n64 slot=0;
+   sī send.len%>e.maximum% { record.drop%=2; }
+   aliter sī send.queue%>=e.queue_count% { record.drop%=3; }
+   nisī { (association,slot,)=endpoint_send_association(e,send.peer,send.handshake_hash%,); sī association==0 { record.drop%=1; } }
+   sī record.drop%!=0 { #refer endpoint_send_drop(e,send,record,); }
+   n64 bytes=send.len%; n64 limit=e.send_limit[send.queue%]%;
+   n64 total; n64 messages; n64 lanes; (total,messages,lanes,)=endpoint_send_totals(e,);
+   sī bytes>limit || total>e.send_global% || bytes>e.send_global%-total || messages>=e.send_messages% { #refer 0; }
+   @Stp_Endpoint_Lane lane=endpoint_lane_find(e,association,send.queue%,);
+   sī lane==0 {
+      sī lanes>=e.lanes.m% { #refer 0; }
+      dum n64 i=0; i<e.lanes.m% && lane==0 { sī stp_atomic_load((e.lanes%)[i].state,)==0 { lane=(e.lanes%)[i]; } i+=1; }
+      sī lane==0 { #refer 0; }
+      lane.association%=association; lane.slot%=slot; lane.peer%=send.peer%; lane.queue%=send.queue%;
+      lane.ledger%=endpoint_ledger_cell(e,send.peer,send.queue%,);
+      stp_atomic_store(lane.state,1,); stp_endpoint_lane_mark(e,lane.index%,);
+   }
+   sī stp_ring_has_space(lane.ring,)==0 || bytes>limit-stp_atomic_load(lane.account.bytes,) { #refer 0; }
+   record.account%=lane.account; sī lane.ledger%!=0 { record.received_cell%=lane.ledger%.received; record.confirmed_cell%=lane.ledger%.confirmed; }
+   // Charge before publication, so a fast consumer can never subtract first,
+   // then re-check the lane (Dekker with the pump's close: state store, then
+   // charge load; atomics are sequentially consistent). A lane closed meanwhile
+   // is Rust's failed PeerSend::enter: the send drops as unknown.
+   stp_atomic_add(lane.account.bytes,bytes,); stp_atomic_add(lane.account.messages,1,);
+   n1 open=stp_atomic_load(lane.state,)==1; n1 pushed=0; sī open { pushed=endpoint_lane_push(e,lane,record,); }
+   sī pushed==0 {
+      stp_atomic_add(lane.account.bytes,0-bytes,); stp_atomic_add(lane.account.messages,0xffff_ffff_ffff_ffff,);
+      sī open { #refer 0; }
+      record.account%=0; record.received_cell%=0; record.confirmed_cell%=0; record.drop%=1; #refer endpoint_send_drop(e,send,record,);
+   }
+   stp_atomic_store(port.send_blocked,0,); #refer 1;
+}
+// Connect as `from`, a local identity that need not be listening. The pump
+// copies it into the association, so the caller's struct is not borrowed.
+#vulgā prōcēdūra stp_endpoint_try_connect(@Stp_Endpoint e; @Stp_Endpoint_Identity from; @Stp_Endpoint_Address address; -> n1;)
+{
+   sī stp_atomic_load(e.running,)==0 || from==0 { #refer 0; }
+   @Stp_Endpoint_Control control=campō_adlocā<Stp_Endpoint_Control,>(1,).i; memoriam_statue([]Stp_Endpoint_Control.{.i=control;.m=1;},0,); control.kind%=1; memoriam_duplicā<Stp_Endpoint_Address,>([]Stp_Endpoint_Address.{.i=control.address;.m=1;},[]Stp_Endpoint_Address.{.i=address;.m=1;},);
+   memoriam_duplicā<Stp_Endpoint_Identity,>([]Stp_Endpoint_Identity.{.i=control.from;.m=1;},[]Stp_Endpoint_Identity.{.i=from;.m=1;},);
+   #refer stp_endpoint_admit(e,(@n8)control,1,);
+}
+// Pump side: slot i accepts new incoming handshakes. Stamps count control
+// records from 1; a stop at ring tail T stores T + 1, which no listen record
+// pushed before it can reach. Context-initial identities carry stamp 0.
+// Identities listen and connect with the Noise IK connect magic, and with the
+// pqIK3 magic once stp_enable_pq gave the endpoint its PQ engine; there is no
+// plaintext mode.
+#vulgā prōcēdūra stp_endpoint_magic_known(n64 magic; -> n1;) { #refer magic==STP_MAGIC1_NOISE || magic==STP_MAGIC1_PQ; }
+#vulgā prōcēdūra stp_endpoint_listening(@Stp_Endpoint e; n64 i; -> n1;)
+{
+   sī i>=e.identities.m% || stp_endpoint_magic_known(e.identities%[i].magic%,)==0 { #refer 0; }
+   #refer e.listens%[i].applied% >= stp_atomic_load(e.listens%[i].stop,);
+}
+// Pump: the responder identity for trial `index` of an incoming hello. Only a
+// listening identity ever answers a hello (STRICT responder rule, Sam
+// 2026-12-16): an association or connect attempt with the hello's source IP and
+// port lends nothing, so a key that never listened, or stopped, cannot be
+// replaced, re-keyed or simultaneously connected to by the peer. 0: skip.
+#vulgā prōcēdūra stp_endpoint_trial_identity(@Stp_Endpoint e; n64 index; -> @Stp_Endpoint_Identity;)
+{
+   sī index<e.identities.m% && (e.identities%)[index].magic%==STP_MAGIC1_NOISE && stp_endpoint_listening(e,index,) { #refer (e.identities%)[index]; } #refer 0;
+}
+// Application owner: start (or keep) accepting handshakes addressed to id.
+// Takes effect when the pump drains the record; a later stop_listen wins over
+// it even if the pump has not seen it yet. 0: listen table or control ring full.
+#vulgā prōcēdūra stp_endpoint_try_listen(@Stp_Endpoint e; @Stp_Endpoint_Identity id; -> n1;)
+{
+   sī stp_atomic_load(e.running,)==0 || id==0 || stp_endpoint_magic_known(id.magic%,)==0 || (id.magic%==STP_MAGIC1_PQ && e.pq%==0) { #refer 0; }
+   n64 slot=e.listens.m%; n64 free=e.listens.m%; n64 head=stp_atomic_load(e.port%.control%.head,);
+   dum n64 i=0; i<e.listens.m% {
+      @Stp_Endpoint_Listen l=e.listens%[i];
+      sī l.claimed% && l.magic%==id.magic% && stp_equal(l.public_key[0],id.public_key[0],32,) { slot=i; i=e.listens.m%; }
+      nisī {
+         // A stopped slot is reusable once the pump consumed every record
+         // pushed before its stop; none was pushed after it.
+         sī free==e.listens.m% && (l.claimed%==0 || (l.claimed%==2 && head+1>=stp_atomic_load(l.stop,))) { free=i; }
+         i+=1;
+      }
+   }
+   sī slot==e.listens.m% { slot=free; }
+   sī slot==e.listens.m% { #refer 0; }
+   @Stp_Endpoint_Listen l=e.listens%[slot]; sī l.claimed%==1 { #refer 1; }
+   @Stp_Endpoint_Control control=campō_adlocā<Stp_Endpoint_Control,>(1,).i; memoriam_statue([]Stp_Endpoint_Control.{.i=control;.m=1;},0,);
+   control.kind%=5; control.maximum%=slot; control.generation%=stp_atomic_load(e.port%.control%.tail,)+1;
+   memoriam_duplicā<Stp_Endpoint_Identity,>([]Stp_Endpoint_Identity.{.i=control.from;.m=1;},[]Stp_Endpoint_Identity.{.i=id;.m=1;},);
+   sī stp_endpoint_admit(e,(@n8)control,1,)==0 { #refer 0; }
+   memoriam_duplicā<n8,>([]n8.{.i=l.public_key[0];.m=32;},[]n8.{.i=id.public_key[0];.m=32;},); l.magic%=id.magic%; l.claimed%=1; #refer 1;
+}
+// Application owner: stop accepting new handshakes for id at once. Existing
+// associations are kept. A listen pushed earlier and not yet applied stays dead.
+#vulgā prōcēdūra stp_endpoint_stop_listen(@Stp_Endpoint e; @Stp_Endpoint_Identity id;)
+{
+   sī id==0 { #refer; }
+   dum n64 i=0; i<e.listens.m% {
+      @Stp_Endpoint_Listen l=e.listens%[i];
+      sī l.claimed%==1 && l.magic%==id.magic% && stp_equal(l.public_key[0],id.public_key[0],32,) { stp_atomic_store(l.stop,stp_atomic_load(e.port%.control%.tail,)+1,); l.claimed%=2; }
+      i+=1;
+   }
+}
+// App-owner disconnect of exactly the association key + hash64 names (the
+// handshake_hash of its Connected/Message event). The pump closes it only while
+// it is still the key's current association; a command that names an
+// association already replaced, restarted, retired or reconnected changes
+// nothing (counted in stale_disconnects): the app learns that association's end
+// from its Disconnected and sees the successor's own Connected, which it must
+// name to disconnect. hash64 null (or all zero) cancels the key's attempt that
+// has not published Connected (initial connect or logical restart); it is stale
+// against a connected association. No completion event; 1 only means admitted.
+#vulgā prōcēdūra stp_endpoint_try_disconnect(@Stp_Endpoint e; @Stp_Endpoint_Key key; @n8 hash64; -> n1;)
+{
+   sī stp_atomic_load(e.running,)==0 { #refer 0; }
+   @Stp_Endpoint_Control control=campō_adlocā<Stp_Endpoint_Control,>(1,).i; memoriam_statue([]Stp_Endpoint_Control.{.i=control;.m=1;},0,); control.kind%=2; control.peer%=key%;
+   n1 named=hash64!=0; sī named { named=stp_endpoint_hash_zero(hash64,)==0; }
+   sī named { stp_copy((@n8)control.handshake_hash,hash64,64,); }
+   n1 admitted=stp_endpoint_admit(e,(@n8)control,1,);
+   // Only the named association stops taking sends now; a newer cached one stays.
+   sī admitted && named { dum n64 i=0; i<e.peers.m% { @Stp_Endpoint_Peer p=e.peers%[i]; sī p.app_active% && stp_endpoint_key_equal(p.app_key,key,) && stp_equal((@n8)p.app_hash,hash64,64,) { p.app_active%=0; p.app_association%=0; } i+=1; } }
+   #refer admitted;
+}
+// App-owner enqueue of an RX-only receive maximum for exactly the association
+// named by key + its Connected handshake_hash (hash64, 64 bytes, copied). The
+// pump applies it only while that is the key's current association, else the
+// completion says STP_RECEIVE_MAXIMUM_STALE (or UNKNOWN_PEER). Return 1 means ONLY that a copied command
+// was accepted into the control ring; it is NOT proof of application. While the
+// owner runs, each accepted command gets exactly one kind6 completion carrying
+// this token (reason0 = applied). Endpoint stop/port_finished is the terminal
+// cancellation of every unanswered request, including completions still
+// unpublished or unread: a caller gating sends on the policy (e.g. enabling
+// DOCUMENT) must wait for reason0 and abort enabling once stop is observed.
+// Control and send rings are not mutually ordered: sends relying on the new
+// maximum must be submitted only after the success completion is received.
+#vulgā prōcēdūra stp_endpoint_try_receive_maximum(@Stp_Endpoint e; @Stp_Endpoint_Key key; @n8 hash64; n64 bytes; n64 token; -> n1;)
+{
+   sī stp_atomic_load(e.running,)==0 || hash64==0 { #refer 0; }
+   @Stp_Endpoint_Control control=campō_adlocā<Stp_Endpoint_Control,>(1,).i; memoriam_statue([]Stp_Endpoint_Control.{.i=control;.m=1;},0,);
+   control.kind%=3; control.peer%=key%; stp_copy((@n8)control.handshake_hash,hash64,64,); control.maximum%=bytes; control.token%=token;
+   #refer stp_endpoint_admit(e,(@n8)control,1,);
+}
+// App-owner runtime replacement of all four packet-rate caps (Rust 5
+// Control::SetRateLimits). Return 1 means only that the copied command entered
+// the control ring; the owner applies it in order with other controls to every
+// live connection and to every later connection, replacement and restart. No
+// completion event. The constructor max_pps stays a fixed bound: a runtime
+// change never lifts it.
+#vulgā prōcēdūra stp_endpoint_try_rate_limits(@Stp_Endpoint e; @Stp_Rate_Limits limits; -> n1;)
+{
+   sī stp_atomic_load(e.running,)==0 { #refer 0; }
+   @Stp_Endpoint_Control control=campō_adlocā<Stp_Endpoint_Control,>(1,).i; memoriam_statue([]Stp_Endpoint_Control.{.i=control;.m=1;},0,);
+   control.kind%=4; memoriam_mōvē<Stp_Rate_Limits,>([]Stp_Rate_Limits.{.i=control.rate_limits;.m=1;},[]Stp_Rate_Limits.{.i=limits;.m=1;},);
+   #refer stp_endpoint_admit(e,(@n8)control,1,);
+}
+// App-owner only lifecycle acknowledgement, with no allocator access. Raw Port
+// consumers that return RX/source ownership to a separate pump owner call this
+// after consuming each event; try_recv does it automatically for normal owners.
+#vulgā prōcēdūra stp_endpoint_observe_event(@Stp_Endpoint e; @Stp_Endpoint_Event event;)
+{
+   // A sender still holding only the old Connected cannot publish sends into
+   // a restarted association, even after its core handshake has completed.
+   sī event.kind%==1 || event.kind%==3 || event.kind%==4 {
+      n64 slot=e.peers.m%; n64 spare=e.peers.m%;
+      dum n64 i=0; i<e.peers.m% { @Stp_Endpoint_Peer p=e.peers%[i];
+         sī p.app_active% && stp_endpoint_key_equal(p.app_key,event.peer,) { slot=i; #dēsine; }
+         sī spare==e.peers.m% && p.app_active%==0 { spare=i; } i+=1;
+      }
+      // Rust try_recv: Connected inserts peer -> association (with the pump
+      // slot that keeps it open; none found means it already closed), and a
+      // Disconnected/failure removes it. Per-key events are published in order.
+      sī event.kind%==1 { sī slot==e.peers.m% { slot=spare; } sī slot<e.peers.m% { @Stp_Endpoint_Peer p=e.peers%[slot]; p.app_active%=1; p.app_key%=event.peer%; p.app_epoch%=event.network_epoch%;
+         p.app_association%=event.generation%; p.app_slot%=e.peers.m%; stp_copy((@n8)p.app_hash,(@n8)event.handshake_hash,64,);
+         dum n64 j=0; j<e.peers.m% { sī stp_atomic_load(e.peers%[j].send_association,)==event.generation% { p.app_slot%=j; #dēsine; } j+=1; } } }
+      aliter sī slot<e.peers.m% && ((event.kind%==4 && event.reason%!=STP_CONNECT_ALREADY_CONNECTED) || event.kind%==3) { e.peers%[slot].app_active%=0; e.peers%[slot].app_association%=0; }
+   }
+}
+#vulgā prōcēdūra stp_endpoint_try_recv(@Stp_Endpoint e; @Stp_Endpoint_Event event; -> n1;)
+{
+   sī stp_port_try_recv(e.port%,(@n8)event,)==0 { #refer 0; }
+   stp_endpoint_observe_event(e,event,);
+   sī event.kind%==5 && e.memory%!=0 {
+      @Stp_Memory_Extent allocation=stp_memory_find((@Stp_Memory)e.memory%,event.data.i%,);
+      sī allocation!=0 && allocation.state%==2 { allocation.state%=1; }
+   } #refer 1;
+}
+// Relaxed per-field native counters, exactly pump/lockfree.rs Stats. This is
+// not a transactional protocol snapshot and never waits for the pump owner.
+#vulgā plexus Stp_Endpoint_Stats {
+   n64 sent; n64 received; n64 send_dropped_unknown; n64 send_dropped_oversized;
+   n64 send_dropped_invalid_queue; n64 receive_dropped_full; n64 inbound_refused_full;
+   n64 hello_queued; n64 hello_duplicates; n64 hello_backlog_full; n64 send_head_blocked;
+   n64 network_events; n64 network_checks; n64 network_teardowns;
+}
+#vulgā prōcēdūra stp_endpoint_stats(@Stp_Endpoint e; @Stp_Endpoint_Stats out;)
+{
+   @Stp_Port p=e.port%; out.sent%=stp_atomic_load(p.sent,); out.received%=stp_atomic_load(p.received,);
+   out.send_dropped_unknown%=stp_atomic_load(p.send_dropped_unknown,); out.send_dropped_oversized%=stp_atomic_load(p.send_dropped_oversized,);
+   out.send_dropped_invalid_queue%=stp_atomic_load(p.send_dropped_invalid_queue,); out.receive_dropped_full%=stp_atomic_load(p.receive_dropped_full,);
+   out.inbound_refused_full%=stp_atomic_load(p.inbound_refused_full,); out.send_head_blocked%=stp_atomic_load(p.send_head_blocked,);
+   out.hello_queued%=stp_atomic_load(p.hello_queued,); out.hello_duplicates%=stp_atomic_load(p.hello_duplicates,); out.hello_backlog_full%=stp_atomic_load(p.hello_backlog_full,);
+   out.network_events%=stp_atomic_load(p.network_events,); out.network_checks%=stp_atomic_load(p.network_checks,); out.network_teardowns%=stp_atomic_load(p.network_teardowns,);
+}
+#vulgā prōcēdūra stp_endpoint_readiness(@Stp_Endpoint e; -> @Stp_Ready;)
+{ stp_atomic_store(e.ready_enabled,1,); stp_network_wake_notify(e.port%.wake,); #refer e.port%.ready; }
+// Application close only requests stop. Like Rust Endpoint::close, it does not
+// destroy the Pump or mark is_finished; explicit Linux loop close is the owner
+// destructor and is responsible for releasing accepted payloads and the socket.
+#vulgā prōcēdūra stp_endpoint_close(@Stp_Endpoint e;)
+{ stp_atomic_store(e.running,0,); stp_port_close(e.port%,); }
+#vulgā prōcēdūra stp_endpoint_is_finished(@Stp_Endpoint e; -> n1;)
+{ #refer stp_port_finished(e.port%,); }
+// Cartesian product of the pinned two-source-address model and the identities
+// the application is listening on (application owner).
+// Null source pointers omit a family; short output returns -ENOSPC atomically.
+#vulgā prōcēdūra stp_endpoint_addresses(@Stp_Endpoint e; @n8 ipv4; @n8 ipv6; n64 port; []Stp_Endpoint_Address out; -> s64;)
+{
+   n64 families=(n64)(ipv4!=0)+(n64)(ipv6!=0); n64 listening=0;
+   dum n64 i=0; i<e.listens.m% { listening+=(n64)(e.listens%[i].claimed%==1); i+=1; }
+   n64 needed=listening*families;
+   sī port>65535 { #refer -22; } sī out.m<needed { #refer -28; }
+   n64 count=0; dum n64 i=0; i<e.listens.m% {
+      @Stp_Endpoint_Listen id=(e.listens%)[i];
+      dum n64 family=0; family<2 && id.claimed%==1 {
+         @n8 ip=ipv4; sī family==1 { ip=ipv6; }
+         sī ip!=0 { @Stp_Endpoint_Address address=out[count]; stp_copy((@n8)address.ip,ip,16,); address.port%=port; address.magic%=id.magic%; stp_copy((@n8)address.public_key,(@n8)id.public_key,32,); count+=1; }
+         family+=1;
+      } i+=1;
+   } #refer (s64)count;
+}
+
+// Compatibility publication helper; core owners always publish the selected ID.
+#vulgā prōcēdūra stp_endpoint_connected(@Stp_Endpoint e; n64 slot; @n8 hash64; -> n1;)
+{ #refer stp_endpoint_connected_application(e,slot,hash64,STP_MAGIC2_CROSSLINK,); }

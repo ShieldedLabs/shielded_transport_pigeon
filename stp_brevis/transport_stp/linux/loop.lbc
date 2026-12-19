@@ -1,0 +1,233 @@
+// Caller-driven Linux event loop: control/send burst32, receive burst64,
+// persistent round-robin peer cursor, exact scalar packet-boundary clocks.
+// recvmmsg/sendmmsg are deliberately NOT used: they alter Rust packet clock
+// boundaries. Reusable ppoll/eventfd/futex mechanics live in local pump and shared fulcra only.
+#invocā "endpoint.lbc"
+#invocā "statistics.lbc"
+#invocā "../send/queue.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
+#vulgā Stp_Network_Thread_Stats;
+#invocā "../endpoint.lbc"
+#invocā "../connection.lbc"
+#invocā "../receive/receiver.lbc"
+#invocā "../wire.lbc"
+#invocā "../pump/ring.lbc"
+#invocā "../pump/port.lbc"
+#invocā "../pump/deadline.lbc"
+#invocā "../pump/linux_sockets.lbc"
+#invocā "../pump/linux_addresses.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#vulgā Stp_Endpoint; #vulgā Stp_Endpoint_Peer; #vulgā Stp_Endpoint_Key;
+#vulgā Stp_Endpoint_Address; #vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Listen; #vulgā Stp_Endpoint_Event;
+#vulgā Stp_Endpoint_Buffer; #vulgā Stp_Endpoint_Ledger; #vulgā Stp_Endpoint_Lane; #vulgā Stp_Send_Account; #vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake;
+#vulgā Stp_Udp_Packet; #vulgā Stp_Udp_Socket;
+#vulgā plexus Stp_Linux_Endpoint {
+   @Stp_Endpoint endpoint; s64 socket; [16]n8 known_good_ip; n64 has_known_good; n64 should_sleep; Stp_Udp_Socket source; @prōc(n64; @n8; n64;) destroy_source;
+   Stp_Udp_Packet receive; [9216]n8 receive_data; n64 pending_receive;
+   n64 peer_remaining; n64 receiving; n64 receive_round;
+   n64 active_retry_until; n64 wakeup_ns; n64 calls; n64 receives; n64 sends;
+   n64 waits; n64 local_retries; s64 fatal_error; n64 closed;
+   Stp_Network_Thread_Stats thread_stats; n64 last_loop_start_ns;
+   n64 cpu_read_ns; n64 network_cpu_user_us; n64 network_cpu_sys_us; n64 kernel_drops_read_ns;
+}
+// fd ownership transfers on success ONLY. fd must be nonblocking with the same
+// STP metadata options as stp_udp_open. Callback is mandatory: it destroys any
+// outstanding caller-owned source tokens if close/stop occurs with full rings.
+// Port/rings/event pool outlive this object and all outstanding app leases.
+#vulgā prōcēdūra stp_linux_endpoint_init(@Stp_Linux_Endpoint loop; @Stp_Endpoint endpoint; s64 fd; @prōc(n64; @n8; n64;) destroy_source; -> n1;)
+{
+   sī fd<0 || stp_endpoint_owner_start(endpoint,stp_linux_now,destroy_source,)==0 { #refer 0; }
+   memoriam_statue([]Stp_Linux_Endpoint.{.i=loop;.m=1;},0,); loop.endpoint%=endpoint; loop.socket%=fd; loop.destroy_source%=destroy_source; loop.source.fd%=fd;
+   loop.receive.data%=(@n8)loop.receive_data; loop.receive.capacity%=9216; loop.receiving%=1; loop.should_sleep%=1; loop.wakeup_ns%=stp_linux_now(); #refer 1;
+}
+// SockHandle-preserving constructor. On success all socket ownership transfers;
+// the caller's handle is cleared, including the selected IPv6 source policy.
+#vulgā prōcēdūra stp_linux_endpoint_init_socket(@Stp_Linux_Endpoint loop; @Stp_Endpoint endpoint; @Stp_Udp_Socket socket; @prōc(n64; @n8; n64;) destroy_source; -> n1;)
+{
+   sī stp_linux_endpoint_init(loop,endpoint,socket.fd%,destroy_source,)==0 { #refer 0; }
+   loop.source%=socket%; loop.has_known_good%=(n64)socket.has_known_good%; stp_copy((@n8)loop.known_good_ip,(@n8)socket.known_good_ip,16,); socket.fd%=-1; socket.has_known_good%=0; #refer 1;
+}
+// Destructor does not consume application event-ring ownership. Message leases
+// already handed to the app remain readable and returnable after loop close.
+// Callback runs without locks, after ownership removal. Reentry is prohibited;
+// run/close during a callback are harmless no-ops, admissions are rejected.
+// If an app admission is in flight, close defers finalization (closed=2); call
+// close/run again after that owner returns, and observe port_finished before free.
+#vulgā prōcēdūra stp_linux_endpoint_close(@Stp_Linux_Endpoint loop;)
+{
+   sī loop.closed%==1 { #refer; } loop.closed%=2; @Stp_Endpoint e=loop.endpoint%;
+   sī stp_endpoint_owner_stop(e,)==0 { #refer; } loop.closed%=1;
+   stp_endpoint_owner_drain(e,stp_linux_now,loop.destroy_source%,);
+   sī loop.socket%>=0 { stp_linux_close(loop.socket%,); loop.socket%=-1; }
+   loop.wakeup_ns%=0xffff_ffff_ffff_ffff; stp_port_exit(e.port%,);
+}
+#vulgā prōcēdūra stp_linux_endpoint_next_wakeup(@Stp_Linux_Endpoint loop; -> n64;) { #refer loop.wakeup_ns%; }
+prōcēdūra linux_peer_service(@Stp_Linux_Endpoint loop; n64 slot; n64 now; @Stp_Deadline deadline; -> n64;)
+{
+   @Stp_Endpoint e=loop.endpoint%; @Stp_Endpoint_Peer p=(e.peers%)[slot]; sī p.active%==0 { #refer 0xffff_ffff_ffff_ffff; }
+   @Stp_Connection c=(@Stp_Connection)p.connection%; stp_connection_application_full(c,stp_ring_has_space(e.port%.events%,)==0,); stp_endpoint_out_total_update(e,now,); n64 wake=stp_connection_step(c,now,);
+   // Each peer receives one event and at most the upstream 64-packet grant per
+   // rotation. Packet clock samples preserve caller-deadline interruption.
+   stp_endpoint_peer_event(e,slot,);
+   n64 maintenance=stp_connection_maintenance_deadline(c,now,); sī maintenance<wake { wake=maintenance; }
+   sī p.active%==3 { stp_endpoint_restart_peer(e,slot,now,stp_linux_random,); }
+   sī p.restart% { sī p.restart_deadline%<wake { wake=p.restart_deadline%; } sī p.active%==3 && c.initialized%==0 && p.restart_retry%<wake { wake=p.restart_retry%; } }
+   stp_endpoint_replacement_service(e,slot,now,); sī (p.active%!=1 && p.active%!=5) { #refer wake; }
+   @Stp_Connection_Tx tx=campō_adlocā<Stp_Connection_Tx,>(1,).i;
+   dum n64 burst=0; burst<64 && stp_endpoint_replacement_tx(e,slot,now,) && stp_connection_tx(c,now,tx,) {
+      @Stp_Udp_Packet packet=campō_adlocā<Stp_Udp_Packet,>(1,).i; memoriam_statue([]Stp_Udp_Packet.{.i=packet;.m=1;},0,);
+      packet.data%=tx.data%; packet.capacity%=tx.len%; packet.length%=tx.len%; packet.port%=p.key.port%; packet.scope%=p.scope%; packet.dscp%=tx.dscp%; packet.ecn_signal%=tx.ecn%; sī tx.kind%==2 && stp_ring_has_space(e.port%.events%,)==0 { packet.ecn_signal%=1; }
+      stp_copy((@n8)packet.ip,(@n8)p.key.ip,16,);
+      // Frozen SockHandle applies only its globally selected IPv6 override,
+      // not the destination/interface observed on the most recent ingress.
+      packet.source_override%=loop.has_known_good%!=0;
+      sī loop.has_known_good% { stp_copy((@n8)packet.local_ip,(@n8)loop.known_good_ip,16,); }
+      sī tx.kind%==3 { loop.should_sleep%=0; } s64 status=stp_udp_send(loop.socket%,packet,); loop.sends%+=1; sī status==1 && packet.error%!=0 { stp_connection_tx_drop(c,packet.error%,); } stp_connection_tx_commit(c,packet.timestamp_ns%,status,);
+      burst+=1;
+      sī status==0 { loop.local_retries%+=1; loop.active_retry_until%=packet.timestamp_ns%+500000; #refer loop.active_retry_until%; }
+      sī status<0 { loop.fatal_error%=status; #refer 0xffff_ffff_ffff_ffff; }
+      stp_deadline_progressed(deadline,);
+      sī stp_deadline_sampled(deadline,packet.timestamp_ns%,) { #refer packet.timestamp_ns%; }
+      sī tx.kind%==1 { #refer c.association.last_hello_sent_ns%+2500000001; }
+   }
+   maintenance=stp_connection_maintenance_deadline(c,now,); sī maintenance<wake { wake=maintenance; }
+   #refer wake;
+}
+// Sample expensive OS counters only for a requested protocol snapshot, at the
+// same100ms cache interval as the Rust pump. Sampling never consumes the socket.
+#vulgā prōcēdūra stp_linux_endpoint_sample_stats(@Stp_Linux_Endpoint loop; n64 now;)
+{
+   sī now>=loop.cpu_read_ns% && now-loop.cpu_read_ns%>=100000000 {
+      loop.cpu_read_ns%=now; stp_linux_thread_cpu_us(loop.network_cpu_user_us,loop.network_cpu_sys_us,);
+   }
+   sī now>=loop.kernel_drops_read_ns% && now-loop.kernel_drops_read_ns%>=100000000 {
+      loop.kernel_drops_read_ns%=now;
+      loop.thread_stats.have_kernel_rx_drops%=stp_udp_kernel_rx_drops(loop.socket%,loop.thread_stats.kernel_rx_drops,);
+   }
+}
+// One coalesced native request produces one immutable typed response. If every
+// arena is leased, leave the request set: release wakes the owner to resume it.
+#vulgā prōcēdūra stp_linux_endpoint_protocol_stats(@Stp_Linux_Endpoint loop; -> n1;)
+{
+   @Stp_Endpoint e=loop.endpoint%; sī e.protocol_count%==0 || stp_atomic_load(e.port%.stats_requested,)==0 || stp_atomic_load(e.port%.stats_result,) { #refer 0; }
+   []Stp_Endpoint_Protocol_Snapshot pool=[]Stp_Endpoint_Protocol_Snapshot.{(@Stp_Endpoint_Protocol_Snapshot)e.protocol_storage%,e.protocol_count%,};
+   n64 slot=0; dum slot<pool.m && stp_atomic_load(pool[slot].busy,) { slot+=1; }
+   sī slot==pool.m || stp_port_begin_stats(e.port%,)==0 { #refer 0; }
+   n64 started=stp_linux_now(); stp_linux_endpoint_sample_stats(loop,started,); @Stp_Endpoint_Protocol_Snapshot snapshot=pool[slot];
+   snapshot.generation%+=1; stp_atomic_store(snapshot.busy,1,); snapshot.connection_stats_count%=0; snapshot.unreliable_send_free_bytes_count%=0;
+   snapshot.current_connections_count%=0; snapshot.received_unreliable_messages_count%=0; snapshot.send_unreliable_rejected_count%=0;
+   snapshot.send_unreliable_oversized_count%=0; snapshot.send_unreliable_invalid_queue_count%=0;
+   dum n64 pi=0; pi<e.peers.m% {
+      @Stp_Endpoint_Peer p=(e.peers%)[pi];
+      sī p.active%==1 {
+         @Stp_Connection c=(@Stp_Connection)p.connection%;
+         sī c.association.state%!=4 {
+            dum n64 qi=0; qi<c.send.count% {
+               @Stp_Endpoint_Queue_Free free=(snapshot.unreliable_send_free_bytes%)[snapshot.unreliable_send_free_bytes_count%];
+               free.peer%=p.key%; free.queue%=qi; free.bytes%=stp_send_free_bytes(stp_connection_queue(c,qi,),); snapshot.unreliable_send_free_bytes_count%+=1; qi+=1;
+            }
+            sī c.association.state%==3 {
+               @Stp_Endpoint_Protocol_Peer row=(snapshot.connection_stats%)[snapshot.connection_stats_count%]; row.peer%=p.key%; stp_connection_stats(c,row.stats,);
+               row.stats.network_cpu_user_us%=loop.network_cpu_user_us%; row.stats.network_cpu_sys_us%=loop.network_cpu_sys_us%; snapshot.connection_stats_count%+=1;
+            }
+         }
+      } pi+=1;
+   }
+   snapshot.thread_stats%=loop.thread_stats%; snapshot.exchange_processing_ns%=stp_linux_now()-started; stp_atomic_add(e.protocol_leases,1,);
+   sī stp_port_publish_stats(e.port%,(@n8)snapshot,)==0 {
+      stp_atomic_store(snapshot.busy,0,); stp_atomic_add(e.protocol_leases,0xffff_ffff_ffff_ffff,); stp_atomic_store(e.port%.stats_active,0,); stp_atomic_store(e.port%.stats_requested,1,); #refer 0;
+   }
+   #refer 1;
+}
+prōcēdūra linux_endpoint_commands(@Stp_Linux_Endpoint loop; @Stp_Deadline deadline; -> n64;)
+{
+   n64 admitted=stp_endpoint_commands(loop.endpoint%,deadline,);
+   sī deadline.command_owed% || stp_deadline_expired(deadline,)==0 {
+      sī stp_linux_endpoint_protocol_stats(loop,) { admitted+=1; stp_deadline_admitted(deadline,); stp_deadline_sampled(deadline,stp_linux_now(),); }
+   } #refer admitted;
+}
+#invocā "../endpoint_input.lbc"
+prōcēdūra linux_receive_complete(@Stp_Linux_Endpoint loop; -> n1;)
+{ #refer stp_endpoint_owner_receive_complete(loop.endpoint%,loop.receive,); }
+#vulgā prōcēdūra stp_linux_endpoint_run_until(@Stp_Linux_Endpoint loop; n64 until;)
+{
+   sī loop.closed% { stp_linux_endpoint_close(loop,); #refer; } n64 now=stp_linux_now();
+   @Stp_Udp_Packet v4=campō_adlocā<Stp_Udp_Packet,>(1,).i; @Stp_Udp_Packet v6=campō_adlocā<Stp_Udp_Packet,>(1,).i;
+   n64 found=stp_udp_refresh_sources(loop.source,v4,v6,); @n8 a=0; @n8 b=0; sī found&1 { a=v4.ip[0]; } sī found&2 { b=v6.ip[0]; }
+   loop.has_known_good%=(n64)loop.source.has_known_good%; stp_copy(loop.known_good_ip[0],loop.source.known_good_ip[0],16,);
+   sī stp_endpoint_observe_sources(loop.endpoint%,a,b,now,) {
+      loop.pending_receive%=0; loop.receive_round%=0; loop.receiving%=1; loop.peer_remaining%=0; loop.active_retry_until%=0; loop.wakeup_ns%=now;
+      stp_endpoint_ready_update(loop.endpoint%,);
+   }
+   sī now>=until { #refer; }
+   @Stp_Endpoint e=loop.endpoint%; @Stp_Deadline d=campō_adlocā<Stp_Deadline,>(1,).i; stp_deadline_begin(d,until,now,); loop.calls%+=1;
+   dum stp_deadline_expired(d,)==0 {
+      sī stp_atomic_load(e.port%.stop,) { e.stopped%=1; loop.wakeup_ns%=0xffff_ffff_ffff_ffff; #refer; }
+      now=stp_linux_now(); stp_deadline_sampled(d,now,);
+      sī stp_deadline_expired(d,) { #refer; }
+      stp_endpoint_restart_expire(e,now,);
+      stp_endpoint_thread_iteration(loop.thread_stats,loop.last_loop_start_ns,now,);
+      sī loop.active_retry_until%>now {
+         n64 wait=loop.active_retry_until%; sī until<wait { wait=until; }
+         stp_linux_sleep_for(wait-now,); loop.waits%+=1;
+         now=stp_linux_now(); stp_deadline_sampled(d,now,);
+         sī now>=until { sī d.command_owed% { linux_endpoint_commands(loop,d,); } loop.wakeup_ns%=loop.active_retry_until%; #refer; }
+      }
+      n64 admitted=linux_endpoint_commands(loop,d,); sī stp_deadline_expired(d,) { loop.wakeup_ns%=stp_linux_now(); #refer; }
+      sī loop.receiving% {
+         dum loop.receive_round%<64 {
+            s64 got=0; sī loop.pending_receive%==0 {
+               got=stp_udp_recv(loop.socket%,loop.receive,);
+               sī got<0 {
+                  sī got!=-11 && got!=-4 && got!=-90 { loop.fatal_error%=got; stp_linux_endpoint_close(loop,); #refer; }
+                  sī got==-90 { loop.receive_round%+=1; } nisī { loop.receive_round%=64; }
+               } nisī { loop.pending_receive%=1; loop.receives%+=1; }
+               sī stp_deadline_sampled(d,loop.receive.timestamp_ns%,) { loop.wakeup_ns%=stp_linux_now(); #refer; }
+            }
+            sī loop.pending_receive%==1 {
+               // Peer maintenance may already own a completed message. Finish
+               // that older packet using its stored clock before admitting this one.
+               sī linux_receive_complete(loop,)==0 { loop.receive_round%=64; #dēsine; }
+               sī loop.receive.length%>=6 { loop.should_sleep%=0; } stp_endpoint_input(e,loop.receive,); loop.pending_receive%=2; stp_deadline_progressed(d,);
+            }
+            sī loop.pending_receive%==2 {
+               // Keep this already-fed packet across caller deadlines or unrelated
+               // lifecycle backpressure; never refeed it or consume the next one.
+               sī linux_receive_complete(loop,)==0 { loop.receive_round%=64; #dēsine; }
+               loop.pending_receive%=0; loop.receive_round%+=1;
+            }
+            sī stp_deadline_checkpoint(d,) { loop.wakeup_ns%=stp_linux_now(); #refer; }
+         }
+         loop.receiving%=0; loop.peer_remaining%=e.peers.m%; e.next_wakeup%=0xffff_ffff_ffff_ffff;
+      }
+      dum loop.peer_remaining% {
+         sī stp_deadline_checkpoint(d,) { loop.wakeup_ns%=stp_linux_now(); #refer; }
+         n64 slot=e.send_cursor%; e.send_cursor%=(slot+1) ? e.peers.m%; loop.peer_remaining%-=1;
+         n64 wake=linux_peer_service(loop,slot,stp_linux_now(),d,); sī loop.fatal_error% { stp_linux_endpoint_close(loop,); #refer; } sī wake<e.next_wakeup% { e.next_wakeup%=wake; } stp_deadline_progressed(d,);
+      }
+      loop.receiving%=1; loop.receive_round%=0; stp_endpoint_flush(e,); stp_endpoint_ready_update(e,); now=stp_linux_now(); stp_deadline_sampled(d,now,);
+      n64 wake=e.next_wakeup%; sī wake<=now { wake=now+500000; }
+      sī loop.should_sleep% {
+         n1 retry=0; dum n64 slot=0; slot<e.peers.m% {
+            @Stp_Endpoint_Peer peer=(e.peers%)[slot];
+            sī peer.active% && stp_connection_needs_active_retry((@Stp_Connection)peer.connection%,) { retry=1; } slot+=1;
+         }
+         sī retry { loop.active_retry_until%=now+500000; wake=loop.active_retry_until%; }
+      }
+      loop.wakeup_ns%=wake;
+      sī stp_deadline_expired(d,) { loop.should_sleep%=1; #refer; }
+      // No-spin HOL: retained input alone is not progress. Active backlog uses
+      // upstream's non-interruptible 500us quantum even if commands are queued.
+      sī loop.should_sleep% && loop.active_retry_until%<=now && (admitted==0 || (stp_ring_has_value(e.port%.control%,)==0 && stp_ring_has_value(e.port%.send%,)==0 && stp_atomic_load(e.port%.send_pending,)==0)) {
+         n64 protocol_due=wake; sī until<wake { wake=until; }
+         // A retained packet cannot use UDP readiness. Linux ppoll ignores fd=-1;
+         // app wake/stop and the same timer remain observable in either phase.
+         s64 wait_socket=loop.socket%; sī loop.pending_receive% { wait_socket=-1; }
+         sī wake>now { s64 waited=stp_network_wake_wait(e.port%.wake,wait_socket,wake-now,); loop.waits%+=1;
+            sī waited>=0 { stp_endpoint_owner_waited(e,now,protocol_due,stp_linux_now(),); } }
+      }
+      loop.should_sleep%=1;
+   }
+}
+#vulgā prōcēdūra stp_linux_endpoint_run_for(@Stp_Linux_Endpoint loop; n64 duration;)
+{ n64 now=stp_linux_now(); n64 until=now+duration; sī until<now { until=0xffff_ffff_ffff_ffff; } stp_linux_endpoint_run_until(loop,until,); }

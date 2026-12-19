@@ -1,0 +1,29 @@
+// association_race_api: the per-association command API as association_race.8
+// uses it, current form (key + handshake hash). association_race_run.sh swaps in
+// association_race_api_old.8 to build the same test against a base revision with
+// the key/generation-only API (8b71403d) and show the races there.
+#import ep "../stp/endpoint"
+#import msg "../stp/message"
+#import ctx "../stp/context"
+
+func race_named() bool { return true }
+func race_disconnect(e *ep.Stp_Endpoint, key *ep.Stp_Endpoint_Key, hash [*]uint8) bool {
+    return ep.stp_endpoint_try_disconnect(e, key, hash)
+}
+func race_send(e *ep.Stp_Endpoint, m *msg.Stp_Message, key *ep.Stp_Endpoint_Key, hash [*]uint8, token uint64) bool {
+    return msg.stp_message_send(e, m, key, hash, 0, 0, token)
+}
+func race_receive_maximum(e *ep.Stp_Endpoint, key *ep.Stp_Endpoint_Key, hash [*]uint8, generation uint64, bytes uint64, token uint64) bool {
+    return ep.stp_endpoint_try_receive_maximum(e, key, hash, bytes, token)
+}
+func race_stale_disconnects(e *ep.Stp_Endpoint) uint64 { return e.stale_disconnects }
+// Context identities and listening: this tree takes no identities at context
+// init; a side listens on its key and connects from it explicitly.
+func race_required_bytes(c *ctx.Stp_Context_Config) uint64 { return ctx.stp_context_required_bytes(c) }
+func race_context_init(context *ctx.Stp_Context, memory [*]uint8, c *ctx.Stp_Context_Config, id *ep.Stp_Endpoint_Identity) bool {
+    return ctx.stp_context_init(context, memory, c)
+}
+func race_listen(e *ep.Stp_Endpoint, id *ep.Stp_Endpoint_Identity) bool { return ep.stp_endpoint_try_listen(e, id) }
+func race_connect(e *ep.Stp_Endpoint, id *ep.Stp_Endpoint_Identity, remote *ep.Stp_Endpoint_Address) bool {
+    return ep.stp_endpoint_try_connect(e, id, remote)
+}

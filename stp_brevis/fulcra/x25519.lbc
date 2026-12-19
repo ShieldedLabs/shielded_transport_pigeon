@@ -1,0 +1,657 @@
+// Pure Brevis X25519, independently implemented from RFC 7748 section 5.
+// Scalars clamped, peer high bit ignored, noncanonical peer u reduced mod p as
+// RFC 7748 requires. All-zero shared secret is rejected. Caller supplies readable
+// 32-byte secret/public and writable 32-byte output; these fixed-size APIs cannot
+// validate memory extents, transport checks length. Output may alias either input.
+// All ladder scratch is wiped before return.
+//
+// FIELD GF(2^255-19): 10 unsigned n64 limbs, radix 2^25.5 (ref10 layout):
+// limb k holds bits [off(k), off(k+1)) of the value, off = 0,26,51,77,102,128,
+// 153,179,204,230,255, width w_k = 26 for even k and 25 for odd k. Only plain
+// 64-bit multiplies/shifts/adds: no 128-bit product, no signed shift, so the
+// same code is exact on x86-64 and on 64-bit RISC-V (Serenum isa1/isa2).
+//
+// CONSTANT TIME. Every branch and every memory index in this file depends only
+// on public loop counters, limb numbers or the public 255-step ladder position,
+// never on a secret scalar bit or a field value. The ladder swap is an
+// arithmetic mask (0 - bit) XOR swap. Canonicalization is branch-free. Only the
+// final all-zero rejection compares a result, which RFC 7748 makes public.
+//
+// LIMB BOUNDS (a proof; the oracle test transport_stp/bench/x25519/xtest.lbc
+// also exercises extreme limbs, but correctness does not rest on it).
+// Invariant C ("carried"): limb_k < 2^w_k for k != 1, and limb_1 < 2^25 + 2^19.
+// Every field operation below takes C inputs and returns C outputs:
+//  * stp_fe_carry, given limbs < 2^62: each carry c_k = t_k >> w_k < 2^37, so
+//    t_{k+1} + c_k < 2^63; the top carry c_9 < 2^39 folds as 19*c_9 < 2^44 into
+//    the masked limb_0 (< 2^26), its carry is < 2^18 + 1, so the final
+//    limb_1 < 2^25 + 2^19. All other limbs are masked to their width. -> C.
+//  * add: C + C < 2^27 + 2^20 per limb, then carry. -> C.
+//  * sub: a + 2p - b. 2p limbs are 2^27-38 (k=0), 2^27-2 (even), 2^26-2 (odd),
+//    each >= the C bound of b_k (2^26, 2^26, 2^25 + 2^19), so no limb underflows;
+//    sum < 2^28, then carry. -> C.
+//  * mul: C limbs are < 2^26.01. A term of t_k is f_i*g_j times at most
+//    2*19 = 38 < 2^5.25, so < 2^57.3; ten terms < 2^60.7 < 2^62; then carry. -> C.
+//  * sq: the same integers t_k as mul(f,f), regrouped; at most six terms each
+//    < 76*2^50.1 or 38*2^52 < 2^57.3, sum < 2^60 < 2^62; then carry. -> C.
+//  * mul121665: limb*121665 < 2^26.01 * 2^17 < 2^44; then carry. -> C.
+//  * cswap/copy move whole C limbs. load extracts width-limited bits. -> C.
+//  * canon: on a C input one carry pass leaves EVERY limb strictly below 2^w_k
+//    (limb_0 < 2^26 never carries, limb_1 < 2^26 carries at most 1, so each
+//    later carry is <= 1; a top carry of 1 requires limbs 2..9 to wrap to 0
+//    and limb_1 to drop below 2^19, so the 19 fold cannot push limb_1 to 2^25).
+//    The value h is then < 2^255 < 2p. q = (h + 19) >> 255 is 1 exactly when
+//    h >= p; adding 19q and dropping bit 255 yields h - q*p, canonical. A
+//    second carry pass is kept as margin; it is a no-op on such limbs.
+#sī (TARGET_CPU_AMD64)
+// AMD64 FIELD: radix 2^51, limbs 0..4 of the [10]n64 (5..9 stay zero), so the
+// same element storage, ladder and inversion code serve both representations.
+// mul/sq/mul121665 are assembly using the 64x64->128 mul (constant time; no
+// branch or address depends on data); add/sub/carry/canon are Brevis.
+// Invariant R ("reduced"): mul/sq/mul121665 outputs have limbs < 2^51 + 2^13
+// (limb_1 takes the final fold; the others are masked). Bounds:
+//  * add: R + R < 2^52.1, no carry. sub: a + 2p - b with 2p limbs 2^52-38,
+//    2^52-2 >= any R limb of b, so no underflow; < 2^53.1, no carry. Every
+//    add/sub input is an R output (or a loaded/constant limb < 2^51), never a
+//    raw add/sub result, and every mul/sq input is R, add or sub (< 2^53.1).
+//  * mul: a term a_i*19*b_j < 2^53.1 * 2^57.4 = 2^110.5, five terms < 2^113, so
+//    carries t_k >> 51 < 2^62 fit; t_4 has no 19 factor (< 2^108.5), its carry
+//    < 2^57.6 times 19 < 2^62 folds into the masked limb_0. -> R.
+//  * sq: at most three terms 38*a_i*a_j < 2^111.5, sum < 2^113. -> R as mul.
+//  * mul121665: < 2^53.1 * 2^17. -> R.
+//  * canon: three carry passes leave every limb < 2^51 (value < 2^255 < 2p);
+//    q = (h + 19) >> 255 is 1 exactly when h >= p, then h + 19q mod 2^255.
+// out = a*b. Brevis ABI: rbx=out, rsi=a, rdi=b; rax/rcx/rdx scratch, cleared.
+#vulgā prōcēdūra compīlāta stp_fe51_mul(@n64 out; @n64 a; @n64 b;)
+***
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rax, [rsi + 0]
+    mul qword ptr [rdi + 0]
+    mov r8, rax
+    mov r9, rdx
+    mov rax, [rdi + 32]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 8]
+    add r8, rax
+    adc r9, rdx
+    mov rax, [rdi + 24]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 16]
+    add r8, rax
+    adc r9, rdx
+    mov rax, [rdi + 16]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 24]
+    add r8, rax
+    adc r9, rdx
+    mov rax, [rdi + 8]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 32]
+    add r8, rax
+    adc r9, rdx
+    mov rax, [rsi + 0]
+    mul qword ptr [rdi + 8]
+    mov r10, rax
+    mov r11, rdx
+    mov rax, [rsi + 8]
+    mul qword ptr [rdi + 0]
+    add r10, rax
+    adc r11, rdx
+    mov rax, [rdi + 32]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 16]
+    add r10, rax
+    adc r11, rdx
+    mov rax, [rdi + 24]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 24]
+    add r10, rax
+    adc r11, rdx
+    mov rax, [rdi + 16]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 32]
+    add r10, rax
+    adc r11, rdx
+    mov rax, [rsi + 0]
+    mul qword ptr [rdi + 16]
+    mov r12, rax
+    mov r13, rdx
+    mov rax, [rsi + 8]
+    mul qword ptr [rdi + 8]
+    add r12, rax
+    adc r13, rdx
+    mov rax, [rsi + 16]
+    mul qword ptr [rdi + 0]
+    add r12, rax
+    adc r13, rdx
+    mov rax, [rdi + 32]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 24]
+    add r12, rax
+    adc r13, rdx
+    mov rax, [rdi + 24]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 32]
+    add r12, rax
+    adc r13, rdx
+    mov rax, [rsi + 0]
+    mul qword ptr [rdi + 24]
+    mov r14, rax
+    mov r15, rdx
+    mov rax, [rsi + 8]
+    mul qword ptr [rdi + 16]
+    add r14, rax
+    adc r15, rdx
+    mov rax, [rsi + 16]
+    mul qword ptr [rdi + 8]
+    add r14, rax
+    adc r15, rdx
+    mov rax, [rsi + 24]
+    mul qword ptr [rdi + 0]
+    add r14, rax
+    adc r15, rdx
+    mov rax, [rdi + 32]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 32]
+    add r14, rax
+    adc r15, rdx
+    mov rax, [rsi + 0]
+    mul qword ptr [rdi + 32]
+    mov rcx, rax
+    mov rbp, rdx
+    mov rax, [rsi + 8]
+    mul qword ptr [rdi + 24]
+    add rcx, rax
+    adc rbp, rdx
+    mov rax, [rsi + 16]
+    mul qword ptr [rdi + 16]
+    add rcx, rax
+    adc rbp, rdx
+    mov rax, [rsi + 24]
+    mul qword ptr [rdi + 8]
+    add rcx, rax
+    adc rbp, rdx
+    mov rax, [rsi + 32]
+    mul qword ptr [rdi + 0]
+    add rcx, rax
+    adc rbp, rdx
+    mov rsi, 0x7ffffffffffff
+    shld r9, r8, 13
+    and r8, rsi
+    add r10, r9
+    adc r11, 0
+    shld r11, r10, 13
+    and r10, rsi
+    add r12, r11
+    adc r13, 0
+    shld r13, r12, 13
+    and r12, rsi
+    add r14, r13
+    adc r15, 0
+    shld r15, r14, 13
+    and r14, rsi
+    add rcx, r15
+    adc rbp, 0
+    shld rbp, rcx, 13
+    and rcx, rsi
+    imul rbp, rbp, 19
+    add r8, rbp
+    mov rax, r8
+    shr rax, 51
+    and r8, rsi
+    add r10, rax
+    mov [rbx + 0], r8
+    mov [rbx + 8], r10
+    mov [rbx + 16], r12
+    mov [rbx + 24], r14
+    mov [rbx + 32], rcx
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    ret
+***
+// out = a^2 (rbx=out, rsi=a).
+#vulgā prōcēdūra compīlāta stp_fe51_sq(@n64 out; @n64 a;)
+***
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rax, [rsi + 0]
+    mul qword ptr [rsi + 0]
+    mov r8, rax
+    mov r9, rdx
+    mov rax, [rsi + 32]
+    imul rax, rax, 38
+    mul qword ptr [rsi + 8]
+    add r8, rax
+    adc r9, rdx
+    mov rax, [rsi + 16]
+    imul rax, rax, 38
+    mul qword ptr [rsi + 24]
+    add r8, rax
+    adc r9, rdx
+    mov rax, [rsi + 0]
+    add rax, rax
+    mul qword ptr [rsi + 8]
+    mov r10, rax
+    mov r11, rdx
+    mov rax, [rsi + 32]
+    imul rax, rax, 38
+    mul qword ptr [rsi + 16]
+    add r10, rax
+    adc r11, rdx
+    mov rax, [rsi + 24]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 24]
+    add r10, rax
+    adc r11, rdx
+    mov rax, [rsi + 0]
+    add rax, rax
+    mul qword ptr [rsi + 16]
+    mov r12, rax
+    mov r13, rdx
+    mov rax, [rsi + 8]
+    mul qword ptr [rsi + 8]
+    add r12, rax
+    adc r13, rdx
+    mov rax, [rsi + 32]
+    imul rax, rax, 38
+    mul qword ptr [rsi + 24]
+    add r12, rax
+    adc r13, rdx
+    mov rax, [rsi + 0]
+    add rax, rax
+    mul qword ptr [rsi + 24]
+    mov r14, rax
+    mov r15, rdx
+    mov rax, [rsi + 8]
+    add rax, rax
+    mul qword ptr [rsi + 16]
+    add r14, rax
+    adc r15, rdx
+    mov rax, [rsi + 32]
+    imul rax, rax, 19
+    mul qword ptr [rsi + 32]
+    add r14, rax
+    adc r15, rdx
+    mov rax, [rsi + 0]
+    add rax, rax
+    mul qword ptr [rsi + 32]
+    mov rcx, rax
+    mov rbp, rdx
+    mov rax, [rsi + 8]
+    add rax, rax
+    mul qword ptr [rsi + 24]
+    add rcx, rax
+    adc rbp, rdx
+    mov rax, [rsi + 16]
+    mul qword ptr [rsi + 16]
+    add rcx, rax
+    adc rbp, rdx
+    mov rsi, 0x7ffffffffffff
+    shld r9, r8, 13
+    and r8, rsi
+    add r10, r9
+    adc r11, 0
+    shld r11, r10, 13
+    and r10, rsi
+    add r12, r11
+    adc r13, 0
+    shld r13, r12, 13
+    and r12, rsi
+    add r14, r13
+    adc r15, 0
+    shld r15, r14, 13
+    and r14, rsi
+    add rcx, r15
+    adc rbp, 0
+    shld rbp, rcx, 13
+    and rcx, rsi
+    imul rbp, rbp, 19
+    add r8, rbp
+    mov rax, r8
+    shr rax, 51
+    and r8, rsi
+    add r10, rax
+    mov [rbx + 0], r8
+    mov [rbx + 8], r10
+    mov [rbx + 16], r12
+    mov [rbx + 24], r14
+    mov [rbx + 32], rcx
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    ret
+***
+// out = 121665*a (rbx=out, rsi=a).
+#vulgā prōcēdūra compīlāta stp_fe51_mul121665(@n64 out; @n64 a;)
+***
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov eax, 121665
+    mul qword ptr [rsi + 0]
+    mov r8, rax
+    mov r9, rdx
+    mov eax, 121665
+    mul qword ptr [rsi + 8]
+    mov r10, rax
+    mov r11, rdx
+    mov eax, 121665
+    mul qword ptr [rsi + 16]
+    mov r12, rax
+    mov r13, rdx
+    mov eax, 121665
+    mul qword ptr [rsi + 24]
+    mov r14, rax
+    mov r15, rdx
+    mov eax, 121665
+    mul qword ptr [rsi + 32]
+    mov rcx, rax
+    mov rbp, rdx
+    mov rsi, 0x7ffffffffffff
+    shld r9, r8, 13
+    and r8, rsi
+    add r10, r9
+    adc r11, 0
+    shld r11, r10, 13
+    and r10, rsi
+    add r12, r11
+    adc r13, 0
+    shld r13, r12, 13
+    and r12, rsi
+    add r14, r13
+    adc r15, 0
+    shld r15, r14, 13
+    and r14, rsi
+    add rcx, r15
+    adc rbp, 0
+    shld rbp, rcx, 13
+    and rcx, rsi
+    imul rbp, rbp, 19
+    add r8, rbp
+    mov rax, r8
+    shr rax, 51
+    and r8, rsi
+    add r10, rax
+    mov [rbx + 0], r8
+    mov [rbx + 8], r10
+    mov [rbx + 16], r12
+    mov [rbx + 24], r14
+    mov [rbx + 32], rcx
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    ret
+***
+#vulgā prōcēdūra stp_fe_carry(@[10]n64 a;) {
+ n64 m = 0x7_ffff_ffff_ffff; n64 c = 0;
+ dum n64 k = 0; k < 5 { n64 t = a[k]% + c; a[k]% = t & m; c = t >> 51; k += 1; }
+ n64 t = a[0]% + 19 * c; a[0]% = t & m; a[1]% = a[1]% + (t >> 51);
+}
+#vulgā prōcēdūra stp_fe_add(@[10]n64 out; @[10]n64 a; @[10]n64 b;) {
+ dum n64 i = 0; i < 5 { out[i]% = a[i]% + b[i]%; i += 1; }
+}
+#vulgā prōcēdūra stp_fe_sub(@[10]n64 out; @[10]n64 a; @[10]n64 b;) {
+ out[0]% = a[0]% + 0xf_ffff_ffff_ffda - b[0]%;
+ dum n64 i = 1; i < 5 { out[i]% = a[i]% + 0xf_ffff_ffff_fffe - b[i]%; i += 1; }
+}
+#vulgā prōcēdūra stp_fe_mul(@[10]n64 out; @[10]n64 a; @[10]n64 b;) { stp_fe51_mul((@n64)out,(@n64)a,(@n64)b,); }
+#vulgā prōcēdūra stp_fe_sq(@[10]n64 out; @[10]n64 a;) { stp_fe51_sq((@n64)out,(@n64)a,); }
+#vulgā prōcēdūra stp_fe_mul121665(@[10]n64 out; @[10]n64 a;) { stp_fe51_mul121665((@n64)out,(@n64)a,); }
+// Constant-time conditional swap; bit must be 0 or 1.
+#vulgā prōcēdūra stp_fe_cswap(@[10]n64 a; @[10]n64 b; n64 bit;) {
+ n64 mask = 0 - bit;
+ dum n64 i = 0; i < 5 { n64 t = mask & (a[i]% ^ b[i]%); a[i]% = a[i]% ^ t; b[i]% = b[i]% ^ t; i += 1; }
+}
+#vulgā prōcēdūra stp_fe_copy(@[10]n64 out; @[10]n64 a;) { dum n64 i = 0; i < 5 { out[i]% = a[i]%; i += 1; } }
+prōcēdūra stp_fe_word(@n8 bytes32; n64 w; -> n64;) {
+ n64 v = 0; dum n64 j = 0; j < 8 { v = v | ((n64)(bytes32 + (@n8)(8 * w + j))% << (8 * j)); j += 1; } #refer v;
+}
+// 255 low bits of a little-endian 32-byte string; bit 255 is ignored.
+#vulgā prōcēdūra stp_fe_load(@[10]n64 a; @n8 bytes32;) {
+ n64 m = 0x7_ffff_ffff_ffff;
+ n64 w0 = stp_fe_word(bytes32,0,); n64 w1 = stp_fe_word(bytes32,1,); n64 w2 = stp_fe_word(bytes32,2,); n64 w3 = stp_fe_word(bytes32,3,);
+ a[0]% = w0 & m; a[1]% = ((w0 >> 51) | (w1 << 13)) & m; a[2]% = ((w1 >> 38) | (w2 << 26)) & m;
+ a[3]% = ((w2 >> 25) | (w3 << 39)) & m; a[4]% = (w3 >> 12) & m;
+}
+// Reduce an element in place to its canonical representative < p.
+#vulgā prōcēdūra stp_fe_canon(@[10]n64 a;) {
+ stp_fe_carry(a,); stp_fe_carry(a,); stp_fe_carry(a,);
+ n64 q = (a[0]% + 19) >> 51;
+ dum n64 k = 1; k < 5 { q = (a[k]% + q) >> 51; k += 1; }
+ n64 c = a[0]% + 19 * q;
+ dum n64 k = 0; k < 5 { a[k]% = c & 0x7_ffff_ffff_ffff; c = c >> 51; sī k < 4 { c += a[k + 1]%; } k += 1; }
+}
+// Canonicalize a (in place) and write it as 32 little-endian bytes.
+#vulgā prōcēdūra stp_fe_store(@[10]n64 a; @n8 out32;) {
+ stp_fe_canon(a,);
+ n64 w0 = a[0]% | (a[1]% << 51); n64 w1 = (a[1]% >> 13) | (a[2]% << 38);
+ n64 w2 = (a[2]% >> 26) | (a[3]% << 25); n64 w3 = (a[3]% >> 39) | (a[4]% << 12);
+ dum n64 j = 0; j < 8 {
+  (out32 + (@n8)j)% = (n8)((w0 >> (8 * j)) & 255); (out32 + (@n8)(8 + j))% = (n8)((w1 >> (8 * j)) & 255);
+  (out32 + (@n8)(16 + j))% = (n8)((w2 >> (8 * j)) & 255); (out32 + (@n8)(24 + j))% = (n8)((w3 >> (8 * j)) & 255); j += 1;
+ }
+}
+#nisī
+#vulgā prōcēdūra stp_fe_carry(@[10]n64 a;) {
+ n64 t0 = a[0]%; n64 t1 = a[1]%; n64 t2 = a[2]%; n64 t3 = a[3]%; n64 t4 = a[4]%; n64 t5 = a[5]%; n64 t6 = a[6]%; n64 t7 = a[7]%; n64 t8 = a[8]%; n64 t9 = a[9]%;
+ n64 c = t0 >> 26; t0 &= 0x3ffffff; t1 += c; c = t1 >> 25; t1 &= 0x1ffffff; t2 += c;
+ c = t2 >> 26; t2 &= 0x3ffffff; t3 += c; c = t3 >> 25; t3 &= 0x1ffffff; t4 += c;
+ c = t4 >> 26; t4 &= 0x3ffffff; t5 += c; c = t5 >> 25; t5 &= 0x1ffffff; t6 += c;
+ c = t6 >> 26; t6 &= 0x3ffffff; t7 += c; c = t7 >> 25; t7 &= 0x1ffffff; t8 += c;
+ c = t8 >> 26; t8 &= 0x3ffffff; t9 += c; c = t9 >> 25; t9 &= 0x1ffffff; t0 += 19 * c;
+ c = t0 >> 26; t0 &= 0x3ffffff; t1 += c;
+ a[0]% = t0; a[1]% = t1; a[2]% = t2; a[3]% = t3; a[4]% = t4; a[5]% = t5; a[6]% = t6; a[7]% = t7; a[8]% = t8; a[9]% = t9;
+}
+#vulgā prōcēdūra stp_fe_add(@[10]n64 out; @[10]n64 a; @[10]n64 b;) {
+ dum n64 i = 0; i < 10 { out[i]% = a[i]% + b[i]%; i += 1; } stp_fe_carry(out,);
+}
+// a + 2p - b, see the sub bound above.
+#vulgā prōcēdūra stp_fe_sub(@[10]n64 out; @[10]n64 a; @[10]n64 b;) {
+ out[0]% = a[0]% + 0x7ffffda - b[0]%;
+ out[1]% = a[1]% + 0x3fffffe - b[1]%; out[2]% = a[2]% + 0x7fffffe - b[2]%;
+ out[3]% = a[3]% + 0x3fffffe - b[3]%; out[4]% = a[4]% + 0x7fffffe - b[4]%;
+ out[5]% = a[5]% + 0x3fffffe - b[5]%; out[6]% = a[6]% + 0x7fffffe - b[6]%;
+ out[7]% = a[7]% + 0x3fffffe - b[7]%; out[8]% = a[8]% + 0x7fffffe - b[8]%;
+ out[9]% = a[9]% + 0x3fffffe - b[9]%;
+ stp_fe_carry(out,);
+}
+// Inputs are read into locals before out is written, so out may alias a or b.
+#vulgā prōcēdūra stp_fe_mul(@[10]n64 out; @[10]n64 a; @[10]n64 b;) {
+ n64 f0 = a[0]%; n64 f1 = a[1]%; n64 f2 = a[2]%; n64 f3 = a[3]%; n64 f4 = a[4]%; n64 f5 = a[5]%; n64 f6 = a[6]%; n64 f7 = a[7]%; n64 f8 = a[8]%; n64 f9 = a[9]%;
+ n64 g0 = b[0]%; n64 g1 = b[1]%; n64 g2 = b[2]%; n64 g3 = b[3]%; n64 g4 = b[4]%; n64 g5 = b[5]%; n64 g6 = b[6]%; n64 g7 = b[7]%; n64 g8 = b[8]%; n64 g9 = b[9]%;
+ n64 h1 = 19 * g1; n64 h2 = 19 * g2; n64 h3 = 19 * g3; n64 h4 = 19 * g4; n64 h5 = 19 * g5; n64 h6 = 19 * g6; n64 h7 = 19 * g7; n64 h8 = 19 * g8; n64 h9 = 19 * g9;
+ n64 d1 = 2 * f1; n64 d3 = 2 * f3; n64 d5 = 2 * f5; n64 d7 = 2 * f7; n64 d9 = 2 * f9;
+ out[0]% = f0 * g0 + d1 * h9 + f2 * h8 + d3 * h7 + f4 * h6 + d5 * h5 + f6 * h4 + d7 * h3 + f8 * h2 + d9 * h1;
+ out[1]% = f0 * g1 + f1 * g0 + f2 * h9 + f3 * h8 + f4 * h7 + f5 * h6 + f6 * h5 + f7 * h4 + f8 * h3 + f9 * h2;
+ out[2]% = f0 * g2 + d1 * g1 + f2 * g0 + d3 * h9 + f4 * h8 + d5 * h7 + f6 * h6 + d7 * h5 + f8 * h4 + d9 * h3;
+ out[3]% = f0 * g3 + f1 * g2 + f2 * g1 + f3 * g0 + f4 * h9 + f5 * h8 + f6 * h7 + f7 * h6 + f8 * h5 + f9 * h4;
+ out[4]% = f0 * g4 + d1 * g3 + f2 * g2 + d3 * g1 + f4 * g0 + d5 * h9 + f6 * h8 + d7 * h7 + f8 * h6 + d9 * h5;
+ out[5]% = f0 * g5 + f1 * g4 + f2 * g3 + f3 * g2 + f4 * g1 + f5 * g0 + f6 * h9 + f7 * h8 + f8 * h7 + f9 * h6;
+ out[6]% = f0 * g6 + d1 * g5 + f2 * g4 + d3 * g3 + f4 * g2 + d5 * g1 + f6 * g0 + d7 * h9 + f8 * h8 + d9 * h7;
+ out[7]% = f0 * g7 + f1 * g6 + f2 * g5 + f3 * g4 + f4 * g3 + f5 * g2 + f6 * g1 + f7 * g0 + f8 * h9 + f9 * h8;
+ out[8]% = f0 * g8 + d1 * g7 + f2 * g6 + d3 * g5 + f4 * g4 + d5 * g3 + f6 * g2 + d7 * g1 + f8 * g0 + d9 * h9;
+ out[9]% = f0 * g9 + f1 * g8 + f2 * g7 + f3 * g6 + f4 * g5 + f5 * g4 + f6 * g3 + f7 * g2 + f8 * g1 + f9 * g0;
+ stp_fe_carry(out,);
+}
+// out = a^2: exactly the integers mul(a,a) forms before its carry (2x and 19x
+// cross terms merged), so sq and mul agree bit for bit; xtest checks that.
+#vulgā prōcēdūra stp_fe_sq(@[10]n64 out; @[10]n64 a;) {
+ n64 f0 = a[0]%; n64 f1 = a[1]%; n64 f2 = a[2]%; n64 f3 = a[3]%; n64 f4 = a[4]%; n64 f5 = a[5]%; n64 f6 = a[6]%; n64 f7 = a[7]%; n64 f8 = a[8]%; n64 f9 = a[9]%;
+ n64 f0_2 = 2 * f0; n64 f1_2 = 2 * f1; n64 f2_2 = 2 * f2; n64 f3_2 = 2 * f3; n64 f4_2 = 2 * f4; n64 f5_2 = 2 * f5; n64 f6_2 = 2 * f6; n64 f7_2 = 2 * f7;
+ n64 f5_38 = 38 * f5; n64 f6_19 = 19 * f6; n64 f7_38 = 38 * f7; n64 f8_19 = 19 * f8; n64 f9_38 = 38 * f9;
+ out[0]% = f0 * f0 + f1_2 * f9_38 + f2_2 * f8_19 + f3_2 * f7_38 + f4_2 * f6_19 + f5 * f5_38;
+ out[1]% = f0_2 * f1 + f2 * f9_38 + f3_2 * f8_19 + f4 * f7_38 + f5_2 * f6_19;
+ out[2]% = f0_2 * f2 + f1_2 * f1 + f3_2 * f9_38 + f4_2 * f8_19 + f5_2 * f7_38 + f6 * f6_19;
+ out[3]% = f0_2 * f3 + f1_2 * f2 + f4 * f9_38 + f5_2 * f8_19 + f6 * f7_38;
+ out[4]% = f0_2 * f4 + f1_2 * f3_2 + f2 * f2 + f5_2 * f9_38 + f6_2 * f8_19 + f7 * f7_38;
+ out[5]% = f0_2 * f5 + f1_2 * f4 + f2_2 * f3 + f6 * f9_38 + f7_2 * f8_19;
+ out[6]% = f0_2 * f6 + f1_2 * f5_2 + f2_2 * f4 + f3_2 * f3 + f7_2 * f9_38 + f8 * f8_19;
+ out[7]% = f0_2 * f7 + f1_2 * f6 + f2_2 * f5 + f3_2 * f4 + f8 * f9_38;
+ out[8]% = f0_2 * f8 + f1_2 * f7_2 + f2_2 * f6 + f3_2 * f5_2 + f4 * f4 + f9 * f9_38;
+ out[9]% = f0_2 * f9 + f1_2 * f8 + f2_2 * f7 + f3_2 * f6 + f4_2 * f5;
+ stp_fe_carry(out,);
+}
+#vulgā prōcēdūra stp_fe_mul121665(@[10]n64 out; @[10]n64 a;) {
+ dum n64 i = 0; i < 10 { out[i]% = a[i]% * 121665; i += 1; } stp_fe_carry(out,);
+}
+// Constant-time conditional swap; bit must be 0 or 1.
+#vulgā prōcēdūra stp_fe_cswap(@[10]n64 a; @[10]n64 b; n64 bit;) {
+ n64 mask = 0 - bit;
+ dum n64 i = 0; i < 10 { n64 t = mask & (a[i]% ^ b[i]%); a[i]% = a[i]% ^ t; b[i]% = b[i]% ^ t; i += 1; }
+}
+#vulgā prōcēdūra stp_fe_copy(@[10]n64 out; @[10]n64 a;) { dum n64 i = 0; i < 10 { out[i]% = a[i]%; i += 1; } }
+prōcēdūra stp_fe_off(n64 k; -> n64;) { #refer k * 25 + (k + 1) / 2; }
+// 255 low bits of a little-endian 32-byte string; bit 255 is ignored.
+#vulgā prōcēdūra stp_fe_load(@[10]n64 a; @n8 bytes32;) {
+ dum n64 k = 0; k < 10 {
+  n64 lo = stp_fe_off(k,); n64 width = stp_fe_off(k + 1,) - lo;
+  n64 v = 0; n64 j = 0;
+  dum j < 5 && lo / 8 + j < 32 { v = v | ((n64)(bytes32 + (@n8)(lo / 8 + j))% << (8 * j)); j += 1; }
+  a[k]% = (v >> (lo & 7)) & ((1 << width) - 1); k += 1;
+ }
+}
+// Reduce a C-form element in place to its canonical representative < p.
+#vulgā prōcēdūra stp_fe_canon(@[10]n64 a;) {
+ stp_fe_carry(a,); stp_fe_carry(a,);
+ n64 q = (a[0]% + 19) >> 26;
+ dum n64 k = 1; k < 10 { q = (a[k]% + q) >> (26 - (k & 1)); k += 1; }
+ n64 c = a[0]% + 19 * q;
+ dum n64 k = 0; k < 10 {
+  n64 w = 26 - (k & 1); a[k]% = c & ((1 << w) - 1);
+  c = c >> w; sī k < 9 { c += a[k + 1]%; }
+  k += 1;
+ }
+}
+// Canonicalize a (in place) and write it as 32 little-endian bytes.
+#vulgā prōcēdūra stp_fe_store(@[10]n64 a; @n8 out32;) {
+ stp_fe_canon(a,);
+ dum n64 i = 0; i < 32 { (out32 + (@n8)i)% = 0; i += 1; }
+ dum n64 k = 0; k < 10 {
+  n64 lo = stp_fe_off(k,); n64 v = a[k]% << (lo & 7); n64 j = 0;
+  dum j < 5 && lo / 8 + j < 32 { (out32 + (@n8)(lo / 8 + j))% = (out32 + (@n8)(lo / 8 + j))% | (n8)((v >> (8 * j)) & 255); j += 1; }
+  k += 1;
+ }
+}
+#fīnis
+// out = a^(2^n), n >= 1.
+#vulgā prōcēdūra stp_fe_sqn(@[10]n64 out; @[10]n64 a; n64 n;) {
+ stp_fe_sq(out,a,); dum n64 i = 1; i < n { stp_fe_sq(out,out,); i += 1; }
+}
+// z^(p-2) = z^(2^255-21) by the ref10 addition chain: 254 squarings, 11 products.
+// The incremental form (x25519_incremental.lbc) runs the same chain.
+#vulgā plexus Stp_Fe_Invert { [10]n64 z2; [10]n64 z9; [10]n64 z11; [10]n64 z_5_0; [10]n64 z_10_0; [10]n64 z_20_0; [10]n64 z_50_0; [10]n64 z_100_0; [10]n64 t; }
+#vulgā prōcēdūra stp_fe_invert(@[10]n64 out; @[10]n64 z; @Stp_Fe_Invert r;) {
+ stp_fe_sq(r.z2,z,);
+ stp_fe_sqn(r.t,r.z2,2,); stp_fe_mul(r.z9,r.t,z,);
+ stp_fe_mul(r.z11,r.z9,r.z2,);
+ stp_fe_sq(r.t,r.z11,); stp_fe_mul(r.z_5_0,r.t,r.z9,);
+ stp_fe_sqn(r.t,r.z_5_0,5,); stp_fe_mul(r.z_10_0,r.t,r.z_5_0,);
+ stp_fe_sqn(r.t,r.z_10_0,10,); stp_fe_mul(r.z_20_0,r.t,r.z_10_0,);
+ stp_fe_sqn(r.t,r.z_20_0,20,); stp_fe_mul(r.t,r.t,r.z_20_0,);
+ stp_fe_sqn(r.t,r.t,10,); stp_fe_mul(r.z_50_0,r.t,r.z_10_0,);
+ stp_fe_sqn(r.t,r.z_50_0,50,); stp_fe_mul(r.z_100_0,r.t,r.z_50_0,);
+ stp_fe_sqn(r.t,r.z_100_0,100,); stp_fe_mul(r.t,r.t,r.z_100_0,);
+ stp_fe_sqn(r.t,r.t,50,); stp_fe_mul(r.t,r.t,r.z_50_0,);
+ stp_fe_sqn(r.t,r.t,5,); stp_fe_mul(out,r.t,r.z11,);
+}
+// One Montgomery ladder step (RFC 7748 section 5) on C-form x2,z2,x3,z3, after
+// the caller's conditional swap. The incremental form runs the same sequence.
+#vulgā plexus Stp_Fe_Ladder { [10]n64 x1; [10]n64 x2; [10]n64 z2; [10]n64 x3; [10]n64 z3; [10]n64 a; [10]n64 aa; [10]n64 b; [10]n64 bb; [10]n64 e; [10]n64 c; [10]n64 d; [10]n64 da; [10]n64 cb; [10]n64 t; }
+#vulgā prōcēdūra stp_fe_ladder_step(@Stp_Fe_Ladder s;) {
+ stp_fe_add(s.a,s.x2,s.z2,); stp_fe_sq(s.aa,s.a,);
+ stp_fe_sub(s.b,s.x2,s.z2,); stp_fe_sq(s.bb,s.b,); stp_fe_sub(s.e,s.aa,s.bb,);
+ stp_fe_add(s.c,s.x3,s.z3,); stp_fe_sub(s.d,s.x3,s.z3,);
+ stp_fe_mul(s.da,s.d,s.a,); stp_fe_mul(s.cb,s.c,s.b,);
+ stp_fe_add(s.t,s.da,s.cb,); stp_fe_sq(s.x3,s.t,);
+ stp_fe_sub(s.t,s.da,s.cb,); stp_fe_sq(s.z3,s.t,); stp_fe_mul(s.z3,s.z3,s.x1,);
+ stp_fe_mul(s.x2,s.aa,s.bb,); stp_fe_mul121665(s.t,s.e,); stp_fe_add(s.t,s.aa,s.t,); stp_fe_mul(s.z2,s.e,s.t,);
+}
+plexus Stp_XScratch { Stp_Fe_Ladder l; Stp_Fe_Invert r; [10]n64 inv; [32]n8 scalar; }
+#vulgā prōcēdūra stp_x25519(@n8 secret32; @n8 public32; @n8 out32; -> n1;) {
+ @Stp_XScratch s = campō_adlocā<Stp_XScratch,>(1,).i;
+ memoriam_statue([]Stp_XScratch.{.i=s;.m=1;},0,);
+ dum n64 i = 0; i < 32 { s.scalar[i]% = (secret32 + (@n8)i)%; i += 1; }
+ s.scalar[0]% = s.scalar[0]% & 248; s.scalar[31]% = (s.scalar[31]% & 127) | 64;
+ stp_fe_load(s.l.x1,public32,); stp_fe_copy(s.l.x3,s.l.x1,);
+ s.l.x2[0]% = 1; s.l.z3[0]% = 1;
+ n64 swap = 0;
+ dum n64 pos = 255; pos > 0 {
+  pos -= 1;
+  n64 bit = ((n64)s.scalar[pos / 8]% >> (pos & 7)) & 1;
+  swap = swap ^ bit; stp_fe_cswap(s.l.x2,s.l.x3,swap,); stp_fe_cswap(s.l.z2,s.l.z3,swap,); swap = bit;
+  stp_fe_ladder_step(s.l,);
+ }
+ stp_fe_cswap(s.l.x2,s.l.x3,swap,); stp_fe_cswap(s.l.z2,s.l.z3,swap,);
+ stp_fe_invert(s.inv,s.l.z2,s.r,);
+ stp_fe_mul(s.l.x2,s.l.x2,s.inv,);
+ stp_fe_store(s.l.x2,out32,);
+ n64 nonzero = 0;
+ dum n64 i = 0; i < 32 { nonzero = nonzero | (n64)(out32 + (@n8)i)%; i += 1; }
+ memoriam_statue([]Stp_XScratch.{.i=s;.m=1;},0,);
+ #refer nonzero != 0;
+}
+#vulgā prōcēdūra stp_x25519_public(@n8 secret32; @n8 out32;) {
+ @[32]n8 base = campō_adlocā<[32]n8,>(1,).i;
+ dum n64 i = 0; i < 32 { base[i]% = 0; i += 1; } base[0]% = 9;
+ stp_x25519(secret32,(@n8)base,out32,);
+}

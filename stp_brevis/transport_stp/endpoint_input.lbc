@@ -1,0 +1,118 @@
+// Shared authenticated Endpoint ingress. Adapter owns the physical packet borrow
+// until receive_complete succeeds; continuation keeps the original receive_now.
+#invocā "endpoint.lbc"
+#invocā "endpoint_owner.lbc"
+#invocā "connection.lbc"
+#invocā "association.lbc"
+#invocā "wire.lbc"
+#invocā "noise.lbc"
+#invocā "receive/receiver.lbc"
+#invocā "pump/ring.lbc"
+#invocā "pump/port.lbc"
+#invocā "../fulcra/stp_atomic.lbc"
+#invocā "../fulcra/stp_udp_packet.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
+#vulgā Stp_Endpoint; #vulgā Stp_Udp_Packet;
+#vulgā Stp_Endpoint_Peer; #vulgā Stp_Endpoint_Key; #vulgā Stp_Endpoint_Address;
+#vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Listen; #vulgā Stp_Endpoint_Event; #vulgā Stp_Endpoint_Buffer; #vulgā Stp_Endpoint_Ledger; #vulgā Stp_Endpoint_Lane; #vulgā Stp_Send_Account;
+#vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake;
+prōcēdūra endpoint_connection(@Stp_Endpoint_Peer peer; -> @Stp_Connection;)
+{ #refer (@Stp_Connection)peer.connection%; }
+// Exact datagram source tuple demux. A ClientHello first authenticates into a
+// scratch association, then reserves a slot. Malformed traffic never consumes
+// peer arenas; simultaneous initiation is resolved inside association adoption.
+#vulgā prōcēdūra stp_endpoint_owner_input(@Stp_Endpoint e; @Stp_Udp_Packet packet; @prōc(@n8; n64; -> n1;) default_entropy; -> n1;)
+{
+   sī e.stopped% { #refer 0; } sī packet.length%<6 { e.malformed%+=1; #refer 0; }
+   n64 header=stp_load_le(packet.data%,6,); @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i;
+   stp_copy((@n8)key.ip,(@n8)packet.ip,16,); key.port%=packet.port%; key.prefix%=header & 65535;
+   sī header & 1 {
+      sī e.pending_count% || stp_ring_has_space(e.port%.events%,)==0 { stp_atomic_add(e.port%.inbound_refused_full,1,); #refer 0; }
+      []n8 ephemeral=campō_adlocā<n8,>(32,); #prōlātā { stp_noise_wipe(ephemeral.i,32,); } sī stp_endpoint_owner_entropy(e,ephemeral.i,32,default_entropy,)==0 { #refer 0; }
+      @Stp_Association trial=campō_adlocā<Stp_Association,>(1,).i;
+      dum n64 identity=0; identity<e.identities.m% {
+         @Stp_Endpoint_Identity id=stp_endpoint_trial_identity(e,identity,); stp_association_init(trial,);
+         sī id==0 { identity+=1; #prōcēde; }
+         sī header==STP_MAGIC1_NOISE && id.magic%==header && packet.length%==359 && stp_endpoint_replacement_gate(e,packet,id,)==0 { stp_noise_wipe(ephemeral.i,32,); #refer 0; }
+         sī id.magic%==header && stp_association_client_hello_applications(trial,header,(@n8)id.secret,(@n8)id.public_key,ephemeral.i,packet.data%,packet.length%,packet.timestamp_ns%,e.applications,) {
+            stp_noise_wipe(ephemeral.i,32,); key.prefix%=trial.remote_prefix%; n64 found=stp_endpoint_find(e,key,); n1 fresh=0;
+            sī found==0 {
+               @Stp_Endpoint_Address address=campō_adlocā<Stp_Endpoint_Address,>(1,).i; memoriam_statue([]Stp_Endpoint_Address.{.i=address;.m=1;},0,); stp_copy((@n8)address.ip,(@n8)packet.ip,16,); address.port%=packet.port%; address.magic%=header; stp_copy((@n8)address.public_key,(@n8)trial.remote_public,32,);
+               found=stp_endpoint_insert(e,address,id,); fresh=1;
+            }
+            sī found==0 { stp_association_close(trial,); #refer 0; }
+            @Stp_Endpoint_Peer p=(e.peers%)[found-1]; stp_endpoint_ready_dirty(e,p,); @Stp_Connection c=endpoint_connection(p,);
+            sī fresh==0 && c.association.state%==3 && header==STP_MAGIC1_NOISE {
+               n64 reserved=stp_endpoint_replacement_reserve(e,found-1,id,trial.remote_public[0],trial.magic2%,packet.timestamp_ns%,);
+               sī reserved { @Stp_Endpoint_Peer r=e.peers%[reserved-1]; @Stp_Connection rc=(@Stp_Connection)r.connection%;
+                  n1 okay=stp_connection_init(rc,(@Stp_Connection_Config)r.config%,packet.timestamp_ns%,); sī okay { memoriam_duplicā<Stp_Applications,>([]Stp_Applications.{.i=rc.config.applications;.m=1;},[]Stp_Applications.{.i=e.applications;.m=1;},); okay=stp_connection_adopt(rc,trial,packet.timestamp_ns%,); }
+                  sī okay { stp_endpoint_hello_digest(r,packet.data%,); } nisī { p.replacement%=0; r.active%=6; stp_connection_close(rc,packet.timestamp_ns%,1,); }
+                  stp_association_close(trial,); #refer okay;
+               } stp_association_close(trial,); #refer 0;
+            }
+            // A retiring arena still owns release events. Never revive it using
+            // old CC/RX state; retry may allocate only after destroy/remove.
+            sī fresh==0 && (p.active%!=1 || c.association.state%==4) { stp_association_close(trial,); #refer 0; }
+            n1 okay=1; sī fresh { okay=stp_connection_init(c,(@Stp_Connection_Config)p.config%,packet.timestamp_ns%,); }
+            sī okay { sī fresh { memoriam_duplicā<Stp_Applications,>([]Stp_Applications.{.i=c.config.applications;.m=1;},[]Stp_Applications.{.i=e.applications;.m=1;},); } okay=stp_connection_adopt(c,trial,packet.timestamp_ns%,); }
+            sī header==STP_MAGIC1_NOISE && packet.length%==359 { stp_endpoint_hello_digest(p,packet.data%,); }
+            stp_association_close(trial,); sī okay==0 && fresh { stp_endpoint_remove(e,found-1,); }
+            #refer okay;
+         }
+         identity+=1;
+      }
+      stp_noise_wipe(ephemeral.i,32,); stp_association_close(trial,); e.malformed%+=1; #refer 0;
+   }
+   n64 found=stp_endpoint_find(e,key,); sī found==0 { e.unknown%+=1; #refer 0; }
+   @Stp_Endpoint_Peer p=(e.peers%)[found-1]; sī p.active%!=1 { #refer 0; }
+   stp_endpoint_ready_dirty(e,p,); @Stp_Connection c=endpoint_connection(p,);
+   n64 observed=packet.timestamp_ns%; sī c.config.monotonic_clock%!=0 { observed=c.config.monotonic_clock%(); }
+   stp_endpoint_restart_expire(e,observed,); sī p.active%!=1 { #refer 0; }
+   // Frozen stp.rs8238 preflights every unfinished tuple before transition.
+   sī c.association.state%!=3 && (e.pending_count% || stp_ring_has_space(e.port%.events%,)==0) { stp_atomic_add(e.port%.inbound_refused_full,1,); #refer 0; }
+   // The connection samples this only when this physical packet's final ACK
+   // admission occurs; retained message delivery may fill the last app slot.
+   stp_connection_application_full(c,stp_ring_has_space(e.port%.events%,)==0,);
+   n1 accepted=0;
+   sī c.association.state%==3 && p.replacement% {
+      @n64 nonce=campō_adlocā<n64,>(1,).i; @n8 plain=c.receive_payload[0];
+      // Do not overwrite an old borrowed data/message continuation.
+      sī c.receive_pending% || (c.message.flags% & STP_RX_COMPLETE) { #refer 0; }
+      n64 status=stp_association_open(c.association,packet.timestamp_ns%,packet.data%,packet.length%,plain,nonce,);
+      sī status==0 { plain=((@Stp_Connection)e.peers%[p.replacement%-1].connection%).receive_payload[0]; status=stp_endpoint_replacement_open(e,found-1,packet,plain,nonce,); c=endpoint_connection(p,); }
+      sī status { accepted=stp_connection_input_plain(c,plain,packet.length%,nonce%,status,c.association.crypto.last_data_fresh%,packet.timestamp_ns%,packet.congested%,); }
+   } aliter sī p.replacement_parent% {
+      @n64 nonce=campō_adlocā<n64,>(1,).i; n64 status=stp_association_open(c.association,packet.timestamp_ns%,packet.data%,packet.length%,c.receive_payload[0],nonce,); accepted=status!=0;
+      sī accepted { stp_atomic_add(e.port%.receive_dropped_full,1,); }
+   } nisī { accepted=stp_connection_input(c,packet.data%,packet.length%,packet.timestamp_ns%,packet.congested%,); }
+   sī accepted {
+      stp_copy((@n8)p.local_ip,(@n8)packet.local_ip,16,); p.interface_index%=packet.interface_index%; p.scope%=packet.scope%;
+      // Publish Connected before a later packet/peer can spend its reserved slot.
+      sī c.association.state%==3 && p.registered%==0 { stp_endpoint_peer_event(e,found-1,); }
+   }
+   #refer accepted;
+}
+// Finish one admitted physical packet before reading another. The core borrows
+// a completed message and retains its remaining frames until event commit; it
+// deliberately refuses later data while either is live. Public message transfer
+// copies into an immutable app lease (or counts a bounded-output drop), so app
+// lease retention must not stall protocol ingress. No send/source event is drained
+// here. A preexisting lifecycle/source event stays with normal peer service.
+#vulgā prōcēdūra stp_endpoint_owner_receive_complete(@Stp_Endpoint e; @Stp_Udp_Packet packet; -> n1;)
+{
+   sī packet.length%<6 { #refer 1; }
+   n64 header=stp_load_le(packet.data%,6,); sī header & 1 { #refer 1; }
+   @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i;
+   stp_copy((@n8)key.ip,(@n8)packet.ip,16,); key.port%=packet.port%; key.prefix%=header & 65535;
+   n64 found=stp_endpoint_find(e,key,); sī found==0 { #refer 1; }
+   stp_endpoint_ready_dirty(e,e.peers%[found-1],); @Stp_Connection c=(@Stp_Connection)(e.peers%)[found-1].connection%;
+   dum c.receive_pending% || (c.message.flags% & STP_RX_COMPLETE) {
+      sī c.message.flags% & STP_RX_COMPLETE {
+         sī c.connected_event% || (c.event_kind%!=0 && c.event_kind%!=2) { #refer 0; }
+         stp_endpoint_peer_event(e,found-1,);
+      }
+      stp_connection_application_full(c,stp_ring_has_space(e.port%.events%,)==0,);
+      stp_connection_receive_continue(c,c.receive_now%,);
+   }
+   #refer 1;
+}

@@ -1,0 +1,94 @@
+// Pool window arithmetic against the reference: runs the deterministic trace of the Rust test
+// pool_window::tests::pool_trace (added in a scratch copy of the reference, see the port's commit)
+// and prints one line per pass; the two outputs must be identical.
+// Build: 8c stp_eight/tests/pool_window_test.8 -out build/tests/pool_window_test
+#import pw "../stp/pool_window"
+#import fmt "format"
+#import os "os"
+
+var rnd_x uint64 = 12345
+func rnd() uint64 {
+    rnd_x = rnd_x * 6364136223846793005 + 1442695040888963407
+    return rnd_x >> 33
+}
+
+func main() void {
+    var p pw.Stp_Pool
+    pw.stp_pool_init(*p, 1500)
+    var conns [3]pw.Stp_Pool_Conn
+    var views [3]pw.Stp_Pool_View
+    var sent_p [3]uint64
+    var sent_b [3]uint64
+    var acked_p [3]uint64
+    var lost [3]uint64
+    var last_ack [3]uint64
+    for j := 0.(uint64); j < 3 {
+        pw.stp_pool_conn_init(*conns[j])
+        sent_p[j] = 0; sent_b[j] = 0; acked_p[j] = 0; lost[j] = 0; last_ack[j] = 0
+        j += 1
+    }
+    var refusals uint64 = 0
+    for i := 0.(uint64); i < 6000 {
+        var now uint64 = 1000000000 + i * 5000000
+        var phase uint64 = (i / 400) % 4
+        var acked_total uint64 = 0
+        for j := 0.(uint64); j < 3 {
+            var active bool
+            if phase == 3 { active = j == 0 } else { active = !(phase == 1 && j == 2) }
+            var r uint64 = rnd()
+            if active {
+                var k uint64 = 1 + r % 3
+                sent_p[j] += k
+                sent_b[j] += k * (1200 + (r >> 8) % 300)
+            }
+            var inflight uint64 = sent_p[j] - acked_p[j] - lost[j]
+            var r2 uint64 = rnd()
+            if phase != 2 {
+                var a uint64 = r2 % 4
+                if a > inflight { a = inflight }
+                if a > 0 { acked_p[j] += a; last_ack[j] = now }
+            }
+            inflight = sent_p[j] - acked_p[j] - lost[j]
+            if inflight > 0 && (r2 >> 8) % 50 == 0 { lost[j] += 1 }
+            inflight = sent_p[j] - acked_p[j] - lost[j]
+            var base uint64 = 20000000 + j * 10000000
+            var srtt uint64 = base + 5000000
+            if phase == 0 { srtt = base + ((r2 >> 16) % 150) * 1000000 }
+            acked_total += acked_p[j] * 1500
+            var v *pw.Stp_Pool_View = *views[j]
+            v.key = (j + 1) * 11
+            v.active = active || (inflight > 0 && phase != 3)
+            v.base_ns = base
+            v.srtt_ns = srtt
+            v.acked_bytes = acked_p[j] * 1500
+            v.lost = lost[j]
+            v.last_ack_ns = last_ack[j]
+            v.sent_bytes = sent_b[j]
+            v.sent_pkts = sent_p[j]
+            v.inflight_pkts = inflight
+            v.acked_pkts = acked_p[j]
+            v.conn = *conns[j]
+            v.next = null
+            if j > 0 { views[j - 1].next = v }
+            j += 1
+        }
+        var res pw.stp_pool_pass_Result = pw.stp_pool_pass(*p.win, now, *views[0], acked_total, refusals)
+        if res.some && res.budget <= 0 { refusals += 1 }
+        var w *pw.Stp_Pool_Window = *p.win
+        var sil uint64 = 0
+        if w.silent { sil = 1 }
+        var ss uint64 = 0
+        if w.slow_start { ss = 1 }
+        if res.some {
+            fmt.Println("{} {} {} {} {} {} {} {} {} {}", i, res.budget, w.w, w.held, w.e_bps, sil, w.last_active,
+                pw.stp_pool_floor_pps(w), pw.stp_pool_handoff_pps(w), ss)
+        } else {
+            fmt.Println("{} {} {} {} {} {} {} {} {} {}", i, "none", w.w, w.held, w.e_bps, sil, w.last_active,
+                pw.stp_pool_floor_pps(w), pw.stp_pool_handoff_pps(w), ss)
+        }
+        i += 1
+    }
+    // The u128 helpers at the edges.
+    fmt.Println("u128 {} {} {}", pw.stp_pool_mul_div(0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff),
+        pw.stp_pool_mul_div(12345678901234567, 9876543210, 1000000000), pw.stp_pool_mul_div(3, 5, 2))
+}

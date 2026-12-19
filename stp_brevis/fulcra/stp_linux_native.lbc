@@ -1,0 +1,374 @@
+// Linux x86-64 native substrate. No libc, C/Rust FFI, heap allocation or threads.
+// All kernel calls return their raw result or negative errno. Linux-only by design.
+#invocā "stp_atomic.lbc"
+#vulgā stp_atomic_load; #vulgā stp_atomic_store; #vulgā stp_atomic_swap;
+#vulgā stp_atomic_add; #vulgā stp_atomic_add32; #vulgā stp_atomic_load32; #vulgā stp_atomic_fence;
+#sī (TARGET_CPU_ARM64)
+// Darwin has no Linux system-call ABI: every call reports ENOSYS. Only the macOS
+// Cursus client links this, and it starts no Linux transport there.
+#vulgā prōcēdūra stp_linux_call(n64 number; n64 a; n64 b; n64 c; n64 d; n64 e; n64 f; -> s64;) { #refer -38; }
+#nisī
+#vulgā prōcēdūra compīlāta stp_linux_call(n64 number; n64 a; n64 b; n64 c; n64 d; n64 e; n64 f; -> s64;)
+***
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rax, rbx
+    mov rdx, rbp
+    mov rbp, rsi
+    mov rsi, rdi
+    mov rdi, rbp
+    mov rbp, r10
+    mov r10, r8
+    mov r8, r9
+    mov r9, rbp
+    syscall
+    mov rbx, rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    ret
+***
+#fīnis
+// vDSO clock_gettime. The kernel maps a small ELF (the vDSO) into every process and
+// names it in the auxiliary vector (AT_SYSINFO_EHDR=33); its __vdso_clock_gettime
+// reads the clock in user space when the clocksource allows it (tsc, kvm-clock: the
+// VPS case) and makes the syscall itself otherwise (hpet). glibc calls it for
+// clock_gettime; nolibc used to trap into the kernel on every read, and STP reads
+// the clock per packet. The auxv comes from /proc/self/auxv (no dependence on the
+// platform entry code, so libc and nolibc builds behave alike); any failure leaves
+// the raw syscall in place. Resolution is idempotent, so racing threads only
+// repeat it; the 8-byte store is atomic on amd64.
+// State: 0 unresolved, 1 no vDSO (use the syscall), else the function address.
+variābilis n64 stp_linux_vdso_clock_function;
+#sī (TARGET_CPU_ARM64)
+// No vDSO on Darwin (and the parse below trips an ARM64 clb SoN crash).
+prōcēdūra stp_linux_vdso_clock_call(n64 function; n64 clock; n64 ts; -> s64;) { #refer -38; }
+prōcēdūra stp_linux_vdso_resolve(-> n64;) { stp_linux_vdso_clock_function% = 1; #refer 1; }
+#nisī
+// SysV call into the vDSO: rdi=clock, rsi=&timespec, eax=result, 16-byte aligned
+// stack. Brevis passes function/clock/ts in rbx/rsi/rdi and returns in rbx; every
+// register the SysV callee may clobber besides rax/rcx/rdx is saved here. The
+// kernel builds the vDSO without SSE, so no vector state needs saving. The CFI
+// keeps perf --call-graph dwarf unwinding through the realigned stack: the CFA is
+// read back from the saved rsp at [rsp] (DW_CFA_def_cfa_expression: rsp deref + 96),
+// since perf cannot recover a CFA held in r12 when sampled inside the kernel.
+prōcēdūra compīlāta stp_linux_vdso_clock_call(n64 function; n64 clock; n64 ts; -> s64;)
+***
+    push rsi
+    .cfi_adjust_cfa_offset 8
+    push rdi
+    .cfi_adjust_cfa_offset 8
+    push rbp
+    .cfi_adjust_cfa_offset 8
+    push r8
+    .cfi_adjust_cfa_offset 8
+    push r9
+    .cfi_adjust_cfa_offset 8
+    push r10
+    .cfi_adjust_cfa_offset 8
+    push r11
+    .cfi_adjust_cfa_offset 8
+    push r12
+    .cfi_adjust_cfa_offset 8
+    push r13
+    .cfi_adjust_cfa_offset 8
+    push r14
+    .cfi_adjust_cfa_offset 8
+    push r15
+    .cfi_adjust_cfa_offset 8
+    mov r12, rsp
+    and rsp, -16
+    sub rsp, 16
+    mov [rsp], r12
+    .cfi_escape 0x0f, 0x05, 0x77, 0x00, 0x06, 0x23, 0x60
+    mov rax, rbx
+    mov rcx, rsi
+    mov rsi, rdi
+    mov rdi, rcx
+    call rax
+    movsxd rbx, eax
+    mov rsp, r12
+    .cfi_def_cfa rsp, 96
+    pop r15
+    .cfi_adjust_cfa_offset -8
+    pop r14
+    .cfi_adjust_cfa_offset -8
+    pop r13
+    .cfi_adjust_cfa_offset -8
+    pop r12
+    .cfi_adjust_cfa_offset -8
+    pop r11
+    .cfi_adjust_cfa_offset -8
+    pop r10
+    .cfi_adjust_cfa_offset -8
+    pop r9
+    .cfi_adjust_cfa_offset -8
+    pop r8
+    .cfi_adjust_cfa_offset -8
+    pop rbp
+    .cfi_adjust_cfa_offset -8
+    pop rdi
+    .cfi_adjust_cfa_offset -8
+    pop rsi
+    .cfi_adjust_cfa_offset -8
+    ret
+***
+// AT_SYSINFO_EHDR from /proc/self/auxv, or 0.
+prōcēdūra stp_linux_vdso_base(-> n64;)
+{
+   []n8 name = u"/proc/self/auxv";
+   []n8 path = campō_adlocā<n8,>(32,);
+   dum n64 i = 0; i < name.m { path[i]% = name[i]%; i += 1; }
+   path[name.m]% = 0;
+   // openat(AT_FDCWD=-100, path, O_RDONLY|O_CLOEXEC)
+   s64 fd = stp_linux_call(257, 0xffff_ffff_ffff_ff9c, (n64)path.i, 0x80000, 0, 0, 0,);
+   sī fd < 0 { #refer 0; }
+   []n64 aux = campō_adlocā<n64,>(512,);
+   n64 got = 0; n64 tries = 0;
+   dum got < 4096 && tries < 64 {
+      s64 r = stp_linux_call(0, (n64)fd, (n64)aux.i + got, 4096 - got, 0, 0, 0,);
+      tries += 1;
+      sī r == -4 { #prōcēde; }
+      sī r <= 0 { #dēsine; }
+      got += (n64)r;
+   }
+   stp_linux_call(3, (n64)fd, 0, 0, 0, 0, 0,);
+   n64 base = 0;
+   dum n64 k = 0; (k + 2) * 8 <= got {
+      sī aux[k]% == 0 { #dēsine; }
+      sī aux[k]% == 33 { base = aux[k + 1]%; #dēsine; }
+      k += 2;
+   }
+   #refer base;
+}
+// Address of a global/weak function symbol in the mapped vDSO at base, or 0. The
+// x86-64 vDSO is linked with --hash-style=both; DT_HASH gives the symbol count.
+prōcēdūra stp_linux_vdso_symbol(n64 base; []n8 want; -> n64;)
+{
+   sī base == 0 || (base & 7) != 0 { #refer 0; }
+   sī ((@n32)base)% != 0x464c457f || ((@n8)(base + 4))% != 2 { #refer 0; }
+   n64 phoff = ((@n64)(base + 32))%;
+   n64 phentsize = ((@n16)(base + 54))%;
+   n64 phnum = ((@n16)(base + 56))%;
+   sī phentsize < 56 || (phoff & 7) != 0 || (phentsize & 7) != 0 { #refer 0; }
+   n64 bias = 0; n1 loaded = 0; n64 dynamic = 0;
+   dum n64 i = 0; i < phnum {
+      n64 ph = base + phoff + i * phentsize;
+      n64 type = ((@n32)ph)%;
+      sī type == 1 && loaded == 0 { bias = base + ((@n64)(ph + 8))% - ((@n64)(ph + 16))%; loaded = 1; }
+      sī type == 2 { dynamic = base + ((@n64)(ph + 8))%; }
+      i += 1;
+   }
+   sī loaded == 0 || dynamic == 0 { #refer 0; }
+   n64 symtab = 0; n64 strtab = 0; n64 hash = 0;
+   dum n64 d = dynamic; ((@n64)d)% != 0 {
+      n64 tag = ((@n64)d)%; n64 value = ((@n64)(d + 8))%;
+      sī tag == 4 { hash = bias + value; }
+      sī tag == 5 { strtab = bias + value; }
+      sī tag == 6 { symtab = bias + value; }
+      d += 16;
+   }
+   sī symtab == 0 || strtab == 0 || hash == 0 { #refer 0; }
+   n64 count = ((@n32)(hash + 4))%;
+   dum n64 s = 0; s < count {
+      n64 sym = symtab + s * 24;
+      n64 info = ((@n8)(sym + 4))%;
+      n64 shndx = ((@n16)(sym + 6))%;
+      n64 bind = info >> 4;
+      sī (info & 15) == 2 && (bind == 1 || bind == 2) && shndx != 0 {
+         n64 text = strtab + ((@n32)sym)%;
+         n1 same = 1;
+         dum n64 c = 0; c <= want.m {
+            n64 expect = 0; sī c < want.m { expect = want[c]%; }
+            sī ((@n8)(text + c))% != expect { same = 0; #dēsine; }
+            c += 1;
+         }
+         sī same { #refer bias + ((@n64)(sym + 8))%; }
+      }
+      s += 1;
+   }
+   #refer 0;
+}
+prōcēdūra stp_linux_vdso_resolve(-> n64;)
+{
+   n64 function = stp_linux_vdso_symbol(stp_linux_vdso_base(), u"__vdso_clock_gettime",);
+   sī function == 0 { function = 1; }
+   stp_linux_vdso_clock_function% = function;
+   #refer function;
+}
+#fīnis
+// Raw is the pinned upstream protocol clock. Monotonic is useful for absolute
+// application deadlines; never mix the two clock domains in a deadline.
+#vulgā prōcēdūra stp_linux_clock(n64 clock; -> n64;)
+{
+   []n64 ts = campō_adlocā<n64,>(2,); ts[0]% = 0; ts[1]% = 0;
+   n64 function = stp_linux_vdso_clock_function%;
+   sī function == 0 { function = stp_linux_vdso_resolve(); }
+   sī function > 1 && stp_linux_vdso_clock_call(function, clock, (n64)ts.i,) == 0 { #refer ts[0]% * 1000000000 + ts[1]%; }
+   s64 result = stp_linux_call(228, clock, (n64)ts.i, 0, 0, 0, 0,);
+   sī result < 0 { #refer 0; }
+   #refer ts[0]% * 1000000000 + ts[1]%;
+}
+// True when stp_linux_clock reads through the vDSO (after resolving it).
+#vulgā prōcēdūra stp_linux_clock_uses_vdso(-> n1;)
+{
+   n64 function = stp_linux_vdso_clock_function%;
+   sī function == 0 { function = stp_linux_vdso_resolve(); }
+   #refer function > 1;
+}
+#vulgā prōcēdūra stp_linux_now(-> n64;) { #refer stp_linux_clock(4,); }
+#vulgā prōcēdūra stp_linux_monotonic(-> n64;) { #refer stp_linux_clock(1,); }
+#vulgā prōcēdūra stp_linux_close(s64 fd; -> s64;)
+{ #refer stp_linux_call(3, (n64)fd, 0, 0, 0, 0, 0,); }
+// Blocking kernel CSPRNG. No fallback, no uninitialised tail on error. Callers
+// must reject false; zero bytes are erased on any permanent failure.
+#vulgā prōcēdūra stp_linux_random(@n8 bytes; n64 length; -> n1;)
+{
+   n64 done = 0;
+   dum done < length {
+      s64 got = stp_linux_call(318, (n64)bytes + done, length - done, 0, 0, 0, 0,);
+      sī got != -4 {
+         sī got <= 0 || (n64)got > length - done {
+            dum n64 i = 0; i < length { (bytes + (@n8)i)% = 0; i += 1; }
+            #refer 0;
+         }
+         done += (n64)got;
+      }
+   }
+   #refer 1;
+}
+// Native SPSC copy/publish fast path. Descriptor ABI: head@0,tail@64,
+// storage@128,capacity@136,stride@144. Single producer/consumer only. The
+// pointer operands remain compiler-opaque and x86 TSO supplies acquire/release.
+// Keep the 8-byte copy alignment guards: Brevis enables x86 AC alignment checks.
+// Other strides/unaligned records use byte copies; publication remains ordered.
+#sī (TARGET_CPU_ARM64)
+// macOS links this file only through the Cursus client, which runs no Linux STP
+// pump there: the rings report full/empty instead of emitting x86 code.
+#vulgā prōcēdūra stp_linux_ring_push(@n8 ring; @n8 record; -> n1;) { #refer 0; }
+#vulgā prōcēdūra stp_linux_ring_pop(@n8 ring; @n8 record; -> n1;) { #refer 0; }
+#nisī
+#vulgā prōcēdūra compīlāta stp_linux_ring_push(@n8 ring; @n8 record; -> n1;)
+***
+    mov rdx, rbx
+    mov rax, [rdx+64]
+    mov rcx, rax
+    sub rcx, [rdx]
+    cmp rcx, [rdx+136]
+    je .Lstp_ring_push_full
+    mov rcx, [rdx+136]
+    dec rcx
+    and rcx, rax
+    cmp qword ptr [rdx+144], 8
+    jne .Lstp_ring_push_generic_slot
+    mov rbx, [rdx+128]
+    lea rcx, [rbx+rcx*8]
+    or rbx, rsi
+    test bl, 7
+    jnz .Lstp_ring_push_copy
+    mov rbx, [rsi]
+    mov [rcx], rbx
+    jmp .Lstp_ring_push_publish
+.Lstp_ring_push_generic_slot:
+    imul rcx, [rdx+144]
+    add rcx, [rdx+128]
+.Lstp_ring_push_copy:
+    push rsi
+    push rdi
+    mov rdi, rcx
+    mov rcx, [rdx+144]
+    rep movsb
+    pop rdi
+    pop rsi
+.Lstp_ring_push_publish:
+    inc rax
+    mov [rdx+64], rax
+    mov rbx, 1
+    ret
+.Lstp_ring_push_full:
+    xor rbx, rbx
+    ret
+***
+#vulgā prōcēdūra compīlāta stp_linux_ring_pop(@n8 ring; @n8 record; -> n1;)
+***
+    mov rdx, rbx
+    mov rax, [rdx]
+    cmp rax, [rdx+64]
+    je .Lstp_ring_pop_empty
+    mov rcx, [rdx+136]
+    dec rcx
+    and rcx, rax
+    cmp qword ptr [rdx+144], 8
+    jne .Lstp_ring_pop_generic_slot
+    mov rbx, [rdx+128]
+    lea rcx, [rbx+rcx*8]
+    or rbx, rsi
+    test bl, 7
+    jnz .Lstp_ring_pop_copy
+    mov rbx, [rcx]
+    mov [rsi], rbx
+    jmp .Lstp_ring_pop_publish
+.Lstp_ring_pop_generic_slot:
+    imul rcx, [rdx+144]
+    add rcx, [rdx+128]
+.Lstp_ring_pop_copy:
+    push rsi
+    push rdi
+    mov rdi, rsi
+    mov rsi, rcx
+    mov rcx, [rdx+144]
+    rep movsb
+    pop rdi
+    pop rsi
+.Lstp_ring_pop_publish:
+    inc rax
+    mov [rdx], rax
+    mov rbx, 1
+    ret
+.Lstp_ring_pop_empty:
+    xor rbx, rbx
+    ret
+***
+#fīnis
+// Explicit caller sleep, never socket/eventfd polling: a readable socket must not
+// shorten upstream's active-retry quantum. Resume the kernel remainder on EINTR.
+#vulgā prōcēdūra stp_linux_sleep_for(n64 duration_ns; -> s64;)
+{
+   []n64 ts = campō_adlocā<n64,>(4,);
+   ts[0]% = duration_ns / 1000000000; ts[1]% = duration_ns - ts[0]% * 1000000000;
+   ts[2]% = 0; ts[3]% = 0; s64 result = -4;
+   dum result == -4 {
+      result = stp_linux_call(35, (n64)ts.i, (n64)ts[2], 0, 0, 0, 0,);
+      sī result == -4 { ts[0]% = ts[2]%; ts[1]% = ts[3]%; }
+   }
+   #refer result;
+}
+// Current calling thread's cumulative user/system CPU microseconds. Linux
+// RUSAGE_THREAD=1, struct rusage=144 bytes on AMD64. Outputs are unchanged on
+// failure; null output pointers are refused. No process-wide CPU substitution.
+#vulgā prōcēdūra stp_linux_thread_cpu_us(@n64 user; @n64 system; -> n1;)
+{
+   sī user == 0 || system == 0 { #refer 0; }
+   []n64 usage = campō_adlocā<n64,>(18,);
+   sī stp_linux_call(98, 1, (n64)usage.i, 0, 0, 0, 0,) < 0 { #refer 0; }
+   n64 user_us = usage[0]% * 1000000 + usage[1]%;
+   n64 system_us = usage[2]% * 1000000 + usage[3]%;
+   user% = user_us; system% = system_us; #refer 1;
+}

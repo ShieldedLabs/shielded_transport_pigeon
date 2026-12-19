@@ -1,0 +1,414 @@
+// Caller-driven dual-stack UDP. Native IPv6 and IPv4-mapped 16-byte addresses.
+// Every I/O call attempts one nonblocking syscall (EINTR returns Again).
+const Again sint64 = -1
+const Truncated sint64 = -2
+const Failed sint64 = -3
+const MaxPacket = 9216
+
+type Socket struct { handle uint64; open bool; started bool; error sint32; port uint64 }
+#if #config.target_os == .windows {
+    #local const system = #library("ws2_32.dll", system: true)
+    #local func startup(version uint16, data rawptr) sint32 #extern(system, "WSAStartup")
+    #local func cleanup() sint32 #extern(system, "WSACleanup")
+    #local func last_error() sint32 #extern(system, "WSAGetLastError")
+    #local func socket(domain sint32, kind sint32, protocol sint32) uint64 #extern(system, "socket")
+    #local func socket_option(fd uint64, level sint32, option sint32, value *sint32, size sint32) sint32 #extern(system, "setsockopt")
+    #local func nonblock(fd uint64, cmd uint32, value *uint32) sint32 #extern(system, "ioctlsocket")
+    #local func close_socket(fd uint64) sint32 #extern(system, "closesocket")
+    #local func bind_socket(fd uint64, addr rawptr, size sint32) sint32 #extern(system, "bind")
+    #local func local_socket(fd uint64, addr rawptr, size *sint32) sint32 #extern(system, "getsockname")
+    #local func receive(fd uint64, dst [*]uint8, cap sint32, flags sint32, addr rawptr, size *sint32) sint32 #extern(system, "recvfrom")
+    #local func transmit(fd uint64, src [*]uint8, size sint32, flags sint32, addr rawptr, addrsize sint32) sint32 #extern(system, "sendto")
+} else {
+    #if #config.target_os == .linux {
+        #local const system = #library("libc.so.6", system: true)
+        #local func errno_ptr() *sint32 #extern(system, "__errno_location")
+        #local const nonblock_flag = 2048
+    } else {
+        #local const system = #library("/usr/lib/libSystem.B.dylib", system: true)
+        #local func errno_ptr() *sint32 #extern(system, "__error")
+        #local const nonblock_flag = 4
+    }
+    #local func last_error() sint32 { return errno_ptr().* }
+    #local func socket(domain sint32, kind sint32, protocol sint32) sint32 #extern(system, "socket")
+    #local func socket_option(fd sint32, level sint32, option sint32, value *sint32, size uint32) sint32 #extern(system, "setsockopt")
+    #if #config.target_os == .linux {
+        #local func fcntl(fd sint32, cmd sint32, arg sint32) sint32 #extern(system, "fcntl")
+    } else {
+        #local #import "intrinsics"
+        #local func configure_flags(s *Socket) sint32 {
+            // Darwin's variadic fcntl cannot use a fixed-argument extern on ARM64.
+            var flags = intrinsics.Syscall(92, s.handle.(uintptr), 3, 0, 0, 0, 0)
+            var result = flags
+            if result >= 0 { result = intrinsics.Syscall(92, s.handle.(uintptr), 4, (flags | nonblock_flag).(uintptr), 0, 0, 0) }
+            // FD_CLOEXEC prevents accidental inheritance into a child program.
+            if result >= 0 { result = intrinsics.Syscall(92, s.handle.(uintptr), 2, 1, 0, 0, 0) }
+            // Eight encodes Darwin carry in bit 63; the low bits contain errno.
+            // Raw syscalls do not set libc errno (see base/os.8's posix helper).
+            if result < 0 { return (result & 0x7fffffffffffffff).(sint32) }
+            return 0
+        }
+    }
+    #local func close_socket(fd sint32) sint32 #extern(system, "close")
+    #local func bind_socket(fd sint32, addr rawptr, size uint32) sint32 #extern(system, "bind")
+    #local func local_socket(fd sint32, addr rawptr, size *uint32) sint32 #extern(system, "getsockname")
+    #local func receive(fd sint32, dst [*]uint8, cap uint64, flags sint32, addr rawptr, size *uint32) sint64 #extern(system, "recvfrom")
+    #local func transmit(fd sint32, src [*]uint8, size uint64, flags sint32, addr rawptr, addrsize uint32) sint64 #extern(system, "sendto")
+}
+func is_v4(ip [*]uint8) bool {
+    if ip == null { return false }
+    for i := 0; i < 10 { if ip[i] != 0 { return false }; i += 1 }
+    return ip[10] == 255 && ip[11] == 255
+}
+#if #config.target_os == .linux { #local const family = 10; #local const v6only = 26 }
+else {
+    #local const v6only = 27
+    #if #config.target_os == .windows { #local const family = 23 }
+    else { #local const family = 30 }
+}
+#local func address(addr *[28]uint8, ip [*]uint8, port uint64) void {
+    addr.* = [28]uint8{}
+    #if #config.target_os == .macos { addr[0] = 28; addr[1] = family }
+    else { addr[0] = family }
+    addr[2] = (port >> 8).(uint8); addr[3] = (port & 255).(uint8)
+    if ip != null { for i := 0; i < 16 { addr[8+i] = ip[i]; i += 1 } }
+}
+func close(s *Socket) bool {
+    var ok = true
+    if s.open {
+        #if #config.target_os == .windows { ok = close_socket(s.handle) == 0 }
+        else { ok = close_socket(s.handle.(sint32)) == 0 }
+        if !ok { s.error = last_error() }
+        // Never retry close after EINTR: descriptor ownership may have ended.
+        s.open = false
+    }
+    #if #config.target_os == .windows { if s.started { cleanup(); s.started = false } }
+    return ok
+}
+func bind(s *Socket, ip [*]uint8, port uint64) bool {
+    if s.open || s.started || port > 65535 { return false }
+    s.error = 0
+    #if #config.target_os == .windows {
+        var data [64]uint64
+        var result = startup(0x0202, (*data).(rawptr))
+        if result != 0 { s.error = result; return false }
+        s.started = true
+        s.handle = socket(family, 2, 17)
+        if s.handle == 0xffff_ffff_ffff_ffff { s.error = last_error(); close(s); return false }
+    } else {
+        var fd = socket(family, 2, 17)
+        if fd < 0 { s.error = last_error(); return false }
+        s.handle = fd.(uint64)
+    }
+    s.open = true
+    var zero sint32 = 0
+    #if #config.target_os == .windows {
+        var configured = socket_option(s.handle, 41, v6only, *zero, 4)
+    } else { var configured = socket_option(s.handle.(sint32), 41, v6only, *zero, 4) }
+    if configured != 0 { s.error = last_error(); close(s); return false }
+    #if #config.target_os == .windows {
+        var one uint32 = 1
+        if nonblock(s.handle, 0x8004667e, *one) != 0 { s.error = last_error(); close(s); return false }
+    } else #if #config.target_os == .macos {
+        var error = configure_flags(s)
+        // Preserve the syscall's errno even if cleanup itself fails.
+        if error != 0 { close(s); s.error = error; return false }
+    } else {
+        var flags = fcntl(s.handle.(sint32), 3, 0)
+        if flags < 0 || fcntl(s.handle.(sint32), 4, flags | nonblock_flag) < 0 { s.error = last_error(); close(s); return false }
+        // FD_CLOEXEC prevents accidental inheritance into a child program.
+        if fcntl(s.handle.(sint32), 2, 1) < 0 { s.error = last_error(); close(s); return false }
+    }
+    var addr [28]uint8
+    address(*addr, ip, port)
+    #if #config.target_os == .windows {
+        var status = bind_socket(s.handle, (*addr).(rawptr), 28)
+    } else { var status = bind_socket(s.handle.(sint32), (*addr).(rawptr), 28) }
+    if status != 0 { s.error = last_error(); close(s); return false }
+    #if #config.target_os == .windows {
+        var size sint32 = 28
+        status = local_socket(s.handle, (*addr).(rawptr), *size)
+    } else {
+        var size uint32 = 28
+        status = local_socket(s.handle.(sint32), (*addr).(rawptr), *size)
+    }
+    if status != 0 || size != 28 { s.error = last_error(); close(s); return false }
+    s.port = (addr[2].(uint64) << 8) | addr[3].(uint64)
+    return true
+}
+#local func io_error(s *Socket) sint64 {
+    s.error = last_error()
+    #if #config.target_os == .windows {
+        if s.error == 10035 || s.error == 10004 { return Again }
+        if s.error == 10040 { return Truncated }
+    } else {
+        #if #config.target_os == .linux { if s.error == 11 || s.error == 4 { return Again } }
+        else { if s.error == 35 || s.error == 4 { return Again } }
+    }
+    return Failed
+}
+func send(s *Socket, ip [*]uint8, port uint64, data []uint8) sint64 {
+    if !s.open || ip == null || port == 0 || port > 65535 || data.count > MaxPacket { return Failed }
+    var addr [28]uint8
+    address(*addr, ip, port)
+    #if #config.target_os == .windows {
+        var n = transmit(s.handle, data.data, data.count.(sint32), 0, (*addr).(rawptr), 28)
+    } else { var n = transmit(s.handle.(sint32), data.data, data.count.(uint64), 0, (*addr).(rawptr), 28) }
+    if n < 0 { return io_error(s) }
+    if n.(uint64) != data.count.(uint64) { return Failed }
+    return n.(sint64)
+}
+// A one-extra-byte receive catches truncation even where MSG_TRUNC is unavailable.
+// The extra byte is never passed to STP. Windows WSAEMSGSIZE is also rejected.
+func recv(s *Socket, data []uint8, ip *[16]uint8, port *uint64) sint64 {
+    if !s.open || data.count < MaxPacket + 1 { return Failed }
+    var addr [28]uint8
+    #if #config.target_os == .windows {
+        var size sint32 = 28
+        var n = receive(s.handle, data.data, MaxPacket + 1, 0, (*addr).(rawptr), *size)
+    } else {
+        var size uint32 = 28
+        var n = receive(s.handle.(sint32), data.data, MaxPacket + 1, 0, (*addr).(rawptr), *size)
+    }
+    if n < 0 { return io_error(s) }
+    if n > MaxPacket { return Truncated }
+    #if #config.target_os == .macos {
+        // Darwin returns sockaddr_in for IPv4 traffic when an IPv6 socket is
+        // bound to an IPv4-mapped address. Normalize to this API's mapped form.
+        if size == 16 && addr[1] == 2 {
+            ip.* = [16]uint8{}
+            ip[10] = 255; ip[11] = 255
+            for i := 0; i < 4 { ip[12+i] = addr[4+i]; i += 1 }
+            port.* = (addr[2].(uint64) << 8) | addr[3].(uint64)
+            return n.(sint64)
+        }
+    }
+    if size != 28 { return Failed }
+    #if #config.target_os == .macos { if addr[1] != family { return Failed } }
+    else { if addr[0] != family || addr[1] != 0 { return Failed } }
+    // Scoped link-local addresses require a scope ID absent from this API.
+    for i := 24; i < 28 { if addr[i] != 0 { return Failed }; i += 1 }
+    for i := 0; i < 16 { ip[i] = addr[8+i]; i += 1 }
+    port.* = (addr[2].(uint64) << 8) | addr[3].(uint64)
+    return n.(sint64)
+}
+// v7 V7-8 (Rust pin_source, native_sockets.rs udp_send_from/udp_recv_with_destination):
+// per-datagram local address. enable_pktinfo asks the OS for the destination address
+// of each received datagram; recv_local returns it (zero when unknown) with its
+// interface; send_from sends from a given local address (null or zero: the OS
+// chooses). IPv4 arrivals are reported v4-mapped. The interface is passed only for a
+// link-local source. SourceRefused: the OS refused the source (gone or not ours).
+const SourceRefused sint64 = -4
+#local func nonzero16(p [*]uint8) bool {
+    if p == null { return false }
+    var v uint8 = 0
+    for i := 0; i < 16 { v |= p[i]; i += 1 }
+    return v != 0
+}
+#local func put32(p [*]uint8, v uint64) void { p[0] = (v & 255).(uint8); p[1] = ((v >> 8) & 255).(uint8); p[2] = ((v >> 16) & 255).(uint8); p[3] = ((v >> 24) & 255).(uint8) }
+#local func get32(p [*]uint8) uint64 { return p[0].(uint64) | (p[1].(uint64) << 8) | (p[2].(uint64) << 16) | (p[3].(uint64) << 24) }
+#local func put64(p [*]uint8, v uint64) void { put32(p, v & 0xffff_ffff); put32(p + 4, v >> 32) }
+#local func get64(p [*]uint8) uint64 { return get32(p) | (get32(p + 4) << 32) }
+// The peer address of a received sockaddr (v4-mapped for sockaddr_in). False if unusable.
+#local func peer_of(addr [*]uint8, size uint64, ip *[16]uint8, port *uint64) bool {
+    #if #config.target_os == .macos { var kind = addr[1].(uint64) } else { var kind = addr[0].(uint64) | (addr[1].(uint64) << 8) }
+    if kind == 2 && size >= 8 {
+        ip.* = [16]uint8{}; ip[10] = 255; ip[11] = 255
+        for i := 0; i < 4 { ip[12+i] = addr[4+i]; i += 1 }
+        port.* = (addr[2].(uint64) << 8) | addr[3].(uint64)
+        return true
+    }
+    if kind != family.(uint64) || size < 28 { return false }
+    for i := 24; i < 28 { if addr[i] != 0 { return false }; i += 1 }
+    for i := 0; i < 16 { ip[i] = addr[8+i]; i += 1 }
+    port.* = (addr[2].(uint64) << 8) | addr[3].(uint64)
+    return true
+}
+// Walk received control messages: hdr is the cmsghdr size (data offset), align the
+// CMSG_ALIGN unit; IPv6 pktinfo is {addr[16], ifindex u32}; Windows IPv4 pktinfo is
+// {addr[4], ifindex u32}.
+#local func control_local(bytes [*]uint8, used uint64, hdr uint64, align uint64, v6 uint64, v4 uint64, wide bool, local *[16]uint8, interface *uint64) void {
+    var at uint64 = 0
+    for at + hdr <= used {
+        var size uint64
+        if wide { size = get64(bytes + at) } else { size = get32(bytes + at) }
+        var off uint64 = 8
+        if !wide { off = 4 }
+        var level = get32(bytes + at + off)
+        var kind = get32(bytes + at + off + 4)
+        if size < hdr || size > used - at { return }
+        if level == 41 && kind == v6 && size >= hdr + 20 {
+            for i := 0; i < 16 { local[i] = bytes[at + hdr + i.(uint64)]; i += 1 }
+            interface.* = get32(bytes + at + hdr + 16)
+        } else if level == 0 && kind == v4 && v4 != 0 && size >= hdr + 8 {
+            local.* = [16]uint8{}; local[10] = 255; local[11] = 255
+            for i := 0; i < 4 { local[12 + i] = bytes[at + hdr + i.(uint64)]; i += 1 }
+            interface.* = get32(bytes + at + hdr + 4)
+        }
+        at += (size + align - 1) & ~(align - 1)
+    }
+}
+#local func link_local(ip [*]uint8) bool { return ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80 }
+
+#if #config.target_os == .windows {
+    #local func ioctl(fd uint64, code uint32, input rawptr, input_size uint32, output rawptr, output_size uint32, returned *uint32, overlapped rawptr, completion rawptr) sint32 #extern(system, "WSAIoctl")
+    // WSAMSG (x64): name, namelen(+pad), lpBuffers, dwBufferCount(+pad), Control {len(+pad), buf}, dwFlags.
+    #local type Wsa_Message struct { name rawptr; name_size uint64; buffers rawptr; count uint64; control_size uint64; control rawptr; flags uint64 }
+    #local type Wsa_Buffer struct { size uint64; data rawptr }
+    #local func extension(fd uint64, guid [16]uint8) rawptr {
+        var g = guid
+        var pointer rawptr = null
+        var got uint32 = 0
+        if ioctl(fd, 0xc8000006, (*g).(rawptr), 16, (*pointer).(rawptr), 8, *got, null, null) != 0 { return null }
+        return pointer
+    }
+    // WSARecvMsg/WSASendMsg: the same for every socket of the default provider.
+    #local var wsa_recvmsg rawptr = null
+    #local var wsa_sendmsg rawptr = null
+    #local func guid(a uint32, b uint16, c uint16, d0 uint8, d1 uint8, d2 uint8, d3 uint8, d4 uint8, d5 uint8, d6 uint8, d7 uint8) [16]uint8 {
+        var g [16]uint8
+        put32(g.data, a.(uint64)); g[4] = (b & 255).(uint8); g[5] = (b >> 8).(uint8); g[6] = (c & 255).(uint8); g[7] = (c >> 8).(uint8)
+        g[8] = d0; g[9] = d1; g[10] = d2; g[11] = d3; g[12] = d4; g[13] = d5; g[14] = d6; g[15] = d7
+        return g
+    }
+}
+#if #config.target_os == .linux || #config.target_os == .macos {
+    #local func receive_message(fd sint32, message rawptr, flags sint32) sint64 #extern(system, "recvmsg")
+    #local func transmit_message(fd sint32, message rawptr, flags sint32) sint64 #extern(system, "sendmsg")
+    // struct msghdr (LP64): name, namelen(+pad), iov, iovlen, control, controllen, flags.
+    // Linux iovlen/controllen are size_t; Darwin int/socklen_t, little-endian in the
+    // same 8-byte slots (the upper halves stay 0).
+    #local type Message_Header struct { name rawptr; name_size uint64; iov rawptr; iov_count uint64; control rawptr; control_size uint64; flags uint64 }
+    #local type Io_Vector struct { base rawptr; size uint64 }
+}
+func enable_pktinfo(s *Socket) bool {
+    if !s.open { return false }
+    var one sint32 = 1
+    #if #config.target_os == .linux {
+        // IPV6_RECVPKTINFO; a dual-stack socket reports IPv4 destinations v4-mapped.
+        if socket_option(s.handle.(sint32), 41, 49, *one, 4) != 0 { s.error = last_error(); return false }
+        return true
+    } else if #config.target_os == .macos {
+        // IPV6_RECVPKTINFO (61); xnu reports IPv4 arrivals v4-mapped (ip6_savecontrol_v4).
+        if socket_option(s.handle.(sint32), 41, 61, *one, 4) != 0 { s.error = last_error(); return false }
+        return true
+    } else {
+        // IPV6_PKTINFO and IP_PKTINFO (both 19), then WSARecvMsg/WSASendMsg. Without
+        // WSASendMsg sends cannot carry their source: stay unpinned.
+        if socket_option(s.handle, 41, 19, *one, 4) != 0 { s.error = last_error(); return false }
+        socket_option(s.handle, 0, 19, *one, 4)
+        wsa_recvmsg = extension(s.handle, guid(0xf689d7c8, 0x6f1f, 0x436b, 0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22))
+        wsa_sendmsg = extension(s.handle, guid(0xa441e712, 0x754f, 0x43ca, 0x84, 0xa7, 0x0d, 0xee, 0x44, 0xcf, 0x60, 0x6d))
+        return wsa_recvmsg != null && wsa_sendmsg != null
+    }
+}
+func recv_local(s *Socket, data []uint8, ip *[16]uint8, port *uint64, local *[16]uint8, interface *uint64) sint64 {
+    local.* = [16]uint8{}; interface.* = 0
+    if !s.open || data.count < MaxPacket + 1 { return Failed }
+    var addr [28]uint8
+    var control [16]uint64
+    var bytes = (*control).(rawptr).([*]uint8)
+    #if #config.target_os == .windows {
+        if wsa_recvmsg == null { return recv(s, data, ip, port) }
+        var buffer = Wsa_Buffer{size: (MaxPacket + 1).(uint64), data: data.data.(rawptr)}
+        var message = Wsa_Message{name: (*addr).(rawptr), name_size: 28, buffers: (*buffer).(rawptr), count: 1, control_size: 128, control: (*control).(rawptr), flags: 0}
+        var got uint32 = 0
+        var call = wsa_recvmsg.(#thin func(fd uint64, message rawptr, got *uint32, overlapped rawptr, completion rawptr) sint32, bits)
+        if call(s.handle, (*message).(rawptr), *got, null, null) != 0 { return io_error(s) }
+        var n = got.(sint64)
+        if n > MaxPacket { return Truncated }
+        if !peer_of((*addr).(rawptr).([*]uint8), message.name_size & 0xffff_ffff, ip, port) { return Failed }
+        // WSACMSGHDR {cmsg_len SIZE_T, level, type}: data at 16, aligned to 8.
+        var used = message.control_size & 0xffff_ffff
+        if used > 128 { used = 128 }
+        control_local(bytes, used, 16, 8, 19, 19, true, local, interface)
+        return n
+    } else {
+        var vector = Io_Vector{base: data.data.(rawptr), size: (MaxPacket + 1).(uint64)}
+        var header = Message_Header{name: (*addr).(rawptr), name_size: 28, iov: (*vector).(rawptr), iov_count: 1, control: (*control).(rawptr), control_size: 128, flags: 0}
+        var n = receive_message(s.handle.(sint32), (*header).(rawptr), 0)
+        if n < 0 { return io_error(s) }
+        if n > MaxPacket { return Truncated }
+        if !peer_of((*addr).(rawptr).([*]uint8), header.name_size & 0xffff_ffff, ip, port) { return Failed }
+        var used = header.control_size & 0xffff_ffff
+        if used > 128 { used = 128 }
+        #if #config.target_os == .linux {
+            // cmsghdr {len size_t, level, type}: data at 16; IPV6_PKTINFO 50.
+            control_local(bytes, used, 16, 8, 50, 0, true, local, interface)
+        } else {
+            // Darwin cmsghdr {len u32, level, type}: data at 12, aligned to 4; IPV6_PKTINFO 46.
+            control_local(bytes, used, 12, 4, 46, 0, false, local, interface)
+        }
+        return n.(sint64)
+    }
+}
+func send_from(s *Socket, ip [*]uint8, port uint64, data []uint8, source [*]uint8, interface uint64) sint64 {
+    if !nonzero16(source) { return send(s, ip, port, data) }
+    if !s.open || ip == null || port == 0 || port > 65535 || data.count > MaxPacket { return Failed }
+    // A source of the other family cannot be used: the OS chooses (Rust: same).
+    if is_v4(source) != is_v4(ip) { return send(s, ip, port, data) }
+    var scope uint64 = 0
+    if link_local(source) { scope = interface & 0xffff_ffff }
+    var addr [28]uint8
+    address(*addr, ip, port)
+    var control [6]uint64
+    control = [6]uint64{}
+    var bytes = (*control).(rawptr).([*]uint8)
+    var used uint64 = 0
+    #if #config.target_os == .linux {
+        // IPV6_PKTINFO also carries a v4-mapped source (ip_cmsg_send allow_ipv6).
+        put64(bytes, 36); put32(bytes + 8, 41); put32(bytes + 12, 50)
+        for i := 0; i < 16 { bytes[16 + i] = source[i]; i += 1 }
+        put32(bytes + 32, scope); used = 40
+    } else if #config.target_os == .macos {
+        if is_v4(ip) {
+            // xnu sends v4-mapped through the IPv4 path: IP_PKTINFO (26) {ifindex, spec_dst, addr}.
+            put32(bytes, 24); put32(bytes + 4, 0); put32(bytes + 8, 26)
+            for i := 0; i < 4 { bytes[16 + i] = source[12 + i]; i += 1 }
+            used = 24
+        } else {
+            put32(bytes, 32); put32(bytes + 4, 41); put32(bytes + 8, 46)
+            for i := 0; i < 16 { bytes[12 + i] = source[i]; i += 1 }
+            put32(bytes + 28, scope); used = 32
+        }
+    } else {
+        if wsa_sendmsg == null { return send(s, ip, port, data) }
+        if is_v4(ip) {
+            // IN_PKTINFO {addr[4], ifindex}.
+            put64(bytes, 24); put32(bytes + 8, 0); put32(bytes + 12, 19)
+            for i := 0; i < 4 { bytes[16 + i] = source[12 + i]; i += 1 }
+            put32(bytes + 20, scope); used = 24
+        } else {
+            put64(bytes, 36); put32(bytes + 8, 41); put32(bytes + 12, 19)
+            for i := 0; i < 16 { bytes[16 + i] = source[i]; i += 1 }
+            put32(bytes + 32, scope); used = 40
+        }
+    }
+    #if #config.target_os == .windows {
+        var buffer = Wsa_Buffer{size: data.count.(uint64), data: data.data.(rawptr)}
+        var message = Wsa_Message{name: (*addr).(rawptr), name_size: 28, buffers: (*buffer).(rawptr), count: 1, control_size: used, control: (*control).(rawptr), flags: 0}
+        var sent uint32 = 0
+        var call = wsa_sendmsg.(#thin func(fd uint64, message rawptr, flags uint32, sent *uint32, overlapped rawptr, completion rawptr) sint32, bits)
+        if call(s.handle, (*message).(rawptr), 0, *sent, null, null) != 0 {
+            var result = io_error(s)
+            // WSAEINVAL, WSAEADDRNOTAVAIL
+            if s.error == 10022 || s.error == 10049 { return SourceRefused }
+            return result
+        }
+        if sent.(uint64) != data.count.(uint64) { return Failed }
+        return sent.(sint64)
+    } else {
+        var vector = Io_Vector{base: data.data.(rawptr), size: data.count.(uint64)}
+        var header = Message_Header{name: (*addr).(rawptr), name_size: 28, iov: (*vector).(rawptr), iov_count: 1, control: (*control).(rawptr), control_size: used, flags: 0}
+        var n = transmit_message(s.handle.(sint32), (*header).(rawptr), 0)
+        if n < 0 {
+            var result = io_error(s)
+            // EINVAL, EADDRNOTAVAIL (Linux 99, Darwin 49)
+            #if #config.target_os == .linux { if s.error == 22 || s.error == 99 { return SourceRefused } }
+            else { if s.error == 22 || s.error == 49 { return SourceRefused } }
+            return result
+        }
+        if n.(uint64) != data.count.(uint64) { return Failed }
+        return n.(sint64)
+    }
+}

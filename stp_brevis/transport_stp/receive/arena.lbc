@@ -1,0 +1,72 @@
+// Caller-owned, aligned eight-byte first-fit arena. No process allocator or OS calls.
+// Physical arena occupancy is separate from the reference's charged byte budget.
+#invocā "../wire.lbc"
+#invocā "../memory.lbc"
+#vulgā plexus Stp_Rx_Arena { @n8 data; n64 bytes; @n8 memory; }
+#vulgā plexus Stp_Rx_Block { n64 bytes; n64 used; }
+#vulgā prōcēdūra stp_rx_arena_init(@Stp_Rx_Arena a; @n8 data; n64 bytes; -> n1;)
+{
+   sī ((n64)data & 7) != 0 || bytes < 24 { #refer 0; }
+   a.data% = data; a.bytes% = bytes & 0xffff_ffff_ffff_fff8; a.memory%=0;
+   @Stp_Rx_Block b = (@Stp_Rx_Block)data; b.bytes% = a.bytes%; b.used% = 0; #refer 1;
+}
+#vulgā prōcēdūra stp_rx_alloc(@Stp_Rx_Arena a; n64 bytes; -> @n8;)
+{
+   sī a.memory%!=0 { #refer stp_memory_alloc((@Stp_Memory)a.memory%,bytes,); }
+   sī bytes > 0xffff_ffff_ffff_ffe0 { #refer 0; }
+   n64 need = ((bytes + 7) & 0xffff_ffff_ffff_fff8) + 16;
+   sī need < 24 { need = 24; }
+   dum n64 pos = 0; pos < a.bytes% {
+      @Stp_Rx_Block b = (@Stp_Rx_Block)(a.data% + (@n8)pos);
+      sī b.used% == 0 && b.bytes% >= need {
+         n64 old = b.bytes%; sī old - need >= 24 {
+            @Stp_Rx_Block next = (@Stp_Rx_Block)((@n8)b + (@n8)need);
+            next.bytes% = old - need; next.used% = 0; b.bytes% = need;
+         }
+         b.used% = 1; #refer (@n8)b + (@n8)16;
+      }
+      pos += b.bytes%;
+   }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_rx_free(@Stp_Rx_Arena a; @n8 data;)
+{
+   sī data == 0 { #refer; }
+   sī a.memory%!=0 { stp_memory_free((@Stp_Memory)a.memory%,data,); #refer; }
+   @Stp_Rx_Block target = (@Stp_Rx_Block)(data - (@n8)16); target.used% = 0;
+   dum n64 pos = 0; pos < a.bytes% {
+      @Stp_Rx_Block b = (@Stp_Rx_Block)(a.data% + (@n8)pos);
+      n64 after = pos + b.bytes%;
+      sī b.used% == 0 && after < a.bytes% {
+         @Stp_Rx_Block next = (@Stp_Rx_Block)(a.data% + (@n8)after);
+         sī next.used% == 0 { b.bytes% += next.bytes%; }
+         aliter sī 1 { pos += b.bytes%; }
+      }
+      aliter sī 1 { pos += b.bytes%; }
+   }
+}
+// Preserve the old allocation on failure. Caller supplies its initialized byte count.
+#vulgā prōcēdūra stp_rx_resize(@Stp_Rx_Arena a; @n8 old; n64 initialized; n64 bytes; -> @n8;)
+{
+   sī a.memory%!=0 { #refer stp_memory_resize((@Stp_Memory)a.memory%,old,initialized,bytes,); }
+   sī old != 0 {
+      @Stp_Rx_Block b = (@Stp_Rx_Block)(old - (@n8)16);
+      n64 need = ((bytes + 7) & 0xffff_ffff_ffff_fff8) + 16;
+      sī b.bytes% >= need { #refer old; }
+      n64 after = (n64)((@n8)b - a.data%) + b.bytes%;
+      sī after < a.bytes% {
+         @Stp_Rx_Block next = (@Stp_Rx_Block)(a.data% + (@n8)after);
+         sī next.used% == 0 && b.bytes% + next.bytes% >= need {
+            b.bytes% += next.bytes%; n64 remain = b.bytes% - need;
+            sī remain >= 24 {
+               @Stp_Rx_Block rest = (@Stp_Rx_Block)((@n8)b + (@n8)need);
+               rest.bytes% = remain; rest.used% = 0; b.bytes% = need;
+            }
+            #refer old;
+         }
+      }
+   }
+   @n8 fresh = stp_rx_alloc(a, bytes,); sī fresh == 0 { #refer 0; }
+   sī initialized { stp_copy(fresh, old, initialized,); }
+   stp_rx_free(a, old,); #refer fresh;
+}

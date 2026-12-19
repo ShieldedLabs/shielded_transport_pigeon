@@ -1,0 +1,38 @@
+// vdso_clock_test [N]: stp_linux_clock (vDSO when the kernel maps one) against the raw
+// clock_gettime syscall. Checks ordering syscall <= vDSO <= syscall for MONOTONIC_RAW,
+// MONOTONIC and MONOTONIC_COARSE, then times N reads of each path per clock.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = vdso_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+prōcēdūra fail([]n8 why;) { print("FAIL vdso_clock_test {}\n", why,); cli_exit(1,); }
+prōcēdūra sys_clock(n64 clock; -> n64;)
+{
+   []n64 ts = campō_adlocā<n64,>(2,); ts[0]% = 0; ts[1]% = 0;
+   sī stp_linux_call(228, clock, (n64)ts.i, 0, 0, 0, 0,) < 0 { fail("syscall",); }
+   #refer ts[0]% * 1000000000 + ts[1]%;
+}
+prōcēdūra vdso_main()
+{
+   [][]n8 a = cli_args(); n64 n = 1000000;
+   sī a.m >= 1 { n = 0; dum n64 i = 0; i < a[0]%.m { n = n * 10 + (n64)(a[0]%[i]% - '0'); i += 1; } }
+   n1 vdso = stp_linux_clock_uses_vdso();
+   print("VDSO {}\n", (n64)vdso,);
+   []n64 clocks = campō_adlocā<n64,>(3,); clocks[0]% = 4; clocks[1]% = 1; clocks[2]% = 6;
+   dum n64 c = 0; c < 3 {
+      n64 clock = clocks[c]%;
+      dum n64 k = 0; k < 100000 {
+         n64 t1 = sys_clock(clock,); n64 t2 = stp_linux_clock(clock,); n64 t3 = sys_clock(clock,);
+         sī t2 == 0 || t1 > t2 || t2 > t3 { print("clock {} order {} {} {}\n", clock, t1, t2, t3,); fail("order",); }
+         k += 1;
+      }
+      n64 sum = 0;
+      n64 s0 = sys_clock(1,);
+      dum n64 k2 = 0; k2 < n { sum += sys_clock(clock,) & 1; k2 += 1; }
+      n64 s1 = sys_clock(1,);
+      dum n64 k3 = 0; k3 < n { sum += stp_linux_clock(clock,) & 1; k3 += 1; }
+      n64 s2 = sys_clock(1,);
+      print("CLOCK {} syscall_ns_per_read={} stp_linux_clock_ns_per_read={} ({})\n", clock, (s1 - s0) / n, (s2 - s1) / n, sum & 1,);
+      c += 1;
+   }
+   print("PASS vdso_clock_test\n",); cli_exit(0,);
+}

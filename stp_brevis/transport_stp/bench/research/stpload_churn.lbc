@@ -1,0 +1,201 @@
+// stpload: research load harness for per-client STP cost (RSS per peer, churn).
+//   stpload server PORT PEERS PAGE_BYTES PROFILE
+//     Hosts on ::1:PORT. For every message a peer sends, replies with PAGE_BYTES of fixed content.
+//     PROFILE 0 = STP defaults with peers=PEERS; 1 = serenum_website production (cursus_site.lbc:767);
+//     2 = small (queues1 sources4 units8 tags64 rx_slots16 msgslots16 ring64).
+//     Prints "stat ms peers active msgs pages used peak" every second.
+//   stpload client PORT N FIRST REQUESTS HOLD_S CONCURRENCY
+//     N connections (own socket + key each, keys FIRST..FIRST+N-1), at most CONCURRENCY handshakes
+//     pending at once. After Connected each sends REQUESTS small messages, one at a time, waiting
+//     for the page each time; then holds the connections open (idle) HOLD_S seconds, then exits.
+#invocā "../../../fulcra/cli_fs.lbc" nexibus { cli_main = stpload_main; }
+#invocā "../../../fulcra/print.lbc"
+#invocā "../../../fulcra/x25519.lbc"
+#invocā "../../../fulcra/sha2_family.lbc"
+#invocā "../../../fulcra/stp_linux_native.lbc"
+#invocā "../../context.lbc"
+#invocā "../../endpoint.lbc"
+#invocā "../../connection.lbc"
+#invocā "../../message.lbc"
+#invocā "../../wire.lbc"
+#invocā "../../linux/memory.lbc"
+#invocā "../../linux/frame.lbc"
+#invocā "../../pump/linux_sockets.lbc"
+
+prōcēdūra ld_fail([]n8 why;) { print("FAIL {}\n",why,); cli_exit(1,); }
+prōcēdūra ld_number([]n8 s; -> n64;) { n64 x=0; dum n64 i=0; i<s.m { sī s[i]%<'0' || s[i]%>'9' { ld_fail("number",); } x=x*10+(n64)(s[i]%-'0'); i+=1; } #refer x; }
+prōcēdūra ld_ms(-> n64;) { #refer stp_linux_now()/1000000; }
+// secret = sha256(tag(8 bytes) || index(8 bytes))
+prōcēdūra ld_secret(n64 tag; n64 index; @n8 out;)
+{
+   []n8 t=campō_adlocā<n8,>(16,); dum n64 i=0; i<8 { t[i]%=(n8)(tag>>(8*i)); t[8+i]%=(n8)(index>>(8*i)); i+=1; }
+   sha256(t.i,16,out,);
+}
+prōcēdūra ld_loopback(@n8 ip;) { memoriam_statue([]n8.{ip,16,},0,); (ip+(@n8)15)%=1; }
+prōcēdūra ld_profile(@Stp_Context_Config c; n64 peers; n64 profile;)
+{
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,); c.peers%=peers;
+   sī profile==1 { c.queues%=4; c.sources%=256; c.units%=1024; c.message_slots%=256; c.ring_capacity%=1024; }
+   aliter sī profile==2 { c.queues%=1; c.sources%=4; c.units%=8; c.tags%=64; c.rx_slots%=16; c.message_slots%=16; c.ring_capacity%=64; }
+   aliter sī profile==3 { c.queues%=1; c.sources%=4; c.units%=8; c.tags%=64; c.rx_slots%=16; c.message_slots%=16; c.ring_capacity%=64; c.codec_slots%=1; c.codec_bytes%=1048576; }
+}
+plexus Ld_Side {
+   Stp_Memory memory; Stp_Context context; Stp_Linux_Frame frame;
+   Stp_Endpoint_Address remote; Stp_Endpoint_Key key; [64]n8 hash;
+   n64 state; n64 started; n64 connected_ms; n64 sent; n64 got; n64 waiting;
+}
+prōcēdūra ld_open(@Ld_Side s; n64 reserve; n64 limit; @Stp_Context_Config c; @n8 secret; n64 port; n64 rx_packets; -> n1;)
+{
+   sī stp_linux_memory_setup(s.memory,reserve,limit,)==0 { #refer 0; }
+   @Stp_Endpoint_Identity id=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; memoriam_statue<Stp_Endpoint_Identity,>(id,0,);
+   id.magic%=STP_MAGIC1_NOISE; stp_copy(id.secret[0],secret,32,); stp_x25519_public(id.secret[0],id.public_key[0],);
+   sī stp_context_setup(s.context,(@n8)s.memory,c,(@n8)id,1,)==0 { #refer 0; }
+   []n8 ip=campō_adlocā<n8,>(16,); ld_loopback(ip.i,);
+   s64 fd=stp_udp_open(ip.i,port,); sī fd<0 { #refer 0; }
+   #refer stp_linux_frame_init(s.frame,(@n8)s.memory,s.context.endpoint%,fd,rx_packets,8,);
+}
+prōcēdūra ld_server([][]n8 args;)
+{
+   n64 port=ld_number(args[1]%,); n64 peers=ld_number(args[2]%,); n64 page=ld_number(args[3]%,); n64 profile=ld_number(args[4]%,); n1 shared=profile>=100; profile=profile?100;
+   // kick (args[5]=ms): the server disconnects a peer ms after its page is delivered
+   // (SourceReleased): STP has no close packet, so this is how churn reaches it.
+   n64 kick=0; sī args.m>5 { kick=ld_number(args[5]%,); }
+   []Stp_Endpoint_Key kick_keys=campō_adlocā<Stp_Endpoint_Key,>(4096,); []n8 kick_hashes=campō_adlocā<n8,>(4096*64,); []n64 kick_at=campō_adlocā<n64,>(4096,); n64 kicks=0;
+   // Per-key handshake hash of the latest Connected: a kick names that association.
+   []Stp_Endpoint_Key seen_keys=campō_adlocā<Stp_Endpoint_Key,>(4096,); []n8 seen_hashes=campō_adlocā<n8,>(4096*64,); n64 seen=0;
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i; ld_profile(c,peers,profile,);
+   n64 need=stp_context_required_bytes(c,1,);
+   @Ld_Side s=(@Ld_Side)campō_adlocā<n8,>(quot_octētī(Ld_Side),).i; memoriam_statue([]n8.{(@n8)s,quot_octētī(Ld_Side),},0,);
+   n64 limit=need+(1024*1024*1024); n64 reserve=(limit*2+4095)/4096*4096;
+   []n8 sk=campō_adlocā<n8,>(32,); ld_secret(0x7265767265735f6c,1,sk.i,);
+   sī ld_open(s,reserve,limit,c,sk.i,port,128,)==0 { ld_fail("server open",); }
+   print("server port={} peers={} profile={} page={} required={} used_after_init={}\n",port,peers,profile,page,need,s.memory.used%,);
+   @Stp_Endpoint endpoint=(@Stp_Endpoint)s.context.endpoint%;
+   @Stp_Endpoint_Event e=campō_adlocā<Stp_Endpoint_Event,>(1,).i; @Stp_Message incoming=campō_adlocā<Stp_Message,>(1,).i;
+   @Stp_Message out=campō_adlocā<Stp_Message,>(1,).i;
+   @Stp_Message shared_page=campō_adlocā<Stp_Message,>(1,).i;
+   sī shared { sī stp_message_alloc(s.memory,page,shared_page,)==0 { ld_fail("shared alloc",); } memoriam_statue([]n8.{shared_page.data%,page,},0x5a,); }
+   @Stp_Endpoint_Send send=campō_adlocā<Stp_Endpoint_Send,>(1,).i;
+   n64 loops=0; n64 zero_waits=0; n64 msgs=0; n64 pages=0; n64 refused=0; n64 connects=0; n64 disconnects=0; n64 last=ld_ms(); n64 start=last;
+   dum 1 {
+      n64 now=stp_linux_now();
+      stp_linux_frame_ingest(s.frame,128,now+1000000,);
+      stp_linux_frame_network_epoch(s.frame,stp_linux_now()+1000000,128,);
+      dum stp_message_receive(endpoint,e,incoming,) {
+         sī e.kind%==1 {
+            connects+=1; n64 at=0; dum at<seen && stp_endpoint_key_equal(seen_keys[at],e.peer,)==0 { at+=1; }
+            sī at<4096 { seen_keys[at]%=e.peer%; stp_copy(seen_hashes[at*64:at*64+64].i,e.handshake_hash[0],64,); sī at==seen { seen+=1; } }
+         }
+         aliter sī e.kind%==3 || e.kind%==4 { disconnects+=1; }
+         aliter sī e.kind%==2 {
+            msgs+=1; stp_message_free(incoming,);
+            sī shared {
+               // Shared static page: one plaintext buffer referenced by every peer's
+               // source; SourceReleased for it is a refcount decrement, not a free.
+               memoriam_statue([]Stp_Endpoint_Send.{.i=send;.m=1;},0,);
+               send.peer%=e.peer%; send.handshake_hash%=e.handshake_hash[0]; send.queue%=0; send.dscp%=0; send.token%=msgs; send.data%=shared_page.data%; send.len%=page;
+               sī stp_endpoint_try_send(endpoint,send,) && send.drop%==0 { pages+=1; } nisī { refused+=1; }
+            }
+            aliter sī stp_message_alloc(s.memory,page,out,) {
+               memoriam_statue([]n8.{out.data%,page,},0x5a,);
+               sī stp_message_send(endpoint,out,e.peer,e.handshake_hash[0],0,0,msgs,) { pages+=1; } nisī { refused+=1; stp_message_free(out,); }
+            } nisī { refused+=1; }
+         }
+         aliter sī e.kind%==5 { sī shared==0 || e.data.i%!=shared_page.data% { stp_message_free(incoming,); } sī kick && kicks<4096 {
+               n64 at=0; dum at<seen && stp_endpoint_key_equal(seen_keys[at],e.peer,)==0 { at+=1; }
+               sī at<seen { kick_keys[kicks]%=e.peer%; stp_copy(kick_hashes[kicks*64:kicks*64+64].i,seen_hashes[at*64:at*64+64].i,64,); kick_at[kicks]%=ld_ms()+kick; kicks+=1; }
+            } }
+      }
+      sī s.frame.error% { ld_fail("frame",); }
+      n64 ms=ld_ms();
+      sī ms-last>=1000 {
+         dum n64 i=0; i<kicks { sī kick_at[i]% && kick_at[i]%<=ms { stp_endpoint_try_disconnect(endpoint,kick_keys[i],kick_hashes[i*64:i*64+64].i,); kick_at[i]%=0; } i+=1; }
+         sī kicks { n64 live=0; dum n64 i=0; i<kicks { sī kick_at[i]% { live+=1; } i+=1; } sī live==0 { kicks=0; } }
+         last=ms; n64 active=0; dum n64 i=0; i<endpoint.peers.m% { sī endpoint.peers%[i].active% { active+=1; } i+=1; }
+         print("stat loops={} zero_waits={} ms={} active={} connects={} disconnects={} msgs={} pages={} refused={} used={} peak={} backed={}\n",loops,zero_waits,ms-start,active,connects,disconnects,msgs,pages,refused,s.memory.used%,s.memory.peak%,s.memory.backed%,);
+      }
+      loops+=1; sī stp_linux_frame_network_wait(s.frame,stp_linux_now()+200000000,)==0 { zero_waits+=1; }
+   }
+}
+prōcēdūra ld_client([][]n8 args;)
+{
+   n64 port=ld_number(args[1]%,); n64 n=ld_number(args[2]%,); n64 first=ld_number(args[3]%,);
+   n64 requests=ld_number(args[4]%,); n64 hold=ld_number(args[5]%,); n64 conc=ld_number(args[6]%,);
+   []n8 sk=campō_adlocā<n8,>(32,); ld_secret(0x7265767265735f6c,1,sk.i,);
+   []n8 server_pk=campō_adlocā<n8,>(32,); stp_x25519_public(sk.i,server_pk.i,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i; ld_profile(c,1,3,);
+   n64 need=stp_context_required_bytes(c,1,);
+   n64 limit=need+64*1024*1024; n64 reserve=(limit+4095)/4096*4096;
+   n64 sides_bytes=(n*quot_octētī(Ld_Side)+4095)/4096*4096; s64 sides_base=stp_linux_call(9,0,sides_bytes,3,0x22,0xffff_ffff_ffff_ffff,0,); sī sides_base<0 { ld_fail("mmap",); }
+   []Ld_Side sides=[]Ld_Side.{(@Ld_Side)sides_base,n,};
+   []n8 ip=campō_adlocā<n8,>(16,); ld_loopback(ip.i,);
+   dum n64 i=0; i<n {
+      @Ld_Side s=sides[i]; ld_secret(0x746e65696c635f6c,first+i,sk.i,);
+      sī ld_open(s,reserve,limit,c,sk.i,0,8,)==0 { ld_fail("client open",); }
+      stp_copy(s.remote.ip[0],ip.i,16,); s.remote.port%=port; s.remote.magic%=STP_MAGIC1_NOISE; stp_copy(s.remote.public_key[0],server_pk.i,32,);
+      stp_endpoint_key(s.key,s.remote,);
+      i+=1;
+   }
+   @Stp_Endpoint_Event e=campō_adlocā<Stp_Endpoint_Event,>(1,).i; @Stp_Message incoming=campō_adlocā<Stp_Message,>(1,).i;
+   @Stp_Message out=campō_adlocā<Stp_Message,>(1,).i;
+   n64 start=ld_ms(); n64 next=0; n64 pending=0; n64 connected=0; n64 done=0; n64 failed=0; n64 pages=0; n64 bytes=0;
+   n64 all_connected_ms=0; n64 all_done_ms=0; n64 closing=0; n64 closed=0; n64 unclosed=0; n64 hs_sum=0; n64 hs_max=0; n64 last=start;
+   dum 1 {
+      n64 ms=ld_ms();
+      dum next<n && pending<conc {
+         @Ld_Side s=sides[next]; s.started%=ms; s.state%=1;
+         sī stp_endpoint_try_connect((@Stp_Endpoint)s.context.endpoint%,((@Stp_Endpoint)s.context.endpoint%).identities%[0],s.remote,)==0 { ld_fail("try_connect",); }
+         pending+=1; next+=1;
+      }
+      n64 work=0;
+      dum n64 i=0; i<n {
+         @Ld_Side s=sides[i];
+         sī s.state% {
+            n64 now=stp_linux_now();
+            work+=stp_linux_frame_ingest(s.frame,64,now+1000000,);
+            stp_linux_frame_epoch(s.frame,stp_linux_now()+1000000,64,);
+            @Stp_Endpoint endpoint=(@Stp_Endpoint)s.context.endpoint%;
+            dum stp_message_receive(endpoint,e,incoming,) {
+               work+=1;
+               sī e.kind%==1 && s.state%==1 {
+                  stp_copy(s.hash[0],e.handshake_hash[0],64,); s.state%=2; pending-=1; connected+=1; n64 t=ld_ms()-s.started%; hs_sum+=t; sī t>hs_max { hs_max=t; }
+                  s.connected_ms%=ld_ms();
+               }
+               aliter sī e.kind%==3 || e.kind%==4 { sī s.state%==1 { pending-=1; } sī s.state%!=4 { failed+=1; } s.state%=0; }
+               aliter sī e.kind%==2 { pages+=1; bytes+=incoming.len%; stp_message_free(incoming,); s.got%+=1; s.waiting%=0; }
+               aliter sī e.kind%==5 { stp_message_free(incoming,); }
+            }
+            sī s.state%==2 && s.waiting%==0 {
+               sī s.sent%<requests {
+                  sī stp_message_alloc(s.memory,16,out,) {
+                     memoriam_statue([]n8.{out.data%,16,},0x47,);
+                     sī stp_message_send(endpoint,out,s.key,s.hash[0],0,0,s.sent%+1,) { s.sent%+=1; s.waiting%=1; } nisī { stp_message_free(out,); }
+                  }
+               } nisī { s.state%=3; done+=1; }
+            }
+            sī s.frame.error% { ld_fail("client frame",); }
+         }
+         i+=1;
+      }
+      ms=ld_ms();
+      sī all_connected_ms==0 && connected+failed==n { all_connected_ms=ms-start; }
+      sī all_done_ms==0 && done+failed==n { all_done_ms=ms-start; print("done n={} connected={} failed={} connect_all_ms={} done_all_ms={} hs_avg_ms={} hs_max_ms={} pages={} bytes={}\n",n,connected,failed,all_connected_ms,all_done_ms,hs_sum/(connected+(n64)(connected==0)),hs_max,pages,bytes,); }
+      sī all_done_ms && ms-start-all_done_ms>=hold*1000 && closing==0 {
+         // Graceful departure: the server sees Disconnected now, not after an idle timeout.
+         closing=ms; dum n64 i=0; i<n { @Ld_Side s=sides[i]; sī s.state%>=2 { stp_endpoint_try_disconnect((@Stp_Endpoint)s.context.endpoint%,s.key,s.hash[0],); s.state%=4; } i+=1; }
+      }
+      sī closing { n64 open=0; dum n64 i=0; i<n { sī sides[i].state%==4 { open+=1; } i+=1; }
+         // Keep pumping 2 s after the local Disconnected events so the close reaches the server.
+         sī (open==0 || ms-closing>=10000) && closed==0 { closed=ms; unclosed=open; }
+         sī closed && ms-closed>=2000 { print("exit pages={} failed={} unclosed={}\n",pages,failed,unclosed,); cli_exit(0,); } }
+      sī ms-last>=5000 { last=ms; print("cstat ms={} next={} pending={} connected={} done={} failed={} pages={}\n",ms-start,next,pending,connected,done,failed,pages,); }
+      sī work==0 { stp_linux_sleep_for(500000,); }
+   }
+}
+prōcēdūra stpload_main()
+{
+   [][]n8 args=cli_args(); sī args.m<1 { ld_fail("usage",); }
+   sī args[0]%.m==6 && args[0]%[0]%=='s' { sī args.m<5 { ld_fail("server usage",); } ld_server(args,); }
+   sī args.m<7 { ld_fail("client usage",); }
+   ld_client(args,);
+}

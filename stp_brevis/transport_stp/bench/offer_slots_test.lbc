@@ -1,0 +1,68 @@
+// offer_slots_test: the application offer layouts (no network).
+//   pqIK3: 513 bytes, count 1..64; Noise IK: 257 bytes, count 1..32.
+//   A 64-ID list builds and negotiates as pqIK3 (responder supporting only the
+//   last ID picks it), cannot build as Noise IK, and a Noise IK initiator with
+//   more than 32 configured IDs fails its start (no truncation). Invalid counts,
+//   duplicates and nonzero padding are rejected in both layouts.
+// Build and run (from stp_brevis/; every compile passes --ai):
+//   clb ./ ./transport_stp/bench/offer_slots_test.lbc /tmp/offer_slots_test --target_linux_nolibc --ai -r
+//   /tmp/offer_slots_test        prints "ok offer_slots_test", exit 0
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = offer_slots_test_main; }
+#invocā "../../fulcra/x25519.lbc"
+#invocā "../wire.lbc"
+#invocā "../noise.lbc"
+#invocā "../noise_incremental.lbc"
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL offer_slots_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra fill_ids([]n64 ids; n64 n;) { dum n64 i=0; i<n { ids[i]%=0x1000+i*7; i+=1; } }
+prōcēdūra offer_slots_test_main()
+{
+   []n64 ids=campō_adlocā<n64,>(65,); fill_ids(ids,65,);
+   @Stp_Applications a=campō_adlocā<Stp_Applications,>(1,).i; memoriam_statue([]Stp_Applications.{.i=a;.m=1;},0,);
+   @Stp_Applications r=campō_adlocā<Stp_Applications,>(1,).i; memoriam_statue([]Stp_Applications.{.i=r;.m=1;},0,);
+   @n64 chosen=campō_adlocā<n64,>(1,).i;
+   []n8 pq=campō_adlocā<n8,>(STP_PQ_OFFER_BYTES,); []n8 ik=campō_adlocā<n8,>(STP_OFFER_BYTES,);
+   check(STP_PQ_OFFER_BYTES==513 && STP_OFFER_BYTES==257,"sizes",);
+   check(stp_applications_set(a,[]n64.{.i=ids.i;.m=65;},)==0,"65 IDs accepted",);
+   check(stp_applications_set(a,[]n64.{.i=ids.i;.m=64;},),"64 IDs rejected",);
+   check(a.count%==64,"count",);
+   // pqIK3: 64 IDs, responder supports only the last one.
+   check(stp_build_offer_slots(pq.i,a,STP_PQ_OFFER_SLOTS,),"build 64",);
+   check(pq[0]%==64,"count byte",);
+   check(stp_load_le(pq.i+(@n8)(1+63*8),8,)==ids[63]%,"last slot",);
+   []n64 one=campō_adlocā<n64,>(1,); one[0]%=ids[63]%;
+   check(stp_applications_set(r,one,),"responder list",);
+   chosen%=0; check(stp_negotiate_offer_applications(pq.i,STP_PQ_OFFER_BYTES,r,chosen,),"negotiate last of 64",);
+   check(chosen%==ids[63]%,"chose last",);
+   check(stp_negotiate_offer_applications(pq.i,STP_OFFER_BYTES,r,chosen,)==0,"513 offer parsed as 257",);
+   // Invalid pqIK3 offers.
+   pq[0]%=65; check(stp_negotiate_offer_applications(pq.i,STP_PQ_OFFER_BYTES,r,chosen,)==0,"count 65",);
+   pq[0]%=0; check(stp_negotiate_offer_applications(pq.i,STP_PQ_OFFER_BYTES,r,chosen,)==0,"count 0",);
+   pq[0]%=63; check(stp_negotiate_offer_applications(pq.i,STP_PQ_OFFER_BYTES,r,chosen,)==0,"nonzero padding / unsupported",);
+   pq[0]%=64; stp_store_le(pq.i+(@n8)(1+10*8),8,ids[3]%,); check(stp_negotiate_offer_applications(pq.i,STP_PQ_OFFER_BYTES,r,chosen,)==0,"duplicate",);
+   // Noise IK: 64 IDs do not fit; the builder refuses and leaves no partial offer.
+   memoriam_statue(ik,0xee,);
+   check(stp_build_offer_applications(ik.i,a,)==0,"64 IDs into 257",);
+   check(ik[0]%==0xee,"failed build wrote",);
+   check(stp_build_offer_slots(pq.i,a,48,)==0,"odd slot count",);
+   // Noise IK with 32 IDs, the last supported.
+   @Stp_Applications b=campō_adlocā<Stp_Applications,>(1,).i; memoriam_statue([]Stp_Applications.{.i=b;.m=1;},0,);
+   check(stp_applications_set(b,[]n64.{.i=ids.i;.m=32;},),"32 IDs",);
+   check(stp_build_offer_applications(ik.i,b,),"build 32",); check(ik[0]%==32,"ik count byte",);
+   one[0]%=ids[31]%; check(stp_applications_set(r,one,),"responder list 31",);
+   chosen%=0; check(stp_negotiate_offer_applications(ik.i,STP_OFFER_BYTES,r,chosen,) && chosen%==ids[31]%,"negotiate last of 32",);
+   ik[0]%=33; check(stp_negotiate_offer_applications(ik.i,STP_OFFER_BYTES,r,chosen,)==0,"ik count 33",);
+   // The same 32 IDs also fit a pqIK3 offer (zero padding to 64 slots).
+   check(stp_build_offer_slots(pq.i,b,STP_PQ_OFFER_SLOTS,) && stp_load_le(pq.i+(@n8)(1+32*8),8,)==0,"32 into 513",);
+   // Noise IK initiators refuse more than 32 configured IDs (ordinary and incremental).
+   []n8 key=campō_adlocā<n8,>(128,); dum n64 i=0; i<128 { key[i]%=(n8)(i*3+1); i+=1; }
+   []n8 pub=campō_adlocā<n8,>(32,); stp_x25519_public(key.i,pub.i,);
+   []n8 rem=campō_adlocā<n8,>(32,); stp_x25519_public(key.i+(@n8)64,rem.i,);
+   []n8 out=campō_adlocā<n8,>(359,);
+   @Stp_Noise s=campō_adlocā<Stp_Noise,>(1,).i; memoriam_statue([]n8.{(@n8)s,quot_octētī(Stp_Noise),},0,);
+   check(stp_noise_initiate_applications(s,key.i,pub.i,key.i+(@n8)32,rem.i,out.i,a,)==0,"IK initiate with 64 IDs",);
+   check(stp_noise_initiate_applications(s,key.i,pub.i,key.i+(@n8)32,rem.i,out.i,b,),"IK initiate with 32 IDs",);
+   @Stp_Noise_Work w=campō_adlocā<Stp_Noise_Work,>(1,).i; memoriam_statue([]n8.{(@n8)w,quot_octētī(Stp_Noise_Work),},0,);
+   stp_noise_work_begin_initiate_applications(w,key.i,pub.i,key.i+(@n8)32,rem.i,a,);
+   check(w.mode%==0 || w.status%!=1,"incremental IK initiate with 64 IDs started",);
+   cli_print("ok offer_slots_test\n",); cli_exit(0,);
+}

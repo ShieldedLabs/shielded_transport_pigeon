@@ -1,0 +1,251 @@
+// association_race: app->pump commands meant for one STP association must never
+// reach a later association of the same connection key. Port of Brevis
+// cōdex/transport_stp/bench/association_race_test.lbc (lingua_brevis dab9a0095).
+// A server and a client endpoint run over loopback UDP (ports 43411/43412) in
+// one thread; the client reconnects from the same port and identity, so the
+// server REPLACES association A by B between the app's decision about A and the
+// pump applying it:
+//   T1 disconnect: the server app has seen Connected(A) only; the pump has already
+//      replaced A by B (Connected(B) queued, unread). Disconnect naming A.
+//      Right: B survives (stale). Old key-only API: B is closed.
+//   T2 send: the server app holds a Message from A, then reads Disconnected(A)
+//      and Connected(B), then replies to that message. Right: the reply is
+//      dropped (it was for A). Old key-only API: B receives A's reply.
+//   T3 receive maximum naming A after the replacement: completion STALE (the old
+//      generation check was already exact; this shows the hash check is too).
+// Each test ends with a positive control naming the current association.
+//
+// Build and run (from the repository root):
+//   8.exe stp_eight/tests/association_race.8 -out build/tests/association_race
+//   build/tests/association_race     prints "ok association_race", exit 0
+// association_race_run.sh builds it against this tree AND a base revision
+// (default 8b71403d, with association_race_api_old.8) and shows the old API
+// losing T1 and T2.
+#import ctx "../stp/context"
+#import ep "../stp/endpoint"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
+#import fr "../stp/linux/frame"
+#import lx "../stp/platform/linux"
+#import udp "../stp/platform/udp"
+#import wire "../stp/wire"
+#import msg "../stp/message"
+#import x "../stp/crypto/x25519"
+#import api "association_race_api"
+#import fmt "format"
+#import os "os"
+
+const SERVER_PORT uint64 = 43411
+const CLIENT_PORT uint64 = 43412
+
+type Side struct {
+    memory mem.Stp_Memory
+    context ctx.Stp_Context
+    frame fr.Stp_Linux_Frame
+    open bool
+    identity ep.Stp_Endpoint_Identity // this side's own key
+    key ep.Stp_Endpoint_Key  // the other side's key (from its Connected)
+    hash [64]uint8           // last Connected
+    generation uint64
+    message_hash [64]uint8   // last Message
+    connected uint64
+    disconnected uint64
+    disconnected_after uint64
+    messages uint64
+    completions uint64
+    completion_reason uint64
+}
+
+#local var sides [5]Side
+
+#local func fail(why string) void { fmt.Println("FAIL association_race {}", why); os.Exit(1) }
+#local func word(yes bool, a string, b string) string { if yes { return a } return b }
+#local func now_ms() uint64 { return lx.stp_linux_now() / 1000000 }
+#local func secret(out [*]uint8, tag uint64) void {
+    for var i uint64 = 0; i < 32 { out[i] = (tag * 37 + i + 1).(uint8); i += 1 }
+}
+#local func endpoint(s *Side) *ep.Stp_Endpoint { return s.context.endpoint.(*ep.Stp_Endpoint) }
+
+#local func open_side(s *Side, port uint64, tag uint64) void {
+    wire.stp_zero[Side](s)
+    var c ctx.Stp_Context_Config
+    ctx.stp_context_config_default(*c)
+    c.peers = 4
+    var limit = api.race_required_bytes(*c) + 64 * 1024 * 1024
+    var reserve = (limit + 4095) / 4096 * 4096
+    if !lmem.stp_linux_memory_init(*s.memory, reserve, limit) { fail("memory") }
+    var id ep.Stp_Endpoint_Identity
+    id.magic = wire.STP_MAGIC1_NOISE
+    secret(id.secret.data, tag)
+    x.stp_x25519_public(id.secret.data, id.public_key.data)
+    if !api.race_context_init(*s.context, (*s.memory).([*]uint8), *c, *id) { fail("context") }
+    s.identity = id
+    var ip [16]uint8
+    ip[15] = 1
+    var fd = udp.stp_udp_open(ip.data, port)
+    if fd < 0 { fail("udp bind") }
+    if !fr.stp_linux_frame_init(*s.frame, (*s.memory).([*]uint8), s.context.endpoint, fd, 64, 8) { fail("frame") }
+    if !api.race_listen(endpoint(s), *s.identity) { fail("listen") }
+    s.open = true
+}
+#local func pump(s *Side) void {
+    if !s.open { return }
+    fr.stp_linux_frame_ingest(*s.frame, 64, lx.stp_linux_now() + 1000000)
+    fr.stp_linux_frame_epoch(*s.frame, lx.stp_linux_now() + 1000000, 64)
+}
+#local func drain(s *Side) void {
+    if !s.open { return }
+    var e ep.Stp_Endpoint_Event
+    var m msg.Stp_Message
+    for msg.stp_message_receive(endpoint(s), *e, *m) {
+        if e.kind == 1 {
+            s.connected += 1; s.disconnected_after = 0; s.key = e.peer; s.generation = e.generation
+            wire.stp_copy(s.hash.data, e.handshake_hash.data, 64)
+        } else if e.kind == 2 {
+            s.messages += 1
+            wire.stp_copy(s.message_hash.data, e.handshake_hash.data, 64)
+            msg.stp_message_free(*m)
+        } else if e.kind == 3 || e.kind == 4 {
+            s.disconnected += 1; s.disconnected_after += 1
+        } else if e.kind == 5 {
+            msg.stp_message_free(*m)
+        } else if e.kind == 6 {
+            s.completions += 1; s.completion_reason = e.reason
+        }
+    }
+}
+// Pump both for ms, draining the server only when drain_server.
+#local func run(s *Side, c *Side, ms uint64, drain_server bool) void {
+    var end = now_ms() + ms
+    for now_ms() < end {
+        pump(s); pump(c)
+        if drain_server { drain(s) }
+        drain(c)
+    }
+}
+// The server pump's current association for the client key is not old_hash.
+#local func replaced(s *Side, old_hash [*]uint8) bool {
+    var e = endpoint(s)
+    var found = ep.stp_endpoint_find(e, *s.key)
+    if found == 0 { return false }
+    var p = *e.peers[found - 1]
+    return p.registered != 0 && !wire.stp_equal(p.handshake_hash.data, old_hash, 64)
+}
+// A fresh client from the same port and identity (the old one vanishes without
+// a word, like a restarted process): the server replaces the live association.
+#local func reconnect(old *Side, c *Side, remote *ep.Stp_Endpoint_Address) void {
+    if old.open {
+        if !fr.stp_linux_frame_close(*old.frame) { fail("client close") }
+        old.open = false
+    }
+    open_side(c, CLIENT_PORT, 2)
+    if !api.race_connect(endpoint(c), *c.identity, remote) { fail("connect") }
+}
+#local func send_one(from *Side, hash [*]uint8, token uint64) bool {
+    var m msg.Stp_Message
+    if !msg.stp_message_alloc(*from.memory, 16, *m) { fail("alloc") }
+    wire.stp_fill(m.data, 16, 0x5a)
+    if api.race_send(endpoint(from), *m, *from.key, hash, token) { return true }
+    msg.stp_message_free(*m)
+    return false
+}
+#local func wait_connected(s *Side, c *Side, before uint64, why string) void {
+    var deadline = now_ms() + 5000
+    for s.connected == before || c.connected == 0 {
+        if now_ms() > deadline { fail(why) }
+        run(s, c, 1, true)
+    }
+}
+
+func main() void {
+    var named = api.race_named()
+    var wrong uint64 = 0
+    var s = *sides[0]
+    open_side(s, SERVER_PORT, 1)
+    var remote ep.Stp_Endpoint_Address
+    remote.ip[15] = 1; remote.port = SERVER_PORT; remote.magic = wire.STP_MAGIC1_NOISE
+    var server_secret [32]uint8
+    secret(server_secret.data, 1)
+    x.stp_x25519_public(server_secret.data, remote.public_key.data)
+    var old [64]uint8
+    var held [64]uint8
+
+    // A: first association.
+    var c = *sides[1]
+    reconnect(c, c, *remote)
+    wait_connected(s, c, 0, "first connect")
+
+    // T1: disconnect naming A, applied after the pump replaced A by B.
+    wire.stp_copy(old.data, s.hash.data, 64)
+    var c2 = *sides[2]
+    reconnect(c, c2, *remote)
+    var deadline = now_ms() + 5000
+    for !replaced(s, old.data) { if now_ms() > deadline { fail("T1 replacement") } run(s, c2, 1, false) }
+    if !api.race_disconnect(endpoint(s), *s.key, old.data) { fail("T1 admission") }
+    run(s, c2, 600, true)
+    var t1 = s.connected == 2 && s.disconnected_after == 0 && c2.disconnected == 0 && !wire.stp_equal(s.hash.data, old.data, 64)
+    fmt.Println("T1 disconnect named A after replacement by B: B {} (server disconnects after Connected(B): {}; client B disconnects: {}; stale_disconnects: {}) -> {}",
+        word(t1, "survives", "CLOSED"), s.disconnected_after, c2.disconnected, api.race_stale_disconnects(endpoint(s)), word(t1, "right", "WRONG"))
+    if !t1 { wrong += 1 }
+
+    // T2: reply to a Message of one association after the app has seen the next.
+    var c3 = *sides[3]
+    if !t1 {
+        // the old API closed B: bring up a live association first
+        var before = s.connected
+        reconnect(c2, c3, *remote)
+        wait_connected(s, c3, before, "T2 reconnect")
+        c2 = c3; c3 = *sides[4]
+    }
+    var got = s.messages
+    if !send_one(c2, c2.hash.data, 1) { fail("T2 client send") }
+    deadline = now_ms() + 5000
+    for s.messages == got { if now_ms() > deadline { fail("T2 request") } run(s, c2, 1, true) }
+    wire.stp_copy(held.data, s.message_hash.data, 64)
+    var before = s.connected
+    reconnect(c2, c3, *remote)
+    wait_connected(s, c3, before, "T2 replacement")
+    send_one(s, held.data, 2)
+    run(s, c3, 600, true)
+    var t2 = c3.messages == 0
+    fmt.Println("T2 reply to A's message after Connected(B): B received {} -> {}", c3.messages, word(t2, "right", "WRONG"))
+    if !t2 { wrong += 1 }
+    if !send_one(s, s.hash.data, 3) { fail("T2 control send") }
+    deadline = now_ms() + 5000
+    var want = c3.messages + 1
+    for c3.messages < want { if now_ms() > deadline { fail("T2 control: send naming B not delivered") } run(s, c3, 1, true) }
+
+    // T3: receive maximum naming the replaced association.
+    wire.stp_copy(old.data, s.hash.data, 64)
+    var generation = s.generation
+    var c4 = *sides[4]
+    if c3 == *sides[4] { c4 = *sides[1] }
+    reconnect(c3, c4, *remote)
+    deadline = now_ms() + 5000
+    for !replaced(s, old.data) { if now_ms() > deadline { fail("T3 replacement") } run(s, c4, 1, false) }
+    if !api.race_receive_maximum(endpoint(s), *s.key, old.data, generation, 1048576, 7) { fail("T3 admission") }
+    deadline = now_ms() + 5000
+    for s.completions == 0 { if now_ms() > deadline { fail("T3 completion") } run(s, c4, 1, true) }
+    var t3 = s.completion_reason == ep.STP_RECEIVE_MAXIMUM_STALE_GENERATION
+    fmt.Println("T3 receive maximum named A after replacement: reason {} -> {}", s.completion_reason, word(t3, "right (stale)", "WRONG"))
+    if !t3 { wrong += 1 }
+    deadline = now_ms() + 5000
+    for c4.connected == 0 || wire.stp_equal(s.hash.data, old.data, 64) { if now_ms() > deadline { fail("T3 connect") } run(s, c4, 1, true) }
+    if !api.race_receive_maximum(endpoint(s), *s.key, s.hash.data, s.generation, 1048576, 8) { fail("T3 control admission") }
+    deadline = now_ms() + 5000
+    for s.completions < 2 { if now_ms() > deadline { fail("T3 control completion") } run(s, c4, 1, true) }
+    if s.completion_reason != ep.STP_RECEIVE_MAXIMUM_APPLIED { fail("T3 control: naming the current association not applied") }
+
+    // Control: a disconnect naming the current association closes it.
+    if !api.race_disconnect(endpoint(s), *s.key, s.hash.data) { fail("control disconnect admission") }
+    deadline = now_ms() + 5000
+    for s.disconnected_after == 0 { if now_ms() > deadline { fail("control: disconnect naming the current association ignored") } run(s, c4, 1, true) }
+
+    if named {
+        if wrong != 0 { fmt.Println("FAIL association_race: {} race(s) lost", wrong); os.Exit(1) }
+        fmt.Println("ok association_race")
+        os.Exit(0)
+    }
+    fmt.Println("old key/generation API: {} race(s) lost (expected 2: T1, T2)", wrong)
+    os.Exit(0)
+}

@@ -1,0 +1,278 @@
+// Linux x86-64 UDP backend; native_sockets.rs fc4d161c (MIT) semantics.
+// No entrypoint, libc, FFI, threads, heap allocation or implicit/public bind.
+#invocā "../../fulcra/stp_linux_native.lbc"
+#invocā "../../fulcra/stp_udp_packet.lbc"
+#vulgā Stp_Udp_Packet;
+prōcēdūra stp_udp_u32(@n8 p; n64 value;) { ((@n32)p)% = (n32)value; }
+prōcēdūra stp_udp_u64(@n8 p; n64 value;) { ((@n64)p)% = value; }
+prōcēdūra stp_udp_read32(@n8 p; -> n64;) { #refer (n64)((@n32)p)%; }
+prōcēdūra stp_udp_read64(@n8 p; -> n64;) { #refer ((@n64)p)%; }
+#vulgā prōcēdūra stp_udp_is_v4(@n8 ip; -> n1;)
+{
+   dum n64 i = 0; i < 10 { sī (ip + (@n8)i)% != 0 { #refer 0; } i += 1; }
+   #refer (ip + (@n8)10)% == 255 && (ip + (@n8)11)% == 255;
+}
+#vulgā prōcēdūra stp_udp_sockaddr(@n8 out; @n8 ip; n64 port; n64 scope;)
+{
+   memoriam_statue([]n8.{.i=out;.m=28;},0,); out% = 10;
+   (out + (@n8)2)% = (n8)(port >> 8); (out + (@n8)3)% = (n8)port;
+   memoriam_duplicā([]n8.{out + (@n8)8, 16,}, []n8.{ip, 16,},);
+   stp_udp_u32(out + (@n8)24, scope,);
+}
+prōcēdūra stp_udp_option(s64 fd; n64 level; n64 option; n64 value; -> s64;)
+{
+   @n32 v = campō_adlocā<n32,>(1,).i; v% = (n32)value;
+   #refer stp_linux_call(54, (n64)fd, level, option, (n64)v, 4, 0,);
+}
+// ip is a 16-byte network-order IPv6 or v4-mapped address; port is host-order.
+// Caller must explicitly provide :: for a wildcard listener. Returns fd or -errno.
+// Port zero allocates an exclusive ephemeral tuple; explicit ports retain sharing.
+#vulgā prōcēdūra stp_udp_open(@n8 ip; n64 port; -> s64;)
+{ #refer stp_udp_open_scoped(ip, port, 0,); }
+// Explicit IPv6 interface zone; zero preserves the original bind/options contract.
+// Send-side scope and pktinfo remain the packet owner's responsibility.
+#vulgā prōcēdūra stp_udp_open_scoped(@n8 ip; n64 port; n64 scope; -> s64;)
+{
+   sī ip == 0 || port > 65535 || scope > 0xFFFF_FFFF { #refer -22; }
+   s64 fd = stp_linux_call(41, 10, 0x802, 17, 0, 0, 0,);
+   sī fd < 0 { #refer fd; }
+   s64 result = 0;
+   sī port != 0 {
+      result = stp_udp_option(fd, 1, 2, 1,);
+      sī result >= 0 { result = stp_udp_option(fd, 1, 15, 1,); }
+   }
+   sī result >= 0 { result = stp_udp_option(fd, 41, 26, 0,); }
+   sī result >= 0 { result = stp_udp_option(fd, 0, 10, 3,); }
+   sī result >= 0 { result = stp_udp_option(fd, 41, 23, 3,); }
+   sī result < 0 { stp_linux_close(fd,); #refer result; }
+   sī stp_udp_option(fd, 1, 33, 16777216,) < 0 { stp_udp_option(fd, 1, 8, 16777216,); }
+   sī stp_udp_option(fd, 1, 32, 16777216,) < 0 { stp_udp_option(fd, 1, 7, 16777216,); }
+   // Ancillary reception is best-effort, matching upstream setup.
+   stp_udp_option(fd, 0, 13, 1,); stp_udp_option(fd, 41, 66, 1,);
+   stp_udp_option(fd, 41, 49, 1,); stp_udp_option(fd, 0, 8, 1,);
+   []n8 addr = campō_adlocā<n8,>(28,); stp_udp_sockaddr(addr.i, ip, port, scope,);
+   result = stp_linux_call(49, (n64)fd, (n64)addr.i, 28, 0, 0, 0,);
+   sī result < 0 { stp_linux_close(fd,); #refer result; }
+   #refer fd;
+}
+#vulgā prōcēdūra stp_udp_local(s64 fd; @Stp_Udp_Packet p; -> s64;)
+{
+   []n8 addr = campō_adlocā<n8,>(128,); @n32 length = campō_adlocā<n32,>(1,).i; length% = 128;
+   s64 result = stp_linux_call(51, (n64)fd, (n64)addr.i, (n64)length, 0, 0, 0,);
+   sī result < 0 { #refer result; }
+   p.port% = (n64)addr[2]% * 256 + (n64)addr[3]%;
+   memoriam_duplicā([]n8.{p.ip[0], 16,}, addr[8:16],); #refer 0;
+}
+// Scratch layout: contiguous mmsghdr[64], then iovec[16], sockaddr[128],
+// control[128] per packet. Reinitialise every receive (kernel modifies lengths).
+#vulgā prōcēdūra stp_udp_workspace_bytes(n64 count; -> n64;) { #refer count * 336; }
+prōcēdūra stp_udp_prepare(@Stp_Udp_Packet p; @n8 msg; @n8 iov; @n8 addr; @n8 control; n1 sending;)
+{
+   memoriam_statue([]n8.{.i=msg;.m=64;},0,); memoriam_statue([]n8.{.i=addr;.m=128;},0,); memoriam_statue([]n8.{.i=control;.m=128;},0,);
+   stp_udp_u64(iov, (n64)p.data%,); stp_udp_u64(iov + (@n8)8, p.capacity%,);
+   stp_udp_u64(msg, (n64)addr,); stp_udp_u32(msg + (@n8)8, 128,);
+   stp_udp_u64(msg + (@n8)16, (n64)iov,); stp_udp_u64(msg + (@n8)24, 1,);
+   stp_udp_u64(msg + (@n8)32, (n64)control,); stp_udp_u64(msg + (@n8)40, 128,);
+   p.error% = 0; p.flags% = 0;
+   sī sending {
+      stp_udp_sockaddr(addr, p.ip[0], p.port%, p.scope%,);
+      stp_udp_u32(msg + (@n8)8, 28,); stp_udp_u64(iov + (@n8)8, p.length%,);
+      // CMSG_LEN(int)=20, CMSG_SPACE(int)=24.
+      stp_udp_u64(control, 20,); n64 level = 41; n64 option = 67;
+      sī stp_udp_is_v4(p.ip[0],) { level = 0; option = 1; }
+      stp_udp_u32(control + (@n8)8, level,); stp_udp_u32(control + (@n8)12, option,);
+      n64 ecn = 2; sī p.ecn_signal% { ecn = 3; }
+      stp_udp_u32(control + (@n8)16, ((p.dscp% & 63) << 2) | ecn,);
+      n64 used = 24;
+      sī p.source_override% && level == 41 {
+         // CMSG_LEN(in6_pktinfo)=36, SPACE=40. Explicit source override.
+         stp_udp_u64(control + (@n8)24, 36,); stp_udp_u32(control + (@n8)32, 41,);
+         stp_udp_u32(control + (@n8)36, 50,);
+         memoriam_duplicā([]n8.{control + (@n8)40, 16,}, []n8.{p.local_ip[0], 16,},);
+         stp_udp_u32(control + (@n8)56, p.interface_index%,); used = 64;
+      }
+      sī p.source_override% && level == 0 {
+         // CMSG_LEN(in_pktinfo)=28, SPACE=32: IP_PKTINFO {ifindex, spec_dst, addr}; a
+         // dual-stack socket honours it for a v4-mapped destination.
+         stp_udp_u64(control + (@n8)24, 28,); stp_udp_u32(control + (@n8)32, 0,);
+         stp_udp_u32(control + (@n8)36, 8,); stp_udp_u32(control + (@n8)40, p.interface_index%,);
+         memoriam_duplicā([]n8.{control + (@n8)44, 4,}, []n8.{p.local_ip[0] + (@n8)12, 4,},); used = 56;
+      }
+      stp_udp_u64(msg + (@n8)40, used,);
+   }
+}
+// Metadata parser validates all kernel-controlled lengths before reading CMSG.
+prōcēdūra stp_udp_finish(@Stp_Udp_Packet p; @n8 msg; @n8 addr; @n8 control; n64 length; -> s64;)
+{
+   p.timestamp_ns% = stp_linux_now(); p.flags% = stp_udp_read32(msg + (@n8)48,);
+   p.length% = length; p.congested% = 0; p.ecn_enabled% = 0; p.dscp% = 0;
+   p.interface_index% = 0; p.scope% = 0; p.source_override% = 0; memoriam_statue([]n8.{.i=p.local_ip[0];.m=16;},0,);
+   sī (p.flags% & 32) || length > p.capacity% { p.error% = -90; #refer -90; }
+   n64 family = (n64)addr% | ((n64)(addr + (@n8)1)% << 8);
+   p.port% = (n64)(addr + (@n8)2)% * 256 + (n64)(addr + (@n8)3)%;
+   sī family == 10 {
+      memoriam_duplicā([]n8.{p.ip[0], 16,}, []n8.{addr + (@n8)8, 16,},);
+      p.scope% = stp_udp_read32(addr + (@n8)24,);
+   } aliter sī family == 2 {
+      memoriam_statue([]n8.{.i=p.ip[0];.m=16;},0,); p.ip[10]% = 255; p.ip[11]% = 255;
+      memoriam_duplicā([]n8.{p.ip[0] + (@n8)12, 4,}, []n8.{addr + (@n8)4, 4,},);
+   } nisī { p.error% = -97; #refer -97; }
+   n64 control_length = stp_udp_read64(msg + (@n8)40,);
+   sī control_length > 128 { control_length = 128; }
+   n64 offset = 0; n1 saw_tclass = 0;
+   dum offset + 16 <= control_length {
+      @n8 c = control + (@n8)offset; n64 size = stp_udp_read64(c,);
+      sī size < 16 || size > control_length - offset { #refer 0; }
+      n64 level = stp_udp_read32(c + (@n8)8,); n64 kind = stp_udp_read32(c + (@n8)12,);
+      sī saw_tclass == 0 && ((level == 0 && kind == 1 && size >= 17) || (level == 41 && kind == 67 && size >= 20)) {
+         n64 tclass = (n64)(c + (@n8)16)%; p.congested% = (tclass & 3) == 3;
+         p.ecn_enabled% = (tclass & 3) != 0; n64 dscp = tclass >> 2;
+         // Pinned Dscp: BE=0, AF11=10, AF21=18, EF=46; unknown maps BE.
+         p.dscp% = 0; sī dscp == 10 || dscp == 18 || dscp == 46 { p.dscp% = dscp; }
+         saw_tclass = 1;
+      }
+      sī level == 41 && kind == 50 && size >= 36 {
+         memoriam_duplicā([]n8.{p.local_ip[0], 16,}, []n8.{c + (@n8)16, 16,},);
+         p.interface_index% = stp_udp_read32(c + (@n8)32,);
+      }
+      sī level == 0 && kind == 8 && size >= 28 {
+         memoriam_statue([]n8.{.i=p.local_ip[0];.m=16;},0,); p.local_ip[10]% = 255; p.local_ip[11]% = 255;
+         memoriam_duplicā([]n8.{p.local_ip[0] + (@n8)12, 4,}, []n8.{c + (@n8)24, 4,},);
+         p.interface_index% = stp_udp_read32(c + (@n8)16,);
+      }
+      offset += (size + 7) & 0xffff_ffff_ffff_fff8;
+   }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_udp_recv(s64 fd; @Stp_Udp_Packet p; -> s64;)
+{
+   []n64 work = campō_adlocā<n64,>(42,); @n8 msg = (@n8)work.i;
+   stp_udp_prepare(p, msg, msg + (@n8)64, msg + (@n8)80, msg + (@n8)208, 0,);
+   s64 got = stp_linux_call(47, (n64)fd, (n64)msg, 64, 0, 0, 0,);
+   sī got < 0 { p.timestamp_ns% = stp_linux_now(); p.error% = got; #refer got; }
+   s64 result = stp_udp_finish(p, msg, msg + (@n8)80, msg + (@n8)208, (n64)got,);
+   sī result < 0 { #refer result; } #refer got;
+}
+// Rust 5 consume-on-attempt (SendAttempt): every sendmsg result, including
+// EAGAIN/ENOBUFS, route/MTU and unexpected errnos, is an attempt: 1. The OS error
+// stays in packet.error (-5 for a short send); connected callers record it with
+// stp_connection_tx_drop as a dropped packet. Only an invalid packet that never
+// reached sendmsg (-22 precheck) is negative.
+#vulgā prōcēdūra stp_udp_send_classify(s64 result; -> s64;)
+{
+   sī result >= 0 { #refer 1; }
+   #refer 1;
+}
+#vulgā prōcēdūra stp_udp_send(s64 fd; @Stp_Udp_Packet p; -> s64;)
+{
+   sī p.length% > p.capacity% || p.port% > 65535 || p.dscp% > 63 { #refer -22; }
+   []n64 work = campō_adlocā<n64,>(42,); @n8 msg = (@n8)work.i;
+   stp_udp_prepare(p, msg, msg + (@n8)64, msg + (@n8)80, msg + (@n8)208, 1,);
+   p.timestamp_ns% = stp_linux_now();
+   s64 result = stp_linux_call(46, (n64)fd, (n64)msg, 0, 0, 0, 0,);
+   p.error% = 0; sī result < 0 { p.error% = result; }
+   sī result >= 0 && (n64)result != p.length% { p.error% = -5; }
+   #refer stp_udp_send_classify(result,);
+}
+// Optional batches; scalar APIs above preserve upstream packet-boundary clocks.
+// workspace >= count*336, 8-aligned, count 1..32; packet buffers do not overlap.
+#vulgā prōcēdūra stp_udp_batch_recv(s64 fd; []Stp_Udp_Packet packets; @n8 workspace; -> s64;)
+{
+   n64 count = packets.m; sī count == 0 || count > 32 { #refer -22; }
+   dum n64 i = 0; i < count {
+      stp_udp_prepare(packets[i], workspace + (@n8)(i*64), workspace + (@n8)(count*64+i*16), workspace + (@n8)(count*80+i*128), workspace + (@n8)(count*208+i*128), 0,); i += 1;
+   }
+   s64 got = stp_linux_call(299, (n64)fd, (n64)workspace, count, 64, 0, 0,);
+   sī got < 0 { #refer got; }
+   dum n64 i = 0; i < (n64)got {
+      @n8 msg = workspace + (@n8)(i*64);
+      stp_udp_finish(packets[i], msg, workspace + (@n8)(count*80+i*128), workspace + (@n8)(count*208+i*128), stp_udp_read32(msg + (@n8)56,),);
+      i += 1;
+   }
+   #refer got;
+}
+// Return accepted prefix count or raw -errno; a short item gets error -5.
+// Currently unused by core (the pump sends through scalar stp_udp_send). Under
+// Rust 5 consume-on-attempt every item past the accepted prefix, and every item
+// on a raw -errno, is an attempted send that was dropped: count it as a local
+// send drop and advance as attempted. Nothing is retried or kept for resend.
+#vulgā prōcēdūra stp_udp_batch_send(s64 fd; []Stp_Udp_Packet packets; @n8 workspace; -> s64;)
+{
+   n64 count = packets.m; sī count == 0 || count > 32 { #refer -22; }
+   dum n64 i = 0; i < count {
+      sī packets[i].length% > packets[i].capacity% || packets[i].port% > 65535 || packets[i].dscp% > 63 { #refer -22; }
+      stp_udp_prepare(packets[i], workspace + (@n8)(i*64), workspace + (@n8)(count*64+i*16), workspace + (@n8)(count*80+i*128), workspace + (@n8)(count*208+i*128), 1,);
+      packets[i].timestamp_ns% = stp_linux_now(); i += 1;
+   }
+   s64 sent = stp_linux_call(307, (n64)fd, (n64)workspace, count, 0, 0, 0,);
+   sī sent < 0 { #refer sent; }
+   dum n64 i = 0; i < (n64)sent {
+      sī stp_udp_read32(workspace + (@n8)(i*64+56),) != packets[i].length% { packets[i].error% = -5; }
+      i += 1;
+   }
+   #refer sent;
+}
+// Upstream does not enable or drain IP_RECVERR/IPV6_RECVERR. Do not enable them
+// behind core's back: that changes send/recv error semantics and PMTU recovery.
+#vulgā prōcēdūra stp_udp_kernel_rx_drops(s64 fd; @n64 drops; -> n1;)
+{
+   []n32 values = campō_adlocā<n32,>(9,); @n32 length = campō_adlocā<n32,>(1,).i; length% = 36;
+   s64 result = stp_linux_call(55, (n64)fd, 1, 55, (n64)values.i, (n64)length, 0,);
+   sī result < 0 || length% < 36 { #refer stp_udp_proc_rx_drops(fd, drops,); }
+   drops% = (n64)values[8]%; #refer 1;
+}
+// Upstream's SO_MEMINFO fallback, streamed rather than reading all of /proc.
+// The socket remains owned by caller: fstat does not create/close an fd wrapper.
+#vulgā prōcēdūra stp_udp_proc_rx_drops(s64 fd; @n64 drops; -> n1;)
+{
+   []n64 stat = campō_adlocā<n64,>(18,);
+   sī stp_linux_call(5, (n64)fd, (n64)stat.i, 0, 0, 0, 0,) < 0 { #refer 0; }
+   n64 inode = stat[1]%; []n8 buffer = campō_adlocā<n8,>(4096,);
+   dum n64 family = 0; family < 2 {
+      // Kernel names and /proc contents are ASCII bytes, not Brevis CLEAR.
+      []n8 path = campō_adlocā<n8,>(15,);
+      path[0]% = 47; path[1]% = 112; path[2]% = 114; path[3]% = 111; path[4]% = 99;
+      path[5]% = 47; path[6]% = 110; path[7]% = 101; path[8]% = 116; path[9]% = 47;
+      path[10]% = 117; path[11]% = 100; path[12]% = 112; path[13]% = 54; path[14]% = 0;
+      sī family == 1 { path[13]% = 0; }
+      s64 file = stp_linux_call(257, 0xffff_ffff_ffff_ff9c, (n64)path.i, 0x80000, 0, 0, 0,);
+      sī file >= 0 {
+         n64 column = 0; n64 number = 0; n1 active = 0; n1 numeric = 1;
+         n1 same_inode = 0; n1 has_drops = 0; n64 row_drops = 0;
+         s64 got = 1;
+         dum got > 0 || got == -4 {
+            got = stp_linux_call(0, (n64)file, (n64)buffer.i, 4096, 0, 0, 0,);
+            sī got > 0 {
+               dum n64 i = 0; i < (n64)got {
+                  n8 c = buffer[i]%; n1 white = c == 32 || c == 9 || c == 10 || c == 13;
+                  sī white {
+                     sī active {
+                        sī column == 9 { same_inode = numeric && number == inode; }
+                        sī column == 12 { has_drops = numeric; row_drops = number; }
+                        column += 1; active = 0; numeric = 1; number = 0;
+                     }
+                     sī c == 10 {
+                        sī same_inode && has_drops { stp_linux_close(file,); drops% = row_drops; #refer 1; }
+                        column = 0; same_inode = 0; has_drops = 0;
+                     }
+                  } nisī {
+                     active = 1;
+                     sī column == 9 || column == 12 {
+                        sī c < 48 || c > 57 { numeric = 0; }
+                        nisī {
+                           n64 digit = (n64)(c - 48);
+                           sī number > 1844674407370955161 || (number == 1844674407370955161 && digit > 5) { numeric = 0; }
+                           number = number * 10 + digit;
+                        }
+                     }
+                  }
+                  i += 1;
+               }
+            }
+         }
+         stp_linux_close(file,);
+      }
+      family += 1;
+   }
+   #refer 0;
+}

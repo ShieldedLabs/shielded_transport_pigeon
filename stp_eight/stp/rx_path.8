@@ -1,0 +1,468 @@
+// Ported from rx_path.lbc; Shielded Labs STP wire6 (MIT).
+using #import _ "memory"
+using #import _ "pump/handshake"
+using #import _ "endpoint"
+using #import _ "endpoint_owner"
+using #import _ "endpoint_input"
+using #import _ "connection"
+using #import _ "association"
+using #import _ "receive/receiver"
+using #import _ "pump/ring"
+using #import _ "platform/udp_packet"
+using #import _ "wire"
+type Stp_Rx_Record struct {
+    packet Stp_Udp_Packet
+    destination_port uint64
+    serial uint64
+    peer uint64
+    generation uint64
+    nonce uint64
+    status uint64
+    fresh bool
+    started uint64
+    payload [9216]uint8
+}
+
+type Stp_Rx_Path struct {
+    handshake [*]uint8
+    endpoint [*]uint8
+    memory [*]uint8
+    packets *Stp_Rx_Record
+    capacity uint64
+    head uint64
+    count uint64
+    exceptions *Stp_Rx_Record
+    exception_capacity uint64
+    exception_head uint64
+    exception_count uint64
+    local_port uint64
+    serial uint64
+    accepted uint64
+    dropped_full uint64
+    dropped_exception_full uint64
+    rejected uint64
+    replay uint64
+    consumed uint64
+    stale uint64
+    exceptional uint64
+    // Handshake-initiation backlog behind a full exceptional FIFO (see below).
+    backlog *Stp_Rx_Backlog
+    backlog_capacity uint64
+    backlog_head uint64
+    backlog_count uint64
+    backlogged uint64
+    backlog_oversize uint64
+    backlog_full uint64
+    duplicate_hello uint64
+}
+
+// A burst of Noise initiations (359-byte ClientHellos) larger than the
+// exceptional FIFO waits here, in arrival order, instead of being dropped
+// (Brevis 7f3072ed1): STP_RX_BACKLOG_PER_EXCEPTION compact records per
+// exceptional slot, faulted in at init like the FIFO. Invariant: a nonempty
+// backlog means the FIFO is full; every packet that is not older than the
+// backlog's tail queues behind it, so the exceptional order is one FIFO
+// (backlog entries are its youngest part). Records hold 448 bytes so pqIK3
+// hello fragments (ClientHello, KeyFetch, ServerHello: 448-byte bursts of up
+// to 30) wait too instead of being dropped behind a busy FIFO.
+const STP_RX_BACKLOG_PER_EXCEPTION uint64 = 16
+const STP_RX_BACKLOG_BYTES uint64 = 448
+const STP_RX_BACKLOG_MAX uint64 = 1024
+type Stp_Rx_Backlog struct {
+    packet Stp_Udp_Packet
+    serial uint64
+    payload [448]uint8
+}
+
+func stp_rx_path_init(path *Stp_Rx_Path, endpoint [*]uint8, memory [*]uint8, packets uint64, exceptional uint64, local_port uint64) bool {
+    if ((((((((endpoint == null) || (memory == null)) || (packets == 0)) || (packets > 4096)) || (exceptional == 0)) || (exceptional > 64)) || (local_port == 0)) || (local_port > 65535)) {
+        return false
+    }
+    stp_zero[Stp_Rx_Path](path)
+    var m *Stp_Memory = (memory).(*Stp_Memory)
+    (path).packets = (stp_memory_alloc(m, (packets * sizeof(Stp_Rx_Record).(uint64)))).(*Stp_Rx_Record)
+    if ((path).packets == null) {
+        return false
+    }
+    (path).exceptions = (stp_memory_alloc(m, (exceptional * sizeof(Stp_Rx_Record).(uint64)))).(*Stp_Rx_Record)
+    if ((path).exceptions == null) {
+        stp_memory_free(m, ((path).packets).([*]uint8))
+        (path).packets = null
+        return false
+    }
+    var backlog = exceptional * STP_RX_BACKLOG_PER_EXCEPTION
+    // A server sized for many peers queues up to one hello per peer slot, at most Rust's
+    // HELLO_BACKLOG (1024): a burst of visitors arriving together (200 at once overflowed
+    // 8 x 16) is answered in one pass instead of after the clients' hello retransmission
+    // (Brevis 129e44404). Memory stays bounded (~470 KiB at 1024).
+    var slots = ((endpoint).(*Stp_Endpoint)).peers.count.(uint64)
+    if slots > STP_RX_BACKLOG_MAX { slots = STP_RX_BACKLOG_MAX }
+    if slots > backlog { backlog = slots }
+    path.backlog = (stp_memory_alloc(m, backlog * sizeof(Stp_Rx_Backlog).(uint64))).(*Stp_Rx_Backlog)
+    if path.backlog == null {
+        stp_memory_free(m, (path.exceptions).([*]uint8))
+        stp_memory_free(m, (path.packets).([*]uint8))
+        path.packets = null
+        path.exceptions = null
+        return false
+    }
+    // Fault in every byte BEFORE exposing ingest. No lazy OS backing in ingest.
+    stp_fill(((path).packets).([*]uint8), ((packets * sizeof(Stp_Rx_Record).(uint64)) * sizeof(uint8).(uint64)), 0)
+    stp_fill((path.backlog).([*]uint8), backlog * sizeof(Stp_Rx_Backlog).(uint64), 0)
+    stp_fill(((path).exceptions).([*]uint8), ((exceptional * sizeof(Stp_Rx_Record).(uint64)) * sizeof(uint8).(uint64)), 0)
+    (path).endpoint = endpoint
+    (path).memory = memory
+    (path).capacity = packets
+    (path).exception_capacity = exceptional
+    path.backlog_capacity = backlog
+    (path).local_port = local_port
+    return true
+}
+
+#local func rx_record(base *Stp_Rx_Record, index uint64) *Stp_Rx_Record {
+    return (((base).([*]uint8) + (index * sizeof(Stp_Rx_Record).(uint64)))).(*Stp_Rx_Record)
+}
+
+#local func rx_backlog_record(path *Stp_Rx_Path, i uint64) *Stp_Rx_Backlog {
+    return ((path.backlog).([*]uint8) + ((path.backlog_head + i) % path.backlog_capacity) * sizeof(Stp_Rx_Backlog).(uint64)).(*Stp_Rx_Backlog)
+}
+
+#local func rx_same_packet(a *Stp_Udp_Packet, data [*]uint8, packet *Stp_Udp_Packet) bool {
+    return a.port == packet.port && a.length == packet.length && stp_equal(a.ip.data, packet.ip.data, 16) && stp_equal(data, packet.data, packet.length)
+}
+
+#local func rx_queued_duplicate(path *Stp_Rx_Path, packet *Stp_Udp_Packet) bool {
+    if packet.length != 359 { return false }
+    for var i uint64 = 0; i < path.exception_count {
+        var r = rx_record(path.exceptions, (path.exception_head + i) % path.exception_capacity)
+        if rx_same_packet(*r.packet, r.payload.data, packet) { return true }
+        i += 1
+    }
+    for var i uint64 = 0; i < path.backlog_count {
+        var b = rx_backlog_record(path, i)
+        if rx_same_packet(*b.packet, b.payload.data, packet) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Move backlog heads into free exceptional FIFO slots (oldest first). Copies
+// at most 359 bytes per packet; no lease is involved.
+#local func rx_backlog_refill(path *Stp_Rx_Path) void {
+    for path.backlog_count != 0 && path.exception_count < path.exception_capacity {
+        var b = rx_backlog_record(path, 0)
+        var slot = rx_record(path.exceptions, (path.exception_head + path.exception_count) % path.exception_capacity)
+        stp_copy((*slot.packet).([*]uint8), (*b.packet).([*]uint8), sizeof(Stp_Udp_Packet).(uint64))
+        slot.packet.data = slot.payload.data
+        slot.packet.capacity = 9216
+        slot.destination_port = path.local_port
+        stp_copy(slot.payload.data, b.payload.data, b.packet.length)
+        slot.started = 0
+        slot.serial = b.serial
+        stp_fill(b.payload.data, STP_RX_BACKLOG_BYTES, 0)
+        path.backlog_head = (path.backlog_head + 1) % path.backlog_capacity
+        path.backlog_count -= 1
+        path.exception_count += 1
+    }
+}
+
+func stp_rx_path_ingest(path *Stp_Rx_Path, packet *Stp_Udp_Packet) bool {
+    var e *Stp_Endpoint = ((path).endpoint).(*Stp_Endpoint)
+    if (((((((e).stopped != 0) || ((packet).data == null)) || ((packet).length < 6)) || ((packet).length > 9216)) || ((packet).port == 0)) || ((packet).port > 65535)) {
+        (path).rejected += (1).(uint64)
+        return false
+    }
+    var header uint64 = stp_load_le((packet).data, (6).(uint64))
+    var _local_1 [1]Stp_Endpoint_Key
+    var key *Stp_Endpoint_Key = ((_local_1).data).(*Stp_Endpoint_Key)
+    stp_copy((*(((key).ip)[0])).([*]uint8), (*(((packet).ip)[0])).([*]uint8), (16).(uint64))
+    (key).port = (packet).port
+    (key).prefix = (header & (65535).(uint64))
+    var found uint64 = (0).(uint64)
+    if ((header & (1).(uint64)) == 0) {
+        found = stp_endpoint_find(e, key)
+    }
+    var c *Stp_Connection = null
+    var p *Stp_Endpoint_Peer = null
+    if (found != 0) {
+        p = *(((e).peers)[(found - (1).(uint64))])
+        if ((p).active == 1) {
+            c = ((p).connection).(*Stp_Connection)
+        }
+    }
+    var established bool = false
+    if (c != null) {
+        established = (((c).initialized != 0) && ((((c).association).state == 2) || (((c).association).state == 3)))
+    }
+    if ((established && (((c).association).state == 2)) && ((p).restart != 0)) {
+        var observed uint64 = (packet).timestamp_ns
+        if (((c).config).monotonic_clock != null) {
+            observed = ((c).config).monotonic_clock()
+        }
+        stp_endpoint_restart_expire(e, observed)
+        if ((p).active != 1) {
+            (path).rejected += (1).(uint64)
+            return false
+        }
+    }
+    if established {
+        if ((path).count == (path).capacity) {
+            (path).dropped_full += (1).(uint64)
+            return false
+        }
+        var slot *Stp_Rx_Record = rx_record((path).packets, (((path).head + (path).count) % (path).capacity))
+        stp_endpoint_ready_dirty(e, p)
+        (slot).nonce = (0).(uint64)
+        (slot).status = stp_association_open(*((c).association), (packet).timestamp_ns, (packet).data, (packet).length, (*(((slot).payload)[0])).([*]uint8), *((slot).nonce))
+        if ((slot).status == 0) {
+            (slot).status = stp_endpoint_replacement_open(e, (found - (1).(uint64)), packet, (*(((slot).payload)[0])).([*]uint8), *((slot).nonce))
+            c = ((p).connection).(*Stp_Connection)
+        }
+        if (((slot).status == 0) && (((c).association).state == 3) && (((c).association).mig != null)) {
+            // pqIK3 self-migration ServerHello fragment (old keys cannot open it)
+            if stp_endpoint_pq_migration_input(e, (found - (1).(uint64)), packet) {
+                return true
+            }
+        }
+        if ((slot).status == 0) {
+            (path).rejected += (1).(uint64)
+            return false
+        }
+        (slot).fresh = (((c).association).crypto).last_data_fresh
+        if ((((slot).status & (15).(uint64)) == 1) && ((slot).fresh == false)) {
+            (path).replay += (1).(uint64)
+            return true
+        }
+        stp_copy((*((slot).packet)).([*]uint8), (packet).([*]uint8), ((1).(uint64) * sizeof(Stp_Udp_Packet).(uint64)))
+        ((slot).packet).data = (*(((slot).payload)[0])).([*]uint8)
+        ((slot).packet).capacity = (9216).(uint64)
+        (slot).destination_port = (path).local_port
+        (slot).peer = (found - (1).(uint64))
+        (slot).generation = (p).generation
+        (slot).started = (0).(uint64)
+        (path).serial += (1).(uint64)
+        (slot).serial = (path).serial
+        (path).count += (1).(uint64)
+        (path).accepted += (1).(uint64)
+        return true
+    }
+    // An initiator retransmits its ClientHello unchanged (association). A
+    // byte-identical copy from the same source that is still queued, in flight in
+    // the handshake pool, or already accepted would only be consumed as a
+    // duplicate later; queueing it would hold that source's first data behind it
+    // (per-source order) for a whole backlog's worth of handshakes, and with it
+    // the whole authenticated FIFO (only its head may bypass).
+    // Rust Stats hello_* (its hello backlog): Noise ClientHellos queued for their
+    // handshake, byte-identical copies dropped, and hellos dropped because the
+    // bounded backlog is full. Here the backlog is the exceptional FIFO and its
+    // overflow; a hello counts when it is queued, not when it is tried.
+    var hello = packet.length == 359 && stp_load_le(packet.data, 6) == STP_MAGIC1_NOISE // Noise IK ClientHello
+    var port = (path.endpoint.(*Stp_Endpoint)).port
+    if rx_queued_duplicate(path, packet) || stp_frame_handshake_known_hello(path.handshake, packet) {
+        path.duplicate_hello += 1
+        if hello { stp_atomic_add(*port.hello_duplicates, 1) }
+        return false
+    }
+    if path.exception_count == path.exception_capacity || path.backlog_count != 0 {
+        if packet.length > STP_RX_BACKLOG_BYTES {
+            path.backlog_oversize += 1
+            path.dropped_exception_full += 1
+            return false
+        }
+        if path.backlog_count == path.backlog_capacity {
+            path.backlog_full += 1
+            path.dropped_exception_full += 1
+            if hello { stp_atomic_add(*port.hello_backlog_full, 1) }
+            return false
+        }
+        var b = rx_backlog_record(path, path.backlog_count)
+        stp_copy((*b.packet).([*]uint8), (packet).([*]uint8), sizeof(Stp_Udp_Packet).(uint64))
+        b.packet.data = null
+        b.packet.capacity = STP_RX_BACKLOG_BYTES
+        stp_copy(b.payload.data, packet.data, packet.length)
+        path.serial += 1
+        b.serial = path.serial
+        path.backlog_count += 1
+        path.backlogged += 1
+        path.exceptional += 1
+        if hello { stp_atomic_add(*port.hello_queued, 1) }
+        return true
+    }
+    var slot *Stp_Rx_Record = rx_record((path).exceptions, (((path).exception_head + (path).exception_count) % (path).exception_capacity))
+    stp_copy((*((slot).packet)).([*]uint8), (packet).([*]uint8), ((1).(uint64) * sizeof(Stp_Udp_Packet).(uint64)))
+    ((slot).packet).data = (*(((slot).payload)[0])).([*]uint8)
+    ((slot).packet).capacity = (9216).(uint64)
+    (slot).destination_port = (path).local_port
+    stp_copy((*(((slot).payload)[0])).([*]uint8), (packet).data, (packet).length)
+    (slot).started = (0).(uint64)
+    (path).serial += (1).(uint64)
+    (slot).serial = (path).serial
+    (path).exception_count += (1).(uint64)
+    (path).exceptional += (1).(uint64)
+    if hello { stp_atomic_add(*port.hello_queued, 1) }
+    return true
+}
+
+// Only the authenticated FIFO head may bypass a retained exceptional head.
+// Noise identity is not known yet: any older exceptional packet from the same
+// IP/port is an ordering barrier, even at a different prefix. Scan at most the
+// bounded exceptional capacity (64), without moving or copying packet leases.
+func stp_rx_path_bypass_packet(path *Stp_Rx_Path) *Stp_Rx_Record {
+    if ((path).count == 0) {
+        return null
+    }
+    var slot *Stp_Rx_Record = rx_record((path).packets, (path).head)
+    for var i uint64 = (0).(uint64); (i < (path).exception_count) {
+        var other *Stp_Rx_Record = rx_record((path).exceptions, (((path).exception_head + i) % (path).exception_capacity))
+        if ((other).serial >= (slot).serial) {
+            break
+        }
+        // A settled handshake (receipt only) no longer orders its source.
+        if other.packet.port == slot.packet.port && stp_equal(other.packet.ip.data, slot.packet.ip.data, 16) && (path.handshake == null || !stp_frame_handshake_settled(path.handshake, other.serial)) {
+            return null
+        }
+        i += (1).(uint64)
+    }
+    for var i uint64 = 0; i < path.backlog_count {
+        var other = rx_backlog_record(path, i)
+        if other.serial >= slot.serial { break }
+        if other.packet.port == slot.packet.port && stp_equal(other.packet.ip.data, slot.packet.ip.data, 16) { return null }
+        i += 1
+    }
+    return slot
+}
+
+// Offer the exceptional packets queued behind a retained head to the handshake
+// pool, which runs several handshakes at once. A packet with an older queued
+// exceptional packet from the same IP/port is not offered (per-source order is
+// kept). Offers never consume: completions are collected at the head, in FIFO
+// order, so no lease moves. Bounded by the exceptional capacity (<=64).
+#local func rx_offer_exceptions(path *Stp_Rx_Path, entropy func(p0 [*]uint8, p1 uint64) bool) void {
+    if path.handshake == null { return }
+    for var i uint64 = 1; i < path.exception_count && stp_frame_handshake_offer_ready(path.handshake) {
+        var r = rx_record(path.exceptions, (path.exception_head + i) % path.exception_capacity)
+        var blocked = false
+        for var j uint64 = 0; j < i {
+            var o = rx_record(path.exceptions, (path.exception_head + j) % path.exception_capacity)
+            if o.packet.port == r.packet.port && stp_equal(o.packet.ip.data, r.packet.ip.data, 16) {
+                blocked = true
+                break
+            }
+            j += 1
+        }
+        if !blocked { stp_frame_handshake_offer(path.handshake, *r.packet, r.serial, entropy) }
+        i += 1
+    }
+}
+
+func stp_rx_path_step(path *Stp_Rx_Path, entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    return stp_rx_path_step_output(path, entropy, true)
+}
+
+func stp_rx_path_step_output(path *Stp_Rx_Path, entropy func(p0 [*]uint8, p1 uint64) bool, available bool) bool {
+    var e *Stp_Endpoint = ((path).endpoint).(*Stp_Endpoint)
+    var slot *Stp_Rx_Record = null
+    var exceptional bool = false
+    if ((path).count != 0) {
+        slot = rx_record((path).packets, (path).head)
+    }
+    if ((path).exception_count != 0) {
+        var other *Stp_Rx_Record = rx_record((path).exceptions, (path).exception_head)
+        if (slot == null) {
+            slot = other
+            exceptional = true
+        } else if ((other).serial < (slot).serial) {
+            slot = other
+            exceptional = true
+        }
+    }
+    if (slot == null) {
+        return false
+    }
+    if exceptional {
+        var handled sint64 = (-(1)).(sint64)
+        if ((path).handshake != null) {
+            handled = stp_frame_handshake_input((path).handshake, *((slot).packet), (slot).serial, entropy)
+        }
+        if (handled != 0) {
+            if (handled < 0) {
+                stp_endpoint_owner_input(e, *((slot).packet), entropy)
+            }
+            (path).exception_head = (((path).exception_head + (1).(uint64)) % (path).exception_capacity)
+            (path).exception_count -= (1).(uint64)
+            rx_backlog_refill(path)
+            (path).consumed += (1).(uint64)
+            return true
+        }
+        // Retry the exceptional head first on EVERY visit, including its done
+        // receipt. Only unrelated authenticated FIFO-head work can pass it.
+        rx_offer_exceptions(path, entropy)
+        slot = stp_rx_path_bypass_packet(path)
+        if (slot == null) {
+            return false
+        }
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[(slot).peer])
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if ((((p).active == 1) && ((p).generation == (slot).generation)) && (((c).association).state == 3)) {
+        stp_endpoint_ready_dirty(e, p)
+        if (available == false) {
+            var observed uint64 = ((slot).packet).timestamp_ns
+            if (((c).config).monotonic_clock != null) {
+                observed = ((c).config).monotonic_clock()
+            }
+            stp_connection_output_unavailable(c, observed)
+        }
+        if ((slot).started == 0) {
+            if ((p).replacement_parent != 0) {
+                stp_endpoint_peer_event(e, (slot).peer)
+                (slot).status = (((slot).status & (16).(uint64)) | (1).(uint64))
+            }
+            if (((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) {
+                stp_endpoint_peer_event(e, (slot).peer)
+                return false
+            }
+            stp_connection_application_full(c, (stp_ring_has_space(((e).port).events) == false))
+            stp_connection_input_plain(c, (*(((slot).payload)[0])).([*]uint8), ((slot).packet).length, (slot).nonce, (slot).status, (slot).fresh, ((slot).packet).timestamp_ns, ((slot).packet).congested)
+            (slot).started = (1).(uint64)
+            // v7 V7-8 (Rust pin_source): the association is pinned to the local address
+            // its peer first reached it on; a network change that breaks it is found by
+            // the per-peer path check and tears the association down.
+            if !stp_endpoint_peer_pinned(p) {
+                stp_copy((*(((p).local_ip)[0])).([*]uint8), (*((((slot).packet).local_ip)[0])).([*]uint8), (16).(uint64))
+                (p).interface_index = ((slot).packet).interface_index
+            }
+            (p).scope = ((slot).packet).scope
+        }
+        if ((((c).message).flags & STP_RX_COMPLETE) != 0) {
+            stp_endpoint_peer_event(e, (slot).peer)
+        }
+        if ((c).receive_pending != 0) {
+            stp_connection_receive_continue(c, (c).receive_now)
+        }
+        if (((c).receive_pending != 0) || ((((c).message).flags & STP_RX_COMPLETE) != 0)) {
+            return false
+        }
+        (c).receive_plain = null
+    } else {
+        (path).stale += (1).(uint64)
+    }
+    (path).head = (((path).head + (1).(uint64)) % (path).capacity)
+    (path).count -= (1).(uint64)
+    (path).consumed += (1).(uint64)
+    return true
+}
+
+func stp_rx_path_destroy(path *Stp_Rx_Path) bool {
+    if (((path).count != 0) || ((path).exception_count != 0)) || path.backlog_count != 0 {
+        return false
+    }
+    var m *Stp_Memory = ((path).memory).(*Stp_Memory)
+    if ((stp_memory_free(m, ((path).packets).([*]uint8)) == false) || (stp_memory_free(m, ((path).exceptions).([*]uint8)) == false)) || !stp_memory_free(m, (path.backlog).([*]uint8)) {
+        return false
+    }
+    (path).packets = null
+    (path).exceptions = null
+    path.backlog = null
+    return true
+}

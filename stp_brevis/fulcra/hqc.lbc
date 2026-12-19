@@ -1,0 +1,657 @@
+// HQC-128 (HQC v5.1.0, the NIST selection; bit-exact with the reference and
+// with the hqc-kem crate the Rust STP uses): key generation from a 32-byte
+// seed, encapsulation with caller-supplied 16-byte m and 16-byte salt, and
+// decapsulation with implicit rejection. Used by the STP pqIK3 handshake.
+//
+// Pure computation over fulcra/keccak.lbc, no platform imports outside the
+// DEMO block: builds for Linux and Serenum (no libc). Secret-dependent work is
+// written without secret-indexed memory or secret branches: fixed-weight
+// vectors are set by scanning every word, the GF(2)[X] product is a Karatsuba
+// over a carry-less 32x32 multiply made of integer multiplies with 4-bit
+// holes, and the Reed-Muller / Reed-Solomon decoders select with masks.
+//
+// Public API (sizes in bytes):
+//   hqc128_keygen(seed 32, pk_out 2241)                 the secret key is the seed
+//   hqc128_encaps(pk 2241, m 16, salt 16, ct_out 4433, ss_out 32)
+//   hqc128_decaps(seed 32, pk 2241, ct 4433, ss_out 32) pk is the cached keygen(seed)
+//
+// Self-test: clb ./ ./fulcra/hqc.lbc /tmp/hqc_test --target_linux_nolibc -r --ai -oDEMO
+
+#invocā "keccak.lbc"
+
+#vulgā prius HQC128_PK_BYTES = 2241;
+#vulgā prius HQC128_CT_BYTES = 4433;
+#vulgā prius HQC128_SEED_BYTES = 32;
+
+prius HQC_N = 17669;
+prius HQC_W64 = 277;         /* words of an n-bit vector */
+prius HQC_N1N2_W64 = 276;    /* n1*n2 = 17664 bits, exactly 276 words */
+prius HQC_N_BYTES = 2209;
+prius HQC_N1N2_BYTES = 2208;
+prius HQC_W = 67;
+prius HQC_WR = 76;           /* w_r = w_e */
+prius HQC_N1 = 46;
+prius HQC_K = 16;
+prius HQC_DELTA = 15;
+
+commūnis [31]n8 hqc_rs_poly = n8.[
+   74, 81, 224, 114, 221, 115, 110, 88, 91, 151, 139, 151, 84, 184, 21, 242,
+   97, 199, 87, 113, 104, 184, 197, 111, 89, 81, 156, 71, 128, 217, 1,
+];
+
+commūnis [258]n8 hqc_gf_exp = n8.[
+   1, 3, 5, 15, 17, 51, 85, 255, 26, 46, 114, 150, 161, 248, 19, 53, 95, 225, 56, 72,
+   216, 115, 149, 164, 247, 2, 6, 10, 30, 34, 102, 170, 229, 52, 92, 228, 55, 89, 235, 38,
+   106, 190, 217, 112, 144, 171, 230, 49, 83, 245, 4, 12, 20, 60, 68, 204, 79, 209, 104, 184,
+   211, 110, 178, 205, 76, 212, 103, 169, 224, 59, 77, 215, 98, 166, 241, 8, 24, 40, 120, 136,
+   131, 158, 185, 208, 107, 189, 220, 127, 129, 152, 179, 206, 73, 219, 118, 154, 181, 196, 87, 249,
+   16, 48, 80, 240, 11, 29, 39, 105, 187, 214, 97, 163, 254, 25, 43, 125, 135, 146, 173, 236,
+   47, 113, 147, 174, 233, 32, 96, 160, 251, 22, 58, 78, 210, 109, 183, 194, 93, 231, 50, 86,
+   250, 21, 63, 65, 195, 94, 226, 61, 71, 201, 64, 192, 91, 237, 44, 116, 156, 191, 218, 117,
+   159, 186, 213, 100, 172, 239, 42, 126, 130, 157, 188, 223, 122, 142, 137, 128, 155, 182, 193, 88,
+   232, 35, 101, 175, 234, 37, 111, 177, 200, 67, 197, 84, 252, 31, 33, 99, 165, 244, 7, 9,
+   27, 45, 119, 153, 176, 203, 70, 202, 69, 207, 74, 222, 121, 139, 134, 145, 168, 227, 62, 66,
+   198, 81, 243, 14, 18, 54, 90, 238, 41, 123, 141, 140, 143, 138, 133, 148, 167, 242, 13, 23,
+   57, 75, 221, 124, 132, 151, 162, 253, 28, 36, 108, 180, 199, 82, 246, 1, 3, 5,
+];
+
+/* ---------------------------------------------------------------- GF(2^8) */
+
+prōcēdūra hqc_gf_mul(n64 a; n64 b; -> n64;) {
+   n64 r = a & (0 - (b & 1));
+   dum n64 i = 1; i < 8 {
+      a = ((a << 1) ^ ((0 - ((a >> 7) & 1)) & 0x11B)) & 0xFF;
+      r = r ^ (a & (0 - ((b >> i) & 1)));
+      i += 1;
+   }
+   #refer r;
+}
+prōcēdūra hqc_gf_inv(n64 a; -> n64;) {
+   n64 inv = hqc_gf_mul(a, a,);
+   n64 t1 = hqc_gf_mul(inv, a,);
+   inv = hqc_gf_mul(inv, inv,);
+   n64 t2 = hqc_gf_mul(inv, t1,);
+   t1 = hqc_gf_mul(inv, t2,);
+   inv = hqc_gf_mul(t1, inv,);
+   inv = hqc_gf_mul(inv, inv,);
+   inv = hqc_gf_mul(inv, inv,);
+   inv = hqc_gf_mul(inv, inv,);
+   inv = hqc_gf_mul(inv, t2,);
+   #refer hqc_gf_mul(inv, inv,);
+}
+
+/* ----------------------------------------------------------- Reed-Solomon */
+
+prōcēdūra hqc_rs_encode(@[46]n8 cdw; @n8 msg;) {
+   dum n64 i = 0; i < 46 { cdw[i]% = 0; i += 1; }
+   dum n64 i = 0; i < 16 {
+      n64 gate = (n64)(msg + (@n8)(15 - i))% ^ (n64)cdw[29]%;
+      n64 k = 29;
+      dum k >= 1 { cdw[k]% = (n8)((n64)cdw[k - 1]% ^ hqc_gf_mul(gate, hqc_rs_poly[k]%,)); k -= 1; }
+      cdw[0]% = (n8)hqc_gf_mul(gate, hqc_rs_poly[0]%,);
+      i += 1;
+   }
+   dum n64 i = 0; i < 16 { cdw[30 + i]% = (msg + (@n8)i)%; i += 1; }
+}
+
+prōcēdūra hqc_eval_at(@[16]n64 poly; n64 e; -> n64;) {
+   n64 out = poly[0]%;
+   dum n64 j = 1; j <= 15 { out = out ^ hqc_gf_mul(poly[j]%, hqc_gf_exp[(e * j) ? 255]%,); j += 1; }
+   #refer out;
+}
+
+/* Berlekamp-Massey (constant flow, as the reference), syndromes and
+ * Forney correction of the 16 message positions. */
+prōcēdūra hqc_rs_decode(@n8 msg; @[46]n8 cdw;) {
+   @[30]n64 syn = campō_adlocā<[30]n64,>(1,).i;
+   dum n64 i = 0; i < 30 {
+      n64 s = 0;
+      dum n64 j = 1; j < 46 { s = s ^ hqc_gf_mul(cdw[j]%, hqc_gf_exp[((i + 1) * j) ? 255]%,); j += 1; }
+      syn[i]% = s ^ (n64)cdw[0]%;
+      i += 1;
+   }
+   @[16]n64 sigma = campō_adlocā<[16]n64,>(1,).i;
+   @[16]n64 sigma_copy = campō_adlocā<[16]n64,>(1,).i;
+   @[16]n64 xsp = campō_adlocā<[16]n64,>(1,).i;
+   dum n64 i = 0; i < 16 { sigma[i]% = 0; sigma_copy[i]% = 0; xsp[i]% = 0; i += 1; }
+   xsp[1]% = 1;
+   sigma[0]% = 1;
+   n64 pp = 0xFFFF; n64 d_p = 1; n64 d = syn[0]%;
+   n64 deg_sigma = 0; n64 deg_sigma_p = 0;
+   dum n64 mu = 0; mu < 30 {
+      n64 deg_sigma_copy = deg_sigma;
+      dum n64 i = 0; i < 15 { sigma_copy[i]% = sigma[i]%; i += 1; }
+      n64 dd = hqc_gf_mul(d, hqc_gf_inv(d_p,),);
+      n64 top = mu + 1; sī top > 15 { top = 15; }
+      dum n64 i = 1; i <= top { sigma[i]% = sigma[i]% ^ hqc_gf_mul(dd, xsp[i]%,); i += 1; }
+      n64 deg_x = (mu - pp) & 0xFFFF;
+      n64 deg_x_sigma_p = (deg_x + deg_sigma_p) & 0xFFFF;
+      n64 d_nonzero = ((0 - d) & 0xFFFF) >> 15;
+      n64 deg_grows = ((deg_sigma - deg_x_sigma_p) & 0xFFFF) >> 15;
+      n64 mask = (0 - (d_nonzero & deg_grows)) & 0xFFFF;
+      deg_sigma = deg_sigma ^ (mask & (deg_x_sigma_p ^ deg_sigma));
+      sī mu == 29 { mu = 30; } nisī {
+         pp = pp ^ (mask & (mu ^ pp));
+         d_p = d_p ^ (mask & (d ^ d_p));
+         n64 i = 15;
+         dum i >= 1 { xsp[i]% = (mask & sigma_copy[i - 1]%) ^ ((mask ^ 0xFFFF) & xsp[i - 1]%); i -= 1; }
+         xsp[0]% = 0;
+         deg_sigma_p = deg_sigma_p ^ (mask & (deg_sigma_copy ^ deg_sigma_p));
+         d = syn[mu + 1]%;
+         dum n64 i = 1; i <= top { d = d ^ hqc_gf_mul(sigma[i]%, syn[mu + 1 - i]%,); i += 1; }
+         mu += 1;
+      }
+   }
+   @[16]n64 z = campō_adlocā<[16]n64,>(1,).i;
+   @[16]n64 sodd = campō_adlocā<[16]n64,>(1,).i;
+   z[0]% = 1;
+   dum n64 i = 0; i < 15 {
+      n64 v = syn[i]%;
+      dum n64 j = 0; j < i { v = v ^ hqc_gf_mul(sigma[j + 1]%, syn[i - 1 - j]%,); j += 1; }
+      z[i + 1]% = v ^ sigma[i + 1]%;
+      i += 1;
+   }
+   dum n64 i = 0; i < 16 { sodd[i]% = sigma[i]% & (0 - (i & 1)); i += 1; }
+   dum n64 i = 0; i < 16 {
+      n64 e = 225 - i;
+      n64 loc = hqc_eval_at(sigma, e,) & 0xFF;
+      n64 num = hqc_eval_at(z, e,) & 0xFF;
+      n64 den = hqc_eval_at(sodd, e,) & 0xFF;
+      n64 is_err = ((loc | (0 - loc)) >> 63) ^ 1;          /* 1 when sigma(beta) == 0 */
+      n64 den_nz = (den | (0 - den)) >> 63;
+      n64 valid = 0 - (is_err & den_nz);
+      n64 corr = valid & hqc_gf_mul(num, hqc_gf_inv(den,),);
+      (msg + (@n8)i)% = (n8)((n64)cdw[30 + i]% ^ corr);
+      i += 1;
+   }
+}
+
+/* ------------------------------------------------- Reed-Muller RM(1,7) x3 */
+
+prōcēdūra intexenda hqc_bm(n64 x; -> n64;) { #refer (0 - (x & 1)) & 0xFFFFFFFF; }
+
+/* the 46 codeword bytes -> 17664 bits, each byte as 128 bits repeated 3 times */
+prōcēdūra hqc_rm_encode(@[276]n64 cdw; @[46]n8 msg;) {
+   dum n64 i = 0; i < 46 {
+      n64 b = msg[i]%;
+      n64 fw = hqc_bm(b >> 7,);
+      fw = fw ^ (hqc_bm(b,) & 0x55555555);
+      fw = fw ^ (hqc_bm(b >> 1,) & 0x33333333);
+      fw = fw ^ (hqc_bm(b >> 2,) & 0x0F0F0F0F);
+      fw = fw ^ (hqc_bm(b >> 3,) & 0xFF00FF00);
+      fw = fw ^ (hqc_bm(b >> 4,) & 0xFFFF0000);
+      n64 w0 = fw;
+      fw = fw ^ hqc_bm(b >> 5,);
+      w0 = w0 | (fw << 32);
+      fw = fw ^ hqc_bm(b >> 6,);
+      n64 w1 = fw << 32;
+      fw = fw ^ hqc_bm(b >> 5,);
+      w1 = w1 | fw;
+      dum n64 c = 0; c < 3 { cdw[6 * i + 2 * c]% = w0; cdw[6 * i + 2 * c + 1]% = w1; c += 1; }
+      i += 1;
+   }
+}
+
+prōcēdūra hqc_rm_decode(@[46]n8 msg; @[276]n64 cdw;) {
+   @[128]s64 a = campō_adlocā<[128]s64,>(1,).i;
+   @[128]s64 b = campō_adlocā<[128]s64,>(1,).i;
+   dum n64 i = 0; i < 46 {
+      dum n64 part = 0; part < 2 {
+         n64 w0 = cdw[6 * i + part]%; n64 w1 = cdw[6 * i + 2 + part]%; n64 w2 = cdw[6 * i + 4 + part]%;
+         dum n64 bit = 0; bit < 64 {
+            n64 sh = bit ^ 7;
+            a[part * 64 + bit]% = (s64)(((w0 >> sh) & 1) + ((w1 >> sh) & 1) + ((w2 >> sh) & 1));
+            bit += 1;
+         }
+         part += 1;
+      }
+      /* 7 butterfly passes, ending back in a */
+      dum n64 pass = 0; pass < 7 {
+         @[128]s64 src = a; @[128]s64 dst = b;
+         sī (pass & 1) == 1 { src = b; dst = a; }
+         dum n64 j = 0; j < 64 {
+            s64 x = src[2 * j]%; s64 y = src[2 * j + 1]%;
+            dst[j]% = x + y; dst[j + 64]% = x - y;
+            j += 1;
+         }
+         pass += 1;
+      }
+      /* 7 passes: the result is in b */
+      b[0]% = b[0]% - 192;
+      n64 peak_abs = 0; s64 peak = 0; n64 pos = 0;
+      dum n64 j = 0; j < 128 {
+         s64 t = b[j]%;
+         s64 sgn = t >> 63;
+         n64 abs_t = (n64)((t ^ sgn) - sgn);
+         n64 m = 0 - ((peak_abs - abs_t) >> 63);       /* peak_abs < abs_t */
+         peak = (s64)(((n64)peak & (m ^ 0xFFFFFFFFFFFFFFFF)) | ((n64)t & m));
+         pos = (pos & (m ^ 0xFFFFFFFFFFFFFFFF)) | (j & m);
+         peak_abs = (peak_abs & (m ^ 0xFFFFFFFFFFFFFFFF)) | (abs_t & m);
+         j += 1;
+      }
+      n64 nonneg = ((n64)peak >> 63) ^ 1;
+      msg[i]% = (n8)(pos | (nonneg << 7));
+      i += 1;
+   }
+}
+
+/* ------------------------------------------------------ GF(2)[X] vectors */
+
+/* carry-less 32x32 -> 64 with integer multiplies; 4-bit holes keep every
+ * column sum (at most 8 terms) inside its own 4-bit lane */
+prōcēdūra intexenda hqc_bmul32(n64 x; n64 y; -> n64;) {
+   n64 x0 = x & 0x11111111; n64 x1 = x & 0x22222222; n64 x2 = x & 0x44444444; n64 x3 = x & 0x88888888;
+   n64 y0 = y & 0x11111111; n64 y1 = y & 0x22222222; n64 y2 = y & 0x44444444; n64 y3 = y & 0x88888888;
+   n64 z0 = (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1);
+   n64 z1 = (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2);
+   n64 z2 = (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3);
+   n64 z3 = (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0);
+   #refer (z0 & 0x1111111111111111) | (z1 & 0x2222222222222222) | (z2 & 0x4444444444444444) | (z3 & 0x8888888888888888);
+}
+
+/* r[0..2n] = a * b, schoolbook on 64-bit words */
+prōcēdūra hqc_mul_school(@n64 r; @n64 a; @n64 b; n64 n;) {
+   dum n64 i = 0; i < 2 * n { (r + (@n64)(8 * i))% = 0; i += 1; }
+   dum n64 i = 0; i < n {
+      n64 ai = (a + (@n64)(8 * i))%;
+      n64 a0 = ai & 0xFFFFFFFF; n64 a1 = ai >> 32; n64 aa = a0 ^ a1;
+      dum n64 j = 0; j < n {
+         n64 bj = (b + (@n64)(8 * j))%;
+         n64 b0 = bj & 0xFFFFFFFF; n64 b1 = bj >> 32;
+         n64 p0 = hqc_bmul32(a0, b0,);
+         n64 p2 = hqc_bmul32(a1, b1,);
+         n64 p1 = hqc_bmul32(aa, b0 ^ b1,) ^ p0 ^ p2;
+         @n64 q = r + (@n64)(8 * (i + j));
+         q% = q% ^ p0 ^ (p1 << 32);
+         (q + (@n64)8)% = (q + (@n64)8)% ^ p2 ^ (p1 >> 32);
+         j += 1;
+      }
+      i += 1;
+   }
+}
+
+/* r[0..2n] = a * b (Karatsuba). scratch needs about 8n words. */
+prōcēdūra hqc_mul_kara(@n64 r; @n64 a; @n64 b; n64 n; @n64 scratch;) {
+   sī n <= 12 { hqc_mul_school(r, a, b, n,); #refer; }
+   n64 l = n >> 1;
+   n64 h = n - l;
+   @n64 a1 = a + (@n64)(8 * l);
+   @n64 b1 = b + (@n64)(8 * l);
+   hqc_mul_kara(r, a, b, l, scratch,);
+   hqc_mul_kara(r + (@n64)(16 * l), a1, b1, h, scratch,);
+   @n64 as = scratch;
+   @n64 bs = scratch + (@n64)(8 * h);
+   @n64 m = scratch + (@n64)(16 * h);
+   @n64 rest = scratch + (@n64)(32 * h);
+   dum n64 i = 0; i < h {
+      n64 x = (a1 + (@n64)(8 * i))%; n64 y = (b1 + (@n64)(8 * i))%;
+      sī i < l { x = x ^ (a + (@n64)(8 * i))%; y = y ^ (b + (@n64)(8 * i))%; }
+      (as + (@n64)(8 * i))% = x; (bs + (@n64)(8 * i))% = y;
+      i += 1;
+   }
+   hqc_mul_kara(m, as, bs, h, rest,);
+   dum n64 i = 0; i < 2 * l { (m + (@n64)(8 * i))% = (m + (@n64)(8 * i))% ^ (r + (@n64)(8 * i))%; i += 1; }
+   dum n64 i = 0; i < 2 * h { (m + (@n64)(8 * i))% = (m + (@n64)(8 * i))% ^ (r + (@n64)(8 * (2 * l + i)))%; i += 1; }
+   dum n64 i = 0; i < 2 * h { @n64 q = r + (@n64)(8 * (l + i)); q% = q% ^ (m + (@n64)(8 * i))%; i += 1; }
+}
+
+/* o = a * b mod (X^n - 1) */
+prōcēdūra hqc_vect_mul(@[277]n64 o; @[277]n64 a; @[277]n64 b;) {
+   @[554]n64 prod = campō_adlocā<[554]n64,>(1,).i;
+   @[2560]n64 scratch = campō_adlocā<[2560]n64,>(1,).i;
+   hqc_mul_kara((@n64)prod, (@n64)a, (@n64)b, HQC_W64, (@n64)scratch,);
+   dum n64 i = 0; i < HQC_W64 {
+      n64 r = prod[i + HQC_W64 - 1]% >> 5;
+      n64 carry = prod[i + HQC_W64]% << 59;
+      sī i + HQC_W64 >= 554 { carry = 0; }
+      o[i]% = prod[i]% ^ r ^ carry;
+      i += 1;
+   }
+   o[HQC_W64 - 1]% = o[HQC_W64 - 1]% & 0x1F;
+   memoriam_statue([]n64.{(@n64)prod, 554,}, 0,);
+   memoriam_statue([]n64.{(@n64)scratch, 2560,}, 0,);
+}
+
+prōcēdūra hqc_load(@n64 v; n64 words; @n8 in; n64 nbytes;) {
+   dum n64 i = 0; i < words {
+      n64 w = 0;
+      dum n64 k = 0; k < 8 { n64 at = 8 * i + k; sī at < nbytes { w = w | ((n64)(in + (@n8)at)% << (8 * k)); } k += 1; }
+      (v + (@n64)(8 * i))% = w;
+      i += 1;
+   }
+}
+prōcēdūra hqc_store(@n8 out; n64 nbytes; @n64 v;) {
+   dum n64 i = 0; i < nbytes { (out + (@n8)i)% = (n8)((v + (@n64)(8 * (i >> 3)))% >> (8 * (i & 7))); i += 1; }
+}
+
+/* set the bits at positions pos[0..w] without indexing memory by them */
+prōcēdūra hqc_set_support(@[277]n64 v; @[76]n64 pos; n64 w;) {
+   dum n64 j = 0; j < HQC_W64 {
+      n64 word = 0;
+      dum n64 i = 0; i < w {
+         n64 p = pos[i]%;
+         n64 d = (p >> 6) ^ j;
+         n64 hit = ((d | (0 - d)) >> 63) ^ 1;
+         word = word | (((n64)1 << (p & 63)) & (0 - hit));
+         i += 1;
+      }
+      v[j]% = word;
+      j += 1;
+   }
+}
+
+/* rejection sampling (keygen / decrypt): 3-byte candidates below
+ * floor(2^24/n)*n, reduced mod n, duplicates skipped, at most 16w reads */
+prōcēdūra hqc_sample_rej(@Keccak_Ctx x; @[277]n64 v; n64 w;) {
+   @[76]n64 pos = campō_adlocā<[76]n64,>(1,).i;
+   @[3]n8 rb = campō_adlocā<[3]n8,>(1,).i;
+   n64 count = 0; n64 iters = 0;
+   dum count < w && iters < 16 * w {
+      keccak_squeeze(x, (@n8)rb, 3,);
+      iters += 1;
+      n64 val = (n64)rb[0]% | ((n64)rb[1]% << 8) | ((n64)rb[2]% << 16);
+      sī val < 16767881 {
+         n64 p = val ? HQC_N;
+         n64 dup = 0;
+         dum n64 i = 0; i < count { n64 d = pos[i]% ^ p; dup = dup | (((d | (0 - d)) >> 63) ^ 1); i += 1; }
+         sī dup == 0 { pos[count]% = p; count += 1; }
+      }
+   }
+   hqc_set_support(v, pos, count,);
+   memoriam_statue([]n64.{(@n64)pos, 76,}, 0,);
+}
+
+/* modular sampling (encrypt): pos[i] = i + (u32 * (n - i)) >> 32, a later
+ * duplicate turns pos[i] into i */
+prōcēdūra hqc_sample_mod(@Keccak_Ctx x; @[277]n64 v; n64 w;) {
+   @[76]n64 pos = campō_adlocā<[76]n64,>(1,).i;
+   @[304]n8 rb = campō_adlocā<[304]n8,>(1,).i;
+   keccak_squeeze(x, (@n8)rb, 4 * w,);
+   dum n64 i = 0; i < w {
+      n64 u = (n64)rb[4 * i]% | ((n64)rb[4 * i + 1]% << 8) | ((n64)rb[4 * i + 2]% << 16) | ((n64)rb[4 * i + 3]% << 24);
+      pos[i]% = i + ((u * (HQC_N - i)) >> 32);
+      i += 1;
+   }
+   n64 i = w - 1;
+   dum i > 0 {
+      i -= 1;
+      n64 cur = pos[i]%;
+      n64 dup = 0;
+      dum n64 j = i + 1; j < w { n64 d = pos[j]% ^ cur; dup = dup | (((d | (0 - d)) >> 63) ^ 1); j += 1; }
+      pos[i]% = cur ^ ((cur ^ i) & (0 - dup));
+   }
+   hqc_set_support(v, pos, w,);
+   memoriam_statue([]n64.{(@n64)pos, 76,}, 0,);
+}
+
+/* ------------------------------------------------------------------- PKE */
+
+/* (pk, dk_seed) from seed_pke: I = SHA3-512(seed || 2); dk_seed = I[0:32],
+ * ek_seed = I[32:64]; y, x ~ rej(SHAKE256(dk_seed)); h ~ SHAKE256(ek_seed);
+ * pk = ek_seed || bytes(x + y h) */
+prōcēdūra hqc_pke_keygen(@n8 seed_pke; @n8 pk; @n8 dk_seed;) {
+   @[64]n8 ii = campō_adlocā<[64]n8,>(1,).i;
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   @[1]n8 dom = campō_adlocā<[1]n8,>(1,).i;
+   dom[0]% = 2;
+   sha3_512_init(x,); keccak_absorb(x, seed_pke, 32,); keccak_absorb(x, (@n8)dom, 1,); keccak_squeeze(x, (@n8)ii, 64,);
+   @[277]n64 vy = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 vx = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 vh = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 vs = campō_adlocā<[277]n64,>(1,).i;
+   shake256_init(x,); keccak_absorb(x, (@n8)ii, 32,);
+   hqc_sample_rej(x, vy, HQC_W,);
+   hqc_sample_rej(x, vx, HQC_W,);
+   @[2209]n8 hb = campō_adlocā<[2209]n8,>(1,).i;
+   shake256_init(x,); keccak_absorb(x, (@n8)ii + (@n8)32, 32,); keccak_squeeze(x, (@n8)hb, HQC_N_BYTES,);
+   hqc_load((@n64)vh, HQC_W64, (@n8)hb, HQC_N_BYTES,);
+   vh[HQC_W64 - 1]% = vh[HQC_W64 - 1]% & 0x1F;
+   hqc_vect_mul(vs, vy, vh,);
+   dum n64 i = 0; i < HQC_W64 { vs[i]% = vs[i]% ^ vx[i]%; i += 1; }
+   dum n64 i = 0; i < 32 { (pk + (@n8)i)% = ii[32 + i]%; (dk_seed + (@n8)i)% = ii[i]%; i += 1; }
+   hqc_store(pk + (@n8)32, HQC_N_BYTES, (@n64)vs,);
+   memoriam_statue([]n64.{(@n64)vy, 277,}, 0,);
+   memoriam_statue([]n64.{(@n64)vx, 277,}, 0,);
+   memoriam_statue([]n8.{(@n8)ii, 64,}, 0,);
+}
+
+/* c_pke (4417 bytes) = bytes(u) || bytes(v) */
+prōcēdūra hqc_pke_encrypt(@n8 pk; @n8 m; @n8 theta; @n8 c;) {
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   @[277]n64 vh = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 vs = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 r1 = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 r2 = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 ve = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 t = campō_adlocā<[277]n64,>(1,).i;
+   @[2209]n8 hb = campō_adlocā<[2209]n8,>(1,).i;
+   shake256_init(x,); keccak_absorb(x, pk, 32,); keccak_squeeze(x, (@n8)hb, HQC_N_BYTES,);
+   hqc_load((@n64)vh, HQC_W64, (@n8)hb, HQC_N_BYTES,);
+   vh[HQC_W64 - 1]% = vh[HQC_W64 - 1]% & 0x1F;
+   hqc_load((@n64)vs, HQC_W64, pk + (@n8)32, HQC_N_BYTES,);
+   shake256_init(x,); keccak_absorb(x, theta, 32,);
+   hqc_sample_mod(x, r2, HQC_WR,);
+   hqc_sample_mod(x, ve, HQC_WR,);
+   hqc_sample_mod(x, r1, HQC_WR,);
+   /* u = r1 + r2 h */
+   hqc_vect_mul(t, r2, vh,);
+   dum n64 i = 0; i < HQC_W64 { t[i]% = t[i]% ^ r1[i]%; i += 1; }
+   hqc_store(c, HQC_N_BYTES, (@n64)t,);
+   /* v = trunc(encode(m) + r2 s + e) */
+   hqc_vect_mul(t, r2, vs,);
+   @[46]n8 rs = campō_adlocā<[46]n8,>(1,).i;
+   @[276]n64 cm = campō_adlocā<[276]n64,>(1,).i;
+   hqc_rs_encode(rs, m,);
+   hqc_rm_encode(cm, rs,);
+   dum n64 i = 0; i < HQC_N1N2_W64 { t[i]% = t[i]% ^ ve[i]% ^ cm[i]%; i += 1; }
+   hqc_store(c + (@n8)HQC_N_BYTES, HQC_N1N2_BYTES, (@n64)t,);
+   memoriam_statue([]n64.{(@n64)r1, 277,}, 0,);
+   memoriam_statue([]n64.{(@n64)r2, 277,}, 0,);
+   memoriam_statue([]n64.{(@n64)ve, 277,}, 0,);
+}
+
+prōcēdūra hqc_pke_decrypt(@n8 dk_seed; @n8 c; @n8 m;) {
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   @[277]n64 vy = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 vu = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 vv = campō_adlocā<[277]n64,>(1,).i;
+   @[277]n64 t = campō_adlocā<[277]n64,>(1,).i;
+   shake256_init(x,); keccak_absorb(x, dk_seed, 32,);
+   hqc_sample_rej(x, vy, HQC_W,);
+   hqc_load((@n64)vu, HQC_W64, c, HQC_N_BYTES,);
+   hqc_load((@n64)vv, HQC_N1N2_W64, c + (@n8)HQC_N_BYTES, HQC_N1N2_BYTES,);
+   hqc_vect_mul(t, vu, vy,);
+   dum n64 i = 0; i < HQC_N1N2_W64 { t[i]% = t[i]% ^ vv[i]%; i += 1; }
+   @[46]n8 rs = campō_adlocā<[46]n8,>(1,).i;
+   hqc_rm_decode(rs, (@[276]n64)t,);
+   hqc_rs_decode(m, rs,);
+   memoriam_statue([]n64.{(@n64)vy, 277,}, 0,);
+   memoriam_statue([]n64.{(@n64)t, 277,}, 0,);
+}
+
+/* ------------------------------------------------------------------- KEM */
+
+/* SHAKE256(seed_kem || 16) -> seed_pke 32 || sigma 16 */
+prōcēdūra hqc_expand_seed(@n8 seed; @n8 seed_pke; @n8 sigma;) {
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   @[1]n8 dom = campō_adlocā<[1]n8,>(1,).i;
+   dom[0]% = 16;
+   shake256_init(x,); keccak_absorb(x, seed, 32,); keccak_absorb(x, (@n8)dom, 1,);
+   keccak_squeeze(x, seed_pke, 32,);
+   keccak_squeeze(x, sigma, 16,);
+}
+
+prōcēdūra hqc_hash_h(@n8 pk; @n8 out;) {
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   @[1]n8 dom = campō_adlocā<[1]n8,>(1,).i;
+   dom[0]% = 1;
+   sha3_256_init(x,); keccak_absorb(x, pk, HQC128_PK_BYTES,); keccak_absorb(x, (@n8)dom, 1,); keccak_squeeze(x, out, 32,);
+}
+/* G(h, m, salt) = SHA3-512(h || m || salt || 0) */
+prōcēdūra hqc_hash_g(@n8 h; @n8 m; @n8 salt; @n8 out;) {
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   @[1]n8 dom = campō_adlocā<[1]n8,>(1,).i;
+   dom[0]% = 0;
+   sha3_512_init(x,); keccak_absorb(x, h, 32,); keccak_absorb(x, m, 16,); keccak_absorb(x, salt, 16,); keccak_absorb(x, (@n8)dom, 1,);
+   keccak_squeeze(x, out, 64,);
+}
+
+#vulgā prōcēdūra hqc128_keygen(@n8 seed; @n8 pk;) {
+   @[32]n8 seed_pke = campō_adlocā<[32]n8,>(1,).i;
+   @[16]n8 sigma = campō_adlocā<[16]n8,>(1,).i;
+   @[32]n8 dk = campō_adlocā<[32]n8,>(1,).i;
+   hqc_expand_seed(seed, (@n8)seed_pke, (@n8)sigma,);
+   hqc_pke_keygen((@n8)seed_pke, pk, (@n8)dk,);
+   memoriam_statue([]n8.{(@n8)seed_pke, 32,}, 0,);
+   memoriam_statue([]n8.{(@n8)dk, 32,}, 0,);
+   memoriam_statue([]n8.{(@n8)sigma, 16,}, 0,);
+}
+
+#vulgā prōcēdūra hqc128_encaps(@n8 pk; @n8 m; @n8 salt; @n8 ct; @n8 ss;) {
+   @[32]n8 h = campō_adlocā<[32]n8,>(1,).i;
+   @[64]n8 g = campō_adlocā<[64]n8,>(1,).i;
+   hqc_hash_h(pk, (@n8)h,);
+   hqc_hash_g((@n8)h, m, salt, (@n8)g,);
+   hqc_pke_encrypt(pk, m, (@n8)g + (@n8)32, ct,);
+   dum n64 i = 0; i < 16 { (ct + (@n8)(4417 + i))% = (salt + (@n8)i)%; i += 1; }
+   dum n64 i = 0; i < 32 { (ss + (@n8)i)% = g[i]%; i += 1; }
+   memoriam_statue([]n8.{(@n8)g, 64,}, 0,);
+}
+
+#vulgā prōcēdūra hqc128_decaps(@n8 seed; @n8 pk; @n8 ct; @n8 ss;) {
+   @[32]n8 seed_pke = campō_adlocā<[32]n8,>(1,).i;
+   @[16]n8 sigma = campō_adlocā<[16]n8,>(1,).i;
+   @[64]n8 ii = campō_adlocā<[64]n8,>(1,).i;
+   @[16]n8 m = campō_adlocā<[16]n8,>(1,).i;
+   @[32]n8 h = campō_adlocā<[32]n8,>(1,).i;
+   @[64]n8 g = campō_adlocā<[64]n8,>(1,).i;
+   @[32]n8 krej = campō_adlocā<[32]n8,>(1,).i;
+   @[4417]n8 c2 = campō_adlocā<[4417]n8,>(1,).i;
+   @Keccak_Ctx x = campō_adlocā<Keccak_Ctx,>(1,).i;
+   @[1]n8 dom = campō_adlocā<[1]n8,>(1,).i;
+   hqc_expand_seed(seed, (@n8)seed_pke, (@n8)sigma,);
+   /* dk_pke = I(seed_pke)[0:32], as in keygen */
+   dom[0]% = 2;
+   sha3_512_init(x,); keccak_absorb(x, (@n8)seed_pke, 32,); keccak_absorb(x, (@n8)dom, 1,); keccak_squeeze(x, (@n8)ii, 64,);
+   hqc_pke_decrypt((@n8)ii, ct, (@n8)m,);
+   hqc_hash_h(pk, (@n8)h,);
+   hqc_hash_g((@n8)h, (@n8)m, ct + (@n8)4417, (@n8)g,);
+   hqc_pke_encrypt(pk, (@n8)m, (@n8)g + (@n8)32, (@n8)c2,);
+   /* J(h, sigma, ct) = SHA3-256(h || sigma || ct || 3) */
+   dom[0]% = 3;
+   sha3_256_init(x,); keccak_absorb(x, (@n8)h, 32,); keccak_absorb(x, (@n8)sigma, 16,); keccak_absorb(x, ct, HQC128_CT_BYTES,); keccak_absorb(x, (@n8)dom, 1,);
+   keccak_squeeze(x, (@n8)krej, 32,);
+   n64 diff = 0;
+   dum n64 i = 0; i < 4417 { diff = diff | ((n64)c2[i]% ^ (n64)(ct + (@n8)i)%); i += 1; }
+   n64 keep = ((0 - diff) >> 63) - 1;
+   dum n64 i = 0; i < 32 { (ss + (@n8)i)% = (n8)((g[i]% & keep) | (krej[i]% & (keep ^ 0xFF))); i += 1; }
+   memoriam_statue([]n8.{(@n8)seed_pke, 32,}, 0,);
+   memoriam_statue([]n8.{(@n8)ii, 64,}, 0,);
+   memoriam_statue([]n8.{(@n8)g, 64,}, 0,);
+   memoriam_statue([]n8.{(@n8)m, 16,}, 0,);
+   memoriam_statue([]n8.{(@n8)sigma, 16,}, 0,);
+}
+
+/* ------------------------------------------------------------------- DEMO */
+/* Known-answer test: the first 32 cases of the HQC v5.1.0 reference
+ * cross-check file (hqc-kem kat/xcheck-hqc-1.txt, generated by the reference C
+ * code). Case i draws seed 32 || m 16 || salt 16 from
+ * SHAKE256("HQC-XCHECK" || 1 || le32(i)) and checks SHAKE256-32(pk),
+ * SHAKE256-32(ct), the shared secret, and the implicit-rejection secret after
+ * ct[(97i + 13) mod 4433] ^= 1. */
+
+#sī (DEMO)
+   #invocā "print.lbc"
+   #invocā "strings.lbc"
+   #sī (TARGET_CPU_AMD64)
+     #sī (TARGET_OS_LINUX_NOLIBC)
+       #invocā "unix_platform.lbc" optiōnibus { TARGET_OS_LINUX_NOLIBC; } nexibus { program_start = hqc_demo_start; }
+     #nisī
+       #invocā "unix_platform.lbc" nexibus { program_start = hqc_demo_start; }
+     #fīnis
+   #nisī
+     #invocā "../fulcra/serenum_platform.lbc" nexibus { program_start = hqc_demo_start; }
+     #vulgā prīncipium_jussuum;
+   #fīnis
+
+   variābilis n64 hqc_demo_failures;
+   prōcēdūra hqc_hex_eq(@n8 bytes; []n8 hex; -> n1;) {
+      n1 ok = hex.m == 64;
+      dum n64 i = 0; ok && i < 32 {
+         n64 b = (n64)((bytes + (@n8)i)%);
+         n64 hi = b >> 4; n64 lo = b & 15;
+         n64 eh = 48 + hi; sī hi >= 10 { eh = 87 + hi; }
+         n64 el = 48 + lo; sī lo >= 10 { el = 87 + lo; }
+         sī (n64)hex[2 * i]% != eh || (n64)hex[2 * i + 1]% != el { ok = 0; }
+         i += 1;
+      }
+      #refer ok;
+   }
+   prōcēdūra hqc_kat_one(n64 idx; []n8 pk_h; []n8 ct_h; []n8 ss_h; []n8 rej_h;) {
+      @[64]n8 rnd = campō_adlocā<[64]n8,>(1,).i;
+      @[15]n8 in = campō_adlocā<[15]n8,>(1,).i;
+      []n8 tag = u"HQC-XCHECK";
+      dum n64 i = 0; i < 10 { in[i]% = tag[i]%; i += 1; }
+      in[10]% = 1;
+      in[11]% = (n8)idx; in[12]% = (n8)(idx >> 8); in[13]% = (n8)(idx >> 16); in[14]% = (n8)(idx >> 24);
+      shake256((@n8)in, 15, (@n8)rnd, 64,);
+      @[2241]n8 pk = campō_adlocā<[2241]n8,>(1,).i;
+      @[4433]n8 ct = campō_adlocā<[4433]n8,>(1,).i;
+      @[32]n8 ss = campō_adlocā<[32]n8,>(1,).i;
+      @[32]n8 ss2 = campō_adlocā<[32]n8,>(1,).i;
+      @[32]n8 h = campō_adlocā<[32]n8,>(1,).i;
+      n1 ok = 1;
+      hqc128_keygen((@n8)rnd, (@n8)pk,);
+      shake256((@n8)pk, 2241, (@n8)h, 32,);
+      sī hqc_hex_eq((@n8)h, pk_h,) == 0 { ok = 0; print("  pk mismatch\n",); }
+      hqc128_encaps((@n8)pk, (@n8)rnd + (@n8)32, (@n8)rnd + (@n8)48, (@n8)ct, (@n8)ss,);
+      shake256((@n8)ct, 4433, (@n8)h, 32,);
+      sī hqc_hex_eq((@n8)h, ct_h,) == 0 { ok = 0; print("  ct mismatch\n",); }
+      sī hqc_hex_eq((@n8)ss, ss_h,) == 0 { ok = 0; print("  ss mismatch\n",); }
+      hqc128_decaps((@n8)rnd, (@n8)pk, (@n8)ct, (@n8)ss2,);
+      sī hqc_hex_eq((@n8)ss2, ss_h,) == 0 { ok = 0; print("  decaps mismatch\n",); }
+      n64 at = (97 * idx + 13) ? 4433;
+      ct[at]% = ct[at]% ^ 1;
+      hqc128_decaps((@n8)rnd, (@n8)pk, (@n8)ct, (@n8)ss2,);
+      sī hqc_hex_eq((@n8)ss2, rej_h,) == 0 { ok = 0; print("  implicit rejection mismatch\n",); }
+      sī ok == 0 { hqc_demo_failures% += 1; print("FAIL hqc-128 xcheck {}\n", idx,); }
+   }
+
+   prōcēdūra hqc_demo_start() {
+      hqc_demo_failures% = 0;
+      hqc_kat_one(0, u"1796e32b9c82001c9a41d62a88bc4121e538f3b4430c037ae47b02aba1a4a9b7", u"13d612008e6e8a7230942b5881946ff8ea3161376bce94af240f4d7fcfc93d79", u"66dd6dd2ad3e233ba875dac81d586abe0202621af796ed25522afffddc94ae88", u"b0e80a71687913f6b00659275c428a248326b690582741c8a73bb1af02f4e7ea",);
+      hqc_kat_one(1, u"54bfd564a45b0f0d0852c1a53732c33e49d5a8a82b6ca94ba9c4802f8d2e5f5f", u"5431aeac2eed5ada4dacfe969f3207009897ac9ab78628e7264fa7b43edda04a", u"887e818204d22e4422d47afaebe20fb1a8c7e1138aafe0b551b6e446c5b42e1f", u"41206859cf2fb304d47733251545039a91054c0b705930b72fe285e4324018ac",);
+      hqc_kat_one(2, u"5225ebcdc59c2c59592810ceeccbe1330d7aa60606c0a5c3615301710dad8df0", u"8fb43b0d8177e28db8b51e2406f3fc7190ceb96f796c7dd72967691e6e8910d3", u"cc74b4f850eab47d4c8a8b0124f37e7af5a919b059822fadfa506bf80bfefbee", u"35bae75d2f4f17af3dc5202690a62a1990960dc75a27c4d31e43f775a391a9b2",);
+      hqc_kat_one(3, u"7bd04bbf99a01f93d43d85909965fce0ff0aa4c05d285501a65dc49555555bfc", u"c7fa9325cbb81d29b06fe75b7dc481354816bf5fd4da8ed9af75e8a51cb4b71e", u"59ec7bbee5c6016fa7d02c066e434c8f7be3492302a1ee4a6cc1b43e409a2c75", u"4f0f5a385d9187616223e43ae3b814aa8ddbd2f8015dbaa9993e0ad7df99d86d",);
+      hqc_kat_one(4, u"b15213348bf46406f4840db0114f2ac3f780dc16193ea607326ef92ea06ac287", u"ad2135e7e0074f9911a6206746bed97987d70c1a5a9d061a7978bce14997e98e", u"67e4003aec8ac0453104e9eb8d07cd14da1dacf80e610746df84a0e774e9983e", u"a42b022ebadc8f94bb4775e7e8f8d77315bc7a47c35ef4f5df3601439108ef75",);
+      hqc_kat_one(5, u"2fec4303de6dbad93701ea147b161bbf0f5e1fa40dcb1d4b56d23603828073f8", u"5b6b7ee956d65c48fcd4481f74890c5b564c283d2f553195906503128c97bb34", u"a6e2deb69cba294e0eddbb3b68d8a6f854e3046fd69afffd363ac33d11a0ac8c", u"309768477df6944ffdd61b8c184ad9c6c04a69c3292b2bd00af3ef0263b53cb5",);
+      hqc_kat_one(6, u"84031b9dc60b531362fc165739d8d2b48eb2493aaeaf648c12f17c25580407e0", u"4261b6114ec91d5d98c21e89834217f0404f6bd6b54a24f598ec12d2869b9642", u"876f2cf2c82061ededfa28f62b817fc1fa03e1cbd5c8d774cc631e2456d30fb6", u"470b33b93b91c55ab4ae93e67de9041743836100a5b3d2dc02673484c88c9601",);
+      hqc_kat_one(7, u"29cf0c36d25b4ab831b418990cde4f86097d94f4c287257fe52e0e4aa81f6592", u"0417b8c53b37edc5277e0972a2961d55ddcbbb3b9d3316a1a7fff8de7a4aa898", u"864238517d4941db6b2dbd5834c0ac6c30663367e9814b05f92814ba2b9b9172", u"91ef90ba4523501923a2dfa7c811b7d988d83ca40603408130e599ec56fea7b0",);
+      hqc_kat_one(8, u"8e0d65adcf79c8bb922e29dba02e95febd1c22ce7933609c3cced78634236969", u"236ac4bf3c1e17c9e5ff86836a75a31cacc342876f4326f7af79f6d4afc759af", u"02f1cf3c264d128ea88e5ac4b4d2d359d66222ec377880417b07498d5527aa5a", u"2458531c678944914fc526108e0d7273eef37759d81fb5ab811282df4dff79a1",);
+      hqc_kat_one(9, u"340bd60df3232e88fd74fa3fbc7fcd5ffbdc065783651fd7b83b3d749f56a963", u"ab2b470d6afa8ae617473651692782d22384da736a5918a816b9614aedf34cf0", u"5f83586b5329338729462aecd0884e0c16026584b690d3c016d993ec18061665", u"6af977624664b4de8772c02e17d43fe64839198404bf6a670901489793ee44ff",);
+      hqc_kat_one(10, u"27ce9e682d98fd4ff4d4ecb133a928b961cec0a2579b1b8ed4d5a3e70ddbdac7", u"fc89cfd35767a53a1a087b2e9c303ec810043e6060c609b061ce6aa78be3e79a", u"6706eab78dc8e5096d99ea16837ce5d7a30260eb586130f8fa5fb41027ff2232", u"2aa83996c52cb59c9a2777d03f3434a41adef1ae0faf22b73dcd4e15d12ae59b",);
+      hqc_kat_one(11, u"9a7a104ccd20c72304f0f1746c07c964c0f3eb1eae0e1e47873676c7dfa3627d", u"c658e2e3cbc67778ad62c4d3168ca5ea56bd8b9beb4d3cc9aec89c4780bff812", u"8747edee8df0d9071ef03bd8c9e5e9e1e3f12d798d822087dd9b93ec6080428a", u"8f52d0e3656b7a755cd3d8ae599f2f89e38cf599772206a85992e8604c26e4da",);
+      hqc_kat_one(12, u"1e454199d8ba7b662ba5915951f1363879b93b62ad9ee89517be5f190309251f", u"c268f37b0b16388f798bce97bb708dd6e3db6219f8b5d22fc8e757b4692a7d28", u"532ff5e0c4c60c0822a0c4bf0b6a74b7f116010bae89676f30cc7ed6f31beb0d", u"4b634781aaa47b0ce6b595e285f2d5c749f5d4847bc4476d9eee19614523e973",);
+      hqc_kat_one(13, u"7096c329d0b26a23809217d7c9132d7dca18a22bd5d22c1cb870cd0bc69a907a", u"60019e0039e6a7a6cd424868632cacec29c80f325ddb62a685a1f28490dfb5a2", u"b5d9f147a9ea31b3d234b1ab483a319acdf5ece804644a81af1031f3b1bed9a6", u"a741ddf0fafbfa2faeafe19659a3c92db14b7ca8e30fbb9a80f71e4f8b5d270f",);
+      hqc_kat_one(14, u"f1f102244cb6a3dc8478b846da4fe5d1db2c64660bb5c5dd5e0a6592078741ec", u"6bb5184686868bbfb59a06871a26059d9519c4bd2e9200fd7538885d46f9fe79", u"da31b0367071c061f643c82fc32ec72542dd2630f413670951398923f73c0741", u"97c8d3fe05f52ae8bcf4cb487b4f3c98dcb8b80383e0f5e4bc13bdc9c16257c5",);
+      hqc_kat_one(15, u"b4b4fd65d0eb790ccb8b901094ccc50bd442fc8c382759391be7e88fe3de2376", u"5a14aaa62f728283cc0aa666f3a72ecc6ae608c12d05f4bcd51c85f06d744d2e", u"9b7a3fbb6772898eaa408b9f0fcb0900b4dc0283b7299cd33d5e42c31f30b530", u"868f200fdb365aaf8ed09365f3ca41e14b59b7d31086f28def35d1e4310faa77",);
+      hqc_kat_one(16, u"a2ae27fd05c9714fc35c4008930743c8f25275aebf518963e027ee7862eebf1b", u"74c89a464a0bf848a566d00c8f3a930ca5ebf849050eb4ed79ab99667f587ac7", u"02debf00a7bb0f989cc59e69156e952e16bb9a46453214f0987b855f6af03d98", u"2cfe5fadfd59d084a355d4c183a806af324fc5d3bddfbbf9aab70355b856a0a1",);
+      hqc_kat_one(17, u"c90b83ac2ec15ad73340ff114df10ac42448c69ab99f12a22769d289a64d7d16", u"67eba38fb8abb4dc262bfe785635fd566a3a4275a8abfc4abe387da13ea56175", u"0245ec106de8bf76842b924f4e0ec4dba8de197a13bdef54c7f7bd44a4a752b0", u"79373126d529a8126662bc847041231f5526662267994314e394701e65ead774",);
+      hqc_kat_one(18, u"8af3ffa909ca8acc8ffcaa4e8770a5709bcbad0e57cc1827f2d4d92e1d54a0ff", u"6bc6e07b277670a745335b725f92331e239947298f85bc3a7007281640c78891", u"34b4952a61c5c86da80f3111e2ff11b964b20b4296e47cff00d5f39d36d9fa96", u"9c247b8bcde38fa5ea1dadf8fa7a0ddc77c2cfb09a53ce317e1f25fb11ac09a1",);
+      hqc_kat_one(19, u"1cd0b9e87cdf71937e7f357151c58870c1d4aef2cb340aeba88355f20eb68811", u"0d6dc53d9959d2687397fc2489ad1170ceb519c4ba9df6917b410ccae9945714", u"526b6c6e9cafaba99fcce09a87526efe2b2e55e4060b619d55a116d8a6d46b2c", u"95ac3695cf04a0db88aaa235b41b90e595516bb80376816917ed76f9cc78ad21",);
+      hqc_kat_one(20, u"2af0157da150ce7b69f7feef8ae427a081aaa89cdb31879652a1b2ef13ace249", u"30f1c886df399f8c8d1d981b4e8f8f014d01ad631a8f7bf4117634187df69252", u"30f1af6fe0cdbc70b5caae5eea967bcfc2cb622fa90c47b6929a9950e5f2dfb4", u"eed3f8c00b193becaec7f62d45852c45028ab9c26019498f5c7196caaf6f7db6",);
+      hqc_kat_one(21, u"de0e3dad1bc26cd5d8f0a254c0c931750bb79b46208e9da5dbf2844daab21ef2", u"7d9d8670daeda8dd1518f2163d22f3d71958e3d01960a391cee7a1b3466aca89", u"7d1267d48c693fad067edbb1ac50e142d192c8dd90a67d79b62df5045c16da43", u"942b73ea75c968305af6484b1284993536aa61fb7487c93d09bb352b3d64b51b",);
+      hqc_kat_one(22, u"4c8341157f8c91d2bd0c7b3c1b9f6a6d452def2e827207e0f7f96e32f0284a9f", u"37044381c2de7a8e912a00be0a644ce43a44ca7fe828ffa6398f48fd4e2a7a10", u"87a14aa25599fe73c528d482a0be1649fbc640c274dee8ea554a268b07945abf", u"646bfdeaecef7f6a5a8da3169e4d557c9d1d4e4a5c0947058750ac71665502e3",);
+      hqc_kat_one(23, u"c0b9b5e1e39e814d6ebd2493a2fd211d68f753557d4bf0e5942aef717de4fcc0", u"ad4ec201b024851ac92ab0b3d84b3991d093fa9f533a77696a9db2aa8e37b414", u"908bd5c4b426c0e482743b0042309c5304e34d6f68d2eee746c6e96b0656faa4", u"127eda09ce00650c29a1a6095a739a3f11440d82661aa87f0a7df503ae1e70eb",);
+      hqc_kat_one(24, u"4f0cdb60e74c06057bb8c035272f5994ff6e5c5b7c059ded179ce56027b6d4b3", u"6d1d38675b32c7cbaa593f2477ae65136696c04e2b43144dbb62272ec4665b5f", u"603189fe09d55602ae1090f9a4ad6636ffaf8de96d8ce56d3d95fcdea243bc62", u"ae5d6770915699da313fed802e53d9e49218924f4be10c45538f75a4a41035c5",);
+      hqc_kat_one(25, u"621b11269077977f7482f471d935ff09fc9659d3494f908f77efad450ab65a17", u"31fb713aea1b5f8ffe45605dbedba47eebd9fe7a6c2c3d89bc0a2d1b392b7837", u"bcc925b5e005b23b136fffda860afae0b785fb4de8143523f2b543fe8819d712", u"acc67621d47c129abc061074e239c29f3f7b424d88d17688e4595a25579389e6",);
+      hqc_kat_one(26, u"93b3e873f06b488e6f8b19d04e396dcf3aa44f64bfcde332077984aebe1ca138", u"0456f17a3bd9bb8e5fbc1ba3482d9d180433df8b5b9770a459458944e1464ed8", u"b95734bf7434368032bbe058d179b05bd554d5e5248429883f50c513a4569c17", u"58c758d726c005f1efb8da970cbd115e8dddc0f7902daaadd8f18d3a122f4e1a",);
+      hqc_kat_one(27, u"c02a788f38d89fd0191f205997c7cf396ae4bdd9998c351e3ab4079bc8ed13b1", u"b1d15f6c61e28ae3213cf5956868bf5658d26c7a83659f81f54a9c461d240c43", u"9fda01976dbeb9d1e586a892c1b94b552ba6e881bc20c27386e6e572ca45614f", u"2c9fbac1534f3028e54782231e2e0c6f5983bdec9c67ee4c037dba60fcd3ec43",);
+      hqc_kat_one(28, u"9af428c93243170ed04c72de8507e41c72b37ab8da8e6c67fb57a3f433ea3cbc", u"018ba3abe97a7552d4f22bd4fd3a724c3a072255580dee3e1d37b0bad7ca6c84", u"722d38ef63ea4e31ae965c2a42ea911c252418138e07bbb94b1e7516d3955bb9", u"1eb2aeb19c9c921689d45d09374968307b6d64559d9fa5094524ba741eaf8065",);
+      hqc_kat_one(29, u"169f110506a9d85e05a6dd5f2bc9043ad64ecadc2aa5312e1c95e56891390c61", u"c2d3afd04cc3c1e998ddb93f5a4eb23b32fa0b737dfebdca1e96db7573b39f8a", u"14c8dcc354fda68daa3ff26a8bda3d5ea6858adac06ab7b307efc3d6c05d6530", u"16b28e417c909f257f0f34214db208dbd195640455f0f2ce91566ed629f5491b",);
+      hqc_kat_one(30, u"26d411eac89452f3599277968a661b208adba40e175b6f3993b6dc658332757a", u"6305b4be9632ba36676591810a7c68b901a633f08635b882ca1d3166244ce9fe", u"5b5ca4c731f79ca0880af89a4cb0d840cdc7f859f1ba8296dcdb310938bea2b4", u"71d0d331122b2f61ee5f9960c6965399924551b42ec466117a91c2f2a6b09a79",);
+      hqc_kat_one(31, u"9efbbdba688464f31cdbd69f9c03777ff0bd918efcd89553eb26c6bb70d5bd15", u"ed9c581a703baff9d12a83f557bdb25c563075c90ad8eb4edb1f1c9e6c93c384", u"e105b94aea632c3d179078babb81e5eca32eb60c35af7ac97ccf420541f358f5", u"61a830fb07b6cc6e470da63eec16dc0208cdecc3e1a4e06bf3f8a0e1b9dc0ce3",);
+      sī hqc_demo_failures% { print("HQC-128 KAT FAILURES: {}\n", hqc_demo_failures%,); }
+      nisī { print("HQC-128 KAT: 32 reference xcheck cases ALL OK\n",); }
+   }
+#fīnis

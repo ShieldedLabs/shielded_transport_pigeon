@@ -1,0 +1,69 @@
+// api_serenum_example: the public STP API on Serenum. Listens on port 3487 with
+// a fixed identity, moving datagrams through its own NET V2 UDP port, connects to the address given as the first argument (Rust
+// STPAddress text) when there is one, sends "Hello" on every association and
+// prints what arrives. Build (--ai always):
+//   clb "$PWD/" "$PWD/transport_stp/bench/api_serenum_example.lbc" /tmp/api_serenum_example -r --ai --target_serenum_isa2
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_serenum_example_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/serenum_platform.lbc"
+#invocā "../../fulcra/serenum_udp.lbc"
+#invocā "../../fulcra/serenum_udp_frame.lbc"
+#invocā "../transport_stp.lbc"
+// The application's own NET V2 UDP port: the library owns no socket.
+variābilis Stp_Serenum_Udp udp;
+variābilis Stp_Ipv6_Udp_From from;
+variābilis [4]Sleep_Predicate predicates;
+variābilis Net_Sleep sleep;
+#vulgā prōcēdūra api_serenum_example_main()
+{
+   @n8 stp_mem=stp_memory_init(global_address_space_reserve_aligned(1073741824,2097152,),268435456,);
+   adfirmā(stp_mem,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   stp_context_config_default(c,2_000_000,);
+   @STPCtx sctx=stp_context_init(stp_mem,c,);
+   @Stp_Endpoint_Identity id=campō_adlocā<Stp_Endpoint_Identity,>(1,).i;
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(i*7+3); i+=1; }
+   stp_x25519_public(id.secret[0],id.public_key[0],);
+   adfirmā(stp_try_listen(sctx,id,),);
+   n64 status=2; n64 t0=stp_now();
+   dum status==2 && stp_now()-t0<10000000000 { status=stp_serenum_udp_open_general(udp,3487,); }
+   adfirmā(status==0,);
+   cli_print("listening on port 3487\n",);
+   @Stp_Udp_Address peer=campō_adlocā<Stp_Udp_Address,>(1,).i;
+   []n8 datagram=campō_adlocā<n8,>(STP_SERENUM_DATAGRAM_MAX,);
+   [][]n8 args=cli_args();
+   sī args.m>1 {
+      @Stp_Endpoint_Address remote=campō_adlocā<Stp_Endpoint_Address,>(1,).i;
+      adfirmā(stp_parse_endpoint_address(remote,args[1]%,),);
+      adfirmā(stp_try_connect(sctx,id,remote,),);
+   }
+   n64 until=stp_now()+60000000000;
+   dum stp_now()<until {
+      stp_serenum_udp_watch(udp,sleep,predicates[0],);
+      // Received datagrams in.
+      dum n64 n=0; n<64 {
+         s64 r=stp_serenum_udp_recvfrom(udp,from,); sī r==0 || r<0 { #dēsine; }
+         sī r==1 {
+            memoriam_duplicā(peer.ip[0:16],from.source[0:16],); peer.port%=from.source_port%;
+            stp_serenum_pump_ingest(sctx,peer,[]n8.{from.payload.data%,from.payload.len%,},);
+         }
+         n+=1;
+      }
+      stp_serenum_pump_epoch(sctx,stp_now()+1000000,64,);
+      // Outgoing datagrams out. A full TX port drops the datagram (UDP).
+      n64 len=stp_serenum_pump_drain(sctx,peer,datagram,);
+      dum len { stp_serenum_udp_sendto(udp,peer.ip[0],peer.port%,datagram.i,len,0,0,); len=stp_serenum_pump_drain(sctx,peer,datagram,); }
+      @Stp_Endpoint_Event ev=stp_next_event(sctx,);
+      dum ev {
+         #prōlātā { stp_free_event(ev,); ev=stp_next_event(sctx,); }
+         sī ev.kind%==1 {
+            []n8 b=stp_alloc(sctx,5,); memoriam_duplicā(b,"Hello",);
+            stp_send_message(sctx,ev.handshake_hash[0],b[0:5],); stp_free(sctx,b.i,);
+         }
+         aliter sī ev.kind%==2 { cli_print("received: ",); cli_print(ev.data%,); cli_print("\n",); }
+      }
+      stp_serenum_udp_wait(sleep,stp_serenum_pump_next_wakeup(sctx,),0,);
+   }
+   stp_destroy(sctx,); stp_memory_cleanup(stp_mem,); stp_serenum_udp_close(udp,); cli_exit(0,);
+}

@@ -1,0 +1,119 @@
+// Portable OS services for the public facade (../package.8) on Windows, Linux
+// and macOS: monotonic clock, secure entropy and reserved virtual memory.
+// Reservation never commits; back commits zero-filled read/write pages and drop
+// returns a range to its reserved, demand-zero state. Granularity: 4096 bytes.
+#if #config.target_os == .windows {
+   #local const kernel = #library("kernel32.dll", system: true)
+   #local const crypto = #library("bcrypt.dll", system: true)
+   #local func counter(out *sint64) sint32 #extern(kernel, "QueryPerformanceCounter")
+   #local func frequency(out *sint64) sint32 #extern(kernel, "QueryPerformanceFrequency")
+   #local func random(handle rawptr, dst [*]uint8, size uint32, flags uint32) sint32 #extern(crypto, "BCryptGenRandom")
+   #local func va(p rawptr, n usize, kind uint32, protect uint32) rawptr #extern(kernel, "VirtualAlloc")
+   #local func vf(p rawptr, n usize, kind uint32) sint32 #extern(kernel, "VirtualFree")
+   func stp_os_reserve(n uint64) [*]uint8 {
+      return va(null, n.(usize), 0x2000, 1).([*]uint8)
+   }
+   func stp_os_back(p [*]uint8, n uint64) bool {
+      return n == 0 || va(p.(rawptr), n.(usize), 0x1000, 4) != null
+   }
+   func stp_os_drop(p [*]uint8, n uint64) bool {
+      return n == 0 || vf(p.(rawptr), n.(usize), 0x4000) != 0
+   }
+   func stp_os_release(p [*]uint8, n uint64) bool {
+      return vf(p.(rawptr), 0, 0x8000) != 0
+   }
+} else {
+   #if #config.target_os == .linux {
+      #local const (
+         system           = #library("libc.so.6", system: true)
+         monotonic        = 1
+         map_flags sint32 = 0x4022                              // MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+      )
+      #local func random(dst [*]uint8, size uint64, flags uint32) sint64 #extern(system, "getrandom")
+   } else {
+      #if #config.target_os == .macos {
+         #local const (
+            system           = #library("/usr/lib/libSystem.B.dylib", system: true)
+            monotonic        = 6
+            map_flags sint32 = 0x1002                                               // MAP_PRIVATE|MAP_ANON
+         )
+         #local func random(dst [*]uint8, size uint64) void #extern(system, "arc4random_buf")
+      } else {
+         #error("stp8 needs Windows, Linux or macOS")
+      }
+   }
+
+   #local func clock(id sint32, out *[2]sint64) sint32 #extern(system, "clock_gettime")
+   #local func map(p rawptr, n usize, prot sint32, flags sint32, fd sint32, off sint64) rawptr #extern(system, "mmap")
+   #local func unmap(p rawptr, n usize) sint32 #extern(system, "munmap")
+   #local func protect(p rawptr, n usize, prot sint32) sint32 #extern(system, "mprotect")
+   func stp_os_reserve(n uint64) [*]uint8 {
+      var p = map(null, n.(usize), 0, map_flags, -1, 0)
+      if p.(sintptr) == -1 {
+         return null
+      }
+
+      return p.([*]uint8)
+   }
+   func stp_os_back(p [*]uint8, n uint64) bool {
+      return n == 0 || protect(p.(rawptr), n.(usize), 3) == 0
+   }
+   // Atomically replaces the range with fresh zero-fill PROT_NONE pages; MAP_FIXED
+   // stays inside the caller's own reservation.
+   func stp_os_drop(p [*]uint8, n uint64) bool {
+      return n == 0 || map(p.(rawptr), n.(usize), 0, map_flags | 0x10, -1, 0) == p.(rawptr)
+   }
+   func stp_os_release(p [*]uint8, n uint64) bool {
+      return unmap(p.(rawptr), n.(usize)) == 0
+   }
+}
+
+// Monotonic nanoseconds; 0xffff_ffff_ffff_ffff when the OS clock fails.
+func stp_os_now() uint64 {
+   #if #config.target_os == .windows {
+      var ticks sint64
+      var hz sint64
+      if frequency(*hz) == 0 || hz <= 0 || counter(*ticks) == 0 || ticks < 0 {
+         return 0xffff_ffff_ffff_ffff
+      }
+
+      var rate = hz.(uint64)
+      var value = ticks.(uint64)
+      // QPC rates are at most a few GHz: remainder * 1e9 fits in 64 bits.
+      return (value / rate) * 1000000000 + ((value % rate) * 1000000000) / rate
+   } else {
+      var ts [2]sint64
+      if clock(monotonic, *ts) != 0 || ts[0] < 0 || ts[1] < 0 {
+         return 0xffff_ffff_ffff_ffff
+      }
+
+      return ts[0].(uint64) * 1000000000 + ts[1].(uint64)
+   }
+}
+
+// Secure OS entropy; one attempt, and failure clears the requested bytes.
+func stp_os_entropy(dst [*]uint8, size uint64) bool {
+   if dst == null || size > 0xffff_ffff {
+      return false
+   }
+
+   var ok = true
+   #if #config.target_os == .windows {
+      ok = random(null, dst, size.(uint32), 2) == 0
+   } else {
+      #if #config.target_os == .linux {
+         ok = random(dst, size, 1) == size.(sint64)
+      } else {
+         random(dst, size)
+      }
+   }
+
+   if !ok {
+      for var i uint64 = 0; i < size {
+         dst[i] = 0
+         i += 1
+      }
+   }
+
+   return ok
+}

@@ -1,0 +1,50 @@
+// Linux anonymous virtual reservation: no physical backing until page admission.
+#if #config.target_os == .linux {
+   using #import _ "../memory"
+   using #import _ "../platform/linux"
+
+   #local func linux_memory_back(data [*]uint8, bytes uint64) bool {
+      // mprotect(PROT_READ|PROT_WRITE)
+      return stp_linux_call(STP_SYS_MPROTECT, stp_linux_addr(data), bytes, 3, 0, 0, 0) == 0
+   }
+   #local func linux_memory_drop(data [*]uint8, bytes uint64) bool {
+      // One operation on a valid, exclusively reserved anonymous range. DONTNEED
+      // discards contents/RSS and restores demand-zero semantics without punching
+      // holes in the reservation. No second syscall can fail after data was lost.
+      // Freed raw pointers are invalid, not protection-guarded; handles guard reuse.
+      return stp_linux_call(STP_SYS_MADVISE, stp_linux_addr(data), bytes, 4, 0, 0, 0) == 0
+   }
+   #local func reserve(reservation uint64) [*]uint8 {
+      if reservation == 0 || reservation > 0x1000_0000_0000 || (reservation & 4095) != 0 { return null }
+      // PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+      var base = stp_linux_call(STP_SYS_MMAP, 0, reservation, 0, 0x4022, 0xffff_ffff_ffff_ffff, 0)
+      if base < 0 { return null }
+      return base.(uintptr).([*]uint8)
+   }
+   func stp_linux_memory_init(m *Stp_Memory, reservation uint64, limit uint64) bool {
+      var base = reserve(reservation)
+      if base == null { return false }
+      // The same MADV_DONTNEED is the in-place discard: the range stays RW.
+      if stp_memory_init(m, base, reservation, 4096, limit, linux_memory_back, linux_memory_drop) { stp_memory_set_discard(m, linux_memory_drop); return true }
+      stp_linux_call(STP_SYS_MUNMAP, stp_linux_addr(base), reservation, 0, 0, 0, 0)
+      return false
+   }
+   // The floor is eagerly faulted by common initialization, without mlock. It is
+   // managed backing, NOT a hard RSS/latency guarantee: the OS can swap/reclaim it.
+   func stp_linux_memory_init_policy(m *Stp_Memory, reservation uint64, minimum uint64, maximum uint64, grace uint64) bool {
+      var base = reserve(reservation)
+      if base == null { return false }
+      if stp_memory_init_policy(m, base, reservation, 4096, minimum, maximum, grace, linux_memory_back, linux_memory_drop) { stp_memory_set_discard(m, linux_memory_drop); return true }
+      stp_linux_call(STP_SYS_MUNMAP, stp_linux_addr(base), reservation, 0, 0, 0, 0)
+      return false
+   }
+   // Fully backed fixed virtual arena. Capacity must be nonzero and page-aligned.
+   // Full reservation sizes consume arena space immediately, even before admission.
+   func stp_linux_memory_init_fixed(m *Stp_Memory, capacity uint64) bool { return stp_linux_memory_init_policy(m, capacity, capacity, capacity, 0) }
+   func stp_linux_memory_destroy(m *Stp_Memory) bool {
+      if m.base == null || m.allocations != 0 { return false }
+      if stp_linux_call(STP_SYS_MUNMAP, stp_linux_addr(m.base), m.bytes, 0, 0, 0, 0) != 0 { return false }
+      m.released_bytes += m.backed; m.backed = 0; m.cached = 0; m.minimum = 0; m.base = null; m.bytes = 0
+      return true
+   }
+}

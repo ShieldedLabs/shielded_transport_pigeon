@@ -1,0 +1,57 @@
+// ack_feedback_test: at TU 175 a receiver ACKs every 50 packets or 10 ms, so below
+// about 5000 packets/s its ACKs are timer-driven, one feedback page per ACK in
+// round-robin. Crossing a 960-packet page while the old page still repeated reported
+// the new page only every other ACK: those packets waited about 20 ms, past the
+// sender's loss timeout (about SRTT + 1 ms with SRTT the 10 ms ACK delay), and were
+// judged lost and then acknowledged; the spurious loss events cut the rate and a 3 MB
+// message at 175 bytes crawled. This drives the receiver with 3 MB of 175-byte packets
+// at 1600 packets/s, ACKs whenever one is due, and checks that every packet is in the
+// first ACK due after its arrival (Rust tests/min_tu.rs
+// min_tu_receipts_wait_at_most_one_ack_delay, Eight tests/min_tu_175_ack.8).
+//
+// Build and run (from the repo root; every compile passes --ai):
+//   clb "$PWD/" "$PWD/transport_stp/bench/ack_feedback_test.lbc" /tmp/ack_feedback_test -r --ai --target_linux_nolibc
+//   /tmp/ack_feedback_test        prints "ok ack_feedback_test ...", exit 0
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = ack_feedback_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../ack.lbc"
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { print("FAIL ack_feedback_test {}\n",why,); cli_exit(1,); } }
+prōcēdūra ack_feedback_test_main()
+{
+   @Stp_Ack_Receiver r=campō_adlocā<Stp_Ack_Receiver,>(1,).i;
+   stp_ack_receiver_init(r,);
+   @Stp_Bitmap_Ack a=campō_adlocā<Stp_Bitmap_Ack,>(1,).i;
+   n64 packets=3000000/116+1000; n64 gap=625000;
+   []n64 arrived=campō_adlocā<n64,>(packets,);
+   []n8 reported=campō_adlocā<n8,>(packets,);
+   dum n64 i=0; i<packets { reported[i]%=0; i+=1; }
+   @n64 timer=campō_adlocā<n64,>(1,).i; timer%=0xffff_ffff_ffff_ffff;
+   n64 now=0; n64 next=0; n64 low=0; n64 acks=0; n64 worst=0;
+   dum low<packets {
+      n64 arrival=1000000000+next*gap;
+      sī next<packets && arrival<=timer% {
+         now=arrival; arrived[next]%=now;
+         check(stp_ack_receive(r,next,now,0,timer,100,175,),"receive",);
+         next+=1;
+      } aliter sī 1 {
+         check(timer%!=0xffff_ffff_ffff_ffff,"no ACK due with receipts unreported",);
+         now=timer%+1;
+         stp_ack_snapshot(r,now,a,);
+         dum n64 seq=low; seq<next {
+            sī reported[seq]%==0 && (seq==a.sample_seq% || stp_ack_contains(a,seq,)) {
+               reported[seq]%=1;
+               n64 wait=now-arrived[seq]%;
+               sī wait>worst { worst=wait; }
+            }
+            seq+=1;
+         }
+         dum low<next && reported[low]%!=0 { low+=1; }
+         stp_ack_sent(r,now,);
+         timer%=stp_ack_feedback_deadline(r,now,);
+         acks+=1; check(acks<100000,"ACK count",);
+      }
+   }
+   print("{} packets at 175 B, {} ACKs, worst receipt wait {} us\n",packets,acks,worst/1000,);
+   check(worst<=10000000+gap+2,"a receipt waited past one ACK delay",);
+   print("ok ack_feedback_test\n",);
+}

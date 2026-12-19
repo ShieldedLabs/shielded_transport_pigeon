@@ -1,0 +1,208 @@
+// Connection-wide fair scheduling, target risk, FEC outcomes and duplicate copy.
+#invocā "policy.lbc"
+#invocā "../wirehair/cache.lbc"
+#invocā "queue.lbc"
+#invocā "../statistics.lbc"
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#invocā "framing.lbc"
+#invocā "repair.lbc"
+#invocā "planner.lbc"
+#invocā "fair.lbc"
+#invocā "../wire.lbc"
+#invocā "../fec/adaptive.lbc"
+#invocā "../fec/target.lbc"
+#vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
+#vulgā Stp_Send_Fair;
+// Deliberately opaque policy array here: import policy.lbc to access its fields.
+#vulgā plexus Stp_Send_Multi { @n8 policies; @Stp_Send_Queue queues; n64 count; Stp_Send_Fair fair; n64 codec_owner; n64 codec_pending;
+   // A repair waiting for its encoder (codec_pending): how often, and for how long
+   // (ns, on the policies' encode_clock). What early encode and prefetch remove.
+   n64 encode_stalls; n64 encode_stall_ns; n64 stall_begin;
+   // The subset whose encoder was still being built (solver phases 1-3) when the repair asked.
+   n64 build_stalls; n64 build_stall_ns; n64 stall_build; }
+// Initialize each policy first. All queues share ids and FEC; each owns its
+// independent tags. Workspace/symbol/copy buffers may SHARE under serialization.
+// Policy0 cfg/risk/exposure is authoritative; synchronized per frame.
+#vulgā prōcēdūra stp_send_multi_init(@Stp_Send_Multi m; @n8 policies; @Stp_Send_Queue queues; n64 count; -> n1;)
+{
+   sī count == 0 || count > 64 { #refer 0; }
+   @Stp_Send_Policy first = (@Stp_Send_Policy)policies;
+   dum n64 i = 0; i < count {
+      @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)policies, i,);
+      @Stp_Send_Queue q = stp_send_at<Stp_Send_Queue,>(queues, i,);
+      sī p.q% != q || q.ids% != first.q%.ids% || p.fec% != first.fec% { #refer 0; }
+      q.retained_limit% = 67108864 / count; q.retained_slots% = 4096 / count; i += 1;
+   }
+   // Reset metadata on connection/multi reinit; identical workspaces share ONE
+   // cache and solve floor. Separate workspaces need no duplicate byte pool.
+   dum n64 i = 0; i < count {
+      @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)policies, i,);
+      stp_wh_cache_init(p.local_cache, p.workspace%, p.workspace_bytes%,); p.cache% = p.local_cache; p.have_codec% = 0;
+      dum n64 j = 0; j < i {
+         @Stp_Send_Policy other = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)policies, j,);
+         sī p.workspace% == other.workspace% && p.workspace_bytes% == other.workspace_bytes% { p.cache% = other.cache%; #dēsine; } j += 1;
+      } i += 1;
+   }
+   // Policies on one non-pooled workspace form a share_next ring: their encodes
+   // (prewarms included) are serialized instead of prewarms being disabled.
+   dum n64 i = 0; i < count {
+      @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)policies, i,); p.share_next% = 0;
+      sī p.codec_pool% == 0 && p.workspace% != 0 {
+         dum n64 d = 1; d < count {
+            n64 j = i + d; sī j >= count { j -= count; }
+            @Stp_Send_Policy other = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)policies, j,);
+            sī other.codec_pool% == 0 && other.workspace% == p.workspace% { p.share_next% = (@n8)other; #dēsine; } d += 1;
+         }
+      } i += 1;
+   }
+   m.policies% = policies; m.queues% = queues; m.count% = count; m.codec_owner% = count; m.codec_pending%=0; m.encode_stalls%=0; m.encode_stall_ns%=0; m.stall_begin%=0; m.build_stalls%=0; m.build_stall_ns%=0; m.stall_build%=0; stp_send_fair_init(m.fair,); #refer 1;
+}
+prōcēdūra stall_mark(@Stp_Send_Multi m; @Stp_Send_Policy p; n1 begin;)
+{
+   n64 now=0; sī p.encode_clock%!=0 { now=p.encode_clock%(); }
+   sī begin {
+      m.encode_stalls%+=1; m.stall_begin%=now; m.stall_build%=(p.encode_phase%>=1 && p.encode_phase%<=3) || p.codec_waiting%;
+      sī m.stall_build% { m.build_stalls%+=1; }
+   } aliter sī now>m.stall_begin% && m.stall_begin%!=0 { m.encode_stall_ns%+=now-m.stall_begin%; sī m.stall_build% { m.build_stall_ns%+=now-m.stall_begin%; } }
+}
+// Cancellation is CPU maintenance, independent of DATA/output admission.
+#vulgā prōcēdūra stp_send_multi_encode_cleanup(@Stp_Send_Multi m;)
+{
+   sī m.codec_pending%==0 { #refer; }
+   @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,m.codec_pending%-1,);
+   sī stp_send_policy_encode_pending(p,) && stp_send_policy_encode_live(p,)==0 { stp_send_policy_encode_cancel(p,); }
+   sī stp_send_policy_encode_pending(p,)==0 { stall_mark(m,p,0,); m.codec_pending%=0; }
+}
+// v7 V7-2: with no repair encode pending, the pump drives a prewarm (an encoder started
+// when its unit began sending). Returns 1 + policy index, or 0.
+prōcēdūra stp_send_multi_prewarm(@Stp_Send_Multi m; -> n64;)
+{
+   dum n64 i = 0; i < m.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,);
+      sī p.encode_prewarm% {
+         sī stp_send_policy_encode_live(p,)==0 { stp_send_policy_encode_cancel(p,); }
+         aliter sī stp_send_policy_encode_runnable(p,) { #refer i+1; }
+      }
+      i += 1;
+   } #refer 0;
+}
+#vulgā prōcēdūra stp_send_multi_encode_runnable(@Stp_Send_Multi m; -> n1;)
+{
+   sī m.codec_pending%==0 { #refer stp_send_multi_prewarm(m,)!=0; }
+   #refer stp_send_policy_encode_runnable(stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,m.codec_pending%-1,),);
+}
+// Rust prepare_connected_send_tick: this tx's encode deadline, shared by the encode
+// service and by encoders started while its packets are built.
+#vulgā prōcēdūra stp_send_multi_encode_budget(@Stp_Send_Multi m; @prōc(-> n64;) clock; n64 deadline;)
+{
+   dum n64 i = 0; i < m.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,); p.encode_clock%=clock; p.encode_deadline%=deadline; i += 1;
+   }
+}
+#vulgā prōcēdūra stp_send_multi_encode_drive(@Stp_Send_Multi m; -> n1;)
+{
+   stp_send_multi_encode_cleanup(m,);
+   sī m.codec_pending%==0 {
+      n64 w=stp_send_multi_prewarm(m,); sī w==0 { #refer 0; }
+      #refer stp_send_policy_encode_drive(stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,w-1,),);
+   }
+   n1 more=stp_send_policy_encode_drive(stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,m.codec_pending%-1,),);
+   stp_send_multi_encode_cleanup(m,); #refer more && m.codec_pending%!=0;
+}
+#vulgā prōcēdūra stp_send_multi_packet(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; @n64 written; -> n64;)
+{
+   written% = 0; sī m.count% == 0 || m.count% > 64 || payload < STP_MIN_DATA_BYTES || payload > 65535 { #refer 2; }
+   @Stp_Send_Policy first = (@Stp_Send_Policy)m.policies%;
+   sī first.duplicate_pending% {
+      sī seq != first.duplicate_seq% + 1 || payload < first.duplicate_len% { #refer 2; }
+      stp_copy(out, first.duplicate%, first.duplicate_len%,); out% = (out% & 15) | 0x20;
+      memoriam_statue([]n8.{.i=out + (@n8)first.duplicate_len%;.m=payload - first.duplicate_len%;},255,);
+      written% = payload; first.last_class% = first.duplicate_class%; first.duplicate_pending% = 0; #refer 1;
+   }
+   stp_send_fair_begin(m.fair, m.queues%, m.count%,);
+   n64 duplicate = stp_target_duplicate_now(first.risk, first.cfg, first.q%.now%,); n64 used = 0;
+   dum used + 3 <= payload {
+      n64 pick=m.codec_pending%; sī pick==0 { pick = stp_send_fair_pick(m.fair, m.queues%, m.count%, payload, payload - used,); } sī pick == 0 { #dēsine; } n64 i = pick - 1;
+      @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
+      sī i != 0 { p.risk% = first.risk%; p.cfg% = first.cfg%; p.exposure% = first.exposure%; }
+      // Only a shared connection workspace (no codec pool) lets another queue's
+      // encode overwrite this queue's codec tables. A pooled codec lives in its
+      // own leased slot and codec_grant clears have_codec whenever the slot
+      // changed owner, so clearing it here only forced a full re-encode of the
+      // unit each time two queues took turns.
+      sī m.codec_owner% != i && p.codec_pool% == 0 { p.have_codec% = 0; }
+      p.seq% = seq; p.q%.no_chop% = duplicate;
+      n64 status = stp_send_policy_fragment(p, out + (@n8)used, payload, payload - used, m.fair.scratch_written,);
+      // Cached/systematic/control-only visits never transfer transient ownership.
+      sī p.codec_touched% {
+         m.codec_owner% = i;
+         // Exact sharing uses the same floor. Distinct but overlapping workspace
+         // views cannot retain rows across this writer (including failed writes).
+         dum n64 j = 0; j < m.count% {
+            @Stp_Send_Policy other = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, j,);
+            n64 a = (n64)p.workspace%; n64 b = (n64)other.cache%.workspace%;
+            n64 overlap = 0;
+            sī p.workspace_bytes% != 0 && other.cache%.bytes% != 0 {
+               sī a <= b { overlap = b - a < p.workspace_bytes%; } nisī { overlap = a - b < other.cache%.bytes%; }
+            }
+            sī other.cache% != p.cache% && overlap { stp_wh_cache_flush(other.cache%,); } j += 1;
+         }
+      }
+      sī i != 0 { first.risk% = p.risk%; }
+      sī status==4 { sī m.codec_pending%==0 { stall_mark(m,p,1,); } m.codec_pending%=i+1; sī used==0 { #refer 4; } #dēsine; }
+      sī m.codec_pending% { stall_mark(m,p,0,); } m.codec_pending%=0;
+      sī status > 1 { #refer status; }
+      sī status == 0 { stp_send_fair_block(m.fair, i,); }
+      nisī {
+         first.last_class% = p.last_class%; stp_send_fair_record(m.fair, m.queues%, m.count%, i, m.fair.scratch_written%,); used += m.fair.scratch_written%;
+      }
+   }
+   sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,); written% = payload;
+   first.scratch_written% = 0; n64 wholes = 0; n64 fec = 0;
+   dum stp_frame_next(out, payload, first.scratch_written, first.scan,) == 1 {
+      sī first.scan.kind% == 1 { wholes += 1; } sī first.scan.kind% >= 4 && first.scan.kind% <= 6 { fec = 1; }
+   }
+   sī duplicate && wholes != 0 && seq >= 0x7fff_ffff_ffff_fffe { first.dup_fallbacks% += 1; }
+   sī duplicate && wholes != 0 && seq < 0x7fff_ffff_ffff_fffe && payload <= first.duplicate_capacity% {
+      out% |= 0x10; stp_copy(first.duplicate%, out, payload,);
+      first.duplicate_seq% = seq; first.duplicate_len% = payload; first.duplicate_class% = first.last_class%; first.duplicate_pending% = 1;
+      sī fec { dum n64 i = 0; i < m.count% { @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,); stp_send_tag_duplicate(p.tags%, p.tag_slots%, seq,); stp_send_tag_duplicate(p.commit_tag,1,seq,); i += 1; } }
+   } #refer 1;
+}
+prōcēdūra stp_send_multi_queued_commit(@Stp_Send_Multi m; n64 seq;)
+{
+   @Stp_Send_Policy first = (@Stp_Send_Policy)m.policies%; sī first.duplicate_pending% { #refer; }
+   dum n64 i = 1; i < m.count% { stp_send_queued_commit(stp_send_at<Stp_Send_Queue,>(m.queues%, i,), seq,); i += 1; }
+}
+#vulgā prōcēdūra stp_send_multi_committed(@Stp_Send_Multi m; n64 seq; n64 now;)
+{
+   stp_send_policy_committed((@Stp_Send_Policy)m.policies%, seq, now,);
+   dum n64 i = 1; i < m.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,);
+      stp_send_policy_owner_committed(p,seq,now,); stp_send_stats_committed(p.q%,seq,); i+=1;
+   }
+   stp_send_multi_queued_commit(m, seq,);
+}
+#vulgā prōcēdūra stp_send_multi_control_committed(@Stp_Send_Multi m; n64 seq; n64 now;)
+{
+   stp_send_policy_control_committed((@Stp_Send_Policy)m.policies%, seq, now,);
+   dum n64 i = 1; i < m.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,);
+      stp_send_policy_owner_committed(p,seq,now,); stp_send_stats_abandon(p.q%,seq,); i+=1;
+   }
+   stp_send_multi_queued_commit(m, seq,);
+}
+#vulgā prōcēdūra stp_send_multi_event_accepted(@Stp_Send_Multi m; n64 kind;)
+{ dum n64 i = 0; i < m.count% { stp_send_event_accepted(stp_send_at<Stp_Send_Queue,>(m.queues%, i,), kind,); i += 1; } }
+#vulgā prōcēdūra stp_send_multi_received(@Stp_Send_Multi m; n64 latest; n64 seq; n64 now;)
+{
+   dum n64 i=0; i<m.count% { @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%,i,); stp_send_policy_received(p,latest,seq,now,); i+=1; }
+}
+#vulgā prōcēdūra stp_send_multi_finalized(@Stp_Send_Multi m; n64 latest; n64 seq; n1 lost; n64 now;)
+{
+   dum n64 i = 0; i < m.count% {
+      @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
+      p.q%.now%=now; stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, seq, lost,); i += 1;
+   }
+   stp_send_policy_outcome((@Stp_Send_Policy)m.policies%, seq, lost, now,);
+}

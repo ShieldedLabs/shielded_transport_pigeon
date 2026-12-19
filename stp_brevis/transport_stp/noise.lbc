@@ -1,0 +1,161 @@
+// Noise_IK_25519_ChaChaPoly_BLAKE2b, fixed STP profile-6 handshake.
+// Caller supplies fresh ephemeral secret from an OS CSPRNG. Never reuse a handshake context.
+#invocā "wire.lbc"
+#vulgā Stp_Applications; #vulgā Stp_Rate_Limits;
+#invocā "../fulcra/blake2b.lbc"
+#invocā "../fulcra/x25519.lbc"
+#invocā "../fulcra/chacha20_poly1305.lbc"
+#vulgā plexus Stp_Noise {
+   [64]n8 h; [64]n8 ck; [32]n8 key; n64 nonce;
+   [32]n8 secret; [32]n8 public_key; [32]n8 ephemeral; [32]n8 remote; [32]n8 remote_ephemeral;
+   n64 stage; Stp_Applications applications; n64 magic2;
+}
+#vulgā plexus Stp_Noise_Result {
+   [32]n8 outgoing; [32]n8 incoming; [64]n8 handshake_hash; [32]n8 remote; n1 valid; n64 magic2;
+}
+// Ordered stores are observable compiler effects, including in release builds;
+// unlike a dead ordinary memset they cannot be removed after the last use.
+#vulgā prōcēdūra stp_noise_wipe(@n8 p; n64 len;)
+{ dum n64 i=0; i<len { ictus_sb_rl(p+(@n8)i,0); i+=1; } }
+prōcēdūra stp_noise_erase_keys(@Stp_Noise s;)
+{
+   stp_noise_wipe((@n8)s.secret,32,); stp_noise_wipe((@n8)s.ephemeral,32,);
+   stp_noise_wipe((@n8)s.key,32,); stp_noise_wipe((@n8)s.ck,64,); s.nonce%=0;
+}
+#vulgā prōcēdūra stp_noise_abort(@Stp_Noise s;)
+{ stp_noise_erase_keys(s,); s.stage%=0; s.magic2%=0; }
+prōcēdūra stp_noise_mix_hash(@Stp_Noise s; @n8 input; n64 len;)
+{
+   []n8 joined = campō_adlocā<n8,>(1024,);
+   stp_copy(joined.i, (@n8)s.h, 64,); stp_copy(joined.i + (@n8)64, input, len,);
+   stp_blake2b(joined.i, 64 + len, (@n8)s.h,);
+}
+prōcēdūra stp_noise_hkdf(@n8 ck64; @n8 input; n64 len; @n8 out1; @n8 out2;)
+{
+   []n8 temp = campō_adlocā<n8,>(64,); []n8 buf = campō_adlocā<n8,>(65,);
+   stp_hmac_blake2b(ck64, 64, input, len, temp.i,);
+   buf[0]% = 1; stp_hmac_blake2b(temp.i, 64, buf.i, 1, out1,);
+   stp_copy(buf.i, out1, 64,); buf[64]% = 2;
+   stp_hmac_blake2b(temp.i, 64, buf.i, 65, out2,);
+   stp_noise_wipe(temp.i,64,); stp_noise_wipe(buf.i,65,);
+}
+prōcēdūra stp_noise_mix_key(@Stp_Noise s; @n8 dh32;)
+{
+   []n8 first = campō_adlocā<n8,>(64,); []n8 second = campō_adlocā<n8,>(64,);
+   stp_noise_hkdf((@n8)s.ck, dh32, 32, first.i, second.i,);
+   stp_copy((@n8)s.ck, first.i, 64,); stp_copy((@n8)s.key, second.i, 32,); s.nonce% = 0;
+   stp_noise_wipe(first.i,64,); stp_noise_wipe(second.i,64,);
+}
+#vulgā prōcēdūra stp_noise_nonce(n64 n; @n8 out12;)
+{ memoriam_statue([]n8.{.i=out12;.m=4;},0,); stp_store_le(out12 + (@n8)4, 8, n,); }
+#vulgā prōcēdūra stp_noise_rekey(@n8 key32; @n8 out32;)
+{
+   []n8 nonce = campō_adlocā<n8,>(12,); []n8 zero = campō_adlocā<n8,>(32,); []n8 tag = campō_adlocā<n8,>(16,);
+   stp_noise_nonce(0xffff_ffff_ffff_ffff, nonce.i,); memoriam_statue([]n8.{.i=zero.i;.m=32;},0,);
+   chacha20_poly1305_encrypt(key32, nonce.i, 0, 0, zero.i, 32, out32, tag.i,);
+   memoriam_statue([]n8.{.i=zero.i;.m=32;},0,); stp_noise_wipe(tag.i,16,);
+}
+prōcēdūra stp_noise_encrypt_hash(@Stp_Noise s; @n8 input; n64 len; @n8 output;)
+{
+   []n8 nonce = campō_adlocā<n8,>(12,); stp_noise_nonce(s.nonce%, nonce.i,);
+   chacha20_poly1305_encrypt((@n8)s.key, nonce.i, (@n8)s.h, 64, input, len, output, output + (@n8)len,);
+   s.nonce% += 1; stp_noise_mix_hash(s, output, len + 16,);
+}
+prōcēdūra stp_noise_decrypt_hash(@Stp_Noise s; @n8 input; n64 len; @n8 output; -> n1;)
+{
+   []n8 nonce = campō_adlocā<n8,>(12,); stp_noise_nonce(s.nonce%, nonce.i,);
+   sī chacha20_poly1305_decrypt((@n8)s.key, nonce.i, (@n8)s.h, 64, input, len, output, input + (@n8)len,) == 0 { s.stage% = 0; #refer 0; }
+   s.nonce% += 1; stp_noise_mix_hash(s, input, len + 16,); #refer 1;
+}
+// public32 is X25519(secret32, 9), cached by the caller (the endpoint identity
+// holds it, checked once at stp_context_init) so no handshake recomputes it.
+prōcēdūra stp_noise_init(@Stp_Noise s; @n8 secret32; @n8 public32; @n8 ephemeral32; @n8 responder32;)
+{
+   []n8 name = u"Noise_IK_25519_ChaChaPoly_BLAKE2b";
+   memoriam_statue([]n8.{.i=(@n8)s.h;.m=64;},0,); stp_copy((@n8)s.h, name.i, name.m,); stp_copy((@n8)s.ck, (@n8)s.h, 64,);
+   []n8 prologue = campō_adlocā<n8,>(6,); stp_store_le(prologue.i, 6, STP_MAGIC1_NOISE,);
+   stp_noise_mix_hash(s, prologue.i, 6,); stp_noise_mix_hash(s, responder32, 32,);
+   stp_copy((@n8)s.secret, secret32, 32,); stp_copy((@n8)s.ephemeral, ephemeral32, 32,);
+   stp_copy((@n8)s.public_key, public32, 32,); s.nonce% = 0; s.stage% = 0; s.magic2%=0;
+}
+prōcēdūra stp_noise_dh(@Stp_Noise s; @n8 secret32; @n8 remote32; -> n1;)
+{
+   []n8 dh = campō_adlocā<n8,>(32,); #prōlātā { stp_noise_wipe(dh.i,32,); }
+   sī stp_x25519(secret32, remote32, dh.i,) == 0 { s.stage% = 0; #refer 0; }
+   stp_noise_mix_key(s, dh.i,); #refer 1;
+}
+prōcēdūra stp_noise_split(@Stp_Noise s; n1 initiator; @Stp_Noise_Result r;)
+{
+   []n8 first = campō_adlocā<n8,>(64,); []n8 second = campō_adlocā<n8,>(64,);
+   stp_noise_hkdf((@n8)s.ck, 0, 0, first.i, second.i,);
+   sī initiator { stp_noise_rekey(first.i, (@n8)r.outgoing,); stp_noise_rekey(second.i, (@n8)r.incoming,); }
+   nisī { stp_noise_rekey(second.i, (@n8)r.outgoing,); stp_noise_rekey(first.i, (@n8)r.incoming,); }
+   stp_copy((@n8)r.handshake_hash, (@n8)s.h, 64,); stp_copy((@n8)r.remote, (@n8)s.remote, 32,); r.valid% = 1; r.magic2%=s.magic2%;
+   stp_noise_wipe(first.i,64,); stp_noise_wipe(second.i,64,); s.stage% = 3;
+   stp_noise_erase_keys(s,);
+}
+// Saved out359 is the immutable retransmission flight. State accepts exactly one server flight.
+#vulgā prōcēdūra stp_noise_initiate_applications(@Stp_Noise s; @n8 secret32; @n8 public32; @n8 ephemeral32; @n8 responder32; @n8 out359; @Stp_Applications applications; -> n1;)
+{
+   s.stage%=0; #prōlātā { sī s.stage% != 1 { stp_noise_abort(s,); } }
+   // The IK offer has 32 slots: a longer list fails the connect, never truncated.
+   sī stp_applications_valid(applications,)==0 || applications.count%>STP_OFFER_SLOTS { #refer 0; } stp_applications_copy(s.applications,applications,);
+   stp_noise_init(s, secret32, public32, ephemeral32, responder32,); stp_copy((@n8)s.remote, responder32, 32,);
+   stp_store_le(out359, 6, STP_MAGIC1_NOISE,);
+   stp_x25519_public(ephemeral32, out359 + (@n8)6,); stp_noise_mix_hash(s, out359 + (@n8)6, 32,);
+   sī stp_noise_dh(s, ephemeral32, responder32,) == 0 { #refer 0; }
+   stp_noise_encrypt_hash(s, (@n8)s.public_key, 32, out359 + (@n8)38,);
+   sī stp_noise_dh(s, secret32, responder32,) == 0 { #refer 0; }
+   []n8 offer = campō_adlocā<n8,>(STP_OFFER_BYTES,); stp_build_offer_applications(offer.i,s.applications,);
+   stp_noise_encrypt_hash(s, offer.i, STP_OFFER_BYTES, out359 + (@n8)86,); s.stage% = 1; #refer 1;
+}
+#vulgā prōcēdūra stp_noise_respond_applications(@Stp_Noise s; @n8 secret32; @n8 public32; @n8 ephemeral32; @n8 input; n64 len; @n8 out62; @Stp_Noise_Result r; @Stp_Applications applications; -> n1;)
+{
+   stp_noise_wipe((@n8)r,quot_octētī(Stp_Noise_Result),);
+   s.stage%=0; #prōlātā { stp_noise_erase_keys(s,); }
+   sī stp_applications_valid(applications,)==0 { #refer 0; } stp_applications_copy(s.applications,applications,);
+   sī len != 359 { #refer 0; } sī stp_load_le(input, 6,) != STP_MAGIC1_NOISE { #refer 0; }
+   stp_noise_init(s, secret32, public32, ephemeral32, public32,);
+   stp_copy((@n8)s.remote_ephemeral, input + (@n8)6, 32,); stp_noise_mix_hash(s, (@n8)s.remote_ephemeral, 32,);
+   sī stp_noise_dh(s, secret32, (@n8)s.remote_ephemeral,) == 0 { #refer 0; }
+   sī stp_noise_decrypt_hash(s, input + (@n8)38, 32, (@n8)s.remote,) == 0 { #refer 0; }
+   sī stp_noise_dh(s, secret32, (@n8)s.remote,) == 0 { #refer 0; }
+   []n8 offer = campō_adlocā<n8,>(257,); #prōlātā { stp_noise_wipe(offer.i,257,); }
+   sī stp_noise_decrypt_hash(s, input + (@n8)86, 257, offer.i,) == 0 { #refer 0; }
+   @n64 chosen = campō_adlocā<n64,>(1,).i;
+   sī stp_negotiate_offer_applications(offer.i, 257, s.applications, chosen,) == 0 { s.stage% = 0; #refer 0; }
+   s.magic2%=chosen%;
+   stp_store_le(out62, 6, 0xffff_ffff_0000 | stp_prefix(public32,),);
+   stp_x25519_public(ephemeral32, out62 + (@n8)6,); stp_noise_mix_hash(s, out62 + (@n8)6, 32,);
+   sī stp_noise_dh(s, ephemeral32, (@n8)s.remote_ephemeral,) == 0 { #refer 0; }
+   sī stp_noise_dh(s, ephemeral32, (@n8)s.remote,) == 0 { #refer 0; }
+   []n8 choice = campō_adlocā<n8,>(8,); #prōlātā { stp_noise_wipe(choice.i,8,); } stp_store_le(choice.i, 8, chosen%,);
+   stp_noise_encrypt_hash(s, choice.i, 8, out62 + (@n8)38,); stp_noise_split(s, 0, r,); #refer 1;
+}
+#vulgā prōcēdūra stp_noise_finish(@Stp_Noise s; @n8 input; n64 len; @Stp_Noise_Result r; -> n1;)
+{
+   stp_noise_wipe((@n8)r,quot_octētī(Stp_Noise_Result),); sī s.stage% != 1 || len != 62 { #refer 0; }
+   sī stp_load_le(input, 6,) != (0xffff_ffff_0000 | stp_prefix((@n8)s.remote,)) { #refer 0; }
+   []n8 saved = campō_adlocā<n8,>(160,);
+   stp_copy(saved.i, (@n8)s.h, 64,); stp_copy(saved.i + (@n8)64, (@n8)s.ck, 64,); stp_copy(saved.i + (@n8)128, (@n8)s.key, 32,);
+   n64 saved_nonce = s.nonce%; n1 restore = 1;
+   #prōlātā {
+      sī restore { stp_copy((@n8)s.h, saved.i, 64,); stp_copy((@n8)s.ck, saved.i + (@n8)64, 64,); stp_copy((@n8)s.key, saved.i + (@n8)128, 32,); s.nonce% = saved_nonce; s.stage% = 1; }
+      stp_noise_wipe(saved.i,160,);
+   }
+   stp_copy((@n8)s.remote_ephemeral, input + (@n8)6, 32,); stp_noise_mix_hash(s, (@n8)s.remote_ephemeral, 32,);
+   sī stp_noise_dh(s, (@n8)s.ephemeral, (@n8)s.remote_ephemeral,) == 0 { #refer 0; }
+   sī stp_noise_dh(s, (@n8)s.secret, (@n8)s.remote_ephemeral,) == 0 { #refer 0; }
+   []n8 choice = campō_adlocā<n8,>(8,); #prōlātā { stp_noise_wipe(choice.i,8,); }
+   sī stp_noise_decrypt_hash(s, input + (@n8)38, 8, choice.i,) == 0 { #refer 0; }
+   restore = 0;
+   n64 chosen=stp_load_le(choice.i,8,);
+   sī stp_applications_contains(s.applications,chosen,)==0 { stp_noise_abort(s,); #refer 0; } s.magic2%=chosen;
+   stp_noise_split(s, 1, r,); #refer 1;
+}
+
+// Legacy low-level callers keep Crosslink; explicit lists are snapshotted above.
+#vulgā prōcēdūra stp_noise_initiate(@Stp_Noise s; @n8 secret32; @n8 ephemeral32; @n8 responder32; @n8 out359; -> n1;)
+{ @Stp_Applications a=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(a,); []n8 pub=campō_adlocā<n8,>(32,); stp_x25519_public(secret32,pub.i,); #refer stp_noise_initiate_applications(s,secret32,pub.i,ephemeral32,responder32,out359,a,); }
+#vulgā prōcēdūra stp_noise_respond(@Stp_Noise s; @n8 secret32; @n8 ephemeral32; @n8 input; n64 len; @n8 out62; @Stp_Noise_Result r; -> n1;)
+{ @Stp_Applications a=campō_adlocā<Stp_Applications,>(1,).i; stp_applications_default(a,); []n8 pub=campō_adlocā<n8,>(32,); stp_x25519_public(secret32,pub.i,); #refer stp_noise_respond_applications(s,secret32,pub.i,ephemeral32,input,len,out62,r,a,); }

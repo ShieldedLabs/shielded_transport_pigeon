@@ -1,0 +1,536 @@
+// Endpoint address text, from Brevis cōdex/transport_stp/address_text.lbc:
+//    [IPV6]:PORT:MAGIC:KEY
+// MAGIC is the low 6 bytes of magic1 (little-endian) and KEY the 32-byte public
+// key, both unpadded base64url (A-Z a-z 0-9 - _). An IPv4 peer is the mapped
+// form, printed ::ffff:a.b.c.d. Rust has no Display/FromStr for STPAddress; this
+// bracketed form is the one its Debug impl prints and STPAddress::parse reads
+// (src/stp.rs, 4213239). Everything else is Brevis/Eight's own: parsing also
+// takes a bare IPv4/IPv6 host and the cursus form
+// "cursus:HOST:PORT:MAGIC:KEY/PATH" (the path is ignored).
+using #import _ "endpoint"
+using #import _ "wire"
+
+#local func text_ipv4(text []uint8, ip [*]uint8) bool {
+   if text.count.(uint64) < 7 || text.count.(uint64) > 15 {
+      return false
+   }
+
+   var bytes [4]uint8
+   var part uint64 = 0
+   var at uint64 = 0
+   for part < 4 {
+      var start = at
+      var value uint64 = 0
+      for at < text.count.(uint64) && text[at] != 46 {
+         var c = text[at]
+         if c < 48 || c > 57 || at - start >= 3 {
+            return false
+         }
+
+         value = value * 10 + (c - 48).(uint64)
+         at += 1
+      }
+
+      if at == start || value > 255 || (at - start > 1 && text[start] == 48) {
+         return false
+      }
+
+      bytes[part] = value.(uint8)
+      part += 1
+      if part < 4 {
+         if at >= text.count.(uint64) {
+            return false
+         }
+
+         at += 1
+      }
+   }
+
+   if at != text.count.(uint64) {
+      return false
+   }
+
+   for i := 0; i < 10 {
+      ip[i] = 0
+      i += 1
+   }
+
+   ip[10] = 255
+   ip[11] = 255
+   for i := 0; i < 4 {
+      ip[12 + i] = bytes[i]
+      i += 1
+   }
+
+   return true
+}
+
+#local func text_hex(c uint8) uint64 {
+   if c >= 48 && c <= 57 {
+      return (c - 48).(uint64)
+   }
+
+   if c >= 97 && c <= 102 {
+      return (c - 87).(uint64)
+   }
+
+   if c >= 65 && c <= 70 {
+      return (c - 55).(uint64)
+   }
+
+   return 16
+}
+
+// Numeric IPv6 with :: compression and an optional final dotted quad.
+#local func text_ipv6(text []uint8, ip [*]uint8) bool {
+   if text.count.(uint64) < 2 || text.count.(uint64) > 45 {
+      return false
+   }
+
+   var bytes [16]uint8
+   var at uint64 = 0
+   var words uint64 = 0
+   var compressed uint64 = 9
+   if text[0] == 58 {
+      if text[1] != 58 {
+         return false
+      }
+
+      compressed = 0
+      at = 2
+   }
+
+   for at < text.count.(uint64) {
+      if words >= 8 {
+         return false
+      }
+
+      var start = at
+      var dotted = false
+      for at < text.count.(uint64) && text[at] != 58 {
+         if text[at] == 46 {
+            dotted = true
+         }
+
+         at += 1
+      }
+
+      if dotted {
+         if at != text.count.(uint64) || words > 6 {
+            return false
+         }
+
+         var v4 [16]uint8
+         if !text_ipv4(text[start : at], v4.data) {
+            return false
+         }
+
+         for i := 0; i < 4 {
+            bytes[words * 2 + i.(uint64)] = v4[12 + i]
+            i += 1
+         }
+
+         words += 2
+      } else {
+         if at == start || at - start > 4 {
+            return false
+         }
+
+         var value uint64 = 0
+         for i := start; i < at {
+            var digit = text_hex(text[i])
+            if digit > 15 {
+               return false
+            }
+
+            value = value * 16 + digit
+            i += 1
+         }
+
+         bytes[words * 2] = (value >> 8).(uint8)
+         bytes[words * 2 + 1] = (value & 255).(uint8)
+         words += 1
+      }
+
+      if at < text.count.(uint64) {
+         at += 1
+         if at == text.count.(uint64) {
+            // A trailing "::" ends the text; a lone trailing ':' is invalid.
+            if text[at - 2] != 58 || compressed != words {
+               return false
+            }
+         } else {
+            if text[at] == 58 {
+               if compressed != 9 {
+                  return false
+               }
+
+               compressed = words
+               at += 1
+            }
+         }
+      }
+   }
+
+   if compressed == 9 {
+      if words != 8 {
+         return false
+      }
+   } else {
+      if words >= 8 {
+         return false
+      }
+
+      var gap = 8 - words
+      var i = words
+      for i > compressed {
+         i -= 1
+         bytes[(i + gap) * 2] = bytes[i * 2]
+         bytes[(i + gap) * 2 + 1] = bytes[i * 2 + 1]
+      }
+
+      for j := compressed * 2; j < (compressed + gap) * 2 {
+         bytes[j] = 0
+         j += 1
+      }
+   }
+
+   for i := 0; i < 16 {
+      ip[i] = bytes[i]
+      i += 1
+   }
+
+   return true
+}
+
+#local func text_digit(c uint8) uint64 {
+   if c >= 65 && c <= 90 {
+      return (c - 65).(uint64)
+   }
+
+   if c >= 97 && c <= 122 {
+      return (c - 97).(uint64) + 26
+   }
+
+   if c >= 48 && c <= 57 {
+      return (c - 48).(uint64) + 52
+   }
+
+   if c == 45 {
+      return 62
+   }
+
+   if c == 95 {
+      return 63
+   }
+
+   return 64
+}
+
+// Exactly `bytes` bytes from unpadded base64url; unused tail bits must be zero.
+#local func text_base64_decode(text []uint8, out [*]uint8, bytes uint64) bool {
+   if text.count.(uint64) != (bytes * 8 + 5) / 6 {
+      return false
+   }
+
+   var acc uint64 = 0
+   var bits uint64 = 0
+   var n uint64 = 0
+   for var i uint64 = 0; i < text.count.(uint64) {
+      var d = text_digit(text[i])
+      if d > 63 {
+         return false
+      }
+
+      acc = (acc << 6) | d
+      bits += 6
+      if bits >= 8 {
+         bits -= 8
+         out[n] = ((acc >> bits) & 255).(uint8)
+         n += 1
+      }
+
+      i += 1
+   }
+
+   return (acc & ((1.(uint64) << bits) - 1)) == 0
+}
+
+#local func text_base64_encode(data [*]uint8, bytes uint64, out []uint8, at uint64) uint64 {
+   var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+   var acc uint64 = 0
+   var bits uint64 = 0
+   for var i uint64 = 0; i < bytes {
+      acc = (acc << 8) | data[i].(uint64)
+      bits += 8
+      for bits >= 6 {
+         bits -= 6
+         out[at] = alphabet[(acc >> bits) & 63]
+         at += 1
+      }
+
+      i += 1
+   }
+
+   if bits > 0 {
+      out[at] = alphabet[(acc << (6 - bits)) & 63]
+      at += 1
+   }
+
+   return at
+}
+
+#local func text_decimal(out []uint8, at uint64, value uint64) uint64 {
+   var divisor uint64 = 1
+   for value / divisor >= 10 {
+      divisor *= 10
+   }
+
+   for divisor != 0 {
+      out[at] = (48 + value / divisor).(uint8)
+      value %= divisor
+      divisor /= 10
+      at += 1
+   }
+
+   return at
+}
+
+// Parses address text into out; false (out untouched) on any malformed input.
+func stp_parse_endpoint_address(out *Stp_Endpoint_Address, text []uint8) bool {
+   if out == null || text.count.(uint64) > 256 {
+      return false
+   }
+
+   var begin uint64 = 0
+   var end = text.count.(uint64)
+   if text.count.(uint64) >= 7 &&
+      text[0] == 99 &&
+      text[1] == 117 &&
+      text[2] == 114 &&
+      text[3] == 115 &&
+      text[4] == 117 &&
+      text[5] == 115 &&
+      text[6] == 58 {
+      begin = 7
+      var slash = begin
+      for slash < text.count.(uint64) && text[slash] != 47 {
+         slash += 1
+      }
+
+      end = slash
+   }
+
+   // The last three colons split host, port, magic and key.
+   var (
+      split         = end
+      colons uint64 = 0
+
+      at [3]uint64
+   )
+   for split > begin && colons < 3 {
+      split -= 1
+      if text[split] == 58 {
+         at[colons] = split
+         colons += 1
+      }
+   }
+
+   if colons != 3 || at[2] == begin {
+      return false
+   }
+
+   var host = text[begin : at[2]]
+   if host.count.(uint64) >= 2 && host[0] == 91 {
+      if host[host.count.(uint64) - 1] != 93 {
+         return false
+      }
+
+      host = host[1 : host.count.(uint64) - 1]
+   }
+
+   var ip [16]uint8
+   if !text_ipv6(host, ip.data) && !text_ipv4(host, ip.data) {
+      return false
+   }
+
+   var digits = at[1] - at[2] - 1
+   if digits == 0 || digits > 5 {
+      return false
+   }
+
+   var port uint64 = 0
+   for i := at[2] + 1; i < at[1] {
+      var c = text[i]
+      if c < 48 || c > 57 {
+         return false
+      }
+
+      port = port * 10 + (c - 48).(uint64)
+      i += 1
+   }
+
+   if port == 0 || port > 65535 {
+      return false
+   }
+
+   var magic [6]uint8
+   var key [32]uint8
+   if !text_base64_decode(text[at[1] + 1 : at[0]], magic.data, 6) ||
+      !text_base64_decode(text[at[0] + 1 : end], key.data, 32) {
+      return false
+   }
+
+   var m uint64 = 0
+   for var i uint64 = 0; i < 6 {
+      m |= magic[i].(uint64) << (i * 8)
+      i += 1
+   }
+
+   // Only the supported profiles: Noise IK and pqIK3. There is no plaintext
+   // profile; any other selector is not an address.
+   if m != STP_MAGIC1_NOISE && m != STP_PQ3_MAGIC1 {
+      return false
+   }
+
+   stp_zero[Stp_Endpoint_Address](out)
+   for i := 0; i < 16 {
+      out.ip[i] = ip[i]
+      i += 1
+   }
+
+   out.port = port
+   out.magic = m
+   for i := 0; i < 32 {
+      out.public_key[i] = key[i]
+      i += 1
+   }
+
+   return true
+}
+
+// The bracketed form (as Rust STPAddress Debug prints it). Returns the bytes written; 0 if out is shorter than 128.
+func stp_format_endpoint_address(a *Stp_Endpoint_Address, out []uint8) uint64 {
+   if a == null || out.count.(uint64) < 128 {
+      return 0
+   }
+
+   var at uint64 = 0
+   out[at] = 91
+   at += 1
+   var mapped = a.ip[10] == 255 && a.ip[11] == 255
+   for i := 0; i < 10 {
+      if a.ip[i] != 0 {
+         mapped = false
+      }
+
+      i += 1
+   }
+
+   if mapped {
+      var prefix = "::ffff:"
+      for i := 0; i < 7 {
+         out[at] = prefix[i]
+         at += 1
+         i += 1
+      }
+
+      for var i uint64 = 0; i < 4 {
+         if i != 0 {
+            out[at] = 46
+            at += 1
+         }
+
+         at = text_decimal(out, at, a.ip[12 + i].(uint64))
+         i += 1
+      }
+   } else {
+      var words [8]uint64
+      for var i uint64 = 0; i < 8 {
+         words[i] = (a.ip[i * 2].(uint64) << 8) | a.ip[i * 2 + 1].(uint64)
+         i += 1
+      }
+
+      // RFC 5952: the longest run (>= 2) of zero words becomes ::, the first on a tie.
+      var (
+         best     uint64 = 8
+         best_len uint64 = 1
+         i        uint64 = 0
+      )
+      for i < 8 {
+         if words[i] == 0 {
+            var j = i
+            for j < 8 && words[j] == 0 {
+               j += 1
+            }
+
+            if j - i > best_len {
+               best = i
+               best_len = j - i
+            }
+
+            i = j
+         } else {
+            i += 1
+         }
+      }
+
+      var hex = "0123456789abcdef"
+      var w uint64 = 0
+      for w < 8 {
+         if w == best {
+            out[at] = 58
+            at += 1
+            if w == 0 {
+               out[at] = 58
+               at += 1
+            }
+
+            w += best_len
+            continue
+         }
+
+         var started = false
+         for var shift uint64 = 12; shift <= 12 {
+            var nibble = (words[w] >> shift) & 15
+            if nibble != 0 || started || shift == 0 {
+               out[at] = hex[nibble]
+               at += 1
+               started = true
+            }
+
+            if shift == 0 {
+               break
+            }
+
+            shift -= 4
+         }
+
+         if w != 7 {
+            out[at] = 58
+            at += 1
+         }
+
+         w += 1
+      }
+   }
+
+   out[at] = 93
+   at += 1
+   out[at] = 58
+   at += 1
+   at = text_decimal(out, at, a.port)
+   out[at] = 58
+   at += 1
+   var magic [6]uint8
+   for var i uint64 = 0; i < 6 {
+      magic[i] = ((a.magic >> (i * 8)) & 255).(uint8)
+      i += 1
+   }
+
+   at = text_base64_encode(magic.data, 6, out, at)
+   out[at] = 58
+   at += 1
+   at = text_base64_encode(a.public_key.data, 32, out, at)
+   return at
+}

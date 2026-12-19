@@ -1,0 +1,142 @@
+// Pure congestion curve, pacing and RTT-reanchoring extracted from stp.rs.
+// Shielded Labs 2026, MIT (license); STP 5.0.0. Event admission belongs to core.
+#invocā "math.lbc"
+#vulgā prius STP_CC_MAX_RATE_UPPS = 1000000000000;
+// Default shoulder hint: 125 MiB/s of network bytes. Advisory only; an
+// explicit 0 still means no hint.
+#vulgā prius STP_DEFAULT_EXPECTED_SEND_BYTES_PER_SECOND = 131072000;
+// The least rate a congestion event or clamp leaves (100 packets/s).
+#vulgā prius STP_RATE_FLOOR_UPPS = 100000000;
+// How long a pump with active transfer work sleeps before it checks again
+// (STP 5.0.0 ACTIVE_RETRY_NS: shorter sleeps trigger hypervisor stalls).
+#vulgā prius STP_ACTIVE_RETRY_NS = 500000;
+// STP 5.0.0 ship::CC. The least regrowth slope is the event class's
+// (cc_delay.lbc stp_regrowth_uppsps); there is no policy minimum growth.
+#vulgā plexus StpCongestionPolicy { f64 beta; n64 recovery_rtts; f64 rate_rp; f64 rate_pg; f64 rate_gs; f64 time_pg; f64 time_gs; n64 loss_threshold; f64 loss_timeout_rtts; f64 event_guard_rtts; n64 initial_rate_upps; f64 max_growth_uppsps; f64 relative_growth_per_rtt; }
+#vulgā prōcēdūra stp_cc_default_policy(-> StpCongestionPolicy;) {
+    StpCongestionPolicy c; c.beta = 0.8; c.recovery_rtts = 9; c.rate_rp = 0.92; c.rate_pg = 1.02; c.rate_gs = 2.0; c.time_pg = 6.0; c.time_gs = 10.0;
+    c.loss_threshold = 2; c.loss_timeout_rtts = 2.0; c.event_guard_rtts = 0.5; c.initial_rate_upps = 100000000;
+    c.max_growth_uppsps = 1000000000.0; c.relative_growth_per_rtt = 0.015; #refer c;
+}
+#vulgā prōcēdūra stp_cc_next_service_deadline(n64 now; n64 due; -> n64;) { sī due <= now { #refer stp_math_add(now, 500000,); } #refer due; }
+#vulgā prōcēdūra stp_cc_rate_mul_div(n64 rate; n64 multiplier; n64 divisor; -> n64;) { #refer stp_math_mul_div(rate, multiplier, divisor, 0,); }
+// Least slope of the rate curve after an event of class at anchor_upps (STP 5.0.0
+// regrowth): 7% of the anchor per second up to 2000 packets/s/s, plus 200
+// packets/s/s after CE marks. class: 0 loss, 1 CE marks.
+#vulgā prōcēdūra stp_cc_regrowth_uppsps(n64 class; f64 anchor_upps; -> f64;) {
+    // f64::min: a NaN operand yields the other.
+    f64 congestive = stp_math_fmin(anchor_upps * 70.0 / 1000.0, 2000000000.0,);
+    sī class == 1 { #refer congestive + 200000000.0; }
+    #refer congestive;
+}
+// The RTT that times the rate curve: the smoothed RTT up to 100 ms, then each
+// further 100 ms counts for less (200 -> 150, 300 -> 180, 400 -> 210, 600 ->
+// 240 ms, then 15%). Integer interpolation as upstream curve_rtt_ns.
+#vulgā prōcēdūra stp_cc_curve_rtt_ns(n64 rtt_ns; -> n64;) {
+    n64 ms = 1000000;
+    sī rtt_ns <= 100 * ms { #refer rtt_ns; }
+    sī rtt_ns <= 200 * ms { #refer 100 * ms + (rtt_ns - 100 * ms) * (50 * ms) / (100 * ms); }
+    sī rtt_ns <= 300 * ms { #refer 150 * ms + (rtt_ns - 200 * ms) * (30 * ms) / (100 * ms); }
+    sī rtt_ns <= 400 * ms { #refer 180 * ms + (rtt_ns - 300 * ms) * (30 * ms) / (100 * ms); }
+    sī rtt_ns <= 600 * ms { #refer 210 * ms + (rtt_ns - 400 * ms) * (30 * ms) / (200 * ms); }
+    #refer 240 * ms + (rtt_ns - 600 * ms) * 15 / 100;
+}
+// The time unit K of the rate curve for a smoothed RTT in 100 us units.
+#vulgā prōcēdūra stp_cc_curve_k_ns(@StpCongestionPolicy c; n64 rtt_mean; -> n64;) { #refer c.recovery_rtts% * stp_cc_curve_rtt_ns(rtt_mean * 100000,); }
+prōcēdūra stp_cc_finish(n64 rate; n64 mode; f64 r; f64 t; f64 k; f64 floor; @StpCongestionPolicy c; -> n64; n64;) {
+    f64 ceiling = c.max_growth_uppsps%; f64 min_growth = floor / 1000000000.0 * t;
+    f64 absolute = r * c.beta% + (floor + ceiling) / 1000000000.0 * t;
+    f64 rtt = k / ((f64)c.recovery_rtts% * 1000000000.0);
+    f64 relative = r * c.beta% * stp_math_exp(c.relative_growth_per_rtt% * t / (rtt * 1000000000.0),) + min_growth;
+    #refer (stp_math_min(stp_math_min(rate, stp_math_u64(stp_math_fmin(relative, absolute,),),), 1000000000000,), mode,);
+}
+// Returns (micro-packets/sec, mode ASCII code). R/P/G/S/L exactly upstream
+// cubic_rate_with_options; class is the regrowth class of the last event.
+#vulgā prōcēdūra stp_cc_cubic_rate(n64 time; n64 anchor; n64 k_ns; @StpCongestionPolicy c; n64 class; -> n64; n64;) {
+    sī k_ns == 0 { #refer (stp_math_min(anchor, 1000000000000,), 82,); }
+    f64 t = (f64)time; f64 r = (f64)anchor; f64 k = (f64)k_ns;
+    f64 floor = stp_cc_regrowth_uppsps(class, r,);
+    f64 drop = r * (1.0 - c.beta%); f64 min_growth = floor / 1000000000.0 * t; f64 linear = c.max_growth_uppsps% / 1000000000.0;
+    f64 rp = r * c.rate_rp%; f64 rd = rp - r * c.beta%; f64 rate = 0.0; n64 mode = 82;
+    sī t <= k { f64 p = 1.0 - t / k; rate = stp_math_fmax(rp - rd * p * p + min_growth, r * c.beta%,); }
+    nisī {
+        f64 dt = t - k; f64 tp = (c.time_pg% - 1.0) * k; f64 tg = (c.time_gs% - 1.0) * k; f64 rpg = r * c.rate_pg%; f64 rgs = r * c.rate_gs%; f64 pslope = (rpg - rp) / tp;
+        sī dt <= tp { rate = stp_math_fmin(rp + pslope * dt + min_growth, rp + linear * dt + min_growth,); mode = 80; }
+        nisī { f64 gdt = tg - tp; f64 a = (rgs - rpg - pslope * gdt) / (gdt * gdt);
+            sī dt <= tg { f64 u = dt - tp; rate = stp_math_fmin(rpg + pslope * u + a * u * u + min_growth, r + linear * dt + min_growth,); mode = 71; }
+            nisī { f64 slope = pslope + 2.0 * a * gdt; f64 ks = k * 3.0; f64 amplitude = drop * 10.0; f64 u = dt - tg; f64 p = u / ks; f64 p2 = p * p; f64 p5 = p2 * p2 * p;
+                rate = rgs + slope * u + amplitude * p5 * p5 + min_growth; f64 capped = r + linear * dt + min_growth; mode = 83; sī rate > capped { mode = 76; } rate = stp_math_fmin(rate, capped,);
+            }
+        }
+        sī stp_math_finite(rate,) == 0 { rate = r; }
+    }
+    n64 result; n64 outmode; (result, outmode,) = stp_cc_finish(stp_math_u64(rate,), mode, r, t, k, floor, c,); #refer (result, outmode,);
+}
+// Age on the new-K curve that first reaches the old-K rate at current. The
+// original upper bound only seeds a doubling search. Returns (age, 1), or (0, 0)
+// when no n64 age reaches it.
+#vulgā prōcēdūra stp_cc_rtt_reanchor_age(n64 current; n64 anchor; n64 old_k; n64 new_k; @StpCongestionPolicy c; n64 class; -> n64; n64;) {
+    n64 old_rate; n64 mode; (old_rate, mode,) = stp_cc_cubic_rate(current, anchor, old_k, c, class,);
+    n64 lo = 0; n64 hi = current; sī new_k >= old_k { lo = current; hi = stp_math_add(stp_math_mul(current, 2,), new_k,); }
+    dum 1 { n64 rate; (rate, mode,) = stp_cc_cubic_rate(hi, anchor, new_k, c, class,); sī rate >= old_rate { #dēsine; } sī hi == 0xffffffffffffffff { #refer (0, 0,); } lo = hi + 1; hi = stp_math_add(hi, stp_math_max(hi, 1,),); }
+    dum lo < hi { n64 mid = lo + (hi - lo) / 2; n64 rate; (rate, mode,) = stp_cc_cubic_rate(mid, anchor, new_k, c, class,); sī rate >= old_rate { hi = mid; } nisī { lo = mid + 1; } }
+    #refer (hi, 1,);
+}
+#vulgā prōcēdūra stp_cc_local_rate_limit(n64 rate; n64 max_pps; n64 have; -> n64;) { sī have { rate = stp_math_min(rate, stp_math_max(stp_math_mul(max_pps, 1000000,), 1,),); } #refer stp_math_min(rate, 1000000000000,); }
+#vulgā prōcēdūra stp_cc_quantized_rtt_mean(n64 sum; n64 count; -> n64;) { #refer stp_math_min(stp_math_max(sum / stp_math_max(count, 1,), 1,), 65535,); }
+
+// Startup uses network bytes, not application payload: UDP/STP TU +48
+// charges IPv6+UDP (and conservatively overcharges IPv4 by20bytes). Short data
+// packets, including parity/duplicates/repair, reserve the same full-TU slot.
+#vulgā prōcēdūra stp_cc_network_charge(n64 tu; -> n64;) { #refer stp_math_add(tu,48,); }
+// 46720 network bytes per first usable RTT: 4x the original11680-byte seed.
+// Units are micro-bytes/sec so TU changes do not round to whole packets.
+#vulgā prōcēdūra stp_cc_startup_seed(n64 rtt; -> n64;) {
+    sī rtt==0 || rtt>=6553500000 { #refer 0; }
+    #refer stp_math_mul_div(46720,1000000000000000,stp_math_max(rtt,10000000,),0,);
+}
+// x is delivery-backed active time / max(R0,10ms), never blind wall time.
+// Raw growth is 4x per floored startup RTT. The coupled width is 8*ln(1.5)/ln(4); smoothstep delays width/2
+// RTTs. d(log rate)/dx lies between ln(4)/4 and ln(4), with matching value+slope
+// at both joins. Hint is not a cap or congestion signal. A hint below the seed
+// is ignored; a nearby hint begins its shoulder immediately, never below seed.
+#vulgā prōcēdūra stp_cc_startup_byte_rate(n64 seed; n64 rtt; n64 progress; n64 hint; -> n64;) {
+    sī seed==0 || rtt==0 { #refer seed; }
+    // Floor only the startup growth clock; retain measured RTT everywhere else.
+    f64 x=(f64)progress/(f64)stp_math_max(rtt,10000000,); f64 age=x; f64 growth=1.3862943611198906;
+    sī hint && (f64)hint>(f64)seed/1000000.0 {
+        f64 start=stp_math_fmax(stp_math_ln((f64)hint*1000000.0/(f64)seed,)/growth-0.58496250072115619,0.0,);
+        f64 u=stp_math_clamp((x-start)/2.3398500028846247,0.0,1.0,); age-=1.1699250014423124*u*u*(3.0-2.0*u);
+    }
+    #refer stp_math_u64((f64)seed*stp_math_exp(stp_math_fmin(growth*age,40.0,),),);
+}
+// Network-byte-token pacing. Credit/debt use micro-network-bytes, so changing TU
+// preserves the budget. Four-slot catch-up maximum (one while app-limited)
+// bounds scheduler/ACK batches; repeated services at the same clock earn zero.
+// ACK/keepalive/MTU/outage probes stay live outside pacing. Their actual cost is
+// bounded debt, repaid from at most half new credit: they cannot starve data.
+// Saturating debt is deliberately not a strict total-traffic bandwidth cap.
+#vulgā prōcēdūra stp_cc_byte_pacing_grant(n64 rate; n64 tu; n64 now; @n64 last; @n64 credit; @n64 debt; n64 idle; n64 reset; -> n64;) {
+    n64 charge=stp_cc_network_charge(tu,)*1000000;
+    sī reset { credit%=0; last%=now; }
+    n64 elapsed=stp_math_sub(now,last%,); last%=now;
+    n64 earned=stp_math_mul_div(rate*stp_cc_network_charge(tu,),elapsed,1000000000,0,);
+    n64 payment=stp_math_min(debt%,earned/2,); debt%-=payment;
+    n64 slots=4; sī idle { slots=1; }
+    credit%=stp_math_min(stp_math_add(credit%,earned-payment,),slots*charge,);
+    #refer credit%/charge;
+}
+// Returns explicit maintenance-exemption bytes on debt-cap overflow. The fixed
+// four-max-TU cap cannot erase old debt on a downshift or a smaller ACK. Ordinary
+// retry obligations are never capped/forgiven, even above the maintenance cap.
+#vulgā prōcēdūra stp_cc_byte_pacing_charge(@n64 credit; @n64 debt; n64 tu; n64 bytes; n64 data; -> n64;) {
+    n64 charge=stp_cc_network_charge(stp_math_max(tu,bytes,),)*1000000;
+    sī data {
+        // A retained local retry can commit after its original grant was reset.
+        // Keep that full obligation; saturating credit alone would forgive it.
+        debt%=stp_math_add(debt%,stp_math_sub(charge,credit%,),); credit%=stp_math_sub(credit%,charge,); #refer 0;
+    }
+    n64 cost=stp_cc_network_charge(bytes,)*1000000;
+    n64 admitted=stp_math_min(cost,stp_math_sub(4*9264*1000000,debt%,),);
+    debt%+=admitted; #refer stp_math_div_ceil(cost-admitted,1000000,);
+}

@@ -1,0 +1,582 @@
+// Serenum raw-IPv6 NET_API80/OPEN2 UDP adapter. Every socket of a process binds
+// a UDP port on the process's one window and address (see Stp_Serenum_Share).
+// No broker credentials, devices, alternate address borrowing or all-port CLOSE.
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#invocā "serenum_platform.lbc"
+#fīnis
+#invocā "serenum_port_v2.lbc"
+#invocā "stp_atomic.lbc"
+#invocā "serenum_udp_frame.lbc"
+// BEGIN local network sleep set
+// The network thread's sleep set. Kept local to this particle.
+//
+// THE CONTRACT. One owner thread serves every network queue. A pass that made
+// progress goes straight into the next pass. A pass that made none sleeps in the
+// kernel (syscall 34, sleep_until_any) until ONE of:
+//   - a watched word moves away from the value it held when the pass STARTED
+//     (so an event that lands mid-pass wakes the sleep at once - no lost wake);
+//   - a lock the pass found busy reads free (SLEEP_EQ against 0);
+//   - the earliest service deadline (timers, legacy polls, waiter deadlines).
+// Every watched predicate is false when written, so a blocked queue (output
+// behind a full window, an unavailable lock) can never turn the sleep into a
+// spin: the snapshot is the blocked state, and only a NEW event differs from it.
+//
+// Kernel operand rules (kernel_serenum_kernel/bootloader/sleep_wait.lbc): width
+// 1/2/4/8 and aligned, words in handles/image/globals; GT/GE need immediate b;
+// the array is copied at entry, so the scratch only has to live for the call.
+
+plexus Sleep_Predicate { n8 op; n8 width; n8 flags; [5]n8 pad; n64 a; n64 b; n64 reserved; }
+prius SLEEP_EQ = 0;
+prius SLEEP_NE = 1;
+prius SLEEP_IMMEDIATE = 1;
+
+// The new kernel takes 128; a kernel that predates it refuses more than 16.
+prius NET_SLEEP_CAP = 128;
+prius NET_SLEEP_OLD_CAP = 16;
+
+plexus Net_Sleep {
+   @Sleep_Predicate preds;  // NET_SLEEP_CAP entries, caller's storage
+   n64 cap;      // entries the running kernel accepts
+   n64 count;    // predicates written
+   n64 dropped;  // predicates that did not fit (each one bounds the deadline)
+   n64 floor;    // rdtime at the pass start: dues at or before it were serviced
+   n64 now;      // rdtime when the deadlines were gathered
+   n64 due;      // earliest absolute rdtime deadline, 0 none
+   n64 ready;    // work is due now: do not sleep at all
+}
+
+prōcēdūra ns_begin(@Net_Sleep s; @Sleep_Predicate preds; n64 cap; n64 floor;)
+{
+   s.preds% = preds;
+   s.cap% = cap;
+   sī s.cap% > NET_SLEEP_CAP { s.cap% = NET_SLEEP_CAP; }
+   s.count% = 0; s.dropped% = 0;
+   s.floor% = floor; s.now% = floor; s.due% = 0; s.ready% = 0;
+}
+
+prōcēdūra ns_put(@Net_Sleep s; n64 op; n64 width; n64 flags; n64 a; n64 b;)
+{
+   sī s.count% >= s.cap% { s.dropped% += 1; #refer; }
+   n64 at = (n64)s.preds% + s.count% * quot_octētī(Sleep_Predicate);
+   @Sleep_Predicate q = (@Sleep_Predicate)at;
+   dum n64 i = 0; i < 8 { ((@n8)(at + i))% = 0; i += 1; }
+   q.op% = (n8)op; q.width% = (n8)width; q.flags% = (n8)flags;
+   q.a% = a; q.b% = b; q.reserved% = 0;
+   s.count% += 1;
+}
+
+// The word at `addr` (width 1/2/4/8 bytes) as it reads NOW; zero-extended.
+prōcēdūra ns_read(n64 addr; n64 width; -> n64;)
+{
+   sī width == 1 { #refer (n64)((@n8)addr)%; }
+   sī width == 2 { #refer (n64)((@n16)addr)%; }
+   sī width == 4 { #refer (n64)((@n32)addr)%; }
+   #refer ((@n64)addr)%;
+}
+
+// Wake when the word leaves the value it holds now (the pass-start snapshot).
+prōcēdūra ns_watch(@Net_Sleep s; n64 addr; n64 width;)
+{
+   ns_put(s, SLEEP_NE, width, SLEEP_IMMEDIATE, addr, ns_read(addr, width,),);
+}
+
+// Wake when the word leaves `seen`, a value the caller already holds. Already
+// different means the event is in: the sleep is cancelled rather than spun.
+prōcēdūra ns_watch_from(@Net_Sleep s; n64 addr; n64 width; n64 seen;)
+{
+   sī ns_read(addr, width,) != seen { s.ready% = 1; #refer; }
+   ns_put(s, SLEEP_NE, width, SLEEP_IMMEDIATE, addr, seen,);
+}
+
+// Wake when a busy lock word reads 0. A lock already free is not watched: the
+// pass that missed it simply runs again.
+prōcēdūra ns_lock_free(@Net_Sleep s; n64 addr;)
+{
+   sī ((@n64)addr)% == 0 { s.ready% = 1; #refer; }
+   ns_put(s, SLEEP_EQ, 8, SLEEP_IMMEDIATE, addr, 0,);
+}
+
+// Called once the pass is over, before deadlines are gathered.
+prōcēdūra ns_at(@Net_Sleep s; n64 now;) { s.now% = now; }
+
+/*  An absolute rdtime deadline. 0 is "none". One at or before the pass start
+    was already in force when every step ran, so it was serviced (and re-armed
+    into the future) or it is a stale field of a disarmed timer: either way it
+    is not a reason to wake, and treating it as one is a spin. One between the
+    pass start and now came due DURING the pass: it is kept, and being in the
+    past it ends the sleep at once - exactly one more pass.
+*/
+prōcēdūra ns_due(@Net_Sleep s; n64 at;)
+{
+   sī at == 0 || at <= s.floor% { #refer; }
+   sī s.due% == 0 || at < s.due% { s.due% = at; }
+}
+
+// A deadline relative to now (ticks); 0 means due now.
+prōcēdūra ns_due_in(@Net_Sleep s; n64 ticks;)
+{
+   sī ticks == 0 { s.ready% = 1; #refer; }
+   n64 at = s.now% + ticks;
+   sī s.due% == 0 || at < s.due% { s.due% = at; }
+}
+
+/*  The deadline the sleep actually uses. `bound` is the longest the thread may
+    sleep when it is NOT watching everything it should (predicates dropped for
+    want of room, or an old kernel that took only the first 16): a bounded poll,
+    said out loud, rather than a missed event. `ceiling` caps every sleep so a
+    timer field this set does not know about can never be missed for ever.
+*/
+prōcēdūra ns_deadline(@Net_Sleep s; n64 bound; n64 ceiling; -> n64;)
+{
+   n64 d = s.due%;
+   sī ceiling && (d == 0 || d > s.now% + ceiling) { d = s.now% + ceiling; }
+   sī s.dropped% && bound && (d == 0 || d > s.now% + bound) { d = s.now% + bound; }
+   #refer d;
+}
+
+// Shrink a set built for a big kernel to an old kernel's cap: the first `cap`
+// entries are kept (callers add the most urgent first) and the rest are dropped.
+prōcēdūra ns_shrink(@Net_Sleep s; n64 cap;)
+{
+   s.cap% = cap;
+   sī s.count% > cap { s.dropped% += s.count% - cap; s.count% = cap; }
+}
+// END local network sleep set
+#vulgā Stp_Ipv6_Udp; #vulgā Stp_Ipv6_Udp_From; #vulgā Stp_Serenum_Port; #vulgā Sleep_Predicate; #vulgā Net_Sleep;
+// Conservative route-independent default, not a claim about hardware MTU.
+#vulgā prius STP_SERENUM_DEFAULT_RAW_CEILING = 1452;
+#vulgā plexus Stp_Serenum_Udp {
+   Stp_Serenum_Port port; [16]n8 remote; n64 local_port; n64 remote_port;
+   n1 mapped; n64 raw_ceiling; n64 oversize; n64 rejected; n64 published;
+   n64 validated_control; n64 unclassified_rejected;
+   n64 bind;   // 1 + slot in the process share, 0 when not bound
+   [9264]n8 tx; [16384]n8 rx;
+}
+/*  ONE NETWORK WINDOW PER PROCESS. The WM gives a process one NET port window
+    and one IPv6 address and routes incoming frames by destination address only;
+    it never looks at UDP ports. Every Stp_Serenum_Udp in the process binds one
+    UDP port on that shared window: the first open maps the window, later opens
+    attach to it, and the last close closes it.
+
+    Sorting by port happens here. Whoever services the share pops the window's RX
+    ring under the share lock and copies each record unchanged (same V2 record
+    format and enqueue stamp) into the private RX ring of the socket bound to its
+    destination port; an ICMPv6 error goes by the source port of the UDP header it
+    quotes. Unbound ports and full private rings drop, as the WM drops on a full
+    window, so the shared ring never holds a record nobody will take. A private
+    ring has one producer (the sorter, under the lock) and one consumer (the
+    socket's owner), so a socket pops without the lock. Window TX is one ring:
+    every producer pushes under the same lock.
+
+    Any number of threads may own sockets of one process; each thread services
+    the share itself before reading its own ring. Nothing waits on another
+    thread's pass: the sleep set watches the private ring, the window's RX and TX
+    cursors and its generation (stp_serenum_udp_watch_words). */
+#vulgā prius STP_SERENUM_BINDS = 32;
+#vulgā prius STP_SERENUM_BIND_RX_BYTES = 0x80000;
+#vulgā prius STP_SERENUM_EPHEMERAL_FIRST = 49152;
+#vulgā plexus Stp_Serenum_Bind { n64 port; @n8 data; n64 handle; n64 write; n64 read; n64 delivered; n64 dropped; }
+#vulgā plexus Stp_Serenum_Share {
+   n64 lock;        // Spin_Lock word: window RX consumer, TX producer, bindings
+   n64 users;       // bound sockets, including ones bound to an expired window
+   n1 mapped;       // window OPEN succeeded and is not yet closed
+   Stp_Serenum_Port port;
+   @n8 bind_space;  // STP_SERENUM_BINDS private RX rings, mapped while bound
+   n64 next_ephemeral; n64 tx_mark;
+   n64 sorted; n64 unbound; n64 full; n64 close_refused;
+   [STP_SERENUM_BINDS]Stp_Serenum_Bind binds;
+   [16384]n8 scratch;
+}
+// Destination UDP port of one raw IPv6 record, 0 when it belongs to no socket.
+#vulgā prōcēdūra stp_serenum_share_port_of([]n8 b; -> n64;)
+{
+   sī b.m < 48 || (b[0]% >> 4) != 6 { #refer 0; }
+   sī b[6]% == 17 { #refer ((n64)b[42]% << 8) | (n64)b[43]%; }
+   sī b[6]% == 58 && b.m >= 96 && b[40]% >= 1 && b[40]% <= 4 && (b[48]% >> 4) == 6 && b[54]% == 17 { #refer ((n64)b[88]% << 8) | (n64)b[89]%; }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_serenum_share_find(@Stp_Serenum_Share s; n64 port; -> @Stp_Serenum_Bind;)
+{
+   sī port == 0 { #refer 0; }
+   dum n64 i = 0; i < STP_SERENUM_BINDS { @Stp_Serenum_Bind b = s.binds[i]; sī b.data% != 0 && b.port% == port { #refer b; } i += 1; }
+   #refer 0;
+}
+// Caller holds the lock. Sorts at most limit records out of the window's RX
+// ring; answers the records taken (delivered or dropped), ~0 on a corrupt ring.
+#vulgā prōcēdūra stp_serenum_share_sort(@Stp_Serenum_Share s; @n8 base; n64 size; @n64 w_at; @n64 r_at; n64 limit; -> n64;)
+{
+   n64 moved = 0;
+   dum moved < limit {
+      n64 len; n64 stamp; n64 status;
+      (len, stamp, status,) = port_ring_pop(base, size, w_at, r_at, s.scratch[0:16384],);
+      sī status == PORT_RING_EMPTY { #refer moved; }
+      sī status == PORT_RING_CORRUPT { #refer 0xffff_ffff_ffff_ffff; }
+      moved += 1;
+      sī status == PORT_RING_OK {
+         @Stp_Serenum_Bind b = stp_serenum_share_find(s, stp_serenum_share_port_of(s.scratch[0:len],),);
+         sī b == 0 { s.unbound% += 1; }
+         aliter sī port_ring_push(b.data%, STP_SERENUM_BIND_RX_BYTES, b.write, b.read, s.scratch[0:len], stamp,) { b.delivered% += 1; s.sorted% += 1; }
+         nisī { b.dropped% += 1; s.full% += 1; }
+      }
+   }
+   #refer moved;
+}
+// Records published in a V2 ring between two write cursors (wrap markers skipped).
+#vulgā prōcēdūra stp_serenum_share_count(@n8 base; n64 size; n64 from; n64 to; -> n64;)
+{
+   n64 count = 0; n64 at = from;
+   dum at < to && to - at <= size {
+      n64 off = at & (size - 1); n64 len = (n64)((@n16)(base + (@n8)off))%;
+      sī len == 0 { at += size - off; }
+      aliter sī len > PORT_RING_MAX_PACKET { #refer count; }
+      nisī { at += port_ring_need(len,); count += 1; }
+   }
+   #refer count;
+}
+// A successful open starts a new accounting interval. Historical rejected remains
+// the aggregate: rejected == validated_control + unclassified_rejected.
+#vulgā prōcēdūra stp_serenum_udp_reset_counters(@Stp_Serenum_Udp u;)
+{
+   u.oversize% = 0; u.rejected% = 0; u.published% = 0;
+   u.validated_control% = 0; u.unclassified_rejected% = 0;
+}
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+// Timer rate in Hz. serenum_platform's entrypoint calibrates timer_hz once,
+// before main, from the boot-immutable rate syscall (the platform derives its
+// own fixed tick->time multiplier from it). Read-only here: no new writer, no
+// race. Unset/out-of-range falls back to the syscall each call, so 0 never
+// sticks. Only the rate is cached; every reading still takes a fresh rdtime.
+#vulgā prōcēdūra stp_serenum_timer_rate(-> n64;)
+{
+   n64 hz = timer_hz%; sī hz >= 1000000 && hz <= 1000000000 { #refer hz; }
+   #refer syscall_get_timer_tick_rate();
+}
+#vulgā prōcēdūra stp_serenum_now(-> n64;)
+{
+   n64 hz = stp_serenum_timer_rate(); n64 ticks = rdtime();
+   sī hz == 0 || hz > 1000000000 { #refer 0; }
+   #refer (ticks / hz) * 1000000000 + (ticks ? hz) * 1000000000 / hz;
+}
+// A bounded deadline interval (<=1s) avoids uptime*frequency overflow, rounds UP.
+#vulgā prōcēdūra stp_serenum_ticks_after(n64 nanoseconds; -> n64;)
+{
+   sī nanoseconds > 1000000000 { nanoseconds = 1000000000; }
+   n64 hz = stp_serenum_timer_rate();
+   #refer rdtime() + (nanoseconds * hz + 999999999) / 1000000000;
+}
+// Entropy failure is fatal to opening an association. Zero is a valid TRNG word.
+#vulgā prōcēdūra stp_serenum_random([]n8 bytes; -> n1;)
+{
+   n64 offset = 0;
+   dum offset < bytes.m {
+      n64 value; n1 success; (value, success,) = syscall_get_trng_next_n64();
+      sī success == 0 { dum n64 i = 0; i < bytes.m { bytes[i]% = 0; i += 1; } #refer 0; }
+      dum n64 i = 0; i < 8 && offset < bytes.m { bytes[offset]% = (n8)(value >> (8 * i)); offset += 1; i += 1; }
+   } #refer 1;
+}
+variābilis Stp_Serenum_Share stp_serenum_share;
+prōcēdūra share_lock() { spin_lock((@Spin_Lock)stp_serenum_share.lock,); }
+prōcēdūra share_unlock() { spin_unlock((@Spin_Lock)stp_serenum_share.lock,); }
+// Caller holds the lock. Ensures a live window; status as NET OPEN2, 7 failure.
+prōcēdūra share_window_locked(-> n64;)
+{
+   @Stp_Serenum_Share s = stp_serenum_share;
+   sī s.mapped% && stp_serenum_port_live(s.port,) { #refer 0; }
+   sī s.mapped% {
+      // The WM expired the window (address change). Sockets still bound to it
+      // see a dead port; new opens get a fresh window at the same address space.
+      // The WM may already have reclaimed it (OPEN reclaims a lost port), so a
+      // refused CLOSE is not an error here; OPEN below answers for the window.
+      syscall_parent_call(80, 2, (n64)s.port.window%, 0, 0,);
+      n64 old = syscall_get_mapped_rc_pages(s.port.window%,); sī old { syscall_release_rc_pages(old,); }
+      s.mapped% = 0; s.port.live% = 0;
+   }
+   sī s.port.window% == 0 { s.port.window% = global_address_space_reserve_aligned(0x200000, 0x200000,).i; }
+   sī s.port.window% == 0 { #refer 7; }
+   n64 status = syscall_parent_call(80, 5, (n64)s.port.window%, 0, 0,);
+   sī status { #refer status; }
+   s.mapped% = 1;
+   sī stp_serenum_port_capture(s.port, s.port.window%,) == 0 {
+      sī syscall_parent_call(80, 2, (n64)s.port.window%, 0, 0,) == 0 {
+         n64 handle = syscall_get_mapped_rc_pages(s.port.window%,); sī handle { syscall_release_rc_pages(handle,); }
+         s.mapped% = 0;
+      }
+      #refer 7;
+   }
+   #refer 0;
+}
+// Caller holds the lock. 0 when no free port is left.
+prōcēdūra share_ephemeral_locked(-> n64;)
+{
+   @Stp_Serenum_Share s = stp_serenum_share;
+   sī s.next_ephemeral% == 0 {
+      n64 value; n1 success; (value, success,) = syscall_get_trng_next_n64();
+      s.next_ephemeral% = STP_SERENUM_EPHEMERAL_FIRST + (value ? 16384);
+   }
+   dum n64 tries = 0; tries < 16384 {
+      n64 port = s.next_ephemeral%;
+      s.next_ephemeral% = STP_SERENUM_EPHEMERAL_FIRST + (port - STP_SERENUM_EPHEMERAL_FIRST + 1) ? 16384;
+      sī stp_serenum_share_find(s, port,) == 0 { #refer port; }
+      tries += 1;
+   }
+   #refer 0;
+}
+// Caller holds the lock. Frees one binding's private ring; keeps its VA.
+prōcēdūra share_unbind_locked(@Stp_Serenum_Bind b;)
+{
+   sī b.data% == 0 { #refer; }
+   syscall_unmap_rc_pages(b.data%,);
+   sī b.handle% { syscall_release_rc_pages(b.handle%,); }
+   b.data% = 0; b.handle% = 0; b.port% = 0; b.write% = 0; b.read% = 0;
+}
+// The socket's binding, 0 when the socket is not bound.
+prōcēdūra share_bind_of(@Stp_Serenum_Udp u; -> @Stp_Serenum_Bind;)
+{
+   sī u.bind% == 0 || u.bind% > STP_SERENUM_BINDS { #refer 0; }
+   @Stp_Serenum_Bind b = stp_serenum_share.binds[u.bind% - 1];
+   sī b.data% == 0 { #refer 0; } #refer b;
+}
+// Sort everything waiting in the window into the bound sockets' rings. Any owner
+// may call it; it takes the lock. Answers 0 when the window ring is corrupt.
+#vulgā prōcēdūra stp_serenum_udp_service(@Stp_Serenum_Udp u; -> n1;)
+{
+   @Stp_Serenum_Share s = stp_serenum_share; n1 ok = 1;
+   share_lock();
+   sī s.mapped% && stp_serenum_port_live(s.port,) {
+      n64 moved = stp_serenum_share_sort(s, s.port.window% + (@n8)0x100000, 0x100000, stp_serenum_word(s.port, 0x180,), stp_serenum_word(s.port, 0x1c0,), 65536,);
+      sī moved == 0xffff_ffff_ffff_ffff { s.port.live% = 0; ok = 0; }
+   }
+   share_unlock(); #refer ok;
+}
+// Raw TX ring users (frame pumps) bracket every use of the window's TX ring:
+// begin takes the share lock, end counts the records pushed meanwhile into the
+// window's admission count and releases the lock. Begin answers 0 (lock not
+// held) when the socket is not bound to a live window.
+#vulgā prōcēdūra stp_serenum_udp_tx_begin(@Stp_Serenum_Udp u; -> n1;)
+{
+   sī u.mapped% == 0 || stp_serenum_port_live(u.port,) == 0 { #refer 0; }
+   share_lock();
+   stp_serenum_share.tx_mark% = stp_atomic_load(stp_serenum_word(stp_serenum_share.port, 0x100,),);
+   #refer 1;
+}
+#vulgā prōcēdūra stp_serenum_udp_tx_end(@Stp_Serenum_Udp u;)
+{
+   @Stp_Serenum_Share s = stp_serenum_share;
+   n64 now = stp_atomic_load(stp_serenum_word(s.port, 0x100,),);
+   s.port.pushes% += stp_serenum_share_count(s.port.window% + (@n8)0x10000, 0x80000, s.tx_mark%, now,);
+   share_unlock();
+}
+// The socket's private RX ring, in the window's V2 record format.
+#vulgā prōcēdūra stp_serenum_udp_rx_data(@Stp_Serenum_Udp u; -> @n8;)
+{ @Stp_Serenum_Bind b = share_bind_of(u,); sī b == 0 { #refer 0; } #refer b.data%; }
+#vulgā prōcēdūra stp_serenum_udp_rx_write(@Stp_Serenum_Udp u; -> @n64;)
+{ @Stp_Serenum_Bind b = share_bind_of(u,); sī b == 0 { #refer 0; } #refer b.write; }
+#vulgā prōcēdūra stp_serenum_udp_rx_read(@Stp_Serenum_Udp u; -> @n64;)
+{ @Stp_Serenum_Bind b = share_bind_of(u,); sī b == 0 { #refer 0; } #refer b.read; }
+// Diagnostics: sockets bound in this process, and the share counters.
+#vulgā prōcēdūra stp_serenum_udp_share_users(-> n64;) { #refer stp_serenum_share.users%; }
+#vulgā prōcēdūra stp_serenum_udp_share_window(-> n64;) { sī stp_serenum_share.mapped% { #refer (n64)stp_serenum_share.port.window%; } #refer 0; }
+#vulgā prōcēdūra stp_serenum_udp_share_unbound(-> n64;) { #refer stp_serenum_share.unbound%; }
+#vulgā prōcēdūra stp_serenum_udp_share_full(-> n64;) { #refer stp_serenum_share.full%; }
+// Release the socket's port and private ring. The window closes with the last
+// socket. Answers 0 once the socket is released (6 for an inconsistent unmapped
+// socket). A refused window CLOSE is not the socket's failure: the window stays
+// mapped, counted in stp_serenum_share.close_refused, the next open reuses it
+// and the next last close retries.
+#vulgā prōcēdūra stp_serenum_udp_close_checked(@Stp_Serenum_Udp u; -> n64;)
+{
+   sī u.mapped% == 0 { sī u.port.live% { #refer 6; } #refer 0; }
+   @Stp_Serenum_Share s = stp_serenum_share; n64 status = 0;
+   share_lock();
+   @Stp_Serenum_Bind b = share_bind_of(u,); sī b { share_unbind_locked(b,); }
+   sī s.users% { s.users% -= 1; }
+   sī s.users% == 0 && s.mapped% {
+      status = syscall_parent_call(80, 2, (n64)s.port.window%, 0, 0,);
+      sī status == 0 {
+         n64 handle = syscall_get_mapped_rc_pages(s.port.window%,); sī handle { syscall_release_rc_pages(handle,); }
+         s.mapped% = 0; s.port.live% = 0;
+      } nisī { s.close_refused% += 1; }
+   }
+   share_unlock();
+   u.port.live% = 0; u.mapped% = 0; u.bind% = 0;
+   #refer 0;
+}
+#vulgā prōcēdūra stp_serenum_udp_close(@Stp_Serenum_Udp u;) { stp_serenum_udp_close_checked(u,); }
+// Bind local_port (0 picks a free ephemeral port, then in u.local_port) on the
+// process window, opening the window first if this is its first socket. Status:
+// 0 bound, 2 retry (address not ready), 1 WM lacks OPEN2, 6 bad call or port
+// already bound in this process, 7 failure. u.port is a copy of the window's
+// public record: it goes dead with the window, never on another socket's close.
+prōcēdūra open_owned(@Stp_Serenum_Udp u; n64 local_port; -> n64;)
+{
+   sī u.mapped% || local_port > 65535 { #refer 6; }
+   @Stp_Serenum_Share s = stp_serenum_share;
+   share_lock();
+   n64 status = share_window_locked();
+   sī status { share_unlock(); #refer status; }
+   sī local_port == 0 { local_port = share_ephemeral_locked(); }
+   sī local_port == 0 || stp_serenum_share_find(s, local_port,) { share_unlock(); #refer 6; }
+   @Stp_Serenum_Bind b = 0; n64 slot = 0;
+   dum n64 i = 0; i < STP_SERENUM_BINDS && b == 0 { sī s.binds[i].data% == 0 { b = s.binds[i]; slot = i; } i += 1; }
+   sī b == 0 { share_unlock(); #refer 6; }
+   sī s.bind_space% == 0 { s.bind_space% = global_address_space_reserve_aligned(STP_SERENUM_BINDS * STP_SERENUM_BIND_RX_BYTES, SERENUM_PAGE_BYTES,).i; }
+   sī s.bind_space% == 0 { share_unlock(); #refer 7; }
+   n64 handle = syscall_allocate_new_rc_pages(STP_SERENUM_BIND_RX_BYTES / SERENUM_PAGE_BYTES,);
+   sī handle == 0 { share_unlock(); #refer 7; }
+   @n8 data = s.bind_space% + (@n8)(slot * STP_SERENUM_BIND_RX_BYTES);
+   sī syscall_map_rc_pages(handle, data,) == 0 { syscall_release_rc_pages(handle,); share_unlock(); #refer 7; }
+   b.write% = 0; b.read% = 0; b.delivered% = 0; b.dropped% = 0; b.handle% = handle; b.port% = local_port; b.data% = data;
+   s.users% += 1;
+   u.port% = s.port%; u.port.pushes% = 0; u.mapped% = 1; u.bind% = slot + 1;
+   share_unlock();
+   sī u.raw_ceiling% == 0 { u.raw_ceiling% = STP_SERENUM_DEFAULT_RAW_CEILING; }
+   u.local_port% = local_port; u.remote_port% = 0; stp_serenum_udp_reset_counters(u,); #refer 0;
+}
+// remote_port==0 explicitly denotes general/unpinned mode. The original layout
+// is unchanged. Old strict send/recv refuse that mode, never silently wildcard.
+#vulgā prōcēdūra stp_serenum_udp_open_general(@Stp_Serenum_Udp u; n64 local_port; -> n64;)
+{
+   n64 status = open_owned(u, local_port,); sī status { #refer status; }
+   dum n64 i = 0; i < 16 { u.remote[i]% = 0; i += 1; }
+   sī stp_ipv6_udp_unicast(u.port.address[0],) == 0 { stp_serenum_udp_close_checked(u,); #refer 7; }
+   #refer 0;
+}
+#vulgā prōcēdūra stp_serenum_udp_open(@Stp_Serenum_Udp u; @n8 remote; n64 local_port; n64 remote_port; -> n64;)
+{
+   // Validate the historical strict contract BEFORE any mapping attempt.
+   sī u.mapped% || remote == 0 || local_port > 65535 || remote_port == 0 || remote_port > 65535 { #refer 6; }
+   n64 status = open_owned(u, local_port,); sī status { #refer status; }
+   dum n64 i = 0; i < 16 { u.remote[i]% = (remote + (@n8)i)%; i += 1; }
+   u.remote_port% = remote_port; #refer 0;
+}
+#fīnis
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+prōcēdūra share_push(@Stp_Serenum_Udp u; []n8 packet; n64 ticks; -> s64;)
+{
+   // A socket bound to an expired window never sends from its replacement.
+   sī stp_serenum_port_live(u.port,) == 0 { #refer -1; }
+   share_lock();
+   s64 status = stp_serenum_port_push(stp_serenum_share.port, packet, ticks,);
+   share_unlock(); #refer status;
+}
+// Pop one record of the socket's private ring, after sorting the window.
+prōcēdūra share_pop(@Stp_Serenum_Udp u; []n8 packet; @n64 stamp; -> n64; s64;)
+{
+   stamp% = 0;
+   sī stp_serenum_port_live(u.port,) == 0 { #refer (0, -1,); }
+   sī stp_serenum_udp_service(u,) == 0 { #refer (0, -1,); }
+   @Stp_Serenum_Bind b = share_bind_of(u,); sī b == 0 { #refer (0, -1,); }
+   n64 len; n64 at; n64 status;
+   (len, at, status,) = port_ring_pop(b.data%, STP_SERENUM_BIND_RX_BYTES, b.write, b.read, packet,);
+   sī status == PORT_RING_CORRUPT { u.port.live% = 0; #refer (0, -1,); }
+   sī status != PORT_RING_OK { #refer (0, 0,); }
+   stamp% = at; #refer (len, 1,);
+}
+#nisī
+prōcēdūra share_push(@Stp_Serenum_Udp u; []n8 packet; n64 ticks; -> s64;) { #refer stp_serenum_port_push(u.port, packet, ticks,); }
+prōcēdūra share_pop(@Stp_Serenum_Udp u; []n8 packet; @n64 stamp; -> n64; s64;)
+{ n64 len; s64 status; (len, status,) = stp_serenum_port_pop_at(u.port, packet, stamp,); #refer (len, status,); }
+#fīnis
+// A strict-open object keeps its pin even when passed to a new general API.
+prōcēdūra pin_matches(@Stp_Serenum_Udp u; @n8 remote; n64 remote_port; -> n1;)
+{
+   sī u.remote_port% == 0 { #refer 1; }
+   sī remote == 0 || u.remote_port% != remote_port { #refer 0; }
+   dum n64 i = 0; i < 16 { sī u.remote[i]% != (remote + (@n8)i)% { #refer 0; } i += 1; } #refer 1;
+}
+// 1=published/tolerated route-MTU refusal, 0=local backpressure, -1=expired/fatal.
+// Oversize probes mirror Linux EMSGSIZE: tolerated loss, NOT publication. Never
+// retains or modifies caller ciphertext, including on local refusal; caller owns
+// it until its connection TX commit, and must retry the exact prepared bytes.
+prōcēdūra send_owned(@Stp_Serenum_Udp u; @n8 remote; n64 remote_port; @n8 data; n64 len; n64 dscp; n1 ecn; n64 ticks; -> s64;)
+{
+   sī stp_serenum_port_live(u.port,) == 0 || data == 0 || len == 0 || len > 9216 { #refer -1; }
+   sī u.raw_ceiling% < 1280 || u.raw_ceiling% > 1500 { #refer -1; }
+   sī len + 48 > u.raw_ceiling% { u.oversize% += 1; #refer 1; }
+   n64 bytes = stp_ipv6_udp_build(u.tx[0:9264], u.port.address[0], remote, u.local_port%, remote_port, []n8.{ .i = data; .m = len; }, dscp, ecn,);
+   sī bytes == 0 { #refer -1; }
+   s64 status = share_push(u, u.tx[0:bytes], ticks,);
+   sī status == 1 { u.published% += 1; } #refer status;
+}
+#vulgā prōcēdūra stp_serenum_udp_send_at(@Stp_Serenum_Udp u; @n8 data; n64 len; n64 dscp; n1 ecn; n64 ticks; -> s64;)
+{
+   sī u.remote_port% == 0 { #refer -1; }
+   #refer send_owned(u, u.remote[0], u.remote_port%, data, len, dscp, ecn, ticks,);
+}
+// Explicit destination tuple; IPv6-only unicast policy belongs to this new API,
+// not to the historical strict build/send path. Validate even before oversize.
+#vulgā prōcēdūra stp_serenum_udp_sendto_at(@Stp_Serenum_Udp u; @n8 remote; n64 remote_port; @n8 data; n64 len; n64 dscp; n1 ecn; n64 ticks; -> s64;)
+{
+   sī remote_port == 0 || remote_port > 65535 || u.local_port% == 0 || u.local_port% > 65535 || dscp > 63 || stp_ipv6_udp_unicast(remote,) == 0 || stp_ipv6_udp_unicast(u.port.address[0],) == 0 || pin_matches(u, remote, remote_port,) == 0 { #refer -1; }
+   #refer send_owned(u, remote, remote_port, data, len, dscp, ecn, ticks,);
+}
+// One record copy/consume path and one accounting partition. New general RX
+// returns all metadata zero on any non-payload result, including no record.
+prōcēdūra recv_owned(@Stp_Serenum_Udp u; @Stp_Ipv6_Udp_From out; n1 general; -> s64;)
+{
+   stp_ipv6_udp_from_clear(out,);
+   @n64 stamp = campō_adlocā<n64,>(1,).i;
+   n64 len; s64 status; (len, status,) = share_pop(u, u.rx[0:16384], stamp,);
+   sī status != 1 { #refer status; }
+   n1 accepted;
+   sī general {
+      accepted = stp_ipv6_udp_parse_from(u.rx[0:len], u.port.address[0], u.local_port%, out,);
+      sī accepted && pin_matches(u, out.source[0], out.source_port%,) == 0 { accepted = 0; }
+   } nisī { accepted = stp_ipv6_udp_parse(u.rx[0:len], u.port.address[0], u.remote[0], u.local_port%, u.remote_port%, out.payload,); }
+   sī accepted == 0 {
+      stp_ipv6_udp_from_clear(out,); u.rejected% += 1;
+      // Observational only. General/unpinned ICMP is unsupported/unclassified;
+      // only an exact strict pin can classify control, never act on quote fields.
+      sī u.remote_port% != 0 && stp_ipv6_icmp_port_unreachable_matches(u.rx[0:len], u.port.address[0], u.remote[0], u.local_port%, u.remote_port%,) { u.validated_control% += 1; }
+      nisī { u.unclassified_rejected% += 1; }
+      #refer 2;
+   }
+   out.enqueue_ticks% = stamp%; #refer 1;
+}
+// 2=irrelevant/rejected consumed, 1=payload borrowed until the NEXT recv call
+// (strict or general), 0=empty, -1=expired/corrupt. One scalar return on RV.
+#vulgā prōcēdūra stp_serenum_udp_recvfrom(@Stp_Serenum_Udp u; @Stp_Ipv6_Udp_From out; -> s64;)
+{ #refer recv_owned(u, out, 1,); }
+#vulgā prōcēdūra stp_serenum_udp_recv(@Stp_Serenum_Udp u; @Stp_Ipv6_Udp out; -> s64;)
+{
+   sī u.remote_port% == 0 { #refer -1; }
+   @Stp_Ipv6_Udp_From view = campō_adlocā<Stp_Ipv6_Udp_From,>(1,).i;
+   s64 status = recv_owned(u, view, 0,);
+   // Keep strict API's historical no-record/error output behavior.
+   sī status > 0 { out.data% = view.payload.data%; out.len% = view.payload.len%; out.dscp% = view.payload.dscp%; out.ce% = view.payload.ce%; }
+   #refer status;
+}
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#vulgā prōcēdūra stp_serenum_udp_send(@Stp_Serenum_Udp u; @n8 data; n64 len; n64 dscp; n1 ecn; -> s64;)
+{ #refer stp_serenum_udp_send_at(u, data, len, dscp, ecn, rdtime(),); }
+#vulgā prōcēdūra stp_serenum_udp_sendto(@Stp_Serenum_Udp u; @n8 remote; n64 remote_port; @n8 data; n64 len; n64 dscp; n1 ecn; -> s64;)
+{ #refer stp_serenum_udp_sendto_at(u, remote, remote_port, data, len, dscp, ecn, rdtime(),); }
+// Snapshot BEFORE any service. A cursor/generation event during the pass then
+// makes sleep return immediately. No dependency on an unbounded kernel timeout.
+#vulgā prōcēdūra stp_serenum_udp_watch(@Stp_Serenum_Udp u; @Net_Sleep sleep; @Sleep_Predicate predicates;)
+{
+   ns_begin(sleep, predicates, 4, rdtime(),);
+   stp_serenum_udp_watch_words(u, sleep,);
+}
+// The four words a socket's sleep watches: its private ring (another thread
+// sorted for it), the window's RX ring (nobody sorted yet), TX consumption (room
+// again) and the window generation (expiry).
+#vulgā prōcēdūra stp_serenum_udp_watch_words(@Stp_Serenum_Udp u; @Net_Sleep sleep;)
+{
+   @n64 mine = stp_serenum_udp_rx_write(u,);
+   sī mine { ns_watch(sleep, (n64)mine, 8,); }
+   ns_watch(sleep, (n64)stp_serenum_word(u.port, 0x180,), 8,);
+   ns_watch(sleep, (n64)stp_serenum_word(u.port, 0x140,), 8,);
+   ns_watch(sleep, (n64)stp_serenum_word(u.port, 0x20,), 8,);
+}
+// True only after an idle wait syscall succeeds; retry/no-op/error is false.
+#vulgā prōcēdūra stp_serenum_udp_wait(@Net_Sleep sleep; n64 deadline_ns; n64 retry_until_ns; -> n1;)
+{
+   n64 now = stp_serenum_now();
+   // Active retry is an unconditional quantum: readable RX must not shorten it.
+   sī retry_until_ns > now { syscall_sleep_until_any(0, 0, stp_serenum_ticks_after(retry_until_ns - now,),); #refer 0; }
+   sī sleep.ready% || deadline_ns <= now { #refer 0; }
+   #refer syscall_sleep_until_any((n64)sleep.preds%, sleep.count%, stp_serenum_ticks_after(deadline_ns - now,),)!=0xffff_ffff_ffff_ffff;
+}
+
+#fīnis

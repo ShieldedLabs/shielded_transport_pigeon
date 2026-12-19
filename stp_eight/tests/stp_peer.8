@@ -1,0 +1,477 @@
+// Two-process STP peer for interop checks between two builds of stp_eight
+// (e.g. an old receiver against a new sender). Loopback, Noise, fixed keys (kHEX:
+// a remote Cursus server through min_tu_relay.py --host).
+//   stp_peer server SECONDS COUNT [LINGER] [pq] [pNN] [tNN] [aN] [echo] [cursus] prints "STP_ADDRESS port keyhex", then one
+//                                        "RECV len fnv" line per message; exits 0
+//                                        LINGER s (default 1) after COUNT messages,
+//                                        1 on timeout
+//   stp_peer client PORT SECONDS SIZE..  sends one message of each SIZE in turn and
+//                                        waits for each to be returned (a first
+//                                        argument mNNN sets max_udp_payload, then kHEX
+//                                        the server public key, Cursus app, then
+//                                        "plain" for no app, then aN to offer N app IDs
+//                                        (the real one last), then rN to wait for N
+//                                        received replies before exiting); prints
+//                                        "SEND len fnv", "FIRST_REPAIR len us T" (first repair
+//                                        symbol framed) and "RETURNED len fnv ms N reason R";
+//                                        "g COUNT SIZE" asks a Brevis stp_bulk_peer for COUNT
+//                                        messages of SIZE bytes (RECV lines, "DOWNLOADED");
+//                                        exits 0 when all returned, 3 on timeout
+// Public API only (stp_eight/stp/package.8); the client never listens and
+// counts STP_EVENT_RELEASED (config release_events) as "returned".
+// Build: 8.exe stp_eight/tests/stp_peer.8 -out build/tests/stp_peer
+#import stp "../stp"
+#import fmt "format"
+#import os "os"
+#import "crash_handler"
+using #import _ "../stp/connection"
+using #import _ "../stp/send/multi"
+using #import _ "../stp/pq_server"
+using #import _ "../stp/endpoint"
+
+type Node struct {
+    memory *stp.Stp_Memory
+    ctx *stp.Stp_Ctx
+    identity stp.Stp_Endpoint_Identity
+    port uint64
+    hash [64]uint8
+    connected bool
+    received uint64
+    returned uint64
+    reason uint64
+    connects uint64
+    refused uint64
+    failed bool
+    // Server replies the transport refused (a full reply lane, or an association
+    // a pqIK3 migration replaced): retried each step, in order per association.
+    pending [64]Pending
+}
+
+type Pending struct {
+    used bool
+    hash [64]uint8
+    data []uint8
+    since uint64
+}
+
+#local var node Node
+#local var max_udp uint64 = 0
+
+#local func number(s string) uint64 {
+    var v uint64 = 0
+    for i := 0; i < s.count { v = v * 10 + (s[i] - '0').(uint64); i += 1 }
+    return v
+}
+
+// Application id offered by the client; kHEX selects Cursus (a Cursus test
+// server offers no other application).
+var app_id uint64 = 0
+// "aN" argument: configure N application IDs (2..64; a Noise IK client with more than
+// 32 fails its connect with CONNECT_FAILED).
+var app_count uint64 = 0
+// A cursus server replies to each message with its length (Rust peer.rs protocol).
+var reply_length = false
+var echo_back = false
+
+#local func hex(c uint8) uint64 {
+    if c >= 'a' { return (c - 'a' + 10).(uint64) }
+    if c >= 'A' { return (c - 'A' + 10).(uint64) }
+    return (c - '0').(uint64)
+}
+
+#local func secret(key uint8, out [*]uint8) void {
+    for i := 0.(uint64); i < 32 { out[i] = (key * 37 + i.(uint8) * 11 + 5).(uint8); i += 1 }
+}
+
+#local func fill(p [*]uint8, len uint64) void {
+    for i := 0.(uint64); i < len { p[i] = ((i * 131 + (i >> 9) + len) % 251).(uint8); i += 1 }
+}
+
+#local func fnv(p [*]uint8, len uint64) uint64 {
+    var h uint64 = 0xcbf29ce484222325
+    for i := 0.(uint64); i < len { h = (h ^ p[i].(uint64)) * 0x100000001b3; i += 1 }
+    return h
+}
+
+#local func start(n *Node, key uint8) void {
+    n.memory = stp.stp_memory_init(1 << 30, 1 << 29)
+    assert(n.memory != null)
+    var c stp.Stp_Context_Config
+    stp.stp_context_config_default(*c, 33554560)
+    stp.stp_transport_config_default(*c.tuning)
+    if app_id != 0 { c.tuning.applications.count = 1; c.tuning.applications.ids[0] = app_id }
+    // aN: N application IDs, N-1 fillers first (distinct per side: key) and the real one last (slot N).
+    if app_count > 1 {
+        var real = c.tuning.applications.ids[0]
+        c.tuning.applications.count = app_count
+        for var i uint64 = 0; i + 1 < app_count { c.tuning.applications.ids[i] = 0x5a5a000000000001 + (key.(uint64) << 32) + i; i += 1 }
+        c.tuning.applications.ids[app_count - 1] = real
+    }
+    c.tuning.maximum = 33554560
+    c.tuning.max_udp_payload = max_udp
+    c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 2048; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
+    c.peers = peer_slots
+    c.release_events = true
+    c.pq_migration_interval_ns = migrate_ms * 1000000
+    c.ip[15] = 1
+    n.ctx = stp.stp_context_init(n.memory, *c)
+    assert(n.ctx != null)
+    n.port = stp.stp_local_port(n.ctx)
+    n.identity.magic = stp.STP_MAGIC1_NOISE
+    secret(key, n.identity.secret.data)
+    stp.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
+}
+
+// Repair symbols this node has framed so far (live unit counters plus completed
+// units), for the client's FIRST_REPAIR time-to-first-repair line.
+#local func repairs(n *Node) uint64 {
+    var e = stp.stp_endpoint(n.ctx)
+    var total uint64 = 0
+    for i := 0.(uint64); i < e.peers.count.(uint64) {
+        var p = *e.peers[i]
+        if p.connection != null {
+            var c = p.connection.(*Stp_Connection)
+            for qi := 0.(uint64); qi < c.send.count {
+                var q = stp_send_at[Stp_Send_Queue](c.send.queues, qi)
+                total += q.stats_repairs + q.event_info.repairs_emitted
+                qi += 1
+            }
+        }
+        i += 1
+    }
+    return total
+}
+
+// Sends a server reply. A refused send is legal (stp_send_message_queued:
+// "False: unknown association, or its queue is full"): park it instead of
+// asserting (Eight traps a failed assert with ud2: the SIGILL), as Rust's serve
+// loop retries try_send. Other associations' events keep flowing meanwhile.
+#local func reply(n *Node, hash [*]uint8, data []uint8) void {
+    var free = n.pending.count.(uint64)
+    var queued = false
+    for var i uint64 = 0; i < n.pending.count.(uint64) {
+        if n.pending[i].used && same_hash(n.pending[i].hash.data, hash) { queued = true }
+        if !n.pending[i].used && free == n.pending.count.(uint64) { free = i }
+        i += 1
+    }
+    if !queued && stp.stp_send_message_queued(n.ctx, hash, data, 0, 0, 78) {
+        stp.stp_free(n.ctx, data.data)
+        return
+    }
+    if free == n.pending.count.(uint64) {
+        fmt.Println("REPLY_DROPPED {} full", data.count)
+        stp.stp_free(n.ctx, data.data)
+        return
+    }
+    var q = *n.pending[free]
+    q.used = true
+    for b := 0.(uint64); b < 64 { q.hash[b] = hash[b]; b += 1 }
+    q.data = data
+    q.since = stp.stp_now()
+}
+
+#local func same_hash(a [*]uint8, b [*]uint8) bool {
+    for i := 0.(uint64); i < 64 { if a[i] != b[i] { return false }; i += 1 }
+    return true
+}
+
+// True while hash names a live association (stp_send_message_queued's lookup).
+#local func association_live(n *Node, hash [*]uint8) bool {
+    for var i uint64 = 0; i < n.ctx.peer_capacity {
+        var p = *n.ctx.peers[i]
+        if p.live && same_hash(p.hash.data, hash) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Retries parked replies oldest first per association (a later one of the same
+// association waits). One to an association that is gone (replaced, closed)
+// drops at once; any other after 2 s (an exited client stays live until idle).
+#local func flush_pending(n *Node) void {
+    var now = stp.stp_now()
+    for var i uint64 = 0; i < n.pending.count.(uint64) {
+        var q = *n.pending[i]
+        var first = q.used
+        for var j uint64 = 0; first && j < n.pending.count.(uint64) {
+            var o = *n.pending[j]
+            if j != i && o.used && o.since < q.since && same_hash(o.hash.data, q.hash.data) { first = false }
+            j += 1
+        }
+        if first {
+            var ok = stp.stp_send_message_queued(n.ctx, q.hash.data, q.data, 0, 0, 78)
+            if ok || !association_live(n, q.hash.data) || now - q.since >= 2000000000 {
+                if !ok && now - q.since >= 2000000000 { fmt.Println("REPLY_DROPPED {} expired", q.data.count) }
+                if !ok && now - q.since < 2000000000 { fmt.Println("REPLY_DROPPED {} gone", q.data.count) }
+                stp.stp_free(n.ctx, q.data.data)
+                q.used = false
+            }
+        }
+        i += 1
+    }
+}
+
+#local func step(n *Node) void {
+    // The coarse driver: ingest, epoch, and a short sleep when idle.
+    stp.stp_pump(n.ctx, stp.stp_now() + 1000000)
+    flush_pending(n)
+    for var e = stp.stp_next_event(n.ctx); e != null {
+        if e.kind == stp.STP_EVENT_CONNECTED { n.connected = true; n.hash = e.handshake_hash; n.connects += 1; fmt.Println("CONNECTED_EVENT {}", n.connects) }
+        if e.kind == stp.STP_EVENT_DISCONNECTED { n.connected = false }
+        if e.kind == stp.STP_EVENT_CONNECT_FAILED { n.failed = true; fmt.Println("CONNECT_FAILED reason {}", e.reason) }
+        if e.kind == stp.STP_EVENT_RECEIVED {
+            n.received += 1
+            fmt.Println("RECV {} {}", e.data.count, fnv(e.data.data, e.data.count.(uint64)))
+            var len = e.data.count.(uint64)
+            if reply_length {
+                // A cursus server answers each message with its 8-byte LE length, as the
+                // Rust test peer (peer.rs) does, so a Rust client can pace its sends.
+                var answer = stp.stp_try_alloc(n.ctx, 8)
+                if answer.data == null { fmt.Println("REPLY_DROPPED 8 memory") }
+                if answer.data != null {
+                    for b := 0.(uint64); b < 8 { answer[b] = (len >> (8 * b)).(uint8); b += 1 }
+                    reply(n, e.handshake_hash.data, answer)
+                }
+            }
+            if echo_back {
+                // A server must survive memory pressure: drop the reply, not the process.
+                var copy = stp.stp_try_alloc(n.ctx, len)
+                if copy.data == null { fmt.Println("REPLY_DROPPED {} memory", len) }
+                if copy.data != null {
+                    for b := 0.(uint64); b < len { copy[b] = e.data[b]; b += 1 }
+                    reply(n, e.handshake_hash.data, copy)
+                }
+            }
+        }
+        if e.kind == stp.STP_EVENT_RELEASED { n.returned += 1; n.reason = e.reason }
+        if e.kind == stp.STP_EVENT_DISCONNECTED { fmt.Println("DISCONNECTED") }
+        stp.stp_free_event(e)
+        e = stp.stp_next_event(n.ctx)
+    }
+    if n.ctx.peers_refused != n.refused { n.refused = n.ctx.peers_refused; fmt.Println("PEERS_REFUSED {}", n.refused) }
+}
+
+var pq_server = false
+var migrate_ms uint64 = 0 // xMS argument: pqIK3 self-migration interval (0 = default hour)
+var peer_slots uint64 = 2 // server "pNN" argument: peer table size, for many concurrent clients
+
+func main(args []string) void {
+    // Report a crash (kind, faulting address, backtrace) on stderr.
+    crash_handler.InstallDefault()
+    if args.count >= 4 && args[1] == "server" {
+        // A trailing "cursus" offers the Cursus application, for Rust/Brevis clients.
+        if args[args.count - 1] == "cursus" { app_id = 0xd6647f915c394a7c; reply_length = true }
+        // "echo" (before cursus) echoes whole messages instead (C cpeer clients).
+        for a := 2.(uint64); a < args.count.(uint64) { if args[a] == "echo" { reply_length = false; echo_back = true }; a += 1 }
+        for a := 4.(uint64); a < args.count.(uint64) { if args[a].count > 1 && args[a][0] == 'p' && args[a][1] >= '0' && args[a][1] <= '9' { peer_slots = number(args[a][1:]) }; a += 1 }
+        for a := 4.(uint64); a < args.count.(uint64) { if args[a].count > 1 && args[a][0] == 'a' && args[a][1] >= '0' && args[a][1] <= '9' { app_count = number(args[a][1:]) }; a += 1 }
+        // "tNN": cap the package's peer table at NN entries (below the endpoint's
+        // peer slots + 1), standing in for a table that stale entries filled, so
+        // a test reaches the refusal path (package.8 refuse_peer).
+        var table_cap uint64 = 0
+        for a := 4.(uint64); a < args.count.(uint64) { if args[a].count > 1 && args[a][0] == 't' && args[a][1] >= '0' && args[a][1] <= '9' { table_cap = number(args[a][1:]) }; a += 1 }
+        start(*node, 2)
+        if table_cap != 0 && table_cap < node.ctx.peer_capacity { node.ctx.peer_capacity = table_cap }
+        // "pq" anywhere after COUNT: listen with a pqIK3 identity instead (the
+        // printed key is its 32-byte id, for a kHEX pq client).
+        var server_pq [1]stp.Stp_Pq3_Identity
+        for a := 4.(uint64); a < args.count.(uint64) { if args[a] == "pq" { pq_server = true }; a += 1 }
+        if pq_server {
+            var seed [128]uint8
+            for i := 0.(uint64); i < 128 { seed[i] = (i * 31 + 3).(uint8); i += 1 }
+            stp.stp_pq3_identity_from_seed(*(server_pq[0]), seed.data)
+            stp.stp_pq3_endpoint_identity(*node.identity, *(server_pq[0]))
+        }
+        assert(stp.stp_try_listen(node.ctx, *node.identity))
+        // Second field: the server public key (hex), for a Rust client (kHEX peers).
+        var public = node.identity.public_key
+        var digits = "0123456789abcdef"
+        var text [64]uint8
+        for i := 0.(uint64); i < 32 { text[2 * i] = digits[public[i] >> 4]; text[2 * i + 1] = digits[public[i] & 15]; i += 1 }
+        fmt.Println("STP_ADDRESS {} {}", node.port, text[:].(string))
+        var deadline = stp.stp_now() + number(args[2]) * 1000000000
+        var count = number(args[3])
+        for node.received < count {
+            if stp.stp_now() > deadline {
+                fmt.Println("TIMEOUT received {} malformed {}", node.received, stp.stp_endpoint(node.ctx).malformed)
+                var srv = stp.stp_endpoint(node.ctx).pq_server
+                if srv != null { fmt.Println("PQ_STATS {} {} {} {} {} {} {} {}", srv.stats[0], srv.stats[1], srv.stats[2], srv.stats[3], srv.stats[4], srv.stats[5], srv.stats[6], srv.stats[7]) }
+                os.Exit(1)
+            }
+            step(*node)
+        }
+        // Linger so the last ACKs reach the sender (optional LINGER seconds, default 1).
+        // A receiver decodes after k symbols, but the sender only releases a FEC unit
+        // once it has sent its planned tail and seen k+2 delivered (send/queue.8
+        // stp_send_delay_done, sealed by send/repair.8 stp_send_close_root); at the
+        // 175-byte floor under loss that takes seconds, and a vanished receiver
+        // leaves it with no ACK clock, so it never releases the message.
+        var linger_s uint64 = 1
+        if args.count >= 5 && args[4][0] >= '0' && args[4][0] <= '9' { linger_s = number(args[4]) }
+        var linger = stp.stp_now() + linger_s * 1000000000
+        for stp.stp_now() < linger { step(*node) }
+        fmt.Println("DONE received {}", node.received)
+        var srv = stp.stp_endpoint(node.ctx).pq_server
+        if srv != null { fmt.Println("PQ_KEYFETCH {}", srv.key_fetches) }
+        os.Exit(0)
+    }
+    if args.count >= 5 && args[1] == "client" {
+        var first = 4
+        if args[4].count > 1 && args[4][0] == 'm' { max_udp = number(args[4][1:]); first = 5 }
+        // kHEX (64 hex digits) after mNNN: the server's public key instead of the
+        // fixed test key, to send through a relay to another STP server.
+        var server_key = false
+        var key_hex string
+        if args.count > first + 1 && args[first].count == 65 && args[first][0] == 'k' { server_key = true; key_hex = args[first][1:]; first += 1; app_id = 0xd6647f915c394a7c }
+        // "pq" after kHEX: the key is a pqIK3 identity id; connect from a pq identity.
+        var pq = false
+        if server_key && args.count > first + 1 && args[first] == "pq" { pq = true; first += 1 }
+        // "plain" after kHEX: a foreign server without the Cursus app (e.g. Brevis stpload).
+        if server_key && args.count > first + 1 && args[first] == "plain" { app_id = 0; first += 1 }
+        // aN after kHEX/pq/plain: offer N application IDs, the real one last.
+        if args.count > first + 1 && args[first].count > 1 && args[first][0] == 'a' { app_count = number(args[first][1:]); first += 1 }
+        // rN: after sending, wait until N messages have been received (a server's replies).
+        var want_received uint64 = 0
+        if args.count > first + 1 && args[first].count > 1 && args[first][0] == 'r' { want_received = number(args[first][1:]); first += 1 }
+        // xMS: self-migrate every MS milliseconds (pq initiator).
+        if args.count > first + 1 && args[first].count > 1 && args[first][0] == 'x' { migrate_ms = number(args[first][1:]); first += 1 }
+        start(*node, 1)
+        var address stp.Stp_Endpoint_Address
+        address.ip[15] = 1; address.port = number(args[2]); address.magic = stp.STP_MAGIC1_NOISE
+        var pq_identity [1]stp.Stp_Pq3_Identity
+        if pq {
+            var seed [128]uint8
+            for i := 0.(uint64); i < 128 { seed[i] = (i * 29 + 7).(uint8); i += 1 }
+            stp.stp_pq3_identity_from_seed(*(pq_identity[0]), seed.data)
+            stp.stp_pq3_endpoint_identity(*node.identity, *(pq_identity[0]))
+            address.magic = stp.STP_PQ3_MAGIC1
+        }
+        if server_key {
+            for i := 0.(uint64); i < 32 { address.public_key.data[i] = (hex(key_hex[2 * i]) * 16 + hex(key_hex[2 * i + 1])).(uint8); i += 1 }
+        } else {
+            var server_secret [32]uint8
+            secret(2, server_secret.data)
+            stp.stp_x25519_public(server_secret.data, address.public_key.data)
+        }
+        var c0 = stp.stp_now()
+        assert(stp.stp_try_connect(node.ctx, *node.identity, *address))
+        var deadline = stp.stp_now() + number(args[3]) * 1000000000
+        for !node.connected {
+            if stp.stp_now() > deadline { fmt.Println("TIMEOUT connect"); os.Exit(1) }
+            step(*node)
+            // A Noise IK client with more than 32 application IDs cannot connect.
+            if node.failed && !pq && app_count > 32 { fmt.Println("CONNECT_REFUSED ik applications {}", app_count); os.Exit(4) }
+            if node.failed {
+                // A pq KeyFetch is sent once and a server answers at most six
+                // per source address per burst (PROTOCOL.md 3.1, 64 KiB/IP):
+                // clients started together on one host must retry, as the
+                // spec leaves to the application. Back off 100-355 ms.
+                node.failed = false
+                var again = stp.stp_now() + 100000000 + ((stp.stp_now() >> 10) & 255) * 1000000
+                for stp.stp_now() < again { step(*node) }
+                for !stp.stp_try_connect(node.ctx, *node.identity, *address) {
+                    if stp.stp_now() > deadline { fmt.Println("TIMEOUT connect"); os.Exit(1) }
+                    step(*node)
+                }
+            }
+        }
+        fmt.Println("CONNECTED ms {}", (stp.stp_now() - c0) / 1000000)
+        // Let path discovery settle the TU before planning messages.
+        var settle = stp.stp_now() + 2000000000
+        for stp.stp_now() < settle { step(*node) }
+        for a := first; a < args.count {
+            if args[a] == "g" && a + 2 < args.count {
+                // g COUNT SIZE: ask a Brevis stp_bulk_peer to send COUNT messages of SIZE
+                // bytes ("G" count size, 8-byte LE each) and wait for all of them.
+                var count = number(args[a + 1])
+                var size = number(args[a + 2])
+                var request = stp.stp_alloc(node.ctx, 17)
+                request[0] = 71
+                for b := 0.(uint64); b < 8 { request[1 + b] = (count >> (8 * b)).(uint8); request[9 + b] = (size >> (8 * b)).(uint8); b += 1 }
+                var goal = node.received + count
+                var g0 = stp.stp_now()
+                assert(stp.stp_send_message_queued(node.ctx, node.hash.data, request, 0, 0, 77))
+                stp.stp_free(node.ctx, request.data)
+                for node.received < goal {
+                    if stp.stp_now() > deadline { fmt.Println("TIMEOUT download {}", size); os.Exit(3) }
+                    step(*node)
+                }
+                fmt.Println("DOWNLOADED {} x {} ms {}", count, size, (stp.stp_now() - g0) / 1000000)
+                a += 3
+                continue
+            }
+            if args[a] == "hold" && a + 1 < args.count {
+                // hold S: stay connected S seconds, one 1000-byte message in flight at a
+                // time, then the migration counters and event counts.
+                var until = stp.stp_now() + number(args[a + 1]) * 1000000000
+                var sent uint64 = 0
+                var ok uint64 = 0
+                var outstanding = false
+                var target uint64 = 0
+                for stp.stp_now() < until {
+                    if outstanding && node.returned >= target { outstanding = false; if node.reason == 0 { ok += 1 } }
+                    if !outstanding && node.connected {
+                        var m = stp.stp_alloc(node.ctx, 1000)
+                        fill(m.data, 1000)
+                        if stp.stp_send_message_queued(node.ctx, node.hash.data, m, 0, 0, 77) { sent += 1; outstanding = true; target = node.returned + 1 }
+                        stp.stp_free(node.ctx, m.data)
+                    }
+                    step(*node)
+                }
+                var st Stp_Endpoint_Stats
+                stp_endpoint_stats(stp.stp_endpoint(node.ctx), *st)
+                fmt.Println("HOLD sent {} ok {} connected {} connects {} MIG started {} done {} failed {}", sent, ok, node.connected, node.connects, st.pq_migrations_started, st.pq_migrations, st.pq_migration_failures)
+                a += 2
+                continue
+            }
+            if args[a] == "again" {
+                // "again": disconnect and connect again from the same endpoint (a
+                // pq client then finds the server's keys in its cache).
+                assert(stp.stp_try_disconnect(node.ctx, node.hash.data))
+                for node.connected {
+                    if stp.stp_now() > deadline { fmt.Println("TIMEOUT disconnect"); os.Exit(1) }
+                    step(*node)
+                }
+                var r0 = stp.stp_now()
+                for !stp.stp_try_connect(node.ctx, *node.identity, *address) {
+                    if stp.stp_now() > deadline { fmt.Println("TIMEOUT reconnect"); os.Exit(1) }
+                    step(*node)
+                }
+                for !node.connected {
+                    if stp.stp_now() > deadline { fmt.Println("TIMEOUT reconnect"); os.Exit(1) }
+                    step(*node)
+                }
+                fmt.Println("RECONNECTED ms {}", (stp.stp_now() - r0) / 1000000)
+                a += 1
+                continue
+            }
+            var len = number(args[a])
+            var message = stp.stp_alloc(node.ctx, len)
+            fill(message.data, len)
+            var sum = fnv(message.data, len)
+            var want = node.returned + 1
+            var t0 = stp.stp_now()
+            fmt.Println("SEND {} {}", len, sum)
+            assert(stp.stp_send_message_queued(node.ctx, node.hash.data, message, 0, 0, 77))
+            stp.stp_free(node.ctx, message.data)
+            var base = repairs(*node)
+            var first_repair uint64 = 0
+            for node.returned < want {
+                if stp.stp_now() > deadline { fmt.Println("TIMEOUT returning {}", len); os.Exit(3) }
+                step(*node)
+                if first_repair == 0 && repairs(*node) > base { first_repair = stp.stp_now(); fmt.Println("FIRST_REPAIR {} us {}", len, (first_repair - t0) / 1000) }
+            }
+            fmt.Println("RETURNED {} {} ms {} reason {}", len, sum, (stp.stp_now() - t0) / 1000000, node.reason)
+            a += 1
+        }
+        for node.received < want_received {
+            if stp.stp_now() > deadline { fmt.Println("TIMEOUT received {}", node.received); os.Exit(3) }
+            step(*node)
+        }
+        var linger = stp.stp_now() + 500000000
+        for stp.stp_now() < linger { step(*node) }
+        os.Exit(0)
+    }
+    fmt.Println("usage: stp_peer server SECONDS COUNT [LINGER] | client PORT SECONDS SIZE...")
+    os.Exit(2)
+}

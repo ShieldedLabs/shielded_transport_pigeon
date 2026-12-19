@@ -1,0 +1,70 @@
+// Packet-rate caps (Shielded Labs STP 5.0.0 congestion.rs rate_cap, MIT).
+// RateLimits (wire.lbc Stp_Rate_Limits) sets them; this file enforces the
+// pump-wide outgoing total and the receive meters. The per-connection outgoing
+// cap is folded into the connection's max_pps (stp_cc_local_rate_limit).
+#invocā "fec/math.lbc"
+#invocā "pool_window.lbc"
+#vulgā Stp_Pool;
+#vulgā Stp_Pool_Window;
+#vulgā Stp_Pool_Gate;
+#vulgā Stp_Pool_Conn;
+// One packet, in packet-nanoseconds per second.
+#vulgā prius STP_RATE_CAP_TOKEN = 1000000000;
+// Usage windows of the outgoing total close every 100 ms; the level is recomputed every 10 ms.
+#vulgā prius STP_OUT_WINDOW_NS = 100000000;
+// Receive-side meter. Credit refills at pps up to max(pps / 10, 4) packets (100
+// ms of the cap, at least the sender's four-packet catch-up burst). Every packet
+// takes one credit, if necessary as debt up to max(pps / 10, 8) packets, and a
+// packet that arrives without a whole credit is over the cap: delivered, but
+// reported to the peer as CE. A zero cap earns nothing: every packet is over it.
+#vulgā plexus Stp_Receive_Cap { n64 level; n64 last_ns; n64 started; }
+// Accounts one received packet; 0 when it is over pps.
+#vulgā prōcēdūra stp_receive_cap_admit(@Stp_Receive_Cap r; n64 pps; n64 now; -> n1;) {
+    pps = stp_math_min(pps, 1000000000,); // far above any reachable rate; no overflow below
+    n64 credit = 0; n64 debt = STP_RATE_CAP_TOKEN;
+    sī pps != 0 { credit = stp_math_max(pps / 10, 4,) * STP_RATE_CAP_TOKEN; debt = stp_math_max(pps / 10, 8,) * STP_RATE_CAP_TOKEN; }
+    sī r.started% == 0 { r.started% = 1; r.level% = debt + credit; r.last_ns% = now; }
+    n64 earned = stp_math_mul(pps, stp_math_sub(now, r.last_ns%,),);
+    r.last_ns% = stp_math_max(r.last_ns%, now,);
+    r.level% = stp_math_min(stp_math_add(r.level%, earned,), debt + credit,);
+    n1 within = r.level% >= debt + STP_RATE_CAP_TOKEN;
+    r.level% = stp_math_sub(r.level%, STP_RATE_CAP_TOKEN,);
+    #refer within;
+}
+// Pump-wide outgoing cap: one level (micro-packets/s) that bounds every
+// connection's rate, chosen so the connections together stay within the total.
+// window_ns: start of the open usage window, zero while there is no cap;
+// measured: a usage window has closed since the cap appeared.
+#vulgā plexus Stp_Out_Total { n64 level_upps; n64 next_ns; n64 window_ns; n64 measured; }
+// What one endpoint shares between its connections: the outgoing level and the
+// incoming total meter. call/entered_ns: the owner's public pump call counter
+// and its entry time (Rust service_call/service_entered_ns).
+// pool: the pump's pool window (V7-6, pool_window.lbc); enabled by a pump that runs its passes.
+#vulgā plexus Stp_Rate_Share { Stp_Out_Total out; Stp_Receive_Cap in_total; n64 call; n64 entered_ns; Stp_Pool pool; }
+#vulgā prōcēdūra stp_out_total_init(@Stp_Out_Total t;) { t.level_upps% = 0xffffffffffffffff; t.next_ns% = 0; t.window_ns% = 0; t.measured% = 0; }
+#vulgā prōcēdūra stp_rate_share_init(@Stp_Rate_Share s;) { stp_out_total_init(s.out,); s.in_total.level% = 0; s.in_total.last_ns% = 0; s.in_total.started% = 0; s.call% = 0; s.entered_ns% = 0;
+    // full: the network charge of a full 1500-byte packet (stp_cc_network_charge(1500)).
+    stp_pool_init(s.pool, 1500 + 48,); }
+// First step of OutTotal::update. Returns (phase, elapsed): phase 0 leaves
+// everything as it is; otherwise the caller visits every connected connection
+// with stp_out_share_visit(phase) and then calls stp_out_total_finish. Phase 1:
+// the cap appeared (usage counted from now), 2: a usage window closed, 3: neither.
+#vulgā prōcēdūra stp_out_total_begin(@Stp_Out_Total t; n64 have_total; n64 now; -> n64; n64;) {
+    sī have_total == 0 { sī t.window_ns% != 0 { stp_out_total_init(t,); } #refer (0, 0,); }
+    sī now < t.next_ns% { #refer (0, 0,); }
+    t.next_ns% = stp_math_add(now, STP_OUT_WINDOW_NS / 10,);
+    n64 first = t.window_ns% == 0; n64 elapsed = stp_math_sub(now, t.window_ns%,);
+    n64 roll = first == 0 && elapsed >= STP_OUT_WINDOW_NS;
+    sī first || roll { t.window_ns% = stp_math_max(now, 1,); t.measured% = roll; }
+    sī first { #refer (1, elapsed,); }
+    sī roll { #refer (2, elapsed,); }
+    #refer (3, elapsed,);
+}
+// Step of the max-min fair level over the demands in ascending order: with
+// claimants left and left_upps to share, a demand at least the equal share (or
+// the last one) sets the level. Returns (done, level, left).
+#vulgā prōcēdūra stp_out_total_fair_step(n64 demand; n64 claimants; n64 left; -> n1; n64; n64;) {
+    n64 fair = left / claimants;
+    sī demand >= fair || claimants == 1 { #refer (1, stp_math_max(fair, 1,), left,); }
+    #refer (0, 0, left - demand,);
+}

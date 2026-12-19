@@ -1,0 +1,281 @@
+// GF256 arithmetic for the Wirehair polynomial 0x14d (not AES's polynomial).
+// Copyright (c) 2012-2018 Christopher A. Taylor. BSD-3-Clause; see license.
+prius wh_gf_mul ā scāpō "gf256_mul.table";
+prius wh_gf_inv ā scāpō "gf256_inv.table";
+#vulgā prōcēdūra stp_wh_gf_mul(n64 a; n64 b; -> n64;)
+{ #refer wh_gf_mul[(b << 8) | a]%; }
+#vulgā prōcēdūra stp_wh_gf_inv(n64 a; -> n64;)
+{ #refer wh_gf_inv[a]%; }
+#sī (TARGET_CPU_AMD64)
+#invocā "../../fulcra/stp_gf256_amd64.lbc"
+#fīnis
+#vulgā prōcēdūra stp_wh_xor(@n8 out; @n8 src; n64 len;)
+{
+ #sī (TARGET_CPU_AMD64)
+ stp_gf256_amd64_xor(out, src, len,);
+ #nisī
+ stp_wh_xor_portable(out, src, len,);
+ #fīnis
+}
+#vulgā prōcēdūra stp_wh_xor_portable(@n8 out; @n8 src; n64 len;)
+{
+ n64 i = 0;
+ // Align the destination once; source loads stay within the supplied extent.
+ dum i < len && (((n64)out + i) & 7) { (out + (@n8)i)% ^= (src + (@n8)i)%; i += 1; }
+ n64 phase = ((n64)src + i) & 7;
+ sī phase == 0 {
+  dum i + 32 <= len {
+   ((@n64)(out + (@n8)i))% ^= ((@n64)(src + (@n8)i))%;
+   ((@n64)(out + (@n8)(i + 8)))% ^= ((@n64)(src + (@n8)(i + 8)))%;
+   ((@n64)(out + (@n8)(i + 16)))% ^= ((@n64)(src + (@n8)(i + 16)))%;
+   ((@n64)(out + (@n8)(i + 24)))% ^= ((@n64)(src + (@n8)(i + 24)))%; i += 32;
+  }
+  dum i + 8 <= len { ((@n64)(out + (@n8)i))% ^= ((@n64)(src + (@n8)i))%; i += 8; }
+ } aliter sī len - i >= 24 {
+  // An 8-byte lead puts the first aligned source word inside the extent.
+  n64 stop = i + 8;
+  dum i < stop { (out + (@n8)i)% ^= (src + (@n8)i)%; i += 1; }
+  n64 shift = phase * 8; n64 lo = ((@n64)(src + (@n8)(i - phase)))%;
+  // Both aligned funnel words must fit, not only the 8 output bytes.
+  dum len - i >= 16 {
+   n64 hi = ((@n64)(src + (@n8)(i - phase + 8)))%;
+   ((@n64)(out + (@n8)i))% ^= (lo >> shift) | (hi << (64 - shift)); lo = hi; i += 8;
+  }
+ }
+ dum i < len { (out + (@n8)i)% ^= (src + (@n8)i)%; i += 1; }
+}
+// out = src[0] ^ src[1] ^ ... ^ src[count-1] over len bytes, srcs holding the
+// source addresses (count >= 1; out may be srcs[0] itself but must not
+// otherwise overlap a source). One pass over
+// up to four sources per chunk, so a copy plus k block XORs costs k+1 block
+// reads and one write instead of 2k+2 reads and k+1 writes; the solver is
+// memory-bound on the D1 (no L2). Misaligned blocks fall back to copy + XOR.
+// Block copy: unaligned SSE2 on AMD64 (block lengths are rarely a multiple of 8,
+// so the generic copy mostly takes its funnel-shift path).
+#vulgā prōcēdūra stp_wh_copy(@n8 out; @n8 src; n64 len;)
+{
+ #sī (TARGET_CPU_AMD64)
+ stp_gf256_amd64_copy_unaligned(out, src, len,);
+ #nisī
+ memoriam_duplicā([]n8.{.i=out;.m=len;},[]n8.{.i=src;.m=len;},);
+ #fīnis
+}
+#vulgā prōcēdūra stp_wh_xor_gather(@n8 out; []n64 srcs; n64 count; n64 len;)
+{
+ #sī (TARGET_CPU_AMD64)
+ // One pass over out for any alignment and length: block lengths are rarely a
+ // multiple of 8, which sent the word path below to memcpy plus a pass per source.
+ stp_gf256_amd64_xor_set(out, srcs.i, count, len,);
+ #nisī
+ n64 any = (n64)out | len; dum n64 k = 0; k < count { any |= srcs[k]%; k += 1; }
+ sī any & 7 {
+  sī (n64)out != srcs[0]% { memoriam_duplicā([]n8.{.i=out;.m=len;},[]n8.{.i=(@n8)srcs[0]%;.m=len;},); }
+  dum n64 k = 1; k < count { stp_wh_xor(out, (@n8)srcs[k]%, len,); k += 1; }
+  #refer;
+ }
+ n64 k = 0;
+ dum k < count {
+  n64 m = count - k; sī m > 4 { m = 4; }
+  @n8 a = (@n8)srcs[k]%; @n8 b = a; @n8 c = a; @n8 d = a;
+  sī m > 1 { b = (@n8)srcs[k + 1]%; } sī m > 2 { c = (@n8)srcs[k + 2]%; } sī m > 3 { d = (@n8)srcs[k + 3]%; }
+  n64 w = 0; @n8 o = out;
+  sī k == 0 {
+   sī m == 1 { dum w < len { ((@n64)(o + (@n8)w))% = ((@n64)(a + (@n8)w))%; w += 8; } }
+   aliter sī m == 2 { dum w < len { ((@n64)(o + (@n8)w))% = ((@n64)(a + (@n8)w))% ^ ((@n64)(b + (@n8)w))%; w += 8; } }
+   aliter sī m == 3 { dum w < len { ((@n64)(o + (@n8)w))% = ((@n64)(a + (@n8)w))% ^ ((@n64)(b + (@n8)w))% ^ ((@n64)(c + (@n8)w))%; w += 8; } }
+   nisī { dum w < len { ((@n64)(o + (@n8)w))% = ((@n64)(a + (@n8)w))% ^ ((@n64)(b + (@n8)w))% ^ ((@n64)(c + (@n8)w))% ^ ((@n64)(d + (@n8)w))%; w += 8; } }
+  } nisī {
+   sī m == 1 { dum w < len { ((@n64)(o + (@n8)w))% ^= ((@n64)(a + (@n8)w))%; w += 8; } }
+   aliter sī m == 2 { dum w < len { ((@n64)(o + (@n8)w))% ^= ((@n64)(a + (@n8)w))% ^ ((@n64)(b + (@n8)w))%; w += 8; } }
+   aliter sī m == 3 { dum w < len { ((@n64)(o + (@n8)w))% ^= ((@n64)(a + (@n8)w))% ^ ((@n64)(b + (@n8)w))% ^ ((@n64)(c + (@n8)w))%; w += 8; } }
+   nisī { dum w < len { ((@n64)(o + (@n8)w))% ^= ((@n64)(a + (@n8)w))% ^ ((@n64)(b + (@n8)w))% ^ ((@n64)(c + (@n8)w))% ^ ((@n64)(d + (@n8)w))%; w += 8; } }
+  }
+  k += m;
+ }
+ #fīnis
+}
+// Dense-row step: value ^= a (na >= 1) ^ b (na == 2), then rhs ^= value, in one
+// pass (four block reads and two writes instead of six and three).
+#vulgā prōcēdūra stp_wh_xor_step(@n8 value; @n8 rhs; @n8 a; @n8 b; n64 na; n64 len;)
+{
+ sī na == 0 { stp_wh_xor(rhs, value, len,); #refer; }
+ sī na == 1 { b = a; }
+ sī ((n64)value | (n64)rhs | (n64)a | (n64)b | len) & 7 {
+  stp_wh_xor(value, a, len,); sī na == 2 { stp_wh_xor(value, b, len,); } stp_wh_xor(rhs, value, len,); #refer;
+ }
+ n64 w = 0;
+ sī na == 1 {
+  dum w < len { n64 v = ((@n64)(value + (@n8)w))% ^ ((@n64)(a + (@n8)w))%; ((@n64)(value + (@n8)w))% = v; ((@n64)(rhs + (@n8)w))% ^= v; w += 8; }
+ } nisī {
+  dum w < len { n64 v = ((@n64)(value + (@n8)w))% ^ ((@n64)(a + (@n8)w))% ^ ((@n64)(b + (@n8)w))%; ((@n64)(value + (@n8)w))% = v; ((@n64)(rhs + (@n8)w))% ^= v; w += 8; }
+ }
+}
+prōcēdūra intexenda wh_scaled_word(@n8 table; n64 x; -> n64;)
+{
+ #refer (n64)(table + (@n8)(x & 255))%
+  | ((n64)(table + (@n8)((x >> 8) & 255))% << 8)
+  | ((n64)(table + (@n8)((x >> 16) & 255))% << 16)
+  | ((n64)(table + (@n8)((x >> 24) & 255))% << 24)
+  | ((n64)(table + (@n8)((x >> 32) & 255))% << 32)
+  | ((n64)(table + (@n8)((x >> 40) & 255))% << 40)
+  | ((n64)(table + (@n8)((x >> 48) & 255))% << 48)
+  | ((n64)(table + (@n8)(x >> 56))% << 56);
+}
+// RV64 leaf for the aligned-destination body of muladd: out (8-aligned) ^= table[src] for
+// `words` 8-byte words (words >= 1). Source is read bytewise, so it needs no alignment
+// (misaligned loads trap on this kernel). ISA1 (C906) uses XTheadMemIdx th.lrbu for the
+// table lookup; STP_WH_BASE_RV64 or ISA2 use base RV64I. x8..x21 are reserved by the
+// pointer, count and ten scratch arguments; the leaf never touches sp.
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#sī (TARGET_CPU_RV_SRISA1 & ^STP_WH_BASE_RV64)
+prōcēdūra compīlāta stp_wh_rv64_muladd_words(@n8 out; @n8 src; @n8 table; n64 words;
+   n64 z0; n64 z1; n64 z2; n64 z3; n64 z4; n64 z5; n64 z6; n64 z7; n64 z8; n64 z9;)
+***
+stp_wh_rv64_muladd_loop:
+   lbu x13 0(x9)
+   lbu x14 1(x9)
+   lbu x15 2(x9)
+   lbu x16 3(x9)
+   lbu x17 4(x9)
+   lbu x18 5(x9)
+   lbu x19 6(x9)
+   lbu x20 7(x9)
+   .word 0x80d5468b // th.lrbu x13 x10 x13 0
+   .word 0x80e5470b // th.lrbu x14 x10 x14 0
+   .word 0x80f5478b // th.lrbu x15 x10 x15 0
+   .word 0x8105480b // th.lrbu x16 x10 x16 0
+   .word 0x8115488b // th.lrbu x17 x10 x17 0
+   .word 0x8125490b // th.lrbu x18 x10 x18 0
+   .word 0x8135498b // th.lrbu x19 x10 x19 0
+   .word 0x81454a0b // th.lrbu x20 x10 x20 0
+   ld x21 0(x8)
+   slli x14 x14 8
+   slli x15 x15 16
+   slli x16 x16 24
+   slli x17 x17 32
+   slli x18 x18 40
+   slli x19 x19 48
+   slli x20 x20 56
+   xor x21 x21 x13
+   xor x21 x21 x14
+   xor x21 x21 x15
+   xor x21 x21 x16
+   xor x21 x21 x17
+   xor x21 x21 x18
+   xor x21 x21 x19
+   xor x21 x21 x20
+   sd x21 0(x8)
+   addi x8 x8 8
+   addi x9 x9 8
+   addi x11 x11 -1
+   bnez x11 stp_wh_rv64_muladd_loop
+   c.mv sp tp
+   c.ret
+***
+#nisī
+prōcēdūra compīlāta stp_wh_rv64_muladd_words(@n8 out; @n8 src; @n8 table; n64 words;
+   n64 z0; n64 z1; n64 z2; n64 z3; n64 z4; n64 z5; n64 z6; n64 z7; n64 z8; n64 z9;)
+***
+stp_wh_rv64_muladd_loop:
+   lbu x13 0(x9)
+   lbu x14 1(x9)
+   lbu x15 2(x9)
+   lbu x16 3(x9)
+   lbu x17 4(x9)
+   lbu x18 5(x9)
+   lbu x19 6(x9)
+   lbu x20 7(x9)
+   add x13 x13 x10
+   add x14 x14 x10
+   add x15 x15 x10
+   add x16 x16 x10
+   add x17 x17 x10
+   add x18 x18 x10
+   add x19 x19 x10
+   add x20 x20 x10
+   lbu x13 0(x13)
+   lbu x14 0(x14)
+   lbu x15 0(x15)
+   lbu x16 0(x16)
+   lbu x17 0(x17)
+   lbu x18 0(x18)
+   lbu x19 0(x19)
+   lbu x20 0(x20)
+   ld x21 0(x8)
+   slli x14 x14 8
+   slli x15 x15 16
+   slli x16 x16 24
+   slli x17 x17 32
+   slli x18 x18 40
+   slli x19 x19 48
+   slli x20 x20 56
+   xor x21 x21 x13
+   xor x21 x21 x14
+   xor x21 x21 x15
+   xor x21 x21 x16
+   xor x21 x21 x17
+   xor x21 x21 x18
+   xor x21 x21 x19
+   xor x21 x21 x20
+   sd x21 0(x8)
+   addi x8 x8 8
+   addi x9 x9 8
+   addi x11 x11 -1
+   bnez x11 stp_wh_rv64_muladd_loop
+   c.mv sp tp
+   c.ret
+***
+#fīnis
+#fīnis
+#vulgā prōcēdūra stp_wh_muladd(@n8 out; @n8 src; n64 scale; n64 len;)
+{ stp_wh_muladd_dispatch(out, src, scale, len, 1,); }
+// Explicit feature mask only disables SSSE3; it cannot force unsupported ISA.
+// No shared lazy initialization. Small calls avoid CPUID and table setup.
+#vulgā prōcēdūra stp_wh_muladd_dispatch(@n8 out; @n8 src; n64 scale; n64 len; n64 allow_ssse3;)
+{
+ sī scale == 0 || len == 0 { #refer; }
+ sī scale == 1 { stp_wh_xor(out, src, len,); #refer; }
+ #sī (TARGET_CPU_AMD64)
+ // As in the codec contract, source and destination must be disjoint.
+ sī len >= 512 && stp_gf256_amd64_ssse3(allow_ssse3,) {
+  stp_gf256_amd64_muladd_ssse3(out, src, wh_gf_mul[scale << 8], len,); #refer;
+ }
+ #fīnis
+ stp_wh_muladd_portable(out, src, scale, len,);
+}
+#vulgā prōcēdūra stp_wh_muladd_portable(@n8 out; @n8 src; n64 scale; n64 len;)
+{
+ sī scale == 0 { #refer; } sī scale == 1 { stp_wh_xor(out, src, len,); #refer; }
+ @n8 table = wh_gf_mul[scale << 8]; n64 i = 0;
+ dum i < len && (((n64)out + i) & 7) { (out + (@n8)i)% ^= (table + (@n8)(n64)(src + (@n8)i)%)%; i += 1; }
+ #sī ((TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2) & ^STP_WH_PORTABLE)
+ n64 words = (len - i) >> 3;
+ sī words { stp_wh_rv64_muladd_words(out + (@n8)i, src + (@n8)i, table, words, 0,0,0,0,0,0,0,0,0,0,); i += words << 3; }
+ #fīnis
+ sī (((n64)src + i) & 7) == 0 {
+  dum i + 8 <= len { ((@n64)(out + (@n8)i))% ^= wh_scaled_word(table, ((@n64)(src + (@n8)i))%,); i += 8; }
+ }
+ dum i + 8 <= len { ((@n64)(out + (@n8)i))% ^= wh_scaled_word(table, lege_n64_sine_gradū(src + (@n8)i,),); i += 8; }
+ dum i < len { (out + (@n8)i)% ^= (table + (@n8)(n64)(src + (@n8)i)%)%; i += 1; }
+}
+#vulgā prōcēdūra stp_wh_scale(@n8 out; n64 scale; n64 len;)
+{ stp_wh_scale_dispatch(out, scale, len, 1,); }
+// Same gate as muladd: the mask only disables SSSE3; small calls avoid CPUID.
+// scale=1 and len=0 touch nothing; scale=0 zeroes, exactly as the portable kernel.
+#vulgā prōcēdūra stp_wh_scale_dispatch(@n8 out; n64 scale; n64 len; n64 allow_ssse3;)
+{
+ sī scale == 1 || len == 0 { #refer; }
+ #sī (TARGET_CPU_AMD64)
+ sī len >= 512 && stp_gf256_amd64_ssse3(allow_ssse3,) {
+  stp_gf256_amd64_scale_ssse3(out, wh_gf_mul[scale << 8], len,); #refer;
+ }
+ #fīnis
+ stp_wh_scale_portable(out, scale, len,);
+}
+#vulgā prōcēdūra stp_wh_scale_portable(@n8 out; n64 scale; n64 len;)
+{
+ sī scale == 1 { #refer; } @n8 table = wh_gf_mul[scale << 8]; n64 i = 0;
+ dum i < len && (((n64)out + i) & 7) { (out + (@n8)i)% = (table + (@n8)(n64)(out + (@n8)i)%)%; i += 1; }
+ dum i + 8 <= len { ((@n64)(out + (@n8)i))% = wh_scaled_word(table, ((@n64)(out + (@n8)i))%,); i += 8; }
+ dum i < len { (out + (@n8)i)% = (table + (@n8)(n64)(out + (@n8)i)%)%; i += 1; }
+}

@@ -1,0 +1,566 @@
+// End-to-end shipped sender adapter. Immutable caller packet bytes are prepared
+// once; native retry must reuse them without calling packet again for that seq.
+#invocā "queue.lbc"
+#invocā "../statistics.lbc"
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
+#invocā "framing.lbc"
+#invocā "repair.lbc"
+#invocā "planner.lbc"
+#invocā "../wire.lbc"
+#invocā "../fec/adaptive.lbc"
+#invocā "../fec/target.lbc"
+#invocā "../wirehair/codec.lbc"
+#invocā "../wirehair/cache.lbc"
+// Rust FEC_INLINE_MAX_BLOCKS (stp.rs, 19bd30c): a unit of at most this many source
+// blocks is built whole when it starts, with the synchronous solver (one bounded
+// call, ~5x cheaper than the resumable work machine, identical codec state).
+#vulgā prius STP_FEC_INLINE_MAX_BLOCKS = 256;
+// Codec steps between clock reads inside an encode drive loop. One step is a
+// small bounded quantum (64 statements, bulk ops <= STP_WH_WORK_BYTES), so 8
+// steps stay far inside the 400 us budget while cutting the clock reads 8x.
+#vulgā prius STP_ENCODE_CLOCK_STRIDE = 8;
+#vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
+#vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids;
+#vulgā Stp_Send_Frame; #vulgā Stp_Send_Tag; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure;
+#vulgā Stp_Wh_Codec; #vulgā Stp_Frame;
+#vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config;
+#vulgā Stp_Target_Risk_State; #vulgā Stp_Target_Rand_State; #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
+#vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
+// Endpoint-owner-only bounded TX workspace pool. A lease spans one entire
+// incremental solve/symbol operation, never a tick. No locks or allocation.
+#vulgā plexus Stp_Codec_Pool { @n8 data; n64 bytes; []n64 free; []n64 positions; []n64 owners; n64 available; n64 waits; n64 peak; @n8 wait_head; @n8 wait_tail; n64 waiting; }
+#vulgā plexus Stp_Send_Policy {
+   @Stp_Send_Queue q; @StpFecState fec; Stp_Send_Planner planner;
+   Stp_Target_Config cfg; Stp_Target_Risk_State risk; Stp_Send_Exposure exposure;
+   Stp_Wh_Codec codec; Stp_Send_Frame frame; Stp_Send_Rescue rescue; Stp_Frame scan;
+   Stp_Target_Plan plan; Stp_Target_Tail_Plan tail;
+   @n8 workspace; n64 workspace_bytes; @n8 symbol; n64 symbol_capacity;
+   @n8 codec_pool; n64 codec_lease; n64 codec_cached;
+   @n8 codec_wait_prev; @n8 codec_wait_next; n64 codec_waiting;
+   @Stp_Send_Tag tags; n64 tag_slots; @n8 duplicate; n64 duplicate_capacity;
+   // Pending packet owner survives even when feedback tags are disabled.
+   Stp_Send_Tag commit_tag;
+   Stp_Wh_Cache local_cache; @Stp_Wh_Cache cache; Stp_Wh_Cache_Key codec_key; n64 codec_stamp;
+   n64 incremental; @n8 work; n64 encode_driven; n64 encode_rescue; n64 encode_ready; n64 encode_phase; n64 encode_status; n64 encode_id; n64 encode_retry; n64 encode_cache;
+   @Stp_Send_Source encode_source; @Stp_Send_Unit encode_unit; Stp_Wh_Cache_Key encode_key;
+   n64 have_codec; n64 codec_id; n64 scratch_written; n64 seq; n64 codec_touched;
+   n64 duplicate_pending; n64 duplicate_seq; n64 duplicate_len; n64 duplicate_class;
+   n64 coded; n64 last_class; n64 error; n64 outage; [4096]n64 background; n64 dup_fallbacks;
+   // v7 (Rust b24ee4b/ed13f65/19bd30c): the running encode was started when its unit
+   // began (before its first source symbol), not by a repair. It builds the codec (and
+   // cache) only, emits no symbol, and a repair request for the same unit adopts it.
+   n64 encode_prewarm; n64 prewarm_started; n64 prewarm_failed_id; // 1 + unit id of a failed prewarm: not retried
+   // share_next: ring of the other policies whose (non-pooled) workspace overlaps this
+   // one (stp_send_multi_init); 0 when the workspace is private or pooled. At most one
+   // encode of a ring is in flight; a repair encode preempts another member's prewarm.
+   @n8 share_next;
+   // Rust prepare_connected_send_tick: one encode deadline per tx (now + 400 us), shared
+   // by the encode service and by encoders started while packets are built in that tx.
+   @prōc(-> n64;) encode_clock; n64 encode_deadline;
+   // Rust prefetch_next_segment: once the current unit's encoder is settled, the next
+   // segment's encoder is built (prefetch_unit stands in for the unit not yet planned;
+   // its key has unit=&prefetch_unit, id=0). prefetch_ready: codec/cache hold it under
+   // prefetch_stamp. prefetch_failed: 1 + offset of a prefetch not retried.
+   n64 encode_prefetch; Stp_Send_Unit prefetch_unit; Stp_Wh_Cache_Key prefetch_key; n64 prefetch_ready; n64 prefetch_stamp; n64 prefetch_failed;
+   n64 prefetch_payload; n64 prefetch_hits; n64 prefetch_misses;
+}
+// Workspace aligned8/disjoint from source, symbol and packet. Caller owns ALL
+// storage. Recommended tags=262144, copy buffer>=max plaintext payload.
+#vulgā prōcēdūra stp_send_policy_init(@Stp_Send_Policy s; @Stp_Send_Queue q; @StpFecState fec; @n8 workspace; n64 workspace_bytes; @n8 symbol; n64 symbol_capacity; @Stp_Send_Tag tags; n64 tag_slots; @n8 duplicate; n64 duplicate_capacity;)
+{ stp_send_policy_init_ready(s,q,fec,workspace,workspace_bytes,symbol,symbol_capacity,tags,tag_slots,duplicate,duplicate_capacity,0,); }
+#vulgā prōcēdūra stp_send_policy_init_ready(@Stp_Send_Policy s; @Stp_Send_Queue q; @StpFecState fec; @n8 workspace; n64 workspace_bytes; @n8 symbol; n64 symbol_capacity; @Stp_Send_Tag tags; n64 tag_slots; @n8 duplicate; n64 duplicate_capacity; n1 precleared;)
+{
+   s.incremental%=0; s.encode_phase%=0; s.encode_source%=0; s.work%=0; s.codec_pool%=0; s.codec_lease%=0; s.codec_cached%=0; s.codec_wait_prev%=0; s.codec_wait_next%=0; s.codec_waiting%=0; s.encode_prewarm%=0; s.prewarm_started%=0; s.prewarm_failed_id%=0;
+   s.share_next%=0; s.encode_clock%=0; s.encode_deadline%=0; s.encode_prefetch%=0; s.prefetch_unit.state%=0; s.prefetch_ready%=0; s.prefetch_stamp%=0; s.prefetch_failed%=0; s.prefetch_payload%=0; s.prefetch_hits%=0; s.prefetch_misses%=0;
+   s.q% = q; s.fec% = fec; s.workspace% = workspace; s.workspace_bytes% = workspace_bytes;
+   s.symbol% = symbol; s.symbol_capacity% = symbol_capacity; s.tags% = tags; s.tag_slots% = tag_slots;
+   s.duplicate% = duplicate; s.duplicate_capacity% = duplicate_capacity; s.commit_tag.valid%=0;
+   stp_send_planner_init(s.planner,); stp_target_shipped_config_init(s.cfg,); stp_target_risk_init(s.risk,);
+   s.exposure.rate_upps% = 0; s.exposure.rtt_ns% = 0; s.exposure.have_rtt% = 0;
+   s.exposure.queues% = 1; s.exposure.unresolved% = 0; s.exposure.tu_unresolved% = 0; s.exposure.geometry_guard% = 0;
+   stp_wh_clear(s.codec,); s.have_codec% = 0; s.codec_id% = 0; s.scratch_written% = 0; s.seq% = 0; s.codec_touched% = 0;
+   stp_wh_cache_init(s.local_cache, workspace, workspace_bytes,); s.cache% = s.local_cache; s.codec_stamp% = 0;
+   s.duplicate_pending% = 0; s.duplicate_seq% = 0; s.duplicate_len% = 0; s.duplicate_class% = 0;
+   s.coded% = 0; s.last_class% = 0; s.error% = 0; s.outage% = 0; s.dup_fallbacks% = 0; sī precleared==0 { dum n64 i = 0; i < 4096 { s.background[i]% = 0; i += 1; } stp_send_tags_init(tags, tag_slots,); } q.fec% = 1; q.budget_enabled% = 1;
+}
+// Internal sender path exposed for deterministic offline lifecycle fixtures.
+// Cached repairs never acquire source references; systematic bytes still use the
+// queue's immutable source exactly as before.
+// Intrusive FIFO: every queued policy is owned by the endpoint until cancelled.
+// A released slot is RESERVED for its oldest waiter before the releaser returns.
+// This also covers a grantee whose encode_phase is still zero.
+prōcēdūra codec_unwait(@Stp_Send_Policy s;)
+{
+   sī s.codec_waiting%==0 { #refer; } @Stp_Codec_Pool pool=(@Stp_Codec_Pool)s.codec_pool%;
+   sī s.codec_wait_prev% { ((@Stp_Send_Policy)s.codec_wait_prev%).codec_wait_next%=s.codec_wait_next%; } nisī { pool.wait_head%=s.codec_wait_next%; }
+   sī s.codec_wait_next% { ((@Stp_Send_Policy)s.codec_wait_next%).codec_wait_prev%=s.codec_wait_prev%; } nisī { pool.wait_tail%=s.codec_wait_prev%; }
+   pool.waiting%-=1; s.codec_wait_prev%=0; s.codec_wait_next%=0; s.codec_waiting%=0;
+}
+prōcēdūra codec_grant(@Stp_Send_Policy s; @Stp_Codec_Pool pool; n64 slot; n1 reuse;)
+{
+   pool.owners%[slot]%=(n64)s; s.codec_lease%=slot+1; s.codec_cached%=slot+1;
+   s.workspace%=pool.data%+(@n8)(slot*pool.bytes%); s.workspace_bytes%=pool.bytes%;
+   sī reuse==0 { s.have_codec%=0; s.codec_stamp%=0; s.cache%=s.local_cache; stp_wh_cache_init(s.local_cache,s.workspace%,s.workspace_bytes%,); }
+}
+prōcēdūra codec_acquire(@Stp_Send_Policy s; -> n1;)
+{
+   sī s.codec_pool%==0 || s.codec_lease% { #refer 1; }
+   @Stp_Codec_Pool pool=(@Stp_Codec_Pool)s.codec_pool%;
+   sī s.codec_waiting% { pool.waits%+=1; #refer 0; }
+   sī pool.available%==0 {
+      s.codec_wait_prev%=pool.wait_tail%; s.codec_wait_next%=0; s.codec_waiting%=1;
+      sī pool.wait_tail% { ((@Stp_Send_Policy)pool.wait_tail%).codec_wait_next%=(@n8)s; } nisī { pool.wait_head%=(@n8)s; }
+      pool.wait_tail%=(@n8)s; pool.waiting%+=1; pool.waits%+=1; #refer 0;
+   }
+   // Free slots exist only when no waiter exists. Affinity cannot jump the FIFO.
+   // Without affinity, take a never-owned free slot, else the oldest-released
+   // one (bottom of the free stack). The top is the slot another queue just
+   // released; taking it wipes that queue's cached encoder, so two queues
+   // alternating packets would rebuild the whole codec for every repair symbol.
+   n64 slot=pool.free%[0]%; n1 reuse=0;
+   dum n64 f=0; f<pool.available% { sī pool.owners%[pool.free%[f]%]%==0 { slot=pool.free%[f]%; f=pool.available%; } nisī { f+=1; } }
+   sī s.codec_cached% && pool.owners%[s.codec_cached%-1]%==(n64)s { slot=s.codec_cached%-1; reuse=1; }
+   pool.available%-=1; n64 at=pool.positions%[slot]%; n64 moved=pool.free%[pool.available%]%; pool.free%[at]%=moved; pool.positions%[moved]%=at;
+   n64 live=pool.free.m%-pool.available%; sī live>pool.peak% { pool.peak%=live; }
+   codec_grant(s,pool,slot,reuse,); #refer 1;
+}
+prōcēdūra codec_release(@Stp_Send_Policy s;)
+{
+   sī s.codec_pool%==0 || s.codec_lease%==0 { #refer; }
+   @Stp_Codec_Pool pool=(@Stp_Codec_Pool)s.codec_pool%; n64 slot=s.codec_lease%-1; s.codec_lease%=0;
+   sī pool.wait_head% {
+      @Stp_Send_Policy next=(@Stp_Send_Policy)pool.wait_head%; codec_unwait(next,); codec_grant(next,pool,slot,0,);
+   } nisī { pool.positions%[slot]%=pool.available%; pool.free%[pool.available%]%=slot; pool.available%+=1; }
+   // Old cache metadata is trusted only after a subsequent admission verifies
+   // owners[slot]. No pointer into a released workspace is read while unleased.
+}
+prōcēdūra encode_unref(@Stp_Send_Policy s;)
+{
+   sī s.encode_source%!=0 {
+      n64 index=0; dum index<s.q%.source_count% && stp_send_at<Stp_Send_Source,>(s.q%.sources%,index,)!=s.encode_source% { index+=1; }
+      sī index<s.q%.source_count% { stp_send_source_unref(s.q%,index,); } s.encode_source%=0;
+   }
+}
+#vulgā prōcēdūra stp_send_policy_encode_live(@Stp_Send_Policy s; -> n1;)
+{
+   sī s.encode_unit%==0 { #refer 0; } @Stp_Send_Unit u=s.encode_unit%;
+   sī u.state%==0 || u.id%!=s.encode_key.id% || u.offset%!=s.encode_key.offset% || u.len%!=s.encode_key.len% || u.width%!=s.encode_key.width% { #refer 0; }
+   @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(s.q%.sources%,u.source%,);
+   #refer (n64)source==s.encode_key.source% && (n64)source.data%==s.encode_key.data% && source.token%==s.encode_key.token%;
+}
+#vulgā prōcēdūra stp_send_policy_encode_cancel(@Stp_Send_Policy s;)
+{
+   sī s.encode_phase% { stp_wh_work_cancel((@Stp_Wh_Work)s.work%,); }
+   codec_unwait(s,); encode_unref(s,); codec_release(s,);
+   s.encode_driven%=0; s.encode_ready%=0; s.encode_phase%=0; s.encode_cache%=0; s.encode_unit%=0; s.encode_rescue%=0; s.rescue.valid%=0; s.encode_prewarm%=0; s.encode_prefetch%=0;
+}
+prōcēdūra encode_finish(@Stp_Send_Policy s; n64 status; -> n64;)
+{
+   s.encode_status%=status; s.encode_phase%=0;
+   sī s.encode_prefetch% {
+      // A settled prefetch: its codec (and cache entry) wait under prefetch_stamp for
+      // the unit it predicted; a failed one is not retried at that offset.
+      s.encode_prefetch%=0; s.encode_prewarm%=0;
+      sī status==STP_WH_SUCCESS && s.prefetch_unit.codec_stamp%!=0 { s.prefetch_ready%=1; s.prefetch_stamp%=s.prefetch_unit.codec_stamp%; }
+      nisī { s.prefetch_failed%=s.prefetch_unit.offset%+1; }
+   }
+   encode_unref(s,); codec_release(s,); #refer status;
+}
+// Encoder feed complete (phase 2): publish the codec, then save recovery or encode.
+prōcēdūra encode_fed(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Wh_Cache_Key key; n64 id;)
+{
+   s.have_codec%=1; s.codec_id%=u.id%; s.codec_key%=key%; s.codec_stamp%=stp_wh_cache_tick(s.cache%,); u.codec_stamp%=s.codec_stamp%;
+   s.encode_cache%=stp_wh_cache_prepare(s.cache%,key,u.codec_stamp%,s.codec,);
+   sī s.encode_cache% {
+      @Stp_Wh_Cache_Entry entry=s.cache%.entries[s.encode_cache%-1]; s.encode_phase%=3;
+      stp_wh_recovery_save_begin((@Stp_Wh_Work)s.work%,s.codec,entry.recovery,s.workspace%+(@n8)entry.start%,entry.bytes%,);
+   } aliter sī s.encode_prewarm% { s.encode_prewarm%=0; encode_finish(s,STP_WH_SUCCESS,); }
+   nisī { s.encode_phase%=4; stp_wh_encode_begin((@Stp_Wh_Work)s.work%,s.codec,id,s.symbol%,s.symbol_capacity%,s.scratch_written,); }
+}
+// Policies sharing a non-pooled workspace (share_next ring) serialize their encodes.
+prōcēdūra share_busy(@Stp_Send_Policy s; -> n1;)
+{
+   @Stp_Send_Policy o=(@Stp_Send_Policy)s.share_next%;
+   dum o!=0 && o!=s { sī stp_send_policy_encode_pending(o,) { #refer 1; } o=(@Stp_Send_Policy)o.share_next%; }
+   #refer 0;
+}
+// An encode about to start cancels another member's (prewarm) encode: only one
+// solver may write the shared workspace. A pending repair pins the packet to its
+// own queue (stp_send_multi_packet), so the cancelled one is always a prewarm.
+prōcēdūra share_preempt(@Stp_Send_Policy s;)
+{
+   @Stp_Send_Policy o=(@Stp_Send_Policy)s.share_next%;
+   dum o!=0 && o!=s { sī stp_send_policy_encode_pending(o,) { stp_send_policy_encode_cancel(o,); } o=(@Stp_Send_Policy)o.share_next%; }
+}
+// BUSY is not failure/no-data: no frame/source/sequence admission until terminal.
+prōcēdūra encode_step(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source; n64 id; -> n64;)
+{
+   @Stp_Wh_Cache_Key key=campō_adlocā<Stp_Wh_Cache_Key,>(1,).i;
+   key.queue%=(n64)s.q%; key.unit%=(n64)u; key.id%=u.id%; key.source%=(n64)source; key.data%=(n64)source.data%; key.token%=source.token%; key.offset%=u.offset%; key.len%=u.len%; key.width%=u.width%;
+   sī s.encode_prefetch% && (s.codec_pool%==0 || s.codec_lease%) && s.encode_unit%!=u {
+      // A prefetch runs while the current unit still sends repairs: serve a cached
+      // unit synchronously from its recovery rows (one symbol, no solver state) and
+      // keep the prefetch. Without a cache entry the repair needs the solver: the
+      // prefetch yields and that offset is not prefetched again.
+      n64 hit=stp_wh_cache_find(s.cache%,key,u.codec_stamp%,);
+      sī hit { #refer stp_wh_recovery_encode(s.cache%.entries[hit-1].recovery,id,s.symbol%,s.symbol_capacity%,s.scratch_written,); }
+      s.prefetch_failed%=s.prefetch_unit.offset%+1;
+   }
+   sī s.encode_phase% || s.codec_waiting% || s.codec_lease% {
+      // A repair of the prewarmed unit adopts the running encode and gets its symbol
+      // (the drive steps the prewarm with its own id 0; a repair id is never 0).
+      sī s.encode_prewarm% && id!=s.encode_id% && s.encode_unit%==u && stp_wh_cache_key_equal(s.encode_key,key,) { s.encode_prewarm%=0; s.encode_id%=id; }
+      sī s.encode_id%!=id || stp_wh_cache_key_equal(s.encode_key,key,)==0 { stp_send_policy_encode_cancel(s,); s.have_codec%=0; }
+   }
+   sī s.encode_phase%==0 { share_preempt(s,); }
+   sī s.encode_phase%==0 {
+      // A queued request owns no source reference, but keeps its exact identity
+      // so cleanup can revoke a stale waiter or a reserved-before-start grant.
+      s.encode_key%=key%; s.encode_unit%=u; s.encode_id%=id;
+      sī codec_acquire(s,)==0 { #refer STP_WH_BUSY; }
+      s.encode_source%=source; source.refs%+=1; s.encode_retry%=0; s.encode_cache%=0;
+      n64 hit=stp_wh_cache_find(s.cache%,key,u.codec_stamp%,);
+      sī hit { s.encode_cache%=hit; s.encode_phase%=5; stp_wh_recovery_encode_begin((@Stp_Wh_Work)s.work%,s.cache%.entries[hit-1].recovery,id,s.symbol%,s.symbol_capacity%,s.scratch_written,); }
+      aliter sī s.have_codec% && s.codec_stamp%!=0 && s.codec_stamp%==u.codec_stamp% && stp_wh_cache_key_equal(s.codec_key,key,) {
+         s.encode_phase%=4; stp_wh_encode_begin((@Stp_Wh_Work)s.work%,s.codec,id,s.symbol%,s.symbol_capacity%,s.scratch_written,);
+      } aliter sī u.k%<=STP_FEC_INLINE_MAX_BLOCKS {
+         // Small units (Rust FEC_INLINE_MAX_BLOCKS): built whole in one bounded call.
+         s.codec_touched%=1; s.have_codec%=0; stp_wh_clear(s.codec,); s.encode_phase%=2;
+         n64 status=stp_wh_create(s.codec,1,u.len%,u.width%,s.workspace%,stp_wh_cache_floor(s.cache%,),);
+         sī status==0 { status=stp_wh_encoder_feed(s.codec,source.data%+(@n8)u.offset%,u.len%,); }
+         // A prefetch never flushes the cache: it holds the current unit's encoder.
+         sī status==STP_WH_OOM && s.encode_prefetch%==0 && stp_wh_cache_floor(s.cache%,)<s.workspace_bytes% {
+            stp_wh_cache_flush(s.cache%,); stp_wh_clear(s.codec,); s.encode_retry%=1;
+            status=stp_wh_create(s.codec,1,u.len%,u.width%,s.workspace%,s.workspace_bytes%,);
+            sī status==0 { status=stp_wh_encoder_feed(s.codec,source.data%+(@n8)u.offset%,u.len%,); }
+         }
+         sī status!=STP_WH_SUCCESS { #refer encode_finish(s,status,); }
+         encode_fed(s,u,key,id,);
+      } nisī {
+         s.codec_touched%=1; s.have_codec%=0; stp_wh_clear(s.codec,); s.encode_phase%=1;
+         stp_wh_create_begin((@Stp_Wh_Work)s.work%,s.codec,1,u.len%,u.width%,s.workspace%,stp_wh_cache_floor(s.cache%,),);
+      }
+      #refer STP_WH_BUSY;
+   }
+   sī s.encode_driven% { s.encode_driven%=0; #refer STP_WH_BUSY; }
+   n64 status=stp_wh_work_step((@Stp_Wh_Work)s.work%,64,); sī status==STP_WH_BUSY { #refer status; }
+   sī status!=STP_WH_SUCCESS {
+      sī (s.encode_phase%==1 || s.encode_phase%==2) && status==STP_WH_OOM && s.encode_retry%==0 && s.encode_prefetch%==0 && stp_wh_cache_floor(s.cache%,)<s.workspace_bytes% {
+         stp_wh_cache_flush(s.cache%,); stp_wh_clear(s.codec,); s.encode_retry%=1; s.encode_phase%=1;
+         stp_wh_create_begin((@Stp_Wh_Work)s.work%,s.codec,1,u.len%,u.width%,s.workspace%,s.workspace_bytes%,); #refer STP_WH_BUSY;
+      }
+      // A cache save is optional, never a transport/encoder failure.
+      sī s.encode_phase%!=3 { #refer encode_finish(s,status,); }
+   }
+   sī s.encode_phase%==1 { s.encode_phase%=2; stp_wh_encoder_feed_begin((@Stp_Wh_Work)s.work%,s.codec,source.data%+(@n8)u.offset%,u.len%,); }
+   aliter sī s.encode_phase%==2 { encode_fed(s,u,key,id,); }
+   aliter sī s.encode_phase%==3 {
+      sī status==STP_WH_SUCCESS { s.cache%.entries[s.encode_cache%-1].stamp%=s.codec_stamp%; }
+      sī s.encode_prewarm% { s.encode_prewarm%=0; encode_finish(s,STP_WH_SUCCESS,); #refer STP_WH_BUSY; }
+      s.encode_phase%=4; stp_wh_encode_begin((@Stp_Wh_Work)s.work%,s.codec,id,s.symbol%,s.symbol_capacity%,s.scratch_written,);
+   }
+   nisī { #refer encode_finish(s,status,); }
+   #refer STP_WH_BUSY;
+}
+// Codec progress is independent of congestion/pacing admission. Terminal symbol
+// stays private until a future packet may accept it; no sequence/frame is consumed.
+#vulgā prōcēdūra stp_send_policy_encode_pending(@Stp_Send_Policy s; -> n1;)
+{ #refer s.encode_phase%!=0 || s.encode_ready%!=0 || s.codec_waiting%!=0 || s.codec_lease%!=0; }
+// Pending encode work that encode_drive can advance now (CPU work or cancel).
+// A ready symbol waits for a packet and a lease waiter for a release: both are
+// woken by their own send/release deadlines, never by "now".
+#vulgā prōcēdūra stp_send_policy_encode_runnable(@Stp_Send_Policy s; -> n1;)
+{
+   sī stp_send_policy_encode_pending(s,)==0 { #refer 0; }
+   sī stp_send_policy_encode_live(s,)==0 { #refer 1; }
+   #refer s.encode_ready%==0 && (s.encode_phase%!=0 || s.codec_lease%!=0);
+}
+// Returns 1 when it ran a step and the encode is still running, so the caller
+// may grant another bounded step within its own time budget.
+#vulgā prōcēdūra stp_send_policy_encode_drive(@Stp_Send_Policy s; -> n1;)
+{
+   sī stp_send_policy_encode_pending(s,) && stp_send_policy_encode_live(s,)==0 { stp_send_policy_encode_cancel(s,); #refer 0; }
+   sī s.encode_ready% || (s.encode_phase%==0 && s.codec_lease%==0) { #refer 0; }
+   @Stp_Send_Source source=s.encode_source%; sī s.encode_phase%==0 { source=stp_send_at<Stp_Send_Source,>(s.q%.sources%,s.encode_unit%.source%,); }
+   s.encode_driven%=0; n64 status=encode_step(s,s.encode_unit%,source,s.encode_id%,); s.encode_driven%=1;
+   // A failed prewarm is dropped; a repair of that unit retries and reports it.
+   sī status!=STP_WH_BUSY && s.encode_prewarm% {
+      s.encode_prewarm%=0; sī s.encode_prefetch% { s.encode_prefetch%=0; s.prefetch_failed%=s.prefetch_unit.offset%+1; }
+      aliter sī s.encode_unit% && s.encode_unit%!=s.prefetch_unit { s.prewarm_failed_id%=((@Stp_Send_Unit)s.encode_unit%).id%+1; }
+      #refer 0;
+   }
+   sī status!=STP_WH_BUSY { s.encode_ready%=1; s.encode_status%=status; #refer 0; }
+   #refer s.encode_phase%!=0;
+}
+// Drive a just-started encode with what is left of this tx's encode deadline (Rust
+// start_fec_group / prefetch_next_segment drive with the tick's leftover budget).
+prōcēdūra encode_spend(@Stp_Send_Policy s;)
+{
+   sī s.encode_clock%==0 || s.encode_phase%==0 { #refer; }
+   n1 more=1;
+   dum more && s.encode_clock%()<s.encode_deadline% { dum n64 k=0; more && k<STP_ENCODE_CLOCK_STRIDE { more=stp_send_policy_encode_drive(s,); k+=1; } }
+}
+prōcēdūra prefetch_matches(@Stp_Wh_Cache_Key k; @Stp_Send_Queue q; @Stp_Send_Unit u; @Stp_Send_Source source; -> n1;)
+{
+   #refer k.queue%==(n64)q && k.source%==(n64)source && k.data%==(n64)source.data% && k.token%==source.token% && k.offset%==u.offset% && k.len%==u.len% && k.width%==u.width%;
+}
+// Rust start_segment: a unit whose (start, end, block_bytes) match the prefetch takes
+// its encoder, built or still building (fec_prefetch_hits); otherwise it is dropped.
+prōcēdūra prefetch_take(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source;)
+{
+   @Stp_Send_Queue q=s.q%;
+   sī s.encode_prefetch% {
+      sī prefetch_matches(s.encode_key,q,u,source,) {
+         // The running prefetch becomes this unit's prewarm.
+         s.prefetch_hits%+=1; s.encode_prefetch%=0; s.encode_unit%=u; s.encode_key.unit%=(n64)u; s.encode_key.id%=u.id%;
+      } nisī { s.prefetch_misses%+=1; stp_send_policy_encode_cancel(s,); }
+      #refer;
+   }
+   sī s.prefetch_ready%==0 { #refer; }
+   s.prefetch_ready%=0;
+   sī prefetch_matches(s.prefetch_key,q,u,source,)==0 { s.prefetch_misses%+=1; #refer; }
+   s.prefetch_hits%+=1; n1 kept=0;
+   sī s.have_codec% && s.codec_stamp%==s.prefetch_stamp% && stp_wh_cache_key_equal(s.codec_key,s.prefetch_key,) {
+      s.codec_key.unit%=(n64)u; s.codec_key.id%=u.id%; s.codec_id%=u.id%; kept=1;
+   }
+   dum n64 i=0; i<8 {
+      @Stp_Wh_Cache_Entry e=s.cache%.entries[i];
+      sī e.stamp%==s.prefetch_stamp% && stp_wh_cache_key_equal(e.key,s.prefetch_key,) { e.key.unit%=(n64)u; e.key.id%=u.id%; kept=1; }
+      i+=1;
+   }
+   sī kept { u.codec_stamp%=s.prefetch_stamp%; }
+}
+// Rust prefetch_next_segment: with the current unit's encoder settled, build the next
+// segment's encoder (same start/end/width prediction as stp_send_admit_target and
+// stp_send_plan). The policy has one solver: the current unit's encoder must survive
+// in the repair cache (its repairs are then served from recovery rows while the
+// prefetch runs), so without a cache entry for it nothing is prefetched.
+prōcēdūra prefetch_start(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source;)
+{
+   @Stp_Send_Queue q=s.q%;
+   sī s.prefetch_ready% || stp_send_policy_encode_pending(s,) || share_busy(s,) || source.state%==0 || u.len%>=source.len% { #refer; }
+   n64 off=u.offset%+u.len%; sī off>=source.len% { #refer; }
+   sī s.prefetch_failed%==off+1 && s.prefetch_key.data%==(n64)source.data% && s.prefetch_key.token%==source.token% { #refer; }
+   n64 cap=q.unit_cap%; sī cap<q.min_block%+1 || cap>2097152 { #refer; }
+   n64 len=stp_send_unit_len(source.len%-off,cap,q.min_block%+1,);
+   n64 payload=s.prefetch_payload%; sī payload<STP_MIN_DATA_BYTES || payload>65535 { #refer; }
+   n64 width=payload-37; sī width>16383 { width=16383; } sī width>len-1 { width=len-1; } sī width<q.min_block% { #refer; }
+   n64 k=(len+width-1)/width; sī k<2 { #refer; }
+   sī u.codec_stamp%!=0 {
+      @Stp_Wh_Cache_Key key=campō_adlocā<Stp_Wh_Cache_Key,>(1,).i;
+      key.queue%=(n64)q; key.unit%=(n64)u; key.id%=u.id%; key.source%=(n64)source; key.data%=(n64)source.data%; key.token%=source.token%; key.offset%=u.offset%; key.len%=u.len%; key.width%=u.width%;
+      sī stp_wh_cache_find(s.cache%,key,u.codec_stamp%,)==0 { #refer; }
+   }
+   @Stp_Send_Unit p=s.prefetch_unit;
+   p.state%=2; p.policy%=4; p.source%=u.source%; p.offset%=off; p.len%=len; p.width%=width; p.k%=k; p.n%=k; p.id%=0; p.codec_stamp%=0; p.failed%=0;
+   @Stp_Wh_Cache_Key pk=s.prefetch_key;
+   pk.queue%=(n64)q; pk.unit%=(n64)p; pk.id%=0; pk.source%=(n64)source; pk.data%=(n64)source.data%; pk.token%=source.token%; pk.offset%=off; pk.len%=len; pk.width%=width;
+   s.encode_prefetch%=1; s.encode_prewarm%=1;
+   n64 status=encode_step(s,p,source,0,);
+   sī status!=STP_WH_BUSY && s.encode_prefetch% { s.encode_prefetch%=0; s.encode_prewarm%=0; s.prefetch_failed%=off+1; }
+   encode_spend(s,);
+}
+// v7 V7-2 (Rust b24ee4b, ed13f65, 19bd30c): start the encoder of the current unit
+// when it begins, before its first source symbol, so its repairs are ready when the
+// source phase ends instead of stalling at the first repair. Units of at most
+// STP_FEC_INLINE_MAX_BLOCKS blocks are built whole right here; larger ones run with
+// the rest of this tx's encode deadline, then on the pump's encode slice
+// (stp_send_multi_encode_drive). Once the current encoder is settled, the next
+// segment's encoder is prefetched. Wirehair output is identical either way.
+#vulgā prōcēdūra stp_send_policy_prewarm(@Stp_Send_Policy s;)
+{
+   sī s.incremental%==0 { #refer; }
+   @Stp_Send_Queue q=s.q%; sī q.unit%>=q.unit_count% { #refer; }
+   @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,q.unit%,);
+   sī u.state%==0 || u.policy%!=4 { #refer; }
+   @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(q.sources%,u.source%,);
+   sī u.k%>=2 && u.failed%==0 && u.codec_stamp%==0 { prefetch_take(s,u,source,); }
+   sī u.k%<2 || u.failed% || u.codec_stamp%!=0 || s.prewarm_failed_id%==u.id%+1 { prefetch_start(s,u,source,); #refer; }
+   sī stp_send_policy_encode_pending(s,) || share_busy(s,) || source.state%==0 { encode_spend(s,); #refer; }
+   s.prewarm_started%+=1; s.encode_prewarm%=1;
+   n64 status=encode_step(s,u,source,0,);
+   // BUSY: still running (or waiting for a codec slot). Done or failed: nothing pending.
+   sī status!=STP_WH_BUSY { s.encode_prewarm%=0; sī u.codec_stamp%==0 { s.prewarm_failed_id%=u.id%+1; } #refer; }
+   encode_spend(s,);
+}
+#vulgā prōcēdūra stp_send_policy_encode(@Stp_Send_Policy s; @Stp_Send_Unit u; @Stp_Send_Source source; n64 id; -> n64;)
+{
+   sī u.state% == 0 || source.state% == 0 { #refer STP_WH_INVALID_INPUT; }
+   sī s.incremental% {
+      sī s.encode_ready% {
+         s.encode_ready%=0;
+         sī s.encode_unit%==u && s.encode_id%==id && s.encode_key.data%==(n64)source.data% && s.encode_key.token%==source.token% && s.encode_key.id%==u.id% { #refer s.encode_status%; }
+      }
+      #refer encode_step(s,u,source,id,);
+   }
+   sī codec_acquire(s,)==0 { #refer STP_WH_BUSY; }
+   sī s.cache%.workspace% != s.workspace% || s.cache%.bytes% != s.workspace_bytes% {
+      s.cache% = s.local_cache; stp_wh_cache_init(s.cache%, s.workspace%, s.workspace_bytes%,); s.have_codec% = 0;
+   }
+   @Stp_Wh_Cache_Key key = campō_adlocā<Stp_Wh_Cache_Key,>(1,).i;
+   key.queue% = (n64)s.q%; key.unit% = (n64)u; key.id% = u.id%; key.source% = (n64)source;
+   key.data% = (n64)source.data%; key.token% = source.token%; key.offset% = u.offset%; key.len% = u.len%; key.width% = u.width%;
+   n64 hit = stp_wh_cache_find(s.cache%, key, u.codec_stamp%,);
+   sī hit { n64 result=stp_wh_recovery_encode(s.cache%.entries[hit - 1].recovery, id, s.symbol%, s.symbol_capacity%, s.scratch_written,); codec_release(s,); #refer result; }
+   n64 status = 0;
+   sī s.have_codec% == 0 || s.codec_stamp% == 0 || s.codec_stamp% != u.codec_stamp% || stp_wh_cache_key_equal(s.codec_key, key,) == 0 {
+      // Even failed construction may clobber the preceding transient owner.
+      s.codec_touched% = 1; stp_wh_clear(s.codec,); s.have_codec% = 0;
+      n64 scratch = stp_wh_cache_floor(s.cache%,);
+      status = stp_wh_create(s.codec, 1, u.len%, u.width%, s.workspace%, scratch,);
+      sī status == 0 { status = stp_wh_encoder_feed(s.codec, source.data% + (@n8)u.offset%, u.len%,); }
+      sī status == STP_WH_OOM && scratch < s.workspace_bytes% {
+         // Optional retention cannot turn a formerly valid full-arena solve into
+         // failure. Invalidate all overlapping rows BEFORE the retry writes.
+         stp_wh_cache_flush(s.cache%,); stp_wh_clear(s.codec,);
+         status = stp_wh_create(s.codec, 1, u.len%, u.width%, s.workspace%, s.workspace_bytes%,);
+         sī status == 0 { status = stp_wh_encoder_feed(s.codec, source.data% + (@n8)u.offset%, u.len%,); }
+      }
+      sī status == 0 {
+         s.have_codec% = 1; s.codec_id% = u.id%; s.codec_key% = key%;
+         s.codec_stamp% = stp_wh_cache_tick(s.cache%,); u.codec_stamp% = s.codec_stamp%;
+         stp_wh_cache_save(s.cache%, key, u.codec_stamp%, s.codec,);
+      }
+   }
+   sī status == 0 { status = stp_wh_encode(s.codec, id, s.symbol%, s.symbol_capacity%, s.scratch_written,); }
+   codec_release(s,); #refer status;
+}
+prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
+{
+   @Stp_Send_Queue q = s.q%; stp_send_reclaim(q,);
+   sī s.planner.have_root% == 0 { #refer; }
+   stp_send_close_root(q, s.planner.root%,);
+}
+// One frame; used by the fair multi-queue scheduler too. 0 no fit, 1 emitted,
+// 2 invalid budgets, 3 target policy error. Encoder failure forgets repairs just
+// as upstream FecEncoderState::Failed (systematic bytes already sent survive).
+#vulgā prōcēdūra stp_send_policy_fragment(@Stp_Send_Policy s; @n8 out; n64 payload; n64 space; @n64 written; -> n64;)
+{
+   // Publish actual shared-workspace writes, not merely scheduler visits.
+   s.codec_touched% = 0; @Stp_Send_Queue q = s.q%; written% = 0;
+   sī payload < STP_MIN_DATA_BYTES || payload > 65535 || space > payload || space < 3 { #refer 2; }
+   n64 tries = 0;
+   dum tries < q.unit_count% + q.source_count% + 2 {
+      tries += 1; stp_send_policy_finish(s,);
+      n64 result=2; n64 rescue=s.encode_rescue%; n1 pending=stp_send_policy_encode_pending(s,) && s.encode_prewarm%==0;
+      sī s.encode_prewarm% && stp_send_policy_encode_live(s,)==0 { stp_send_policy_encode_cancel(s,); }
+      sī pending && stp_send_policy_encode_live(s,)==0 { stp_send_policy_encode_cancel(s,); #prōcēde; }
+      sī pending==0 { result=stp_send_rescue_peek(q,payload,space,s.frame,s.rescue,); rescue=result!=0; }
+      sī result == 0 {
+         n64 status = stp_send_admit_target(q, s.planner, s.cfg, s.risk, s.exposure, payload, s.plan,);
+         sī status == 1 { #refer 0; } sī status != 0 { s.error% = status; #refer 3; }
+         status = stp_send_target_refresh(q, s.planner, s.cfg, s.risk, s.tail,);
+         sī status != 0 { s.error% = status; #refer 3; }
+         // Rust start_fec_group: the encoder starts with its unit, before its first source.
+         s.prefetch_payload%=payload; stp_send_policy_prewarm(s,);
+         result = stp_send_peek(q, payload, space, s.frame,);
+         sī result == 0 { #refer 0; } sī result == 3 { #refer 0; }
+      }
+      // Feedback and accepted-send marks have one coded owner per policy/seq.
+      // A grown TU may fit a second old-width rescue; defer it without consuming
+      // its ordinal or starting encoding, rather than silently losing its tag.
+      sī s.frame.kind% >= 4 && s.commit_tag.valid% && s.commit_tag.seq% == s.seq% && s.commit_tag.package% != s.frame.id% {
+         sī rescue == 0 { stp_send_cancel(q,); } #refer 0;
+      }
+      sī result == 2 {
+         n64 index = q.unit%; sī rescue { index = s.rescue.unit%; }
+         @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
+         @Stp_Send_Source source = stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,);
+         s.encode_rescue%=rescue; n64 status = stp_send_policy_encode(s, u, source, s.frame.block_id%,);
+         sī status==STP_WH_BUSY { #refer 4; }
+         sī status != 0 {
+            s.error% = status; u.failed% = 1; u.sent% = u.n%;
+            sī rescue { u.state% = 3; } nisī { source.offset% += u.len%; stp_send_cancel(q,); }
+         } nisī { s.frame.data% = s.symbol%; s.frame.len% = s.scratch_written%; result = 1; }
+         sī status != 0 { #prōcēde; }
+      }
+      sī stp_send_frame_write(s.frame, out, space, written,) == 0 { sī rescue == 0 { stp_send_cancel(q,); } #refer 2; }
+      // Acceptance must succeed before publishing packet tags/stats or the
+      // source's release watermark. A stale forgotten rescue emits nothing.
+      sī rescue { sī stp_send_rescue_accept(q,s.rescue,)==0 { written%=0; stp_send_policy_encode_cancel(s,); #prōcēde; } }
+      nisī { sī stp_send_accept(q,)==0 { written%=0; #refer 0; } }
+      s.coded% = s.frame.kind% >= 4;
+      sī s.coded% {
+         stp_send_tag_commit(s.tags%, s.tag_slots%, s.seq%, s.frame.id%, s.frame.block_id%, s.frame.block_bytes%,);
+         stp_send_tag_commit(s.commit_tag, 1, s.seq%, s.frame.id%, s.frame.block_id%, s.frame.block_bytes%,);
+         n64 index = q.unit%; sī rescue { index = s.rescue.unit%; }
+         stp_send_stats_frame(q, s.seq%, stp_send_at<Stp_Send_Unit,>(q.units%, index,), s.frame.block_id%,);
+      }
+      n64 owner=q.active%; sī rescue { owner=stp_send_at<Stp_Send_Unit,>(q.units%,s.rescue.unit%,).source%; }
+      @Stp_Send_Source framed=stp_send_at<Stp_Send_Source,>(q.sources%,owner,); framed.release_has_frame%=1; framed.release_seq%=s.seq%;
+      stp_send_queued_framed(q, s.seq%,); s.last_class% = q.packet_class%; stp_send_policy_finish(s,);
+      sī s.coded% && rescue==0 { stp_send_policy_prewarm(s,); }
+      #refer 1;
+   } #refer 0;
+}
+// Packet framing including target-dup flags. Copy always consumes the immediately
+// following data-space seq, preserving class/framed bytes except first flag;
+// upward growth appends plaintext padding before the fresh-nonce seal.
+#vulgā prōcēdūra stp_send_policy_packet(@Stp_Send_Policy s; @n8 out; n64 payload; n64 seq; @n64 written; -> n64;)
+{
+   written% = 0; sī payload < STP_MIN_DATA_BYTES || payload > 65535 { #refer 2; }
+   s.seq% = seq;
+   sī s.duplicate_pending% {
+      sī seq != s.duplicate_seq% + 1 || payload < s.duplicate_len% { #refer 2; }
+      stp_copy(out, s.duplicate%, s.duplicate_len%,); out% = (out% & 15) | 0x20;
+      memoriam_statue([]n8.{.i=out + (@n8)s.duplicate_len%;.m=payload - s.duplicate_len%;},255,);
+      s.last_class% = s.duplicate_class%; written% = payload; s.duplicate_pending% = 0; #refer 1;
+   }
+   @Stp_Send_Queue q = s.q%; stp_send_begin_packet(q,);
+   n64 duplicate = stp_target_duplicate_now(s.risk, s.cfg, q.now%,); q.no_chop% = duplicate;
+   n64 used = 0;
+   dum used + 3 <= payload {
+      sī used != 0 && stp_send_fill_tier(q, payload, payload - used,) == 0 { #dēsine; }
+      n64 status = stp_send_policy_fragment(s, out + (@n8)used, payload, payload - used, s.scratch_written,);
+      sī status > 1 { #refer status; } sī status == 0 { #dēsine; } used += s.scratch_written%;
+   }
+   sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,); written% = payload;
+   s.scratch_written% = 0; n64 wholes = 0; n64 fec = 0;
+   dum stp_frame_next(out, payload, s.scratch_written, s.scan,) == 1 {
+      sī s.scan.kind% == 1 { wholes += 1; } sī s.scan.kind% >= 4 && s.scan.kind% <= 6 { fec = 1; }
+   }
+   sī duplicate && wholes != 0 && seq >= 0x7fff_ffff_ffff_fffe { s.dup_fallbacks% += 1; }
+   sī duplicate && wholes != 0 && seq < 0x7fff_ffff_ffff_fffe && payload <= s.duplicate_capacity% {
+      out% |= 0x10; stp_copy(s.duplicate%, out, payload,);
+      s.duplicate_seq% = seq; s.duplicate_len% = payload; s.duplicate_class% = s.last_class%; s.duplicate_pending% = 1;
+      sī fec { stp_send_tag_duplicate(s.tags%, s.tag_slots%, seq,); stp_send_tag_duplicate(s.commit_tag,1,seq,); }
+   } #refer 1;
+}
+// Actual accepted-send time only (raw-ring publication for the frame adapter).
+// Reclaim first: a prepared packet may commit after forget, never revive it.
+#vulgā prōcēdūra stp_send_policy_owner_committed(@Stp_Send_Policy s; n64 seq; n64 now;)
+{
+   @Stp_Send_Queue q=s.q%; q.now%=now; stp_send_reclaim(q,);
+   @Stp_Send_Tag t=stp_send_tag_owner(s.commit_tag,1,seq,);
+   sī t==0 { t=stp_send_tag_owner(s.tags%,s.tag_slots%,seq,); }
+   sī t==0 { #refer; }
+   dum n64 i=q.unit_live%; i<q.unit_count% {
+      @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
+      sī u.id%==t.package% { u.last_send%=now; sī u.sealed% { stp_send_delay_deadline(q,u,); } #refer; } i=u.pool_next%;
+   }
+}
+#vulgā prōcēdūra stp_send_policy_committed(@Stp_Send_Policy s; n64 seq; n64 now;)
+{
+   stp_send_policy_owner_committed(s,seq,now,);
+   stp_send_stats_committed(s.q%, seq,);
+   sī s.duplicate_pending% == 0 { stp_send_queued_commit(s.q%, seq,); }
+   stp_fec_on_data_sent(s.fec%, seq,); n64 bit = seq & 262143; n64 mask = 1 << (bit & 63);
+   s.background[bit / 64]% &= mask ^ 0xffff_ffff_ffff_ffff;
+   sī stp_target_rand_background(s.risk, s.cfg, s.q%.now%, s.outage%,) { s.background[bit / 64]% |= mask; }
+}
+// Non-data data-space packet: clear reused classification without recording data.
+#vulgā prōcēdūra stp_send_policy_control_committed(@Stp_Send_Policy s; n64 seq; n64 now;)
+{ stp_send_policy_owner_committed(s,seq,now,); stp_send_stats_abandon(s.q%, seq,); sī s.duplicate_pending% == 0 { stp_send_queued_commit(s.q%, seq,); } n64 bit = seq & 262143; s.background[bit / 64]% &= (1 << (bit & 63)) ^ 0xffff_ffff_ffff_ffff; }
+#vulgā prōcēdūra stp_send_policy_outcome(@Stp_Send_Policy s; n64 seq; n1 lost; n64 now;)
+{
+   stp_fec_on_sequence_finalized(s.fec%, seq, (n64)lost, now,);
+   n64 bit = seq & 262143; n64 mask = 1 << (bit & 63); n64 background = (n64)((s.background[bit / 64]% & mask) != 0);
+   s.background[bit / 64]% &= mask ^ 0xffff_ffff_ffff_ffff; stp_target_rand_resolved(s.risk, s.cfg, background, (n64)lost,);
+}
+#vulgā prōcēdūra stp_send_policy_received(@Stp_Send_Policy s; n64 latest; n64 seq; n64 now;)
+{ s.q%.now%=now; stp_send_tag_received(s.q%,s.tags%,s.tag_slots%,latest,seq,); }
+#vulgā prōcēdūra stp_send_policy_finalized(@Stp_Send_Policy s; n64 latest; n64 seq; n1 lost; n64 now;)
+{
+   s.q%.now%=now; stp_send_tag_finalize(s.q%, s.tags%, s.tag_slots%, latest, seq, lost,);
+   stp_send_policy_outcome(s, seq, lost, now,);
+}

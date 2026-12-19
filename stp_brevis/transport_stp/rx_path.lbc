@@ -1,0 +1,266 @@
+// Frame-loop ingress: serialized with Pump, not with another ingest caller.
+// Established packets authenticate directly into pre-backed STP packet slots.
+// Exceptional/unknown packets are copied, never run Noise/entropy here.
+#invocā "memory.lbc"
+#invocā "pump/handshake.lbc"
+#invocā "endpoint.lbc"
+#invocā "endpoint_owner.lbc"
+#invocā "endpoint_input.lbc"
+#invocā "connection.lbc"
+#invocā "association.lbc"
+#invocā "receive/receiver.lbc"
+#invocā "pump/ring.lbc"
+#invocā "../fulcra/stp_udp_packet.lbc"
+#invocā "wire.lbc"
+#invocā "../fulcra/stp_atomic.lbc"
+#invocā "pq_wire.lbc"
+#vulgā Stp_Udp_Packet;
+#vulgā plexus Stp_Rx_Record {
+   Stp_Udp_Packet packet; n64 destination_port; n64 serial; n64 peer; n64 generation;
+   n64 nonce; n64 status; n1 fresh; n64 started; [9216]n8 payload;
+}
+#vulgā plexus Stp_Rx_Path {
+   @n8 handshake; @n8 endpoint; @n8 memory; @Stp_Rx_Record packets; n64 capacity; n64 head; n64 count;
+   @Stp_Rx_Record exceptions; n64 exception_capacity; n64 exception_head; n64 exception_count;
+   n64 local_port; n64 serial; n64 accepted; n64 dropped_full; n64 dropped_exception_full;
+   n64 rejected; n64 replay; n64 consumed; n64 stale; n64 exceptional;
+   // Handshake-initiation backlog behind a full exceptional FIFO (see below).
+   @Stp_Rx_Backlog backlog; n64 backlog_capacity; n64 backlog_head; n64 backlog_count; n64 backlogged; n64 backlog_oversize; n64 backlog_full; n64 duplicate_hello;
+}
+// A burst of Noise initiations (359-byte ClientHellos) larger than the
+// exceptional FIFO waits here, in arrival order, instead of being dropped:
+// STP_RX_BACKLOG_PER_EXCEPTION compact records per exceptional slot, faulted in
+// at init like the FIFO. Invariant: a nonempty backlog means the FIFO is full;
+// every packet that is not older than the backlog's tail queues behind it, so
+// the exceptional order is one FIFO (backlog entries are its youngest part).
+#vulgā prius STP_RX_BACKLOG_PER_EXCEPTION = 16;
+// A server sized for many peers queues up to one hello per peer slot, at most
+// Rust's HELLO_BACKLOG (1024): a burst of visitors arriving together (200 at
+// once overflowed 8 x 16) is answered in one pass instead of after the
+// clients' hello retransmission. Memory stays bounded (~430 KiB at 1024).
+#vulgā prius STP_RX_BACKLOG_MAX = 1024;
+#vulgā prius STP_RX_BACKLOG_BYTES = 359;
+#vulgā plexus Stp_Rx_Backlog { Stp_Udp_Packet packet; n64 serial; [359]n8 payload; }
+#vulgā prōcēdūra stp_rx_path_init(@Stp_Rx_Path path; @n8 endpoint; @n8 memory; n64 packets; n64 exceptional; n64 local_port; -> n1;)
+{
+   sī endpoint==0 || memory==0 || packets==0 || packets>4096 || exceptional==0 || exceptional>64 || local_port==0 || local_port>65535 { #refer 0; }
+   memoriam_statue([]Stp_Rx_Path.{.i=path;.m=1;},0,); @Stp_Memory m=(@Stp_Memory)memory;
+   path.packets%=(@Stp_Rx_Record)stp_memory_alloc(m,packets*quot_octētī(Stp_Rx_Record),); sī path.packets%==0 { #refer 0; }
+   path.exceptions%=(@Stp_Rx_Record)stp_memory_alloc(m,exceptional*quot_octētī(Stp_Rx_Record),);
+   sī path.exceptions%==0 { stp_memory_free(m,(@n8)path.packets%,); path.packets%=0; #refer 0; }
+   n64 backlog=exceptional*STP_RX_BACKLOG_PER_EXCEPTION; n64 slots=((@Stp_Endpoint)endpoint).peers.m%;
+   sī slots>STP_RX_BACKLOG_MAX { slots=STP_RX_BACKLOG_MAX; } sī slots>backlog { backlog=slots; }
+   path.backlog%=(@Stp_Rx_Backlog)stp_memory_alloc(m,backlog*quot_octētī(Stp_Rx_Backlog),);
+   sī path.backlog%==0 { stp_memory_free(m,(@n8)path.exceptions%,); stp_memory_free(m,(@n8)path.packets%,); path.packets%=0; path.exceptions%=0; #refer 0; }
+   // Fault in every byte BEFORE exposing ingest. No lazy OS backing in ingest.
+   memoriam_statue([]n8.{.i=(@n8)path.packets%;.m=packets*quot_octētī(Stp_Rx_Record);},0,); memoriam_statue([]n8.{.i=(@n8)path.exceptions%;.m=exceptional*quot_octētī(Stp_Rx_Record);},0,);
+   memoriam_statue([]n8.{.i=(@n8)path.backlog%;.m=backlog*quot_octētī(Stp_Rx_Backlog);},0,);
+   path.endpoint%=endpoint; path.memory%=memory; path.capacity%=packets; path.exception_capacity%=exceptional; path.backlog_capacity%=backlog; path.local_port%=local_port; #refer 1;
+}
+prōcēdūra rx_record(@Stp_Rx_Record base; n64 index; -> @Stp_Rx_Record;)
+{ #refer (@Stp_Rx_Record)((@n8)base+(@n8)(index*quot_octētī(Stp_Rx_Record))); }
+prōcēdūra rx_backlog_record(@Stp_Rx_Path path; n64 i; -> @Stp_Rx_Backlog;)
+{ #refer (@Stp_Rx_Backlog)((@n8)path.backlog%+(@n8)(((path.backlog_head%+i) ? path.backlog_capacity%)*quot_octētī(Stp_Rx_Backlog))); }
+prōcēdūra rx_same_packet(@Stp_Udp_Packet a; @n8 data; @Stp_Udp_Packet packet; -> n1;)
+{ #refer a.port%==packet.port% && a.length%==packet.length% && stp_equal(a.ip[0],packet.ip[0],16,) && stp_equal(data,packet.data%,packet.length%,); }
+prōcēdūra rx_queued_duplicate(@Stp_Rx_Path path; @Stp_Udp_Packet packet; -> n1;)
+{
+   sī packet.length%!=STP_RX_BACKLOG_BYTES { #refer 0; }
+   dum n64 i=0; i<path.exception_count% {
+      @Stp_Rx_Record r=rx_record(path.exceptions%,(path.exception_head%+i) ? path.exception_capacity%,);
+      sī rx_same_packet(r.packet,r.payload[0],packet,) { #refer 1; }
+      i+=1;
+   }
+   dum n64 i=0; i<path.backlog_count% {
+      @Stp_Rx_Backlog b=rx_backlog_record(path,i,);
+      sī rx_same_packet(b.packet,b.payload[0],packet,) { #refer 1; }
+      i+=1;
+   }
+   #refer 0;
+}
+// Move backlog heads into free exceptional FIFO slots (oldest first). Copies
+// at most 359 bytes per packet; no lease is involved.
+prōcēdūra rx_backlog_refill(@Stp_Rx_Path path;)
+{
+   dum path.backlog_count% && path.exception_count%<path.exception_capacity% {
+      @Stp_Rx_Backlog b=rx_backlog_record(path,0,);
+      @Stp_Rx_Record slot=rx_record(path.exceptions%,(path.exception_head%+path.exception_count%) ? path.exception_capacity%,);
+      memoriam_mōvē<Stp_Udp_Packet,>([]Stp_Udp_Packet.{.i=slot.packet;.m=1;},[]Stp_Udp_Packet.{.i=b.packet;.m=1;},); slot.packet.data%=slot.payload[0]; slot.packet.capacity%=9216; slot.destination_port%=path.local_port%;
+      stp_copy(slot.payload[0],b.payload[0],b.packet.length%,); slot.started%=0; slot.serial%=b.serial%;
+      memoriam_statue([]n8.{.i=b.payload[0];.m=STP_RX_BACKLOG_BYTES;},0,);
+      path.backlog_head%=(path.backlog_head%+1) ? path.backlog_capacity%; path.backlog_count%-=1; path.exception_count%+=1;
+   }
+}
+#vulgā prōcēdūra stp_rx_path_ingest(@Stp_Rx_Path path; @Stp_Udp_Packet packet; -> n1;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)path.endpoint%;
+   sī e.stopped% || packet.data%==0 || packet.length%<6 || packet.length%>9216 || packet.port%==0 || packet.port%>65535 { path.rejected%+=1; #refer 0; }
+   // pqIK3 448-byte handshake datagrams: reassembled by the PQ engine here
+   // (a ClientHello flight is 90 datagrams, far beyond the exceptional FIFO).
+   sī e.pq%!=0 && stp_pq_ingest((@n8)e,packet,) { #refer 1; }
+   n64 header=stp_load_le(packet.data%,6,);
+   @Stp_Endpoint_Key key=campō_adlocā<Stp_Endpoint_Key,>(1,).i;
+   stp_copy(key.ip[0],packet.ip[0],16,); key.port%=packet.port%; key.prefix%=header & 65535;
+   n64 found=0; sī (header & 1)==0 { found=stp_endpoint_find(e,key,); }
+   @Stp_Connection c=0; @Stp_Endpoint_Peer p=0;
+   sī found { p=(e.peers%)[found-1]; sī p.active%==1 { c=(@Stp_Connection)p.connection%; } }
+   // A responder in state2 ALREADY has authenticated Noise keys and pristine
+   // replay/CC state. Admit its first protected packet here too, preserving the
+   // returned connected bit for Pump. Otherwise a dispatcher burst fills the
+   // tiny exceptional FIFO with ordinary DATA before Pump observes packet one.
+   n1 established=0; sī c!=0 { established=c.initialized% && (c.association.state%==2 || c.association.state%==3); }
+   // A restarted attempt's absolute deadline is strict and judged by the owner
+   // clock, never by the enqueue stamp. Expire BEFORE a state2 responder can be
+   // confirmed: at or after the deadline the attempt has already timed out.
+   sī established && c.association.state%==2 && p.restart% {
+      n64 observed=packet.timestamp_ns%; sī c.config.monotonic_clock%!=0 { observed=c.config.monotonic_clock%(); }
+      stp_endpoint_restart_expire(e,observed,); sī p.active%!=1 { path.rejected%+=1; #refer 0; }
+   }
+   sī established {
+      sī path.count%==path.capacity% { path.dropped_full%+=1; #refer 0; }
+      @Stp_Rx_Record slot=rx_record(path.packets%,(path.head%+path.count%) ? path.capacity%,);
+      stp_endpoint_ready_dirty(e,p,);
+      slot.nonce%=0; slot.status%=stp_association_open(c.association,packet.timestamp_ns%,packet.data%,packet.length%,slot.payload[0],slot.nonce,);
+      sī slot.status%==0 { slot.status%=stp_endpoint_replacement_open(e,found-1,packet,slot.payload[0],slot.nonce,); c=(@Stp_Connection)p.connection%; }
+      sī slot.status%==0 { path.rejected%+=1; #refer 0; }
+      slot.fresh%=c.association.crypto.last_data_fresh%;
+      sī (slot.status% & 15)==1 && slot.fresh%==0 { path.replay%+=1; #refer 1; }
+      memoriam_mōvē<Stp_Udp_Packet,>([]Stp_Udp_Packet.{.i=slot.packet;.m=1;},[]Stp_Udp_Packet.{.i=packet;.m=1;},); slot.packet.data%=slot.payload[0]; slot.packet.capacity%=9216; slot.destination_port%=path.local_port%;
+      slot.peer%=found-1; slot.generation%=p.generation%; slot.started%=0; path.serial%+=1; slot.serial%=path.serial%;
+      path.count%+=1; path.accepted%+=1; #refer 1;
+   }
+   // An initiator retransmits its ClientHello unchanged (association.lbc). A
+   // byte-identical copy from the same source that is still queued would only be
+   // consumed as a duplicate later; queueing it would hold that source's first
+   // data behind it (per-source order) for a whole backlog's worth of handshakes.
+   // Rust Stats hello_* (stp's hello backlog): Noise ClientHellos queued for
+   // their handshake, byte-identical queued copies dropped, and hellos dropped
+   // because the bounded backlog is full. Here the backlog is the exceptional
+   // FIFO and its overflow; a hello is counted when it is queued, not tried.
+   n1 hello=packet.length%==359 && stp_load_le(packet.data%,6,)==STP_MAGIC1_NOISE; // Noise IK ClientHello
+   sī rx_queued_duplicate(path,packet,) { path.duplicate_hello%+=1; sī hello { stp_atomic_add(e.port%.hello_duplicates,1,); } #refer 0; }
+   // A retransmitted hello of a peer already accepted from it (the same
+   // check the handshake pool applies before any Noise work) is a duplicate
+   // now: queued, it would sit behind every pending hello and hold back that
+   // peer's DATA (no bypass past an older packet of the same source), filling
+   // the FIFO until the socket buffer overflows during a burst of visitors.
+   sī hello && stp_frame_handshake_accepted_peer((@n8)e,packet,) { path.duplicate_hello%+=1; stp_atomic_add(e.port%.hello_duplicates,1,); #refer 0; }
+   sī path.exception_count%==path.exception_capacity% || path.backlog_count% {
+      sī packet.length%>STP_RX_BACKLOG_BYTES { path.backlog_oversize%+=1; path.dropped_exception_full%+=1; #refer 0; }
+      sī path.backlog_count%==path.backlog_capacity% { path.backlog_full%+=1; path.dropped_exception_full%+=1; sī hello { stp_atomic_add(e.port%.hello_backlog_full,1,); } #refer 0; }
+      @Stp_Rx_Backlog b=rx_backlog_record(path,path.backlog_count%,);
+      memoriam_mōvē<Stp_Udp_Packet,>([]Stp_Udp_Packet.{.i=b.packet;.m=1;},[]Stp_Udp_Packet.{.i=packet;.m=1;},); b.packet.data%=0; b.packet.capacity%=STP_RX_BACKLOG_BYTES;
+      stp_copy(b.payload[0],packet.data%,packet.length%,); path.serial%+=1; b.serial%=path.serial%;
+      path.backlog_count%+=1; path.backlogged%+=1; path.exceptional%+=1; sī hello { stp_atomic_add(e.port%.hello_queued,1,); } #refer 1;
+   }
+   @Stp_Rx_Record slot=rx_record(path.exceptions%,(path.exception_head%+path.exception_count%) ? path.exception_capacity%,);
+   memoriam_mōvē<Stp_Udp_Packet,>([]Stp_Udp_Packet.{.i=slot.packet;.m=1;},[]Stp_Udp_Packet.{.i=packet;.m=1;},); slot.packet.data%=slot.payload[0]; slot.packet.capacity%=9216; slot.destination_port%=path.local_port%;
+   stp_copy(slot.payload[0],packet.data%,packet.length%,); slot.started%=0; path.serial%+=1; slot.serial%=path.serial%;
+   path.exception_count%+=1; path.exceptional%+=1; sī hello { stp_atomic_add(e.port%.hello_queued,1,); } #refer 1;
+}
+// Only the authenticated FIFO head may bypass a retained exceptional head.
+// Noise identity is not known yet: any older exceptional packet from the same
+// IP/port is an ordering barrier, even at a different prefix. Scan at most the
+// bounded exceptional capacity (64), without moving or copying packet leases.
+#vulgā prōcēdūra stp_rx_path_bypass_packet(@Stp_Rx_Path path; -> @Stp_Rx_Record;)
+{
+   sī path.count%==0 { #refer 0; }
+   @Stp_Rx_Record slot=rx_record(path.packets%,path.head%,);
+   dum n64 i=0; i<path.exception_count% {
+      @Stp_Rx_Record other=rx_record(path.exceptions%,(path.exception_head%+i) ? path.exception_capacity%,);
+      sī other.serial%>=slot.serial% { #dēsine; }
+      // A settled handshake (receipt only) no longer orders its source.
+      sī other.packet.port%==slot.packet.port% && stp_equal(other.packet.ip[0],slot.packet.ip[0],16,) && (path.handshake%==0 || stp_frame_handshake_settled(path.handshake%,other.serial%,)==0) { #refer 0; }
+      i+=1;
+   }
+   dum n64 i=0; i<path.backlog_count% {
+      @Stp_Rx_Backlog other=rx_backlog_record(path,i,);
+      sī other.serial%>=slot.serial% { #dēsine; }
+      sī other.packet.port%==slot.packet.port% && stp_equal(other.packet.ip[0],slot.packet.ip[0],16,) { #refer 0; }
+      i+=1;
+   }
+   #refer slot;
+}
+// Offer the exceptional packets queued behind a retained head to the handshake
+// pool, which runs several handshakes at once. A packet with an older queued
+// exceptional packet from the same IP/port is not offered (per-source order is
+// kept). Offers never consume: completions are collected at the head, in FIFO
+// order, so no lease moves. Bounded by the exceptional capacity (<=64).
+prōcēdūra rx_offer_exceptions(@Stp_Rx_Path path; @prōc(@n8; n64; -> n1;) entropy;)
+{
+   sī path.handshake%==0 { #refer; }
+   dum n64 i=1; i<path.exception_count% && stp_frame_handshake_offer_ready(path.handshake%,) {
+      @Stp_Rx_Record r=rx_record(path.exceptions%,(path.exception_head%+i) ? path.exception_capacity%,);
+      n1 blocked=0;
+      dum n64 j=0; j<i {
+         @Stp_Rx_Record o=rx_record(path.exceptions%,(path.exception_head%+j) ? path.exception_capacity%,);
+         sī o.packet.port%==r.packet.port% && stp_equal(o.packet.ip[0],r.packet.ip[0],16,) { blocked=1; #dēsine; }
+         j+=1;
+      }
+      sī blocked==0 { stp_frame_handshake_offer(path.handshake%,r.packet,r.serial%,entropy,); }
+      i+=1;
+   }
+}
+// A single physical packet at a time. The queue keeps the plaintext lease until
+// all its frames are done; no RX-ring pointer survives the ingest call.
+// The original entry assumes output is available.
+#vulgā prōcēdūra stp_rx_path_step(@Stp_Rx_Path path; @prōc(@n8; n64; -> n1;) entropy; -> n1;)
+{ #refer stp_rx_path_step_output(path,entropy,1,); }
+// availability-aware entry: with output absent, the visited TARGET peer's
+// local-service diagnostic is cancelled before its ACK/input observation, so
+// an output-unavailable interval is never counted as CPU starvation.
+#vulgā prōcēdūra stp_rx_path_step_output(@Stp_Rx_Path path; @prōc(@n8; n64; -> n1;) entropy; n1 available; -> n1;)
+{
+   @Stp_Endpoint e=(@Stp_Endpoint)path.endpoint%; @Stp_Rx_Record slot=0; n1 exceptional=0;
+   sī path.count% { slot=rx_record(path.packets%,path.head%,); }
+   sī path.exception_count% { @Stp_Rx_Record other=rx_record(path.exceptions%,path.exception_head%,); sī slot==0 { slot=other; exceptional=1; } aliter sī other.serial%<slot.serial% { slot=other; exceptional=1; } }
+   sī slot==0 { #refer 0; }
+   sī exceptional {
+      s64 handled=-1; sī path.handshake%!=0 { handled=stp_frame_handshake_input(path.handshake%,slot.packet,slot.serial%,entropy,); }
+      sī handled!=0 {
+         sī handled<0 { stp_endpoint_owner_input(e,slot.packet,entropy,); }
+         path.exception_head%=(path.exception_head%+1) ? path.exception_capacity%; path.exception_count%-=1;
+         rx_backlog_refill(path,);
+         path.consumed%+=1; #refer 1;
+      }
+      // Retry the exceptional head first on EVERY visit, including its done
+      // receipt. Only unrelated authenticated FIFO-head work can pass it.
+      rx_offer_exceptions(path,entropy,);
+      slot=stp_rx_path_bypass_packet(path,); sī slot==0 { #refer 0; }
+   }
+   {
+      @Stp_Endpoint_Peer p=(e.peers%)[slot.peer%]; @Stp_Connection c=(@Stp_Connection)p.connection%;
+      sī p.active%==1 && p.generation%==slot.generation% && c.association.state%==3 {
+         stp_endpoint_ready_dirty(e,p,);
+         sī available==0 {
+            n64 observed=slot.packet.timestamp_ns%; sī c.config.monotonic_clock%!=0 { observed=c.config.monotonic_clock%(); }
+            stp_connection_output_unavailable(c,observed,);
+         }
+         sī slot.started%==0 {
+            sī p.replacement_parent% { stp_endpoint_peer_event(e,slot.peer%,); slot.status%=(slot.status% & 16) | 1; }
+            // An older maintenance result cannot be overwritten by queued input.
+            sī c.receive_pending% || (c.message.flags% & STP_RX_COMPLETE) { stp_endpoint_peer_event(e,slot.peer%,); #refer 0; }
+            stp_connection_application_full(c,stp_ring_has_space(e.port%.events%,)==0,);
+            stp_connection_input_plain(c,slot.payload[0],slot.packet.length%,slot.nonce%,slot.status%,slot.fresh%,slot.packet.timestamp_ns%,slot.packet.congested%,); slot.started%=1;
+            // v7 V7-8 (Rust pin_source): the association is pinned to the local address
+            // its peer first reached it on; a network change that breaks it is found by
+            // the per-peer path check and tears the association down.
+            sī stp_endpoint_peer_pinned(p,)==0 { stp_copy(p.local_ip[0],slot.packet.local_ip[0],16,); p.interface_index%=slot.packet.interface_index%; }
+            p.scope%=slot.packet.scope%;
+         }
+         sī c.message.flags% & STP_RX_COMPLETE { stp_endpoint_peer_event(e,slot.peer%,); }
+         sī c.receive_pending% { stp_connection_receive_continue(c,c.receive_now%,); }
+         sī c.receive_pending% || (c.message.flags% & STP_RX_COMPLETE) { #refer 0; }
+         c.receive_plain%=0;
+      } nisī { path.stale%+=1; }
+      path.head%=(path.head%+1) ? path.capacity%; path.count%-=1;
+   }
+   path.consumed%+=1; #refer 1;
+}
+#vulgā prōcēdūra stp_rx_path_destroy(@Stp_Rx_Path path; -> n1;)
+{
+   sī path.count% || path.exception_count% || path.backlog_count% { #refer 0; }
+   @Stp_Memory m=(@Stp_Memory)path.memory%;
+   sī stp_memory_free(m,(@n8)path.packets%,)==0 || stp_memory_free(m,(@n8)path.exceptions%,)==0 || stp_memory_free(m,(@n8)path.backlog%,)==0 { #refer 0; }
+   path.packets%=0; path.exceptions%=0; path.backlog%=0; #refer 1;
+}

@@ -1,0 +1,1182 @@
+// Ported from pump/handshake.lbc; Shielded Labs STP wire6 (MIT).
+// Handshake pool of the serialized frame owner (Brevis 7f3072ed1). One permanent
+// LOCAL record runs local Connects, restarts and the slotless waiting connect
+// (mode 1). Up to `limit` INBOUND records (default STP_HANDSHAKE_CONCURRENCY) run
+// responder handshakes and initiator finishes (modes 2/3) concurrently; each is
+// allocated from the endpoint arena when it starts and wiped/freed when it ends,
+// so an idle endpoint holds only the local record. Every step runs ONE record for
+// at most STP_HANDSHAKE_STEP_QUANTA Noise microquanta, round-robin, so no
+// handshake can stall the pump. Exceptional packet slots remain queued in the RX
+// path until their handshake completes (the RX FIFO is the bounded initiation
+// queue); no input is re-fed. Completions of packets that are not yet the RX head
+// are kept as receipts (bounded by STP_HANDSHAKE_RECEIPTS >= the RX exceptional
+// capacity).
+using #import _ "../noise_incremental"
+using #import _ "../noise"
+using #import _ "../association"
+using #import _ "../packet_crypto"
+using #import _ "../connection"
+using #import _ "../connection_setup"
+using #import _ "../endpoint"
+using #import _ "../endpoint_owner"
+using #import _ "../endpoint_input"
+using #import _ "../pump/ring"
+using #import _ "../pump/port"
+using #import _ "../memory"
+using #import _ "../platform/udp_packet"
+using #import _ "../wire"
+using #import _ "../crypto/wipe"
+using #import _ "../fec/math"
+using #import _ "../platform/atomic"
+using #import _ "../crypto/blake3"
+const STP_HANDSHAKE_CONCURRENCY uint64 = 16 // default inbound handshakes in progress
+const STP_HANDSHAKE_CONCURRENCY_MAX uint64 = 64
+const STP_HANDSHAKE_RECEIPTS uint64 = 64 // == stp_rx_path_init's exceptional maximum
+// ~10 us of field arithmetic per owner stage (one microquantum is one X25519
+// field operation, an HMAC compression or a ChaCha/Poly block).
+const STP_HANDSHAKE_STEP_QUANTA uint64 = 256
+#local type Frame_Handshake struct {
+    work Stp_Noise_Work
+    setup Stp_Connection_Setup
+    endpoint [*]uint8
+    mode uint64
+    phase uint64
+    replacement uint64
+    identity uint64
+    from Stp_Endpoint_Identity
+    waiting_from Stp_Endpoint_Identity
+    restart uint64
+    waiting uint64
+    waiting_failed uint64
+    waiting_since uint64
+    waiting_retry uint64
+    waiting_address Stp_Endpoint_Address
+    admission_epoch uint64
+    owns_slot uint64
+    failure_reason uint64
+    peer uint64
+    generation uint64
+    now uint64
+    serial uint64
+    done uint64
+    quanta uint64
+    packet Stp_Udp_Packet
+    input [359]uint8
+    ephemeral [32]uint8
+    address Stp_Endpoint_Address
+    accepted_hello [359]uint8
+    accepted_ip [16]uint8
+    accepted_local_ip [16]uint8
+    accepted_port uint64
+    accepted_scope uint64
+    accepted_interface uint64
+    accepted_override bool
+    accepted_peer uint64
+    accepted_generation uint64
+    accepted_epoch uint64
+    accepted_valid bool
+    // The cache above is used only in the pool's local record; every record
+    // points here at that one cache (concurrent records share it).
+    cache *Frame_Handshake
+}
+
+#local func slot_alloc(endpoint [*]uint8) [*]uint8 {
+    var e *Stp_Endpoint = (endpoint).(*Stp_Endpoint)
+    var p [*]uint8 = stp_memory_alloc(((e).memory).(*Stp_Memory), sizeof(Frame_Handshake).(uint64))
+    if (p != null) {
+        var h *Frame_Handshake = (p).(*Frame_Handshake)
+        stp_zero[Frame_Handshake](h)
+        (h).endpoint = endpoint
+        h.cache = h
+    }
+    return p
+}
+
+#local func slot_free(pointer [*]uint8) void {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    stp_noise_work_cancel(*((h).work))
+    stp_crypto_wipe((*(((h).ephemeral)[0])).([*]uint8), (32).(uint64))
+    stp_memory_free(((e).memory).(*Stp_Memory), pointer)
+}
+
+#local func complete(h *Frame_Handshake) void {
+    stp_noise_work_cancel(*((h).work))
+    stp_crypto_wipe((*(((h).ephemeral)[0])).([*]uint8), (32).(uint64))
+    stp_fill((*(((h).input)[0])).([*]uint8), ((359).(uint64) * sizeof(uint8).(uint64)), 0)
+    stp_crypto_wipe((*((h).from)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+    (h).mode = (0).(uint64)
+    (h).phase = (0).(uint64)
+    (h).restart = (0).(uint64)
+    (h).replacement = (0).(uint64)
+}
+
+#local func identities(a *Stp_Association, local [*]uint8, remote [*]uint8) void {
+    (a).magic1 = STP_MAGIC1_NOISE
+    stp_copy((*(((a).local_public)[0])).([*]uint8), local, (32).(uint64))
+    stp_copy((*(((a).remote_public)[0])).([*]uint8), remote, (32).(uint64))
+    (a).local_prefix = stp_prefix(local)
+    (a).remote_prefix = stp_prefix(remote)
+}
+
+#local func slot_network_runnable(pointer [*]uint8) bool {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    if ((h).mode == 0) {
+        return false
+    }
+    if (((h).mode == 1) && ((h).phase == 99)) {
+        return ((e).pending_count < (((e).pending).count).(uint64))
+    }
+    if (((h).mode == 2) && ((h).admission_epoch != (e).admission_epoch)) {
+        return true
+    }
+    if ((((h).mode == 1) && ((h).phase == 1)) || ((h).mode == 3)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        if ((((p).active != 1) || ((p).generation != (h).generation)) || (((c).association).state == 4)) {
+            return true
+        }
+    }
+    if (((((h).mode == 2) || ((h).mode == 3)) && ((h).phase == 3)) && (((h).work).status == 2)) {
+        return (((e).pending_count == 0) && stp_ring_has_space(((e).port).events))
+    }
+    return true
+}
+
+#local func slot_input_runnable(pointer [*]uint8, packet *Stp_Udp_Packet, serial uint64) bool {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    if (((h).done != 0) && ((h).serial == serial)) {
+        return true
+    }
+    var header uint64 = stp_load_le((packet).data, (6).(uint64))
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    var _local_1 [1]Stp_Endpoint_Key
+    var key *Stp_Endpoint_Key = ((_local_1).data).(*Stp_Endpoint_Key)
+    stp_copy((*(((key).ip)[0])).([*]uint8), (*(((packet).ip)[0])).([*]uint8), (16).(uint64))
+    (key).port = (packet).port
+    (key).prefix = (header & (65535).(uint64))
+    var found uint64 = (0).(uint64)
+    if ((header & (1).(uint64)) == 0) {
+        found = stp_endpoint_find(e, key)
+    }
+    var finish bool = false
+    if (found != 0) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        finish = ((((((p).active == 1) && ((c).initialized != 0)) && (((c).association).state == 1)) && (((c).association).magic1 == STP_MAGIC1_NOISE)) && (header == ((0xffff_ffff_0000).(uint64) | ((c).association).remote_prefix)))
+    }
+    if ((header != STP_MAGIC1_NOISE) && (finish == false)) {
+        return true
+    }
+    return (((h).mode == 0) || slot_network_runnable(pointer))
+}
+
+#local func slot_control_runnable(pointer [*]uint8, record [*]uint8) bool {
+    var control *Stp_Endpoint_Control = (record).(*Stp_Endpoint_Control)
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    if stp_endpoint_control_blocked(e) {
+        return false
+    }
+    // A pre-Connected attempt is cancelled only by a disconnect naming no
+    // association (zero hash); a named one goes to owner_commands.
+    if ((((control).kind == 2) && ((h).mode == 1)) && ((h).phase != 99)) && stp_endpoint_hash_zero((control).handshake_hash.data) {
+        var _local_2 [1]Stp_Endpoint_Key
+        var key *Stp_Endpoint_Key = ((_local_2).data).(*Stp_Endpoint_Key)
+        stp_endpoint_key(key, *((h).address))
+        if stp_endpoint_key_equal(key, *((control).peer)) {
+            return true
+        }
+    }
+    if (((control).kind == 1) && (((control).address).magic == STP_MAGIC1_NOISE)) {
+        if ((h).waiting != 0) {
+            var _local_3 [1]Stp_Endpoint_Key
+            var key *Stp_Endpoint_Key = ((_local_3).data).(*Stp_Endpoint_Key)
+            var _local_4 [1]Stp_Endpoint_Key
+            var incoming *Stp_Endpoint_Key = ((_local_4).data).(*Stp_Endpoint_Key)
+            stp_endpoint_key(key, *((h).waiting_address))
+            stp_endpoint_key(incoming, *((control).address))
+            return stp_endpoint_key_equal(key, incoming)
+        }
+        return ((h).mode == 0)
+    }
+    return true
+}
+
+#local func connect_failed(h *Frame_Handshake) void {
+    // Event backpressure may retain this record at phase 99, but never its keys.
+    stp_noise_work_cancel(*((h).work))
+    stp_crypto_wipe((*(((h).ephemeral)[0])).([*]uint8), (32).(uint64))
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    if ((h).restart != 0) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        stp_endpoint_ready_dirty(e, p)
+        (p).active = (3).(uint64)
+        (p).connecting = (0).(uint64)
+        stp_endpoint_restart_set(e, p, (1).(uint64), (p).restart_deadline)
+        (p).restart_retry = stp_math_add((((p).config).(*Stp_Connection_Config)).monotonic_clock(), (1000000).(uint64))
+        complete(h)
+        return
+    }
+    var _local_5 [1]Stp_Endpoint_Event
+    var event *Stp_Endpoint_Event = ((_local_5).data).(*Stp_Endpoint_Event)
+    stp_zero[Stp_Endpoint_Event](event)
+    (event).kind = (4).(uint64)
+    (event).reason = (h).failure_reason
+    stp_copy((*((event).address)).([*]uint8), (*((h).address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+    stp_endpoint_key(*((event).peer), *((h).address))
+    if stp_endpoint_pending(e, event) {
+        complete(h)
+    } else {
+        (h).phase = (99).(uint64)
+    }
+}
+
+#local func slot_command(pointer [*]uint8, now uint64, entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    var control *Stp_Endpoint_Control = (stp_ring_peek(((e).port).control)).(*Stp_Endpoint_Control)
+    if stp_endpoint_control_blocked(e) {
+        return false
+    }
+    if ((control != null) && ((h).waiting != 0)) {
+        if (now >= stp_math_add((h).waiting_since, (30000000000).(uint64))) {
+            (h).waiting_failed = (1).(uint64)
+            return false
+        }
+        var _local_6 [1]Stp_Endpoint_Key
+        var key *Stp_Endpoint_Key = ((_local_6).data).(*Stp_Endpoint_Key)
+        stp_endpoint_key(key, *((h).waiting_address))
+        var _local_7 [1]Stp_Endpoint_Key
+        var incoming *Stp_Endpoint_Key = ((_local_7).data).(*Stp_Endpoint_Key)
+        (incoming).* = (control).peer
+        if ((control).kind == 1) {
+            stp_endpoint_key(incoming, *((control).address))
+        }
+        // Only lifecycle controls coalesce with the waiting connect; an RX policy
+        // control (kind3) must reach owner_commands for its exactly-one completion.
+        // A named disconnect (nonzero hash) is for a connected association,
+        // never the waiting attempt: it must not cancel it.
+        if (((control).kind == 1) || (((control).kind == 2) && stp_endpoint_hash_zero((control).handshake_hash.data))) && stp_endpoint_key_equal(key, incoming) {
+            if ((control).kind == 2) {
+                (h).waiting = (0).(uint64)
+                stp_crypto_wipe((*((h).waiting_from)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+            }
+            stp_crypto_wipe((*((control).identity)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+            stp_ring_commit(((e).port).control)
+            stp_port_input_drained((e).port, true)
+            return true
+        }
+    }
+    if ((control != null) && ((control).kind == 2)) {
+        (e).admission_epoch += (1).(uint64)
+        if (((h).mode == 1) && ((h).phase != 99)) && stp_endpoint_hash_zero((control).handshake_hash.data) {
+            var _local_8 [1]Stp_Endpoint_Key
+            var pending *Stp_Endpoint_Key = ((_local_8).data).(*Stp_Endpoint_Key)
+            stp_endpoint_key(pending, *((h).address))
+            if stp_endpoint_key_equal(pending, *((control).peer)) {
+                stp_ring_commit(((e).port).control)
+                stp_port_input_drained((e).port, true)
+                if ((h).phase != 0) {
+                    var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+                    if (((p).active == 1) && ((p).generation == (h).generation)) {
+                        stp_endpoint_ready_dirty(e, p)
+                        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+                        stp_endpoint_restart_set(e, p, (0).(uint64), (p).restart_deadline)
+                        (p).connecting = (0).(uint64)
+                        (p).active = (3).(uint64)
+                        stp_connection_close(c, now, (1).(uint64))
+                    }
+                }
+                complete(h)
+                return true
+            }
+        }
+        return false
+    }
+    if ((((h).mode != 0) || ((h).waiting != 0)) || ((e).pending_count != 0)) {
+        return false
+    }
+    if (((control == null) || ((control).kind != 1)) || (((control).address).magic != STP_MAGIC1_NOISE)) {
+        return false
+    }
+    (h).failure_reason = STP_CONNECT_INVALID_ADDRESS
+    stp_copy((*((h).address)).([*]uint8), (*((control).address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+    (h).now = now
+    (h).identity = (0).(uint64)
+    (h).from = (control).identity
+    stp_crypto_wipe((*((control).identity)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+    (h).restart = (0).(uint64)
+    (h).mode = (1).(uint64)
+    (h).phase = (0).(uint64)
+    var _local_9 [1]Stp_Endpoint_Key
+    var key *Stp_Endpoint_Key = ((_local_9).data).(*Stp_Endpoint_Key)
+    stp_endpoint_key(key, *((h).address))
+    var found uint64 = stp_endpoint_find(e, key)
+    stp_ring_commit(((e).port).control)
+    stp_port_input_drained((e).port, true)
+    if (found != 0) {
+        if ((((e).peers)[(found - (1).(uint64))]).restart != 0) {
+            complete(h)
+            return true
+        }
+        (h).failure_reason = STP_CONNECT_ALREADY_CONNECTED
+        connect_failed(h)
+        return true
+    }
+    // The Noise IK offer has 32 slots: a longer application list fails the connect
+    // (InvalidAddress, like Rust), never truncated.
+    if ((((((h).address).port == 0) || (((h).address).port > 65535)) || (((e).applications).count > STP_OFFER_SLOTS)) || (stp_endpoint_owner_entropy(e, (*(((h).ephemeral)[0])).([*]uint8), (32).(uint64), entropy) == false)) {
+        connect_failed(h)
+    }
+    return true
+}
+
+// Concurrent handshakes complete out of order, so the one-entry cache below
+// can miss a retransmitted ClientHello whose answer is no longer the newest.
+// Fall back to the per-peer digest every accepted inbound peer records: the
+// same hello from the same source for an accepted (state 2/3) Noise peer is a
+// duplicate; re-running it would replace a session the initiator already uses.
+#local func accepted_duplicate_peer(e *Stp_Endpoint, packet *Stp_Udp_Packet) bool {
+    var have = false
+    var digest [32]uint8
+    for var i uint64 = 0; i < e.peers.count.(uint64) {
+        var p *Stp_Endpoint_Peer = *e.peers[i]
+        if p.active == 1 && p.peer_hello_valid && p.key.port == packet.port && stp_equal(p.key.ip.data, packet.ip.data, 16) {
+            var c = (p.connection).(*Stp_Connection)
+            if c.initialized != 0 && c.association.magic1 == STP_MAGIC1_NOISE && (c.association.state == 2 || c.association.state == 3) {
+                if !have { stp_blake3(packet.data, 359, digest.data); have = true }
+                if stp_equal(digest.data, p.peer_hello_digest.data, 32) { return true }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+#local func accepted_duplicate(record *Frame_Handshake, packet *Stp_Udp_Packet) bool {
+    if accepted_duplicate_cached(record, packet) { return true }
+    return packet.length == 359 && accepted_duplicate_peer((record.endpoint).(*Stp_Endpoint), packet)
+}
+
+#local func accepted_duplicate_cached(record *Frame_Handshake, packet *Stp_Udp_Packet) bool {
+    var h = record.cache
+    if (((h).accepted_valid == false) || ((packet).length != 359)) {
+        return false
+    }
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    if ((((e).stopped != 0) || ((h).accepted_epoch != (e).admission_epoch)) || ((h).accepted_peer >= (((e).peers).count).(uint64))) {
+        (h).accepted_valid = false
+        return false
+    }
+    var p *Stp_Endpoint_Peer = *(((e).peers)[(h).accepted_peer])
+    if (((p).active != 1) || ((p).generation != (h).accepted_generation)) {
+        (h).accepted_valid = false
+        return false
+    }
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if ((((c).initialized == 0) || (((c).association).magic1 != STP_MAGIC1_NOISE)) || ((((c).association).state != 2) && (((c).association).state != 3))) {
+        (h).accepted_valid = false
+        return false
+    }
+    if (((((packet).port != (h).accepted_port) || ((packet).scope != (h).accepted_scope)) || ((packet).interface_index != (h).accepted_interface)) || ((packet).source_override != (h).accepted_override)) {
+        return false
+    }
+    if ((stp_equal((*(((packet).ip)[0])).([*]uint8), (*(((h).accepted_ip)[0])).([*]uint8), (16).(uint64)) == false) || (stp_equal((*(((packet).local_ip)[0])).([*]uint8), (*(((h).accepted_local_ip)[0])).([*]uint8), (16).(uint64)) == false)) {
+        return false
+    }
+    return stp_equal((packet).data, (*(((h).accepted_hello)[0])).([*]uint8), (359).(uint64))
+}
+
+#local func remember_accepted(r *Frame_Handshake, peer *Stp_Endpoint_Peer, slot uint64) void {
+    var h = r.cache
+    (h).accepted_valid = false
+    stp_copy(h.accepted_hello.data, r.input.data, 359)
+    stp_copy(h.accepted_ip.data, r.packet.ip.data, 16)
+    stp_copy(h.accepted_local_ip.data, r.packet.local_ip.data, 16)
+    (h).accepted_port = r.packet.port
+    (h).accepted_scope = r.packet.scope
+    (h).accepted_interface = r.packet.interface_index
+    (h).accepted_override = r.packet.source_override
+    (h).accepted_peer = slot
+    (h).accepted_generation = (peer).generation
+    (h).accepted_epoch = r.admission_epoch
+    (h).accepted_valid = true
+}
+
+#local func slot_input(pointer [*]uint8, packet *Stp_Udp_Packet, serial uint64, entropy func(p0 [*]uint8, p1 uint64) bool) sint64 {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    if (((h).done != 0) && ((h).serial == serial)) {
+        (h).done = (0).(uint64)
+        return (1).(sint64)
+    }
+    var header uint64 = stp_load_le((packet).data, (6).(uint64))
+    var _local_10 [1]Stp_Endpoint_Key
+    var key *Stp_Endpoint_Key = ((_local_10).data).(*Stp_Endpoint_Key)
+    stp_copy((*(((key).ip)[0])).([*]uint8), (*(((packet).ip)[0])).([*]uint8), (16).(uint64))
+    (key).port = (packet).port
+    (key).prefix = (header & (65535).(uint64))
+    var found uint64 = (0).(uint64)
+    if ((header & (1).(uint64)) == 0) {
+        found = stp_endpoint_find(e, key)
+    }
+    var finish bool = false
+    if (found != 0) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        finish = ((((((p).active == 1) && ((c).initialized != 0)) && (((c).association).state == 1)) && (((c).association).magic1 == STP_MAGIC1_NOISE)) && (header == ((0xffff_ffff_0000).(uint64) | ((c).association).remote_prefix)))
+    }
+    if ((header != STP_MAGIC1_NOISE) && (finish == false)) {
+        return (-(1)).(sint64)
+    }
+    if ((h).mode != 0) {
+        return (0).(sint64)
+    }
+    if (((e).pending_count != 0) || (stp_ring_has_space(((e).port).events) == false)) {
+        stp_atomic_add(*(((e).port).inbound_refused_full), (1).(uint64))
+        return (1).(sint64)
+    }
+    if ((header == STP_MAGIC1_NOISE) && accepted_duplicate(h, packet)) {
+        return (1).(sint64)
+    }
+    (h).replacement = (0).(uint64)
+    (h).owns_slot = (0).(uint64)
+    (h).admission_epoch = (e).admission_epoch
+    stp_copy((*((h).packet)).([*]uint8), (packet).([*]uint8), ((1).(uint64) * sizeof(Stp_Udp_Packet).(uint64)))
+    ((h).packet).data = null
+    (h).serial = serial
+    (h).now = (packet).timestamp_ns
+    (h).done = (0).(uint64)
+    (h).phase = (0).(uint64)
+    (h).identity = (0).(uint64)
+    if finish {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        (h).peer = (found - (1).(uint64))
+        (h).generation = (p).generation
+        (h).mode = (3).(uint64)
+        stp_noise_work_begin_finish(*((h).work), *(((c).association).noise), (packet).data, (packet).length)
+    } else {
+        if (((packet).length != 359) || (stp_endpoint_owner_entropy(e, (*(((h).ephemeral)[0])).([*]uint8), (32).(uint64), entropy) == false)) {
+            return (1).(sint64)
+        }
+        (h).mode = (2).(uint64)
+        stp_copy((*(((h).input)[0])).([*]uint8), (packet).data, (359).(uint64))
+    }
+    return (0).(sint64)
+}
+
+#local func slot_step(pointer [*]uint8) bool {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    if ((h).mode == 0) {
+        return false
+    }
+    // Only modes/phases owning an actual arena can mutate a peer here.
+    if ((((h).mode == 3) || ((((h).mode == 1) && ((h).phase != 0)) && ((h).phase != 99))) || (((h).mode == 2) && ((h).owns_slot != 0))) {
+        stp_endpoint_ready_dirty(e, *(((e).peers)[(h).peer]))
+    }
+    if (((h).mode == 1) && ((h).phase == 99)) {
+        connect_failed(h)
+        return true
+    }
+    if (((h).mode == 2) && ((h).admission_epoch != (e).admission_epoch)) {
+        if ((h).owns_slot != 0) {
+            var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+            if ((((p).active == 1) || ((p).active == 5)) && ((p).generation == (h).generation)) {
+                if ((h).replacement != 0) {
+                    (((e).peers)[((h).replacement - (1).(uint64))]).replacement = (0).(uint64)
+                }
+                (((p).connection).(*Stp_Connection)).initialized = (0).(uint64)
+                stp_endpoint_remove(e, (h).peer)
+            }
+        }
+        (h).done = (1).(uint64)
+        complete(h)
+        return true
+    }
+    if ((((h).mode == 1) && ((h).phase == 1)) || ((h).mode == 3)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        if ((((p).active != 1) || ((p).generation != (h).generation)) || (((c).association).state == 4)) {
+            if ((h).mode == 3) {
+                (h).done = (1).(uint64)
+            }
+            complete(h)
+            return true
+        }
+    }
+    if (((h).mode == 1) && ((h).phase == 0)) {
+        var id *Stp_Endpoint_Identity = *((h).from)
+        // Noise IK only (pqIK3 connects go through the endpoint owner; there is no plaintext).
+        if (((id).magic != STP_MAGIC1_NOISE) || (((h).address).magic != STP_MAGIC1_NOISE) || stp_equal((*(((id).public_key)[0])).([*]uint8), (*((((h).address).public_key)[0])).([*]uint8), (32).(uint64))) {
+            connect_failed(h)
+            return true
+        }
+        var found uint64 = stp_endpoint_insert(e, *((h).address), id)
+        if (found == 0) {
+            connect_failed(h)
+            return true
+        }
+        (h).peer = (found - (1).(uint64))
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        (h).generation = (p).generation
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        (p).connecting = (1).(uint64)
+        stp_endpoint_restart_set(e, p, (0).(uint64), stp_math_add((h).now, (30000000000).(uint64)))
+        stp_connection_setup_begin(*((h).setup), (c).([*]uint8), (p).config, (h).now)
+        (h).phase = (2).(uint64)
+        return true
+    }
+    if (((h).mode == 1) && ((h).phase == 2)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        if (((p).active != 1) || ((p).generation != (h).generation)) {
+            complete(h)
+            return true
+        }
+        var status uint64 = stp_connection_setup_step(*((h).setup))
+        if (status == 0) {
+            return true
+        }
+        if (status != 1) {
+            if ((h).restart == 0) {
+                stp_endpoint_remove(e, (h).peer)
+            }
+            connect_failed(h)
+            return true
+        }
+        var id *Stp_Endpoint_Identity = *((h).from)
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        stp_copy((*(((c).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), ((1).(uint64) * sizeof(Stp_Applications).(uint64)))
+        stp_noise_work_begin_initiate_applications(*((h).work), (*(((id).secret)[0])).([*]uint8), (*(((id).public_key)[0])).([*]uint8), (*(((h).ephemeral)[0])).([*]uint8), (*((((h).address).public_key)[0])).([*]uint8), *((e).applications))
+        (h).phase = (1).(uint64)
+        return true
+    }
+    if (((h).mode == 2) && ((h).replacement != 0)) {
+        var r *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        stp_endpoint_replacement_service(e, (h).peer, (((r).config).(*Stp_Connection_Config)).monotonic_clock())
+        if (((r).active != 5) || ((r).generation != (h).generation)) {
+            (h).done = (1).(uint64)
+            complete(h)
+            return true
+        }
+    }
+    if (((h).mode == 2) && ((h).phase == 2)) {
+        var status uint64 = stp_connection_setup_step(*((h).setup))
+        if (status == 0) {
+            return true
+        }
+        if (status != 1) {
+            if ((h).replacement != 0) {
+                (((e).peers)[((h).replacement - (1).(uint64))]).replacement = (0).(uint64)
+            }
+            stp_endpoint_remove(e, (h).peer)
+            (h).done = (1).(uint64)
+            complete(h)
+            return true
+        }
+        (h).phase = (3).(uint64)
+    }
+    if (((h).mode == 2) && ((h).phase == 0)) {
+        if ((h).identity == STP_ENDPOINT_LISTEN_CAPACITY) {
+            (e).malformed += (1).(uint64)
+            (h).done = (1).(uint64)
+            complete(h)
+            return true
+        }
+        var id *Stp_Endpoint_Identity = stp_endpoint_listening(e, (h).identity)
+        if ((id == null) || ((id).magic != STP_MAGIC1_NOISE)) {
+            (h).identity += (1).(uint64)
+            return true
+        }
+        // The key answering this hello; a stop_listen after this point does not
+        // retract a response already being computed.
+        (h).from = (id).*
+        ((h).packet).data = (*(((h).input)[0])).([*]uint8)
+        if (stp_endpoint_replacement_gate(e, *((h).packet), id) == false) {
+            (h).done = (1).(uint64)
+            complete(h)
+            return true
+        }
+        stp_noise_work_begin_respond_applications(*((h).work), (*(((id).secret)[0])).([*]uint8), (*(((id).public_key)[0])).([*]uint8), (*(((h).ephemeral)[0])).([*]uint8), (*(((h).input)[0])).([*]uint8), (359).(uint64), *((e).applications))
+        (h).phase = (1).(uint64)
+        return true
+    }
+    if ((h).phase != 3) {
+        (h).quanta += stp_noise_work_step(*((h).work), STP_HANDSHAKE_STEP_QUANTA)
+        if (((h).work).status == 1) {
+            return true
+        }
+    }
+    if (((h).mode == 2) && (((h).work).status != 2)) {
+        (h).identity += (1).(uint64)
+        (h).phase = (0).(uint64)
+        return true
+    }
+    if (((((h).mode == 2) || ((h).mode == 3)) && (((h).work).status == 2)) && (((e).pending_count != 0) || (stp_ring_has_space(((e).port).events) == false))) {
+        (h).phase = (3).(uint64)
+        return true
+    }
+    if ((h).mode == 1) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        if ((((p).active == 1) && ((p).generation == (h).generation)) && (((c).association).state == 0)) {
+            if (((h).work).status == 2) {
+                var id *Stp_Endpoint_Identity = *((h).from)
+                var a *Stp_Association = *((c).association)
+                identities(a, (*(((id).public_key)[0])).([*]uint8), (*((((h).address).public_key)[0])).([*]uint8))
+                (a).applications = (((h).work).noise).applications
+                stp_copy((*((a).noise)).([*]uint8), (*(((h).work).noise)).([*]uint8), ((1).(uint64) * sizeof(Stp_Noise).(uint64)))
+                stp_copy((*(((a).hello)[0])).([*]uint8), (*((((h).work).output)[0])).([*]uint8), (359).(uint64))
+                (a).hello_len = (359).(uint64)
+                (a).created_ns = (h).now
+                (a).state = (1).(uint64)
+            } else {
+                stp_connection_close(c, (h).now, (7).(uint64))
+            }
+        }
+    } else if ((h).mode == 2) {
+        var id *Stp_Endpoint_Identity = *((h).from)
+        var address *Stp_Endpoint_Address = *((h).address)
+        stp_zero[Stp_Endpoint_Address](address)
+        stp_copy((*(((address).ip)[0])).([*]uint8), (*((((h).packet).ip)[0])).([*]uint8), (16).(uint64))
+        (address).port = ((h).packet).port
+        (address).magic = STP_MAGIC1_NOISE
+        stp_copy((*(((address).public_key)[0])).([*]uint8), (*(((((h).work).result).remote)[0])).([*]uint8), (32).(uint64))
+        var _local_11 [1]Stp_Endpoint_Key
+        var key *Stp_Endpoint_Key = ((_local_11).data).(*Stp_Endpoint_Key)
+        stp_endpoint_key(key, address)
+        var found uint64 = stp_endpoint_find(e, key)
+        var fresh bool = (found == 0)
+        if ((h).replacement != 0) {
+            found = ((h).peer + (1).(uint64))
+            fresh = false
+        }
+        if fresh {
+            found = stp_endpoint_insert(e, address, id)
+        }
+        if (found != 0) {
+            var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+            stp_endpoint_ready_dirty(e, p)
+            var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+            if fresh {
+                (h).owns_slot = (1).(uint64)
+                (h).peer = (found - (1).(uint64))
+                (h).generation = (p).generation
+                stp_connection_setup_begin(*((h).setup), (c).([*]uint8), (p).config, (h).now)
+                (h).phase = (2).(uint64)
+                return true
+            }
+            if ((((h).replacement == 0) && ((p).active == 1)) && (((c).association).state == 3)) {
+                var reserved uint64 = stp_endpoint_replacement_reserve(e, (found - (1).(uint64)), id, (*(((((h).work).result).remote)[0])).([*]uint8), (((h).work).result).magic2, (h).now)
+                if (reserved != 0) {
+                    (h).replacement = found
+                    (h).peer = (reserved - (1).(uint64))
+                    var candidate *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+                    (h).generation = (candidate).generation
+                    (h).owns_slot = (1).(uint64)
+                    stp_connection_setup_begin(*((h).setup), (candidate).connection, (candidate).config, (h).now)
+                    (h).phase = (2).(uint64)
+                    return true
+                }
+            }
+            var a *Stp_Association = *((c).association)
+            var okay bool = (((((p).active == 1) || (((h).replacement != 0) && ((p).active == 5))) && ((c).initialized != 0)) && (((a).state == 0) || ((a).state == 1)))
+            if (okay && ((a).state == 1)) {
+                okay = (((stp_applications_contains(*((a).applications), (((h).work).result).magic2) && stp_equal((*(((a).local_public)[0])).([*]uint8), (*(((id).public_key)[0])).([*]uint8), (32).(uint64))) && ((a).magic1 == STP_MAGIC1_NOISE)) && stp_equal((*(((a).remote_public)[0])).([*]uint8), (*(((((h).work).result).remote)[0])).([*]uint8), (32).(uint64)))
+                var i uint64 = (0).(uint64)
+                for ((i < 32) && (((((h).work).result).remote)[i] == ((id).public_key)[i])) {
+                    i += (1).(uint64)
+                }
+                if (i == 32) {
+                    okay = false
+                } else if (((((h).work).result).remote)[i] >= ((id).public_key)[i]) {
+                    if okay {
+                        stp_endpoint_hello_digest(p, (*(((h).input)[0])).([*]uint8))
+                    }
+                    okay = false
+                }
+            }
+            if okay {
+                var created uint64 = (h).now
+                if ((a).state == 1) {
+                    created = (a).created_ns
+                }
+                stp_copy((*(((c).config).applications)).([*]uint8), (*((e).applications)).([*]uint8), ((1).(uint64) * sizeof(Stp_Applications).(uint64)))
+                (a).applications = (e).applications
+                (a).magic2 = (((h).work).result).magic2
+                stp_crypto_zero[Stp_Noise](*((a).noise))
+                identities(a, (*(((id).public_key)[0])).([*]uint8), (*(((((h).work).result).remote)[0])).([*]uint8))
+                stp_packet_crypto_init_ready(*((a).crypto), *(((h).work).result), true)
+                stp_copy((*(((a).handshake_hash)[0])).([*]uint8), (*(((((h).work).result).handshake_hash)[0])).([*]uint8), (64).(uint64))
+                stp_copy((*(((a).hello)[0])).([*]uint8), (*((((h).work).output)[0])).([*]uint8), (62).(uint64))
+                (a).hello_len = (62).(uint64)
+                (a).created_ns = created
+                (a).last_hello_sent_ns = (0).(uint64)
+                (a).connected_ns = (0).(uint64)
+                (a).state = (2).(uint64)
+                stp_connection_response_ready(c, (h).now)
+                stp_endpoint_hello_digest(p, (*(((h).input)[0])).([*]uint8))
+                // v7 V7-8: the responder answers (ServerHello included) from the local
+                // address the ClientHello reached; a client drops a reply from another.
+                stp_copy((*(((p).local_ip)[0])).([*]uint8), (*((((h).packet).local_ip)[0])).([*]uint8), (16).(uint64))
+                (p).interface_index = ((h).packet).interface_index
+                if ((h).replacement == 0) {
+                    remember_accepted(h, p, (found - (1).(uint64)))
+                }
+            }
+        }
+        (h).done = (1).(uint64)
+    } else {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[(h).peer])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        stp_endpoint_restart_expire(e, (((p).config).(*Stp_Connection_Config)).monotonic_clock())
+        if ((((p).active == 1) && ((p).generation == (h).generation)) && (((c).association).state == 1)) {
+            if (((h).work).status == 2) {
+                ((c).association).magic2 = (((h).work).result).magic2
+                stp_noise_abort(*(((c).association).noise))
+                stp_copy((*(((c).association).noise)).([*]uint8), (*(((h).work).noise)).([*]uint8), ((1).(uint64) * sizeof(Stp_Noise).(uint64)))
+                stp_packet_crypto_init_ready(*(((c).association).crypto), *(((h).work).result), true)
+                stp_copy((*((((c).association).handshake_hash)[0])).([*]uint8), (*(((((h).work).result).handshake_hash)[0])).([*]uint8), (64).(uint64))
+                ((c).association).state = (3).(uint64)
+                ((c).association).connected_ns = (h).now
+                stp_connection_handshake_ready(c, (h).now)
+                stp_copy((*(((p).local_ip)[0])).([*]uint8), (*((((h).packet).local_ip)[0])).([*]uint8), (16).(uint64))
+                (p).interface_index = ((h).packet).interface_index
+                (p).scope = ((h).packet).scope
+                stp_endpoint_peer_event(e, (h).peer)
+            } else if (((h).work).failure_kind == 2) {
+                // Authenticated ServerHello with an unoffered application: Rust 5
+                // retires the attempt now with ConnectFailed(TimedOut), not at expiry.
+                stp_noise_abort(*(((c).association).noise))
+                stp_endpoint_ready_dirty(e, p)
+                stp_connection_close(c, (h).now, (2).(uint64))
+            }
+        }
+        (h).done = (1).(uint64)
+    }
+    complete(h)
+    return true
+}
+
+#local func slot_busy(pointer [*]uint8) bool {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    return ((h).mode != 0)
+}
+
+#local func slot_diagnostic(pointer [*]uint8, mode *uint64, phase *uint64, quanta *uint64) void {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    (mode).* = (h).mode
+    (phase).* = (h).phase
+    (quanta).* = (h).quanta
+}
+
+#local func slot_changed(pointer [*]uint8, now uint64) void {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    h.cache.accepted_valid = false
+    if (((h).mode == 1) && ((h).phase == 99)) {
+        return
+    }
+    if (((h).mode == 1) && ((h).phase == 0)) {
+        (h).waiting = (1).(uint64)
+        stp_copy((*((h).waiting_address)).([*]uint8), (*((h).address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+        (h).waiting_from = (h).from
+        (h).waiting_since = (h).now
+        (h).waiting_retry = now
+    }
+    complete(h)
+    (h).done = (0).(uint64)
+}
+
+#local func slot_restart(pointer [*]uint8, now uint64, entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    var e *Stp_Endpoint = ((h).endpoint).(*Stp_Endpoint)
+    if ((h).waiting != 0) {
+        if (((h).waiting_failed != 0) || (now >= stp_math_add((h).waiting_since, (30000000000).(uint64)))) {
+            (h).waiting_failed = (1).(uint64)
+            var _local_12 [1]Stp_Endpoint_Event
+            var event *Stp_Endpoint_Event = ((_local_12).data).(*Stp_Endpoint_Event)
+            stp_zero[Stp_Endpoint_Event](event)
+            (event).kind = (4).(uint64)
+            (event).reason = STP_CONNECT_TIMED_OUT
+            stp_copy((*((event).address)).([*]uint8), (*((h).waiting_address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+            stp_endpoint_key(*((event).peer), *((h).waiting_address))
+            if stp_endpoint_pending(e, event) {
+                (h).waiting = (0).(uint64)
+                stp_crypto_wipe((*((h).waiting_from)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+                (h).waiting_failed = (0).(uint64)
+            }
+        } else if (now >= (h).waiting_retry) {
+            (h).waiting_retry = stp_math_add(now, (1000000).(uint64))
+            var id *Stp_Endpoint_Identity = *((h).waiting_from)
+            if (((id).magic == ((h).waiting_address).magic) && (stp_equal((*(((id).public_key)[0])).([*]uint8), (*((((h).waiting_address).public_key)[0])).([*]uint8), (32).(uint64)) == false)) {
+                var found uint64 = stp_endpoint_insert(e, *((h).waiting_address), id)
+                if (found != 0) {
+                    var p *Stp_Endpoint_Peer = *(((e).peers)[(found - (1).(uint64))])
+                    (p).active = (3).(uint64)
+                    stp_endpoint_restart_set(e, p, (1).(uint64), stp_math_add((h).waiting_since, (30000000000).(uint64)))
+                    (p).restart_retry = now
+                    (h).waiting = (0).(uint64)
+                    stp_crypto_wipe((*((h).waiting_from)).([*]uint8), sizeof(Stp_Endpoint_Identity).(uint64))
+                }
+            }
+        }
+    }
+    // Slotless waiting above is independent of remembered logical restarts.
+    if (((h).mode != 0) || ((e).restart_count == 0)) {
+        return false
+    }
+    for var i uint64 = (0).(uint64); (i < (((e).peers).count).(uint64)) {
+        var p *Stp_Endpoint_Peer = *(((e).peers)[i])
+        var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+        if ((((((p).active == 3) && ((p).restart == 1)) && ((c).initialized == 0)) && (now < (p).restart_deadline)) && (now >= (p).restart_retry)) {
+            stp_endpoint_ready_dirty(e, p)
+            if (stp_endpoint_owner_entropy(e, (*(((h).ephemeral)[0])).([*]uint8), (32).(uint64), entropy) == false) {
+                (p).restart_retry = stp_math_add(now, (1000000).(uint64))
+                return false
+            }
+            (h).restart = (1).(uint64)
+            (h).mode = (1).(uint64)
+            (h).phase = (2).(uint64)
+            (h).peer = i
+            (h).generation = (p).generation
+            (h).from = (p).identity
+            stp_copy((*((h).address)).([*]uint8), (*((p).address)).([*]uint8), ((1).(uint64) * sizeof(Stp_Endpoint_Address).(uint64)))
+            (h).now = ((p).restart_deadline - (30000000000).(uint64))
+            (p).active = (1).(uint64)
+            stp_endpoint_restart_set(e, p, (2).(uint64), (p).restart_deadline)
+            (p).connecting = (1).(uint64)
+            stp_connection_setup_begin(*((h).setup), (c).([*]uint8), (p).config, now)
+            return true
+        }
+        i += (1).(uint64)
+    }
+    return false
+}
+
+#local func slot_wait_deadline(pointer [*]uint8) uint64 {
+    var h *Frame_Handshake = (pointer).(*Frame_Handshake)
+    if ((h).waiting != 0) {
+        return stp_math_min((h).waiting_retry, stp_math_add((h).waiting_since, (30000000000).(uint64)))
+    }
+    return (0xffffffffffffffff).(uint64)
+}
+
+// ---------------------------------------------------------------- pool
+#local type Frame_Handshake_Pool struct {
+    endpoint [*]uint8
+    local *Frame_Handshake
+    limit uint64
+    cursor uint64
+    quanta uint64
+    inbound [64]*Frame_Handshake // null or a record, first `limit` used
+    receipt [64]uint64 // serials of finished, not yet collected packets
+    receipts uint64
+}
+
+#local func pool_record(q *Frame_Handshake_Pool, i uint64) *Frame_Handshake {
+    if i == 0 { return q.local }
+    return q.inbound[i - 1]
+}
+
+#local func pool_busy_inbound(q *Frame_Handshake_Pool) uint64 {
+    var n uint64 = 0
+    for var i uint64 = 0; i < q.limit {
+        if q.inbound[i] != null { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+// A new inbound handshake may start: a record is free and its eventual receipt fits.
+#local func pool_capacity(q *Frame_Handshake_Pool) bool {
+    var busy = pool_busy_inbound(q)
+    return busy < q.limit && busy + q.receipts < STP_HANDSHAKE_RECEIPTS
+}
+
+#local func pool_release(q *Frame_Handshake_Pool, i uint64) void {
+    var h = q.inbound[i]
+    if h == null { return }
+    q.quanta += h.quanta
+    slot_free(h.([*]uint8))
+    q.inbound[i] = null
+}
+
+// Retire a finished inbound record: keep its completion as a receipt, free it.
+#local func pool_retire(q *Frame_Handshake_Pool, i uint64) void {
+    var h = q.inbound[i]
+    if h == null || h.mode != 0 { return }
+    if h.done != 0 {
+        if q.receipts == STP_HANDSHAKE_RECEIPTS { return }
+        q.receipt[q.receipts] = h.serial
+        q.receipts += 1
+        h.done = 0
+    }
+    pool_release(q, i)
+}
+
+#local func pool_collect(q *Frame_Handshake_Pool, serial uint64) bool {
+    for var i uint64 = 0; i < q.receipts {
+        if q.receipt[i] == serial {
+            q.receipts -= 1
+            q.receipt[i] = q.receipt[q.receipts]
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+#local func pool_has_receipt(q *Frame_Handshake_Pool, serial uint64) bool {
+    for var i uint64 = 0; i < q.receipts {
+        if q.receipt[i] == serial { return true }
+        i += 1
+    }
+    return false
+}
+
+// Record already running this packet, or null.
+#local func pool_running(q *Frame_Handshake_Pool, serial uint64) *Frame_Handshake {
+    for var i uint64 = 0; i < q.limit {
+        var h = q.inbound[i]
+        if h != null && h.mode != 0 && h.serial == serial { return h }
+        i += 1
+    }
+    return null
+}
+
+#local func pool_classify(e *Stp_Endpoint, packet *Stp_Udp_Packet) bool {
+    var header uint64 = stp_load_le(packet.data, 6)
+    var key Stp_Endpoint_Key
+    stp_zero[Stp_Endpoint_Key](*key)
+    stp_copy(key.ip.data, packet.ip.data, 16)
+    key.port = packet.port
+    key.prefix = header & 65535
+    var found uint64 = 0
+    if (header & 1) == 0 { found = stp_endpoint_find(e, *key) }
+    var finish = false
+    if found != 0 {
+        var p *Stp_Endpoint_Peer = *e.peers[found - 1]
+        var c = (p.connection).(*Stp_Connection)
+        finish = p.active == 1 && c.initialized != 0 && c.association.state == 1 && c.association.magic1 == STP_MAGIC1_NOISE && header == (0xffff_ffff_0000 | c.association.remote_prefix)
+    }
+    return header == STP_MAGIC1_NOISE || finish
+}
+
+func stp_frame_handshake_alloc_concurrent(endpoint [*]uint8, limit uint64) [*]uint8 {
+    if limit == 0 || limit > STP_HANDSHAKE_CONCURRENCY_MAX { return null }
+    var e = (endpoint).(*Stp_Endpoint)
+    var p [*]uint8 = stp_memory_alloc((e.memory).(*Stp_Memory), sizeof(Frame_Handshake_Pool).(uint64))
+    if p == null { return null }
+    var q = (p).(*Frame_Handshake_Pool)
+    stp_zero[Frame_Handshake_Pool](q)
+    q.local = (slot_alloc(endpoint)).(*Frame_Handshake)
+    if q.local == null {
+        stp_memory_free((e.memory).(*Stp_Memory), p)
+        return null
+    }
+    q.endpoint = endpoint
+    q.limit = limit
+    return p
+}
+
+func stp_frame_handshake_alloc(endpoint [*]uint8) [*]uint8 {
+    return stp_frame_handshake_alloc_concurrent(endpoint, STP_HANDSHAKE_CONCURRENCY)
+}
+
+func stp_frame_handshake_free(pointer [*]uint8) void {
+    var q = (pointer).(*Frame_Handshake_Pool)
+    var e = (q.endpoint).(*Stp_Endpoint)
+    for var i uint64 = 0; i < q.limit {
+        pool_release(q, i)
+        i += 1
+    }
+    slot_free(q.local.([*]uint8))
+    stp_memory_free((e.memory).(*Stp_Memory), pointer)
+}
+
+func stp_frame_handshake_network_runnable(pointer [*]uint8) bool {
+    var q = (pointer).(*Frame_Handshake_Pool)
+    for var i uint64 = 0; i <= q.limit {
+        var h = pool_record(q, i)
+        if h != null && slot_network_runnable(h.([*]uint8)) { return true }
+        i += 1
+    }
+    return false
+}
+
+func stp_frame_handshake_busy(pointer [*]uint8) bool {
+    var q = (pointer).(*Frame_Handshake_Pool)
+    for var i uint64 = 0; i <= q.limit {
+        var h = pool_record(q, i)
+        if h != null && h.mode != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+func stp_frame_handshake_input_runnable(pointer [*]uint8, packet *Stp_Udp_Packet, serial uint64) bool {
+    var q = (pointer).(*Frame_Handshake_Pool)
+    var e = (q.endpoint).(*Stp_Endpoint)
+    if pool_has_receipt(q, serial) { return true }
+    var h = pool_running(q, serial)
+    if h != null { return slot_network_runnable(h.([*]uint8)) }
+    if !pool_classify(e, packet) { return true }
+    return pool_capacity(q) || stp_frame_handshake_network_runnable(pointer)
+}
+
+func stp_frame_handshake_control_runnable(pointer [*]uint8, record [*]uint8) bool {
+    return slot_control_runnable(((pointer).(*Frame_Handshake_Pool)).local.([*]uint8), record)
+}
+
+func stp_frame_handshake_command(pointer [*]uint8, now uint64, entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    return slot_command(((pointer).(*Frame_Handshake_Pool)).local.([*]uint8), now, entropy)
+}
+
+func stp_frame_handshake_restart(pointer [*]uint8, now uint64, entropy func(p0 [*]uint8, p1 uint64) bool) bool {
+    return slot_restart(((pointer).(*Frame_Handshake_Pool)).local.([*]uint8), now, entropy)
+}
+
+func stp_frame_handshake_wait_deadline(pointer [*]uint8) uint64 {
+    return slot_wait_deadline(((pointer).(*Frame_Handshake_Pool)).local.([*]uint8))
+}
+
+// Start (or report) an inbound packet. head: -1 not a Noise handshake; 0 retained;
+// 1 consumed. Not head (offer): -1 not a handshake, leave it queued; 0 otherwise,
+// an immediate outcome becomes a receipt collected when the packet is the head.
+#local func pool_input(q *Frame_Handshake_Pool, packet *Stp_Udp_Packet, serial uint64, entropy func(p0 [*]uint8, p1 uint64) bool, head bool) sint64 {
+    var e = (q.endpoint).(*Stp_Endpoint)
+    if head {
+        if pool_collect(q, serial) { return 1 }
+    } else if pool_has_receipt(q, serial) {
+        return 0
+    }
+    if pool_running(q, serial) != null { return 0 }
+    if !pool_classify(e, packet) { return -1 }
+    if !pool_capacity(q) { return 0 }
+    var free uint64 = 0
+    for free < q.limit && q.inbound[free] != null { free += 1 }
+    var h = (slot_alloc(q.endpoint)).(*Frame_Handshake)
+    if h == null { return 0 }
+    h.cache = q.local
+    q.inbound[free] = h
+    var r sint64 = slot_input(h.([*]uint8), packet, serial, entropy)
+    if h.mode != 0 { return 0 }
+    pool_release(q, free)
+    if r < 0 || head { return r }
+    q.receipt[q.receipts] = serial
+    q.receipts += 1
+    return 0
+}
+
+func stp_frame_handshake_input(pointer [*]uint8, packet *Stp_Udp_Packet, serial uint64, entropy func(p0 [*]uint8, p1 uint64) bool) sint64 {
+    return pool_input((pointer).(*Frame_Handshake_Pool), packet, serial, entropy, true)
+}
+
+// RX offers a queued exceptional packet that is not the FIFO head (and has no
+// older queued packet from its source). Never consumes it: see pool_input.
+func stp_frame_handshake_offer(pointer [*]uint8, packet *Stp_Udp_Packet, serial uint64, entropy func(p0 [*]uint8, p1 uint64) bool) sint64 {
+    return pool_input((pointer).(*Frame_Handshake_Pool), packet, serial, entropy, false)
+}
+
+// Cheap gate before RX scans its exceptional FIFO for offers.
+func stp_frame_handshake_offer_ready(pointer [*]uint8) bool {
+    return pool_capacity((pointer).(*Frame_Handshake_Pool))
+}
+
+// Ingest filter for a ClientHello retransmit (359 bytes, from the RX path):
+// true when the same hello from the same source is already being answered by
+// an inbound record, or already accepted (state 2/3 peer with that hello's
+// digest). stp_frame_handshake_input would only consume such a copy as a
+// duplicate once it reached the queue head; dropping it at ingest gives the
+// same outcome, but without its per-source ordering barrier holding the
+// authenticated FIFO behind every queued handshake.
+func stp_frame_handshake_known_hello(pointer [*]uint8, packet *Stp_Udp_Packet) bool {
+    if pointer == null || packet.length != 359 { return false }
+    var q = (pointer).(*Frame_Handshake_Pool)
+    for var i uint64 = 1; i <= q.limit {
+        var h = pool_record(q, i)
+        if h != null && h.mode == 2 && h.packet.port == packet.port && stp_equal(h.packet.ip.data, packet.ip.data, 16) && stp_equal(h.input.data, packet.data, 359) {
+            return true
+        }
+        i += 1
+    }
+    return accepted_duplicate((q.local).(*Frame_Handshake), packet)
+}
+
+// True when an offered packet's handshake already ran to completion and only its
+// receipt waits to be collected at the exceptional head: its effects (peer,
+// response) are applied, so later packets from its source need not wait for it.
+func stp_frame_handshake_settled(pointer [*]uint8, serial uint64) bool {
+    return pool_has_receipt((pointer).(*Frame_Handshake_Pool), serial)
+}
+
+func stp_frame_handshake_step(pointer [*]uint8) bool {
+    var q = (pointer).(*Frame_Handshake_Pool)
+    var n = q.limit + 1
+    // Round-robin over records with runnable work, else any busy record.
+    var pick = n
+    var fallback = n
+    for var j uint64 = 0; j < n {
+        var i = q.cursor + j
+        if i >= n { i -= n }
+        var h = pool_record(q, i)
+        if h != null && h.mode != 0 {
+            if fallback == n { fallback = i }
+            if slot_network_runnable(h.([*]uint8)) {
+                pick = i
+                break
+            }
+        }
+        j += 1
+    }
+    if pick == n { pick = fallback }
+    if pick == n { return false }
+    q.cursor = pick + 1
+    if q.cursor >= n { q.cursor = 0 }
+    var r = slot_step((pool_record(q, pick)).([*]uint8))
+    if pick > 0 { pool_retire(q, pick - 1) }
+    return r
+}
+
+// Read-only owner diagnostics: mode/phase of the local record, else of the first
+// busy inbound record, and the executed work quanta of all records.
+func stp_frame_handshake_diagnostic(pointer [*]uint8, mode *uint64, phase *uint64, quanta *uint64) void {
+    var q = (pointer).(*Frame_Handshake_Pool)
+    var total = q.quanta
+    var shown = false
+    mode.* = 0
+    phase.* = 0
+    for var i uint64 = 0; i <= q.limit {
+        var h = pool_record(q, i)
+        if h != null {
+            total += h.quanta
+            if !shown && h.mode != 0 {
+                mode.* = h.mode
+                phase.* = h.phase
+                shown = true
+            }
+        }
+        i += 1
+    }
+    quanta.* = total
+}
+
+// Source change: the local record keeps its slotless waiting connect; every
+// inbound continuation and receipt is cancelled, so RX re-runs its packets.
+func stp_frame_handshake_changed(pointer [*]uint8, now uint64) void {
+    var q = (pointer).(*Frame_Handshake_Pool)
+    slot_changed(q.local.([*]uint8), now)
+    for var i uint64 = 0; i < q.limit {
+        var h = q.inbound[i]
+        if h != null {
+            slot_changed(h.([*]uint8), now)
+            pool_release(q, i)
+        }
+        i += 1
+    }
+    q.receipts = 0
+}

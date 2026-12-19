@@ -1,0 +1,94 @@
+// Frame-owned connection setup: all storage reserved in Context before Pump.
+// Clear/touch at most4096bytes or32unit links per quantum; final scalar binding
+// uses fixed protocol tables (<=64queues), not variable-size backing/zero loops.
+// Lazy zero: an arena whose config says arena_zero (fresh Context storage, or
+// discarded by stp_connection_setup_release when its peer went away) is NOT
+// cleared: its pages are the OS's zero pages, faulted in only as the connection
+// uses them. Everything else init needs is written explicitly (unit links and
+// stp_connection_init's scalars); the recovery table's empty state is all-zero.
+#invocā "connection.lbc"
+#invocā "receive/receiver.lbc"
+#invocā "send/queue.lbc"
+#invocā "send/policy.lbc"
+#invocā "wirehair/codec.lbc"
+#invocā "wire.lbc"
+#invocā "fec/math.lbc"
+#invocā "memory.lbc"
+#vulgā plexus Stp_Connection_Setup { @n8 connection; @n8 config; n64 now; n64 phase; n64 queue; n64 span; n64 offset; n64 units; n64 status; n64 quanta; n64 zero; n64 epoch; }
+#vulgā prōcēdūra stp_connection_setup_begin(@Stp_Connection_Setup w; @n8 connection; @n8 config; n64 now;)
+{
+   memoriam_statue([]Stp_Connection_Setup.{.i=w;.m=1;},0,); w.connection%=connection; w.config%=config; w.now%=now;
+   @Stp_Connection_Config cfg=(@Stp_Connection_Config)config;
+   // Capture, then drop, the zero state: from here on setup writes the arena.
+   // Reading initialized on a zero arena maps no page; write only if needed.
+   w.zero%=cfg.arena_zero%; w.epoch%=cfg.arena_epoch%; cfg.arena_zero%=0;
+   sī ((@Stp_Connection)connection).initialized%!=0 { ((@Stp_Connection)connection).initialized%=0; }
+   sī stp_applications_valid(cfg.applications,)==0 || stp_connection_max_udp_payload_valid(cfg.max_udp_payload%,)==0 || cfg.memory%==0 || cfg.prepared_slots%==0 || cfg.codec_work%==0 || cfg.queue_count%==0 || cfg.queue_count%>64 || cfg.rx_slots%>1024 { w.status%=2; }
+}
+prōcēdūra clear(@Stp_Connection_Setup w; @n8 data; n64 bytes; -> n1;)
+{
+   sī w.zero% { w.offset%=0; #refer 1; }
+   n64 len=stp_math_min(4096,bytes-w.offset%,); memoriam_statue([]n8.{.i=data+(@n8)w.offset%;.m=len;},0,); w.offset%+=len;
+   sī w.offset%==bytes { w.offset%=0; #refer 1; } #refer 0;
+}
+#vulgā prōcēdūra stp_connection_setup_step(@Stp_Connection_Setup w; -> n64;)
+{
+   sī w.status% { #refer w.status%; } w.quanta%+=1;
+   @Stp_Connection c=(@Stp_Connection)w.connection%; @Stp_Connection_Config cfg=(@Stp_Connection_Config)w.config%;
+   // The arena was released (discarded) under this setup: fail, never finish on it.
+   sī cfg.arena_epoch%!=w.epoch% { w.status%=2; #refer 2; }
+   sī w.phase%==0 { sī clear(w,(@n8)c,quot_octētī(Stp_Connection),) { w.phase%=1; } #refer 0; }
+   sī w.phase%==1 { sī clear(w,cfg.prepared_slots%,stp_connection_rx_slots(cfg,)*quot_octētī(Stp_Rx_Slot),) { w.phase%=2; } #refer 0; }
+   sī w.phase%==2 {
+      @Stp_Connection_Queue_Config q=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,w.queue%,);
+      n1 done=0;
+      sī w.span%==0 { done=clear(w,(@n8)q.sources%,q.source_count%*quot_octētī(Stp_Send_Source),); }
+      aliter sī w.span%==1 { done=clear(w,(@n8)q.units%,q.unit_count%*quot_octētī(Stp_Send_Unit),); }
+      aliter sī w.span%==2 { done=clear(w,(@n8)q.tags%,q.tag_count%*quot_octētī(Stp_Send_Tag),); }
+      aliter sī w.span%==3 { done=clear(w,(@n8)stp_send_at<Stp_Send_Policy,>(cfg.policies%,w.queue%,),quot_octētī(Stp_Send_Policy),); }
+      aliter sī w.span%==4 { done=clear(w,(@n8)stp_send_at<Stp_Send_Queue,>(cfg.queues%,w.queue%,),quot_octētī(Stp_Send_Queue),); }
+      aliter sī w.span%==5 { done=clear(w,cfg.codec_work%+(@n8)(w.queue%*quot_octētī(Stp_Wh_Work)),quot_octētī(Stp_Wh_Work),); }
+      nisī {
+         n64 end=stp_math_min(w.units%+32,q.unit_count%,);
+         dum w.units%<end { @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,w.units%,); u.pool_next%=w.units%+1; u.pool_prev%=q.unit_count%; w.units%+=1; }
+         sī w.units%==q.unit_count% { w.units%=0; w.queue%+=1; w.span%=0; sī w.queue%==cfg.queue_count% { w.phase%=3; } } #refer 0;
+      }
+      sī done { w.span%+=1; } #refer 0;
+   }
+   sī w.phase%==3 { w.phase%=4; } // was: recovery sentinels; empty records are now all-zero
+   sī w.phase%==4 { sī clear(w,cfg.rx_work%,quot_octētī(Stp_Wh_Work),) { w.phase%=5; } #refer 0; }
+   cfg.setup_precleared%=1; n1 okay=stp_connection_init(c,cfg,w.now%,); cfg.setup_precleared%=0; c.config.setup_precleared%=0;
+   w.status%=1; sī okay==0 { w.status%=2; } #refer w.status%;
+}
+// A peer went away: return its arena (everything setup clears) to the OS as
+// zero pages and mark it arena_zero, so the next setup skips clearing it. Call
+// only when the connection is not initialized and nothing else uses the arena.
+// Returns 0, leaving the arena to setup's incremental clear, when the platform
+// has no in-place discard (Serenum) or a discard failed.
+prōcēdūra release_range(@Stp_Memory m; n64 lo; n64 hi; @n8 data; n64 bytes; -> n1; n64; n64;)
+{
+   // [lo,hi) coalesces adjacent spans (Context lays queues out contiguously).
+   sī bytes==0 { #refer (1,lo,hi,); }
+   sī hi==(n64)data { #refer (1,lo,hi+bytes,); }
+   n1 okay=1; sī hi>lo { okay=stp_memory_discard(m,(@n8)lo,hi-lo,); }
+   #refer (okay,(n64)data,(n64)data+bytes,);
+}
+#vulgā prōcēdūra stp_connection_setup_release(@n8 connection; @n8 config; -> n1;)
+{
+   @Stp_Connection_Config cfg=(@Stp_Connection_Config)config; @Stp_Memory m=(@Stp_Memory)cfg.memory%;
+   sī cfg.arena_zero% { #refer 1; }
+   sī m==0 || m.discard%==0 || ((@Stp_Connection)connection).initialized% || cfg.prepared_slots%==0 || cfg.codec_work%==0 || cfg.rx_work%==0 || cfg.queue_count%>64 { #refer 0; }
+   cfg.arena_epoch%+=1;
+   n64 lo=0; n64 hi=0; n1 okay=1; n1 ok=1;
+   (ok,lo,hi,)=release_range(m,lo,hi,connection,quot_octētī(Stp_Connection),); okay&=ok;
+   (ok,lo,hi,)=release_range(m,lo,hi,cfg.prepared_slots%,stp_connection_rx_slots(cfg,)*quot_octētī(Stp_Rx_Slot),); okay&=ok;
+   dum n64 q=0; q<cfg.queue_count% { @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,q,); (ok,lo,hi,)=release_range(m,lo,hi,(@n8)a.sources%,a.source_count%*quot_octētī(Stp_Send_Source),); okay&=ok; q+=1; }
+   dum n64 q=0; q<cfg.queue_count% { @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,q,); (ok,lo,hi,)=release_range(m,lo,hi,(@n8)a.units%,a.unit_count%*quot_octētī(Stp_Send_Unit),); okay&=ok; q+=1; }
+   dum n64 q=0; q<cfg.queue_count% { @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,q,); (ok,lo,hi,)=release_range(m,lo,hi,(@n8)a.tags%,a.tag_count%*quot_octētī(Stp_Send_Tag),); okay&=ok; q+=1; }
+   (ok,lo,hi,)=release_range(m,lo,hi,(@n8)cfg.policies%,cfg.queue_count%*quot_octētī(Stp_Send_Policy),); okay&=ok;
+   (ok,lo,hi,)=release_range(m,lo,hi,(@n8)cfg.queues%,cfg.queue_count%*quot_octētī(Stp_Send_Queue),); okay&=ok;
+   (ok,lo,hi,)=release_range(m,lo,hi,cfg.codec_work%,cfg.queue_count%*quot_octētī(Stp_Wh_Work),); okay&=ok;
+   (ok,lo,hi,)=release_range(m,lo,hi,cfg.rx_work%,quot_octētī(Stp_Wh_Work),); okay&=ok;
+   sī hi>lo { okay&=stp_memory_discard(m,(@n8)lo,hi-lo,); }
+   sī okay { cfg.arena_zero%=1; } #refer okay;
+}

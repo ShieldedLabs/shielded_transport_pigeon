@@ -1,0 +1,118 @@
+// Bounded key epochs and authenticated connected packet admission, STP profile 6.
+#invocā "wire.lbc"
+#invocā "sequence.lbc"
+#invocā "noise.lbc"
+#invocā "../fulcra/chacha20_poly1305.lbc"
+#vulgā Stp_Replay_Space;
+#vulgā Stp_Receive_Sequences;
+#vulgā Stp_Noise_Result;
+#vulgā plexus Stp_Epoch_Bounds {
+   n64 largest; n64 current_min; n64 older_max; n64 previous_older_max;
+   n1 has_largest; n1 has_current_min; n1 has_older_max; n1 has_previous_older_max;
+}
+#vulgā plexus Stp_Packet_Crypto {
+   [32]n8 outgoing; [32]n8 current; [32]n8 previous; [32]n8 next;
+   n1 last_data_fresh; // transient authenticated replay-admitted data, including short payloads
+   n64 outgoing_epoch; n64 incoming_epoch; n1 has_previous; n64 previous_deadline;
+   n1 outgoing_confirmed; n1 has_first_encryption; n64 first_encryption;
+   n1 has_first_data; n64 first_data;
+   [2]Stp_Epoch_Bounds bounds;
+   Stp_Receive_Sequences sequences;
+}
+#vulgā prōcēdūra stp_packet_crypto_init(@Stp_Packet_Crypto c; @Stp_Noise_Result r;)
+{ stp_packet_crypto_init_ready(c,r,0,); }
+#vulgā prōcēdūra stp_packet_crypto_init_ready(@Stp_Packet_Crypto c; @Stp_Noise_Result r; n1 precleared;)
+{
+   stp_copy((@n8)c.outgoing, (@n8)r.outgoing, 32,); stp_copy((@n8)c.current, (@n8)r.incoming, 32,);
+   memoriam_statue([]n8.{.i=(@n8)c.previous;.m=32;},0,); stp_noise_rekey((@n8)c.current, (@n8)c.next,);
+   c.outgoing_epoch% = 0; c.incoming_epoch% = 0; c.has_previous% = 0; c.previous_deadline% = 0;
+   c.outgoing_confirmed% = 1; c.has_first_encryption% = 0; c.first_encryption% = 0;
+   c.has_first_data% = 0; c.first_data% = 0;
+   dum n64 i = 0; i < 2 {
+      c.bounds[i].largest% = 0; c.bounds[i].current_min% = 0; c.bounds[i].older_max% = 0; c.bounds[i].previous_older_max% = 0;
+      c.bounds[i].has_largest% = 0; c.bounds[i].has_current_min% = 0; c.bounds[i].has_older_max% = 0; c.bounds[i].has_previous_older_max% = 0; i += 1;
+   }
+   stp_sequences_init_ready(c.sequences,precleared,);
+}
+#vulgā prōcēdūra stp_packet_retire_previous(@Stp_Packet_Crypto c; n64 now;)
+{
+   sī c.has_previous% && now > c.previous_deadline% { memoriam_statue([]n8.{.i=(@n8)c.previous;.m=32;},0,); c.has_previous% = 0; }
+}
+// Returns 0 on nonce/epoch exhaustion or invalid record extent. Retries MUST reuse sealed bytes.
+#vulgā prōcēdūra stp_packet_seal(@Stp_Packet_Crypto c; n64 prefix; n64 nonce; n64 now; @n8 plaintext; n64 len; @n8 output; -> n1;)
+{
+   n64 counter = nonce & 0x7fff_ffff_ffff_ffff;
+   sī counter > STP_MAX_COUNTER || len > 65519 { #refer 0; }
+   sī c.has_first_encryption% && now >= c.first_encryption% && now - c.first_encryption% >= 600000000000 && c.outgoing_confirmed% {
+      sī c.outgoing_epoch% == 0xffff_ffff { #refer 0; }
+      stp_noise_rekey((@n8)c.outgoing, (@n8)c.outgoing,); c.outgoing_epoch% += 1;
+      c.outgoing_confirmed% = 0; c.has_first_data% = 0; c.has_first_encryption% = 0;
+   }
+   sī c.has_first_encryption% == 0 { c.has_first_encryption% = 1; c.first_encryption% = now; }
+   sī nonce < STP_ACK_SPACE && c.has_first_data% == 0 { c.has_first_data% = 1; c.first_data% = nonce; }
+   stp_write_header(output, prefix, nonce, c.outgoing_epoch%,);
+   []n8 iv = campō_adlocā<n8,>(12,); stp_noise_nonce(nonce, iv.i,);
+   chacha20_poly1305_encrypt((@n8)c.outgoing, iv.i, output, 6, plaintext, len, output + (@n8)6, output + (@n8)(6 + len),);
+   #refer 1;
+}
+#vulgā prōcēdūra stp_packet_confirm_outgoing(@Stp_Packet_Crypto c; n64 highest_receipt; n64 next_sent;)
+{
+   sī c.has_first_data% && highest_receipt < next_sent && highest_receipt >= c.first_data% { c.outgoing_confirmed% = 1; }
+}
+prōcēdūra stp_packet_try_key(@n8 key32; n64 nonce; @n8 packet; n64 ciphertext_len; @n8 output; -> n1;)
+{
+   []n8 iv = campō_adlocā<n8,>(12,); stp_noise_nonce(nonce, iv.i,);
+   #refer chacha20_poly1305_decrypt(key32, iv.i, packet, 6, packet + (@n8)6, ciphertext_len - 16, output, packet + (@n8)(6 + ciphertext_len - 16),);
+}
+prōcēdūra stp_packet_record_current(@Stp_Epoch_Bounds b; n64 counter;)
+{
+   sī b.has_largest% == 0 || counter > b.largest% { b.largest% = counter; } b.has_largest% = 1;
+   sī b.has_current_min% == 0 || counter < b.current_min% { b.current_min% = counter; } b.has_current_min% = 1;
+}
+// AEAD success precedes semantic admission, allowing a responder's confirmation gate.
+// Return 0 invalid authentication/order/header; 1 authenticated but class/replay/min-size rejected;
+// 2 fresh admitted ACK; 3 fresh admitted DATA. nonce_out is set on any AEAD success.
+#vulgā prōcēdūra stp_packet_open(@Stp_Packet_Crypto c; n64 remote_prefix; n64 now; @n8 packet; n64 len; @n8 output; @n64 nonce_out; -> n64;)
+{
+   c.last_data_fresh% = 0; stp_packet_retire_previous(c, now,);
+   sī len < 22 || len > 65541 { #refer 0; }
+   sī stp_load_le(packet, 2,) != remote_prefix { #refer 0; }
+   n1 ack = len == 174; n64 space = (n64)ack;
+   n64 compact = stp_load_le(packet + (@n8)2, 4,); n64 phase = compact >> 31;
+   n64 nonce = stp_compact_candidate(c.sequences, compact, ack,); n64 counter = nonce & 0x7fff_ffff_ffff_ffff;
+   @Stp_Epoch_Bounds b = c.bounds[space]; n1 authenticated = 0;
+   sī phase == (c.incoming_epoch% & 1) {
+      sī b.has_older_max% == 0 || counter > b.older_max% {
+         authenticated = stp_packet_try_key((@n8)c.current, nonce, packet, len - 6, output,);
+         sī authenticated { stp_packet_record_current(b, counter,); }
+      }
+   } nisī {
+      sī c.has_previous% && (b.has_previous_older_max% == 0 || counter > b.previous_older_max%) && (b.has_current_min% == 0 || counter < b.current_min%) {
+         authenticated = stp_packet_try_key((@n8)c.previous, nonce, packet, len - 6, output,);
+         sī authenticated {
+            sī b.has_largest% == 0 || counter > b.largest% { b.largest% = counter; } b.has_largest% = 1;
+            sī b.has_older_max% == 0 || counter > b.older_max% { b.older_max% = counter; } b.has_older_max% = 1;
+         }
+      }
+      sī authenticated == 0 && c.incoming_epoch% < 0xffff_ffff && (b.has_largest% == 0 || counter > b.largest%) {
+         authenticated = stp_packet_try_key((@n8)c.next, nonce, packet, len - 6, output,);
+         sī authenticated {
+            stp_copy((@n8)c.previous, (@n8)c.current, 32,); stp_copy((@n8)c.current, (@n8)c.next, 32,);
+            stp_noise_rekey((@n8)c.current, (@n8)c.next,); c.incoming_epoch% += 1; c.has_previous% = 1;
+            c.previous_deadline% = now + 10000000000;
+            dum n64 i = 0; i < 2 {
+               c.bounds[i].previous_older_max% = c.bounds[i].older_max%; c.bounds[i].has_previous_older_max% = c.bounds[i].has_older_max%;
+               c.bounds[i].older_max% = c.bounds[i].largest%; c.bounds[i].has_older_max% = c.bounds[i].has_largest%;
+               c.bounds[i].has_current_min% = 0; i += 1;
+            }
+            stp_packet_record_current(b, counter,);
+         }
+      }
+   }
+   sī authenticated == 0 { #refer 0; }
+   nonce_out% = nonce; n64 plaintext_len = len - 22;
+   sī (plaintext_len == 152) != ack { #refer 1; }
+   stp_sequence_authenticated(c.sequences, nonce,);
+   sī stp_sequence_commit(c.sequences, nonce,) == 0 { #refer 1; }
+   sī ack { #refer 2; } c.last_data_fresh% = 1; sī plaintext_len < STP_MIN_DATA_BYTES { #refer 1; } #refer 3;
+}

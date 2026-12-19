@@ -1,0 +1,179 @@
+// Directional transmission-unit reachability policy, port of mtu_recovery.rs.
+// Shielded Labs 2026, MIT; upstream fc4d161c1123190860c39ca8a218e9a2d59f9d10.
+// Caller MUST admit only authenticated first-positive ACKs, as in upstream.
+#invocā "math.lbc"
+#vulgā prius STP_RECOVERY_SMALL = 175; // default small probe/floor; StpRecovery.small holds the sender minimum TU
+#vulgā prius STP_RECOVERY_PERIOD = 250000000;
+#vulgā prius STP_RECOVERY_STARTUP_TU = 1204;
+// sequence holds packet sequence+1; 0 marks an empty record, so a fresh (zero)
+// table is empty without writing it. Sequence 2^64-1 is never sent.
+#vulgā plexus StpRecoverySent { n64 sequence; n64 time; n16 bytes; n8 ordinary; n8 generic; n8 acknowledged; }
+#vulgā plexus StpRecovery {
+    [4096]StpRecoverySent records;
+    n64 generic_cursor; n64 generic_count; n64 generic_srtt; n64 generic_rttvar;
+    n64 next_probe; n64 probe_current; n64 upward_after; n64 recent_upper;
+    n64 upper_until; n64 boundary_after; n64 boundary_failures; n64 last_large_progress;
+    n64 startup; // Candidate=0, Issued=1, Prompt=2, Done=3
+    n64 geometry; // FirstTrial=0, PromptSecond=2, SecondIssued=3, Done=4
+    n64 ceiling; // local UDP payload ceiling; upstream new_connection(now, ceiling)
+    n64 small; // sender minimum TU: small probe size and floor (175, or 512 pinned); kept across init
+}
+prōcēdūra stp_recovery_clear(@StpRecovery r;) {
+    memoriam_statue([]StpRecoverySent.{.i=r.records[0];.m=4096;},0,);
+    r.generic_cursor% = 0; r.generic_count% = 0;
+}
+#vulgā prōcēdūra stp_recovery_init(@StpRecovery r; n64 now; n64 new_connection;) { stp_recovery_init_ready(r,now,new_connection,0,); }
+#vulgā prōcēdūra stp_recovery_init_ready(@StpRecovery r; n64 now; n64 new_connection; n1 precleared;) {
+    sī precleared==0 { stp_recovery_clear(r,); } r.generic_cursor%=0; r.generic_count%=0; r.generic_srtt% = 0; r.generic_rttvar% = 0;
+    r.next_probe% = now; r.probe_current% = 0; r.upward_after% = 0;
+    r.recent_upper% = 0; r.upper_until% = 0; r.boundary_after% = 0; r.boundary_failures% = 0;
+    r.last_large_progress% = now; r.startup% = 3; r.geometry% = 4; r.ceiling% = 9216; sī r.small% == 0 { r.small% = STP_RECOVERY_SMALL; } sī new_connection { r.startup% = 0; r.geometry% = 0; }
+}
+// A ceiling at the minimum-TU floor leaves no startup trial (upstream new_connection).
+#vulgā prōcēdūra stp_recovery_set_ceiling(@StpRecovery r; n64 ceiling;) { r.ceiling% = ceiling; sī ceiling <= r.small% { r.startup% = 3; r.geometry% = 4; } }
+#vulgā prōcēdūra stp_recovery_upward_retry_delay(n64 failures; -> n64;) {
+    n64 f = stp_math_min(failures, 11,); #refer stp_math_min(stp_math_max(f * f * 250000000, 500000000,), 30000000000,);
+}
+prōcēdūra stp_recovery_boundary_delay(n64 failures; n64 generic_budget; -> n64;) {
+    #refer stp_math_min(stp_math_mul(stp_math_max(generic_budget, 5000000000,), 1 << stp_math_min(failures, 3,),), 30000000000,);
+}
+#vulgā prōcēdūra stp_recovery_sent(@StpRecovery r; n64 sequence; n64 bytes; n64 now; n64 ordinary; n64 generic;) {
+    adfirmā(bytes <= 65535,);
+    StpRecoverySent record; record.sequence = sequence + 1; record.time = now; record.bytes = (n16)bytes;
+    record.ordinary = (n8)ordinary; record.generic = (n8)generic; record.acknowledged = 0;
+    r.records[sequence ? 3840]% = record;
+    sī generic { r.records[3840 + r.generic_cursor%]% = record; r.generic_cursor% = (r.generic_cursor% + 1) ? 256; r.generic_count% = stp_math_min(r.generic_count% + 1, 256,); }
+}
+prōcēdūra stp_recovery_generic_index(@StpRecovery r; n64 sequence; -> n64;) {
+    n64 oldest = 0; sī r.generic_count% == 256 { oldest = r.generic_cursor%; }
+    n64 lo = 0; n64 hi = r.generic_count%;
+    dum lo < hi { n64 mid = lo + (hi - lo) / 2; n64 index = 3840 + (oldest + mid) ? 256;
+        sī r.records[index].sequence% < sequence + 1 { lo = mid + 1; }
+        aliter sī r.records[index].sequence% > sequence + 1 { hi = mid; }
+        nisī { #refer index; }
+    } #refer 4096;
+}
+#vulgā prōcēdūra stp_recovery_stall_budget(@StpRecovery r; -> n64;) {
+    n64 v = stp_math_add(r.generic_srtt%, stp_math_mul(r.generic_rttvar%, 4,),);
+    v = stp_math_max(v, stp_math_add(stp_math_mul(r.generic_srtt%, 2,), 10000000,),);
+    #refer stp_math_min(stp_math_max(1000000000, v,), 30000000000,);
+}
+prōcēdūra stp_recovery_observe_rtt(@StpRecovery r; n64 raw;) {
+    n64 sample = stp_math_max(raw, 100000,);
+    sī r.generic_srtt% == 0 { r.generic_srtt% = sample; r.generic_rttvar% = sample / 2; }
+    nisī {
+        n64 diff = stp_math_sub(r.generic_srtt%, sample,) | stp_math_sub(sample, r.generic_srtt%,);
+        r.generic_rttvar% = stp_math_add(stp_math_mul(r.generic_rttvar%, 3,), diff,) / 4;
+        r.generic_srtt% = stp_math_add(stp_math_mul(r.generic_srtt%, 7,), sample,) / 8;
+    }
+}
+// Exact retained sample time for the RTT-normalized controller. A miss is
+// explicit; loss/history timestamp quantization remains unchanged.
+#vulgā prōcēdūra stp_recovery_sent_time(@StpRecovery r; n64 sequence; -> n64; n64;) {
+    n64 i=sequence ? 3840; sī r.records[i].sequence%==sequence+1 { #refer (r.records[i].time%,1,); }
+    i=stp_recovery_generic_index(r,sequence,); sī i<4096 { #refer (r.records[i].time%,1,); } #refer (0,0,);
+}
+#vulgā prōcēdūra stp_recovery_sent_bytes(@StpRecovery r; n64 sequence; -> n64; n64;) {
+    n64 i = sequence ? 3840; sī r.records[i].sequence% == sequence + 1 { #refer ((n64)r.records[i].bytes%, 1,); }
+    i = stp_recovery_generic_index(r, sequence,); sī i < 4096 { #refer ((n64)r.records[i].bytes%, 1,); } #refer (0, 0,);
+}
+#vulgā prōcēdūra stp_recovery_is_generic(@StpRecovery r; n64 sequence; -> n64;) {
+    n64 i = sequence ? 3840; sī r.records[i].sequence% == sequence + 1 { #refer (n64)r.records[i].generic%; }
+    #refer stp_recovery_generic_index(r, sequence,) < 4096;
+}
+#vulgā prōcēdūra stp_recovery_probe_size(@StpRecovery r; n64 current; -> n64;) { sī r.probe_current% { #refer current; } #refer r.small%; }
+#vulgā prōcēdūra stp_recovery_scheduled_probe_sent(@StpRecovery r; n64 now; n64 bytes;) { r.next_probe% = stp_math_add(now, 250000000,); r.probe_current% = bytes == r.small%; }
+#vulgā prōcēdūra stp_recovery_large_stalled(@StpRecovery r; n64 now; -> n64;) { #refer stp_math_sub(now, r.last_large_progress%,) >= stp_recovery_stall_budget(r,); }
+#vulgā prōcēdūra stp_recovery_upward_fresh(@StpRecovery r; n64 sent; n64 now; -> n64;) { #refer sent != 0 && sent != 0xffffffffffffffff && stp_math_sub(now, sent,) <= stp_math_add(stp_recovery_stall_budget(r,), 1000000000,); }
+#vulgā prōcēdūra stp_recovery_can_promote(@StpRecovery r; n64 bytes; n64 sent; n64 now; -> n64;) { #refer (now >= r.upward_after% || (now < r.upper_until% && bytes < r.recent_upper%)) && stp_recovery_upward_fresh(r, sent, now,); }
+#vulgā prōcēdūra stp_recovery_upward_plan(@StpRecovery r; n64 current; n64 last; n64 failures; n64 now; -> n64; n64; n64;) {
+    sī current >= r.ceiling% { #refer (0, 0, 0,); }
+    n64 size = 0; n64 due = 0;
+    sī r.recent_upper% > current && r.recent_upper% - current <= 8 {
+        size = r.recent_upper%; due = stp_math_max(stp_math_max(r.boundary_after%, r.upward_after%,), stp_math_add(last, stp_recovery_upward_retry_delay(0,),),);
+    } nisī {
+        []n64 coarse = scālā_adlocā<n64,>(6,); coarse[0]%=1452; coarse[1]%=1472; coarse[2]%=2048; coarse[3]%=4096; coarse[4]%=8192; coarse[5]%=9216;
+        dum n64 i = 0; i < 6 { sī coarse[i]% > current { size = coarse[i]%; #dēsine; } i += 1; }
+        sī size == 0 { #refer (0, 0, 0,); }
+        sī now < r.upper_until% && r.recent_upper% > current {
+            sī r.recent_upper% - current > 8 { size = current + (r.recent_upper% - current) / 2; due = stp_math_add(last, stp_recovery_upward_retry_delay(0,),); }
+            nisī { due = stp_math_max(stp_math_max(r.upper_until%, r.upward_after%,), stp_math_add(last, stp_recovery_upward_retry_delay(failures,),),); }
+        } nisī { due = stp_math_max(r.upward_after%, stp_math_add(last, stp_recovery_upward_retry_delay(failures,),),); }
+    }
+    sī r.startup% == 0 && current == r.small% && last == 0 { size = 1204; }
+    aliter sī r.startup% == 2 && current == 1204 && size == 1452 { due = stp_math_max(r.upward_after%, last,); }
+    #refer (stp_math_min(size, r.ceiling%,), due, 1,);
+}
+#vulgā prōcēdūra stp_recovery_startup_state(@StpRecovery r; -> n64;) { #refer r.startup%; }
+#vulgā prōcēdūra stp_recovery_assessment_unresolved(@StpRecovery r; -> n64;) { #refer r.startup% <= 1; }
+#vulgā prōcēdūra stp_recovery_geometry_guard(@StpRecovery r; -> n64;) { #refer r.geometry% != 4; }
+#vulgā prōcēdūra stp_recovery_startup_cancel(@StpRecovery r;) { r.startup% = 3; r.geometry% = 4; }
+// Upstream refresh_startup: at the ceiling, or once the prompt second trial is
+// not exactly 1204 -> min(1452, ceiling) and due, the startup state is over.
+#vulgā prōcēdūra stp_recovery_refresh_startup(@StpRecovery r; n64 current; n64 last; n64 failures; n64 now;) {
+    sī current >= r.ceiling% { stp_recovery_startup_cancel(r,); #refer; }
+    sī r.geometry% != 2 { #refer; }
+    n64 size; n64 due; n64 have; (size, due, have,) = stp_recovery_upward_plan(r, current, last, failures, now,);
+    sī have == 0 || current != 1204 || size != stp_math_min(1452, r.ceiling%,) || due > now { stp_recovery_startup_cancel(r,); }
+}
+#vulgā prōcēdūra stp_recovery_upward_issued(@StpRecovery r; n64 size;) {
+    sī r.geometry% == 0 && size == stp_math_min(1204, r.ceiling%,) { r.geometry% = 0; }
+    aliter sī r.geometry% == 2 && size == stp_math_min(1452, r.ceiling%,) { r.geometry% = 3; }
+    nisī { r.geometry% = 4; }
+    sī r.startup% == 0 && size == stp_math_min(1204, r.ceiling%,) { r.startup% = 1; } nisī { r.startup% = 3; }
+}
+#vulgā prōcēdūra stp_recovery_upward_finished(@StpRecovery r; n64 size; n64 promoted;) {
+    n64 prompt = promoted && size == 1204 && r.ceiling% > 1204;
+    sī r.geometry% == 0 && prompt { r.geometry% = 2; } nisī { r.geometry% = 4; }
+    sī r.startup% == 1 { r.startup% = 3; sī prompt { r.startup% = 2; } }
+}
+prōcēdūra stp_recovery_arm_boundary(@StpRecovery r; n64 current; n64 now;) {
+    sī r.recent_upper% > current && r.recent_upper% - current <= 8 {
+        sī r.boundary_after% == 0 { r.boundary_after% = stp_math_add(now, stp_recovery_boundary_delay(r.boundary_failures%, stp_recovery_stall_budget(r,),),); }
+    } nisī { r.boundary_after% = 0; r.boundary_failures% = 0; }
+}
+#vulgā prōcēdūra stp_recovery_upward_failed(@StpRecovery r; n64 current; n64 bytes; n64 now;) {
+    sī bytes <= current { #refer; }
+    n64 boundary = r.boundary_after% != 0 && bytes == r.recent_upper% && r.recent_upper% > current && r.recent_upper% - current <= 8;
+    sī now < r.upper_until% && r.recent_upper% > current { r.recent_upper% = stp_math_min(r.recent_upper%, bytes,); } nisī { r.recent_upper% = bytes; }
+    r.upper_until% = stp_math_add(now, 30000000000,);
+    sī boundary { r.boundary_failures% = stp_math_add(r.boundary_failures%, 1,); r.boundary_after% = stp_math_add(now, stp_recovery_boundary_delay(r.boundary_failures%, stp_recovery_stall_budget(r,),),); }
+    nisī { stp_recovery_arm_boundary(r, current, now,); }
+}
+#vulgā prōcēdūra stp_recovery_effective_tu(@StpRecovery r; n64 old; n64 new; n64 now;) {
+    sī new < old { r.startup% = 3; r.geometry% = 4; r.recent_upper% = old; r.upper_until% = stp_math_add(now, 30000000000,); r.boundary_after% = 0; r.boundary_failures% = 0; }
+    aliter sī new >= r.recent_upper% { r.recent_upper% = 0; r.upper_until% = 0; r.boundary_after% = 0; r.boundary_failures% = 0; }
+    stp_recovery_arm_boundary(r, new, now,);
+}
+#vulgā prōcēdūra stp_recovery_ready(@StpRecovery r; n64 now; n64 current; -> n64;) {
+    sī current <= r.small% || stp_recovery_large_stalled(r, now,) == 0 { #refer 0; }
+    n64 stall = stp_recovery_stall_budget(r,); n64 age_max = stall + 1000000000; n64 failures = 0; n64 positives = 0;
+    dum n64 i = 3840; i < 4096 {
+        @StpRecoverySent s = r.records[i]; n64 age = stp_math_sub(now, s.time%,); i += 1;
+        sī s.sequence% == 0 || s.time% <= r.last_large_progress% { #prōcēde; }
+        sī s.acknowledged% && (n64)s.bytes% == r.small% && age <= age_max { positives += 1; }
+        aliter sī s.acknowledged% == 0 && (n64)s.bytes% == current && age >= stall && age <= stall + 2000000000 { failures += 1; }
+    } #refer failures >= 2 && positives >= 2;
+}
+#vulgā prōcēdūra stp_recovery_acknowledged(@StpRecovery r; n64 sequence; n64 now; n64 current; -> n64;) {
+    n64 index = sequence ? 3840; StpRecoverySent sent; sent.sequence = 0; sent.generic = 0;
+    sī r.records[index].sequence% == sequence + 1 { sent = r.records[index]%; r.records[index].sequence% = 0; r.records[index].time% = 0; r.records[index].bytes% = 0; r.records[index].ordinary% = 0; r.records[index].generic% = 0; r.records[index].acknowledged% = 0; }
+    sī sent.generic || sent.sequence == 0 {
+        index = stp_recovery_generic_index(r, sequence,); sī index == 4096 { r.last_large_progress% = now; #refer 0; }
+        sī r.records[index].acknowledged% { #refer 0; }
+        sent = r.records[index]%; r.records[index].acknowledged% = 1;
+        n64 raw = stp_math_sub(now, sent.time,); sī raw > 31000000000 { #refer 0; }
+        stp_recovery_observe_rtt(r, raw,);
+    }
+    sī stp_math_sub(now, sent.time,) > stp_recovery_stall_budget(r,) + 1000000000 { #refer 0; }
+    sī (n64)sent.bytes > r.small% && (sent.ordinary || (sent.generic && (n64)sent.bytes == current)) { r.last_large_progress% = now; #refer 0; }
+    sī (n64)sent.bytes != r.small% { #refer 0; }
+    #refer stp_recovery_ready(r, now, current,);
+}
+#vulgā prōcēdūra stp_recovery_downshifted(@StpRecovery r; n64 now;) { r.upward_after% = stp_math_add(now, 10000000000,); stp_recovery_clear(r,); r.last_large_progress% = now; r.startup% = 3; r.geometry% = 4; }
+// Outage resumption keeps the current TU (spec 3.16.3). Probes sent while the
+// peer was unreachable are ignored outage loss, not size-selective evidence:
+// a stalled peer can lose the current-TU outage probes and later receipt the
+// small ones, which would otherwise read as a blackhole and shrink to 512.
+// Only probes sent after resumption may count toward a downshift.
+#vulgā prōcēdūra stp_recovery_outage_resumed(@StpRecovery r; n64 now;) { r.last_large_progress% = now; }

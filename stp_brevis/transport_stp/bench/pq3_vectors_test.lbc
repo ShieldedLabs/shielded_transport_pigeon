@@ -1,0 +1,232 @@
+// pqIK3 and its KEMs against the cross-check vectors (no network):
+//   pq_vectors/pq3_vectors_rust.txt  the Rust reference's tests/pq3_vectors.txt
+//   pq_vectors/pq3_pre_offer64_hello.txt  a pre-64-slot (12724-byte) message 1 that
+//                                    must now be rejected (Rust tests/pq3_pre_offer64_hello.txt)
+//   pq_vectors/pq_vectors_c.txt      the C core's ML-KEM-768 / HQC-128 / identity / pqIK3 vectors
+// Every listed value must match bit for bit: identities from seeds, the KEM
+// operations (incl. implicit rejection), both handshake messages, the handshake
+// hash, the raw Split keys (or the Rust transport check ciphertexts).
+// args: [vector files...] (default: the two files above, relative to the cwd)
+// build: clb "$PWD/" "$PWD/transport_stp/bench/pq3_vectors_test.lbc" /tmp/pq3v -r --ai --target_linux_nolibc
+//  run from stp_brevis/transport_stp/bench
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=pqv_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/strings.lbc"
+#invocā "../pq3.lbc"
+#invocā "../wire.lbc"
+#invocā "../../fulcra/ml_kem.lbc"
+#invocā "../../fulcra/hqc.lbc"
+#invocā "../../fulcra/chacha20_poly1305.lbc"
+#vulgā Stp_Pq_Identity; #vulgā Stp_Pq_Peer; #vulgā Stp_Pq_Sym; #vulgā Stp_Pq_Initiator; #vulgā Stp_Pq_Responder; #vulgā Stp_Noise_Result;
+
+prius MAXF = 32;
+variābilis [32][40]n8 fname; variābilis [32]n64 fname_len; variābilis [32]n64 foff; variābilis [32]n64 flen; variābilis n64 nf;
+variābilis @n8 arena; variābilis n64 arena_used;
+variābilis [48]n8 section; variābilis n64 section_len;
+variābilis n64 failures; variābilis n64 checks;
+variābilis [1048576]n8 arena_space; variābilis [262144]n8 heap; variābilis n64 heap_used;
+prōcēdūra stp_memory_scratch(n64 n; -> @n8;) {
+   @n8 p = (@n8)heap + (@n8)heap_used%;
+   heap_used% = (heap_used% + n + 63) & (0 - 64);
+   sī heap_used% > 262144 { print("FAIL scratch exhausted\n",); cli_exit(1,); }
+   #refer p;
+}
+prōcēdūra stp_memory_scratch_reset() { heap_used% = 0; }
+
+prōcēdūra eqs([]n8 a; []n8 b; -> n1;) {
+   sī a.m != b.m { #refer 0; }
+   dum n64 i = 0; i < a.m { sī a[i]% != b[i]% { #refer 0; } i += 1; }
+   #refer 1;
+}
+prōcēdūra field([]n8 name; -> @n8; n64;) {
+   dum n64 i = 0; i < nf% {
+      sī eqs([]n8.{.i=(@n8)fname[i];.m=fname_len[i]%;}, name,) { #refer (arena% + (@n8)foff[i]%, flen[i]%,); }
+      i += 1;
+   }
+   #refer ((@n8)0, 0,);
+}
+prōcēdūra need([]n8 name; n64 len; -> @n8;) {
+   @n8 p; n64 n; (p, n,) = field(name,);
+   sī p == (@n8)0 || n != len { print("FAIL [{}] field {} missing or length {} != {}\n", format_unicode([]n8.{.i=(@n8)section;.m=section_len%;},), format_unicode(name,), n, len,); failures% += 1; #refer (@n8)0; }
+   #refer p;
+}
+prōcēdūra expect([]n8 what; @n8 got; []n8 name; n64 len;) {
+   @n8 p; n64 n; (p, n,) = field(name,);
+   sī p == (@n8)0 { #refer; }
+   checks% += 1;
+   sī n != len || stp_equal(got, p, len,) == 0 {
+      failures% += 1;
+      print("FAIL [{}] {} ({})\n", format_unicode([]n8.{.i=(@n8)section;.m=section_len%;},), format_unicode(what,), format_unicode(name,),);
+   }
+}
+prōcēdūra expect_true([]n8 what; n1 ok;) {
+   checks% += 1;
+   sī ok == 0 { failures% += 1; print("FAIL [{}] {}\n", format_unicode([]n8.{.i=(@n8)section;.m=section_len%;},), format_unicode(what,),); }
+}
+prōcēdūra starts([]n8 s; []n8 p; -> n1;) {
+   sī s.m < p.m { #refer 0; }
+   #refer eqs(s[0:p.m], p,);
+}
+
+prōcēdūra run_identity() {
+   @n8 seed = need(u"seed", 128,); sī seed == (@n8)0 { #refer; }
+   @Stp_Pq_Identity id = (@Stp_Pq_Identity)stp_memory_scratch(quot_octētī(Stp_Pq_Identity),);
+   stp_pq_identity_from_seed(id, seed,);
+   expect(u"identity blob", (@n8)id.blob, u"blob", 3457,);
+   expect(u"identity id", (@n8)id.id, u"id", 32,);
+}
+prōcēdūra run_mlkem() {
+   @n8 dz = need(u"seed_d_z", 64,); @n8 m = need(u"m", 32,); @n8 ctv = need(u"ct", 1088,);
+   sī dz == (@n8)0 || m == (@n8)0 || ctv == (@n8)0 { #refer; }
+   []n8 ek = campō_adlocā<n8,>(1184,); []n8 dk = campō_adlocā<n8,>(2400,); []n8 ct = campō_adlocā<n8,>(1088,); []n8 ss = campō_adlocā<n8,>(32,);
+   mlkem768_keygen(dz, ek.i, dk.i,);
+   expect(u"ml-kem keygen ek", ek.i, u"ek", 1184,); expect(u"ml-kem keygen dk", dk.i, u"dk", 2400,);
+   mlkem768_encaps(ek.i, m, ct.i, ss.i,);
+   expect(u"ml-kem encaps ct", ct.i, u"ct", 1088,); expect(u"ml-kem encaps ss", ss.i, u"ss", 32,);
+   mlkem768_decaps(dk.i, ctv, ss.i,); expect(u"ml-kem decaps", ss.i, u"ss", 32,);
+   stp_copy(ct.i, ctv, 1088,);
+   n64 idx = (n64)section[section_len% - 1]% - 48;
+   n64 at = (97 * idx + 13) ? 1088; ct[at]% = (n8)((n64)ct[at]% ^ 1);
+   mlkem768_decaps(dk.i, ct.i, ss.i,); expect(u"ml-kem implicit rejection", ss.i, u"ss_reject", 32,);
+}
+prōcēdūra run_hqc() {
+   @n8 seed = need(u"seed", 32,); @n8 m = need(u"m", 16,); @n8 salt = need(u"salt", 16,); @n8 ctv = need(u"ct", 4433,);
+   sī seed == (@n8)0 || m == (@n8)0 || salt == (@n8)0 || ctv == (@n8)0 { #refer; }
+   []n8 ek = campō_adlocā<n8,>(2241,); []n8 ct = campō_adlocā<n8,>(4433,); []n8 ss = campō_adlocā<n8,>(32,);
+   hqc128_keygen(seed, ek.i,);
+   expect(u"hqc keygen ek", ek.i, u"ek", 2241,);
+   hqc128_encaps(ek.i, m, salt, ct.i, ss.i,);
+   expect(u"hqc encaps ct", ct.i, u"ct", 4433,); expect(u"hqc encaps ss", ss.i, u"ss", 32,);
+   hqc128_decaps(seed, ek.i, ctv, ss.i,); expect(u"hqc decaps", ss.i, u"ss", 32,);
+   stp_copy(ct.i, ctv, 4433,);
+   n64 idx = (n64)section[section_len% - 1]% - 48;
+   n64 at = (97 * idx + 13) ? 4433; ct[at]% = (n8)((n64)ct[at]% ^ 1);
+   hqc128_decaps(seed, ek.i, ct.i, ss.i,); expect(u"hqc implicit rejection", ss.i, u"ss_reject", 32,);
+}
+prōcēdūra run_pq3() {
+   @n8 iseed = need(u"initiator_seed", 128,); @n8 rseed = need(u"responder_seed", 128,);
+   @n8 offer = need(u"offer", STP_PQ_OFFER_BYTES,); @n8 choicev = need(u"choice", 8,);
+   @n8 irnd = need(u"initiator_random", 192,); @n8 rrnd = need(u"responder_random", 160,);
+   sī iseed == (@n8)0 || rseed == (@n8)0 || offer == (@n8)0 || choicev == (@n8)0 || irnd == (@n8)0 || rrnd == (@n8)0 { #refer; }
+   @Stp_Pq_Identity ii = (@Stp_Pq_Identity)stp_memory_scratch(quot_octētī(Stp_Pq_Identity),);
+   @Stp_Pq_Identity ri = (@Stp_Pq_Identity)stp_memory_scratch(quot_octētī(Stp_Pq_Identity),);
+   stp_pq_identity_from_seed(ii, iseed,); stp_pq_identity_from_seed(ri, rseed,);
+   expect(u"initiator blob", (@n8)ii.blob, u"initiator_blob", 3457,); expect(u"responder blob", (@n8)ri.blob, u"responder_blob", 3457,);
+   expect(u"initiator id", (@n8)ii.id, u"initiator_id", 32,); expect(u"responder id", (@n8)ri.id, u"responder_id", 32,);
+   @Stp_Pq_Peer rp = (@Stp_Pq_Peer)stp_memory_scratch(quot_octētī(Stp_Pq_Peer),);
+   expect_true(u"responder blob validates", stp_pq_peer_from_blob(rp, (@n8)ri.blob,),);
+   @Stp_Pq_Initiator ist = (@Stp_Pq_Initiator)stp_memory_scratch(quot_octētī(Stp_Pq_Initiator),);
+   @Stp_Pq_Responder rst = (@Stp_Pq_Responder)stp_memory_scratch(quot_octētī(Stp_Pq_Responder),);
+   @n8 msg1 = stp_memory_scratch(STP_PQ_MSG1_BYTES,);
+   @n8 msg2 = stp_memory_scratch(STP_PQ_MSG2_BYTES,);
+   stp_pq_write_message_1(ist, ii, rp, offer, irnd, msg1,);
+   expect(u"message 1", msg1, u"message_1", STP_PQ_MSG1_BYTES,);
+   n1 ok = stp_pq_read_message_1(rst, ri, msg1,);
+   expect_true(u"responder reads message 1", ok,);
+   sī ok == 0 { #refer; }
+   expect_true(u"responder learns the initiator id", stp_equal((@n8)rst.peer.id, (@n8)ii.id, 32,),);
+   expect_true(u"responder reads the offer", stp_equal((@n8)rst.offer, offer, STP_PQ_OFFER_BYTES,),);
+   n64 choice = stp_load_le(choicev, 8,);
+   stp_pq_write_message_2(rst, choice, rrnd, msg2, (@Stp_Noise_Result)0,);
+   expect(u"message 2", msg2, u"message_2", STP_PQ_MSG2_BYTES,);
+   @n64 got = campō_adlocā<n64,>(1,).i; got% = 0;
+   ok = stp_pq_read_message_2(ist, ii, msg2, got, (@Stp_Noise_Result)0,);
+   expect_true(u"initiator reads message 2", ok,);
+   expect_true(u"initiator reads the choice", got% == choice,);
+   expect_true(u"both sides agree on h", stp_equal((@n8)ist.sym.h, (@n8)rst.sym.h, 32,),);
+   expect(u"handshake hash", (@n8)ist.sym.h, u"handshake_hash", 32,);
+   []n8 i2r = campō_adlocā<n8,>(32,); []n8 r2i = campō_adlocā<n8,>(32,);
+   stp_pq_split_raw(ist.sym, i2r.i, r2i.i,);
+   expect(u"split i2r", i2r.i, u"split_i2r", 32,); expect(u"split r2i", r2i.i, u"split_r2i", 32,);
+   []n8 nonce = campō_adlocā<n8,>(12,); memoriam_statue(nonce, 0,);
+   []n8 pt = u"pq3 test vector"; []n8 ad = u"ad";
+   []n8 tct = campō_adlocā<n8,>(31,);
+   chacha20_poly1305_encrypt(i2r.i, nonce.i, ad.i, 2, pt.i, 15, tct.i, tct.i + (@n8)15,);
+   expect(u"transport i2r", tct.i, u"transport_i2r_nonce0_ad_ad", 31,);
+   chacha20_poly1305_encrypt(r2i.i, nonce.i, ad.i, 2, pt.i, 15, tct.i, tct.i + (@n8)15,);
+   expect(u"transport r2i", tct.i, u"transport_r2i_nonce0_ad_ad", 31,);
+   /* a flipped byte of the encrypted offer must fail */
+   (msg1 + (@n8)12460)% = (n8)((n64)(msg1 + (@n8)12460)% ^ 1);
+   expect_true(u"tampered message 1 rejected", stp_pq_read_message_1(rst, ri, msg1,) == 0,);
+}
+
+// A pre-offer64 (257-byte offer, 12724-byte) message 1 must be rejected by the
+// current responder as sent and zero-padded to the current 12980 bytes (flag day).
+prōcēdūra run_pre_offer64() {
+   @n8 rseed = need(u"responder_seed", 128,); @n8 old = need(u"message_1", 12724,);
+   sī rseed == (@n8)0 || old == (@n8)0 { #refer; }
+   @Stp_Pq_Identity ri = (@Stp_Pq_Identity)stp_memory_scratch(quot_octētī(Stp_Pq_Identity),);
+   stp_pq_identity_from_seed(ri, rseed,);
+   @Stp_Pq_Responder rst = (@Stp_Pq_Responder)stp_memory_scratch(quot_octētī(Stp_Pq_Responder),);
+   @n8 msg1 = stp_memory_scratch(STP_PQ_MSG1_BYTES,);
+   memoriam_statue([]n8.{.i=msg1;.m=STP_PQ_MSG1_BYTES;}, 0,);
+   memoriam_duplicā([]n8.{.i=msg1;.m=12724;}, []n8.{.i=old;.m=12724;},);
+   expect_true(u"pre-offer64 message 1 (zero-padded) rejected", stp_pq_read_message_1(rst, ri, msg1,) == 0,);
+}
+prōcēdūra run_section() {
+   sī nf% == 0 { #refer; }
+   []n8 s = []n8.{.i=(@n8)section;.m=section_len%;};
+   n64 before = checks%;
+   n1 done = 0;
+   sī starts(s, u"identity",) { run_identity(); done = 1; }
+   sī starts(s, u"mlkem",) { run_mlkem(); done = 1; }
+   sī starts(s, u"hqc",) { run_hqc(); done = 1; }
+   @n8 op; n64 ol; (op, ol,) = field(u"offer",);
+   sī done == 0 && op == (@n8)0 { run_pre_offer64(); done = 1; }
+   sī done == 0 { run_pq3(); }
+   print("  [{}] {} checks\n", format_unicode(s,), checks% - before,);
+   nf% = 0; arena_used% = 0; stp_memory_scratch_reset();
+}
+
+prōcēdūra hexv(n64 c; -> n64;) {
+   sī c >= 48 && c <= 57 { #refer c - 48; }
+   sī c >= 97 && c <= 102 { #refer c - 87; }
+   sī c >= 65 && c <= 70 { #refer c - 55; }
+   #refer 255;
+}
+
+prōcēdūra run_file([]n8 path;) {
+   []n8 data; n64 status; (data, status,) = cli_read(path,);
+   sī status != 0 { print("FAIL cannot read {}\n", format_unicode(path,),); failures% += 1; #refer; }
+   section_len% = 4; section[0]% = 114; section[1]% = 117; section[2]% = 115; section[3]% = 116;  /* "rust" */
+   n64 at = 0;
+   dum at < data.m {
+      n64 e = at; dum e < data.m && data[e]% != 10 { e += 1; }
+      []n8 line = data[at:e - at];
+      at = e + 1;
+      n64 kind = 0; sī line.m > 0 { kind = line[0]%; }
+      sī kind == 91 {
+         run_section();
+         n64 n = line.m - 2; sī n > 48 { n = 48; }
+         dum n64 i = 0; i < n { section[i]% = line[i + 1]%; i += 1; }
+         section_len% = n;
+      }
+      sī kind != 91 && kind != 35 && kind != 0 {
+         n64 k = 0; dum k < line.m && line[k]% != 32 { k += 1; }
+         sī k + 3 <= line.m && nf% < MAXF {
+            n64 f = nf%; n64 nl = k; sī nl > 40 { nl = 40; }
+            dum n64 i = 0; i < nl { fname[f][i]% = line[i]%; i += 1; }
+            fname_len[f]% = nl;
+            []n8 hex = line[k + 3:];
+            foff[f]% = arena_used%; flen[f]% = hex.m / 2;
+            dum n64 i = 0; i < hex.m / 2 {
+               (arena% + (@n8)(arena_used% + i))% = (n8)((hexv(hex[2 * i]%,) << 4) | hexv(hex[2 * i + 1]%,));
+               i += 1;
+            }
+            arena_used% = arena_used% + hex.m / 2;
+            nf% = f + 1;
+         }
+      }
+   }
+   run_section();
+}
+
+prōcēdūra pqv_main() {
+   [][]n8 a = cli_args();
+   arena% = (@n8)arena_space; heap_used% = 0;
+   failures% = 0; checks% = 0; nf% = 0; arena_used% = 0;
+   sī a.m > 0 { dum n64 i = 0; i < a.m { run_file(a[i]%,); i += 1; } }
+   nisī { run_file("pq_vectors/pq3_vectors_rust.txt",); run_file("pq_vectors/pq3_pre_offer64_hello.txt",); run_file("pq_vectors/pq_vectors_c.txt",); }
+   sī failures% != 0 || checks% == 0 { print("FAIL pq3-vectors: {} of {} checks failed\n", failures%, checks%,); cli_exit(1,); }
+   print("PASS pq3-vectors: {} checks\n", checks%,); cli_exit(0,);
+}

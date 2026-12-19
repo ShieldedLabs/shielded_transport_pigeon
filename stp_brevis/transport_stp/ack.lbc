@@ -1,0 +1,193 @@
+// Port of Shielded Labs ack.rs at fc4d161c1123190860c39ca8a218e9a2d59f9d10, MIT.
+#invocā "wire.lbc"
+#invocā "sequence.lbc"
+#vulgā Stp_Replay_Space;
+#vulgā prius STP_ACK_BYTES = 152;
+#vulgā prius STP_ACK_BITMAP_BITS = 960;
+#vulgā plexus Stp_Bitmap_Ack {
+   n64 highest; n64 receipt_base; n64 sample_seq; n64 sample_udp_payload_bytes;
+   n64 delay_us; n64 ce_count; [15]n64 bitmap;
+}
+#vulgā prōcēdūra stp_ack_contains(@Stp_Bitmap_Ack a; n64 seq; -> n1;)
+{
+   sī seq < a.receipt_base% || seq - a.receipt_base% >= STP_ACK_BITMAP_BITS { #refer 0; }
+   n64 bit = seq - a.receipt_base%; #refer (a.bitmap[bit / 64]% & ((n64)1 << (bit & 63))) != 0;
+}
+#vulgā prōcēdūra stp_ack_encode(@Stp_Bitmap_Ack a; @n8 out152;)
+{
+   stp_store_le(out152, 8, a.receipt_base%,); stp_store_le(out152 + (@n8)8, 8, a.sample_seq%,);
+   stp_store_le(out152 + (@n8)16, 8, a.ce_count%,); stp_store_le(out152 + (@n8)24, 4, a.delay_us%,);
+   (out152 + (@n8)28)% = 1; (out152 + (@n8)29)% = 0;
+   stp_store_le(out152 + (@n8)30, 2, a.sample_udp_payload_bytes%,);
+   dum n64 i = 0; i < 15 { stp_store_le(out152 + (@n8)(32 + i * 8), 8, a.bitmap[i]%,); i += 1; }
+}
+#vulgā prōcēdūra stp_ack_decode(@n8 input; n64 len; @Stp_Bitmap_Ack a; -> n1;)
+{
+   sī len != 152 { #refer 0; }
+   sī (input + (@n8)28)% != 1 || (input + (@n8)29)% != 0 || stp_load_le(input + (@n8)30, 2,) == 0 { #refer 0; }
+   n64 base = stp_load_le(input, 8,); n64 sample = stp_load_le(input + (@n8)8, 8,);
+   sī base >= STP_ACK_SPACE || sample >= STP_ACK_SPACE { #refer 0; }
+   a.receipt_base% = base; a.sample_seq% = sample; a.highest% = sample;
+   a.ce_count% = stp_load_le(input + (@n8)16, 8,); a.delay_us% = stp_load_le(input + (@n8)24, 4,);
+   a.sample_udp_payload_bytes% = stp_load_le(input + (@n8)30, 2,);
+   dum n64 i = 0; i < 15 {
+      n64 word = stp_load_le(input + (@n8)(32 + i * 8), 8,); a.bitmap[i]% = word;
+      sī word {
+         n64 bit = 63; dum ((word >> bit) & 1) == 0 { bit -= 1; }
+         n64 seq = base + i * 64 + bit;
+         sī seq >= STP_ACK_SPACE { #refer 0; }
+         sī seq > a.highest% { a.highest% = seq; }
+      }
+      i += 1;
+   }
+   #refer 1;
+}
+// fresh: receipts that no ACK has carried yet (see stp_ack_feedback_deadline).
+#vulgā plexus Stp_Ack_Page { n64 base; n64 repeats; n1 fresh; }
+#vulgā plexus Stp_Ack_Receiver {
+   Stp_Replay_Space receipts;
+   n64 sample_seq; n64 sample_time_ns; n64 sample_udp_payload_bytes; n64 ce_count; n64 pending;
+   n64 last_arrival_ns; n1 has_last_arrival; n64 mean_gap_ns;
+   n64 gap_seq; n1 has_gap; n64 gap_since_ns; n64 last_ack_ns; n1 has_last_ack;
+   [276]Stp_Ack_Page pages; n64 page_count;
+}
+#vulgā prōcēdūra stp_ack_receiver_init(@Stp_Ack_Receiver r;)
+{ stp_ack_receiver_init_ready(r,0,); }
+#vulgā prōcēdūra stp_ack_receiver_init_ready(@Stp_Ack_Receiver r; n1 precleared;)
+{
+   stp_replay_init_ready(r.receipts,precleared,);
+   r.sample_seq% = 0; r.sample_time_ns% = 0; r.sample_udp_payload_bytes% = 0; r.ce_count% = 0; r.pending% = 0;
+   r.last_arrival_ns% = 0; r.has_last_arrival% = 0; r.mean_gap_ns% = 1000000;
+   r.gap_seq% = 0; r.has_gap% = 0; r.gap_since_ns% = 0; r.last_ack_ns% = 0; r.has_last_ack% = 0; r.page_count% = 0;
+}
+prōcēdūra stp_ack_min(n64 a; n64 b; -> n64;) { sī a < b { #refer a; } #refer b; }
+prōcēdūra stp_ack_max(n64 a; n64 b; -> n64;) { sī a > b { #refer a; } #refer b; }
+prōcēdūra stp_ack_sat_add(n64 a; n64 b; -> n64;) { sī b > 0xffff_ffff_ffff_ffff - a { #refer 0xffff_ffff_ffff_ffff; } #refer a + b; }
+prōcēdūra stp_ack_sat_sub(n64 a; n64 b; -> n64;) { sī b > a { #refer 0; } #refer a - b; }
+#vulgā prōcēdūra stp_ack_policy_gap(n64 mean_gap_ns; n64 rtt_us; n64 wire_bytes; -> n64; n64;)
+{
+   n64 pps = 1000000000 / stp_ack_max(mean_gap_ns, 1,);
+   n64 width = stp_ack_max(wire_bytes, 1,);
+   n64 budget_packets = (174 * 50 + width - 1) / width;
+   n64 minimum = stp_ack_min(stp_ack_max(8, budget_packets,), 64,);
+   n64 n = stp_ack_min(stp_ack_max((pps + 999) / 1000, minimum,), 64,);
+   n64 budget_us = n * mean_gap_ns / 1000;
+   n64 t = stp_ack_min(stp_ack_max(stp_ack_min(stp_ack_max(rtt_us / 8, 1000,), 10000,), budget_us,), 10000,);
+   #refer (n, t,);
+}
+#vulgā prōcēdūra stp_ack_policy(@Stp_Ack_Receiver r; n64 rtt_us; n64 wire_bytes; -> n64; n64;)
+{ n64 every; n64 delay_us; (every,delay_us,) = stp_ack_policy_gap(r.mean_gap_ns%,rtt_us,wire_bytes,); #refer (every,delay_us,); }
+#vulgā prōcēdūra stp_ack_receive(@Stp_Ack_Receiver r; n64 seq; n64 now; n1 ce; @n64 timer; n64 rtt_us; n64 wire_bytes; -> n1;)
+{
+   sī wire_bytes == 0 || wire_bytes > 65535 || seq >= STP_ACK_SPACE { #refer 0; }
+   n1 had_highest = r.receipts.has_highest%; n64 old_highest = r.receipts.highest%;
+   sī had_highest && seq < stp_ack_sat_sub(old_highest, STP_REPLAY_BITS - 1,) { #refer 0; }
+   sī stp_replay_commit(r.receipts, seq,) == 0 {
+      n64 deadline = now;
+      sī r.has_last_ack% { deadline = stp_ack_sat_add(r.last_ack_ns%, stp_ack_max(rtt_us * 1000 / 16, 1000000,),); }
+      timer% = stp_ack_min(timer%, deadline,); #refer 0;
+   }
+   r.sample_seq% = seq; r.sample_time_ns% = now; r.sample_udp_payload_bytes% = wire_bytes;
+   sī ce { r.ce_count% = stp_ack_sat_add(r.ce_count%, 1,); }
+   n64 floor = stp_ack_sat_sub(r.receipts.highest%, STP_REPLAY_BITS - 1,);
+   n64 retained = 0;
+   dum n64 i = 0; i < r.page_count% {
+      sī stp_ack_sat_add(r.pages[i].base%, 960,) > floor {
+         r.pages[retained].base% = r.pages[i].base%; r.pages[retained].repeats% = r.pages[i].repeats%; r.pages[retained].fresh% = r.pages[i].fresh%; retained += 1;
+      }
+      i += 1;
+   }
+   r.page_count% = retained;
+   n64 page = seq / 960 * 960; n1 found = 0;
+   dum n64 i = 0; i < r.page_count% { sī r.pages[i].base% == page { r.pages[i].repeats% = 3; r.pages[i].fresh% = 1; found = 1; } i += 1; }
+   sī found == 0 {
+      r.pages[r.page_count%].base% = page; r.pages[r.page_count%].repeats% = 3; r.pages[r.page_count%].fresh% = 1; r.page_count% += 1;
+   }
+   sī r.has_last_arrival% {
+      n64 gap = stp_ack_min(stp_ack_max(stp_ack_sat_sub(now, r.last_arrival_ns%,), 1000,), 100000000,);
+      r.mean_gap_ns% = (r.mean_gap_ns% * 7 + gap) / 8;
+   }
+   r.last_arrival_ns% = now; r.has_last_arrival% = 1;
+   n64 every; n64 max_delay; (every, max_delay,) = stp_ack_policy(r, rtt_us, wire_bytes,);
+   r.pending% = stp_ack_min(r.pending% + 1, 65535,);
+   n64 highest = r.receipts.highest%;
+   sī had_highest && seq > old_highest + 1 && r.has_gap% == 0 { r.gap_seq% = old_highest + 1; r.has_gap% = 1; r.gap_since_ns% = now; }
+   sī r.has_gap% {
+      n64 gap = stp_ack_max(r.gap_seq%, stp_ack_sat_sub(highest, STP_REPLAY_BITS - 1,),);
+      dum gap <= highest && stp_replay_fresh(r.receipts, gap,) == 0 { gap += 1; }
+      r.gap_seq% = gap; r.has_gap% = gap <= highest;
+   }
+   n64 due = now;
+   // The delay counts from the later of this arrival and the last ACK: a
+   // receiver working through a backlog (arrival stamps older than its last
+   // ACK) still batches `every` packets or waits max_delay, instead of finding
+   // each ACK already due and acknowledging every packet it services.
+   n64 start = now; sī r.has_last_ack% && r.last_ack_ns% > start { start = r.last_ack_ns%; }
+   sī had_highest && r.pending% < stp_ack_max(every, 1,) { due = stp_ack_sat_add(start, max_delay * 1000,); }
+   n64 reorder_ns = stp_ack_max(rtt_us * 1000 / 16, 1000000,);
+   sī ce || r.has_gap% {
+      n64 matured = now;
+      sī ce == 0 && stp_ack_sat_sub(highest, r.gap_seq%,) < 16 { matured = stp_ack_max(stp_ack_sat_add(r.gap_since_ns%, reorder_ns,), now,); }
+      n64 guard_ns = stp_ack_max(reorder_ns, stp_ack_min(every * r.mean_gap_ns%, max_delay * 1000,),);
+      n64 earliest = matured;
+      sī r.has_last_ack% { earliest = stp_ack_max(matured, stp_ack_sat_add(r.last_ack_ns%, guard_ns,),); }
+      due = stp_ack_min(due, earliest,);
+   }
+   timer% = stp_ack_min(timer%, due,); #refer 1;
+}
+#vulgā prōcēdūra stp_ack_snapshot(@Stp_Ack_Receiver r; n64 now; @Stp_Bitmap_Ack a;)
+{
+   n64 highest = r.receipts.highest%; n64 base = stp_ack_sat_sub(highest, 959,);
+   sī r.page_count% { base = r.pages[0].base%; }
+   n64 floor = stp_ack_sat_sub(highest, STP_REPLAY_BITS - 1,);
+   a.receipt_base% = base; a.sample_seq% = r.sample_seq%; a.highest% = r.sample_seq%;
+   a.ce_count% = r.ce_count%; a.sample_udp_payload_bytes% = r.sample_udp_payload_bytes%;
+   a.delay_us% = stp_ack_min(stp_ack_sat_sub(now, r.sample_time_ns%,) / 1000, 0xffff_ffff,);
+   dum n64 i = 0; i < 15 { a.bitmap[i]% = 0; i += 1; }
+   sī r.receipts.has_highest% == 0 { #refer; }
+   // Word at a time (was a replay_fresh call per bit, ~8% of a busy server):
+   // bit j of word w is seq s0+j, s0=base+64w, set iff floor<=seq<=highest
+   // and the history bit of seq is set (history is a power-of-two ring).
+   n64 hfloor = 0; sī highest >= STP_REPLAY_BITS - 1 { hfloor = highest - (STP_REPLAY_BITS - 1); }
+   sī hfloor > floor { floor = hfloor; }
+   n64 top = 0; n64 topword = 0;
+   dum n64 w = 0; w < 15 {
+      n64 s0 = base + w * 64;
+      sī s0 <= highest && s0 + 63 >= floor {
+         n64 pos = s0 & (STP_REPLAY_BITS - 1); n64 k = pos / 64; n64 sh = pos & 63;
+         n64 bits = r.receipts.history[k]% >> sh;
+         sī sh { bits |= r.receipts.history[(k + 1) & (STP_REPLAY_BITS / 64 - 1)]% << (64 - sh); }
+         sī s0 < floor { bits &= 0xffff_ffff_ffff_ffff << (floor - s0); }
+         sī highest - s0 < 63 { bits &= 0xffff_ffff_ffff_ffff >> (63 - (highest - s0)); }
+         a.bitmap[w]% = bits; sī bits { top = w + 1; topword = bits; }
+      }
+      w += 1;
+   }
+   sī top {
+      n64 j = 63; dum (topword >> j) == 0 { j -= 1; }
+      n64 seq = base + (top - 1) * 64 + j; sī seq > a.highest% { a.highest% = seq; }
+   }
+}
+#vulgā prōcēdūra stp_ack_sent(@Stp_Ack_Receiver r; n64 now;)
+{
+   r.pending% = 0; r.last_ack_ns% = now; r.has_last_ack% = 1;
+   sī r.page_count% {
+      n64 base = r.pages[0].base%; n64 repeats = r.pages[0].repeats%;
+      dum n64 i = 1; i < r.page_count% { r.pages[i - 1].base% = r.pages[i].base%; r.pages[i - 1].repeats% = r.pages[i].repeats%; r.pages[i - 1].fresh% = r.pages[i].fresh%; i += 1; }
+      r.page_count% -= 1;
+      // While the pump is pooled a page is not repeated: the ACKs of many connections share the uplink with their data.
+      sī repeats > 1 { r.pages[r.page_count%].base% = base; r.pages[r.page_count%].repeats% = repeats - 1; r.pages[r.page_count%].fresh% = 0; r.page_count% += 1; }
+   }
+}
+#vulgā prōcēdūra stp_ack_feedback_deadline(@Stp_Ack_Receiver r; n64 now; -> n64;)
+{
+   sī r.page_count% == 0 { #refer 0xffff_ffff_ffff_ffff; }
+   // One page goes per ACK, round-robin. A page with receipts that no ACK has carried goes
+   // at once: else, while an old page still repeats, the newest page is reported only every
+   // other ACK and its packets wait two ACK delays (20 ms with timer-driven ACKs at TU 175),
+   // past the sender's loss timeout (about SRTT + 1 ms): spurious losses that cut the rate.
+   dum n64 i = 0; i < r.page_count% { sī r.pages[i].fresh% { #refer now; } i += 1; }
+   #refer stp_ack_sat_add(now, 10000000,);
+}
+#vulgā prōcēdūra stp_ack_update_ce(@n64 previous; n64 incoming; n64 sent; -> n1;)
+{ sī incoming <= previous% || incoming > sent { #refer 0; } previous% = incoming; #refer 1; }

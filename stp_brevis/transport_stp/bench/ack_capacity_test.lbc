@@ -1,0 +1,39 @@
+// ack_capacity_test: the acknowledged-capacity bucket clock (cc_delay.lbc,
+// Rust stp.rs test ack_capacity_clock_runs_only_while_data_active). The clock
+// runs only while the sender is data-active, a bucket closes at the first ACK
+// after 1 s of data-active time, and there is no cap before the first close.
+//
+// Build and run (from the repo root; every compile passes --ai):
+//   clb "$PWD/" "$PWD/transport_stp/bench/ack_capacity_test.lbc" /tmp/ack_capacity_test -r --ai --target_linux_nolibc
+//   /tmp/ack_capacity_test        prints "ok ack_capacity_test", exit 0
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = ack_capacity_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../cc_delay.lbc"
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { print("FAIL ack_capacity_test {}\n",why,); cli_exit(1,); } }
+variābilis Stp_Ack_Capacity cap;
+prōcēdūra ack_capacity_test_main()
+{
+    n64 S = 1000000000;
+    stp_ack_capacity_init(cap,);
+    // The handshake ACK while idle starts the clock; 5 s idle run no bucket time.
+    stp_ack_capacity_acknowledged(cap, S, 3,);
+    stp_ack_capacity_data_active(cap, S, 0,);
+    stp_ack_capacity_acknowledged(cap, 6 * S, 1,);
+    check(stp_ack_capacity_upps(cap,) == 0, "idle time belongs to no bucket",);
+    // 0.9 s data-active: no bucket closed, no cap.
+    stp_ack_capacity_data_active(cap, 10 * S, 1,);
+    stp_ack_capacity_acknowledged(cap, 10 * S + 900000000, 9000,);
+    check(stp_ack_capacity_upps(cap,) == 0, "no cap before the first bucket closes",);
+    // Idle 20 s: ACKs meanwhile do not close it.
+    stp_ack_capacity_data_active(cap, 10 * S + 900000000, 0,);
+    stp_ack_capacity_acknowledged(cap, 30 * S, 0,);
+    check(stp_ack_capacity_upps(cap,) == 0, "idle ACKs do not close the bucket",);
+    // 0.1 s more active time closes it at 1 s: 10004 packets per second.
+    stp_ack_capacity_data_active(cap, 31 * S, 1,);
+    stp_ack_capacity_acknowledged(cap, 31 * S + 100000000, 1000,);
+    check(stp_ack_capacity_upps(cap,) == 10004000000, "bucket closes after 1 s of data-active time",);
+    // A slower bucket does not lower the maximum.
+    stp_ack_capacity_acknowledged(cap, 32 * S + 100000000, 5000,);
+    check(stp_ack_capacity_upps(cap,) == 10004000000, "maximum of the closed buckets",);
+    print("ok ack_capacity_test\n",);
+}

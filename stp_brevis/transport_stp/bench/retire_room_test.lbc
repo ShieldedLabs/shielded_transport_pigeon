@@ -1,0 +1,178 @@
+// STP v7 retire-for-room at the public receiver API (no network). Rust 87a5023
+// stp.rs:7337-7378 retire_idle_for_room: when the receive budget refuses a new unit,
+// the least recently active incomplete unit OR root idle for more than
+// max(4*RTT, 2 s) is retired (a unit wins a tie); the refused block is dropped and
+// a later block of the new message fits.
+// args: [case] 1 idle root freed 2 root not idle enough 3 older unit first 4 tie: unit first
+// 5 table pressure retires a root 6 120 s backstop retires root and segmented unit
+// 7 worker limit preempts a segmented unit
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main=retire_room_main; }
+#invocā "../linux/memory.lbc"
+#invocā "../../fulcra/print.lbc"
+#invocā "../receive/receiver.lbc"
+#invocā "../memory.lbc"
+#invocā "../wirehair/codec.lbc"
+#invocā "../wire.lbc"
+#vulgā prius W = 512;
+#vulgā prius UB = 16; // blocks per segmented unit
+#vulgā prius MAXM = 4194304;
+#vulgā prius T0 = 1000000000;
+variābilis Stp_Memory memory; variābilis Stp_Receiver rx;
+variābilis @n8 payload; variābilis @Stp_Frame frm; variābilis @Stp_Receive_Result res; variābilis @n8 work;
+variābilis n64 completions; variābilis n64 bad_bytes; variābilis n64 got_len;
+prōcēdūra check(n1 ok; n64 point;) { sī ok==0 { print("FAIL retire-room point={} used={} limit={}\n",point,rx.used%,rx.limit%,); cli_exit(1,); } }
+prōcēdūra pat(n64 g; -> n8;) { #refer (n8)(g*131+(g>>13)*7+3); }
+prōcēdūra fill(@n8 p; n64 g; n64 n;) { dum n64 i=0; i<n { (p+(@n8)i)%=pat(g+i,); i+=1; } }
+prōcēdūra setup()
+{
+ check(stp_linux_memory_setup(memory,67108864,33554432,),1,); check(stp_receiver_init_memory(rx,MAXM,4,(@n8)memory,),2,); rx.incremental%=1;
+ work%=stp_memory_alloc(memory,quot_octētī(Stp_Wh_Work),); check(work%!=0,3,); rx.codec_work%=work%; memoriam_statue([]Stp_Wh_Work.{.i=(@Stp_Wh_Work)work%;.m=1;},0,);
+ payload%=stp_memory_alloc(memory,131072,); frm%=(@Stp_Frame)stp_memory_alloc(memory,quot_octētī(Stp_Frame),); res%=(@Stp_Receive_Result)stp_memory_alloc(memory,quot_octētī(Stp_Receive_Result),);
+ check(payload%!=0 && frm%!=0 && res%!=0,4,); completions%=0; bad_bytes%=0; got_len%=0;
+}
+prōcēdūra teardown()
+{
+ stp_receive_release(rx,); n64 steps=0; dum stp_receiver_clear_step(rx,)==0 { steps+=1; check(steps<200000,5,); }
+ check(rx.used%==0 && rx.workers%==0 && rx.job_slot%==0,6,);
+ check(stp_memory_free(memory,(@n8)rx.slots%,) && stp_memory_free(memory,work%,) && stp_memory_free(memory,payload%,) && stp_memory_free(memory,(@n8)frm%,) && stp_memory_free(memory,(@n8)res%,),7,);
+ check(memory.used%==0 && memory.allocations%==0,8,); check(stp_linux_memory_destroy(memory,),9,);
+}
+prōcēdūra note(@Stp_Receive_Result out; n64 flags; n64 want;)
+{
+ sī (flags & STP_RX_COMPLETE)==0 { #refer; }
+ completions%+=1; got_len%=out.len%; @n8 d=out.data%; check(d!=0 && out.len%==want,10,);
+ dum n64 g=0; g<out.len% { sī (d+(@n8)g)%!=pat(g,) { bad_bytes%+=1; } g+=1; }
+}
+prōcēdūra pump(@Stp_Frame f; n64 now; n64 want; -> n64;)
+{
+ n64 fl=STP_RX_PENDING; n64 steps=0; dum fl & STP_RX_PENDING { fl=stp_receive_frame(rx,f,now,10000,res%,); steps+=1; check(steps<400000,11,); }
+ note(res%,fl,want,); #refer fl;
+}
+prōcēdūra coded(n64 id; n64 k; n64 from; n64 upto; n64 now; -> n64;)
+{
+ n64 acc=0; n64 b=from; dum b<upto { memoriam_statue([]Stp_Frame.{.i=frm%;.m=1;},0,); frm%.kind%=4; frm%.id%=id; frm%.unit_len%=k*W; frm%.block_bytes%=W; frm%.block_id%=b; frm%.data%=payload%; frm%.data_len%=W; fill(payload%,b*W,W,); acc=acc|pump(frm%,now,k*W,); b+=1; }
+ #refer acc;
+}
+prōcēdūra seg(n64 root; n64 id; n64 off; n64 total; n64 from; n64 upto; n64 now; -> n64;)
+{
+ n64 acc=0; n64 b=from; dum b<upto { memoriam_statue([]Stp_Frame.{.i=frm%;.m=1;},0,); frm%.kind%=6; frm%.id%=id; frm%.root_id%=root; frm%.total%=total; frm%.unit_offset%=off; frm%.unit_len%=UB*W; frm%.block_bytes%=W; frm%.block_id%=b; frm%.data%=payload%; frm%.data_len%=W; fill(payload%,off+b*W,W,); acc=acc|pump(frm%,now,total,); b+=1; }
+ #refer acc;
+}
+prōcēdūra charge(n64 id; -> n64;) { @Stp_Rx_Slot s=stp_rx_find(rx,id,); sī s==0 { #refer 0; } #refer s.charge%; }
+prōcēdūra done(n64 id; -> n64;) { @Stp_Rx_Slot s=stp_rx_find(rx,id,); sī s==0 { #refer 0; } #refer s.done%; }
+// A stalled large message: root 0 of three units; unit 1 arrives whole (its bytes
+// stay owned by the root), units 2 and 3 never come. Returns its last activity.
+prōcēdūra stalled_root(n64 now; -> n64;)
+{
+ n64 ulen=UB*W; n64 total=ulen*3;
+ check(seg(0,1,0,total,0,UB,now,)==0,20,);
+ check(charge(0,)!=0 && done(0,)==0 && done(1,)==1 && completions%==0,21,);
+ #refer now;
+}
+// Budget full: room for nothing as large as the new message.
+prōcēdūra fill_budget() { check(stp_receiver_set_limit(rx,rx.used%+1024,)==1,22,); }
+prōcēdūra withheld(n64 fl; -> n1;) { #refer (fl & STP_RX_WITHHOLD)!=0 && (fl & STP_RX_COMPLETE)==0; }
+// 1) The stalled root idle past grace is retired: the new message is accepted, the
+// root's parts and charge are gone; a later segment frame re-opens it as Rust does.
+prōcēdūra case_idle_root()
+{
+ setup(); n64 t=stalled_root(T0,); n64 rootc=charge(0,); n64 before=rx.used%; fill_budget();
+ n64 now=t+2000000001;                                          // grace = max(4*10 ms, 2 s)
+ check(withheld(coded(50,8,0,1,now,),),30,);                    // refused, but made room
+ check(charge(0,)==0 && rx.used%==before-rootc && stp_rx_find(rx,0,).extent_count%==0 && stp_rx_find(rx,0,).has_total%==0,31,);
+ check(done(0,)==0 && stp_rx_find(rx,0,).last_ns%==0,32,);       // reset, identity kept
+ check(coded(50,8,0,8,now,)==STP_RX_COMPLETE && completions%==1 && bad_bytes%==0 && got_len%==8*W,33,);
+ stp_receive_release(rx,); check(rx.used%==0,34,);
+ check(stp_receiver_set_limit(rx,1048576,)==1,36,); n64 ulen=UB*W; check(seg(0,2,ulen,ulen*3,0,1,now,)==0 && charge(0,)!=0 && stp_rx_find(rx,0,).extent_count%==1,35,);
+ print("case1 root charge {} freed; used {} -> {}\n",rootc,before,rx.used%,);
+ teardown();
+}
+// 2) A root idle for no more than grace is kept: the new message stays refused.
+prōcēdūra case_recent_root()
+{
+ setup(); n64 t=stalled_root(T0,); n64 rootc=charge(0,); n64 before=rx.used%; fill_budget();
+ check(withheld(coded(50,8,0,1,t+2000000000,),),40,);            // exactly grace: not idle
+ check(withheld(coded(50,8,1,2,t+1500000000,),),41,);
+ check(charge(0,)==rootc && rx.used%==before && completions%==0,42,);
+ check(withheld(coded(50,8,2,3,t+2000000001,),) && charge(0,)==0,43,);   // now it is
+ check(coded(50,8,0,8,t+2000000001,)==STP_RX_COMPLETE && completions%==1,44,);
+ teardown();
+}
+// 3) Oldest first: an older stalled kind 4 unit goes before the newer root.
+prōcēdūra case_older_unit()
+{
+ setup(); check(coded(40,8,0,4,T0,)==0 && charge(40,)!=0,50,); n64 unitc=charge(40,);
+ n64 t=stalled_root(T0+500000000,); n64 rootc=charge(0,); n64 before=rx.used%; fill_budget();
+ n64 now=t+2000000001;
+ check(withheld(coded(50,8,0,1,now,),),51,);
+ check(done(40,)==1 && charge(40,)==0 && charge(0,)==rootc && rx.used%==before-unitc,52,);
+ check(coded(50,8,0,8,now,)==STP_RX_COMPLETE && completions%==1 && charge(0,)==rootc,53,);
+ check(rx.telemetry.fec_decode_timeouts%==0,54,);               // Rust counts nothing here
+ teardown();
+}
+// 4) Tie: a unit and a root last active at the same time; the unit retires (u <= r).
+prōcēdūra case_tie()
+{
+ setup(); n64 t=stalled_root(T0,); check(coded(40,8,0,4,t,)==0,60,); n64 rootc=charge(0,); fill_budget();
+ n64 now=t+2000000001;
+ check(withheld(coded(50,8,0,1,now,),),61,);
+ check(done(40,)==1 && charge(40,)==0 && charge(0,)==rootc,62,);
+ teardown();
+}
+// Blocks [from, upto) of a segmented unit of ulen bytes.
+prōcēdūra segl(n64 root; n64 id; n64 off; n64 total; n64 ulen; n64 from; n64 upto; n64 now; -> n64;)
+{
+ n64 acc=0; n64 b=from; dum b<upto { memoriam_statue([]Stp_Frame.{.i=frm%;.m=1;},0,); frm%.kind%=6; frm%.id%=id; frm%.root_id%=root; frm%.total%=total; frm%.unit_offset%=off; frm%.unit_len%=ulen; frm%.block_bytes%=W; frm%.block_id%=b; frm%.data%=payload%; frm%.data_len%=W; fill(payload%,off+b*W,W,); acc=acc|pump(frm%,now,total,); b+=1; }
+ #refer acc;
+}
+prōcēdūra maintain(n64 now;) { dum n64 i=0; i<8 { stp_receive_maintenance(rx,now,10000,0,res%,); i+=1; } }
+// 5) Table pressure (Rust stp.rs:627-680 admit_at) retires an idle segmented root:
+// two slots, both held by a stalled message (root 0, open unit 2).
+prōcēdūra case_table_root()
+{
+ setup(); rx.slot_capacity%=2; n64 ulen=UB*W;
+ check(seg(0,2,ulen,ulen*3,0,2,T0,)==0 && charge(0,)!=0 && charge(2,)!=0 && rx.count%==2,70,);
+ check(withheld(coded(50,8,0,1,T0+2000000000,),),71,);              // not idle yet: no slot
+ check(coded(50,8,0,8,T0+2000000001,)==STP_RX_COMPLETE && completions%==1,72,);
+ check(stp_rx_find(rx,0,)==0 && stp_rx_stale(rx,0,),73,);
+ // A later block of the orphaned unit is stale; the unit and its memory go.
+ check(seg(0,2,ulen,ulen*3,2,3,T0+2000000001,)==STP_RX_STALE && charge(2,)==0 && done(2,)==1,74,);
+ stp_receive_release(rx,); check(rx.used%==0 && rx.telemetry.fec_decode_timeouts%==0,75,);
+ print("case5 table pressure retired root 0; new message delivered\n",);
+ teardown();
+}
+// 6) The 120 s backstop (Rust stp.rs:10604-10635) retires a silent segmented unit
+// (counted in fec_decode_timeouts) and resets its silent root.
+prōcēdūra case_backstop()
+{
+ setup(); n64 ulen=UB*W;
+ check(seg(0,2,ulen,ulen*3,0,2,T0,)==0 && charge(0,)!=0 && charge(2,)!=0,80,);
+ maintain(T0+120000000000,);
+ check(charge(0,)!=0 && charge(2,)!=0 && done(2,)==0,81,);
+ maintain(T0+120000000001,);
+ check(charge(0,)==0 && charge(2,)==0 && done(2,)==1 && rx.used%==0 && rx.telemetry.fec_decode_timeouts%==1,82,);
+ print("case6 backstop retired root 0 and unit 2\n",);
+ teardown();
+}
+// 7) Worker limit (Rust stp.rs:10135-10155, 7437-7474): an idle segmented worker
+// unit is preempted for a new large unit, like a plain one.
+prōcēdūra case_worker_seg()
+{
+ setup(); rx.worker_limit%=1; n64 ulen=300*W;
+ check(segl(0,2,0,ulen*2,ulen,0,2,T0,)==0 && charge(2,)!=0 && rx.workers%==1,90,);
+ n64 now=T0+2000000001;
+ check(coded(50,300,0,300,now,)==STP_RX_COMPLETE && completions%==1 && bad_bytes%==0,91,);
+ check(done(2,)==1 && charge(2,)==0 && rx.telemetry.fec_decode_preemptions%==1 && rx.telemetry.fec_worker_limit_events%==1,92,);
+ print("case7 worker limit preempted segmented unit 2\n",);
+ teardown();
+}
+prōcēdūra number(@n8 s; n64 len; -> n64;) { n64 v=0; dum n64 i=0; i<len { v=v*10+(n64)((s+(@n8)i)%-'0'); i+=1; } #refer v; }
+prōcēdūra retire_room_main()
+{
+ n64 which=0; [][]n8 args=cli_args(); sī args.m>0 { which=number(args[0]%.i,args[0]%.m,); }
+ sī which==0 || which==1 { case_idle_root(); } sī which==0 || which==2 { case_recent_root(); }
+ sī which==0 || which==3 { case_older_unit(); } sī which==0 || which==4 { case_tie(); }
+ sī which==0 || which==5 { case_table_root(); } sī which==0 || which==6 { case_backstop(); }
+ sī which==0 || which==7 { case_worker_seg(); }
+ print("PASS retire-room\n",); cli_exit(0,);
+}

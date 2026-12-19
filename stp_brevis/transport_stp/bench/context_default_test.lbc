@@ -1,0 +1,37 @@
+// context_default_test: stp_context_config_default must give every member of
+// Stp_Context_Config its default, whatever the memory held before. Callers pass
+// uninitialized stack (campō_adlocā); a member the default forgot (a since-removed
+// sender setting) made stp_context_required_bytes 0 and stp_context_init fail on
+// Serenum. The default is zero-is-initialization (it fills only members that are
+// still 0), so the caller zeroes the config first: the test fills it with 0xFF,
+// zeroes it, calls the default, and requires a nonzero size and a successful setup.
+//
+// Build and run (from stp_brevis/; every compile passes --ai):
+//   clb ./ ./transport_stp/bench/context_default_test.lbc /tmp/context_default_test --target_linux_nolibc --ai -r
+//   /tmp/context_default_test        prints "ok context_default_test", exit 0
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = context_default_test_main; }
+#invocā "../../fulcra/x25519.lbc"
+#invocā "../context.lbc"
+#invocā "../linux/memory.lbc"
+#invocā "../wire.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../memory.lbc"
+variābilis Stp_Memory memory;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL context_default_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra one()
+{
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]n8.{(@n8)c,quot_octētī(Stp_Context_Config),},255,);
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,); stp_context_config_default(c,0,);
+   check(stp_context_required_bytes(c,1,)!=0,"required bytes 0 after default",);
+   @Stp_Endpoint_Identity id=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; memoriam_statue([]n8.{(@n8)id,quot_octētī(Stp_Endpoint_Identity),},0,);
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(i+1); i+=1; } stp_x25519_public(id.secret[0],id.public_key[0],);
+   @Stp_Context context=campō_adlocā<Stp_Context,>(1,).i; memoriam_statue([]n8.{(@n8)context,quot_octētī(Stp_Context),},0,);
+   check(stp_context_setup(context,(@n8)memory,c,(@n8)id,1,),"stp_context_setup",);
+}
+prōcēdūra context_default_test_main()
+{
+   check(stp_linux_memory_setup(memory,1073741824,268435456,),"memory",);
+   one();
+   cli_print("ok context_default_test\n",); cli_exit(0,);
+}

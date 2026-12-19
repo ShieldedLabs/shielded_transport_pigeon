@@ -1,0 +1,153 @@
+// Pool window at the frame pump (V7-6; reference stp.rs at 60395f2, lines 10287-10360 and
+// 11246-11258): one service pass serves every connection once; at its start the pooled predicate,
+// the dissolve handoff, the window pass (gate budget) and the gate's waiting count are computed,
+// and with the gate the pass starts after the connection that took the last gated datagram.
+using #import _ "../endpoint"
+using #import _ "../connection"
+using #import _ "../cc_rate_cap"
+using #import _ "../pool_window"
+using #import _ "../fec/math"
+
+#local func pool_peer_connection(e *Stp_Endpoint, slot uint64) *Stp_Connection {
+    var p *Stp_Endpoint_Peer = *(((e).peers)[slot])
+    if (((p).active == 0) || ((p).connection == null)) {
+        return null
+    }
+    var c *Stp_Connection = ((p).connection).(*Stp_Connection)
+    if (((c).initialized == 0) || (((c).association).state != 3)) {
+        return null
+    }
+    return c
+}
+
+// Reference pool_conn_id: the address halves, port and key bits.
+#local func pool_peer_key(p *Stp_Endpoint_Peer) uint64 {
+    var hi uint64 = 0
+    var lo uint64 = 0
+    for var i uint64 = 0; i < 8 {
+        hi = (hi << 8) | ((p).key.ip[i]).(uint64)
+        lo = (lo << 8) | ((p).key.ip[i + 8]).(uint64)
+        i += 1
+    }
+    return ((hi ^ lo) ^ ((p).key.port << 16)) ^ (p).key.prefix
+}
+
+// The connection of an active peer once its association is established, else null.
+#local func pool_conn(p *Stp_Endpoint_Peer) *Stp_Connection {
+    if p.active == 0 || p.connection == null { return null }
+    var c *Stp_Connection = (p.connection).(*Stp_Connection)
+    if c.initialized == 0 || c.association.state != 3 { return null }
+    return c
+}
+
+// A new service pass starts at now. Only the pump's ACTIVE lane is walked (as Brevis
+// frame_pool_pass does): a data-active connection always has data or data in flight and is
+// never IDLE, so idle peers cost nothing here.
+#local func pool_pass_start(e *Stp_Endpoint, pool *Stp_Pool, now uint64) void {
+    (pool).pass += 1
+    // The pooled predicate: two or more connections data-active.
+    var active uint64 = 0
+    var p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+    for p != null {
+        var c *Stp_Connection = pool_conn(p)
+        if c != null && stp_connection_pool_data_active(c) { active += 1 }
+        p = (p.pump_next_active).(*Stp_Endpoint_Peer)
+    }
+    (pool).pooled = active >= 2
+    // At the dissolve the survivor's controller starts at the pool's rate E.
+    if ((pool).was_pooled && ((pool).pooled == false)) {
+        var e_pps uint64 = stp_pool_handoff_pps(*((pool).win))
+        if (e_pps != 0) {
+            p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+            for p != null {
+                var c *Stp_Connection = pool_conn(p)
+                if c != null { stp_connection_pool_handoff(c, now, e_pps) }
+                p = (p.pump_next_active).(*Stp_Endpoint_Peer)
+            }
+        }
+    }
+    (pool).was_pooled = (pool).pooled
+    // Views of the connected connections, and the acknowledged bytes since the last pass.
+    var head *Stp_Pool_View = null
+    var tail *Stp_Pool_View = null
+    p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+    for p != null {
+        var c *Stp_Connection = pool_conn(p)
+        if (c != null) {
+            (pool).acked_bytes += stp_connection_pool_acked_take(c)
+            var v *Stp_Pool_View = *((c).pool_view)
+            stp_connection_pool_view(c, v, pool_peer_key(p))
+            (v).next = null
+            if (tail == null) { head = v } else { (tail).next = v }
+            tail = v
+        }
+        p = (p.pump_next_active).(*Stp_Endpoint_Peer)
+    }
+    var res stp_pool_pass_Result = stp_pool_pass(*((pool).win), now, head, (pool).acked_bytes, ((pool).gate).refusals)
+    ((pool).gate).has_budget = res.some
+    ((pool).gate).budget = res.budget
+    // With the gate: how many connections have data waiting as this pass starts.
+    var waiting uint64 = 0
+    if res.some {
+        p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+        for p != null {
+            var c *Stp_Connection = pool_conn(p)
+            if c != null && stp_connection_pool_unsent(c) { waiting += 1 }
+            p = (p.pump_next_active).(*Stp_Endpoint_Peer)
+        }
+    }
+    stp_pool_gate_pass_start(*((pool).gate), waiting)
+}
+
+// The frame pump is about to start serving the peer at slot: when that connection was already
+// served in this pass, a new pass starts, and with the gate it starts after the connection that
+// took the last gated datagram. Returns the slot to serve.
+func stp_pump_pool_slot(e *Stp_Endpoint, slot uint64, now uint64) uint64 {
+    var pool *Stp_Pool = *(((e).rate_share).pool)
+    var c *Stp_Connection = pool_peer_connection(e, slot)
+    if ((c == null) || ((c).pool_pass != (pool).pass)) {
+        return slot
+    }
+    // Rust runs one pass per pump wake; here a visit may repeat within one service call (WORK
+    // FIFO), so a pass needs a new service call or 1 ms. Unpooled (no budget), passes only keep
+    // the estimates current: at most one per 10 ms (Brevis d10630540).
+    var gap uint64 = 0
+    if !(pool).pooled && !((pool).gate).has_budget { gap = 10000000 }
+    var age uint64 = stp_math_sub(now, (pool).pass_ns)
+    if !(((pool).pass_call != (e).rate_share.call && age >= gap) || age >= stp_math_max(gap, 1000000)) {
+        return slot
+    }
+    (pool).pass_ns = now
+    (pool).pass_call = (e).rate_share.call
+    pool_pass_start(e, pool, now)
+    if (((pool).gate).has_budget && (pool).has_gate_last) {
+        var last uint64 = (pool).gate_last_slot
+        var p *Stp_Endpoint_Peer = *(((e).peers)[last])
+        if (((p).generation == (pool).gate_last_generation) && (pool_peer_connection(e, last) != null)) {
+            return (last + 1) % (((e).peers).count).(uint64)
+        }
+    }
+    return slot
+}
+
+// The frame pump starts serving the connection at slot.
+func stp_pump_pool_visit_begin(e *Stp_Endpoint, c *Stp_Connection) void {
+    stp_connection_pool_visit_begin(c, (*(((e).rate_share).pool)).pass)
+}
+
+// The frame pump moves on from the peer at slot; true when its data is held at the gate and
+// must be served again at once.
+func stp_pump_pool_visit_end(e *Stp_Endpoint, slot uint64, generation uint64) bool {
+    var c *Stp_Connection = pool_peer_connection(e, slot)
+    if ((c == null) || ((((e).peers)[slot]).generation != generation)) {
+        return false
+    }
+    var r = stp_connection_pool_visit_end(c)
+    if r.took {
+        var pool *Stp_Pool = *(((e).rate_share).pool)
+        (pool).has_gate_last = true
+        (pool).gate_last_slot = slot
+        (pool).gate_last_generation = generation
+    }
+    return r.held
+}

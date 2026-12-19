@@ -1,0 +1,318 @@
+// pqIK3: the post-quantum STP handshake, cryptography only (Rust STP src/pq3.rs,
+// PROTOCOL.md "Post-quantum handshake", docs/PQ_HANDSHAKE.md sections 1-3).
+//   STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3
+//   pre-message:  <- MixHash(id_R)
+//   -> e(x25519, mlkem_ek, hqc_pk), es, skem_L, skem_H, s(blob_I), ss, payload(offer)
+//   <- e(x25519), ee, se, ekem_L, ekem_H, skem_L, skem_H, payload(choice)
+// Fixed-size message bodies in and out; selectors, hs_id, padding and fragmentation
+// belong to the framing layer. Randomness is a caller-supplied byte stream read in the
+// order Rust documents, so handshakes reproduce the Rust/C vectors:
+//   initiator (192 B): e.x25519 secret 32, e.mlkem d||z 64, e.hqc seed 32,
+//                      skem_L m 32, skem_H m 16 then salt 16
+//   responder (160 B): re secret 32, ekem_L m 32, ekem_H m 16 + salt 16,
+//                      skem_L m 32, skem_H m 16 + salt 16
+// Split() keys come out before the one REKEY per direction the transport applies.
+using #import _ "wire"
+using #import _ "crypto/wipe"
+using #import _ "crypto/blake3"
+using #import _ "crypto/x25519"
+using #import _ "crypto/chacha20_poly1305"
+using #import _ "crypto/keccak"
+using #import _ "crypto/mlkem768"
+using #import _ "crypto/hqc128"
+
+const STP_PQ3_MAGIC1 = 0x50c19a1dbb89
+const STP_PQ3_BLOB_LEN = 3457       // x25519_pk 32 || mlkem_ek 1184 || hqc_pk 2241
+const STP_PQ3_ID_LEN = 32
+const STP_PQ3_SEED_LEN = 128        // x25519 secret 32 || ML-KEM d||z 64 || HQC seed 32
+const STP_PQ3_OFFER_LEN = 513       // STP_PQ_OFFER_BYTES: count 1 + 64 LE u64 slots
+const STP_PQ3_CHOICE_LEN = 8
+const STP_PQ3_MSG1_LEN = 12980
+const STP_PQ3_MSG2_LEN = 11098
+const STP_PQ3_INITIATOR_RANDOM_LEN = 192
+const STP_PQ3_RESPONDER_RANDOM_LEN = 160
+// message 1 offsets
+const STP_PQ3_M1_E_MLKEM = 32
+const STP_PQ3_M1_E_HQC = 1216
+const STP_PQ3_M1_SKEM_L = 3457
+const STP_PQ3_M1_SKEM_H = 4545
+const STP_PQ3_M1_BLOB = 8978
+const STP_PQ3_M1_OFFER = 12451
+// message 2 offsets
+const STP_PQ3_M2_EKEM_L = 32
+const STP_PQ3_M2_EKEM_H = 1120
+const STP_PQ3_M2_SKEM_L = 5553
+const STP_PQ3_M2_SKEM_H = 6641
+const STP_PQ3_M2_CHOICE = 11074
+#local var stp_pq3_magic1_bytes = [6]uint8{0x89, 0xbb, 0x1d, 0x9a, 0xc1, 0x50}
+#local var stp_pq3_protocol_name = "STP_pqIK3_25519+MLKEM768+HQC128_ChaChaPoly_BLAKE3"
+#local var stp_pq3_identity_context = "STP PQ3 identity v1"
+
+// A static identity: secret seed, expanded ML-KEM dk and the public blob with its id.
+type Stp_Pq3_Identity struct {
+    seed [128]uint8
+    mlkem_dk [2400]uint8
+    blob [3457]uint8
+    id [32]uint8
+}
+type Stp_Pq3_Sym struct {
+    h [32]uint8
+    ck [32]uint8
+    k [32]uint8
+    n uint64
+}
+// The finished handshake: Split() keys (before REKEY) and the handshake hash.
+type Stp_Pq3_Established struct {
+    i2r [32]uint8
+    r2i [32]uint8
+    handshake_hash [32]uint8
+}
+// Initiator after writing message 1.
+type Stp_Pq3_Initiator struct {
+    sym Stp_Pq3_Sym
+    local *Stp_Pq3_Identity
+    remote_blob [3457]uint8
+    remote_id [32]uint8
+    e_secret [32]uint8
+    e_mlkem_dk [2400]uint8
+    e_hqc_seed [32]uint8
+    e_hqc_ek [2241]uint8
+}
+// Responder after reading message 1. peer_blob/peer_id/offer are claims until the first
+// AEAD-valid transport packet (PROTOCOL.md 3.1).
+type Stp_Pq3_Responder struct {
+    sym Stp_Pq3_Sym
+    peer_blob [3457]uint8
+    peer_id [32]uint8
+    offer [513]uint8
+    e_x25519 [32]uint8
+    e_mlkem_ek [1184]uint8
+    e_hqc_ek [2241]uint8
+}
+
+// id = BLAKE3.derive_key("STP PQ3 identity v1", magic1[6] || blob)
+func stp_pq3_identity_id(blob [*]uint8, out [*]uint8) void {
+    var m [3463]uint8
+    stp_copy(m.data, stp_pq3_magic1_bytes.data, 6)
+    stp_copy(m.data + 6, blob, STP_PQ3_BLOB_LEN)
+    stp_blake3_derive_key(stp_pq3_identity_context, m.data, 3463, out)
+}
+// Public-key validation of a blob: the ML-KEM ek modulus check (HQC has none).
+func stp_pq3_blob_valid(blob [*]uint8) bool { return stp_mlkem768_check_ek(blob + 32) }
+// The blob must validate and hash to id (KeyFetch, PROTOCOL.md 4).
+func stp_pq3_blob_matches(blob [*]uint8, id [*]uint8) bool {
+    var got [32]uint8
+    stp_pq3_identity_id(blob, got.data)
+    var d uint8 = 0
+    for var i uint64 = 0; i < 32 { d |= got[i] ^ id[i]; i += 1 }
+    return d == 0 && stp_pq3_blob_valid(blob)
+}
+func stp_pq3_identity_from_seed(idn *Stp_Pq3_Identity, seed [*]uint8) void {
+    stp_copy(idn.seed.data, seed, STP_PQ3_SEED_LEN)
+    stp_x25519_public(seed, idn.blob.data)
+    var ek [1184]uint8
+    stp_mlkem768_keygen(seed + 32, ek.data, idn.mlkem_dk.data)
+    stp_copy(idn.blob.data + 32, ek.data, 1184)
+    stp_hqc128_keygen(seed + 96, idn.blob.data + 1216)
+    stp_pq3_identity_id(idn.blob.data, idn.id.data)
+}
+func stp_pq3_identity_wipe(idn *Stp_Pq3_Identity) void { stp_crypto_zero[Stp_Pq3_Identity](idn) }
+
+// ---------------------------------------------------------------- symmetric state
+#local func stp_pq3_hmac(key [*]uint8, data [*]uint8, len uint64, out [*]uint8) void {
+    var buf [128]uint8; var inner [32]uint8
+    defer { stp_crypto_zero[[128]uint8](*buf); stp_crypto_zero[[32]uint8](*inner) }
+    assert(len <= 64)
+    for var i uint64 = 0; i < 64 { buf[i] = 0x36; i += 1 }
+    for var i uint64 = 0; i < 32 { buf[i] ^= key[i]; i += 1 }
+    stp_copy(buf.data + 64, data, len)
+    stp_blake3(buf.data, 64 + len, inner.data)
+    for var i uint64 = 0; i < 64 { buf[i] = 0x5c; i += 1 }
+    for var i uint64 = 0; i < 32 { buf[i] ^= key[i]; i += 1 }
+    stp_copy(buf.data + 64, inner.data, 32)
+    stp_blake3(buf.data, 96, out)
+}
+// HKDF(ck, ikm, 2), Noise 4.3; ikm is 0 or 32 bytes.
+#local func stp_pq3_hkdf(ck [*]uint8, ikm [*]uint8, len uint64, out1 [*]uint8, out2 [*]uint8) void {
+    var temp [32]uint8; var t [33]uint8
+    defer { stp_crypto_zero[[32]uint8](*temp); stp_crypto_zero[[33]uint8](*t) }
+    stp_pq3_hmac(ck, ikm, len, temp.data)
+    t[0] = 1
+    stp_pq3_hmac(temp.data, t.data, 1, out1)
+    stp_copy(t.data, out1, 32); t[32] = 2
+    stp_pq3_hmac(temp.data, t.data, 33, out2)
+}
+#local func stp_pq3_mix_hash(s *Stp_Pq3_Sym, data [*]uint8, len uint64) void {
+    var buf [4480]uint8
+    assert(len + 32 <= 4480)
+    stp_copy(buf.data, s.h.data, 32)
+    stp_copy(buf.data + 32, data, len)
+    stp_blake3(buf.data, 32 + len, s.h.data)
+}
+#local func stp_pq3_mix_key(s *Stp_Pq3_Sym, ikm [*]uint8) void {
+    stp_pq3_hkdf(s.ck.data, ikm, 32, s.ck.data, s.k.data)
+    s.n = 0
+}
+#local func stp_pq3_mix_kem(s *Stp_Pq3_Sym, ct [*]uint8, len uint64, secret [*]uint8) void {
+    stp_pq3_mix_hash(s, ct, len); stp_pq3_mix_key(s, secret)
+}
+#local func stp_pq3_nonce(n uint64, out [*]uint8) void {
+    for var i uint64 = 0; i < 4 { out[i] = 0; i += 1 }
+    for var i uint64 = 0; i < 8 { out[4 + i] = ((n >> (8 * i)) & 255).(uint8); i += 1 }
+}
+// EncryptAndHash into out (len + 16).
+#local func stp_pq3_encrypt_and_hash(s *Stp_Pq3_Sym, pt [*]uint8, len uint64, out [*]uint8) void {
+    var nonce [12]uint8
+    stp_pq3_nonce(s.n, nonce.data)
+    chacha20_poly1305_encrypt(s.k.data, nonce.data, s.h.data, 32, pt, len, out, out + len)
+    s.n += 1
+    stp_pq3_mix_hash(s, out, len + 16)
+}
+// DecryptAndHash of ct (len + 16) into out (len); out is zeroed on failure.
+#local func stp_pq3_decrypt_and_hash(s *Stp_Pq3_Sym, ct [*]uint8, len uint64, out [*]uint8) bool {
+    var nonce [12]uint8
+    stp_pq3_nonce(s.n, nonce.data)
+    if !chacha20_poly1305_decrypt(s.k.data, nonce.data, s.h.data, 32, ct, len, out, ct + len) {
+        stp_crypto_wipe(out, len)
+        return false
+    }
+    s.n += 1
+    stp_pq3_mix_hash(s, ct, len + 16)
+    return true
+}
+#local func stp_pq3_split(s *Stp_Pq3_Sym, e *Stp_Pq3_Established) void {
+    stp_pq3_hkdf(s.ck.data, null, 0, e.i2r.data, e.r2i.data)
+    stp_copy(e.handshake_hash.data, s.h.data, 32)
+}
+// InitializeSymmetric(name) (name longer than HASHLEN: h = BLAKE3(name)), MixHash(prologue
+// = magic1 bytes), pre-message MixHash(id_R).
+#local func stp_pq3_sym_init(s *Stp_Pq3_Sym, responder_id [*]uint8) void {
+    stp_blake3(stp_pq3_protocol_name.data, stp_pq3_protocol_name.count.(uint64), s.h.data)
+    stp_copy(s.ck.data, s.h.data, 32)
+    stp_crypto_zero[[32]uint8](*s.k); s.n = 0
+    stp_pq3_mix_hash(s, stp_pq3_magic1_bytes.data, 6)
+    stp_pq3_mix_hash(s, responder_id, 32)
+}
+// X25519 as Rust's mul_clamped: an all-zero result is not rejected.
+#local func stp_pq3_dh(secret [*]uint8, public [*]uint8, out [*]uint8) void { stp_x25519(secret, public, out) }
+
+// ---------------------------------------------------------------- handshake
+// Writes message 1 (12980 B). remote_blob must have passed stp_pq3_blob_valid.
+func stp_pq3_write_message_1(st *Stp_Pq3_Initiator, local *Stp_Pq3_Identity, remote_blob [*]uint8, offer [*]uint8, rnd [*]uint8, out [*]uint8) void {
+    var secret [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*secret) }
+    st.local = local
+    stp_copy(st.remote_blob.data, remote_blob, STP_PQ3_BLOB_LEN)
+    stp_pq3_identity_id(remote_blob, st.remote_id.data)
+    var ss = *st.sym
+    stp_pq3_sym_init(ss, st.remote_id.data)
+    // e
+    stp_copy(st.e_secret.data, rnd, 32)
+    stp_x25519_public(st.e_secret.data, out)
+    stp_mlkem768_keygen(rnd + 32, out + STP_PQ3_M1_E_MLKEM, st.e_mlkem_dk.data)
+    stp_copy(st.e_hqc_seed.data, rnd + 96, 32)
+    stp_hqc128_keygen(st.e_hqc_seed.data, out + STP_PQ3_M1_E_HQC)
+    stp_copy(st.e_hqc_ek.data, out + STP_PQ3_M1_E_HQC, 2241)
+    stp_pq3_mix_hash(ss, out, 32)
+    stp_pq3_mix_hash(ss, out + STP_PQ3_M1_E_MLKEM, 1184)
+    stp_pq3_mix_hash(ss, out + STP_PQ3_M1_E_HQC, 2241)
+    // es
+    stp_pq3_dh(st.e_secret.data, remote_blob, secret.data); stp_pq3_mix_key(ss, secret.data)
+    // skem_L, skem_H
+    stp_mlkem768_encaps(remote_blob + 32, rnd + 128, out + STP_PQ3_M1_SKEM_L, secret.data)
+    stp_pq3_mix_kem(ss, out + STP_PQ3_M1_SKEM_L, 1088, secret.data)
+    stp_hqc128_encaps(remote_blob + 1216, rnd + 160, rnd + 176, out + STP_PQ3_M1_SKEM_H, secret.data)
+    stp_pq3_mix_kem(ss, out + STP_PQ3_M1_SKEM_H, 4433, secret.data)
+    // s
+    stp_pq3_encrypt_and_hash(ss, local.blob.data, STP_PQ3_BLOB_LEN, out + STP_PQ3_M1_BLOB)
+    // ss
+    stp_pq3_dh(local.seed.data, remote_blob, secret.data); stp_pq3_mix_key(ss, secret.data)
+    // payload
+    stp_pq3_encrypt_and_hash(ss, offer, STP_PQ3_OFFER_LEN, out + STP_PQ3_M1_OFFER)
+}
+// Reads message 2 (11098 B) on a copy of the state: on failure st is unchanged so another
+// candidate can be tried. On success fills est and choice (8 B).
+func stp_pq3_read_message_2(st *Stp_Pq3_Initiator, msg [*]uint8, est *Stp_Pq3_Established, choice [*]uint8) bool {
+    var sym Stp_Pq3_Sym; var secret [32]uint8
+    defer { stp_crypto_zero[Stp_Pq3_Sym](*sym); stp_crypto_zero[[32]uint8](*secret) }
+    sym = st.sym
+    var ss = *sym
+    var local = st.local
+    // e, ee, se
+    stp_pq3_mix_hash(ss, msg, 32)
+    stp_pq3_dh(st.e_secret.data, msg, secret.data); stp_pq3_mix_key(ss, secret.data)
+    stp_pq3_dh(local.seed.data, msg, secret.data); stp_pq3_mix_key(ss, secret.data)
+    // ekem_L, ekem_H
+    stp_mlkem768_decaps(st.e_mlkem_dk.data, msg + STP_PQ3_M2_EKEM_L, secret.data)
+    stp_pq3_mix_kem(ss, msg + STP_PQ3_M2_EKEM_L, 1088, secret.data)
+    stp_hqc128_decaps(st.e_hqc_seed.data, st.e_hqc_ek.data, msg + STP_PQ3_M2_EKEM_H, secret.data)
+    stp_pq3_mix_kem(ss, msg + STP_PQ3_M2_EKEM_H, 4433, secret.data)
+    // skem_L, skem_H
+    stp_mlkem768_decaps(local.mlkem_dk.data, msg + STP_PQ3_M2_SKEM_L, secret.data)
+    stp_pq3_mix_kem(ss, msg + STP_PQ3_M2_SKEM_L, 1088, secret.data)
+    stp_hqc128_decaps(local.seed.data + 96, local.blob.data + 1216, msg + STP_PQ3_M2_SKEM_H, secret.data)
+    stp_pq3_mix_kem(ss, msg + STP_PQ3_M2_SKEM_H, 4433, secret.data)
+    // payload
+    if !stp_pq3_decrypt_and_hash(ss, msg + STP_PQ3_M2_CHOICE, STP_PQ3_CHOICE_LEN, choice) { return false }
+    stp_pq3_split(ss, est)
+    return true
+}
+// The ephemeral secrets of a finished or abandoned initiator.
+func stp_pq3_initiator_wipe(st *Stp_Pq3_Initiator) void { stp_crypto_zero[Stp_Pq3_Initiator](st) }
+// Reads message 1 (12980 B) with the local identity. False leaves nothing usable.
+func stp_pq3_read_message_1(st *Stp_Pq3_Responder, local *Stp_Pq3_Identity, msg [*]uint8) bool {
+    var secret [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*secret) }
+    var ss = *st.sym
+    stp_pq3_sym_init(ss, local.id.data)
+    // e
+    if !stp_mlkem768_check_ek(msg + STP_PQ3_M1_E_MLKEM) { stp_pq3_responder_wipe(st); return false }
+    stp_copy(st.e_x25519.data, msg, 32)
+    stp_copy(st.e_mlkem_ek.data, msg + STP_PQ3_M1_E_MLKEM, 1184)
+    stp_copy(st.e_hqc_ek.data, msg + STP_PQ3_M1_E_HQC, 2241)
+    stp_pq3_mix_hash(ss, msg, 32)
+    stp_pq3_mix_hash(ss, msg + STP_PQ3_M1_E_MLKEM, 1184)
+    stp_pq3_mix_hash(ss, msg + STP_PQ3_M1_E_HQC, 2241)
+    // es
+    stp_pq3_dh(local.seed.data, msg, secret.data); stp_pq3_mix_key(ss, secret.data)
+    // skem_L, skem_H
+    stp_mlkem768_decaps(local.mlkem_dk.data, msg + STP_PQ3_M1_SKEM_L, secret.data)
+    stp_pq3_mix_kem(ss, msg + STP_PQ3_M1_SKEM_L, 1088, secret.data)
+    stp_hqc128_decaps(local.seed.data + 96, local.blob.data + 1216, msg + STP_PQ3_M1_SKEM_H, secret.data)
+    stp_pq3_mix_kem(ss, msg + STP_PQ3_M1_SKEM_H, 4433, secret.data)
+    // s
+    if !stp_pq3_decrypt_and_hash(ss, msg + STP_PQ3_M1_BLOB, STP_PQ3_BLOB_LEN, st.peer_blob.data) { stp_pq3_responder_wipe(st); return false }
+    if !stp_pq3_blob_valid(st.peer_blob.data) { stp_pq3_responder_wipe(st); return false }
+    stp_pq3_identity_id(st.peer_blob.data, st.peer_id.data)
+    // ss
+    stp_pq3_dh(local.seed.data, st.peer_blob.data, secret.data); stp_pq3_mix_key(ss, secret.data)
+    // payload
+    if !stp_pq3_decrypt_and_hash(ss, msg + STP_PQ3_M1_OFFER, STP_PQ3_OFFER_LEN, st.offer.data) { stp_pq3_responder_wipe(st); return false }
+    return true
+}
+// Writes message 2 (11098 B) and finishes the handshake; the symmetric state is wiped
+// (the peer's public blob, id and offer stay readable).
+func stp_pq3_write_message_2(st *Stp_Pq3_Responder, choice [*]uint8, rnd [*]uint8, out [*]uint8, est *Stp_Pq3_Established) void {
+    var secret [32]uint8
+    defer { stp_crypto_zero[[32]uint8](*secret); stp_crypto_zero[Stp_Pq3_Sym](*st.sym) }
+    var ss = *st.sym
+    // e, ee, se
+    stp_x25519_public(rnd, out)
+    stp_pq3_mix_hash(ss, out, 32)
+    stp_pq3_dh(rnd, st.e_x25519.data, secret.data); stp_pq3_mix_key(ss, secret.data)
+    stp_pq3_dh(rnd, st.peer_blob.data, secret.data); stp_pq3_mix_key(ss, secret.data)
+    // ekem_L, ekem_H
+    stp_mlkem768_encaps(st.e_mlkem_ek.data, rnd + 32, out + STP_PQ3_M2_EKEM_L, secret.data)
+    stp_pq3_mix_kem(ss, out + STP_PQ3_M2_EKEM_L, 1088, secret.data)
+    stp_hqc128_encaps(st.e_hqc_ek.data, rnd + 64, rnd + 80, out + STP_PQ3_M2_EKEM_H, secret.data)
+    stp_pq3_mix_kem(ss, out + STP_PQ3_M2_EKEM_H, 4433, secret.data)
+    // skem_L, skem_H
+    stp_mlkem768_encaps(st.peer_blob.data + 32, rnd + 96, out + STP_PQ3_M2_SKEM_L, secret.data)
+    stp_pq3_mix_kem(ss, out + STP_PQ3_M2_SKEM_L, 1088, secret.data)
+    stp_hqc128_encaps(st.peer_blob.data + 1216, rnd + 128, rnd + 144, out + STP_PQ3_M2_SKEM_H, secret.data)
+    stp_pq3_mix_kem(ss, out + STP_PQ3_M2_SKEM_H, 4433, secret.data)
+    // payload
+    stp_pq3_encrypt_and_hash(ss, choice, STP_PQ3_CHOICE_LEN, out + STP_PQ3_M2_CHOICE)
+    stp_pq3_split(ss, est)
+}
+func stp_pq3_responder_wipe(st *Stp_Pq3_Responder) void { stp_crypto_zero[Stp_Pq3_Responder](st) }

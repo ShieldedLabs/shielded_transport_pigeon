@@ -1,0 +1,83 @@
+// Application-owned shared NET port adapter. Unlike the historical owned-port
+// loop this never opens/closes a port: the frame dispatcher owns the shared RX
+// consumer, routes all UDP destinations, and only borrows a record during ingest.
+// The application provides acquire/release (direct V2 TX or an identical-layout
+// intermediate ring). No callback/syscall/lock per packet; one pair per epoch.
+#invocā "../memory.lbc"
+#invocā "../pump/frame.lbc"
+#invocā "../pump/handshake.lbc"
+#invocā "../pump/dispatch.lbc"
+#invocā "../pump/raw_ring.lbc"
+#invocā "../rx_path.lbc"
+#invocā "../../fulcra/serenum_port_v2.lbc"
+#invocā "../wire.lbc"
+#invocā "../../fulcra/stp_udp_packet.lbc"
+#vulgā Stp_Udp_Packet;
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#invocā "../../fulcra/serenum_udp.lbc"
+#invocā "../../fulcra/serenum_syscalls.lbc"
+#vulgā Stp_Serenum_Udp;
+#fīnis
+#vulgā Stp_Frame_IO; #vulgā Stp_Udp_Route; #vulgā Stp_Udp_Dispatch_Stats; #vulgā Stp_Raw_Ring; #vulgā Stp_Serenum_Port;
+#vulgā plexus Stp_Serenum_Frame { @n8 memory; @n8 state; }
+plexus Serenum_Frame_State { Stp_Frame_Pump pump; Stp_Rx_Path rx; }
+prōcēdūra ingest(@n8 path; @Stp_Udp_Packet packet; -> n1;) { #refer stp_rx_path_ingest((@Stp_Rx_Path)path,packet,); }
+#vulgā prōcēdūra stp_serenum_frame_init(@Stp_Serenum_Frame frame; @n8 memory; @n8 endpoint; @Stp_Frame_IO io; n64 rx_packets; n64 exceptions; @Stp_Udp_Route route; -> n1;)
+{
+   @Stp_Memory m=(@Stp_Memory)memory; @Serenum_Frame_State state=(@Serenum_Frame_State)stp_memory_alloc(m,quot_octētī(Serenum_Frame_State),); sī state==0 { #refer 0; }
+   memoriam_statue([]Serenum_Frame_State.{.i=state;.m=1;},0,);
+   sī stp_rx_path_init(state.rx,endpoint,memory,rx_packets,exceptions,io.local_port%,)==0 { stp_memory_free(m,(@n8)state,); #refer 0; }
+   sī stp_frame_pump_init(state.pump,endpoint,(@n8)state.rx,io,)==0 { stp_rx_path_destroy(state.rx,); stp_memory_free(m,(@n8)state,); #refer 0; }
+   frame.memory%=memory; frame.state%=(@n8)state; route.port%=io.local_port%; route.context%=(@n8)state.rx; route.ingest%=ingest; #refer 1;
+}
+#vulgā prōcēdūra stp_serenum_frame_epoch(@Stp_Serenum_Frame frame; n64 until; n64 max_work; -> n64;)
+{ sī frame.state%==0 { #refer 0; } @Serenum_Frame_State state=(@Serenum_Frame_State)frame.state%; #refer stp_frame_pump_epoch(state.pump,until,max_work,); }
+// Owner-only advisory RAW-clock deadline from the portable Pump: "now" while
+// any owner input, RX work or an incomplete sweep is pending. The owner adds its
+// own TX-ring backlog and application work before waiting on the NET V2 port.
+#vulgā prōcēdūra stp_serenum_frame_wakeup(@Stp_Serenum_Frame frame; -> n64;)
+{ sī frame.state%==0 { #refer 0; } #refer stp_frame_pump_next_wakeup(((@Serenum_Frame_State)frame.state%).pump,); }
+// Owner-only RAW-clock CPU/timer deadline for a platform readiness wait. A full
+// TX ring alone retains the Pump's finite retry timer rather than forcing now;
+// the owner must compose NET readiness and application work, then recheck on wake.
+#vulgā prōcēdūra stp_serenum_frame_poll_wakeup(@Stp_Serenum_Frame frame; -> n64;)
+{ sī frame.state%==0 { #refer 0; } #refer stp_frame_pump_poll_wakeup(((@Serenum_Frame_State)frame.state%).pump,); }
+// Owner-only Pump error snapshot; zero also denotes a closed frame.
+#vulgā prōcēdūra stp_serenum_frame_error(@Stp_Serenum_Frame frame; -> s64;)
+{ sī frame.state%==0 { #refer 0; } #refer ((@Serenum_Frame_State)frame.state%).pump.error%; }
+// Read-only owner diagnostics: RX path counters and handshake progress.
+#vulgā prōcēdūra stp_serenum_frame_rx(@Stp_Serenum_Frame frame; -> @n8;)
+{ sī frame.state%==0 { #refer 0; } #refer (@n8)((@Serenum_Frame_State)frame.state%).rx; }
+#vulgā prōcēdūra stp_serenum_frame_handshake(@Stp_Serenum_Frame frame; @n64 mode; @n64 phase; @n64 quanta; -> n1;)
+{ sī frame.state%==0 { #refer 0; } stp_frame_handshake_diagnostic(((@Serenum_Frame_State)frame.state%).pump.handshake%,mode,phase,quanta,); #refer 1; }
+#vulgā prōcēdūra stp_serenum_frame_close(@Stp_Serenum_Frame frame; -> n1;)
+{
+   // 0 with state still set = RETRY (admission guard held, everything retained).
+   sī frame.state%==0 { #refer 0; } @Serenum_Frame_State state=(@Serenum_Frame_State)frame.state%;
+   sī stp_frame_pump_close(state.pump,)==0 || stp_rx_path_destroy(state.rx,)==0 || stp_memory_free((@Stp_Memory)frame.memory%,frame.state%,)==0 { #refer 0; } frame.state%=0; #refer 1;
+}
+// Bind geometry only; the dispatcher must check port generation before/after a
+// drain, and stop using both views when the shared NET port address expires.
+#vulgā prōcēdūra stp_serenum_frame_rx_ring(@Stp_Serenum_Port port; @Stp_Raw_Ring ring; -> n1;)
+{
+   sī stp_serenum_port_live(port,)==0 { #refer 0; }
+   #refer stp_raw_ring_init(ring,port.window%+(@n8)0x100000,0x100000,stp_serenum_word(port,0x180,),stp_serenum_word(port,0x1c0,),);
+}
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+// A socket on the process window (Stp_Serenum_Share): RX is the socket's own
+// ring, holding only records for its port; call stp_serenum_udp_service before
+// draining it. TX is the window's ring, shared by every socket of the process:
+// touch it only between stp_serenum_udp_tx_begin and stp_serenum_udp_tx_end.
+#vulgā prōcēdūra stp_serenum_frame_udp_rx_ring(@Stp_Serenum_Udp u; @Stp_Raw_Ring ring; -> n1;)
+{
+   sī stp_serenum_port_live(u.port,)==0 || stp_serenum_udp_rx_data(u,)==0 { #refer 0; }
+   #refer stp_raw_ring_init(ring,stp_serenum_udp_rx_data(u,),STP_SERENUM_BIND_RX_BYTES,stp_serenum_udp_rx_write(u,),stp_serenum_udp_rx_read(u,),);
+}
+// NET port enqueue timestamps are raw hardware ticks, never host nanoseconds.
+#vulgā prōcēdūra stp_serenum_frame_stamp(n64 ticks; -> n64;)
+{
+   n64 hz=stp_serenum_timer_rate(); sī hz==0 || hz>1000000000 { #refer 0; }
+   #refer (ticks/hz)*1000000000 + (ticks ? hz)*1000000000/hz;
+}
+#vulgā prōcēdūra stp_serenum_frame_entropy(@n8 data; n64 len; -> n1;) { #refer stp_serenum_random([]n8.{data,len,},); }
+#fīnis

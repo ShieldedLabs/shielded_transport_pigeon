@@ -1,0 +1,234 @@
+// Fan-out peer for the pool window (V7-6): one endpoint sends to several receivers at once,
+// so its pump is pooled. Loopback [::1], Noise, Cursus application id; interoperates with the
+// reference's fan peer (examples/fan_peer.rs in a scratch copy, see the port's commit).
+//   stp_fan_peer sink SECONDS COUNT     prints "STP_ADDRESS port HEXPUB", then "RECV len ok ms"
+//                                       per message (ms since the sink started); exits 0 after
+//                                       COUNT messages and a 1 s linger, 1 on timeout
+//   stp_fan_peer fan PORT[,PORT...] SECONDS SIZE [kHEX...]
+//                                       connects to every port (key: the sinks' fixed key, or
+//                                       the port's kHEX, one per port in order), settles 2 s, sends one SIZE message to each at
+//                                       once, waits until all are returned; prints per-peer
+//                                       "RETURNED port ms reason", and "FAN ms sent lost" totals
+// Message i bytes: (j*131 + (j>>9) + len) % 251 (stp_peer's fill).
+// Build: 8.exe stp_eight/tests/stp_fan_peer.8 -out build/tests/stp_fan_peer
+#import ctx "../stp/context"
+#import ep "../stp/endpoint"
+#import conn "../stp/connection"
+#import mem "../stp/memory"
+#import lmem "../stp/linux/memory"
+#import fr "../stp/linux/frame"
+#import lx "../stp/platform/linux"
+#import udp "../stp/platform/udp"
+#import pk "../stp/platform/udp_packet"
+#import wire "../stp/wire"
+#import msg "../stp/message"
+#import x "../stp/crypto/x25519"
+#import fmt "format"
+#import os "os"
+
+type Node struct {
+    memory mem.Stp_Memory
+    context ctx.Stp_Context
+    loop fr.Stp_Linux_Frame
+    endpoint *ep.Stp_Endpoint
+    identity ep.Stp_Endpoint_Identity // this node's key: listened on, connected from
+    port uint64
+    connected uint64
+    received uint64
+    returned uint64
+    bad uint64
+    peers uint64
+    peer_port [16]uint64 // port of each association seen Connected
+    peer_hash [16][64]uint8 // its handshake hash, which names it in a send
+}
+
+#local func hash_for(n *Node, port uint64) [*]uint8 {
+    for i := 0.(uint64); i < n.peers {
+        if n.peer_port[i] == port { return n.peer_hash[i].data }
+        i += 1
+    }
+    return null
+}
+
+#local var node Node
+#local var start_ns uint64 = 0
+#local var ret_port [16]uint64
+#local var ret_ms [16]uint64
+#local var ret_reason [16]uint64
+
+#local func number(s string) uint64 {
+    var v uint64 = 0
+    for i := 0; i < s.count { v = v * 10 + (s[i] - '0').(uint64); i += 1 }
+    return v
+}
+#local func hex(c uint8) uint64 {
+    if c >= 'a' { return (c - 'a' + 10).(uint64) }
+    if c >= 'A' { return (c - 'A' + 10).(uint64) }
+    return (c - '0').(uint64)
+}
+#local func secret(key uint8, out [*]uint8) void {
+    for i := 0.(uint64); i < 32 { out[i] = (key * 37 + i.(uint8) * 11 + 5).(uint8); i += 1 }
+}
+#local func pattern(j uint64, len uint64) uint8 { return ((j * 131 + (j >> 9) + len) % 251).(uint8) }
+
+#local func start(n *Node, key uint8, peers uint64) void {
+    assert(lmem.stp_linux_memory_init(*n.memory, 1 << 31, 1 << 30))
+    var c ctx.Stp_Context_Config
+    ctx.stp_context_config_default(*c)
+    c.applications.count = 1; c.applications.ids[0] = 0xd6647f915c394a7c
+    c.maximum = 16777344
+    c.peers = peers; c.queues = 1; c.sources = 8; c.units = 32; c.tags = 2048; c.ring_capacity = 32; c.message_slots = 32
+    n.identity.magic = wire.STP_MAGIC1_NOISE
+    secret(key, n.identity.secret.data)
+    x.stp_x25519_public(n.identity.secret.data, n.identity.public_key.data)
+    assert(ctx.stp_context_init(*n.context, (*n.memory).([*]uint8), *c))
+    n.endpoint = n.context.endpoint.(*ep.Stp_Endpoint)
+    var ip [16]uint8
+    ip[15] = 1
+    var fd = udp.stp_udp_open(ip.data, 0)
+    assert(fd >= 0)
+    var local pk.Stp_Udp_Packet
+    assert(udp.stp_udp_local(fd, *local) == 0)
+    n.port = local.port
+    assert(fr.stp_linux_frame_init(*n.loop, (*n.memory).([*]uint8), n.context.endpoint, fd, 16, 8))
+    assert(ep.stp_endpoint_try_listen(n.endpoint, *n.identity))
+}
+
+#local func step(n *Node) void {
+    var until = lx.stp_linux_now() + 20000000
+    fr.stp_linux_frame_ingest(*n.loop, 64, until)
+    fr.stp_linux_frame_epoch(*n.loop, until, 256)
+    var event ep.Stp_Endpoint_Event
+    var m msg.Stp_Message
+    for msg.stp_message_receive(n.endpoint, *event, *m) {
+        if event.kind == 1 {
+            n.connected += 1
+            var slot = n.peers
+            for i := 0.(uint64); i < n.peers {
+                if n.peer_port[i] == event.peer.port { slot = i; break }
+                i += 1
+            }
+            if slot == n.peers && n.peers < 16 { n.peers += 1 }
+            if slot < 16 {
+                n.peer_port[slot] = event.peer.port
+                wire.stp_copy(n.peer_hash[slot].data, event.handshake_hash.data, 64)
+            }
+        }
+        if event.kind == 2 {
+            n.received += 1
+            var ok = true
+            for j := 0.(uint64); j < m.len {
+                if m.data[j] != pattern(j, m.len) { ok = false; break }
+                j += 1
+            }
+            if !ok { n.bad += 1 }
+            fmt.Println("RECV {} {} ms {}", m.len, ok, (lx.stp_linux_now() - start_ns) / 1000000)
+            assert(msg.stp_message_free(*m))
+        }
+        if event.kind == 5 {
+            if n.returned < 16 {
+                ret_port[n.returned] = event.peer.port
+                ret_ms[n.returned] = (lx.stp_linux_now() - start_ns) / 1000000
+                ret_reason[n.returned] = event.reason
+            }
+            n.returned += 1
+            assert(msg.stp_message_free(*m))
+        }
+        if event.kind == 3 { fmt.Println("DISCONNECTED") }
+    }
+    fr.stp_linux_frame_wait(*n.loop, lx.stp_linux_now() + 1000000)
+}
+
+func main(args []string) void {
+    start_ns = lx.stp_linux_now()
+    if args.count >= 4 && args[1] == "sink" {
+        start(*node, 2, 16)
+        var public [32]uint8
+        var s [32]uint8
+        secret(2, s.data)
+        x.stp_x25519_public(s.data, public.data)
+        var digits string = "0123456789abcdef"
+        var text [64]uint8
+        for i := 0.(uint64); i < 32 { text[2 * i] = digits[public[i] >> 4]; text[2 * i + 1] = digits[public[i] & 15]; i += 1 }
+        fmt.Println("STP_ADDRESS {} {}", node.port, text[0:64].(string))
+        var deadline = lx.stp_linux_now() + number(args[2]) * 1000000000
+        var count = number(args[3])
+        for node.received < count {
+            if lx.stp_linux_now() > deadline { fmt.Println("TIMEOUT received {}", node.received); os.Exit(1) }
+            step(*node)
+        }
+        var linger = lx.stp_linux_now() + 1000000000
+        for lx.stp_linux_now() < linger { step(*node) }
+        fmt.Println("DONE received {} bad {}", node.received, node.bad)
+        if node.bad != 0 { os.Exit(1) }
+        os.Exit(0)
+    }
+    if args.count >= 5 && args[1] == "fan" {
+        var ports [16]uint64
+        var n uint64 = 0
+        var v uint64 = 0
+        var list string = args[2]
+        for i := 0; i <= list.count {
+            if i == list.count || list[i] == ',' { ports[n] = v; n += 1; v = 0 } else { v = v * 10 + (list[i] - '0').(uint64) }
+            i += 1
+        }
+        var size = number(args[4])
+        start(*node, 1, n + 1)
+        var keys [16]ep.Stp_Endpoint_Key
+        for p := 0.(uint64); p < n {
+            var address ep.Stp_Endpoint_Address
+            address.ip[15] = 1; address.port = ports[p]; address.magic = wire.STP_MAGIC1_NOISE
+            var ka = 5 + p.(sint64)
+            if args.count > ka && args[ka].count == 65 && args[ka][0] == 'k' {
+                var h string = args[ka][1:]
+                for i := 0.(uint64); i < 32 { address.public_key.data[i] = (hex(h[2 * i]) * 16 + hex(h[2 * i + 1])).(uint8); i += 1 }
+            } else {
+                var s [32]uint8
+                secret(2, s.data)
+                x.stp_x25519_public(s.data, address.public_key.data)
+            }
+            assert(ep.stp_endpoint_try_connect(node.endpoint, *node.identity, *address))
+            ep.stp_endpoint_key(*keys[p], *address)
+            p += 1
+        }
+        var deadline = lx.stp_linux_now() + number(args[3]) * 1000000000
+        for node.connected < n {
+            if lx.stp_linux_now() > deadline { fmt.Println("TIMEOUT connect {}", node.connected); os.Exit(1) }
+            step(*node)
+        }
+        fmt.Println("CONNECTED {}", n)
+        var settle = lx.stp_linux_now() + 2000000000
+        for lx.stp_linux_now() < settle { step(*node) }
+        start_ns = lx.stp_linux_now()
+        for p := 0.(uint64); p < n {
+            var message msg.Stp_Message
+            assert(msg.stp_message_alloc(*node.memory, size, *message))
+            for j := 0.(uint64); j < size { message.data[j] = pattern(j, size); j += 1 }
+            assert(msg.stp_message_send(node.endpoint, *message, *keys[p], hash_for(*node, keys[p].port), 0, 0, 77))
+            p += 1
+        }
+        for node.returned < n {
+            if lx.stp_linux_now() > deadline { fmt.Println("TIMEOUT returned {}", node.returned); os.Exit(3) }
+            step(*node)
+        }
+        var total = (lx.stp_linux_now() - start_ns) / 1000000
+        for r := 0.(uint64); r < n { fmt.Println("RETURNED {} ms {} reason {}", ret_port[r], ret_ms[r], ret_reason[r]); r += 1 }
+        var sent uint64 = 0
+        var lost uint64 = 0
+        var e = node.endpoint
+        for s := 0.(uint64); s < e.peers.count.(uint64) {
+            if e.peers[s].active != 0 && e.peers[s].connection != null {
+                var c = e.peers[s].connection.(*conn.Stp_Connection)
+                sent += c.cc.packets_sent
+                lost += c.cc.packets_lost
+            }
+            s += 1
+        }
+        fmt.Println("FAN ms {} sent {} lost {}", total, sent, lost)
+        var linger = lx.stp_linux_now() + 500000000
+        for lx.stp_linux_now() < linger { step(*node) }
+        os.Exit(0)
+    }
+    fmt.Println("usage: stp_fan_peer sink SECONDS COUNT | fan PORT[,PORT...] SECONDS SIZE [kHEX]")
+    os.Exit(2)
+}

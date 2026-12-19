@@ -1,0 +1,259 @@
+// Platform wakes for the fixed-record application boundary. Linux layouts and
+// syscall behavior are retained; D1 watches shared generation words in syscall65.
+#sī (^TARGET_CPU_AMD64) #invocā "stp_atomic.lbc" #fīnis
+// Pure checked ns -> absolute rdtime conversion. D1's calibrated timer rate is
+// nonzero and <=1GHz; unsupported rates fail explicitly, never change clock units.
+#vulgā prōcēdūra stp_wait_deadline_at(n64 now; n64 timeout_ns; n64 hz; -> n64;)
+{
+   adfirmā(hz!=0 && hz<=1000000000,);
+   n64 seconds=timeout_ns/1000000000;
+   n64 fraction=((timeout_ns-seconds*1000000000)*hz+999999999)/1000000000;
+   n64 limit=0xffff_ffff_ffff_ffff-now;
+   sī seconds>limit/hz { #refer 0xffff_ffff_ffff_ffff; }
+   n64 whole=seconds*hz;
+   sī fraction>limit-whole { #refer 0xffff_ffff_ffff_ffff; }
+   #refer now+whole+fraction;
+}
+#sī (TARGET_CPU_AMD64)
+#invocā "stp_linux_native.lbc"
+#vulgā plexus Stp_Ready { n32 generation; n32 waiters; }
+#vulgā prōcēdūra stp_ready_init(@Stp_Ready r;)
+{ r.generation% = 1; r.waiters% = 0; }
+#vulgā prōcēdūra stp_ready_notify(@Stp_Ready r;)
+{
+   stp_atomic_add32(r.generation, 1,);
+   sī stp_atomic_load32(r.waiters,) != 0 {
+      stp_linux_call(202, (n64)r.generation, 129, 2147483647, 0, 0, 0,);
+   }
+}
+// Begin/recheck/wait is exposed separately to let external event loops compose
+// readiness without a lost wake. Wait handles EINTR/EAGAIN/spurious wakes.
+#vulgā prōcēdūra stp_ready_observe(@Stp_Ready r; -> n32;)
+{ #refer stp_atomic_load32(r.generation,); }
+#vulgā prōcēdūra stp_ready_wait(@Stp_Ready r; n32 observed; -> n32;)
+{
+   stp_atomic_add32(r.waiters, 1,);
+   n32 current = stp_ready_observe(r,);
+   dum current == observed {
+      stp_linux_call(202, (n64)r.generation, 128, observed, 0, 0, 0,);
+      current = stp_ready_observe(r,);
+   }
+   stp_atomic_add32(r.waiters, 0xffff_ffff,); #refer current;
+}
+#vulgā plexus Stp_Network_Wake { s64 fd; n64 pending; }
+#vulgā prōcēdūra stp_network_wake_init(@Stp_Network_Wake w; -> n1;)
+{
+   w.pending% = 0; w.fd% = stp_linux_call(290, 0, 0x80800, 0, 0, 0, 0,);
+   #refer w.fd% >= 0;
+}
+#vulgā prōcēdūra stp_network_wake_notify(@Stp_Network_Wake w;)
+{
+   sī stp_atomic_swap(w.pending, 1,) != 0 { #refer; }
+   @n64 one = campō_adlocā<n64,>(1,).i; one% = 1;
+   s64 result = -4;
+   dum result == -4 { result = stp_linux_call(1, (n64)w.fd%, (n64)one, 8, 0, 0, 0,); }
+}
+#vulgā prōcēdūra stp_network_wake_wait(@Stp_Network_Wake w; s64 socket; n64 timeout_ns; -> s64;)
+{
+   // Linux pollfd packed {i32 fd,i16 events,i16 revents}; ppoll timespec.
+   []n64 fds = campō_adlocā<n64,>(2,);
+   fds[0]% = ((n64)socket & 0xffff_ffff) | ((n64)1 << 32);
+   fds[1]% = ((n64)w.fd% & 0xffff_ffff) | ((n64)1 << 32);
+   []n64 ts = campō_adlocā<n64,>(2,);
+   ts[0]% = timeout_ns / 1000000000; ts[1]% = timeout_ns - ts[0]% * 1000000000;
+   s64 result = stp_linux_call(271, (n64)fds.i, 2, (n64)ts.i, 0, 0, 0,);
+   sī (fds[1]% >> 48) & 1 {
+      @n64 count = campō_adlocā<n64,>(1,).i;
+      stp_linux_call(0, (n64)w.fd%, (n64)count, 8, 0, 0, 0,);
+   }
+   // Matches upstream: owner rechecks commands after return, before another wait.
+   stp_atomic_swap(w.pending, 0,); #refer result;
+}
+#vulgā prōcēdūra stp_network_wake_close(@Stp_Network_Wake w;)
+{ sī w.fd% >= 0 { stp_linux_close(w.fd%,); w.fd% = -1; } }
+#nisī
+#invocā "serenum_syscalls.lbc"
+// BEGIN local network sleep set
+// The network thread's sleep set. Kept local to this particle.
+//
+// THE CONTRACT. One owner thread serves every network queue. A pass that made
+// progress goes straight into the next pass. A pass that made none sleeps in the
+// kernel (syscall 34, sleep_until_any) until ONE of:
+//   - a watched word moves away from the value it held when the pass STARTED
+//     (so an event that lands mid-pass wakes the sleep at once - no lost wake);
+//   - a lock the pass found busy reads free (SLEEP_EQ against 0);
+//   - the earliest service deadline (timers, legacy polls, waiter deadlines).
+// Every watched predicate is false when written, so a blocked queue (output
+// behind a full window, an unavailable lock) can never turn the sleep into a
+// spin: the snapshot is the blocked state, and only a NEW event differs from it.
+//
+// Kernel operand rules (kernel_serenum_kernel/bootloader/sleep_wait.lbc): width
+// 1/2/4/8 and aligned, words in handles/image/globals; GT/GE need immediate b;
+// the array is copied at entry, so the scratch only has to live for the call.
+
+plexus Sleep_Predicate { n8 op; n8 width; n8 flags; [5]n8 pad; n64 a; n64 b; n64 reserved; }
+prius SLEEP_EQ = 0;
+prius SLEEP_NE = 1;
+prius SLEEP_IMMEDIATE = 1;
+
+// The new kernel takes 128; a kernel that predates it refuses more than 16.
+prius NET_SLEEP_CAP = 128;
+prius NET_SLEEP_OLD_CAP = 16;
+
+plexus Net_Sleep {
+   @Sleep_Predicate preds;  // NET_SLEEP_CAP entries, caller's storage
+   n64 cap;      // entries the running kernel accepts
+   n64 count;    // predicates written
+   n64 dropped;  // predicates that did not fit (each one bounds the deadline)
+   n64 floor;    // rdtime at the pass start: dues at or before it were serviced
+   n64 now;      // rdtime when the deadlines were gathered
+   n64 due;      // earliest absolute rdtime deadline, 0 none
+   n64 ready;    // work is due now: do not sleep at all
+}
+
+prōcēdūra ns_begin(@Net_Sleep s; @Sleep_Predicate preds; n64 cap; n64 floor;)
+{
+   s.preds% = preds;
+   s.cap% = cap;
+   sī s.cap% > NET_SLEEP_CAP { s.cap% = NET_SLEEP_CAP; }
+   s.count% = 0; s.dropped% = 0;
+   s.floor% = floor; s.now% = floor; s.due% = 0; s.ready% = 0;
+}
+
+prōcēdūra ns_put(@Net_Sleep s; n64 op; n64 width; n64 flags; n64 a; n64 b;)
+{
+   sī s.count% >= s.cap% { s.dropped% += 1; #refer; }
+   n64 at = (n64)s.preds% + s.count% * quot_octētī(Sleep_Predicate);
+   @Sleep_Predicate q = (@Sleep_Predicate)at;
+   dum n64 i = 0; i < 8 { ((@n8)(at + i))% = 0; i += 1; }
+   q.op% = (n8)op; q.width% = (n8)width; q.flags% = (n8)flags;
+   q.a% = a; q.b% = b; q.reserved% = 0;
+   s.count% += 1;
+}
+
+// The word at `addr` (width 1/2/4/8 bytes) as it reads NOW; zero-extended.
+prōcēdūra ns_read(n64 addr; n64 width; -> n64;)
+{
+   sī width == 1 { #refer (n64)((@n8)addr)%; }
+   sī width == 2 { #refer (n64)((@n16)addr)%; }
+   sī width == 4 { #refer (n64)((@n32)addr)%; }
+   #refer ((@n64)addr)%;
+}
+
+// Wake when the word leaves the value it holds now (the pass-start snapshot).
+prōcēdūra ns_watch(@Net_Sleep s; n64 addr; n64 width;)
+{
+   ns_put(s, SLEEP_NE, width, SLEEP_IMMEDIATE, addr, ns_read(addr, width,),);
+}
+
+// Wake when the word leaves `seen`, a value the caller already holds. Already
+// different means the event is in: the sleep is cancelled rather than spun.
+prōcēdūra ns_watch_from(@Net_Sleep s; n64 addr; n64 width; n64 seen;)
+{
+   sī ns_read(addr, width,) != seen { s.ready% = 1; #refer; }
+   ns_put(s, SLEEP_NE, width, SLEEP_IMMEDIATE, addr, seen,);
+}
+
+// Wake when a busy lock word reads 0. A lock already free is not watched: the
+// pass that missed it simply runs again.
+prōcēdūra ns_lock_free(@Net_Sleep s; n64 addr;)
+{
+   sī ((@n64)addr)% == 0 { s.ready% = 1; #refer; }
+   ns_put(s, SLEEP_EQ, 8, SLEEP_IMMEDIATE, addr, 0,);
+}
+
+// Called once the pass is over, before deadlines are gathered.
+prōcēdūra ns_at(@Net_Sleep s; n64 now;) { s.now% = now; }
+
+/*  An absolute rdtime deadline. 0 is "none". One at or before the pass start
+    was already in force when every step ran, so it was serviced (and re-armed
+    into the future) or it is a stale field of a disarmed timer: either way it
+    is not a reason to wake, and treating it as one is a spin. One between the
+    pass start and now came due DURING the pass: it is kept, and being in the
+    past it ends the sleep at once - exactly one more pass.
+*/
+prōcēdūra ns_due(@Net_Sleep s; n64 at;)
+{
+   sī at == 0 || at <= s.floor% { #refer; }
+   sī s.due% == 0 || at < s.due% { s.due% = at; }
+}
+
+// A deadline relative to now (ticks); 0 means due now.
+prōcēdūra ns_due_in(@Net_Sleep s; n64 ticks;)
+{
+   sī ticks == 0 { s.ready% = 1; #refer; }
+   n64 at = s.now% + ticks;
+   sī s.due% == 0 || at < s.due% { s.due% = at; }
+}
+
+/*  The deadline the sleep actually uses. `bound` is the longest the thread may
+    sleep when it is NOT watching everything it should (predicates dropped for
+    want of room, or an old kernel that took only the first 16): a bounded poll,
+    said out loud, rather than a missed event. `ceiling` caps every sleep so a
+    timer field this set does not know about can never be missed for ever.
+*/
+prōcēdūra ns_deadline(@Net_Sleep s; n64 bound; n64 ceiling; -> n64;)
+{
+   n64 d = s.due%;
+   sī ceiling && (d == 0 || d > s.now% + ceiling) { d = s.now% + ceiling; }
+   sī s.dropped% && bound && (d == 0 || d > s.now% + bound) { d = s.now% + bound; }
+   #refer d;
+}
+
+// Shrink a set built for a big kernel to an old kernel's cap: the first `cap`
+// entries are kept (callers add the most urgent first) and the rest are dropped.
+prōcēdūra ns_shrink(@Net_Sleep s; n64 cap;)
+{
+   s.cap% = cap;
+   sī s.count% > cap { s.dropped% += s.count% - cap; s.count% = cap; }
+}
+// END local network sleep set
+#vulgā plexus Stp_Ready { n32 generation; n32 waiters; }
+#vulgā prōcēdūra stp_ready_init(@Stp_Ready r;)
+{ r.generation%=1; r.waiters%=0; }
+#vulgā prōcēdūra stp_ready_notify(@Stp_Ready r;)
+{ stp_atomic_add32(r.generation,1,); }
+#vulgā prōcēdūra stp_ready_observe(@Stp_Ready r; -> n32;)
+{ #refer stp_atomic_load32(r.generation,); }
+// The kernel copies the predicate at entry and rechecks the shared word between
+// slices. Generation publication itself is the notification, not a polling loop.
+// The watched object must reside in kernel-watchable image/globals/owned pages.
+prōcēdūra stp_wait_word(n64 address; n64 width; n64 observed; n64 deadline; -> n64;)
+{
+   @Sleep_Predicate q=campō_adlocā<Sleep_Predicate,>(1,).i;
+   q.op%=1; q.width%=(n8)width; q.flags%=1;
+   dum n64 i=0; i<5 { q.pad[i]%=0; i+=1; }
+   q.a%=address; q.b%=observed; q.reserved%=0;
+   n64 result=syscall_sleep_until_any((n64)q,1,deadline,);
+   // Unsupported ABI or invalid watched storage is an error, never a no-op wait.
+   adfirmā(result!=0xffff_ffff_ffff_ffff,); #refer result;
+}
+#vulgā prōcēdūra stp_ready_wait(@Stp_Ready r; n32 observed; -> n32;)
+{
+   stp_atomic_add32(r.waiters,1,); n32 current=stp_ready_observe(r,);
+   dum current==observed { stp_wait_word((n64)r.generation,4,observed,0,); current=stp_ready_observe(r,); }
+   stp_atomic_add32(r.waiters,0xffff_ffff,); #refer current;
+}
+// Same public layout as Linux. On D1 fd is a generation, NOT a socket handle.
+#vulgā plexus Stp_Network_Wake { s64 fd; n64 pending; }
+#vulgā prōcēdūra stp_network_wake_init(@Stp_Network_Wake w; -> n1;)
+{ w.fd%=1; w.pending%=0; #refer 1; }
+#vulgā prōcēdūra stp_network_wake_notify(@Stp_Network_Wake w;)
+{ sī stp_atomic_swap(w.pending,1,)==0 { stp_atomic_add((@n64)w.fd,1,); } }
+#vulgā prōcēdūra stp_network_wake_wait(@Stp_Network_Wake w; s64 socket; n64 timeout_ns; -> s64;)
+{
+   // There is no Serenum Endpoint socket adapter in this phase. Never pretend to
+   // poll a Linux fd. The later adapter must compose its NETAPI predicates.
+   sī socket!=-1 { #refer -1; }
+   n64 seen=stp_atomic_load((@n64)w.fd,); s64 result=1;
+   sī stp_atomic_load(w.pending,)==0 && timeout_ns!=0 {
+      // Owner MUST recheck input/stop after return and before another wait.
+      n64 hz=syscall_get_timer_tick_rate();
+      n64 until=stp_wait_deadline_at(rdtime(),timeout_ns,hz,);
+      result=(s64)stp_wait_word((n64)w.fd,8,seen,until,);
+   }
+   stp_atomic_swap(w.pending,0,); #refer result;
+}
+#vulgā prōcēdūra stp_network_wake_close(@Stp_Network_Wake w;)
+{ stp_atomic_store((@n64)w.fd,0xffff_ffff_ffff_ffff,); }
+#fīnis

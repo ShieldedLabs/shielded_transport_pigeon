@@ -1,0 +1,127 @@
+using #import _ "wipe"
+// Pure Eight BLAKE3 (hash and derive_key modes), 32-byte output. No allocation or foreign code.
+// Specification algorithm; STP reference: b0f3df1447ed1a965df77e3733b20ffccb09364b,
+// cōdex/fulcra/blake3.lbc SHA256 089b9630c5c6395597a900070590b03e6acb21df71c432e78b1c0188c45268d5.
+// uint32 arithmetic wraps. All byte loads/stores are explicitly little-endian.
+#local var stp_b3_iv = [8]uint32{
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+}
+#local var stp_b3_permutation = [16]uint8{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8}
+#local const stp_b3_chunk_start = 1
+#local const stp_b3_chunk_end = 2
+#local const stp_b3_parent_flag = 4
+#local const stp_b3_root = 8
+#local const stp_b3_derive_context = 32
+#local const stp_b3_derive_material = 64
+// Keep the final block uncompressed until ROOT is known (a CV is not a digest).
+#local type Stp_B3_Output struct {
+    cv [8]uint32
+    block [16]uint32
+    counter uint64
+    len uint32
+    flags uint32
+}
+#local func stp_b3_rotr(x uint32, n uint32) uint32 { return (x >> n) | (x << (32 - n)) }
+#local func stp_b3_g(v [*]uint32, a uint64, b uint64, c uint64, d uint64, x uint32, y uint32) void {
+    v[a] = v[a] + v[b] + x; v[d] = stp_b3_rotr(v[d] ^ v[a], 16)
+    v[c] += v[d]; v[b] = stp_b3_rotr(v[b] ^ v[c], 12)
+    v[a] = v[a] + v[b] + y; v[d] = stp_b3_rotr(v[d] ^ v[a], 8)
+    v[c] += v[d]; v[b] = stp_b3_rotr(v[b] ^ v[c], 7)
+}
+// Only the first eight compression words are needed for CVs and a 32-byte root.
+#local func stp_b3_compress(o *Stp_B3_Output, flags uint32, counter uint64, out [*]uint32) void {
+    var v [16]uint32; var m [16]uint32; var next [16]uint32
+    defer { stp_crypto_zero[[16]uint32](*v); stp_crypto_zero[[16]uint32](*m); stp_crypto_zero[[16]uint32](*next) }
+    for var i uint64 = 0; i < 8 { v[i] = o.cv[i]; i += 1 }
+    for var i uint64 = 0; i < 4 { v[8+i] = stp_b3_iv[i]; i += 1 }
+    v[12] = (counter & 0xffffffff).(uint32); v[13] = (counter >> 32).(uint32)
+    v[14] = o.len; v[15] = flags
+    for var i uint64 = 0; i < 16 { m[i] = o.block[i]; i += 1 }
+    for var round uint64 = 0; round < 7 {
+        stp_b3_g(v.data, 0,4,8,12, m[0],m[1]); stp_b3_g(v.data, 1,5,9,13, m[2],m[3])
+        stp_b3_g(v.data, 2,6,10,14, m[4],m[5]); stp_b3_g(v.data, 3,7,11,15, m[6],m[7])
+        stp_b3_g(v.data, 0,5,10,15, m[8],m[9]); stp_b3_g(v.data, 1,6,11,12, m[10],m[11])
+        stp_b3_g(v.data, 2,7,8,13, m[12],m[13]); stp_b3_g(v.data, 3,4,9,14, m[14],m[15])
+        if round < 6 {
+            for var i uint64 = 0; i < 16 { next[i] = m[stp_b3_permutation[i]]; i += 1 }
+            for var i uint64 = 0; i < 16 { m[i] = next[i]; i += 1 }
+        }
+        round += 1
+    }
+    for var i uint64 = 0; i < 8 { out[i] = v[i] ^ v[i+8]; i += 1 }
+}
+#local func stp_b3_chunk(data [*]uint8, len uint64, counter uint64, o *Stp_B3_Output, key [*]uint32, mflags uint32) void {
+    assert(len <= 1024)
+    for var i uint64 = 0; i < 8 { o.cv[i] = key[i]; i += 1 }
+    o.counter = counter
+    var at uint64 = 0
+    for {
+        var take uint64 = len - at; if take > 64 { take = 64 }
+        for var i uint64 = 0; i < 16 { o.block[i] = 0; i += 1 }
+        for var i uint64 = 0; i < take {
+            o.block[i / 4] = o.block[i / 4] | (data[at+i].(uint32) << ((i % 4) * 8)); i += 1
+        }
+        o.len = take.(uint32); o.flags = mflags
+        if at == 0 { o.flags = o.flags | stp_b3_chunk_start }
+        at += take
+        if at == len { o.flags = o.flags | stp_b3_chunk_end; return }
+        stp_b3_compress(o, o.flags, counter, o.cv.data)
+    }
+}
+// left and right can alias o.cv: both are read before cv is reset to the IV.
+#local func stp_b3_parent(left [*]uint32, right [*]uint32, o *Stp_B3_Output, key [*]uint32, mflags uint32) void {
+    for var i uint64 = 0; i < 8 { o.block[i] = left[i]; o.block[i+8] = right[i]; i += 1 }
+    for var i uint64 = 0; i < 8 { o.cv[i] = key[i]; i += 1 }
+    o.counter = 0; o.len = 64; o.flags = stp_b3_parent_flag | mflags
+}
+// data points to len readable bytes (may be null iff len=0); out has 32 writable
+// bytes. Output may overlap input: no writes occur until all input is consumed.
+// A uint64 byte length needs at most 54 pending CVs. No recursion/unbounded stack.
+func stp_blake3(data [*]uint8, len uint64, out [*]uint8) void { stp_b3_mode(stp_b3_iv.data, 0, data, len, out) }
+// BLAKE3 derive_key(context, material): the context string (hashed with the IV and
+// DERIVE_KEY_CONTEXT) keys the hash of the material (DERIVE_KEY_MATERIAL).
+func stp_blake3_derive_key(context string, material [*]uint8, len uint64, out [*]uint8) void {
+    var ck [32]uint8; var kw [8]uint32
+    defer { stp_crypto_zero[[32]uint8](*ck); stp_crypto_zero[[8]uint32](*kw) }
+    stp_b3_mode(stp_b3_iv.data, stp_b3_derive_context, context.data, context.count.(uint64), ck.data)
+    for var i uint64 = 0; i < 8 {
+        kw[i] = ck[4*i].(uint32) | (ck[4*i+1].(uint32) << 8) | (ck[4*i+2].(uint32) << 16) | (ck[4*i+3].(uint32) << 24); i += 1
+    }
+    stp_b3_mode(kw.data, stp_b3_derive_material, material, len, out)
+}
+#local func stp_b3_mode(key [*]uint32, mflags uint32, data [*]uint8, len uint64, out [*]uint8) void {
+    var stack [432]uint32 // 54 * 8 words = 1728 bytes
+    var o Stp_B3_Output; var cv [8]uint32
+    defer { stp_crypto_zero[[432]uint32](*stack); stp_crypto_zero[Stp_B3_Output](*o); stp_crypto_zero[[8]uint32](*cv) }
+    var depth uint64 = 0; var chunks uint64 = 0; var at uint64 = 0
+    // Keep the last chunk for finalization, including an exact 1024-byte chunk.
+    for len - at > 1024 {
+        stp_b3_chunk(data + at, 1024, chunks, *o, key, mflags)
+        stp_b3_compress(*o, o.flags, o.counter, cv.data)
+        chunks += 1
+        var total uint64 = chunks
+        for (total & 1) == 0 {
+            assert(depth > 0); depth -= 1
+            stp_b3_parent(stack.data + depth * 8, cv.data, *o, key, mflags)
+            stp_b3_compress(*o, o.flags, 0, cv.data)
+            total = total >> 1
+        }
+        assert(depth < 54)
+        for var i uint64 = 0; i < 8 { stack[depth*8+i] = cv[i]; i += 1 }
+        depth += 1; at += 1024
+    }
+    // Avoid even pointer arithmetic on nil for the empty-input case.
+    var tail = data; if at > 0 { tail = data + at }
+    stp_b3_chunk(tail, len - at, chunks, *o, key, mflags)
+    for depth > 0 {
+        stp_b3_compress(*o, o.flags, o.counter, cv.data)
+        depth -= 1
+        stp_b3_parent(stack.data + depth * 8, cv.data, *o, key, mflags)
+    }
+    // Root output block counter is zero, not the chunk counter.
+    stp_b3_compress(*o, o.flags | stp_b3_root, 0, cv.data)
+    for var i uint64 = 0; i < 32 {
+        out[i] = ((cv[i / 4] >> ((i % 4) * 8)) & 255).(uint8); i += 1
+    }
+}

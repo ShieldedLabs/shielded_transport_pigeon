@@ -1,0 +1,54 @@
+// Caller-driven owner shell; all protocol/framing/crypto remains in core callback.
+#invocā "port.lbc"
+#invocā "deadline.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#vulgā Stp_Port;
+#vulgā Stp_Ring;
+#vulgā Stp_Ready;
+#vulgā Stp_Network_Wake;
+#vulgā Stp_Deadline;
+#vulgā prius STP_PUMP_NO_WAKEUP = 0xffff_ffff_ffff_ffff;
+#vulgā plexus Stp_Pump {
+   @Stp_Port port; s64 socket; @n8 context;
+   @prōc(@n8; @Stp_Deadline; -> n64;) run;
+   @prōc(@n8;) release;
+   n64 wakeup_ns; n1 closed;
+}
+// run(context,deadline) returns next absolute CLOCK_MONOTONIC_RAW wakeup or
+// NO_WAKEUP. It must observe stop, service at most 32 admissions per pass,
+// retain send FIFO head on backpressure and apply Deadline's owed-work contract.
+// release(context) destroys pending/core tokens; it must not destroy Port or fd.
+#vulgā prōcēdūra stp_pump_init(@Stp_Pump p; @Stp_Port port; s64 socket; @n8 context; @prōc(@n8; @Stp_Deadline; -> n64;) run; @prōc(@n8;) release;)
+{
+   p.port% = port; p.socket% = socket; p.context% = context;
+   p.run% = run; p.release% = release; p.wakeup_ns% = STP_PUMP_NO_WAKEUP; p.closed% = 0;
+}
+#vulgā prōcēdūra stp_pump_run_until(@Stp_Pump p; n64 deadline_ns;)
+{
+   sī p.closed% { #refer; }
+   n64 now = stp_linux_now();
+   sī now >= deadline_ns { #refer; }
+   @Stp_Deadline d = campō_adlocā<Stp_Deadline,>(1,).i;
+   stp_deadline_begin(d, deadline_ns, now,);
+   p.wakeup_ns% = p.run%(p.context%, d,);
+}
+#vulgā prōcēdūra stp_pump_run_for(@Stp_Pump p; n64 duration_ns;)
+{
+   n64 now = stp_linux_now(); n64 deadline = now + duration_ns;
+   sī deadline < now { deadline = STP_PUMP_NO_WAKEUP; }
+   stp_pump_run_until(p, deadline,);
+}
+#vulgā prōcēdūra stp_pump_next_wakeup(@Stp_Pump p; -> n64;) { #refer p.wakeup_ns%; }
+// Explicit nonblocking destructor. 1: closed (idempotent), 0: an admission is
+// still publishing, retry after it returns. Stop is published before the check.
+// Only after both owners end may caller destroy events/shared Port/wake storage.
+#vulgā prōcēdūra stp_pump_close(@Stp_Pump p; -> n1;)
+{
+   sī p.closed% { #refer 1; }
+   stp_port_close(p.port%,);
+   sī stp_port_admissions_quiescent(p.port%,) == 0 { #refer 0; }
+   p.closed% = 1;
+   sī p.release% != 0 { p.release%(p.context%,); }
+   sī p.socket% >= 0 { stp_linux_close(p.socket%,); p.socket% = -1; }
+   stp_port_exit(p.port%,); p.wakeup_ns% = STP_PUMP_NO_WAKEUP; #refer 1;
+}
