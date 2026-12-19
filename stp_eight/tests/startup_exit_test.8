@@ -1,0 +1,127 @@
+// Startup's delay exit and its anchor need backlogged delivery evidence (PROTOCOL.md
+// "Startup"; the pq34 stall: an idle echo server saw its few RTT samples inflated by the
+// other direction's queue, ended startup at 1.25 x the delivery of its idle windows,
+// 4 pps, and then echoed 34 MB at that rate). Mirrors the stp_rust unit tests
+// delay_response::startup_exit_tests (congestion.rs, aa296ae).
+//   sh stp_eight/tests/build.sh startup_exit_test; stp_eight/build/startup_exit_test
+using #import _ "../stp/wire"
+using #import _ "../stp/fec/recovery"
+using #import _ "../stp/cc_delay"
+using #import _ "../stp/connection_cc"
+#import fmt "format"
+#import os "os"
+
+const MS uint64 = 1000000
+const T0 uint64 = 5000000000
+const PQ_HANDSHAKE_TU uint64 = 448
+
+#local var cc Stp_Connection_CC
+var failures uint64 = 0
+func check(ok bool, what string) void {
+    if !ok { failures += 1; fmt.Println("FAIL {}", what) }
+}
+
+// A PQ connection in startup with M = 20 ms.
+#local func connected() *Stp_Connection_CC {
+    stp_connection_cc_init(*cc, T0)
+    cc.current_tu = PQ_HANDSHAKE_TU // connection.8 protocol_ready for pqIK3
+    var s = *cc
+    stp_connection_cc_startup_sample(s, 20 * MS, T0)
+    stp_delay_sample(*s.delay, 20 * MS, T0, 1)
+    s.rtt_mean = 200
+    return s
+}
+
+// One closed delivery window ending at now: packets acknowledged, marked limited or not
+// as the ACK handler (connection.8) marks it.
+#local func window(s *Stp_Connection_CC, now uint64, packets uint64, limited bool) void {
+    s.risk_window_limited = limited.(uint64)
+    var rtt uint64 = s.rtt_mean * 100000
+    var allowance uint64 = stp_connection_cc_evidence_allowance(s)
+    var closed = stp_connection_cc_evidence_ack(*s.fresh, now, packets, rtt, rtt, 1, allowance)
+    stp_connection_cc_evidence_ack(*s.shadow, now, packets, rtt, rtt, 1, allowance)
+    check(closed, "the window closes")
+    var was bool = s.risk_window_limited != 0
+    s.risk_window_limited = 0
+    s.delivery_backlogged = (!was).(uint64)
+}
+
+// Send passes every 5 ms over ms with the smoothed RTT at rtt_100us.
+#local func passes(s *Stp_Connection_CC, from uint64, ms uint64, rtt_100us uint64) uint64 {
+    s.rtt_mean = rtt_100us
+    var t uint64 = from
+    for t < from + ms * MS {
+        stp_connection_cc_allowed_flight(s, t, 1000000000)
+        t += 5 * MS
+    }
+    return t
+}
+
+#local func active(s *Stp_Connection_CC) bool { return s.startup_done == 0 }
+
+func idle_sender_keeps_startup_through_inflated_rtt() void {
+    var s = connected()
+    // The echo server during the client's upload: app-limited, one packet acknowledged per 100 ms.
+    s.app_limited = 1
+    var t uint64 = T0
+    for var i uint64 = 0; i < 5 {
+        t += 100 * MS
+        window(s, t, 1, true)
+        i += 1
+    }
+    check(stp_math_max(s.fresh.ceiling_upps, s.shadow.ceiling_upps) < 100 * 1000000, "a: idle evidence is tiny")
+    // Its few samples stand at 65 ms, above B = 55 ms, for 400 ms with nothing in flight.
+    s.packets_in_flight = 0
+    passes(s, t, 400, 650)
+    check(active(s), "a: an idle sender's RTT is not its own queue")
+}
+
+func backlogged_exit_waits_for_backlogged_evidence() void {
+    var s = connected()
+    s.app_limited = 1
+    var t uint64 = T0 + 100 * MS
+    window(s, t, 1, true)
+    // The echo starts; the RTT is still inflated and the next window is not closed yet.
+    s.app_limited = 0
+    s.packets_in_flight = 50
+    t = passes(s, t, 300, 650)
+    check(active(s), "b: no backlogged evidence: no exit")
+    // A backlogged window delivers 2000 packets in 100 ms.
+    window(s, t, 2000, false)
+    passes(s, t, 10, 650)
+    check(!active(s), "b: sustained over B with backlogged evidence ends startup")
+    var anchor uint64 = s.event_rate_upps / 1000000
+    check(anchor >= 1000, "b: anchored on the backlogged delivery, not idle evidence")
+}
+
+func delay_exit_anchors_on_backlogged_delivery() void {
+    var s = connected()
+    s.app_limited = 0
+    s.packets_in_flight = 50
+    var t uint64 = T0 + 100 * MS
+    window(s, t, 300, false)
+    var delivered uint64 = stp_connection_cc_delivered_upps(s)
+    var startup uint64 = stp_connection_cc_startup_rate(s, s.startup_progress_ns)
+    passes(s, t, 150, 650)
+    check(!active(s), "c: exits")
+    var expect uint64 = stp_cc_local_rate_limit(stp_math_min(delivered * STP_DELAY_STARTUP_EXIT_ANCHOR_PCT / 100, startup), s.max_pps, s.have_max_pps)
+    check(s.event_rate_upps == stp_math_max(expect, 1), "c: anchor min(1.25 x delivered, startup rate)")
+}
+
+func exit_without_backlogged_evidence_keeps_the_startup_rate() void {
+    var s = connected()
+    s.app_limited = 1
+    window(s, T0 + 100 * MS, 1, true)
+    var startup uint64 = stp_connection_cc_startup_rate(s, s.startup_progress_ns)
+    stp_connection_cc_end_startup_at_delivery(s, T0 + 100 * MS)
+    check(s.event_rate_upps == stp_math_max(stp_cc_local_rate_limit(startup, s.max_pps, s.have_max_pps), 1), "d: the startup rate")
+}
+
+func main(args []string) void {
+    idle_sender_keeps_startup_through_inflated_rtt()
+    backlogged_exit_waits_for_backlogged_evidence()
+    delay_exit_anchors_on_backlogged_delivery()
+    exit_without_backlogged_evidence_keeps_the_startup_rate()
+    if failures != 0 { fmt.Println("startup_exit_test: {} failures", failures); os.Exit(1) }
+    fmt.Println("startup_exit_test: ok")
+}

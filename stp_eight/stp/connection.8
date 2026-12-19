@@ -1301,6 +1301,8 @@ func stp_connection_input_plain(c *Stp_Connection, plain [*]uint8, len uint64, n
             // Risk anchor ratchet and app evidence (PROTOCOL.md "Design loss and risk").
             var limited bool = (((c).cc).risk_window_limited != 0)
             ((c).cc).risk_window_limited = (0).(uint64)
+            ((c).cc).delivery_backlogged = (!limited).(uint64)
+            stp_connection_cc_note_risk_limited(*((c).cc), active)
             stp_target_risk_delivery(*(((c).primary).risk), *(((c).primary).cfg), now, (result).delivery_rate, (result).delivery_span_ns, limited)
         }
         // Rust startup_sample (stp.rs:5498) resets the byte pacer at the ACK's

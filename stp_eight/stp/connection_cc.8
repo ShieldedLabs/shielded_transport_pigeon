@@ -188,6 +188,11 @@ type Stp_Connection_CC struct {
     scratch_policy StpCongestionPolicy
     fresh Stp_CC_Evidence
     shadow Stp_CC_Evidence
+    // The last closed fresh window was backlogged: not application-limited, data-active
+    // and outside an outage throughout (Rust DeliveryGrowth.backlogged). Only such evidence
+    // measures the path; a startup exit anchors on nothing else. Cleared when the delivery
+    // evidence starts over.
+    delivery_backlogged uint64
     delivery_last_rate uint64
     receipt_not_before_ns uint64
     delivery_epoch_ns uint64
@@ -362,6 +367,7 @@ func stp_connection_cc_init_ready(s *Stp_Connection_CC, now uint64, precleared b
     (s).ecn_pending = (0).(uint64)
     (s).ecn_seq = (0).(uint64)
     (s).ecn_sent_ns = (0).(uint64)
+    (s).delivery_backlogged = (0).(uint64)
     stp_connection_cc_evidence_init(*((s).fresh), now, (100000000).(uint64))
     stp_connection_cc_evidence_init(*((s).shadow), now, (100000000).(uint64))
     (s).delivery_last_rate = (100000000).(uint64)
@@ -541,7 +547,7 @@ func stp_connection_cc_startup_rate(s *Stp_Connection_CC, progress uint64) uint6
     return stp_cc_local_rate_limit((bytes / stp_cc_network_charge((s).current_tu)), (s).max_pps, (s).have_max_pps)
 }
 
-#local func stp_connection_cc_startup_sample(s *Stp_Connection_CC, rtt uint64, now uint64) void {
+func stp_connection_cc_startup_sample(s *Stp_Connection_CC, rtt uint64, now uint64) void {
     if ((((s).startup_done != 0) || ((s).startup_rtt_ns != 0)) || ((s).in_outage != 0)) {
         return
     }
@@ -559,6 +565,7 @@ func stp_connection_cc_startup_rate(s *Stp_Connection_CC, progress uint64) uint6
     (s).event_time_ns = now
     stp_connection_cc_reset_local_guard(s, now)
     (s).app_limit_offset = (0).(uint64)
+    (s).delivery_backlogged = (0).(uint64)
     stp_connection_cc_evidence_init(*((s).fresh), now, rate)
     stp_connection_cc_evidence_init(*((s).shadow), now, rate)
     (s).delivery_last_rate = rate
@@ -781,7 +788,9 @@ func stp_connection_cc_note_risk_limited(s *Stp_Connection_CC, data_active bool)
     } else if ((ce == 0) && (mode != 82)) {
         discovered = ((discovered + stp_math_u64((((s).event_rate_upps).(float64) * (c).rate_rp))) / (2).(uint64))
     }
-    if ((s).startup_done == 0) {
+    // Only against backlogged evidence: an idle or app-limited window measured the application,
+    // not the path (PROTOCOL.md "Startup"; Rust apply_loss/ecn_congestion).
+    if (((s).startup_done == 0) && ((s).delivery_backlogged != 0)) {
         discovered = stp_math_min(discovered, stp_math_max(((s).fresh).ceiling_upps, ((s).shadow).ceiling_upps))
     }
     var undo uint64 = (0).(uint64)
@@ -1017,14 +1026,14 @@ func stp_connection_cc_timeout(s *Stp_Connection_CC, now uint64) uint64 {
     return stp_math_max(stp_math_max(minimum, stp_math_add((s).srtt_ns, stp_math_max(((4).(uint64) * (s).rttvar_ns), (1000000).(uint64)))), stp_math_min(stp_math_mul(stp_math_sub(now, (s).last_ack_ns), (2).(uint64)), (1000000000).(uint64)))
 }
 
-#local func stp_connection_cc_evidence_allowance(s *Stp_Connection_CC) uint64 {
+func stp_connection_cc_evidence_allowance(s *Stp_Connection_CC) uint64 {
     if ((s).startup_done == 0) {
         return (4).(uint64)
     }
     return (2).(uint64)
 }
 
-#local func stp_connection_cc_evidence_ack(e *Stp_CC_Evidence, now uint64, packets uint64, latency uint64, rtt uint64, floor uint64, allowance uint64) bool {
+func stp_connection_cc_evidence_ack(e *Stp_CC_Evidence, now uint64, packets uint64, latency uint64, rtt uint64, floor uint64, allowance uint64) bool {
     if (packets == 0) {
         return false
     }
@@ -1404,6 +1413,7 @@ func stp_connection_cc_ack(s *Stp_Connection_CC, a *Stp_Bitmap_Ack, now uint64, 
         stp_connection_cc_reset_local_guard(s, now)
         (s).app_limit_offset = (0).(uint64)
         (s).loss_count = (0).(uint64)
+        (s).delivery_backlogged = (0).(uint64)
         stp_connection_cc_evidence_init(*((s).fresh), now, capped)
         stp_connection_cc_evidence_init(*((s).shadow), now, capped)
         (s).delivery_last_rate = capped
@@ -1932,6 +1942,7 @@ func stp_connection_cc_resume_outage(s *Stp_Connection_CC, now uint64) uint64 {
     (s).event_rate_upps = anchor
     (s).event_time_ns = now
     stp_connection_cc_reset_local_guard(s, now)
+    (s).delivery_backlogged = (0).(uint64)
     stp_connection_cc_evidence_init(*((s).fresh), now, anchor)
     stp_connection_cc_evidence_init(*((s).shadow), now, anchor)
     (s).delivery_last_rate = anchor
@@ -1979,7 +1990,7 @@ func stp_connection_cc_parked_send_deadline(s *Stp_Connection_CC, now uint64) ui
 
 // ---- STP 5.0.0 delay response at connection level (congestion.rs delay_response) ----
 // What the path delivered: the delivery ceiling over its startup/steady allowance.
-#local func stp_connection_cc_delivered_upps(s *Stp_Connection_CC) uint64 {
+func stp_connection_cc_delivered_upps(s *Stp_Connection_CC) uint64 {
     return (stp_math_max(((s).fresh).ceiling_upps, ((s).shadow).ceiling_upps) / stp_math_max(stp_connection_cc_evidence_allowance(s), (1).(uint64)))
 }
 
@@ -2011,6 +2022,7 @@ func stp_connection_cc_upward_due(s *Stp_Connection_CC, now uint64) stp_connecti
 
 // The delivery evidence starts over at rate (DeliveryGrowth::new).
 #local func stp_connection_cc_delivery_restart(s *Stp_Connection_CC, now uint64, rate uint64) void {
+    (s).delivery_backlogged = (0).(uint64)
     stp_connection_cc_evidence_init(*((s).fresh), now, rate)
     stp_connection_cc_evidence_init(*((s).shadow), now, rate)
     (s).delivery_last_rate = rate
@@ -2021,8 +2033,12 @@ func stp_connection_cc_upward_due(s *Stp_Connection_CC, now uint64) stp_connecti
 
 // Startup ends with the queue above B: the anchor is the delivered rate plus a
 // quarter, at most the startup rate.
-#local func stp_connection_cc_end_startup_at_delivery(s *Stp_Connection_CC, now uint64) void {
-    var delivered uint64 = stp_connection_cc_delivered_upps(s)
+// Without backlogged delivery evidence the anchor is the startup rate reached (Rust aa296ae).
+func stp_connection_cc_end_startup_at_delivery(s *Stp_Connection_CC, now uint64) void {
+    var delivered uint64 = (0xffffffffffffffff).(uint64)
+    if ((s).delivery_backlogged != 0) {
+        delivered = stp_connection_cc_delivered_upps(s)
+    }
     var anchor uint64 = stp_math_min((stp_math_mul(delivered, STP_DELAY_STARTUP_EXIT_ANCHOR_PCT) / (100).(uint64)), stp_connection_cc_startup_rate(s, (s).startup_progress_ns))
     (s).event_rate_upps = stp_math_max(stp_cc_local_rate_limit(anchor, (s).max_pps, (s).have_max_pps), (1).(uint64))
     (s).event_time_ns = now
@@ -2146,13 +2162,14 @@ func stp_connection_cc_allowed_flight(s *Stp_Connection_CC, now uint64, rate uin
         if ((over && (outage == 0)) && ((d).regime != STP_DELAY_COMPETE)) {
             (d).binding_ns = now
         }
-        if ((!over || (outage != 0)) || ((d).probe != STP_DELAY_PROBE_IDLE)) {
+        // Only a backlogged sender builds a queue: the time over B counts while data waits to be sent.
+        if ((((!over || (outage != 0)) || ((d).probe != STP_DELAY_PROBE_IDLE))) || ((s).app_limited != 0)) {
             (d).over_since_ns = (0).(uint64)
         } else if ((d).over_since_ns == 0) {
             (d).over_since_ns = now
         }
         var sustained bool = ((d).over_since_ns != 0) && (stp_math_sub(now, (d).over_since_ns) >= stp_math_max((bound * (100000).(uint64)), STP_DELAY_STARTUP_EXIT_MIN_NS))
-        if ((sustained && ((s).startup_done == 0)) && (outage == 0)) {
+        if (((sustained && ((s).startup_done == 0)) && (outage == 0)) && ((s).delivery_backlogged != 0)) {
             stp_connection_cc_end_startup_at_delivery(s, now)
         }
     }
