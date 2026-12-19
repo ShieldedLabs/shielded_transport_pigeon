@@ -457,21 +457,42 @@ void tx_cc_outage(stp_assoc *a, bool outage, cx_ns now)
     c->outage = outage;
     s->in_outage = outage;
     if (outage) {
+        /* Rust enter_outage + OutageState::enter */
+        uint64_t r = s->cc_rate_upps ? s->cc_rate_upps : 1;
         c->outage_since = now;
+        s->startup.pacing.startup_packets = 0;
         c->pre_anchor = s->event_rate_upps;
-        c->resume_rate = c->rate ? c->rate : 1;
+        c->resume_rate = r < CC_SHIP.initial_rate_upps ? r : CC_SHIP.initial_rate_upps;
         c->pre_startup_done = !cc_startup_active(s);
-        s->cc_rate_upps = 0;     /* Rust enter-outage stp.rs ~11973 */
+        s->ecn_congestion_received = false;
+        s->loss_count_in_window = 0;
+        s->cc_rate_upps = 0;
         return;
     }
-    /* Rust leave-outage: resume at the pre-outage anchor */
-    uint64_t quiet = n - (uint64_t)c->outage_since;
-    s->event_rate_upps = c->pre_anchor ? c->pre_anchor : c->resume_rate;
+    /* Rust resume_outage: a short outage (at most 1 s, after startup)
+     * resumes at the pre-outage anchor, a longer one restarts from the
+     * retained resume rate. Startup never re-arms. Packets sent before the
+     * resumption are outage loss, not congestion. */
+    uint64_t paused = cc_sat_sub(n, (uint64_t)c->outage_since);
+    bool short_ = paused <= 1000000000ull && c->pre_startup_done;
+    uint64_t r = cc_local_rate_limit(short_ ? c->pre_anchor : c->resume_rate, c->max_pps);
+    s->event_rate_upps = r ? r : 1;
+    s->ignore_loss_before_seq = a->next_ctr[STP_DATA];
+    s->startup.ack_ns = n;
+    cc_pacing_reset(&s->startup.pacing, n);
     s->event_time_ns = n;
     cc_reset_local_guard(s, n);
-    cc_growth_resume_after_quiet(&s->growth, n, quiet, (uint64_t)s->rtt_mean * 100000ull);
+    memset(&s->growth, 0, sizeof s->growth);
+    cc_growth_init(&s->growth, n, s->event_rate_upps);
+    s->startup_done = true;
+    memset(s->rtt_arrival, 0, sizeof s->rtt_arrival);
+    s->ack_pace_estimate = 0;
+    a->last_data_send = now;
+    s->loss_count_in_window = 0;
+    s->loss_window_start_ns = n;
+    s->app_limit_time_offset = 0;
     cc_delay_resume_outage(&s->delay, n);
-    cc_pacing_reset(&s->startup.pacing, n);
+    a->txs->pm.fails = 0;
 }
 
 void tx_cc_tu_change(stp_assoc *a, uint16_t old_tu, uint16_t new_tu, cx_ns now)
