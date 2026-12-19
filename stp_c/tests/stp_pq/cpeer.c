@@ -271,7 +271,7 @@ int main(int argc, char **argv)
                     resend = false;
                     if (!first) resends++;
                     first = false;
-                    again = cx_now() + CX_SEC(2);
+                    again = cx_now() + CX_SEC(getenv("RESEND_SECS") ? atoi(getenv("RESEND_SECS")) : 2);
                 } else if (e != CX_E_AGAIN) {
                     printf("SEND ERROR %d\n", (int)e);
                     failed = true;
