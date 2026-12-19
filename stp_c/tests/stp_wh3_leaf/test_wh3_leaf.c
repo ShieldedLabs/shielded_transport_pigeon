@@ -5,7 +5,7 @@
  * ref.txt was dumped by a scratch copy of the Rust src/wirehair3/{prf,
  * kernels,fr}.rs (gen_ref.rs in this directory). This program regenerates
  * every line from the same xorshift stream and compares text line by line:
- * SipHash, PRF keys (PQ and standard profile), the parameter schedule for
+ * SipHash, PRF keys (WHV3K001 m0 = profile, m1 = seed | K << 32), the parameter schedule for
  * every K 0..=60001 (hashed) and a K sample in full, packet supports
  * (single + batch, retries) and precode/tags (whole and stepped, with the
  * step count) per sampled K up to 60000, GF(2^64) values, kernel outputs
@@ -25,8 +25,7 @@
 #include "wh3_kernels.h"
 #include "wh3_prf.h"
 
-#define PQ UINT64_C(0x5748563350513236)
-#define STD UINT64_C(0x5748563332303236)
+#define K001 UINT64_C(0x574856334B303031)
 
 static int fails;
 #define CHECK(c, ...)                                                   \
@@ -58,11 +57,6 @@ static uint64_t fnv_b(uint64_t h, const void *p, size_t n)
     return h;
 }
 #define FNV0 UINT64_C(0xcbf29ce484222325)
-static uint64_t fnv_u16(uint64_t h, uint16_t v)
-{
-    uint8_t b[2] = { (uint8_t)v, (uint8_t)(v >> 8) };
-    return fnv_b(h, b, 2);
-}
 static uint64_t fnv_u32(uint64_t h, uint32_t v)
 {
     uint8_t b[4];
@@ -114,7 +108,7 @@ static uint64_t hash_precode(const wh3_prf_precode *pc)
     for (size_t i = 0; i < pc->offsets_len; i++)
         h = fnv_u32(h, pc->offsets[i]);
     for (size_t i = 0; i < pc->cols_len; i++)
-        h = fnv_u16(h, pc->cols[i]);
+        h = fnv_u32(h, pc->cols[i]);
     h = fnv_b(h, pc->tag_coords_3, pc->tag_coords_3_len);
     for (size_t i = 0; i < pc->tag_r_len; i++) {
         h = fnv_u64(h, pc->tag_r[i].a);
@@ -130,7 +124,7 @@ static size_t ks(uint32_t *v)
         v[n++] = k;
     for (uint32_t k = 301; k <= 60000; k += 97)
         v[n++] = k;
-    static const uint32_t b[] = { 16, 63, 128, 256, 512, 1024, 2048, 3840, 4096, 4352, 6144, 8192, 16384, 32768 };
+    static const uint32_t b[] = { 16, 63, 128, 256, 512, 1024, 2048, 3840, 4096, 4352, 6144, 8192, 16384, 32768, 58368 };
     for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) {
         v[n++] = b[i];
         v[n++] = b[i] + 1;
@@ -171,19 +165,9 @@ static void reference(const wh3_kernel_table *t)
     for (int i = 0; i < 60; i++) {
         uint32_t seed = (uint32_t)xs(&x);
         uint32_t k = 2 + (uint32_t)(xs(&x) % 59999);
-        wh3_prf_keys kk;
-        if (i % 2 == 0) {
-            kk = wh3_prf_derive_prf_keys_m1(PQ, 0, seed, k);
-        } else {
-            uint64_t mb = xs(&x) >> 20;
-            uint32_t bb = (uint32_t)(xs(&x) % 70000);
-            wh3_prf_keys q = wh3_prf_derive_prf_keys(STD, mb, bb, seed, k);
-            snprintf(got, sizeof got, "keysstd %" PRIu64 " %u %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, mb, bb,
-                     seed, k, q.sup_k0, q.sup_k1, q.chk_k0, q.chk_k1, q.tag_k0, q.tag_k1);
-            emit();
-            kk = wh3_prf_derive_prf_keys_m1(STD, mb, seed, k);
-        }
-        snprintf(got, sizeof got, "keys %d %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, i % 2, seed, k, kk.sup_k0,
+        uint64_t prof = i % 2 == 0 ? K001 : xs(&x);
+        wh3_prf_keys kk = wh3_prf_derive_prf_keys_konly(prof, seed, k);
+        snprintf(got, sizeof got, "keys %" PRIu64 " %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, prof, seed, k, kk.sup_k0,
                  kk.sup_k1, kk.chk_k0, kk.chk_k1, kk.tag_k0, kk.tag_k1);
         emit();
     }
@@ -217,7 +201,7 @@ static void reference(const wh3_kernel_table *t)
         wh3_prf_pc_params pm;
         CHECK(wh3_prf_get_pc_params(k, &pm), "params %u", k);
         uint32_t seed = (uint32_t)xs(&x);
-        wh3_prf_keys keys = ki % 3 == 2 ? wh3_prf_derive_prf_keys(STD, xs(&x) >> 24, 1024, seed, k) : wh3_prf_derive_prf_keys_m1(PQ, 0, seed, k);
+        wh3_prf_keys keys = wh3_prf_derive_prf_keys_konly(ki % 3 == 2 ? xs(&x) >> 24 : K001, seed, k);
         uint64_t hs = FNV0;
         unsigned nnone = 0;
         size_t nid = pm.n + 300 + 300;
@@ -229,7 +213,7 @@ static void reference(const wh3_kernel_table *t)
         static const uint32_t retries[3] = { 0, 3, 15 };
         for (size_t i = 0; i < nid; i++)
             for (int r = 0; r < 3; r++) {
-                uint16_t out[6];
+                wh3_col out[6];
                 int d = wh3_prf_sample_support(&pm, &keys, ids[i], out, retries[r]);
                 if (d < 0) {
                     hs = fnv_u32(hs, 0xFFFFFFFFu);
@@ -237,16 +221,16 @@ static void reference(const wh3_kernel_table *t)
                 } else {
                     hs = fnv_u32(hs, (uint32_t)d);
                     for (int c = 0; c < 6; c++)
-                        hs = fnv_u16(hs, out[c]);
+                        hs = fnv_u32(hs, out[c]);
                 }
             }
         free(ids);
         size_t md = pm.rule.max_supp_deg;
         uint64_t hb = FNV0;
-        uint16_t *bo = (uint16_t *)malloc(600 * md * sizeof *bo);
+        wh3_col *bo = (wh3_col *)malloc(600 * md * sizeof *bo);
         if (wh3_prf_sample_support_batch(&pm, &keys, NULL, 0xFFFFFF00u, 600, bo))
             for (size_t i = 0; i < 600 * md; i++)
-                hb = fnv_u16(hb, bo[i]);
+                hb = fnv_u32(hb, bo[i]);
         else
             hb = fnv_u32(hb, 0xFFFFFFFFu);
         uint32_t rid[300];
@@ -254,14 +238,14 @@ static void reference(const wh3_kernel_table *t)
             rid[i] = (uint32_t)xs(&x);
         if (wh3_prf_sample_support_batch(&pm, &keys, rid, 0, 300, bo))
             for (size_t i = 0; i < 300 * md; i++)
-                hb = fnv_u16(hb, bo[i]);
+                hb = fnv_u32(hb, bo[i]);
         else
             hb = fnv_u32(hb, 0xFFFFFFFFu);
         /* single-sample cross-check of the batch rows */
         for (int i = 0; i < 300; i++) {
-            uint16_t one[6];
+            wh3_col one[6];
             int d = wh3_prf_sample_support(&pm, &keys, rid[i], one, 0);
-            CHECK(d >= 0 && memcmp(one, bo + (size_t)i * md, md * 2) == 0, "batch row k=%u id=%u", k, rid[i]);
+            CHECK(d >= 0 && memcmp(one, bo + (size_t)i * md, md * sizeof(wh3_col)) == 0, "batch row k=%u id=%u", k, rid[i]);
         }
         free(bo);
         int ok = wh3_prf_build_precode_and_tags(&pm, &keys, &pc);

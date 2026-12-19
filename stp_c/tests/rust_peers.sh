@@ -7,6 +7,7 @@
 #   examples/wh3_oracle      tests/stp_wh3/gen_oracle.rs       (-> stp_wh3/oracle_ref.txt)
 #   wh3_leaf_ref             tests/stp_wh3_leaf/gen_ref.rs     (-> stp_wh3_leaf/ref.txt)
 #   pq_dump test             tests/stp_pq_plan/rust_pq_dump.rs (-> stp_pq_plan/pq_rust.sha256)
+#   adv_gen test             $RUST_WORK/wh3_adv (stp_wh3 adversarial id lists)
 # usage: rust_peers.sh [build|dumps]   (default build)
 #   build  builds the examples into $RUST_WORK/target/release/examples
 #   dumps  also regenerates the three reference dumps in place (then
@@ -29,6 +30,10 @@ cd "$W"
 sed -i "s/^mod wirehair;/pub mod wirehair;/" src/lib.rs   # the oracle drives EncodeBudget directly
 cargo build --release --example pq_peer --example rserver_echo --example cserver_client --example wh3_oracle
 echo "built: $W/target/release/examples/{pq_peer,rserver_echo,cserver_client,wh3_oracle}"
+# Wirehair V3 adversarial scenario id lists for stp_wh3/test_upstream.c (adv.rs adv_gen)
+rm -rf "$W/wh3_adv"
+WH3_ADV_OUT="$W/wh3_adv" cargo test --release --lib wirehair3::adv::adv_gen -- --ignored --exact
+echo "wrote $W/wh3_adv ($(ls "$W/wh3_adv" | wc -l) id lists)"
 [ "$mode" = dumps ] || exit 0
 
 # Wirehair V3 oracle

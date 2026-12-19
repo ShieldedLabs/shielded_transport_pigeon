@@ -14,7 +14,7 @@ static uint32_t max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
 bool wh3_prf_get_pc_params(uint32_t k, wh3_prf_pc_params *out)
 {
-    if (k < WH3_PRF_MIN_BLOCKS || k > WH3_PRF_MAX_PC16_K)
+    if (k < WH3_PRF_MIN_BLOCKS || k > WH3_PRF_MAX_K)
         return false;
     wh3_prf_pc_params p;
     memset(&p, 0, sizeof p);
@@ -23,42 +23,43 @@ bool wh3_prf_get_pc_params(uint32_t k, wh3_prf_pc_params *out)
     p.tag_dim = 3;
     wh3_prf_support_rule *r = &p.rule;
     if (k <= 16) {
-        p.s = 8 + (k + 1) / 2 <= 12 ? 12 : align_up(8 + (k + 1) / 2, 4);
-        p.p = 16 + (k + 1) / 2 <= 20 ? 20 : align_up(16 + (k + 1) / 2, 4);
-        p.tag_m = 47;
-        p.c0 = 5;
+        p.h = 32;
+        p.s = k <= 8 ? 26 + 2 * (k - 2) : 38;
+        p.p = k <= 8 ? 20 : 24;
+        p.tag_m = 21;
+        p.c0 = 9;
         p.c1 = 1;
-        p.default_ucap = align_up(p.p + 56, 16);
+        p.default_ucap = k <= 3 ? 64 : 80;
         r->draw_w = 20;
         r->max_supp_deg = 6;
-        r->sel_t0 = 10; r->d0_a = 3; r->d0_p = 3;
-        r->sel_t1 = 21; r->d1_a = 4; r->d1_p = 2;
+        r->sel_t0 = k <= 8 ? 16 : 13; r->d0_a = 4; r->d0_p = 2;
+        r->sel_t1 = k <= 8 ? 29 : 27; r->d1_a = 5; r->d1_p = 1;
         r->d2_a = 6;
     } else if (k <= 63) {
-        p.h = 48;
-        p.s = k <= 40 ? 20 : k <= 44 ? 60 - k : 16;
-        p.p = align_up(28 + ((k - 16) * 8) / 46, 4);
-        p.tag_m = 47;
-        p.c0 = 5;
+        p.h = 32;
+        p.s = k <= 57 ? 38 : 95 - k;
+        p.p = 24;
+        p.tag_m = 21;
+        p.c0 = k <= 32 ? 9 : k <= 48 ? 7 : 6;
         p.c1 = 1;
-        p.default_ucap = align_up(p.p + 64, 16);
+        p.default_ucap = 80;
         r->draw_w = 20;
         r->max_supp_deg = 6;
-        r->sel_t0 = 10; r->d0_a = 3; r->d0_p = 3;
-        r->sel_t1 = 25; r->d1_a = 4; r->d1_p = 2;
+        r->sel_t0 = 10; r->d0_a = 4; r->d0_p = 2;
+        r->sel_t1 = 24; r->d1_a = 5; r->d1_p = 1;
         r->d2_a = 6;
     } else if (k <= 128) {
-        p.h = 24;
-        p.s = 40;
+        p.h = 32;
+        p.s = 32;
         p.p = k <= 68 ? 24 : k <= 96 ? 28 : 32;
-        p.tag_m = 17;
+        p.tag_m = 21;
         p.c0 = 5;
         p.c1 = 1;
         p.default_ucap = 96;
         r->draw_w = 20;
         r->max_supp_deg = 6;
-        r->sel_t0 = 8; r->d0_a = 3; r->d0_p = 3;
-        r->sel_t1 = 22; r->d1_a = 4; r->d1_p = 2;
+        r->sel_t0 = 9; r->d0_a = 4; r->d0_p = 2;
+        r->sel_t1 = 23; r->d1_a = 5; r->d1_p = 1;
         r->d2_a = 6;
     } else if (k <= 256) {
         p.h = 32;
@@ -139,24 +140,35 @@ bool wh3_prf_get_pc_params(uint32_t k, wh3_prf_pc_params *out)
         r->sel_t0 = 17; r->d0_a = 2; r->d0_p = 3;
         r->sel_t1 = 22; r->d1_a = 3; r->d1_p = 2;
         r->d2_a = 5;
-    } else {
+    } else if (k <= WH3_PRF_MAX_PC16_K) {
+        /* Regime D-hi (unclamped since 1f4e601; the old clamp never bit at K <= 58368). */
         p.h = 48;
-        uint32_t s_base = (uint32_t)(((uint64_t)k * 104 + 1023) / 1024);
-        uint32_t s_ideal = align_up(s_base, 32);
-        uint32_t s_pc16_cap = 65488 - p.h - k;
-        p.s = min_u32(s_ideal, s_pc16_cap);
+        p.s = align_up((uint32_t)(((uint64_t)k * 104 + 1023) / 1024), 32);
         p.p = 256;
         p.tag_m = k <= 32768 ? 80 : 87;
         p.c0 = 2;
         p.c1 = 1;
-        bool clamped = (uint64_t)p.s * 1024 < (uint64_t)k * 104;
         r->draw_w = 24;
         r->max_supp_deg = 5;
         r->sel_t0 = 17; r->d0_a = 2; r->d0_p = 3;
-        r->sel_t1 = clamped ? 21 : 22;
-        r->d1_a = 3; r->d1_p = 2;
+        r->sel_t1 = 22; r->d1_a = 3; r->d1_p = 2;
         r->d2_a = 5;
-        p.default_ucap = align_up((clamped ? 384u : 320u) + (uint32_t)(((uint64_t)k * 15) / 1024), 64);
+        p.default_ucap = align_up(320 + (uint32_t)(((uint64_t)k * 15) / 1024), 64);
+    } else {
+        /* Regime E (Pc32, 32-bit column ids), K in 58369..=WH3_PRF_MAX_K here. */
+        p.s = align_up((uint32_t)(((uint64_t)k * 104 + 1023) / 1024), 64);
+        p.p = k <= 131072 ? 256 : 320;
+        p.tag_m = 87;
+        p.c0 = 2;
+        p.c1 = 1;
+        uint32_t ucap_base = k <= 131072 ? 384 : 640;
+        uint32_t ucap_e = align_up(ucap_base + (uint32_t)(((uint64_t)k * 88) / 8192), 32);
+        p.default_ucap = max_u32(ucap_e, 1280);
+        r->draw_w = 24;
+        r->max_supp_deg = 5;
+        r->sel_t0 = 17; r->d0_a = 2; r->d0_p = 3;
+        r->sel_t1 = 22; r->d1_a = 3; r->d1_p = 2;
+        r->d2_a = 5;
     }
     p.n = p.k + p.s + p.h;
     p.a = p.n - p.p;
@@ -205,19 +217,16 @@ uint64_t wh3_prf_siphash24_u64(uint64_t k0, uint64_t k1, uint64_t m)
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-wh3_prf_keys wh3_prf_derive_prf_keys(uint64_t profile_id, uint64_t message_bytes, uint32_t block_bytes, uint32_t seed, uint32_t k)
+/* derive_prf_keys_konly (WHV3K001): m0 = profile, m1 = seed | K << 32. */
+wh3_prf_keys wh3_prf_derive_prf_keys_konly(uint64_t profile_id, uint32_t seed, uint32_t k)
 {
-    return wh3_prf_derive_prf_keys_m1(profile_id, message_bytes ^ ((uint64_t)block_bytes * UINT64_C(0x9E3779B97F4A7C15)), seed, k);
-}
-
-wh3_prf_keys wh3_prf_derive_prf_keys_m1(uint64_t profile_id, uint64_t m1, uint32_t seed, uint32_t k)
-{
+    uint64_t m0 = profile_id;
+    uint64_t m1 = (uint64_t)seed | ((uint64_t)k << 32);
     static const uint64_t master[2] = { UINT64_C(0x5748334D53545230), UINT64_C(0x5748334D53545231) };
     static const uint64_t sub[6] = {
         UINT64_C(0x5748335355504B30), UINT64_C(0x5748335355504B31), UINT64_C(0x57483343484B4B30),
         UINT64_C(0x57483343484B4B31), UINT64_C(0x5748335441474B30), UINT64_C(0x5748335441474B31),
     };
-    uint64_t m0 = profile_id ^ ((uint64_t)seed | ((uint64_t)k << 32));
     uint64_t mk0 = wh3_prf_siphash24_u64(m0, m1, master[0]);
     uint64_t mk1 = wh3_prf_siphash24_u64(m0, m1, master[1]);
     uint64_t o[6];
@@ -319,7 +328,7 @@ static bool support_classes_new(const wh3_prf_pc_params *pm, support_classes *cl
 
 /* The sampler given the retry-0 hashes (lo_0 always; hi_0 if has_hi0). */
 static int sample_support_with(const wh3_prf_pc_params *pm, const wh3_prf_keys *keys, const support_classes *cl, uint32_t pkt_id,
-                               uint16_t out[WH3_PRF_MAX_SUPP_DEG], uint32_t start_retry, uint64_t lo_0, bool has_hi0, uint64_t hi_0)
+                               wh3_col out[WH3_PRF_MAX_SUPP_DEG], uint32_t start_retry, uint64_t lo_0, bool has_hi0, uint64_t hi_0)
 {
     const wh3_prf_support_rule *rule = &pm->rule;
     uint64_t w_mask = ((uint64_t)1 << rule->draw_w) - 1;
@@ -359,27 +368,27 @@ static int sample_support_with(const wh3_prf_pc_params *pm, const wh3_prf_keys *
                     ok = false;
                     break;
                 }
-                uint16_t pos = (uint16_t)(base + (uint32_t)(prod >> rule->draw_w));
+                wh3_col pos = (wh3_col)(base + (uint32_t)(prod >> rule->draw_w));
                 bool exists = false;
                 for (unsigned q = seg_start; q < cnt; q++)
                     if (out[q] == pos) {
                         exists = true;
                         break;
                     }
-                out[cnt] = exists ? (uint16_t)(base + j) : pos;
+                out[cnt] = exists ? (wh3_col)(base + j) : pos;
                 cnt++;
             }
         }
         if (ok) {
             for (unsigned q = cnt; q < WH3_PRF_MAX_SUPP_DEG; q++)
-                out[q] = WH3_PRF_SENTINEL16;
+                out[q] = WH3_PRF_SENTINEL;
             return (int)cnt;
         }
     }
     return -1;
 }
 
-int wh3_prf_sample_support(const wh3_prf_pc_params *pm, const wh3_prf_keys *keys, uint32_t pkt_id, uint16_t out[WH3_PRF_MAX_SUPP_DEG], uint32_t start_retry)
+int wh3_prf_sample_support(const wh3_prf_pc_params *pm, const wh3_prf_keys *keys, uint32_t pkt_id, wh3_col out[WH3_PRF_MAX_SUPP_DEG], uint32_t start_retry)
 {
     support_classes cl;
     if (!support_classes_new(pm, &cl))
@@ -388,7 +397,7 @@ int wh3_prf_sample_support(const wh3_prf_pc_params *pm, const wh3_prf_keys *keys
     return sample_support_with(pm, keys, &cl, pkt_id, out, start_retry, lo_0, false, 0);
 }
 
-bool wh3_prf_sample_support_batch(const wh3_prf_pc_params *pm, const wh3_prf_keys *keys, const uint32_t *ids, uint32_t id_base, size_t count, uint16_t *out)
+bool wh3_prf_sample_support_batch(const wh3_prf_pc_params *pm, const wh3_prf_keys *keys, const uint32_t *ids, uint32_t id_base, size_t count, wh3_col *out)
 {
     support_classes cl;
     if (!support_classes_new(pm, &cl))
@@ -398,10 +407,10 @@ bool wh3_prf_sample_support_batch(const wh3_prf_pc_params *pm, const wh3_prf_key
         uint32_t id = ids ? ids[i] : id_base + (uint32_t)i;
         uint64_t lo = wh3_prf_siphash24_u64(keys->sup_k0, keys->sup_k1, id);
         uint64_t hi = wh3_prf_siphash24_u64(keys->sup_k0, keys->sup_k1, (uint64_t)id | ((uint64_t)1 << 32));
-        uint16_t cols[WH3_PRF_MAX_SUPP_DEG];
+        wh3_col cols[WH3_PRF_MAX_SUPP_DEG];
         if (sample_support_with(pm, keys, &cl, id, cols, 0, lo, true, hi) < 0)
             return false;
-        memcpy(out + i * stride, cols, stride * sizeof(uint16_t));
+        memcpy(out + i * stride, cols, stride * sizeof(wh3_col));
     }
     return true;
 }
@@ -475,7 +484,7 @@ static void gen_cols(wh3_prf_precode_job *job, size_t lo, size_t hi)
 {
     const wh3_prf_pc_params *pm = &job->pm;
     wh3_prf_sip_stream *rng = &job->rng;
-    uint16_t *col_rows = job->col_rows;
+    wh3_col *col_rows = job->col_rows;
     uint32_t *row_deg = job->row_deg;
     size_t max_d = pm->c0 + pm->c1;
 
@@ -493,10 +502,10 @@ static void gen_cols(wh3_prf_precode_job *job, size_t lo, size_t hi)
             uint32_t hi01 = max_u32(r0, r1);
             r2 += (uint32_t)(r2 >= lo01);
             r2 += (uint32_t)(r2 >= hi01);
-            uint16_t *cr = col_rows + i * 3;
-            cr[0] = (uint16_t)r0;
-            cr[1] = (uint16_t)r1;
-            cr[2] = has3 ? (uint16_t)r2 : WH3_PRF_SENTINEL16;
+            wh3_col *cr = col_rows + i * 3;
+            cr[0] = (wh3_col)r0;
+            cr[1] = (wh3_col)r1;
+            cr[2] = has3 ? (wh3_col)r2 : WH3_PRF_SENTINEL;
             row_deg[r0]++;
             row_deg[r1]++;
             if (has3)
@@ -525,18 +534,18 @@ static void gen_cols(wh3_prf_precode_job *job, size_t lo, size_t hi)
             r3 += (uint32_t)(r3 >= b0);
             r3 += (uint32_t)(r3 >= b1);
             r3 += (uint32_t)(r3 >= b2);
-            uint16_t *cr = col_rows + i * max_d;
-            cr[0] = (uint16_t)r0;
-            cr[1] = (uint16_t)r1;
-            cr[2] = (uint16_t)r2;
+            wh3_col *cr = col_rows + i * max_d;
+            cr[0] = (wh3_col)r0;
+            cr[1] = (wh3_col)r1;
+            cr[2] = (wh3_col)r2;
             row_deg[r0]++;
             row_deg[r1]++;
             row_deg[r2]++;
             if (draws >= 4) {
-                cr[3] = (uint16_t)r3;
+                cr[3] = (wh3_col)r3;
                 row_deg[r3]++;
             } else {
-                cr[3] = WH3_PRF_SENTINEL16;
+                cr[3] = WH3_PRF_SENTINEL;
             }
             if (max_d >= 5) {
                 if (draws >= 5) {
@@ -554,10 +563,10 @@ static void gen_cols(wh3_prf_precode_job *job, size_t lo, size_t hi)
                     r4 += (uint32_t)(r4 >= c1s);
                     r4 += (uint32_t)(r4 >= c2s);
                     r4 += (uint32_t)(r4 >= c3s);
-                    cr[4] = (uint16_t)r4;
+                    cr[4] = (wh3_col)r4;
                     row_deg[r4]++;
                 } else {
-                    cr[4] = WH3_PRF_SENTINEL16;
+                    cr[4] = WH3_PRF_SENTINEL;
                 }
             }
         }
@@ -598,12 +607,12 @@ static void gen_cols(wh3_prf_precode_job *job, size_t lo, size_t hi)
             r4 += (uint32_t)(r4 >= c1s);
             r4 += (uint32_t)(r4 >= c2s);
             r4 += (uint32_t)(r4 >= c3s);
-            uint16_t *cr = col_rows + i * max_d;
-            cr[0] = (uint16_t)r0;
-            cr[1] = (uint16_t)r1;
-            cr[2] = (uint16_t)r2;
-            cr[3] = (uint16_t)r3;
-            cr[4] = (uint16_t)r4;
+            wh3_col *cr = col_rows + i * max_d;
+            cr[0] = (wh3_col)r0;
+            cr[1] = (wh3_col)r1;
+            cr[2] = (wh3_col)r2;
+            cr[3] = (wh3_col)r3;
+            cr[4] = (wh3_col)r4;
             row_deg[r0]++;
             row_deg[r1]++;
             row_deg[r2]++;
@@ -629,12 +638,38 @@ static void gen_cols(wh3_prf_precode_job *job, size_t lo, size_t hi)
                     r5 += (uint32_t)(r5 >= d2s);
                     r5 += (uint32_t)(r5 >= d3s);
                     r5 += (uint32_t)(r5 >= d4s);
-                    cr[5] = (uint16_t)r5;
+                    cr[5] = (wh3_col)r5;
                     row_deg[r5]++;
                 } else {
-                    cr[5] = WH3_PRF_SENTINEL16;
+                    cr[5] = WH3_PRF_SENTINEL;
                 }
             }
+        }
+    } else if (pm->c0 >= 6 && pm->c0 <= 11 && pm->c1 == 1 && pm->s >= 16 && pm->s <= 64) {
+        /* 2-word branchless Lehmer unranking (10-bit chunks), K <= 63 (WHV3K001). */
+        for (size_t i = lo; i < hi; i++) {
+            uint64_t w0 = sip_next_u64(rng);
+            uint64_t w1 = sip_next_u64(rng);
+            uint32_t extra = (uint32_t)(w1 >> 63);
+            uint32_t draws = pm->c0 + extra;
+            wh3_col *cr = col_rows + i * max_d;
+            uint32_t sorted[12] = { 0 };
+            for (uint32_t d = 0; d < draws; d++) {
+                uint32_t chunk10 = d < 6 ? (uint32_t)((w0 >> (d * 10)) & 0x3FF) : (uint32_t)((w1 >> ((d - 6) * 10)) & 0x3FF);
+                uint32_t r = (uint32_t)(((uint64_t)chunk10 * (uint64_t)(pm->s - d)) >> 10);
+                for (uint32_t q = 0; q < d; q++)
+                    r += (uint32_t)(r >= sorted[q]);
+                cr[d] = (wh3_col)r;
+                row_deg[r]++;
+                uint32_t pos = d;
+                while (pos > 0 && sorted[pos - 1] > r) {
+                    sorted[pos] = sorted[pos - 1];
+                    pos--;
+                }
+                sorted[pos] = r;
+            }
+            if (extra == 0)
+                cr[pm->c0] = WH3_PRF_SENTINEL;
         }
     } else {
         uint32_t c1_mask = ((uint32_t)1 << pm->c1) - 1;
@@ -649,22 +684,22 @@ static void gen_cols(wh3_prf_precode_job *job, size_t lo, size_t hi)
                     extra++;
             }
             uint32_t draws = pm->c0 + extra <= pm->s ? pm->c0 + extra : pm->s;
-            uint16_t *cr = col_rows + i * max_d;
+            wh3_col *cr = col_rows + i * max_d;
             size_t cnt = 0;
             for (uint32_t j = pm->s - draws; j < pm->s; j++) {
-                uint16_t pos = (uint16_t)sip_next_uniform(rng, j + 1);
+                wh3_col pos = (wh3_col)sip_next_uniform(rng, j + 1);
                 bool dup = false;
                 for (size_t q = 0; q < cnt; q++)
                     if (cr[q] == pos) {
                         dup = true;
                         break;
                     }
-                uint16_t r = dup ? (uint16_t)j : pos;
+                wh3_col r = dup ? (wh3_col)j : pos;
                 cr[cnt++] = r;
                 row_deg[r]++;
             }
             for (size_t q = cnt; q < max_d; q++)
-                cr[q] = WH3_PRF_SENTINEL16;
+                cr[q] = WH3_PRF_SENTINEL;
         }
     }
 }
@@ -716,11 +751,11 @@ static int tags_start(wh3_prf_precode_job *job, wh3_prf_precode *out)
     if (pm.tag_dim == 2) {
         uint32_t pop = m * m;
         free(job->pool);
-        job->pool = (uint16_t *)malloc((size_t)pop * sizeof(uint16_t));
+        job->pool = (wh3_col *)malloc((size_t)pop * sizeof(wh3_col));
         if (!job->pool)
             return WH3_PRF_STEP_NOMEM;
         for (uint32_t i = 0; i < pop; i++)
-            job->pool[i] = (uint16_t)i;
+            job->pool[i] = (wh3_col)i;
         job->tag = WH3_PRF_TAG_POOL;
     } else {
         uint32_t m2 = m * m;
@@ -815,7 +850,7 @@ static void tags_run(wh3_prf_precode_job *job, wh3_prf_precode *out, size_t lo, 
     uint8_t *tc = out->tag_coords_3;
     wh3_prf_sip_stream *rng = &job->rng;
     if (job->tag == WH3_PRF_TAG_POOL) {
-        uint16_t *pool = job->pool;
+        wh3_col *pool = job->pool;
         uint32_t pop = m * m;
         for (size_t i = lo; i < hi; i++) {
             uint32_t j = sip_next_uniform(rng, pop - (uint32_t)i);
@@ -873,7 +908,7 @@ int wh3_prf_precode_job_step(wh3_prf_precode_job *job, wh3_prf_precode *out, int
         switch (job->phase) {
         case 0:
             job_free_scratch(job);
-            job->col_rows = (uint16_t *)calloc(n * max_d + 1, sizeof(uint16_t));
+            job->col_rows = (wh3_col *)calloc(n * max_d + 1, sizeof(wh3_col));
             job->row_deg = (uint32_t *)calloc(s + 1, sizeof(uint32_t));
             if (!job->col_rows || !job->row_deg) {
                 job_free_scratch(job);
@@ -906,7 +941,7 @@ int wh3_prf_precode_job_step(wh3_prf_precode_job *job, wh3_prf_precode *out, int
                 total += d;
             }
             out->offsets[s] = total;
-            if (!resize_zero((void **)&out->cols, &out->cols_cap, total, sizeof(uint16_t))) {
+            if (!resize_zero((void **)&out->cols, &out->cols_cap, total, sizeof(wh3_col))) {
                 job_free_scratch(job);
                 return WH3_PRF_STEP_NOMEM;
             }
@@ -919,15 +954,15 @@ int wh3_prf_precode_job_step(wh3_prf_precode_job *job, wh3_prf_precode *out, int
         case 3: {
             size_t lo = job->i;
             size_t hi = wh3_prf_chunk_end(lo, n, budget, COST_FILL);
-            const uint16_t *col_rows = job->col_rows;
+            const wh3_col *col_rows = job->col_rows;
             uint32_t *row_deg = job->row_deg;
             for (size_t i = lo; i < hi; i++) {
-                const uint16_t *cr = col_rows + i * max_d;
+                const wh3_col *cr = col_rows + i * max_d;
                 for (size_t q = 0; q < max_d; q++) {
-                    uint16_t r = cr[q];
-                    if (r == WH3_PRF_SENTINEL16)
+                    wh3_col r = cr[q];
+                    if (r == WH3_PRF_SENTINEL)
                         break;
-                    out->cols[row_deg[r]] = (uint16_t)i;
+                    out->cols[row_deg[r]] = (wh3_col)i;
                     row_deg[r]++;
                 }
             }

@@ -1,5 +1,5 @@
 /*
- * wh3.h -- Wirehair V3, PQ profile ("WHV3PQ26"): the pqIK3 FEC codec.
+ * wh3.h -- Wirehair V3, profile "WHV3K001" with seed 0 (the PQ profile): the pqIK3 FEC codec.
  *
  * The shape of Rust src/wirehair3.rs as fec_pq.rs uses it (EncodeJob ->
  * Encoder::block_into; Decoder push/solve/recover; cached_plan), in the
