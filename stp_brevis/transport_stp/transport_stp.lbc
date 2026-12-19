@@ -261,6 +261,9 @@ prōcēdūra ctx_free_platform(@Ctx_State st;) { adfirmā(stp_memory_free(st.mem
    adfirmā(e!=0 && (e.state%==1 || e.state%==2),);
    sī e.state%==1 { adfirmā(stp_memory_free(st.memory%,data,),); } nisī { e.state%=4; }
 }
+// Whether a send still holds the buffer containing data (its source is not yet released).
+#vulgā prōcēdūra stp_send_pending(@STPCtx s; @n8 data; -> n1;)
+{ @Stp_Memory_Extent e=stp_memory_find_within(ctx_state(s,).memory%,data,); #refer e!=0 && e.refs%>0; }
 // A send's reference is done (the internal source-release event).
 prōcēdūra ctx_released(@Ctx_State st; @n8 data;)
 {

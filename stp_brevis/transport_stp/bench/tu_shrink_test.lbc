@@ -1,0 +1,128 @@
+// tu_shrink_test: a message in flight must survive a TU shrink below its unit's symbol size
+// (Rust next_fragment: the unit sending originals restarts over the same extent under a fresh
+// ID at the new width; a retained unit is only dropped). Brevis used to cancel the whole
+// message as UNSENDABLE, a stall the drop-nth relay case found. The socketless public API
+// harness of tail_stall_test; the link is a deterministic size black hole, never random
+// loss (spec banner): after a lossless exchange, every datagram of 1000 bytes or more from
+// the sending side is dropped, so the connection must shrink its TU below 1000 and carry the
+// message in smaller frames. Build/run (--ai always):
+//   ./build.sh transport_stp/bench/tu_shrink_test.lbc /tmp/tu_shrink_test && /tmp/tu_shrink_test   prints "ok tu_shrink_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = tu_shrink_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../transport_stp.lbc"
+#invocā "../endpoint.lbc"
+#invocā "../connection.lbc"
+#invocā "../statistics.lbc"
+#sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)
+#invocā "../../fulcra/serenum_platform.lbc"
+prōcēdūra window(-> []n8;) { #refer global_address_space_reserve_aligned(1073741824,2097152,); }
+#nisī
+prōcēdūra window(-> []n8;) { #refer []n8.{0,1073741824,}; }
+#fīnis
+plexus Side {
+   @n8 mem; @STPCtx sctx; Stp_Udp_Address address; [64]n8 hash; n64 connected;
+   n64 messages; n64 last_len; n64 bad;
+}
+variābilis [2]Side sides; // 0 = tx (connects, finally receives), 1 = rx (listens, finally sends)
+variābilis [2]n64 withhold; // 1 = drop every datagram of 1000+ bytes, by sending side: [0] tx->rx, [1] rx->tx
+variābilis n64 dropped; variābilis n64 expect_seed; variābilis @n8 link_buffer;
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { cli_print("FAIL tu_shrink_test ",); cli_print(why,); cli_print("\n",); cli_exit(1,); } }
+prōcēdūra pat(n64 seed; n64 i; -> n8;) { #refer (n8)(i*131+seed*17+(i>>9)); }
+prōcēdūra identity(@Stp_Endpoint_Identity id; n64 seed;)
+{
+   memoriam_statue([]Stp_Endpoint_Identity.{.i=id;.m=1;},0,);
+   id.magic%=STP_MAGIC1_NOISE; dum n64 i=0; i<32 { id.secret[i]%=(n8)(seed*41+i+7); i+=1; }
+   stp_x25519_public(id.secret[0],id.public_key[0],);
+}
+prōcēdūra start(@Side s; n64 index;)
+{
+   memoriam_statue([]Side.{.i=s;.m=1;},0,);
+   s.mem%=stp_memory_init(window(),268435456,); adfirmā(s.mem%,);
+   @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
+   stp_context_config_default(c,2_000_000,);
+   s.sctx%=stp_context_init(s.mem%,c,);
+   s.address.ip[0]%=0xfd; s.address.ip[15]%=(n8)(index+1); s.address.port%=4000+index;
+}
+// One round: each side runs an epoch; its datagrams cross the link unless black-holed.
+prōcēdūra round()
+{
+   []n8 buffer=[]n8.{link_buffer%,STP_SERENUM_DATAGRAM_MAX,};
+   @Stp_Udp_Address to=campō_adlocā<Stp_Udp_Address,>(1,).i;
+   dum n64 i=0; i<2 {
+      @Side s=sides[i]; @Side other=sides[1-i];
+      stp_serenum_pump_epoch(s.sctx%,stp_now()+1000000,64,);
+      n64 n=stp_serenum_pump_drain(s.sctx%,to,buffer,);
+      dum n {
+         sī withhold[i]% && n>=1000 { dropped%+=1; }
+         nisī { stp_serenum_pump_ingest(other.sctx%,s.address,buffer[0:n],); }
+         n=stp_serenum_pump_drain(s.sctx%,to,buffer,);
+      }
+      @Stp_Endpoint_Event ev=stp_next_event(s.sctx%,);
+      dum ev {
+         #prōlātā { stp_free_event(ev,); ev=stp_next_event(s.sctx%,); }
+         sī ev.kind%==1 { s.connected%+=1; memoriam_duplicā(s.hash[0:64],ev.handshake_hash[0:64],); }
+         aliter sī ev.kind%==2 {
+            n64 len=ev.data.m%; s.last_len%=len; s.messages%+=1;
+            dum n64 j=0; j<len { sī ev.data%[j]%!=pat(expect_seed%,j,) { s.bad%+=1; j=len; } j+=1; }
+         }
+         aliter sī ev.kind%==3 || ev.kind%==4 { check(0,"connection failed or closed",); }
+      }
+      i+=1;
+   }
+}
+prōcēdūra step()
+{
+   round();
+   n64 wake=stp_serenum_pump_next_wakeup(sides[0].sctx%,); n64 wake1=stp_serenum_pump_next_wakeup(sides[1].sctx%,);
+   sī wake1<wake { wake=wake1; }
+   n64 now=stp_now(); sī wake>now+1000000 { wake=now+1000000; }
+   dum stp_now()<wake {}
+}
+prōcēdūra send(@Side from; n64 seed; n64 n;)
+{
+   []n8 b=stp_alloc(from.sctx%,n,);
+   dum n64 i=0; i<n { b[i]%=pat(seed,i,); i+=1; }
+   expect_seed%=seed;
+   n64 until=stp_now()+5000000000;
+   dum stp_send_message(from.sctx%,from.hash[0],b[0:n],)==0 { check(stp_now()<until,"send admitted",); step(); }
+   stp_free(from.sctx%,b.i,);
+}
+// Delivers one message from -> to; the nanoseconds it took, or all ones after 'seconds'.
+prōcēdūra deliver(@Side from; @Side to; n64 seed; n64 n; n64 seconds; -> n64;)
+{
+   n64 before=to.messages%; n64 t0=stp_now();
+   send(from,seed,n,);
+   n64 until=t0+seconds*1000000000;
+   dum to.messages%==before { sī stp_now()>until { #refer 0xffffffffffffffff; } step(); }
+   check(to.last_len%==n && to.bad%==0,"message content",);
+   #refer stp_now()-t0;
+}
+prōcēdūra scenario(n64 size; -> n1;)
+{
+   start(sides[0],0,); start(sides[1],1,);
+   withhold[0]%=0; withhold[1]%=0; dropped%=0;
+   @Stp_Endpoint_Identity id_tx=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_tx,1,);
+   @Stp_Endpoint_Identity id_rx=campō_adlocā<Stp_Endpoint_Identity,>(1,).i; identity(id_rx,2,);
+   check(stp_try_listen(sides[1].sctx%,id_rx,),"listen",);
+   @Stp_Endpoint_Address to=campō_adlocā<Stp_Endpoint_Address,>(1,).i; memoriam_statue([]Stp_Endpoint_Address.{.i=to;.m=1;},0,);
+   memoriam_duplicā(to.ip[0:16],sides[1].address.ip[0:16],); to.port%=sides[1].address.port%; to.magic%=STP_MAGIC1_NOISE;
+   memoriam_duplicā(to.public_key[0:32],id_rx.public_key[0:32],);
+   check(stp_try_connect(sides[0].sctx%,id_tx,to,),"connect",);
+   n64 until=stp_now()+10000000000;
+   dum sides[0].connected%==0 || sides[1].connected%==0 { check(stp_now()<until,"connect timeout",); step(); }
+   check(deliver(sides[0],sides[1],1,100,10,)!=0xffffffffffffffff,"exchange 100",);
+   check(deliver(sides[1],sides[0],2,70000,10,)!=0xffffffffffffffff,"exchange 70000",);
+   withhold[1]%=1;
+   n64 took=deliver(sides[1],sides[0],5,size,30,);
+   sī took==0xffffffffffffffff { print("size {}: NOT delivered in 30 s (dropped {})\n",size,dropped%,); }
+   nisī { print("size {}: delivered in {} ms (dropped {})\n",size,took/1000000,dropped%,); }
+   dum n64 i=0; i<2 { stp_destroy(sides[i].sctx%,); stp_memory_cleanup(sides[i].mem%,); i+=1; }
+   #refer took!=0xffffffffffffffff && dropped%>0;
+}
+#vulgā prōcēdūra tu_shrink_test_main()
+{
+   link_buffer%=campō_adlocā<n8,>(STP_SERENUM_DATAGRAM_MAX,).i;
+   check(scenario(200000,),"a TU shrink cancelled the message in flight",);
+   cli_print("ok tu_shrink_test\n",); cli_exit(0,);
+}
