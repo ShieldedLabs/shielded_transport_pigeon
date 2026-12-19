@@ -481,7 +481,7 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             return false
         }
         var index uint64 = (u).source
-        if ((((p).encode_phase != 0) || ((p).encode_ready != 0)) && (((p).encode_key).source == (source).(uint64))) {
+        if (((((p).encode_phase != 0) || ((p).encode_ready != 0)) && (((p).encode_key).source == (source).(uint64))) || (((p).pq_job_live != 0) && ((p).pq_job_source == source))) {
             stp_send_policy_encode_cancel(p)
             (p).encode_rescue = (0).(uint64)
             (p).encode_unit = null
@@ -893,6 +893,7 @@ func stp_connection_close(c *Stp_Connection, now uint64, reason uint64) void {
     }
     for var pi uint64 = (0).(uint64); (pi < ((c).send).count) {
         stp_send_policy_encode_cancel(stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), pi))
+        stp_send_policy_pq_release(stp_send_at[Stp_Send_Policy]((((c).send).policies).(*Stp_Send_Policy), pi))
         pi += (1).(uint64)
     }
     ((c).send).codec_pending = (0).(uint64)
