@@ -26,6 +26,9 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 | Deferred decodes run in slices of a 250 us per-pump-pass budget | stp.rs FEC_DECODE_SLICE_NS, fec_decode_due | receive/receiver.8 stp_receive_decode_service, connection.8 stp_connection_decode_service | interop PQ @5% |
 | fec_decode_max_slice_ns thread stat | stp.rs NetworkThreadStats (0807ab1) | endpoint_statistics.8, endpoint.8 Stp_Endpoint_Stats | echo peers print fec_decode_max_slice_us |
 | PQ encoder: K <= 256 built inline, larger a budgeted EncodeJob in the send tick's slice; repairs wait while it builds | stp.rs FecEncoderState::Building, fec_encode_service, FEC_ENCODE_SLICE_NS | send/policy.8 pq_encode, pq_prestart, pq_job_drive | interop PQ 10 MB |
+| PQ encoder per unit (FecSendSlot.encoder), freed with the unit; bounded by unit retention (64 MiB, 4096 slots); waiting repair's build stepped first | stp.rs FecSendSlot, fec_encode_service, FEC_RETAIN_SOURCE_BYTES/SLOTS | send/queue.8 Stp_Send_Unit.pq_codec, stp_send_unit_pq_codec_free; send/policy.8 pq_job_start, pq_job_drive, pq_next_job | interop PQ 34 MB |
+| pqIK3 starts at TU 448 (handshake size); first startup trial below STARTUP_TU | stp.rs new_connected_with_startup (PQ_HANDSHAKE_TU), wire.rs upward_plan `current < STARTUP_TU` | connection.8 protocol_ready, fec/recovery.8 stp_recovery_upward_plan | relay log: first data 448 B |
+| Startup geometry hold: while the guard is active a PQ message whose first unit has K > 8 at S = pq_symbol_bytes(min(len,C), payload, 20/29) does not start; not unsent data; retried when the guard ends, no timer | PROTOCOL.md PQ FEC "Startup geometry hold"; stp.rs pq_startup_geometry_hold, start_message, has_unsent, set_startup_geometry_guard (0ff7628) | send/queue.8 stp_send_pq_geometry_hold, stp_send_start, stp_send_set_geometry_guard; send/fair.8 stp_send_has_unsent; connection.8 exposure refresh | 2 MB at 40 ms RTT: forward datagrams 3998 -> 1891 |
 
 ## Progress log
 
@@ -39,6 +42,20 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 - tests/rust_peer: Rust peer with the same command line, built against ../stp_rust.
 - Rust peer: `STP_PQ=1` uses `new_pq_keypair_from_identity_seed`. At import, pqIK3
   Eight client -> Rust server: handshake and 100 B pass, 100 kB stalls (PQ FEC wire).
+- PQ startup geometry (branch eight-startup): a 10 MB PQ message sent right after
+  connect was one unit cut at the pre-trial TU (Eight started PQ at 175: width 576,
+  K 17362), so it ran at one small symbol per datagram (22 s instead of 11 s round
+  trips at 5% loss). Fixed by the 448 start TU and the startup geometry hold, which
+  follows PROTOCOL.md and Rust 0ff7628. Without the hold, Rust avoided this only
+  when its first-unit prefetch copy (about 9 ms) outlasted the trial round trip,
+  i.e. on loopback. If the rule is refined in PROTOCOL.md, only
+  stp_send_pq_geometry_hold (send/queue.8) has to change.
+- Segmented PQ units are C-aligned, as in Rust segment_geometry: Eight used to
+  balance them (34 MB -> 2 x 17 MB), which the PQ frame's unit_offset / C cannot
+  carry (closed with reason 5).
+- Open: 34 MB PQ Eight <-> Eight direct on loopback (no relay) stalls in some runs
+  past a 60 s timeout. Through lossy_relay.py, and against Rust in both directions,
+  it passes.
 
 ## Guides (notes)
 

@@ -38,21 +38,17 @@ type Stp_Codec_Pool struct {
 
 type Stp_Send_Policy struct {
     q *Stp_Send_Queue
-    // PQ FEC (fec_pq): the encoder of the unit named by pq_key.
-    pq_have uint64
-    pq_key Stp_Wh_Cache_Key
-    pq_enc FecPqEncoder
-    // Rust budgeted encode job (FecEncoderState::Building): the encoder of the unit
-    // named by pq_job_key is being built, a step per stp_send_policy_encode_drive.
-    // The job holds a reference on pq_job_source, whose bytes it reads.
-    pq_job_live uint64
+    // PQ FEC (fec_pq): every unit owns its encoder (Stp_Send_Unit.pq_codec, Rust
+    // FecSendSlot.encoder), so the units of one queue never rebuild each other's. Encoders
+    // are bounded by unit retention (64 MiB, 4096 slots), as in Rust. pq_drive is a unit
+    // whose encoder job (Rust FecEncoderState::Building) is being built, a step per
+    // stp_send_policy_encode_drive; null when none is.
+    pq_drive *Stp_Send_Unit
     // A repair got STP_WH_BUSY and its frame waits (like encode_ready for V1): the
-    // next fragment re-encodes that frame rather than peeking a new one.
+    // next fragment re-encodes that frame rather than peeking a new one. pq_wait is its
+    // unit, whose job the drive steps first.
     pq_waiting uint64
-    pq_job_key Stp_Wh_Cache_Key
-    pq_job_unit *Stp_Send_Unit
-    pq_job_source *Stp_Send_Source
-    pq_job FecPqEncodeJob
+    pq_wait *Stp_Send_Unit
     // A PQ symbol frame wider than the datagram (a piece train): written here whole,
     // piece_len bytes; stp_send_multi_packet splits it.
     piece_new uint64
@@ -326,8 +322,7 @@ func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpF
 
 func stp_send_policy_encode_live(s *Stp_Send_Policy) bool {
     if ((s).q).pq != 0 {
-        if (s).pq_job_live != 0 { return pq_job_valid(s) }
-        return (s).pq_have != 0 && pq_key_live(s, *(s).pq_key)
+        return pq_building((s).pq_drive) || ((s).pq_waiting != 0 && pq_live((s).pq_wait))
     }
     if ((s).encode_unit == null) {
         return false
@@ -342,8 +337,11 @@ func stp_send_policy_encode_live(s *Stp_Send_Policy) bool {
 
 func stp_send_policy_encode_cancel(s *Stp_Send_Policy) void {
     if ((s).q).pq != 0 {
-        pq_job_cancel(s)
+        // Only the bookkeeping: each job stays with its unit and is freed with it.
+        (s).encode_prewarm = 0
         (s).pq_waiting = 0
+        (s).pq_wait = null
+        (s).pq_drive = pq_next_job(s)
         return
     }
     if ((s).encode_phase != 0) {
@@ -563,7 +561,7 @@ func stp_send_policy_encode_cancel(s *Stp_Send_Policy) void {
 // cancelled encode to clear, or a running encode step.
 func stp_send_policy_encode_runnable(s *Stp_Send_Policy) bool {
     if ((s).q).pq != 0 {
-        return !stp_send_policy_encode_pending(s) || !stp_send_policy_encode_live(s) || (s).pq_job_live != 0
+        return !stp_send_policy_encode_pending(s) || !stp_send_policy_encode_live(s) || (s).pq_drive != null
     }
     if ((stp_send_policy_encode_pending(s) == false) || (stp_send_policy_encode_live(s) == false)) {
         return true
@@ -713,7 +711,7 @@ func stp_send_policy_encode_runnable(s *Stp_Send_Policy) bool {
 }
 
 func stp_send_policy_encode_pending(s *Stp_Send_Policy) bool {
-    if ((s).q).pq != 0 { return (s).pq_job_live != 0 || (s).pq_waiting != 0 }
+    if ((s).q).pq != 0 { return (s).pq_drive != null || (s).pq_waiting != 0 }
     return (((((s).encode_phase != 0) || ((s).encode_ready != 0)) || ((s).codec_waiting != 0)) || ((s).codec_lease != 0))
 }
 
@@ -756,115 +754,88 @@ func stp_send_policy_encode_drive(s *Stp_Send_Policy) bool {
 // blocks is built at once; a larger one is a budgeted job.
 const STP_PQ_INLINE_MAX_BLOCKS uint64 = 256
 
-#local func pq_unit_key(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, key *Stp_Wh_Cache_Key) void {
-    (key).queue = ((s).q).(uint64)
-    (key).unit = (u).(uint64)
-    (key).id = (u).id
-    (key).source = (source).(uint64)
-    (key).data = ((source).data).(uint64)
-    (key).token = (source).token
-    (key).offset = (u).offset
-    (key).len = (u).len
-    (key).width = (u).width
+// The unit is live and owns a codec.
+#local func pq_live(u *Stp_Send_Unit) bool {
+    return u != null && (u).state != 0 && (u).pq_codec != null
 }
 
-// The unit named by key is live and still the one key names.
-#local func pq_key_live(s *Stp_Send_Policy, key *Stp_Wh_Cache_Key) bool {
-    var u *Stp_Send_Unit = ((key).unit).(*Stp_Send_Unit)
-    if (u).state == 0 || (u).source >= ((s).q).source_count { return false }
-    var now Stp_Wh_Cache_Key
-    pq_unit_key(s, u, stp_send_at[Stp_Send_Source](((s).q).sources, (u).source), *now)
-    return stp_wh_cache_key_equal(key, *now)
+// The unit's encoder is still being built.
+#local func pq_building(u *Stp_Send_Unit) bool {
+    return pq_live(u) && ((u).pq_codec).state != FEC_PQ_JOB_DONE && ((u).pq_codec).state != FEC_PQ_JOB_FAILED
 }
 
-// The job's unit is still the one it encodes (stp_send_policy_encode_live).
-#local func pq_job_valid(s *Stp_Send_Policy) bool {
-    return (s).pq_job_live != 0 && pq_key_live(s, *(s).pq_job_key)
-}
-
-#local func pq_job_cancel(s *Stp_Send_Policy) void {
-    (s).encode_prewarm = 0
-    if (s).pq_job_live == 0 { return }
-    fec_pq_encode_job_free(*(s).pq_job)
-    (s).pq_job_live = 0
-    var index uint64 = 0
-    for index < ((s).q).source_count && stp_send_at[Stp_Send_Source](((s).q).sources, index) != (s).pq_job_source {
-        index += 1
+// A live unit of the queue whose encoder is still being built, or null. Scanned only
+// when the job being driven settles or goes away.
+#local func pq_next_job(s *Stp_Send_Policy) *Stp_Send_Unit {
+    var q *Stp_Send_Queue = (s).q
+    var i uint64 = (q).unit_live
+    for i < (q).unit_count {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        if pq_building(u) { return u }
+        i = (u).pool_next
     }
-    if index < ((s).q).source_count { stp_send_source_unref((s).q, index) }
-    (s).pq_job_source = null
-    (s).pq_job_unit = null
+    return null
 }
 
-// Start building the encoder of u (dropping any other job or encoder).
-#local func pq_job_start(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, key *Stp_Wh_Cache_Key) bool {
-    pq_job_cancel(s)
-    if (s).pq_have != 0 { fec_pq_encoder_free(*(s).pq_enc); (s).pq_have = 0 }
-    if !fec_pq_encode_job_new(*(s).pq_job, (source).data, (source).len, (u).offset, (u).len, (u).width) {
+// Start building u's encoder (Rust FecEncoderState::start). The unit holds its source,
+// so the job's bytes outlive it.
+#local func pq_job_start(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source) bool {
+    var j *FecPqEncodeJob = (wh3_alloc(sizeof(FecPqEncodeJob).(uint64))).(*FecPqEncodeJob)
+    if j == null { return false }
+    if !fec_pq_encode_job_new(j, (source).data, (source).len, (u).offset, (u).len, (u).width) {
+        wh3_free(j, sizeof(FecPqEncodeJob).(uint64))
         return false
     }
-    (source).refs += 1
-    (s).pq_job_live = 1
-    (s).pq_job_key = (key).*
-    (s).pq_job_unit = u
-    (s).pq_job_source = source
+    (u).pq_codec = j
+    if !pq_building((s).pq_drive) { (s).pq_drive = u }
     return true
 }
 
-// Advance the job within budget: STP_WH_SUCCESS once the encoder is ready,
-// STP_WH_BUSY while it builds, STP_WH_ERROR if it failed (the job is gone).
-#local func pq_job_run(s *Stp_Send_Policy, budget *Wh3Budget) uint64 {
-    var r uint64 = fec_pq_encode_job_run(*(s).pq_job, budget)
-    if r == WH3_JOB_PENDING { return STP_WH_BUSY }
-    if r != WH3_JOB_READY || !fec_pq_encode_job_finish(*(s).pq_job, *(s).pq_enc) {
-        pq_job_cancel(s)
-        return STP_WH_ERROR
-    }
-    (s).pq_key = (s).pq_job_key
-    (s).pq_have = 1
-    pq_job_cancel(s)
-    return STP_WH_SUCCESS
-}
-
-// Rust fec_encode_service: one step of the encoder build; true while it still runs.
+// Rust fec_encode_service: one step of an encoder build, the waiting repair's unit
+// first; true while a build still runs afterwards.
 #local func pq_job_drive(s *Stp_Send_Policy) bool {
-    if (s).pq_job_live == 0 { (s).encode_prewarm = 0; return false }
-    if !pq_job_valid(s) { pq_job_cancel(s); return false }
+    var u *Stp_Send_Unit = (s).pq_drive
+    if (s).pq_waiting != 0 && pq_building((s).pq_wait) { u = (s).pq_wait }
+    if !pq_building(u) {
+        u = pq_next_job(s)
+        (s).pq_drive = u
+        if u == null { (s).encode_prewarm = 0; return false }
+    }
     var budget Wh3Budget = wh3_budget_steps(1)
-    return pq_job_run(s, *budget) == STP_WH_BUSY
+    fec_pq_encode_job_run((u).pq_codec, *budget)
+    if !pq_building((s).pq_drive) { (s).pq_drive = pq_next_job(s) }
+    if (s).pq_drive == null { (s).encode_prewarm = 0; return false }
+    return true
 }
 
-// Free the PQ encoder and any job (connection close).
+// Connection close: free every unit's encoder.
 func stp_send_policy_pq_release(s *Stp_Send_Policy) void {
-    pq_job_cancel(s)
-    if (s).pq_have != 0 { fec_pq_encoder_free(*(s).pq_enc); (s).pq_have = 0 }
+    var q *Stp_Send_Queue = (s).q
+    for var i uint64 = 0; i < (q).unit_count {
+        stp_send_unit_pq_codec_free(stp_send_at[Stp_Send_Unit]((q).units, i))
+        i += 1
+    }
+    (s).pq_drive = null
+    (s).pq_wait = null
+    (s).pq_waiting = 0
 }
 
 // Rust start_fec_group: once a large unit's symbols go out, start building its
-// encoder, stepped by stp_send_policy_encode_drive. Only into a free policy: one
-// encoder and one job per policy, and a live unit's encoder or job stays.
+// encoder, stepped by stp_send_policy_encode_drive.
 #local func pq_prestart(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source) void {
     if (s).incremental == 0 || (u).k <= STP_PQ_INLINE_MAX_BLOCKS { return }
-    if (u).width == 0 || (s).pq_job_live != 0 { return }
-    if (s).pq_have != 0 && pq_key_live(s, *(s).pq_key) { return }
-    var key Stp_Wh_Cache_Key
-    pq_unit_key(s, u, source, *key)
-    if pq_job_start(s, u, source, *key) { (s).encode_prewarm = 1 }
+    if (u).width == 0 || (u).pq_codec != null { return }
+    if pq_job_start(s, u, source) { (s).encode_prewarm = 1 }
 }
 
 // PQ unit symbol id into s.symbol (Rust fec_pq Encoder): a source symbol is the unit's
-// bytes; a repair symbol comes from the unit's encoder. The encoder of a unit of up
+// bytes; a repair symbol comes from the unit's own encoder. The encoder of a unit of up
 // to 256 blocks is built at once on first repair; a larger unit's is a budgeted job
 // started with its first source symbol (Rust start_fec_group) and stepped by
 // stp_send_policy_encode_drive within the send tick's slice, so building it never
 // stalls sending. A repair asked for before it is ready reports STP_WH_BUSY.
 #local func pq_encode(s *Stp_Send_Policy, u *Stp_Send_Unit, source *Stp_Send_Source, id uint64) uint64 {
     if (u).width == 0 || (s).symbol_capacity < (u).width { return STP_WH_INVALID_INPUT }
-    var key Stp_Wh_Cache_Key
-    pq_unit_key(s, u, source, *key)
-    var have = (s).pq_have != 0 && stp_wh_cache_key_equal(*(s).pq_key, *key)
-    var building = (s).pq_job_live != 0 && stp_wh_cache_key_equal(*(s).pq_job_key, *key)
-    var sliced = (s).incremental != 0 && (u).k > STP_PQ_INLINE_MAX_BLOCKS
     if id < (u).k {
         var off uint64 = id * (u).width
         var n uint64 = stp_math_min((u).width, (u).len - off)
@@ -872,28 +843,22 @@ func stp_send_policy_pq_release(s *Stp_Send_Policy) void {
         (s).scratch_written = n
         return STP_WH_SUCCESS
     }
-    if !have {
-        if !building {
-            // Another live unit's encoder is being built: let it finish first, or two
-            // units asking in turn would restart each other's job for ever.
-            if pq_job_valid(s) {
-                (s).encode_prewarm = 0
-                (s).pq_waiting = 1
-                return STP_WH_BUSY
-            }
-            if !pq_job_start(s, u, source, *key) { return STP_WH_INVALID_INPUT }
-        }
-        if sliced {
+    if (u).pq_codec == null && !pq_job_start(s, u, source) { return STP_WH_INVALID_INPUT }
+    if pq_building(u) {
+        if (s).incremental != 0 && (u).k > STP_PQ_INLINE_MAX_BLOCKS {
             (s).encode_prewarm = 0
             (s).pq_waiting = 1
+            (s).pq_wait = u
             return STP_WH_BUSY
         }
         var budget Wh3Budget = wh3_budget_unlimited()
-        var r uint64 = pq_job_run(s, *budget)
-        if r != STP_WH_SUCCESS { return STP_WH_ERROR }
+        fec_pq_encode_job_run((u).pq_codec, *budget)
+        if (s).pq_drive == u { (s).pq_drive = pq_next_job(s) }
     }
+    if ((u).pq_codec).state != FEC_PQ_JOB_DONE { return STP_WH_ERROR }
     (s).pq_waiting = 0
-    var n uint64 = fec_pq_encoder_block_into(*(s).pq_enc, id.(uint32), (s).symbol, (s).symbol_capacity)
+    (s).pq_wait = null
+    var n uint64 = fec_pq_encoder_block_into(*((u).pq_codec).enc, id.(uint32), (s).symbol, (s).symbol_capacity)
     if n == 0 { return STP_WH_ERROR }
     (s).scratch_written = n
     return STP_WH_SUCCESS

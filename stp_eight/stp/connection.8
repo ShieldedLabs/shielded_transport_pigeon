@@ -481,7 +481,7 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             return false
         }
         var index uint64 = (u).source
-        if (((((p).encode_phase != 0) || ((p).encode_ready != 0)) && (((p).encode_key).source == (source).(uint64))) || (((p).pq_job_live != 0) && ((p).pq_job_source == source))) {
+        if (((((p).encode_phase != 0) || ((p).encode_ready != 0)) && (((p).encode_key).source == (source).(uint64))) || (((p).pq_drive != null) && (((p).pq_drive).source == index))) {
             stp_send_policy_encode_cancel(p)
             (p).encode_rescue = (0).(uint64)
             (p).encode_unit = null
