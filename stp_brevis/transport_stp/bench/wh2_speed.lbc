@@ -1,0 +1,77 @@
+// Wirehair V2 encoder build speed: the synchronous build (stp_wh_create +
+// stp_wh_encoder_feed) against the resumable work machine (create_begin +
+// feed_begin stepped with quota 64), same input, median of R runs.
+//   wh2_speed [K,K,..] [S] [R]
+// Linux only (stp_linux_clock). build: ./build.sh transport_stp/bench/wh2_speed.lbc /tmp/wh2s
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = wh2s_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../../fulcra/stp_linux_native.lbc"
+#invocā "../wirehair/codec.lbc"
+
+variābilis @n8 base; variābilis n64 base_bytes; variābilis n64 used;
+
+prōcēdūra now(-> n64;) { #refer stp_linux_clock(1,); }
+prōcēdūra take(n64 n; -> @n8;)
+{
+    @n8 p = base% + (@n8)used%;
+    used% = used% + ((n + 63) & (0 - 64));
+    sī used% > base_bytes% { print("test region exhausted\n",); cli_exit(2,); }
+    #refer p;
+}
+prōcēdūra list([]n8 a; []n64 out; -> n64;)
+{
+    n64 n = 0; n64 v = 0; n1 any = 0;
+    dum n64 i = 0; i <= a.m {
+        sī i < a.m && a[i]% >= '0' && a[i]% <= '9' { v = v * 10 + (a[i]% - '0'); any = 1; }
+        nisī { sī any { out[n]% = v; n += 1; } v = 0; any = 0; }
+        i += 1;
+    }
+    #refer n;
+}
+prōcēdūra median([]n64 v; n64 n; -> n64;)
+{
+    dum n64 i = 1; i < n {
+        n64 x = v[i]%; n64 j = i;
+        dum j > 0 && v[j - 1]% > x { v[j]% = v[j - 1]%; j -= 1; }
+        v[j]% = x; i += 1;
+    }
+    #refer v[n / 2]%;
+}
+prōcēdūra wh2s_main()
+{
+    [][]n8 a = cli_args();
+    base_bytes% = 0x40000000;
+    @n8 raw = situlā_adlocā_nōn_statūtam<n8,>(circum.situla_data%, base_bytes% + 64,).i;
+    base% = raw + (@n8)((64 - ((n64)raw & 63)) & 63);
+    []n64 ks = campō_adlocā<n64,>(16,); n64 nk = 3; ks[0]% = 256; ks[1]% = 1444; ks[2]% = 4000;
+    sī a.m > 0 { nk = list(a[0]%, ks,); }
+    n64 s = 1452; sī a.m > 1 { []n64 t = campō_adlocā<n64,>(2,); list(a[1]%, t,); s = t[0]%; }
+    n64 reps = 7; sī a.m > 2 { []n64 t = campō_adlocā<n64,>(2,); list(a[2]%, t,); reps = t[0]%; }
+    print("K S sync_us work_us steps\n",);
+    []n64 ts = campō_adlocā<n64,>(64,); []n64 tw = campō_adlocā<n64,>(64,);
+    dum n64 ki = 0; ki < nk {
+        used% = 0; n64 k = ks[ki]%; n64 len = k * s;
+        @n8 msg = take(len,); n64 x = 88172645463325252;
+        dum n64 i = 0; i < len { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); (msg + (@n8)i)% = (n8)x; i += 1; }
+        n64 wb = stp_wh_workspace_bound(len, s,); @n8 ws = take(wb,);
+        @Stp_Wh_Codec c = (@Stp_Wh_Codec)take(quot_octētī(Stp_Wh_Codec),);
+        @Stp_Wh_Work w = (@Stp_Wh_Work)take(quot_octētī(Stp_Wh_Work),);
+        memoriam_statue([]n8.{.i=(@n8)w;.m=quot_octētī(Stp_Wh_Work);},0,);
+        n64 steps = 0;
+        dum n64 r = 0; r < reps {
+            n64 t0 = now();
+            sī stp_wh_create(c, 1, len, s, ws, wb,) || stp_wh_encoder_feed(c, msg, len,) { print("sync encode failed\n",); cli_exit(1,); }
+            ts[r]% = (now() - t0) / 1000;
+            t0 = now(); steps = 0;
+            n64 b0 = stp_wh_create_begin(w, c, 1, len, s, ws, wb,); sī b0 != 0 && b0 != STP_WH_BUSY { print("create_begin failed\n",); cli_exit(1,); }
+            dum stp_wh_work_step(w, 64,) == STP_WH_BUSY { steps += 1; }
+            n64 b1 = stp_wh_work_status(w,); sī b1 == 0 { b1 = stp_wh_encoder_feed_begin(w, c, msg, len,); } sī b1 != 0 && b1 != STP_WH_BUSY { print("feed_begin failed\n",); cli_exit(1,); }
+            dum stp_wh_work_step(w, 64,) == STP_WH_BUSY { steps += 1; }
+            sī stp_wh_work_status(w,) { print("work encode failed\n",); cli_exit(1,); }
+            tw[r]% = (now() - t0) / 1000;
+            r += 1;
+        }
+        print("{} {} {} {} {}\n", k, s, median(ts, reps,), median(tw, reps,), steps,);
+        ki += 1;
+    }
+}

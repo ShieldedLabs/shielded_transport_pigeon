@@ -359,7 +359,7 @@ prōcēdūra wh_identity_slot(@Stp_Wh_Codec c; n64 id; -> n64;)
 // Generated from the synchronous procedures above and solver/tools/identity.
 // Do not edit this section by hand; regenerate and run --check.
 #vulgā prius STP_WH_BUSY = 10;
-#vulgā prius STP_WH_WORK_BYTES = 512;
+#vulgā prius STP_WH_WORK_BYTES = 16384;
 #vulgā Stp_Wh_Pcg;
 #vulgā Stp_Wh_Row;
 // Zero-initialize Work once. While BUSY its address MUST remain stable (frames
