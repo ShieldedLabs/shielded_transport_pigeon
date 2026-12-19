@@ -32,6 +32,7 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
 | Retention charge = unit bytes; PQ unit quota taken at root seal (delivered enough: forget) | stp.rs retain_fec, p4_seal_retained, segment prefetch copy | send/queue.8 stp_send_lease, stp_send_retain; send/repair.8 stp_send_close_root | 34 MB PQ under receive loss |
 | pqIK3 starts at TU 448 (handshake size); first startup trial below STARTUP_TU | stp.rs new_connected_with_startup (PQ_HANDSHAKE_TU), wire.rs upward_plan `current < STARTUP_TU` | connection.8 protocol_ready, fec/recovery.8 stp_recovery_upward_plan | relay log: first data 448 B |
 | Startup geometry hold: while the guard is active a PQ message whose first unit has K > 8 at S = pq_symbol_bytes(min(len,C), payload, 20/29) does not start; not unsent data; retried when the guard ends, no timer | PROTOCOL.md PQ FEC "Startup geometry hold"; stp.rs pq_startup_geometry_hold, start_message, has_unsent, set_startup_geometry_guard (0ff7628) | send/queue.8 stp_send_pq_geometry_hold, stp_send_start, stp_send_set_geometry_guard; send/fair.8 stp_send_has_unsent; connection.8 exposure refresh | 2 MB at 40 ms RTT: forward datagrams 3998 -> 1891 |
+| Startup trial retry: a lost first 1204 trial (Issued) becomes Retry with no failed-size bound and no upward failure; the retry is due at once (no 500 ms floor), Retry -> RetryIssued; its loss ends startup and guard as an ordinary failure; assessment unresolved through Retry/RetryIssued; cancel drops it | PROTOCOL.md "Startup trial and initial unit assessment"; wire.rs Startup::Retry/RetryIssued, upward_plan, upward_lost; stp.rs finish_upward_probe (0ce7ee7) | fec/recovery.8 stp_recovery_upward_plan, stp_recovery_upward_issued, stp_recovery_upward_finished, stp_recovery_upward_lost; connection_cc.8 stp_connection_cc_finish_upward | startup_retry_test |
 
 ## Progress log
 
@@ -89,6 +90,21 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
      build EE direct 30/30 at 0.75-1.14 s; ER 6/6 0.95-1.01 s, RE 6/6 0.90-1.08 s,
      RR 6/6 0.82-0.98 s.
 - lossy_relay.py: --drop-nth DIR:FIRST:COUNT[:EVERY] for targeted drops.
+- Startup trial retry (Rust 0ce7ee7, PROTOCOL 0a8a43f/efbf9bc): startup states Retry=4 and
+  RetryIssued=5 in fec/recovery.8. tests/startup_retry_test.8 ports
+  pq_starts_at_handshake_tu_ik_at_minimum and the four retry tests. lossy_relay.py
+  --drop-above B is a size black hole. Relay at 20 ms RTT, 1 MB, the first 1204 datagram
+  dropped, times from the first data datagram (drop / retry / first 1452):
+  Eight client -> Rust 10.8 / 59.3 / 82.6 ms (no drop: 1204 at 10.4, 1452 at 30.9);
+  EE IK c2s 10.9 / 57.5 / 77.9, RR 10.9 / 59.7 / 82.6; EE PQ c2s 60.7 / 331.8 / 362.1,
+  RR 74.4 / 346.4 / 376.4; the server's direction (no data until the echo, so its loss
+  is declared later) EE IK 21.1 / 246.6 / 268.4, RR 21.5 / 241.4 / 262.4. Black hole
+  (>= 1204 dropped, Eight client): 1204 lost at 14.0 and 63.1 ms, then 689 at 563 ms.
+  10 MB echo round trip at 20 ms RTT, 5 runs each (drop = first 1204 datagram in each
+  direction, exactly one drop per direction per run; all passed), min / median / max ms:
+  IK none EE 712 / 736 / 914, RR 629 / 658 / 895; IK drop EE 713 / 774 / 883,
+  RR 678 / 699 / 1203; PQ none EE 700 / 724 / 1329, RR 607 / 635 / 777; PQ drop
+  EE 934 / 957 / 1060, RR 865 / 908 / 1213.
 
 ## Guides (notes)
 
