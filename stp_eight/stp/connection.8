@@ -477,11 +477,16 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             continue
         }
         var source *Stp_Send_Source = stp_send_source_at(q, (u).source)
+        // The frame header the packet builder uses; a PQ symbol that goes as a piece train at the
+        // new size still fits (Rust next_fragment pq_piece_train; Brevis connection.lbc).
+        var seg bool = (u).len < (source).len
         var header uint64 = (21).(uint64)
-        if ((u).len < (source).len) {
-            header = (37).(uint64)
+        if seg { header = (37).(uint64) }
+        if (q).pq != 0 {
+            header = (20).(uint64)
+            if seg { header = (29).(uint64) }
         }
-        if ((header + (u).width) <= (c).shrink_payload) {
+        if (((header + (u).width) <= (c).shrink_payload) || (((q).pq != 0) && stp_send_pq_piece_train((u).width, (c).shrink_payload, header))) {
             (c).shrink_cursor += (1).(uint64)
             continue
         }
@@ -503,6 +508,40 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
             if (((c).send).codec_owner == (c).shrink_queue) {
                 ((c).send).codec_owner = ((c).send).count
             }
+        }
+        // Rust next_fragment: a unit too wide for the new TU is not the end of its message. A
+        // retained unit (repairs only) is dropped; the unit sending originals restarts over the
+        // same extent under a fresh unit ID at the current width (PROTOCOL.md "TU-shrink
+        // replanning"), a whole message from its start under a fresh message ID. Only when the TU
+        // no longer carries a symbol of a segmented message is the message abandoned.
+        if (((q).active != index) || ((q).unit != (c).shrink_cursor)) {
+            stp_send_drop_unit(q, (c).shrink_cursor)
+            (c).shrink_cursor += (1).(uint64)
+            continue
+        }
+        var restart bool = true
+        if seg {
+            if (q).pq != 0 {
+                restart = stp_send_pq_symbol(STP_PQ_UNIT_CAP, (c).shrink_payload, (29).(uint64)) != 0
+            } else {
+                restart = (c).shrink_payload >= (37).(uint64) + STP_MIN_SYMBOL_BYTES
+            }
+        } else {
+            var old_root uint64 = (source).root
+            restart = stp_send_id_acquire((q).ids, *((source).root))
+            if restart {
+                if ((((p).planner).have_root != 0) && (((p).planner).root == old_root)) {
+                    ((p).planner).have_root = (0).(uint64)
+                }
+                (source).root_live = (1).(uint64)
+            }
+        }
+        if restart {
+            stp_send_cancel(q)
+            (q).unit = (q).unit_count
+            stp_send_drop_unit(q, (c).shrink_cursor)
+            (c).shrink_cursor += (1).(uint64)
+            continue
         }
         (source).release_reason = STP_SOURCE_RELEASE_UNSENDABLE
         var bytes uint64 = (source).charged
