@@ -1120,8 +1120,11 @@ prōcēdūra stp_connection_service(@Stp_Connection c; n64 now; -> n64;)
    c.pacing_granted%+=c.startup_packets%;
    c.network_seed%=c.cc.startup_rtt_ns%; c.pacing_remaining%=c.pacing_granted%;
    stp_connection_sr_service(c,now,);
+   // The send tick's startup geometry guard snapshot (Rust set_startup_geometry_guard): a PQ head
+   // held by it is released, and counts as unsent data again, once the guard has ended.
+   n64 geometry_guard=(n64)stp_recovery_geometry_guard(c.cc.recovery,);
    dum n64 qi=0; qi<c.send.count% {
-      @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,); q.now%=now; q.rtt_ns%=c.cc.rtt_mean%*100000; q.forget_rtt_ns%=c.cc.srtt_ns%; stp_send_p4_service(q,c.cc.p4_feedback_resume_ns%,c.cc.last_ack_ns%,c.cc.in_outage%!=0,); stp_send_reclaim(q,);
+      @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,); q.now%=now; q.geometry_guard%=geometry_guard; sī geometry_guard==0 { q.pq_held%=0; } q.rtt_ns%=c.cc.rtt_mean%*100000; q.forget_rtt_ns%=c.cc.srtt_ns%; stp_send_p4_service(q,c.cc.p4_feedback_resume_ns%,c.cc.last_ack_ns%,c.cc.in_outage%!=0,); stp_send_reclaim(q,);
       q.rate%=stp_cc_rate_mul_div(rate,c.cc.current_tu%-22,1000000,); qi+=1;
    }
    stp_send_fair_set_rate(c.send.queues%,c.send.count%,stp_cc_rate_mul_div(rate,c.cc.current_tu%-22,1000000,),);

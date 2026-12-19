@@ -11,11 +11,16 @@
 #                                tail-drop queue (both directions share it)
 #     --loss P[:SEED]            also drop each datagram with probability P (seeded random,
 #                                independent: the "5% loss" the other STP interop runs use)
+#     --delay MS                 hold every datagram MS (constant, so order is kept), each
+#                                direction: a path with a fixed RTT of 2*MS and no loss
+#     --drop-len LEN             drop the first client->server datagram of exactly LEN bytes
+#                                (a single targeted drop, e.g. a TU trial)
 #     -v                         log every datagram
-# One client. Prints counts at exit.
+# One client. Prints counts at exit (also on SIGTERM); `up_data` / `up_large` count the
+# client->server datagrams of at least 440 / 1204 bytes (DATA and handshake, not ACK-only).
 import socket, sys, time, select, collections, random
 lp, tp, secs = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
-outages = []; burst = None; rate = 0; qcap = 0; verbose = False; loss = 0.0; rng = random.Random(1)
+outages = []; burst = None; rate = 0; qcap = 0; verbose = False; delay = 0.0; drop_len = 0; loss = 0.0; rng = random.Random(1)
 a = sys.argv[4:]; i = 0
 while i < len(a):
     if a[i] == '--outage':
@@ -24,22 +29,30 @@ while i < len(a):
     elif a[i] == '--rate': rate = float(a[i + 1]); i += 2
     elif a[i] == '--queue': qcap = int(a[i + 1]); i += 2
     elif a[i] == '--loss': f = a[i + 1].split(':'); loss = float(f[0]); rng = random.Random(int(f[1]) if len(f) > 1 else 1); i += 2
+    elif a[i] == '--delay': delay = float(a[i + 1]) / 1e3; i += 2
+    elif a[i] == '--drop-len': drop_len = int(a[i + 1]); i += 2
     elif a[i] == '-v': verbose = True; i += 1
     else: raise SystemExit('unknown option ' + a[i])
 end = time.time() + secs
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(('::1', lp))
 u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); u.bind(('::1', 0))
 client = None; first = None; n = collections.Counter()
+import signal; signal.signal(signal.SIGTERM, lambda *_: (print('relay', dict(n), flush=True), sys.exit(0)))  # counts on kill too
 next_burst = {True: None, False: None}; burst_left = {True: 0, False: 0}; burst_at = {True: 0.0, False: 0.0}
-queue = collections.deque(); qbytes = 0; free_at = 0.0
+queue = collections.deque(); qbytes = 0; free_at = 0.0; held = collections.deque()
 def deliver(up, d):
+    if delay: held.append((time.time() + delay, up, d))
+    else: forward(up, d)
+def forward(up, d):
     if up: u.sendto(d, ('::1', tp)); n['up'] += 1
     elif client: s.sendto(d, client); n['down'] += 1
 while time.time() < end:
     timeout = 0.05
     if queue: timeout = max(0.0, min(timeout, free_at - time.time()))
+    if held: timeout = max(0.0, min(timeout, held[0][0] - time.time()))
     r, _, _ = select.select([s, u], [], [], timeout)
     now = time.time()
+    while held and held[0][0] <= now: _, hu, hd = held.popleft(); forward(hu, hd)
     while queue and free_at <= now:
         up, d = queue.popleft(); qbytes -= len(d); deliver(up, d)
         if queue: free_at += len(queue[0][1]) * 8 / rate
@@ -48,6 +61,8 @@ while time.time() < end:
         if up: client = addr
         if first is None: first = now
         if up: n['up_seen'] += 1
+        if up and len(d) >= 440: n['up_data'] += 1; n['up_large'] += len(d) >= 1204; n['up_max'] = max(n['up_max'], len(d))
+        if up and drop_len and len(d) == drop_len and not n['dropped_len']: n['dropped_len'] += 1; n['dropped'] += 1; continue
         for k, o in enumerate(outages):
             if isinstance(o[0], str) and up and n['up_seen'] == int(o[0][1:]): outages[k] = (now - first, o[1], o[2])
         t = now - first; drop = any(not isinstance(st, str) and st <= t < st + du and w in ('both', 'up' if up else 'down') for st, du, w in outages)

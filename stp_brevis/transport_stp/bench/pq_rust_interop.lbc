@@ -94,7 +94,7 @@ prōcēdūra size_of(n64 i; -> n64;)
       }
       adfirmā(stp_try_connect(sctx,me,to,),);
    }
-   n1 sent=0; n64 retries=0; n1 retry=0;
+   n1 sent=0; n64 retries=0; n1 retry=0; n64 sent_at=0;
    dum done<count {
       sī stp_now()>deadline { fail("timeout",); }
       stp_linux_pump_ingest(sctx,64,stp_now()+1000000,);
@@ -102,7 +102,7 @@ prōcēdūra size_of(n64 i; -> n64;)
       sī server==0 && connected && sent==0 {
          n64 n=size_of(done,); []n8 want=[]n8.{.i=built[done]%;.m=n;};
          []n8 b=stp_alloc(sctx,n,); memoriam_duplicā(b[0:n],want[0:n],);
-         sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; }
+         sī stp_send_message(sctx,hash.i,b[0:n],) { sent=1; sent_at=stp_now(); }
          stp_free(sctx,b.i,);
       }
       @Stp_Endpoint_Event ev=stp_next_event(sctx,);
@@ -142,7 +142,7 @@ prōcēdūra size_of(n64 i; -> n64;)
             aliter sī ev.data.m%!=n { print("echo {} size {} want {} byte0 {} byte1 {}\n",done,ev.data.m%,n,ev.data%[0]%,ev.data%[1]%,); fail("echo size",); }
             nisī {
             dum n64 j=0; j<n { sī ev.data%[j]%!=want[j]% { fail("echo bytes",); } j+=1; }
-            print("echo {} ok {} bytes\n",done,n,); done+=1; sent=0;
+            print("echo {} ok {} bytes in {} ms\n",done,n,(stp_now()-sent_at)/1000000,); done+=1; sent=0;
             }
          }
       }
