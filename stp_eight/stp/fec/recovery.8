@@ -240,7 +240,8 @@ func stp_recovery_upward_plan(r *StpRecovery, current uint64, last uint64, failu
             due = stp_math_max((r).upward_after, stp_math_add(last, stp_recovery_upward_retry_delay(failures)))
         }
     }
-    if ((((r).startup == 0) && (current == STP_RECOVERY_SMALL)) && (last == 0)) {
+    // The initial TU is the minimum, or the 448-byte handshake size for pqIK3 (Rust current < STARTUP_TU).
+    if ((((r).startup == 0) && (current < (1204).(uint64))) && (last == 0)) {
         size = (1204).(uint64)
     } else if ((((r).startup == 2) && (current == 1204)) && (size == 1452)) {
         due = stp_math_max((r).upward_after, last)

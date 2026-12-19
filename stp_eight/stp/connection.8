@@ -806,6 +806,12 @@ func stp_connection_init(c *Stp_Connection, cfg *Stp_Connection_Config, now uint
         return
     }
     stp_connection_cc_init_ready(*((c).cc), now, (((c).config).incremental != 0))
+    // pqIK3 starts at the handshake datagram size, not the minimum TU: this endpoint's
+    // own direction already carried 448-byte handshake datagrams (Rust stp.rs
+    // new_connected_with_startup, PQ_HANDSHAKE_TU). The minimum stays the probing floor.
+    if c.association.magic1 == STP_PQ3_MAGIC1 && ((c).cc).current_tu == STP_RECOVERY_SMALL {
+        ((c).cc).current_tu = STP_PQ_HANDSHAKE_TU
+    }
     stp_connection_rate_cap(c)
     ((c).cc).expected_send_bytes_per_second = ((c).config).expected_send_bytes_per_second
     (c).network_pacing_ns = now
@@ -1981,6 +1987,7 @@ func stp_connection_upward_deadline(c *Stp_Connection, now uint64) uint64 {
 // thread, so the pass state is per thread; stp_connection_decode_pass_begin
 // starts a pass.
 const STP_FEC_DECODE_SLICE_NS uint64 = 250000
+const STP_PQ_HANDSHAKE_TU uint64 = 448 // every pqIK3 handshake datagram
 #thread var stp_decode_pass uint64 = 1
 #thread var stp_decode_pass_seen uint64 = 0
 #thread var stp_decode_pass_start uint64 = 0
