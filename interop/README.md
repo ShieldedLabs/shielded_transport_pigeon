@@ -39,6 +39,9 @@ No random independent loss: PROTOCOL.md forbids it in tests. `relay.py` is a cop
                                                  per message, then PASS
 
 - `STP_PQ=1` selects pqIK3; the Brevis peer has no environment and takes modes `sp` / `cp`.
+- Server address other than `::1` (as under `stp_sim`): Rust and C clients read `$PEER_IP`;
+  the Brevis client takes it as a 6th argument after DELAY_MS; the Eight peer takes bind and
+  server addresses as its 6th and 7th arguments.
 - Keys: a 32-byte secret, byte i = i + base (server 101, client 1). Noise IK uses it as
   the X25519 private key. pqIK3 expands it with ChaCha20 (key = secret, nonce 0,
   blocks 0 and 1) to the 128-byte identity seed, as Rust

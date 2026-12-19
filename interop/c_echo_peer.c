@@ -5,7 +5,7 @@
  *   c_echo_peer s MYPORT PEERPORT COUNT [DRAIN_MS]   listen on [::]:MYPORT, echo
  *                                                    COUNT messages, linger, PASS
  *   c_echo_peer c MYPORT PEERPORT SIZE[,SIZE...] [DELAY_MS]
- *                                                    connect to [::1]:PEERPORT, send
+ *                                                    connect to [::1]:PEERPORT (or [$PEER_IP]), send
  *                                                    each message, check its echo
  *
  * MYPORT is unused by the client (the core binds an ephemeral port; relays
@@ -21,6 +21,7 @@
  * is sent again: the C API's documented contract for the session layer.
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -196,7 +197,12 @@ int main(int argc, char **argv)
     key(101, ssecret, sseed);
     cx_endpoint ep;
     memset(&ep, 0, sizeof ep);
-    ep.host.a[15] = 1; /* ::1 */
+    /* the server's address: ::1, or $PEER_IP (an IPv6 literal, as the Rust peer takes it) */
+    const char *peer_ip = getenv("PEER_IP");
+    if (!peer_ip || inet_pton(AF_INET6, peer_ip, ep.host.a) != 1) {
+        memset(ep.host.a, 0, sizeof ep.host.a);
+        ep.host.a[15] = 1;
+    }
     ep.port = (uint16_t)atoi(argv[3]);
     if (pq) {
         static cx_pq_identity peer;
