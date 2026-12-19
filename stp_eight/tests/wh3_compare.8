@@ -1,0 +1,376 @@
+// Wirehair V3 (PQ profile) numbers in the form of stp_rust/examples/wh3_compare.rs,
+// plus a check of every decoder entry point. Single thread.
+//   wh3_compare fail [K,K,..] [trials-scale]   same trials and seeds as Rust: the histograms must match
+//   wh3_compare speed [K,K,..] [S,S,..]
+//   wh3_compare modes [K,K,..] [trials]        deferred, budgeted, in-place, encoder-plan and job decodes
+using #import _ "../stp/wirehair3/wirehair3"
+using #import _ "wh3_util"
+#import fmt "format"
+#import os "os"
+#import time "time"
+
+var failures uint64 = 0
+func fail(what string) void {
+    failures += 1
+    if failures <= 40 { fmt.Println("FAIL {}", what) }
+}
+
+func now_ns() uint64 {
+    var c = time.Counter()
+    var f = time.CounterFrequency()
+    return (c / f) * 1000000000 + (c % f) * 1000000000 / f
+}
+func parse_list(s string, out *Wh3VecU64) void {
+    var v uint64 = 0
+    var seen = false
+    for var i ssize = 0; i < s.count {
+        var ch = s[i]
+        if ch >= '0' && ch <= '9' { v = v * 10 + (ch - '0').(uint64); seen = true }
+        else if ch == ',' { if seen { wh3_v64_push(out, v) }; v = 0; seen = false }
+        i += 1
+    }
+    if seen { wh3_v64_push(out, v) }
+}
+// x / 10^d with d decimals.
+func fixed(x uint64, d uint64) string {
+    var p uint64 = 1
+    for var i uint64 = 0; i < d { p *= 10; i += 1 }
+    var frac = fmt.Sprint("{}", x % p + p)
+    return fmt.Sprint("{}.{}", x / p, frac[1:])
+}
+
+func trials_for(k uint64, scale_pct uint64) uint64 {
+    var t uint64 = 120
+    if k <= 128 { t = 20000 } else if k <= 1000 { t = 4000 } else if k <= 10000 { t = 600 }
+    return wh3_max(t * scale_pct / 100, 10)
+}
+
+func pq_message(seed uint64, len uint64) Wh3VecU8 {
+    var v Wh3VecU8
+    wh3_v8_resize(*v, len, 0)
+    var r Xs
+    r.s = seed
+    for var i uint64 = 0; i < len { v.p[i] = xs_next(*r).(uint8); i += 1 }
+    return v
+}
+
+// ---- fail: Rust's loss trials, same seeds.
+func run_fail(ks *Wh3VecU64, scale_pct uint64) void {
+    fmt.Println("K trials fail@K+0 fail@K+1 fail@K+2 extra_sum max_extra beyond16 secs")
+    for var q uint64 = 0; q < ks.n {
+        var k = ks.p[q]
+        var s uint64 = 64
+        var len = k * s
+        var desc Wh3Descriptor
+        wh3_descriptor_new_pq(*desc, len, s.(uint32))
+        var msg = pq_message(0x9E37_79B9_7F4A_7C15 ^ k, len)
+        var enc Wh3Encoder
+        if wh3_encoder_new(*enc, *desc, msg.p, len) != WH3_OK { fail("fail: encoder"); return }
+        var trials = trials_for(k, scale_pct)
+        var hist [18]uint64
+        for var h uint64 = 0; h < 18 { hist[h] = 0; h += 1 }
+        var t0 = now_ns()
+        var buf [64]uint8
+        var dec Wh3Decoder
+        var have = false
+        for var t uint64 = 0; t < trials {
+            var lr Xs
+            lr.s = ((t + 1) * 0xD1B5_4A32_D192_ED03 ^ (k << 32)) | 1
+            var nd Wh3Decoder
+            if have { wh3_decoder_new_reusing(*nd, *desc, 16, *dec) } else { wh3_decoder_new(*nd, *desc, 16) }
+            dec = nd
+            have = true
+            var pushed uint64 = 0
+            var id uint32 = 0
+            var extra uint64 = 0
+            for {
+                if xs_next(*lr) % 100 < 50 { id += 1; continue }
+                var n uint64 = 0
+                wh3_encoder_emit_packet_into(*enc, id, buf.data, 64, *n)
+                id += 1
+                pushed += 1
+                var st = wh3_decoder_push_packet(*dec, id - 1, buf.data, n)
+                if st == WH3_DECODED { extra = pushed - k; break }
+                if st != WH3_NEED_MORE { extra = 17; break }
+                if pushed >= k + 17 { extra = 17; break }
+            }
+            if extra < 17 {
+                var out = wh3_alloc(len).([*]uint8)
+                if wh3_decoder_recover_into(*dec, out, len) != WH3_OK || !wh3_bytes_eq(out, msg.p, len) { fail(fmt.Sprint("fail K={} trial {}: wrong message", k, t)) }
+                wh3_free(out, len)
+            }
+            hist[wh3_min(extra, 17)] += 1
+            t += 1
+        }
+        if have { wh3_decoder_free(*dec) }
+        var secs = (now_ns() - t0) / 100000000
+        var f [3]uint64
+        for var e uint64 = 0; e < 3 {
+            f[e] = 0
+            for var j = e + 1; j < 18 { f[e] += hist[j]; j += 1 }
+            e += 1
+        }
+        var sum uint64 = 0; var max uint64 = 0
+        for var e uint64 = 0; e < 18 { if e < 17 { sum += e * hist[e] }; if hist[e] > 0 { max = e }; e += 1 }
+        fmt.Println("{} {} {} {} {} {} {} {} {}", k, trials, f[0], f[1], f[2], sum, max, hist[17], fixed(secs, 1))
+        wh3_encoder_free(*enc); wh3_v8_free(*msg)
+        q += 1
+    }
+}
+
+// ---- speed: Encoder::new, K/4 repairs, decode of a 10% loss pattern + recover_into.
+func median(v *Wh3VecU64) uint64 {
+    // Insertion sort: a few thousand entries at most.
+    for var i uint64 = 1; i < v.n {
+        var x = v.p[i]
+        var j = i
+        for j > 0 && v.p[j - 1] > x { v.p[j] = v.p[j - 1]; j -= 1 }
+        v.p[j] = x
+        i += 1
+    }
+    return v.p[v.n / 2]
+}
+func run_speed(ks *Wh3VecU64, ss *Wh3VecU64) void {
+    fmt.Println("K S enc_new_ms enc_MB/s repair_emit_MB/s dec_ms dec_MB/s reps")
+    for var a uint64 = 0; a < ss.n {
+        var s = ss.p[a]
+        for var b uint64 = 0; b < ks.n {
+            var k = ks.p[b]
+            var len = k * s
+            var desc Wh3Descriptor
+            wh3_descriptor_new_pq(*desc, len, s.(uint32))
+            var msg = pq_message(0x1234_5678_9ABC_DEF1 ^ k, len)
+            var reps = wh3_min(wh3_max(1000000000 / wh3_max(len, 1), 9), 4000)
+            var enc_t Wh3VecU64
+            for var r uint64 = 0; r < reps {
+                var t = now_ns()
+                var e Wh3Encoder
+                if wh3_encoder_new(*e, *desc, msg.p, len) != WH3_OK { fail("speed: encoder"); return }
+                wh3_v64_push(*enc_t, now_ns() - t)
+                wh3_encoder_free(*e)
+                r += 1
+            }
+            var enc Wh3Encoder
+            wh3_encoder_new(*enc, *desc, msg.p, len)
+            var nrep = wh3_max(k / 4, 1)
+            var buf = wh3_alloc(s).([*]uint8)
+            var t = now_ns()
+            var rr uint64 = 0
+            for now_ns() - t < 300000000 || rr < nrep {
+                for var i uint64 = 0; i < nrep { var n uint64 = 0; wh3_encoder_emit_packet_into(*enc, (k + i).(uint32), buf, s, *n); i += 1 }
+                rr += nrep
+            }
+            var emit_ns = now_ns() - t
+            var emit_mbs = rr * s * 1000 / emit_ns
+            // decode: 10% systematic loss, repairs fill in.
+            var lr Xs
+            lr.s = 0xABCD_EF01_2345_6789 ^ k
+            var ids Wh3VecU32
+            for var i uint64 = 0; i < k { if xs_next(*lr) % 10 != 0 { wh3_v32_push(*ids, i.(uint32)) }; i += 1 }
+            var lost = k - ids.n
+            for var i uint64 = 0; i < lost + 20 { wh3_v32_push(*ids, (k + i).(uint32)); i += 1 }
+            var pk = wh3_alloc(ids.n * s).([*]uint8)
+            var pl Wh3VecU64
+            for var i uint64 = 0; i < ids.n { var n uint64 = 0; wh3_encoder_emit_packet_into(*enc, ids.p[i], pk + i * s, s, *n); wh3_v64_push(*pl, n); i += 1 }
+            var out = wh3_alloc(len).([*]uint8)
+            var dec_t Wh3VecU64
+            for var r uint64 = 0; r < reps {
+                var t1 = now_ns()
+                var d Wh3Decoder
+                wh3_decoder_new(*d, *desc, 16)
+                for var i uint64 = 0; i < ids.n {
+                    if wh3_decoder_push_packet(*d, ids.p[i], pk + i * s, pl.p[i]) == WH3_DECODED { break }
+                    i += 1
+                }
+                if wh3_decoder_recover_into(*d, out, len) != WH3_OK { fail("speed: recover") }
+                wh3_v64_push(*dec_t, now_ns() - t1)
+                wh3_decoder_free(*d)
+                r += 1
+            }
+            if !wh3_bytes_eq(out, msg.p, len) { fail("speed: decoded message differs") }
+            var e = median(*enc_t)
+            var d = median(*dec_t)
+            fmt.Println("{} {} {} {} {} {} {} {}", k, s, fixed(e / 1000, 3), len * 1000 / e, emit_mbs, fixed(d / 1000, 3), len * 1000 / d, reps)
+            wh3_free(out, len); wh3_free(pk, ids.n * s); wh3_free(buf, s)
+            wh3_v32_free(*ids); wh3_v64_free(*pl); wh3_v64_free(*enc_t); wh3_v64_free(*dec_t)
+            wh3_encoder_free(*enc); wh3_v8_free(*msg)
+            b += 1
+        }
+        a += 1
+    }
+}
+
+// ---- modes: every decoder entry point against the blocking push_packet.
+const M_BLOCK = 0      // push_packet (the reference)
+const M_DEFERRED = 1   // new_deferred + push_packet_deferred + run_solve in 3-step slices
+const M_IN_PLACE = 2   // push_in_place / push_packet_deferred + run_solve_in_place
+const M_PLAN = 3       // run_solve_with_plan with the encoder's plan
+const M_IN_PLACE_PLAN = 4
+const M_SOLVE_IN_PLACE = 5 // blocking solve_in_place
+const NMODES = 6
+
+// Runs one trial in mode m; returns the packets used (0: not by K+17).
+func mode_trial(m uint64, desc *Wh3Descriptor, enc *Wh3Encoder, plan *Wh3EncoderPlan, msg *Wh3VecU8, seed uint64) uint64 {
+    var k = desc.block_count.(uint64)
+    var sb = desc.block_bytes.(uint64)
+    var len = desc.message_bytes
+    var dec Wh3Decoder
+    if m == M_DEFERRED { wh3_decoder_new_deferred(*dec, desc, 16) } else { wh3_decoder_new(*dec, desc, 16) }
+    var ip = wh3_alloc(len).([*]uint8)
+    var buf = wh3_alloc(sb).([*]uint8)
+    var lr Xs
+    lr.s = seed | 1
+    // Odd trials lose under 1% (the encoder-plan solve applies), even ones 10-59%.
+    var loss = 10 + xs_next(*lr) % 50
+    var tiny = (seed >> 7) & 1 != 0
+    if tiny { loss = 0 }
+    var pushed uint64 = 0
+    var id uint32 = 0
+    var used uint64 = 0
+    for pushed < k + 17 {
+        var r = xs_next(*lr)
+        if (tiny && r % 1000 < 7) || (!tiny && r % 100 < loss) { id += 1; continue }
+        var n uint64 = 0
+        wh3_encoder_emit_packet_into(enc, id, buf, sb, *n)
+        pushed += 1
+        var st uint64 = 0
+        var in_place = m == M_IN_PLACE || m == M_IN_PLACE_PLAN || m == M_SOLVE_IN_PLACE
+        if in_place && id.(uint64) < k {
+            wh3_copy(ip + id.(uint64) * sb, buf, n)
+            st = wh3_decoder_push_in_place(*dec, id)
+        } else if m == M_BLOCK {
+            st = wh3_decoder_push_packet(*dec, id, buf, n)
+        } else {
+            st = wh3_decoder_push_packet_deferred(*dec, id, buf, n)
+        }
+        id += 1
+        if wh3_is_err(st) { fail(fmt.Sprint("mode {} push: {}", m, wh3_error_name(st))); break }
+        if m == M_DEFERRED {
+            var calls uint64 = 0
+            for wh3_decoder_solve_pending(*dec) {
+                var b = wh3_budget_steps(3)
+                st = wh3_decoder_run_solve(*dec, *b)
+                calls += 1
+                if wh3_is_err(st) { break }
+            }
+        } else if m == M_IN_PLACE {
+            var b = wh3_budget_unlimited()
+            st = wh3_decoder_run_solve_in_place(*dec, ip, len, *b)
+        } else if m == M_PLAN {
+            for wh3_decoder_solve_pending_with_plan(*dec) {
+                var b = wh3_budget_steps(2)
+                st = wh3_decoder_run_solve_with_plan(*dec, plan, *b)
+                if wh3_is_err(st) { break }
+            }
+        } else if m == M_IN_PLACE_PLAN {
+            for wh3_decoder_solve_pending_with_plan(*dec) {
+                var b = wh3_budget_steps(5)
+                st = wh3_decoder_run_solve_in_place_with_plan(*dec, plan, ip, len, *b)
+                if wh3_is_err(st) { break }
+            }
+        } else if m == M_SOLVE_IN_PLACE {
+            st = wh3_decoder_solve_in_place(*dec, ip, len)
+        }
+        if wh3_is_err(st) { fail(fmt.Sprint("mode {} solve: {}", m, wh3_error_name(st))); break }
+        if st == WH3_DECODED { used = pushed; break }
+    }
+    if used != 0 {
+        if m == M_IN_PLACE || m == M_IN_PLACE_PLAN || m == M_SOLVE_IN_PLACE {
+            if !wh3_bytes_eq(ip, msg.p, len) { fail(fmt.Sprint("mode {} K={}: in-place message differs", m, k)) }
+        } else {
+            wh3_zero(ip, len)
+            if wh3_decoder_recover_into(*dec, ip, len) != WH3_OK || !wh3_bytes_eq(ip, msg.p, len) { fail(fmt.Sprint("mode {} K={}: message differs", m, k)) }
+            // One block through recover_block too.
+            var bid = (seed % k).(uint32)
+            var bl = wh3_descriptor_packet_bytes(desc, bid).(uint64)
+            if wh3_decoder_recover_block(*dec, bid, buf, sb) != WH3_OK || !wh3_bytes_eq(buf, msg.p + bid.(uint64) * sb, bl) { fail(fmt.Sprint("mode {} K={}: block {} differs", m, k, bid)) }
+        }
+    }
+    wh3_free(ip, len); wh3_free(buf, sb)
+    wh3_decoder_free(*dec)
+    return used
+}
+
+func run_modes(ks *Wh3VecU64, trials uint64) void {
+    fmt.Println("K trials | per mode: decoded@K+0 @K+1 @K+2 (block deferred in_place plan in_place_plan solve_in_place) | job_ok")
+    for var q uint64 = 0; q < ks.n {
+        var k = ks.p[q]
+        var s uint64 = 64
+        var desc Wh3Descriptor
+        wh3_descriptor_new_pq(*desc, k * s - 5, s.(uint32))
+        var len = desc.message_bytes
+        var msg = pq_message(0x5151_7777 ^ k, len)
+        var enc Wh3Encoder
+        var plan Wh3EncoderPlan
+        if wh3_encoder_plan_new(*plan, *desc) != WH3_OK || wh3_encoder_with_plan(*enc, *plan, msg.p, len) != WH3_OK { fail("modes: encoder"); return }
+        // EncoderJob in small budgets must give the same packets.
+        var job Wh3EncoderJob
+        wh3_encoder_job_new(*job, *desc, msg.p, len)
+        for {
+            var b = wh3_budget_steps(4)
+            if wh3_encoder_job_run(*job, *b) != WH3_JOB_PENDING { break }
+        }
+        var job_ok = 0
+        var je Wh3Encoder
+        if wh3_encoder_job_into_encoder(*job, *je) {
+            var x = wh3_alloc(s).([*]uint8); var y = wh3_alloc(s).([*]uint8)
+            job_ok = 1
+            for var i uint64 = 0; i < 40 {
+                var id = (i * 7919 % (2 * k + 3)).(uint32)
+                var nx uint64 = 0; var ny uint64 = 0
+                wh3_encoder_emit_packet_into(*enc, id, x, s, *nx); wh3_encoder_emit_packet_into(*je, id, y, s, *ny)
+                if nx != ny || !wh3_bytes_eq(x, y, nx) { job_ok = 0 }
+                i += 1
+            }
+            wh3_free(x, s); wh3_free(y, s)
+            wh3_encoder_free(*je)
+        } else { wh3_encoder_job_free(*job) }
+        if job_ok == 0 { fail(fmt.Sprint("modes K={}: EncoderJob", k)) }
+        var at [NMODES][3]uint64
+        for var m uint64 = 0; m < NMODES { at[m][0] = 0; at[m][1] = 0; at[m][2] = 0; m += 1 }
+        for var t uint64 = 0; t < trials {
+            var seed = (t + 1) * 0x9E37_79B9_7F4A_7C15 ^ k
+            var ref uint64 = 0
+            for var m uint64 = 0; m < NMODES {
+                var u = mode_trial(m, *desc, *enc, *plan, *msg, seed)
+                if m == M_BLOCK { ref = u }
+                // Solves on the decoder's own plan see the same matrix as push_packet.
+                if (m == M_DEFERRED || m == M_IN_PLACE || m == M_SOLVE_IN_PLACE) && u != ref { fail(fmt.Sprint("modes K={} trial {} mode {}: decoded at {} vs {}", k, t, m, u, ref)) }
+                if u == 0 && m != M_BLOCK && ref != 0 { fail(fmt.Sprint("modes K={} trial {} mode {}: no decode", k, t, m)) }
+                for var e uint64 = 0; e < 3 { if u != 0 && u <= k + e { at[m][e] += 1 }; e += 1 }
+                m += 1
+            }
+            t += 1
+        }
+        var line = fmt.Sprint("{} {} |", k, trials)
+        for var m uint64 = 0; m < NMODES { line = fmt.Sprint("{} {}/{}/{}", line, at[m][0], at[m][1], at[m][2]); m += 1 }
+        fmt.Println("{} | {} | plan solves {}", line, job_ok, wh3_plan_solves)
+        wh3_plan_solves = 0
+        wh3_encoder_free(*enc); wh3_encoder_plan_free(*plan); wh3_v8_free(*msg)
+        q += 1
+    }
+}
+
+func main(args []string) void {
+    var ks Wh3VecU64
+    var mode = "fail"
+    if args.count > 1 { mode = args[1] }
+    if args.count > 2 { parse_list(args[2], *ks) } else { parse_list("2,16,128,1000,10000,60000", *ks) }
+    if mode == "fail" {
+        var scale Wh3VecU64
+        if args.count > 3 { parse_list(args[3], *scale) } else { wh3_v64_push(*scale, 100) }
+        run_fail(*ks, scale.p[0])
+    } else if mode == "speed" {
+        var ss Wh3VecU64
+        if args.count > 3 { parse_list(args[3], *ss) } else { parse_list("576,1408", *ss) }
+        run_speed(*ks, *ss)
+    } else if mode == "modes" {
+        var tr Wh3VecU64
+        if args.count > 3 { parse_list(args[3], *tr) } else { wh3_v64_push(*tr, 200) }
+        run_modes(*ks, tr.p[0])
+    } else {
+        fmt.Println("usage: wh3_compare fail [Ks] [scale%] | speed [Ks] [Ss] | modes [Ks] [trials]")
+        os.Exit(2)
+    }
+    if failures != 0 { fmt.Println("wh3_compare: {} FAILURES", failures); os.Exit(1) }
+}
