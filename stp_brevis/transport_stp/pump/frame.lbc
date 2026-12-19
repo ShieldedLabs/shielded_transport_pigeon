@@ -567,10 +567,17 @@ prōcēdūra frame_service(@Stp_Frame_Pump pump; @Stp_Raw_Ring tx_ring; n64 unti
             sī tx.kind%!=1 { #prōcēde; }
          }
       }
+      n1 sliced=0;
+      sī visited { @Stp_Connection sc=(@Stp_Connection)p.connection%; sī sc.encode_slice_ran% { sc.encode_slice_ran%=0; sliced=stp_send_multi_encode_runnable(sc.send,); } }
       pump.peer_started%=0; used+=1; pump.work%+=1; e.pump_current%=0;
       sī progressed { pump.sweep_progress%=1; now=pump.io.clock%(); quiet=0; } aliter sī 1 { quiet+=1; }
       sī visited { frame_classify(pump,e,p,now,); } aliter sī 1 { frame_active_remove(pump,e,p,); frame_idle_set(e,p,0,); }
       stp_endpoint_flush(e,);
+      // This visit took a fresh 400 us encode slice and encode work is still pending.
+      // Like Rust's pump pass, end the epoch so the driver writes the queued datagrams
+      // and ingests received ones (ACKs) before the next slice; looping on encode work
+      // until `until` would hold both back.
+      sī sliced { pump.wakeup_ns%=now; #refer; }
    }
 }
 // Owner-only tuning of the idle slow lane; zero keeps the current value.

@@ -122,7 +122,14 @@
             @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, j,); n64 next = u.pool_next%; q.unit_visits% += 1;
             sī (u.state% == 3 || u.state% == 4) && u.source% == i && u.policy% == 4 && u.sealed% == 0 {
                u.sealed% = 1; stp_send_delay_deadline(q, u,);
-               stp_send_delay_done(q, j,);
+               // Rust p4_seal_retained: a unit delivered enough (or otherwise done) is
+               // forgotten; one still needed takes its quota lease of its own bytes now,
+               // or is forgotten when the quota has no room. A startup-retained unit
+               // holds its lease from its start.
+               sī stp_send_delay_done(q, j,) == 0 && u.charge% == 0 && u.sr% == 0 {
+                  sī stp_send_lease_room(q, u.len%,) { stp_send_lease_take(q, u, u.len%,); }
+                  aliter sī 1 { stp_send_drop_unit(q, j,); }
+               }
             } j = next;
          } #refer 1;
       } i += 1;
