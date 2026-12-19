@@ -1,7 +1,7 @@
 // Exact default SendQueues service-clock + (debt,tier,scheduled_bytes) selection.
 #invocā "queue.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info; #vulgā Stp_Risk_Trace;
 #invocā "framing.lbc"
 #invocā "../wire.lbc"
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account; #vulgā Stp_Send_Source; #vulgā Stp_Send_Unit; #vulgā Stp_Send_Ids; #vulgā Stp_Send_Frame;

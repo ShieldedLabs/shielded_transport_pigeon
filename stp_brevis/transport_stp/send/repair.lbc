@@ -3,7 +3,7 @@
 #invocā "../fec_pq.lbc"
 #invocā "queue.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info; #vulgā Stp_Risk_Trace;
 #invocā "framing.lbc"
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account;
 #vulgā Stp_Send_Source;

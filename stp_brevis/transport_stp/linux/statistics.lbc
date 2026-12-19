@@ -2,7 +2,7 @@
 // boundary. OS telemetry sampling remains in linux/loop.lbc.
 #invocā "../endpoint_statistics.lbc"
 #vulgā Stp_Applications; #vulgā Stp_Rate_Limits; #vulgā Stp_Rate_Share; #vulgā Stp_Pool; #vulgā Stp_Pool_Window; #vulgā Stp_Pool_Gate; #vulgā Stp_Pool_Conn; #vulgā Stp_Out_Total; #vulgā Stp_Receive_Cap;
-#vulgā Stp_Connection_Stats; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
+#vulgā Stp_Connection_Stats; #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info; #vulgā Stp_Risk_Trace;
 #vulgā Stp_Endpoint; #vulgā Stp_Endpoint_Key; #vulgā Stp_Endpoint_Peer; #vulgā Stp_Endpoint_Address;
 #vulgā Stp_Endpoint_Identity; #vulgā Stp_Endpoint_Listen; #vulgā Stp_Endpoint_Event; #vulgā Stp_Endpoint_Buffer; #vulgā Stp_Endpoint_Ledger; #vulgā Stp_Endpoint_Lane; #vulgā Stp_Send_Account;
 #vulgā Stp_Port; #vulgā Stp_Ring; #vulgā Stp_Ready; #vulgā Stp_Network_Wake;

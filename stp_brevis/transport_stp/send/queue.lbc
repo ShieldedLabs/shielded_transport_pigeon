@@ -3,7 +3,7 @@
 #invocā "../wire.lbc"
 #invocā "../fec_pq.lbc"
 #invocā "../statistics.lbc"
-#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info;
+#vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info; #vulgā Stp_Risk_Trace;
 #invocā "../../fulcra/stp_atomic.lbc"
 #invocā "../../fulcra/stp_wait.lbc"
 #vulgā Stp_Send_Ids;

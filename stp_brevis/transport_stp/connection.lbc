@@ -120,6 +120,11 @@
 }
 // Snapshot is a copy: provisional receive bursts and an unfinished caller service
 // grant are projected without modifying cumulative state. Endpoint adds thread CPU.
+// Rust startup_retain_default: STP_STARTUP_RETAIN=0 in the process environment turns startup
+// retention off for new connections (the Linux endpoint reads it, linux/loop.lbc); Rust
+// SendQueues::set_startup_retain is stp_connection_set_startup_retain (messages started from now on).
+#vulgā variābilis n64 stp_startup_retain_off;
+#vulgā prōcēdūra stp_connection_set_startup_retain(@Stp_Connection c; n64 enabled;) { c.sr_enabled% = enabled != 0; }
 #vulgā prōcēdūra stp_connection_stats(@Stp_Connection c; @Stp_Connection_Stats out;)
 {
    memoriam_mōvē<Stp_Connection_Stats,>([]Stp_Connection_Stats.{.i=out;.m=1;},[]Stp_Connection_Stats.{.i=c.stats;.m=1;},); stp_rx_seq_tracker_provisional(c.rx_tracker,out,);
@@ -402,7 +407,7 @@ prōcēdūra stp_connection_queue_config_valid(@Stp_Connection_Queue_Config q; -
    sī stp_send_multi_init(c.send,(@n8)policies,queues,count,)==0 { stp_receiver_clear(c.rx,); #refer 0; }
    c.network_pacing_ns%=now; c.quiet_since_ns%=now; c.ack_timer%=0xffff_ffff_ffff_ffff; c.ack_sequence%=STP_ACK_SPACE;
    c.idle_probe_stage%=0; c.idle_probe_last_ns%=now; c.idle_probe_app_frontier%=0; stp_pool_conn_init(c.pool,);
-   stp_risk_send_init(c.risk_send,); c.risk_window_limited%=0; c.risk_app_entries%=c.cc.telemetry.cc_app_limited_entries%; c.risk_charge%=0; c.sr_enabled%=1; c.sr_over%=0; c.sr_timed_out%=0; c.sr_stall_ns%=0; c.sr_mark_ns%=0; c.sr_peak_bytes%=0;
+   stp_risk_send_init(c.risk_send,); c.risk_window_limited%=0; c.risk_app_entries%=c.cc.telemetry.cc_app_limited_entries%; c.risk_charge%=0; c.sr_enabled%=stp_startup_retain_off%==0; c.sr_over%=0; c.sr_timed_out%=0; c.sr_stall_ns%=0; c.sr_mark_ns%=0; c.sr_peak_bytes%=0;
    c.last_sent_data_ns%=now; c.last_could_send_ns%=now; c.last_maintenance_ns%=now; c.send_tu%=c.cc.current_tu%; c.shrink_phase%=0; c.shrink_repeat%=0; c.initialized%=1; #refer 1;
 }
 prōcēdūra stp_connection_protocol_ready(@Stp_Connection c; n64 now;)
