@@ -17,6 +17,26 @@
 static const cx_ns idle_ladder[] = {
     CX_MS(250), CX_MS(500), CX_MS(1000), CX_MS(2000), CX_MS(4000), CX_MS(4000)
 };
+/* Rust stp.rs splitmix64 */
+static uint64_t splitmix64(uint64_t x)
+{
+    uint64_t z = x + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+/* Rust a3d8208 (probe_sent): each gap is jittered to [3/4, 5/4) of the
+ * ladder step by a hash of the send time. The exact ladder is commensurate
+ * with periodic burst loss (a 50 ms schedule): once one probe hit a burst,
+ * every later one did, and the outage never ended. */
+static cx_ns outage_gap(cx_ns step, cx_ns now)
+{
+    uint64_t half = (uint64_t)step / 2;
+    if (half == 0) half = 1;
+    return step - step / 4 + (cx_ns)(splitmix64((uint64_t)now) % half);
+}
+
 static const cx_ns outage_ladder[] = {
     CX_MS(250), CX_MS(500), CX_MS(1000), CX_MS(2000), CX_MS(3900)
 };
@@ -209,7 +229,7 @@ void stp_live_service(stp_assoc *a, cx_ns now)
             if (!stp_alive(a)) return;
             a->outage_refused = a->xmit_refused;    /* platform refused it: see stp_live_send_ready */
             int st = a->outage_step < 4 ? a->outage_step : 4;
-            a->outage_next = now + outage_ladder[st];
+            a->outage_next = now + outage_gap(outage_ladder[st], now);
             a->outage_step++;
         }
         return;
