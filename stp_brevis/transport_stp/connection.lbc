@@ -255,8 +255,11 @@ prōcēdūra stp_connection_tu_recover(@Stp_Connection c; n64 budget; -> n1;)
       @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,c.shrink_cursor%,); work+=1;
       sī u.state%==0 { c.shrink_cursor%+=1; #prōcēde; }
       @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(q.sources%,u.source%,);
-      n64 header=21; sī u.len%<source.len% { header=37; }
-      sī header+u.width%<=c.shrink_payload% { c.shrink_cursor%+=1; #prōcēde; }
+      // The frame header the packet builder uses (queue.lbc stp_send_peek); a PQ symbol that
+      // goes as a piece train at the new size still fits (Rust next_fragment pq_piece_train).
+      n1 seg=u.len%<source.len%; n64 header=21; sī seg { header=37; }
+      sī q.pq% { header=20; sī seg { header=29; } }
+      sī header+u.width%<=c.shrink_payload% || (q.pq% && stp_pq_piece_train(u.width%,c.shrink_payload%,header,)) { c.shrink_cursor%+=1; #prōcēde; }
       // A staged ledger belongs to an uncommitted framing packet, never to
       // cancellation. Normal prepared/duplicate guards above drain it first.
       sī q.queued_staged% { #refer 0; }
@@ -267,6 +270,20 @@ prōcēdūra stp_connection_tu_recover(@Stp_Connection c; n64 budget; -> n1;)
       }
       sī p.have_codec% && p.codec_key.source%==(n64)source {
          p.have_codec%=0; p.codec_stamp%=0; sī c.send.codec_owner%==c.shrink_queue% { c.send.codec_owner%=c.send.count%; }
+      }
+      // Rust next_fragment: a unit too wide for the new TU is not the end of its message. A
+      // retained unit (repairs only) is dropped; the unit sending originals restarts over the
+      // same extent under a fresh unit ID at the current width (PROTOCOL.md: same-range restart
+      // after a TU shrink), a whole message from its start under a fresh message ID. Only when
+      // the TU no longer carries a symbol of a segmented message is the message abandoned.
+      sī q.active%!=index || q.unit%!=c.shrink_cursor% { stp_send_drop_unit(q,c.shrink_cursor%,); c.shrink_cursor%+=1; #prōcēde; }
+      n1 restart=1;
+      sī seg { sī q.pq% { restart=stp_pq_symbol_bytes(STP_PQ_UNIT_CAP,c.shrink_payload%,29,)!=0; } nisī { restart=c.shrink_payload%>=37+q.min_block%; } }
+      sī restart && seg==0 { n64 old_root=source.root%; restart=stp_send_id_acquire(q.ids%,source.root,);
+         sī restart { sī p.planner.have_root% && p.planner.root%==old_root { p.planner.have_root%=0; } source.root_live%=1; } }
+      sī restart {
+         stp_send_cancel(q,); q.unit%=q.unit_count%; stp_send_drop_unit(q,c.shrink_cursor%,);
+         c.shrink_cursor%+=1; #prōcēde;
       }
       source.release_reason%=STP_SOURCE_RELEASE_UNSENDABLE;
       n64 bytes=source.charged%; q.filled%-=bytes; source.charged%=0;
