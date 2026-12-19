@@ -1,0 +1,1319 @@
+// The matrix plan and solve (Rust stp_rust/src/wirehair3/solver.rs): peels,
+// eliminates and checks rank on the coefficient bits alone, and records the
+// block work on a tape (tape.8). Ported step for step so that the peel order,
+// the inactive count and so every verdict match the Rust codec.
+using #import _ "kernels"
+using #import _ "prf"
+using #import _ "tape"
+using #import _ "gj"
+using #import _ "pencil"
+
+// Solve results (Option<Result<(), SolveError>> in Rust).
+const WH3_SOLVE_PENDING sint64 = -1
+const WH3_SOLVE_OK sint64 = 0
+const WH3_SOLVE_RANK_DEFICIENT sint64 = 1
+const WH3_SOLVE_BAD_SEED sint64 = 2
+const WH3_SOLVE_TOO_MANY_INACTIVE sint64 = 3
+
+// Static per-descriptor graph: parameters, keys and the precode/tags.
+type Wh3Graph struct {
+    pm Wh3PcParams
+    keys Wh3PrfKeys
+    pre Wh3Precode
+}
+func wh3_graph_free(g *Wh3Graph) void { wh3_precode_free(*g.pre) }
+func wh3_graph_clone(dst *Wh3Graph, src *Wh3Graph) void {
+    dst.pm = src.pm; dst.keys = src.keys
+    wh3_precode_clone(*dst.pre, *src.pre)
+}
+
+const WH3_ACTIVE uint8 = 0
+const WH3_PEELED uint8 = 1
+const WH3_INACTIVE uint8 = 2
+
+// Packed pairs: order entries (v << 32 | r), pivots (col << 32 | row).
+#inline func wh3_hi32(x uint64) uint64 { return x >> 32 }
+#inline func wh3_lo32(x uint64) uint64 { return x & 0xFFFF_FFFF }
+
+// Reusable scratch for a plan; buffers keep their capacity across calls.
+type Wh3Workspace struct {
+    pass2_ops Wh3VecU32
+    row_off Wh3VecU32
+    row_cols Wh3VecU32
+    col_off Wh3VecU32
+    col_rows Wh3VecU32
+    row_hot Wh3VecU64
+    col_fill Wh3VecU32
+    row_used Wh3VecU8
+    col_state Wh3VecU8
+    col_uidx Wh3VecU32
+    queue Wh3VecU32
+    order Wh3VecU64
+    inactive Wh3VecU32
+    fbits Wh3VecU64
+    hcol_a Wh3VecU64
+    hcol_b Wh3VecU64
+    hmask_a Wh3VecU64
+    hmask_b Wh3VecU64
+    hsrc Wh3VecU32
+    hpat Wh3VecU8
+    resid_rows Wh3VecU32
+    dense Wh3VecU64
+    heavy_a Wh3VecU64
+    heavy_b Wh3VecU64
+    gj Wh3GjWs
+    bucket_bits Wh3VecU64
+    tmp_cols Wh3VecU32
+    row_pos Wh3VecU32
+    bkt_off Wh3VecU32
+    bkt_cur Wh3VecU32
+    bkt_cols Wh3VecU32
+    scratch Wh3VecU8
+    tape Wh3Tape
+    last_inactive uint64
+    out_cols Wh3VecU32
+    out_mask Wh3VecU64
+}
+func wh3_ws_free(ws *Wh3Workspace) void {
+    wh3_v32_free(*ws.pass2_ops); wh3_v32_free(*ws.row_off); wh3_v32_free(*ws.row_cols)
+    wh3_v32_free(*ws.col_off); wh3_v32_free(*ws.col_rows); wh3_v64_free(*ws.row_hot)
+    wh3_v32_free(*ws.col_fill); wh3_v8_free(*ws.row_used); wh3_v8_free(*ws.col_state)
+    wh3_v32_free(*ws.col_uidx); wh3_v32_free(*ws.queue); wh3_v64_free(*ws.order)
+    wh3_v32_free(*ws.inactive); wh3_v64_free(*ws.fbits); wh3_v64_free(*ws.hcol_a)
+    wh3_v64_free(*ws.hcol_b); wh3_v64_free(*ws.hmask_a); wh3_v64_free(*ws.hmask_b)
+    wh3_v32_free(*ws.hsrc); wh3_v8_free(*ws.hpat); wh3_v32_free(*ws.resid_rows)
+    wh3_v64_free(*ws.dense); wh3_v64_free(*ws.heavy_a); wh3_v64_free(*ws.heavy_b)
+    wh3_gjws_free(*ws.gj); wh3_v64_free(*ws.bucket_bits); wh3_v32_free(*ws.tmp_cols)
+    wh3_v32_free(*ws.row_pos); wh3_v32_free(*ws.bkt_off); wh3_v32_free(*ws.bkt_cur)
+    wh3_v32_free(*ws.bkt_cols); wh3_v8_free(*ws.scratch); wh3_tape_free(*ws.tape)
+    wh3_v32_free(*ws.out_cols); wh3_v64_free(*ws.out_mask)
+}
+
+// The matrix facts of a finished plan that give single blocks of the final D
+// from the state before pass 2.
+type Wh3DirectForm struct {
+    fbits Wh3VecU64
+    uw uint64
+    n uint64
+    inactive Wh3VecU32
+    col_state Wh3VecU8
+}
+func wh3_direct_free(f *Wh3DirectForm) void {
+    wh3_v64_free(*f.fbits); wh3_v32_free(*f.inactive); wh3_v8_free(*f.col_state)
+}
+func wh3_direct_bytes(f *Wh3DirectForm) uint64 { return f.fbits.n * 8 + f.inactive.n * 4 + f.col_state.n }
+
+// Width (words) of F slab j for uw words per column.
+#inline func wh3_slab_w(uw uint64, j uint64) uint64 { return wh3_next_pow2(wh3_min(uw - 8 * j, 8)) }
+#inline func wh3_fbits_words(uw uint64) uint64 {
+    var last = wh3_div_ceil(uw, 8) - 1
+    return 8 * last + wh3_slab_w(uw, last)
+}
+// dst (uw words) ^= the F words of column c.
+func wh3_xor_frow(dst [*]uint64, fbits [*]uint64, n uint64, uw uint64, c uint64) void {
+    var ns = wh3_div_ceil(uw, 8)
+    for var j uint64 = 0; j < ns {
+        var sw = wh3_slab_w(uw, j)
+        var src = fbits + n * 8 * j + c * sw
+        var hi = wh3_min(8 * j + 8, uw)
+        for var x = 8 * j; x < hi { dst[x] ^= src[x - 8 * j]; x += 1 }
+        j += 1
+    }
+}
+
+// Pushes, on the op open on tape, the sources whose XOR is the XOR of the
+// final D over cols (SENTINEL skipped). mask is scratch.
+func wh3_direct_push_sum(f *Wh3DirectForm, tape *Wh3Tape, cols [*]uint32, ncols uint64, mask *Wh3VecU64) void {
+    wh3_v64_zeroed(mask, f.uw)
+    for var q uint64 = 0; q < ncols {
+        var c = cols[q]
+        if c != WH3_SENTINEL {
+            wh3_xor_frow(mask.p, f.fbits.p, f.n, f.uw, c.(uint64))
+            if f.col_state.p[c] != WH3_INACTIVE { wh3_tape_push_src(tape, c) }
+        }
+        q += 1
+    }
+    for var w uint64 = 0; w < f.uw {
+        var m = mask.p[w]
+        for m != 0 {
+            wh3_tape_push_src(tape, f.inactive.p[w * 64 + wh3_ctz(m)])
+            m &= m - 1
+        }
+        w += 1
+    }
+}
+
+// Adds F slab rows of columns c0.. (tag coordinates tc, 3 per column, count
+// columns) to their three tag buckets.
+func wh3_bucket_slab(sw uint64, bb [*]uint64, fb [*]uint64, tc [*]uint8, count uint64, m uint64, c0 uint64) void {
+    for var i uint64 = 0; i < count {
+        var c = c0 + i
+        var src = fb + c * sw
+        for var axis uint64 = 0; axis < 3 {
+            var b = axis * m + tc[i * 3 + axis].(uint64)
+            var dst = bb + b * sw
+            for var k uint64 = 0; k < sw { dst[k] ^= src[k]; k += 1 }
+            axis += 1
+        }
+        i += 1
+    }
+}
+
+// One F slab pass over peel steps order[lo..hi]: F[v] = XOR of F over the row.
+func wh3_sym_slab(sw uint64, fb [*]uint64, order [*]uint64, lo uint64, hi uint64, row_off [*]uint32, row_cols [*]uint32) void {
+    var acc [8]uint64
+    for var i = lo; i < hi {
+        var v = wh3_hi32(order[i])
+        var r = wh3_lo32(order[i])
+        for var t uint64 = 0; t < sw { acc[t] = 0; t += 1 }
+        for var e = row_off[r].(uint64); e < row_off[r + 1].(uint64) {
+            var src = fb + row_cols[e].(uint64) * sw
+            for var t uint64 = 0; t < sw { acc[t] ^= src[t]; t += 1 }
+            e += 1
+        }
+        var dst = fb + v * sw
+        for var t uint64 = 0; t < sw { dst[t] = acc[t]; t += 1 }
+        i += 1
+    }
+}
+
+// End of a chunk of order[lo..] whose rows cost base + per_entry * entries.
+func wh3_chunk_order(ws *Wh3Workspace, lo uint64, budget *sint64, base sint64, per_entry sint64) uint64 {
+    var len = ws.order.n
+    var hi = lo
+    for hi < len {
+        var r = wh3_lo32(ws.order.p[hi])
+        budget.* -= base + per_entry * (ws.row_off.p[r + 1] - ws.row_off.p[r]).(sint64)
+        hi += 1
+        if budget.* <= 0 { break }
+    }
+    return hi
+}
+
+// Phases of the plan job, in order.
+const WH3_PH_START uint8 = 0
+const WH3_PH_ROWS uint8 = 1
+const WH3_PH_PRE_ROWS uint8 = 2
+const WH3_PH_COL_ALLOC uint8 = 3
+const WH3_PH_COL_PREFIX uint8 = 4
+const WH3_PH_COL_FILL uint8 = 5
+const WH3_PH_PEEL_SETUP uint8 = 7
+const WH3_PH_PEEL_DEG1 uint8 = 8
+const WH3_PH_PEEL_HUBS uint8 = 9
+const WH3_PH_PEEL uint8 = 10
+const WH3_PH_PEEL_TAIL uint8 = 11
+const WH3_PH_UIDX uint8 = 12
+const WH3_PH_SYMBOLIC uint8 = 13
+const WH3_PH_PASS1_INIT uint8 = 14
+const WH3_PH_PASS1 uint8 = 15
+const WH3_PH_RESID_SCAN uint8 = 16
+const WH3_PH_RESID uint8 = 17
+const WH3_PH_FWEIGHT uint8 = 18
+const WH3_PH_HEAVY uint8 = 19
+const WH3_PH_HEAVY_FIN uint8 = 20
+const WH3_PH_HEAVY_RHS uint8 = 21
+const WH3_PH_GJ_START uint8 = 22
+const WH3_PH_GJ uint8 = 23
+const WH3_PH_PENCIL uint8 = 24
+const WH3_PH_PASS2 uint8 = 25
+const WH3_PH_DONE uint8 = 26
+const WH3_PH_PIVROWS uint8 = 27
+const WH3_PH_FBITS uint8 = 28
+const WH3_PH_LOAD_POS uint8 = 29
+const WH3_PH_BKT_COUNT uint8 = 30
+const WH3_PH_BKT_FILL uint8 = 31
+const WH3_PH_BKT_REC uint8 = 32
+const WH3_PH_PASS1_END uint8 = 33
+const WH3_PH_OUT_SUPP uint8 = 34
+const WH3_PH_OUT_DIRECT uint8 = 35
+
+const WH3_C_ROW sint64 = 40
+const WH3_C_ENTRY sint64 = 2
+const WH3_C_PEEL_ITER sint64 = 20
+const WH3_C_PEEL_TOUCH sint64 = 10
+const WH3_C_RECORD sint64 = 25
+
+// ---- Peeling with inactivation (exact port of upstream run_inactivation_peel).
+// Peel row state: degree in the high 32 bits, XOR of the active columns in
+// the low 32. Dead rows have degree DEAD.
+const WH3_DEAD uint64 = 0xFFFF
+
+type Wh3PeelState struct {
+    mrx uint64
+    deg1 Wh3VecU32
+    pkt_head uint64
+    pkt_tail uint64
+    pre_top uint64
+    parent Wh3VecU32 // i32 values stored as u32
+    next Wh3VecU32   // i32 values stored as u32
+    val Wh3VecU32
+    bucket [24]sint64
+    peak uint64
+    live Wh3VecU32
+    live_ready bool
+    u_buf Wh3VecU32
+}
+func wh3_peel_free(st *Wh3PeelState) void {
+    wh3_v32_free(*st.deg1); wh3_v32_free(*st.parent); wh3_v32_free(*st.next)
+    wh3_v32_free(*st.val); wh3_v32_free(*st.live); wh3_v32_free(*st.u_buf)
+}
+#inline func wh3_par(st *Wh3PeelState, x uint64) sint64 { return (st.parent.p[x].(sint32)).(sint64) }
+func wh3_peel_find(st *Wh3PeelState, x0 uint64) uint64 {
+    var x = x0
+    for wh3_par(st, x) >= 0 {
+        var p = st.parent.p[x].(uint64)
+        if wh3_par(st, p) >= 0 { st.parent.p[x] = st.parent.p[p] }
+        x = st.parent.p[x].(uint64)
+    }
+    return x
+}
+
+// Kills column v (peeled or inactivated): updates its live rows, queues rows
+// that reach degree 1 and unions the active columns of rows reaching degree 2.
+func wh3_peel_kill(st *Wh3PeelState, ws *Wh3Workspace, v uint64) uint64 {
+    ws.col_state.p[v] = WH3_INACTIVE
+    var row_hot = ws.row_hot.p
+    for var idx = ws.col_off.p[v].(uint64); idx < ws.col_off.p[v + 1].(uint64) {
+        var r = ws.col_rows.p[idx].(uint64)
+        idx += 1
+        var hot = row_hot[r]
+        var d = hot >> 32
+        if d == 0 || d == WH3_DEAD { continue }
+        var nd = d - 1
+        hot = (hot - (1.(uint64) << 32)) ^ v
+        row_hot[r] = hot
+        if nd == 1 {
+            if r < st.mrx {
+                st.deg1.p[st.pkt_tail] = r.(uint32)
+                st.pkt_tail += 1
+            } else {
+                st.deg1.p[st.deg1.n - 1 - st.pre_top] = r.(uint32)
+                st.pre_top += 1
+            }
+        } else if nd == 2 {
+            var a uint32 = 0xFFFF_FFFF
+            for var i = ws.row_off.p[r].(uint64); i < ws.row_off.p[r + 1].(uint64) {
+                var c = ws.row_cols.p[i]
+                if ws.col_state.p[c] == WH3_ACTIVE { a = c; break }
+                i += 1
+            }
+            var b = ((hot & 0xFFFF_FFFF).(uint32)) ^ a
+            var ra = wh3_peel_find(st, a.(uint64))
+            var rb = wh3_peel_find(st, b.(uint64))
+            if ra != rb {
+                if wh3_par(st, ra) > wh3_par(st, rb) { var t = ra; ra = rb; rb = t }
+                st.parent.p[ra] = (wh3_par(st, ra) + wh3_par(st, rb)).(uint32)
+                st.parent.p[rb] = ra.(uint32)
+                var sz = (0 - wh3_par(st, ra)).(uint64)
+                var bh = 64 - wh3_clz(sz)
+                var node = st.next.n
+                wh3_v32_push(*st.next, st.bucket[bh].(uint32))
+                wh3_v32_push(*st.val, ra.(uint32))
+                st.bucket[bh] = node.(sint64)
+                if bh > st.peak { st.peak = bh }
+            }
+        }
+    }
+    return (ws.col_off.p[v + 1] - ws.col_off.p[v]).(uint64)
+}
+
+// Main peel loop: 1 finished, 0 inactive count exceeded ucap, -1 to continue.
+func wh3_peel_run(st *Wh3PeelState, ws *Wh3Workspace, n uint64, m_rows uint64, ucap uint64, budget *sint64) sint64 {
+    for {
+        if budget.* <= 0 { return -1 }
+        budget.* -= WH3_C_PEEL_ITER
+        if ws.inactive.n > ucap { return 0 }
+        var row_hot = ws.row_hot.p
+        var deg1_row uint64 = 0xFFFF_FFFF_FFFF_FFFF
+        for st.pkt_head < st.pkt_tail {
+            var r = st.deg1.p[st.pkt_head].(uint64)
+            st.pkt_head += 1
+            if (row_hot[r] >> 32) == 1 { deg1_row = r; break }
+        }
+        if deg1_row == 0xFFFF_FFFF_FFFF_FFFF {
+            for st.pre_top > 0 {
+                st.pre_top -= 1
+                var r = st.deg1.p[m_rows - 1 - st.pre_top].(uint64)
+                if (row_hot[r] >> 32) == 1 { deg1_row = r; break }
+            }
+        }
+        if deg1_row != 0xFFFF_FFFF_FFFF_FFFF {
+            var piv = row_hot[deg1_row] & 0xFFFF_FFFF
+            row_hot[deg1_row] = WH3_DEAD << 32
+            budget.* -= WH3_C_PEEL_TOUCH * wh3_peel_kill(st, ws, piv).(sint64)
+            ws.col_state.p[piv] = WH3_PEELED
+            ws.row_used.p[deg1_row] = 1
+            wh3_v64_push(*ws.order, (piv << 32) | deg1_row)
+            continue
+        }
+
+        var did_dsu = false
+        for st.peak > 0 {
+            var node = st.bucket[st.peak]
+            if node < 0 { st.peak -= 1; continue }
+            st.bucket[st.peak] = (st.next.p[node.(uint64)].(sint32)).(sint64)
+            var v = st.val.p[node.(uint64)].(uint64)
+            if ws.col_state.p[v] != WH3_ACTIVE || wh3_par(st, v) >= 0 { continue }
+            wh3_v32_push(*ws.inactive, v.(uint32))
+            budget.* -= WH3_C_PEEL_TOUCH * wh3_peel_kill(st, ws, v).(sint64)
+            did_dsu = true
+            break
+        }
+        if did_dsu { continue }
+
+        var best_row uint64 = 0xFFFF_FFFF_FFFF_FFFF
+        var best_deg = WH3_DEAD
+        if !st.live_ready {
+            st.live.n = 0
+            for var r uint64 = 0; r < m_rows {
+                var d = row_hot[r] >> 32
+                if d >= 2 && d != WH3_DEAD {
+                    wh3_v32_push(*st.live, r.(uint32))
+                    if d < best_deg { best_deg = d; best_row = r }
+                }
+                r += 1
+            }
+            budget.* -= m_rows.(sint64)
+            st.live_ready = st.live.n <= n
+        } else {
+            budget.* -= st.live.n.(sint64)
+            var w uint64 = 0
+            for var i uint64 = 0; i < st.live.n {
+                var r = st.live.p[i].(uint64)
+                var d = row_hot[r] >> 32
+                if d >= 2 && d != WH3_DEAD {
+                    st.live.p[w] = r.(uint32)
+                    w += 1
+                    if d < best_deg { best_deg = d; best_row = r }
+                }
+                i += 1
+            }
+            st.live.n = w
+        }
+        if best_row == 0xFFFF_FFFF_FFFF_FFFF { return 1 }
+        if ws.row_off.p[best_row + 1] - ws.row_off.p[best_row] > 64 { st.live_ready = false }
+        st.u_buf.n = 0
+        for var i = ws.row_off.p[best_row].(uint64); i < ws.row_off.p[best_row + 1].(uint64) {
+            var c = ws.row_cols.p[i]
+            if ws.col_state.p[c] == WH3_ACTIVE { wh3_v32_push(*st.u_buf, c) }
+            i += 1
+        }
+        var co = ws.col_off.p
+        var ub = st.u_buf.p
+        for var a uint64 = 1; a < st.u_buf.n {
+            var key = ub[a]
+            var kd = co[key + 1] - co[key]
+            var b = a
+            for b > 0 && co[ub[b - 1] + 1] - co[ub[b - 1]] > kd { ub[b] = ub[b - 1]; b -= 1 }
+            ub[b] = key
+            a += 1
+        }
+        row_hot[best_row] = WH3_DEAD << 32
+        for var t uint64 = 1; t < st.u_buf.n {
+            budget.* -= WH3_C_PEEL_TOUCH * wh3_peel_kill(st, ws, ub[t].(uint64)).(sint64)
+            t += 1
+        }
+        var piv = ub[0].(uint64)
+        budget.* -= WH3_C_PEEL_TOUCH * wh3_peel_kill(st, ws, piv).(sint64)
+        ws.col_state.p[piv] = WH3_PEELED
+        for var t uint64 = 1; t < st.u_buf.n { wh3_v32_push(*ws.inactive, ub[t]); t += 1 }
+        ws.row_used.p[best_row] = 1
+        wh3_v64_push(*ws.order, (piv << 32) | best_row)
+    }
+    return -1
+}
+
+// The matrix plan as a resumable computation (Rust PlanJob).
+type Wh3PlanJob struct {
+    phase uint8
+    i uint64
+    has_peel bool
+    peel Wh3PeelState
+    u uint64
+    uw uint64
+    use_buckets bool
+    hgrp uint32
+    per_col bool
+    fweight uint64
+    bucket0 uint32
+    q uint64
+    rhs0 uint32
+    gj Wh3GjRun
+    pivots Wh3VecU64
+    free Wh3VecU64
+    slab uint64
+    outs Wh3VecU32
+    want_outs bool
+    out_direct bool
+    out_srcs uint64
+    out_forced bool
+}
+func wh3_plan_job_init(job *Wh3PlanJob) void { job.* = {0} }
+// A plan for a caller that needs only packets outs[0..nouts] (ids below K).
+func wh3_plan_job_with_outputs(job *Wh3PlanJob, outs [*]uint32, nouts uint64) void {
+    job.* = {0}
+    wh3_v32_reserve(*job.outs, nouts)
+    wh3_copy(job.outs.p, outs, nouts * 4)
+    job.outs.n = nouts
+    job.want_outs = true
+}
+func wh3_plan_job_free(job *Wh3PlanJob) void {
+    wh3_peel_free(*job.peel); wh3_v64_free(*job.pivots); wh3_v64_free(*job.free); wh3_v32_free(*job.outs)
+}
+// Resets a job for a new plan, keeping buffer capacity.
+func wh3_plan_job_reset(job *Wh3PlanJob) void {
+    var peel = job.peel; var pivots = job.pivots; var free = job.free; var outs = job.outs
+    job.* = {0}
+    job.peel = peel; job.pivots = pivots; job.free = free; job.outs = outs
+    job.outs.n = 0
+}
+#inline func wh3_plan_job_done(job *Wh3PlanJob) bool { return job.phase == WH3_PH_DONE }
+// After a finished plan that recorded pass 2: moves what a DirectForm needs out of ws.
+func wh3_plan_take_direct_form(job *Wh3PlanJob, ws *Wh3Workspace, n uint64, f *Wh3DirectForm) void {
+    wh3_direct_free(f)
+    f.fbits = ws.fbits; ws.fbits = {0}
+    f.uw = job.uw
+    f.n = n
+    f.inactive = ws.inactive; ws.inactive = {0}
+    f.col_state = ws.col_state; ws.col_state = {0}
+}
+#inline func wh3_plan_enter(job *Wh3PlanJob, phase uint8) void { job.phase = phase; job.i = 0 }
+
+// Runs plan work until budget is spent (at least one item). Returns
+// WH3_SOLVE_PENDING or a final result. The tape is built in ws.tape.
+func wh3_plan_step(job *Wh3PlanJob, g *Wh3Graph, ids [*]uint32, nids uint64, ws *Wh3Workspace, budget *sint64) sint64 {
+    if job.phase == WH3_PH_DONE { return WH3_SOLVE_OK }
+    var r = wh3_plan_run(job, g, ids, nids, ws, *ws.tape, budget)
+    if r != WH3_SOLVE_PENDING {
+        job.phase = WH3_PH_DONE
+        job.has_peel = false
+    }
+    return r
+}
+
+// The whole plan at once.
+func wh3_plan(g *Wh3Graph, ids [*]uint32, nids uint64, ws *Wh3Workspace) sint64 {
+    var job Wh3PlanJob
+    var r = WH3_SOLVE_PENDING
+    for r == WH3_SOLVE_PENDING {
+        var budget sint64 = 0x7FFF_FFFF_FFFF_FFFF
+        r = wh3_plan_step(*job, g, ids, nids, ws, *budget)
+    }
+    wh3_plan_job_free(*job)
+    return r
+}
+
+func wh3_plan_run(job *Wh3PlanJob, g *Wh3Graph, ids [*]uint32, mrx uint64, ws *Wh3Workspace, tape *Wh3Tape, budget *sint64) sint64 {
+    var pm = *g.pm
+    var n = pm.n
+    var s = pm.s
+    var h = pm.h
+    var m_rows = mrx + s
+    var sd = pm.rule.max_supp_deg
+    var m = pm.tag_m
+    var nb = 3 * m
+    for {
+        var ph = job.phase
+        if ph == WH3_PH_START {
+            wh3_tape_clear(tape, n)
+            tape.nrows = mrx
+            ws.row_off.n = 0
+            ws.row_cols.n = 0
+            wh3_v32_reserve(*ws.row_off, m_rows + 1)
+            wh3_v32_push(*ws.row_off, 0)
+            wh3_v32_reserve(*ws.row_cols, mrx * sd + g.pre.cols.n + sd)
+            ws.row_hot.n = 0
+            wh3_v64_reserve(*ws.row_hot, m_rows)
+            ws.col_off.n = 0
+            wh3_v32_resize(*ws.col_off, n + 2, 0)
+            wh3_plan_enter(job, WH3_PH_ROWS)
+        } else if ph == WH3_PH_ROWS {
+            // Row CSR: packet rows then LDPC rows.
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, mrx, budget, WH3_C_ROW)
+            ws.tmp_cols.n = 0
+            wh3_v32_resize(*ws.tmp_cols, (hi - lo) * sd, 0)
+            if !wh3_sample_support_batch(pm, *g.keys, ids + lo, 0, hi - lo, ws.tmp_cols.p) { return WH3_SOLVE_BAD_SEED }
+            var len = ws.row_cols.n
+            wh3_v32_reserve(*ws.row_cols, len + (hi - lo) * sd)
+            var rc = ws.row_cols.p
+            var co = ws.col_off.p
+            var tc = ws.tmp_cols.p
+            for var i uint64 = 0; i < hi - lo {
+                var deg uint64 = 0
+                var x uint32 = 0
+                for var t uint64 = 0; t < sd {
+                    var c = tc[i * sd + t]
+                    if c != WH3_SENTINEL {
+                        rc[len + deg] = c
+                        co[c + 1] += 1
+                        deg += 1
+                        x ^= c
+                    }
+                    t += 1
+                }
+                len += deg
+                wh3_v64_push(*ws.row_hot, (deg << 32) | x.(uint64))
+                wh3_v32_push(*ws.row_off, len.(uint32))
+                i += 1
+            }
+            ws.row_cols.n = len
+            job.i = hi
+            if hi == mrx { wh3_plan_enter(job, WH3_PH_PRE_ROWS) }
+        } else if ph == WH3_PH_PRE_ROWS {
+            var lo = job.i
+            var off = g.pre.offsets.p
+            var room0 = budget.* / (6 * WH3_C_ENTRY)
+            if room0 < 1 { room0 = 1 }
+            var lim = off[lo].(uint64) + room0.(uint64)
+            // partition_point over off[lo+1..=s] of x <= lim
+            var pp = lo + 1
+            for pp <= s && off[pp].(uint64) <= lim { pp += 1 }
+            var hi = wh3_min(wh3_max(lo + 1, pp - 1), s)
+            budget.* -= (off[hi] - off[lo]).(sint64) * 6 * WH3_C_ENTRY + (hi - lo).(sint64) * 4
+            wh3_v32_reserve(*ws.row_cols, ws.row_cols.n + (off[hi] - off[lo]).(uint64))
+            for var r = lo; r < hi {
+                var b = off[r].(uint64); var e = off[r + 1].(uint64)
+                var x uint32 = 0
+                for var q = b; q < e {
+                    var c = g.pre.cols.p[q]
+                    ws.row_cols.p[ws.row_cols.n] = c
+                    ws.row_cols.n += 1
+                    ws.col_off.p[c + 1] += 1
+                    x ^= c
+                    q += 1
+                }
+                wh3_v64_push(*ws.row_hot, ((e - b) << 32) | x.(uint64))
+                wh3_v32_push(*ws.row_off, ws.row_cols.n.(uint32))
+                r += 1
+            }
+            job.i = hi
+            if hi == s { wh3_plan_enter(job, WH3_PH_COL_PREFIX) }
+        } else if ph == WH3_PH_COL_PREFIX {
+            for var i uint64 = 0; i < n { ws.col_off.p[i + 1] += ws.col_off.p[i]; i += 1 }
+            wh3_v32_reserve(*ws.col_fill, n)
+            wh3_copy(ws.col_fill.p, ws.col_off.p, n * 4)
+            ws.col_fill.n = n
+            budget.* -= 2 * n.(sint64)
+            ws.col_rows.n = 0
+            wh3_plan_enter(job, WH3_PH_COL_ALLOC)
+        } else if ph == WH3_PH_COL_ALLOC {
+            var total = ws.row_cols.n
+            var to = wh3_chunk_end(ws.col_rows.n, total, budget, 1)
+            wh3_v32_resize(*ws.col_rows, to, 0)
+            if to == total { wh3_plan_enter(job, WH3_PH_COL_FILL) }
+        } else if ph == WH3_PH_COL_FILL {
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, m_rows, budget, 14 * WH3_C_ENTRY)
+            var ro = ws.row_off.p; var rc = ws.row_cols.p; var cf = ws.col_fill.p; var cr = ws.col_rows.p
+            for var r = lo; r < hi {
+                for var idx = ro[r].(uint64); idx < ro[r + 1].(uint64) {
+                    var c = rc[idx]
+                    cr[cf[c]] = r.(uint32)
+                    cf[c] += 1
+                    idx += 1
+                }
+                r += 1
+            }
+            job.i = hi
+            if hi == m_rows { wh3_plan_enter(job, WH3_PH_PEEL_SETUP) }
+        } else if ph == WH3_PH_PEEL_SETUP {
+            ws.row_used.n = 0; wh3_v8_resize(*ws.row_used, m_rows, 0)
+            ws.col_state.n = 0; wh3_v8_resize(*ws.col_state, n, WH3_ACTIVE)
+            ws.order.n = 0
+            ws.inactive.n = 0
+            var st = *job.peel
+            st.mrx = mrx
+            st.deg1.n = 0; wh3_v32_resize(*st.deg1, m_rows, 0)
+            st.pkt_head = 0; st.pkt_tail = 0; st.pre_top = 0
+            st.parent.n = 0; wh3_v32_resize(*st.parent, n, 0xFFFF_FFFF)
+            st.next.n = 0; st.val.n = 0
+            for var b uint64 = 0; b < 24 { st.bucket[b] = -1; b += 1 }
+            st.peak = 0
+            st.live.n = 0; st.live_ready = false; st.u_buf.n = 0
+            job.has_peel = true
+            budget.* -= (m_rows + n).(sint64) / 4
+            wh3_plan_enter(job, WH3_PH_PEEL_DEG1)
+        } else if ph == WH3_PH_PEEL_DEG1 {
+            var st = *job.peel
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, m_rows, budget, 1)
+            for var r = lo; r < hi {
+                if (ws.row_hot.p[r] >> 32) == 1 {
+                    if r < mrx {
+                        st.deg1.p[st.pkt_tail] = r.(uint32)
+                        st.pkt_tail += 1
+                    } else {
+                        st.deg1.p[m_rows - 1 - st.pre_top] = r.(uint32)
+                        st.pre_top += 1
+                    }
+                }
+                r += 1
+            }
+            job.i = hi
+            if hi == m_rows {
+                wh3_plan_enter(job, WH3_PH_PEEL_HUBS)
+                job.i = n - pm.p
+            }
+        } else if ph == WH3_PH_PEEL_HUBS {
+            var st = *job.peel
+            for job.i < n {
+                var v = job.i
+                budget.* -= WH3_C_PEEL_ITER + WH3_C_PEEL_TOUCH * wh3_peel_kill(st, ws, v).(sint64)
+                wh3_v32_push(*ws.inactive, v.(uint32))
+                job.i += 1
+                if budget.* <= 0 { break }
+            }
+            if job.i == n { wh3_plan_enter(job, WH3_PH_PEEL) }
+        } else if ph == WH3_PH_PEEL {
+            var pr = wh3_peel_run(*job.peel, ws, n, m_rows, pm.default_ucap, budget)
+            if pr == 0 {
+                ws.last_inactive = ws.inactive.n
+                return WH3_SOLVE_TOO_MANY_INACTIVE
+            } else if pr == 1 {
+                job.has_peel = false
+                wh3_plan_enter(job, WH3_PH_PEEL_TAIL)
+            }
+        } else if ph == WH3_PH_PEEL_TAIL {
+            for var v uint64 = 0; v < n {
+                if ws.col_state.p[v] == WH3_ACTIVE {
+                    ws.col_state.p[v] = WH3_INACTIVE
+                    wh3_v32_push(*ws.inactive, v.(uint32))
+                }
+                v += 1
+            }
+            budget.* -= n.(sint64) / 2
+            var u = ws.inactive.n
+            ws.last_inactive = u
+            if u > pm.default_ucap { return WH3_SOLVE_TOO_MANY_INACTIVE }
+            job.u = u
+            job.uw = wh3_max(wh3_div_ceil(u, 64), 1)
+            wh3_plan_enter(job, WH3_PH_UIDX)
+        } else if ph == WH3_PH_UIDX {
+            ws.col_uidx.n = 0; wh3_v32_resize(*ws.col_uidx, n, 0xFFFF_FFFF)
+            for var i uint64 = 0; i < ws.inactive.n { ws.col_uidx.p[ws.inactive.p[i]] = i.(uint32); i += 1 }
+            ws.fbits.n = 0
+            budget.* -= n.(sint64) / 2
+            wh3_plan_enter(job, WH3_PH_FBITS)
+        } else if ph == WH3_PH_FBITS {
+            var total = n * wh3_fbits_words(job.uw)
+            var to = wh3_chunk_end(ws.fbits.n, total, budget, 1)
+            wh3_v64_resize(*ws.fbits, to, 0)
+            if to == total {
+                for var i uint64 = 0; i < ws.inactive.n {
+                    var c = ws.inactive.p[i].(uint64)
+                    var j = i / 512
+                    ws.fbits.p[n * 8 * j + c * wh3_slab_w(job.uw, j) + (i % 512) / 64] |= 1.(uint64) << (i % 64)
+                    i += 1
+                }
+                job.slab = 0
+                wh3_plan_enter(job, WH3_PH_SYMBOLIC)
+            }
+        } else if ph == WH3_PH_SYMBOLIC {
+            var j = job.slab
+            var sw = wh3_slab_w(job.uw, j)
+            var len = ws.order.n
+            var lo = job.i
+            var hi = wh3_chunk_order(ws, lo, budget, 6, 1 + sw.(sint64) / 2)
+            wh3_sym_slab(sw, ws.fbits.p + n * 8 * j, ws.order.p, lo, hi, ws.row_off.p, ws.row_cols.p)
+            job.i = hi
+            if hi == len {
+                job.i = 0
+                job.slab += 1
+                if job.slab * 8 >= job.uw { wh3_plan_enter(job, WH3_PH_LOAD_POS) }
+            }
+        } else if ph == WH3_PH_LOAD_POS {
+            ws.row_pos.n = 0; wh3_v32_resize(*ws.row_pos, mrx, 0)
+            tape.row_order.n = 0
+            wh3_v32_reserve(*tape.row_order, mrx)
+            for var i uint64 = 0; i < ws.order.n {
+                var r = wh3_lo32(ws.order.p[i])
+                if r < mrx {
+                    ws.row_pos.p[r] = WH3_SRC | tape.row_order.n.(uint32)
+                    wh3_v32_push(*tape.row_order, r.(uint32))
+                }
+                i += 1
+            }
+            for var r uint64 = 0; r < mrx {
+                if ws.row_used.p[r] == 0 {
+                    ws.row_pos.p[r] = WH3_SRC | tape.row_order.n.(uint32)
+                    wh3_v32_push(*tape.row_order, r.(uint32))
+                }
+                r += 1
+            }
+            budget.* -= (ws.order.n + mrx).(sint64) * 3
+            wh3_plan_enter(job, WH3_PH_PASS1_INIT)
+        } else if ph == WH3_PH_PASS1_INIT {
+            job.use_buckets = ws.order.n > nb
+            job.bucket0 = wh3_tape_alloc(tape, nb)
+            var pass = ws.row_cols.n + 3 * ws.order.n
+            wh3_v32_reserve(*tape.ops, tape.ops.n + 2 * pass + 3 * ws.order.n + 2 * nb)
+            job.out_forced = job.want_outs && job.outs.n * (sd + job.u) <= ws.order.n
+            ws.pass2_ops.n = 0
+            if !job.out_forced { wh3_v32_reserve(*ws.pass2_ops, pass) }
+            ws.bkt_off.n = 0; wh3_v32_resize(*ws.bkt_off, nb + 1, 0)
+            if job.use_buckets { wh3_plan_enter(job, WH3_PH_BKT_COUNT) } else { wh3_plan_enter(job, WH3_PH_PASS1) }
+        } else if ph == WH3_PH_BKT_COUNT {
+            var len = ws.order.n
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, len, budget, 6)
+            var tcs = g.pre.tag_coords_3.p
+            for var i = lo; i < hi {
+                var v = wh3_hi32(ws.order.p[i])
+                for var axis uint64 = 0; axis < 3 {
+                    ws.bkt_off.p[axis * m + tcs[v * 3 + axis].(uint64) + 1] += 1
+                    axis += 1
+                }
+                i += 1
+            }
+            job.i = hi
+            if hi == len {
+                for var b uint64 = 0; b < nb { ws.bkt_off.p[b + 1] += ws.bkt_off.p[b]; b += 1 }
+                ws.bkt_cols.n = 0; wh3_v32_resize(*ws.bkt_cols, 3 * len, 0)
+                wh3_v32_reserve(*ws.bkt_cur, nb)
+                wh3_copy(ws.bkt_cur.p, ws.bkt_off.p, nb * 4)
+                ws.bkt_cur.n = nb
+                wh3_plan_enter(job, WH3_PH_PASS1)
+            }
+        } else if ph == WH3_PH_PASS1 {
+            var len = ws.order.n
+            var lo = job.i
+            var hi = wh3_chunk_order(ws, lo, budget, WH3_C_RECORD + 10, 9)
+            var cs = ws.col_state.p
+            for var i = lo; i < hi {
+                var v = wh3_hi32(ws.order.p[i])
+                var r = wh3_lo32(ws.order.p[i])
+                var b = ws.row_off.p[r].(uint64); var e = ws.row_off.p[r + 1].(uint64)
+                var nc = e - b
+                var hdr uint64 = 2
+                if r < mrx { hdr = 3 }
+                wh3_v32_reserve(*tape.ops, tape.ops.n + hdr + nc)
+                var at = tape.ops.n
+                var buf = tape.ops.p + at + hdr
+                var k uint64 = 0
+                if job.out_forced {
+                    for var q = b; q < e {
+                        var c = ws.row_cols.p[q]
+                        buf[k] = c
+                        k += wh3_b(c.(uint64) != v && cs[c] != WH3_INACTIVE)
+                        q += 1
+                    }
+                } else {
+                    wh3_v32_reserve(*ws.pass2_ops, ws.pass2_ops.n + hdr + nc)
+                    var at2 = ws.pass2_ops.n
+                    var buf2 = ws.pass2_ops.p + at2 + hdr
+                    var k2 uint64 = 0
+                    for var q = b; q < e {
+                        var c = ws.row_cols.p[q]
+                        buf[k] = c
+                        buf2[k2] = c
+                        k += wh3_b(c.(uint64) != v && cs[c] != WH3_INACTIVE)
+                        k2 += wh3_b(c.(uint64) != v)
+                        q += 1
+                    }
+                    var p2 = ws.pass2_ops.p
+                    p2[at2] = WH3_OP_SET | ((hdr - 2 + k2).(uint32) << 4)
+                    p2[at2 + 1] = v.(uint32)
+                    if r < mrx { p2[at2 + 2] = ws.row_pos.p[r] }
+                    ws.pass2_ops.n = at2 + hdr + k2
+                }
+                var o = tape.ops.p
+                o[at] = WH3_OP_SET | ((hdr - 2 + k).(uint32) << 4)
+                o[at + 1] = v.(uint32)
+                if r < mrx { o[at + 2] = ws.row_pos.p[r] }
+                tape.ops.n = at + hdr + k
+                i += 1
+            }
+            job.i = hi
+            if hi == len {
+                if job.use_buckets { wh3_plan_enter(job, WH3_PH_BKT_FILL) } else { wh3_plan_enter(job, WH3_PH_PASS1_END) }
+            }
+        } else if ph == WH3_PH_BKT_FILL {
+            var len = ws.order.n
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, len, budget, 8)
+            var tcs = g.pre.tag_coords_3.p
+            for var i = lo; i < hi {
+                var v = wh3_hi32(ws.order.p[i])
+                for var axis uint64 = 0; axis < 3 {
+                    var b = axis * m + tcs[v * 3 + axis].(uint64)
+                    ws.bkt_cols.p[ws.bkt_cur.p[b]] = v.(uint32)
+                    ws.bkt_cur.p[b] += 1
+                    axis += 1
+                }
+                i += 1
+            }
+            job.i = hi
+            if hi == len { wh3_plan_enter(job, WH3_PH_BKT_REC) }
+        } else if ph == WH3_PH_BKT_REC {
+            var lo = job.i
+            var per = (3 * ws.order.n / wh3_max(nb, 1)).(sint64)
+            var hi = wh3_chunk_end(lo, nb, budget, 10 + 2 * per)
+            for var b = lo; b < hi {
+                var x0 = ws.bkt_off.p[b].(uint64); var x1 = ws.bkt_off.p[b + 1].(uint64)
+                if x1 > x0 { wh3_tape_set(tape, job.bucket0 + b.(uint32), ws.bkt_cols.p + x0, x1 - x0) }
+                b += 1
+            }
+            job.i = hi
+            if hi == nb { wh3_plan_enter(job, WH3_PH_PASS1_END) }
+        } else if ph == WH3_PH_PASS1_END {
+            wh3_plan_enter(job, WH3_PH_RESID_SCAN)
+        } else if ph == WH3_PH_RESID_SCAN {
+            ws.resid_rows.n = 0
+            for var r uint64 = 0; r < m_rows {
+                if ws.row_used.p[r] == 0 { wh3_v32_push(*ws.resid_rows, r.(uint32)) }
+                r += 1
+            }
+            budget.* -= m_rows.(sint64) / 2
+            var q = ws.resid_rows.n
+            job.q = q
+            wh3_v64_zeroed(*ws.dense, q * job.uw)
+            job.rhs0 = wh3_tape_alloc(tape, q + 2 * h)
+            wh3_plan_enter(job, WH3_PH_RESID)
+        } else if ph == WH3_PH_RESID {
+            var uw = job.uw
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, job.q, budget, 8 * (4 + uw.(sint64)))
+            for var qi = lo; qi < hi {
+                var r = ws.resid_rows.p[qi].(uint64)
+                var at = wh3_tape_begin(tape, false, job.rhs0 + qi.(uint32))
+                if r < mrx { wh3_tape_push_src(tape, ws.row_pos.p[r]) }
+                var row = ws.dense.p + qi * uw
+                for var idx = ws.row_off.p[r].(uint64); idx < ws.row_off.p[r + 1].(uint64) {
+                    var c = ws.row_cols.p[idx].(uint64)
+                    wh3_xor_frow(row, ws.fbits.p, n, uw, c)
+                    if ws.col_state.p[c] != WH3_INACTIVE { wh3_tape_push_src(tape, c.(uint32)) }
+                    idx += 1
+                }
+                wh3_tape_end_srcs(tape, at)
+                qi += 1
+            }
+            job.i = hi
+            if hi == job.q { wh3_plan_enter(job, WH3_PH_FWEIGHT) }
+        } else if ph == WH3_PH_FWEIGHT {
+            // Heavy rows: heavy_a/heavy_b (h x u) = TagA/TagB (h x n) * F (n x u).
+            var uw = job.uw
+            if job.i == 0 { job.fweight = 0 }
+            var lo = job.i
+            var total = ws.fbits.n
+            var hi = wh3_chunk_end(lo, total, budget, 1)
+            var fw uint64 = 0
+            for var i = lo; i < hi { fw += wh3_popcnt(ws.fbits.p[i]); i += 1 }
+            job.fweight += fw
+            job.i = hi
+            if hi == total {
+                wh3_v64_zeroed(*ws.heavy_a, h * uw)
+                wh3_v64_zeroed(*ws.heavy_b, h * uw)
+                job.per_col = job.fweight <= 3 * n * uw + nb * h * uw
+                if job.per_col {
+                    wh3_v64_zeroed(*ws.hcol_a, uw * 64)
+                    wh3_v64_zeroed(*ws.hcol_b, uw * 64)
+                } else {
+                    wh3_v64_zeroed(*ws.bucket_bits, nb * wh3_fbits_words(uw))
+                }
+                job.slab = 0
+                wh3_plan_enter(job, WH3_PH_HEAVY)
+            }
+        } else if ph == WH3_PH_HEAVY {
+            var uw = job.uw
+            var lo = job.i
+            var tcs = g.pre.tag_coords_3.p
+            var ta = g.pre.tag_a.p; var tb = g.pre.tag_b.p
+            if job.per_col {
+                var avg = (job.fweight / wh3_max(n, 1)).(sint64)
+                var hi = wh3_chunk_end(lo, n, budget, 2 + uw.(sint64) / 2 + 2 * avg)
+                var fbuf [64]uint64
+                for var c = lo; c < hi {
+                    for var w uint64 = 0; w < uw { fbuf[w] = 0; w += 1 }
+                    wh3_xor_frow(fbuf.data, ws.fbits.p, n, uw, c)
+                    var anyb uint64 = 0
+                    for var w uint64 = 0; w < uw { anyb |= fbuf[w]; w += 1 }
+                    if anyb != 0 {
+                        var i0 = tcs[c * 3].(uint64); var i1 = m + tcs[c * 3 + 1].(uint64); var i2 = 2 * m + tcs[c * 3 + 2].(uint64)
+                        var ma = ta[i0] ^ ta[i1] ^ ta[i2]
+                        var mb = tb[i0] ^ tb[i1] ^ tb[i2]
+                        for var w uint64 = 0; w < uw {
+                            var bits = fbuf[w]
+                            for bits != 0 {
+                                var j = wh3_ctz(bits)
+                                bits &= bits - 1
+                                ws.hcol_a.p[w * 64 + j] ^= ma
+                                ws.hcol_b.p[w * 64 + j] ^= mb
+                            }
+                            w += 1
+                        }
+                    }
+                    c += 1
+                }
+                job.i = hi
+            } else {
+                var j = job.slab
+                var sw = wh3_slab_w(uw, j)
+                var hi = wh3_chunk_end(lo, n, budget, 4 + sw.(sint64))
+                wh3_bucket_slab(sw, ws.bucket_bits.p + nb * 8 * j, ws.fbits.p + n * 8 * j, tcs + lo * 3, hi - lo, m, lo)
+                job.i = hi
+                if hi == n && (job.slab + 1) * 8 < uw {
+                    job.slab += 1
+                    job.i = 0
+                }
+            }
+            if job.i == n { wh3_plan_enter(job, WH3_PH_HEAVY_FIN) }
+        } else if ph == WH3_PH_HEAVY_FIN {
+            var uw = job.uw
+            if job.per_col {
+                var blk [64]uint64
+                for var w uint64 = 0; w < uw {
+                    for var part uint64 = 0; part < 2 {
+                        var src = ws.hcol_a.p
+                        var dst = ws.heavy_a.p
+                        if part == 1 { src = ws.hcol_b.p; dst = ws.heavy_b.p }
+                        for var j uint64 = 0; j < 64 { blk[j] = src[w * 64 + j]; j += 1 }
+                        wh3_transpose64(blk.data)
+                        for var r uint64 = 0; r < h { dst[r * uw + w] = blk[r]; r += 1 }
+                        part += 1
+                    }
+                    w += 1
+                }
+                budget.* -= uw.(sint64) * 1000
+            } else {
+                var bits [64]uint64
+                for var b uint64 = 0; b < nb {
+                    for var w uint64 = 0; w < uw { bits[w] = 0; w += 1 }
+                    wh3_xor_frow(bits.data, ws.bucket_bits.p, nb, uw, b)
+                    var ma = g.pre.tag_a.p[b]
+                    for ma != 0 {
+                        var r = wh3_ctz(ma)
+                        ma &= ma - 1
+                        var row = ws.heavy_a.p + r * uw
+                        for var w uint64 = 0; w < uw { row[w] ^= bits[w]; w += 1 }
+                    }
+                    var mb = g.pre.tag_b.p[b]
+                    for mb != 0 {
+                        var r = wh3_ctz(mb)
+                        mb &= mb - 1
+                        var row = ws.heavy_b.p + r * uw
+                        for var w uint64 = 0; w < uw { row[w] ^= bits[w]; w += 1 }
+                    }
+                    b += 1
+                }
+                budget.* -= (nb * h * uw).(sint64) / 2
+            }
+            wh3_plan_enter(job, WH3_PH_HEAVY_RHS)
+        } else if ph == WH3_PH_HEAVY_RHS {
+            var tcs = g.pre.tag_coords_3.p
+            var ta = g.pre.tag_a.p; var tb = g.pre.tag_b.p
+            if job.i == 0 {
+                job.hgrp = 0
+                ws.hmask_a.n = 0; ws.hmask_b.n = 0; ws.hsrc.n = 0
+                if job.use_buckets {
+                    for var b uint64 = 0; b < nb {
+                        if ws.bkt_off.p[b + 1] > ws.bkt_off.p[b] {
+                            wh3_v64_push(*ws.hmask_a, ta[b]); wh3_v64_push(*ws.hmask_b, tb[b])
+                            wh3_v32_push(*ws.hsrc, job.bucket0 + b.(uint32))
+                        }
+                        b += 1
+                    }
+                } else {
+                    for var i uint64 = 0; i < ws.order.n {
+                        var v = wh3_hi32(ws.order.p[i])
+                        var i0 = tcs[v * 3].(uint64); var i1 = m + tcs[v * 3 + 1].(uint64); var i2 = 2 * m + tcs[v * 3 + 2].(uint64)
+                        wh3_v64_push(*ws.hmask_a, ta[i0] ^ ta[i1] ^ ta[i2])
+                        wh3_v64_push(*ws.hmask_b, tb[i0] ^ tb[i1] ^ tb[i2])
+                        wh3_v32_push(*ws.hsrc, v.(uint32))
+                        i += 1
+                    }
+                }
+                var nin = ws.hmask_a.n
+                var direct uint64 = 0
+                for var i uint64 = 0; i < nin { direct += wh3_popcnt(ws.hmask_a.p[i]) + wh3_popcnt(ws.hmask_b.p[i]); i += 1 }
+                var nc = wh3_div_ceil(nin, 4)
+                ws.hpat.n = 0; wh3_v8_resize(*ws.hpat, 2 * h * nc, 0)
+                var need Wh3VecU32
+                wh3_v32_resize(*need, nc, 0)
+                var cost uint64 = 0
+                for var j uint64 = 0; j < 2 * h {
+                    for var c uint64 = 0; c < nc {
+                        var p uint64 = 0
+                        var tend = wh3_min(4 * c + 4, nin)
+                        for var t = 4 * c; t < tend {
+                            var mk uint64
+                            if j < h { mk = ws.hmask_a.p[t] >> j } else { mk = ws.hmask_b.p[t] >> (j - h) }
+                            p |= (mk & 1) << (t - 4 * c)
+                            t += 1
+                        }
+                        ws.hpat.p[j * nc + c] = p.(uint8)
+                        need.p[c] |= (1.(uint32) << p.(uint32))
+                        cost += wh3_b(p != 0)
+                        c += 1
+                    }
+                    j += 1
+                }
+                for var c uint64 = 0; c < nc {
+                    var nd = need.p[c].(uint64)
+                    for var p uint64 = 15; p >= 1 {
+                        if (nd >> p) & 1 != 0 { nd |= 1.(uint64) << (p & (p - 1)) }
+                        p -= 1
+                    }
+                    for var p uint64 = 1; p < 16 {
+                        if (nd >> p) & 1 != 0 && wh3_popcnt(p) >= 2 { cost += 2 }
+                        p += 1
+                    }
+                    need.p[c] = nd.(uint32)
+                    c += 1
+                }
+                if cost < direct {
+                    job.hgrp = wh3_tape_alloc(tape, 16 * nc)
+                    for var c uint64 = 0; c < nc {
+                        var nd = need.p[c].(uint64)
+                        for var p uint64 = 3; p < 16 {
+                            if (nd >> p) & 1 != 0 && wh3_popcnt(p) >= 2 {
+                                var at = wh3_tape_begin(tape, false, job.hgrp + (16 * c + p).(uint32))
+                                var rest = p & (p - 1)
+                                var src uint32
+                                if wh3_popcnt(rest) == 1 { src = ws.hsrc.p[4 * c + wh3_ctz(rest)] } else { src = job.hgrp + (16 * c + rest).(uint32) }
+                                wh3_tape_push_src(tape, src)
+                                wh3_tape_push_src(tape, ws.hsrc.p[4 * c + wh3_ctz(p)])
+                                wh3_tape_end_srcs(tape, at)
+                            }
+                            p += 1
+                        }
+                        c += 1
+                    }
+                    budget.* -= 4 * cost.(sint64)
+                }
+                wh3_v32_free(*need)
+            }
+            if job.hgrp != 0 {
+                var nc = wh3_div_ceil(ws.hmask_a.n, 4)
+                var lo = job.i
+                var hi = wh3_chunk_end(lo, 2 * h, budget, 4 + 3 * nc.(sint64))
+                for var j = lo; j < hi {
+                    var at = wh3_tape_begin(tape, false, job.rhs0 + (job.q + j).(uint32))
+                    for var c uint64 = 0; c < nc {
+                        var p = ws.hpat.p[j * nc + c].(uint64)
+                        if p != 0 {
+                            if wh3_popcnt(p) == 1 { wh3_tape_push_src(tape, ws.hsrc.p[4 * c + wh3_ctz(p)]) } else { wh3_tape_push_src(tape, job.hgrp + (16 * c + p).(uint32)) }
+                        }
+                        c += 1
+                    }
+                    wh3_tape_end_srcs(tape, at)
+                    j += 1
+                }
+                job.i = hi
+                if hi == 2 * h { wh3_plan_enter(job, WH3_PH_GJ_START) }
+                continue
+            }
+            // Output row j (< 2h) gathers the inputs whose mask has bit j.
+            var per uint64 = ws.order.n
+            if job.use_buckets { per = nb }
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, 2 * h, budget, 4 + 5 * per.(sint64))
+            for var j = lo; j < hi {
+                var at = wh3_tape_begin(tape, false, job.rhs0 + (job.q + j).(uint32))
+                var part_b = j >= h
+                var r = j % h
+                if !job.use_buckets {
+                    for var i uint64 = 0; i < ws.order.n {
+                        var v = wh3_hi32(ws.order.p[i])
+                        var i0 = tcs[v * 3].(uint64); var i1 = m + tcs[v * 3 + 1].(uint64); var i2 = 2 * m + tcs[v * 3 + 2].(uint64)
+                        var mk uint64
+                        if part_b { mk = tb[i0] ^ tb[i1] ^ tb[i2] } else { mk = ta[i0] ^ ta[i1] ^ ta[i2] }
+                        if (mk >> r) & 1 != 0 { wh3_tape_push_src(tape, v.(uint32)) }
+                        i += 1
+                    }
+                } else {
+                    for var b uint64 = 0; b < nb {
+                        if ws.bkt_off.p[b + 1] > ws.bkt_off.p[b] {
+                            var mk uint64
+                            if part_b { mk = tb[b] } else { mk = ta[b] }
+                            if (mk >> r) & 1 != 0 { wh3_tape_push_src(tape, job.bucket0 + b.(uint32)) }
+                        }
+                        b += 1
+                    }
+                }
+                wh3_tape_end_srcs(tape, at)
+                j += 1
+            }
+            job.i = hi
+            if hi == 2 * h { wh3_plan_enter(job, WH3_PH_GJ_START) }
+        } else if ph == WH3_PH_GJ_START {
+            // Gauss-Jordan over GF(2) on residual rows; the 2h heavy rows ride along.
+            var q = job.q
+            var nrows = q + 2 * h
+            var uw = job.uw
+            ws.dense.n = q * uw
+            wh3_v64_reserve(*ws.dense, nrows * uw)
+            wh3_copy(ws.dense.p + q * uw, ws.heavy_a.p, h * uw * 8)
+            wh3_copy(ws.dense.p + (q + h) * uw, ws.heavy_b.p, h * uw * 8)
+            ws.dense.n = nrows * uw
+            job.pivots.n = 0
+            wh3_gj_start(*job.gj, nrows, job.u, tape, *ws.gj)
+            budget.* -= (nrows * uw).(sint64) / 4
+            wh3_plan_enter(job, WH3_PH_GJ)
+        } else if ph == WH3_PH_GJ {
+            var q = job.q; var uw = job.uw; var u = job.u
+            var nrows = q + 2 * h
+            var done = wh3_gj_block(*job.gj, ws.dense.p, uw, u, nrows, q, tape, job.rhs0, *ws.gj, *job.pivots)
+            var pw = job.pivots.n / 64
+            var left uint64 = 1
+            if uw > pw { left = wh3_max(uw - pw, 1) }
+            budget.* -= ((WH3_GJ_BLOCK * nrows * 2 + nrows * 8 * left).(sint64)) * 2 / 3 + nrows.(sint64) * 16
+            if done { wh3_plan_enter(job, WH3_PH_PENCIL) }
+        } else if ph == WH3_PH_PENCIL {
+            var q = job.q; var uw = job.uw; var u = job.u
+            var rhs0 = job.rhs0
+            var is_pivot Wh3VecU8
+            wh3_v8_resize(*is_pivot, u, 0)
+            for var i uint64 = 0; i < job.pivots.n { is_pivot.p[wh3_hi32(job.pivots.p[i])] = 1; i += 1 }
+            job.free.n = 0
+            for var c uint64 = 0; c < u {
+                if is_pivot.p[c] == 0 { wh3_v64_push(*job.free, c) }
+                c += 1
+            }
+            wh3_v8_free(*is_pivot)
+            var f = job.free.n
+            if f > h { return WH3_SOLVE_RANK_DEFICIENT }
+            var pa [64]uint64
+            var pb [64]uint64
+            for var r uint64 = 0; r < h {
+                for var j uint64 = 0; j < f {
+                    var c = job.free.p[j]
+                    var w = c / 64
+                    var bit = 1.(uint64) << (c % 64)
+                    pa[r] |= wh3_b((ws.dense.p[(q + r) * uw + w] & bit) != 0) << j
+                    pb[r] |= wh3_b((ws.dense.p[(q + h + r) * uw + w] & bit) != 0) << j
+                    j += 1
+                }
+                r += 1
+            }
+            if f > 0 {
+                for var r uint64 = 0; r < h {
+                    wh3_tape_mulx_xor(tape, rhs0 + (q + r).(uint32), rhs0 + (q + h + r).(uint32))
+                    r += 1
+                }
+            }
+            var free_out = wh3_tape_alloc(tape, f)
+            if !wh3_pencil_solve(tape, h, f, pa.data, pb.data, rhs0 + q.(uint32), free_out) { return WH3_SOLVE_RANK_DEFICIENT }
+            for var j uint64 = 0; j < f {
+                wh3_tape_set1(tape, ws.inactive.p[job.free.p[j]], free_out + j.(uint32))
+                j += 1
+            }
+            budget.* -= (h * h * 64 + f * 32).(sint64)
+            wh3_plan_enter(job, WH3_PH_PIVROWS)
+        } else if ph == WH3_PH_PIVROWS {
+            var uw = job.uw; var rhs0 = job.rhs0
+            var nf = job.free.n
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, job.pivots.n, budget, 20 + 4 * nf.(sint64))
+            for var i = lo; i < hi {
+                var col = wh3_hi32(job.pivots.p[i])
+                var pr = wh3_lo32(job.pivots.p[i])
+                var pphys = ws.gj.perm.p[pr]
+                var dcol = ws.inactive.p[col]
+                var at = wh3_tape_begin(tape, false, dcol)
+                wh3_tape_push_src(tape, rhs0 + pphys)
+                for var t uint64 = 0; t < nf {
+                    var fc = job.free.p[t]
+                    if (ws.dense.p[pr * uw + fc / 64] & (1.(uint64) << (fc % 64))) != 0 { wh3_tape_push_src(tape, ws.inactive.p[fc]) }
+                    t += 1
+                }
+                wh3_tape_end_srcs(tape, at)
+                i += 1
+            }
+            job.i = hi
+            if hi == job.pivots.n {
+                if job.want_outs { wh3_plan_enter(job, WH3_PH_OUT_SUPP) } else { wh3_plan_enter(job, WH3_PH_PASS2) }
+            }
+        } else if ph == WH3_PH_OUT_SUPP {
+            var l = job.outs.n
+            var uw = job.uw
+            var p2 uint64 = 0
+            if ws.pass2_ops.n > 2 * ws.order.n { p2 = ws.pass2_ops.n - 2 * ws.order.n }
+            if job.i == 0 {
+                ws.out_cols.n = 0; wh3_v32_resize(*ws.out_cols, l * sd, 0)
+                job.out_direct = job.out_forced || l * (job.u / 4 + 2) < p2
+                job.out_srcs = 0
+                ws.out_mask.n = 0
+                if job.out_direct { wh3_v64_zeroed(*ws.out_mask, l * uw) }
+            }
+            var lo = job.i
+            var extra sint64 = 0
+            if job.out_direct { extra = 2 * (sd * uw).(sint64) }
+            var hi = wh3_chunk_end(lo, l, budget, WH3_C_ROW + extra)
+            if !wh3_sample_support_batch(pm, *g.keys, job.outs.p + lo, 0, hi - lo, ws.out_cols.p + lo * sd) { return WH3_SOLVE_BAD_SEED }
+            if job.out_direct {
+                for var i = lo; i < hi {
+                    var mask = ws.out_mask.p + i * uw
+                    var cnt uint64 = 0
+                    for var t uint64 = 0; t < sd {
+                        var c = ws.out_cols.p[i * sd + t]
+                        if c != WH3_SENTINEL {
+                            wh3_xor_frow(mask, ws.fbits.p, n, uw, c.(uint64))
+                            cnt += wh3_b(ws.col_state.p[c] != WH3_INACTIVE)
+                        }
+                        t += 1
+                    }
+                    for var w uint64 = 0; w < uw { cnt += wh3_popcnt(mask[w]); w += 1 }
+                    job.out_srcs += cnt
+                    i += 1
+                }
+            }
+            job.i = hi
+            if hi == l {
+                if job.out_direct && (job.out_forced || job.out_srcs < p2) {
+                    tape.out0 = wh3_tape_alloc(tape, l)
+                    tape.nout = l
+                    wh3_plan_enter(job, WH3_PH_OUT_DIRECT)
+                    if l == 0 { return WH3_SOLVE_OK }
+                } else {
+                    job.out_direct = false
+                    wh3_plan_enter(job, WH3_PH_PASS2)
+                }
+            }
+        } else if ph == WH3_PH_OUT_DIRECT {
+            var l = job.outs.n
+            var uw = job.uw
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, l, budget, WH3_C_RECORD + 2 * job.u.(sint64))
+            for var i = lo; i < hi {
+                var at = wh3_tape_begin(tape, false, tape.out0 + i.(uint32))
+                for var t uint64 = 0; t < sd {
+                    var c = ws.out_cols.p[i * sd + t]
+                    if c != WH3_SENTINEL && ws.col_state.p[c] != WH3_INACTIVE { wh3_tape_push_src(tape, c) }
+                    t += 1
+                }
+                for var w uint64 = 0; w < uw {
+                    var mm = ws.out_mask.p[i * uw + w]
+                    for mm != 0 {
+                        wh3_tape_push_src(tape, ws.inactive.p[w * 64 + wh3_ctz(mm)])
+                        mm &= mm - 1
+                    }
+                    w += 1
+                }
+                wh3_tape_end_srcs(tape, at)
+                i += 1
+            }
+            job.i = hi
+            if hi == l { return WH3_SOLVE_OK }
+        } else if ph == WH3_PH_PASS2 {
+            var len = ws.pass2_ops.n
+            var lo = job.i
+            var room = budget.*
+            if room < 1 { room = 1 }
+            var hi = len
+            if room.(uint64) < len - lo { hi = lo + room.(uint64) }
+            if lo == 0 {
+                wh3_v32_reserve(*tape.ops, tape.ops.n + len)
+                tape.p2_start = tape.ops.n
+            }
+            wh3_tape_append_raw(tape, ws.pass2_ops.p + lo, hi - lo)
+            budget.* -= (hi - lo).(sint64)
+            job.i = hi
+            if hi == len { return WH3_SOLVE_OK }
+        } else {
+            return WH3_SOLVE_OK
+        }
+        if budget.* <= 0 { return WH3_SOLVE_PENDING }
+    }
+    return WH3_SOLVE_PENDING
+}

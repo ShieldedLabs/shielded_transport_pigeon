@@ -1,0 +1,323 @@
+// The data half of a solve: a tape of block operations recorded by the
+// matrix-only plan (solver.8) and replayed per 64-byte strip
+// (Rust stp_rust/src/wirehair3/tape.rs).
+//
+// Every value the solve touches is a slot of one 64-byte strip: slots 0..n
+// are the intermediate blocks D, the rest are scratch. A slot id with
+// WH3_SRC set names staged input row (id & ~WH3_SRC) instead.
+using #import _ "kernels"
+
+const WH3_STRIP uint64 = 64
+const WH3_SRC uint32 = 0x8000_0000
+const WH3_OP_SET uint32 = 0
+const WH3_OP_ACC uint32 = 1
+const WH3_OP_MULX_XOR uint32 = 2
+const WH3_OP_XTIME_XOR uint32 = 3
+const WH3_OP_MUL uint32 = 4
+// Strips executed together for large systems; wider groups for small ones.
+const WH3_GROUP uint64 = 2
+const WH3_GROUP_WIDE uint64 = 4
+const WH3_GROUP_WIDE_SLOTS uint64 = 40000
+const WH3_GROUP_MAX uint64 = 4
+
+// Input rows: row i is rows.p[i], at least sb readable bytes.
+type Wh3Rows struct {
+    p [*][*]uint8
+    n uint64
+}
+
+type Wh3Tape struct {
+    ops Wh3VecU32
+    consts Wh3VecU64
+    nslots uint64
+    nrows uint64
+    ndata uint64
+    row_order Wh3VecU32
+    out0 uint32
+    nout uint64
+    p2_start uint64
+}
+
+func wh3_tape_free(t *Wh3Tape) void {
+    wh3_v32_free(*t.ops); wh3_v64_free(*t.consts); wh3_v32_free(*t.row_order)
+}
+func wh3_tape_clear(t *Wh3Tape, nslots uint64) void {
+    t.ops.n = 0; t.consts.n = 0
+    t.nslots = nslots; t.ndata = nslots; t.nrows = 0
+    t.row_order.n = 0
+    t.out0 = 0; t.nout = 0; t.p2_start = 0
+}
+func wh3_tape_clone(dst *Wh3Tape, src *Wh3Tape) void {
+    wh3_tape_clear(dst, src.nslots)
+    wh3_v32_reserve(*dst.ops, src.ops.n); wh3_copy(dst.ops.p, src.ops.p, src.ops.n * 4); dst.ops.n = src.ops.n
+    wh3_v64_reserve(*dst.consts, src.consts.n); wh3_copy(dst.consts.p, src.consts.p, src.consts.n * 8); dst.consts.n = src.consts.n
+    wh3_v32_reserve(*dst.row_order, src.row_order.n); wh3_copy(dst.row_order.p, src.row_order.p, src.row_order.n * 4); dst.row_order.n = src.row_order.n
+    dst.nrows = src.nrows; dst.ndata = src.ndata; dst.out0 = src.out0; dst.nout = src.nout; dst.p2_start = src.p2_start
+}
+// Starts this tape as src without its pass 2 (ops follow via copy_ops).
+func wh3_tape_begin_copy(t *Wh3Tape, src *Wh3Tape, extra_words uint64) void {
+    wh3_tape_clear(t, src.nslots)
+    t.ndata = src.ndata
+    wh3_v64_reserve(*t.consts, src.consts.n)
+    wh3_copy(t.consts.p, src.consts.p, src.consts.n * 8); t.consts.n = src.consts.n
+    wh3_v32_reserve(*t.ops, src.p2_start + extra_words)
+}
+// Copies the next op words of src, up to position to.
+func wh3_tape_copy_ops(t *Wh3Tape, src *Wh3Tape, to uint64) void {
+    var from = t.ops.n
+    wh3_v32_reserve(*t.ops, to)
+    wh3_copy(t.ops.p + from, src.ops.p + from, (to - from) * 4)
+    t.ops.n = to
+}
+func wh3_tape_alloc(t *Wh3Tape, count uint64) uint32 {
+    var b = t.nslots
+    t.nslots += count
+    return b.(uint32)
+}
+#inline func wh3_tape_len(t *Wh3Tape) uint64 { return t.ops.n }
+#inline func wh3_tape_head(t *Wh3Tape, op uint32, dst uint32, n uint64) void {
+    wh3_v32_reserve(*t.ops, t.ops.n + 2 + n)
+    t.ops.p[t.ops.n] = op | (n.(uint32) << 4)
+    t.ops.p[t.ops.n + 1] = dst
+    t.ops.n += 2
+}
+// dst = XOR of srcs (zero when empty).
+func wh3_tape_set(t *Wh3Tape, dst uint32, srcs [*]uint32, n uint64) void {
+    wh3_tape_head(t, WH3_OP_SET, dst, n)
+    wh3_copy(t.ops.p + t.ops.n, srcs, n * 4); t.ops.n += n
+}
+// dst ^= XOR of srcs.
+func wh3_tape_acc(t *Wh3Tape, dst uint32, srcs [*]uint32, n uint64) void {
+    if n == 0 { return }
+    wh3_tape_head(t, WH3_OP_ACC, dst, n)
+    wh3_copy(t.ops.p + t.ops.n, srcs, n * 4); t.ops.n += n
+}
+// Starts a set/acc whose sources follow through push_src.
+func wh3_tape_begin(t *Wh3Tape, accumulate bool, dst uint32) uint64 {
+    var at = t.ops.n
+    if accumulate { wh3_tape_head(t, WH3_OP_ACC, dst, 0) } else { wh3_tape_head(t, WH3_OP_SET, dst, 0) }
+    return at
+}
+#inline func wh3_tape_push_src(t *Wh3Tape, s uint32) void { wh3_v32_push(*t.ops, s) }
+func wh3_tape_end_srcs(t *Wh3Tape, at uint64) void {
+    var n = t.ops.n - at - 2
+    if n == 0 && (t.ops.p[at] & 15) == WH3_OP_ACC { t.ops.n = at; return }
+    t.ops.p[at] = (t.ops.p[at] & 15) | (n.(uint32) << 4)
+}
+func wh3_tape_append_raw(t *Wh3Tape, words [*]uint32, n uint64) void {
+    wh3_v32_reserve(*t.ops, t.ops.n + n)
+    wh3_copy(t.ops.p + t.ops.n, words, n * 4); t.ops.n += n
+}
+// dst ^= x * src
+func wh3_tape_mulx_xor(t *Wh3Tape, dst uint32, src uint32) void {
+    wh3_tape_head(t, WH3_OP_MULX_XOR, dst, 1); wh3_v32_push(*t.ops, src)
+}
+// dst = x * dst ^ src
+func wh3_tape_xtime_xor(t *Wh3Tape, dst uint32, src uint32) void {
+    wh3_tape_head(t, WH3_OP_XTIME_XOR, dst, 1); wh3_v32_push(*t.ops, src)
+}
+// dst *= c
+func wh3_tape_mul(t *Wh3Tape, dst uint32, c uint64) void {
+    wh3_tape_head(t, WH3_OP_MUL, dst, 1)
+    wh3_v32_push(*t.ops, t.consts.n.(uint32))
+    wh3_v64_push(*t.consts, c)
+}
+// Op boundary after about cost units of work from pos.
+func wh3_tape_advance(t *Wh3Tape, pos0 uint64, cost uint64) uint64 {
+    var pos = pos0
+    var spent uint64 = 0
+    for pos < t.ops.n && spent < cost {
+        var w = t.ops.p[pos]
+        var n = (w >> 4).(uint64)
+        if (w & 15) == WH3_OP_MUL { spent += 16 } else { spent += n + 1 }
+        pos += 2 + n
+    }
+    return pos
+}
+
+// ---- Layout of strip-major buffers.
+type Wh3Layout struct {
+    nslots uint64
+    strips uint64
+}
+#inline func wh3_lay_group(l *Wh3Layout) uint64 {
+    if l.nslots <= WH3_GROUP_WIDE_SLOTS { return WH3_GROUP_WIDE }
+    return WH3_GROUP
+}
+#inline func wh3_lay_groups(l *Wh3Layout) uint64 { return wh3_div_ceil(l.strips, wh3_lay_group(l)) }
+#inline func wh3_lay_group_strips(l *Wh3Layout, g uint64) uint64 {
+    var gr = wh3_lay_group(l)
+    return wh3_min(gr, l.strips - g * gr)
+}
+#inline func wh3_lay_group_start(l *Wh3Layout, g uint64) uint64 { return g * wh3_lay_group(l) * l.nslots }
+#inline func wh3_lay_len(l *Wh3Layout) uint64 { return l.strips * l.nslots }
+// Block index of (slot, strip).
+#inline func wh3_lay_at(l *Wh3Layout, slot uint64, strip uint64) uint64 {
+    var gr = wh3_lay_group(l)
+    var g = strip / gr
+    return wh3_lay_group_start(l, g) + slot * wh3_lay_group_strips(l, g) + strip % gr
+}
+
+func wh3_stage_len(t *Wh3Tape, lay *Wh3Layout, g uint64) uint64 { return t.row_order.n * wh3_lay_group_strips(lay, g) }
+func wh3_extra_len(t *Wh3Tape, lay *Wh3Layout, g uint64) uint64 { return (t.nslots - t.ndata) * wh3_lay_group_strips(lay, g) }
+
+// Stages input rows for group g, stage positions [from, to), into stage
+// (blocks of 64 bytes).
+func wh3_stage_rows(t *Wh3Tape, rows *Wh3Rows, lay *Wh3Layout, g uint64, stage [*]uint8, from uint64, to uint64) void {
+    var gs = wh3_lay_group_strips(lay, g)
+    var off = g * wh3_lay_group(lay) * WH3_STRIP
+    var order = t.row_order.p
+    var bytes = gs * WH3_STRIP
+    for var p = from; p < to {
+        wh3_copy(stage + p * bytes, rows.p[order[p]] + off, bytes)
+        p += 1
+    }
+}
+
+// Runs tape words [from, to) on group g: stage holds the staged rows, d the
+// group's D blocks, x its scratch slots.
+func wh3_exec_group(t *Wh3Tape, lay *Wh3Layout, g uint64, stage [*]uint8, d [*]uint8, x [*]uint8, from uint64, to uint64) void {
+    var gs = wh3_lay_group_strips(lay, g)
+    var sb = gs * WH3_STRIP
+    var nw = sb / 8
+    var n = t.ndata
+    var ops = t.ops.p
+    var pos = from
+    var acc [32]uint64
+    for pos < to {
+        var w = ops[pos]
+        var cnt = (w >> 4).(uint64)
+        var dsti = ops[pos + 1].(uint64)
+        var srcs = ops + pos + 2
+        pos += 2 + cnt
+        var dst [*]uint64
+        if dsti < n { dst = ((d + dsti * sb).(rawptr)).([*]uint64) } else { dst = ((x + (dsti - n) * sb).(rawptr)).([*]uint64) }
+        var op = w & 15
+        if op == WH3_OP_SET || op == WH3_OP_ACC {
+            if op == WH3_OP_ACC {
+                for var l uint64 = 0; l < nw { acc[l] = dst[l]; l += 1 }
+            } else {
+                for var l uint64 = 0; l < nw { acc[l] = 0; l += 1 }
+            }
+            for var q uint64 = 0; q < cnt {
+                var s = srcs[q]
+                var sp [*]uint64
+                if (s & WH3_SRC) != 0 {
+                    sp = ((stage + (s & ~WH3_SRC).(uint64) * sb).(rawptr)).([*]uint64)
+                } else if s.(uint64) < n {
+                    sp = ((d + s.(uint64) * sb).(rawptr)).([*]uint64)
+                } else {
+                    sp = ((x + (s.(uint64) - n) * sb).(rawptr)).([*]uint64)
+                }
+                var l uint64 = 0
+                for l < nw {
+                    acc[l] ^= sp[l]; acc[l + 1] ^= sp[l + 1]; acc[l + 2] ^= sp[l + 2]; acc[l + 3] ^= sp[l + 3]
+                    acc[l + 4] ^= sp[l + 4]; acc[l + 5] ^= sp[l + 5]; acc[l + 6] ^= sp[l + 6]; acc[l + 7] ^= sp[l + 7]
+                    l += 8
+                }
+                q += 1
+            }
+            for var l uint64 = 0; l < nw { dst[l] = acc[l]; l += 1 }
+        } else if op == WH3_OP_MUL {
+            var c = t.consts.p[srcs[0]]
+            wh3_mul_in_place((dst.(rawptr)).([*]uint8), c, sb)
+        } else {
+            var s = srcs[0]
+            var sp [*]uint64
+            if (s & WH3_SRC) != 0 {
+                sp = ((stage + (s & ~WH3_SRC).(uint64) * sb).(rawptr)).([*]uint64)
+            } else if s.(uint64) < n {
+                sp = ((d + s.(uint64) * sb).(rawptr)).([*]uint64)
+            } else {
+                sp = ((x + (s.(uint64) - n) * sb).(rawptr)).([*]uint64)
+            }
+            if op == WH3_OP_MULX_XOR {
+                for var l uint64 = 0; l < nw { dst[l] ^= wh3_gf64_mul_x(sp[l]); l += 1 }
+            } else {
+                for var l uint64 = 0; l < nw { dst[l] = wh3_gf64_mul_x(dst[l]) ^ sp[l]; l += 1 }
+            }
+        }
+    }
+}
+
+// XOR of columns cols (SENTINEL skipped) of group chunk d (gs blocks per
+// column) into out (gs*64 bytes).
+func wh3_sum_cols(d [*]uint8, gs uint64, cols [*]uint32, ncols uint64, out [*]uint8) void {
+    var nw = gs * 8
+    var o = (out.(rawptr)).([*]uint64)
+    for var l uint64 = 0; l < nw { o[l] = 0; l += 1 }
+    for var q uint64 = 0; q < ncols {
+        var c = cols[q]
+        if c != 0xFFFF_FFFF {
+            var sp = ((d + c.(uint64) * gs * WH3_STRIP).(rawptr)).([*]uint64)
+            for var l uint64 = 0; l < nw { o[l] ^= sp[l]; l += 1 }
+        }
+        q += 1
+    }
+}
+
+// Intermediate blocks D in strip-major groups (Layout with nslots = N).
+type Wh3Strips struct {
+    sized bool
+    lay Wh3Layout
+    blocks [*]uint8
+    cap uint64 // bytes
+}
+func wh3_strips_free(s *Wh3Strips) void { wh3_free(s.blocks, s.cap); s.blocks = null; s.cap = 0; s.sized = false }
+// Sizes the storage for n blocks of strips strips (contents undefined;
+// fresh storage is zero).
+func wh3_strips_reset(s *Wh3Strips, n uint64, strips uint64) void {
+    s.lay.nslots = n; s.lay.strips = strips; s.sized = true
+    var need = wh3_lay_len(*s.lay) * WH3_STRIP
+    if s.cap < need {
+        wh3_free(s.blocks, s.cap)
+        s.blocks = wh3_alloc(need).([*]uint8)
+        s.cap = need
+    }
+}
+// Start of group g's chunk.
+#inline func wh3_strips_chunk(s *Wh3Strips, g uint64) [*]uint8 {
+    return s.blocks + wh3_lay_group_start(*s.lay, g) * WH3_STRIP
+}
+// out (whole strips) = XOR of blocks cols.
+func wh3_strips_xor_cols(s *Wh3Strips, cols [*]uint32, ncols uint64, out [*]uint8) void {
+    var lay = *s.lay
+    for var st uint64 = 0; st < lay.strips {
+        var o = ((out + st * WH3_STRIP).(rawptr)).([*]uint64)
+        var a = ((s.blocks + wh3_lay_at(lay, cols[0].(uint64), st) * WH3_STRIP).(rawptr)).([*]uint64)
+        for var l uint64 = 0; l < 8 { o[l] = a[l]; l += 1 }
+        for var q uint64 = 1; q < ncols {
+            var b = ((s.blocks + wh3_lay_at(lay, cols[q].(uint64), st) * WH3_STRIP).(rawptr)).([*]uint64)
+            for var l uint64 = 0; l < 8 { o[l] ^= b[l]; l += 1 }
+            q += 1
+        }
+        st += 1
+    }
+}
+
+// Runs the whole tape for group g into out (that group's chunk of a Strips
+// with nslots = t.ndata); scratch holds the staged rows and scratch slots.
+func wh3_run_group(t *Wh3Tape, rows *Wh3Rows, strips uint64, g uint64, scratch *Wh3VecU8, out [*]uint8) void {
+    var lay Wh3Layout
+    lay.nslots = t.ndata; lay.strips = strips
+    var sl = wh3_stage_len(t, *lay, g)
+    var xl = wh3_extra_len(t, *lay, g)
+    wh3_v8_reserve(scratch, (sl + xl) * WH3_STRIP)
+    var stage = scratch.p
+    var x = scratch.p + sl * WH3_STRIP
+    wh3_stage_rows(t, rows, *lay, g, stage, 0, t.row_order.n)
+    wh3_exec_group(t, *lay, g, stage, out, x, 0, t.ops.n)
+}
+
+// Runs the whole tape on every group into d (sized n blocks of sb/64 strips).
+func wh3_exec_tape(t *Wh3Tape, rows *Wh3Rows, sb uint64, n uint64, d *Wh3Strips) void {
+    var strips = sb / WH3_STRIP
+    wh3_strips_reset(d, n, strips)
+    var scratch Wh3VecU8
+    var groups = wh3_lay_groups(*d.lay)
+    for var g uint64 = 0; g < groups {
+        wh3_run_group(t, rows, strips, g, *scratch, wh3_strips_chunk(d, g))
+        g += 1
+    }
+    wh3_v8_free(*scratch)
+}

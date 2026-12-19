@@ -1,0 +1,314 @@
+// Wirehair V3 block kernels (Rust stp_rust/src/wirehair3/kernels.rs and
+// kernels/scalar.rs): portable scalar backend only.
+// Block data is a sequence of 8-byte little-endian words; each word is one
+// GF(2^64) element modulo x^64 + x^4 + x^3 + x + 1 (0x1B). Every target
+// Eight builds for is little-endian, so words are loaded directly.
+#import bits "bits"
+#import mem "mem"
+
+const WH3_GF64_POLY uint64 = 0x1B
+
+// ---- Memory: page-granular buffers that never move.
+func wh3_alloc(bytes uint64) rawptr {
+    var sz = ((bytes + 16383) / 16384 * 16384).(ssize)
+    if sz == 0 { sz = 16384 }
+    var p = mem.Reserve(sz)
+    assert(p != null, "wh3: out of address space")
+    assert(mem.Commit(p, sz), "wh3: out of memory")
+    return p
+}
+func wh3_free(p rawptr, bytes uint64) void {
+    if p == null { return }
+    var sz = ((bytes + 16383) / 16384 * 16384).(ssize)
+    if sz == 0 { sz = 16384 }
+    mem.Unreserve(p, sz)
+}
+func wh3_copy(dst rawptr, src rawptr, n uint64) void {
+    if n != 0 { mem.PtrCopy(dst: dst, src: src, count: n.(ssize)) }
+}
+func wh3_zero(dst rawptr, n uint64) void {
+    if n != 0 { mem.PtrZero(ptr: dst, count: n.(ssize)) }
+}
+
+// ---- Growable vectors with explicit capacity (move on growth).
+type Wh3VecU32 struct {
+    p [*]uint32
+    n uint64
+    cap uint64
+}
+type Wh3VecU64 struct {
+    p [*]uint64
+    n uint64
+    cap uint64
+}
+type Wh3VecU8 struct {
+    p [*]uint8
+    n uint64
+    cap uint64
+}
+func wh3_v32_reserve(v *Wh3VecU32, want uint64) void {
+    if want <= v.cap { return }
+    var nc = v.cap * 2
+    if nc < want { nc = want }
+    if nc < 1024 { nc = 1024 }
+    var np = wh3_alloc(nc * 4).([*]uint32)
+    wh3_copy(np, v.p, v.n * 4)
+    wh3_free(v.p, v.cap * 4)
+    v.p = np; v.cap = nc
+}
+func wh3_v32_push(v *Wh3VecU32, x uint32) void {
+    if v.n == v.cap { wh3_v32_reserve(v, v.n + 1) }
+    v.p[v.n] = x; v.n += 1
+}
+// Sets the length to n; new entries are set to x.
+func wh3_v32_resize(v *Wh3VecU32, n uint64, x uint32) void {
+    wh3_v32_reserve(v, n)
+    for var i = v.n; i < n { v.p[i] = x; i += 1 }
+    v.n = n
+}
+func wh3_v32_free(v *Wh3VecU32) void { wh3_free(v.p, v.cap * 4); v.p = null; v.n = 0; v.cap = 0 }
+func wh3_v64_reserve(v *Wh3VecU64, want uint64) void {
+    if want <= v.cap { return }
+    var nc = v.cap * 2
+    if nc < want { nc = want }
+    if nc < 512 { nc = 512 }
+    var np = wh3_alloc(nc * 8).([*]uint64)
+    wh3_copy(np, v.p, v.n * 8)
+    wh3_free(v.p, v.cap * 8)
+    v.p = np; v.cap = nc
+}
+func wh3_v64_push(v *Wh3VecU64, x uint64) void {
+    if v.n == v.cap { wh3_v64_reserve(v, v.n + 1) }
+    v.p[v.n] = x; v.n += 1
+}
+func wh3_v64_resize(v *Wh3VecU64, n uint64, x uint64) void {
+    wh3_v64_reserve(v, n)
+    for var i = v.n; i < n { v.p[i] = x; i += 1 }
+    v.n = n
+}
+// Sets the length to n with every entry zero.
+func wh3_v64_zeroed(v *Wh3VecU64, n uint64) void {
+    wh3_v64_reserve(v, n)
+    wh3_zero(v.p, n * 8)
+    v.n = n
+}
+func wh3_v64_free(v *Wh3VecU64) void { wh3_free(v.p, v.cap * 8); v.p = null; v.n = 0; v.cap = 0 }
+func wh3_v8_reserve(v *Wh3VecU8, want uint64) void {
+    if want <= v.cap { return }
+    var nc = v.cap * 2
+    if nc < want { nc = want }
+    if nc < 4096 { nc = 4096 }
+    var np = wh3_alloc(nc).([*]uint8)
+    wh3_copy(np, v.p, v.n)
+    wh3_free(v.p, v.cap)
+    v.p = np; v.cap = nc
+}
+func wh3_v8_push(v *Wh3VecU8, x uint8) void {
+    if v.n == v.cap { wh3_v8_reserve(v, v.n + 1) }
+    v.p[v.n] = x; v.n += 1
+}
+func wh3_v8_resize(v *Wh3VecU8, n uint64, x uint8) void {
+    wh3_v8_reserve(v, n)
+    for var i = v.n; i < n { v.p[i] = x; i += 1 }
+    v.n = n
+}
+func wh3_v8_free(v *Wh3VecU8) void { wh3_free(v.p, v.cap); v.p = null; v.n = 0; v.cap = 0 }
+
+// ---- Bit helpers.
+#inline func wh3_ctz(x uint64) uint64 { return bits.TrailingZeros64(x).(uint64) }
+#inline func wh3_clz(x uint64) uint64 { return bits.LeadingZeros64(x).(uint64) }
+#inline func wh3_popcnt(x uint64) uint64 { return bits.OnesCount64(x).(uint64) }
+#inline func wh3_rotl(x uint64, k uint32) uint64 { return bits.RotateLeft64(x, k) }
+#inline func wh3_min(a uint64, b uint64) uint64 { if a < b { return a }; return b }
+#inline func wh3_max(a uint64, b uint64) uint64 { if a > b { return a }; return b }
+#inline func wh3_div_ceil(a uint64, b uint64) uint64 { return (a + b - 1) / b }
+// Smallest power of two >= x (x >= 1).
+func wh3_next_pow2(x uint64) uint64 {
+    var p uint64 = 1
+    for p < x { p = p << 1 }
+    return p
+}
+// floor(log2(x)), x >= 1.
+#inline func wh3_ilog2(x uint64) uint64 { return 63 - wh3_clz(x) }
+#inline func wh3_ld64(p [*]uint8) uint64 { return (p.(rawptr)).([*]uint64)[0] }
+#inline func wh3_st64(p [*]uint8, v uint64) void { (p.(rawptr)).([*]uint64)[0] = v }
+#inline func wh3_ld32(p [*]uint8) uint32 { return (p.(rawptr)).([*]uint32)[0] }
+
+// ---- GF(2^64).
+#inline func wh3_gf64_reduce(lo uint64, hi uint64) uint64 {
+    var t = (hi >> 63) ^ (hi >> 61) ^ (hi >> 60)
+    return lo ^ hi ^ (hi << 1) ^ (hi << 3) ^ (hi << 4) ^ t ^ (t << 1) ^ (t << 3) ^ (t << 4)
+}
+#inline func wh3_gf64_mul_x(a uint64) uint64 {
+    return (a << 1) ^ (((a.(sint64)) >> 63).(uint64) & WH3_GF64_POLY)
+}
+// 64x64 -> 128-bit carryless product (portable 4-bit windows); hi in *hi_out.
+func wh3_clmul64(a uint64, b uint64, hi_out *uint64) uint64 {
+    var tlo [16]uint64; var thi [16]uint64
+    var a2 = a << 1; var a4 = a << 2; var a8 = a << 3
+    var h2 = a >> 63; var h4 = a >> 62; var h8 = a >> 61
+    tlo[0] = 0; thi[0] = 0
+    for var n uint64 = 1; n < 16 {
+        var l uint64 = 0; var h uint64 = 0
+        if n & 1 != 0 { l ^= a }
+        if n & 2 != 0 { l ^= a2; h ^= h2 }
+        if n & 4 != 0 { l ^= a4; h ^= h4 }
+        if n & 8 != 0 { l ^= a8; h ^= h8 }
+        tlo[n] = l; thi[n] = h
+        n += 1
+    }
+    var lo = tlo[b & 15]
+    var hi = thi[b & 15]
+    for var i uint64 = 1; i < 16 {
+        var nib = (b >> (4 * i)) & 15
+        lo ^= tlo[nib] << (4 * i)
+        hi ^= (tlo[nib] >> (64 - 4 * i)) ^ (thi[nib] << (4 * i))
+        i += 1
+    }
+    hi_out.* = hi
+    return lo
+}
+func wh3_gf64_mul(a uint64, b uint64) uint64 {
+    var hi uint64 = 0
+    var lo = wh3_clmul64(a, b, *hi)
+    return wh3_gf64_reduce(lo, hi)
+}
+#inline func wh3_spread32(x0 uint64) uint64 {
+    var x = x0 & 0xFFFF_FFFF
+    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF
+    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF
+    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333
+    return (x | (x << 1)) & 0x5555_5555_5555_5555
+}
+func wh3_gf64_sqr(a uint64) uint64 { return wh3_gf64_reduce(wh3_spread32(a), wh3_spread32(a >> 32)) }
+
+// 128-bit helpers for the inverse (hi, lo pairs).
+#inline func wh3_deg128(hi uint64, lo uint64) uint64 {
+    if hi != 0 { return 127 - wh3_clz(hi) }
+    return 63 - wh3_clz(lo)
+}
+// GF(2^64) inverse by the binary-polynomial extended Euclidean algorithm
+// (Hankerson-Menezes-Vanstone Alg. 2.48); a must be nonzero.
+func wh3_gf64_inv(a uint64) uint64 {
+    assert(a != 0)
+    var uh uint64 = 0; var ul = a
+    var vh uint64 = 1; var vl = WH3_GF64_POLY
+    var g1h uint64 = 0; var g1l uint64 = 1
+    var g2h uint64 = 0; var g2l uint64 = 0
+    for uh != 0 || ul != 1 {
+        var du = wh3_deg128(uh, ul)
+        var dv = wh3_deg128(vh, vl)
+        if du < dv {
+            var t = uh; uh = vh; vh = t
+            t = ul; ul = vl; vl = t
+            t = g1h; g1h = g2h; g2h = t
+            t = g1l; g1l = g2l; g2l = t
+            var j = dv - du
+            wh3_shl128_xor(*uh, *ul, vh, vl, j)
+            wh3_shl128_xor(*g1h, *g1l, g2h, g2l, j)
+        } else {
+            var j = du - dv
+            wh3_shl128_xor(*uh, *ul, vh, vl, j)
+            wh3_shl128_xor(*g1h, *g1l, g2h, g2l, j)
+        }
+    }
+    return g1l
+}
+// (dh, dl) ^= (sh, sl) << j, 0 <= j < 128.
+#inline func wh3_shl128_xor(dh *uint64, dl *uint64, sh uint64, sl uint64, j uint64) void {
+    if j == 0 { dh.* ^= sh; dl.* ^= sl; return }
+    if j >= 64 { dh.* ^= sl << (j - 64); return }
+    dh.* ^= (sh << j) | (sl >> (64 - j))
+    dl.* ^= sl << j
+}
+
+// ---- Block kernels (n bytes, a multiple of 8; xor_many: a multiple of 64).
+func wh3_xor_into(dst [*]uint8, src [*]uint8, n uint64) void {
+    var d = (dst.(rawptr)).([*]uint64); var s = (src.(rawptr)).([*]uint64)
+    var w = n / 8
+    var i uint64 = 0
+    for i + 4 <= w {
+        d[i] ^= s[i]; d[i + 1] ^= s[i + 1]; d[i + 2] ^= s[i + 2]; d[i + 3] ^= s[i + 3]
+        i += 4
+    }
+    for i < w { d[i] ^= s[i]; i += 1 }
+}
+// dst = XOR of srcs (or dst ^= XOR of srcs when accumulate). ns >= 1 unless accumulate.
+func wh3_xor_many(dst [*]uint8, srcs [*][*]uint8, ns uint64, accumulate bool, n uint64) void {
+    var d = (dst.(rawptr)).([*]uint64)
+    var first uint64 = 0
+    if !accumulate { first = 1 }
+    var off uint64 = 0
+    var w = n / 8
+    for off < w {
+        var a0 uint64; var a1 uint64; var a2 uint64; var a3 uint64
+        var a4 uint64; var a5 uint64; var a6 uint64; var a7 uint64
+        var init [*]uint64 = d + off
+        if !accumulate { init = (srcs[0].(rawptr)).([*]uint64) + off }
+        a0 = init[0]; a1 = init[1]; a2 = init[2]; a3 = init[3]
+        a4 = init[4]; a5 = init[5]; a6 = init[6]; a7 = init[7]
+        for var k = first; k < ns {
+            var s = (srcs[k].(rawptr)).([*]uint64) + off
+            a0 ^= s[0]; a1 ^= s[1]; a2 ^= s[2]; a3 ^= s[3]
+            a4 ^= s[4]; a5 ^= s[5]; a6 ^= s[6]; a7 ^= s[7]
+            k += 1
+        }
+        var o = d + off
+        o[0] = a0; o[1] = a1; o[2] = a2; o[3] = a3
+        o[4] = a4; o[5] = a5; o[6] = a6; o[7] = a7
+        off += 8
+    }
+}
+// dst ^= x * src
+func wh3_mul_x_xor_into(dst [*]uint8, src [*]uint8, n uint64) void {
+    var d = (dst.(rawptr)).([*]uint64); var s = (src.(rawptr)).([*]uint64)
+    for var i uint64 = 0; i < n / 8 { d[i] ^= wh3_gf64_mul_x(s[i]); i += 1 }
+}
+// dst = x * dst ^ src (Horner step)
+func wh3_xtime_xor(dst [*]uint8, src [*]uint8, n uint64) void {
+    var d = (dst.(rawptr)).([*]uint64); var s = (src.(rawptr)).([*]uint64)
+    for var i uint64 = 0; i < n / 8 { d[i] = wh3_gf64_mul_x(d[i]) ^ s[i]; i += 1 }
+}
+// Nibble tables: t[16*i + n] = c * (n << 4i).
+func wh3_mul_tables(c uint64, t [*]uint64) void {
+    var base = c
+    for var i uint64 = 0; i < 16 {
+        var b1 = base; var b2 = wh3_gf64_mul_x(b1); var b4 = wh3_gf64_mul_x(b2); var b8 = wh3_gf64_mul_x(b4)
+        var row = t + 16 * i
+        for var nn uint64 = 0; nn < 16 {
+            var v uint64 = 0
+            if nn & 1 != 0 { v ^= b1 }
+            if nn & 2 != 0 { v ^= b2 }
+            if nn & 4 != 0 { v ^= b4 }
+            if nn & 8 != 0 { v ^= b8 }
+            row[nn] = v
+            nn += 1
+        }
+        base = wh3_gf64_mul_x(b8)
+        i += 1
+    }
+}
+#inline func wh3_mul_tab(t [*]uint64, s uint64) uint64 {
+    var r uint64 = 0
+    for var i uint64 = 0; i < 16 { r ^= t[16 * i + ((s >> (4 * i)) & 15)]; i += 1 }
+    return r
+}
+// dst ^= c * src
+func wh3_muladd(dst [*]uint8, src [*]uint8, c uint64, n uint64) void {
+    if c == 0 { return }
+    if c == 1 { wh3_xor_into(dst, src, n); return }
+    if c == 2 { wh3_mul_x_xor_into(dst, src, n); return }
+    var t [256]uint64
+    wh3_mul_tables(c, t.data)
+    var d = (dst.(rawptr)).([*]uint64); var s = (src.(rawptr)).([*]uint64)
+    for var i uint64 = 0; i < n / 8 { d[i] ^= wh3_mul_tab(t.data, s[i]); i += 1 }
+}
+// dst = c * dst
+func wh3_mul_in_place(dst [*]uint8, c uint64, n uint64) void {
+    if c == 1 { return }
+    var t [256]uint64
+    wh3_mul_tables(c, t.data)
+    var d = (dst.(rawptr)).([*]uint64)
+    for var i uint64 = 0; i < n / 8 { d[i] = wh3_mul_tab(t.data, d[i]); i += 1 }
+}

@@ -1,0 +1,501 @@
+// Wirehair V3 erasure codec, profile WHV3K001 (Rust stp_rust/src/wirehair3.rs).
+//
+// A message of K = ceil(len / block_bytes) blocks is extended to N = K + S + H
+// intermediate blocks by a systematic solve; packet id < K is source block id,
+// any id is the XOR of its support of intermediate blocks. The decoder solves
+// for the intermediates from any K-ish received packets. Every operation
+// matches the Rust codec byte for byte and verdict for verdict.
+//
+// Results: functions that can fail return a uint64 code: WH3_OK, one of
+// WH3_ERR_*, or (decoder pushes and solves) WH3_NEED_MORE / WH3_DECODED.
+using #import _ "kernels"
+using #import _ "prf"
+using #import _ "tape"
+using #import _ "solver"
+
+const WH3_DESCRIPTOR_BYTES uint64 = 32
+const WH3_ENCODING_VERSION uint32 = 1
+const WH3_PROFILE_K001 uint64 = 0x5748_5633_4B30_3031
+const WH3_PROFILE_STANDARD_2026_12 uint64 = WH3_PROFILE_K001
+const WH3_PROFILE_PQ_2026_12 uint64 = WH3_PROFILE_K001
+const WH3_PQ_SEED uint32 = 0
+const WH3_MAX_BLOCKS uint64 = WH3_MAX_K
+const WH3_BLOCK_ALIGN uint64 = 64
+const WH3_MAX_BLOCK_BYTES uint64 = 64 * 1024 * 1024
+const WH3_DEFAULT_MAX_EXTRA_REPAIRS uint64 = 16
+const WH3_MAX_EXTRA_REPAIRS uint64 = 1024
+
+const WH3_OK uint64 = 0
+const WH3_ERR_INVALID_INPUT uint64 = 1
+const WH3_ERR_INVALID_SIZE uint64 = 2
+const WH3_ERR_UNSUPPORTED_VERSION uint64 = 3
+const WH3_ERR_UNSUPPORTED_PROFILE uint64 = 4
+const WH3_ERR_BUFFER_TOO_SMALL uint64 = 5
+const WH3_ERR_POOL_FULL uint64 = 6
+const WH3_ERR_DUPLICATE_CONFLICT uint64 = 7
+const WH3_ERR_BAD_SEED uint64 = 8
+const WH3_ERR_NOT_READY uint64 = 9
+// Decoder status (Rust DecodeStatus).
+const WH3_NEED_MORE uint64 = 16
+const WH3_DECODED uint64 = 17
+
+#inline func wh3_is_err(code uint64) bool { return code >= 1 && code <= 9 }
+
+func wh3_error_name(code uint64) string {
+    if code == WH3_OK { return "Ok" }
+    if code == WH3_ERR_INVALID_INPUT { return "InvalidInput" }
+    if code == WH3_ERR_INVALID_SIZE { return "InvalidSize" }
+    if code == WH3_ERR_UNSUPPORTED_VERSION { return "UnsupportedVersion" }
+    if code == WH3_ERR_UNSUPPORTED_PROFILE { return "UnsupportedProfile" }
+    if code == WH3_ERR_BUFFER_TOO_SMALL { return "BufferTooSmall" }
+    if code == WH3_ERR_POOL_FULL { return "PoolFull" }
+    if code == WH3_ERR_DUPLICATE_CONFLICT { return "DuplicateConflict" }
+    if code == WH3_ERR_BAD_SEED { return "BadSeed" }
+    if code == WH3_ERR_NOT_READY { return "NotReady" }
+    if code == WH3_NEED_MORE { return "NeedMore" }
+    if code == WH3_DECODED { return "Decoded" }
+    return "?"
+}
+
+// The PQ profile seed for K: 0 for every K (no exceptions).
+func wh3_pq_seed(k uint32) uint32 { return WH3_PQ_SEED }
+
+// ---- Work budget for the incremental jobs (Rust wirehair::EncodeBudget):
+// at most steps bounded steps, and none once clock() >= deadline_ns when a
+// clock is given.
+type Wh3Budget struct {
+    steps uint64
+    deadline_ns uint64
+    clock func() uint64
+}
+func wh3_budget_steps(steps uint64) Wh3Budget {
+    var b Wh3Budget
+    b.steps = steps
+    return b
+}
+func wh3_budget_unlimited() Wh3Budget { return wh3_budget_steps(0xFFFF_FFFF_FFFF_FFFF) }
+func wh3_budget_until(deadline_ns uint64, clock func() uint64) Wh3Budget {
+    var b Wh3Budget
+    b.steps = 0xFFFF_FFFF_FFFF_FFFF
+    b.deadline_ns = deadline_ns
+    b.clock = clock
+    return b
+}
+// Takes one step; false when the budget is spent.
+func wh3_budget_take(b *Wh3Budget) bool {
+    if b.steps == 0 { return false }
+    if b.clock != null && b.clock() >= b.deadline_ns { b.steps = 0; return false }
+    b.steps -= 1
+    return true
+}
+func wh3_budget_is_spent(b *Wh3Budget) bool {
+    if b.steps == 0 { return true }
+    return b.clock != null && b.clock() >= b.deadline_ns
+}
+
+// ---- Descriptor: "WHV3", u32 version, u64 profile, u64 message bytes,
+// u32 block bytes, u32 seed, all little-endian.
+type Wh3Descriptor struct {
+    profile uint64
+    message_bytes uint64
+    block_bytes uint32
+    seed uint32
+    block_count uint32
+    final_block_bytes uint32
+}
+
+// Validates and builds a K001 descriptor.
+func wh3_descriptor_new(d *Wh3Descriptor, message_bytes uint64, block_bytes uint32, seed uint32) uint64 {
+    var bb = block_bytes.(uint64)
+    if bb == 0 || bb % WH3_BLOCK_ALIGN != 0 || bb > WH3_MAX_BLOCK_BYTES || message_bytes == 0 { return WH3_ERR_INVALID_SIZE }
+    var k = message_bytes / bb
+    if message_bytes % bb != 0 { k += 1 }
+    if k < WH3_MIN_BLOCKS || k > WH3_MAX_BLOCKS { return WH3_ERR_INVALID_SIZE }
+    var rem = (message_bytes % bb).(uint32)
+    d.profile = WH3_PROFILE_STANDARD_2026_12
+    d.message_bytes = message_bytes
+    d.block_bytes = block_bytes
+    d.seed = seed
+    d.block_count = k.(uint32)
+    if rem != 0 { d.final_block_bytes = rem } else { d.final_block_bytes = block_bytes }
+    return WH3_OK
+}
+// Validates and builds a PQ-profile descriptor (seed wh3_pq_seed(K)).
+func wh3_descriptor_new_pq(d *Wh3Descriptor, message_bytes uint64, block_bytes uint32) uint64 {
+    var e = wh3_descriptor_new(d, message_bytes, block_bytes, 0)
+    if e != WH3_OK { return e }
+    d.seed = wh3_pq_seed(d.block_count)
+    return WH3_OK
+}
+func wh3_put_le(out [*]uint8, v uint64, n uint64) void {
+    for var i uint64 = 0; i < n { out[i] = ((v >> (8 * i)) & 0xFF).(uint8); i += 1 }
+}
+func wh3_get_le(p [*]uint8, n uint64) uint64 {
+    var v uint64 = 0
+    for var i uint64 = 0; i < n { v |= p[i].(uint64) << (8 * i); i += 1 }
+    return v
+}
+// Writes the 32-byte wire form to out.
+func wh3_descriptor_serialize(d *Wh3Descriptor, out [*]uint8) void {
+    out[0] = 'W'; out[1] = 'H'; out[2] = 'V'; out[3] = '3'
+    wh3_put_le(out + 4, WH3_ENCODING_VERSION.(uint64), 4)
+    wh3_put_le(out + 8, d.profile, 8)
+    wh3_put_le(out + 16, d.message_bytes, 8)
+    wh3_put_le(out + 24, d.block_bytes.(uint64), 4)
+    wh3_put_le(out + 28, d.seed.(uint64), 4)
+}
+// Parses and validates a serialized descriptor (upstream check order).
+func wh3_descriptor_validate(d *Wh3Descriptor, bytes [*]uint8, len uint64) uint64 {
+    if len < WH3_DESCRIPTOR_BYTES { return WH3_ERR_INVALID_INPUT }
+    if bytes[0] != 'W' || bytes[1] != 'H' || bytes[2] != 'V' || bytes[3] != '3' { return WH3_ERR_INVALID_INPUT }
+    if wh3_get_le(bytes + 4, 4) != WH3_ENCODING_VERSION.(uint64) { return WH3_ERR_UNSUPPORTED_VERSION }
+    if wh3_get_le(bytes + 8, 8) != WH3_PROFILE_K001 { return WH3_ERR_UNSUPPORTED_PROFILE }
+    return wh3_descriptor_new(d, wh3_get_le(bytes + 16, 8), wh3_get_le(bytes + 24, 4).(uint32), wh3_get_le(bytes + 28, 4).(uint32))
+}
+#inline func wh3_descriptor_eq(a *Wh3Descriptor, b *Wh3Descriptor) bool {
+    return a.profile == b.profile && a.message_bytes == b.message_bytes && a.block_bytes == b.block_bytes && a.seed == b.seed
+}
+// Wire length of packet id.
+func wh3_descriptor_packet_bytes(d *Wh3Descriptor, id uint32) uint32 {
+    if id + 1 == d.block_count { return d.final_block_bytes }
+    return d.block_bytes
+}
+
+// Memory requirements of a codec object (an estimate of this port's heap use).
+type Wh3Requirements struct {
+    arena_bytes uint64
+    message_bytes uint64
+    block_bytes uint32
+    final_block_bytes uint32
+    block_count uint32
+    intermediate_count uint32
+}
+func wh3_requirements(desc *Wh3Descriptor, extra_rows uint64, include_rx bool) Wh3Requirements {
+    var pm Wh3PcParams
+    assert(wh3_get_pc_params(desc.block_count.(uint64), *pm), "wh3: validated descriptor")
+    var n = pm.n
+    var sb = desc.block_bytes.(uint64)
+    var rows = desc.block_count.(uint64) + extra_rows
+    var rx = sb
+    if include_rx { rx = rows * sb }
+    var graph = (pm.s + 1) * 4 + n * 3 * 2 + n * 3 + 3 * pm.tag_m * 16
+    var scratch = (rows + pm.s) * 32 + n * 40 + (3 * pm.tag_m + 2 * pm.h) * sb
+    var r Wh3Requirements
+    r.arena_bytes = n * sb + rx + graph + scratch
+    r.message_bytes = desc.message_bytes
+    r.block_bytes = desc.block_bytes
+    r.final_block_bytes = desc.final_block_bytes
+    r.block_count = desc.block_count
+    r.intermediate_count = n.(uint32)
+    return r
+}
+
+func wh3_build_graph(desc *Wh3Descriptor, g *Wh3Graph) uint64 {
+    var k = desc.block_count.(uint64)
+    if !wh3_get_pc_params(k, *g.pm) { return WH3_ERR_INVALID_SIZE }
+    wh3_derive_prf_keys_konly(desc.profile, desc.seed, k, *g.keys)
+    if !wh3_build_precode_and_tags(*g.pm, *g.keys, *g.pre) { return WH3_ERR_BAD_SEED }
+    return WH3_OK
+}
+
+// XOR of the strip-major intermediate blocks over packet id's support.
+func wh3_emit_from_strips(g *Wh3Graph, d *Wh3Strips, id uint32, out [*]uint8) uint64 {
+    var cols [6]uint32
+    var deg = wh3_sample_support(*g.pm, *g.keys, id, cols.data, 0)
+    if deg < 0 { return WH3_ERR_BAD_SEED }
+    wh3_strips_xor_cols(d, cols.data, deg.(uint64), out)
+    return WH3_OK
+}
+// XOR of the block-major intermediate blocks d (sb bytes each) over id's support.
+func wh3_emit_from_d(g *Wh3Graph, d [*]uint8, sb uint64, id uint32, out [*]uint8) uint64 {
+    var cols [6]uint32
+    var deg = wh3_sample_support(*g.pm, *g.keys, id, cols.data, 0)
+    if deg < 0 { return WH3_ERR_BAD_SEED }
+    wh3_copy(out, d + cols[0].(uint64) * sb, sb)
+    for var i uint64 = 1; i < deg.(uint64) { wh3_xor_into(out, d + cols[i].(uint64) * sb, sb); i += 1 }
+    return WH3_OK
+}
+
+// ---- Symbolic small-K mode: intermediates as GF(2^64) coefficient vectors
+// over the input rows (one 8-byte lane per row).
+const WH3_SYM_MAX_LANES_DEC uint64 = 64
+const WH3_SYM_MAX_WORK uint64 = 48000
+const WH3_SYM_EMIT_STEP_BYTES uint64 = 1 << 20
+// The portable kernels have no fast carry-less multiply.
+const WH3_SYM_MAX_LANES_ENC uint64 = 16
+
+#inline func wh3_sym_bytes(lanes uint64) uint64 { return wh3_div_ceil(lanes, 8) * 64 }
+
+// Unit right-hand sides: row j has lane j = 1. Fills buf (lanes*sbc bytes)
+// and rows (lanes pointers).
+func wh3_unit_rows(lanes uint64, buf *Wh3VecU8, rows *Wh3Rows, ptrs *Wh3VecU64) void {
+    var sbc = wh3_sym_bytes(lanes)
+    buf.n = 0
+    wh3_v8_resize(buf, lanes * sbc, 0)
+    ptrs.n = 0
+    wh3_v64_resize(ptrs, lanes, 0)
+    for var j uint64 = 0; j < lanes {
+        buf.p[j * sbc + j * 8] = 1
+        ptrs.p[j] = (buf.p + j * sbc).(uint64)
+        j += 1
+    }
+    rows.p = (ptrs.p.(rawptr)).([*][*]uint8)
+    rows.n = lanes
+}
+
+// Packet id from symbolic intermediates c (sbc bytes each) and the lanes
+// input rows: out (sb bytes) = sum over j of coef_j * row_j.
+func wh3_emit_from_coef(g *Wh3Graph, c [*]uint8, sbc uint64, lanes uint64, rows *Wh3Rows, sb uint64, id uint32, cv [*]uint8, out [*]uint8) uint64 {
+    var e = wh3_emit_from_d(g, c, sbc, id, cv)
+    if e != WH3_OK { return e }
+    wh3_zero(out, sb)
+    for var j uint64 = 0; j < lanes {
+        var w = wh3_ld64(cv + j * 8)
+        if w == 1 { wh3_xor_into(out, rows.p[j], sb) } else if w != 0 { wh3_muladd(out, rows.p[j], w, sb) }
+        j += 1
+    }
+    return WH3_OK
+}
+
+// Row pointers for a message: block i of msg, the padded last block for K-1.
+// ptrs holds the pointer table; last holds the zero-padded final block.
+func wh3_message_rows(desc *Wh3Descriptor, msg [*]uint8, last *Wh3VecU8, ptrs *Wh3VecU64, rows *Wh3Rows) void {
+    var sb = desc.block_bytes.(uint64)
+    var k = desc.block_count.(uint64)
+    last.n = 0
+    wh3_v8_resize(last, sb, 0)
+    wh3_zero(last.p, sb)
+    wh3_copy(last.p, msg + (k - 1) * sb, desc.final_block_bytes.(uint64))
+    ptrs.n = 0
+    wh3_v64_resize(ptrs, k, 0)
+    for var i uint64 = 0; i + 1 < k { ptrs.p[i] = (msg + i * sb).(uint64); i += 1 }
+    ptrs.p[k - 1] = last.p.(uint64)
+    rows.p = (ptrs.p.(rawptr)).([*][*]uint8)
+    rows.n = k
+}
+
+// ---- Encoder plan: the message-independent part of an encoder. For small K
+// the intermediates as coefficient vectors (coef), else the solve's tape and
+// the DirectForm the decoder's plan solve needs.
+type Wh3EncoderPlan struct {
+    desc Wh3Descriptor
+    graph Wh3Graph
+    coef Wh3VecU8 // n x sym_bytes(K), empty unless symbolic
+    has_tape bool
+    tape Wh3Tape
+    direct Wh3DirectForm
+}
+func wh3_encoder_plan_free(p *Wh3EncoderPlan) void {
+    wh3_graph_free(*p.graph); wh3_v8_free(*p.coef); wh3_tape_free(*p.tape); wh3_direct_free(*p.direct)
+    p.has_tape = false
+}
+#inline func wh3_encoder_plan_is_symbolic(p *Wh3EncoderPlan) bool { return p.coef.n != 0 }
+#inline func wh3_encoder_plan_descriptor(p *Wh3EncoderPlan) Wh3Descriptor { return p.desc }
+
+// Plan work units one EncoderPlanJob step (and one plan step of an
+// EncoderJob) runs.
+const WH3_PLAN_STEP_UNITS sint64 = 70000
+
+// wh3_encoder_plan_new in bounded slices.
+type Wh3EncoderPlanJob struct {
+    desc Wh3Descriptor
+    graph Wh3Graph
+    pre_job Wh3PrecodeJob
+    pre_running bool
+    ids Wh3VecU32
+    ws Wh3Workspace
+    job Wh3PlanJob
+    done bool
+}
+func wh3_encoder_plan_job_init(j *Wh3EncoderPlanJob, desc *Wh3Descriptor) uint64 {
+    j.* = {0}
+    var k = desc.block_count.(uint64)
+    if !wh3_get_pc_params(k, *j.graph.pm) { return WH3_ERR_INVALID_SIZE }
+    wh3_derive_prf_keys_konly(desc.profile, desc.seed, k, *j.graph.keys)
+    j.desc = desc.*
+    wh3_precode_job_init(*j.pre_job, *j.graph.pm, *j.graph.keys)
+    j.pre_running = true
+    return WH3_OK
+}
+func wh3_encoder_plan_job_free(j *Wh3EncoderPlanJob) void {
+    wh3_graph_free(*j.graph); wh3_precode_job_free(*j.pre_job); wh3_v32_free(*j.ids)
+    wh3_ws_free(*j.ws); wh3_plan_job_free(*j.job)
+}
+
+// Runs until budget is spent. -1 pending; otherwise WH3_OK with the plan
+// moved into out, or an error. The job is spent afterwards (free it).
+func wh3_encoder_plan_job_run_units(j *Wh3EncoderPlanJob, out *Wh3EncoderPlan, budget *sint64) sint64 {
+    if j.done { return WH3_ERR_INVALID_INPUT.(sint64) }
+    var r = wh3_encoder_plan_job_inner(j, out, budget)
+    if r >= 0 { j.done = true }
+    return r
+}
+// One bounded step (WH3_PLAN_STEP_UNITS).
+func wh3_encoder_plan_job_step(j *Wh3EncoderPlanJob, out *Wh3EncoderPlan) sint64 {
+    var budget = WH3_PLAN_STEP_UNITS
+    return wh3_encoder_plan_job_run_units(j, out, *budget)
+}
+
+func wh3_encoder_plan_job_inner(j *Wh3EncoderPlanJob, out *Wh3EncoderPlan, budget *sint64) sint64 {
+    var desc = j.desc
+    var k = desc.block_count.(uint64)
+    if j.pre_running {
+        var pr = wh3_precode_job_step(*j.pre_job, *j.graph.pre, budget)
+        if pr < 0 { return -1 }
+        if pr == 0 { return WH3_ERR_BAD_SEED.(sint64) }
+        j.pre_running = false
+        wh3_precode_job_free(*j.pre_job)
+        j.ids.n = 0
+        for var i uint64 = 0; i < k { wh3_v32_push(*j.ids, i.(uint32)); i += 1 }
+        if budget.* <= 0 { return -1 }
+    }
+    var g = *j.graph
+    var sb = desc.block_bytes.(uint64)
+    var n = g.pm.n
+    out.* = {0}
+    if k <= WH3_SYM_MAX_LANES_ENC && wh3_sym_bytes(k) < sb {
+        var ubuf Wh3VecU8; var uptr Wh3VecU64; var unit Wh3Rows
+        wh3_unit_rows(k, *ubuf, *unit, *uptr)
+        var sbc = wh3_sym_bytes(k)
+        var r = wh3_plan(g, j.ids.p, k, *j.ws)
+        if r != WH3_SOLVE_OK {
+            wh3_v8_free(*ubuf); wh3_v64_free(*uptr)
+            return WH3_ERR_BAD_SEED.(sint64)
+        }
+        var strips Wh3Strips
+        wh3_exec_tape(*j.ws.tape, *unit, sbc, n, *strips)
+        wh3_v8_resize(*out.coef, n * sbc, 0)
+        wh3_strips_to_block_major(*strips, out.coef.p, n, sbc)
+        wh3_strips_free(*strips)
+        wh3_v8_free(*ubuf); wh3_v64_free(*uptr)
+    } else {
+        var r = wh3_plan_step(*j.job, g, j.ids.p, k, *j.ws, budget)
+        if r == WH3_SOLVE_PENDING { return -1 }
+        if r != WH3_SOLVE_OK { return WH3_ERR_BAD_SEED.(sint64) }
+        wh3_plan_take_direct_form(*j.job, *j.ws, n, *out.direct)
+        out.tape = j.ws.tape
+        j.ws.tape = {0}
+        out.has_tape = true
+    }
+    out.desc = desc
+    out.graph = j.graph
+    j.graph = {0}
+    return WH3_OK.(sint64)
+}
+
+// Copies strip-major d (n blocks of sb bytes) to block-major out.
+func wh3_strips_to_block_major(d *Wh3Strips, out [*]uint8, n uint64, sb uint64) void {
+    var lay = *d.lay
+    for var st uint64 = 0; st < lay.strips {
+        for var c uint64 = 0; c < n {
+            wh3_copy(out + c * sb + st * WH3_STRIP, d.blocks + wh3_lay_at(lay, c, st) * WH3_STRIP, WH3_STRIP)
+            c += 1
+        }
+        st += 1
+    }
+}
+
+// Builds the plan for desc (graph, then the symbolic solve or the tape).
+func wh3_encoder_plan_new(p *Wh3EncoderPlan, desc *Wh3Descriptor) uint64 {
+    var j Wh3EncoderPlanJob
+    var e = wh3_encoder_plan_job_init(*j, desc)
+    if e != WH3_OK { wh3_encoder_plan_job_free(*j); return e }
+    var r sint64 = -1
+    for r < 0 {
+        var budget sint64 = 0x7FFF_FFFF_FFFF_FFFF
+        r = wh3_encoder_plan_job_run_units(*j, p, *budget)
+    }
+    wh3_encoder_plan_job_free(*j)
+    return r.(uint64)
+}
+
+// ---- Encoder over a borrowed message (and plan, unless it owns one).
+type Wh3Encoder struct {
+    desc Wh3Descriptor
+    msg [*]uint8
+    plan *Wh3EncoderPlan
+    owns_plan bool
+    d Wh3Strips // intermediates on data (unused for a symbolic plan)
+    last Wh3VecU8
+    row_ptrs Wh3VecU64
+    rows Wh3Rows
+}
+func wh3_encoder_free(e *Wh3Encoder) void {
+    if e.owns_plan && e.plan != null {
+        wh3_encoder_plan_free(e.plan)
+        wh3_free(e.plan, sizeof(Wh3EncoderPlan).(uint64))
+    }
+    e.plan = null
+    wh3_strips_free(*e.d); wh3_v8_free(*e.last); wh3_v64_free(*e.row_ptrs)
+}
+func wh3_encoder_requirements(desc *Wh3Descriptor) Wh3Requirements { return wh3_requirements(desc, 0, false) }
+
+// Installs the message and runs the plan's tape (when not symbolic).
+func wh3_encoder_from_plan_desc(e *Wh3Encoder, plan *Wh3EncoderPlan, owns bool, desc *Wh3Descriptor, msg [*]uint8, msg_len uint64) uint64 {
+    if msg_len != desc.message_bytes {
+        if owns { wh3_encoder_plan_free(plan); wh3_free(plan, sizeof(Wh3EncoderPlan).(uint64)) }
+        return WH3_ERR_INVALID_SIZE
+    }
+    e.desc = desc.*
+    e.msg = msg
+    e.plan = plan
+    e.owns_plan = owns
+    wh3_message_rows(desc, msg, *e.last, *e.row_ptrs, *e.rows)
+    if plan.has_tape {
+        wh3_exec_tape(*plan.tape, *e.rows, desc.block_bytes.(uint64), plan.graph.pm.n, *e.d)
+    }
+    return WH3_OK
+}
+// Builds the code and solves for the intermediate blocks of msg (exactly
+// message_bytes long). msg must outlive the encoder.
+func wh3_encoder_new(e *Wh3Encoder, desc *Wh3Descriptor, msg [*]uint8, msg_len uint64) uint64 {
+    e.* = {0}
+    var plan = wh3_alloc(sizeof(Wh3EncoderPlan).(uint64)).(*Wh3EncoderPlan)
+    var r = wh3_encoder_plan_new(plan, desc)
+    if r != WH3_OK { wh3_free(plan, sizeof(Wh3EncoderPlan).(uint64)); return r }
+    return wh3_encoder_from_plan_desc(e, plan, true, desc, msg, msg_len)
+}
+// Like wh3_encoder_new with a prepared plan for the same descriptor (the
+// plan must outlive the encoder).
+func wh3_encoder_with_plan(e *Wh3Encoder, plan *Wh3EncoderPlan, msg [*]uint8, msg_len uint64) uint64 {
+    e.* = {0}
+    var desc = plan.desc
+    return wh3_encoder_from_plan_desc(e, plan, false, *desc, msg, msg_len)
+}
+// K-only profile: one plan per (K, seed) serves every message length and
+// block size. plan must come from a descriptor with the same K and seed.
+func wh3_encoder_with_pq_plan(e *Wh3Encoder, plan *Wh3EncoderPlan, desc *Wh3Descriptor, msg [*]uint8, msg_len uint64) uint64 {
+    e.* = {0}
+    if plan.desc.profile != desc.profile || plan.desc.block_count != desc.block_count || plan.desc.seed != desc.seed { return WH3_ERR_INVALID_INPUT }
+    return wh3_encoder_from_plan_desc(e, plan, false, desc, msg, msg_len)
+}
+#inline func wh3_encoder_descriptor(e *Wh3Encoder) Wh3Descriptor { return e.desc }
+
+// Writes packet id (systematic or repair) to out (cap bytes); its length in *len.
+func wh3_encoder_emit_packet_into(e *Wh3Encoder, id uint32, out [*]uint8, cap uint64, len *uint64) uint64 {
+    var sb = e.desc.block_bytes.(uint64)
+    var l = wh3_descriptor_packet_bytes(*e.desc, id).(uint64)
+    if cap < l { return WH3_ERR_BUFFER_TOO_SMALL }
+    if id < e.desc.block_count {
+        wh3_copy(out, e.msg + id.(uint64) * sb, l)
+        len.* = l
+        return WH3_OK
+    }
+    var p = e.plan
+    var r uint64
+    if wh3_encoder_plan_is_symbolic(p) {
+        var k = e.desc.block_count.(uint64)
+        var cv [512]uint8
+        r = wh3_emit_from_coef(*p.graph, p.coef.p, wh3_sym_bytes(k), k, *e.rows, sb, id, cv.data, out)
+    } else {
+        r = wh3_emit_from_strips(*p.graph, *e.d, id, out)
+    }
+    if r != WH3_OK { return r }
+    len.* = sb
+    return WH3_OK
+}
+// Like emit_packet_into but only for repair ids (id >= K).
+func wh3_encoder_emit_repair_into(e *Wh3Encoder, id uint32, out [*]uint8, cap uint64, len *uint64) uint64 {
+    if id < e.desc.block_count { return WH3_ERR_INVALID_INPUT }
+    return wh3_encoder_emit_packet_into(e, id, out, cap, len)
+}
