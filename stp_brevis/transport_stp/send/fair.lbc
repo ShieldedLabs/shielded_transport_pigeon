@@ -11,7 +11,9 @@
 }
 #vulgā prōcēdūra stp_send_has_unsent(@Stp_Send_Queue q; -> n1;)
 {
-   sī q.head% < q.source_count% && stp_send_sr_head_blocked(q,) == 0 { #refer 1; }
+   // A head held by startup retention or by the PQ startup geometry hold is not unsent data: the
+   // connection is application-limited until room is confirmed or the guard ends.
+   sī q.head% < q.source_count% && stp_send_sr_head_blocked(q,) == 0 && (q.pq_held% == 0 || q.geometry_guard% == 0) { #refer 1; }
    sī q.plain_resend_count% != 0 { #refer 1; }
    sī q.active% < q.source_count% {
       @Stp_Send_Source source = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);

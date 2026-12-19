@@ -46,7 +46,7 @@
 #vulgā prōcēdūra stp_send_admit_target(@Stp_Send_Queue q; @Stp_Send_Planner p; @Stp_Target_Config cfg; @Stp_Target_Risk_State risk; @Stp_Send_Exposure exposure; n64 payload; @Stp_Target_Plan plan; -> n64;)
 {
    sī payload < STP_MIN_DATA_BYTES || payload > 65535 { #refer 2; }
-   sī stp_send_start(q,) == 0 { #refer 1; }
+   sī stp_send_start(q, payload,) == 0 { #refer 1; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
    sī q.unit% < q.unit_count% || stp_send_coded(q, s, payload,) == 0 { #refer 0; }
    sī p.have_root% == 0 || p.root% != s.root% {

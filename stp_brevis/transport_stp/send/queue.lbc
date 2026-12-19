@@ -63,6 +63,10 @@
    // Startup retention: set by the connection each tick (retaining = enabled and not over);
    // sr_blocked: the head message waits for quota room. Counters as Rust SendQueueStats.
    n64 sr_retain; n64 sr_blocked;
+   // pqIK3 startup geometry hold (PROTOCOL.md "PQ FEC", "Startup geometry hold"): geometry_guard is
+   // set by the connection each tick (recovery's one-shot startup geometry guard is active);
+   // pq_held: the head message waits for the guard to end (Rust pq_geometry_held).
+   n64 geometry_guard; n64 pq_held;
    // Identity window: on until the stall limit; the oldest unseen retained identity of all queues (+1, 0 none) at the last tick.
    n64 sr_window; n64 sr_unseen_floor;
    n64 sr_unretained; n64 sr_topups; n64 sr_released_unconfirmed; n64 sr_stalls;
@@ -92,7 +96,7 @@
    q.category_bonus_messages% = 0; q.category_bonus_repairs% = 0; q.budget_enabled% = 0; q.budget_have_root% = 0; q.budget_root% = 0;
    q.stats_pending% = 0; q.stats_seq% = 0; q.stats_sources% = 0; q.stats_repairs% = 0; q.stats_budget_sources% = 0; q.stats_budget_repairs% = 0;
    q.plain_live% = 0; q.plain_track% = 0; q.last_resend% = 0; q.plain_resend_count% = 0; q.pending_resend% = 0; q.last_plain% = 0; q.last_plain_kind% = 0; q.sr_plain_messages% = 0; q.sr_plain_resends% = 0; q.sr_fec_units% = 0;
-   q.sr_retain% = 0; q.sr_blocked% = 0; q.sr_window% = 0; q.sr_unseen_floor% = 0; q.sr_unretained% = 0; q.sr_topups% = 0; q.sr_released_unconfirmed% = 0; q.sr_stalls% = 0;
+   q.geometry_guard% = 0; q.pq_held% = 0; q.sr_retain% = 0; q.sr_blocked% = 0; q.sr_window% = 0; q.sr_unseen_floor% = 0; q.sr_unretained% = 0; q.sr_topups% = 0; q.sr_released_unconfirmed% = 0; q.sr_stalls% = 0;
    sī precleared==0 { dum n64 i = 0; i < unit_count {
       @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(units, i,); u.state% = 0; u.codec_stamp% = 0; u.pool_next% = i + 1; u.pool_prev% = unit_count; i += 1;
    } }
@@ -565,12 +569,30 @@ prōcēdūra stp_send_sr_window_shut(@Stp_Send_Queue q; -> n1;)
 // The start lease ends when the message has started all its units; its retained units hold their own.
 #vulgā prōcēdūra stp_send_sr_release(@Stp_Send_Queue q; @Stp_Send_Source s;)
 { sī s.sr% { s.sr% = 0; q.retained_bytes% -= s.len%; q.retained_leases% -= 1; } }
-// Selects head without consuming it if identity allocation is exhausted.
-#vulgā prōcēdūra stp_send_start(@Stp_Send_Queue q; -> n1;)
+// pqIK3 startup geometry hold (Rust pq_startup_geometry_hold): while the startup geometry guard
+// is active, a coded PQ message whose first unit would have K = ceil(min(len,C)/S) > 8 source
+// symbols, S = pq_symbol_bytes(min(len,C), payload, len > C ? 29 : 20), is not started yet: its
+// S would be fixed for the unit's whole life at the startup TU. One datagram, plain fragments
+// (no S) and K <= 8 start at once; IK is never held.
+#vulgā prōcēdūra stp_send_pq_geometry_hold(@Stp_Send_Queue q; n64 len; n64 payload; -> n1;)
+{
+   sī q.pq% == 0 || q.geometry_guard% == 0 || q.fec% == 0 { #refer 0; }
+   n64 unit = len; n64 header = 20;
+   sī len > STP_PQ_UNIT_CAP { unit = STP_PQ_UNIT_CAP; header = 29; }
+   n64 width = stp_pq_symbol_bytes(unit, payload, header,);
+   sī width == 0 { #refer 0; }
+   #refer (unit + width - 1) / width > 8;
+}
+// Selects head without consuming it if identity allocation is exhausted, startup retention has
+// no room for it, or the PQ startup geometry hold applies. payload: this packet's DATA payload.
+#vulgā prōcēdūra stp_send_start(@Stp_Send_Queue q; n64 payload; -> n1;)
 {
    stp_send_reclaim(q,); sī q.active% < q.source_count% { #refer 1; }
    sī q.head% >= q.source_count% { q.sr_blocked% = 0; #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.head%,);
+   // Held: the message stays at the queue head, with everything behind it, until the guard ends.
+   sī stp_send_pq_geometry_hold(q, s.len%, payload,) { q.pq_held% = 1; #refer 0; }
+   q.pq_held% = 0;
    sī stp_send_sr_head_blocked(q,) { sī q.sr_blocked% == 0 { q.sr_stalls% += 1; } q.sr_blocked% = 1; #refer 0; }
    sī stp_send_id_acquire(q.ids%, s.root,) == 0 { #refer 0; }
    q.sr_blocked% = 0; s.sr% = 0; s.sr_try% = q.sr_retain%; q.unit_len_next% = 0;
@@ -656,7 +678,7 @@ prōcēdūra stp_send_plan_pq(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload
 // Invoke only after start, before peek returns coded work. n is TOTAL source+repair symbols.
 #vulgā prōcēdūra stp_send_plan(@Stp_Send_Queue q; n64 payload; n64 n; n64 policy; -> n1;)
 {
-   sī q.pending% != 0 || q.unit% < q.unit_count% || stp_send_start(q,) == 0 || payload < STP_MIN_DATA_BYTES { #refer 0; }
+   sī q.pending% != 0 || q.unit% < q.unit_count% || stp_send_start(q, payload,) == 0 || payload < STP_MIN_DATA_BYTES { #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
    sī s.segmented% == 0 && s.len% <= payload - 3 { #refer 0; }
    sī q.pq% { #refer stp_send_plan_pq(q, s, payload, n, policy,); }
@@ -675,7 +697,7 @@ prōcēdūra stp_send_plan_pq(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload
    sī q.pending% != 0 || space > payload || payload > 65535 || space < 3 { #refer 0; }
    sī q.plain_track% { stp_send_reclaim(q,); }
    sī stp_send_plain_resend_peek(q, space, f,) { #refer 1; }
-   sī stp_send_start(q,) == 0 { #refer 0; }
+   sī stp_send_start(q, payload,) == 0 { #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
    sī q.packet_has_class% != 0 && q.packet_class% != s.class% { #refer 0; }
    f.id% = s.root%; f.offset% = s.offset%; f.root% = s.root%; f.total% = s.len%; f.pq% = q.pq%;
