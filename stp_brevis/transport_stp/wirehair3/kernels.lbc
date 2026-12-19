@@ -8,6 +8,172 @@
 
 #sī (TARGET_CPU_AMD64)
 #invocā "../../fulcra/stp_gf256_amd64.lbc"
+
+// AMD64 GF(2^64) fast path (the V1 SSE routines' twin for V3): PCLMULQDQ
+// multiplies, reduced modulo x^64 + x^4 + x^3 + x + 1 by two more carryless
+// multiplies by 0x1B (the same result as wh3_gf64_reduce). Two words per
+// iteration; the caller handles a trailing odd word. Caller MUST check
+// wh3_amd64_pclmul first. Like the V1 routines: saves the flags before any
+// arithmetic and clears AC for unaligned SIMD; arbitrary alignment;
+// reads/writes only the supplied extent; XMM0..5 and rax/rcx/rdx volatile.
+
+// CPUID.1:ECX bit 1 (PCLMULQDQ). allow=0 masks it off.
+#vulgā prōcēdūra compīlāta wh3_amd64_pclmul(n64 allow; -> n64;)
+***
+    pushfq
+    push rsi
+    mov rsi, rbx
+    mov eax, 1
+    cpuid
+    shr ecx, 1
+    and ecx, 1
+    and rsi, rcx
+    mov rbx, rsi
+    pop rsi
+    popfq
+    ret
+***
+
+// rbx=out, rsi=src, rdi=c, rbp=len (multiple of 16): out ^= c * src.
+#vulgā prōcēdūra compīlāta wh3_amd64_muladd_clmul(@n8 out; @n8 src; n64 c; n64 len;)
+***
+    pushfq
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+    push rbx
+    push rsi
+    push rbp
+    movq xmm5, rdi
+    mov eax, 0x1b
+    movq xmm4, rax
+    punpcklqdq xmm5, xmm4
+.Lwh3_ma_loop:
+    cmp rbp, 16
+    jb .Lwh3_ma_done
+    movdqu xmm0, [rsi]
+    movdqa xmm4, xmm0
+    pclmulqdq xmm0, xmm5, 0x00
+    pclmulqdq xmm4, xmm5, 0x01
+    movdqa xmm1, xmm0
+    punpcklqdq xmm0, xmm4
+    punpckhqdq xmm1, xmm4
+    movdqa xmm2, xmm1
+    pclmulqdq xmm2, xmm5, 0x10
+    pclmulqdq xmm1, xmm5, 0x11
+    movdqa xmm3, xmm2
+    punpcklqdq xmm2, xmm1
+    punpckhqdq xmm3, xmm1
+    pxor xmm0, xmm2
+    movdqa xmm4, xmm3
+    pclmulqdq xmm3, xmm5, 0x10
+    pclmulqdq xmm4, xmm5, 0x11
+    punpcklqdq xmm3, xmm4
+    pxor xmm0, xmm3
+    movdqu xmm4, [rbx]
+    pxor xmm0, xmm4
+    movdqu [rbx], xmm0
+    add rsi, 16
+    add rbx, 16
+    sub rbp, 16
+    jmp .Lwh3_ma_loop
+.Lwh3_ma_done:
+    pop rbp
+    pop rsi
+    pop rbx
+    popfq
+    ret
+***
+
+// rbx=out, rsi=c, rdi=len (multiple of 16): out = c * out.
+#vulgā prōcēdūra compīlāta wh3_amd64_scale_clmul(@n8 out; n64 c; n64 len;)
+***
+    pushfq
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+    push rbx
+    push rdi
+    movq xmm5, rsi
+    mov eax, 0x1b
+    movq xmm4, rax
+    punpcklqdq xmm5, xmm4
+.Lwh3_sc_loop:
+    cmp rdi, 16
+    jb .Lwh3_sc_done
+    movdqu xmm0, [rbx]
+    movdqa xmm4, xmm0
+    pclmulqdq xmm0, xmm5, 0x00
+    pclmulqdq xmm4, xmm5, 0x01
+    movdqa xmm1, xmm0
+    punpcklqdq xmm0, xmm4
+    punpckhqdq xmm1, xmm4
+    movdqa xmm2, xmm1
+    pclmulqdq xmm2, xmm5, 0x10
+    pclmulqdq xmm1, xmm5, 0x11
+    movdqa xmm3, xmm2
+    punpcklqdq xmm2, xmm1
+    punpckhqdq xmm3, xmm1
+    pxor xmm0, xmm2
+    movdqa xmm4, xmm3
+    pclmulqdq xmm3, xmm5, 0x10
+    pclmulqdq xmm4, xmm5, 0x11
+    punpcklqdq xmm3, xmm4
+    pxor xmm0, xmm3
+    movdqu [rbx], xmm0
+    add rbx, 16
+    sub rdi, 16
+    jmp .Lwh3_sc_loop
+.Lwh3_sc_done:
+    pop rdi
+    pop rbx
+    popfq
+    ret
+***
+
+// rbx=a, rsi=b -> rbx = a*b in GF(2^64). Touches no memory; saves the flags.
+#vulgā prōcēdūra compīlāta wh3_amd64_gf64_mul(n64 a; n64 b; -> n64;)
+***
+    pushfq
+    movq xmm0, rbx
+    movq xmm1, rsi
+    pclmulqdq xmm0, xmm1, 0x00
+    movq rax, xmm0
+    psrldq xmm0, 8
+    movq rdx, xmm0
+    mov rbx, rdx
+    shr rbx, 63
+    mov rcx, rdx
+    shr rcx, 61
+    xor rbx, rcx
+    mov rcx, rdx
+    shr rcx, 60
+    xor rbx, rcx
+    xor rax, rdx
+    mov rcx, rdx
+    shl rcx, 1
+    xor rax, rcx
+    mov rcx, rdx
+    shl rcx, 3
+    xor rax, rcx
+    shl rdx, 4
+    xor rax, rdx
+    xor rax, rbx
+    mov rcx, rbx
+    shl rcx, 1
+    xor rax, rcx
+    mov rcx, rbx
+    shl rcx, 3
+    xor rax, rcx
+    shl rbx, 4
+    xor rax, rbx
+    mov rbx, rax
+    popfq
+    ret
+***
+
+// PCLMULQDQ kernels: 0 not probed yet, 2 absent, 3 in use (idempotent lazy probe).
+variābilis n64 wh3_use_clmul;
 #fīnis
 
 #vulgā prius WH3_GF64_POLY = 0x1B;
@@ -26,16 +192,40 @@ prōcēdūra intexenda wh3_st64(@n8 p; n64 o; n64 v;) { ((@n64)(p + (@n8)o))% = 
     #refer lo ^ hi ^ (hi << 1) ^ (hi << 3) ^ (hi << 4) ^ t ^ (t << 1) ^ (t << 3) ^ (t << 4);
 }
 
+// 64x64 -> 128-bit carryless product, portable 4-bit windows (kernels.rs clmul64).
+prōcēdūra wh3_clmul64(n64 a; n64 b; -> n64; n64;)
+{
+    []n64 tlo = campō_adlocā<n64,>(16,);
+    []n64 thi = campō_adlocā<n64,>(16,);
+    tlo[0]% = 0; thi[0]% = 0;
+    dum n64 n = 1; n < 16 {
+        n64 l = 0; n64 h = 0;
+        sī (n & 1) != 0 { l = l ^ a; }
+        sī (n & 2) != 0 { l = l ^ (a << 1); h = h ^ (a >> 63); }
+        sī (n & 4) != 0 { l = l ^ (a << 2); h = h ^ (a >> 62); }
+        sī (n & 8) != 0 { l = l ^ (a << 3); h = h ^ (a >> 61); }
+        tlo[n]% = l; thi[n]% = h;
+        n += 1;
+    }
+    n64 lo = tlo[b & 15]%;
+    n64 hi = thi[b & 15]%;
+    dum n64 i = 1; i < 16 {
+        n64 nib = (b >> (4 * i)) & 15;
+        lo = lo ^ (tlo[nib]% << (4 * i));
+        hi = hi ^ (tlo[nib]% >> (64 - 4 * i)) ^ (thi[nib]% << (4 * i));
+        i += 1;
+    }
+    #refer (lo, hi,);
+}
+
 #vulgā prōcēdūra wh3_gf64_mul(n64 a; n64 b; -> n64;)
 {
-    n64 lo = 0; n64 hi = 0;
-    s64 bit = 63;
-    dum bit >= 0 {
-        hi = (hi << 1) | (lo >> 63);
-        lo = lo << 1;
-        sī ((b >> (n64)bit) & 1) != 0 { lo = lo ^ a; }
-        bit -= 1;
-    }
+    #sī (TARGET_CPU_AMD64)
+    sī wh3_use_clmul% == 0 { wh3_use_clmul% = 2 + wh3_amd64_pclmul(1,); }
+    sī wh3_use_clmul% == 3 { #refer wh3_amd64_gf64_mul(a, b,); }
+    #fīnis
+    n64 lo; n64 hi;
+    (lo, hi,) = wh3_clmul64(a, b,);
     #refer wh3_gf64_reduce(lo, hi,);
 }
 
@@ -91,6 +281,9 @@ prōcēdūra wh3_sq_n(n64 x; n64 n; -> n64;) { dum n > 0 { x = wh3_gf64_sqr(x,);
 #vulgā prōcēdūra wh3_copy(@n8 dst; @n8 src; n64 len;)
 {
     sī len == 0 || dst == src { #refer; }
+    #sī (TARGET_CPU_AMD64)
+    sī len >= 64 { stp_gf256_amd64_copy_unaligned(dst, src, len,); #refer; }
+    #fīnis
     memoriam_duplicā<n8,>([]n8.{ .i = dst; .m = len; }, []n8.{ .i = src; .m = len; },);
 }
 
@@ -157,6 +350,16 @@ prōcēdūra intexenda wh3_mul_tab(@n8 t; n64 s; -> n64;)
     sī c == 0 { #refer; }
     sī c == 1 { wh3_xor_into(dst, src, len,); #refer; }
     sī c == 2 { wh3_mul_x_xor_into(dst, src, len,); #refer; }
+    #sī (TARGET_CPU_AMD64)
+    sī wh3_use_clmul% == 0 { wh3_use_clmul% = 2 + wh3_amd64_pclmul(1,); }
+    sī wh3_use_clmul% == 3 {
+        n64 v = len & (0 - 16);
+        wh3_amd64_muladd_clmul(dst, src, c, v,);
+        sī v == len { #refer; }
+        wh3_st64(dst, v, wh3_ld64(dst, v,) ^ wh3_gf64_mul(wh3_ld64(src, v,), c,),);
+        #refer;
+    }
+    #fīnis
     []n64 t = campō_adlocā<n64,>(256,);
     wh3_mul_tables(c, t.i,);
     @n8 tb = (@n8)t.i;
@@ -168,6 +371,16 @@ prōcēdūra intexenda wh3_mul_tab(@n8 t; n64 s; -> n64;)
 #vulgā prōcēdūra wh3_mul_in_place(@n8 dst; n64 len; n64 c;)
 {
     sī c == 1 { #refer; }
+    #sī (TARGET_CPU_AMD64)
+    sī wh3_use_clmul% == 0 { wh3_use_clmul% = 2 + wh3_amd64_pclmul(1,); }
+    sī wh3_use_clmul% == 3 {
+        n64 v = len & (0 - 16);
+        wh3_amd64_scale_clmul(dst, c, v,);
+        sī v == len { #refer; }
+        wh3_st64(dst, v, wh3_gf64_mul(wh3_ld64(dst, v,), c,),);
+        #refer;
+    }
+    #fīnis
     []n64 t = campō_adlocā<n64,>(256,);
     wh3_mul_tables(c, t.i,);
     @n8 tb = (@n8)t.i;

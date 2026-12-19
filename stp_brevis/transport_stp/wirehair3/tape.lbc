@@ -105,38 +105,65 @@ prōcēdūra intexenda wh3_slot_ptr(@Wh3_Slots s; n64 slot; -> @n8;)
 
 // Runs tape words [pos, ...) until at least `ops` ops ran or the tape ends;
 // returns the new position.
+// dst = XOR of the count blocks at srcs (count >= 1; dst may be one of them).
+prōcēdūra wh3_xor_set(@n8 dst; []n64 srcs; n64 count; n64 sb;)
+{
+    #sī (TARGET_CPU_AMD64)
+    stp_gf256_amd64_xor_set(dst, srcs.i, count, sb,);
+    #nisī
+    n64 k = 0;
+    // A source equal to dst must be read before dst is overwritten: XOR it in place.
+    n64 self = count;
+    dum k < count { sī (@n8)srcs[k]% == dst { self = k; } k += 1; }
+    sī self == count { wh3_copy(dst, (@n8)srcs[0]%, sb,); }
+    k = ictus_ēlige(self == count, 1, 0);
+    dum k < count { sī k != self { wh3_xor_into(dst, (@n8)srcs[k]%, sb,); } k += 1; }
+    #fīnis
+}
+
+// Runs tape words [pos, ...) until at least `ops` ops ran or the tape ends;
+// returns the new position. A COPY/ZERO/XOR followed by XORs into the same
+// destination runs as one multi-source pass.
 #vulgā prōcēdūra wh3_tape_exec(@Wh3_Tape t; @Wh3_Slots s; n64 pos; n64 ops; -> n64;)
 {
     []n32 w = t.w%;
     n64 end = t.len%;
     n64 sb = s.sb%;
     n64 done = 0;
+    []n64 srcs = campō_adlocā<n64,>(32,);
     dum pos < end && done < ops {
         n64 w0 = w[pos]%;
         n64 kind = w0 >> 28;
         @n8 dst = wh3_slot_ptr(s, w0 & 0x0FFFFFFF,);
-        sī kind == WH3_OP_XOR {
-            wh3_xor_into(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb,);
-            pos += 2;
-        } aliter sī kind == WH3_OP_COPY {
-            wh3_copy(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb,);
-            pos += 2;
-        } aliter sī kind == WH3_OP_ZERO {
-            wh3_zero(dst, sb,);
-            pos += 1;
+        sī kind == WH3_OP_XOR || kind == WH3_OP_COPY || kind == WH3_OP_ZERO {
+            n64 n = 0;
+            sī kind == WH3_OP_XOR { srcs[0]% = (n64)dst; srcs[1]% = (n64)wh3_slot_ptr(s, w[pos + 1]%,); n = 2; pos += 2; }
+            aliter sī kind == WH3_OP_COPY { srcs[0]% = (n64)wh3_slot_ptr(s, w[pos + 1]%,); n = 1; pos += 2; }
+            nisī { pos += 1; }
+            done += 1;
+            dum pos < end && n < 32 && w[pos]% == ((WH3_OP_XOR << 28) | (w0 & 0x0FFFFFFF)) {
+                srcs[n]% = (n64)wh3_slot_ptr(s, w[pos + 1]%,);
+                n += 1; pos += 2; done += 1;
+            }
+            sī n == 0 { wh3_zero(dst, sb,); }
+            aliter sī n == 1 { wh3_copy(dst, (@n8)srcs[0]%, sb,); }
+            aliter sī n == 2 && srcs[0]% == (n64)dst { wh3_xor_into(dst, (@n8)srcs[1]%, sb,); }
+            nisī { wh3_xor_set(dst, srcs, n, sb,); }
         } aliter sī kind == WH3_OP_MULX {
             wh3_mul_x_xor_into(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb,);
             pos += 2;
+            done += 1;
         } aliter sī kind == WH3_OP_MULADD {
             n64 c = (n64)w[pos + 2]% | ((n64)w[pos + 3]% << 32);
             wh3_muladd(dst, wh3_slot_ptr(s, w[pos + 1]%,), sb, c,);
             pos += 4;
+            done += 1;
         } nisī {
             n64 c = (n64)w[pos + 1]% | ((n64)w[pos + 2]% << 32);
             wh3_mul_in_place(dst, sb, c,);
             pos += 3;
+            done += 1;
         }
-        done += 1;
     }
     #refer pos;
 }
