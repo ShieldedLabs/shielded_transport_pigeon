@@ -106,6 +106,14 @@ func bind(s *Socket, ip [*]uint8, port uint64) bool {
         var configured = socket_option(s.handle, 41, v6only, *zero, 4)
     } else { var configured = socket_option(s.handle.(sint32), 41, v6only, *zero, 4) }
     if configured != 0 { s.error = last_error(); close(s); return false }
+    #if #config.target_os == .linux {
+        // 16 MiB kernel buffers, best effort, as Rust (native_sockets.rs): SO_*BUFFORCE, else the
+        // plain option (capped by net.core.*mem_max). The default ~208 KB receive buffer holds
+        // under a hundred loopback datagrams, so a burst overflows it and the drops read as loss.
+        var want sint32 = 16 << 20
+        if socket_option(s.handle.(sint32), 1, 33, *want, 4) != 0 { socket_option(s.handle.(sint32), 1, 8, *want, 4) }
+        if socket_option(s.handle.(sint32), 1, 32, *want, 4) != 0 { socket_option(s.handle.(sint32), 1, 7, *want, 4) }
+    }
     #if #config.target_os == .windows {
         var one uint32 = 1
         if nonblock(s.handle, 0x8004667e, *one) != 0 { s.error = last_error(); close(s); return false }
