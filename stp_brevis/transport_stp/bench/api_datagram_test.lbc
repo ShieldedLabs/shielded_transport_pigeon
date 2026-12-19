@@ -5,9 +5,9 @@
 // way, then A stops listening and C (a third context) is refused while B's
 // association still carries a message. Runs on a host CPU (Linux clock and
 // memory) and builds unchanged for Serenum. Build/run (--ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/api_datagram_test.lbc" /tmp/api_datagram_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/api_datagram_test.lbc" /tmp/api_datagram_test -r --ai --target_linux_nolibc
 //   systemd-run --user --scope -q -p MemoryMax=2G timeout 120 /tmp/api_datagram_test   prints "ok api_datagram_test"
-//   clb "$PWD/" "$PWD/transport_stp/bench/api_datagram_test.lbc" /tmp/api_datagram_test.serenum -r --ai --target_serenum_isa2
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/api_datagram_test.lbc" /tmp/api_datagram_test.serenum -r --ai --target_serenum_isa2
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_datagram_test_main; }
 #invocā "../transport_stp.lbc"
 #sī (TARGET_CPU_RV_SRISA1 | TARGET_CPU_RV_SRISA2)

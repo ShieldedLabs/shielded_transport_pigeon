@@ -14,7 +14,7 @@
 // compressions, one hash <=3 compressions, AEAD <=257 bytes (5 data blocks,
 // one Poly key block, <=24 Poly blocks), or a fixed setup/finalization phase.
 // Child setup: full child clear, 32-byte scalar copy and 255-bit decode.
-// Child finalization: canonical encode, ~1.9 KiB field-scratch
+// Child finalization: canonical encode, about 1.9 KiB field-scratch
 // wipe, 32-byte copy and full child clear. Rejection may additionally erase
 // Noise/result/output/KDF/plain scratch in that SAME quantum. Aggregate explicit
 // metadata copy/wipe is <=3*sizeof(work) bytes per quantum; no attacker length

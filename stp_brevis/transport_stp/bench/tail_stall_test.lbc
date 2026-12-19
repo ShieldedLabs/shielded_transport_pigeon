@@ -7,7 +7,7 @@
 // must arrive within 2 s: losing a unit's tail, or the ACKs about it, must be
 // repaired rather than stall until a timeout. The drop is a deterministic burst,
 // never random loss (spec banner). Build/run (--ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/tail_stall_test.lbc" /tmp/tail_stall_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/tail_stall_test.lbc" /tmp/tail_stall_test -r --ai --target_linux_nolibc
 //   systemd-run --user --scope -q -p MemoryMax=2G timeout 300 /tmp/tail_stall_test   prints "ok tail_stall_test"
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = tail_stall_test_main; }
 #invocā "../../fulcra/print.lbc"
@@ -90,7 +90,7 @@ prōcēdūra send(@Side from; n64 seed; n64 n;)
    dum stp_send_message(from.sctx%,from.hash[0],b[0:n],)==0 { check(stp_now()<until,"send admitted",); step(); }
    stp_free(from.sctx%,b.i,);
 }
-// Delivers one message from -> to; the nanoseconds it took, or all ones after `seconds`.
+// Delivers one message from -> to; the nanoseconds it took, or all ones after 'seconds'.
 prōcēdūra deliver(@Side from; @Side to; n64 seed; n64 n; n64 seconds; -> n64;)
 {
    n64 before=to.messages%; n64 t0=stp_now();

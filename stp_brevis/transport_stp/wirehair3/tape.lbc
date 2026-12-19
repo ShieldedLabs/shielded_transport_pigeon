@@ -103,7 +103,7 @@ prōcēdūra intexenda wh3_slot_ptr(@Wh3_Slots s; n64 slot; -> @n8;)
     #refer s.temps% + (@n8)((r - s.nrows%) * s.sb%);
 }
 
-// Runs tape words [pos, ...) until at least `ops` ops ran or the tape ends;
+// Runs tape words [pos, ...) until at least 'ops' ops ran or the tape ends;
 // returns the new position.
 // dst = XOR of the count blocks at srcs (count >= 1; dst may be one of them).
 prōcēdūra wh3_xor_set(@n8 dst; []n64 srcs; n64 count; n64 sb;)
@@ -121,7 +121,7 @@ prōcēdūra wh3_xor_set(@n8 dst; []n64 srcs; n64 count; n64 sb;)
     #fīnis
 }
 
-// Runs tape words [pos, ...) until at least `ops` ops ran or the tape ends;
+// Runs tape words [pos, ...) until at least 'ops' ops ran or the tape ends;
 // returns the new position. A COPY/ZERO/XOR followed by XORs into the same
 // destination runs as one multi-source pass.
 #vulgā prōcēdūra wh3_tape_exec(@Wh3_Tape t; @Wh3_Slots s; n64 pos; n64 ops; -> n64;)

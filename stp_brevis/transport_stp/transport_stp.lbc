@@ -39,9 +39,9 @@ plexus Ctx_Peer { [64]n8 hash; Stp_Endpoint_Key key; n64 live; }
 #invocā "pump/linux_sockets.lbc"
 #invocā "../fulcra/stp_linux_native.lbc"
 plexus Ctx_State { Stp_Context context; @Stp_Memory memory; []Ctx_Peer peers; n64 port; Stp_Linux_Frame frame; @n8 pq_memory; n64 pq_bytes; }
-// RAW monotonic nanoseconds, the clock every `until` below is measured on.
+// RAW monotonic nanoseconds, the clock every 'until' below is measured on.
 #vulgā prōcēdūra stp_now(-> n64;) { #refer stp_linux_now(); }
-// Reserve `reservation` bytes of address space, back at most `limit`. 0 on failure.
+// Reserve 'reservation' bytes of address space, back at most 'limit'. 0 on failure.
 #vulgā prōcēdūra stp_linux_memory_init(n64 reservation; n64 limit; -> @n8;) { #refer stp_linux_memory_new(reservation,limit,); }
 #vulgā prōcēdūra stp_memory_cleanup(@n8 memory;) { adfirmā(stp_linux_memory_delete(memory,),); }
 #nisī
@@ -130,13 +130,13 @@ prōcēdūra ctx_create(@n8 memory; @Stp_Context_Config c; -> @STPCtx;)
    adfirmā(stp_linux_frame_init(st.frame,memory,st.context.endpoint%,fd,64,4,),);
    #refer s;
 }
-// Read at most `packets` datagrams, stopping at `until` (stp_now clock).
+// Read at most 'packets' datagrams, stopping at 'until' (stp_now clock).
 #vulgā prōcēdūra stp_linux_pump_ingest(@STPCtx s; n64 packets; n64 until;)
 { @Ctx_State st=ctx_state(s,); stp_linux_frame_ingest(st.frame,packets,until,); adfirmā(st.frame.error%==0,); }
-// Protocol work: timers, handshakes, sends, at most max_work units before `until`.
+// Protocol work: timers, handshakes, sends, at most max_work units before 'until'.
 #vulgā prōcēdūra stp_linux_pump_epoch(@STPCtx s; n64 until; n64 max_work;)
 { @Ctx_State st=ctx_state(s,); stp_linux_frame_epoch(st.frame,until,max_work,); adfirmā(st.frame.error%==0,); }
-// Sleep until input, the context's next deadline, or `until`, whichever is first.
+// Sleep until input, the context's next deadline, or 'until', whichever is first.
 #vulgā prōcēdūra stp_linux_pump_wait(@STPCtx s; n64 until;)
 { @Ctx_State st=ctx_state(s,); adfirmā(stp_linux_frame_wait(st.frame,until,)>=0,); }
 prōcēdūra ctx_close(@Ctx_State st; -> n1;) { #refer stp_linux_frame_close(st.frame,); }
@@ -177,7 +177,7 @@ prōcēdūra ctx_release(@n8 context; @Stp_Raw_Ring ring;) {}
    stp_copy(packet.ip[0],source.ip[0],16,);
    #refer st.route.ingest%(st.route.context%,packet,);
 }
-// Protocol work: timers, handshakes, sends, at most max_work units before `until`.
+// Protocol work: timers, handshakes, sends, at most max_work units before 'until'.
 #vulgā prōcēdūra stp_serenum_pump_epoch(@STPCtx s; n64 until; n64 max_work;)
 { @Ctx_State st=ctx_state(s,); stp_serenum_frame_epoch(st.frame,until,max_work,); adfirmā(stp_serenum_frame_error(st.frame,)==0,); }
 // The next datagram to send: copies it into buffer (at least
@@ -212,7 +212,7 @@ prōcēdūra ctx_free_platform(@Ctx_State st;) { adfirmā(stp_memory_free(st.mem
 // Accept handshakes addressed to id from now on (id is copied). 0: the listen
 // table (64) or the control ring is full.
 // Enable pqIK3 (STP_MAGIC1_PQ identities and addresses) with room for
-// `handshakes` concurrent responder and client handshakes (about 60 KB each),
+// 'handshakes' concurrent responder and client handshakes (about 60 KB each),
 // taken from the context's memory. Call before the first pump call. 0: no memory.
 #vulgā prōcēdūra stp_enable_pq(@STPCtx s; n64 handshakes; -> n1;)
 {
@@ -239,7 +239,7 @@ prōcēdūra ctx_free_platform(@Ctx_State st;) { adfirmā(stp_memory_free(st.mem
 // A try_listen pushed earlier and not yet applied by the pump stays dead.
 #vulgā prōcēdūra stp_stop_listen(@STPCtx s; @Stp_Endpoint_Identity id;)
 { adfirmā(id!=0,); stp_endpoint_stop_listen(ctx_endpoint(s,),id,); }
-// Connect as `from` (need not be listening) to remote. 0: control ring full.
+// Connect as 'from' (need not be listening) to remote. 0: control ring full.
 // The outcome arrives as event kind 1 (connected) or 4 (connect failed).
 #vulgā prōcēdūra stp_try_connect(@STPCtx s; @Stp_Endpoint_Identity from; @Stp_Endpoint_Address remote; -> n1;)
 { adfirmā(remote!=0 && ctx_valid_identity(from,),); #refer stp_endpoint_try_connect(ctx_endpoint(s,),from,remote,); }
@@ -277,7 +277,7 @@ prōcēdūra ctx_find(@Ctx_State st; @n8 hash; -> @Ctx_Peer;)
    #refer 0;
 }
 // Queue data (inside a buffer from stp_alloc) to the association whose
-// handshake hash is `hash`. Takes a reference on the buffer until the send is
+// handshake hash is 'hash'. Takes a reference on the buffer until the send is
 // done. 0: unknown hash or no send budget now (retry later).
 #vulgā prōcēdūra stp_send_message(@STPCtx s; @n8 hash; []n8 data; -> n1;)
 {

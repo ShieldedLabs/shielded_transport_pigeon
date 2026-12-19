@@ -6,12 +6,12 @@
 //                                             send N messages of growing size, check the echoes
 //   ... c MYPORT PEERPORT N KEYHEX            peer key given as 64 hex digits (the server prints
 //   ... c MYPORT PEERPORT N KEYHEX|- SIZES   SIZES: comma list of message sizes (bytes, <= 40000000), cycled
-//                                             `keyhex HEX`; Rust examples/hs_interop serve does too)
+//                                             'keyhex HEX'; Rust examples/hs_interop serve does too)
 //   ... cx MYPORT PEERPORT N [KEYHEX]         offer 33 application IDs: a Noise IK connect must
 //                                             fail (the 257-byte offer holds 32; no truncation)
 // Noise IK identities (STP has no plaintext mode).
 // Build (--ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/api_rust_interop.lbc" /tmp/api_rust_interop -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/api_rust_interop.lbc" /tmp/api_rust_interop -r --ai --target_linux_nolibc
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_rust_interop_main; }
 #invocā "../../fulcra/print.lbc"
 #invocā "../../fulcra/stp_linux_native.lbc"

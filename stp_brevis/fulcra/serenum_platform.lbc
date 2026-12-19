@@ -53,7 +53,7 @@
 #vulgā UQ_KIND_BT;
 #vulgā UQ_KIND_ETHERNET;
 #vulgā UQ_KIND_ETHERNET_TRY;
-/// serenum_platform — the Serenum user-mode platform: the syscall ABI, memory, the console,
+/// serenum_platform - the Serenum user-mode platform: the syscall ABI, memory, the console,
 /// the clock, and the SPMD fleet a hosted program runs on.
 /*
     This replaces the 2024-era serenum_platform.lbc wholesale. That one talked to a kernel
@@ -61,7 +61,7 @@
     source tree by walking directory handles one name at a time. None of that exists now: a
     program is launched with permissions and plain string paths, opens what it is allowed to
     open by whole path through the filesystem ring, and the four directory-walk syscalls it
-    used to need are gone. Nothing of the old surface survives here, deliberately — a name
+    used to need are gone. Nothing of the old surface survives here, deliberately - a name
     that still resolved would be a name someone could still call.
 
     A program invokes this particle and binds its entry:
@@ -149,8 +149,8 @@
    trap_print_hex = print_natural_hex_number_to_callback;
 }
 // Re-exported because the clock's public signature names it, and a caller cannot see a type
-// this particle only imported. A caller that wants the arithmetic as well — tempus_sub,
-// tempus_cmp — invokes time.lbc itself; it is content-addressed, so that costs nothing twice.
+// this particle only imported. A caller that wants the arithmetic as well - tempus_sub,
+// tempus_cmp - invokes time.lbc itself; it is content-addressed, so that costs nothing twice.
 #vulgā Tempus;
 // Every public name of serenum_syscalls.lbc, re-exported: imports are not transitive.
 #vulgā SERENUM_PAGE_BYTES; #vulgā SERENUM_PAGES_PER_REGION; #vulgā SERENUM_PAGES_PER_GIB; #vulgā SERENUM_MAX_ALLOC_PAGES; #vulgā rdtime;
@@ -223,7 +223,7 @@ prōcēdūra supera program_start();
 
 /*  Where this platform starts handing out address space. The loader has already placed the
     image at 0x20_0000, the globals right after it and the argument page after those, all
-    inside the first GiB; the boot shell's own `selftest` command maps probes in the second GiB.
+    inside the first GiB; the boot shell's own 'selftest' command maps probes in the second GiB.
     Starting at 4 GiB clears both by a margin no growth will eat, and being 1 GiB aligned is
     what lets the arena reason about region boundaries by chunk size alone.
 */
@@ -309,7 +309,7 @@ variābilis @n8 free_address_space_pointer;
 // each costing up to two windows plus an unrewindable spawn prefix (below); at the
 // cap only the original window is attempted. Concurrent retries still need a VA allocator.
 
-/*  Reserve virtual address space — no pages, no syscall, just a bump of the pointer. The step
+/*  Reserve virtual address space - no pages, no syscall, just a bump of the pointer. The step
     is honoured because everything that maps into a reservation has an alignment the kernel
     will check, and the caller is the only one who knows which.
 */
@@ -341,14 +341,14 @@ prōcēdūra address_space_reserve_with_previous(n64 numerus_octētōrum; n64 ma
    #refer ([]n8.{}, 0,);
 }
 
-/*  Allocate `pages` grains, map them at `at`, and answer the handle. Two syscalls kept
+/*  Allocate 'pages' grains, map them at 'at', and answer the handle. Two syscalls kept
     together because a handle nobody mapped is a leak and no caller wants one without the other.
 
     IT IS THE HANDLE, NOT THE MAPPING, THAT KEEPS THE RUN ALIVE. The handle holds the run's
     reference count; the page-table entry holds nothing. So a caller that keeps its handle can
     hand the pages back later (syscall_release_rc_pages unmaps and drops the count, and the
     machine takes the pages back when it reaches zero), and a caller that drops its handle has
-    made the run immortal for the life of the process rather than losing it — the handle is
+    made the run immortal for the life of the process rather than losing it - the handle is
     recoverable from any address inside the run with syscall_get_mapped_rc_pages.
 
     The arena below keeps its handles, so it can free. The sub actor's stack drops its one,
@@ -479,14 +479,14 @@ prōcēdūra try_reserve_fresh_run_with_previous(n64 window_bytes; n64 step; n64
    */
    []n32 chunk_handles;
 
-   // Bytes of bookkeeping at the bottom of chunk 0 — this struct and the table above. The
+   // Bytes of bookkeeping at the bottom of chunk 0 - this struct and the table above. The
    // height never goes below it, and chunk 0 is therefore never freed.
    n64 fundus;
 }
 
 /*  An arena that reserves its whole window up front and maps a chunk at a time as the height
-    climbs. On this kernel a mapped page is a page really taken from the machine — there is no
-    lazy commit behind it the way an mmap gives the unix platform — so mapping the ceiling
+    climbs. On this kernel a mapped page is a page really taken from the machine - there is no
+    lazy commit behind it the way an mmap gives the unix platform - so mapping the ceiling
     would hand every program its own high-water mark at startup.
 
     CHUNK SIZE MUST BE A POWER OF TWO of pages, and the window is reserved aligned to it.
@@ -522,7 +522,7 @@ prōcēdūra try_reserve_fresh_run_with_previous(n64 window_bytes; n64 step; n64
    sī first_handle == 0 { #refer 0; }
 
    /*  The arena's own bookkeeping lives in the first bytes of the arena, so an arena costs no
-       separate allocation — and there is nowhere else it could have come from, this being the
+       separate allocation - and there is nowhere else it could have come from, this being the
        first memory the program has beyond its globals. The handle table follows the struct,
        and the height starts above both.
    */
@@ -858,7 +858,7 @@ prōcēdūra create_lane_arena(@SitulaMemoriae owner; n64 reserved_bytes; -> @Si
 prius THREAD_ARENA_MAX_CHUNKS = 128;
 
 /*  What a thread writes when it is done, if whoever started it wants to know. This kernel
-    has no wait primitive and this platform does not invent one: a joiner reads `done` with
+    has no wait primitive and this platform does not invent one: a joiner reads 'done' with
     thread_yield between looks, which costs scheduling rounds rather than slices. Pass one
     of these - or anything else - through the thread's argument; nothing here reads it.
 */
@@ -1287,7 +1287,7 @@ prōcēdūra thread_launch(@Circumstantia ctx; []n8 stack;
    #refer arena0_chunk_pages * SERENUM_PAGE_BYTES >= TRAP_STACK_BYTES + SERENUM_PAGE_BYTES;
 }
 
-/*  A thread arena whose chunks are `pages` each (a power of two, at most the default chunk),
+/*  A thread arena whose chunks are 'pages' each (a power of two, at most the default chunk),
     with the default thread arena's capacity: thread_style_arena_create at another grain.
     0 for a refused size or a full machine. An allocation larger than one chunk still
     succeeds: growth maps as many chunks as it needs, contiguous in the arena's window.
@@ -1542,14 +1542,14 @@ prōcēdūra thread_spawn_with(@prōc(@n8;) p; @n8 arg; n64 stack_pages;
 // Console.
 
 /*  A PARTIAL WRITE IS THE NORMAL CASE. The syscall answers with how many bytes it took, which
-    can be fewer than asked and can be zero — the kernel's ring is 4 KiB against a wire that
+    can be fewer than asked and can be zero - the kernel's ring is 4 KiB against a wire that
     moves one character every 86.8 us, and another kernel task may own the printer. Zero is
-    not an error and re-asking is exactly right — but the kernel does NOT give this task's
+    not an error and re-asking is exactly right - but the kernel does NOT give this task's
     slice away on a push that took nothing, whatever this comment used to claim. Console out
     never yields, deliberately: the kernel holds that how a program spends its own slice is
     the program's business. So a print bigger than the 4 KiB ring spun here at full tilt
-    until the preemption timer took the CPU away, for the whole ~710 ms it takes 115200 baud
-    to drain a full ring — and since a slice is 500 us, that is more than a thousand slices
+    until the preemption timer took the CPU away, for the whole about 710 ms it takes 115200 baud
+    to drain a full ring - and since a slice is 500 us, that is more than a thousand slices
     of pure spinning, during which nothing else on the board ran to schedule. Yield on the
     zero and the drain costs a scheduling round instead.
 
@@ -1682,7 +1682,7 @@ prōcēdūra platform_pgo_sort([]Platform_Pgo_Entry a;)
 
 /*  What the launcher packed for us: n8 type, n16 length, then the bytes, one record after
     another, in a page the kernel mapped read-only right after our globals. The value slices
-    point INTO that page rather than copying it — it lives as long as the process does, and an
+    point INTO that page rather than copying it - it lives as long as the process does, and an
     argument is read far more often than it is stored.
 
     This is the whole of the replacement for the old ProgramParameter, which carried a typed
@@ -1765,7 +1765,7 @@ prōcēdūra platform_pgo_sort([]Platform_Pgo_Entry a;)
 // The clock.
 
 /*  ONE NUMBER FROM THE KERNEL, EVERYTHING ELSE FROM HERE. A program can read the counter
-    itself — scounteren opens rdtime to user mode — but a raw tick means nothing without the
+    itself - scounteren opens rdtime to user mode - but a raw tick means nothing without the
     rate, and the rate is the one fact about the clock it cannot discover. So it is asked for
     ONCE, at startup, and turned into a multiply and a shift. Every reading afterwards is a
     64x64 multiply and a shift: no division, no trap, and nothing about the board baked in.
@@ -1775,7 +1775,7 @@ prōcēdūra platform_pgo_sort([]Platform_Pgo_Entry a;)
 */
 prius FEMTOSECONDS_PER_SECOND = 1_000_000_000_000_000;
 
-// Exported so a program can report or check what its clock was built from — a wrong reading
+// Exported so a program can report or check what its clock was built from - a wrong reading
 // is otherwise indistinguishable from a wrong rate. Written once by timer_calibrate and never
 // again; treat them as read-only.
 #vulgā variābilis n64 timer_hz;
@@ -1846,15 +1846,15 @@ prōcēdūra timer_ready()
 }
 
 /*  A PRETEND SYSCALL: named and grouped with the real ones, but it never traps. It does not
-    have to — the kernel opens the counters down to user mode (scounteren, set at both boot
+    have to - the kernel opens the counters down to user mode (scounteren, set at both boot
     paths in kernel_start.lbc), so rdtime is legal here and an ecall would be a mode switch
     bought for nothing. Keeping the syscall spelling is the point: if the clock ever has to
-    become a real call — a virtualised timer, a per-process epoch — no caller moves.
+    become a real call - a virtualised timer, a per-process epoch - no caller moves.
 
     The answer is Apollo Time (fulcra/time.lbc): a signed 128-bit femtosecond count, zeroed at
     the machine's boot because that is what rdtime counts from. It is a Tempus rather than a
-    pair of words so that the arithmetic in that file applies to it directly — an interval is
-    tempus_sub, an ordering is tempus_cmp — instead of every caller open-coding a 128-bit
+    pair of words so that the arithmetic in that file applies to it directly - an interval is
+    tempus_sub, an ordering is tempus_cmp - instead of every caller open-coding a 128-bit
     subtract and getting the borrow wrong once.
 
     The multiply and shift come from timer_calibrate, which ran at startup. Reading the clock
@@ -1884,8 +1884,8 @@ prōcēdūra timer_ready()
 // Files.
 //
 // THE FILESYSTEM ABI, moved here from the boot shell, which used to be the only program that
-// spoke it. It is the same kind of thing as the syscall stubs below — a layout owned jointly
-// with the kernel's programs.lbc and file_systems.lbc — and the compiler needs it too, so a
+// spoke it. It is the same kind of thing as the syscall stubs below - a layout owned jointly
+// with the kernel's programs.lbc and file_systems.lbc - and the compiler needs it too, so a
 // second copy in a second program was the arrangement that would have rotted.
 //
 // Requests travel on a submission ring and answers come back on a completion ring, both
@@ -1952,14 +1952,14 @@ prōcēdūra timer_ready()
     lands after the call has returned would write into memory already handed out again.
 
     The one behavior change is a genuine infinite loop: when a piece of a read longer than the
-    ring failed, submission stopped but the loop still waited on `next < total`, which nothing
+    ring failed, submission stopped but the loop still waited on 'next < total', which nothing
     could advance any more. Now a failure stops submission, what is in flight is drained (still
     unbounded), and the call answers nihil.
 
     THE WATCH. A caller may pass an Entire_File_Watch it owns, in memory that outlives the
     calling thread. Only the calling
     thread writes it, with plain stores; another thread may read it at any time for a
-    diagnostic, so a field is at worst stale. `phase` is non-idle from before the ring is first
+    diagnostic, so a field is at worst stale. 'phase' is non-idle from before the ring is first
     registered until after it is unregistered: a thread killed mid-call leaves it non-idle, which
     is how an owner knows the kernel may still hold a ring or a request aimed at that thread's
     memory, and must not reset or reuse that memory.
@@ -1974,8 +1974,8 @@ prius ENTIRE_FILE_BLOCKING_FS_RING_SLOTS = 128;
 #vulgā prius ENTIRE_FILE_WATCH_PATH_BYTES = 120;
 
 /*  Optional company for read_entire_file_watched; all zero is ready. Clocks are the kernel's
-    (rdtime) ticks. `skip` is set by the owner, not the reader: that many leading path bytes
-    (a root the note's reader already knows) are left out of `path`.
+    (rdtime) ticks. 'skip' is set by the owner, not the reader: that many leading path bytes
+    (a root the note's reader already knows) are left out of 'path'.
 */
 #vulgā plexus Entire_File_Watch {
    n64 phase;            // ENTIRE_FILE_PHASE_*
@@ -2128,7 +2128,7 @@ prōcēdūra entire_file_register(@Request_Ring_To_Kernel sq; @Completion_Ring_F
    n64 in_flight = 0;
    n64 failed = 0;
    // After a failure nothing more is submitted, so only what is still in flight keeps the loop
-   // going (and is waited for, however long); `next < total` alone would spin for ever.
+   // going (and is waited for, however long); 'next < total' alone would spin for ever.
    dum (failed == 0 && next < total) || in_flight
    {
       dum failed == 0 && next < total && in_flight < ENTIRE_FILE_BLOCKING_FS_RING_SLOTS
@@ -2988,7 +2988,7 @@ prōcēdūra serenum_abort_entry(@n8 frame; n64 cause; n64 epc; n64 tval; n64 tv
    #refer 0;
 }
 
-/*  A trap Circumstantia for `a`: its own stack, since the fault may be that the actor's
+/*  A trap Circumstantia for 'a': its own stack, since the fault may be that the actor's
     stack is exhausted, and otherwise the actor's arenas and identity, since the default
     handler is terminal and only formats a report. Its own two words stay zero, which is
     what makes a fault inside the handler freeze rather than recurse.
@@ -3035,7 +3035,7 @@ prōcēdūra configure_default_trap_handler(@Circumstantia a; @Circumstantia d; 
 #vulgā prōcēdūra retexenda print_stacktrace()
 { print_stacktrace_to_callback(get_stack_frame_pointer(), circum.prōcēdūra_ad_notās_clārās_rescrībendās%,); }
 
-// tp holds the caller's sp on entry, so this doubles as "where am I on the stack" — which is
+// tp holds the caller's sp on entry, so this doubles as "where am I on the stack" - which is
 // how misc/spmd_serenum_test.lbc checks that going wide really did move onto the sub actor's
 // stack.
 #vulgā prōcēdūra compīlāta get_stack_frame_pointer(-> @CallstackNode;)
@@ -3160,7 +3160,7 @@ plexus SerenumSPMDBlock
     */
     @Circumstantia contexts;    // [0] the super, [1..lane_count] its lanes, contiguous
     n64 lane_count;
-    n64 lanes_ready;            // armed with the kernel thread that owns `contexts[0]`
+    n64 lanes_ready;            // armed with the kernel thread that owns 'contexts[0]'
     [SERENUM_MAX_LANES]@SitulaMemoriaeAucta lane_arena0;   // trap stack sits at its floor
     [SERENUM_MAX_LANES]@SitulaMemoriaeAucta lane_arena1;
     [SERENUM_MAX_LANES]@Circumstantia default_traps;
@@ -3214,7 +3214,7 @@ prōcēdūra serenum_spmd_lane_body()
     re-armed on each spawn (lanes_ready is cleared then) because they belong to the kernel
     thread, not to the storage.
 */
-// Actor i of a fleet whose contiguous contexts start at `contexts` (0 is the super).
+// Actor i of a fleet whose contiguous contexts start at 'contexts' (0 is the super).
 prōcēdūra intexenda fleet_actor(@Circumstantia contexts; n64 i; -> @Circumstantia;)
 {
    #refer contexts + (@Circumstantia)(i * quot_octētī(Circumstantia));

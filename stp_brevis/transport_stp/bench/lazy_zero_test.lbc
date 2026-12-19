@@ -6,7 +6,7 @@
 // and that a release under a running setup makes that setup fail.
 //
 // Build and run (from the repo root; every compile passes --ai):
-//   clb "$PWD/" "$PWD/transport_stp/bench/lazy_zero_test.lbc" /tmp/lazy_zero_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/lazy_zero_test.lbc" /tmp/lazy_zero_test -r --ai --target_linux_nolibc
 //   /tmp/lazy_zero_test        prints "ok lazy_zero_test", exit 0
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = lazy_zero_test_main; }
 #invocā "../../fulcra/print.lbc"

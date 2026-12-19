@@ -10,7 +10,7 @@
 // unit in rescue re-queues it behind the other ready units, like Rust pushing a
 // unit that became ready again to the back of rescue_ready (stp.rs:2833).
 // Old code picks 40 0 0; fixed 34 3 3.
-//   clb "$PWD/" "$PWD/transport_stp/bench/rescue_fairness_test.lbc" /tmp/rft -r --ai --target_linux_nolibc && /tmp/rft
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/rescue_fairness_test.lbc" /tmp/rft -r --ai --target_linux_nolibc && /tmp/rft
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = rescue_fairness_main; }
 #invocā "../../fulcra/print.lbc"
 #invocā "../send/queue.lbc"

@@ -2,7 +2,7 @@
 // a fixed identity, moving datagrams through its own NET V2 UDP port, connects to the address given as the first argument (Rust
 // STPAddress text) when there is one, sends "Hello" on every association and
 // prints what arrives. Build (--ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/api_serenum_example.lbc" /tmp/api_serenum_example -r --ai --target_serenum_isa2
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/api_serenum_example.lbc" /tmp/api_serenum_example -r --ai --target_serenum_isa2
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = api_serenum_example_main; }
 #invocā "../../fulcra/print.lbc"
 #invocā "../../fulcra/serenum_platform.lbc"

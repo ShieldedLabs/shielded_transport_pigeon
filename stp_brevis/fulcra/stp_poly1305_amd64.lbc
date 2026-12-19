@@ -1,6 +1,6 @@
 // AMD64 bulk Poly1305 in radix 2^64 (h0,h1,h2 / r0,r1, s1 = r1 + r1/4), the
 // 64-bit scheme of stp_poly1305_rv64_blocks with mul for the 64x64->128 products.
-// Exactly poly1305_block(c, m, 1) repeated `blocks` times. limbs points to
+// Exactly poly1305_block(c, m, 1) repeated 'blocks' times. limbs points to
 // Poly1305_Ctx.r: r at 0, s at 40, h at 80 (five radix-2^26 n64 each); h and r
 // are converted from and back to those limbs on entry and exit, leaving
 // h0..h3 < 2^26 and h4 < 2^27 (h2 <= 4), within the limits poly1305_block and

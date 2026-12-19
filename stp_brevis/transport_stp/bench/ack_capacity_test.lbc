@@ -6,7 +6,7 @@
 // ack_capacity_recent_window_lifts_stale_bucket_cap).
 //
 // Build and run (from the repo root; every compile passes --ai):
-//   clb "$PWD/" "$PWD/transport_stp/bench/ack_capacity_test.lbc" /tmp/ack_capacity_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/ack_capacity_test.lbc" /tmp/ack_capacity_test -r --ai --target_linux_nolibc
 //   /tmp/ack_capacity_test        prints "ok ack_capacity_test", exit 0
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = ack_capacity_test_main; }
 #invocā "../../fulcra/print.lbc"
@@ -20,7 +20,7 @@ prōcēdūra recent_window_test()
     stp_ack_capacity_init(c2,);
     stp_ack_capacity_acknowledged(c2, S, 0,); stp_ack_capacity_recent_acknowledged(c2, S, 0, rtt,);
     stp_ack_capacity_data_active(c2, S, 1,);
-    // 1 s application-limited at 200 pps: one bucket closes at ~200 pps.
+    // 1 s application-limited at 200 pps: one bucket closes at about 200 pps.
     dum n64 i = 1; i <= 100 { stp_ack_capacity_acknowledged(c2, S + i * 10 * MS, 2,); stp_ack_capacity_recent_acknowledged(c2, S + i * 10 * MS, 2, rtt,); i += 1; }
     check(stp_ack_capacity_upps(c2,) == 200000000, "app-limited bucket 200 pps",);
     // Ramp to 8000 pps for 300 ms, all in the open bucket.

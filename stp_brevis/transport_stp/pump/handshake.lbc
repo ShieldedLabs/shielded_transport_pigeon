@@ -1,6 +1,6 @@
 // Handshake pool of the serialized frame owner. One permanent LOCAL record runs
 // local Connects, restarts and the slotless waiting connect (modes 1). Up to
-// `limit` INBOUND records (default STP_HANDSHAKE_CONCURRENCY) run responder
+// 'limit' INBOUND records (default STP_HANDSHAKE_CONCURRENCY) run responder
 // handshakes and initiator finishes (modes 2/3) concurrently; each is allocated
 // from the endpoint arena when it starts and wiped/freed when it ends, so an idle
 // endpoint holds only the local record. Every step runs ONE record for at most
@@ -30,13 +30,13 @@
 #vulgā prius STP_HANDSHAKE_CONCURRENCY = 16; // default inbound handshakes in progress
 #vulgā prius STP_HANDSHAKE_CONCURRENCY_MAX = 64;
 #vulgā prius STP_HANDSHAKE_RECEIPTS = 64; // == stp_rx_path_init's exceptional maximum
-// ~10 us of field arithmetic per owner stage (one microquantum is one X25519
+// about 10 us of field arithmetic per owner stage (one microquantum is one X25519
 // field operation, an HMAC compression or a ChaCha/Poly block).
 #vulgā prius STP_HANDSHAKE_STEP_QUANTA = 256;
 plexus Frame_Handshake {
    Stp_Noise_Work work; Stp_Connection_Setup setup; @n8 endpoint; n64 mode; n64 phase; n64 replacement; n64 identity; n64 restart;
    n64 waiting; n64 waiting_failed; n64 waiting_since; n64 waiting_retry; Stp_Endpoint_Address waiting_address; Stp_Endpoint_Identity waiting_from;
-   // The local identity of this handshake, copied in: the connect's `from`, the
+   // The local identity of this handshake, copied in: the connect's 'from', the
    // trialled listen slot's key (identity: the slot index). Only listening
    // identities answer hellos.
    Stp_Endpoint_Identity local;
@@ -418,7 +418,7 @@ prōcēdūra slot_wait_deadline(@n8 pointer; -> n64;)
 // ---------------------------------------------------------------- pool
 plexus Frame_Handshake_Pool {
    @n8 endpoint; @Frame_Handshake local; n64 limit; n64 cursor; n64 quanta;
-   [64]n64 inbound; // @Frame_Handshake or 0, first `limit` used
+   [64]n64 inbound; // @Frame_Handshake or 0, first 'limit' used
    [64]n64 receipt; n64 receipts; // serials of finished, not yet collected packets
 }
 prōcēdūra pool_record(@Frame_Handshake_Pool q; n64 i; -> @Frame_Handshake;) { sī i==0 { #refer q.local%; } #refer (@Frame_Handshake)q.inbound[i-1]%; }

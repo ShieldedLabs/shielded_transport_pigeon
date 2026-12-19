@@ -1358,7 +1358,7 @@ stp_poly1305_rv64_loaded:
 
 // Multi-block SIMD over the packed 32-bit state. Both paths read each 256-byte
 // (SSE2) or 512-byte (AVX2) span before writing it, so in == out still works.
-// With pk32 nonzero the block at `counter` becomes the 32-byte Poly1305 key and
+// With pk32 nonzero the block at 'counter' becomes the 32-byte Poly1305 key and
 // the payload starts at counter + 1, all in one call.
 prōcēdūra chacha20_amd64_xor(@n8 key32; @n8 nonce12; n64 counter; @n8 in; n64 len; @n8 out; @n8 pk32;)
 {

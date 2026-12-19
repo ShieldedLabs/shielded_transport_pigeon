@@ -576,7 +576,7 @@ prōcēdūra frame_service(@Stp_Frame_Pump pump; @Stp_Raw_Ring tx_ring; n64 unti
       // This visit took a fresh 400 us encode slice and encode work is still pending.
       // Like Rust's pump pass, end the epoch so the driver writes the queued datagrams
       // and ingests received ones (ACKs) before the next slice; looping on encode work
-      // until `until` would hold both back.
+      // until 'until' would hold both back.
       sī sliced { pump.wakeup_ns%=now; #refer; }
    }
 }

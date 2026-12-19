@@ -4,8 +4,8 @@
 //
 //   SHA-256, SHA-384, SHA-512      streaming ctx + one-shot
 //   HMAC-SHA-256, HMAC-SHA-512     RFC 2104, streaming ctx + one-shot
-//   P_SHA256                       the TLS-1.2 PRF (RFC 5246 §5); the GIP headset auth uses it
-//   MGF1-SHA-512                   RFC 8017 §B.2.1; SLH-DSA's H_msg uses it
+//   P_SHA256                       the TLS-1.2 PRF (RFC 5246 section 5); the GIP headset auth uses it
+//   MGF1-SHA-512                   RFC 8017 section B.2.1; SLH-DSA's H_msg uses it
 //
 // Pure computation: no platform imports outside the DEMO block, so it also
 // compiles for the bare-metal RISC-V kernel. Every ctx is a plain plexus of
@@ -93,7 +93,7 @@ prōcēdūra intexenda sha256_round(n32 a; n32 b; n32 c; n32 d; n32 e; n32 f; n3
  * loop-carried values, and that back-edge parallel copy has miscompiled here
  * (eight phis collapsing to one value); the old memory-array-with-rotating-
  * offset workaround avoided it too but cost a load and store per word per
- * round, ~1.4x the time of a signature. */
+ * round, about 1.4x the time of a signature. */
 prōcēdūra sha256_compress(@Sha256_Ctx c; @n8 block;) {
    @[64]n32 w = campō_adlocā<[64]n32,>(1,).i;
    dum n64 i = 0; i < 16 {
@@ -344,7 +344,7 @@ prōcēdūra sha512_compress(@Sha512_Ctx c; @n8 block;) {
 /* ---------------------------------------------------------------- SHA-384 */
 
 /* SHA-384 is SHA-512 with its own initial hash value, truncated to the first
- * six output words (FIPS 180-4 §5.3.4, §6.5). It shares Sha512_Ctx and
+ * six output words (FIPS 180-4 section 5.3.4, section 6.5). It shares Sha512_Ctx and
  * sha512_update; only init and final differ. */
 commūnis [8]n64 sha384_h0 = n64.[
    0xCBBB9D5DC1059ED8, 0x629A292A367CD507, 0x9159015A3070DD17, 0x152FECD8F70E5939,

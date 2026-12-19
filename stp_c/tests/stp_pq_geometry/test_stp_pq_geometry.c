@@ -19,6 +19,9 @@
  *
  *   test_stp_pq_geometry            the three checks below
  *   test_stp_pq_geometry measure LEN DELAY_MS DROP_LEN RUNS [ik]
+ *   (STP_GEOM_BLACKHOLE=B in measure mode also drops every initiator
+ *   datagram of at least B bytes: a PMTU black hole, as the Rust
+ *   pq_geometry repro)
  *
  * 1. pqIK3, 20 ms one way (40 ms RTT): fewer than 2200 datagrams, over 90 %
  *    of them >= 1204 bytes (Rust: ~1674 after the hold, ~2907 before).
@@ -101,7 +104,7 @@ typedef struct relay {
     cx_stp *cl;
     cx_link_id link;
     cx_ns delay;
-    size_t drop_len;
+    size_t drop_len, blackhole;
     unsigned dropped;
     uint64_t dgrams, large, max_len;    /* initiator -> responder */
     dq out, in;
@@ -115,6 +118,7 @@ static cx_err relay_send(void *ctx, cx_link_id link, const uint8_t *p, size_t n)
     if (n >= 1204) r->large++;
     if (n > r->max_len) r->max_len = n;
     if (r->drop_len && n == r->drop_len && !r->dropped) { r->dropped = 1; return CX_OK; }
+    if (r->blackhole && n >= r->blackhole) { r->dropped++; return CX_OK; }
     dq_push(&r->out, p, n, cx_now() + r->delay);
     return CX_OK;
 }
@@ -188,6 +192,8 @@ static uint16_t port_base(void)
     return (uint16_t)(e ? atoi(e) : 41750);
 }
 
+static size_t blackhole;            /* measure mode, STP_GEOM_BLACKHOLE */
+
 static result transfer(int pq, size_t len, unsigned delay_ms, size_t drop_len, double timeout, int idx)
 {
     result res;
@@ -201,6 +207,7 @@ static result transfer(int pq, size_t len, unsigned delay_ms, size_t drop_len, d
     memset(&r, 0, sizeof r);
     r.delay = (cx_ns)delay_ms * 1000000;
     r.drop_len = drop_len;
+    r.blackhole = blackhole;
 
     uint8_t *data = malloc(len);
     uint64_t x = (uint64_t)len * 0x9E3779B97F4A7C15ull | 1;
@@ -303,6 +310,8 @@ int main(int argc, char **argv)
         size_t drop = argc > 4 ? (size_t)atoi(argv[4]) : 0;
         int runs = argc > 5 ? atoi(argv[5]) : 5;
         int pq = !(argc > 6 && strcmp(argv[6], "ik") == 0);
+        const char *bh = getenv("STP_GEOM_BLACKHOLE");
+        blackhole = bh ? (size_t)strtoull(bh, NULL, 10) : 0;
         for (int i = 0; i < runs; i++) {
             result r = transfer(pq, len, delay, drop, 300, i % 50);
             char what[96];

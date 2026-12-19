@@ -10,7 +10,7 @@
 // min_tu_receipts_wait_at_most_one_ack_delay, Eight tests/min_tu_175_ack.8).
 //
 // Build and run (from the repo root; every compile passes --ai):
-//   clb "$PWD/" "$PWD/transport_stp/bench/ack_feedback_test.lbc" /tmp/ack_feedback_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/ack_feedback_test.lbc" /tmp/ack_feedback_test -r --ai --target_linux_nolibc
 //   /tmp/ack_feedback_test        prints "ok ack_feedback_test ...", exit 0
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = ack_feedback_test_main; }
 #invocā "../../fulcra/print.lbc"

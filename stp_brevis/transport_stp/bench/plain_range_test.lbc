@@ -3,11 +3,11 @@
 // fragments of a 2 MiB message, sent high offset first (every insert at the front),
 // are withheld once STP_RX_PLAIN_RANGES_MAX ranges exist; fragments that touch an
 // existing range still land, and the message still completes byte-exact.
-// Without the cap the first phase is ~1M front inserts into a growing array:
+// Without the cap the first phase is about 1M front inserts into a growing array:
 // quadratic work that does not finish in minutes.
 //
 // Build and run (from the repo root; every compile passes --ai):
-//   clb "$PWD/" "$PWD/transport_stp/bench/plain_range_test.lbc" /tmp/plain_range_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/plain_range_test.lbc" /tmp/plain_range_test -r --ai --target_linux_nolibc
 //   /tmp/plain_range_test        prints "ok plain_range_test ...", exit 0
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = plain_range_test_main; }
 #invocā "../../fulcra/print.lbc"

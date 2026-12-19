@@ -66,7 +66,7 @@ prōcēdūra ns_put(@Net_Sleep s; n64 op; n64 width; n64 flags; n64 a; n64 b;)
    s.count% += 1;
 }
 
-// The word at `addr` (width 1/2/4/8 bytes) as it reads NOW; zero-extended.
+// The word at 'addr' (width 1/2/4/8 bytes) as it reads NOW; zero-extended.
 prōcēdūra ns_read(n64 addr; n64 width; -> n64;)
 {
    sī width == 1 { #refer (n64)((@n8)addr)%; }
@@ -81,7 +81,7 @@ prōcēdūra ns_watch(@Net_Sleep s; n64 addr; n64 width;)
    ns_put(s, SLEEP_NE, width, SLEEP_IMMEDIATE, addr, ns_read(addr, width,),);
 }
 
-// Wake when the word leaves `seen`, a value the caller already holds. Already
+// Wake when the word leaves 'seen', a value the caller already holds. Already
 // different means the event is in: the sleep is cancelled rather than spun.
 prōcēdūra ns_watch_from(@Net_Sleep s; n64 addr; n64 width; n64 seen;)
 {
@@ -121,10 +121,10 @@ prōcēdūra ns_due_in(@Net_Sleep s; n64 ticks;)
    sī s.due% == 0 || at < s.due% { s.due% = at; }
 }
 
-/*  The deadline the sleep actually uses. `bound` is the longest the thread may
+/*  The deadline the sleep actually uses. 'bound' is the longest the thread may
     sleep when it is NOT watching everything it should (predicates dropped for
     want of room, or an old kernel that took only the first 16): a bounded poll,
-    said out loud, rather than a missed event. `ceiling` caps every sleep so a
+    said out loud, rather than a missed event. 'ceiling' caps every sleep so a
     timer field this set does not know about can never be missed for ever.
 */
 prōcēdūra ns_deadline(@Net_Sleep s; n64 bound; n64 ceiling; -> n64;)
@@ -135,7 +135,7 @@ prōcēdūra ns_deadline(@Net_Sleep s; n64 bound; n64 ceiling; -> n64;)
    #refer d;
 }
 
-// Shrink a set built for a big kernel to an old kernel's cap: the first `cap`
+// Shrink a set built for a big kernel to an old kernel's cap: the first 'cap'
 // entries are kept (callers add the most urgent first) and the rest are dropped.
 prōcēdūra ns_shrink(@Net_Sleep s; n64 cap;)
 {

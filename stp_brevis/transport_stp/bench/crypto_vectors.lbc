@@ -1,9 +1,9 @@
 // crypto_vectors: prints X25519 (one-shot and incremental) and ChaCha20-Poly1305
 // results for pseudo-random inputs, lengths 0..4200 and misaligned buffers, so
-// crypto_vectors.py can check every line against the `cryptography` package.
+// crypto_vectors.py can check every line against the 'cryptography' package.
 //
 // Build and run (from the repo root; every compile passes --ai):
-//   clb "$PWD/" "$PWD/transport_stp/bench/crypto_vectors.lbc" /tmp/crypto_vectors -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/crypto_vectors.lbc" /tmp/crypto_vectors -r --ai --target_linux_nolibc
 //   /tmp/crypto_vectors | python3 transport_stp/bench/crypto_vectors.py
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = crypto_vectors_main; }
 #invocā "../../fulcra/print.lbc"

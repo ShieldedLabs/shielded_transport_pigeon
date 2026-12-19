@@ -116,7 +116,7 @@
 // published for sending, releases the charges of its queued records at once
 // (Rust PeerSend::close), drains them as uncounted SourceReleased reason 1, and
 // frees it (2->0) once the ring is empty and the core holds no charge of it
-// (Rust Account drop). ring stores `slots` Stp_Endpoint_Send records.
+// (Rust Account drop). ring stores 'slots' Stp_Endpoint_Send records.
 #vulgā plexus Stp_Endpoint_Lane {
    n64 state; n64 association; n64 slot; Stp_Endpoint_Key peer; n64 queue;
    Stp_Ring ring; Stp_Send_Account account; @Stp_Endpoint_Ledger ledger; n64 index;
@@ -368,7 +368,7 @@ prōcēdūra stp_endpoint_hash(@Stp_Endpoint_Key key; -> n64;)
    sī e.lane_rescan% { e.lane_rescan%=0; dum n64 f=0; f<n { stp_atomic_swap(e.lane_dirty[f],1,); f+=1; } dum n64 g=0; g<64 { stp_atomic_swap(e.lane_group[g],1,); g+=1; } }
    #refer (n+63)>>6;
 }
-// Pump owner: the open association of slot p changes to `live`.
+// Pump owner: the open association of slot p changes to 'live'.
 prōcēdūra endpoint_send_publish(@Stp_Endpoint e; @Stp_Endpoint_Peer p; n64 live;)
 { sī stp_atomic_load(p.send_association,)!=live { stp_atomic_store(p.send_association,live,); e.lane_rescan%=1; } }
 // Pump owner: publish each slot's open association to the app owner. Runs
@@ -501,7 +501,7 @@ prōcēdūra stp_endpoint_admit(@Stp_Endpoint e; @n8 record; n1 control; -> n1;)
 // Attach before loop initialization, like the ledger (Rust SendQueueConfig).
 // lanes.m is the active-lane budget (max_active_queues, 1..65536); records
 // holds lanes.m*slots records, slots a power of two: each lane is one bounded
-// ring of `slots` (Rust: one lane ring of config.send slots). Zero selects
+// ring of 'slots' (Rust: one lane ring of config.send slots). Zero selects
 // Rust's defaults: per_queue max(4MiB, maximum); queue_bytes[q] nonzero
 // overrides it for queue q (queue_bytes.m is 0 or the queue count); global
 // max(64MiB, 4 * largest per-queue limit); messages 65536 (1..16777216). Every
@@ -638,7 +638,7 @@ prōcēdūra endpoint_send_drop(@Stp_Endpoint e; @Stp_Endpoint_Send send; @Stp_E
 // at once (send.drop = reason, no event). Budget order: per-queue limit, total bytes, queued
 // messages, lane count (new lane only), lane ring slot, lane bytes.
 // App-owner pre-check, side-effect free: 0 when stp_endpoint_try_send would
-// refuse a `bytes` send to key/queue for budget or lane space right now, so a
+// refuse a 'bytes' send to key/queue for budget or lane space right now, so a
 // caller can skip building the message (allocate, scrub, copy) only to free it.
 // 1 is not a promise; try_send re-checks. Unknown/dropped sends answer 1: those
 // are try_send's to judge (it drops them rather than refusing).
@@ -693,7 +693,7 @@ prōcēdūra endpoint_send_drop(@Stp_Endpoint e; @Stp_Endpoint_Send send; @Stp_E
    }
    stp_atomic_store(port.send_blocked,0,); #refer 1;
 }
-// Connect as `from`, a local identity that need not be listening. The pump
+// Connect as 'from', a local identity that need not be listening. The pump
 // copies it into the association, so the caller's struct is not borrowed.
 #vulgā prōcēdūra stp_endpoint_try_connect(@Stp_Endpoint e; @Stp_Endpoint_Identity from; @Stp_Endpoint_Address address; -> n1;)
 {
@@ -714,7 +714,7 @@ prōcēdūra endpoint_send_drop(@Stp_Endpoint e; @Stp_Endpoint_Send send; @Stp_E
    sī i>=e.identities.m% || stp_endpoint_magic_known(e.identities%[i].magic%,)==0 { #refer 0; }
    #refer e.listens%[i].applied% >= stp_atomic_load(e.listens%[i].stop,);
 }
-// Pump: the responder identity for trial `index` of an incoming hello. Only a
+// Pump: the responder identity for trial 'index' of an incoming hello. Only a
 // listening identity ever answers a hello (STRICT responder rule, Sam
 // 2026-12-16): an association or connect attempt with the hello's source IP and
 // port lends nothing, so a key that never listened, or stopped, cannot be

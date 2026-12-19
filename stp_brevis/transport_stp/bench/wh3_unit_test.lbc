@@ -442,7 +442,7 @@ prōcēdūra next_nohub(-> n64;)
     #refer 0;
 }
 
-// The id list of scenario `name` (u"rep", u"mixN", u"sysmix").
+// The id list of scenario 'name' (u"rep", u"mixN", u"sysmix").
 prōcēdūra scenario_ids(n64 k; n64 extra; []n8 name; -> []n64;)
 {
     n64 total = k + ictus_ēlige(extra == 0, 16, extra) + 4;

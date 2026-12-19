@@ -2,7 +2,7 @@
 // reference (stp_rust/examples/hs_interop.rs with HS_MAGIC1=pq HS_APP=brevis-cursus;
 // driver: pq_rust_interop.sh).
 //   pq_rust_interop s MYPORT COUNT              enable PQ, listen on the PQ identity of
-//                                               seed 101.., print `keyhex ID`, echo COUNT messages
+//                                               seed 101.., print 'keyhex ID', echo COUNT messages
 //   pq_rust_interop c MYPORT PEERPORT KEYHEX N  PQ identity of seed 1.., connect to
 //                                               [::1]:PEERPORT (PQ id KEYHEX: key fetch first),
 //                                               send N messages of growing size, check the echoes
@@ -15,7 +15,7 @@
 // The client builds every message before connecting (as stp_c cpeer.c 45987f0): building a
 // large one on this only thread after connect stalls socket reads.
 // Build (--ai always):
-//   clb "$PWD/" "$PWD/transport_stp/bench/pq_rust_interop.lbc" /tmp/pq_rust_interop -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/pq_rust_interop.lbc" /tmp/pq_rust_interop -r --ai --target_linux_nolibc
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = pq_rust_interop_main; }
 #invocā "../../fulcra/print.lbc"
 #invocā "../../fulcra/stp_linux_native.lbc"
@@ -45,20 +45,20 @@ prōcēdūra size_of(n64 i; -> n64;)
    [][]n8 a=cli_args();
    sī a.m<3 { cli_print("usage: pq_rust_interop s MYPORT COUNT | c MYPORT PEERPORT KEYHEX N\n",); cli_exit(2,); }
    n1 server=a[0]%[0]%=='s';
-   // `z` modes: a 32 MiB PQ unit's receive (~295-423 MB cap) and encoder need more than 256 MiB.
+   // 'z' modes: a 32 MiB PQ unit's receive (about 295-423 MB cap) and encoder need more than 256 MiB.
    n1 big=a[0]%.m==2 && a[0]%[1]%=='z'; n64 reserve=1073741824; n64 limit=268435456; sī big { reserve=4294967296; limit=2147483648; }
    @n8 mem=stp_linux_memory_init(reserve,limit,); adfirmā(mem,);
    @Stp_Context_Config c=campō_adlocā<Stp_Context_Config,>(1,).i;
    memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;},0,);
    c.linux_port%=number(a[1]%,);
-   // `cz` / `sz`: messages up to 40 MB (PQ units up to 32 MiB).
+   // 'cz' / 'sz': messages up to 40 MB (PQ units up to 32 MiB).
    n64 maximum=2_000_000; sī a[0]%.m==2 && a[0]%[1]%=='z' { maximum=40_000_000; }
    stp_context_config_default(c,maximum,);
    // Offer/accept Crosslink and Cursus (0xD6647F915C394A7C, the C core's default
    // application): the C peer (cursus_android tests/stp_pq/cpeer.c) offers only Cursus.
    c.applications.count%=2; c.applications.ids[0]%=0x89444182b302528e; // Crosslink
    c.applications.ids[1]%=0xD6647F915C394A7C;
-   // `cm`: the client offers 64 IDs, 63 unknown fillers then Cursus last (the
+   // 'cm': the client offers 64 IDs, 63 unknown fillers then Cursus last (the
    // pqIK3 513-byte offer; a responder supporting only Cursus must pick slot 64).
    sī a[0]%.m==2 && a[0]%[1]%=='m' {
       c.applications.count%=64;

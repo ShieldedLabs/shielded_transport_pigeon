@@ -4,7 +4,7 @@
 // file ships alone, e.g. inside a small library, with no sidecar .table files.
 // To regenerate after changing a .table: re-emit each array from its file,
 // clear_to_utf8.table as little-endian n32s, the other two as n8s, 16 values
-// per row, hex (a ~40-line python script does it). clear_convert_test.lbc in
+// per row, hex (a about 40-line python script does it). clear_convert_test.lbc in
 // cōdex/misc compares every element with the .table files, so a stale copy
 // fails that test.
 //
@@ -137,7 +137,7 @@ prōcēdūra clāra_ā_utf8_long([]n8 utf8; -> n8; n64;) /* (clear char, number 
     // 4-byte sequences and stray continuation bytes (a caller stepping byte-wise
     // through an unknown char lands here mid-sequence) can never match the table,
     // but used to leave utf8.m = THE WHOLE REMAINING BUFFER, making the packing
-    // loop below O(file tail) per stray byte — measured ~3% of a full compile.
+    // loop below O(file tail) per stray byte - measured about 3% of a full compile.
     // No table entry is 4 bytes, so clamping to 4 preserves the (0,0) result.
     aliter sī utf8.m > 4 { utf8.m = 4; }
 
@@ -153,7 +153,7 @@ prōcēdūra clāra_ā_utf8_long([]n8 utf8; -> n8; n64;) /* (clear char, number 
     // Constant-time reverse lookup instead of scanning the whole forward table:
     // the key folds the utf8 page byte and first continuation byte
     // ((b0 & 7) << 6 | b1 & 0x3F), which is collision-free for the current clāra
-    // set. cc_u_ad_c_rev_table is GENERATED FROM cc_clear_to_utf8_table — regenerate
+    // set. cc_u_ad_c_rev_table is GENERATED FROM cc_clear_to_utf8_table - regenerate
     // them together. The verify against the forward table keeps unknown input
     // correct, with the old scan as the fallback.
     n64 key = ((u & 0x7) << 6) | ((u >> 8) & 0x3F);

@@ -1,6 +1,6 @@
 
 /*  128-bit femtosecond time, after Jonathan Blow's Apollo Time (misc/manuals_and_docs/jons_apollo_time.txt).
-    A Tempus is a signed 128-bit count of femtoseconds (10^-15 s): high precision and ~5 quadrillion
+    A Tempus is a signed 128-bit count of femtoseconds (10^-15 s): high precision and about 5 quadrillion
     years of range in one type, so the same value works for wall-clock stamps and sub-frame durations.
     Two's complement across both words: negative values are legitimate (a backwards interval, a
     pre-epoch stamp) and fall out of the same add/subtract code for free. Only ordering, arithmetic

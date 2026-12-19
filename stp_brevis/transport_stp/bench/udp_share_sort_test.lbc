@@ -8,7 +8,7 @@
 // admission count for raw frame pumps) matches what was published, across a wrap.
 //
 // Build and run (from the repo root; every compile passes --ai):
-//   clb "$PWD/" "$PWD/transport_stp/bench/udp_share_sort_test.lbc" /tmp/udp_share_sort_test -r --ai --target_linux_nolibc
+//   clb "<dollar>PWD/" "<dollar>PWD/transport_stp/bench/udp_share_sort_test.lbc" /tmp/udp_share_sort_test -r --ai --target_linux_nolibc
 //   /tmp/udp_share_sort_test        prints "ok udp_share_sort_test", exit 0
 #invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = udp_share_sort_test_main; }
 #invocā "../../fulcra/print.lbc"
@@ -50,7 +50,7 @@ prōcēdūra bind(n64 slot; n64 port;)
    @Stp_Serenum_Bind b=share.binds[slot]; b.port%=port; b.data%=(@n8)bind_words[slot*(STP_SERENUM_BIND_RX_BYTES/8)];
    b.write%=0; b.read%=0; b.delivered%=0; b.dropped%=0;
 }
-// Next record of a private ring: (marker byte at offset, stamp), or (~0, 0) when empty.
+// Next record of a private ring: (marker byte at offset, stamp), or (about 0, 0) when empty.
 prōcēdūra take(n64 slot; n64 at; -> n64; n64;)
 {
    @Stp_Serenum_Bind b=share.binds[slot]; n64 len; n64 stamp; n64 status;

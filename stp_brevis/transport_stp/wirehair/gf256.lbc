@@ -122,7 +122,7 @@ prōcēdūra intexenda wh_scaled_word(@n8 table; n64 x; -> n64;)
   | ((n64)(table + (@n8)(x >> 56))% << 56);
 }
 // RV64 leaf for the aligned-destination body of muladd: out (8-aligned) ^= table[src] for
-// `words` 8-byte words (words >= 1). Source is read bytewise, so it needs no alignment
+// 'words' 8-byte words (words >= 1). Source is read bytewise, so it needs no alignment
 // (misaligned loads trap on this kernel). ISA1 (C906) uses XTheadMemIdx th.lrbu for the
 // table lookup; STP_WH_BASE_RV64 or ISA2 use base RV64I. x8..x21 are reserved by the
 // pointer, count and ten scratch arguments; the leaf never touches sp.

@@ -293,6 +293,7 @@ typedef struct tx_pmtu {
     uint16_t hold_at;
     bool init_done;                     /* 1204 tried */
     bool prompt;                        /* 1204 succeeded: 1452 promptly */
+    uint8_t retry;                      /* first 1204 trial's one resend, TX_RETRY_* */
     uint8_t guard;                      /* startup geometry guard, TX_GUARD_* */
     /* generic probe RTT (3.14) */
     bool g_has;
@@ -313,6 +314,13 @@ void     tx_pmtu_service(stp_assoc *a, cx_ns now);     /* maybe send upward */
  * connection until the 1204 trial fails or is moot, or, after its success,
  * until the prompt 1452 trial resolves or is not due at once. */
 enum { TX_GUARD_FIRST, TX_GUARD_PROMPT, TX_GUARD_SECOND, TX_GUARD_DONE };
+/* The first 1204 trial's one prompt resend (Rust Startup Issued -> Retry ->
+ * RetryIssued): FIRST while that first trial is out, PENDING after its loss
+ * (no failed-size bound, no failure counted; due at once), ISSUED while the
+ * resend is out. Candidate and Prompt are pm.init_done / pm.prompt. */
+enum { TX_RETRY_NONE, TX_RETRY_FIRST, TX_RETRY_PENDING, TX_RETRY_ISSUED };
+void     tx_pmtu_startup_cancel(stp_assoc *a);        /* Rust startup_cancel */
+bool     tx_pmtu_assessment_unresolved(const stp_assoc *a);
 void     tx_pmtu_guard_refresh(stp_assoc *a, cx_ns now);
 bool     tx_pmtu_guard(const stp_assoc *a);
 cx_ns    tx_pmtu_deadline(const stp_assoc *a);

@@ -102,7 +102,7 @@
 #vulgā prōcēdūra stp_pool_timers(n64 r_min; n64 r_max; -> n64; n64; n64; n64; n64;) {
     #refer (stp_math_max(100 * STP_POOL_MS, r_min * 5 / 4,), stp_math_max(200 * STP_POOL_MS, r_min * 3 / 2,), stp_math_max(500 * STP_POOL_MS, r_min * 2,), stp_math_max(1000 * STP_POOL_MS, r_max * 2,), stp_math_max(STP_POOL_PROBE_NS, r_min * 2,),);
 }
-// `lost` of `lost + acked` resolved packets is at least LOSS_PM per mille.
+// 'lost' of 'lost + acked' resolved packets is at least LOSS_PM per mille.
 #vulgā prōcēdūra stp_pool_loss_share_ok(n64 lost; n64 acked; -> n1;) { #refer lost * 1000 >= STP_POOL_LOSS_PM * (lost + acked); }
 
 // 128-bit helpers: a x b as (hi, lo); (hi, lo) + (h, l); (hi, lo) / d (d != 0, quotient fits).
@@ -125,7 +125,7 @@ prōcēdūra stp_pool_div_wide(n64 hi; n64 lo; n64 d; -> n64;) {
     #refer q;
 }
 
-// `full`: the wire size of a full packet (bytes).
+// 'full': the wire size of a full packet (bytes).
 #vulgā prōcēdūra stp_pool_window_init(@Stp_Pool_Window w; n64 full;) {
     w.full% = full; w.w% = STP_POOL_INIT_PKTS * full; w.slow_start% = 1;
     w.d_cuts_q% = 0; w.d_cuts_l% = 0; w.d_probes% = 0; w.d_d_ns% = 0; w.d_q_ns% = 0; w.d_b% = 0; w.d_floor% = 0; w.d_active% = 0; w.d_silent% = 0;
