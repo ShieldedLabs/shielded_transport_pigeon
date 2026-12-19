@@ -9,7 +9,8 @@ mkdir -p "$OUT"
 TESTS=${*:-"ack_capacity_test ack_feedback_test api_datagram_test api_listen_test
  association_race_test context_default_test lazy_zero_test
  offer_slots_test plain_range_test pool_window_test pq3_vectors_test pq_api_test
- rescue_fairness_test retire_room_test tail_stall_test udp_share_sort_test vdso_clock_test"}
+ rescue_fairness_test retire_room_test tail_stall_test udp_share_sort_test vdso_clock_test
+ wh3_vectors_test wh3_unit_test wh3_sweep_test"}
 pass=0; fail=0
 for t in $TESTS; do
    if ! "$HERE/build.sh" "transport_stp/bench/$t.lbc" "$OUT/$t" > "$OUT/$t.build" 2>&1; then
@@ -23,6 +24,14 @@ for t in $TESTS; do
          for c in 1 2 3 4; do timeout 300 "$OUT/$t" $c >> "$OUT/$t.log" 2>&1 || ok=0; done ;;
       pq3_vectors_test)
          (cd "$HERE/transport_stp/bench" && timeout 600 "$OUT/$t") > "$OUT/$t.log" 2>&1 || ok=0 ;;
+      wh3_vectors_test)
+         (cd "$HERE/../stp_rust/tests/data/wirehair3/golden" && timeout 600 "$OUT/$t" *.txt) > "$OUT/$t.log" 2>&1 || ok=0 ;;
+      wh3_unit_test)
+         timeout 900 "$OUT/$t" "$HERE/../stp_rust/tests/data/wirehair3" > "$OUT/$t.log" 2>&1 || ok=0
+         timeout 900 "$OUT/$t" "$HERE/../stp_rust/tests/data/wirehair3" 2000 portable >> "$OUT/$t.log" 2>&1 || ok=0 ;;
+      wh3_sweep_test)
+         timeout 900 "$OUT/$t" 2,16,64,128,1000,10000 300 > "$OUT/$t.log" 2>&1 || ok=0
+         timeout 900 "$OUT/$t" 60000 40 >> "$OUT/$t.log" 2>&1 || ok=0 ;;
       *)
          timeout 300 "$OUT/$t" > "$OUT/$t.log" 2>&1 || ok=0 ;;
    esac
