@@ -1962,8 +1962,10 @@ Default-on local size-recovery policy:
   including while the retry is pending or in flight (no retry is issued after
   that; a pending retry is simply dropped). Nothing re-arms the assessment for
   the connection. Against a real black hole the retry costs one extra
-  loss-declaration interval (about one round trip plus the loss timer) before
-  the failed-size bound and interior refinement begin.
+  loss-declaration interval of an upward probe (its ordinary loss timeout,
+  which early in a connection can be several round trips) before the
+  failed-size bound and interior refinement begin, and before the geometry
+  guard ends.
 - **One-shot startup geometry guard.** Separately from that first-trial
   assessment, a new connection starts with an active geometry guard. While it
   is active, each newly admitted unit uses `C = min(C0, 8 × W)`, with C0 and W
