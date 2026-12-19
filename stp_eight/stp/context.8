@@ -67,8 +67,8 @@ func stp_context_config_default(c *Stp_Context_Config) void {
     (c).maximum = (2097152).(uint64)
     (c).peers = (4).(uint64)
     (c).queues = (1).(uint64)
-    (c).sources = (8).(uint64)
-    (c).units = (32).(uint64)
+    (c).sources = (256).(uint64) // Rust has no per-queue source cap below its 1024-id window; 8 capped bursts at ~7 messages per RTT
+    (c).units = (256).(uint64)
     (c).tags = (262144).(uint64) // = STP_CC_CAPACITY, Rust PACKETS_WAITING_ACK_CAPACITY; paged on demand
     (c).codec_bytes = (16777216).(uint64)
     (c).ring_capacity = (64).(uint64)
