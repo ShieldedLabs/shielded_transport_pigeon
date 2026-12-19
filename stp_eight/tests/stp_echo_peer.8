@@ -94,13 +94,14 @@ type Node struct {
     c.startup_retain_off = (process.GetEnvironment("STP_STARTUP_RETAIN") == "0").(uint64)
     c.tuning.applications.count = 1; c.tuning.applications.ids[0] = 0xd6647f915c394a7c
     c.tuning.maximum = 67108992
-    c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 2048; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
+    c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 262144; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
     c.peers = 2
     parse_ip(bind_ip, c.ip.data)
     c.port = port
     n.ctx = stp.stp_context_init(n.memory, *c)
     if n.ctx == null { fmt.Println("FAIL cannot bind [{}]:{}", bind_ip, port); os.Exit(1) }
     fmt.Println("PORT {}", stp.stp_local_port(n.ctx))
+    if process.GetEnvironment("STP_MEM") == "1" { fmt.Println("MEM init used {} peak {}", n.memory.used, n.memory.peak) }
     if use_pq {
         var seed [128]uint8
         pq_seed(base, seed.data)
@@ -273,6 +274,13 @@ func main(args []string) void {
     }
     var linger = stp.stp_now() + 500000000
     for stp.stp_now() < linger { step(*node) }
+    if process.GetEnvironment("STP_MEM") == "1" {
+        // Connected but idle: pump for 8 s (past the keepalive) and report what stays.
+        fmt.Println("MEM busy peak {} used {}", node.memory.peak, node.memory.used)
+        var idle = stp.stp_now() + 8000000000
+        for stp.stp_now() < idle { step(*node) }
+        fmt.Println("MEM idle used {}", node.memory.used)
+    }
     fmt.Println("PASS {} messages in {} ms fec_decode_max_slice_us {}", i, (stp.stp_now() - t_start) / 1000000, decode_slice_us(*node))
     os.Exit(0)
 }

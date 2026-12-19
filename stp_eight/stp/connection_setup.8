@@ -86,7 +86,8 @@ func stp_connection_setup_step(w *Stp_Connection_Setup) uint64 {
         } else if ((w).span == 1) {
             done = clear(w, ((q).units).([*]uint8), ((q).unit_count * sizeof(Stp_Send_Unit).(uint64)))
         } else if ((w).span == 2) {
-            done = clear(w, ((q).tags).([*]uint8), ((q).tag_count * sizeof(Stp_Send_Tag).(uint64)))
+            stp_send_tag_pages_release((q).tags, (q).tag_count, (cfg).memory)
+            done = clear(w, ((q).tags).([*]uint8), (stp_send_tag_page_count((q).tag_count) * sizeof(Stp_Send_Tag_Page).(uint64)))
         } else if ((w).span == 3) {
             done = clear(w, (stp_send_at[Stp_Send_Policy]((cfg).policies, (w).queue)).([*]uint8), sizeof(Stp_Send_Policy).(uint64))
         } else if ((w).span == 4) {
@@ -187,7 +188,8 @@ func stp_connection_setup_release(connection [*]uint8, config [*]uint8) bool {
     }
     for var q uint64 = 0; q < cfg.queue_count {
         var a = stp_send_at[Stp_Connection_Queue_Config](cfg.queue_configs, q)
-        release_range(*r, (a.tags).([*]uint8), a.tag_count * sizeof(Stp_Send_Tag).(uint64))
+        stp_send_tag_pages_release(a.tags, a.tag_count, cfg.memory)
+        release_range(*r, (a.tags).([*]uint8), stp_send_tag_page_count(a.tag_count) * sizeof(Stp_Send_Tag_Page).(uint64))
         q += 1
     }
     release_range(*r, (cfg.policies).([*]uint8), cfg.queue_count * sizeof(Stp_Send_Policy).(uint64))

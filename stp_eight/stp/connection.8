@@ -30,7 +30,7 @@ type Stp_Connection_Queue_Config struct {
     source_count uint64
     units *Stp_Send_Unit
     unit_count uint64
-    tags *Stp_Send_Tag
+    tags *Stp_Send_Tag_Page // directory of stp_send_tag_page_count(tag_count) pages
     tag_count uint64
     target_us uint64
     min_bytes uint64
@@ -69,7 +69,7 @@ type Stp_Connection_Config struct {
     source_count uint64
     units *Stp_Send_Unit
     unit_count uint64
-    send_tags *Stp_Send_Tag
+    send_tags *Stp_Send_Tag_Page
     tag_count uint64
     codec_workspace [*]uint8
     codec_bytes uint64
@@ -559,6 +559,7 @@ func stp_connection_receive_continue(c *Stp_Connection, now uint64) void {
         stp_send_multi_finalized(*((c).send), ((c).cc).next_sequence, (((r).finalized)[i]).sequence, ((((r).finalized)[i]).lost != 0), now)
         i += (1).(uint64)
     }
+    stp_send_multi_tags_trim(*((c).send), ((c).cc).tail, now)
     for var i uint64 = (0).(uint64); (i < (r).event_count) {
         stp_send_multi_event_accepted(*((c).send), (((r).events)[i]).kind)
         i += (1).(uint64)
@@ -767,7 +768,7 @@ func stp_connection_init(c *Stp_Connection, cfg *Stp_Connection_Config, now uint
         (q).max_bytes = (a).max_bytes
         (q).fec = ((a).fec).(uint64)
         (c).tag_capacity = stp_math_min((c).tag_capacity, (a).tag_count)
-        stp_send_policy_init_ready(policy, q, *((c).fec), (cfg).codec_workspace, (cfg).codec_bytes, (*(((c).symbol)[0])).([*]uint8), (9216).(uint64), (a).tags, (a).tag_count, (*(((c).duplicate)[0])).([*]uint8), (9216).(uint64), ((cfg).setup_precleared != 0))
+        stp_send_policy_init_ready(policy, q, *((c).fec), (cfg).codec_workspace, (cfg).codec_bytes, (*(((c).symbol)[0])).([*]uint8), (9216).(uint64), (a).tags, (a).tag_count, (cfg).memory, (*(((c).duplicate)[0])).([*]uint8), (9216).(uint64), ((cfg).setup_precleared != 0))
         (q).fec = ((a).fec).(uint64)
         (policy).codec_pool = (cfg).codec_pool
         (policy).incremental = (cfg).incremental
@@ -1031,6 +1032,7 @@ func stp_connection_destroy(c *Stp_Connection) bool {
         if (stp_receiver_clear_step(*((c).rx)) == false) {
             return false
         }
+        stp_send_multi_tags_release(*((c).send))
         (c).initialized = (0).(uint64)
         return true
     }
@@ -1564,6 +1566,9 @@ func stp_connection_maintenance_deadline(c *Stp_Connection, now uint64) uint64 {
     var eligible uint64 = ((((has_data != 0) && ((c).local_service_fill_empty == 0)) && (gate_refused == false))).(uint64)
     if ((((((c).cc).in_outage != 0) || (stp_connection_cc_can_send(*((c).cc)) == false)) || ((((c).cc).next_sequence - ((c).cc).tail) >= ((c).tag_capacity - (1).(uint64)))) || (((c).cc).packets_in_flight >= (c).allowed_flight)) {
         eligible = (0).(uint64)
+    }
+    if ((eligible != 0) && (stp_send_multi_tags_reserve(*((c).send), ((c).cc).next_sequence, (c).service_now) == false)) {
+        eligible = (0).(uint64) // memory refused the next tag page: held like a full window
     }
     if (((c).stats).local_send_drops != (c).local_service_drops_before) {
         eligible = (0).(uint64)

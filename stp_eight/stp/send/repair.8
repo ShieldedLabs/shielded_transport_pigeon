@@ -2,6 +2,8 @@
 using #import _ "queue"
 using #import _ "../statistics"
 using #import _ "framing"
+using #import _ "../memory"
+using #import _ "../fec/math"
 type Stp_Send_Rescue struct {
     unit uint64
     ordinal uint64
@@ -266,6 +268,182 @@ func stp_send_tags_init(tags *Stp_Send_Tag, slots uint64) void {
     }
 }
 
+// Paged packet tags (Rust PacketTags, stp.rs:9015-9030: a PACKETS_WAITING_ACK_CAPACITY
+// ring stored in pages made on demand). The ring of `slots` tags indexed by
+// seq % slots is split into pages of page_slots tags. A page is allocated from
+// the context memory when a sequence in it is first committed and freed once
+// the connection's tail is a page past its newest sequence (late ACKs of lost
+// datagrams keep the page that long, as the old flat ring kept tags until
+// overwritten) or the tail has passed it and it saw no commit for 2 s. An idle
+// connection holds no pages; a busy one holds about its flight.
+const STP_SEND_TAG_PAGE uint64 = 2048
+const STP_SEND_TAG_PAGE_IDLE_NS uint64 = 2000000000
+
+type Stp_Send_Tag_Page struct {
+    data *Stp_Send_Tag
+    hi uint64 // newest committed sequence + 1
+    at_ns uint64 // time of the newest commit
+}
+
+type Stp_Send_Tags struct {
+    pages *Stp_Send_Tag_Page
+    page_count uint64
+    page_slots uint64
+    slots uint64
+    memory [*]uint8
+    live uint64
+    peak uint64
+    refusals uint64
+}
+
+func stp_send_tag_page_slots(slots uint64) uint64 {
+    if (slots < STP_SEND_TAG_PAGE) {
+        return slots
+    }
+    return STP_SEND_TAG_PAGE
+}
+
+func stp_send_tag_page_count(slots uint64) uint64 {
+    var per uint64 = stp_send_tag_page_slots(slots)
+    if (per == 0) {
+        return (0).(uint64)
+    }
+    return ((slots + per) - (1).(uint64)) / per
+}
+
+#local func stp_send_tag_page_free(ts *Stp_Send_Tags, p *Stp_Send_Tag_Page) void {
+    if ((p).data != null) {
+        if ((ts).memory != null) {
+            stp_memory_free(((ts).memory).(*Stp_Memory), ((p).data).([*]uint8))
+        }
+        (p).data = null
+        (ts).live -= (1).(uint64)
+    }
+    (p).hi = (0).(uint64)
+    (p).at_ns = (0).(uint64)
+}
+
+// Binds the directory (page_count entries) and frees any page it still holds.
+func stp_send_tags_bind(ts *Stp_Send_Tags, pages *Stp_Send_Tag_Page, slots uint64, memory [*]uint8) void {
+    (ts).pages = pages
+    (ts).slots = slots
+    (ts).page_slots = stp_send_tag_page_slots(slots)
+    (ts).page_count = stp_send_tag_page_count(slots)
+    (ts).memory = memory
+    (ts).live = (0).(uint64)
+    (ts).peak = (0).(uint64)
+    (ts).refusals = (0).(uint64)
+    if (pages == null) {
+        (ts).slots = (0).(uint64)
+        return
+    }
+    for var i uint64 = (0).(uint64); (i < (ts).page_count) {
+        var p *Stp_Send_Tag_Page = stp_send_at[Stp_Send_Tag_Page](pages, i)
+        if ((p).data != null) {
+            (ts).live += (1).(uint64)
+            stp_send_tag_page_free(ts, p)
+        }
+        (p).hi = (0).(uint64)
+        (p).at_ns = (0).(uint64)
+        i += (1).(uint64)
+    }
+}
+
+// Frees every page of a directory that is not bound (connection teardown).
+func stp_send_tag_pages_release(pages *Stp_Send_Tag_Page, slots uint64, memory [*]uint8) void {
+    var ts Stp_Send_Tags
+    stp_send_tags_bind(*ts, pages, slots, memory)
+}
+
+// The tag slot of seq; with create, makes its page (false only when memory refuses).
+func stp_send_tags_slot(ts *Stp_Send_Tags, seq uint64, create bool, now uint64) *Stp_Send_Tag {
+    if ((ts).slots == 0) {
+        return null
+    }
+    var index uint64 = (seq % (ts).slots)
+    var p *Stp_Send_Tag_Page = stp_send_at[Stp_Send_Tag_Page]((ts).pages, (index / (ts).page_slots))
+    if ((p).data == null) {
+        if ((create == false) || ((ts).memory == null)) {
+            return null
+        }
+        var data [*]uint8 = stp_memory_alloc(((ts).memory).(*Stp_Memory), ((ts).page_slots * sizeof(Stp_Send_Tag).(uint64)))
+        if (data == null) {
+            (ts).refusals += (1).(uint64)
+            return null
+        }
+        (p).data = (data).(*Stp_Send_Tag)
+        (ts).live += (1).(uint64)
+        if ((ts).live > (ts).peak) {
+            (ts).peak = (ts).live
+        }
+    }
+    if create {
+        if (((seq + (1).(uint64)) > (p).hi)) {
+            (p).hi = (seq + (1).(uint64))
+        }
+        (p).at_ns = now
+    }
+    return stp_send_at[Stp_Send_Tag]((p).data, (index % (ts).page_slots))
+}
+
+// Makes the page for seq ahead of the send: false when memory refuses it.
+func stp_send_tags_reserve(ts *Stp_Send_Tags, seq uint64, now uint64) bool {
+    if ((ts).slots == 0) {
+        return true
+    }
+    var p *Stp_Send_Tag_Page = stp_send_at[Stp_Send_Tag_Page]((ts).pages, ((seq % (ts).slots) / (ts).page_slots))
+    if ((p).data != null) {
+        return true
+    }
+    return (stp_send_tags_slot(ts, seq, true, now) != null)
+}
+
+// Frees pages the tail has left behind (see the paging rule above).
+func stp_send_tags_trim(ts *Stp_Send_Tags, tail uint64, now uint64) void {
+    if ((ts).live == 0) {
+        return
+    }
+    for var i uint64 = (0).(uint64); (i < (ts).page_count) {
+        var p *Stp_Send_Tag_Page = stp_send_at[Stp_Send_Tag_Page]((ts).pages, i)
+        if (((p).data != null) && ((p).hi <= tail)) {
+            if (((tail - (p).hi) >= (ts).page_slots) || (stp_math_sub(now, (p).at_ns) >= STP_SEND_TAG_PAGE_IDLE_NS)) {
+                stp_send_tag_page_free(ts, p)
+            }
+        }
+        i += (1).(uint64)
+    }
+}
+
+func stp_send_tags_commit(ts *Stp_Send_Tags, seq uint64, package uint64, ordinal uint64, width uint64, now uint64) bool {
+    var t *Stp_Send_Tag = stp_send_tags_slot(ts, seq, true, now)
+    if (t == null) {
+        return false
+    }
+    return stp_send_tag_commit(t, (1).(uint64), seq, package, ordinal, width)
+}
+
+func stp_send_tags_duplicate(ts *Stp_Send_Tags, seq uint64) void {
+    var t *Stp_Send_Tag = stp_send_tags_slot(ts, seq, false, (0).(uint64))
+    if (t != null) {
+        stp_send_tag_duplicate(t, (1).(uint64), seq)
+    }
+}
+
+func stp_send_tags_owner(ts *Stp_Send_Tags, seq uint64) *Stp_Send_Tag {
+    var t *Stp_Send_Tag = stp_send_tags_slot(ts, seq, false, (0).(uint64))
+    if (((t != null) && ((t).valid != 0)) && ((t).seq == seq)) {
+        return t
+    }
+    if (seq == 0) {
+        return null
+    }
+    t = stp_send_tags_slot(ts, (seq - (1).(uint64)), false, (0).(uint64))
+    if ((((t != null) && ((t).valid != 0)) && ((t).seq == (seq - (1).(uint64)))) && ((t).duplicate != 0)) {
+        return t
+    }
+    return null
+}
+
 // width: source bytes per packet of the unit, kept in outcomes bits 32..63 (no
 // extra slot memory) for the app-visible confirmed-bytes counter.
 func stp_send_tag_commit(tags *Stp_Send_Tag, slots uint64, seq uint64, package uint64, ordinal uint64, width uint64) bool {
@@ -322,12 +500,12 @@ func stp_send_tag_owner(tags *Stp_Send_Tag, slots uint64, seq uint64) *Stp_Send_
     return null
 }
 
-func stp_send_tag_received(q *Stp_Send_Queue, tags *Stp_Send_Tag, slots uint64, latest uint64, seq uint64) bool {
+func stp_send_tag_received(q *Stp_Send_Queue, ts *Stp_Send_Tags, latest uint64, seq uint64) bool {
     stp_send_reclaim(q)
-    if (((slots == 0) || (seq > latest)) || ((latest - seq) >= slots)) {
+    if (((((ts).slots == 0) || (seq > latest)) || ((latest - seq) >= (ts).slots))) {
         return false
     }
-    var t *Stp_Send_Tag = stp_send_tag_owner(tags, slots, seq)
+    var t *Stp_Send_Tag = stp_send_tags_owner(ts, seq)
     if (t == null) {
         return false
     }
@@ -363,11 +541,11 @@ func stp_send_tag_received(q *Stp_Send_Queue, tags *Stp_Send_Tag, slots uint64, 
     return false
 }
 
-func stp_send_tag_finalize(q *Stp_Send_Queue, tags *Stp_Send_Tag, slots uint64, latest uint64, seq uint64, lost bool) bool {
-    if (((slots == 0) || (seq > latest)) || ((latest - seq) >= slots)) {
+func stp_send_tag_finalize(q *Stp_Send_Queue, ts *Stp_Send_Tags, latest uint64, seq uint64, lost bool) bool {
+    if (((((ts).slots == 0) || (seq > latest)) || ((latest - seq) >= (ts).slots))) {
         return false
     }
-    var t *Stp_Send_Tag = stp_send_tag_owner(tags, slots, seq)
+    var t *Stp_Send_Tag = stp_send_tags_owner(ts, seq)
     if (t == null) {
         return false
     }
@@ -394,7 +572,7 @@ func stp_send_tag_finalize(q *Stp_Send_Queue, tags *Stp_Send_Tag, slots uint64, 
     (t).outcomes |= (4).(uint64)
     var received bool = false
     if (lost == false) {
-        received = stp_send_tag_received(q, tags, slots, latest, seq)
+        received = stp_send_tag_received(q, ts, latest, seq)
     }
     var finalized bool = stp_send_finalize(q, (t).package, (t).first, (t).count, lost)
     return (received || finalized)

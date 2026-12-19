@@ -75,8 +75,7 @@ type Stp_Send_Policy struct {
     codec_waiting uint64
     symbol [*]uint8
     symbol_capacity uint64
-    tags *Stp_Send_Tag
-    tag_slots uint64
+    tags Stp_Send_Tags
     duplicate [*]uint8
     duplicate_capacity uint64
     commit_tag Stp_Send_Tag
@@ -126,11 +125,11 @@ type Stp_Send_Policy struct {
     prefetch_live uint64
 }
 
-func stp_send_policy_init(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpFecState, workspace [*]uint8, workspace_bytes uint64, symbol [*]uint8, symbol_capacity uint64, tags *Stp_Send_Tag, tag_slots uint64, duplicate [*]uint8, duplicate_capacity uint64) void {
-    stp_send_policy_init_ready(s, q, fec, workspace, workspace_bytes, symbol, symbol_capacity, tags, tag_slots, duplicate, duplicate_capacity, false)
+func stp_send_policy_init(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpFecState, workspace [*]uint8, workspace_bytes uint64, symbol [*]uint8, symbol_capacity uint64, tags *Stp_Send_Tag_Page, tag_slots uint64, tag_memory [*]uint8, duplicate [*]uint8, duplicate_capacity uint64) void {
+    stp_send_policy_init_ready(s, q, fec, workspace, workspace_bytes, symbol, symbol_capacity, tags, tag_slots, tag_memory, duplicate, duplicate_capacity, false)
 }
 
-func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpFecState, workspace [*]uint8, workspace_bytes uint64, symbol [*]uint8, symbol_capacity uint64, tags *Stp_Send_Tag, tag_slots uint64, duplicate [*]uint8, duplicate_capacity uint64, precleared bool) void {
+func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpFecState, workspace [*]uint8, workspace_bytes uint64, symbol [*]uint8, symbol_capacity uint64, tags *Stp_Send_Tag_Page, tag_slots uint64, tag_memory [*]uint8, duplicate [*]uint8, duplicate_capacity uint64, precleared bool) void {
     (s).incremental = (0).(uint64)
     (s).encode_phase = (0).(uint64)
     (s).encode_source = null
@@ -149,8 +148,7 @@ func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpF
     (s).workspace_bytes = workspace_bytes
     (s).symbol = symbol
     (s).symbol_capacity = symbol_capacity
-    (s).tags = tags
-    (s).tag_slots = tag_slots
+    stp_send_tags_bind(*((s).tags), tags, tag_slots, tag_memory)
     (s).duplicate = duplicate
     (s).duplicate_capacity = duplicate_capacity
     ((s).commit_tag).valid = (0).(uint64)
@@ -191,7 +189,6 @@ func stp_send_policy_init_ready(s *Stp_Send_Policy, q *Stp_Send_Queue, fec *StpF
             ((s).background)[i] = (0).(uint64)
             i += (1).(uint64)
         }
-        stp_send_tags_init(tags, tag_slots)
     }
     (q).fec = (1).(uint64)
     (q).budget_enabled = (1).(uint64)
@@ -1103,7 +1100,7 @@ func stp_send_policy_fragment(s *Stp_Send_Policy, out [*]uint8, payload uint64, 
         }
         (s).coded = ((((s).frame).kind >= 4)).(uint64)
         if ((s).coded != 0) {
-            stp_send_tag_commit((s).tags, (s).tag_slots, (s).seq, ((s).frame).id, ((s).frame).block_id, ((s).frame).block_bytes)
+            stp_send_tags_commit(*((s).tags), (s).seq, ((s).frame).id, ((s).frame).block_id, ((s).frame).block_bytes, (q).now)
             stp_send_tag_commit(*((s).commit_tag), (1).(uint64), (s).seq, ((s).frame).id, ((s).frame).block_id, ((s).frame).block_bytes)
             var index uint64 = (q).unit
             if (rescue != 0) {
@@ -1193,7 +1190,7 @@ func stp_send_policy_packet(s *Stp_Send_Policy, out [*]uint8, payload uint64, se
         (s).duplicate_pending = (1).(uint64)
         stp_send_plain_duplicate(q, seq)
         if (fec != 0) {
-            stp_send_tag_duplicate((s).tags, (s).tag_slots, seq)
+            stp_send_tags_duplicate(*((s).tags), seq)
             stp_send_tag_duplicate(*((s).commit_tag), (1).(uint64), seq)
         }
     }
@@ -1206,7 +1203,7 @@ func stp_send_policy_owner_committed(s *Stp_Send_Policy, seq uint64, now uint64)
     stp_send_reclaim(q)
     var t *Stp_Send_Tag = stp_send_tag_owner(*((s).commit_tag), (1).(uint64), seq)
     if (t == null) {
-        t = stp_send_tag_owner((s).tags, (s).tag_slots, seq)
+        t = stp_send_tags_owner(*((s).tags), seq)
     }
     if (t == null) {
         return
@@ -1260,13 +1257,13 @@ func stp_send_policy_outcome(s *Stp_Send_Policy, seq uint64, lost bool, now uint
 
 func stp_send_policy_received(s *Stp_Send_Policy, latest uint64, seq uint64, now uint64) void {
     ((s).q).now = now
-    stp_send_tag_received((s).q, (s).tags, (s).tag_slots, latest, seq)
+    stp_send_tag_received((s).q, *((s).tags), latest, seq)
     stp_send_plain_received((s).q, seq)
 }
 
 func stp_send_policy_finalized(s *Stp_Send_Policy, latest uint64, seq uint64, lost bool, now uint64) void {
     ((s).q).now = now
-    stp_send_tag_finalize((s).q, (s).tags, (s).tag_slots, latest, seq, lost)
+    stp_send_tag_finalize((s).q, *((s).tags), latest, seq, lost)
     stp_send_plain_finalized((s).q, seq, lost)
     stp_send_policy_outcome(s, seq, lost, now)
 }

@@ -109,7 +109,7 @@ var echo_back = false
     }
     c.tuning.maximum = 33554560
     c.tuning.max_udp_payload = max_udp
-    c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 2048; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
+    c.tuning.queues = 1; c.tuning.sources = 8; c.tuning.units = 32; c.tuning.tags = 262144; c.tuning.ring_capacity = 32; c.tuning.message_slots = 32
     c.peers = peer_slots
     c.release_events = true
     c.pq_migration_interval_ns = migrate_ms * 1000000
