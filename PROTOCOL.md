@@ -2824,16 +2824,23 @@ A unit of a segmented message that is not the last is still released as soon
 as every symbol sent for it is finalized with no deficit. Once the root is
 sealed, each unit still held is forgotten at the first of:
 
-- (a) positive receipts cover at least k + 2 of its symbols, or every symbol
-  sent for it is finalized with no deficit. A unit with more than one coding
-  group (none at or below 2 MiB) needs k_g + 2 receipts in every group g,
-  since each group decodes on its own. A symbol counts once, when the first
+- (a) positive receipts cover all k of its source symbols (ids 0..k-1), or at
+  least k + 2 of its symbols, or every symbol sent for it is finalized with no
+  deficit. The code is systematic: a receiver holding every source symbol
+  holds the message as sent and completes it with no decode, so no repair is
+  owed; k + 2 is the target only when some source symbol is lost or
+  unconfirmed and the receiver must decode from repairs. A unit with more than
+  one coding group (none at or below 2 MiB) needs, in every group g, all of
+  its k_g source symbols or k_g + 2 receipts, since each group decodes on its
+  own. A PQ symbol sent as a piece train counts only once every piece of it is
+  acknowledged. A symbol counts once, when the first
   positive receipt for a datagram carrying it arrives: this includes a receipt
   for a datagram already declared lost, does not wait for ordered
   finalization, and counts an original and its duplicate copy as one;
 - (b) a newer message is accepted into the same send FIFO (same connection,
   same send queue), including one accepted before the older root sealed. A
-  message on another queue does not forget it;
+  message on another queue does not forget it. A unit started in startup is
+  exempt: see "Startup retention";
 - (c) the unit's expiry passes. The expiry is
   `latest accepted send + max(250 ms, 2 × rtt_mean + 10 ms + 2 × SRTT + 10 ms)`,
   where `2 × rtt_mean + 10 ms` is the minimum component of the loss timeout
@@ -2901,7 +2908,8 @@ consuming it.
 
 Memory policy after the seal is also implementation-specific and can change
 repair traffic under memory pressure. Here an open root is not charged to
-the retention quota; at the seal each unit still held charges its own buffer
+the retention quota (a unit under startup retention is, from its start); at
+the seal each unit still held charges its own buffer
 once, whether it is waiting or encoding a repair, and a unit that does not
 fit is forgotten at the seal. Nothing is evicted to make room. Brevis
 charges the whole source message once when a unit completes its original
@@ -2913,6 +2921,124 @@ Forgetting cancels a repair that is planned or being encoded and releases
 the source. A datagram already serialized before the forget is immutable and
 may still be transmitted afterwards, but its commit, receipt or loss can
 never revive the owner.
+
+#### Startup retention
+
+Startup doubles the rate about every RTT until its first accepted congestion
+event, overshoots the path, and loses a burst of datagrams at the exit that
+no proactive repair plan covers (measured: about 2.9× the link rate and up to
+65% of the offered datagrams for about 110 ms on a 1 BDP drop-tail queue).
+Under rule (b), and with a single-datagram message being sent once, messages
+sent back to back in startup were lost for good. Startup retention keeps
+them until they are delivered.
+
+Scope. It is a sender-only rule with no wire change, and it applies to every
+send queue of the connection; there is no per-queue or per-message option.
+While the connection is in startup (it has accepted no congestion event), every
+message it starts is retained:
+
+- a FEC unit (a whole message, or each unit of a segmented one) keeps its
+  source and encoder past rule (b): a newer message accepted on the same queue
+  does not forget it. Its losses are repaired with new repair symbols, as for
+  a unit of a sealed root;
+- a single-datagram message (frame kind 1) keeps its plaintext. When a
+  datagram carrying it is declared lost, the whole message is sent again as a
+  kind 1 frame in a new datagram under a new nonce. Kind 1 carries no message
+  identity, so the receiver cannot recognise the resend: **a message whose
+  original was only late, or whose resend crosses a late receipt, is delivered
+  twice.** STP permits duplicate delivery; an application that cannot accept
+  it must deduplicate. A message whose first send was chopped into fragments
+  is delivered by the receipt of every fragment, and is resent whole. The
+  resend is an ordinary small message to the duplication rule: it is
+  duplicated only when the current design loss calls for it (p ≥ 10% or an
+  active latch), never by default.
+
+End of new retention. Messages started after the first of these are not
+retained (rule (b) and send-once apply to them as before), and retention is
+never re-armed on the connection, an outage restart included:
+
+- the first accepted congestion event (startup exit);
+- the stall time limit: new sending has waited for retention room (below) for
+  1 s in total (`STARTUP_RETAIN_STALL_LIMIT`). The clock runs only while a
+  queue is held back, so a sender that never stalls is never cut off by it,
+  and a sender that does is capped at the pace of its confirmations for at
+  most 1 s over the life of the connection. 1 s is several startup rounds on
+  any path startup can ramp on, and it is the same order as the forget cap
+  (c), so a sender stalled behind retained messages that will never be
+  confirmed is released by the cap first.
+
+Release. What is already retained is not released at the congestion event:
+the loss reports of the exit burst arrive about one inflated RTT later. Each
+retained message stays until the first of:
+
+- it is delivered, as (a): receipts for every source symbol of a unit, or
+  for k + 2 of its symbols (per group: all k_g source symbols or k_g + 2); for a single-datagram message, a receipt for a datagram
+  carrying it whole (or for every fragment of a chopped first send). A late
+  receipt for a datagram already declared lost counts and cancels a resend
+  not yet sent;
+- every symbol sent for it is resolved (acknowledged or declared lost) and
+  its deficit is repaired. A unit not delivered by (a), so short of k + 2
+  receipts with a source symbol unacknowledged, with nothing in
+  flight and its repair plan exhausted has the missing count planned again,
+  outside the plan's bound, for at most 8 rounds; a single-datagram message
+  is resent at most 8 times. After that it is released undelivered and
+  counted (`released_unconfirmed`);
+- the forget cap (c): the same expiry and sender hold, from the message's
+  latest accepted send, applied to a retained message whether or not its
+  root is sealed. As in (c) it waits while a symbol is unresolved or a repair
+  or resend is due, except in outage.
+
+Order. Resends and repairs of retained messages are sent before new
+messages: a queue with such work is served before every queue without, and
+within a queue a due resend goes first, then a due repair, then new data.
+After the exit burst the sender therefore repairs what startup lost before it
+continues, and a newer message can be delivered before the older one it
+overtook is repaired (STP does not order messages).
+
+Memory and the stall. A retained message is charged to the queue's retention
+quota (64 MiB divided by the number of send queues, and 4096 entries; the
+same quota that bounds sealed units) from the moment it starts, not from the
+seal. When a new message does not fit, it is not started: new sending on that
+queue waits until confirmations free room, and the queue reports no unsent
+data meanwhile, so the connection is application-limited rather than
+congestion-limited. Nothing is evicted to make room. The first such wait sets
+the sticky diagnostic `stalled`: the application sent faster in startup than
+retention could cover. A message no empty quota could hold is sent
+unretained (`unretained`) instead of waiting forever.
+
+Retention holds about one inflated RTT of what the queue sends, so a queue's
+quota covers startup up to roughly quota ÷ RTT (64 MiB at 130 ms is about
+3.9 Gbit/s; the quota is divided among the send queues). Above that the
+sender is paced by its confirmations, startup stops growing, and if that
+lasts for the stall time limit retention ends with the connection still in
+startup: its exit burst is then unprotected, as without this rule (measured
+with the quota forced to 200 kB at 100 Mbit/s: `stalled` set, and the burst
+and its losses arrive 1.5 to 2.3 s later than without the stall).
+
+Identity window. The receiver refuses a FEC unit once about 1024 newer
+message identities have passed it. While a retained unit has no acknowledged
+symbol (the receiver may hold nothing of it), the sender starts no identity
+more than 768 beyond it (`STARTUP_RETAIN_ID_WINDOW`; the margin covers
+entries the receiver holds incomplete), and stalls as above. A single-datagram
+message has no identity and neither holds nor consumes the window, unless
+it has to be chopped into fragments. At the stall time limit the window is
+lifted with the rest of the stall: a retained unit the receiver never saw
+may then be refused when its repair arrives.
+
+Not covered: a queue in slipstream mode or with an interleave width above 1
+(the shipped width is 1); those send as before.
+
+Startup retention is the normal behaviour of every connection, IK and PQ.
+For benchmarks against the old rule this implementation can turn it off per
+process with `STP_STARTUP_RETAIN=0`, or per connection with
+`SendQueues::set_startup_retain(false)`.
+`ConnectionStats.startup_retain` reports `stalled`, `timed_out`, `stall_ns`,
+`peak_bytes`, the retained units and messages, resends, top-up rounds,
+`released_unconfirmed` and `unretained`.
+
+Startup retention does not cover losses after startup. A congestion event in
+steady state still drops datagrams, and a single-datagram message or a unit
+forgotten by (b) that it hits is lost as before.
 
 #### Design loss and risk
 
@@ -3123,6 +3249,8 @@ Caveat (a sender forgets a FEC message once the next message on the same queue
 is accepted, often before the loss timeout): a root inside the no-repair zone
 has no proactive repair, so a lost packet in a stream of back-to-back messages
 may lose the message; see the wh3 integration notes for the measured cost.
+Messages started in startup are exempt ("Startup retention"); the caveat
+stands for every message started after it.
 
 STEP = 2: coded-parity admission and the tail use the continuous `raw`.
 Duplication uses a stepped value: 1 if `raw ≥ 1` or a latch is active,
