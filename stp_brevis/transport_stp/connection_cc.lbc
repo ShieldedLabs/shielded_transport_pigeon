@@ -22,7 +22,8 @@
 #vulgā prius STP_LOCAL_SERVICE_ENCODER = 16;
 // tx() time budget for stepping a running incremental encode (connection.lbc tx_build).
 #vulgā prius STP_ENCODE_DRIVE_BUDGET_NS = 400000;
-#vulgā prius STP_LOCAL_SERVICE_GRACE_NS = 500000;
+// A pass is late only beyond the pacer's wake slack (Rust SERVICE_LATE_GRACE_NS = PACE_WAKE_SLACK_NS).
+#vulgā prius STP_LOCAL_SERVICE_GRACE_NS = 1000000;
 #vulgā plexus Stp_CC_Receipt { n64 sequence; n64 sent_ns; n64 kind; } // 1 pending data,2 probe,3 late,4 pre-outage
 #vulgā plexus Stp_CC_Finalized { n64 sequence; n64 sent_ns; n64 lost; n64 probe; }
 #vulgā plexus Stp_CC_Event { n64 kind; n64 sequence; n64 sent_ns; n64 feedback_ns; } // upstream: 0 early,1 timeout,2 CE

@@ -110,20 +110,54 @@ prōcēdūra stp_cc_finish(n64 rate; n64 mode; f64 r; f64 t; f64 k; f64 floor; @
     }
     #refer stp_math_u64((f64)seed*stp_math_exp(stp_math_fmin(growth*age,40.0,),),);
 }
+// Pacing batches (Rust 0554cbe, congestion.rs startup::PACE_*): credit for a
+// quantum of time at the pacing rate is released as one batch (one pump wake).
+#vulgā prius STP_PACE_QUANTUM_NS = 1000000;
+// Lower bound of the quantum: the pump's shortest timed pacing wait.
+#vulgā prius STP_PACE_QUANTUM_MIN_NS = 250000;
+// A batch never exceeds this many network bytes (or one packet, if larger).
+#vulgā prius STP_PACE_MAX_BATCH_BYTES = 65536;
+// Credit beyond the batch the pacer keeps for a late pump wake; past it is forfeited.
+#vulgā prius STP_PACE_WAKE_SLACK_NS = 1000000;
+// Pacing quantum: at most an eighth of the path's base RTT, within the bounds above.
+#vulgā prōcēdūra stp_cc_pace_quantum_ns(n64 base_rtt_ns; -> n64;) {
+    sī base_rtt_ns==0 { #refer STP_PACE_QUANTUM_NS; }
+    #refer stp_math_min(stp_math_max(base_rtt_ns/8,STP_PACE_QUANTUM_MIN_NS,),STP_PACE_QUANTUM_NS,);
+}
+// Credit (micro network bytes) one batch releases: a quantum at rate, at least
+// one packet, at most STP_PACE_MAX_BATCH_BYTES.
+#vulgā prōcēdūra stp_cc_pace_batch(n64 rate; n64 tu; n64 quantum_ns; -> n64;) {
+    n64 charge=stp_cc_network_charge(tu,)*1000000;
+    #refer stp_math_max(stp_math_min(stp_math_mul_div(rate*stp_cc_network_charge(tu,),quantum_ns,1000000000,0,),STP_PACE_MAX_BATCH_BYTES*1000000,),charge,);
+}
+// Credit cap while backlogged: a batch plus the wake slack at rate, never below four packets.
+#vulgā prōcēdūra stp_cc_pace_cap(n64 rate; n64 tu; n64 quantum_ns; -> n64;) {
+    n64 charge=stp_cc_network_charge(tu,)*1000000;
+    #refer stp_math_max(stp_math_add(stp_cc_pace_batch(rate,tu,quantum_ns,),stp_math_mul_div(rate*stp_cc_network_charge(tu,),STP_PACE_WAKE_SLACK_NS,1000000000,0,),),4*charge,);
+}
+// Time from the last grant until credit reaches one batch (debt takes half of
+// what is earned while it lasts). Zero if a batch is already there.
+#vulgā prōcēdūra stp_cc_pace_batch_wait_ns(n64 rate; n64 tu; n64 quantum_ns; n64 credit; n64 debt; -> n64;) {
+    n64 need=stp_math_sub(stp_cc_pace_batch(rate,tu,quantum_ns,),credit,);
+    sī need==0 { #refer 0; }
+    n64 earn=need+stp_math_min(debt,need,);
+    #refer stp_math_mul_div(earn,1000000000,stp_math_max(rate*stp_cc_network_charge(tu,),1,),0,)+1;
+}
 // Network-byte-token pacing. Credit/debt use micro-network-bytes, so changing TU
-// preserves the budget. Four-slot catch-up maximum (one while app-limited)
-// bounds scheduler/ACK batches; repeated services at the same clock earn zero.
+// preserves the budget. Credit is capped at a batch plus the wake slack (at least
+// four packets; one while app-limited), bounding scheduler/ACK batches; repeated
+// services at the same clock earn zero.
 // ACK/keepalive/MTU/outage probes stay live outside pacing. Their actual cost is
 // bounded debt, repaid from at most half new credit: they cannot starve data.
 // Saturating debt is deliberately not a strict total-traffic bandwidth cap.
-#vulgā prōcēdūra stp_cc_byte_pacing_grant(n64 rate; n64 tu; n64 now; @n64 last; @n64 credit; @n64 debt; n64 idle; n64 reset; -> n64;) {
+#vulgā prōcēdūra stp_cc_byte_pacing_grant(n64 rate; n64 tu; n64 now; @n64 last; @n64 credit; @n64 debt; n64 idle; n64 reset; n64 quantum_ns; -> n64;) {
     n64 charge=stp_cc_network_charge(tu,)*1000000;
     sī reset { credit%=0; last%=now; }
     n64 elapsed=stp_math_sub(now,last%,); last%=now;
     n64 earned=stp_math_mul_div(rate*stp_cc_network_charge(tu,),elapsed,1000000000,0,);
     n64 payment=stp_math_min(debt%,earned/2,); debt%-=payment;
-    n64 slots=4; sī idle { slots=1; }
-    credit%=stp_math_min(stp_math_add(credit%,earned-payment,),slots*charge,);
+    n64 cap=charge; sī idle==0 { cap=stp_cc_pace_cap(rate,tu,quantum_ns,); }
+    credit%=stp_math_min(stp_math_add(credit%,earned-payment,),cap,);
     #refer credit%/charge;
 }
 // Returns explicit maintenance-exemption bytes on debt-cap overflow. The fixed

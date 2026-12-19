@@ -8,6 +8,12 @@ Reference: stp_rust at main 7cdbde5 (11.0.0). Brevis files are under
 | Rule | Rust | Brevis | Test |
 |---|---|---|---|
 | Loss anchor cap: max(closed 1 s buckets, recent feedback-interval windows (SRTT + 10 ms max ACK delay) closed within 6 of their lengths of data-active time); a pause does not age windows, the first window after a pause opens at its first ACK (7754530) | congestion.rs:1076 `recent_acknowledged`, :1101 `loss_cap_upps`; stp.rs:13014, :16621 | cc_delay.lbc:311, :328; connection_cc.lbc:558, :309 | ack_capacity_test (Rust ack_capacity_recent_window_lifts_stale_bucket_cap) |
+| Pacing batches: quantum = base RTT/8 in [250 us, 1 ms]; batch = quantum at rate, >= 1 packet, <= 64 KiB; backlogged credit cap = batch + 1 ms slack (>= 4 packets); pacing-limited peer due at its next batch, not the 500 us poll; local-service clip uses the same cap; late grace 1 ms (0554cbe, 9361d65) | congestion.rs:1854 `pace_quantum_ns`, :1893 `grant`, :1138 SERVICE_LATE_GRACE_NS; stp.rs `pace_wake_ns` | fec/congestion.lbc:123-160; connection.lbc:688, :755, :791, :989; connection_cc.lbc:26 | pacing_batch_test; interop |
+| ACK-only connection: due at its ACK timer or the next datagram, no 500 us poll (b85a745) | stp.rs needs_active_retry / pump deadlines | connection.lbc:989 | api tests, interop |
+| Receive moderation: steady arrivals (>= 2 busy 1 ms epochs, gap <= 500 us) hold the socket for min(32 gaps, cap) within [250 us, min(1 ms, pacing quantum, min RTT/8)] (b85a745, 4e1fed8) | stp.rs:2898 `RxModeration`, :2946 `hold_ns` | linux/frame.lbc:39-95, :237, :285 | api tests, interop (loopback is never held: min RTT/8 < 250 us) |
+| Network watcher read at most once per ms (2eda6c0) | stp.rs:10809 NETWORK_WATCH_POLL_NS | pump/linux_netwatch.lbc:22, :234 | api_listen_test |
+| Idle-credit grant at the pool gate (C d2b2e83fd) | stp.rs pool gate | already in Brevis (pool_window.lbc) | pool_window_test |
+| Early ACK (gap/CE/first packet) and ACK delay from RTT_mean (0 before the first sample) | ship.rs ACK | already in Brevis (ack.lbc) | ack_feedback_test |
 
 ## Progress log
 

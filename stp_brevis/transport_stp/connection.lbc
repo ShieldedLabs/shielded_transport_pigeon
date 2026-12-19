@@ -111,7 +111,7 @@
    n64 last_sent_data_ns; n64 last_could_send_ns; n64 last_maintenance_ns;
    n64 local_service_has_data; n64 pass_open; n64 pass_has_data; n64 local_service_fill_empty; n64 local_service_drops_before; n64 local_service_budget_reason;
    n64 encode_tick_now; n64 encode_tick_deadline;
-   n64 service_now; n64 service_deadline; n64 pacing_granted; n64 pacing_remaining; n64 rate_upps; n64 allowed_flight; n64 out_held; n64 out_want; n1 tu_settled; n1 retry_only; n1 retry_done; n1 service_resume;
+   n64 service_now; n64 service_deadline; n64 pace_wake_ns; n64 pacing_granted; n64 pacing_remaining; n64 rate_upps; n64 allowed_flight; n64 out_held; n64 out_want; n1 tu_settled; n1 retry_only; n1 retry_done; n1 service_resume;
 }
 // Snapshot is a copy: provisional receive bursts and an unfinished caller service
 // grant are projected without modifying cumulative state. Endpoint adds thread CPU.
@@ -685,6 +685,9 @@ prōcēdūra stp_connection_receive_resume(@Stp_Connection c; n64 now;)
 #vulgā prōcēdūra stp_connection_needs_active_retry(@Stp_Connection c; -> n1;)
 {
    sī c.initialized%==0 || c.association.state%==4 { #refer 0; }
+   // Purely pacing-limited (Rust 0554cbe/9361d65): its deadline is the next pacer
+   // batch (service_deadline), not the 500 us active-retry poll.
+   sī c.pace_wake_ns%!=0 && c.cc.in_outage%==0 && c.transmit_len%==0 && c.locally_blocked%==0 && (c.ack_timer%==0xffff_ffff_ffff_ffff || c.active_ack_feedback%==0) { #refer 0; }
    #refer (n1)(stp_connection_has_data(c,) || c.transmit_len% || c.locally_blocked% || c.cc.tail%<c.cc.active_frontier% || c.cc.in_outage% || (c.ack_timer%!=0xffff_ffff_ffff_ffff && c.active_ack_feedback%));
 }
 // Maintenance cycles start at most once per100ms; a nonzero cursor resumes
@@ -745,8 +748,11 @@ prōcēdūra stp_connection_local_plan(@Stp_Connection c; n64 has_data;) {
    sī c.cc.in_outage% || stp_connection_cc_can_send(c.cc,)==0 || c.cc.next_sequence%-c.cc.tail%>=c.tag_capacity%-1 || c.cc.packets_in_flight%>=c.allowed_flight% { eligible=0; }
    sī c.stats.local_send_drops%!=c.local_service_drops_before% { eligible=0; }
    sī c.locally_blocked% || c.shrink_phase% { eligible=0; }
-   n64 wait=stp_math_max(1000000000000000/stp_math_max(c.rate_upps%,1,),1,);
+   // Pacing-limited: the pump wakes for this peer when a batch of credit has
+   // accrued, not on the active-retry poll (Rust 0554cbe, stp.rs pace_wake_ns).
+   n64 wait=stp_math_max(stp_cc_pace_batch_wait_ns(c.rate_upps%,c.cc.current_tu%,stp_connection_pace_quantum(c,),c.network_credit%,c.network_debt%,),1,);
    sī c.pacing_remaining% && (c.startup_packets% || c.network_credit%>=stp_cc_network_charge(c.cc.current_tu%,)*1000000) { wait=0; }
+   c.pace_wake_ns%=0; sī eligible && wait>0 { c.pace_wake_ns%=stp_math_add(c.network_pacing_ns%,wait,); }
    // Rust observed_ns: a fresh monotonic read at the pass end, not the pass clock.
    n64 observed=c.service_now%; sī c.config.monotonic_clock%!=0 { observed=c.config.monotonic_clock%(); }
    n64 call; n64 entered; (call,entered,)=stp_connection_local_call(c,);
@@ -771,7 +777,7 @@ prōcēdūra stp_connection_pass_point(@Stp_Connection c; n64 end;) {
 }
 // Rust LocalService::excluded with clipped_ns over the LIVE byte pacer: the
 // pause since the plan's due (plus grace) and its observation, bounded by the
-// pacing credit the pause forfeited over the 4-packet cap.
+// pacing credit the pause forfeited over the backlogged credit cap (a batch plus wake slack).
 prōcēdūra stp_connection_local_excluded(@Stp_Connection c; n64 now; n64 call; n64 entered; -> n64; n64;) {
    n64 due=c.cc.local_service_due_ns%; sī due==0xffffffffffffffff { #refer (0, 0,); }
    n64 late=stp_math_add(due,STP_LOCAL_SERVICE_GRACE_NS,); sī now<=late { #refer (0, 0,); }
@@ -782,7 +788,8 @@ prōcēdūra stp_connection_local_excluded(@Stp_Connection c; n64 now; n64 call;
       n64 earned=stp_cc_rate_mul_div(rate,stp_math_sub(now,c.network_pacing_ns%,),1000000000,);
       n64 payment=stp_math_min(c.network_debt%,earned/2,);
       n64 raw=stp_math_add(c.network_credit%,earned-payment,);
-      clip=stp_cc_rate_mul_div(stp_math_sub(raw,stp_math_mul(charge,4000000,),),1000000000,stp_math_max(rate,1,),);
+      n64 cap=stp_cc_pace_cap(c.rate_upps%,c.cc.current_tu%,stp_connection_pace_quantum(c,),);
+      clip=stp_cc_rate_mul_div(stp_math_sub(raw,cap,),1000000000,stp_math_max(rate,1,),);
    }
    n64 pause=stp_math_min(stp_math_min(stp_math_sub(now,c.cc.local_plan_observed_ns%,),stp_math_sub(now,late,),),clip,);
    n64 reason=0;
@@ -827,6 +834,15 @@ prōcēdūra stp_connection_local_excluded(@Stp_Connection c; n64 now; n64 call;
    sī c.cc.in_outage%==0 && stp_connection_cc_can_send(c.cc,) && c.cc.next_sequence%-c.cc.tail%<c.tag_capacity%-1 && c.primary%.duplicate_pending%==0 && c.cc.current_tu%<c.cc.max_udp_payload% && c.cc.probe_sequence%==0xffff_ffff_ffff_ffff { #refer due; }
    #refer 0xffffffffffffffff;
 }
+// Active transfer work for the receive-moderation hold cap (Rust needs_active_retry).
+#vulgā prōcēdūra stp_connection_active_work(@Stp_Connection c; -> n1;)
+{
+   sī c.initialized%==0 || c.association.state%==4 { #refer 0; }
+   #refer (n1)(stp_connection_has_data(c,) || c.transmit_len% || c.locally_blocked% || c.cc.tail%<c.cc.active_frontier% || c.cc.in_outage% || (c.ack_timer%!=0xffff_ffff_ffff_ffff && c.active_ack_feedback%));
+}
+// Pacing quantum from the path's base RTT (Rust ConnectionStateConnected::pace_quantum_ns).
+#vulgā prōcēdūra stp_connection_pace_quantum(@Stp_Connection c; -> n64;)
+{ #refer stp_cc_pace_quantum_ns(stp_delay_floor_or(c.cc.delay,c.cc.delay.min_rtt_ns%,),); }
 // Pool window (V7-6, pool_window.lbc): the pump's pool, or 0 when the pump runs none.
 prōcēdūra stp_connection_pool(@Stp_Connection c; -> @Stp_Pool;) {
    sī c.config.rate_share%==0 { #refer 0; }
@@ -883,7 +899,7 @@ prōcēdūra stp_connection_service(@Stp_Connection c; n64 now; -> n64;)
    sī c.association.state%==3 { stp_connection_local_observe(c,now,); }
    c.local_service_fill_empty%=0; c.local_service_drops_before%=c.stats.local_send_drops%;
    sī c.stats_pacing_active% { stp_stats_pacing_batch(c.stats,c.cc.next_sequence%-c.stats_pacing_first%,); c.stats_pacing_active%=0; }
-   c.service_now%=now; c.last_could_send_ns%=now; c.pacing_granted%=0; c.pacing_remaining%=0; c.retry_only%=0; c.retry_done%=0; c.service_resume%=0; c.fec_serviced%=0;
+   c.service_now%=now; c.last_could_send_ns%=now; c.pace_wake_ns%=0; c.pacing_granted%=0; c.pacing_remaining%=0; c.retry_only%=0; c.retry_done%=0; c.service_resume%=0; c.fec_serviced%=0;
    sī c.association.state%==1 || c.association.state%==2 {
       n64 lifetime=30000000000; sī c.association.state%==2 { lifetime=15000000000; }
       sī now>stp_math_add(c.association.created_ns%,lifetime,) { stp_connection_close(c,now,2,); #refer never; }
@@ -947,7 +963,7 @@ prōcēdūra stp_connection_service(@Stp_Connection c; n64 now; -> n64;)
    // Old larger packets still count at their maximum cost on a downshift;
    // promotion counts old smaller packets conservatively as current size.
    c.allowed_flight%=stp_connection_cc_allowed_flight(c.cc,now,rate,);
-   c.pacing_granted%=stp_cc_byte_pacing_grant(rate,c.cc.current_tu%,now,c.network_pacing_ns,c.network_credit,c.network_debt,(n64)(c.cc.app_limited% || (c.pool.gated% && c.pool.refused%)),(n64)(c.network_seed%==0 && c.cc.startup_rtt_ns%!=0),);
+   c.pacing_granted%=stp_cc_byte_pacing_grant(rate,c.cc.current_tu%,now,c.network_pacing_ns,c.network_credit,c.network_debt,(n64)(c.cc.app_limited% || (c.pool.gated% && c.pool.refused%)),(n64)(c.network_seed%==0 && c.cc.startup_rtt_ns%!=0),stp_connection_pace_quantum(c,),);
    sī c.cc.startup_rtt_ns% { c.startup_packets%=0; }
    c.pacing_granted%+=c.startup_packets%;
    c.network_seed%=c.cc.startup_rtt_ns%; c.pacing_remaining%=c.pacing_granted%;
@@ -968,7 +984,14 @@ prōcēdūra stp_connection_service(@Stp_Connection c; n64 now; -> n64;)
    c.service_deadline%=stp_math_min(c.service_deadline%,stp_connection_probe_time(c,stp_connection_upward_deadline(c,now,),now,),);
    c.service_deadline%=stp_math_min(c.service_deadline%,stp_connection_probe_time(c,c.cc.recovery.next_probe%,now,),);
    // Outstanding flight alone is not runnable output; ACK input wakes the owner.
-   sī stp_connection_has_data(c,) || c.transmit_len% || c.active_ack_feedback% { c.service_deadline%=stp_math_min(c.service_deadline%,stp_math_add(now,500000,),); }
+   // A pacing-limited peer is due when a batch of credit has accrued (ACKs and
+   // application work end the wait sooner); other work polls at ACTIVE_RETRY_NS.
+   // Only ACK feedback pending: due at its ACK timer or the next datagram, no poll (Rust b85a745).
+   sī stp_connection_has_data(c,) || c.transmit_len% {
+      n64 poll=stp_math_add(now,STP_ACTIVE_RETRY_NS,);
+      sī c.pace_wake_ns%!=0 && c.cc.in_outage%==0 && c.transmit_len%==0 { poll=stp_math_max(c.pace_wake_ns%,stp_math_add(now,STP_PACE_QUANTUM_MIN_NS,),); }
+      c.service_deadline%=stp_math_min(c.service_deadline%,poll,);
+   }
    sī c.association.magic1%==STP_MAGIC1_NOISE && c.association.crypto.has_previous% { c.service_deadline%=stp_math_min(c.service_deadline%,stp_math_add(c.association.crypto.previous_deadline%,1,),); }
    c.service_deadline%=stp_math_min(c.service_deadline%,stp_connection_maintenance_deadline(c,now,),);
    dum n64 qi=0; qi<c.send.count% { @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,); dum n64 i=q.unit_live%; i<q.unit_count% { @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,); c.service_deadline%=stp_math_min(c.service_deadline%,stp_send_cap_due(q,u,),); i=u.pool_next%; } qi+=1; }
