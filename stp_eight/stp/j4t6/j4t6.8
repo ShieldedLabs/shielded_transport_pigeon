@@ -1,0 +1,535 @@
+// J4T6 relay client (lingua_brevis cōdex_infra/j4t6_protocol.txt, revision 1): STP's
+// UDP path to global IPv6 peers on hosts without native IPv6 (moved from the_browser
+// src/net/j4t6.8, 157967de/7874370b). Relay addresses are 16 bytes: IPv4-mapped
+// (::ffff:a.b.c.d, the usual case) or native IPv6.
+//
+// One Client per process, one token per Client (fresh and random unless the caller
+// passes one, e.g. from j4t6_settings). BIND learns the token's IPv6 address on the
+// chosen relay; DATA carries whole IPv6+UDP packets (1280 bytes, UDP payload 1232)
+// inside UDP over IPv4. Relay choice: PING every configured relay, the first PONG
+// (lowest round trip) wins; a relay that times out, answers FULL or LOOP is left
+// for the next one; RESERVED takes a new token. BIND retries after 1, 2, 4, 8 s,
+// capped at 30 s. While any inner port is bound, a keepalive BIND goes out every
+// 20-30 s (25 s with jitter), counted from the last packet this client sent.
+//
+// Inbound UDP is demultiplexed on arrival into one bounded FIFO per bound inner
+// port (QueuePackets datagrams each): packets for unbound or closed ports are
+// dropped at once, and a full queue drops only its own new packets, so one port's
+// unread packets never block another's. Inbound not addressed to our address, with
+// a bad UDP checksum, or not from the relay in use is dropped.
+//
+// Caller-driven and nonblocking, single owner: call service with monotonic
+// nanoseconds (often; every wait loop), then send_to / recv_from. The client never
+// gives up on its own; a caller that waits for `bound` decides its own timeout and
+// reports `reason` / `reason_relay` (the last relay problem) when it expires.
+#import udp "../platform/socket"
+using #import _ "../platform/system"
+
+const Again sint64 = -1
+const Truncated sint64 = -2
+const Failed sint64 = -3
+
+// Client.error (fatal: the client is closed) and Client.reason (the last relay problem).
+const Argument sint64 = -10
+const IO sint64 = -11       // the outer socket failed (no route to the relay, or open failed)
+const Timeout sint64 = -12  // no answer from the relay
+const Reserved sint64 = -13 // REFUSED RESERVED (a new token was taken)
+const Full sint64 = -14     // REFUSED FULL
+const Loop sint64 = -15     // REFUSED LOOP
+const Address sint64 = -16  // BOUND carried an address that is not global unicast
+
+const MaxPacket = 1280
+const MaxPayload = 1232
+const MaxRelays = 8
+const MaxPorts = 32
+const QueuePackets uint64 = 1024
+
+const Second uint64 = 1_000_000_000
+const PingWaitNS uint64 = Second        // per PING round; two rounds, then bind the first relay
+const RetryCapNS uint64 = 30 * Second
+const FailoverNS uint64 = 7 * Second    // unanswered BINDs (sent at 0, 1, 3 s) before the next relay
+const KeepaliveNS uint64 = 20 * Second  // plus 0-10 s jitter
+const KeepaliveFailoverNS uint64 = 30 * Second
+
+const Closed uint64 = 0
+const Pinging uint64 = 1
+const Binding uint64 = 2
+const Bound uint64 = 3
+
+type Relay struct {
+    ip [16]uint8     // IPv4-mapped or IPv6
+    port uint64
+    rtt uint64       // last PONG round trip in ns; 0 = none
+    refused sint64   // Timeout, Full or Loop when this relay was last left; 0 otherwise
+}
+
+type Datagram struct { ip [16]uint8; port uint64; size uint64; traffic_class uint64; data [MaxPayload]uint8 }
+
+type Port struct {
+    port uint64
+    open bool
+    queue []Datagram
+    read uint64
+    count uint64
+    dropped uint64   // arrivals dropped because this queue was full
+}
+
+type Client struct {
+    socket udp.Socket
+    relays [MaxRelays]Relay
+    nrelays uint64
+    relay uint64             // index of the relay in use
+    token [16]uint8
+    address [16]uint8        // valid while bound
+    state uint64
+    bound bool
+    pending bool             // a BIND awaits its answer
+    id uint64                // the outstanding BIND request ID
+    ping_id uint64           // PING IDs are ping_id + relay index
+    ping_sent uint64
+    ping_rounds uint64
+    bind_started uint64      // the first unanswered BIND of this series
+    retry_at uint64
+    backoff uint64
+    keepalive_at uint64
+    now uint64
+    error sint64
+    reason sint64
+    reason_relay uint64
+    ports [MaxPorts]Port
+    queue_packets uint64
+    next_port uint64
+    binds uint64             // BOUND answers received
+    dropped_unbound uint64   // inbound DATA for a port nobody bound
+    dropped_bad uint64       // malformed, misaddressed or bad checksum
+    io_errors uint64         // outer UDP sends or receives that failed (no IPv4 route, ICMP errors)
+}
+
+// The published relays (j4t6_protocol.txt, 2026-12-19). Returns how many were written.
+func published(out []Relay) uint64 {
+    if out.count < 2 { return 0 }
+    out[0] = relay4(5, 222, 88, 36, 27311)    // infra-hel2
+    out[1] = relay4(5, 78, 196, 253, 24619)   // infra-hil2
+    return 2
+}
+
+// A relay at IPv4 a.b.c.d:port (stored IPv4-mapped).
+func relay4(a uint8, b uint8, c uint8, d uint8, port uint64) Relay {
+    var r = Relay{ip: [16]uint8{}, port: port, rtt: 0, refused: 0}
+    r.ip[10] = 255; r.ip[11] = 255; r.ip[12] = a; r.ip[13] = b; r.ip[14] = c; r.ip[15] = d
+    return r
+}
+
+// A relay at IPv6 ip:port (16 bytes; an IPv4-mapped address is an IPv4 relay).
+func relay6(ip [*]uint8, port uint64) Relay {
+    var r = Relay{ip: [16]uint8{}, port: port, rtt: 0, refused: 0}
+    for var i uint64 = 0; i < 16 { r.ip[i] = ip[i]; i += 1 }
+    return r
+}
+
+// A usable relay address: a public-looking IPv4 (mapped) or a global IPv6.
+func relay_valid(r *Relay) bool {
+    if r.port == 0 || r.port > 65535 { return false }
+    if udp.is_v4(r.ip.data) { return r.ip[12] != 0 && r.ip[12] < 224 && r.ip[12] != 127 }
+    return global(r.ip.data)
+}
+
+#local func later(now uint64, delta uint64) uint64 {
+    if now > 0xffff_ffff_ffff_ffff - delta { return 0xffff_ffff_ffff_ffff }
+    return now + delta
+}
+#local func r16(p [*]uint8) uint64 { return (p[0].(uint64) << 8) | p[1].(uint64) }
+#local func r32(p [*]uint8) uint64 { return (r16(p) << 16) | r16(p+2) }
+#local func w16(p [*]uint8, n uint64) void { p[0] = ((n >> 8) & 255).(uint8); p[1] = (n & 255).(uint8) }
+#local func w32(p [*]uint8, n uint64) void { w16(p,n >> 16); w16(p+2,n) }
+#local func copy(dst [*]uint8, src [*]uint8, n uint64) void {
+    for var i uint64 = 0; i < n { dst[i] = src[i]; i += 1 }
+}
+#local func same(a [*]uint8, b [*]uint8, n uint64) bool {
+    for var i uint64 = 0; i < n { if a[i] != b[i] { return false }; i += 1 }; return true
+}
+#local func zero(a [*]uint8, n uint64) bool {
+    for var i uint64 = 0; i < n { if a[i] != 0 { return false }; i += 1 }; return true
+}
+#local func random32() uint64 {
+    var b [4]uint8
+    stp_os_entropy(b.data,4)
+    return r32(b.data)
+}
+
+func global(ip [*]uint8) bool { return ip != null && (ip[0] & 0xe0) == 0x20 }
+
+#local func sum(p [*]uint8, n uint64) uint64 {
+    var s uint64 = 0; var i uint64 = 0
+    for i + 1 < n { s += r16(p+i); i += 2 }
+    if i < n { s += p[i].(uint64) << 8 }; return s
+}
+// The UDP checksum of the IPv6 packet at p whose UDP part (header + payload) is size
+// bytes. On a received packet (checksum field filled) a valid checksum gives 0.
+func checksum(p [*]uint8, size uint64) uint64 {
+    var s = sum(p+8,32) + size + 17 + sum(p+40,size)
+    for s >> 16 != 0 { s = (s & 65535) + (s >> 16) }; return s ^ 65535
+}
+
+// A client control packet (BIND kind 0, PING kind 2): 25 bytes into out. PING sends a zero token.
+func build_control(out []uint8, token [*]uint8, kind uint8, id uint64) uint64 {
+    if out.count < 25 { return 0 }
+    out[0] = 0x22; out[1] = 4; out[2] = 0x38; out[3] = 6
+    for var i uint64 = 0; i < 16 { out[4+i] = 0; i += 1 }
+    if kind == 0 { copy(out.data+4,token,16) }
+    out[20] = kind; w32(out.data+21,id & 0xffff_ffff)
+    return 25
+}
+
+// A client DATA packet: magic, token, IPv6 header, UDP header, payload. Returns its
+// length (68 + payload), or 0 when out is too small or an argument is out of range.
+func build_data(out []uint8, token [*]uint8, src [*]uint8, dst [*]uint8, sport uint64, dport uint64, data []uint8, traffic_class uint64) uint64 {
+    var n = data.count.(uint64)
+    if n > MaxPayload || out.count.(uint64) < 68 + n || traffic_class > 255 || sport == 0 || sport > 65535 || dport == 0 || dport > 65535 { return 0 }
+    out[0] = 0x22; out[1] = 4; out[2] = 0x38; out[3] = 6
+    copy(out.data+4,token,16)
+    var p = out.data+20
+    p[0] = 0x60 | (traffic_class >> 4).(uint8); p[1] = ((traffic_class & 15) << 4).(uint8); p[2] = 0; p[3] = 0
+    w16(p+4,n+8); p[6] = 17; p[7] = 64
+    copy(p+8,src,16); copy(p+24,dst,16)
+    w16(p+40,sport); w16(p+42,dport); w16(p+44,n+8); w16(p+46,0)
+    copy(p+48,data.data,n)
+    var check = checksum(p,n+8); if check == 0 { check = 65535 }; w16(p+46,check)
+    return 68 + n
+}
+
+// Validates an inbound IPv6 packet (p, n bytes, after the relay's 4-byte magic) as
+// UDP to address with a correct checksum. Returns its destination port, or 0.
+func parse_data(p [*]uint8, n uint64, address [*]uint8) uint64 {
+    if n < 48 || n > MaxPacket || p[0] >> 4 != 6 || p[6] != 17 || p[7] == 0 || r16(p+4) != n-40 || !same(p+24,address,16) { return 0 }
+    if r16(p+40) == 0 || r16(p+42) == 0 || r16(p+44) != n-40 || r16(p+46) == 0 || checksum(p,n-40) != 0 { return 0 }
+    return r16(p+42)
+}
+
+// ---- inner ports ----
+
+#local func find_port(c *Client, port uint64) *Port {
+    for var k uint64 = 0; k < MaxPorts { if c.ports[k].open && c.ports[k].port == port { return *c.ports[k] }; k += 1 }
+    return null
+}
+
+// Binds an inner UDP port (0: an unused ephemeral one). Returns the port, or 0 when
+// it is taken or all MaxPorts are in use. Needs no relay answer yet.
+func bind_port(c *Client, port uint64) uint64 {
+    if port > 65535 { return 0 }
+    if c.queue_packets == 0 { c.queue_packets = QueuePackets }
+    if port == 0 {
+        if c.next_port < 49152 { c.next_port = 49152 + random32() % 16000 }
+        for var tries uint64 = 0; tries < 16384 && port == 0 {
+            c.next_port += 1; if c.next_port > 65535 { c.next_port = 49152 }
+            if find_port(c,c.next_port) == null { port = c.next_port }
+            tries += 1
+        }
+        if port == 0 { return 0 }
+    }
+    if find_port(c,port) != null { return 0 }
+    for var k uint64 = 0; k < MaxPorts {
+        var p = *c.ports[k]
+        if !p.open {
+            if p.queue.count.(uint64) != c.queue_packets {
+                if p.queue.count != 0 { stp_os_release(p.queue.data.([*]uint8), p.queue.count.(uint64) * sizeof(Datagram).(uint64)); p.queue = []Datagram{} }
+                var bytes = c.queue_packets * sizeof(Datagram).(uint64)
+                var base = stp_os_reserve(bytes)
+                if base == null { return 0 }
+                if !stp_os_back(base, bytes) { stp_os_release(base, bytes); return 0 }
+                p.queue = base.([*]Datagram)[0:c.queue_packets.(ssize)]
+            }
+            p.port = port; p.open = true; p.read = 0; p.count = 0; p.dropped = 0
+            return port
+        }
+        k += 1
+    }
+    return 0
+}
+
+// Closes an inner port: its queued packets are discarded, later arrivals for it dropped.
+func close_port(c *Client, port uint64) void {
+    var p = find_port(c,port)
+    if p == null { return }
+    p.open = false; p.read = 0; p.count = 0
+}
+
+func ports_open(c *Client) uint64 {
+    var n uint64 = 0
+    for var k uint64 = 0; k < MaxPorts { if c.ports[k].open { n += 1 }; k += 1 }
+    return n
+}
+
+// Queues the inbound IPv6 packet p (n bytes) on its destination port. False when it was
+// dropped: invalid or misaddressed (dropped_bad), no such port (dropped_unbound), full queue.
+func deliver(c *Client, p [*]uint8, n uint64) bool {
+    var dport = parse_data(p,n,c.address.data)
+    if dport == 0 { c.dropped_bad += 1; return false }
+    var q = find_port(c,dport)
+    if q == null { c.dropped_unbound += 1; return false }
+    if q.count >= q.queue.count.(uint64) { q.dropped += 1; return false }
+    var d = *q.queue[((q.read + q.count) % q.queue.count.(uint64)).(ssize)]
+    d.size = n - 48; d.port = r16(p+40)
+    d.traffic_class = ((p[0] & 15).(uint64) << 4) | (p[1] >> 4).(uint64)
+    copy(d.ip.data,p+8,16); copy(d.data.data,p+48,d.size)
+    q.count += 1
+    return true
+}
+
+// The oldest datagram queued for inner port `port`: its size (0 is a real empty
+// datagram), Again when none, Truncated (and dropped) when data is too small, Failed
+// when the port is not bound.
+func recv_from(c *Client, port uint64, data []uint8, ip *[16]uint8, sport *uint64, traffic_class *uint64) sint64 {
+    var q = find_port(c,port)
+    if q == null || ip == null || sport == null { return Failed }
+    if q.count == 0 { return Again }
+    var d = *q.queue[q.read.(ssize)]
+    q.read = (q.read + 1) % q.queue.count.(uint64); q.count -= 1
+    if data.count.(uint64) < d.size { return Truncated }
+    copy(data.data,d.data.data,d.size); ip.* = d.ip; sport.* = d.port
+    if traffic_class != null { traffic_class.* = d.traffic_class }
+    return d.size.(sint64)
+}
+
+// Sends one UDP datagram from bound inner port sport to [dst]:dport through the relay.
+// Again while not bound (the caller drops or retries it, as on a lossy network).
+func send_to(c *Client, sport uint64, dst [*]uint8, dport uint64, data []uint8, traffic_class uint64) sint64 {
+    if c.error != 0 || !c.socket.open { return Failed }
+    if find_port(c,sport) == null || !global(dst) { return Failed }
+    if !c.bound { return Again }
+    var bytes [20+MaxPacket]uint8
+    var n = build_data(bytes[:],c.token.data,c.address.data,dst,sport,dport,data,traffic_class)
+    if n == 0 { return Failed }
+    var r = c.relays[c.relay]
+    var result = udp.send(*c.socket,r.ip.data,r.port,bytes[:n])
+    if result < 0 { if result == Failed { c.io_errors += 1 }; return result }
+    // DATA renews the binding and the NAT mapping: the keepalive is due later.
+    if !c.pending { c.keepalive_at = later(c.now,KeepaliveNS + random32() % (10 * Second)) }
+    return data.count.(sint64)
+}
+
+// ---- the relay state machine ----
+
+func close(c *Client) bool {
+    var ok = udp.close(*c.socket)
+    for var i uint64 = 0; i < 16 { c.token[i] = 0; i += 1 }
+    c.state = Closed; c.bound = false; c.pending = false
+    for var k uint64 = 0; k < MaxPorts { c.ports[k].open = false; c.ports[k].count = 0; k += 1 }
+    return ok
+}
+
+#local func new_token(c *Client) bool {
+    for var tries = 0; tries < 4 {
+        if !stp_os_entropy(c.token.data,16) { return false }
+        if !zero(c.token.data,16) { return true }
+        tries += 1
+    }
+    return false
+}
+
+#local func send_control(c *Client, relay uint64, kind uint8, id uint64) void {
+    var bytes [25]uint8
+    build_control(bytes[:],c.token.data,kind,id)
+    var r = c.relays[relay]
+    var result = udp.send(*c.socket,r.ip.data,r.port,bytes[:])
+    if result == Failed { c.io_errors += 1 }
+}
+
+#local func send_bind(c *Client, now uint64) void {
+    send_control(c,c.relay,0,c.id)
+    c.retry_at = later(now,c.backoff)
+    c.backoff *= 2; if c.backoff > RetryCapNS { c.backoff = RetryCapNS }
+}
+
+#local func start_ping(c *Client, now uint64) void {
+    c.state = Pinging
+    c.ping_sent = now; c.ping_rounds += 1
+    for var i uint64 = 0; i < c.nrelays { send_control(c,i,2,c.ping_id + i); i += 1 }
+    c.retry_at = later(now,PingWaitNS)
+}
+
+// A new BIND series on relay i. reset: start the 1, 2, 4... backoff again.
+#local func start_bind(c *Client, i uint64, now uint64, reset bool) void {
+    if c.state == Bound || c.relay != i { c.bound = false }
+    c.relay = i; c.state = Binding; c.pending = true
+    c.id = (c.id + 1) & 0xffff_ffff; if c.id == 0 { c.id = 1 }
+    c.bind_started = now
+    if reset || c.backoff == 0 { c.backoff = Second }
+    send_bind(c,now)
+}
+
+// Leaves the relay in use for the next one (why: Timeout, Full, Loop, Address).
+#local func failover(c *Client, why sint64, now uint64) void {
+    c.reason = why; c.reason_relay = c.relay
+    c.relays[c.relay].refused = why
+    start_bind(c,(c.relay + 1) % c.nrelays,now,false)
+}
+
+// Opens the outer IPv4 socket and starts choosing a relay. token: 16 bytes, or empty
+// for a fresh random one. False with c.error set on a bad argument or socket failure.
+func open(c *Client, relays []Relay, token []uint8, now uint64) bool {
+    if c.socket.open { return false }
+    var queue = c.queue_packets
+    // Keep the port queues' memory across a reopen (reserved once per port slot).
+    var queues [MaxPorts][]Datagram
+    for var k uint64 = 0; k < MaxPorts { queues[k] = c.ports[k].queue; k += 1 }
+    c.* = Client{}
+    for var k uint64 = 0; k < MaxPorts { c.ports[k].queue = queues[k]; k += 1 }
+    c.queue_packets = queue; if c.queue_packets == 0 { c.queue_packets = QueuePackets }
+    if relays.count == 0 || relays.count > MaxRelays || (token.count != 0 && token.count != 16) { c.error = Argument; return false }
+    for var i uint64 = 0; i < relays.count.(uint64) {
+        var r = relays[i.(ssize)]
+        if !relay_valid(*r) { c.error = Argument; return false }
+        c.relays[i] = Relay{ip: r.ip, port: r.port, rtt: 0, refused: 0}
+        i += 1
+    }
+    c.nrelays = relays.count.(uint64)
+    if token.count == 16 {
+        copy(c.token.data,token.data,16)
+        if zero(c.token.data,16) { c.error = Argument; return false }
+    } else if !new_token(c) { c.error = IO; return false }
+    c.id = random32()
+    c.ping_id = random32() & 0x7fff_0000
+    if !udp.bind(*c.socket,null,0) { c.error = IO; return false }
+    c.now = now
+    if c.nrelays == 1 { start_bind(c,0,now,true) } else { start_ping(c,now) }
+    return true
+}
+
+#local func on_bound(c *Client, address [*]uint8, now uint64) void {
+    if !global(address) { failover(c,Address,now); return }
+    if c.bound && !same(c.address.data,address,16) {
+        // A relay that changed its key or pool: our address moved.
+        for var k uint64 = 0; k < MaxPorts { c.ports[k].count = 0; k += 1 }
+    }
+    copy(c.address.data,address,16)
+    c.bound = true; c.state = Bound; c.pending = false; c.binds += 1
+    c.relays[c.relay].refused = 0
+    c.keepalive_at = later(now,KeepaliveNS + random32() % (10 * Second))
+}
+
+#local func on_refused(c *Client, why uint8, now uint64) void {
+    if why == 1 {
+        // RESERVED: this token's address is unusable on this relay; take a new token.
+        c.reason = Reserved; c.reason_relay = c.relay
+        if !new_token(c) { c.error = IO; close(c); return }
+        start_bind(c,c.relay,now,true)
+        return
+    }
+    var reason = Full
+    if why == 3 { reason = Loop }
+    failover(c,reason,now)
+    // All relays refused: wait out the backoff before asking again.
+    var all = true
+    for var i uint64 = 0; i < c.nrelays { if c.relays[i].refused == 0 { all = false }; i += 1 }
+    if all { c.retry_at = later(now,c.backoff) }
+}
+
+#local func ingest(c *Client, bytes []uint8, ip [*]uint8, port uint64, now uint64) void {
+    var n = bytes.count.(uint64); var p = bytes.data
+    if n < 5 || p[0] != 0x22 || p[1] != 6 || p[2] != 0x38 || p[3] != 4 { c.dropped_bad += 1; return }
+    if p[4] == 2 {
+        if n != 9 { c.dropped_bad += 1; return }
+        var id = r32(p+5)
+        for var i uint64 = 0; i < c.nrelays {
+            var r = *c.relays[i]
+            if r.port == port && same(r.ip.data,ip,16) && id == c.ping_id + i {
+                r.rtt = now - c.ping_sent; if r.rtt == 0 { r.rtt = 1 }
+                // The first PONG is the lowest round trip: bind there.
+                if c.state == Pinging { start_bind(c,i,now,true) }
+            }
+            i += 1
+        }
+        return
+    }
+    var r = c.relays[c.relay]
+    if r.port != port || !same(r.ip.data,ip,16) { c.dropped_bad += 1; return }
+    if p[4] == 0 {
+        if n != 25 || !c.pending || r32(p+5) != c.id { return }
+        on_bound(c,p+9,now)
+        return
+    }
+    if p[4] == 1 {
+        if n != 10 || !c.pending || r32(p+5) != c.id { return }
+        on_refused(c,p[9],now)
+        return
+    }
+    if p[4] >> 4 == 6 && c.bound { deliver(c,p+4,n-4); return }
+    c.dropped_bad += 1
+}
+
+// Feeds one relay packet as if it had arrived from ip:port (tests; service calls ingest).
+func receive_packet(c *Client, bytes []uint8, ip [*]uint8, port uint64, now uint64) void { ingest(c,bytes,ip,port,now) }
+
+// Receives at most min(budget,1024) packets, demultiplexing DATA into the port queues,
+// and sends at most one due control packet (PING round, BIND retry, keepalive).
+func service(c *Client, now uint64, budget uint64) void {
+    if !c.socket.open || c.error != 0 { return }
+    if now < c.now { now = c.now }
+    c.now = now
+    if budget > 1024 { budget = 1024 }
+    var bytes [udp.MaxPacket+1]uint8
+    var ip [16]uint8; var port uint64
+    for var i uint64 = 0; i < budget {
+        var n = udp.recv(*c.socket,bytes[:],*ip,*port)
+        if n == Again { break }
+        if n == Failed {
+            // An ICMP error on the outer path (Linux reports it on the next recv): keep going.
+            c.io_errors += 1
+            i += 1; continue
+        }
+        if n >= 0 { ingest(c,bytes[:n],ip.data,port,now) }
+        if c.error != 0 { return }
+        i += 1
+    }
+    if c.state == Pinging {
+        if now >= c.retry_at {
+            if c.ping_rounds < 2 { start_ping(c,now) }
+            else { c.reason = Timeout; c.reason_relay = 0; start_bind(c,0,now,true) }
+        }
+        return
+    }
+    if c.state == Binding {
+        if now >= c.retry_at {
+            if c.nrelays > 1 && now - c.bind_started >= FailoverNS { failover(c,Timeout,now) }
+            else {
+                if now - c.bind_started >= FailoverNS { c.reason = Timeout; c.reason_relay = c.relay }
+                send_bind(c,now)
+            }
+        }
+        return
+    }
+    if c.state == Bound {
+        if c.pending {
+            if now >= c.retry_at {
+                if c.nrelays > 1 && now - c.bind_started >= KeepaliveFailoverNS { failover(c,Timeout,now) }
+                else { send_bind(c,now) }
+            }
+        } else if now >= c.keepalive_at && ports_open(c) > 0 {
+            c.pending = true
+            c.id = (c.id + 1) & 0xffff_ffff; if c.id == 0 { c.id = 1 }
+            c.bind_started = now; c.backoff = Second
+            send_bind(c,now)
+        }
+    }
+}
+
+// When service next has work of its own (0 when closed): a PING round or BIND retry,
+// else the keepalive.
+func next_deadline(c *Client) uint64 {
+    if !c.socket.open || c.error != 0 { return 0 }
+    if c.state != Bound || c.pending { return c.retry_at }
+    return c.keepalive_at
+}
+
+func reason_text(e sint64) string {
+    if e == 0 { return "no error" }
+    if e == Argument { return "bad argument" }
+    if e == IO { return "UDP to the relay failed (no route?)" }
+    if e == Timeout { return "no answer (timed out)" }
+    if e == Reserved { return "token refused as RESERVED" }
+    if e == Full { return "refused: relay FULL" }
+    if e == Loop { return "refused: LOOP" }
+    if e == Address { return "BOUND to a non-global address" }
+    return "unknown error"
+}

@@ -14,7 +14,7 @@ CC=${CC:-clang}
 WARN="-std=c11 -Wall -Wextra -Werror"
 INC="-I$root/core/include"
 CRYPTO="$(ls "$root"/core/crypto/*.c)"
-SRC="$(ls "$root"/core/stp/*.c) $root/core/net/i4t6.c $root/core/net/netwatch.c $CRYPTO $(ls "$root"/core/base/*.c) $root/core/platform/posix.c"
+SRC="$(ls "$root"/core/stp/*.c) $root/core/net/j4t6.c $root/core/net/netwatch.c $CRYPTO $(ls "$root"/core/base/*.c) $root/core/platform/posix.c"
 LIBS="-lm -pthread"
 if [ -z "${SKIP_KAT:-}" ]; then
 echo "== pq3 crypto: asan+ubsan"

@@ -7,7 +7,7 @@
  * lost (the loss sets no bound and counts no failure), a 1204 success
  * (first or resend) permits 1452 promptly, then the
  * rungs 1472, 2048, 4096, 8192, 9216, all restricted by the local ceiling
- * (cfg.tu_ceiling, and 1232 = CX_I4T6_MAX_PAYLOAD over the bridge). A lost
+ * (cfg.tu_ceiling, and 1232 = CX_J4T6_MAX_PAYLOAD over the relay). A lost
  * candidate is a failed upper bound for 30 s; while upper-current > 8 the
  * midpoint is tried no sooner than 500 ms after the previous upward send.
  * A settled boundary is rechecked after min(30 s, max(5 s, B) *
@@ -33,7 +33,7 @@
 
 #define TU_FIRST     1204
 #define TU_PROMPT    1452
-#define BRIDGE_MAX   1232               /* CX_I4T6_MAX_PAYLOAD */
+#define RELAY_MAX    CX_J4T6_MAX_PAYLOAD /* 1232 */
 
 static const uint16_t rungs[] = { 1452, 1472, 2048, 4096, 8192, 9216 };
 
@@ -59,7 +59,7 @@ uint16_t tx_pmtu_ceiling(const stp_assoc *a)
 {
     uint32_t c = a->s->cfg.tu_ceiling ? a->s->cfg.tu_ceiling : STP_UDP_MAX;
     if (c > STP_UDP_MAX) c = STP_UDP_MAX;
-    if (a->via_br && c > BRIDGE_MAX) c = BRIDGE_MAX;
+    if (a->via_relay && c > RELAY_MAX) c = RELAY_MAX;
     if (c < CX_STP_TU_MIN_SEND) c = CX_STP_TU_MIN_SEND;
     return (uint16_t)c;
 }

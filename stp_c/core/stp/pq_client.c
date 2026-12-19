@@ -6,9 +6,11 @@
  * and the responder's 32-byte id in ep.key. Each association attempt:
  *
  *   1. KeyFetch, when the responder's blob is not in the key cache: one
- *      request datagram, eight response fragments reassembled; the blob must
+ *      request datagram, resent byte for byte every 200 ms until the first
+ *      response fragment arrives; eight response fragments reassembled; the blob must
  *      hash to the id and pass the ML-KEM modulus check before it is cached.
- *      Incomplete 1 s after the response's scheduled copy-3 end:
+ *      Incomplete 1 s after the response's scheduled copy-3 end (measured
+ *      from the first request):
  *      CONNECT_FAILED(KEY_FETCH_FAILED).
  *   2. The ClientHello: message 1 in 30 fragments, three paced copies,
  *      the whole flight restarted 1 s after copy 3's scheduled end, until a
@@ -44,7 +46,8 @@ struct stp_pq_cli {
     uint8_t hs_id[STP_PQ_HSID];
     uint32_t have;                      /* fragments of the KF response / ServerHello */
     stp_pq_pacer pacer;                 /* the ClientHello flight */
-    cx_ns fetch_fail;                   /* KeyFetch deadline */
+    cx_ns fetch_fail;                   /* KeyFetch deadline (from the first request) */
+    cx_ns kf_last;                      /* when the KeyFetchRequest last went out */
     cx_pq_initiator ini;
     cx_pq_peer peer;                    /* responder blob (KeyFetch reassembly first) */
     uint8_t msg1[CX_PQ_MSG1_BYTES];
@@ -174,7 +177,8 @@ cx_err stp_pq_hs_begin(stp_assoc *a, cx_ns now)
     q->phase = PH_FETCH;
     q->have = 0;
     q->fetch_fail = now + fetch_window();
-    a->hs_refused = stp_xmit(a, d, sizeof d) != CX_OK;  /* sent once (§4.2) */
+    q->kf_last = now;
+    a->hs_refused = stp_xmit(a, d, sizeof d) != CX_OK;
     CX_INFO("stp", "link %u: pqIK3 KeyFetch", l->id);
     return CX_OK;
 }
@@ -189,6 +193,16 @@ void stp_pq_hs_send(stp_assoc *a, cx_ns now)
             CX_WARN("stp", "link %u: pqIK3 KeyFetch failed", l->id);
             if (l->cand == a) stp_roam_redial_refused(l);
             else stp_retire(a, CX_STP_EV_CONNECT_FAILED, CX_STP_R_KEY_FETCH_FAILED);
+            return;
+        }
+        /* Resend the identical request while no response fragment has
+         * arrived (lost, or dropped by the responder's KeyFetch rate limit). */
+        if (q->have == 0 && now >= q->kf_last + STP_PQ_KF_RESEND) {
+            uint8_t d[STP_PQ_DGRAM];
+            stp_pq_kf_req(d, l->ep.key);
+            q->kf_last = now;
+            a->hs_refused = stp_xmit(a, d, sizeof d) != CX_OK;
+            if (a->hs_refused && l->cand == a) stp_roam_redial_refused(l);
         }
         return;
     }
@@ -213,7 +227,10 @@ cx_ns stp_pq_hs_deadline(const stp_assoc *a)
 {
     const struct stp_pq_cli *q = a->pqc;
     if (!q) return STP_NEVER;
-    if (q->phase == PH_FETCH) return q->fetch_fail;
+    if (q->phase == PH_FETCH) {
+        cx_ns resend = q->kf_last + STP_PQ_KF_RESEND;
+        return q->have == 0 && resend < q->fetch_fail ? resend : q->fetch_fail;
+    }
     if (stp_pq_pacer_running(&q->pacer)) return stp_pq_pacer_due(&q->pacer);
     if (stp_pq_pacer_finished(&q->pacer)) return stp_pq_pacer_end(&q->pacer) + STP_PQ_CH_RETRY;
     return STP_NEVER;
@@ -367,9 +384,9 @@ void stp_pq_mig_service(stp_assoc *a, cx_ns now)
     if (now < a->pqm_due) return;
     a->pqm_due = now + mig_interval(a->s);
     /* not while a redial attempt is in flight (3.17.4), the path is down or
-     * the association runs over an I4T6 bridge (not supported here):
+     * the association runs over a J4T6 relay (not supported here):
      * the next interval tries again */
-    if (a->link->cand || a->outage || a->via_br || !a->link->pqid) return;
+    if (a->link->cand || a->outage || a->via_relay || !a->link->pqid) return;
     uint8_t offer[CX_PQ_OFFER_BYTES];
     stp_offer_build(offer, CX_PQ_OFFER_IDS, &a->magic2, 1);
     if (cx_random(q->hs_id, sizeof q->hs_id) != CX_OK ||

@@ -66,6 +66,12 @@ typedef struct cx_stp_listen_config {
      * each association. Change at run time with cx_stp_server_rate_limits. */
     uint64_t out_total_pps;
     uint64_t out_per_connection_pps;
+    /* Listen through the J4T6 relay (cx_j4t6.h; cx_stp_config.j4t6) instead
+     * of a native UDP socket: `port` is the inner UDP port on the relay
+     * address (0 = a free one, cx_stp_listen_port), `bind` is ignored, and
+     * cx_stp_relay_address gives the address once BOUND. For a stable
+     * address pass a j4t6 config with pin and a persistent token. */
+    bool relay;
 } cx_stp_listen_config;
 
 /* Open the responder's UDP socket (a setup step). It takes no identity:
@@ -77,6 +83,10 @@ cx_err   cx_stp_listen(cx_stp *s, const cx_stp_listen_config *cfg);
 void     cx_stp_server_rate_limits(cx_stp *s, uint64_t out_total_pps, uint64_t out_per_connection_pps);
 /* The bound port (the OS's choice when cfg->port was 0); 0 = no socket. */
 uint16_t cx_stp_listen_port(const cx_stp *s);
+/* A relay listener's J4T6 address (cx_stp_listen_config.relay): true once
+ * the relay has BOUND it. Also true for a client whose associations use the
+ * relay. [net] */
+bool cx_stp_relay_address(const cx_stp *s, cx_ip *address);
 
 typedef struct cx_stp_peer {
     cx_ip ip;

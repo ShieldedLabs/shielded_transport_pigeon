@@ -73,7 +73,7 @@ void   cx_udp_close(cx_udp *u);
 
 /* Probe: the local source address the OS would use to reach peer (UDP
  * connect without sending). CX_E_IO when there is no route (e.g. IPv6 not
- * available — the I4T6 bridge trigger, see cx_i4t6.h). [net] */
+ * available — the J4T6 relay trigger, see cx_j4t6.h). [net] */
 cx_err cx_route_source(const cx_ip *peer, uint16_t port, cx_ip *src);
 /* As cx_route_source, but tells "no route" apart: CX_E_NOTFOUND when the
  * probe connect failed with ENETUNREACH/EHOSTUNREACH/EADDRNOTAVAIL (the
@@ -183,8 +183,8 @@ typedef struct cx_platform_text {
     void *self;
 } cx_platform_text;
 
-/* --- Secret storage: wraps/unwraps small secrets (Ed25519 seeds, the I4T6
- * bearer token) with a non-exportable key. Android: AES-256-GCM key in
+/* --- Secret storage: wraps/unwraps small secrets (Ed25519 seeds, a J4T6
+ * relay token) with a non-exportable key. Android: AES-256-GCM key in
  * AndroidKeyStore (alias "cursus-identity-wrap-v1", PURPOSE_ENCRYPT|DECRYPT,
  * no user auth by default, StrongBox if available). The wrapped blob is what C
  * stores in files; C never sees the wrapping key. Host test: identity

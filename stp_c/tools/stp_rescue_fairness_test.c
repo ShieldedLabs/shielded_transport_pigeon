@@ -13,7 +13,7 @@
  */
 // (one shell line:)
 // cd stp_c && S="$(ls core/stp/*.c | grep -v /send.c)
-//   core/net/i4t6.c core/net/netwatch.c $(ls core/crypto/*.c core/base/*.c)
+//   core/net/j4t6.c core/net/netwatch.c $(ls core/crypto/*.c core/base/*.c)
 //   core/platform/posix.c" && gcc -std=c11 -Wall -Wextra
 //   -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 //   -Icore/include -Icore/stp tools/stp_rescue_fairness_test.c $S -lm -pthread

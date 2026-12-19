@@ -1,0 +1,107 @@
+// J4T6 path selection unit test (stp/j4t6/path.8, package.8 config helpers): which
+// peers are eligible, the OFF/AUTO/ALWAYS policy, relay-list and pin configuration,
+// and routing by an association's local address. No network traffic (AUTO's route
+// lookup is a UDP connect, which sends nothing).
+// Run: build.sh j4t6_path_test && stp_eight/build/j4t6_path_test
+#import stp "../stp"
+#import jp "../stp/j4t6/path"
+#import j "../stp/j4t6/j4t6"
+#import udp "../stp/platform/socket"
+#import fmt "format"
+#import os "os"
+
+#local var failures = 0
+#local var path jp.Stp_J4t6_Path
+
+#local func expect(ok bool, what string) void {
+    if ok { fmt.Println("PASS {}", what) } else { fmt.Println("FAIL {}", what); failures += 1 }
+}
+
+#local func ip(a uint8, b uint8, last uint8) [16]uint8 {
+    var r [16]uint8
+    r[0] = a; r[1] = b; r[15] = last
+    return r
+}
+
+func main(args []string) void {
+    var loopback = ip(0, 0, 1)
+    var ula = ip(0xfd, 0x00, 1)
+    var link = ip(0xfe, 0x80, 1)
+    var doc = ip(0x20, 0x01, 1)          // 2001::1, global unicast
+    var top = ip(0x3f, 0xff, 1)          // 3fff::1, still 2000::/3
+    var multicast = ip(0xff, 0x02, 1)
+    var high = ip(0x40, 0x00, 1)         // 4000::1, outside 2000::/3
+    var mapped [16]uint8
+    mapped[10] = 255; mapped[11] = 255; mapped[12] = 5; mapped[13] = 222; mapped[14] = 88; mapped[15] = 36
+
+    expect(!jp.stp_j4t6_eligible(loopback.data), "loopback not eligible")
+    expect(!jp.stp_j4t6_eligible(ula.data), "ULA not eligible")
+    expect(!jp.stp_j4t6_eligible(link.data), "link-local not eligible")
+    expect(!jp.stp_j4t6_eligible(multicast.data), "multicast not eligible")
+    expect(!jp.stp_j4t6_eligible(mapped.data), "IPv4 (mapped) not eligible")
+    expect(!jp.stp_j4t6_eligible(high.data), "4000::/3 not eligible")
+    expect(jp.stp_j4t6_eligible(doc.data) && jp.stp_j4t6_eligible(top.data), "2000::/3 eligible")
+
+    expect(!jp.stp_j4t6_policy(jp.STP_J4T6_OFF, doc.data, 443), "OFF never relays")
+    expect(jp.stp_j4t6_policy(jp.STP_J4T6_ALWAYS, doc.data, 443), "ALWAYS relays a global peer")
+    expect(!jp.stp_j4t6_policy(jp.STP_J4T6_ALWAYS, loopback.data, 443), "ALWAYS never relays loopback")
+    expect(!jp.stp_j4t6_policy(jp.STP_J4T6_ALWAYS, ula.data, 443), "ALWAYS never relays ULA")
+    expect(!jp.stp_j4t6_policy(jp.STP_J4T6_ALWAYS, mapped.data, 443), "ALWAYS never relays IPv4")
+    expect(!jp.stp_j4t6_policy(jp.STP_J4T6_AUTO, link.data, 443), "AUTO never relays link-local")
+    // AUTO for a global peer follows this host's route: relay unless it has a global source.
+    var source [16]uint8
+    var routed = udp.route_source(doc.data, 443, *source) && jp.stp_j4t6_eligible(source.data)
+    fmt.Println("host has a global IPv6 route: {}", routed)
+    expect(jp.stp_j4t6_policy(jp.STP_J4T6_AUTO, doc.data, 443) == !routed, "AUTO relays exactly when there is no global route")
+
+    // Configuration: default relays, pin, own relays, bad values.
+    expect(jp.stp_j4t6_path_init(*path, jp.STP_J4T6_AUTO, []j.Relay{}, false, null, 5000) && path.nrelays == 2, "default: the two published relays")
+    expect(path.relays[0].port == 27311 && path.relays[0].ip[12] == 5 && path.relays[0].ip[13] == 222 && path.relays[1].port == 24619, "published: hel2 then hil2")
+    expect(jp.stp_j4t6_path_init(*path, jp.STP_J4T6_AUTO, []j.Relay{}, true, null, 5000) && path.nrelays == 1 && path.relays[0].port == 27311, "pin without a list: hel2 only")
+    var own [3]j.Relay
+    own[0] = j.relay4(198, 51, 100, 7, 4000); own[1] = j.relay6(doc.data, 4001); own[2] = j.relay4(203, 0, 113, 9, 4002)
+    expect(jp.stp_j4t6_path_init(*path, jp.STP_J4T6_ALWAYS, own[:], false, null, 5000) && path.nrelays == 3, "own relay list (IPv4 and IPv6)")
+    expect(jp.stp_j4t6_path_init(*path, jp.STP_J4T6_ALWAYS, own[1:3], true, null, 5000) && path.nrelays == 1 && path.relays[0].port == 4001, "pin: relays[0] only")
+    own[2] = j.relay4(127, 0, 0, 1, 4002)
+    expect(!jp.stp_j4t6_path_init(*path, jp.STP_J4T6_ALWAYS, own[:], false, null, 5000), "loopback relay refused")
+    own[2] = j.relay6(ula.data, 4002)
+    expect(!jp.stp_j4t6_path_init(*path, jp.STP_J4T6_ALWAYS, own[:], false, null, 5000), "ULA relay refused")
+    own[2] = j.relay4(203, 0, 113, 9, 0)
+    expect(!jp.stp_j4t6_path_init(*path, jp.STP_J4T6_ALWAYS, own[:], false, null, 5000), "port 0 relay refused")
+    expect(!jp.stp_j4t6_path_init(*path, 3, []j.Relay{}, false, null, 5000), "unknown mode refused")
+    var token [16]uint8
+    for i := 0; i < 16 { token[i] = (i + 1).(uint8); i += 1 }
+    expect(jp.stp_j4t6_path_init(*path, jp.STP_J4T6_AUTO, []j.Relay{}, false, token.data, 5000) && path.token[15] == 16, "token kept")
+
+    // Routing by local address: a relay address (current or earlier) goes through
+    // the relay in any mode; another pinned address never does; unpinned follows policy.
+    assert(jp.stp_j4t6_path_init(*path, jp.STP_J4T6_AUTO, []j.Relay{}, false, null, 5000))
+    var relay_a = ip(0x2a, 0x01, 0xa1)
+    var relay_b = ip(0x2a, 0x01, 0xb2)
+    var native = ip(0x20, 0x01, 0x77)
+    path.history[0] = relay_a; path.history[1] = relay_b; path.history_count = 2
+    expect(jp.stp_j4t6_path_relayed(*path, relay_a.data, doc.data, 443, 1), "pinned to the relay address: relayed")
+    expect(jp.stp_j4t6_path_relayed(*path, relay_b.data, doc.data, 443, 1), "pinned to an earlier relay address: relayed")
+    expect(!jp.stp_j4t6_path_relayed(*path, native.data, doc.data, 443, 1), "pinned to a native address: not relayed")
+    var zero [16]uint8
+    expect(!jp.stp_j4t6_path_relayed(*path, zero.data, loopback.data, 443, 1), "unpinned loopback peer: not relayed")
+    expect(jp.stp_j4t6_path_relayed(*path, zero.data, doc.data, 443, 1) == !routed, "unpinned global peer: AUTO policy")
+    path.mode = jp.STP_J4T6_ALWAYS
+    expect(jp.stp_j4t6_path_relayed(*path, zero.data, doc.data, 443, 1) == !routed, "decision cached for 30 s")
+    expect(jp.stp_j4t6_path_relayed(*path, zero.data, doc.data, 443, 40000000000), "cache expired: ALWAYS decides")
+    path.mode = jp.STP_J4T6_OFF
+    expect(!jp.stp_j4t6_path_relayed(*path, relay_a.data, doc.data, 443, 1), "OFF: nothing relayed")
+    expect(!jp.stp_j4t6_path_open(*path, 1), "OFF: the relay never opens")
+    expect(jp.stp_j4t6_path_socket(*path) == -1 && jp.stp_j4t6_path_deadline(*path) == 0, "closed path: no socket, no deadline")
+
+    // Context configuration helpers.
+    var c stp.Stp_Context_Config
+    stp.stp_context_config_default(*c, 1 << 20)
+    expect(c.j4t6_mode == stp.STP_J4T6_AUTO && c.j4t6_nrelays == 0 && !c.j4t6_pin, "config default: AUTO, published relays")
+    expect(stp.stp_j4t6_config_pin_published(*c, 1) && c.j4t6_pin && c.j4t6_nrelays == 1 && c.j4t6_relays[0].port == 24619, "pin published hil2")
+    expect(!stp.stp_j4t6_config_pin_published(*c, 2), "no third published relay")
+    expect(stp.STP_J4T6_TU == 1232, "relay TU 1232")
+
+    if failures != 0 { fmt.Println("FAIL {} checks", failures); os.Exit(1) }
+    fmt.Println("all ok")
+}

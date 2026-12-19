@@ -84,7 +84,8 @@ typedef struct srv_hello {
 } srv_hello;
 
 struct stp_srv {
-    int fd, family;
+    int fd, family;                             /* fd -1 when listening through the relay */
+    cx_j4t6 *relay;                             /* J4T6 listener: s->relay, inner port `port` */
     bool ecn;                                   /* ECT(0) set on the socket */
     uint16_t port;
     uint32_t max_peers, budget;
@@ -426,6 +427,7 @@ static cx_err send_errno(int err)
 
 static cx_err sendto_addr(struct stp_srv *v, const cx_ip *ip, uint16_t port, const uint8_t *p, size_t n)
 {
+    if (v->relay) return cx_j4t6_send_to(v->relay, v->port, ip, port, p, n, 0);
     struct sockaddr_storage ss;
     socklen_t sl = to_sa(v, ip, port, &ss);
     for (;;) {
@@ -450,7 +452,7 @@ cx_err stp_srv_xmit(stp_assoc *a, const uint8_t *p, size_t n)
 {
     struct stp_srv *v = a->link->srv;
 #if !defined(_WIN32)
-    if (a->tx_tc && v->ecn) {                   /* a CE-marked ACK */
+    if (a->tx_tc && v->ecn && v->fd >= 0) {     /* a CE-marked ACK */
         srv_tclass(v->fd, v->family, a->tx_tc);
         cx_err e = sendto_peer(v, a->link, p, n);
         srv_tclass(v->fd, v->family, 0x02);
@@ -485,7 +487,14 @@ cx_err cx_stp_listen(cx_stp *s, const cx_stp_listen_config *cfg)
     v->bl = calloc(v->bl_cap, sizeof *v->bl);
     v->rx = malloc(SRV_RX_BATCH * sizeof *v->rx);
     if (!v->bl || !v->rx) { free(v->bl); free(v->rx); free(v); return CX_E_NOMEM; }
-    cx_err e = open_socket(v, cfg->bind, cfg->port);
+    cx_err e;
+    if (cfg->relay) {                           /* J4T6: inner port on the relay address */
+        e = stp_relay_open(s, stp_now());
+        if (e == CX_OK) e = cx_j4t6_bind(s->relay, cfg->port, &v->port);
+        if (e == CX_OK) v->relay = s->relay;
+    } else {
+        e = open_socket(v, cfg->bind, cfg->port);
+    }
     if (e != CX_OK) {
         free(v->bl);
         free(v->rx);
@@ -495,8 +504,13 @@ cx_err cx_stp_listen(cx_stp *s, const cx_stp_listen_config *cfg)
     s->srv = v;
     s->rmax[1] = rmax;
     s->rmax_def[1] = rdef;
-    CX_INFO("stp", "listening on port %u", v->port);
+    CX_INFO("stp", "listening on %s port %u", v->relay ? "j4t6 relay" : "UDP", v->port);
     return CX_OK;
+}
+
+uint16_t stp_srv_relay_port(const cx_stp *s)
+{
+    return s->srv && s->srv->relay ? s->srv->port : 0;
 }
 
 uint16_t cx_stp_listen_port(const cx_stp *s)
@@ -1410,6 +1424,20 @@ static void drain(cx_stp *s, cx_ns now)
     struct stp_srv *v = s->srv;
     uint32_t got = 0;
     v->more = false;
+    if (v->relay) {                             /* this port's relay queue (relay.c fills it) */
+        for (; got < SRV_RX_PASS; got++) {
+            cx_ip ip;
+            uint16_t port;
+            size_t n = 0;
+            cx_err e = cx_j4t6_recv_from(v->relay, v->port, v->rx[0], sizeof v->rx[0], &n, &ip,
+                                         &port, NULL);
+            if (e == CX_E_TOO_LARGE) continue;
+            if (e != CX_OK) return;
+            datagram(s, &ip, port, v->rx[0], n, 0, now);   /* tunnelled: no IP ECN */
+        }
+        v->more = true;
+        return;
+    }
     while (got < SRV_RX_PASS) {
 #if defined(__linux__)
         struct mmsghdr mh[SRV_RX_BATCH];
@@ -1722,7 +1750,7 @@ cx_ns stp_srv_deadline(const cx_stp *s)
 
 size_t stp_srv_pollfds(cx_stp *s, struct pollfd *fds, size_t cap)
 {
-    if (!cap) return 0;
+    if (!cap || s->srv->fd < 0) return 0;       /* a relay listener polls the relay's fd */
     fds[0].fd = s->srv->fd;
     fds[0].events = s->rx_hold_until ? 0 : POLLIN;   /* receive hold (rxmod.c): not watched */
     fds[0].revents = 0;
@@ -1785,6 +1813,7 @@ void stp_srv_destroy(cx_stp *s)
         }
     }
     if (v->fd >= 0) srv_close(v->fd);
+    if (v->relay && s->relay == v->relay) cx_j4t6_unbind(v->relay, v->port);
     free(v->heap);
     free(v->work);
     free(v->pool);

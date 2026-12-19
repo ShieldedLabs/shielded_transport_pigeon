@@ -10,7 +10,7 @@ using #import _ "pq_cache"
 using #import _ "crypto/wipe"
 using #import _ "platform/atomic"
 
-const STP_PQ_HS_SLOTS = 16
+const STP_PQ_HS_SLOTS = 128          // concurrent pqIK3 initiator handshakes; Brevis STP_PQ_HANDSHAKES_DEFAULT (6875635cd)
 const STP_PQ_SH_BODY = 11284          // 26 * 434
 const STP_PQ_KF_BODY = 3536           // 8 * 442
 
@@ -26,6 +26,7 @@ type Stp_Pq_Hs struct {
     offer [513]uint8
     datagram [448]uint8               // KeyFetchRequest
     kf_sent bool
+    kf_last uint64                    // when the KeyFetchRequest last went out
     kf_deadline uint64
     kf_asm Stp_Pq_Assembly
     blob [3536]uint8
@@ -37,7 +38,7 @@ type Stp_Pq_Hs struct {
     current [*]uint8
 }
 
-#local var stp_pq_hs_pool [16]Stp_Pq_Hs
+#local var stp_pq_hs_pool [STP_PQ_HS_SLOTS]Stp_Pq_Hs
 
 func stp_pq_hs_claim() *Stp_Pq_Hs {
     for var i uint64 = 0; i < STP_PQ_HS_SLOTS {
@@ -109,6 +110,7 @@ func stp_pq_hs_start_blob(s *Stp_Pq_Hs, local *Stp_Pq3_Identity, remote_id [*]ui
 func stp_pq_hs_due_ns(s *Stp_Pq_Hs) uint64 {
     if s.phase == 1 {
         if s.cached || !s.kf_sent { return 0 }
+        if s.kf_asm.mask == 0 { return s.kf_last + STP_PQ_KF_RESEND_NS }
         return 0xffff_ffff_ffff_ffff
     }
     if s.phase == 2 {
@@ -138,6 +140,12 @@ func stp_pq_hs_poll(s *Stp_Pq_Hs, now uint64) uint64 {
             return 1
         }
         if now > s.kf_deadline { return 2 }
+        // Resend while no reply fragment has arrived (lost request, or the
+        // responder's per-IP KeyFetch rate limit dropped it): lingua_brevis 464dcaed1.
+        if s.kf_asm.mask == 0 && now >= s.kf_last + STP_PQ_KF_RESEND_NS {
+            s.current = s.datagram.data
+            return 1
+        }
         return 0
     }
     if s.phase != 2 { return 0 }
@@ -152,8 +160,10 @@ func stp_pq_hs_poll(s *Stp_Pq_Hs, now uint64) uint64 {
 }
 
 func stp_pq_hs_sent(s *Stp_Pq_Hs, now uint64) void {
+    if s.phase == 1 && s.kf_sent { s.kf_last = now }
     if s.phase == 1 && !s.kf_sent {
         s.kf_sent = true
+        s.kf_last = now
         // fail 1 s after the responder's three-copy KeyFetch flight would end
         var p Stp_Pq_Pacer
         stp_pq_pacer_start(*p, STP_PQ_KF_FRAGMENTS, now)

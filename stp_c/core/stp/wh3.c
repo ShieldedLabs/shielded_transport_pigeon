@@ -22,7 +22,6 @@
 #define EMIT_SRC_AHEAD 2u
 
 static inline size_t min_sz(size_t a, size_t b) { return a < b ? a : b; }
-static inline size_t max_sz(size_t a, size_t b) { return a > b ? a : b; }
 
 static void *xcalloc(size_t n, size_t sz)
 {

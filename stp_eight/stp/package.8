@@ -49,6 +49,9 @@
    text   "address_text"
    pq3    "pq3"
    rxm    "pump/rx_moderation"
+   j4t6   "j4t6/j4t6"
+   jpath  "j4t6/path"
+   jtoken "j4t6/settings"
 )
 
 const STP_MAGIC1_NOISE = wire.STP_MAGIC1_NOISE
@@ -111,6 +114,17 @@ type Stp_Context_Config struct {
    pin_source     bool                              // outgoing datagrams carry the association's local address
    pq_migration_interval_ns uint64                  // pqIK3 initiator self-migration period; 0 = 3600 s
    pq_migration_timeout_ns  uint64                  // one self-migration attempt's deadline; 0 = 30 s
+   // J4T6 relay (README "J4T6"; coarse tier only) for global IPv6 peers on hosts without
+   // native IPv6. j4t6_mode: STP_J4T6_OFF (0), STP_J4T6_AUTO (1, set by
+   // stp_context_config_default: relay when there is no IPv6 route to the peer or only a
+   // non-global source), STP_J4T6_ALWAYS (2). Never for loopback, ULA, link-local or
+   // IPv4 peers. Over the relay the TU ceiling is 1232.
+   j4t6_mode      uint64
+   j4t6_relays    [STP_J4T6_MAX_RELAYS]Stp_J4t6_Relay // relays to use; j4t6_nrelays 0 = the published ones
+   j4t6_nrelays   uint64
+   j4t6_pin       bool      // exactly relays[0] (or the first published), never failing over
+   j4t6_token     [16]uint8 // nonzero: this token, so the relay address persists; zero = random
+   j4t6_listen    bool      // bind at the relay now and keep the binding: reachable at stp_j4t6_address
 }
 
 type Stp_Event struct {
@@ -135,6 +149,20 @@ type Stp_Datagram struct {
    timestamp_ns    uint64    // in: receive time, 0 = now
    data            []uint8
 }
+
+// J4T6 (stp/j4t6): relay address and the plain UDP client (bind / send_to /
+// recv_from / close) for applications that want UDP without STP.
+type Stp_J4t6_Relay j4t6.Relay
+type Stp_J4t6_Client j4t6.Client
+type Stp_J4t6_Token_File jtoken.TokenFile
+const STP_J4T6_OFF = jpath.STP_J4T6_OFF
+const STP_J4T6_AUTO = jpath.STP_J4T6_AUTO
+const STP_J4T6_ALWAYS = jpath.STP_J4T6_ALWAYS
+const STP_J4T6_TU = jpath.STP_J4T6_TU
+const STP_J4T6_MAX_RELAYS = jpath.STP_J4T6_MAX_RELAYS
+const STP_J4T6_AGAIN = j4t6.Again
+const STP_J4T6_TRUNCATED = j4t6.Truncated
+const STP_J4T6_FAILED = j4t6.Failed
 
 #local type Stp_Peer struct {
    hash [64]uint8
@@ -180,6 +208,9 @@ type Stp_Ctx struct {
    last_send_dropped bool
    // Receive moderation (Rust b85a745): stp_pump_wait's socket hold.
    rx_mod            rxm.Stp_Rx_Moderation
+   // J4T6: path choice and relay client; pktinfo: the socket reports local addresses.
+   j4t6              jpath.Stp_J4t6_Path
+   pktinfo           bool
 }
 
 // ---- memory ----
@@ -271,6 +302,35 @@ const stp_x25519_public = x25519.stp_x25519_public
 func stp_context_config_default(c *Stp_Context_Config, max_message uint64) void {
    wire.stp_zero[Stp_Context_Config](c)
    c.max_message = max_message
+   c.j4t6_mode = STP_J4T6_AUTO
+}
+
+// Pins the context to published relay `index` (0 = infra-hel2, 1 = infra-hil2): a
+// server whose relay address must not change. False: no such relay.
+func stp_j4t6_config_pin_published(c *Stp_Context_Config, index uint64) bool {
+   var all [2]j4t6.Relay
+   if index >= j4t6.published(all[:]) { return false }
+   c.j4t6_relays[0] = all[index].(Stp_J4t6_Relay)
+   c.j4t6_nrelays = 1
+   c.j4t6_pin = true
+   return true
+}
+
+// A relay at IPv6 or IPv4-mapped ip, port (stp_parse-style 16 bytes).
+func stp_j4t6_relay(ip [*]uint8, port uint64) Stp_J4t6_Relay {
+   return j4t6.relay6(ip, port).(Stp_J4t6_Relay)
+}
+
+// The published relays (infra-hel2, infra-hil2); returns how many were written.
+func stp_j4t6_published(out []Stp_J4t6_Relay) uint64 {
+   return j4t6.published(out.data.([*]j4t6.Relay)[0 : out.count])
+}
+
+// J4T6 route hook (pump thread): the TU ceiling toward a relayed peer.
+#local func j4t6_ceiling(p0 [*]uint8, p1 [*]uint8, p2 uint64, p3 [*]uint8) uint64 {
+   var s = p0.(*Stp_Ctx)
+   if jpath.stp_j4t6_path_relayed(*s.j4t6, p3, p1, p2, s.io.clock()) { return STP_J4T6_TU }
+   return 0
 }
 
 #local func ctx_free(s *Stp_Ctx, stage uint64) void {
@@ -289,6 +349,7 @@ func stp_context_config_default(c *Stp_Context_Config, max_message uint64) void 
    if s.owns_socket {
       sock.close(*s.socket)
    }
+   jpath.stp_j4t6_path_close(*s.j4t6)
 
    if s.tx_data != null {
       memory.stp_memory_free(m, s.tx_data)
@@ -417,6 +478,26 @@ func stp_context_config_default(c *Stp_Context_Config, max_message uint64) void 
    if c.pin_source {
       s.io.pin_source = 1
    }
+
+   // J4T6 needs the owned socket: an association's local address (the relay's or a
+   // native one, from pktinfo) decides its route, so frames carry it.
+   var mode = c.j4t6_mode
+   if !owns_socket { mode = STP_J4T6_OFF }
+   var token [*]uint8 = null
+   for i := 0; i < 16 { if c.j4t6_token[i] != 0 { token = c.j4t6_token.data }; i += 1 }
+   if !jpath.stp_j4t6_path_init(*s.j4t6, mode, c.j4t6_relays.data.([*]j4t6.Relay)[0 : c.j4t6_nrelays.(ssize)], c.j4t6_pin, token, local_port) {
+      ctx_free(s, 3)
+      return null
+   }
+   if mode != STP_J4T6_OFF {
+      s.io.pin_source = 1
+      s.io.route_ceiling = j4t6_ceiling
+      if c.j4t6_listen || mode == STP_J4T6_ALWAYS { s.pktinfo = sock.enable_pktinfo(*s.socket) }
+      if c.j4t6_listen && !jpath.stp_j4t6_path_open(*s.j4t6, s.io.clock()) {
+         ctx_free(s, 3)
+         return null
+      }
+   }
    s.endpoint.pq_migration_interval_ns = c.pq_migration_interval_ns
    s.endpoint.pq_migration_timeout_ns = c.pq_migration_timeout_ns
 
@@ -476,6 +557,7 @@ func stp_stop(s *Stp_Ctx) void {
    if s.owns_socket {
       sock.close(*s.socket)
    }
+   jpath.stp_j4t6_path_close(*s.j4t6)
 }
 
 // Fine tier: true once stopped and nothing is left that stp_destroy would
@@ -975,7 +1057,13 @@ func stp_pump_ingest(s *Stp_Ctx, packets uint64, until uint64) uint64 {
    var d Stp_Datagram
    wire.stp_zero[Stp_Datagram](*d)
    for taken < packets && stp_datagram_pump_can_ingest(s) {
-      var n = sock.recv(*s.socket, s.packet[0 : RX_PACKET_BYTES], *d.ip, *d.port)
+      var n sint64 = 0
+      if s.pktinfo {
+         var interface uint64 = 0
+         n = sock.recv_local(*s.socket, s.packet[0 : RX_PACKET_BYTES], *d.ip, *d.port, *d.local_ip, *interface)
+      } else {
+         n = sock.recv(*s.socket, s.packet[0 : RX_PACKET_BYTES], *d.ip, *d.port)
+      }
       if n == sock.Truncated {
          continue
       }
@@ -998,6 +1086,31 @@ func stp_pump_ingest(s *Stp_Ctx, packets uint64, until uint64) uint64 {
    if taken != 0 {
       rxm.stp_rx_moderation_drained(*s.rx_mod, d.timestamp_ns, taken)
    }
+   return taken + j4t6_ingest(s, packets - taken)
+}
+
+// J4T6: services the relay client and hands its datagrams for our port to the
+// transport, with the relay address as their local address.
+#local func j4t6_ingest(s *Stp_Ctx, packets uint64) uint64 {
+   if !s.j4t6.opened { return 0 }
+   jpath.stp_j4t6_path_service(*s.j4t6, s.io.clock())
+   jpath.stp_j4t6_path_flush_pending(*s.j4t6, s.io.clock())
+   var taken uint64 = 0
+   var d Stp_Datagram
+   wire.stp_zero[Stp_Datagram](*d)
+   for taken < packets && stp_datagram_pump_can_ingest(s) {
+      var tclass uint64 = 0
+      var n = j4t6.recv_from(*s.j4t6.client, s.local_port, s.packet[0 : RX_PACKET_BYTES], *d.ip, *d.port, *tclass)
+      if n == j4t6.Truncated { continue }
+      if n < 0 { break }
+      d.data = s.packet[0 : n.(uint64)]
+      d.local_ip = s.j4t6.client.address
+      d.tclass = tclass
+      d.timestamp_ns = s.io.clock()
+      stp_datagram_pump_ingest(s, *d)
+      s.j4t6.received += 1
+      taken += 1
+   }
    return taken
 }
 
@@ -1006,6 +1119,16 @@ func stp_pump_ingest(s *Stp_Ctx, packets uint64, until uint64) uint64 {
    var d Stp_Datagram
    s.send_blocked = false
    for stp_datagram_pump_peek(s, *d) {
+      if s.j4t6.mode != STP_J4T6_OFF {
+         var now = s.io.clock()
+         if jpath.stp_j4t6_path_relayed(*s.j4t6, d.local_ip.data, d.ip.data, d.port, now) {
+            // Held briefly while the binding is made; else dropped, as a lossy network would.
+            jpath.stp_j4t6_path_send(*s.j4t6, d.ip.data, d.port, d.data, d.tclass, now)
+            stp_datagram_pump_pop(s)
+            sent += 1
+            continue
+         }
+      }
       var n = sock.send(*s.socket, d.ip.data, d.port, d.data)
       if n == sock.Again {
          s.send_blocked = true
@@ -1038,6 +1161,14 @@ func stp_pump_wait(s *Stp_Ctx, until uint64) void {
    if s.send_blocked && wake_at > now + 1000000 {
       wake_at = now + 1000000
    }
+   var relay = jpath.stp_j4t6_path_socket(*s.j4t6)
+   if relay >= 0 {
+      var due = jpath.stp_j4t6_path_deadline(*s.j4t6)
+      if due != 0 && due < wake_at { wake_at = due }
+      if due != 0 && due <= now { jpath.stp_j4t6_path_service(*s.j4t6, now); return }
+      // A relay datagram may already wait in the client's queue.
+      if jpath.stp_j4t6_path_queued(*s.j4t6) { return }
+   }
 
    if until < wake_at {
       wake_at = until
@@ -1057,6 +1188,10 @@ func stp_pump_wait(s *Stp_Ctx, until uint64) void {
       return
    }
 
+   if relay >= 0 {
+      wake.stp_network_wake_wait2(*s.endpoint.port.wake, s.socket.handle.(sint64), relay, wake_at - now)
+      return
+   }
    wake.stp_network_wake_wait(*s.endpoint.port.wake, s.socket.handle.(sint64), wake_at - now)
 }
 
@@ -1076,3 +1211,72 @@ func stp_pump(s *Stp_Ctx, until uint64) uint64 {
 
 const stp_parse_endpoint_address = text.stp_parse_endpoint_address
 const stp_format_endpoint_address = text.stp_format_endpoint_address
+
+// ---- J4T6 relay ----
+
+// The context's relay address (an association reaches it at [address]:stp_local_port);
+// false while no relay binding exists (not opened, or BIND not yet answered).
+func stp_j4t6_address(s *Stp_Ctx, out *[16]uint8) bool {
+   if !s.j4t6.opened || !s.j4t6.client.bound { return false }
+   out.* = s.j4t6.client.address
+   return true
+}
+
+// Relay datagram counters: sent, dropped (relay not open or not yet bound), received.
+func stp_j4t6_counters(s *Stp_Ctx, sent *uint64, dropped *uint64, received *uint64) void {
+   sent.* = s.j4t6.sent; dropped.* = s.j4t6.dropped; received.* = s.j4t6.received
+}
+
+// The relay client's last error as text ("no error" while healthy).
+func stp_j4t6_error(s *Stp_Ctx) string {
+   return j4t6.reason_text(s.j4t6.client.error)
+}
+
+// Plain UDP over the relay, without STP. open: relays (empty = the published ones;
+// one relay = pinned, no failover), token (empty = fresh random, else 16 bytes for a
+// persistent address), now = stp_now(). Then bind inner ports, call service whenever
+// the socket (stp_j4t6_udp_socket) is readable or stp_j4t6_udp_deadline passes, and
+// send_to / recv_from (STP_J4T6_AGAIN when nothing waits or not yet bound).
+func stp_j4t6_udp_open(c *Stp_J4t6_Client, relays []Stp_J4t6_Relay, token []uint8, now uint64) bool {
+   var list [STP_J4T6_MAX_RELAYS]j4t6.Relay
+   var n = relays.count.(uint64)
+   if n > STP_J4T6_MAX_RELAYS { return false }
+   if n == 0 { n = j4t6.published(list[:]) }
+   else { for var i uint64 = 0; i < n { list[i] = relays[i.(ssize)].(j4t6.Relay); i += 1 } }
+   return j4t6.open(c.(*j4t6.Client), list[0 : n.(ssize)], token, now)
+}
+// Binds inner port `port` (0 = pick one); returns the port, 0 on failure.
+func stp_j4t6_udp_bind(c *Stp_J4t6_Client, port uint64) uint64 { return j4t6.bind_port(c.(*j4t6.Client), port) }
+func stp_j4t6_udp_close_port(c *Stp_J4t6_Client, port uint64) void { j4t6.close_port(c.(*j4t6.Client), port) }
+func stp_j4t6_udp_send_to(c *Stp_J4t6_Client, sport uint64, ip [*]uint8, port uint64, data []uint8, tclass uint64) sint64 {
+   return j4t6.send_to(c.(*j4t6.Client), sport, ip, port, data, tclass)
+}
+func stp_j4t6_udp_recv_from(c *Stp_J4t6_Client, port uint64, data []uint8, ip *[16]uint8, sport *uint64, tclass *uint64) sint64 {
+   return j4t6.recv_from(c.(*j4t6.Client), port, data, ip, sport, tclass)
+}
+func stp_j4t6_udp_service(c *Stp_J4t6_Client, now uint64) void { j4t6.service(c.(*j4t6.Client), now, 64) }
+// Absolute stp_now() time service is next due; 0 = closed.
+func stp_j4t6_udp_deadline(c *Stp_J4t6_Client) uint64 { return j4t6.next_deadline(c.(*j4t6.Client)) }
+func stp_j4t6_udp_socket(c *Stp_J4t6_Client) sint64 {
+   var k = c.(*j4t6.Client)
+   if !k.socket.open { return -1 }
+   return k.socket.handle.(sint64)
+}
+func stp_j4t6_udp_address(c *Stp_J4t6_Client, out *[16]uint8) bool {
+   var k = c.(*j4t6.Client)
+   if !k.bound { return false }
+   out.* = k.address
+   return true
+}
+func stp_j4t6_udp_close(c *Stp_J4t6_Client) bool { return j4t6.close(c.(*j4t6.Client)) }
+
+// Persistent token file (0600, locked while open; see stp/j4t6/settings.8): f.token
+// is the token after a successful open. path "" = $HOME/.stp-j4t6.token.
+func stp_j4t6_token_open(f *Stp_J4t6_Token_File, path string) bool {
+   if path.count == 0 {
+      var buffer [jtoken.PathMax]uint8
+      return jtoken.open_default(f.(*jtoken.TokenFile), buffer[:])
+   }
+   return jtoken.open(f.(*jtoken.TokenFile), path)
+}
+func stp_j4t6_token_close(f *Stp_J4t6_Token_File) bool { return jtoken.close(f.(*jtoken.TokenFile)) }

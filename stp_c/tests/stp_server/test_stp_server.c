@@ -206,7 +206,7 @@ static cx_stp *server_new(side *sv, const uint8_t sec[32], const uint64_t *alpn,
     memset(&cfg, 0, sizeof cfg);
     cfg.alpn = alpn;
     cfg.alpn_n = alpn_n;
-    cfg.i4t6_mode = 0;
+    cfg.j4t6_mode = 0;
     cx_stp *s = NULL;
     if (cx_stp_new(&cfg, on_event, sv, &s) != CX_OK) return NULL;
     cx_ip lo;
@@ -234,7 +234,7 @@ static cx_stp *client_new(side *cl, const uint64_t *alpn, uint32_t alpn_n)
     memset(&cfg, 0, sizeof cfg);
     cfg.alpn = alpn;
     cfg.alpn_n = alpn_n;
-    cfg.i4t6_mode = 0;
+    cfg.j4t6_mode = 0;
     cx_stp *s = NULL;
     if (cx_stp_new(&cfg, on_event, cl, &s) != CX_OK) return NULL;
     cl->s = s;

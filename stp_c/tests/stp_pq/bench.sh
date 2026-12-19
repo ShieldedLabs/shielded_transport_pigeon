@@ -23,7 +23,7 @@ mkdir -p "$out"
 trap 'rm -rf "$out"' EXIT
 CPEER=${CPEER:-}
 if [ -z "$CPEER" ]; then
-	SRC="$(ls "$root"/core/stp/*.c) $root/core/net/i4t6.c $root/core/net/netwatch.c $(ls "$root"/core/crypto/*.c) $(ls "$root"/core/base/*.c) $root/core/platform/posix.c"
+	SRC="$(ls "$root"/core/stp/*.c) $root/core/net/j4t6.c $root/core/net/netwatch.c $(ls "$root"/core/crypto/*.c) $(ls "$root"/core/base/*.c) $root/core/platform/posix.c"
 	$CC -std=c11 -O2 -I"$root/core/include" -o "$out/cpeer" "$here/cpeer.c" $SRC -lm -pthread || exit 1
 	CPEER=$out/cpeer
 fi
