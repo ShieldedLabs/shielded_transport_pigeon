@@ -24,9 +24,8 @@ run $secs "$brevis" s $((port+5)) $n > "$log/bs" 2>&1 & s=$!
 target=$((port+5)); r=
 if [ $# -gt 0 ]; then run $secs python3 "$relay" $((port+7)) $((port+5)) $secs "$@" > "$log/relay2" 2>&1 & r=$!; target=$((port+7)); fi
 sleep 1
-t0=$(date +%s%N)
 if run $((secs-10)) "$rust" c $((port+6)) $target "$sizes" > "$log/rc" 2>&1 && wait $s; then
-   echo "PASS rust->brevis $* total_ms=$((($(date +%s%N)-t0)/1000000))"
+   echo "PASS rust->brevis $* ms: $(grep -o 'bytes [0-9]* ms' "$log/rc" | awk '{print $2}' | tr '\n' ' ')"
 else fail=1; echo "FAIL rust->brevis $* (logs $log)"; fi
 kill $s $r 2>/dev/null; wait $s $r 2>/dev/null
 [ $fail -eq 0 ]

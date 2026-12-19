@@ -109,6 +109,7 @@ prōcēdūra intexenda wh3_slot_ptr(@Wh3_Slots s; n64 slot; -> @n8;)
 prōcēdūra wh3_xor_set(@n8 dst; []n64 srcs; n64 count; n64 sb;)
 {
     #sī (TARGET_CPU_AMD64)
+    sī wh3_avx2_set(dst, srcs.i, count, sb,) { #refer; }
     stp_gf256_amd64_xor_set(dst, srcs.i, count, sb,);
     #nisī
     n64 k = 0;

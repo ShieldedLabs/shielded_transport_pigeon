@@ -38,6 +38,8 @@ prōcēdūra range(@n8 connection; @Stp_Connection_Config cfg; n64 k; -> @n8; n6
    @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,i,);
    sī kind==0 { #refer ((@n8)a.sources%,a.source_count%*quot_octētī(Stp_Send_Source),); }
    sī kind==1 { #refer ((@n8)a.units%,a.unit_count%*quot_octētī(Stp_Send_Unit),); }
+   // The default 262144-tag window is paged on demand: no arena range.
+   sī a.tags%==0 { #refer (0,0,); }
    #refer ((@n8)a.tags%,a.tag_count%*quot_octētī(Stp_Send_Tag),);
 }
 prōcēdūra ranges(@Stp_Connection_Config cfg; -> n64;) { #refer 6+3*cfg.queue_count%; }

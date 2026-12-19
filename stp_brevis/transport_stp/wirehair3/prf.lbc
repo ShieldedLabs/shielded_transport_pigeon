@@ -600,6 +600,18 @@ prōcēdūra wh3_gen_cols(@Wh3_PrecodeJob job; n64 lo; n64 hi;)
     #refer (r, ok != 0,);
 }
 
+// Block storage on a 64-byte boundary, from 64 more arena bytes (the workspace
+// bounds keep 65536 bytes of slack): the AVX2 XOR kernel then runs aligned and
+// never toggles EFLAGS.AC. zero=1 zeroes it like wh3_alloc.
+#vulgā prōcēdūra wh3_alloc_blocks(@SitulaMemoriae a; n64 bytes; n1 zero; -> []n8; n1;)
+{
+    []n8 r; n1 ok;
+    sī zero { (r, ok,) = wh3_alloc<n8,>(a, bytes + 64,); } nisī { (r, ok,) = wh3_alloc_raw<n8,>(a, bytes + 64,); }
+    sī ok == 0 { #refer (r, ok,); }
+    n64 skip = (64 - ((n64)r.i & 63)) & 63;
+    #refer ([]n8.{ .i = r.i + (@n8)skip; .m = bytes; }, ok,);
+}
+
 // Unzeroed arena allocation.
 #vulgā prōcēdūra wh3_alloc_raw<T,>(@SitulaMemoriae a; n64 count; -> []T; n1;)
 {

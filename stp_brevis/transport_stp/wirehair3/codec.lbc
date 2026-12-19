@@ -346,11 +346,11 @@ prōcēdūra wh3_enc_step(@Wh3_Encoder e;)
     sī e.stage% == 1 {
         // Output storage, the padded final block and the input row table.
         []n8 dd; n1 ok;
-        (dd, ok,) = wh3_alloc<n8,>(e.a%, n * sb,);
+        (dd, ok,) = wh3_alloc_blocks(e.a%, n * sb, 1,);
         sī ok == 0 { wh3_enc_fail(e, WH3_E_OUT_OF_MEMORY,); #refer; }
         e.d% = dd.i;
         []n8 lb;
-        (lb, ok,) = wh3_alloc<n8,>(e.a%, sb,);
+        (lb, ok,) = wh3_alloc_blocks(e.a%, sb, 1,);
         sī ok == 0 { wh3_enc_fail(e, WH3_E_OUT_OF_MEMORY,); #refer; }
         e.last% = lb.i;
         wh3_copy(lb.i, e.msg% + (@n8)((k - 1) * sb), e.desc.final_block_bytes%,);
@@ -362,7 +362,7 @@ prōcēdūra wh3_enc_step(@Wh3_Encoder e;)
         dum i < k { rp[i]% = (n64)(e.msg% + (@n8)(i * sb)); i += 1; }
         rp[k - 1]% = (n64)e.last%;
         []n8 tmp;
-        (tmp, ok,) = wh3_alloc_raw<n8,>(e.a%, p.tape.ntemp% * sb + 64,);
+        (tmp, ok,) = wh3_alloc_blocks(e.a%, p.tape.ntemp% * sb + 64, 0,);
         sī ok == 0 { wh3_enc_fail(e, WH3_E_OUT_OF_MEMORY,); #refer; }
         @Wh3_Slots s = e.slots;
         s.d% = e.d%; s.temps% = tmp.i; s.sb% = sb; s.n% = n; s.nrows% = k; s.row_ptr% = rp;
@@ -547,11 +547,11 @@ prōcēdūra wh3_dec_hash_add(@Wh3_Decoder dc; n64 id; n64 idx;)
     (dc.htab%, ok,) = wh3_alloc<n32,>(dc.a%, hs,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
     dc.hmask% = hs - 1;
     []n8 b;
-    (b, ok,) = wh3_alloc_raw<n8,>(dc.a%, dc.cap% * sb,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    (b, ok,) = wh3_alloc_blocks(dc.a%, dc.cap% * sb, 0,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
     dc.slots% = b.i;
-    (b, ok,) = wh3_alloc_raw<n8,>(dc.a%, n * sb,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    (b, ok,) = wh3_alloc_blocks(dc.a%, n * sb, 0,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
     dc.d% = b.i;
-    (b, ok,) = wh3_alloc_raw<n8,>(dc.a%, 2 * sb,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
+    (b, ok,) = wh3_alloc_blocks(dc.a%, 2 * sb, 0,); sī ok == 0 { #refer WH3_E_OUT_OF_MEMORY; }
     dc.scratch% = b.i;
     wh3_precode_job_init(dc.pj, dc.g.pm, dc.g.keys, dc.a%,);
     dc.pre_state% = 0;
@@ -693,10 +693,10 @@ prōcēdūra wh3_dec_step(@Wh3_Decoder dc; -> n64;)
         (rp, ok,) = wh3_alloc_raw<n64,>(dc.a%, rows,);
         sī ok == 0 { wh3_dec_abort_job(dc,); #refer WH3_E_OUT_OF_MEMORY; }
         []n8 tmp;
-        (tmp, ok,) = wh3_alloc_raw<n8,>(dc.a%, dc.sv.tape.ntemp% * sb + 64,);
+        (tmp, ok,) = wh3_alloc_blocks(dc.a%, dc.sv.tape.ntemp% * sb + 64, 0,);
         sī ok == 0 { wh3_dec_abort_job(dc,); #refer WH3_E_OUT_OF_MEMORY; }
         []n8 lastb;
-        (lastb, ok,) = wh3_alloc<n8,>(dc.a%, sb,);
+        (lastb, ok,) = wh3_alloc_blocks(dc.a%, sb, 1,);
         sī ok == 0 { wh3_dec_abort_job(dc,); #refer WH3_E_OUT_OF_MEMORY; }
         n64 i = 0;
         dum i < rows {

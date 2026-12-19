@@ -38,7 +38,7 @@
 #vulgā Stp_Rx_Arena; #vulgā Stp_Rx_Slot; #vulgā Stp_Rx_Whole; #vulgā Stp_Rx_Range; #vulgā Stp_Rx_Extent; #vulgā Stp_Frame; #vulgā Stp_Wh_Codec;
 #vulgā StpFecState; #vulgā StpFecConfig; #vulgā StpLossTracker; #vulgā StpLossSlot; #vulgā StpSpanLoss;
 #vulgā Stp_Wh_Cache; #vulgā Stp_Wh_Cache_Key; #vulgā Stp_Wh_Cache_Entry; #vulgā Stp_Wh_Recovery;
-#vulgā Stp_Send_Policy; #vulgā Stp_Pq_Split; #vulgā Stp_Send_Piece_Ledger; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure; #vulgā Stp_Send_Frame;
+#vulgā Stp_Send_Tag_Pages; #vulgā Stp_Send_Policy; #vulgā Stp_Pq_Split; #vulgā Stp_Send_Piece_Ledger; #vulgā Stp_Send_Rescue; #vulgā Stp_Send_Planner; #vulgā Stp_Send_Exposure; #vulgā Stp_Send_Frame;
 #vulgā Stp_Target_Config; #vulgā Stp_Target_Risk_Config; #vulgā Stp_Target_Rand_Config; #vulgā Stp_Target_Risk_State; #vulgā Stp_Risk_Ratchet; #vulgā Stp_Risk_Trace; #vulgā Stp_Risk_App_Evidence; #vulgā Stp_Target_Rand_State;
 #vulgā Stp_Target_Risk_Admission; #vulgā Stp_Target_Plan; #vulgā Stp_Target_Tail_Plan;
 #vulgā Stp_Receive_Telemetry; #vulgā Stp_Receiver; #vulgā Stp_Receive_Budget; #vulgā Stp_Receive_Result;
@@ -121,6 +121,8 @@
    // pending the pump ends its epoch, so the driver flushes TX and ingests datagrams
    // (ACKs) before the next slice (Rust: one FEC_ENCODE_SLICE_NS slice per pump pass).
    n64 encode_slice_ran;
+   // Tag ring chunks below this sequence went back to the OS (stp_connection_release_tags).
+   n64 tag_released;
    n64 service_now; n64 service_deadline; n64 pace_wake_ns; n64 pacing_granted; n64 pacing_remaining; n64 rate_upps; n64 allowed_flight; n64 out_held; n64 out_want; n1 tu_settled; n1 retry_only; n1 retry_done; n1 service_resume;
 }
 // Snapshot is a copy: provisional receive bursts and an unfinished caller service
@@ -195,7 +197,9 @@ prōcēdūra stp_connection_ack_received_data(@Stp_Connection c;)
          sī stp_receive_cap_admit(share.in_total,c.config.rate_limits.in_total%,c.receive_now%,)==0 { over_cap=1; }
       }
    }
-   n1 unique=stp_ack_receive(c.ack,c.receive_nonce%,c.receive_now%,(n1)(c.receive_ce% || c.application_full% || over_cap),c.ack_timer,c.cc.rtt_mean%*100,c.receive_bytes%,);
+   // The ACK policy takes the reported RTT (Rust stats.rtt_us): 0 until the first sample, not the
+   // 65535 sentinel, so the first ACK delay is the 1 ms floor rather than the 10 ms cap.
+   n1 unique=stp_ack_receive(c.ack,c.receive_nonce%,c.receive_now%,(n1)(c.receive_ce% || c.application_full% || over_cap),c.ack_timer,c.cc.telemetry.rtt_us%,c.receive_bytes%,);
    sī unique && c.receive_ce%==0 { c.stats.rx_app_overload_ce_marks%+=(n64)c.application_full%; c.stats.rx_rate_cap_ce_marks%+=over_cap; }
 }
 #vulgā prōcēdūra stp_connection_application_full(@Stp_Connection c; n1 full;)
@@ -308,6 +312,30 @@ prōcēdūra stp_connection_tu_boundary(@Stp_Connection c; n64 now;)
    sī c.cc.current_tu%!=old { c.service_resume%=1; }
 }
 // ACK/FEC observations use arrival time; TU commits use actual owner time.
+// Rust pages its 262144-slot packet tag window (stp.rs PacketTags) and drops a
+// page once its tags are taken at finalization. Brevis pages it per queue
+// (send/repair.lbc Stp_Send_Tag_Pages) and frees a chunk once the ordered tail
+// is STP_TAG_LAG past it: every sequence below the tail is finalized, and the lag
+// keeps the tags of recently lost packets for a late positive receipt.
+#vulgā prius STP_TAG_LAG = 512;
+#vulgā prōcēdūra stp_connection_release_tags(@Stp_Connection c;)
+{
+   n64 tail=c.cc.tail%; sī tail<STP_TAG_LAG { #refer; }
+   dum n64 q=0; q<c.send.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)c.send.policies%,q,);
+      sī p.tags%==0 { stp_send_tag_pages_release(p.tag_pages,tail-STP_TAG_LAG,); } q+=1;
+   }
+}
+// Send-window room: Rust's PACKETS_WAITING_ACK_CAPACITY - 1 gate, plus the paged
+// tag slot of the next sequence (0 when memory refuses it: hold the send).
+#vulgā prōcēdūra stp_connection_tag_room(@Stp_Connection c; -> n1;)
+{
+   n64 seq=c.cc.next_sequence%; sī seq-c.cc.tail%>=c.tag_capacity%-1 { #refer 0; }
+   dum n64 q=0; q<c.send.count% {
+      @Stp_Send_Policy p=stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)c.send.policies%,q,);
+      sī p.tags%==0 && stp_send_tag_pages_room(p.tag_pages,seq,)==0 { #refer 0; } q+=1;
+   } #refer 1;
+}
 prōcēdūra stp_connection_feedback(@Stp_Connection c; @Stp_CC_Result r; n64 now; n64 observed;)
 {
    n64 old=c.cc.current_tu%;
@@ -324,6 +352,7 @@ prōcēdūra stp_connection_feedback(@Stp_Connection c; @Stp_CC_Result r; n64 no
       sī r.finalized[i].probe% { stp_connection_cc_finish_upward(c.cc,0,c.cc.probe_sent_ns%,observed,pending_data,); }
       stp_send_multi_finalized(c.send,c.cc.next_sequence%,r.finalized[i].sequence%,(n1)r.finalized[i].lost%,now,); i+=1;
    }
+   sī r.finalized_count% { stp_connection_release_tags(c,); }
    dum n64 i=0; i<r.event_count% {
       // Any accepted congestion event resets the risk anchor ratchet to the new anchor.
       stp_target_risk_event(c.primary%.risk,c.primary%.cfg,now,c.cc.event_rate_upps%,);
@@ -384,7 +413,7 @@ prōcēdūra stp_connection_rate_cap(@Stp_Connection c;)
 }
 prōcēdūra stp_connection_queue_config_valid(@Stp_Connection_Queue_Config q; -> n1;)
 {
-   #refer q.sources%!=0 && q.source_count%!=0 && q.units%!=0 && q.unit_count%!=0 && q.tags%!=0 && q.tag_count%>=2 && q.tag_count%<=STP_CC_CAPACITY && q.min_bytes%<=q.max_bytes%;
+   #refer q.sources%!=0 && q.source_count%!=0 && q.units%!=0 && q.unit_count%!=0 && (q.tags%!=0 || q.tag_count%==STP_TAG_WINDOW) && q.tag_count%>=2 && q.tag_count%<=STP_CC_CAPACITY && q.min_bytes%<=q.max_bytes%;
 }
 #vulgā prōcēdūra stp_connection_init(@Stp_Connection c; @Stp_Connection_Config cfg; n64 now; -> n1;)
 {
@@ -424,7 +453,7 @@ prōcēdūra stp_connection_queue_config_valid(@Stp_Connection_Queue_Config q; -
       stp_send_queue_init_ready(q,a.sources%,a.source_count%,a.units%,a.unit_count%,c.ids,(n1)cfg.setup_precleared%,);
       q.target_us%=a.target_us%; q.min_bytes%=a.min_bytes%; q.max_bytes%=a.max_bytes%; q.fec%=(n64)a.fec%;
       c.tag_capacity%=stp_math_min(c.tag_capacity%,a.tag_count%,);
-      stp_send_policy_init_ready(policy,q,c.fec,cfg.codec_workspace%,cfg.codec_bytes%,c.symbol[0],16384,a.tags%,a.tag_count%,c.duplicate[0],9216,(n1)cfg.setup_precleared%,); q.fec%=(n64)a.fec%; q.min_block%=STP_MIN_SYMBOL_BYTES; policy.cfg.min_block%=q.min_block%; policy.codec_pool%=cfg.codec_pool%; policy.memory%=cfg.memory%; policy.incremental%=cfg.incremental%; sī cfg.incremental% { policy.work%=cfg.codec_work%+(@n8)(i*quot_octētī(Stp_Wh_Work)); sī cfg.setup_precleared%==0 { memoriam_statue([]Stp_Wh_Work.{.i=(@Stp_Wh_Work)policy.work%;.m=1;},0,); } } i+=1;
+      stp_send_policy_init_ready(policy,q,c.fec,cfg.codec_workspace%,cfg.codec_bytes%,c.symbol[0],16384,a.tags%,a.tag_count%,c.duplicate[0],9216,(n1)cfg.setup_precleared%,); q.fec%=(n64)a.fec%; q.min_block%=STP_MIN_SYMBOL_BYTES; policy.cfg.min_block%=q.min_block%; policy.codec_pool%=cfg.codec_pool%; policy.memory%=cfg.memory%; policy.tag_pages.memory%=cfg.memory%; policy.incremental%=cfg.incremental%; sī cfg.incremental% { policy.work%=cfg.codec_work%+(@n8)(i*quot_octētī(Stp_Wh_Work)); sī cfg.setup_precleared%==0 { memoriam_statue([]Stp_Wh_Work.{.i=(@Stp_Wh_Work)policy.work%;.m=1;},0,); } } i+=1;
    }
    sī stp_send_multi_init(c.send,(@n8)policies,queues,count,)==0 { stp_receiver_clear(c.rx,); #refer 0; }
    c.network_pacing_ns%=now; c.quiet_since_ns%=now; c.ack_timer%=0xffff_ffff_ffff_ffff; c.ack_sequence%=STP_ACK_SPACE;
@@ -821,7 +850,7 @@ prōcēdūra stp_connection_local_plan(@Stp_Connection c; n64 has_data;) {
    n64 gate_refused=(n64)stp_pool_service_refused(c.pool,has_data,);
    stp_connection_cc_out_hold_set(c.cc,(n64)(has_data && (c.out_held% || gate_refused)),has_data*c.out_want%,c.service_now%,);
    n64 eligible=(n64)(has_data && c.local_service_fill_empty%==0 && gate_refused==0);
-   sī c.cc.in_outage% || stp_connection_cc_can_send(c.cc,)==0 || c.cc.next_sequence%-c.cc.tail%>=c.tag_capacity%-1 || c.cc.packets_in_flight%>=c.allowed_flight% { eligible=0; }
+   sī c.cc.in_outage% || stp_connection_cc_can_send(c.cc,)==0 || stp_connection_tag_room(c,)==0 || c.cc.packets_in_flight%>=c.allowed_flight% { eligible=0; }
    sī c.stats.local_send_drops%!=c.local_service_drops_before% { eligible=0; }
    sī c.locally_blocked% || c.shrink_phase% { eligible=0; }
    // Pacing-limited: the pump wakes for this peer when a batch of credit has
@@ -907,7 +936,7 @@ prōcēdūra stp_connection_local_excluded(@Stp_Connection c; n64 now; n64 call;
 #vulgā prōcēdūra stp_connection_upward_deadline(@Stp_Connection c; n64 now; -> n64;)
 {
    n64 due=stp_connection_cc_upward_deadline(c.cc,now,);
-   sī c.cc.in_outage%==0 && stp_connection_cc_can_send(c.cc,) && c.cc.next_sequence%-c.cc.tail%<c.tag_capacity%-1 && c.primary%.duplicate_pending%==0 && c.cc.current_tu%<c.cc.max_udp_payload% && c.cc.probe_sequence%==0xffff_ffff_ffff_ffff { #refer due; }
+   sī c.cc.in_outage%==0 && stp_connection_cc_can_send(c.cc,) && stp_connection_tag_room(c,) && c.primary%.duplicate_pending%==0 && c.cc.current_tu%<c.cc.max_udp_payload% && c.cc.probe_sequence%==0xffff_ffff_ffff_ffff { #refer due; }
    #refer 0xffffffffffffffff;
 }
 // Active transfer work for the receive-moderation hold cap (Rust needs_active_retry).
@@ -1245,7 +1274,7 @@ prōcēdūra stp_connection_tx_build(@Stp_Connection c; n64 now; @Stp_Connection
             sī c.cc.next_sequence%>=STP_ACK_SPACE-1 { #refer 0; }
             // Outage control probes need no application tags. The CC ring
             // holds the entire capped stream until the 120 s peer expiry.
-            n1 room=stp_connection_cc_can_send(c.cc,) && (c.cc.in_outage% || c.cc.next_sequence%-c.cc.tail%<c.tag_capacity%-1);
+            n1 room=stp_connection_cc_can_send(c.cc,) && (c.cc.in_outage% || stp_connection_tag_room(c,));
             c.transmit_nonce%=c.cc.next_sequence%; n64 kind=0; n64 bytes=c.cc.current_tu%; n64 dscp=0;
             sī c.cc.in_outage% {
                sī room==0 || stp_connection_cc_outage_probe_due(c.cc,now,)==0 { #refer 0; }

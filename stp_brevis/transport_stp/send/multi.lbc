@@ -157,7 +157,7 @@ prōcēdūra piece_finalize(@Stp_Send_Multi m; n64 latest; n64 first; n1 lost;)
 {
    dum n64 i = 0; i < m.count% {
       @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
-      stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, first, lost,); i += 1;
+      stp_send_ptag_finalize(p.q%, p.tags%,p.tag_slots%,p.tag_pages, latest, first, lost,); i += 1;
    }
 }
 // Rust piece_resolved: count more pieces of the train at slot resolved.
@@ -256,7 +256,7 @@ prōcēdūra piece_fill(@Stp_Send_Multi m; @n8 out; n64 payload; n64 seq; -> n1;
    sī duplicate && wholes != 0 && seq < 0x7fff_ffff_ffff_fffe && payload <= first.duplicate_capacity% {
       out% |= 0x10; stp_copy(first.duplicate%, out, payload,);
       first.duplicate_seq% = seq; first.duplicate_len% = payload; first.duplicate_class% = first.last_class%; first.duplicate_pending% = 1;
-      sī fec { dum n64 i = 0; i < m.count% { @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,); stp_send_tag_duplicate(p.tags%, p.tag_slots%, seq,); stp_send_tag_duplicate(p.commit_tag,1,seq,); i += 1; } }
+      sī fec { dum n64 i = 0; i < m.count% { @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,); stp_send_ptag_duplicate(p.tags%,p.tag_slots%,p.tag_pages, seq,); stp_send_tag_duplicate(p.commit_tag,1,seq,); i += 1; } }
    } #refer 1;
 }
 prōcēdūra stp_send_multi_queued_commit(@Stp_Send_Multi m; n64 seq;)
@@ -308,7 +308,7 @@ prōcēdūra stp_send_multi_queued_commit(@Stp_Send_Multi m; n64 seq;)
    nisī { slot = piece_find(m, seq,); sī slot != 0 && m.pieces[slot - 1].first_resolved% == 0 { m.pieces[slot - 1].first_resolved% = 1; tags = 0; } nisī { slot = 0; } }
    dum n64 i = 0; i < m.count% {
       @Stp_Send_Policy p = stp_send_at<Stp_Send_Policy,>((@Stp_Send_Policy)m.policies%, i,);
-      p.q%.now%=now; sī tags { stp_send_tag_finalize(p.q%, p.tags%, p.tag_slots%, latest, seq, lost,); } stp_send_plain_outcome(p.q%, seq, lost,); i += 1;
+      p.q%.now%=now; sī tags { stp_send_ptag_finalize(p.q%, p.tags%,p.tag_slots%,p.tag_pages, latest, seq, lost,); } stp_send_plain_outcome(p.q%, seq, lost,); i += 1;
    }
    sī slot != 0 { piece_resolved(m, slot, 1, lost, latest,); }
    stp_send_policy_outcome((@Stp_Send_Policy)m.policies%, seq, lost, now,);

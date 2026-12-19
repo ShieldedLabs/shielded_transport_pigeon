@@ -361,6 +361,365 @@
     popfq
     ret
 ***
+// AVX2 multi-source XOR set, the same contract as stp_gf256_amd64_xor_set but
+// for count >= 1 and len >= 32 only; the caller MUST check stp_gf256_amd64_avx2
+// first. rbx=out, rsi=srcs, rdi=count, rbp=len. The last 32 bytes are computed
+// from every source before any store and written last, so the overlapping tail
+// store repeats the same bytes even when out is a source. 128-byte chunks, then
+// 32-byte chunks, VEX loads at any alignment. popf is slow, so AC is cleared
+// and restored only when it is set; AC and DF are preserved, arithmetic flags
+// are scratch. YMM0..5 and rax/rcx/rdx are volatile; vzeroupper on exit.
+// Copy is count=1; out ^= src is count=2 with srcs[0]=out.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_xor_set_avx2(@n8 out; @n64 srcs; n64 count; n64 len;)
+***
+    pushfq
+    test dword ptr [rsp], 262144
+    jz .Lstp_xa_go
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+.Lstp_xa_go:
+    push r8
+    push r9
+    lea r9, [rbp - 32]
+    mov rdx, [rsi]
+    vmovdqu ymm5, ymmword ptr [rdx + r9]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xa_body
+.Lstp_xa_tail_src:
+    mov rdx, [rsi + rcx * 8]
+    vpxor ymm5, ymm5, ymmword ptr [rdx + r9]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xa_tail_src
+.Lstp_xa_body:
+    xor r8d, r8d
+.Lstp_xa_128:
+    mov rax, rbp
+    sub rax, r8
+    cmp rax, 128
+    jb .Lstp_xa_32
+    mov rdx, [rsi]
+    vmovdqu ymm0, ymmword ptr [rdx + r8]
+    vmovdqu ymm1, ymmword ptr [rdx + r8 + 32]
+    vmovdqu ymm2, ymmword ptr [rdx + r8 + 64]
+    vmovdqu ymm3, ymmword ptr [rdx + r8 + 96]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xa_128_store
+.Lstp_xa_128_src:
+    mov rdx, [rsi + rcx * 8]
+    vpxor ymm0, ymm0, ymmword ptr [rdx + r8]
+    vpxor ymm1, ymm1, ymmword ptr [rdx + r8 + 32]
+    vpxor ymm2, ymm2, ymmword ptr [rdx + r8 + 64]
+    vpxor ymm3, ymm3, ymmword ptr [rdx + r8 + 96]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xa_128_src
+.Lstp_xa_128_store:
+    vmovdqu ymmword ptr [rbx + r8], ymm0
+    vmovdqu ymmword ptr [rbx + r8 + 32], ymm1
+    vmovdqu ymmword ptr [rbx + r8 + 64], ymm2
+    vmovdqu ymmword ptr [rbx + r8 + 96], ymm3
+    add r8, 128
+    jmp .Lstp_xa_128
+.Lstp_xa_32:
+    mov rax, rbp
+    sub rax, r8
+    cmp rax, 32
+    jb .Lstp_xa_tail
+    mov rdx, [rsi]
+    vmovdqu ymm0, ymmword ptr [rdx + r8]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xa_32_store
+.Lstp_xa_32_src:
+    mov rdx, [rsi + rcx * 8]
+    vpxor ymm0, ymm0, ymmword ptr [rdx + r8]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xa_32_src
+.Lstp_xa_32_store:
+    vmovdqu ymmword ptr [rbx + r8], ymm0
+    add r8, 32
+    jmp .Lstp_xa_32
+.Lstp_xa_tail:
+    vmovdqu ymmword ptr [rbx + r9], ymm5
+    vzeroupper
+    pop r9
+    pop r8
+    test dword ptr [rsp], 262144
+    jz .Lstp_xa_fast
+    popfq
+    ret
+.Lstp_xa_fast:
+    lea rsp, [rsp + 8]
+    ret
+***
+// Aligned AVX2 multi-source XOR set: the same contract as stp_gf256_amd64_xor_set
+// for count >= 1 and any len, but out and every source MUST be 32-byte aligned;
+// the caller MUST check stp_gf256_amd64_avx2 first. rbx=out, rsi=srcs, rdi=count,
+// rbp=len. Every access is naturally aligned (32-byte vectors, then a 16-byte,
+// 8-, 4-, 2- and 1-byte tail), so EFLAGS.AC is never touched and no flags but the
+// arithmetic ones change. YMM0..3 and rax/rcx/rdx are volatile; vzeroupper on exit.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_xor_set_avx2a(@n8 out; @n64 srcs; n64 count; n64 len;)
+***
+    push r8
+    xor r8d, r8d
+.Lstp_xb_128:
+    mov rax, rbp
+    sub rax, r8
+    cmp rax, 128
+    jb .Lstp_xb_32
+    mov rdx, [rsi]
+    vmovdqa ymm0, ymmword ptr [rdx + r8]
+    vmovdqa ymm1, ymmword ptr [rdx + r8 + 32]
+    vmovdqa ymm2, ymmword ptr [rdx + r8 + 64]
+    vmovdqa ymm3, ymmword ptr [rdx + r8 + 96]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xb_128_store
+.Lstp_xb_128_src:
+    mov rdx, [rsi + rcx * 8]
+    vpxor ymm0, ymm0, ymmword ptr [rdx + r8]
+    vpxor ymm1, ymm1, ymmword ptr [rdx + r8 + 32]
+    vpxor ymm2, ymm2, ymmword ptr [rdx + r8 + 64]
+    vpxor ymm3, ymm3, ymmword ptr [rdx + r8 + 96]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xb_128_src
+.Lstp_xb_128_store:
+    vmovdqa ymmword ptr [rbx + r8], ymm0
+    vmovdqa ymmword ptr [rbx + r8 + 32], ymm1
+    vmovdqa ymmword ptr [rbx + r8 + 64], ymm2
+    vmovdqa ymmword ptr [rbx + r8 + 96], ymm3
+    add r8, 128
+    jmp .Lstp_xb_128
+.Lstp_xb_32:
+    mov rax, rbp
+    sub rax, r8
+    cmp rax, 32
+    jb .Lstp_xb_16
+    mov rdx, [rsi]
+    vmovdqa ymm0, ymmword ptr [rdx + r8]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xb_32_store
+.Lstp_xb_32_src:
+    mov rdx, [rsi + rcx * 8]
+    vpxor ymm0, ymm0, ymmword ptr [rdx + r8]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xb_32_src
+.Lstp_xb_32_store:
+    vmovdqa ymmword ptr [rbx + r8], ymm0
+    add r8, 32
+    jmp .Lstp_xb_32
+.Lstp_xb_16:
+    cmp rax, 16
+    jb .Lstp_xb_8
+    mov rdx, [rsi]
+    vmovdqa xmm0, xmmword ptr [rdx + r8]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xb_16_store
+.Lstp_xb_16_src:
+    mov rdx, [rsi + rcx * 8]
+    vpxor xmm0, xmm0, xmmword ptr [rdx + r8]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xb_16_src
+.Lstp_xb_16_store:
+    vmovdqa xmmword ptr [rbx + r8], xmm0
+    add r8, 16
+    sub rax, 16
+.Lstp_xb_8:
+    cmp rax, 8
+    jb .Lstp_xb_4
+    push rax
+    mov rdx, [rsi]
+    mov rax, [rdx + r8]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xb_8_store
+.Lstp_xb_8_src:
+    mov rdx, [rsi + rcx * 8]
+    xor rax, [rdx + r8]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xb_8_src
+.Lstp_xb_8_store:
+    mov [rbx + r8], rax
+    pop rax
+    add r8, 8
+    sub rax, 8
+.Lstp_xb_4:
+    cmp rax, 4
+    jb .Lstp_xb_2
+    push rax
+    mov rdx, [rsi]
+    mov eax, [rdx + r8]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xb_4_store
+.Lstp_xb_4_src:
+    mov rdx, [rsi + rcx * 8]
+    xor eax, [rdx + r8]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xb_4_src
+.Lstp_xb_4_store:
+    mov [rbx + r8], eax
+    pop rax
+    add r8, 4
+    sub rax, 4
+.Lstp_xb_2:
+    cmp rax, 2
+    jb .Lstp_xb_1
+    push rax
+    mov rdx, [rsi]
+    mov ax, [rdx + r8]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xb_2_store
+.Lstp_xb_2_src:
+    mov rdx, [rsi + rcx * 8]
+    xor ax, [rdx + r8]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xb_2_src
+.Lstp_xb_2_store:
+    mov [rbx + r8], ax
+    pop rax
+    add r8, 2
+    sub rax, 2
+.Lstp_xb_1:
+    test rax, rax
+    jz .Lstp_xb_done
+    mov rdx, [rsi]
+    mov al, [rdx + r8]
+    mov ecx, 1
+    cmp rdi, 1
+    jbe .Lstp_xb_1_store
+.Lstp_xb_1_src:
+    mov rdx, [rsi + rcx * 8]
+    xor al, [rdx + r8]
+    inc rcx
+    cmp rcx, rdi
+    jb .Lstp_xb_1_src
+.Lstp_xb_1_store:
+    mov [rbx + r8], al
+.Lstp_xb_done:
+    vzeroupper
+    pop r8
+    ret
+***
+// AVX2 strided row copy: rows rows of geom[2] >= 32 bytes, row i from
+// src + i*geom[1] to out + i*geom[0]; geom[0] = out pitch, geom[1] = src pitch.
+// Rows must not overlap. The caller MUST check stp_gf256_amd64_avx2 first.
+// rbx=out, rsi=src, rdi=geom, rbp=rows. 32-byte chunks and an overlapping last
+// chunk per row, VEX at any alignment. One call pays the AC toggle for every
+// row (popf is slow), and only when AC is set; AC and DF are preserved,
+// arithmetic flags are scratch. YMM0..1, rax and rcx are volatile; vzeroupper on exit.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_copy_rows_avx2(@n8 out; @n8 src; @n64 geom; n64 rows;)
+***
+    pushfq
+    test dword ptr [rsp], 262144
+    jz .Lstp_cr_go
+    push qword ptr [rsp]
+    and qword ptr [rsp], -262145
+    popfq
+.Lstp_cr_go:
+    push rbx
+    push rsi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    mov r10, [rdi]
+    mov r11, [rdi + 8]
+    mov r9, [rdi + 16]
+    test rbp, rbp
+    jz .Lstp_cr_done
+.Lstp_cr_row:
+    xor r8d, r8d
+    lea rax, [r9 - 32]
+.Lstp_cr_64:
+    lea rcx, [r8 + 32]
+    cmp rcx, rax
+    jae .Lstp_cr_32
+    vmovdqu ymm0, ymmword ptr [rsi + r8]
+    vmovdqu ymm1, ymmword ptr [rsi + r8 + 32]
+    vmovdqu ymmword ptr [rbx + r8], ymm0
+    vmovdqu ymmword ptr [rbx + r8 + 32], ymm1
+    add r8, 64
+    jmp .Lstp_cr_64
+.Lstp_cr_32:
+    cmp r8, rax
+    jae .Lstp_cr_tail
+    vmovdqu ymm0, ymmword ptr [rsi + r8]
+    vmovdqu ymmword ptr [rbx + r8], ymm0
+.Lstp_cr_tail:
+    vmovdqu ymm0, ymmword ptr [rsi + rax]
+    vmovdqu ymmword ptr [rbx + rax], ymm0
+    add rbx, r10
+    add rsi, r11
+    dec rbp
+    jnz .Lstp_cr_row
+.Lstp_cr_done:
+    vzeroupper
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rsi
+    pop rbx
+    test dword ptr [rsp], 262144
+    jz .Lstp_cr_fast
+    popfq
+    ret
+.Lstp_cr_fast:
+    lea rsp, [rsp + 8]
+    ret
+***
+// AVX2 usable: CPUID AVX, OSXSAVE and AVX2, and XGETBV XMM|YMM state enabled.
+// No mutable feature cache here; callers probe once and keep the answer.
+// allow=0 masks the feature off for tests.
+#vulgā prōcēdūra compīlāta stp_gf256_amd64_avx2(n64 allow; -> n64;)
+***
+    pushfq
+    push rsi
+    push rdi
+    mov rsi, rbx
+    xor edi, edi
+    mov eax, 1
+    cpuid
+    mov eax, ecx
+    and eax, 0x18000000
+    cmp eax, 0x18000000
+    jne .Lstp_gf_no_avx2
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lstp_gf_no_avx2
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    shr ebx, 5
+    and ebx, 1
+    mov edi, ebx
+.Lstp_gf_no_avx2:
+    and rsi, rdi
+    mov rbx, rsi
+    pop rdi
+    pop rsi
+    popfq
+    ret
+***
 // CPUID is baseline AMD64. No mutable feature cache; allow=0 masks the feature
 // off for tests without ever executing optional instructions on unsupported CPUs.
 #vulgā prōcēdūra compīlāta stp_gf256_amd64_ssse3(n64 allow; -> n64;)

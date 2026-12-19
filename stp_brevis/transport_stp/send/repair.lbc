@@ -5,6 +5,7 @@
 #invocā "../statistics.lbc"
 #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info; #vulgā Stp_Startup_Retain_Info; #vulgā Stp_Risk_Trace;
 #invocā "framing.lbc"
+#invocā "../memory.lbc"
 #vulgā Stp_Send_Queue; #vulgā Stp_Send_Account;
 #vulgā Stp_Send_Source;
 #vulgā Stp_Send_Unit;
@@ -136,46 +137,91 @@
    } #refer 0;
 }
 #vulgā plexus Stp_Send_Tag { n64 valid; n64 seq; n64 package; n64 first; n64 count; n64 duplicate; n64 outcomes; n64 loss_bits; }
+// The paged tag window (Rust PacketTags, PACKETS_WAITING_ACK_CAPACITY): 262144
+// slots in chunks of STP_TAG_CHUNK tags, each allocated from memory on its first
+// commit and freed once the ordered tail is past it (stp_send_tag_pages_release),
+// so only what is in flight holds memory. chunk[k] holds ring slots from k*CHUNK.
+#vulgā prius STP_TAG_WINDOW = 262144;
+#vulgā prius STP_TAG_CHUNK = 256; // Rust PacketTags page: 256 tags
+#vulgā plexus Stp_Send_Tag_Pages { [1024]n64 chunk; @n8 memory; n64 released; n64 chunks; n64 refusals; }
+// Slot of seq: flat (tags, slots) when pages is 0, else paged (slots is the window).
+// make: allocate a missing chunk (commit). 0: no slot (no memory, or never committed).
+prōcēdūra tag_at(@Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 seq; n1 make; -> @Stp_Send_Tag;)
+{
+   sī pages==0 { #refer stp_send_at<Stp_Send_Tag,>(tags, seq ? slots,); }
+   n64 i=seq ? STP_TAG_WINDOW; n64 k=i/STP_TAG_CHUNK; @Stp_Send_Tag c=(@Stp_Send_Tag)pages.chunk[k]%;
+   sī c==0 {
+      sī make==0 || pages.memory%==0 { #refer 0; }
+      c=(@Stp_Send_Tag)stp_memory_alloc((@Stp_Memory)pages.memory%,STP_TAG_CHUNK*quot_octētī(Stp_Send_Tag),);
+      sī c==0 { pages.refusals%+=1; #refer 0; }
+      pages.chunk[k]%=(n64)c; pages.chunks%+=1;
+   }
+   #refer stp_send_at<Stp_Send_Tag,>(c, i ? STP_TAG_CHUNK,);
+}
+// The slot for seq exists or was just allocated (stalls the send gate when memory refuses).
+#vulgā prōcēdūra stp_send_tag_pages_room(@Stp_Send_Tag_Pages pages; n64 seq; -> n1;)
+{ #refer (n1)(tag_at(0,STP_TAG_WINDOW,pages,seq,1,)!=0); }
+// Free every chunk wholly below end. Every sequence below end must be finalized.
+#vulgā prōcēdūra stp_send_tag_pages_release(@Stp_Send_Tag_Pages pages; n64 end;)
+{
+   sī end>pages.released%+STP_TAG_WINDOW { pages.released%=(end-STP_TAG_WINDOW) & (0-STP_TAG_CHUNK); }
+   dum pages.released%+STP_TAG_CHUNK<=end {
+      n64 k=(pages.released% ? STP_TAG_WINDOW)/STP_TAG_CHUNK;
+      sī pages.chunk[k]% { stp_memory_free((@Stp_Memory)pages.memory%,(@n8)pages.chunk[k]%,); pages.chunk[k]%=0; pages.chunks%-=1; }
+      pages.released%+=STP_TAG_CHUNK;
+   }
+}
+#vulgā prōcēdūra stp_send_tag_pages_free(@Stp_Send_Tag_Pages pages;)
+{
+   dum n64 k=0; k<1024 { sī pages.chunk[k]% { stp_memory_free((@Stp_Memory)pages.memory%,(@n8)pages.chunk[k]%,); pages.chunk[k]%=0; } k+=1; }
+   pages.chunks%=0; pages.released%=0;
+}
 // One coded-unit owner per datagram in the shipped (non-interleave) scheduler.
 // Retain exactly 262144 packet slots for upstream's history horizon. Smaller caller
 // arrays are valid bounded-resource operation but evict feedback earlier.
 #vulgā prōcēdūra stp_send_tags_init(@Stp_Send_Tag tags; n64 slots;)
-{ dum n64 i = 0; i < slots { stp_send_at<Stp_Send_Tag,>(tags, i,).valid% = 0; i += 1; } }
+{ sī tags==0 { #refer; } dum n64 i = 0; i < slots { stp_send_at<Stp_Send_Tag,>(tags, i,).valid% = 0; i += 1; } }
 // width: source bytes per packet of the unit, kept in outcomes bits 32..63 (no
 // extra slot memory) for the app-visible confirmed-bytes counter.
-#vulgā prōcēdūra stp_send_tag_commit(@Stp_Send_Tag tags; n64 slots; n64 seq; n64 package; n64 ordinal; n64 width; -> n1;)
+prōcēdūra tag_commit(@Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 seq; n64 package; n64 ordinal; n64 width; -> n1;)
 {
    sī slots == 0 || ordinal > 0xffff_ffff { #refer 0; } sī width > 0xffff_ffff { width = 0; }
-   @Stp_Send_Tag t = stp_send_at<Stp_Send_Tag,>(tags, seq ? slots,);
+   @Stp_Send_Tag t = tag_at(tags, slots, pages, seq, 1,); sī t == 0 { #refer 0; }
    sī t.valid% != 0 && t.seq% == seq {
       sī t.package% != package || t.first% + t.count% != ordinal { #refer 0; } t.count% += 1; #refer 1;
    }
    t.valid% = 1; t.seq% = seq; t.package% = package; t.first% = ordinal; t.count% = 1; t.duplicate% = 0; t.outcomes% = width << 32; t.loss_bits% = 0; #refer 1;
 }
-#vulgā prōcēdūra stp_send_tag_duplicate(@Stp_Send_Tag tags; n64 slots; n64 seq;)
+#vulgā prōcēdūra stp_send_tag_commit(@Stp_Send_Tag tags; n64 slots; n64 seq; n64 package; n64 ordinal; n64 width; -> n1;)
+{ #refer tag_commit(tags,slots,0,seq,package,ordinal,width,); }
+prōcēdūra tag_duplicate(@Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 seq;)
 {
-   sī slots == 0 { #refer; } @Stp_Send_Tag t = stp_send_at<Stp_Send_Tag,>(tags, seq ? slots,);
-   sī t.valid% != 0 && t.seq% == seq { t.duplicate% = 1; }
+   sī slots == 0 { #refer; } @Stp_Send_Tag t = tag_at(tags, slots, pages, seq, 0,);
+   sī t != 0 && t.valid% != 0 && t.seq% == seq { t.duplicate% = 1; }
 }
+#vulgā prōcēdūra stp_send_tag_duplicate(@Stp_Send_Tag tags; n64 slots; n64 seq;)
+{ tag_duplicate(tags,slots,0,seq,); }
 // Ownership mapping is identical for commit, positive receipt and finalization.
-#vulgā prōcēdūra stp_send_tag_owner(@Stp_Send_Tag tags; n64 slots; n64 seq; -> @Stp_Send_Tag;)
+prōcēdūra tag_owner(@Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 seq; -> @Stp_Send_Tag;)
 {
    sī slots==0 { #refer 0; }
-   @Stp_Send_Tag t=stp_send_at<Stp_Send_Tag,>(tags,seq ? slots,);
-   sī t.valid% && t.seq%==seq { #refer t; }
+   @Stp_Send_Tag t=tag_at(tags,slots,pages,seq,0,);
+   sī t!=0 && t.valid% && t.seq%==seq { #refer t; }
    sī seq==0 { #refer 0; }
-   t=stp_send_at<Stp_Send_Tag,>(tags,(seq-1) ? slots,);
-   sī t.valid% && t.seq%==seq-1 && t.duplicate% { #refer t; }
+   t=tag_at(tags,slots,pages,seq-1,0,);
+   sī t!=0 && t.valid% && t.seq%==seq-1 && t.duplicate% { #refer t; }
    #refer 0;
 }
+#vulgā prōcēdūra stp_send_tag_owner(@Stp_Send_Tag tags; n64 slots; n64 seq; -> @Stp_Send_Tag;)
+{ #refer tag_owner(tags,slots,0,seq,); }
 // outcomes bits0..1: duplicate finalizations; bit2: finalization done;
 // bit3: positive receipt already counted; bit4: counted for the app ledger
 // (even when the unit is gone); bits 32..63: packet width (stp_send_tag_commit).
 // Keep tags for late positive receipts.
-#vulgā prōcēdūra stp_send_tag_received(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; -> n1;)
+prōcēdūra tag_received(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 latest; n64 seq; -> n1;)
 {
    stp_send_reclaim(q,); sī slots==0 || seq>latest || latest-seq>=slots { #refer 0; }
-   @Stp_Send_Tag t=stp_send_tag_owner(tags,slots,seq,); sī t==0 { #refer 0; }
+   @Stp_Send_Tag t=tag_owner(tags,slots,pages,seq,); sī t==0 { #refer 0; }
    sī (t.outcomes% & 16)==0 { t.outcomes%|=16; stp_send_delivery_count(q,t.count%,t.count%*(t.outcomes%>>32),); }
    sī t.outcomes% & 8 { #refer 0; }
    dum n64 i=q.unit_live%; i<q.unit_count% { @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
@@ -185,16 +231,31 @@
          stp_send_delay_done(q,i,); #refer 1; } i=u.pool_next%;
    } #refer 0;
 }
-#vulgā prōcēdūra stp_send_tag_finalize(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; n1 lost; -> n1;)
+#vulgā prōcēdūra stp_send_tag_received(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; -> n1;)
+{ #refer tag_received(q,tags,slots,0,latest,seq,); }
+prōcēdūra tag_finalize(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 latest; n64 seq; n1 lost; -> n1;)
 {
    sī slots == 0 || seq > latest || latest - seq >= slots { #refer 0; }
-   @Stp_Send_Tag t=stp_send_tag_owner(tags,slots,seq,); sī t==0 { #refer 0; }
+   @Stp_Send_Tag t=tag_owner(tags,slots,pages,seq,); sī t==0 { #refer 0; }
    n64 which=1; sī t.seq%!=seq { which=2; }
    sī t.outcomes% & 4 { #refer 0; }
    sī t.duplicate% {
       sī t.outcomes% & which { #refer 0; } t.outcomes% |= which; sī lost { t.loss_bits% |= which; }
       sī (t.outcomes% & 3) != 3 { #refer 1; } lost = t.loss_bits% == 3;
    }
-   t.outcomes% |= 4; n1 received=0; sī lost==0 { received=stp_send_tag_received(q,tags,slots,latest,seq,); }
+   t.outcomes% |= 4; n1 received=0; sī lost==0 { received=tag_received(q,tags,slots,pages,latest,seq,); }
    n1 finalized=stp_send_finalize(q,t.package%,t.first%,t.count%,lost,); #refer received || finalized;
 }
+#vulgā prōcēdūra stp_send_tag_finalize(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; n1 lost; -> n1;)
+{ #refer tag_finalize(q,tags,slots,0,latest,seq,lost,); }
+// The policy's own tag window: paged (Stp_Send_Policy.tag_pages) when its tag array is 0.
+#vulgā prōcēdūra stp_send_ptag_commit(@Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 seq; n64 package; n64 ordinal; n64 width; -> n1;)
+{ sī tags { pages=0; } #refer tag_commit(tags,slots,pages,seq,package,ordinal,width,); }
+#vulgā prōcēdūra stp_send_ptag_duplicate(@Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 seq;)
+{ sī tags { pages=0; } tag_duplicate(tags,slots,pages,seq,); }
+#vulgā prōcēdūra stp_send_ptag_owner(@Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 seq; -> @Stp_Send_Tag;)
+{ sī tags { pages=0; } #refer tag_owner(tags,slots,pages,seq,); }
+#vulgā prōcēdūra stp_send_ptag_received(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 latest; n64 seq; -> n1;)
+{ sī tags { pages=0; } #refer tag_received(q,tags,slots,pages,latest,seq,); }
+#vulgā prōcēdūra stp_send_ptag_finalize(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; @Stp_Send_Tag_Pages pages; n64 latest; n64 seq; n1 lost; -> n1;)
+{ sī tags { pages=0; } #refer tag_finalize(q,tags,slots,pages,latest,seq,lost,); }

@@ -44,7 +44,7 @@ prōcēdūra clear(@Stp_Connection_Setup w; @n8 data; n64 bytes; -> n1;)
       n1 done=0;
       sī w.span%==0 { done=clear(w,(@n8)q.sources%,q.source_count%*quot_octētī(Stp_Send_Source),); }
       aliter sī w.span%==1 { done=clear(w,(@n8)q.units%,q.unit_count%*quot_octētī(Stp_Send_Unit),); }
-      aliter sī w.span%==2 { done=clear(w,(@n8)q.tags%,q.tag_count%*quot_octētī(Stp_Send_Tag),); }
+      aliter sī w.span%==2 { done=1; sī q.tags% { done=clear(w,(@n8)q.tags%,q.tag_count%*quot_octētī(Stp_Send_Tag),); } }
       aliter sī w.span%==3 { done=clear(w,(@n8)stp_send_at<Stp_Send_Policy,>(cfg.policies%,w.queue%,),quot_octētī(Stp_Send_Policy),); }
       aliter sī w.span%==4 { done=clear(w,(@n8)stp_send_at<Stp_Send_Queue,>(cfg.queues%,w.queue%,),quot_octētī(Stp_Send_Queue),); }
       aliter sī w.span%==5 { done=clear(w,cfg.codec_work%+(@n8)(w.queue%*quot_octētī(Stp_Wh_Work)),quot_octētī(Stp_Wh_Work),); }
@@ -84,7 +84,7 @@ prōcēdūra release_range(@Stp_Memory m; n64 lo; n64 hi; @n8 data; n64 bytes; -
    (ok,lo,hi,)=release_range(m,lo,hi,cfg.prepared_slots%,stp_connection_rx_slots(cfg,)*quot_octētī(Stp_Rx_Slot),); okay&=ok;
    dum n64 q=0; q<cfg.queue_count% { @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,q,); (ok,lo,hi,)=release_range(m,lo,hi,(@n8)a.sources%,a.source_count%*quot_octētī(Stp_Send_Source),); okay&=ok; q+=1; }
    dum n64 q=0; q<cfg.queue_count% { @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,q,); (ok,lo,hi,)=release_range(m,lo,hi,(@n8)a.units%,a.unit_count%*quot_octētī(Stp_Send_Unit),); okay&=ok; q+=1; }
-   dum n64 q=0; q<cfg.queue_count% { @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,q,); (ok,lo,hi,)=release_range(m,lo,hi,(@n8)a.tags%,a.tag_count%*quot_octētī(Stp_Send_Tag),); okay&=ok; q+=1; }
+   dum n64 q=0; q<cfg.queue_count% { @Stp_Connection_Queue_Config a=stp_send_at<Stp_Connection_Queue_Config,>(cfg.queue_configs%,q,); sī a.tags% { (ok,lo,hi,)=release_range(m,lo,hi,(@n8)a.tags%,a.tag_count%*quot_octētī(Stp_Send_Tag),); okay&=ok; } q+=1; }
    (ok,lo,hi,)=release_range(m,lo,hi,(@n8)cfg.policies%,cfg.queue_count%*quot_octētī(Stp_Send_Policy),); okay&=ok;
    (ok,lo,hi,)=release_range(m,lo,hi,(@n8)cfg.queues%,cfg.queue_count%*quot_octētī(Stp_Send_Queue),); okay&=ok;
    (ok,lo,hi,)=release_range(m,lo,hi,cfg.codec_work%,cfg.queue_count%*quot_octētī(Stp_Wh_Work),); okay&=ok;
