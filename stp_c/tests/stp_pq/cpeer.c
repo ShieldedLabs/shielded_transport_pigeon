@@ -1,0 +1,291 @@
+/*
+ * cpeer.c -- pqIK3 interop peer on the C core, the counterpart of the Rust
+ * scratch example pq_peer (tests/stp_pq/interop.sh builds both):
+ *
+ *   cpeer server PORT SEED_HEX [SECONDS]         listen on the pqIK3 identity of
+ *                                                SEED on [::]:PORT, echo messages
+ *   cpeer client PORT SEED_HEX PEER_SEED_HEX|PEER_ID_HEX N SIZE
+ *                                                connect from SEED to [::1]:PORT,
+ *                                                the identity of PEER_SEED (id only,
+ *                                                so a KeyFetch runs first), send N
+ *                                                messages, check every echo
+ * SEED_HEX is a 128-byte identity seed. SIZE 0 = sizes 1 + (i*7919)%60000.
+ * A message STP reports dropped (SENT delivered=false) is sent again, as is
+ * the one in flight when a self-migration (PQ_MIGRATE_MS=interval) replaced
+ * the association. The server likewise resends dropped echoes.
+ * CPEER_APPS=N (1..64) configures N application ids: N-1 unknown ones
+ * (0x5100000000000000 + i) then CX_STP_MAGIC2_CURSUS, so a client offers
+ * the common id in slot N (pqIK3 offers up to 64). The client prints
+ * MAGIC2 <negotiated id>.
+ */
+#define _GNU_SOURCE
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cx_stp.h"
+#include "cx_stp_server.h"
+#include "cx_platform.h"
+#include "cx_pq3.h"
+
+static cx_stp *s;
+static bool server, connected, failed;
+static int fetch_failed;
+static cx_link_id link_id;
+static uint32_t gen;
+static uint8_t *want, *got;
+static size_t want_n, got_n;
+static uint64_t handle;
+static bool resend, echoed;
+static uint64_t msgs, bytes, resends, migrations;
+
+static void hexs(char *o, const uint8_t *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) sprintf(o + 2 * i, "%02x", b[i]);
+}
+
+static int seed_of(const char *h, uint8_t s128[128])
+{
+    if (strlen(h) != 256) return -1;
+    for (int i = 0; i < 128; i++) {
+        unsigned v;
+        if (sscanf(h + 2 * i, "%2x", &v) != 1) return -1;
+        s128[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+static void message(uint8_t *m, size_t len, uint64_t seed)
+{
+    uint64_t x = (seed * 0x9E3779B97F4A7C15ull) | 1;
+    for (size_t i = 0; i < len; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        m[i] = (uint8_t)x;
+    }
+}
+
+/* server: echoes in flight, resent when STP reports them dropped (the
+ * Rust client does not resend) */
+#define ECHO_MAX 256
+static struct echo { uint64_t handle; cx_link_id link; uint32_t gen; uint8_t *m; size_t n; bool again; } echoes[ECHO_MAX];
+
+static void echo_send(cx_link_id link, uint32_t g, uint8_t *m, size_t n)
+{
+    for (int i = 0; i < ECHO_MAX; i++)
+        if (!echoes[i].m) {
+            if (cx_stp_send(s, link, g, m, n, &echoes[i].handle) != CX_OK) break;
+            echoes[i] = (struct echo){ echoes[i].handle, link, g, m, n, false };
+            return;
+        }
+    free(m);
+}
+
+static void echo_resend(void)
+{
+    for (int i = 0; i < ECHO_MAX; i++)
+        if (echoes[i].m && echoes[i].again) {
+            struct echo e = echoes[i];
+            memset(&echoes[i], 0, sizeof echoes[i]);
+            resends++;
+            echo_send(e.link, e.gen, e.m, e.n);
+        }
+}
+
+static void on_event(void *ctx, cx_stp_event *ev)
+{
+    (void)ctx;
+    char hx[129];
+    switch (ev->kind) {
+    case CX_STP_EV_CONNECTED:
+        if (connected && !server) {             /* a self-migration's successor */
+            migrations++;
+            resend = true;                      /* the old generation's message may be lost */
+        }
+        if (!server) printf("MAGIC2 %016llx\n", (unsigned long long)ev->magic2);
+        connected = true;
+        link_id = ev->link;
+        gen = ev->generation;
+        hexs(hx, ev->handshake_hash, 32);
+        printf("CONNECTED link %u hash %s\n", ev->link, hx);
+        break;
+    case CX_STP_EV_CONNECT_FAILED:
+        if (ev->reason == CX_STP_R_KEY_FETCH_FAILED) fetch_failed++;
+        failed = true;
+        printf("CONNECT FAILED reason %d\n", (int)ev->reason);
+        break;
+    case CX_STP_EV_DISCONNECTED:
+        printf("DISCONNECTED reason %d\n", (int)ev->reason);
+        if (!server && ev->reason != CX_STP_R_REPLACED) failed = true;
+        break;
+    case CX_STP_EV_MESSAGE:
+        msgs++;
+        bytes += ev->msg_len;
+        if (server) {
+            echo_send(ev->link, ev->generation, ev->msg, ev->msg_len);
+        } else {
+            free(got);
+            got = ev->msg;
+            got_n = ev->msg_len;
+            echoed = true;
+        }
+        break;
+    case CX_STP_EV_SENT:
+        if (!server && ev->send_handle == handle && !ev->delivered) resend = true;
+        if (server)
+            for (int i = 0; i < ECHO_MAX; i++)
+                if (echoes[i].m && echoes[i].handle == ev->send_handle && echoes[i].link == ev->link) {
+                    if (ev->delivered) { free(echoes[i].m); memset(&echoes[i], 0, sizeof echoes[i]); }
+                    else echoes[i].again = true;
+                    break;
+                }
+        break;
+    default:
+        break;
+    }
+    fflush(stdout);
+}
+
+static void step(cx_ns cap)
+{
+    struct pollfd fds[16];
+    size_t n = cx_stp_pollfds(s, fds, 16);
+    cx_ns now = cx_now(), d = cx_stp_next_deadline(s);
+    if (d > now + cap) d = now + cap;
+    int ms = d <= now ? 0 : (int)((d - now + 999999) / 1000000);
+    (void)poll(fds, n, ms);
+    cx_stp_poll(s, fds, n, cx_now());
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 4) {
+        fprintf(stderr, "usage: cpeer server PORT SEED [SECONDS] | client PORT SEED PEER_SEED N SIZE\n");
+        return 2;
+    }
+    server = strcmp(argv[1], "server") == 0;
+    uint16_t port = (uint16_t)atoi(argv[2]);
+    uint8_t seed[128];
+    if (seed_of(argv[3], seed)) return 2;
+    static cx_pq_identity me, peer;
+    cx_pq_identity_from_seed(&me, seed);
+    char hx[129];
+    hexs(hx, me.pub.id, 32);
+    printf("ID %s\n", hx);
+    cx_stp_config cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.receive_max = 64u << 20;
+    if (getenv("PQ_MIGRATE_MS")) cfg.pq_migrate_ms = (uint32_t)atoi(getenv("PQ_MIGRATE_MS"));
+    static uint64_t apps[64];
+    if (getenv("CPEER_APPS")) {
+        int na = atoi(getenv("CPEER_APPS"));
+        if (na < 1 || na > 64) return 2;
+        for (int i = 0; i < na - 1; i++) apps[i] = 0x5100000000000000ull + (uint64_t)i;
+        apps[na - 1] = CX_STP_MAGIC2_CURSUS;
+        cfg.alpn = apps;
+        cfg.alpn_n = (uint32_t)na;
+    }
+    if (cx_stp_new(&cfg, on_event, NULL, &s) != CX_OK) return 1;
+    if (server) {
+        cx_stp_listen_config lc;
+        memset(&lc, 0, sizeof lc);
+        lc.port = port;
+        if (cx_stp_listen(s, &lc) != CX_OK || !cx_stp_try_listen_pq(s, seed)) return 1;
+        printf("LISTENING %u\n", port);
+        fflush(stdout);
+        cx_ns end = cx_now() + (cx_ns)((argc > 4 ? atof(argv[4]) : 60.0) * 1e9);
+        while (cx_now() < end) {
+            step(CX_MS(200));
+            echo_resend();
+        }
+        cx_stp_server_stats st;
+        cx_stp_server_stats_get(s, &st);
+        printf("SERVER DONE handshakes %llu pq %llu keyfetch %llu messages %llu bytes %llu resent %llu\n",
+               (unsigned long long)st.handshakes, (unsigned long long)st.pq_handshakes,
+               (unsigned long long)st.pq_keyfetch_answered, (unsigned long long)msgs,
+               (unsigned long long)bytes, (unsigned long long)resends);
+        cx_stp_destroy(s);
+        return 0;
+    }
+    if (argc < 7) return 2;
+    uint8_t pseed[128];
+    if (strlen(argv[4]) == 64) {                /* the peer's 32-byte pqIK3 id itself */
+        for (int i = 0; i < 32; i++) {
+            unsigned v;
+            if (sscanf(argv[4] + 2 * i, "%2x", &v) != 1) return 2;
+            peer.pub.id[i] = (uint8_t)v;
+        }
+    } else {
+        if (seed_of(argv[4], pseed)) return 2;
+        cx_pq_identity_from_seed(&peer, pseed);
+    }
+    int n = atoi(argv[5]);
+    size_t size = (size_t)atol(argv[6]);
+    cx_endpoint ep;
+    memset(&ep, 0, sizeof ep);
+    ep.host.a[15] = 1; /* ::1 */
+    ep.port = port;
+    memcpy(ep.key, peer.pub.id, 32);
+    cx_ns t0 = cx_now();
+    if (cx_stp_connect_pq(s, &ep, seed, &link_id) != CX_OK) return 1;
+    /* the KeyFetchRequest is sent once (PROTOCOL.md KeyFetch); under loss
+     * the application retries */
+    for (;;) {
+        while (!connected && !failed && cx_now() < t0 + CX_SEC(40)) step(CX_MS(100));
+        if (connected || !failed || fetch_failed == 0 || fetch_failed > 3) break;
+        printf("KEYFETCH RETRY %d\n", fetch_failed);
+        failed = false;
+        if (cx_stp_connect_pq(s, &ep, seed, &link_id) != CX_OK) return 1;
+    }
+    if (!connected) {
+        printf("CONNECT %s\n", failed ? "FAILED" : "TIMEOUT");
+        return 1;
+    }
+    printf("CONNECTED in %.3f s\n", (double)(cx_now() - t0) / 1e9);
+    cx_ns t1 = cx_now();
+    int ok = 0;
+    want = malloc(60001);
+    for (int i = 0; i < n && !failed; i++) {
+        want_n = size ? size : 1 + ((size_t)i * 7919) % 60000;
+        if (want_n > 60001) want = realloc(want, want_n);
+        message(want, want_n, (uint64_t)i + 1);
+        bool match = false, first = true;
+        resend = true;
+        cx_ns until = cx_now() + CX_SEC(20), again = 0;
+        while (!match && !failed && cx_now() < until) {
+            /* also resend when no echo came for 2 s: the echo itself may have
+             * been dropped on the way back */
+            if (!resend && cx_now() >= again) resend = true;
+            if (resend) {
+                cx_err e = cx_stp_send(s, link_id, gen, want, want_n, &handle);
+                if (e == CX_OK) {
+                    resend = false;
+                    if (!first) resends++;
+                    first = false;
+                    again = cx_now() + CX_SEC(2);
+                } else if (e != CX_E_AGAIN) {
+                    printf("SEND ERROR %d\n", (int)e);
+                    failed = true;
+                    break;
+                }
+            }
+            echoed = false;
+            step(CX_MS(20));
+            /* an echo of an earlier copy of a previous message is stale */
+            if (echoed && got_n == want_n && memcmp(got, want, want_n) == 0) match = true;
+        }
+        if (match) ok++;
+        else { printf("ECHO TIMEOUT message %d len %zu\n", i, want_n); break; }
+    }
+    cx_stp_stats lst;
+    memset(&lst, 0, sizeof lst);
+    (void)cx_stp_get_stats(s, link_id, &lst);
+    printf("CLIENT DONE echoes %d/%d in %.3f s (%llu resends, %llu migrations, tu %u, piece trains %llu abandoned %llu)\n", ok, n,
+           (double)(cx_now() - t1) / 1e9, (unsigned long long)resends, (unsigned long long)migrations,
+           (unsigned)lst.tu_out, (unsigned long long)lst.pq_piece_trains, (unsigned long long)lst.pq_piece_trains_abandoned);
+    cx_stp_destroy(s);
+    free(want);
+    free(got);
+    return ok == n ? 0 : 1;
+}

@@ -1,0 +1,954 @@
+E std 2 64 7 0 rep=f3d285c688aefd81 big=5a95665ce736f24b
+D1 std 2 64 7 0 ok=1 used=2 eq=1
+D3 std 2 64 7 0 ok=1 pushed=2 steps=5 eq=1
+J std 2 64 7 0 steps=7 rep=f3d285c688aefd81
+P std 2 64 7 0 steps=2 sym=0
+E pq 2 64 0 0 rep=a79b33d91edc2bca big=dc6eea04d30e7283
+D1 pq 2 64 0 0 ok=1 used=2 eq=1
+D3 pq 2 64 0 0 ok=1 pushed=2 steps=5 eq=1
+J pq 2 64 0 0 steps=7 rep=a79b33d91edc2bca
+P pq 2 64 0 0 steps=2 sym=0
+E std 2 64 10 3 rep=c65924f72b0c7130 big=219ec416780e3774
+D1 std 2 64 10 3 ok=1 used=2 eq=1
+D3 std 2 64 10 3 ok=1 pushed=2 steps=5 eq=1
+J std 2 64 10 3 steps=7 rep=c65924f72b0c7130
+P std 2 64 10 3 steps=2 sym=0
+E pq 2 64 0 3 rep=a79b33d91edc2bca big=dc6eea04d30e7283
+D1 pq 2 64 0 3 ok=1 used=2 eq=1
+D3 pq 2 64 0 3 ok=1 pushed=2 steps=5 eq=1
+J pq 2 64 0 3 steps=7 rep=a79b33d91edc2bca
+P pq 2 64 0 3 steps=2 sym=0
+E std 2 64 27 20 rep=d4ecd2a5a1824c11 big=84a53160483cf35b
+D1 std 2 64 27 20 ok=1 used=2 eq=1
+D3 std 2 64 27 20 ok=1 pushed=2 steps=5 eq=1
+J std 2 64 27 20 steps=7 rep=d4ecd2a5a1824c11
+P std 2 64 27 20 steps=2 sym=0
+E pq 2 64 0 20 rep=a79b33d91edc2bca big=dc6eea04d30e7283
+D1 pq 2 64 0 20 ok=1 used=2 eq=1
+D3 pq 2 64 0 20 ok=1 pushed=2 steps=5 eq=1
+J pq 2 64 0 20 steps=7 rep=a79b33d91edc2bca
+P pq 2 64 0 20 steps=2 sym=0
+E std 2 1216 0 0 rep=cdfb8da339f47edb big=9169f4a9a9442759
+D1 std 2 1216 0 0 ok=1 used=2 eq=1
+D3 std 2 1216 0 0 ok=1 pushed=2 steps=3 eq=1
+J std 2 1216 0 0 steps=2 rep=cdfb8da339f47edb
+P std 2 1216 0 0 steps=1 sym=1
+E pq 2 1216 0 0 rep=70c4d517d7a48db3 big=9a53a101a142307c
+D1 pq 2 1216 0 0 ok=1 used=2 eq=1
+D3 pq 2 1216 0 0 ok=1 pushed=2 steps=3 eq=1
+J pq 2 1216 0 0 steps=2 rep=70c4d517d7a48db3
+P pq 2 1216 0 0 steps=1 sym=1
+E std 2 1216 3 3 rep=1e4a0f468740bf22 big=4511f7763d3cc0c8
+D1 std 2 1216 3 3 ok=1 used=2 eq=1
+D3 std 2 1216 3 3 ok=1 pushed=2 steps=3 eq=1
+J std 2 1216 3 3 steps=2 rep=1e4a0f468740bf22
+P std 2 1216 3 3 steps=1 sym=1
+E pq 2 1216 0 3 rep=70c4d517d7a48db3 big=9a53a101a142307c
+D1 pq 2 1216 0 3 ok=1 used=2 eq=1
+D3 pq 2 1216 0 3 ok=1 pushed=2 steps=3 eq=1
+J pq 2 1216 0 3 steps=2 rep=70c4d517d7a48db3
+P pq 2 1216 0 3 steps=1 sym=1
+E std 2 1216 20 20 rep=412a55fd397aeac2 big=1b6246e335a87866
+D1 std 2 1216 20 20 ok=1 used=2 eq=1
+D3 std 2 1216 20 20 ok=1 pushed=2 steps=3 eq=1
+J std 2 1216 20 20 steps=2 rep=412a55fd397aeac2
+P std 2 1216 20 20 steps=1 sym=1
+E pq 2 1216 0 20 rep=70c4d517d7a48db3 big=9a53a101a142307c
+D1 pq 2 1216 0 20 ok=1 used=2 eq=1
+D3 pq 2 1216 0 20 ok=1 pushed=2 steps=3 eq=1
+J pq 2 1216 0 20 steps=2 rep=70c4d517d7a48db3
+P pq 2 1216 0 20 steps=1 sym=1
+E std 3 64 7 0 rep=ad18a40c0fa4f0eb big=136d5f7d637aa034
+D1 std 3 64 7 0 ok=1 used=3 eq=1
+D3 std 3 64 7 0 ok=1 pushed=3 steps=5 eq=1
+J std 3 64 7 0 steps=7 rep=ad18a40c0fa4f0eb
+P std 3 64 7 0 steps=2 sym=0
+E pq 3 64 0 0 rep=ef3c47e0ded85fd6 big=58f94edea7d7c24b
+D1 pq 3 64 0 0 ok=1 used=3 eq=1
+D3 pq 3 64 0 0 ok=1 pushed=3 steps=5 eq=1
+J pq 3 64 0 0 steps=7 rep=ef3c47e0ded85fd6
+P pq 3 64 0 0 steps=2 sym=0
+E std 3 64 10 3 rep=666f830abb957ec2 big=3211e8f797df8cc2
+D1 std 3 64 10 3 ok=1 used=3 eq=1
+D3 std 3 64 10 3 ok=1 pushed=3 steps=10 eq=1
+J std 3 64 10 3 steps=7 rep=666f830abb957ec2
+P std 3 64 10 3 steps=2 sym=0
+E pq 3 64 0 3 rep=ef3c47e0ded85fd6 big=58f94edea7d7c24b
+D1 pq 3 64 0 3 ok=1 used=3 eq=1
+D3 pq 3 64 0 3 ok=1 pushed=3 steps=10 eq=1
+J pq 3 64 0 3 steps=7 rep=ef3c47e0ded85fd6
+P pq 3 64 0 3 steps=2 sym=0
+E std 3 64 27 20 rep=3af76afbe6f23541 big=8c9c4ad3d2d985b3
+D1 std 3 64 27 20 ok=1 used=3 eq=1
+D3 std 3 64 27 20 ok=1 pushed=3 steps=5 eq=1
+J std 3 64 27 20 steps=7 rep=3af76afbe6f23541
+P std 3 64 27 20 steps=2 sym=0
+E pq 3 64 0 20 rep=ef3c47e0ded85fd6 big=58f94edea7d7c24b
+D1 pq 3 64 0 20 ok=1 used=3 eq=1
+D3 pq 3 64 0 20 ok=1 pushed=3 steps=5 eq=1
+J pq 3 64 0 20 steps=7 rep=ef3c47e0ded85fd6
+P pq 3 64 0 20 steps=2 sym=0
+E std 3 1216 0 0 rep=47dc7ce635d21b67 big=d10375c503bf6bcb
+D1 std 3 1216 0 0 ok=1 used=3 eq=1
+D3 std 3 1216 0 0 ok=1 pushed=3 steps=3 eq=1
+J std 3 1216 0 0 steps=2 rep=47dc7ce635d21b67
+P std 3 1216 0 0 steps=1 sym=1
+E pq 3 1216 0 0 rep=4d2f5af6bcf58216 big=6d8018a96c0823c9
+D1 pq 3 1216 0 0 ok=1 used=3 eq=1
+D3 pq 3 1216 0 0 ok=1 pushed=3 steps=3 eq=1
+J pq 3 1216 0 0 steps=2 rep=4d2f5af6bcf58216
+P pq 3 1216 0 0 steps=1 sym=1
+E std 3 1216 3 3 rep=c431b170105a56b0 big=f21b7a298c6d70e7
+D1 std 3 1216 3 3 ok=1 used=3 eq=1
+D3 std 3 1216 3 3 ok=1 pushed=3 steps=3 eq=1
+J std 3 1216 3 3 steps=2 rep=c431b170105a56b0
+P std 3 1216 3 3 steps=1 sym=1
+E pq 3 1216 0 3 rep=4d2f5af6bcf58216 big=6d8018a96c0823c9
+D1 pq 3 1216 0 3 ok=1 used=3 eq=1
+D3 pq 3 1216 0 3 ok=1 pushed=3 steps=3 eq=1
+J pq 3 1216 0 3 steps=2 rep=4d2f5af6bcf58216
+P pq 3 1216 0 3 steps=1 sym=1
+E std 3 1216 20 20 rep=898e45787addcc35 big=ad5e1f20beea3260
+D1 std 3 1216 20 20 ok=1 used=3 eq=1
+D3 std 3 1216 20 20 ok=1 pushed=3 steps=3 eq=1
+J std 3 1216 20 20 steps=2 rep=898e45787addcc35
+P std 3 1216 20 20 steps=1 sym=1
+E pq 3 1216 0 20 rep=4d2f5af6bcf58216 big=6d8018a96c0823c9
+D1 pq 3 1216 0 20 ok=1 used=3 eq=1
+D3 pq 3 1216 0 20 ok=1 pushed=3 steps=3 eq=1
+J pq 3 1216 0 20 steps=2 rep=4d2f5af6bcf58216
+P pq 3 1216 0 20 steps=1 sym=1
+E std 9 64 7 0 rep=3a95eb8a449f5e8b big=66c71874fdeda7ca
+D1 std 9 64 7 0 ok=1 used=9 eq=1
+D3 std 9 64 7 0 ok=1 pushed=9 steps=5 eq=1
+J std 9 64 7 0 steps=7 rep=3a95eb8a449f5e8b
+P std 9 64 7 0 steps=2 sym=0
+E pq 9 64 0 0 rep=07103b27d6a27eaa big=d1bc1903ebb7865c
+D1 pq 9 64 0 0 ok=1 used=9 eq=1
+D3 pq 9 64 0 0 ok=1 pushed=9 steps=5 eq=1
+J pq 9 64 0 0 steps=7 rep=07103b27d6a27eaa
+P pq 9 64 0 0 steps=2 sym=0
+E std 9 64 10 3 rep=4d7d4c4febc8dd94 big=e11e2e8d48da637c
+D1 std 9 64 10 3 ok=1 used=9 eq=1
+D3 std 9 64 10 3 ok=1 pushed=9 steps=10 eq=1
+J std 9 64 10 3 steps=7 rep=4d7d4c4febc8dd94
+P std 9 64 10 3 steps=2 sym=0
+E pq 9 64 0 3 rep=07103b27d6a27eaa big=d1bc1903ebb7865c
+D1 pq 9 64 0 3 ok=1 used=9 eq=1
+D3 pq 9 64 0 3 ok=1 pushed=9 steps=10 eq=1
+J pq 9 64 0 3 steps=7 rep=07103b27d6a27eaa
+P pq 9 64 0 3 steps=2 sym=0
+E std 9 64 27 20 rep=bd9dab6489233009 big=4cb8df943ef18de4
+D1 std 9 64 27 20 ok=1 used=9 eq=1
+D3 std 9 64 27 20 ok=1 pushed=9 steps=10 eq=1
+J std 9 64 27 20 steps=7 rep=bd9dab6489233009
+P std 9 64 27 20 steps=2 sym=0
+E pq 9 64 0 20 rep=07103b27d6a27eaa big=d1bc1903ebb7865c
+D1 pq 9 64 0 20 ok=1 used=9 eq=1
+D3 pq 9 64 0 20 ok=1 pushed=9 steps=10 eq=1
+J pq 9 64 0 20 steps=7 rep=07103b27d6a27eaa
+P pq 9 64 0 20 steps=2 sym=0
+E std 9 1216 0 0 rep=6ef05365efc1732c big=485bbbda2222827c
+D1 std 9 1216 0 0 ok=1 used=9 eq=1
+D3 std 9 1216 0 0 ok=1 pushed=9 steps=3 eq=1
+J std 9 1216 0 0 steps=2 rep=6ef05365efc1732c
+P std 9 1216 0 0 steps=1 sym=1
+E pq 9 1216 0 0 rep=7fdf21d9421a7db9 big=7cc580f38d5b7d7d
+D1 pq 9 1216 0 0 ok=1 used=9 eq=1
+D3 pq 9 1216 0 0 ok=1 pushed=9 steps=3 eq=1
+J pq 9 1216 0 0 steps=2 rep=7fdf21d9421a7db9
+P pq 9 1216 0 0 steps=1 sym=1
+E std 9 1216 3 3 rep=675f45d582e25aae big=ff0a2a75ec05bd0c
+D1 std 9 1216 3 3 ok=1 used=9 eq=1
+D3 std 9 1216 3 3 ok=1 pushed=9 steps=3 eq=1
+J std 9 1216 3 3 steps=2 rep=675f45d582e25aae
+P std 9 1216 3 3 steps=1 sym=1
+E pq 9 1216 0 3 rep=7fdf21d9421a7db9 big=7cc580f38d5b7d7d
+D1 pq 9 1216 0 3 ok=1 used=9 eq=1
+D3 pq 9 1216 0 3 ok=1 pushed=9 steps=3 eq=1
+J pq 9 1216 0 3 steps=2 rep=7fdf21d9421a7db9
+P pq 9 1216 0 3 steps=1 sym=1
+E std 9 1216 20 20 rep=f537cf45af48aaff big=c9a5a0211611f0eb
+D1 std 9 1216 20 20 ok=1 used=9 eq=1
+D3 std 9 1216 20 20 ok=1 pushed=9 steps=3 eq=1
+J std 9 1216 20 20 steps=2 rep=f537cf45af48aaff
+P std 9 1216 20 20 steps=1 sym=1
+E pq 9 1216 0 20 rep=7fdf21d9421a7db9 big=7cc580f38d5b7d7d
+D1 pq 9 1216 0 20 ok=1 used=9 eq=1
+D3 pq 9 1216 0 20 ok=1 pushed=9 steps=3 eq=1
+J pq 9 1216 0 20 steps=2 rep=7fdf21d9421a7db9
+P pq 9 1216 0 20 steps=1 sym=1
+E std 17 64 7 0 rep=105fb7c347daa4a4 big=ce208cbcd6b2a74d
+D1 std 17 64 7 0 ok=1 used=17 eq=1
+D3 std 17 64 7 0 ok=1 pushed=17 steps=5 eq=1
+J std 17 64 7 0 steps=7 rep=105fb7c347daa4a4
+P std 17 64 7 0 steps=2 sym=0
+E pq 17 64 0 0 rep=5cdd578f11ef6763 big=867fbdcd53691da1
+D1 pq 17 64 0 0 ok=1 used=17 eq=1
+D3 pq 17 64 0 0 ok=1 pushed=17 steps=5 eq=1
+J pq 17 64 0 0 steps=7 rep=5cdd578f11ef6763
+P pq 17 64 0 0 steps=2 sym=0
+E std 17 64 10 3 rep=dc359ca99afdb522 big=36244e48ced418e5
+D1 std 17 64 10 3 ok=1 used=17 eq=1
+D3 std 17 64 10 3 ok=1 pushed=17 steps=5 eq=1
+J std 17 64 10 3 steps=7 rep=dc359ca99afdb522
+P std 17 64 10 3 steps=2 sym=0
+E pq 17 64 0 3 rep=5cdd578f11ef6763 big=867fbdcd53691da1
+D1 pq 17 64 0 3 ok=1 used=17 eq=1
+D3 pq 17 64 0 3 ok=1 pushed=17 steps=5 eq=1
+J pq 17 64 0 3 steps=7 rep=5cdd578f11ef6763
+P pq 17 64 0 3 steps=2 sym=0
+E std 17 64 27 20 rep=6544c937cd12bf00 big=8597d3d6ff9f3388
+D1 std 17 64 27 20 ok=1 used=17 eq=1
+D3 std 17 64 27 20 ok=1 pushed=17 steps=10 eq=1
+J std 17 64 27 20 steps=7 rep=6544c937cd12bf00
+P std 17 64 27 20 steps=2 sym=0
+E pq 17 64 0 20 rep=5cdd578f11ef6763 big=867fbdcd53691da1
+D1 pq 17 64 0 20 ok=1 used=17 eq=1
+D3 pq 17 64 0 20 ok=1 pushed=17 steps=10 eq=1
+J pq 17 64 0 20 steps=7 rep=5cdd578f11ef6763
+P pq 17 64 0 20 steps=2 sym=0
+E std 17 1216 0 0 rep=1bb7b7ee3e21fcba big=a9653c7829cc86aa
+D1 std 17 1216 0 0 ok=1 used=17 eq=1
+D3 std 17 1216 0 0 ok=1 pushed=17 steps=3 eq=1
+J std 17 1216 0 0 steps=19 rep=1bb7b7ee3e21fcba
+P std 17 1216 0 0 steps=2 sym=0
+E pq 17 1216 0 0 rep=650ccbaff3acaa16 big=e6a6fd6c2724dd43
+D1 pq 17 1216 0 0 ok=1 used=17 eq=1
+D3 pq 17 1216 0 0 ok=1 pushed=17 steps=3 eq=1
+J pq 17 1216 0 0 steps=19 rep=650ccbaff3acaa16
+P pq 17 1216 0 0 steps=2 sym=0
+E std 17 1216 3 3 rep=f59c437505ceb50c big=cc7fbed01a199532
+D1 std 17 1216 3 3 ok=1 used=17 eq=1
+D3 std 17 1216 3 3 ok=1 pushed=17 steps=3 eq=1
+J std 17 1216 3 3 steps=19 rep=f59c437505ceb50c
+P std 17 1216 3 3 steps=2 sym=0
+E pq 17 1216 0 3 rep=650ccbaff3acaa16 big=e6a6fd6c2724dd43
+D1 pq 17 1216 0 3 ok=1 used=17 eq=1
+D3 pq 17 1216 0 3 ok=1 pushed=17 steps=3 eq=1
+J pq 17 1216 0 3 steps=19 rep=650ccbaff3acaa16
+P pq 17 1216 0 3 steps=2 sym=0
+E std 17 1216 20 20 rep=b8270a7c6ac9bf2a big=ca2dd02e4a4d76cf
+D1 std 17 1216 20 20 ok=1 used=17 eq=1
+D3 std 17 1216 20 20 ok=1 pushed=17 steps=3 eq=1
+J std 17 1216 20 20 steps=19 rep=b8270a7c6ac9bf2a
+P std 17 1216 20 20 steps=2 sym=0
+E pq 17 1216 0 20 rep=650ccbaff3acaa16 big=e6a6fd6c2724dd43
+D1 pq 17 1216 0 20 ok=1 used=17 eq=1
+D3 pq 17 1216 0 20 ok=1 pushed=17 steps=3 eq=1
+J pq 17 1216 0 20 steps=19 rep=650ccbaff3acaa16
+P pq 17 1216 0 20 steps=2 sym=0
+E std 32 64 7 0 rep=d10792a0c478dad7 big=dc6711143c4c149e
+D1 std 32 64 7 0 ok=1 used=32 eq=1
+D3 std 32 64 7 0 ok=1 pushed=32 steps=5 eq=1
+J std 32 64 7 0 steps=7 rep=d10792a0c478dad7
+P std 32 64 7 0 steps=2 sym=0
+E pq 32 64 0 0 rep=e0ed24b20f1b2cc0 big=e00cd00842b55531
+D1 pq 32 64 0 0 ok=1 used=32 eq=1
+D3 pq 32 64 0 0 ok=1 pushed=32 steps=5 eq=1
+J pq 32 64 0 0 steps=7 rep=e0ed24b20f1b2cc0
+P pq 32 64 0 0 steps=2 sym=0
+E std 32 64 10 3 rep=8240a7f14d7aa859 big=ff12bac07de54f0e
+D1 std 32 64 10 3 ok=1 used=32 eq=1
+D3 std 32 64 10 3 ok=1 pushed=32 steps=5 eq=1
+J std 32 64 10 3 steps=7 rep=8240a7f14d7aa859
+P std 32 64 10 3 steps=2 sym=0
+E pq 32 64 0 3 rep=e0ed24b20f1b2cc0 big=e00cd00842b55531
+D1 pq 32 64 0 3 ok=1 used=32 eq=1
+D3 pq 32 64 0 3 ok=1 pushed=32 steps=5 eq=1
+J pq 32 64 0 3 steps=7 rep=e0ed24b20f1b2cc0
+P pq 32 64 0 3 steps=2 sym=0
+E std 32 64 27 20 rep=0dc256a612cc4a44 big=5b3b90006bbcdbbe
+D1 std 32 64 27 20 ok=1 used=32 eq=1
+D3 std 32 64 27 20 ok=1 pushed=32 steps=10 eq=1
+J std 32 64 27 20 steps=7 rep=0dc256a612cc4a44
+P std 32 64 27 20 steps=2 sym=0
+E pq 32 64 0 20 rep=e0ed24b20f1b2cc0 big=e00cd00842b55531
+D1 pq 32 64 0 20 ok=1 used=32 eq=1
+D3 pq 32 64 0 20 ok=1 pushed=32 steps=10 eq=1
+J pq 32 64 0 20 steps=7 rep=e0ed24b20f1b2cc0
+P pq 32 64 0 20 steps=2 sym=0
+E std 32 1216 0 0 rep=b49fcbc4912ca3d4 big=6037a72ebcc2274d
+D1 std 32 1216 0 0 ok=1 used=32 eq=1
+D3 std 32 1216 0 0 ok=1 pushed=32 steps=3 eq=1
+J std 32 1216 0 0 steps=19 rep=b49fcbc4912ca3d4
+P std 32 1216 0 0 steps=2 sym=0
+E pq 32 1216 0 0 rep=f25f87219aba5b78 big=7d29c54648e0bd1c
+D1 pq 32 1216 0 0 ok=1 used=32 eq=1
+D3 pq 32 1216 0 0 ok=1 pushed=32 steps=3 eq=1
+J pq 32 1216 0 0 steps=19 rep=f25f87219aba5b78
+P pq 32 1216 0 0 steps=2 sym=0
+E std 32 1216 3 3 rep=32a8b39fca849408 big=60676172cf326859
+D1 std 32 1216 3 3 ok=1 used=32 eq=1
+D3 std 32 1216 3 3 ok=1 pushed=32 steps=3 eq=1
+J std 32 1216 3 3 steps=19 rep=32a8b39fca849408
+P std 32 1216 3 3 steps=2 sym=0
+E pq 32 1216 0 3 rep=f25f87219aba5b78 big=7d29c54648e0bd1c
+D1 pq 32 1216 0 3 ok=1 used=32 eq=1
+D3 pq 32 1216 0 3 ok=1 pushed=32 steps=3 eq=1
+J pq 32 1216 0 3 steps=19 rep=f25f87219aba5b78
+P pq 32 1216 0 3 steps=2 sym=0
+E std 32 1216 20 20 rep=8b7616ca8955c3c8 big=be92da67d48223ac
+D1 std 32 1216 20 20 ok=1 used=32 eq=1
+D3 std 32 1216 20 20 ok=1 pushed=32 steps=3 eq=1
+J std 32 1216 20 20 steps=19 rep=8b7616ca8955c3c8
+P std 32 1216 20 20 steps=2 sym=0
+E pq 32 1216 0 20 rep=f25f87219aba5b78 big=7d29c54648e0bd1c
+D1 pq 32 1216 0 20 ok=1 used=32 eq=1
+D3 pq 32 1216 0 20 ok=1 pushed=32 steps=3 eq=1
+J pq 32 1216 0 20 steps=19 rep=f25f87219aba5b78
+P pq 32 1216 0 20 steps=2 sym=0
+E std 48 64 7 0 rep=640714e4b907ecff big=70293d1f9f4b1173
+D1 std 48 64 7 0 ok=1 used=48 eq=1
+D3 std 48 64 7 0 ok=1 pushed=48 steps=5 eq=1
+J std 48 64 7 0 steps=7 rep=640714e4b907ecff
+P std 48 64 7 0 steps=2 sym=0
+E pq 48 64 0 0 rep=9ea14333a3e0dc9f big=de5c58f0e27d9468
+D1 pq 48 64 0 0 ok=1 used=48 eq=1
+D3 pq 48 64 0 0 ok=1 pushed=48 steps=5 eq=1
+J pq 48 64 0 0 steps=8 rep=9ea14333a3e0dc9f
+P pq 48 64 0 0 steps=3 sym=0
+E std 48 64 10 3 rep=9a6a898a5c28d0ed big=c8b5cd5c5e9fbd80
+D1 std 48 64 10 3 ok=1 used=48 eq=1
+D3 std 48 64 10 3 ok=1 pushed=48 steps=10 eq=1
+J std 48 64 10 3 steps=7 rep=9a6a898a5c28d0ed
+P std 48 64 10 3 steps=2 sym=0
+E pq 48 64 0 3 rep=9ea14333a3e0dc9f big=de5c58f0e27d9468
+D1 pq 48 64 0 3 ok=1 used=48 eq=1
+D3 pq 48 64 0 3 ok=1 pushed=48 steps=10 eq=1
+J pq 48 64 0 3 steps=8 rep=9ea14333a3e0dc9f
+P pq 48 64 0 3 steps=3 sym=0
+E std 48 64 27 20 rep=73b29807f94bf691 big=6229fda88e14d0b3
+D1 std 48 64 27 20 ok=1 used=48 eq=1
+D3 std 48 64 27 20 ok=1 pushed=48 steps=10 eq=1
+J std 48 64 27 20 steps=7 rep=73b29807f94bf691
+P std 48 64 27 20 steps=2 sym=0
+E pq 48 64 0 20 rep=9ea14333a3e0dc9f big=de5c58f0e27d9468
+D1 pq 48 64 0 20 ok=1 used=48 eq=1
+D3 pq 48 64 0 20 ok=1 pushed=48 steps=10 eq=1
+J pq 48 64 0 20 steps=8 rep=9ea14333a3e0dc9f
+P pq 48 64 0 20 steps=3 sym=0
+E std 48 1216 0 0 rep=51f893c608ee2d15 big=94e1763c0d1dfd78
+D1 std 48 1216 0 0 ok=1 used=48 eq=1
+D3 std 48 1216 0 0 ok=1 pushed=48 steps=3 eq=1
+J std 48 1216 0 0 steps=19 rep=51f893c608ee2d15
+P std 48 1216 0 0 steps=2 sym=0
+E pq 48 1216 0 0 rep=d330bedc3c0e0152 big=5c953aa629c5e9b5
+D1 pq 48 1216 0 0 ok=1 used=48 eq=1
+D3 pq 48 1216 0 0 ok=1 pushed=48 steps=3 eq=1
+J pq 48 1216 0 0 steps=20 rep=d330bedc3c0e0152
+P pq 48 1216 0 0 steps=3 sym=0
+E std 48 1216 3 3 rep=3ab0269c556a86c8 big=a48cbe1132bfad12
+D1 std 48 1216 3 3 ok=1 used=48 eq=1
+D3 std 48 1216 3 3 ok=1 pushed=48 steps=3 eq=1
+J std 48 1216 3 3 steps=19 rep=3ab0269c556a86c8
+P std 48 1216 3 3 steps=2 sym=0
+E pq 48 1216 0 3 rep=d330bedc3c0e0152 big=5c953aa629c5e9b5
+D1 pq 48 1216 0 3 ok=1 used=48 eq=1
+D3 pq 48 1216 0 3 ok=1 pushed=48 steps=3 eq=1
+J pq 48 1216 0 3 steps=20 rep=d330bedc3c0e0152
+P pq 48 1216 0 3 steps=3 sym=0
+E std 48 1216 20 20 rep=778160ea7a677237 big=8a34e53c197f7a80
+D1 std 48 1216 20 20 ok=1 used=48 eq=1
+D3 std 48 1216 20 20 ok=1 pushed=48 steps=3 eq=1
+J std 48 1216 20 20 steps=20 rep=778160ea7a677237
+P std 48 1216 20 20 steps=3 sym=0
+E pq 48 1216 0 20 rep=d330bedc3c0e0152 big=5c953aa629c5e9b5
+D1 pq 48 1216 0 20 ok=1 used=48 eq=1
+D3 pq 48 1216 0 20 ok=1 pushed=48 steps=3 eq=1
+J pq 48 1216 0 20 steps=20 rep=d330bedc3c0e0152
+P pq 48 1216 0 20 steps=3 sym=0
+E std 64 64 7 0 rep=79b696f7f96e9363 big=7d5753a55fbfec31
+D1 std 64 64 7 0 ok=1 used=64 eq=1
+D3 std 64 64 7 0 ok=1 pushed=64 steps=5 eq=1
+J std 64 64 7 0 steps=7 rep=79b696f7f96e9363
+P std 64 64 7 0 steps=2 sym=0
+E pq 64 64 0 0 rep=89f41b72ee979514 big=d00c4ab01f859afc
+D1 pq 64 64 0 0 ok=1 used=64 eq=1
+D3 pq 64 64 0 0 ok=1 pushed=64 steps=5 eq=1
+J pq 64 64 0 0 steps=7 rep=89f41b72ee979514
+P pq 64 64 0 0 steps=2 sym=0
+E std 64 64 10 3 rep=a5973d7ec9447598 big=5081c59bc77af43a
+D1 std 64 64 10 3 ok=1 used=64 eq=1
+D3 std 64 64 10 3 ok=1 pushed=64 steps=10 eq=1
+J std 64 64 10 3 steps=7 rep=a5973d7ec9447598
+P std 64 64 10 3 steps=2 sym=0
+E pq 64 64 0 3 rep=89f41b72ee979514 big=d00c4ab01f859afc
+D1 pq 64 64 0 3 ok=1 used=64 eq=1
+D3 pq 64 64 0 3 ok=1 pushed=64 steps=10 eq=1
+J pq 64 64 0 3 steps=7 rep=89f41b72ee979514
+P pq 64 64 0 3 steps=2 sym=0
+E std 64 64 27 20 rep=7a907c57ecbeb84b big=1cd5732fe9b62dfa
+D1 std 64 64 27 20 ok=1 used=64 eq=1
+D3 std 64 64 27 20 ok=1 pushed=64 steps=10 eq=1
+J std 64 64 27 20 steps=7 rep=7a907c57ecbeb84b
+P std 64 64 27 20 steps=2 sym=0
+E pq 64 64 0 20 rep=89f41b72ee979514 big=d00c4ab01f859afc
+D1 pq 64 64 0 20 ok=1 used=64 eq=1
+D3 pq 64 64 0 20 ok=1 pushed=64 steps=10 eq=1
+J pq 64 64 0 20 steps=7 rep=89f41b72ee979514
+P pq 64 64 0 20 steps=2 sym=0
+E std 64 1216 0 0 rep=70596c55b706d0d2 big=4605996514520906
+D1 std 64 1216 0 0 ok=1 used=64 eq=1
+D3 std 64 1216 0 0 ok=1 pushed=64 steps=3 eq=1
+J std 64 1216 0 0 steps=19 rep=70596c55b706d0d2
+P std 64 1216 0 0 steps=2 sym=0
+E pq 64 1216 0 0 rep=c8a2e8ee3ea11892 big=7ae1e7c3b09800e6
+D1 pq 64 1216 0 0 ok=1 used=64 eq=1
+D3 pq 64 1216 0 0 ok=1 pushed=64 steps=3 eq=1
+J pq 64 1216 0 0 steps=19 rep=c8a2e8ee3ea11892
+P pq 64 1216 0 0 steps=2 sym=0
+E std 64 1216 3 3 rep=6536074aaef2818e big=9670c95995d59954
+D1 std 64 1216 3 3 ok=1 used=64 eq=1
+D3 std 64 1216 3 3 ok=1 pushed=64 steps=3 eq=1
+J std 64 1216 3 3 steps=19 rep=6536074aaef2818e
+P std 64 1216 3 3 steps=2 sym=0
+E pq 64 1216 0 3 rep=c8a2e8ee3ea11892 big=7ae1e7c3b09800e6
+D1 pq 64 1216 0 3 ok=1 used=64 eq=1
+D3 pq 64 1216 0 3 ok=1 pushed=64 steps=3 eq=1
+J pq 64 1216 0 3 steps=19 rep=c8a2e8ee3ea11892
+P pq 64 1216 0 3 steps=2 sym=0
+E std 64 1216 20 20 rep=6eb3d97558b500cb big=fdda409112d47917
+D1 std 64 1216 20 20 ok=1 used=64 eq=1
+D3 std 64 1216 20 20 ok=1 pushed=64 steps=22 eq=1
+J std 64 1216 20 20 steps=19 rep=6eb3d97558b500cb
+P std 64 1216 20 20 steps=2 sym=0
+E pq 64 1216 0 20 rep=c8a2e8ee3ea11892 big=7ae1e7c3b09800e6
+D1 pq 64 1216 0 20 ok=1 used=64 eq=1
+D3 pq 64 1216 0 20 ok=1 pushed=64 steps=22 eq=1
+J pq 64 1216 0 20 steps=19 rep=c8a2e8ee3ea11892
+P pq 64 1216 0 20 steps=2 sym=0
+E std 65 64 7 0 rep=1032a813cc71123a big=2e0c1f2dd72334c5
+D1 std 65 64 7 0 ok=1 used=65 eq=1
+D3 std 65 64 7 0 ok=1 pushed=65 steps=5 eq=1
+J std 65 64 7 0 steps=7 rep=1032a813cc71123a
+P std 65 64 7 0 steps=2 sym=0
+E pq 65 64 0 0 rep=21183a0dca86c7fc big=aec7d7b2ae5c653c
+D1 pq 65 64 0 0 ok=1 used=65 eq=1
+D2 pq 65 64 0 0 ok=1 pushed=65 steps=5 eq=1
+D3 pq 65 64 0 0 ok=1 pushed=65 steps=5 eq=1
+J pq 65 64 0 0 steps=7 rep=21183a0dca86c7fc
+P pq 65 64 0 0 steps=2 sym=0
+E std 65 64 10 3 rep=527316814e6c9ac6 big=90359df0f8fbf6f6
+D1 std 65 64 10 3 ok=1 used=65 eq=1
+D3 std 65 64 10 3 ok=1 pushed=65 steps=10 eq=1
+J std 65 64 10 3 steps=7 rep=527316814e6c9ac6
+P std 65 64 10 3 steps=2 sym=0
+E pq 65 64 0 3 rep=21183a0dca86c7fc big=aec7d7b2ae5c653c
+D1 pq 65 64 0 3 ok=1 used=65 eq=1
+D2 pq 65 64 0 3 ok=1 pushed=65 steps=14 eq=1
+D3 pq 65 64 0 3 ok=1 pushed=65 steps=10 eq=1
+J pq 65 64 0 3 steps=7 rep=21183a0dca86c7fc
+P pq 65 64 0 3 steps=2 sym=0
+E std 65 64 27 20 rep=756c4d20ce629dc0 big=e461f39fb53a0e1e
+D1 std 65 64 27 20 ok=1 used=65 eq=1
+D3 std 65 64 27 20 ok=1 pushed=65 steps=10 eq=1
+J std 65 64 27 20 steps=7 rep=756c4d20ce629dc0
+P std 65 64 27 20 steps=2 sym=0
+E pq 65 64 0 20 rep=21183a0dca86c7fc big=aec7d7b2ae5c653c
+D1 pq 65 64 0 20 ok=1 used=65 eq=1
+D2 pq 65 64 0 20 ok=1 pushed=65 steps=14 eq=1
+D3 pq 65 64 0 20 ok=1 pushed=65 steps=10 eq=1
+J pq 65 64 0 20 steps=7 rep=21183a0dca86c7fc
+P pq 65 64 0 20 steps=2 sym=0
+E std 65 1216 0 0 rep=ba28af0cf8c79acc big=9073d873e7efd894
+D1 std 65 1216 0 0 ok=1 used=65 eq=1
+D3 std 65 1216 0 0 ok=1 pushed=65 steps=5 eq=1
+J std 65 1216 0 0 steps=19 rep=ba28af0cf8c79acc
+P std 65 1216 0 0 steps=2 sym=0
+E pq 65 1216 0 0 rep=d50ef1c45f43aae8 big=fbbb5e112d5a7590
+D1 pq 65 1216 0 0 ok=1 used=65 eq=1
+D2 pq 65 1216 0 0 ok=1 pushed=65 steps=5 eq=1
+D3 pq 65 1216 0 0 ok=1 pushed=65 steps=5 eq=1
+J pq 65 1216 0 0 steps=19 rep=d50ef1c45f43aae8
+P pq 65 1216 0 0 steps=2 sym=0
+E std 65 1216 3 3 rep=9848fd7e7172b473 big=0d6d316af53f7b48
+D1 std 65 1216 3 3 ok=1 used=65 eq=1
+D3 std 65 1216 3 3 ok=1 pushed=65 steps=22 eq=1
+J std 65 1216 3 3 steps=19 rep=9848fd7e7172b473
+P std 65 1216 3 3 steps=2 sym=0
+E pq 65 1216 0 3 rep=d50ef1c45f43aae8 big=fbbb5e112d5a7590
+D1 pq 65 1216 0 3 ok=1 used=65 eq=1
+D2 pq 65 1216 0 3 ok=1 pushed=65 steps=27 eq=1
+D3 pq 65 1216 0 3 ok=1 pushed=65 steps=22 eq=1
+J pq 65 1216 0 3 steps=19 rep=d50ef1c45f43aae8
+P pq 65 1216 0 3 steps=2 sym=0
+E std 65 1216 20 20 rep=8e7b44ae9693c706 big=8d2afe391ea484bc
+D1 std 65 1216 20 20 ok=1 used=65 eq=1
+D3 std 65 1216 20 20 ok=1 pushed=65 steps=22 eq=1
+J std 65 1216 20 20 steps=19 rep=8e7b44ae9693c706
+P std 65 1216 20 20 steps=2 sym=0
+E pq 65 1216 0 20 rep=d50ef1c45f43aae8 big=fbbb5e112d5a7590
+D1 pq 65 1216 0 20 ok=1 used=65 eq=1
+D2 pq 65 1216 0 20 ok=1 pushed=65 steps=22 eq=1
+D3 pq 65 1216 0 20 ok=1 pushed=65 steps=22 eq=1
+J pq 65 1216 0 20 steps=19 rep=d50ef1c45f43aae8
+P pq 65 1216 0 20 steps=2 sym=0
+E std 100 64 7 0 rep=84aab002b3628bf2 big=4279e3478fd9019d
+D1 std 100 64 7 0 ok=1 used=100 eq=1
+D3 std 100 64 7 0 ok=1 pushed=100 steps=5 eq=1
+J std 100 64 7 0 steps=7 rep=84aab002b3628bf2
+P std 100 64 7 0 steps=2 sym=0
+E pq 100 64 0 0 rep=03c580d46d13498b big=87cc4dd5a469fda9
+D1 pq 100 64 0 0 ok=1 used=100 eq=1
+D2 pq 100 64 0 0 ok=1 pushed=100 steps=5 eq=1
+D3 pq 100 64 0 0 ok=1 pushed=100 steps=5 eq=1
+J pq 100 64 0 0 steps=7 rep=03c580d46d13498b
+P pq 100 64 0 0 steps=2 sym=0
+E std 100 64 10 3 rep=750dc4777716958d big=fba963786bca5fb8
+D1 std 100 64 10 3 ok=1 used=100 eq=1
+D3 std 100 64 10 3 ok=1 pushed=100 steps=10 eq=1
+J std 100 64 10 3 steps=7 rep=750dc4777716958d
+P std 100 64 10 3 steps=2 sym=0
+E pq 100 64 0 3 rep=03c580d46d13498b big=87cc4dd5a469fda9
+D1 pq 100 64 0 3 ok=1 used=100 eq=1
+D2 pq 100 64 0 3 ok=1 pushed=100 steps=14 eq=1
+D3 pq 100 64 0 3 ok=1 pushed=100 steps=10 eq=1
+J pq 100 64 0 3 steps=7 rep=03c580d46d13498b
+P pq 100 64 0 3 steps=2 sym=0
+E std 100 64 27 20 rep=7f49d270e89183e4 big=055182a6fb680ed7
+D1 std 100 64 27 20 ok=1 used=100 eq=1
+D3 std 100 64 27 20 ok=1 pushed=100 steps=10 eq=1
+J std 100 64 27 20 steps=7 rep=7f49d270e89183e4
+P std 100 64 27 20 steps=2 sym=0
+E pq 100 64 0 20 rep=03c580d46d13498b big=87cc4dd5a469fda9
+D1 pq 100 64 0 20 ok=1 used=100 eq=1
+D2 pq 100 64 0 20 ok=1 pushed=100 steps=14 eq=1
+D3 pq 100 64 0 20 ok=1 pushed=100 steps=10 eq=1
+J pq 100 64 0 20 steps=7 rep=03c580d46d13498b
+P pq 100 64 0 20 steps=2 sym=0
+E std 100 1216 0 0 rep=b422c393af846d24 big=c0ec0f5d3df7c993
+D1 std 100 1216 0 0 ok=1 used=100 eq=1
+D3 std 100 1216 0 0 ok=1 pushed=100 steps=5 eq=1
+J std 100 1216 0 0 steps=19 rep=b422c393af846d24
+P std 100 1216 0 0 steps=2 sym=0
+E pq 100 1216 0 0 rep=881a1514ae49ab4d big=5f92cd5066575e7b
+D1 pq 100 1216 0 0 ok=1 used=100 eq=1
+D2 pq 100 1216 0 0 ok=1 pushed=100 steps=5 eq=1
+D3 pq 100 1216 0 0 ok=1 pushed=100 steps=5 eq=1
+J pq 100 1216 0 0 steps=19 rep=881a1514ae49ab4d
+P pq 100 1216 0 0 steps=2 sym=0
+E std 100 1216 3 3 rep=f4edd31c1887c579 big=5485a6f4e2d320cf
+D1 std 100 1216 3 3 ok=1 used=100 eq=1
+D3 std 100 1216 3 3 ok=1 pushed=100 steps=22 eq=1
+J std 100 1216 3 3 steps=19 rep=f4edd31c1887c579
+P std 100 1216 3 3 steps=2 sym=0
+E pq 100 1216 0 3 rep=881a1514ae49ab4d big=5f92cd5066575e7b
+D1 pq 100 1216 0 3 ok=1 used=100 eq=1
+D2 pq 100 1216 0 3 ok=1 pushed=100 steps=27 eq=1
+D3 pq 100 1216 0 3 ok=1 pushed=100 steps=22 eq=1
+J pq 100 1216 0 3 steps=19 rep=881a1514ae49ab4d
+P pq 100 1216 0 3 steps=2 sym=0
+E std 100 1216 20 20 rep=d6ddad5b0e1c61ce big=a6472eba824d4856
+D1 std 100 1216 20 20 ok=1 used=100 eq=1
+D3 std 100 1216 20 20 ok=1 pushed=100 steps=22 eq=1
+J std 100 1216 20 20 steps=19 rep=d6ddad5b0e1c61ce
+P std 100 1216 20 20 steps=2 sym=0
+E pq 100 1216 0 20 rep=881a1514ae49ab4d big=5f92cd5066575e7b
+D1 pq 100 1216 0 20 ok=1 used=100 eq=1
+D2 pq 100 1216 0 20 ok=1 pushed=100 steps=22 eq=1
+D3 pq 100 1216 0 20 ok=1 pushed=100 steps=22 eq=1
+J pq 100 1216 0 20 steps=19 rep=881a1514ae49ab4d
+P pq 100 1216 0 20 steps=2 sym=0
+E std 200 64 7 0 rep=47899c7181a32d46 big=7fda58f605590efb
+D1 std 200 64 7 0 ok=1 used=200 eq=1
+D3 std 200 64 7 0 ok=1 pushed=200 steps=7 eq=1
+J std 200 64 7 0 steps=9 rep=47899c7181a32d46
+P std 200 64 7 0 steps=4 sym=0
+E pq 200 64 0 0 rep=e5bfb8d827b7de81 big=c2ebeefd950bb3d3
+D1 pq 200 64 0 0 ok=1 used=200 eq=1
+D2 pq 200 64 0 0 ok=1 pushed=200 steps=6 eq=1
+D3 pq 200 64 0 0 ok=1 pushed=200 steps=6 eq=1
+J pq 200 64 0 0 steps=9 rep=e5bfb8d827b7de81
+P pq 200 64 0 0 steps=4 sym=0
+E std 200 64 10 3 rep=f600dceabee38160 big=1c306e2037fb2b9a
+D1 std 200 64 10 3 ok=1 used=200 eq=1
+D3 std 200 64 10 3 ok=1 pushed=200 steps=11 eq=1
+J std 200 64 10 3 steps=9 rep=f600dceabee38160
+P std 200 64 10 3 steps=4 sym=0
+E pq 200 64 0 3 rep=e5bfb8d827b7de81 big=c2ebeefd950bb3d3
+D1 pq 200 64 0 3 ok=1 used=200 eq=1
+D2 pq 200 64 0 3 ok=1 pushed=200 steps=14 eq=1
+D3 pq 200 64 0 3 ok=1 pushed=200 steps=11 eq=1
+J pq 200 64 0 3 steps=9 rep=e5bfb8d827b7de81
+P pq 200 64 0 3 steps=4 sym=0
+E std 200 64 27 20 rep=8cbf00044073c23b big=9c09c421878db1a6
+D1 std 200 64 27 20 ok=1 used=200 eq=1
+D3 std 200 64 27 20 ok=1 pushed=200 steps=11 eq=1
+J std 200 64 27 20 steps=9 rep=8cbf00044073c23b
+P std 200 64 27 20 steps=4 sym=0
+E pq 200 64 0 20 rep=e5bfb8d827b7de81 big=c2ebeefd950bb3d3
+D1 pq 200 64 0 20 ok=1 used=200 eq=1
+D2 pq 200 64 0 20 ok=1 pushed=200 steps=12 eq=1
+D3 pq 200 64 0 20 ok=1 pushed=200 steps=12 eq=1
+J pq 200 64 0 20 steps=9 rep=e5bfb8d827b7de81
+P pq 200 64 0 20 steps=4 sym=0
+E std 200 1216 0 0 rep=690bfb46d6b9000d big=296f11c4d61993c8
+D1 std 200 1216 0 0 ok=1 used=200 eq=1
+D3 std 200 1216 0 0 ok=1 pushed=200 steps=6 eq=1
+J std 200 1216 0 0 steps=21 rep=690bfb46d6b9000d
+P std 200 1216 0 0 steps=4 sym=0
+E pq 200 1216 0 0 rep=67b4b439cb788ae1 big=c8595e3a693004bf
+D1 pq 200 1216 0 0 ok=1 used=200 eq=1
+D2 pq 200 1216 0 0 ok=1 pushed=200 steps=6 eq=1
+D3 pq 200 1216 0 0 ok=1 pushed=200 steps=6 eq=1
+J pq 200 1216 0 0 steps=21 rep=67b4b439cb788ae1
+P pq 200 1216 0 0 steps=4 sym=0
+E std 200 1216 3 3 rep=085ace208aed2920 big=351b37ed22f48447
+D1 std 200 1216 3 3 ok=1 used=200 eq=1
+D3 std 200 1216 3 3 ok=1 pushed=200 steps=23 eq=1
+J std 200 1216 3 3 steps=21 rep=085ace208aed2920
+P std 200 1216 3 3 steps=4 sym=0
+E pq 200 1216 0 3 rep=67b4b439cb788ae1 big=c8595e3a693004bf
+D1 pq 200 1216 0 3 ok=1 used=200 eq=1
+D2 pq 200 1216 0 3 ok=1 pushed=200 steps=27 eq=1
+D3 pq 200 1216 0 3 ok=1 pushed=200 steps=23 eq=1
+J pq 200 1216 0 3 steps=21 rep=67b4b439cb788ae1
+P pq 200 1216 0 3 steps=4 sym=0
+E std 200 1216 20 20 rep=3c202d9df9635aaf big=27d23490c1f6ce28
+D1 std 200 1216 20 20 ok=1 used=200 eq=1
+D3 std 200 1216 20 20 ok=1 pushed=200 steps=24 eq=1
+J std 200 1216 20 20 steps=21 rep=3c202d9df9635aaf
+P std 200 1216 20 20 steps=4 sym=0
+E pq 200 1216 0 20 rep=67b4b439cb788ae1 big=c8595e3a693004bf
+D1 pq 200 1216 0 20 ok=1 used=200 eq=1
+D2 pq 200 1216 0 20 ok=1 pushed=200 steps=24 eq=1
+D3 pq 200 1216 0 20 ok=1 pushed=200 steps=24 eq=1
+J pq 200 1216 0 20 steps=21 rep=67b4b439cb788ae1
+P pq 200 1216 0 20 steps=4 sym=0
+E std 256 64 7 0 rep=2976903e2d0bcc96 big=93e10733e343a7b1
+D1 std 256 64 7 0 ok=1 used=256 eq=1
+D3 std 256 64 7 0 ok=1 pushed=256 steps=7 eq=1
+J std 256 64 7 0 steps=9 rep=2976903e2d0bcc96
+P std 256 64 7 0 steps=4 sym=0
+E pq 256 64 0 0 rep=75c0b556352946a0 big=3b66d77ecf127785
+D1 pq 256 64 0 0 ok=1 used=256 eq=1
+D2 pq 256 64 0 0 ok=1 pushed=256 steps=7 eq=1
+D3 pq 256 64 0 0 ok=1 pushed=256 steps=7 eq=1
+J pq 256 64 0 0 steps=9 rep=75c0b556352946a0
+P pq 256 64 0 0 steps=4 sym=0
+E std 256 64 10 3 rep=4c4c27f5748dabb3 big=36181692832e08c4
+D1 std 256 64 10 3 ok=1 used=256 eq=1
+D3 std 256 64 10 3 ok=1 pushed=256 steps=12 eq=1
+J std 256 64 10 3 steps=9 rep=4c4c27f5748dabb3
+P std 256 64 10 3 steps=4 sym=0
+E pq 256 64 0 3 rep=75c0b556352946a0 big=3b66d77ecf127785
+D1 pq 256 64 0 3 ok=1 used=256 eq=1
+D2 pq 256 64 0 3 ok=1 pushed=256 steps=14 eq=1
+D3 pq 256 64 0 3 ok=1 pushed=256 steps=12 eq=1
+J pq 256 64 0 3 steps=9 rep=75c0b556352946a0
+P pq 256 64 0 3 steps=4 sym=0
+E std 256 64 27 20 rep=6adaffe7886a31de big=f36adffc1d22f11f
+D1 std 256 64 27 20 ok=1 used=256 eq=1
+D3 std 256 64 27 20 ok=1 pushed=256 steps=12 eq=1
+J std 256 64 27 20 steps=9 rep=6adaffe7886a31de
+P std 256 64 27 20 steps=4 sym=0
+E pq 256 64 0 20 rep=75c0b556352946a0 big=3b66d77ecf127785
+D1 pq 256 64 0 20 ok=1 used=256 eq=1
+D2 pq 256 64 0 20 ok=1 pushed=256 steps=12 eq=1
+D3 pq 256 64 0 20 ok=1 pushed=256 steps=12 eq=1
+J pq 256 64 0 20 steps=9 rep=75c0b556352946a0
+P pq 256 64 0 20 steps=4 sym=0
+E std 256 1216 0 0 rep=0b5710f0b1756155 big=d199e9b0c725a193
+D1 std 256 1216 0 0 ok=1 used=256 eq=1
+D3 std 256 1216 0 0 ok=1 pushed=256 steps=7 eq=1
+J std 256 1216 0 0 steps=21 rep=0b5710f0b1756155
+P std 256 1216 0 0 steps=4 sym=0
+E pq 256 1216 0 0 rep=b72b778f55b72e09 big=21aae303c22e3c78
+D1 pq 256 1216 0 0 ok=1 used=256 eq=1
+D2 pq 256 1216 0 0 ok=1 pushed=256 steps=7 eq=1
+D3 pq 256 1216 0 0 ok=1 pushed=256 steps=7 eq=1
+J pq 256 1216 0 0 steps=21 rep=b72b778f55b72e09
+P pq 256 1216 0 0 steps=4 sym=0
+E std 256 1216 3 3 rep=ad88371abdf7e8c7 big=712292f3c95e9e1e
+D1 std 256 1216 3 3 ok=1 used=256 eq=1
+D3 std 256 1216 3 3 ok=1 pushed=256 steps=24 eq=1
+J std 256 1216 3 3 steps=21 rep=ad88371abdf7e8c7
+P std 256 1216 3 3 steps=4 sym=0
+E pq 256 1216 0 3 rep=b72b778f55b72e09 big=21aae303c22e3c78
+D1 pq 256 1216 0 3 ok=1 used=256 eq=1
+D2 pq 256 1216 0 3 ok=1 pushed=256 steps=27 eq=1
+D3 pq 256 1216 0 3 ok=1 pushed=256 steps=24 eq=1
+J pq 256 1216 0 3 steps=21 rep=b72b778f55b72e09
+P pq 256 1216 0 3 steps=4 sym=0
+E std 256 1216 20 20 rep=ffc411c1c3b63f7e big=3beb67cf93532432
+D1 std 256 1216 20 20 ok=1 used=256 eq=1
+D3 std 256 1216 20 20 ok=1 pushed=256 steps=24 eq=1
+J std 256 1216 20 20 steps=21 rep=ffc411c1c3b63f7e
+P std 256 1216 20 20 steps=4 sym=0
+E pq 256 1216 0 20 rep=b72b778f55b72e09 big=21aae303c22e3c78
+D1 pq 256 1216 0 20 ok=1 used=256 eq=1
+D2 pq 256 1216 0 20 ok=1 pushed=256 steps=24 eq=1
+D3 pq 256 1216 0 20 ok=1 pushed=256 steps=24 eq=1
+J pq 256 1216 0 20 steps=21 rep=b72b778f55b72e09
+P pq 256 1216 0 20 steps=4 sym=0
+E std 300 64 7 0 rep=76f1e3cf3aa0d1e6 big=bdde4b483dbfd944
+D1 std 300 64 7 0 ok=1 used=300 eq=1
+D3 std 300 64 7 0 ok=1 pushed=300 steps=7 eq=1
+J std 300 64 7 0 steps=9 rep=76f1e3cf3aa0d1e6
+P std 300 64 7 0 steps=4 sym=0
+E pq 300 64 0 0 rep=1ab98bd59d2522b4 big=1f54ce26a74e4089
+D1 pq 300 64 0 0 ok=1 used=300 eq=1
+D3 pq 300 64 0 0 ok=1 pushed=300 steps=7 eq=1
+J pq 300 64 0 0 steps=9 rep=1ab98bd59d2522b4
+P pq 300 64 0 0 steps=4 sym=0
+E std 300 64 10 3 rep=334b2faf66e0ed57 big=cdd03c39f8013404
+D1 std 300 64 10 3 ok=1 used=300 eq=1
+D3 std 300 64 10 3 ok=1 pushed=300 steps=12 eq=1
+J std 300 64 10 3 steps=9 rep=334b2faf66e0ed57
+P std 300 64 10 3 steps=4 sym=0
+E pq 300 64 0 3 rep=1ab98bd59d2522b4 big=1f54ce26a74e4089
+D1 pq 300 64 0 3 ok=1 used=300 eq=1
+D3 pq 300 64 0 3 ok=1 pushed=300 steps=12 eq=1
+J pq 300 64 0 3 steps=9 rep=1ab98bd59d2522b4
+P pq 300 64 0 3 steps=4 sym=0
+E std 300 64 27 20 rep=a9512619c1ecdf9d big=11d09258a6cf0bf2
+D1 std 300 64 27 20 ok=1 used=300 eq=1
+D3 std 300 64 27 20 ok=1 pushed=300 steps=12 eq=1
+J std 300 64 27 20 steps=9 rep=a9512619c1ecdf9d
+P std 300 64 27 20 steps=4 sym=0
+E pq 300 64 0 20 rep=1ab98bd59d2522b4 big=1f54ce26a74e4089
+D1 pq 300 64 0 20 ok=1 used=300 eq=1
+D3 pq 300 64 0 20 ok=1 pushed=300 steps=12 eq=1
+J pq 300 64 0 20 steps=9 rep=1ab98bd59d2522b4
+P pq 300 64 0 20 steps=4 sym=0
+E std 300 1216 0 0 rep=4b928500d240ae66 big=afaf3109dd531682
+D1 std 300 1216 0 0 ok=1 used=300 eq=1
+D3 std 300 1216 0 0 ok=1 pushed=300 steps=7 eq=1
+J std 300 1216 0 0 steps=21 rep=4b928500d240ae66
+P std 300 1216 0 0 steps=4 sym=0
+E pq 300 1216 0 0 rep=22f8bfc426143eb6 big=2b60a08c56c23abd
+D1 pq 300 1216 0 0 ok=1 used=300 eq=1
+D3 pq 300 1216 0 0 ok=1 pushed=300 steps=7 eq=1
+J pq 300 1216 0 0 steps=21 rep=22f8bfc426143eb6
+P pq 300 1216 0 0 steps=4 sym=0
+E std 300 1216 3 3 rep=9b6952201ae2bf4a big=dbc603e968e7a0e5
+D1 std 300 1216 3 3 ok=1 used=300 eq=1
+D3 std 300 1216 3 3 ok=1 pushed=300 steps=24 eq=1
+J std 300 1216 3 3 steps=21 rep=9b6952201ae2bf4a
+P std 300 1216 3 3 steps=4 sym=0
+E pq 300 1216 0 3 rep=22f8bfc426143eb6 big=2b60a08c56c23abd
+D1 pq 300 1216 0 3 ok=1 used=300 eq=1
+D3 pq 300 1216 0 3 ok=1 pushed=300 steps=24 eq=1
+J pq 300 1216 0 3 steps=21 rep=22f8bfc426143eb6
+P pq 300 1216 0 3 steps=4 sym=0
+E std 300 1216 20 20 rep=b6e9dafbd7798454 big=0e59b873c1f0bc6e
+D1 std 300 1216 20 20 ok=1 used=300 eq=1
+D3 std 300 1216 20 20 ok=1 pushed=300 steps=24 eq=1
+J std 300 1216 20 20 steps=21 rep=b6e9dafbd7798454
+P std 300 1216 20 20 steps=4 sym=0
+E pq 300 1216 0 20 rep=22f8bfc426143eb6 big=2b60a08c56c23abd
+D1 pq 300 1216 0 20 ok=1 used=300 eq=1
+D3 pq 300 1216 0 20 ok=1 pushed=300 steps=24 eq=1
+J pq 300 1216 0 20 steps=21 rep=22f8bfc426143eb6
+P pq 300 1216 0 20 steps=4 sym=0
+E std 1000 64 7 0 rep=f9176feb4260bc64 big=51bacc82c97fe156
+D1 std 1000 64 7 0 ok=1 used=1000 eq=1
+D3 std 1000 64 7 0 ok=1 pushed=1000 steps=11 eq=1
+J std 1000 64 7 0 steps=14 rep=f9176feb4260bc64
+P std 1000 64 7 0 steps=8 sym=0
+E pq 1000 64 0 0 rep=948f681877486915 big=3afb259a2b5466fb
+D1 pq 1000 64 0 0 ok=1 used=1000 eq=1
+D3 pq 1000 64 0 0 ok=1 pushed=1000 steps=11 eq=1
+J pq 1000 64 0 0 steps=14 rep=948f681877486915
+P pq 1000 64 0 0 steps=8 sym=0
+E std 1000 64 10 3 rep=83ac7068cc759a7a big=3a8951bcec131a28
+D1 std 1000 64 10 3 ok=1 used=1000 eq=1
+D3 std 1000 64 10 3 ok=1 pushed=1000 steps=17 eq=1
+J std 1000 64 10 3 steps=14 rep=83ac7068cc759a7a
+P std 1000 64 10 3 steps=8 sym=0
+E pq 1000 64 0 3 rep=948f681877486915 big=3afb259a2b5466fb
+D1 pq 1000 64 0 3 ok=1 used=1000 eq=1
+D3 pq 1000 64 0 3 ok=1 pushed=1000 steps=17 eq=1
+J pq 1000 64 0 3 steps=14 rep=948f681877486915
+P pq 1000 64 0 3 steps=8 sym=0
+E std 1000 64 27 20 rep=3b031564dbef0a2c big=5c18a4e166c68d79
+D1 std 1000 64 27 20 ok=1 used=1000 eq=1
+D3 std 1000 64 27 20 ok=1 pushed=1000 steps=17 eq=1
+J std 1000 64 27 20 steps=14 rep=3b031564dbef0a2c
+P std 1000 64 27 20 steps=8 sym=0
+E pq 1000 64 0 20 rep=948f681877486915 big=3afb259a2b5466fb
+D1 pq 1000 64 0 20 ok=1 used=1000 eq=1
+D3 pq 1000 64 0 20 ok=1 pushed=1000 steps=17 eq=1
+J pq 1000 64 0 20 steps=14 rep=948f681877486915
+P pq 1000 64 0 20 steps=8 sym=0
+E std 1000 1216 0 0 rep=caf9bc126aecc84e big=4331af82e4287150
+D1 std 1000 1216 0 0 ok=1 used=1000 eq=1
+D3 std 1000 1216 0 0 ok=1 pushed=1000 steps=11 eq=1
+J std 1000 1216 0 0 steps=30 rep=caf9bc126aecc84e
+P std 1000 1216 0 0 steps=8 sym=0
+E pq 1000 1216 0 0 rep=97eb8a1afe6b295b big=7cf147f6f01cf315
+D1 pq 1000 1216 0 0 ok=1 used=1000 eq=1
+D3 pq 1000 1216 0 0 ok=1 pushed=1000 steps=11 eq=1
+J pq 1000 1216 0 0 steps=30 rep=97eb8a1afe6b295b
+P pq 1000 1216 0 0 steps=8 sym=0
+E std 1000 1216 3 3 rep=cd393ac96d95eb66 big=0b2cc2cca3e559f9
+D1 std 1000 1216 3 3 ok=1 used=1000 eq=1
+D3 std 1000 1216 3 3 ok=1 pushed=1000 steps=33 eq=1
+J std 1000 1216 3 3 steps=30 rep=cd393ac96d95eb66
+P std 1000 1216 3 3 steps=8 sym=0
+E pq 1000 1216 0 3 rep=97eb8a1afe6b295b big=7cf147f6f01cf315
+D1 pq 1000 1216 0 3 ok=1 used=1000 eq=1
+D3 pq 1000 1216 0 3 ok=1 pushed=1000 steps=33 eq=1
+J pq 1000 1216 0 3 steps=30 rep=97eb8a1afe6b295b
+P pq 1000 1216 0 3 steps=8 sym=0
+E std 1000 1216 20 20 rep=33adb65bda79b3eb big=760479ebf92745d3
+D1 std 1000 1216 20 20 ok=1 used=1000 eq=1
+D3 std 1000 1216 20 20 ok=1 pushed=1000 steps=33 eq=1
+J std 1000 1216 20 20 steps=30 rep=33adb65bda79b3eb
+P std 1000 1216 20 20 steps=8 sym=0
+E pq 1000 1216 0 20 rep=97eb8a1afe6b295b big=7cf147f6f01cf315
+D1 pq 1000 1216 0 20 ok=1 used=1000 eq=1
+D3 pq 1000 1216 0 20 ok=1 pushed=1000 steps=33 eq=1
+J pq 1000 1216 0 20 steps=30 rep=97eb8a1afe6b295b
+P pq 1000 1216 0 20 steps=8 sym=0
+E std 2500 64 7 0 rep=49c5766c72105b4f big=df6bbb9fff9deed4
+D1 std 2500 64 7 0 ok=1 used=2500 eq=1
+D3 std 2500 64 7 0 ok=1 pushed=2500 steps=21 eq=1
+J std 2500 64 7 0 steps=28 rep=49c5766c72105b4f
+P std 2500 64 7 0 steps=19 sym=0
+E pq 2500 64 0 0 rep=06a90d725b7bef57 big=3562ad76d6b402b4
+D1 pq 2500 64 0 0 ok=1 used=2500 eq=1
+D3 pq 2500 64 0 0 ok=1 pushed=2500 steps=21 eq=1
+J pq 2500 64 0 0 steps=28 rep=06a90d725b7bef57
+P pq 2500 64 0 0 steps=19 sym=0
+E std 2500 64 10 3 rep=2bd172096c4ddaa5 big=daacb4c37b2ed325
+D1 std 2500 64 10 3 ok=1 used=2500 eq=1
+D3 std 2500 64 10 3 ok=1 pushed=2500 steps=31 eq=1
+J std 2500 64 10 3 steps=28 rep=2bd172096c4ddaa5
+P std 2500 64 10 3 steps=19 sym=0
+E pq 2500 64 0 3 rep=06a90d725b7bef57 big=3562ad76d6b402b4
+D1 pq 2500 64 0 3 ok=1 used=2500 eq=1
+D3 pq 2500 64 0 3 ok=1 pushed=2500 steps=30 eq=1
+J pq 2500 64 0 3 steps=28 rep=06a90d725b7bef57
+P pq 2500 64 0 3 steps=19 sym=0
+E std 2500 64 27 20 rep=4af4e073a1eb143c big=643091057d86d270
+D1 std 2500 64 27 20 ok=1 used=2500 eq=1
+D3 std 2500 64 27 20 ok=1 pushed=2500 steps=31 eq=1
+J std 2500 64 27 20 steps=28 rep=4af4e073a1eb143c
+P std 2500 64 27 20 steps=19 sym=0
+E pq 2500 64 0 20 rep=06a90d725b7bef57 big=3562ad76d6b402b4
+D1 pq 2500 64 0 20 ok=1 used=2500 eq=1
+D3 pq 2500 64 0 20 ok=1 pushed=2500 steps=31 eq=1
+J pq 2500 64 0 20 steps=28 rep=06a90d725b7bef57
+P pq 2500 64 0 20 steps=19 sym=0
+E std 2500 1216 0 0 rep=92458949c2b498aa big=1333bd95b517fa66
+D1 std 2500 1216 0 0 ok=1 used=2500 eq=1
+D3 std 2500 1216 0 0 ok=1 pushed=2500 steps=21 eq=1
+J std 2500 1216 0 0 steps=57 rep=92458949c2b498aa
+P std 2500 1216 0 0 steps=19 sym=0
+E pq 2500 1216 0 0 rep=af56ae339c205a97 big=b4ad14a11c5f081f
+D1 pq 2500 1216 0 0 ok=1 used=2500 eq=1
+D3 pq 2500 1216 0 0 ok=1 pushed=2500 steps=21 eq=1
+J pq 2500 1216 0 0 steps=57 rep=af56ae339c205a97
+P pq 2500 1216 0 0 steps=19 sym=0
+E std 2500 1216 3 3 rep=0e119787139665e0 big=41e9e0d8fd95f7d9
+D1 std 2500 1216 3 3 ok=1 used=2500 eq=1
+D3 std 2500 1216 3 3 ok=1 pushed=2500 steps=55 eq=1
+J std 2500 1216 3 3 steps=57 rep=0e119787139665e0
+P std 2500 1216 3 3 steps=19 sym=0
+E pq 2500 1216 0 3 rep=af56ae339c205a97 big=b4ad14a11c5f081f
+D1 pq 2500 1216 0 3 ok=1 used=2500 eq=1
+D3 pq 2500 1216 0 3 ok=1 pushed=2500 steps=55 eq=1
+J pq 2500 1216 0 3 steps=57 rep=af56ae339c205a97
+P pq 2500 1216 0 3 steps=19 sym=0
+E std 2500 1216 20 20 rep=56fad639cda95507 big=ba90582c6acf1514
+D1 std 2500 1216 20 20 ok=1 used=2500 eq=1
+D3 std 2500 1216 20 20 ok=1 pushed=2500 steps=60 eq=1
+J std 2500 1216 20 20 steps=57 rep=56fad639cda95507
+P std 2500 1216 20 20 steps=19 sym=0
+E pq 2500 1216 0 20 rep=af56ae339c205a97 big=b4ad14a11c5f081f
+D1 pq 2500 1216 0 20 ok=1 used=2500 eq=1
+D3 pq 2500 1216 0 20 ok=1 pushed=2500 steps=60 eq=1
+J pq 2500 1216 0 20 steps=57 rep=af56ae339c205a97
+P pq 2500 1216 0 20 steps=19 sym=0
+E std 4096 64 7 0 rep=ebe12ef42eb22026 big=7ecebb3ada0197de
+D1 std 4096 64 7 0 ok=1 used=4096 eq=1
+D3 std 4096 64 7 0 ok=1 pushed=4096 steps=31 eq=1
+J std 4096 64 7 0 steps=40 rep=ebe12ef42eb22026
+P std 4096 64 7 0 steps=29 sym=0
+E pq 4096 64 0 0 rep=42054368f3c7d535 big=3efdc1ffb6b1e431
+D1 pq 4096 64 0 0 ok=1 used=4096 eq=1
+D3 pq 4096 64 0 0 ok=1 pushed=4096 steps=31 eq=1
+J pq 4096 64 0 0 steps=40 rep=42054368f3c7d535
+P pq 4096 64 0 0 steps=29 sym=0
+E std 4096 64 10 3 rep=fe655125a2ec71bd big=f84d3b2d666bb35e
+D1 std 4096 64 10 3 ok=1 used=4096 eq=1
+D3 std 4096 64 10 3 ok=1 pushed=4096 steps=43 eq=1
+J std 4096 64 10 3 steps=40 rep=fe655125a2ec71bd
+P std 4096 64 10 3 steps=29 sym=0
+E pq 4096 64 0 3 rep=42054368f3c7d535 big=3efdc1ffb6b1e431
+D1 pq 4096 64 0 3 ok=1 used=4096 eq=1
+D3 pq 4096 64 0 3 ok=1 pushed=4096 steps=43 eq=1
+J pq 4096 64 0 3 steps=40 rep=42054368f3c7d535
+P pq 4096 64 0 3 steps=29 sym=0
+E std 4096 64 27 20 rep=2a154d3acd08ac2c big=2ee0f15325e25a7c
+D1 std 4096 64 27 20 ok=1 used=4096 eq=1
+D3 std 4096 64 27 20 ok=1 pushed=4096 steps=44 eq=1
+J std 4096 64 27 20 steps=40 rep=2a154d3acd08ac2c
+P std 4096 64 27 20 steps=29 sym=0
+E pq 4096 64 0 20 rep=42054368f3c7d535 big=3efdc1ffb6b1e431
+D1 pq 4096 64 0 20 ok=1 used=4096 eq=1
+D3 pq 4096 64 0 20 ok=1 pushed=4096 steps=44 eq=1
+J pq 4096 64 0 20 steps=40 rep=42054368f3c7d535
+P pq 4096 64 0 20 steps=29 sym=0
+E std 4096 1216 0 0 rep=fd8e4a32c8483083 big=27333975d7a15b10
+D1 std 4096 1216 0 0 ok=1 used=4096 eq=1
+D3 std 4096 1216 0 0 ok=1 pushed=4096 steps=33 eq=1
+J std 4096 1216 0 0 steps=84 rep=fd8e4a32c8483083
+P std 4096 1216 0 0 steps=32 sym=0
+E pq 4096 1216 0 0 rep=876d86f9e3ab78f5 big=f1369fecc5aaee36
+D1 pq 4096 1216 0 0 ok=1 used=4096 eq=1
+D3 pq 4096 1216 0 0 ok=1 pushed=4096 steps=31 eq=1
+J pq 4096 1216 0 0 steps=81 rep=876d86f9e3ab78f5
+P pq 4096 1216 0 0 steps=29 sym=0
+E std 4096 1216 3 3 rep=defb616a85d4a056 big=4796966b1544633f
+D1 std 4096 1216 3 3 ok=1 used=4096 eq=1
+D3 std 4096 1216 3 3 ok=1 pushed=4096 steps=76 eq=1
+J std 4096 1216 3 3 steps=81 rep=defb616a85d4a056
+P std 4096 1216 3 3 steps=29 sym=0
+E pq 4096 1216 0 3 rep=876d86f9e3ab78f5 big=f1369fecc5aaee36
+D1 pq 4096 1216 0 3 ok=1 used=4096 eq=1
+D3 pq 4096 1216 0 3 ok=1 pushed=4096 steps=76 eq=1
+J pq 4096 1216 0 3 steps=81 rep=876d86f9e3ab78f5
+P pq 4096 1216 0 3 steps=29 sym=0
+E std 4096 1216 20 20 rep=eb74a1049b778683 big=61ffdd1f0057f11d
+D1 std 4096 1216 20 20 ok=1 used=4096 eq=1
+D3 std 4096 1216 20 20 ok=1 pushed=4096 steps=81 eq=1
+J std 4096 1216 20 20 steps=81 rep=eb74a1049b778683
+P std 4096 1216 20 20 steps=29 sym=0
+E pq 4096 1216 0 20 rep=876d86f9e3ab78f5 big=f1369fecc5aaee36
+D1 pq 4096 1216 0 20 ok=1 used=4096 eq=1
+D3 pq 4096 1216 0 20 ok=1 pushed=4096 steps=81 eq=1
+J pq 4096 1216 0 20 steps=81 rep=876d86f9e3ab78f5
+P pq 4096 1216 0 20 steps=29 sym=0
+E std 22000 1216 0 0 rep=2c0da9d7cbd44505 big=68d03af97d1ab46a
+D1 std 22000 1216 0 0 ok=1 used=22000 eq=1
+D3 std 22000 1216 0 0 ok=1 pushed=22000 steps=151 eq=1
+J std 22000 1216 0 0 steps=362 rep=2c0da9d7cbd44505
+P std 22000 1216 0 0 steps=151 sym=0
+E pq 22000 1216 0 0 rep=c271b2174a7a6667 big=cc8c241f7622516e
+D1 pq 22000 1216 0 0 ok=1 used=22000 eq=1
+D3 pq 22000 1216 0 0 ok=1 pushed=22000 steps=152 eq=1
+J pq 22000 1216 0 0 steps=368 rep=c271b2174a7a6667
+P pq 22000 1216 0 0 steps=152 sym=0
+E std 22000 1216 3 3 rep=a8accdb6c4235233 big=66ae7ede82005018
+D1 std 22000 1216 3 3 ok=1 used=22000 eq=1
+D3 std 22000 1216 3 3 ok=1 pushed=22000 steps=332 eq=1
+J std 22000 1216 3 3 steps=362 rep=a8accdb6c4235233
+P std 22000 1216 3 3 steps=151 sym=0
+E pq 22000 1216 0 3 rep=c271b2174a7a6667 big=cc8c241f7622516e
+D1 pq 22000 1216 0 3 ok=1 used=22000 eq=1
+D3 pq 22000 1216 0 3 ok=1 pushed=22000 steps=344 eq=1
+J pq 22000 1216 0 3 steps=368 rep=c271b2174a7a6667
+P pq 22000 1216 0 3 steps=152 sym=0
+E std 22000 1216 20 20 rep=7eb7b4220619a38c big=d36a7dd57a2581be
+D1 std 22000 1216 20 20 ok=1 used=22000 eq=1
+D3 std 22000 1216 20 20 ok=1 pushed=22000 steps=368 eq=1
+J std 22000 1216 20 20 steps=362 rep=7eb7b4220619a38c
+P std 22000 1216 20 20 steps=151 sym=0
+E pq 22000 1216 0 20 rep=c271b2174a7a6667 big=cc8c241f7622516e
+D1 pq 22000 1216 0 20 ok=1 used=22000 eq=1
+D3 pq 22000 1216 0 20 ok=1 pushed=22000 steps=368 eq=1
+J pq 22000 1216 0 20 steps=368 rep=c271b2174a7a6667
+P pq 22000 1216 0 20 steps=152 sym=0
