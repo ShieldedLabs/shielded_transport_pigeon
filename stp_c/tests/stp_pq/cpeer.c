@@ -230,6 +230,20 @@ int main(int argc, char **argv)
     }
     int n = atoi(argv[5]);
     size_t size = (size_t)atol(argv[6]);
+    if (n < 0) return 2;
+    /* Every message is made before connect. The core runs on this thread:
+     * filling a 34 MB message after CONNECTED (~55 ms) left the peer's first
+     * data packet unread and its ACK reported a 0 us delay for a 60 ms hold.
+     * A Rust sender took that RTT sample as a standing queue and ended
+     * startup by delay at ~160 pps, so its 34 MB echo crawled and this
+     * client resent (Rust's pq_peer runs its pump on its own thread). */
+    uint8_t **all = calloc((size_t)n + 1, sizeof *all);
+    if (!all) return 1;
+    for (int i = 0; i < n; i++) {
+        size_t len = size ? size : 1 + ((size_t)i * 7919) % 60000;
+        if (!(all[i] = malloc(len))) return 1;
+        message(all[i], len, (uint64_t)i + 1);
+    }
     cx_endpoint ep;
     memset(&ep, 0, sizeof ep);
     ep.host.a[15] = 1; /* ::1 */
@@ -253,11 +267,9 @@ int main(int argc, char **argv)
     printf("CONNECTED in %.3f s\n", (double)(cx_now() - t0) / 1e9);
     cx_ns t1 = cx_now();
     int ok = 0;
-    want = malloc(60001);
     for (int i = 0; i < n && !failed; i++) {
         want_n = size ? size : 1 + ((size_t)i * 7919) % 60000;
-        if (want_n > 60001) want = realloc(want, want_n);
-        message(want, want_n, (uint64_t)i + 1);
+        want = all[i];
         bool match = false, first = true;
         resend = true;
         cx_ns until = cx_now() + CX_SEC(getenv("ECHO_SECS") ? atoi(getenv("ECHO_SECS")) : 20), again = 0;
@@ -293,7 +305,8 @@ int main(int argc, char **argv)
            (double)(cx_now() - t1) / 1e9, (unsigned long long)resends, (unsigned long long)migrations,
            (unsigned)lst.tu_out, (unsigned long long)lst.pq_piece_trains, (unsigned long long)lst.pq_piece_trains_abandoned);
     cx_stp_destroy(s);
-    free(want);
+    for (int i = 0; i < n; i++) free(all[i]);
+    free(all);
     free(got);
     return ok == n ? 0 : 1;
 }
