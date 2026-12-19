@@ -1122,7 +1122,13 @@ func stp_connection_submit(c *Stp_Connection, data [*]uint8, len uint64, dscp ui
     var f *Stp_Frame = ((_local_3).data).(*Stp_Frame)
     for (((c).receive_pending != 0) && ((((c).message).flags & STP_RX_COMPLETE) == 0)) {
         var before uint64 = (c).receive_cursor
-        var status uint64 = stp_frame_next(stp_connection_plain(c), (c).receive_len, *((c).receive_cursor), f)
+        var status uint64 = (0).(uint64)
+        if c.association.magic1 == STP_PQ3_MAGIC1 {
+            c.rx.pq = 1
+            status = stp_frame_next_pq(stp_connection_plain(c), (c).receive_len, *((c).receive_cursor), f)
+        } else {
+            status = stp_frame_next(stp_connection_plain(c), (c).receive_len, *((c).receive_cursor), f)
+        }
         if (status != 1) {
             (c).receive_pending = (0).(uint64)
             stp_receive_release_wholes(*((c).rx))

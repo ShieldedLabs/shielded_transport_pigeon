@@ -105,6 +105,8 @@ type Stp_Receive_Budget struct {
 
 type Stp_Receiver struct {
     arena Stp_Rx_Arena
+    // 1 on a PQ (pqIK3) connection: kinds 4/6 use the PQ FEC profile.
+    pq uint64
     slots *Stp_Rx_Slot
     count uint64
     floor uint64
@@ -2042,7 +2044,9 @@ func stp_receive_frame(r *Stp_Receiver, f *Stp_Frame, now_ns uint64, rtt_us uint
         (out).flags = (STP_RX_CLOSE | STP_RX_STOP)
         return (out).flags
     }
-    if ((stp_symbol_valid(f) == false) || ((kind == 6) && ((f).root_id == (f).id))) {
+    var symbol_ok bool = stp_symbol_valid(f)
+    if r.pq != 0 { symbol_ok = stp_symbol_valid_pq(f) }
+    if ((symbol_ok == false) || ((kind == 6) && ((f).root_id == (f).id))) {
         (out).flags = STP_RX_IGNORED
         return (out).flags
     }
