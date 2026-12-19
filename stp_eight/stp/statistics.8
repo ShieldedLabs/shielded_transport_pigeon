@@ -89,6 +89,9 @@ type Stp_Budget_Base_Info struct {
 type Stp_Connection_Stats struct {
    slipstream Stp_Slipstream_Info
    startup_retain Stp_Startup_Retain_Info
+   // PQ piece trains sent, and those abandoned before all continuations went out.
+   pq_piece_trains uint64
+   pq_piece_trains_abandoned uint64
    category_bonus_messages uint64
    category_bonus_repairs uint64
    event_repair Stp_Event_Repair_Info

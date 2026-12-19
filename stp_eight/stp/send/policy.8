@@ -42,6 +42,11 @@ type Stp_Send_Policy struct {
     pq_have uint64
     pq_key Stp_Wh_Cache_Key
     pq_enc FecPqEncoder
+    // A PQ symbol frame wider than the datagram (a piece train): written here whole,
+    // piece_len bytes; stp_send_multi_packet splits it.
+    piece_new uint64
+    piece_len uint64
+    piece_buf [1184]uint8
     fec *StpFecState
     planner Stp_Send_Planner
     cfg Stp_Target_Config
@@ -947,12 +952,26 @@ func stp_send_policy_fragment(s *Stp_Send_Policy, out [*]uint8, payload uint64, 
                 continue
             }
         }
-        if (stp_send_frame_write(*((s).frame), out, space, written) == false) {
+        var into [*]uint8 = out
+        var room uint64 = space
+        (s).piece_new = 0
+        if ((s).frame).pq != 0 && ((s).frame).kind >= 4 {
+            var header uint64 = 20
+            if ((s).frame).kind == 6 { header = 29 }
+            if header + ((s).frame).len > space {
+                into = (s).piece_buf.data
+                room = 1184
+                (s).piece_new = 1
+            }
+        }
+        if (stp_send_frame_write(*((s).frame), into, room, written) == false) {
+            (s).piece_new = 0
             if (rescue == 0) {
                 stp_send_cancel(q)
             }
             return (2).(uint64)
         }
+        if (s).piece_new != 0 { (s).piece_len = (written).* }
         if (rescue != 0) {
             if (stp_send_rescue_accept(q, *((s).rescue)) == false) {
                 (written).* = (0).(uint64)

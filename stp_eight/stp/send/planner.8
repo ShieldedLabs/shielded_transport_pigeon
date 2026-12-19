@@ -114,7 +114,7 @@ func stp_send_admit_target(q *Stp_Send_Queue, p *Stp_Send_Planner, cfg *Stp_Targ
         var header uint64 = 20
         if (s).segmented != 0 || (s).len > cap { header = 29 }
         var n1 uint64 = 0
-        if !fec_pq_symbol_for_payload(payload, header, *width, *n1) || n1 != 1 { return (2).(uint64) }
+        if !fec_pq_symbol_for_payload(payload, header, *width, *n1) { return (2).(uint64) }
     }
     var k uint64 = stp_math_div_ceil(len, width)
     var admission Stp_Target_Risk_Admission = (p).admission

@@ -1020,14 +1020,25 @@ func stp_send_start(q *Stp_Send_Queue) bool {
 
 // PQ symbol size for a unit of unit_len at this payload (Rust pq_symbol_bytes): the
 // largest symbol a datagram carries after the kind 4 (20) or kind 6 (29) header; 0
-// when the unit fits one symbol (or no symbol fits). Pieced symbols are not used yet.
+// when the unit fits one symbol (or no symbol fits). A symbol wider than the datagram goes
+// out as a piece train (stp_send_pq_piece_train).
 func stp_send_pq_symbol(unit_len uint64, payload uint64, header uint64) uint64 {
     var width uint64 = 0
     var n uint64 = 0
     if !fec_pq_symbol_for_payload(payload, header, *width, *n) { return 0 }
-    if n != 1 || unit_len <= width { return 0 }
+    if unit_len <= width { return 0 }
     if fec_pq_block_count(unit_len, width) == 0 { return 0 }
     return width
+}
+
+// Rust pq_piece_train: an S-byte symbol whose frame does not fit the datagram, of a pieced
+// size, splitting into at least two pieces.
+func stp_send_pq_piece_train(width uint64, payload uint64, header uint64) bool {
+    if payload >= header + width || width > FEC_PQ_MAX_PIECED_SYMBOL { return false }
+    var n uint64 = 0
+    var len0 uint64 = 0
+    if !fec_pq_piece_plan(width, payload - header, payload - 1, *n, *len0) { return false }
+    return n >= 2
 }
 
 // Whether the active source goes as FEC (Rust fec_block_bytes): not when it fits one
@@ -1079,7 +1090,7 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
         if width == 0 && (s).segmented != 0 {
             // The last unit of a segmented message may be one symbol (K = 1).
             var n1 uint64 = 0
-            if !fec_pq_symbol_for_payload(payload, header, *width, *n1) || n1 != 1 { return false }
+            if !fec_pq_symbol_for_payload(payload, header, *width, *n1) { return false }
             if len > width { return false }
         }
         if width == 0 { return false }
@@ -1198,7 +1209,9 @@ func stp_send_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_
             header = 20
             if (f).kind == 6 { header = 29 }
         }
-        if (space < (header + (u).width)) {
+        // A pieced PQ symbol goes out only from an empty datagram (Rust next_fragment).
+        var train bool = (f).pq != 0 && space == payload && stp_send_pq_piece_train((u).width, payload, header)
+        if (space < (header + (u).width)) && !train {
             return (0).(uint64)
         }
         (f).id = (u).id
