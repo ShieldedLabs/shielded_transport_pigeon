@@ -28,7 +28,7 @@ type StpRecovery struct {
     boundary_after uint64
     boundary_failures uint64
     last_large_progress uint64
-    startup uint64 // Candidate=0, Issued=1, Prompt=2, Done=3
+    startup uint64 // Candidate=0, Issued=1, Prompt=2, Done=3, Retry=4, RetryIssued=5
     geometry uint64 // FirstTrial=0, PromptSecond=2, SecondIssued=3, Done=4
     ceiling uint64 // local UDP payload ceiling; upstream new_connection(now, ceiling)
 }
@@ -243,6 +243,11 @@ func stp_recovery_upward_plan(r *StpRecovery, current uint64, last uint64, failu
     // The initial TU is the minimum, or the 448-byte handshake size for pqIK3 (Rust current < STARTUP_TU).
     if ((((r).startup == 0) && (current < (1204).(uint64))) && (last == 0)) {
         size = (1204).(uint64)
+    } else if (((r).startup == 4) && (current < (1204).(uint64))) {
+        // One lost datagram is weak evidence: resend the trial at once, without the
+        // send-attempt floor. Its first loss recorded no failed-size bound (Rust Startup::Retry).
+        size = (1204).(uint64)
+        due = stp_math_max((r).upward_after, last)
     } else if ((((r).startup == 2) && (current == 1204)) && (size == 1452)) {
         due = stp_math_max((r).upward_after, last)
     }
@@ -254,7 +259,7 @@ func stp_recovery_startup_state(r *StpRecovery) uint64 {
 }
 
 func stp_recovery_assessment_unresolved(r *StpRecovery) uint64 {
-    return (((r).startup <= 1)).(uint64)
+    return ((((r).startup <= 1) || ((r).startup == 4) || ((r).startup == 5))).(uint64)
 }
 
 func stp_recovery_geometry_guard(r *StpRecovery) uint64 {
@@ -292,6 +297,8 @@ func stp_recovery_upward_issued(r *StpRecovery, size uint64) void {
     }
     if (((r).startup == 0) && (size == stp_math_min((1204).(uint64), (r).ceiling))) {
         (r).startup = (1).(uint64)
+    } else if (((r).startup == 4) && (size == stp_math_min((1204).(uint64), (r).ceiling))) {
+        (r).startup = (5).(uint64)
     } else {
         (r).startup = (3).(uint64)
     }
@@ -304,12 +311,24 @@ func stp_recovery_upward_finished(r *StpRecovery, size uint64, promoted uint64) 
     } else {
         (r).geometry = (4).(uint64)
     }
-    if ((r).startup == 1) {
+    if (((r).startup == 1) || ((r).startup == 5)) {
         (r).startup = (3).(uint64)
         if prompt {
             (r).startup = (2).(uint64)
         }
     }
+}
+
+// The upward probe of `size` was declared lost (Rust upward_lost). The first startup
+// trial's loss arms its one prompt retry and returns 1: the caller records no failed-size
+// bound and no upward failure for it. Any other loss finishes the attempt and returns 0.
+func stp_recovery_upward_lost(r *StpRecovery, size uint64) uint64 {
+    if (((r).startup == 1) && (size == stp_math_min((1204).(uint64), (r).ceiling))) {
+        (r).startup = (4).(uint64)
+        return (1).(uint64)
+    }
+    stp_recovery_upward_finished(r, size, (0).(uint64))
+    return (0).(uint64)
 }
 
 #local func stp_recovery_arm_boundary(r *StpRecovery, current uint64, now uint64) void {

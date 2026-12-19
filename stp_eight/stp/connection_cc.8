@@ -1762,8 +1762,7 @@ func stp_connection_cc_finish_upward(s *Stp_Connection_CC, success uint64, sent 
         size = _tuple_11.v0
         due = _tuple_11.v1
         have = _tuple_11.v2
-    } else {
-        stp_recovery_upward_finished(*((s).recovery), (s).probe_size, (0).(uint64))
+    } else if (stp_recovery_upward_lost(*((s).recovery), (s).probe_size) == 0) {
         stp_recovery_upward_failed(*((s).recovery), (s).current_tu, (s).probe_size, now)
         (s).probe_failed_count = stp_math_add((s).probe_failed_count, (1).(uint64))
     }
