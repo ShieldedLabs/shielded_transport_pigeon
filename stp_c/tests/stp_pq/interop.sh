@@ -89,6 +89,12 @@ for p in ($PORT, $PORT + 1):
 		[ "$srep" -eq "${migs:-0}" ] || mok=no
 		hm=yes  # the hashes changed with each migration; the echoes authenticate them
 	fi
+	# At 0% loss nothing may wait RESEND_SECS for an echo: a C client resend
+	# there is a stall (once a C client busy filling a 34 MB message held a
+	# Rust server's first packet 60 ms unACKed; Rust ended startup by delay
+	# at ~160 pps and the echo crawled: 5.9 s against 1.3 s).
+	resn=$(echo "$done_" | sed -n 's/.*(\([0-9][0-9]*\) resends.*/\1/p')
+	if [ "$loss" = 0 ] && [ -z "$mig" ] && [ "${resn:-0}" -gt 0 ]; then mok=no; fi
 	if [ $rc -eq 0 ] && [ $hm = yes ] && [ $mok = yes ]; then r=PASS; else r=FAIL; fails=$((fails + 1)); fi
 	lossd=$loss
 	[ -n "$mig" ] && lossd="$loss mig ${mig}ms srv-replaced ${srep:-?}"
