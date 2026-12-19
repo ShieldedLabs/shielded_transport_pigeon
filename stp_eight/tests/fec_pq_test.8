@@ -1,0 +1,717 @@
+// PQ FEC layer tests, mirroring the unit tests of stp_rust/src/fec_pq.rs and
+// the fec_pq parts of stp_rust/src/pq_fec_tests.rs. Run from the repository
+// root: sh 8.exe stp_eight/tests/fec_pq_test.8 -out /tmp/fec_pq_test && /tmp/fec_pq_test
+using #import _ "../stp/wirehair3/wirehair3"
+using #import _ "../stp/fec_pq/fec_pq"
+#import fmt "format"
+#import os "os"
+
+var failures uint64 = 0
+func fail(what string) void {
+    failures += 1
+    if failures <= 40 { fmt.Println("FAIL {}", what) }
+}
+func check(ok bool, what string) void { if !ok { fail(what) } }
+
+const OVERHEAD uint64 = 22
+
+// The xorshift message of the Rust tests.
+func message(len uint64, seed uint64) [*]uint8 {
+    var m = wh3_alloc(len + 1).([*]uint8)
+    var x = seed | 1
+    for var i uint64 = 0; i < len {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17
+        m[i] = (x >> 32).(uint8)
+        i += 1
+    }
+    return m
+}
+func equal(a [*]uint8, b [*]uint8, n uint64) bool {
+    for var i uint64 = 0; i < n { if a[i] != b[i] { return false }; i += 1 }
+    return true
+}
+
+// Builds the encoder in 4-step slices; returns the run calls (0 on failure).
+func encoder(msg [*]uint8, msg_len uint64, start uint64, len uint64, s uint64, e *FecPqEncoder) uint64 {
+    var job FecPqEncodeJob
+    if !fec_pq_encode_job_new(*job, msg, msg_len, start, len, s) { fail("job"); return 0 }
+    var calls uint64 = 0
+    for true {
+        calls += 1
+        var b = wh3_budget_steps(4)
+        var r = fec_pq_encode_job_run(*job, *b)
+        if r == WH3_JOB_READY {
+            if !fec_pq_encode_job_finish(*job, e) { fail("finish"); return 0 }
+            return calls
+        }
+        if r == WH3_JOB_FAILED { fail("encode failed"); fec_pq_encode_job_free(*job); return 0 }
+        if calls > 10000000 { fail("encode stuck"); return 0 }
+    }
+    return 0
+}
+
+// Sends ids skipping every drop_every-th (0 = none) until decoded; returns
+// the ids used.
+func round_trip(len uint64, s uint64, drop_every uint32) uint64 {
+    var msg = message(len, len ^ s)
+    var enc FecPqEncoder
+    if encoder(msg, len, 0, len, s, *enc) == 0 { return 0 }
+    var dec FecPqDecoder
+    if !fec_pq_decoder_new(*dec, len, s) { fail("decoder"); return 0 }
+    var buf = wh3_alloc(s).([*]uint8)
+    var used uint64 = 0
+    var done = false
+    for var id uint32 = 0; id < 4 * FEC_PQ_MAX_K.(uint32) {
+        if drop_every != 0 && id % drop_every == 0 { id += 1; continue }
+        var n = fec_pq_encoder_block_into(*enc, id, buf, s)
+        if n != fec_pq_decoder_block_len(len, s, id) { fail("block len"); break }
+        used += 1
+        var r = fec_pq_decoder_add(*dec, id, buf, n)
+        if r == FEC_PQ_DONE { done = true; break }
+        if r != FEC_PQ_NEED_MORE { fmt.Println("push {} len={} s={} id={}", r, len, s, id); fail("push"); break }
+        id += 1
+    }
+    check(done, "round trip done")
+    var out = wh3_alloc(len).([*]uint8)
+    check(fec_pq_decoder_recover_into(*dec, out, len), "recover_into")
+    if !equal(out, msg, len) { fmt.Println("len={} s={}", len, s); fail("round trip bytes") }
+    fec_pq_decoder_free(*dec)
+    fec_pq_encoder_free(*enc)
+    wh3_free(out, len); wh3_free(buf, s); wh3_free(msg, len + 1)
+    return used
+}
+
+// Pocket loss: drop ids in a few short windows at about 0.3 inside.
+func pocket_lost(lost [*]bool, k uint64, at0 uint64, n0 uint64, at1 uint64, n1 uint64, seed uint64) void {
+    for var i uint64 = 0; i < k { lost[i] = false; i += 1 }
+    var x = seed | 1
+    var at = at0
+    var n = n0
+    for var w uint64 = 0; w < 2 {
+        for var i = at; i < at + n && i < k {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17
+            lost[i] = x % 10 < 3
+            i += 1
+        }
+        at = at1; n = n1
+        w += 1
+    }
+}
+
+func test_deferred_in_place_late_and_duplicate_blocks() void {
+    var len uint64 = 2 << 20
+    var s uint64 = 1408
+    var msg = message(len, 77)
+    var enc FecPqEncoder
+    if encoder(msg, len, 0, len, s, *enc) == 0 { return }
+    var k = fec_pq_block_count(len, s)
+    var lost = wh3_alloc(k).([*]bool)
+    pocket_lost(lost, k, 100, 36, 900, 32, 9)
+    var missing [128]uint64
+    var nm uint64 = 0
+    for var i uint64 = 0; i < k { if lost[i] { missing[nm] = i; nm += 1 }; i += 1 }
+    check(nm >= 4, "deferred: missing >= 4")
+    var late = missing[1]
+    var dec FecPqDecoder
+    fec_pq_decoder_new(*dec, len, s)
+    fec_pq_decoder_set_deferred(*dec, true)
+    var buf = wh3_alloc(s).([*]uint8)
+    for var i uint64 = 0; i < k {
+        if !lost[i] {
+            var n = fec_pq_encoder_block_into(*enc, i.(uint32), buf, s)
+            check(fec_pq_decoder_add(*dec, i.(uint32), buf, n) == FEC_PQ_NEED_MORE, "deferred: systematic NeedMore")
+        }
+        i += 1
+    }
+    for var r uint64 = 0; r < nm + 2 {
+        var id = (k + r).(uint32)
+        var n = fec_pq_encoder_block_into(*enc, id, buf, s)
+        check(fec_pq_decoder_add(*dec, id, buf, n) == FEC_PQ_NEED_MORE, "deferred: repair NeedMore")
+        r += 1
+    }
+    // Registration, then the first solve steps.
+    var steps uint64 = 0
+    for dec.replay < dec.k || steps < 3 {
+        var b = wh3_budget_steps(1)
+        check(fec_pq_decoder_run(*dec, *b) == FEC_PQ_NEED_MORE, "deferred: early run NeedMore")
+        steps += 1
+    }
+    check(fec_pq_decoder_pending(*dec) && wh3_decoder_solve_pending(dec.dec), "deferred: pending mid-solve")
+    var n = fec_pq_encoder_block_into(*enc, late.(uint32), buf, s)
+    check(fec_pq_decoder_add(*dec, late.(uint32), buf, n) == FEC_PQ_NEED_MORE, "deferred: late block")
+    var held uint64 = 5
+    n = fec_pq_encoder_block_into(*enc, held.(uint32), buf, s)
+    check(fec_pq_decoder_add(*dec, held.(uint32), buf, n) == FEC_PQ_NEED_MORE, "deferred: duplicate")
+    buf[7] ^= 1
+    check(fec_pq_decoder_add(*dec, held.(uint32), buf, n) == FEC_PQ_BAD_BLOCK, "deferred: conflicting duplicate")
+    check(equal(dec.out + held * s, msg + held * s, n), "deferred: out untouched")
+    for true {
+        steps += 1
+        if steps >= 100000 { fail("deferred: too many steps"); break }
+        var b = wh3_budget_steps(1)
+        var r = fec_pq_decoder_run(*dec, *b)
+        if r == FEC_PQ_DONE { break }
+        if r != FEC_PQ_NEED_MORE { fail("deferred: run error"); break }
+        check(fec_pq_decoder_pending(*dec), "deferred: pending")
+    }
+    var out = wh3_alloc(len).([*]uint8)
+    check(fec_pq_decoder_recover_into(*dec, out, len) && equal(out, msg, len), "deferred: message")
+    fec_pq_decoder_free(*dec); fec_pq_encoder_free(*enc)
+    wh3_free(out, len); wh3_free(buf, s); wh3_free(lost, k); wh3_free(msg, len + 1)
+}
+
+func test_deferred_decode_with_cached_plan() void {
+    var ks = [2]uint64{200, 130}
+    var ss = [2]uint64{1408, 9152}
+    for var c uint64 = 0; c < 2 {
+        var k = ks[c]
+        var s = ss[c]
+        c += 1
+        var len = k * s - 5
+        var msg = message(len, k)
+        var enc FecPqEncoder
+        if encoder(msg, len, 0, len, s, *enc) == 0 { return }
+        var p = fec_pq_cached_plan(k)
+        check(p != null, "cached plan present")
+        fec_pq_plan_release(p)
+        p = fec_pq_peek_plan(k)
+        check(p != null, "peek plan present")
+        fec_pq_plan_release(p)
+        check(fec_pq_peek_plan(64) == null, "peek plan 64 none")
+        var lost = wh3_alloc(k).([*]bool)
+        pocket_lost(lost, k, 20, 36, 90, 32, k)
+        var m uint64 = 0
+        for var i uint64 = 0; i < k { if lost[i] { m += 1 }; i += 1 }
+        var dec FecPqDecoder
+        fec_pq_decoder_new(*dec, len, s)
+        fec_pq_decoder_set_deferred(*dec, true)
+        var buf = wh3_alloc(s).([*]uint8)
+        for var id uint64 = 0; id < k + m + 1 {
+            if id >= k || !lost[id] {
+                var n = fec_pq_encoder_block_into(*enc, id.(uint32), buf, s)
+                check(fec_pq_decoder_add(*dec, id.(uint32), buf, n) == FEC_PQ_NEED_MORE, "cached plan: NeedMore")
+            }
+            id += 1
+        }
+        check(dec.plan != null, "decoder took the cached plan")
+        var steps uint64 = 0
+        for true {
+            var b = wh3_budget_steps(1)
+            if fec_pq_decoder_run(*dec, *b) == FEC_PQ_DONE { break }
+            steps += 1
+            if steps >= 100000 || !fec_pq_decoder_pending(*dec) { fmt.Println("K={}", k); fail("cached plan: stuck"); break }
+        }
+        var out = wh3_alloc(len).([*]uint8)
+        check(fec_pq_decoder_recover_into(*dec, out, len) && equal(out, msg, len), "cached plan: message")
+        fec_pq_decoder_free(*dec); fec_pq_encoder_free(*enc)
+        wh3_free(out, len); wh3_free(buf, s); wh3_free(lost, k); wh3_free(msg, len + 1)
+    }
+}
+
+func test_symbol_codes() void {
+    check(fec_pq_symbol_code(576) == 8, "code 576")
+    check(fec_pq_symbol_code(16384) == 255, "code 16384")
+    check(fec_pq_symbol_code(1408) == 21, "code 1408")
+    var bad = [8]uint64{0, 63, 512, 575, 577, 600, 1400, 16448}
+    var msg = message(4096, 1)
+    for var i uint64 = 0; i < 8 {
+        check(fec_pq_symbol_code(bad[i]) == 0, "bad code")
+        check(fec_pq_block_count(4096, bad[i]) == 0, "bad block_count")
+        var d FecPqDecoder
+        check(!fec_pq_decoder_new(*d, 4096, bad[i]), "bad decoder")
+        var j FecPqEncodeJob
+        check(!fec_pq_encode_job_new(*j, msg, 4096, 0, 4096, bad[i]), "bad job")
+        i += 1
+    }
+    wh3_free(msg, 4097)
+    for var c uint64 = 0; c < 8 { check(fec_pq_symbol_from_code(c.(uint8)) == 0, "low code"); c += 1 }
+    for var c uint64 = 8; c <= 255 {
+        check(fec_pq_symbol_code(fec_pq_symbol_from_code(c.(uint8))) == c, "code round trip")
+        c += 1
+    }
+    check(fec_pq_symbol_for_room(1430 - 20) == 1408, "room 1410")
+    check(fec_pq_symbol_for_room(100) == FEC_PQ_MIN_SYMBOL, "room 100")
+    check(fec_pq_symbol_for_room(1 << 20) == FEC_PQ_MAX_SYMBOL, "room 1M")
+}
+
+func test_unit_limits() void {
+    check(fec_pq_block_count(FEC_PQ_UNIT_CAP, FEC_PQ_MIN_SYMBOL) == 58255, "cap at 576")
+    check(fec_pq_block_count(FEC_PQ_UNIT_CAP + 1, FEC_PQ_MAX_SYMBOL) == 0, "cap + 1")
+    check(fec_pq_block_count(0, 1024) == 0, "len 0")
+    check(fec_pq_block_count(1, 1024) == 1, "len 1")
+    check(fec_pq_unit_count(FEC_PQ_UNIT_CAP) == 1, "unit_count cap")
+    check(fec_pq_unit_count(FEC_PQ_UNIT_CAP + 1) == 2, "unit_count cap + 1")
+    var o uint64 = 0
+    var l uint64 = 0
+    check(fec_pq_unit_extent(FEC_PQ_UNIT_CAP + 1, 1, *o, *l) && o == FEC_PQ_UNIT_CAP && l == 1, "unit_extent 1")
+    check(!fec_pq_unit_extent(FEC_PQ_UNIT_CAP + 1, 2, *o, *l), "unit_extent 2")
+    var d Wh3Descriptor
+    check(wh3_descriptor_new_pq(*d, 60001 * 64, 64) != WH3_OK, "codec refuses K > MAX_K")
+    // pq_fec_tests.rs: a unit of more than MAX_K symbols is refused.
+    check(fec_pq_block_count(60001 * 576, 576) == 0, "K > MAX_K")
+}
+
+func test_round_trips() void {
+    var lens = [6]uint64{1409, 2 * 1408, 2 * 1408 + 1, 5000, 100000, 300000}
+    var ss = [6]uint64{1408, 1408, 1408, 576, 1152, 1408}
+    for var i uint64 = 0; i < 6 {
+        round_trip(lens[i], ss[i], 0)
+        round_trip(lens[i], ss[i], 3)
+        i += 1
+    }
+    var used = round_trip(1 << 20, 1408, 7)
+    check(used >= fec_pq_div_ceil(1 << 20, 1408), "1 MiB used")
+}
+
+func test_systematic_blocks_are_message_slices() void {
+    var lens = [3]uint64{3000, 5000, 70000}
+    var ss = [3]uint64{1408, 576, 1408}
+    for var c uint64 = 0; c < 3 {
+        var len = lens[c]
+        var s = ss[c]
+        c += 1
+        var msg = message(len, 5)
+        var enc FecPqEncoder
+        if encoder(msg, len, 0, len, s, *enc) == 0 { return }
+        var buf = wh3_alloc(s).([*]uint8)
+        for var id uint64 = 0; id < fec_pq_div_ceil(len, s) {
+            var n = fec_pq_encoder_block_into(*enc, id.(uint32), buf, s)
+            var want = fec_pq_min(id * s + s, len) - id * s
+            check(n == want && equal(buf, msg + id * s, n), "systematic slice")
+            id += 1
+        }
+        fec_pq_encoder_free(*enc); wh3_free(buf, s); wh3_free(msg, len + 1)
+    }
+}
+
+func test_repetition_unit() void {
+    var msg = message(10000, 3)
+    var enc FecPqEncoder
+    if encoder(msg, 10000, 9000, 1000, 1152, *enc) == 0 { return }
+    var buf [1152]uint8
+    var b = (*buf).([*]uint8)
+    check(fec_pq_encoder_block_into(*enc, 0, b, 1152) == 1000, "rep block 0")
+    var ids = [2]uint32{1, 7}
+    for var i uint64 = 0; i < 2 {
+        var id = ids[i]
+        i += 1
+        check(fec_pq_encoder_block_into(*enc, id, b, 1152) == 1152, "rep repair len")
+        var dec FecPqDecoder
+        fec_pq_decoder_new(*dec, 1000, 1152)
+        check(fec_pq_decoder_add(*dec, id, b, 1152) == FEC_PQ_DONE, "rep done")
+        var out [1000]uint8
+        check(fec_pq_decoder_recover_into(*dec, (*out).([*]uint8), 1000), "rep recover")
+        check(equal((*out).([*]uint8), msg + 9000, 1000), "rep bytes")
+        buf[1100] = 1
+        check(fec_pq_decoder_add(*dec, id, b, 1152) == FEC_PQ_BAD_BLOCK, "rep nonzero padding")
+        fec_pq_decoder_free(*dec)
+    }
+    fec_pq_encoder_free(*enc)
+    wh3_free(msg, 10001)
+}
+
+func test_plan_cache_hit() void {
+    var k uint64 = 77
+    var s uint64 = 1024
+    var len = (k - 1) * s + 5
+    round_trip(len, s, 0)
+    var h0 uint64 = 0
+    var m0 uint64 = 0
+    fec_pq_plan_cache_stats(*h0, *m0)
+    round_trip(len, 2048 * 2, 0)
+    round_trip(len + 3, s, 0)
+    var h1 uint64 = 0
+    var m1 uint64 = 0
+    fec_pq_plan_cache_stats(*h1, *m1)
+    check(h1 > h0, "second use of K=77 hits the cache")
+    check(fec_pq_plans.n <= FEC_PQ_PLAN_CACHE_ENTRIES, "cache bounded")
+    // LRU bound: fill past the capacity.
+    for var kk uint64 = 2; kk < 2 + FEC_PQ_PLAN_CACHE_ENTRIES + 5 {
+        fec_pq_plan_release(fec_pq_cached_plan(kk))
+        kk += 1
+    }
+    check(fec_pq_plans.n == FEC_PQ_PLAN_CACHE_ENTRIES, "cache full at its bound")
+}
+
+func test_large_unit_uses_sliced_job() void {
+    var len uint64 = 4 << 20
+    var msg = message(len, 11)
+    var enc FecPqEncoder
+    var calls = encoder(msg, len, 0, len, 1408, *enc)
+    check(calls > 10, "a large unit is built over many budget slices")
+    fec_pq_encoder_free(*enc)
+    wh3_free(msg, len + 1)
+}
+
+func plan_is(b uint64, fr uint64, cr uint64, n uint64, len0 uint64) bool {
+    var gn uint64 = 0
+    var gl uint64 = 0
+    if !fec_pq_piece_plan(b, fr, cr, *gn, *gl) { return false }
+    return gn == n && gl == len0
+}
+func range_is(n uint64, len0 uint64, b uint64, j uint64, start uint64, len uint64) bool {
+    var st uint64 = 0
+    var ln uint64 = 0
+    fec_pq_piece_range(n, len0, b, j, *st, *ln)
+    return st == start && ln == len
+}
+
+func test_pieces() void {
+    check(plan_is(576, 1000, 1000, 1, 576), "plan 576 whole")
+    check(plan_is(896, 470, 489, 2, 470), "plan 896")
+    check(plan_is(576, 124, 152, 4, 124), "plan 576 in 4")
+    var at uint64 = 0
+    for var j uint64 = 0; j < 4 {
+        var st uint64 = 0
+        var ln uint64 = 0
+        fec_pq_piece_range(4, 124, 576, j, *st, *ln)
+        check(st == at, "range contiguous")
+        if j == 0 { check(ln <= 124, "range 0 room") } else { check(ln <= 152, "range room") }
+        at += ln
+        j += 1
+    }
+    check(at == 576, "ranges cover B")
+    check(range_is(4, 124, 576, 1, 124, 150), "range 1")
+    check(range_is(4, 124, 576, 3, 124 + 150 + 151, 151), "range 3")
+    var n uint64 = 0
+    var l uint64 = 0
+    check(!fec_pq_piece_plan(576, 10, 10, *n, *l), "plan too many pieces")
+    check(plan_is(1152, 1000, 1000, 2, FEC_PQ_MAX_PIECE_BYTES), "rooms capped")
+    // pq_fec_tests.rs pq_pieced_link_small_tu.
+    var s uint64 = 0
+    check(fec_pq_symbol_for_payload(426, 20, *s, *n) && s == 768 && n == 2, "symbol_for_payload 426")
+    check(plan_is(768, 406, 425, 2, 406), "plan 768")
+    check(range_is(2, 406, 768, 1, 406, 362), "range 768")
+}
+
+// One row of the Rust symbol_for_payload_table: returns n and S.
+func row(tu uint64, hdr uint64, n_out *uint64, s_out *uint64) void {
+    var payload = tu - OVERHEAD
+    var s uint64 = 0
+    var n uint64 = 0
+    if !fec_pq_symbol_for_payload(payload, hdr, *s, *n) { fmt.Println("tu {}", tu); fail("row: none"); return }
+    n_out.* = n; s_out.* = s
+    var first = fec_pq_min(payload - hdr, FEC_PQ_MAX_PIECE_BYTES)
+    var cont = fec_pq_min(payload - 1, FEC_PQ_MAX_PIECE_BYTES)
+    if n == 1 {
+        check(s + hdr <= payload && (s == FEC_PQ_MAX_SYMBOL || s + FEC_PQ_SYMBOL_ALIGN + hdr > payload), "row whole")
+        return
+    }
+    var cap = first + (n - 1) * cont
+    check(FEC_PQ_MIN_SYMBOL <= cap && FEC_PQ_MIN_SYMBOL > first + (n - 2) * cont, "row least n")
+    check(s % FEC_PQ_SYMBOL_ALIGN == 0 && s <= cap && s + FEC_PQ_SYMBOL_ALIGN > cap, "row largest S")
+    check(s <= FEC_PQ_MAX_PIECED_SYMBOL && n <= FEC_PQ_MAX_PIECES, "row bounds")
+    check(plan_is(s, first, cont, n, first), "row plan")
+    var st uint64 = 0
+    var last uint64 = 0
+    fec_pq_piece_range(n, first, s, n - 1, *st, *last)
+    check(last <= cont, "row last piece")
+    check(n * payload - (hdr + (n - 1) + s) < FEC_PQ_SYMBOL_ALIGN, "row waste")
+}
+func row_is(tu uint64, hdr uint64, n uint64, s uint64) bool {
+    var gn uint64 = 0
+    var gs uint64 = 0
+    row(tu, hdr, *gn, *gs)
+    return gn == n && gs == s
+}
+
+func test_symbol_for_payload_table() void {
+    var hdrs = [2]uint64{FEC_PQ_PQ_HEADER, FEC_PQ_PQ_SEGMENT_HEADER}
+    for var h uint64 = 0; h < 2 {
+        for var tu uint64 = 175; tu <= 700 {
+            var n uint64 = 0
+            var s uint64 = 0
+            row(tu, hdrs[h], *n, *s)
+            tu += 1
+        }
+        var n uint64 = 0
+        var s uint64 = 0
+        row(1280, hdrs[h], *n, *s)
+        h += 1
+    }
+    var H = FEC_PQ_PQ_HEADER
+    var G = FEC_PQ_PQ_SEGMENT_HEADER
+    check(row_is(175, H, 4, 576), "175/20")
+    check(row_is(175, G, 4, 576), "175/29")
+    check(row_is(300, H, 3, 768), "300/20")
+    check(row_is(448, H, 2, 768), "448/20")
+    check(row_is(448, G, 2, 768), "448/29")
+    check(row_is(512, H, 2, 896), "512/20")
+    check(row_is(512, G, 2, 896), "512/29")
+    check(row_is(600, H, 2, 1088), "600/20")
+    check(row_is(617, H, 2, FEC_PQ_MAX_PIECED_SYMBOL), "617/20")
+    check(row_is(618, H, 1, FEC_PQ_MIN_SYMBOL), "618/20")
+    check(row_is(626, G, 2, FEC_PQ_MAX_PIECED_SYMBOL), "626/29")
+    check(row_is(627, G, 1, FEC_PQ_MIN_SYMBOL), "627/29")
+    check(row_is(1280, H, 1, 1216), "1280/20")
+}
+
+func test_loss_function() void {
+    check(fec_pq_symbol_loss(0.03, 1) == 0.03, "loss n 1")
+    check(fec_pq_symbol_loss_ppm(30000, 1) == 30000, "ppm n 1")
+    var d = fec_pq_symbol_loss(0.1, 2) - 0.19
+    check(d < 0.000000000001 && d > -0.000000000001, "loss 0.1 x2")
+    check(fec_pq_symbol_loss_ppm(100000, 2) == 190000, "ppm 0.1 x2")
+    check(fec_pq_symbol_loss_ppm(1000000, 5) == 1000000, "ppm 1 x5")
+    check(fec_pq_symbol_loss_ppm(0, 5) == 0, "ppm 0 x5")
+}
+
+// ---- Piece trains.
+const DGRAM_MAX uint64 = 1400
+type Dgram struct {
+    nonce uint64
+    len uint64
+    d [DGRAM_MAX]uint8
+}
+type Train struct {
+    n uint64
+    g [FEC_PQ_MAX_PIECES]Dgram
+}
+type Frame struct {
+    len uint64
+    d [DGRAM_MAX]uint8
+}
+// A PQ kind-4 frame for block id of a len-byte unit at S = s.
+func symbol_frame_s(f *Frame, len uint64, id uint32, s uint64) void {
+    var b = fec_pq_decoder_block_len(len, s, id)
+    var p = (*f.d).([*]uint8)
+    p[0] = 4
+    var l = 17 + b
+    p[1] = (l & 0xff).(uint8); p[2] = (l >> 8).(uint8)
+    var tag uint64 = 0xABCD
+    for var i uint64 = 0; i < 8 { p[3 + i] = (tag >> (8 * i)).(uint8); i += 1 }
+    for var i uint64 = 0; i < 4 { p[11 + i] = (id.(uint64) >> (8 * i)).(uint8); i += 1 }
+    for var i uint64 = 0; i < 4 { p[15 + i] = (len >> (8 * i)).(uint8); i += 1 }
+    p[19] = fec_pq_symbol_code(s).(uint8)
+    for var i uint64 = 0; i < b { p[20 + i] = (i * 7 + id.(uint64)).(uint8); i += 1 }
+    f.len = 20 + b
+}
+// Datagrams of a train starting at nonce, gap nonces apart.
+func train(t *Train, f *Frame, payload uint64, nonce uint64, gap uint64) bool {
+    var sp FecPqSplit
+    var fp = (*f.d).([*]uint8)
+    if !fec_pq_split_symbol_frame(fp, f.len, payload, *sp) { fail("split"); return false }
+    check(sp.first_len <= payload, "first fits")
+    t.n = sp.n
+    t.g[0].nonce = nonce; t.g[0].len = sp.first_len
+    wh3_copy((*t.g[0].d).([*]uint8), (*sp.first).([*]uint8), sp.first_len)
+    for var j uint64 = 1; j < sp.n {
+        var g = *t.g[j]
+        g.nonce = nonce + gap * j
+        var p = (*g.d).([*]uint8)
+        p[0] = fec_pq_continuation_kind(gap)
+        wh3_copy(p + 1, fp + sp.rest_start[j], sp.rest_len[j])
+        for var i = 1 + sp.rest_len[j]; i < payload { p[i] = 0xff; i += 1 }
+        g.len = payload
+        j += 1
+    }
+    return true
+}
+func push(a *FecPqPieceAssembler, g *Dgram) uint64 {
+    return fec_pq_piece_assembler_push(a, g.nonce, (*g.d).([*]uint8), g.len)
+}
+func completed_is(a *FecPqPieceAssembler, f *Frame) bool {
+    return a.frame_len == f.len && equal(fec_pq_piece_assembler_frame(a), (*f.d).([*]uint8), f.len)
+}
+
+func test_pieces_round_trip_any_order() void {
+    var tus = [2]uint64{175, 512}
+    var f Frame
+    var t Train
+    for var ti uint64 = 0; ti < 2 {
+        var payload = tus[ti] - OVERHEAD
+        ti += 1
+        var s uint64 = 0
+        var n uint64 = 0
+        fec_pq_symbol_for_payload(payload, FEC_PQ_PQ_HEADER, *s, *n)
+        var ids = [2]uint32{3, 8}
+        for var ii uint64 = 0; ii < 2 {
+            var id = ids[ii]
+            ii += 1
+            symbol_frame_s(*f, 5000, id, s)
+            if f.len <= payload {
+                var sp FecPqSplit
+                check(!fec_pq_split_symbol_frame((*f.d).([*]uint8), f.len, payload, *sp), "short final block whole")
+                continue
+            }
+            if !train(*t, *f, payload, 1000, 1) { return }
+            var b = f.len - 20
+            check(t.n == 1 + fec_pq_div_ceil(b - (payload - 20), payload - 1), "train length")
+            for var j uint64 = 0; j < t.n { check(t.g[j].len <= payload, "dgram fits"); j += 1 }
+            if id == 3 {
+                check(t.n == n, "full block n")
+                check(t.g[0].len == payload, "first fills")
+                check(n * payload - (f.len + n - 1) < FEC_PQ_SYMBOL_ALIGN, "waste")
+            }
+            for var order uint64 = 0; order < 3 {
+                var a FecPqPieceAssembler
+                var got = false
+                for var kk uint64 = 0; kk < t.n {
+                    var idx = kk
+                    if order == 1 { idx = t.n - 1 - kk }
+                    if order == 2 { idx = (kk + 1) % t.n }
+                    var r = push(*a, *t.g[idx])
+                    if r == FEC_PQ_PIECE_COMPLETE {
+                        check(kk == t.n - 1, "complete last")
+                        check(completed_is(*a, *f), "reassembled frame")
+                        got = true
+                    } else if r == FEC_PQ_PIECE_HELD {
+                        check(kk < t.n - 1, "held before last")
+                    } else {
+                        fail("any order: unexpected")
+                    }
+                    kk += 1
+                }
+                check(got, "any order: completed")
+                check(fec_pq_piece_assembler_held(*a) == 0, "nothing held")
+                fec_pq_piece_assembler_free(*a)
+                order += 1
+            }
+        }
+    }
+}
+
+func test_pieces_with_gaps_and_interleaved_datagrams() void {
+    var f Frame
+    var t Train
+    symbol_frame_s(*f, 5000, 2, FEC_PQ_MIN_SYMBOL)
+    var a FecPqPieceAssembler
+    if !train(*t, *f, 175 - OVERHEAD, 50, FEC_PQ_PIECE_MAX_GAP) { return }
+    var other = [3]uint8{1, 0, 0}
+    for var k uint64 = 0; k < t.n {
+        check(fec_pq_piece_assembler_push(*a, t.g[k].nonce - 1, (*other).([*]uint8), 3) == FEC_PQ_PIECE_NOT_PIECE, "not a piece")
+        var r = push(*a, *t.g[k])
+        check((r == FEC_PQ_PIECE_COMPLETE) == (k == t.n - 1), "gaps: complete at last")
+        k += 1
+    }
+    check(completed_is(*a, *f), "gaps: frame")
+    check(fec_pq_continuation_kind(FEC_PQ_PIECE_MAX_GAP + 1) == 0, "gap 16 none")
+    check(fec_pq_continuation_kind(0) == 0, "gap 0 none")
+    fec_pq_piece_assembler_free(*a)
+}
+
+func test_pieces_loss_duplicate_missing_first_and_fork() void {
+    var tus = [2]uint64{175, 512}
+    var f Frame
+    var t Train
+    var t2 Train
+    for var ti uint64 = 0; ti < 2 {
+        var payload = tus[ti] - OVERHEAD
+        ti += 1
+        var s uint64 = 0
+        var n uint64 = 0
+        fec_pq_symbol_for_payload(payload, FEC_PQ_PQ_HEADER, *s, *n)
+        symbol_frame_s(*f, 5000, 1, s)
+        if !train(*t, *f, payload, 100, 1) { return }
+        // Any piece lost: the symbol is lost.
+        for var lost uint64 = 0; lost < t.n {
+            var a FecPqPieceAssembler
+            for var k uint64 = 0; k < t.n {
+                if k != lost { check(push(*a, *t.g[k]) != FEC_PQ_PIECE_COMPLETE, "lost piece: no complete") }
+                k += 1
+            }
+            check(fec_pq_piece_assembler_held(*a) < t.n, "lost piece: held")
+            fec_pq_piece_assembler_free(*a)
+            lost += 1
+        }
+        // A duplicate is dropped and does not disturb the train.
+        var a FecPqPieceAssembler
+        check(push(*a, *t.g[0]) == FEC_PQ_PIECE_HELD, "dup: first held")
+        check(push(*a, *t.g[0]) == FEC_PQ_PIECE_DROPPED, "dup: dropped")
+        var last = FEC_PQ_PIECE_HELD
+        for var k uint64 = 1; k < t.n { last = push(*a, *t.g[k]); k += 1 }
+        check(last == FEC_PQ_PIECE_COMPLETE && completed_is(*a, *f), "dup: complete")
+        fec_pq_piece_assembler_free(*a)
+        // Fork: a continuation pointing at a held predecessor's existing successor.
+        var b FecPqPieceAssembler
+        push(*b, *t.g[0])
+        var r = push(*b, *t.g[1])
+        if t.n == 2 {
+            check(r == FEC_PQ_PIECE_COMPLETE && completed_is(*b, *f), "fork: n=2 complete")
+        } else {
+            check(r == FEC_PQ_PIECE_HELD, "fork: held")
+            var fork = t.g[1]
+            fork.d[0] = fec_pq_continuation_kind(2)
+            fork.nonce = t.g[1].nonce + 1
+            check(push(*b, *fork) == FEC_PQ_PIECE_DROPPED, "fork: dropped")
+            check(fec_pq_piece_assembler_held(*b) == 0, "fork discards the train")
+            for var k uint64 = 2; k < t.n { check(push(*b, *t.g[k]) != FEC_PQ_PIECE_COMPLETE, "fork: no complete"); k += 1 }
+        }
+        fec_pq_piece_assembler_free(*b)
+        // Missing first piece: continuations held only within the bound.
+        var c FecPqPieceAssembler
+        for var round uint64 = 0; round < FEC_PQ_PIECE_SLOTS + 10 {
+            train(*t2, *f, payload, 10000 + round * 20, 1)
+            for var k uint64 = 1; k < t2.n { check(push(*c, *t2.g[k]) != FEC_PQ_PIECE_COMPLETE, "orphans: no complete"); k += 1 }
+            check(fec_pq_piece_assembler_held(*c) <= FEC_PQ_PIECE_SLOTS, "orphans: bounded")
+            round += 1
+        }
+        check(c.evicted > 0, "orphans: evicted")
+        fec_pq_piece_assembler_free(*c)
+        // Malformed first pieces, all dropped before anything is held.
+        var m FecPqPieceAssembler
+        var bl = f.len - 20
+        var ls = [5]uint64{t.g[0].len - 2, 16, 17, 17 + bl, 17 + bl - (t.n - 1) + 1}
+        for var i uint64 = 0; i < 5 {
+            var bad = t.g[0]
+            bad.nonce = 1
+            bad.d[1] = (ls[i] & 0xff).(uint8); bad.d[2] = (ls[i] >> 8).(uint8)
+            if push(*m, *bad) != FEC_PQ_PIECE_DROPPED { fmt.Println("tu {} L {}", tus[ti - 1], ls[i]); fail("malformed L") }
+            i += 1
+        }
+        var bad = t.g[0]
+        bad.nonce = 2
+        bad.d[19] = fec_pq_symbol_code(1216).(uint8)
+        check(push(*m, *bad) == FEC_PQ_PIECE_DROPPED, "S above MAX_PIECED_SYMBOL")
+        check(fec_pq_piece_assembler_held(*m) == 0, "malformed: none held")
+        fec_pq_piece_assembler_free(*m)
+        check(!fec_pq_piece_split_valid(1152, 2, 1), "split 1")
+        check(fec_pq_piece_split_valid(1152, 2, 1152 - FEC_PQ_MAX_PIECE_BYTES), "split 2")
+        check(!fec_pq_piece_split_valid(1152, 2, 1152 - FEC_PQ_MAX_PIECE_BYTES - 1), "split 3")
+        check(!fec_pq_piece_split_valid(1152, 2, FEC_PQ_MAX_PIECE_BYTES + 1), "split 4")
+        check(!fec_pq_piece_split_valid(1000, FEC_PQ_MAX_PIECES + 1, 100), "split 5")
+        check(fec_pq_piece_kind(0x24).tag == FEC_PQ_PIECE_NONE, "kind 0x24")
+        check(fec_pq_piece_kind(0xA4).tag == FEC_PQ_PIECE_NONE, "kind 0xA4")
+        var k1 = fec_pq_piece_kind(0x34)
+        check(k1.tag == FEC_PQ_PIECE_FIRST && k1.base == 4 && k1.n == 2, "kind 0x34")
+        var k2 = fec_pq_piece_kind(0x96)
+        check(k2.tag == FEC_PQ_PIECE_FIRST && k2.base == 6 && k2.n == 8, "kind 0x96")
+        var k3 = fec_pq_piece_kind(0xC3)
+        check(k3.tag == FEC_PQ_PIECE_CONTINUATION && k3.gap == 3, "kind 0xC3")
+        check(fec_pq_piece_kind(0xC0).tag == FEC_PQ_PIECE_NONE, "kind 0xC0")
+        check(fec_pq_piece_kind(0xFF).tag == FEC_PQ_PIECE_NONE, "kind 0xFF")
+    }
+}
+
+func test_no_pieces_when_the_symbol_fits() void {
+    var payload = 1280 - OVERHEAD
+    check(fec_pq_symbol_for_room(payload - 20) == 1216, "1280 room")
+    var f Frame
+    symbol_frame_s(*f, 5000, 1, FEC_PQ_MIN_SYMBOL)
+    var sp FecPqSplit
+    var fp = (*f.d).([*]uint8)
+    check(!fec_pq_split_symbol_frame(fp, f.len, payload, *sp), "1280 whole")
+    check(!fec_pq_split_symbol_frame(fp, f.len, 618 - OVERHEAD, *sp), "618 whole")
+    check(fec_pq_split_symbol_frame(fp, f.len, 617 - OVERHEAD, *sp), "617 split")
+}
+
+func main(args []string) void {
+    test_symbol_codes()
+    test_unit_limits()
+    test_pieces()
+    test_symbol_for_payload_table()
+    test_loss_function()
+    test_pieces_round_trip_any_order()
+    test_pieces_with_gaps_and_interleaved_datagrams()
+    test_pieces_loss_duplicate_missing_first_and_fork()
+    test_no_pieces_when_the_symbol_fits()
+    test_repetition_unit()
+    test_systematic_blocks_are_message_slices()
+    test_round_trips()
+    test_plan_cache_hit()
+    test_large_unit_uses_sliced_job()
+    test_deferred_in_place_late_and_duplicate_blocks()
+    test_deferred_decode_with_cached_plan()
+    if failures != 0 { fmt.Println("fec_pq_test: {} failures", failures); os.Exit(1) }
+    fmt.Println("fec_pq_test: ok")
+}

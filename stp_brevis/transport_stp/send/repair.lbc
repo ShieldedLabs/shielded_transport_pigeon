@@ -1,5 +1,6 @@
 // Single wire-profile-6 unit repair scheduler. Units <=2MiB at width>=445
 // always have one Wirehair group. Multi-group layout arithmetic is in framing.
+#invocā "../fec_pq.lbc"
 #invocā "queue.lbc"
 #invocā "../statistics.lbc"
 #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
@@ -75,7 +76,8 @@
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,);
    sī q.packet_has_class% != 0 && q.packet_class% != s.class% { #refer 0; }
    n64 header = 21; f.kind% = 4; sī u.len% < s.len% { header = 37; f.kind% = 6; }
-   sī space < header + u.width% { #refer 0; }
+   f.pq% = q.pq%; sī q.pq% { header = 20; sī f.kind% == 6 { header = 29; } }
+   sī space < header + u.width% && (q.pq% == 0 || space != payload || stp_pq_piece_train(u.width%, payload, header,) == 0) { #refer 0; }
    f.id% = u.id%; f.block_id% = u.sent%; f.unit_len% = u.len%; f.block_bytes% = u.width%;
    f.root% = s.root%; f.total% = s.len%; f.unit_offset% = u.offset%; f.len% = u.width%; f.data% = 0;
    sī u.sent% < u.k% {
@@ -171,7 +173,9 @@
    sī t.outcomes% & 8 { #refer 0; }
    dum n64 i=q.unit_live%; i<q.unit_count% { @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
       sī u.id%==t.package% { sī t.count%>u.sent%-u.delivered% { #refer 0; } t.outcomes%|=8;
-         u.delivered%+=t.count%; stp_send_delay_done(q,i,); #refer 1; } i=u.pool_next%;
+         u.delivered%+=t.count%;
+         sī t.first%<u.k% { n64 m=u.k%-t.first%; sī t.count%<m { m=t.count%; } u.sources%+=m; }
+         stp_send_delay_done(q,i,); #refer 1; } i=u.pool_next%;
    } #refer 0;
 }
 #vulgā prōcēdūra stp_send_tag_finalize(@Stp_Send_Queue q; @Stp_Send_Tag tags; n64 slots; n64 latest; n64 seq; n1 lost; -> n1;)

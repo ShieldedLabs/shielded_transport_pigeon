@@ -2,6 +2,8 @@
 // Rust stp.rs test ack_capacity_clock_runs_only_while_data_active). The clock
 // runs only while the sender is data-active, a bucket closes at the first ACK
 // after 1 s of data-active time, and there is no cap before the first close.
+// Then the loss anchor cap's recent window (Rust congestion.rs 7754530, test
+// ack_capacity_recent_window_lifts_stale_bucket_cap).
 //
 // Build and run (from the repo root; every compile passes --ai):
 //   clb "$PWD/" "$PWD/transport_stp/bench/ack_capacity_test.lbc" /tmp/ack_capacity_test -r --ai --target_linux_nolibc
@@ -11,6 +13,31 @@
 #invocā "../cc_delay.lbc"
 prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { print("FAIL ack_capacity_test {}\n",why,); cli_exit(1,); } }
 variābilis Stp_Ack_Capacity cap;
+variābilis Stp_Ack_Capacity c2;
+prōcēdūra recent_window_test()
+{
+    n64 MS = 1000000; n64 S = 1000000000; n64 rtt = 50 * MS;
+    stp_ack_capacity_init(c2,);
+    stp_ack_capacity_acknowledged(c2, S, 0,); stp_ack_capacity_recent_acknowledged(c2, S, 0, rtt,);
+    stp_ack_capacity_data_active(c2, S, 1,);
+    // 1 s application-limited at 200 pps: one bucket closes at ~200 pps.
+    dum n64 i = 1; i <= 100 { stp_ack_capacity_acknowledged(c2, S + i * 10 * MS, 2,); stp_ack_capacity_recent_acknowledged(c2, S + i * 10 * MS, 2, rtt,); i += 1; }
+    check(stp_ack_capacity_upps(c2,) == 200000000, "app-limited bucket 200 pps",);
+    // Ramp to 8000 pps for 300 ms, all in the open bucket.
+    n64 t0 = 2 * S;
+    dum n64 j = 1; j <= 300 { stp_ack_capacity_acknowledged(c2, t0 + j * MS, 8,); stp_ack_capacity_recent_acknowledged(c2, t0 + j * MS, 8, rtt,); j += 1; }
+    check(stp_ack_capacity_upps(c2,) == 200000000, "the bucket cap alone is stale",);
+    n64 cap2 = stp_ack_capacity_loss_cap_upps(c2, t0 + 300 * MS,);
+    check(cap2 >= 7900000000 && cap2 <= 8100000000, "recent window carries the ramp",);
+    // Long after the last window closed it no longer counts.
+    check(stp_ack_capacity_loss_cap_upps(c2, t0 + 10 * S,) == 200000000, "old windows expire",);
+    // A pause does not age it; the first window after the pause opens at its first ACK.
+    stp_ack_capacity_data_active(c2, t0 + 300 * MS, 0,);
+    stp_ack_capacity_data_active(c2, t0 + 20 * S, 1,);
+    check(stp_ack_capacity_loss_cap_upps(c2, t0 + 20 * S + 60 * MS,) > 7900000000, "the pause does not age the window",);
+    stp_ack_capacity_acknowledged(c2, t0 + 20 * S + 60 * MS, 8,); stp_ack_capacity_recent_acknowledged(c2, t0 + 20 * S + 60 * MS, 8, rtt,);
+    check(stp_ack_capacity_loss_cap_upps(c2, t0 + 20 * S + 61 * MS,) > 7900000000, "first ACK after the pause opens a window",);
+}
 prōcēdūra ack_capacity_test_main()
 {
     n64 S = 1000000000;
@@ -35,5 +62,6 @@ prōcēdūra ack_capacity_test_main()
     // A slower bucket does not lower the maximum.
     stp_ack_capacity_acknowledged(cap, 32 * S + 100000000, 5000,);
     check(stp_ack_capacity_upps(cap,) == 10004000000, "maximum of the closed buckets",);
+    recent_window_test();
     print("ok ack_capacity_test\n",);
 }

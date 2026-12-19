@@ -253,7 +253,37 @@ func stp_cc_startup_byte_rate(seed uint64, rtt uint64, progress uint64, hint uin
     return stp_math_u64(((seed).(float64) * stp_math_exp(stp_math_fmin((growth * age), (40.0).(float64)))))
 }
 
-func stp_cc_byte_pacing_grant(rate uint64, tu uint64, now uint64, last *uint64, credit *uint64, debt *uint64, idle uint64, reset uint64) uint64 {
+// Pacing batches (Rust 0554cbe, startup.rs): the pacing quantum is at most an eighth of the
+// path's base RTT within [PACE_QUANTUM_MIN_NS, PACE_QUANTUM_NS]; one batch releases a quantum
+// of credit (at least one packet, at most PACE_MAX_BATCH_BYTES); backlogged, the credit cap is a
+// batch plus PACE_WAKE_SLACK_NS of rate, never below four packets.
+const STP_PACE_QUANTUM_NS uint64 = 1000000
+const STP_PACE_QUANTUM_MIN_NS uint64 = 250000
+const STP_PACE_MAX_BATCH_BYTES uint64 = 65536
+const STP_PACE_WAKE_SLACK_NS uint64 = 1000000
+func stp_cc_pace_quantum_ns(base_rtt_ns uint64) uint64 {
+    if base_rtt_ns == 0 { return STP_PACE_QUANTUM_NS }
+    return stp_math_min(stp_math_max(base_rtt_ns / 8, STP_PACE_QUANTUM_MIN_NS), STP_PACE_QUANTUM_NS)
+}
+func stp_cc_pacing_batch(rate uint64, tu uint64, quantum_ns uint64) uint64 {
+    var charge uint64 = stp_cc_network_charge(tu) * 1000000
+    var b uint64 = stp_math_mul_div(rate * stp_cc_network_charge(tu), quantum_ns, 1000000000, 0)
+    return stp_math_max(stp_math_min(b, STP_PACE_MAX_BATCH_BYTES * 1000000), charge)
+}
+func stp_cc_pacing_cap(rate uint64, tu uint64, quantum_ns uint64) uint64 {
+    var charge uint64 = stp_cc_network_charge(tu) * 1000000
+    var slack uint64 = stp_math_mul_div(rate * stp_cc_network_charge(tu), STP_PACE_WAKE_SLACK_NS, 1000000000, 0)
+    return stp_math_max(stp_math_add(stp_cc_pacing_batch(rate, tu, quantum_ns), slack), 4 * charge)
+}
+// Time from the last grant until credit reaches one batch (debt takes half of what is earned
+// while it lasts); zero if a batch is already there.
+func stp_cc_pacing_batch_wait_ns(rate uint64, tu uint64, quantum_ns uint64, credit uint64, debt uint64) uint64 {
+    var need uint64 = stp_math_sub(stp_cc_pacing_batch(rate, tu, quantum_ns), credit)
+    if need == 0 { return 0 }
+    var earn uint64 = need + stp_math_min(debt, need)
+    return stp_math_mul_div(earn, 1000000000, stp_math_max(rate * stp_cc_network_charge(tu), 1), 0) + 1
+}
+func stp_cc_byte_pacing_grant(rate uint64, tu uint64, now uint64, last *uint64, credit *uint64, debt *uint64, idle uint64, reset uint64, quantum_ns uint64) uint64 {
     var charge uint64 = (stp_cc_network_charge(tu) * (1000000).(uint64))
     if (reset != 0) {
         (credit).* = (0).(uint64)
@@ -264,11 +294,11 @@ func stp_cc_byte_pacing_grant(rate uint64, tu uint64, now uint64, last *uint64, 
     var earned uint64 = stp_math_mul_div((rate * stp_cc_network_charge(tu)), elapsed, (1000000000).(uint64), (0).(uint64))
     var payment uint64 = stp_math_min((debt).*, (earned / (2).(uint64)))
     (debt).* -= payment
-    var slots uint64 = (4).(uint64)
+    var cap uint64 = stp_cc_pacing_cap(rate, tu, quantum_ns)
     if (idle != 0) {
-        slots = (1).(uint64)
+        cap = charge
     }
-    (credit).* = stp_math_min(stp_math_add((credit).*, (earned - payment)), (slots * charge))
+    (credit).* = stp_math_min(stp_math_add((credit).*, (earned - payment)), cap)
     return ((credit).* / charge)
 }
 

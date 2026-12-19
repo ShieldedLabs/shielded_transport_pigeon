@@ -11,6 +11,7 @@ using #import _ "../endpoint_owner"
 using #import _ "../connection"
 using #import _ "../connection_cc"
 using #import _ "pool"
+using #import _ "rx_moderation"
 using #import _ "../receive/receiver"
 using #import _ "../send/queue"
 using #import _ "../platform/atomic"
@@ -160,6 +161,28 @@ func stp_frame_pump_init(pump *Stp_Frame_Pump, endpoint [*]uint8, rx_path [*]uin
         due = stp_math_min(due, stp_pq_server_wake((e).pq_server))
     }
     return due
+}
+
+// Receive moderation inputs (Rust b85a745): reports each connected active peer's
+// min RTT to m and returns the hold cap, the shortest pacing quantum of the peers
+// that need an active retry (sending, or ACK feedback pending).
+func stp_frame_pump_rx_cap(pump *Stp_Frame_Pump, m *Stp_Rx_Moderation) uint64 {
+    var e *Stp_Endpoint = ((pump).endpoint).(*Stp_Endpoint)
+    var cap = STP_RX_MOD_MAX_NS
+    var p = (e.pump_active_head).(*Stp_Endpoint_Peer)
+    for p != null {
+        if p.active != 0 {
+            var c = (p.connection).(*Stp_Connection)
+            if c != null && c.initialized != 0 && c.association.state == 3 {
+                stp_rx_moderation_path(m, c.cc.min_rtt_ns)
+                if c.service_active_retry != 0 || c.active_ack_feedback {
+                    cap = stp_math_min(cap, stp_connection_pace_quantum_ns(c))
+                }
+            }
+        }
+        p = (p.pump_next_active).(*Stp_Endpoint_Peer)
+    }
+    return cap
 }
 
 func stp_frame_pump_next_wakeup(pump *Stp_Frame_Pump) uint64 {

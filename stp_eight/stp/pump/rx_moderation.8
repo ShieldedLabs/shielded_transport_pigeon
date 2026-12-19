@@ -1,0 +1,83 @@
+// Receive moderation (Rust b85a745 + 4e1fed8, RxModeration in stp.rs): a pump
+// that is draining a steady stream of datagrams, faster than one per
+// STEADY_GAP, briefly ignores socket readiness (the hold) so one wake drains a
+// batch instead of one datagram. The hold is bounded by the caller's cap (the
+// active connections' pacing quantum), by MAX_NS, and by the path's minimum RTT
+// / RTT_DIV; a hold shorter than MIN_NS is skipped.
+using #import _ "../fec/math"
+
+const STP_RX_MOD_EPOCH_NS uint64 = 1000000
+const STP_RX_MOD_BUSY_EPOCHS uint64 = 2
+const STP_RX_MOD_BATCH uint64 = 32
+const STP_RX_MOD_MIN_NS uint64 = 250000
+const STP_RX_MOD_MAX_NS uint64 = 1000000
+const STP_RX_MOD_STEADY_GAP_NS uint64 = 500000
+const STP_RX_MOD_RTT_DIV uint64 = 8
+const STP_RX_MOD_NONE uint64 = 0xffff_ffff_ffff_ffff
+
+type Stp_Rx_Moderation struct {
+    epoch_start_ns uint64
+    count uint64
+    gap_ns uint64
+    busy uint64
+    last_rx_ns uint64
+    rtt_ns uint64       // STP_RX_MOD_NONE: no path reported this epoch
+    prev_rtt_ns uint64
+}
+
+func stp_rx_moderation_init(m *Stp_Rx_Moderation, now uint64) void {
+    m.epoch_start_ns = now
+    m.count = 0
+    m.gap_ns = 0
+    m.busy = 0
+    m.last_rx_ns = 0
+    m.rtt_ns = STP_RX_MOD_NONE
+    m.prev_rtt_ns = STP_RX_MOD_NONE
+}
+
+// Close the epoch once EPOCH_NS has passed: a steady epoch (it ended within two
+// epochs and saw datagrams) yields the mean arrival gap; busy counts consecutive
+// steady epochs whose gap is at most STEADY_GAP_NS.
+func stp_rx_moderation_roll(m *Stp_Rx_Moderation, now uint64) void {
+    var span = stp_math_sub(now, m.epoch_start_ns)
+    if span < STP_RX_MOD_EPOCH_NS { return }
+    m.prev_rtt_ns = m.rtt_ns
+    m.rtt_ns = STP_RX_MOD_NONE
+    var steady = span < 2 * STP_RX_MOD_EPOCH_NS && m.count > 0
+    if steady { m.gap_ns = span / m.count } else { m.gap_ns = STP_RX_MOD_NONE }
+    if steady && m.gap_ns <= STP_RX_MOD_STEADY_GAP_NS {
+        m.busy = stp_math_add(m.busy, 1)
+    } else {
+        m.busy = 0
+    }
+    m.count = 0
+    m.epoch_start_ns = now
+}
+
+// One receive phase took n datagrams.
+func stp_rx_moderation_drained(m *Stp_Rx_Moderation, now uint64, n uint64) void {
+    if n == 0 { return }
+    stp_rx_moderation_roll(m, now)
+    m.count = stp_math_add(m.count, n)
+    m.last_rx_ns = now
+}
+
+// A connected path's minimum RTT (STP_RX_MOD_NONE: not measured yet).
+func stp_rx_moderation_path(m *Stp_Rx_Moderation, min_rtt_ns uint64) void {
+    if min_rtt_ns == STP_RX_MOD_NONE { return }
+    m.rtt_ns = stp_math_min(m.rtt_ns, min_rtt_ns)
+}
+
+// How long the next wait may ignore the socket: 0 for none.
+func stp_rx_moderation_hold_ns(m *Stp_Rx_Moderation, now uint64, cap_ns uint64) uint64 {
+    stp_rx_moderation_roll(m, now)
+    if m.busy < STP_RX_MOD_BUSY_EPOCHS || stp_math_sub(now, m.last_rx_ns) >= STP_RX_MOD_STEADY_GAP_NS {
+        return 0
+    }
+    var rtt = stp_math_min(m.rtt_ns, m.prev_rtt_ns)
+    var limit = stp_math_min(cap_ns, STP_RX_MOD_MAX_NS)
+    if rtt != STP_RX_MOD_NONE { limit = stp_math_min(limit, rtt / STP_RX_MOD_RTT_DIV) }
+    if limit < STP_RX_MOD_MIN_NS { return 0 }
+    var want = stp_math_mul(m.gap_ns, STP_RX_MOD_BATCH)
+    return stp_math_min(stp_math_max(want, STP_RX_MOD_MIN_NS), limit)
+}

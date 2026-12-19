@@ -1,6 +1,7 @@
 // Caller-owned STP best-effort message queue. No allocations or hidden clock.
 #invocā "framing.lbc"
 #invocā "../wire.lbc"
+#invocā "../fec_pq.lbc"
 #invocā "../statistics.lbc"
 #vulgā Stp_Slipstream_Info; #vulgā Stp_Event_Repair_Info; #vulgā Stp_Budget_Base_Info;
 #invocā "../../fulcra/stp_atomic.lbc"
@@ -19,6 +20,12 @@
    n64 retained_refs; n64 newer; // accepted newer message in this exact queue/FIFO
    n64 release_reason; // state5 is an owner-held abandonment continuation
    n64 release_has_frame; n64 release_seq; // last actual frame, before local TX commit
+   n64 sr; // startup retention: the quota lease taken at start (one retained_refs), held until the source is done
+   // Startup-retained plain message (Rust RetainedPlain): frames and acknowledged
+   // fragments of the first send, datagrams outstanding (seq, 1 fragment / 2 whole),
+   // kept after the first send (one source ref held), resend queued, resends taken.
+   n64 plain_frames; n64 plain_acked; n64 plain_kept; n64 plain_queued; n64 plain_resends;
+   [4]n64 plain_seq; [4]n64 plain_kind;
 }
 #vulgā plexus Stp_Send_Unit {
    n64 state; n64 source; n64 id; n64 offset; n64 len; n64 width;
@@ -29,7 +36,8 @@
    n64 pool_next; n64 pool_prev; n64 budget_active; n64 budget_reported;
    // Nonzero only while a particular encoder incarnation is retained. Clearing
    // before source release/reuse makes queue_init safe without a global epoch.
-   n64 codec_stamp; n64 sealed; n64 last_send; n64 delivered;
+   n64 codec_stamp; n64 sealed; n64 last_send; n64 delivered; n64 sources;
+   n64 sr; n64 topups; // startup-retained (PROTOCOL.md "Startup retention"), top-up rounds taken
 }
 #vulgā plexus Stp_Send_Queue {
    @Stp_Send_Source sources; n64 source_count; @Stp_Send_Unit units; n64 unit_count;
@@ -37,6 +45,7 @@
    n64 filled; n64 target_us; n64 min_bytes; n64 max_bytes; n64 rate; n64 overhead_ppm;
    n64 now; n64 rtt_ns; n64 forget_rtt_ns; n64 p4_gate; n64 p4_gate_resume_ns; n64 p4_gate_last_ns; n64 p4_outage; n64 retained_bytes; n64 retained_limit; n64 retained_slots;
    n64 fec; n64 unit_cap; n64 packet_class; n64 packet_has_class;
+   n64 pq; // PQ association: PQ geometry (fec_pq.lbc), V3 codec, PQ frame headers
    n64 min_block; // sender minimum FEC width: STP_MIN_SYMBOL_BYTES (Rust FEC_MIN_BLOCK_BYTES)
    n64 pending; n64 pending_len; n64 pending_kind; n64 packet_bytes; n64 scratch_written; n64 ready_clock; n64 no_chop;
    n64 unit_free; n64 unit_live; n64 live_units; n64 unit_visits;
@@ -46,6 +55,15 @@
    Stp_Slipstream_Info slipstream_info; Stp_Event_Repair_Info event_info; Stp_Budget_Base_Info budget_info;
    n64 category_bonus_messages; n64 category_bonus_repairs; n64 budget_enabled; n64 budget_have_root; n64 budget_root;
    n64 stats_pending; n64 stats_seq; n64 stats_sources; n64 stats_repairs; n64 stats_budget_sources; n64 stats_budget_repairs;
+   // Startup retention: set by the connection each tick (retaining = enabled and not over);
+   // sr_blocked: the head message waits for quota room. Counters as Rust SendQueueStats.
+   n64 sr_retain; n64 sr_blocked;
+   // Identity window: on until the stall limit; the oldest unseen retained identity of all queues (+1, 0 none) at the last tick.
+   n64 sr_window; n64 sr_unseen_floor;
+   n64 sr_messages; n64 sr_unretained; n64 sr_topups; n64 sr_released_unconfirmed; n64 sr_stalls;
+   // Plain retention: sources tracked, resends queued, the pending frame is a resend
+   // of (index + 1), the last accepted plain frame's source (index + 1) and kind.
+   n64 plain_live; n64 plain_track; n64 plain_resend_count; n64 pending_resend; n64 last_plain; n64 last_plain_kind; n64 last_resend; n64 sr_plain_messages;
 }
 // All arrays/ids live until queue teardown. Immutable source bytes stay live until take_released.
 // Zero-init ids once per connection; share ids between queues only under caller serialization.
@@ -54,7 +72,7 @@
 #vulgā prōcēdūra stp_send_queue_init_ready(@Stp_Send_Queue q; @Stp_Send_Source sources; n64 count; @Stp_Send_Unit units; n64 unit_count; @Stp_Send_Ids ids; n1 precleared;)
 {
    q.filled% = 0; q.target_us% = 0; q.min_bytes% = 0; q.rate% = 0; q.overhead_ppm% = 0; q.min_block% = STP_MIN_SYMBOL_BYTES;
-   q.now% = 0; q.rtt_ns% = 0; q.forget_rtt_ns% = 0; q.p4_gate% = 0; q.p4_gate_resume_ns% = 0; q.p4_gate_last_ns% = 0; q.p4_outage% = 0; q.retained_bytes% = 0; q.fec% = 0;
+   q.now% = 0; q.rtt_ns% = 0; q.forget_rtt_ns% = 0; q.p4_gate% = 0; q.p4_gate_resume_ns% = 0; q.p4_gate_last_ns% = 0; q.p4_outage% = 0; q.retained_bytes% = 0; q.fec% = 0; q.pq% = 0;
    q.packet_class% = 0; q.packet_has_class% = 0; q.pending% = 0; q.pending_len% = 0;
    q.pending_kind% = 0; q.packet_bytes% = 0; q.scratch_written% = 0; q.ready_clock% = 0; q.no_chop% = 0;
    q.sources% = sources; q.source_count% = count; q.units% = units; q.unit_count% = unit_count; q.ids% = ids;
@@ -68,6 +86,8 @@
    memoriam_statue([]Stp_Slipstream_Info.{.i=q.slipstream_info;.m=1;},0,); memoriam_statue([]Stp_Event_Repair_Info.{.i=q.event_info;.m=1;},0,); memoriam_statue([]Stp_Budget_Base_Info.{.i=q.budget_info;.m=1;},0,);
    q.category_bonus_messages% = 0; q.category_bonus_repairs% = 0; q.budget_enabled% = 0; q.budget_have_root% = 0; q.budget_root% = 0;
    q.stats_pending% = 0; q.stats_seq% = 0; q.stats_sources% = 0; q.stats_repairs% = 0; q.stats_budget_sources% = 0; q.stats_budget_repairs% = 0;
+   q.plain_live% = 0; q.plain_track% = 0; q.last_resend% = 0; q.plain_resend_count% = 0; q.pending_resend% = 0; q.last_plain% = 0; q.last_plain_kind% = 0; q.sr_plain_messages% = 0;
+   q.sr_retain% = 0; q.sr_blocked% = 0; q.sr_window% = 0; q.sr_unseen_floor% = 0; q.sr_messages% = 0; q.sr_unretained% = 0; q.sr_topups% = 0; q.sr_released_unconfirmed% = 0; q.sr_stalls% = 0;
    sī precleared==0 { dum n64 i = 0; i < unit_count {
       @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(units, i,); u.state% = 0; u.codec_stamp% = 0; u.pool_next% = i + 1; u.pool_prev% = unit_count; i += 1;
    } }
@@ -229,7 +249,11 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 // the loss timer after the hold) AND no repair is due (Rust 7e8546b: sent < n is a
 // repair queued or owed by the plan), unless the connection is in outage.
 #vulgā prōcēdūra stp_send_cap_may_forget(@Stp_Send_Queue q; @Stp_Send_Unit u; -> n1;)
-{ #refer u.delivered% >= u.k% + 2 || (u.finalized% >= u.sent% && (q.p4_outage% || u.sent% >= u.n%)); }
+{ #refer stp_send_unit_delivered(u,) || (u.finalized% >= u.sent% && (q.p4_outage% || u.sent% >= u.n%)); }
+// Forget condition (a) (Rust p4_delivered): k + 2 symbols positively acknowledged,
+// or all k source symbols (ids 0..k-1): the code is systematic, so the receiver
+// completes the unit with no decode.
+#vulgā prōcēdūra stp_send_unit_delivered(@Stp_Send_Unit u; -> n1;) { #refer u.sources% >= u.k% || u.delivered% >= u.k% + 2; }
 // When the cap fires for a sealed unit, ignoring the silence gate. Once serviced, the
 // hold is also measured with the CURRENT hold (a stall inflates rtt_mean and with it
 // the loss timeout) from the last accepted send and from resumed receipts.
@@ -253,16 +277,34 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 #vulgā prōcēdūra stp_send_delay_done(@Stp_Send_Queue q; n64 index; -> n1;)
 {
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
-   sī u.policy% != 4 || u.sealed% == 0 { #refer 0; }
+   // A startup-retained unit is handled whether or not its root is sealed, once its
+   // original train is done (state 3 or 4).
+   sī u.policy% != 4 || (u.sealed% == 0 && (u.sr% == 0 || (u.state% != 3 && u.state% != 4))) { #refer 0; }
    // Positive receipts arrive before the ordered finalization frontier. Count
    // them once per tag, including a late ACK for a formerly declared loss.
-   sī u.delivered% >= u.k% + 2 { stp_send_drop_unit(q, index,); #refer 1; }
-   sī u.finalized% >= u.sent% && u.sent% >= u.n% { stp_send_drop_unit(q, index,); #refer 1; }
-   sī stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,).newer% { stp_send_drop_unit(q, index,); #refer 1; }
+   sī stp_send_unit_delivered(u,) { stp_send_drop_unit(q, index,); #refer 1; }
+   sī u.finalized% >= u.sent% && u.sent% >= u.n% {
+      sī u.sr% { sī stp_send_sr_topup(q, u,) { #refer 0; } q.sr_released_unconfirmed% += 1; }
+      stp_send_drop_unit(q, index,); #refer 1;
+   }
+   // Rule (b) does not apply to a startup-retained message.
+   sī u.sr% == 0 && stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,).newer% { stp_send_drop_unit(q, index,); #refer 1; }
    // No positive receipt for a while: the path may be stalled with our symbols in it.
    sī q.p4_gate% && q.now% >= stp_send_sat_add(q.p4_gate_last_ns%, STP_P4_GATE_SILENCE_NS,) { #refer 0; }
    sī stp_send_cap_at(q, u,) <= q.now% && stp_send_cap_may_forget(q, u,) { stp_send_drop_unit(q, index,); #refer 1; }
    #refer 0;
+}
+// Startup retention top-up (Rust FecSendSlot::startup_topup): a retained unit short of
+// its receipts with every symbol resolved and no repair planned gets its deficit
+// k + 2 - delivered planned again, at most STP_SR_TOPUP_ROUNDS rounds.
+#vulgā prius STP_SR_TOPUP_ROUNDS = 8;
+#vulgā prōcēdūra stp_send_sr_topup(@Stp_Send_Queue q; @Stp_Send_Unit u; -> n1;)
+{
+   sī u.topups% >= STP_SR_TOPUP_ROUNDS || u.failed% || stp_send_unit_delivered(u,) { #refer 0; }
+   n64 deficit = u.k% + 2 - u.delivered%; n64 n = u.sent% + deficit; sī n > 0xffff_ffff { n = 0xffff_ffff; }
+   u.n% = n; u.topups% += 1; q.sr_topups% += 1;
+   sī u.state% == 3 { u.state% = 4; q.ready_clock% += 1; u.ready_order% = q.ready_clock%; }
+   #refer 1;
 }
 #vulgā prōcēdūra stp_send_rescue_plan_unit(@Stp_Send_Unit u;)
 {
@@ -279,8 +321,9 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
    @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(q.sources%,u.source%,);
    sī u.failed% != 0 || u.policy% == 1 || source.len% > q.retained_limit% || q.retained_slots% == 0 { stp_send_drop_unit(q, index,); #refer; }
-   // All retained P4 units share the existing connection-partitioned quota.
-   {
+   // All retained P4 units share the existing connection-partitioned quota. A
+   // startup-retained unit's quota was taken at start: nothing is evicted for it.
+   sī u.sr% == 0 {
       dum 1 {
          n64 oldest = q.unit_count%; n64 expires = 0xffff_ffff_ffff_ffff; n64 count = 0;
          dum n64 i = q.unit_live%; i < q.unit_count% {
@@ -289,7 +332,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
                count += 1;
                // Never evict an owner that is still sending its original train.
                n64 age=r.expires%; sī r.policy%==4 { age=r.last_send%; }
-               sī (r.policy% != 4 || r.sealed%) && (oldest == q.unit_count% || age < expires || (age == expires && i < oldest)) { oldest = i; expires = age; }
+               sī r.sr% == 0 && (r.policy% != 4 || r.sealed%) && (oldest == q.unit_count% || age < expires || (age == expires && i < oldest)) { oldest = i; expires = age; }
             } i = r.pool_next%;
          }
          n64 charge=0; sī source.retained_refs%==0 { charge=source.len%; }
@@ -307,7 +350,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
       u.original_done% = 1; u.expires% = stp_send_sat_add(q.now%, stp_send_sat_add(hold, u.original_duration%,),);
    }
    sī u.policy% == 0 { u.expires% = stp_send_sat_add(q.now%, stp_send_sat_add(hold, u.original_duration%,),); }
-   sī u.policy% == 4 { u.expires% = 0xffff_ffff_ffff_ffff; }
+   sī u.policy% == 4 { u.expires% = 0xffff_ffff_ffff_ffff; sī u.sr% { stp_send_delay_deadline(q, u,); } }
    sī u.sent% > 0 && u.sent% < u.n% { u.state% = 4; q.ready_clock% += 1; u.ready_order% = q.ready_clock%; }
 }
 #vulgā prōcēdūra stp_send_reclaim(@Stp_Send_Queue q;)
@@ -324,7 +367,8 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
          }
       }
       sī q.unit% == q.unit_count% && s.offset% >= s.len% && s.emitted% != 0 {
-         q.filled% -= s.charged%; stp_send_queued_retire(q, s.charged%, 1,); s.charged% = 0; s.state% = 3; q.active% = q.source_count%;
+         q.filled% -= s.charged%; stp_send_queued_retire(q, s.charged%, 1,); s.charged% = 0; s.state% = 3; n64 done = q.active%; q.active% = q.source_count%;
+         sī s.sr% && s.plain_frames% != 0 { stp_send_plain_keep(q, done,); } nisī { stp_send_sr_release(q, s,); }
          sī s.refs% == 0 { sī s.root_live% != 0 { stp_send_id_release(q.ids%,); s.root_live% = 0; } s.state% = 4; }
       }
    }
@@ -345,8 +389,10 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    // This is an ACCEPTED submit, not an attempted/rejected one. Other queues
    // and peers have distinct source arrays and cannot invalidate this FIFO.
    dum n64 i = 0; i < q.source_count% { @Stp_Send_Source prior = stp_send_at<Stp_Send_Source,>(q.sources%, i,); sī prior.state% { prior.newer% = 1; } i += 1; }
-   dum n64 i = q.unit_live%; i < q.unit_count% { @Stp_Send_Unit prior = stp_send_at<Stp_Send_Unit,>(q.units%, i,); n64 next = prior.pool_next%; sī prior.policy% == 4 && prior.sealed% { stp_send_drop_unit(q, i,); } i = next; }
-   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, slot,); s.newer% = 0; s.retained_refs% = 0;
+   dum n64 i = q.unit_live%; i < q.unit_count% { @Stp_Send_Unit prior = stp_send_at<Stp_Send_Unit,>(q.units%, i,); n64 next = prior.pool_next%; sī prior.policy% == 4 && prior.sealed% && prior.sr% == 0 { stp_send_drop_unit(q, i,); } i = next; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, slot,); s.newer% = 0; s.retained_refs% = 0; s.sr% = 0;
+   s.plain_frames% = 0; s.plain_acked% = 0; s.plain_kept% = 0; s.plain_queued% = 0; s.plain_resends% = 0;
+   dum n64 j = 0; j < 4 { s.plain_kind[j]% = 0; j += 1; }
    s.data% = data; s.len% = len; s.class% = class; s.token% = token; s.state% = 1; s.next% = q.source_count%;
    s.offset% = 0; s.refs% = 0; s.root_live% = 0; s.emitted% = 0; s.charged% = len; s.segmented% = 0; s.release_reason% = STP_SOURCE_RELEASE_NORMAL; s.release_has_frame% = 0; s.release_seq% = 0;
    sī q.tail% < q.source_count% { (stp_send_at<Stp_Send_Source,>(q.sources%, q.tail%,)).next% = slot; } nisī { q.head% = slot; }
@@ -372,30 +418,155 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 { stp_send_reclaim(q,); dum n64 i = 0; i < q.source_count% { @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, i,); sī s.state% == 4 && stp_send_source_release_ready(q,s,) { s.state% = 0; #refer i + 1; } i += 1; } #refer 0; }
 #vulgā prōcēdūra stp_send_begin_packet(@Stp_Send_Queue q;)
 { q.packet_has_class% = 0; q.packet_bytes% = 0; }
+// ---- Startup retention of plain messages (Rust plain_retained, plain_acked, plain_lost) ----
+#vulgā prius STP_SR_PLAIN_RESENDS = 8;
+// The first send is done: keep the message (one source ref) until it is delivered.
+#vulgā prōcēdūra stp_send_plain_keep(@Stp_Send_Queue q; n64 index;)
+{
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, index,);
+   s.plain_kept% = 1; s.refs% += 1; q.plain_live% += 1; q.sr_plain_messages% += 1;
+   sī s.plain_acked% >= s.plain_frames% { stp_send_plain_release(q, index, 1,); #refer; }
+   sī s.plain_queued% { q.plain_resend_count% += 1; }
+}
+#vulgā prōcēdūra stp_send_plain_release(@Stp_Send_Queue q; n64 index; n1 delivered;)
+{
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, index,);
+   sī s.plain_kept% == 0 { #refer; }
+   sī s.plain_queued% { s.plain_queued% = 0; q.plain_resend_count% -= 1; }
+   sī delivered == 0 { q.sr_released_unconfirmed% += 1; }
+   s.plain_kept% = 0; q.plain_live% -= 1; q.plain_track% -= 1; stp_send_sr_release(q, s,);
+   dum n64 j = 0; j < 4 { s.plain_kind[j]% = 0; j += 1; }
+   stp_send_source_unref(q, index,);
+}
+// The oldest queued resend whose whole frame fits space, as index + 1, or 0.
+#vulgā prōcēdūra stp_send_plain_resend_index(@Stp_Send_Queue q; n64 space; -> n64;)
+{
+   sī q.plain_resend_count% == 0 { #refer 0; }
+   n64 best = 0; n64 order = 0xffff_ffff_ffff_ffff;
+   dum n64 i = 0; i < q.source_count% {
+      @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, i,);
+      sī s.plain_kept% && s.plain_queued% && s.len% + 3 <= space && s.root% < order && (q.packet_has_class% == 0 || q.packet_class% == s.class%) { best = i + 1; order = s.root%; }
+      i += 1;
+   } #refer best;
+}
+// A lost retained plain message is resent whole, ahead of new data.
+#vulgā prōcēdūra stp_send_plain_resend_peek(@Stp_Send_Queue q; n64 space; @Stp_Send_Frame f; -> n1;)
+{
+   n64 best = stp_send_plain_resend_index(q, space,); sī best == 0 { #refer 0; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, best - 1,);
+   f.kind% = 1; f.id% = s.root%; f.offset% = 0; f.root% = s.root%; f.total% = s.len%; f.data% = s.data%; f.len% = s.len%;
+   q.pending% = 1; q.pending_len% = s.len%; q.pending_kind% = 1; q.pending_resend% = best; #refer 1;
+}
+// The datagram seq carries the frame accepted last (after stp_send_accept).
+#vulgā prōcēdūra stp_send_plain_framed(@Stp_Send_Queue q; n64 seq;)
+{
+   sī q.last_plain% == 0 { #refer; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.last_plain% - 1,); q.last_plain% = 0;
+   dum n64 j = 0; j < 4 { sī s.plain_kind[j]% == 0 { s.plain_kind[j]% = q.last_plain_kind%; s.plain_seq[j]% = seq; #refer; } j += 1; }
+}
+// A datagram resolved: acknowledged (lost 0) or declared lost.
+#vulgā prōcēdūra stp_send_plain_outcome(@Stp_Send_Queue q; n64 seq; n1 lost;)
+{
+   sī q.plain_track% == 0 { #refer; }
+   dum n64 i = 0; i < q.source_count% {
+      @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, i,);
+      sī s.plain_frames% != 0 && s.sr% {
+         dum n64 j = 0; j < 4 {
+            sī s.plain_kind[j]% != 0 && s.plain_seq[j]% == seq {
+               n64 kind = s.plain_kind[j]%; s.plain_kind[j]% = 0;
+               sī lost == 0 {
+                  sī kind == 2 { s.plain_acked% = s.plain_frames%; } nisī { s.plain_acked% += 1; }
+                  sī s.plain_kept% && s.plain_acked% >= s.plain_frames% { stp_send_plain_release(q, i, 1,); }
+               } aliter sī s.plain_resends% >= STP_SR_PLAIN_RESENDS {
+                  sī s.plain_kept% { stp_send_plain_release(q, i, 0,); }
+               } aliter sī s.plain_queued% == 0 {
+                  // A first send still in progress queues its resend when it finishes.
+                  s.plain_queued% = 1; s.plain_acked% = 0; sī s.plain_kept% { q.plain_resend_count% += 1; }
+               }
+               #dēsine;
+            }
+            j += 1;
+         }
+      }
+      i += 1;
+   }
+}
+// Startup retention admission (PROTOCOL.md "Startup retention"): a message no empty
+// quota could hold starts unretained; one that fits waits until the quota has room.
+#vulgā prōcēdūra stp_send_sr_fits(@Stp_Send_Queue q; @Stp_Send_Source s; -> n1;)
+{ #refer s.len% <= q.retained_limit% && q.retained_slots% != 0; }
+#vulgā prōcēdūra stp_send_sr_room(@Stp_Send_Queue q; @Stp_Send_Source s; -> n1;)
+{ #refer q.retained_bytes% <= q.retained_limit% - s.len% && q.live_units% < q.retained_slots%; }
+// Startup-retained work is due: a plain resend, or a retained unit with repairs planned.
+#vulgā prōcēdūra stp_send_sr_work(@Stp_Send_Queue q; -> n1;)
+{
+   sī q.plain_resend_count% { #refer 1; }
+   dum n64 i = q.unit_live%; i < q.unit_count% {
+      @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, i,);
+      sī u.sr% && u.state% == 4 && u.sent% < u.n% { #refer 1; }
+      i = u.pool_next%;
+   } #refer 0;
+}
+// Identity window (PROTOCOL.md "Startup retention"): while a retained unit has no
+// acknowledged symbol, no identity more than STP_SR_ID_WINDOW beyond it starts.
+#vulgā prius STP_SR_ID_WINDOW = 768;
+// The oldest retained unit of this queue with no acknowledged symbol, as id + 1, or 0.
+#vulgā prōcēdūra stp_send_sr_unseen(@Stp_Send_Queue q; -> n64;)
+{
+   n64 oldest = 0;
+   dum n64 i = q.unit_live%; i < q.unit_count% {
+      @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, i,);
+      sī u.sr% && u.delivered% == 0 && (oldest == 0 || u.id% + 1 < oldest) { oldest = u.id% + 1; }
+      i = u.pool_next%;
+   } #refer oldest;
+}
+// The head message cannot start yet: retaining, it fits the quota, and there is no
+// room; or it would pass the identity window.
+#vulgā prōcēdūra stp_send_sr_head_blocked(@Stp_Send_Queue q; -> n1;)
+{
+   sī q.active% < q.source_count% || q.head% >= q.source_count% { #refer 0; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.head%,);
+   sī q.sr_retain% && stp_send_sr_fits(q, s,) && stp_send_sr_room(q, s,) == 0 { #refer 1; }
+   sī q.sr_window% {
+      n64 oldest = stp_send_sr_unseen(q,);
+      sī q.sr_unseen_floor% && (oldest == 0 || q.sr_unseen_floor% < oldest) { oldest = q.sr_unseen_floor%; }
+      sī oldest && q.ids%.next% >= oldest - 1 + STP_SR_ID_WINDOW { #refer 1; }
+   }
+   #refer 0;
+}
+// The start lease ends when the message has started all its units; its retained units hold their own.
+#vulgā prōcēdūra stp_send_sr_release(@Stp_Send_Queue q; @Stp_Send_Source s;)
+{ sī s.sr% { s.sr% = 0; s.retained_refs% -= 1; sī s.retained_refs% == 0 { q.retained_bytes% -= s.len%; } } }
 // Selects head without consuming it if identity allocation is exhausted.
 #vulgā prōcēdūra stp_send_start(@Stp_Send_Queue q; -> n1;)
 {
    stp_send_reclaim(q,); sī q.active% < q.source_count% { #refer 1; }
-   sī q.head% >= q.source_count% { #refer 0; }
+   sī q.head% >= q.source_count% { q.sr_blocked% = 0; #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.head%,);
+   sī stp_send_sr_head_blocked(q,) { sī q.sr_blocked% == 0 { q.sr_stalls% += 1; } q.sr_blocked% = 1; #refer 0; }
    sī stp_send_id_acquire(q.ids%, s.root,) == 0 { #refer 0; }
+   q.sr_blocked% = 0; s.sr% = 0;
+   sī q.sr_retain% {
+      sī stp_send_sr_fits(q, s,) { s.sr% = 1; sī s.retained_refs% == 0 { q.retained_bytes% += s.len%; } s.retained_refs% += 1; q.sr_messages% += 1; }
+      nisī { q.sr_unretained% += 1; }
+   }
    s.root_live% = 1; q.active% = q.head%; q.head% = s.next%; s.state% = 2;
    sī q.head% == q.source_count% { q.tail% = q.source_count%; } #refer 1;
 }
-// Plan admission is explicit: caller obtains exact n from fec/adaptive + target policy.
-// FEC units are balanced exactly as adaptive_unit_len; root owns the application source.
-// Invoke only after start, before peek returns coded work. n is TOTAL source+repair symbols.
-#vulgā prōcēdūra stp_send_plan(@Stp_Send_Queue q; n64 payload; n64 n; n64 policy; -> n1;)
+// Whether the active source is sent as FEC units (Rust may_segment / fec_block_bytes): an
+// IK message longer than one whole frame; a PQ one segmented past the unit cap, or with a PQ
+// symbol size that codes it (else plain fragments).
+#vulgā prōcēdūra stp_send_coded(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload; -> n1;)
 {
-   sī q.pending% != 0 || q.unit% < q.unit_count% || stp_send_start(q,) == 0 || payload < STP_MIN_DATA_BYTES { #refer 0; }
-   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
-   sī s.segmented% == 0 && s.len% <= payload - 3 { #refer 0; }
-   n64 cap = q.unit_cap%; sī cap < q.min_block% + 1 || cap > 2097152 { #refer 0; }
-   sī s.len% > cap { s.segmented% = 1; }
-   n64 len = stp_send_unit_len(s.len% - s.offset%, cap, q.min_block% + 1,); n64 width = payload - 21;
-   sī s.segmented% { width = payload - 37; } sī width > 16383 { width = 16383; }
-   sī width > len - 1 { width = len - 1; } sī width < q.min_block% { #refer 0; }
-   n64 k = (len + width - 1) / width; sī n < k || n > 0xffff_ffff { #refer 0; }
+   sī s.segmented% { #refer 1; }
+   sī q.fec% == 0 || s.len% <= payload - 3 { #refer 0; }
+   sī q.pq% == 0 { #refer 1; }
+   sī s.len% > STP_PQ_UNIT_CAP && stp_pq_symbol_bytes(STP_PQ_UNIT_CAP, payload, 29,) != 0 { #refer 1; }
+   #refer stp_pq_symbol_bytes(s.len%, payload, 20,) != 0;
+}
+// Installs the planned unit (len bytes, width-byte symbols, k sources, n total) of the active source.
+prōcēdūra stp_send_plan_install(@Stp_Send_Queue q; @Stp_Send_Source s; n64 len; n64 width; n64 k; n64 n; n64 policy; -> n1;)
+{
    n64 index = q.unit_free%; sī index == q.unit_count% { #refer 0; }
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
    sī s.segmented% != 0 {
@@ -406,7 +577,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    q.unit_live% = index; q.live_units% += 1;
    u.codec_stamp% = 0; u.sealed% = 0; u.last_send% = 0; u.state% = 2; u.source% = q.active%; u.offset% = s.offset%; u.len% = len; u.width% = width;
    u.k% = k; u.n% = n; u.planned% = n; u.sent% = 0; u.policy% = policy; u.started% = q.now%;
-   u.expires% = 0xffff_ffff_ffff_ffff; u.original_done% = 0; u.delivered% = 0; u.finalized% = 0; u.lost% = 0; u.rounds% = 0; u.ready_order% = 0; u.rescue_inflight% = 0; u.base% = n - k; u.tail% = 0; u.failed% = 0;
+   u.expires% = 0xffff_ffff_ffff_ffff; u.original_done% = 0; u.delivered% = 0; u.sources% = 0; u.finalized% = 0; u.lost% = 0; u.rounds% = 0; u.ready_order% = 0; u.rescue_inflight% = 0; u.base% = n - k; u.tail% = 0; u.failed% = 0; u.sr% = s.sr%; u.topups% = 0;
    u.budget_active% = q.budget_enabled% && policy == 4; u.budget_reported% = 0;
    sī u.budget_active% {
       sī q.budget_have_root% == 0 || q.budget_root% != s.root% {
@@ -417,20 +588,59 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    }
    s.refs% += 1; q.unit% = index; #refer 1;
 }
+// PQ geometry (Rust segment_geometry / fec_block_bytes pq): a message over the unit cap is
+// segmented into exact STP_PQ_UNIT_CAP units coded at the cap's 29-byte-header S; a whole
+// message is one unit at its 20-byte-header S. K = ceil(len / S), K = 1 allowed.
+prōcēdūra stp_send_plan_pq(@Stp_Send_Queue q; @Stp_Send_Source s; n64 payload; n64 n; n64 policy; -> n1;)
+{
+   n64 width = 0;
+   sī s.segmented% || s.len% > STP_PQ_UNIT_CAP {
+      width = stp_pq_symbol_bytes(STP_PQ_UNIT_CAP, payload, 29,);
+      sī width != 0 { s.segmented% = 1; }
+   }
+   sī s.segmented% == 0 { width = stp_pq_symbol_bytes(s.len%, payload, 20,); }
+   sī width == 0 { #refer 0; }
+   n64 len = s.len% - s.offset%; sī len > STP_PQ_UNIT_CAP { len = STP_PQ_UNIT_CAP; }
+   n64 k = stp_pq_block_count(len, width,); sī k == 0 || n < k || n > 0xffff_ffff { #refer 0; }
+   #refer stp_send_plan_install(q, s, len, width, k, n, policy,);
+}
+// Plan admission is explicit: caller obtains exact n from fec/adaptive + target policy.
+// FEC units are balanced exactly as adaptive_unit_len; root owns the application source.
+// Invoke only after start, before peek returns coded work. n is TOTAL source+repair symbols.
+#vulgā prōcēdūra stp_send_plan(@Stp_Send_Queue q; n64 payload; n64 n; n64 policy; -> n1;)
+{
+   sī q.pending% != 0 || q.unit% < q.unit_count% || stp_send_start(q,) == 0 || payload < STP_MIN_DATA_BYTES { #refer 0; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
+   sī s.segmented% == 0 && s.len% <= payload - 3 { #refer 0; }
+   sī q.pq% { #refer stp_send_plan_pq(q, s, payload, n, policy,); }
+   n64 cap = q.unit_cap%; sī cap < q.min_block% + 1 || cap > 2097152 { #refer 0; }
+   sī s.len% > cap { s.segmented% = 1; }
+   n64 len = stp_send_unit_len(s.len% - s.offset%, cap, q.min_block% + 1,); n64 width = payload - 21;
+   sī s.segmented% { width = payload - 37; } sī width > 16383 { width = 16383; }
+   sī width > len - 1 { width = len - 1; } sī width < q.min_block% { #refer 0; }
+   n64 k = (len + width - 1) / width; sī n < k || n > 0xffff_ffff { #refer 0; }
+   #refer stp_send_plan_install(q, s, len, width, k, n, policy,);
+}
 // peek: 0 no fitting work, 1 ready source frame, 2 repair frame needs caller codec,
 // 3 coded unit needs admission plan. Repeated peek is stable until accept/cancel.
 #vulgā prōcēdūra stp_send_peek(@Stp_Send_Queue q; n64 payload; n64 space; @Stp_Send_Frame f; -> n64;)
 {
-   sī q.pending% != 0 || space > payload || payload > 65535 || space < 3 || stp_send_start(q,) == 0 { #refer 0; }
+   sī q.pending% != 0 || space > payload || payload > 65535 || space < 3 { #refer 0; }
+   sī q.plain_track% { stp_send_reclaim(q,); }
+   sī stp_send_plain_resend_peek(q, space, f,) { #refer 1; }
+   sī stp_send_start(q,) == 0 { #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
    sī q.packet_has_class% != 0 && q.packet_class% != s.class% { #refer 0; }
-   f.id% = s.root%; f.offset% = s.offset%; f.root% = s.root%; f.total% = s.len%;
+   f.id% = s.root%; f.offset% = s.offset%; f.root% = s.root%; f.total% = s.len%; f.pq% = q.pq%;
    f.data% = s.data% + (@n8)s.offset%; n64 remaining = s.len% - s.offset%;
-   sī q.unit% < q.unit_count% || s.segmented% || (q.fec% != 0 && s.len% > payload - 3) {
+   sī q.unit% < q.unit_count% || stp_send_coded(q, s, payload,) {
       sī q.unit% >= q.unit_count% { #refer 3; }
       @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, q.unit%,); n64 header = 21;
       f.kind% = 4; sī u.len% < s.len% { header = 37; f.kind% = 6; }
-      sī space < header + u.width% { #refer 0; }
+      sī q.pq% { header = 20; sī f.kind% == 6 { header = 29; } }
+      // A PQ symbol frame wider than the datagram goes as a piece train, offered only into an
+      // empty datagram (Rust next_fragment pq_piece_train).
+      sī space < header + u.width% && (q.pq% == 0 || space != payload || stp_pq_piece_train(u.width%, payload, header,) == 0) { #refer 0; }
       f.id% = u.id%; f.block_id% = u.sent%; f.unit_len% = u.len%; f.block_bytes% = u.width%; f.unit_offset% = u.offset%;
       f.len% = u.width%; f.data% = 0;
       sī u.sent% < u.k% {
@@ -448,12 +658,20 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    sī f.kind% != 1 && f.len% == remaining { f.kind% = 3; }
    q.pending% = 1; q.pending_len% = f.len%; q.pending_kind% = f.kind%; #refer 1;
 }
-#vulgā prōcēdūra stp_send_cancel(@Stp_Send_Queue q;) { q.pending% = 0; }
+#vulgā prōcēdūra stp_send_cancel(@Stp_Send_Queue q;) { q.pending% = 0; q.pending_resend% = 0; }
 // Accept only after frame encoding succeeds. Committing a prepared frame is allocation-free.
 #vulgā prōcēdūra stp_send_accept(@Stp_Send_Queue q; -> n1;)
 {
+   q.last_plain% = 0; q.last_resend% = 0;
+   sī q.pending% && q.pending_resend% {
+      n64 index = q.pending_resend% - 1; @Stp_Send_Source r = stp_send_at<Stp_Send_Source,>(q.sources%, index,);
+      q.packet_class% = r.class%; q.packet_has_class% = 1; r.plain_resends% += 1; r.plain_queued% = 0; q.plain_resend_count% -= 1;
+      q.last_plain% = index + 1; q.last_plain_kind% = 2; q.last_resend% = index + 1;
+      q.packet_bytes% += 3 + q.pending_len%; q.pending% = 0; q.pending_resend% = 0; #refer 1;
+   }
    sī q.pending% == 0 || q.active% >= q.source_count% { #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
+   sī s.sr% && q.pending_kind% <= 3 { sī s.plain_frames% == 0 { q.plain_track% += 1; } s.plain_frames% += 1; q.last_plain% = q.active% + 1; q.last_plain_kind% = 1 + (n64)(q.pending_kind% == 1); }
    s.emitted% = 1; q.packet_class% = s.class%; q.packet_has_class% = 1;
    n64 header = 15; sī q.pending_kind% == 1 { header = 3; }
    sī q.pending_kind% >= 4 {
@@ -467,7 +685,9 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 // at most two plain fragments. Coded work never opportunistically fills a tail.
 #vulgā prōcēdūra stp_send_fill_tier(@Stp_Send_Queue q; n64 payload; n64 space; -> n64;)
 {
-   stp_send_reclaim(q,); n64 index = q.active%; sī index >= q.source_count% { index = q.head%; }
+   stp_send_reclaim(q,);
+   sī stp_send_plain_resend_index(q, space,) != 0 { #refer 1; }
+   n64 index = q.active%; sī index >= q.source_count% { index = q.head%; }
    sī index >= q.source_count% || q.unit% < q.unit_count% || payload < 3 { #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, index,);
    sī q.packet_has_class% != 0 && q.packet_class% != s.class% { #refer 0; }

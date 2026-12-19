@@ -29,6 +29,8 @@
    type Stp_Netwatch struct {
       fd sint64; opened uint64; first_event_ns uint64; last_event_ns uint64; next_fallback_ns uint64
       source_failures uint64; events uint64; checks uint64; broken uint64
+      // Rust NETWORK_WATCH_POLL_NS (2eda6c0): the watcher is read at most once per ms.
+      next_poll_ns uint64
       // Address table of the last check: v4 as v4-mapped; flags bit0 tentative, bit1 DAD failed.
       count uint64; valid uint64; address [1024]uint8; interface [64]uint64; flags [64]uint64
    }
@@ -284,7 +286,9 @@
          w.next_fallback_ns = now + STP_NETWATCH_FALLBACK_NS; addresses(w)
          return 2
       }
-      if drain(w) {
+      var read = false
+      if now >= w.next_poll_ns { w.next_poll_ns = now + 1000000; read = drain(w) }
+      if read {
          w.events += 1
          if w.first_event_ns == 0 { w.first_event_ns = now }
          w.last_event_ns = now

@@ -1,0 +1,142 @@
+// startup_retain_test: startup retention (Rust e7d4f88, b77a8f3, 7abfb2d) at the send
+// queue level. A single-datagram message sent while retention is on is kept; a loss
+// queues one resend of the whole message ahead of new messages (at most 8), an
+// acknowledgement or the duplicate copy releases it. A retained FEC unit whose symbols
+// are all resolved without enough receipts is topped up, a newer message detaches it
+// instead of forgetting it (rule b), and k source receipts are enough. The id window
+// holds new coded starts 768 identities past the oldest unacknowledged startup unit.
+// Build and run: 8.exe stp_eight/tests/startup_retain_test.8 -out build/startup_retain_test
+//                build/startup_retain_test     prints "ok startup_retain_test", exit 0
+#import sq "../stp/send/queue"
+#import sf "../stp/send/fair"
+#import fm "../stp/send/framing"
+#import fmt "format"
+#import os "os"
+
+func check(yes bool, why string) void {
+    if !yes {
+        fmt.Println("FAIL startup_retain_test {}", why)
+        os.Exit((1).(sint32))
+    }
+}
+
+func unit(units [*]sq.Stp_Send_Unit, i uint64) *sq.Stp_Send_Unit {
+    return (units.([*]uint8) + i * sizeof(sq.Stp_Send_Unit).(uint64)).(*sq.Stp_Send_Unit)
+}
+
+// Make source 0 the active, unsegmented 100-byte message with a live root id.
+func activate(q *sq.Stp_Send_Queue, s *sq.Stp_Send_Source, ids *fm.Stp_Send_Ids, data [*]uint8) void {
+    s.data = data; s.len = 100; s.root = 5; s.segmented = 0; s.state = 2; s.root_live = 1
+    s.refs = 0; s.emitted = 1; s.offset = 100
+    ids.live += 1
+    q.active = 0
+}
+
+func main() void {
+    var data [100]uint8
+    var sources [1]sq.Stp_Send_Source
+    var units [4]sq.Stp_Send_Unit
+    var q sq.Stp_Send_Queue
+    var s = sources.data.(*sq.Stp_Send_Source)
+    var ids fm.Stp_Send_Ids
+    var us = units.data.([*]sq.Stp_Send_Unit)
+    sq.stp_send_queue_init(*q, s, 1, units.data.(*sq.Stp_Send_Unit), 4, *ids)
+    q.now = 1000000000
+    q.startup_retain = 1
+
+    // A whole message in datagram 10 is retained; its loss queues a resend.
+    activate(*q, s, *ids, data.data)
+    sq.stp_send_plain_sent(*q, 10, 1, 0, 1200)
+    check(q.live_units == 1 && q.startup_bytes == 100, "plain message retained")
+    check(q.startup_info.plain_messages == 1, "plain_messages counted")
+    check(!sf.stp_send_has_unsent(*q) || q.head < q.source_count, "nothing due before a loss")
+    sq.stp_send_plain_finalized(*q, 10, true)
+    var due = sq.stp_send_plain_due(*q)
+    check(due < q.unit_count, "loss queues a resend")
+    check(sf.stp_send_has_unsent(*q), "a queued resend is work to send")
+    var f fm.Stp_Send_Frame
+    check(sq.stp_send_plain_resend_peek(*q, due, 1200, 50, *f) == 2, "resend waits for a datagram with room")
+    check(sq.stp_send_plain_resend_peek(*q, due, 1200, 1200, *f) == 1, "resend framed")
+    check(f.kind == 1 && f.len == 100 && f.offset == 0, "resend is the whole message")
+    sq.stp_send_plain_resend_accept(*q, due, 11)
+    check(sq.stp_send_plain_due(*q) == q.unit_count, "resend no longer due")
+    check(q.startup_info.plain_resends == 1, "plain_resends counted")
+    var live_before = ids.live
+    sq.stp_send_plain_received(*q, 11)
+    check(q.live_units == 0 && q.startup_bytes == 0, "acknowledged resend releases it")
+    check(ids.live + 1 == live_before, "release frees the message identity")
+
+    // Eight losses in a row: the eighth resend's loss forgets it, unconfirmed.
+    activate(*q, s, *ids, data.data)
+    sq.stp_send_plain_sent(*q, 20, 1, 0, 1200)
+    var seq uint64 = 20
+    for var round uint64 = 0; round < 8 {
+        sq.stp_send_plain_finalized(*q, seq, true)
+        due = sq.stp_send_plain_due(*q)
+        check(due < q.unit_count, "resend due after each loss")
+        check(sq.stp_send_plain_resend_peek(*q, due, 1200, 1200, *f) == 1, "resend framed again")
+        seq += 1
+        sq.stp_send_plain_resend_accept(*q, due, seq)
+        round += 1
+    }
+    sq.stp_send_plain_finalized(*q, seq, true)
+    check(q.live_units == 0 && q.startup_info.released_unconfirmed == 1, "8 resends, then released unconfirmed")
+
+    // A duplicated datagram is lost only when both copies are.
+    activate(*q, s, *ids, data.data)
+    sq.stp_send_plain_sent(*q, 40, 1, 0, 1200)
+    sq.stp_send_plain_duplicate(*q, 40)
+    sq.stp_send_plain_finalized(*q, 40, true)
+    check(sq.stp_send_plain_due(*q) == q.unit_count, "one lost copy is not a loss")
+    sq.stp_send_plain_received(*q, 41)
+    check(q.live_units == 0, "the duplicate copy delivered it")
+
+    // A chopped plain message: both fragments acknowledged release it.
+    activate(*q, s, *ids, data.data)
+    sq.stp_send_plain_sent(*q, 50, 2, 0, 1200)
+    sq.stp_send_plain_sent(*q, 51, 3, 60, 1200)
+    sq.stp_send_plain_received(*q, 50)
+    check(q.live_units == 1, "one fragment is not the message")
+    sq.stp_send_plain_received(*q, 51)
+    check(q.live_units == 0, "both fragments acknowledged release it")
+
+    // Retention off: nothing is kept.
+    q.startup_retain = 0
+    activate(*q, s, *ids, data.data)
+    sq.stp_send_plain_sent(*q, 60, 1, 0, 1200)
+    check(q.live_units == 0, "no retention after startup")
+
+    // A sealed startup FEC unit, all 3 symbols resolved, 1 receipt: topped up by k+2-1.
+    var u = unit(us, 0)
+    q.unit_free = 1; u.pool_next = 4; u.pool_prev = 4; q.unit_live = 0; q.live_units = 1
+    u.state = 3; u.source = 0; u.id = 7; u.len = 100; u.width = 40; u.k = 3; u.n = 3; u.sent = 3
+    u.finalized = 3; u.delivered = 1; u.sources = 1; u.policy = 4; u.sealed = 1; u.startup = 1
+    u.expires = 0xffff_ffff_ffff_ffff; u.topups = 0; u.detached = 0
+    s.state = 3; s.refs = 1; s.newer = 0; s.root_live = 0
+    q.startup_bytes = 100
+    check(!sq.stp_send_delay_done(*q, 0), "a startup unit short of receipts is kept")
+    check(u.n == 7 && u.state == 4 && u.topups == 1, "deficit topped up")
+    check(q.startup_info.topup_rounds == 1, "topup_rounds counted")
+    // A newer message passes over it: detached, not forgotten.
+    s.newer = 1
+    check(!sq.stp_send_delay_done(*q, 0), "rule b keeps a startup unit")
+    check(u.detached == 1, "detached")
+    // k distinct source receipts are enough.
+    u.sources = 3
+    check(sq.stp_send_delay_done(*q, 0), "k source receipts release it")
+    check(q.startup_bytes == 0, "lease returned")
+
+    // The id window: 768 starts past the oldest startup unit with no receipt.
+    var w fm.Stp_Send_Ids
+    var first = fm.stp_send_window_start(*w, true)
+    for var i uint64 = 1; i < 768 { fm.stp_send_window_start(*w, false); i += 1 }
+    check(!fm.stp_send_window_open(*w), "window closes at 768")
+    fm.stp_send_window_drop(*w, first)
+    check(fm.stp_send_window_open(*w), "a receipt reopens it")
+    var second = fm.stp_send_window_start(*w, true)
+    for var i uint64 = 1; i < 768 { fm.stp_send_window_start(*w, false); i += 1 }
+    check(!fm.stp_send_window_open(*w) && second != 0, "closes again")
+    w.lifted = 1
+    check(fm.stp_send_window_open(*w), "the stall limit lifts it")
+    fmt.Println("ok startup_retain_test")
+}

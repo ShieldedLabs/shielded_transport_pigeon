@@ -4,6 +4,8 @@ using #import _ "../wire"
 using #import _ "../statistics"
 using #import _ "../platform/atomic"
 using #import _ "../platform/wait"
+using #import _ "../fec_pq/fec_pq"
+using #import _ "../fec/target"
 func stp_send_at[T](base *T, index uint64) *T {
     return (base.([*]uint8) + index * sizeof(T).(uint64)).(*T)
 }
@@ -64,9 +66,44 @@ type Stp_Send_Unit struct {
     sealed uint64
     last_send uint64
     delivered uint64
+    // Startup retention (Rust e7d4f88/b77a8f3/7abfb2d): the unit was started while startup
+    // retention was on; it holds a quota lease (q.startup_bytes) for its life and is kept
+    // past rule (b) (detached) until the receiver has enough of it or cap (c) forgets it.
+    startup uint64
+    detached uint64
+    topups uint64
+    unseen uint64      // id window ordinal + 1 while no receipt of the unit has arrived
+    sources uint64     // receipts of source symbols (block id < k)
+    // PQ slice planning (Rust c223ea1 PqSlice): a PQ unit longer than one planning slice plans
+    // no repairs at admission; each slice adds the curve at the p of its start, and the plan is
+    // settled at the unit's last source.
+    slice_live uint64
+    slice_root_packets uint64
+    slice_start uint64
+    slice_end uint64
+    slice_draw uint64
+    slice_a Stp_Target_Risk_Admission
+    slice_e float64
+    slice_p_sources float64
+    // Policy 5: a startup-retained plain message (Rust RetainedPlain, stp.rs:1762). It is
+    // only ever in state 3. Outstanding datagrams are the two slots: wire seq + 1 (0 free),
+    // the tag (0 the whole message, i + 1 fragment i), whether the datagram was duplicated
+    // at seq + 1, and which copies were lost (bit 0 seq, bit 1 seq + 1).
+    plain_frags uint64
+    plain_frags_sent uint64
+    plain_acked uint64
+    plain_queued uint64
+    plain_resends uint64
+    plain_seq [2]uint64
+    plain_tag [2]uint64
+    plain_dup [2]uint64
+    plain_lost [2]uint64
 }
 
 type Stp_Send_Queue struct {
+    // The policy's target config and risk state, for PQ slice planning (null without a policy).
+    slice_cfg *Stp_Target_Config
+    slice_risk *Stp_Target_Risk_State
     sources *Stp_Send_Source
     source_count uint64
     units *Stp_Send_Unit
@@ -93,6 +130,8 @@ type Stp_Send_Queue struct {
     retained_limit uint64
     retained_slots uint64
     fec uint64
+    // 1 on a pqIK3 connection: FEC units use the PQ profile (fec_pq, PROTOCOL.md "PQ FEC").
+    pq uint64
     unit_cap uint64
     packet_class uint64
     packet_has_class uint64
@@ -123,6 +162,7 @@ type Stp_Send_Queue struct {
     queued_has_commit uint64
     queued_committed uint64
     slipstream_info Stp_Slipstream_Info
+    startup_info Stp_Startup_Retain_Info
     event_info Stp_Event_Repair_Info
     budget_info Stp_Budget_Base_Info
     category_bonus_messages uint64
@@ -133,6 +173,12 @@ type Stp_Send_Queue struct {
     stats_pending uint64
     stats_seq uint64
     stats_sources uint64
+    startup_retain uint64       // startup retention on for messages starting now
+    startup_bytes uint64        // quota held by startup leases (units and plain messages)
+    startup_blocked uint64      // a start is waiting for room: 1 bytes, 2 window, 4 id
+    startup_block_bytes uint64
+    startup_stalled uint64      // sticky: a start was ever blocked
+    last_payload uint64         // payload of the last datagram built (startup admission)
     stats_repairs uint64
     stats_budget_sources uint64
     stats_budget_repairs uint64
@@ -143,6 +189,8 @@ func stp_send_queue_init(q *Stp_Send_Queue, sources *Stp_Send_Source, count uint
 }
 
 func stp_send_queue_init_ready(q *Stp_Send_Queue, sources *Stp_Send_Source, count uint64, units *Stp_Send_Unit, unit_count uint64, ids *Stp_Send_Ids, precleared bool) void {
+    (q).slice_cfg = null
+    (q).slice_risk = null
     (q).filled = (0).(uint64)
     (q).target_us = (0).(uint64)
     (q).min_bytes = (0).(uint64)
@@ -157,6 +205,7 @@ func stp_send_queue_init_ready(q *Stp_Send_Queue, sources *Stp_Send_Source, coun
     (q).p4_outage = (0).(uint64)
     (q).retained_bytes = (0).(uint64)
     (q).fec = (0).(uint64)
+    (q).pq = (0).(uint64)
     (q).packet_class = (0).(uint64)
     (q).packet_has_class = (0).(uint64)
     (q).pending = (0).(uint64)
@@ -178,6 +227,13 @@ func stp_send_queue_init_ready(q *Stp_Send_Queue, sources *Stp_Send_Source, coun
     (q).max_bytes = (0xffff_ffff).(uint64)
     (q).retained_limit = (67108864).(uint64)
     (q).retained_slots = (4096).(uint64)
+    (q).startup_retain = (0).(uint64)
+    (q).startup_bytes = (0).(uint64)
+    (q).startup_blocked = (0).(uint64)
+    (q).startup_block_bytes = (0).(uint64)
+    (q).startup_stalled = (0).(uint64)
+    (q).last_payload = (0).(uint64)
+    stp_zero[Stp_Startup_Retain_Info](*((q).startup_info))
     (q).unit_cap = (2097152).(uint64)
     if (precleared == false) {
         for var i uint64 = (0).(uint64); (i < count) {
@@ -445,7 +501,14 @@ func stp_send_drop_unit(q *Stp_Send_Queue, index uint64) void {
     if ((u).state == 0) {
         return
     }
-    if (((u).state == 3) || ((u).state == 4)) {
+    if ((u).startup != 0) {
+        (q).startup_bytes -= (u).len
+        (u).startup = (0).(uint64)
+        stp_send_window_seen((q).ids, u)
+        if (((u).policy == 4) && ((((q).ids).holding) != 0)) {
+            ((q).ids).holding -= (1).(uint64)
+        }
+    } else if (((u).state == 3) || ((u).state == 4)) {
         var source *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
         (source).retained_refs -= (1).(uint64)
         if ((source).retained_refs == 0) {
@@ -517,8 +580,13 @@ func stp_send_p4_service(q *Stp_Send_Queue, resume_ns uint64, last_receipt_ns ui
 // when k > 64000 (src/fec.rs:217), and a wire unit has k <= ceil(2 MiB / 116) = 18079
 // (wire_fec_layout, src/stp.rs:2110; here unit_cap <= 2 MiB, width >= 116). Every unit
 // therefore has one group, and the total k + 2 below is exactly Rust's check.
+// Rust 7abfb2d adds the source count: k distinct source symbols received is enough too.
+func stp_send_delivered_enough(u *Stp_Send_Unit) bool {
+    return ((u).sources >= (u).k) || ((u).delivered >= ((u).k + (2).(uint64)))
+}
+
 func stp_send_cap_may_forget(q *Stp_Send_Queue, u *Stp_Send_Unit) bool {
-    return ((u).delivered >= ((u).k + (2).(uint64))) || (((u).finalized >= (u).sent) && (((q).p4_outage != 0) || ((u).sent >= (u).n)))
+    return stp_send_delivered_enough(u) || (((u).finalized >= (u).sent) && (((q).p4_outage != 0) || ((u).sent >= (u).n)))
 }
 
 // When the cap fires for a sealed unit, ignoring the silence gate. Once serviced, the
@@ -544,7 +612,11 @@ func stp_send_cap_at(q *Stp_Send_Queue, u *Stp_Send_Unit) uint64 {
 // The wake for the cap of a sealed unit: never while the cap may not forget it, and none
 // past the silence mark (a receipt wakes the pump anyway).
 func stp_send_cap_due(q *Stp_Send_Queue, u *Stp_Send_Unit) uint64 {
-    if (((u).sealed == 0) || ((u).policy != 4) || !stp_send_cap_may_forget(q, u)) {
+    if ((u).policy == 5) {
+        if ((((u).plain_frags_sent < (u).plain_frags) || (stp_send_plain_outstanding(u) != 0)) || (((q).p4_outage == 0) && ((u).plain_queued != 0))) {
+            return (0xffff_ffff_ffff_ffff).(uint64)
+        }
+    } else if (((u).sealed == 0) || ((u).policy != 4) || !stp_send_cap_may_forget(q, u)) {
         return (0xffff_ffff_ffff_ffff).(uint64)
     }
     var at uint64 = stp_send_cap_at(q, u)
@@ -559,27 +631,89 @@ func stp_send_delay_done(q *Stp_Send_Queue, index uint64) bool {
     if (((u).policy != 4) || ((u).sealed == 0)) {
         return false
     }
-    if ((u).delivered >= ((u).k + (2).(uint64))) {
+    if stp_send_delivered_enough(u) {
         stp_send_drop_unit(q, index)
         return true
     }
     if (((u).finalized >= (u).sent) && ((u).sent >= (u).n)) {
+        if stp_send_topup(q, u) {
+            return false
+        }
+        if ((u).startup != 0) {
+            ((q).startup_info).released_unconfirmed += (1).(uint64)
+        }
         stp_send_drop_unit(q, index)
         return true
     }
     if ((stp_send_at[Stp_Send_Source]((q).sources, (u).source)).newer != 0) {
-        stp_send_drop_unit(q, index)
-        return true
+        // Rule (b) does not forget a startup unit: it is detached and kept (stp.rs retain_fec).
+        if ((u).startup == 0) {
+            stp_send_drop_unit(q, index)
+            return true
+        }
+        stp_send_detach(q, u)
     }
     // No positive receipt for a while: the path may be stalled with our symbols in it.
     if (((q).p4_gate != 0) && ((q).now >= stp_send_sat_add((q).p4_gate_last_ns, STP_P4_GATE_SILENCE_NS))) {
         return false
     }
     if ((stp_send_cap_at(q, u) <= (q).now) && stp_send_cap_may_forget(q, u)) {
+        if ((u).startup != 0) {
+            ((q).startup_info).released_unconfirmed += (1).(uint64)
+        }
         stp_send_drop_unit(q, index)
         return true
     }
     return false
+}
+
+// A newer message on the queue passed over a startup unit (rule b): keep it until the
+// receiver has enough of it or the cap (c) forgets it.
+func stp_send_window_hold(ids *Stp_Send_Ids, u *Stp_Send_Unit) void {
+    (u).unseen = stp_send_window_start(ids, true)
+}
+
+func stp_send_window_seen(ids *Stp_Send_Ids, u *Stp_Send_Unit) void {
+    stp_send_window_drop(ids, (u).unseen)
+    (u).unseen = (0).(uint64)
+}
+
+func stp_send_detach(q *Stp_Send_Queue, u *Stp_Send_Unit) void {
+    (u).detached = (1).(uint64)
+}
+
+const STP_STARTUP_TOPUP_ROUNDS = 8
+
+// Rust startup_topup (stp.rs:1928): every symbol of a startup unit is resolved and the
+// receiver still lacks enough: plan the deficit again, at most 8 rounds. True when the
+// unit stays (topped up, or not yet retained).
+func stp_send_topup(q *Stp_Send_Queue, u *Stp_Send_Unit) bool {
+    if (((u).startup == 0) || ((u).failed != 0)) {
+        return false
+    }
+    if (((u).state != 3) && ((u).state != 4)) {
+        return true
+    }
+    if ((u).topups >= STP_STARTUP_TOPUP_ROUNDS) {
+        return false
+    }
+    var deficit uint64 = (0).(uint64)
+    if (((u).sources < (u).k) && ((u).delivered < ((u).k + (2).(uint64)))) {
+        deficit = (((u).k + (2).(uint64)) - (u).delivered)
+    }
+    if ((deficit == 0) || (((u).sent + deficit) > 0xffff_ffff)) {
+        return false
+    }
+    (u).topups += (1).(uint64)
+    ((q).startup_info).topup_rounds += (1).(uint64)
+    (u).n = ((u).sent + deficit)
+    stp_send_budget_refresh(q, u)
+    if ((u).state == 3) {
+        (u).state = (4).(uint64)
+        (q).ready_clock += (1).(uint64)
+        (u).ready_order = (q).ready_clock
+    }
+    return true
 }
 
 func stp_send_rescue_plan_unit(u *Stp_Send_Unit) void {
@@ -617,38 +751,34 @@ func stp_send_retain(q *Stp_Send_Queue, index uint64) void {
         stp_send_drop_unit(q, index)
         return
     }
-    for true {
-        var oldest uint64 = (q).unit_count
-        var expires uint64 = (0xffff_ffff_ffff_ffff).(uint64)
-        var count uint64 = (0).(uint64)
-        for var i uint64 = (q).unit_live; (i < (q).unit_count) {
-            var r *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
-            (q).unit_visits += (1).(uint64)
-            if (((r).state == 3) || ((r).state == 4)) {
-                count += (1).(uint64)
-                var age uint64 = (r).expires
-                if ((r).policy == 4) {
-                    age = (r).last_send
-                }
-                if ((((r).policy != 4) || ((r).sealed != 0)) && (((oldest == (q).unit_count) || (age < expires)) || ((age == expires) && (i < oldest)))) {
-                    oldest = i
-                    expires = age
-                }
-            }
-            i = (r).pool_next
+    if ((u).startup != 0) {
+        // A startup-retained unit holds its quota charge from its start (stp.rs:4256).
+        (u).state = (3).(uint64)
+        stp_send_retain_ready(q, u)
+        if ((((u).sealed != 0) && ((u).finalized >= (u).sent)) && ((u).sent >= (u).n)) {
+            stp_send_delay_done(q, index)
         }
-        var charge uint64 = (0).(uint64)
-        if ((source).retained_refs == 0) {
-            charge = (source).len
+        return
+    }
+    // The retention quota (Rust RetentionQuota): a unit that does not fit is
+    // forgotten (Rust P4Forget::Quota); units already retained keep their charge.
+    var count uint64 = (0).(uint64)
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var r *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        (q).unit_visits += (1).(uint64)
+        if ((((r).state == 3) || ((r).state == 4)) || ((r).startup != 0)) {
+            count += (1).(uint64)
         }
-        if (((q).retained_bytes <= ((q).retained_limit - charge)) && (count < (q).retained_slots)) {
-            break
-        }
-        if (oldest == (q).unit_count) {
-            stp_send_drop_unit(q, index)
-            return
-        }
-        stp_send_drop_unit(q, oldest)
+        i = (r).pool_next
+    }
+    var charge uint64 = (0).(uint64)
+    if ((source).retained_refs == 0) {
+        charge = (source).len
+    }
+    var used uint64 = ((q).retained_bytes + (q).startup_bytes)
+    if (!(((used <= (q).retained_limit) && (charge <= ((q).retained_limit - used))) && (count < (q).retained_slots))) {
+        stp_send_drop_unit(q, index)
+        return
     }
     (u).state = (3).(uint64)
     if ((source).retained_refs == 0) {
@@ -676,6 +806,10 @@ func stp_send_retain(q *Stp_Send_Queue, index uint64) void {
     if ((u).policy == 4) {
         (u).expires = (0xffff_ffff_ffff_ffff).(uint64)
     }
+    stp_send_retain_ready(q, u)
+}
+
+#local func stp_send_retain_ready(q *Stp_Send_Queue, u *Stp_Send_Unit) void {
     if (((u).sent > 0) && ((u).sent < (u).n)) {
         (u).state = (4).(uint64)
         (q).ready_clock += (1).(uint64)
@@ -719,6 +853,8 @@ func stp_send_reclaim(q *Stp_Send_Queue) void {
         (q).unit_visits += (1).(uint64)
         if ((u).policy == 4) {
             stp_send_delay_done(q, i)
+        } else if ((u).policy == 5) {
+            stp_send_plain_expire(q, i)
         } else {
             if ((((u).state == 3) || ((u).state == 4)) && ((u).expires <= (q).now)) {
                 stp_send_drop_unit(q, i)
@@ -755,7 +891,11 @@ func stp_send_submit(q *Stp_Send_Queue, data [*]uint8, len uint64, class uint64,
         var prior *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
         var next uint64 = (prior).pool_next
         if (((prior).policy == 4) && ((prior).sealed != 0)) {
-            stp_send_drop_unit(q, i)
+            if ((prior).startup != 0) {
+                stp_send_detach(q, prior)
+            } else {
+                stp_send_drop_unit(q, i)
+            }
         }
         i = next
     }
@@ -836,6 +976,36 @@ func stp_send_begin_packet(q *Stp_Send_Queue) void {
     (q).packet_bytes = (0).(uint64)
 }
 
+// Rust startup_admit (stp.rs:5290): while startup retention is on, a message starts only
+// when its retention fits; a coded message also waits for the id window. A message that
+// could never fit the quota starts unretained.
+func stp_send_startup_admit(q *Stp_Send_Queue, s *Stp_Send_Source) bool {
+    (q).startup_blocked = (0).(uint64)
+    if ((q).startup_retain == 0) {
+        return true
+    }
+    var whole bool = (((q).last_payload == 0) || (((s).len + (3).(uint64)) <= (q).last_payload))
+    var blocked uint64 = (0).(uint64)
+    if (((s).len > (q).retained_limit) || ((q).retained_slots == 0)) {
+        ((q).startup_info).unretained += (1).(uint64)
+    }
+    if ((whole == false) && ((q).fec != 0) && (stp_send_window_open((q).ids) == false)) {
+        blocked = (2).(uint64)
+    } else if (((s).len <= (q).retained_limit) && ((q).retained_slots != 0)) {
+        var used uint64 = ((q).retained_bytes + (q).startup_bytes)
+        if ((used > (q).retained_limit) || ((s).len > ((q).retained_limit - used))) {
+            blocked = (1).(uint64)
+            (q).startup_block_bytes = (s).len
+        }
+    }
+    if (blocked != 0) {
+        (q).startup_blocked = blocked
+        (q).startup_stalled = (1).(uint64)
+        return false
+    }
+    return true
+}
+
 func stp_send_start(q *Stp_Send_Queue) bool {
     stp_send_reclaim(q)
     if ((q).active < (q).source_count) {
@@ -845,7 +1015,14 @@ func stp_send_start(q *Stp_Send_Queue) bool {
         return false
     }
     var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).head)
+    if (stp_send_startup_admit(q, s) == false) {
+        return false
+    }
     if (stp_send_id_acquire((q).ids, *((s).root)) == false) {
+        if stp_send_ids_retention_full((q).ids) {
+            (q).startup_blocked = (4).(uint64)
+            (q).startup_stalled = (1).(uint64)
+        }
         return false
     }
     (s).root_live = (1).(uint64)
@@ -858,6 +1035,38 @@ func stp_send_start(q *Stp_Send_Queue) bool {
     return true
 }
 
+// PQ symbol size for a unit of unit_len at this payload (Rust pq_symbol_bytes): the
+// largest symbol a datagram carries after the kind 4 (20) or kind 6 (29) header; 0
+// when the unit fits one symbol (or no symbol fits). A symbol wider than the datagram goes
+// out as a piece train (stp_send_pq_piece_train).
+func stp_send_pq_symbol(unit_len uint64, payload uint64, header uint64) uint64 {
+    var width uint64 = 0
+    var n uint64 = 0
+    if !fec_pq_symbol_for_payload(payload, header, *width, *n) { return 0 }
+    if unit_len <= width { return 0 }
+    if fec_pq_block_count(unit_len, width) == 0 { return 0 }
+    return width
+}
+
+// Rust pq_piece_train: an S-byte symbol whose frame does not fit the datagram, of a pieced
+// size, splitting into at least two pieces.
+func stp_send_pq_piece_train(width uint64, payload uint64, header uint64) bool {
+    if payload >= header + width || width > FEC_PQ_MAX_PIECED_SYMBOL { return false }
+    var n uint64 = 0
+    var len0 uint64 = 0
+    if !fec_pq_piece_plan(width, payload - header, payload - 1, *n, *len0) { return false }
+    return n >= 2
+}
+
+// Whether the active source goes as FEC (Rust fec_block_bytes): not when it fits one
+// datagram as kind 1; on PQ also not when its first unit is one symbol.
+func stp_send_fec_wanted(q *Stp_Send_Queue, s *Stp_Send_Source, payload uint64) bool {
+    if (q).fec == 0 || (s).len <= payload - 3 { return false }
+    if (q).pq == 0 { return true }
+    if (s).len > FEC_PQ_UNIT_CAP { return true }
+    return stp_send_pq_symbol((s).len, payload, 20) != 0
+}
+
 func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) bool {
     if (((((q).pending != 0) || ((q).unit < (q).unit_count)) || (stp_send_start(q) == false)) || (payload < STP_MIN_DATA_BYTES)) {
         return false
@@ -867,11 +1076,15 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
         return false
     }
     var cap uint64 = (q).unit_cap
-    if ((cap < STP_MIN_UNIT_BYTES) || (cap > 2097152)) {
+    if (q).pq != 0 {
+        cap = FEC_PQ_UNIT_CAP
+    } else if ((cap < STP_MIN_UNIT_BYTES) || (cap > 2097152)) {
         return false
     }
-    if ((s).len > cap) {
+    if (((s).len > cap) && ((s).segmented == 0)) {
+        // The segmented root's identity goes on the wire (Rust IdWindow counts it).
         (s).segmented = (1).(uint64)
+        stp_send_window_start((q).ids, false)
     }
     var len uint64 = stp_send_unit_len(((s).len - (s).offset), cap)
     var width uint64 = (payload - (21).(uint64))
@@ -884,7 +1097,21 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
     if (width > (len - (1).(uint64))) {
         width = (len - (1).(uint64))
     }
-    if (width < STP_MIN_SYMBOL_BYTES) {
+    if (q).pq != 0 {
+        var header uint64 = 20
+        if (s).segmented != 0 { header = 29 }
+        width = stp_send_pq_symbol(len, payload, header)
+        if width == 0 && (s).segmented != 0 && len < (s).len - (s).offset {
+            return false
+        }
+        if width == 0 && (s).segmented != 0 {
+            // The last unit of a segmented message may be one symbol (K = 1).
+            var n1 uint64 = 0
+            if !fec_pq_symbol_for_payload(payload, header, *width, *n1) { return false }
+            if len > width { return false }
+        }
+        if width == 0 { return false }
+    } else if (width < STP_MIN_SYMBOL_BYTES) {
         return false
     }
     var k uint64 = (((len + width) - (1).(uint64)) / width)
@@ -929,12 +1156,27 @@ func stp_send_plan(q *Stp_Send_Queue, payload uint64, n uint64, policy uint64) b
     (u).expires = (0xffff_ffff_ffff_ffff).(uint64)
     (u).original_done = (0).(uint64)
     (u).delivered = (0).(uint64)
+    (u).sources = (0).(uint64)
+    (u).detached = (0).(uint64)
+    (u).topups = (0).(uint64)
+    (u).unseen = (0).(uint64)
+    (u).startup = (0).(uint64)
+    if (((q).startup_retain != 0) && (policy == 4)) {
+        (u).startup = (1).(uint64)
+        (q).startup_bytes += len
+        stp_send_startup_peak(q)
+        ((q).startup_info).fec_units += (1).(uint64)
+        stp_send_window_hold((q).ids, u)
+    } else {
+        stp_send_window_start((q).ids, false)
+    }
     (u).finalized = (0).(uint64)
     (u).lost = (0).(uint64)
     (u).rounds = (0).(uint64)
     (u).ready_order = (0).(uint64)
     (u).rescue_inflight = (0).(uint64)
     (u).base = (n - k)
+    (u).slice_live = 0
     (u).tail = (0).(uint64)
     (u).failed = (0).(uint64)
     (u).budget_active = ((((q).budget_enabled != 0) && (policy == 4))).(uint64)
@@ -968,7 +1210,8 @@ func stp_send_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_
     (f).total = (s).len
     (f).data = ((s).data + (s).offset)
     var remaining uint64 = ((s).len - (s).offset)
-    if ((((q).unit < (q).unit_count) || ((s).segmented != 0)) || (((q).fec != 0) && ((s).len > (payload - (3).(uint64))))) {
+    (f).pq = (0).(uint64)
+    if ((((q).unit < (q).unit_count) || ((s).segmented != 0)) || stp_send_fec_wanted(q, s, payload)) {
         if ((q).unit >= (q).unit_count) {
             return (3).(uint64)
         }
@@ -979,7 +1222,14 @@ func stp_send_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *Stp_Send_
             header = (37).(uint64)
             (f).kind = (6).(uint64)
         }
-        if (space < (header + (u).width)) {
+        if (q).pq != 0 {
+            (f).pq = 1
+            header = 20
+            if (f).kind == 6 { header = 29 }
+        }
+        // A pieced PQ symbol goes out only from an empty datagram (Rust next_fragment).
+        var train bool = (f).pq != 0 && space == payload && stp_send_pq_piece_train((u).width, payload, header)
+        if (space < (header + (u).width)) && !train {
             return (0).(uint64)
         }
         (f).id = (u).id
@@ -1034,6 +1284,58 @@ func stp_send_cancel(q *Stp_Send_Queue) void {
     (q).pending = (0).(uint64)
 }
 
+#local func slice_byte(id uint64, len uint64, k uint64) uint64 {
+    return (id.(float64) * len.(float64) / k.(float64) + 0.5).(uint64)
+}
+
+// Rust pq_slice_advance: closes the open planning slice once the next source id reaches its end
+// (or k), adding its curve at the p of its start, then opens the next at the p of now.
+func stp_send_pq_slice_advance(q *Stp_Send_Queue, u *Stp_Send_Unit) void {
+    if (u).slice_live == 0 || (q).slice_risk == null { return }
+    var next uint64 = (u).sent
+    if next != (u).slice_end && next != (u).k { return }
+    var from uint64 = slice_byte((u).slice_start, (u).len, (u).k)
+    var to uint64 = slice_byte(next, (u).len, (u).k)
+    var sources uint64 = next - (u).slice_start
+    (u).slice_e += stp_target_pq_curve(sources, (u).slice_a.p_eff, (u).offset + from, to - from)
+    (u).slice_p_sources += (u).slice_a.p_eff * sources.(float64)
+    if next < (u).k {
+        var symbol uint64 = ((u).len + (u).k - 1) / (u).k
+        (u).slice_start = next
+        var end uint64 = next + stp_target_pq_slice_symbols((q).slice_risk, symbol)
+        if end > (u).k { end = (u).k }
+        (u).slice_end = end
+        stp_target_risk_admission((q).slice_risk, (q).slice_cfg, (q).now, (u).slice_root_packets, *(u).slice_a)
+    }
+}
+
+// Rust pq_slice_settle: at the unit's last source, resolves its repairs from the summed curve
+// (eps mean at the source-weighted p above K 200) into base, then reserves them.
+func stp_send_pq_slice_settle(q *Stp_Send_Queue, u *Stp_Send_Unit, s *Stp_Send_Source) void {
+    (u).slice_live = 0
+    var a Stp_Target_Risk_Admission = (u).slice_a
+    var kk uint64 = (u).k
+    if kk == 0 { kk = 1 }
+    a.p_eff = (u).slice_p_sources / kk.(float64)
+    var cfg *Stp_Target_Config = (q).slice_cfg
+    var plan Stp_Target_Plan
+    stp_zero[Stp_Target_Plan](*plan)
+    if stp_target_pq_plan_at_unit_slices(cfg, (u).k, (cfg).selector, (cfg).profile, (u).slice_draw, *a, (u).slice_e, (u).offset, (u).len, (s).len, *plan) != 0 {
+        ((q).budget_info).counter_overflow = (1).(uint64)
+        plan.proactive = 0
+    }
+    (u).base = plan.proactive
+    var planned uint64 = (u).k + plan.proactive
+    if planned > 0xffff_ffff { planned = 0xffff_ffff }
+    if planned > (u).planned { (u).planned = planned }
+    var demand uint64 = (u).k + (u).base + (u).lost + (u).tail
+    if demand > 0xffff_ffff { demand = 0xffff_ffff }
+    if demand > (u).n {
+        (u).n = demand
+        stp_send_budget_refresh(q, u)
+    }
+}
+
 func stp_send_accept(q *Stp_Send_Queue) bool {
     if (((q).pending == 0) || ((q).active >= (q).source_count)) {
         return false
@@ -1049,6 +1351,8 @@ func stp_send_accept(q *Stp_Send_Queue) bool {
     if ((q).pending_kind >= 4) {
         var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, (q).unit)
         (u).sent += (1).(uint64)
+        stp_send_pq_slice_advance(q, u)
+        if (u).slice_live != 0 && (u).sent == (u).k { stp_send_pq_slice_settle(q, u, s) }
         header = (21).(uint64)
         if ((q).pending_kind == 6) {
             header = (37).(uint64)
@@ -1156,5 +1460,330 @@ func stp_send_delivery_count(q *Stp_Send_Queue, count uint64, bytes uint64) void
     }
     if ((q).confirmed_cell != null) {
         stp_atomic_add((q).confirmed_cell, bytes)
+    }
+}
+
+// ---- Startup retention of plain messages (Rust e7d4f88 + b77a8f3, stp.rs:1762, 3962-4010,
+// 4440-4500, 4720). A whole message (len + 3 <= payload) sent while startup retention is on
+// is kept as a policy 5 unit: each datagram carrying it is tracked; a loss queues one
+// resend of the whole message ahead of new messages, at most 8 times; the cap (c) forgets
+// it once nothing is outstanding.
+
+const STP_STARTUP_PLAIN_RESENDS = 8
+
+#local func stp_send_plain_find(q *Stp_Send_Queue, source uint64) uint64 {
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        if (((u).policy == 5) && ((u).source == source)) {
+            return i
+        }
+        i = (u).pool_next
+    }
+    return (q).unit_count
+}
+
+#local func stp_send_plain_track(u *Stp_Send_Unit, seq uint64, tag uint64) void {
+    for var j uint64 = (0).(uint64); (j < 2) {
+        if (((u).plain_seq)[j] == 0) {
+            ((u).plain_seq)[j] = (seq + (1).(uint64))
+            ((u).plain_tag)[j] = tag
+            ((u).plain_dup)[j] = (0).(uint64)
+            ((u).plain_lost)[j] = (0).(uint64)
+            return
+        }
+        j += (1).(uint64)
+    }
+}
+
+#local func stp_send_plain_outstanding(u *Stp_Send_Unit) uint64 {
+    return (((((u).plain_seq)[0] != 0)).(uint64) + ((((u).plain_seq)[1] != 0)).(uint64))
+}
+
+// A plain frame of the active source was accepted into datagram `seq`.
+func stp_send_plain_sent(q *Stp_Send_Queue, seq uint64, kind uint64, offset uint64, payload uint64) void {
+    if (((q).active >= (q).source_count) || ((kind != 1) && (kind != 2) && (kind != 3))) {
+        return
+    }
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (q).active)
+    var first bool = ((kind == 1) || (offset == 0))
+    if (first && (kind != 1)) {
+        // A chopped plain message puts its identity on the wire.
+        stp_send_window_start((q).ids, false)
+    }
+    if (first == false) {
+        var at uint64 = stp_send_plain_find(q, (q).active)
+        if (at < (q).unit_count) {
+            var p *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, at)
+            stp_send_plain_track(p, seq, ((p).plain_frags_sent + (1).(uint64)))
+            (p).plain_frags_sent += (1).(uint64)
+            stp_send_plain_settle(q, at)
+        }
+        return
+    }
+    if (((q).startup_retain == 0) || ((s).segmented != 0) || (((s).len + (3).(uint64)) > payload) || ((s).root_live == 0)) {
+        return
+    }
+    var used uint64 = ((q).retained_bytes + (q).startup_bytes)
+    if ((used > (q).retained_limit) || ((s).len > ((q).retained_limit - used))) {
+        return
+    }
+    var index uint64 = (q).unit_free
+    if (index == (q).unit_count) {
+        return
+    }
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    (u).id = (s).root
+    (s).root_live = (0).(uint64)
+    (q).unit_free = (u).pool_next
+    (u).pool_next = (q).unit_live
+    (u).pool_prev = (q).unit_count
+    if ((q).unit_live < (q).unit_count) {
+        (stp_send_at[Stp_Send_Unit]((q).units, (q).unit_live)).pool_prev = index
+    }
+    (q).unit_live = index
+    (q).live_units += (1).(uint64)
+    (s).refs += (1).(uint64)
+    (u).codec_stamp = (0).(uint64)
+    (u).state = (3).(uint64)
+    (u).policy = (5).(uint64)
+    (u).source = (q).active
+    (u).offset = (0).(uint64)
+    (u).len = (s).len
+    (u).width = (0).(uint64)
+    (u).k = (0).(uint64)
+    (u).n = (0).(uint64)
+    (u).planned = (0).(uint64)
+    (u).sent = (0).(uint64)
+    (u).sealed = (0).(uint64)
+    (u).started = (q).now
+    (u).last_send = (q).now
+    (u).expires = (0xffff_ffff_ffff_ffff).(uint64)
+    (u).original_done = (0).(uint64)
+    (u).delivered = (0).(uint64)
+    (u).sources = (0).(uint64)
+    (u).finalized = (0).(uint64)
+    (u).lost = (0).(uint64)
+    (u).rounds = (0).(uint64)
+    (u).ready_order = (0).(uint64)
+    (u).rescue_inflight = (0).(uint64)
+    (u).base = (0).(uint64)
+    (u).slice_live = 0
+    (u).tail = (0).(uint64)
+    (u).failed = (0).(uint64)
+    (u).budget_active = (0).(uint64)
+    (u).budget_reported = (0).(uint64)
+    (u).detached = (0).(uint64)
+    (u).topups = (0).(uint64)
+    (u).unseen = (0).(uint64)
+    (u).startup = (1).(uint64)
+    (q).startup_bytes += (s).len
+    stp_send_startup_peak(q)
+    ((q).startup_info).plain_messages += (1).(uint64)
+    (u).plain_frags = (1).(uint64)
+    (u).plain_frags_sent = (1).(uint64)
+    if (kind != 1) {
+        (u).plain_frags = (2).(uint64)
+    }
+    (u).plain_acked = (0).(uint64)
+    (u).plain_queued = (0).(uint64)
+    (u).plain_resends = (0).(uint64)
+    ((u).plain_seq)[0] = (0).(uint64)
+    ((u).plain_seq)[1] = (0).(uint64)
+    var tag uint64 = (0).(uint64)
+    if (kind != 1) {
+        tag = (1).(uint64)
+    }
+    stp_send_plain_track(u, seq, tag)
+    stp_send_plain_settle(q, index)
+}
+
+// Every fragment was sent: start the forget hold, and queue a resend a loss asked for.
+#local func stp_send_plain_settle(q *Stp_Send_Queue, index uint64) void {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    if ((u).plain_frags_sent < (u).plain_frags) {
+        return
+    }
+    if ((u).expires == 0xffff_ffff_ffff_ffff) {
+        (u).expires = stp_send_sat_add((q).now, stp_send_forget_hold(q))
+    }
+    if ((u).plain_frags > 1) {
+        var all uint64 = (((1).(uint64) << (u).plain_frags) - (1).(uint64))
+        if (((u).plain_acked & all) == all) {
+            stp_send_drop_unit(q, index)
+        }
+    }
+}
+
+// Datagram `seq` is sent again at seq + 1 (a duplicated datagram of whole frames).
+func stp_send_plain_duplicate(q *Stp_Send_Queue, seq uint64) void {
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        if ((u).policy == 5) {
+            for var j uint64 = (0).(uint64); (j < 2) {
+                if (((u).plain_seq)[j] == (seq + (1).(uint64))) {
+                    ((u).plain_dup)[j] = (1).(uint64)
+                }
+                j += (1).(uint64)
+            }
+        }
+        i = (u).pool_next
+    }
+}
+
+#local func stp_send_plain_match(u *Stp_Send_Unit, seq uint64, copy *uint64) uint64 {
+    for var j uint64 = (0).(uint64); (j < 2) {
+        var at uint64 = ((u).plain_seq)[j]
+        if (at != 0) {
+            if ((at - (1).(uint64)) == seq) {
+                (copy).* = (1).(uint64)
+                return j
+            }
+            if ((((u).plain_dup)[j] != 0) && (at == seq)) {
+                (copy).* = (2).(uint64)
+                return j
+            }
+        }
+        j += (1).(uint64)
+    }
+    return (2).(uint64)
+}
+
+#local func stp_send_plain_ack(q *Stp_Send_Queue, index uint64, j uint64) void {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    var tag uint64 = ((u).plain_tag)[j]
+    ((u).plain_seq)[j] = (0).(uint64)
+    if (tag == 0) {
+        stp_send_drop_unit(q, index)
+    } else {
+        (u).plain_acked |= ((1).(uint64) << (tag - (1).(uint64)))
+        stp_send_plain_settle(q, index)
+    }
+}
+
+// The receiver acknowledged datagram `seq` (plain_acked, stp.rs:3962).
+func stp_send_plain_received(q *Stp_Send_Queue, seq uint64) void {
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        var next uint64 = (u).pool_next
+        if ((u).policy == 5) {
+            var copy uint64 = (0).(uint64)
+            var j uint64 = stp_send_plain_match(u, seq, *(copy))
+            if (j < 2) {
+                stp_send_plain_ack(q, i, j)
+            }
+        }
+        i = next
+    }
+}
+
+// Datagram `seq` was resolved (plain_finalized, stp.rs:3980).
+func stp_send_plain_finalized(q *Stp_Send_Queue, seq uint64, lost bool) void {
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        var next uint64 = (u).pool_next
+        if ((u).policy == 5) {
+            var copy uint64 = (0).(uint64)
+            var j uint64 = stp_send_plain_match(u, seq, *(copy))
+            if (j < 2) {
+                if (lost == false) {
+                    // A receipt not reported on its own still delivered it.
+                    stp_send_plain_ack(q, i, j)
+                } else {
+                    ((u).plain_lost)[j] |= copy
+                    var gone uint64 = (1).(uint64)
+                    if (((u).plain_dup)[j] != 0) {
+                        gone = (3).(uint64)
+                    }
+                    if (((u).plain_lost)[j] == gone) {
+                        ((u).plain_seq)[j] = (0).(uint64)
+                        if ((u).plain_queued == 0) {
+                            if ((u).plain_resends >= STP_STARTUP_PLAIN_RESENDS) {
+                                ((q).startup_info).released_unconfirmed += (1).(uint64)
+                                stp_send_drop_unit(q, i)
+                            } else {
+                                (u).plain_queued = (1).(uint64)
+                                (q).ready_clock += (1).(uint64)
+                                (u).ready_order = (q).ready_clock
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = next
+    }
+}
+
+// The oldest plain resend that is due: the unit index, or unit_count.
+func stp_send_plain_due(q *Stp_Send_Queue) uint64 {
+    var best uint64 = (q).unit_count
+    var order uint64 = (0xffff_ffff_ffff_ffff).(uint64)
+    for var i uint64 = (q).unit_live; (i < (q).unit_count) {
+        var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, i)
+        if (((((u).policy == 5) && ((u).plain_queued != 0)) && ((u).plain_frags_sent >= (u).plain_frags)) && ((u).ready_order < order)) {
+            best = i
+            order = (u).ready_order
+        }
+        i = (u).pool_next
+    }
+    return best
+}
+
+// Frame the due resend of unit `index` as a whole message. 1 framed, 2 it does not fit
+// this datagram (it goes first in the next), 0 it can never fit (forgotten).
+func stp_send_plain_resend_peek(q *Stp_Send_Queue, index uint64, payload uint64, space uint64, f *Stp_Send_Frame) uint64 {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    if ((((u).len + (3).(uint64)) > payload) || (stp_send_plain_outstanding(u) >= 2)) {
+        ((q).startup_info).released_unconfirmed += (1).(uint64)
+        stp_send_drop_unit(q, index)
+        return (0).(uint64)
+    }
+    if (((u).len + (3).(uint64)) > space) {
+        return (2).(uint64)
+    }
+    (f).kind = (1).(uint64)
+    (f).id = (u).id
+    (f).offset = (0).(uint64)
+    (f).data = (s).data
+    (f).len = (u).len
+    return (1).(uint64)
+}
+
+func stp_send_plain_resend_accept(q *Stp_Send_Queue, index uint64, seq uint64) void {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    var s *Stp_Send_Source = stp_send_at[Stp_Send_Source]((q).sources, (u).source)
+    (u).plain_queued = (0).(uint64)
+    (u).plain_resends += (1).(uint64)
+    ((q).startup_info).plain_resends += (1).(uint64)
+    (u).last_send = (q).now
+    stp_send_plain_track(u, seq, (0).(uint64))
+    (q).packet_class = (s).class
+    (q).packet_has_class = (1).(uint64)
+    (q).packet_bytes += ((u).len + (3).(uint64))
+}
+
+// The cap (c) for a retained plain message (RetainedPlain::cap_may_forget, stp.rs:4089).
+func stp_send_plain_expire(q *Stp_Send_Queue, index uint64) void {
+    var u *Stp_Send_Unit = stp_send_at[Stp_Send_Unit]((q).units, index)
+    if (((u).plain_frags_sent < (u).plain_frags) || (stp_send_plain_outstanding(u) != 0)) {
+        return
+    }
+    if (((q).p4_outage == 0) && ((u).plain_queued != 0)) {
+        return
+    }
+    if (((q).p4_gate != 0) && ((q).now >= stp_send_sat_add((q).p4_gate_last_ns, STP_P4_GATE_SILENCE_NS))) {
+        return
+    }
+    if (stp_send_cap_at(q, u) <= (q).now) {
+        ((q).startup_info).released_unconfirmed += (1).(uint64)
+        stp_send_drop_unit(q, index)
+    }
+}
+
+#local func stp_send_startup_peak(q *Stp_Send_Queue) void {
+    var held uint64 = ((q).retained_bytes + (q).startup_bytes)
+    if (held > ((q).startup_info).peak_bytes) {
+        ((q).startup_info).peak_bytes = held
     }
 }

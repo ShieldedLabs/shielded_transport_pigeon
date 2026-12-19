@@ -1,0 +1,24 @@
+// PQ receive cap (receiver.lbc stp_receive_memory_limit_pq) against Rust
+// receive_connection_memory_limit_pq on a (max_message, queues) grid. The worker dimension must
+// match exactly; the cap must cover Rust's, since Brevis charges the V3 decoder at wh3's
+// workspace bound (wh3_decoder_workspace_bytes), which is above Rust's arena_bytes.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = rxl_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../receive/receiver.lbc"
+prōcēdūra fail(n64 m; n64 q;) { print("FAIL rx_limit_pq_test max={} queues={}\n", m, q,); cli_exit(1,); }
+prōcēdūra rxl_main()
+{
+   []n64 maxs = campō_adlocā<n64,>(6,); maxs[0]% = 1000; maxs[1]% = 147456; maxs[2]% = 1048576; maxs[3]% = 33554432; maxs[4]% = 100000000; maxs[5]% = 1073741824;
+   // Rust receive_connection_memory_limit_pq(max, 1) and (max, 4), and the worker dimensions.
+   []n64 rust = campō_adlocā<n64,>(12,);
+   rust[0]% = 591852; rust[1]% = 1249200; rust[2]% = 4981212; rust[3]% = 18806640; rust[4]% = 13248643; rust[5]% = 51876364;
+   rust[6]% = 294739043; rust[7]% = 1177837964; rust[8]% = 605018502; rust[9]% = 2418562584; rust[10]% = 2067533638; rust[11]% = 8262921496;
+   []n64 dims = campō_adlocā<n64,>(12,);
+   dims[0]% = 0; dims[1]% = 0; dims[2]% = 0; dims[3]% = 0; dims[4]% = 1; dims[5]% = 4; dims[6]% = 1; dims[7]% = 4; dims[8]% = 2; dims[9]% = 8; dims[10]% = 2; dims[11]% = 8;
+   dum n64 i = 0; i < 6 { dum n64 j = 0; j < 2 {
+      n64 q = 1 + 3 * j; n64 cap = stp_receive_memory_limit_pq(maxs[i]%, q,);
+      sī cap < rust[i * 2 + j]% || stp_receive_worker_dimension_pq(maxs[i]%, q,) != dims[i * 2 + j]% { fail(maxs[i]%, q,); }
+      j += 1; } i += 1; }
+   sī stp_receive_memory_limit_pq(1000, 0,) != 0 || stp_receive_memory_limit_pq(1000, 65,) != 0 { fail(1000, 0,); }
+   print("PASS rx_limit_pq_test\n",);
+}

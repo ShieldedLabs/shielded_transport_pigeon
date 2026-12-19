@@ -395,7 +395,7 @@ prōcēdūra pq_ingest_reply(@Stp_Pq_Engine q; @Stp_Udp_Packet packet; -> n1;)
 
 prōcēdūra pq_bind_identities(@Stp_Association a; @n8 local; @n8 remote;)
 {
-   a.magic1% = STP_MAGIC1_NOISE; stp_copy(a.local_public[0], local, 32,); stp_copy(a.remote_public[0], remote, 32,);
+   a.magic1% = STP_MAGIC1_NOISE; a.pq% = 1; stp_copy(a.local_public[0], local, 32,); stp_copy(a.remote_public[0], remote, 32,);
    a.local_prefix% = stp_prefix(local,); a.remote_prefix% = stp_prefix(remote,);
 }
 prōcēdūra pq_connect_failed(@Stp_Endpoint e; @Stp_Endpoint_Address address; n64 reason;)

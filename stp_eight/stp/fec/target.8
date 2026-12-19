@@ -7,6 +7,7 @@
 // ln/exp/expm1, not platform libm. Port of fec/target.lbc; multi-result F_Result{v0..}.
 #local using #import _ "math"
 #local using #import _ "../wire"
+using #import _ "risk"
 
 const STP_TARGET_MIX_SEED uint64 = 0x5354505f544d0001
 const STP_TARGET_MAX_K uint64 = 32000
@@ -35,6 +36,12 @@ type Stp_Target_Risk_State struct {
     rate uint64; anchor uint64; latest_rtt_ns uint64; min_rtt_ns uint64; qd_ref_ns uint64; mode uint64
     smoothed_rtt_ns uint64; has_latch uint64; latch_ns uint64; has_event uint64; event_ns uint64
     random Stp_Target_Rand_State; rand_guard_until_ns uint64
+    // Design-loss model (PROTOCOL.md "Design loss and risk"), set by the first risk_rate.
+    design uint64; evidence Stp_Risk_Evidence; ratchet Stp_Risk_Ratchet
+    // Not backlogged: the recent and allowed rates and the send tail (Rust AppSend).
+    has_app uint64; app_recent uint64; app_allowed uint64; app_tail [17]float64
+    // The current delivery window has been clean (not limited, data-active, no outage).
+    window_clean uint64
 }
 type Stp_Target_Risk_Admission struct {
     risk float64; p_eff float64; rate_over_anchor float64; queue_delay_us float64; qd_ref_us float64; mode uint64; p_base float64
@@ -127,10 +134,69 @@ func stp_target_risk_init(s *Stp_Target_Risk_State) void {
     s.rate = 0; s.anchor = 0; s.latest_rtt_ns = 0; s.min_rtt_ns = 0; s.qd_ref_ns = 0; s.mode = 0
     s.smoothed_rtt_ns = 0; s.has_latch = 0; s.latch_ns = 0; s.has_event = 0; s.event_ns = 0
     s.random.p = 0.0; s.random.bg_packets = 0; s.random.bg_lost = 0; s.random.p_base = 0.0; s.rand_guard_until_ns = 0
+    var ev Stp_Risk_Evidence
+    var ra Stp_Risk_Ratchet
+    s.design = 0; s.evidence = ev; s.ratchet = ra
+    s.has_app = 0; s.app_recent = 0; s.app_allowed = 0; s.window_clean = 1
+    for var i uint64 = 0; i < 17 { s.app_tail[i] = 0.0; i += 1 }
+}
+// risk_anchor: the design model's anchor carries the ratchet and, not backlogged, the app
+// evidence; never below the controller's anchor.
+func stp_target_design_anchor(s *Stp_Target_Risk_State) uint64 {
+    if s.design == 0 || s.anchor == 0 { return s.anchor }
+    var a uint64 = stp_math_max(s.anchor, s.ratchet.level)
+    if s.has_app != 0 { a = stp_math_max(a, stp_risk_evidence_level(*s.evidence)) }
+    return a
+}
+// pq_p: p = clamp(max(p_rate, p_queue), P_FLOOR, PHI); p_rate = 1 - anchor/rate above the
+// anchor, p_queue = PHI * ramp(queue delay / qd_ref, 0.5, 1).
+func stp_target_design_p(s *Stp_Target_Risk_State) float64 {
+    var anchor uint64 = stp_target_design_anchor(s)
+    var p_rate float64 = 0.0
+    if s.anchor == 0 || anchor == 0 { p_rate = STP_RISK_PHI } else if s.rate > anchor { p_rate = 1.0 - anchor.(float64) / s.rate.(float64) }
+    var p_queue float64 = 0.0
+    if s.qd_ref_ns != 0 { p_queue = STP_RISK_PHI * stp_target_ramp(stp_math_sub(s.latest_rtt_ns, s.min_rtt_ns).(float64) / s.qd_ref_ns.(float64), 0.5, 1.0) }
+    return stp_math_fmin(stp_math_fmax(stp_math_fmax(p_rate, p_queue), STP_RISK_P_FLOOR), STP_RISK_PHI)
+}
+#local func stp_target_design_risk_of(p float64) float64 {
+    return stp_math_fmin(stp_math_fmax((p - STP_RISK_P_FLOOR) / (STP_RISK_PHI - STP_RISK_P_FLOOR), 0.0), 1.0)
+}
+func stp_target_design_admission(s *Stp_Target_Risk_State, a *Stp_Target_Risk_Admission) void {
+    var anchor uint64 = stp_target_design_anchor(s)
+    var p float64 = stp_target_design_p(s)
+    a.p_base = STP_RISK_P_FLOOR
+    a.risk = stp_target_design_risk_of(p)
+    a.p_eff = p
+    a.rate_over_anchor = 0.0
+    if anchor != 0 { a.rate_over_anchor = s.rate.(float64) / anchor.(float64) }
+    a.queue_delay_us = stp_math_sub(s.latest_rtt_ns, s.min_rtt_ns).(float64) / 1000.0
+    a.qd_ref_us = s.qd_ref_ns.(float64) / 1000.0
+    a.mode = s.mode
+}
+// risk_delivery: one ACK-backed delivery-rate sample (rate over span) for the ratchet and the
+// app evidence; `limited`: the window was application-limited, in outage or not data-active.
+func stp_target_risk_delivery(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, rate uint64, span_ns uint64, limited bool) void {
+    if s.design == 0 { return }
+    stp_risk_evidence_sample(*s.evidence, now, span_ns, rate, s.smoothed_rtt_ns)
+    stp_risk_ratchet_sample(*s.ratchet, now, span_ns, rate, limited, s.smoothed_rtt_ns)
+    stp_target_update_latch(s, c, now)
+}
+// risk_event: an accepted congestion event resets the ratchet to the new anchor.
+func stp_target_risk_event(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, anchor uint64) void {
+    if s.design == 0 { return }
+    stp_risk_ratchet_congestion(*s.ratchet, now, anchor)
+    stp_risk_evidence_clear(*s.evidence, now)
+    stp_target_update_latch(s, c, now)
+}
+// risk_rescale: TU change, rates to the new unit.
+func stp_target_risk_rescale(s *Stp_Target_Risk_State, old_charge uint64, new_charge uint64) void {
+    stp_risk_ratchet_rescale(*s.ratchet, old_charge, new_charge)
+    stp_risk_evidence_rescale(*s.evidence, old_charge, new_charge)
 }
 func stp_target_same_connection(a *Stp_Target_Risk_State, b *Stp_Target_Risk_State) uint64 { return bu(a == b) }
 #local func stp_target_ramp(x float64, lo float64, hi float64) float64 { return stp_math_clamp((x - lo) / (hi - lo), 0.0, 1.0) }
 func stp_target_raw_risk(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Config) float64 {
+    if s.design != 0 { return stp_target_design_risk_of(stp_target_design_p(s)) }
     var cc float64 = 1.0
     if s.anchor != 0 { cc = stp_target_ramp(s.rate.(float64) / s.anchor.(float64), c.lo, c.hi) }
     var queue float64 = cc
@@ -152,6 +218,11 @@ func stp_target_background_risk(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Con
     if s.qd_ref_ns == 0 { return cc }
     return stp_math_fmin(cc, queue)
 }
+// step_hit: the stepped trigger; IK raw risk 1, design loss at or above DUP_P.
+#local func stp_target_step_hit(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Config) bool {
+    if s.design != 0 { return stp_target_design_p(s) >= STP_RISK_DUP_P }
+    return stp_target_raw_risk(s, c) >= 1.0
+}
 func stp_target_update_latch(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64) void {
     if c.risk.enabled == 0 || c.risk.has_hold == 0 { return }
     if s.has_latch != 0 {
@@ -161,10 +232,19 @@ func stp_target_update_latch(s *Stp_Target_Risk_State, c *Stp_Target_Config, now
         if event { elapsed = stp_math_sub(now, s.event_ns).(float64); duration = c.risk.hold_rtts * s.smoothed_rtt_ns.(float64) }
         if s.smoothed_rtt_ns != 0 && elapsed >= duration { s.has_latch = 0 }
     }
-    if s.has_latch == 0 && stp_target_raw_risk(s, *c.risk) >= 1.0 { s.has_latch = 1; s.latch_ns = now }
+    if s.has_latch == 0 && stp_target_step_hit(s, *c.risk) { s.has_latch = 1; s.latch_ns = now }
 }
-func stp_target_risk_rate(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, rate uint64, anchor uint64, mode uint64, smoothed_rtt_ns uint64) void {
+// risk_rate: the first call selects the design-loss model. has_app: not backlogged, with the
+// recent and allowed rates and the send tail (Rust AppSend); the root admission plans per root.
+func stp_target_risk_rate(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, rate uint64, anchor uint64, mode uint64, smoothed_rtt_ns uint64, has_app bool, app_recent uint64, app_allowed uint64, app_tail [*]float64) void {
+    s.design = 1
     s.rate = rate; s.anchor = anchor; s.mode = mode; s.smoothed_rtt_ns = smoothed_rtt_ns
+    s.has_app = has_app.(uint64)
+    if has_app {
+        s.app_recent = app_recent; s.app_allowed = app_allowed
+        for var i uint64 = 0; i < 17 { s.app_tail[i] = app_tail[i]; i += 1 }
+    }
+    stp_risk_ratchet_start(*s.ratchet, now)
     stp_target_update_latch(s, c, now)
 }
 func stp_target_risk_rtt(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, sample_ns uint64, min_rtt_ns uint64) void {
@@ -187,6 +267,8 @@ func stp_target_risk_congestion(s *Stp_Target_Risk_State, c *Stp_Target_Config, 
 }
 func stp_target_rand_background(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, outage uint64) uint64 {
     if c.random.enabled == 0 { return 0 }
+    // the design model has no background-loss estimator (constant P_FLOOR)
+    if s.design != 0 { return 0 }
     stp_target_update_latch(s, c, now)
     if outage != 0 || now <= s.rand_guard_until_ns { return 0 }
     if c.risk.enabled == 0 { return 1 }
@@ -218,7 +300,7 @@ func stp_target_rand_counters(s *Stp_Target_Risk_State, c *Stp_Target_Config) st
 #local func stp_target_decision_risk(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Config, step uint64) float64 {
     var raw float64 = stp_target_raw_risk(s, c)
     if step != 0 {
-        if raw >= 1.0 || (c.has_hold != 0 && s.has_latch != 0) { return 1.0 }
+        if stp_target_step_hit(s, c) || (c.has_hold != 0 && s.has_latch != 0) { return 1.0 }
         return 0.0
     }
     return raw
@@ -234,8 +316,27 @@ func stp_target_admission_from(s *Stp_Target_Risk_State, c *Stp_Target_Risk_Conf
         a.p_eff = base + (c.phi - base) * a.risk
     }
 }
-func stp_target_risk_admission(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, a *Stp_Target_Risk_Admission) void {
+// root_packets: the data packets of the root being admitted (the design model's root send rate).
+func stp_target_risk_admission(s *Stp_Target_Risk_State, c *Stp_Target_Config, now uint64, root_packets uint64, a *Stp_Target_Risk_Admission) void {
     stp_target_update_latch(s, c, now)
+    if s.design != 0 {
+        // Not backlogged, the root plans for the rate it is actually sent at (root_send_rate)
+        // and its own packets count as slack over the app evidence.
+        var view Stp_Target_Risk_State = s.*
+        if s.has_app != 0 {
+            var allowed uint64 = s.app_allowed
+            view.rate = stp_risk_root_send_rate(s.app_tail.data, allowed, root_packets, s.smoothed_rtt_ns)
+            var level uint64 = stp_risk_evidence_level(*s.evidence)
+            if level != 0 && allowed != 0 {
+                var w float64 = stp_risk_app_window_ns(s.smoothed_rtt_ns).(float64)
+                var h float64 = stp_math_fmax(root_packets.(float64) * 1000000000000000.0 / allowed.(float64), w)
+                var slack uint64 = stp_math_u64(stp_math_min(root_packets, STP_RISK_APP_ROOT_SLACK).(float64) * 1000000000000000.0 / h)
+                view.evidence.cur = stp_math_add(level, slack)
+            }
+        }
+        stp_target_design_admission(*view, a)
+        return
+    }
     var base float64 = 0.0
     if c.risk.enabled != 0 || c.random.enabled != 0 { base = c.p }
     if c.random.enabled == 0 { stp_target_admission_from(s, *c.risk, base, a); return }
@@ -374,6 +475,11 @@ func stp_target_reserve_upper(k uint64, p float64, target float64, max_k uint64)
 }
 // has_loss / has_epsilon encode Option<(p,Option<epsilon>)>.
 func stp_target_plan_with_policy_max(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, mix_draw uint64, has_loss uint64, loss float64, has_epsilon uint64, epsilon float64, max_k uint64, out *Stp_Target_Plan) uint64 {
+    return stp_target_plan_with_policy_max_pq(c, k, selector, profile, mix_draw, has_loss, loss, has_epsilon, epsilon, max_k, 0, out)
+}
+// pq: a PQ plan; above STP_TARGET_PQ_FULL_SUM_K sources the reserve comes from the secant
+// search (stp_target_pq_reserve) on the truncated sum.
+func stp_target_plan_with_policy_max_pq(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, mix_draw uint64, has_loss uint64, loss float64, has_epsilon uint64, epsilon float64, max_k uint64, pq uint64, out *Stp_Target_Plan) uint64 {
     if max_k > STP_TARGET_MAX_TAIL_K || k == 0 || k > max_k || selector < 1 || selector > 2 { return 2 }
     var pr stp_target_parameters_Result = stp_target_parameters(c, profile)
     if pr.v0 != 0 { return pr.v0 }
@@ -385,15 +491,24 @@ func stp_target_plan_with_policy_max(c *Stp_Target_Config, k uint64, selector ui
     var target float64 = p / (1.0 + stp_target_powf(k.(float64) / h, e))
     if has_loss != 0 && has_epsilon != 0 { target = epsilon }
     if stp_math_finite(target) == 0 || !(target > 0.0 && target <= 1.0) || (max_k > STP_TARGET_MAX_K && target == 1.0) { return 5 }
-    var ru stp_target_reserve_upper_Result = stp_target_reserve_upper(k, p, target, max_k)
-    if ru.v0 != 0 { return ru.v0 }
-    var hi uint64 = ru.v1
+    var hi uint64 = 0
+    var dlo_v float64 = 0.0
+    var dhi_v float64 = 0.0
+    if pq != 0 && k > STP_TARGET_PQ_FULL_SUM_K {
+        var pr2 stp_target_pq_reserve_Result = stp_target_pq_reserve(k, p, target, max_k)
+        if pr2.status != 0 { return pr2.status }
+        hi = pr2.r; dlo_v = pr2.dlo; dhi_v = pr2.dhi
+    } else {
+        var ru stp_target_reserve_upper_Result = stp_target_reserve_upper(k, p, target, max_k)
+        if ru.v0 != 0 { return ru.v0 }
+        hi = ru.v1
+        var tail uint64 = bu(k > STP_TARGET_MAX_K)
+        dlo_v = stp_target_delivery(k, stp_math_sub(hi, 1), p, tail).v0
+        dhi_v = stp_target_delivery(k, hi, p, tail).v0
+    }
     var lo uint64 = stp_math_sub(hi, 1)
-    var tail uint64 = bu(k > STP_TARGET_MAX_K)
-    var dlo stp_target_delivery_Result = stp_target_delivery(k, lo, p, tail)
-    var dhi stp_target_delivery_Result = stp_target_delivery(k, hi, p, tail)
     var w float64 = 0.0
-    if dhi.v0 > dlo.v0 { w = stp_math_clamp((1.0 - target - dlo.v0) / (dhi.v0 - dlo.v0), 0.0, 1.0) }
+    if dhi_v > dlo_v { w = stp_math_clamp((1.0 - target - dlo_v) / (dhi_v - dlo_v), 0.0, 1.0) }
     var threshold uint64 = stp_math_u64(w * fbits(0x43f0000000000000))
     var proactive uint64 = lo
     if selector == 1 || w == 1.0 || mix_draw < threshold { proactive = hi }
@@ -460,7 +575,8 @@ func stp_target_tail_from(c *Stp_Target_Config, k uint64, remaining uint64, sele
     var base float64 = 0.005
     if c.has_override != 0 { base = c.p }
     if root_base > 0.0 { base = root_base; risk.phi = stp_math_fmax(risk.phi, root_base) }
-    stp_target_admission_from(s, *risk, base, *a)
+    // Design-loss model: the tail plans at the current p (no root base).
+    if s.design != 0 { stp_target_design_admission(s, *a) } else { stp_target_admission_from(s, *risk, base, *a) }
     var kt uint64 = stp_math_u64(stp_math_fmin(stp_math_ceil((s.rate.(float64) / 1000000.0) * (rtt_ns.(float64) / 1000000000.0) * c.tail_rtts).(float64), k.(float64)))
     var reserve uint64 = 0
     if kt != 0 {
@@ -477,4 +593,216 @@ func stp_target_tail_from(c *Stp_Target_Config, k uint64, remaining uint64, sele
 func stp_target_tail_plan(c *Stp_Target_Config, s *Stp_Target_Risk_State, now uint64, k uint64, remaining uint64, selector uint64, mix_draw uint64, root_base float64, out *Stp_Target_Tail_Plan) uint64 {
     if c.has_tail != 0 { stp_target_update_latch(s, c, now) }
     return stp_target_tail_from(c, k, remaining, selector, c.profile, mix_draw, s, s.smoothed_rtt_ns, root_base, out)
+}
+
+// ---- PQ repair curve (Rust fec.rs target_validation, PROTOCOL.md "PQ repair curve") ----
+const STP_TARGET_PQ_FREE_BYTES_P float64 = 512.0
+const STP_TARGET_PQ_BLEND_LO uint64 = 200
+const STP_TARGET_PQ_BLEND_HI uint64 = 1000
+const STP_TARGET_PQ_FULL_SUM_K uint64 = 12
+const STP_TARGET_PQ_MAX_PLAN_K uint64 = 60000
+const STP_TARGET_PQ_SLICE_MIN_BYTES uint64 = 65536
+const STP_TARGET_PQ_SLICE_MAX_BYTES uint64 = 1048576
+
+// Natural log from IEEE basic operations only (Rust ln_det); x > 0.
+func stp_target_ln_det(x0 float64) float64 {
+    var x float64 = x0
+    var e sint64 = 0
+    if x < fbits(0x0010000000000000) {
+        x *= 18014398509481984.0
+        e -= 54
+    }
+    var bits uint64 = x.(uint64, bits)
+    e += ((bits >> 52) & 0x7ff).(sint64) - 1023
+    var m float64 = fbits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)
+    if m > fbits(0x3ff6a09e667f3bcd) {
+        m *= 0.5
+        e += 1
+    }
+    var sv float64 = (m - 1.0) / (m + 1.0)
+    var s2 float64 = sv * sv
+    var sum float64 = 0.0
+    var ds = [9]float64{19.0, 17.0, 15.0, 13.0, 11.0, 9.0, 7.0, 5.0, 3.0}
+    for var i uint64 = 0; i < 9 {
+        sum = (sum + 1.0 / ds[i]) * s2
+        i += 1
+    }
+    return 2.0 * sv * (1.0 + sum) + e.(float64) * fbits(0x3fe62e42fefa39ef)
+}
+
+// E = p x (unit bytes past root offset 512/p) x k / len.
+func stp_target_pq_curve(k uint64, p float64, offset uint64, len uint64) float64 {
+    if len == 0 { return 0.0 }
+    var free float64 = STP_TARGET_PQ_FREE_BYTES_P / p
+    var excess float64 = stp_math_fmax((offset + len).(float64) - stp_math_fmax(offset.(float64), free), 0.0)
+    return p * excess * k.(float64) / len.(float64)
+}
+
+// e + w(k) max(0, m - e), w = ln(k/lo)/ln(hi/lo) in [0, 1].
+func stp_target_pq_blend(k uint64, e float64, m float64) float64 {
+    if k <= STP_TARGET_PQ_BLEND_LO { return e }
+    var lo float64 = STP_TARGET_PQ_BLEND_LO.(float64)
+    var w float64 = stp_math_clamp(stp_target_ln_det(k.(float64) / lo) / stp_target_ln_det(STP_TARGET_PQ_BLEND_HI.(float64) / lo), 0.0, 1.0)
+    return e + w * stp_math_fmax(m - e, 0.0)
+}
+
+func stp_target_plan_mean(plan *Stp_Target_Plan) float64 {
+    return plan.lower.(float64) + plan.upper_probability * (plan.upper - plan.lower).(float64)
+}
+
+// e repairs in expectation, resolved by draw d: floor(e) + [d / 2^64 < frac(e)].
+func stp_target_pq_resolve(k uint64, e0 float64, d uint64, out *Stp_Target_Plan) void {
+    var e float64 = stp_math_fmax(e0, 0.0)
+    var lower uint64 = stp_math_u64(e)
+    if lower > 0xffff_ffff { lower = 0xffff_ffff }
+    var fl float64 = lower.(float64)
+    if fl > e { fl = e }
+    var frac float64 = e - stp_math_u64(e).(float64)
+    var threshold uint64 = stp_math_u64(frac * fbits(0x43f0000000000000))
+    var upper uint64 = lower
+    if threshold != 0 { upper = lower + 1 }
+    out.k = k
+    out.proactive = lower
+    if d < threshold { out.proactive = upper }
+    out.lower = lower
+    out.upper = upper
+    out.upper_probability = frac
+    out.mix_threshold = threshold
+    if upper == lower { out.upper_probability = 1.0; out.mix_threshold = U64Max }
+    out.mix_draw = d
+}
+
+type stp_target_pq_reserve_Result struct { status uint64; r uint64; dlo float64; dhi float64 }
+// Smallest r with 1 - tail_delivery(k, r, p) <= target (Rust pq_reserve): a normal guess,
+// then safeguarded secant steps on ln(miss) inside the bracket.
+func stp_target_pq_reserve(k uint64, p float64, target float64, max_k uint64) stp_target_pq_reserve_Result {
+    var out stp_target_pq_reserve_Result
+    var mk uint64 = stp_math_max(max_k, 1)
+    var cap uint64 = 1
+    for cap * 2 <= mk { cap *= 2 }
+    var d0 float64 = stp_target_tail_delivery(k, 0, p).v0
+    if 1.0 - d0 <= target { out.r = 0; out.dlo = d0; out.dhi = d0; return out }
+    var lt float64 = stp_target_ln_det(target)
+    var z float64 = stp_math_sqrt(-2.0 * lt)
+    for var i uint64 = 0; i < 2 {
+        var v float64 = 2.0 * (-lt - stp_target_ln_det(stp_math_fmax(z, 1.0)) - 0.9189385332046727)
+        if v > 0.0 { z = stp_math_sqrt(v) } else { z = 0.0 }
+        i += 1
+    }
+    var kf float64 = k.(float64)
+    var rg float64 = kf * p / (1.0 - p)
+    for var i uint64 = 0; i < 2 {
+        rg = (kf * p + z * stp_math_sqrt((kf + rg) * p * (1.0 - p))) / (1.0 - p)
+        i += 1
+    }
+    var cand uint64 = cap
+    if stp_math_finite(rg) != 0 && rg < cap.(float64) { cand = stp_math_max(stp_math_ceil(rg), 1) }
+    var lo uint64 = 0
+    var dlo float64 = d0
+    var has_hi bool = false
+    var hi uint64 = 0
+    var dhi float64 = 0.0
+    var n_pts uint64 = 0
+    var r1 uint64 = 0
+    var l1 float64 = 0.0
+    var r2 uint64 = 0
+    var l2 float64 = 0.0
+    var steps uint64 = 0
+    for true {
+        var d float64 = stp_target_tail_delivery(k, cand, p).v0
+        var t float64 = 1.0 - d
+        if 1.0 - d <= target {
+            has_hi = true; hi = cand; dhi = d
+        } else {
+            if cand == cap { out.status = 6; return out }
+            lo = cand; dlo = d
+        }
+        if t > 0.0 {
+            r1 = r2; l1 = l2
+            r2 = cand; l2 = stp_target_ln_det(t)
+            if n_pts < 2 { n_pts += 1 }
+        }
+        if has_hi && hi == lo + 1 {
+            out.r = hi; out.dlo = dlo; out.dhi = dhi
+            return out
+        }
+        steps += 1
+        var top uint64 = cap
+        if has_hi { top = hi - 1 }
+        var has_secant bool = false
+        var secant uint64 = 0
+        if n_pts == 2 && steps <= 8 && l2 < l1 && r1 != r2 {
+            var slope float64 = (l2 - l1) / (r2.(float64) - r1.(float64))
+            var x float64 = r2.(float64) + (lt - l2) / slope
+            if stp_math_finite(x) != 0 {
+                has_secant = true
+                var xc float64 = stp_math_clamp(stp_math_ceil(x).(float64), 0.0, 4294967295.0)
+                if !(x > 0.0) { xc = 0.0 }
+                secant = stp_math_u64(xc)
+            }
+        }
+        if has_secant {
+            cand = secant
+            if cand < lo + 1 { cand = lo + 1 }
+            if cand > top { cand = top }
+        } else if has_hi {
+            cand = lo + (hi - lo) / 2
+        } else {
+            cand = lo * 2
+            if cand < lo + 1 { cand = lo + 1 }
+            if cand > cap { cand = cap }
+        }
+    }
+    return out
+}
+
+// Rust pq_slice_symbols: source symbols of the next PQ planning slice, one smoothed RTT at
+// the current rate within 64 KiB..1 MiB (1 MiB while rate or RTT is unknown), at least 1.
+func stp_target_pq_slice_symbols(s *Stp_Target_Risk_State, symbol_bytes uint64) uint64 {
+    var bytes uint64 = STP_TARGET_PQ_SLICE_MAX_BYTES
+    if s.rate != 0 && s.smoothed_rtt_ns != 0 {
+        var rtt float64 = s.rate.(float64) * s.smoothed_rtt_ns.(float64) / 1000000000000000.0 * symbol_bytes.(float64)
+        bytes = stp_math_min(stp_math_max(stp_math_u64(rtt), STP_TARGET_PQ_SLICE_MIN_BYTES), STP_TARGET_PQ_SLICE_MAX_BYTES)
+    }
+    return stp_math_min(stp_math_max(stp_math_div_ceil(bytes, stp_math_max(symbol_bytes, 1)), 1), 0xffff_ffff)
+}
+
+#local func stp_target_pq_unit_plan(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, root_draw uint64, a *Stp_Target_Risk_Admission, e0 float64, unit_offset uint64, unit_len uint64, root_total uint64, out *Stp_Target_Plan) uint64 {
+    var e float64 = e0
+    if k > STP_TARGET_PQ_BLEND_LO {
+        var eps Stp_Target_Plan
+        var status uint64 = 0
+        var has_loss uint64 = bu(c.risk.enabled != 0 || c.random.enabled != 0)
+        var has_eps uint64 = bu(c.risk.enabled != 0 && c.risk.has_eps != 0)
+        if unit_len == root_total {
+            status = stp_target_plan_with_policy_max_pq(c, k, selector, profile, root_draw, has_loss, a.p_eff, has_eps, c.risk.eps, STP_TARGET_PQ_MAX_PLAN_K, 1, *eps)
+        } else {
+            var ul stp_target_unit_loss_Result = stp_target_unit_loss(c, profile, has_loss, a.p_eff, has_eps, c.risk.eps, unit_offset, unit_len, root_total)
+            if ul.v0 != 0 { return ul.v0 }
+            var mix_draw uint64 = stp_target_draw(root_draw ^ (0x554e495400000000 | unit_offset))
+            status = stp_target_plan_with_policy_max_pq(c, k, selector, profile, mix_draw, 1, ul.v1, 1, ul.v2, STP_TARGET_PQ_MAX_PLAN_K, 1, *eps)
+        }
+        if status != 0 { return status }
+        e = stp_target_pq_blend(k, e, stp_target_plan_mean(*eps))
+    }
+    stp_target_pq_resolve(k, e, stp_target_draw(root_draw ^ 0x464c_4f4f_525f_5251 ^ unit_offset), out)
+    return 0
+}
+
+// PQ unit plan at admission (Rust plan_at_unit_admission, pq): the curve at a.p_eff.
+func stp_target_pq_plan_at_unit_admission(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, root_draw uint64, a *Stp_Target_Risk_Admission, unit_offset uint64, unit_len uint64, root_total uint64, out *Stp_Target_Plan) uint64 {
+    var status uint64 = stp_target_validate_unit_extent(unit_offset, unit_len, root_total)
+    if status != 0 { return status }
+    if k == 0 || k > STP_TARGET_PQ_MAX_PLAN_K { return 2 }
+    var e float64 = stp_target_pq_curve(k, a.p_eff, unit_offset, unit_len)
+    return stp_target_pq_unit_plan(c, k, selector, profile, root_draw, a, e, unit_offset, unit_len, root_total, out)
+}
+
+// PQ unit planned slice by slice (Rust plan_at_unit_slices): e is the summed curve, a.p_eff the
+// source-weighted mean p.
+func stp_target_pq_plan_at_unit_slices(c *Stp_Target_Config, k uint64, selector uint64, profile uint64, root_draw uint64, a *Stp_Target_Risk_Admission, e float64, unit_offset uint64, unit_len uint64, root_total uint64, out *Stp_Target_Plan) uint64 {
+    var status uint64 = stp_target_validate_unit_extent(unit_offset, unit_len, root_total)
+    if status != 0 { return status }
+    if k == 0 || k > STP_TARGET_PQ_MAX_PLAN_K { return 2 }
+    return stp_target_pq_unit_plan(c, k, selector, profile, root_draw, a, e, unit_offset, unit_len, root_total, out)
 }

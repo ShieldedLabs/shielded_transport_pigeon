@@ -1,0 +1,240 @@
+// PQ FEC geometry and piece trains (fec_pq.lbc) against the Rust fec_pq.rs tests:
+// symbol_codes, unit_limits, pieces, symbol_for_payload_table, loss_function,
+// pieces_round_trip_any_order, pieces_with_gaps_and_interleaved_datagrams,
+// pieces_loss_duplicate_missing_first_and_fork, no_pieces_when_the_symbol_fits.
+// Build/run (from stp_brevis/, --ai always):
+//   ./build.sh transport_stp/bench/fec_pq_test.lbc /tmp/fpq && /tmp/fpq   prints "ok fec_pq_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = fec_pq_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../fec_pq.lbc"
+#invocā "../wire.lbc"
+#invocā "../fec/math.lbc"
+
+#vulgā prius OVERHEAD = 22;
+variābilis Stp_Pq_Pieces a;
+variābilis [2048]n8 frame;
+variābilis [2048]n8 got;
+variābilis [2048]n8 bad;
+variābilis [8192]n8 dgram;
+variābilis Stp_Pq_Split sp;
+variābilis [8]n64 dlen;
+variābilis [8]n64 dnonce;
+variābilis n64 dcount;
+
+prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL fec_pq_test point={}\n", point,); cli_exit(1,); } }
+
+// A PQ kind-4 frame for block id of a len-byte unit at S = s; returns its length.
+prōcēdūra symbol_frame(n64 len; n64 id; n64 s; -> n64;)
+{
+   n64 b = stp_pq_block_len(len, s, id,);
+   frame[0]% = 4; stp_store_le(frame[1], 2, 17 + b,); stp_store_le(frame[3], 8, 0xABCD,);
+   stp_store_le(frame[11], 4, id,); stp_store_le(frame[15], 4, len,); frame[19]% = (n8)stp_pq_symbol_code(s,);
+   dum n64 i = 0; i < b { frame[20 + i]% = (n8)(i * 7 + id); i += 1; }
+   #refer 20 + b;
+}
+// Datagrams of a train starting at nonce, gap nonces apart, into dgram/dlen/dnonce.
+prōcēdūra train(n64 flen; n64 payload; n64 nonce; n64 gap;)
+{
+   check(stp_pq_split_plan(frame[0], flen, payload, sp,), 100,);
+   dlen[0]% = stp_pq_first_piece_write(frame[0], sp, dgram[0],); dnonce[0]% = nonce;
+   check(dlen[0]% <= payload, 101,);
+   dum n64 j = 1; j < sp.n% {
+      n64 l = stp_pq_continuation_write(frame[0], sp, j, gap, dgram[j * 1024],);
+      dum l < payload { dgram[j * 1024 + l]% = 0xff; l += 1; }
+      dlen[j]% = payload; dnonce[j]% = nonce + gap * j; j += 1;
+   }
+   dcount% = sp.n%;
+}
+prōcēdūra pushp(n64 nonce; @n8 d; n64 len; -> n64;) { n64 r = 0; n64 o = 0; (r, o,) = stp_pq_pieces_push(a, nonce, d, len, got[0],); #refer r; }
+prōcēdūra push(n64 i; -> n64;) { #refer pushp(dnonce[i]%, dgram[i * 1024], dlen[i]%,); }
+prōcēdūra sfp(n64 payload; n64 hdr; -> n64; n64;) { n1 ok = 0; n64 s = 0; n64 n = 0; (ok, s, n,) = stp_pq_symbol_for_payload(payload, hdr,); check(ok, 30,); #refer (s, n,); }
+prōcēdūra pk(n64 kind; -> n64; n64; n64;) { n64 w = 0; n64 b = 0; n64 n = 0; n64 g = 0; (w, b, n, g,) = stp_pq_piece_kind(kind,); #refer (w, b, n,); }
+prōcēdūra same(n64 len; -> n1;) { dum n64 i = 0; i < len { sī got[i]% != frame[i]% { #refer 0; } i += 1; } #refer 1; }
+
+prōcēdūra symbol_codes()
+{
+   check(stp_pq_symbol_code(576,) == 8 && stp_pq_symbol_code(16384,) == 255 && stp_pq_symbol_code(1408,) == 21, 1,);
+   []n64 bads = campō_adlocā<n64,>(8,); bads[0]% = 0; bads[1]% = 63; bads[2]% = 512; bads[3]% = 575; bads[4]% = 577; bads[5]% = 600; bads[6]% = 1400; bads[7]% = 16448;
+   dum n64 i = 0; i < 8 { check(stp_pq_symbol_code(bads[i]%,) == 0 && stp_pq_block_count(4096, bads[i]%,) == 0, 2,); i += 1; }
+   dum n64 c = 0; c < 8 { check(stp_pq_symbol_from_code(c,) == 0, 3,); c += 1; }
+   dum n64 c = 8; c <= 255 { check(stp_pq_symbol_code(stp_pq_symbol_from_code(c,),) == c, 4,); c += 1; }
+   check(stp_pq_symbol_for_room(1430 - 20,) == 1408 && stp_pq_symbol_for_room(100,) == 576 && stp_pq_symbol_for_room(1 << 20,) == 16384, 5,);
+}
+prōcēdūra unit_limits()
+{
+   check(stp_pq_block_count(STP_PQ_UNIT_CAP, 576,) == 58255 && stp_pq_block_count(STP_PQ_UNIT_CAP + 1, 16384,) == 0, 10,);
+   check(stp_pq_block_count(0, 1024,) == 0 && stp_pq_block_count(1, 1024,) == 1, 11,);
+   check(stp_pq_unit_count(STP_PQ_UNIT_CAP,) == 1 && stp_pq_unit_count(STP_PQ_UNIT_CAP + 1,) == 2, 12,);
+   n1 ok = 0; n64 off = 0; n64 len = 0;
+   (ok, off, len,) = stp_pq_unit_extent(STP_PQ_UNIT_CAP + 1, 1,); check(ok && off == STP_PQ_UNIT_CAP && len == 1, 13,);
+   (ok, off, len,) = stp_pq_unit_extent(STP_PQ_UNIT_CAP + 1, 2,); check(ok == 0, 14,);
+}
+prōcēdūra pieces()
+{
+   n1 ok = 0; n64 n = 0; n64 len0 = 0;
+   (ok, n, len0,) = stp_pq_piece_plan(576, 1000, 1000,); check(ok && n == 1 && len0 == 576, 20,);
+   (ok, n, len0,) = stp_pq_piece_plan(896, 470, 489,); check(ok && n == 2 && len0 == 470, 21,);
+   (ok, n, len0,) = stp_pq_piece_plan(576, 124, 152,); check(ok && n == 4 && len0 == 124, 22,);
+   n64 at = 0;
+   dum n64 j = 0; j < n {
+      n64 start = 0; n64 len = 0; (start, len,) = stp_pq_piece_range(n, len0, 576, j,);
+      check(start == at && (len <= 152 && (j != 0 || len <= 124)), 23,); at += len; j += 1;
+   }
+   check(at == 576, 24,);
+   n64 start = 0; n64 len = 0;
+   (start, len,) = stp_pq_piece_range(4, 124, 576, 1,); check(start == 124 && len == 150, 25,);
+   (start, len,) = stp_pq_piece_range(4, 124, 576, 3,); check(start == 124 + 150 + 151 && len == 151, 26,);
+   
+   (ok, n, len0,) = stp_pq_piece_plan(576, 10, 10,); check(ok == 0, 27,);
+   (ok, n, len0,) = stp_pq_piece_plan(1152, 1000, 1000,); check(ok && n == 2 && len0 == STP_PQ_MAX_PIECE_BYTES, 28,);
+}
+// symbol_for_payload_table's row(): returns n and S.
+prōcēdūra row(n64 tu; n64 hdr; -> n64; n64;)
+{
+   n64 payload = tu - OVERHEAD; n64 s = 0; n64 n = 0;
+   (s, n,) = sfp(payload, hdr,);
+   n64 first = stp_math_min(payload - hdr, STP_PQ_MAX_PIECE_BYTES,); n64 cont = stp_math_min(payload - 1, STP_PQ_MAX_PIECE_BYTES,);
+   sī n == 1 { check(s + hdr <= payload && (s == STP_PQ_MAX_SYMBOL || s + 64 + hdr > payload), 31,); #refer (s, n,); }
+   n64 cap = first + (n - 1) * cont;
+   check(576 <= cap && 576 > first + (n - 2) * cont, 32,);
+   check(s ? 64 == 0 && s <= cap && s + 64 > cap, 33,);
+   check(s <= STP_PQ_MAX_PIECED_SYMBOL && n <= STP_PQ_MAX_PIECES, 34,);
+   n1 ok = 0; n64 pn = 0; n64 p0 = 0; (ok, pn, p0,) = stp_pq_piece_plan(s, first, cont,); check(ok && pn == n && p0 == first, 35,);
+   n64 start = 0; n64 last = 0; (start, last,) = stp_pq_piece_range(n, first, s, n - 1,); check(last <= cont, 36,);
+   check(n * payload - (hdr + (n - 1) + s) < 64, 37,);
+   #refer (s, n,);
+}
+prōcēdūra symbol_for_payload_table()
+{
+   n64 n = 0; n64 s = 0;
+   dum n64 h = 0; h < 2 {
+      n64 hdr = STP_PQ_HEADER; sī h { hdr = STP_PQ_SEGMENT_HEADER; }
+      dum n64 tu = 175; tu <= 700 { row(tu, hdr,); tu += 1; }
+      (s, n,) = row(175, hdr,); check(s == 576 && n == 4, 40,);
+      (s, n,) = row(448, hdr,); check(s == 768 && n == 2, 41,);
+      (s, n,) = row(512, hdr,); check(s == 896 && n == 2, 42,);
+      h += 1;
+   }
+   (s, n,) = row(300, 20,); check(s == 768 && n == 3, 43,);
+   (s, n,) = row(600, 20,); check(s == 1088 && n == 2, 44,);
+   (s, n,) = row(617, 20,); check(s == 1152 && n == 2, 45,);
+   (s, n,) = row(618, 20,); check(s == 576 && n == 1, 46,);
+   (s, n,) = row(626, 29,); check(s == 1152 && n == 2, 47,);
+   (s, n,) = row(627, 29,); check(s == 576 && n == 1, 48,);
+   (s, n,) = row(1280, 20,); check(s == 1216, 49,);
+}
+prōcēdūra loss_function()
+{
+   check(stp_pq_symbol_loss(0.03, 1,) == 0.03 && stp_pq_symbol_loss_ppm(30000, 1,) == 30000, 50,);
+   f64 d = stp_pq_symbol_loss(0.1, 2,) - 0.19; check(d < 0.000000000001 && d > -0.000000000001, 51,);
+   check(stp_pq_symbol_loss_ppm(100000, 2,) == 190000 && stp_pq_symbol_loss_ppm(1000000, 5,) == 1000000 && stp_pq_symbol_loss_ppm(0, 5,) == 0, 52,);
+}
+prōcēdūra round_trip_any_order()
+{
+   []n64 tus = campō_adlocā<n64,>(2,); tus[0]% = 175; tus[1]% = 512;
+   dum n64 t = 0; t < 2 {
+      n64 payload = tus[t]% - OVERHEAD; n64 s = 0; n64 n = 0; (s, n,) = sfp(payload, 20,);
+      dum n64 r = 0; r < 2 {
+         n64 id = 3; sī r { id = 8; }
+         n64 flen = symbol_frame(5000, id, s,);
+         sī flen <= payload { check(stp_pq_split_plan(frame[0], flen, payload, sp,) == 0, 61,); } nisī {
+            train(flen, payload, 1000, 1,);
+            n64 b = flen - 20;
+            check(dcount% == 1 + stp_math_div_ceil(b - (payload - 20), payload - 1,), 62,);
+            dum n64 i = 0; i < dcount% { check(dlen[i]% <= payload, 63,); i += 1; }
+            sī id == 3 { check(dcount% == n && dlen[0]% == payload && n * payload - (flen + n - 1) < 64, 64,); }
+            dum n64 order = 0; order < 3 {
+               stp_pq_pieces_init(a,);
+               dum n64 k = 0; k < dcount% {
+                  n64 i = k; sī order == 1 { i = dcount% - 1 - k; } sī order == 2 { i = (k + 1) ? dcount%; }
+                  n64 rr = push(i,);
+                  sī k == dcount% - 1 { check(rr == STP_PQ_PIECE_COMPLETE && same(flen,), 65,); } nisī { check(rr == STP_PQ_PIECE_HELD, 66,); }
+                  k += 1;
+               }
+               check(a.held% == 0, 67,); order += 1;
+            }
+         }
+         r += 1;
+      }
+      t += 1;
+   }
+}
+prōcēdūra gaps_and_interleaved()
+{
+   n64 flen = symbol_frame(5000, 2, 576,); stp_pq_pieces_init(a,);
+   train(flen, 175 - OVERHEAD, 50, STP_PQ_PIECE_MAX_GAP,);
+   []n8 plain = campō_adlocā<n8,>(3,); plain[0]% = 1; plain[1]% = 0; plain[2]% = 0;
+   dum n64 k = 0; k < dcount% {
+      check(pushp(dnonce[k]% - 1, plain.i, 3,) == STP_PQ_PIECE_NOT, 70,);
+      n64 rr = push(k,); check((rr == STP_PQ_PIECE_COMPLETE) == (k == dcount% - 1), 71,); k += 1;
+   }
+   check(stp_pq_continuation_kind(STP_PQ_PIECE_MAX_GAP + 1,) == 0 && stp_pq_continuation_kind(0,) == 0, 72,);
+}
+prōcēdūra set_l(n64 l;) { stp_copy(bad[0], dgram[0], dlen[0]%,); stp_store_le(bad[1], 2, l,); }
+prōcēdūra loss_duplicate_fork()
+{
+   []n64 tus = campō_adlocā<n64,>(2,); tus[0]% = 175; tus[1]% = 512;
+   dum n64 t = 0; t < 2 {
+      n64 payload = tus[t]% - OVERHEAD; n64 s = 0; n64 n = 0; (s, n,) = sfp(payload, 20,);
+      n64 flen = symbol_frame(5000, 1, s,);
+      train(flen, payload, 100, 1,);
+      dum n64 lost = 0; lost < dcount% {
+         stp_pq_pieces_init(a,);
+         dum n64 k = 0; k < dcount% { sī k != lost { check(push(k,) != STP_PQ_PIECE_COMPLETE, 81,); } k += 1; }
+         check(a.held% < dcount%, 82,); lost += 1;
+      }
+      stp_pq_pieces_init(a,);
+      check(push(0,) == STP_PQ_PIECE_HELD && push(0,) == STP_PQ_PIECE_DROPPED, 83,);
+      n64 last = 0; dum n64 k = 1; k < dcount% { last = push(k,); k += 1; }
+      check(last == STP_PQ_PIECE_COMPLETE && same(flen,), 84,);
+      stp_pq_pieces_init(a,); push(0,);
+      n64 r1 = push(1,);
+      sī dcount% == 2 { check(r1 == STP_PQ_PIECE_COMPLETE && same(flen,), 85,); } nisī {
+         check(r1 == STP_PQ_PIECE_HELD, 86,);
+         stp_copy(bad[0], dgram[1024], dlen[1]%,); bad[0]% = (n8)stp_pq_continuation_kind(2,);
+         check(pushp(dnonce[1]% + 1, bad[0], dlen[1]%,) == STP_PQ_PIECE_DROPPED, 87,);
+         check(a.held% == 0, 88,);
+         dum n64 k = 2; k < dcount% { check(push(k,) != STP_PQ_PIECE_COMPLETE, 89,); k += 1; }
+      }
+      // Missing first piece: continuations are held only within the bound, oldest evicted first.
+      stp_pq_pieces_init(a,);
+      dum n64 round = 0; round < STP_PQ_PIECE_SLOTS + 10 {
+         train(flen, payload, 10000 + round * 20, 1,);
+         dum n64 k = 1; k < dcount% { check(push(k,) != STP_PQ_PIECE_COMPLETE, 90,); k += 1; }
+         check(a.held% <= STP_PQ_PIECE_SLOTS, 91,); round += 1;
+      }
+      check(a.evicted% > 0, 92,);
+      // Malformed first pieces, all dropped before anything is held.
+      train(flen, payload, 100, 1,);
+      stp_pq_pieces_init(a,);
+      n64 b = flen - 20; n64 nn = dcount%;
+      []n64 ls = campō_adlocā<n64,>(5,); ls[0]% = dlen[0]% - 2; ls[1]% = 16; ls[2]% = 17; ls[3]% = 17 + b; ls[4]% = 17 + b - (nn - 1) + 1;
+      dum n64 i = 0; i < 5 {
+         set_l(ls[i]%,); check(pushp(1, bad[0], dlen[0]%,) == STP_PQ_PIECE_DROPPED, 93,); i += 1;
+      }
+      stp_copy(bad[0], dgram[0], dlen[0]%,); bad[19]% = (n8)stp_pq_symbol_code(1216,);
+      check(pushp(2, bad[0], dlen[0]%,) == STP_PQ_PIECE_DROPPED && a.held% == 0, 94,);
+      t += 1;
+   }
+   check(stp_pq_piece_split_valid(1152, 2, 1,) == 0 && stp_pq_piece_split_valid(1152, 2, 1152 - STP_PQ_MAX_PIECE_BYTES,), 95,);
+   check(stp_pq_piece_split_valid(1152, 2, 1152 - STP_PQ_MAX_PIECE_BYTES - 1,) == 0 && stp_pq_piece_split_valid(1152, 2, STP_PQ_MAX_PIECE_BYTES + 1,) == 0, 96,);
+   check(stp_pq_piece_split_valid(1000, STP_PQ_MAX_PIECES + 1, 100,) == 0, 97,);
+   n64 w = 0; n64 base = 0; n64 n = 0;
+   (w, base, n,) = pk(0x24,); check(w == 0, 98,); (w, base, n,) = pk(0xA4,); check(w == 0, 98,);
+   (w, base, n,) = pk(0x34,); check(w == 1 && base == 4 && n == 2, 99,);
+   (w, base, n,) = pk(0x96,); check(w == 1 && base == 6 && n == 8, 110,);
+   (w, base, n,) = pk(0xC0,); check(w == 0, 111,); (w, base, n,) = pk(0xFF,); check(w == 0, 111,);
+}
+prōcēdūra no_pieces_when_the_symbol_fits()
+{
+   check(stp_pq_symbol_for_room(1280 - OVERHEAD - 20,) == 1216, 120,);
+   n64 flen = symbol_frame(5000, 1, 576,);
+   check(stp_pq_split_plan(frame[0], flen, 1280 - OVERHEAD, sp,) == 0, 121,);
+   check(stp_pq_split_plan(frame[0], flen, 618 - OVERHEAD, sp,) == 0, 122,);
+   check(stp_pq_split_plan(frame[0], flen, 617 - OVERHEAD, sp,), 123,);
+}
+prōcēdūra fec_pq_main() {
+   symbol_codes(); unit_limits(); pieces(); symbol_for_payload_table(); loss_function();
+   round_trip_any_order(); gaps_and_interleaved(); loss_duplicate_fork(); no_pieces_when_the_symbol_fits();
+   print("ok fec_pq_test\n",);
+}

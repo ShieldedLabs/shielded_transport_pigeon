@@ -31,6 +31,8 @@ type Stp_Context_Config struct {
     rx_slots uint64 // 0 = legacy 1024; otherwise 1..1024 identities retained per peer
     expected_send_bytes_per_second uint64
     max_udp_payload uint64
+    // 1 turns startup retention off for every connection (Rust STP_STARTUP_RETAIN=0).
+    startup_retain_off uint64
     // Packet-rate caps (Rust 5 RateLimits); zero = unlimited. Runtime: stp_endpoint_try_rate_limits.
     rate_limits Stp_Rate_Limits
     // Send lanes (Rust 5 SendQueueConfig), see stp_endpoint_attach_lanes. Each
@@ -273,6 +275,7 @@ func stp_context_init(context *Stp_Context, memory [*]uint8, c *Stp_Context_Conf
         (cfg).expected_send_bytes_per_second = (c).expected_send_bytes_per_second
         (cfg).max_udp_payload = (c).max_udp_payload
         (cfg).receive_maximum = (c).receive_maximum
+        (cfg).startup_retain_off = (c).startup_retain_off
         stp_copy((*((cfg).rate_limits)).([*]uint8), (*((c).rate_limits)).([*]uint8), sizeof(Stp_Rate_Limits).(uint64))
         (cfg).rate_share = (*((e).rate_share)).([*]uint8)
         (cfg).queue_count = (c).queues

@@ -1,0 +1,255 @@
+// Wirehair V3 adversarial decoder results and PQ profile vectors, mirroring
+// stp_rust/src/wirehair3/adv.rs and pq_test.rs. Run from the repository root:
+//   sh 8.exe stp_eight/tests/wh3_adv.8 -out /tmp/wh3_adv && /tmp/wh3_adv
+using #import _ "../stp/wirehair3/wirehair3"
+using #import _ "wh3_util"
+#import fmt "format"
+#import files "files"
+#import os "os"
+
+const DATA = "stp_rust/tests/data/wirehair3"
+
+var failures uint64 = 0
+func fail(what string) void {
+    failures += 1
+    if failures <= 40 { fmt.Println("FAIL {}", what) }
+}
+
+// Upstream result codes (0 Success, 1 NeedMore, 9 PoolFull, ...).
+func up_code(r uint64) uint64 {
+    if r == WH3_DECODED { return 0 }
+    if r == WH3_NEED_MORE { return 1 }
+    if r == WH3_ERR_INVALID_INPUT { return 2 }
+    if r == WH3_ERR_INVALID_SIZE { return 3 }
+    if r == WH3_ERR_BUFFER_TOO_SMALL { return 7 }
+    if r == WH3_ERR_POOL_FULL { return 9 }
+    if r == WH3_ERR_DUPLICATE_CONFLICT { return 10 }
+    if r == WH3_ERR_BAD_SEED { return 11 }
+    if r == WH3_ERR_NOT_READY { return 12 }
+    return 99
+}
+
+// The scenarios of one code: 12 id lists ("rep", mix20..mix1000, "sysmix").
+const NSCEN = 12
+type Scen struct {
+    ids [NSCEN]Wh3VecU32
+    g Wh3Graph
+    hub0 uint64
+    nohub_next uint32
+}
+func next_nohub(s *Scen) uint32 {
+    var cols [64]uint32
+    for {
+        var id = s.nohub_next
+        s.nohub_next += 1
+        var d = wh3_sample_support(*s.g.pm, *s.g.keys, id, cols.data, 0)
+        if d < 0 { fail("nohub sampler"); return id }
+        var all = true
+        for var c uint64 = 0; c < d.(uint64) { if cols[c].(uint64) >= s.hub0 { all = false }; c += 1 }
+        if all { return id }
+    }
+    return 0
+}
+func scenarios(s *Scen, desc *Wh3Descriptor, extra uint64) void {
+    s.* = {0}
+    if wh3_build_graph(desc, *s.g) != WH3_OK { fail("scenario graph"); return }
+    var k = s.g.pm.k
+    s.hub0 = s.g.pm.n - s.g.pm.p
+    s.nohub_next = (k + 1000000).(uint32)
+    var e = extra
+    if e == 0 { e = 16 }
+    var total = k + e + 4
+    for var i uint64 = 0; i < total { wh3_v32_push(*s.ids[0], (k + i).(uint32)); i += 1 }
+    var rates = [10]uint64{20, 50, 60, 70, 80, 100, 200, 300, 500, 1000}
+    for var pi uint64 = 0; pi < 10 {
+        var rng Xs
+        rng.s = 0x9e37_79b9_7f4a_7c15 ^ ((pi + 1) * 0x1234_5678)
+        var seq = k.(uint32)
+        var v = *s.ids[1 + pi]
+        for v.n < total {
+            if xs_next(*rng) % 1000 < rates[pi] { wh3_v32_push(v, next_nohub(s)) } else { wh3_v32_push(v, seq); seq += 1 }
+        }
+        pi += 1
+    }
+    var rng Xs
+    rng.s = 0xdead_beef_cafe_f00d
+    var v = *s.ids[11]
+    for var i uint64 = 0; i < k { if xs_next(*rng) % 3 != 0 { wh3_v32_push(v, i.(uint32)) }; i += 1 }
+    var i = v.n
+    for i > 1 {
+        i -= 1
+        var j = xs_next(*rng) % (i + 1)
+        var t = v.p[i]; v.p[i] = v.p[j]; v.p[j] = t
+    }
+    for v.n < total {
+        if xs_next(*rng) % 2 == 0 { wh3_v32_push(v, next_nohub(s)) } else { wh3_v32_push(v, (2 * k + v.n).(uint32)) }
+    }
+}
+func scen_free(s *Scen) void {
+    for var i uint64 = 0; i < NSCEN { wh3_v32_free(*s.ids[i]); i += 1 }
+    wh3_graph_free(*s.g)
+}
+func scen_index(c *Cur, at uint64) sint64 {
+    if cur_word_is(c, at, "rep") { return 0 }
+    if cur_word_is(c, at, "sysmix") { return 11 }
+    var names = [10]string{"mix20", "mix50", "mix60", "mix70", "mix80", "mix100", "mix200", "mix300", "mix500", "mix1000"}
+    for var i uint64 = 0; i < 10 { if cur_word_is(c, at, names[i]) { return (1 + i).(sint64) }; i += 1 }
+    return -1
+}
+
+func adversarial() uint64 {
+    var ok = false
+    var b = files.ReadAll(fmt.Sprint("{}/adversarial.txt", DATA), ok: *ok, limit: 1 << 30)
+    if !ok { fmt.Println("cannot read {}/adversarial.txt (run from the repository root)", DATA); os.Exit(1) }
+    var c Cur
+    c.b = b.data; c.n = b.count.(uint64)
+    var checked uint64 = 0
+    var ck uint64 = 0; var cx uint64 = ~0.(uint64)
+    var s Scen
+    var desc Wh3Descriptor
+    var msg Wh3VecU8
+    var want Wh3VecU64
+    var buf [64]uint8
+    for !cur_eof(*c) {
+        if cur_peek(*c) == '#' || cur_peek(*c) == '\n' { cur_skip_line(*c); continue }
+        var k = cur_uint(*c)
+        var extra = cur_uint(*c)
+        if k != ck || extra != cx {
+            if cx != ~0.(uint64) { scen_free(*s); wh3_v8_free(*msg) }
+            ck = k; cx = extra
+            var len = k * 64 - 5
+            wh3_descriptor_new(*desc, len, 64, 7)
+            msg = message(k * 1000003 + 64 * 7 + 7, len)
+            scenarios(*s, *desc, extra)
+        }
+        var at = cur_word_start(*c)
+        cur_word(*c)
+        var si = scen_index(*c, at)
+        want.n = 0
+        cur_spaces(*c)
+        for !cur_eof(*c) && cur_peek(*c) != '\n' {
+            var code = cur_uint(*c)
+            c.i += 1 // '*'
+            var cnt = cur_uint(*c)
+            for var q uint64 = 0; q < cnt { wh3_v64_push(*want, code); q += 1 }
+            cur_spaces(*c)
+        }
+        cur_skip_line(*c)
+        if si < 0 { fail("unknown scenario"); continue }
+        var ids = *s.ids[si]
+        if want.n != ids.n { fail(fmt.Sprint("K={} extra={} scenario {}: {} results for {} ids", k, extra, si, want.n, ids.n)); continue }
+        var enc Wh3Encoder
+        var dec Wh3Decoder
+        if wh3_encoder_new(*enc, *desc, msg.p, msg.n) != WH3_OK || wh3_decoder_new(*dec, *desc, extra.(uint32)) != WH3_OK { fail("adv setup"); continue }
+        for var i uint64 = 0; i < ids.n {
+            var n uint64 = 0
+            wh3_encoder_emit_packet_into(*enc, ids.p[i], buf.data, 64, *n)
+            var got = up_code(wh3_decoder_push_packet(*dec, ids.p[i], buf.data, n))
+            if got != want.p[i] { fail(fmt.Sprint("K={} extra={} scenario {} push #{} (id {}): {} want {}", k, extra, si, i, ids.p[i], got, want.p[i])); break }
+            i += 1
+        }
+        wh3_decoder_free(*dec); wh3_encoder_free(*enc)
+        checked += 1
+    }
+    if cx != ~0.(uint64) { scen_free(*s); wh3_v8_free(*msg) }
+    wh3_v64_free(*want)
+    if checked < 60 { fail("adversarial: too few lines") }
+    return checked
+}
+
+// pq_test.rs fnv: FNV-1a with offset 1469598103934665603 (sic, as Rust has it).
+func pq_fnv(p [*]uint8, n uint64) uint64 {
+    var h uint64 = 1469598103934665603
+    for var i uint64 = 0; i < n { h ^= p[i].(uint64); h *= 1099511628211; i += 1 }
+    return h
+}
+func upstream_msg(k uint64, s uint64, seed uint64, len uint64) Wh3VecU8 {
+    return message(k * 1000003 + s * 7 + seed, len)
+}
+
+func pq_vectors() uint64 {
+    var ok = false
+    var b = files.ReadAll(fmt.Sprint("{}/pq_vectors.txt", DATA), ok: *ok, limit: 1 << 30)
+    if !ok { fail("cannot read pq_vectors.txt"); return 0 }
+    var c Cur
+    c.b = b.data; c.n = b.count.(uint64)
+    var checked uint64 = 0
+    var ck uint64 = 0; var cs uint64 = 0; var cl uint64 = 0
+    var msg Wh3VecU8
+    var desc Wh3Descriptor
+    var buf = wh3_alloc(65536).([*]uint8)
+    for !cur_eof(*c) {
+        if cur_peek(*c) == '#' || cur_peek(*c) == '\n' { cur_skip_line(*c); continue }
+        var k = cur_uint(*c); var s = cur_uint(*c); var len = cur_uint(*c); var id = cur_uint(*c)
+        cur_spaces(*c)
+        var want uint64 = 0
+        for !cur_eof(*c) && cur_peek(*c) != '\n' { want = (want << 4) | hexval(cur_peek(*c)).(uint64); c.i += 1 }
+        cur_skip_line(*c)
+        if k != ck || s != cs || len != cl {
+            wh3_v8_free(*msg)
+            msg = upstream_msg(k, s, WH3_PQ_SEED.(uint64), len)
+            ck = k; cs = s; cl = len
+            if wh3_descriptor_new_pq(*desc, len, s.(uint32)) != WH3_OK { fail("pq descriptor"); continue }
+            if desc.block_count.(uint64) != k || desc.seed != wh3_pq_seed(k.(uint32)) { fail(fmt.Sprint("pq K={} descriptor", k)) }
+        }
+        var enc Wh3Encoder
+        if wh3_encoder_new(*enc, *desc, msg.p, len) != WH3_OK { fail(fmt.Sprint("pq K={} encoder", k)); continue }
+        var n uint64 = 0
+        wh3_encoder_emit_packet_into(*enc, id.(uint32), buf, 65536, *n)
+        if pq_fnv(buf, n) != want { fail(fmt.Sprint("pq K={} S={} len={} id={} got {} want {} n {}", k, s, len, id, pq_fnv(buf, n), want, n)) }
+        wh3_encoder_free(*enc)
+        checked += 1
+    }
+    wh3_free(buf, 65536)
+    wh3_v8_free(*msg)
+    if checked < 80 { fail("pq: too few vectors") }
+    return checked
+}
+
+// One PQ plan per K encodes any length and block size bit-identically.
+func pq_plan_reused() uint64 {
+    var ks = [3]uint64{5, 40, 900}
+    var ss = [3]uint64{64, 640, 1216}
+    var cuts = [3]uint64{3, 100, 1}
+    var checked uint64 = 0
+    for var a uint64 = 0; a < 3 {
+        var k = ks[a]
+        var pd Wh3Descriptor
+        var plan Wh3EncoderPlan
+        wh3_descriptor_new_pq(*pd, k * 64, 64)
+        if wh3_encoder_plan_new(*plan, *pd) != WH3_OK { fail("pq plan"); return checked }
+        for var b uint64 = 0; b < 3 {
+            var s = ss[b]
+            var desc Wh3Descriptor
+            wh3_descriptor_new_pq(*desc, k * s - cuts[b], s.(uint32))
+            var len = desc.message_bytes
+            var m = upstream_msg(k, s, 1, len)
+            var x Wh3Encoder; var y Wh3Encoder
+            if wh3_encoder_new(*x, *desc, m.p, len) != WH3_OK || wh3_encoder_with_pq_plan(*y, *plan, *desc, m.p, len) != WH3_OK { fail("pq plan encoders"); return checked }
+            var xb = wh3_alloc(s).([*]uint8); var yb = wh3_alloc(s).([*]uint8)
+            var ids = [5]uint64{0, k - 1, k, k + 9, 77777}
+            for var i uint64 = 0; i < 5 {
+                var nx uint64 = 0; var ny uint64 = 0
+                wh3_encoder_emit_packet_into(*x, ids[i].(uint32), xb, s, *nx)
+                wh3_encoder_emit_packet_into(*y, ids[i].(uint32), yb, s, *ny)
+                if nx != ny || !wh3_bytes_eq(xb, yb, nx) { fail(fmt.Sprint("pq plan K={} S={} id={}", k, s, ids[i])) }
+                checked += 1
+                i += 1
+            }
+            wh3_free(xb, s); wh3_free(yb, s)
+            wh3_encoder_free(*x); wh3_encoder_free(*y); wh3_v8_free(*m)
+            b += 1
+        }
+        wh3_encoder_plan_free(*plan)
+        a += 1
+    }
+    return checked
+}
+
+func main(args []string) void {
+    fmt.Println("pq vectors: {}", pq_vectors())
+    fmt.Println("pq plan reuse: {} packets", pq_plan_reused())
+    fmt.Println("adversarial: {} scenarios", adversarial())
+    if failures != 0 { fmt.Println("wh3_adv: {} FAILURES", failures); os.Exit(1) }
+    fmt.Println("wh3_adv: ok")
+}

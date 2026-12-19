@@ -126,7 +126,14 @@ func stp_send_rescue_peek(q *Stp_Send_Queue, payload uint64, space uint64, f *St
         header = (37).(uint64)
         (f).kind = (6).(uint64)
     }
-    if (space < (header + (u).width)) {
+    (f).pq = (q).pq
+    var train bool = false
+    if (q).pq != 0 {
+        header = 20
+        if (f).kind == 6 { header = 29 }
+        train = space == payload && stp_send_pq_piece_train((u).width, payload, header)
+    }
+    if (space < (header + (u).width)) && !train {
         return (0).(uint64)
     }
     (f).id = (u).id
@@ -331,6 +338,14 @@ func stp_send_tag_received(q *Stp_Send_Queue, tags *Stp_Send_Tag, slots uint64, 
             }
             (t).outcomes |= (8).(uint64)
             (u).delivered += (t).count
+            if ((t).first < (u).k) {
+                var fresh uint64 = ((u).k - (t).first)
+                if (fresh > (t).count) {
+                    fresh = (t).count
+                }
+                (u).sources += fresh
+            }
+            stp_send_window_seen((q).ids, u)
             stp_send_delay_done(q, i)
             return true
         }

@@ -3,6 +3,7 @@ using #import _ "../wire"
 using #import _ "arena"
 using #import _ "../memory"
 using #import _ "../wirehair/codec"
+using #import _ "../fec_pq/fec_pq"
 const STP_RX_PENDING = 64
 const STP_RX_COMPLETE = 1
 const STP_RX_WITHHOLD = 2
@@ -53,6 +54,9 @@ type Stp_Rx_Extent struct {
 }
 
 type Stp_Rx_Slot struct {
+    // PQ (fec_state 5): the unit's fec_pq decoder while pq_live.
+    pq_live uint64
+    pq_dec FecPqDecoder
     id uint64
     role uint64
     done uint64
@@ -105,6 +109,8 @@ type Stp_Receive_Budget struct {
 
 type Stp_Receiver struct {
     arena Stp_Rx_Arena
+    // 1 on a PQ (pqIK3) connection: kinds 4/6 use the PQ FEC profile.
+    pq uint64
     slots *Stp_Rx_Slot
     count uint64
     floor uint64
@@ -343,6 +349,10 @@ func stp_rx_shrink(r *Stp_Receiver, s *Stp_Rx_Slot, bytes uint64) void {
 }
 
 func stp_rx_clear_payload(r *Stp_Receiver, s *Stp_Rx_Slot) void {
+    if (s).pq_live != 0 {
+        fec_pq_decoder_free(*(s).pq_dec)
+        (s).pq_live = 0
+    }
     if ((r).copy_pending == s) {
         (r).copy_pending = null
     }
@@ -1652,7 +1662,58 @@ func stp_rx_source_has(s *Stp_Rx_Slot, id uint64) bool {
     return (3).(uint64)
 }
 
+// A PQ FEC symbol (Rust MessageDecoder, pq): the unit's fec_pq decoder takes every
+// symbol; on decode the unit is copied into the slot buffer. Results as stp_rx_fec_add.
+#local func pq_fec_add(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) uint64 {
+    if (s).done != 0 { return 0 }
+    if (s).fec_state == 0 {
+        var charge uint64 = fec_pq_decoder_charge((s).unit_len, (s).width)
+        if charge == 0 { ((r).telemetry).fec_ingress_dropped_blocks += 1; return 2 }
+        if stp_rx_charge(r, s, charge + (s).unit_len) == false {
+            stp_rx_fec_refused(r, s, false)
+            return 2
+        }
+        if !fec_pq_decoder_new(*(s).pq_dec, (s).unit_len, (s).width) {
+            stp_rx_shrink(r, s, 0)
+            ((r).telemetry).fec_ingress_dropped_blocks += 1
+            return 2
+        }
+        (s).pq_live = 1
+        (s).remaining = fec_pq_decoder_k(*(s).pq_dec)
+        (s).fec_state = 5
+    }
+    if (s).pq_live == 0 { return 0 }
+    var result uint64 = fec_pq_decoder_add(*(s).pq_dec, (f).block_id.(uint32), (f).data, (f).data_len)
+    if result == FEC_PQ_BAD_BLOCK {
+        ((r).telemetry).fec_ingress_dropped_blocks += 1
+        return 2
+    }
+    if result == FEC_PQ_FAILED {
+        if s.segment_total != 0 { return 4 }
+        stp_rx_clear_payload(r, s)
+        ((r).telemetry).fec_ingress_dropped_blocks += 1
+        return 2
+    }
+    stp_rx_accept(r, s)
+    (s).last_ns = stp_rx_clock(r, now)
+    if result != FEC_PQ_DONE { return 0 }
+    (s).buf = stp_rx_alloc(*((r).arena), (s).unit_len)
+    if (s).buf == null || !fec_pq_decoder_recover_into(*(s).pq_dec, (s).buf, (s).unit_len) {
+        stp_rx_clear_payload(r, s)
+        ((r).telemetry).fec_ingress_dropped_blocks += 1
+        return 2
+    }
+    (s).capacity = (s).unit_len
+    fec_pq_decoder_free(*(s).pq_dec)
+    (s).pq_live = 0
+    (s).remaining = 0
+    return 1
+}
+
 func stp_rx_fec_add(r *Stp_Receiver, s *Stp_Rx_Slot, f *Stp_Frame, now uint64) uint64 {
+    if (r).pq != 0 {
+        return pq_fec_add(r, s, f, now)
+    }
     if (((r).incremental != 0) && (((r).arena).memory != null)) {
         return fec_async(r, s, f, now)
     }
@@ -2042,7 +2103,9 @@ func stp_receive_frame(r *Stp_Receiver, f *Stp_Frame, now_ns uint64, rtt_us uint
         (out).flags = (STP_RX_CLOSE | STP_RX_STOP)
         return (out).flags
     }
-    if ((stp_symbol_valid(f) == false) || ((kind == 6) && ((f).root_id == (f).id))) {
+    var symbol_ok bool = stp_symbol_valid(f)
+    if r.pq != 0 { symbol_ok = stp_symbol_valid_pq(f) }
+    if ((symbol_ok == false) || ((kind == 6) && ((f).root_id == (f).id))) {
         (out).flags = STP_RX_IGNORED
         return (out).flags
     }

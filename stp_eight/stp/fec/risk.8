@@ -1,0 +1,297 @@
+// Design loss and risk (PROTOCOL.md "Design loss and risk"): the pieces of the reference's
+// target_validation AppEvidence, RiskRatchet and root_send_rate (stp_rust/src/fec.rs) and
+// stp.rs RiskSendRate. The design-loss model itself (pq_p, admission) is in target.8, which
+// owns the risk state. Ported from the C library (lingua_brevis core/stp fec_plan.c, the
+// Rust ik-risk port) and checked against stp_rust 11.0.0.
+#local using #import _ "math"
+
+const STP_RISK_N_SUSTAIN uint64 = 20
+const STP_RISK_N_QUIET uint64 = 50
+const STP_RISK_RATCHET_SAMPLES uint64 = 32
+const STP_RISK_APP_ROOT_SLACK uint64 = 48
+const STP_RISK_SEND_HIST uint64 = 260
+const STP_RISK_SLOW_FRACTION float64 = 0.5
+const STP_RISK_PHI float64 = 0.15
+const STP_RISK_P_FLOOR float64 = 0.01
+const STP_RISK_DUP_P float64 = 0.10
+// ship::ACK max_delay_us
+const STP_RISK_ACK_MAX_DELAY_NS uint64 = 10000000
+
+// AppEvidence: the best delivery rate over W-long windows, per N_SUSTAIN*SRTT period
+// (at least 1 s), the higher of the current and the previous period.
+type Stp_Risk_Evidence struct {
+    cur uint64; prev uint64; period_start_ns uint64
+    acc_hi uint64; acc_lo uint64; acc_span_ns uint64
+}
+// RiskRatchet: raises the anchor to the lowest of the clean delivery samples of the last
+// N_SUSTAIN*SRTT once a clean run spans it and N_QUIET*SRTT passed since congestion.
+type Stp_Risk_Ratchet struct {
+    level uint64; quiet_since_ns uint64; has_run uint64; run_start_ns uint64; len uint64
+    sample_end [32]uint64; sample_rate [32]uint64
+}
+// RiskSendRate: the sender's own data-packet rate, per feedback interval F, and a short
+// history of buckets for the recent-rate and tail estimates.
+type Stp_Risk_Send struct {
+    srtt_ns uint64; start_ns uint64; packets uint64; limited uint64
+    has_last uint64; last_rate uint64; last_end uint64; has_prev uint64; prev uint64
+    hist_head uint64; hist_len uint64
+    hist_start [260]uint64; hist_n [260]uint64
+}
+
+#local func max1(v uint64) uint64 { if v == 0 { return 1 }; return v }
+#local func f2u(x float64) uint64 { return stp_math_u64(x) }
+
+// (x * old / new) as u64, saturating.
+func stp_risk_mul_div(x uint64, old uint64, new_ uint64) uint64 { return stp_math_mul_div(x, old, new_, 0) }
+
+// pq_app_window_ns: two smoothed RTTs, at least 50 ms.
+func stp_risk_app_window_ns(srtt_ns uint64) uint64 { return stp_math_max(stp_math_mul(srtt_ns, 2), 50000000) }
+// risk_feedback_ns: the feedback interval F = SRTT + ACK max delay.
+func stp_risk_feedback_ns(srtt_ns uint64) uint64 { return stp_math_add(srtt_ns, STP_RISK_ACK_MAX_DELAY_NS) }
+
+func stp_risk_evidence_level(e *Stp_Risk_Evidence) uint64 { return stp_math_max(e.cur, e.prev) }
+
+// 64x64 -> 128 accumulate and a saturating 128/64 quotient (the reference's u128).
+#local func acc_add(e *Stp_Risk_Evidence, a uint64, b uint64) void {
+    var a0 uint64 = a & 0xffffffff
+    var a1 uint64 = a >> 32
+    var b0 uint64 = b & 0xffffffff
+    var b1 uint64 = b >> 32
+    var p0 uint64 = a0 * b0
+    var p1 uint64 = a0 * b1
+    var p2 uint64 = a1 * b0
+    var mid uint64 = (p0 >> 32) + (p1 & 0xffffffff) + (p2 & 0xffffffff)
+    var hi uint64 = a1 * b1 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    var lo uint64 = (mid << 32) | (p0 & 0xffffffff)
+    var nlo uint64 = e.acc_lo + lo
+    var carry uint64 = 0
+    if nlo < e.acc_lo { carry = 1 }
+    e.acc_lo = nlo
+    e.acc_hi = e.acc_hi + hi + carry
+}
+#local func acc_quotient(e *Stp_Risk_Evidence, d uint64) uint64 {
+    if e.acc_hi >= d { return 0xffffffffffffffff }
+    var rem uint64 = e.acc_hi
+    var q uint64 = 0
+    for var i uint64 = 64; i != 0 {
+        i -= 1
+        var top uint64 = rem >> 63
+        rem = (rem << 1) | ((e.acc_lo >> i) & 1)
+        q = q << 1
+        if top != 0 || rem >= d { rem = rem - d; q = q | 1 }
+    }
+    return q
+}
+
+func stp_risk_evidence_sample(e *Stp_Risk_Evidence, now uint64, span_ns uint64, rate uint64, srtt_ns uint64) void {
+    var hold uint64 = stp_math_max(stp_math_mul(srtt_ns, STP_RISK_N_SUSTAIN), 1000000000)
+    if e.period_start_ns == 0 { e.period_start_ns = max1(now) }
+    for stp_math_sub(now, e.period_start_ns) >= hold {
+        e.prev = e.cur
+        e.cur = 0
+        e.period_start_ns = stp_math_add(e.period_start_ns, hold)
+        if stp_math_sub(now, e.period_start_ns) >= hold {
+            e.prev = 0
+            e.period_start_ns = max1(now)
+        }
+    }
+    if span_ns == 0 { return }
+    acc_add(e, rate, span_ns)
+    e.acc_span_ns = stp_math_add(e.acc_span_ns, span_ns)
+    if e.acc_span_ns >= stp_risk_app_window_ns(srtt_ns) {
+        var r uint64 = acc_quotient(e, e.acc_span_ns)
+        if r > e.cur { e.cur = r }
+        e.acc_hi = 0; e.acc_lo = 0; e.acc_span_ns = 0
+    }
+}
+
+func stp_risk_evidence_clear(e *Stp_Risk_Evidence, now uint64) void {
+    e.cur = 0; e.prev = 0; e.acc_hi = 0; e.acc_lo = 0; e.acc_span_ns = 0
+    e.period_start_ns = max1(now)
+}
+
+func stp_risk_evidence_rescale(e *Stp_Risk_Evidence, old uint64, new_ uint64) void {
+    if new_ != 0 {
+        e.cur = stp_risk_mul_div(e.cur, old, new_)
+        e.prev = stp_risk_mul_div(e.prev, old, new_)
+    }
+    e.acc_hi = 0; e.acc_lo = 0; e.acc_span_ns = 0
+}
+
+func stp_risk_ratchet_start(r *Stp_Risk_Ratchet, now uint64) void {
+    if r.quiet_since_ns == 0 { r.quiet_since_ns = max1(now) }
+}
+#local func ratchet_restart(r *Stp_Risk_Ratchet) void { r.has_run = 0; r.len = 0 }
+
+func stp_risk_ratchet_congestion(r *Stp_Risk_Ratchet, now uint64, anchor uint64) void {
+    r.level = anchor
+    r.quiet_since_ns = max1(now)
+    ratchet_restart(r)
+}
+
+func stp_risk_ratchet_rescale(r *Stp_Risk_Ratchet, old uint64, new_ uint64) void {
+    if new_ != 0 { r.level = stp_risk_mul_div(r.level, old, new_) }
+    ratchet_restart(r)
+}
+
+#local func ratchet_drop_front(r *Stp_Risk_Ratchet, n uint64) void {
+    if n == 0 { return }
+    for var i uint64 = 0; i + n < r.len {
+        r.sample_end[i] = r.sample_end[i + n]
+        r.sample_rate[i] = r.sample_rate[i + n]
+        i += 1
+    }
+    r.len -= n
+}
+
+// One delivery sample; true when the level rose.
+func stp_risk_ratchet_sample(r *Stp_Risk_Ratchet, now uint64, span_ns uint64, rate uint64, limited bool, srtt_ns uint64) bool {
+    if limited || span_ns == 0 || rate == 0 {
+        ratchet_restart(r)
+        return false
+    }
+    stp_risk_ratchet_start(r, now)
+    if r.has_run == 0 {
+        r.has_run = 1
+        r.run_start_ns = stp_math_sub(now, span_ns)
+    }
+    if r.len == STP_RISK_RATCHET_SAMPLES {
+        // the two oldest merge: later end, lower rate
+        if r.sample_rate[0] < r.sample_rate[1] { r.sample_rate[1] = r.sample_rate[0] }
+        ratchet_drop_front(r, 1)
+    }
+    r.sample_end[r.len] = now
+    r.sample_rate[r.len] = rate
+    r.len += 1
+    if srtt_ns == 0 { return false }
+    var cut uint64 = stp_math_sub(now, stp_math_mul(STP_RISK_N_SUSTAIN, srtt_ns))
+    var old uint64 = 0
+    for old < r.len && r.sample_end[old] <= cut { old += 1 }
+    if old > r.len - 1 { old = r.len - 1 }
+    ratchet_drop_front(r, old)
+    if (r.has_run != 0 && r.run_start_ns > cut) || stp_math_sub(now, r.quiet_since_ns) < stp_math_mul(STP_RISK_N_QUIET, srtt_ns) {
+        return false
+    }
+    var l uint64 = r.sample_rate[0]
+    for var i uint64 = 1; i < r.len {
+        if r.sample_rate[i] < l { l = r.sample_rate[i] }
+        i += 1
+    }
+    if l > r.level {
+        r.level = l
+        return true
+    }
+    return false
+}
+
+// root_send_rate: the rate a root of `packets` data packets is actually sent at by a
+// non-backlogged sender: its own packets spread over H = max(packets / allowed, W) on top of
+// the recent send rate (tail[k]: packets sent in the last k/16 W), capped to allowed.
+func stp_risk_root_send_rate(tail [*]float64, allowed uint64, packets uint64, srtt_ns uint64) uint64 {
+    var unit_ns float64 = 1000000000000000.0
+    if allowed == 0 { return 0 }
+    var w float64 = stp_risk_app_window_ns(srtt_ns).(float64)
+    var pace_ns float64 = packets.(float64) * unit_ns / allowed.(float64)
+    var h_ns float64 = stp_math_fmax(stp_math_fmax(pace_ns, w), 1.0)
+    var x float64 = stp_math_clamp((h_ns - pace_ns) / w * 16.0, 0.0, 16.0)
+    var i uint64 = x.(uint64)
+    var f float64 = x - i.(float64)
+    var prior float64
+    if i >= 16 { prior = tail[16] } else { prior = tail[i] + f * (tail[i + 1] - tail[i]) }
+    var r uint64 = f2u((prior + packets.(float64)) * unit_ns / h_ns)
+    return stp_math_min(r, allowed)
+}
+
+// RiskSendRate::sent: one data packet sent; `limited`: application-limited or in outage.
+func stp_risk_send_sent(m *Stp_Risk_Send, now uint64, srtt_ns uint64, limited bool) void {
+    m.srtt_ns = srtt_ns
+    if m.start_ns == 0 {
+        m.start_ns = max1(now)
+        m.limited = limited.(uint64)
+    }
+    var span uint64 = stp_math_sub(now, m.start_ns)
+    if srtt_ns != 0 && span >= stp_risk_feedback_ns(srtt_ns) {
+        var rate uint64 = stp_math_mul_div(m.packets, 1000000000000000, span, 0)
+        var backlogged bool = m.limited == 0 && !limited
+        m.has_prev = (backlogged && m.has_last != 0).(uint64)
+        if m.has_prev != 0 { m.prev = m.last_rate } else { m.prev = 0 }
+        m.has_last = backlogged.(uint64)
+        if backlogged { m.last_rate = rate; m.last_end = now } else { m.last_rate = 0; m.last_end = 0 }
+        m.start_ns = max1(now)
+        m.packets = 0
+        m.limited = 0
+    }
+    m.packets += 1
+    if limited { m.limited = 1 }
+    var w uint64 = stp_risk_app_window_ns(srtt_ns)
+    if m.hist_len != 0 {
+        var back uint64 = (m.hist_head + m.hist_len - 1) % STP_RISK_SEND_HIST
+        if stp_math_sub(now, m.hist_start[back]) < w / 64 {
+            if m.hist_n[back] != 0xffffffff { m.hist_n[back] += 1 }
+            return
+        }
+    }
+    var at uint64 = (m.hist_head + m.hist_len) % STP_RISK_SEND_HIST
+    m.hist_start[at] = now
+    m.hist_n[at] = 1
+    m.hist_len += 1
+    for m.hist_len > 2 && stp_math_sub(now, m.hist_start[(m.hist_head + 1) % STP_RISK_SEND_HIST]) >= w {
+        m.hist_head = (m.hist_head + 1) % STP_RISK_SEND_HIST
+        m.hist_len -= 1
+    }
+    if m.hist_len > 256 {
+        m.hist_head = (m.hist_head + 1) % STP_RISK_SEND_HIST
+        m.hist_len -= 1
+    }
+}
+
+// RiskSendRate::sent_within: packets sent in (now - span, now], the straddling bucket prorated.
+#local func send_within(m *Stp_Risk_Send, now uint64, span_ns uint64) float64 {
+    var t0 uint64 = stp_math_sub(now, span_ns)
+    var total float64 = 0.0
+    var next_start uint64 = now
+    var i uint64 = m.hist_len
+    for i > 0 {
+        i -= 1
+        var at uint64 = (m.hist_head + i) % STP_RISK_SEND_HIST
+        var start uint64 = m.hist_start[at]
+        var n float64 = m.hist_n[at].(float64)
+        if start >= t0 {
+            total += n
+        } else {
+            var width uint64 = max1(stp_math_sub(next_start, start))
+            var inside uint64 = stp_math_min(stp_math_sub(next_start, t0), width)
+            total += n * (inside.(float64) / width.(float64))
+            break
+        }
+        next_start = start
+    }
+    return total
+}
+
+func stp_risk_send_tail(m *Stp_Risk_Send, now uint64, out [*]float64) void {
+    var w uint64 = stp_risk_app_window_ns(m.srtt_ns)
+    for var k uint64 = 0; k <= 16 {
+        out[k] = send_within(m, now, w * k / 16)
+        k += 1
+    }
+}
+
+// RiskSendRate::rate: the backlogged send rate (the lower of the last two backlogged
+// windows) while the last window closed within 2F and the sender has not been limited since.
+// Returns 0 when there is none (has = false).
+func stp_risk_send_rate(m *Stp_Risk_Send, now uint64, has *bool) uint64 {
+    has.* = false
+    if m.has_last == 0 { return 0 }
+    var rate uint64 = m.last_rate
+    if m.has_prev != 0 && m.prev < rate { rate = m.prev }
+    if m.limited != 0 || stp_math_sub(now, m.last_end) > stp_math_mul(2, stp_risk_feedback_ns(max1(m.srtt_ns))) { return 0 }
+    has.* = true
+    return rate
+}
+
+// RiskSendRate::recent: packets sent in the last W over W (units per second * 1e6).
+func stp_risk_send_recent(m *Stp_Risk_Send, now uint64) uint64 {
+    var w uint64 = stp_risk_app_window_ns(m.srtt_ns)
+    return f2u(send_within(m, now, w) * 1000000000000000.0 / w.(float64))
+}

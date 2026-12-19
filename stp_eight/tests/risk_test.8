@@ -1,0 +1,83 @@
+// risk_test: the design-loss model (PROTOCOL.md "Design loss and risk"; Rust fec.rs
+// target_validation pq_p, AppEvidence, RiskRatchet, root_send_rate, stp.rs RiskSendRate):
+// fec/risk.8 and the design branch of fec/target.8. Expected values from the formulas.
+#import fmt "format"
+#import risk "../stp/fec/risk"
+#import target "../stp/fec/target"
+
+func near(a float64, b float64) bool { return a - b < 0.000001 && b - a < 0.000001 }
+
+func main() void {
+    // AppEvidence: a W-long window's mean rate (W = max(2 SRTT, 50 ms)).
+    var e risk.Stp_Risk_Evidence
+    risk.stp_risk_evidence_sample(*e, 1000, 30000000, 5000000000, 10000000)
+    assert(e.cur == 0)
+    risk.stp_risk_evidence_sample(*e, 2000, 30000000, 7000000000, 10000000)
+    assert(e.cur == 6000000000)
+    // a new period (max(20 SRTT, 1 s)) keeps the previous level
+    risk.stp_risk_evidence_sample(*e, 1000002000, 0, 0, 10000000)
+    assert(e.cur == 0 && e.prev == 6000000000 && risk.stp_risk_evidence_level(*e) == 6000000000)
+
+    // root_send_rate: idle tail, 10 packets at allowed 1000 pps, SRTT 10 ms: H = W = 50 ms.
+    var tail [17]float64
+    for var i uint64 = 0; i < 17 { tail[i] = 0.0; i += 1 }
+    assert(risk.stp_risk_root_send_rate(tail.data, 1000000000, 10, 10000000) == 200000000)
+    // capped to allowed
+    assert(risk.stp_risk_root_send_rate(tail.data, 100000000, 10, 10000000) == 100000000)
+
+    // RiskSendRate: 1 packet per ms, SRTT 10 ms (F = 20 ms): backlogged 1000 pps.
+    var m [1]risk.Stp_Risk_Send
+    var has bool = false
+    for var t uint64 = 1; t <= 100 { risk.stp_risk_send_sent(*(m[0]), t * 1000000, 10000000, false); t += 1 }
+    var r uint64 = risk.stp_risk_send_rate(*(m[0]), 100000000, *has)
+    assert(has && r == 1000000000)
+    // recent: 50 packets in the last W = 50 ms
+    var recent uint64 = risk.stp_risk_send_recent(*(m[0]), 100000000)
+    assert(recent >= 980000000 && recent <= 1020000000)
+    // application-limited: no backlogged rate
+    risk.stp_risk_send_sent(*(m[0]), 101000000, 10000000, true)
+    r = risk.stp_risk_send_rate(*(m[0]), 101000000, *has)
+    assert(!has)
+
+    // RiskRatchet: clean samples over N_SUSTAIN SRTT after N_QUIET SRTT of quiet raise the level
+    // to their minimum.
+    var ra [1]risk.Stp_Risk_Ratchet
+    risk.stp_risk_ratchet_congestion(*(ra[0]), 1000000, 5000)
+    var rose bool = false
+    for var t uint64 = 1; t <= 60 {
+        var rate uint64 = 9000
+        if t == 50 { rate = 8000 }
+        if risk.stp_risk_ratchet_sample(*(ra[0]), 1000000 + t * 10000000, 10000000, rate, false, 10000000) { rose = true }
+        t += 1
+    }
+    assert(rose && ra[0].level == 8000)
+    // a congestion event resets to the anchor
+    risk.stp_risk_ratchet_congestion(*(ra[0]), 700000000, 4000)
+    assert(ra[0].level == 4000)
+
+    // Design p: floor 1%, rate over anchor, cap 15%; duplication at 10%.
+    var c target.Stp_Target_Config = target.stp_target_shipped_config()
+    var s [1]target.Stp_Target_Risk_State
+    target.stp_target_risk_init(*(s[0]))
+    var z [17]float64
+    target.stp_target_risk_rate(*(s[0]), *c, 1000, 500000000, 1000000000, 0, 10000000, false, 0, 0, z.data)
+    assert(s[0].design == 1)
+    assert(near(target.stp_target_design_p(*(s[0])), 0.01))
+    s[0].rate = 1100000000
+    assert(near(target.stp_target_design_p(*(s[0])), 1.0 - 1.0 / 1.1))
+    s[0].rate = 2000000000
+    assert(near(target.stp_target_design_p(*(s[0])), 0.15))
+    var a target.Stp_Target_Risk_Admission
+    target.stp_target_risk_admission(*(s[0]), *c, 2000, 10, *a)
+    assert(near(a.p_eff, 0.15) && near(a.p_base, 0.01) && near(a.risk, 1.0))
+    // 1.12x the anchor: p 10.7% >= 10%: stepped risk, duplicate whole-frame datagrams
+    s[0].rate = 1120000000
+    target.stp_target_risk_admission(*(s[0]), *c, 3000, 10, *a)
+    assert(a.p_eff > 0.10 && a.p_eff < 0.11)
+    assert(s[0].has_latch == 1)
+    // Not backlogged: the root plans at its own send rate (here below the anchor: floor).
+    target.stp_target_risk_rate(*(s[0]), *c, 4000, 0, 1000000000, 0, 10000000, true, 0, 2000000000, z.data)
+    target.stp_target_risk_admission(*(s[0]), *c, 4000, 10, *a)
+    assert(near(a.p_eff, 0.01))
+    fmt.Println("ok risk_test")
+}

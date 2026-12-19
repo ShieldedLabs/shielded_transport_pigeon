@@ -31,6 +31,9 @@ func stp_send_has_unsent(q *Stp_Send_Queue) bool {
         if ((((u).state == 2) || ((u).state == 4)) && ((u).sent < (u).n)) {
             return true
         }
+        if ((((u).policy == 5) && ((u).plain_queued != 0)) && ((u).plain_frags_sent >= (u).plain_frags)) {
+            return true
+        }
         i = (u).pool_next
     }
     return false

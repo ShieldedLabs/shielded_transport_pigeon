@@ -1,0 +1,116 @@
+// Design-loss risk (Rust 3492cf2, fec.rs target_validation): the anchor
+// ratchet, application-limited evidence, the root send rate and the design
+// loss p. Ports Rust risk_ratchet_tests and smallrisk_* unit tests. Socketless.
+// Build (from stp_brevis/): ./build.sh transport_stp/bench/risk_design_test.lbc /tmp/risk_design_test
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = risk_design_test_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../fec/target.lbc"
+prōcēdūra check(n1 yes; []n8 why;) { sī yes==0 { print("FAIL risk_design_test {}\n",why,); cli_exit(1,); } }
+variābilis Stp_Risk_Ratchet ratchet;
+variābilis Stp_Risk_App_Evidence evidence;
+variābilis Stp_Target_Risk_State risk;
+variābilis Stp_Target_Config cfg;
+variābilis [17]f64 tail;
+prōcēdūra RTT(-> n64;) { #refer 1000000; }
+prōcēdūra T0(-> n64;) { #refer 1000000000; }
+prōcēdūra PPS(-> n64;) { #refer 1000000; }
+prōcēdūra SRTT(-> n64;) { #refer 50000000; }
+prōcēdūra started() { ratchet.level% = 0; ratchet.quiet_since_ns% = 0; ratchet.has_run% = 0; ratchet.run_start_ns% = 0; ratchet.len% = 0; stp_risk_ratchet_start(ratchet, T0(),); }
+// One per-RTT sample ending at T0 + k RTTs; the level after it.
+prōcēdūra at(n64 k; n64 rate; n64 limited; -> n64;) { stp_risk_ratchet_sample(ratchet, T0() + k * RTT(), RTT(), rate, limited, RTT(),); #refer ratchet.level%; }
+// The send history of a sender steady at pps for at least W.
+prōcēdūra steady(n64 pps; n64 srtt;) {
+ f64 w = (f64)stp_pq_app_window_ns(srtt,) / 1000000000.0;
+ dum n64 k = 0; k < 17 { tail[k]% = (f64)pps * w * (f64)k / 16.0; k += 1; }
+}
+prōcēdūra near(n64 got; f64 want_pps; -> n1;) { f64 d = (f64)got / (f64)PPS() - want_pps; #refer d < 1.0 && d > -1.0; }
+prōcēdūra fabs(f64 x; -> f64;) { sī x < 0.0 { #refer -x; } #refer x; }
+prōcēdūra ratchet_tests() {
+ n64 Q = STP_RISK_N_QUIET; n64 S = STP_RISK_N_SUSTAIN;
+ check(Q == 50 && S == 20, "N_QUIET, N_SUSTAIN",);
+ // rises only after sustain and quiet
+ started();
+ dum n64 k = 1; k < Q { n64 r = 120; sī k ? 2 == 0 { r = 100; } check(at(k, r, 0,) == 0, "no rise before quiet",); k += 1; }
+ check(at(Q, 120, 0,) == 100, "L is the window minimum, not the mean",);
+ dum n64 k = Q + 1; k < Q + S { n64 l = at(k, 200, 0,); check(l >= 100 && l <= 120, "a higher level needs 20 RTTs",); k += 1; }
+ check(at(Q + S, 200, 0,) == 200, "rise after 20 RTTs",);
+ check(at(Q + S + 1, 50, 0,) == 200, "upward only",);
+ // a dip restarts the window
+ started();
+ dum n64 k = 1; k <= Q { at(k, 100, 0,); k += 1; }
+ check(ratchet.level% == 100, "dip: level 100",);
+ n64 dip = Q + 11;
+ dum n64 k = Q + 1; k < dip + S { n64 r = 200; sī k == dip { r = 150; } check(at(k, r, 0,) <= 150, "dip: at most the dip",); k += 1; }
+ check(at(dip + S, 200, 0,) == 200, "dip ages out",);
+ // an application-limited sample restarts the window
+ started();
+ dum n64 k = 1; k <= Q { at(k, 100, 0,); k += 1; }
+ n64 limited = Q + 11;
+ dum n64 k = Q + 1; k < limited + S { check(at(k, 200, k == limited,) == 100, "app-limited restarts",); k += 1; }
+ check(at(limited + S, 200, 0,) == 200, "app-limited ages out",);
+ // a congestion event resets
+ started();
+ dum n64 k = 1; k <= Q { at(k, 300, 0,); k += 1; }
+ check(ratchet.level% == 300, "event: level 300",);
+ n64 event = Q + 5;
+ stp_risk_ratchet_congestion(ratchet, T0() + event * RTT(), 50,);
+ check(ratchet.level% == 50, "the ratchet falls to the new cc anchor",);
+ dum n64 k = event + 1; k < event + Q { check(at(k, 300, 0,) == 50, "quiet after the event",); k += 1; }
+ check(at(event + Q, 300, 0,) == 300, "rise after quiet",);
+ // fine samples merge conservatively
+ started();
+ n64 step = RTT() / 10; n64 level = 0;
+ dum n64 i = 1; i <= Q * 10 { n64 r = 100; sī i == Q * 10 - 100 { r = 70; } stp_risk_ratchet_sample(ratchet, T0() + i * step, step, r, 0, RTT(),); level = ratchet.level%; i += 1; }
+ check(level == 70, "fine samples keep the minimum",);
+}
+prōcēdūra root_send_rate_tests() {
+ n64 P = PPS();
+ steady(1500, SRTT(),);
+ check(near(stp_target_root_send_rate(tail, 40000 * P, 3, SRTT(),), (1500.0 * 0.099925 + 3.0) / 0.1,), "steady 1500 pps, 3-packet root",);
+ steady(0, 400000,);
+ check(near(stp_target_root_send_rate(tail, 137000 * P, 47, 400000,), 940.0,), "W at least 50 ms",);
+ dum n64 k = 0; k < 17 { tail[k]% = 0.0; sī (f64)k * 50.0 / 16.0 >= 43.0 { tail[k]% = 47.0; } k += 1; }
+ check(near(stp_target_root_send_rate(tail, 2400 * P, 47, 20000000,), 940.0,), "periodic roots",);
+ steady(0, SRTT(),);
+ check(stp_target_root_send_rate(tail, 40000 * P, 72000, SRTT(),) == 40000 * P, "large root at the allowed rate",);
+ steady(5000, SRTT(),);
+ check(stp_target_root_send_rate(tail, 8600 * P, 720, 1000000,) == 8600 * P, "root longer than W",);
+ steady(0, SRTT(),);
+ check(stp_target_root_send_rate(tail, 0, 3, SRTT(),) == 0, "no allowed rate",);
+}
+prōcēdūra evidence_tests() {
+ n64 s = SRTT();
+ stp_risk_evidence_sample(evidence, 1000000000, 50000000, 100, s,);
+ check(stp_risk_evidence_level(evidence,) == 0, "evidence: short sample",);
+ stp_risk_evidence_sample(evidence, 1050000000, 50000000, 300, s,);
+ check(stp_risk_evidence_level(evidence,) == 200, "evidence: merged window",);
+ stp_risk_evidence_sample(evidence, 1200000000, 100000000, 50, s,);
+ check(stp_risk_evidence_level(evidence,) == 200, "evidence: lower window",);
+ stp_risk_evidence_sample(evidence, 2100000000, 0, 0, s,);
+ check(stp_risk_evidence_level(evidence,) == 200, "evidence: one hold",);
+ stp_risk_evidence_sample(evidence, 3100000000, 0, 0, s,);
+ check(stp_risk_evidence_level(evidence,) == 0, "evidence: expires",);
+ stp_risk_evidence_sample(evidence, 3200000000, 100000000, 400, s,);
+ stp_risk_evidence_rescale(evidence, 1, 2,);
+ check(stp_risk_evidence_level(evidence,) == 200, "evidence: rescale",);
+}
+prōcēdūra pq_p_tests() {
+ dum n64 i = 0; i < 8 {
+  n64 rate = 0; f64 w = 0.0;
+  sī i == 0 { rate = 7000; w = 0.01; } aliter sī i == 1 { rate = 10000; w = 0.01; } aliter sī i == 2 { rate = 10200; w = 0.02 / 1.02; }
+  aliter sī i == 3 { rate = 10500; w = 0.05 / 1.05; } aliter sī i == 4 { rate = 11000; w = 0.1 / 1.1; } aliter sī i == 5 { rate = 11500; w = 0.015 / 0.115; }
+  aliter sī i == 6 { rate = 12500; w = 0.15; } nisī { rate = 20000; w = 0.15; }
+ stp_target_risk_init(risk,);
+  stp_target_risk_rate(risk, cfg, T0(), rate, 10000, 0, SRTT(), 0, 0, tail,);
+  sī w < 0.01 { w = 0.01; }
+  f64 p; f64 pr; f64 pq; (p, pr, pq,) = stp_target_pq_p_at(risk, risk.rate%, stp_target_risk_anchor(risk,),);
+  check(fabs(p - w,) < 0.000000001 && pq == 0.0, "pq_p rate",);
+  i += 1;
+ }
+}
+prōcēdūra risk_design_test_main()
+{
+ stp_target_config_init(cfg, 0, 0, 0, 0, 0,);
+ ratchet_tests(); root_send_rate_tests(); evidence_tests(); pq_p_tests();
+ print("ok risk_design_test\n",);
+}

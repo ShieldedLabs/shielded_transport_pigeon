@@ -1,0 +1,215 @@
+// PQ FEC codec: the per-unit Wirehair V3 encoder and decoder of stp_rust/src/fec_pq.rs
+// (Encoder, EncodeJob, Decoder, decoder_charge). Memory is the caller's: workspaces are sized
+// with the *_bytes functions (each includes 64 bytes to align the workspace by hand).
+//
+// Differences from Rust, none visible on the wire:
+// - no process-wide encoder plan cache: every unit of K > 1 runs a V3 encoder job (Rust uses
+//   a cached plan for K <= 256, which only saves time; the blocks are the same);
+// - the decoder never uses a plan (the Brevis Wirehair V3 decoder ignores it).
+#invocā "fec_pq.lbc"
+#invocā "wire.lbc"
+#invocā "fec/math.lbc"
+#invocā "wirehair3/wh3.lbc"
+#vulgā Wh3_Descriptor;
+#vulgā Wh3_Slots;
+#vulgā Wh3_Solve;
+#vulgā Wh3_Sip;
+#vulgā Wh3_PrecodeJob;
+#vulgā SitulaMemoriae;
+#vulgā Wh3_Tape;
+#vulgā Wh3_Tag96;
+#vulgā Wh3_Precode;
+#vulgā Wh3_Keys;
+#vulgā Wh3_Params;
+#vulgā Wh3_Graph;
+#vulgā Wh3_EncoderPlan;
+#vulgā Wh3_Encoder;
+#vulgā Wh3_Decoder;
+#vulgā Wh3_Budget;
+
+prōcēdūra stp_pq_align(@n8 p; -> @n8;) { #refer (@n8)(((n64)p + 63) & (0 - 64)); }
+#vulgā prōcēdūra stp_pq_same(@n8 a; @n8 b; n64 len; -> n1;)
+{ dum n64 i = 0; i < len { sī (a + (@n8)i)% != (b + (@n8)i)% { #refer 0; } i += 1; } #refer 1; }
+
+// Encoder of one unit (unit bytes borrowed; keep them alive and unchanged).
+#vulgā prius STP_PQ_ENC_START = 0;
+#vulgā prius STP_PQ_ENC_RUNNING = 1;
+#vulgā prius STP_PQ_ENC_READY = 2;
+#vulgā prius STP_PQ_ENC_FAILED = 3;
+#vulgā plexus Stp_Pq_Encoder { n64 state; @n8 unit; n64 len; n64 s; n64 k; Wh3_Descriptor desc; Wh3_Encoder enc; }
+// Workspace bytes for the encoder of a len-byte unit at S = s (0 for K = 1, or invalid).
+#vulgā prōcēdūra stp_pq_encoder_bytes(n64 len; n64 s; -> n64;)
+{
+   sī stp_pq_block_count(len, s,) <= 1 { #refer 0; }
+   @Wh3_Descriptor d = campō_adlocā<Wh3_Descriptor,>(1,).i; sī wh3_descriptor_new_pq(d, len, s,) != WH3_OK { #refer 0; }
+   #refer wh3_encoder_workspace_bytes(d, 0,) + 64;
+}
+// 0 for an invalid unit.
+#vulgā prōcēdūra stp_pq_encoder_init(@Stp_Pq_Encoder e; @n8 unit; n64 len; n64 s; -> n1;)
+{
+   n64 k = stp_pq_block_count(len, s,); sī k == 0 { #refer 0; }
+   e.state% = STP_PQ_ENC_START; e.unit% = unit; e.len% = len; e.s% = s; e.k% = k; #refer 1;
+}
+// Rust EncodeJob::run: the first budget step starts the job (K = 1 is ready at once); then
+// the V3 encoder job runs under the budget. ws (stp_pq_encoder_bytes) is used from the
+// first step on and must stay with the encoder. Returns the state.
+#vulgā prōcēdūra stp_pq_encoder_run(@Stp_Pq_Encoder e; @Wh3_Budget budget; @n8 ws; n64 ws_bytes; -> n64;)
+{
+   sī e.state% == STP_PQ_ENC_START {
+      sī wh3_budget_take(budget,) == 0 { #refer e.state%; }
+      sī e.k% == 1 { e.state% = STP_PQ_ENC_READY; #refer e.state%; }
+      sī wh3_descriptor_new_pq(e.desc, e.len%, e.s%,) != WH3_OK || ws_bytes < 64 { e.state% = STP_PQ_ENC_FAILED; #refer e.state%; }
+      @n8 w = stp_pq_align(ws,); n64 room = ws_bytes - (n64)(w - ws);
+      sī wh3_encoder_job_new(e.enc, e.desc, e.unit%, e.len%, w, room,) != WH3_OK { e.state% = STP_PQ_ENC_FAILED; #refer e.state%; }
+      e.state% = STP_PQ_ENC_RUNNING;
+   }
+   sī e.state% == STP_PQ_ENC_RUNNING {
+      n64 poll = wh3_encoder_job_run(e.enc, budget,);
+      sī poll == WH3_JOB_READY { e.state% = STP_PQ_ENC_READY; } aliter sī poll == WH3_JOB_FAILED { e.state% = STP_PQ_ENC_FAILED; }
+   }
+   #refer e.state%;
+}
+// Rust Encoder::block_into: block id into out (at least S bytes); its length, 0 on failure.
+#vulgā prōcēdūra stp_pq_encoder_block(@Stp_Pq_Encoder e; n64 id; @n8 out; n64 cap; -> n64;)
+{
+   sī cap < e.s% || e.state% != STP_PQ_ENC_READY { #refer 0; }
+   sī e.k% > 1 { n64 bytes = 0; n64 err = 0; (bytes, err,) = wh3_encoder_emit_packet_into(e.enc, id, out, cap,); sī err != WH3_OK { #refer 0; } #refer bytes; }
+   stp_copy(out, e.unit%, e.len%,);
+   sī id == 0 { #refer e.len%; }
+   memoriam_statue([]n8.{.i = out + (@n8)e.len%; .m = e.s% - e.len%;}, 0,); #refer e.s%;
+}
+
+// Decoder of one unit (Rust fec_pq::Decoder).
+#vulgā prius STP_PQ_PUSH_NEED_MORE = 0;
+#vulgā prius STP_PQ_PUSH_DONE = 1;
+#vulgā prius STP_PQ_PUSH_BAD_BLOCK = 2;
+#vulgā prius STP_PQ_PUSH_FAILED = 3;
+// A unit of at most this many bytes is solved when its block arrives, unless its symbolic
+// decode (missing * K * S) would be long and K <= STP_PQ_SYM_MAX_K.
+#vulgā prius STP_PQ_INLINE_SOLVE_BYTES = 262144;
+#vulgā prius STP_PQ_REGISTER_STEP_IDS = 16384;
+#vulgā prius STP_PQ_INLINE_SYM_MAX_BYTES = 2097152;
+#vulgā prius STP_PQ_SYM_MAX_K = 64;
+#vulgā plexus Stp_Pq_Decoder {
+   n64 len; n64 s; n64 k; @n8 out; @n8 seen; n64 sys; n64 replay; n64 done; n64 deferred; n64 has_dec;
+   @n8 ws; n64 ws_bytes; Wh3_Descriptor desc; Wh3_Decoder dec;
+}
+// Bytes of the seen bitmap for a unit.
+#vulgā prōcēdūra stp_pq_seen_bytes(n64 len; n64 s; -> n64;) { #refer (stp_math_div_ceil(len, s,) + 63) / 64 * 8; }
+// Workspace bytes of the solver (made at the first repair block); 0 for K = 1 or invalid.
+#vulgā prōcēdūra stp_pq_solver_bytes(n64 len; n64 s; -> n64;)
+{
+   sī stp_pq_block_count(len, s,) <= 1 { #refer 0; }
+   @Wh3_Descriptor d = campō_adlocā<Wh3_Descriptor,>(1,).i; sī wh3_descriptor_new_pq(d, len, s,) != WH3_OK { #refer 0; }
+   #refer wh3_decoder_workspace_bytes(d, STP_PQ_DECODER_EXTRA_ROWS,) + 64;
+}
+// Rust decoder_charge: memory a decoder for this unit may hold, output included; 0 for an invalid unit.
+#vulgā prōcēdūra stp_pq_decoder_charge(n64 len; n64 s; -> n64;)
+{
+   n64 k = stp_pq_block_count(len, s,); sī k == 0 { #refer 0; }
+   sī k == 1 { #refer len + 4096; }
+   @Wh3_Descriptor d = campō_adlocā<Wh3_Descriptor,>(1,).i; sī wh3_descriptor_new_pq(d, len, s,) != WH3_OK { #refer 0; }
+   #refer wh3_decoder_workspace_bytes(d, STP_PQ_DECODER_EXTRA_ROWS,) + len + 4096;
+}
+// out: len bytes (zeroed here when zero; otherwise the caller zeroes every block it does
+// not mark with stp_pq_decoder_mark), seen: stp_pq_seen_bytes. 0 for an invalid unit.
+#vulgā prōcēdūra stp_pq_decoder_init(@Stp_Pq_Decoder d; n64 len; n64 s; @n8 out; @n8 seen; n1 zero; -> n1;)
+{
+   n64 k = stp_pq_block_count(len, s,); sī k == 0 { #refer 0; }
+   sī k > 1 { sī wh3_descriptor_new_pq(d.desc, len, s,) != WH3_OK { #refer 0; } }
+   d.len% = len; d.s% = s; d.k% = k; d.out% = out; d.seen% = seen; d.sys% = 0; d.replay% = 0; d.done% = 0; d.deferred% = 0;
+   d.has_dec% = 0; d.ws% = 0; d.ws_bytes% = 0;
+   memoriam_statue([]n8.{.i = seen; .m = stp_pq_seen_bytes(len, s,);}, 0,);
+   sī k > 1 && zero { memoriam_statue([]n8.{.i = out; .m = len;}, 0,); }
+   #refer 1;
+}
+#vulgā prōcēdūra stp_pq_decoder_has(@Stp_Pq_Decoder d; n64 id; -> n1;)
+{ #refer ((d.seen% + (@n8)(id / 8))% & ((n8)1 << (id & 7))) != 0; }
+// Source block id is already in place in out (a source-only assembly upgraded to a decoder:
+// Rust SourceOnly::decoder replays its blocks before any repair). Only before any repair.
+#vulgā prōcēdūra stp_pq_decoder_mark(@Stp_Pq_Decoder d; n64 id;)
+{
+   sī id >= d.k% || stp_pq_decoder_has(d, id,) { #refer; }
+   @n8 bit = d.seen% + (@n8)(id / 8); bit% |= (n8)1 << (id & 7); d.sys% += 1;
+   sī d.k% == 1 || d.sys% == d.k% { d.done% = 1; }
+}
+// Whether the next block id needs a solver workspace first (stp_pq_decoder_attach).
+#vulgā prōcēdūra stp_pq_decoder_needs_solver(@Stp_Pq_Decoder d; n64 id; -> n1;)
+{ #refer d.k% > 1 && id >= d.k% && d.done% == 0 && d.has_dec% == 0 && d.ws% == 0; }
+// Gives the decoder its solver workspace (stp_pq_solver_bytes); kept until the unit ends.
+#vulgā prōcēdūra stp_pq_decoder_attach(@Stp_Pq_Decoder d; @n8 ws; n64 bytes;) { d.ws% = ws; d.ws_bytes% = bytes; }
+prōcēdūra stp_pq_map(n64 err; -> n64;)
+{
+   sī err == WH3_E_POOL_FULL || err == WH3_E_INVALID_SIZE || err == WH3_E_BAD_SEED || err == WH3_E_UNSUPPORTED_PROFILE || err == WH3_E_NOT_READY { #refer STP_PQ_PUSH_FAILED; }
+   #refer STP_PQ_PUSH_BAD_BLOCK;
+}
+// A full row pool drops the row (Rust feed/register).
+prōcēdūra stp_pq_row_err(n64 err; -> n64;) { sī err == WH3_OK || err == WH3_E_POOL_FULL { #refer WH3_OK; } #refer err; }
+#vulgā prōcēdūra stp_pq_decoder_pending(@Stp_Pq_Decoder d; -> n1;)
+{
+   sī d.has_dec% == 0 || d.done% { #refer 0; }
+   #refer d.replay% < d.k% || wh3_decoder_solve_pending(d.dec,);
+}
+// Rust Decoder::run: registration of held systematic ids and the in-place solve, one bounded step per budget step.
+#vulgā prōcēdūra stp_pq_decoder_run(@Stp_Pq_Decoder d; @Wh3_Budget budget; -> n64;)
+{
+   @Wh3_Budget one = campō_adlocā<Wh3_Budget,>(1,).i;
+   dum stp_pq_decoder_pending(d,) && wh3_budget_take(budget,) {
+      sī d.replay% < d.k% {
+         n64 to = stp_math_min(d.k%, d.replay% + STP_PQ_REGISTER_STEP_IDS,);
+         dum n64 i = d.replay%; i < to {
+            sī stp_pq_decoder_has(d, i,) {
+               n64 st = 0; n64 err = 0; (st, err,) = wh3_decoder_push_in_place(d.dec, i,);
+               err = stp_pq_row_err(err,); sī err != WH3_OK { #refer stp_pq_map(err,); }
+            }
+            i += 1;
+         }
+         d.replay% = to;
+      } nisī {
+         wh3_budget_steps(one, 1,);
+         n64 st = 0; n64 err = 0; (st, err,) = wh3_decoder_run_solve_in_place(d.dec, d.out%, d.len%, one,);
+         sī err != WH3_OK { #refer stp_pq_map(err,); }
+         sī st == WH3_DECODED { d.has_dec% = 0; d.done% = 1; }
+      }
+   }
+   sī d.done% { #refer STP_PQ_PUSH_DONE; } #refer STP_PQ_PUSH_NEED_MORE;
+}
+// Rust Decoder::add.
+#vulgā prōcēdūra stp_pq_decoder_add(@Stp_Pq_Decoder d; n64 id; @n8 data; n64 len; -> n64;)
+{
+   sī len != stp_pq_block_len(d.len%, d.s%, id,) { #refer STP_PQ_PUSH_BAD_BLOCK; }
+   sī d.k% == 1 {
+      sī id != 0 { dum n64 i = d.len%; i < len { sī (data + (@n8)i)% != 0 { #refer STP_PQ_PUSH_BAD_BLOCK; } i += 1; } }
+      sī d.done% { sī stp_pq_same(d.out%, data, d.len%,) { #refer STP_PQ_PUSH_DONE; } #refer STP_PQ_PUSH_BAD_BLOCK; }
+      stp_copy(d.out%, data, d.len%,); d.done% = 1; #refer STP_PQ_PUSH_DONE;
+   }
+   sī id < d.k% {
+      @n8 at = d.out% + (@n8)(id * d.s%);
+      sī d.done% || stp_pq_decoder_has(d, id,) {
+         // A held block must match; it is never rewritten (a pending in-place solve may read it).
+         sī stp_pq_same(at, data, len,) == 0 { #refer STP_PQ_PUSH_BAD_BLOCK; }
+         sī d.done% { #refer STP_PQ_PUSH_DONE; } #refer STP_PQ_PUSH_NEED_MORE;
+      }
+      stp_copy(at, data, len,);
+      @n8 bit = d.seen% + (@n8)(id / 8); bit% |= (n8)1 << (id & 7);
+      d.sys% += 1;
+      sī d.sys% == d.k% { d.has_dec% = 0; d.done% = 1; #refer STP_PQ_PUSH_DONE; }
+      sī id < d.replay% && d.has_dec% {
+         n64 st = 0; n64 err = 0; (st, err,) = wh3_decoder_push_in_place(d.dec, id,);
+         err = stp_pq_row_err(err,); sī err != WH3_OK { #refer stp_pq_map(err,); }
+      }
+   } nisī {
+      sī d.done% { #refer STP_PQ_PUSH_DONE; }
+      sī d.has_dec% == 0 {
+         sī d.ws% == 0 { #refer STP_PQ_PUSH_FAILED; }
+         @n8 w = stp_pq_align(d.ws%,); n64 room = d.ws_bytes% - (n64)(w - d.ws%);
+         sī d.ws_bytes% < 64 || wh3_decoder_new_deferred(d.dec, d.desc, STP_PQ_DECODER_EXTRA_ROWS, w, room,) != WH3_OK { #refer STP_PQ_PUSH_FAILED; }
+         d.has_dec% = 1; d.replay% = 0;
+      }
+      n64 st = 0; n64 err = 0; (st, err,) = wh3_decoder_push_packet_deferred(d.dec, id, data, len,);
+      err = stp_pq_row_err(err,); sī err != WH3_OK { #refer stp_pq_map(err,); }
+   }
+   n1 inline = d.k% * d.s% <= STP_PQ_INLINE_SOLVE_BYTES && (d.k% > STP_PQ_SYM_MAX_K || (d.k% - d.sys%) * d.k% * d.s% <= STP_PQ_INLINE_SYM_MAX_BYTES);
+   sī d.deferred% == 0 || inline { @Wh3_Budget all = campō_adlocā<Wh3_Budget,>(1,).i; wh3_budget_unlimited(all,); #refer stp_pq_decoder_run(d, all,); }
+   sī d.done% { #refer STP_PQ_PUSH_DONE; } #refer STP_PQ_PUSH_NEED_MORE;
+}

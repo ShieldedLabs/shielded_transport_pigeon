@@ -5,6 +5,8 @@
 #invocā "arena.lbc"
 #invocā "../memory.lbc"
 #invocā "../wirehair/codec.lbc"
+#invocā "../fec_pq.lbc"
+#invocā "../fec_pq_codec.lbc"
 #vulgā Stp_Wh_Codec;
 #vulgā Stp_Rx_Arena;
 #vulgā Stp_Frame;
@@ -37,6 +39,7 @@
    @Stp_Rx_Extent extents; n64 extent_count; n64 extent_capacity;
    n64 part_bytes; n64 unit_len; n64 width; n64 root; n64 segment_total; n64 offset;
    n64 fec_state; n64 remaining; [4]n64 seen; @Stp_Wh_Codec codec; @n8 codec_mem;
+   @n8 pq_dec; // PQ connections: Stp_Pq_Decoder + its seen bitmap (solver workspace in codec_mem)
    n64 native_failed; n64 worker; n64 generation;
    n64 recovery_resume_ns; n64 has_recovery_resume;
    n64 admission_refused; n64 worker_limit_refused; n64 plain_zero; n64 root_copy; n64 root_retiring; n64 root_retry_ns; // root_retiring is reserved, always zero
@@ -50,6 +53,7 @@
    @n8 completed; n64 completed_charge; n64 maintenance_cursor; n64 generation;
    @Stp_Rx_Whole whole_head; @Stp_Rx_Whole whole_tail; @Stp_Receive_Budget process;
    n64 cleanup_cursor; @n8 codec_work; @Stp_Rx_Slot job_slot; Stp_Frame job_frame; n64 job_phase; n64 job_upgrade; n64 job_old_charge; n64 job_extra; n64 job_cursor; n64 job_now; n64 job_bytes; n64 job_result; n64 codec_quanta;
+   @n8 pq_pieces_mem; // PQ piece assembler (Stp_Pq_Pieces), allocated and charged on the first piece
    n64 incremental; n64 shared_table; @Stp_Rx_Slot copy_pending; n64 slot_capacity; // 0 = legacy 1024
    n64 root_work_ns; // 0 = no cached root continuation; recomputed each fair sweep
    Stp_Receive_Telemetry telemetry; n64 worker_peak; @prōc(-> n64;) clock;
@@ -57,6 +61,7 @@
    // Legacy prefix counter names remain diagnostic; full FEC/worker admission is unchanged.
    n64 prefix_started; n64 prefix_blocks; n64 prefix_bytes;
    n64 prefix_completed; n64 prefix_fallbacks; n64 prefix_replayed; n64 large_admissions;
+   n64 pq; // the connection uses the PQ (pqIK3) FEC: Wirehair V3 units, fec_pq.lbc rules
 }
 #vulgā prōcēdūra stp_rx_min(n64 a; n64 b; -> n64;) { sī a < b { #refer a; } #refer b; }
 #vulgā prōcēdūra stp_rx_max(n64 a; n64 b; -> n64;) { sī a > b { #refer a; } #refer b; }
@@ -124,6 +129,40 @@ prōcēdūra stp_rx_root_release_step(@Stp_Receiver r; @Stp_Rx_Slot s; @n8 data;
    n64 peak = maximum + (maximum + 1) / 2 + unit + 256 + units * 64;
    #refer queues * peak + codecs * decoder + 1024 * (256 + units * 64);
 }
+// Rust receive_worker_capacity_dimension_pq: 2 decode workers per queue (active unit plus one
+// prefetched), at most 8, none when a whole 32 MiB unit fits the inline decoder.
+#vulgā prōcēdūra stp_receive_worker_dimension_pq(n64 maximum; n64 queues; -> n64;)
+{
+   n64 unit = stp_rx_min(maximum, STP_PQ_UNIT_CAP,); sī unit == 0 || (unit + STP_PQ_MIN_SYMBOL - 1) / STP_PQ_MIN_SYMBOL <= 256 { #refer 0; }
+   #refer stp_rx_min(queues * stp_rx_min((maximum + unit - 1) / unit, 2,), 8,);
+}
+// Rust receive_connection_memory_limit_pq: 32 MiB units, the largest decoder charge over every
+// symbol size the wire allows, plus the piece state. The V3 decoder term is wh3's workspace bound.
+#vulgā prōcēdūra stp_receive_memory_limit_pq(n64 maximum; n64 queues; -> n64;)
+{
+   sī queues == 0 || queues > 64 { #refer 0; }
+   maximum = stp_rx_min(maximum, STP_MAX_MESSAGE_BYTES,); n64 cap = STP_PQ_UNIT_CAP;
+   n64 unit = stp_rx_min(maximum, cap,); n64 workers = stp_receive_worker_dimension_pq(maximum, queues,);
+   n64 decoder = 0;
+   dum n64 code = 0; code < 256 {
+      n64 sym = stp_pq_symbol_from_code(code,); n64 k = 0; sī sym { k = stp_pq_block_count(unit, sym,); }
+      sī k {
+         n64 ingress = stp_rx_min(unit + 65535 + k * 160, 33554432,);
+         n64 charge = stp_rx_pq_charge(unit, sym, workers != 0, ingress,); sī charge > decoder { decoder = charge; }
+      }
+      code += 1;
+   }
+   n64 codecs = queues; sī workers { codecs = workers; }
+   n64 units = (maximum + cap - 1) / cap;
+   n64 peak = maximum + (maximum + 1) / 2 + unit + 256 + units * 64;
+   #refer queues * peak + codecs * decoder + 1024 * (256 + units * 64) + STP_PQ_PIECE_STATE_BYTES;
+}
+// A PQ association takes the PQ cap and worker dimension (Rust ReceiveLimit::for_magic).
+#vulgā prōcēdūra stp_receiver_use_pq(@Stp_Receiver r;)
+{
+   r.limit% = stp_receive_memory_limit_pq(r.max_message%, r.queue_count%,);
+   r.worker_limit% = 0; sī stp_receive_worker_dimension_pq(r.max_message%, r.queue_count%,) { r.worker_limit% = 8; }
+}
 #vulgā prōcēdūra stp_receive_budget_init(@Stp_Receive_Budget b; n64 bytes;)
 { memoriam_statue([]n8.{.i=(@n8)b;.m=quot_octētī(Stp_Receive_Budget);},0,); b.limit% = bytes; b.worker_limit% = 8; }
 #vulgā prōcēdūra stp_receiver_attach_budget(@Stp_Receiver r; @Stp_Receive_Budget b; -> n1;)
@@ -164,7 +203,7 @@ prōcēdūra stp_rx_root_release_step(@Stp_Receiver r; @Stp_Rx_Slot s; @n8 data;
    }
    stp_rx_free(r.arena, (@n8)s.extents%,);
    sī s.codec% != 0 { stp_wh_clear(s.codec%,); }
-   stp_rx_free(r.arena, s.codec_mem%,); stp_rx_free(r.arena, (@n8)s.codec%,);
+   stp_rx_free(r.arena, s.codec_mem%,); stp_rx_free(r.arena, (@n8)s.codec%,); stp_rx_free(r.arena, s.pq_dec%,); s.pq_dec% = 0;
    sī s.worker% { r.workers% -= 1; sī r.process% != 0 { r.process%.workers% -= 1; } }
    stp_rx_shrink(r, s, 0,);
    sī s.role%==2 { s.has_recovery_resume%=0; s.recovery_resume_ns%=0; }
@@ -825,8 +864,104 @@ prōcēdūra fec_async(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -
    }
    r.job_slot%=s; fec_async_decode(r,s,); #refer 3;
 }
+// PQ connections (Rust fec.rs MessageLayout::new_pq through the same receive states):
+// source-only assembly for K <= 256 until a repair, then a Wirehair V3 decoder (fec_pq_codec)
+// writing into the slot buffer; K > 256 starts with the decoder. Charges are Rust's
+// receive_memory_charge for a PQ layout. The decoder runs inline: Rust's worker runs the same
+// solver steps on the pump's decode service, so only latency differs.
+prōcēdūra stp_rx_pq(@Stp_Rx_Slot s; -> @Stp_Pq_Decoder;) { #refer (@Stp_Pq_Decoder)s.pq_dec%; }
+prōcēdūra stp_rx_pq_charge(n64 len; n64 width; n1 worker; n64 ingress; -> n64;)
+{ n64 bytes = len + stp_pq_decoder_charge(len, width,); sī worker { bytes += ingress * 2 + 262144; } #refer bytes; }
+// A decoder over s.buf; adopt marks the source-only blocks already there (the rest is zeroed).
+prōcēdūra stp_rx_pq_create(@Stp_Receiver r; @Stp_Rx_Slot s; n1 adopt; -> n1;)
+{
+   n64 seen = stp_pq_seen_bytes(s.unit_len%, s.width%,);
+   s.pq_dec% = stp_rx_alloc(r.arena, quot_octētī(Stp_Pq_Decoder) + seen,);
+   sī s.pq_dec% == 0 { #refer 0; }
+   @Stp_Pq_Decoder d = stp_rx_pq(s,);
+   sī stp_pq_decoder_init(d, s.unit_len%, s.width%, s.buf%, s.pq_dec% + (@n8)quot_octētī(Stp_Pq_Decoder), adopt == 0,) == 0 { #refer 0; }
+   sī adopt {
+      dum n64 id = 0; id < d.k% {
+         sī stp_rx_source_has(s, id,) { stp_pq_decoder_mark(d, id,); }
+         nisī { memoriam_statue([]n8.{.i = s.buf% + (@n8)(id * s.width%); .m = stp_pq_block_len(s.unit_len%, s.width%, id,);}, 0,); }
+         id += 1;
+      }
+   }
+   #refer 1;
+}
+prōcēdūra stp_rx_pq_drop(@Stp_Receiver r; @Stp_Rx_Slot s;)
+{ stp_rx_free(r.arena, s.pq_dec%,); stp_rx_free(r.arena, s.codec_mem%,); s.pq_dec% = 0; s.codec_mem% = 0; }
+// Adds one block to the decoder: 0 accepted or ignored, 1 complete (s.buf), 5 failed.
+prōcēdūra stp_rx_pq_push(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; -> n64;)
+{
+   @Stp_Pq_Decoder d = stp_rx_pq(s,);
+   sī stp_pq_decoder_needs_solver(d, f.block_id%,) {
+      n64 bytes = stp_pq_solver_bytes(s.unit_len%, s.width%,);
+      s.codec_mem% = stp_rx_alloc(r.arena, bytes,); sī s.codec_mem% == 0 { #refer 5; }
+      stp_pq_decoder_attach(d, s.codec_mem%, bytes,);
+   }
+   n64 result = stp_pq_decoder_add(d, f.block_id%, f.data%, f.data_len%,);
+   sī result == STP_PQ_PUSH_NEED_MORE { stp_rx_accept(r, s,); #refer 0; }
+   sī result == STP_PQ_PUSH_DONE { stp_rx_accept(r, s,); #refer 1; }
+   sī result == STP_PQ_PUSH_BAD_BLOCK { #refer 0; }
+   #refer 5;
+}
+prōcēdūra stp_rx_fec_add_pq(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -> n64;)
+{
+   sī s.done% { #refer 0; }
+   n64 k = stp_pq_block_count(s.unit_len%, s.width%,);
+   sī ((s.fec_state%!=1) || f.block_id%>=k) && (s.root_retry_ns%==0xffff_ffff_ffff_ffff || s.root_retry_ns%>stp_rx_clock(r,now,)) { #refer 2; }
+   sī s.fec_state% == 0 {
+      n1 worker = k > 256; n1 source = worker == 0 && f.block_id% < k;
+      n64 ingress = stp_rx_min(33554432, k * (s.width% + 160),);
+      n64 charge = stp_rx_pq_charge(s.unit_len%, s.width%, worker, ingress,);
+      sī source { charge = s.unit_len% + 4096; }
+      sī worker && stp_rx_worker_full(r,) { stp_rx_fec_refused(r, s, 1,); #refer 2; }
+      sī stp_rx_charge(r, s, charge,) == 0 { stp_rx_fec_refused(r, s, 0,); #refer 2; }
+      s.buf% = stp_rx_alloc(r.arena, s.unit_len%,);
+      sī s.buf% == 0 { stp_rx_shrink(r, s, 0,); stp_rx_fec_refused(r, s, 0,); #refer 2; }
+      s.capacity% = s.unit_len%; s.remaining% = k;
+      sī source { s.fec_state% = 1; }
+      nisī {
+         s.worker% = worker; sī worker { r.workers% += 1; r.worker_peak% = stp_rx_max(r.worker_peak%, r.workers%,); sī r.process% != 0 { r.process%.workers% += 1; r.process%.worker_peak% = stp_rx_max(r.process%.worker_peak%, r.process%.workers%,); } }
+         sī worker { r.large_admissions%+=1; }
+         sī stp_rx_pq_create(r, s, 0,) == 0 {
+            stp_rx_clear_payload(r, s,);
+            sī s.segment_total%!=0 { s.root_retry_ns%=stp_rx_retry_deadline(stp_rx_clock(r,now,),); r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2; }
+            sī worker { r.telemetry.fec_ingress_dropped_blocks% += 1; #refer 2; }
+            s.done% = 1; #refer 0;
+         }
+         s.fec_state% = 2;
+      }
+   }
+   sī s.fec_state% == 1 && f.block_id% < k {
+      n64 start = f.block_id% * s.width%;
+      sī stp_rx_source_has(s, f.block_id%,) { #refer 0; }
+      stp_copy(s.buf% + (@n8)start, f.data%, f.data_len%,); stp_rx_accept(r,s,);
+      s.seen[f.block_id% / 64]% |= (n64)1 << (f.block_id% & 63);
+      s.remaining% -= 1; s.last_ns% = stp_rx_clock(r, now,); sī s.remaining% == 0 { #refer 1; } #refer 0;
+   }
+   sī s.fec_state% == 1 {
+      sī s.native_failed% { r.telemetry.fec_ingress_dropped_blocks% += 1; #refer 2; }
+      n64 old_charge = s.charge%; sī s.segment_total%!=0 { old_charge=s.unit_len%+4096; }
+      n64 extra = stp_rx_pq_charge(s.unit_len%, s.width%, 0, 0,);
+      sī stp_rx_charge(r, s, old_charge + extra,) == 0 { stp_rx_fec_refused(r, s, 0,); #refer 2; }
+      n64 result = 5; sī stp_rx_pq_create(r, s, 1,) { result = stp_rx_pq_push(r, s, f,); }
+      sī result == 5 {
+         sī s.segment_total%!=0 { stp_rx_pq_drop(r, s,); stp_rx_shrink(r,s,old_charge,); s.root_retry_ns%=stp_rx_retry_deadline(stp_rx_clock(r,now,),); r.telemetry.fec_ingress_dropped_blocks%+=1; #refer 2; }
+         stp_rx_pq_drop(r, s,); s.native_failed% = 1; stp_rx_shrink(r, s, old_charge,); r.telemetry.fec_ingress_dropped_blocks% += 1; #refer 2;
+      }
+      stp_rx_shrink(r, s, extra,); s.fec_state% = 2; s.last_ns% = stp_rx_clock(r, now,);
+      #refer result;
+   }
+   stp_rx_fec_ingress(s, stp_rx_clock(r, now,),);
+   n64 result = stp_rx_pq_push(r, s, f,);
+   sī result == 5 { sī s.segment_total%!=0 { #refer 4; } stp_rx_clear_payload(r, s,); s.done% = 1; #refer 0; }
+   #refer result;
+}
 #vulgā prōcēdūra stp_rx_fec_add(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -> n64;)
 {
+   sī r.pq% { #refer stp_rx_fec_add_pq(r, s, f, now,); }
    sī r.incremental% && r.arena.memory%!=0 { #refer fec_async(r,s,f,now,); }
    sī s.done% { #refer 0; }
    n64 k = (s.unit_len% + s.width% - 1) / s.width%;
@@ -1032,7 +1167,8 @@ prōcēdūra fec_async(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -
    @Stp_Rx_Slot prior=stp_rx_find(r,f.id%,); sī kind==6 { prior=stp_rx_find(r,f.root_id%,); }
    n64 maximum=stp_rx_admission_maximum(r,prior,);
    sī f.unit_len% > maximum || (kind == 6 && f.total% > maximum) { out.flags% = STP_RX_CLOSE | STP_RX_STOP; #refer out.flags%; }
-   sī stp_symbol_valid(f,) == 0 || (kind == 6 && f.root_id% == f.id%) { out.flags% = STP_RX_IGNORED; #refer out.flags%; }
+   n1 valid = 0; sī r.pq% { valid = stp_symbol_valid_pq(f,); } nisī { valid = stp_symbol_valid(f,); }
+   sī valid == 0 || (kind == 6 && f.root_id% == f.id%) { out.flags% = STP_RX_IGNORED; #refer out.flags%; }
    @Stp_Rx_Slot s = stp_rx_admit(r, f.id%, now_ns, grace,);
    sī s == 0 { out.flags% = STP_RX_WITHHOLD; #refer out.flags%; }
    n64 root_id = 0; n64 total = 0; n64 offset = 0; sī kind == 6 { root_id = f.root_id%; total = f.total%; offset = f.unit_offset%; }
@@ -1111,12 +1247,29 @@ prōcēdūra fec_async(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -
 }
 #vulgā prōcēdūra stp_receive_maintenance(@Stp_Receiver r; n64 now_ns; n64 rtt_us; n1 outage; @Stp_Receive_Result out; -> n64;)
 { #refer stp_receive_maintenance_bounded(r, now_ns, rtt_us, outage, 1024, out,); }
+// PQ pieces (Rust pq_pieces, PROTOCOL.md "PQ symbol pieces"): feeds one authenticated
+// payload. The assembler is allocated on the first piece and charged STP_PQ_PIECE_STATE_BYTES
+// for the connection's life (Rust receive_budget.reserve); without it a piece is erased (4).
+// A completed train writes the reassembled symbol frame into out.
+#vulgā prius STP_PQ_PIECE_ERASED = 4;
+#vulgā prōcēdūra stp_rx_pq_piece(@Stp_Receiver r; n64 nonce; @n8 payload; n64 len; @n8 out; -> n64; n64;)
+{
+   sī r.pq_pieces_mem% == 0 {
+      sī stp_rx_acquire(r, STP_PQ_PIECE_STATE_BYTES,) == 0 { #refer (STP_PQ_PIECE_ERASED, 0,); }
+      @n8 mem = stp_rx_alloc(r.arena, quot_octētī(Stp_Pq_Pieces),);
+      sī mem == 0 { stp_rx_release_charge(r, STP_PQ_PIECE_STATE_BYTES,); #refer (STP_PQ_PIECE_ERASED, 0,); }
+      r.pq_pieces_mem% = mem; stp_pq_pieces_init((@Stp_Pq_Pieces)mem,);
+   }
+   n64 status = 0; n64 out_len = 0; (status, out_len,) = stp_pq_pieces_push((@Stp_Pq_Pieces)r.pq_pieces_mem%, nonce, payload, len, out,);
+   #refer (status, out_len,);
+}
 // A connection close destroys all leases; retained identities are not reused in
 // a replacement association. Reinitialize with a fresh caller-owned workspace.
 #vulgā prōcēdūra stp_receiver_clear(@Stp_Receiver r;)
 {
    stp_receive_release(r,); stp_receive_release_wholes(r,); dum n64 i = 0; i < r.count% { stp_rx_clear_payload(r, stp_rx_slot(r, i,),); i += 1; }
    r.count% = 0; r.floor% = 0; r.maintenance_cursor% = 0; r.root_work_ns%=0;
+   sī r.pq_pieces_mem% != 0 { stp_rx_free(r.arena, r.pq_pieces_mem%,); r.pq_pieces_mem% = 0; stp_rx_release_charge(r, STP_PQ_PIECE_STATE_BYTES,); }
    sī r.arena.memory%!=0 && r.slots%!=0 && r.shared_table%==0 { stp_memory_free((@Stp_Memory)r.arena.memory%,(@n8)r.slots%,); r.slots%=0; }
 }
 
@@ -1137,9 +1290,11 @@ prōcēdūra fec_async(@Stp_Receiver r; @Stp_Rx_Slot s; @Stp_Frame f; n64 now; -
       sī s.ranges%!=0 { sī stp_memory_release_step(m,(@n8)s.ranges%,) { s.ranges%=0; } #refer 0; }
       sī s.codec_mem%!=0 { sī stp_memory_release_step(m,s.codec_mem%,) { s.codec_mem%=0; } #refer 0; }
       sī s.codec%!=0 { sī stp_memory_release_step(m,(@n8)s.codec%,) { s.codec%=0; } #refer 0; }
+      sī s.pq_dec%!=0 { sī stp_memory_release_step(m,s.pq_dec%,) { s.pq_dec%=0; } #refer 0; }
       sī s.extents%!=0 { sī stp_memory_release_step(m,(@n8)s.extents%,) { s.extents%=0; } #refer 0; }
       stp_rx_clear_payload(r,s,); r.cleanup_cursor%+=1; #refer 0;
    }
+   sī r.pq_pieces_mem%!=0 { sī stp_memory_release_step(m,r.pq_pieces_mem%,) { r.pq_pieces_mem%=0; stp_rx_release_charge(r,STP_PQ_PIECE_STATE_BYTES,); } #refer 0; }
    sī r.whole_head%!=0 {
       @Stp_Rx_Whole w=r.whole_head%;
       sī w.data%!=0 { sī stp_memory_release_step(m,w.data%,) { w.data%=0; } #refer 0; }

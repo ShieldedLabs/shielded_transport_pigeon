@@ -4,7 +4,9 @@ Reads reference files only; writes only siblings of this script. No algorithm ch
 """
 import re, pathlib, hashlib, json
 ROOT=pathlib.Path(__file__).resolve().parent
-SRC=pathlib.Path('/home/sam/dev/lingua_brevis/cōdex/transport_stp/wirehair')
+import os
+# The Brevis Wirehair sources: lingua_brevis cōdex/transport_stp/wirehair (or STP_BREVIS_WIREHAIR).
+SRC=pathlib.Path(os.environ.get('STP_BREVIS_WIREHAIR', ROOT/'../../../stp_brevis/transport_stp/wirehair'))
 PRIM={'n64':'uint64','n32':'uint32','n16':'uint16','n8':'uint8','n1':'bool','z64':'sint64'}
 FIELDS={}; FUNCS={}; GLOBAL={}; ALLOCS=0
 

@@ -30,5 +30,37 @@ func main() void {
     // A slower bucket does not lower the maximum.
     cc.stp_ack_capacity_acknowledged(*c, 32 * S + 100000000, 5000)
     assert(cc.stp_ack_capacity_upps(*c) == 10004000000)
+
+    // Rust ack_capacity_recent_window_lifts_stale_bucket_cap (7754530): a startup ramp inside
+    // the open bucket after an application-limited bucket closed is carried by the recent window.
+    const MS = 1000000
+    const RTT = 50 * MS
+    var d cc.Stp_Ack_Capacity
+    cc.stp_ack_capacity_init(*d)
+    cc.stp_ack_capacity_acknowledged(*d, S, 0)
+    cc.stp_ack_capacity_recent_acknowledged(*d, S, 0, RTT)
+    cc.stp_ack_capacity_data_active(*d, S, true)
+    for var i uint64 = 1; i <= 100 {
+        cc.stp_ack_capacity_acknowledged(*d, S + i * 10 * MS, 2)
+        cc.stp_ack_capacity_recent_acknowledged(*d, S + i * 10 * MS, 2, RTT)
+        i += 1
+    }
+    assert(cc.stp_ack_capacity_upps(*d) == 200000000)
+    const T0 = 2 * S
+    for var i uint64 = 1; i <= 300 {
+        cc.stp_ack_capacity_acknowledged(*d, T0 + i * MS, 8)
+        cc.stp_ack_capacity_recent_acknowledged(*d, T0 + i * MS, 8, RTT)
+        i += 1
+    }
+    assert(cc.stp_ack_capacity_upps(*d) == 200000000)
+    var cap uint64 = cc.stp_ack_capacity_loss_cap_upps(*d, T0 + 300 * MS)
+    assert(cap >= 7900000000 && cap <= 8100000000)
+    assert(cc.stp_ack_capacity_loss_cap_upps(*d, T0 + 10 * S) == 200000000)
+    cc.stp_ack_capacity_data_active(*d, T0 + 300 * MS, false)
+    cc.stp_ack_capacity_data_active(*d, T0 + 20 * S, true)
+    assert(cc.stp_ack_capacity_loss_cap_upps(*d, T0 + 20 * S + 60 * MS) > 7900000000)
+    cc.stp_ack_capacity_acknowledged(*d, T0 + 20 * S + 60 * MS, 8)
+    cc.stp_ack_capacity_recent_acknowledged(*d, T0 + 20 * S + 60 * MS, 8, RTT)
+    assert(cc.stp_ack_capacity_loss_cap_upps(*d, T0 + 20 * S + 61 * MS) > 7900000000)
     fmt.Println("ok ack_capacity_test")
 }
