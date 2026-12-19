@@ -9,7 +9,10 @@
 #              dropnth (20 ms RTT, c2s data datagrams 22000..21999+2000 dropped)
 #   TRANSFERS: ik10 ik34 pq10 pq34 (10 MB / 34 MB)
 #   PAIRINGS:  bb br rb rr (client impl then server impl: b Brevis, r Rust)
-#   Appends "path transfer pairing run ms" lines to OUTFILE (ms = FAIL on failure).
+#   Appends "path transfer pairing run ms wire" lines to OUTFILE (ms = FAIL on failure). wire is
+#   c2s/s2c: UDP payload bytes the relay passed each way per message byte (- on direct). A PQ
+#   message admitted before the TU grows keeps its symbol width and is padded to the new TU
+#   (PROTOCOL.md), so on the jumbo loopback bneck path c2s runs near 6.5 (PARITY.md O1).
 #   Runs itself inside a private network namespace (unshare -n). Every path but direct goes
 #   through the lossy relay (one Python process, 16 MiB socket buffers), which adds its own
 #   service time: compare pairings within a cell, not against a real link.
@@ -54,7 +57,7 @@ for path in $paths; do
             fi
             sv=$!; rl=
             if [ -n "$relay" ]; then
-               python3 "$RELAY" $((port+2)) $cp $((port+3)) $sp --seconds 150 $relay > $f.relay 2>&1 & rl=$!; target=$((port+2))
+               python3 "$RELAY" $((port+2)) $cp $((port+3)) $sp --seconds 150 $relay --log $f.rlog > $f.relay 2>&1 & rl=$!; target=$((port+2))
             fi
             sleep 1
             key=$(grep keyhex $f.s | cut -d' ' -f2)
@@ -67,8 +70,10 @@ for path in $paths; do
             fi
             ms=$(grep -o 'echo 0 ok [0-9]* bytes \(in \)\?[0-9]* ms' $f.c | grep -o '[0-9]* ms' | cut -d' ' -f1)
             [ -n "$ms" ] || ms=FAIL
-            echo "$path $tr $pr $r $ms" >> "$out"
             kill $sv $rl 2>/dev/null; wait $sv $rl 2>/dev/null
+            wire=-
+            [ -n "$relay" ] && wire=$(awk -v n=$size '$4 == "pass" { b[$2] += $3 } END { printf "%.2f/%.2f", b["c2s"] / n, b["s2c"] / n }' $f.rlog)
+            echo "$path $tr $pr $r $ms $wire" >> "$out"
          done
       done
    done

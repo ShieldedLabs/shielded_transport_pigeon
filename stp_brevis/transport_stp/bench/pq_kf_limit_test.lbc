@@ -1,0 +1,74 @@
+// pq_kf_limit_test: the PQ KeyFetch responder limits against Rust's
+// KeyFetchLimits::default (pq_wire.rs): an exact per-IP bucket of 64 KiB,
+// a global bucket of 4 MiB, at most 65536 tracked IPs (full buckets pruned when
+// the table is full) and 4096 flights. The tables are allocated on demand:
+// before the first request and after the last flight they hold nothing.
+// Requests go straight into stp_pq_ingest (no socket traffic needed).
+//   clb ./ ./transport_stp/bench/pq_kf_limit_test.lbc /tmp/pq_kf_limit_test --target_linux_nolibc --ai -r
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = kfl_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../transport_stp.lbc" optiōnibus { TARGET_OS_LINUX_INSTEAD_OF_SERENUM_DEFAULT; }
+#invocā "../endpoint.lbc"
+#invocā "../pq_wire.lbc"
+#invocā "../wire.lbc"
+#invocā "../../fulcra/stp_udp_packet.lbc"
+
+prōcēdūra fail([]n8 why; n64 v;) { cli_print("FAIL pq_kf_limit_test ",); cli_print(why,); print(" {}\n", v,); cli_exit(1,); }
+prōcēdūra stats(@n8 e; n64 i; -> n64;) { []n64 o = campō_adlocā<n64,>(4,); adfirmā(stp_pq_kf_stats(e, o.i,),); #refer o[i]%; }
+prōcēdūra request(@n8 e; @n8 d; @Stp_Udp_Packet pk; @n8 key; n64 ip;)
+{
+   memoriam_statue([]n8.{d, STP_PQ_DGRAM,}, 0,); stp_store_le(d, 6, STP_MAGIC1_PQ + 60,); stp_copy(d + (@n8)6, key, 32,);
+   memoriam_statue([]Stp_Udp_Packet.{.i=pk;.m=1;}, 0,);
+   pk.data% = d; pk.capacity% = STP_PQ_DGRAM; pk.length% = STP_PQ_DGRAM; pk.port% = 40000;
+   // 2001:db8::/96 + ip
+   pk.ip[0]% = 0x20; pk.ip[1]% = 0x01; pk.ip[2]% = 0x0d; pk.ip[3]% = 0xb8;
+   pk.ip[12]% = (n8)(ip >> 24); pk.ip[13]% = (n8)(ip >> 16); pk.ip[14]% = (n8)(ip >> 8); pk.ip[15]% = (n8)ip;
+   adfirmā(stp_pq_ingest(e, pk,),);
+}
+prōcēdūra dropped(@n8 e; -> n64;) { []n64 k = campō_adlocā<n64,>(8,); adfirmā(stp_pq_counters(e, k.i,),); #refer k[4]%; }
+prōcēdūra kfl_main()
+{
+   @n8 mem = stp_linux_memory_init(1073741824, 268435456,); adfirmā(mem,);
+   @Stp_Context_Config c = campō_adlocā<Stp_Context_Config,>(1,).i;
+   memoriam_statue([]Stp_Context_Config.{.i=c;.m=1;}, 0,); c.linux_port% = 42471; stp_context_config_default(c, 2_000_000,);
+   @STPCtx s = stp_context_init_linux(mem, c,); adfirmā(s,);
+   sī stp_enable_pq(s, 4,) == 0 { fail("enable pq", 0,); }
+   @Stp_Endpoint_Identity id = campō_adlocā<Stp_Endpoint_Identity,>(1,).i;
+   []n8 seed = campō_adlocā<n8,>(32,); dum n64 i = 0; i < 32 { seed[i]% = (n8)(i * 7 + 3); i += 1; }
+   stp_pq_identity_init(id, seed.i,); adfirmā(stp_try_listen(s, id,),);
+   @n8 e = (@n8)stp_ctx_endpoint_address(s,);
+   // Idle: nothing allocated.
+   sī stats(e, 2,) != 0 || stats(e, 3,) != 0 { fail("idle tables", stats(e, 2,),); }
+   dum n64 i = 0; i < 4 { stp_linux_pump_epoch(s, stp_now() + 1000000, 64,); i += 1; }
+   n64 c0 = dropped(e,);
+   request(e, (@n8)campō_adlocā<n8,>(STP_PQ_DGRAM,).i, campō_adlocā<Stp_Udp_Packet,>(1,).i, id.public_key[0], 9999999,);
+   sī stats(e, 0,) != 1 { fail("first request", dropped(e,) - c0,); }
+   dum stats(e, 0,) != 0 { stp_linux_pump_epoch(s, stp_now() + 1000000, 64,); }
+   @n8 d = campō_adlocā<n8,>(STP_PQ_DGRAM,).i; @Stp_Udp_Packet pk = campō_adlocā<Stp_Udp_Packet,>(1,).i;
+   // After one served flight: the flight pages are back.
+   sī stats(e, 3,) != 0 { fail("pages after one flight", stats(e, 3,),); }
+   // Per IP: 64 KiB holds 6 whole 10752-byte responses; the 7th is refused.
+   n64 d0 = dropped(e,);
+   dum n64 i = 0; i < 7 { request(e, d, pk, id.public_key[0], 1,); i += 1; }
+   sī stats(e, 0,) != 6 || dropped(e,) - d0 != 1 { fail("per-ip flights", stats(e, 0,),); }
+   // Distinct IPs share only the global 4 MiB bucket: 390 responses in all.
+   // (The old 64 hashed IP buckets and 16 flights stopped at 16.)
+   dum n64 i = 2; i < 1000 { request(e, d, pk, id.public_key[0], i,); i += 1; }
+   n64 live = stats(e, 0,);
+   sī live < 390 || live > 400 { fail("global flights", live,); }
+   sī stats(e, 1,) != 1000 { fail("tracked ips", stats(e, 1,),); }
+   // 70000 more IPs: the table stops at 65536 by pruning full (unused) buckets.
+   dum n64 i = 1000; i < 71000 { request(e, d, pk, id.public_key[0], i,); i += 1; }
+   n64 tracked = stats(e, 1,);
+   sī tracked > 65536 || tracked < 1000 { fail("tracked after prune", tracked,); }
+   print("kf: live {} tracked {} slots {} records {}\n", stats(e, 0,), tracked, stats(e, 2,), stats(e, 3,),);
+   // Serve every flight to completion: the flight pages go back.
+   n64 t0 = stp_now();
+   dum stats(e, 0,) != 0 {
+      stp_linux_pump_epoch(s, stp_now() + 1000000, 64,);
+      sī stp_now() - t0 > 20_000_000_000 { fail("flights never ended", stats(e, 0,),); }
+   }
+   sī stats(e, 3,) != 0 { fail("flight pages kept", stats(e, 3,),); }
+   stp_destroy(s,);
+   print("PASS pq_kf_limit_test\n",);
+}

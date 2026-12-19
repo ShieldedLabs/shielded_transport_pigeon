@@ -855,8 +855,11 @@ prōcēdūra stp_connection_local_plan(@Stp_Connection c; n64 has_data;) {
    sī c.locally_blocked% || c.shrink_phase% { eligible=0; }
    // Pacing-limited: the pump wakes for this peer when a batch of credit has
    // accrued, not on the active-retry poll (Rust 0554cbe, stp.rs pace_wake_ns).
-   n64 wait=stp_math_max(stp_cc_pace_batch_wait_ns(c.rate_upps%,c.cc.current_tu%,stp_connection_pace_quantum(c,),c.network_credit%,c.network_debt%,),1,);
-   sī c.pacing_remaining% && (c.startup_packets% || c.network_credit%>=stp_cc_network_charge(c.cc.current_tu%,)*1000000) { wait=0; }
+   // Like Rust, the batch wait is computed only when the pacer is not ready.
+   n64 wait=0;
+   sī (c.pacing_remaining% && (c.startup_packets% || c.network_credit%>=stp_cc_network_charge(c.cc.current_tu%,)*1000000))==0 {
+      wait=stp_math_max(stp_cc_pace_batch_wait_ns(c.rate_upps%,c.cc.current_tu%,stp_connection_pace_quantum(c,),c.network_credit%,c.network_debt%,),1,);
+   }
    c.pace_wake_ns%=0; sī eligible && wait>0 { c.pace_wake_ns%=stp_math_add(c.network_pacing_ns%,wait,); }
    // Rust observed_ns: a fresh monotonic read at the pass end, not the pass clock.
    n64 observed=c.service_now%; sī c.config.monotonic_clock%!=0 { observed=c.config.monotonic_clock%(); }
@@ -1003,8 +1006,23 @@ prōcēdūra stp_risk_send_within(@Stp_Risk_Send r; n64 now; n64 span_ns; -> f64
       next_start=start;
    } #refer total;
 }
+// tail[k] = stp_risk_send_within(r,now,w*k/16) for k 0..16 in one newest-to-oldest
+// pass: the spans only grow with k, and each sum adds the same buckets in the
+// same order, so every value is bit-identical to the separate scans.
 #vulgā prōcēdūra stp_risk_send_tail(@Stp_Risk_Send r; n64 now; @[17]f64 tail;) {
-   n64 w=stp_pq_app_window_ns(r.srtt_ns%,); dum n64 k=0; k<17 { tail[k]%=stp_risk_send_within(r,now,w*k/16,); k+=1; }
+   n64 w=stp_pq_app_window_ns(r.srtt_ns%,); f64 total=0.0; n64 next_start=now; n64 i=r.hist_len%;
+   dum n64 k=0; k<17 {
+      n64 t0=stp_math_sub(now,w*k/16,); f64 value=total; n1 open=1;
+      dum i && open {
+         n64 b=stp_risk_send_at(r,i-1,); n64 start=r.hist_start[b]%; f64 n=(f64)r.hist_n[b]%;
+         sī start>=t0 { total+=n; value=total; next_start=start; i-=1; }
+         nisī {
+            n64 width=stp_math_max(stp_math_sub(next_start,start,),1,);
+            value=total+n*((f64)stp_math_min(stp_math_sub(next_start,t0,),width,)/(f64)width); open=0;
+         }
+      }
+      tail[k]%=value; k+=1;
+   }
 }
 // The backlogged send rate (has, rate): the last window closed within two
 // feedback intervals and no limit since; the lower of two consecutive ones.

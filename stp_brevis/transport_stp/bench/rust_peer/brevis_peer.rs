@@ -4,10 +4,12 @@
 //   brevis_peer c MYPORT PEERPORT SIZES   connect to [::1]:PEERPORT, send, check echoes
 //   brevis_peer c MYPORT ADDRESS SIZES    connect to ADDRESS ([ip]:port:magic1:key, unpadded
 //                                         base64url; a pqIK3 address connects with pqIK3)
-// The client prints `echo I ok N bytes MS ms` (send to echo). STP_PQ=1 makes the server listen
+// The client prints `echo I ok N bytes MS ms (R resends)` (time from the first send to the echo).
+// STP_PQ=1 makes the server listen
 // with a pqIK3 identity (fixed seed) and print `keyhex HEX`; PQ peers offer only the Brevis
 // Cursus application id. PEER_LINGER=SECONDS: how long the server serves after its last echo
-// (default 40).
+// (default 40). RESEND_SECS=S: resend a message not echoed S s (+1 s per MB) after its last send
+// (off by default; each resend is printed).
 use shielded_transport_pigeon::{pump::port::lockfree::*, stp::*};
 use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
@@ -70,22 +72,24 @@ fn main() {
         std::thread::sleep(Duration::from_micros(200));
     }
     println!("connected");
+    let resend_secs: Option<f64> = std::env::var("RESEND_SECS").ok().and_then(|v| v.parse().ok());
     for (i, &n) in sizes.iter().enumerate() {
         let want = pattern(i, n);
         let mut m = want.clone();
         while !ep.try_send(peer, 0, Dscp::BestEffort, &mut m) { std::thread::sleep(Duration::from_millis(1)); }
-        // Application-level resend (as stp_c tests/stp_pq interop RESEND_SECS): a single-datagram
-        // message lost after startup is lost for good (PROTOCOL.md rule (b), send once). The wait
-        // is 5 s plus 1 s per MB, so a large message on a slow path is not sent twice.
-        let mut sent_at = Instant::now();
+        // Optional application-level resend (as stp_c tests/stp_pq rust_pq_peer RESEND_SECS): a
+        // single-datagram message lost after startup is lost for good (PROTOCOL.md rule (b), send
+        // once). Off unless RESEND_SECS is set; the wait is RESEND_SECS plus 1 s per MB. The echo
+        // time is always measured from the first send, and every resend is printed and counted.
+        let first_at = Instant::now(); let mut sent_at = first_at; let mut resends = 0u64;
         loop {
             assert!(Instant::now() < deadline, "FAIL echo timeout");
-            if sent_at.elapsed() > Duration::from_secs(5) + Duration::from_micros(n as u64) { let mut m = want.clone(); if ep.try_send(peer, 0, Dscp::BestEffort, &mut m) { println!("resend {i}"); sent_at = Instant::now(); } }
+            if let Some(r) = resend_secs { if sent_at.elapsed() > Duration::from_secs_f64(r) + Duration::from_micros(n as u64) { let mut m = want.clone(); if ep.try_send(peer, 0, Dscp::BestEffort, &mut m) { resends += 1; println!("resend {i} ({resends}) after {} ms", first_at.elapsed().as_millis()); sent_at = Instant::now(); } } }
             if let Some(ev) = ep.try_recv() { if let Event::Message { data, .. } = ev {
                 // A startup-retained single-datagram resend may deliver an earlier echo twice
                 // (PROTOCOL.md "Startup retention": kind 1 carries no identity).
                 if data != want && (0..i).any(|j| data == pattern(j, sizes[j])) { println!("echo duplicate of an earlier message ({} bytes)", data.len()); continue; }
-                assert!(data == want, "FAIL echo mismatch {i}: got {} bytes, want {}", data.len(), want.len()); println!("echo {i} ok {n} bytes {} ms", sent_at.elapsed().as_millis()); break; } } else { std::thread::sleep(Duration::from_micros(200)); }
+                assert!(data == want, "FAIL echo mismatch {i}: got {} bytes, want {}", data.len(), want.len()); println!("echo {i} ok {n} bytes {} ms ({resends} resends)", first_at.elapsed().as_millis()); break; } } else { std::thread::sleep(Duration::from_micros(200)); }
         }
     }
     println!("PASS {} messages", sizes.len());
