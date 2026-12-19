@@ -1,0 +1,100 @@
+// Helpers shared by the wh3_*.8 tests: a byte cursor for the vector files,
+// the test message generators and digests of stp_rust/tests/wirehair3_vectors.rs.
+using #import _ "../stp/wirehair3/wirehair3"
+
+type Cur struct {
+    b [*]uint8
+    n uint64
+    i uint64
+}
+func cur_eof(c *Cur) bool { return c.i >= c.n }
+func cur_peek(c *Cur) uint8 { if c.i >= c.n { return 0 }; return c.b[c.i] }
+func cur_spaces(c *Cur) void { for c.i < c.n && (c.b[c.i] == ' ' || c.b[c.i] == '\t' || c.b[c.i] == '\r') { c.i += 1 } }
+func cur_skip_line(c *Cur) void {
+    for c.i < c.n && c.b[c.i] != '\n' { c.i += 1 }
+    if c.i < c.n { c.i += 1 }
+}
+// Start of the next word (after spaces).
+func cur_word_start(c *Cur) uint64 { cur_spaces(c); return c.i }
+// Skips one word; returns its length.
+func cur_word(c *Cur) uint64 {
+    cur_spaces(c)
+    var s = c.i
+    for c.i < c.n && c.b[c.i] != ' ' && c.b[c.i] != '\n' && c.b[c.i] != '\t' && c.b[c.i] != '\r' { c.i += 1 }
+    return c.i - s
+}
+func cur_word_is_prefix(c *Cur, at uint64, w string) bool {
+    var l = w.count.(uint64)
+    if at + l > c.n { return false }
+    for var q uint64 = 0; q < l { if c.b[at + q] != w[q] { return false }; q += 1 }
+    return true
+}
+// The word at at (ending at c.i) equals w.
+func cur_word_is(c *Cur, at uint64, w string) bool {
+    return c.i - at == w.count.(uint64) && cur_word_is_prefix(c, at, w)
+}
+func cur_uint(c *Cur) uint64 {
+    cur_spaces(c)
+    var v uint64 = 0
+    for c.i < c.n && c.b[c.i] >= '0' && c.b[c.i] <= '9' { v = v * 10 + (c.b[c.i] - '0').(uint64); c.i += 1 }
+    return v
+}
+func hexval(x uint8) uint8 {
+    if x >= '0' && x <= '9' { return x - '0' }
+    if x >= 'a' && x <= 'f' { return x - 'a' + 10 }
+    if x >= 'A' && x <= 'F' { return x - 'A' + 10 }
+    return 0
+}
+func cur_hexbyte(c *Cur) uint8 {
+    var v = (hexval(c.b[c.i]) << 4) | hexval(c.b[c.i + 1])
+    c.i += 2
+    return v
+}
+
+// Rust message(): xorshift bytes from seed | 1.
+func message(seed uint64, len uint64) Wh3VecU8 {
+    var v Wh3VecU8
+    wh3_v8_resize(*v, len, 0)
+    var st = seed | 1
+    for var i uint64 = 0; i < len {
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17
+        v.p[i] = (st & 0xFF).(uint8)
+        i += 1
+    }
+    return v
+}
+func fnv1a64(p [*]uint8, n uint64) uint64 {
+    var h uint64 = 0xcbf29ce484222325
+    for var i uint64 = 0; i < n { h ^= p[i].(uint64); h *= 0x100000001b3; i += 1 }
+    return h
+}
+func splitmix64(s *uint64) uint64 {
+    s.* += 0x9E3779B97F4A7C15
+    var z = s.*
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+// Rust test_rng-style xorshift64* for loss patterns.
+type Rng struct { s uint64 }
+func rng_next(r *Rng) uint64 {
+    r.s ^= r.s >> 12; r.s ^= r.s << 25; r.s ^= r.s >> 27
+    return r.s * 0x2545F4914F6CDD1D
+}
+func rng_below(r *Rng, n uint64) uint64 { return rng_next(r) % n }
+// The Rust tests' xorshift (13, 7, 17).
+type Xs struct { s uint64 }
+func xs_next(r *Xs) uint64 {
+    var x = r.s
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17
+    r.s = x
+    return x
+}
+// Parses hex text into bytes.
+func unhex(s string) Wh3VecU8 {
+    var v Wh3VecU8
+    var n = s.count.(uint64) / 2
+    wh3_v8_resize(*v, n, 0)
+    for var i uint64 = 0; i < n { v.p[i] = (hexval(s[2 * i]) << 4) | hexval(s[2 * i + 1]); i += 1 }
+    return v
+}

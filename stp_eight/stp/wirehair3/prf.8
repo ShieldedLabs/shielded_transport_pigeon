@@ -1,0 +1,849 @@
+// Wirehair V3 parameter schedule, SipHash-2-4 PRF key derivation, packet
+// support sampler and precode/tag builder (Rust stp_rust/src/wirehair3/prf.rs,
+// upstream codec/v3/wh3_prf.cpp), profile WHV3K001. Formulas are kept in
+// upstream form; all quantities are carried as uint64.
+using #import _ "kernels"
+
+// Pc16 limit: regime E (Pc32, 32-bit column ids) is K > 58368.
+const WH3_MAX_PC16_K uint64 = 58368
+const WH3_MAX_K uint64 = 60000
+const WH3_MIN_BLOCKS uint64 = 2
+const WH3_SENTINEL uint32 = 0xFFFF_FFFF
+
+type Wh3SupportRule struct {
+    a uint64
+    p uint64
+    draw_w uint64
+    max_supp_deg uint64
+    sel_t0 uint64
+    sel_t1 uint64
+    d0_a uint64
+    d0_p uint64
+    d1_a uint64
+    d1_p uint64
+    d2_a uint64
+}
+
+type Wh3PcParams struct {
+    k uint64
+    s uint64
+    h uint64
+    n uint64
+    p uint64
+    a uint64
+    tag_m uint64
+    tag_dim uint64
+    c0 uint64
+    c1 uint64
+    default_ucap uint64
+    rule Wh3SupportRule
+}
+
+type Wh3PrfKeys struct {
+    sup_k0 uint64
+    sup_k1 uint64
+    chk_k0 uint64
+    chk_k1 uint64
+    tag_k0 uint64
+    tag_k1 uint64
+}
+
+// 96-bit heavy tag: two 48-bit column masks.
+type Wh3Tag96 struct {
+    a uint64
+    b uint64
+}
+
+#inline func wh3_align_up(x uint64, a uint64) uint64 { return (x + a - 1) & ~(a - 1) }
+
+// wh3_get_pc_params for K in 2..=60000; false outside.
+func wh3_get_pc_params(k uint64, p *Wh3PcParams) bool {
+    if k < WH3_MIN_BLOCKS || k > WH3_MAX_K { return false }
+    p.* = {0}
+    p.k = k; p.h = 48; p.tag_dim = 3
+    var r = *p.rule
+    if k <= 16 {
+        p.h = 32
+        if k <= 8 { p.s = 26 + 2 * (k - 2) } else { p.s = 38 }
+        if k <= 8 { p.p = 20 } else { p.p = 24 }
+        p.tag_m = 21; p.c0 = 9; p.c1 = 1
+        if k <= 3 { p.default_ucap = 64 } else { p.default_ucap = 80 }
+        r.draw_w = 20; r.max_supp_deg = 6
+        if k <= 8 { r.sel_t0 = 16 } else { r.sel_t0 = 13 }
+        r.d0_a = 4; r.d0_p = 2
+        if k <= 8 { r.sel_t1 = 29 } else { r.sel_t1 = 27 }
+        r.d1_a = 5; r.d1_p = 1; r.d2_a = 6
+    } else if k <= 63 {
+        p.h = 32
+        if k <= 57 { p.s = 38 } else { p.s = 95 - k }
+        p.p = 24; p.tag_m = 21
+        if k <= 32 { p.c0 = 9 } else if k <= 48 { p.c0 = 7 } else { p.c0 = 6 }
+        p.c1 = 1; p.default_ucap = 80
+        r.draw_w = 20; r.max_supp_deg = 6
+        r.sel_t0 = 10; r.d0_a = 4; r.d0_p = 2
+        r.sel_t1 = 24; r.d1_a = 5; r.d1_p = 1; r.d2_a = 6
+    } else if k <= 128 {
+        p.h = 32; p.s = 32
+        if k <= 68 { p.p = 24 } else if k <= 96 { p.p = 28 } else { p.p = 32 }
+        p.tag_m = 21; p.c0 = 5; p.c1 = 1; p.default_ucap = 96
+        r.draw_w = 20; r.max_supp_deg = 6
+        r.sel_t0 = 9; r.d0_a = 4; r.d0_p = 2
+        r.sel_t1 = 23; r.d1_a = 5; r.d1_p = 1; r.d2_a = 6
+    } else if k <= 256 {
+        p.h = 32
+        if k <= 192 { p.s = 36 } else { p.s = 40 }
+        p.p = 48; p.tag_m = 29; p.c0 = 4; p.c1 = 1; p.default_ucap = 112
+        r.draw_w = 20; r.max_supp_deg = 6
+        r.sel_t0 = 13; r.d0_a = 2; r.d0_p = 4
+        r.sel_t1 = 23; r.d1_a = 3; r.d1_p = 3; r.d2_a = 6
+    } else if k <= 512 {
+        p.h = 48
+        p.s = wh3_align_up(36 + ((k - 256) * 12) / 256, 4)
+        p.p = wh3_align_up(60 + ((k - 256) * 28) / 256, 4)
+        p.tag_m = 31; p.c0 = 2; p.c1 = 1
+        p.default_ucap = wh3_align_up(p.p + 52, 8)
+        r.draw_w = 20; r.max_supp_deg = 6
+        r.sel_t0 = 16; r.d0_a = 2; r.d0_p = 4
+        r.sel_t1 = 24; r.d1_a = 3; r.d1_p = 3; r.d2_a = 6
+    } else if k <= 1024 {
+        p.h = 32
+        if k == 513 { p.s = 64 } else { p.s = wh3_align_up(64 + ((k - 512) * 8) / 512, 4) }
+        p.p = wh3_align_up(80 + ((k - 512) * 8) / 512, 4)
+        p.default_ucap = 144; p.tag_m = 31; p.c0 = 2; p.c1 = 1
+        r.draw_w = 20; r.max_supp_deg = 6
+        r.sel_t0 = 16; r.d0_a = 2; r.d0_p = 4
+        r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 3; r.d2_a = 6
+    } else if k <= 2048 {
+        p.h = 32
+        p.s = wh3_align_up(72 + ((k - 1024) * 96) / 1024, 4)
+        p.p = wh3_align_up(128 + ((k - 1024) * 48) / 1024, 4)
+        p.default_ucap = wh3_align_up(p.p + 48, 8)
+        p.tag_m = 31; p.c0 = 2; p.c1 = 1
+        r.draw_w = 24; r.max_supp_deg = 5
+        r.sel_t0 = 14; r.d0_a = 2; r.d0_p = 3
+        r.sel_t1 = 21; r.d1_a = 3; r.d1_p = 2; r.d2_a = 5
+    } else if k <= 4096 {
+        p.s = wh3_align_up((k * 96 + 1023) / 1024, 8)
+        if k > 3840 { p.s += 8 }
+        p.p = wh3_align_up(180 + ((k - 2048) * 44) / 2048, 8)
+        p.tag_m = 47; p.c0 = 2; p.c1 = 1
+        p.default_ucap = wh3_align_up(p.p + 48, 16)
+        r.draw_w = 24; r.max_supp_deg = 5
+        r.sel_t0 = 17; r.d0_a = 2; r.d0_p = 3
+        r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 2; r.d2_a = 5
+    } else if k <= 16384 {
+        p.h = 32
+        p.s = wh3_align_up(408 + ((k - 4096) * 1256) / 12288, 8)
+        p.p = wh3_align_up(192 + ((k - 4096) * 64) / 12288, 8)
+        if k <= 6144 { p.tag_m = 47 } else { p.tag_m = 55 }
+        p.c0 = 2; p.c1 = 1
+        if k <= 4352 { p.default_ucap = 272 } else { p.default_ucap = wh3_align_up(272 + ((k - 4352) * 304) / 12032, 16) }
+        r.draw_w = 24; r.max_supp_deg = 5
+        r.sel_t0 = 17; r.d0_a = 2; r.d0_p = 3
+        r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 2; r.d2_a = 5
+    } else if k <= WH3_MAX_PC16_K {
+        p.h = 48
+        p.s = wh3_align_up((k * 104 + 1023) / 1024, 32)
+        p.p = 256
+        if k <= 32768 { p.tag_m = 80 } else { p.tag_m = 87 }
+        p.c0 = 2; p.c1 = 1
+        r.draw_w = 24; r.max_supp_deg = 5
+        r.sel_t0 = 17; r.d0_a = 2; r.d0_p = 3
+        r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 2; r.d2_a = 5
+        p.default_ucap = wh3_align_up(320 + (k * 15) / 1024, 64)
+    } else {
+        // Regime E (Pc32), K in 58369..=60000.
+        p.s = wh3_align_up((k * 104 + 1023) / 1024, 64)
+        if k <= 131072 { p.p = 256 } else { p.p = 320 }
+        p.tag_m = 87; p.c0 = 2; p.c1 = 1
+        var ucap_base uint64 = 640
+        if k <= 131072 { ucap_base = 384 }
+        p.default_ucap = wh3_max(wh3_align_up(ucap_base + (k * 88) / 8192, 32), 1280)
+        r.draw_w = 24; r.max_supp_deg = 5
+        r.sel_t0 = 17; r.d0_a = 2; r.d0_p = 3
+        r.sel_t1 = 22; r.d1_a = 3; r.d1_p = 2; r.d2_a = 5
+    }
+    p.n = p.k + p.s + p.h
+    p.a = p.n - p.p
+    r.a = p.a
+    r.p = p.p
+    return true
+}
+
+// ---- SipHash-2-4 over two 64-bit message words.
+#inline func wh3_sipround(v0 *uint64, v1 *uint64, v2 *uint64, v3 *uint64) void {
+    v0.* += v1.*; v1.* = wh3_rotl(v1.*, 13) ^ v0.*; v0.* = wh3_rotl(v0.*, 32)
+    v2.* += v3.*; v3.* = wh3_rotl(v3.*, 16) ^ v2.*
+    v0.* += v3.*; v3.* = wh3_rotl(v3.*, 21) ^ v0.*
+    v2.* += v1.*; v1.* = wh3_rotl(v1.*, 17) ^ v2.*; v2.* = wh3_rotl(v2.*, 32)
+}
+
+// SipHash-2-4 of one 8-byte little-endian message word.
+func wh3_siphash24_u64(k0 uint64, k1 uint64, m uint64) uint64 {
+    var v0 uint64 = 0x736f6d6570736575 ^ k0
+    var v1 uint64 = 0x646f72616e646f6d ^ k1
+    var v2 uint64 = 0x6c7967656e657261 ^ k0
+    var v3 uint64 = 0x7465646279746573 ^ k1
+    v3 ^= m
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    v0 ^= m
+    var b uint64 = 8.(uint64) << 56
+    v3 ^= b
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    v0 ^= b
+    v2 ^= 0xFF
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    wh3_sipround(*v0, *v1, *v2, *v3)
+    return v0 ^ v1 ^ v2 ^ v3
+}
+
+// wh3_derive_prf_keys_konly (WHV3K001): m0 = profile, m1 = seed | K << 32.
+func wh3_derive_prf_keys_konly(profile_id uint64, seed uint32, k uint64, out *Wh3PrfKeys) void {
+    var m0 = profile_id
+    var m1 = seed.(uint64) | (k << 32)
+    var mk0 = wh3_siphash24_u64(m0, m1, 0x5748334D53545230)
+    var mk1 = wh3_siphash24_u64(m0, m1, 0x5748334D53545231)
+    out.sup_k0 = wh3_siphash24_u64(mk0, mk1, 0x5748335355504B30)
+    out.sup_k1 = wh3_siphash24_u64(mk0, mk1, 0x5748335355504B31)
+    out.chk_k0 = wh3_siphash24_u64(mk0, mk1, 0x57483343484B4B30)
+    out.chk_k1 = wh3_siphash24_u64(mk0, mk1, 0x57483343484B4B31)
+    out.tag_k0 = wh3_siphash24_u64(mk0, mk1, 0x5748335441474B30)
+    out.tag_k1 = wh3_siphash24_u64(mk0, mk1, 0x5748335441474B31)
+}
+
+// Counter-mode SipHash stream (SipStreamBatch, one word at a time).
+type Wh3SipStream struct {
+    k0 uint64
+    k1 uint64
+    ctr uint64
+    cached_hi uint32
+    has_hi bool
+}
+func wh3_sip_init(st *Wh3SipStream, k0 uint64, k1 uint64) void {
+    st.k0 = k0; st.k1 = k1; st.ctr = 0; st.cached_hi = 0; st.has_hi = false
+}
+#inline func wh3_sip_next_u64(st *Wh3SipStream) uint64 {
+    var v = wh3_siphash24_u64(st.k0, st.k1, st.ctr)
+    st.ctr += 1
+    return v
+}
+func wh3_sip_next_u32(st *Wh3SipStream) uint32 {
+    if st.has_hi { st.has_hi = false; return st.cached_hi }
+    var w = wh3_sip_next_u64(st)
+    st.cached_hi = (w >> 32).(uint32)
+    st.has_hi = true
+    return (w & 0xFFFF_FFFF).(uint32)
+}
+func wh3_sip_uniform_pre(st *Wh3SipStream, m uint64, thresh uint64) uint64 {
+    if m <= 1 { return 0 }
+    for {
+        var x = wh3_sip_next_u32(st).(uint64)
+        var prod = x * m
+        if (prod & 0xFFFF_FFFF) >= thresh { return prod >> 32 }
+    }
+    return 0
+}
+func wh3_sip_uniform(st *Wh3SipStream, m uint64) uint64 {
+    if m <= 1 { return 0 }
+    return wh3_sip_uniform_pre(st, m, (0x1_0000_0000.(uint64)) % m)
+}
+#inline func wh3_make_inv42(d uint64) uint64 { return ((1.(uint64) << 42) + d - 1) / d }
+#inline func wh3_div_inv42(x uint64, inv42 uint64) uint64 { return (x * inv42) >> 42 }
+
+// Per-degree-class constants of the support sampler.
+type Wh3SupportClasses struct {
+    valid [3]bool
+    take [3][2]uint64
+    pre_thresh [3][6]uint64
+}
+func wh3_support_classes(pm *Wh3PcParams, cl *Wh3SupportClasses) bool {
+    var rule = *pm.rule
+    if rule.draw_w == 0 || rule.draw_w > 24 || rule.max_supp_deg == 0 || rule.max_supp_deg > 6 || 5 + rule.max_supp_deg * rule.draw_w > 128 {
+        return false
+    }
+    var w_pow32 = 1.(uint64) << rule.draw_w
+    var pops [2]uint64
+    pops[0] = pm.a; pops[1] = pm.p
+    var ds [3]uint64; var hs [3]uint64
+    ds[0] = rule.d0_a; hs[0] = rule.d0_p
+    ds[1] = rule.d1_a; hs[1] = rule.d1_p
+    ds[2] = rule.d2_a; hs[2] = 0
+    for var c uint64 = 0; c < 3 {
+        var d = ds[c]; var hp = hs[c]
+        cl.valid[c] = false
+        if !(d > pm.a || hp > pm.p || d + hp > rule.max_supp_deg) {
+            cl.valid[c] = true
+            cl.take[c][0] = d; cl.take[c][1] = hp
+            var ti uint64 = 0
+            for var seg uint64 = 0; seg < 2 {
+                for var j = pops[seg] - cl.take[c][seg]; j < pops[seg] {
+                    cl.pre_thresh[c][ti] = w_pow32 % (j + 1)
+                    ti += 1
+                    j += 1
+                }
+                seg += 1
+            }
+        }
+        c += 1
+    }
+    return true
+}
+
+// The sampler given the retry-0 hashes (lo_0 always; hi_0 if has_hi0).
+// Unused slots of out are SENTINEL; returns the degree, or -1.
+func wh3_sample_support_with(pm *Wh3PcParams, keys *Wh3PrfKeys, cl *Wh3SupportClasses, pkt_id uint32, out [*]uint32, start_retry uint64, lo_0 uint64, hi_0 uint64, has_hi0 bool) sint64 {
+    var rule = *pm.rule
+    var w_mask = (1.(uint64) << rule.draw_w) - 1
+    var bases [2]uint64; var pops [2]uint64
+    bases[0] = 0; bases[1] = pm.a
+    pops[0] = pm.a; pops[1] = pm.p
+    var fixed_sel = lo_0 & 0x1F
+    var class uint64 = 2
+    if fixed_sel < rule.sel_t0 { class = 0 } else if fixed_sel < rule.sel_t1 { class = 1 }
+    if !cl.valid[class] { return -1 }
+    for var retry = start_retry; retry < 16 {
+        var ctr_lo = pkt_id.(uint64) | (retry << 33)
+        var ctr_hi = ctr_lo | (1.(uint64) << 32)
+        var lo = lo_0
+        if retry != 0 { lo = wh3_siphash24_u64(keys.sup_k0, keys.sup_k1, ctr_lo) }
+        var hi uint64
+        if has_hi0 && retry == 0 { hi = hi_0 } else { hi = wh3_siphash24_u64(keys.sup_k0, keys.sup_k1, ctr_hi) }
+        var cnt uint64 = 0
+        var ok = true
+        for var seg uint64 = 0; seg < 2 && ok {
+            var base = bases[seg]
+            var m_pop = pops[seg]
+            var seg_start = cnt
+            for var j = m_pop - cl.take[class][seg]; j < m_pop {
+                var bit_off = 5 + cnt * rule.draw_w
+                var x_t uint64
+                if bit_off < 64 {
+                    x_t = lo >> bit_off
+                    if bit_off + rule.draw_w > 64 { x_t |= hi << (64 - bit_off) }
+                } else {
+                    x_t = hi >> (bit_off - 64)
+                }
+                x_t &= w_mask
+                var prod = x_t * (j + 1)
+                var r_mod = prod & w_mask
+                if r_mod < cl.pre_thresh[class][cnt] { ok = false; break }
+                var pos = ((base + (prod >> rule.draw_w)) & 0xFFFF_FFFF).(uint32)
+                var exists = false
+                for var q = seg_start; q < cnt { if out[q] == pos { exists = true }; q += 1 }
+                if exists { out[cnt] = (base + j).(uint32) } else { out[cnt] = pos }
+                cnt += 1
+                j += 1
+            }
+            seg += 1
+        }
+        if ok {
+            for var q = cnt; q < 6 { out[q] = WH3_SENTINEL; q += 1 }
+            return cnt.(sint64)
+        }
+        retry += 1
+    }
+    return -1
+}
+
+// The support columns of packet pkt_id (out has 6 slots); degree or -1.
+func wh3_sample_support(pm *Wh3PcParams, keys *Wh3PrfKeys, pkt_id uint32, out [*]uint32, start_retry uint64) sint64 {
+    var cl Wh3SupportClasses
+    if !wh3_support_classes(pm, *cl) { return -1 }
+    var lo_0 = wh3_siphash24_u64(keys.sup_k0, keys.sup_k1, pkt_id.(uint64))
+    return wh3_sample_support_with(pm, keys, *cl, pkt_id, out, start_retry, lo_0, 0, false)
+}
+
+// Batched support sampler: out is count*max_supp_deg columns for ids[i], or
+// id_base + i when ids is null.
+func wh3_sample_support_batch(pm *Wh3PcParams, keys *Wh3PrfKeys, ids [*]uint32, id_base uint32, count uint64, out [*]uint32) bool {
+    var cl Wh3SupportClasses
+    if !wh3_support_classes(pm, *cl) { return false }
+    var stride = pm.rule.max_supp_deg
+    var cols [6]uint32
+    for var i uint64 = 0; i < count {
+        var id uint32
+        if ids != null { id = ids[i] } else { id = id_base + (i & 0xFFFF_FFFF).(uint32) }
+        var lo = wh3_siphash24_u64(keys.sup_k0, keys.sup_k1, id.(uint64))
+        var hi = wh3_siphash24_u64(keys.sup_k0, keys.sup_k1, id.(uint64) | (1.(uint64) << 32))
+        if wh3_sample_support_with(pm, keys, *cl, id, cols.data, 0, lo, hi, true) < 0 { return false }
+        for var q uint64 = 0; q < stride { out[i * stride + q] = cols[q]; q += 1 }
+        i += 1
+    }
+    return true
+}
+
+// Output of the precode/tag builder.
+type Wh3Precode struct {
+    offsets Wh3VecU32      // CSR row offsets, s+1
+    cols Wh3VecU32         // CSR columns, nnz
+    tag_coords_3 Wh3VecU8  // 3 tag coordinates per column, 3n
+    tag_a Wh3VecU64        // 3*tag_m heavy tags, first 48-bit mask
+    tag_b Wh3VecU64        //                   second mask
+}
+func wh3_precode_free(p *Wh3Precode) void {
+    wh3_v32_free(*p.offsets); wh3_v32_free(*p.cols); wh3_v8_free(*p.tag_coords_3)
+    wh3_v64_free(*p.tag_a); wh3_v64_free(*p.tag_b)
+}
+func wh3_precode_clone(dst *Wh3Precode, src *Wh3Precode) void {
+    wh3_v32_resize(*dst.offsets, 0, 0); wh3_v32_reserve(*dst.offsets, src.offsets.n)
+    wh3_copy(dst.offsets.p, src.offsets.p, src.offsets.n * 4); dst.offsets.n = src.offsets.n
+    wh3_v32_resize(*dst.cols, 0, 0); wh3_v32_reserve(*dst.cols, src.cols.n)
+    wh3_copy(dst.cols.p, src.cols.p, src.cols.n * 4); dst.cols.n = src.cols.n
+    wh3_v8_resize(*dst.tag_coords_3, 0, 0); wh3_v8_reserve(*dst.tag_coords_3, src.tag_coords_3.n)
+    wh3_copy(dst.tag_coords_3.p, src.tag_coords_3.p, src.tag_coords_3.n); dst.tag_coords_3.n = src.tag_coords_3.n
+    wh3_v64_resize(*dst.tag_a, 0, 0); wh3_v64_reserve(*dst.tag_a, src.tag_a.n)
+    wh3_copy(dst.tag_a.p, src.tag_a.p, src.tag_a.n * 8); dst.tag_a.n = src.tag_a.n
+    wh3_v64_resize(*dst.tag_b, 0, 0); wh3_v64_reserve(*dst.tag_b, src.tag_b.n)
+    wh3_copy(dst.tag_b.p, src.tag_b.p, src.tag_b.n * 8); dst.tag_b.n = src.tag_b.n
+}
+
+// Resumable build_precode_and_tags: the same computation in bounded slices.
+type Wh3PrecodeJob struct {
+    pm Wh3PcParams
+    keys Wh3PrfKeys
+    phase uint64
+    i uint64
+    rng Wh3SipStream
+    col_rows Wh3VecU32
+    row_deg Wh3VecU32
+    lattice bool // tag state: Lattice (else Start)
+    sb [3][128]uint8
+    u uint64
+    v uint64
+    w uint64
+    dx uint64
+    dy uint64
+    dz uint64
+}
+
+const WH3_COST_GEN sint64 = 14
+const WH3_COST_FILL sint64 = 4
+const WH3_COST_TAG sint64 = 6
+
+// Items of a loop over i..n that fit in budget, at least one.
+func wh3_chunk_end(i uint64, n uint64, budget *sint64, cost sint64) uint64 {
+    var c = cost
+    if c < 1 { c = 1 }
+    var room = budget.* / c
+    if room < 1 { room = 1 }
+    var hi = n
+    if room.(uint64) < n - i { hi = i + room.(uint64) }
+    budget.* -= (hi - i).(sint64) * cost
+    return hi
+}
+
+func wh3_precode_job_init(job *Wh3PrecodeJob, pm *Wh3PcParams, keys *Wh3PrfKeys) void {
+    job.* = {0}
+    job.pm = pm.*
+    job.keys = keys.*
+    wh3_sip_init(*job.rng, keys.chk_k0, keys.chk_k1)
+}
+func wh3_precode_job_free(job *Wh3PrecodeJob) void {
+    wh3_v32_free(*job.col_rows); wh3_v32_free(*job.row_deg)
+}
+
+// Runs until budget is spent (at least one item). Returns 1 done ok, 0 done
+// failed, -1 pending.
+func wh3_precode_job_step(job *Wh3PrecodeJob, out *Wh3Precode, budget *sint64) sint64 {
+    var n = job.pm.n
+    var s = job.pm.s
+    var max_d = job.pm.c0 + job.pm.c1
+    for {
+        if job.phase == 0 {
+            wh3_v32_resize(*job.col_rows, 0, 0); wh3_v32_resize(*job.col_rows, n * max_d, 0)
+            wh3_v32_resize(*job.row_deg, 0, 0); wh3_v32_resize(*job.row_deg, s, 0)
+            job.phase = 1; job.i = 0
+        } else if job.phase == 1 {
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, n, budget, WH3_COST_GEN)
+            wh3_precode_gen_cols(job, lo, hi)
+            job.i = hi
+            if hi == n { job.phase = 2 }
+        } else if job.phase == 2 {
+            var rd = job.row_deg.p
+            wh3_v32_resize(*out.offsets, 0, 0); wh3_v32_resize(*out.offsets, s + 1, 0)
+            var total uint32 = 0
+            for var r uint64 = 0; r < s {
+                var d = rd[r]
+                out.offsets.p[r] = total
+                rd[r] = total
+                total += d
+                r += 1
+            }
+            out.offsets.p[s] = total
+            wh3_v32_resize(*out.cols, 0, 0); wh3_v32_resize(*out.cols, total.(uint64), 0)
+            budget.* -= s.(sint64) * 2 + total.(sint64)
+            job.phase = 3; job.i = 0
+        } else if job.phase == 3 {
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, n, budget, WH3_COST_FILL)
+            var cr = job.col_rows.p
+            var rd = job.row_deg.p
+            var oc = out.cols.p
+            for var i = lo; i < hi {
+                for var q uint64 = 0; q < max_d {
+                    var r = cr[i * max_d + q]
+                    if r == WH3_SENTINEL { break }
+                    oc[rd[r]] = i.(uint32)
+                    rd[r] += 1
+                    q += 1
+                }
+                i += 1
+            }
+            job.i = hi
+            if hi == n {
+                wh3_v32_free(*job.col_rows); wh3_v32_free(*job.row_deg)
+                job.phase = 4
+            }
+        } else if job.phase == 4 {
+            if !wh3_precode_tags_start(job, out) { return 0 }
+            budget.* -= 3 * job.pm.tag_m.(sint64) * 20
+            job.i = 0
+            job.phase = 5
+            if !job.lattice { return 1 }
+        } else {
+            var lo = job.i
+            var hi = wh3_chunk_end(lo, n, budget, WH3_COST_TAG)
+            wh3_precode_tags_run(job, out, lo, hi)
+            job.i = hi
+            if hi == n { job.lattice = false; return 1 }
+        }
+        if budget.* <= 0 { return -1 }
+    }
+    return -1
+}
+
+#inline func wh3_b(c bool) uint64 { if c { return 1 }; return 0 }
+
+func wh3_precode_gen_cols(job *Wh3PrecodeJob, lo uint64, hi uint64) void {
+    var pm = *job.pm
+    var rng = *job.rng
+    var col_rows = job.col_rows.p
+    var row_deg = job.row_deg.p
+    var max_d = pm.c0 + pm.c1
+    if pm.c0 == 2 && pm.c1 == 1 && pm.s >= 4 && pm.s <= 32768 {
+        var bias_225 = pm.k >= 769 && pm.k <= 2048
+        var s0 = pm.s; var s1 = pm.s - 1; var s2 = pm.s - 2
+        for var i = lo; i < hi {
+            var w = wh3_sip_next_u64(rng)
+            var has3 uint64; var r0 uint64; var r1 uint64; var r2 uint64
+            if bias_225 {
+                has3 = wh3_b((w >> 62) == 3)
+                r0 = ((w & 0xFFFFF) * s0) >> 20
+                r1 = (((w >> 20) & 0x1FFFFF) * s1) >> 21
+            } else {
+                has3 = w >> 63
+                r0 = ((w & 0x1FFFFF) * s0) >> 21
+                r1 = (((w >> 21) & 0x1FFFFF) * s1) >> 21
+            }
+            r1 += wh3_b(r1 >= r0)
+            if bias_225 { r2 = (((w >> 41) & 0x1FFFFF) * s2) >> 21 } else { r2 = (((w >> 42) & 0x1FFFFF) * s2) >> 21 }
+            var lo01 = wh3_min(r0, r1); var hi01 = wh3_max(r0, r1)
+            r2 += wh3_b(r2 >= lo01)
+            r2 += wh3_b(r2 >= hi01)
+            var cr = col_rows + i * 3
+            cr[0] = r0.(uint32); cr[1] = r1.(uint32)
+            if has3 != 0 { cr[2] = r2.(uint32) } else { cr[2] = WH3_SENTINEL }
+            row_deg[r0] += 1; row_deg[r1] += 1
+            if has3 != 0 { row_deg[r2] += 1 }
+            i += 1
+        }
+    } else if (pm.c0 == 3 || pm.c0 == 4) && pm.c1 == 1 && pm.s >= 8 && pm.s <= 128 {
+        var s0 = pm.s; var s1 = s0 - 1; var s2 = s0 - 2; var s3 = s0 - 3; var s4 = s0 - 4
+        for var i = lo; i < hi {
+            var w = wh3_sip_next_u64(rng)
+            var extra = w >> 63
+            var draws = pm.c0 + extra
+            var r0 = ((w & 0xFFF) * s0) >> 12
+            var r1 = (((w >> 12) & 0xFFF) * s1) >> 12
+            r1 += wh3_b(r1 >= r0)
+            var a0 = wh3_min(r0, r1); var a1 = wh3_max(r0, r1)
+            var r2 = (((w >> 24) & 0xFFF) * s2) >> 12
+            r2 += wh3_b(r2 >= a0); r2 += wh3_b(r2 >= a1)
+            var b0 = a0; var b1 = a1; var b2 = r2; var t uint64
+            if b2 < b1 {
+                t = b1; b1 = b2; b2 = t
+                if b1 < b0 { t = b0; b0 = b1; b1 = t }
+            }
+            var r3 = (((w >> 36) & 0xFFF) * s3) >> 12
+            r3 += wh3_b(r3 >= b0); r3 += wh3_b(r3 >= b1); r3 += wh3_b(r3 >= b2)
+            var cr = col_rows + i * max_d
+            cr[0] = r0.(uint32); cr[1] = r1.(uint32); cr[2] = r2.(uint32)
+            row_deg[r0] += 1; row_deg[r1] += 1; row_deg[r2] += 1
+            if draws >= 4 { cr[3] = r3.(uint32); row_deg[r3] += 1 } else { cr[3] = WH3_SENTINEL }
+            if max_d >= 5 {
+                if draws >= 5 {
+                    var c0s = b0; var c1s = b1; var c2s = b2; var c3s = r3
+                    if c3s < c2s {
+                        t = c2s; c2s = c3s; c3s = t
+                        if c2s < c1s {
+                            t = c1s; c1s = c2s; c2s = t
+                            if c1s < c0s { t = c0s; c0s = c1s; c1s = t }
+                        }
+                    }
+                    var r4 = (((w >> 48) & 0xFFF) * s4) >> 12
+                    r4 += wh3_b(r4 >= c0s); r4 += wh3_b(r4 >= c1s); r4 += wh3_b(r4 >= c2s); r4 += wh3_b(r4 >= c3s)
+                    cr[4] = r4.(uint32); row_deg[r4] += 1
+                } else {
+                    cr[4] = WH3_SENTINEL
+                }
+            }
+            i += 1
+        }
+    } else if pm.c0 == 5 && pm.c1 == 1 && pm.s >= 8 && pm.s <= 128 {
+        var s0 = pm.s; var s1 = s0 - 1; var s2 = s0 - 2; var s3 = s0 - 3; var s4 = s0 - 4; var s5 = s0 - 5
+        for var i = lo; i < hi {
+            var w = wh3_sip_next_u64(rng)
+            var extra = w >> 63
+            var draws = 5 + extra
+            var r0 = ((w & 0x3FF) * s0) >> 10
+            var r1 = (((w >> 10) & 0x3FF) * s1) >> 10
+            r1 += wh3_b(r1 >= r0)
+            var a0 = wh3_min(r0, r1); var a1 = wh3_max(r0, r1)
+            var r2 = (((w >> 20) & 0x3FF) * s2) >> 10
+            r2 += wh3_b(r2 >= a0); r2 += wh3_b(r2 >= a1)
+            var b0 = a0; var b1 = a1; var b2 = r2; var t uint64
+            if b2 < b1 {
+                t = b1; b1 = b2; b2 = t
+                if b1 < b0 { t = b0; b0 = b1; b1 = t }
+            }
+            var r3 = (((w >> 30) & 0x3FF) * s3) >> 10
+            r3 += wh3_b(r3 >= b0); r3 += wh3_b(r3 >= b1); r3 += wh3_b(r3 >= b2)
+            var c0s = b0; var c1s = b1; var c2s = b2; var c3s = r3
+            if c3s < c2s {
+                t = c2s; c2s = c3s; c3s = t
+                if c2s < c1s {
+                    t = c1s; c1s = c2s; c2s = t
+                    if c1s < c0s { t = c0s; c0s = c1s; c1s = t }
+                }
+            }
+            var r4 = (((w >> 40) & 0x3FF) * s4) >> 10
+            r4 += wh3_b(r4 >= c0s); r4 += wh3_b(r4 >= c1s); r4 += wh3_b(r4 >= c2s); r4 += wh3_b(r4 >= c3s)
+            var cr = col_rows + i * max_d
+            cr[0] = r0.(uint32); cr[1] = r1.(uint32); cr[2] = r2.(uint32); cr[3] = r3.(uint32); cr[4] = r4.(uint32)
+            row_deg[r0] += 1; row_deg[r1] += 1; row_deg[r2] += 1; row_deg[r3] += 1; row_deg[r4] += 1
+            if max_d >= 6 {
+                if draws >= 6 {
+                    var d0s = c0s; var d1s = c1s; var d2s = c2s; var d3s = c3s; var d4s = r4
+                    if d4s < d3s {
+                        t = d3s; d3s = d4s; d4s = t
+                        if d3s < d2s {
+                            t = d2s; d2s = d3s; d3s = t
+                            if d2s < d1s {
+                                t = d1s; d1s = d2s; d2s = t
+                                if d1s < d0s { t = d0s; d0s = d1s; d1s = t }
+                            }
+                        }
+                    }
+                    var r5 = (((w >> 50) & 0x3FF) * s5) >> 10
+                    r5 += wh3_b(r5 >= d0s); r5 += wh3_b(r5 >= d1s); r5 += wh3_b(r5 >= d2s); r5 += wh3_b(r5 >= d3s); r5 += wh3_b(r5 >= d4s)
+                    cr[5] = r5.(uint32); row_deg[r5] += 1
+                } else {
+                    cr[5] = WH3_SENTINEL
+                }
+            }
+            i += 1
+        }
+    } else if pm.c0 >= 6 && pm.c0 <= 11 && pm.c1 == 1 && pm.s >= 16 && pm.s <= 64 {
+        // 2-word branchless Lehmer unranking (10-bit chunks), K <= 63.
+        var sorted [12]uint64
+        for var i = lo; i < hi {
+            var w0 = wh3_sip_next_u64(rng)
+            var w1 = wh3_sip_next_u64(rng)
+            var extra = w1 >> 63
+            var draws = pm.c0 + extra
+            var cr = col_rows + i * max_d
+            for var d uint64 = 0; d < draws {
+                var chunk10 uint64
+                if d < 6 { chunk10 = (w0 >> (d * 10)) & 0x3FF } else { chunk10 = (w1 >> ((d - 6) * 10)) & 0x3FF }
+                var r = (chunk10 * (pm.s - d)) >> 10
+                for var q uint64 = 0; q < d { r += wh3_b(r >= sorted[q]); q += 1 }
+                cr[d] = r.(uint32)
+                row_deg[r] += 1
+                var pos = d
+                for pos > 0 && sorted[pos - 1] > r { sorted[pos] = sorted[pos - 1]; pos -= 1 }
+                sorted[pos] = r
+                d += 1
+            }
+            if extra == 0 { cr[pm.c0] = WH3_SENTINEL }
+            i += 1
+        }
+    } else {
+        var c1_mask = (1.(uint64) << pm.c1) - 1
+        for var i = lo; i < hi {
+            var bits = wh3_sip_next_u32(rng).(uint64) & c1_mask
+            var extra uint64
+            if pm.c1 <= 2 { extra = (bits & 1) + ((bits >> 1) & 1) } else { extra = wh3_popcnt(bits) }
+            var draws = pm.s
+            if pm.c0 + extra <= pm.s { draws = pm.c0 + extra }
+            var cr = col_rows + i * max_d
+            var cnt uint64 = 0
+            for var j = pm.s - draws; j < pm.s {
+                var pos = wh3_sip_uniform(rng, j + 1).(uint32)
+                var dup = false
+                for var q uint64 = 0; q < cnt { if cr[q] == pos { dup = true }; q += 1 }
+                var r = pos
+                if dup { r = j.(uint32) }
+                cr[cnt] = r
+                cnt += 1
+                row_deg[r] += 1
+                j += 1
+            }
+            for var q = cnt; q < max_d { cr[q] = WH3_SENTINEL; q += 1 }
+            i += 1
+        }
+    }
+}
+
+#inline func wh3_gcd(a0 uint64, b0 uint64) uint64 {
+    var a = a0; var b = b0
+    for b != 0 { var t = a % b; a = b; b = t }
+    return a
+}
+
+// Heavy tags, then the tag-coordinate generator setup.
+func wh3_precode_tags_start(job *Wh3PrecodeJob, out *Wh3Precode) bool {
+    var pm = *job.pm
+    var n = pm.n
+    var m = pm.tag_m
+    var m3 = 3 * m
+    var invm = wh3_make_inv42(m)
+    var rng Wh3SipStream
+    wh3_sip_init(*rng, job.keys.tag_k0, job.keys.tag_k1)
+    var h_mask = (1.(uint64) << pm.h) - 1
+    wh3_v64_resize(*out.tag_a, 0, 0); wh3_v64_resize(*out.tag_a, m3, 0)
+    wh3_v64_resize(*out.tag_b, 0, 0); wh3_v64_resize(*out.tag_b, m3, 0)
+    for var t uint64 = 0; t < m3 {
+        if pm.h <= 32 {
+            var w0 = wh3_sip_next_u64(*rng)
+            out.tag_a.p[t] = w0 & h_mask
+            out.tag_b.p[t] = (w0 >> pm.h) & h_mask
+        } else {
+            var w0 = wh3_sip_next_u64(*rng)
+            var w1 = wh3_sip_next_u64(*rng)
+            out.tag_a.p[t] = w0 & h_mask
+            out.tag_b.p[t] = ((w0 >> 48) | (w1 << 16)) & h_mask
+        }
+        t += 1
+    }
+    wh3_v8_resize(*out.tag_coords_3, 0, 0); wh3_v8_resize(*out.tag_coords_3, 3 * n, 0)
+    var tc = out.tag_coords_3.p
+    assert(pm.tag_dim == 3, "wh3: tag_dim 2 is not used by WHV3K001")
+    var m2 = m * m
+    var pop = m2 * m
+    var inv2 = wh3_make_inv42(m2)
+    var pop_thresh = (0x1_0000_0000.(uint64)) % pop
+    if pm.n <= 200 {
+        var hcap uint64 = 512
+        if pm.n <= 128 { hcap = 256 }
+        var hmask = hcap - 1
+        var htab [512]uint32
+        for var q uint64 = 0; q < hcap { htab[q] = 0xFFFF_FFFF; q += 1 }
+        for var i uint64 = 0; i < n {
+            var j uint64
+            for {
+                j = wh3_sip_uniform_pre(*rng, pop, pop_thresh)
+                var slot = (((j * 0x9E3779B1) & 0xFFFF_FFFF) * hcap >> 32) & hmask
+                var dup = false
+                for {
+                    var cur = htab[slot]
+                    if cur == 0xFFFF_FFFF { htab[slot] = j.(uint32); break }
+                    if cur.(uint64) == j { dup = true; break }
+                    slot = (slot + 1) & hmask
+                }
+                if !dup { break }
+            }
+            var x = wh3_div_inv42(j, inv2)
+            var rem = j - x * m2
+            var y = wh3_div_inv42(rem, invm)
+            var z = rem - y * m
+            tc[i * 3] = x.(uint8); tc[i * 3 + 1] = y.(uint8); tc[i * 3 + 2] = z.(uint8)
+            i += 1
+        }
+        job.lattice = false
+    } else {
+        if m < 2 || m > 128 { return false }
+        for var q uint64 = 0; q < m {
+            job.sb[0][q] = q.(uint8); job.sb[1][q] = q.(uint8); job.sb[2][q] = q.(uint8)
+            q += 1
+        }
+        for var kk = m - 1; kk >= 1 {
+            var j0 = wh3_sip_uniform(*rng, kk + 1)
+            var t = job.sb[0][kk]; job.sb[0][kk] = job.sb[0][j0]; job.sb[0][j0] = t
+            var j1 = wh3_sip_uniform(*rng, kk + 1)
+            t = job.sb[1][kk]; job.sb[1][kk] = job.sb[1][j1]; job.sb[1][j1] = t
+            var j2 = wh3_sip_uniform(*rng, kk + 1)
+            t = job.sb[2][kk]; job.sb[2][kk] = job.sb[2][j2]; job.sb[2][j2] = t
+            kk -= 1
+        }
+        job.u = wh3_sip_uniform(*rng, m)
+        job.v = wh3_sip_uniform(*rng, m)
+        job.w = wh3_sip_uniform(*rng, m)
+        if m > 2 { job.dx = 1 + wh3_sip_uniform(*rng, m - 1) } else { job.dx = 1 }
+        if m > 2 { job.dy = 1 + wh3_sip_uniform(*rng, m - 1) } else { job.dy = 1 }
+        if m > 2 { job.dz = 1 + wh3_sip_uniform(*rng, m - 1) } else { job.dz = 1 }
+        for wh3_gcd(job.dz, m) != 1 {
+            job.dz += 1
+            if job.dz >= m { job.dz = 1 }
+        }
+        job.lattice = true
+    }
+    job.rng = rng
+    return true
+}
+
+#inline func wh3_addm(a uint64, b uint64, m uint64) uint64 {
+    var r = a + b
+    if r >= m { return r - m }
+    return r
+}
+
+func wh3_precode_tags_run(job *Wh3PrecodeJob, out *Wh3Precode, lo uint64, hi uint64) void {
+    if !job.lattice { return }
+    var m = job.pm.tag_m
+    var tc = out.tag_coords_3.p
+    var sb0 = job.sb[0].data; var sb1 = job.sb[1].data; var sb2 = job.sb[2].data
+    var dx = job.dx; var dy = job.dy; var dz = job.dz
+    var u = job.u; var v = job.v; var w = job.w
+    var small = job.pm.n <= 8192
+    for var i = lo; i < hi {
+        var u1 = wh3_addm(wh3_addm(u, sb0[v].(uint64), m), sb1[w].(uint64), m)
+        var v1 = wh3_addm(wh3_addm(v, sb2[w].(uint64), m), sb0[u1].(uint64), m)
+        var w1 = wh3_addm(wh3_addm(w, sb1[u1].(uint64), m), sb2[v1].(uint64), m)
+        if small {
+            var u2 = wh3_addm(wh3_addm(u1, sb2[v1].(uint64), m), sb0[w1].(uint64), m)
+            var v2 = wh3_addm(wh3_addm(v1, sb1[w1].(uint64), m), sb2[u2].(uint64), m)
+            tc[i * 3] = u2.(uint8); tc[i * 3 + 1] = v2.(uint8)
+        } else {
+            tc[i * 3] = u1.(uint8); tc[i * 3 + 1] = v1.(uint8)
+        }
+        tc[i * 3 + 2] = w1.(uint8)
+        w += dz
+        var cy = wh3_b(w >= m)
+        w -= cy * m
+        v += dy + cy
+        var cx = wh3_b(v >= m)
+        v -= cx * m
+        u += dx + cx
+        if u >= m { u -= m }
+        i += 1
+    }
+    job.u = u; job.v = v; job.w = w
+}
+
+// build_precode_and_tags, run to completion.
+func wh3_build_precode_and_tags(pm *Wh3PcParams, keys *Wh3PrfKeys, out *Wh3Precode) bool {
+    var job Wh3PrecodeJob
+    wh3_precode_job_init(*job, pm, keys)
+    var r sint64 = -1
+    for r < 0 {
+        var budget sint64 = 0x7FFF_FFFF_FFFF_FFFF
+        r = wh3_precode_job_step(*job, out, *budget)
+    }
+    wh3_precode_job_free(*job)
+    return r == 1
+}

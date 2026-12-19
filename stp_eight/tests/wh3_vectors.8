@@ -1,0 +1,406 @@
+// Wirehair V3 (WHV3K001) vectors, mirroring stp_rust/tests/wirehair3_vectors.rs:
+// the golden files, upstream boundary digests, byte-exact boundary packets,
+// decode witnesses and bad-seed witnesses. Run from the repository root:
+//   sh 8.exe stp_eight/tests/wh3_vectors.8 -out /tmp/wh3_vectors && /tmp/wh3_vectors
+using #import _ "../stp/wirehair3/wirehair3"
+using #import _ "wh3_util"
+#import fmt "format"
+#import files "files"
+#import os "os"
+
+const DATA = "stp_rust/tests/data/wirehair3"
+
+var failures uint64 = 0
+func fail(what string) void {
+    failures += 1
+    if failures <= 40 { fmt.Println("FAIL {}", what) }
+}
+
+// ---- Golden files.
+type Golden struct {
+    k uint64
+    s uint64
+    seed uint64
+    len uint64
+    msgseed uint64
+    desc [32]uint8
+    final_bytes uint64
+    npk uint64
+    pk_id Wh3VecU64
+    pk_len Wh3VecU64
+    pk_fnv Wh3VecU64      // used when pk_hex_off == ~0
+    pk_hex_off Wh3VecU64  // offset of the hex bytes in the file, or ~0
+    ndec uint64
+    dec_used Wh3VecU64
+    dec_ids_off Wh3VecU64
+    dec_ids_end Wh3VecU64
+    dec_name_off Wh3VecU64
+}
+
+func golden_parse(b []uint8, g *Golden) void {
+    var c Cur
+    c.b = b.data; c.n = b.count.(uint64); c.i = 0
+    for !cur_eof(*c) {
+        if cur_peek(*c) == '#' { cur_skip_line(*c); continue }
+        var w0 = cur_word_start(*c)
+        var key = cur_word(*c)
+        if key == 1 && c.b[w0] == 'K' { g.k = cur_uint(*c) }
+        else if key == 1 && c.b[w0] == 'S' { g.s = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "seed") { g.seed = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "len") { g.len = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "msg_xorshift") { g.msgseed = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "desc") {
+            cur_spaces(*c)
+            for var i uint64 = 0; i < 32 { g.desc[i] = cur_hexbyte(*c); i += 1 }
+        } else if cur_word_is(*c, w0, "req") {
+            // ... final_block_bytes=N ...
+            for !cur_eof(*c) && cur_peek(*c) != '\n' {
+                var s0 = cur_word_start(*c)
+                var l = cur_word(*c)
+                if l > 18 && cur_word_is_prefix(*c, s0, "final_block_bytes=") {
+                    var v uint64 = 0
+                    for var q = s0 + 18; q < s0 + l { v = v * 10 + (c.b[q] - '0').(uint64); q += 1 }
+                    g.final_bytes = v
+                }
+            }
+        } else if cur_word_is(*c, w0, "pkt") {
+            wh3_v64_push(*g.pk_id, cur_uint(*c))
+            wh3_v64_push(*g.pk_len, cur_uint(*c))
+            cur_spaces(*c)
+            if cur_word_is_prefix(*c, c.i, "fnv:") {
+                c.i += 4
+                var v uint64 = 0
+                for var q uint64 = 0; q < 8 { v = (v << 8) | cur_hexbyte(*c).(uint64); q += 1 }
+                wh3_v64_push(*g.pk_fnv, v)
+                wh3_v64_push(*g.pk_hex_off, 0xFFFF_FFFF_FFFF_FFFF)
+            } else {
+                wh3_v64_push(*g.pk_fnv, 0)
+                wh3_v64_push(*g.pk_hex_off, c.i)
+            }
+            g.npk += 1
+        } else if cur_word_is(*c, w0, "decode") {
+            cur_spaces(*c)
+            wh3_v64_push(*g.dec_name_off, c.i)
+            cur_word(*c)
+            cur_spaces(*c)
+            c.i += 5 // used=
+            wh3_v64_push(*g.dec_used, cur_uint(*c))
+            cur_spaces(*c)
+            c.i += 4 // ids=
+            wh3_v64_push(*g.dec_ids_off, c.i)
+            for !cur_eof(*c) && cur_peek(*c) != '\n' { c.i += 1 }
+            wh3_v64_push(*g.dec_ids_end, c.i)
+            g.ndec += 1
+        }
+        cur_skip_line(*c)
+    }
+}
+
+func check_golden(path string, nfiles *uint64, npk *uint64, ndec *uint64) void {
+    var ok = false
+    var b = files.ReadAll(path, ok: *ok, limit: 1 << 30)
+    if !ok { fail(path); return }
+    var g Golden
+    golden_parse(b, *g)
+    if g.s % 64 != 0 || g.k > 60000 { return }
+    nfiles.* += 1
+    var msg = message(g.msgseed, g.len)
+    var desc Wh3Descriptor
+    if wh3_descriptor_new(*desc, g.len, g.s.(uint32), g.seed.(uint32)) != WH3_OK { fail(fmt.Sprint("{} descriptor", path)); return }
+    var ser [32]uint8
+    wh3_descriptor_serialize(*desc, ser.data)
+    for var i uint64 = 0; i < 32 { if ser[i] != g.desc[i] { fail(fmt.Sprint("{} desc bytes", path)); break }; i += 1 }
+    var d2 Wh3Descriptor
+    if wh3_descriptor_validate(*d2, g.desc.data, 32) != WH3_OK || !wh3_descriptor_eq(*d2, *desc) { fail(fmt.Sprint("{} validate", path)) }
+    if desc.block_count.(uint64) != g.k { fail(fmt.Sprint("{} K", path)) }
+    if desc.final_block_bytes.(uint64) != g.final_bytes { fail(fmt.Sprint("{} final bytes", path)) }
+    var enc Wh3Encoder
+    var e = wh3_encoder_new(*enc, *desc, msg.p, g.len)
+    if e != WH3_OK { fail(fmt.Sprint("{} encoder {}", path, wh3_error_name(e))); return }
+    var out = wh3_alloc(g.s).([*]uint8)
+    var bad uint64 = 0
+    for var i uint64 = 0; i < g.npk {
+        var len uint64 = 0
+        var r = wh3_encoder_emit_packet_into(*enc, g.pk_id.p[i].(uint32), out, g.s, *len)
+        var good = r == WH3_OK && len == g.pk_len.p[i]
+        if good {
+            if g.pk_hex_off.p[i] == 0xFFFF_FFFF_FFFF_FFFF {
+                good = fnv1a64(out, len) == g.pk_fnv.p[i]
+            } else {
+                var c Cur
+                c.b = b.data; c.n = b.count.(uint64); c.i = g.pk_hex_off.p[i]
+                for var q uint64 = 0; q < len { if cur_hexbyte(*c) != out[q] { good = false; break }; q += 1 }
+            }
+        }
+        if !good {
+            bad += 1
+            if bad <= 3 { fail(fmt.Sprint("{} pkt {}", path, g.pk_id.p[i])) }
+        }
+        npk.* += 1
+        i += 1
+    }
+    wh3_encoder_free(*enc)
+    // Decodes: ids pushed in order; Decoded exactly at push `used`.
+    var ids Wh3VecU32
+    var rec = wh3_alloc(g.len).([*]uint8)
+    for var di uint64 = 0; di < g.ndec {
+        ids.n = 0
+        var c Cur
+        c.b = b.data; c.n = g.dec_ids_end.p[di]; c.i = g.dec_ids_off.p[di]
+        for c.i < c.n {
+            wh3_v32_push(*ids, cur_uint(*c).(uint32))
+            if c.i < c.n && c.b[c.i] == ',' { c.i += 1 }
+        }
+        var res = run_decode(*desc, msg.p, g.len, ids.p, ids.n, 0, rec)
+        if res != g.dec_used.p[di] { fail(fmt.Sprint("{} decode #{} decoded at {} want {}", path, di, res, g.dec_used.p[di])) }
+        ndec.* += 1
+        di += 1
+    }
+    wh3_free(rec, g.len)
+    wh3_v32_free(*ids)
+    wh3_free(out, g.s)
+    wh3_v8_free(*msg)
+}
+
+// ---- Upstream catid/wirehair 431f9c4 checks (Rust upstream_* tests).
+func upstream_fill_pattern(len uint64, seed uint64) Wh3VecU8 {
+    var s = seed ^ 0x9E3779B97F4A7C15
+    var m Wh3VecU8
+    wh3_v8_resize(*m, len, 0)
+    var i uint64 = 0
+    for i + 8 <= len { wh3_put_le(m.p + i, splitmix64(*s), 8); i += 8 }
+    for i < len { m.p[i] = ((i * 73 + seed) & 0xFF).(uint8); i += 1 }
+    return m
+}
+func upstream_digest64(d [*]uint8, n uint64) uint64 {
+    var h = 0x243F6A8885A308D3.(uint64) ^ n
+    for var i uint64 = 0; i < n {
+        h ^= d[i].(uint64)
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+        i += 1
+    }
+    return h ^ (h >> 31)
+}
+
+const NBOUND = 21
+func upstream_boundaries() void {
+    var bk = [NBOUND]uint32{2, 16, 48, 49, 63, 64, 128, 129, 256, 512, 513, 1024, 1025, 2048, 4096, 4097, 16384, 16385, 58368, 58369, 60000}
+    var bs = [NBOUND]uint32{0x20261214, 0x20261206, 0x20261226, 0x20261227, 0x20261229, 0x20261256, 0x20261296, 0x20261297, 0x20261316, 0x20261016, 0x20261017, 0x20261616, 0x20261617, 0x20261a16, 0x20260216, 0x20260217, 0x20265216, 0x20265217, 0x2026f616, 0x2026f617, 0x2026f876}
+    var bw = [NBOUND]uint64{0xef0c904df61eb60b, 0x1793c8e47f48b224, 0xaea3af7768c0bd07, 0xec488ba365ac2170, 0xc488855e5ce98fe1, 0xf1a3933dd69c62b7, 0x7c7affec9ceabee7, 0x1ff18b36589de2ee, 0x8641366496b2d007, 0x0bffd354a4a6d79f, 0x9e34af3d40b58fce, 0x8f325eadf7124536, 0xdc10678288561f40, 0x5483125f4c705477, 0x7a9c3796791298c2, 0xf232470651d981ab, 0x9eb753bafb7e0967, 0x77a1b9238cb9e36a, 0x852715defbfbcb14, 0x14b845f7c1839200, 0x8ad75523c508c00e}
+    for var b uint64 = 0; b < NBOUND {
+        var k = bk[b].(uint64)
+        var msg = upstream_fill_pattern(k * 64, 0xF00D0000 ^ k)
+        var desc Wh3Descriptor
+        var enc Wh3Encoder
+        if wh3_descriptor_new(*desc, k * 64, 64, bs[b]) != WH3_OK || wh3_encoder_new(*enc, *desc, msg.p, k * 64) != WH3_OK {
+            fail(fmt.Sprint("boundary K={} setup", k))
+        } else {
+            var reps [256]uint8
+            var ids = [4]uint32{k.(uint32), (k + 1).(uint32), (k + 17).(uint32), 0xFFFF_FFFF}
+            for var r uint64 = 0; r < 4 {
+                var n uint64 = 0
+                if wh3_encoder_emit_repair_into(*enc, ids[r], reps.data + r * 64, 64, *n) != WH3_OK { fail(fmt.Sprint("boundary K={} repair", k)) }
+                r += 1
+            }
+            if upstream_digest64(reps.data, 256) != bw[b] { fail(fmt.Sprint("boundary K={} digest", k)) }
+            wh3_encoder_free(*enc)
+        }
+        wh3_v8_free(*msg)
+        b += 1
+    }
+}
+
+func byte_exact_one(k uint64, s uint64, mb uint64, dhex string, ids [*]uint32, hexes [*]string, n uint64) void {
+    var msg Wh3VecU8
+    wh3_v8_resize(*msg, mb, 0)
+    for var j uint64 = 0; j < mb { msg.p[j] = ((j * 131 + k * 17 + s) & 0xFF).(uint8); j += 1 }
+    var desc Wh3Descriptor
+    if wh3_descriptor_new(*desc, mb, s.(uint32), 0) != WH3_OK { fail("byte-exact descriptor"); return }
+    var ser [32]uint8
+    wh3_descriptor_serialize(*desc, ser.data)
+    var dh = unhex(dhex)
+    if !wh3_bytes_eq(ser.data, dh.p, 32) { fail(fmt.Sprint("byte-exact K={} descriptor", k)) }
+    var enc Wh3Encoder
+    if wh3_encoder_new(*enc, *desc, msg.p, mb) != WH3_OK { fail("byte-exact encoder"); return }
+    var buf [64]uint8
+    for var i uint64 = 0; i < n {
+        var len uint64 = 0
+        var h = unhex(hexes[i])
+        if wh3_encoder_emit_repair_into(*enc, ids[i], buf.data, 64, *len) != WH3_OK || len != h.n || !wh3_bytes_eq(buf.data, h.p, len) {
+            fail(fmt.Sprint("byte-exact K={} repair {}", k, ids[i]))
+        }
+        wh3_v8_free(*h)
+        i += 1
+    }
+    wh3_encoder_free(*enc)
+    wh3_v8_free(*msg); wh3_v8_free(*dh)
+}
+func upstream_byte_exact() void {
+    var i63 = [3]uint32{63, 64, 162}
+    var h63 = [3]string{"0b28779fd8e4d6f283f35e30ac697cf8145dc3b9790f4c0600f450891909a3a23dc580ba8bedcae2c0c5da3259f5d8ebbc74e040c2821f90540c7aaf244f9a09", "eab9d5c25ce21dd7318da6b1077731a95d9f5c6a47b1e6792ab45d844c08ba9fe3e93efb09526da6fe34f376224c2a8d80e563605c8e32f74a0f4610055dd6d1", "3fc85e0e1d672b9e7813423bef6aace112d74ca849d3932c1832f5405fbbe99258b8483969c739b72262ea71e575954e07d5ff234ae1cd02d90c81e09f1c6e82"}
+    byte_exact_one(63, 64, 4032, "57485633010000003130304b33564857c00f0000000000004000000000000000", i63.data, h63.data, 3)
+    var i64 = [3]uint32{64, 65, 163}
+    var h64 = [3]string{"29c483394d9f59915b199393113e9d3cdfbeb834809bd164c96d2de1337902a9386f395ab3b80c8d25b0dcb49722a75275a1a80ed55f210701f18f2312724ccb", "06388065f84bad4ea7d45c02993c2e834e9db11cd6b9da2cb1460edbc642ec0774bccdb9b6cbbda3525d812ccc59f78f6e9f953053cdb23d714f6ab23e8715c3", "ef53fec65aec5399946d5570ea33091606cd1010f9f44f3ebe1bf3be51037103e9f869c0e79acf2807d1cbdda074b59ce7b76e117bb0df7069a03a926592464c"}
+    byte_exact_one(64, 64, 4093, "57485633010000003130304b33564857fd0f0000000000004000000000000000", i64.data, h64.data, 3)
+}
+
+// Pushes ids: NeedMore until the last, Decoded on it, then the message back.
+func witness(k uint64, seed uint32, ids [*]uint32, n uint64) void {
+    var len = k * 64
+    var msg = message(k * 1000003 + 64 * 7 + seed.(uint64), len)
+    var desc Wh3Descriptor
+    var enc Wh3Encoder
+    var dec Wh3Decoder
+    if wh3_descriptor_new(*desc, len, 64, seed) != WH3_OK || wh3_encoder_new(*enc, *desc, msg.p, len) != WH3_OK || wh3_decoder_new(*dec, *desc, 64) != WH3_OK {
+        fail(fmt.Sprint("witness K={} setup", k)); return
+    }
+    var buf [64]uint8
+    for var i uint64 = 0; i < n {
+        var pl uint64 = 0
+        wh3_encoder_emit_packet_into(*enc, ids[i], buf.data, 64, *pl)
+        var st = wh3_decoder_push_packet(*dec, ids[i], buf.data, pl)
+        var want = WH3_NEED_MORE
+        if i + 1 == n { want = WH3_DECODED }
+        if st != want { fail(fmt.Sprint("witness K={} seed={} push {}: {}", k, seed, i, st)); break }
+        i += 1
+    }
+    var out = wh3_alloc(len).([*]uint8)
+    if wh3_decoder_recover_into(*dec, out, len) != WH3_OK || !wh3_bytes_eq(out, msg.p, len) { fail(fmt.Sprint("witness K={} seed={} message", k, seed)) }
+    wh3_free(out, len)
+    wh3_decoder_free(*dec); wh3_encoder_free(*enc); wh3_v8_free(*msg)
+}
+func witness_run(k uint64, seed uint32, a uint32, n uint64) void {
+    var ids Wh3VecU32
+    for var i uint64 = 0; i < n { wh3_v32_push(*ids, a + i.(uint32)); i += 1 }
+    witness(k, seed, ids.p, n)
+    wh3_v32_free(*ids)
+}
+func upstream_witnesses() void {
+    witness_run(3, 3272780956, 1045694, 4)
+    witness_run(4, 4164219045, 130661, 5)
+    witness_run(16, 3862437505, 419989, 17)
+    witness_run(64, 3093627173, 903377, 65)
+    witness_run(256, 1498787, 256, 257)
+    witness_run(63, 3285203941, 183726, 64)
+    var l4 = [6]uint32{3053, 4122, 9352, 4, 10211, 5}
+    witness(4, 0, l4.data, 6)
+    var l16 = [18]uint32{11306, 14432, 3465, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 25166, 29}
+    witness(16, 0, l16.data, 18)
+    var l64 Wh3VecU32
+    wh3_v32_push(*l64, 69719); wh3_v32_push(*l64, 159942); wh3_v32_push(*l64, 141903)
+    for var i uint32 = 64; i <= 124 { wh3_v32_push(*l64, i); i += 1 }
+    wh3_v32_push(*l64, 187969); wh3_v32_push(*l64, 125)
+    witness(64, 0, l64.p, l64.n)
+    wh3_v32_free(*l64)
+}
+func upstream_bad_seeds() void {
+    var ks = [2]uint64{16, 64}
+    var bad = [2]uint32{5451127, 673917}
+    for var i uint64 = 0; i < 2 {
+        var len = ks[i] * 64
+        var msg Wh3VecU8
+        wh3_v8_resize(*msg, len, 0x5A)
+        var d Wh3Descriptor
+        var e Wh3Encoder
+        wh3_descriptor_new(*d, len, 64, bad[i])
+        var r = wh3_encoder_new(*e, *d, msg.p, len)
+        if r != WH3_ERR_BAD_SEED { fail(fmt.Sprint("bad seed K={} seed {}: {}", ks[i], bad[i], r)) }
+        if r == WH3_OK { wh3_encoder_free(*e) }
+        wh3_descriptor_new(*d, len, 64, bad[i] + 1)
+        r = wh3_encoder_new(*e, *d, msg.p, len)
+        if r != WH3_OK { fail(fmt.Sprint("retry seed K={} seed {}", ks[i], bad[i] + 1)) } else { wh3_encoder_free(*e) }
+        wh3_v8_free(*msg)
+        i += 1
+    }
+}
+
+// Rust random_round_trips.
+func random_round_trips() void {
+    var rng Xs
+    rng.s = 0x9E37_79B9_7F4A_7C15
+    for var c uint64 = 0; c < 60 {
+        var k uint64 = 0
+        var m = c % 4
+        if m == 0 { k = 2 + xs_next(*rng) % 15 } else if m == 1 { k = 17 + xs_next(*rng) % 240 } else if m == 2 { k = 257 + xs_next(*rng) % 1800 } else { k = 2 + xs_next(*rng) % 64 }
+        var s = 64 * (1 + xs_next(*rng) % 6)
+        var len = (k - 1) * s + 1 + xs_next(*rng) % s
+        var seed = xs_next(*rng).(uint32)
+        var desc Wh3Descriptor
+        wh3_descriptor_new(*desc, len, s.(uint32), seed)
+        if desc.block_count.(uint64) != k { fail(fmt.Sprint("round trip {} K", c)) }
+        var msg Wh3VecU8
+        wh3_v8_resize(*msg, len, 0)
+        for var i uint64 = 0; i < len { msg.p[i] = xs_next(*rng).(uint8); i += 1 }
+        var enc Wh3Encoder
+        if wh3_encoder_new(*enc, *desc, msg.p, len) != WH3_OK { fail(fmt.Sprint("round trip {} encoder", c)); return }
+        var loss = xs_next(*rng) % 60
+        var dec Wh3Decoder
+        wh3_decoder_new(*dec, *desc, 64)
+        var buf = wh3_alloc(s).([*]uint8)
+        var id uint32 = 0
+        var pushed uint64 = 0
+        for {
+            var lose = id.(uint64) < k && xs_next(*rng) % 100 < loss
+            if !lose {
+                var n uint64 = 0
+                wh3_encoder_emit_packet_into(*enc, id, buf, s, *n)
+                pushed += 1
+                if wh3_decoder_push_packet(*dec, id, buf, n) == WH3_DECODED { break }
+            }
+            id += 1
+            if pushed >= k + 40 { fail(fmt.Sprint("round trip {}: K={} no decode after {}", c, k, pushed)); break }
+        }
+        var out = wh3_alloc(len).([*]uint8)
+        if wh3_decoder_recover_into(*dec, out, len) != WH3_OK || !wh3_bytes_eq(out, msg.p, len) { fail(fmt.Sprint("round trip {}: K={} S={} mismatch", c, k, s)) }
+        wh3_free(out, len); wh3_free(buf, s)
+        wh3_decoder_free(*dec); wh3_encoder_free(*enc); wh3_v8_free(*msg)
+        c += 1
+    }
+}
+
+func main(args []string) void {
+    var ok = false
+    var listing = files.List(fmt.Sprint("{}/golden", DATA), ok: *ok)
+    if !ok { fmt.Println("cannot list {}/golden (run from the repository root)", DATA); os.Exit(1) }
+    var nfiles uint64 = 0; var npk uint64 = 0; var ndec uint64 = 0
+    for var i ssize = 0; i < listing.entries.count {
+        var name = files.Name(*listing, *listing.entries[i])
+        check_golden(fmt.Sprint("{}/golden/{}", DATA, name), *nfiles, *npk, *ndec)
+        i += 1
+    }
+    fmt.Println("golden: {} files, {} packets, {} decodes", nfiles, npk, ndec)
+    upstream_boundaries(); fmt.Println("upstream boundaries: 21 codes")
+    upstream_byte_exact(); fmt.Println("upstream byte-exact: 6 packets")
+    upstream_witnesses(); fmt.Println("upstream decode witnesses: 9")
+    upstream_bad_seeds(); fmt.Println("upstream bad-seed witnesses: 2")
+    random_round_trips(); fmt.Println("random round trips: 60")
+    if failures != 0 { fmt.Println("wh3_vectors: {} FAILURES", failures); os.Exit(1) }
+    fmt.Println("wh3_vectors: ok")
+}
+// Pushes ids (packets from a fresh encoder) until Decoded; returns the count
+// used (0: never) and checks the recovered message.
+func run_decode(desc *Wh3Descriptor, msg [*]uint8, len uint64, ids [*]uint32, nids uint64, extra uint64, rec [*]uint8) uint64 {
+    var enc Wh3Encoder
+    if wh3_encoder_new(*enc, desc, msg, len) != WH3_OK { fail("decode: encoder"); return 0 }
+    var dec Wh3Decoder
+    if wh3_decoder_new(*dec, desc, extra.(uint32)) != WH3_OK { fail("decode: decoder"); return 0 }
+    var sb = desc.block_bytes.(uint64)
+    var buf = wh3_alloc(sb).([*]uint8)
+    var got uint64 = 0
+    for var i uint64 = 0; i < nids {
+        var n uint64 = 0
+        if wh3_encoder_emit_packet_into(*enc, ids[i], buf, sb, *n) != WH3_OK { fail("decode: emit"); break }
+        var st = wh3_decoder_push_packet(*dec, ids[i], buf, n)
+        if wh3_is_err(st) { fail(fmt.Sprint("decode: push {} -> {}", ids[i], wh3_error_name(st))); break }
+        if st == WH3_DECODED { got = i + 1; break }
+        i += 1
+    }
+    if got != 0 {
+        if wh3_decoder_recover_into(*dec, rec, len) != WH3_OK { fail("decode: recover") }
+        else if !wh3_bytes_eq(rec, msg, len) { fail("decode: recovered message differs") }
+    }
+    wh3_free(buf, sb)
+    wh3_decoder_free(*dec)
+    wh3_encoder_free(*enc)
+    return got
+}
