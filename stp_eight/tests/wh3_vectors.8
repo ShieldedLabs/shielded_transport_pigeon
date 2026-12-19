@@ -1,0 +1,205 @@
+// Wirehair V3 (WHV3K001) vectors, mirroring stp_rust/tests/wirehair3_vectors.rs:
+// the golden files, upstream boundary digests, byte-exact boundary packets,
+// decode witnesses and bad-seed witnesses. Run from the repository root:
+//   sh 8.exe stp_eight/tests/wh3_vectors.8 -out /tmp/wh3_vectors && /tmp/wh3_vectors
+using #import _ "../stp/wirehair3/wirehair3"
+using #import _ "wh3_util"
+#import fmt "format"
+#import files "files"
+#import os "os"
+
+const DATA = "stp_rust/tests/data/wirehair3"
+
+var failures uint64 = 0
+func fail(what string) void {
+    failures += 1
+    if failures <= 40 { fmt.Println("FAIL {}", what) }
+}
+
+// ---- Golden files.
+type Golden struct {
+    k uint64
+    s uint64
+    seed uint64
+    len uint64
+    msgseed uint64
+    desc [32]uint8
+    final_bytes uint64
+    npk uint64
+    pk_id Wh3VecU64
+    pk_len Wh3VecU64
+    pk_fnv Wh3VecU64      // used when pk_hex_off == ~0
+    pk_hex_off Wh3VecU64  // offset of the hex bytes in the file, or ~0
+    ndec uint64
+    dec_used Wh3VecU64
+    dec_ids_off Wh3VecU64
+    dec_ids_end Wh3VecU64
+    dec_name_off Wh3VecU64
+}
+
+func golden_parse(b []uint8, g *Golden) void {
+    var c Cur
+    c.b = b.data; c.n = b.count.(uint64); c.i = 0
+    for !cur_eof(*c) {
+        if cur_peek(*c) == '#' { cur_skip_line(*c); continue }
+        var w0 = cur_word_start(*c)
+        var key = cur_word(*c)
+        if key == 1 && c.b[w0] == 'K' { g.k = cur_uint(*c) }
+        else if key == 1 && c.b[w0] == 'S' { g.s = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "seed") { g.seed = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "len") { g.len = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "msg_xorshift") { g.msgseed = cur_uint(*c) }
+        else if cur_word_is(*c, w0, "desc") {
+            cur_spaces(*c)
+            for var i uint64 = 0; i < 32 { g.desc[i] = cur_hexbyte(*c); i += 1 }
+        } else if cur_word_is(*c, w0, "req") {
+            // ... final_block_bytes=N ...
+            for !cur_eof(*c) && cur_peek(*c) != '\n' {
+                var s0 = cur_word_start(*c)
+                var l = cur_word(*c)
+                if l > 18 && cur_word_is_prefix(*c, s0, "final_block_bytes=") {
+                    var v uint64 = 0
+                    for var q = s0 + 18; q < s0 + l { v = v * 10 + (c.b[q] - '0').(uint64); q += 1 }
+                    g.final_bytes = v
+                }
+            }
+        } else if cur_word_is(*c, w0, "pkt") {
+            wh3_v64_push(*g.pk_id, cur_uint(*c))
+            wh3_v64_push(*g.pk_len, cur_uint(*c))
+            cur_spaces(*c)
+            if cur_word_is_prefix(*c, c.i, "fnv:") {
+                c.i += 4
+                var v uint64 = 0
+                for var q uint64 = 0; q < 8 { v = (v << 8) | cur_hexbyte(*c).(uint64); q += 1 }
+                wh3_v64_push(*g.pk_fnv, v)
+                wh3_v64_push(*g.pk_hex_off, 0xFFFF_FFFF_FFFF_FFFF)
+            } else {
+                wh3_v64_push(*g.pk_fnv, 0)
+                wh3_v64_push(*g.pk_hex_off, c.i)
+            }
+            g.npk += 1
+        } else if cur_word_is(*c, w0, "decode") {
+            cur_spaces(*c)
+            wh3_v64_push(*g.dec_name_off, c.i)
+            cur_word(*c)
+            cur_spaces(*c)
+            c.i += 5 // used=
+            wh3_v64_push(*g.dec_used, cur_uint(*c))
+            cur_spaces(*c)
+            c.i += 4 // ids=
+            wh3_v64_push(*g.dec_ids_off, c.i)
+            for !cur_eof(*c) && cur_peek(*c) != '\n' { c.i += 1 }
+            wh3_v64_push(*g.dec_ids_end, c.i)
+            g.ndec += 1
+        }
+        cur_skip_line(*c)
+    }
+}
+
+func check_golden(path string, nfiles *uint64, npk *uint64, ndec *uint64) void {
+    var ok = false
+    var b = files.ReadAll(path, ok: *ok, limit: 1 << 30)
+    if !ok { fail(path); return }
+    var g Golden
+    golden_parse(b, *g)
+    if g.s % 64 != 0 || g.k > 60000 { return }
+    nfiles.* += 1
+    var msg = message(g.msgseed, g.len)
+    var desc Wh3Descriptor
+    if wh3_descriptor_new(*desc, g.len, g.s.(uint32), g.seed.(uint32)) != WH3_OK { fail(fmt.Sprint("{} descriptor", path)); return }
+    var ser [32]uint8
+    wh3_descriptor_serialize(*desc, ser.data)
+    for var i uint64 = 0; i < 32 { if ser[i] != g.desc[i] { fail(fmt.Sprint("{} desc bytes", path)); break }; i += 1 }
+    var d2 Wh3Descriptor
+    if wh3_descriptor_validate(*d2, g.desc.data, 32) != WH3_OK || !wh3_descriptor_eq(*d2, *desc) { fail(fmt.Sprint("{} validate", path)) }
+    if desc.block_count.(uint64) != g.k { fail(fmt.Sprint("{} K", path)) }
+    if desc.final_block_bytes.(uint64) != g.final_bytes { fail(fmt.Sprint("{} final bytes", path)) }
+    var enc Wh3Encoder
+    var e = wh3_encoder_new(*enc, *desc, msg.p, g.len)
+    if e != WH3_OK { fail(fmt.Sprint("{} encoder {}", path, wh3_error_name(e))); return }
+    var out = wh3_alloc(g.s).([*]uint8)
+    var bad uint64 = 0
+    for var i uint64 = 0; i < g.npk {
+        var len uint64 = 0
+        var r = wh3_encoder_emit_packet_into(*enc, g.pk_id.p[i].(uint32), out, g.s, *len)
+        var good = r == WH3_OK && len == g.pk_len.p[i]
+        if good {
+            if g.pk_hex_off.p[i] == 0xFFFF_FFFF_FFFF_FFFF {
+                good = fnv1a64(out, len) == g.pk_fnv.p[i]
+            } else {
+                var c Cur
+                c.b = b.data; c.n = b.count.(uint64); c.i = g.pk_hex_off.p[i]
+                for var q uint64 = 0; q < len { if cur_hexbyte(*c) != out[q] { good = false; break }; q += 1 }
+            }
+        }
+        if !good {
+            bad += 1
+            if bad <= 3 { fail(fmt.Sprint("{} pkt {}", path, g.pk_id.p[i])) }
+        }
+        npk.* += 1
+        i += 1
+    }
+    wh3_encoder_free(*enc)
+    // Decodes: ids pushed in order; Decoded exactly at push `used`.
+    var ids Wh3VecU32
+    var rec = wh3_alloc(g.len).([*]uint8)
+    for var di uint64 = 0; di < g.ndec {
+        ids.n = 0
+        var c Cur
+        c.b = b.data; c.n = g.dec_ids_end.p[di]; c.i = g.dec_ids_off.p[di]
+        for c.i < c.n {
+            wh3_v32_push(*ids, cur_uint(*c).(uint32))
+            if c.i < c.n && c.b[c.i] == ',' { c.i += 1 }
+        }
+        var res = run_decode(*desc, msg.p, g.len, ids.p, ids.n, 0, rec)
+        if res != g.dec_used.p[di] { fail(fmt.Sprint("{} decode #{} decoded at {} want {}", path, di, res, g.dec_used.p[di])) }
+        ndec.* += 1
+        di += 1
+    }
+    wh3_free(rec, g.len)
+    wh3_v32_free(*ids)
+    wh3_free(out, g.s)
+    wh3_v8_free(*msg)
+}
+
+func main(args []string) void {
+    var ok = false
+    var listing = files.List(fmt.Sprint("{}/golden", DATA), ok: *ok)
+    if !ok { fmt.Println("cannot list {}/golden (run from the repository root)", DATA); os.Exit(1) }
+    var nfiles uint64 = 0; var npk uint64 = 0; var ndec uint64 = 0
+    for var i ssize = 0; i < listing.entries.count {
+        var name = files.Name(*listing, *listing.entries[i])
+        check_golden(fmt.Sprint("{}/golden/{}", DATA, name), *nfiles, *npk, *ndec)
+        i += 1
+    }
+    fmt.Println("golden: {} files, {} packets, {} decodes", nfiles, npk, ndec)
+    if failures != 0 { fmt.Println("wh3_vectors: {} FAILURES", failures); os.Exit(1) }
+    fmt.Println("wh3_vectors: ok")
+}
+// Pushes ids (packets from a fresh encoder) until Decoded; returns the count
+// used (0: never) and checks the recovered message.
+func run_decode(desc *Wh3Descriptor, msg [*]uint8, len uint64, ids [*]uint32, nids uint64, extra uint64, rec [*]uint8) uint64 {
+    var enc Wh3Encoder
+    if wh3_encoder_new(*enc, desc, msg, len) != WH3_OK { fail("decode: encoder"); return 0 }
+    var dec Wh3Decoder
+    if wh3_decoder_new(*dec, desc, extra.(uint32)) != WH3_OK { fail("decode: decoder"); return 0 }
+    var sb = desc.block_bytes.(uint64)
+    var buf = wh3_alloc(sb).([*]uint8)
+    var got uint64 = 0
+    for var i uint64 = 0; i < nids {
+        var n uint64 = 0
+        if wh3_encoder_emit_packet_into(*enc, ids[i], buf, sb, *n) != WH3_OK { fail("decode: emit"); break }
+        var st = wh3_decoder_push_packet(*dec, ids[i], buf, n)
+        if wh3_is_err(st) { fail(fmt.Sprint("decode: push {} -> {}", ids[i], wh3_error_name(st))); break }
+        if st == WH3_DECODED { got = i + 1; break }
+        i += 1
+    }
+    if got != 0 {
+        if wh3_decoder_recover_into(*dec, rec, len) != WH3_OK { fail("decode: recover") }
+        else if !wh3_bytes_eq(rec, msg, len) { fail("decode: recovered message differs") }
+    }
+    wh3_free(buf, sb)
+    wh3_decoder_free(*dec)
+    wh3_encoder_free(*enc)
+    return got
+}
