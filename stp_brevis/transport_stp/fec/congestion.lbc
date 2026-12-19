@@ -164,7 +164,8 @@ prōcēdūra stp_cc_finish(n64 rate; n64 mode; f64 r; f64 t; f64 k; f64 floor; @
 // four-max-TU cap cannot erase old debt on a downshift or a smaller ACK. Ordinary
 // retry obligations are never capped/forgiven, even above the maintenance cap.
 #vulgā prōcēdūra stp_cc_byte_pacing_charge(@n64 credit; @n64 debt; n64 tu; n64 bytes; n64 data; -> n64;) {
-    n64 charge=stp_cc_network_charge(stp_math_max(tu,bytes,),)*1000000;
+    // A queue-TU datagram below the current TU is charged its own size (PROTOCOL.md "Queue TU").
+    n64 charge=stp_cc_network_charge(bytes,)*1000000;
     sī data {
         // A retained local retry can commit after its original grant was reset.
         // Keep that full obligation; saturating credit alone would forgive it.

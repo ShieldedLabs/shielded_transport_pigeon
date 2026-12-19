@@ -49,17 +49,21 @@ prōcēdūra stp_send_fair_clock(@Stp_Send_Fair f; n64 count;)
    } #refer 1;
 }
 // Returns queue index+1 or zero. Block an unsuccessful candidate explicitly.
-#vulgā prōcēdūra stp_send_fair_pick(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; n64 payload; n64 space; -> n64;)
+// payload is the current TU's payload; dlen the datagram's size (the queue TU of its first
+// frame's queue) and used the bytes already in it. Once a datagram has a frame, only queues
+// whose queue TU equals dlen add to it (PROTOCOL.md "Queue TU").
+#vulgā prōcēdūra stp_send_fair_pick(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; n64 payload; n64 dlen; n64 used; -> n64;)
 {
-   sī count == 0 || count > 64 || space > payload { #refer 0; }
+   sī count == 0 || count > 64 || dlen > payload || used > dlen { #refer 0; }
    // Repairs and resends of startup-retained messages go before new messages (Rust startup_work key).
    n64 candidate = count; n64 best_idle = 1; n64 best_debt = 1; n64 best_tier = 255; n64 best_bytes = 0xffff_ffff_ffff_ffff;
    dum n64 step = 0; step < count {
       n64 i = (f.next% + step) ? count;
       sī f.active[i]% != 0 && (f.blocked% & (1 << i)) == 0 {
          @Stp_Send_Queue q = stp_send_at<Stp_Send_Queue,>(queues, i,);
-         q.packet_has_class% = f.has_class%; q.packet_class% = f.class%; n64 tier = 0; n1 valid = 1;
-         sī f.has_class% { tier = stp_send_fill_tier(q, payload, space,); valid = tier != 0; }
+         q.packet_has_class% = f.has_class%; q.packet_class% = f.class%; n64 tier = 0;
+         n64 len = stp_send_queue_payload(q, payload,); n1 valid = used == 0 || len == dlen;
+         sī valid && f.has_class% && len >= used { tier = stp_send_fill_tier(q, len, len - used,); valid = tier != 0; }
          sī valid {
             n64 debt = (n64)(f.has_class% != 0 && f.scheduled[i]% > f.service% + payload);
             n64 idle = (n64)(stp_send_sr_work(q,) == 0);
@@ -89,14 +93,16 @@ prōcēdūra stp_send_fair_clock(@Stp_Send_Fair f; n64 count;)
 #vulgā prōcēdūra stp_send_fair_pack_plain(@Stp_Send_Fair f; @Stp_Send_Queue queues; n64 count; @n8 out; n64 payload; @Stp_Send_Frame scratch; @n64 written; -> n1;)
 {
    written% = 0; sī payload < 3 || payload > 65535 || stp_send_fair_begin(f, queues, count,) == 0 { #refer 0; } n64 used = 0;
-   dum used + 3 <= payload {
-      n64 pick = stp_send_fair_pick(f, queues, count, payload, payload - used,); sī pick == 0 { #dēsine; } n64 i = pick - 1;
+   n64 dlen = payload;
+   dum used + 3 <= dlen {
+      n64 pick = stp_send_fair_pick(f, queues, count, payload, dlen, used,); sī pick == 0 { #dēsine; } n64 i = pick - 1;
       @Stp_Send_Queue q = stp_send_at<Stp_Send_Queue,>(queues, i,);
-      sī stp_send_peek(q, payload, payload - used, scratch,) != 1 { stp_send_fair_block(f, i,); }
+      sī used == 0 { dlen = stp_send_queue_payload(q, payload,); }
+      sī stp_send_peek(q, dlen, dlen - used, scratch,) != 1 { stp_send_fair_block(f, i,); }
       nisī {
-         sī stp_send_frame_write(scratch, out + (@n8)used, payload - used, f.scratch_written,) == 0 { stp_send_cancel(q,); #refer 0; }
+         sī stp_send_frame_write(scratch, out + (@n8)used, dlen - used, f.scratch_written,) == 0 { stp_send_cancel(q,); #refer 0; }
          stp_send_accept(q,); stp_send_fair_record(f, queues, count, i, f.scratch_written%,); used += f.scratch_written%;
       }
    }
-   sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=payload - used;},255,); written% = payload; #refer 1;
+   sī used == 0 { #refer 0; } memoriam_statue([]n8.{.i=out + (@n8)used;.m=dlen - used;},255,); written% = dlen; #refer 1;
 }

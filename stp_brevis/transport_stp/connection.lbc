@@ -1303,7 +1303,7 @@ prōcēdūra stp_connection_tx_build(@Stp_Connection c; n64 now; @Stp_Connection
                bytes=stp_recovery_probe_size(c.cc.recovery,c.cc.current_tu%,); kind=6; sī bytes!=c.cc.recovery.small% { kind=7; }
                sī c.primary%.duplicate_pending% {
                   bytes=c.cc.current_tu%; kind=5; @n64 written=campō_adlocā<n64,>(1,).i;
-                  sī stp_send_multi_packet(c.send,c.transmit_payload[0],bytes-overhead,c.cc.next_sequence%,written,)!=1 { stp_connection_close(c,now,5,); #refer 0; }
+                  sī stp_send_multi_probe_copy(c.send,c.transmit_payload[0],bytes-overhead,c.cc.next_sequence%,written,)!=1 { stp_connection_close(c,now,5,); #refer 0; }
                   bytes=written%+overhead; dscp=c.primary%.last_class%;
                } nisī { memoriam_statue([]n8.{.i=c.transmit_payload[0];.m=bytes-overhead;},255,); }
             }
@@ -1409,10 +1409,12 @@ prōcēdūra stp_connection_tx_build(@Stp_Connection c; n64 now; @Stp_Connection
       // of waiting for the ACTIVE_RETRY_NS poll, which only follows a pass that
       // sent nothing (stp.rs:11519-11568).
       sī kind==3 || kind==4 { sī c.pacing_remaining% { c.pacing_remaining%-=1; } c.service_deadline%=c.service_now%; }
-      // Pool window: a gated datagram (not an outage probe or copy) is charged a full TU.
+      // Pool window: a gated datagram (not an outage probe or copy) is charged a full TU; a data
+      // datagram its actual size (PROTOCOL.md "Queue TU").
       @Stp_Pool pool=stp_connection_pool(c,);
       sī pool!=0 && kind!=5 && c.cc.in_outage%==0 {
-         stp_pool_gate_take(pool.gate,c.pool,stp_cc_network_charge(c.cc.current_tu%,),);
+         n64 gate_bytes=c.cc.current_tu%; sī kind==3 { gate_bytes=c.transmit_len%; }
+         stp_pool_gate_take(pool.gate,c.pool,stp_cc_network_charge(gate_bytes,),);
          sī kind==3 { c.pool.probe_yielded%|=c.pool.probe_deferred%; }
          sī kind==6 || kind==7 { c.pool.probe_yielded%=0; }
       }
