@@ -269,17 +269,12 @@ static cx_err send_err(int err)
     }
 }
 
-/* Socket buffers: 16 MiB each way, halving until one is accepted, as the
- * POSIX side does off Linux (see posix.c). stp_rust's Windows sockets keep
- * the system default; C has always raised them here (the default is
- * small), now to the size the other platforms ask for. */
+/* Socket buffers: keep the Windows system default, as stp_rust's Windows
+ * sockets do (native_sockets.rs sets 16 MiB on Linux/Android and halves on
+ * Darwin/BSD only). Kept as a no-op so every platform has one call site. */
 void cx_udp_sockbufs(intptr_t sock)
 {
-    static const int opts[2] = { SO_RCVBUF, SO_SNDBUF };
-    for (int i = 0; i < 2; i++)
-        for (int b = 16 << 20; b >= 64 << 10; b /= 2)
-            if (setsockopt((SOCKET)sock, SOL_SOCKET, opts[i], (const char *)&b, sizeof b) == 0)
-                break;
+    (void)sock;
 }
 
 cx_err cx_udp_open(const cx_ip *peer, uint16_t port, cx_udp **out)
