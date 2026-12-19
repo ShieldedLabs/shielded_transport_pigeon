@@ -1,0 +1,81 @@
+// Startup retention at the send queue (PROTOCOL.md "Startup retention"; Rust
+// startup_retention_* tests): a retained unit is kept past a newer message (rule (b)
+// off) and its deficit topped up at most STP_SR_TOPUP_ROUNDS rounds; a message that
+// fits the quota waits for room and is then no unsent data; one no empty quota could
+// hold starts unretained. Queue-level, no network.
+// Build/run (from stp_brevis/, --ai always):
+//   ./build.sh transport_stp/bench/sr_queue_test.lbc /tmp/srq && /tmp/srq   prints "ok sr_queue_test"
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = sr_queue_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../send/queue.lbc"
+#invocā "../send/framing.lbc"
+#invocā "../send/repair.lbc"
+#invocā "../send/fair.lbc"
+
+variābilis [4000]n8 data;
+variābilis [4]Stp_Send_Source sources;
+variābilis [4]Stp_Send_Unit units;
+variābilis Stp_Send_Queue q;
+variābilis Stp_Send_Ids ids;
+variābilis [64]Stp_Send_Tag tags;
+
+prōcēdūra check(n1 ok; n64 point;) { sī ok == 0 { print("FAIL sr_queue_test point={}\n", point,); cli_exit(1,); } }
+prōcēdūra fresh() {
+    ids.next% = 1; ids.live% = 0;
+    stp_send_queue_init(q, sources[0], 4, units[0], 4, ids,);
+    q.target_us% = 1000000; q.rate% = 1000000; q.max_bytes% = 1000000;
+}
+// Message 0 as one sealed retained unit (id 10, k 3, base 1, all n sent).
+prōcēdūra retained_unit(n64 sr; n64 n;) {
+    fresh(); ids.next% = 13; ids.live% = 1;
+    @Stp_Send_Source s = sources[0];
+    @Stp_Send_Unit u = units[0];
+    u.state% = 3; u.source% = 0; u.id% = 10; u.offset% = 0; u.len% = 334; u.width% = 120;
+    u.k% = 3; u.n% = n; u.sent% = n; u.finalized% = 0; u.base% = 1; u.policy% = 4; u.sealed% = 1;
+    u.delivered% = 0; u.sources% = 0; u.lost% = 0; u.sr% = sr; u.topups% = 0; u.last_send% = 0;
+    u.expires% = 0xffff_ffff_ffff_ffff; u.ready_order% = 1; u.pool_next% = 4; u.pool_prev% = 4;
+    s.data% = data[0]; s.len% = 334; s.root% = 9; s.segmented% = 0; s.state% = 3; s.root_live% = 0; s.sr% = 0;
+    s.refs% = 1; s.retained_refs% = 1; s.emitted% = 1; s.offset% = 334; s.newer% = 0;
+    q.retained_bytes% = 334; q.unit_live% = 0; q.live_units% = 1; q.unit_free% = 1; q.ready_clock% = 1;
+    dum n64 i = 1; i < 4 { units[i].state% = 0; units[i].pool_next% = i + 1; units[i].pool_prev% = 4; i += 1; }
+    stp_send_tags_init(tags[0], 64,);
+    dum n64 i = 0; i < n { check(stp_send_tag_commit(tags[0], 64, i + 1, 10, i, 120,), 1,); i += 1; }
+}
+prōcēdūra sr_queue_main() {
+    // Not retained: a newer message drops the sealed unit (rule (b)).
+    retained_unit(0, 4,);
+    check(stp_send_submit(q, data[1000], 100, 0, 1,), 2,);
+    check(q.live_units% == 0, 3,);
+    // Retained: kept past the newer message.
+    retained_unit(1, 4,);
+    check(stp_send_submit(q, data[1000], 100, 0, 1,), 4,);
+    check(q.live_units% == 1, 5,);
+    // Six sent (the plan already covering two losses); sources 0, 1 and repairs 3, 4
+    // acknowledged, 2 and 5 lost: every symbol resolved, the plan exhausted, 1 short of k + 2.
+    retained_unit(1, 6,);
+    dum n64 i = 0; i < 6 { stp_send_tag_finalize(q, tags[0], 64, 6, i + 1, i == 2 || i == 5,); i += 1; }
+    check(q.live_units% == 1 && units[0].topups% == 1 && units[0].n% == 7 && units[0].state% == 4 && q.sr_topups% == 1, 6,);
+    // Rounds run out: released unconfirmed.
+    units[0].topups% = STP_SR_TOPUP_ROUNDS; units[0].n% = 4; units[0].state% = 3;
+    stp_send_reclaim(q,);
+    check(q.live_units% == 0 && q.sr_released_unconfirmed% == 1, 7,);
+    // All three source symbols acknowledged: delivered, no top-up.
+    retained_unit(1, 4,);
+    dum n64 i = 0; i < 3 { stp_send_tag_finalize(q, tags[0], 64, 4, i + 1, 0,); i += 1; }
+    check(q.live_units% == 0 && q.sr_topups% == 0 && q.sr_released_unconfirmed% == 0, 8,);
+    // Quota: a 900-byte head that fits an empty 1000-byte quota waits while 334 are held.
+    retained_unit(1, 4,);
+    q.retained_limit% = 1000; q.sr_retain% = 1;
+    check(stp_send_submit(q, data[0], 900, 0, 2,), 9,);
+    check(stp_send_sr_head_blocked(q,) && stp_send_has_unsent(q,) == 0, 10,);
+    check(stp_send_start(q,) == 0 && q.sr_blocked% && q.sr_stalls% == 1, 11,);
+    // The retained unit is delivered: room, and the head starts retained.
+    dum n64 i = 0; i < 3 { stp_send_tag_finalize(q, tags[0], 64, 4, i + 1, 0,); i += 1; }
+    check(stp_send_sr_head_blocked(q,) == 0 && stp_send_has_unsent(q,), 12,);
+    check(stp_send_start(q,) && q.sr_blocked% == 0 && q.retained_bytes% == 900 && q.sr_messages% == 1, 13,);
+    // Larger than the whole quota: starts unretained, no wait.
+    fresh(); q.retained_limit% = 500; q.sr_retain% = 1;
+    check(stp_send_submit(q, data[0], 900, 0, 3,), 14,);
+    check(stp_send_sr_head_blocked(q,) == 0 && stp_send_start(q,) && q.sr_unretained% == 1 && q.retained_bytes% == 0, 15,);
+    print("ok sr_queue_test\n",);
+}

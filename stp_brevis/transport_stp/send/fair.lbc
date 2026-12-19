@@ -11,7 +11,7 @@
 }
 #vulgā prōcēdūra stp_send_has_unsent(@Stp_Send_Queue q; -> n1;)
 {
-   sī q.head% < q.source_count% { #refer 1; }
+   sī q.head% < q.source_count% && stp_send_sr_head_blocked(q,) == 0 { #refer 1; }
    sī q.active% < q.source_count% {
       @Stp_Send_Source source = stp_send_at<Stp_Send_Source,>(q.sources%, q.active%,);
       sī source.emitted% == 0 || source.offset% < source.len% { #refer 1; }

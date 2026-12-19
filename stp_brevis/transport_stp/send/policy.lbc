@@ -536,7 +536,7 @@ prōcēdūra stp_send_policy_finish(@Stp_Send_Policy s;)
    sī t==0 { #refer; }
    dum n64 i=q.unit_live%; i<q.unit_count% {
       @Stp_Send_Unit u=stp_send_at<Stp_Send_Unit,>(q.units%,i,);
-      sī u.id%==t.package% { u.last_send%=now; sī u.sealed% { stp_send_delay_deadline(q,u,); } #refer; } i=u.pool_next%;
+      sī u.id%==t.package% { u.last_send%=now; sī u.sealed% || u.sr% { stp_send_delay_deadline(q,u,); } #refer; } i=u.pool_next%;
    }
 }
 #vulgā prōcēdūra stp_send_policy_committed(@Stp_Send_Policy s; n64 seq; n64 now;)

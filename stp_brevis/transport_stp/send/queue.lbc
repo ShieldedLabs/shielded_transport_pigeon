@@ -19,6 +19,7 @@
    n64 retained_refs; n64 newer; // accepted newer message in this exact queue/FIFO
    n64 release_reason; // state5 is an owner-held abandonment continuation
    n64 release_has_frame; n64 release_seq; // last actual frame, before local TX commit
+   n64 sr; // startup retention: the quota lease taken at start (one retained_refs), held until the source is done
 }
 #vulgā plexus Stp_Send_Unit {
    n64 state; n64 source; n64 id; n64 offset; n64 len; n64 width;
@@ -30,6 +31,7 @@
    // Nonzero only while a particular encoder incarnation is retained. Clearing
    // before source release/reuse makes queue_init safe without a global epoch.
    n64 codec_stamp; n64 sealed; n64 last_send; n64 delivered; n64 sources;
+   n64 sr; n64 topups; // startup-retained (PROTOCOL.md "Startup retention"), top-up rounds taken
 }
 #vulgā plexus Stp_Send_Queue {
    @Stp_Send_Source sources; n64 source_count; @Stp_Send_Unit units; n64 unit_count;
@@ -46,6 +48,10 @@
    Stp_Slipstream_Info slipstream_info; Stp_Event_Repair_Info event_info; Stp_Budget_Base_Info budget_info;
    n64 category_bonus_messages; n64 category_bonus_repairs; n64 budget_enabled; n64 budget_have_root; n64 budget_root;
    n64 stats_pending; n64 stats_seq; n64 stats_sources; n64 stats_repairs; n64 stats_budget_sources; n64 stats_budget_repairs;
+   // Startup retention: set by the connection each tick (retaining = enabled and not over);
+   // sr_blocked: the head message waits for quota room. Counters as Rust SendQueueStats.
+   n64 sr_retain; n64 sr_blocked;
+   n64 sr_messages; n64 sr_unretained; n64 sr_topups; n64 sr_released_unconfirmed; n64 sr_stalls;
 }
 // All arrays/ids live until queue teardown. Immutable source bytes stay live until take_released.
 // Zero-init ids once per connection; share ids between queues only under caller serialization.
@@ -68,6 +74,7 @@
    memoriam_statue([]Stp_Slipstream_Info.{.i=q.slipstream_info;.m=1;},0,); memoriam_statue([]Stp_Event_Repair_Info.{.i=q.event_info;.m=1;},0,); memoriam_statue([]Stp_Budget_Base_Info.{.i=q.budget_info;.m=1;},0,);
    q.category_bonus_messages% = 0; q.category_bonus_repairs% = 0; q.budget_enabled% = 0; q.budget_have_root% = 0; q.budget_root% = 0;
    q.stats_pending% = 0; q.stats_seq% = 0; q.stats_sources% = 0; q.stats_repairs% = 0; q.stats_budget_sources% = 0; q.stats_budget_repairs% = 0;
+   q.sr_retain% = 0; q.sr_blocked% = 0; q.sr_messages% = 0; q.sr_unretained% = 0; q.sr_topups% = 0; q.sr_released_unconfirmed% = 0; q.sr_stalls% = 0;
    sī precleared==0 { dum n64 i = 0; i < unit_count {
       @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(units, i,); u.state% = 0; u.codec_stamp% = 0; u.pool_next% = i + 1; u.pool_prev% = unit_count; i += 1;
    } }
@@ -257,16 +264,34 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 #vulgā prōcēdūra stp_send_delay_done(@Stp_Send_Queue q; n64 index; -> n1;)
 {
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
-   sī u.policy% != 4 || u.sealed% == 0 { #refer 0; }
+   // A startup-retained unit is handled whether or not its root is sealed, once its
+   // original train is done (state 3 or 4).
+   sī u.policy% != 4 || (u.sealed% == 0 && (u.sr% == 0 || (u.state% != 3 && u.state% != 4))) { #refer 0; }
    // Positive receipts arrive before the ordered finalization frontier. Count
    // them once per tag, including a late ACK for a formerly declared loss.
    sī stp_send_unit_delivered(u,) { stp_send_drop_unit(q, index,); #refer 1; }
-   sī u.finalized% >= u.sent% && u.sent% >= u.n% { stp_send_drop_unit(q, index,); #refer 1; }
-   sī stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,).newer% { stp_send_drop_unit(q, index,); #refer 1; }
+   sī u.finalized% >= u.sent% && u.sent% >= u.n% {
+      sī u.sr% { sī stp_send_sr_topup(q, u,) { #refer 0; } q.sr_released_unconfirmed% += 1; }
+      stp_send_drop_unit(q, index,); #refer 1;
+   }
+   // Rule (b) does not apply to a startup-retained message.
+   sī u.sr% == 0 && stp_send_at<Stp_Send_Source,>(q.sources%, u.source%,).newer% { stp_send_drop_unit(q, index,); #refer 1; }
    // No positive receipt for a while: the path may be stalled with our symbols in it.
    sī q.p4_gate% && q.now% >= stp_send_sat_add(q.p4_gate_last_ns%, STP_P4_GATE_SILENCE_NS,) { #refer 0; }
    sī stp_send_cap_at(q, u,) <= q.now% && stp_send_cap_may_forget(q, u,) { stp_send_drop_unit(q, index,); #refer 1; }
    #refer 0;
+}
+// Startup retention top-up (Rust FecSendSlot::startup_topup): a retained unit short of
+// its receipts with every symbol resolved and no repair planned gets its deficit
+// k + 2 - delivered planned again, at most STP_SR_TOPUP_ROUNDS rounds.
+#vulgā prius STP_SR_TOPUP_ROUNDS = 8;
+#vulgā prōcēdūra stp_send_sr_topup(@Stp_Send_Queue q; @Stp_Send_Unit u; -> n1;)
+{
+   sī u.topups% >= STP_SR_TOPUP_ROUNDS || u.failed% || stp_send_unit_delivered(u,) { #refer 0; }
+   n64 deficit = u.k% + 2 - u.delivered%; n64 n = u.sent% + deficit; sī n > 0xffff_ffff { n = 0xffff_ffff; }
+   u.n% = n; u.topups% += 1; q.sr_topups% += 1;
+   sī u.state% == 3 { u.state% = 4; q.ready_clock% += 1; u.ready_order% = q.ready_clock%; }
+   #refer 1;
 }
 #vulgā prōcēdūra stp_send_rescue_plan_unit(@Stp_Send_Unit u;)
 {
@@ -283,8 +308,9 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    @Stp_Send_Unit u = stp_send_at<Stp_Send_Unit,>(q.units%, index,);
    @Stp_Send_Source source=stp_send_at<Stp_Send_Source,>(q.sources%,u.source%,);
    sī u.failed% != 0 || u.policy% == 1 || source.len% > q.retained_limit% || q.retained_slots% == 0 { stp_send_drop_unit(q, index,); #refer; }
-   // All retained P4 units share the existing connection-partitioned quota.
-   {
+   // All retained P4 units share the existing connection-partitioned quota. A
+   // startup-retained unit's quota was taken at start: nothing is evicted for it.
+   sī u.sr% == 0 {
       dum 1 {
          n64 oldest = q.unit_count%; n64 expires = 0xffff_ffff_ffff_ffff; n64 count = 0;
          dum n64 i = q.unit_live%; i < q.unit_count% {
@@ -293,7 +319,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
                count += 1;
                // Never evict an owner that is still sending its original train.
                n64 age=r.expires%; sī r.policy%==4 { age=r.last_send%; }
-               sī (r.policy% != 4 || r.sealed%) && (oldest == q.unit_count% || age < expires || (age == expires && i < oldest)) { oldest = i; expires = age; }
+               sī r.sr% == 0 && (r.policy% != 4 || r.sealed%) && (oldest == q.unit_count% || age < expires || (age == expires && i < oldest)) { oldest = i; expires = age; }
             } i = r.pool_next%;
          }
          n64 charge=0; sī source.retained_refs%==0 { charge=source.len%; }
@@ -311,7 +337,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
       u.original_done% = 1; u.expires% = stp_send_sat_add(q.now%, stp_send_sat_add(hold, u.original_duration%,),);
    }
    sī u.policy% == 0 { u.expires% = stp_send_sat_add(q.now%, stp_send_sat_add(hold, u.original_duration%,),); }
-   sī u.policy% == 4 { u.expires% = 0xffff_ffff_ffff_ffff; }
+   sī u.policy% == 4 { u.expires% = 0xffff_ffff_ffff_ffff; sī u.sr% { stp_send_delay_deadline(q, u,); } }
    sī u.sent% > 0 && u.sent% < u.n% { u.state% = 4; q.ready_clock% += 1; u.ready_order% = q.ready_clock%; }
 }
 #vulgā prōcēdūra stp_send_reclaim(@Stp_Send_Queue q;)
@@ -329,6 +355,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
       }
       sī q.unit% == q.unit_count% && s.offset% >= s.len% && s.emitted% != 0 {
          q.filled% -= s.charged%; stp_send_queued_retire(q, s.charged%, 1,); s.charged% = 0; s.state% = 3; q.active% = q.source_count%;
+         stp_send_sr_release(q, s,);
          sī s.refs% == 0 { sī s.root_live% != 0 { stp_send_id_release(q.ids%,); s.root_live% = 0; } s.state% = 4; }
       }
    }
@@ -349,8 +376,8 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    // This is an ACCEPTED submit, not an attempted/rejected one. Other queues
    // and peers have distinct source arrays and cannot invalidate this FIFO.
    dum n64 i = 0; i < q.source_count% { @Stp_Send_Source prior = stp_send_at<Stp_Send_Source,>(q.sources%, i,); sī prior.state% { prior.newer% = 1; } i += 1; }
-   dum n64 i = q.unit_live%; i < q.unit_count% { @Stp_Send_Unit prior = stp_send_at<Stp_Send_Unit,>(q.units%, i,); n64 next = prior.pool_next%; sī prior.policy% == 4 && prior.sealed% { stp_send_drop_unit(q, i,); } i = next; }
-   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, slot,); s.newer% = 0; s.retained_refs% = 0;
+   dum n64 i = q.unit_live%; i < q.unit_count% { @Stp_Send_Unit prior = stp_send_at<Stp_Send_Unit,>(q.units%, i,); n64 next = prior.pool_next%; sī prior.policy% == 4 && prior.sealed% && prior.sr% == 0 { stp_send_drop_unit(q, i,); } i = next; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, slot,); s.newer% = 0; s.retained_refs% = 0; s.sr% = 0;
    s.data% = data; s.len% = len; s.class% = class; s.token% = token; s.state% = 1; s.next% = q.source_count%;
    s.offset% = 0; s.refs% = 0; s.root_live% = 0; s.emitted% = 0; s.charged% = len; s.segmented% = 0; s.release_reason% = STP_SOURCE_RELEASE_NORMAL; s.release_has_frame% = 0; s.release_seq% = 0;
    sī q.tail% < q.source_count% { (stp_send_at<Stp_Send_Source,>(q.sources%, q.tail%,)).next% = slot; } nisī { q.head% = slot; }
@@ -376,13 +403,35 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
 { stp_send_reclaim(q,); dum n64 i = 0; i < q.source_count% { @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, i,); sī s.state% == 4 && stp_send_source_release_ready(q,s,) { s.state% = 0; #refer i + 1; } i += 1; } #refer 0; }
 #vulgā prōcēdūra stp_send_begin_packet(@Stp_Send_Queue q;)
 { q.packet_has_class% = 0; q.packet_bytes% = 0; }
+// Startup retention admission (PROTOCOL.md "Startup retention"): a message no empty
+// quota could hold starts unretained; one that fits waits until the quota has room.
+#vulgā prōcēdūra stp_send_sr_fits(@Stp_Send_Queue q; @Stp_Send_Source s; -> n1;)
+{ #refer s.len% <= q.retained_limit% && q.retained_slots% != 0; }
+#vulgā prōcēdūra stp_send_sr_room(@Stp_Send_Queue q; @Stp_Send_Source s; -> n1;)
+{ #refer q.retained_bytes% <= q.retained_limit% - s.len% && q.live_units% < q.retained_slots%; }
+// The head message cannot start yet: retaining, it fits the quota, and there is no room.
+#vulgā prōcēdūra stp_send_sr_head_blocked(@Stp_Send_Queue q; -> n1;)
+{
+   sī q.sr_retain% == 0 || q.active% < q.source_count% || q.head% >= q.source_count% { #refer 0; }
+   @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.head%,);
+   #refer stp_send_sr_fits(q, s,) && stp_send_sr_room(q, s,) == 0;
+}
+// The start lease ends when the message has started all its units; its retained units hold their own.
+#vulgā prōcēdūra stp_send_sr_release(@Stp_Send_Queue q; @Stp_Send_Source s;)
+{ sī s.sr% { s.sr% = 0; s.retained_refs% -= 1; sī s.retained_refs% == 0 { q.retained_bytes% -= s.len%; } } }
 // Selects head without consuming it if identity allocation is exhausted.
 #vulgā prōcēdūra stp_send_start(@Stp_Send_Queue q; -> n1;)
 {
    stp_send_reclaim(q,); sī q.active% < q.source_count% { #refer 1; }
-   sī q.head% >= q.source_count% { #refer 0; }
+   sī q.head% >= q.source_count% { q.sr_blocked% = 0; #refer 0; }
    @Stp_Send_Source s = stp_send_at<Stp_Send_Source,>(q.sources%, q.head%,);
+   sī stp_send_sr_head_blocked(q,) { sī q.sr_blocked% == 0 { q.sr_stalls% += 1; } q.sr_blocked% = 1; #refer 0; }
    sī stp_send_id_acquire(q.ids%, s.root,) == 0 { #refer 0; }
+   q.sr_blocked% = 0; s.sr% = 0;
+   sī q.sr_retain% {
+      sī stp_send_sr_fits(q, s,) { s.sr% = 1; sī s.retained_refs% == 0 { q.retained_bytes% += s.len%; } s.retained_refs% += 1; q.sr_messages% += 1; }
+      nisī { q.sr_unretained% += 1; }
+   }
    s.root_live% = 1; q.active% = q.head%; q.head% = s.next%; s.state% = 2;
    sī q.head% == q.source_count% { q.tail% = q.source_count%; } #refer 1;
 }
@@ -410,7 +459,7 @@ prōcēdūra stp_send_budget_add(@Stp_Send_Queue q; @n64 counter; n64 amount;)
    q.unit_live% = index; q.live_units% += 1;
    u.codec_stamp% = 0; u.sealed% = 0; u.last_send% = 0; u.state% = 2; u.source% = q.active%; u.offset% = s.offset%; u.len% = len; u.width% = width;
    u.k% = k; u.n% = n; u.planned% = n; u.sent% = 0; u.policy% = policy; u.started% = q.now%;
-   u.expires% = 0xffff_ffff_ffff_ffff; u.original_done% = 0; u.delivered% = 0; u.sources% = 0; u.finalized% = 0; u.lost% = 0; u.rounds% = 0; u.ready_order% = 0; u.rescue_inflight% = 0; u.base% = n - k; u.tail% = 0; u.failed% = 0;
+   u.expires% = 0xffff_ffff_ffff_ffff; u.original_done% = 0; u.delivered% = 0; u.sources% = 0; u.finalized% = 0; u.lost% = 0; u.rounds% = 0; u.ready_order% = 0; u.rescue_inflight% = 0; u.base% = n - k; u.tail% = 0; u.failed% = 0; u.sr% = s.sr%; u.topups% = 0;
    u.budget_active% = q.budget_enabled% && policy == 4; u.budget_reported% = 0;
    sī u.budget_active% {
       sī q.budget_have_root% == 0 || q.budget_root% != s.root% {

@@ -111,6 +111,8 @@
    n64 last_sent_data_ns; n64 last_could_send_ns; n64 last_maintenance_ns;
    // Risk send rate and the limited flag of the current delivery window (Rust risk_send, risk_window_limited).
    Stp_Risk_Send risk_send; n64 risk_window_limited; n64 risk_app_entries; n64 risk_charge;
+   // Startup retention (Rust SendQueues startup_*): enabled (default on), over (sticky), stall time.
+   n64 sr_enabled; n64 sr_over; n64 sr_timed_out; n64 sr_stall_ns; n64 sr_mark_ns; n64 sr_peak_bytes;
    n64 local_service_has_data; n64 pass_open; n64 pass_has_data; n64 local_service_fill_empty; n64 local_service_drops_before; n64 local_service_budget_reason;
    n64 encode_tick_now; n64 encode_tick_deadline;
    n64 service_now; n64 service_deadline; n64 pace_wake_ns; n64 pacing_granted; n64 pacing_remaining; n64 rate_upps; n64 allowed_flight; n64 out_held; n64 out_want; n1 tu_settled; n1 retry_only; n1 retry_done; n1 service_resume;
@@ -254,6 +256,7 @@ prōcēdūra stp_connection_tu_recover(@Stp_Connection c; n64 budget; -> n1;)
       sī q.active%==index { stp_send_cancel(q,); q.active%=q.source_count%; }
       sī q.unit%<q.unit_count% && stp_send_at<Stp_Send_Unit,>(q.units%,q.unit%,).source%==index { q.unit%=q.unit_count%; }
       sī p.planner.have_root% && p.planner.root%==source.root% { p.planner.have_root%=0; }
+      stp_send_sr_release(q,source,);
       source.state%=5; c.shrink_source%=index; c.shrink_after%=c.shrink_cursor%+1; c.shrink_cursor%=0; c.shrink_phase%=2;
    }
    #refer 0;
@@ -391,7 +394,7 @@ prōcēdūra stp_connection_queue_config_valid(@Stp_Connection_Queue_Config q; -
    sī stp_send_multi_init(c.send,(@n8)policies,queues,count,)==0 { stp_receiver_clear(c.rx,); #refer 0; }
    c.network_pacing_ns%=now; c.quiet_since_ns%=now; c.ack_timer%=0xffff_ffff_ffff_ffff; c.ack_sequence%=STP_ACK_SPACE;
    c.idle_probe_stage%=0; c.idle_probe_last_ns%=now; c.idle_probe_app_frontier%=0; stp_pool_conn_init(c.pool,);
-   stp_risk_send_init(c.risk_send,); c.risk_window_limited%=0; c.risk_app_entries%=c.cc.telemetry.cc_app_limited_entries%; c.risk_charge%=0;
+   stp_risk_send_init(c.risk_send,); c.risk_window_limited%=0; c.risk_app_entries%=c.cc.telemetry.cc_app_limited_entries%; c.risk_charge%=0; c.sr_enabled%=1; c.sr_over%=0; c.sr_timed_out%=0; c.sr_stall_ns%=0; c.sr_mark_ns%=0; c.sr_peak_bytes%=0;
    c.last_sent_data_ns%=now; c.last_could_send_ns%=now; c.last_maintenance_ns%=now; c.send_tu%=c.cc.current_tu%; c.shrink_phase%=0; c.shrink_repeat%=0; c.initialized%=1; #refer 1;
 }
 prōcēdūra stp_connection_protocol_ready(@Stp_Connection c; n64 now;)
@@ -934,6 +937,20 @@ prōcēdūra stp_risk_send_within(@Stp_Risk_Send r; n64 now; n64 span_ns; -> f64
    sī c.risk_charge%!=charge { sī c.risk_charge% { stp_target_risk_rescale(c.primary%.risk,c.risk_charge%,charge,); } c.risk_charge%=charge; }
    sī c.cc.telemetry.cc_app_limited_entries%!=c.risk_app_entries% { c.risk_app_entries%=c.cc.telemetry.cc_app_limited_entries%; c.risk_send.limited%=1; c.risk_window_limited%=1; }
 }
+// Startup retention service, once per send tick (Rust startup_service): new messages
+// are retained until the first accepted congestion event (startup exit) or until
+// starts have stalled for STP_SR_STALL_LIMIT_NS in total.
+#vulgā prius STP_SR_STALL_LIMIT_NS = 1000000000;
+#vulgā prōcēdūra stp_connection_sr_service(@Stp_Connection c; n64 now;) {
+   sī c.cc.startup_done% { c.sr_over%=1; }
+   n64 stalled=0; dum n64 qi=0; qi<c.send.count% { stalled|=(n64)stp_send_sr_head_blocked(stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,),); qi+=1; }
+   sī stalled && c.sr_mark_ns% { c.sr_stall_ns%=stp_math_add(c.sr_stall_ns%,stp_math_sub(now,c.sr_mark_ns%,),); }
+   c.sr_mark_ns%=0; sī stalled { c.sr_mark_ns%=stp_math_max(now,1,); }
+   sī c.sr_stall_ns%>=STP_SR_STALL_LIMIT_NS && c.sr_timed_out%==0 { c.sr_timed_out%=1; c.sr_over%=1; }
+   n64 retain=c.sr_enabled% && c.sr_over%==0; n64 held=0;
+   dum n64 qi=0; qi<c.send.count% { @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,); q.sr_retain%=retain; held+=q.retained_bytes%; qi+=1; }
+   c.sr_peak_bytes%=stp_math_max(c.sr_peak_bytes%,held,);
+}
 // Rust data_active: application data waiting, or data in flight up to the last data packet sent.
 #vulgā prōcēdūra stp_connection_data_active(@Stp_Connection c; -> n64;)
 { #refer (n64)(stp_connection_has_data(c,) || c.cc.tail%<c.idle_probe_app_frontier%); }
@@ -1061,6 +1078,7 @@ prōcēdūra stp_connection_service(@Stp_Connection c; n64 now; -> n64;)
    sī c.cc.startup_rtt_ns% { c.startup_packets%=0; }
    c.pacing_granted%+=c.startup_packets%;
    c.network_seed%=c.cc.startup_rtt_ns%; c.pacing_remaining%=c.pacing_granted%;
+   stp_connection_sr_service(c,now,);
    dum n64 qi=0; qi<c.send.count% {
       @Stp_Send_Queue q=stp_send_at<Stp_Send_Queue,>(c.send.queues%,qi,); q.now%=now; q.rtt_ns%=c.cc.rtt_mean%*100000; q.forget_rtt_ns%=c.cc.srtt_ns%; stp_send_p4_service(q,c.cc.p4_feedback_resume_ns%,c.cc.last_ack_ns%,c.cc.in_outage%!=0,); stp_send_reclaim(q,);
       q.rate%=stp_cc_rate_mul_div(rate,c.cc.current_tu%-22,1000000,); qi+=1;
