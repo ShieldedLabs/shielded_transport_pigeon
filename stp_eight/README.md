@@ -54,6 +54,13 @@ Unit tests (`run_unit.sh`) cover the crypto and pqIK3 vectors, Wirehair,
 ACK capacity, the pool window, minimum TU, retire-for-room, rescue fairness,
 the association race, the transfer tail and the J4T6 relay client and policy. They print `ok`/`PASS` and exit 0.
 
+`stp_eight/build/socket_nofrag_test` (Linux, not in `run_unit.sh` because it
+needs a real route) checks that both UDP socket paths set
+IP/IPV6_MTU_DISCOVER = PROBE, and that a 9216-byte datagram on the real route
+fails with EMSGSIZE instead of leaving as IP fragments (sendto, the cmsg sendmsg
+paths, IPv6 and IPv4-mapped). It sends two 64-byte datagrams per family to
+2001:db8::1 / 192.0.2.1 port 9 and reports SKIP for a family without a route.
+
 Interop with Rust: `tests/rust_peer` is a small Rust program built against
 `../stp_rust` with the same command line as `tests/stp_echo_peer.8`.
 

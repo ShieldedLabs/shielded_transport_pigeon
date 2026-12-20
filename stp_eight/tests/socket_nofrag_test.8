@@ -1,0 +1,112 @@
+// No-local-fragmentation regression (Linux): both UDP socket paths, platform/socket.8
+// (udp.bind, used by the browser helper) and platform/udp.8 (stp_udp_open, the pump),
+// must set IP_MTU_DISCOVER and IPV6_MTU_DISCOVER to IP_PMTUDISC_PROBE (3), so a
+// datagram larger than the route MTU fails with EMSGSIZE instead of leaving as IP
+// fragments. A binary built without it (kernel default IPV6_PMTUDISC_WANT) sent
+// 9216-byte datagrams as seven IPv6 fragments each over 1500-byte Wi-Fi.
+// The send checks need a real route: oversized datagrams (refused locally, so
+// nothing leaves) and two 64-byte datagrams per family to the documentation addresses
+// 2001:db8::1 / 192.0.2.1 port 9. Without a route that family's sends are skipped
+// and reported as SKIP, never as PASS. A host whose route MTU is >= 9264 cannot
+// distinguish the two policies by sending and fails the oversized check.
+// Run: build.sh socket_nofrag_test && stp_eight/build/socket_nofrag_test
+#import udp "../stp/platform/socket"
+using #import _ "../stp/platform/udp"
+using #import _ "../stp/platform/udp_packet"
+using #import _ "../stp/platform/linux"
+#import fmt "format"
+#import os "os"
+
+#local var failures = 0
+#local var skips = 0
+
+#local func expect(ok bool, what string) void {
+    if ok { fmt.Println("PASS {}", what) } else { fmt.Println("FAIL {}", what); failures += 1 }
+}
+
+// getsockopt through the raw syscall; -errno on failure.
+#local func option(fd uint64, level uint64, name uint64) sint64 {
+    var value uint32 = 0xffff_ffff
+    var length uint32 = 4
+    var r = stp_linux_call(STP_SYS_GETSOCKOPT, fd, level, name, stp_linux_addr(*value), stp_linux_addr(*length), 0)
+    if r < 0 { return r }
+    if length != 4 { return -5 }
+    return value.(sint64)
+}
+
+#local func check_policy(fd uint64, what string) void {
+    var v4 = option(fd, 0, 10)       // IP_MTU_DISCOVER
+    var v6 = option(fd, 41, 23)      // IPV6_MTU_DISCOVER
+    fmt.Println("     {}: IP_MTU_DISCOVER={} IPV6_MTU_DISCOVER={}", what, v4, v6)
+    expect(v4 == 3, what)
+    expect(v6 == 3, what)
+}
+
+#local func doc_ip(v4 bool) [16]uint8 {
+    var r [16]uint8
+    if v4 { r[10] = 255; r[11] = 255; r[12] = 192; r[13] = 0; r[14] = 2; r[15] = 1 }
+    else { r[0] = 0x20; r[1] = 0x01; r[2] = 0x0d; r[3] = 0xb8; r[15] = 1 }
+    return r
+}
+
+#local var big [9216]uint8
+
+#local func check_sends(v4 bool, name string) void {
+    var dst = doc_ip(v4)
+    var source [16]uint8
+    if !udp.route_source(dst.data, 9, *source) {
+        fmt.Println("SKIP {}: no route to the documentation address, sends not tested", name)
+        skips += 1
+        return
+    }
+    var wildcard = [16]uint8{}
+    // platform/socket.8: sendto and sendmsg with a pinned source (IPV6_PKTINFO / IP_PKTINFO cmsg).
+    var s udp.Socket
+    expect(udp.bind(*s, wildcard.data, 0), "socket.8 bind")
+    if s.open {
+        expect(udp.enable_pktinfo(*s), "socket.8 enable_pktinfo")
+        var small = udp.send(*s, dst.data, 9, big[0:64])
+        fmt.Println("     {} socket.8 send 64 -> {} errno {}", name, small, s.error)
+        expect(small == 64, "socket.8 send 64 bytes on the real route")
+        var n = udp.send(*s, dst.data, 9, big[:])
+        fmt.Println("     {} socket.8 send 9216 -> {} errno {}", name, n, s.error)
+        expect(n == udp.Failed && s.error == 90, "socket.8 send 9216 refused with EMSGSIZE, not fragmented")
+        n = udp.send_from(*s, dst.data, 9, big[:], source.data, 0)
+        fmt.Println("     {} socket.8 send_from 9216 -> {} errno {}", name, n, s.error)
+        expect(n == udp.Failed && s.error == 90, "socket.8 send_from 9216 refused with EMSGSIZE, not fragmented")
+        udp.close(*s)
+    }
+    // platform/udp.8: sendmsg with the TCLASS/TOS cmsg, then with a pinned source.
+    var fd = stp_udp_open(wildcard.data, 0)
+    expect(fd >= 0, "udp.8 stp_udp_open")
+    if fd >= 0 {
+        var p Stp_Udp_Packet
+        p.data = big.data; p.capacity = 9216; p.length = 64; p.ip = dst; p.port = 9
+        stp_udp_send(fd, *p)
+        fmt.Println("     {} udp.8 send 64 -> error {}", name, p.error)
+        expect(p.error == 0, "udp.8 send 64 bytes on the real route")
+        p.length = 9216
+        stp_udp_send(fd, *p)
+        fmt.Println("     {} udp.8 send 9216 -> error {}", name, p.error)
+        expect(p.error == -90, "udp.8 send 9216 refused with EMSGSIZE, not fragmented")
+        p.source_override = true; p.local_ip = source
+        stp_udp_send(fd, *p)
+        fmt.Println("     {} udp.8 send 9216 pinned source -> error {}", name, p.error)
+        expect(p.error == -90, "udp.8 pinned-source send 9216 refused with EMSGSIZE, not fragmented")
+        stp_linux_close(fd)
+    }
+}
+
+func main(args []string) void {
+    var wildcard = [16]uint8{}
+    var s udp.Socket
+    expect(udp.bind(*s, wildcard.data, 0), "socket.8 bind")
+    if s.open { check_policy(s.handle, "socket.8 bind sets PMTUDISC_PROBE"); udp.close(*s) }
+    var fd = stp_udp_open(wildcard.data, 0)
+    expect(fd >= 0, "udp.8 stp_udp_open")
+    if fd >= 0 { check_policy(fd.(uint64), "udp.8 stp_udp_open sets PMTUDISC_PROBE"); stp_linux_close(fd) }
+    check_sends(false, "IPv6")
+    check_sends(true, "IPv4-mapped")
+    fmt.Println("socket_nofrag_test: {} failures, {} skipped families", failures, skips)
+    if failures != 0 { os.Exit(1) }
+}
