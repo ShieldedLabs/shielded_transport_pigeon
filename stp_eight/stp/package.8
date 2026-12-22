@@ -173,7 +173,7 @@ const STP_J4T6_FAILED = j4t6.Failed
 #local const (
    RX_PACKET_BYTES uint64 = sock.MaxPacket.(uint64) + 1
    TX_RING_BYTES   uint64 = 0x80000
-   PAGE            uint64 = 4096
+   PAGE            uint64 = 16384 // Also aligned to macOS arm64 host pages.
 )
 
 // The event is the first member, so stp_free_event finds the context from it.
