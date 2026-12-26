@@ -813,6 +813,33 @@ pub(super) mod delay_response {
             t
         }
         #[test]
+        fn mtu_probe_does_not_reprice_compete_flight() {
+            let mut s = connected();
+            s.cc_startup_done = true;
+            s.delay.regime = Regime::Compete;
+            s.current_tu = 1472;
+            s.RTT_mean = 4000; // 400 ms: 40 slots at 100 pps
+            let mut buf = SendQueues::new(2, (1_000_000, 64 << 20, 64 << 20));
+            commit_connected_send(&mut s, &mut buf, ConnectedSendKind::Data, T0, 1472, &[], 0);
+            assert_eq!(s.allowed_flight(T0, RATE_FLOOR_UPPS), 40);
+            let sent = T0 + 600 * MS;
+            assert!(s.prepare_upward_probe(sent));
+            assert_eq!(s.tu_probe_size, 2048);
+            let debt = s.startup.pacing.debt;
+            commit_connected_send(&mut s, &mut buf, ConnectedSendKind::MtuProbe, sent, 2048, &[], 0);
+            assert_eq!(s.startup.pacing.debt - debt, network_charge(2048) * 1_000_000);
+            assert_eq!(s.packets_in_flight, 1);
+            let pending = s.allowed_flight(sent, RATE_FLOOR_UPPS);
+            let now = sent + 1_000 * MS;
+            s.finish_upward_probe(false, sent, now);
+            commit_connected_send(&mut s, &mut buf, ConnectedSendKind::Data, now, 1472, &[], 0);
+            let expired = s.allowed_flight(now, RATE_FLOOR_UPPS);
+            assert_eq!((pending, expired), (40, 40));
+            // A larger retained DATA packet, unlike a probe, still counts.
+            commit_connected_send(&mut s, &mut buf, ConnectedSendKind::Data, now + MS, 2048, &[], 0);
+            assert_eq!(s.allowed_flight(now + MS, RATE_FLOOR_UPPS), 29);
+        }
+        #[test]
         fn idle_sender_keeps_startup_through_inflated_rtt() {
             let mut s = connected();
             // The echo server during the client's upload: app-limited, one packet acknowledged per 100 ms.

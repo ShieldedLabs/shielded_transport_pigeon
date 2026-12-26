@@ -16023,7 +16023,9 @@ fn commit_connected_send(
     let startup = &mut state.startup;
     let exempt = startup.pacing.charge(state.current_tu, len as u64, kind == ConnectedSendKind::Data);
     state.stats.network_maintenance_exempt_bytes = state.stats.network_maintenance_exempt_bytes.saturating_add(exempt);
-    if kind != ConnectedSendKind::Ack {
+    // ACKs and upward TU probes pay pacing debt but do not enter packets_in_flight.
+    // Pricing the flight by a failed probe would shrink it until it drained to zero.
+    if !matches!(kind, ConnectedSendKind::Ack | ConnectedSendKind::MtuProbe) {
         if state.packets_in_flight == 0 { startup.flight_charge = 0; }
         startup.flight_charge = startup.flight_charge.max(network_charge(len as u64));
     }

@@ -656,10 +656,13 @@ func stp_connection_cc_sent(s *Stp_Connection_CC, seq uint64, now uint64, bytes 
             stp_connection_cc_outage_probe_sent(s, seq, now)
         }
     }
-    if ((s).packets_in_flight == 0) {
-        (s).flight_charge = (0).(uint64)
+    if (probe == 0) {
+        // MTU probes do not enter flight, so their size must not limit startup flight.
+        if ((s).packets_in_flight == 0) {
+            (s).flight_charge = (0).(uint64)
+        }
+        (s).flight_charge = stp_math_max((s).flight_charge, stp_cc_network_charge(bytes))
     }
-    (s).flight_charge = stp_math_max((s).flight_charge, stp_cc_network_charge(bytes))
     if (probe != 0) {
         (s).probe_sequence = seq
         (s).probe_identity = seq

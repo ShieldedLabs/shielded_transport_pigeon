@@ -251,13 +251,14 @@ prōcēdūra stp_connection_cc_startup_delivered(@Stp_Connection_CC s; n64 now; 
     sī s.outage_has_pending% == 0 { s.outage_has_pending% = 1; s.outage_pending_ns% = now; }
     stp_recovery_sent(s.recovery, seq, bytes, now, ordinary, generic,);
     sī generic { stp_recovery_scheduled_probe_sent(s.recovery, now, bytes,); sī s.in_outage% { stp_connection_cc_outage_probe_sent(s, seq, now,); } }
-    sī s.packets_in_flight%==0 { s.flight_charge%=0; }
-    s.flight_charge%=stp_math_max(s.flight_charge%,stp_cc_network_charge(bytes,),);
     sī probe { s.probe_sequence% = seq; s.probe_identity% = seq; s.probe_sent_ns% = now; s.probe_size% = bytes;
         // Freeze before this probe's ACK can lengthen the RTT-derived budget.
         s.probe_fresh_until% = stp_math_add(now, stp_math_add(stp_recovery_stall_budget(s.recovery,),1000000000,),);
+    } nisī {
+        sī s.packets_in_flight%==0 { s.flight_charge%=0; }
+        s.flight_charge%=stp_math_max(s.flight_charge%,stp_cc_network_charge(bytes,),);
+        s.packets_in_flight% += 1; s.packets_sent% += 1; s.bytes_sent% += bytes; s.max_in_flight% = stp_math_max(s.max_in_flight%, s.packets_in_flight%,);
     }
-    nisī { s.packets_in_flight% += 1; s.packets_sent% += 1; s.bytes_sent% += bytes; s.max_in_flight% = stp_math_max(s.max_in_flight%, s.packets_in_flight%,); }
     #refer 1;
 }
 #vulgā prōcēdūra stp_connection_cc_ack_valid(@Stp_Connection_CC s; @Stp_Bitmap_Ack a; -> n1;) {
