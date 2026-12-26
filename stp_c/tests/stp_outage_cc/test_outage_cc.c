@@ -66,8 +66,34 @@ static uint64_t outage(stp_assoc *a, bool startup_done, uint64_t rate, uint64_t 
     return s->event_rate_upps;
 }
 
+/* Exercise hints and confirmation expiry through the actual send-pass path. */
+static void drain_switch_policy(void)
+{
+    const uint64_t ms = 1000000, now = 10000 * ms, rate = 100000000;
+    cc_state s = {.current_tu = 1472, .startup_done = true, .rtt_mean = 400, .last_ack_ns = now};
+    cc_delay *d = &s.delay;
+    *d = (cc_delay){.regime = CC_COMPETE, .min_rtt_ns = 40 * ms, .busy = true, .busy_frac = 1.0};
+    cc_allowed_flight(&s, now, rate);
+    s.last_ack_ns = now + 249 * ms;
+    cc_allowed_flight(&s, now + 249 * ms, rate);
+    CHECK(d->probe == CC_PROBE_IDLE);
+    cc_allowed_flight(&s, now + 250 * ms, rate);
+    CHECK(d->probe == CC_PROBE_DRAINING && d->regime == CC_COMPETE);
+
+    *d = (cc_delay){.regime = CC_COMPETE, .min_rtt_ns = 40 * ms, .busy_frac = 1.0,
+                    .verdict_pending = true, .verdict_ns = now, .next_probe_ns = now + 1000 * ms};
+    s.in_outage = true;
+    cc_allowed_flight(&s, now + 4000 * ms, rate);
+    CHECK(d->probe == CC_PROBE_IDLE && d->verdict_pending);
+    s.in_outage = false;
+    s.last_ack_ns = now + 4000 * ms;
+    cc_allowed_flight(&s, now + 4000 * ms + 1, rate);
+    CHECK(d->probe == CC_PROBE_DRAINING && !d->verdict_pending);
+}
+
 int main(void)
 {
+    drain_switch_policy();
     const cx_ns MS = 1000000, T0 = 10000000000ll;
     uint64_t init = CC_SHIP.initial_rate_upps;
     stp_assoc *a = make();

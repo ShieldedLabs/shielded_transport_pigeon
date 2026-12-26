@@ -117,7 +117,40 @@ func exit_without_backlogged_evidence_keeps_the_startup_rate() void {
     check(s.event_rate_upps == stp_math_max(stp_cc_local_rate_limit(startup, s.max_pps, s.have_max_pps), 1), "d: the startup rate")
 }
 
+func drain_switch_policy() void {
+    var s = connected()
+    var d = *s.delay
+    d.regime = STP_DELAY_COMPETE
+    d.busy = 1; d.busy_frac = 1.0
+    stp_delay_probe_pass(d, T0, 20 * MS, 0, 1, 0, 0, 4)
+    stp_delay_probe_pass(d, T0 + 249 * MS, 20 * MS, 0, 1, 0, 0, 4)
+    check(d.probe == STP_DELAY_PROBE_IDLE, "COMPETE waits for sustained low RTT")
+    stp_delay_probe_pass(d, T0 + 250 * MS, 20 * MS, 0, 1, 0, 0, 4)
+    check(d.probe == STP_DELAY_PROBE_DRAINING, "COMPETE probes after sustained low RTT")
+
+    s = connected(); d = *s.delay
+    d.busy_frac = 1.0; d.verdict_pending = 1; d.verdict_ns = T0; d.next_probe_ns = T0 + 1000 * MS
+    stp_delay_probe_pass(d, T0 + 4000 * MS, 20 * MS, 0, 1, 0, 0, 4)
+    check(d.verdict_pending == 1 && d.probe == STP_DELAY_PROBE_DRAINING, "confirmation survives through the expiry boundary")
+    d.probe = STP_DELAY_PROBE_IDLE
+    stp_delay_probe_pass(d, T0 + 4001 * MS, 20 * MS, 0, 1, 1, 0, 4)
+    check(d.verdict_pending == 1 && d.probe == STP_DELAY_PROBE_IDLE, "no verdict expiry without starting a probe")
+    stp_delay_probe_pass(d, T0 + 4001 * MS, 20 * MS, 0, 1, 0, 0, 4)
+    check(d.verdict_pending == 0 && d.probe == STP_DELAY_PROBE_DRAINING, "stale verdict expires at probe start")
+}
+
+func mtu_probe_does_not_raise_flight_charge() void {
+    var s = connected()
+    check(stp_connection_cc_sent(s, s.next_sequence, T0, 448, 1, 0, 0), "sent ordinary startup packet")
+    var charge = s.flight_charge
+    check(charge != 0 && s.packets_in_flight == 1, "ordinary packet establishes a flight charge")
+    check(stp_connection_cc_sent(s, s.next_sequence, T0 + MS, 1472, 0, 0, 1), "sent MTU probe")
+    check(s.flight_charge == charge && s.packets_in_flight == 1 && s.probe_size == 1472, "MTU probe tracked outside flight")
+}
+
 func main(args []string) void {
+    drain_switch_policy()
+    mtu_probe_does_not_raise_flight_charge()
     idle_sender_keeps_startup_through_inflated_rtt()
     backlogged_exit_waits_for_backlogged_evidence()
     delay_exit_anchors_on_backlogged_delivery()

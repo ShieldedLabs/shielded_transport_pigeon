@@ -165,8 +165,17 @@ func stp_delay_sample(d *Stp_Delay_Response, sample uint64, now uint64, startup 
 }
 #local func stp_delay_probe_due_inner(d *Stp_Delay_Response, now uint64, rtt_ns uint64, ack_pace_ns uint64, steady uint64) bool {
     var scheduled bool = d.next_probe_ns != 0 && now >= d.next_probe_ns
-    if d.regime == STP_DELAY_COMPETE { d.high_since_ns = 0; return scheduled }
     var bound uint64 = stp_delay_bound_ns(stp_delay_floor_or(d, d.min_rtt_ns))
+    if d.regime == STP_DELAY_COMPETE {
+        // A falling queue is a hint to check, never a verdict. Do not race a
+        // confirmation, or spend the next burst probing on stale low RTT.
+        if steady == 0 || d.busy == 0 || d.busy_frac < stp_delay_busy_min() || d.verdict_pending != 0 || rtt_ns > bound || stp_math_sub(now, d.probe_end_ns) < 2000000000 {
+            d.high_since_ns = 0
+            return scheduled
+        }
+        if d.high_since_ns == 0 { d.high_since_ns = stp_math_max(now, 1) }
+        return scheduled || stp_math_sub(now, d.high_since_ns) >= stp_math_max(stp_math_mul(rtt_ns, 3), 250000000)
+    }
     // The ack-pace term is capped at B: at a starved rate ack pace is the packet interval.
     if steady == 0 || rtt_ns <= stp_math_mul(stp_math_add(bound, stp_math_min(ack_pace_ns, bound)), STP_DELAY_EARLY_PROBE_BOUNDS) {
         d.high_since_ns = 0
@@ -185,6 +194,8 @@ func stp_delay_sample(d *Stp_Delay_Response, sample uint64, now uint64, startup 
     var since uint64 = stp_math_max(d.fresh_ns, d.probe_end_ns)
     return scheduled || (since != 0 && stp_math_sub(now, since) >= d.interval_ns)
 }
+// A probe may be scheduled by the timer or by sustained evidence of a change.
+// steady excludes startup, outages and ACK stalls. Only a drain can cast a vote.
 // An application-limited sender is held by neither the bound nor the Cubic
 // rate: the probe waits until it is busy.
 #local func stp_delay_probe_due(d *Stp_Delay_Response, now uint64, rtt_ns uint64, ack_pace_ns uint64, steady uint64) bool {
@@ -195,6 +206,11 @@ func stp_delay_sample(d *Stp_Delay_Response, sample uint64, now uint64, startup 
 func stp_delay_probe_pass(d *Stp_Delay_Response, now uint64, rtt_ns uint64, ack_pace_ns uint64, steady uint64, outage uint64, in_flight uint64, cap uint64) void {
     if d.probe == STP_DELAY_PROBE_IDLE {
         if stp_delay_probe_due(d, now, rtt_ns, ack_pace_ns, steady) && outage == 0 {
+            // Busy gating can defer a confirmation across an idle period. A late
+            // probe starts a new pair; check at start, not after a long drain.
+            if d.verdict_pending != 0 && stp_math_sub(now, d.verdict_ns) > STP_DELAY_REGIME_CONFIRM_NS * 4 {
+                d.verdict_pending = 0
+            }
             d.probe = STP_DELAY_PROBE_DRAINING
             d.probe_start_ns = now
             d.probe_cap = cap

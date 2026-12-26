@@ -167,7 +167,8 @@ pub(super) mod delay_response {
         next_probe_ns: u64,
         /// COMPETE: time between probes.
         compete_interval_ns: u64,
-        /// SOLO: since when the smoothed RTT has stood far above B, and `flight_gated_ns` at that time.
+        /// SOLO: start of high RTT and flight-gated counter then. COMPETE reuses
+        /// the timer for low RTT. Finishing a probe resets it before switching.
         high_since_ns: u64,
         high_gated_ns: u64,
         /// COMPETE: Cubic window maximum in packets, K in seconds, epoch (zero: starts at the next send pass) and
@@ -274,11 +275,8 @@ pub(super) mod delay_response {
                 self.fresh_ns = now;
             }
         }
-        /// Every send pass while no probe runs: whether one starts now. COMPETE probes on its timer alone. SOLO
-        /// probes when no sample stood near M for the interval, for the confirmation an OCCUPIED verdict scheduled,
-        /// and early when the smoothed RTT stays above 3 x (B + ack pace) for max(2 s, 4 RTT) while the flight
-        /// limit held the sender for at least half of that time. `steady` is false in startup, an outage or an
-        /// ack stall.
+        /// A probe may be scheduled by the timer or by sustained evidence of a change.
+        /// `steady` excludes startup, outages and ACK stalls. Only a drain can cast a vote.
         fn probe_due(&mut self, now: u64, rtt_ns: u64, ack_pace_ns: u64, steady: bool) -> bool {
             let due = self.probe_due_inner(now, rtt_ns, ack_pace_ns, steady);
             // An application-limited sender is held by neither the bound nor the Cubic rate: the verdict would
@@ -287,11 +285,21 @@ pub(super) mod delay_response {
         }
         fn probe_due_inner(&mut self, now: u64, rtt_ns: u64, ack_pace_ns: u64, steady: bool) -> bool {
             let scheduled = self.next_probe_ns != 0 && now >= self.next_probe_ns;
+            let bound = bound_ns(self.base_rtt_ns());
             if self.regime == Regime::Compete {
-                self.high_since_ns = 0;
-                return scheduled;
+                // A falling queue is a hint to check, never a verdict. Do not race a
+                // confirmation, or spend the next burst probing on stale low RTT.
+                if !steady || !self.busy || self.busy_frac < BUSY_MIN || self.verdict_pending
+                    || rtt_ns > bound || now.saturating_sub(self.probe_end_ns) < 2_000_000_000
+                {
+                    self.high_since_ns = 0;
+                    return scheduled;
+                }
+                if self.high_since_ns == 0 {
+                    self.high_since_ns = now.max(1);
+                }
+                return scheduled || now.saturating_sub(self.high_since_ns) >= rtt_ns.saturating_mul(3).max(250_000_000);
             }
-            let bound = bound_ns(self.floor_or(self.min_rtt_ns));
             // The ack-pace term is capped at B: at a starved rate ack pace is the packet interval, hundreds of ms,
             // which would put this threshold above a competitor's full queue.
             if !steady
@@ -333,6 +341,12 @@ pub(super) mod delay_response {
             match self.probe {
                 Probe::Idle => {
                     if self.probe_due(now, rtt_ns, ack_pace_ns, steady) && !outage {
+                        // Busy gating can defer a confirmation across an entire idle
+                        // period. A late probe starts a new pair; never combine two
+                        // unrelated bursts. Check at start, not after a long drain.
+                        if self.verdict_pending && now.saturating_sub(self.verdict_ns) > REGIME_CONFIRM_NS * 4 {
+                            self.verdict_pending = false;
+                        }
                         self.probe = Probe::Draining;
                         self.probe_start_ns = now;
                         self.probe_cap = cap;
@@ -768,6 +782,57 @@ pub(super) mod delay_response {
             }
             d.gate_pass_ns = now;
             allowed
+        }
+    }
+
+    #[cfg(test)]
+    mod switch_tests {
+        use super::*;
+        const MS: u64 = 1_000_000;
+        const NOW: u64 = 10_000 * MS;
+        fn busy(regime: Regime) -> DelayResponse {
+            DelayResponse {
+                regime, busy: true, busy_frac: 1.0, min_rtt_ns: 25 * MS,
+                fresh_ns: NOW, interval_ns: PROBE_INTERVAL_MIN_NS,
+                ..Default::default()
+            }
+        }
+        #[test]
+        fn falling_rtt_is_a_hint_not_a_vote() {
+            let mut d = busy(Regime::Compete);
+            d.next_probe_ns = NOW + PROBE_INTERVAL_MIN_NS;
+            assert!(!d.probe_due(NOW, 30 * MS, 0, true));
+            assert!(!d.probe_due(NOW + 200 * MS, 120 * MS, 0, true));
+            assert!(!d.probe_due(NOW + 300 * MS, 30 * MS, 0, true));
+            assert!(d.probe_due(NOW + 550 * MS, 30 * MS, 0, true));
+            assert!(!d.verdict_pending);
+            assert_eq!(d.regime, Regime::Compete);
+            d.busy = false;
+            assert!(!d.probe_due(NOW + 600 * MS, 30 * MS, 0, true));
+            d.busy = true;
+            assert!(!d.probe_due(NOW + 900 * MS, 30 * MS, 0, true));
+        }
+        #[test]
+        fn stale_verdict_cannot_confirm_a_later_burst() {
+            for (from, to, sample) in [(Regime::Solo, Regime::Compete, 300 * MS),
+                                       (Regime::Compete, Regime::Solo, 25 * MS)] {
+                let mut d = busy(from);
+                d.probe_post_ns = sample;
+                d.finish_probe(NOW, true);
+                assert!(d.verdict_pending);
+                d.busy_frac = 0.0;
+                d.probe_pass(NOW + 2000 * MS, sample, 0, true, false, 0, 4);
+                assert_eq!(d.probe, Probe::Idle);
+                d.busy_frac = 1.0;
+                for (offset, expected) in [(5000, from), (6500, to)] {
+                    let now = NOW + offset * MS;
+                    d.probe_pass(now, sample, 0, true, false, 0, 4);
+                    assert_eq!(d.probe, Probe::Draining);
+                    d.probe_post_ns = sample;
+                    d.finish_probe(now + 100 * MS, true);
+                    assert_eq!(d.regime, expected);
+                }
+            }
         }
     }
 

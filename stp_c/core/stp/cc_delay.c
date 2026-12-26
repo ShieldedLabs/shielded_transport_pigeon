@@ -121,11 +121,18 @@ void cc_delay_sample(cc_delay *d, uint64_t sample, uint64_t now, bool startup)
 static bool probe_due_inner(cc_delay *d, uint64_t now, uint64_t rtt_ns, uint64_t ack_pace_ns, bool steady)
 {
     bool scheduled = d->next_probe_ns != 0 && now >= d->next_probe_ns;
+    uint64_t bound = bound_ns(cc_delay_base_rtt_ns(d));
     if (d->regime == CC_COMPETE) {
-        d->high_since_ns = 0;
-        return scheduled;
+        /* A falling queue is a hint to check, never a verdict. Do not race a
+         * confirmation or spend the next burst probing on stale low RTT. */
+        if (!steady || !d->busy || d->busy_frac < BUSY_MIN || d->verdict_pending ||
+            rtt_ns > bound || cc_sat_sub(now, d->probe_end_ns) < 2000000000ull) {
+            d->high_since_ns = 0;
+            return scheduled;
+        }
+        if (d->high_since_ns == 0) d->high_since_ns = umax(now, 1);
+        return scheduled || cc_sat_sub(now, d->high_since_ns) >= umax(cc_sat_mul(rtt_ns, 3), 250000000ull);
     }
-    uint64_t bound = bound_ns(floor_or(d, d->min_rtt_ns));
     if (!steady || rtt_ns <= cc_sat_mul(cc_sat_add(bound, umin(ack_pace_ns, bound)), EARLY_PROBE_BOUNDS)) {
         d->high_since_ns = 0;
     } else if (d->high_since_ns == 0) {
@@ -156,6 +163,11 @@ static void probe_pass(cc_delay *d, uint64_t now, uint64_t rtt_ns, uint64_t ack_
     switch (d->probe) {
     case CC_PROBE_IDLE:
         if (probe_due(d, now, rtt_ns, ack_pace_ns, steady) && !outage) {
+            /* An idle period can defer a confirmation. A late probe starts
+             * a new pair; check its age now, not after a long drain. */
+            if (d->verdict_pending && cc_sat_sub(now, d->verdict_ns) > REGIME_CONFIRM_NS * 4) {
+                d->verdict_pending = false;
+            }
             d->probe = CC_PROBE_DRAINING;
             d->probe_start_ns = now;
             d->probe_cap = cap;

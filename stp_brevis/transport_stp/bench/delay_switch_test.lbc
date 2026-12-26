@@ -1,0 +1,47 @@
+// Socketless coverage of early drain scheduling, confirmation age and MTU flight accounting.
+#invocā "../../fulcra/cli_fs.lbc" nexibus { cli_main = delay_switch_main; }
+#invocā "../../fulcra/print.lbc"
+#invocā "../cc_delay.lbc"
+#invocā "../connection_cc.lbc"
+
+variābilis Stp_Delay_Response delay;
+variābilis Stp_Connection_CC cc;
+prius MS = 1000000;
+prius S = 1000000000;
+prōcēdūra check(n1 ok; []n8 why;) { sī ok==0 { print("FAIL delay_switch_test {}\n",format_clear(why,),); cli_exit(1,); } }
+prōcēdūra reset_delay() {
+    stp_delay_init(delay,);
+    delay.min_rtt_ns%=100*MS; delay.floor_rtt_ns%=50*MS;
+    delay.busy%=1; delay.busy_frac%=0.25; delay.probe_end_ns%=S;
+    delay.interval_ns%=STP_DELAY_PROBE_INTERVAL_MIN_NS;
+}
+prōcēdūra delay_switch_main() {
+    reset_delay(); delay.regime%=STP_DELAY_COMPETE;
+    stp_delay_probe_pass(delay,3*S-1,100*MS,0,1,0,12,4,);
+    check(delay.high_since_ns%==0, "COMPETE cooldown",);
+    stp_delay_probe_pass(delay,3*S,100*MS,0,1,0,12,4,);
+    stp_delay_probe_pass(delay,3300*MS-1,100*MS,0,1,0,12,4,);
+    check(delay.probe%==STP_DELAY_PROBE_IDLE, "COMPETE low RTT must persist",);
+    stp_delay_probe_pass(delay,3300*MS,100*MS,0,1,0,12,4,);
+    check(delay.probe%==STP_DELAY_PROBE_DRAINING && delay.regime%==STP_DELAY_COMPETE, "COMPETE hint schedules but does not vote",);
+
+    reset_delay(); delay.regime%=STP_DELAY_COMPETE;
+    delay.verdict_pending%=1; delay.verdict_ns%=S; delay.next_probe_ns%=2*S;
+    stp_delay_probe_pass(delay,5*S,100*MS,0,1,0,12,4,);
+    check(delay.probe%==STP_DELAY_PROBE_DRAINING && delay.verdict_pending%, "confirmation age is inclusive",);
+    reset_delay(); delay.regime%=STP_DELAY_COMPETE;
+    delay.verdict_pending%=1; delay.verdict_ns%=S; delay.next_probe_ns%=2*S; delay.busy_frac%=0.0;
+    stp_delay_probe_pass(delay,5*S+1,100*MS,0,1,0,12,4,);
+    check(delay.probe%==STP_DELAY_PROBE_IDLE && delay.verdict_pending%, "expiration waits for actual probe start",);
+    delay.busy_frac%=1.0;
+    stp_delay_probe_pass(delay,5*S+2,100*MS,0,1,0,12,4,);
+    check(delay.probe%==STP_DELAY_PROBE_DRAINING && delay.verdict_pending%==0, "stale confirmation expires at probe start",);
+
+    stp_connection_cc_init(cc,S,);
+    check(stp_connection_cc_sent(cc,cc.next_sequence%,S,175,1,0,0,), "send normal packet",);
+    n64 charge=cc.flight_charge%;
+    check(charge!=0 && cc.packets_in_flight%==1, "normal packet counts in flight",);
+    check(stp_connection_cc_sent(cc,cc.next_sequence%,S+MS,1204,0,0,1,), "send MTU probe",);
+    check(cc.flight_charge%==charge && cc.packets_in_flight%==1, "MTU probe does not raise outstanding flight charge",);
+    print("ok delay_switch_test\n",);
+}

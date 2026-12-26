@@ -2299,7 +2299,9 @@ selects the regime (frozen parameters, `delay_response`):
   queue, where yielding to delay would starve this flow: the sender enters
   COMPETE. Two or more EMPTY verdicts in a row, the last at least 1 s after
   the first, return it to SOLO. Any other probe outcome starts the count
-  over. An outage keeps the regime and discards the count.
+  over. A confirmation probe starting more than 4 s after the first
+  verdict starts a new pair instead: an idle gap must not join unrelated
+  bursts. An outage keeps the regime and discards the count.
 - **COMPETE** drops the delay bound. The rate is the RFC 9438 Cubic window
   (C = 0.4, beta = 0.7, Reno-friendly slope 0.53 packets per RTT) divided by
   the smoothed RTT, at least 100 pps, still under `max_pps` and the
@@ -2307,7 +2309,11 @@ selects the regime (frozen parameters, `delay_response`):
   rate × RTT with K = 0. An accepted loss or CE event sets Wmax to
   rate × RTT and restarts the window at beta × Wmax; application-limited time
   does not advance it. COMPETE probes 8 s after entry and then at an interval
-  that each probe without an EMPTY verdict doubles, up to 24 s. A probe
+  that each probe without an EMPTY verdict doubles, up to 24 s. An earlier
+  check is allowed after a 2 s cooldown from the last probe if the sender
+  is busy, ACKs are flowing after startup, and smoothed RTT stays at or
+  below B_F for max(250 ms, 3 RTT) under those conditions. Do not advance
+  a pending confirmation. A probe
   moves M only down, to a lower p. Startup still active at entry ends as
   below. On the return to SOLO the rate curve resumes as if cut to the
   current rate (anchor = rate / 0.8), and the probe interval is 8 s.
@@ -2619,7 +2625,9 @@ literals.
   is reduced before promotion can release it as a byte-rate jump. Outstanding
   flight is conservatively priced at max(current charge, largest outstanding
   recorded charge), except under the SOLO delay bound, which replaces that
-  price. Integer rate conversion retains a one-micro-packet/s floor,
+  price. An upward TU probe pays pacing debt but does not enter the
+  counted flight and must not raise its price. Integer rate conversion
+  retains a one-micro-packet/s floor,
   including `max_pps=0`; outside COMPETE there is no 100 pps rate floor.
 - A pump-wide **outgoing total cap** is local policy on top of the
   per-association `max_pps`. It is applied as one shared level L

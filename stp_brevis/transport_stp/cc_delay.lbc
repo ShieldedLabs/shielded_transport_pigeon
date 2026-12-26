@@ -132,8 +132,18 @@ prōcēdūra stp_delay_cbrt(f64 x; -> f64;) {
 }
 prōcēdūra stp_delay_probe_due_inner(@Stp_Delay_Response d; n64 now; n64 rtt_ns; n64 ack_pace_ns; n64 steady; -> n1;) {
     n1 scheduled = d.next_probe_ns%!=0 && now>=d.next_probe_ns%;
-    sī d.regime%==STP_DELAY_COMPETE { d.high_since_ns%=0; #refer scheduled; }
     n64 bound=stp_delay_bound_ns(stp_delay_floor_or(d,d.min_rtt_ns%,),);
+    sī d.regime%==STP_DELAY_COMPETE {
+        // A falling queue is a hint to check, never a verdict. Do not race a
+        // confirmation, or spend the next burst probing on stale low RTT.
+        sī steady==0 || d.busy%==0 || d.busy_frac%<stp_delay_busy_min() || d.verdict_pending%
+            || rtt_ns>bound || stp_math_sub(now,d.probe_end_ns%,)<2000000000 {
+            d.high_since_ns%=0;
+            #refer scheduled;
+        }
+        sī d.high_since_ns%==0 { d.high_since_ns%=stp_math_max(now,1,); }
+        #refer scheduled || stp_math_sub(now,d.high_since_ns%,)>=stp_math_max(stp_math_mul(rtt_ns,3,),250000000,);
+    }
     // The ack-pace term is capped at B: at a starved rate ack pace is the packet interval.
     sī steady==0 || rtt_ns<=stp_math_mul(stp_math_add(bound,stp_math_min(ack_pace_ns,bound,),),STP_DELAY_EARLY_PROBE_BOUNDS,) { d.high_since_ns%=0; }
     aliter sī d.high_since_ns%==0 { d.high_since_ns%=stp_math_max(now,1,); d.high_gated_ns%=d.flight_gated_ns%; }
@@ -159,6 +169,11 @@ prōcēdūra stp_delay_probe_due(@Stp_Delay_Response d; n64 now; n64 rtt_ns; n64
 #vulgā prōcēdūra stp_delay_probe_pass(@Stp_Delay_Response d; n64 now; n64 rtt_ns; n64 ack_pace_ns; n64 steady; n64 outage; n64 in_flight; n64 cap;) {
     sī d.probe%==STP_DELAY_PROBE_IDLE {
         sī stp_delay_probe_due(d,now,rtt_ns,ack_pace_ns,steady,) && outage==0 {
+            // A confirmation deferred across idle starts a new pair when stale.
+            // Check at probe start, not after the drain.
+            sī d.verdict_pending% && stp_math_sub(now,d.verdict_ns%,)>STP_DELAY_REGIME_CONFIRM_NS*4 {
+                d.verdict_pending%=0;
+            }
             d.probe%=STP_DELAY_PROBE_DRAINING; d.probe_start_ns%=now; d.probe_cap%=cap; d.probe_pre_rtt_ns%=rtt_ns; d.probe_samples%=0;
             d.probe_deadline_ns%=now+2*rtt_ns+STP_DELAY_DRAIN_SLACK_NS;
         }
