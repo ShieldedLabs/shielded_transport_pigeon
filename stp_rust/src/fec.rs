@@ -328,7 +328,7 @@ pub mod fec {
         Some(MessageEncoder { layout, encoders, pq: None })
     }
     /// Builds the same [`MessageEncoder`] as [`encode_message_layout`] in bounded steps
-    /// (see [`wirehair::EncoderJob`]), one group after another, so the caller decides how
+    /// (see `wirehair::EncoderJob`), one group after another, so the caller decides how
     /// much encoding happens per call. Dropping it abandons the work.
     pub struct MessageEncodeJob {
         message: Arc<Vec<u8>>,

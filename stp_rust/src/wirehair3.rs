@@ -684,7 +684,7 @@ pub const JOB_STEP_WORDS: usize = 16 << 10;
 pub const JOB_STAGE_ROWS: usize = 4096;
 
 /// An encoder setup that runs in budgeted slices, mirroring the V1
-/// [`crate::wirehair::EncoderJob`]: create it, call [`Self::run`] until it
+/// `crate::wirehair::EncoderJob`: create it, call [`Self::run`] until it
 /// returns [`JobPoll::Ready`], then [`Self::into_encoder`]. The encoder is
 /// bit-identical to [`Encoder::new`] / [`Encoder::with_plan`].
 ///
