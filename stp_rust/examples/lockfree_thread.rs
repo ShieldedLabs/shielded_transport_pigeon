@@ -1,4 +1,3 @@
-use shielded_transport_pigeon::pump::port::lockfree::*;
 #[path = "support/lockfree_common.rs"]
 mod common;
 use common::*;

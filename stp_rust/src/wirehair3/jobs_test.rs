@@ -491,8 +491,8 @@ fn decoder_in_place_late_systematic() {
             steps += 1;
             assert!(steps < 10_000_000 && d.solve_pending(), "K={k}");
             // Every third step one of the lost blocks (and the final block again) shows up.
-            if steps % 3 == 0 {
-                if let Some(id) = late.next() {
+            if steps.is_multiple_of(3)
+                && let Some(id) = late.next() {
                     let home = id as usize * sb;
                     let len = desc.packet_bytes(id) as usize;
                     buf[home..home + len].copy_from_slice(&m[home..home + len]);
@@ -501,7 +501,6 @@ fn decoder_in_place_late_systematic() {
                     let r = d.push_in_place(id);
                     assert!(matches!(r, Ok(DecodeStatus::NeedMore) | Err(Error::PoolFull)), "K={k}: {r:?}");
                 }
-            }
         }
         assert!(steps > 3, "K={k}: the solve took steps");
         assert!(buf == m, "K={k}");

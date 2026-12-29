@@ -35,7 +35,7 @@ pub const PLAN_CACHE_ENTRIES: usize = 64;
 const _: () = assert!(MAX_K * MIN_SYMBOL >= UNIT_CAP && MAX_K * (MIN_SYMBOL - SYMBOL_ALIGN) < UNIT_CAP);
 
 pub fn valid_symbol(s: usize) -> bool {
-    s % SYMBOL_ALIGN == 0 && (MIN_SYMBOL..=MAX_SYMBOL).contains(&s)
+    s.is_multiple_of(SYMBOL_ALIGN) && (MIN_SYMBOL..=MAX_SYMBOL).contains(&s)
 }
 /// Wire code of S (`S/64 - 1`).
 pub fn symbol_code(s: usize) -> Option<u8> {
@@ -119,7 +119,7 @@ pub fn symbol_for_payload(payload: usize, header: usize) -> Option<(usize, usize
         return None;
     }
     let s = (first + (n - 1) * cont) / SYMBOL_ALIGN * SYMBOL_ALIGN;
-    debug_assert!(s >= MIN_SYMBOL && s <= MAX_PIECED_SYMBOL && piece_plan(s, first, cont).map(|p| p.0) == Some(n));
+    debug_assert!((MIN_SYMBOL..=MAX_PIECED_SYMBOL).contains(&s) && piece_plan(s, first, cont).map(|p| p.0) == Some(n));
     Some((s, n))
 }
 /// Largest S `symbol_for_payload` picks for a piece train (two pieces just below the whole-symbol threshold:
@@ -504,12 +504,11 @@ impl Decoder {
                 self.done = true;
                 return Ok(Push::Done);
             }
-            if i < self.replay {
-                if let Some(dec) = &mut self.dec {
+            if i < self.replay
+                && let Some(dec) = &mut self.dec {
                     // A solve already running does not take it; a later attempt does.
                     Self::register(dec, id)?;
                 }
-            }
         } else {
             if self.done {
                 return Ok(Push::Done);
@@ -621,7 +620,7 @@ pub fn first_piece_kind(base: u8, n: usize) -> u8 {
     (((n + 1) as u8) << 4) | base
 }
 pub fn continuation_kind(gap: u64) -> Option<u8> {
-    (1..=PIECE_MAX_GAP).contains(&gap).then(|| PIECE_CONT_KIND | gap as u8)
+    (1..=PIECE_MAX_GAP).contains(&gap).then_some(PIECE_CONT_KIND | gap as u8)
 }
 pub fn piece_kind(kind: u8) -> Option<PieceKind> {
     let (hi, lo) = (kind >> 4, kind & 0x0f);

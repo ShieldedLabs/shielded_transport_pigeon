@@ -669,16 +669,15 @@ pub mod lockfree {
                     self.peers
                         .insert(*peer, envelope.association.expect("Connected association"));
                 }
-                Event::Disconnected { peer, .. } => {
+                Event::Disconnected { peer, .. }
                     if self.peers.get(peer).is_some_and(|current| {
                         envelope
                             .association
                             .as_ref()
                             .is_some_and(|old| Arc::ptr_eq(old, current))
-                    }) {
+                    }) => {
                         self.peers.remove(peer);
                     }
-                }
                 _ => {}
             }
             Some(envelope.event)

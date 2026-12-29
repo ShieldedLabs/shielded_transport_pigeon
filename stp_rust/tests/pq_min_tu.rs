@@ -693,8 +693,8 @@ impl Pair {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(p) = ep.try_protocol_stats() {
-                if let Some((_, s)) = p.connection_stats.iter().next() {
-                    return s.clone();
+                if let Some((_, s)) = p.connection_stats.first() {
+                    return *s;
                 }
                 ep.request_protocol_stats();
             }

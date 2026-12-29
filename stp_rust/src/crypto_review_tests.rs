@@ -21,7 +21,7 @@ fn norm(mut a: Big) -> Big {
     a
 }
 fn from_bytes(b: &[u8]) -> Big {
-    let mut v = vec![0u64; (b.len() + 3) / 4 + 1];
+    let mut v = vec![0u64; b.len().div_ceil(4) + 1];
     for (i, &x) in b.iter().enumerate() {
         v[i / 4] |= (x as u64) << (8 * (i % 4));
     }
@@ -282,7 +282,7 @@ fn every_len_0_1024_extremes_vs_bignum() {
     fills.push(Box::new(move |i| rnd2[i]));
     for (ki, key) in keys().iter().enumerate() {
         for (fi, f) in fills.iter().enumerate() {
-            let data: Vec<u8> = (0..1100).map(|i| f(i)).collect();
+            let data: Vec<u8> = (0..1100).map(f).collect();
             for len in 0..=1024usize {
                 for adlen in [0usize, 1, 13, 16, 255, 256, 300] {
                     if adlen != 0 && len % 37 != 0 && len > 40 {
@@ -393,7 +393,7 @@ fn random_long_vs_bignum() {
         for _ in 0..30 {
             let len = (rng.next() % 4200) as usize;
             let mut ct = vec![0u8; len];
-            if rng.next() % 3 == 0 {
+            if rng.next().is_multiple_of(3) {
                 ct.fill(0xff);
             } else {
                 rng.fill(&mut ct);

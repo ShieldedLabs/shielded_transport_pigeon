@@ -1065,7 +1065,7 @@ impl PrecodeJob {
                 for i in lo..hi {
 
             let j = rng.next_uniform(pop - i as u32) as usize;
-            let code = pool[j] as u32;
+            let code = pool[j];
             pool[j] = pool[(pop - i as u32 - 1) as usize];
             let r0 = div_inv42(code, invm);
             let r1 = code - r0 * m;

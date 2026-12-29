@@ -69,13 +69,13 @@ const LIST_TERM: u16 = 0xffff;
 const MARK_TODO: u8 = 0;
 const MARK_PEEL: u8 = 1;
 const MARK_DEFER: u8 = 2;
-const K_HEAVY_ROWS: usize = tools::HEAVY_ROWS as usize;
-const K_HEAVY_COLS: usize = tools::HEAVY_COLS as usize;
-const CAT_REF_LIST_MAX: usize = tools::REF_LIST_MAX as usize;
-const CAT_MAX_DENSE_ROWS: usize = tools::MAX_DENSE_ROWS as usize;
+const K_HEAVY_ROWS: usize = tools::HEAVY_ROWS;
+const K_HEAVY_COLS: usize = tools::HEAVY_COLS;
+const CAT_REF_LIST_MAX: usize = tools::REF_LIST_MAX;
+const CAT_MAX_DENSE_ROWS: usize = tools::MAX_DENSE_ROWS;
 const MAX_GE_PITCH: usize =
-    (tools::WIREHAIR_MAX_N as usize + CAT_MAX_DENSE_ROWS + K_HEAVY_ROWS + 63) / 64;
-const CAT_MAX_EXTRA_ROWS: usize = tools::MAX_EXTRA_ROWS as usize;
+    (tools::WIREHAIR_MAX_N as usize + CAT_MAX_DENSE_ROWS + K_HEAVY_ROWS).div_ceil(64);
+const CAT_MAX_EXTRA_ROWS: usize = tools::MAX_EXTRA_ROWS;
 const K_RECEIVED_PACKET_EXTRA_LIMIT: u32 = 1024;
 const PEEL_ROW_BYTES: u64 = 24;
 const PEEL_COLUMN_BYTES: u64 = 6;
@@ -1893,7 +1893,7 @@ impl Codec {
         }
         self.block_bytes = block_bytes as usize;
         let bb = block_bytes as u64;
-        let block_count_wide = message_bytes / bb + if message_bytes % bb != 0 { 1 } else { 0 };
+        let block_count_wide = message_bytes / bb + if !message_bytes.is_multiple_of(bb) { 1 } else { 0 };
         if block_count_wide < tools::WIREHAIR_MIN_N as u64 {
             return R::BadInputSmallN;
         }
@@ -1905,7 +1905,7 @@ impl Codec {
                 block_count_wide + CAT_MAX_DENSE_ROWS as u64 + K_HEAVY_ROWS as u64 + 1;
             if max_block_index
                 .checked_mul(bb)
-                .map_or(true, |v| v > usize::MAX as u64)
+                .is_none_or(|v| v > usize::MAX as u64)
             {
                 return R::InvalidInput;
             }
@@ -2376,15 +2376,14 @@ impl Codec {
                 None => return false,
             }
             self.input_allocated = size_bytes;
-        } else if let InputSource::Owned(v) = &mut self.input {
-            if !reuse_resize(v, size_bytes as usize) {
+        } else if let InputSource::Owned(v) = &mut self.input
+            && !reuse_resize(v, size_bytes as usize) {
                 *v = Vec::new();
                 match try_zeroed::<u8>(size_bytes as usize) {
                     Some(nv) => *v = nv,
                     None => return false,
                 }
             }
-        }
         true
     }
     fn free_input(&mut self) {
@@ -2395,7 +2394,7 @@ impl Codec {
         let ge_cols = self.defer_count as u64 + self.mix_count as u64;
         let ge_rows =
             self.defer_count as u64 + self.dense_count as u64 + self.extra_count as u64 + 1;
-        let ge_pitch = (ge_cols + 63) / 64;
+        let ge_pitch = ge_cols.div_ceil(64);
         let ge_matrix_words = ge_rows * ge_pitch;
         let compress_rows = self.block_count as u64;
         let compress_matrix_words = compress_rows * ge_pitch;
@@ -2821,12 +2820,11 @@ impl Codec {
         }
         let message_bytes =
             (self.block_count as u64 - 1) * self.block_bytes as u64 + self.input_final_bytes as u64;
-        if let InputSource::Shared { data, start, len } = &message {
-            if start.checked_add(*len).map_or(true, |end| end > data.len()) {
+        if let InputSource::Shared { data, start, len } = &message
+            && start.checked_add(*len).is_none_or(|end| end > data.len()) {
                 self.mode = Mode::Failed;
                 return R::InvalidInput;
             }
-        }
         if (message.bytes().len() as u64) < message_bytes {
             self.mode = Mode::Failed;
             return R::InvalidInput;

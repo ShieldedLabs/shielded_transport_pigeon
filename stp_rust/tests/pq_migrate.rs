@@ -293,7 +293,7 @@ fn is_client_hello(d: &[u8]) -> bool {
     let mut six = [0u8; 8];
     six[..6].copy_from_slice(&d[..6]);
     let sel = u64::from_le_bytes(six);
-    sel >= CONNECT_MAGIC1_PQ3 && sel < CONNECT_MAGIC1_PQ3 + 60 && (sel - CONNECT_MAGIC1_PQ3) % 2 == 0
+    (CONNECT_MAGIC1_PQ3..CONNECT_MAGIC1_PQ3 + 60).contains(&sel) && (sel - CONNECT_MAGIC1_PQ3).is_multiple_of(2)
 }
 fn is_key_fetch(d: &[u8]) -> bool {
     let mut six = [0u8; 8];

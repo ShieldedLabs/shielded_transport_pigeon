@@ -490,7 +490,7 @@ pub(crate) fn scen_run(cfg: Cfg) {
     if sc == "s3" {
         let w = 5_000_000_000u64;
         let at = |i: usize, t: u64, f: fn(&Samp) -> u64| -> u64 {
-            samples.iter().filter(|s| s.conn as usize == i && s.ts <= t).last().map(|s| f(s)).unwrap_or(0)
+            samples.iter().rfind(|s| s.conn as usize == i && s.ts <= t).map(f).unwrap_or(0)
         };
         let win = |a: u64, b: u64, f: fn(&Samp) -> u64| -> u64 { (m..nconn).map(|i| at(i, b, f).saturating_sub(at(i, a, f))).sum() };
         let (bl_b, bl_a) = (win(t_join - w, t_join, |s| s.lost), win(t_join, t_join + w, |s| s.lost));
@@ -690,11 +690,10 @@ fn idle_run(cfg: Cfg) {
             }
             s.next_stats = t + stats_ms * 1_000_000;
         }
-        if let Some(pull) = hub.try_protocol_stats() {
-            if let Some((_, st)) = pull.connection_stats.iter().find(|(k, _)| *k == k0) {
+        if let Some(pull) = hub.try_protocol_stats()
+            && let Some((_, st)) = pull.connection_stats.iter().find(|(k, _)| *k == k0) {
                 s.hub_s.push((now_ns(), *st));
             }
-        }
         while let Some(ev) = hub.try_recv() {
             match ev {
                 Event::Connected { .. } => s.up += 1,
@@ -711,11 +710,10 @@ fn idle_run(cfg: Cfg) {
             }
         }
         if let Some(p) = peer0.as_mut() {
-            if let Some(pull) = p.try_protocol_stats() {
-                if let Some((_, st)) = pull.connection_stats.iter().next() {
+            if let Some(pull) = p.try_protocol_stats()
+                && let Some((_, st)) = pull.connection_stats.first() {
                     s.p0_s.push((now_ns(), *st));
                 }
-            }
             while let Some(ev) = p.try_recv() {
                 if let Event::Connected { peer, .. } = ev {
                     s.hubkey0 = Some(peer);
@@ -837,7 +835,7 @@ fn idle_run(cfg: Cfg) {
 
     let ms = |x: u64| x as f64 / 1e6;
     let fmtn = |v: Option<f64>| v.map_or("na".to_string(), |x| format!("{x:.1}"));
-    let compl = (s.compl != 0).then(|| s.compl);
+    let compl = (s.compl != 0).then_some(s.compl);
     let t_end = compl.unwrap_or(t_send + timeout_ns);
     // Sender's view: hub conn 0 (out) or peer 0's connection (in).
     let snd = if dir_in { &s.p0_s } else { &s.hub_s };

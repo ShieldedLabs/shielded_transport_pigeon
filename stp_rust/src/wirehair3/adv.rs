@@ -44,7 +44,7 @@ fn adv_explore() {
         let mut id = k;
         while nohub.len() < (k + extra) as usize {
             let d = sup(id, &mut cols);
-            if cols[..d].iter().all(|&c| (c as u32) < hub0) {
+            if cols[..d].iter().all(|&c| c < hub0) {
                 nohub.push(id);
             }
             id += 1;
@@ -55,7 +55,7 @@ fn adv_explore() {
         let mut id = k;
         while hi.len() < (k + extra) as usize && id < k + 50_000_000 {
             let d = sup(id, &mut cols);
-            if cols[..d].iter().filter(|&&c| (c as u32) >= k / 2).count() == d {
+            if cols[..d].iter().filter(|&&c| c >= k / 2).count() == d {
                 hi.push(id);
             }
             id += 1;
@@ -94,7 +94,7 @@ pub(crate) fn scenarios(desc: &Descriptor, extra: u32) -> Vec<(String, Vec<u32>)
         let id = nohub_next;
         nohub_next += 1;
         let d = prf::sample_support(&pm, &g.keys, id, &mut cols, 0).unwrap() as usize;
-        if cols[..d].iter().all(|&c| (c as u32) < hub0) {
+        if cols[..d].iter().all(|&c| c < hub0) {
             return id;
         }
     };
@@ -102,7 +102,7 @@ pub(crate) fn scenarios(desc: &Descriptor, extra: u32) -> Vec<(String, Vec<u32>)
     let mut scen: Vec<(String, Vec<u32>)> = Vec::new();
     scen.push(("rep".into(), (k..k + total as u32).collect()));
     for (pi, &pm1000) in [20u64, 50, 60, 70, 80, 100, 200, 300, 500, 1000].iter().enumerate() {
-        let mut rng = Xs(0x9e37_79b9_7f4a_7c15 ^ (pi as u64 + 1) * 0x1234_5678);
+        let mut rng = Xs(0x9e37_79b9_7f4a_7c15 ^ ((pi as u64 + 1) * 0x1234_5678));
         let mut seq = k;
         let mut v = Vec::new();
         while v.len() < total {
@@ -116,14 +116,14 @@ pub(crate) fn scenarios(desc: &Descriptor, extra: u32) -> Vec<(String, Vec<u32>)
         scen.push((format!("mix{pm1000}"), v));
     }
     let mut rng = Xs(0xdead_beef_cafe_f00d);
-    let mut sys: Vec<u32> = (0..k).filter(|_| rng.next() % 3 != 0).collect();
+    let mut sys: Vec<u32> = (0..k).filter(|_| !rng.next().is_multiple_of(3)).collect();
     for i in (1..sys.len()).rev() {
         let j = (rng.next() % (i as u64 + 1)) as usize;
         sys.swap(i, j);
     }
     let mut v = sys;
     while v.len() < total {
-        v.push(if rng.next() % 2 == 0 { next_nohub() } else { 2 * k + v.len() as u32 });
+        v.push(if rng.next().is_multiple_of(2) { next_nohub() } else { 2 * k + v.len() as u32 });
     }
     scen.push(("sysmix".into(), v));
     scen
@@ -197,7 +197,7 @@ fn adversarial_push_results_match_upstream() {
         let mut want = Vec::new();
         for t in &f[3..] {
             let (c, n) = t.split_once('*').unwrap();
-            want.extend(std::iter::repeat(c.parse::<u32>().unwrap()).take(n.parse().unwrap()));
+            want.extend(std::iter::repeat_n(c.parse::<u32>().unwrap(), n.parse().unwrap()));
         }
         assert_eq!(want.len(), ids.len(), "{line}");
         let mut dec = super::Decoder::new(*desc, extra).unwrap();

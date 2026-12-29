@@ -5,7 +5,7 @@ pub mod fec {
     //! A message of `len` bytes is split into K = ceil(len / block_bytes) source blocks. The encoder can produce any block
     //! id: ids 0..K-1 are the message itself ("systematic": block i is `message[i*block_bytes..]`, the last one short), ids
     //! >= K are repair blocks of exactly `block_bytes`. A decoder recovers the message from any ~K distinct ids (K + 0.02
-    //! on average). Wirehair accepts 2 <= K <= 64000.
+    //! > on average). Wirehair accepts 2 <= K <= 64000.
     //!
     use std::sync::Arc;
     pub const MIN_BLOCKS: usize = 2;
@@ -1258,7 +1258,7 @@ pub mod fec_adapt {
                 let expired = (self.history[old / 64] >> (old % 64)) & 1;
                 self.counts[scale] = self.counts[scale] + lost as u32 - expired as u32;
                 let stride = (n / 16).max(1);
-                if self.seen + 1 >= n as u64 && (self.seen + 1) % stride as u64 == 0 {
+                if self.seen + 1 >= n as u64 && (self.seen + 1).is_multiple_of(stride as u64) {
                     let bin = Self::bin(self.counts[scale]);
                     self.hist[h][scale][bin] = self.hist[h][scale][bin].saturating_add(1);
                 }
@@ -2786,7 +2786,7 @@ pub mod target_validation {
         for i in mode..n {
             mass *= (n - i) as f64 / (i + 1) as f64 * p / (1. - p);
             total += mass;
-            if i + 1 <= r {
+            if i < r {
                 good += mass;
             }
         }
@@ -3251,11 +3251,10 @@ pub mod target_validation {
             if t > 0. {
                 pts = [pts[1], Some((cand, ln_det(t)))];
             }
-            if let Some((h, dh)) = hi {
-                if h == lo + 1 {
+            if let Some((h, dh)) = hi
+                && h == lo + 1 {
                     return Ok((h, dlo, dh));
                 }
-            }
             steps += 1;
             let top = hi.map_or(cap, |(h, _)| h - 1);
             let secant = match pts {
@@ -3311,7 +3310,7 @@ pub mod target_validation {
                     tail_delivery(k, r, p).0
                 }
             };
-            let hi = reserve_upper(&cdf, target, max_k)?;
+            let hi = reserve_upper(cdf, target, max_k)?;
             (hi, cdf(hi.saturating_sub(1)), cdf(hi))
         };
         let lo = hi.saturating_sub(1);
@@ -3373,7 +3372,7 @@ pub mod target_validation {
                     tail_delivery(k, r, p).0
                 }
             };
-            let hi = reserve_upper(&cdf, target, max_k)?;
+            let hi = reserve_upper(cdf, target, max_k)?;
             let lo = hi.saturating_sub(1);
             let dlo = cdf(lo);
             let dhi = cdf(hi);
@@ -3401,7 +3400,7 @@ pub mod target_validation {
         /// Full-sum reference for PQ: the old search with `delivery` (all n terms) at every k.
         fn full_sum_plan(k: u32, mix_draw: u64, p: f64, target: f64, max_k: u32) -> Plan {
             let cdf = |r| delivery(k, r, p);
-            let hi = reserve_upper(&cdf, target, max_k).unwrap();
+            let hi = reserve_upper(cdf, target, max_k).unwrap();
             let lo = hi.saturating_sub(1);
             let (dlo, dhi) = (cdf(lo), cdf(hi));
             let w = if dhi > dlo { ((1. - target - dlo) / (dhi - dlo)).clamp(0., 1.) } else { 0. };
@@ -3491,6 +3490,7 @@ pub mod target_validation {
             (25000, 0.1, 2e-7, 3063, 3064, 16470733097160929280),
         ];
         #[test]
+        #[allow(clippy::approx_constant)]
         fn ln_det_matches_ln() {
             for x in [1e-300, 1e-20, 2e-6, 0.002, 0.3, 0.5, 0.7071, 1., 1.5, 2., 10., 1e10, 5e-324, 2.2e-308] {
                 let (a, b) = (ln_det(x), x.ln());
