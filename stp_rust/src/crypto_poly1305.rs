@@ -205,7 +205,7 @@ mod neon {
     /// multiply-and-carry latency of one hides behind the other: chain A
     /// takes blocks 8g..8g+3, chain B blocks 8g+4..8g+7.
     pub(super) fn blocks(h: &mut [u64; 3], r: [u64; 2], data: &[u8]) {
-        debug_assert!(data.len() >= 128 && data.len() % 128 == 0);
+        debug_assert!(data.len() >= 128 && data.len().is_multiple_of(128));
         let s1 = r[1] + (r[1] >> 2);
         // pw[k] = r^(k + 1), k = 0..8.
         let mut pw = [[r[0], r[1], 0]; 8];

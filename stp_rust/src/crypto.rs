@@ -1223,7 +1223,7 @@ pub mod helpers {
     }
     impl SliceWrite for u8 {
         fn write_to(&self, buf: &mut [u8]) -> usize {
-            buf[0] = *self as u8;
+            buf[0] = *self;
             1
         }
     }
@@ -1244,7 +1244,7 @@ pub mod helpers {
     }
     impl SliceRead for u8 {
         fn read_from(buf: &mut &[u8]) -> Option<Self> {
-            if buf.len() < 1 {
+            if buf.is_empty() {
                 return None;
             }
             let v = buf[0];
@@ -1254,7 +1254,7 @@ pub mod helpers {
     }
     impl SliceRead for i8 {
         fn read_from(buf: &mut &[u8]) -> Option<Self> {
-            if buf.len() < 1 {
+            if buf.is_empty() {
                 return None;
             }
             let v = buf[0] as i8;

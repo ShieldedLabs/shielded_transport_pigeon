@@ -708,7 +708,7 @@ fn send(a: &Args) {
     let sizes: Vec<usize> = match &classes {
         Some(c) => c
             .iter()
-            .flat_map(|&(sz, n)| std::iter::repeat(sz).take(n as usize))
+            .flat_map(|&(sz, n)| std::iter::repeat_n(sz, n as usize))
             .collect(),
         None => (0..count)
             .map(|_| {
@@ -852,11 +852,10 @@ fn send(a: &Args) {
     let stable_for = Duration::from_nanos((3 * rtt_median_ns).max(500_000_000));
     while warm_start.elapsed() < Duration::from_secs_f64(warmup_s) {
         let p = poll(&handle, &mut outbox, &mut wanted);
-        if let Some((_, st)) = p.connection_stats.iter().find(|(k, _)| *k == key) {
-            if st.udp_payload_tu != observed_tu {
-                observed_tu = st.udp_payload_tu;
-                tu_changed = Instant::now();
-            }
+        if let Some((_, st)) = p.connection_stats.iter().find(|(k, _)| *k == key)
+            && st.udp_payload_tu != observed_tu {
+            observed_tu = st.udp_payload_tu;
+            tu_changed = Instant::now();
         }
         if warm_start.elapsed() >= Duration::from_secs(1) && tu_changed.elapsed() >= stable_for {
             break;
@@ -1053,7 +1052,7 @@ fn send(a: &Args) {
         std::thread::sleep(Duration::from_micros(300));
     }
     let done_ns = ns();
-    let (sender_cpu_user_us, sender_cpu_sys_us) = cpu_us();
+    let (_sender_cpu_user_us, _sender_cpu_sys_us) = cpu_us();
     let start_ns = start_ns.unwrap();
     let recs: HashMap<u32, (bool, u64)> = status
         .unwrap_or_default()

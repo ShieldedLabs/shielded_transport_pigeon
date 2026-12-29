@@ -199,10 +199,9 @@ pub(crate) fn source_failures() -> u64 {
 /// `invalid` is the platform's "bad argument" error, which some kernels return for a pinned source that vanished;
 /// it only counts when a source was pinned.
 fn note_source_failure(attempt: &SendAttempt, pinned: bool, not_available: i32, invalid: i32) {
-    if let Some(error) = attempt.error {
-        if error == not_available || (pinned && error == invalid) {
-            SOURCE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+    if let Some(error) = attempt.error
+        && (error == not_available || (pinned && error == invalid)) {
+        SOURCE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 #[derive(Debug, Clone, Copy)]

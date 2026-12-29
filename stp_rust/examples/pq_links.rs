@@ -202,7 +202,7 @@ fn classify(up: bool, d: &[u8]) -> (u8, u8) {
         let sel = u64::from_le_bytes(b);
         if sel == KF_SEL {
             (K_KFREQ, 0)
-        } else if sel >= MAGIC1 && sel < MAGIC1 + 60 && (sel - MAGIC1) % 2 == 0 {
+        } else if (MAGIC1..MAGIC1 + 60).contains(&sel) && (sel - MAGIC1).is_multiple_of(2) {
             (K_CH, ((sel - MAGIC1) / 2) as u8)
         } else if sel == IK_SEL {
             (K_IKHELLO, 0)

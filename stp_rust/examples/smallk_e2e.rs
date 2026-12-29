@@ -183,7 +183,7 @@ fn stats_line(ep: &LockfreeEndpoint) -> String {
     let t = now_ns() + 3_000_000_000;
     while now_ns() < t {
         if let Some(p) = ep.try_protocol_stats() {
-            if let Some((_, s)) = p.connection_stats.iter().next() {
+            if let Some((_, s)) = p.connection_stats.first() {
                 return format!(
                     "stats tu={} trains={} abandoned={} packets_sent={} bytes_sent={} lost={} rtt_us={} \
                      fec_tail_ns={} fec_peak_workers={} local_drops={} cc_rate_upps={} svc_paused_ns={} svc_episodes={} \
@@ -999,11 +999,11 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 fn size_name(n: usize) -> String {
-    if n >= 1 << 20 && n % (1 << 20) == 0 {
+    if n >= 1 << 20 && n.is_multiple_of(1 << 20) {
         format!("{}MiB", n >> 20)
     } else if n == 65_536 {
         "64KiB".into()
-    } else if n >= 1000 && n % 1000 == 0 {
+    } else if n >= 1000 && n.is_multiple_of(1000) {
         format!("{}KB", n / 1000)
     } else {
         format!("{n}B")

@@ -531,11 +531,10 @@ fn shaper_loop(
                                 arrive = fin + wait + ser;
                                 peer_free[i] = arrive;
                             }
-                            if let Some(ph) = bad_phase[i] {
-                                if cfg.bad_peer_delay_ns > 0 && ((t - t_begin + ph) / 2_000_000_000) % 2 == 1 {
-                                    bad.push((arrive + cfg.delay_ns + cfg.bad_peer_delay_ns, i, copy(&mut spare)));
-                                    continue;
-                                }
+                            if let Some(ph) = bad_phase[i]
+                                && cfg.bad_peer_delay_ns > 0 && ((t - t_begin + ph) / 2_000_000_000) % 2 == 1 {
+                                bad.push((arrive + cfg.delay_ns + cfg.bad_peer_delay_ns, i, copy(&mut spare)));
+                                continue;
                             }
                             if slow {
                                 pfwd[i].push_back((arrive + cfg.delay_ns, copy(&mut spare)));
@@ -1241,12 +1240,11 @@ fn run(cfg: Cfg) {
                 let w = idx_of.get(peer).map_or(format!("{peer:?}"), |i| format!("c{i}"));
                 note_disconnect("hub", &w, &format!("{reason:?}"));
             }
-            if let Event::Message { data, .. } = ev {
-                if data.len() >= 24 {
-                    let (magic, seq, peer, s) = hdr(&data);
-                    if magic == MAGIC_ECHO && !echo_is_repeat(&data) {
-                        echo_lat.push((seq, peer, now_ns().saturating_sub(s)));
-                    }
+            if let Event::Message { data, .. } = ev
+                && data.len() >= 24 {
+                let (magic, seq, peer, s) = hdr(&data);
+                if magic == MAGIC_ECHO && !echo_is_repeat(&data) {
+                    echo_lat.push((seq, peer, now_ns().saturating_sub(s)));
                 }
             }
         }

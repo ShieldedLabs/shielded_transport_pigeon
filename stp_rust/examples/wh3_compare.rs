@@ -121,7 +121,7 @@ fn speed(ks: &[u32], ss: &[u32]) {
             let emit_mbs = rr as f64 * s as f64 / t.elapsed().as_secs_f64() / 1e6;
             // decode: 10% systematic loss, repairs fill in
             let mut lr = Xs(0xABCD_EF01_2345_6789 ^ k as u64);
-            let mut ids: Vec<u32> = (0..k).filter(|_| lr.next() % 10 != 0).collect();
+            let mut ids: Vec<u32> = (0..k).filter(|_| !lr.next().is_multiple_of(10)).collect();
             let lost = k - ids.len() as u32;
             ids.extend(k..k + lost + 20);
             let pk: Vec<(u32, Vec<u8>)> = ids

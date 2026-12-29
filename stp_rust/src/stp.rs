@@ -201,10 +201,10 @@ fn target_dup_counts(payload: &[u8]) -> (u64, bool) {
 }
 fn target_is_copy(_payload: &[u8]) -> bool {
     {
-        return _payload
+        _payload
             .first()
             .and_then(|&k| target_dup_kind(k))
-            .is_some_and(|(_, copy)| copy);
+            .is_some_and(|(_, copy)| copy)
     }
 }
 /// Lazy 64 KiB replay history, 262144 canonical data positions, same bound as physical replay. Below its watermark
@@ -221,7 +221,7 @@ fn target_dup_receive(
         return false;
     };
     history
-        .get_or_insert_with(|| Box::new(Default::default()))
+        .get_or_insert_with(Box::default)
         .commit(canonical)
 }
 /// Atomically admit all packed wholes before committing their canonical nonce. A memory-erased original cannot poison
@@ -276,7 +276,7 @@ pub(crate) fn read_frame(payload: &[u8]) -> Option<(WireFrame<'_>, usize)> {
             offset: load_u32(body.get(8..12)?),
             data: body.get(12..)?,
         },
-        4 | 5 | 6 => {
+        4..=6 => {
             let segment = if kind == 6 {
                 Some(FecSegment {
                     root: load_u64(body.get(18..26)?),
@@ -471,7 +471,7 @@ pub fn b64(s: &[u8]) -> String {
 pub fn fmt_magic1_pubkey_b64(magic1: u64, key: &Vec<u8>) -> String {
     let mut tmp = Vec::with_capacity(8 + key.len());
     tmp.extend_from_slice(&magic1.to_le_bytes()[..6]);
-    tmp.extend_from_slice(&key);
+    tmp.extend_from_slice(key);
     b64(&tmp)
 }
 #[derive(Clone, Hash, Eq, Ord, PartialEq, PartialOrd)]
@@ -952,10 +952,9 @@ impl ReceiveIndex {
             .filter(|&v| v != 0)
             .unwrap_or_else(|| self.current_maximum(initial));
         self.admitted[index] = value;
-        if let Some(r) = root_index {
-            if self.admitted[r] == 0 {
-                self.admitted[r] = value;
-            }
+        if let Some(r) = root_index
+            && self.admitted[r] == 0 {
+            self.admitted[r] = value;
         }
     }
 }
@@ -1920,10 +1919,9 @@ impl FecSendSlot {
         if let Some(n) = self.p4_group_delivered.get_mut(group) {
             *n += 1;
         }
-        if source {
-            if let Some(n) = self.p4_group_sources.get_mut(group) {
-                *n += 1;
-            }
+        if source
+            && let Some(n) = self.p4_group_sources.get_mut(group) {
+            *n += 1;
         }
     }
     /// Startup retention, deficit top-up: every symbol sent for this startup-retained unit is
@@ -2358,8 +2356,8 @@ impl FecSendSlot {
                             ..Default::default()
                         });
                 }
-                let result = result.0 as u32;
-                result
+                
+                result.0 as u32
             };
             r = r.max(if invalid && !a.cost_smooth_active() {
                 kg
@@ -2836,7 +2834,7 @@ impl FecSegment {
         let offset = self.offset as usize;
         total <= MAX_JUMBOGRAM_LEN
             && total > crate::fec_pq::UNIT_CAP
-            && offset % crate::fec_pq::UNIT_CAP == 0
+            && offset.is_multiple_of(crate::fec_pq::UNIT_CAP)
             && offset < total
             && len == (total - offset).min(crate::fec_pq::UNIT_CAP)
     }
@@ -3441,28 +3439,27 @@ impl UnreliableSendBuffer {
             self.interleave_parked.insert(head_index, c);
         }
         let eligible = self.interleave_parked[head_index].slipstream_eligible == Some(true);
-        if eligible && !self.slipstream_turn_head && self.interleave_parked.len() == 1 {
-            if let Some((_, m)) = self.message_queue.front() {
-                let reserve =
-                    m.capacity()
-                        .saturating_add(if self.segmented_class(m.len(), payload_len) {
-                            m.len()
-                        } else {
-                            0
-                        });
-                if self.interleave_source_bytes().saturating_add(reserve)
-                    <= self.current_byte_capacity() as usize
-                {
-                    let (dscp, m) = self.message_queue.pop_front().unwrap();
-                    self.current_dscp = dscp;
-                    self.slipstream_head = false;
-                    self.slipstream_eligible = None;
-                    self.start_message(m, payload_len);
-                    if self.slipstream_has_owner() {
-                        let mut c = MessageSendContext::empty();
-                        c.swap(self);
-                        self.interleave_parked.push_back(c);
-                    }
+        if eligible && !self.slipstream_turn_head && self.interleave_parked.len() == 1
+            && let Some((_, m)) = self.message_queue.front() {
+            let reserve =
+                m.capacity()
+                    .saturating_add(if self.segmented_class(m.len(), payload_len) {
+                        m.len()
+                    } else {
+                        0
+                    });
+            if self.interleave_source_bytes().saturating_add(reserve)
+                <= self.current_byte_capacity() as usize
+            {
+                let (dscp, m) = self.message_queue.pop_front().unwrap();
+                self.current_dscp = dscp;
+                self.slipstream_head = false;
+                self.slipstream_eligible = None;
+                self.start_message(m, payload_len);
+                if self.slipstream_has_owner() {
+                    let mut c = MessageSendContext::empty();
+                    c.swap(self);
+                    self.interleave_parked.push_back(c);
                 }
             }
         }
@@ -3736,13 +3733,11 @@ impl UnreliableSendBuffer {
         if self.partial_send_slot.is_some() || !self.plain_resend.is_empty() {
             return true;
         }
-        if self.fec_rescue_package.is_none() {
-            if let Some(package) = self.ready_rescue_package() {
-                if let Some(r) = self.fec_retained.get_mut(&package) {
+        if self.fec_rescue_package.is_none()
+            && let Some(package) = self.ready_rescue_package()
+                && let Some(r) = self.fec_retained.get_mut(&package) {
                     return Self::encoder_ready(&mut r.slot);
                 }
-            }
-        }
         if let Some(f) = &mut self.fec_send_slot {
             return Self::encoder_ready(f);
         }
@@ -4127,12 +4122,11 @@ impl UnreliableSendBuffer {
         if !self.p4_sealed && !sweep {
             return;
         }
-        if let Some((_, last)) = self.p4_gate {
-            if now.saturating_sub(last) >= P4_GATE_SILENCE_NS {
-                // No positive receipt for a while: the path may be stalled with our
-                // symbols in it. Losses are not yet knowable; keep the unit.
-                return;
-            }
+        if let Some((_, last)) = self.p4_gate
+            && now.saturating_sub(last) >= P4_GATE_SILENCE_NS {
+            // No positive receipt for a while: the path may be stalled with our
+            // symbols in it. Losses are not yet knowable; keep the unit.
+            return;
         }
         let floor = self
             .p4_gate
@@ -4459,15 +4453,13 @@ impl UnreliableSendBuffer {
         {
             return true;
         }
-        if let Some((msg, start_byte)) = &self.partial_send_slot {
-            if (*start_byte as usize) < msg.len() {
-                return true;
-            }
+        if let Some((msg, start_byte)) = &self.partial_send_slot
+            && (*start_byte as usize) < msg.len() {
+            return true;
         }
-        if let Some(f) = &self.fec_send_slot {
-            if f.next_id < f.n {
-                return true;
-            }
+        if let Some(f) = &self.fec_send_slot
+            && f.next_id < f.n {
+            return true;
         }
         self.fec_suspended.as_ref().is_some_and(|f| f.next_id < f.n)
             || self.rescue_ready_count != 0
@@ -4574,8 +4566,7 @@ impl UnreliableSendBuffer {
             && self.segmented_send.is_none()
             && (self.rescue_ready_count == 0 || self.p4_closing)
         {
-            if self.slipstream {
-            }
+            
             self.p4_open = false;
             self.p4_closing = false;
             self.p4_tail_refreshed = false;
@@ -4765,35 +4756,33 @@ impl UnreliableSendBuffer {
     fn reclaim_finished_partial(&mut self) {
         self.fec_expire_active_rescue();
         self.p4_forget_expired(self.fec_now_ns);
-        if let Some((msg, start_byte)) = &self.partial_send_slot {
-            if *start_byte as usize >= msg.len() {
-                let msg_len = msg.len();
-                self.queue_bytes_filled -= msg_len;
-                self.queued_ledger.retire(msg_len, true);
-                if self.slipstream {
+        if let Some((msg, start_byte)) = &self.partial_send_slot
+            && *start_byte as usize >= msg.len() {
+            let msg_len = msg.len();
+            self.queue_bytes_filled -= msg_len;
+            self.queued_ledger.retire(msg_len, true);
+                
+            let (msg, _) = self.partial_send_slot.take().unwrap();
+            // Startup retention keeps the plaintext of a single-datagram message.
+            let package = self.send_package_id;
+            if let Some(p) = self.plain_retained.get_mut(&package) {
+                p.msg = msg;
+                p.sent = true;
+                if p.expires_ns == u64::MAX {
+                    p.expires_ns = self.p4_now_ns.saturating_add(self.p4_forget_hold_ns);
                 }
-                let (msg, _) = self.partial_send_slot.take().unwrap();
-                // Startup retention keeps the plaintext of a single-datagram message.
-                let package = self.send_package_id;
-                if let Some(p) = self.plain_retained.get_mut(&package) {
-                    p.msg = msg;
-                    p.sent = true;
-                    if p.expires_ns == u64::MAX {
-                        p.expires_ns = self.p4_now_ns.saturating_add(self.p4_forget_hold_ns);
-                    }
-                    let all = 1u32.checked_shl(p.fragments.into()).map_or(u32::MAX, |b| b - 1);
-                    if p.fragments != 0 && p.fragments_acked == all {
-                        self.plain_release(package, true);
-                    } else if p.queued {
-                        self.plain_resend.push_back(package);
-                    }
+                let all = 1u32.checked_shl(p.fragments.into()).map_or(u32::MAX, |b| b - 1);
+                if p.fragments != 0 && p.fragments_acked == all {
+                    self.plain_release(package, true);
+                } else if p.queued {
+                    self.plain_resend.push_back(package);
                 }
-                self.package_lease = None;
-                self.send_package_id = self
-                    .send_package_id
-                    .checked_add(1)
-                    .expect("message identity exhausted");
             }
+            self.package_lease = None;
+            self.send_package_id = self
+                .send_package_id
+                .checked_add(1)
+                .expect("message identity exhausted");
         }
         if let Some(f) = &self.fec_send_slot {
             // A closing P4 root seals now; a loss learned since its last planned symbol is topped
@@ -5290,21 +5279,20 @@ impl UnreliableSendBuffer {
             _ => &mut unlimited,
         };
         self.fec_send_slot.as_mut().unwrap().encoder.drive(budget);
-        if let Some(f) = &mut self.fec_send_slot {
-            if f.repair_accounting.budget.is_some() {
-                f.n = k;
-                f.budget_plan(n.saturating_sub(k));
-                let count = f.n - k;
-                if a.target_selector() == 0 {
-                    for (g, b) in f.repair_accounting.base_b.iter_mut().enumerate() {
-                        *b = count / layout.groups as u32
-                            + u32::from((g as u32) < count % layout.groups as u32);
-                    }
+        if let Some(f) = &mut self.fec_send_slot
+            && f.repair_accounting.budget.is_some() {
+            f.n = k;
+            f.budget_plan(n.saturating_sub(k));
+            let count = f.n - k;
+            if a.target_selector() == 0 {
+                for (g, b) in f.repair_accounting.base_b.iter_mut().enumerate() {
+                    *b = count / layout.groups as u32
+                        + u32::from((g as u32) < count % layout.groups as u32);
                 }
-                f.repair_accounting.base_r = count.div_ceil(layout.groups as u32);
-                f.n_planned = f.n;
-                f.repair_accounting.unbonused_n = f.n;
             }
+            f.repair_accounting.base_r = count.div_ceil(layout.groups as u32);
+            f.n_planned = f.n;
+            f.repair_accounting.unbonused_n = f.n;
         }
     }
     /// Startup retention applies to messages starting now. Interleaved and slipstream sending
@@ -5728,10 +5716,9 @@ impl UnreliableSendBuffer {
         {
             return None;
         }
-        if self.partial_send_slot.is_none() {
-            if let Some(fits) = self.plain_resend_due(payload_len, space, class) {
-                return fits.then_some(1);
-            }
+        if self.partial_send_slot.is_none()
+            && let Some(fits) = self.plain_resend_due(payload_len, space, class) {
+            return fits.then_some(1);
         }
         if self.partial_send_slot.is_none()
             && (self.fec_send_slot.is_some()
@@ -5771,11 +5758,10 @@ impl UnreliableSendBuffer {
         payload_len: usize,
         space: usize,
     ) -> Option<UnreliableFragment<'_>> {
-        if self.pq {
-            if let Some(a) = self.fec_adaptive.as_mut() {
-                // Repairs are sized from symbol loss: 1 - (1 - p)^n for n datagrams per symbol.
-                a.set_pieces(pq_pieces_per_symbol(payload_len));
-            }
+        if self.pq
+            && let Some(a) = self.fec_adaptive.as_mut() {
+            // Repairs are sized from symbol loss: 1 - (1 - p)^n for n datagrams per symbol.
+            a.set_pieces(pq_pieces_per_symbol(payload_len));
         }
         self.reclaim_finished_partial();
         self.interleave_select(payload_len, space);
@@ -5814,15 +5800,14 @@ impl UnreliableSendBuffer {
         if self.packet_dscp.is_some_and(|c| c != dscp) {
             return None;
         }
-        if self.partial_send_slot.is_none() && self.fec_rescue_package.is_none() {
-            if let Some(package) = rescue {
-                let r = self.remove_retained(package).unwrap();
-                self.fec_suspended = self.fec_send_slot.take();
-                self.fec_rescue_package = Some(r.package);
-                let mut slot = r.slot;
-                slot.rescue_rounds = slot.rescue_rounds.saturating_add(1);
-                self.fec_send_slot = Some(slot);
-            }
+        if self.partial_send_slot.is_none() && self.fec_rescue_package.is_none()
+            && let Some(package) = rescue {
+            let r = self.remove_retained(package).unwrap();
+            self.fec_suspended = self.fec_send_slot.take();
+            self.fec_rescue_package = Some(r.package);
+            let mut slot = r.slot;
+            slot.rescue_rounds = slot.rescue_rounds.saturating_add(1);
+            self.fec_send_slot = Some(slot);
         }
         if self.partial_send_slot.is_none() && self.fec_send_slot.is_none() {
             if self.segmented_send.is_some() {
@@ -5869,13 +5854,11 @@ impl UnreliableSendBuffer {
         }
         if self.fec_send_slot.is_some() {
             self.p4_refresh_tail();
-            if self.fec_rescue_package.is_none() {
-                if let (Some(a), Some(f)) = (&self.fec_adaptive, &mut self.fec_send_slot) {
-                    if f.next_id >= f.k && (f.next_id == f.k || f.next_id + 1 >= f.n) {
+            if self.fec_rescue_package.is_none()
+                && let (Some(a), Some(f)) = (&self.fec_adaptive, &mut self.fec_send_slot)
+                    && f.next_id >= f.k && (f.next_id == f.k || f.next_id + 1 >= f.n) {
                         f.refresh_plan(a);
                     }
-                }
-            }
             let need = {
                 let f = self.fec_send_slot.as_ref().unwrap();
                 f.header_size() + crate::fec::block_len(
@@ -6117,9 +6100,9 @@ impl UnreliableSendBuffer {
             }
             f.next_id += 1;
             f.pq_slice_advance();
-            if f.next_id == f.k {
-                if let Some(a) = &self.fec_adaptive {
-                    if a.target_selector() != 0 {
+            if f.next_id == f.k
+                && let Some(a) = &self.fec_adaptive
+                    && a.target_selector() != 0 {
                         let settled = f.pq_slice_settle(a.target_selector());
                         f.refresh_plan(a);
                         if let Some(r) = settled {
@@ -6130,8 +6113,6 @@ impl UnreliableSendBuffer {
                         }
                         f.target_tail_complete(a.target_selector());
                     }
-                }
-            }
             if f.repair_accounting.budget.is_some()
                 && self.p4_open
                 && f.next_id >= f.n
@@ -6174,10 +6155,9 @@ impl UnreliableSendBuffer {
             return None;
         }
         let ret_size = (len - start).min(frag_size);
-        if !whole && start == 0 {
-            if let Some(ids) = &self.package_allocator {
-                ids.wire_start(false);
-            }
+        if !whole && start == 0
+            && let Some(ids) = &self.package_allocator {
+            ids.wire_start(false);
         }
         // Startup retention: the datagram is tagged with the retained message it carries.
         let package = self.send_package_id;
@@ -6415,7 +6395,7 @@ impl SendQueues {
     }
     fn target_copy_pending(&self) -> bool {
         {
-            return self.target_duplicate.is_some();
+            self.target_duplicate.is_some()
         }
     }
     pub fn has_unsent_data(&self) -> bool {
@@ -6545,10 +6525,9 @@ impl SendQueues {
             .chain(extra.map(|&tag| (owner, tag)))
             .chain(std::iter::once(last))
         {
-            if tag != 0 {
-                if let Some(q) = self.queues.get_mut(owner as usize) {
-                    apply(q, tag);
-                }
+            if tag != 0
+                && let Some(q) = self.queues.get_mut(owner as usize) {
+                apply(q, tag);
             }
         }
     }
@@ -6674,7 +6653,7 @@ impl SendQueues {
             .and_then(crate::fec_pq::continuation_kind);
         // Every piece is the train's queue TU; a connection TU below it ends the train.
         let len = t.len;
-        let Some(kind) = kind.filter(|_| 1 + bytes.len() <= len && len <= payload.len()) else {
+        let Some(kind) = kind.filter(|_| bytes.len() < len && len <= payload.len()) else {
             self.abandon_piece_train();
             return 0;
         };
@@ -6898,6 +6877,8 @@ impl SendQueues {
             }
             let payload = &mut payload[..dlen];
             self.select_packet_owner(i);
+            // Runs at most once; the `break`s below must leave this block only.
+            #[allow(clippy::never_loop)]
             while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
                 let q = &mut self.queues[i];
                 q.next_packet_seq = self.next_packet_seq;
@@ -7225,6 +7206,8 @@ fn fill_packet_payload_with_unreliable_fragments(
 ) -> usize {
     buf.packet_dscp = None;
     let mut cursor = 0;
+    // Runs at most once; the `break`s below must leave this block only.
+    #[allow(clippy::never_loop)]
     while cursor + STP_WHOLE_HEADER_SIZE <= payload.len() {
         if cursor > 0
             && buf
@@ -7537,7 +7520,7 @@ impl PqPump {
                 max_bytes: options.reassembly_bytes,
                 ..Default::default()
             }),
-            key_fetch_server: crate::pq_wire::KeyFetchServer::new(options.key_fetch.clone(), now),
+            key_fetch_server: crate::pq_wire::KeyFetchServer::new(options.key_fetch, now),
             key_cache: crate::pq_wire::KeyCache::new(options.key_cache_slots),
             handshakes_per_second: options.handshakes_per_second,
             work_start: now,
@@ -8052,15 +8035,12 @@ impl ConnectionCipherTriplet {
             && now <= self.previous_until_ns
             && self.incoming_previous_floor[space].is_none_or(|floor| counter > floor)
             && self.incoming_current_min[space].is_none_or(|min| counter < min)
-        {
-            if let Some(old) = &self.old {
-                if let Ok(n) = old.read_message_with_additional_data(nonce, header, ciphertext, out)
+            && let Some(old) = &self.old
+                && let Ok(n) = old.read_message_with_additional_data(nonce, header, ciphertext, out)
                 {
                     self.record_incoming(space, counter, true);
                     return Ok(n);
                 }
-            }
-        }
         if phase > 1
             || self.incoming_epoch == u32::MAX
             || self.incoming_largest[space].is_some_and(|max| counter <= max)
@@ -9554,12 +9534,11 @@ fn pq_client_hello(
         } else {
             &mut conn.replacement.as_mut().unwrap().connection_state
         };
-        if let ConnectionState::SendingServerHello { pq: Some(answer), .. } = state {
-            if pq_pump.responder.start_reply(now, &flight, prefix, &answer.body) {
-                answer.flight = flight;
-                pq_pump.note_reply(cx.ip, cx.port, cx.destination);
-                return;
-            }
+        if let ConnectionState::SendingServerHello { pq: Some(answer), .. } = state
+            && pq_pump.responder.start_reply(now, &flight, prefix, &answer.body) {
+            answer.flight = flight;
+            pq_pump.note_reply(cx.ip, cx.port, cx.destination);
+            return;
         }
         pq_pump.responder.reject(&flight);
         return;
@@ -10350,30 +10329,27 @@ impl ReassemblySlot {
                     return (false, false);
                 }
             } else {
-                if let Some(&(_, last_end)) = self.received.last() {
-                    if last_end > end {
-                        return (false, false);
-                    }
+                if let Some(&(_, last_end)) = self.received.last()
+                    && last_end > end {
+                    return (false, false);
                 }
                 self.total_len = Some(end);
                 self.buf.resize(end as usize, 0);
             }
         }
         if data.is_empty() {
-            if let Some(tl) = self.total_len {
-                if start > tl {
-                    return (false, false);
-                }
+            if let Some(tl) = self.total_len
+                && start > tl {
+                return (false, false);
             }
             let complete = self.total_len.is_some_and(|tl| {
                 tl == 0 || (self.received.len() == 1 && self.received[0] == (0, tl))
             });
             return (true, complete);
         }
-        if let Some(tl) = self.total_len {
-            if start >= tl || end > tl {
-                return (false, false);
-            }
+        if let Some(tl) = self.total_len
+            && (start >= tl || end > tl) {
+            return (false, false);
         }
         if end as usize > self.buf.len() {
             self.buf.resize(end as usize, 0);
@@ -10561,11 +10537,10 @@ fn sweep_segment_roots_bounded(
                 .segment_parts
                 .as_ref()
                 .is_some_and(|parts| parts.next_len(slot.buf.len()).is_some());
-        if joinable {
-            if let Some((message, reservation)) = slot.flush_contiguous_segment() {
-                delivered += 1;
-                deliver(message, reservation);
-            }
+        if joinable
+            && let Some((message, reservation)) = slot.flush_contiguous_segment() {
+            delivered += 1;
+            deliver(message, reservation);
         }
         retire_inactive_segment_roots(std::slice::from_mut(slot), now_ns, grace_ns);
         *cursor += 1;
@@ -10874,11 +10849,10 @@ fn fec_receive_block_waking(
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                 }
             }
-            if let Some(active) = job {
-                if let Ok((id, block)) = active.rx.try_recv() {
-                    let r = active.decoder.add(id, &block);
-                    fec_job_result(job, r, generation, connection_key, package_id, done_tx, budget);
-                }
+            if let Some(active) = job
+                && let Ok((id, block)) = active.rx.try_recv() {
+                let r = active.decoder.add(id, &block);
+                fec_job_result(job, r, generation, connection_key, package_id, done_tx, budget);
             }
             None
         }
@@ -11707,12 +11681,11 @@ pub(crate) fn new_reference_pump_with_options(
             }
             loop {
                 let network_now = monotonic_clock_ns();
-                if refresh.poll(network_now) {
-                    if let Some(n) = thread_inner.native.get() {
-                        n.counters
-                            .network_events
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                if refresh.poll(network_now)
+                    && let Some(n) = thread_inner.native.get() {
+                    n.counters
+                        .network_events
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 if refresh.check_due_ns().is_some_and(|due| network_now >= due) {
                     let checked = refresh.check(
@@ -11825,50 +11798,41 @@ pub(crate) fn new_reference_pump_with_options(
                         let prefer_control = ring_state.control_turn
                             || n.budget.pending.load(std::sync::atomic::Ordering::Acquire) == 0;
                         ring_state.control_turn = !ring_state.control_turn;
-                        if ring_state.pending.is_empty() && prefer_control {
-                            if let Some(control) = unsafe { n.control.pop() } {
-                                n.input_drained(&thread_inner.ready, true);
-                                let control_seq = listen_table.next_seq();
-                                listen_table.sweep(&n.listen_min_seq);
-                                pump_idle.wake_all();
-                                match control {
-                                    Control::Listen(request) => {
-                                        listen_table.install(control_seq, request, &n.listen_min_seq);
-                                    }
-                                    Control::Connect { from, address } => {
-                                        let peer = address.connection_key();
-                                        if connections_map.contains_key(&peer)
-                                            || refresh.waiting.contains_key(&peer)
-                                        {
-                                            // The existing association/restart owns its lifecycle
-                                            // and timers. Still account for this control admission
-                                            // through the shared tail below.
-                                        } else if from.magic1 == address.magic1
-                                            && from.public != address.key
-                                        {
-                                            connect_to_endpoint_with_protocols(
-                                                &mut connections_map,
-                                                &from,
-                                                &address,
-                                                send_buffer_params,
-                                                send_queue_count,
-                                                &receive_memory,
-                                                connection_receive_limit,
-                                                max_message_size,
-                                                &application_protocols,
-                                                listen_table.static_key(&from),
-                                            );
-                                            if connections_map.contains_key(&peer) {
-                                                ring_state.connects.insert(peer, address);
-                                            } else {
-                                                ring_state.pending.push_back(
-                                                    RingEvent::ConnectFailed {
-                                                        address,
-                                                        reason: ConnectFailure::InvalidAddress,
-                                                    }
-                                                    .into(),
-                                                );
-                                            }
+                        if ring_state.pending.is_empty() && prefer_control
+                            && let Some(control) = unsafe { n.control.pop() } {
+                            n.input_drained(&thread_inner.ready, true);
+                            let control_seq = listen_table.next_seq();
+                            listen_table.sweep(&n.listen_min_seq);
+                            pump_idle.wake_all();
+                            match control {
+                                Control::Listen(request) => {
+                                    listen_table.install(control_seq, request, &n.listen_min_seq);
+                                }
+                                Control::Connect { from, address } => {
+                                    let peer = address.connection_key();
+                                    if connections_map.contains_key(&peer)
+                                        || refresh.waiting.contains_key(&peer)
+                                    {
+                                        // The existing association/restart owns its lifecycle
+                                        // and timers. Still account for this control admission
+                                        // through the shared tail below.
+                                    } else if from.magic1 == address.magic1
+                                        && from.public != address.key
+                                    {
+                                        connect_to_endpoint_with_protocols(
+                                            &mut connections_map,
+                                            &from,
+                                            &address,
+                                            send_buffer_params,
+                                            send_queue_count,
+                                            &receive_memory,
+                                            connection_receive_limit,
+                                            max_message_size,
+                                            &application_protocols,
+                                            listen_table.static_key(&from),
+                                        );
+                                        if connections_map.contains_key(&peer) {
+                                            ring_state.connects.insert(peer, address);
                                         } else {
                                             ring_state.pending.push_back(
                                                 RingEvent::ConnectFailed {
@@ -11878,84 +11842,91 @@ pub(crate) fn new_reference_pump_with_options(
                                                 .into(),
                                             );
                                         }
-                                    }
-                                    Control::Disconnect(peer) => {
-                                        refresh.cancel(&peer);
-                                        connections_map.remove(&peer);
-                                        ring_state.disconnected(peer, DisconnectReason::Local);
-                                    }
-                                    Control::DisconnectAssociation {
-                                        peer,
-                                        handshake_hash,
-                                    } => {
-                                        // Only the association the application named: a
-                                        // replacement/restart since publishes a new hash.
-                                        if ring_state.peers.get(&peer) == Some(&handshake_hash) {
-                                            refresh.cancel(&peer);
-                                            connections_map.remove(&peer);
-                                            ring_state
-                                                .disconnected(peer, DisconnectReason::Local);
-                                        }
-                                    }
-                                    Control::SetReceiveMaximum {
-                                        peer,
-                                        handshake_hash,
-                                        bytes,
-                                        token,
-                                    } => {
-                                        let result = match connections_map.get_mut(&peer) {
-                                            _ if bytes == 0 || bytes > max_message_size => {
-                                                ReceiveMaximumResult::Invalid
-                                            }
-                                            Some(conn)
-                                                if conn.is_connected()
-                                                    && ring_state.peers.contains_key(&peer) =>
-                                            {
-                                                if conn.handshake_hash != handshake_hash
-                                                    || ring_state.peers.get(&peer)
-                                                        != Some(&handshake_hash)
-                                                {
-                                                    ReceiveMaximumResult::StaleAssociation
-                                                } else {
-                                                    conn.receive_index.maximum = bytes;
-                                                    ReceiveMaximumResult::Applied
-                                                }
-                                            }
-                                            _ => ReceiveMaximumResult::UnknownPeer,
-                                        };
+                                    } else {
                                         ring_state.pending.push_back(
-                                            RingEvent::ReceiveMaximum {
-                                                peer,
-                                                handshake_hash,
-                                                bytes,
-                                                token,
-                                                result,
+                                            RingEvent::ConnectFailed {
+                                                address,
+                                                reason: ConnectFailure::InvalidAddress,
                                             }
                                             .into(),
                                         );
                                     }
-                                    Control::SetRateLimits(limits) => {
-                                        rate_limits = limits;
-                                        max_pps = limits
-                                            .out_per_connection_with(constructor_max_pps);
-                                        for conn in connections_map.values_mut() {
-                                            if let ConnectionState::Connected(state) =
-                                                &mut conn.connection_state
+                                }
+                                Control::Disconnect(peer) => {
+                                    refresh.cancel(&peer);
+                                    connections_map.remove(&peer);
+                                    ring_state.disconnected(peer, DisconnectReason::Local);
+                                }
+                                Control::DisconnectAssociation {
+                                    peer,
+                                    handshake_hash,
+                                } => {
+                                    // Only the association the application named: a
+                                    // replacement/restart since publishes a new hash.
+                                    if ring_state.peers.get(&peer) == Some(&handshake_hash) {
+                                        refresh.cancel(&peer);
+                                        connections_map.remove(&peer);
+                                        ring_state
+                                            .disconnected(peer, DisconnectReason::Local);
+                                    }
+                                }
+                                Control::SetReceiveMaximum {
+                                    peer,
+                                    handshake_hash,
+                                    bytes,
+                                    token,
+                                } => {
+                                    let result = match connections_map.get_mut(&peer) {
+                                        _ if bytes == 0 || bytes > max_message_size => {
+                                            ReceiveMaximumResult::Invalid
+                                        }
+                                        Some(conn)
+                                            if conn.is_connected()
+                                                && ring_state.peers.contains_key(&peer) =>
+                                        {
+                                            if conn.handshake_hash != handshake_hash
+                                                || ring_state.peers.get(&peer)
+                                                    != Some(&handshake_hash)
                                             {
-                                                state.startup.max_pps = max_pps;
+                                                ReceiveMaximumResult::StaleAssociation
+                                            } else {
+                                                conn.receive_index.maximum = bytes;
+                                                ReceiveMaximumResult::Applied
                                             }
+                                        }
+                                        _ => ReceiveMaximumResult::UnknownPeer,
+                                    };
+                                    ring_state.pending.push_back(
+                                        RingEvent::ReceiveMaximum {
+                                            peer,
+                                            handshake_hash,
+                                            bytes,
+                                            token,
+                                            result,
+                                        }
+                                        .into(),
+                                    );
+                                }
+                                Control::SetRateLimits(limits) => {
+                                    rate_limits = limits;
+                                    max_pps = limits
+                                        .out_per_connection_with(constructor_max_pps);
+                                    for conn in connections_map.values_mut() {
+                                        if let ConnectionState::Connected(state) =
+                                            &mut conn.connection_state
+                                        {
+                                            state.startup.max_pps = max_pps;
                                         }
                                     }
                                 }
-                                ring_admitted = true;
                             }
+                            ring_admitted = true;
                         }
                         if !ring_admitted
                             && n.budget.pending.load(std::sync::atomic::Ordering::Acquire) != 0
-                        {
-                            if let Some((peer, association, queue)) = ring_state.next_send() {
-                                if let Some(lane) = association.queues[queue].get() {
-                                    if let Some(message) = unsafe { lane.ring.peek() } {
+                            && let Some((peer, association, queue)) = ring_state.next_send()
+                                && let Some(lane) = association.queues[queue].get()
+                                    && let Some(message) = unsafe { lane.ring.peek() } {
                                         let fits = connections_map
                                             .get_mut(&peer)
                                             .filter(|c| c.is_connected())
@@ -11998,9 +11969,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         }
                                     }
-                                }
-                            }
-                        }
                         // The cooperative allowance is one candidate scan, not one successful
                         // admission: empty and credit-blocked lanes consume it too.
                         budget.admitted();
@@ -12085,7 +12053,7 @@ pub(crate) fn new_reference_pump_with_options(
                     }
                     let mut resp = NetworkThreadPull::default();
                     req.send_unreliable
-                        .sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+                        .sort_by_key(|a| (a.0, a.1));
                     let mut i = 0;
                     while i < req.send_unreliable.len() {
                         let key = req.send_unreliable[i].0;
@@ -12125,10 +12093,9 @@ pub(crate) fn new_reference_pump_with_options(
                                 let rejected = tracking_data
                                     .unreliable_send_buffer
                                     .submit_classified_messages(queue, batch);
-                                if rejected.len() < count {
-                                    if let ConnectionState::Connected(state) = &mut tracking_data.connection_state {
-                                        state.recovery.application_activity();
-                                    }
+                                if rejected.len() < count
+                                    && let ConnectionState::Connected(state) = &mut tracking_data.connection_state {
+                                    state.recovery.application_activity();
                                 }
                                 rejected
                             }
@@ -12229,14 +12196,14 @@ pub(crate) fn new_reference_pump_with_options(
                         ready_used = connections_map
                             .values()
                             .flat_map(|c| &c.unreliable_send_buffer.queues)
-                            .map(|q| q.queue_bytes_filled as usize)
+                            .map(|q| q.queue_bytes_filled)
                             .sum();
                     }
                     if !thread_inner.is_reference() && !resp.send_unreliable_rejected.is_empty() {
                         ready_used = connections_map
                             .values()
                             .flat_map(|c| &c.unreliable_send_buffer.queues)
-                            .map(|q| q.queue_bytes_filled as usize)
+                            .map(|q| q.queue_bytes_filled)
                             .sum();
                     }
                     resp.exchange_processing_ns =
@@ -12364,13 +12331,12 @@ pub(crate) fn new_reference_pump_with_options(
                                 }
                                 continue;
                             }
-                            if let Some(n) = thread_inner.native.get() {
-                                if !n.events.has_space() || !ring_state.pending.is_empty() {
-                                    n.counters
-                                        .inbound_refused_full
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    continue;
-                                }
+                            if let Some(n) = thread_inner.native.get()
+                                && (!n.events.has_space() || !ring_state.pending.is_empty()) {
+                                n.counters
+                                    .inbound_refused_full
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue;
                             }
                             if pq_selector.is_some() {
                                 pq_client_hello(
@@ -12411,7 +12377,7 @@ pub(crate) fn new_reference_pump_with_options(
                             };
                             if crypto_string_from_connect_magic1(magic1).is_some() {
                                 for key_i in 0..my_keypairs.len() {
-                                    let my_kp: &IdentityKeyPair = &my_keypairs[key_i];
+                                    let my_kp: &IdentityKeyPair = my_keypairs[key_i];
                                     if my_kp.magic1 == magic1 {
                                         if buf_len != 359 {
                                             continue;
@@ -12514,202 +12480,200 @@ pub(crate) fn new_reference_pump_with_options(
                                 let mut preopened = None;
                                 if let ConnectionState::Connected(live) =
                                     &mut existing_connection.connection_state
-                                {
-                                    if live.cipher.is_some() {
-                                        match open_live_packet(
-                                            live,
-                                            &packet_memory_encrypted[..buf_len],
-                                            &mut packet_memory_recv[..],
-                                            timestamp_ns,
-                                        ) {
-                                            Ok((nonce, n)) => preopened = Some((nonce, n)),
-                                            Err(_) => {
-                                                if existing_connection
-                                                    .replacement
-                                                    .as_ref()
-                                                    .is_some_and(|r| {
-                                                        r.replacement_expired(timestamp_ns)
-                                                    })
-                                                {
-                                                    existing_connection.replacement = None;
-                                                }
-                                                let Some(candidate) =
-                                                    existing_connection.replacement.as_mut()
+                                    && live.cipher.is_some() {
+                                    match open_live_packet(
+                                        live,
+                                        &packet_memory_encrypted[..buf_len],
+                                        &mut packet_memory_recv[..],
+                                        timestamp_ns,
+                                    ) {
+                                        Ok((nonce, n)) => preopened = Some((nonce, n)),
+                                        Err(_) => {
+                                            if existing_connection
+                                                .replacement
+                                                .as_ref()
+                                                .is_some_and(|r| {
+                                                    r.replacement_expired(timestamp_ns)
+                                                })
+                                            {
+                                                existing_connection.replacement = None;
+                                            }
+                                            let Some(candidate) =
+                                                existing_connection.replacement.as_mut()
+                                            else {
+                                                // Initiator mid self-migration (§3.6): ServerHello
+                                                // fragments of the fresh handshake to this peer.
+                                                let Some(migration) = live
+                                                    .pq_migration
+                                                    .as_deref_mut()
+                                                    .filter(|m| m.attempt.is_some())
                                                 else {
-                                                    // Initiator mid self-migration (§3.6): ServerHello
-                                                    // fragments of the fresh handshake to this peer.
-                                                    let Some(migration) = live
-                                                        .pq_migration
-                                                        .as_deref_mut()
-                                                        .filter(|m| m.attempt.is_some())
-                                                    else {
-                                                        break 'conn;
-                                                    };
-                                                    // Event capacity is checked before the ServerHello
-                                                    // may complete (the flight is resent until then).
-                                                    if thread_inner.native.get().is_some_and(|n| {
-                                                        !n.events.has_space()
-                                                            || !ring_state.pending.is_empty()
-                                                    }) {
-                                                        break 'conn;
-                                                    }
-                                                    let Some((new_cipher, hash, magic2)) =
-                                                        pq_migration_reply(
-                                                            migration,
-                                                            &packet_memory_encrypted[..buf_len],
-                                                            connection_key.key_15_bits,
-                                                            timestamp_ns,
-                                                        )
-                                                    else {
-                                                        break 'conn;
-                                                    };
-                                                    let counters = thread_inner.native.get().map(|n| &n.counters);
-                                                    let failed = || {
-                                                        if let Some(c) = counters {
-                                                            c.pq_migration_failures.fetch_add(
-                                                                1,
-                                                                std::sync::atomic::Ordering::Relaxed,
-                                                            );
-                                                        }
-                                                    };
-                                                    // The attempt is over: on any refusal below the old
-                                                    // association continues and the next attempt starts
-                                                    // one interval after this one did.
-                                                    if magic2 != live.magic2 {
-                                                        failed();
-                                                        break 'conn;
-                                                    }
-                                                    let Some(receive_reservation) =
-                                                        receive_memory.reserve(RECEIVE_CONNECTION_BYTES)
-                                                    else {
-                                                        failed();
-                                                        break 'conn;
-                                                    };
-                                                    // Confirmed parallel replacement, initiator side: a
-                                                    // brand-new association (nothing carries over) with the
-                                                    // same peer, socket and identity. Connected with
-                                                    // last_sent_data_packet unset: the next send pass emits
-                                                    // a keepalive under the new keys, which confirms the
-                                                    // responder's candidate (§3.3).
-                                                    let mut new_state = new_connected(
-                                                        max_pps,
-                                                        Some(new_cipher),
-                                                        CONNECT_MAGIC1_PQ3,
-                                                        magic2,
-                                                        timestamp_ns,
-                                                    );
-                                                    if let ConnectionState::Connected(ref mut state) = new_state {
-                                                        state.pq_migration = Some(Box::new(PqMigration::new(
-                                                            migration.peer.clone(),
-                                                            timestamp_ns.saturating_add(pq_migration_interval_ns),
-                                                        )));
-                                                    }
-                                                    let fresh = existing_connection.successor(
-                                                        new_state,
-                                                        hash,
-                                                        None,
-                                                        receive_reservation,
-                                                        timestamp_ns,
-                                                        &receive_memory,
-                                                        connection_receive_limit,
-                                                        max_message_size,
-                                                        send_queue_count,
-                                                        send_buffer_params,
-                                                    );
-                                                    // Disconnected { Replaced } for the old association
-                                                    // after all its events, then Connected for the new one.
-                                                    if !ring_state.replaced(
-                                                        &thread_inner,
-                                                        fresh.address(),
-                                                        hash,
-                                                        magic2,
-                                                    ) {
-                                                        failed();
-                                                        break 'conn;
-                                                    }
-                                                    // Every old session-owned queue, replay/ACK/CC/MTU/FEC
-                                                    // object and budget dies here, as on the responder.
-                                                    *existing_connection = *fresh;
-                                                    pin_source(existing_connection, destination);
-                                                    receive_queue.discard_peer(connection_key);
-                                                    if let Some(c) = counters {
-                                                        c.pq_migrations
-                                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    }
                                                     break 'conn;
                                                 };
-                                                // Admission capacity is checked before any confirmation state is committed.
+                                                // Event capacity is checked before the ServerHello
+                                                // may complete (the flight is resent until then).
                                                 if thread_inner.native.get().is_some_and(|n| {
                                                     !n.events.has_space()
                                                         || !ring_state.pending.is_empty()
                                                 }) {
                                                     break 'conn;
                                                 }
-                                                let ConnectionState::SendingServerHello {
-                                                    cipher,
-                                                    magic1,
-                                                    magic2,
-                                                    ..
-                                                } = &mut candidate.connection_state
+                                                let Some((new_cipher, hash, magic2)) =
+                                                    pq_migration_reply(
+                                                        migration,
+                                                        &packet_memory_encrypted[..buf_len],
+                                                        connection_key.key_15_bits,
+                                                        timestamp_ns,
+                                                    )
                                                 else {
-                                                    unreachable!();
-                                                };
-                                                let wire = load_u32(&packet_memory_encrypted[2..6]);
-                                                let ack = buf_len
-                                                    == CONNECTED_HEADER_SIZE
-                                                        + crate::ack::ACK_PAYLOAD_LEN
-                                                        + 16;
-                                                let nonce =
-                                                    crate::sequence::reconstruct(wire, None, ack);
-                                                let Ok(n) = cipher.open(
-                                                    nonce,
-                                                    wire >> 31,
-                                                    &packet_memory_encrypted
-                                                        [..CONNECTED_HEADER_SIZE],
-                                                    &packet_memory_encrypted
-                                                        [CONNECTED_HEADER_SIZE..buf_len],
-                                                    &mut packet_memory_recv[..],
-                                                    timestamp_ns,
-                                                ) else {
                                                     break 'conn;
                                                 };
-                                                let selected_magic2 = *magic2;
-                                                let new_state = new_connected(
+                                                let counters = thread_inner.native.get().map(|n| &n.counters);
+                                                let failed = || {
+                                                    if let Some(c) = counters {
+                                                        c.pq_migration_failures.fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                };
+                                                // The attempt is over: on any refusal below the old
+                                                // association continues and the next attempt starts
+                                                // one interval after this one did.
+                                                if magic2 != live.magic2 {
+                                                    failed();
+                                                    break 'conn;
+                                                }
+                                                let Some(receive_reservation) =
+                                                    receive_memory.reserve(RECEIVE_CONNECTION_BYTES)
+                                                else {
+                                                    failed();
+                                                    break 'conn;
+                                                };
+                                                // Confirmed parallel replacement, initiator side: a
+                                                // brand-new association (nothing carries over) with the
+                                                // same peer, socket and identity. Connected with
+                                                // last_sent_data_packet unset: the next send pass emits
+                                                // a keepalive under the new keys, which confirms the
+                                                // responder's candidate (§3.3).
+                                                let mut new_state = new_connected(
                                                     max_pps,
-                                                    Some(cipher.clone()),
-                                                    *magic1,
-                                                    *magic2,
+                                                    Some(new_cipher),
+                                                    CONNECT_MAGIC1_PQ3,
+                                                    magic2,
                                                     timestamp_ns,
                                                 );
+                                                if let ConnectionState::Connected(ref mut state) = new_state {
+                                                    state.pq_migration = Some(Box::new(PqMigration::new(
+                                                        migration.peer.clone(),
+                                                        timestamp_ns.saturating_add(pq_migration_interval_ns),
+                                                    )));
+                                                }
+                                                let fresh = existing_connection.successor(
+                                                    new_state,
+                                                    hash,
+                                                    None,
+                                                    receive_reservation,
+                                                    timestamp_ns,
+                                                    &receive_memory,
+                                                    connection_receive_limit,
+                                                    max_message_size,
+                                                    send_queue_count,
+                                                    send_buffer_params,
+                                                );
+                                                // Disconnected { Replaced } for the old association
+                                                // after all its events, then Connected for the new one.
                                                 if !ring_state.replaced(
                                                     &thread_inner,
-                                                    candidate.address(),
-                                                    candidate.handshake_hash,
-                                                    selected_magic2,
+                                                    fresh.address(),
+                                                    hash,
+                                                    magic2,
                                                 ) {
+                                                    failed();
                                                     break 'conn;
                                                 }
-                                                if let ConnectionState::SendingServerHello {
-                                                    pq: Some(pq_server),
-                                                    ..
-                                                } = &candidate.connection_state
-                                                {
-                                                    // First AEAD-valid packet: confirmation (§3.3).
-                                                    pq_pump.responder.confirm(&pq_server.flight);
-                                                    pq_pump.key_cache.put(
-                                                        pq_server.peer.id(),
-                                                        pq_server.peer.blob(),
-                                                    );
-                                                }
-                                                candidate.connection_state = new_state;
-                                                // Every old session-owned queue, replay/ACK/CC/MTU/FEC object and budget
-                                                // dies here. Worker completions carry the old budget Arc and cannot match.
-                                                let replacement =
-                                                    existing_connection.replacement.take().unwrap();
-                                                *existing_connection = *replacement;
+                                                // Every old session-owned queue, replay/ACK/CC/MTU/FEC
+                                                // object and budget dies here, as on the responder.
+                                                *existing_connection = *fresh;
+                                                pin_source(existing_connection, destination);
                                                 receive_queue.discard_peer(connection_key);
-                                                preopened = Some((nonce, n));
+                                                if let Some(c) = counters {
+                                                    c.pq_migrations
+                                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                }
+                                                break 'conn;
+                                            };
+                                            // Admission capacity is checked before any confirmation state is committed.
+                                            if thread_inner.native.get().is_some_and(|n| {
+                                                !n.events.has_space()
+                                                    || !ring_state.pending.is_empty()
+                                            }) {
+                                                break 'conn;
                                             }
+                                            let ConnectionState::SendingServerHello {
+                                                cipher,
+                                                magic1,
+                                                magic2,
+                                                ..
+                                            } = &mut candidate.connection_state
+                                            else {
+                                                unreachable!();
+                                            };
+                                            let wire = load_u32(&packet_memory_encrypted[2..6]);
+                                            let ack = buf_len
+                                                == CONNECTED_HEADER_SIZE
+                                                    + crate::ack::ACK_PAYLOAD_LEN
+                                                    + 16;
+                                            let nonce =
+                                                crate::sequence::reconstruct(wire, None, ack);
+                                            let Ok(n) = cipher.open(
+                                                nonce,
+                                                wire >> 31,
+                                                &packet_memory_encrypted
+                                                    [..CONNECTED_HEADER_SIZE],
+                                                &packet_memory_encrypted
+                                                    [CONNECTED_HEADER_SIZE..buf_len],
+                                                &mut packet_memory_recv[..],
+                                                timestamp_ns,
+                                            ) else {
+                                                break 'conn;
+                                            };
+                                            let selected_magic2 = *magic2;
+                                            let new_state = new_connected(
+                                                max_pps,
+                                                Some(cipher.clone()),
+                                                *magic1,
+                                                *magic2,
+                                                timestamp_ns,
+                                            );
+                                            if !ring_state.replaced(
+                                                &thread_inner,
+                                                candidate.address(),
+                                                candidate.handshake_hash,
+                                                selected_magic2,
+                                            ) {
+                                                break 'conn;
+                                            }
+                                            if let ConnectionState::SendingServerHello {
+                                                pq: Some(pq_server),
+                                                ..
+                                            } = &candidate.connection_state
+                                            {
+                                                // First AEAD-valid packet: confirmation (§3.3).
+                                                pq_pump.responder.confirm(&pq_server.flight);
+                                                pq_pump.key_cache.put(
+                                                    pq_server.peer.id(),
+                                                    pq_server.peer.blob(),
+                                                );
+                                            }
+                                            candidate.connection_state = new_state;
+                                            // Every old session-owned queue, replay/ACK/CC/MTU/FEC object and budget
+                                            // dies here. Worker completions carry the old budget Arc and cannot match.
+                                            let replacement =
+                                                existing_connection.replacement.take().unwrap();
+                                            *existing_connection = *replacement;
+                                            receive_queue.discard_peer(connection_key);
+                                            preopened = Some((nonce, n));
                                         }
                                     }
                                 }
@@ -12721,8 +12685,7 @@ pub(crate) fn new_reference_pump_with_options(
                                         handshake,
                                     } => {
                                         if first_six_bytes >> 16 == 0xffff_ffff && buf_len >= 6 + 32
-                                        {
-                                            if let Ok(payload_len) = handshake.read_message(
+                                            && let Ok(payload_len) = handshake.read_message(
                                                 &packet_memory_encrypted[6..buf_len],
                                                 &mut packet_memory_recv[..],
                                             ) {
@@ -12789,7 +12752,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                     server_magic2,
                                                 ));
                                             }
-                                        }
                                         break 'conn;
                                     }
                                     ConnectionState::SendingClientHelloPq(attempt) => {
@@ -13993,16 +13955,14 @@ pub(crate) fn new_reference_pump_with_options(
                         // The pooled predicate, once per pass: >= 2 connections data-active.
                         pool_pooled = views.iter().filter(|v| v.active).nth(1).is_some();
                         // At the dissolve the survivor's controller starts at the pool's rate E.
-                        if pool_was_pooled && !pool_pooled {
-                            if let Some(e) = pool_win.pool_handoff_pps() {
-                                let now = monotonic_clock_ns();
-                                for tracking in connections_map.values_mut() {
-                                    let unsent = tracking.unreliable_send_buffer.has_unsent_data();
-                                    if let ConnectionState::Connected(st) = &mut tracking.connection_state {
-                                        if st.data_active(unsent) {
-                                            st.pool_handoff(now, e);
-                                        }
-                                    }
+                        if pool_was_pooled && !pool_pooled
+                            && let Some(e) = pool_win.pool_handoff_pps() {
+                            let now = monotonic_clock_ns();
+                            for tracking in connections_map.values_mut() {
+                                let unsent = tracking.unreliable_send_buffer.has_unsent_data();
+                                if let ConnectionState::Connected(st) = &mut tracking.connection_state
+                                    && st.data_active(unsent) {
+                                    st.pool_handoff(now, e);
                                 }
                             }
                         }
@@ -14032,13 +13992,12 @@ pub(crate) fn new_reference_pump_with_options(
                         // With the gate, each pass starts after the connection that took the
                         // last gated packet, so no connection is systematically served first
                         // (the map's order is fixed).
-                        if gated {
-                            if let Some(i) = gate_last
+                        if gated
+                            && let Some(i) = gate_last
                                 .and_then(|k| send_keys.iter().position(|x| *x == k))
                             {
                                 send_keys.rotate_left(i + 1);
                             }
-                        }
                     }
                     if budget.expired() {
                         return Some(std::time::Instant::now());
@@ -14089,37 +14048,36 @@ pub(crate) fn new_reference_pump_with_options(
                         while i < segment_flush_due.len() {
                             let (key, root) = segment_flush_due[i];
                             let mut more = false;
-                            if let Some(conn) = connections_map.get_mut(&key) {
-                                if let Some(idx) = conn.receive_index.get(root) {
-                                    let slot = &mut conn.unreliable_reassembly[idx];
-                                    while slot.package_id == root
-                                        && slot.segment_flush_pending()
-                                        && std::time::Instant::now() < deadline
+                            if let Some(conn) = connections_map.get_mut(&key)
+                                && let Some(idx) = conn.receive_index.get(root) {
+                                let slot = &mut conn.unreliable_reassembly[idx];
+                                while slot.package_id == root
+                                    && slot.segment_flush_pending()
+                                    && std::time::Instant::now() < deadline
+                                {
+                                    if let Some((message, reservation)) =
+                                        slot.flush_contiguous_segment()
                                     {
-                                        if let Some((message, reservation)) =
-                                            slot.flush_contiguous_segment()
+                                        pump_idle.wake(&key);
+                                        if let ConnectionState::Connected(c) =
+                                            &mut conn.connection_state
                                         {
-                                            pump_idle.wake(&key);
-                                            if let ConnectionState::Connected(c) =
-                                                &mut conn.connection_state
-                                            {
-                                                c.stats.rx_messages_completed += 1;
-                                            }
-                                            if thread_inner.is_reference() {
-                                                receive_queue.push_reserved(
-                                                    key,
-                                                    message,
-                                                    MAX_RECV_QUEUE_BYTES,
-                                                    Some(reservation),
-                                                );
-                                            } else {
-                                                ring_state.message(&thread_inner, key, message);
-                                            }
-                                            break;
+                                            c.stats.rx_messages_completed += 1;
                                         }
+                                        if thread_inner.is_reference() {
+                                            receive_queue.push_reserved(
+                                                key,
+                                                message,
+                                                MAX_RECV_QUEUE_BYTES,
+                                                Some(reservation),
+                                            );
+                                        } else {
+                                            ring_state.message(&thread_inner, key, message);
+                                        }
+                                        break;
                                     }
-                                    more = slot.package_id == root && slot.segment_flush_pending();
                                 }
+                                more = slot.package_id == root && slot.segment_flush_pending();
                             }
                             if more {
                                 i += 1;
@@ -14218,44 +14176,43 @@ pub(crate) fn new_reference_pump_with_options(
                             return Some(std::time::Instant::now());
                         }
                         budget.progressed();
-                        if let Some(conn) = connections_map.get_mut(&key) {
-                            if let ConnectionState::Connected(c) = &mut conn.connection_state {
-                                // An idle incomplete unit or root is kept while there is room: a
-                                // stalled path often delivers its blocks seconds later. Only the
-                                // backstop retires it here; earlier retirement happens on demand
-                                // (`admit_at`, the worker limit, `retire_idle_for_room`).
-                                let grace = OUTAGE_TIMEOUT_NS;
-                                if fec_sweep_root_index == 0 {
-                                    c.stats.fec_decode_timeouts += retire_inactive_fec_workers(
-                                        &mut conn.unreliable_fec,
-                                        current_time_now_ns,
-                                        grace,
-                                        false,
-                                    );
-                                }
-                                let (delivered, done) = sweep_segment_roots_bounded(
-                                    &mut conn.unreliable_reassembly,
-                                    &mut fec_sweep_root_index,
+                        if let Some(conn) = connections_map.get_mut(&key)
+                            && let ConnectionState::Connected(c) = &mut conn.connection_state {
+                            // An idle incomplete unit or root is kept while there is room: a
+                            // stalled path often delivers its blocks seconds later. Only the
+                            // backstop retires it here; earlier retirement happens on demand
+                            // (`admit_at`, the worker limit, `retire_idle_for_room`).
+                            let grace = OUTAGE_TIMEOUT_NS;
+                            if fec_sweep_root_index == 0 {
+                                c.stats.fec_decode_timeouts += retire_inactive_fec_workers(
+                                    &mut conn.unreliable_fec,
                                     current_time_now_ns,
                                     grace,
-                                    sweep_entry_root_checkpoint(&mut budget),
-                                    |message, reservation| {
-                                        if thread_inner.is_reference() {
-                                            receive_queue.push_reserved(
-                                                key,
-                                                message,
-                                                MAX_RECV_QUEUE_BYTES,
-                                                Some(reservation),
-                                            );
-                                        } else {
-                                            ring_state.message(&thread_inner, key, message);
-                                        }
-                                    },
+                                    false,
                                 );
-                                c.stats.rx_messages_completed += delivered;
-                                if !done {
-                                    return Some(std::time::Instant::now());
-                                }
+                            }
+                            let (delivered, done) = sweep_segment_roots_bounded(
+                                &mut conn.unreliable_reassembly,
+                                &mut fec_sweep_root_index,
+                                current_time_now_ns,
+                                grace,
+                                sweep_entry_root_checkpoint(&mut budget),
+                                |message, reservation| {
+                                    if thread_inner.is_reference() {
+                                        receive_queue.push_reserved(
+                                            key,
+                                            message,
+                                            MAX_RECV_QUEUE_BYTES,
+                                            Some(reservation),
+                                        );
+                                    } else {
+                                        ring_state.message(&thread_inner, key, message);
+                                    }
+                                },
+                            );
+                            c.stats.rx_messages_completed += delivered;
+                            if !done {
+                                return Some(std::time::Instant::now());
                             }
                         }
                         fec_sweep_keys.pop_front();
@@ -14440,7 +14397,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
-                                                &hello_packet_payload,
+                                                hello_packet_payload,
                                                 Dscp::Af21,
                                                 false,
                                             )
@@ -14466,7 +14423,7 @@ pub(crate) fn new_reference_pump_with_options(
                                                 socket, source,
                                                 connection_tracking_data.other_ip,
                                                 connection_tracking_data.other_port,
-                                                &hello_packet_payload,
+                                                hello_packet_payload,
                                                 Dscp::Af21,
                                                 false,
                                             )
@@ -14760,8 +14717,8 @@ pub(crate) fn new_reference_pump_with_options(
                                                     current_time_now_ns,
                                                     &cc,
                                                 );
-                                                if trigger {
-                                                    if apply_loss_congestion(
+                                                if trigger
+                                                    && apply_loss_congestion(
                                                         state,
                                                         send_time,
                                                         current_time_now_ns,
@@ -14782,7 +14739,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                             },
                                                         );
                                                     }
-                                                }
                                                 assert!(
                                                     state.packets_in_flight > 0,
                                                     "packets_in_flight underflow"
@@ -14809,8 +14765,7 @@ pub(crate) fn new_reference_pump_with_options(
                                             != 0;
                                         if state.packets_waiting_ack_tail
                                             >= state.outage.ignore_loss_before_seq
-                                        {
-                                            if let Some(a) = &mut connection_tracking_data
+                                            && let Some(a) = &mut connection_tracking_data
                                                 .unreliable_send_buffer
                                                 .fec_adaptive
                                             {
@@ -14820,7 +14775,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                     current_time_now_ns,
                                                 );
                                             }
-                                        }
                                         state.recovery.packet_finalized(
                                             state.packets_waiting_ack_tail, lost,
                                         );
@@ -15206,7 +15160,7 @@ pub(crate) fn new_reference_pump_with_options(
                                 conn.unreliable_send_buffer
                                     .queues
                                     .iter()
-                                    .map(|q| q.queue_bytes_filled as usize)
+                                    .map(|q| q.queue_bytes_filled)
                                     .sum::<usize>(),
                             );
                             if conn.is_connected() {
@@ -15268,11 +15222,11 @@ pub(crate) fn new_reference_pump_with_options(
                             let mut include = |due| {
                                 conn_due = conn_due.min(next_service_deadline(now, due));
                             };
-                                if let Some(candidate) = &conn.replacement {
-                                    if let ConnectionState::SendingServerHello {
-                                        last_sent_time_ns,
-                                        ..
-                                    } = &candidate.connection_state
+                                if let Some(candidate) = &conn.replacement
+                                    && let ConnectionState::SendingServerHello {
+                                    last_sent_time_ns,
+                                    ..
+                                } = &candidate.connection_state
                                     {
                                         include(last_sent_time_ns.saturating_add(2_500_000_001));
                                         include(
@@ -15281,7 +15235,6 @@ pub(crate) fn new_reference_pump_with_options(
                                                 .saturating_add(REPLACEMENT_LIFETIME_NS + 1),
                                         );
                                     }
-                                }
                                 let cipher = match &conn.connection_state {
                                     ConnectionState::Connected(c) => c.cipher.as_ref(),
                                     ConnectionState::SendingServerHello { cipher, .. } => Some(cipher),
@@ -15406,7 +15359,7 @@ pub(crate) fn new_reference_pump_with_options(
                                     conn.unreliable_send_buffer
                                         .queues
                                         .iter()
-                                        .map(|q| q.queue_bytes_filled as usize)
+                                        .map(|q| q.queue_bytes_filled)
                                         .sum::<usize>(),
                                 );
                             } else {
@@ -15585,8 +15538,8 @@ fn udp_send_with_congestion_and_dscp(
     dscp: Dscp,
     ecn_signal: bool,
 ) -> SendAttempt {
-    let r = crate::native_sockets::udp_send_with_congestion_and_dscp(udp_socket, dst_ip6, dst_port, payload, dscp, ecn_signal);
-    r
+    
+    crate::native_sockets::udp_send_with_congestion_and_dscp(udp_socket, dst_ip6, dst_port, payload, dscp, ecn_signal)
 }
 const OUTAGE_ACK_SILENCE_NS: u64 = 2_000_000_000;
 const OUTAGE_TIMEOUT_NS: u64 = 120_000_000_000;
@@ -16128,10 +16081,9 @@ fn commit_connected_send(
     let srtt = if state.RTT_mean == u16::MAX { 0 } else { state.RTT_mean as u64 * 100_000 };
     let limited = state.is_app_limited || state.outage.since_ns.is_some();
     state.risk_send.sent(sent, srtt, limited);
-    if !buf.target_copy_pending() || state.deferred_tu.is_some_and(|tu| tu >= state.current_tu) {
-        if let Some(tu) = state.deferred_tu.take() {
-            state.apply_effective_tu(tu, sent);
-        }
+    if (!buf.target_copy_pending() || state.deferred_tu.is_some_and(|tu| tu >= state.current_tu))
+        && let Some(tu) = state.deferred_tu.take() {
+        state.apply_effective_tu(tu, sent);
     }
     state.max_in_flight_since_last_print = state
         .max_in_flight_since_last_print
@@ -16272,8 +16224,8 @@ fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &Co
                 if state.is_app_limited {
                     state.app_limit_time_offset = first_t;
                 }
-            } else if old_k > 0 && new_k > 0 {
-                if let Some(hi) = rtt_reanchor_age(
+            } else if old_k > 0 && new_k > 0
+                && let Some(hi) = rtt_reanchor_age(
                     current_t,
                     state.congestion_event_rate_upps,
                     old_k,
@@ -16286,7 +16238,6 @@ fn update_connection_rtt(state: &mut ConnectionStateConnected, now: u64, cc: &Co
                         state.app_limit_time_offset = hi;
                     }
                 }
-            }
         }
     }
 }
@@ -18076,7 +18027,7 @@ mod tests {
         assert!(fec[3].admission_refused && !fec[3].in_use());
         let now = 12 * SEC + 500_000_000;
         // ...units idle for less than the grace are never taken...
-        assert!(retire_idle_for_room(&mut plain, &mut fec, now, 3 * SEC) == false);
+        assert!(!retire_idle_for_room(&mut plain, &mut fec, now, 3 * SEC));
         // ...and with the grace passed, the oldest idle unit (1) is retired for it.
         assert!(retire_idle_for_room(&mut plain, &mut fec, now, 2 * SEC));
         assert!(matches!(fec[0].state, FecRecvState::Done));
@@ -18504,7 +18455,7 @@ mod tests {
             let mut small = Vec::new();
             let mut t = start;
             while t < start + outage_ms * 1_000_000 {
-                let bytes = if seq % 2 == 0 { current } else { MIN_TU };
+                let bytes = if seq.is_multiple_of(2) { current } else { MIN_TU };
                 r.sent(seq, bytes, t, false, true);
                 if bytes == MIN_TU {
                     small.push(seq);

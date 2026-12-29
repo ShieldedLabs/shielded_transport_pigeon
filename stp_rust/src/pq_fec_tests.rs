@@ -282,7 +282,7 @@ fn pq_piece_trains_at_the_handshake_tu() {
             }
             Some(PieceKind::Continuation { gap }) => {
                 assert_eq!(gap, 1);
-                assert!(used >= 1 + 362, "continuation used {used}");
+                assert!(used > 362, "continuation used {used}");
                 conts += 1;
                 pos += 1;
             }
@@ -326,7 +326,7 @@ fn pq_piece_trains_at_the_handshake_tu() {
     assert!(added >= k && added - joined as usize <= 2, "added {added} joined {joined} K {k}");
     // Every whole train holds its first piece then completes on the continuation; train 7 holds its first
     // piece forever, train 4's lone continuation is dropped or held.
-    assert!(held >= joined + 1 && held <= joined + 2, "held {held} joined {joined}");
+    assert!(held > joined && held <= joined + 2, "held {held} joined {joined}");
     assert!(done, "the joined symbols decode the message");
     let mut out = vec![0u8; message.len()];
     assert!(dec.unwrap().recover_into(&mut out));

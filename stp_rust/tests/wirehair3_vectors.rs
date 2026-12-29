@@ -104,7 +104,7 @@ fn parse(path: &Path) -> Vector {
 /// Checks one vector file; returns Err(description) on the first mismatch.
 fn check_vector(path: &Path) -> Result<bool, String> {
     let v = parse(path);
-    if v.s % 64 != 0 || v.k > 60000 {
+    if !v.s.is_multiple_of(64) || v.k > 60000 {
         return Ok(false);
     }
     let desc = Descriptor::new(v.len, v.s, v.seed).map_err(|e| format!("descriptor: {e}"))?;
@@ -225,7 +225,7 @@ fn random_round_trips() {
             1 => 17 + rng.below(240),
             2 => 257 + rng.below(1800),
             _ => 2 + rng.below(64),
-        } as u64;
+        };
         let s = 64 * (1 + rng.below(6)) as u32;
         let len = (k - 1) * s as u64 + 1 + rng.below(s as u64);
         let seed = rng.next() as u32;

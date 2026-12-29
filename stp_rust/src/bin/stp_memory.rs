@@ -20,7 +20,7 @@ impl Peer {
         let key = new_keypair_from_connect_magic1(magic).unwrap();
         let prologue = &magic.to_le_bytes()[..6];
         let mut hs = shielded_transport_pigeon::helpers::noise_initiator(
-            &params,
+            params,
             prologue,
             &key.private,
             &server.public,
@@ -307,15 +307,14 @@ fn pressure(server_key: IdentityKeyPair, seconds: usize, size: usize) {
             server_wanted = p.current_connections;
             received += p.received_unreliable_messages.len();
         }
-        if pending.is_empty() {
-            if let Some(k) = key {
-                pending.push((
-                    k,
-                    0,
-                    shielded_transport_pigeon::native_sockets::Dscp::BestEffort,
-                    vec![7; size],
-                ));
-            }
+        if pending.is_empty()
+            && let Some(k) = key {
+            pending.push((
+                k,
+                0,
+                shielded_transport_pigeon::native_sockets::Dscp::BestEffort,
+                vec![7; size],
+            ));
         }
         let p = service_connections(
             &client,

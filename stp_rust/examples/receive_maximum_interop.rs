@@ -35,7 +35,7 @@ fn main() {
     );
     let start = Instant::now();
     let log = |s: String| println!("{:6} ms {s}", start.elapsed().as_millis());
-    let mut step = |pump: &mut Pump, ep: &mut LockfreeEndpoint, d: Duration| {
+    let step = |pump: &mut Pump, ep: &mut LockfreeEndpoint, d: Duration| {
         let until = Instant::now() + d;
         let mut events = Vec::new();
         while Instant::now() < until {

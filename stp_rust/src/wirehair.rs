@@ -127,8 +127,8 @@ pub mod gf256 {
         }
         t
     }
-    const MUL_CONST: [u8; 65536] = build_muldiv(false);
-    const DIV_CONST: [u8; 65536] = build_muldiv(true);
+    static MUL_CONST: [u8; 65536] = build_muldiv(false);
+    static DIV_CONST: [u8; 65536] = build_muldiv(true);
     pub static MUL_TABLE: [u8; 65536] = MUL_CONST;
     pub static DIV_TABLE: [u8; 65536] = DIV_CONST;
     const fn build_inv() -> [u8; 256] {
@@ -758,7 +758,7 @@ pub fn encoder_create_profile(
 ) -> Result<Codec, WirehairResult> {
     if start
         .checked_add(len)
-        .map_or(true, |end| end > message.len())
+        .is_none_or(|end| end > message.len())
     {
         return Err(WirehairResult::InvalidInput);
     }

@@ -125,7 +125,7 @@ impl DirectForm {
             if c != super::prf::SENTINEL {
                 xor_frow(mask, &self.fbits, self.n, self.uw, c as usize);
                 if self.col_state[c as usize] != INACTIVE {
-                    tape.push_src(c as u32);
+                    tape.push_src(c);
                 }
             }
         }
@@ -565,9 +565,9 @@ impl PlanJob {
                         let (b, e) = (g.pre.offsets[r] as usize, g.pre.offsets[r + 1] as usize);
                         let mut x = 0u32;
                         for &c in &g.pre.cols[b..e] {
-                            ws.row_cols.push(c as u32);
+                            ws.row_cols.push(c);
                             ws.col_off[c as usize + 1] += 1;
-                            x ^= c as u32;
+                            x ^= c;
                         }
                         debug_assert!(e - b < DEAD as usize);
                         ws.row_hot.push(((e - b) as u64) << 32 | x as u64);
@@ -1354,7 +1354,7 @@ impl PlanJob {
                         let at = tape.begin(false, tape.out0 + i as u32);
                         for &c in &ws.out_cols[i * sd..(i + 1) * sd] {
                             if c != super::prf::SENTINEL && ws.col_state[c as usize] != INACTIVE {
-                                tape.push_src(c as u32);
+                                tape.push_src(c);
                             }
                         }
                         for (w, &word) in ws.out_mask[i * uw..(i + 1) * uw].iter().enumerate() {

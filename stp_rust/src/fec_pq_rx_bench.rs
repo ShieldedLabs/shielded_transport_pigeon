@@ -43,7 +43,7 @@ fn pq_rx_decode_bench() {
         for rep in 0..reps {
             // Pockets: small K one window over the unit, large K three windows.
             let mut lost = vec![false; k];
-            let mut y = 0x5eed ^ rep as u64 * 7919 + 1;
+            let mut y = 0x5eed ^ (rep as u64 * 7919 + 1);
             let windows = if k < 64 { 1 } else { 3 };
             for w in 0..windows {
                 let n = 30 + (rng(&mut y) % 11) as usize;

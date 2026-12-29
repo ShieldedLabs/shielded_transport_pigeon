@@ -171,14 +171,13 @@ pub mod ack {
             if old_highest.is_some_and(|h| seq < h.saturating_sub(HISTORY_BITS - 1)) {
                 return false;
             }
-            if let Some(h) = old_highest {
-                if seq > h {
-                    if seq - h >= HISTORY_BITS {
-                        self.history.fill(0);
-                    } else {
-                        for s in h + 1..=seq {
-                            self.history[(s % HISTORY_BITS / 64) as usize] &= !(1 << (s % 64));
-                        }
+            if let Some(h) = old_highest
+                && seq > h {
+                if seq - h >= HISTORY_BITS {
+                    self.history.fill(0);
+                } else {
+                    for s in h + 1..=seq {
+                        self.history[(s % HISTORY_BITS / 64) as usize] &= !(1 << (s % 64));
                     }
                 }
             }
@@ -316,10 +315,9 @@ pub mod ack {
         pub fn sent(&mut self, now: u64) {
             self.pending = 0;
             self.last_ack_ns = Some(now);
-            if let Some((page, repeats, _)) = self.feedback_pages.pop_front() {
-                if repeats > 1 {
-                    self.feedback_pages.push_back((page, repeats - 1, false));
-                }
+            if let Some((page, repeats, _)) = self.feedback_pages.pop_front()
+                && repeats > 1 {
+                self.feedback_pages.push_back((page, repeats - 1, false));
             }
         }
         pub fn feedback_deadline(&self, now: u64) -> u64 {
