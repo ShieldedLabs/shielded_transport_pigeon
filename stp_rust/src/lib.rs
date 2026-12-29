@@ -46,3 +46,27 @@ use native_sockets::platform;
 use stp::congestion::{ship, startup};
 pub use wire::{ack, receive_memory, sequence};
 use wire::{encoding, mtu_recovery};
+
+/// Entry points for the targets in `fuzz/`. Only built by `cargo fuzz`.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz {
+    /// Every decoder that takes bytes straight from a peer.
+    pub fn datagram(data: &[u8]) {
+        let _ = crate::pq_wire::decode_client_hello_fragment(data);
+        let _ = crate::pq_wire::decode_server_hello_fragment(data);
+        let _ = crate::pq_wire::decode_key_fetch_request(data);
+        let _ = crate::pq_wire::decode_key_fetch_response_fragment(data);
+    }
+
+    /// Walk a decrypted payload frame by frame.
+    pub fn frames(data: &[u8]) {
+        for read in [crate::stp::read_frame, crate::stp::read_frame_pq] {
+            let mut rest = data;
+            while let Some((_, used)) = read(rest) {
+                assert!(used > 0 && used <= rest.len());
+                rest = &rest[used..];
+            }
+        }
+    }
+}
