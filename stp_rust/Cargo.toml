@@ -23,7 +23,7 @@ chacha20_09 = { package = "chacha20", version = "=0.9.1" }
 poly1305 = "=0.8.0"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cosmo)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(cosmo)', 'cfg(fuzzing)'] }
 
 # ChaCha20-Poly1305 (crypto::aead): on aarch64 and x86_64 the chacha20 0.10 core
 # (NEON / AVX2) plus our Poly1305 (src/crypto_poly1305.rs); elsewhere
