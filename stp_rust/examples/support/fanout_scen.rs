@@ -692,8 +692,8 @@ fn idle_run(cfg: Cfg) {
         }
         if let Some(pull) = hub.try_protocol_stats()
             && let Some((_, st)) = pull.connection_stats.iter().find(|(k, _)| *k == k0) {
-                s.hub_s.push((now_ns(), *st));
-            }
+            s.hub_s.push((now_ns(), *st));
+        }
         while let Some(ev) = hub.try_recv() {
             match ev {
                 Event::Connected { .. } => s.up += 1,
@@ -712,8 +712,8 @@ fn idle_run(cfg: Cfg) {
         if let Some(p) = peer0.as_mut() {
             if let Some(pull) = p.try_protocol_stats()
                 && let Some((_, st)) = pull.connection_stats.first() {
-                    s.p0_s.push((now_ns(), *st));
-                }
+                s.p0_s.push((now_ns(), *st));
+            }
             while let Some(ev) = p.try_recv() {
                 if let Event::Connected { peer, .. } = ev {
                     s.hubkey0 = Some(peer);

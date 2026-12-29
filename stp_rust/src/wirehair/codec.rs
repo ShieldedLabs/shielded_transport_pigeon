@@ -2378,12 +2378,12 @@ impl Codec {
             self.input_allocated = size_bytes;
         } else if let InputSource::Owned(v) = &mut self.input
             && !reuse_resize(v, size_bytes as usize) {
-                *v = Vec::new();
-                match try_zeroed::<u8>(size_bytes as usize) {
-                    Some(nv) => *v = nv,
-                    None => return false,
-                }
+            *v = Vec::new();
+            match try_zeroed::<u8>(size_bytes as usize) {
+                Some(nv) => *v = nv,
+                None => return false,
             }
+        }
         true
     }
     fn free_input(&mut self) {
@@ -2822,9 +2822,9 @@ impl Codec {
             (self.block_count as u64 - 1) * self.block_bytes as u64 + self.input_final_bytes as u64;
         if let InputSource::Shared { data, start, len } = &message
             && start.checked_add(*len).is_none_or(|end| end > data.len()) {
-                self.mode = Mode::Failed;
-                return R::InvalidInput;
-            }
+            self.mode = Mode::Failed;
+            return R::InvalidInput;
+        }
         if (message.bytes().len() as u64) < message_bytes {
             self.mode = Mode::Failed;
             return R::InvalidInput;

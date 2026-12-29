@@ -854,9 +854,9 @@ fn send(a: &Args) {
         let p = poll(&handle, &mut outbox, &mut wanted);
         if let Some((_, st)) = p.connection_stats.iter().find(|(k, _)| *k == key)
             && st.udp_payload_tu != observed_tu {
-                observed_tu = st.udp_payload_tu;
-                tu_changed = Instant::now();
-            }
+            observed_tu = st.udp_payload_tu;
+            tu_changed = Instant::now();
+        }
         if warm_start.elapsed() >= Duration::from_secs(1) && tu_changed.elapsed() >= stable_for {
             break;
         }

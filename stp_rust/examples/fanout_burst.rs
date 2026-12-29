@@ -533,9 +533,9 @@ fn shaper_loop(
                             }
                             if let Some(ph) = bad_phase[i]
                                 && cfg.bad_peer_delay_ns > 0 && ((t - t_begin + ph) / 2_000_000_000) % 2 == 1 {
-                                    bad.push((arrive + cfg.delay_ns + cfg.bad_peer_delay_ns, i, copy(&mut spare)));
-                                    continue;
-                                }
+                                bad.push((arrive + cfg.delay_ns + cfg.bad_peer_delay_ns, i, copy(&mut spare)));
+                                continue;
+                            }
                             if slow {
                                 pfwd[i].push_back((arrive + cfg.delay_ns, copy(&mut spare)));
                                 pfwd_len += 1;
@@ -1242,11 +1242,11 @@ fn run(cfg: Cfg) {
             }
             if let Event::Message { data, .. } = ev
                 && data.len() >= 24 {
-                    let (magic, seq, peer, s) = hdr(&data);
-                    if magic == MAGIC_ECHO && !echo_is_repeat(&data) {
-                        echo_lat.push((seq, peer, now_ns().saturating_sub(s)));
-                    }
+                let (magic, seq, peer, s) = hdr(&data);
+                if magic == MAGIC_ECHO && !echo_is_repeat(&data) {
+                    echo_lat.push((seq, peer, now_ns().saturating_sub(s)));
                 }
+            }
         }
         std::thread::sleep(Duration::from_millis(1));
     }

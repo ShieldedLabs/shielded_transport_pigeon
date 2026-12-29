@@ -560,8 +560,8 @@ fn find_fixup(table: &[u16], n: u32) -> Option<u8> {
 pub fn get_dense_seed(n: u32, dense_count: u32) -> u16 {
     if let Some(seed) = find_fixup(&DENSE_SEED_FIXUPS, n)
         && dense_count == get_dense_count(n) as u32 {
-            return seed as u16;
-        }
+        return seed as u16;
+    }
     get_dense_seed_pre_fixup(n, dense_count)
 }
 pub fn get_peel_seed_pre_fixup(n: u32) -> u16 {

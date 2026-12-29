@@ -309,13 +309,13 @@ fn pressure(server_key: IdentityKeyPair, seconds: usize, size: usize) {
         }
         if pending.is_empty()
             && let Some(k) = key {
-                pending.push((
-                    k,
-                    0,
-                    shielded_transport_pigeon::native_sockets::Dscp::BestEffort,
-                    vec![7; size],
-                ));
-            }
+            pending.push((
+                k,
+                0,
+                shielded_transport_pigeon::native_sockets::Dscp::BestEffort,
+                vec![7; size],
+            ));
+        }
         let p = service_connections(
             &client,
             NetworkThreadPush {

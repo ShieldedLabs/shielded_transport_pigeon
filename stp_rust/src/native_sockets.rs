@@ -201,8 +201,8 @@ pub(crate) fn source_failures() -> u64 {
 fn note_source_failure(attempt: &SendAttempt, pinned: bool, not_available: i32, invalid: i32) {
     if let Some(error) = attempt.error
         && (error == not_available || (pinned && error == invalid)) {
-            SOURCE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        SOURCE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct SendAttempt {

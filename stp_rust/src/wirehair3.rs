@@ -589,8 +589,8 @@ impl<'a> Encoder<'a> {
         let mut job = EncoderPlanJob::new(desc)?;
         if let std::borrow::Cow::Owned(p) = plan
             && let Some(t) = p.tape.and_then(|t| std::sync::Arc::try_unwrap(t).ok()) {
-                job.recycle_tape(t);
-            }
+            job.recycle_tape(t);
+        }
         let plan = loop {
             let mut budget = i64::MAX;
             if let Some(r) = job.run_units(&mut budget) {

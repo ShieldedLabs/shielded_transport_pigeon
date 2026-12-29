@@ -289,9 +289,9 @@ impl Window {
     pub fn quiet(&mut self, key: u64) {
         if let Some(c) = self.conns.get_mut(&key)
             && !c.quiet {
-                c.quiet = true;
-                self.quiet_n += 1;
-            }
+            c.quiet = true;
+            self.quiet_n += 1;
+        }
     }
     pub fn pass_quiet(
         &mut self,

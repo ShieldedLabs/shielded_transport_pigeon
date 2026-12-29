@@ -422,10 +422,10 @@ impl Probe {
         let stamp = self.stamp();
             if let Some(watch) = &mut self.watch
                 && watch.poll() {
-                    self.totals.hits += 1;
-                    self.hit_at = Some(Instant::now());
-                    println!("{} watch hit #{}", stamp, self.totals.hits);
-                }
+                self.totals.hits += 1;
+                self.hit_at = Some(Instant::now());
+                println!("{} watch hit #{}", stamp, self.totals.hits);
+            }
             if let Some((ep, _, _)) = &mut self.server {
                 while let Some(event) = ep.try_recv() {
                     match event {

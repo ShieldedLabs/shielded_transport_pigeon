@@ -506,9 +506,9 @@ impl Decoder {
             }
             if i < self.replay
                 && let Some(dec) = &mut self.dec {
-                    // A solve already running does not take it; a later attempt does.
-                    Self::register(dec, id)?;
-                }
+                // A solve already running does not take it; a later attempt does.
+                Self::register(dec, id)?;
+            }
         } else {
             if self.done {
                 return Ok(Push::Done);

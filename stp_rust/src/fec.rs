@@ -3253,8 +3253,8 @@ pub mod target_validation {
             }
             if let Some((h, dh)) = hi
                 && h == lo + 1 {
-                    return Ok((h, dlo, dh));
-                }
+                return Ok((h, dlo, dh));
+            }
             steps += 1;
             let top = hi.map_or(cap, |(h, _)| h - 1);
             let secant = match pts {

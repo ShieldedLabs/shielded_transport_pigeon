@@ -173,14 +173,14 @@ pub mod ack {
             }
             if let Some(h) = old_highest
                 && seq > h {
-                    if seq - h >= HISTORY_BITS {
-                        self.history.fill(0);
-                    } else {
-                        for s in h + 1..=seq {
-                            self.history[(s % HISTORY_BITS / 64) as usize] &= !(1 << (s % 64));
-                        }
+                if seq - h >= HISTORY_BITS {
+                    self.history.fill(0);
+                } else {
+                    for s in h + 1..=seq {
+                        self.history[(s % HISTORY_BITS / 64) as usize] &= !(1 << (s % 64));
                     }
                 }
+            }
             let word = &mut self.history[(seq % HISTORY_BITS / 64) as usize];
             let mask = 1 << (seq % 64);
             if *word & mask != 0 {
@@ -317,8 +317,8 @@ pub mod ack {
             self.last_ack_ns = Some(now);
             if let Some((page, repeats, _)) = self.feedback_pages.pop_front()
                 && repeats > 1 {
-                    self.feedback_pages.push_back((page, repeats - 1, false));
-                }
+                self.feedback_pages.push_back((page, repeats - 1, false));
+            }
         }
         pub fn feedback_deadline(&self, now: u64) -> u64 {
             if self.feedback_pages.is_empty() {
