@@ -457,7 +457,7 @@ pub(crate) mod netlink {
 }
 
 /// macOS PF_ROUTE and kernel-event message parsing, from Apple's xnu headers
-/// (https://github.com/apple-oss-distributions/xnu): bsd/net/route.h, bsd/net/if.h, bsd/sys/kern_event.h,
+/// (<https://github.com/apple-oss-distributions/xnu>): bsd/net/route.h, bsd/net/if.h, bsd/sys/kern_event.h,
 /// bsd/net/net_kev.h, bsd/net/if_var.h, bsd/netinet6/in6_var.h, bsd/netinet/in_var.h.
 #[allow(dead_code)]
 pub(crate) mod darwin {

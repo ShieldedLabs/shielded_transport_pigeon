@@ -246,7 +246,7 @@ enum JobState {
     Failed,
 }
 /// Builds an [`Encoder`] in bounded steps on the caller's thread. Small K use a cached plan and finish in the first
-/// step; larger K run a Wirehair V3 [`w3::EncoderJob`] under the caller's [`crate::wirehair::EncodeBudget`].
+/// step; larger K run a Wirehair V3 [`w3::EncoderJob`] under the caller's `crate::wirehair::EncodeBudget`.
 pub struct EncodeJob {
     // Field order matters: `state` may borrow `message`.
     state: JobState,
@@ -365,7 +365,7 @@ pub const INLINE_SOLVE_BYTES: usize = 256 << 10;
 /// Systematic ids one [`Decoder::run`] step registers with the solver (no data moves:
 /// each is a few stores, about 2 ns).
 const REGISTER_STEP_IDS: usize = 16 << 10;
-/// A small unit (K <= [`SYM_MAX_K`]) is solved inside [`Decoder::add`] only while its
+/// A small unit (K <= `SYM_MAX_K`) is solved inside [`Decoder::add`] only while its
 /// coefficient-vector decode, about 90 us plus 45 us per MiB of `missing * rows * S`
 /// output sums on an Apple M core, stays near 180 us: `missing * K * S` at most this.
 /// A heavier one goes to the decode service, which writes the sums in bounded steps.
