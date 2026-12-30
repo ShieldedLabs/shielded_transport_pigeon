@@ -275,7 +275,7 @@ dependencies = [
 [[package]]
 name = "hqc-kem"
 version = "0.1.0-rc.3-shielded"
-source = "git+https://github.com/ShieldedLabs/KEMs?branch=hqc-v5.1.0#f20b1b7106da94b4c7e7e7edb1e0fcd32ab90c5d"
+source = "git+https://github.com/ShieldedLabs/KEMs?rev=f20b1b7106da94b4c7e7e7edb1e0fcd32ab90c5d#f20b1b7106da94b4c7e7e7edb1e0fcd32ab90c5d"
 dependencies = [
  "ctutils",
  "rand",
