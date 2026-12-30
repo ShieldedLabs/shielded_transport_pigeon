@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-/// A pump on a free localhost port listening with a fresh IK identity: (pump, endpoint,
+/// A pump on a free localhost port listening with a fresh pqIK3 identity: (pump, endpoint,
 /// identity, the identity's address).
 pub fn setup() -> (Pump, LockfreeEndpoint, IdentityKeyPair, STPAddress) {
     setup_with(RingConfig::default(), 2_000_000)
@@ -17,8 +17,8 @@ pub fn setup_with(
     let probe = std::net::UdpSocket::bind("[::1]:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
-    let key =
-        new_keypair_from_connect_magic1(CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b).unwrap();
+    let key = new_keypair().unwrap();
+    assert_eq!(key.magic1, CONNECT_MAGIC1_PQ3);
     let address = STPAddress::from(std::net::Ipv6Addr::LOCALHOST, port, &key);
     let (pump, mut endpoint) = new_pump_with_options(
         port,

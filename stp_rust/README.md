@@ -37,6 +37,11 @@ cargo run --release --example lockfree_game
 cargo run --release --example peer_isolation
 ```
 
+New identities from `stp::new_keypair()` use pqIK3. To use Noise IK, explicitly
+select `CONNECT_MAGIC1_Noise_IK_25519_ChaChaPoly_BLAKE2b` with
+`stp::new_keypair_from_connect_magic1`. The destination address still selects the
+handshake; existing addresses do not change and there is no automatic fallback.
+
 Requires Rust with edition 2024 support. The first two examples show the supported
 driving styles, and `peer_isolation` is the regression example that shows fast-peer
 delivery while another peer is slow; the [API guide](docs/rings-api.html) covers ownership,
@@ -44,7 +49,7 @@ backpressure and configuration.
 
 ```rust
 use shielded_transport_pigeon::pump::port::lockfree::*;
-// setup(): new_keypair_from_connect_magic1(..), STPAddress::from(..),
+// setup(): stp::new_keypair(), STPAddress::from(..),
 //          new_pump_with_options(..) -> (Pump, LockfreeEndpoint), try_listen(&key)
 let (pa, mut a, key_a, _) = setup();
 let (pb, mut b, _, address) = setup();

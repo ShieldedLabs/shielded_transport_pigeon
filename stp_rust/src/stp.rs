@@ -373,6 +373,12 @@ pub const MIN_SECRET_KEY_SIZE: usize = 32;
 pub const MIN_PUBLIC_KEY_SIZE: usize = 32;
 pub const MAX_SECRET_KEY_SIZE: usize = 8000;
 pub const MAX_PUBLIC_KEY_SIZE: usize = 8000;
+/// Generates a new identity using STP's default handshake, pqIK3.
+/// Use `new_keypair_from_connect_magic1` to explicitly select Noise IK.
+pub fn new_keypair() -> Option<IdentityKeyPair> {
+    new_keypair_from_connect_magic1(CONNECT_MAGIC1_PQ3)
+}
+
 pub fn new_keypair_from_connect_magic1(magic1: u64) -> Option<IdentityKeyPair> {
     if magic1 == CONNECT_MAGIC1_PQ3 {
         let seed = crate::helpers::crypto_random().ok()?;
