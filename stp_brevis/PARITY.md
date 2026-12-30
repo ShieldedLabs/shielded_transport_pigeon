@@ -36,7 +36,7 @@ locations), **missing**. Rust paths are `stp_rust/src/`, Brevis paths
 | TU discovery: 1204 startup trial, 1452 promotion, 1472 probe, 500 ms floor | stp.rs:18086 | fec/recovery.lbc:7,104 | same (relay traces: identical probe times) |
 | Receive moderation | stp.rs:2901 | linux/frame.lbc (frame_rx_hold) | same |
 | Network watch, source change | netwatch.rs, stp.rs:7205 | pump/linux_netwatch.lbc | same on Linux; Serenum has no netwatch |
-| Wirehair V2 (IK) / V3 K001 (PQ) codecs | wirehair.rs, wirehair3.rs | wirehair/, wirehair3/ | same output (codec tests); V3 solver workspace differs (row below) |
+| Wirehair V2 (IK) / V3 K002 (PQ) codecs | wirehair.rs, wirehair3.rs | wirehair/, wirehair3/ | same output (codec tests); V3 solver workspace differs (row below) |
 | Send window: packets waiting for ACK | stp.rs:1689 PACKETS_WAITING_ACK_CAPACITY 262144, PacketTags pages of 256 allocated on demand (stp.rs:3715-3770) | context.lbc:64 default tags 2048 flat per queue, gates connection.lbc tag_capacity | **fixed** b7ac5c0: default 262144, send/repair.lbc Stp_Send_Tag_Pages 256-tag chunks from the context memory, freed 512 sequences behind the ordered tail |
 | Fixed tables: replay history, CC pending/lost bits, send-time bands, RX reorder, SR ids, retain slots, plaintext ranges, CC events, ACK holes, replacements, hello backlog | wire.rs:4, stp.rs:8142, 8665, 1741, 1702, 2740, 1690, 16126 | sequence.lbc:31 [4096]n64, connection_cc.lbc:51, statistics.lbc:136, STP_SR_ID_WINDOW 768, queue.lbc:89 4096, STP_RX_PLAIN_RANGES_MAX 8192, [64] events, [16] holes | same sizes |
 | ACK feedback pages | wire.rs:205 VecDeque trimmed to the HISTORY_BITS floor | ack.lbc:52 [276] pages (262144/960 + 2) | same bound |
@@ -195,7 +195,7 @@ and the Rust<->Rust 10.2 s was a measurement artifact; see O1 for the honest num
   in `git log ff2a99b..7cdbde5` (Wirehair V3 and PQ FEC, risk model IK/PQ, loss
   anchor cap 7754530, pacing batches 0554cbe/9361d65, netwatch once per ms 2eda6c0,
   receive moderation b85a745/4e1fed8, startup retention e7d4f88..7abfb2d, PQ TU 448
-  8a40158, WHV3K001 77129d7, early ACK, ECN). All of these have since been ported: see the table
+  8a40158, WHV3K002 77129d7, early ACK, ECN). All of these have since been ported: see the table
   (PQ TU 448 8a40158 only with the startup geometry hold, 0ff7628; it was missing until then).
 - Import fixes: test ports moved into 42000-42999 (api_listen 421xx, pq_api 422xx,
   api_two_identities 42301, association_race 42411/2); build comments rewritten for

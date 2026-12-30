@@ -247,7 +247,7 @@ type Wh3PeelState struct {
     parent Wh3VecU32 // i32 values stored as u32
     next Wh3VecU32   // i32 values stored as u32
     val Wh3VecU32
-    bucket [24]sint64
+    bucket [64]sint64
     peak uint64
     live Wh3VecU32
     live_ready bool
@@ -305,7 +305,10 @@ func wh3_peel_kill(st *Wh3PeelState, ws *Wh3Workspace, v uint64) uint64 {
                 st.parent.p[ra] = (wh3_par(st, ra) + wh3_par(st, rb)).(uint32)
                 st.parent.p[rb] = ra.(uint32)
                 var sz = (0 - wh3_par(st, ra)).(uint64)
-                var bh = 64 - wh3_clz(sz)
+                var raw_bh uint64 = 42 + 64 - wh3_clz(sz)
+                if sz < 48 { raw_bh = sz }
+                var bh = raw_bh
+                if bh >= 64 { bh = 63 }
                 var node = st.next.n
                 wh3_v32_push(*st.next, st.bucket[bh].(uint32))
                 wh3_v32_push(*st.val, ra.(uint32))
@@ -317,12 +320,12 @@ func wh3_peel_kill(st *Wh3PeelState, ws *Wh3Workspace, v uint64) uint64 {
     return (ws.col_off.p[v + 1] - ws.col_off.p[v]).(uint64)
 }
 
-// Main peel loop: 1 finished, 0 inactive count exceeded ucap, -1 to continue.
-func wh3_peel_run(st *Wh3PeelState, ws *Wh3Workspace, n uint64, m_rows uint64, ucap uint64, budget *sint64) sint64 {
+// Main peel loop: 1 finished, -1 to continue. Inactive count is not monotonic;
+// like upstream, the caller rejects only after the complete peel.
+func wh3_peel_run(st *Wh3PeelState, ws *Wh3Workspace, n uint64, m_rows uint64, budget *sint64) sint64 {
     for {
         if budget.* <= 0 { return -1 }
         budget.* -= WH3_C_PEEL_ITER
-        if ws.inactive.n > ucap { return 0 }
         var row_hot = ws.row_hot.p
         var deg1_row uint64 = 0xFFFF_FFFF_FFFF_FFFF
         for st.pkt_head < st.pkt_tail {
@@ -374,7 +377,7 @@ func wh3_peel_run(st *Wh3PeelState, ws *Wh3Workspace, n uint64, m_rows uint64, u
                 r += 1
             }
             budget.* -= m_rows.(sint64)
-            st.live_ready = st.live.n <= n
+            st.live_ready = true
         } else {
             budget.* -= st.live.n.(sint64)
             var w uint64 = 0
@@ -628,7 +631,7 @@ func wh3_plan_run(job *Wh3PlanJob, g *Wh3Graph, ids [*]uint32, mrx uint64, ws *W
             st.pkt_head = 0; st.pkt_tail = 0; st.pre_top = 0
             st.parent.n = 0; wh3_v32_resize(*st.parent, n, 0xFFFF_FFFF)
             st.next.n = 0; st.val.n = 0
-            for var b uint64 = 0; b < 24 { st.bucket[b] = -1; b += 1 }
+            for var b uint64 = 0; b < 64 { st.bucket[b] = -1; b += 1 }
             st.peak = 0
             st.live.n = 0; st.live_ready = false; st.u_buf.n = 0
             job.has_peel = true
@@ -666,7 +669,7 @@ func wh3_plan_run(job *Wh3PlanJob, g *Wh3Graph, ids [*]uint32, mrx uint64, ws *W
             }
             if job.i == n { wh3_plan_enter(job, WH3_PH_PEEL) }
         } else if ph == WH3_PH_PEEL {
-            var pr = wh3_peel_run(*job.peel, ws, n, m_rows, pm.default_ucap, budget)
+            var pr = wh3_peel_run(*job.peel, ws, n, m_rows, budget)
             if pr == 0 {
                 ws.last_inactive = ws.inactive.n
                 return WH3_SOLVE_TOO_MANY_INACTIVE

@@ -190,7 +190,7 @@ func pq_vectors() uint64 {
             msg = upstream_msg(k, s, WH3_PQ_SEED.(uint64), len)
             ck = k; cs = s; cl = len
             if wh3_descriptor_new_pq(*desc, len, s.(uint32)) != WH3_OK { fail("pq descriptor"); continue }
-            if desc.block_count.(uint64) != k || desc.seed != wh3_pq_seed(k.(uint32)) { fail(fmt.Sprint("pq K={} descriptor", k)) }
+            if desc.block_count.(uint64) != k || desc.seed != WH3_PQ_SEED { fail(fmt.Sprint("pq K={} descriptor", k)) }
         }
         var enc Wh3Encoder
         if wh3_encoder_new(*enc, *desc, msg.p, len) != WH3_OK { fail(fmt.Sprint("pq K={} encoder", k)); continue }

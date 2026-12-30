@@ -2,7 +2,7 @@
 
 `matrix.sh` builds one echo peer per STP implementation (Rust `stp_rust`, C `stp_c`,
 Brevis `stp_brevis`, Eight `stp_eight`) and runs all 16 client → server pairings for
-Noise IK and pqIK3 (WHV3K001), over four paths, sending one message of every size
+Noise IK and pqIK3 (WHV3K002), over four paths, sending one message of every size
 (default 100 B, 10 kB, 1 MB, 10 MB, 34 MB) per run. The client compares every echo
 byte for byte and prints its FNV-1a 64 hash; the script checks each hash against the
 Rust reference. It ends with a PASS/FAIL grid (rows client, columns server, seconds per

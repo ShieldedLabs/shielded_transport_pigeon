@@ -1,5 +1,5 @@
 // FEC geometry and piece trains for the post-quantum (pqIK3) connect magic: Wirehair V3
-// with the PQ profile (WHV3K001). Port of stp_rust/src/fec_pq.rs (PROTOCOL.md "PQ FEC").
+// with the PQ profile (WHV3K002). Port of stp_rust/src/fec_pq.rs (PROTOCOL.md "PQ FEC").
 // The Noise IK magic keeps Wirehair V1; nothing here is used on that path.
 //
 // - S is a multiple of 64 in 576..=16384, carried as S/64 - 1 in one byte;

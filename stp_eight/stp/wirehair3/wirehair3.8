@@ -1,4 +1,4 @@
-// Wirehair V3 erasure codec, profile WHV3K001 (Rust stp_rust/src/wirehair3.rs).
+// Wirehair V3 erasure codec, profile WHV3K002 (Rust stp_rust/src/wirehair3.rs).
 //
 // A message of K = ceil(len / block_bytes) blocks is extended to N = K + S + H
 // intermediate blocks by a systematic solve; packet id < K is source block id,
@@ -15,9 +15,9 @@ using #import _ "solver"
 
 const WH3_DESCRIPTOR_BYTES uint64 = 32
 const WH3_ENCODING_VERSION uint32 = 1
-const WH3_PROFILE_K001 uint64 = 0x5748_5633_4B30_3031
-const WH3_PROFILE_STANDARD_2026_12 uint64 = WH3_PROFILE_K001
-const WH3_PROFILE_PQ_2026_12 uint64 = WH3_PROFILE_K001
+const WH3_PROFILE_K002 uint64 = 0x5748_5633_4B30_3032
+const WH3_PROFILE_STANDARD_2026_12 uint64 = WH3_PROFILE_K002
+// PQ uses K002 directly with seed 0; its PRF includes default_seed_offset(K).
 const WH3_PQ_SEED uint32 = 0
 const WH3_MAX_BLOCKS uint64 = WH3_MAX_K
 const WH3_BLOCK_ALIGN uint64 = 64
@@ -56,9 +56,6 @@ func wh3_error_name(code uint64) string {
     if code == WH3_DECODED { return "Decoded" }
     return "?"
 }
-
-// The PQ profile seed for K: 0 for every K (no exceptions).
-func wh3_pq_seed(k uint32) uint32 { return WH3_PQ_SEED }
 
 // ---- Work budget for the incremental jobs (Rust wirehair::EncodeBudget):
 // at most steps bounded steps, and none once clock() >= deadline_ns when a
@@ -104,7 +101,7 @@ type Wh3Descriptor struct {
     final_block_bytes uint32
 }
 
-// Validates and builds a K001 descriptor.
+// Validates and builds a K002 descriptor.
 func wh3_descriptor_new(d *Wh3Descriptor, message_bytes uint64, block_bytes uint32, seed uint32) uint64 {
     var bb = block_bytes.(uint64)
     if bb == 0 || bb % WH3_BLOCK_ALIGN != 0 || bb > WH3_MAX_BLOCK_BYTES || message_bytes == 0 { return WH3_ERR_INVALID_SIZE }
@@ -120,12 +117,9 @@ func wh3_descriptor_new(d *Wh3Descriptor, message_bytes uint64, block_bytes uint
     if rem != 0 { d.final_block_bytes = rem } else { d.final_block_bytes = block_bytes }
     return WH3_OK
 }
-// Validates and builds a PQ-profile descriptor (seed wh3_pq_seed(K)).
+// Validates and builds a K002 PQ descriptor with seed 0.
 func wh3_descriptor_new_pq(d *Wh3Descriptor, message_bytes uint64, block_bytes uint32) uint64 {
-    var e = wh3_descriptor_new(d, message_bytes, block_bytes, 0)
-    if e != WH3_OK { return e }
-    d.seed = wh3_pq_seed(d.block_count)
-    return WH3_OK
+    return wh3_descriptor_new(d, message_bytes, block_bytes, WH3_PQ_SEED)
 }
 func wh3_put_le(out [*]uint8, v uint64, n uint64) void {
     for var i uint64 = 0; i < n { out[i] = ((v >> (8 * i)) & 0xFF).(uint8); i += 1 }
@@ -149,7 +143,7 @@ func wh3_descriptor_validate(d *Wh3Descriptor, bytes [*]uint8, len uint64) uint6
     if len < WH3_DESCRIPTOR_BYTES { return WH3_ERR_INVALID_INPUT }
     if bytes[0] != 'W' || bytes[1] != 'H' || bytes[2] != 'V' || bytes[3] != '3' { return WH3_ERR_INVALID_INPUT }
     if wh3_get_le(bytes + 4, 4) != WH3_ENCODING_VERSION.(uint64) { return WH3_ERR_UNSUPPORTED_VERSION }
-    if wh3_get_le(bytes + 8, 8) != WH3_PROFILE_K001 { return WH3_ERR_UNSUPPORTED_PROFILE }
+    if wh3_get_le(bytes + 8, 8) != WH3_PROFILE_K002 { return WH3_ERR_UNSUPPORTED_PROFILE }
     return wh3_descriptor_new(d, wh3_get_le(bytes + 16, 8), wh3_get_le(bytes + 24, 4).(uint32), wh3_get_le(bytes + 28, 4).(uint32))
 }
 #inline func wh3_descriptor_eq(a *Wh3Descriptor, b *Wh3Descriptor) bool {

@@ -72,7 +72,7 @@ typedef struct wh3_peel_state {
     size_t pkt_head, pkt_tail, pre_top;
     wh3_i32v parent, next;
     wh3_u32v val;
-    int32_t bucket[24];
+    int32_t bucket[64];
     size_t peak;
 } wh3_peel_state;
 

@@ -1,6 +1,6 @@
 /*
- * test_upstream.c -- C port of the WHV3K001 upstream checks of the Rust STP
- * wirehair3 tests (catid/wirehair 431f9c4):
+ * test_upstream.c -- C port of the WHV3K002 upstream checks of the Rust STP
+ * wirehair3 tests (catid/wirehair e771fd92):
  *   tests/wirehair3_vectors.rs: upstream_golden_boundaries,
  *     upstream_byte_exact_packets, upstream_decode_witnesses,
  *     upstream_bad_seed_witnesses;
@@ -80,44 +80,48 @@ static uint64_t fnv(const uint8_t *b, size_t n)
 }
 
 static const struct { uint32_t k, seed; uint64_t want; } BOUNDARIES[] = {
-    { 2, 0x20261214, 0xef0c904df61eb60bull }, { 16, 0x20261206, 0x1793c8e47f48b224ull },
-    { 48, 0x20261226, 0xaea3af7768c0bd07ull }, { 49, 0x20261227, 0xec488ba365ac2170ull },
-    { 63, 0x20261229, 0xc488855e5ce98fe1ull }, { 64, 0x20261256, 0xf1a3933dd69c62b7ull },
-    { 128, 0x20261296, 0x7c7affec9ceabee7ull }, { 129, 0x20261297, 0x1ff18b36589de2eeull },
-    { 256, 0x20261316, 0x8641366496b2d007ull }, { 512, 0x20261016, 0x0bffd354a4a6d79full },
-    { 513, 0x20261017, 0x9e34af3d40b58fceull }, { 1024, 0x20261616, 0x8f325eadf7124536ull },
-    { 1025, 0x20261617, 0xdc10678288561f40ull }, { 2048, 0x20261a16, 0x5483125f4c705477ull },
-    { 4096, 0x20260216, 0x7a9c3796791298c2ull }, { 4097, 0x20260217, 0xf232470651d981abull },
-    { 16384, 0x20265216, 0x9eb753bafb7e0967ull }, { 16385, 0x20265217, 0x77a1b9238cb9e36aull },
-    { 58368, 0x2026f616, 0x852715defbfbcb14ull }, { 58369, 0x2026f617, 0x14b845f7c1839200ull },
-    { 60000, 0x2026f876, 0x8ad75523c508c00eull },
+    { 2, 0x20261214, 0xb60fb29fa9976c31ull }, { 16, 0x20261206, 0x8a2c75da3985f271ull },
+    { 48, 0x20261226, 0x35dcbede87dbb424ull }, { 49, 0x20261227, 0xf530692b371ad456ull },
+    { 63, 0x20261229, 0x20a7bbe63aa34a52ull }, { 64, 0x20261256, 0xf47992b1a0d7865eull },
+    { 128, 0x20261296, 0xae50bbedd1d84f66ull }, { 129, 0x20261297, 0xa2f8c8fceea8345aull },
+    { 256, 0x20261316, 0x5ecc85e989720dd3ull }, { 512, 0x20261016, 0xa7811bbe43752978ull },
+    { 513, 0x20261017, 0x794bb15dd226a22aull }, { 1024, 0x20261616, 0x58b0762b57189da7ull },
+    { 1025, 0x20261617, 0x5364c21425ceb0c5ull }, { 2048, 0x20261a16, 0x3954ec0948487fe2ull },
+    { 4096, 0x20260216, 0x9e51d01e44beb50bull }, { 4097, 0x20260217, 0x7e9a6a3d00f0eb0bull },
+    { 16384, 0x20265216, 0xd600d3e0ca0fac91ull }, { 16385, 0x20265217, 0x746db449f94a31ceull },
+    { 58368, 0x2026f616, 0xbefab6791cfd95bdull }, { 58369, 0x2026f617, 0x07b6ab54a9346edbull },
+    { 60000, 0x2026f876, 0xdc80b2123c5e0fc7ull },
 };
 
 static const struct { uint32_t k, s; uint64_t mb; const char *desc; uint32_t id[3]; const char *rep[3]; } BYTE_EXACT[] = {
-    { 63, 64, 4032, "57485633010000003130304b33564857c00f0000000000004000000000000000", { 63, 64, 162 },
-      { "0b28779fd8e4d6f283f35e30ac697cf8145dc3b9790f4c0600f450891909a3a23dc580ba8bedcae2c0c5da3259f5d8ebbc74e040c2821f90540c7aaf244f9a09",
-        "eab9d5c25ce21dd7318da6b1077731a95d9f5c6a47b1e6792ab45d844c08ba9fe3e93efb09526da6fe34f376224c2a8d80e563605c8e32f74a0f4610055dd6d1",
-        "3fc85e0e1d672b9e7813423bef6aace112d74ca849d3932c1832f5405fbbe99258b8483969c739b72262ea71e575954e07d5ff234ae1cd02d90c81e09f1c6e82" } },
-    { 64, 64, 4093, "57485633010000003130304b33564857fd0f0000000000004000000000000000", { 64, 65, 163 },
-      { "29c483394d9f59915b199393113e9d3cdfbeb834809bd164c96d2de1337902a9386f395ab3b80c8d25b0dcb49722a75275a1a80ed55f210701f18f2312724ccb",
-        "06388065f84bad4ea7d45c02993c2e834e9db11cd6b9da2cb1460edbc642ec0774bccdb9b6cbbda3525d812ccc59f78f6e9f953053cdb23d714f6ab23e8715c3",
-        "ef53fec65aec5399946d5570ea33091606cd1010f9f44f3ebe1bf3be51037103e9f869c0e79acf2807d1cbdda074b59ce7b76e117bb0df7069a03a926592464c" } },
+    { 63, 64, 4032, "57485633010000003230304b33564857c00f0000000000004000000000000000", { 63, 64, 162 },
+      { "8764431ee6a61c36f35968ffb1b29e5a71b6161ec314651b737b5e09bce2da1dfa8391c70a548af9ab214ab3e3b74a35901b5025f8750405bbd0f20f30ee6ff7",
+        "2481451f18795963c402568a98d0aa0f7f33f728adce70fafc070e94eb065bc938c55f5d05f0c73fb8fca5c2f1fd57edac32d847bb27035376224267082d1602",
+        "bccc212569313c069026547cee42fa3da4f7eae1ef4c58e3e07ce3c2704c7daa61911f46c9668913da7754e22d7e3edee70a7d6d54dbf113a823637467fa44fb" } },
+    { 64, 64, 4093, "57485633010000003230304b33564857fd0f0000000000004000000000000000", { 64, 65, 163 },
+      { "741548b2c5810cae664249d7879713e7188df33e2d1709a1e1f1a99a22064cb751769bcd64048c248d9b5a1afb291092d42cda6b62a391943b20ad9953d968e6",
+        "b268bace28fa9652ed33635de29ca1b0302913eb2ba57103597a308998227d005b715682739a63724e4839fc14cf09d89d1c0cc55ac712bc1938d0aa5ffcd3d4",
+        "21dca9e5820c47ddce9155497f12be5bb9e6be975a653fbca5ca33474e766697f50530b3b3f05b08ecc5147c8a04c3863d94645549d4c91df3c83ac8f7406c8e" } },
 };
 
-static const uint32_t W4[] = { 3053, 4122, 9352, 4, 10211, 5 };
-static const uint32_t W16[] = { 11306, 14432, 3465, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 25166, 29 };
-static const uint32_t W64[] = { 69719, 159942, 141903, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82,
-                                83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
-                                106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                                187969, 125 };
+static const uint32_t W63[] = { 64, 66, 67, 68, 69, 73, 75, 81, 82, 84, 85, 87, 89, 90, 93, 95, 96, 97, 101, 109, 111, 116, 119, 120, 122, 124, 125, 127, 133, 140, 141, 142, 144, 147, 148, 149, 152, 153, 155, 158, 159, 161, 164, 166, 169, 170, 171, 172, 173, 176, 178, 180, 181, 182, 184, 185, 187, 188, 190, 191, 195, 196, 199, 201 };
+static const uint32_t W4[] = { 16141, 26352, 14771, 4, 27882, 5 };
+static const uint32_t W16[] = { 2630, 5230, 8539, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 20507, 29 };
+static const uint32_t W64[] = { 22441, 86503, 46763, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 97411, 125 };
 /* (K, seed, run start, run length) or (K, seed, list) */
 static const struct { uint32_t k, seed, a, n; const uint32_t *list; } WITNESSES[] = {
-    { 3, 3272780956u, 1045694, 4, NULL }, { 4, 4164219045u, 130661, 5, NULL }, { 16, 3862437505u, 419989, 17, NULL },
-    { 64, 3093627173u, 903377, 65, NULL }, { 256, 1498787, 256, 257, NULL }, { 63, 3285203941u, 183726, 64, NULL },
-    { 4, 0, 0, sizeof W4 / 4, W4 }, { 16, 0, 0, sizeof W16 / 4, W16 }, { 64, 0, 0, sizeof W64 / 4, W64 },
+    { 3, 33u, 60721, 4, NULL },
+    { 4, 28u, 126926, 5, NULL },
+    { 16, 7u, 718631, 17, NULL },
+    { 64, 89u, 506952, 65, NULL },
+    { 256, 19u, 2716636, 257, NULL },
+    { 63, 1, 0, sizeof W63 / 4, W63 },
+    { 4, 0, 0, sizeof W4 / 4, W4 },
+    { 16, 0, 0, sizeof W16 / 4, W16 },
+    { 64, 0, 0, sizeof W64 / 4, W64 },
 };
 
-static const struct { uint32_t k, bad, retry; } BAD_SEEDS[] = { { 16, 5451127, 5451128 }, { 64, 673917, 673918 } };
+static const struct { uint32_t k, bad, retry; } BAD_SEEDS[] = { { 16, 1241082, 1241083 }, { 64, 966109, 966110 } };
 
 static void boundaries(void)
 {

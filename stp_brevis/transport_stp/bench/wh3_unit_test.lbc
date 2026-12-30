@@ -1,4 +1,4 @@
-// Wirehair V3 (WHV3K001) unit vectors: mirror of the rest of
+// Wirehair V3 (WHV3K002) unit vectors: mirror of the rest of
 // stp_rust/tests/wirehair3_vectors.rs and src/wirehair3/{pq_test,adv}.rs:
 //   random round trips, upstream golden boundaries, byte-exact repairs,
 //   decode and bad-seed witnesses, PQ vectors (pq_vectors.txt), PQ plan reuse,
@@ -171,17 +171,17 @@ prōcēdūra boundary(n64 k; n64 seed; n64 want;)
 
 prōcēdūra boundaries()
 {
-    boundary(2, 0x20261214, 0xef0c904df61eb60b,); boundary(16, 0x20261206, 0x1793c8e47f48b224,);
-    boundary(48, 0x20261226, 0xaea3af7768c0bd07,); boundary(49, 0x20261227, 0xec488ba365ac2170,);
-    boundary(63, 0x20261229, 0xc488855e5ce98fe1,); boundary(64, 0x20261256, 0xf1a3933dd69c62b7,);
-    boundary(128, 0x20261296, 0x7c7affec9ceabee7,); boundary(129, 0x20261297, 0x1ff18b36589de2ee,);
-    boundary(256, 0x20261316, 0x8641366496b2d007,); boundary(512, 0x20261016, 0x0bffd354a4a6d79f,);
-    boundary(513, 0x20261017, 0x9e34af3d40b58fce,); boundary(1024, 0x20261616, 0x8f325eadf7124536,);
-    boundary(1025, 0x20261617, 0xdc10678288561f40,); boundary(2048, 0x20261a16, 0x5483125f4c705477,);
-    boundary(4096, 0x20260216, 0x7a9c3796791298c2,); boundary(4097, 0x20260217, 0xf232470651d981ab,);
-    boundary(16384, 0x20265216, 0x9eb753bafb7e0967,); boundary(16385, 0x20265217, 0x77a1b9238cb9e36a,);
-    boundary(58368, 0x2026f616, 0x852715defbfbcb14,); boundary(58369, 0x2026f617, 0x14b845f7c1839200,);
-    boundary(60000, 0x2026f876, 0x8ad75523c508c00e,);
+    boundary(2, 0x20261214, 0xb60fb29fa9976c31,); boundary(16, 0x20261206, 0x8a2c75da3985f271,);
+    boundary(48, 0x20261226, 0x35dcbede87dbb424,); boundary(49, 0x20261227, 0xf530692b371ad456,);
+    boundary(63, 0x20261229, 0x20a7bbe63aa34a52,); boundary(64, 0x20261256, 0xf47992b1a0d7865e,);
+    boundary(128, 0x20261296, 0xae50bbedd1d84f66,); boundary(129, 0x20261297, 0xa2f8c8fceea8345a,);
+    boundary(256, 0x20261316, 0x5ecc85e989720dd3,); boundary(512, 0x20261016, 0xa7811bbe43752978,);
+    boundary(513, 0x20261017, 0x794bb15dd226a22a,); boundary(1024, 0x20261616, 0x58b0762b57189da7,);
+    boundary(1025, 0x20261617, 0x5364c21425ceb0c5,); boundary(2048, 0x20261a16, 0x3954ec0948487fe2,);
+    boundary(4096, 0x20260216, 0x9e51d01e44beb50b,); boundary(4097, 0x20260217, 0x7e9a6a3d00f0eb0b,);
+    boundary(16384, 0x20265216, 0xd600d3e0ca0fac91,); boundary(16385, 0x20265217, 0x746db449f94a31ce,);
+    boundary(58368, 0x2026f616, 0xbefab6791cfd95bd,); boundary(58369, 0x2026f617, 0x07b6ab54a9346edb,);
+    boundary(60000, 0x2026f876, 0xdc80b2123c5e0fc7,);
 }
 
 prōcēdūra hexv(n64 c; -> n64;)
@@ -224,14 +224,8 @@ prōcēdūra byte_exact(n64 k; n64 s; n64 mb; []n8 dh; n64 id0; []n8 h0; n64 id1
 
 prōcēdūra byte_exacts()
 {
-    byte_exact(63, 64, 4032, u"57485633010000003130304b33564857c00f0000000000004000000000000000",
-        63, u"0b28779fd8e4d6f283f35e30ac697cf8145dc3b9790f4c0600f450891909a3a23dc580ba8bedcae2c0c5da3259f5d8ebbc74e040c2821f90540c7aaf244f9a09",
-        64, u"eab9d5c25ce21dd7318da6b1077731a95d9f5c6a47b1e6792ab45d844c08ba9fe3e93efb09526da6fe34f376224c2a8d80e563605c8e32f74a0f4610055dd6d1",
-        162, u"3fc85e0e1d672b9e7813423bef6aace112d74ca849d3932c1832f5405fbbe99258b8483969c739b72262ea71e575954e07d5ff234ae1cd02d90c81e09f1c6e82",);
-    byte_exact(64, 64, 4093, u"57485633010000003130304b33564857fd0f0000000000004000000000000000",
-        64, u"29c483394d9f59915b199393113e9d3cdfbeb834809bd164c96d2de1337902a9386f395ab3b80c8d25b0dcb49722a75275a1a80ed55f210701f18f2312724ccb",
-        65, u"06388065f84bad4ea7d45c02993c2e834e9db11cd6b9da2cb1460edbc642ec0774bccdb9b6cbbda3525d812ccc59f78f6e9f953053cdb23d714f6ab23e8715c3",
-        163, u"ef53fec65aec5399946d5570ea33091606cd1010f9f44f3ebe1bf3be51037103e9f869c0e79acf2807d1cbdda074b59ce7b76e117bb0df7069a03a926592464c",);
+    byte_exact(63, 64, 4032, u"57485633010000003230304b33564857c00f0000000000004000000000000000", 63, u"8764431ee6a61c36f35968ffb1b29e5a71b6161ec314651b737b5e09bce2da1dfa8391c70a548af9ab214ab3e3b74a35901b5025f8750405bbd0f20f30ee6ff7", 64, u"2481451f18795963c402568a98d0aa0f7f33f728adce70fafc070e94eb065bc938c55f5d05f0c73fb8fca5c2f1fd57edac32d847bb27035376224267082d1602", 162, u"bccc212569313c069026547cee42fa3da4f7eae1ef4c58e3e07ce3c2704c7daa61911f46c9668913da7754e22d7e3edee70a7d6d54dbf113a823637467fa44fb",);
+    byte_exact(64, 64, 4093, u"57485633010000003230304b33564857fd0f0000000000004000000000000000", 64, u"741548b2c5810cae664249d7879713e7188df33e2d1709a1e1f1a99a22064cb751769bcd64048c248d9b5a1afb291092d42cda6b62a391943b20ad9953d968e6", 65, u"b268bace28fa9652ed33635de29ca1b0302913eb2ba57103597a308998227d005b715682739a63724e4839fc14cf09d89d1c0cc55ac712bc1938d0aa5ffcd3d4", 163, u"21dca9e5820c47ddce9155497f12be5bb9e6be975a653fbca5ca33474e766697f50530b3b3f05b08ecc5147c8a04c3863d94645549d4c91df3c83ac8f7406c8e",);
 }
 
 // Decode witness: NeedMore on every push but the last, Decoded on it.
@@ -268,25 +262,173 @@ prōcēdūra run_ids(n64 a; n64 n; -> []n64;)
 
 prōcēdūra witnesses()
 {
-    used% = 0; witness(3, 3272780956, run_ids(1045694, 4,),);
-    used% = 0; witness(4, 4164219045, run_ids(130661, 5,),);
-    used% = 0; witness(16, 3862437505, run_ids(419989, 17,),);
-    used% = 0; witness(64, 3093627173, run_ids(903377, 65,),);
-    used% = 0; witness(256, 1498787, run_ids(256, 257,),);
-    used% = 0; witness(63, 3285203941, run_ids(183726, 64,),);
-    []n64 a = campō_adlocā<n64,>(6,);
-    a[0]% = 3053; a[1]% = 4122; a[2]% = 9352; a[3]% = 4; a[4]% = 10211; a[5]% = 5;
-    used% = 0; witness(4, 0, a,);
-    []n64 b = campō_adlocā<n64,>(18,);
-    b[0]% = 11306; b[1]% = 14432; b[2]% = 3465;
-    dum n64 i = 0; i < 13 { b[3 + i]% = 16 + i; i += 1; }
-    b[16]% = 25166; b[17]% = 29;
-    used% = 0; witness(16, 0, b,);
-    []n64 c = campō_adlocā<n64,>(66,);
-    c[0]% = 69719; c[1]% = 159942; c[2]% = 141903;
-    dum n64 i = 0; i < 61 { c[3 + i]% = 64 + i; i += 1; }
-    c[64]% = 187969; c[65]% = 125;
-    used% = 0; witness(64, 0, c,);
+    used% = 0; witness(3, 33, run_ids(60721, 4,),);
+    used% = 0; witness(4, 28, run_ids(126926, 5,),);
+    used% = 0; witness(16, 7, run_ids(718631, 17,),);
+    used% = 0; witness(64, 89, run_ids(506952, 65,),);
+    used% = 0; witness(256, 19, run_ids(2716636, 257,),);
+    []n64 a63 = campō_adlocā<n64,>(64,);
+    a63[0]% = 64;
+    a63[1]% = 66;
+    a63[2]% = 67;
+    a63[3]% = 68;
+    a63[4]% = 69;
+    a63[5]% = 73;
+    a63[6]% = 75;
+    a63[7]% = 81;
+    a63[8]% = 82;
+    a63[9]% = 84;
+    a63[10]% = 85;
+    a63[11]% = 87;
+    a63[12]% = 89;
+    a63[13]% = 90;
+    a63[14]% = 93;
+    a63[15]% = 95;
+    a63[16]% = 96;
+    a63[17]% = 97;
+    a63[18]% = 101;
+    a63[19]% = 109;
+    a63[20]% = 111;
+    a63[21]% = 116;
+    a63[22]% = 119;
+    a63[23]% = 120;
+    a63[24]% = 122;
+    a63[25]% = 124;
+    a63[26]% = 125;
+    a63[27]% = 127;
+    a63[28]% = 133;
+    a63[29]% = 140;
+    a63[30]% = 141;
+    a63[31]% = 142;
+    a63[32]% = 144;
+    a63[33]% = 147;
+    a63[34]% = 148;
+    a63[35]% = 149;
+    a63[36]% = 152;
+    a63[37]% = 153;
+    a63[38]% = 155;
+    a63[39]% = 158;
+    a63[40]% = 159;
+    a63[41]% = 161;
+    a63[42]% = 164;
+    a63[43]% = 166;
+    a63[44]% = 169;
+    a63[45]% = 170;
+    a63[46]% = 171;
+    a63[47]% = 172;
+    a63[48]% = 173;
+    a63[49]% = 176;
+    a63[50]% = 178;
+    a63[51]% = 180;
+    a63[52]% = 181;
+    a63[53]% = 182;
+    a63[54]% = 184;
+    a63[55]% = 185;
+    a63[56]% = 187;
+    a63[57]% = 188;
+    a63[58]% = 190;
+    a63[59]% = 191;
+    a63[60]% = 195;
+    a63[61]% = 196;
+    a63[62]% = 199;
+    a63[63]% = 201;
+    used% = 0; witness(63, 1, a63,);
+    []n64 a4 = campō_adlocā<n64,>(6,);
+    a4[0]% = 16141;
+    a4[1]% = 26352;
+    a4[2]% = 14771;
+    a4[3]% = 4;
+    a4[4]% = 27882;
+    a4[5]% = 5;
+    used% = 0; witness(4, 0, a4,);
+    []n64 a16 = campō_adlocā<n64,>(18,);
+    a16[0]% = 2630;
+    a16[1]% = 5230;
+    a16[2]% = 8539;
+    a16[3]% = 16;
+    a16[4]% = 17;
+    a16[5]% = 18;
+    a16[6]% = 19;
+    a16[7]% = 20;
+    a16[8]% = 21;
+    a16[9]% = 22;
+    a16[10]% = 23;
+    a16[11]% = 24;
+    a16[12]% = 25;
+    a16[13]% = 26;
+    a16[14]% = 27;
+    a16[15]% = 28;
+    a16[16]% = 20507;
+    a16[17]% = 29;
+    used% = 0; witness(16, 0, a16,);
+    []n64 a64 = campō_adlocā<n64,>(66,);
+    a64[0]% = 22441;
+    a64[1]% = 86503;
+    a64[2]% = 46763;
+    a64[3]% = 64;
+    a64[4]% = 65;
+    a64[5]% = 66;
+    a64[6]% = 67;
+    a64[7]% = 68;
+    a64[8]% = 69;
+    a64[9]% = 70;
+    a64[10]% = 71;
+    a64[11]% = 72;
+    a64[12]% = 73;
+    a64[13]% = 74;
+    a64[14]% = 75;
+    a64[15]% = 76;
+    a64[16]% = 77;
+    a64[17]% = 78;
+    a64[18]% = 79;
+    a64[19]% = 80;
+    a64[20]% = 81;
+    a64[21]% = 82;
+    a64[22]% = 83;
+    a64[23]% = 84;
+    a64[24]% = 85;
+    a64[25]% = 86;
+    a64[26]% = 87;
+    a64[27]% = 88;
+    a64[28]% = 89;
+    a64[29]% = 90;
+    a64[30]% = 91;
+    a64[31]% = 92;
+    a64[32]% = 93;
+    a64[33]% = 94;
+    a64[34]% = 95;
+    a64[35]% = 96;
+    a64[36]% = 97;
+    a64[37]% = 98;
+    a64[38]% = 99;
+    a64[39]% = 100;
+    a64[40]% = 101;
+    a64[41]% = 102;
+    a64[42]% = 103;
+    a64[43]% = 104;
+    a64[44]% = 105;
+    a64[45]% = 106;
+    a64[46]% = 107;
+    a64[47]% = 108;
+    a64[48]% = 109;
+    a64[49]% = 110;
+    a64[50]% = 111;
+    a64[51]% = 112;
+    a64[52]% = 113;
+    a64[53]% = 114;
+    a64[54]% = 115;
+    a64[55]% = 116;
+    a64[56]% = 117;
+    a64[57]% = 118;
+    a64[58]% = 119;
+    a64[59]% = 120;
+    a64[60]% = 121;
+    a64[61]% = 122;
+    a64[62]% = 123;
+    a64[63]% = 124;
+    a64[64]% = 97411;
+    a64[65]% = 125;
+    used% = 0; witness(64, 0, a64,);
 }
 
 prōcēdūra bad_seed(n64 k; n64 bad; n64 good;)
@@ -365,7 +507,7 @@ prōcēdūra pq_vectors([]n8 dir;)
             d = (@Wh3_Descriptor)take(quot_octētī(Wh3_Descriptor),);
             ck(u"pq desc", wh3_descriptor_new_pq(d, len, s,), WH3_OK, k,);
             ck(u"pq K", d.block_count%, k, k,);
-            ck(u"pq seed", d.seed%, wh3_pq_seed(k,), k,);
+            ck(u"pq seed", d.seed%, WH3_PQ_SEED, k,);
             buf = take(s,);
         }
         n64 mark = used%;
@@ -668,7 +810,7 @@ prōcēdūra wh3u_main()
     boundaries(); print("boundaries done\n",);
     byte_exacts();
     witnesses(); print("witnesses done\n",);
-    bad_seed(16, 5451127, 5451128,); bad_seed(64, 673917, 673918,);
+    bad_seed(16, 1241082, 1241083,); bad_seed(64, 966109, 966110,);
     pq_vectors(dir,); print("pq vectors done\n",);
     pq_plan_reuse();
     in_place(2, 64, 5, 0,); in_place(100, 128, 9, 0,); in_place(3000, 64, 3, 0,);

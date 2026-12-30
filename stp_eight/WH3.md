@@ -1,4 +1,4 @@
-# Wirehair V3 (profile WHV3K001) in Eight
+# Wirehair V3 (profile WHV3K002) in Eight
 
 `stp/wirehair3/` is a port of `stp_rust/src/wirehair3.rs` and
 `stp_rust/src/wirehair3/*.rs`. Its output is byte-identical to Rust. Import

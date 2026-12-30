@@ -2,7 +2,7 @@
 mod wirehair3;
 use wirehair3::{fr, kernels, prf};
 
-const K001: u64 = 0x5748_5633_4B30_3031;
+const K002: u64 = 0x5748_5633_4B30_3032;
 
 fn xs(x: &mut u64) -> u64 {
     *x ^= *x << 13;
@@ -66,7 +66,7 @@ fn main() {
     for i in 0..60 {
         let seed = xs(&mut x) as u32;
         let k = 2 + (xs(&mut x) % 59999) as u32;
-        let prof = if i % 2 == 0 { K001 } else { xs(&mut x) };
+        let prof = if i % 2 == 0 { K002 } else { xs(&mut x) };
         let kk = prf::derive_prf_keys_konly(prof, seed, k);
         println!("keys {prof} {seed} {k} {} {} {} {} {} {}", kk.sup_k0, kk.sup_k1, kk.chk_k0, kk.chk_k1, kk.tag_k0, kk.tag_k1);
     }
@@ -81,7 +81,7 @@ fn main() {
     for (ki, &k) in ksv.iter().enumerate() {
         let pm = prf::get_pc_params(k).unwrap();
         let seed = xs(&mut x) as u32;
-        let keys = prf::derive_prf_keys_konly(if ki % 3 == 2 { xs(&mut x) >> 24 } else { K001 }, seed, k);
+        let keys = prf::derive_prf_keys_konly(if ki % 3 == 2 { xs(&mut x) >> 24 } else { K002 }, seed, k);
         let kline = format!("{} {} {} {} {} {}", keys.sup_k0, keys.sup_k1, keys.chk_k0, keys.chk_k1, keys.tag_k0, keys.tag_k1);
         let mut h = H::new();
         let mut ids: Vec<u32> = (0..pm.n + 300).collect();

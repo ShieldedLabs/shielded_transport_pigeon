@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Pc16 limit: upstream (WHV3K001) regime Pc16 covers K <= 58368; above it
+/* Pc16 limit: upstream (WHV3K002) regime Pc16 covers K <= 58368; above it
  * is regime E (Pc32, 32-bit column ids). */
 #define WH3_PRF_MAX_PC16_K 58368u
 /* Largest K this port supports (STP's ceiling); upstream goes to 262144. */
@@ -53,7 +53,7 @@ bool wh3_prf_get_pc_params(uint32_t k, wh3_prf_pc_params *out);
 /* SipHash-2-4 of one 8-byte little-endian message word. */
 uint64_t wh3_prf_siphash24_u64(uint64_t k0, uint64_t k1, uint64_t m);
 
-/* derive_prf_keys_konly (WHV3K001): m0 = profile, m1 = seed | K << 32. */
+/* WHV3K002: m0 = profile, m1 = (seed ^ default_seed_offset(K)) | K << 32. */
 wh3_prf_keys wh3_prf_derive_prf_keys_konly(uint64_t profile_id, uint32_t seed, uint32_t k);
 
 /* sample_support: the support columns of packet pkt_id into out[0..deg),

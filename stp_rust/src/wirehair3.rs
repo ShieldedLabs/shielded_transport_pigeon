@@ -1,9 +1,9 @@
 //! Pure Rust Wirehair V3 fountain code, wire-compatible with the C++ reference (catid/wirehair `codec/v3`, encoding
-//! version 1, profile `WHV3K001` = `STANDARD_2026_12`): same descriptor, same packet supports, same precode and heavy pencil, hence
+//! version 1, profile `WHV3K002` = `STANDARD_2026_12`): same descriptor, same packet supports, same precode and heavy pencil, hence
 //! the same repair bytes and the same decode outcome for any set of received packets.
 //!
 //! Wirehair FEC was created by Christopher A. Taylor: <https://wirehairfec.com>. Copyright (c) 2018, Christopher A.
-//! Taylor. All rights reserved. BSD 3-clause license; this port is derived from upstream catid/wirehair (431f9c4)
+//! Taylor. All rights reserved. BSD 3-clause license; this port is derived from upstream catid/wirehair (e771fd92)
 //! under it; see the full notice in `wirehair3/LICENSE`.
 //!
 //! Layout: [`prf`] (parameter schedule, SipHash-2-4 key derivation, packet supports, LDPC precode and heavy tags, a
@@ -47,28 +47,17 @@ pub use solver::ParallelFor;
 pub const DESCRIPTOR_BYTES: usize = 32;
 /// Wire encoding version.
 pub const ENCODING_VERSION: u32 = 1;
-/// The only profile upstream accepts since 1f4e601 (`"WHV3K001"`): PRF keys
-/// from `m0 = profile`, `m1 = seed | K << 32`, so the code depends on (K, seed)
+/// The only profile upstream accepts since 1f4e601 (`"WHV3K002"`): PRF keys
+/// from `m0 = profile`, `m1 = (seed ^ default_seed_offset(K)) | K << 32`, depending on (K, seed)
 /// alone and one [`EncoderPlan`] per (K, seed) serves every message length and
 /// block size.
-pub const PROFILE_K001: u64 = 0x5748_5633_4B30_3031;
+pub const PROFILE_K002: u64 = 0x5748_5633_4B30_3032;
 /// Upstream's `WIREHAIR_V3_PROFILE_STANDARD_2026_12`, now an alias of
-/// [`PROFILE_K001`] (the old `"WHV32026"` id is rejected upstream).
-pub const PROFILE_STANDARD_2026_12: u64 = PROFILE_K001;
-/// STP's PQ profile: [`PROFILE_K001`] with the seed fixed per K ([`pq_seed`]).
-/// (Before the K001 update this was STP's own `"WHV3PQ26"`.)
-pub const PROFILE_PQ_2026_12: u64 = PROFILE_K001;
-/// The fixed PQ seed.
+/// [`PROFILE_K002`] (the old `"WHV32026"` id is rejected upstream).
+pub const PROFILE_STANDARD_2026_12: u64 = PROFILE_K002;
+/// PQ uses upstream K002 directly with this fixed wire seed. Upstream's
+/// vetted `default_seed_offset(K)` schedule remains part of K002's PRF.
 pub const PQ_SEED: u32 = 0;
-/// K values whose PQ code fails with [`PQ_SEED`] (precode/tag build or
-/// the systematic encoder solve), with their replacement seeds. Found by
-/// the offline sweep `pq_sweep` over K = 2..=60000 (re-run for WHV3K001).
-pub const PQ_SEED_EXCEPTIONS: &[(u32, u32)] = &[];
-
-/// The PQ profile seed for `k` blocks.
-pub fn pq_seed(k: u32) -> u32 {
-    PQ_SEED_EXCEPTIONS.iter().find(|e| e.0 == k).map_or(PQ_SEED, |e| e.1)
-}
 
 /// Smallest supported block count.
 pub const MIN_BLOCKS: u32 = 2;
@@ -127,12 +116,9 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
-    /// Validates and builds a PQ-profile descriptor ([`PROFILE_PQ_2026_12`];
-    /// the seed is [`pq_seed`] of K).
+    /// Validates and builds a K002 PQ descriptor with seed [`PQ_SEED`].
     pub fn new_pq(message_bytes: u64, block_bytes: u32) -> Result<Self> {
-        let mut d = Self::new(message_bytes, block_bytes, 0)?;
-        d.seed = pq_seed(d.block_count);
-        Ok(d)
+        Self::new(message_bytes, block_bytes, PQ_SEED)
     }
 
     /// The profile id.
@@ -140,7 +126,7 @@ impl Descriptor {
         self.profile
     }
 
-    /// Validates and builds a ([`PROFILE_K001`]) descriptor.
+    /// Validates and builds a ([`PROFILE_K002`]) descriptor.
     pub fn new(message_bytes: u64, block_bytes: u32, seed: u32) -> Result<Self> {
         if block_bytes == 0 || !block_bytes.is_multiple_of(BLOCK_ALIGN) || block_bytes > MAX_BLOCK_BYTES || message_bytes == 0 {
             return Err(Error::InvalidSize);
@@ -186,7 +172,7 @@ impl Descriptor {
             return Err(Error::UnsupportedVersion);
         }
         match le64(8) {
-            PROFILE_K001 => Self::new(le64(16), le32(24), le32(28)),
+            PROFILE_K002 => Self::new(le64(16), le32(24), le32(28)),
             _ => Err(Error::UnsupportedProfile),
         }
     }

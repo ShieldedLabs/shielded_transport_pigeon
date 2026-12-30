@@ -1,5 +1,5 @@
 #!/bin/sh
-# Wirehair V3 C port (core/stp/wh3*.c), profile WHV3K001: the upstream
+# Wirehair V3 C port (core/stp/wh3*.c), profile WHV3K002: the upstream
 # golden vectors of ../stp_rust/tests/data/wirehair3/golden and round trips
 # (test_vectors.c); the upstream boundaries, byte-exact packets, decode and
 # bad-seed witnesses, pq_vectors.txt and adversarial.txt (test_upstream.c;

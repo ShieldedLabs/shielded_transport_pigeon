@@ -27,7 +27,7 @@ static int make_enc(Enc& E, uint64_t len, uint32_t S, uint32_t seed, const std::
 }
 static uint32_t emit(Enc& E, uint32_t id, uint8_t* out) { uint32_t n = 0; CK(wirehair_v3_encoder_emit_packet(E.e, id, out, E.S, &n)); return n; }
 static WirehairV3Decoder* make_dec(Enc& E, uint32_t extra) {
-    WirehairV3DecoderOptions o{}; o.struct_bytes = sizeof(o); o.options_version = WIREHAIR_V3_API_VERSION; o.max_extra_repairs = extra;
+    WirehairV3DecoderOptions o{}; o.max_extra_repairs = extra;
     WirehairV3Requirements rq{}; CK(wirehair_v3_decoder_requirements(&E.d, &o, &rq));
     void* a = aal(rq.arena_bytes); WirehairV3Decoder* dd = nullptr; CK(wirehair_v3_decoder_init(&E.d, &o, a, rq.arena_bytes, &dd)); return dd;
 }
@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
         uint64_t ms = (uint64_t)K * 1000003 + (uint64_t)S * 7 + seed;
         Enc E; if (make_enc(E, len, S, seed, xmsg(ms, len))) { std::fprintf(stderr, "enc init fail\n"); return 3; }
         uint8_t db[32]; CK(wirehair_v3_descriptor_serialize(&E.d, db, 32));
-        std::printf("# wirehair v3 golden vector; upstream catid/wirehair 431f9c4 (WHV3K001); generated with isa=x86 AVX2\nK %u\nS %u\nseed %u\nlen %llu\nmsg_xorshift %llu\ndesc ", K, S, seed, (unsigned long long)len, (unsigned long long)ms);
+        std::printf("# wirehair v3 golden vector; upstream catid/wirehair e771fd92 (WHV3K002); generated with isa=x86 AVX2\nK %u\nS %u\nseed %u\nlen %llu\nmsg_xorshift %llu\ndesc ", K, S, seed, (unsigned long long)len, (unsigned long long)ms);
         for (int i = 0; i < 32; ++i) std::printf("%02x", db[i]);
         uint32_t fin = (uint32_t)(len - (uint64_t)(K - 1) * S);
         std::printf("\nreq message_bytes=%llu block_bytes=%u final_block_bytes=%u block_count=%u\n", (unsigned long long)len, S, fin, K);

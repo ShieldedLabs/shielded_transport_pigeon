@@ -31,7 +31,7 @@ Status: S = same, D = different (deliberate or architectural; reason given), M =
 | PQ hello/server-hello fragments, selectors, key fetch request/response | pq_wire.rs:118-400 | pq_wire.8:38-125, pq_server.8:134+ | S |
 | PQ copy pacer (three copies, spacing) | pq_wire.rs:397-442 | pq_wire.8:34-35, 145-162 | S |
 | PQ responder table, expiry, make_room, reply | pq_wire.rs:671-1015 | pq_server.8; tests/pq_server_test.8 | S |
-| WHV3K001 / Wirehair codec, PQ unit layout and piece plan | fec_pq.rs:55-160, 637-851 | fec_pq/fec_pq.8, wirehair3/; tests/fec_pq_test.8, wh3_* | S |
+| WHV3K002 / Wirehair codec, PQ unit layout and piece plan | fec_pq.rs:55-160, 637-851 | fec_pq/fec_pq.8, wirehair3/; tests/fec_pq_test.8, wh3_* | S |
 | Padding of application payloads | stp.rs:7167 | send/framing.8 | S |
 
 ### Handshake, associations, migration
@@ -349,14 +349,14 @@ Rust paths are stp_rust/src at main 7cdbde5; Eight paths are stp_eight/stp.
   0554cbe/9361d65, ECN/CE, rxmod b85a745/4e1fed8, netwatch 2eda6c0, ff2a99b ACKs
   exempt from pool window, 47d3d9c idle peers, startup retention (e7d4f88, 7871f9f,
   b77a8f3, 7abfb2d).
-  PQ to port: wirehair3 K001 (77129d7, 8704c3d; ~6.5k lines Rust; C port of the older
+  PQ to port: wirehair3 K002 (77129d7, 8704c3d; ~6.5k lines Rust; C port of the older
   PQ26 profile in lb-stp-cap15 core/stp/wh3*.c ~6k lines), fec_pq (954fac8...),
   PQ planning (C 443c97350 fec_plan.c), PQ wire/piece trains, TU 448 (8a40158),
   pq pacing 63f642e. Brevis transport_stp has none of the PQ FEC or ik-risk.
 - Eight sizes: wirehair/codec.8 7750, connection.8 2437, receive/receiver.8 2340,
   connection_cc.8 2149, endpoint.8 1804, send/queue.8 1160, send/policy.8 1063,
   fec/{adaptive,target,recovery,congestion}.8.
-- Parent: import merged to main a6ecd6b. Agent eight-wh3 (branch eight-wh3) ports WHV3K001 to stp/wirehair3/*.8;
+- Parent: import merged to main a6ecd6b. Agent eight-wh3 (branch eight-wh3) ports WHV3K002 to stp/wirehair3/*.8;
   merge it when needed (disjoint files). New toolchain 2026.12.16.d: parent will send path.
 - ik-risk guide: C diff saved /tmp/c_ikrisk.diff (lb c8a4c819f, 820 lines). Eight
   map: risk state fec/target.8 (Stp_Target_Risk_State, stp_target_risk_rate :166,

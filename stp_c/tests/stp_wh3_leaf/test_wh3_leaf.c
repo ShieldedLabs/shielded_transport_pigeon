@@ -5,7 +5,7 @@
  * ref.txt was dumped by a scratch copy of the Rust src/wirehair3/{prf,
  * kernels,fr}.rs (gen_ref.rs in this directory). This program regenerates
  * every line from the same xorshift stream and compares text line by line:
- * SipHash, PRF keys (WHV3K001 m0 = profile, m1 = seed | K << 32), the parameter schedule for
+ * SipHash, PRF keys (WHV3K002 m0 = profile, m1 = seed | K << 32), the parameter schedule for
  * every K 0..=60001 (hashed) and a K sample in full, packet supports
  * (single + batch, retries) and precode/tags (whole and stepped, with the
  * step count) per sampled K up to 60000, GF(2^64) values, kernel outputs
@@ -25,7 +25,7 @@
 #include "wh3_kernels.h"
 #include "wh3_prf.h"
 
-#define K001 UINT64_C(0x574856334B303031)
+#define K002 UINT64_C(0x574856334B303032)
 
 static int fails;
 #define CHECK(c, ...)                                                   \
@@ -165,7 +165,7 @@ static void reference(const wh3_kernel_table *t)
     for (int i = 0; i < 60; i++) {
         uint32_t seed = (uint32_t)xs(&x);
         uint32_t k = 2 + (uint32_t)(xs(&x) % 59999);
-        uint64_t prof = i % 2 == 0 ? K001 : xs(&x);
+        uint64_t prof = i % 2 == 0 ? K002 : xs(&x);
         wh3_prf_keys kk = wh3_prf_derive_prf_keys_konly(prof, seed, k);
         snprintf(got, sizeof got, "keys %" PRIu64 " %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, prof, seed, k, kk.sup_k0,
                  kk.sup_k1, kk.chk_k0, kk.chk_k1, kk.tag_k0, kk.tag_k1);
@@ -201,7 +201,7 @@ static void reference(const wh3_kernel_table *t)
         wh3_prf_pc_params pm;
         CHECK(wh3_prf_get_pc_params(k, &pm), "params %u", k);
         uint32_t seed = (uint32_t)xs(&x);
-        wh3_prf_keys keys = wh3_prf_derive_prf_keys_konly(ki % 3 == 2 ? xs(&x) >> 24 : K001, seed, k);
+        wh3_prf_keys keys = wh3_prf_derive_prf_keys_konly(ki % 3 == 2 ? xs(&x) >> 24 : K002, seed, k);
         uint64_t hs = FNV0;
         unsigned nnone = 0;
         size_t nid = pm.n + 300 + 300;

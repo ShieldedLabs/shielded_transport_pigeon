@@ -1,7 +1,7 @@
-# Wirehair V3 (WHV3K001) in Brevis
+# Wirehair V3 (WHV3K002) in Brevis
 
 `transport_stp/wirehair3/` is a port of `stp_rust/src/wirehair3.rs` and
-`stp_rust/src/wirehair3/*.rs` (profile WHV3K001, also used as the PQ
+`stp_rust/src/wirehair3/*.rs` (profile WHV3K002, also used as the PQ
 profile). It is byte-identical to Rust on every vector in
 `stp_rust/tests/data/wirehair3/`. Use it with `#invocā "../wirehair3/wh3.lbc"`
 (the path is relative to the including file).
@@ -50,7 +50,7 @@ Functions return an error code `n64` (`WH3_OK` = 0) or a tuple
 |---|---|---|
 | `Descriptor` | `plexus Wh3_Descriptor { profile; message_bytes; block_bytes; seed; block_count; final_block_bytes }` | 44 |
 | `Descriptor::new(len, S, seed)` | `wh3_descriptor_new(@d, len, S, seed) -> err` | 65 |
-| `pq_seed(k)` / `PQ_SEED` | `wh3_pq_seed(k)` / `WH3_PQ_SEED` | 81, 11 |
+| `PQ_SEED` | `WH3_PQ_SEED` | 81, 11 |
 | `Descriptor::new_pq(len, S)` | `wh3_descriptor_new_pq(@d, len, S) -> err` | 83 |
 | `Descriptor::to_bytes` | `wh3_descriptor_serialize(@d, @out32)` | 106 |
 | `Descriptor::from_bytes` | `wh3_descriptor_validate(@bytes, len, @d) -> err` | 117 |
@@ -86,7 +86,7 @@ Functions return an error code `n64` (`WH3_OK` = 0) or a tuple
 | `recover_block(id, out)` | `wh3_decoder_recover_block(@dc, id, out, cap) -> (bytes, err)` | 838 |
 | `recover_into(out)` | `wh3_decoder_recover_into(@dc, out, cap) -> err` | 852 |
 
-Constants (codec.lbc:6-19): `WH3_DESCRIPTOR_BYTES` 32, `WH3_PROFILE_K001`
+Constants (codec.lbc:6-19): `WH3_DESCRIPTOR_BYTES` 32, `WH3_PROFILE_K002`
 (= `_STANDARD_2026_12` = `_PQ_2026_12`), `WH3_BLOCK_ALIGN` 64,
 `WH3_MAX_BLOCK_BYTES`, `WH3_DEFAULT_MAX_EXTRA_REPAIRS` 16,
 `WH3_MAX_EXTRA_REPAIRS` 1024, `WH3_PLAN_STEP_UNITS`,

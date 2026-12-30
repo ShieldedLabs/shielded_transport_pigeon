@@ -1,7 +1,7 @@
 # stp_brevis — Shielded Transport Pigeon in Lingua Brevis
 
 > **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
-> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> PQ data path (Wirehair V3 profile WHV3K002) are still changing, including on the
 > wire, and implementations may stop interoperating between versions. Use Noise IK
 > for production.
 

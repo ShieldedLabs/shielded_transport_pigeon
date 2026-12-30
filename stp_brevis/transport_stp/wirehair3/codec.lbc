@@ -5,9 +5,9 @@
 
 #vulgā prius WH3_DESCRIPTOR_BYTES = 32;
 #vulgā prius WH3_ENCODING_VERSION = 1;
-#vulgā prius WH3_PROFILE_K001 = 0x574856334B303031;
-#vulgā prius WH3_PROFILE_STANDARD_2026_12 = 0x574856334B303031;
-#vulgā prius WH3_PROFILE_PQ_2026_12 = 0x574856334B303031;
+#vulgā prius WH3_PROFILE_K002 = 0x574856334B303032;
+#vulgā prius WH3_PROFILE_STANDARD_2026_12 = 0x574856334B303032;
+// PQ uses K002 directly with seed 0; its PRF includes default_seed_offset(K).
 #vulgā prius WH3_PQ_SEED = 0;
 #vulgā prius WH3_BLOCK_ALIGN = 64;
 #vulgā prius WH3_MAX_BLOCK_BYTES = 0x4000000;
@@ -68,7 +68,7 @@
     n64 k = (message_bytes + block_bytes - 1) / block_bytes;
     sī k < WH3_MIN_BLOCKS || k > WH3_MAX_K { #refer WH3_E_INVALID_SIZE; }
     n64 rem = message_bytes ? block_bytes;
-    d.profile% = WH3_PROFILE_K001;
+    d.profile% = WH3_PROFILE_K002;
     d.message_bytes% = message_bytes;
     d.block_bytes% = block_bytes;
     d.seed% = seed & 0xFFFFFFFF;
@@ -77,15 +77,9 @@
     #refer WH3_OK;
 }
 
-// pq_seed: WHV3K001 has no exceptions; every K uses seed 0.
-#vulgā prōcēdūra wh3_pq_seed(n64 k; -> n64;) { #refer WH3_PQ_SEED; }
-
 #vulgā prōcēdūra wh3_descriptor_new_pq(@Wh3_Descriptor d; n64 message_bytes; n64 block_bytes; -> n64;)
 {
-    n64 e = wh3_descriptor_new(d, message_bytes, block_bytes, 0,);
-    sī e != WH3_OK { #refer e; }
-    d.seed% = wh3_pq_seed(d.block_count%,);
-    #refer WH3_OK;
+    #refer wh3_descriptor_new(d, message_bytes, block_bytes, WH3_PQ_SEED,);
 }
 
 prōcēdūra wh3_put_le(@n8 p; n64 v; n64 bytes;)
@@ -119,7 +113,7 @@ prōcēdūra wh3_get_le(@n8 p; n64 bytes; -> n64;)
     sī len < WH3_DESCRIPTOR_BYTES { #refer WH3_E_INVALID_INPUT; }
     sī wh3_get_le(bytes, 4,) != 0x33564857 { #refer WH3_E_INVALID_INPUT; }
     sī wh3_get_le(bytes + (@n8)4, 4,) != WH3_ENCODING_VERSION { #refer WH3_E_UNSUPPORTED_VERSION; }
-    sī wh3_get_le(bytes + (@n8)8, 8,) != WH3_PROFILE_K001 { #refer WH3_E_UNSUPPORTED_PROFILE; }
+    sī wh3_get_le(bytes + (@n8)8, 8,) != WH3_PROFILE_K002 { #refer WH3_E_UNSUPPORTED_PROFILE; }
     #refer wh3_descriptor_new(d, wh3_get_le(bytes + (@n8)16, 8,), wh3_get_le(bytes + (@n8)24, 4,), wh3_get_le(bytes + (@n8)28, 4,),);
 }
 

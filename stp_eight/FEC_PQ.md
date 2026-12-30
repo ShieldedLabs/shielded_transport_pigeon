@@ -1,7 +1,7 @@
 # fec_pq: the post-quantum FEC layer in Eight
 
 `stp/fec_pq/fec_pq.8` is a port of `stp_rust/src/fec_pq.rs`: Wirehair V3
-(profile WHV3K001, see WH3.md) for the PQ connect magic, with units, symbol
+(profile WHV3K002, see WH3.md) for the PQ connect magic, with units, symbol
 sizes, the plan cache, budgeted encoding and decoding, and symbol pieces.
 Import it as `using #import _ "<rel>/stp/fec_pq/fec_pq"`; that also imports
 wirehair3.

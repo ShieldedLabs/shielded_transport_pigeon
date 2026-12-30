@@ -632,7 +632,7 @@ impl PlanJob {
                         parent: Vec::new(),
                         next: Vec::new(),
                         val: Vec::new(),
-                        bucket: [-1; 24],
+                        bucket: [-1; 64],
                         peak: 0,
                     };
                     st.deg1.clear();
@@ -680,8 +680,7 @@ impl PlanJob {
                     }
                 }
                 PH_PEEL => {
-                    let ucap = pm.default_ucap as usize;
-                    match peel_run(self.peel.as_mut().unwrap(), ws, n, m_rows, ucap, budget) {
+                    match peel_run(self.peel.as_mut().unwrap(), ws, n, m_rows, budget) {
                         None => {}
                         Some(false) => {
                             ws.queue = core::mem::take(&mut self.peel.as_mut().unwrap().st.deg1);
@@ -1446,7 +1445,8 @@ fn peel_kill(st: &mut PeelState, ws: &mut Workspace, v: usize) -> u32 {
                 st.parent[ra] += st.parent[rb];
                 st.parent[rb] = ra as i32;
                 let sz = (-st.parent[ra]) as u64;
-                let bh = (64 - sz.leading_zeros()) as usize;
+                let raw_bh = if sz < 48 { sz as usize } else { 42 + (64 - sz.leading_zeros()) as usize };
+                let bh = raw_bh.min(63);
                 let node = st.next.len();
                 st.next.push(st.bucket[bh]);
                 st.val.push(ra as u32);
@@ -1469,7 +1469,7 @@ struct PeelState {
     parent: Vec<i32>,
     next: Vec<i32>,
     val: Vec<u32>,
-    bucket: [i32; 24],
+    bucket: [i32; 64],
     peak: usize,
 }
 
@@ -1491,19 +1491,16 @@ impl PeelState {
 /// `default_ucap`) is the one upstream gets for the same rows in the same
 /// order. Fills `order` (pivot column, row), `inactive`, `col_state` and
 /// `row_used`. Runs until `budget` is spent: `None` to be continued,
-/// `Some(true)` when finished, `Some(false)` as soon as the inactive count
-/// exceeds `ucap` (upstream finishes the peel and then rejects, with the same
-/// outcome; stopping early keeps a rejected attempt at O(rows + ucap * live rows)).
-fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap: usize, budget: &mut i64) -> Option<bool> {
+/// `Some(true)` when finished. The final inactive count is checked by the caller:
+/// it is not monotonic during inactivation, so a transient ucap crossing is not
+/// a rank failure (upstream likewise checks only after the complete peel).
+fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, budget: &mut i64) -> Option<bool> {
     let PeelRun { st, live, live_ready, u_buf } = pr;
     loop {
         if *budget <= 0 {
             return None;
         }
         *budget -= C_PEEL_ITER;
-        if ws.inactive.len() > ucap {
-            return Some(false);
-        }
         let mut deg1_row = usize::MAX;
         while st.pkt_head < st.pkt_tail {
             let r = st.deg1[st.pkt_head] as usize;
@@ -1569,7 +1566,7 @@ fn peel_run(pr: &mut PeelRun, ws: &mut Workspace, n: usize, m_rows: usize, ucap:
                 }
             }
             *budget -= m_rows as i64;
-            *live_ready = live.len() <= n;
+            *live_ready = true;
         } else {
             *budget -= live.len() as i64;
             let mut w = 0;

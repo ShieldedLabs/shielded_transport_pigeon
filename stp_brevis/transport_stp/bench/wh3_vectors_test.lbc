@@ -1,4 +1,4 @@
-// Wirehair V3 (WHV3K001) golden vectors: mirror of
+// Wirehair V3 (WHV3K002) golden vectors: mirror of
 // stp_rust/tests/wirehair3_vectors.rs over stp_rust/tests/data/wirehair3/golden.
 // For every file: descriptor bytes, block geometry, every listed packet
 // (bytes or FNV-1a 64) from the encoder, and every decode line (the decoder

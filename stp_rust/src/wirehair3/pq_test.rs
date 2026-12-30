@@ -1,4 +1,4 @@
-//! PQ profile: WHV3K001 (keys from K and the seed alone) with the seed fixed per K.
+//! PQ profile: WHV3K002 (keys from K and the seed alone) with the seed fixed per K.
 
 use super::*;
 
@@ -18,7 +18,7 @@ fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(1469598103934665603u64, |h, &x| (h ^ x as u64).wrapping_mul(1099511628211))
 }
 
-/// Byte-for-byte against upstream catid/wirehair 431f9c4 (WHV3K001, seed 0).
+/// Byte-for-byte against upstream catid/wirehair e771fd92 (WHV3K002, seed 0).
 #[test]
 fn pq_matches_patched_upstream() {
     let data = include_str!("../../tests/data/wirehair3/pq_vectors.txt");
@@ -34,7 +34,7 @@ fn pq_matches_patched_upstream() {
             cur = Some(((k, s, len), upstream_msg(k, s, PQ_SEED, len)));
             let d = Descriptor::new_pq(len as u64, s).unwrap();
             assert_eq!(d.block_count(), k);
-            assert_eq!(d.seed(), pq_seed(k));
+            assert_eq!(d.seed(), PQ_SEED);
             enc_cache = Some(((k, s, len), d));
         }
         let m = &cur.as_ref().unwrap().1;
@@ -83,7 +83,7 @@ fn pq_plan_reused_across_sizes() {
 
 /// Offline sweep: for every K, the PQ precode/tags build and the systematic
 /// encoder solve (ids 0..K) succeed with the fixed seed. Prints failures
-/// (candidates for `PQ_SEED_EXCEPTIONS`). WH3_SWEEP=lo..hi narrows it.
+/// for regression tracking. WH3_SWEEP=lo..hi narrows it.
 #[test]
 #[ignore]
 fn pq_sweep() {

@@ -172,7 +172,8 @@ prōcēdūra wh3_peel_kill(@Wh3_Solve s; n64 v; -> n64;)
                 parent[ra]% = parent[ra]% + parent[rb]%;
                 parent[rb]% = (s32)ra;
                 n64 sz = (n64)(0 - parent[ra]%);
-                n64 bh = 64 - ictus_clz(sz);
+                n64 raw_bh = ictus_ēlige(sz < 48, sz, 42 + 64 - ictus_clz(sz));
+                n64 bh = ictus_ēlige(raw_bh < 64, raw_bh, 63);
                 n64 node = s.dsu_len%;
                 s.dsu_next%[node]% = s.bucket%[bh]%;
                 s.dsu_val%[node]% = (n32)ra;
@@ -185,16 +186,15 @@ prōcēdūra wh3_peel_kill(@Wh3_Solve s; n64 v; -> n64;)
     #refer col_off[v + 1]% - col_off[v]%;
 }
 
-// peel_run: returns 0 = budget spent, 1 = finished, 2 = too many inactive.
+// peel_run: returns 0 = budget spent, 1 = finished. The inactive count is not
+// monotonic; like upstream, reject only after the complete peel.
 prōcēdūra wh3_peel_run(@Wh3_Solve s; @s64 budget; -> n64;)
 {
-    n64 ucap = s.pm%.default_ucap%;
     n64 m_rows = s.m_rows%;
     n64 n = s.n%;
     dum 1 {
         sī budget% <= 0 { #refer 0; }
         budget% = budget% - WH3_C_PEEL_ITER;
-        sī s.u% > ucap { #refer 2; }
         []n64 row_hot = s.row_hot%;
         []n32 deg1 = s.deg1%;
         n64 deg1_row = WH3_SENTINEL;
@@ -249,7 +249,7 @@ prōcēdūra wh3_peel_run(@Wh3_Solve s; @s64 budget; -> n64;)
             }
             s.live_len% = nl;
             budget% = budget% - (s64)m_rows;
-            s.live_ready% = nl <= n;
+            s.live_ready% = 1;
         } nisī {
             budget% = budget% - (s64)s.live_len%;
             n64 w = 0;

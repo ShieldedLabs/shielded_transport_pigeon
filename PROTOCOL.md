@@ -1,7 +1,7 @@
 # STP wire protocol
 
 > **Post-quantum (PQ) is NOT ready for production use.** The PQ handshake and
-> PQ data path (Wirehair V3 profile WHV3K001) are still changing, including on the
+> PQ data path (Wirehair V3 profile WHV3K002) are still changing, including on the
 > wire, and implementations may stop interoperating between versions. Use Noise IK
 > for production.
 
@@ -1277,12 +1277,13 @@ tuning parameters.
 Applies only to connections whose magic1 is `CONNECT_MAGIC1_PQ3`. Nothing in
 this section changes the Noise IK magic1. There is no Wirehair V1 on a PQ
 connection: every multi-datagram FEC unit is Wirehair V3, upstream profile
-`WHV3K001` (catid/wirehair 431f9c4) with the fixed seed `pq_seed(K)`
+`WHV3K002` (catid/wirehair e771fd92) with wire seed 0
 (`stp_rust/src/wirehair3`, `Descriptor::new_pq`, `stp_rust/src/fec_pq.rs`). The profile's keys
-depend only on K and the seed: no message length and no symbol size. One
-encoder plan per K serves every unit of that K at any symbol size. (Before
-2026-12-19 this was STP's own `WHV3PQ26`, derived from upstream fab0d13; the
-two are not wire compatible.)
+depend only on K and the effective seed: no message length and no symbol size.
+One encoder plan per K serves every unit of that K at any symbol size. PQ uses
+upstream K002 directly; it has no custom PQ profile or seed exception table.
+The PRF effective seed is `0 XOR wh3_default_seed_offset(K)`: this vetted
+upstream schedule is part of K002 and is not a per-connection seed selection.
 
 Constants:
 

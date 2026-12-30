@@ -64,12 +64,7 @@ bool wh3c_budget_take(wh3c_budget *b)
 
 /* ---- Descriptor. */
 
-uint32_t wh3c_pq_seed(uint32_t k)
-{
-    (void)k;
-    return WH3C_PQ_SEED;
-}
-
+/* PQ uses K002 directly with seed 0. */
 static wh3c_err desc_make(uint64_t profile, uint64_t message_bytes, uint32_t block_bytes, uint32_t seed,
                           wh3c_desc *out)
 {
@@ -95,7 +90,7 @@ wh3c_err wh3c_desc_new(uint64_t message_bytes, uint32_t block_bytes, uint32_t se
 
 wh3c_err wh3c_desc_new_pq(uint64_t message_bytes, uint32_t block_bytes, wh3c_desc *out)
 {
-    return desc_make(WH3C_PROFILE_PQ_2026_12, message_bytes, block_bytes, WH3C_PQ_SEED, out);
+    return desc_make(WH3C_PROFILE_K002, message_bytes, block_bytes, WH3C_PQ_SEED, out);
 }
 
 void wh3c_desc_serialize(const wh3c_desc *d, uint8_t o[WH3C_DESCRIPTOR_BYTES])
@@ -116,7 +111,7 @@ wh3c_err wh3c_desc_validate(const uint8_t *b, size_t len, wh3c_desc *out)
     if (memcmp(b, "WHV3", 4) != 0) return WH3C_E_INVALID_INPUT;
     if (le32(b + 4) != WH3C_ENCODING_VERSION) return WH3C_E_UNSUPPORTED_VERSION;
     uint64_t prof = wh3_ld64(b + 8);
-    if (prof == WH3C_PROFILE_K001) return wh3c_desc_new(wh3_ld64(b + 16), le32(b + 24), le32(b + 28), out);
+    if (prof == WH3C_PROFILE_K002) return wh3c_desc_new(wh3_ld64(b + 16), le32(b + 24), le32(b + 28), out);
     return WH3C_E_UNSUPPORTED_PROFILE;
 }
 

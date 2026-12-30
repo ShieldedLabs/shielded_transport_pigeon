@@ -210,7 +210,8 @@ static uint32_t peel_kill(wh3_peel_state *st, wh3_workspace *ws, size_t v)
                 st->parent.p[ra] += st->parent.p[rb];
                 st->parent.p[rb] = (int32_t)ra;
                 uint64_t sz = (uint64_t)(-(int64_t)st->parent.p[ra]);
-                size_t bh = (size_t)(64 - __builtin_clzll(sz));
+                size_t raw_bh = sz < 48 ? (size_t)sz : 42 + (size_t)(64 - __builtin_clzll(sz));
+                size_t bh = raw_bh < 64 ? raw_bh : 63;
                 size_t node = st->next.len;
                 wh3_i32v_push(&st->next, st->bucket[bh]);
                 wh3_u32v_push(&st->val, (uint32_t)ra);
@@ -223,13 +224,12 @@ static uint32_t peel_kill(wh3_peel_state *st, wh3_workspace *ws, size_t v)
 }
 
 /* -1 = continue later, 1 = finished, 0 = too many inactive. */
-static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t n, size_t m_rows, size_t ucap, int64_t *budget)
+static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t m_rows, int64_t *budget)
 {
     wh3_peel_state *st = &pr->st;
     for (;;) {
         if (*budget <= 0) return -1;
         *budget -= C_PEEL_ITER;
-        if (ws->inactive.len > ucap) return 0;
         size_t deg1_row = SIZE_MAX;
         while (st->pkt_head < st->pkt_tail) {
             size_t r = st->deg1.p[st->pkt_head++];
@@ -290,7 +290,7 @@ static int peel_run(wh3_peel_run *pr, wh3_workspace *ws, size_t n, size_t m_rows
                 }
             }
             *budget -= (int64_t)m_rows;
-            pr->live_ready = pr->live.len <= n;
+            pr->live_ready = true;
         } else {
             *budget -= (int64_t)pr->live.len;
             size_t w = 0;
@@ -535,7 +535,7 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
             st->mrx = mrx;
             st->deg1 = ws->queue;
             memset(&ws->queue, 0, sizeof ws->queue);
-            for (int i = 0; i < 24; i++) st->bucket[i] = -1;
+            for (int i = 0; i < 64; i++) st->bucket[i] = -1;
             wh3_u32v_assign0(&st->deg1, m_rows);
             wh3_i32v_resize(&st->parent, n);
             for (size_t i = 0; i < n; i++) st->parent.p[i] = -1;
@@ -578,8 +578,7 @@ static int plan_run(wh3_plan_job *job, const wh3_graph *g, const uint32_t *ids, 
             break;
         }
         case PH_PEEL: {
-            size_t ucap = pm->default_ucap;
-            int r = peel_run(&job->peel, ws, n, m_rows, ucap, budget);
+            int r = peel_run(&job->peel, ws, m_rows, budget);
             if (r < 0) break;
             /* Give the deg1 buffer back to ws.queue. */
             wh3_u32v_free(&ws->queue);
