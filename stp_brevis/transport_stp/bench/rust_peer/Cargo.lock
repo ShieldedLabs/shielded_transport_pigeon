@@ -273,20 +273,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hqc-kem"
-version = "0.1.0-rc.3-shielded"
-source = "git+https://github.com/ShieldedLabs/KEMs?rev=f20b1b7106da94b4c7e7e7edb1e0fcd32ab90c5d#f20b1b7106da94b4c7e7e7edb1e0fcd32ab90c5d"
-dependencies = [
- "ctutils",
- "rand",
- "sha3",
- "shake",
- "subtle",
- "thiserror",
- "zeroize",
-]
-
-[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -475,16 +461,16 @@ dependencies = [
 
 [[package]]
 name = "shielded_transport_pigeon"
-version = "11.0.0"
+version = "12.0.0"
 dependencies = [
  "blake2",
  "blake3",
  "chacha20 0.10.2",
  "chacha20poly1305",
  "curve25519-dalek",
- "hqc-kem",
  "ml-kem",
  "subtle",
+ "temp-sl-pq-hqc",
  "zeroize",
 ]
 
@@ -534,6 +520,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "temp-sl-pq-hqc"
+version = "0.1.0-rc.3-shielded"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "022d4e2ed401f12abd76e27a946ad1e68cc51ab6072dca7d0ebf3a7738502c44"
+dependencies = [
+ "ctutils",
+ "rand",
+ "sha3",
+ "shake",
+ "subtle",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]

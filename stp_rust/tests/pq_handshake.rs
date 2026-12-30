@@ -89,8 +89,8 @@ fn wrong_id_fails_with_key_fetch_failure() {
     let stranger = pq_key();
     let started = Instant::now();
     assert_eq!(p.connect(&stranger).unwrap_err(), ConnectFailure::KeyFetchFailed);
-    // One request; the responder does not answer unknown ids. Failure after ~1.3 s.
-    assert_eq!(p.relay.key_fetches.load(Ordering::Relaxed), 1);
+    // Unknown IDs get no response, so the client retries before timing out.
+    assert!(p.relay.key_fetches.load(Ordering::Relaxed) > 1);
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
